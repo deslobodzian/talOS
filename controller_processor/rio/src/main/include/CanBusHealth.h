@@ -1,20 +1,16 @@
 #pragma once
 
-#include <algorithm>
 #include <array>
 #include <chrono>
-#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <cstring>
 #include <functional>
-#include <limits>
 #include <memory>
 #include <mutex>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 #include "RioLog.h"
 #include "hardware/config.h"
@@ -85,16 +81,7 @@ class CanBusHealth {
   static Sample FromHal(float utilization_frac, uint32_t bus_off_count,
                         uint32_t transmit_buffer_full_count,
                         uint32_t receive_error_count,
-                        uint32_t transmit_error_count, int32_t status) {
-    if (status != 0) return {.status = "HAL_CAN_GetCANStatus failed"};
-    return {true,
-            utilization_frac,
-            bus_off_count,
-            transmit_buffer_full_count,
-            receive_error_count,
-            transmit_error_count,
-            "OK"};
-  }
+                        uint32_t transmit_error_count, int32_t status);
 
   enum class Event : uint8_t {
     // The bus's slot stopped reading kOk: a failed read, or stale.
@@ -147,64 +134,24 @@ class CanBusHealth {
     // without reading: no read starts after StopAndWait. Never allocates.
     template <typename ReadBus>
     bool SampleNext(uint64_t now_us, ReadBus&& read) {
-      std::size_t index = 0;
-      {
-        const std::lock_guard lock{mutex_};
-        if (stop_) return false;
-        index = next_;
-        next_ = (next_ + 1) % count_;
-        reading_ = true;
-        reading_index_ = index;
-      }
-      const Sample sample = read(bus(index));
-      const bool good = sample.ok && std::isfinite(sample.utilization_frac) &&
-                        sample.utilization_frac >= 0.0;
-      const std::lock_guard lock{mutex_};
-      reading_ = false;
-      Published& out = published_[index];
-      out.read = true;
-      out.ok = good;
-      out.started_us = now_us;
-      out.status = sample.status;
-      if (good) {
-        const auto saturate = [](uint32_t count) {
-          return static_cast<uint8_t>(std::min<uint32_t>(count, 255));
-        };
-        out.figures.utilization_frac =
-            static_cast<float>(sample.utilization_frac);
-        out.figures.bus_off_count = sample.bus_off_count;
-        out.figures.transmit_buffer_full_count =
-            sample.transmit_buffer_full_count;
-        out.figures.receive_error_count = saturate(sample.receive_error_count);
-        out.figures.transmit_error_count =
-            saturate(sample.transmit_error_count);
-      } else {
-        ++out.failed_reads;
-      }
-      return true;
+      struct Invoker {
+        ReadBus&& fn;
+        static Sample Call(void* ctx, std::string_view bus_name) {
+          return std::forward<ReadBus>(static_cast<Invoker*>(ctx)->fn)(
+              bus_name);
+        }
+      } invoker{std::forward<ReadBus>(read)};
+      return SampleNextImpl(now_us, &invoker, &Invoker::Call);
     }
 
     // The reader thread, between reads: waits `period` or until stopped;
     // false once stopped.
-    bool WaitPeriod(std::chrono::microseconds period) {
-      std::unique_lock lock{mutex_};
-      wake_.wait_for(lock, period, [this] { return stop_; });
-      return !stop_;
-    }
+    bool WaitPeriod(std::chrono::microseconds period);
 
     // The reader thread, as it ends: marks the reader exited. True when it
     // had been abandoned by then.
-    bool Exit() {
-      const std::lock_guard lock{mutex_};
-      exited_ = true;
-      exit_.notify_all();
-      return abandoned_;
-    }
-
-    bool exited() {
-      const std::lock_guard lock{mutex_};
-      return exited_;
-    }
+    bool Exit();
+    bool exited();
 
     // Stops the reader and waits up to `bound` for it to exit: true when it
     // did. Otherwise marks it abandoned and calls `on_abandon(bus)` under the
@@ -212,24 +159,25 @@ class CanBusHealth {
     // before the reader can see that it was abandoned, and returns false.
     template <typename OnAbandon>
     bool StopAndWait(std::chrono::microseconds bound, OnAbandon&& on_abandon) {
-      std::unique_lock lock{mutex_};
-      stop_ = true;
-      wake_.notify_all();
-      if (exit_.wait_for(lock, bound, [this] { return exited_; })) return true;
-      abandoned_ = true;
-      on_abandon(reading_ ? bus(reading_index_) : std::string_view{});
-      return false;
+      struct Invoker {
+        OnAbandon&& fn;
+        static void Call(void* ctx, std::string_view bus_name) {
+          std::forward<OnAbandon>(static_cast<Invoker*>(ctx)->fn)(bus_name);
+        }
+      } invoker{std::forward<OnAbandon>(on_abandon)};
+      return StopAndWaitImpl(bound, &invoker, &Invoker::Call);
     }
 
    private:
     friend class CanBusHealth;
+    using ReadFn = Sample (*)(void* ctx, std::string_view bus_name);
+    using AbandonFn = void (*)(void* ctx, std::string_view bus_name);
+
+    bool SampleNextImpl(uint64_t now_us, void* ctx, ReadFn read);
+    bool StopAndWaitImpl(std::chrono::microseconds bound, void* ctx,
+                         AbandonFn on_abandon);
     // Building only, before the Board is shared.
-    void Add(std::string_view name) {
-      if (count_ == kMaxBuses || name.size() >= kMaxNameSize) return;
-      std::memcpy(names_[count_].data(), name.data(), name.size());
-      sizes_[count_] = name.size();
-      ++count_;
-    }
+    void Add(std::string_view name);
 
     std::array<std::array<char, kMaxNameSize>, kMaxBuses> names_{};
     std::array<std::size_t, kMaxBuses> sizes_{};
@@ -253,26 +201,7 @@ class CanBusHealth {
   // with no device at all. Forgets every read and spell of the previous one,
   // whose reader, if any, writes only into the previous Board. Allocates;
   // never runs beside Poll (Gateway reads no State while it configures).
-  void Configure(const hardware::Config& config, bool simulation) {
-    board_.reset();
-    const hardware::CanBusList buses = hardware::CanBuses(config);
-    simulated_buses_ = simulation ? buses.count : 0;
-    const bool any_device =
-        !config.motors.empty() || !config.sensors.empty() ||
-        !config.digital_inputs.empty() || !config.digital_outputs.empty() ||
-        !config.analog_inputs.empty() || !config.encoders.empty() ||
-        !config.pwm_outputs.empty();
-    if (!simulation && any_device) {
-      auto board = std::make_shared<Board>();
-      for (std::size_t i = 0; i < buses.count; ++i) board->Add(buses.names[i]);
-      board_ = std::move(board);
-    }
-    snapshot_.fill({});
-    samples_.fill({});
-    spells_.fill({});
-    polled_ = false;
-    first_poll_us_ = 0;
-  }
+  void Configure(const hardware::Config& config, bool simulation);
 
   // The current Board, for its reader; null when no bus is read.
   std::shared_ptr<Board> board() const { return board_; }
@@ -290,7 +219,7 @@ class CanBusHealth {
   template <typename ReadBus>
   void SampleNext(uint64_t now_us, ReadBus&& read) {
     const std::shared_ptr<Board> board = board_;
-    if (board) board->SampleNext(now_us, read);
+    if (board) board->SampleNext(now_us, std::forward<ReadBus>(read));
   }
 
   // The loop thread, each Read at `now_us` (steady clock): copies what the
@@ -300,67 +229,24 @@ class CanBusHealth {
   // reading kOk. Never waits, allocates or calls into a vendor library.
   template <typename OnChange>
   void Poll(uint64_t now_us, OnChange&& on_change) {
-    if (!board_) return;
-    Board& board = *board_;
-    const std::size_t count = board.count_;
-    {
-      const std::unique_lock lock{board.mutex_, std::try_to_lock};
-      if (lock.owns_lock())
-        for (std::size_t i = 0; i < count; ++i)
-          snapshot_[i] = board.published_[i];
-    }
-    if (!polled_) {
-      polled_ = true;
-      first_poll_us_ = now_us;
-    }
-    const uint64_t stale_us = StaleUs();
-    for (std::size_t i = 0; i < count; ++i) {
-      const Published& p = snapshot_[i];
-      // A read stamped after this tick's clock reading is current.
-      const uint64_t since = p.read ? p.started_us : first_poll_us_;
-      const bool fresh = since > now_us || now_us - since < stale_us;
-      hardware::CanBusSample& sample = samples_[i];
-      sample = p.figures;
-      sample.read_failure_count = static_cast<uint32_t>(std::min<uint64_t>(
-          p.failed_reads, std::numeric_limits<uint32_t>::max()));
-      if (!fresh) {
-        sample.read_state = hardware::CanBusReadState::kStale;
-      } else if (!p.read) {
-        sample.read_state = hardware::CanBusReadState::kPending;
-      } else {
-        sample.read_state = p.ok ? hardware::CanBusReadState::kOk
-                                 : hardware::CanBusReadState::kFailed;
+    struct Invoker {
+      OnChange&& fn;
+      static void Call(void* ctx, const Change& change) {
+        std::forward<OnChange>(static_cast<Invoker*>(ctx)->fn)(change);
       }
-      const bool ok = sample.read_state == hardware::CanBusReadState::kOk;
-      Spell& spell = spells_[i];
-      if (ok) {
-        if (spell.failing) {
-          spell.failing = false;
-          on_change(Change{i, Event::kRecovered, p.status, false,
-                           p.failed_reads - spell.last_ok_failed_reads});
-        }
-        spell.last_ok_failed_reads = p.failed_reads;
-      } else if (!spell.failing && (p.read || !fresh)) {
-        spell.failing = true;
-        const bool failed_read = fresh && p.read && !p.ok;
-        on_change(Change{i, Event::kFailing, p.status, !failed_read,
-                         p.failed_reads - spell.last_ok_failed_reads});
-      }
-    }
+    } invoker{std::forward<OnChange>(on_change)};
+    PollImpl(now_us, &invoker, &Invoker::Call);
   }
 
   // Slot `index`'s health as the last Poll judged it: kSimulated under
   // simulation, kNone for a slot past the configuration's buses or when no
   // bus is read.
-  hardware::CanBusSample Slot(std::size_t index) const {
-    if (index < simulated_buses_) {
-      return {.read_state = hardware::CanBusReadState::kSimulated};
-    }
-    if (index >= bus_count()) return {};
-    return samples_[index];
-  }
+  hardware::CanBusSample Slot(std::size_t index) const;
 
  private:
+  using ChangeFn = void (*)(void* ctx, const Change& change);
+  void PollImpl(uint64_t now_us, void* ctx, ChangeFn on_change);
+
   struct Spell {
     bool failing{false};
     uint64_t last_ok_failed_reads{0};
@@ -380,43 +266,8 @@ class CanBusHealth {
 // format into the event, no allocation. Keyed per (bus, failing/recovered)
 // under LogKind::kCanBusStatus so multi-bus faults and a bus's own
 // failing <-> recovered transitions never suppress or overwrite each other.
-inline void LogCanBusStatus(RioLog& log, std::string_view bus,
-                            uint64_t stale_us,
-                            const CanBusHealth::Change& change) {
-  static_assert(hardware::kMaxCanBuses * 2 <= RioLog::kKeysPerKind,
-                "two RioLog keys (failing, recovered) per CAN bus");
-  LogEvent event;
-  event.kind = LogKind::kCanBusStatus;
-  const std::size_t bus_slot =
-      std::min(change.bus, CanBusHealth::kMaxBuses - 1);
-  event.index = static_cast<uint16_t>(
-      bus_slot * 2 +
-      (change.event == CanBusHealth::Event::kRecovered ? 1u : 0u));
-  const int bus_length =
-      static_cast<int>(std::min<std::size_t>(bus.size(), 63));
-  const char* bus_data = bus.empty() ? "" : bus.data();
-  const char* status = change.status != nullptr ? change.status : "none";
-  if (change.event == CanBusHealth::Event::kRecovered) {
-    std::snprintf(event.text, sizeof event.text,
-                  "[phoenix] CAN bus %.*s status read again (%llu failed "
-                  "reads in the spell); /hw/status reads it OK",
-                  bus_length, bus_data,
-                  static_cast<unsigned long long>(change.spell_failures));
-  } else if (change.stale) {
-    std::snprintf(event.text, sizeof event.text,
-                  "[phoenix] CAN bus %.*s status not read for %llu ms (last "
-                  "status %s); /hw/status reads it STALE until it reads "
-                  "again",
-                  bus_length, bus_data,
-                  static_cast<unsigned long long>(stale_us / 1000), status);
-  } else {
-    std::snprintf(event.text, sizeof event.text,
-                  "[phoenix] CAN bus %.*s status read failing: %s; "
-                  "/hw/status reads it FAILED until it reads again",
-                  bus_length, bus_data, status);
-  }
-  log.Post(event);
-}
+void LogCanBusStatus(RioLog& log, std::string_view bus, uint64_t stale_us,
+                     const CanBusHealth::Change& change);
 
 // The reader thread that reads the configured buses for CanBusHealth.
 //
@@ -470,28 +321,16 @@ class CanBusSampler {
   // count outlives the sampler.
   class StuckReaders {
    public:
-    int count() {
-      const std::lock_guard lock{mutex_};
-      return count_;
-    }
+    int count();
     // Waits until none is blocked, for at most `bound`; false if one still
     // is. For a test, which must not end with a reader still running.
-    bool WaitUntilNone(std::chrono::milliseconds bound) {
-      std::unique_lock lock{mutex_};
-      return changed_.wait_for(lock, bound, [this] { return count_ <= 0; });
-    }
+    bool WaitUntilNone(std::chrono::milliseconds bound);
 
    private:
     friend class CanBusSampler;
-    void Add() {
-      const std::lock_guard lock{mutex_};
-      ++count_;
-    }
-    void Exited() {
-      const std::lock_guard lock{mutex_};
-      --count_;
-      changed_.notify_all();
-    }
+    void Add();
+    void Exited();
+
     std::mutex mutex_;
     std::condition_variable changed_;
     int count_{0};

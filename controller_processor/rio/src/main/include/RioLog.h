@@ -1,7 +1,5 @@
 #pragma once
 
-#include <array>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -9,7 +7,6 @@
 #include <memory>
 #include <string>
 #include <string_view>
-#include <thread>
 
 // Diagnostics for the RoboRIO program, kept off its loop thread.
 //
@@ -217,13 +214,9 @@ class RioLog {
   // Drain, then write every pending coalesced line regardless of its window.
   void Flush(uint64_t now_us);
 
-  uint64_t dropped() const { return dropped_.load(std::memory_order_relaxed); }
-  uint64_t overrun_count() const {
-    return overruns_.load(std::memory_order_relaxed);
-  }
-  uint64_t late_tick_count() const {
-    return late_ticks_.load(std::memory_order_relaxed);
-  }
+  uint64_t dropped() const;
+  uint64_t overrun_count() const;
+  uint64_t late_tick_count() const;
   // The longest work and interval since the last summary.
   uint64_t max_tick_us() const;
   uint64_t max_interval_us() const;
@@ -237,165 +230,8 @@ class RioLog {
                                std::FILE* stream) noexcept;
 
  private:
-  // Bounded multi-producer queue (Vyukov): one sequence number per cell, so
-  // a producer claims a cell with one compare-exchange and never waits on the
-  // consumer. The configure worker posts too, besides the loop thread.
-  struct Cell {
-    std::atomic<std::size_t> sequence{0};
-    LogEvent event{};
-  };
-  bool Pop(LogEvent& event);
-  void Handle(const LogEvent& event, uint64_t now_us);
-  void WriteDue(uint64_t now_us, bool force);
-  void Run();
-
-  struct Window {
-    bool open{false};
-    uint64_t start_us{0};
-    uint64_t suppressed{0};
-    uint32_t toggled{0};
-    LogEvent last{};
-  };
-  void WriteCoalesced(Window& window, uint64_t now_us);
-
-  Sink sink_;
-  std::unique_ptr<std::array<Cell, kCapacity>> cells_;
-  alignas(64) std::atomic<std::size_t> enqueue_{0};
-  alignas(64) std::atomic<std::size_t> dequeue_{0};
-  std::atomic<uint64_t> dropped_{0};
-  std::atomic<uint64_t> overruns_{0};
-  std::atomic<uint64_t> late_ticks_{0};
-
-  // Tick phases. Loop-thread state: this tick's phases and the open window.
-  static constexpr std::size_t kPhaseCount =
-      static_cast<std::size_t>(TickPhase::kCount);
-  struct PhaseWindow {
-    uint64_t ticks{0};
-    std::array<uint64_t, kPhaseCount> sum_ns{};
-    std::array<uint64_t, kPhaseCount> max_ns{};
-    uint32_t motors{0};
-    uint32_t sensors{0};
-  };
-  std::array<uint64_t, kPhaseCount> tick_phase_ns_{};
-  // This tick's phases summed, and that sum and the time at the last
-  // boundary.
-  uint64_t tick_total_ns_{0};
-  uint64_t boundary_total_ns_{0};
-  uint64_t boundary_ns_{0};
-  uint32_t tick_motors_{0};
-  uint32_t tick_sensors_{0};
-  PhaseWindow phase_window_{};
-  uint32_t phase_served_local_{0};
-  // The handed-over window: the loop thread stores it, then `phase_served_`
-  // (release) once `phase_request_` differs from what it last served.
-  std::atomic<uint32_t> phase_request_{0};
-  std::atomic<uint32_t> phase_served_{0};
-  std::atomic<uint64_t> published_ticks_{0};
-  std::array<std::atomic<uint64_t>, kPhaseCount> published_sum_ns_{};
-  std::array<std::atomic<uint64_t>, kPhaseCount> published_max_ns_{};
-  std::atomic<uint32_t> published_motors_{0};
-  std::atomic<uint32_t> published_sensors_{0};
-  // Per-window loop timing summary (overruns, late ticks, max work, max
-  // interval, period, and the single worst-work tick's 8-phase split),
-  // double-buffered in two atomic-seqlock slots indexed by `epoch & 1`.
-  // The logger advances `timing_epoch_` (release) from E to E+1 only after
-  // observing a published snapshot for epoch E; by single-writer happens-before
-  // the loop thread will never write to epoch E-1 again, so the logger drains
-  // any straggler ticks from E-1 before recycling that slot for E+1. Each slot
-  // uses a fence-free atomic seqlock (seq odd acq_rel -> release payload stores
-  // -> seq even release; paired with acquire loads in ReadTimingSlot) so
-  // Drain() reads an indivisible snapshot with no locks, heap allocation, or
-  // standalone atomic_thread_fence (-Werror=tsan).
-  struct alignas(64) TimingSlot {
-    std::atomic<uint64_t> seq{0};
-    std::atomic<uint64_t> epoch{0};
-    std::atomic<uint64_t> overruns{0};
-    std::atomic<uint64_t> late_ticks{0};
-    std::atomic<uint64_t> max_tick_us{0};
-    std::atomic<uint64_t> max_interval_us{0};
-    std::atomic<uint64_t> period_us{0};
-    std::array<std::atomic<uint64_t>, kPhaseCount> worst_phase_ns{};
-  };
-  struct TimingSnapshot {
-    bool valid{false};
-    uint64_t epoch{0};
-    uint64_t overruns{0};
-    uint64_t late_ticks{0};
-    uint64_t max_tick_us{0};
-    uint64_t max_interval_us{0};
-    uint64_t period_us{0};
-    std::array<uint64_t, kPhaseCount> worst_phase_ns{};
-  };
-  TimingSnapshot ReadTimingSlot(uint64_t expected_epoch) const;
-  std::atomic<uint64_t> timing_epoch_{1};
-  std::array<TimingSlot, 2> timing_{};
-  // Loop-thread-only timing state for `local_timing_epoch_`.
-  uint64_t local_timing_epoch_{0};
-  uint64_t local_total_overruns_{0};
-  uint64_t local_total_late_ticks_{0};
-  uint64_t local_window_overruns_{0};
-  uint64_t local_window_late_ticks_{0};
-  uint64_t local_max_tick_us_{0};
-  uint64_t local_max_interval_us_{0};
-  uint64_t local_period_us_{0};
-  std::array<uint64_t, kPhaseCount> local_worst_phase_ns_{};
-  void WritePhases(uint64_t now_us, bool force);
-
-  // Latency: per figure, counts per kLatencyBucketUs bucket and one
-  // overflow bucket (ages from kLatencyBuckets * kLatencyBucketUs), with the
-  // sample count and the exact max.
-  struct LatencyHistogram {
-    std::array<uint32_t, kLatencyBuckets + 1> counts{};
-    uint64_t samples{0};
-    uint64_t max_us{0};
-    void Add(uint64_t age_us);
-    // "<p50>/<p99>/<max> us over <n>", or "-/-/- us over 0".
-    std::string Summary() const;
-  };
-  struct LatencyWindow {
-    LatencyHistogram accepted;
-    LatencyHistogram refused;
-    LatencyHistogram driver_station;
-  };
-  void EmitPhasesAndLatency(const PhaseWindow& window,
-                            const LatencyWindow& latency);
-  struct PendingAge {
-    bool present{false};
-    bool accepted{false};
-    uint64_t age_us{0};
-  };
-  void FoldCommandAge();
-  void FoldDriverStationAge();
-  // This tick's ages, folded at RecordTick after any handover.
-  PendingAge tick_command_age_{};
-  PendingAge tick_driver_station_age_{};
-  // The loop writes latency_[latency_front_]; at a handover it moves to the
-  // other buffer and names the one it left in latency_published_, which the
-  // logger reads after phase_served_'s acquire and clears before its next
-  // request (release), which the loop loads with acquire before it switches
-  // back, so that switch finds it empty.
-  std::array<LatencyWindow, 2> latency_{};
-  uint32_t latency_front_{0};
-  uint32_t latency_published_{0};
-
-  // Logger-thread state.
-  bool phase_clock_started_{false};
-  bool phase_awaiting_{false};
-  uint32_t phase_requested_{0};
-  uint64_t next_phase_us_{0};
-  std::unique_ptr<std::array<std::array<Window, kKeysPerKind>,
-                             static_cast<std::size_t>(LogKind::kCount)>>
-      windows_;
-  uint64_t reported_dropped_{0};
-  uint64_t reported_overruns_{0};
-  uint64_t reported_late_ticks_{0};
-  uint64_t timing_current_epoch_{1};
-  uint64_t prev_reported_overruns_{0};
-  uint64_t prev_reported_late_ticks_{0};
-  uint64_t next_summary_us_{0};
-
-  std::atomic<bool> stop_{false};
-  std::thread thread_;
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
 };
 
 // The index (rate-limit key) of every LogKind::kMessage line, one per kind of
@@ -418,11 +254,11 @@ enum RioMessage : uint16_t {
   kConfigRefusedMessage,           // LoopConsole: configuration refused
   kWatchdogReportsDroppedMessage,  // LoopConsole: watchdog reports dropped
   kSocketWouldBlockMessage,        // LoopConsole: send would block
-  kRestoreFailedMessage,           // PhoenixBackend.cpp: restore failure
-  kSocketSendRecoveredMessage,     // SocketLinkTick.h: sending again
-  kFreeMessage15,                  // unused
-  // PhoenixBackend.cpp: a Pro licence refusal, one key per motor slot, from
-  // here to kRioMessageEnd.
+  kRestoreFailedMessage,        // PhoenixBackendRecovery.cpp: restore failure
+  kSocketSendRecoveredMessage,  // SocketLinkTick.h: sending again
+  kFreeMessage15,               // unused
+  // PhoenixBackendRecovery.cpp: a Pro licence refusal, one key per motor slot,
+  // from here to kRioMessageEnd.
   kProLicenceRefusedMessage,
   kRioMessageEnd = kProLicenceRefusedMessage + 16,
 };
