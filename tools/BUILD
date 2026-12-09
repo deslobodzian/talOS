@@ -510,6 +510,20 @@ py_test(
     deps = [":trace_lib"],
 )
 
+# Cohesive modules backing tools/check_testing_rules.py (REQ-DEV-25).
+py_library(
+    name = "testing_rules_lib",
+    srcs = [
+        "testing_rules/__init__.py",
+        "testing_rules/build_rules.py",
+        "testing_rules/common.py",
+        "testing_rules/pid_names.py",
+        "testing_rules/pid_ports.py",
+        "testing_rules/starlark.py",
+        "testing_rules/tautologies.py",
+    ],
+)
+
 # python3 tools/check_testing_rules.py (CI: the lint job)
 # Enforces docs/TESTING.md §6.7 (perf targets depend unconditionally on
 # //talOS/process:host_qualification, use StallMeter, and record
@@ -525,6 +539,7 @@ py_test(
     ],
     legacy_create_init = False,
     main = "check_testing_rules_test.py",
+    deps = [":testing_rules_lib"],
 )
 
 # tools/format.sh --check (tools/prepush.sh; CI: the clang-format job)
@@ -915,6 +930,13 @@ py_test(
         "layers/starlark.py",
         "lint_test_time.py",
         "source_lints.sh",
+        "testing_rules/__init__.py",
+        "testing_rules/build_rules.py",
+        "testing_rules/common.py",
+        "testing_rules/pid_names.py",
+        "testing_rules/pid_ports.py",
+        "testing_rules/starlark.py",
+        "testing_rules/tautologies.py",
         "trace.py",
         "trace_lib/__init__.py",
         "trace_lib/attach_cpp.py",
