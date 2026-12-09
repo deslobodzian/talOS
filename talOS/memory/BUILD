@@ -5,7 +5,11 @@ load("@rules_python//python:defs.bzl", "py_library", "py_test")
 
 cc_library(
     name = "shared_memory",
-    hdrs = ["shared_memory_ptr.h"],
+    srcs = ["shm_name.cc"],
+    hdrs = [
+        "shared_memory_ptr.h",
+        "shm_name.h",
+    ],
     visibility = [
         "//studio:__subpackages__",
         "//talOS:__subpackages__",

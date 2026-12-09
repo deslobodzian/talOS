@@ -3,10 +3,9 @@
 #include <array>
 #include <cerrno>
 #include <cstddef>
-#include <cstdio>
 #include <functional>
 #include <optional>
-#include <string>
+#include <utility>
 
 #include "../protocol/udp.h"
 #include "config_wire.h"
@@ -101,20 +100,11 @@ class Endpoint {
     // this tick's receive loop, so same-tick echo would violate causality.
     const auto clock_probe_time_us = pending_probe_time_us_;
     if (pending_ack_ && !gateway_.configuring()) {
-      ConfigAckPayload ack{};
-      ack.config_id = pending_config_id_;
-      ack.status = gateway_.configured() &&
-                           gateway_.snapshot().config_id == pending_config_id_
-                       ? ConfigAckStatus::kOk
-                       : ConfigAckStatus::kBackendFailed;
-      if (ack.status != ConfigAckStatus::kOk) {
-        const auto& error = gateway_.config_error();
-        if (error)
-          std::snprintf(ack.reason, sizeof(ack.reason), "%s: %s",
-                        error->device_name.c_str(), error->message.c_str());
-      }
-      if (ack.status == ConfigAckStatus::kOk && on_configured_)
-        on_configured_(gateway_.config());
+      const bool ok = gateway_.configured() &&
+                      gateway_.snapshot().config_id == pending_config_id_;
+      const ConfigAckPayload ack = detail::BuildCompletedConfigAck(
+          gateway_, pending_config_id_, ok, std::nullopt, nullptr);
+      if (ok && on_configured_) on_configured_(gateway_.config());
       QueueAck(ack);
       pending_ack_ = false;
     }
@@ -146,7 +136,7 @@ class Endpoint {
     bool have_highest = false;
     uint64_t highest_sequence = 0;
     bool highest_refused = false;
-    std::optional<CommandIdentity> identity;
+    std::optional<detail::CommandIdentity> identity;
     std::array<uint64_t, kReceiveBudget> undecodable_sequences{};
     std::size_t undecodable_count = 0;
     last_receive_status_ = protocol::UdpStatus::kOk;
@@ -203,48 +193,17 @@ class Endpoint {
             ack_size_ = 0;
             continue;
           }
-          ConfigAckPayload ack{};
-          ack.config_id = assembler_.config_id();
-          if (ok) {
-            if (on_configured_) on_configured_(gateway_.config());
-            ack.status = ConfigAckStatus::kOk;
-          } else {
-            ack.status = ConfigAckStatus::kBackendFailed;
-            // Report the failing device and cause instead of the
-            // generic string. Compact "device: cause" summary so both survive
-            // truncation to the 64-byte reason; snprintf always
-            // NUL-terminates.
-            const auto& refusal = gateway_.last_enabled_refusal();
-            const auto& config_error = gateway_.config_error();
-            if (refusal.count != enabled_refusals_before &&
-                refusal.refused_id == assembler_.config_id()) {
-              std::snprintf(ack.reason, sizeof(ack.reason),
-                            "disable to accept the new configuration");
-            } else if (config_error.has_value()) {
-              std::snprintf(ack.reason, sizeof(ack.reason), "%s: %s",
-                            config_error->device_name.c_str(),
-                            config_error->message.c_str());
-            } else {
-              std::snprintf(ack.reason, sizeof(ack.reason),
-                            "Backend configuration failed");
-            }
-          }
+          const ConfigAckPayload ack = detail::BuildCompletedConfigAck(
+              gateway_, assembler_.config_id(), ok, enabled_refusals_before,
+              "Backend configuration failed");
+          if (ok && on_configured_) on_configured_(gateway_.config());
           QueueAck(ack);
           if (!ack_needs_new_socket()) {
             ack_status = Worse(ack_status, SendAck(now_us));
           }
         } else if (status != ConfigAssembler::Status::kIncomplete) {
-          ConfigAckPayload ack{};
-          ack.config_id = assembler_.config_id();
-          if (status == ConfigAssembler::Status::kCeilingExceeded) {
-            ack.status = ConfigAckStatus::kCeilingExceeded;
-          } else if (status == ConfigAssembler::Status::kCrcMismatch) {
-            ack.status = ConfigAckStatus::kInvalidCrc;
-          } else {
-            ack.status = ConfigAckStatus::kMalformed;
-          }
-          std::snprintf(ack.reason, sizeof(ack.reason), "%s", err.data());
-          QueueAck(ack);
+          QueueAck(detail::BuildRejectedConfigAck(assembler_.config_id(),
+                                                  status, err.data()));
           if (!ack_needs_new_socket()) {
             ack_status = Worse(ack_status, SendAck(now_us));
           }
@@ -261,9 +220,9 @@ class Endpoint {
         continue;
       }
       contact_.command_us = now_us;
-      if (!identity) identity = CurrentIdentity();
+      if (!identity) identity = detail::CurrentCommandIdentity(gateway_);
       const bool refused_on_identity =
-          RefusedOnIdentity(command, *identity, now_us);
+          detail::RefusedOnIdentity(command, *identity, now_us);
       // The highest sequence of any decoded command, the first received of
       // equal ones: whether it was refused decides the count.
       if (!have_highest || sequence > highest_sequence) {
@@ -326,36 +285,6 @@ class Endpoint {
   }
 
  private:
-  // What a command must match before Gateway::Accept looks further.
-  struct CommandIdentity {
-    uint64_t config_id{}, boot_id{}, epoch{}, sample_time_us{};
-    std::size_t motor_count{};
-    uint64_t command_timeout_us{};
-  };
-  CommandIdentity CurrentIdentity() const {
-    const auto state = gateway_.snapshot();
-    return {state.config_id,
-            state.boot_id,
-            state.epoch,
-            state.sample_time_us,
-            gateway_.config().motors.size(),
-            gateway_.config().command_timeout_us};
-  }
-  // True only for a command Gateway::Accept refuses whatever else holds: it
-  // fails a term of Accept's identity check (another configuration, boot,
-  // epoch or manifest size, an observation newer than the State published,
-  // or one at least command_timeout_us old at `now_us`, which Accept's clock
-  // is never behind). A configure finishing within the Tick advances the
-  // epoch, which no command of that Tick can carry, so judging against the
-  // identity of the Tick's first command refuses nothing Accept would take.
-  static bool RefusedOnIdentity(const Command& c, const CommandIdentity& id,
-                                uint64_t now_us) {
-    return c.config_id != id.config_id || c.boot_id != id.boot_id ||
-           c.epoch != id.epoch || c.count != id.motor_count ||
-           c.observed_time_us > id.sample_time_us ||
-           (c.observed_time_us <= now_us &&
-            now_us - c.observed_time_us >= id.command_timeout_us);
-  }
   // The UDP peer assigns outgoing sequences; ACK is a frame type, so every
   // frame goes out with no header flags.
   protocol::UdpStatus Send(protocol::FrameType type, uint64_t now_us,

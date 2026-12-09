@@ -48,6 +48,8 @@ cc_library(
         "log/log_file_sink.cc",
         "log/log_reader.cc",
         "log/log_writer.cc",
+        "log/log_writer_internal.h",
+        "log/log_writer_thread.cc",
     ],
     hdrs = [
         "log/format.h",

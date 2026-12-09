@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -882,4 +884,72 @@ State Gateway::snapshot() const {
             (faulted() || (!healthy_ && configured_) ? kHardwareFault : 0u);
   return s;
 }
+
+namespace detail {
+CommandIdentity CurrentCommandIdentity(const Gateway& gateway) {
+  const auto state = gateway.snapshot();
+  return {state.config_id,
+          state.boot_id,
+          state.epoch,
+          state.sample_time_us,
+          gateway.config().motors.size(),
+          gateway.config().command_timeout_us};
+}
+
+bool RefusedOnIdentity(const Command& c, const CommandIdentity& id,
+                       uint64_t now_us) {
+  return c.config_id != id.config_id || c.boot_id != id.boot_id ||
+         c.epoch != id.epoch || c.count != id.motor_count ||
+         c.observed_time_us > id.sample_time_us ||
+         (c.observed_time_us <= now_us &&
+          now_us - c.observed_time_us >= id.command_timeout_us);
+}
+
+ConfigAckPayload BuildCompletedConfigAck(
+    const Gateway& gateway, uint64_t config_id, bool ok,
+    std::optional<uint64_t> enabled_refusals_before,
+    const char* fallback_reason) {
+  ConfigAckPayload ack{};
+  ack.config_id = config_id;
+  if (ok) {
+    ack.status = ConfigAckStatus::kOk;
+    return ack;
+  }
+  ack.status = ConfigAckStatus::kBackendFailed;
+  // Compact "device: cause" summary so both survive truncation to the 64-byte
+  // reason; snprintf always NUL-terminates.
+  const auto& refusal = gateway.last_enabled_refusal();
+  const auto& error = gateway.config_error();
+  if (enabled_refusals_before.has_value() &&
+      refusal.count != *enabled_refusals_before &&
+      refusal.refused_id == config_id) {
+    std::snprintf(ack.reason, sizeof(ack.reason),
+                  "disable to accept the new configuration");
+  } else if (error.has_value()) {
+    std::snprintf(ack.reason, sizeof(ack.reason), "%s: %s",
+                  error->device_name.c_str(), error->message.c_str());
+  } else if (fallback_reason != nullptr) {
+    std::snprintf(ack.reason, sizeof(ack.reason), "%s", fallback_reason);
+  }
+  return ack;
+}
+
+ConfigAckPayload BuildRejectedConfigAck(uint64_t config_id,
+                                        ConfigAssembler::Status status,
+                                        const char* reason) {
+  ConfigAckPayload ack{};
+  ack.config_id = config_id;
+  if (status == ConfigAssembler::Status::kCeilingExceeded) {
+    ack.status = ConfigAckStatus::kCeilingExceeded;
+  } else if (status == ConfigAssembler::Status::kCrcMismatch) {
+    ack.status = ConfigAckStatus::kInvalidCrc;
+  } else {
+    ack.status = ConfigAckStatus::kMalformed;
+  }
+  if (reason != nullptr) {
+    std::snprintf(ack.reason, sizeof(ack.reason), "%s", reason);
+  }
+  return ack;
+}
+}  // namespace detail
 }  // namespace talos::hardware

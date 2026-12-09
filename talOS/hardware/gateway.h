@@ -364,4 +364,23 @@ class Gateway {
   EnabledRefusal last_enabled_refusal_{};
   std::optional<ConfigError> config_error_;
 };
+
+namespace detail {
+// What a command must match before Gateway::Accept looks further.
+struct CommandIdentity {
+  uint64_t config_id{}, boot_id{}, epoch{}, sample_time_us{};
+  std::size_t motor_count{};
+  uint64_t command_timeout_us{};
+};
+CommandIdentity CurrentCommandIdentity(const Gateway& gateway);
+// True only for a command Gateway::Accept refuses whatever else holds: it
+// fails a term of Accept's identity check (another configuration, boot,
+// epoch or manifest size, an observation newer than the State published,
+// or one at least command_timeout_us old at `now_us`, which Accept's clock
+// is never behind). A configure finishing within the Tick advances the
+// epoch, which no command of that Tick can carry, so judging against the
+// identity of the Tick's first command refuses nothing Accept would take.
+bool RefusedOnIdentity(const Command& c, const CommandIdentity& id,
+                       uint64_t now_us);
+}  // namespace detail
 }  // namespace talos::hardware

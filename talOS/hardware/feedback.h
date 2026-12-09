@@ -142,4 +142,106 @@ inline bool RestoredWith(std::span<const MotorConfig> motors, std::size_t i,
          });
 }
 
+// The supply both simulated backends report at rest: a charged 12 V
+// lead-acid battery's open-circuit voltage, so a healthy simulated robot
+// passes a pre-match battery check. SetPowerHealth and the physics backend's
+// SetSupplyVoltage override it.
+inline constexpr double kSimRestingSupplyV = 12.8;
+// The default supply below which a simulated backend reports brownout; the
+// physics backend's battery model ([simulation.battery] brownout_voltage_v)
+// may set another. The robot reports frc::RobotController::IsBrownedOut()
+// (HAL_GetBrownedOut), whose threshold the roboRIO 2 takes from
+// SetBrownoutVoltage ("the voltage the roboRIO will brownout and disable
+// all outputs", WPILib 2026 RobotController.h); this value is not checked
+// against the roboRIO's default.
+inline constexpr double kSimBrownoutVoltageV = 6.75;
+// The brownout flag both simulated backends report: set explicitly
+// (SetPowerHealth), or a supply below the brownout voltage, whatever set it.
+// A plain threshold with no hysteresis: the flag clears as soon as the
+// supply is back at or above it. The roboRIO's exit condition and its
+// disabling of outputs are not modelled.
+inline bool SimBrownout(bool explicit_brownout, double supply_v,
+                        double brownout_voltage_v) {
+  return explicit_brownout || supply_v < brownout_voltage_v;
+}
+// The power health a simulated backend reports (HealthSample's power fields).
+struct SimPower {
+  bool valid{};
+  double battery_v{};
+  bool brownout{};
+};
+inline void ReadPower(HealthSample& health, const SimPower& power) {
+  health.valid = power.valid;
+  health.battery_v = power.battery_v;
+  health.brownout = power.brownout;
+}
+// A simulated gateway has no CAN bus to read: the slot the gateway asks for,
+// one of `bus_count` (CanBuses of the applied config), reads kSimulated with
+// every figure 0.
+inline void ReadSimulatedCanBus(HealthSample& health, std::size_t bus_count) {
+  if (health.can_bus_index < bus_count) {
+    health.can_bus = {.read_state = CanBusReadState::kSimulated};
+  }
+}
+// The State sample of a simulated PWM output: valid, with its pulse's output,
+// or 0 while it sends no pulse, as the RoboRIO's PWM::GetSpeed() reads after
+// SetDisabled().
+inline PwmSample PwmSampleOf(const PwmRequest& request) {
+  return {request.id, true,
+          request.mode == PwmMode::kPulse ? request.output : 0.0};
+}
+// The ideal motion of a follower whose request is not neutral (its master's
+// mode, ResolveFollowers in gate.h): its master's position, velocity and
+// voltage, sign-flipped for oppose_master. SimBackend and
+// testing::SimHardware's ideal_motors() report it alike, and both report a
+// follower on a remote CANcoder at that CANcoder's reading instead
+// (REQ-DEV-47).
+inline void FollowMasterSample(const MotorConfig& follower,
+                               const MotorSample& master, MotorSample& sample) {
+  const double sign = follower.oppose_master ? -1.0 : 1.0;
+  sample.position_rot = master.position_rot * sign;
+  sample.velocity_rps = master.velocity_rps * sign;
+  sample.voltage = master.voltage * sign;
+}
+// The voltage the ideal SimBackend reports applied by a motor that follows
+// none, from the request it applies: a voltage demand as applied, 0 in every
+// other mode (not modelled) and while neutral. A follower reports its
+// master's (FollowMasterSample). testing::SimHardware reports it alike.
+inline double IdealAppliedVoltage(const MotorRequest& request) {
+  return request.mode == Mode::kVoltage ? request.demand : 0.0;
+}
+// CANcoder rotations per mechanism rotation of a motor with remote-CANcoder
+// feedback: its sensor_to_mechanism_ratio, 1 when that is not a positive
+// finite number. SimBackend turns a CANcoder by its driver's motion times
+// the driver's ratio, and reports a motor reading it over its own ratio
+// (CANcoderReading); testing::SimHardware's ideal_motors() uses it alike.
+inline double SensorToMechanism(const MotorConfig& m) {
+  return std::isfinite(m.sensor_to_mechanism_ratio) &&
+                 m.sensor_to_mechanism_ratio > 0.0
+             ? m.sensor_to_mechanism_ratio
+             : 1.0;
+}
+// The reading a simulated CAN sensor at rest starts at: a CANcoder its
+// offset_rot (its magnet at 0; reported wrapped, CANcoderAbsoluteRot), a
+// Pigeon2 its mount yaw offset_rot, negated when inverted ((raw yaw +
+// offset_rot) * sign, raw yaw 0). SimBackend starts every sensor there and
+// testing::SimHardware alike.
+inline double SimSensorStartRot(const SensorConfig& sensor) {
+  return sensor.kind == SensorKind::kPigeon2 && sensor.inverted
+             ? -sensor.offset_rot
+             : sensor.offset_rot;
+}
+// The position SimBackend starts a motor at: on a remote CANcoder, that
+// CANcoder's start over the motor's ratio (SensorToMechanism); on its rotor,
+// 0. testing::SimHardware starts it alike.
+inline double SimMotorStartRot(const Config& config, const MotorConfig& motor) {
+  if (motor.feedback != Feedback::kRemoteCANcoder) return 0.0;
+  for (const auto& sensor : config.sensors) {
+    if (sensor.id == motor.feedback_sensor_id) {
+      return SimSensorStartRot(sensor) / SensorToMechanism(motor);
+    }
+  }
+  return 0.0;
+}
+
 }  // namespace talos::hardware

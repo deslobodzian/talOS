@@ -6,9 +6,7 @@
 #include <unistd.h>
 
 #include <cerrno>
-#include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <limits>
@@ -20,75 +18,7 @@
 
 #include "talOS/memory/lock_file.h"
 #include "talOS/memory/residency.h"
-
-// The name a topic gets in the operating system's shared-memory namespace.
-//
-// POSIX defines the portable form of an shm name as an initial slash followed
-// by characters "none of which are slashes", and glibc enforces exactly that:
-// shm_open returns EINVAL on an interior slash. macOS keeps shm names in a flat
-// kernel namespace and accepts them, so a slashed topic works there and fails
-// in CI. Every talOS topic has two or three segments (talOS/NAMING.md), so the
-// mapping is not an edge case -- it is on the path of every topic in the robot.
-//
-// The separator is '.' rather than '_' because the mapping has to be
-// injective. Topic segments may contain underscores -- `driver_station`,
-// `operator_interface` -- so mapping the slash to '_' makes
-// `/hw/state/driver_station` and `/hw/state_driver/station` the same segment
-// name, which silently joins two unrelated streams. That is a worse failure
-// than either topic refusing to open. The grammar allows no '.' inside a
-// segment, so '.' cannot collide, and it costs nothing: '.' is an ordinary
-// character in /dev/shm, and the mapping preserves length so the 30-character
-// cap keeps meaning the same thing on both sides.
-//
-// Public because anything that opens a segment directly -- RTMS's unlink of a
-// closing segment, a test, a tool listing /dev/shm -- needs this name and not
-// the topic.
-inline std::string ShmObjectName(std::string_view topic, std::string_view ns) {
-  if (topic.starts_with("/~")) return std::string{topic};
-  std::string_view stripped = topic;
-  while (stripped.starts_with('/')) {
-    stripped.remove_prefix(1);
-  }
-  std::string result;
-  result.reserve(stripped.size() + 1);
-  result.push_back('/');
-  for (const char c : stripped) {
-    result.push_back(c == '/' ? '.' : c);
-  }
-  if (!ns.empty()) {
-    std::uint64_t hash = 14695981039346656037ULL;
-    const auto append = [&hash](std::string_view bytes) {
-      for (const unsigned char byte : bytes) {
-        hash ^= byte;
-        hash *= 1099511628211ULL;
-      }
-    };
-    append(ns);
-    append(std::string_view{"\0", 1});
-    append(result);
-    constexpr char hex[] = "0123456789abcdef";
-    result.assign("/~");
-    for (int shift = 60; shift >= 0; shift -= 4) {
-      result.push_back(hex[(hash >> shift) & 0xf]);
-    }
-  }
-  return result;
-}
-
-// Cache once: children inherit the same test/session namespace, while normal
-// production processes retain the readable, unnamespaced POSIX names.
-inline std::string ShmObjectName(std::string_view topic) {
-  static const std::string ns = [] {
-    if (const char* value = std::getenv("TALOS_SHM_NAMESPACE")) {
-      return std::string{value};
-    }
-    if (const char* value = std::getenv("TEST_TMPDIR")) {
-      return std::string{value};
-    }
-    return std::string{};
-  }();
-  return ShmObjectName(topic, ns);
-}
+#include "talOS/memory/shm_name.h"
 
 enum class SharedMemoryMode { CREATE, ATTACH };
 

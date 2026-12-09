@@ -15,7 +15,6 @@ studio/tests/recorded.test.tsx 1758
 talOS/bridge/hardware_node_test.cc 3490
 talOS/bridge/trust_test.cc 3556
 talOS/build/bundle_builder_test.py 2181
-talOS/configuration/config_parser.h 457
 talOS/configuration/config_test.cc 3798
 talOS/devices/devices_test.cc 3232
 talOS/devices/dynamic_action_test.cc 1621
@@ -23,15 +22,9 @@ talOS/devices/target_test.cc 3632
 talOS/devices/testing_test.cc 1970
 talOS/events/input_replay_test.cc 5582
 talOS/events/log/log_test.cc 3649
-talOS/events/log/log_writer.cc 1024
-talOS/events/log/log_writer.h 480
 talOS/events/realtime_event_loop_test.cc 2318
-talOS/hardware/config.h 674
-talOS/hardware/config_wire.h 777
-talOS/hardware/endpoint.h 429
 talOS/hardware/gateway_endpoint_test.cc 1999
 talOS/hardware/gateway_test.cc 6585
-talOS/hardware/sim_backend.h 445
 talOS/hardware/sim_physics_test.cc 5233
 talOS/introspection/names_test.cc 2556
 talOS/launcher/closed_output_test.cc 1563
@@ -42,7 +35,6 @@ talOS/launcher/session_report.py 1539
 talOS/launcher/session_report_test.py 1729
 talOS/launcher/supervision_test.cc 8692
 talOS/mechanisms/position_mechanism_test.cc 3242
-talOS/memory/shared_memory_ptr.h 449
 talOS/node/node_binary_test.cc 1994
 talOS/node/node_test.cc 2644
 talOS/node_api/node_api.h 770

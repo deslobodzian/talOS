@@ -29,7 +29,10 @@ cc_library(
         "parse_simulation.cc",
         "parse_subsystems.cc",
     ],
-    hdrs = ["config_parser.h"],
+    hdrs = [
+        "config_parser.h",
+        "simulation_config.h",
+    ],
     implementation_deps = [
         "//talOS/driver_station",
         "//talOS/introspection:names",

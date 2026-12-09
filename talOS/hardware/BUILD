@@ -112,7 +112,10 @@ cc_library(
 cc_library(
     name = "config",
     srcs = ["config.cc"],
-    hdrs = ["config.h"],
+    hdrs = [
+        "config.h",
+        "fixed_containers.h",
+    ],
     visibility = ["//visibility:public"],
     deps = ["//talOS/driver_station"],
 )

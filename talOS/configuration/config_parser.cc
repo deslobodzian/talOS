@@ -613,4 +613,39 @@ std::vector<std::string> SubsystemKeyFiles(const std::string& path,
   return out;
 }
 
+std::vector<std::string> TargetPolicy::Sources() const {
+  std::vector<std::string> out;
+  for (const auto* mode : {&teleop, &autonomous, &test}) {
+    for (const auto& source : *mode) {
+      if (std::find(out.begin(), out.end(), source) == out.end()) {
+        out.push_back(source);
+      }
+    }
+  }
+  return out;
+}
+
+const hardware::Devices* RobotConfig::GetDevices(
+    const std::string& subsystem) const {
+  const auto it = subsystems.find(subsystem);
+  if (it != subsystems.end()) return &it->second;
+  return nullptr;
+}
+
+const toml::table* RobotConfig::GetSubsystemTable(
+    const std::string& subsystem, const std::string& section) const {
+  if (const auto* subs = toml_data["subsystems"].as_table()) {
+    if (const auto* sub = (*subs)[subsystem].as_table()) {
+      if (section.empty()) return sub;
+      return (*sub)[section].as_table();
+    }
+  }
+  return nullptr;
+}
+
+const TargetPolicy& RobotConfig::TargetsFor(std::string_view subsystem) const {
+  const auto it = subsystem_targets.find(subsystem);
+  return it != subsystem_targets.end() ? it->second : targets;
+}
+
 }  // namespace talos::config

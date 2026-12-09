@@ -1,15 +1,16 @@
 #include "talOS/events/log/log_writer.h"
 
 #include <algorithm>
-#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cstring>
-#include <ctime>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
-#include "talOS/process/process.h"
+#include "talOS/events/log/log_writer_internal.h"
 
 namespace talos::event::log {
 
@@ -48,91 +49,6 @@ std::chrono::nanoseconds ParseLogWindowUs(const std::string& value) {
   return std::chrono::microseconds{static_cast<std::int64_t>(us)};
 }
 
-#if defined(__APPLE__)
-
-LogWriter::Wakeup::Wakeup() noexcept
-    : semaphore_{::dispatch_semaphore_create(0)} {}
-
-LogWriter::Wakeup::~Wakeup() { ::dispatch_release(semaphore_); }
-
-void LogWriter::Wakeup::post() noexcept {
-  ::dispatch_semaphore_signal(semaphore_);
-}
-
-void LogWriter::Wakeup::wait_until(
-    std::chrono::steady_clock::time_point deadline) noexcept {
-  const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
-      deadline - std::chrono::steady_clock::now());
-  ::dispatch_semaphore_wait(
-      semaphore_, remaining.count() <= 0
-                      ? DISPATCH_TIME_NOW
-                      : ::dispatch_time(DISPATCH_TIME_NOW, remaining.count()));
-}
-
-bool LogWriter::Wakeup::try_wait() noexcept {
-  return ::dispatch_semaphore_wait(semaphore_, DISPATCH_TIME_NOW) == 0;
-}
-
-void LogWriter::Wakeup::wait() noexcept {
-  ::dispatch_semaphore_wait(semaphore_, DISPATCH_TIME_FOREVER);
-}
-
-#else
-
-LogWriter::Wakeup::Wakeup() noexcept { ::sem_init(&semaphore_, 0, 0); }
-
-LogWriter::Wakeup::~Wakeup() { ::sem_destroy(&semaphore_); }
-
-void LogWriter::Wakeup::post() noexcept { ::sem_post(&semaphore_); }
-
-void LogWriter::Wakeup::wait_until(
-    std::chrono::steady_clock::time_point deadline) noexcept {
-  const auto to_timespec = [](std::int64_t ns) {
-    timespec at{};
-    at.tv_sec = static_cast<std::time_t>(ns / 1'000'000'000);
-    at.tv_nsec = static_cast<long>(ns % 1'000'000'000);
-    return at;
-  };
-#if defined(__GLIBC__) && \
-    (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 30))
-  // steady_clock is CLOCK_MONOTONIC here, so a wall-clock step cannot stretch
-  // the wait past the periodic sync.
-  const timespec at =
-      to_timespec(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                      deadline.time_since_epoch())
-                      .count());
-  while (::sem_clockwait(&semaphore_, CLOCK_MONOTONIC, &at) != 0 &&
-         errno == EINTR) {
-  }
-#else
-  // No sem_clockwait: the same remaining time, against the realtime clock.
-  timespec now{};
-  ::clock_gettime(CLOCK_REALTIME, &now);
-  const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
-      deadline - std::chrono::steady_clock::now());
-  const timespec at = to_timespec(
-      std::max<std::int64_t>(remaining.count(), 0) +
-      static_cast<std::int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec);
-  while (::sem_timedwait(&semaphore_, &at) != 0 && errno == EINTR) {
-  }
-#endif
-}
-
-bool LogWriter::Wakeup::try_wait() noexcept {
-  int result = 0;
-  do {
-    result = ::sem_trywait(&semaphore_);
-  } while (result != 0 && errno == EINTR);
-  return result == 0;
-}
-
-void LogWriter::Wakeup::wait() noexcept {
-  while (::sem_wait(&semaphore_) != 0 && errno == EINTR) {
-  }
-}
-
-#endif
-
 LogWriter::State::State(std::string path, LogFileSinkOps ops)
     : sink{std::move(path), std::move(ops)} {}
 
@@ -170,6 +86,8 @@ LogWriter::LogWriter(std::string_view path, std::string_view process_name,
                 Options{buffer_bytes, 1, /*background=*/false}, session_id} {}
 
 LogWriter::~LogWriter() = default;
+LogWriter::LogWriter(LogWriter&& other) noexcept = default;
+LogWriter& LogWriter::operator=(LogWriter&& other) noexcept = default;
 
 std::uint64_t LogWriter::session_id() const noexcept {
   return state_ ? state_->session_id : 0;
@@ -192,27 +110,6 @@ LogWriter::State::~State() {
   sink.close();
 }
 
-// Runs on the writer thread (or inline when background is off). Never throws:
-// a failed write is recorded and the chunk is dropped rather than retried
-// forever, because the loop it serves cannot wait.
-void LogWriter::State::write_chunk(Chunk& chunk) noexcept {
-  const std::size_t size = options.background
-                               ? chunk.committed.load(std::memory_order_acquire)
-                               : chunk.used;
-
-  if (sink.failed() || size == 0) return;
-  if (options.background && options.before_write) options.before_write();
-  // The chunk's segment is read only once it holds records: the producer set
-  // it before committing the first.
-  if (chunk.written == 0 && chunk.segment != sink.file_segment()) {
-    sink.rotate_to(chunk.segment);
-    if (sink.failed()) return;
-  }
-
-  chunk.written +=
-      sink.write_bytes(chunk.data.data() + chunk.written, size - chunk.written);
-}
-
 void LogWriter::State::discard_buffered() noexcept {
   pre_start_sync.clear();
   for (Chunk& chunk : pool) {
@@ -227,10 +124,6 @@ void LogWriter::State::discard_buffered() noexcept {
   segment = 0;
   segment_used = 0;
   segment_first_ns = 0;
-}
-
-void LogWriter::State::sync(bool durable) noexcept {
-  sink.sync(durable, capture_error.load() == CaptureError::BYTE_CAP);
 }
 
 void LogWriter::State::submit_active() noexcept {
@@ -578,177 +471,6 @@ void LogWriter::State::drain() noexcept {
   // the worker's periodic one, which also runs under this mutex.
   std::lock_guard lock{mutex};
   sync(/*durable=*/true);
-}
-
-std::chrono::steady_clock::time_point LogWriter::State::now() const noexcept {
-  return options.clock != nullptr ? options.clock->now()
-                                  : std::chrono::steady_clock::now();
-}
-
-void LogWriter::State::sleep_until(
-    std::chrono::steady_clock::time_point deadline, bool idle) noexcept {
-  if (options.clock == nullptr) {
-    wake.wait_until(deadline);
-    return;
-  }
-  // A post already made ends the sleep at once, as the timed wait's would.
-  if (wake.try_wait()) return;
-  options.clock->asleep(deadline, idle);
-  wake.wait();
-  options.clock->awake();
-}
-
-void LogWriter::State::start_writer() {
-  if (writer.joinable()) return;
-
-  State* raw = this;
-  if (options.clock != nullptr) {
-    options.clock->attach([raw] { raw->wake.post(); });
-  }
-  writer = std::thread{[raw] {
-    process::ConfigureBackgroundThread();
-    // Before any chunk, so the prefix leads the file. Records handed over
-    // meanwhile wait in the pool; the producer never waits for this.
-    raw->sink.open_file();
-    std::unique_lock lock{raw->mutex};
-    raw->file_ready = true;
-    raw->chunk_ready.notify_all();
-    // The last wait was a timed one (see the sleep below), and the last
-    // record write was one such a wait held back.
-    bool timed = false;
-    bool streaming = false;
-
-    for (;;) {
-      const auto now = raw->now();
-      const auto next = raw->completed.load(std::memory_order_relaxed);
-      const bool submitted =
-          next != raw->submitted.load(std::memory_order_seq_cst);
-      // The oldest chunk not yet completed: a handed-over one, else the one
-      // the producer is filling.
-      Chunk* chunk = &raw->pool[next % raw->pool.size()];
-      // A failed writer drops what is left (write_chunk), so it has nothing
-      // to wait for.
-      const bool unwritten =
-          !raw->sink.failed() &&
-          chunk->committed.load(std::memory_order_seq_cst) > chunk->written;
-      const bool suppress_periodic_sync =
-          raw->stopping.load(std::memory_order_acquire) ||
-          raw->flushing.load(std::memory_order_acquire);
-      const bool sync_due =
-          !suppress_periodic_sync &&
-          now - raw->sink.last_sync() >= raw->options.sync_interval;
-      const bool write_due =
-          unwritten && (!raw->last_write ||
-                        now - *raw->last_write >= raw->options.write_interval);
-
-      if (submitted || write_due || sync_due) {
-        // The mutex is never held across the write, so a slow disk cannot
-        // make the loop thread's hand-off block behind it.
-        lock.unlock();
-        raw->write_chunk(*chunk);
-        lock.lock();
-        // A sync with nothing to write opens no write window.
-        if (submitted || unwritten) raw->last_write = now;
-        // Records are streaming when the write was one a timed wait held
-        // back; a record written at once found the writer idle.
-        if (unwritten && !submitted) streaming = timed;
-        timed = false;
-
-        if (submitted) {
-          chunk->committed.store(0, std::memory_order_relaxed);
-          chunk->written = 0;
-          raw->completed.store(next + 1, std::memory_order_release);
-          raw->chunk_ready.notify_all();
-        }
-        if (sync_due && !raw->stopping.load(std::memory_order_acquire) &&
-            !raw->flushing.load(std::memory_order_acquire)) {
-          raw->sync(/*durable=*/false);
-        }
-        continue;
-      }
-      if (raw->options.before_stop_check) {
-        raw->options.before_stop_check(raw->stopping);
-      }
-      if (raw->stopping.load(std::memory_order_seq_cst)) {
-        // The owner hands over its last chunk before it sets stopping
-        // (~State: submit_active, then stop_writer), so a hand-off this
-        // pass's read of `submitted` missed is visible now: write it on
-        // another pass rather than return without it.
-        if (raw->submitted.load(std::memory_order_seq_cst) != next) continue;
-        return;
-      }
-      if (raw->flushing.load(std::memory_order_acquire)) {
-        // drain() will durable-sync once every submitted chunk is written and
-        // notify `flush_cv` when it finishes (or when wait_written() needs a
-        // newly submitted chunk drained). Park on `flush_cv` under `mutex`
-        // rather than polling `wake` against an already-elapsed sync_interval.
-        streaming = false;
-        timed = false;
-        raw->flush_cv.wait(lock, [&] {
-          return !raw->flushing.load(std::memory_order_acquire) ||
-                 raw->stopping.load(std::memory_order_seq_cst) ||
-                 raw->submitted.load(std::memory_order_seq_cst) != next;
-        });
-        continue;
-      }
-
-      // Sleep, without the mutex. A record that arrived within
-      // write_interval of the last write waits for the next write to be
-      // due; while records are streaming (the last write was such a wait's)
-      // the writer also sleeps until then without telling the producer it
-      // is idle, so a steady stream is written once per write_interval and
-      // its records never post (a hand-off always does, so a full chunk is
-      // written at once). Otherwise, with nothing to write, the
-      // writer sleeps until a hand-off or a new record (the producer posts
-      // when it finds the writer idle, and that record is written at once),
-      // flush()/destruction (which always post), or the next periodic sync,
-      // so a record sparser than write_interval costs one wakeup. A post
-      // that lands before the wait is kept by the semaphore, so none is
-      // lost; a stale one only makes the next wait return at once and the
-      // loop check again.
-      const auto sync_at = raw->sink.last_sync() + raw->options.sync_interval;
-      // A writer that has never written has nothing unwritten and no
-      // stream here (an unwritten record would have been due above).
-      const auto write_at =
-          raw->last_write.value_or(now) + raw->options.write_interval;
-      lock.unlock();
-      if (unwritten || (streaming && now < write_at)) {
-        timed = true;
-        const auto deadline = std::min(write_at, sync_at);
-        if (raw->options.before_timed_wait) {
-          raw->options.before_timed_wait(deadline - now);
-        }
-        raw->sleep_until(deadline, /*idle=*/false);
-        raw->wakeups.fetch_add(1, std::memory_order_relaxed);
-      } else {
-        // An empty timed wake ends the stream: the next record finds the
-        // writer idle and is written at once, with no timed wait after it.
-        streaming = false;
-        timed = false;
-        raw->writer_idle.store(true, std::memory_order_seq_cst);
-        if (raw->completed.load() == raw->submitted.load() &&
-            (raw->sink.failed() ||
-             chunk->committed.load(std::memory_order_seq_cst) ==
-                 chunk->written) &&
-            !raw->stopping.load()) {
-          raw->sleep_until(sync_at, /*idle=*/true);
-          raw->wakeups.fetch_add(1, std::memory_order_relaxed);
-        }
-        raw->writer_idle.store(false, std::memory_order_seq_cst);
-      }
-      lock.lock();
-    }
-  }};
-}
-
-void LogWriter::State::stop_writer() noexcept {
-  if (!writer.joinable()) {
-    return;
-  }
-
-  stopping.store(true, std::memory_order_seq_cst);
-  wake.post();
-  writer.join();
 }
 
 void LogWriter::start(const Manifest& manifest, MonotonicTime start_time) {
