@@ -2,24 +2,33 @@
 //
 // Evaluates cubic Hermite spatial paths, forward/backward curvature & traction
 // speed limits, per-wheel grip utilization (FL/FR/RL/RR) with load transfer,
-// stop dwells, obstacle clearances, and spatial action markers so the UI works
-// cleanly without a live C++ backend — always labeled
-// `Demo mode — local C++ solver not attached`.
+// monotonic timestamps `t_s` including stop dwells, obstacle clearances,
+// spatial action markers, offline Choreo import, and multi-step routine
+// evaluation so the UI works cleanly without a live C++ backend — always
+// labeled `Demo mode — local C++ solver not attached`.
 
+import type {AutoApiClient} from './api_client';
+import {
+  evaluateRoutineOffline,
+  importChoreoOffline,
+} from './demo_routine_eval';
 import {
   clamp,
+  DEFAULT_ROBOT_FOOTPRINT,
   effectiveWaypointTangent,
   lerpAngleRad,
   ROBOT_HALF_LENGTH_M,
   sampleAtArcLength,
+  shortestAngleDelta,
   transformAngleForAlliance,
   transformPointForAlliance,
   WHEEL_OFFSETS_M,
 } from './field_math';
-import {canonicalizePathSpec, pathSpecHash, sha256Hex} from './path_schema';
+import {canonicalizePathSpec, sha256Hex} from './path_schema';
 import {validateAndDiffRoutine} from './routine_grammar';
 import type {
   Alliance,
+  AllianceFlip,
   DynamicsSummary,
   EvaluateRequest,
   EvaluateResponse,
@@ -28,16 +37,28 @@ import type {
   EvaluatedSample,
   EvaluationWarning,
   FieldDimensions,
+  ImportChoreoRequest,
+  ImportChoreoResponse,
+  PathDeleteRequest,
+  PathDeleteResponse,
+  PathRenameRequest,
+  PathRenameResponse,
   PathSaveRequest,
   PathSaveResponse,
   ProjectResponse,
   RobotManifestResponse,
+  RoutineEvaluateRequest,
+  RoutineEvaluateResponse,
+  RoutineSaveRequest,
+  RoutineSaveResponse,
   RoutineValidateRequest,
   RoutineValidateResponse,
   SpatialPathSpec,
 } from './types';
 
 const GRAVITY_MPS2 = 9.80665;
+const MIN_EVAL_SPEED_MPS = 0.15;
+const AUTONOMOUS_BUDGET_S = 15.0;
 
 export const DEMO_FIELD: FieldDimensions = {
   length_m: 16.5,
@@ -63,18 +84,66 @@ const DEMO_CYCLE_PATH: SpatialPathSpec = {
   name: 'center_cycle',
   sample_spacing_m: 0.1,
   default_corridor_m: 0.42,
-  default_max_speed_mps: 2.8,
-  default_max_accel_mps2: 2.6,
+  default_max_speed_mps: 3.2,
+  default_max_accel_mps2: 3.0,
   waypoints: [
-    {x_m: 1.8, y_m: 4.1, heading_rad: 0.0, tangent_rad: 0.55, tangent_strength: 1.5, stop: true, stop_dwell_s: 0.35},
-    {x_m: 4.8, y_m: 6.1, heading_rad: 0.15, tangent_rad: 0.18, tangent_strength: 1.6},
-    {x_m: 8.6, y_m: 6.2, heading_rad: 0.0, tangent_rad: -0.35, tangent_strength: 1.6, stop: true, stop_dwell_s: 0.45},
-    {x_m: 11.4, y_m: 3.9, heading_rad: -1.8, tangent_rad: -1.85, tangent_strength: 1.6},
-    {x_m: 7.4, y_m: 1.9, heading_rad: Math.PI, tangent_rad: 2.95, tangent_strength: 1.7},
-    {x_m: 2.1, y_m: 2.2, heading_rad: Math.PI, tangent_rad: Math.PI, tangent_strength: 1.4, stop: true, stop_dwell_s: 0.4},
+    {
+      x_m: 1.8,
+      y_m: 4.1,
+      heading_rad: 0.0,
+      tangent_rad: 0.55,
+      tangent_strength: 1.5,
+      stop: true,
+      stop_dwell_s: 0.35,
+    },
+    {
+      x_m: 4.8,
+      y_m: 6.1,
+      heading_rad: 0.15,
+      tangent_rad: 0.18,
+      tangent_strength: 1.6,
+    },
+    {
+      x_m: 8.6,
+      y_m: 6.2,
+      heading_rad: 0.0,
+      tangent_rad: -0.35,
+      tangent_strength: 1.6,
+      stop: true,
+      stop_dwell_s: 0.45,
+    },
+    {
+      x_m: 11.4,
+      y_m: 3.9,
+      heading_rad: -1.8,
+      tangent_rad: -1.85,
+      tangent_strength: 1.6,
+    },
+    {
+      x_m: 7.4,
+      y_m: 1.9,
+      heading_rad: Math.PI,
+      tangent_rad: 2.95,
+      tangent_strength: 1.7,
+    },
+    {
+      x_m: 2.1,
+      y_m: 2.2,
+      heading_rad: Math.PI,
+      tangent_rad: Math.PI,
+      tangent_strength: 1.4,
+      stop: true,
+      stop_dwell_s: 0.4,
+    },
   ],
   zones: [
-    {name: 'pickup_approach', s_start_m: 5.5, s_end_m: 8.2, max_speed_mps: 2.2, corridor_m: 0.28},
+    {
+      name: 'pickup_approach',
+      s_start_m: 5.5,
+      s_end_m: 8.2,
+      max_speed_mps: 2.2,
+      corridor_m: 0.28,
+    },
   ],
   obstacles: [
     {name: 'center_pillar', x_m: 6.1, y_m: 4.1, radius_m: 0.48},
@@ -92,31 +161,58 @@ const DEMO_SPRINT_PATH: SpatialPathSpec = {
   name: 'side_sprint',
   sample_spacing_m: 0.1,
   default_corridor_m: 0.4,
-  default_max_speed_mps: 5.2,
-  default_max_accel_mps2: 6.4,
+  default_max_speed_mps: 4.8,
+  default_max_accel_mps2: 6.0,
   waypoints: [
-    {x_m: 1.7, y_m: 6.6, heading_rad: 0.0, tangent_rad: 0.0, tangent_strength: 1.3, stop: true, stop_dwell_s: 0.15},
-    {x_m: 5.8, y_m: 6.8, heading_rad: 0.0, tangent_rad: -0.1, tangent_strength: 1.2},
-    {x_m: 6.7, y_m: 5.2, heading_rad: -1.4, tangent_rad: -1.6, tangent_strength: 0.85},
-    {x_m: 4.4, y_m: 4.7, heading_rad: Math.PI, tangent_rad: Math.PI, tangent_strength: 1.1, stop: true, stop_dwell_s: 0.3},
+    {
+      x_m: 1.7,
+      y_m: 6.6,
+      heading_rad: 0.0,
+      tangent_rad: 0.0,
+      tangent_strength: 1.3,
+      stop: true,
+      stop_dwell_s: 0.15,
+    },
+    {
+      x_m: 5.8,
+      y_m: 6.8,
+      heading_rad: 0.0,
+      tangent_rad: -0.1,
+      tangent_strength: 1.2,
+    },
+    {
+      x_m: 6.7,
+      y_m: 5.2,
+      heading_rad: -1.4,
+      tangent_rad: -1.6,
+      tangent_strength: 0.85,
+    },
+    {
+      x_m: 4.4,
+      y_m: 4.7,
+      heading_rad: Math.PI,
+      tangent_rad: Math.PI,
+      tangent_strength: 1.1,
+      stop: true,
+      stop_dwell_s: 0.3,
+    },
   ],
   zones: [],
-  obstacles: [
-    {name: 'center_pillar', x_m: 5.6, y_m: 5.6, radius_m: 0.42},
-  ],
+  obstacles: [{name: 'center_pillar', x_m: 5.6, y_m: 5.6, radius_m: 0.42}],
   events: [
     {name: 'intake_open', s_m: 2.2, action: 'intake_on'},
     {name: 'launch_now', s_m: 7.4, action: 'launch_piece'},
   ],
 };
 
-const DEMO_AUTONOMOUS_TOML = `# Autonomous routine table for the bench swerve robot.
-# Comments in this file are preserved verbatim when generating diffs.
+const DEMO_AUTONOMOUS_TOML = `# Demo autonomous routine table.
+# Comments are preserved verbatim in unified diffs.
 
-[subsystem.autonomous]
+[subsystem]
+name = "autonomous"
 default_routine = "center_two_cycle"
+routines = ["center_two_cycle", "side_fast_lane"]
 
-# Primary match routine: leave start wall, collect, return, launch.
 [subsystem.routine.center_two_cycle]
 start_x_m = 1.800
 start_y_m = 4.100
@@ -128,7 +224,6 @@ steps = [
   "stop intake_on",
 ]
 
-# Fast lane routine for tight cycle time budgets.
 [subsystem.routine.side_fast_lane]
 start_x_m = 1.700
 start_y_m = 6.600
@@ -150,17 +245,23 @@ export function createDemoProject(): ProjectResponse {
     config_sha256: '',
     field: {...DEMO_FIELD},
     dynamics: {...DEMO_DYNAMICS},
+    robot_footprint: structuredClone(DEFAULT_ROBOT_FOOTPRINT),
+    subsystems: ['arm', 'autonomous', 'drivetrain', 'intake', 'launcher'],
+    apriltags: [],
+    load_warnings: [],
     paths: [
       {
         name: DEMO_CYCLE_PATH.name,
-        file_path: 'paths/center_cycle.path.json',
+        file_path: 'trajectories/center_cycle.path.json',
         sha256: sha256Hex(cycleJson),
+        canonical_json: cycleJson,
         spec: structuredClone(DEMO_CYCLE_PATH),
       },
       {
         name: DEMO_SPRINT_PATH.name,
-        file_path: 'paths/side_sprint.path.json',
+        file_path: 'trajectories/side_sprint.path.json',
         sha256: sha256Hex(sprintJson),
+        canonical_json: sprintJson,
         spec: structuredClone(DEMO_SPRINT_PATH),
       },
     ],
@@ -184,17 +285,42 @@ export function createDemoProject(): ProjectResponse {
     poses: [
       {name: 'start_center', x_m: 1.8, y_m: 4.1, yaw_rad: 0.0},
       {name: 'start_north', x_m: 1.7, y_m: 6.6, yaw_rad: 0.0},
-      {name: 'pickup_north', x_m: 7.4, y_m: 5.7, yaw_rad: 0.0},
-      {name: 'score_south', x_m: 2.1, y_m: 2.7, yaw_rad: Math.PI},
+      {name: 'pickup_north', x_m: 8.6, y_m: 6.2, yaw_rad: 0.0},
+      {name: 'score_south', x_m: 2.1, y_m: 2.2, yaw_rad: Math.PI},
     ],
     actions: [
-      {name: 'intake_on', subsystem: 'intake', source: 'auto', summary: 'Run intake roller at capture speed'},
-      {name: 'intake_off', subsystem: 'intake', source: 'auto', summary: 'Coast intake roller to neutral'},
-      {name: 'arm_ready', subsystem: 'arm', source: 'auto', summary: 'Move arm to launch elevation'},
-      {name: 'arm_stow', subsystem: 'arm', source: 'auto', summary: 'Return arm to travel clearance'},
-      {name: 'launch_piece', subsystem: 'launcher', source: 'auto', summary: 'Spin flywheel and feed piece'},
+      {
+        name: 'intake_on',
+        kind: 'toml',
+        subsystem: 'intake',
+        source: 'auto',
+        summary: 'Run intake roller at capture speed',
+      },
+      {
+        name: 'intake_off',
+        kind: 'toml',
+        subsystem: 'intake',
+        source: 'auto',
+        summary: 'Coast intake roller to neutral',
+      },
+      {
+        name: 'arm_ready',
+        kind: 'toml',
+        subsystem: 'arm',
+        source: 'auto',
+        summary: 'Move arm to launch elevation',
+        default_timeout_s: 0.6,
+      },
+      {
+        name: 'launch_piece',
+        kind: 'cpp',
+        subsystem: 'launcher',
+        source: 'auto',
+        summary: 'Spin flywheel and feed piece',
+        default_timeout_s: 1.2,
+      },
     ],
-    autonomous_toml_path: 'configuration/autonomous.toml',
+    autonomous_toml_path: 'subsystems/autonomous.toml',
     autonomous_toml_text: DEMO_AUTONOMOUS_TOML,
     autonomous_toml_sha256: sha256Hex(DEMO_AUTONOMOUS_TOML),
   };
@@ -247,14 +373,17 @@ export function evaluatePathOffline(
   field: FieldDimensions,
   baseDynamics: DynamicsSummary,
   dynamicsOverride?: Partial<DynamicsSummary>,
+  flip: AllianceFlip = 'rotate',
 ): EvaluateResponse {
   if (!spec.waypoints || spec.waypoints.length < 2) {
-    return {ok: false, error: 'Path requires at least 2 waypoints to evaluate.'};
+    return {
+      ok: false,
+      error: 'Path requires at least 2 waypoints to evaluate.',
+    };
   }
   const dyn: DynamicsSummary = {...baseDynamics, ...dynamicsOverride};
   const spacing = clamp(spec.sample_spacing_m || 0.1, 0.02, 1.0);
 
-  // 1. Sample cubic Hermite geometry in Blue-origin, then map to active alliance.
   const raw: RawPoint[] = [];
   let cumulativeS = 0;
 
@@ -280,13 +409,15 @@ export function evaluatePathOffline(
       const ex = evalCubicHermite(w0.x_m, mx0, w1.x_m, mx1, u);
       const ey = evalCubicHermite(w0.y_m, my0, w1.y_m, my1, u);
       const speedParam = Math.hypot(ex.dp, ey.dp);
-      const curvature =
+      const rawCurv =
         speedParam > 1e-4
-          ? (ex.dp * ey.ddp - ey.dp * ex.ddp) / (speedParam * speedParam * speedParam)
+          ? (ex.dp * ey.ddp - ey.dp * ex.ddp) /
+            (speedParam * speedParam * speedParam)
           : 0;
+      const curvature = alliance === 'red' && flip === 'mirror' ? -rawCurv : rawCurv;
       const heading = lerpAngleRad(w0.heading_rad, w1.heading_rad, u);
-      const pt = transformPointForAlliance(ex.p, ey.p, alliance, field);
-      const alignedHeading = transformAngleForAlliance(heading, alliance);
+      const pt = transformPointForAlliance(ex.p, ey.p, alliance, field, flip);
+      const alignedHeading = transformAngleForAlliance(heading, alliance, flip);
 
       if (raw.length > 0) {
         const prev = raw[raw.length - 1];
@@ -298,12 +429,11 @@ export function evaluatePathOffline(
       const stopHere =
         (isStartWp && Boolean(w0.stop)) ||
         (isEndWp && (Boolean(w1.stop) || seg === spec.waypoints.length - 2));
-      const dwell =
-        isStartWp
-          ? w0.stop_dwell_s ?? 0
-          : isEndWp
-            ? w1.stop_dwell_s ?? 0
-            : 0;
+      const dwell = isStartWp
+        ? w0.stop_dwell_s ?? 0
+        : isEndWp
+          ? w1.stop_dwell_s ?? 0
+          : 0;
 
       raw.push({
         s_m: cumulativeS,
@@ -320,10 +450,8 @@ export function evaluatePathOffline(
   const n = raw.length;
   const totalLength = raw[n - 1]?.s_m ?? 0;
 
-  // 2. Physical limits from dynamics + zone constraints.
   const mu = clamp(dyn.traction_coefficient, 0.2, 2.0);
   const tractionAccelMax = mu * GRAVITY_MPS2;
-  // Approximate swerve free-speed ceiling from wheel radius, gear ratio, nominal V.
   const motorFreeRps = (dyn.nominal_voltage_v / 12.0) * 100.0;
   const physicalMaxSpeed =
     (motorFreeRps / Math.max(1.0, dyn.drive_gear_ratio)) *
@@ -339,12 +467,15 @@ export function evaluatePathOffline(
     let zoneAccel = spec.default_max_accel_mps2;
     for (const z of spec.zones) {
       if (s >= z.s_start_m && s <= z.s_end_m) {
-        if (z.max_speed_mps !== undefined) zoneSpeed = Math.min(zoneSpeed, z.max_speed_mps);
-        if (z.max_accel_mps2 !== undefined) zoneAccel = Math.min(zoneAccel, z.max_accel_mps2);
+        if (z.max_speed_mps !== undefined) {
+          zoneSpeed = Math.min(zoneSpeed, z.max_speed_mps);
+        }
+        if (z.max_accel_mps2 !== undefined) {
+          zoneAccel = Math.min(zoneAccel, z.max_accel_mps2);
+        }
       }
     }
     reqSpeed[i] = zoneSpeed;
-    // Lateral traction limit at curvature k: v_lat <= sqrt(0.88 * mu * g / |k|)
     const absK = Math.abs(raw[i].curvature_radpm);
     const curveLimit =
       absK > 1e-4 ? Math.sqrt((0.88 * tractionAccelMax) / absK) : physicalMaxSpeed;
@@ -352,7 +483,6 @@ export function evaluatePathOffline(
     accelCap[i] = Math.min(zoneAccel, tractionAccelMax * 0.92);
   }
 
-  // Forward / backward velocity pass respecting stops & accel caps.
   const speed = new Float64Array(n);
   let clampedSamples = 0;
   for (let i = 0; i < n; i++) {
@@ -375,18 +505,17 @@ export function evaluatePathOffline(
     if (vReach < speed[i]) speed[i] = vReach;
   }
 
-  // 3. Per-wheel grip utilization, voltage sag, and cycle duration.
   const samples: EvaluatedSample[] = [];
   const warnings: EvaluationWarning[] = [];
-  let durationS = 0;
+  let tCursorS = 0;
   let maxRequested = 0;
   let maxActual = 0;
   let maxGrip = 0;
   let gripWarnEmitted = false;
   let clampWarnEmitted = false;
 
-  const wheelbaseHalf = 0.29;
-  const trackHalf = 0.29;
+  const wheelbaseHalf = 0.3;
+  const trackHalf = 0.3;
   const cgH = clamp(dyn.cg_height_m, 0.05, 0.8);
 
   for (let i = 0; i < n; i++) {
@@ -396,23 +525,25 @@ export function evaluatePathOffline(
     maxActual = Math.max(maxActual, v);
 
     let aLong = 0;
+    let omegaRadps = 0;
     if (i > 0) {
       const ds = Math.max(1e-5, p.s_m - raw[i - 1].s_m);
-      const vAvg = Math.max(0.18, 0.5 * (v + speed[i - 1]));
-      durationS += ds / vAvg;
+      const travelDt = (2 * ds) / Math.max(speed[i - 1] + v, MIN_EVAL_SPEED_MPS);
+      tCursorS += travelDt;
+      if (p.dwell_s > 0) tCursorS += p.dwell_s;
       aLong = (v * v - speed[i - 1] * speed[i - 1]) / (2 * ds);
+      const dPsi = shortestAngleDelta(raw[i - 1].heading_rad, p.heading_rad);
+      omegaRadps = (dPsi / ds) * v;
     }
-    if (p.dwell_s > 0) durationS += p.dwell_s;
 
-    // Requested lateral demand uses the requested speed if steeper than actual
-    // slightly blended so aggressive requests clearly surface wheel load.
-    const vForGrip = Math.min(reqSpeed[i], v * 1.06 + (reqSpeed[i] > dynLimit[i] ? 0.35 : 0));
+    const vForGrip = Math.min(
+      reqSpeed[i],
+      v * 1.06 + (reqSpeed[i] > dynLimit[i] ? 0.35 : 0),
+    );
     const aLat = vForGrip * vForGrip * p.curvature_radpm;
     const totalAcc = Math.hypot(aLong, aLat);
     const baseUtil = totalAcc / tractionAccelMax;
 
-    // Load transfer across FL, FR, RL, RR: unloading a wheel lowers its normal
-    // force and increases its grip utilization ratio.
     const wheelGrip: [number, number, number, number] = [0, 0, 0, 0];
     for (let w = 0; w < 4; w++) {
       const [wx, wy] = WHEEL_OFFSETS_M[w];
@@ -432,9 +563,17 @@ export function evaluatePathOffline(
 
     const totalCurrent =
       dyn.non_drive_current_a +
-      Math.min(4 * dyn.supply_limit_a, (Math.abs(aLong) * dyn.mass_kg * v) / Math.max(6, dyn.nominal_voltage_v) + 12);
+      Math.min(
+        4 * dyn.supply_limit_a,
+        (Math.abs(aLong) * dyn.mass_kg * v) / Math.max(6, dyn.nominal_voltage_v) +
+          12,
+      );
     const voltageV = Number(
-      clamp(dyn.nominal_voltage_v - totalCurrent * dyn.internal_resistance_ohm, 7.5, dyn.nominal_voltage_v).toFixed(2),
+      clamp(
+        dyn.nominal_voltage_v - totalCurrent * dyn.internal_resistance_ohm,
+        7.5,
+        dyn.nominal_voltage_v,
+      ).toFixed(2),
     );
 
     if (!gripWarnEmitted && maxGrip > 1.0) {
@@ -456,64 +595,88 @@ export function evaluatePathOffline(
 
     samples.push({
       s_m: Number(p.s_m.toFixed(4)),
+      t_s: Number(tCursorS.toFixed(4)),
       x_m: Number(p.x_m.toFixed(4)),
       y_m: Number(p.y_m.toFixed(4)),
       heading_rad: Number(p.heading_rad.toFixed(5)),
       curvature_radpm: Number(p.curvature_radpm.toFixed(4)),
       speed_mps: Number(v.toFixed(3)),
       speed_limit_mps: Number(dynLimit[i].toFixed(3)),
+      accel_mps2: Number(aLong.toFixed(3)),
+      omega_radps: Number(omegaRadps.toFixed(3)),
       wheel_grip: wheelGrip,
       voltage_v: voltageV,
     });
+
+    // Match C++ `spatial_path_eval.cc`: sample 0 stays at t_s = 0 while start
+    // dwell delays departure to sample 1.
+    if (i === 0 && n > 1 && p.dwell_s > 0) {
+      tCursorS += p.dwell_s;
+    }
   }
 
-  // 4. Spatial action markers mapped to field coordinates.
   const markers: EvaluatedMarker[] = spec.events.map(ev => {
     const clampedS = clamp(ev.s_m, 0, totalLength);
     const s = sampleAtArcLength(samples, clampedS);
     return {
       name: ev.name,
       s_m: clampedS,
+      t_s: s?.t_s ?? 0,
       x_m: s?.x_m ?? 0,
       y_m: s?.y_m ?? 0,
+      action: ev.action,
     };
   });
 
-  // 5. Obstacle minimum clearance against robot circumscribed radius.
   const robotRadius = ROBOT_HALF_LENGTH_M * Math.SQRT2 * 0.88;
   const obstacles: EvaluatedObstacle[] = spec.obstacles.map(obs => {
-    const obsPt = transformPointForAlliance(obs.x_m, obs.y_m, alliance, field);
+    const obsPt = transformPointForAlliance(
+      obs.x_m,
+      obs.y_m,
+      alliance,
+      field,
+      flip,
+    );
     let minClear = Infinity;
+    let worstS = 0;
     for (const s of samples) {
-      const dist = Math.hypot(s.x_m - obsPt.x_m, s.y_m - obsPt.y_m) - obs.radius_m - robotRadius;
-      if (dist < minClear) minClear = dist;
+      const dist =
+        Math.hypot(s.x_m - obsPt.x_m, s.y_m - obsPt.y_m) -
+        obs.radius_m -
+        robotRadius;
+      if (dist < minClear) {
+        minClear = dist;
+        worstS = s.s_m;
+      }
     }
     const collided = minClear < 0;
     if (collided) {
       warnings.push({
         kind: 'obstacle_collision',
-        s_m: 0,
+        s_m: Number(worstS.toFixed(2)),
         message: `Obstacle "${obs.name}" overlaps robot footprint by ${Math.abs(minClear).toFixed(2)} m`,
       });
     }
     return {
       name: obs.name,
-      min_clearance_m: Number((Number.isFinite(minClear) ? minClear : 0).toFixed(3)),
+      min_clearance_m: Number(
+        (Number.isFinite(minClear) ? minClear : 0).toFixed(3),
+      ),
       collided,
     };
   });
 
-  if (durationS > 15.0) {
+  if (tCursorS > AUTONOMOUS_BUDGET_S) {
     warnings.push({
       kind: 'cycle_over_budget',
       s_m: Number(totalLength.toFixed(2)),
-      message: `Cycle time ${durationS.toFixed(2)} s exceeds 15.00 s autonomous period`,
+      message: `Cycle time ${tCursorS.toFixed(2)} s exceeds 15.00 s autonomous period`,
     });
   }
 
   return {
     ok: true,
-    duration_s: Number(durationS.toFixed(3)),
+    duration_s: Number(tCursorS.toFixed(3)),
     total_length_m: Number(totalLength.toFixed(3)),
     samples,
     markers,
@@ -529,7 +692,7 @@ export function evaluatePathOffline(
   };
 }
 
-export class DemoAutoClient {
+export class DemoAutoClient implements AutoApiClient {
   private project: ProjectResponse;
 
   constructor(seed?: ProjectResponse) {
@@ -547,18 +710,11 @@ export class DemoAutoClient {
       this.project.field,
       this.project.dynamics,
       req.dynamics_override,
+      req.flip ?? 'rotate',
     );
   }
 
-  async savePath(req: PathSaveRequest): Promise<PathSaveResponse> {
-    const canonical = canonicalizePathSpec(req.spec);
-    const hash = pathSpecHash(req.spec);
-    // In Demo mode, persist only in memory and return an honest demo_readonly
-    // refusal unless explicitly saved as in-memory demo? Wait: per contract,
-    // `code: "demo_readonly"` tells the user disk writes require the local C++
-    // server while Export JSON downloads the file locally.
-    void canonical;
-    void hash;
+  async savePath(_req: PathSaveRequest): Promise<PathSaveResponse> {
     return {
       ok: false,
       code: 'demo_readonly',
@@ -567,11 +723,35 @@ export class DemoAutoClient {
     };
   }
 
-  async validateRoutine(req: RoutineValidateRequest): Promise<RoutineValidateResponse> {
+  async deletePath(_req: PathDeleteRequest): Promise<PathDeleteResponse> {
+    return {
+      ok: false,
+      code: 'demo_readonly',
+      error: 'Demo mode cannot delete files on disk.',
+    };
+  }
+
+  async renamePath(_req: PathRenameRequest): Promise<PathRenameResponse> {
+    return {
+      ok: false,
+      code: 'demo_readonly',
+      error: 'Demo mode cannot rename files on disk.',
+    };
+  }
+
+  async importChoreo(req: ImportChoreoRequest): Promise<ImportChoreoResponse> {
+    return importChoreoOffline(req);
+  }
+
+  async validateRoutine(
+    req: RoutineValidateRequest,
+  ): Promise<RoutineValidateResponse> {
     const ctx = {
       knownPaths: new Set(this.project.paths.map(p => p.name)),
       knownPoses: new Set(this.project.poses.map(p => p.name)),
       knownActions: new Set(this.project.actions.map(a => a.name)),
+      knownSubsystems: new Set(this.project.subsystems),
+      allowUnregisteredActions: req.allow_unregistered_actions,
     };
     return validateAndDiffRoutine(
       req.name,
@@ -581,6 +761,20 @@ export class DemoAutoClient {
       this.project.autonomous_toml_text,
       ctx,
     );
+  }
+
+  async saveRoutine(_req: RoutineSaveRequest): Promise<RoutineSaveResponse> {
+    return {
+      ok: false,
+      code: 'demo_readonly',
+      error: 'Demo mode cannot write autonomous.toml to disk.',
+    };
+  }
+
+  async evaluateRoutine(
+    req: RoutineEvaluateRequest,
+  ): Promise<RoutineEvaluateResponse> {
+    return evaluateRoutineOffline(this.project, req, evaluatePathOffline);
   }
 
   async getRobotManifest(target: string): Promise<RobotManifestResponse> {
@@ -600,7 +794,7 @@ export class DemoAutoClient {
         'Demo mode has no local robot bundle config_sha256; attach the local C++ auto_builder server and a deployed bundle to compare.',
       autonomous_sha256: this.project.autonomous_toml_sha256,
       path_hashes: hashes,
-      declared_subsystems: ['drivetrain', 'intake', 'arm', 'launcher'],
+      declared_subsystems: [...this.project.subsystems],
       fetched_at_ms: Date.now(),
     };
   }

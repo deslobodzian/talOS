@@ -1,12 +1,15 @@
 // Single-line operational header:
-//   - Active routine / path name + Saved/Unsaved + exact disk path + Save
-//   - Cycle time (THE sole 3x+ large display reading: XX.XX s of 15.00 s)
+//   - Active routine & path name + explicit Saved/Unsaved badges for BOTH path
+//     and routine (`autonomous.toml`) + Save controls
+//   - Full routine total duration (THE sole 3x+ display reading: XX.XX s of
+//     15.00 s, marking `est.` when actions lack timeout) + active path duration
 //   - Link & deployment trust indicator (Offline / Connected / Stale + Matches / Differs)
-//   - Blue/Red alliance switch, Light/Dark theme toggle, Pit Overlay dialog trigger
+//   - Blue/Red alliance switch + Rotate/Mirror flip symmetry, Theme toggle, Pit button
 
 import React from 'react';
 import type {
   Alliance,
+  AllianceFlip,
   RobotConfigStatus,
   RobotManifestResponse,
   TelemetryConnectionState,
@@ -22,15 +25,21 @@ export interface HeaderBarProps {
   hasProject: boolean;
   hasBackendError: boolean;
   isDirty: boolean;
+  isRoutineDirty?: boolean;
   isSaving: boolean;
   cycleDurationS: number | null;
+  routineDurationS?: number | null;
+  routineEstimated?: boolean;
   telemetry: TelemetryConnectionState;
   robotManifest: RobotManifestResponse | null;
   localConfigSha256: string;
   alliance: Alliance;
+  flip?: AllianceFlip;
   theme: ThemeMode;
   onSave: () => void;
+  onSaveRoutine?: () => void;
   onAllianceChange: (alliance: Alliance) => void;
+  onFlipChange?: (flip: AllianceFlip) => void;
   onThemeToggle: () => void;
   onOpenPitDialog: () => void;
 }
@@ -88,7 +97,9 @@ export function resolveRobotConfigComparison(
   };
 }
 
-export function cycleTimeTone(durationS: number | null): 'normal' | 'warn' | 'error' {
+export function cycleTimeTone(
+  durationS: number | null,
+): 'normal' | 'warn' | 'error' {
   if (durationS === null || !Number.isFinite(durationS)) return 'normal';
   if (durationS > 15.0) return 'error';
   if (durationS > 14.5) return 'warn';
@@ -103,22 +114,32 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   hasProject,
   hasBackendError,
   isDirty,
+  isRoutineDirty = false,
   isSaving,
   cycleDurationS,
+  routineDurationS = null,
+  routineEstimated = false,
   telemetry,
   robotManifest,
   localConfigSha256,
   alliance,
+  flip = 'rotate',
   theme,
   onSave,
+  onSaveRoutine,
   onAllianceChange,
+  onFlipChange,
   onThemeToggle,
   onOpenPitDialog,
 }) => {
-  const tone = cycleTimeTone(cycleDurationS);
+  const headlineDurationS =
+    routineDurationS !== null && Number.isFinite(routineDurationS)
+      ? routineDurationS
+      : cycleDurationS;
+  const tone = cycleTimeTone(headlineDurationS);
   const formattedCycleNum =
-    cycleDurationS !== null && Number.isFinite(cycleDurationS)
-      ? cycleDurationS.toFixed(2)
+    headlineDurationS !== null && Number.isFinite(headlineDurationS)
+      ? headlineDurationS.toFixed(2)
       : '--.--';
 
   const isDemo = hasProject && mode === 'demo';
@@ -154,7 +175,8 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
     linkLabel = `Connecting to ${telemetry.target}`;
     linkTone = 'warn';
   } else if (telemetry.status === 'stale') {
-    const age = telemetry.age_ms !== null ? `${Math.round(telemetry.age_ms)} ms` : 'age ?';
+    const age =
+      telemetry.age_ms !== null ? `${Math.round(telemetry.age_ms)} ms` : 'age ?';
     linkLabel = `Stale (${age})`;
     linkTone = 'warn';
   } else if (telemetry.status === 'error') {
@@ -165,7 +187,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   const configComparison = resolveRobotConfigComparison(
     robotManifest,
     localConfigSha256,
-    isDirty,
+    isDirty || isRoutineDirty,
   );
   const saveDisabled = isSaving || !hasProject || isDemo;
   const saveTitle = isDemo
@@ -188,11 +210,26 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
               <span className="status-dot" aria-hidden="true" />
               {saveLabel}
             </span>
+            {hasProject && isRoutineDirty && (
+              <span
+                className="status-tag"
+                data-tone="warn"
+                data-testid="header-routine-dirty"
+                title="Active routine has unsaved changes against autonomous.toml"
+              >
+                <span className="status-dot" aria-hidden="true" />
+                {isDemo ? 'TOML demo' : 'TOML Unsaved'}
+              </span>
+            )}
             <span
               className="header-disk-path mono"
               title={mode === 'demo' ? `Demo mode — ${filePath}` : filePath}
             >
-              {!hasProject ? 'No workspace loaded' : mode === 'demo' ? 'Demo mode' : filePath}
+              {!hasProject
+                ? 'No workspace loaded'
+                : mode === 'demo'
+                  ? 'Demo mode'
+                  : filePath}
             </span>
           </div>
         </div>
@@ -209,6 +246,19 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           <IconSave />
           <span>{isSaving ? 'Saving…' : 'Save'}</span>
         </button>
+
+        {onSaveRoutine && hasProject && isRoutineDirty && !isDemo && (
+          <button
+            type="button"
+            className="btn"
+            onClick={onSaveRoutine}
+            title="Preview diff and save autonomous.toml"
+            data-testid="header-save-routine-button"
+          >
+            <IconSave />
+            <span>Save TOML</span>
+          </button>
+        )}
       </div>
 
       <div className="cycle-readout" aria-label="Autonomous cycle time">
@@ -220,7 +270,18 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           {formattedCycleNum}
           <span className="cycle-unit">s</span>
         </span>
-        <span className="cycle-sub mono">of 15.00 s</span>
+        <div className="cycle-meta">
+          <span className="cycle-sub mono">
+            of 15.00 s{routineEstimated ? ' (est.)' : ''}
+          </span>
+          {routineDurationS !== null &&
+            cycleDurationS !== null &&
+            Number.isFinite(cycleDurationS) && (
+              <span className="cycle-sub mono" data-testid="path-duration-sub">
+                Path {cycleDurationS.toFixed(2)} s
+              </span>
+            )}
+        </div>
       </div>
 
       <div className="header-trust">
@@ -271,6 +332,25 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             Red
           </button>
         </div>
+
+        {onFlipChange && (
+          <>
+            <label className="sr-only" htmlFor="flip-symmetry-select">
+              Alliance flip symmetry
+            </label>
+            <select
+              id="flip-symmetry-select"
+              className="select header-flip-select"
+              value={flip}
+              onChange={e => onFlipChange(e.target.value as AllianceFlip)}
+              title="Field alliance symmetry (Rotate 180° or Mirror across centerline)"
+              data-testid="flip-symmetry-select"
+            >
+              <option value="rotate">Rotate 180°</option>
+              <option value="mirror">Mirror</option>
+            </select>
+          </>
+        )}
 
         <button
           type="button"

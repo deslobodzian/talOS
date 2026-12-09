@@ -43,6 +43,7 @@
   --surface-active: #e2ecf9;
   --border: #c5ced9;
   --border-strong: #8d9bb0;
+  --dialog-backdrop: rgba(12, 17, 24, 0.56);
 
   --text: #131820;
   --text-secondary: #344050;
@@ -77,12 +78,17 @@
   --canvas-field: #f9fafb;
   --canvas-grid: #d6dde6;
   --canvas-grid-major: #b8c3d1;
+  --canvas-snap-dot: #9aa6b5;
   --canvas-border: #68778a;
   --canvas-axis-label: #344050;
   --canvas-corridor: rgba(20, 86, 184, 0.14);
   --canvas-corridor-stroke: rgba(20, 86, 184, 0.4);
   --canvas-path: #1456b8;
   --canvas-path-clamped: #8a4b00;
+  --canvas-routine-ghost: #68778a;
+  --canvas-discontinuity: #c47400;
+  --canvas-start-pose: #0f6e3d;
+  --canvas-apriltag: #505e70;
   --canvas-waypoint: #ffffff;
   --canvas-waypoint-stroke: #1456b8;
   --canvas-waypoint-selected: #131820;
@@ -101,6 +107,7 @@
   /* Traction strip tokens (Light) */
   --strip-speed-actual: #1456b8;
   --strip-speed-limit: #68778a;
+  --strip-voltage: #0f6e3d;
   --strip-grip-calm: #9aa6b5;
   --strip-grip-warn: #c47400;
   --strip-grip-over: #c2252b;
@@ -118,6 +125,7 @@
     --surface-active: #1c2e45;
     --border: #2b394a;
     --border-strong: #495d74;
+    --dialog-backdrop: rgba(5, 8, 12, 0.72);
 
     --text: #e6edf5;
     --text-secondary: #b4c4d6;
@@ -152,12 +160,17 @@
     --canvas-field: #111923;
     --canvas-grid: #1d2836;
     --canvas-grid-major: #2c3b4e;
+    --canvas-snap-dot: #4b5d72;
     --canvas-border: #5a6f87;
     --canvas-axis-label: #b4c4d6;
     --canvas-corridor: rgba(99, 174, 255, 0.16);
     --canvas-corridor-stroke: rgba(99, 174, 255, 0.45);
     --canvas-path: #63aeff;
     --canvas-path-clamped: #f0ad4e;
+    --canvas-routine-ghost: #8699ae;
+    --canvas-discontinuity: #f0ad4e;
+    --canvas-start-pose: #48cf8e;
+    --canvas-apriltag: #9ab0c7;
     --canvas-waypoint: #121a24;
     --canvas-waypoint-stroke: #63aeff;
     --canvas-waypoint-selected: #ffffff;
@@ -176,6 +189,7 @@
     /* Traction strip tokens (Dark) */
     --strip-speed-actual: #63aeff;
     --strip-speed-limit: #8699ae;
+    --strip-voltage: #48cf8e;
     --strip-grip-calm: #4b5d72;
     --strip-grip-warn: #e09a34;
     --strip-grip-over: #ef5b62;
@@ -193,6 +207,7 @@
   --surface-active: #1c2e45;
   --border: #2b394a;
   --border-strong: #495d74;
+  --dialog-backdrop: rgba(5, 8, 12, 0.72);
 
   --text: #e6edf5;
   --text-secondary: #b4c4d6;
@@ -227,12 +242,17 @@
   --canvas-field: #111923;
   --canvas-grid: #1d2836;
   --canvas-grid-major: #2c3b4e;
+  --canvas-snap-dot: #4b5d72;
   --canvas-border: #5a6f87;
   --canvas-axis-label: #b4c4d6;
   --canvas-corridor: rgba(99, 174, 255, 0.16);
   --canvas-corridor-stroke: rgba(99, 174, 255, 0.45);
   --canvas-path: #63aeff;
   --canvas-path-clamped: #f0ad4e;
+  --canvas-routine-ghost: #8699ae;
+  --canvas-discontinuity: #f0ad4e;
+  --canvas-start-pose: #48cf8e;
+  --canvas-apriltag: #9ab0c7;
   --canvas-waypoint: #121a24;
   --canvas-waypoint-stroke: #63aeff;
   --canvas-waypoint-selected: #ffffff;
@@ -251,6 +271,7 @@
   /* Traction strip tokens (Dark) */
   --strip-speed-actual: #63aeff;
   --strip-speed-limit: #8699ae;
+  --strip-voltage: #48cf8e;
   --strip-grip-calm: #4b5d72;
   --strip-grip-warn: #e09a34;
   --strip-grip-over: #ef5b62;

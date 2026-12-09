@@ -1,32 +1,40 @@
-// Right Inspector: displays ONLY the single selected item (waypoint, zone,
-// obstacle, event marker, or routine step) — calm empty state otherwise (no
-// permanent property grids). Every measurement carries explicit units and
-// surfaces Requested vs Actual clamping and live-stamp provenance.
+// Right Inspector: displays the single selected item (waypoint, zone,
+// obstacle, event marker, or routine step) — or active Path Settings &
+// Dynamics Override when nothing is selected. Every measurement carries
+// explicit units and surfaces Requested vs Actual clamping and provenance.
 
-import React from 'react';
+import React, {useState} from 'react';
+import {generateCppActionSnippet} from '../action_catalog';
 import {DEG_TO_RAD, RAD_TO_DEG, wrapAngleRad} from '../field_math';
-import {
-  parseRoutineStep,
-  ROUTINE_VERBS,
-  type RoutineVerb,
-} from '../routine_grammar';
 import type {
   ActionSummary,
   Alliance,
+  DynamicsSummary,
   EvaluateSuccessResponse,
+  NamedPose,
+  ProjectPathEntry,
+  RoutineEvaluateSuccessResponse,
   RoutineSpec,
   RoutineValidateResponse,
   Selection,
   SpatialPathSpec,
 } from '../types';
-import {IconTrash} from './Icons';
+import {IconCopy, IconPlus, IconTrash} from './Icons';
+import {PathSettingsInspector} from './PathSettingsInspector';
+import {StepInspector} from './StepInspector';
 
 export interface RightInspectorProps {
   spec: SpatialPathSpec;
   evaluation: EvaluateSuccessResponse | null;
   routine: RoutineSpec | null;
   routineValidation: RoutineValidateResponse | null;
+  routineEval: RoutineEvaluateSuccessResponse | null;
+  paths: ProjectPathEntry[];
+  poses: NamedPose[];
   actions: ActionSummary[];
+  subsystems: string[];
+  baseDynamics: DynamicsSummary;
+  dynamicsOverride: Partial<DynamicsSummary>;
   alliance: Alliance;
   selection: Selection;
   isViewerMode: boolean;
@@ -34,6 +42,8 @@ export interface RightInspectorProps {
     updater: (prev: SpatialPathSpec) => SpatialPathSpec,
     recordHistory?: boolean,
   ) => void;
+  onDynamicsOverrideChange: (next: Partial<DynamicsSummary>) => void;
+  onInsertWaypointAfter: (index: number) => void;
   onUpdateStep: (index: number, nextValue: string) => void;
   onRequestDeleteSelection: () => void;
 }
@@ -48,25 +58,37 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   evaluation,
   routine,
   routineValidation,
+  routineEval,
+  paths,
+  poses,
   actions,
+  subsystems,
+  baseDynamics,
+  dynamicsOverride,
   alliance,
   selection,
   isViewerMode,
   onMutateSpec,
+  onDynamicsOverrideChange,
+  onInsertWaypointAfter,
   onUpdateStep,
   onRequestDeleteSelection,
 }) => {
+  const [copiedEventCpp, setCopiedEventCpp] = useState(false);
+
   const reqVsActual = evaluation?.requested_vs_actual;
   const hasClamping =
     reqVsActual !== undefined &&
     (reqVsActual.clamped_samples > 0 || reqVsActual.max_wheel_grip > 0.85);
 
-  let title = 'Inspector';
+  let title = 'Path Settings';
   if (selection?.kind === 'waypoint') title = `Waypoint W${selection.index + 1}`;
   else if (selection?.kind === 'zone') title = 'Speed & Corridor Zone';
   else if (selection?.kind === 'obstacle') title = 'Obstacle';
   else if (selection?.kind === 'event') title = 'Action Event Marker';
-  else if (selection?.kind === 'step') title = `Routine Step #${selection.index + 1}`;
+  else if (selection?.kind === 'step') {
+    title = `Routine Step #${selection.index + 1}`;
+  }
 
   return (
     <aside
@@ -99,38 +121,20 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
       <div className="inspector-body">
         {!selection && (
-          <>
-            <p className="inspector-empty" data-testid="inspector-empty">
-              Select a waypoint, obstacle, event marker, zone, or routine step
-              to inspect or edit its parameters.
-            </p>
-            {hasClamping && reqVsActual && (
-              <div
-                className="notice-box"
-                data-tone={reqVsActual.max_wheel_grip > 1 ? 'error' : 'warn'}
-                data-testid="requested-vs-actual-notice"
-              >
-                <strong>Requested vs. Actual:</strong> requested{' '}
-                <span className="mono">
-                  {reqVsActual.max_requested_speed_mps.toFixed(2)} m/s
-                </span>
-                , solver achieved{' '}
-                <span className="mono">
-                  {reqVsActual.max_actual_speed_mps.toFixed(2)} m/s
-                </span>{' '}
-                ({reqVsActual.clamped_samples} clamped sample
-                {reqVsActual.clamped_samples === 1 ? '' : 's'}, peak wheel grip{' '}
-                <span className="mono">
-                  {Math.round(reqVsActual.max_wheel_grip * 100)}%
-                </span>
-                ).
-              </div>
-            )}
-          </>
+          <PathSettingsInspector
+            spec={spec}
+            evaluation={evaluation}
+            baseDynamics={baseDynamics}
+            dynamicsOverride={dynamicsOverride}
+            isViewerMode={isViewerMode}
+            onMutateSpec={onMutateSpec}
+            onDynamicsOverrideChange={onDynamicsOverrideChange}
+          />
         )}
 
         {selection?.kind === 'waypoint' &&
-          spec.waypoints[selection.index] && (() => {
+          spec.waypoints[selection.index] &&
+          (() => {
             const idx = selection.index;
             const wp = spec.waypoints[idx];
             const headingDeg = Number((wp.heading_rad * RAD_TO_DEG).toFixed(1));
@@ -255,29 +259,56 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   </div>
                 </div>
 
-                <div className="field-group">
-                  <label className="field-label" htmlFor="wp-strength">
-                    <span>Tangent strength</span>
-                    <span className="field-unit">m</span>
-                  </label>
-                  <input
-                    id="wp-strength"
-                    className="input mono"
-                    type="number"
-                    step="0.1"
-                    min="0.1"
-                    placeholder="Auto"
-                    value={wp.tangent_strength ?? ''}
-                    disabled={isViewerMode}
-                    onChange={e => {
-                      if (e.target.value === '') {
-                        updateWp({tangent_strength: undefined});
-                        return;
-                      }
-                      const v = parseFiniteInput(e.target.value);
-                      if (v !== null && v > 0) updateWp({tangent_strength: v});
-                    }}
-                  />
+                <div className="field-grid-2">
+                  <div className="field-group">
+                    <label className="field-label" htmlFor="wp-strength">
+                      <span>Tangent str</span>
+                      <span className="field-unit">m</span>
+                    </label>
+                    <input
+                      id="wp-strength"
+                      className="input mono"
+                      type="number"
+                      step="0.1"
+                      min="0.1"
+                      placeholder="Auto"
+                      value={wp.tangent_strength ?? ''}
+                      disabled={isViewerMode}
+                      onChange={e => {
+                        if (e.target.value === '') {
+                          updateWp({tangent_strength: undefined});
+                          return;
+                        }
+                        const v = parseFiniteInput(e.target.value);
+                        if (v !== null && v > 0) updateWp({tangent_strength: v});
+                      }}
+                    />
+                  </div>
+                  <div className="field-group">
+                    <label className="field-label" htmlFor="wp-corridor">
+                      <span>Corridor</span>
+                      <span className="field-unit">m</span>
+                    </label>
+                    <input
+                      id="wp-corridor"
+                      className="input mono"
+                      type="number"
+                      step="0.05"
+                      min="0.05"
+                      placeholder={`${spec.default_corridor_m}`}
+                      value={wp.corridor_m ?? ''}
+                      disabled={isViewerMode}
+                      onChange={e => {
+                        if (e.target.value === '') {
+                          updateWp({corridor_m: undefined});
+                          return;
+                        }
+                        const v = parseFiniteInput(e.target.value);
+                        if (v !== null && v > 0) updateWp({corridor_m: v});
+                      }}
+                      data-testid="inspector-wp-corridor"
+                    />
+                  </div>
                 </div>
 
                 <label className="checkbox-row">
@@ -311,6 +342,17 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     />
                   </div>
                 )}
+
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={isViewerMode}
+                  onClick={() => onInsertWaypointAfter(idx)}
+                  data-testid="insert-waypoint-after-button"
+                >
+                  <IconPlus />
+                  <span>Insert waypoint after W{idx + 1}</span>
+                </button>
 
                 {hasClamping && reqVsActual && (
                   <div
@@ -354,7 +396,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
           })()}
 
         {selection?.kind === 'zone' &&
-          spec.zones[selection.index] && (() => {
+          spec.zones[selection.index] &&
+          (() => {
             const idx = selection.index;
             const zone = spec.zones[idx];
             const updateZone = (patch: Partial<typeof zone>) => {
@@ -503,7 +546,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
           })()}
 
         {selection?.kind === 'obstacle' &&
-          spec.obstacles[selection.index] && (() => {
+          spec.obstacles[selection.index] &&
+          (() => {
             const idx = selection.index;
             const obs = spec.obstacles[idx];
             const evalObs = evaluation?.obstacles[idx];
@@ -613,9 +657,12 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
           })()}
 
         {selection?.kind === 'event' &&
-          spec.events[selection.index] && (() => {
+          spec.events[selection.index] &&
+          (() => {
             const idx = selection.index;
             const ev = spec.events[idx];
+            const evalMarker = evaluation?.markers[idx];
+            const isRegistered = actions.some(a => a.name === ev.action);
             const updateEv = (patch: Partial<typeof ev>) => {
               onMutateSpec(prev => {
                 const next = prev.events.slice();
@@ -626,6 +673,16 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             };
             return (
               <>
+                <datalist id="event-actions-list">
+                  {actions.map(a => (
+                    <option
+                      key={a.name}
+                      value={a.name}
+                      label={`${a.kind.toUpperCase()} · ${a.summary}`}
+                    />
+                  ))}
+                </datalist>
+
                 <div className="field-group">
                   <label className="field-label" htmlFor="ev-name">
                     <span>Marker name</span>
@@ -642,7 +699,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 <div className="field-group">
                   <label className="field-label" htmlFor="ev-s">
                     <span>Trigger arc length s</span>
-                    <span className="field-unit">m</span>
+                    <span className="field-unit">
+                      m{evalMarker ? ` (t = ${evalMarker.t_s.toFixed(2)} s)` : ''}
+                    </span>
                   </label>
                   <input
                     id="ev-s"
@@ -660,82 +719,66 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 </div>
                 <div className="field-group">
                   <label className="field-label" htmlFor="ev-action">
-                    <span>Action</span>
+                    <span>Action (pick or type new)</span>
                   </label>
-                  <select
+                  <input
                     id="ev-action"
-                    className="select mono"
+                    className="input mono"
+                    type="text"
+                    list="event-actions-list"
                     value={ev.action}
                     disabled={isViewerMode}
                     onChange={e => updateEv({action: e.target.value})}
-                  >
-                    {actions.map(a => (
-                      <option key={a.name} value={a.name}>
-                        {a.name} ({a.subsystem})
-                      </option>
-                    ))}
-                    {!actions.some(a => a.name === ev.action) && (
-                      <option value={ev.action}>{ev.action}</option>
-                    )}
-                  </select>
+                  />
                 </div>
+                {!isRegistered && ev.action.trim() && (
+                  <div className="notice-box" data-tone="warn">
+                    <strong>Unbound action:</strong>{' '}
+                    <span className="mono">{ev.action}</span> is not yet
+                    registered in C++ or TOML.
+                    <div style={{marginTop: 8}}>
+                      <button
+                        type="button"
+                        className="btn btn-compact"
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(
+                              generateCppActionSnippet(ev.action),
+                            );
+                            setCopiedEventCpp(true);
+                            setTimeout(() => setCopiedEventCpp(false), 1500);
+                          } catch {
+                            // clipboard unavailable
+                          }
+                        }}
+                      >
+                        <IconCopy size={14} />
+                        <span>
+                          {copiedEventCpp ? 'Copied C++' : 'Copy C++ snippet'}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                )}
               </>
             );
           })()}
 
         {selection?.kind === 'step' &&
           routine &&
-          routine.steps[selection.index] !== undefined && (() => {
-            const idx = selection.index;
-            const raw = routine.steps[idx];
-            const parsed = parseRoutineStep(raw);
-            const verb: RoutineVerb = parsed?.verb ?? 'mpcc';
-            const arg = parsed?.arg ?? '';
-            const stepErr = routineValidation?.errors.find(
-              e => e.step_index === idx,
-            );
-
-            return (
-              <>
-                <div className="field-group">
-                  <label className="field-label" htmlFor="step-verb">
-                    <span>Verb</span>
-                  </label>
-                  <select
-                    id="step-verb"
-                    className="select mono"
-                    value={verb}
-                    onChange={e =>
-                      onUpdateStep(idx, `${e.target.value} ${arg}`.trim())
-                    }
-                  >
-                    {ROUTINE_VERBS.map(v => (
-                      <option key={v} value={v}>
-                        {v}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div className="field-group">
-                  <label className="field-label" htmlFor="step-raw">
-                    <span>Step expression</span>
-                  </label>
-                  <input
-                    id="step-raw"
-                    className="input mono"
-                    type="text"
-                    value={raw}
-                    onChange={e => onUpdateStep(idx, e.target.value)}
-                  />
-                </div>
-                {stepErr && (
-                  <div className="notice-box" data-tone="error" role="alert">
-                    {stepErr.message}
-                  </div>
-                )}
-              </>
-            );
-          })()}
+          routine.steps[selection.index] !== undefined && (
+            <StepInspector
+              stepIndex={selection.index}
+              rawStep={routine.steps[selection.index]}
+              routineValidation={routineValidation}
+              routineEval={routineEval}
+              paths={paths}
+              poses={poses}
+              actions={actions}
+              subsystems={subsystems}
+              onUpdateStep={onUpdateStep}
+            />
+          )}
       </div>
     </aside>
   );

@@ -4,8 +4,6 @@
 # `python3 tools/check_file_sizes.py --update-baseline` after shrinking a file.
 controller_processor/rio/src/test/cpp/PhoenixBackend_test.cpp 3948
 controller_processor/rio/src/test/cpp/SocketRetry_test.cpp 1714
-studio/auto/web/src/App.tsx 1093
-studio/auto/web/src/components/FieldCanvas.tsx 1087
 studio/bridge/tests/telemetry_test.cc 2320
 studio/review/tests/review_test.cc 4891
 studio/src/data/recorded.ts 1249

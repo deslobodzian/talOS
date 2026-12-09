@@ -1,0 +1,377 @@
+// Cohesive controller hook for autonomous routines (`autonomous.toml`):
+// CRUD (create, duplicate, rename, delete, atomic save with diff preview),
+// `start_pose` editing, step ordering/editing, and Saved vs. Unsaved tracking.
+
+import {useCallback, useMemo, useState} from 'react';
+import type {AutoApiClient} from './api_client';
+import {
+  computeRoutineHash,
+  sanitizeIdentifier,
+  uniqueRoutineName,
+} from './path_helpers';
+import {parseRoutineStep} from './routine_grammar';
+import type {
+  Pose2D,
+  ProjectPathEntry,
+  ProjectResponse,
+  RoutineSaveSuccessResponse,
+  RoutineSpec,
+  Selection,
+  SpatialPathSpec,
+} from './types';
+import type {DialogCallbacks} from './usePathController';
+
+export interface UseRoutineControllerParams {
+  activeClient: AutoApiClient;
+  isDemo: boolean;
+  mountedRef: React.RefObject<boolean>;
+  dialogs: DialogCallbacks;
+  selection: Selection;
+  paths: readonly ProjectPathEntry[];
+  activeSpec: SpatialPathSpec | null;
+  onSelect: (sel: Selection) => void;
+  onSaveError: (msg: string | null) => void;
+  onTomlSaved: (res: RoutineSaveSuccessResponse) => void;
+}
+
+function hashMapFor(list: readonly RoutineSpec[]): Record<string, string> {
+  const map: Record<string, string> = {};
+  for (const r of list) map[r.name] = computeRoutineHash(r);
+  return map;
+}
+
+export function useRoutineController(params: UseRoutineControllerParams) {
+  const {
+    activeClient,
+    isDemo,
+    mountedRef,
+    dialogs,
+    selection,
+    paths,
+    activeSpec,
+    onSelect,
+    onSaveError,
+    onTomlSaved,
+  } = params;
+
+  const [routines, setRoutines] = useState<RoutineSpec[]>([]);
+  const [savedRoutineHashes, setSavedRoutineHashes] = useState<
+    Record<string, string>
+  >({});
+  const [activeRoutineIndex, setActiveRoutineIndex] = useState(0);
+  const [isSavingRoutine, setIsSavingRoutine] = useState(false);
+  const [saveDialogOpen, setSaveDialogOpen] = useState(false);
+
+  const initFromProject = useCallback((loaded: ProjectResponse) => {
+    setRoutines(loaded.routines);
+    setSavedRoutineHashes(hashMapFor(loaded.routines));
+    setActiveRoutineIndex(0);
+  }, []);
+
+  const activeRoutine = routines[activeRoutineIndex] ?? null;
+  const isRoutineDirty = useMemo(() => {
+    if (!activeRoutine) return false;
+    return (
+      computeRoutineHash(activeRoutine) !==
+      savedRoutineHashes[activeRoutine.name]
+    );
+  }, [activeRoutine, savedRoutineHashes]);
+
+  const applySavedResponse = (
+    res: RoutineSaveSuccessResponse,
+    preferredName?: string,
+    fallbackIdx = 0,
+  ) => {
+    setRoutines(res.routines);
+    setSavedRoutineHashes(hashMapFor(res.routines));
+    if (preferredName) {
+      const idx = res.routines.findIndex(r => r.name === preferredName);
+      setActiveRoutineIndex(idx >= 0 ? idx : fallbackIdx);
+    } else {
+      setActiveRoutineIndex(
+        Math.max(0, Math.min(fallbackIdx, res.routines.length - 1)),
+      );
+    }
+    onTomlSaved(res);
+  };
+
+  const handleCreateRoutine = () => {
+    const suggested = uniqueRoutineName(
+      `routine_${routines.length + 1}`,
+      routines,
+    );
+    dialogs.openPrompt({
+      title: 'New autonomous routine',
+      label: 'Routine name',
+      initialValue: suggested,
+      confirmLabel: 'Create routine',
+      onSubmit: raw => {
+        const name = uniqueRoutineName(raw, routines);
+        const defaultStep = activeSpec ? `mpcc ${activeSpec.name}` : 'wait 0.5';
+        const firstWp = activeSpec?.waypoints[0];
+        const nextRoutine: RoutineSpec = {
+          name,
+          steps: [defaultStep],
+          ...(firstWp
+            ? {
+                start_pose: {
+                  x_m: firstWp.x_m,
+                  y_m: firstWp.y_m,
+                  yaw_rad: firstWp.heading_rad,
+                },
+              }
+            : {}),
+        };
+        const nextIdx = routines.length;
+        setRoutines(prev => [...prev, nextRoutine]);
+        setActiveRoutineIndex(nextIdx);
+        onSelect(null);
+      },
+    });
+  };
+
+  const handleDuplicateRoutine = () => {
+    if (!activeRoutine) return;
+    const name = uniqueRoutineName(`${activeRoutine.name}_copy`, routines);
+    const nextIdx = routines.length;
+    setRoutines(prev => [...prev, {...structuredClone(activeRoutine), name}]);
+    setActiveRoutineIndex(nextIdx);
+    onSelect(null);
+  };
+
+  const handleRenameRoutine = () => {
+    if (!activeRoutine) return;
+    const oldName = activeRoutine.name;
+    const targetRoutine = activeRoutine;
+    dialogs.openPrompt({
+      title: 'Rename routine',
+      label: 'New routine name',
+      initialValue: oldName,
+      confirmLabel: 'Rename',
+      onSubmit: async raw => {
+        const nextName = sanitizeIdentifier(raw, oldName);
+        if (nextName === oldName) return;
+        if (!isDemo && savedRoutineHashes[oldName]) {
+          try {
+            const res = await activeClient.saveRoutine({
+              name: nextName,
+              steps: targetRoutine.steps,
+              start_pose: targetRoutine.start_pose,
+              op: 'upsert',
+              rename_from: oldName,
+            });
+            if (!mountedRef.current) return;
+            if (!res.ok) {
+              onSaveError(res.error);
+              return;
+            }
+            applySavedResponse(res, nextName);
+            return;
+          } catch (err) {
+            onSaveError(err instanceof Error ? err.message : 'Rename failed');
+            return;
+          }
+        }
+        setRoutines(prev => {
+          const next = prev.slice();
+          if (next[activeRoutineIndex]) {
+            next[activeRoutineIndex] = {
+              ...next[activeRoutineIndex],
+              name: nextName,
+            };
+          }
+          return next;
+        });
+      },
+    });
+  };
+
+  const handleDeleteRoutine = () => {
+    if (!activeRoutine || routines.length <= 1) return;
+    const targetName = activeRoutine.name;
+    const delIdx = activeRoutineIndex;
+    dialogs.openConfirm({
+      title: `Delete routine "${targetName}"`,
+      message: isDemo
+        ? `Remove routine "${targetName}" from this demo session?`
+        : `Remove routine "${targetName}" from autonomous.toml?`,
+      confirmLabel: 'Delete routine',
+      onConfirm: async () => {
+        if (!isDemo && savedRoutineHashes[targetName]) {
+          try {
+            const res = await activeClient.saveRoutine({
+              name: targetName,
+              op: 'delete',
+            });
+            if (!mountedRef.current) return;
+            if (!res.ok) {
+              onSaveError(res.error);
+              return;
+            }
+            applySavedResponse(res, undefined, delIdx);
+            onSelect(null);
+            return;
+          } catch (err) {
+            onSaveError(err instanceof Error ? err.message : 'Delete failed');
+            return;
+          }
+        }
+        setRoutines(prev => prev.filter((_, i) => i !== delIdx));
+        setActiveRoutineIndex(Math.max(0, delIdx - 1));
+        onSelect(null);
+      },
+    });
+  };
+
+  const handleConfirmSaveRoutine = async () => {
+    if (!activeRoutine || isDemo) return;
+    setIsSavingRoutine(true);
+    onSaveError(null);
+    try {
+      const res = await activeClient.saveRoutine({
+        name: activeRoutine.name,
+        steps: activeRoutine.steps,
+        start_pose: activeRoutine.start_pose,
+        op: 'upsert',
+      });
+      if (!mountedRef.current) return;
+      if (!res.ok) {
+        onSaveError(res.error);
+        setSaveDialogOpen(false);
+        return;
+      }
+      applySavedResponse(res, activeRoutine.name, activeRoutineIndex);
+      setSaveDialogOpen(false);
+    } catch (err) {
+      onSaveError(err instanceof Error ? err.message : 'Save routine failed');
+      setSaveDialogOpen(false);
+    } finally {
+      if (mountedRef.current) setIsSavingRoutine(false);
+    }
+  };
+
+  const handleUpdateStartPose = (pose: Pose2D | undefined) => {
+    setRoutines(prev => {
+      const next = prev.slice();
+      const r = next[activeRoutineIndex];
+      if (!r) return prev;
+      next[activeRoutineIndex] = {...r, start_pose: pose};
+      return next;
+    });
+  };
+
+  const handleMatchFirstPathStart = () => {
+    if (!activeRoutine) return;
+    let firstPathName: string | null = null;
+    for (const s of activeRoutine.steps) {
+      const parsed = parseRoutineStep(s);
+      if (parsed?.verb === 'mpcc' || parsed?.verb === 'follow') {
+        firstPathName = parsed.target;
+        break;
+      }
+      if (parsed?.branches) {
+        const mb = parsed.branches.find(
+          b => b.verb === 'mpcc' || b.verb === 'follow',
+        );
+        if (mb) {
+          firstPathName = mb.target;
+          break;
+        }
+      }
+    }
+    const targetSpec =
+      (firstPathName
+        ? paths.find(p => p.spec.name === firstPathName)?.spec
+        : activeSpec) ?? activeSpec;
+    const firstWp = targetSpec?.waypoints[0];
+    if (!firstWp) return;
+    handleUpdateStartPose({
+      x_m: firstWp.x_m,
+      y_m: firstWp.y_m,
+      yaw_rad: firstWp.heading_rad,
+    });
+  };
+
+  const handleReorderStep = (fromIdx: number, toIdx: number) => {
+    setRoutines(prev => {
+      const next = prev.slice();
+      const r = next[activeRoutineIndex];
+      if (!r || toIdx < 0 || toIdx >= r.steps.length) return prev;
+      const steps = r.steps.slice();
+      const [moved] = steps.splice(fromIdx, 1);
+      steps.splice(toIdx, 0, moved);
+      next[activeRoutineIndex] = {...r, steps};
+      return next;
+    });
+    if (selection?.kind === 'step' && selection.index === fromIdx) {
+      onSelect({kind: 'step', index: toIdx});
+    }
+  };
+
+  const handleAddStep = (step: string) => {
+    setRoutines(prev => {
+      const next = prev.slice();
+      const r = next[activeRoutineIndex];
+      if (!r) return prev;
+      next[activeRoutineIndex] = {...r, steps: [...r.steps, step]};
+      return next;
+    });
+  };
+
+  const handleUpdateStep = (index: number, nextValue: string) => {
+    setRoutines(prev => {
+      const next = prev.slice();
+      const r = next[activeRoutineIndex];
+      if (!r || r.steps[index] === undefined) return prev;
+      const steps = r.steps.slice();
+      steps[index] = nextValue;
+      next[activeRoutineIndex] = {...r, steps};
+      return next;
+    });
+  };
+
+  const requestDeleteStep = (index: number) => {
+    const stepText = activeRoutine?.steps[index] ?? '';
+    dialogs.openConfirm({
+      title: 'Delete routine step',
+      message: `Remove step #${index + 1} ("${stepText}") from routine "${activeRoutine?.name ?? ''}"?`,
+      confirmLabel: 'Delete step',
+      onConfirm: () => {
+        setRoutines(prev => {
+          const next = prev.slice();
+          const r = next[activeRoutineIndex];
+          if (!r) return prev;
+          next[activeRoutineIndex] = {
+            ...r,
+            steps: r.steps.filter((_, i) => i !== index),
+          };
+          return next;
+        });
+        if (selection?.kind === 'step') onSelect(null);
+      },
+    });
+  };
+
+  return {
+    routines,
+    activeRoutineIndex,
+    activeRoutine,
+    isRoutineDirty,
+    isSavingRoutine,
+    saveDialogOpen,
+    setSaveDialogOpen,
+    setActiveRoutineIndex,
+    initFromProject,
+    handleCreateRoutine,
+    handleDuplicateRoutine,
+    handleRenameRoutine,
+    handleDeleteRoutine,
+    handleConfirmSaveRoutine,
+    handleUpdateStartPose,
+    handleMatchFirstPathStart,
+    handleReorderStep,
+    handleAddStep,
+    handleUpdateStep,
+    requestDeleteStep,
+  };
+}

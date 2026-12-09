@@ -134,6 +134,14 @@ textarea {
   min-height: 44px;
 }
 
+.btn-compact {
+  min-height: 36px;
+  min-width: 36px;
+  padding: 0 var(--space-2);
+  gap: 5px;
+  font-size: 12px;
+}
+
 .input,
 .select,
 .textarea {
@@ -166,6 +174,24 @@ textarea {
   min-height: 88px;
   resize: vertical;
   font-family: var(--font-mono);
+}
+
+select.toolbar-select {
+  width: auto;
+  min-width: 0;
+  min-height: 38px;
+  padding: 0 var(--space-2);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+select.header-flip-select {
+  width: auto;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0 var(--space-2);
+  font-size: 12px;
+  flex-shrink: 0;
 }
 
 /* App Shell */
@@ -270,6 +296,12 @@ textarea {
   color: var(--error);
 }
 
+.cycle-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
 .cycle-sub {
   font-size: 12px;
   color: var(--text-muted);
@@ -333,6 +365,7 @@ textarea {
 /* Segmented alliance switch */
 .segmented {
   display: inline-flex;
+  flex-shrink: 0;
   border: var(--border-width) solid var(--border);
   border-radius: var(--radius-sm);
   overflow: hidden;
@@ -341,14 +374,16 @@ textarea {
 
 .segmented-btn {
   min-height: 44px;
-  min-width: 52px;
-  padding: 0 var(--space-3);
+  min-width: 48px;
+  padding: 0 var(--space-2);
   border: 0;
   background: transparent;
   color: var(--text-secondary);
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition: background-color var(--dur-fast) var(--ease-out),
     color var(--dur-fast) var(--ease-out);
 }
@@ -359,12 +394,12 @@ textarea {
 
 .segmented-btn[data-alliance='blue'][aria-pressed='true'] {
   background: var(--alliance-blue);
-  color: #ffffff;
+  color: var(--accent-ink);
 }
 
 .segmented-btn[data-alliance='red'][aria-pressed='true'] {
   background: var(--alliance-red);
-  color: #ffffff;
+  color: var(--accent-ink);
 }
 
 /* Operational Alert Banners (backend error, demo mode, save error, viewer notice) */
@@ -416,6 +451,72 @@ textarea {
   color: var(--text-secondary);
 }
 
+/* Operational Warnings Panel */
+.warnings-bar {
+  padding: var(--space-1) var(--space-4);
+  border-bottom: var(--border-width) solid var(--warn-border);
+  background: var(--warn-bg);
+  color: var(--warn);
+  font-size: 12px;
+}
+
+.warnings-bar[data-tone='error'] {
+  border-bottom-color: var(--error-border);
+  background: var(--error-bg);
+  color: var(--error);
+}
+
+.warnings-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.warnings-lead {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.warnings-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.warning-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px var(--space-2);
+  border: var(--border-width) solid var(--warn-border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--warn);
+  font-size: 12px;
+  text-align: left;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+button.warning-chip {
+  cursor: pointer;
+}
+
+button.warning-chip:hover {
+  background: var(--surface-hover);
+}
+
+.warning-chip[data-tone='error'] {
+  border-color: var(--error-border);
+  color: var(--error);
+}
+
 /* Main 3-column Workspace */
 .workspace {
   display: grid;
@@ -438,7 +539,7 @@ textarea {
 
 .tab-bar {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   border-bottom: var(--border-width) solid var(--border);
   background: var(--surface-subtle);
   flex-shrink: 0;
@@ -446,13 +547,14 @@ textarea {
 
 .tab-btn {
   min-height: 44px;
-  padding: 0 var(--space-2);
+  padding: 0 var(--space-1);
   border: 0;
   border-bottom: 2px solid transparent;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 500;
+  white-space: nowrap;
   cursor: pointer;
   transition: color var(--dur-fast) var(--ease-out),
     border-color var(--dur-fast) var(--ease-out),
@@ -523,6 +625,147 @@ textarea {
 
 .step-row[data-invalid='true'] {
   border-color: var(--error);
+}
+
+.step-row[data-warn='true'] {
+  border-color: var(--warn-border);
+}
+
+.step-dur {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.step-warn {
+  padding: var(--space-1) var(--space-3) var(--space-2);
+  font-size: 12px;
+  color: var(--warn);
+  border-top: var(--border-width) solid var(--warn-border);
+  background: var(--warn-bg);
+}
+
+.inline-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.collapsible-box {
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  overflow: hidden;
+}
+
+.collapsible-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: 44px;
+  padding: var(--space-2) var(--space-3);
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+}
+
+.collapsible-toggle:hover {
+  background: var(--surface-hover);
+}
+
+.collapsible-body {
+  padding: var(--space-2) var(--space-3) var(--space-3);
+  border-top: var(--border-width) solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.field-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+
+.compound-draft {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.branch-draft-row {
+  display: grid;
+  grid-template-columns: 92px minmax(0, 1fr) auto;
+  gap: var(--space-1);
+  align-items: center;
+}
+
+/* Student Actions Catalog */
+.action-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.action-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+
+.action-card[data-unbound='true'] {
+  border-color: var(--warn-border);
+  background: var(--warn-bg);
+}
+
+.action-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.action-name {
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.action-summary {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.action-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.action-usage-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.action-snippet {
+  font-size: 11px;
 }
 
 .step-select-btn {
@@ -682,13 +925,18 @@ textarea {
 }
 
 .stage-toolbar .btn {
-  padding: 0 9px;
-  gap: 5px;
+  min-height: 38px;
+  min-width: 38px;
+  padding: 0 8px;
+  gap: 4px;
   font-size: 12px;
 }
 
 .stage-toolbar .btn-icon {
   padding: 0;
+  width: 38px;
+  min-width: 38px;
+  min-height: 38px;
 }
 
 .toolbar-group {
@@ -753,18 +1001,18 @@ textarea {
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: var(--space-2);
+  gap: var(--space-1) var(--space-2);
   padding: var(--space-1) var(--space-3);
   border-bottom: var(--border-width) solid var(--border);
   background: var(--surface-subtle);
-  font-size: 12px;
+  font-size: 11px;
 }
 
 .strip-readouts {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: var(--space-3);
+  gap: var(--space-1) var(--space-2);
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   color: var(--text-secondary);
@@ -773,7 +1021,7 @@ textarea {
 .strip-canvas-wrap {
   position: relative;
   width: 100%;
-  height: 148px;
+  height: 152px;
 }
 
 .strip-canvas {
@@ -924,8 +1172,12 @@ dialog.auto-dialog {
   overflow: hidden;
 }
 
+dialog.auto-dialog-wide {
+  width: min(680px, calc(100vw - 24px));
+}
+
 dialog.auto-dialog::backdrop {
-  background: rgba(12, 17, 24, 0.56);
+  background: var(--dialog-backdrop);
 }
 
 .dialog-head {

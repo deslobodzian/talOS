@@ -32,6 +32,21 @@ export const IconWaypoint: React.FC<IconProps> = ({size = 16}) => (
   </svg>
 );
 
+export const IconInsert: React.FC<IconProps> = ({size = 16}) => (
+  <svg {...base(size)}>
+    <path d="M2.5 12.5Q9 5 15.5 12.5" />
+    <circle cx="9" cy="7.5" r="2.2" fill="currentColor" stroke="none" />
+    <path d="M9 11.5v4M7 13.5h4" />
+  </svg>
+);
+
+export const IconReverse: React.FC<IconProps> = ({size = 16}) => (
+  <svg {...base(size)}>
+    <path d="M3.5 6.5h11M11.5 3.5l3 3-3 3" />
+    <path d="M14.5 11.5h-11M6.5 8.5l-3 3 3 3" />
+  </svg>
+);
+
 export const IconObstacle: React.FC<IconProps> = ({size = 16}) => (
   <svg {...base(size)}>
     <circle cx="9" cy="9" r="6" />
@@ -154,6 +169,21 @@ export const IconCopy: React.FC<IconProps> = ({size = 16}) => (
   <svg {...base(size)}>
     <rect x="6.5" y="6.5" width="8" height="8" rx="1" />
     <path d="M11.5 6.5V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v6.5a1 1 0 0 0 1 1h2.5" />
+  </svg>
+);
+
+export const IconEdit: React.FC<IconProps> = ({size = 16}) => (
+  <svg {...base(size)}>
+    <path d="M11.5 3.5l3 3-8.5 8.5H3v-3l8.5-8.5z" />
+  </svg>
+);
+
+export const IconTag: React.FC<IconProps> = ({size = 16}) => (
+  <svg {...base(size)}>
+    <rect x="3" y="3" width="12" height="12" rx="1.5" />
+    <rect x="6" y="6" width="2.2" height="2.2" fill="currentColor" stroke="none" />
+    <rect x="9.8" y="9.8" width="2.2" height="2.2" fill="currentColor" stroke="none" />
+    <rect x="9.8" y="6" width="2.2" height="2.2" fill="currentColor" stroke="none" />
   </svg>
 );
 

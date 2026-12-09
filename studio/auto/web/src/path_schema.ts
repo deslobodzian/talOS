@@ -1,6 +1,6 @@
-// `.path.json` v1 schema validation, canonical serialization, and deterministic
-// SHA-256 hashing (synchronous FIPS 180-4 so Node tests and non-HTTPS loopback
-// contexts share identical hashes).
+// `.path.json` v1 schema validation, C++-aligned canonical serialization,
+// and deterministic SHA-256 hashing (synchronous FIPS 180-4 so Node tests and
+// non-HTTPS loopback contexts share identical hashes).
 
 import type {
   SpatialEventMarker,
@@ -16,6 +16,8 @@ const MAX_WAYPOINTS = 256;
 const MAX_ZONES = 64;
 const MAX_OBSTACLES = 128;
 const MAX_EVENTS = 128;
+const MIN_SAMPLE_SPACING_M = 0.005;
+const MAX_SAMPLE_SPACING_M = 2.0;
 
 export class PathSchemaError extends Error {
   constructor(message: string) {
@@ -135,6 +137,8 @@ function parseWaypoint(value: unknown, index: number): SpatialWaypoint {
     y_m: reqFinite(obj, 'y_m', label),
     heading_rad: headingVal,
   };
+  const corridorM = optPositive(obj, 'corridor_m', label);
+  if (corridorM !== undefined) wp.corridor_m = corridorM;
   const tangentRad = optFinite(obj, 'tangent_rad', label);
   if (tangentRad !== undefined) wp.tangent_rad = tangentRad;
   const tangentStrength = optPositive(obj, 'tangent_strength', label);
@@ -159,8 +163,13 @@ function parseZone(value: unknown, index: number): SpatialZone {
   if (sStart < 0 || sEnd <= sStart) {
     fail(`${label} must satisfy 0 <= s_start_m < s_end_m`);
   }
+  const rawName = obj.name;
+  const name =
+    typeof rawName === 'string' && rawName.trim().length > 0
+      ? rawName.trim().slice(0, 64)
+      : `zone_${index + 1}`;
   const zone: SpatialZone = {
-    name: reqString(obj, 'name', label, 64),
+    name,
     s_start_m: sStart,
     s_end_m: sEnd,
   };
@@ -180,8 +189,13 @@ function parseZone(value: unknown, index: number): SpatialZone {
 function parseObstacle(value: unknown, index: number): SpatialObstacle {
   const label = `obstacles[${index}]`;
   const obj = asObject(value, label);
+  const rawName = obj.name;
+  const name =
+    typeof rawName === 'string' && rawName.trim().length > 0
+      ? rawName.trim().slice(0, 64)
+      : `obstacle_${index + 1}`;
   return {
-    name: reqString(obj, 'name', label, 64),
+    name,
     x_m: reqFinite(obj, 'x_m', label),
     y_m: reqFinite(obj, 'y_m', label),
     radius_m: reqPositive(obj, 'radius_m', label),
@@ -193,10 +207,16 @@ function parseEvent(value: unknown, index: number): SpatialEventMarker {
   const obj = asObject(value, label);
   const sM = reqFinite(obj, 's_m', label);
   if (sM < 0) fail(`${label}.s_m must be >= 0`);
+  const name = reqString(obj, 'name', label, 64);
+  const rawAction = obj.action;
+  const action =
+    typeof rawAction === 'string' && rawAction.trim().length > 0
+      ? rawAction.trim().slice(0, 128)
+      : name;
   return {
-    name: reqString(obj, 'name', label, 64),
+    name,
     s_m: sM,
-    action: reqString(obj, 'action', label, 128),
+    action,
   };
 }
 
@@ -207,8 +227,10 @@ export function validatePathSpec(value: unknown): SpatialPathSpec {
   }
   const name = reqString(obj, 'name', 'path', 64);
   const sampleSpacing = reqPositive(obj, 'sample_spacing_m', 'path');
-  if (sampleSpacing < 0.01 || sampleSpacing > 2.0) {
-    fail('path.sample_spacing_m must be in [0.01, 2.0] m');
+  if (sampleSpacing < MIN_SAMPLE_SPACING_M || sampleSpacing > MAX_SAMPLE_SPACING_M) {
+    fail(
+      `path.sample_spacing_m must be in [${MIN_SAMPLE_SPACING_M}, ${MAX_SAMPLE_SPACING_M}] m`,
+    );
   }
   const defaultCorridor = reqPositive(obj, 'default_corridor_m', 'path');
   const defaultMaxSpeed = reqPositive(obj, 'default_max_speed_mps', 'path');
@@ -269,75 +291,135 @@ export function parsePathJson(text: string): SpatialPathSpec {
   return validatePathSpec(parsed);
 }
 
-function roundNum(v: number, digits = 6): number {
-  const p = 10 ** digits;
-  const r = Math.round(v * p) / p;
-  return Object.is(r, -0) ? 0 : r;
+// Matches C++ `FormatFixed6Trimmed` in `frc/trajectory/spatial_path_json.cc`.
+function formatFixed6Trimmed(v: number, what: string): string {
+  if (!Number.isFinite(v)) {
+    fail(`canonicalizePathSpec: ${what} must be finite`);
+  }
+  const clean = Math.abs(v) < 5e-7 ? 0 : v;
+  let s = clean.toFixed(6);
+  if (s.includes('.')) {
+    s = s.replace(/0+$/, '').replace(/\.$/, '');
+  }
+  return s === '-0' ? '0' : s;
 }
 
+function quoteJson(s: string): string {
+  return JSON.stringify(s);
+}
+
+// Produces canonical `.path.json` aligned with C++ `SerializeSpatialPathSpec`:
+// compact single-line objects for waypoints, zones, obstacles, and events,
+// using `yaw_rad`, `corridor_m`, `stop_dwell_s`, `max_linear_mps`, and
+// `max_linear_accel_mps2`.
 export function canonicalizePathSpec(spec: SpatialPathSpec): string {
-  const normalized: SpatialPathSpec = {
-    version: 1,
-    name: spec.name,
-    sample_spacing_m: roundNum(spec.sample_spacing_m, 4),
-    default_corridor_m: roundNum(spec.default_corridor_m, 4),
-    default_max_speed_mps: roundNum(spec.default_max_speed_mps, 4),
-    default_max_accel_mps2: roundNum(spec.default_max_accel_mps2, 4),
-    waypoints: spec.waypoints.map(wp => {
-      const out: SpatialWaypoint = {
-        x_m: roundNum(wp.x_m, 4),
-        y_m: roundNum(wp.y_m, 4),
-        heading_rad: roundNum(wp.heading_rad, 5),
-      };
-      if (wp.tangent_rad !== undefined) {
-        out.tangent_rad = roundNum(wp.tangent_rad, 5);
-      }
-      if (wp.tangent_strength !== undefined) {
-        out.tangent_strength = roundNum(wp.tangent_strength, 4);
-      }
-      if (wp.stop) out.stop = true;
-      if (wp.stop_dwell_s !== undefined && wp.stop_dwell_s > 0) {
-        out.stop_dwell_s = roundNum(wp.stop_dwell_s, 3);
-      }
-      if (wp.provenance) {
-        out.provenance = {
-          source: wp.provenance.source,
-          timestamp_iso: wp.provenance.timestamp_iso,
-          pose_std_m: roundNum(wp.provenance.pose_std_m, 4),
-        };
-      }
-      return out;
-    }),
-    zones: spec.zones.map(z => {
-      const out: SpatialZone = {
-        name: z.name,
-        s_start_m: roundNum(z.s_start_m, 4),
-        s_end_m: roundNum(z.s_end_m, 4),
-      };
-      if (z.max_speed_mps !== undefined) {
-        out.max_speed_mps = roundNum(z.max_speed_mps, 4);
-      }
-      if (z.max_accel_mps2 !== undefined) {
-        out.max_accel_mps2 = roundNum(z.max_accel_mps2, 4);
-      }
-      if (z.corridor_m !== undefined) {
-        out.corridor_m = roundNum(z.corridor_m, 4);
-      }
-      return out;
-    }),
-    obstacles: spec.obstacles.map(o => ({
-      name: o.name,
-      x_m: roundNum(o.x_m, 4),
-      y_m: roundNum(o.y_m, 4),
-      radius_m: roundNum(o.radius_m, 4),
-    })),
-    events: spec.events.map(e => ({
-      name: e.name,
-      s_m: roundNum(e.s_m, 4),
-      action: e.action,
-    })),
-  };
-  return JSON.stringify(normalized, null, 2) + '\n';
+  let out = '{\n';
+  out += `  "version": 1,\n`;
+  out += `  "name": ${quoteJson(spec.name)},\n`;
+  out += `  "sample_spacing_m": ${formatFixed6Trimmed(spec.sample_spacing_m, 'sample_spacing_m')},\n`;
+  out += `  "default_corridor_m": ${formatFixed6Trimmed(spec.default_corridor_m, 'default_corridor_m')},\n`;
+  out += `  "default_max_speed_mps": ${formatFixed6Trimmed(spec.default_max_speed_mps, 'default_max_speed_mps')},\n`;
+  out += `  "default_max_accel_mps2": ${formatFixed6Trimmed(spec.default_max_accel_mps2, 'default_max_accel_mps2')},\n`;
+
+  out += '  "waypoints": [';
+  if (spec.waypoints.length > 0) out += '\n';
+  spec.waypoints.forEach((wp, i) => {
+    const parts: string[] = [
+      `"x_m": ${formatFixed6Trimmed(wp.x_m, 'waypoints.x_m')}`,
+      `"y_m": ${formatFixed6Trimmed(wp.y_m, 'waypoints.y_m')}`,
+      `"yaw_rad": ${formatFixed6Trimmed(wp.heading_rad, 'waypoints.yaw_rad')}`,
+    ];
+    if (wp.corridor_m !== undefined) {
+      parts.push(
+        `"corridor_m": ${formatFixed6Trimmed(wp.corridor_m, 'waypoints.corridor_m')}`,
+      );
+    }
+    if (wp.tangent_rad !== undefined) {
+      parts.push(
+        `"tangent_rad": ${formatFixed6Trimmed(wp.tangent_rad, 'waypoints.tangent_rad')}`,
+      );
+    }
+    if (wp.tangent_strength !== undefined) {
+      parts.push(
+        `"tangent_strength": ${formatFixed6Trimmed(wp.tangent_strength, 'waypoints.tangent_strength')}`,
+      );
+    }
+    if (wp.stop) {
+      parts.push('"stop": true');
+    }
+    if (wp.stop_dwell_s !== undefined) {
+      parts.push(
+        `"stop_dwell_s": ${formatFixed6Trimmed(wp.stop_dwell_s, 'waypoints.stop_dwell_s')}`,
+      );
+    }
+    if (wp.provenance) {
+      parts.push(
+        `"provenance": {"source": ${quoteJson(wp.provenance.source)}, "timestamp_iso": ${quoteJson(wp.provenance.timestamp_iso)}, "pose_std_m": ${formatFixed6Trimmed(wp.provenance.pose_std_m, 'waypoints.provenance.pose_std_m')}}`,
+      );
+    }
+    out += `    {${parts.join(', ')}}`;
+    if (i + 1 < spec.waypoints.length) out += ',';
+    out += '\n';
+  });
+  out += spec.waypoints.length === 0 ? '],\n' : '  ],\n';
+
+  out += '  "zones": [';
+  if (spec.zones.length > 0) out += '\n';
+  spec.zones.forEach((z, i) => {
+    const parts: string[] = [];
+    if (z.name) parts.push(`"name": ${quoteJson(z.name)}`);
+    parts.push(`"s_start_m": ${formatFixed6Trimmed(z.s_start_m, 'zones.s_start_m')}`);
+    parts.push(`"s_end_m": ${formatFixed6Trimmed(z.s_end_m, 'zones.s_end_m')}`);
+    if (z.max_speed_mps !== undefined) {
+      parts.push(
+        `"max_linear_mps": ${formatFixed6Trimmed(z.max_speed_mps, 'zones.max_linear_mps')}`,
+      );
+    }
+    if (z.max_accel_mps2 !== undefined) {
+      parts.push(
+        `"max_linear_accel_mps2": ${formatFixed6Trimmed(z.max_accel_mps2, 'zones.max_linear_accel_mps2')}`,
+      );
+    }
+    if (z.corridor_m !== undefined) {
+      parts.push(
+        `"corridor_m": ${formatFixed6Trimmed(z.corridor_m, 'zones.corridor_m')}`,
+      );
+    }
+    out += `    {${parts.join(', ')}}`;
+    if (i + 1 < spec.zones.length) out += ',';
+    out += '\n';
+  });
+  out += spec.zones.length === 0 ? '],\n' : '  ],\n';
+
+  out += '  "obstacles": [';
+  if (spec.obstacles.length > 0) out += '\n';
+  spec.obstacles.forEach((o, i) => {
+    const parts: string[] = [];
+    if (o.name) parts.push(`"name": ${quoteJson(o.name)}`);
+    parts.push(`"x_m": ${formatFixed6Trimmed(o.x_m, 'obstacles.x_m')}`);
+    parts.push(`"y_m": ${formatFixed6Trimmed(o.y_m, 'obstacles.y_m')}`);
+    parts.push(`"radius_m": ${formatFixed6Trimmed(o.radius_m, 'obstacles.radius_m')}`);
+    out += `    {${parts.join(', ')}}`;
+    if (i + 1 < spec.obstacles.length) out += ',';
+    out += '\n';
+  });
+  out += spec.obstacles.length === 0 ? '],\n' : '  ],\n';
+
+  out += '  "events": [';
+  if (spec.events.length > 0) out += '\n';
+  spec.events.forEach((e, i) => {
+    const parts: string[] = [
+      `"name": ${quoteJson(e.name)}`,
+      `"s_m": ${formatFixed6Trimmed(e.s_m, 'events.s_m')}`,
+    ];
+    if (e.action) parts.push(`"action": ${quoteJson(e.action)}`);
+    out += `    {${parts.join(', ')}}`;
+    if (i + 1 < spec.events.length) out += ',';
+    out += '\n';
+  });
+  out += spec.events.length === 0 ? ']\n' : '  ]\n';
+  out += '}\n';
+  return out;
 }
 
 // Synchronous FIPS 180-4 SHA-256 over UTF-8 text.
@@ -362,7 +444,7 @@ function rotr(x: number, n: number): number {
 export function sha256Hex(text: string): string {
   const data = new TextEncoder().encode(text);
   const bitLen = data.length * 8;
-  const padLen = ((data.length + 9 + 63) & ~63);
+  const padLen = (data.length + 9 + 63) & ~63;
   const buf = new Uint8Array(padLen);
   buf.set(data);
   buf[data.length] = 0x80;

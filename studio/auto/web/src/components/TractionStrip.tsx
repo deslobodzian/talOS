@@ -1,35 +1,43 @@
 // THE ONE distinctive domain element:
-// Shared-width, high-DPI arc-length `s (m)` Speed & 4-Wheel Grip Feasibility
-// Strip positioned directly beneath the FieldCanvas.
-//   - Row 1: Speed (m/s) vs. dynamic speed limit curve
+// Shared-width, high-DPI arc-length `s (m)` Speed, Battery Voltage & 4-Wheel
+// Grip Feasibility Strip positioned directly beneath the FieldCanvas.
+//   - Row 1: Speed (m/s) vs. dynamic speed limit (dashed) + bus voltage (V)
 //   - Rows 2-5: FL, FR, RL, RR per-wheel grip utilization
-//       < 85%: calm neutral grey
-//       85-100%: amber
-//       > 100%: red
+//       < 85%: calm neutral grey | 85-100%: amber | > 100%: red
 //   - Bottom axis: Spatial action trigger ticks along `s`
-//   - Bi-directional hover, drag, and keyboard scrubbing synced to the ghost
+//   - Bi-directional hover, drag, and keyboard scrubbing synced to real-time `scrubT`
 
 import React, {useCallback, useEffect, useRef, useState} from 'react';
-import {clamp, sampleAtArcLength} from '../field_math';
+import {
+  clamp,
+  RAD_TO_DEG,
+  sampleAtArcLength,
+  sampleAtTime,
+} from '../field_math';
 import type {EvaluateSuccessResponse, ThemeMode} from '../types';
 
 export interface TractionStripProps {
   evaluation: EvaluateSuccessResponse | null;
   scrubS: number;
+  scrubT: number;
   theme: ThemeMode;
-  onScrubChange: (s_m: number) => void;
+  onScrubSChange: (s_m: number) => void;
   onSelectEvent?: (index: number) => void;
 }
 
-const LEFT_GUTTER = 48;
-const RIGHT_GUTTER = 16;
+const LEFT_GUTTER_PX = 48;
+const RIGHT_GUTTER_PX = 40;
+const STRIP_HEIGHT_PX = 152;
 const WHEEL_LABELS = ['FL', 'FR', 'RL', 'RR'] as const;
+const VOLT_MIN_V = 8.0;
+const VOLT_MAX_V = 13.0;
 
 export const TractionStrip: React.FC<TractionStripProps> = ({
   evaluation,
   scrubS,
+  scrubT,
   theme,
-  onScrubChange,
+  onScrubSChange,
   onSelectEvent,
 }) => {
   const wrapRef = useRef<HTMLDivElement | null>(null);
@@ -50,21 +58,22 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
 
   const totalLen = evaluation?.total_length_m ?? 0;
   const samples = evaluation?.samples ?? [];
-  const activeSample = sampleAtArcLength(samples, scrubS);
+  const activeSample =
+    sampleAtTime(samples, scrubT) ?? sampleAtArcLength(samples, scrubS);
 
   const sToX = useCallback(
     (s_m: number, w: number) => {
-      const plotW = Math.max(40, w - LEFT_GUTTER - RIGHT_GUTTER);
+      const plotW = Math.max(40, w - LEFT_GUTTER_PX - RIGHT_GUTTER_PX);
       const frac = totalLen > 1e-6 ? clamp(s_m / totalLen, 0, 1) : 0;
-      return LEFT_GUTTER + frac * plotW;
+      return LEFT_GUTTER_PX + frac * plotW;
     },
     [totalLen],
   );
 
   const xToS = useCallback(
     (px: number, w: number) => {
-      const plotW = Math.max(40, w - LEFT_GUTTER - RIGHT_GUTTER);
-      const frac = clamp((px - LEFT_GUTTER) / plotW, 0, 1);
+      const plotW = Math.max(40, w - LEFT_GUTTER_PX - RIGHT_GUTTER_PX);
+      const frac = clamp((px - LEFT_GUTTER_PX) / plotW, 0, 1);
       return frac * totalLen;
     },
     [totalLen],
@@ -76,10 +85,9 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const height = 148;
     const dpr = window.devicePixelRatio || 1;
     const targetW = Math.round(width * dpr);
-    const targetH = Math.round(height * dpr);
+    const targetH = Math.round(STRIP_HEIGHT_PX * dpr);
     if (canvas.width !== targetW || canvas.height !== targetH) {
       canvas.width = targetW;
       canvas.height = targetH;
@@ -89,31 +97,31 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
     ctx.scale(dpr, dpr);
 
     const style = getComputedStyle(document.documentElement);
-    const g = (name: string, fallback: string) =>
-      style.getPropertyValue(name).trim() || fallback;
+    const g = (name: string) => style.getPropertyValue(name).trim();
 
-    const bg = g('--surface', '#ffffff');
-    const border = g('--border', '#c5ced9');
-    const textMuted = g('--text-muted', '#505e70');
-    const textMain = g('--text', '#131820');
-    const speedActual = g('--strip-speed-actual', '#1456b8');
-    const speedLimit = g('--strip-speed-limit', '#68778a');
-    const gripCalm = g('--strip-grip-calm', '#9aa6b5');
-    const gripWarn = g('--strip-grip-warn', '#c47400');
-    const gripOver = g('--strip-grip-over', '#c2252b');
-    const gripTrack = g('--strip-grip-track', '#e6ebf1');
-    const eventColor = g('--canvas-event', '#0f6e3d');
-    const scrubColor = g('--strip-scrub', '#131820');
-    const fontMono = g('--font-mono', 'ui-monospace, monospace');
+    const bg = g('--surface');
+    const border = g('--border');
+    const textMuted = g('--text-muted');
+    const textMain = g('--text');
+    const speedActual = g('--strip-speed-actual');
+    const speedLimit = g('--strip-speed-limit');
+    const voltageColor = g('--strip-voltage');
+    const gripCalm = g('--strip-grip-calm');
+    const gripWarn = g('--strip-grip-warn');
+    const gripOver = g('--strip-grip-over');
+    const gripTrack = g('--strip-grip-track');
+    const eventColor = g('--canvas-event');
+    const scrubColor = g('--strip-scrub');
+    const fontMono = g('--font-mono');
 
     ctx.fillStyle = bg;
-    ctx.fillRect(0, 0, width, height);
+    ctx.fillRect(0, 0, width, STRIP_HEIGHT_PX);
 
-    const plotW = Math.max(40, width - LEFT_GUTTER - RIGHT_GUTTER);
+    const plotW = Math.max(40, width - LEFT_GUTTER_PX - RIGHT_GUTTER_PX);
     const speedTop = 10;
-    const speedHeight = 48;
+    const speedHeight = 50;
     const speedBottom = speedTop + speedHeight;
-    const gripTop = 66;
+    const gripTop = 68;
     const rowH = 11;
     const rowGap = 3;
     const axisY = gripTop + 4 * (rowH + rowGap) + 4;
@@ -121,12 +129,12 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
     if (samples.length < 2 || totalLen <= 1e-6) {
       ctx.font = `12px ${fontMono}`;
       ctx.fillStyle = textMuted;
-      ctx.fillText('No evaluated samples', LEFT_GUTTER, speedTop + 28);
+      ctx.fillText('No evaluated samples', LEFT_GUTTER_PX, speedTop + 28);
       ctx.restore();
       return;
     }
 
-    // 1. Speed vs Dynamic Limit plot (Row 1)
+    // 1. Speed vs Dynamic Limit + Bus Voltage (Row 1)
     let vMax = 1.0;
     for (const s of samples) {
       vMax = Math.max(vMax, s.speed_mps, s.speed_limit_mps);
@@ -136,18 +144,51 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
     ctx.strokeStyle = border;
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(LEFT_GUTTER, speedTop);
-    ctx.lineTo(LEFT_GUTTER + plotW, speedTop);
-    ctx.moveTo(LEFT_GUTTER, speedBottom);
-    ctx.lineTo(LEFT_GUTTER + plotW, speedBottom);
+    ctx.moveTo(LEFT_GUTTER_PX, speedTop);
+    ctx.lineTo(LEFT_GUTTER_PX + plotW, speedTop);
+    ctx.moveTo(LEFT_GUTTER_PX, speedBottom);
+    ctx.lineTo(LEFT_GUTTER_PX + plotW, speedBottom);
     ctx.stroke();
 
     ctx.font = `10px ${fontMono}`;
     ctx.fillStyle = textMuted;
     ctx.textAlign = 'right';
-    ctx.fillText(`${vMax.toFixed(1)}`, LEFT_GUTTER - 6, speedTop + 9);
-    ctx.fillText('m/s', LEFT_GUTTER - 6, speedTop + 26);
-    ctx.fillText('0.0', LEFT_GUTTER - 6, speedBottom);
+    ctx.fillText(`${vMax.toFixed(1)}`, LEFT_GUTTER_PX - 6, speedTop + 9);
+    ctx.fillText('m/s', LEFT_GUTTER_PX - 6, speedTop + 27);
+    ctx.fillText('0.0', LEFT_GUTTER_PX - 6, speedBottom);
+
+    // Right-hand voltage axis labels
+    ctx.fillStyle = voltageColor;
+    ctx.textAlign = 'left';
+    ctx.fillText(
+      `${VOLT_MAX_V.toFixed(0)}V`,
+      LEFT_GUTTER_PX + plotW + 5,
+      speedTop + 9,
+    );
+    ctx.fillText(
+      `${VOLT_MIN_V.toFixed(0)}V`,
+      LEFT_GUTTER_PX + plotW + 5,
+      speedBottom,
+    );
+
+    // Battery voltage curve
+    ctx.save();
+    ctx.strokeStyle = voltageColor;
+    ctx.lineWidth = 1.35;
+    ctx.beginPath();
+    samples.forEach((s, i) => {
+      const x = sToX(s.s_m, width);
+      const frac = clamp(
+        (s.voltage_v - VOLT_MIN_V) / (VOLT_MAX_V - VOLT_MIN_V),
+        0,
+        1,
+      );
+      const y = speedBottom - frac * speedHeight;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    ctx.restore();
 
     // Dynamic speed limit curve (dashed)
     ctx.save();
@@ -157,7 +198,8 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
     ctx.beginPath();
     samples.forEach((s, i) => {
       const x = sToX(s.s_m, width);
-      const y = speedBottom - (clamp(s.speed_limit_mps, 0, vMax) / vMax) * speedHeight;
+      const y =
+        speedBottom - (clamp(s.speed_limit_mps, 0, vMax) / vMax) * speedHeight;
       if (i === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     });
@@ -170,7 +212,8 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
     ctx.beginPath();
     samples.forEach((s, i) => {
       const x = sToX(s.s_m, width);
-      const y = speedBottom - (clamp(s.speed_mps, 0, vMax) / vMax) * speedHeight;
+      const y =
+        speedBottom - (clamp(s.speed_mps, 0, vMax) / vMax) * speedHeight;
       if (i === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     });
@@ -180,12 +223,12 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
     for (let w = 0; w < 4; w++) {
       const ry = gripTop + w * (rowH + rowGap);
       ctx.fillStyle = gripTrack;
-      ctx.fillRect(LEFT_GUTTER, ry, plotW, rowH);
+      ctx.fillRect(LEFT_GUTTER_PX, ry, plotW, rowH);
 
       ctx.font = `10px ${fontMono}`;
       ctx.fillStyle = textMuted;
       ctx.textAlign = 'right';
-      ctx.fillText(WHEEL_LABELS[w], LEFT_GUTTER - 6, ry + rowH - 2);
+      ctx.fillText(WHEEL_LABELS[w], LEFT_GUTTER_PX - 6, ry + rowH - 2);
 
       for (let i = 0; i < samples.length - 1; i++) {
         const s0 = samples[i];
@@ -206,8 +249,8 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
     ctx.strokeStyle = border;
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(LEFT_GUTTER, axisY);
-    ctx.lineTo(LEFT_GUTTER + plotW, axisY);
+    ctx.moveTo(LEFT_GUTTER_PX, axisY);
+    ctx.lineTo(LEFT_GUTTER_PX + plotW, axisY);
     ctx.stroke();
 
     const tickStep = totalLen > 12 ? 2 : 1;
@@ -223,7 +266,6 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
       ctx.fillText(`${s.toFixed(0)}m`, x, axisY + 15);
     }
 
-    // Action trigger markers along `s`
     const markers = evaluation?.markers ?? [];
     markers.forEach(m => {
       const x = sToX(m.s_m, width);
@@ -269,8 +311,7 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
 
   const scrubFromClientX = (clientX: number, target: HTMLCanvasElement) => {
     const rect = target.getBoundingClientRect();
-    const px = clientX - rect.left;
-    onScrubChange(xToS(px, width));
+    onScrubSChange(xToS(clientX - rect.left, width));
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -278,10 +319,8 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
     e.currentTarget.setPointerCapture(e.pointerId);
     const rect = e.currentTarget.getBoundingClientRect();
     const px = e.clientX - rect.left;
-    const s = xToS(px, width);
-    onScrubChange(s);
+    onScrubSChange(xToS(px, width));
 
-    // Clicking directly on an event tick selects that event in the inspector.
     if (onSelectEvent && evaluation?.markers) {
       for (let i = 0; i < evaluation.markers.length; i++) {
         const mx = sToX(evaluation.markers[i].s_m, width);
@@ -299,25 +338,21 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
     }
   };
 
-  const handlePointerUp = () => {
-    draggingRef.current = false;
-  };
-
   const handleKeyDown = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
     if (totalLen <= 0) return;
     const step = e.shiftKey ? 0.5 : 0.1;
     if (e.key === 'ArrowRight') {
       e.preventDefault();
-      onScrubChange(clamp(scrubS + step, 0, totalLen));
+      onScrubSChange(clamp(scrubS + step, 0, totalLen));
     } else if (e.key === 'ArrowLeft') {
       e.preventDefault();
-      onScrubChange(clamp(scrubS - step, 0, totalLen));
+      onScrubSChange(clamp(scrubS - step, 0, totalLen));
     } else if (e.key === 'Home') {
       e.preventDefault();
-      onScrubChange(0);
+      onScrubSChange(0);
     } else if (e.key === 'End') {
       e.preventDefault();
-      onScrubChange(totalLen);
+      onScrubSChange(totalLen);
     }
   };
 
@@ -330,12 +365,13 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
   return (
     <section
       className="traction-strip"
-      aria-label="Speed and four-wheel grip feasibility strip"
+      aria-label="Speed, voltage, and four-wheel grip feasibility strip"
       data-testid="traction-strip"
     >
       <div className="strip-header">
-        <span className="section-title">Speed &amp; Wheel Grip vs. s (m)</span>
+        <span className="section-title">Speed, Voltage &amp; Grip vs. s (m)</span>
         <div className="strip-readouts" data-testid="strip-readouts">
+          <span>t = {scrubT.toFixed(2)} s</span>
           <span>s = {scrubS.toFixed(2)} m</span>
           {activeSample && (
             <>
@@ -343,10 +379,15 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
                 v = {activeSample.speed_mps.toFixed(2)} /{' '}
                 {activeSample.speed_limit_mps.toFixed(2)} m/s
               </span>
+              <span>a = {activeSample.accel_mps2.toFixed(2)} m/s²</span>
+              <span>ω = {activeSample.omega_radps.toFixed(2)} rad/s</span>
+              <span>
+                hdg = {(activeSample.heading_rad * RAD_TO_DEG).toFixed(1)}°
+              </span>
               <span
                 className="status-tag"
                 data-tone={gripTone}
-                title="Peak wheel grip at scrubbed arc length"
+                title="Peak wheel grip at scrubbed point (FL/FR/RL/RR)"
               >
                 Grip {peakGripPct}% (
                 {activeSample.wheel_grip
@@ -372,8 +413,12 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
           aria-valuenow={Number(scrubS.toFixed(2))}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUp}
-          onPointerCancel={handlePointerUp}
+          onPointerUp={() => {
+            draggingRef.current = false;
+          }}
+          onPointerCancel={() => {
+            draggingRef.current = false;
+          }}
           onKeyDown={handleKeyDown}
           data-testid="traction-strip-canvas"
         />

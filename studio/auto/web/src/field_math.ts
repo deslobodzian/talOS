@@ -1,26 +1,47 @@
-// Pure field geometry, alliance transforms (Blue-origin <-> Red 180-degree
-// rotational symmetry matching talOS AllianceFlip::kRotate), spline sampling,
-// and world <-> canvas pixel projection. Zero DOM dependencies so every
-// transform is unit-testable directly under Node.
+// Pure field geometry, alliance transforms (Blue-origin <-> Red rotational
+// `rotate` and mirrored `mirror` symmetry matching talOS AllianceFlip),
+// time-accurate & arc-length sampling, snapping, path reversal, and
+// world <-> canvas pixel projection. Zero DOM dependencies so every transform
+// is unit-testable directly under Node.
 
 import type {
   Alliance,
+  AllianceFlip,
   EvaluatedSample,
   FieldDimensions,
+  GridSnapM,
   Pose2D,
+  RobotFootprint,
+  SpatialPathSpec,
   SpatialWaypoint,
 } from './types';
 
 export const RAD_TO_DEG = 180 / Math.PI;
 export const DEG_TO_RAD = Math.PI / 180;
-export const ROBOT_HALF_LENGTH_M = 0.42;
-export const ROBOT_HALF_WIDTH_M = 0.42;
+export const ROBOT_HALF_LENGTH_M = 0.44;
+export const ROBOT_HALF_WIDTH_M = 0.44;
+export const ANGLE_SNAP_DEG = 15;
+const MIN_EVAL_SPEED_MPS = 0.15;
+const DWELL_DETECT_EPS_S = 1e-3;
+const STOP_SPEED_EPS_MPS = 1e-4;
+
 export const WHEEL_OFFSETS_M: ReadonlyArray<readonly [number, number, string]> = [
-  [0.29, 0.29, 'FL'],
-  [0.29, -0.29, 'FR'],
-  [-0.29, 0.29, 'RL'],
-  [-0.29, -0.29, 'RR'],
+  [0.3, 0.3, 'FL'],
+  [0.3, -0.3, 'FR'],
+  [-0.3, 0.3, 'RL'],
+  [-0.3, -0.3, 'RR'],
 ];
+
+export const DEFAULT_ROBOT_FOOTPRINT: RobotFootprint = {
+  length_m: ROBOT_HALF_LENGTH_M * 2,
+  width_m: ROBOT_HALF_WIDTH_M * 2,
+  modules: [
+    {name: 'front_left', x_m: 0.3, y_m: 0.3},
+    {name: 'front_right', x_m: 0.3, y_m: -0.3},
+    {name: 'rear_left', x_m: -0.3, y_m: 0.3},
+    {name: 'rear_right', x_m: -0.3, y_m: -0.3},
+  ],
+};
 
 export function clamp(v: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, v));
@@ -40,14 +61,38 @@ export function lerpAngleRad(a: number, b: number, t: number): number {
   return wrapAngleRad(a + shortestAngleDelta(a, b) * t);
 }
 
-// AllianceFlip::kRotate — exact self-inverse mapping between Blue-origin
-// coordinates and Red-alliance field view.
+export function snapToGrid(value_m: number, step_m: GridSnapM): number {
+  if (step_m <= 0) return value_m;
+  return Math.round(value_m / step_m) * step_m;
+}
+
+export function snapAngleRad(
+  rad: number,
+  enabled: boolean,
+  stepDeg = ANGLE_SNAP_DEG,
+): number {
+  if (!enabled || stepDeg <= 0) return wrapAngleRad(rad);
+  const stepRad = stepDeg * DEG_TO_RAD;
+  return wrapAngleRad(Math.round(rad / stepRad) * stepRad);
+}
+
+// AllianceFlip::kRotate / AllianceFlip::kMirror — exact self-inverse mappings
+// between Blue-origin coordinates and Red-alliance field view (matches
+// `frc/trajectory/trajectory.cc`).
 export function transformPoseForAlliance(
   pose: Pose2D,
   alliance: Alliance,
   field: FieldDimensions,
+  flip: AllianceFlip = 'rotate',
 ): Pose2D {
   if (alliance === 'blue') return {...pose};
+  if (flip === 'mirror') {
+    return {
+      x_m: field.length_m - pose.x_m,
+      y_m: pose.y_m,
+      yaw_rad: wrapAngleRad(Math.PI - pose.yaw_rad),
+    };
+  }
   return {
     x_m: field.length_m - pose.x_m,
     y_m: field.width_m - pose.y_m,
@@ -60,16 +105,22 @@ export function transformPointForAlliance(
   y_m: number,
   alliance: Alliance,
   field: FieldDimensions,
+  flip: AllianceFlip = 'rotate',
 ): {x_m: number; y_m: number} {
   if (alliance === 'blue') return {x_m, y_m};
+  if (flip === 'mirror') {
+    return {x_m: field.length_m - x_m, y_m};
+  }
   return {x_m: field.length_m - x_m, y_m: field.width_m - y_m};
 }
 
 export function transformAngleForAlliance(
   rad: number,
   alliance: Alliance,
+  flip: AllianceFlip = 'rotate',
 ): number {
   if (alliance === 'blue') return wrapAngleRad(rad);
+  if (flip === 'mirror') return wrapAngleRad(Math.PI - rad);
   return wrapAngleRad(rad + Math.PI);
 }
 
@@ -104,6 +155,37 @@ export function effectiveWaypointTangent(
   };
 }
 
+function interpolateSamples(
+  a: EvaluatedSample,
+  b: EvaluatedSample,
+  alpha: number,
+  sOverride?: number,
+  tOverride?: number,
+): EvaluatedSample {
+  const t = clamp(alpha, 0, 1);
+  return {
+    s_m: sOverride ?? a.s_m + (b.s_m - a.s_m) * t,
+    t_s: tOverride ?? a.t_s + (b.t_s - a.t_s) * t,
+    x_m: a.x_m + (b.x_m - a.x_m) * t,
+    y_m: a.y_m + (b.y_m - a.y_m) * t,
+    heading_rad: lerpAngleRad(a.heading_rad, b.heading_rad, t),
+    curvature_radpm:
+      a.curvature_radpm + (b.curvature_radpm - a.curvature_radpm) * t,
+    speed_mps: a.speed_mps + (b.speed_mps - a.speed_mps) * t,
+    speed_limit_mps:
+      a.speed_limit_mps + (b.speed_limit_mps - a.speed_limit_mps) * t,
+    accel_mps2: a.accel_mps2 + (b.accel_mps2 - a.accel_mps2) * t,
+    omega_radps: a.omega_radps + (b.omega_radps - a.omega_radps) * t,
+    wheel_grip: [
+      a.wheel_grip[0] + (b.wheel_grip[0] - a.wheel_grip[0]) * t,
+      a.wheel_grip[1] + (b.wheel_grip[1] - a.wheel_grip[1]) * t,
+      a.wheel_grip[2] + (b.wheel_grip[2] - a.wheel_grip[2]) * t,
+      a.wheel_grip[3] + (b.wheel_grip[3] - a.wheel_grip[3]) * t,
+    ],
+    voltage_v: a.voltage_v + (b.voltage_v - a.voltage_v) * t,
+  };
+}
+
 // Interpolate an evaluated sample at arbitrary arc-length `s_m`.
 export function sampleAtArcLength(
   samples: readonly EvaluatedSample[],
@@ -124,23 +206,59 @@ export function sampleAtArcLength(
   const a = samples[lo];
   const b = samples[hi];
   const span = Math.max(1e-9, b.s_m - a.s_m);
-  const t = clamp((s_m - a.s_m) / span, 0, 1);
-  return {
-    s_m,
-    x_m: a.x_m + (b.x_m - a.x_m) * t,
-    y_m: a.y_m + (b.y_m - a.y_m) * t,
-    heading_rad: lerpAngleRad(a.heading_rad, b.heading_rad, t),
-    curvature_radpm: a.curvature_radpm + (b.curvature_radpm - a.curvature_radpm) * t,
-    speed_mps: a.speed_mps + (b.speed_mps - a.speed_mps) * t,
-    speed_limit_mps: a.speed_limit_mps + (b.speed_limit_mps - a.speed_limit_mps) * t,
-    wheel_grip: [
-      a.wheel_grip[0] + (b.wheel_grip[0] - a.wheel_grip[0]) * t,
-      a.wheel_grip[1] + (b.wheel_grip[1] - a.wheel_grip[1]) * t,
-      a.wheel_grip[2] + (b.wheel_grip[2] - a.wheel_grip[2]) * t,
-      a.wheel_grip[3] + (b.wheel_grip[3] - a.wheel_grip[3]) * t,
-    ],
-    voltage_v: a.voltage_v + (b.voltage_v - a.voltage_v) * t,
-  };
+  const alpha = clamp((s_m - a.s_m) / span, 0, 1);
+  return interpolateSamples(a, b, alpha, s_m);
+}
+
+// Interpolate an evaluated sample at real playback time `t_s`, faithfully
+// pausing at start and interior/end stop dwells (matching `spatial_path_eval.cc`
+// where dwell time is embedded into the adjacent sample's `t_s`).
+export function sampleAtTime(
+  samples: readonly EvaluatedSample[],
+  t_s: number,
+): EvaluatedSample | null {
+  if (samples.length === 0) return null;
+  if (samples.length === 1 || t_s <= samples[0].t_s) return samples[0];
+  const last = samples[samples.length - 1];
+  if (t_s >= last.t_s) return last;
+
+  let lo = 0;
+  let hi = samples.length - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (samples[mid].t_s <= t_s) lo = mid;
+    else hi = mid;
+  }
+  const a = samples[lo];
+  const b = samples[hi];
+  const dt = b.t_s - a.t_s;
+  if (dt <= 1e-9) return {...b, t_s};
+
+  const ds = Math.max(0, b.s_m - a.s_m);
+  const travelS = (2 * ds) / Math.max(a.speed_mps + b.speed_mps, MIN_EVAL_SPEED_MPS);
+  const elapsed = t_s - a.t_s;
+
+  // Start waypoint dwell: robot waits at sample 0 before accelerating to sample 1.
+  if (lo === 0 && a.speed_mps <= STOP_SPEED_EPS_MPS && dt > travelS + DWELL_DETECT_EPS_S) {
+    const startDwellS = dt - travelS;
+    if (elapsed <= startDwellS) {
+      return {...a, t_s, speed_mps: 0, accel_mps2: 0, omega_radps: 0};
+    }
+    const alpha = clamp((elapsed - startDwellS) / Math.max(1e-9, travelS), 0, 1);
+    return interpolateSamples(a, b, alpha, undefined, t_s);
+  }
+
+  // Interior / final stop dwell: robot arrives at `b` after `travelS`, then holds.
+  if (b.speed_mps <= STOP_SPEED_EPS_MPS && dt > travelS + DWELL_DETECT_EPS_S) {
+    if (elapsed >= travelS) {
+      return {...b, t_s, speed_mps: 0, accel_mps2: 0, omega_radps: 0};
+    }
+    const alpha = clamp(elapsed / Math.max(1e-9, travelS), 0, 1);
+    return interpolateSamples(a, b, alpha, undefined, t_s);
+  }
+
+  const alpha = clamp(elapsed / dt, 0, 1);
+  return interpolateSamples(a, b, alpha, undefined, t_s);
 }
 
 export function nearestArcLengthForPoint(
@@ -161,6 +279,48 @@ export function nearestArcLengthForPoint(
     }
   }
   return bestS;
+}
+
+// Reverses waypoints (flipping explicit tangent angles by +pi) and remaps
+// arc-length-anchored zones and event markers across `totalLengthM`.
+export function reversePathSpec(
+  spec: SpatialPathSpec,
+  totalLengthM: number,
+): SpatialPathSpec {
+  const waypoints = [...spec.waypoints].reverse().map(wp => {
+    const next: SpatialWaypoint = {...wp};
+    if (next.tangent_rad !== undefined) {
+      next.tangent_rad = Number(wrapAngleRad(next.tangent_rad + Math.PI).toFixed(4));
+    }
+    return next;
+  });
+
+  const len = Math.max(0, totalLengthM);
+  const zones = spec.zones
+    .map(z => {
+      const sStart = clamp(len - z.s_end_m, 0, len);
+      const sEnd = clamp(len - z.s_start_m, 0, len);
+      return {
+        ...z,
+        s_start_m: Number(sStart.toFixed(3)),
+        s_end_m: Number(Math.max(sStart + 0.05, sEnd).toFixed(3)),
+      };
+    })
+    .sort((a, b) => a.s_start_m - b.s_start_m);
+
+  const events = spec.events
+    .map(ev => ({
+      ...ev,
+      s_m: Number(clamp(len - ev.s_m, 0, len).toFixed(3)),
+    }))
+    .sort((a, b) => a.s_m - b.s_m);
+
+  return {
+    ...spec,
+    waypoints,
+    zones,
+    events,
+  };
 }
 
 export interface CanvasProjection {

@@ -2,9 +2,18 @@
 // and the offline `DemoAutoClient` fallback.
 
 export type Alliance = 'blue' | 'red';
+export type AllianceFlip = 'rotate' | 'mirror';
 export type ThemeMode = 'light' | 'dark';
-export type ToolMode = 'select' | 'add_waypoint' | 'add_obstacle' | 'add_event';
-export type LeftRailTab = 'routine' | 'paths' | 'diff';
+export type PlaybackSpeed = 0.25 | 0.5 | 1;
+export type GridSnapM = 0 | 0.1 | 0.25 | 0.5;
+export type ToolMode =
+  | 'select'
+  | 'add_waypoint'
+  | 'insert_waypoint'
+  | 'add_obstacle'
+  | 'add_event';
+export type LeftRailTab = 'routine' | 'paths' | 'actions' | 'diff';
+export type ActionKind = 'cpp' | 'toml' | 'manifest';
 
 export interface FieldDimensions {
   length_m: number;
@@ -19,6 +28,26 @@ export interface Pose2D {
 
 export interface NamedPose extends Pose2D {
   name: string;
+}
+
+export interface RobotModuleFootprint {
+  name: string;
+  x_m: number;
+  y_m: number;
+}
+
+export interface RobotFootprint {
+  length_m: number;
+  width_m: number;
+  modules: RobotModuleFootprint[];
+}
+
+export interface AprilTagMarker {
+  id: number;
+  x_m: number;
+  y_m: number;
+  z_m: number;
+  yaw_rad: number;
 }
 
 export interface DynamicsSummary {
@@ -45,6 +74,7 @@ export interface SpatialWaypoint {
   x_m: number;
   y_m: number;
   heading_rad: number;
+  corridor_m?: number;
   tangent_rad?: number;
   tangent_strength?: number;
   stop?: boolean;
@@ -91,6 +121,7 @@ export interface ProjectPathEntry {
   name: string;
   file_path: string;
   sha256: string;
+  canonical_json?: string;
   spec: SpatialPathSpec;
 }
 
@@ -102,9 +133,13 @@ export interface RoutineSpec {
 
 export interface ActionSummary {
   name: string;
+  kind: ActionKind;
   subsystem: string;
   source: string;
   summary: string;
+  default_timeout_s?: number;
+  file_path?: string;
+  line?: number;
 }
 
 export interface ProjectResponse {
@@ -114,6 +149,10 @@ export interface ProjectResponse {
   config_sha256: string;
   field: FieldDimensions;
   dynamics: DynamicsSummary;
+  robot_footprint: RobotFootprint;
+  subsystems: string[];
+  apriltags: AprilTagMarker[];
+  load_warnings: string[];
   paths: ProjectPathEntry[];
   routines: RoutineSpec[];
   poses: NamedPose[];
@@ -126,26 +165,34 @@ export interface ProjectResponse {
 export interface EvaluateRequest {
   spec: SpatialPathSpec;
   alliance: Alliance;
+  flip?: AllianceFlip;
   dynamics_override?: Partial<DynamicsSummary>;
 }
 
 export interface EvaluatedSample {
   s_m: number;
+  t_s: number;
   x_m: number;
   y_m: number;
   heading_rad: number;
   curvature_radpm: number;
   speed_mps: number;
   speed_limit_mps: number;
+  accel_mps2: number;
+  omega_radps: number;
   wheel_grip: [number, number, number, number]; // [FL, FR, RL, RR]
   voltage_v: number;
+  routine_t_s?: number;
 }
 
 export interface EvaluatedMarker {
   name: string;
   s_m: number;
+  t_s: number;
   x_m: number;
   y_m: number;
+  action: string;
+  routine_t_s?: number;
 }
 
 export interface EvaluatedObstacle {
@@ -158,6 +205,7 @@ export interface EvaluationWarning {
   kind: string;
   s_m: number;
   message: string;
+  step_index?: number;
 }
 
 export interface RequestedVsActualSummary {
@@ -186,6 +234,13 @@ export interface EvaluateErrorResponse {
 
 export type EvaluateResponse = EvaluateSuccessResponse | EvaluateErrorResponse;
 
+export type PathErrorCode =
+  | 'permission_denied'
+  | 'invalid_path'
+  | 'demo_readonly'
+  | 'not_found'
+  | 'conflict';
+
 export interface PathSaveRequest {
   file_path: string;
   spec: SpatialPathSpec;
@@ -199,23 +254,91 @@ export interface PathSaveSuccessResponse {
   config_sha256?: string;
 }
 
-export type PathSaveErrorCode =
-  | 'permission_denied'
-  | 'invalid_path'
-  | 'demo_readonly';
-
 export interface PathSaveErrorResponse {
   ok: false;
   error: string;
-  code?: PathSaveErrorCode;
+  code?: PathErrorCode;
 }
 
 export type PathSaveResponse = PathSaveSuccessResponse | PathSaveErrorResponse;
+
+export interface PathDeleteRequest {
+  file_path: string;
+}
+
+export interface PathDeleteSuccessResponse {
+  ok: true;
+  file_path: string;
+  config_sha256?: string;
+}
+
+export interface PathDeleteErrorResponse {
+  ok: false;
+  error: string;
+  code?: PathErrorCode;
+}
+
+export type PathDeleteResponse =
+  | PathDeleteSuccessResponse
+  | PathDeleteErrorResponse;
+
+export interface PathRenameRequest {
+  from_file_path: string;
+  to_file_path: string;
+  name?: string;
+}
+
+export interface PathRenameSuccessResponse {
+  ok: true;
+  from_file_path: string;
+  to_file_path: string;
+  name: string;
+  canonical_json: string;
+  sha256: string;
+  config_sha256?: string;
+}
+
+export interface PathRenameErrorResponse {
+  ok: false;
+  error: string;
+  code?: PathErrorCode;
+}
+
+export type PathRenameResponse =
+  | PathRenameSuccessResponse
+  | PathRenameErrorResponse;
+
+export interface ImportChoreoRequest {
+  choreo_json: string | Record<string, unknown>;
+  name?: string;
+  max_waypoint_spacing_m?: number;
+  corridor_m?: number;
+}
+
+export interface ImportChoreoSuccessResponse {
+  ok: true;
+  spec: SpatialPathSpec;
+  canonical_json: string;
+  sha256: string;
+  source_duration_s: number;
+  split_count: number;
+  event_count: number;
+}
+
+export interface ImportChoreoErrorResponse {
+  ok: false;
+  error: string;
+}
+
+export type ImportChoreoResponse =
+  | ImportChoreoSuccessResponse
+  | ImportChoreoErrorResponse;
 
 export interface RoutineValidateRequest {
   name: string;
   steps: string[];
   start_pose?: Pose2D;
+  allow_unregistered_actions?: boolean;
 }
 
 export interface RoutineStepError {
@@ -223,12 +346,139 @@ export interface RoutineStepError {
   message: string;
 }
 
+export interface RoutineValidationWarning {
+  step_index: number;
+  kind: string;
+  message: string;
+}
+
 export interface RoutineValidateResponse {
   ok: boolean;
   errors: RoutineStepError[];
+  warnings: RoutineValidationWarning[];
   toml_snippet: string;
   unified_diff: string;
+  error?: string;
 }
+
+export type RoutineSaveErrorCode =
+  | 'demo_readonly'
+  | 'invalid_routine'
+  | 'invalid_step'
+  | 'invalid_start_pose'
+  | 'invalid_path'
+  | 'not_found'
+  | 'conflict'
+  | 'permission_denied'
+  | 'toml_parse_error';
+
+export interface RoutineSaveRequest {
+  name: string;
+  steps?: string[];
+  start_pose?: Pose2D;
+  op?: 'upsert' | 'delete';
+  rename_from?: string;
+}
+
+export interface RoutineSaveSuccessResponse {
+  ok: true;
+  routines: RoutineSpec[];
+  autonomous_toml_text: string;
+  autonomous_toml_sha256: string;
+  config_sha256: string;
+}
+
+export interface RoutineSaveErrorResponse {
+  ok: false;
+  error: string;
+  code?: RoutineSaveErrorCode;
+  errors?: RoutineStepError[];
+}
+
+export type RoutineSaveResponse =
+  | RoutineSaveSuccessResponse
+  | RoutineSaveErrorResponse;
+
+export interface RoutineEvaluateRequest {
+  name?: string;
+  steps: string[];
+  start_pose?: Pose2D;
+  alliance?: Alliance;
+  flip?: AllianceFlip;
+  dynamics_override?: Partial<DynamicsSummary>;
+  path_overrides?: Record<string, SpatialPathSpec>;
+}
+
+export interface RoutineStepBranchTiming {
+  kind: string;
+  target: string;
+  t_start_s: number;
+  t_end_s: number;
+  duration_s: number;
+  estimated: boolean;
+}
+
+export interface RoutineStepTiming {
+  step_index: number;
+  text: string;
+  kind: string;
+  target: string;
+  t_start_s: number;
+  t_end_s: number;
+  duration_s: number;
+  estimated: boolean;
+  branches?: RoutineStepBranchTiming[];
+}
+
+export interface RoutineSegment {
+  step_index: number;
+  kind: string;
+  target: string;
+  t_start_s: number;
+  t_end_s: number;
+  duration_s: number;
+  total_length_m: number;
+  samples: EvaluatedSample[];
+  markers: EvaluatedMarker[];
+}
+
+export interface RoutineDiscontinuity {
+  step_index: number;
+  path_name: string;
+  gap_m: number;
+  from_pose: Pose2D;
+  to_pose: Pose2D;
+  message: string;
+}
+
+export interface RoutineEvalWarning {
+  step_index?: number;
+  kind: string;
+  s_m?: number;
+  message: string;
+}
+
+export interface RoutineEvaluateSuccessResponse {
+  ok: true;
+  name: string;
+  alliance: Alliance;
+  flip: AllianceFlip;
+  total_duration_s: number;
+  step_timings: RoutineStepTiming[];
+  segments: RoutineSegment[];
+  discontinuities: RoutineDiscontinuity[];
+  warnings: RoutineEvalWarning[];
+}
+
+export interface RoutineEvaluateErrorResponse {
+  ok: false;
+  error: string;
+  step_index?: number;
+}
+
+export type RoutineEvaluateResponse =
+  | RoutineEvaluateSuccessResponse
+  | RoutineEvaluateErrorResponse;
 
 export type RobotConfigStatus = 'matches' | 'differs' | 'unknown';
 
@@ -271,7 +521,12 @@ export interface LivePoseSample {
   source: string;
 }
 
-export type TelemetryLinkStatus = 'offline' | 'connecting' | 'connected' | 'stale' | 'error';
+export type TelemetryLinkStatus =
+  | 'offline'
+  | 'connecting'
+  | 'connected'
+  | 'stale'
+  | 'error';
 
 export interface TelemetryConnectionState {
   status: TelemetryLinkStatus;

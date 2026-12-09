@@ -1,0 +1,287 @@
+// Left Rail — Paths Tab:
+//   - Path CRUD: New, Duplicate, Rename, Delete (honest Demo disable), Import
+//     `.path.json`, Import Choreo `.traj`, and Export `.path.json`.
+//   - Active path list with Saved/Unsaved indicator and short SHA.
+//   - Speed & corridor zones and named poses quick-append.
+
+import React, {useRef} from 'react';
+import type {
+  NamedPose,
+  ProjectPathEntry,
+  Selection,
+  SpatialZone,
+} from '../types';
+import {
+  IconCopy,
+  IconDownload,
+  IconEdit,
+  IconPlus,
+  IconTrash,
+  IconUpload,
+} from './Icons';
+
+export interface PathsTabProps {
+  paths: ProjectPathEntry[];
+  activePathIndex: number;
+  dirtyPathIndices: ReadonlySet<number>;
+  isDemo: boolean;
+  zones: SpatialZone[];
+  poses: NamedPose[];
+  selection: Selection;
+  importError: string | null;
+  onSelectPath: (index: number) => void;
+  onCreatePath: () => void;
+  onDuplicatePath: () => void;
+  onRenamePath: () => void;
+  onDeletePath: () => void;
+  onImportPathText: (text: string, fileName: string) => void;
+  onImportChoreoText: (text: string, fileName: string) => void;
+  onExportActivePath: () => void;
+  onSelectZone: (index: number) => void;
+  onAddZone: () => void;
+  onAppendPoseWaypoint: (pose: NamedPose) => void;
+}
+
+export const PathsTab: React.FC<PathsTabProps> = ({
+  paths,
+  activePathIndex,
+  dirtyPathIndices,
+  isDemo,
+  zones,
+  poses,
+  selection,
+  importError,
+  onSelectPath,
+  onCreatePath,
+  onDuplicatePath,
+  onRenamePath,
+  onDeletePath,
+  onImportPathText,
+  onImportChoreoText,
+  onExportActivePath,
+  onSelectZone,
+  onAddZone,
+  onAppendPoseWaypoint,
+}) => {
+  const pathFileRef = useRef<HTMLInputElement | null>(null);
+  const choreoFileRef = useRef<HTMLInputElement | null>(null);
+
+  const handlePathFileChange = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const text = await file.text();
+    onImportPathText(text, file.name);
+  };
+
+  const handleChoreoFileChange = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const text = await file.text();
+    onImportChoreoText(text, file.name);
+  };
+
+  const deleteDisabled = isDemo || paths.length <= 1;
+  const deleteTitle = isDemo
+    ? 'Demo mode cannot delete files on disk.'
+    : paths.length <= 1
+      ? 'At least one path must remain open.'
+      : 'Delete active path file from trajectories/';
+
+  return (
+    <>
+      <div className="section-head">
+        <h2 className="section-title">Path files (.path.json)</h2>
+        <span className="item-meta">{paths.length}</span>
+      </div>
+
+      <div className="btn-row">
+        <button
+          type="button"
+          className="btn btn-compact"
+          onClick={onCreatePath}
+          data-testid="new-path-button"
+        >
+          <IconPlus size={14} />
+          <span>New</span>
+        </button>
+        <button
+          type="button"
+          className="btn btn-compact"
+          onClick={onDuplicatePath}
+          title="Duplicate active path"
+          data-testid="duplicate-path-button"
+        >
+          <IconCopy size={14} />
+          <span>Dup</span>
+        </button>
+        <button
+          type="button"
+          className="btn btn-compact"
+          onClick={onRenamePath}
+          disabled={isDemo}
+          title={
+            isDemo
+              ? 'Demo mode cannot rename files on disk; edit Path Name in inspector instead.'
+              : 'Rename active path file on disk'
+          }
+          data-testid="rename-path-button"
+        >
+          <IconEdit size={14} />
+          <span>Rename</span>
+        </button>
+        <button
+          type="button"
+          className="btn btn-compact btn-danger"
+          disabled={deleteDisabled}
+          onClick={onDeletePath}
+          title={deleteTitle}
+          data-testid="delete-path-button"
+        >
+          <IconTrash size={14} />
+        </button>
+      </div>
+
+      <div className="btn-row">
+        <button
+          type="button"
+          className="btn btn-compact"
+          onClick={() => pathFileRef.current?.click()}
+          data-testid="import-json-button"
+        >
+          <IconUpload size={14} />
+          <span>Import JSON</span>
+        </button>
+        <button
+          type="button"
+          className="btn btn-compact"
+          onClick={() => choreoFileRef.current?.click()}
+          title="Convert a Choreo .traj file into an editable spatial .path.json"
+          data-testid="import-choreo-button"
+        >
+          <IconUpload size={14} />
+          <span>Choreo .traj</span>
+        </button>
+        <button
+          type="button"
+          className="btn btn-compact"
+          onClick={onExportActivePath}
+          data-testid="export-json-button"
+        >
+          <IconDownload size={14} />
+          <span>Export</span>
+        </button>
+        <input
+          ref={pathFileRef}
+          type="file"
+          accept=".json,.path.json,application/json"
+          className="sr-only"
+          aria-label="Import path JSON file"
+          onChange={handlePathFileChange}
+          data-testid="import-json-input"
+        />
+        <input
+          ref={choreoFileRef}
+          type="file"
+          accept=".traj,.json,application/json"
+          className="sr-only"
+          aria-label="Import Choreo .traj file"
+          onChange={handleChoreoFileChange}
+          data-testid="import-choreo-input"
+        />
+      </div>
+
+      {importError && (
+        <div
+          className="notice-box"
+          data-tone="error"
+          role="alert"
+          data-testid="import-error"
+        >
+          {importError}
+        </div>
+      )}
+
+      <ul className="item-list" data-testid="path-list">
+        {paths.map((entry, idx) => (
+          <li key={entry.file_path}>
+            <button
+              type="button"
+              className="item-btn"
+              data-active={idx === activePathIndex}
+              onClick={() => onSelectPath(idx)}
+            >
+              <span className="mono">{entry.spec.name}</span>
+              <span className="item-meta">
+                {dirtyPathIndices.has(idx) ? 'Unsaved · ' : ''}
+                {entry.sha256.slice(0, 7)}
+              </span>
+            </button>
+          </li>
+        ))}
+      </ul>
+
+      <div className="section-head">
+        <h2 className="section-title">Speed &amp; corridor zones</h2>
+        <button type="button" className="btn btn-compact" onClick={onAddZone}>
+          <IconPlus size={14} />
+          <span>Zone</span>
+        </button>
+      </div>
+      {zones.length === 0 ? (
+        <p className="inspector-empty">No zones on this path.</p>
+      ) : (
+        <ul className="item-list">
+          {zones.map((z, zi) => (
+            <li key={`${z.name}-${zi}`}>
+              <button
+                type="button"
+                className="item-btn"
+                data-active={
+                  selection?.kind === 'zone' && selection.index === zi
+                }
+                onClick={() => onSelectZone(zi)}
+              >
+                <span className="mono">{z.name}</span>
+                <span className="item-meta">
+                  {z.s_start_m.toFixed(1)}–{z.s_end_m.toFixed(1)} m
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      <div className="section-head">
+        <h2 className="section-title">Named poses</h2>
+        <span className="item-meta">{poses.length}</span>
+      </div>
+      {poses.length === 0 ? (
+        <p className="inspector-empty">No named poses in autonomous.toml.</p>
+      ) : (
+        <ul className="item-list">
+          {poses.map(pose => (
+            <li key={pose.name}>
+              <button
+                type="button"
+                className="item-btn"
+                onClick={() => onAppendPoseWaypoint(pose)}
+                title="Append this pose as a waypoint on the active path"
+              >
+                <span className="mono">{pose.name}</span>
+                <span className="item-meta">
+                  {pose.x_m.toFixed(2)}, {pose.y_m.toFixed(2)} m
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </>
+  );
+};

@@ -6,10 +6,20 @@ import {DemoAutoClient} from './demo_solver';
 import type {
   EvaluateRequest,
   EvaluateResponse,
+  ImportChoreoRequest,
+  ImportChoreoResponse,
+  PathDeleteRequest,
+  PathDeleteResponse,
+  PathRenameRequest,
+  PathRenameResponse,
   PathSaveRequest,
   PathSaveResponse,
   ProjectResponse,
   RobotManifestResponse,
+  RoutineEvaluateRequest,
+  RoutineEvaluateResponse,
+  RoutineSaveRequest,
+  RoutineSaveResponse,
   RoutineValidateRequest,
   RoutineValidateResponse,
 } from './types';
@@ -18,10 +28,30 @@ export interface AutoApiClient {
   getProject(signal?: AbortSignal): Promise<ProjectResponse>;
   evaluate(req: EvaluateRequest, signal?: AbortSignal): Promise<EvaluateResponse>;
   savePath(req: PathSaveRequest, signal?: AbortSignal): Promise<PathSaveResponse>;
+  deletePath(
+    req: PathDeleteRequest,
+    signal?: AbortSignal,
+  ): Promise<PathDeleteResponse>;
+  renamePath(
+    req: PathRenameRequest,
+    signal?: AbortSignal,
+  ): Promise<PathRenameResponse>;
+  importChoreo(
+    req: ImportChoreoRequest,
+    signal?: AbortSignal,
+  ): Promise<ImportChoreoResponse>;
   validateRoutine(
     req: RoutineValidateRequest,
     signal?: AbortSignal,
   ): Promise<RoutineValidateResponse>;
+  saveRoutine(
+    req: RoutineSaveRequest,
+    signal?: AbortSignal,
+  ): Promise<RoutineSaveResponse>;
+  evaluateRoutine(
+    req: RoutineEvaluateRequest,
+    signal?: AbortSignal,
+  ): Promise<RoutineEvaluateResponse>;
   getRobotManifest(
     target: string,
     signal?: AbortSignal,
@@ -64,9 +94,7 @@ export class HttpAutoClient implements AutoApiClient {
 
   constructor(baseUrl = '', fetchImpl?: FetchLike) {
     this.baseUrl = baseUrl.replace(/\/$/, '');
-    this.fetchImpl =
-      fetchImpl ??
-      ((input, init) => fetch(input, init));
+    this.fetchImpl = fetchImpl ?? ((input, init) => fetch(input, init));
   }
 
   private async requestJson<T>(
@@ -110,7 +138,10 @@ export class HttpAutoClient implements AutoApiClient {
       );
     }
 
-    if (res.status >= 500 || (res.status === 404 && endpoint === '/api/project')) {
+    if (
+      res.status >= 500 ||
+      (res.status === 404 && endpoint === '/api/project')
+    ) {
       let bodyMsg = '';
       try {
         bodyMsg = (await res.text()).slice(0, 180);
@@ -138,10 +169,16 @@ export class HttpAutoClient implements AutoApiClient {
   }
 
   getProject(signal?: AbortSignal): Promise<ProjectResponse> {
-    return this.requestJson<ProjectResponse>('/api/project', {method: 'GET', signal});
+    return this.requestJson<ProjectResponse>('/api/project', {
+      method: 'GET',
+      signal,
+    });
   }
 
-  evaluate(req: EvaluateRequest, signal?: AbortSignal): Promise<EvaluateResponse> {
+  evaluate(
+    req: EvaluateRequest,
+    signal?: AbortSignal,
+  ): Promise<EvaluateResponse> {
     return this.requestJson<EvaluateResponse>('/api/evaluate', {
       method: 'POST',
       body: JSON.stringify(req),
@@ -149,8 +186,44 @@ export class HttpAutoClient implements AutoApiClient {
     });
   }
 
-  savePath(req: PathSaveRequest, signal?: AbortSignal): Promise<PathSaveResponse> {
+  savePath(
+    req: PathSaveRequest,
+    signal?: AbortSignal,
+  ): Promise<PathSaveResponse> {
     return this.requestJson<PathSaveResponse>('/api/path/save', {
+      method: 'POST',
+      body: JSON.stringify(req),
+      signal,
+    });
+  }
+
+  deletePath(
+    req: PathDeleteRequest,
+    signal?: AbortSignal,
+  ): Promise<PathDeleteResponse> {
+    return this.requestJson<PathDeleteResponse>('/api/path/delete', {
+      method: 'POST',
+      body: JSON.stringify(req),
+      signal,
+    });
+  }
+
+  renamePath(
+    req: PathRenameRequest,
+    signal?: AbortSignal,
+  ): Promise<PathRenameResponse> {
+    return this.requestJson<PathRenameResponse>('/api/path/rename', {
+      method: 'POST',
+      body: JSON.stringify(req),
+      signal,
+    });
+  }
+
+  importChoreo(
+    req: ImportChoreoRequest,
+    signal?: AbortSignal,
+  ): Promise<ImportChoreoResponse> {
+    return this.requestJson<ImportChoreoResponse>('/api/path/import-choreo', {
       method: 'POST',
       body: JSON.stringify(req),
       signal,
@@ -162,6 +235,28 @@ export class HttpAutoClient implements AutoApiClient {
     signal?: AbortSignal,
   ): Promise<RoutineValidateResponse> {
     return this.requestJson<RoutineValidateResponse>('/api/routine/validate', {
+      method: 'POST',
+      body: JSON.stringify(req),
+      signal,
+    });
+  }
+
+  saveRoutine(
+    req: RoutineSaveRequest,
+    signal?: AbortSignal,
+  ): Promise<RoutineSaveResponse> {
+    return this.requestJson<RoutineSaveResponse>('/api/routine/save', {
+      method: 'POST',
+      body: JSON.stringify(req),
+      signal,
+    });
+  }
+
+  evaluateRoutine(
+    req: RoutineEvaluateRequest,
+    signal?: AbortSignal,
+  ): Promise<RoutineEvaluateResponse> {
+    return this.requestJson<RoutineEvaluateResponse>('/api/routine/evaluate', {
       method: 'POST',
       body: JSON.stringify(req),
       signal,
