@@ -26,17 +26,11 @@ talOS/devices/devices_test.cc 3232
 talOS/devices/dynamic_action_test.cc 1621
 talOS/devices/target_test.cc 3632
 talOS/devices/testing_test.cc 1970
-talOS/events/event_loop_base.h 616
-talOS/events/input_replay.cc 1822
-talOS/events/input_replay.h 931
 talOS/events/input_replay_test.cc 5582
 talOS/events/log/log_test.cc 3649
 talOS/events/log/log_writer.cc 1024
 talOS/events/log/log_writer.h 480
-talOS/events/realtime_event_loop.h 686
 talOS/events/realtime_event_loop_test.cc 2318
-talOS/events/replay_event_loop.h 430
-talOS/events/simulated_event_loop.h 711
 talOS/hardware/config.h 674
 talOS/hardware/config_wire.h 777
 talOS/hardware/endpoint.h 429

@@ -218,6 +218,12 @@ talos_messages(
 # The loops themselves.
 cc_library(
     name = "events",
+    srcs = [
+        "event_loop_base.cc",
+        "realtime_event_loop.cc",
+        "replay_event_loop.cc",
+        "simulated_event_loop.cc",
+    ],
     hdrs = [
         "event_loop_base.h",
         "handles.h",
@@ -230,10 +236,9 @@ cc_library(
         ":events_core",
         ":events_log",
         ":events_os",
-        "//talOS/ipc",
+        "//talOS/ipc:concepts",
         "//talOS/rtms",
         "//talOS/rtms:wake",
-        "@flatbuffers",
     ],
 )
 
@@ -241,14 +246,21 @@ cc_library(
 # logged topics, on a simulated loop (input_replay.h).
 cc_library(
     name = "input_replay",
-    srcs = ["input_replay.cc"],
+    srcs = [
+        "input_replay.cc",
+        "input_replay_analysis.cc",
+        "input_replay_driver.cc",
+        "input_replay_internal.h",
+    ],
     hdrs = ["input_replay.h"],
+    implementation_deps = [
+        ":events_log",
+        ":session_manifest",
+    ],
     visibility = _FRAMEWORK_VISIBILITY,
     deps = [
         ":events",
         ":events_core",
-        ":events_log",
-        ":session_manifest",
         "//talOS/schema:identity",
     ],
 )
@@ -272,6 +284,7 @@ cc_test(
         ":events_test_message",
         ":gap_testing",
         ":input_replay",
+        ":session_manifest",
         ":test_robot",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
@@ -328,6 +341,7 @@ cc_test(
         ":events",
         ":events_test_message",
         ":test_robot",
+        "//talOS/ipc",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
     ],
