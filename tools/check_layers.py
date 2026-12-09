@@ -29,6 +29,7 @@ invocations from any working directory remain 100% compatible.
 
 import argparse
 import os
+import posixpath
 import subprocess  # noqa: F401 - re-exported for test patching (`check_layers.subprocess`)
 import sys
 
@@ -431,6 +432,37 @@ def _resolve_root(arg_root):
     return arg_root
 
 
+def load_cli_allowlist(path):
+    """Loads a repo-reviewed standalone-CLI `TargetEnvelope` allowlist file.
+
+    Each non-blank, non-`#` line names one normalized repo-relative path
+    (optionally followed by `# <reason>`). Duplicates, `..` traversals,
+    absolute paths, backslashes, or extra tokens fail closed.
+    """
+    entries = []
+    seen = set()
+    with open(path, encoding="utf-8") as fh:
+        for lineno, raw in enumerate(fh, 1):
+            body = raw.split("#", 1)[0].strip()
+            if not body:
+                continue
+            tokens = body.split()
+            if len(tokens) != 1:
+                raise ValueError(
+                    f"{path}:{lineno}: expected one path per line, got {body!r}")
+            rel = tokens[0]
+            if ("\\" in rel or rel.startswith("/") or
+                    ".." in rel.split("/") or rel != posixpath.normpath(rel)):
+                raise ValueError(
+                    f"{path}:{lineno}: invalid repo-relative path {rel!r}")
+            if rel in seen:
+                raise ValueError(
+                    f"{path}:{lineno}: duplicate allowlist entry {rel!r}")
+            seen.add(rel)
+            entries.append(rel)
+    return frozenset(entries)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Checks Bazel layer dependencies and C++ RULES.md 2 bypasses.")
@@ -442,12 +474,29 @@ def main(argv=None):
         help="Check the git repository rooted at DIR (standalone robot repos "
              "without talOS/ run standalone Bazel layer checks plus source, "
              "Python, and MuJoCo checks; pass --source-only to skip Bazel).")
+    parser.add_argument(
+        "--cli-allowlist", metavar="FILE",
+        help="Optional allowlist of standalone cc_binary CLI `.cc`/`.cpp` "
+             "sources permitted to observe raw `TargetEnvelope` (verified "
+             "against BUILD AST; never allows AllowUntargetedOutputs or "
+             "forbidden headers).")
     args = parser.parse_args(argv)
     root = _resolve_root(args.root)
     if root is not None and not os.path.isdir(root):
         print(f"check_layers: --root is not a directory: {root}",
               file=sys.stderr)
         return 2
+    cli_envelope_files = frozenset()
+    if args.cli_allowlist:
+        allow_path = args.cli_allowlist
+        if not os.path.isabs(allow_path) and root is not None:
+            allow_path = os.path.join(root, allow_path)
+        try:
+            cli_envelope_files = load_cli_allowlist(allow_path)
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            print(f"check_layers: cannot load --cli-allowlist: {exc}",
+                  file=sys.stderr)
+            return 2
 
     failures = 0
     files = tracked_files(root=root)
@@ -488,7 +537,8 @@ def main(argv=None):
         files, reader,
         exempt_cli_files={} if standalone else None,
         is_symlink=symlink_check,
-        mujoco_plugin_packages=plugin_packages)
+        mujoco_plugin_packages=plugin_packages,
+        cli_envelope_files=cli_envelope_files)
     failures += run_python_checks(
         files, reader, is_symlink=symlink_check,
         talos_files=talos_files, talos_read=talos_read,

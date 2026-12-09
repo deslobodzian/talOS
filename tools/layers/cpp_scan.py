@@ -40,6 +40,7 @@ from .starlark import (
     _is_empty_starlark_includes,
     _is_safe_starlark_kwargs_dict,
     _resolve_build_label,
+    verify_cli_envelope_files,
 )
 
 
@@ -787,11 +788,13 @@ def _is_exempt_cli_violation(violation, exempt_cli_files):
 
 
 def run_source_checks(files, read, exempt_cli_files=None, out=sys.stdout,
-                      is_symlink=None, mujoco_plugin_packages=frozenset()):
+                      is_symlink=None, mujoco_plugin_packages=frozenset(),
+                      cli_envelope_files=frozenset()):
     """Scans C++ sources and BUILD/`.bzl` files outside `talOS/` for RULES.md 2
     bypasses. Returns the number of failures."""
     if exempt_cli_files is None:
         exempt_cli_files = NON_NODE_CLI_FILES
+    cli_envelope_set = frozenset(cli_envelope_files)
     failures = 0
     non_symlink_files = []
     for path in files:
@@ -808,6 +811,12 @@ def run_source_checks(files, read, exempt_cli_files=None, out=sys.stdout,
     for path, detail in read_errors:
         failures += 1
         print(f"VIOLATION {path}: {detail} (fail closed)", file=out)
+
+    verified_cli_envelope, cli_errors = verify_cli_envelope_files(
+        cli_envelope_set, cpp_files, starlark_trees)
+    for detail in cli_errors:
+        failures += 1
+        print(f"VIOLATION {detail}", file=out)
 
     build_pkgs = frozenset(
         posixpath.dirname(p) for p in non_symlink_files
@@ -837,6 +846,7 @@ def run_source_checks(files, read, exempt_cli_files=None, out=sys.stdout,
                       f"(NEVER_EXEMPT_INCLUDES)", file=out)
 
     used_exemptions = set()
+    used_cli_envelope = set()
     for path in cpp_files:
         try:
             text = read(path)
@@ -856,10 +866,20 @@ def run_source_checks(files, read, exempt_cli_files=None, out=sys.stdout,
             if _is_exempt_cli_violation(violation, exempt_cli_files):
                 used_exemptions.add((path, violation.header))
                 continue
+            if (path in verified_cli_envelope and
+                    violation.kind == "forbidden-target-envelope"):
+                used_cli_envelope.add(path)
+                continue
             failures += 1
             rule = violation.rule or "RULES.md 2 / REQ-SAFE-27"
             print(f"VIOLATION {violation.path}:{violation.line}: "
                   f"{violation.detail} ({rule})", file=out)
+
+    for path in sorted(verified_cli_envelope):
+        if path not in used_cli_envelope:
+            failures += 1
+            print(f"STALE CLI TargetEnvelope allowlist entry {path}: "
+                  f"no TargetEnvelope hit left; delete the entry", file=out)
 
     for path, allowed_headers in sorted(exempt_cli_files.items()):
         for header in sorted(allowed_headers):

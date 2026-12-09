@@ -494,6 +494,21 @@ py_test(
     ],
 )
 
+py_test(
+    name = "check_layers_cli_allowlist_test",
+    size = "small",
+    srcs = [
+        "check_layers.py",
+        "check_layers_cli_allowlist_test.py",
+    ],
+    legacy_create_init = False,
+    main = "check_layers_cli_allowlist_test.py",
+    deps = [
+        ":bazel_query",
+        ":layers_lib",
+    ],
+)
+
 # Cohesive modules backing tools/lint_test_time.py (REQ-DEV-25).
 py_library(
     name = "test_time_lib",

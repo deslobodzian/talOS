@@ -705,3 +705,163 @@ def _is_empty_starlark_includes(node, bindings, seen=frozenset()):
         return _is_empty_starlark_includes(
             bindings[node.id], bindings, seen | {node.id})
     return False
+
+
+_CC_BINARY_LOAD_FILES = frozenset({
+    "@rules_cc//cc:cc_binary.bzl",
+    "@rules_cc//cc:defs.bzl",
+})
+_CLI_ENVELOPE_SOURCE_SUFFIXES = (".cc", ".cpp")
+
+
+def _cc_binary_names(tree):
+    """Names bound to `cc_binary` in a BUILD file (`cc_binary` or loaded alias)."""
+    names = {"cc_binary"}
+    for stmt in tree.body:
+        if (not isinstance(stmt, ast.Expr) or
+                not isinstance(stmt.value, ast.Call) or
+                not isinstance(stmt.value.func, ast.Name) or
+                stmt.value.func.id != "load" or not stmt.value.args):
+            continue
+        mod = stmt.value.args[0]
+        if not (isinstance(mod, ast.Constant) and
+                mod.value in _CC_BINARY_LOAD_FILES):
+            continue
+        for arg in stmt.value.args[1:]:
+            if isinstance(arg, ast.Constant) and arg.value == "cc_binary":
+                names.add("cc_binary")
+        for kw in stmt.value.keywords:
+            if (kw.arg and isinstance(kw.value, ast.Constant) and
+                    kw.value == "cc_binary"):
+                names.add(kw.arg)
+    return names
+
+
+def verify_cli_envelope_files(cli_paths, cpp_files, starlark_trees):
+    """Fail-closed BUILD AST proof for `--cli-allowlist` paths.
+
+    Each entry must be a tracked `.cc`/`.cpp` file inside `cpp_files` that
+    appears in a `cc_binary`'s `srcs` and in NO other rule (no `talos_cc_node`,
+    `cc_library`, `exports_files`, custom macro, or `hdrs`/`textual_hdrs` in
+    any BUILD file). Returns `(verified_set, error_messages)`.
+    """
+    if not cli_paths:
+        return frozenset(), []
+    cpp_set = set(cpp_files)
+    build_trees = []
+    build_pkgs = set()
+    for bpath, tree in starlark_trees:
+        base = posixpath.basename(bpath)
+        if base in ("BUILD", "BUILD.bazel"):
+            pkg = posixpath.dirname(bpath)
+            build_pkgs.add(pkg)
+            build_trees.append((bpath, pkg, tree,
+                                _collect_starlark_bindings(tree),
+                                _cc_binary_names(tree)))
+
+    verified = set()
+    errors = []
+    for path in sorted(cli_paths):
+        if not path.endswith(_CLI_ENVELOPE_SOURCE_SUFFIXES):
+            errors.append(
+                f"{path}: --cli-allowlist only allows .cc/.cpp sources "
+                f"(headers and non-C++ files are never exempted)")
+            continue
+        if path not in cpp_set:
+            errors.append(
+                f"{path}: --cli-allowlist path is not a tracked non-symlink "
+                f"scanned C++ source (fail closed)")
+            continue
+        # Owning package: nearest ancestor with a BUILD file.
+        cur = posixpath.dirname(path)
+        owner_pkg = None
+        while True:
+            if cur in build_pkgs:
+                owner_pkg = cur
+                break
+            if not cur:
+                break
+            cur = posixpath.dirname(cur)
+        if owner_pkg is None:
+            errors.append(
+                f"{path}: --cli-allowlist source has no owning BUILD file "
+                f"(fail closed)")
+            continue
+
+        in_cc_binary = False
+        blocked_reason = None
+        for bpath, pkg, tree, bindings, cc_bin_names in build_trees:
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                if (isinstance(node.func, ast.Name) and
+                        node.func.id in ("load", "package")):
+                    continue
+                is_cc_bin = (isinstance(node.func, ast.Name) and
+                             node.func.id in cc_bin_names)
+                rule_name = (node.func.id if isinstance(node.func, ast.Name)
+                             else "<expr>")
+                for kw in node.keywords:
+                    if kw.arg is None:
+                        if pkg == owner_pkg:
+                            blocked_reason = (
+                                f"{bpath}: dynamic **kwargs on `{rule_name}` "
+                                f"prevents static verification (fail closed)")
+                            break
+                        continue
+                    if kw.arg not in ("srcs", "hdrs", "textual_hdrs"):
+                        continue
+                    items = _eval_starlark_str_seq(kw.value, bindings)
+                    if items is None:
+                        if pkg == owner_pkg:
+                            blocked_reason = (
+                                f"{bpath}: non-constant `{kw.arg}` on "
+                                f"`{rule_name}` prevents static verification "
+                                f"(fail closed)")
+                            break
+                        continue
+                    resolved = {
+                        r for raw in items
+                        if (r := _resolve_build_label(pkg, raw)) is not None
+                    }
+                    if path not in resolved:
+                        continue
+                    if is_cc_bin and kw.arg == "srcs":
+                        in_cc_binary = True
+                    else:
+                        blocked_reason = (
+                            f"{bpath}: referenced by `{rule_name}` "
+                            f"(`{kw.arg}`); --cli-allowlist only allows "
+                            f"standalone `cc_binary` srcs")
+                        break
+                if blocked_reason:
+                    break
+                # Also reject positional args (e.g. exports_files(["monitor.cc"])).
+                for arg in node.args:
+                    items = _eval_starlark_str_seq(arg, bindings)
+                    if items is None:
+                        continue
+                    resolved = {
+                        r for raw in items
+                        if (r := _resolve_build_label(pkg, raw)) is not None
+                    }
+                    if path in resolved:
+                        blocked_reason = (
+                            f"{bpath}: referenced by `{rule_name}`; "
+                            f"--cli-allowlist only allows standalone "
+                            f"`cc_binary` srcs")
+                        break
+                if blocked_reason:
+                    break
+            if blocked_reason:
+                break
+
+        if blocked_reason:
+            errors.append(f"{path}: {blocked_reason}")
+        elif not in_cc_binary:
+            errors.append(
+                f"{path}: not listed in any `cc_binary` `srcs` in its owning "
+                f"BUILD file (fail closed)")
+        else:
+            verified.add(path)
+    return frozenset(verified), errors
