@@ -28,6 +28,7 @@ from python.runfiles import runfiles
 
 
 class FactorGraphBackendTest(EstimatorTestCase):
+    # REQ-CONTRACT-26
     def test_factor_graph_survives_sample_time_steps_of_a_nanosecond(self):
         """A state's sample time is its oldest reading, so when the
         most-lagging device changes, the sample time can advance by a
@@ -64,6 +65,7 @@ class FactorGraphBackendTest(EstimatorTestCase):
         self.assertAlmostEqual(fused[1], fused[1000], delta=0.001,
                                msg=f"error from truth by step: {fused}")
 
+    # REQ-CONTRACT-26
     def test_factor_graph_fusion_does_not_depend_on_the_drivetrain_rate(self):
         """odometry_std_* is the odometry's uncertainty over one update
         period, whatever the drivetrain's rate: the same motion (wheels

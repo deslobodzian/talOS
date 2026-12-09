@@ -491,6 +491,7 @@ class EstimatorTest(EstimatorTestCase):
                 self.assertEqual(self.counts(), (1, 0))
                 self.assertAlmostEqual(self.pose()[2], chassis.yaw, places=4)
 
+    # REQ-CONTRACT-26
     def test_publishes_from_a_live_input(self):
         # Odometry along a straight line, then an arc. Runs disabled: the estimator owns no actuators and estimates
         # (and accepts vision) regardless of enable.
@@ -516,6 +517,7 @@ class EstimatorTest(EstimatorTestCase):
                                  (1.0, 1.0))
                 self.assertEqual(self.counts(), (0, 0))
 
+    # REQ-CONTRACT-26
     def test_every_drivetrain_sample_is_integrated(self):
         """Spinning at 6 rad/s while translating at 2 m/s, the drivetrain
         publishing every 5 ms: the estimate integrates all four samples per
@@ -544,6 +546,7 @@ class EstimatorTest(EstimatorTestCase):
                 self.assertEqual(e.sample_time_ns,
                                  self.sim.now_ns - round(DRIVETRAIN_DT * 1e9))
 
+    # REQ-CONTRACT-26
     def test_a_single_sample_jump_is_rejected_at_the_drivetrain_rate(self):
         """With a state every 5 ms, one wheel reading 30 cm ahead in one
         state is implausible over any update period (10 m/s x 20 ms =
@@ -562,6 +565,7 @@ class EstimatorTest(EstimatorTestCase):
                 self.assertEqual(self.node.odometry_rejected_count, 1)
                 self.assertLess(self.pose()[0], before + 0.05)
 
+    # REQ-CONTRACT-26
     def test_a_late_wheel_catching_up_is_not_rejected(self):
         """sample_time_ns is the oldest reading in a state, and wheels are
         read at their own times. Wheels 0 and 1 read 2.6 and 2.5 ms before
@@ -597,6 +601,7 @@ class EstimatorTest(EstimatorTestCase):
                 self.assertAlmostEqual(
                     e.pose_x_m, mean_by_sample[e.sample_time_ns], delta=1e-6)
 
+    # REQ-CONTRACT-26
     def test_microsecond_skew_after_start_or_reset_is_not_rejected(self):
         """Right after startup or a rejected step, the plausibility window
         holds only the baseline sample. A 1 us advance in sample_time_ns
@@ -677,6 +682,7 @@ class EstimatorTest(EstimatorTestCase):
                         self.assertAlmostEqual(
                             self.pose()[0], 0.12 / len(MODULES), delta=1e-6)
 
+    # REQ-CONTRACT-26
     def test_a_stall_backlog_is_integrated_in_order_unless_stale(self):
         """The node paused while the drivetrain keeps publishing: on resume
         the drain delivers the backlog in sequence. A backlog younger than
@@ -710,6 +716,7 @@ class EstimatorTest(EstimatorTestCase):
                     self.assertEqual(self.node.odometry_rejected_count, 0)
                     self.assertTrue(self.estimate().valid)
 
+    # REQ-CONTRACT-26
     def test_camera_frames_from_a_long_stall_are_fused(self):
         """A 450 ms pause queues 90 drivetrain states and frames from both
         cameras. The drain after it delivers only the 64 oldest states (all
@@ -778,6 +785,7 @@ class EstimatorTest(EstimatorTestCase):
                 self.assertEqual(self.counts(), (1, 0))
                 self.assertAlmostEqual(self.pose()[0], chassis.x, delta=1e-3)
 
+    # REQ-CONTRACT-26
     def test_bad_observations_are_rejected_and_leave_the_pose_alone(self):
         nan, inf = math.nan, math.inf
         cases = [
@@ -835,6 +843,7 @@ class EstimatorTest(EstimatorTestCase):
                 self.assertEqual(self.counts(), (0, 1))
                 self.assertEqual(self.pose(), (0.0, 0.0, 0.0))
 
+    # REQ-CONTRACT-26
     def test_stale_input_clears_validity(self):
         # The drivetrain input goes stale: /pose_estimator/state keeps
         # publishing, invalid, with the pose held.
@@ -894,6 +903,7 @@ class EstimatorTest(EstimatorTestCase):
                     self.assertAlmostEqual(self.pose()[0], chassis.x,
                                            places=4)
 
+    # REQ-CONTRACT-26
     def test_a_gap_shorter_than_the_timeout_holds_the_last_sample(self):
         """A whole-bus CAN silence at 2 m/s: the drivetrain keeps
         publishing every 5 ms, but with modules and yaw invalid and no
@@ -966,6 +976,7 @@ class EstimatorTest(EstimatorTestCase):
                         f"{backend}: the held sample "
                         f"{self.sim.now_ns - held_ns} ns old")
 
+    # REQ-CONTRACT-26
     def test_a_catchup_gap_past_drivetrain_timeout_invalidates_the_estimate(self):
         """The drivetrain re-anchors wheel travel across gaps over
         kMaxBridgedGapNs (100 ms). A catch-up sample 70 ms or exactly 100 ms

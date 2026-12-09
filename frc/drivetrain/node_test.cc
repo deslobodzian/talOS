@@ -864,6 +864,7 @@ class DrivetrainCouplingTest : public DrivetrainTest {
   }
 };
 
+// REQ-CONTRACT-38
 TEST_F(DrivetrainCouplingTest, SteeringWithTheWheelHeldIsNoTravel) {
   EXPECT_NEAR(SteerWithTheWheelHeld(0.0, 0.2, 0.2), 0.0, 1e-12);
   // Steering back is no travel either.
@@ -874,16 +875,16 @@ TEST_F(DrivetrainCouplingTest, SteeringWithTheWheelHeldIsNoTravel) {
               WheelTravel(1.0, geometry.modules[2].wheel_radius_m), 1e-12);
 }
 
-// An azimuth reading that wraps (+0.45 to -0.45 rotations is 0.1 rotations
-// of steering, and the reverse -0.1) is the short way round, never a turn of
-// steering and so a jump of the coupling in travel.
+// REQ-CONTRACT-38: an azimuth reading that wraps (+0.45 to -0.45 rotations is
+// 0.1 rotations of steering, and the reverse -0.1) is the short way round,
+// never a turn of steering and so a jump of the coupling in travel.
 TEST_F(DrivetrainCouplingTest, AWrappingAzimuthIsTheShortWayRound) {
   EXPECT_NEAR(SteerWithTheWheelHeld(0.45, -0.45, 0.1), 0.0, 1e-12);
   EXPECT_NEAR(SteerWithTheWheelHeld(-0.45, 0.45, -0.1), 0.0, 1e-12);
 }
 
-// A steer that first reports after the drive has published starts the
-// steering count there; its first reading is no steering.
+// REQ-CONTRACT-38: a steer that first reports after the drive has published
+// starts the steering count there; its first reading is no steering.
 TEST_F(DrivetrainCouplingTest, ASteerThatReportsLateIsNoSteering) {
   hw.set_connected("drivetrain", "front_left_steer", false);
   hw.set_motor("drivetrain", "front_left_drive", 1.0, 0.0);
@@ -895,8 +896,8 @@ TEST_F(DrivetrainCouplingTest, ASteerThatReportsLateIsNoSteering) {
               WheelTravel(1.0, geometry.modules[2].wheel_radius_m), 1e-12);
 }
 
-// A coupled wheel speed is also a steer speed, so a steer velocity past the
-// 50 ms acquisition bound makes the modules invalid.
+// REQ-CONTRACT-38: a coupled wheel speed is also a steer speed, so a steer
+// velocity past the 50 ms acquisition bound makes the modules invalid.
 TEST_F(DrivetrainCouplingTest, AnOldSteerSpeedInvalidatesTheModules) {
   for (const SwerveModule& module : geometry.modules) {
     hw.set_motor("drivetrain", module.drive, 0.0, 0.0);
@@ -917,11 +918,11 @@ class DrivetrainCouplingGapTest : public DrivetrainCouplingTest,
                                   public ::testing::WithParamInterface<Return> {
 };
 
-// The module steers 0.2 rotations with its wheel held while its drive and
-// steer are silent for 200 ms. Whichever reports first, the silence is too
-// long to bridge, so the wheel's step across it (the drive's coupled part
-// minus the steering's) is dropped once, as one step: it is never half
-// dropped and half taken as travel.
+// REQ-CONTRACT-38: the module steers 0.2 rotations with its wheel held while
+// its drive and steer are silent for 200 ms. Whichever reports first, the
+// silence is too long to bridge, so the wheel's step across it (the drive's
+// coupled part minus the steering's) is dropped once, as one step: it is never
+// half dropped and half taken as travel.
 TEST_P(DrivetrainCouplingGapTest, ASilenceTooLongToBridgeIsNoTravel) {
   hw.set_motor("drivetrain", "front_left_steer", 0.0, 0.0);
   hw.set_motor("drivetrain", "front_left_drive", 1.0, 0.0);
@@ -952,8 +953,8 @@ INSTANTIATE_TEST_SUITE_P(EitherOrBoth, DrivetrainCouplingGapTest,
                                            Return::kSteerFirst,
                                            Return::kSameTick));
 
-// Modules steering at 2 rps with their wheels held turn their drives at
-// 1 rps, which is no chassis motion.
+// REQ-CONTRACT-38: modules steering at 2 rps with their wheels held turn
+// their drives at 1 rps, which is no chassis motion.
 TEST_F(DrivetrainCouplingTest, SteeringWithTheWheelsHeldIsNoMeasuredMotion) {
   for (const SwerveModule& module : geometry.modules) {
     hw.set_motor("drivetrain", module.drive, 0.0, kCoupling * 2.0);
@@ -967,9 +968,9 @@ TEST_F(DrivetrainCouplingTest, SteeringWithTheWheelsHeldIsNoMeasuredMotion) {
   EXPECT_NEAR(state.omega_radps(), 0.0, 1e-9);
 }
 
-// REQ-SAFE-07: while a lane is live the drive demand is the wheel's ground
-// speed plus what the measured steering takes from it; a target the node
-// refuses (non-finite) sets nothing, the term included.
+// REQ-CONTRACT-38, REQ-SAFE-07: while a lane is live the drive demand is the
+// wheel's ground speed plus what the measured steering takes from it; a target
+// the node refuses (non-finite) sets nothing, the term included.
 TEST_F(DrivetrainCouplingTest, DemandAddsTheSteeringPartOnlyWhileDriving) {
   for (const SwerveModule& module : geometry.modules)
     hw.set_motor("drivetrain", module.steer, 0.0, 2.0);

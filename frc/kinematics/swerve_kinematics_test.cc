@@ -385,7 +385,7 @@ TEST(SwerveGeometry, RequiresExactlyFourModulesAndAPositiveWheelRadius) {
                std::invalid_argument);
 }
 
-// Steer coupling: steering with the wheel held moves the drive by
+// REQ-CONTRACT-38: steering with the wheel held moves the drive by
 // coupling x steer; the wheel's own rotation excludes it, and a drive demand
 // adds it back. No coupling, and a non-finite steer reading, leave every
 // value bit-identical.
@@ -407,7 +407,7 @@ TEST(Swerve, SteerCouplingSignAndZeroDefault) {
   }
 }
 
-// Steer coupling: couple_ratio, for the drivetrain or one module, is refused
+// REQ-CONTRACT-38: couple_ratio, for the drivetrain or one module, is refused
 // when non-finite or beyond +-10 drive-rotor rotations per module rotation,
 // naming the key; at the bound it is accepted.
 TEST(SwerveGeometry, CoupleRatioIsFiniteAndBounded) {
@@ -445,7 +445,7 @@ TEST(SwerveGeometry, CoupleRatioIsFiniteAndBounded) {
   EXPECT_EQ(Geometry().modules[0].drive_per_steer_rot, 0.0);
 }
 
-// Steer coupling: the coupling is in drive-rotor rotations; the node works
+// REQ-CONTRACT-38: the coupling is in drive-rotor rotations; the node works
 // in the drive's mechanism (wheel) rotations, so a drive geared 2:1 takes
 // half of it.
 TEST(SwerveGeometry, CouplingDividesByTheDriveRatio) {
@@ -459,7 +459,7 @@ TEST(SwerveGeometry, CouplingDividesByTheDriveRatio) {
   EXPECT_EQ(built.modules[0].drive_per_steer_rot, 0.5);
 }
 
-// Steer coupling: that division holds only for a Rotor-feedback drive, so a
+// REQ-CONTRACT-38: that division holds only for a Rotor-feedback drive, so a
 // coupling on any other drive is refused; no coupling needs nothing.
 TEST(SwerveGeometry, CouplingNeedsARotorFeedbackDrive) {
   auto config = Config();
