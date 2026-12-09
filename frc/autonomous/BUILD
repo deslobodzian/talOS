@@ -51,6 +51,24 @@ cc_library(
 )
 
 cc_library(
+    name = "routine_runner",
+    srcs = [
+        "routine_runner.cc",
+        "routine_runner_compile.cc",
+        "routine_runner_internal.h",
+    ],
+    hdrs = ["routine_runner.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":action",
+        ":field_mirror",
+        "//frc/trajectory",
+        "//talOS/geometry",
+        "//talOS/node",
+    ],
+)
+
+cc_library(
     name = "autonomous",
     visibility = ["//visibility:public"],
     deps = [
@@ -58,7 +76,27 @@ cc_library(
         ":field_mirror",
         ":messages",
         ":progress",
+        ":routine_runner",
         ":selection",
+    ],
+)
+
+cc_test(
+    name = "routine_runner_test",
+    size = "small",
+    srcs = ["routine_runner_test.cc"],
+    deps = [
+        ":action",
+        ":autonomous",
+        ":field_mirror",
+        ":routine_runner",
+        "//frc/trajectory",
+        "//talOS/configuration:field_config",
+        "//talOS/geometry",
+        "//talOS/node",
+        "//talOS/node:allocation_probe",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
     ],
 )
 
