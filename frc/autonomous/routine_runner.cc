@@ -593,8 +593,17 @@ RoutineRunner::BranchStatus RoutineRunner::StepMpcc(
   }
 
   if (mpcc_out.finished) {
-    skip_zero_dwells();
-    if (motion_.mpcc_next_stop_idx < stops.size()) {
+    // Advance past any unreached interior stops or zero-dwell stops so an
+    // earlier interior stop can never masquerade as a final-waypoint dwell.
+    while (motion_.mpcc_next_stop_idx < stops.size() &&
+           (stops[motion_.mpcc_next_stop_idx].s_m <
+                total_len_m - kStopPosMatchEpsM ||
+            !(stops[motion_.mpcc_next_stop_idx].dwell_s > 0.0))) {
+      ++motion_.mpcc_next_stop_idx;
+    }
+    if (motion_.mpcc_next_stop_idx < stops.size() &&
+        stops[motion_.mpcc_next_stop_idx].s_m >=
+            total_len_m - kStopPosMatchEpsM) {
       enter_dwell(stops[motion_.mpcc_next_stop_idx].dwell_s,
                   /*is_end_dwell=*/true);
       return BranchStatus::kRunning;

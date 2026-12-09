@@ -1140,5 +1140,281 @@ TEST(AutoApiExtendedTest, LoopbackBinaryRoutesAllNewPostEndpointsAnd409) {
   fs::remove_all(root);
 }
 
+// REQ-SAFE-35, REQ-DEV-13, REQ-DEV-14
+TEST(AutoApiExtendedTest,
+     RoutineDottedNamesRejectedControlCharsEscapedAndStepsCanonicalized) {
+  const fs::path root = CreateWorkspace("routine_toml_hardening");
+  const fs::path auto_toml = root / "main_processor" / "configuration" /
+                             "subsystems" / "autonomous.toml";
+  Options opts;
+  opts.robot_dir = root;
+  AutoApi api(opts);
+  const std::string before_toml = ReadTextFile(auto_toml);
+
+  // Dotted and non-bare-key routine names must be rejected with 400 on
+  // validate, save, and rename_from without mutating autonomous.toml.
+  for (const char* bad_name :
+       {"evil.dotted", "a.b.c", ".lead", "-dash", "bad]key"}) {
+    EXPECT_EQ(api.PostRoutineValidate(
+                     json{{"name", bad_name}, {"steps", {"wait 0.5"}}}.dump())
+                  .status,
+              400)
+        << bad_name;
+    EXPECT_EQ(api.PostRoutineSave(
+                     json{{"name", bad_name}, {"steps", {"wait 0.5"}}}.dump())
+                  .status,
+              400)
+        << bad_name;
+    EXPECT_EQ(api.PostRoutineSave(json{{"name", "clean_name"},
+                                       {"rename_from", bad_name},
+                                       {"steps", {"wait 0.5"}}}
+                                      .dump())
+                  .status,
+              400)
+        << bad_name;
+  }
+  EXPECT_EQ(ReadTextFile(auto_toml), before_toml);
+
+  // Newlines and control chars in steps fail validation, remain safely escaped
+  // in toml_snippet & unified_diff (never corrupting TOML), and fail save 400.
+  const std::string ctrl_step = std::string("wait\t") + '\x01' + "1.0\r\n";
+  const Response bad_val = api.PostRoutineValidate(json{
+      {"name", "center_auto"},
+      {"steps", {"wait\n1.0", ctrl_step, std::string("wait 1.0") + '\x7f'}}}
+                                                       .dump());
+  ASSERT_EQ(bad_val.status, 200) << bad_val.body;
+  const json bad_j = json::parse(bad_val.body);
+  EXPECT_FALSE(bad_j["ok"].get<bool>());
+  EXPECT_EQ(bad_j["errors"].size(), 3U);
+  const std::string bad_snip = bad_j["toml_snippet"].get<std::string>();
+  EXPECT_NE(bad_snip.find("\"wait\\n1.0\""), std::string::npos) << bad_snip;
+  EXPECT_NE(bad_snip.find("\\t\\u00011.0\\r\\n"), std::string::npos)
+      << bad_snip;
+  EXPECT_NE(bad_snip.find("\\u007f"), std::string::npos) << bad_snip;
+  EXPECT_FALSE(bad_j["unified_diff"].get<std::string>().empty());
+
+  const Response bad_save = api.PostRoutineSave(
+      json{{"name", "center_auto"}, {"steps", {"wait\n1.0"}}}.dump());
+  EXPECT_EQ(bad_save.status, 400);
+  EXPECT_EQ(json::parse(bad_save.body)["code"], "invalid_step");
+  EXPECT_EQ(ReadTextFile(auto_toml), before_toml);
+
+  // Valid steps with irregular whitespace/trailing zeroes are canonicalized via
+  // FormatRoutineStep in validate snippets, diffs, and saved autonomous.toml.
+  const Response val_res = api.PostRoutineValidate(
+      json{{"name", "center_auto"},
+           {"steps",
+            {"  mpcc\tsample_path  ",
+             "  parallel  wait   0.50000  &  start   intake_on  "}}}
+          .dump());
+  ASSERT_EQ(val_res.status, 200) << val_res.body;
+  const json val_j = json::parse(val_res.body);
+  ASSERT_TRUE(val_j["ok"].get<bool>()) << val_j.dump();
+  EXPECT_NE(val_j["toml_snippet"].get<std::string>().find(
+                "  \"mpcc sample_path\",\n"
+                "  \"parallel wait 0.5 & start intake_on\",\n"),
+            std::string::npos)
+      << val_j["toml_snippet"];
+  EXPECT_NE(val_j["unified_diff"].get<std::string>().find(
+                "+  \"parallel wait 0.5 & start intake_on\","),
+            std::string::npos)
+      << val_j["unified_diff"];
+
+  const Response save_res = api.PostRoutineSave(
+      json{{"name", "center_auto"},
+           {"steps",
+            {"  mpcc\tsample_path  ",
+             "  parallel  wait   0.50000  &  start   intake_on  "}}}
+          .dump());
+  ASSERT_EQ(save_res.status, 200) << save_res.body;
+  const json saved_j = json::parse(save_res.body);
+  ASSERT_TRUE(saved_j["ok"].get<bool>());
+  ASSERT_EQ(saved_j["routines"].size(), 1U);
+  EXPECT_EQ(
+      saved_j["routines"][0]["steps"],
+      json::array({"mpcc sample_path", "parallel wait 0.5 & start intake_on"}));
+  EXPECT_NE(ReadTextFile(auto_toml).find(
+                "  \"parallel wait 0.5 & start intake_on\","),
+            std::string::npos);
+
+  // Reloading AutoApi succeeds cleanly with the canonicalized routine.
+  AutoApi reloaded(opts);
+  const json proj = json::parse(reloaded.GetProject().body);
+  ASSERT_EQ(proj["routines"].size(), 1U);
+  EXPECT_EQ(proj["routines"][0]["name"], "center_auto");
+
+  fs::remove_all(root);
+}
+
+// REQ-DEV-13, REQ-DEV-14
+TEST(AutoApiExtendedTest, TrajectoriesTableSyncsAcrossPathCrudAndRoutineSave) {
+  // 1. Standard layout: autonomous.toml under subsystems/ ->
+  // "../trajectories/".
+  const fs::path root = CreateWorkspace("traj_sync");
+  const fs::path auto_toml = root / "main_processor" / "configuration" /
+                             "subsystems" / "autonomous.toml";
+  Options opts;
+  opts.robot_dir = root;
+  opts.bundle_builder_path = ResolveRunfile("TALOS_BUNDLE_BUILDER");
+  AutoApi api(opts);
+  const json proj = json::parse(api.GetProject().body);
+  json spec = proj["paths"][0]["spec"];
+
+  // Save a valid NAMING.md segment stem: auto-registered in [trajectories].
+  spec["name"] = "score_left";
+  const Response save_valid = api.PostPathSave(json{
+      {"file_path", "trajectories/score_left.path.json"},
+      {"spec", spec}}.dump());
+  ASSERT_EQ(save_valid.status, 200) << save_valid.body;
+  const std::string after_save_toml = ReadTextFile(auto_toml);
+  EXPECT_NE(after_save_toml.find("# Top comment preserved."),
+            std::string::npos);
+  EXPECT_NE(after_save_toml.find(
+                "score_left = \"../trajectories/score_left.path.json\""),
+            std::string::npos)
+      << after_save_toml;
+  {
+    AutoApi reloaded(opts);
+    EXPECT_EQ(reloaded.config_sha256(),
+              json::parse(save_valid.body)["config_sha256"].get<std::string>());
+  }
+
+  // Save an invalid NAMING.md segment stem (uppercase + hyphen): saved on disk,
+  // NOT added to [trajectories] so ResolveRobotConfig never rejects it.
+  spec["name"] = "Draft-Path";
+  const Response save_nonseg = api.PostPathSave(json{
+      {"file_path", "trajectories/Draft-Path.path.json"},
+      {"spec", spec}}.dump());
+  ASSERT_EQ(save_nonseg.status, 200) << save_nonseg.body;
+  EXPECT_EQ(ReadTextFile(auto_toml).find("Draft-Path"), std::string::npos);
+  {
+    AutoApi reloaded(opts);
+    EXPECT_EQ(json::parse(reloaded.GetProject().body)["paths"].size(), 3U);
+  }
+
+  // Rename score_left.path.json -> score_right.path.json updates [trajectories]
+  // atomically so reloading via ResolveRobotConfig succeeds cleanly.
+  const Response ren_res = api.PostPathRename(json{
+      {"from_file_path", "trajectories/score_left.path.json"},
+      {"to_file_path", "trajectories/score_right.path.json"},
+      {"name", "score_right"}}.dump());
+  ASSERT_EQ(ren_res.status, 200) << ren_res.body;
+  const std::string after_ren_toml = ReadTextFile(auto_toml);
+  EXPECT_NE(after_ren_toml.find(
+                "score_left = \"../trajectories/score_right.path.json\""),
+            std::string::npos)
+      << after_ren_toml;
+  {
+    AutoApi reloaded(opts);
+    EXPECT_EQ(reloaded.config_sha256(),
+              json::parse(ren_res.body)["config_sha256"].get<std::string>());
+  }
+
+  // Delete both score_right.path.json and original sample_path.path.json:
+  // both [trajectories] entries are removed while preserving comments, and
+  // reloading via ResolveRobotConfig succeeds (never crashes no-such-file).
+  ASSERT_EQ(
+      api.PostPathDelete(
+             json{{"file_path", "trajectories/score_right.path.json"}}.dump())
+          .status,
+      200);
+  ASSERT_EQ(
+      api.PostPathDelete(
+             json{{"file_path", "trajectories/sample_path.path.json"}}.dump())
+          .status,
+      200);
+  const std::string after_del_toml = ReadTextFile(auto_toml);
+  EXPECT_NE(after_del_toml.find("# Top comment preserved."), std::string::npos);
+  EXPECT_EQ(after_del_toml.find("score_left ="), std::string::npos);
+  EXPECT_EQ(after_del_toml.find("sample_path ="), std::string::npos);
+  {
+    AutoApi reloaded(opts);
+    const json rproj = json::parse(reloaded.GetProject().body);
+    EXPECT_EQ(rproj["paths"].size(), 1U);
+    EXPECT_EQ(rproj["paths"][0]["name"], "Draft-Path");
+  }
+  fs::remove_all(root);
+
+  // 2. Root-level autonomous.toml with NO initial [trajectories] section:
+  // saving a routine referencing `mpcc pickup_run` creates [trajectories] with
+  // `"trajectories/pickup_run.path.json"` (matching RebaseTrajectories).
+  const fs::path root2 =
+      fs::path(testing::TempDir()) /
+      ("auto_ext_root_toml_" + std::to_string(++g_workspace_seq));
+  fs::remove_all(root2);
+  const fs::path cfg2 = root2 / "configuration";
+  WriteTextFile(cfg2 / "robot.toml",
+                "[robot]\n"
+                "name = \"root_toml_bot\"\n"
+                "period_us = 5000\n"
+                "command_timeout_us = 100000\n"
+                "commissioned = false\n"
+                "[field]\n"
+                "length_m = 16.5\n"
+                "width_m = 8.2\n"
+                "[[subsystems]]\n"
+                "name = \"autonomous\"\n"
+                "path = \"autonomous.toml\"\n");
+  WriteTextFile(cfg2 / "autonomous.toml",
+                "# Root autonomous comment.\n"
+                "[subsystem]\n"
+                "name = \"autonomous\"\n"
+                "node = \"//main_processor/autonomous:node\"\n"
+                "period_us = 20000\n"
+                "routines = [\"idle\"]\n"
+                "\n"
+                "# Routine comment.\n"
+                "[subsystem.routine.idle]\n"
+                "steps = [\n"
+                "  \"wait 0.2\",\n"
+                "]\n");
+
+  Options opts2;
+  opts2.robot_dir = root2;
+  AutoApi api2(opts2);
+  spec["name"] = "pickup_run";
+  ASSERT_EQ(
+      api2.PostPathSave(json{{"file_path", "trajectories/pickup_run.path.json"},
+                             {"spec", spec}}
+                            .dump())
+          .status,
+      200);
+  // No [trajectories] section existed yet, so PostPathSave left autonomous.toml
+  // unchanged; PostRoutineSave creates [trajectories] for `mpcc pickup_run`.
+  EXPECT_EQ(ReadTextFile(cfg2 / "autonomous.toml").find("[trajectories]"),
+            std::string::npos);
+
+  const Response rval = api2.PostRoutineValidate(json{
+      {"name", "score_auto"},
+      {"steps",
+       {"parallel mpcc pickup_run & wait 0.4"}}}.dump());
+  ASSERT_EQ(rval.status, 200) << rval.body;
+  EXPECT_NE(json::parse(rval.body)["unified_diff"].get<std::string>().find(
+                "+pickup_run = \"trajectories/pickup_run.path.json\""),
+            std::string::npos);
+
+  const Response rsave = api2.PostRoutineSave(json{
+      {"name", "score_auto"},
+      {"steps",
+       {"parallel mpcc pickup_run & wait 0.4"}}}.dump());
+  ASSERT_EQ(rsave.status, 200) << rsave.body;
+  const std::string root_toml = ReadTextFile(cfg2 / "autonomous.toml");
+  EXPECT_NE(root_toml.find("# Root autonomous comment."), std::string::npos);
+  EXPECT_NE(root_toml.find("# Routine comment."), std::string::npos);
+  EXPECT_NE(
+      root_toml.find("[trajectories]\n"
+                     "pickup_run = \"trajectories/pickup_run.path.json\""),
+      std::string::npos)
+      << root_toml;
+
+  // Fresh reload via ResolveRobotConfig resolves
+  // `trajectories/pickup_run.path.json`.
+  AutoApi reloaded2(opts2);
+  const json rproj2 = json::parse(reloaded2.GetProject().body);
+  EXPECT_EQ(rproj2["routines"].size(), 2U);
+
+  fs::remove_all(root2);
+}
+
 }  // namespace
 }  // namespace studio::auto_builder

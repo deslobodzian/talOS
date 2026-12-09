@@ -19,10 +19,25 @@ namespace {
 constexpr std::size_t kMinCompoundBranches = 2;
 constexpr std::size_t kDecimalRadix = 10;
 constexpr std::size_t kSecondsFormatBufBytes = 64;
+constexpr unsigned char kMinPrintableAscii = 0x20U;
+constexpr unsigned char kDelAscii = 0x7fU;
 
-bool IsAsciiSpace(char c) noexcept {
-  return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' ||
-         c == '\f';
+bool IsAsciiSpace(char c) noexcept { return c == ' ' || c == '\t'; }
+
+bool HasForbiddenControlChar(std::string_view text,
+                             bool& has_newline_out) noexcept {
+  has_newline_out = false;
+  for (const char c : text) {
+    const auto uc = static_cast<unsigned char>(c);
+    if (c == '\n' || c == '\r') {
+      has_newline_out = true;
+      return true;
+    }
+    if ((uc < kMinPrintableAscii && c != '\t') || uc == kDelAscii) {
+      return true;
+    }
+  }
+  return false;
 }
 
 bool IsAsciiAlphaNumOrUnderscore(char c) noexcept {
@@ -388,6 +403,14 @@ bool IsValidRoutineSegment(std::string_view token) noexcept {
 }
 
 RoutineStepParseResult ParseRoutineStep(std::string_view text) {
+  bool has_newline = false;
+  if (HasForbiddenControlChar(text, has_newline)) {
+    if (has_newline) {
+      return FailStep(
+          "routine step must be a single line (newlines are not allowed)");
+    }
+    return FailStep("routine step contains forbidden ASCII control character");
+  }
   return ParseRoutineStepImpl(text, /*allow_compound=*/true);
 }
 

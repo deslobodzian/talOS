@@ -51,7 +51,8 @@ if (!runner) {
   throw std::runtime_error(error);  // fail closed before the match
 }
 
-// 3. On autonomous start and each update() tick (zero heap allocations):
+// 3. On autonomous start (latches `is_red_alliance` for the entire routine
+//    run) and each update() tick (zero heap allocations):
 runner->Start(selected_index, node.monotonic_now(), is_red_alliance);
 const auto out = runner->Step({
     .now = node.monotonic_now(),
@@ -60,7 +61,6 @@ const auto out = runner->Step({
     .vy_mps = drive_state->vy_mps(),
     .omega_radps = drive_state->omega_radps(),
     .pose_valid = pose_is_valid,
-    .alliance_red = is_red_alliance,
 });
 if (out.drive.active) {
   chassis_lane.send(drivetrain::ChassisTarget{
@@ -97,6 +97,9 @@ Inside a `.path.json` event marker's `"action"` field, use a bare action name
 - **Zero per-tick allocation (`REQ-RT-06`):** Splits, red-alliance flips, and
   straight-line trajectory storage are pre-allocated at startup; `Start()`,
   `Step()`, `Cancel()`, and `Reset()` allocate nothing.
+- **Latched alliance per run:** `Start(routine_index, now, alliance_red)`
+  latches the alliance for the entire routine run (driving pre-flipped paths,
+  trajectories, poses, and `ActionContext::alliance_red` on every tick).
 - **Neutral on lost pose:** When `pose_valid` is `false` (or kinematics are
   non-finite) during a motion step, `Step()` outputs `drive.active = false`
   without advancing the motion step.

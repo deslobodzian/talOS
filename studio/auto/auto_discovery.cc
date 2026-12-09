@@ -336,6 +336,88 @@ void RebuildKnownTrajectories(WorkspaceState& state) {
   }
 }
 
+fs::path ResolveTrajectoryEntryPath(const fs::path& abs_toml,
+                                    std::string_view raw_path) {
+  const fs::path base = abs_toml.parent_path();
+  const fs::path rel{std::string(raw_path)};
+  return (rel.is_absolute() || base.empty() ? rel : (base / rel))
+      .lexically_normal();
+}
+
+bool SameNormalizedPath(const fs::path& a, const fs::path& b) {
+  const fs::path norm_a = a.lexically_normal();
+  const fs::path norm_b = b.lexically_normal();
+  if (norm_a == norm_b) return true;
+  std::error_code ec_a;
+  std::error_code ec_b;
+  const fs::path canon_a = fs::weakly_canonical(norm_a, ec_a);
+  const fs::path canon_b = fs::weakly_canonical(norm_b, ec_b);
+  return !ec_a && !ec_b && canon_a == canon_b;
+}
+
+std::string RelativePathFromToml(const fs::path& abs_toml,
+                                 const fs::path& abs_target) {
+  return abs_target.lexically_relative(abs_toml.parent_path()).generic_string();
+}
+
+void ApplyTrajectoriesPatchToState(WorkspaceState& state,
+                                   const fs::path& abs_toml,
+                                   const TrajectoriesPatch& patch) {
+  std::vector<fs::path> old_paths;
+  std::vector<fs::path> new_paths;
+
+  for (const std::string& key : patch.remove_keys) {
+    if (patch.set_entries.contains(key)) continue;
+    if (const auto it = state.config_trajectory_files.find(key);
+        it != state.config_trajectory_files.end()) {
+      old_paths.push_back(it->second);
+      state.config_trajectory_files.erase(it);
+    }
+    state.config_trajectories.erase(key);
+  }
+
+  for (const auto& [key, raw_rel] : patch.set_entries) {
+    if (const auto it = state.config_trajectory_files.find(key);
+        it != state.config_trajectory_files.end()) {
+      old_paths.push_back(it->second);
+    }
+    const fs::path resolved = ResolveTrajectoryEntryPath(abs_toml, raw_rel);
+    state.config_trajectories.insert(key);
+    state.config_trajectory_files[key] = resolved;
+    new_paths.push_back(resolved);
+  }
+
+  for (const fs::path& old_p : old_paths) {
+    bool still_referenced = false;
+    for (const auto& [_, active_p] : state.config_trajectory_files) {
+      if (SameNormalizedPath(old_p, active_p)) {
+        still_referenced = true;
+        break;
+      }
+    }
+    if (!still_referenced) {
+      state.config_files.erase(
+          std::remove_if(state.config_files.begin(), state.config_files.end(),
+                         [&](const fs::path& cf) {
+                           return SameNormalizedPath(cf, old_p);
+                         }),
+          state.config_files.end());
+    }
+  }
+
+  std::error_code ec;
+  for (const fs::path& new_p : new_paths) {
+    const fs::path norm = fs::absolute(new_p, ec).lexically_normal();
+    if (ec || !fs::is_regular_file(norm, ec)) continue;
+    const bool already = std::any_of(
+        state.config_files.begin(), state.config_files.end(),
+        [&](const fs::path& cf) { return SameNormalizedPath(cf, norm); });
+    if (!already) state.config_files.push_back(norm);
+  }
+  std::sort(state.config_files.begin(), state.config_files.end());
+  RebuildKnownTrajectories(state);
+}
+
 void LoadAprilTagsFile(const fs::path& layout_path,
                        std::vector<LoadedAprilTag>& out_tags,
                        std::vector<std::string>& warnings) {

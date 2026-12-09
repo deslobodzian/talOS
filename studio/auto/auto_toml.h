@@ -4,7 +4,9 @@
 // unified diff builder for `//studio/auto:auto_api`.
 
 #include <cstddef>
+#include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -52,6 +54,36 @@ struct RoutineTomlPatchResult {
   std::string error;
   std::string patched_toml;
 };
+
+struct TrajectoriesPatch {
+  // Keys to remove from top-level `[trajectories]`.
+  std::set<std::string> remove_keys;
+  // Keys to update or insert as `key = "<value>"` (each key must satisfy
+  // `frc::trajectory::IsValidRoutineSegment`).
+  std::map<std::string, std::string> set_entries;
+  // When true and `set_entries` is non-empty, create a top-level
+  // `[trajectories]` table if absent.
+  bool create_section_if_missing = false;
+};
+
+// Returns true iff `name` is a valid bare TOML key for a routine name:
+// `[A-Za-z0-9_][A-Za-z0-9_-]*` (no dots `.`, spaces, or TOML metacharacters).
+bool IsValidRoutineName(std::string_view name) noexcept;
+
+// Returns true iff `toml_text` defines a top-level `[trajectories]` table.
+bool HasTrajectoriesSection(std::string_view toml_text);
+
+// Parses the top-level `[trajectories]` table (key -> raw path string).
+std::map<std::string, std::string> ParseTrajectoriesTable(
+    std::string_view toml_text);
+
+// Comment-preservingly removes and/or updates/inserts entries in top-level
+// `[trajectories]` of `original_toml` and validates that the output parses
+// cleanly as TOML. Sets `*changed_out` (when non-null) to whether the output
+// differs from `original_toml`.
+RoutineTomlPatchResult PatchTrajectoriesToml(std::string_view original_toml,
+                                             const TrajectoriesPatch& patch,
+                                             bool* changed_out = nullptr);
 
 // Extracts poses, actions, and routines from a resolved
 // `[subsystems.autonomous]` (or standalone `[subsystem]`) TOML table.

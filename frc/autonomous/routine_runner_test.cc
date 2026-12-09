@@ -407,7 +407,6 @@ TEST(RoutineRunnerCompileTest, ConstructorAndStartFailClosedChecks) {
       .now = TickTime(1),
       .pose = MakePose(1.0, 2.0, 0.0),
       .pose_valid = true,
-      .alliance_red = true,
   });
   EXPECT_EQ(out.phase, RunnerPhase::kAborted);
   EXPECT_FALSE(out.drive.active);
@@ -493,7 +492,6 @@ TEST(RoutineRunnerMotionTest, MpccFiresEventMarkersAndHonorsStopDwells) {
         .vy_mps = plant.vy_robot_mps,
         .omega_radps = plant.omega_radps,
         .pose_valid = true,
-        .alliance_red = false,
     });
     if (out.active_background_actions > 0 && intake->starts == 1 &&
         intake->cancels == 0) {
@@ -584,6 +582,88 @@ TEST(RoutineRunnerMotionTest, MpccHonorsStartWaypointDwell) {
   EXPECT_EQ(depart.phase, RunnerPhase::kRunning);
   EXPECT_TRUE(depart.drive.active);
   EXPECT_GT(depart.drive.vx_mps, 0.0);
+}
+
+// Guards: when MPCC finishes at the final waypoint while an earlier interior
+// stop with positive dwell_s was never reached, the interior stop must never
+// masquerade as a final-waypoint dwell; only a genuine final-waypoint dwell
+// (at s_m >= total_len_m - eps) runs on completion.
+// REQ-RT-06
+TEST(RoutineRunnerMotionTest, MpccEndDwellIgnoresUnreachedEarlierInteriorStop) {
+  ActionRegistry registry;
+  constexpr double kInteriorDwellS = 0.50;
+  constexpr double kEndDwellS = 0.06;
+
+  const std::vector<SpatialWaypoint> no_end_dwell_wps = {
+      {.x_m = 1.0, .y_m = 2.0, .yaw_rad = 0.0, .corridor_m = kCorridorM},
+      {.x_m = 1.6,
+       .y_m = 2.0,
+       .yaw_rad = 0.0,
+       .corridor_m = kCorridorM,
+       .stop = true,
+       .stop_dwell_s = kInteriorDwellS},
+      {.x_m = 2.2, .y_m = 2.0, .yaw_rad = 0.0, .corridor_m = kCorridorM},
+  };
+  const std::vector<SpatialWaypoint> with_end_dwell_wps = {
+      {.x_m = 1.0, .y_m = 2.0, .yaw_rad = 0.0, .corridor_m = kCorridorM},
+      {.x_m = 1.6,
+       .y_m = 2.0,
+       .yaw_rad = 0.0,
+       .corridor_m = kCorridorM,
+       .stop = true,
+       .stop_dwell_s = kInteriorDwellS},
+      {.x_m = 2.2,
+       .y_m = 2.0,
+       .yaw_rad = 0.0,
+       .corridor_m = kCorridorM,
+       .stop = true,
+       .stop_dwell_s = kEndDwellS},
+  };
+
+  RoutineAssets assets;
+  assets.actions = &registry;
+  assets.paths["no_end"] = SpatialPath::FromWaypoints(no_end_dwell_wps, {}, {},
+                                                      {}, {}, kSampleStepM);
+  assets.paths["with_end"] = SpatialPath::FromWaypoints(
+      with_end_dwell_wps, {}, {}, {}, {}, kSampleStepM);
+
+  const std::vector<RoutineSpec> specs = {
+      {"skip_no_end", {"mpcc no_end"}},
+      {"skip_with_end", {"mpcc with_end"}},
+  };
+  auto runner = RoutineRunner::Create(specs, assets, MakeTestMotionConfig());
+  ASSERT_TRUE(runner.has_value());
+
+  // 1. Robot already at terminal pose (2.2, 2.0) with no final dwell: finishes
+  // immediately without triggering the unreached 0.50 s interior stop dwell.
+  runner->Start(0, TickTime(0), /*alliance_red=*/false);
+  const RunnerOutput immediate = runner->Step(RunnerInput{
+      .now = TickTime(0),
+      .pose = MakePose(2.2, 2.0, 0.0),
+      .pose_valid = true,
+  });
+  EXPECT_EQ(immediate.phase, RunnerPhase::kFinished);
+  EXPECT_FALSE(immediate.drive.active);
+
+  // 2. Robot at terminal pose with a 0.06 s final dwell: dwells for 0.06 s
+  // (3 ticks), NOT the unreached 0.50 s (25 ticks) interior stop dwell.
+  runner->Start(1, TickTime(0), /*alliance_red=*/false);
+  for (int tick = 0; tick < 3; ++tick) {
+    const RunnerOutput dwelling = runner->Step(RunnerInput{
+        .now = TickTime(tick),
+        .pose = MakePose(2.2, 2.0, 0.0),
+        .pose_valid = true,
+    });
+    EXPECT_EQ(dwelling.phase, RunnerPhase::kRunning);
+    EXPECT_TRUE(dwelling.drive.active);
+  }
+  const RunnerOutput finished = runner->Step(RunnerInput{
+      .now = TickTime(3),
+      .pose = MakePose(2.2, 2.0, 0.0),
+      .pose_valid = true,
+  });
+  EXPECT_EQ(finished.phase, RunnerPhase::kFinished);
+  EXPECT_FALSE(finished.drive.active);
 }
 
 // ---------------------------------------------------------------------------
@@ -974,7 +1054,6 @@ TEST(RoutineRunnerSafetyTest, AllianceFlipRotateAndMirrorFlipPathAndPose) {
           .vy_mps = plant.vy_robot_mps,
           .omega_radps = plant.omega_radps,
           .pose_valid = true,
-          .alliance_red = true,
       });
       plant.Apply(out.drive, kTickDtS);
       if (out.phase != RunnerPhase::kRunning) {
@@ -1291,7 +1370,6 @@ TEST(RoutineRunnerAllocationTest, FullRoutineExecutionAllocatesNothing) {
         .vy_mps = plant.vy_robot_mps,
         .omega_radps = plant.omega_radps,
         .pose_valid = true,
-        .alliance_red = true,
     });
     plant.Apply(out.drive, kTickDtS);
     if (out.phase != RunnerPhase::kRunning) {
@@ -1306,7 +1384,6 @@ TEST(RoutineRunnerAllocationTest, FullRoutineExecutionAllocatesNothing) {
         .now = TickTime(tick),
         .pose = MakePose(1.0, 2.0, 0.0),
         .pose_valid = true,
-        .alliance_red = false,
     });
   }
   runner->Cancel(TickTime(5));

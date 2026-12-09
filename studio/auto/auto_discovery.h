@@ -8,6 +8,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "frc/trajectory/spatial_path.h"
@@ -81,6 +82,30 @@ struct WorkspaceState {
 namespace internal {
 
 void RebuildKnownTrajectories(WorkspaceState& state);
+
+// Resolves a `[trajectories]` path entry relative to `abs_toml`'s parent
+// directory, matching `talOS/configuration/config_parser.cc`
+// `RebaseTrajectories`.
+std::filesystem::path ResolveTrajectoryEntryPath(
+    const std::filesystem::path& abs_toml, std::string_view raw_path);
+
+// Returns true iff `a` and `b` refer to the same normalized/canonical path.
+bool SameNormalizedPath(const std::filesystem::path& a,
+                        const std::filesystem::path& b);
+
+// Formats `abs_target` as a POSIX path relative to `abs_toml`'s parent
+// directory (e.g. `"../trajectories/foo.path.json"` when `autonomous.toml` is
+// in `subsystems/`).
+std::string RelativePathFromToml(const std::filesystem::path& abs_toml,
+                                 const std::filesystem::path& abs_target);
+
+// Updates `state.config_trajectories`, `state.config_trajectory_files`,
+// `state.config_files`, and `state.known_trajectories` after `patch` has been
+// written to `abs_toml`.
+void ApplyTrajectoriesPatchToState(WorkspaceState& state,
+                                   const std::filesystem::path& abs_toml,
+                                   const TrajectoriesPatch& patch);
+
 void InitDemoWorkspace(WorkspaceState& state);
 void LoadDiskWorkspace(WorkspaceState& state);
 std::string ComputeConfigSha256(const WorkspaceState& state);

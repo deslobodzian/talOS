@@ -207,11 +207,28 @@ std::string FormatFixed(double value, int precision) {
 }
 
 std::string EscapeTomlString(std::string_view text) {
+  static constexpr char kHexDigits[] = "0123456789abcdef";
   std::string out;
   out.reserve(text.size() + kWordBytes);
   for (const char c : text) {
-    if (c == '\\' || c == '"') out.push_back('\\');
-    out.push_back(c);
+    const auto uc = static_cast<unsigned char>(c);
+    if (c == '\\') {
+      out += "\\\\";
+    } else if (c == '"') {
+      out += "\\\"";
+    } else if (c == '\n') {
+      out += "\\n";
+    } else if (c == '\r') {
+      out += "\\r";
+    } else if (c == '\t') {
+      out += "\\t";
+    } else if (uc < kMinPrintableAscii || uc == kDelAscii) {
+      out += "\\u00";
+      out.push_back(kHexDigits[(uc >> kNibbleBits) & kNibbleMask]);
+      out.push_back(kHexDigits[uc & kNibbleMask]);
+    } else {
+      out.push_back(c);
+    }
   }
   return out;
 }

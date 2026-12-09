@@ -88,8 +88,9 @@ bool IsValidRoutineIdentifier(std::string_view token) noexcept;
 // contains only `[a-z0-9_]`, with no doubled `__` or trailing `_`.
 bool IsValidRoutineSegment(std::string_view token) noexcept;
 
-// Parses one autonomous routine step line (trimming leading/trailing ASCII
-// whitespace). Never throws; returns a descriptive error string on failure.
+// Parses one single-line autonomous routine step (trimming leading/trailing
+// ASCII spaces/tabs; rejects newlines and ASCII control characters). Never
+// throws; returns a descriptive error string on failure.
 RoutineStepParseResult ParseRoutineStep(std::string_view text);
 
 // Formats `step` into its canonical single-line string representation.

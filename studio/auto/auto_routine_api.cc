@@ -25,7 +25,8 @@ namespace studio::auto_builder {
 namespace {
 
 namespace fs = std::filesystem;
-using frc::trajectory::IsValidRoutineIdentifier;
+using frc::trajectory::FormatRoutineStep;
+using frc::trajectory::IsValidRoutineSegment;
 using frc::trajectory::ParseRoutineStep;
 using frc::trajectory::RoutineStep;
 using frc::trajectory::RoutineStepKind;
@@ -38,6 +39,66 @@ constexpr int kHttpStatusForbidden = 403;
 bool IsMotionStepKind(RoutineStepKind kind) noexcept {
   return kind == RoutineStepKind::kMpcc || kind == RoutineStepKind::kFollow ||
          kind == RoutineStepKind::kDriveTo;
+}
+
+void CollectMpccTargets(const RoutineStep& step,
+                        std::set<std::string>& out_targets) {
+  if (step.kind == RoutineStepKind::kMpcc) {
+    out_targets.insert(step.target);
+    return;
+  }
+  if (step.kind == RoutineStepKind::kParallel ||
+      step.kind == RoutineStepKind::kDeadline ||
+      step.kind == RoutineStepKind::kRace) {
+    for (const RoutineStep& br : step.branches) {
+      if (br.kind == RoutineStepKind::kMpcc) {
+        out_targets.insert(br.target);
+      }
+    }
+  }
+}
+
+internal::TrajectoriesPatch BuildRoutineMpccTrajectoriesPatch(
+    const WorkspaceState& state, const fs::path& abs_toml,
+    std::string_view toml_text, const std::set<std::string>& mpcc_targets) {
+  internal::TrajectoriesPatch patch;
+  if (mpcc_targets.empty()) return patch;
+
+  std::error_code ec;
+  const fs::path config_canon = fs::weakly_canonical(state.config_dir, ec);
+  if (ec || !internal::PathStaysInsideDir(config_canon,
+                                          config_canon / "trajectories")) {
+    return patch;
+  }
+  const fs::path traj_canon = fs::weakly_canonical(state.trajectories_dir, ec);
+  if (ec) return patch;
+
+  const auto existing = internal::ParseTrajectoriesTable(toml_text);
+  for (const std::string& target : mpcc_targets) {
+    if (!IsValidRoutineSegment(target)) continue;
+    const fs::path candidate = traj_canon / (target + ".path.json");
+    if (!internal::PathStaysInsideDir(traj_canon, candidate)) continue;
+    struct stat st {};
+    if (::lstat(candidate.c_str(), &st) != 0 || S_ISLNK(st.st_mode) ||
+        !S_ISREG(st.st_mode)) {
+      continue;
+    }
+    if (const auto it = existing.find(target); it != existing.end()) {
+      const fs::path existing_abs =
+          internal::ResolveTrajectoryEntryPath(abs_toml, it->second);
+      std::error_code exist_ec;
+      if (internal::SameNormalizedPath(existing_abs, candidate) ||
+          fs::is_regular_file(existing_abs, exist_ec)) {
+        continue;
+      }
+    }
+    patch.set_entries[target] =
+        internal::RelativePathFromToml(abs_toml, candidate);
+  }
+  if (!patch.set_entries.empty()) {
+    patch.create_section_if_missing = true;
+  }
+  return patch;
 }
 
 bool ParseOptionalStartPose(const json& req, bool& has_start, double& sx,
@@ -217,8 +278,10 @@ Response AutoApi::PostRoutineValidate(std::string_view body) {
   }
 
   const std::string name = req["name"].get<std::string>();
-  if (!IsValidRoutineIdentifier(name)) {
-    const std::string msg = "invalid routine name \"" + name + "\"";
+  if (!internal::IsValidRoutineName(name)) {
+    const std::string msg =
+        "invalid routine name \"" + name +
+        "\" (must match bare TOML key [A-Za-z0-9_][A-Za-z0-9_-]*)";
     return internal::JsonResponse(
         kHttpStatusBadRequest,
         {{"ok", false},
@@ -292,13 +355,19 @@ Response AutoApi::PostRoutineValidate(std::string_view body) {
 
   json jerrors = json::array();
   json jwarnings = json::array();
+  std::vector<std::string> canonical_steps;
+  canonical_steps.reserve(steps.size());
+  std::set<std::string> mpcc_targets;
   for (std::size_t i = 0; i < steps.size(); ++i) {
     const auto parsed = ParseRoutineStep(steps[i]);
-    if (!parsed.ok()) {
+    if (!parsed.ok() || !parsed.step.has_value()) {
       jerrors.push_back({{"step_index", i}, {"message", parsed.error}});
+      canonical_steps.push_back(steps[i]);
       continue;
     }
     const RoutineStep& st = *parsed.step;
+    canonical_steps.push_back(FormatRoutineStep(st));
+    CollectMpccTargets(st, mpcc_targets);
     if (st.kind == RoutineStepKind::kParallel ||
         st.kind == RoutineStepKind::kDeadline ||
         st.kind == RoutineStepKind::kRace) {
@@ -322,15 +391,30 @@ Response AutoApi::PostRoutineValidate(std::string_view body) {
     }
   }
 
-  const std::string snippet =
-      internal::FormatRoutineTomlSnippet(name, steps, has_start, sx, sy, syaw);
+  const std::string snippet = internal::FormatRoutineTomlSnippet(
+      name, canonical_steps, has_start, sx, sy, syaw);
   const std::string toml_path = state_->autonomous_toml_path.empty()
                                     ? "subsystems/autonomous.toml"
                                     : state_->autonomous_toml_path;
-  const internal::RoutineTomlPatchResult patched =
+  internal::RoutineTomlPatchResult patched =
       internal::PatchAutonomousToml(state_->autonomous_toml_text, name, snippet,
                                     internal::RoutineTomlOp::kUpsert, "",
                                     /*ensure_routines_key=*/false);
+  if (patched.ok && !state_->demo && !state_->autonomous_toml_path.empty() &&
+      !mpcc_targets.empty()) {
+    fs::path abs_toml;
+    std::string toml_err;
+    if (ResolveSafeAutonomousToml(abs_toml, toml_err)) {
+      const internal::TrajectoriesPatch traj_patch =
+          BuildRoutineMpccTrajectoriesPatch(*state_, abs_toml,
+                                            patched.patched_toml, mpcc_targets);
+      if (!traj_patch.set_entries.empty()) {
+        const internal::RoutineTomlPatchResult with_traj =
+            internal::PatchTrajectoriesToml(patched.patched_toml, traj_patch);
+        if (with_traj.ok) patched = with_traj;
+      }
+    }
+  }
   const std::string diff =
       patched.ok
           ? internal::BuildUnifiedDiff(toml_path, state_->autonomous_toml_text,
@@ -367,12 +451,14 @@ Response AutoApi::PostRoutineSave(std::string_view body) {
   }
 
   const std::string name = req["name"].get<std::string>();
-  if (!IsValidRoutineIdentifier(name)) {
+  if (!internal::IsValidRoutineName(name)) {
     return internal::JsonResponse(
         kHttpStatusBadRequest,
         {{"ok", false},
          {"code", "invalid_routine"},
-         {"error", "invalid routine name \"" + name + "\""}});
+         {"error",
+          "invalid routine name \"" + name +
+              "\" (must match bare TOML key [A-Za-z0-9_][A-Za-z0-9_-]*)"}});
   }
 
   internal::RoutineTomlOp op = internal::RoutineTomlOp::kUpsert;
@@ -408,7 +494,7 @@ Response AutoApi::PostRoutineSave(std::string_view body) {
                                   {"error", "'rename_from' must be a string"}});
     }
     rename_from = rit->get<std::string>();
-    if (!rename_from.empty() && !IsValidRoutineIdentifier(rename_from)) {
+    if (!rename_from.empty() && !internal::IsValidRoutineName(rename_from)) {
       return internal::JsonResponse(
           kHttpStatusBadRequest,
           {{"ok", false},
@@ -419,6 +505,7 @@ Response AutoApi::PostRoutineSave(std::string_view body) {
   }
 
   std::string snippet;
+  std::set<std::string> mpcc_targets;
   if (op == internal::RoutineTomlOp::kUpsert) {
     if (!req.contains("steps") || !req["steps"].is_array()) {
       return internal::JsonResponse(
@@ -427,7 +514,8 @@ Response AutoApi::PostRoutineSave(std::string_view body) {
            {"code", "invalid_step"},
            {"error", "expected 'steps' array for routine upsert"}});
     }
-    std::vector<std::string> steps;
+    std::vector<std::string> canonical_steps;
+    canonical_steps.reserve(req["steps"].size());
     json step_errors = json::array();
     for (std::size_t i = 0; i < req["steps"].size(); ++i) {
       if (!req["steps"][i].is_string()) {
@@ -440,11 +528,14 @@ Response AutoApi::PostRoutineSave(std::string_view body) {
       const auto parsed = ParseRoutineStep(s);
       if (!parsed.ok() || !parsed.step.has_value()) {
         step_errors.push_back({{"step_index", i}, {"message", parsed.error}});
-      } else if (parsed.step->kind == RoutineStepKind::kParallel ||
-                 parsed.step->kind == RoutineStepKind::kDeadline ||
-                 parsed.step->kind == RoutineStepKind::kRace) {
+        continue;
+      }
+      const RoutineStep& st = *parsed.step;
+      if (st.kind == RoutineStepKind::kParallel ||
+          st.kind == RoutineStepKind::kDeadline ||
+          st.kind == RoutineStepKind::kRace) {
         std::size_t motion_branches = 0;
-        for (const RoutineStep& br : parsed.step->branches) {
+        for (const RoutineStep& br : st.branches) {
           if (IsMotionStepKind(br.kind)) ++motion_branches;
         }
         if (motion_branches > 1) {
@@ -453,9 +544,11 @@ Response AutoApi::PostRoutineSave(std::string_view body) {
                {"message",
                 "compound step cannot run multiple motion branches "
                 "simultaneously"}});
+          continue;
         }
       }
-      steps.push_back(s);
+      CollectMpccTargets(st, mpcc_targets);
+      canonical_steps.push_back(FormatRoutineStep(st));
     }
     if (!step_errors.empty()) {
       return internal::JsonResponse(kHttpStatusBadRequest,
@@ -476,8 +569,8 @@ Response AutoApi::PostRoutineSave(std::string_view body) {
                                      {"code", "invalid_start_pose"},
                                      {"error", start_err}});
     }
-    snippet = internal::FormatRoutineTomlSnippet(name, steps, has_start, sx, sy,
-                                                 syaw);
+    snippet = internal::FormatRoutineTomlSnippet(name, canonical_steps,
+                                                 has_start, sx, sy, syaw);
   }
 
   fs::path abs_toml;
@@ -488,14 +581,32 @@ Response AutoApi::PostRoutineSave(std::string_view body) {
         {{"ok", false}, {"code", "invalid_path"}, {"error", path_err}});
   }
 
-  const internal::RoutineTomlPatchResult patched =
-      internal::PatchAutonomousToml(state_->autonomous_toml_text, name, snippet,
-                                    op, rename_from,
-                                    /*ensure_routines_key=*/true);
+  internal::RoutineTomlPatchResult patched = internal::PatchAutonomousToml(
+      state_->autonomous_toml_text, name, snippet, op, rename_from,
+      /*ensure_routines_key=*/true);
   if (!patched.ok) {
     return internal::JsonResponse(
         patched.http_status,
         {{"ok", false}, {"code", patched.code}, {"error", patched.error}});
+  }
+
+  internal::TrajectoriesPatch traj_patch;
+  bool sync_traj = false;
+  if (op == internal::RoutineTomlOp::kUpsert && !mpcc_targets.empty()) {
+    traj_patch = BuildRoutineMpccTrajectoriesPatch(
+        *state_, abs_toml, patched.patched_toml, mpcc_targets);
+    if (!traj_patch.set_entries.empty()) {
+      const internal::RoutineTomlPatchResult with_traj =
+          internal::PatchTrajectoriesToml(patched.patched_toml, traj_patch,
+                                          &sync_traj);
+      if (!with_traj.ok) {
+        return internal::JsonResponse(with_traj.http_status,
+                                      {{"ok", false},
+                                       {"code", with_traj.code},
+                                       {"error", with_traj.error}});
+      }
+      patched = with_traj;
+    }
   }
 
   const internal::AtomicWriteResult wr = internal::WriteFileAtomically(
@@ -509,6 +620,9 @@ Response AutoApi::PostRoutineSave(std::string_view body) {
 
   state_->autonomous_toml_text = patched.patched_toml;
   state_->autonomous_toml_sha256 = Sha256Hex(state_->autonomous_toml_text);
+  if (sync_traj) {
+    internal::ApplyTrajectoriesPatchToState(*state_, abs_toml, traj_patch);
+  }
   std::string reload_err;
   (void)internal::ParseRoutinesFromAutonomousTomlText(
       state_->autonomous_toml_text, state_->routines, reload_err);

@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "frc/trajectory/routine_grammar.h"
 #include "frc/trajectory/spatial_path.h"
 #include "nlohmann/json.hpp"
 #include "studio/auto/auto_discovery.h"
@@ -111,6 +112,70 @@ std::optional<Response> EnsureSafeTrajectoriesParent(
                                    {"error", "target escapes trajectories/"}});
   }
   return std::nullopt;
+}
+
+struct PendingTomlSync {
+  bool needed = false;
+  fs::path abs_toml;
+  internal::TrajectoriesPatch patch;
+  std::string patched_toml;
+};
+
+std::vector<std::string> FindTrajectoryKeysPointingTo(
+    const WorkspaceState& state, const fs::path& abs_target) {
+  std::vector<std::string> matched;
+  if (state.autonomous_toml_path.empty()) return matched;
+  const auto entries =
+      internal::ParseTrajectoriesTable(state.autonomous_toml_text);
+  if (entries.empty()) return matched;
+  std::error_code ec;
+  const fs::path config_canon = fs::weakly_canonical(state.config_dir, ec);
+  const fs::path toml_base =
+      ((ec ? state.config_dir : config_canon) / state.autonomous_toml_path)
+          .lexically_normal();
+  for (const auto& [key, raw_path] : entries) {
+    const fs::path resolved =
+        internal::ResolveTrajectoryEntryPath(toml_base, raw_path);
+    if (internal::SameNormalizedPath(resolved, abs_target)) {
+      matched.push_back(key);
+    }
+  }
+  return matched;
+}
+
+std::optional<Response> BuildPendingTomlPatch(const WorkspaceState& state,
+                                              PendingTomlSync& sync) {
+  const internal::RoutineTomlPatchResult res = internal::PatchTrajectoriesToml(
+      state.autonomous_toml_text, sync.patch, &sync.needed);
+  if (!res.ok) {
+    return internal::JsonResponse(
+        res.http_status,
+        {{"ok", false}, {"code", res.code}, {"error", res.error}});
+  }
+  sync.patched_toml = res.patched_toml;
+  return std::nullopt;
+}
+
+std::optional<Response> WritePendingToml(WorkspaceState& state,
+                                         const PendingTomlSync& sync) {
+  if (!sync.needed) return std::nullopt;
+  const internal::AtomicWriteResult wr = internal::WriteFileAtomically(
+      sync.abs_toml, state.autonomous_toml_path, sync.patched_toml,
+      state.save_seq, /*refuse_overwrite=*/false);
+  if (!wr.ok) {
+    return internal::JsonResponse(
+        wr.http_status,
+        {{"ok", false}, {"code", wr.code}, {"error", wr.error}});
+  }
+  return std::nullopt;
+}
+
+void CommitPendingTomlState(WorkspaceState& state,
+                            const PendingTomlSync& sync) {
+  if (!sync.needed) return;
+  state.autonomous_toml_text = sync.patched_toml;
+  state.autonomous_toml_sha256 = Sha256Hex(state.autonomous_toml_text);
+  internal::ApplyTrajectoriesPatchToState(state, sync.abs_toml, sync.patch);
 }
 
 json RoutinesToJson(const std::vector<internal::LoadedRoutine>& routines) {
@@ -207,6 +272,24 @@ bool AutoApi::ResolveSafeSaveTarget(std::string_view rel_path,
   }
   if (under_traj.empty() || under_traj.generic_string().starts_with("..")) {
     out_error = "file_path escapes trajectories/";
+    return false;
+  }
+  const std::string filename = under_traj.generic_string();
+  if (filename.find('/') != std::string::npos) {
+    out_error = "subdirectories under trajectories/ are not supported";
+    return false;
+  }
+  constexpr std::string_view kPathSuffix = ".path.json";
+  if (!filename.ends_with(kPathSuffix)) {
+    out_error = "file_path must end with .path.json";
+    return false;
+  }
+  const std::string_view stem = std::string_view(filename).substr(
+      0, filename.size() - kPathSuffix.size());
+  if (!frc::trajectory::IsValidRoutineIdentifier(stem)) {
+    out_error =
+        "file_path stem must match [A-Za-z0-9_][A-Za-z0-9_.-]* (no empty or "
+        "leading-dot stems)";
     return false;
   }
 
@@ -436,6 +519,41 @@ Response AutoApi::PostPathSave(std::string_view body) {
     return *err_res;
   }
 
+  // If autonomous.toml has `[trajectories]` and the saved stem is a valid
+  // NAMING.md segment, prepare the comment-preserving registration patch before
+  // touching disk so unsafe autonomous.toml states fail closed cleanly.
+  PendingTomlSync toml_sync;
+  const std::string stem = PathStemWithoutSuffix(abs_target);
+  if (!state_->autonomous_toml_path.empty() &&
+      frc::trajectory::IsValidRoutineSegment(stem) &&
+      internal::HasTrajectoriesSection(state_->autonomous_toml_text)) {
+    std::string toml_err;
+    if (!ResolveSafeAutonomousToml(toml_sync.abs_toml, toml_err)) {
+      return internal::JsonResponse(
+          kHttpStatusBadRequest,
+          {{"ok", false}, {"code", "invalid_path"}, {"error", toml_err}});
+    }
+    const auto entries =
+        internal::ParseTrajectoriesTable(state_->autonomous_toml_text);
+    bool needs_register = true;
+    if (const auto it = entries.find(stem); it != entries.end()) {
+      const fs::path existing_abs =
+          internal::ResolveTrajectoryEntryPath(toml_sync.abs_toml, it->second);
+      std::error_code ec;
+      if (internal::SameNormalizedPath(existing_abs, abs_target) ||
+          fs::is_regular_file(existing_abs, ec)) {
+        needs_register = false;
+      }
+    }
+    if (needs_register) {
+      toml_sync.patch.set_entries[stem] =
+          internal::RelativePathFromToml(toml_sync.abs_toml, abs_target);
+      if (auto err_res = BuildPendingTomlPatch(*state_, toml_sync)) {
+        return *err_res;
+      }
+    }
+  }
+
   const internal::AtomicWriteResult wr = internal::WriteFileAtomically(
       abs_target, norm_rel, canonical_json, state_->save_seq,
       /*refuse_overwrite=*/false);
@@ -444,6 +562,9 @@ Response AutoApi::PostPathSave(std::string_view body) {
         wr.http_status,
         {{"ok", false}, {"code", wr.code}, {"error", wr.error}});
   }
+
+  if (auto err_res = WritePendingToml(*state_, toml_sync)) return *err_res;
+  CommitPendingTomlState(*state_, toml_sync);
 
   const std::string sha = Sha256Hex(canonical_json);
   const std::string name =
@@ -508,8 +629,36 @@ Response AutoApi::PostPathDelete(std::string_view body) {
           CheckExistingRegularPath(abs_target, norm_rel, "path file")) {
     return *err_res;
   }
+
+  // Remove any `[trajectories]` entry resolving to the deleted path BEFORE
+  // unlinking so ResolveRobotConfig can never observe a dangling path.
+  PendingTomlSync toml_sync;
+  const std::vector<std::string> matched_keys =
+      FindTrajectoryKeysPointingTo(*state_, abs_target);
+  if (!matched_keys.empty()) {
+    std::string toml_err;
+    if (!ResolveSafeAutonomousToml(toml_sync.abs_toml, toml_err)) {
+      return internal::JsonResponse(
+          kHttpStatusBadRequest,
+          {{"ok", false}, {"code", "invalid_path"}, {"error", toml_err}});
+    }
+    toml_sync.patch.remove_keys.insert(matched_keys.begin(),
+                                       matched_keys.end());
+    if (auto err_res = BuildPendingTomlPatch(*state_, toml_sync)) {
+      return *err_res;
+    }
+  }
+
+  if (auto err_res = WritePendingToml(*state_, toml_sync)) return *err_res;
+
   if (::unlink(abs_target.c_str()) != 0) {
     const int err = errno;
+    if (toml_sync.needed) {
+      (void)internal::WriteFileAtomically(
+          toml_sync.abs_toml, state_->autonomous_toml_path,
+          state_->autonomous_toml_text, state_->save_seq,
+          /*refuse_overwrite=*/false);
+    }
     if (err == ENOENT) {
       return internal::JsonResponse(
           kHttpStatusNotFound, {{"ok", false},
@@ -523,6 +672,8 @@ Response AutoApi::PostPathDelete(std::string_view body) {
          {"code", perm ? "permission_denied" : "invalid_path"},
          {"error", "cannot delete " + norm_rel + ": " + std::strerror(err)}});
   }
+
+  CommitPendingTomlState(*state_, toml_sync);
 
   state_->paths.erase(std::remove_if(state_->paths.begin(), state_->paths.end(),
                                      [&](const LoadedPath& lp) {
@@ -645,6 +796,31 @@ Response AutoApi::PostPathRename(std::string_view body) {
     return *err_res;
   }
 
+  // Prepare any `[trajectories]` update pointing from `from_abs` -> `to_abs`.
+  // Order on disk: write `to_abs` -> atomically update `autonomous.toml` ->
+  // unlink `from_abs`, so ResolveRobotConfig never sees a missing file.
+  PendingTomlSync toml_sync;
+  if (path_differs) {
+    const std::vector<std::string> matched_keys =
+        FindTrajectoryKeysPointingTo(*state_, from_abs);
+    if (!matched_keys.empty()) {
+      std::string toml_err;
+      if (!ResolveSafeAutonomousToml(toml_sync.abs_toml, toml_err)) {
+        return internal::JsonResponse(
+            kHttpStatusBadRequest,
+            {{"ok", false}, {"code", "invalid_path"}, {"error", toml_err}});
+      }
+      const std::string new_rel_from_toml =
+          internal::RelativePathFromToml(toml_sync.abs_toml, to_abs);
+      for (const std::string& key : matched_keys) {
+        toml_sync.patch.set_entries[key] = new_rel_from_toml;
+      }
+      if (auto err_res = BuildPendingTomlPatch(*state_, toml_sync)) {
+        return *err_res;
+      }
+    }
+  }
+
   const internal::AtomicWriteResult wr = internal::WriteFileAtomically(
       to_abs, to_rel, canonical_json, state_->save_seq,
       /*refuse_overwrite=*/path_differs);
@@ -654,8 +830,19 @@ Response AutoApi::PostPathRename(std::string_view body) {
         {{"ok", false}, {"code", wr.code}, {"error", wr.error}});
   }
 
+  if (auto err_res = WritePendingToml(*state_, toml_sync)) {
+    if (path_differs) (void)::unlink(to_abs.c_str());
+    return *err_res;
+  }
+
   if (path_differs && ::unlink(from_abs.c_str()) != 0 && errno != ENOENT) {
     const int uerr = errno;
+    if (toml_sync.needed) {
+      (void)internal::WriteFileAtomically(
+          toml_sync.abs_toml, state_->autonomous_toml_path,
+          state_->autonomous_toml_text, state_->save_seq,
+          /*refuse_overwrite=*/false);
+    }
     const bool perm = (uerr == EACCES || uerr == EROFS || uerr == EPERM);
     return internal::JsonResponse(
         perm ? kHttpStatusForbidden : kHttpStatusInternalError,
@@ -664,6 +851,8 @@ Response AutoApi::PostPathRename(std::string_view body) {
          {"error",
           "cannot remove old path " + from_rel + ": " + std::strerror(uerr)}});
   }
+
+  CommitPendingTomlState(*state_, toml_sync);
 
   const std::string sha = Sha256Hex(canonical_json);
   bool updated = false;

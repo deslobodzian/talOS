@@ -4,12 +4,15 @@
 #include <cmath>
 #include <cstddef>
 #include <exception>
+#include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+#include "frc/trajectory/routine_grammar.h"
 #include "studio/auto/auto_http_util.h"
 
 namespace studio::auto_builder::internal {
@@ -18,9 +21,108 @@ namespace {
 constexpr int kCoordPrecisionDigits = 3;
 constexpr int kAnglePrecisionDigits = 4;
 constexpr int kHttpStatusOk = 200;
+constexpr int kHttpStatusBadRequest = 400;
 constexpr int kHttpStatusNotFound = 404;
 constexpr int kHttpStatusConflict = 409;
 constexpr int kHttpStatusInternalError = 500;
+
+bool IsBareRoutineKeyStart(char c) noexcept {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+         (c >= '0' && c <= '9') || c == '_';
+}
+
+// Extracts any trailing unquoted `# ...` comment (including preceding spaces
+// or tabs) from `line`, or returns empty string if none.
+std::string ExtractInlineCommentSuffix(std::string_view line) {
+  bool in_double = false;
+  bool in_single = false;
+  bool escaped = false;
+  for (std::size_t i = 0; i < line.size(); ++i) {
+    const char c = line[i];
+    if (in_double) {
+      if (escaped) {
+        escaped = false;
+      } else if (c == '\\') {
+        escaped = true;
+      } else if (c == '"') {
+        in_double = false;
+      }
+      continue;
+    }
+    if (in_single) {
+      if (c == '\'') in_single = false;
+      continue;
+    }
+    if (c == '"') {
+      in_double = true;
+    } else if (c == '\'') {
+      in_single = true;
+    } else if (c == '#') {
+      std::size_t ws_start = i;
+      while (ws_start > 0 &&
+             (line[ws_start - 1] == ' ' || line[ws_start - 1] == '\t')) {
+        --ws_start;
+      }
+      return std::string(line.substr(ws_start));
+    }
+  }
+  return {};
+}
+
+// Extracts the key name from a single-line TOML `key = value` assignment, or
+// std::nullopt if `line` is blank, a comment, or not a simple assignment.
+std::optional<std::string> ExtractTomlKeyFromAssignmentLine(
+    std::string_view line) {
+  bool in_double = false;
+  bool in_single = false;
+  bool escaped = false;
+  std::size_t eq_pos = std::string_view::npos;
+  for (std::size_t i = 0; i < line.size(); ++i) {
+    const char c = line[i];
+    if (in_double) {
+      if (escaped) {
+        escaped = false;
+      } else if (c == '\\') {
+        escaped = true;
+      } else if (c == '"') {
+        in_double = false;
+      }
+      continue;
+    }
+    if (in_single) {
+      if (c == '\'') in_single = false;
+      continue;
+    }
+    if (c == '"') {
+      in_double = true;
+    } else if (c == '\'') {
+      in_single = true;
+    } else if (c == '#') {
+      break;
+    } else if (c == '=') {
+      eq_pos = i;
+      break;
+    }
+  }
+  if (eq_pos == std::string_view::npos) return std::nullopt;
+  std::string key = TrimCopy(line.substr(0, eq_pos));
+  if (key.empty()) return std::nullopt;
+  if (key.size() >= 2 && key.front() == '\'' && key.back() == '\'') {
+    return key.substr(1, key.size() - 2);
+  }
+  if (key.size() >= 2 && key.front() == '"' && key.back() == '"') {
+    std::string unescaped;
+    unescaped.reserve(key.size() - 2);
+    for (std::size_t i = 1; i + 1 < key.size(); ++i) {
+      if (key[i] == '\\' && i + 2 < key.size()) {
+        ++i;
+      }
+      unescaped.push_back(key[i]);
+    }
+    return unescaped;
+  }
+  return key;
+}
 
 // Strips an unquoted `# ...` inline comment from a TOML line and trims spaces.
 std::string StripTomlLineComment(std::string_view line) {
@@ -229,6 +331,134 @@ std::string JoinLinesWithTrailingNewline(
 
 }  // namespace
 
+bool IsValidRoutineName(std::string_view name) noexcept {
+  if (name.empty() || !IsBareRoutineKeyStart(name.front())) {
+    return false;
+  }
+  for (const char c : name) {
+    if (!IsBareRoutineKeyStart(c) && c != '-') {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool HasTrajectoriesSection(std::string_view toml_text) {
+  try {
+    const toml::table doc = toml::parse(toml_text);
+    return doc["trajectories"].as_table() != nullptr;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
+std::map<std::string, std::string> ParseTrajectoriesTable(
+    std::string_view toml_text) {
+  std::map<std::string, std::string> entries;
+  try {
+    const toml::table doc = toml::parse(toml_text);
+    const auto* traj_tbl = doc["trajectories"].as_table();
+    if (traj_tbl == nullptr) return entries;
+    for (const auto& [k, v] : *traj_tbl) {
+      if (auto s = v.value<std::string>()) {
+        entries.emplace(std::string(k.str()), *s);
+      }
+    }
+  } catch (const std::exception&) {
+    entries.clear();
+  }
+  return entries;
+}
+
+RoutineTomlPatchResult PatchTrajectoriesToml(std::string_view original_toml,
+                                             const TrajectoriesPatch& patch,
+                                             bool* changed_out) {
+  if (changed_out != nullptr) *changed_out = false;
+  for (const auto& [key, _] : patch.set_entries) {
+    if (!frc::trajectory::IsValidRoutineSegment(key)) {
+      return {false,
+              kHttpStatusBadRequest,
+              "invalid_trajectory",
+              "invalid trajectory segment name \"" + key + "\"",
+              {}};
+    }
+  }
+  if (patch.remove_keys.empty() && patch.set_entries.empty()) {
+    return {true, kHttpStatusOk, {}, {}, std::string(original_toml)};
+  }
+
+  std::vector<std::string> lines = SplitLines(original_toml);
+  const SectionRange traj_range = FindSectionRange(lines, "[trajectories]");
+  if (traj_range.found) {
+    std::vector<std::string> next_body;
+    std::set<std::string> updated_keys;
+    for (std::size_t i = traj_range.start_idx + 1; i < traj_range.block_end;
+         ++i) {
+      if (const auto key_opt = ExtractTomlKeyFromAssignmentLine(lines[i])) {
+        if (const auto it = patch.set_entries.find(*key_opt);
+            it != patch.set_entries.end()) {
+          const std::string suffix = ExtractInlineCommentSuffix(lines[i]);
+          next_body.push_back(it->first + " = \"" +
+                              EscapeTomlString(it->second) + "\"" + suffix);
+          updated_keys.insert(it->first);
+          continue;
+        }
+        if (patch.remove_keys.contains(*key_opt)) {
+          continue;
+        }
+      }
+      next_body.push_back(lines[i]);
+    }
+    for (const auto& [k, v] : patch.set_entries) {
+      if (!updated_keys.contains(k)) {
+        next_body.push_back(k + " = \"" + EscapeTomlString(v) + "\"");
+      }
+    }
+    lines.erase(
+        lines.begin() + static_cast<std::ptrdiff_t>(traj_range.start_idx + 1),
+        lines.begin() + static_cast<std::ptrdiff_t>(traj_range.block_end));
+    lines.insert(
+        lines.begin() + static_cast<std::ptrdiff_t>(traj_range.start_idx + 1),
+        next_body.begin(), next_body.end());
+  } else if (patch.create_section_if_missing && !patch.set_entries.empty()) {
+    std::vector<std::string> block;
+    block.emplace_back();
+    block.emplace_back("[trajectories]");
+    for (const auto& [k, v] : patch.set_entries) {
+      block.push_back(k + " = \"" + EscapeTomlString(v) + "\"");
+    }
+    const SectionRange sub_range = FindSectionRange(lines, "[subsystem]");
+    if (sub_range.found) {
+      if (sub_range.block_end < lines.size() &&
+          !TrimCopy(lines[sub_range.block_end]).empty()) {
+        block.emplace_back();
+      }
+      lines.insert(
+          lines.begin() + static_cast<std::ptrdiff_t>(sub_range.block_end),
+          block.begin(), block.end());
+    } else {
+      while (!lines.empty() && lines.back().empty()) lines.pop_back();
+      if (lines.empty()) block.erase(block.begin());
+      lines.insert(lines.end(), block.begin(), block.end());
+    }
+  } else {
+    return {true, kHttpStatusOk, {}, {}, std::string(original_toml)};
+  }
+
+  const std::string patched = JoinLinesWithTrailingNewline(lines);
+  try {
+    (void)toml::parse(patched);
+  } catch (const std::exception& e) {
+    return {false,
+            kHttpStatusInternalError,
+            "toml_parse_error",
+            std::string("patched autonomous.toml is invalid: ") + e.what(),
+            {}};
+  }
+  if (changed_out != nullptr) *changed_out = (patched != original_toml);
+  return {true, kHttpStatusOk, {}, {}, patched};
+}
+
 void ParseAutonomousPoses(const toml::table& auto_tbl,
                           std::vector<LoadedPose>& out_poses) {
   const auto* pose_tbl = auto_tbl["pose"].as_table();
@@ -360,6 +590,21 @@ RoutineTomlPatchResult PatchAutonomousToml(std::string_view original_toml,
                                            RoutineTomlOp op,
                                            std::string_view rename_from,
                                            bool ensure_routines_key) {
+  if (!IsValidRoutineName(routine_name)) {
+    return {false,
+            kHttpStatusBadRequest,
+            "invalid_routine",
+            "invalid routine name \"" + routine_name + "\"",
+            {}};
+  }
+  if (!rename_from.empty() && !IsValidRoutineName(rename_from)) {
+    return {
+        false,
+        kHttpStatusBadRequest,
+        "invalid_routine",
+        "invalid rename_from identifier \"" + std::string(rename_from) + "\"",
+        {}};
+  }
   std::vector<std::string> lines = SplitLines(original_toml);
   const bool is_rename = (op == RoutineTomlOp::kUpsert &&
                           !rename_from.empty() && rename_from != routine_name);

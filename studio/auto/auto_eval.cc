@@ -13,7 +13,6 @@
 #include <vector>
 
 #include "frc/trajectory/choreo.h"
-#include "frc/trajectory/routine_grammar.h"
 #include "frc/trajectory/spatial_path.h"
 #include "frc/trajectory/spatial_path_eval.h"
 #include "frc/trajectory/swerve_dynamics.h"
@@ -28,7 +27,6 @@ namespace {
 
 using frc::trajectory::AllianceFlip;
 using frc::trajectory::EvaluateSpatialPath;
-using frc::trajectory::IsValidRoutineIdentifier;
 using frc::trajectory::ParseChoreo;
 using frc::trajectory::ParseSpatialPathSpec;
 using frc::trajectory::SerializeSpatialPathSpec;
@@ -348,14 +346,10 @@ json SpecToUiJson(const SpatialPathSpec& spec) {
 
   json events = json::array();
   for (const auto& ev : spec.events) {
-    std::string action = ev.action;
-    if (action.empty() && IsValidRoutineIdentifier(ev.name)) {
-      action = ev.name;
-    }
     events.push_back({
         {"name", ev.name},
         {"s_m", ev.s_m},
-        {"action", std::move(action)},
+        {"action", ev.action},
     });
   }
 

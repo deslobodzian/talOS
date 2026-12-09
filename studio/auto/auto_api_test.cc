@@ -623,6 +623,106 @@ TEST(AutoApiSaveSafetyTest, RefusesDemoTraversalSymlinkAndPermissionDenied) {
   fs::remove_all(root);
 }
 
+// REQ-SAFE-35
+TEST(AutoApiSaveSafetyTest, RejectsEmptyStemDotfilesAndSubdirectories) {
+  const fs::path root = CreateTempWorkspace("stem_subdir_safety");
+  Options opts;
+  opts.robot_dir = root;
+  AutoApi api(opts);
+  const json proj = json::parse(api.GetProject().body);
+  const json spec = proj["paths"][0]["spec"];
+
+  for (const char* bad_path : {
+           "trajectories/.path.json",
+           ".path.json",
+           "trajectories/.hidden.path.json",
+           ".hidden.path.json",
+           "trajectories/..path.json",
+           "trajectories/-leading_dash.path.json",
+           "trajectories/has space.path.json",
+           "trajectories/sub/nested.path.json",
+           "trajectories/a/b/deep.path.json",
+       }) {
+    const Response save_r =
+        api.PostPathSave(json{{"file_path", bad_path}, {"spec", spec}}.dump());
+    EXPECT_EQ(save_r.status, 400) << bad_path;
+    EXPECT_EQ(json::parse(save_r.body)["code"], "invalid_path") << bad_path;
+
+    const Response del_r =
+        api.PostPathDelete(json{{"file_path", bad_path}}.dump());
+    EXPECT_EQ(del_r.status, 400) << bad_path;
+    EXPECT_EQ(json::parse(del_r.body)["code"], "invalid_path") << bad_path;
+
+    const Response ren_r = api.PostPathRename(json{
+        {"from_file_path", "trajectories/sample_path.path.json"},
+        {"to_file_path", bad_path}}.dump());
+    EXPECT_EQ(ren_r.status, 400) << bad_path;
+    EXPECT_EQ(json::parse(ren_r.body)["code"], "invalid_path") << bad_path;
+  }
+
+  EXPECT_FALSE(fs::exists(api.trajectories_dir() / ".path.json"));
+  EXPECT_FALSE(fs::exists(api.trajectories_dir() / ".hidden.path.json"));
+  EXPECT_FALSE(fs::exists(api.trajectories_dir() / "sub"));
+  EXPECT_TRUE(fs::exists(api.trajectories_dir() / "sample_path.path.json"));
+
+  fs::remove_all(root);
+}
+
+// REQ-DEV-13
+TEST(AutoApiWorkspaceTest,
+     InformationalEventMarkerKeepsEmptyActionOnRoundTrip) {
+  const fs::path root = CreateTempWorkspace("empty_event_action");
+  const fs::path path_file = root / "main_processor" / "configuration" /
+                             "trajectories" / "sample_path.path.json";
+  WriteTextFile(
+      path_file,
+      "{\n"
+      "  \"version\": 1,\n"
+      "  \"name\": \"sample_path\",\n"
+      "  \"sample_spacing_m\": 0.1,\n"
+      "  \"default_corridor_m\": 0.35,\n"
+      "  \"default_max_speed_mps\": 3.8,\n"
+      "  \"default_max_accel_mps2\": 4.0,\n"
+      "  \"waypoints\": [\n"
+      "    {\"x_m\": 1.8, \"y_m\": 4.1, \"yaw_rad\": 0, \"stop\": true},\n"
+      "    {\"x_m\": 5.2, \"y_m\": 5.4, \"yaw_rad\": 0.4},\n"
+      "    {\"x_m\": 7.6, \"y_m\": 3.2, \"yaw_rad\": 0, \"stop\": true}\n"
+      "  ],\n"
+      "  \"events\": [\n"
+      "    {\"name\": \"checkpoint_note\", \"s_m\": 1.0, \"action\": \"\"},\n"
+      "    {\"name\": \"deploy\", \"s_m\": 2.0, \"action\": \"intake_on\"}\n"
+      "  ]\n"
+      "}\n");
+
+  Options opts;
+  opts.robot_dir = root;
+  AutoApi api(opts);
+  const json proj = json::parse(api.GetProject().body);
+  ASSERT_EQ(proj["paths"].size(), 1u);
+  const json& events = proj["paths"][0]["spec"]["events"];
+  ASSERT_EQ(events.size(), 2u);
+  EXPECT_EQ(events[0]["name"], "checkpoint_note");
+  EXPECT_EQ(events[0]["action"], "");
+  EXPECT_EQ(events[1]["name"], "deploy");
+  EXPECT_EQ(events[1]["action"], "intake_on");
+
+  // Re-saving the UI spec must keep the informational marker action empty.
+  const Response save_res = api.PostPathSave(json{
+      {"file_path", "trajectories/sample_path.path.json"},
+      {"spec", proj["paths"][0]["spec"]}}.dump());
+  ASSERT_EQ(save_res.status, 200) << save_res.body;
+
+  AutoApi reloaded(opts);
+  const json proj2 = json::parse(reloaded.GetProject().body);
+  const json& events2 = proj2["paths"][0]["spec"]["events"];
+  ASSERT_EQ(events2.size(), 2u);
+  EXPECT_EQ(events2[0]["name"], "checkpoint_note");
+  EXPECT_EQ(events2[0]["action"], "");
+  EXPECT_EQ(events2[1]["action"], "intake_on");
+
+  fs::remove_all(root);
+}
+
 TEST(AutoApiManifestTest, ThreeStateComparisonRedirectRefusalAndOneMiBCap) {
   const fs::path root = CreateTempWorkspace("manifest");
   Options opts;

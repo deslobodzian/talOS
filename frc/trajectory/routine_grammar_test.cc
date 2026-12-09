@@ -331,5 +331,38 @@ TEST(RoutineGrammarTest, RejectsMalformedStepsAndInvalidFormatting) {
       std::invalid_argument);
 }
 
+// Guards: routine steps are strictly single-line; embedded/leading/trailing
+// newlines (`\n`, `\r`) and ASCII control characters (`< 0x20` except `\t`,
+// and `0x7f`) are rejected fail-closed with descriptive errors.
+// REQ-DEV-13
+TEST(RoutineGrammarTest, RejectsNewlinesAndControlCharacters) {
+  const std::vector<std::string> control_cases{
+      "wait\n1.0",
+      "wait\r1.0",
+      "wait\r\n1.0",
+      "wait 1.0\n",
+      "\nwait 1.0",
+      "mpcc path_a\nwait 0.5",
+      "parallel mpcc a &\ndo b",
+      "wait\v1.0",
+      "wait\f1.0",
+      std::string("wait\0", 5) + "1.0",
+      std::string("wait ") + '\x01' + "1.0",
+      std::string("wait 1.0") + '\x1f',
+      std::string("wait 1.0") + '\x7f',
+  };
+  for (const std::string& raw : control_cases) {
+    SCOPED_TRACE(raw);
+    const RoutineStepParseResult res = ParseRoutineStep(raw);
+    EXPECT_FALSE(res);
+    EXPECT_FALSE(res.error.empty());
+  }
+
+  // Horizontal tabs remain accepted as single-line whitespace.
+  const RoutineStepParseResult tabbed = ParseRoutineStep("\twait\t1.5\t");
+  ASSERT_TRUE(tabbed) << tabbed.error;
+  EXPECT_EQ(FormatRoutineStep(*tabbed.step), "wait 1.5");
+}
+
 }  // namespace
 }  // namespace frc::trajectory

@@ -104,7 +104,8 @@ struct DriveCommand {
 // Per-tick observations fed into RoutineRunner::Step().
 // `pose` is in the field frame; `vx_mps` / `vy_mps` default to robot frame
 // (matching DrivetrainState and DriveCommand), configurable via
-// `velocity_frame`.
+// `velocity_frame`. Alliance color is latched once for the entire routine run
+// by `RoutineRunner::Start(routine_index, now, alliance_red)`.
 struct RunnerInput {
   talos::Time now{};
   talos::geometry::SE2<double> pose{};
@@ -112,7 +113,6 @@ struct RunnerInput {
   double vy_mps = 0.0;
   double omega_radps = 0.0;
   bool pose_valid = false;
-  bool alliance_red = false;
   frc::trajectory::SpeedsFrame velocity_frame =
       frc::trajectory::SpeedsFrame::kRobot;
 };
@@ -240,10 +240,12 @@ class RoutineRunner {
   RoutineRunner(RoutineRunner&&) noexcept = default;
   RoutineRunner& operator=(RoutineRunner&&) noexcept = default;
 
-  // Starts executing `routines_[routine_index]` on the specified alliance.
-  // Cancels any previously running routine cleanly. Fails closed to kAborted
-  // if `routine_index` is out of range or `alliance_red` is requested for a
-  // routine with motion steps compiled without a FieldMirror. Zero allocations.
+  // Starts executing `routines_[routine_index]` and latches `alliance_red` for
+  // the duration of the routine run (subsequent Step() ticks and ActionContext
+  // callbacks use this latched alliance). Cancels any previously running
+  // routine cleanly. Fails closed to kAborted if `routine_index` is out of
+  // range or `alliance_red` is requested for a routine with motion steps
+  // compiled without a FieldMirror. Zero allocations.
   void Start(std::size_t routine_index, talos::Time now, bool alliance_red);
 
   // Advances active background actions and the current routine step by one
