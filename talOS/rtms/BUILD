@@ -35,13 +35,22 @@ cc_library(
 
 cc_library(
     name = "rtms",
-    srcs = ["rtms.cc"],
-    hdrs = ["rtms.h"],
+    srcs = [
+        "rtms.cc",
+        "rtms_internal.h",
+        "rtms_lifecycle.cc",
+    ],
+    hdrs = [
+        "rtms.h",
+        "rtms_layout.h",
+    ],
+    implementation_deps = [
+        ":process_liveness",
+        "//talOS/memory:lock_file",
+    ],
     visibility = _TRANSPORT_VISIBILITY,
     deps = [
-        ":process_liveness",
         ":wake",
-        "//talOS/memory:lock_file",
         "//talOS/memory:shared_memory",
         "//talOS/schema:identity",
     ],
@@ -170,6 +179,7 @@ cc_test(
     size = "small",
     srcs = ["ring_registration_test.cc"],
     deps = [
+        ":process_liveness",
         ":ring_test_payload",
         ":rtms",
         "//talOS/memory:lock_file",

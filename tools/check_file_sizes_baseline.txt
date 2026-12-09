@@ -8,7 +8,6 @@ studio/auto/auto_api.cc 2088
 studio/auto/web/src/App.tsx 1093
 studio/auto/web/src/components/FieldCanvas.tsx 1087
 studio/bridge/tests/telemetry_test.cc 2320
-studio/review/session.cc 1777
 studio/review/tests/review_test.cc 4891
 studio/src/data/recorded.ts 1249
 studio/tests/drive.test.ts 2427
@@ -50,8 +49,6 @@ talOS/node_api/node_api.h 770
 talOS/node_api/node_api_test.cc 2753
 talOS/python/talos_test.py 2049
 talOS/rtms/ring_registration_test.cc 2513
-talOS/rtms/rtms.cc 1362
-talOS/rtms/rtms.h 505
 talOS/simulation/mujoco/plant_test.cc 1854
 talOS/telemetry/node.h 679
 talOS/telemetry/node_test.cc 3125

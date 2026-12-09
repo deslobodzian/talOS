@@ -34,6 +34,7 @@
 
 #include "talOS/memory/lock_file.h"
 #include "talOS/memory/shared_memory_ptr.h"
+#include "talOS/rtms/process_liveness.h"
 #include "talOS/rtms/ring_test_payload.h"
 #include "talOS/rtms/rtms.h"
 #include "talOS/schema/identity.h"
@@ -89,7 +90,6 @@ class RegistrationPeer {
   static void SetOnReclaimWait(void (*callback)(std::uint64_t, int)) {
     RTMSQueue::on_reclaim_wait_ = callback;
   }
-
   static void SetOnUnlinkVerified(void (*callback)(std::uint64_t)) {
     RTMSQueue::on_unlink_verified_ = callback;
   }
