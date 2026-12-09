@@ -193,6 +193,7 @@ py_test(
         ":layers_lib",
         ":scaffold_lib",
         ":sync_manifest_lib",
+        ":test_time_lib",
         ":trace_lib",
         "//talOS/python:talos",
         "@rules_python//python/runfiles",
@@ -247,6 +248,7 @@ py_test(
         ":layers_lib",
         ":scaffold_lib",
         ":sync_manifest_lib",
+        ":test_time_lib",
         ":trace_lib",
         "//talOS/memory:shm_name",
         "@rules_python//python/runfiles",
@@ -483,18 +485,28 @@ py_test(
     ],
 )
 
+# Cohesive modules backing tools/lint_test_time.py (REQ-DEV-25).
+py_library(
+    name = "test_time_lib",
+    srcs = [
+        "test_time/__init__.py",
+        "test_time/build_graph.py",
+        "test_time/engine.py",
+        "test_time/lex.py",
+        "test_time/scanner.py",
+    ],
+    deps = [":trace_lib"],
+)
+
 # bazel run //tools:lint_test_time -- [--base REV] [--root DIR] [--allowlist PATH]
 # python3 tools/lint_test_time.py (CI: the lint job)
 # No wall clock in tests or node code, no test retries; exceptions with their
 # reasons in lint_test_time_allowlist.txt.
 py_binary(
     name = "lint_test_time",
-    srcs = [
-        "lint_test_time.py",
-        "trace.py",
-    ],
+    srcs = ["lint_test_time.py"],
     visibility = ["//visibility:public"],
-    deps = [":trace_lib"],
+    deps = [":test_time_lib"],
 )
 
 py_test(
@@ -503,11 +515,10 @@ py_test(
     srcs = [
         "lint_test_time.py",
         "lint_test_time_test.py",
-        "trace.py",
     ],
     legacy_create_init = False,
     main = "lint_test_time_test.py",
-    deps = [":trace_lib"],
+    deps = [":test_time_lib"],
 )
 
 # Cohesive modules backing tools/check_testing_rules.py (REQ-DEV-25).
@@ -716,6 +727,7 @@ py_test(
     ],
     legacy_create_init = False,
     main = "check_wire_byte_order_test.py",
+    deps = [":test_time_lib"],
 )
 
 # flatc (the binary Bazel resolves, which must be MODULE.bazel's bazel_dep
@@ -930,6 +942,11 @@ py_test(
         "layers/starlark.py",
         "lint_test_time.py",
         "source_lints.sh",
+        "test_time/__init__.py",
+        "test_time/build_graph.py",
+        "test_time/engine.py",
+        "test_time/lex.py",
+        "test_time/scanner.py",
         "testing_rules/__init__.py",
         "testing_rules/build_rules.py",
         "testing_rules/common.py",
