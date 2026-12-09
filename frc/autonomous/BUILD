@@ -27,6 +27,20 @@ cc_library(
 )
 
 cc_library(
+    name = "action",
+    srcs = ["action.cc"],
+    hdrs = ["action.h"],
+    implementation_deps = [
+        "@nlohmann_json//:json",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//talOS/devices",
+        "//talOS/node",
+    ],
+)
+
+cc_library(
     name = "field_mirror",
     hdrs = ["field_mirror.h"],
     visibility = ["//visibility:public"],
@@ -40,10 +54,31 @@ cc_library(
     name = "autonomous",
     visibility = ["//visibility:public"],
     deps = [
+        ":action",
         ":field_mirror",
         ":messages",
         ":progress",
         ":selection",
+    ],
+)
+
+cc_test(
+    name = "action_test",
+    size = "small",
+    srcs = ["action_test.cc"],
+    deps = [
+        ":action",
+        ":autonomous",
+        "//talOS/devices",
+        "//talOS/devices:testing",
+        "//talOS/driver_station",
+        "//talOS/msgs:control",
+        "//talOS/node",
+        "//talOS/node:allocation_probe",
+        "//talOS/node:testing",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+        "@nlohmann_json//:json",
     ],
 )
 
