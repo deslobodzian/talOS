@@ -1,0 +1,10 @@
+# Teleop driver settings for teleop chain integration tests.
+[subsystem]
+name = "driver"
+period_us = 20000
+max_linear_mps = 4.0
+max_angular_radps = 6.0
+deadband_frac = 0.05
+field_oriented = true
+rezero_button_id = 4
+heading_hold_radps = 4.0

@@ -1,0 +1,20 @@
+# Minimal swerve + driver integration test fixture.
+[robot]
+name = "teleop_chain_test"
+period_us = 5000
+command_timeout_us = 100000
+status_hz = 200.0
+commissioned = false
+
+[robot.targets]
+teleop = ["teleop"]
+autonomous = ["auto"]
+test = []
+
+[[subsystems]]
+name = "drivetrain"
+path = "drivetrain.toml"
+
+[[subsystems]]
+name = "driver"
+path = "driver.toml"

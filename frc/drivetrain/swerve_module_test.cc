@@ -1,4 +1,4 @@
-#include "talOS/geometry/swerve_module.h"
+#include "frc/drivetrain/swerve_module.h"
 
 #include <gtest/gtest.h>
 
@@ -9,8 +9,13 @@
 
 #include "talOS/geometry/so2.h"
 
-namespace talos::geometry {
+// matrix: n/a 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 (swerve_module.h unit test;
+// node in node_test.cc)
+
+namespace drivetrain {
 namespace {
+
+using talos::geometry::SO2;
 
 constexpr double kPi = std::numbers::pi;
 constexpr double kQuarter = kPi / 2.0;
@@ -141,4 +146,4 @@ TEST(OptimizeSwerveModule, PropertySweepMaintainsQuarterTurnAndHeading) {
 }
 
 }  // namespace
-}  // namespace talos::geometry
+}  // namespace drivetrain

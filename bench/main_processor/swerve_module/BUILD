@@ -17,8 +17,8 @@ cc_library(
     visibility = ["//bench/main_processor:__pkg__"],
     deps = [
         ":messages",
+        "//frc/drivetrain:swerve_module",
         "//talOS/devices",
-        "//talOS/geometry",
         "//talOS/node",
     ],
 )

@@ -2,7 +2,7 @@
 
 // The bench swerve module: a drive TalonFX, a steer TalonFX closing on a
 // remote CANcoder, and that CANcoder. A DRIVE target asks a wheel speed and
-// heading; geometry::OptimizeSwerveModule, the setpoint a competition
+// heading; drivetrain::OptimizeSwerveModule, the setpoint a competition
 // drivetrain uses, turns it into the drive velocity and steer position.
 
 #include <algorithm>
@@ -12,10 +12,10 @@
 #include <numbers>
 #include <stdexcept>
 
+#include "frc/drivetrain/swerve_module.h"
 #include "swerve_module/module_message_generated.h"
 #include "swerve_module/topics.h"
 #include "talOS/devices/devices.h"
-#include "talOS/geometry/swerve_module.h"
 #include "talOS/node/node.h"
 
 namespace swerve_module {
@@ -57,8 +57,8 @@ class BenchSwerveModule {
         const double asked_rad =
             kTwoPi * std::remainder(target->steer_angle_rot(), 1.0);
         const double measured_rad = kTwoPi * std::remainder(measured_rot, 1.0);
-        const auto setpoint = talos::geometry::OptimizeSwerveModule(
-            asked, asked_rad, measured_rad);
+        const auto setpoint =
+            drivetrain::OptimizeSwerveModule(asked, asked_rad, measured_rad);
         const double next_steer_rot =
             measured_rot + setpoint.steer_delta_rad / kTwoPi;
         if (std::isfinite(setpoint.speed) && std::isfinite(next_steer_rot)) {

@@ -1,8 +1,8 @@
 #pragma once
 
 // One swerve module's setpoint: shortest-path steering with the drive
-// reversed past a quarter turn, and cosine compensation. Used by the bench
-// swerve module node.
+// reversed past a quarter turn, and cosine compensation. Used by swerve
+// drivetrain and bench swerve module nodes.
 
 #include <algorithm>
 #include <cmath>
@@ -10,7 +10,7 @@
 
 #include "talOS/geometry/so2.h"
 
-namespace talos::geometry {
+namespace drivetrain {
 
 struct SwerveModuleSetpoint {
   double speed{};            // same unit as the asked speed
@@ -31,9 +31,10 @@ inline SwerveModuleSetpoint OptimizeSwerveModule(double speed,
                                                  double asked_heading_rad,
                                                  double measured_rad) {
   if (!std::isfinite(speed) || !std::isfinite(asked_heading_rad) ||
-      !std::isfinite(measured_rad))
+      !std::isfinite(measured_rad)) {
     return {};
-  using Rotation = SO2<double>;
+  }
+  using Rotation = talos::geometry::SO2<double>;
   double delta =
       (Rotation(measured_rad).inverse() * Rotation(asked_heading_rad)).angle();
   bool reversed = false;
@@ -45,4 +46,4 @@ inline SwerveModuleSetpoint OptimizeSwerveModule(double speed,
   return {speed * std::max(0.0, std::cos(delta)), delta, reversed};
 }
 
-}  // namespace talos::geometry
+}  // namespace drivetrain
