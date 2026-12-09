@@ -26,6 +26,7 @@ py_library(
         "scaffold/common.py",
         "scaffold/guidance.py",
         "scaffold/packages.py",
+        "scaffold/standalone_robot.py",
         "scaffold/starlark_edit.py",
         "scaffold/templates_cpp.py",
         "scaffold/templates_estimator.py",
@@ -807,6 +808,18 @@ cc_test(
     ],
 )
 
+# Cohesive modules backing tools/check_commissioning.py (REQ-DEV-25, REQ-DEV-33).
+py_library(
+    name = "commissioning_lib",
+    srcs = [
+        "commissioning/__init__.py",
+        "commissioning/evaluator.py",
+        "commissioning/git_stream.py",
+        "commissioning/reach.py",
+        "commissioning/toml_guard.py",
+    ],
+)
+
 # python3 tools/check_commissioning.py --base <rev> (CI: the lint job)
 # RULES.md 4: no commit since the merge base sets `commissioned = true` or
 # changes a CAN id in a robot or bench config without the person's
@@ -817,6 +830,7 @@ cc_test(
 py_binary(
     name = "check_commissioning",
     srcs = ["check_commissioning.py"],
+    deps = [":commissioning_lib"],
 )
 
 # Fast-lane unit tests (no git subprocesses) for REQ-DEV-33.
@@ -829,6 +843,7 @@ py_test(
     ],
     legacy_create_init = False,
     main = "check_commissioning_unit_test.py",
+    deps = [":commissioning_lib"],
 )
 
 # Over 5 s on 3-vCPU macOS CI (14.0 s after batched git reads; ~2 s on Linux),
@@ -844,6 +859,7 @@ py_test(
     legacy_create_init = False,
     main = "check_commissioning_test.py",
     tags = ["integration"],
+    deps = [":commissioning_lib"],
 )
 
 # python3 tools/slow_tests.py [--threshold 5] [--check] (local profiling)
@@ -878,6 +894,11 @@ py_test(
         "check_copy_lock.sh",
         "check_host_includes.py",
         "check_robot_repository.sh",
+        "commissioning/__init__.py",
+        "commissioning/evaluator.py",
+        "commissioning/git_stream.py",
+        "commissioning/reach.py",
+        "commissioning/toml_guard.py",
         "make_sources_read_only.py",
         "prepush.sh",
         "prepush_robot_repository.sh",
@@ -939,6 +960,11 @@ py_test(
         "check_todo_citations.py",
         "check_wire_byte_order.py",
         "check_year_agnostic.py",
+        "commissioning/__init__.py",
+        "commissioning/evaluator.py",
+        "commissioning/git_stream.py",
+        "commissioning/reach.py",
+        "commissioning/toml_guard.py",
         "layers/__init__.py",
         "layers/bazel_checks.py",
         "layers/cpp_scan.py",
@@ -1037,6 +1063,20 @@ py_test(
     deps = ["@rules_python//python/runfiles"],
 )
 
+# Cohesive modules backing tools/test_rio_in_the_loop.py (REQ-DEV-06, REQ-DEV-25).
+py_library(
+    name = "rio_loop_lib",
+    srcs = [
+        "rio_loop/__init__.py",
+        "rio_loop/config.py",
+        "rio_loop/judges.py",
+        "rio_loop/protocol.py",
+        "rio_loop/relay.py",
+        "rio_loop/session_lock.py",
+    ],
+    deps = ["//talOS/introspection:lock_file_py"],
+)
+
 # python3 tools/test_rio_in_the_loop.py: its narrowing of the bench config
 # to the subject's subsystem (subject_config), pure text in and out, and its
 # judges of the RoboRIO program's States, and its session gate, held to the
@@ -1052,6 +1092,7 @@ py_test(
     legacy_create_init = False,
     main = "test_rio_in_the_loop_test.py",
     deps = [
+        ":rio_loop_lib",
         "//talOS/introspection:lock_file_py",
         "@rules_python//python/runfiles",
     ],

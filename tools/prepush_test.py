@@ -100,9 +100,17 @@ class PrepushTest(unittest.TestCase):
             "#!/bin/sh\nexit 0\n", 0o755)
         # The real commissioning check, which prepush runs itself when no
         # base reaches source_lints.sh.
-        shutil.copy(r.Rlocation("_main/tools/check_commissioning.py"),
-                    os.path.join(cls._template_repo, "tools",
-                                 "check_commissioning.py"))
+        for rel_tool in (
+            "check_commissioning.py",
+            "commissioning/__init__.py",
+            "commissioning/evaluator.py",
+            "commissioning/git_stream.py",
+            "commissioning/reach.py",
+            "commissioning/toml_guard.py",
+        ):
+            dest = os.path.join(cls._template_repo, "tools", rel_tool)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            shutil.copy(r.Rlocation(f"_main/tools/{rel_tool}"), dest)
         # format.sh and tidy.sh record their working directory, whether the
         # tracked file is writable there, and their arguments in
         # STUB_CLANG_LOG; STUB_FORMAT and STUB_TIDY are their exit codes,
