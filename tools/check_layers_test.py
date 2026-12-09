@@ -3750,6 +3750,11 @@ class CheckRobotPythonTest(unittest.TestCase):
             for name in ("check_layers.py", "bazel_query.py"):
                 shutil.copyfile(os.path.join(tools_dir, name),
                                 os.path.join(fake_tools, name))
+            shutil.copytree(
+                os.path.join(tools_dir, "layers"),
+                os.path.join(fake_tools, "layers"),
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+            )
             isolated = os.path.join(fake_tools, "check_layers.py")
 
             # Missing both talOS/python/talos/*.py and talOS/node_api/node_api.h.

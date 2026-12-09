@@ -37,7 +37,11 @@ TOOLS = ("source_lints.sh", "bazel_query.py", "check_agent_defs.py",
          "check_gcp_cache_ip.py", "check_layers.py", "check_links.py",
          "check_node_matrix.py", "check_testing_rules.py",
          "check_todo_citations.py", "check_wire_byte_order.py",
-         "check_year_agnostic.py", "lint_test_time.py", "trace.py")
+         "check_year_agnostic.py", "layers/__init__.py",
+         "layers/bazel_checks.py", "layers/cpp_scan.py", "layers/mujoco.py",
+         "layers/policy.py", "layers/public_deps.py",
+         "layers/python_objects.py", "layers/python_scan.py",
+         "layers/starlark.py", "lint_test_time.py", "trace.py")
 
 # A repository every lint passes: a bench robot (so the robot roots the
 # node matrix and the layer scan walk exist), the CLI beside its swerve

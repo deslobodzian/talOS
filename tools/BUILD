@@ -150,6 +150,7 @@ py_binary(
     ],
     deps = [
         ":bazel_query",
+        ":layers_lib",
         ":scaffold_lib",
         ":sync_manifest_lib",
     ],
@@ -188,6 +189,7 @@ py_test(
     ],
     deps = [
         ":bazel_query",
+        ":layers_lib",
         ":scaffold_lib",
         ":sync_manifest_lib",
         "//talOS/python:talos",
@@ -240,6 +242,7 @@ py_test(
     ],
     deps = [
         ":bazel_query",
+        ":layers_lib",
         ":scaffold_lib",
         ":sync_manifest_lib",
         "//talOS/memory:shm_name",
@@ -382,7 +385,10 @@ py_binary(
         "check_node_matrix.py",
         "trace.py",
     ],
-    deps = [":bazel_query"],
+    deps = [
+        ":bazel_query",
+        ":layers_lib",
+    ],
 )
 
 py_test(
@@ -399,6 +405,7 @@ py_test(
     main = "check_node_matrix_test.py",
     deps = [
         ":bazel_query",
+        ":layers_lib",
         ":scaffold_lib",
         ":sync_manifest_lib",
     ],
@@ -409,6 +416,23 @@ py_test(
 py_library(
     name = "bazel_query",
     srcs = ["bazel_query.py"],
+)
+
+# Cohesive modules backing tools/check_layers.py (REQ-DEV-25).
+py_library(
+    name = "layers_lib",
+    srcs = [
+        "layers/__init__.py",
+        "layers/bazel_checks.py",
+        "layers/cpp_scan.py",
+        "layers/mujoco.py",
+        "layers/policy.py",
+        "layers/public_deps.py",
+        "layers/python_objects.py",
+        "layers/python_scan.py",
+        "layers/starlark.py",
+    ],
+    deps = [":bazel_query"],
 )
 
 # bazel run //tools:check_layers -- [--source-only] [--root DIR]
@@ -426,6 +450,7 @@ py_binary(
     visibility = ["//visibility:public"],
     deps = [
         ":bazel_query",
+        ":layers_lib",
         "@rules_python//python/runfiles",
     ],
 )
@@ -447,6 +472,7 @@ py_test(
     shard_count = 4,
     deps = [
         ":bazel_query",
+        ":layers_lib",
         ":sharded_test_loader",
         "@rules_python//python/runfiles",
     ],
@@ -833,6 +859,15 @@ py_test(
         "check_todo_citations.py",
         "check_wire_byte_order.py",
         "check_year_agnostic.py",
+        "layers/__init__.py",
+        "layers/bazel_checks.py",
+        "layers/cpp_scan.py",
+        "layers/mujoco.py",
+        "layers/policy.py",
+        "layers/public_deps.py",
+        "layers/python_objects.py",
+        "layers/python_scan.py",
+        "layers/starlark.py",
         "lint_test_time.py",
         "source_lints.sh",
         "trace.py",
