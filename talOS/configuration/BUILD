@@ -11,13 +11,23 @@ exports_files(
 
 cc_library(
     name = "configuration",
-    srcs = ["config_parser.cc"],
+    srcs = [
+        "config_parser.cc",
+        "config_parser_internal.h",
+        "parse_field_mujoco.cc",
+        "parse_hardware.cc",
+        "parse_primitives.cc",
+        "parse_simulation.cc",
+        "parse_subsystems.cc",
+    ],
     hdrs = ["config_parser.h"],
+    implementation_deps = [
+        "//talOS/driver_station",
+        "//talOS/introspection:names",
+    ],
     visibility = ["//visibility:public"],
     deps = [
-        "//talOS/driver_station",
         "//talOS/hardware:config",
-        "//talOS/introspection:names",
         "@tomlplusplus//:toml++",
     ],
 )
