@@ -1,0 +1,92 @@
+#pragma once
+
+// Internal TOML readers, comment-preserving autonomous.toml patcher, and LCS
+// unified diff builder for `//studio/auto:auto_api`.
+
+#include <cstddef>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "toml.hpp"
+
+namespace studio::auto_builder::internal {
+
+struct LoadedRoutine {
+  std::string name;
+  std::vector<std::string> steps;
+  bool has_start_pose = false;
+  double start_x_m = 0.0;
+  double start_y_m = 0.0;
+  double start_yaw_rad = 0.0;
+};
+
+struct LoadedPose {
+  std::string name;
+  double x_m = 0.0;
+  double y_m = 0.0;
+  double yaw_rad = 0.0;
+};
+
+struct LoadedAction {
+  std::string name;
+  std::string kind;  // "cpp" | "toml" | "manifest"
+  std::string subsystem;
+  std::string source;
+  std::string summary;
+  std::optional<double> default_timeout_s;
+  std::string file_path;  // repo-relative POSIX path when discovered in C++
+  int line = 0;           // 1-based line number when discovered in C++
+};
+
+enum class RoutineTomlOp {
+  kUpsert,
+  kDelete,
+};
+
+struct RoutineTomlPatchResult {
+  bool ok = false;
+  int http_status = 200;
+  std::string code;
+  std::string error;
+  std::string patched_toml;
+};
+
+// Extracts poses, actions, and routines from a resolved
+// `[subsystems.autonomous]` (or standalone `[subsystem]`) TOML table.
+void ParseAutonomousPoses(const toml::table& auto_tbl,
+                          std::vector<LoadedPose>& out_poses);
+void ParseAutonomousActions(const toml::table& auto_tbl,
+                            std::vector<LoadedAction>& out_actions);
+void ParseAutonomousRoutines(const toml::table& auto_tbl,
+                             std::vector<LoadedRoutine>& out_routines);
+
+// Re-parses routines directly from standalone `autonomous.toml` text.
+bool ParseRoutinesFromAutonomousTomlText(
+    std::string_view toml_text, std::vector<LoadedRoutine>& out_routines,
+    std::string& out_error);
+
+// Formats one `[subsystem.routine.<name>]` TOML table block.
+std::string FormatRoutineTomlSnippet(const std::string& name,
+                                     const std::vector<std::string>& steps,
+                                     bool has_start_pose, double start_x_m,
+                                     double start_y_m, double start_yaw_rad);
+
+// Comment-preservingly updates `[subsystem] routines = [...]` and
+// `[subsystem.routine.<name>]` for upsert, rename, or delete, and validates
+// that the resulting document parses cleanly as TOML.
+RoutineTomlPatchResult PatchAutonomousToml(std::string_view original_toml,
+                                           const std::string& routine_name,
+                                           const std::string& snippet,
+                                           RoutineTomlOp op,
+                                           std::string_view rename_from = "",
+                                           bool ensure_routines_key = true);
+
+// Computes a standard unified diff with `context_lines` lines of context.
+std::string BuildUnifiedDiff(const std::string& file_path,
+                             std::string_view before_text,
+                             std::string_view after_text,
+                             std::size_t context_lines = 3);
+
+}  // namespace studio::auto_builder::internal

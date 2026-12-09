@@ -1,0 +1,93 @@
+#pragma once
+
+// Workspace/demo state loader, robot footprint & AprilTag layout extractor,
+// and config SHA-256 helper for `//studio/auto:auto_api`.
+
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "frc/trajectory/spatial_path.h"
+#include "frc/trajectory/swerve_dynamics.h"
+#include "studio/auto/auto_api.h"
+#include "studio/auto/auto_toml.h"
+
+namespace studio::auto_builder {
+
+struct LoadedPath {
+  std::string name;
+  std::string file_path;  // relative to config_dir (POSIX)
+  std::string sha256;
+  std::string canonical_json;
+  frc::trajectory::SpatialPathSpec spec;
+};
+
+struct LoadedAprilTag {
+  int id = 0;
+  double x_m = 0.0;
+  double y_m = 0.0;
+  double z_m = 0.0;
+  double yaw_rad = 0.0;
+};
+
+struct RobotModuleFootprint {
+  std::string name;
+  double x_m = 0.0;
+  double y_m = 0.0;
+};
+
+struct RobotFootprint {
+  double length_m = 0.88;
+  double width_m = 0.88;
+  std::vector<RobotModuleFootprint> modules;
+};
+
+struct WorkspaceState {
+  Options options;
+  bool demo = false;
+  std::filesystem::path robot_dir;
+  std::filesystem::path config_path;
+  std::filesystem::path config_dir;
+  std::filesystem::path trajectories_dir;
+  std::string config_sha256;
+
+  frc::trajectory::FieldDimensions field{16.5, 8.2};
+  frc::trajectory::SwerveDynamicModel dynamics{};
+  double non_drive_current_a = 18.0;
+  RobotFootprint robot_footprint{};
+  std::vector<std::string> subsystems;
+
+  std::vector<LoadedPath> paths;
+  std::set<std::string> config_trajectories;
+  std::map<std::string, std::filesystem::path> config_trajectory_files;
+  std::set<std::string> known_trajectories;
+  std::vector<internal::LoadedRoutine> routines;
+  std::vector<internal::LoadedPose> poses;
+  std::vector<internal::LoadedAction> actions;
+  std::vector<LoadedAprilTag> apriltags;
+  std::vector<std::string> load_warnings;
+
+  std::string autonomous_toml_path;
+  std::string autonomous_toml_text;
+  std::string autonomous_toml_sha256;
+
+  std::vector<std::filesystem::path> config_files;
+  std::uint64_t save_seq = 0;
+};
+
+namespace internal {
+
+void RebuildKnownTrajectories(WorkspaceState& state);
+void InitDemoWorkspace(WorkspaceState& state);
+void LoadDiskWorkspace(WorkspaceState& state);
+std::string ComputeConfigSha256(const WorkspaceState& state);
+
+void LoadAprilTagsFile(const std::filesystem::path& layout_path,
+                       std::vector<LoadedAprilTag>& out_tags,
+                       std::vector<std::string>& warnings);
+
+}  // namespace internal
+}  // namespace studio::auto_builder

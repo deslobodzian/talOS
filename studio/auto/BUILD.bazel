@@ -27,7 +27,21 @@ copy_to_bin(
 # everything except the listening socket. Zero RTMS, IPC, or UDP hardware deps.
 cc_library(
     name = "auto_api",
-    srcs = ["auto_api.cc"],
+    srcs = [
+        "auto_actions_scan.cc",
+        "auto_actions_scan.h",
+        "auto_api.cc",
+        "auto_discovery.cc",
+        "auto_discovery.h",
+        "auto_eval.cc",
+        "auto_eval.h",
+        "auto_http_util.cc",
+        "auto_http_util.h",
+        "auto_routine_api.cc",
+        "auto_routine_eval.cc",
+        "auto_toml.cc",
+        "auto_toml.h",
+    ],
     hdrs = ["auto_api.h"],
     deps = [
         "//frc/trajectory",
@@ -74,6 +88,31 @@ cc_test(
         "TALOS_AUTO_BUILDER": "$(rlocationpath :auto_builder)",
         "TALOS_BUNDLE_BUILDER": "$(rlocationpath //talOS/build:bundle_builder)",
     },
+    visibility = ["//studio:__pkg__"],
+    deps = [
+        ":auto_api",
+        "@googletest//:gtest_main",
+        "@nlohmann_json//:json",
+        "@rules_cc//cc/runfiles",
+    ],
+)
+
+# Extended tests for corridor_m/stop_dwell lossless round-trip, time-accurate
+# evaluation, C++/manifest/AprilTag/footprint discovery, path CRUD, Choreo
+# import, routine evaluate/save, and security boundaries.
+cc_test(
+    name = "auto_api_extended_test",
+    size = "small",
+    srcs = ["auto_api_extended_test.cc"],
+    data = [
+        ":auto_builder",
+        "//talOS/build:bundle_builder",
+    ],
+    env = {
+        "TALOS_AUTO_BUILDER": "$(rlocationpath :auto_builder)",
+        "TALOS_BUNDLE_BUILDER": "$(rlocationpath //talOS/build:bundle_builder)",
+    },
+    visibility = ["//studio:__pkg__"],
     deps = [
         ":auto_api",
         "@googletest//:gtest_main",

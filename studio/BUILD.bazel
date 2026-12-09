@@ -420,7 +420,11 @@ py_test(
 test_suite(
     name = "tests",
     tests = [":" + name for name in STUDIO_TESTS] + [
+        ":auto_typecheck",
+        ":auto_ui_test",
         ":typecheck",
+        "//studio/auto:auto_api_extended_test",
+        "//studio/auto:auto_api_test",
         "//studio/bridge:describe_test",
         "//studio/bridge:fast_slots_test",
         "//studio/bridge:integration_test",

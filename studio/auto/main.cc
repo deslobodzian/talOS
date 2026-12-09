@@ -50,6 +50,8 @@ const char* StatusLine(int status) {
       return "404 Not Found";
     case 405:
       return "405 Method Not Allowed";
+    case 409:
+      return "409 Conflict";
     case 413:
       return "413 Content Too Large";
     case 415:
@@ -304,7 +306,7 @@ int Run(int argc, char** argv) {
     }
   });
 
-  app.post("/*", [&](auto* res, auto* req) {
+  const auto handle_api_post = [&](auto* res, auto* req) {
     const HeaderCheck check = ValidateRequestHeaders(req, bound_port);
     if (!check.ok) {
       SendResponse(
@@ -314,12 +316,6 @@ int Run(int argc, char** argv) {
     }
     const std::string url(req->getUrl());
     const std::string query(req->getQuery());
-    if (!url.starts_with("/api/")) {
-      SendResponse(res, check.allowed_origin,
-                   {405, "text/plain; charset=utf-8", "method not allowed\n"},
-                   /*allow_methods_header=*/true);
-      return;
-    }
     if (!studio::auto_builder::IsJsonContentType(
             req->getHeader("content-type"))) {
       SendResponse(res, check.allowed_origin,
@@ -350,6 +346,33 @@ int Run(int argc, char** argv) {
                      api.HandleRequest("POST", url, query, state->first));
       }
     });
+  };
+
+  for (const char* route :
+       {"/api/evaluate", "/api/path/save", "/api/path/delete",
+        "/api/path/rename", "/api/path/import-choreo", "/api/routine/validate",
+        "/api/routine/save", "/api/routine/evaluate"}) {
+    app.post(route, handle_api_post);
+  }
+
+  app.post("/*", [&](auto* res, auto* req) {
+    const HeaderCheck check = ValidateRequestHeaders(req, bound_port);
+    if (!check.ok) {
+      SendResponse(
+          res, "",
+          {check.error_status, "text/plain; charset=utf-8", check.error_body});
+      return;
+    }
+    const std::string_view url = req->getUrl();
+    if (!url.starts_with("/api/")) {
+      SendResponse(res, check.allowed_origin,
+                   {405, "text/plain; charset=utf-8", "method not allowed\n"},
+                   /*allow_methods_header=*/true);
+      return;
+    }
+    SendResponse(res, check.allowed_origin,
+                 {404, "application/json; charset=utf-8",
+                  "{\"ok\":false,\"error\":\"unknown API endpoint\"}"});
   });
 
   app.options("/*", [&](auto* res, auto* req) {

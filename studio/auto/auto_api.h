@@ -2,25 +2,24 @@
 
 // HTTP request handling, workspace/demo state, and C++ trajectory/routine
 // evaluation for `//studio/auto:auto_builder` (loopback-only offline server;
-// zero RTMS, zero IPC, zero UDP hardware traffic).
+// zero RTMS, zero IPC, zero UDP hardware traffic; REQ-SAFE-35).
 //
 // Everything except the listening socket lives here so every endpoint, path
 // confinement rule, manifest fetch bound, and Host/CORS guard can be tested
 // in-process as well as over loopback.
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <map>
-#include <set>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
-#include "frc/trajectory/spatial_path.h"
-#include "frc/trajectory/swerve_dynamics.h"
-#include "studio/bridge/static_files.h"
-
 namespace studio::auto_builder {
+
+struct WorkspaceState;
 
 struct Response {
   int status = 200;
@@ -101,15 +100,16 @@ RawManifestFetch FetchRobotManifestRaw(
 class AutoApi {
  public:
   explicit AutoApi(Options options);
+  ~AutoApi();
+  AutoApi(AutoApi&&) noexcept;
+  AutoApi& operator=(AutoApi&&) noexcept;
+  AutoApi(const AutoApi&) = delete;
+  AutoApi& operator=(const AutoApi&) = delete;
 
-  bool is_demo() const noexcept { return demo_; }
-  const std::filesystem::path& config_path() const noexcept {
-    return config_path_;
-  }
-  const std::filesystem::path& trajectories_dir() const noexcept {
-    return trajectories_dir_;
-  }
-  const std::string& config_sha256() const noexcept { return config_sha256_; }
+  bool is_demo() const noexcept;
+  const std::filesystem::path& config_path() const noexcept;
+  const std::filesystem::path& trajectories_dir() const noexcept;
+  const std::string& config_sha256() const noexcept;
 
   // Dispatches GET/POST `/api/*` requests.
   Response HandleRequest(std::string_view method, std::string_view url,
@@ -118,8 +118,14 @@ class AutoApi {
   Response GetProject();
   Response PostEvaluate(std::string_view body);
   Response PostPathSave(std::string_view body);
+  Response PostPathDelete(std::string_view body);
+  Response PostPathRename(std::string_view body);
+  Response PostPathImportChoreo(std::string_view body);
   Response PostRoutineValidate(std::string_view body);
+  Response PostRoutineSave(std::string_view body);
+  Response PostRoutineEvaluate(std::string_view body);
   Response GetRobotManifest(std::string_view query);
+
   // Formats a pre-fetched raw `/manifest.json` result against the workspace's
   // current `config_sha256` (called on the event loop thread after async
   // fetch).
@@ -127,70 +133,14 @@ class AutoApi {
                                const RawManifestFetch& fetched) const;
 
  private:
-  struct LoadedPath {
-    std::string name;
-    std::string file_path;  // relative to config_dir_ (POSIX)
-    std::string sha256;
-    frc::trajectory::SpatialPathSpec spec;
-  };
-
-  struct LoadedRoutine {
-    std::string name;
-    std::vector<std::string> steps;
-    bool has_start_pose = false;
-    double start_x_m = 0.0;
-    double start_y_m = 0.0;
-    double start_yaw_rad = 0.0;
-  };
-
-  struct LoadedPose {
-    std::string name;
-    double x_m = 0.0;
-    double y_m = 0.0;
-    double yaw_rad = 0.0;
-  };
-
-  struct LoadedAction {
-    std::string name;
-    std::string subsystem;
-    std::string source;
-    std::string summary;
-  };
-
-  void InitDemo();
-  void LoadWorkspace();
-  std::string ComputeConfigSha256();
   bool ResolveSafeSaveTarget(std::string_view rel_path,
                              std::filesystem::path& out_abs,
                              std::string& out_normalized_rel,
                              std::string& out_error) const;
+  bool ResolveSafeAutonomousToml(std::filesystem::path& out_abs,
+                                 std::string& out_error) const;
 
-  Options options_;
-  bool demo_ = false;
-  std::filesystem::path robot_dir_;
-  std::filesystem::path config_path_;
-  std::filesystem::path config_dir_;
-  std::filesystem::path trajectories_dir_;
-  std::string config_sha256_;
-
-  frc::trajectory::FieldDimensions field_{16.5, 8.2};
-  frc::trajectory::SwerveDynamicModel dynamics_{};
-  double non_drive_current_a_ = 18.0;
-
-  std::vector<LoadedPath> paths_;
-  std::set<std::string> known_trajectories_;
-  std::vector<LoadedRoutine> routines_;
-  std::vector<LoadedPose> poses_;
-  std::vector<LoadedAction> actions_;
-
-  std::string autonomous_toml_path_;
-  std::string autonomous_toml_text_;
-  std::string autonomous_toml_sha256_;
-
-  // Resolved files referenced by robot.toml (for bundle_builder
-  // --config-sha256).
-  std::vector<std::filesystem::path> config_files_;
-  std::uint64_t save_seq_ = 0;
+  std::unique_ptr<WorkspaceState> state_;
 };
 
 }  // namespace studio::auto_builder
