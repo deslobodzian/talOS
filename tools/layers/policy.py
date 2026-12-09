@@ -350,6 +350,11 @@ MUJOCO_STARLARK_GATEWAY_BINARIES_LOWER = frozenset({
     "talos/simulation/mujoco:sim_gateway",
     "talos/simulation/mujoco/arena:sim_gateway",
 })
+# Pure-Python stdlib tools in talOS/simulation/mujoco/ with zero @mujoco dep
+# that external robot field generators may depend on in BUILD files.
+MUJOCO_STARLARK_PUBLIC_TOOL_TARGETS_LOWER = frozenset({
+    "talos/simulation/mujoco:field_glb",
+})
 MUJOCO_PLUGIN_CPP_HEADERS_LOWER = frozenset({
     "talos/simulation/mujoco/game.h",
     "talos/simulation/mujoco/world_rules.h",
@@ -545,7 +550,8 @@ def _is_forbidden_include(norm, *, starlark=False, mujoco_plugin=False,
         # MUJOCO_PUBLIC_PLUGIN_TARGETS.
         if starlark:
             if (lower.endswith(".xml") or
-                    lower in MUJOCO_STARLARK_GATEWAY_BINARIES_LOWER):
+                    lower in MUJOCO_STARLARK_GATEWAY_BINARIES_LOWER or
+                    lower in MUJOCO_STARLARK_PUBLIC_TOOL_TARGETS_LOWER):
                 return False
             if (mujoco_plugin and
                     lower in MUJOCO_PUBLIC_PLUGIN_TARGETS_LOWER):
