@@ -16,9 +16,9 @@
 #include <string_view>
 #include <vector>
 
+#include "frc/trajectory/spatial_path.h"
+#include "frc/trajectory/swerve_dynamics.h"
 #include "studio/bridge/static_files.h"
-#include "talOS/trajectory/spatial_path.h"
-#include "talOS/trajectory/swerve_dynamics.h"
 
 namespace studio::auto_builder {
 
@@ -131,7 +131,7 @@ class AutoApi {
     std::string name;
     std::string file_path;  // relative to config_dir_ (POSIX)
     std::string sha256;
-    talos::trajectory::SpatialPathSpec spec;
+    frc::trajectory::SpatialPathSpec spec;
   };
 
   struct LoadedRoutine {
@@ -173,8 +173,8 @@ class AutoApi {
   std::filesystem::path trajectories_dir_;
   std::string config_sha256_;
 
-  talos::trajectory::FieldDimensions field_{16.5, 8.2};
-  talos::trajectory::SwerveDynamicModel dynamics_{};
+  frc::trajectory::FieldDimensions field_{16.5, 8.2};
+  frc::trajectory::SwerveDynamicModel dynamics_{};
   double non_drive_current_a_ = 18.0;
 
   std::vector<LoadedPath> paths_;

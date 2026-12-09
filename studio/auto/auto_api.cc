@@ -34,32 +34,32 @@
 #include <utility>
 #include <vector>
 
+#include "frc/trajectory/routine_grammar.h"
+#include "frc/trajectory/spatial_path.h"
+#include "frc/trajectory/spatial_path_eval.h"
 #include "nlohmann/json.hpp"
 #include "studio/bridge/static_files.h"
 #include "talOS/configuration/config_parser.h"
-#include "talOS/trajectory/routine_grammar.h"
-#include "talOS/trajectory/spatial_path.h"
-#include "talOS/trajectory/spatial_path_eval.h"
 
 namespace studio::auto_builder {
 namespace {
 
 namespace fs = std::filesystem;
+using frc::trajectory::AllianceFlip;
+using frc::trajectory::EvaluateSpatialPath;
+using frc::trajectory::FieldDimensions;
+using frc::trajectory::ParseRoutineStep;
+using frc::trajectory::ParseSpatialPathSpec;
+using frc::trajectory::RoutineStepKind;
+using frc::trajectory::SerializeSpatialPathSpec;
+using frc::trajectory::SpatialObstacle;
+using frc::trajectory::SpatialPath;
+using frc::trajectory::SpatialPathEvaluation;
+using frc::trajectory::SpatialPathSpec;
+using frc::trajectory::SpatialWaypointSpec;
+using frc::trajectory::SpatialZoneSpec;
+using frc::trajectory::SwerveDynamicModel;
 using nlohmann::json;
-using talos::trajectory::AllianceFlip;
-using talos::trajectory::EvaluateSpatialPath;
-using talos::trajectory::FieldDimensions;
-using talos::trajectory::ParseRoutineStep;
-using talos::trajectory::ParseSpatialPathSpec;
-using talos::trajectory::RoutineStepKind;
-using talos::trajectory::SerializeSpatialPathSpec;
-using talos::trajectory::SpatialObstacle;
-using talos::trajectory::SpatialPath;
-using talos::trajectory::SpatialPathEvaluation;
-using talos::trajectory::SpatialPathSpec;
-using talos::trajectory::SpatialWaypointSpec;
-using talos::trajectory::SpatialZoneSpec;
-using talos::trajectory::SwerveDynamicModel;
 
 constexpr std::string_view kLoopbackNames[] = {"127.0.0.1", "localhost",
                                                "[::1]"};
@@ -227,7 +227,7 @@ json SpecToUiJson(const SpatialPathSpec& spec) {
   }
 
   return {
-      {"version", talos::trajectory::kSpatialPathSchemaVersion},
+      {"version", frc::trajectory::kSpatialPathSchemaVersion},
       {"name", spec.name.empty() ? "unnamed_path" : spec.name},
       {"sample_spacing_m", spec.sample_spacing_m},
       {"default_corridor_m", spec.default_corridor_m},

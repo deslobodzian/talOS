@@ -2,7 +2,7 @@
 
 // Shared leaf electrical DC motor, winding voltage limiter, and quasi-static
 // chassis load-transfer equations used by both `talOS/hardware/sim_physics.h`
-// and `talOS/trajectory/swerve_dynamics.{h,cc}` so simulation and online
+// and `frc/trajectory/swerve_dynamics.{h,cc}` so simulation and online
 // trajectory/MPCC planning share one single source of truth.
 //
 // Zero external dependencies (pure C++ standard library, no Eigen).

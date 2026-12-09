@@ -191,6 +191,15 @@ cc_library(
     ],
 )
 
+# Testonly access to PhysicsSimBackend for the FRC swerve dynamics parity test.
+# Non-testonly targets cannot link it.
+cc_library(
+    name = "sim_physics_testing",
+    testonly = True,
+    visibility = ["//frc/simulation:__pkg__"],
+    deps = [":hardware"],
+)
+
 # The swerve configuration, recording backend and command builder the
 # gateway tests share.
 cc_library(

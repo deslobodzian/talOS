@@ -41,9 +41,6 @@ talOS/rtms/ring_registration_test.cc 2513
 talOS/simulation/mujoco/plant_test.cc 1854
 talOS/telemetry/node_test.cc 3125
 talOS/teleop/node_test.cc 2051
-talOS/trajectory/mpcc_controller.cc 1749
-talOS/trajectory/spatial_path.cc 1908
-talOS/trajectory/swerve_dynamics.cc 1031
 tools/check_commissioning_test.py 1789
 tools/check_layers_test.py 5430
 tools/lint_test_time_test.py 1557

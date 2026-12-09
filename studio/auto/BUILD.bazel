@@ -30,9 +30,9 @@ cc_library(
     srcs = ["auto_api.cc"],
     hdrs = ["auto_api.h"],
     deps = [
+        "//frc/trajectory",
         "//studio/bridge:static_files",
         "//talOS/configuration",
-        "//talOS/trajectory",
         "@nlohmann_json//:json",
     ],
 )
