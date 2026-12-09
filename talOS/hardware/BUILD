@@ -156,11 +156,21 @@ cc_library(
 
 cc_library(
     name = "hardware",
+    srcs = [
+        "sim_physics.cc",
+        "sim_physics_dynamics.cc",
+        "sim_physics_feedback.cc",
+        "sim_physics_plant.cc",
+        "sim_physics_step.cc",
+    ],
     hdrs = [
         "endpoint.h",
         "sim_backend.h",
+        "sim_models.h",
+        "sim_noise.h",
         "sim_physics.h",
         "sim_plant.h",
+        "sim_world_state.h",
     ],
     visibility = [
         "//bench/main_processor/swerve_module:__pkg__",
