@@ -4,8 +4,16 @@
 // explicit units and surfaces Requested vs Actual clamping and provenance.
 
 import React, {useState} from 'react';
-import {generateCppActionSnippet} from '../action_catalog';
+import {
+  extractActionFromEvent,
+  generateCppActionSnippet,
+} from '../action_catalog';
 import {DEG_TO_RAD, RAD_TO_DEG, wrapAngleRad} from '../field_math';
+import {
+  applyWaypointStopToggle,
+  resolveEventMarkers,
+  updateEventSorted,
+} from '../path_helpers';
 import type {
   ActionSummary,
   Alliance,
@@ -38,6 +46,7 @@ export interface RightInspectorProps {
   alliance: Alliance;
   selection: Selection;
   isViewerMode: boolean;
+  onSelect?: (sel: Selection) => void;
   onMutateSpec: (
     updater: (prev: SpatialPathSpec) => SpatialPathSpec,
     recordHistory?: boolean,
@@ -68,6 +77,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   alliance,
   selection,
   isViewerMode,
+  onSelect,
   onMutateSpec,
   onDynamicsOverrideChange,
   onInsertWaypointAfter,
@@ -316,7 +326,16 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     type="checkbox"
                     checked={Boolean(wp.stop)}
                     disabled={isViewerMode}
-                    onChange={e => updateWp({stop: e.target.checked})}
+                    onChange={e => {
+                      const checked = e.target.checked;
+                      onMutateSpec(prev => {
+                        const next = prev.waypoints.slice();
+                        if (!next[idx]) return prev;
+                        next[idx] = applyWaypointStopToggle(next[idx], checked);
+                        return {...prev, waypoints: next};
+                      });
+                    }}
+                    data-testid="inspector-wp-stop"
                   />
                   <span>Full stop at waypoint</span>
                 </label>
@@ -661,15 +680,34 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
           (() => {
             const idx = selection.index;
             const ev = spec.events[idx];
-            const evalMarker = evaluation?.markers[idx];
-            const isRegistered = actions.some(a => a.name === ev.action);
+            const evalMarker = resolveEventMarkers(
+              spec.events,
+              evaluation,
+            ).find(m => m.specIndex === idx);
+            const subsystemSet = new Set<string>(subsystems);
+            for (const a of actions) {
+              if (a.subsystem) subsystemSet.add(a.subsystem);
+            }
+            const extractedAction = extractActionFromEvent(
+              ev.action,
+              subsystemSet,
+            );
+            const isRegistered =
+              extractedAction === null ||
+              actions.some(a => a.name === extractedAction);
             const updateEv = (patch: Partial<typeof ev>) => {
-              onMutateSpec(prev => {
-                const next = prev.events.slice();
-                if (!next[idx]) return prev;
-                next[idx] = {...next[idx], ...patch};
-                return {...prev, events: next};
-              });
+              const {index: nextIdx} = updateEventSorted(
+                spec.events,
+                idx,
+                patch,
+              );
+              onMutateSpec(prev => ({
+                ...prev,
+                events: updateEventSorted(prev.events, idx, patch).events,
+              }));
+              if (nextIdx !== idx) {
+                onSelect?.({kind: 'event', index: nextIdx});
+              }
             };
             return (
               <>
@@ -719,22 +757,35 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 </div>
                 <div className="field-group">
                   <label className="field-label" htmlFor="ev-action">
-                    <span>Action (pick or type new)</span>
+                    <span>Action (optional, or step syntax)</span>
                   </label>
                   <input
                     id="ev-action"
                     className="input mono"
                     type="text"
                     list="event-actions-list"
+                    placeholder="Empty = informational marker"
                     value={ev.action}
                     disabled={isViewerMode}
                     onChange={e => updateEv({action: e.target.value})}
                   />
                 </div>
-                {!isRegistered && ev.action.trim() && (
-                  <div className="notice-box" data-tone="warn">
+                {!ev.action.trim() && (
+                  <div
+                    className="notice-box"
+                    data-testid="event-informational-note"
+                  >
+                    Informational marker (no action triggered at this arc length).
+                  </div>
+                )}
+                {!isRegistered && extractedAction !== null && (
+                  <div
+                    className="notice-box"
+                    data-tone="warn"
+                    data-testid="event-unbound-notice"
+                  >
                     <strong>Unbound action:</strong>{' '}
-                    <span className="mono">{ev.action}</span> is not yet
+                    <span className="mono">{extractedAction}</span> is not yet
                     registered in C++ or TOML.
                     <div style={{marginTop: 8}}>
                       <button
@@ -743,7 +794,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                         onClick={async () => {
                           try {
                             await navigator.clipboard.writeText(
-                              generateCppActionSnippet(ev.action),
+                              generateCppActionSnippet(extractedAction),
                             );
                             setCopiedEventCpp(true);
                             setTimeout(() => setCopiedEventCpp(false), 1500);

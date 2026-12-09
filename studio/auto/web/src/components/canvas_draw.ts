@@ -12,6 +12,7 @@ import {
   transformAngleForAlliance,
   transformPointForAlliance,
 } from '../field_math';
+import {resolveEventMarkers} from '../path_helpers';
 import type {PoseRingBuffer} from '../telemetry_client';
 import type {
   Alliance,
@@ -127,6 +128,7 @@ export interface DrawFieldParams {
   flip: AllianceFlip;
   selection: Selection;
   scrubS: number;
+  isEvalStale?: boolean;
   showLiveTrail: boolean;
   telemetry: TelemetryConnectionState;
   trail: PoseRingBuffer;
@@ -173,6 +175,7 @@ export function drawFieldScene(params: DrawFieldParams): void {
     flip,
     selection,
     scrubS,
+    isEvalStale = false,
     showLiveTrail,
     telemetry,
     trail,
@@ -295,6 +298,7 @@ export function drawFieldScene(params: DrawFieldParams): void {
   // 4. Multi-path routine ghost segments, start_pose & discontinuity bridges
   if (routineEval && routineEval.segments.length > 0) {
     ctx.save();
+    if (isEvalStale) ctx.globalAlpha = 0.35;
     ctx.strokeStyle = pal.routineGhost;
     ctx.lineWidth = 2;
     ctx.setLineDash([6, 4]);
@@ -367,10 +371,11 @@ export function drawFieldScene(params: DrawFieldParams): void {
     drawLabel(ctx, pal, 'START', sc.x, sc.y - 14, pal.startPose, 'center');
   }
 
-  // 5. Active path corridor band & spline curve
+  // 5. Active path corridor band & spline curve (dimmed & dashed when stale)
   const samples = evaluation?.samples ?? [];
   if (samples.length >= 2) {
     ctx.save();
+    if (isEvalStale) ctx.globalAlpha = 0.35;
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     ctx.strokeStyle = pal.corridor;
@@ -407,6 +412,11 @@ export function drawFieldScene(params: DrawFieldParams): void {
     ctx.restore();
 
     // Centerline colored by wheel grip
+    ctx.save();
+    if (isEvalStale) {
+      ctx.globalAlpha = 0.4;
+      ctx.setLineDash([6, 4]);
+    }
     ctx.lineWidth = 2.5;
     for (let i = 1; i < samples.length; i++) {
       const prev = samples[i - 1];
@@ -425,6 +435,7 @@ export function drawFieldScene(params: DrawFieldParams): void {
       ctx.lineTo(p1.x, p1.y);
       ctx.stroke();
     }
+    ctx.restore();
   }
 
   // 6. Obstacles & clearances
@@ -468,11 +479,11 @@ export function drawFieldScene(params: DrawFieldParams): void {
     );
   });
 
-  // 7. Spatial event markers (draggable along path)
-  const markers = evaluation?.markers ?? [];
+  // 7. Spatial event markers (draggable along path, indexed by `spec.events`)
+  const markers = resolveEventMarkers(spec.events, evaluation);
   markers.forEach((m, i) => {
     const c = fieldToCanvas(m.x_m, m.y_m, proj);
-    const isSel = selection?.kind === 'event' && selection.index === i;
+    const isSel = selection?.kind === 'event' && selection.index === m.specIndex;
     ctx.save();
     ctx.translate(c.x, c.y);
     ctx.fillStyle = pal.event;
@@ -624,6 +635,7 @@ export function drawFieldScene(params: DrawFieldParams): void {
   if (ghost) {
     const gc = fieldToCanvas(ghost.x_m, ghost.y_m, proj);
     ctx.save();
+    if (isEvalStale) ctx.globalAlpha = 0.4;
     ctx.translate(gc.x, gc.y);
     ctx.rotate(-ghost.heading_rad);
 
@@ -659,5 +671,18 @@ export function drawFieldScene(params: DrawFieldParams): void {
     });
 
     ctx.restore();
+  }
+
+  // 11. Explicit stale evaluation overlay while backend is unreachable
+  if (isEvalStale) {
+    drawLabel(
+      ctx,
+      pal,
+      'STALE SPLINE — solver offline',
+      topLeft.x + fieldW * 0.5,
+      topLeft.y + 18,
+      pal.liveStale,
+      'center',
+    );
   }
 }

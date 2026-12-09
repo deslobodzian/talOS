@@ -140,6 +140,7 @@ export const PathsTab: React.FC<PathsTabProps> = ({
           className="btn btn-compact btn-danger"
           disabled={deleteDisabled}
           onClick={onDeletePath}
+          aria-label="Delete active path"
           title={deleteTitle}
           data-testid="delete-path-button"
         >

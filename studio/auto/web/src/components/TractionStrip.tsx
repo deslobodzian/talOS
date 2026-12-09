@@ -7,17 +7,24 @@
 //   - Bottom axis: Spatial action trigger ticks along `s`
 //   - Bi-directional hover, drag, and keyboard scrubbing synced to real-time `scrubT`
 
-import React, {useCallback, useEffect, useRef, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   clamp,
   RAD_TO_DEG,
   sampleAtArcLength,
   sampleAtTime,
 } from '../field_math';
-import type {EvaluateSuccessResponse, ThemeMode} from '../types';
+import {resolveEventMarkers} from '../path_helpers';
+import type {
+  EvaluateSuccessResponse,
+  SpatialEventMarker,
+  ThemeMode,
+} from '../types';
 
 export interface TractionStripProps {
   evaluation: EvaluateSuccessResponse | null;
+  events?: readonly SpatialEventMarker[];
+  isStale?: boolean;
   scrubS: number;
   scrubT: number;
   theme: ThemeMode;
@@ -34,6 +41,8 @@ const VOLT_MAX_V = 13.0;
 
 export const TractionStrip: React.FC<TractionStripProps> = ({
   evaluation,
+  events,
+  isStale = false,
   scrubS,
   scrubT,
   theme,
@@ -60,6 +69,21 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
   const samples = evaluation?.samples ?? [];
   const activeSample =
     sampleAtTime(samples, scrubT) ?? sampleAtArcLength(samples, scrubS);
+  const resolvedMarkers = useMemo(
+    () =>
+      events
+        ? resolveEventMarkers(events, evaluation)
+        : (evaluation?.markers ?? []).map((m, i) => ({
+            specIndex: i,
+            name: m.name,
+            action: m.action,
+            s_m: m.s_m,
+            t_s: m.t_s,
+            x_m: m.x_m,
+            y_m: m.y_m,
+          })),
+    [evaluation, events],
+  );
 
   const sToX = useCallback(
     (s_m: number, w: number) => {
@@ -266,8 +290,7 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
       ctx.fillText(`${s.toFixed(0)}m`, x, axisY + 15);
     }
 
-    const markers = evaluation?.markers ?? [];
-    markers.forEach(m => {
+    resolvedMarkers.forEach(m => {
       const x = sToX(m.s_m, width);
       ctx.strokeStyle = eventColor;
       ctx.fillStyle = eventColor;
@@ -302,7 +325,7 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
     ctx.fill();
 
     ctx.restore();
-  }, [evaluation?.markers, samples, scrubS, sToX, theme, totalLen, width]);
+  }, [resolvedMarkers, samples, scrubS, sToX, theme, totalLen, width]);
 
   useEffect(() => {
     const id = requestAnimationFrame(draw);
@@ -321,11 +344,11 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
     const px = e.clientX - rect.left;
     onScrubSChange(xToS(px, width));
 
-    if (onSelectEvent && evaluation?.markers) {
-      for (let i = 0; i < evaluation.markers.length; i++) {
-        const mx = sToX(evaluation.markers[i].s_m, width);
+    if (onSelectEvent && resolvedMarkers.length > 0) {
+      for (const m of resolvedMarkers) {
+        const mx = sToX(m.s_m, width);
         if (Math.abs(px - mx) <= 8) {
-          onSelectEvent(i);
+          onSelectEvent(m.specIndex);
           break;
         }
       }
@@ -365,12 +388,22 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
   return (
     <section
       className="traction-strip"
+      data-stale={isStale || undefined}
       aria-label="Speed, voltage, and four-wheel grip feasibility strip"
       data-testid="traction-strip"
     >
       <div className="strip-header">
         <span className="section-title">Speed, Voltage &amp; Grip vs. s (m)</span>
         <div className="strip-readouts" data-testid="strip-readouts">
+          {isStale && (
+            <span
+              className="status-tag"
+              data-tone="warn"
+              data-testid="strip-stale-badge"
+            >
+              Stale
+            </span>
+          )}
           <span>t = {scrubT.toFixed(2)} s</span>
           <span>s = {scrubS.toFixed(2)} m</span>
           {activeSample && (

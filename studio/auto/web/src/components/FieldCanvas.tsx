@@ -13,7 +13,11 @@ import {
   transformPointForAlliance,
   wrapAngleRad,
 } from '../field_math';
-import {insertWaypointAfter} from '../path_helpers';
+import {
+  insertEventSorted,
+  insertWaypointAfter,
+  updateEventSorted,
+} from '../path_helpers';
 import {
   evaluateStampEligibility,
   type PitTelemetryClient,
@@ -30,6 +34,7 @@ import type {
   RobotFootprint,
   RoutineEvaluateSuccessResponse,
   Selection,
+  SpatialEventMarker,
   SpatialPathSpec,
   TelemetryConnectionState,
   ThemeMode,
@@ -79,6 +84,7 @@ export interface FieldCanvasProps {
   canUndo: boolean;
   canRedo: boolean;
   isViewerMode: boolean;
+  isEvalStale?: boolean;
   showLiveTrail: boolean;
   telemetry: TelemetryConnectionState;
   telemetryClient: PitTelemetryClient;
@@ -106,7 +112,12 @@ type DragTarget =
   | {kind: 'tangent'; index: number; sign: 1 | -1; recorded: boolean}
   | {kind: 'heading'; index: number; recorded: boolean}
   | {kind: 'obstacle'; index: number; recorded: boolean}
-  | {kind: 'event'; index: number; recorded: boolean}
+  | {
+      kind: 'event';
+      index: number;
+      events: SpatialEventMarker[];
+      recorded: boolean;
+    }
   | {
       kind: 'pan';
       startX: number;
@@ -140,6 +151,7 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
   canUndo,
   canRedo,
   isViewerMode,
+  isEvalStale = false,
   showLiveTrail,
   telemetry,
   telemetryClient,
@@ -231,6 +243,7 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
       flip,
       selection,
       scrubS,
+      isEvalStale,
       showLiveTrail,
       telemetry,
       trail: telemetryClient.trail,
@@ -243,6 +256,7 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
     field,
     flip,
     gridSnapM,
+    isEvalStale,
     pan.x,
     pan.y,
     robotFootprint,
@@ -357,19 +371,17 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
         displayPt.x_m,
         displayPt.y_m,
       );
-      const nextIdx = spec.events.length;
+      const newEvent: SpatialEventMarker = {
+        name: `event_${spec.events.length + 1}`,
+        s_m: Number(nearestS.toFixed(2)),
+        action: defaultActionName || 'intake_on',
+      };
+      const {index: sortedIdx} = insertEventSorted(spec.events, newEvent);
       onMutateSpec(prev => ({
         ...prev,
-        events: [
-          ...prev.events,
-          {
-            name: `event_${nextIdx + 1}`,
-            s_m: Number(nearestS.toFixed(2)),
-            action: defaultActionName || 'intake_on',
-          },
-        ],
+        events: insertEventSorted(prev.events, newEvent).events,
       }));
-      onSelect({kind: 'event', index: nextIdx});
+      onSelect({kind: 'event', index: sortedIdx});
       onToolChange('select');
       return;
     }
@@ -416,7 +428,12 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
       onScrubSChange(hit.s_m);
       if (!isViewerMode) {
         e.currentTarget.setPointerCapture(e.pointerId);
-        dragRef.current = {kind: 'event', index: hit.index, recorded: false};
+        dragRef.current = {
+          kind: 'event',
+          index: hit.index,
+          events: spec.events.slice(),
+          recorded: false,
+        };
       }
       return;
     }
@@ -470,13 +487,17 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
         nearestArcLengthForPoint(samples, displayPt.x_m, displayPt.y_m).toFixed(2),
       );
       onScrubSChange(nextS);
-      onMutateSpec(prev => {
-        const nextEvs = prev.events.slice();
-        const cur = nextEvs[drag.index];
-        if (!cur) return prev;
-        nextEvs[drag.index] = {...cur, s_m: nextS};
-        return {...prev, events: nextEvs};
-      }, shouldRecord);
+      const {events: nextEvs, index: nextIdx} = updateEventSorted(
+        drag.events,
+        drag.index,
+        {s_m: nextS},
+      );
+      drag.events = nextEvs;
+      if (nextIdx !== drag.index) {
+        drag.index = nextIdx;
+        onSelect({kind: 'event', index: nextIdx});
+      }
+      onMutateSpec(prev => ({...prev, events: nextEvs}), shouldRecord);
       return;
     }
 
@@ -566,135 +587,133 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
 
   return (
     <>
-      <div className="stage-toolbar" role="toolbar" aria-label="Field editor tools">
-        <div className="toolbar-group">
-          <button
-            type="button"
-            className={`btn ${tool === 'select' ? 'btn-active' : ''}`}
-            aria-pressed={tool === 'select'}
-            onClick={() => onToolChange('select')}
-            title="Select and drag waypoints, event markers, or obstacles"
-          >
-            <IconCursor />
-            <span>Select</span>
-          </button>
-          <button
-            type="button"
-            className={`btn ${tool === 'add_waypoint' ? 'btn-active' : ''}`}
-            aria-pressed={tool === 'add_waypoint'}
-            disabled={isViewerMode}
-            onClick={() => onToolChange('add_waypoint')}
-            title={
-              isViewerMode
-                ? 'Geometry editing is disabled below 768px'
-                : 'Click on field to append a waypoint'
-            }
-          >
-            <IconWaypoint />
-            <span>Waypoint</span>
-          </button>
-          <button
-            type="button"
-            className={`btn ${tool === 'insert_waypoint' ? 'btn-active' : ''}`}
-            aria-pressed={tool === 'insert_waypoint'}
-            disabled={isViewerMode}
-            onClick={() => onToolChange('insert_waypoint')}
-            title={
-              isViewerMode
-                ? 'Geometry editing is disabled below 768px'
-                : 'Click on a path segment to insert a waypoint mid-path'
-            }
-            data-testid="insert-waypoint-tool"
-          >
-            <IconInsert />
-            <span>Insert</span>
-          </button>
-          <button
-            type="button"
-            className={`btn ${tool === 'add_obstacle' ? 'btn-active' : ''}`}
-            aria-pressed={tool === 'add_obstacle'}
-            disabled={isViewerMode}
-            onClick={() => onToolChange('add_obstacle')}
-            title={
-              isViewerMode
-                ? 'Geometry editing is disabled below 768px'
-                : 'Click on field to place an obstacle'
-            }
-          >
-            <IconObstacle />
-            <span>Obstacle</span>
-          </button>
-          <button
-            type="button"
-            className={`btn ${tool === 'add_event' ? 'btn-active' : ''}`}
-            aria-pressed={tool === 'add_event'}
-            disabled={isViewerMode}
-            onClick={() => onToolChange('add_event')}
-            title={
-              isViewerMode
-                ? 'Geometry editing is disabled below 768px'
-                : 'Click near path to add a draggable action marker'
-            }
-          >
-            <IconFlag />
-            <span>Event</span>
-          </button>
-          <button
-            type="button"
-            className="btn"
-            disabled={isViewerMode}
-            onClick={onReversePath}
-            title="Reverse waypoint order, tangents, zones, and event positions"
-            data-testid="reverse-path-button"
-          >
-            <IconReverse />
-            <span>Reverse</span>
-          </button>
-        </div>
+      <div
+        className="stage-toolbar"
+        role="toolbar"
+        aria-label="Field editor tools"
+        data-viewer-mode={isViewerMode || undefined}
+      >
+        {!isViewerMode && (
+          <div className="toolbar-group toolbar-edit-only">
+            <button
+              type="button"
+              className={`btn ${tool === 'select' ? 'btn-active' : ''}`}
+              aria-pressed={tool === 'select'}
+              aria-label="Select"
+              onClick={() => onToolChange('select')}
+              title="Select and drag waypoints, event markers, or obstacles"
+            >
+              <IconCursor />
+              <span className="toolbar-btn-label">Select</span>
+            </button>
+            <button
+              type="button"
+              className={`btn ${tool === 'add_waypoint' ? 'btn-active' : ''}`}
+              aria-pressed={tool === 'add_waypoint'}
+              aria-label="Waypoint"
+              onClick={() => onToolChange('add_waypoint')}
+              title="Click on field to append a waypoint"
+            >
+              <IconWaypoint />
+              <span className="toolbar-btn-label">Waypoint</span>
+            </button>
+            <button
+              type="button"
+              className={`btn ${tool === 'insert_waypoint' ? 'btn-active' : ''}`}
+              aria-pressed={tool === 'insert_waypoint'}
+              aria-label="Insert"
+              onClick={() => onToolChange('insert_waypoint')}
+              title="Click on a path segment to insert a waypoint mid-path"
+              data-testid="insert-waypoint-tool"
+            >
+              <IconInsert />
+              <span className="toolbar-btn-label">Insert</span>
+            </button>
+            <button
+              type="button"
+              className={`btn ${tool === 'add_obstacle' ? 'btn-active' : ''}`}
+              aria-pressed={tool === 'add_obstacle'}
+              aria-label="Obstacle"
+              onClick={() => onToolChange('add_obstacle')}
+              title="Click on field to place an obstacle"
+            >
+              <IconObstacle />
+              <span className="toolbar-btn-label">Obstacle</span>
+            </button>
+            <button
+              type="button"
+              className={`btn ${tool === 'add_event' ? 'btn-active' : ''}`}
+              aria-pressed={tool === 'add_event'}
+              aria-label="Event"
+              onClick={() => onToolChange('add_event')}
+              title="Click near path to add a draggable action marker"
+            >
+              <IconFlag />
+              <span className="toolbar-btn-label">Event</span>
+            </button>
+            <button
+              type="button"
+              className="btn"
+              aria-label="Reverse"
+              onClick={onReversePath}
+              title="Reverse waypoint order, tangents, zones, and event positions"
+              data-testid="reverse-path-button"
+            >
+              <IconReverse />
+              <span className="toolbar-btn-label">Reverse</span>
+            </button>
+          </div>
+        )}
 
         <div className="toolbar-group">
-          <label className="sr-only" htmlFor="grid-snap-select">
-            Grid snap spacing
-          </label>
-          <select
-            id="grid-snap-select"
-            className="select toolbar-select mono"
-            value={gridSnapM}
-            disabled={isViewerMode}
-            onChange={e => onGridSnapChange(Number(e.target.value) as GridSnapM)}
-            title="Grid snap increment (meters)"
-            data-testid="grid-snap-select"
-          >
-            {GRID_SNAP_OPTIONS.map(opt => (
-              <option key={opt} value={opt}>
-                {opt === 0 ? 'Snap: Off' : `Snap: ${opt.toFixed(2)} m`}
-              </option>
-            ))}
-          </select>
+          {!isViewerMode && (
+            <>
+              <label className="sr-only" htmlFor="grid-snap-select">
+                Grid snap spacing
+              </label>
+              <select
+                id="grid-snap-select"
+                className="select toolbar-select toolbar-edit-only mono"
+                value={gridSnapM}
+                onChange={e =>
+                  onGridSnapChange(Number(e.target.value) as GridSnapM)
+                }
+                title="Grid snap increment (meters)"
+                data-testid="grid-snap-select"
+              >
+                {GRID_SNAP_OPTIONS.map(opt => (
+                  <option key={opt} value={opt}>
+                    {opt === 0 ? 'Snap: Off' : `Snap: ${opt.toFixed(2)} m`}
+                  </option>
+                ))}
+              </select>
 
-          <button
-            type="button"
-            className={`btn ${angleSnap ? 'btn-active' : ''}`}
-            aria-pressed={angleSnap}
-            disabled={isViewerMode}
-            onClick={onToggleAngleSnap}
-            title="Snap heading & tangent drags to 15° increments"
-            data-testid="angle-snap-toggle"
-          >
-            <span className="mono">15°</span>
-          </button>
+              <button
+                type="button"
+                className={`btn toolbar-edit-only ${angleSnap ? 'btn-active' : ''}`}
+                aria-pressed={angleSnap}
+                aria-label="15 degree angle snap"
+                onClick={onToggleAngleSnap}
+                title="Snap heading & tangent drags to 15° increments"
+                data-testid="angle-snap-toggle"
+              >
+                <span className="mono">15°</span>
+              </button>
+            </>
+          )}
 
           {apriltags.length > 0 && (
             <button
               type="button"
               className={`btn ${showAprilTags ? 'btn-active' : ''}`}
               aria-pressed={showAprilTags}
+              aria-label="Toggle AprilTag overlay"
               onClick={onToggleAprilTags}
               title={`Toggle AprilTag field overlay (${apriltags.length} tags)`}
               data-testid="apriltag-toggle"
             >
               <IconTag />
-              <span>Tags</span>
+              <span className="toolbar-btn-label">Tags</span>
             </button>
           )}
 
@@ -706,7 +725,9 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
             data-testid="play-toggle"
           >
             {isPlaying ? <IconPause /> : <IconPlay />}
-            <span>{isPlaying ? 'Pause' : 'Play'}</span>
+            <span className="toolbar-play-label">
+              {isPlaying ? 'Pause' : 'Play'}
+            </span>
           </button>
 
           <label className="sr-only" htmlFor="playback-speed-select">
@@ -729,26 +750,30 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
             ))}
           </select>
 
-          <button
-            type="button"
-            className="btn btn-icon"
-            onClick={onUndo}
-            disabled={!canUndo || isViewerMode}
-            aria-label="Undo"
-            title="Undo (Ctrl+Z)"
-          >
-            <IconUndo />
-          </button>
-          <button
-            type="button"
-            className="btn btn-icon"
-            onClick={onRedo}
-            disabled={!canRedo || isViewerMode}
-            aria-label="Redo"
-            title="Redo (Ctrl+Shift+Z)"
-          >
-            <IconRedo />
-          </button>
+          {!isViewerMode && (
+            <>
+              <button
+                type="button"
+                className="btn btn-icon toolbar-edit-only"
+                onClick={onUndo}
+                disabled={!canUndo}
+                aria-label="Undo"
+                title="Undo (Ctrl+Z)"
+              >
+                <IconUndo />
+              </button>
+              <button
+                type="button"
+                className="btn btn-icon toolbar-edit-only"
+                onClick={onRedo}
+                disabled={!canRedo}
+                aria-label="Redo"
+                title="Redo (Ctrl+Shift+Z)"
+              >
+                <IconRedo />
+              </button>
+            </>
+          )}
           <button
             type="button"
             className="btn btn-icon"
@@ -762,18 +787,20 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
             <IconFit />
           </button>
 
-          <button
-            type="button"
-            className="btn"
-            disabled={stampDisabled}
-            onClick={onRequestStampPose}
-            title={stampTitle}
-            aria-label={`Stamp at robot pose. ${stampTitle}`}
-            data-testid="stamp-pose-button"
-          >
-            <IconStamp />
-            <span>Stamp pose</span>
-          </button>
+          {!isViewerMode && (
+            <button
+              type="button"
+              className="btn toolbar-edit-only"
+              disabled={stampDisabled}
+              onClick={onRequestStampPose}
+              title={stampTitle}
+              aria-label={`Stamp at robot pose. ${stampTitle}`}
+              data-testid="stamp-pose-button"
+            >
+              <IconStamp />
+              <span className="toolbar-btn-label">Stamp pose</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -805,8 +832,15 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
               ? `${cursorField.x_m.toFixed(2)} m, ${cursorField.y_m.toFixed(2)} m`
               : `${(evaluation?.total_length_m ?? 0).toFixed(2)} m · ${robotFootprint.length_m.toFixed(2)}×${robotFootprint.width_m.toFixed(2)} m`}
           </span>
-          <span>
-            {evaluation?.solver_source === 'cpp' ? 'C++ solver' : 'Demo preview'}
+          <span
+            className={isEvalStale ? 'field-hud-stale' : undefined}
+            data-testid="field-hud-solver"
+          >
+            {isEvalStale
+              ? 'Stale (backend offline)'
+              : evaluation?.solver_source === 'cpp'
+                ? 'C++ solver'
+                : 'Demo preview'}
           </span>
         </div>
       </div>

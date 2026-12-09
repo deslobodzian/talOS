@@ -13,6 +13,7 @@ import {
   transformAngleForAlliance,
   transformPointForAlliance,
 } from '../field_math';
+import {resolveEventMarkers} from '../path_helpers';
 import type {
   Alliance,
   AllianceFlip,
@@ -139,12 +140,12 @@ export function hitTestFieldCanvas(params: {
     }
   }
 
-  // 3. Draggable spatial event markers.
-  const markers = evaluation?.markers ?? [];
-  for (let i = 0; i < markers.length; i++) {
-    const c = fieldToCanvas(markers[i].x_m, markers[i].y_m, proj);
+  // 3. Draggable spatial event markers (matched to `spec.events` index).
+  const markers = resolveEventMarkers(spec.events, evaluation);
+  for (const m of markers) {
+    const c = fieldToCanvas(m.x_m, m.y_m, proj);
     if (Math.hypot(px - c.x, py - c.y) <= EVENT_HIT_RADIUS_PX) {
-      return {kind: 'event', index: i, s_m: markers[i].s_m};
+      return {kind: 'event', index: m.specIndex, s_m: m.s_m};
     }
   }
 

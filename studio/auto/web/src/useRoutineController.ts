@@ -2,7 +2,7 @@
 // CRUD (create, duplicate, rename, delete, atomic save with diff preview),
 // `start_pose` editing, step ordering/editing, and Saved vs. Unsaved tracking.
 
-import {useCallback, useMemo, useState} from 'react';
+import {useCallback, useMemo, useRef, useState} from 'react';
 import type {AutoApiClient} from './api_client';
 import {
   computeRoutineHash,
@@ -40,6 +40,65 @@ function hashMapFor(list: readonly RoutineSpec[]): Record<string, string> {
   return map;
 }
 
+export type RoutineSaveMergeOp =
+  | {kind: 'upsert'; savedName: string; renameFrom?: string}
+  | {kind: 'delete'; deletedName: string};
+
+// Merges a routine save/rename/delete response from disk back into the live
+// session list while preserving unsaved edits and newly created unsaved
+// routines in all OTHER routines.
+export function mergeSavedRoutines(
+  prevRoutines: readonly RoutineSpec[],
+  prevSavedHashes: Readonly<Record<string, string>>,
+  diskRoutines: readonly RoutineSpec[],
+  op: RoutineSaveMergeOp,
+): {routines: RoutineSpec[]; savedHashes: Record<string, string>} {
+  const savedHashes = hashMapFor(diskRoutines);
+  const diskByName = new Map(diskRoutines.map(r => [r.name, r]));
+  const placed = new Set<string>();
+  const merged: RoutineSpec[] = [];
+
+  for (const local of prevRoutines) {
+    if (op.kind === 'delete' && local.name === op.deletedName) {
+      continue;
+    }
+    if (
+      op.kind === 'upsert' &&
+      (local.name === op.savedName ||
+        (op.renameFrom !== undefined && local.name === op.renameFrom))
+    ) {
+      if (!placed.has(op.savedName)) {
+        merged.push(diskByName.get(op.savedName) ?? local);
+        placed.add(op.savedName);
+      }
+      continue;
+    }
+    const prevHash = prevSavedHashes[local.name];
+    const isUnsavedOrDirty =
+      prevHash === undefined || computeRoutineHash(local) !== prevHash;
+    if (isUnsavedOrDirty) {
+      merged.push(local);
+      placed.add(local.name);
+    } else {
+      const diskCopy = diskByName.get(local.name);
+      if (diskCopy) {
+        merged.push(diskCopy);
+        placed.add(local.name);
+      }
+    }
+  }
+
+  for (const diskR of diskRoutines) {
+    if (op.kind === 'delete' && diskR.name === op.deletedName) continue;
+    if (!placed.has(diskR.name)) {
+      merged.push(diskR);
+      placed.add(diskR.name);
+    }
+  }
+
+  return {routines: merged, savedHashes};
+}
+
 export function useRoutineController(params: UseRoutineControllerParams) {
   const {
     activeClient,
@@ -62,6 +121,11 @@ export function useRoutineController(params: UseRoutineControllerParams) {
   const [isSavingRoutine, setIsSavingRoutine] = useState(false);
   const [saveDialogOpen, setSaveDialogOpen] = useState(false);
 
+  const routinesRef = useRef(routines);
+  routinesRef.current = routines;
+  const savedHashesRef = useRef(savedRoutineHashes);
+  savedHashesRef.current = savedRoutineHashes;
+
   const initFromProject = useCallback((loaded: ProjectResponse) => {
     setRoutines(loaded.routines);
     setSavedRoutineHashes(hashMapFor(loaded.routines));
@@ -79,17 +143,24 @@ export function useRoutineController(params: UseRoutineControllerParams) {
 
   const applySavedResponse = (
     res: RoutineSaveSuccessResponse,
+    op: RoutineSaveMergeOp,
     preferredName?: string,
     fallbackIdx = 0,
   ) => {
-    setRoutines(res.routines);
-    setSavedRoutineHashes(hashMapFor(res.routines));
+    const merged = mergeSavedRoutines(
+      routinesRef.current,
+      savedHashesRef.current,
+      res.routines,
+      op,
+    );
+    setRoutines(merged.routines);
+    setSavedRoutineHashes(merged.savedHashes);
     if (preferredName) {
-      const idx = res.routines.findIndex(r => r.name === preferredName);
+      const idx = merged.routines.findIndex(r => r.name === preferredName);
       setActiveRoutineIndex(idx >= 0 ? idx : fallbackIdx);
     } else {
       setActiveRoutineIndex(
-        Math.max(0, Math.min(fallbackIdx, res.routines.length - 1)),
+        Math.max(0, Math.min(fallbackIdx, merged.routines.length - 1)),
       );
     }
     onTomlSaved(res);
@@ -105,6 +176,7 @@ export function useRoutineController(params: UseRoutineControllerParams) {
       label: 'Routine name',
       initialValue: suggested,
       confirmLabel: 'Create routine',
+      hint: 'Bare TOML key: letters, digits, underscores, or hyphens (no dots).',
       onSubmit: raw => {
         const name = uniqueRoutineName(raw, routines);
         const defaultStep = activeSpec ? `mpcc ${activeSpec.name}` : 'wait 0.5';
@@ -143,15 +215,25 @@ export function useRoutineController(params: UseRoutineControllerParams) {
     if (!activeRoutine) return;
     const oldName = activeRoutine.name;
     const targetRoutine = activeRoutine;
+    const targetIdx = activeRoutineIndex;
     dialogs.openPrompt({
       title: 'Rename routine',
       label: 'New routine name',
       initialValue: oldName,
       confirmLabel: 'Rename',
+      hint: 'Bare TOML key: letters, digits, underscores, or hyphens (no dots).',
       onSubmit: async raw => {
         const nextName = sanitizeIdentifier(raw, oldName);
         if (nextName === oldName) return;
-        if (!isDemo && savedRoutineHashes[oldName]) {
+        if (
+          routinesRef.current.some(
+            (r, i) => i !== targetIdx && r.name === nextName,
+          )
+        ) {
+          onSaveError(`A routine named "${nextName}" already exists.`);
+          return;
+        }
+        if (!isDemo && savedHashesRef.current[oldName]) {
           try {
             const res = await activeClient.saveRoutine({
               name: nextName,
@@ -165,7 +247,11 @@ export function useRoutineController(params: UseRoutineControllerParams) {
               onSaveError(res.error);
               return;
             }
-            applySavedResponse(res, nextName);
+            applySavedResponse(
+              res,
+              {kind: 'upsert', savedName: nextName, renameFrom: oldName},
+              nextName,
+            );
             return;
           } catch (err) {
             onSaveError(err instanceof Error ? err.message : 'Rename failed');
@@ -174,9 +260,9 @@ export function useRoutineController(params: UseRoutineControllerParams) {
         }
         setRoutines(prev => {
           const next = prev.slice();
-          if (next[activeRoutineIndex]) {
-            next[activeRoutineIndex] = {
-              ...next[activeRoutineIndex],
+          if (next[targetIdx]) {
+            next[targetIdx] = {
+              ...next[targetIdx],
               name: nextName,
             };
           }
@@ -197,7 +283,7 @@ export function useRoutineController(params: UseRoutineControllerParams) {
         : `Remove routine "${targetName}" from autonomous.toml?`,
       confirmLabel: 'Delete routine',
       onConfirm: async () => {
-        if (!isDemo && savedRoutineHashes[targetName]) {
+        if (!isDemo && savedHashesRef.current[targetName]) {
           try {
             const res = await activeClient.saveRoutine({
               name: targetName,
@@ -208,7 +294,12 @@ export function useRoutineController(params: UseRoutineControllerParams) {
               onSaveError(res.error);
               return;
             }
-            applySavedResponse(res, undefined, delIdx);
+            applySavedResponse(
+              res,
+              {kind: 'delete', deletedName: targetName},
+              undefined,
+              delIdx,
+            );
             onSelect(null);
             return;
           } catch (err) {
@@ -225,11 +316,12 @@ export function useRoutineController(params: UseRoutineControllerParams) {
 
   const handleConfirmSaveRoutine = async () => {
     if (!activeRoutine || isDemo) return;
+    const targetName = activeRoutine.name;
     setIsSavingRoutine(true);
     onSaveError(null);
     try {
       const res = await activeClient.saveRoutine({
-        name: activeRoutine.name,
+        name: targetName,
         steps: activeRoutine.steps,
         start_pose: activeRoutine.start_pose,
         op: 'upsert',
@@ -240,7 +332,12 @@ export function useRoutineController(params: UseRoutineControllerParams) {
         setSaveDialogOpen(false);
         return;
       }
-      applySavedResponse(res, activeRoutine.name, activeRoutineIndex);
+      applySavedResponse(
+        res,
+        {kind: 'upsert', savedName: targetName},
+        targetName,
+        activeRoutineIndex,
+      );
       setSaveDialogOpen(false);
     } catch (err) {
       onSaveError(err instanceof Error ? err.message : 'Save routine failed');

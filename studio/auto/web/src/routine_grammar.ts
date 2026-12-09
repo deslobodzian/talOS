@@ -62,12 +62,18 @@ export const MIN_COMPOUND_BRANCHES = 2;
 export const MAX_COMPOUND_BRANCHES = 4;
 
 const IDENT_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
+const BARE_ROUTINE_NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9_-]*$/;
 const NAMING_SEGMENT_RE = /^[a-z](?:[a-z0-9]|_(?=[a-z0-9]))*$/;
 const MAX_NAMING_SEGMENT_LEN = 24;
 const STRICT_POS_NUM_RE = /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+const CONTROL_CHAR_RE = /[\x00-\x08\x0a-\x1f\x7f]/;
 
 export function isValidRoutineIdentifier(token: string): boolean {
   return IDENT_RE.test(token);
+}
+
+export function isValidBareRoutineKey(token: string): boolean {
+  return BARE_ROUTINE_NAME_RE.test(token);
 }
 
 export function isValidNamingSegment(token: string): boolean {
@@ -102,6 +108,12 @@ interface ParseResult {
 }
 
 function parseStepWithError(raw: string, allowCompound: boolean): ParseResult {
+  if (CONTROL_CHAR_RE.test(raw)) {
+    return {
+      step: null,
+      error: 'Step cannot contain newlines or control characters',
+    };
+  }
   const trimmed = raw.trim();
   if (!trimmed) return {step: null, error: 'Step cannot be empty'};
 
@@ -442,7 +454,22 @@ export function validateRoutineSteps(
 }
 
 function escapeTomlString(s: string): string {
-  return s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  let out = '';
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    const code = s.charCodeAt(i);
+    if (ch === '\\') out += '\\\\';
+    else if (ch === '"') out += '\\"';
+    else if (ch === '\n') out += '\\n';
+    else if (ch === '\r') out += '\\r';
+    else if (ch === '\t') out += '\\t';
+    else if (code < 0x20 || code === 0x7f) {
+      out += `\\u${code.toString(16).padStart(4, '0')}`;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
 }
 
 export function formatRoutineTomlSnippet(
@@ -606,6 +633,12 @@ export function validateAndDiffRoutine(
   ctx: RoutineValidationContext,
 ): RoutineValidateResponse {
   const {errors, warnings} = validateRoutineStepsWithWarnings(steps, ctx);
+  if (!isValidBareRoutineKey(name)) {
+    errors.unshift({
+      step_index: -1,
+      message: `Routine name "${name}" must be a bare TOML key ([A-Za-z0-9_-]+, starting with letter/digit/underscore, no dots)`,
+    });
+  }
   const toml_snippet = formatRoutineTomlSnippet(name, steps, startPose);
   const patched = patchAutonomousTomlPreservingComments(
     autonomousTomlText,

@@ -6,13 +6,15 @@ import {useCallback, useMemo, useRef, useState} from 'react';
 import type {AutoApiClient} from './api_client';
 import {
   createStarterPathSpec,
-  sanitizeIdentifier,
+  insertEventSorted,
+  sanitizePathStem,
   serializePathForExport,
   uniqueTrajectoryFilePath,
 } from './path_helpers';
 import {parsePathJson, pathSpecHash} from './path_schema';
 import type {
   NamedPose,
+  PathRenameSuccessResponse,
   ProjectPathEntry,
   ProjectResponse,
   Selection,
@@ -20,6 +22,57 @@ import type {
 } from './types';
 
 const HISTORY_LIMIT = 80;
+
+// Computes the authoritative saved on-disk hash after `/api/path/rename`.
+// Never hashes unsaved in-memory edits, so renaming a dirty path preserves
+// its `Unsaved` status until the user explicitly saves.
+export function computeRenamedSavedHash(
+  wasDirty: boolean,
+  updatedSpec: SpatialPathSpec,
+  res: PathRenameSuccessResponse,
+): string {
+  if (res.canonical_json) {
+    try {
+      return pathSpecHash(parsePathJson(res.canonical_json));
+    } catch {
+      // Fall through to sha256 / clean hash if server JSON cannot be parsed.
+    }
+  }
+  return wasDirty ? res.sha256 : pathSpecHash(updatedSpec);
+}
+
+// Applies an in-memory rename for a path that has never been written to disk
+// (`savedHashes[targetIdx] === ''`), avoiding a 404 from `/api/path/rename`.
+export function renameUnsavedPathEntry(
+  paths: readonly ProjectPathEntry[],
+  targetIdx: number,
+  rawName: string,
+): {ok: true; paths: ProjectPathEntry[]} | {ok: false; error: string} {
+  const cur = paths[targetIdx];
+  if (!cur) return {ok: false, error: 'Path entry not found'};
+  const fallback = sanitizePathStem(cur.spec.name, 'custom_path');
+  const nextName = sanitizePathStem(rawName, fallback);
+  const toFilePath = `trajectories/${nextName}.path.json`;
+  if (
+    paths.some(
+      (p, i) =>
+        i !== targetIdx &&
+        (p.file_path === toFilePath || p.spec.name === nextName),
+    )
+  ) {
+    return {ok: false, error: `A path named "${nextName}" already exists.`};
+  }
+  const updatedSpec: SpatialPathSpec = {...cur.spec, name: nextName};
+  const nextPaths = paths.slice();
+  nextPaths[targetIdx] = {
+    name: nextName,
+    file_path: toFilePath,
+    sha256: pathSpecHash(updatedSpec),
+    canonical_json: undefined,
+    spec: updatedSpec,
+  };
+  return {ok: true, paths: nextPaths};
+}
 
 export interface DialogCallbacks {
   openConfirm: (cfg: {
@@ -73,6 +126,8 @@ export function usePathController(params: UsePathControllerParams) {
 
   const pathsRef = useRef(paths);
   pathsRef.current = paths;
+  const savedHashesRef = useRef(savedHashes);
+  savedHashesRef.current = savedHashes;
 
   const initFromProject = useCallback((loaded: ProjectResponse) => {
     setPaths(loaded.paths);
@@ -267,15 +322,39 @@ export function usePathController(params: UsePathControllerParams) {
     if (!activeEntry || isDemo) return;
     const fromEntry = activeEntry;
     const targetIdx = activePathIndex;
+    const isUnsavedNew = savedHashesRef.current[targetIdx] === '';
     dialogs.openPrompt({
       title: 'Rename path file',
       label: 'New path name',
       initialValue: fromEntry.spec.name,
       confirmLabel: 'Rename path',
-      hint: `Renames ${fromEntry.file_path} inside trajectories/ on disk.`,
+      hint: isUnsavedNew
+        ? 'Lowercase [a-z][a-z0-9_]* — renames this unsaved path in memory before saving.'
+        : `Lowercase [a-z][a-z0-9_]* — renames ${fromEntry.file_path} inside trajectories/ on disk.`,
       onSubmit: async raw => {
-        const nextName = sanitizeIdentifier(raw, fromEntry.spec.name);
+        if (savedHashesRef.current[targetIdx] === '') {
+          const renamed = renameUnsavedPathEntry(pathsRef.current, targetIdx, raw);
+          if (!renamed.ok) {
+            onSaveError(renamed.error);
+            return;
+          }
+          setPaths(renamed.paths);
+          onSaveError(null);
+          return;
+        }
+        const fallback = sanitizePathStem(fromEntry.spec.name, 'custom_path');
+        const nextName = sanitizePathStem(raw, fallback);
         const toFilePath = `trajectories/${nextName}.path.json`;
+        if (
+          toFilePath === fromEntry.file_path &&
+          nextName === fromEntry.spec.name
+        ) {
+          return;
+        }
+        const curBefore = pathsRef.current[targetIdx];
+        const wasDirty = curBefore
+          ? pathSpecHash(curBefore.spec) !== savedHashesRef.current[targetIdx]
+          : false;
         try {
           const res = await activeClient.renamePath({
             from_file_path: fromEntry.file_path,
@@ -287,26 +366,32 @@ export function usePathController(params: UsePathControllerParams) {
             onSaveError(res.error);
             return;
           }
+          const latestCur = pathsRef.current[targetIdx];
+          const updatedSpec: SpatialPathSpec = latestCur
+            ? {...latestCur.spec, name: res.name}
+            : {...fromEntry.spec, name: res.name};
+          const nextSavedHash = computeRenamedSavedHash(
+            wasDirty,
+            updatedSpec,
+            res,
+          );
           setPaths(prev => {
             const next = prev.slice();
             const cur = next[targetIdx];
             if (!cur) return prev;
-            const updatedSpec = {...cur.spec, name: res.name};
+            const nextSpec = {...cur.spec, name: res.name};
             next[targetIdx] = {
               name: res.name,
               file_path: res.to_file_path,
-              sha256: res.sha256,
-              canonical_json: res.canonical_json,
-              spec: updatedSpec,
+              sha256: wasDirty ? pathSpecHash(nextSpec) : res.sha256,
+              canonical_json: wasDirty ? undefined : res.canonical_json,
+              spec: nextSpec,
             };
             return next;
           });
           setSavedHashes(prev => {
             const next = prev.slice();
-            const curSpec = pathsRef.current[targetIdx]?.spec;
-            if (curSpec) {
-              next[targetIdx] = pathSpecHash({...curSpec, name: res.name});
-            }
+            next[targetIdx] = nextSavedHash;
             return next;
           });
           if (typeof res.config_sha256 === 'string') {
@@ -382,7 +467,7 @@ export function usePathController(params: UsePathControllerParams) {
 
   const handleImportChoreoText = async (text: string, fileName: string) => {
     setImportError(null);
-    const stem = sanitizeIdentifier(fileName, 'choreo_path');
+    const stem = sanitizePathStem(fileName, 'choreo_path');
     try {
       const res = await activeClient.importChoreo({
         choreo_json: text,
@@ -460,19 +545,18 @@ export function usePathController(params: UsePathControllerParams) {
   };
 
   const handlePlaceActionOnPath = (actionName: string, scrubS: number) => {
-    const nextIdx = activeSpec?.events.length ?? 0;
+    const existing = activeSpec?.events ?? [];
+    const newEvent = {
+      name: `${actionName}_${existing.length + 1}`,
+      s_m: Number(scrubS.toFixed(2)),
+      action: actionName,
+    };
+    const {index: sortedIdx} = insertEventSorted(existing, newEvent);
     mutateActiveSpec(prev => ({
       ...prev,
-      events: [
-        ...prev.events,
-        {
-          name: `${actionName}_${nextIdx + 1}`,
-          s_m: Number(scrubS.toFixed(2)),
-          action: actionName,
-        },
-      ],
+      events: insertEventSorted(prev.events, newEvent).events,
     }));
-    onSelect({kind: 'event', index: nextIdx});
+    onSelect({kind: 'event', index: sortedIdx});
   };
 
   const requestDeletePathSelection = (sel: Exclude<Selection, null | {kind: 'step'; index: number}>) => {

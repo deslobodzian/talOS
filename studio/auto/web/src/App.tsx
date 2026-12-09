@@ -34,7 +34,11 @@ import {
   reversePathSpec,
   transformPoseForAlliance,
 } from './field_math';
-import {insertWaypointAfter} from './path_helpers';
+import {
+  formatDemoBannerCopy,
+  insertWaypointAfter,
+  normalizeManifestTarget,
+} from './path_helpers';
 import {
   evaluateStampEligibility,
   PitTelemetryClient,
@@ -95,6 +99,7 @@ export const App: React.FC<AppProps> = ({
   const [project, setProject] = useState<ProjectResponse | null>(null);
   const [backendError, setBackendError] = useState<string | null>(null);
   const [reconnectAttempt, setReconnectAttempt] = useState(0);
+  const [reconnectEpoch, setReconnectEpoch] = useState(0);
   const [saveError, setSaveError] = useState<string | null>(null);
 
   const [alliance, setAlliance] = useState<Alliance>('blue');
@@ -144,6 +149,7 @@ export const App: React.FC<AppProps> = ({
   } | null>(null);
 
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prevBackendErrorRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
   const resetScrubRef = useRef<() => void>(() => {});
 
@@ -226,9 +232,19 @@ export const App: React.FC<AppProps> = ({
     dynamicsOverride,
     isPlaying,
     playbackSpeed,
+    reconnectEpoch,
     onBackendError: setBackendError,
   });
   resetScrubRef.current = resetScrub;
+
+  // Increment `reconnectEpoch` whenever `backendError` clears so evaluators
+  // immediately re-run with current alliance, flip, spec, and routine state.
+  useEffect(() => {
+    if (prevBackendErrorRef.current !== null && backendError === null) {
+      setReconnectEpoch(e => e + 1);
+    }
+    prevBackendErrorRef.current = backendError;
+  }, [backendError]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -430,9 +446,10 @@ export const App: React.FC<AppProps> = ({
   }, [alliance, commitStampedWaypoint, flip, project, telemetry]);
 
   const handleCheckManifest = async (target: string) => {
+    const normalized = normalizeManifestTarget(target);
     setManifestLoading(true);
     try {
-      const res = await activeClient.getRobotManifest(target);
+      const res = await activeClient.getRobotManifest(normalized);
       if (mountedRef.current) setManifestResult(res);
     } catch (err) {
       if (mountedRef.current) {
@@ -457,6 +474,7 @@ export const App: React.FC<AppProps> = ({
         hasBackendError={backendError !== null}
         isDirty={pathCtrl.isActiveDirty}
         isRoutineDirty={routineCtrl.isRoutineDirty}
+        hasRoutineErrors={Boolean(routineValidation && !routineValidation.ok)}
         isSaving={pathCtrl.isSaving}
         cycleDurationS={evaluation ? evaluation.duration_s : null}
         routineDurationS={routineEval ? routineEval.total_duration_s : null}
@@ -476,17 +494,18 @@ export const App: React.FC<AppProps> = ({
       />
 
       <div className="banner-stack">
-        {isDemo && !backendError && (
-          <div className="banner" data-tone="info" data-testid="demo-mode-banner">
-            <div className="banner-copy">
-              <span>
-                <strong>Demo mode — local C++ solver not attached.</strong>{' '}
-                Showing deterministic offline preview; use Export JSON to save
-                files locally.
-              </span>
+        {isDemo && !backendError && (() => {
+          const demoCopy = formatDemoBannerCopy(evaluation?.solver_source);
+          return (
+            <div className="banner" data-tone="info" data-testid="demo-mode-banner">
+              <div className="banner-copy">
+                <span>
+                  <strong>{demoCopy.lead}</strong> {demoCopy.detail}
+                </span>
+              </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
 
         {backendError && (
           <div
@@ -688,6 +707,7 @@ export const App: React.FC<AppProps> = ({
               canUndo={pathCtrl.canUndo}
               canRedo={pathCtrl.canRedo}
               isViewerMode={isViewerMode}
+              isEvalStale={backendError !== null}
               showLiveTrail={showLiveTrail}
               telemetry={telemetry}
               telemetryClient={telemetryClient}
@@ -712,6 +732,8 @@ export const App: React.FC<AppProps> = ({
 
             <TractionStrip
               evaluation={evaluation}
+              events={pathCtrl.activeSpec.events}
+              isStale={backendError !== null}
               scrubS={scrubS}
               scrubT={scrubT}
               theme={theme}
@@ -735,6 +757,7 @@ export const App: React.FC<AppProps> = ({
             alliance={alliance}
             selection={selection}
             isViewerMode={isViewerMode}
+            onSelect={setSelection}
             onMutateSpec={pathCtrl.mutateActiveSpec}
             onDynamicsOverrideChange={setDynamicsOverride}
             onInsertWaypointAfter={idx => {

@@ -1,22 +1,55 @@
 // Pure workspace path & routine helpers shared by App and inspector controls.
 
-import {lerpAngleRad} from './field_math';
+import {clamp, lerpAngleRad, sampleAtArcLength} from './field_math';
 import {canonicalizePathSpec, sha256Hex} from './path_schema';
 import {formatRoutineTomlSnippet} from './routine_grammar';
 import type {
+  EvaluateSuccessResponse,
   ProjectPathEntry,
   RoutineSpec,
+  SpatialEventMarker,
   SpatialPathSpec,
   SpatialWaypoint,
 } from './types';
 
+const BARE_TOML_KEY_RE = /^[A-Za-z0-9_][A-Za-z0-9_-]*$/;
+const MAX_PATH_STEM_LEN = 24;
+const EVENT_MATCH_EPS_M = 1e-2;
+
+export function isValidBareRoutineName(name: string): boolean {
+  return BARE_TOML_KEY_RE.test(name);
+}
+
+// Sanitizes a bare TOML routine identifier (`[A-Za-z0-9_][A-Za-z0-9_-]*`, no `.`).
 export function sanitizeIdentifier(raw: string, fallback: string): string {
   const cleaned = raw
     .trim()
     .replace(/\.path\.json$/i, '')
     .replace(/\.traj$/i, '')
-    .replace(/[^A-Za-z0-9_.-]+/g, '_')
+    .replace(/[^A-Za-z0-9_-]+/g, '_')
     .replace(/^[^A-Za-z0-9_]+/, '');
+  if (!cleaned || !/[A-Za-z0-9]/.test(cleaned)) return fallback;
+  return cleaned;
+}
+
+// Sanitizes a trajectory path stem to lowercase `NAMING.md`-compatible
+// `[a-z](?:[a-z0-9]|_(?=[a-z0-9]))*` (max 24 chars) so `[trajectories]`
+// registration succeeds under `CheckSegmentName`.
+export function sanitizePathStem(
+  raw: string,
+  fallback = 'custom_path',
+): string {
+  const cleaned = raw
+    .trim()
+    .replace(/\.path\.json$/i, '')
+    .replace(/\.traj$/i, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^[^a-z]+/, '')
+    .replace(/_+$/, '')
+    .slice(0, MAX_PATH_STEM_LEN)
+    .replace(/_+$/, '');
   return cleaned || fallback;
 }
 
@@ -26,12 +59,16 @@ export function uniqueTrajectoryFilePath(
 ): {name: string; filePath: string} {
   const takenFiles = new Set(existing.map(p => p.file_path));
   const takenNames = new Set(existing.map(p => p.spec.name));
-  const cleanStem = sanitizeIdentifier(baseStem, 'custom_path');
+  const cleanStem = sanitizePathStem(baseStem, 'custom_path');
   let candidateName = cleanStem;
   let candidatePath = `trajectories/${candidateName}.path.json`;
   let suffix = 2;
   while (takenFiles.has(candidatePath) || takenNames.has(candidateName)) {
-    candidateName = `${cleanStem}_${suffix++}`;
+    const suffixText = `_${suffix++}`;
+    const prefix = cleanStem
+      .slice(0, Math.max(1, MAX_PATH_STEM_LEN - suffixText.length))
+      .replace(/_+$/, '');
+    candidateName = `${prefix || 'p'}${suffixText}`;
     candidatePath = `trajectories/${candidateName}.path.json`;
   }
   return {name: candidateName, filePath: candidatePath};
@@ -49,6 +86,150 @@ export function uniqueRoutineName(
     candidate = `${clean}_${suffix++}`;
   }
   return candidate;
+}
+
+export function applyWaypointStopToggle(
+  wp: SpatialWaypoint,
+  stop: boolean,
+): SpatialWaypoint {
+  return stop
+    ? {...wp, stop: true}
+    : {...wp, stop: false, stop_dwell_s: undefined};
+}
+
+export function insertEventSorted(
+  events: readonly SpatialEventMarker[],
+  nextEvent: SpatialEventMarker,
+): {events: SpatialEventMarker[]; index: number} {
+  const tagged = [
+    ...events.map((ev, origIdx) => ({ev, origIdx, isTarget: false})),
+    {ev: nextEvent, origIdx: events.length, isTarget: true},
+  ];
+  tagged.sort((a, b) => a.ev.s_m - b.ev.s_m || a.origIdx - b.origIdx);
+  return {
+    events: tagged.map(t => t.ev),
+    index: tagged.findIndex(t => t.isTarget),
+  };
+}
+
+export function updateEventSorted(
+  events: readonly SpatialEventMarker[],
+  index: number,
+  patch: Partial<SpatialEventMarker>,
+): {events: SpatialEventMarker[]; index: number} {
+  if (index < 0 || index >= events.length) {
+    return {events: events.slice(), index};
+  }
+  const tagged = events.map((ev, origIdx) => ({
+    ev: origIdx === index ? {...ev, ...patch} : ev,
+    origIdx,
+    isTarget: origIdx === index,
+  }));
+  tagged.sort((a, b) => a.ev.s_m - b.ev.s_m || a.origIdx - b.origIdx);
+  return {
+    events: tagged.map(t => t.ev),
+    index: tagged.findIndex(t => t.isTarget),
+  };
+}
+
+export interface ResolvedEventMarker {
+  specIndex: number;
+  name: string;
+  action: string;
+  s_m: number;
+  t_s: number;
+  x_m: number;
+  y_m: number;
+}
+
+// Resolves each `spec.events[i]` to its exact evaluated field pose & timestamp
+// while preserving its stable `specIndex` into `spec.events`, even when
+// `evaluation.markers` is `s_m`-sorted or lags behind during live drag.
+export function resolveEventMarkers(
+  events: readonly SpatialEventMarker[],
+  evaluation: EvaluateSuccessResponse | null,
+): ResolvedEventMarker[] {
+  if (!evaluation || events.length === 0) return [];
+  const totalLen = Math.max(0, evaluation.total_length_m);
+  const samples = evaluation.samples;
+  const evalMarkers = evaluation.markers;
+  const usedEval = new Set<number>();
+  const resolved: ResolvedEventMarker[] = [];
+
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i];
+    const clampedS = totalLen > 0 ? clamp(ev.s_m, 0, totalLen) : Math.max(0, ev.s_m);
+
+    let matchedIdx = -1;
+    let bestDiff = Infinity;
+    for (let j = 0; j < evalMarkers.length; j++) {
+      if (usedEval.has(j)) continue;
+      const m = evalMarkers[j];
+      if (m.name !== ev.name || m.action !== ev.action) continue;
+      const diff = Math.abs(m.s_m - clampedS);
+      if (diff <= EVENT_MATCH_EPS_M && diff < bestDiff) {
+        bestDiff = diff;
+        matchedIdx = j;
+      }
+    }
+
+    if (matchedIdx >= 0) {
+      usedEval.add(matchedIdx);
+      const m = evalMarkers[matchedIdx];
+      resolved.push({
+        specIndex: i,
+        name: ev.name,
+        action: ev.action,
+        s_m: m.s_m,
+        t_s: m.t_s,
+        x_m: m.x_m,
+        y_m: m.y_m,
+      });
+      continue;
+    }
+
+    const sp = sampleAtArcLength(samples, clampedS);
+    if (!sp) continue;
+    resolved.push({
+      specIndex: i,
+      name: ev.name,
+      action: ev.action,
+      s_m: clampedS,
+      t_s: sp.t_s,
+      x_m: sp.x_m,
+      y_m: sp.y_m,
+    });
+  }
+
+  return resolved;
+}
+
+// Normalizes `ws://host:port/...`, `wss://...`, `http://...`, `https://...`,
+// or `host:port/path` down to bare `host:port` required by `/api/robot/manifest`.
+export function normalizeManifestTarget(raw: string): string {
+  let s = raw.trim();
+  if (!s) return '';
+  s = s.replace(/^(?:wss?|https?):\/\//i, '');
+  const cut = s.search(/[/?#]/);
+  if (cut >= 0) s = s.slice(0, cut);
+  return s.trim();
+}
+
+export function formatDemoBannerCopy(
+  solverSource: 'cpp' | 'demo_preview' | undefined,
+): {lead: string; detail: string} {
+  if (solverSource === 'cpp') {
+    return {
+      lead: 'Demo mode (read-only)',
+      detail:
+        '— local C++ physics solver active. Open a robot workspace to save paths and routines.',
+    };
+  }
+  return {
+    lead: 'Demo mode — local C++ solver not attached.',
+    detail:
+      'Showing deterministic offline preview; use Export JSON to save files locally.',
+  };
 }
 
 export function createStarterPathSpec(name: string): SpatialPathSpec {

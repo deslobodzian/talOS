@@ -26,6 +26,7 @@ export interface HeaderBarProps {
   hasBackendError: boolean;
   isDirty: boolean;
   isRoutineDirty?: boolean;
+  hasRoutineErrors?: boolean;
   isSaving: boolean;
   cycleDurationS: number | null;
   routineDurationS?: number | null;
@@ -115,6 +116,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   hasBackendError,
   isDirty,
   isRoutineDirty = false,
+  hasRoutineErrors = false,
   isSaving,
   cycleDurationS,
   routineDurationS = null,
@@ -251,8 +253,13 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           <button
             type="button"
             className="btn"
+            disabled={hasRoutineErrors}
             onClick={onSaveRoutine}
-            title="Preview diff and save autonomous.toml"
+            title={
+              hasRoutineErrors
+                ? 'Fix routine errors before saving autonomous.toml.'
+                : 'Preview diff and save autonomous.toml'
+            }
             data-testid="header-save-routine-button"
           >
             <IconSave />
@@ -261,16 +268,29 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
         )}
       </div>
 
-      <div className="cycle-readout" aria-label="Autonomous cycle time">
+      <div
+        className="cycle-readout"
+        data-stale={hasBackendError || undefined}
+        aria-label="Autonomous cycle time"
+      >
         <span
           className="cycle-value"
-          data-tone={tone}
+          data-tone={hasBackendError ? 'warn' : tone}
           data-testid="cycle-time-value"
         >
           {formattedCycleNum}
           <span className="cycle-unit">s</span>
         </span>
         <div className="cycle-meta">
+          {hasBackendError && (
+            <span
+              className="status-tag"
+              data-tone="warn"
+              data-testid="cycle-time-stale"
+            >
+              Stale
+            </span>
+          )}
           <span className="cycle-sub mono">
             of 15.00 s{routineEstimated ? ' (est.)' : ''}
           </span>

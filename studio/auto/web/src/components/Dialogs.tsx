@@ -4,6 +4,7 @@
 
 import React, {useEffect, useRef, useState} from 'react';
 import {RAD_TO_DEG} from '../field_math';
+import {normalizeManifestTarget} from '../path_helpers';
 import type {
   AllianceFlip,
   Pose2D,
@@ -484,7 +485,7 @@ export const PitOverlayDialog: React.FC<PitOverlayDialogProps> = ({
             type="button"
             className="btn"
             disabled={manifestLoading}
-            onClick={() => onCheckManifest(target)}
+            onClick={() => onCheckManifest(normalizeManifestTarget(target))}
             data-testid="pit-manifest-button"
           >
             {manifestLoading ? 'Checking…' : 'Check robot manifest'}

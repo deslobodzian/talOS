@@ -21,6 +21,14 @@ import type {
 const EVAL_DEBOUNCE_MS = 30;
 const MAX_FRAME_DT_S = 0.1;
 
+export function computePathsValidationSignature(
+  paths: readonly ProjectPathEntry[],
+): string {
+  return paths
+    .map(p => `${p.name}:${p.file_path}:${p.canonical_json ? p.sha256 : ''}`)
+    .join('|');
+}
+
 export interface UseAutoEvaluatorsParams {
   activeClient: AutoApiClient;
   activeSpec: SpatialPathSpec | null;
@@ -31,6 +39,7 @@ export interface UseAutoEvaluatorsParams {
   dynamicsOverride: Partial<DynamicsSummary>;
   isPlaying: boolean;
   playbackSpeed: PlaybackSpeed;
+  reconnectEpoch?: number;
   onBackendError: (msg: string | null) => void;
 }
 
@@ -58,8 +67,11 @@ export function useAutoEvaluators(
     dynamicsOverride,
     isPlaying,
     playbackSpeed,
+    reconnectEpoch = 0,
     onBackendError,
   } = params;
+
+  const pathsValidationSig = computePathsValidationSignature(paths);
 
   const [evaluation, setEvaluation] = useState<EvaluateSuccessResponse | null>(
     null,
@@ -147,7 +159,15 @@ export function useAutoEvaluators(
       clearTimeout(timer);
       ac.abort();
     };
-  }, [activeClient, activeSpec, alliance, dynamicsOverride, flip, onBackendError]);
+  }, [
+    activeClient,
+    activeSpec,
+    alliance,
+    dynamicsOverride,
+    flip,
+    onBackendError,
+    reconnectEpoch,
+  ]);
 
   // 2. Validate active routine with `allow_unregistered_actions: true`.
   useEffect(() => {
@@ -180,7 +200,13 @@ export function useAutoEvaluators(
       }
     })();
     return () => ac.abort();
-  }, [activeClient, activeRoutine, onBackendError]);
+  }, [
+    activeClient,
+    activeRoutine,
+    onBackendError,
+    pathsValidationSig,
+    reconnectEpoch,
+  ]);
 
   // 3. Evaluate full routine (total duration, step timings, ghost segments, discontinuities).
   useEffect(() => {
@@ -229,6 +255,7 @@ export function useAutoEvaluators(
     dynamicsOverride,
     flip,
     paths,
+    reconnectEpoch,
   ]);
 
   // 4. Time-accurate playback loop in real seconds `scrubT` (naturally pausing

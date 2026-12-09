@@ -615,18 +615,24 @@ export function evaluatePathOffline(
     }
   }
 
-  const markers: EvaluatedMarker[] = spec.events.map(ev => {
-    const clampedS = clamp(ev.s_m, 0, totalLength);
-    const s = sampleAtArcLength(samples, clampedS);
-    return {
-      name: ev.name,
-      s_m: clampedS,
-      t_s: s?.t_s ?? 0,
-      x_m: s?.x_m ?? 0,
-      y_m: s?.y_m ?? 0,
-      action: ev.action,
-    };
-  });
+  const markers: EvaluatedMarker[] = spec.events
+    .map((ev, origIdx) => {
+      const clampedS = clamp(ev.s_m, 0, totalLength);
+      const s = sampleAtArcLength(samples, clampedS);
+      return {
+        origIdx,
+        marker: {
+          name: ev.name,
+          s_m: clampedS,
+          t_s: s?.t_s ?? 0,
+          x_m: s?.x_m ?? 0,
+          y_m: s?.y_m ?? 0,
+          action: ev.action,
+        },
+      };
+    })
+    .sort((a, b) => a.marker.s_m - b.marker.s_m || a.origIdx - b.origIdx)
+    .map(entry => entry.marker);
 
   const robotRadius = ROBOT_HALF_LENGTH_M * Math.SQRT2 * 0.88;
   const obstacles: EvaluatedObstacle[] = spec.obstacles.map(obs => {

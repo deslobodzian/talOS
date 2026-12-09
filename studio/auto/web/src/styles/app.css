@@ -85,6 +85,11 @@ textarea {
     color var(--dur-fast) var(--ease-out);
 }
 
+.btn svg,
+.warning-chip svg {
+  flex-shrink: 0;
+}
+
 .btn:hover:not(:disabled) {
   background: var(--surface-hover);
   border-color: var(--border-strong);
@@ -135,8 +140,8 @@ textarea {
 }
 
 .btn-compact {
-  min-height: 36px;
-  min-width: 36px;
+  min-height: 44px;
+  min-width: 44px;
   padding: 0 var(--space-2);
   gap: 5px;
   font-size: 12px;
@@ -179,7 +184,7 @@ textarea {
 select.toolbar-select {
   width: auto;
   min-width: 0;
-  min-height: 38px;
+  min-height: 44px;
   padding: 0 var(--space-2);
   font-size: 12px;
   flex-shrink: 0;
@@ -216,6 +221,10 @@ select.header-flip-select {
   border-bottom: var(--border-width) solid var(--border);
   flex-shrink: 0;
   min-width: 0;
+}
+
+.app-header .btn {
+  flex-shrink: 0;
 }
 
 .header-identity {
@@ -294,6 +303,10 @@ select.header-flip-select {
 
 .cycle-value[data-tone='error'] {
   color: var(--error);
+}
+
+.cycle-readout[data-stale='true'] .cycle-value {
+  opacity: 0.6;
 }
 
 .cycle-meta {
@@ -506,6 +519,8 @@ select.header-flip-select {
 
 button.warning-chip {
   cursor: pointer;
+  min-height: 44px;
+  padding: var(--space-1) var(--space-3);
 }
 
 button.warning-chip:hover {
@@ -696,11 +711,32 @@ button.warning-chip:hover {
   gap: var(--space-2);
 }
 
+.branch-draft-item {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
 .branch-draft-row {
   display: grid;
   grid-template-columns: 92px minmax(0, 1fr) auto;
   gap: var(--space-1);
   align-items: center;
+}
+
+.branch-extra-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding-left: var(--space-2);
+}
+
+.branch-extra-label {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 /* Student Actions Catalog */
@@ -925,8 +961,8 @@ button.warning-chip:hover {
 }
 
 .stage-toolbar .btn {
-  min-height: 38px;
-  min-width: 38px;
+  min-height: 44px;
+  min-width: 44px;
   padding: 0 8px;
   gap: 4px;
   font-size: 12px;
@@ -934,9 +970,9 @@ button.warning-chip:hover {
 
 .stage-toolbar .btn-icon {
   padding: 0;
-  width: 38px;
-  min-width: 38px;
-  min-height: 38px;
+  width: 44px;
+  min-width: 44px;
+  min-height: 44px;
 }
 
 .toolbar-group {
@@ -987,6 +1023,11 @@ button.warning-chip:hover {
   pointer-events: none;
 }
 
+.field-hud-stale {
+  color: var(--warn);
+  font-weight: 600;
+}
+
 /* Bottom Strip: Shared-width Speed & 4-Wheel Grip Feasibility Strip */
 .traction-strip {
   display: flex;
@@ -994,6 +1035,10 @@ button.warning-chip:hover {
   flex-shrink: 0;
   background: var(--surface);
   border-top: var(--border-width) solid var(--border);
+}
+
+.traction-strip[data-stale='true'] .strip-canvas {
+  opacity: 0.45;
 }
 
 .strip-header {
@@ -1236,6 +1281,48 @@ dialog.auto-dialog::backdrop {
   color: var(--text-muted);
 }
 
+/* Standard desktop (768px-1519px): keep toolbar tidy on 1 row with >= 44px targets */
+@media (min-width: 768px) and (max-width: 1519px) {
+  .workspace {
+    grid-template-columns: 266px minmax(0, 1fr) 266px;
+  }
+
+  .stage-toolbar {
+    gap: 2px;
+    padding: var(--space-1) 6px;
+  }
+
+  .toolbar-group {
+    gap: 2px;
+  }
+
+  .stage-toolbar .btn {
+    position: relative;
+    padding: 0;
+    width: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .stage-toolbar .toolbar-btn-label,
+  .stage-toolbar .toolbar-play-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  select.toolbar-select {
+    padding: 0 4px;
+    max-width: 82px;
+  }
+}
+
 /* Tablet breakpoint: narrow rails slightly */
 @media (max-width: 1120px) {
   .workspace {
@@ -1319,6 +1406,16 @@ dialog.auto-dialog::backdrop {
   .stage-main {
     order: 1;
     flex: none;
+  }
+
+  .toolbar-edit-only {
+    display: none;
+  }
+
+  .stage-toolbar {
+    justify-content: flex-start;
+    gap: var(--space-2);
+    padding: var(--space-1) var(--space-2);
   }
 
   .field-wrap {

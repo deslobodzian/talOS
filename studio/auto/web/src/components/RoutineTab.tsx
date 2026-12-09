@@ -129,8 +129,13 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
   }
 
   const stepErrors = new Map<number, string>();
+  const routineLevelErrors: string[] = [];
   for (const err of routineValidation?.errors ?? []) {
     if (err.step_index >= 0) stepErrors.set(err.step_index, err.message);
+    else routineLevelErrors.push(err.message);
+  }
+  if (routineValidation && !routineValidation.ok && routineValidation.error) {
+    routineLevelErrors.push(routineValidation.error);
   }
   const stepWarnings = new Map<number, string[]>();
   for (const w of routineValidation?.warnings ?? []) {
@@ -149,8 +154,8 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
       return paths[activePathIndex]?.spec.name ?? paths[0]?.spec.name ?? 'auto_path';
     }
     if (verb === 'drive_to') return poses[0]?.name ?? 'start_center';
-    if (verb === 'wait') return '0.25';
-    if (verb === 'stop') return actions[0]?.name ?? subsystems[0] ?? 'intake';
+    if (verb === 'wait') return '0.5';
+    if (verb === 'stop') return subsystems[0] ?? actions[0]?.name ?? 'intake';
     return actions[0]?.name ?? 'intake_on';
   };
 
@@ -289,11 +294,13 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
             className="btn btn-compact btn-danger"
             disabled={routines.length <= 1}
             onClick={onDeleteRoutine}
+            aria-label="Delete active routine"
             title={
               routines.length <= 1
                 ? 'At least one routine must remain'
                 : 'Delete active routine'
             }
+            data-testid="delete-routine-button"
           >
             <IconTrash size={14} />
           </button>
@@ -309,6 +316,11 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
             <span>Save TOML</span>
           </button>
         </div>
+        {routineLevelErrors.map((msg, i) => (
+          <div key={i} className="notice-box" data-tone="error" role="alert">
+            {msg}
+          </div>
+        ))}
       </div>
 
       <div className="collapsible-box">
@@ -560,51 +572,103 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
         {isCompoundVerb(newVerb) ? (
           <div className="compound-draft">
             {branches.map((br, bi) => (
-              <div key={bi} className="branch-draft-row">
-                <select
-                  aria-label={`Branch ${bi + 1} verb`}
-                  className="select mono"
-                  value={br.verb}
-                  onChange={e => {
-                    const next = branches.slice();
-                    next[bi] = {
-                      verb: e.target.value as LeafRoutineVerb,
-                      target: '',
-                      extra: '',
-                    };
-                    setBranches(next);
-                  }}
-                >
-                  {LEAF_ROUTINE_VERBS.map(v => (
-                    <option key={v} value={v}>
-                      {v}
-                    </option>
-                  ))}
-                </select>
-                <input
-                  aria-label={`Branch ${bi + 1} target`}
-                  className="input mono"
-                  type="text"
-                  list={datalistForVerb(br.verb)}
-                  placeholder={defaultTargetForLeaf(br.verb)}
-                  value={br.target}
-                  onChange={e => {
-                    const next = branches.slice();
-                    next[bi] = {...next[bi], target: e.target.value};
-                    setBranches(next);
-                  }}
-                />
-                {branches.length > 2 && (
-                  <button
-                    type="button"
-                    className="btn btn-icon btn-danger"
-                    aria-label={`Remove branch ${bi + 1}`}
-                    onClick={() =>
-                      setBranches(prev => prev.filter((_, idx) => idx !== bi))
-                    }
+              <div key={bi} className="branch-draft-item">
+                <div className="branch-draft-row">
+                  <select
+                    aria-label={`Branch ${bi + 1} verb`}
+                    className="select mono"
+                    value={br.verb}
+                    onChange={e => {
+                      const next = branches.slice();
+                      next[bi] = {
+                        verb: e.target.value as LeafRoutineVerb,
+                        target: '',
+                        extra: '',
+                      };
+                      setBranches(next);
+                    }}
                   >
-                    <IconTrash size={14} />
-                  </button>
+                    {LEAF_ROUTINE_VERBS.map(v => (
+                      <option key={v} value={v}>
+                        {v}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    aria-label={`Branch ${bi + 1} target`}
+                    className="input mono"
+                    type="text"
+                    list={datalistForVerb(br.verb)}
+                    placeholder={defaultTargetForLeaf(br.verb)}
+                    value={br.target}
+                    onChange={e => {
+                      const next = branches.slice();
+                      next[bi] = {...next[bi], target: e.target.value};
+                      setBranches(next);
+                    }}
+                  />
+                  {branches.length > 2 && (
+                    <button
+                      type="button"
+                      className="btn btn-icon btn-danger"
+                      aria-label={`Remove branch ${bi + 1}`}
+                      onClick={() =>
+                        setBranches(prev => prev.filter((_, idx) => idx !== bi))
+                      }
+                    >
+                      <IconTrash size={14} />
+                    </button>
+                  )}
+                </div>
+                {br.verb === 'do' && (
+                  <div className="branch-extra-row">
+                    <label
+                      className="branch-extra-label"
+                      htmlFor={`new-branch-${bi}-timeout`}
+                    >
+                      timeout (s)
+                    </label>
+                    <input
+                      id={`new-branch-${bi}-timeout`}
+                      aria-label={`Branch ${bi + 1} timeout (s)`}
+                      className="input mono"
+                      type="number"
+                      step="0.1"
+                      min="0.01"
+                      placeholder="Default"
+                      value={br.extra}
+                      onChange={e => {
+                        const next = branches.slice();
+                        next[bi] = {...next[bi], extra: e.target.value};
+                        setBranches(next);
+                      }}
+                    />
+                  </div>
+                )}
+                {br.verb === 'follow' && (
+                  <div className="branch-extra-row">
+                    <label
+                      className="branch-extra-label"
+                      htmlFor={`new-branch-${bi}-split`}
+                    >
+                      split
+                    </label>
+                    <input
+                      id={`new-branch-${bi}-split`}
+                      aria-label={`Branch ${bi + 1} split index`}
+                      className="input mono"
+                      type="number"
+                      step="1"
+                      min="0"
+                      placeholder="Whole"
+                      value={br.extra}
+                      onChange={e => {
+                        const next = branches.slice();
+                        next[bi] = {...next[bi], extra: e.target.value};
+                        setBranches(next);
+                      }}
+                    />
+                  </div>
                 )}
               </div>
             ))}

@@ -58,12 +58,24 @@ function collectLeafActionRef(
   }
 }
 
-function extractActionFromEvent(actionText: string): string | null {
+export function extractActionFromEvent(
+  actionText: string,
+  subsystems: ReadonlySet<string> | readonly string[] = [],
+): string | null {
   const trimmed = actionText.trim();
   if (!trimmed) return null;
+  const subSet =
+    subsystems instanceof Set ? subsystems : new Set<string>(subsystems);
   const parsed = parseRoutineStep(trimmed);
-  if (parsed && (parsed.verb === 'do' || parsed.verb === 'start' || parsed.verb === 'stop')) {
-    return parsed.source ? null : parsed.target;
+  if (parsed) {
+    if (parsed.verb === 'do' || parsed.verb === 'start') {
+      return parsed.target || null;
+    }
+    if (parsed.verb === 'stop') {
+      if (parsed.source !== undefined) return null;
+      return subSet.has(parsed.target) ? null : parsed.target || null;
+    }
+    return null;
   }
   return trimmed;
 }
@@ -117,7 +129,7 @@ export function buildActionCatalog(
 
   for (const p of paths) {
     for (const ev of p.spec.events) {
-      const actName = extractActionFromEvent(ev.action);
+      const actName = extractActionFromEvent(ev.action, subsystemSet);
       if (!actName) continue;
       const entry = ensureEntry(actName);
       entry.pathUsages.push(p.spec.name);

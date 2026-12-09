@@ -1,17 +1,16 @@
 // Right Inspector — Structured Routine Step Editor supporting all leaf verbs
 // (`mpcc`, `follow [split]`, `drive_to`, `wait`, `do [timeout]`, `start`,
 // `stop`) and compound verbs (`parallel`, `deadline`, `race`) with real
-// target pickers and free-entry action naming.
+// target pickers, inline branch timeout/split controls, and controlled draft
+// state so clearing a target never unmounts inputs or steals focus.
 
-import React from 'react';
+import React, {useEffect, useRef, useState} from 'react';
 import {
   isCompoundVerb,
   LEAF_ROUTINE_VERBS,
   MAX_COMPOUND_BRANCHES,
-  parseRoutineStep,
   ROUTINE_VERBS,
   type LeafRoutineVerb,
-  type ParsedRoutineStep,
   type RoutineVerb,
 } from '../routine_grammar';
 import type {
@@ -35,33 +34,188 @@ export interface StepInspectorProps {
   onUpdateStep: (index: number, nextValue: string) => void;
 }
 
-function formatLeaf(
-  verb: LeafRoutineVerb,
-  target: string,
-  extra?: {timeout?: string; split?: string},
-): string {
-  const cleanTarget = target.trim();
-  if (!cleanTarget) return verb;
-  if (verb === 'do' && extra?.timeout?.trim()) {
-    return `do ${cleanTarget} timeout ${extra.timeout.trim()}`;
-  }
-  if (verb === 'follow' && extra?.split?.trim()) {
-    return `follow ${cleanTarget} split ${extra.split.trim()}`;
-  }
-  return `${verb} ${cleanTarget}`;
+export interface LeafBranchDraft {
+  verb: LeafRoutineVerb;
+  target: string;
+  timeout: string;
+  split: string;
 }
 
-function formatParsedBranch(br: ParsedRoutineStep): string {
-  if (br.verb === 'do' && br.timeout_s !== undefined) {
-    return `do ${br.target} timeout ${br.timeout_s}`;
+export interface StepDraft {
+  verb: RoutineVerb;
+  target: string;
+  timeout: string;
+  split: string;
+  branches: LeafBranchDraft[];
+}
+
+export interface DefaultTargetContext {
+  paths: readonly ProjectPathEntry[];
+  poses: readonly NamedPose[];
+  actions: readonly ActionSummary[];
+  subsystems: readonly string[];
+}
+
+function isLeafVerb(token: string): token is LeafRoutineVerb {
+  return (LEAF_ROUTINE_VERBS as readonly string[]).includes(token);
+}
+
+export function defaultTargetForVerb(
+  v: LeafRoutineVerb,
+  ctx: DefaultTargetContext,
+): string {
+  if (v === 'mpcc' || v === 'follow') {
+    return ctx.paths[0]?.spec.name ?? 'auto_path';
   }
-  if (br.verb === 'follow' && br.split_index !== undefined) {
-    return `follow ${br.target} split ${br.split_index}`;
+  if (v === 'drive_to') {
+    return ctx.poses[0]?.name ?? 'start_center';
   }
-  if (br.verb === 'stop' && br.source !== undefined) {
-    return `stop ${br.target}:${br.source}`;
+  if (v === 'wait') return '0.5';
+  if (v === 'stop') {
+    return ctx.subsystems[0] ?? ctx.actions[0]?.name ?? 'intake';
   }
-  return `${br.verb} ${br.target || br.arg}`.trim();
+  return ctx.actions[0]?.name ?? 'intake_on';
+}
+
+function areVerbsTargetCompatible(
+  prevVerb: RoutineVerb,
+  nextVerb: LeafRoutineVerb,
+): boolean {
+  if (
+    (prevVerb === 'mpcc' || prevVerb === 'follow') &&
+    (nextVerb === 'mpcc' || nextVerb === 'follow')
+  ) {
+    return true;
+  }
+  if (
+    (prevVerb === 'do' || prevVerb === 'start') &&
+    (nextVerb === 'do' || nextVerb === 'start')
+  ) {
+    return true;
+  }
+  return prevVerb === nextVerb;
+}
+
+export function parseLeafDraft(raw: string): LeafBranchDraft {
+  const trimmed = raw.trim();
+  const parts = trimmed ? trimmed.split(/\s+/) : [];
+  const verbTok = parts[0] ?? '';
+  if (!isLeafVerb(verbTok)) {
+    return {verb: 'mpcc', target: trimmed, timeout: '', split: ''};
+  }
+  const target = parts[1] ?? '';
+  let timeout = '';
+  let split = '';
+  if (verbTok === 'do' && parts[2] === 'timeout') {
+    timeout = parts[3] ?? '';
+  } else if (verbTok === 'follow' && parts[2] === 'split') {
+    split = parts[3] ?? '';
+  }
+  return {verb: verbTok, target, timeout, split};
+}
+
+export function parseStepDraft(raw: string): StepDraft {
+  const trimmed = raw.trim();
+  const wsIdx = trimmed.search(/\s/);
+  const verbTok = wsIdx === -1 ? trimmed : trimmed.slice(0, wsIdx);
+  const rest = wsIdx === -1 ? '' : trimmed.slice(wsIdx).trim();
+
+  if (isCompoundVerb(verbTok)) {
+    const rawBranches = rest ? rest.split('&') : ['', ''];
+    const branches = rawBranches.map(b => parseLeafDraft(b));
+    while (branches.length < 2) {
+      branches.push({verb: 'do', target: '', timeout: '', split: ''});
+    }
+    return {verb: verbTok, target: '', timeout: '', split: '', branches};
+  }
+
+  if (isLeafVerb(verbTok)) {
+    const leaf = parseLeafDraft(trimmed);
+    return {
+      verb: leaf.verb,
+      target: leaf.target,
+      timeout: leaf.timeout,
+      split: leaf.split,
+      branches: [],
+    };
+  }
+
+  return {verb: 'mpcc', target: trimmed, timeout: '', split: '', branches: []};
+}
+
+export function formatLeafDraftStep(leaf: LeafBranchDraft): string {
+  const cleanTarget = leaf.target.trim();
+  if (!cleanTarget) return leaf.verb;
+  if (leaf.verb === 'do' && leaf.timeout.trim()) {
+    return `do ${cleanTarget} timeout ${leaf.timeout.trim()}`;
+  }
+  if (leaf.verb === 'follow' && leaf.split.trim()) {
+    return `follow ${cleanTarget} split ${leaf.split.trim()}`;
+  }
+  return `${leaf.verb} ${cleanTarget}`;
+}
+
+export function formatStepDraft(draft: StepDraft): string {
+  if (isCompoundVerb(draft.verb)) {
+    return `${draft.verb} ${draft.branches.map(formatLeafDraftStep).join(' & ')}`;
+  }
+  return formatLeafDraftStep({
+    verb: draft.verb,
+    target: draft.target,
+    timeout: draft.timeout,
+    split: draft.split,
+  });
+}
+
+export function switchStepDraftVerb(
+  prev: StepDraft,
+  nextVerb: RoutineVerb,
+  ctx: DefaultTargetContext,
+): StepDraft {
+  if (isCompoundVerb(nextVerb)) {
+    const branches: LeafBranchDraft[] =
+      prev.branches.length >= 2
+        ? prev.branches.map(b => ({...b}))
+        : [
+            {
+              verb: 'mpcc',
+              target: defaultTargetForVerb('mpcc', ctx),
+              timeout: '',
+              split: '',
+            },
+            {
+              verb: 'do',
+              target: defaultTargetForVerb('do', ctx),
+              timeout: '',
+              split: '',
+            },
+          ];
+    return {verb: nextVerb, target: '', timeout: '', split: '', branches};
+  }
+  const keepTarget =
+    areVerbsTargetCompatible(prev.verb, nextVerb) && prev.target.trim().length > 0;
+  return {
+    verb: nextVerb,
+    target: keepTarget ? prev.target.trim() : defaultTargetForVerb(nextVerb, ctx),
+    timeout: prev.verb === nextVerb ? prev.timeout : '',
+    split: prev.verb === nextVerb ? prev.split : '',
+    branches: [],
+  };
+}
+
+export function switchBranchDraftVerb(
+  prev: LeafBranchDraft,
+  nextVerb: LeafRoutineVerb,
+  ctx: DefaultTargetContext,
+): LeafBranchDraft {
+  const keepTarget =
+    areVerbsTargetCompatible(prev.verb, nextVerb) && prev.target.trim().length > 0;
+  return {
+    verb: nextVerb,
+    target: keepTarget ? prev.target.trim() : defaultTargetForVerb(nextVerb, ctx),
+    timeout: prev.verb === nextVerb ? prev.timeout : '',
+    split: prev.verb === nextVerb ? prev.split : '',
+  };
 }
 
 export const StepInspector: React.FC<StepInspectorProps> = ({
@@ -75,8 +229,27 @@ export const StepInspector: React.FC<StepInspectorProps> = ({
   subsystems,
   onUpdateStep,
 }) => {
-  const parsed = parseRoutineStep(rawStep);
-  const verb: RoutineVerb = parsed?.verb ?? 'mpcc';
+  const [draft, setDraft] = useState<StepDraft>(() => parseStepDraft(rawStep));
+  const prevIndexRef = useRef(stepIndex);
+  const lastEmittedRef = useRef(rawStep);
+
+  useEffect(() => {
+    if (stepIndex !== prevIndexRef.current || rawStep !== lastEmittedRef.current) {
+      prevIndexRef.current = stepIndex;
+      lastEmittedRef.current = rawStep;
+      setDraft(parseStepDraft(rawStep));
+    }
+  }, [rawStep, stepIndex]);
+
+  const targetCtx: DefaultTargetContext = {paths, poses, actions, subsystems};
+
+  const commitDraft = (nextDraft: StepDraft) => {
+    setDraft(nextDraft);
+    const nextRaw = formatStepDraft(nextDraft);
+    lastEmittedRef.current = nextRaw;
+    onUpdateStep(stepIndex, nextRaw);
+  };
+
   const stepErr = routineValidation?.errors.find(
     e => e.step_index === stepIndex,
   );
@@ -87,13 +260,6 @@ export const StepInspector: React.FC<StepInspectorProps> = ({
     t => t.step_index === stepIndex,
   );
 
-  const defaultTarget = (v: LeafRoutineVerb): string => {
-    if (v === 'mpcc' || v === 'follow') return paths[0]?.spec.name ?? 'auto_path';
-    if (v === 'drive_to') return poses[0]?.name ?? 'start_center';
-    if (v === 'wait') return '0.25';
-    return actions[0]?.name ?? subsystems[0] ?? 'intake_on';
-  };
-
   const listIdFor = (v: LeafRoutineVerb): string | undefined => {
     if (v === 'mpcc' || v === 'follow') return 'insp-paths-list';
     if (v === 'drive_to') return 'insp-poses-list';
@@ -102,33 +268,15 @@ export const StepInspector: React.FC<StepInspectorProps> = ({
     return undefined;
   };
 
-  const handleVerbChange = (nextVerb: RoutineVerb) => {
-    if (isCompoundVerb(nextVerb)) {
-      const existing =
-        parsed?.branches && parsed.branches.length >= 2
-          ? parsed.branches.map(formatParsedBranch)
-          : [
-              `mpcc ${defaultTarget('mpcc')}`,
-              `do ${defaultTarget('do')}`,
-            ];
-      onUpdateStep(stepIndex, `${nextVerb} ${existing.join(' & ')}`);
-      return;
-    }
-    const target =
-      parsed && !isCompoundVerb(parsed.verb) && parsed.target
-        ? parsed.target
-        : defaultTarget(nextVerb);
-    onUpdateStep(stepIndex, `${nextVerb} ${target}`);
-  };
-
   const updateBranch = (
     branchIdx: number,
-    nextBranchStr: string,
-    existingBranches: readonly ParsedRoutineStep[],
+    updater: (cur: LeafBranchDraft) => LeafBranchDraft,
   ) => {
-    const strings = existingBranches.map(formatParsedBranch);
-    strings[branchIdx] = nextBranchStr;
-    onUpdateStep(stepIndex, `${verb} ${strings.join(' & ')}`);
+    const nextBranches = draft.branches.slice();
+    const cur = nextBranches[branchIdx];
+    if (!cur) return;
+    nextBranches[branchIdx] = updater(cur);
+    commitDraft({...draft, branches: nextBranches});
   };
 
   return (
@@ -175,8 +323,16 @@ export const StepInspector: React.FC<StepInspectorProps> = ({
         <select
           id="step-verb"
           className="select mono"
-          value={verb}
-          onChange={e => handleVerbChange(e.target.value as RoutineVerb)}
+          value={draft.verb}
+          onChange={e =>
+            commitDraft(
+              switchStepDraftVerb(
+                draft,
+                e.target.value as RoutineVerb,
+                targetCtx,
+              ),
+            )
+          }
         >
           {ROUTINE_VERBS.map(v => (
             <option key={v} value={v}>
@@ -186,28 +342,27 @@ export const StepInspector: React.FC<StepInspectorProps> = ({
         </select>
       </div>
 
-      {parsed && isCompoundVerb(parsed.verb) && parsed.branches ? (
+      {isCompoundVerb(draft.verb) ? (
         <div className="field-group">
           <span className="section-title">
-            Branches ({parsed.branches.length})
+            Branches ({draft.branches.length})
           </span>
-          {parsed.branches.map((br, bi) => {
-            const brVerb = br.verb as LeafRoutineVerb;
-            const brTarget = br.source ? `${br.target}:${br.source}` : br.target;
-            return (
-              <div key={bi} className="branch-draft-row">
+          {draft.branches.map((br, bi) => (
+            <div key={bi} className="branch-draft-item">
+              <div className="branch-draft-row">
                 <select
                   aria-label={`Edit branch ${bi + 1} verb`}
                   className="select mono"
-                  value={brVerb}
-                  onChange={e => {
-                    const nv = e.target.value as LeafRoutineVerb;
-                    updateBranch(
-                      bi,
-                      `${nv} ${defaultTarget(nv)}`,
-                      parsed.branches!,
-                    );
-                  }}
+                  value={br.verb}
+                  onChange={e =>
+                    updateBranch(bi, cur =>
+                      switchBranchDraftVerb(
+                        cur,
+                        e.target.value as LeafRoutineVerb,
+                        targetCtx,
+                      ),
+                    )
+                  }
                 >
                   {LEAF_ROUTINE_VERBS.map(v => (
                     <option key={v} value={v}>
@@ -219,52 +374,101 @@ export const StepInspector: React.FC<StepInspectorProps> = ({
                   aria-label={`Edit branch ${bi + 1} target`}
                   className="input mono"
                   type="text"
-                  list={listIdFor(brVerb)}
-                  value={brTarget}
+                  list={listIdFor(br.verb)}
+                  placeholder={defaultTargetForVerb(br.verb, targetCtx)}
+                  value={br.target}
                   onChange={e =>
-                    updateBranch(
-                      bi,
-                      formatLeaf(brVerb, e.target.value, {
-                        timeout:
-                          br.timeout_s !== undefined ? String(br.timeout_s) : '',
-                        split:
-                          br.split_index !== undefined
-                            ? String(br.split_index)
-                            : '',
-                      }),
-                      parsed.branches!,
-                    )
+                    updateBranch(bi, cur => ({...cur, target: e.target.value}))
                   }
                 />
-                {parsed.branches!.length > 2 && (
+                {draft.branches.length > 2 && (
                   <button
                     type="button"
                     className="btn btn-icon btn-danger"
                     aria-label={`Remove branch ${bi + 1}`}
-                    onClick={() => {
-                      const next = parsed
-                        .branches!.filter((_, idx) => idx !== bi)
-                        .map(formatParsedBranch);
-                      onUpdateStep(stepIndex, `${verb} ${next.join(' & ')}`);
-                    }}
+                    onClick={() =>
+                      commitDraft({
+                        ...draft,
+                        branches: draft.branches.filter((_, idx) => idx !== bi),
+                      })
+                    }
                   >
                     <IconTrash size={14} />
                   </button>
                 )}
               </div>
-            );
-          })}
-          {parsed.branches.length < MAX_COMPOUND_BRANCHES && (
+              {br.verb === 'do' && (
+                <div className="branch-extra-row">
+                  <label
+                    className="branch-extra-label"
+                    htmlFor={`insp-branch-${bi}-timeout`}
+                  >
+                    timeout (s)
+                  </label>
+                  <input
+                    id={`insp-branch-${bi}-timeout`}
+                    aria-label={`Edit branch ${bi + 1} timeout (s)`}
+                    className="input mono"
+                    type="number"
+                    step="0.1"
+                    min="0.01"
+                    placeholder="Default"
+                    value={br.timeout}
+                    onChange={e =>
+                      updateBranch(bi, cur => ({
+                        ...cur,
+                        timeout: e.target.value,
+                      }))
+                    }
+                  />
+                </div>
+              )}
+              {br.verb === 'follow' && (
+                <div className="branch-extra-row">
+                  <label
+                    className="branch-extra-label"
+                    htmlFor={`insp-branch-${bi}-split`}
+                  >
+                    split
+                  </label>
+                  <input
+                    id={`insp-branch-${bi}-split`}
+                    aria-label={`Edit branch ${bi + 1} split index`}
+                    className="input mono"
+                    type="number"
+                    step="1"
+                    min="0"
+                    placeholder="Whole"
+                    value={br.split}
+                    onChange={e =>
+                      updateBranch(bi, cur => ({
+                        ...cur,
+                        split: e.target.value,
+                      }))
+                    }
+                  />
+                </div>
+              )}
+            </div>
+          ))}
+          {draft.branches.length < MAX_COMPOUND_BRANCHES && (
             <button
               type="button"
               className="btn btn-compact"
-              onClick={() => {
-                const next = [
-                  ...parsed.branches!.map(formatParsedBranch),
-                  `do ${defaultTarget('do')}`,
-                ];
-                onUpdateStep(stepIndex, `${verb} ${next.join(' & ')}`);
-              }}
+              onClick={() =>
+                commitDraft({
+                  ...draft,
+                  branches: [
+                    ...draft.branches,
+                    {
+                      verb: 'do',
+                      target: defaultTargetForVerb('do', targetCtx),
+                      timeout: '',
+                      split: '',
+                    },
+                  ],
+                })
+              }
             >
               <IconPlus size={14} />
               <span>Add branch</span>
@@ -272,94 +476,60 @@ export const StepInspector: React.FC<StepInspectorProps> = ({
           )}
         </div>
       ) : (
-        parsed &&
-        !isCompoundVerb(parsed.verb) && (
-          <>
+        <>
+          <div className="field-group">
+            <label className="field-label" htmlFor="step-target">
+              <span>Target</span>
+              {draft.verb === 'wait' && <span className="field-unit">s</span>}
+            </label>
+            <input
+              id="step-target"
+              className="input mono"
+              type="text"
+              list={listIdFor(draft.verb)}
+              placeholder={defaultTargetForVerb(draft.verb, targetCtx)}
+              value={draft.target}
+              onChange={e => commitDraft({...draft, target: e.target.value})}
+            />
+          </div>
+
+          {draft.verb === 'do' && (
             <div className="field-group">
-              <label className="field-label" htmlFor="step-target">
-                <span>Target</span>
-                {parsed.verb === 'wait' && <span className="field-unit">s</span>}
+              <label className="field-label" htmlFor="step-timeout">
+                <span>Timeout</span>
+                <span className="field-unit">s</span>
               </label>
               <input
-                id="step-target"
+                id="step-timeout"
                 className="input mono"
-                type="text"
-                list={listIdFor(parsed.verb)}
-                value={
-                  parsed.source
-                    ? `${parsed.target}:${parsed.source}`
-                    : parsed.target
-                }
-                onChange={e =>
-                  onUpdateStep(
-                    stepIndex,
-                    formatLeaf(parsed.verb as LeafRoutineVerb, e.target.value, {
-                      timeout:
-                        parsed.timeout_s !== undefined
-                          ? String(parsed.timeout_s)
-                          : '',
-                      split:
-                        parsed.split_index !== undefined
-                          ? String(parsed.split_index)
-                          : '',
-                    }),
-                  )
-                }
+                type="number"
+                step="0.1"
+                min="0.01"
+                placeholder="Default"
+                value={draft.timeout}
+                onChange={e => commitDraft({...draft, timeout: e.target.value})}
               />
             </div>
+          )}
 
-            {parsed.verb === 'do' && (
-              <div className="field-group">
-                <label className="field-label" htmlFor="step-timeout">
-                  <span>Timeout</span>
-                  <span className="field-unit">s</span>
-                </label>
-                <input
-                  id="step-timeout"
-                  className="input mono"
-                  type="number"
-                  step="0.1"
-                  min="0.01"
-                  placeholder="Default"
-                  value={parsed.timeout_s ?? ''}
-                  onChange={e =>
-                    onUpdateStep(
-                      stepIndex,
-                      formatLeaf('do', parsed.target, {
-                        timeout: e.target.value,
-                      }),
-                    )
-                  }
-                />
-              </div>
-            )}
-
-            {parsed.verb === 'follow' && (
-              <div className="field-group">
-                <label className="field-label" htmlFor="step-split">
-                  <span>Split index</span>
-                </label>
-                <input
-                  id="step-split"
-                  className="input mono"
-                  type="number"
-                  step="1"
-                  min="0"
-                  placeholder="Whole trajectory"
-                  value={parsed.split_index ?? ''}
-                  onChange={e =>
-                    onUpdateStep(
-                      stepIndex,
-                      formatLeaf('follow', parsed.target, {
-                        split: e.target.value,
-                      }),
-                    )
-                  }
-                />
-              </div>
-            )}
-          </>
-        )
+          {draft.verb === 'follow' && (
+            <div className="field-group">
+              <label className="field-label" htmlFor="step-split">
+                <span>Split index</span>
+              </label>
+              <input
+                id="step-split"
+                className="input mono"
+                type="number"
+                step="1"
+                min="0"
+                placeholder="Whole trajectory"
+                value={draft.split}
+                onChange={e => commitDraft({...draft, split: e.target.value})}
+              />
+            </div>
+          )}
+        </>
       )}
 
       <div className="field-group">
