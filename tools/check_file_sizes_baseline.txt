@@ -21,8 +21,6 @@ studio/src/data/recorded.ts 1249
 studio/tests/drive.test.ts 2427
 studio/tests/recorded.test.tsx 1758
 talOS/bridge/hardware_node_test.cc 3490
-talOS/bridge/node.cc 1930
-talOS/bridge/node.h 704
 talOS/bridge/trust_test.cc 3556
 talOS/build/bundle_builder.py 1009
 talOS/build/bundle_builder_test.py 2181
