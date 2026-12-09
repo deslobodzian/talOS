@@ -10,10 +10,6 @@ controller_processor/rio/src/test/cpp/SocketRetry_test.cpp 1714
 studio/auto/auto_api.cc 2088
 studio/auto/web/src/App.tsx 1093
 studio/auto/web/src/components/FieldCanvas.tsx 1087
-studio/bridge/drive.h 783
-studio/bridge/main.cc 1896
-studio/bridge/system.h 612
-studio/bridge/telemetry.h 1396
 studio/bridge/tests/telemetry_test.cc 2320
 studio/review/session.cc 1777
 studio/review/tests/review_test.cc 4891

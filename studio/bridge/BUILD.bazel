@@ -31,27 +31,35 @@ cc_library(
 # without a socket.
 cc_library(
     name = "system",
+    srcs = ["system.cc"],
     hdrs = ["system.h"],
+    implementation_deps = [
+        ":json_format",
+    ],
     visibility = ["//visibility:public"],
     deps = [
-        ":json_format",
         "//talOS/introspection:names",
         "//talOS/introspection:registry",
     ],
 )
 
 # The telemetry feed's bridge side: page assembly, per-client change-only
-# updates under the egress budget, and the JSON views. Header-only, like
-# :system, so all of it can be tested without a socket.
+# updates under the egress budget, client rotation/reservation, wake
+# scheduling, and the JSON views.
 cc_library(
     name = "telemetry",
-    hdrs = ["telemetry.h"],
+    srcs = ["telemetry.cc"],
+    hdrs = [
+        "telemetry.h",
+        "telemetry_schedule.h",
+    ],
     visibility = ["//visibility:public"],
     deps = [
         ":json_format",
         ":system",
         "//talOS/telemetry:frames",
         "//talOS/telemetry:schema",
+        "//talOS/telemetry:wire",
         "@flatbuffers",
     ],
 )
@@ -115,18 +123,21 @@ cc_library(
 )
 
 # The driver dashboard's feed (/drive): the reserved egress budget, the
-# drive slots, the channel mask and the drive summary. Header-only, like
-# :telemetry.
+# drive slots, the channel mask and the drive summary.
 cc_library(
     name = "drive",
+    srcs = ["drive.cc"],
     hdrs = ["drive.h"],
+    implementation_deps = [
+        ":json_format",
+        "@nlohmann_json//:json",
+    ],
     deps = [
         ":system",
         ":telemetry",
         "//talOS/introspection:registry",
         "//talOS/telemetry:dashboard_layout",
         "//talOS/telemetry:wire",
-        "@nlohmann_json//:json",
     ],
 )
 
@@ -144,6 +155,7 @@ cc_test(
         "//talOS/telemetry:wire",
         "@flatbuffers",
         "@googletest//:gtest_main",
+        "@nlohmann_json//:json",
     ],
 )
 
@@ -229,7 +241,13 @@ cc_binary(
 
 cc_binary(
     name = "studio_bridge",
-    srcs = ["main.cc"],
+    srcs = [
+        "bridge_cli.cc",
+        "bridge_internal.h",
+        "bridge_routes.cc",
+        "bridge_runtime.cc",
+        "main.cc",
+    ],
     # A robot's talos_bundle carries it (studio_bridge), and the simulation
     # soak test launches it as a chaos target.
     visibility = ["//visibility:public"],
@@ -244,6 +262,7 @@ cc_binary(
         "//talOS/hardware:sim_messages",
         "//talOS/hardware:sim_rings",
         "//talOS/introspection:describe",
+        "//talOS/introspection:names",
         "//talOS/introspection:registry",
         "//talOS/process",
         "//talOS/rtms",

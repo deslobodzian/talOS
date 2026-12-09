@@ -15,19 +15,14 @@
  * that -- byte counts, capacities, client counts -- stay numbers.
  */
 
-#include <algorithm>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <limits>
-#include <map>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
-#include "studio/bridge/json_format.h"
 #include "talOS/introspection/names.h"
 #include "talOS/introspection/registry.h"
 
@@ -79,14 +74,8 @@ void AppendFast(std::string& out, FastSpans* fast, Append&& append) {
   if (fast != nullptr) fast->emplace_back(begin, out.size());
 }
 
-inline const char* KindName(event::SourceKind kind) {
-  return event::to_string(kind);
-}
-
-inline bool IsSubscriber(event::SourceKind kind) {
-  return kind == event::SourceKind::WATCHER ||
-         kind == event::SourceKind::FETCHER;
-}
+const char* KindName(event::SourceKind kind);
+bool IsSubscriber(event::SourceKind kind);
 
 // One row per topic, gathered across every node. This is the view that answers
 // the questions worth asking: is anything publishing this, is anyone reading
@@ -136,265 +125,22 @@ enum class TopicHealth {
   IDLE,
 };
 
-inline const char* HealthName(TopicHealth health) {
-  switch (health) {
-    case TopicHealth::ORPHANED:
-      return "orphaned";
-    case TopicHealth::UNREAD:
-      return "unread";
-    case TopicHealth::BRIDGED:
-      return "bridged";
-    case TopicHealth::UNCONNECTED:
-      return "unconnected";
-    case TopicHealth::LOSSY:
-      return "lossy";
-    case TopicHealth::IDLE:
-      return "idle";
-    case TopicHealth::OK:
-      break;
-  }
-  return "ok";
-}
+const char* HealthName(TopicHealth health);
+TopicHealth HealthOf(const TopicRow& row);
+std::vector<TopicRow> TopicsOf(
+    const std::vector<introspect::NodeSnapshot>& nodes);
 
-inline TopicHealth HealthOf(const TopicRow& row) {
-  // An observer counts as a reader here exactly where the launcher's lint
-  // counts it (naming::ObserverReads); it counts for nothing else, and stays
-  // listed apart from subscribers.
-  const bool read = !row.subscribers.empty() ||
-                    (!row.observers.empty() && naming::ObserverReads(row.name));
-  if (row.publishers.empty() || !read) {
-    // A missing end is a fault only when both ends were meant to be here.
-    // EXTERNAL is checked first because it is the more specific statement: it
-    // says where the far end actually is, not merely that it may be absent.
-    // Matching naming::LintGraph: `external` excuses the whole topic; with no
-    // publisher, `optional` excuses only the reader that declared it (and
-    // observers when another end is optional), so any required subscriber
-    // still makes the topic orphaned.
-    if (row.external) return TopicHealth::BRIDGED;
-    if (row.publishers.empty()) {
-      return (row.optional && !row.required_reader) ? TopicHealth::UNCONNECTED
-                                                    : TopicHealth::ORPHANED;
-    }
-    return row.optional ? TopicHealth::UNCONNECTED : TopicHealth::UNREAD;
-  }
-  if (row.dropped != 0) return TopicHealth::LOSSY;
-  if (row.published == 0) return TopicHealth::IDLE;
-  return TopicHealth::OK;
-}
-
-inline std::vector<TopicRow> TopicsOf(
-    const std::vector<introspect::NodeSnapshot>& nodes) {
-  std::map<std::string, TopicRow> rows;
-
-  for (const introspect::NodeSnapshot& node : nodes) {
-    for (const introspect::SourceSnapshot& source : node.sources) {
-      // A timer is not a topic: it has a name, but nothing is on the other end.
-      if (source.kind == event::SourceKind::TIMER) {
-        continue;
-      }
-
-      TopicRow& row = rows[source.name];
-      row.name = source.name;
-      row.message_bytes = std::max(row.message_bytes, source.message_bytes);
-      if (!source.latest_only()) row.dropped += source.dropped;
-      row.external = row.external || source.external();
-      row.optional = row.optional || source.optional();
-
-      if (source.kind == event::SourceKind::SENDER) {
-        row.publishers.push_back(node.name);
-        row.published += source.events;
-      } else if (source.observer()) {
-        row.observers.push_back(node.name);
-        row.received += source.events;
-      } else {
-        row.subscribers.push_back(node.name);
-        row.received += source.events;
-        if (!source.optional() && !source.external()) {
-          row.required_reader = true;
-        }
-      }
-    }
-  }
-
-  std::vector<TopicRow> out;
-  out.reserve(rows.size());
-  for (auto& [name, row] : rows) {
-    out.push_back(std::move(row));
-  }
-  return out;
-}
-
-inline void AppendSource(std::string& out,
-                         const introspect::SourceSnapshot& source,
-                         FastSpans* fast = nullptr) {
-  out += "{\"id\":";
-  out += std::to_string(source.id);
-  out += ",\"kind\":";
-  AppendEscaped(out, KindName(source.kind));
-  out += ",\"name\":";
-  AppendEscaped(out, source.name);
-  out += ",\"message_bytes\":";
-  out += std::to_string(source.message_bytes);
-  out += ",\"alignment\":";
-  out += std::to_string(source.alignment);
-  out += ",\"external\":";
-  out += source.external() ? "true" : "false";
-  out += ",\"optional\":";
-  out += source.optional() ? "true" : "false";
-  out += ",\"observer\":";
-  out += source.observer() ? "true" : "false";
-  // Not a version bump: not a fast value, and a reader that predates it
-  // ignores it. Its absence means an older bridge, whose topic `dropped`
-  // still counts latest-only skips.
-  out += ",\"latest_only\":";
-  out += source.latest_only() ? "true" : "false";
-  out += ",\"period_ns\":";
-  AppendI64(out, source.period_ns);
-  out += ",\"events\":";
-  AppendFast(out, fast, [&] { AppendU64(out, source.events); });
-  out += ",\"dropped\":";
-  AppendFast(out, fast, [&] { AppendU64(out, source.dropped); });
-  out += ",\"sequence\":";
-  AppendFast(out, fast, [&] { AppendU64(out, source.sequence); });
-  out += ",\"last_monotonic_ns\":";
-  AppendFast(out, fast, [&] { AppendI64(out, source.last_monotonic_ns); });
-  out += ",\"last_latency_ns\":";
-  AppendFast(out, fast, [&] { AppendI64(out, source.last_latency_ns); });
-  out += ",\"max_latency_ns\":";
-  AppendFast(out, fast, [&] { AppendI64(out, source.max_latency_ns); });
-  out += '}';
-}
-
-inline void AppendNames(std::string& out,
-                        const std::vector<std::string>& names) {
-  out += '[';
-  for (std::size_t i = 0; i < names.size(); ++i) {
-    if (i != 0) out += ',';
-    AppendEscaped(out, names[i]);
-  }
-  out += ']';
-}
-
-// One Target of a node: its policy's sources and who drives, `null` when
-// nobody does. `selected` is a fast value (kSystemGraphVersion).
-inline void AppendSelection(std::string& out,
-                            const introspect::SelectionSnapshot& selection,
-                            FastSpans* fast = nullptr) {
-  out += "{\"sources\":";
-  AppendNames(out, selection.sources);
-  out += ",\"selected\":";
-  AppendFast(out, fast, [&] {
-    if (const auto source = selection.selected_source()) {
-      AppendEscaped(out, *source);
-    } else {
-      out += "null";
-    }
-  });
-  out += '}';
-}
-
-inline void AppendNode(std::string& out, const introspect::NodeSnapshot& node,
-                       std::int64_t wall_ns, std::int64_t monotonic_ns,
-                       FastSpans* fast = nullptr) {
-  out += "{\"name\":";
-  AppendEscaped(out, node.name);
-  out += ",\"target\":";
-  AppendEscaped(out, node.target);
-  out += ",\"slot\":";
-  out += std::to_string(node.slot);
-  out += ",\"pid\":";
-  AppendU64(out, node.pid);
-  out += ",\"session_id\":";
-  AppendU64(out, node.session_id);
-  out += ",\"generation\":";
-  AppendU64(out, node.generation);
-  out += ",\"start_wall_ns\":";
-  AppendI64(out, node.start_wall_ns);
-  out += ",\"heartbeat_wall_ns\":";
-  // Keep the public JSON field in the wall epoch. Liveness itself is decided
-  // from monotonic time in the registry, never from this display timestamp.
-  AppendFast(out, fast, [&] {
-    AppendI64(out, wall_ns - (monotonic_ns - node.heartbeat_monotonic_ns));
-  });
-  out += ",\"dispatch_count\":";
-  AppendFast(out, fast, [&] { AppendU64(out, node.dispatch_count); });
-  out += ",\"declared_sources\":";
-  out += std::to_string(node.declared_source_count);
-  out += ",\"alive\":";
-  AppendFast(out, fast, [&] { out += node.alive ? "true" : "false"; });
-  // What the node lost of what it should have been woken for or delivered,
-  // each normally 0 (introspect::DeliveryLoss). Fast values
-  // (kSystemGraphVersion).
-  const introspect::DeliveryLoss loss = node.delivery_loss();
-  out += ",\"delivery\":{";
-  const char* separator = "";
-  const std::pair<const char*, std::uint64_t> counts[] = {
-      {"wake_failures", loss.wake_failures},
-      {"stalled_arms", loss.stalled_arms},
-      {"wake_fallbacks", loss.wake_fallbacks},
-      {"requests_skipped", loss.requests_skipped}};
-  for (const auto& count : counts) {
-    out += separator;
-    out += '"';
-    out += count.first;
-    out += "\":";
-    AppendFast(out, fast, [&] { AppendU64(out, count.second); });
-    separator = ",";
-  }
-  out += '}';
-  out += ",\"simulation\":";
-  out += (node.flags & introspect::kFlagSimulation) ? "true" : "false";
-  out += ",\"replay\":";
-  out += (node.flags & introspect::kFlagReplay) ? "true" : "false";
-  out += ",\"sources\":[";
-  for (std::size_t i = 0; i < node.sources.size(); ++i) {
-    if (i != 0) out += ',';
-    AppendSource(out, node.sources[i], fast);
-  }
-  out += ']';
-  out += ",\"selections\":[";
-  for (std::size_t i = 0; i < node.selections.size(); ++i) {
-    if (i != 0) out += ',';
-    AppendSelection(out, node.selections[i], fast);
-  }
-  out += ']';
-  // The devices flush is holding back outputs the node set: nobody drives
-  // and the node is trying (introspect::kFlagOutputsHeld). A fast value
-  // (kSystemGraphVersion).
-  out += ",\"outputs_held\":";
-  AppendFast(out, fast, [&] { out += node.outputs_held() ? "true" : "false"; });
-  out += '}';
-}
-
-inline void AppendTopic(std::string& out, const TopicRow& row,
-                        FastSpans* fast = nullptr) {
-  out += "{\"name\":";
-  AppendEscaped(out, row.name);
-  out += ",\"message_bytes\":";
-  out += std::to_string(row.message_bytes);
-  out += ",\"publishers\":";
-  AppendNames(out, row.publishers);
-  out += ",\"subscribers\":";
-  AppendNames(out, row.subscribers);
-  out += ",\"observers\":";
-  AppendNames(out, row.observers);
-  out += ",\"published\":";
-  AppendFast(out, fast, [&] { AppendU64(out, row.published); });
-  out += ",\"received\":";
-  AppendFast(out, fast, [&] { AppendU64(out, row.received); });
-  out += ",\"dropped\":";
-  AppendFast(out, fast, [&] { AppendU64(out, row.dropped); });
-  out += ",\"external\":";
-  out += row.external ? "true" : "false";
-  out += ",\"optional\":";
-  out += row.optional ? "true" : "false";
-  // Derived, and sent anyway: every consumer -- viewer, agent, `curl` -- would
-  // otherwise reimplement the ordering, and a second implementation is a second
-  // chance to call a bridged topic broken.
-  out += ",\"health\":";
-  AppendFast(out, fast, [&] { AppendEscaped(out, HealthName(HealthOf(row))); });
-  out += '}';
-}
+void AppendSource(std::string& out, const introspect::SourceSnapshot& source,
+                  FastSpans* fast = nullptr);
+void AppendNames(std::string& out, const std::vector<std::string>& names);
+void AppendSelection(std::string& out,
+                     const introspect::SelectionSnapshot& selection,
+                     FastSpans* fast = nullptr);
+void AppendNode(std::string& out, const introspect::NodeSnapshot& node,
+                std::int64_t wall_ns, std::int64_t monotonic_ns,
+                FastSpans* fast = nullptr);
+void AppendTopic(std::string& out, const TopicRow& row,
+                 FastSpans* fast = nullptr);
 
 struct SystemGraphInput {
   std::vector<introspect::NodeSnapshot> nodes;
@@ -422,96 +168,8 @@ struct SystemGraphDocument {
   FastSpans fast;         // where in `json` each of `values` sits
 };
 
-inline SystemGraphDocument BuildSystemGraph(const SystemGraphInput& input) {
-  std::string out;
-  out.reserve(4096);
-  FastSpans fast;
-
-  out += "{\"kind\":\"talos.system_graph\",\"version\":";
-  out += std::to_string(kSystemGraphVersion);
-  out += ",\"wall_ns\":";
-  AppendFast(out, &fast, [&] { AppendI64(out, input.wall_ns); });
-
-  out += ",\"registry\":{\"available\":";
-  out += input.registry_available ? "true" : "false";
-  out += ",\"node_capacity\":";
-  out += std::to_string(input.node_capacity);
-  out += ",\"source_capacity\":";
-  out += std::to_string(input.source_capacity);
-  out += ",\"liveness_timeout_ns\":";
-  AppendI64(out, std::chrono::duration_cast<std::chrono::nanoseconds>(
-                     introspect::kLivenessTimeout)
-                     .count());
-  out += '}';
-
-  out += ",\"bridge\":{\"topic\":";
-  AppendEscaped(out, input.bridge.topic);
-  out += ",\"clients\":";
-  AppendFast(out, &fast, [&] { out += std::to_string(input.bridge.clients); });
-  out += ",\"frames_forwarded\":";
-  AppendFast(out, &fast,
-             [&] { AppendU64(out, input.bridge.frames_forwarded); });
-  out += ",\"invalid\":";
-  AppendFast(out, &fast, [&] { AppendU64(out, input.bridge.invalid); });
-  out += ",\"ws_drops\":";
-  AppendFast(out, &fast, [&] { AppendU64(out, input.bridge.ws_drops); });
-  out += ",\"refused\":";
-  AppendFast(out, &fast, [&] { AppendU64(out, input.bridge.refused); });
-  out += ",\"egress_bytes\":";
-  AppendFast(out, &fast, [&] { AppendU64(out, input.bridge.egress_bytes); });
-  out += '}';
-
-  out += ",\"nodes\":[";
-  for (std::size_t i = 0; i < input.nodes.size(); ++i) {
-    if (i != 0) out += ',';
-    AppendNode(out, input.nodes[i], input.wall_ns, input.monotonic_ns, &fast);
-  }
-  out += ']';
-
-  const std::vector<TopicRow> topics = TopicsOf(input.nodes);
-  out += ",\"topics\":[";
-  for (std::size_t i = 0; i < topics.size(); ++i) {
-    if (i != 0) out += ',';
-    AppendTopic(out, topics[i], &fast);
-  }
-  out += ']';
-
-  // FNV-1a 64 over the document with every fast value cut out; a marker
-  // byte stands in for each, so moving a value cannot alias its neighbours.
-  std::uint64_t hash = 14695981039346656037ull;
-  const auto mix = [&hash](unsigned char byte) {
-    hash = (hash ^ byte) * 1099511628211ull;
-  };
-  SystemGraphDocument document;
-  document.values = "[";
-  std::size_t at = 0;
-  for (const auto& [begin, end] : fast) {
-    for (; at < begin; ++at) mix(static_cast<unsigned char>(out[at]));
-    mix(0xff);
-    if (document.values.size() > 1) document.values += ',';
-    document.values.append(out, begin, end - begin);
-    at = end;
-  }
-  for (; at < out.size(); ++at) mix(static_cast<unsigned char>(out[at]));
-  document.values += ']';
-
-  char id[17];
-  std::snprintf(id, sizeof(id), "%016llx",
-                static_cast<unsigned long long>(hash));
-  document.structure = id;
-  // Not a version bump: not a fast value, and a reader that predates it
-  // ignores it.
-  out += ",\"structure\":\"";
-  out += document.structure;
-  out += "\"}";
-  document.json = std::move(out);
-  document.fast = std::move(fast);
-  return document;
-}
-
-inline std::string SystemGraphJson(const SystemGraphInput& input) {
-  return BuildSystemGraph(input).json;
-}
+SystemGraphDocument BuildSystemGraph(const SystemGraphInput& input);
+std::string SystemGraphJson(const SystemGraphInput& input);
 
 // What one client has of the system graph, so it is sent the whole document
 // only on connect and when the structure changes, and otherwise only the fast
@@ -542,65 +200,38 @@ class GraphFeed {
   template <class Afford, class Send>
   bool Pump(const SystemGraphDocument& document, std::int64_t now_ns,
             std::size_t max_bytes, Afford&& afford, Send&& send) {
-    if (document.json.empty()) return false;
-    std::string update;
-    std::string_view message;
-    const bool whole = structure_ != document.structure;
-    if (whole) {
-      if (!structure_.empty() && now_ns - whole_ns_ < kResendNs) {
-        Notice(now_ns, afford, send);
-        return false;
-      }
-      message = document.json;
-    } else if (values_ != document.values &&
-               now_ns - updated_ns_ >= kUpdateNs) {
-      update = "{\"kind\":\"talos.system_graph.update\",\"structure\":\"";
-      update += document.structure;
-      update += "\",\"values\":";
-      update += document.values;
-      update += '}';
-      message = update;
-    } else {
-      return false;
-    }
-    if (message.size() > max_bytes) return false;
-    if (afford(message.size())) {
-      if (!send(message)) {
-        // Whatever the client holds now is unknown: start it over.
-        structure_.clear();
-        return false;
-      }
-      structure_ = document.structure;
-      values_ = document.values;
-      updated_ns_ = sent_ns_ = now_ns;
-      if (whole) whole_ns_ = now_ns;
-      return false;
-    }
-    Notice(now_ns, afford, send);
-    return true;
+    auto call_afford = [&afford](std::size_t bytes) -> bool {
+      return afford(bytes);
+    };
+    auto call_send = [&send](std::string_view text) -> bool {
+      return send(text);
+    };
+    return PumpImpl(
+        document, now_ns, max_bytes, &call_afford,
+        [](void* ctx, std::size_t bytes) -> bool {
+          return (*static_cast<decltype(call_afford)*>(ctx))(bytes);
+        },
+        &call_send,
+        [](void* ctx, std::string_view text) -> bool {
+          return (*static_cast<decltype(call_send)*>(ctx))(text);
+        });
   }
 
   // The earliest instant Pump would send something `document` holds that it
   // has not, once a waiting interval ends (whole resend, update, notice);
   // kNeverNs when the client holds it. A message deferred only for budget
   // is due when the budget refills, which the caller tracks.
-  std::int64_t NextDueNs(const SystemGraphDocument& document) const {
-    if (document.json.empty() || structure_.empty()) return kNeverNs;
-    const bool whole = structure_ != document.structure;
-    if (!whole && values_ == document.values) return kNeverNs;
-    return std::min(whole ? whole_ns_ + kResendNs : updated_ns_ + kUpdateNs,
-                    sent_ns_ + kNoticeNs);
-  }
+  std::int64_t NextDueNs(const SystemGraphDocument& document) const;
 
  private:
-  template <class Afford, class Send>
-  void Notice(std::int64_t now_ns, Afford& afford, Send& send) {
-    if (structure_.empty() || now_ns - sent_ns_ < kNoticeNs) return;
-    const std::string notice =
-        "{\"kind\":\"talos.system_graph.deferred\",\"structure\":\"" +
-        structure_ + "\"}";
-    if (afford(notice.size()) && send(notice)) sent_ns_ = now_ns;
-  }
+  using AffordFn = bool (*)(void*, std::size_t);
+  using SendFn = bool (*)(void*, std::string_view);
+
+  bool PumpImpl(const SystemGraphDocument& document, std::int64_t now_ns,
+                std::size_t max_bytes, void* afford_ctx, AffordFn afford,
+                void* send_ctx, SendFn send);
+  void Notice(std::int64_t now_ns, void* afford_ctx, AffordFn afford,
+              void* send_ctx, SendFn send);
 
   std::string structure_;  // empty until the client holds a document
   std::string values_;
