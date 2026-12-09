@@ -26,12 +26,9 @@ talOS/build/bundle_builder.py 1009
 talOS/build/bundle_builder_test.py 2181
 talOS/configuration/config_parser.h 457
 talOS/configuration/config_test.cc 3798
-talOS/devices/devices.cc 1604
-talOS/devices/devices.h 481
 talOS/devices/devices_test.cc 3232
 talOS/devices/dynamic_action_test.cc 1621
 talOS/devices/target_test.cc 3632
-talOS/devices/testing.cc 1222
 talOS/devices/testing_test.cc 1970
 talOS/events/event_loop_base.h 616
 talOS/events/input_replay.cc 1822

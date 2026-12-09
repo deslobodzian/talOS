@@ -37,12 +37,17 @@ cc_library(
     name = "devices",
     srcs = [
         "devices.cc",
+        "devices_internal.h",
+        "driver_station.cc",
         "dynamic_action.cc",
+        "handles.cc",
         "target.cc",
     ],
     hdrs = [
         "devices.h",
+        "driver_station.h",
         "dynamic_action.h",
+        "handles.h",
         "target.h",
     ],
     implementation_deps = [
@@ -93,7 +98,11 @@ cc_library(
 cc_library(
     name = "testing",
     testonly = True,
-    srcs = ["testing.cc"],
+    srcs = [
+        "testing.cc",
+        "testing_gateway.cc",
+        "testing_internal.h",
+    ],
     hdrs = ["testing.h"],
     visibility = ["//visibility:public"],
     deps = [
