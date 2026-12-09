@@ -1,6 +1,6 @@
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
-load("@rules_python//python:defs.bzl", "py_test")
+load("@rules_python//python:defs.bzl", "py_library", "py_test")
 load("//talOS/build:mujoco.bzl", "talos_mujoco_gateway")
 
 # Compiled in the caller binary of talos_mujoco_gateway so that
@@ -410,4 +410,23 @@ cc_test(
         "@googletest//:gtest_main",
         "@rules_cc//cc/runfiles",
     ],
+)
+
+# Game-agnostic, deterministic MJCF-items -> glTF 2.0 binary (GLB) exporter
+# (REQ-DEV-53). Pure Python stdlib with zero @mujoco dependency.
+py_library(
+    name = "field_glb",
+    srcs = ["field_glb.py"],
+    visibility = ["//visibility:public"],
+)
+
+# REQ-DEV-53: deterministic GLB export, header/chunk alignment, box/cylinder/
+# convex-hull outward winding, plane filtering, sRGB linearization and BLEND
+# materials, Z-up -> Y-up root rotation, and fail-closed validation.
+py_test(
+    name = "field_glb_test",
+    size = "small",
+    srcs = ["field_glb_test.py"],
+    legacy_create_init = False,
+    deps = [":field_glb"],
 )
