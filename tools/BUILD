@@ -153,6 +153,7 @@ py_binary(
         ":layers_lib",
         ":scaffold_lib",
         ":sync_manifest_lib",
+        ":trace_lib",
     ],
 )
 
@@ -192,6 +193,7 @@ py_test(
         ":layers_lib",
         ":scaffold_lib",
         ":sync_manifest_lib",
+        ":trace_lib",
         "//talOS/python:talos",
         "@rules_python//python/runfiles",
     ],
@@ -245,6 +247,7 @@ py_test(
         ":layers_lib",
         ":scaffold_lib",
         ":sync_manifest_lib",
+        ":trace_lib",
         "//talOS/memory:shm_name",
         "@rules_python//python/runfiles",
     ],
@@ -388,6 +391,7 @@ py_binary(
     deps = [
         ":bazel_query",
         ":layers_lib",
+        ":trace_lib",
     ],
 )
 
@@ -408,6 +412,7 @@ py_test(
         ":layers_lib",
         ":scaffold_lib",
         ":sync_manifest_lib",
+        ":trace_lib",
     ],
 )
 
@@ -489,6 +494,7 @@ py_binary(
         "trace.py",
     ],
     visibility = ["//visibility:public"],
+    deps = [":trace_lib"],
 )
 
 py_test(
@@ -501,6 +507,7 @@ py_test(
     ],
     legacy_create_init = False,
     main = "lint_test_time_test.py",
+    deps = [":trace_lib"],
 )
 
 # python3 tools/check_testing_rules.py (CI: the lint job)
@@ -607,6 +614,20 @@ py_test(
     main = "check_file_sizes_test.py",
 )
 
+# Cohesive modules backing tools/trace.py (REQ-DEV-25).
+py_library(
+    name = "trace_lib",
+    srcs = [
+        "trace_lib/__init__.py",
+        "trace_lib/attach_cpp.py",
+        "trace_lib/attach_py.py",
+        "trace_lib/attach_ts.py",
+        "trace_lib/build_ast.py",
+        "trace_lib/catalogue.py",
+        "trace_lib/engine.py",
+    ],
+)
+
 # python3 tools/trace.py --check (CI: the lint job)
 # Every SAFE, CONTRACT and P0 requirement has a tagged test or a cited
 # verification; gaps are listed with their TODO item in trace_waivers.txt.
@@ -619,6 +640,7 @@ py_test(
     ],
     legacy_create_init = False,
     main = "trace_test.py",
+    deps = [":trace_lib"],
 )
 
 # python3 tools/check_deps_listed.py (CI: the lint job)
@@ -894,6 +916,13 @@ py_test(
         "lint_test_time.py",
         "source_lints.sh",
         "trace.py",
+        "trace_lib/__init__.py",
+        "trace_lib/attach_cpp.py",
+        "trace_lib/attach_py.py",
+        "trace_lib/attach_ts.py",
+        "trace_lib/build_ast.py",
+        "trace_lib/catalogue.py",
+        "trace_lib/engine.py",
     ],
     legacy_create_init = False,
     shard_count = 4,

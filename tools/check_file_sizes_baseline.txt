@@ -104,5 +104,4 @@ tools/new_subsystem_test.py 1907
 tools/remote_agent.py 1998
 tools/robot.py 1721
 tools/test_rio_in_the_loop.py 1902
-tools/trace.py 2807
 tools/trace_test.py 1641
