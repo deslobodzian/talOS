@@ -338,6 +338,7 @@ serves none is listed as such with the TODO.md item that settles it.
 | `frc/drivetrain` | REQ-SAFE-02, REQ-SAFE-04, REQ-SAFE-07, REQ-SAFE-09, REQ-SAFE-22, REQ-CONTRACT-18, REQ-CONTRACT-25, REQ-RT-06 |
 | `frc/integration` | REQ-SAFE-14, REQ-RT-06 (multi-node teleop chain under `talos::Sim`) |
 | `frc/kinematics` | REQ-DEV-26 (swerve module setpoint optimization and four-module kinematics) |
+| `frc/pose_estimator` | REQ-CONTRACT-18, REQ-CONTRACT-48, REQ-RT-06 |
 | `frc/simulation` | REQ-DEV-15 (swerve dynamics parity with `PhysicsSimBackend`), REQ-DEV-53 (`field_glb` exporter) |
 | `frc/trajectory` | REQ-DEV-13 to REQ-DEV-15, REQ-DEV-20; REQ-RT-06 for the calls an `update()` makes (`sample`, `EventCursor::advance`, `HolonomicFollower::step`, `assign` within `reserve`, `MakeStraightLine`, `SpatialPath::sample`/`project`, `SpatialEventCursor::advance`, `SwerveDynamicModel`, `BatteryVoltageEstimator::update`, `MpccController::step`/`reset`) |
 | `bench` | REQ-CONTRACT-19, REQ-CONTRACT-41; bench procedures for REQ-RT-14, REQ-RT-15; composition evidence for REQ-SAFE-31 (the soak, `bench/main_processor/simulation`); the bench nodes: the node test matrix proves the node drives through its `Target` (REQ-SAFE-07, case 1) and reports its state (REQ-CONTRACT-25); the neutral half of REQ-SAFE-02, REQ-SAFE-07 and REQ-SAFE-09 is the flush's (REQ-SAFE-41); REQ-SAFE-04, REQ-CONTRACT-14 (motor), REQ-CONTRACT-18, REQ-RT-06, REQ-DEV-26 (swerve module) |
