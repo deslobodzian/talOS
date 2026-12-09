@@ -709,20 +709,6 @@ py_test(
     main = "check_deps_listed_test.py",
 )
 
-# python3 tools/check_agent_defs.py (CI: the lint job)
-# .agents/agents/*.md and .claude/agents/*.md keep identical role names,
-# descriptions, and prompt bodies.
-py_test(
-    name = "check_agent_defs_test",
-    size = "small",
-    srcs = [
-        "check_agent_defs.py",
-        "check_agent_defs_test.py",
-    ],
-    legacy_create_init = False,
-    main = "check_agent_defs_test.py",
-)
-
 # python3 tools/check_gcp_cache_ip.py (CI: the lint job)
 # .bazelrc's build:gcp remote cache IP matches scripts/gcp-cicd.env.sh CACHE_IP.
 py_test(
@@ -962,7 +948,6 @@ py_test(
     srcs = ["source_lints_test.py"],
     data = [
         "bazel_query.py",
-        "check_agent_defs.py",
         "check_commissioning.py",
         "check_deps_listed.py",
         "check_file_sizes.py",

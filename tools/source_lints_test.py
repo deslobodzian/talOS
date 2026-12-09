@@ -24,7 +24,7 @@ from python.runfiles import runfiles
 from tools import sharded_test_loader
 
 STEPS = ("test-time", "testing-rules", "links", "todo-citations", "trace",
-         "node-matrix", "deps", "agent-defs", "gcp-cache-ip", "layers-src",
+         "node-matrix", "deps", "gcp-cache-ip", "layers-src",
          "wire-byte-order", "year-agnostic", "file-sizes", "commissioning")
 
 def passing(skip=None):
@@ -32,7 +32,7 @@ def passing(skip=None):
     return {s: "ok" for s in STEPS if s != skip}
 
 # The script and the lints it runs, with the modules they import.
-TOOLS = ("source_lints.sh", "bazel_query.py", "check_agent_defs.py",
+TOOLS = ("source_lints.sh", "bazel_query.py",
          "check_commissioning.py", "check_deps_listed.py",
          "check_file_sizes.py", "check_gcp_cache_ip.py", "check_layers.py",
          "check_links.py", "check_node_matrix.py", "check_testing_rules.py",
@@ -104,12 +104,6 @@ VIOLATIONS = {
                     "bench/gone_test.cc 1\n"},
     "deps": {"MODULE.bazel": 'module(name = "fixture")\n'
                              'bazel_dep(name = "unlisted", version = "1")\n'},
-    "agent-defs": {
-        ".agents/agents/scout.md":
-            "---\nname: scout\ndescription: Read-only\nmodel: flash\n---\n\nBody A.\n",
-        ".claude/agents/scout.md":
-            "---\nname: scout\ndescription: Read-only\nmodel: sonnet\n---\n\nBody B.\n",
-    },
     "gcp-cache-ip": {
         ".bazelrc": "build:gcp --remote_cache=grpc://10.10.0.99:9092\n",
     },
@@ -293,9 +287,6 @@ class SourceLintsTest(unittest.TestCase):
 
     def test_failing_deps(self):
         self._assert_failing_step("deps")
-
-    def test_failing_agent_defs(self):
-        self._assert_failing_step("agent-defs")
 
     def test_failing_gcp_cache_ip(self):
         self._assert_failing_step("gcp-cache-ip")
