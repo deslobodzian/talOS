@@ -1,22 +1,28 @@
 #pragma once
 
 // Safe, non-privileged operations behind the templates and inlines in
-// talOS/node/node.h. Privileged framework hooks (NodeAccess, which inherits
-// these and adds add_hardware_request, mark_untargeted_outputs, create/start,
-// declared_graph and add_observer) live in talOS/node/access.h behind the
-// restricted //talOS/node:access target so robot node code cannot include or
-// link them.
+// talOS/node/node.h and talOS/node/handles.h. Privileged framework hooks
+// (NodeAccess, which inherits these and adds add_hardware_request,
+// mark_untargeted_outputs, create/start, declared_graph and add_observer) live
+// in talOS/node/access.h behind the restricted //talOS/node:access target so
+// robot node code cannot include or link them.
 
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <typeindex>
+#include <typeinfo>
+#include <utility>
 #include <vector>
 
 #include "talOS/schema/identity.h"
@@ -36,9 +42,6 @@ struct NodeSetup;   // talOS/node/access.h (restricted: //talOS/node:access)
 using Instance = std::shared_ptr<void>;
 using InstanceFactory = std::function<Instance(Node&)>;
 
-template <class T>
-InstanceFactory MakeInstance();  // node.h
-
 // The binary's main: flags, describe/replay/realtime, logging, the live
 // registry.
 int RunMain(int argc, char** argv, const char* node_name,
@@ -47,11 +50,30 @@ int RunMain(int argc, char** argv, const char* node_name,
 using MessageCallback = std::function<void(const void*)>;
 using ParamTable = std::optional<std::string_view>;
 
+// What failed during node construction (FailHostedNode): a hosted C++ node
+// class (HostCppNode) or a mechanism opened through the C ABI.
+enum class HostedFailureKind : std::uint8_t {
+  kClass,
+  kMechanism,
+};
+
+void CheckHostNodeOpen(const Node& node);
+void CheckHostExtensionAbsent(const Node& node, std::type_index type);
+void AttachHostedNode(Node& node, std::type_index type,
+                      std::shared_ptr<void> object,
+                      std::function<void()> update);
+// A hosted class's or mechanism's construction threw after it began: what that
+// constructor registered (timers, callbacks, hooks capturing its this) stays on
+// the node, so NodeAccess::start refuses the node, naming what failed.
+void FailHostedNode(
+    Node& node, std::string_view class_name, std::string_view what,
+    HostedFailureKind kind = HostedFailureKind::kClass) noexcept;
+
 // Non-privileged operations backing talos::Node, Subscription, Publisher,
-// BytePublisher and StateMachine templates in node.h; NodeAccess
-// (access.h) inherits them and adds the privileged hooks. Never opens or
-// writes hardware requests (add_publisher refuses /hw/request and
-// publisher_send refuses any slot opened by NodeAccess::add_hardware_request).
+// BytePublisher and StateMachine templates; NodeAccess (access.h) inherits
+// them and adds the privileged hooks. Never opens or writes hardware requests
+// (add_publisher refuses /hw/request and publisher_send refuses any slot
+// opened by NodeAccess::add_hardware_request).
 struct NodeDetail {
   // Called on every tick before the after_update hooks. Set before start().
   // Clears abi_update.
@@ -148,5 +170,101 @@ struct NodeDetail {
   static void set_host_error(std::string_view message) noexcept;
   static const char* host_error() noexcept;
 };
+
+inline Node& RequireBoundNode(Node* node, const char* what) {
+  if (node == nullptr) {
+    throw std::logic_error(std::string{what} +
+                           " handle is not bound to a Node");
+  }
+  return *node;
+}
+
+template <class T>
+std::optional<T> FindParam(const Node& node, std::string_view key,
+                           ParamTable subsystem = {}) {
+  if constexpr (std::is_same_v<T, bool>) {
+    return NodeDetail::find_bool(node, key, subsystem);
+  } else if constexpr (std::is_integral_v<T>) {
+    const std::optional<std::int64_t> value =
+        NodeDetail::find_int(node, key, subsystem);
+    if (!value) return std::nullopt;
+    if (!std::in_range<T>(*value)) {
+      NodeDetail::param_error(node, key, "is out of range", subsystem);
+    }
+    return static_cast<T>(*value);
+  } else if constexpr (std::is_floating_point_v<T>) {
+    const std::optional<double> value =
+        NodeDetail::find_double(node, key, subsystem);
+    if (!value) return std::nullopt;
+    return static_cast<T>(*value);
+  } else if constexpr (std::is_same_v<T, std::string>) {
+    return NodeDetail::find_string(node, key, subsystem);
+  } else if constexpr (std::is_same_v<T, std::vector<std::string>>) {
+    return NodeDetail::find_string_list(node, key, subsystem);
+  } else if constexpr (std::is_same_v<T, std::vector<double>>) {
+    return NodeDetail::find_double_list(node, key, subsystem);
+  } else {
+    static_assert(sizeof(T) == 0,
+                  "param<T>: T must be bool, an integer, double, std::string, "
+                  "std::vector<std::string> or std::vector<double>");
+  }
+}
+
+template <class T>
+InstanceFactory MakeInstance() {
+  static_assert(std::is_constructible_v<T, Node&>,
+                "a talos node class must be constructible from talos::Node&");
+  return [](Node& node) -> Instance {
+    auto object = std::make_shared<T>(node);
+    if constexpr (requires(T& t) { t.update(); }) {
+      NodeDetail::set_update(node, [raw = object.get()] { raw->update(); });
+    }
+    return object;
+  };
+}
+
+// A throw once T's constructor has begun fails the node for good
+// (FailHostedNode): the constructor's registrations cannot be taken back, and
+// a host that caught the error would otherwise start a node whose callbacks
+// point into the destroyed object. A refusal before it (a second instance)
+// leaves the node usable.
+template <class T>
+std::int32_t HostCppNode(void* raw_node, const char* class_name) noexcept {
+  static_assert(std::is_constructible_v<T, Node&>,
+                "a talos node class must be constructible from talos::Node&");
+  NodeDetail::set_host_error({});
+  Node* constructing = nullptr;
+  try {
+    if (raw_node == nullptr) {
+      NodeDetail::set_host_error("HostCppNode: null node");
+      return -1;
+    }
+    auto& node = *static_cast<Node*>(raw_node);
+    CheckHostNodeOpen(node);
+    CheckHostExtensionAbsent(node, typeid(T));
+    constructing = &node;
+    auto object = std::make_shared<T>(node);
+    std::function<void()> update;
+    if constexpr (requires(T& t) { t.update(); }) {
+      T* raw = object.get();
+      update = [raw] { raw->update(); };
+    }
+    AttachHostedNode(node, typeid(T), std::move(object), std::move(update));
+    return 0;
+  } catch (const std::exception& e) {
+    if (constructing != nullptr) {
+      FailHostedNode(*constructing, class_name, e.what());
+    }
+    NodeDetail::set_host_error(e.what());
+    std::fprintf(stderr, "HostCppNode: %s\n", e.what());
+    return -1;
+  } catch (...) {
+    if (constructing != nullptr) {
+      FailHostedNode(*constructing, class_name, "unknown error");
+    }
+    NodeDetail::set_host_error("HostCppNode: unknown error");
+    return -1;
+  }
+}
 
 }  // namespace talos::detail

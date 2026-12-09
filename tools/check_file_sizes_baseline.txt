@@ -24,7 +24,7 @@ talOS/bridge/hardware_node_test.cc 3490
 talOS/bridge/trust_test.cc 3556
 talOS/build/bundle_builder.py 1009
 talOS/build/bundle_builder_test.py 2181
-talOS/configuration/config_parser.h 466
+talOS/configuration/config_parser.h 457
 talOS/configuration/config_test.cc 3798
 talOS/devices/devices.cc 1604
 talOS/devices/devices.h 481
@@ -65,12 +65,9 @@ talOS/launcher/session_report_test.py 1729
 talOS/launcher/supervision_test.cc 8692
 talOS/mechanisms/position_mechanism_test.cc 3242
 talOS/memory/shared_memory_ptr.h 449
-talOS/node/node.cc 2047
-talOS/node/node.h 634
 talOS/node/node_binary_test.cc 1994
 talOS/node/node_test.cc 2644
-talOS/node_api/node_api.cc 1113
-talOS/node_api/node_api.h 774
+talOS/node_api/node_api.h 770
 talOS/node_api/node_api_test.cc 2753
 talOS/python/talos_test.py 2049
 talOS/rtms/ring_registration_test.cc 2513

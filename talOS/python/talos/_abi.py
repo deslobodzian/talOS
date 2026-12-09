@@ -9,7 +9,7 @@ import math
 import os
 import threading
 
-_EXPECTED_ABI_VERSION = 43
+_EXPECTED_ABI_VERSION = 44
 _LIBRARIES = ("libtalos_node_testing.so", "libtalos_node.so")
 
 c_int8, c_uint8, c_int16 = (ctypes.c_int8, ctypes.c_uint8, ctypes.c_int16)
@@ -195,6 +195,8 @@ _SIGNATURES = {
     "talos_node_tick": (c_uint64, [c_void_p]),
     "talos_node_next_update": (c_uint64, [c_void_p]),
     "talos_node_period_ns": (c_int64, [c_void_p]),
+    "talos_node_command_timeout_ns": (c_int64, [c_void_p]),
+    "talos_node_field": (c_int32, [c_void_p, _P(c_double), _P(c_double)]),
     "talos_node_config_path": (c_char_p, [c_void_p]),
     "talos_node_session_dir": (c_char_p, [c_void_p]),
     "talos_node_trajectory_path": (c_int32, [c_void_p, c_char_p, c_char_p,

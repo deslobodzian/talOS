@@ -40,8 +40,17 @@ cc_library(
 # excluded from downstream robot-node compile sandboxes (RULES.md 2).
 cc_library(
     name = "node",
-    srcs = ["node.cc"],
-    hdrs = ["node.h"],
+    srcs = [
+        "node.cc",
+        "node_impl.h",
+        "node_params.cc",
+        "node_runner.cc",
+        "node_topics.cc",
+    ],
+    hdrs = [
+        "handles.h",
+        "node.h",
+    ],
     implementation_deps = [
         ":access_hdr",
         ":loop_port",
@@ -57,6 +66,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":node_detail",
+        "//talOS/configuration:field_config",
         "//talOS/events:events_core",
         "//talOS/ipc:concepts",
         "//talOS/schema:identity",
@@ -245,6 +255,24 @@ cc_test(
         "@googletest//:gtest",
         "@googletest//:gtest_main",
         "@rules_cc//cc/runfiles",
+    ],
+)
+
+cc_test(
+    name = "node_config_test",
+    size = "small",
+    srcs = ["node_config_test.cc"],
+    deps = [
+        ":access",
+        ":allocation_probe",
+        ":loop_port",
+        ":node",
+        ":test_messages",
+        ":testing",
+        "//talOS/configuration",
+        "//talOS/events",
+        "//talOS/introspection:describe",
+        "@googletest//:gtest_main",
     ],
 )
 

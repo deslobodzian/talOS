@@ -19,8 +19,8 @@
 The class is built with the node and registers everything in __init__;
 update(), when present, runs every period. This is a thin binding over the
 C++ talos::Node (talOS/node), so both languages behave the same. Times are
-float seconds (node.now, node.period, Subscription.age, HardwareLink.age,
-StateMachine.time_in_state), except integer nanoseconds in:
+float seconds (node.now, node.period, node.command_timeout, Subscription.age,
+HardwareLink.age, StateMachine.time_in_state), except integer nanoseconds in:
 - names ending in _ns (node.now_ns, hardware_sample_time_ns, and message
   fields such as sample_time_ns);
 - the hardware sample times, integer node-clock nanoseconds or None:
@@ -36,6 +36,7 @@ exceptions retained for Python API stability.
 """
 
 import ctypes
+import dataclasses
 import enum
 import gc
 import hashlib
@@ -43,6 +44,7 @@ import importlib.util
 import math
 import os
 import sys
+import typing
 
 from talos import _abi
 from talos._abi import TalosError, lib
@@ -61,7 +63,8 @@ __all__ = [
     "Alliance", "AnalogInput", "ArmingBlocker", "ArmingInputKind",
     "BytePublisher", "CANcoder", "DigitalInput",
     "DigitalOutput", "DriverStation", "DynamicActionSpec", "DynamicActions",
-    "DynamicCompareOp", "DynamicUntilSpec", "Encoder", "Gyro", "HardwareLink",
+    "DynamicCompareOp", "DynamicUntilSpec", "Encoder", "FieldConfig", "Gyro",
+    "HardwareLink",
     "Joystick", "Message", "Mode", "Motor", "Node", "OperatorArming",
     "Publisher", "PwmOutput", "StateMachine",
     "Subscription", "TalosError", "Target", "TargetLane", "Wake",
@@ -87,6 +90,13 @@ _PARAM_KINDS = {bool: _abi.PARAM_BOOL, int: _abi.PARAM_INT,
                 float: _abi.PARAM_DOUBLE, str: _abi.PARAM_STRING}
 
 
+@dataclasses.dataclass(frozen=True)
+class FieldConfig:
+    """Optional [field] floor dimensions in metres (talos::config::FieldConfig)."""
+    length_m: float
+    width_m: float
+
+
 def _param_kind(key, default):
     """The talos_node_param kind a default asks for."""
     if not isinstance(default, list):
@@ -100,6 +110,25 @@ def _param_kind(key, default):
         return _abi.PARAM_DOUBLE_LIST
     raise TypeError(f"param {key!r}: a list default must hold only strings "
                     "or only numbers")
+
+
+def _param_kind_for_type(key, param_type):
+    """The talos_node_param kind an optional_param type asks for."""
+    if param_type is None:
+        return _abi.PARAM_ANY
+    if isinstance(param_type, type) and param_type in _PARAM_KINDS:
+        return _PARAM_KINDS[param_type]
+    if param_type is list:
+        return _abi.PARAM_LIST
+    if typing.get_origin(param_type) is list:
+        args = typing.get_args(param_type)
+        if args == (str,):
+            return _abi.PARAM_STRING_LIST
+        if args == (float,):
+            return _abi.PARAM_DOUBLE_LIST
+    raise TypeError(
+        f"optional_param {key!r}: expected bool, int, float, str, list, "
+        f"list[str], list[float], or None, got {param_type!r}")
 
 
 def _param_value(out):
@@ -173,6 +202,23 @@ class Node:
         return _abi.value(lib.talos_node_period_ns(self._handle), 0) / _NS
 
     @property
+    def command_timeout(self):
+        """[robot] command_timeout_us in float seconds (C++ node.command_timeout())."""
+        return _abi.value(
+            lib.talos_node_command_timeout_ns(self._handle), 0) / _NS
+
+    @property
+    def field(self):
+        """Optional [field] floor dimensions as FieldConfig, or None when unset."""
+        length_m = _abi.c_double(0.0)
+        width_m = _abi.c_double(0.0)
+        present = _abi.ok(lib.talos_node_field(
+            self._handle, ctypes.byref(length_m), ctypes.byref(width_m)))
+        if not present:
+            return None
+        return FieldConfig(length_m=length_m.value, width_m=width_m.value)
+
+    @property
     def config_path(self):
         return _abi.value(lib.talos_node_config_path(self._handle),
                           b"").decode()
@@ -207,6 +253,19 @@ class Node:
         found = _abi.ok(lib.talos_node_param(
             self._handle, _abi.encode(key), kind, default is _REQUIRED, out))
         return _param_value(out) if found else default
+
+    def optional_param(self, key, param_type=None):
+        """A key of this subsystem's config table, or None when absent.
+
+        When `param_type` is given (bool, int, float, str, list, list[str],
+        or list[float]), a present key of another type raises TalosError
+        (matching C++ Node::optional_param<T>).
+        """
+        kind = _param_kind_for_type(key, param_type)
+        out = _abi.Param()
+        found = _abi.ok(lib.talos_node_param(
+            self._handle, _abi.encode(key), kind, False, out))
+        return _param_value(out) if found else None
 
     def param_of(self, subsystem, key, default=_REQUIRED):
         """param() of another subsystem's table, [subsystems.<subsystem>].

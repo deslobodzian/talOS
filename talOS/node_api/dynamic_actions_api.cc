@@ -40,11 +40,6 @@ struct DynamicActionsStore {
   std::vector<std::unique_ptr<DynamicActions>> sets;
 };
 
-std::size_t Index(std::int64_t index) {
-  if (index < 0) throw std::out_of_range("negative index");
-  return static_cast<std::size_t>(index);
-}
-
 DynamicActions& Get(TalosNode* node, std::int64_t index) {
   auto* store =
       static_cast<DynamicActionsStore*>(detail::NodeAccess::find_extension(

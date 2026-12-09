@@ -40,6 +40,7 @@
 #include <variant>
 #include <vector>
 
+#include "talOS/configuration/field_config.h"
 #include "talOS/hardware/config.h"
 #include "toml.hpp"
 
@@ -166,16 +167,6 @@ struct SimulationStartPose {
   double y_m{2.0};
   double yaw_rad{0.0};
   bool operator==(const SimulationStartPose&) const = default;
-};
-
-// Optional `[field]`: the field's floor in the field frame, x from 0 to
-// length_m and y from 0 to width_m (metres). A file that sets it sets both
-// keys, each a finite number above 0. Unset, talOS knows no field size.
-struct FieldConfig {
-  double length_m{0.0};
-  double width_m{0.0};
-
-  bool operator==(const FieldConfig&) const = default;
 };
 
 // Optional `[simulation.mujoco.vision]`: deterministic AprilTag visibility

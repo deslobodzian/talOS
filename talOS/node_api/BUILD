@@ -28,6 +28,7 @@ cc_library(
     deps = [
         ":node_api_h",
         "//talOS/node",
+        "//talOS/schema:identity",
     ],
 )
 
@@ -45,6 +46,7 @@ cc_library(
         "dynamic_actions_api.cc",
         "mechanisms_api.cc",
         "node_api.cc",
+        "target_api.cc",
     ],
     hdrs = ["node_api.h"],
     visibility = ["//talOS:__subpackages__"],
@@ -141,6 +143,16 @@ cc_shared_library(
     shared_lib_name = "libtalos_node_testing.so",
     visibility = ["//talOS:__subpackages__"],
     deps = [":node_api_testing"],
+)
+
+cc_test(
+    name = "node_config_api_test",
+    size = "small",
+    srcs = ["node_config_api_test.cc"],
+    deps = [
+        ":node_api_testing",
+        "@googletest//:gtest_main",
+    ],
 )
 
 cc_test(

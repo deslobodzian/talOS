@@ -3,6 +3,7 @@
 // Shared by node_api.cc and node_api_testing.cc: error capture and the
 // callback adapters.
 
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <stdexcept>
@@ -11,6 +12,7 @@
 
 #include "talOS/node/node.h"
 #include "talOS/node_api/node_api.h"
+#include "talOS/schema/identity.h"
 
 namespace talos::node_api {
 
@@ -49,6 +51,27 @@ inline const char* NonNull(const char* text, const char* what) {
     throw std::invalid_argument(std::string{what} + " is NULL");
   }
   return text;
+}
+
+inline std::size_t Index(std::int64_t index) {
+  if (index < 0) throw std::out_of_range("negative index");
+  return static_cast<std::size_t>(index);
+}
+
+// A TalosSchema as the identity the C++ registration takes.
+inline schema::Identity Schema(const TalosSchema* schema) {
+  if (schema == nullptr || schema->name == nullptr) {
+    throw std::invalid_argument("null TalosSchema");
+  }
+  if (schema->bfbs == nullptr && schema->bfbs_size != 0) {
+    throw std::invalid_argument("TalosSchema bfbs is null");
+  }
+  return schema::Identity{
+      schema->name, schema->hash,
+      schema->bfbs_size == 0
+          ? std::string{}
+          : std::string{static_cast<const char*>(schema->bfbs),
+                        schema->bfbs_size}};
 }
 
 // A callback's non-zero return becomes an exception on the C++ side. When

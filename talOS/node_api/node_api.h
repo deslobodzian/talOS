@@ -1,26 +1,17 @@
 #pragma once
 
-// talOS node_api: the C door into talos::Node, the devices layer and the test
-// harness, for nodes written in other languages (the Python `talos` package,
-// talOS/python). Each entry point wraps one C++ operation 1:1; no transport,
-// gating or describe logic lives on the far side, and no codec but the
-// message struct codec (talos._messages), which reads each struct's layout
-// from its .bfbs schema and encodes the bytes flatc's C++ does
+// talOS node_api: C ABI over talos::Node, devices and the test harness for
+// non-C++ nodes (talOS/python). Each entry wraps one C++ operation 1:1; only
+// the schema-driven struct codec (talos._messages) lives on the far side
 // (REQ-CONTRACT-15).
-//
 //   libtalos_node.so          node + devices + talos_run
-//   libtalos_node_testing.so  all of the above, plus the Sim / SimHardware
-//                             section (testonly)
-//
+//   libtalos_node_testing.so  above + Sim / SimHardware (testonly)
 // Rules:
-//   - talos_abi_version() changes whenever the exported surface does; a
-//     caller refuses a library whose version differs from its own.
-//   - No exception crosses this boundary. Failures return TALOS_ERR (or NULL,
-//     or a negative index) with the message in talos_last_error().
-//   - A callback returns 0 on success. Any other value makes the C++ side
-//     throw, which unwinds to the entry point that ran the callback (a
-//     talos_sim_* call, or talos_run, which then exits non-zero). The caller
-//     keeps its own copy of what went wrong.
+//   - talos_abi_version() changes whenever the exported surface changes.
+//   - No exception crosses this boundary: errors return TALOS_ERR/NULL/-1 with
+//     talos_last_error() set.
+//   - A callback returns 0 on success; nonzero throws on the C++ side back to
+//     the caller (talos_sim_* or talos_run).
 //   - Durations and times are integer nanoseconds.
 
 #include <stddef.h>
@@ -30,7 +21,7 @@
 extern "C" {
 #endif
 
-#define TALOS_NODE_ABI_VERSION 43u
+#define TALOS_NODE_ABI_VERSION 44u
 
 enum {
   TALOS_OK = 0,
@@ -84,6 +75,11 @@ uint64_t talos_node_tick(const TalosNode* node);
 // The update() index state machines stamp a transition with.
 uint64_t talos_node_next_update(const TalosNode* node);
 int64_t talos_node_period_ns(const TalosNode* node);
+int64_t talos_node_command_timeout_ns(const TalosNode* node);
+// Optional [field] dimensions in metres: returns 1 with non-NULL outputs set
+// when configured, 0 when unset, TALOS_ERR on error.
+int32_t talos_node_field(const TalosNode* node, double* out_length_m,
+                         double* out_width_m);
 const char* talos_node_config_path(const TalosNode* node);
 // The session output directory (the parent of --log), or NULL when there is
 // none: without --log (tests), and under --describe, --replay and

@@ -128,6 +128,19 @@ talos_messages(
 )
 
 py_test(
+    name = "node_config_test",
+    size = "small",
+    srcs = ["node_config_test.py"],
+    legacy_create_init = False,
+    # ctypes cannot initialize sanitizer runtimes inside the Python host.
+    tags = [
+        "no_asan",
+        "no_tsan",
+    ],
+    deps = [":testing"],
+)
+
+py_test(
     name = "talos_test",
     size = "small",
     srcs = ["talos_test.py"],

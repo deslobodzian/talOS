@@ -9,6 +9,15 @@ exports_files(
     visibility = ["//tools:__pkg__"],
 )
 
+# Lightweight `[field]` dimensions struct; zero dependencies so //talOS/node
+# can expose Node::field() without pulling TOML or hardware headers into robot
+# node compile sandboxes.
+cc_library(
+    name = "field_config",
+    hdrs = ["field_config.h"],
+    visibility = ["//visibility:public"],
+)
+
 cc_library(
     name = "configuration",
     srcs = [
@@ -27,6 +36,7 @@ cc_library(
     ],
     visibility = ["//visibility:public"],
     deps = [
+        ":field_config",
         "//talOS/hardware:config",
         "@tomlplusplus//:toml++",
     ],

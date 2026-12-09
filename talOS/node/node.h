@@ -37,118 +37,25 @@
 // for every output it did not set; anywhere else they throw
 // std::logic_error.
 
-#include <chrono>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <exception>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
-#include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <typeindex>
 #include <typeinfo>
 #include <utility>
-#include <vector>
 
-#include "talOS/events/time.h"
-#include "talOS/ipc/concepts.h"
+#include "talOS/configuration/field_config.h"
+#include "talOS/node/handles.h"
 #include "talOS/node/node_detail.h"
 #include "talOS/schema/identity.h"
 
 namespace talos {
-
-using Time = event::MonotonicTime;
-using Duration = std::chrono::nanoseconds;
-
-// Every user topic's RTMS slot is aligned to 8 bytes, whatever the message's
-// own alignof. The slot layout is part of the shared-memory segment, and both
-// ends of a topic must agree on it, but a Python endpoint cannot know the C++
-// alignof of a flatc struct: its generated class exposes the size and nothing
-// else. Fixing the alignment at the largest a flatbuffer struct can need
-// (8, for a double or a 64-bit integer) makes the layout a function of the
-// size alone, so a C++ publisher and a Python subscriber always open the same
-// segment. Topics whose layout someone else owns (the bridge's /hw/*) are
-// registered through the framework plumbing with that owner's alignment.
-inline constexpr std::size_t kMessageAlignment = 8;
-
-// A message that can cross a topic: a fixed-size flatbuffer struct (tables
-// have no size) that fits the fixed slot alignment and has a schema
-// descriptor, which talos_messages generates for every struct. The topic
-// records the descriptor's name and hash; an endpoint of another schema is
-// refused.
-template <class M>
-concept Message =
-    std::is_trivially_copyable_v<M> && ipc::NotDerivedFromFlatbufferTable<M> &&
-    alignof(M) <= kMessageAlignment && Described<M>;
-
-// Node::subscribe options.
-struct SubscribeOptions {
-  bool optional = false;  // the graph lint tolerates no publisher
-};
-
-// When a callback subscription's messages reach its callback
-// (Node::subscribe). Either way the callback receives every message in
-// sequence, at most 64 per topic per drain.
-enum class Wake : std::uint8_t {
-  // Each publication wakes the node, so the callback runs as the message
-  // arrives: for a handler that must act at once (a Driver Station
-  // listener).
-  kOnPublish,
-  // Publications never wake the node: the messages wait, in sequence, for
-  // its next drain, right before its next timer (update(), every()) or on
-  // another topic's wake. For a node that needs every message but acts on
-  // them only at its tick. A drain that stops at the 64-message cap is
-  // followed at once by another, as for kOnPublish, so a fast topic does
-  // not fall behind by a batch per tick; only more than the ring's 1023
-  // unread between two drains are lost, counted as dropped.
-  kAtDrain,
-};
-
-// Node::publish_bytes options.
-struct BytePublishOptions {
-  // Ring slots; a power of two, at most 1024 (what loop topics use). Every
-  // process on the topic must agree.
-  std::size_t slots = 1024;
-  // A full queue refuses the newest message instead of overwriting the oldest
-  // unread one, so a reader may keep using a slot while it holds it.
-  bool drop_newest = false;
-  // The reader is outside the session (a viewer, not a node): the graph lint
-  // expects no subscriber.
-  bool external = false;
-};
-
-class BytePublisher;
-
-template <Message M>
-class Subscription;
-template <Message M>
-class Publisher;
-
-namespace detail {
-void CheckHostNodeOpen(const Node& node);
-void AttachHostedNode(Node& node, std::type_index type,
-                      std::shared_ptr<void> object,
-                      std::function<void()> update);
-// What failed during node construction (FailHostedNode): a hosted C++ node
-// class (HostCppNode) or a mechanism opened through the C ABI.
-enum class HostedFailureKind : std::uint8_t {
-  kClass,
-  kMechanism,
-};
-// A hosted class's or mechanism's construction threw after it began: what that
-// constructor registered (timers, callbacks, hooks capturing its this) stays on
-// the node, so NodeAccess::start refuses the node, naming what failed.
-void FailHostedNode(
-    Node& node, std::string_view class_name, std::string_view what,
-    HostedFailureKind kind = HostedFailureKind::kClass) noexcept;
-}  // namespace detail
 
 class Node {
  public:
@@ -167,6 +74,9 @@ class Node {
   Time now() const;
   std::uint64_t tick() const;  // update() calls so far, one that threw included
   Duration period() const;     // [subsystem] period_us, else [robot] period_us
+  Duration command_timeout() const;  // [robot] command_timeout_us
+  // Optional `[field]` floor dimensions in metres, or nullopt when unset.
+  std::optional<config::FieldConfig> field() const;
   const std::string& config_path() const;  // the robot config (--config)
   // The session output directory the launcher started this node under: the
   // parent directory of --log. nullopt without --log (tests) and in every
@@ -197,6 +107,8 @@ class Node {
   T param(std::string_view key, T fallback) const;
   template <class T>
   T param(std::string_view key) const;  // throws if missing
+  template <class T>
+  std::optional<T> optional_param(std::string_view key) const;
 
   // The same, read from another subsystem's table ([subsystems.<subsystem>]),
   // for a value that subsystem owns (the drivetrain's module offsets), so it
@@ -279,200 +191,11 @@ class Node {
   std::unique_ptr<Impl> impl_;
 };
 
-// Latest value on a topic, kept by the framework. A cheap copyable value.
-template <Message M>
-class Subscription {
- public:
-  Subscription() = default;
-
-  bool has_value() const;
-  const M& value() const;  // zero-initialized M until the first message
-  const M* operator->() const { return &value(); }
-  const M& operator*() const { return value(); }
-  bool fresh() const;  // has_value() && age() < [robot] command_timeout_us
-  bool fresh(Duration max_age) const;
-  Duration age() const;  // now - publish time (max if none)
-  bool updated() const;  // a message arrived since the previous update() began
-
- private:
-  friend class Node;
-  Subscription(Node* node, std::size_t index) : node_{node}, index_{index} {}
-  Node* node_{nullptr};
-  std::size_t index_{0};
-};
-
-template <Message M>
-class Publisher {
- public:
-  Publisher() = default;
-
-  bool send(const M& message);
-
- private:
-  friend class Node;
-  Publisher(Node* node, std::size_t index) : node_{node}, index_{index} {}
-  Node* node_{nullptr};
-  std::size_t index_{0};
-};
-
-// A variable-length message topic; see Node::publish_bytes.
-class BytePublisher {
- public:
-  BytePublisher() = default;
-
-  // False when the message was not published: longer than max_bytes, or a
-  // drop_newest queue was full.
-  bool send(std::span<const std::byte> message);
-
- private:
-  friend class Node;
-  BytePublisher(Node* node, std::size_t index) : node_{node}, index_{index} {}
-  Node* node_{nullptr};
-  std::size_t index_{0};
-};
-
-// A state plus when it was entered, ticking with the node.
-template <class S>
-  requires std::is_enum_v<S>
-class StateMachine {
- public:
-  StateMachine(Node& node, S initial);
-
-  S state() const {
-    return static_cast<S>(
-        detail::NodeDetail::state_machine_state(*node_, index_));
-  }
-  bool is(S s) const { return state() == s; }
-  S previous() const {
-    return static_cast<S>(
-        detail::NodeDetail::state_machine_previous(*node_, index_));
-  }
-  void go(S next);  // no-op when next == state()
-  // now() minus when go() entered the state: elapsed time, so it includes
-  // a stall the node did not observe (a state entered 30 ms before a 600 ms
-  // stall reads 630 ms on the first tick back). Do not let it permit an
-  // action; see docs/NODE_DEVELOPMENT_GUIDE.md "Durations across a stall".
-  Duration time_in_state() const {
-    return detail::NodeDetail::state_machine_time_in_state(*node_, index_);
-  }
-  // True during the first update() tick that starts in this state.
-  bool just_entered() const {
-    return detail::NodeDetail::state_machine_just_entered(*node_, index_);
-  }
-
- private:
-  Node* node_{nullptr};
-  std::size_t index_{0};
-};
-
 // Runs T as this binary's node; TALOS_NODE(T) calls it.
 template <class T>
 int Run(int argc, char** argv);
 
 // --- template definitions ------------------------------------------------
-
-namespace detail {
-
-inline Node& RequireBoundNode(Node* node, const char* what) {
-  if (node == nullptr) {
-    throw std::logic_error(std::string{what} +
-                           " handle is not bound to a Node");
-  }
-  return *node;
-}
-
-template <class T>
-std::optional<T> FindParam(const Node& node, std::string_view key,
-                           ParamTable subsystem = {}) {
-  if constexpr (std::is_same_v<T, bool>) {
-    return NodeDetail::find_bool(node, key, subsystem);
-  } else if constexpr (std::is_integral_v<T>) {
-    const std::optional<std::int64_t> value =
-        NodeDetail::find_int(node, key, subsystem);
-    if (!value) return std::nullopt;
-    if (!std::in_range<T>(*value)) {
-      NodeDetail::param_error(node, key, "is out of range", subsystem);
-    }
-    return static_cast<T>(*value);
-  } else if constexpr (std::is_floating_point_v<T>) {
-    const std::optional<double> value =
-        NodeDetail::find_double(node, key, subsystem);
-    if (!value) return std::nullopt;
-    return static_cast<T>(*value);
-  } else if constexpr (std::is_same_v<T, std::string>) {
-    return NodeDetail::find_string(node, key, subsystem);
-  } else if constexpr (std::is_same_v<T, std::vector<std::string>>) {
-    return NodeDetail::find_string_list(node, key, subsystem);
-  } else if constexpr (std::is_same_v<T, std::vector<double>>) {
-    return NodeDetail::find_double_list(node, key, subsystem);
-  } else {
-    static_assert(sizeof(T) == 0,
-                  "param<T>: T must be bool, an integer, double, std::string, "
-                  "std::vector<std::string> or std::vector<double>");
-  }
-}
-
-template <class T>
-InstanceFactory MakeInstance() {
-  static_assert(std::is_constructible_v<T, Node&>,
-                "a talos node class must be constructible from talos::Node&");
-  return [](Node& node) -> Instance {
-    auto object = std::make_shared<T>(node);
-    if constexpr (requires(T& t) { t.update(); }) {
-      NodeDetail::set_update(node, [raw = object.get()] { raw->update(); });
-    }
-    return object;
-  };
-}
-
-// A throw once T's constructor has begun fails the node for good
-// (FailHostedNode): the constructor's registrations cannot be taken back, and
-// a host that caught the error would otherwise start a node whose callbacks
-// point into the destroyed object. A refusal before it (a second instance)
-// leaves the node usable.
-template <class T>
-std::int32_t HostCppNode(void* raw_node, const char* class_name) noexcept {
-  static_assert(std::is_constructible_v<T, Node&>,
-                "a talos node class must be constructible from talos::Node&");
-  NodeDetail::set_host_error({});
-  Node* constructing = nullptr;
-  try {
-    if (raw_node == nullptr) {
-      NodeDetail::set_host_error("HostCppNode: null node");
-      return -1;
-    }
-    auto& node = *static_cast<Node*>(raw_node);
-    CheckHostNodeOpen(node);
-    if (NodeDetail::find_extension(node, typeid(T)) != nullptr) {
-      throw std::logic_error(std::string{node.name()} +
-                             ": extension added twice");
-    }
-    constructing = &node;
-    auto object = std::make_shared<T>(node);
-    std::function<void()> update;
-    if constexpr (requires(T& t) { t.update(); }) {
-      T* raw = object.get();
-      update = [raw] { raw->update(); };
-    }
-    AttachHostedNode(node, typeid(T), std::move(object), std::move(update));
-    return 0;
-  } catch (const std::exception& e) {
-    if (constructing != nullptr) {
-      FailHostedNode(*constructing, class_name, e.what());
-    }
-    NodeDetail::set_host_error(e.what());
-    std::fprintf(stderr, "HostCppNode: %s\n", e.what());
-    return -1;
-  } catch (...) {
-    if (constructing != nullptr) {
-      FailHostedNode(*constructing, class_name, "unknown error");
-    }
-    NodeDetail::set_host_error("HostCppNode: unknown error");
-    return -1;
-  }
-}
-
-}  // namespace detail
 
 template <class T>
 T Node::param(std::string_view key, T fallback) const {
@@ -485,6 +208,11 @@ T Node::param(std::string_view key) const {
   std::optional<T> value = detail::FindParam<T>(*this, key);
   if (!value) detail::NodeDetail::param_error(*this, key, "is missing");
   return *std::move(value);
+}
+
+template <class T>
+std::optional<T> Node::optional_param(std::string_view key) const {
+  return detail::FindParam<T>(*this, key);
 }
 
 template <class T>
@@ -547,63 +275,6 @@ T& Node::extension() {
   T& result = *object;
   detail::NodeDetail::add_extension(*this, type, std::move(object));
   return result;
-}
-
-template <Message M>
-bool Subscription<M>::has_value() const {
-  return detail::NodeDetail::subscription_has_value(
-      detail::RequireBoundNode(node_, "Subscription"), index_);
-}
-template <Message M>
-const M& Subscription<M>::value() const {
-  return *static_cast<const M*>(detail::NodeDetail::subscription_value(
-      detail::RequireBoundNode(node_, "Subscription"), index_));
-}
-template <Message M>
-bool Subscription<M>::fresh() const {
-  return fresh(detail::NodeDetail::freshness_timeout(
-      detail::RequireBoundNode(node_, "Subscription")));
-}
-template <Message M>
-bool Subscription<M>::fresh(Duration max_age) const {
-  return detail::NodeDetail::subscription_fresh(
-      detail::RequireBoundNode(node_, "Subscription"), index_, max_age);
-}
-template <Message M>
-Duration Subscription<M>::age() const {
-  return detail::NodeDetail::subscription_age(
-      detail::RequireBoundNode(node_, "Subscription"), index_);
-}
-template <Message M>
-bool Subscription<M>::updated() const {
-  return detail::NodeDetail::subscription_updated(
-      detail::RequireBoundNode(node_, "Subscription"), index_);
-}
-
-template <Message M>
-bool Publisher<M>::send(const M& message) {
-  return detail::NodeDetail::publisher_send(
-      detail::RequireBoundNode(node_, "Publisher"), index_, &message,
-      sizeof(M));
-}
-
-inline bool BytePublisher::send(std::span<const std::byte> message) {
-  return detail::NodeDetail::byte_publisher_send(
-      detail::RequireBoundNode(node_, "BytePublisher"), index_, message);
-}
-
-template <class S>
-  requires std::is_enum_v<S>
-StateMachine<S>::StateMachine(Node& node, S initial)
-    : node_{&node},
-      index_{detail::NodeDetail::add_state_machine(
-          node, static_cast<std::int64_t>(initial))} {}
-
-template <class S>
-  requires std::is_enum_v<S>
-void StateMachine<S>::go(S next) {
-  detail::NodeDetail::state_machine_go(*node_, index_,
-                                       static_cast<std::int64_t>(next));
 }
 
 // The name and target come from the talos_cc_node macro (TALOS_NODE_NAME /

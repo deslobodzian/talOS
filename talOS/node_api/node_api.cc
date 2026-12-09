@@ -39,12 +39,6 @@ thread_local std::string g_session_dir;
 
 using detail::HardwareAccess;
 using detail::NodeAccess;
-using detail::TargetAccess;
-
-std::size_t Index(std::int64_t index) {
-  if (index < 0) throw std::out_of_range("negative index");
-  return static_cast<std::size_t>(index);
-}
 
 std::function<void()> Callback(TalosCallback fn, void* user, const char* what) {
   if (fn == nullptr) {
@@ -111,24 +105,6 @@ static_assert(hardware::kLastMode == hardware::Mode::kTorqueCurrent,
               "a new hardware::Mode needs its TALOS_MODE_* and MotorMode()");
 static_assert(TALOS_WAKE_ON_PUBLISH == static_cast<int>(Wake::kOnPublish) &&
               TALOS_WAKE_AT_DRAIN == static_cast<int>(Wake::kAtDrain));
-
-talos::ArmingInputKind ArmingInputKindOf(std::uint8_t kind) {
-  if (kind > TALOS_ARMING_INPUT_OTHER) {
-    throw std::invalid_argument("unknown arming input kind " +
-                                std::to_string(kind));
-  }
-  return static_cast<talos::ArmingInputKind>(kind);
-}
-constexpr bool SameArmingKind(std::uint8_t abi, talos::ArmingInputKind kind) {
-  return abi == static_cast<std::uint8_t>(kind);
-}
-static_assert(
-    SameArmingKind(TALOS_ARMING_INPUT_NONE, talos::ArmingInputKind::kNone) &&
-    SameArmingKind(TALOS_ARMING_INPUT_AXIS, talos::ArmingInputKind::kAxis) &&
-    SameArmingKind(TALOS_ARMING_INPUT_BUTTON,
-                   talos::ArmingInputKind::kButton) &&
-    SameArmingKind(TALOS_ARMING_INPUT_POV, talos::ArmingInputKind::kPov) &&
-    SameArmingKind(TALOS_ARMING_INPUT_OTHER, talos::ArmingInputKind::kOther));
 
 TalosSample* Out(TalosSample* out) {
   if (out == nullptr) throw std::invalid_argument("null TalosSample");
@@ -376,7 +352,6 @@ using namespace talos::node_api;
 using talos::detail::HardwareAccess;
 using talos::detail::NodeAccess;
 using talos::detail::NodeDetail;
-using talos::detail::TargetAccess;
 
 extern "C" {
 
@@ -433,6 +408,23 @@ uint64_t talos_node_next_update(const TalosNode* node) {
 
 int64_t talos_node_period_ns(const TalosNode* node) {
   return Guard<int64_t>(0, [&] { return AsNode(node).period().count(); });
+}
+
+int64_t talos_node_command_timeout_ns(const TalosNode* node) {
+  return Guard<int64_t>(0,
+                        [&] { return AsNode(node).command_timeout().count(); });
+}
+
+int32_t talos_node_field(const TalosNode* node, double* out_length_m,
+                         double* out_width_m) {
+  return Guard<int32_t>(TALOS_ERR, [&] {
+    const std::optional<talos::config::FieldConfig> field =
+        AsNode(node).field();
+    if (!field) return 0;
+    if (out_length_m != nullptr) *out_length_m = field->length_m;
+    if (out_width_m != nullptr) *out_width_m = field->width_m;
+    return 1;
+  });
 }
 
 const char* talos_node_config_path(const TalosNode* node) {
@@ -497,22 +489,6 @@ int32_t talos_node_param_of(const TalosNode* node, const char* subsystem,
     return ReadParam(node, NonNull(subsystem, "subsystem"), key, kind, required,
                      out);
   });
-}
-
-// A TalosSchema as the identity the C++ registration takes.
-static talos::schema::Identity Schema(const TalosSchema* schema) {
-  if (schema == nullptr || schema->name == nullptr) {
-    throw std::invalid_argument("null TalosSchema");
-  }
-  if (schema->bfbs == nullptr && schema->bfbs_size != 0) {
-    throw std::invalid_argument("TalosSchema bfbs is null");
-  }
-  return talos::schema::Identity{
-      schema->name, schema->hash,
-      schema->bfbs_size == 0
-          ? std::string{}
-          : std::string{static_cast<const char*>(schema->bfbs),
-                        schema->bfbs_size}};
 }
 
 int64_t talos_node_subscribe(TalosNode* node, const char* topic,
@@ -984,128 +960,6 @@ int32_t talos_driver_station_read(TalosNode* node, TalosDriverStation* out) {
     for (std::size_t port = 0; port < TALOS_DS_MAX_JOYSTICKS; ++port) {
       out->joysticks[port] = JoystickOf(ds.joystick(port));
     }
-    return TALOS_OK;
-  });
-}
-
-// --- target lanes ------------------------------------------------------------
-
-int64_t talos_target_open(TalosNode* node, uint32_t message_bytes,
-                          uint32_t alignment, const TalosSchema* schema) {
-  return Guard<int64_t>(-1, [&] {
-    return static_cast<int64_t>(TargetAccess::open_target(
-        AsNode(node), message_bytes, alignment, Schema(schema)));
-  });
-}
-
-int32_t talos_target_get(TalosNode* node, int64_t target, void* out,
-                         int32_t* source_index) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    talos::Node& n = AsNode(node);
-    std::int32_t source = -1;
-    const void* message = TargetAccess::target_get(n, Index(target), source);
-    if (source_index != nullptr) *source_index = source;
-    if (message == nullptr) return 0;
-    if (out != nullptr) {
-      std::memcpy(out, message, TargetAccess::target_bytes(n, Index(target)));
-    }
-    return 1;
-  });
-}
-
-const char* talos_target_source_name(TalosNode* node, int64_t target,
-                                     int32_t source_index) {
-  return Guard<const char*>(nullptr, [&] {
-    const auto sources =
-        TargetAccess::target_sources(AsNode(node), Index(target));
-    if (source_index < 0 ||
-        static_cast<std::size_t>(source_index) >= sources.size()) {
-      throw std::out_of_range("no target source " +
-                              std::to_string(source_index));
-    }
-    return sources[static_cast<std::size_t>(source_index)].c_str();
-  });
-}
-
-int64_t talos_target_lane_open(TalosNode* node, const char* subsystem,
-                               const char* source, uint32_t message_bytes,
-                               uint32_t alignment, const TalosSchema* schema,
-                               int64_t arming) {
-  return Guard<int64_t>(-1, [&] {
-    return static_cast<int64_t>(TargetAccess::open_lane(
-        AsNode(node), NonNull(subsystem, "subsystem"),
-        NonNull(source, "source"), message_bytes, alignment, Schema(schema),
-        arming < 0 ? std::nullopt : std::optional{Index(arming)}));
-  });
-}
-
-int32_t talos_target_lane_send(TalosNode* node, int64_t lane,
-                               const void* message, uint32_t size) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    return TargetAccess::lane_send(AsNode(node), Index(lane), message, size)
-               ? 1
-               : 0;
-  });
-}
-
-int32_t talos_target_lane_release(TalosNode* node, int64_t lane) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    return TargetAccess::lane_release(AsNode(node), Index(lane)) ? 1 : 0;
-  });
-}
-
-int64_t talos_operator_arming_open(TalosNode* node) {
-  return Guard<int64_t>(-1, [&] {
-    return static_cast<int64_t>(TargetAccess::open_arming(AsNode(node)));
-  });
-}
-
-int32_t talos_operator_arming_evaluate(TalosNode* node, int64_t arming,
-                                       int32_t neutral) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    return TargetAccess::arming_evaluate(AsNode(node), Index(arming),
-                                         neutral != 0)
-               ? 1
-               : 0;
-  });
-}
-
-int32_t talos_operator_arming_evaluate_blocker(TalosNode* node, int64_t handle,
-                                               int32_t inputs_neutral,
-                                               uint8_t kind, int8_t port,
-                                               int16_t index,
-                                               int32_t* out_armed) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    const talos::ArmingBlocker blocker{ArmingInputKindOf(kind), port, index};
-    const bool armed = TargetAccess::arming_evaluate(
-        AsNode(node), Index(handle), inputs_neutral != 0, blocker);
-    if (out_armed != nullptr) *out_armed = armed ? 1 : 0;
-    return TALOS_OK;
-  });
-}
-
-int32_t talos_operator_arming_armed(TalosNode* node, int64_t arming) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    return TargetAccess::arming_armed(AsNode(node), Index(arming)) ? 1 : 0;
-  });
-}
-
-int32_t talos_operator_arming_blocker(TalosNode* node, int64_t handle,
-                                      uint8_t* out_kind, int8_t* out_port,
-                                      int16_t* out_index) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    const talos::ArmingBlocker blocker =
-        TargetAccess::arming_blocker(AsNode(node), Index(handle));
-    if (out_kind != nullptr) *out_kind = static_cast<uint8_t>(blocker.kind);
-    if (out_port != nullptr) *out_port = blocker.port;
-    if (out_index != nullptr) *out_index = blocker.index;
-    return TALOS_OK;
-  });
-}
-
-int32_t talos_operator_arming_disarm(TalosNode* node, int64_t arming) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    TargetAccess::arming_disarm(AsNode(node), Index(arming));
     return TALOS_OK;
   });
 }
