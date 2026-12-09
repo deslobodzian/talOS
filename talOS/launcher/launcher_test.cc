@@ -1,6 +1,5 @@
 #include "talOS/launcher/launcher.h"
 
-#include <arpa/inet.h>
 #include <fcntl.h>
 #include <gtest/gtest.h>
 #include <netinet/in.h>
@@ -49,6 +48,7 @@
 #include "talOS/events/session_manifest.h"
 #include "talOS/hardware/packet.h"
 #include "talOS/introspection/describe.h"
+#include "talOS/introspection/lock_file.h"
 #include "talOS/introspection/names.h"
 #include "talOS/launcher/file_digest.h"
 #include "talOS/launcher/log_budget.h"

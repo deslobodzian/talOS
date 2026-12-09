@@ -13,20 +13,15 @@ cc_library(
 
 cc_library(
     name = "teleop",
+    srcs = ["node.cc"],
     hdrs = ["node.h"],
-    visibility = [
-        "//talOS:__subpackages__",
-        "//tools:__pkg__",
-    ],
-    deps = [
+    implementation_deps = [
         ":deadband",
         "//talOS/configuration",
         "//talOS/devices",
         "//talOS/driver_station",
-        "//talOS/hardware",
         "//talOS/introspection:describe",
         "//talOS/introspection:names",
-        "//talOS/node",
         "//talOS/node:access",
         "//talOS/schema:field_path",
         "//talOS/schema:identity",
@@ -34,6 +29,14 @@ cc_library(
         "//talOS/teleop/messages",
         "@flatbuffers//:runtime_cc",
     ],
+    # Keep cc_library from generating talOS/teleop/libteleop.so, which collides
+    # with talos_cc_shared_node(name = "libteleop.so") in this package.
+    linkstatic = True,
+    visibility = [
+        "//talOS:__subpackages__",
+        "//tools:__pkg__",
+    ],
+    deps = ["//talOS/node"],
 )
 
 # Test helper for robot/bench Sim tests to add the declarative teleop node
@@ -53,7 +56,7 @@ cc_library(
 
 talos_cc_node(
     name = "node",
-    srcs = ["node.cc"],
+    srcs = ["node_main.cc"],
     node_name = "teleop",
     visibility = ["//visibility:public"],
     deps = [":teleop"],

@@ -16,7 +16,7 @@
 
 #include "control/control_generated.h"
 #include "schema_test/shapes_generated.h"
-#include "talOS/devices/target.h"
+#include "talOS/devices/devices.h"
 #include "talOS/devices/testing.h"
 #include "talOS/driver_station/driver_station.h"
 #include "talOS/hardware/packet.h"

@@ -51,28 +51,27 @@ cc_library(
 # the atomic writes that keep them.
 cc_library(
     name = "session",
-    srcs = ["session.cc"],
+    srcs = [
+        "session.cc",
+        "session_lock.cc",
+    ],
     hdrs = [
         "file_digest.h",
         "session.h",
         "session_lock.h",
     ],
-    visibility = ["//studio/review:__pkg__"],
-    deps = [
+    implementation_deps = [
         ":console_line",
-        ":hardware_record",
-        ":session_retention",
-        "//talOS/driver_station",
-        "//talOS/events:events_core",
-        "//talOS/events:events_log",
-        "//talOS/events:session_manifest",
-        "//talOS/hardware",
-        "//talOS/introspection:describe",
         "//talOS/introspection:lock_file",
         "//talOS/memory:shared_memory",
+    ],
+    visibility = ["//studio/review:__pkg__"],
+    deps = [
+        ":session_retention",
+        "//talOS/events:session_manifest",
+        "//talOS/introspection:describe",
         "//talOS/process:realtime_outcome",
         "//talOS/protocol",
-        "//talOS/schema:identity",
     ],
 )
 
@@ -130,6 +129,7 @@ cc_test(
         ":session",
         ":stop_signal_guard",
         "//talOS/introspection:describe",
+        "//talOS/introspection:lock_file",
         "@googletest//:gtest_main",
     ],
 )
@@ -177,26 +177,31 @@ cc_library(
 # Phase one: --describe probes, the declared graph, its lint and segments.
 cc_library(
     name = "describe_graph",
-    srcs = ["describe_graph.cc"],
+    srcs = [
+        "describe_graph.cc",
+        "describe_graph_lint.cc",
+    ],
     hdrs = ["describe_graph.h"],
-    deps = [
+    implementation_deps = [
         ":console_line",
-        ":roster",
         ":session",
         ":spawn",
         "//talOS/bridge:messages",
-        "//talOS/configuration",
         "//talOS/events:events_core",
         "//talOS/hardware:config",
-        "//talOS/introspection:describe",
         "//talOS/introspection:endpoint_key",
-        "//talOS/introspection:names",
-        "//talOS/rtms",
         "//talOS/schema:identity",
         "//talOS/schema:unit_suffix",
         "//talOS/telemetry:config_validation",
         "//talOS/telemetry:dashboard_layout",
         "@tomlplusplus//:toml++",
+    ],
+    deps = [
+        ":roster",
+        "//talOS/configuration",
+        "//talOS/introspection:describe",
+        "//talOS/introspection:names",
+        "//talOS/rtms",
     ],
 )
 
@@ -685,12 +690,27 @@ cc_test(
     ],
 )
 
+py_library(
+    name = "session_report_lib",
+    srcs = [
+        "session_report_lib/__init__.py",
+        "session_report_lib/analysis.py",
+        "session_report_lib/metrics.py",
+        "session_report_lib/records.py",
+        "session_report_lib/render.py",
+    ],
+    visibility = ["//visibility:private"],
+)
+
 py_binary(
     name = "session_report",
     srcs = ["session_report.py"],
     data = [":log_dump"],
     visibility = ["//visibility:public"],
-    deps = ["@rules_python//python/runfiles"],
+    deps = [
+        ":session_report_lib",
+        "@rules_python//python/runfiles",
+    ],
 )
 
 py_test(
@@ -706,7 +726,10 @@ py_test(
         ":session_report_fixture",
         ":target_lane_probe",
     ],
-    deps = ["@rules_python//python/runfiles"],
+    deps = [
+        ":session_report_lib",
+        "@rules_python//python/runfiles",
+    ],
 )
 
 # Real launched --sim --start-sim-gateway session verified with session_report
@@ -746,6 +769,7 @@ py_test(
         "perf",
     ],
     deps = [
+        ":session_report_lib",
         "//talOS/memory:shm_name",
         "@rules_python//python/runfiles",
     ],
@@ -785,7 +809,10 @@ py_binary(
     ],
     data = [":log_dump"],
     visibility = ["//visibility:public"],
-    deps = ["@rules_python//python/runfiles"],
+    deps = [
+        ":session_report_lib",
+        "@rules_python//python/runfiles",
+    ],
 )
 
 py_test(
@@ -1009,6 +1036,7 @@ cc_test(
         "//talOS/events:session_manifest",
         "//talOS/hardware",
         "//talOS/introspection:describe",
+        "//talOS/introspection:lock_file",
         "//talOS/introspection:names",
         "//talOS/protocol",
         "//talOS/schema:identity",
@@ -1242,6 +1270,7 @@ cc_test(
         ":supervision_events",
         ":udp_ports_testing",
         "//talOS/bridge:messages",
+        "//talOS/introspection:lock_file",
         "//talOS/introspection:registry",
         "//talOS/protocol",
         "//talOS/rtms",

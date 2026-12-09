@@ -28,10 +28,7 @@ talOS/hardware/gateway_test.cc 6585
 talOS/hardware/sim_physics_test.cc 5233
 talOS/introspection/names_test.cc 2556
 talOS/launcher/closed_output_test.cc 1563
-talOS/launcher/describe_graph.cc 1290
 talOS/launcher/launcher_test.cc 7085
-talOS/launcher/session_lock.h 548
-talOS/launcher/session_report.py 1539
 talOS/launcher/session_report_test.py 1729
 talOS/launcher/supervision_test.cc 8692
 talOS/mechanisms/position_mechanism_test.cc 3242
@@ -42,9 +39,7 @@ talOS/node_api/node_api_test.cc 2753
 talOS/python/talos_test.py 2049
 talOS/rtms/ring_registration_test.cc 2513
 talOS/simulation/mujoco/plant_test.cc 1854
-talOS/telemetry/node.h 679
 talOS/telemetry/node_test.cc 3125
-talOS/teleop/node.h 482
 talOS/teleop/node_test.cc 2051
 talOS/trajectory/mpcc_controller.cc 1749
 talOS/trajectory/spatial_path.cc 1908

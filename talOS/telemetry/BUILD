@@ -204,23 +204,26 @@ cc_test(
 
 cc_library(
     name = "telemetry",
+    srcs = ["node.cc"],
     hdrs = ["node.h"],
-    visibility = _FRAMEWORK_VISIBILITY,
-    deps = [
-        ":channels",
+    implementation_deps = [
         ":config_validation",
-        ":dashboard_layout",
-        ":frames",
         ":schema",
-        ":wire",
         "//talOS/configuration",
         "//talOS/introspection:describe",
         "//talOS/introspection:names",
-        "//talOS/node",
         "//talOS/node:access",
         "//talOS/schema:field_path",
         "//talOS/schema:identity",
         "@flatbuffers//:runtime_cc",
+    ],
+    visibility = _FRAMEWORK_VISIBILITY,
+    deps = [
+        ":channels",
+        ":dashboard_layout",
+        ":frames",
+        ":wire",
+        "//talOS/node",
     ],
 )
 
@@ -241,7 +244,7 @@ cc_library(
 
 talos_cc_node(
     name = "node",
-    srcs = ["node.cc"],
+    srcs = ["node_main.cc"],
     node_name = "telemetry",
     visibility = ["//visibility:public"],
     deps = [":telemetry"],
@@ -255,9 +258,11 @@ cc_test(
         ":frames",
         ":telemetry",
         ":wire",
+        "//talOS/configuration",
         "//talOS/driver_station",
         "//talOS/hardware",
         "//talOS/hardware:sim_messages",
+        "//talOS/introspection:describe",
         "//talOS/msgs:geometry",
         "//talOS/node:access",
         "//talOS/node:allocation_probe",
