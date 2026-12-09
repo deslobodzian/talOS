@@ -25,7 +25,7 @@ from tools import sharded_test_loader
 
 STEPS = ("test-time", "testing-rules", "links", "todo-citations", "trace",
          "node-matrix", "deps", "agent-defs", "gcp-cache-ip", "layers-src",
-         "wire-byte-order", "year-agnostic", "commissioning")
+         "wire-byte-order", "year-agnostic", "file-sizes", "commissioning")
 
 def passing(skip=None):
     """{step: status} of a run in which every step but `skip` passed."""
@@ -34,8 +34,8 @@ def passing(skip=None):
 # The script and the lints it runs, with the modules they import.
 TOOLS = ("source_lints.sh", "bazel_query.py", "check_agent_defs.py",
          "check_commissioning.py", "check_deps_listed.py",
-         "check_gcp_cache_ip.py", "check_layers.py", "check_links.py",
-         "check_node_matrix.py", "check_testing_rules.py",
+         "check_file_sizes.py", "check_gcp_cache_ip.py", "check_layers.py",
+         "check_links.py", "check_node_matrix.py", "check_testing_rules.py",
          "check_todo_citations.py", "check_wire_byte_order.py",
          "check_year_agnostic.py", "layers/__init__.py",
          "layers/bazel_checks.py", "layers/cpp_scan.py", "layers/mujoco.py",
@@ -104,6 +104,9 @@ VIOLATIONS = {
                         "LittleEndianWriter writer{out};\n"},
     # Built from parts so this file itself holds no hit.
     "year-agnostic": {"docs/ROBOT.md": "# Robot\n\nThe 20" + "26 robot.\n"},
+    "file-sizes": {
+        "bench/oversized.h": "".join(f"// line {i}\n" for i in range(1, 402)),
+    },
     "commissioning": {"bench/main_processor/configuration/robot.toml":
                       "[robot]\ncommissioned = true\n"},
 }
@@ -154,6 +157,16 @@ class SourceLintsTest(unittest.TestCase):
             dest = os.path.join(cls.template, "tools", tool)
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             shutil.copy(r.Rlocation(f"_main/tools/{tool}"), dest)
+        copied_tools = {f"tools/{tool}" for tool in TOOLS}
+        with open(r.Rlocation("_main/tools/check_file_sizes_baseline.txt"),
+                  encoding="utf-8") as handle:
+            baseline_lines = [
+                line for line in handle
+                if line.startswith("#") or not line.strip() or
+                line.rsplit(None, 1)[0] in copied_tools
+            ]
+        put(cls.template, "tools/check_file_sizes_baseline.txt",
+            "".join(baseline_lines))
         for path, text in CLEAN.items():
             put(cls.template, path, text)
         for args in (["init", "-q", "--template="], ["add", "."],
@@ -276,6 +289,9 @@ class SourceLintsTest(unittest.TestCase):
     def test_failing_wire_byte_order(self):
         self._assert_failing_step("wire-byte-order")
 
+    def test_failing_file_sizes(self):
+        self._assert_failing_step("file-sizes")
+
     def test_failing_commissioning(self):
         self._assert_failing_step("commissioning")
 
@@ -363,6 +379,30 @@ class SourceLintsTest(unittest.TestCase):
         self.assertEqual(
             {s: v for s, v in status.items() if s != "trace"},
             passing("trace"), out)
+        self.assertEqual(code, 1, out)
+
+    # Under --base the file-sizes baseline only shrinks, so a commit that adds
+    # an oversized header and its baseline line together passes without --base
+    # and fails file-sizes under --base.
+    def test_file_sizes_holds_its_baseline_to_its_base(self):
+        baseline_path = os.path.join(
+            self.repo, "tools/check_file_sizes_baseline.txt")
+        with open(baseline_path, encoding="utf-8") as handle:
+            existing = handle.read()
+        self.commit({
+            "bench/oversized.h":
+                "".join(f"// line {i}\n" for i in range(1, 402)),
+            "tools/check_file_sizes_baseline.txt":
+                existing + "bench/oversized.h 401\n",
+        })
+        code, status, out = self.lints()
+        self.assertEqual(status.get("file-sizes"), "ok", out)
+        code, status, out = self.lints("--base", self.base)
+        self.assertRegex(status.get("file-sizes", ""), r"^FAILED\b", out)
+        self.assertIn("bench/oversized.h", out)
+        self.assertEqual(
+            {s: v for s, v in status.items() if s != "file-sizes"},
+            passing("file-sizes"), out)
         self.assertEqual(code, 1, out)
 
     # REQ-DEV-25: commissioning diffs against --base; without one (prepush

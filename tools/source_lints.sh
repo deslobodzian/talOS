@@ -59,6 +59,10 @@
 #   year-agnostic  tools/check_year_agnostic.py --check: no tracked file
 #                outside its exemptions names a game, its elements or field,
 #                or a robot repository (REQ-CONTRACT-48)
+#   file-sizes   tools/check_file_sizes.py [--base <rev>]: shrink-only
+#                thin-header (<= 400), production (<= 1,000), and test
+#                (<= 1,500) file-size ratchet; baseline in
+#                tools/check_file_sizes_baseline.txt only shrinks
 #   commissioning  tools/check_commissioning.py --base <rev>: no commit
 #                since the merge base with <rev> sets `commissioned = true`
 #                or changes a CAN id in a robot or bench config (RULES.md 4)
@@ -117,6 +121,7 @@ lint gcp-cache-ip "$python" tools/check_gcp_cache_ip.py
 lint layers-src "$python" tools/check_layers.py --source-only
 lint wire-byte-order "$python" tools/check_wire_byte_order.py
 lint year-agnostic "$python" tools/check_year_agnostic.py --check
+lint file-sizes "$python" tools/check_file_sizes.py ${base:+--base "$base"}
 if [ -n "$base" ]; then
   lint commissioning "$python" tools/check_commissioning.py --base "$base"
 else

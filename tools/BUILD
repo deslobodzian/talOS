@@ -586,6 +586,27 @@ py_test(
     main = "check_year_agnostic_test.py",
 )
 
+# bazel run //tools:check_file_sizes -- [--base REV] [--root DIR] [--baseline PATH] [--update-baseline]
+# python3 tools/check_file_sizes.py (CI: the lint job)
+# Shrink-only thin-header (<= 400), production (<= 1,000), and test (<= 1,500)
+# file-size ratchet; baseline in check_file_sizes_baseline.txt only shrinks.
+py_binary(
+    name = "check_file_sizes",
+    srcs = ["check_file_sizes.py"],
+    visibility = ["//visibility:public"],
+)
+
+py_test(
+    name = "check_file_sizes_test",
+    size = "small",
+    srcs = [
+        "check_file_sizes.py",
+        "check_file_sizes_test.py",
+    ],
+    legacy_create_init = False,
+    main = "check_file_sizes_test.py",
+)
+
 # python3 tools/trace.py --check (CI: the lint job)
 # Every SAFE, CONTRACT and P0 requirement has a tagged test or a cited
 # verification; gaps are listed with their TODO item in trace_waivers.txt.
@@ -851,6 +872,8 @@ py_test(
         "check_agent_defs.py",
         "check_commissioning.py",
         "check_deps_listed.py",
+        "check_file_sizes.py",
+        "check_file_sizes_baseline.txt",
         "check_gcp_cache_ip.py",
         "check_layers.py",
         "check_links.py",
