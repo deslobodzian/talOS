@@ -8,7 +8,7 @@ import unittest
 from tools import check_layers
 
 
-def _run(file_map, cli_envelope_files=frozenset()):
+def _run(file_map, cli_envelope_files=frozenset(), exempt_test_files=None):
     buf = io.StringIO()
     failures = check_layers.run_source_checks(
         sorted(file_map),
@@ -16,6 +16,7 @@ def _run(file_map, cli_envelope_files=frozenset()):
         exempt_cli_files={},
         out=buf,
         cli_envelope_files=cli_envelope_files,
+        exempt_test_files=exempt_test_files,
     )
     return failures, buf.getvalue()
 
@@ -154,6 +155,94 @@ class CliAllowlistTest(unittest.TestCase):
                     fh.write(bad_text)
                 with self.assertRaises(ValueError):
                     check_layers.load_cli_allowlist(bad)
+
+    # REQ-SAFE-27, REQ-CONTRACT-16: in-repo frc/ wiring (default monitor CLI
+    # allowlist, narrow sim parity test header exemption, removed mujoco
+    # field_glb exemption, and frc/ layer mapping).
+    def test_frc_default_cli_parity_test_and_mapping_rules(self):
+        self.assertIn("frc/drivetrain/monitor.cc",
+                      check_layers.DEFAULT_CLI_ENVELOPE_FILES)
+        failures, out = _run(
+            {"frc/drivetrain/BUILD": _MONITOR_BUILD,
+             "frc/drivetrain/monitor.cc": _MONITOR_CC},
+            cli_envelope_files=check_layers.DEFAULT_CLI_ENVELOPE_FILES,
+        )
+        self.assertEqual(failures, 0, out)
+
+        parity_path = "frc/simulation/swerve_dynamics_parity_test.cc"
+        parity_src = (
+            '#include "talOS/hardware/messages.h"\n'
+            '#include "talOS/hardware/sim_physics.h"\n'
+        )
+        # Rejected without the in-repo parity test exemption (standalone mode).
+        failures, out = _run({parity_path: parity_src})
+        self.assertEqual(failures, 2, out)
+        # Allowed with SIM_PARITY_TEST_INCLUDES.
+        failures, out = _run(
+            {parity_path: parity_src},
+            exempt_test_files=check_layers.SIM_PARITY_TEST_INCLUDES,
+        )
+        self.assertEqual(failures, 0, out)
+        # Unlisted forbidden header still fails.
+        failures, out = _run(
+            {parity_path: parity_src + '#include "talOS/rtms/ring.h"\n'},
+            exempt_test_files=check_layers.SIM_PARITY_TEST_INCLUDES,
+        )
+        self.assertEqual(failures, 1, out)
+        self.assertIn("talOS/rtms/ring.h", out)
+        # Stale header exemption fails closed.
+        failures, out = _run(
+            {parity_path: '#include "talOS/hardware/messages.h"\n'},
+            exempt_test_files=check_layers.SIM_PARITY_TEST_INCLUDES,
+        )
+        self.assertEqual(failures, 1, out)
+        self.assertIn("STALE", out)
+        # Non-test file or NEVER_EXEMPT_INCLUDES fails closed.
+        failures, out = _run(
+            {"frc/simulation/prod.cc": parity_src},
+            exempt_test_files={
+                "frc/simulation/prod.cc": frozenset({"talOS/hardware/sim_physics.h"})
+            },
+        )
+        self.assertGreater(failures, 0, out)
+        self.assertIn("*_test.cc", out)
+        failures, out = _run(
+            {parity_path: '#include "talOS/node/access.h"\n'},
+            exempt_test_files={
+                parity_path: frozenset({"talOS/node/access.h"})
+            },
+        )
+        self.assertGreater(failures, 0, out)
+        self.assertIn("NEVER_EXEMPT_INCLUDES", out)
+
+        # field_glb moved to frc/simulation:field_glb, so mujoco:field_glb is
+        # no longer allowlisted in Starlark.
+        failures, out = _run({
+            "frc/field/BUILD": (
+                'py_binary(name = "gen", srcs = ["gen.py"], '
+                'deps = ["//talOS/simulation/mujoco:field_glb"])\n'
+            ),
+        })
+        self.assertEqual(failures, 1, out)
+        self.assertIn("talOS/simulation/mujoco:field_glb", out)
+
+        # Layer mapping accepts frc/* BUILD files and rejects old talOS/trajectory.
+        buf = io.StringIO()
+        self.assertEqual(
+            check_layers.run_layer_mapping_checks(
+                ["talOS/node/BUILD", "frc/drivetrain/BUILD",
+                 "frc/kinematics/BUILD", "frc/trajectory/BUILD"],
+                out=buf,
+            ),
+            0, buf.getvalue(),
+        )
+        buf = io.StringIO()
+        self.assertEqual(
+            check_layers.run_layer_mapping_checks(
+                ["talOS/node/BUILD", "talOS/trajectory/BUILD"], out=buf
+            ),
+            1, buf.getvalue(),
+        )
 
 
 if __name__ == "__main__":

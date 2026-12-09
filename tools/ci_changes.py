@@ -122,6 +122,7 @@ RIO_ADAPTER_SKIP_PREFIXES = (
     "bench/",
     "studio/",
     "examples/",
+    "frc/",
     "tools/scaffold_testdata/",
 )
 
@@ -158,6 +159,7 @@ KNOWN_SOURCE_TREES = (
     "bench/",
     "controller_processor/",
     "examples/",
+    "frc/",
     "studio/",
     "talOS/",
 )

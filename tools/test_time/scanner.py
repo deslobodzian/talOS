@@ -16,7 +16,7 @@ from .lex import _line_starts, _strip_comments_with_lines
 
 ALLOWED_KINDS = ("sleep", "clock", "random", "io", "lock", "retry")
 
-NODE_ROOTS = ("bench/", "examples/", "tools/scaffold_testdata/")
+NODE_ROOTS = ("bench/", "examples/", "frc/", "tools/scaffold_testdata/")
 # A top-level directory holding this file is an in-tree robot, the layout
 # `new_robot` writes, and a node root too (check_layers.robot_roots).
 ROBOT_CONFIG = "main_processor/configuration/robot.toml"

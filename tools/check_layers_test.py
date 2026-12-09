@@ -104,8 +104,8 @@ GRAPH = {
                                     "//talOS/teleop:libteleop.so"]),
     "//talOS/dynamics:dc_motor_model": (None, []),
     "//talOS/geometry:geometry": (None, []),
-    "//talOS/trajectory:trajectory": (None, ["//talOS/geometry:geometry",
-                                             "//talOS/dynamics:dc_motor_model"]),
+    "//frc/trajectory:trajectory": (None, ["//talOS/geometry:geometry",
+                                           "//talOS/dynamics:dc_motor_model"]),
     "//talOS/msgs:geometry": (None, []),
     "//talOS/simulation/mujoco:world_rules": (None, []),
     "//talOS/simulation/mujoco:plant": (None, ["//talOS/simulation/mujoco:world_rules",
@@ -479,7 +479,7 @@ class CheckLayersTest(unittest.TestCase):
                 ("//talOS/launcher:launcher",
                  "//bench/main_processor/motor:motor"),
                 ("//talOS/telemetry:node", "//studio:bridge"),
-                ("//talOS/geometry:geometry", "//talOS/trajectory:trajectory"),
+                ("//talOS/geometry:geometry", "//frc/trajectory:trajectory"),
                 ("//talOS/python:talos", "//talOS/node:node"),
                 ("//bench/main_processor/swerve_module:swerve_module",
                  "//bench/main_processor/motor:motor"),
@@ -611,8 +611,8 @@ class CheckLayersTest(unittest.TestCase):
 
         for blind, finding in (
                 ("path", "control: talOS/devices depends on talOS/node"),
-                ("direct", "control: non-testonly talOS/trajectory depends directly on talOS/geometry"),
-                ("direct", "control: non-testonly talOS/trajectory depends directly on talOS/dynamics"),
+                ("direct", "control: non-testonly frc/trajectory depends directly on talOS/geometry"),
+                ("direct", "control: non-testonly frc/trajectory depends directly on talOS/dynamics"),
                 ("testonly", "except attr(testonly, 1,"),
                 ("public", "public-visibility query does not report"),
                 ("visible", "visibility query does not see")):
@@ -856,9 +856,9 @@ class CheckLayersTest(unittest.TestCase):
         for frm, to in (
                 ("//talOS/dynamics:dc_motor_model", "//talOS/geometry:geometry"),
                 ("//talOS/dynamics:dc_motor_model", "//talOS/node:node"),
-                ("//talOS/geometry:geometry", "//talOS/trajectory:trajectory"),
-                ("//talOS/trajectory:trajectory", "//talOS/node:node"),
-                ("//talOS/trajectory:trajectory", "//talOS/msgs:geometry"),
+                ("//talOS/geometry:geometry", "//frc/trajectory:trajectory"),
+                ("//frc/trajectory:trajectory", "//talOS/node:node"),
+                ("//frc/trajectory:trajectory", "//talOS/msgs:geometry"),
                 ("//examples/mujoco_rig/main_processor/feeder:feeder",
                  "//examples/mujoco_rig/main_processor/flywheel:flywheel"),
                 # A newly added cc_library wrapper under talOS/simulation/mujoco

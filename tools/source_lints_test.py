@@ -76,6 +76,14 @@ CLEAN = {
         '#include "talOS/hardware/packet.h"\n'
         '#include "talOS/ipc/publisher.h"\n'
         '#include "talOS/ipc/subscriber.h"\n',
+    "frc/drivetrain/BUILD":
+        'load("@rules_cc//cc:cc_binary.bzl", "cc_binary")\n'
+        'cc_binary(name = "monitor", srcs = ["monitor.cc"])\n',
+    "frc/drivetrain/monitor.cc":
+        'using Env = talos::TargetEnvelope<int>;\n',
+    "frc/simulation/swerve_dynamics_parity_test.cc":
+        '#include "talOS/hardware/messages.h"\n'
+        '#include "talOS/hardware/sim_physics.h"\n',
     "MODULE.bazel": 'module(name = "fixture")\n',
     ".bazelrc": "build:gcp --remote_cache=grpc://10.10.0.10:9092\n",
     "scripts/gcp-cicd.env.sh": ': "${CACHE_IP:=10.10.0.10}"\n',
@@ -86,7 +94,7 @@ CLEAN = {
         "| Bazel module | Why |\n|---|---|\n",
     "docs/REQUIREMENTS.md":
         "# Requirements\n\n## Package scope\n\n"
-        "| Package | Rows |\n|---|---|\n| `bench`, `tools` | none |\n",
+        "| Package | Rows |\n|---|---|\n| `bench`, `frc`, `tools` | none |\n",
 }
 
 # For each step, the smallest change only that lint refuses.
@@ -374,7 +382,7 @@ class SourceLintsTest(unittest.TestCase):
                 "|---|---|---|---|---|---|\n"
                 "| REQ-OPS-01 | Works. | P2 | ARCH | x | unit |\n\n"
                 "## Package scope\n\n"
-                "| Package | Rows |\n|---|---|\n| `bench`, `tools` | none |\n",
+                "| Package | Rows |\n|---|---|\n| `bench`, `frc`, `tools` | none |\n",
             "tools/unattached_test.py": "# REQ-OPS-01\npass\n",
             "tools/trace_unattached.txt":
                 "tools/unattached_test.py REQ-OPS-01 1\n",

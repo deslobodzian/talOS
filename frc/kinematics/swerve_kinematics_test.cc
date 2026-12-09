@@ -13,13 +13,10 @@
 #include <stdexcept>
 #include <string>
 
-#include "frc/drivetrain/geometry.h"
-#include "frc/drivetrain/swerve.h"
+#include "frc/kinematics/geometry.h"
+#include "frc/kinematics/swerve.h"
 #include "rules_cc/cc/runfiles/runfiles.h"
 #include "talOS/configuration/config_parser.h"
-
-// matrix: n/a 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 (swerve kinematics/geometry
-// unit tests; node in node_test.cc)
 
 namespace drivetrain {
 namespace {

@@ -789,11 +789,13 @@ def _is_exempt_cli_violation(violation, exempt_cli_files):
 
 def run_source_checks(files, read, exempt_cli_files=None, out=sys.stdout,
                       is_symlink=None, mujoco_plugin_packages=frozenset(),
-                      cli_envelope_files=frozenset()):
+                      cli_envelope_files=frozenset(),
+                      exempt_test_files=None):
     """Scans C++ sources and BUILD/`.bzl` files outside `talOS/` for RULES.md 2
     bypasses. Returns the number of failures."""
     if exempt_cli_files is None:
         exempt_cli_files = NON_NODE_CLI_FILES
+    exempt_test_map = {} if exempt_test_files is None else exempt_test_files
     cli_envelope_set = frozenset(cli_envelope_files)
     failures = 0
     non_symlink_files = []
@@ -845,7 +847,25 @@ def run_source_checks(files, read, exempt_cli_files=None, out=sys.stdout,
                 print(f"VIOLATION {path}: exemption cannot allow {header} "
                       f"(NEVER_EXEMPT_INCLUDES)", file=out)
 
+    for path, allowed_headers in sorted(exempt_test_map.items()):
+        if not path.endswith("_test.cc"):
+            failures += 1
+            print(f"VIOLATION {path}: parity test header exemption only "
+                  f"allows *_test.cc sources (fail closed)", file=out)
+            continue
+        if not allowed_headers:
+            failures += 1
+            print(f"STALE parity test exemption {path}: empty header list; "
+                  f"delete the entry", file=out)
+            continue
+        for header in sorted(allowed_headers):
+            if header.lower() in NEVER_EXEMPT_INCLUDES_LOWER:
+                failures += 1
+                print(f"VIOLATION {path}: exemption cannot allow {header} "
+                      f"(NEVER_EXEMPT_INCLUDES)", file=out)
+
     used_exemptions = set()
+    used_test_exemptions = set()
     used_cli_envelope = set()
     for path in cpp_files:
         try:
@@ -866,6 +886,10 @@ def run_source_checks(files, read, exempt_cli_files=None, out=sys.stdout,
             if _is_exempt_cli_violation(violation, exempt_cli_files):
                 used_exemptions.add((path, violation.header))
                 continue
+            if (path.endswith("_test.cc") and
+                    _is_exempt_cli_violation(violation, exempt_test_map)):
+                used_test_exemptions.add((path, violation.header))
+                continue
             if (path in verified_cli_envelope and
                     violation.kind == "forbidden-target-envelope"):
                 used_cli_envelope.add(path)
@@ -880,6 +904,17 @@ def run_source_checks(files, read, exempt_cli_files=None, out=sys.stdout,
             failures += 1
             print(f"STALE CLI TargetEnvelope allowlist entry {path}: "
                   f"no TargetEnvelope hit left; delete the entry", file=out)
+
+    for path, allowed_headers in sorted(exempt_test_map.items()):
+        if not path.endswith("_test.cc"):
+            continue
+        for header in sorted(allowed_headers):
+            if header.lower() in NEVER_EXEMPT_INCLUDES_LOWER:
+                continue
+            if (path, header) not in used_test_exemptions:
+                failures += 1
+                print(f"STALE parity test exemption {path} ({header}): "
+                      f"no exempted hit left; delete the entry", file=out)
 
     for path, allowed_headers in sorted(exempt_cli_files.items()):
         for header in sorted(allowed_headers):

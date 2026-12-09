@@ -71,7 +71,7 @@ def checks(node_packages, robots=()):
                                 recursive(package),
                                 tuple(recursive(p) for p in above),
                                 exclude=exclude))
-    result.append(Check("talOS/ below robots, examples, bench and studio",
+    result.append(Check("talOS/ below robots, frc, examples, bench and studio",
                         "talOS/...",
                         tuple(recursive(p) for p in outside_talos)))
     result.append(Check(
@@ -81,15 +81,11 @@ def checks(node_packages, robots=()):
         source=Set(("talOS/dynamics/...",), rules_only=True,
                    except_testonly=True)))
     result.append(Check(
-        "talOS/geometry below talOS/trajectory",
-        "talOS/geometry/...",
-        ("talOS/trajectory/...",)))
-    result.append(Check(
-        "talOS/trajectory depends within talOS/ only on talOS/geometry and talOS/dynamics",
-        "talOS/trajectory/...", ("talOS/...",), kind="direct",
-        exclude=("talOS/trajectory/...", "talOS/geometry/...",
-                 "talOS/dynamics/..."),
-        source=Set(("talOS/trajectory/...",), rules_only=True,
+        "frc/trajectory depends within talOS/ only on talOS/geometry and "
+        "talOS/dynamics",
+        "frc/trajectory/...", ("talOS/...",), kind="direct",
+        exclude=("talOS/geometry/...", "talOS/dynamics/..."),
+        source=Set(("frc/trajectory/...",), rules_only=True,
                    except_testonly=True)))
     result.append(Check(
         "only talOS/simulation/mujoco/... links its C++ libraries",
@@ -194,15 +190,15 @@ def controls():
     return (
         Check("control: talOS/devices depends on talOS/node",
               "talOS/devices/...", ("talOS/node/...",)),
-        Check("control: non-testonly talOS/trajectory depends directly on "
+        Check("control: non-testonly frc/trajectory depends directly on "
               "talOS/geometry",
-              "talOS/trajectory/...", ("talOS/geometry/...",), kind="direct",
-              source=Set(("talOS/trajectory/...",), rules_only=True,
+              "frc/trajectory/...", ("talOS/geometry/...",), kind="direct",
+              source=Set(("frc/trajectory/...",), rules_only=True,
                          except_testonly=True)),
-        Check("control: non-testonly talOS/trajectory depends directly on "
+        Check("control: non-testonly frc/trajectory depends directly on "
               "talOS/dynamics",
-              "talOS/trajectory/...", ("talOS/dynamics/...",), kind="direct",
-              source=Set(("talOS/trajectory/...",), rules_only=True,
+              "frc/trajectory/...", ("talOS/dynamics/...",), kind="direct",
+              source=Set(("frc/trajectory/...",), rules_only=True,
                          except_testonly=True)),
     )
 

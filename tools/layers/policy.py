@@ -55,14 +55,13 @@ BESIDE_THE_STACK = (
     "talOS/process",
     "talOS/protocol",
     "talOS/schema",
-    "talOS/trajectory",
 )
 
-# Robot code and what sits beside talOS; talOS never depends on them. An
-# in-tree robot (robot_roots) joins it, NODE_ROOTS and CC_NODE_DEP_ROOTS
-# without being listed. tools/scaffold_testdata holds new_subsystem's
-# goldens, scaffolded robot nodes built by `bazel build //...`.
-OUTSIDE_TALOS = ("bench", "controller_processor", "examples", "studio",
+# Robot code, reusable FRC libraries/nodes, and what sits beside talOS; talOS
+# never depends on them. An in-tree robot (robot_roots) joins it, NODE_ROOTS
+# and CC_NODE_DEP_ROOTS without being listed. tools/scaffold_testdata holds
+# new_subsystem's goldens, scaffolded robot nodes built by `bazel build //...`.
+OUTSIDE_TALOS = ("bench", "controller_processor", "examples", "frc", "studio",
                  "tools/scaffold_testdata")
 # What makes a top-level directory an in-tree robot: the layout
 # `new_robot` writes (bench/ has it too).
@@ -81,14 +80,14 @@ KNOWN_TOP_LEVEL_BUILD_ROOTS = (
     frozenset({"talOS", "third_party", "tools"})
 )
 
-# Where robot, example and bench node packages live, and the scaffold
+# Where robot, FRC, example and bench node packages live, and the scaffold
 # goldens, which are robot nodes as new_subsystem writes them.
-NODE_ROOTS = ("bench", "examples", "tools/scaffold_testdata")
+NODE_ROOTS = ("bench", "examples", "frc", "tools/scaffold_testdata")
 NODE_GENERATORS = ("talos_cc_node", "talos_py_node", "talos_cc_shared_node")
 
 # Where non-testonly C++ nodes and node libraries outside talOS/ live for the
 # RULES.md 2 direct-dependency check.
-CC_NODE_DEP_ROOTS = ("bench", "examples", "tools/scaffold_testdata")
+CC_NODE_DEP_ROOTS = ("bench", "examples", "frc", "tools/scaffold_testdata")
 CC_NODE_GENERATORS = ("talos_cc_node", "talos_cc_shared_node")
 
 # Rule kinds under talOS/simulation/mujoco/... whose linkage and visibility are
@@ -231,6 +230,7 @@ ALLOWLIST = {}
 SCANNED_SOURCE_ROOTS = (
     "bench/",
     "examples/",
+    "frc/",
     "tools/scaffold_testdata/",
 )
 EXCLUDED_SOURCE_PREFIXES = (
@@ -350,11 +350,6 @@ MUJOCO_STARLARK_GATEWAY_BINARIES_LOWER = frozenset({
     "talos/simulation/mujoco:sim_gateway",
     "talos/simulation/mujoco/arena:sim_gateway",
 })
-# Pure-Python stdlib tools in talOS/simulation/mujoco/ with zero @mujoco dep
-# that external robot field generators may depend on in BUILD files.
-MUJOCO_STARLARK_PUBLIC_TOOL_TARGETS_LOWER = frozenset({
-    "talos/simulation/mujoco:field_glb",
-})
 MUJOCO_PLUGIN_CPP_HEADERS_LOWER = frozenset({
     "talos/simulation/mujoco/game.h",
     "talos/simulation/mujoco/world_rules.h",
@@ -417,6 +412,27 @@ NON_NODE_CLI_FILES = {
         "talOS/hardware/packet.h",
         "talOS/ipc/publisher.h",
         "talOS/ipc/subscriber.h",
+    }),
+}
+
+# Standalone non-node CLI binaries in talOS (such as bringup monitors)
+# permitted to observe raw `TargetEnvelope` when `--cli-allowlist` is not
+# given; verified statically against BUILD ASTs by `verify_cli_envelope_files`
+# (never allows `AllowUntargetedOutputs` or forbidden headers).
+DEFAULT_CLI_ENVELOPE_FILES = frozenset({
+    "frc/drivetrain/monitor.cc",
+})
+
+# Narrow in-repo parity test exemption: `frc/simulation/swerve_dynamics_parity_test.cc`
+# is a `cc_test` (linking testonly `//talOS/hardware:sim_physics_testing`) that
+# checks 1:1 parity between `frc::trajectory::SwerveDynamicModel` and
+# `talos::hardware::sim::PhysicsSimBackend`. Checked header-by-header for
+# staleness; never applies to non-test files, `NEVER_EXEMPT_INCLUDES`, or
+# standalone robot repositories.
+SIM_PARITY_TEST_INCLUDES = {
+    "frc/simulation/swerve_dynamics_parity_test.cc": frozenset({
+        "talOS/hardware/messages.h",
+        "talOS/hardware/sim_physics.h",
     }),
 }
 
@@ -550,8 +566,7 @@ def _is_forbidden_include(norm, *, starlark=False, mujoco_plugin=False,
         # MUJOCO_PUBLIC_PLUGIN_TARGETS.
         if starlark:
             if (lower.endswith(".xml") or
-                    lower in MUJOCO_STARLARK_GATEWAY_BINARIES_LOWER or
-                    lower in MUJOCO_STARLARK_PUBLIC_TOOL_TARGETS_LOWER):
+                    lower in MUJOCO_STARLARK_GATEWAY_BINARIES_LOWER):
                 return False
             if (mujoco_plugin and
                     lower in MUJOCO_PUBLIC_PLUGIN_TARGETS_LOWER):

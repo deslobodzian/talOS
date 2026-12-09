@@ -12,7 +12,7 @@ import re
 
 # Roots that hold node packages but no robot; every in-tree robot's root
 # (check_layers.robot_roots) is checked besides them.
-NON_ROBOT_ROOTS = ("examples", "tools/scaffold_testdata")
+NON_ROBOT_ROOTS = ("examples", "frc", "tools/scaffold_testdata")
 
 # Case number -> name, per role. The observer's stale-input case takes the
 # number of the actuator's stale case.

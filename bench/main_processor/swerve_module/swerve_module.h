@@ -12,7 +12,7 @@
 #include <numbers>
 #include <stdexcept>
 
-#include "frc/drivetrain/swerve_module.h"
+#include "frc/kinematics/swerve_module.h"
 #include "swerve_module/module_message_generated.h"
 #include "swerve_module/topics.h"
 #include "talOS/devices/devices.h"

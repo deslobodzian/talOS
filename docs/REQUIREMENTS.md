@@ -52,7 +52,7 @@ numbered section, a number in RULES a rule:
 | SBR | `studio/bridge/` |
 | TODO | [TODO.md](../TODO.md) |
 | MECHR | `talOS/mechanisms/` |
-| TRAJR | `talOS/trajectory/` |
+| TRAJR | `frc/trajectory/` |
 
 ## Trust boundary
 
@@ -134,7 +134,7 @@ network, paired with WebSocket `Origin` validation for browsers and an explicit
 | REQ-CONTRACT-13 | `node_api.h` and `_abi.py` agree on ABI version, exports, return and parameter types, every ABI struct's fields (names, order and C types) and `TALOS_*` constants, and `node_api.cc` statically asserts device kinds, motor modes and DS flags against the C++ enums. | P1 | DESIGN | parity test; compile | contract |
 | REQ-CONTRACT-14 | Every node-API feature in `talOS/node` and `talOS/devices` is reachable from Python through the C ABI with the same semantics (Target, TargetLane, OperatorArming, HardwareLink, Sim/SimHardware), except the C++-only helpers `DriverStation::data()` (FMS strings), `HardwareLink::config()`, `talos::RequireInUpdate`, `RezeroAgeBound`/`ReadinessAgeBound`, `Node::extension<T>`, and `Node::after_update`, and Python `send` raises `TypeError` naming an omitted field. | P1 | RULES 6; NDG "Node" | Python test through the ABI | contract |
 | REQ-CONTRACT-15 | Python reaches talOS only through `libtalos_node.so`'s C ABI and reimplements no wire format, memory layout, state machine or C++ node, except the message struct codec (`talos._messages`), which reads each struct's layout from its `.bfbs` schema and encodes and decodes the same bytes as flatc's C++. | P1 | ARCH "Layers"; RULES 7 | import/dependency graph of `talOS/python` | contract |
-| REQ-CONTRACT-16 | Bazel dependencies follow rtms, events, node, devices, robot code; nothing under `talOS/` depends on a robot, an example or `studio/`; and `talOS/geometry` never depends on `talOS/trajectory`. | P1 | ARCH "Layers"; RULES 5 | `bazel query` result | contract |
+| REQ-CONTRACT-16 | Bazel dependencies follow rtms, events, node, devices, robot code; nothing under `talOS/` depends on a robot, `frc/`, an example or `studio/`; and `talOS/geometry` never depends on `frc/trajectory`. | P1 | ARCH "Layers"; RULES 5 | `bazel query` result | contract |
 | REQ-CONTRACT-17 | Config load rejects unknown device keys, duplicate ids, names or addresses, a DIO key outside [0, 30], a PWM channel outside [0, 19] or an analog channel outside [0, 7], two devices on one RoboRIO pin (an MXP PWM channel 10-19 holds the pin of DIO 10-13 or 18-23; HR "Configuration"), naming both devices, invalid numbers (a value outside the range HR "Configuration" states), a motor limit above the gateway's ceiling (so every hardware configuration it accepts passes the gateway's configuration checks), invalid follower chains, missing remote references, a non-IPv4 controller address, an invalid port, and non-positive log or restart limits. | P1 | HR "Configuration"; LR "Controller addressing", "Restarts", "Session segments and logs" | exception naming key | unit + fuzz/property |
 | REQ-CONTRACT-18 | `param` without a fallback throws at construction naming a missing key, a wrong array element names key and index, `param_of` throws after construction and on a subsystem the config lacks (even with a fallback). | P1 | NDG "Node", "Parameters"; METH §8 | exception text | component |
 | REQ-CONTRACT-19 | `robot_manifest.bzl` (`NODES`, `CONFIG_FILES`) equals what its config launches and reads, and a stale manifest fails `manifest_sync_test` and the `talos_bundle` build with the regenerate command. | P1 | ARCH "Configuration" | test/build failure | unit + build |
@@ -332,8 +332,14 @@ serves none is listed as such with the TODO.md item that settles it.
 | `talOS/msgs`, `talOS/geometry` | REQ-CONTRACT-25, REQ-DEV-26 |
 | `talOS/telemetry` | REQ-CONTRACT-28, REQ-OPS-22, REQ-OPS-35, REQ-OPS-37, REQ-OPS-38, REQ-OPS-39, REQ-DEV-56 |
 | `talOS/teleop` | REQ-SAFE-13, REQ-SAFE-14, REQ-SAFE-31, REQ-CONTRACT-24, REQ-OPS-55 |
-| `talOS/trajectory` | REQ-DEV-13 to REQ-DEV-15, REQ-DEV-20; REQ-RT-06 for the calls an `update()` makes (`sample`, `EventCursor::advance`, `HolonomicFollower::step`, `assign` within `reserve`, `MakeStraightLine`, `SpatialPath::sample`/`project`, `SpatialEventCursor::advance`, `SwerveDynamicModel`, `BatteryVoltageEstimator::update`, `MpccController::step`/`reset`) |
 | `talOS/mechanisms` | REQ-SAFE-36 to REQ-SAFE-38; REQ-SAFE-01, REQ-SAFE-04, REQ-SAFE-05 (the neutral half of the matrix's disabled, stale and released cases is the flush's: REQ-SAFE-02, REQ-SAFE-41), REQ-RT-06, REQ-DEV-22, REQ-DEV-48 |
+| `frc/autonomous` | REQ-RT-06, REQ-CONTRACT-48 |
+| `frc/driver` | REQ-SAFE-13, REQ-SAFE-14, REQ-SAFE-31, REQ-CONTRACT-18, REQ-RT-02, REQ-RT-06, REQ-RT-19 |
+| `frc/drivetrain` | REQ-SAFE-02, REQ-SAFE-04, REQ-SAFE-07, REQ-SAFE-09, REQ-SAFE-22, REQ-CONTRACT-18, REQ-CONTRACT-25, REQ-RT-06 |
+| `frc/integration` | REQ-SAFE-14, REQ-RT-06 (multi-node teleop chain under `talos::Sim`) |
+| `frc/kinematics` | REQ-DEV-26 (swerve module setpoint optimization and four-module kinematics) |
+| `frc/simulation` | REQ-DEV-15 (swerve dynamics parity with `PhysicsSimBackend`), REQ-DEV-53 (`field_glb` exporter) |
+| `frc/trajectory` | REQ-DEV-13 to REQ-DEV-15, REQ-DEV-20; REQ-RT-06 for the calls an `update()` makes (`sample`, `EventCursor::advance`, `HolonomicFollower::step`, `assign` within `reserve`, `MakeStraightLine`, `SpatialPath::sample`/`project`, `SpatialEventCursor::advance`, `SwerveDynamicModel`, `BatteryVoltageEstimator::update`, `MpccController::step`/`reset`) |
 | `bench` | REQ-CONTRACT-19, REQ-CONTRACT-41; bench procedures for REQ-RT-14, REQ-RT-15; composition evidence for REQ-SAFE-31 (the soak, `bench/main_processor/simulation`); the bench nodes: the node test matrix proves the node drives through its `Target` (REQ-SAFE-07, case 1) and reports its state (REQ-CONTRACT-25); the neutral half of REQ-SAFE-02, REQ-SAFE-07 and REQ-SAFE-09 is the flush's (REQ-SAFE-41); REQ-SAFE-04, REQ-CONTRACT-14 (motor), REQ-CONTRACT-18, REQ-RT-06, REQ-DEV-26 (swerve module) |
 | `controller_processor/rio` | REQ-SAFE-10, REQ-SAFE-17 to REQ-SAFE-25, REQ-CONTRACT-06, REQ-OPS-24, REQ-OPS-27 to REQ-OPS-29, REQ-RT-24, REQ-CONTRACT-39, REQ-CONTRACT-40, REQ-SAFE-43, REQ-SAFE-44, REQ-SAFE-48, REQ-CONTRACT-45, REQ-RT-25, REQ-DEV-47 |
 | `studio` | REQ-SAFE-35, REQ-SAFE-41, REQ-CONTRACT-28, REQ-CONTRACT-29, REQ-OPS-23, REQ-OPS-36, REQ-OPS-41, REQ-OPS-42, REQ-OPS-49, REQ-OPS-51, REQ-OPS-55, REQ-DEV-42, REQ-DEV-43, REQ-DEV-51, REQ-DEV-56 |

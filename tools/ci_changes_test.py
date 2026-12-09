@@ -221,6 +221,94 @@ class ClassifyChangesTest(unittest.TestCase):
                 self.assertEqual(flags, expected, path)
 
     # REQ-DEV-52
+    def test_frc_tree_classification_and_fail_closed(self) -> None:
+        cases = (
+            (
+                "frc/drivetrain/drivetrain.cc",
+                {
+                    "rio_adapter": False,
+                    "rio_in_the_loop": True,
+                    "robot_repo": True,
+                    "buildifier": False,
+                    "cpp": True,
+                    "sanitizers": True,
+                },
+            ),
+            (
+                "frc/kinematics/swerve.h",
+                {
+                    "rio_adapter": False,
+                    "rio_in_the_loop": True,
+                    "robot_repo": True,
+                    "buildifier": False,
+                    "cpp": True,
+                    "sanitizers": True,
+                },
+            ),
+            (
+                "frc/drivetrain/BUILD",
+                {
+                    "rio_adapter": False,
+                    "rio_in_the_loop": True,
+                    "robot_repo": True,
+                    "buildifier": True,
+                    "cpp": False,
+                    "sanitizers": True,
+                },
+            ),
+            (
+                "frc/simulation/field_glb.py",
+                {
+                    "rio_adapter": False,
+                    "rio_in_the_loop": True,
+                    "robot_repo": True,
+                    "buildifier": False,
+                    "cpp": False,
+                    "sanitizers": True,
+                },
+            ),
+            (
+                "frc/drivetrain/drive_message.fbs",
+                {
+                    "rio_adapter": False,
+                    "rio_in_the_loop": True,
+                    "robot_repo": True,
+                    "buildifier": False,
+                    "cpp": False,
+                    "sanitizers": True,
+                },
+            ),
+            (
+                "frc/trajectory/testdata/curve.traj",
+                {
+                    "rio_adapter": False,
+                    "rio_in_the_loop": True,
+                    "robot_repo": True,
+                    "buildifier": False,
+                    "cpp": False,
+                    "sanitizers": True,
+                },
+            ),
+            (
+                "frc/unknown.xyz",
+                {
+                    "rio_adapter": False,
+                    "rio_in_the_loop": True,
+                    "robot_repo": True,
+                    "buildifier": True,
+                    "cpp": True,
+                    "sanitizers": True,
+                },
+            ),
+        )
+        for path, expected in cases:
+            with self.subTest(path=path):
+                flags, _ = ci_changes.classify_changes(
+                    [path], event="pull_request", base_ref="main"
+                )
+                self.assertEqual(flags, expected, path)
+
+    # REQ-DEV-52
     def test_clang_configs_module_bazel_and_bazelrc_trigger_dependents(self) -> None:
         for path in ("studio/bridge/.clang-tidy", "MODULE.bazel", "user.bazelrc"):
             with self.subTest(path=path):

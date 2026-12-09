@@ -32,6 +32,6 @@ WarningsAsErrors: '*'
 # _virtual_includes/<target>/...). The trailing alternation matches any .h
 # whose name does not end in _generated.h, so flatc output stays excluded
 # (clang-tidy 18 has no ExcludeHeaderFilterRegex).
-HeaderFilterRegex: '^((\./)?(talOS|bench/main_processor|examples|studio/auto|studio/bridge|studio/review|tools/scaffold_testdata)/|bazel-out/[^/]+/bin/(talOS|bench/main_processor|examples|studio/auto|studio/bridge|studio/review|tools/scaffold_testdata)/([^/]+/)*_virtual_includes/([^/]+/)+([^/]{0,9}|[^/]*([^d/]|[^e/]d|[^t/]ed|[^a/]ted|[^r/]ated|[^e/]rated|[^n/]erated|[^e/]nerated|[^g/]enerated|[^_/]generated))\.h$)'
+HeaderFilterRegex: '^((\./)?(talOS|frc|bench/main_processor|examples|studio/auto|studio/bridge|studio/review|tools/scaffold_testdata)/|bazel-out/[^/]+/bin/(talOS|frc|bench/main_processor|examples|studio/auto|studio/bridge|studio/review|tools/scaffold_testdata)/([^/]+/)*_virtual_includes/([^/]+/)+([^/]{0,9}|[^/]*([^d/]|[^e/]d|[^t/]ed|[^a/]ted|[^r/]ated|[^e/]rated|[^n/]erated|[^e/]nerated|[^g/]enerated|[^_/]generated))\.h$)'
 SystemHeaders: false
 FormatStyle: file

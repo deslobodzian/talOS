@@ -30,6 +30,8 @@ bench/main_processor/swerve_module/send_target.cc clock 2 operator CLI beside th
 bench/main_processor/swerve_module/send_target.cc io 1 operator CLI beside the node, prints argument/runtime errors to stderr in main(); not node code
 bench/main_processor/swerve_module/send_target.cc sleep 1 operator CLI beside the node, sends for a wall-clock duration; not node code
 examples/mujoco_rig/shot_test.py clock 1 e2e: writes --schedule-start-file's time zero, read on the node clock (Poller::now) the real sim_gateway counts its schedules from (talOS/simulation/README.md)
+frc/drivetrain/monitor.cc io 14 operator CLI beside the node, prints live drivetrain status to stdout and errors to stderr; not node code
+frc/drivetrain/send_target.cc io 2 operator CLI beside the node, writes a temporary config file and prints errors to stderr in main(); not node code
 studio/bridge/bandwidth_test.py clock 8 integration: bounds a fixed-length load window on a real bridge and reports its measured rate (--measure); frame ages are read against the bridge's own steady-clock stamp, and the served time against /system.json's wall_ns, a condition the 5 s deadline only bounds
 studio/bridge/client_timeout_test.py clock 8 integration: times a real bridge's idle-timeout close against its stated bound (main.cc kIdleTimeoutS)
 studio/bridge/integration_test.py clock 2 integration: divides a real bridge's own wake count by the run's duration (REQ-RT-21)

@@ -1,4 +1,4 @@
-#include "frc/drivetrain/swerve_module.h"
+#include "frc/kinematics/swerve_module.h"
 
 #include <gtest/gtest.h>
 
@@ -8,9 +8,6 @@
 #include <random>
 
 #include "talOS/geometry/so2.h"
-
-// matrix: n/a 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 (swerve_module.h unit test;
-// node in node_test.cc)
 
 namespace drivetrain {
 namespace {

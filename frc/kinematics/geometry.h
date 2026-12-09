@@ -14,7 +14,7 @@
 #include <string_view>
 #include <vector>
 
-#include "frc/drivetrain/swerve.h"
+#include "frc/kinematics/swerve.h"
 #include "talOS/configuration/config_parser.h"
 #include "talOS/devices/devices.h"
 #include "talOS/node/node.h"

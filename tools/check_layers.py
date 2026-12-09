@@ -79,6 +79,7 @@ BESIDE_THE_STACK = _policy.BESIDE_THE_STACK
 CC_NODE_DEP_ROOTS = _policy.CC_NODE_DEP_ROOTS
 CC_NODE_GENERATORS = _policy.CC_NODE_GENERATORS
 Check = _policy.Check
+DEFAULT_CLI_ENVELOPE_FILES = _policy.DEFAULT_CLI_ENVELOPE_FILES
 EXCLUDED_SOURCE_PREFIXES = _policy.EXCLUDED_SOURCE_PREFIXES
 FORBIDDEN_INCLUDE_EXACT = _policy.FORBIDDEN_INCLUDE_EXACT
 FORBIDDEN_INCLUDE_EXACT_LOWER = _policy.FORBIDDEN_INCLUDE_EXACT_LOWER
@@ -123,6 +124,7 @@ ROBOT_SAFETY_FORMAT_FIELD_RE = _policy.ROBOT_SAFETY_FORMAT_FIELD_RE
 ROBOT_SAFETY_PYTHON_NAMES = _policy.ROBOT_SAFETY_PYTHON_NAMES
 SCANNED_SOURCE_ROOTS = _policy.SCANNED_SOURCE_ROOTS
 SHARED_GENERATORS = _policy.SHARED_GENERATORS
+SIM_PARITY_TEST_INCLUDES = _policy.SIM_PARITY_TEST_INCLUDES
 STACK = _policy.STACK
 STARLARK_BASENAMES = _policy.STARLARK_BASENAMES
 STARLARK_SUFFIXES = _policy.STARLARK_SUFFIXES
@@ -504,6 +506,8 @@ def main(argv=None):
     target_root = os.path.realpath(root if root is not None else os.getcwd())
     standalone = (target_root != talos_root
                   and not any(p.startswith("talOS/") for p in files))
+    if not standalone and not args.cli_allowlist:
+        cli_envelope_files = DEFAULT_CLI_ENVELOPE_FILES
     reader = (lambda p: read_source_file(p, root=root))
     symlink_check = (lambda p: _has_symlink_component(
         os.path.join(root, p) if root is not None else p, root=root))
@@ -538,7 +542,8 @@ def main(argv=None):
         exempt_cli_files={} if standalone else None,
         is_symlink=symlink_check,
         mujoco_plugin_packages=plugin_packages,
-        cli_envelope_files=cli_envelope_files)
+        cli_envelope_files=cli_envelope_files,
+        exempt_test_files={} if standalone else SIM_PARITY_TEST_INCLUDES)
     failures += run_python_checks(
         files, reader, is_symlink=symlink_check,
         talos_files=talos_files, talos_read=talos_read,

@@ -23,7 +23,7 @@
 #include "bridge/topics.h"
 #include "drivetrain/drive_message_generated.h"
 #include "drivetrain/topics.h"
-#include "frc/drivetrain/geometry.h"
+#include "frc/kinematics/geometry.h"
 #include "talOS/configuration/config_parser.h"
 #include "talOS/devices/target.h"
 #include "talOS/introspection/names.h"

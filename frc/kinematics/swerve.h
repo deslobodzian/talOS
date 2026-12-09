@@ -11,7 +11,7 @@
 #include <optional>
 #include <string>
 
-#include "frc/drivetrain/swerve_module.h"
+#include "frc/kinematics/swerve_module.h"
 #include "talOS/geometry/se2.h"
 
 namespace drivetrain {
