@@ -191,6 +191,7 @@ py_test(
     deps = [
         ":bazel_query",
         ":layers_lib",
+        ":node_matrix_lib",
         ":scaffold_lib",
         ":sync_manifest_lib",
         ":test_time_lib",
@@ -246,6 +247,7 @@ py_test(
     deps = [
         ":bazel_query",
         ":layers_lib",
+        ":node_matrix_lib",
         ":scaffold_lib",
         ":sync_manifest_lib",
         ":test_time_lib",
@@ -377,6 +379,24 @@ py_test(
     deps = [":sync_manifest_lib"],
 )
 
+# Cohesive modules backing tools/check_node_matrix.py (REQ-DEV-25).
+py_library(
+    name = "node_matrix_lib",
+    srcs = [
+        "node_matrix/__init__.py",
+        "node_matrix/common.py",
+        "node_matrix/cpp_cases.py",
+        "node_matrix/cpp_parse.py",
+        "node_matrix/discovery.py",
+        "node_matrix/matrix.py",
+        "node_matrix/py_analysis.py",
+    ],
+    deps = [
+        ":layers_lib",
+        ":trace_lib",
+    ],
+)
+
 # bazel run //tools:check_node_matrix -- [--baseline FILE] [PATH...]
 # Reports each node test's docs/TESTING.md §7 matrix cases: present, may
 # skip (case 12), n/a with its reason, covered by a parity run, or missing
@@ -385,36 +405,24 @@ py_test(
 # shrink. It reads preprocessor literals as trace.py does.
 py_binary(
     name = "check_node_matrix",
-    srcs = [
-        "check_layers.py",
-        "check_node_matrix.py",
-        "trace.py",
-    ],
-    deps = [
-        ":bazel_query",
-        ":layers_lib",
-        ":trace_lib",
-    ],
+    srcs = ["check_node_matrix.py"],
+    deps = [":node_matrix_lib"],
 )
 
 py_test(
     name = "check_node_matrix_test",
     size = "small",
     srcs = [
-        "check_layers.py",
         "check_node_matrix.py",
         "check_node_matrix_test.py",
         "new_subsystem.py",
-        "trace.py",
     ],
     legacy_create_init = False,
     main = "check_node_matrix_test.py",
     deps = [
-        ":bazel_query",
-        ":layers_lib",
+        ":node_matrix_lib",
         ":scaffold_lib",
         ":sync_manifest_lib",
-        ":trace_lib",
     ],
 )
 
@@ -941,6 +949,13 @@ py_test(
         "layers/python_scan.py",
         "layers/starlark.py",
         "lint_test_time.py",
+        "node_matrix/__init__.py",
+        "node_matrix/common.py",
+        "node_matrix/cpp_cases.py",
+        "node_matrix/cpp_parse.py",
+        "node_matrix/discovery.py",
+        "node_matrix/matrix.py",
+        "node_matrix/py_analysis.py",
         "source_lints.sh",
         "test_time/__init__.py",
         "test_time/build_graph.py",
