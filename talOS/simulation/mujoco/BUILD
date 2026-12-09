@@ -20,7 +20,13 @@ exports_files(
 # is visible outside the tree).
 cc_library(
     name = "plant",
-    srcs = ["plant.cc"],
+    srcs = [
+        "plant.cc",
+        "plant_internal.h",
+        "plant_queries.cc",
+        "plant_spec.cc",
+        "plant_step.cc",
+    ],
     hdrs = ["plant.h"],
     visibility = ["//talOS/simulation/mujoco:__subpackages__"],
     deps = [
@@ -166,7 +172,10 @@ talos_mujoco_gateway(
 # A library so the component tests drive it in process.
 cc_library(
     name = "gateway_extension",
-    srcs = ["gateway_extension.cc"],
+    srcs = [
+        "gateway_extension.cc",
+        "gateway_extension_tick.cc",
+    ],
     hdrs = ["gateway_extension.h"],
     visibility = ["//talOS/simulation/mujoco:__subpackages__"],
     deps = [

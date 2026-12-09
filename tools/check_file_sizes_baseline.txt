@@ -74,8 +74,6 @@ talOS/rtms/ring_registration_test.cc 2513
 talOS/rtms/rtms.cc 1362
 talOS/rtms/rtms.h 505
 talOS/simulation/gateway_main.cc 1176
-talOS/simulation/mujoco/gateway_extension.cc 1168
-talOS/simulation/mujoco/plant.cc 1895
 talOS/simulation/mujoco/plant_test.cc 1854
 talOS/simulation/mujoco/robots/generate_robot.py 1474
 talOS/telemetry/node.h 679
