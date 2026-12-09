@@ -8,6 +8,7 @@ UNKNOWN_ENABLED confirmation gate, push/remote-build modes, rollback safety,
 status protocol-mismatch reporting, logs, fetch, and clean.
 """
 
+import ast
 import http.server
 import json
 import os
@@ -162,10 +163,12 @@ class RobotCliTest(unittest.TestCase):
         sudo_log = os.path.join(case_dir, "sudo.log")
         ssh_targets_log = os.path.join(case_dir, "ssh_targets.log")
         bazel_log = os.path.join(case_dir, "bazel.log")
+        net_tx_dir = os.path.join(case_dir, "net_tx")
         net_state_file = os.path.join(case_dir, "net_state.txt")
         host_state_file = os.path.join(case_dir, "host_state.txt")
-        for d in (bin_dir, remote_bin, remote_home, remote_prefix, local_home, clt_dir):
+        for d in (bin_dir, remote_bin, remote_home, remote_prefix, local_home, clt_dir, net_tx_dir):
             os.makedirs(d, exist_ok=True)
+        os.chmod(net_tx_dir, 0o700)
         put(net_state_file, f"{eth_mode}\n{eth_ip}\n255.255.255.0\n10.12.34.1\n")
         put(host_state_file, "robot-mini\n")
 
@@ -287,12 +290,22 @@ exit 0
 """,
             0o755,
         )
-        # Stub sudo strips SSH_CONNECTION (matching real sudoers `Defaults env_reset`) and logs calls.
+        # Stub sudo strips SSH_CONNECTION (matching real sudoers `Defaults env_reset`),
+        # supports `-S` (consuming one password line from stdin) and `-p <prompt>`, and logs calls.
         put(
             os.path.join(remote_bin, "sudo"),
             f'#!/usr/bin/env bash\nunset SSH_CONNECTION\n'
             f'printf "%s\\n" "$*" >> {shlex.quote(sudo_log)}\n'
-            f'while [ $# -gt 0 ]; do case "$1" in -n|-H) shift ;; -u) shift 2 ;; *) break ;; esac; done\n'
+            f'read_pw=0\n'
+            f'while [ $# -gt 0 ]; do\n'
+            f'  case "$1" in\n'
+            f'    -n|-H) shift ;;\n'
+            f'    -S) read_pw=1; shift ;;\n'
+            f'    -u|-p) shift 2 ;;\n'
+            f'    *) break ;;\n'
+            f'  esac\n'
+            f'done\n'
+            f'if [ "$read_pw" = 1 ]; then IFS= read -r _sudo_pw || true; fi\n'
             f'exec "$@"\n',
             0o755,
         )
@@ -466,12 +479,14 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
         env["HOME"] = local_home
         env["PATH"] = bin_dir + ":" + env.get("PATH", "")
         env["TALOS_REMOTE_PYTHON3"] = real_python
+        env["TALOS_NET_TX_DIR"] = net_tx_dir
         env["NO_COLOR"] = "1"
         return {
             "env": env,
             "local_home": local_home,
             "remote_home": remote_home,
             "remote_prefix": remote_prefix,
+            "net_tx_dir": net_tx_dir,
             "kickstart_log": kickstart_log,
             "systemctl_log": systemctl_log,
             "sudo_log": sudo_log,
@@ -560,6 +575,13 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
         p_nws = self.run_cli(h, non_ws, "deploy", "--dry-run")
         self.assertEqual(p_nws.returncode, 1, p_nws.stdout + p_nws.stderr)
         self.assertIn("not a Bazel workspace", p_nws.stderr)
+
+        # robot.validate_prefix rejects '/', trailing '/', '//', and '.'/'..' segments.
+        for bad_pref in ("/", "/opt/talos/", "/opt/talos/.", "/opt//talos", "/opt/../etc", "rel/path"):
+            with self.assertRaises(ValueError, msg=bad_pref):
+                robot.validate_prefix(bad_pref)
+            with self.assertRaises(ValueError, msg=bad_pref):
+                remote_agent.validate_prefix(bad_pref)
 
         # robot.validate_target and remote_agent.validate_target agree on valid/invalid targets.
         for good in ("//main_processor:robot_bundle", "//main_processor", "@//main_processor:c++_node", "@repo//a/b:c"):
@@ -879,6 +901,18 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
             sudo_calls = f.read()
         self.assertNotIn("confirm-network", sudo_calls, "confirm-network must not require sudo")
         self.assertNotIn("setup-build-host", sudo_calls, "setup-build-host must run in user session")
+        # Privileged sudo calls NEVER execute scripts or read/write JSON under user-owned ~/.cache/talos.
+        self.assertNotIn(".cache/talos", sudo_calls)
+        self.assertNotIn("agent-", sudo_calls)
+        self.assertNotIn("--request", sudo_calls)
+        self.assertNotIn("--result", sudo_calls)
+        talos_cache = os.path.join(h["remote_home"], ".cache", "talos")
+        if os.path.isdir(talos_cache):
+            cache_entries = []
+            for root_d, _dirs, files in os.walk(talos_cache):
+                for fn in files:
+                    cache_entries.append(os.path.relpath(os.path.join(root_d, fn), talos_cache))
+            self.assertFalse(any(e.startswith("agent-") or e.startswith("req-") or e.startswith("res-") or e.endswith("deploy.sh") for e in cache_entries), cache_entries)
         with open(h["bazel_log"], encoding="utf-8") as f:
             blog = f.read()
         self.assertIn("//studio:web_dist", blog)
@@ -1069,6 +1103,190 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
         self.assertEqual(cl.returncode, 0, cl.stdout + cl.stderr)
         self.assertFalse(os.path.exists(os.path.join(h["remote_home"], ".cache", "talos-remote-build")))
         self.assertTrue(os.path.isfile(os.path.join(h["remote_prefix"], "logs", "sess_01", "manifest.json")))
+
+    # REQ-OPS-56
+    def test_robot_is_strict_python_3_9_syntax(self):
+        with open(self.robot_py, encoding="utf-8") as f:
+            src = f.read()
+        ast.parse(src, filename=self.robot_py, feature_version=(3, 9))
+
+        cli_dir = os.path.join(os.path.dirname(os.path.realpath(self.robot_py)), "robot_cli")
+        cli_files = sorted(fn for fn in os.listdir(cli_dir) if fn.endswith(".py"))
+        self.assertGreaterEqual(len(cli_files), 7, cli_files)
+        for fn in cli_files:
+            path = os.path.join(cli_dir, fn)
+            with open(path, encoding="utf-8") as f:
+                ast.parse(f.read(), filename=path, feature_version=(3, 9))
+
+    # REQ-OPS-56
+    def test_sudo_stdin_framing_interactive_sudo_s_and_password_redaction(self):
+        # Privileged calls refuse tty_if_interactive.
+        with robot.SshSession("robot@10.12.34.11", dry_run=True) as sess:
+            with self.assertRaises(ValueError):
+                sess.call_agent("apply", {}, use_sudo=True, tty_if_interactive=True)
+
+        # Interactive sudo -S -p "" probes python3 directly (not `true`), feeds password + framed
+        # payload over stdin (never in argv), executes cleanly through stub sudo -S, and redacts
+        # any password echoed on stderr.
+        h = self._make_harness()
+        secret_pw = "s3cr3t-pit-pass!"
+        seen_cmds = []
+        seen_probes = []
+
+        def fake_run_const(self_sess, argv, **kwargs):
+            if argv[:2] == ["sudo", "-n"]:
+                seen_probes.append(argv)
+                return subprocess.CompletedProcess(argv, 1, b"", b"sudo: a password is required\n")
+            return orig_run_const(self_sess, argv, **kwargs)
+
+        orig_run_const = robot.SshSession.run_const
+        orig_subproc_run = robot.subprocess.run
+
+        def spy_subproc_run(cmd, *args, **kwargs):
+            seen_cmds.append(cmd)
+            return orig_subproc_run(cmd, *args, **kwargs)
+
+        with mock.patch.dict(os.environ, h["env"], clear=True), \
+             mock.patch.object(robot.sys.stdin, "isatty", return_value=True), \
+             mock.patch.object(robot.getpass, "getpass", return_value=secret_pw), \
+             mock.patch.object(robot.SshSession, "run_const", fake_run_const), \
+             mock.patch.object(robot.subprocess, "run", side_effect=spy_subproc_run):
+            with robot.SshSession("robot@10.12.34.11") as sess:
+                res = sess.call_agent("probe", {
+                    "prefix": h["remote_prefix"],
+                    "user": "robot",
+                    "studio_port": 0,
+                }, use_sudo=True, timeout=30.0)
+        self.assertIsInstance(res, dict)
+        self.assertIn("items", res, res)
+        self.assertTrue(any(p[2:] == [h["env"]["TALOS_REMOTE_PYTHON3"], "-I", "-c", "pass"] for p in seen_probes), seen_probes)
+        self.assertTrue(any("sudo -S -p ''" in " ".join(c) and " -I -c " in " ".join(c) for c in seen_cmds), seen_cmds)
+        self.assertFalse(any(secret_pw in " ".join(c) for c in seen_cmds), "sudo password must never appear in argv")
+
+        # Ctrl-D (EOFError) at sudo password prompt converts to a clean RuntimeError.
+        with mock.patch.dict(os.environ, h["env"], clear=True), \
+             mock.patch.object(robot.sys.stdin, "isatty", return_value=True), \
+             mock.patch.object(robot.getpass, "getpass", side_effect=EOFError), \
+             mock.patch.object(robot.SshSession, "run_const", fake_run_const):
+            with robot.SshSession("robot@10.12.34.11") as sess:
+                with self.assertRaises(RuntimeError) as cm:
+                    sess.call_agent("probe", {"prefix": h["remote_prefix"]}, use_sudo=True, timeout=30.0)
+                self.assertIn("cancelled (EOF)", str(cm.exception))
+
+        # When sudo -S fails and echoes the password in stderr, call_agent redacts it completely.
+        fail_proc = subprocess.CompletedProcess(["ssh"], 1, b"", f"bad auth: {secret_pw}\n".encode("utf-8"))
+        with mock.patch.dict(os.environ, h["env"], clear=True), \
+             mock.patch.object(robot.sys.stdin, "isatty", return_value=True), \
+             mock.patch.object(robot.getpass, "getpass", return_value=secret_pw), \
+             mock.patch.object(robot.SshSession, "run_const", fake_run_const), \
+             mock.patch.object(robot.subprocess, "run", return_value=fail_proc):
+            with robot.SshSession("robot@10.12.34.11") as sess:
+                err_res = sess.call_agent("probe", {"prefix": h["remote_prefix"]}, use_sudo=True, timeout=30.0)
+        self.assertFalse(err_res["ok"])
+        self.assertNotIn(secret_pw, err_res["error"])
+        self.assertIn("<redacted>", err_res["error"])
+
+        # Interactive user-session TTY path (use_sudo=False, tty_if_interactive=True, isatty=True)
+        # runs setup-build-host and qualify via `ssh -tt` without staging remote_agent.py, and
+        # rejects leading-dash talos_rel.
+        put(
+            os.path.join(h["remote_home"], ".cache", "talos-remote-build", "talos", "tools", "mac_qualify.sh"),
+            "#!/bin/sh\necho interactive_qualify_ok\n",
+            0o755,
+        )
+        tty_cmds = []
+
+        def spy_tty_run(cmd, *args, **kwargs):
+            tty_cmds.append(cmd)
+            return orig_subproc_run(cmd, *args, **kwargs)
+
+        with mock.patch.dict(os.environ, h["env"], clear=True), \
+             mock.patch.object(robot.sys.stdin, "isatty", return_value=True), \
+             mock.patch.object(robot.subprocess, "run", side_effect=spy_tty_run):
+            with robot.SshSession("robot@10.12.34.11") as sess:
+                q_tty = sess.call_agent(
+                    "qualify",
+                    {"talos_rel": ".cache/talos-remote-build/talos"},
+                    use_sudo=False,
+                    tty_if_interactive=True,
+                    timeout=30.0,
+                )
+                self.assertTrue(q_tty["ok"], q_tty)
+                with self.assertRaises(ValueError):
+                    sess.call_agent(
+                        "qualify",
+                        {"talos_rel": "-bad/talos"},
+                        use_sudo=False,
+                        tty_if_interactive=True,
+                        timeout=30.0,
+                    )
+                s_tty = sess.call_agent(
+                    "setup-build-host",
+                    {},
+                    use_sudo=False,
+                    need_setup_sh=True,
+                    tty_if_interactive=True,
+                    timeout=30.0,
+                )
+                self.assertTrue(s_tty["ok"], s_tty)
+        self.assertTrue(any("-tt" in c and "bash -- " in " ".join(c) for c in tty_cmds), tty_cmds)
+        self.assertFalse(os.path.exists(os.path.join(h["remote_home"], ".cache", "talos", "tools", "deploy.sh")))
+
+    # REQ-OPS-56
+    def test_remote_python_isolated_mode_blocks_rogue_cwd_and_pythonpath_hijack(self):
+        h = self._make_harness()
+        evil_pypath = os.path.join(self.tmp, "evil_pypath")
+        marker = os.path.join(self.tmp, "remote_hijacked.marker")
+        rogue_code = (
+            f"with open({marker!r}, 'w', encoding='utf-8') as _f:\n"
+            "    _f.write('pwned\\n')\n"
+            "raise SystemExit(99)\n"
+        )
+        # Drop rogue json.py and subprocess.py in the remote user's $HOME (SSH cwd) AND PYTHONPATH.
+        put(os.path.join(h["remote_home"], "json.py"), rogue_code)
+        put(os.path.join(h["remote_home"], "subprocess.py"), rogue_code)
+        put(os.path.join(evil_pypath, "json.py"), rogue_code)
+
+        # Control check: without -I, Python launched in remote_home + PYTHONPATH IS hijacked.
+        ctrl_env = dict(h["env"], PYTHONPATH=evil_pypath)
+        ctrl = subprocess.run(
+            [h["env"]["TALOS_REMOTE_PYTHON3"], "-c", "import json"],
+            cwd=h["remote_home"],
+            env=ctrl_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=15,
+        )
+        self.assertEqual(ctrl.returncode, 99)
+        self.assertTrue(os.path.exists(marker))
+        os.unlink(marker)
+
+        # 1. Direct privileged call_agent (sudo -n python3 -I -c ...) ignores rogue cwd & PYTHONPATH.
+        with mock.patch.dict(os.environ, ctrl_env, clear=True):
+            with robot.SshSession("robot@10.12.34.11") as sess:
+                res = sess.call_agent("probe", {
+                    "prefix": h["remote_prefix"],
+                    "user": "robot",
+                    "studio_port": 0,
+                }, use_sudo=True, timeout=30.0)
+        self.assertIsInstance(res, dict)
+        self.assertIn("items", res, res)
+        self.assertFalse(os.path.exists(marker), "rogue json.py/subprocess.py hijacked sudo python3")
+        with open(h["sudo_log"], encoding="utf-8") as f:
+            sudo_calls = f.read()
+        self.assertIn(" -I -c ", sudo_calls)
+
+        # 2. Full CLI run (`robot status`) with rogue remote_home (remote SSH cwd) succeeds unhijacked.
+        repo, _ = self._make_repo(
+            deploy_toml=(
+                f'[robot]\nteam = 1234\n[main_processor]\naddress = "10.12.34.11"\nssh_user = "robot"\n'
+                f'prefix = {json.dumps(h["remote_prefix"])}\nstudio_port = 0\n'
+            ),
+            layout="solo",
+        )
+        st = self.run_cli(h, repo, "status")
+        self.assertEqual(st.returncode, 0, st.stdout + st.stderr)
+        self.assertFalse(os.path.exists(marker), "rogue json.py/subprocess.py hijacked CLI remote python3")
 
 
 if __name__ == "__main__":

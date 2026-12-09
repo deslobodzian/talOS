@@ -1,0 +1,326 @@
+"""Operational verbs: `status`, `check`, `rollback`, `logs`, `fetch`, `clean`.
+
+Strictly Python 3.9+ stdlib syntax.
+"""
+
+import argparse
+import os
+import sys
+
+from . import config, transport, workspace
+
+RESTART_TIMEOUT_S = 180.0
+VERIFY_TIMEOUT_S = 20
+VERIFY_RPC_TIMEOUT_S = 60.0
+LOGS_TIMEOUT_S = 60.0
+BYTES_PER_MIB = 1024.0 * 1024.0
+REV_DISPLAY_LEN = 12
+SHA_DISPLAY_LEN = 16
+
+
+def cmd_status(args: argparse.Namespace, repo_dir: str) -> int:
+    cfg = config.resolve_config(repo_dir, host_override=args.host)
+    if not cfg["address"]:
+        cfg["address"] = config.require_fact(
+            cfg, "main_processor", "address", "Main processor IP or SSH host",
+            "<host>", config.validate_host,
+        )
+    target = config._ssh_target(cfg)
+    if args.dry_run:
+        config.say(
+            f"[dry-run] would read main-processor service, live manifest, "
+            f"protocol version, and boot-check on {target}"
+        )
+        return 0
+    with transport.SshSession(target) as ssh:
+        s0 = ssh.stage0_probe()
+        config.say(f"host:     {target} ({s0['os']} {s0['arch']})")
+        if s0["os"] == "Darwin" and not s0["clt_ok"]:
+            config.warn("Xcode Command Line Tools missing; run `./robot provision`")
+            return 1
+        res = ssh.call_agent("probe", {
+            "prefix": cfg["prefix"],
+            "user": cfg["ssh_user"],
+            "studio_port": cfg["studio_port"],
+            "interface": cfg["interface"],
+            "ip": cfg["static_ip"],
+            "mask": cfg["mask"],
+            "router": cfg["router"],
+            "hostname": cfg["hostname"],
+        }, use_sudo=False)
+        rt = res.get("runtime", {})
+        svc = rt.get("service", {})
+        bm = rt.get("bundle_manifest", {})
+        lm = rt.get("live_manifest") or {}
+        tel = rt.get("telemetry") or {}
+        config.say(f"current:  {svc.get('current') or '(none)'}")
+        if svc.get("previous"):
+            config.say(f"previous: {svc.get('previous')}")
+        config.say(f"service:  state={svc.get('state')} pid={svc.get('pid') or '-'}")
+        if bm.get("config_sha256"):
+            config.say(
+                f"bundle:   config_sha256={str(bm['config_sha256'])[:SHA_DISPLAY_LEN]} "
+                f"revision={str(bm.get('git_revision') or 'unstamped')[:REV_DISPLAY_LEN]}"
+            )
+        if lm:
+            config.say(
+                f"live:     session={lm.get('session_id')} "
+                f"config_sha256={str(lm.get('config_sha256') or '')[:SHA_DISPLAY_LEN]}"
+            )
+        if tel:
+            config.say(
+                f"robot:    enabled={tel.get('enabled')} "
+                f"telemetry_age_ms={tel.get('age_ms')} protocol={tel.get('protocol_version_id')}"
+            )
+            if tel.get("protocol_mismatch") in (1, True, "1"):
+                config.warn(
+                    f"PROTOCOL MISMATCH (main processor={tel.get('protocol_version_id')}, "
+                    f"RoboRIO={tel.get('mismatched_protocol_version_id')}); fix: ./robot deploy --rio"
+                )
+        bc = res.get("boot_check") or {}
+        config.say(f"boot:     {'ok' if bc.get('ok') else 'FAIL'}")
+        return 0 if bc.get("ok") else 1
+
+
+def cmd_check(args: argparse.Namespace, repo_dir: str) -> int:
+    cfg = config.resolve_config(repo_dir, host_override=args.host)
+    if not cfg["address"]:
+        cfg["address"] = config.require_fact(
+            cfg, "main_processor", "address", "Main processor IP or SSH host",
+            "<host>", config.validate_host,
+        )
+    target = config._ssh_target(cfg)
+    with transport.SshSession(target) as ssh:
+        s0 = ssh.stage0_probe()
+        config.say(f"auditing {target} ({s0['os']} {s0['arch']}, read-only)")
+        if s0["os"] == "Darwin" and not s0["clt_ok"]:
+            config.fail("Xcode Command Line Tools missing; fix: ./robot provision")
+            return 1
+        need_setup = bool(args.build_host or cfg["build_host"])
+        res = ssh.call_agent("probe", {
+            "prefix": cfg["prefix"],
+            "user": cfg["ssh_user"],
+            "studio_port": cfg["studio_port"],
+            "interface": cfg["interface"],
+            "ip": cfg["static_ip"],
+            "mask": cfg["mask"],
+            "router": cfg["router"],
+            "hostname": cfg["hostname"],
+            "competition_radios_off": bool(args.radios_off),
+            "check_cameras": bool(args.cameras),
+            "build_host": need_setup,
+        }, use_sudo=False, need_setup_sh=need_setup)
+        config._print_probe_items(res.get("items", []))
+        if args.qualify:
+            if s0["os"] != "Darwin":
+                config.warn("--qualify runs tools/mac_qualify.sh (macOS only)")
+            else:
+                repo_abs = os.path.realpath(repo_dir)
+                siblings = workspace.discover_sibling_deps(repo_abs)
+                talos_dir = workspace._find_talos_dir(repo_abs, siblings, require_qualify=True)
+                if not talos_dir:
+                    config.fail("--qualify requires a local talOS checkout containing tools/mac_qualify.sh")
+                    return 1
+                talos_rel = ".cache/talos-remote-build/talos"
+                ssh.run_const(["mkdir", "-p", ".cache/talos-remote-build"], check=True)
+                excludes = list(workspace.RSYNC_WORKSPACE_EXCLUDES)
+                config.say(f"syncing talOS checkout for qualification -> {target}:{talos_rel}")
+                ssh.rsync_cmd(["-a", "--delete"] + excludes + ["--", talos_dir + "/", f"{target}:{talos_rel}/"])
+                qres = ssh.call_agent(
+                    "qualify",
+                    {"talos_rel": talos_rel},
+                    use_sudo=False,
+                    timeout=None,
+                    tty_if_interactive=True,
+                )
+                if not qres.get("ok"):
+                    config.fail(qres.get("error") or "mac_qualify.sh failed")
+                    return 1
+        if res.get("ok"):
+            config.say("all required checks passed")
+            return 0
+        config.fail("one or more required checks failed (see fix lines above)")
+        return 1
+
+
+def cmd_rollback(args: argparse.Namespace, repo_dir: str) -> int:
+    cfg = config.resolve_config(repo_dir, host_override=args.host)
+    if not cfg["address"]:
+        cfg["address"] = config.require_fact(
+            cfg, "main_processor", "address", "Main processor IP or SSH host",
+            "<host>", config.validate_host,
+        )
+    target = config._ssh_target(cfg)
+    config.say(config._bold("Plan (rollback):"))
+    config.say(f"  - Target: {target} (prefix {cfg['prefix']})")
+    config.say("  - Pre-flight enabled-robot safety gate BEFORE swapping current/previous")
+    if args.no_restart:
+        config.say("  - remote deploy.sh rollback (--no-restart: boot service untouched)")
+    else:
+        config.say("  - remote deploy.sh rollback + [sudo] atomic gate + service restart + live verify")
+    if args.dry_run:
+        config.say("dry-run complete: no changes made")
+        return 0
+
+    with transport.SshSession(target) as ssh:
+        pre_res = ssh.call_agent("gate-and-restart", {
+            "prefix": cfg["prefix"],
+            "studio_port": cfg["studio_port"],
+            "action": "none",
+            "force": True,
+            "allow_unknown_enabled": True,
+        }, use_sudo=False)
+        gate = pre_res.get("gate", {})
+        purpose = "rollback (--no-restart)" if args.no_restart else "rollback"
+        if not config._handle_gate_verdict(gate, args.force, args.allow_unknown_enabled, purpose):
+            return 1
+        allow_unknown_confirmed = (args.allow_unknown_enabled or gate.get("classification") == "UNKNOWN_ENABLED")
+
+        rb_res = ssh.call_agent("rollback", {
+            "prefix": cfg["prefix"],
+            "no_warm_up": bool(args.no_warm_up),
+        }, use_sudo=False, timeout=None)
+        if not rb_res.get("ok"):
+            config.fail(rb_res.get("error") or "remote deploy.sh rollback failed")
+            return 1
+
+        if args.no_restart:
+            config.say(f"rolled back {cfg['prefix']}/current (--no-restart: boot service untouched)")
+            return 0
+
+        rres = ssh.call_agent("gate-and-restart", {
+            "prefix": cfg["prefix"],
+            "studio_port": cfg["studio_port"],
+            "hint_bundle": gate.get("running_bundle", ""),
+            "action": "restart",
+            "force": bool(args.force),
+            "allow_unknown_enabled": bool(allow_unknown_confirmed),
+        }, use_sudo=True, timeout=RESTART_TIMEOUT_S)
+        if not rres.get("ok"):
+            config.fail(f"restart after rollback refused or failed: {rres.get('error') or rres.get('gate')}")
+            return 1
+        if rres.get("action_taken") == "not_loaded":
+            config.warn(
+                "boot service is not loaded yet; rolled back current — "
+                "run `./robot deploy --enable-boot` to start on boot"
+            )
+            return 0
+
+        vres = ssh.call_agent("verify-session", {
+            "prefix": cfg["prefix"],
+            "studio_port": cfg["studio_port"],
+            "timeout_s": VERIFY_TIMEOUT_S,
+            "pre_session_id": gate.get("session_id", ""),
+            "pre_start_wall_ns": gate.get("start_wall_ns", 0),
+        }, use_sudo=False, timeout=VERIFY_RPC_TIMEOUT_S)
+        if not vres.get("ok"):
+            config.fail(vres.get("error", "live verification after rollback failed"))
+            return 1
+        config.say(
+            f"service running rolled-back bundle {vres.get('bundle')}, session {vres.get('session_id')}, "
+            f"config_sha256 {vres.get('config_sha256', '')[:SHA_DISPLAY_LEN]} matches"
+        )
+        return 0
+
+
+def cmd_logs(args: argparse.Namespace, repo_dir: str) -> int:
+    cfg = config.resolve_config(repo_dir, host_override=args.host)
+    if not cfg["address"]:
+        cfg["address"] = config.require_fact(
+            cfg, "main_processor", "address", "Main processor IP or SSH host",
+            "<host>", config.validate_host,
+        )
+    target = config._ssh_target(cfg)
+    if args.dry_run:
+        config.say(f"[dry-run] would read session logs under {target}:{cfg['prefix']}/logs via deploy.sh logs")
+        return 0
+    with transport.SshSession(target) as ssh:
+        s0 = ssh.stage0_probe()
+        if s0["os"] == "Darwin" and not s0["clt_ok"]:
+            config.fail("Command Line Tools missing on target; run `./robot provision` first")
+            return 1
+        lres = ssh.call_agent("logs", {"prefix": cfg["prefix"]}, use_sudo=False, timeout=LOGS_TIMEOUT_S)
+        if lres.get("output"):
+            sys.stdout.write(str(lres["output"]))
+            sys.stdout.flush()
+        if not lres.get("ok"):
+            config.fail(str(lres.get("error") or "remote deploy.sh logs failed"))
+            return int(lres.get("returncode") or 1)
+        return 0
+
+
+def cmd_fetch(args: argparse.Namespace, repo_dir: str) -> int:
+    cfg = config.resolve_config(repo_dir, host_override=args.host)
+    if not cfg["address"]:
+        cfg["address"] = config.require_fact(
+            cfg, "main_processor", "address", "Main processor IP or SSH host",
+            "<host>", config.validate_host,
+        )
+    target = config._ssh_target(cfg)
+    # Resolve relative paths against BUILD_WORKING_DIRECTORY under `bazel run`.
+    base_cwd = os.environ.get("BUILD_WORKING_DIRECTORY") or os.getcwd()
+    dest = args.dest if os.path.isabs(args.dest) else os.path.normpath(os.path.join(base_cwd, args.dest))
+    if not args.dry_run:
+        os.makedirs(dest, exist_ok=True)
+    with transport.SshSession(target, dry_run=args.dry_run) as ssh:
+        config.say(f"fetching sessions from {target}:{cfg['prefix']}/logs/ -> {dest}")
+        ssh.rsync_cmd(["-a", "--", f"{target}:{cfg['prefix']}/logs/", dest + "/"])
+    return 0
+
+
+def cmd_clean(args: argparse.Namespace, repo_dir: str) -> int:
+    cfg = config.resolve_config(repo_dir, host_override=args.host)
+    if not cfg["address"]:
+        cfg["address"] = config.require_fact(
+            cfg, "main_processor", "address", "Main processor IP or SSH host",
+            "<host>", config.validate_host,
+        )
+    target = config._ssh_target(cfg)
+    with transport.SshSession(target) as ssh:
+        preview = ssh.call_agent("clean", {
+            "prefix": cfg["prefix"],
+            "keep": args.keep,
+            "apply": False,
+        }, use_sudo=False)
+        if not preview.get("ok"):
+            config.fail(preview.get("error", "clean preview failed"))
+            return 1
+        bundles = preview.get("prunable_bundles", [])
+        caches = preview.get("cache_targets", [])
+        total_mb = preview.get("total_bytes", 0) / BYTES_PER_MIB
+        if not bundles and not caches:
+            config.say("nothing to clean (logs are always preserved)")
+            return 0
+        config.say(
+            config._bold(
+                f"Clean preview ({total_mb:.1f} MiB total; logs at {preview.get('logs_preserved')} are preserved):"
+            )
+        )
+        for b in bundles:
+            config.say(
+                f"  bundle (deploy.sh prune --keep {args.keep}): "
+                f"{b['path']} ({b['bytes'] / BYTES_PER_MIB:.1f} MiB)"
+            )
+        for c in caches:
+            config.say(f"  cache:  {c['path']} ({c['bytes'] / BYTES_PER_MIB:.1f} MiB)")
+        if args.dry_run:
+            config.say("dry-run complete: nothing deleted")
+            return 0
+        if not args.yes and not config.confirm_action(
+            f"Remove {len(bundles)} old bundle(s) and {len(caches)} cache path(s)?"
+        ):
+            config.say("cancelled; nothing deleted")
+            return 1
+        res = ssh.call_agent("clean", {
+            "prefix": cfg["prefix"],
+            "keep": args.keep,
+            "apply": True,
+        }, use_sudo=False)
+        if not res.get("ok"):
+            config.fail(res.get("error", "clean failed"))
+            return 1
+        config.say(
+            f"removed {len(res.get('removed', []))} item(s) ({total_mb:.1f} MiB); "
+            f"logs preserved at {res.get('logs_preserved')}"
+        )
+        return 0

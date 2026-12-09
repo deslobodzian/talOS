@@ -1252,6 +1252,40 @@ py_test(
     deps = ["@rules_python//python/runfiles"],
 )
 
+# Cohesive Python 3.9 stdlib modules backing tools/remote_agent.py (REQ-OPS-56).
+py_library(
+    name = "remote_agent_lib",
+    srcs = [
+        "remote_agent.py",
+        "remote_agent_lib/__init__.py",
+        "remote_agent_lib/common.py",
+        "remote_agent_lib/host.py",
+        "remote_agent_lib/items.py",
+        "remote_agent_lib/lifecycle.py",
+        "remote_agent_lib/network_tx.py",
+        "remote_agent_lib/parsers.py",
+        "remote_agent_lib/runtime.py",
+    ],
+)
+
+# Cohesive modules backing tools/robot.py (REQ-OPS-56).
+py_library(
+    name = "robot_cli_lib",
+    srcs = [
+        "robot_cli/__init__.py",
+        "robot_cli/config.py",
+        "robot_cli/deploy.py",
+        "robot_cli/ops.py",
+        "robot_cli/provision.py",
+        "robot_cli/transport.py",
+        "robot_cli/workspace.py",
+    ],
+    deps = [
+        ":remote_agent_lib",
+        "@rules_python//python/runfiles",
+    ],
+)
+
 # Universal talOS robot provisioning, deployment, and operations front door
 # (REQ-OPS-56). Invoked from any robot repository via `./robot <goal>` or
 # `bazel run @talos//tools:robot -- <goal>`.
@@ -1261,24 +1295,25 @@ py_binary(
     data = [
         "clang18.sh",
         "deploy.sh",
-        "remote_agent.py",
         "setup.sh",
     ],
     visibility = ["//visibility:public"],
-    deps = ["@rules_python//python/runfiles"],
+    deps = [
+        ":remote_agent_lib",
+        ":robot_cli_lib",
+        "@rules_python//python/runfiles",
+    ],
 )
 
 # tools/remote_agent.py and tools/deploy.sh boot-check --json (REQ-OPS-56):
-# Python 3.9 AST syntax gate, captured macOS M4 parser fixtures, transactional
-# static Ethernet, Wi-Fi SSH self-lockout guard, Linux report-only table,
-# 3-way enabled-robot safety gate, verify-session, and clean.
+# Python 3.9 AST syntax gate, standalone payload assembly, captured macOS M4
+# parser fixtures, transactional static Ethernet, Wi-Fi SSH self-lockout guard,
+# Linux report-only table, 3-way enabled-robot safety gate, verify-session,
+# isolated-mode (-I) hijack protection, and clean.
 py_test(
     name = "remote_agent_test",
     size = "small",
-    srcs = [
-        "remote_agent.py",
-        "remote_agent_test.py",
-    ],
+    srcs = ["remote_agent_test.py"],
     data = [
         "deploy.sh",
         "remote_agent.py",
@@ -1287,6 +1322,7 @@ py_test(
     main = "remote_agent_test.py",
     shard_count = 2,
     deps = [
+        ":remote_agent_lib",
         ":sharded_test_loader",
         "@rules_python//python/runfiles",
     ],
@@ -1294,13 +1330,12 @@ py_test(
 
 # tools/robot.py (REQ-OPS-56): deploy.toml resolution/refusals, RoboRIO
 # -Pcompanion/-PteamNumber derivation, Stage 0 CLT preflight, ControlMaster
-# cleanup, remote-build/push modes, safety gating, rollback, status, logs,
-# fetch, and clean.
+# cleanup, remote-build/push modes, safety gating, isolated-mode (-I) hijack
+# protection, rollback, status, logs, fetch, and clean.
 py_test(
     name = "robot_test",
     size = "small",
     srcs = [
-        "remote_agent.py",
         "robot.py",
         "robot_test.py",
     ],
@@ -1315,6 +1350,8 @@ py_test(
     main = "robot_test.py",
     shard_count = 7,
     deps = [
+        ":remote_agent_lib",
+        ":robot_cli_lib",
         ":sharded_test_loader",
         "@rules_python//python/runfiles",
     ],

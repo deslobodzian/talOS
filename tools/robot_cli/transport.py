@@ -1,0 +1,363 @@
+"""SSH ControlMaster transport and stdin-framed isolated (`python3 -I`) RPC.
+
+Streams `remote_agent.build_standalone_source()` plus inline helper scripts and
+JSON request payloads over stdin to `python3 -I -c _REMOTE_STDIN_LOADER`, so no
+privileged scripts or JSON request/result files are ever staged in user-owned
+directories and `cwd`/`PYTHONPATH`/user site-packages can never hijack imports.
+
+Strictly Python 3.9+ stdlib syntax.
+"""
+
+import getpass
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from typing import Any, Dict, List, Optional
+
+from . import config
+
+SSH_CLOSE_TIMEOUT_S = 5
+SSH_CONST_TIMEOUT_S = 30.0
+RSYNC_TIMEOUT_S = 600.0
+AGENT_DEFAULT_TIMEOUT_S = 300.0
+SUDO_PROBE_TIMEOUT_S = 10.0
+
+
+def _quote_remote_argv(argv: List[str]) -> str:
+    """Quote an argv vector into one POSIX-shell command string for OpenSSH.
+
+    OpenSSH concatenates trailing arguments with spaces and passes the result
+    to `$LOGIN_SHELL -c`. Quoting each element preserves spaces, quotes, and
+    `sh -c` scripts verbatim across bash/zsh/sh.
+    """
+    return " ".join(shlex.quote(a) for a in argv)
+
+
+_REMOTE_STDIN_LOADER = (
+    "import json,sys\n"
+    "def _rx(n):\n"
+    " b=bytearray()\n"
+    " while len(b)<n:\n"
+    "  c=sys.stdin.buffer.read(n-len(b))\n"
+    "  if not c:raise EOFError('truncated agent stdin')\n"
+    "  b.extend(c)\n"
+    " return bytes(b)\n"
+    "h=sys.stdin.buffer.readline().decode('ascii').split()\n"
+    "assert len(h)==3 and h[0]=='TALOS_AGENT_STDIN_V1','bad agent framing'\n"
+    "ab=_rx(int(h[1]));rb=_rx(int(h[2]))\n"
+    "ns={'__name__':'__talos_remote_agent__'}\n"
+    "exec(compile(ab,'remote_agent.py','exec'),ns)\n"
+    "sys.exit(ns['run_stdin_framed'](sys.argv[1],json.loads(rb.decode('utf-8')),ab.decode('utf-8')))\n"
+)
+
+_DEPLOY_SH_VERBS = frozenset({
+    "probe",
+    "apply",
+    "gate-and-restart",
+    "clean",
+    "install",
+    "remote-build",
+    "rollback",
+    "logs",
+})
+
+_STREAMING_VERBS = frozenset({
+    "setup-build-host",
+    "install",
+    "remote-build",
+    "rollback",
+    "qualify",
+})
+
+
+def _build_framed_agent_stdin(agent_bytes: bytes, payload: Dict[str, Any]) -> bytes:
+    req_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    hdr = f"TALOS_AGENT_STDIN_V1 {len(agent_bytes)} {len(req_bytes)}\n".encode("ascii")
+    return hdr + agent_bytes + req_bytes
+
+
+def _load_standalone_agent_bytes() -> bytes:
+    """Assemble the plain-text standalone remote agent source in memory."""
+    if __package__ and __package__.startswith("tools."):
+        from tools import remote_agent as _ra
+    else:
+        try:
+            from tools import remote_agent as _ra
+        except ModuleNotFoundError as exc:
+            if exc.name not in ("tools", "tools.remote_agent"):
+                raise
+            for tools_dir in (
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                os.path.dirname(os.path.dirname(os.path.realpath(__file__))),
+            ):
+                if os.path.isfile(os.path.join(tools_dir, "remote_agent.py")):
+                    if tools_dir not in sys.path:
+                        sys.path.insert(0, tools_dir)
+                    break
+            import remote_agent as _ra  # type: ignore[import-not-found]
+    return _ra.build_standalone_source().encode("utf-8")
+
+
+class SshSession:
+    """Manages one SSH ControlMaster socket and stdin-framed remote_agent calls."""
+
+    def __init__(self, target: str, dry_run: bool = False):
+        config.validate_host(target)
+        self.target = target
+        self.dry_run = dry_run
+        self._ctl_dir = tempfile.mkdtemp(prefix="talos-ssh-")
+        os.chmod(self._ctl_dir, 0o700)
+        self._ctl_path = os.path.join(self._ctl_dir, "ctl")
+        self._opened = False
+
+    def __enter__(self) -> "SshSession":
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._opened and not self.dry_run:
+            self._opened = False
+            try:
+                subprocess.run(
+                    ["ssh", "-o", f"ControlPath={self._ctl_path}", "-O", "exit", "--", self.target],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=SSH_CLOSE_TIMEOUT_S,
+                )
+            except subprocess.TimeoutExpired:
+                pass
+        shutil.rmtree(self._ctl_dir, ignore_errors=True)
+
+    def ssh_opts(self, batch: bool = False) -> List[str]:
+        opts = [
+            "-o", "ConnectTimeout=10",
+            "-o", "ServerAliveInterval=5",
+            "-o", "ServerAliveCountMax=3",
+            "-o", "ControlMaster=auto",
+            "-o", "ControlPersist=120",
+            "-o", f"ControlPath={self._ctl_path}",
+        ]
+        if batch:
+            opts.extend(["-o", "BatchMode=yes"])
+        return opts
+
+    def run_const(self, remote_argv: List[str], stdin_data: Optional[bytes] = None,
+                  timeout: float = SSH_CONST_TIMEOUT_S, check: bool = False) -> subprocess.CompletedProcess:
+        """Run a constant remote argv (shell-quoted for OpenSSH, zero user interpolation)."""
+        self._opened = True
+        cmd = ["ssh"] + self.ssh_opts() + ["--", self.target, _quote_remote_argv(remote_argv)]
+        if self.dry_run:
+            config.say(f"[dry-run] {' '.join(cmd)}")
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        p = subprocess.run(cmd, input=stdin_data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+        if check and p.returncode != 0:
+            raise RuntimeError(f"ssh command failed ({p.returncode}): {p.stderr.decode('utf-8', 'replace').strip()}")
+        return p
+
+    def rsync_cmd(self, args: List[str], timeout: float = RSYNC_TIMEOUT_S) -> None:
+        self._opened = True
+        ssh_e = " ".join(shlex.quote(x) for x in (["ssh"] + self.ssh_opts()))
+        cmd = ["rsync", "-e", ssh_e] + args
+        if self.dry_run:
+            config.say(f"[dry-run] {' '.join(cmd)}")
+            return
+        p = subprocess.run(cmd, timeout=timeout)
+        if p.returncode != 0:
+            raise RuntimeError(f"rsync failed (exit {p.returncode})")
+
+    def stage0_probe(self) -> Dict[str, Any]:
+        """Constant-command Stage 0 probe that runs BEFORE /usr/bin/python3 exists."""
+        p = self.run_const(["uname", "-s"])
+        if p.returncode != 0:
+            err = p.stderr.decode("utf-8", "replace").strip()
+            if "REMOTE HOST IDENTIFICATION HAS CHANGED" in err:
+                raise RuntimeError(
+                    f"SSH host key changed for {self.target} (expected after an OS reinstall). "
+                    f"Verify the host and update ~/.ssh/known_hosts yourself: ssh-keygen -R {self.target.split('@')[-1]}"
+                )
+            raise RuntimeError(f"cannot reach {self.target} over SSH: {err or 'connection failed'}")
+        os_name = p.stdout.decode("utf-8", "replace").strip()
+        arch = self.run_const(["uname", "-m"]).stdout.decode("utf-8", "replace").strip()
+        home = self.run_const(["sh", "-c", 'printf %s "$HOME"']).stdout.decode("utf-8", "replace").strip()
+        # Capture SSH_CONNECTION outside sudo (real sudo Defaults env_reset strips it).
+        ssh_conn = self.run_const(["sh", "-c", 'printf %s "$SSH_CONNECTION"']).stdout.decode("utf-8", "replace").strip()
+        out: Dict[str, Any] = {
+            "os": os_name,
+            "arch": arch,
+            "home": home,
+            "ssh_connection": ssh_conn,
+            "clt_ok": True,
+            "filevault": "",
+        }
+        if os_name == "Darwin":
+            sv = self.run_const(["sw_vers", "-productVersion"])
+            out["macos_version"] = sv.stdout.decode("utf-8", "replace").strip()
+            clt = self.run_const(["xcode-select", "-p"])
+            out["clt_ok"] = (clt.returncode == 0 and bool(clt.stdout.strip()))
+            fv = self.run_const(["fdesetup", "status"])
+            fv_lines = fv.stdout.decode("utf-8", "replace").splitlines()
+            out["filevault"] = fv_lines[0].strip() if fv_lines else ""
+        return out
+
+    def _stage_user_setup_scripts(self) -> str:
+        """Stage setup.sh (+ clang18.sh) in user cache solely for non-sudo interactive TTY setup."""
+        cache_rel = ".cache/talos"
+        tools_rel = f"{cache_rel}/tools"
+        self.run_const(["mkdir", "-p", tools_rel], check=True)
+        self.run_const(["chmod", "700", cache_rel], check=True)
+        for name, mode in (("setup.sh", "755"), ("clang18.sh", "644")):
+            try:
+                lp = config.find_tool_file(name)
+            except FileNotFoundError:
+                if name == "setup.sh":
+                    raise
+                continue
+            with open(lp, "rb") as f:
+                raw = f.read()
+            self.run_const(
+                ["sh", "-c", 'cat > "$1" && chmod "$2" "$1"', "_", f"{tools_rel}/{name}", mode],
+                stdin_data=raw,
+                check=True,
+            )
+        return f"{tools_rel}/setup.sh"
+
+    def _run_interactive_user_tty(self, verb: str, request: Dict[str, Any],
+                                  timeout: Optional[float]) -> Dict[str, Any]:
+        """Run non-sudo interactive user-session TTY verbs without staging remote_agent.py."""
+        path_wrap = (
+            'for d in /opt/homebrew/bin /usr/local/bin; do '
+            'case ":$PATH:" in *":$d:"*) ;; *) PATH="$PATH:$d" ;; esac; '
+            'done; export PATH; exec "$@"'
+        )
+        if verb == "setup-build-host":
+            setup_rel = self._stage_user_setup_scripts()
+            remote_argv = [
+                "sh", "-c", path_wrap, "_",
+                "bash", "--", setup_rel, "--yes", "--no-rio", "--no-studio", "--no-lint",
+            ]
+            label = "setup.sh"
+        elif verb == "qualify":
+            talos_rel = str(request.get("talos_rel") or ".cache/talos-remote-build/talos")
+            if (not config.SAFE_PATH_RE.match(talos_rel) or talos_rel.startswith("/")
+                    or talos_rel.startswith("-")
+                    or "/../" in ("/" + talos_rel + "/") or talos_rel in (".", "..")):
+                raise ValueError(f"invalid talos_rel {talos_rel!r}")
+            remote_argv = [
+                "sh", "-c", path_wrap, "_",
+                "bash", "--", f"{talos_rel}/tools/mac_qualify.sh",
+            ]
+            label = "mac_qualify.sh"
+        else:
+            raise ValueError(f"unsupported interactive TTY verb {verb!r}")
+        ssh_cmd = ["ssh", "-tt"] + self.ssh_opts() + ["--", self.target, _quote_remote_argv(remote_argv)]
+        self._opened = True
+        proc = subprocess.run(ssh_cmd, timeout=timeout)
+        return {
+            "ok": proc.returncode == 0,
+            "returncode": proc.returncode,
+            "error": "" if proc.returncode == 0 else f"{label} failed (exit {proc.returncode})",
+        }
+
+    def call_agent(self, verb: str, request: Dict[str, Any], use_sudo: bool = False,
+                   need_setup_sh: bool = False, timeout: Optional[float] = AGENT_DEFAULT_TIMEOUT_S,
+                   tty_if_interactive: bool = False) -> Dict[str, Any]:
+        """Stream standalone remote agent, helper scripts, and JSON request over stdin; read JSON from stdout."""
+        if use_sudo and tty_if_interactive:
+            raise ValueError("privileged agent calls cannot use tty_if_interactive")
+
+        if self.dry_run:
+            config.say(f"[dry-run] remote_agent {verb} (sudo={use_sudo}) request={json.dumps(request)}")
+            return {"ok": True, "dry_run": True}
+
+        if not use_sudo and tty_if_interactive and sys.stdin.isatty():
+            return self._run_interactive_user_tty(verb, request, timeout)
+
+        req_payload = dict(request)
+        if verb in _DEPLOY_SH_VERBS and "deploy_sh" not in req_payload and "deploy_sh_source" not in req_payload:
+            with open(config.find_tool_file("deploy.sh"), encoding="utf-8") as f:
+                req_payload["deploy_sh_source"] = f.read()
+        if need_setup_sh and "setup_sh" not in req_payload and "setup_sh_source" not in req_payload:
+            with open(config.find_tool_file("setup.sh"), encoding="utf-8") as f:
+                req_payload["setup_sh_source"] = f.read()
+            try:
+                with open(config.find_tool_file("clang18.sh"), encoding="utf-8") as f:
+                    req_payload["clang18_sh_source"] = f.read()
+            except FileNotFoundError:
+                pass
+
+        agent_bytes = _load_standalone_agent_bytes()
+        stdin_bytes = _build_framed_agent_stdin(agent_bytes, req_payload)
+
+        # Isolated mode (-I) ignores PYTHON* env vars, skips user site-packages,
+        # and keeps cwd off sys.path so user-owned files cannot hijack sudo python3.
+        py_bin = os.environ.get("TALOS_REMOTE_PYTHON3", "/usr/bin/python3")
+        py_cmd = [py_bin, "-I", "-c", _REMOTE_STDIN_LOADER, verb]
+        sudo_pw = ""
+        if use_sudo:
+            if (sys.stdin.isatty()
+                    and self.run_const(["sudo", "-n", py_bin, "-I", "-c", "pass"],
+                                       timeout=SUDO_PROBE_TIMEOUT_S).returncode != 0):
+                try:
+                    sudo_pw = getpass.getpass(f"[sudo] password for {self.target}: ")
+                except EOFError:
+                    raise RuntimeError("sudo password prompt cancelled (EOF)")
+                remote_argv = ["sudo", "-S", "-p", ""] + py_cmd
+                stdin_bytes = sudo_pw.encode("utf-8") + b"\n" + stdin_bytes
+            else:
+                remote_argv = ["sudo", "-n"] + py_cmd
+        else:
+            remote_argv = py_cmd
+
+        ssh_cmd = ["ssh"] + self.ssh_opts() + ["--", self.target, _quote_remote_argv(remote_argv)]
+        self._opened = True
+        stream_output = (verb in _STREAMING_VERBS)
+        if stream_output:
+            proc = subprocess.run(
+                ssh_cmd,
+                input=stdin_bytes,
+                stdout=subprocess.PIPE,
+                stderr=None,
+                timeout=timeout,
+            )
+            stderr_text = ""
+        else:
+            proc = subprocess.run(
+                ssh_cmd,
+                input=stdin_bytes,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=timeout,
+            )
+            stderr_text = (proc.stderr or b"").decode("utf-8", "replace").strip()
+
+        stdout_text = (proc.stdout or b"").decode("utf-8", "replace")
+        if sudo_pw:
+            stdout_text = stdout_text.replace(sudo_pw, "<redacted>")
+            stderr_text = stderr_text.replace(sudo_pw, "<redacted>")
+
+        if not stdout_text.strip():
+            if use_sudo and not sys.stdin.isatty() and proc.returncode != 0:
+                raise RuntimeError(
+                    "non-interactive sudo failed (sudo -n requires NOPASSWD or an interactive terminal)"
+                    + (f": {stderr_text}" if stderr_text else "")
+                )
+            return {
+                "ok": False,
+                "error": f"remote agent ({verb}) exited {proc.returncode} without writing result"
+                + (f": {stderr_text}" if stderr_text else ""),
+            }
+        try:
+            data = json.loads(stdout_text)
+        except ValueError as exc:
+            err_detail = stderr_text or stdout_text.strip()
+            return {
+                "ok": False,
+                "error": f"remote agent ({verb}) returned invalid JSON ({exc}): {err_detail}",
+            }
+        return data if isinstance(data, dict) else {"ok": False, "error": "non-object agent result"}

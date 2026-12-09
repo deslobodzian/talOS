@@ -19,6 +19,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -145,6 +146,18 @@ class RemoteAgentTest(unittest.TestCase):
             src = f.read()
         ast.parse(src, filename=self.agent_path, feature_version=(3, 9))
 
+        lib_dir = os.path.join(os.path.dirname(os.path.realpath(self.agent_path)), "remote_agent_lib")
+        lib_files = sorted(fn for fn in os.listdir(lib_dir) if fn.endswith(".py"))
+        self.assertGreaterEqual(len(lib_files), 8, lib_files)
+        for fn in lib_files:
+            path = os.path.join(lib_dir, fn)
+            with open(path, encoding="utf-8") as f:
+                ast.parse(f.read(), filename=path, feature_version=(3, 9))
+
+        standalone = remote_agent.build_standalone_source()
+        self.assertNotIn("base64", standalone)
+        ast.parse(standalone, filename="<standalone:remote_agent.py>", feature_version=(3, 9))
+
     # REQ-OPS-56
     def test_parsers_against_captured_macos_m4_fixtures(self):
         pm = remote_agent.parse_pmset_g(CAPTURED_PMSET_G)
@@ -198,8 +211,18 @@ class RemoteAgentTest(unittest.TestCase):
 
     # REQ-OPS-56
     def test_validators_fail_closed(self):
-        for bad_prefix in ("rel/path", "/opt/../etc", "/opt/a$b", "/opt/a`id`", "/opt/a|b"):
-            with self.assertRaises(ValueError):
+        for bad_prefix in (
+            "rel/path",
+            "/",
+            "/opt/talos/",
+            "/opt/talos/.",
+            "/opt//talos",
+            "/opt/../etc",
+            "/opt/a$b",
+            "/opt/a`id`",
+            "/opt/a|b",
+        ):
+            with self.assertRaises(ValueError, msg=bad_prefix):
                 remote_agent.validate_prefix(bad_prefix)
         for bad_user in ("root", "Admin", "-bad", "a;b"):
             with self.assertRaises(ValueError):
@@ -288,10 +311,16 @@ class RemoteAgentTest(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, "", "")
 
         tx_id = "abcd1234ef56"
-        with mock.patch.object(remote_agent, "NET_TX_DIR", self.tmp), \
+        tx_dir = os.path.join(self.tmp, "net_tx")
+        fake_home = os.path.join(self.tmp, "robot_home")
+        os.makedirs(fake_home, exist_ok=True)
+        with mock.patch.object(remote_agent, "NET_TX_DIR", tx_dir), \
+             mock.patch.object(remote_agent, "NET_RECOVER_AGENT", ""), \
+             mock.patch.object(remote_agent, "user_home_dir", return_value=fake_home), \
              mock.patch.object(remote_agent, "host_os", return_value="Darwin"), \
              mock.patch.object(remote_agent, "run_cmd", side_effect=fake_run):
             res = remote_agent.verb_apply_network({
+                "user": "robot",
                 "interface": "Ethernet",
                 "ip": "10.12.34.11",
                 "mask": "255.255.255.0",
@@ -304,11 +333,28 @@ class RemoteAgentTest(unittest.TestCase):
             })
             self.assertTrue(res["ok"], res)
             self.assertTrue(res["changed"])
-            tok = os.path.join(self.tmp, f"talos_net_tx_{tx_id}.pending")
+            tok = os.path.join(tx_dir, f"talos_net_tx_{tx_id}.pending")
             self.assertTrue(os.path.isfile(tok))
+            self.assertEqual(os.stat(tx_dir).st_mode & 0o777, 0o711)
+            self.assertEqual(os.stat(tok).st_mode & 0o777, 0o600)
+            # Root does NOT pre-create or chown an ack file in NET_TX_DIR or /tmp.
+            self.assertFalse(os.path.exists(os.path.join(tx_dir, f"talos_net_tx_{tx_id}.ack")))
+
+            # PermissionError on token stat fails closed (never treated as pending).
+            with mock.patch.object(remote_agent.os, "lstat", side_effect=PermissionError("EACCES")):
+                perm_res = remote_agent.verb_confirm_network({
+                    "user": "robot",
+                    "tx_id": "deadbeef0000",
+                    "interface": "Ethernet",
+                    "ip": "10.12.34.11",
+                })
+            self.assertFalse(perm_res["ok"])
+            self.assertFalse(perm_res["confirmed"])
+            self.assertIn("cannot verify pending transaction", perm_res["error"])
 
             # Wrong tx_id fails closed (ok=False, confirmed=False) and keeps real token armed.
             bad_tx = remote_agent.verb_confirm_network({
+                "user": "robot",
                 "tx_id": "deadbeef0000",
                 "interface": "Ethernet",
                 "ip": "10.12.34.11",
@@ -319,6 +365,7 @@ class RemoteAgentTest(unittest.TestCase):
 
             # Mismatched IP fails closed WITHOUT unlinking the rollback token.
             bad_ip = remote_agent.verb_confirm_network({
+                "user": "robot",
                 "tx_id": tx_id,
                 "interface": "Ethernet",
                 "ip": "10.99.99.99",
@@ -327,11 +374,23 @@ class RemoteAgentTest(unittest.TestCase):
             self.assertFalse(bad_ip["confirmed"])
             self.assertTrue(os.path.isfile(tok))
 
-            # Matching IP + hostname confirms via non-root .ack file (no root unlink needed),
+            # Tampered ack_path in token JSON is ignored; ack is derived deterministically under user cache.
+            ack = os.path.join(fake_home, ".cache", "talos", "net_ack", f"talos_net_tx_{tx_id}.ack")
+            bogus_ack = os.path.join(self.tmp, "bogus.ack")
+            put(bogus_ack, tx_id + "\n", 0o600)
+            with open(tok, encoding="utf-8") as f:
+                tok_data = json.load(f)
+            tok_data["ack_path"] = bogus_ack
+            with open(tok, "w", encoding="utf-8") as f:
+                json.dump(tok_data, f)
+            parsed_tok = remote_agent._read_and_validate_tx_token(tok)
+            self.assertIsNotNone(parsed_tok)
+            self.assertEqual(parsed_tok["ack_path"], ack)
+
+            # Matching IP + hostname confirms via non-root .ack file under ~/.cache/talos/net_ack,
             # and the root rollback timer exits cleanly without restoring when it sees the ack.
-            ack = os.path.join(self.tmp, f"talos_net_tx_{tx_id}.ack")
-            self.assertTrue(os.path.isfile(ack))
             cres = remote_agent.verb_confirm_network({
+                "user": "robot",
                 "tx_id": tx_id,
                 "interface": "Ethernet",
                 "ip": "10.12.34.11",
@@ -339,6 +398,7 @@ class RemoteAgentTest(unittest.TestCase):
             })
             self.assertTrue(cres["ok"], cres)
             self.assertTrue(cres["confirmed"])
+            self.assertTrue(os.path.isfile(ack))
             self.assertEqual(remote_agent._run_rollback_timer(tok, 0), 0)
             self.assertEqual(net_state["mode"], "manual")
             self.assertEqual(net_state["ip"], "10.12.34.11")
@@ -350,6 +410,7 @@ class RemoteAgentTest(unittest.TestCase):
             host_state.update({"ComputerName": "OrigMac", "LocalHostName": "OrigMac", "HostName": "OrigMac"})
             tx_rb = "111122223333"
             res_rb = remote_agent.verb_apply_network({
+                "user": "robot",
                 "interface": "Ethernet",
                 "ip": "10.12.34.11",
                 "mask": "255.255.255.0",
@@ -361,12 +422,11 @@ class RemoteAgentTest(unittest.TestCase):
                 "no_rollback_timer": True,
             })
             self.assertTrue(res_rb["ok"], res_rb)
-            tok_rb = os.path.join(self.tmp, f"talos_net_tx_{tx_rb}.pending")
+            tok_rb = os.path.join(tx_dir, f"talos_net_tx_{tx_rb}.pending")
             self.assertTrue(os.path.isfile(tok_rb))
             rc = remote_agent._run_rollback_timer(tok_rb, 0)
             self.assertEqual(rc, 0)
             self.assertFalse(os.path.exists(tok_rb))
-            self.assertFalse(os.path.exists(os.path.join(self.tmp, f"talos_net_tx_{tx_rb}.ack")))
             self.assertEqual(net_state["mode"], "dhcp")
             self.assertEqual(host_state["LocalHostName"], "OrigMac")
 
@@ -374,6 +434,7 @@ class RemoteAgentTest(unittest.TestCase):
             # then _run_commit_network applies and rolls back if unconfirmed.
             tx_def = "def012345678"
             res_def = remote_agent.verb_apply_network({
+                "user": "robot",
                 "interface": "Ethernet",
                 "ip": "10.12.34.11",
                 "mask": "255.255.255.0",
@@ -388,16 +449,105 @@ class RemoteAgentTest(unittest.TestCase):
             # Old IP is STILL active when apply-network returns!
             self.assertEqual(net_state["mode"], "dhcp")
             self.assertEqual(net_state["ip"], "192.168.1.50")
-            tok_def = os.path.join(self.tmp, f"talos_net_tx_{tx_def}.pending")
+            tok_def = os.path.join(tx_dir, f"talos_net_tx_{tx_def}.pending")
             self.assertEqual(remote_agent._run_commit_network(tok_def, 0, 0), 0)
             self.assertFalse(os.path.exists(tok_def))
             self.assertEqual(net_state["mode"], "dhcp")
             self.assertEqual(host_state["LocalHostName"], "OrigMac")
 
-            # Mid-way networksetup failure cleans up pending token + ack and restores hostname.
+            # Failing to stage the rollback script refuses BEFORE mutating network or creating a token.
+            tx_stage_fail = "555566667777"
+            with mock.patch.object(remote_agent, "_stage_net_recover_agent", side_effect=OSError("disk full")):
+                res_sf = remote_agent.verb_apply_network({
+                    "user": "robot",
+                    "interface": "Ethernet",
+                    "ip": "10.12.34.11",
+                    "mask": "255.255.255.0",
+                    "router": "10.12.34.1",
+                    "hostname": "unmutated-mini",
+                    "tx_id": tx_stage_fail,
+                    "rollback_timeout_s": 10,
+                    "apply_delay_s": 0,
+                    "no_rollback_timer": False,
+                })
+            self.assertFalse(res_sf["ok"])
+            self.assertIn("rollback recovery script", res_sf["error"])
+            self.assertEqual(net_state["mode"], "dhcp")
+            self.assertEqual(host_state["LocalHostName"], "OrigMac")
+            self.assertFalse(os.path.exists(os.path.join(tx_dir, f"talos_net_tx_{tx_stage_fail}.pending")))
+
+            # Dotted prior HostName FQDN (e.g. Mac-mini.local) + DHCP placeholder router succeed
+            # through apply-network -> _run_commit_network -> rollback cleanly.
+            net_state.update({"mode": "dhcp", "ip": "192.168.1.50", "router": "none"})
+            host_state.update({
+                "ComputerName": "Mac mini",
+                "LocalHostName": "Mac-mini",
+                "HostName": "Mac-mini.local",
+            })
+            tx_fqdn = "aa11bb22cc33"
+            res_fqdn = remote_agent.verb_apply_network({
+                "user": "robot",
+                "interface": "Ethernet",
+                "ip": "10.12.34.11",
+                "mask": "255.255.255.0",
+                "router": "10.12.34.1",
+                "hostname": "robot-mini",
+                "tx_id": tx_fqdn,
+                "rollback_timeout_s": 10,
+                "apply_delay_s": 2,
+                "no_rollback_timer": True,
+            })
+            self.assertTrue(res_fqdn["ok"] and res_fqdn["deferred"], res_fqdn)
+            tok_fqdn = os.path.join(tx_dir, f"talos_net_tx_{tx_fqdn}.pending")
+            self.assertEqual(remote_agent._run_commit_network(tok_fqdn, 0, 0), 0)
+            self.assertEqual(net_state["mode"], "dhcp")
+            self.assertEqual(host_state["HostName"], "Mac-mini.local")
+
+            # FIFO at ack_path does not block _tx_is_confirmed, and symlink net_ack dir is never
+            # followed by _tx_is_confirmed or _cleanup_tx_files.
+            tx_fifo = "ff11ee22dd33"
+            ack_dir_u = os.path.join(fake_home, ".cache", "talos", "net_ack")
+            os.makedirs(ack_dir_u, mode=0o700, exist_ok=True)
+            tok_fifo = os.path.join(tx_dir, f"talos_net_tx_{tx_fifo}.pending")
+            put(tok_fifo, "{}", 0o600)
+            fifo_ack = os.path.join(ack_dir_u, f"talos_net_tx_{tx_fifo}.ack")
+            os.mkfifo(fifo_ack, 0o600)
+            self.assertFalse(remote_agent._tx_is_confirmed(tok_fifo, fifo_ack, tx_fifo, user="robot"))
+            os.unlink(fifo_ack)
+            os.unlink(tok_fifo)
+
+            decoy_ack_dir = os.path.join(self.tmp, "decoy_ack_dir")
+            os.makedirs(decoy_ack_dir, exist_ok=True)
+            victim_ack = os.path.join(decoy_ack_dir, f"talos_net_tx_{tx_fifo}.ack")
+            put(victim_ack, tx_fifo + "\n", 0o600)
+            shutil.rmtree(ack_dir_u)
+            os.symlink(decoy_ack_dir, ack_dir_u)
+            put(tok_fifo, "{}", 0o600)
+            self.assertFalse(remote_agent._tx_is_confirmed(tok_fifo, os.path.join(ack_dir_u, f"talos_net_tx_{tx_fifo}.ack"), tx_fifo, user="robot"))
+            remote_agent._cleanup_tx_files(tok_fifo, os.path.join(ack_dir_u, f"talos_net_tx_{tx_fifo}.ack"), user="robot")
+            self.assertTrue(os.path.isfile(victim_ack), "_cleanup_tx_files must never unlink through symlinked net_ack")
+            os.unlink(ack_dir_u)
+
+            # Under root, mismatched uid on ~/.cache/talos/net_ack must return None/False cleanly
+            # without raising EBADF (double-close) into the rollback daemon.
+            os.makedirs(ack_dir_u, mode=0o700, exist_ok=True)
+            put(tok_fifo, "{}", 0o600)
+            put(os.path.join(ack_dir_u, f"talos_net_tx_{tx_fifo}.ack"), tx_fifo + "\n", 0o600)
+            with mock.patch.object(remote_agent.os, "geteuid", return_value=0), \
+                 mock.patch.object(remote_agent, "user_uid", return_value=999999):
+                self.assertIsNone(remote_agent._open_verified_net_ack_dir("robot"))
+                self.assertFalse(remote_agent._tx_is_confirmed(
+                    tok_fifo, os.path.join(ack_dir_u, f"talos_net_tx_{tx_fifo}.ack"), tx_fifo, user="robot",
+                ))
+            os.unlink(tok_fifo)
+
+            # Mid-way networksetup failure cleans up pending token and restores hostname.
+            net_state.update({"mode": "dhcp", "ip": "192.168.1.50", "router": "192.168.1.1"})
+            host_state.update({"ComputerName": "OrigMac", "LocalHostName": "OrigMac", "HostName": "OrigMac"})
             fail_setmanual[0] = True
             tx_fail = "999988887777"
             res_fail = remote_agent.verb_apply_network({
+                "user": "robot",
                 "interface": "Ethernet",
                 "ip": "10.12.34.11",
                 "mask": "255.255.255.0",
@@ -409,8 +559,7 @@ class RemoteAgentTest(unittest.TestCase):
                 "no_rollback_timer": True,
             })
             self.assertFalse(res_fail["ok"])
-            self.assertFalse(os.path.exists(os.path.join(self.tmp, f"talos_net_tx_{tx_fail}.pending")))
-            self.assertFalse(os.path.exists(os.path.join(self.tmp, f"talos_net_tx_{tx_fail}.ack")))
+            self.assertFalse(os.path.exists(os.path.join(tx_dir, f"talos_net_tx_{tx_fail}.pending")))
             self.assertEqual(host_state["LocalHostName"], "OrigMac")
 
     # REQ-OPS-56
@@ -709,6 +858,321 @@ class RemoteAgentTest(unittest.TestCase):
         remote_agent._force_writable(os.unlink, link_p, None)
         self.assertFalse(os.path.lexists(link_p))
         self.assertEqual(os.stat(target_f).st_mode & 0o777, 0o444)
+
+    # REQ-OPS-56
+    def test_storage_and_authorized_keys_refuse_symlinks_and_drop_privileges(self):
+        # 1. _apply_storage refuses symlink ancestor, symlink prefix, and symlink logs/bundles child.
+        decoy = os.path.join(self.tmp, "decoy_etc")
+        os.makedirs(decoy, exist_ok=True)
+        sym_parent = os.path.join(self.tmp, "sym_parent")
+        os.symlink(decoy, sym_parent)
+        err_anc = remote_agent._apply_storage({}, {"prefix": os.path.join(sym_parent, "talos"), "user": "robot"})
+        self.assertIsNotNone(err_anc)
+        self.assertIn("refusing symlink", err_anc)
+        self.assertFalse(os.path.exists(os.path.join(decoy, "talos")))
+
+        sym_prefix = os.path.join(self.tmp, "sym_prefix")
+        os.symlink(decoy, sym_prefix)
+        err_p = remote_agent._apply_storage({}, {"prefix": sym_prefix, "user": "robot"})
+        self.assertIsNotNone(err_p)
+        self.assertIn("refusing symlink", err_p)
+
+        real_prefix = os.path.join(self.tmp, "real_prefix")
+        os.makedirs(os.path.join(real_prefix, "bundles"), exist_ok=True)
+        os.symlink(decoy, os.path.join(real_prefix, "logs"))
+        err_sub = remote_agent._apply_storage({}, {"prefix": real_prefix, "user": "robot"})
+        self.assertIsNotNone(err_sub)
+        self.assertIn("refusing symlink", err_sub)
+
+        # 2. Under root, _apply_storage only fchowns newly created or root-owned dirs,
+        #    never re-chowning an already user-owned directory.
+        owned_prefix = os.path.join(self.tmp, "owned_prefix")
+        os.makedirs(os.path.join(owned_prefix, "bundles"), exist_ok=True)
+        os.makedirs(os.path.join(owned_prefix, "logs"), exist_ok=True)
+        fchown_calls = []
+        with mock.patch.object(remote_agent.os, "geteuid", return_value=0), \
+             mock.patch.object(remote_agent, "user_uid", return_value=501), \
+             mock.patch.object(remote_agent, "user_gid", return_value=20), \
+             mock.patch.object(remote_agent.os, "fchown", side_effect=lambda fd, u, g: fchown_calls.append((fd, u, g))):
+            # Existing dirs owned by non-zero test uid -> zero fchown calls.
+            err_owned = remote_agent._apply_storage({}, {"prefix": owned_prefix, "user": "robot"})
+            self.assertIsNone(err_owned)
+            self.assertEqual(fchown_calls, [])
+
+            # Freshly created prefix + bundles + logs -> exactly 3 fchown calls (one per created dir).
+            fresh_prefix = os.path.join(self.tmp, "fresh_prefix")
+            err_fresh = remote_agent._apply_storage({}, {"prefix": fresh_prefix, "user": "robot"})
+            self.assertIsNone(err_fresh)
+            self.assertEqual(len(fchown_calls), 3)
+            self.assertTrue(all(u == 501 and g == 20 for _, u, g in fchown_calls))
+
+        # 3. _apply_authorized_key refuses symlink ~/.ssh and symlink ~/.ssh/authorized_keys.
+        home_sym_dir = os.path.join(self.tmp, "home_sym_dir")
+        os.makedirs(home_sym_dir, exist_ok=True)
+        os.symlink(decoy, os.path.join(home_sym_dir, ".ssh"))
+        with mock.patch.object(remote_agent, "user_home_dir", return_value=home_sym_dir):
+            err_s1 = remote_agent._apply_authorized_key({"ssh_public_key": "ssh-ed25519 AAAA k@h"}, {"user": "robot"})
+        self.assertIsNotNone(err_s1)
+        self.assertIn("refusing symlink", err_s1)
+
+        home_sym_ak = os.path.join(self.tmp, "home_sym_ak")
+        os.makedirs(os.path.join(home_sym_ak, ".ssh"), exist_ok=True)
+        victim = os.path.join(self.tmp, "victim.txt")
+        put(victim, "untouched\n", 0o600)
+        os.symlink(victim, os.path.join(home_sym_ak, ".ssh", "authorized_keys"))
+        with mock.patch.object(remote_agent, "user_home_dir", return_value=home_sym_ak):
+            err_s2 = remote_agent._apply_authorized_key({"ssh_public_key": "ssh-ed25519 AAAA k@h"}, {"user": "robot"})
+        self.assertIsNotNone(err_s2)
+        self.assertIn("refusing symlink", err_s2)
+        with open(victim, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "untouched\n")
+
+        # 4. Under root, _apply_authorized_key drops privileges via subprocess(user, group, extra_groups=[]).
+        seen_subproc = []
+
+        def fake_subproc_run(argv, **kwargs):
+            seen_subproc.append((argv, kwargs))
+            return subprocess.CompletedProcess(argv, 0, b'{"ok": true}', b"")
+
+        with mock.patch.object(remote_agent.os, "geteuid", return_value=0), \
+             mock.patch.object(remote_agent, "user_uid", return_value=501), \
+             mock.patch.object(remote_agent, "user_gid", return_value=20), \
+             mock.patch.object(remote_agent, "user_home_dir", return_value=home_sym_ak), \
+             mock.patch.object(remote_agent.subprocess, "run", side_effect=fake_subproc_run):
+            err_drop = remote_agent._apply_authorized_key({"ssh_public_key": "ssh-ed25519 AAAA k@h"}, {"user": "robot"})
+        self.assertIsNone(err_drop)
+        self.assertEqual(len(seen_subproc), 1)
+        cmd_argv, kw = seen_subproc[0]
+        self.assertEqual(cmd_argv[:3], [sys.executable, "-I", "-c"], cmd_argv)
+        self.assertEqual(kw["user"], 501)
+        self.assertEqual(kw["group"], 20)
+        self.assertEqual(kw["extra_groups"], [])
+        self.assertIsInstance(kw["input"], bytes)
+
+        # 5. Real subprocess execution of _run_as_dropped_user_op with standalone UTF-8 agent
+        #    source under LC_ALL=POSIX proves binary byte-count framing works end-to-end
+        #    both with _IN_MEMORY_AGENT_SOURCE set and when auto-built via build_standalone_source().
+        real_home = os.path.join(self.tmp, "real_userop_home")
+        os.makedirs(real_home, exist_ok=True)
+        agent_src = remote_agent.build_standalone_source()
+        for src_val, key_text in (
+            (agent_src, "ssh-ed25519 AAAAPOSIX test@pit"),
+            (None, "ssh-ed25519 AAAABUILDER test@pit"),
+        ):
+            with mock.patch.object(remote_agent, "_IN_MEMORY_AGENT_SOURCE", src_val), \
+                 mock.patch.object(remote_agent, "user_home_dir", return_value=real_home), \
+                 mock.patch.dict(os.environ, {"LC_ALL": "POSIX", "LANG": "C"}):
+                out = remote_agent._run_as_dropped_user_op(
+                    "robot",
+                    "apply-authorized-key",
+                    {"user": "robot", "pubkey": key_text},
+                )
+            self.assertTrue(out["ok"], out)
+        with open(os.path.join(real_home, ".ssh", "authorized_keys"), encoding="utf-8") as f:
+            ak_text = f.read()
+        self.assertIn("ssh-ed25519 AAAAPOSIX test@pit", ak_text)
+        self.assertIn("ssh-ed25519 AAAABUILDER test@pit", ak_text)
+
+        # 6. Staging rollback agent creates a 0700 root-only agent/ subdirectory and works
+        #    both from _IN_MEMORY_AGENT_SOURCE and build_standalone_source().
+        stage_dir = os.path.join(self.tmp, "stage_net_tx")
+        for src_val in (agent_src, None):
+            with mock.patch.object(remote_agent, "NET_TX_DIR", stage_dir), \
+                 mock.patch.object(remote_agent, "NET_RECOVER_AGENT", ""), \
+                 mock.patch.object(remote_agent, "_IN_MEMORY_AGENT_SOURCE", src_val):
+                staged = remote_agent._stage_net_recover_agent()
+            self.assertTrue(os.path.isfile(staged))
+            self.assertEqual(os.stat(os.path.dirname(staged)).st_mode & 0o777, 0o700)
+            self.assertEqual(os.stat(staged).st_mode & 0o777, 0o700)
+
+    # REQ-OPS-56
+    def test_stdin_framed_materializes_deploy_sh_cleans_up_and_direct_cli_refused(self):
+        # Direct --request/--result CLI invocation is removed (exits 2).
+        self.assertEqual(remote_agent.main(["probe", "--request", "a.json", "--result", "b.json"]), 2)
+
+        # In-memory stdin-framed execution works with no __file__, materializes deploy_sh_source
+        # into a private 0700 directory, and removes that directory after returning.
+        agent_src = remote_agent.build_standalone_source()
+        marker_file = os.path.join(self.tmp, "deploy_path_seen.txt")
+        fake_deploy = (
+            "#!/usr/bin/env bash\n"
+            f'printf "%s\\n" "$0" > {shlex.quote(marker_file)}\n'
+            'echo "logs ok"\n'
+        )
+        prefix = os.path.join(self.tmp, "framed_prefix")
+        os.makedirs(prefix, exist_ok=True)
+        payload = {"prefix": prefix, "deploy_sh_source": fake_deploy}
+        agent_bytes = agent_src.encode("utf-8")
+        req_bytes = json.dumps(payload).encode("utf-8")
+        loader = (
+            "import json,sys\n"
+            "def _rx(n):\n"
+            " b=bytearray()\n"
+            " while len(b)<n:\n"
+            "  c=sys.stdin.buffer.read(n-len(b))\n"
+            "  if not c:raise EOFError()\n"
+            "  b.extend(c)\n"
+            " return bytes(b)\n"
+            "h=sys.stdin.buffer.readline().decode('ascii').split()\n"
+            "ab=_rx(int(h[1]));rb=_rx(int(h[2]))\n"
+            "ns={'__name__':'__talos_remote_agent__'}\n"
+            "exec(compile(ab,'remote_agent.py','exec'),ns)\n"
+            "sys.exit(ns['run_stdin_framed'](sys.argv[1],json.loads(rb.decode('utf-8')),ab.decode('utf-8')))\n"
+        )
+        stdin_data = f"TALOS_AGENT_STDIN_V1 {len(agent_bytes)} {len(req_bytes)}\n".encode("ascii") + agent_bytes + req_bytes
+        p = subprocess.run(
+            [shutil.which("python3"), "-I", "-c", loader, "logs"],
+            input=stdin_data,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=30,
+        )
+        self.assertEqual(p.returncode, 0, p.stderr.decode("utf-8", "replace"))
+        res = json.loads(p.stdout.decode("utf-8"))
+        self.assertTrue(res["ok"], res)
+        self.assertIn("logs ok", res["output"])
+        with open(marker_file, encoding="utf-8") as f:
+            staged_deploy = f.read().strip()
+        self.assertTrue(staged_deploy.endswith("/deploy.sh"))
+        self.assertFalse(os.path.exists(staged_deploy), "temp deploy.sh dir must be removed after run_stdin_framed")
+        self.assertFalse(os.path.exists(os.path.dirname(staged_deploy)))
+
+    # REQ-OPS-56
+    def test_isolated_mode_blocks_rogue_imports_and_rollback_children_use_dash_i(self):
+        real_py = shutil.which("python3")
+        evil_cwd = os.path.join(self.tmp, "evil_cwd")
+        evil_pypath = os.path.join(self.tmp, "evil_pypath")
+        marker = os.path.join(self.tmp, "hijacked.marker")
+        rogue_code = (
+            f"with open({marker!r}, 'w', encoding='utf-8') as _f:\n"
+            "    _f.write('pwned\\n')\n"
+            "raise SystemExit(99)\n"
+        )
+        put(os.path.join(evil_cwd, "json.py"), rogue_code)
+        put(os.path.join(evil_cwd, "subprocess.py"), rogue_code)
+        put(os.path.join(evil_pypath, "json.py"), rogue_code)
+
+        # Control check: without -I, Python in evil_cwd/PYTHONPATH DOES trigger the rogue trap.
+        evil_env = dict(os.environ)
+        evil_env["PYTHONPATH"] = evil_pypath
+        ctrl = subprocess.run([real_py, "-c", "import json"], cwd=evil_cwd, env=evil_env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+        self.assertEqual(ctrl.returncode, 99)
+        self.assertTrue(os.path.exists(marker))
+        os.unlink(marker)
+
+        # 1. Stdin-framed execution under python3 -I ignores rogue json.py/subprocess.py in cwd & PYTHONPATH.
+        agent_src = remote_agent.build_standalone_source()
+        prefix = os.path.join(self.tmp, "iso_prefix")
+        os.makedirs(prefix, exist_ok=True)
+        payload = {"prefix": prefix, "deploy_sh_source": "#!/usr/bin/env bash\necho iso_logs_ok\n"}
+        agent_bytes = agent_src.encode("utf-8")
+        req_bytes = json.dumps(payload).encode("utf-8")
+        loader = (
+            "import json,sys\n"
+            "def _rx(n):\n"
+            " b=bytearray()\n"
+            " while len(b)<n:\n"
+            "  c=sys.stdin.buffer.read(n-len(b))\n"
+            "  if not c:raise EOFError()\n"
+            "  b.extend(c)\n"
+            " return bytes(b)\n"
+            "h=sys.stdin.buffer.readline().decode('ascii').split()\n"
+            "ab=_rx(int(h[1]));rb=_rx(int(h[2]))\n"
+            "ns={'__name__':'__talos_remote_agent__'}\n"
+            "exec(compile(ab,'remote_agent.py','exec'),ns)\n"
+            "sys.exit(ns['run_stdin_framed'](sys.argv[1],json.loads(rb.decode('utf-8')),ab.decode('utf-8')))\n"
+        )
+        stdin_data = f"TALOS_AGENT_STDIN_V1 {len(agent_bytes)} {len(req_bytes)}\n".encode("ascii") + agent_bytes + req_bytes
+        proc = subprocess.run(
+            [real_py, "-I", "-c", loader, "logs"],
+            input=stdin_data,
+            cwd=evil_cwd,
+            env=evil_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+        self.assertTrue(json.loads(proc.stdout.decode("utf-8"))["ok"])
+        self.assertFalse(os.path.exists(marker), "rogue json.py/subprocess.py must never be imported under -I")
+
+        # 2. _run_as_dropped_user_op passes -I and resists rogue cwd + PYTHONPATH.
+        iso_home = os.path.join(self.tmp, "iso_home")
+        os.makedirs(iso_home, exist_ok=True)
+        orig_cwd = os.getcwd()
+        os.chdir(evil_cwd)
+        self.addCleanup(os.chdir, orig_cwd)
+        with mock.patch.object(remote_agent, "_IN_MEMORY_AGENT_SOURCE", None), \
+             mock.patch.object(remote_agent, "user_home_dir", return_value=iso_home), \
+             mock.patch.dict(os.environ, {"PYTHONPATH": evil_pypath}):
+            out = remote_agent._run_as_dropped_user_op(
+                "robot",
+                "apply-authorized-key",
+                {"user": "robot", "pubkey": "ssh-ed25519 AAAAISO test@pit"},
+            )
+        self.assertTrue(out["ok"], out)
+        self.assertFalse(os.path.exists(marker))
+
+        # 3. verb_apply_network spawns BOTH _commit-network and _rollback-network children with -I,
+        #    and the staged standalone recovery script executes cleanly under python3 -I in evil_cwd.
+        tx_dir = os.path.join(self.tmp, "iso_net_tx")
+        popen_calls = []
+
+        def fake_popen(argv, **kwargs):
+            popen_calls.append(argv)
+            m = mock.MagicMock()
+            m.terminate = mock.MagicMock()
+            return m
+
+        def fake_net_run(argv, **kwargs):
+            if argv[:2] == ["networksetup", "-listallnetworkservices"]:
+                return subprocess.CompletedProcess(argv, 0, CAPTURED_SERVICES, "")
+            if argv[:2] == ["networksetup", "-getinfo"]:
+                return subprocess.CompletedProcess(
+                    argv, 0, "DHCP Configuration\nIP address: 192.168.1.50\nSubnet mask: 255.255.255.0\nRouter: 192.168.1.1\n", ""
+                )
+            if argv[:2] == ["scutil", "--get"]:
+                return subprocess.CompletedProcess(argv, 0, "Mac\n", "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with mock.patch.object(remote_agent, "NET_TX_DIR", tx_dir), \
+             mock.patch.object(remote_agent, "NET_RECOVER_AGENT", ""), \
+             mock.patch.object(remote_agent, "_IN_MEMORY_AGENT_SOURCE", None), \
+             mock.patch.object(remote_agent, "user_home_dir", return_value=iso_home), \
+             mock.patch.object(remote_agent, "host_os", return_value="Darwin"), \
+             mock.patch.object(remote_agent, "run_cmd", side_effect=fake_net_run), \
+             mock.patch.object(remote_agent.subprocess, "Popen", side_effect=fake_popen):
+            r_def = remote_agent.verb_apply_network({
+                "user": "robot", "interface": "Ethernet",
+                "ip": "10.12.34.11", "mask": "255.255.255.0", "router": "10.12.34.1",
+                "hostname": "robot-mini", "tx_id": "aaaa1111bbbb",
+                "rollback_timeout_s": 10, "apply_delay_s": 2, "no_rollback_timer": False,
+            })
+            r_imm = remote_agent.verb_apply_network({
+                "user": "robot", "interface": "Ethernet",
+                "ip": "10.12.34.11", "mask": "255.255.255.0", "router": "10.12.34.1",
+                "hostname": "robot-mini", "tx_id": "cccc2222dddd",
+                "rollback_timeout_s": 10, "apply_delay_s": 0, "no_rollback_timer": False,
+            })
+        self.assertTrue(r_def["ok"], r_def)
+        self.assertTrue(r_imm["ok"], r_imm)
+        self.assertEqual(len(popen_calls), 2, popen_calls)
+        staged_script = os.path.join(tx_dir, "agent", "net_recover_agent.py")
+        self.assertEqual(popen_calls[0][:4], [sys.executable, "-I", staged_script, "_commit-network"])
+        self.assertEqual(popen_calls[1][:4], [sys.executable, "-I", staged_script, "_rollback-network"])
+
+        # Execute the staged recovery script directly under python3 -I from evil_cwd + evil_pypath.
+        rb_proc = subprocess.run(
+            [real_py, "-I", staged_script, "_rollback-network", os.path.join(tx_dir, "missing.pending"), "0"],
+            cwd=evil_cwd,
+            env=evil_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=30,
+        )
+        self.assertEqual(rb_proc.returncode, 0, rb_proc.stderr.decode("utf-8", "replace"))
+        self.assertFalse(os.path.exists(marker))
 
 
 if __name__ == "__main__":

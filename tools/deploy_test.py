@@ -492,6 +492,72 @@ exit 1
                     [os.path.basename(selected)], out)
                 self.assertEqual(os.listdir(marks), [], out)
 
+    def test_enable_boot_refuses_symlink_logs_directory(self):
+        prefix = os.path.join(self.tmp, "sym_logs_prefix")
+        bundle = os.path.join(prefix, "bundles", "b1")
+        make_stub_bundle(bundle)
+        os.symlink(bundle, os.path.join(prefix, "current"))
+        decoy = os.path.join(self.tmp, "decoy_root_dir")
+        os.makedirs(decoy, mode=0o700, exist_ok=True)
+        os.symlink(decoy, os.path.join(prefix, "logs"))
+
+        env, _, _ = self._make_enable_boot_env("Linux_symlogs")
+        real_uname = shutil.which("uname")
+        put(
+            os.path.join(self.tmp, "stub_bin_Linux_symlogs", "uname"),
+            '#!/bin/sh\nif [ "$1" = -s ]; then echo Linux; exit 0; fi\n'
+            f'exec {shlex.quote(real_uname)} "$@"\n',
+            0o755,
+        )
+        proc = self.run_deploy(
+            "enable-boot", "--prefix", prefix, "--user", "robot", env=env
+        )
+        out = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0, out)
+        self.assertIn("refusing symlink", out)
+        self.assertEqual(stat.S_IMODE(os.stat(decoy).st_mode), 0o700)
+
+    # REQ-OPS-56
+    def test_enable_boot_python_isolated_mode_blocks_rogue_cwd_imports(self):
+        prefix = os.path.join(self.tmp, "iso_boot_prefix")
+        bundle = os.path.join(prefix, "bundles", "b1")
+        make_stub_bundle(bundle)
+        os.symlink(bundle, os.path.join(prefix, "current"))
+
+        evil_cwd = os.path.join(self.tmp, "evil_deploy_cwd")
+        marker = os.path.join(self.tmp, "deploy_hijacked.marker")
+        rogue = (
+            f"with open({marker!r}, 'w', encoding='utf-8') as _f:\n"
+            "    _f.write('pwned\\n')\n"
+            "raise SystemExit(99)\n"
+        )
+        put(os.path.join(evil_cwd, "stat.py"), rogue)
+        put(os.path.join(evil_cwd, "pwd.py"), rogue)
+
+        env, _, sudo_log = self._make_enable_boot_env("Linux_iso")
+        real_uname = shutil.which("uname")
+        put(
+            os.path.join(self.tmp, "stub_bin_Linux_iso", "uname"),
+            '#!/bin/sh\nif [ "$1" = -s ]; then echo Linux; exit 0; fi\n'
+            f'exec {shlex.quote(real_uname)} "$@"\n',
+            0o755,
+        )
+        env["PYTHONPATH"] = evil_cwd
+        proc = subprocess.run(
+            ["bash", self.deploy, "enable-boot", "--prefix", prefix, "--user", "robot"],
+            cwd=evil_cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        out = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertFalse(os.path.exists(marker), "rogue stat.py/pwd.py must not hijack sudo python3 -I")
+        with open(sudo_log, encoding="utf-8") as f:
+            logged = f.read()
+        self.assertIn("python3 -I -c", logged)
+
 
 if __name__ == "__main__":
     unittest.main()

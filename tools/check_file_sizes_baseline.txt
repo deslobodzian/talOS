@@ -61,6 +61,4 @@ tools/check_commissioning_test.py 1789
 tools/check_layers_test.py 5430
 tools/lint_test_time_test.py 1557
 tools/new_subsystem_test.py 1907
-tools/remote_agent.py 1998
-tools/robot.py 1721
 tools/trace_test.py 1641

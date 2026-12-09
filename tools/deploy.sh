@@ -78,7 +78,7 @@ validate_user() {
 
 # Rename the link itself even when the destination names a directory.
 select_bundle() {
-  run python3 -c '
+  run python3 -I -c '
 import os, sys, uuid
 target, link = sys.argv[1:]
 temporary = link + ".tmp." + uuid.uuid4().hex
@@ -134,7 +134,7 @@ warm_up() {
   # member running.
   hold_stops "the warm-up"
   save_bg
-  python3 - "$bundle" "${TALOS_DEPLOY_WARM_UP_TIMEOUT_S:-60}" <<'EOF' &
+  python3 -I - "$bundle" "${TALOS_DEPLOY_WARM_UP_TIMEOUT_S:-60}" <<'EOF' &
 import json
 import os
 import signal
@@ -598,7 +598,7 @@ check_interpreters() {
 # that $! is the copy's own process, which a stop signals; a subshell in
 # between would die of the signal alone and leave the copy running.
 copy_bundle() {
-  exec python3 - "$1" "$2" <<'EOF'
+  exec python3 -I - "$1" "$2" <<'EOF'
 import os
 import shutil
 import signal
@@ -841,7 +841,7 @@ refuse_testonly() {
     1) return 0 ;;
     *) die "cannot read $manifest" ;;
   esac
-  if [ -n "${TEST_TMPDIR:-}" ] && [ -n "${TEST_TARGET:-}" ] && python3 -c '
+  if [ -n "${TEST_TMPDIR:-}" ] && [ -n "${TEST_TARGET:-}" ] && python3 -I -c '
 import os, sys
 test, prefix = map(os.path.realpath, sys.argv[1:])
 sys.exit(os.path.commonpath([test, prefix]) != test)
@@ -955,7 +955,7 @@ cmd_boot_check() {
   os_name="$(uname -s)"
   if [ "$os_name" != "Darwin" ]; then
     if [ "$json_out" = "1" ]; then
-      python3 - "$os_name" <<'EOF'
+      python3 -I - "$os_name" <<'EOF'
 import json, sys
 print(json.dumps({
     "platform": sys.argv[1],
@@ -1015,7 +1015,7 @@ EOF
     fi
   done
   if [ "$json_out" = "1" ]; then
-    python3 - "$os_name" "$failed" "$fv_ok" "$status" "$pm_ar" "$pm_sleep" \
+    python3 -I - "$os_name" "$failed" "$fv_ok" "$status" "$pm_ar" "$pm_sleep" \
       "$su_check" "$su_dl" "$su_auto" "$su_crit" <<'EOF'
 import json, sys
 os_name, failed, fv_ok, fv_status, pm_ar, pm_sleep, su_c, su_d, su_a, su_cr = sys.argv[1:11]
@@ -1070,7 +1070,7 @@ cmd_enable_boot() {
   # The python3 the service's PATH resolves, as check_interpreters runs it,
   # not the one on sudo's secure_path.
   run id -u "$user"
-  run sudo -u "$user" env -i PATH="$(service_path)" python3 -c '
+  run sudo -u "$user" env -i PATH="$(service_path)" python3 -I -c '
 import os, sys
 root = sys.argv[1]
 def require(path, mode, verb="read/traverse"):
@@ -1094,7 +1094,55 @@ for parent, dirs, files in os.walk(root, onerror=lambda e: sys.exit(str(e))):
     for name in files:
         require(os.path.join(parent, name), os.R_OK)
 ' "$PREFIX/current"
-  run sudo install -d -m 0755 -o "$user" "$PREFIX/logs"
+  # Ensure $PREFIX/logs exists without following symlinks across $PREFIX or
+  # running root chown over an already user-owned directory.
+  run sudo env -i PATH="$(service_path)" python3 -I -c '
+import os, pwd, stat, sys
+prefix, user = sys.argv[1].rstrip("/"), sys.argv[2]
+if not prefix.startswith("/") or not prefix or "//" in prefix:
+    sys.exit("deploy: error: invalid prefix " + sys.argv[1])
+parts = prefix.split("/")[1:]
+if not parts or any(s in ("", ".", "..") for s in parts):
+    sys.exit("deploy: error: invalid prefix " + sys.argv[1])
+is_root = (os.geteuid() == 0)
+uid = gid = 0
+if is_root:
+    pw = pwd.getpwnam(user)
+    uid, gid = pw.pw_uid, pw.pw_gid
+dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+cur = os.open("/", dflags)
+try:
+    for seg in parts:
+        try:
+            st = os.stat(seg, dir_fd=cur, follow_symlinks=False)
+        except FileNotFoundError:
+            sys.exit("deploy: error: prefix component missing: " + seg)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            sys.exit("deploy: error: refusing symlink or non-directory in prefix " + prefix)
+        nxt = os.open(seg, dflags, dir_fd=cur)
+        os.close(cur)
+        cur = nxt
+    created = False
+    try:
+        st = os.stat("logs", dir_fd=cur, follow_symlinks=False)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            sys.exit("deploy: error: refusing symlink or non-directory " + os.path.join(prefix, "logs"))
+    except FileNotFoundError:
+        os.mkdir("logs", 0o755, dir_fd=cur)
+        created = True
+    lfd = os.open("logs", dflags, dir_fd=cur)
+    try:
+        lst = os.fstat(lfd)
+        if not stat.S_ISDIR(lst.st_mode):
+            sys.exit("deploy: error: refusing non-directory " + os.path.join(prefix, "logs"))
+        os.fchmod(lfd, 0o755)
+        if is_root and (created or lst.st_uid == 0) and (lst.st_uid != uid or lst.st_gid != gid):
+            os.fchown(lfd, uid, gid)
+    finally:
+        os.close(lfd)
+finally:
+    os.close(cur)
+' "$PREFIX" "$user"
   run sudo -u "$user" test -w "$PREFIX/logs"
   # StartLimitIntervalSec=0: systemd's default start limit (5 starts in 10 s,
   # manual restarts included) would leave the unit failed and end
@@ -1318,7 +1366,7 @@ cmd_run() {
 cmd_logs() {
   [ $# -le 1 ] || die "usage: deploy.sh logs [--prefix DIR] [LOG_ROOT]"
   local dir="${1:-$PREFIX/logs}"
-  python3 - "$dir" "${TALOS_LAUNCHD_STDERR:-$LAUNCHD_STDERR}" <<'EOF'
+  python3 -I - "$dir" "${TALOS_LAUNCHD_STDERR:-$LAUNCHD_STDERR}" <<'EOF'
 import collections
 import datetime
 import json
@@ -1453,7 +1501,7 @@ EOF
 # output log (<name>.log).
 cmd_fetch() {
   [ $# -eq 1 ] || die "usage: deploy.sh fetch [--prefix DIR] DEST"
-  python3 - "$PREFIX/logs" "$1" <<'EOF'
+  python3 -I - "$PREFIX/logs" "$1" <<'EOF'
 import os
 import shutil
 import sys
