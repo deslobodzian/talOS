@@ -1,0 +1,35 @@
+namespace autonomous;
+
+// The autonomous routine's current phase, published on /autonomous/state
+// every update (enabled or not; reporting is not actuation-gated). Values
+// mirror the node's private StateMachine<Phase> and are append-only, never
+// renumbered: they are wire values.
+// INHIBITED is the safe process-start state: only observing a fresh disabled
+// or non-autonomous mode arms a later enabled-autonomous transition.
+enum Phase : ubyte {
+  IDLE,
+  SPINUP,
+  FEED,
+  DRIVE,
+  HOLD,
+  ABORTED,
+  INHIBITED,
+}
+
+// Studio view: the phase enum is forwarded by talOS/telemetry as the
+// `autonomous/state/phase` enum channel, whose labels are the names above.
+struct AutonomousState {
+  phase:Phase;
+  // Index in autonomous.toml's routines: selected while disabled, latched in auto.
+  routine_index:ubyte;
+}
+
+// Published every update on /autonomous/status. Alerts follow NAMING.md:
+// active while the condition holds, never latched.
+struct AutonomousStatus {
+  // True when the selected routine configures a starting pose and either
+  // disabled pre-match localization places the robot outside its tolerances
+  // or enabled autonomous refused to start because no usable localized pose
+  // matched those tolerances.
+  alert_warning_start_pose_mismatch:bool;
+}
