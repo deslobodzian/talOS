@@ -94,6 +94,41 @@ def _find_talos_dir(repo_abs: str, siblings: List[str], require_qualify: bool = 
     return None
 
 
+def talos_bazel_prefix(repo_abs: str) -> str:
+    """Return `""` inside a talOS checkout, else `@<talos_repo>` (default `@talos`)."""
+    rio_dir = os.path.join(repo_abs, "controller_processor", "rio")
+    if (os.path.isfile(os.path.join(rio_dir, "BUILD.bazel"))
+            or os.path.isfile(os.path.join(rio_dir, "BUILD"))
+            or os.path.isfile(os.path.join(repo_abs, "talOS", "launcher", "BUILD"))
+            or os.path.isfile(os.path.join(repo_abs, "talOS", "launcher", "BUILD.bazel"))):
+        return ""
+    module_file = os.path.join(repo_abs, "MODULE.bazel")
+    if os.path.isfile(module_file):
+        try:
+            with open(module_file, encoding="utf-8") as fh:
+                tree = ast.parse(fh.read(), filename=module_file)
+            for node in ast.walk(tree):
+                if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
+                    continue
+                if node.func.id == "module":
+                    for kw in node.keywords:
+                        if kw.arg == "name" and isinstance(kw.value, ast.Constant) and kw.value.value == "talos":
+                            return ""
+                if node.func.id == "bazel_dep":
+                    dep_name = None
+                    repo_name = None
+                    for kw in node.keywords:
+                        if kw.arg == "name" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                            dep_name = kw.value.value
+                        elif kw.arg == "repo_name" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                            repo_name = kw.value.value
+                    if dep_name == "talos":
+                        return f"@{repo_name or 'talos'}"
+        except (OSError, SyntaxError):
+            pass
+    return "@talos"
+
+
 def _ensure_studio_web_built(repo_abs: str, siblings: List[str], no_studio: bool = False) -> None:
     if no_studio:
         return

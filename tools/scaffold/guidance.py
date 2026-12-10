@@ -68,7 +68,8 @@ def gateway_schedule_args(button):
 def next_steps(robot, name, can_id, kind="velocity", lang="cpp",
                golden_test=False, sim=None, button=TELEOP_BUTTONS[0],
                raw=False, coverage=False, sim_target=None,
-               programs=(), wire_sim=False, has_source_lints=False):
+               programs=(), wire_sim=False, has_source_lints=False,
+               has_requirements=False):
     """What to do after scaffolding `name` into `robot`. `golden_test`: the
     robot has configuration/config_golden_test.cc. `sim`: sim_config's
     (path, exists) for the robot; default, a robot_sim.toml that exists.
@@ -85,9 +86,11 @@ def next_steps(robot, name, can_id, kind="velocity", lang="cpp",
     launcher runs it directly after `programs` (the hardware bridge and
     simulator the config names) are built. `wire_sim`: simulation_block was
     already appended to `sim_path` by `--wire-sim`. `has_source_lints`: the
-    workspace contains `tools/source_lints.sh`."""
+    workspace contains `tools/source_lints.sh`. `has_requirements`: the
+    standalone robot repository contains `docs/REQUIREMENTS.md`."""
     layout = layout_of(robot)
-    package = f"//{layout.package(name)}"
+    package_path = layout.package(name)
+    package = f"//{package_path}"
     configuration = layout.configuration
     subsystem = posixpath.join(configuration, "subsystems", f"{name}.toml")
     sim_path, sim_exists = sim or (
@@ -100,9 +103,17 @@ def next_steps(robot, name, can_id, kind="velocity", lang="cpp",
         build = (f"  bazel build //talOS/launcher //talOS/bridge:hardware_node "
                  f"//{layout.packages}/...")
     launcher = f"{talos}//talOS/launcher"
+    requirements_step = (
+        f"\n  docs/REQUIREMENTS.md:\n"
+        f"    Register `{package_path}` in the Package scope table (unless a "
+        f"parent directory is already listed)\n"
+        f"    so `bazel test //:trace_test` and `tools/source_lints.sh` stay "
+        f"green."
+        if (talos and has_requirements) else ""
+    )
     lint_step = "\n  bash tools/source_lints.sh" if has_source_lints else ""
     commit_step = (
-        f"{lint_step}\n"
+        f"{requirements_step}{lint_step}\n"
         "  Commit (adds robot config entries / CAN ids; REQ-DEV-33):\n"
         '    git commit --trailer "Commissioned-By: <name>"'
     )

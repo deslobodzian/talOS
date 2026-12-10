@@ -857,9 +857,10 @@ class RobotRepositoryTest(unittest.TestCase):
                 ".github/workflows/ci.yaml", ".gitignore",
                 "BUILD.bazel",
                 "MODULE.bazel", "README.md", "bundle_install_test.py",
-                "prepush.sh", "robot.toml", "robot_manifest.bzl",
-                "studio_test.py", "subsystems/telemetry.toml",
-                "subsystems/teleop.toml", "talos_pin_test.py"])
+                "deploy.toml", "prepush.sh", "robot", "robot.toml",
+                "robot_manifest.bzl", "studio_test.py",
+                "subsystems/telemetry.toml", "subsystems/teleop.toml",
+                "talos_pin_test.py"])
             for path, action in new_robot.TEMPLATE.items():
                 if action == new_robot.COPY:
                     with open(os.path.join(fixture, path),
@@ -1090,6 +1091,24 @@ class RobotRepositoryTest(unittest.TestCase):
         self.assertIn(".github/workflows/ci.yaml",
                       new_robot.repository_next_steps("/tmp/my_robot", "/tmp/talos"))
         self.assertIn(".github/workflows/ci.yaml", new_robot.REPOSITORY_README)
+        self.assertIn("./robot", new_robot.repository_next_steps("/tmp/my_robot", "/tmp/talos"))
+        self.assertIn("deploy.toml", new_robot.repository_next_steps("/tmp/my_robot", "/tmp/talos"))
+        self.assertIn("`robot`", new_robot.REPOSITORY_README)
+        self.assertIn("`deploy.toml`", new_robot.REPOSITORY_README)
+
+    # REQ-DEV-23, REQ-OPS-56: standalone robot repositories ship an executable
+    # `./robot` wrapper and `deploy.toml`.
+    def test_write_repository_marks_robot_wrapper_executable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            talos, _ = fake_talos(tmp)
+            target = os.path.join(tmp, "my_robot")
+            writes = new_robot.plan_repository(talos, target, "my_robot")
+            new_robot.write_repository(target, writes)
+            robot_script = os.path.join(target, "robot")
+            deploy_toml = os.path.join(target, "deploy.toml")
+            self.assertTrue(os.path.isfile(robot_script))
+            self.assertTrue(os.access(robot_script, os.X_OK), "robot wrapper must be executable")
+            self.assertTrue(os.path.isfile(deploy_toml))
 
 
 def rel_path(base, path):

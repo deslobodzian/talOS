@@ -8,6 +8,7 @@ select. install refuses, with the launcher's reason, a bundle whose
 manifest the bundle's launcher refuses, and its warm-up runs no member of it.
 """
 
+import json
 import os
 import shlex
 import shutil
@@ -557,6 +558,130 @@ exit 1
         with open(sudo_log, encoding="utf-8") as f:
             logged = f.read()
         self.assertIn("python3 -I -c", logged)
+
+    def _make_session(self, prefix, sid, start_ns, nodes=None, logs=None):
+        sdir = os.path.join(prefix, "logs", sid)
+        put(
+            os.path.join(sdir, "manifest.json"),
+            json.dumps({
+                "session_id": sid,
+                "start_wall_ns": start_ns,
+                "config_path": "robot.toml",
+                "config_sha256": "a" * 64,
+                "nodes": nodes or [],
+            }),
+        )
+        for fname, content in (logs or {}).items():
+            put(os.path.join(sdir, fname), content)
+        return sdir
+
+    # REQ-OPS-56: deploy.sh logs supports --node, --tail, and --session while
+    # preserving no-flag summary behavior and failing closed on traversal/symlinks.
+    def test_logs_node_tail_and_session_flags(self):
+        prefix = os.path.join(self.tmp, "logs_prefix")
+        sec = 1_000_000_000
+        old_lines = "".join(f"old line {i}\n" for i in range(1, 6))
+        new_lines = "".join(f"new line {i}\n" for i in range(1, 105))
+        # Names sort opposite to start_wall_ns to verify chronological selection.
+        self._make_session(
+            prefix, "z_older", 1_700_000_100 * sec,
+            nodes=[{"name": "intake", "exit_code": 0, "restart_count": 0, "runs": [{"reason": "stop"}]}],
+            logs={"intake.log": old_lines},
+        )
+        newest_dir = self._make_session(
+            prefix, "a_newer", 1_700_000_200 * sec,
+            nodes=[{"name": "intake", "exit_code": 1, "restart_count": 1, "runs": [{"reason": "crash"}]}],
+            logs={"intake.log": new_lines, "talos.log": "launcher started\n"},
+        )
+
+        # --node defaults to 80 lines from newest session.
+        p_def = self.run_deploy("logs", "--prefix", prefix, "--node", "intake")
+        self.assertEqual(p_def.returncode, 0, p_def.stdout + p_def.stderr)
+        self.assertIn("last 80 of 104 lines", p_def.stdout)
+        self.assertNotIn("new line 24\n", p_def.stdout)
+        self.assertIn("new line 25\n", p_def.stdout)
+        self.assertIn("new line 104\n", p_def.stdout)
+
+        # --node + --tail N bounds output to N lines.
+        p_tail = self.run_deploy("logs", "--prefix", prefix, "--node", "intake", "--tail", "3")
+        self.assertEqual(p_tail.returncode, 0, p_tail.stdout + p_tail.stderr)
+        self.assertIn("last 3 of 104 lines", p_tail.stdout)
+        self.assertNotIn("new line 101\n", p_tail.stdout)
+        self.assertIn("new line 102\n", p_tail.stdout)
+        self.assertIn("new line 104\n", p_tail.stdout)
+
+        # --session selects an older session (both with and without --node).
+        p_sess = self.run_deploy("logs", "--prefix", prefix, "--session", "z_older", "--node", "intake")
+        self.assertEqual(p_sess.returncode, 0, p_sess.stdout + p_sess.stderr)
+        self.assertIn("old line 1\n", p_sess.stdout)
+        self.assertIn("old line 5\n", p_sess.stdout)
+
+        p_sum = self.run_deploy("logs", "--prefix", prefix, "--session", "z_older")
+        self.assertEqual(p_sum.returncode, 0, p_sum.stdout + p_sum.stderr)
+        self.assertIn("session z_older", p_sum.stdout)
+        self.assertNotIn("session a_newer", p_sum.stdout)
+
+        # Missing node lists available logs; traversal and symlinked logs fail closed.
+        p_miss = self.run_deploy("logs", "--prefix", prefix, "--node", "nonexistent")
+        self.assertNotEqual(p_miss.returncode, 0)
+        self.assertIn("available: intake, talos", p_miss.stderr)
+
+        for bad_node in ("../etc", "a/b", "-bad"):
+            p_bad = self.run_deploy("logs", "--prefix", prefix, "--node", bad_node)
+            self.assertNotEqual(p_bad.returncode, 0, bad_node)
+
+        secret = os.path.join(self.tmp, "secret.txt")
+        put(secret, "top secret\n")
+        os.symlink(secret, os.path.join(newest_dir, "evil.log"))
+        p_sym = self.run_deploy("logs", "--prefix", prefix, "--node", "evil")
+        self.assertNotEqual(p_sym.returncode, 0)
+        self.assertIn("refusing symlink", p_sym.stderr)
+
+    # REQ-OPS-56: deploy.sh fetch supports --latest, --last N, and --incremental
+    # while keeping bare fetch collision refusal intact.
+    def test_fetch_latest_last_and_incremental(self):
+        prefix = os.path.join(self.tmp, "fetch_prefix")
+        sec = 1_000_000_000
+        self._make_session(prefix, "s_old", 1_700_000_100 * sec, logs={"a.log": "v1\n"})
+        self._make_session(prefix, "s_mid", 1_700_000_200 * sec, logs={"a.log": "v2\n"})
+        newest_dir = self._make_session(prefix, "a_newest", 1_700_000_300 * sec, logs={"a.log": "v3\n"})
+
+        # --latest fetches only the newest session by start_wall_ns even when
+        # dest already contains an older session.
+        dest_latest = os.path.join(self.tmp, "dest_latest")
+        put(os.path.join(dest_latest, "s_old", "manifest.json"), "{}\n")
+        p_lat = self.run_deploy("fetch", "--prefix", prefix, "--latest", dest_latest)
+        self.assertEqual(p_lat.returncode, 0, p_lat.stdout + p_lat.stderr)
+        self.assertEqual(sorted(os.listdir(dest_latest)), ["a_newest", "s_old"])
+
+        # --last 2 fetches only the newest 2 sessions.
+        dest_last2 = os.path.join(self.tmp, "dest_last2")
+        p_l2 = self.run_deploy("fetch", "--prefix", prefix, "--last", "2", dest_last2)
+        self.assertEqual(p_l2.returncode, 0, p_l2.stdout + p_l2.stderr)
+        self.assertEqual(sorted(os.listdir(dest_last2)), ["a_newest", "s_mid"])
+
+        # Bare fetch still refuses collisions.
+        p_col = self.run_deploy("fetch", "--prefix", prefix, dest_last2)
+        self.assertNotEqual(p_col.returncode, 0)
+        self.assertIn("already exists", p_col.stderr)
+
+        # --incremental skips unchanged sessions, copies missing ones, and updates grown files.
+        p_inc1 = self.run_deploy("fetch", "--prefix", prefix, "--incremental", dest_last2)
+        self.assertEqual(p_inc1.returncode, 0, p_inc1.stdout + p_inc1.stderr)
+        self.assertEqual(sorted(os.listdir(dest_last2)), ["a_newest", "s_mid", "s_old"])
+        self.assertIn("skipped existing", p_inc1.stdout)
+        self.assertIn(f"fetched {os.path.join(dest_last2, 's_old')}", p_inc1.stdout)
+
+        put(os.path.join(newest_dir, "a.log"), "v3\nmore output\n")
+        p_inc2 = self.run_deploy("fetch", "--prefix", prefix, "--latest", "--incremental", dest_last2)
+        self.assertEqual(p_inc2.returncode, 0, p_inc2.stdout + p_inc2.stderr)
+        self.assertIn("updated", p_inc2.stdout)
+        with open(os.path.join(dest_last2, "a_newest", "a.log"), encoding="utf-8") as fh:
+            self.assertIn("more output", fh.read())
+
+        # --latest and --last cannot be combined.
+        p_both = self.run_deploy("fetch", "--prefix", prefix, "--latest", "--last", "2", dest_last2)
+        self.assertNotEqual(p_both.returncode, 0)
 
 
 if __name__ == "__main__":

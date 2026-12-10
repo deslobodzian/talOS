@@ -43,15 +43,54 @@ def _cmd_deploy_rio(args: argparse.Namespace, repo_dir: str, cfg: Dict[str, Any]
             "deploy.toml [main_processor].address", config.validate_ipv4_host,
         )
     config.validate_ipv4_host(companion, "companion")
+    if not cfg["address"]:
+        cfg["address"] = companion
+    target = config._ssh_target(cfg)
+    repo_abs = os.path.realpath(repo_dir)
+    gradlew_target = f"{workspace.talos_bazel_prefix(repo_abs)}//controller_processor/rio:gradlew"
     cmd = [
-        "bazel", "run", "@talos//controller_processor/rio:gradlew", "--",
+        "bazel", "run", gradlew_target, "--",
         "deploy", f"-Pcompanion={companion}", f"-PteamNumber={team}",
     ]
     config.say(config._bold("Plan (RoboRIO):"))
+    config.say(f"  - Pre-flight enabled-robot safety gate on {target} (prefix {cfg['prefix']})")
     config.say(f"  - {' '.join(cmd)}")
     if args.dry_run:
         config.say("dry-run complete: RoboRIO untouched")
         return 0
+    try:
+        with transport.SshSession(target) as ssh:
+            s0 = ssh.stage0_probe()
+            if s0["os"] == "Darwin" and not s0["clt_ok"]:
+                gate: Dict[str, Any] = {
+                    "classification": "UNKNOWN_ENABLED",
+                    "code": "NO_CLT",
+                    "detail": "Xcode Command Line Tools missing on main processor",
+                }
+            else:
+                pre_res = ssh.call_agent("gate-and-restart", {
+                    "prefix": cfg["prefix"],
+                    "studio_port": cfg["studio_port"],
+                    "action": "none",
+                    "force": True,
+                    "allow_unknown_enabled": True,
+                }, use_sudo=False)
+                if not pre_res.get("ok") or not isinstance(pre_res.get("gate"), dict):
+                    gate = {
+                        "classification": "REFUSED",
+                        "code": "GATE_ERROR",
+                        "detail": str(pre_res.get("error") or "safety gate probe failed"),
+                    }
+                else:
+                    gate = pre_res["gate"]
+    except (RuntimeError, subprocess.TimeoutExpired) as exc:
+        gate = {
+            "classification": "UNKNOWN_ENABLED",
+            "code": "HOST_UNREACHABLE",
+            "detail": str(exc),
+        }
+    if not config._handle_gate_verdict(gate, args.force, args.allow_unknown_enabled, "RoboRIO deploy"):
+        return 1
     p = subprocess.run(cmd, cwd=repo_dir)
     if p.returncode != 0:
         config.fail(f"RoboRIO deploy failed (exit {p.returncode})")

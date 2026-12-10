@@ -54,6 +54,7 @@ def fail(msg: str) -> None:
 # --- Strict validation (authoritative Python 3.9 definitions in remote_agent_lib)
 
 SAFE_PATH_RE = _agent_common.SAFE_PATH_RE
+SAFE_ID_RE = _agent_common.SAFE_ID_RE
 USER_RE = _agent_common.USER_RE
 HOST_RE = re.compile(r"^[A-Za-z0-9._:\[\]-]+$")
 HOSTNAME_RE = _agent_common.HOSTNAME_RE
@@ -80,12 +81,17 @@ DEFAULT_STUDIO_PORT = 5800
 MAX_TCP_PORT = 65535
 DEFAULT_DISK_CACHE_MAX_GB = 20
 LOCAL_IP_PROBE_TIMEOUT_S = 5
+DEFAULT_LOG_TAIL_LINES = 80
+DEFAULT_DIAGNOSE_TAIL_LINES = 40
+MAX_LOG_TAIL_LINES = _agent_common.MAX_LOG_TAIL_LINES
 
 validate_prefix = _agent_common.validate_prefix
 validate_user = _agent_common.validate_user
 validate_ipv4_host = _agent_common.validate_ipv4_host
 validate_target = _agent_common.validate_target
 validate_hostname = _agent_common.validate_hostname
+validate_node_name = _agent_common.validate_node_name
+validate_session_id = _agent_common.validate_session_id
 
 
 def validate_host(raw: str) -> str:

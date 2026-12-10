@@ -25,6 +25,7 @@ VERBS = {
     "remote-build": lifecycle.verb_remote_build,
     "rollback": lifecycle.verb_rollback,
     "logs": lifecycle.verb_logs,
+    "list-sessions": lifecycle.verb_list_sessions,
     "qualify": lifecycle.verb_qualify,
 }
 

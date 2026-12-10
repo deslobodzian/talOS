@@ -4,6 +4,7 @@ Strictly Python 3.9 stdlib syntax.
 """
 
 import collections
+import json
 import math
 import os
 import shutil
@@ -463,13 +464,65 @@ def verb_logs(req: Dict[str, Any]) -> Dict[str, Any]:
     deploy_sh = str(req.get("deploy_sh") or "")
     if not deploy_sh or not os.path.isfile(deploy_sh):
         return {"ok": False, "error": f"deploy.sh not found at {deploy_sh!r}"}
-    p = common.run_cmd(["bash", deploy_sh, "logs", "--prefix", prefix],
-                       timeout=LOGS_TIMEOUT_S, env=common._with_brew_path())
+    argv = ["bash", deploy_sh, "logs", "--prefix", prefix]
+    session = req.get("session")
+    if session is not None and session != "":
+        argv.extend(["--session", common.validate_session_id(str(session))])
+    node = req.get("node")
+    if node is not None and node != "":
+        argv.extend(["--node", common.validate_node_name(str(node))])
+    tail = req.get("tail")
+    if tail is not None:
+        if isinstance(tail, bool) or not isinstance(tail, int) or not (1 <= tail <= common.MAX_LOG_TAIL_LINES):
+            raise ValueError(f"invalid tail count {tail!r}")
+        argv.extend(["--tail", str(tail)])
+    p = common.run_cmd(argv, timeout=LOGS_TIMEOUT_S, env=common._with_brew_path())
     return {
         "ok": p.returncode == 0,
         "returncode": p.returncode,
         "output": p.stdout,
         "error": "" if p.returncode == 0 else ((p.stderr or p.stdout).strip() or f"deploy.sh logs failed (exit {p.returncode})"),
+    }
+
+
+def verb_list_sessions(req: Dict[str, Any]) -> Dict[str, Any]:
+    """List session directories under `<prefix>/logs` oldest-first by recorded start time."""
+    prefix = common.validate_prefix(req.get("prefix") or "/opt/talos")
+    logs_dir = os.path.join(prefix, "logs")
+    if os.path.islink(logs_dir):
+        return {"ok": False, "error": f"refusing symlinked logs directory {logs_dir}"}
+    if not os.path.isdir(logs_dir):
+        return {"ok": True, "logs_dir": logs_dir, "sessions": []}
+    rows: List[Tuple[int, str, bool]] = []
+    for entry in os.scandir(logs_dir):
+        if not entry.is_dir(follow_symlinks=False):
+            continue
+        if not common.SAFE_ID_RE.match(entry.name) or ".." in entry.name:
+            continue
+        manifest = None
+        mpath = os.path.join(entry.path, "manifest.json")
+        if os.path.isfile(mpath) and not os.path.islink(mpath):
+            try:
+                with open(mpath, encoding="utf-8") as fh:
+                    parsed = json.load(fh)
+                if isinstance(parsed, dict):
+                    manifest = parsed
+            except (OSError, ValueError):
+                manifest = None
+        start = manifest.get("start_wall_ns") if manifest else None
+        if isinstance(start, int) and not isinstance(start, bool) and start > 0:
+            start_ns = start
+        else:
+            start_ns = entry.stat(follow_symlinks=False).st_mtime_ns
+        rows.append((start_ns, entry.name, manifest is not None))
+    rows.sort(key=lambda r: (r[0], r[1]))
+    return {
+        "ok": True,
+        "logs_dir": logs_dir,
+        "sessions": [
+            {"id": name, "start_wall_ns": start_ns, "has_manifest": has_m}
+            for start_ns, name, has_m in rows
+        ],
     }
 
 

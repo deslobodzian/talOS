@@ -1,0 +1,30 @@
+# Static deployment facts for `./robot` (outside `robot.toml` so `config_sha256`
+# never changes when host or team settings are edited).
+#
+# Uncomment and fill in your team's host, user, and RoboRIO team number.
+# The robot's runtime config stays in `robot.toml` (compiled into `[bundles].default`).
+
+[robot]
+# FRC team number (1..25599), passed as -PteamNumber by `./robot deploy --rio`.
+# team = 1234
+
+[main_processor]
+# Main processor IPv4 address or SSH host (`./robot <verb> <host>` overrides this).
+# Set an explicit IPv4 (for example "10.TE.AM.11") before `./robot deploy --rio`
+# or `./robot provision --network`.
+# address = "10.TE.AM.11"
+# SSH user account on the main processor (also used by `deploy.sh enable-boot`).
+# ssh_user = "robot"
+# Optional static hostname and gateway IPv4 for `./robot provision --network`.
+# hostname = "robot-mini"
+# router = "10.TE.AM.1"
+# Install prefix on the main processor (default: "/opt/talos").
+# prefix = "/opt/talos"
+# Studio bridge HTTP port on the main processor (matches robot.toml [studio].http_port).
+# studio_port = 5800
+
+[bundles]
+# Default Bazel bundle target built from `robot.toml` by `./robot deploy`.
+default = "//:robot_bundle"
+# Optional headless bundle target selected by `./robot deploy --no-studio`.
+# no_studio = "//:robot_bundle"

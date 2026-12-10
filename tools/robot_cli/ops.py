@@ -6,6 +6,7 @@ Strictly Python 3.9+ stdlib syntax.
 import argparse
 import os
 import sys
+from typing import Any, Dict, List
 
 from . import config, transport, workspace
 
@@ -224,6 +225,19 @@ def cmd_rollback(args: argparse.Namespace, repo_dir: str) -> int:
 
 
 def cmd_logs(args: argparse.Namespace, repo_dir: str) -> int:
+    node = getattr(args, "node", None)
+    session = getattr(args, "session", None)
+    tail = getattr(args, "tail", None)
+    if node is not None:
+        node = config.validate_node_name(node)
+    if session is not None:
+        session = config.validate_session_id(session)
+    if tail is not None:
+        if isinstance(tail, bool) or not isinstance(tail, int) or not (1 <= tail <= config.MAX_LOG_TAIL_LINES):
+            raise ValueError(f"invalid --tail count {tail!r}: must be between 1 and {config.MAX_LOG_TAIL_LINES}")
+    elif node is not None:
+        tail = config.DEFAULT_LOG_TAIL_LINES
+
     cfg = config.resolve_config(repo_dir, host_override=args.host)
     if not cfg["address"]:
         cfg["address"] = config.require_fact(
@@ -232,14 +246,29 @@ def cmd_logs(args: argparse.Namespace, repo_dir: str) -> int:
         )
     target = config._ssh_target(cfg)
     if args.dry_run:
-        config.say(f"[dry-run] would read session logs under {target}:{cfg['prefix']}/logs via deploy.sh logs")
+        parts: List[str] = []
+        if session is not None:
+            parts.append(f"--session {session}")
+        if node is not None:
+            parts.append(f"--node {node}")
+        if tail is not None:
+            parts.append(f"--tail {tail}")
+        extra = f" ({' '.join(parts)})" if parts else ""
+        config.say(f"[dry-run] would read session logs under {target}:{cfg['prefix']}/logs via deploy.sh logs{extra}")
         return 0
+    req: Dict[str, Any] = {"prefix": cfg["prefix"]}
+    if session is not None:
+        req["session"] = session
+    if node is not None:
+        req["node"] = node
+    if tail is not None:
+        req["tail"] = tail
     with transport.SshSession(target) as ssh:
         s0 = ssh.stage0_probe()
         if s0["os"] == "Darwin" and not s0["clt_ok"]:
             config.fail("Command Line Tools missing on target; run `./robot provision` first")
             return 1
-        lres = ssh.call_agent("logs", {"prefix": cfg["prefix"]}, use_sudo=False, timeout=LOGS_TIMEOUT_S)
+        lres = ssh.call_agent("logs", req, use_sudo=False, timeout=LOGS_TIMEOUT_S)
         if lres.get("output"):
             sys.stdout.write(str(lres["output"]))
             sys.stdout.flush()
@@ -250,6 +279,14 @@ def cmd_logs(args: argparse.Namespace, repo_dir: str) -> int:
 
 
 def cmd_fetch(args: argparse.Namespace, repo_dir: str) -> int:
+    latest = bool(getattr(args, "latest", False))
+    last_n = getattr(args, "last", None)
+    if latest and last_n is not None:
+        raise ValueError("--latest and --last cannot be combined")
+    if last_n is not None and (isinstance(last_n, bool) or last_n < 1):
+        raise ValueError(f"invalid --last count {last_n!r}: must be >= 1")
+    count = 1 if latest else last_n
+
     cfg = config.resolve_config(repo_dir, host_override=args.host)
     if not cfg["address"]:
         cfg["address"] = config.require_fact(
@@ -260,11 +297,40 @@ def cmd_fetch(args: argparse.Namespace, repo_dir: str) -> int:
     # Resolve relative paths against BUILD_WORKING_DIRECTORY under `bazel run`.
     base_cwd = os.environ.get("BUILD_WORKING_DIRECTORY") or os.getcwd()
     dest = args.dest if os.path.isabs(args.dest) else os.path.normpath(os.path.join(base_cwd, args.dest))
-    if not args.dry_run:
-        os.makedirs(dest, exist_ok=True)
-    with transport.SshSession(target, dry_run=args.dry_run) as ssh:
-        config.say(f"fetching sessions from {target}:{cfg['prefix']}/logs/ -> {dest}")
-        ssh.rsync_cmd(["-a", "--", f"{target}:{cfg['prefix']}/logs/", dest + "/"])
+    if count is None:
+        if not args.dry_run:
+            os.makedirs(dest, exist_ok=True)
+        with transport.SshSession(target, dry_run=args.dry_run) as ssh:
+            config.say(f"fetching sessions from {target}:{cfg['prefix']}/logs/ -> {dest}")
+            ssh.rsync_cmd(["-a", "--", f"{target}:{cfg['prefix']}/logs/", dest + "/"])
+        return 0
+
+    if args.dry_run:
+        scope = "latest session" if count == 1 else f"newest {count} session(s)"
+        config.say(f"[dry-run] would fetch {scope} from {target}:{cfg['prefix']}/logs/ -> {dest}")
+        return 0
+
+    os.makedirs(dest, exist_ok=True)
+    with transport.SshSession(target, dry_run=False) as ssh:
+        s0 = ssh.stage0_probe()
+        if s0["os"] == "Darwin" and not s0["clt_ok"]:
+            config.fail("Command Line Tools missing on target; run `./robot provision` first")
+            return 1
+        sres = ssh.call_agent("list-sessions", {"prefix": cfg["prefix"]}, use_sudo=False, timeout=LOGS_TIMEOUT_S)
+        if not sres.get("ok"):
+            config.fail(str(sres.get("error") or "failed to list remote sessions"))
+            return 1
+        sessions = sres.get("sessions") or []
+        if not sessions:
+            config.fail(f"no session directories at {target}:{cfg['prefix']}/logs")
+            return 1
+        chosen = sessions[-count:]
+        for item in chosen:
+            sid = config.validate_session_id(str(item.get("id") or ""))
+            sub_dest = os.path.join(dest, sid)
+            os.makedirs(sub_dest, exist_ok=True)
+            config.say(f"fetching session {sid} from {target}:{cfg['prefix']}/logs/{sid}/ -> {sub_dest}")
+            ssh.rsync_cmd(["-a", "--", f"{target}:{cfg['prefix']}/logs/{sid}/", sub_dest + "/"])
     return 0
 
 

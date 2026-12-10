@@ -12,8 +12,9 @@ Verbs:
   status [host]      Read-only main processor, live session & protocol status
   check [host]       Read-only audit with exact fix commands (--qualify runs mac_qualify)
   rollback [host]    Safe pre-gated rollback to previous bundle + live verify
-  logs [host]        Inspect remote session logs (read-only)
-  fetch <dest> [h]   Fetch remote session directories to local machine
+  logs [host]        Inspect remote session logs (--node, --tail, --session)
+  fetch <dest> [h]   Fetch remote session directories (--latest, --last N)
+  diagnose [dir]     One-command pit triage (nodes, alerts, gaps, crash logs)
   clean [host]       Show sizes and prune old bundles (via deploy.sh) & build caches
 
 Implementation is organized into cohesive, acyclic modules under
@@ -24,6 +25,7 @@ Implementation is organized into cohesive, acyclic modules under
 - `provision.py`: `provision` verb.
 - `deploy.py`: `deploy` verb (`--rio` and main-processor push/remote-build).
 - `ops.py`: `status`, `check`, `rollback`, `logs`, `fetch`, and `clean` verbs.
+- `diagnose.py`: `diagnose` verb.
 
 Zero third-party dependencies (stdlib only; hermetic Python 3.11 under Bazel,
 compatible with Python 3.9+ when invoked directly).
@@ -41,6 +43,7 @@ if __package__:
     from .robot_cli import (
         config as _config,
         deploy as _deploy,
+        diagnose as _diagnose,
         ops as _ops,
         provision as _provision,
         transport as _transport,
@@ -51,6 +54,7 @@ else:
         from tools.robot_cli import (
             config as _config,
             deploy as _deploy,
+            diagnose as _diagnose,
             ops as _ops,
             provision as _provision,
             transport as _transport,
@@ -70,6 +74,7 @@ else:
         from robot_cli import (
             config as _config,
             deploy as _deploy,
+            diagnose as _diagnose,
             ops as _ops,
             provision as _provision,
             transport as _transport,
@@ -85,6 +90,7 @@ _MODULE_EXPORTS: Tuple[Tuple[types.ModuleType, Tuple[str, ...]], ...] = (
         "HOSTNAME_RE",
         "HOST_RE",
         "IFACE_RE",
+        "SAFE_ID_RE",
         "SAFE_PATH_RE",
         "TARGET_RE",
         "USER_RE",
@@ -113,7 +119,9 @@ _MODULE_EXPORTS: Tuple[Tuple[types.ModuleType, Tuple[str, ...]], ...] = (
         "validate_host",
         "validate_hostname",
         "validate_ipv4_host",
+        "validate_node_name",
         "validate_prefix",
+        "validate_session_id",
         "validate_target",
         "validate_team",
         "validate_user",
@@ -137,6 +145,7 @@ _MODULE_EXPORTS: Tuple[Tuple[types.ModuleType, Tuple[str, ...]], ...] = (
         "check_git_clean",
         "discover_sibling_deps",
         "discover_studio_web_dir",
+        "talos_bazel_prefix",
         "verify_launcher_binary",
     )),
     (_provision, (
@@ -153,6 +162,10 @@ _MODULE_EXPORTS: Tuple[Tuple[types.ModuleType, Tuple[str, ...]], ...] = (
         "cmd_logs",
         "cmd_rollback",
         "cmd_status",
+    )),
+    (_diagnose, (
+        "cmd_diagnose",
+        "resolve_launcher_tool",
     )),
 )
 
@@ -227,14 +240,48 @@ def build_parser() -> argparse.ArgumentParser:
     p_rb.add_argument("--force", action="store_true")
     p_rb.add_argument("--dry-run", action="store_true")
 
-    p_logs = sub.add_parser("logs", help="List and summarize remote session logs (read-only)")
+    p_logs = sub.add_parser("logs", help="List and summarize remote session logs, or inspect one node's .log")
     p_logs.add_argument("host", nargs="?", default=None)
+    p_logs.add_argument("--node", default=None, help="Print <node>.log from the latest or --session session")
+    p_logs.add_argument(
+        "--tail",
+        nargs="?",
+        const=_config.DEFAULT_LOG_TAIL_LINES,
+        default=None,
+        type=int,
+        help=f"Limit output to the last N lines (default: {_config.DEFAULT_LOG_TAIL_LINES} with --node)",
+    )
+    p_logs.add_argument("--session", default=None, help="Session ID to inspect (defaults to latest session)")
     p_logs.add_argument("--dry-run", action="store_true")
 
     p_fetch = sub.add_parser("fetch", help="Fetch remote session directories to local destination")
     p_fetch.add_argument("dest", help="Local destination directory")
     p_fetch.add_argument("host", nargs="?", default=None)
+    p_fetch_sel = p_fetch.add_mutually_exclusive_group()
+    p_fetch_sel.add_argument("--latest", action="store_true", help="Fetch only the newest session directory")
+    p_fetch_sel.add_argument("--last", type=int, default=None, metavar="N", help="Fetch only the newest N sessions")
     p_fetch.add_argument("--dry-run", action="store_true")
+
+    p_diag = sub.add_parser(
+        "diagnose",
+        help="One-command pit triage: node exit statuses, alerts, hardware gaps, and crashed node logs",
+    )
+    p_diag.add_argument(
+        "session",
+        nargs="?",
+        default=None,
+        help="Local session directory (or 'latest' / omit to fetch latest remote session)",
+    )
+    p_diag.add_argument("--remote", action="store_true", help="Fetch the latest session from the remote main processor")
+    p_diag.add_argument("--host", default=None, help="Override main_processor.address when fetching remotely")
+    p_diag.add_argument("--dest", default=None, help="Keep fetched remote session in this directory")
+    p_diag.add_argument(
+        "--tail",
+        type=int,
+        default=_config.DEFAULT_DIAGNOSE_TAIL_LINES,
+        help=f"Lines of each crashed node's .log to print (default: {_config.DEFAULT_DIAGNOSE_TAIL_LINES})",
+    )
+    p_diag.add_argument("--dry-run", action="store_true")
 
     p_clean = sub.add_parser("clean", help="Preview sizes and prune old bundles & build caches (never logs)")
     p_clean.add_argument("host", nargs="?", default=None)
@@ -257,6 +304,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "rollback": _ops.cmd_rollback,
         "logs": _ops.cmd_logs,
         "fetch": _ops.cmd_fetch,
+        "diagnose": _diagnose.cmd_diagnose,
         "clean": _ops.cmd_clean,
     }
     try:

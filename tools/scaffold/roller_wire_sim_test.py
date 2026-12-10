@@ -440,3 +440,58 @@ class RollerAndWireSimTest(unittest.TestCase):
             self.assertIn(expected, hdr)
             if talos:
                 self.assertNotIn("by //tools:new_subsystem", hdr)
+
+    # REQ-DEV-01, REQ-DEV-02: scaffolding into a standalone robot repository
+    # that has docs/REQUIREMENTS.md reminds the author to register the new
+    # package path in docs/REQUIREMENTS.md so //:trace_test and
+    # tools/source_lints.sh stay green.
+    def test_guidance_warns_about_docs_requirements_in_standalone_robot_repo(self):
+        standalone = new_subsystem.Layout(
+            config="robot.toml",
+            packages="main_processor",
+            talos="@talos",
+            configs_root="",
+        )
+        for kind, can_id in (("velocity", 1), ("estimator", None)):
+            with_req = new_subsystem.next_steps(
+                standalone, "arm", can_id, kind=kind, has_requirements=True)
+            self.assertIn("docs/REQUIREMENTS.md", with_req)
+            self.assertIn("main_processor/arm", with_req)
+            self.assertIn("//:trace_test", with_req)
+            self.assertIn("tools/source_lints.sh", with_req)
+
+            without_req = new_subsystem.next_steps(
+                standalone, "arm", can_id, kind=kind, has_requirements=False)
+            self.assertNotIn("docs/REQUIREMENTS.md", without_req)
+
+            # In-tree talOS robots already have their root in docs/REQUIREMENTS.md.
+            in_tree = new_subsystem.next_steps(
+                "bot", "arm", can_id, kind=kind, has_requirements=True)
+            self.assertNotIn("docs/REQUIREMENTS.md", in_tree)
+
+        # End-to-end check through new_subsystem.main in a standalone robot repo.
+        with tempfile.TemporaryDirectory() as root:
+            _write_tree(root, {
+                "MODULE.bazel": 'module(name = "team_bot")\nbazel_dep(name = "talos", version = "0.1.0")\n',
+                "BUILD.bazel": "",
+                "robot.toml": (
+                    '[robot]\nname = "team_bot"\n'
+                    'hardware_node = "@talos//talOS/bridge:hardware_node"\n\n'
+                    '[[subsystems]]\nname = "teleop"\npath = "subsystems/teleop.toml"\n'
+                ),
+                "subsystems/teleop.toml": (
+                    '[subsystem]\nname = "teleop"\n'
+                    'node = "@talos//talOS/teleop:node"\nperiod_us = 20000\n'
+                ),
+                "docs/REQUIREMENTS.md": "# Requirements\n\n## Package scope\n",
+            })
+            out = io.StringIO()
+            with mock.patch.object(new_subsystem, "talos_module", return_value="@talos"), \
+                 mock.patch.dict(os.environ, BUILD_WORKSPACE_DIRECTORY=root), \
+                 contextlib.redirect_stdout(out), \
+                 contextlib.redirect_stderr(out):
+                code = new_subsystem.main(["intake", "--lang", "cpp", "--dry-run"])
+            self.assertEqual(code, 0, out.getvalue())
+            self.assertIn("docs/REQUIREMENTS.md", out.getvalue())
+            self.assertIn("Register `intake`", out.getvalue())
+            self.assertIn("//:trace_test", out.getvalue())

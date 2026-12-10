@@ -1174,6 +1174,60 @@ class RemoteAgentTest(unittest.TestCase):
         self.assertEqual(rb_proc.returncode, 0, rb_proc.stderr.decode("utf-8", "replace"))
         self.assertFalse(os.path.exists(marker))
 
+    # REQ-OPS-56: verb_logs forwards validated --session/--node/--tail flags and
+    # verb_list_sessions orders sessions chronologically by start_wall_ns while
+    # refusing symlinked log roots.
+    def test_verb_logs_flags_and_list_sessions_ordering(self):
+        prefix = os.path.join(self.tmp, "pit_prefix")
+        sec = 1_000_000_000
+        put(
+            os.path.join(prefix, "logs", "z_old", "manifest.json"),
+            json.dumps({"session_id": "z_old", "start_wall_ns": 1_700_000_100 * sec, "nodes": []}),
+        )
+        put(
+            os.path.join(prefix, "logs", "a_new", "manifest.json"),
+            json.dumps({"session_id": "a_new", "start_wall_ns": 1_700_000_200 * sec, "nodes": []}),
+        )
+        put(os.path.join(prefix, "logs", "a_new", "intake.log"), "line1\nline2\nline3\n")
+        decoy_dir = os.path.join(self.tmp, "decoy_sess")
+        os.makedirs(decoy_dir)
+        os.symlink(decoy_dir, os.path.join(prefix, "logs", "symlink_sess"))
+
+        listed = remote_agent.verb_list_sessions({"prefix": prefix})
+        self.assertTrue(listed["ok"], listed)
+        self.assertEqual([s["id"] for s in listed["sessions"]], ["z_old", "a_new"])
+
+        # Symlinked logs root fails closed.
+        sym_prefix = os.path.join(self.tmp, "sym_list_prefix")
+        os.makedirs(sym_prefix)
+        os.symlink(decoy_dir, os.path.join(sym_prefix, "logs"))
+        bad_list = remote_agent.verb_list_sessions({"prefix": sym_prefix})
+        self.assertFalse(bad_list["ok"])
+        self.assertIn("refusing symlink", bad_list["error"])
+
+        # verb_logs forwards --session, --node, and --tail to real deploy.sh.
+        res = remote_agent.verb_logs({
+            "prefix": prefix,
+            "deploy_sh": self.deploy_sh,
+            "session": "a_new",
+            "node": "intake",
+            "tail": 2,
+        })
+        self.assertTrue(res["ok"], res)
+        self.assertIn("last 2 of 3 lines", res["output"])
+        self.assertIn("line2\nline3\n", res["output"])
+        self.assertNotIn("line1\n", res["output"])
+
+        # Invalid node/session/tail fail closed with ValueError.
+        for bad_req in (
+            {"prefix": prefix, "deploy_sh": self.deploy_sh, "node": "../evil"},
+            {"prefix": prefix, "deploy_sh": self.deploy_sh, "session": "a/b"},
+            {"prefix": prefix, "deploy_sh": self.deploy_sh, "tail": 0},
+            {"prefix": prefix, "deploy_sh": self.deploy_sh, "tail": True},
+        ):
+            with self.assertRaises(ValueError, msg=repr(bad_req)):
+                remote_agent.verb_logs(bad_req)
+
 
 if __name__ == "__main__":
     unittest.main(testLoader=bazel_test_loader())

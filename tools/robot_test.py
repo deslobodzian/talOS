@@ -199,7 +199,7 @@ with open({bazel_log!r}, "a", encoding="utf-8") as f:
 if "cquery" in sys.argv:
     print("bazel-bin/main_processor/robot_bundle")
     sys.exit(0)
-if "run" in sys.argv and "@talos//controller_processor/rio:gradlew" in sys.argv:
+if "run" in sys.argv and any(a.endswith("//controller_processor/rio:gradlew") for a in sys.argv):
     print("stub gradlew deploy ok:", " ".join(sys.argv[1:]))
     sys.exit(0)
 if "build" in sys.argv:
@@ -612,9 +612,18 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
         self.assertNotEqual(ref.returncode, 0, ref.stdout + ref.stderr)
         self.assertIn("explicit IPv4", ref.stderr)
 
-        # Explicit IPv4 in deploy.toml passes -Pcompanion and -PteamNumber cleanly.
+        # Explicit IPv4 in deploy.toml passes -Pcompanion and -PteamNumber cleanly
+        # once the pre-flight safety gate confirms the robot is disabled.
+        srv_dis = LoopbackStudio({
+            "/telemetry.json": (200, {"age_ms": 10, "channels": {"hw/state/driver_station/enabled": {"value": 0}}}),
+        })
+        self.addCleanup(srv_dis.close)
         repo, _ = self._make_repo(
-            deploy_toml='[robot]\nteam = 1234\n[main_processor]\naddress = "10.12.34.15"\nssh_user = "robot"\n',
+            deploy_toml=(
+                f'[robot]\nteam = 1234\n[main_processor]\naddress = "10.12.34.15"\n'
+                f'ssh_user = "robot"\nprefix = {json.dumps(h["remote_prefix"])}\n'
+                f'studio_port = {srv_dis.port}\n'
+            ),
             layout="solo",
         )
         p = self.run_cli(h, repo, "deploy", "--rio")

@@ -41,6 +41,7 @@ SU_RECOMMENDED_OFF = (
 )
 
 SAFE_PATH_RE = re.compile(r"^[A-Za-z0-9._/+-]+$")
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 REPO_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 TARGET_RE = re.compile(r"^(?:@[A-Za-z0-9_.-]*)?//[A-Za-z0-9_./-]*(?::[A-Za-z0-9_./+-]+)?$")
 USER_RE = re.compile(r"^[a-z_][a-z0-9_.-]*$")
@@ -57,6 +58,7 @@ IPV4_MAX_OCTET = 255
 IPV4_FIRST_OCTET_MULTICAST = 224
 IPV4_LOOPBACK_FIRST_OCTET = 127
 IPV4_MASK_FULL = 0xFFFFFFFF
+MAX_LOG_TAIL_LINES = 100000
 
 _IN_MEMORY_AGENT_SOURCE: Optional[str] = None
 _STANDALONE_SOURCE_BUILDER: Optional[Callable[[], str]] = None
@@ -198,6 +200,18 @@ def validate_interface(iface: str) -> str:
     if not isinstance(iface, str) or iface.startswith("-") or not IFACE_RE.match(iface):
         raise ValueError(f"invalid interface {iface!r}")
     return iface
+
+
+def validate_node_name(name: str) -> str:
+    if not isinstance(name, str) or not SAFE_ID_RE.match(name) or ".." in name:
+        raise ValueError(f"invalid node name {name!r}")
+    return name
+
+
+def validate_session_id(session_id: str) -> str:
+    if not isinstance(session_id, str) or not SAFE_ID_RE.match(session_id) or ".." in session_id:
+        raise ValueError(f"invalid session id {session_id!r}")
+    return session_id
 
 
 # --- Subprocess, manifest, HTTP, and symlink-safe directory helpers ----------

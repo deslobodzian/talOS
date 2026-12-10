@@ -12,8 +12,8 @@
 #   ./tools/deploy.sh enable-boot [--prefix DIR] [--user NAME] [--dry-run]
 #   ./tools/deploy.sh boot-check [--json]
 #   ./tools/deploy.sh run [--prefix DIR] [--dry-run] [--] [run.sh arguments]
-#   ./tools/deploy.sh logs [--prefix DIR] [LOG_ROOT]
-#   ./tools/deploy.sh fetch [--prefix DIR] DEST
+#   ./tools/deploy.sh logs [--prefix DIR] [--session ID] [--node NAME] [--tail [N]] [LOG_ROOT]
+#   ./tools/deploy.sh fetch [--prefix DIR] [--latest | --last N] [--incremental] DEST
 #   ./tools/deploy.sh rollback [--prefix DIR] [--no-warm-up] [--dry-run]
 #   ./tools/deploy.sh prune [--prefix DIR] [--keep N]
 #
@@ -1364,17 +1364,78 @@ cmd_run() {
 # newest manifest. Never search unrelated bundles or the machine-wide /tmp
 # logs.
 cmd_logs() {
-  [ $# -le 1 ] || die "usage: deploy.sh logs [--prefix DIR] [LOG_ROOT]"
-  local dir="${1:-$PREFIX/logs}"
-  python3 -I - "$dir" "${TALOS_LAUNCHD_STDERR:-$LAUNCHD_STDERR}" <<'EOF'
+  local synopsis="usage: deploy.sh logs [--prefix DIR] [--session ID] [--node NAME] [--tail [N]] [LOG_ROOT]"
+  local session_id="" node_name="" tail_lines="" dir=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --session)
+        [ $# -ge 2 ] || die "$synopsis"
+        session_id="$2"; shift 2 ;;
+      --session=*)
+        session_id="${1#--session=}"; shift ;;
+      --node)
+        [ $# -ge 2 ] || die "$synopsis"
+        node_name="$2"; shift 2 ;;
+      --node=*)
+        node_name="${1#--node=}"; shift ;;
+      --tail)
+        if [ $# -ge 2 ]; then
+          case "$2" in
+            -*|'') tail_lines=80; shift ;;
+            *)
+              if [ -d "$2" ]; then
+                tail_lines=80; shift
+              else
+                tail_lines="$2"; shift 2
+              fi ;;
+          esac
+        else
+          tail_lines=80; shift
+        fi ;;
+      --tail=*)
+        tail_lines="${1#--tail=}"; shift ;;
+      -*)
+        die "unknown argument: $1 ($synopsis)" ;;
+      *)
+        [ -z "$dir" ] || die "$synopsis"
+        dir="$1"; shift ;;
+    esac
+  done
+  if [ -n "$tail_lines" ]; then
+    case "$tail_lines" in
+      ''|0|*[!0-9]*|??????????*) die "--tail takes a positive integer, not '$tail_lines'" ;;
+    esac
+  fi
+  dir="${dir:-$PREFIX/logs}"
+  python3 -I - "$dir" "${TALOS_LAUNCHD_STDERR:-$LAUNCHD_STDERR}" \
+    "$session_id" "$node_name" "$tail_lines" <<'EOF'
 import collections
 import datetime
 import json
 import os
+import re
 import sys
 
-root, launchd_log = sys.argv[1:]
+root, launchd_log, session_id, node_name, tail_raw = sys.argv[1:6]
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+DEFAULT_NODE_TAIL = 80
+DEFAULT_LAUNCHD_TAIL = 20
+
+
+def validate_id(value, flag):
+    if not SAFE_ID_RE.match(value) or ".." in value:
+        sys.exit(f"deploy: error: invalid {flag} {value!r}")
+
+
+if session_id:
+    validate_id(session_id, "--session")
+if node_name:
+    validate_id(node_name, "--node")
+tail_count = int(tail_raw) if tail_raw else None
+
 if not os.path.isdir(root):
+    if session_id or node_name:
+        sys.exit(f"deploy: error: no session directories at {root}")
     print(f"deploy: no session directories at {root}")
     sys.exit(0)
 
@@ -1426,40 +1487,9 @@ def outcomes(m):
     return text or "none recorded"
 
 
-sessions = []
-for entry in os.scandir(root):
-    if not entry.is_dir(follow_symlinks=False):
-        continue
-    m = manifest_of(entry.path)
-    start = m.get("start_wall_ns") if m else None
-    from_manifest = isinstance(start, int) and start > 0
-    if not from_manifest:
-        start = entry.stat(follow_symlinks=False).st_mtime_ns
-    sessions.append((start, entry.path, m, from_manifest))
-sessions.sort(key=lambda s: (s[0], s[1]))
-
-print(f"deploy: sessions under {root}, oldest first:")
-for start, path, m, from_manifest in sessions:
-    if m is None:
-        print(f"  {path}  modified {when(start)}  no manifest")
-        continue
-    started = when(start) if from_manifest else f"{when(start)} (modified)"
-    print(f"  {path}  started {started}  {revision(m)}  "
-          f"{session_class(path)}  runs: {outcomes(m)}")
-
-with_manifest = [s for s in sessions if s[2] is not None]
-newest = with_manifest[-1] if with_manifest else None
-if not sessions:
-    print("deploy: no sessions yet")
-elif sessions[-1][2] is None:
-    print("deploy: the newest launch left no manifest (a bad config, a "
-          "refused graph, or a launch still starting)")
-if sessions and newest is None:
-    print("deploy: no session manifest yet")
-elif newest is not None:
-    start, path, m, _ = newest
+def print_manifest_summary(start, path, m, label):
     session_dir = path
-    print(f"deploy: newest session manifest: {path}/manifest.json")
+    print(f"deploy: {label}: {path}/manifest.json")
     print(f"session {m.get('session_id')} started {when(start)} "
           f"config {m.get('config_path')} "
           f"sha {str(m.get('config_sha256') or '')[:16]} "
@@ -1476,9 +1506,114 @@ elif newest is not None:
               f"{n.get('log_path')} "
               f"output={os.path.join(session_dir, str(n.get('name')) + '.log')}")
 
+
+sessions = []
+for entry in os.scandir(root):
+    if not entry.is_dir(follow_symlinks=False):
+        continue
+    m = manifest_of(entry.path)
+    start = m.get("start_wall_ns") if m else None
+    from_manifest = isinstance(start, int) and not isinstance(start, bool) and start > 0
+    if not from_manifest:
+        start = entry.stat(follow_symlinks=False).st_mtime_ns
+    sessions.append((start, entry.path, m, from_manifest))
+sessions.sort(key=lambda s: (s[0], s[1]))
+with_manifest = [s for s in sessions if s[2] is not None]
+
+
+def resolve_selected_session():
+    if session_id:
+        candidate = os.path.join(root, session_id)
+        if os.path.islink(candidate):
+            sys.exit(f"deploy: error: refusing symlink session {candidate}")
+        for item in sessions:
+            if os.path.basename(item[1]) == session_id:
+                return item
+        avail = [os.path.basename(s[1]) for s in sessions]
+        sys.exit(
+            f"deploy: error: session {session_id!r} not found under {root} "
+            f"(available: {', '.join(avail) or 'none'})"
+        )
+    if not sessions:
+        sys.exit(f"deploy: error: no session directories at {root}")
+    if node_name:
+        newest_any = sessions[-1]
+        cand_any = os.path.join(newest_any[1], f"{node_name}.log")
+        if os.path.isfile(cand_any) and not os.path.islink(cand_any):
+            return newest_any
+        if with_manifest:
+            return with_manifest[-1]
+        return newest_any
+    return with_manifest[-1] if with_manifest else sessions[-1]
+
+
+if node_name:
+    _, target_path, _, _ = resolve_selected_session()
+    log_path = os.path.join(target_path, f"{node_name}.log")
+    if os.path.islink(log_path):
+        sys.exit(f"deploy: error: refusing symlink log {log_path}")
+    if not os.path.isfile(log_path):
+        avail = sorted(
+            e.name[:-4] for e in os.scandir(target_path)
+            if e.name.endswith(".log") and e.is_file(follow_symlinks=False)
+        )
+        sys.exit(
+            f"deploy: error: no log for node {node_name!r} in {target_path} "
+            f"(available: {', '.join(avail) or 'none'})"
+        )
+    limit = tail_count if tail_count is not None else DEFAULT_NODE_TAIL
+    total = 0
+    kept = collections.deque(maxlen=limit)
+    with open(log_path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            total += 1
+            kept.append(line)
+    if total == 0:
+        print(f"deploy: {log_path} (empty)")
+    elif total > len(kept):
+        print(f"deploy: {log_path} (last {len(kept)} of {total} lines):")
+    else:
+        print(f"deploy: {log_path} ({total} lines):")
+    if kept:
+        sys.stdout.writelines(kept)
+        if not kept[-1].endswith("\n"):
+            sys.stdout.write("\n")
+    sys.exit(0)
+
+if session_id:
+    start, target_path, m, _ = resolve_selected_session()
+    if m is None:
+        print(f"deploy: {target_path}  modified {when(start)}  no manifest")
+    else:
+        print_manifest_summary(start, target_path, m, "session manifest")
+    sys.exit(0)
+
+shown_sessions = sessions[-tail_count:] if tail_count is not None else sessions
+print(f"deploy: sessions under {root}, oldest first:")
+for start, path, m, from_manifest in shown_sessions:
+    if m is None:
+        print(f"  {path}  modified {when(start)}  no manifest")
+        continue
+    started = when(start) if from_manifest else f"{when(start)} (modified)"
+    print(f"  {path}  started {started}  {revision(m)}  "
+          f"{session_class(path)}  runs: {outcomes(m)}")
+
+newest = with_manifest[-1] if with_manifest else None
+if not sessions:
+    print("deploy: no sessions yet")
+elif sessions[-1][2] is None:
+    print("deploy: the newest launch left no manifest (a bad config, a "
+          "refused graph, or a launch still starting)")
+if sessions and newest is None:
+    print("deploy: no session manifest yet")
+elif newest is not None:
+    start, path, m, _ = newest
+    print_manifest_summary(start, path, m, "newest session manifest")
+
 # What a launch that died before its manifest said (macOS LaunchDaemon; on
 # Linux, journalctl -u talos). Shown when written after the newest session
 # started, as by a launch that failed before creating any directory.
+launchd_tail = tail_count if tail_count is not None else DEFAULT_LAUNCHD_TAIL
 if os.path.isfile(launchd_log):
     modified = os.stat(launchd_log).st_mtime_ns
     if newest is None or modified > newest[0]:
@@ -1486,7 +1621,7 @@ if os.path.isfile(launchd_log):
                  " was written after the newest session started;")
         print(f"deploy: {launchd_log}{after} its last lines:")
         with open(launchd_log, encoding="utf-8", errors="replace") as f:
-            for line in collections.deque(f, maxlen=20):
+            for line in collections.deque(f, maxlen=launchd_tail):
                 print(f"  | {line.rstrip()}")
     else:
         print(f"deploy: launcher stderr under launchd: {launchd_log}")
@@ -1498,32 +1633,150 @@ EOF
 
 # --- fetch ------------------------------------------------------------------
 # Copy whole sessions: manifests, every run's event log and each node's
-# output log (<name>.log).
+# output log (<name>.log). With --latest or --last N, copies only the newest
+# session(s) by recorded start time. With --incremental, skips unchanged
+# existing sessions/files and updates any new or grown files without aborting
+# on older sessions already present in DEST.
 cmd_fetch() {
-  [ $# -eq 1 ] || die "usage: deploy.sh fetch [--prefix DIR] DEST"
-  python3 -I - "$PREFIX/logs" "$1" <<'EOF'
+  local synopsis="usage: deploy.sh fetch [--prefix DIR] [--latest | --last N] [--incremental] DEST"
+  local latest=0 last_n="" incremental=0 dest=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --latest) latest=1; shift ;;
+      --last)
+        [ $# -ge 2 ] || die "$synopsis"
+        last_n="$2"; shift 2 ;;
+      --last=*)
+        last_n="${1#--last=}"; shift ;;
+      --incremental|--update) incremental=1; shift ;;
+      -*)
+        die "unknown argument: $1 ($synopsis)" ;;
+      *)
+        [ -z "$dest" ] || die "$synopsis"
+        dest="$1"; shift ;;
+    esac
+  done
+  [ -n "$dest" ] || die "$synopsis"
+  if [ "$latest" = "1" ] && [ -n "$last_n" ]; then
+    die "--latest and --last cannot be combined ($synopsis)"
+  fi
+  if [ -n "$last_n" ]; then
+    case "$last_n" in
+      ''|0|*[!0-9]*|??????????*) die "--last takes a positive integer, not '$last_n'" ;;
+    esac
+  fi
+  if [ "$latest" = "1" ]; then
+    last_n=1
+  fi
+  python3 -I - "$PREFIX/logs" "$dest" "$last_n" "$incremental" <<'EOF'
+import json
 import os
 import shutil
 import sys
 
-root, dest = map(os.path.realpath, sys.argv[1:])
+root, dest = map(os.path.realpath, sys.argv[1:3])
+last_raw, inc_raw = sys.argv[3:5]
+last_count = int(last_raw) if last_raw else None
+incremental = (inc_raw == "1")
+
 if not os.path.isdir(root):
     sys.exit(f"deploy: error: no session directories at {root}")
 if os.path.commonpath([root, dest]) == root:
     sys.exit("deploy: error: fetch destination must be outside the log root")
-sessions = sorted(entry.name for entry in os.scandir(root)
-                  if entry.is_dir(follow_symlinks=False))
-if not sessions:
+
+
+def start_key(entry):
+    try:
+        with open(os.path.join(entry.path, "manifest.json"), encoding="utf-8") as f:
+            m = json.load(f)
+    except (OSError, ValueError):
+        m = None
+    start = m.get("start_wall_ns") if isinstance(m, dict) else None
+    if isinstance(start, int) and not isinstance(start, bool) and start > 0:
+        return (start, entry.name)
+    return (entry.stat(follow_symlinks=False).st_mtime_ns, entry.name)
+
+
+entries = [e for e in os.scandir(root) if e.is_dir(follow_symlinks=False)]
+if not entries:
     sys.exit(f"deploy: error: no session directories at {root}")
-# Refuse collisions before copying anything: fetching must not mix sessions.
-for name in sessions:
-    if os.path.lexists(os.path.join(dest, name)):
-        sys.exit(f"deploy: error: destination session already exists: {name}")
+if last_count is not None:
+    entries.sort(key=start_key)
+    selected = [e.name for e in entries[-last_count:]]
+else:
+    selected = sorted(e.name for e in entries)
+
+if not incremental:
+    # Refuse collisions before copying anything: fetching must not mix sessions.
+    for name in selected:
+        if os.path.lexists(os.path.join(dest, name)):
+            sys.exit(f"deploy: error: destination session already exists: {name}")
+else:
+    for name in selected:
+        target = os.path.join(dest, name)
+        if os.path.lexists(target) and (os.path.islink(target) or not os.path.isdir(target)):
+            sys.exit(f"deploy: error: destination session path is not a directory: {name}")
+
+
+def sync_session_incremental(src_dir, dst_dir):
+    updated = 0
+    for cur_root, dirs, files in os.walk(src_dir, followlinks=False):
+        rel = os.path.relpath(cur_root, src_dir)
+        dst_cur = dst_dir if rel == "." else os.path.join(dst_dir, rel)
+        if os.path.lexists(dst_cur):
+            if os.path.islink(dst_cur) or not os.path.isdir(dst_cur):
+                sys.exit(f"deploy: error: refusing non-directory destination path: {dst_cur}")
+        else:
+            os.makedirs(dst_cur, exist_ok=True)
+        for d in list(dirs):
+            src_sub = os.path.join(cur_root, d)
+            dst_sub = os.path.join(dst_cur, d)
+            if os.path.islink(src_sub):
+                dirs.remove(d)
+                link_target = os.readlink(src_sub)
+                if os.path.islink(dst_sub) and os.readlink(dst_sub) == link_target:
+                    continue
+                if os.path.lexists(dst_sub):
+                    sys.exit(f"deploy: error: destination path conflicts with symlink: {dst_sub}")
+                os.symlink(link_target, dst_sub)
+                updated += 1
+        for fn in files:
+            src_f = os.path.join(cur_root, fn)
+            dst_f = os.path.join(dst_cur, fn)
+            if os.path.islink(src_f):
+                link_target = os.readlink(src_f)
+                if os.path.islink(dst_f) and os.readlink(dst_f) == link_target:
+                    continue
+                if os.path.lexists(dst_f):
+                    sys.exit(f"deploy: error: destination path conflicts with symlink: {dst_f}")
+                os.symlink(link_target, dst_f)
+                updated += 1
+                continue
+            if os.path.lexists(dst_f):
+                if os.path.islink(dst_f) or not os.path.isfile(dst_f):
+                    sys.exit(f"deploy: error: refusing non-file destination path: {dst_f}")
+                s_st = os.lstat(src_f)
+                d_st = os.lstat(dst_f)
+                if s_st.st_size == d_st.st_size and s_st.st_mtime_ns == d_st.st_mtime_ns:
+                    continue
+            shutil.copy2(src_f, dst_f)
+            updated += 1
+    return updated
+
+
 os.makedirs(dest, exist_ok=True)
-for name in sessions:
-    shutil.copytree(os.path.join(root, name), os.path.join(dest, name),
-                    symlinks=True)
-    print(f"deploy: fetched {os.path.join(dest, name)}")
+for name in selected:
+    src = os.path.join(root, name)
+    dst = os.path.join(dest, name)
+    if incremental and os.path.isdir(dst) and not os.path.islink(dst):
+        changed = sync_session_incremental(src, dst)
+        if changed:
+            print(f"deploy: updated {dst} ({changed} file(s))")
+        else:
+            print(f"deploy: skipped existing {dst}")
+    else:
+        shutil.copytree(src, dst, symlinks=True)
+        print(f"deploy: fetched {dst}")
 EOF
 }
 

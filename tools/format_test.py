@@ -32,15 +32,25 @@ def put(path, text):
 
 # Stands in for clang-format. tools/clang18.sh's clang18_setup checks only
 # that `--version` prints "version 18."; format.sh's check loop runs
-# `clang-format-18 --dry-run --Werror "$f"` once per file, discards the
-# output and reads the exit status (nonzero: needs formatting). The stub
-# records each file it is given and fails a file containing the marker.
+# `clang-format-18 --dry-run --Werror "$f"` once per file (recorded in
+# STUB_LOG, nonzero when MARKER_BAD is present) and invokes `clang-format-18 "$f"`
+# on failing files to produce a bounded unified diff.
 STUB = """#!/bin/sh
 if [ "$1" = --version ]; then echo "clang-format version 18.1.8"; exit 0; fi
-for f; do :; done
-echo "$f" >> "$STUB_LOG"
-if grep -q MARKER_BAD "$f"; then exit 1; fi
-exit 0
+dry_run=0
+for a; do
+  if [ "$a" = --dry-run ]; then dry_run=1; fi
+  f="$a"
+done
+if [ "$dry_run" = 1 ]; then
+  echo "$f" >> "$STUB_LOG"
+  if grep -q MARKER_BAD "$f"; then
+    echo "$f:1:1: error: code should be clang-formatted [-Wclang-format-violations]" >&2
+    exit 1
+  fi
+  exit 0
+fi
+sed 's/MARKER_BAD/MARKER_FIXED/g' "$f"
 """
 
 
@@ -281,6 +291,89 @@ class FormatTest(unittest.TestCase):
                 self.assertIn(os.path.join(home, "venv", "bin", "python"),
                               cf_text)
                 self.assertNotIn(".staging.", cf_text)
+
+    # REQ-DEV-36: --all prints `bash tools/format.sh --fix --all` (never
+    # `--base --all`), refuses `--base --all`, prints a unified diff on check
+    # mismatch, and cleans up all temp files.
+    def test_all_fix_hint_and_unified_diff_output(self):
+        self.git("init", "-q", "-b", "main")
+        put(os.path.join(self.repo, "bad.cc"), BAD)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "base")
+        base = self.git("rev-parse", "HEAD")
+
+        fmt_tmp = os.path.join(self.tmp, "fmt_diff_tmp")
+        os.makedirs(fmt_tmp)
+        env = dict(self.env, TMPDIR=fmt_tmp)
+
+        r_all = subprocess.run(
+            ["bash", "tools/format.sh", "--check", "--all"],
+            cwd=self.repo, env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r_all.returncode, 1, r_all.stdout + r_all.stderr)
+        self.assertIn("fix with: bash tools/format.sh --fix --all", r_all.stdout)
+        self.assertNotIn("--base --all", r_all.stdout + r_all.stderr)
+        self.assertIn("--- a/bad.cc", r_all.stderr)
+        self.assertIn("+++ b/bad.cc", r_all.stderr)
+        self.assertIn("-int f();  // MARKER_BAD", r_all.stderr)
+        self.assertIn("+int f();  // MARKER_FIXED", r_all.stderr)
+        self.assertEqual(os.listdir(fmt_tmp), [])
+
+        # --base <ref> keeps printing --fix --base <ref>.
+        put(os.path.join(self.repo, "added.cc"), BAD)
+        r_base = subprocess.run(
+            ["bash", "tools/format.sh", "--check", "--base", base],
+            cwd=self.repo, env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r_base.returncode, 1, r_base.stdout + r_base.stderr)
+        self.assertIn(f"fix with: bash tools/format.sh --fix --base {base}", r_base.stdout)
+        self.assertIn("--- a/added.cc", r_base.stderr)
+
+        # Invalid `--base --all` fails closed with exit 2.
+        r_bad = subprocess.run(
+            ["bash", "tools/format.sh", "--check", "--base", "--all"],
+            cwd=self.repo, env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r_bad.returncode, 2, r_bad.stdout + r_bad.stderr)
+        self.assertIn("use --all instead of --base --all", r_bad.stderr)
+
+    # REQ-DEV-36: --check bounds large unified diffs and falls back to
+    # clang-format's stderr diagnostics instead of swallowing them when
+    # formatting fails.
+    def test_check_bounds_large_diff_and_surfaces_formatter_errors(self):
+        self.git("init", "-q", "-b", "main")
+        big_bad = "".join(f"int f_{i}();  // MARKER_BAD\n" for i in range(250))
+        put(os.path.join(self.repo, "big.cc"), big_bad)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "base")
+
+        r = subprocess.run(
+            ["bash", "tools/format.sh", "--check", "--all"],
+            cwd=self.repo, env=self.env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("diff truncated after 200 lines", r.stderr)
+        self.assertIn("bash tools/format.sh --fix --all", r.stderr)
+        self.assertLessEqual(len(r.stderr.splitlines()), 205)
+
+        # Formatter error (no stdout emitted) surfaces stderr diagnostics.
+        cf_path = os.path.join(
+            self.tmp, "cache", "talos", "clang-18", "venv", "bin", "clang-format"
+        )
+        put(
+            cf_path,
+            "#!/bin/sh\n"
+            'if [ "$1" = --version ]; then echo "clang-format version 18.1.8"; exit 0; fi\n'
+            'echo "YAML:1:1: error: invalid .clang-format option" >&2\n'
+            "exit 1\n",
+        )
+        os.chmod(cf_path, 0o755)
+        r_err = subprocess.run(
+            ["bash", "tools/format.sh", "--check", "--all"],
+            cwd=self.repo, env=self.env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r_err.returncode, 1, r_err.stdout + r_err.stderr)
+        self.assertIn("invalid .clang-format option", r_err.stderr)
 
 
 if __name__ == "__main__":

@@ -1349,6 +1349,7 @@ py_library(
         "robot_cli/__init__.py",
         "robot_cli/config.py",
         "robot_cli/deploy.py",
+        "robot_cli/diagnose.py",
         "robot_cli/ops.py",
         "robot_cli/provision.py",
         "robot_cli/transport.py",
@@ -1423,6 +1424,34 @@ py_test(
     legacy_create_init = False,
     main = "robot_test.py",
     shard_count = 7,
+    deps = [
+        ":remote_agent_lib",
+        ":robot_cli_lib",
+        ":sharded_test_loader",
+        "@rules_python//python/runfiles",
+    ],
+)
+
+# tools/robot.py pit-triage verbs (logs --node/--tail/--session, fetch
+# --latest/--last, diagnose) and deploy --rio safety gate + repo-mode target
+# resolution (REQ-OPS-56).
+py_test(
+    name = "robot_pit_test",
+    size = "small",
+    srcs = [
+        "robot.py",
+        "robot_pit_test.py",
+    ],
+    data = [
+        "clang18.sh",
+        "deploy.sh",
+        "remote_agent.py",
+        "robot.py",
+        "setup.sh",
+    ],
+    legacy_create_init = False,
+    main = "robot_pit_test.py",
+    shard_count = 3,
     deps = [
         ":remote_agent_lib",
         ":robot_cli_lib",

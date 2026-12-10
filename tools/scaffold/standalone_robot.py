@@ -47,8 +47,13 @@ TEMPLATE = {
     # robot's own repository builds.
     "bundle_install_test.py": COPY,
     "BUILD.bazel": COPY,
+    # Deployment host/user/bundle facts for `./robot`, kept outside robot.toml
+    # so config_sha256 never changes.
+    "deploy.toml": COPY,
     # The module name, and talOS's checkout and its Studio pages' folder.
     "MODULE.bazel": SUBSTITUTE,
+    # Thin executable front door (`./robot status|deploy|logs|fetch|diagnose`).
+    "robot": COPY,
     # [robot] name; the left-out mechanisms' [[subsystems]] entries go.
     "robot.toml": SUBSTITUTE,
     # The left-out mechanisms' nodes and files go; the rest is checked
@@ -97,6 +102,8 @@ you add a mechanism.
 | `.bazelignore` | keeps `bazel test //...` out of `talos/`, where a git submodule of talOS goes (below); it does nothing while that directory does not exist |
 | `.github/workflows/ci.yaml` | CI workflow running `bazel test --config=ci //...` and `python3 talos/tools/check_commissioning.py --base` on every push and pull request once talOS is pinned as `talos/` |
 | `prepush.sh` | talOS's commissioning check on this repository's commits before a push (below) |
+| `robot` | executable `./robot` wrapper (`bazel run @talos//tools:robot -- "$@"`) for `provision`, `deploy`, `status`, `logs`, `fetch`, `diagnose`, `rollback`, and `clean` |
+| `deploy.toml` | deployment facts (`team`, main processor `address`/`ssh_user`, `[bundles].default`) read by `./robot`, outside `robot.toml` so `config_sha256` never changes |
 
 ```sh
 bazel test //...                                              # every check above
@@ -104,6 +111,8 @@ bazel run //:sim -- --duration-s 10                           # the robot in sim
 bazel run @talos//tools:new_subsystem -- <name> --lang cpp    # a mechanism (or --lang py)
 (cd @TALOS@ && bazel build //studio:web_dist)                 # Studio's pages, once per talOS version
 bazel run //:sim -- --start-studio-bridge                     # Studio at http://localhost:5800, /drive
+./robot status                                                # check main processor after setting deploy.toml
+./robot diagnose                                              # 1-command pit triage of the latest session
 ```
 
 Bring-up and safety steps are in talOS's
@@ -219,6 +228,9 @@ BAZELIGNORE = """\
 # repository's.
 talos
 """
+
+# Repository-relative files that must be written with executable permissions.
+EXECUTABLE_FILES = frozenset({"robot"})
 
 
 def check_robot_name(name):
@@ -449,10 +461,13 @@ def write_repository(target, writes):
         scratch = tempfile.mkdtemp(
             prefix=f".{os.path.basename(typed)}.new-", dir=parent)
         for path, content in writes:
+            rel_path = os.path.relpath(path, typed).replace(os.sep, "/")
             full = os.path.join(scratch, os.path.relpath(path, typed))
             os.makedirs(os.path.dirname(full), exist_ok=True)
             with open(full, "w", encoding="utf-8", newline="\n") as f:
                 f.write(content)
+            if rel_path in EXECUTABLE_FILES:
+                os.chmod(full, 0o777 & ~current_umask())
         # mkdtemp's 0700, as a directory made by hand would be.
         os.chmod(scratch, 0o777 & ~current_umask())
         os.rename(scratch, typed)
@@ -478,6 +493,10 @@ Next:
   bazel run //:sim -- --duration-s 10   # the robot against the simulator for 10 s
   Add a mechanism, then write its node (docs/BRINGUP.md):
     bazel run @talos//tools:new_subsystem -- <name> --lang cpp|py
+  Deploy & pit triage (fill in `deploy.toml` first):
+    ./robot status
+    ./robot deploy
+    ./robot diagnose
   Studio: its pages are built in the talOS checkout, once and after each talOS
   update; until then / and /drive answer 503 with the build command:
     (cd {talos} && bazel build //studio:web_dist)
