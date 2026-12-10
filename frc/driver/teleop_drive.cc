@@ -51,6 +51,15 @@ double TeleopDrive::PositiveParam(const talos::Node& node, const char* key,
   return value;
 }
 
+double TeleopDrive::ExponentParam(const talos::Node& node, const char* key,
+                                  double fallback) {
+  const double value = node.param(key, fallback);
+  if (!std::isfinite(value) || value < 1.0) {
+    BadParameter(node, key, "must be finite and >= 1.0");
+  }
+  return value;
+}
+
 double TeleopDrive::DeadbandParam(const talos::Node& node) {
   constexpr double kFloor = talos::config::kTeleopMinDeadbandFrac;
   const double value = node.param("deadband_frac", kFloor);
@@ -98,27 +107,20 @@ TeleopDrive::TeleopDrive(talos::Node& node, const TeleopDriveOptions& options)
       max_angular_radps_{
           PositiveParam(node, "max_angular_radps", kDefaultMaxAngularRadps)},
       shaper_{.deadband_frac = DeadbandParam(node),
-              .translation_exponent = options.translation_exponent,
-              .rotation_exponent = options.rotation_exponent},
+              .translation_exponent = ExponentParam(
+                  node, "translation_exponent", options.translation_exponent),
+              .rotation_exponent = ExponentParam(node, "rotation_exponent",
+                                                 options.rotation_exponent)},
       heading_timeout_{HeadingTimeoutParam(node)},
       frame_{node.param("field_oriented", true)},
-      heading_hold_{HeadingHoldGainParam(node), options.turn_stopped_radps},
+      heading_hold_{HeadingHoldGainParam(node),
+                    PositiveParam(node, "turn_stopped_radps",
+                                  options.turn_stopped_radps)},
       state_{node.subscribe<drivetrain::DrivetrainState>(
           drivetrain::topics::kState,
           [this](const drivetrain::DrivetrainState& s) { OnState(s); },
           talos::Wake::kAtDrain)},
-      arming_{node} {
-  if (!std::isfinite(shaper_.translation_exponent) ||
-      shaper_.translation_exponent <= 0.0) {
-    throw std::invalid_argument(
-        "TeleopDrive translation_exponent must be finite and positive");
-  }
-  if (!std::isfinite(shaper_.rotation_exponent) ||
-      shaper_.rotation_exponent <= 0.0) {
-    throw std::invalid_argument(
-        "TeleopDrive rotation_exponent must be finite and positive");
-  }
-}
+      arming_{node} {}
 
 void TeleopDrive::OnState(const drivetrain::DrivetrainState& state) {
   if (!state.yaw_valid() || !std::isfinite(state.yaw_rad())) return;
@@ -130,7 +132,12 @@ void TeleopDrive::OnState(const drivetrain::DrivetrainState& state) {
 }
 
 bool TeleopDrive::fresh_heading() const {
-  return have_heading_ && node_.now() - heading_at_ < heading_timeout_;
+  const talos::Time now = node_.now();
+  const bool state_fresh =
+      have_heading_ && now - heading_at_ < heading_timeout_;
+  const bool override_fresh =
+      have_heading_override_ && now - heading_override_at_ < heading_timeout_;
+  return state_fresh || override_fresh;
 }
 
 TeleopDriveCommand TeleopDrive::OnTick(bool ds_connected) {
@@ -140,7 +147,14 @@ TeleopDriveCommand TeleopDrive::OnTick(bool ds_connected) {
   return out;
 }
 
+void TeleopDrive::SyncFieldFrame(double field_yaw_offset_rad) {
+  frame_.SyncFieldFrame(field_yaw_offset_rad);
+  heading_hold_.Rezero();
+}
+
 TeleopDriveCommand TeleopDrive::Stop() {
+  have_heading_override_ = false;
+  using_heading_override_ = false;
   arming_.disarm();
   return ResetUnarmed();
 }
@@ -167,21 +181,48 @@ TeleopDriveCommand TeleopDrive::Step(const TeleopDriveInput& input) {
       !std::isfinite(*input.omega_override_radps)) {
     return Stop();
   }
+  if (input.heading_override_rad &&
+      !std::isfinite(*input.heading_override_rad)) {
+    return Stop();
+  }
+
+  const bool has_override = input.heading_override_rad.has_value();
+  if (has_override) {
+    heading_override_rad_ = *input.heading_override_rad;
+    heading_override_at_ = node_.now();
+    have_heading_override_ = true;
+  } else {
+    have_heading_override_ = false;
+  }
+  const bool state_fresh =
+      have_heading_ && node_.now() - heading_at_ < heading_timeout_;
+  const bool heading_fresh = has_override || state_fresh;
+  const double active_yaw_rad =
+      has_override ? *input.heading_override_rad : yaw_rad_;
 
   const bool neutral = shaped.translation_neutral && shaped.rotation_neutral &&
                        !input.rezero_pressed;
   if (!arming_.evaluate(neutral)) {
     const TeleopDriveCommand release = ResetUnarmed();
-    frame_.OnUnarmedStep(arming_.armed(), fresh_heading(),
+    frame_.OnUnarmedStep(arming_.armed(), heading_fresh,
                          shaped.translation_neutral);
+    using_heading_override_ = has_override;
     // Seed edge history from the snapshot; a held button is not a press.
     rezero_was_pressed_ = input.rezero_pressed;
     return release;
   }
 
-  const bool heading_fresh = fresh_heading();
+  // Never silently switch between pose-estimator heading and gyro heading
+  // while the stick is held in field-oriented mode.
+  if (has_override != using_heading_override_) {
+    if (frame_.frame() == DriveFrame::kField && !shaped.translation_neutral) {
+      frame_.SetFrame(DriveFrame::kWaitingForNeutral);
+    }
+    using_heading_override_ = has_override;
+  }
+
   if (input.rezero_pressed && !rezero_was_pressed_ && heading_fresh) {
-    frame_.Rezero(yaw_rad_);
+    frame_.Rezero(active_yaw_rad);
     heading_hold_.Rezero();
   }
   rezero_was_pressed_ = input.rezero_pressed;
@@ -192,15 +233,18 @@ TeleopDriveCommand TeleopDrive::Step(const TeleopDriveInput& input) {
                        max_angular_radps_);
     heading_hold_.Rezero();
   } else {
-    omega = heading_hold_.Apply(omega, heading_fresh, yaw_rad_,
+    omega = heading_hold_.Apply(omega, heading_fresh, active_yaw_rad,
                                 measured_omega_radps_, max_angular_radps_);
   }
 
   const bool use_field =
       input.field_oriented_override.value_or(frame_.enabled());
+  const bool field_aligned =
+      (has_override && !frame_.rezeroed()) || frame_.field_aligned();
+  const bool flip_for_red = input.alliance_red && field_aligned;
   const auto [vx, vy] =
       frame_.Resolve(shaped.vx_mps, shaped.vy_mps, shaped.translation_neutral,
-                     heading_fresh, yaw_rad_, use_field);
+                     heading_fresh, active_yaw_rad, use_field, flip_for_red);
 
   commanding_ = true;
   return {.action = TeleopDriveCommand::Action::kSend,

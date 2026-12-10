@@ -78,8 +78,19 @@ struct TeleopBinding {
   std::optional<int> axis;
   std::optional<int> pov;
   int pov_index{0};
+  // Optional finite non-zero threshold in [-1.0, 1.0] turning an axis binding
+  // into a digital trigger (active when axis >= threshold for positive, or
+  // axis <= threshold for negative).
+  std::optional<double> threshold;
+  // Optional 1-based joystick button (1..kMaxButtons, 0 = none) that must be
+  // held on `port` for a button, POV, or thresholded-axis binding to activate.
+  int modifier_button{0};
+  // Optional mutually exclusive group name for `on_toggle` bindings within the
+  // same subsystem: toggling one ON clears all other bindings in the group.
+  std::string radio_group;
   std::vector<std::pair<std::string, TeleopValue>> on_toggle;
   std::vector<std::pair<std::string, TeleopValue>> while_held;
+  std::vector<std::pair<std::string, TeleopValue>> on_press;
   std::string field;
   double scale{1.0};
   double deadband_frac{kTeleopMinDeadbandFrac};

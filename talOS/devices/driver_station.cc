@@ -247,6 +247,48 @@ double DriverStation::match_time() const {
   return detail::RequireDriverStationLink(link_).data().fms.match_time_s;
 }
 
+std::string_view DriverStation::game_specific_message() const noexcept {
+  if (link_ == nullptr) return {};
+  const char* message = link_->data().fms.game_specific_message;
+  return {message, strnlen(message, driver_station::kMaxGameMessageLength)};
+}
+
+std::uint16_t DriverStation::match_number() const noexcept {
+  if (link_ == nullptr) return 0;
+  return link_->data().fms.match_number;
+}
+
+driver_station::MatchType DriverStation::match_type() const noexcept {
+  if (link_ == nullptr) return driver_station::MatchType::kNone;
+  const auto match_type = link_->data().fms.match_type;
+  switch (match_type) {
+    case driver_station::MatchType::kPractice:
+    case driver_station::MatchType::kQualification:
+    case driver_station::MatchType::kElimination:
+      return match_type;
+    case driver_station::MatchType::kNone:
+      break;
+  }
+  return driver_station::MatchType::kNone;
+}
+
+std::string_view DriverStation::event_name() const noexcept {
+  if (link_ == nullptr) return {};
+  const char* name = link_->data().fms.event_name;
+  return {name, strnlen(name, driver_station::kMaxEventNameLength)};
+}
+
+std::uint8_t DriverStation::replay_number() const noexcept {
+  if (link_ == nullptr) return 0;
+  return link_->data().fms.replay_number;
+}
+
+float DriverStation::match_time_s() const noexcept {
+  if (link_ == nullptr) return 0.0f;
+  const float time_s = link_->data().fms.match_time_s;
+  return std::isfinite(time_s) ? time_s : 0.0f;
+}
+
 Joystick DriverStation::joystick(std::size_t port) const {
   if (port >= driver_station::kMaxJoysticks) {
     throw std::out_of_range("no Driver Station joystick port " +

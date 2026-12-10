@@ -187,6 +187,19 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "driver_station_fms_test",
+    size = "small",
+    srcs = ["driver_station_fms_test.cc"],
+    deps = [
+        ":devices",
+        ":testing",
+        "//talOS/driver_station",
+        "//talOS/node:testing",
+        "@googletest//:gtest_main",
+    ],
+)
+
 talos_messages(
     name = "target_test_message",
     srcs = ["target_test_message.fbs"],

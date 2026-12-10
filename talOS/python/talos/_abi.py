@@ -9,7 +9,7 @@ import math
 import os
 import threading
 
-_EXPECTED_ABI_VERSION = 44
+_EXPECTED_ABI_VERSION = 45
 _LIBRARIES = ("libtalos_node_testing.so", "libtalos_node.so")
 
 c_int8, c_uint8, c_int16 = (ctypes.c_int8, ctypes.c_uint8, ctypes.c_int16)
@@ -56,6 +56,8 @@ DS_MAX_JOYSTICKS = 6
 DS_MAX_AXES = 12
 DS_MAX_POVS = 4
 DS_NAME_LENGTH = 32
+DS_GAME_MESSAGE_LENGTH = 32
+DS_EVENT_NAME_LENGTH = 32
 DS_ATTACHED = 1 << 0
 DS_FMS_ATTACHED = 1 << 1
 DS_ENABLED = 1 << 2
@@ -66,6 +68,10 @@ DS_ESTOP = 1 << 6
 ALLIANCE_UNKNOWN = 0
 ALLIANCE_RED = 1
 ALLIANCE_BLUE = 2
+MATCH_TYPE_NONE = 0
+MATCH_TYPE_PRACTICE = 1
+MATCH_TYPE_QUALIFICATION = 2
+MATCH_TYPE_ELIMINATION = 3
 POSITION_PHASE_UNHOMED = 0
 POSITION_PHASE_HOMING = 1
 POSITION_PHASE_READY = 2
@@ -142,10 +148,23 @@ class DriverStation(ctypes.Structure):
                 ("joysticks", Joystick * DS_MAX_JOYSTICKS)]
 
 
+class FmsData(ctypes.Structure):
+    _fields_ = [("match_type", c_int32), ("match_number", c_int32),
+                ("replay_number", c_int32), ("match_time_s", c_float),
+                ("game_specific_message",
+                 ctypes.c_char * DS_GAME_MESSAGE_LENGTH),
+                ("event_name", ctypes.c_char * DS_EVENT_NAME_LENGTH)]
+
+
 class DriverStationPacket(ctypes.Structure):
     _fields_ = [("flags", c_uint32), ("alliance", c_int32),
                 ("station", c_int32), ("match_time_s", c_float),
-                ("joysticks", Joystick * DS_MAX_JOYSTICKS)]
+                ("joysticks", Joystick * DS_MAX_JOYSTICKS),
+                ("match_type", c_int32), ("match_number", c_int32),
+                ("replay_number", c_int32),
+                ("game_specific_message",
+                 ctypes.c_char * DS_GAME_MESSAGE_LENGTH),
+                ("event_name", ctypes.c_char * DS_EVENT_NAME_LENGTH)]
 
 
 class PositionMechanismState(ctypes.Structure):
@@ -258,6 +277,7 @@ _SIGNATURES = {
     "talos_encoder_sample": (c_int32, [c_void_p, c_int64, _P(Sample)]),
     "talos_driver_station": (c_int32, [c_void_p, CALLBACK, c_void_p]),
     "talos_driver_station_read": (c_int32, [c_void_p, _P(DriverStation)]),
+    "talos_driver_station_fms": (c_int32, [c_void_p, _P(FmsData)]),
     "talos_target_open": (c_int64, [c_void_p, c_uint32, c_uint32,
                                     _P(Schema)]),
     "talos_target_get": (c_int32, [c_void_p, c_int64, c_void_p,

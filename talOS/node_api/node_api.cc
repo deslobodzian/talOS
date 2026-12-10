@@ -40,13 +40,6 @@ thread_local std::string g_session_dir;
 using detail::HardwareAccess;
 using detail::NodeAccess;
 
-std::function<void()> Callback(TalosCallback fn, void* user, const char* what) {
-  if (fn == nullptr) {
-    throw std::invalid_argument(std::string{what} + " is NULL");
-  }
-  return [fn, user, what] { Check(fn(user), what); };
-}
-
 HardwareLink& EnsureLink(TalosNode* node) {
   return AsNode(node).extension<HardwareLink>();
 }
@@ -116,6 +109,10 @@ static_assert(TALOS_DS_MAX_JOYSTICKS == driver_station::kMaxJoysticks);
 static_assert(TALOS_DS_MAX_AXES == driver_station::kMaxAxes);
 static_assert(TALOS_DS_MAX_POVS == driver_station::kMaxPovs);
 static_assert(TALOS_DS_NAME_LENGTH == driver_station::kMaxNameLength);
+static_assert(TALOS_DS_GAME_MESSAGE_LENGTH ==
+              driver_station::kMaxGameMessageLength);
+static_assert(TALOS_DS_EVENT_NAME_LENGTH ==
+              driver_station::kMaxEventNameLength);
 constexpr bool SameFlag(std::uint32_t abi, driver_station::DsFlags flag) {
   return abi == static_cast<std::uint32_t>(flag);
 }
@@ -134,6 +131,18 @@ static_assert(
     SameAlliance(TALOS_ALLIANCE_UNKNOWN, driver_station::Alliance::kUnknown) &&
     SameAlliance(TALOS_ALLIANCE_RED, driver_station::Alliance::kRed) &&
     SameAlliance(TALOS_ALLIANCE_BLUE, driver_station::Alliance::kBlue));
+constexpr bool SameMatchType(std::int32_t abi,
+                             driver_station::MatchType match_type) {
+  return abi == static_cast<std::int32_t>(match_type);
+}
+static_assert(SameMatchType(TALOS_MATCH_TYPE_NONE,
+                            driver_station::MatchType::kNone) &&
+              SameMatchType(TALOS_MATCH_TYPE_PRACTICE,
+                            driver_station::MatchType::kPractice) &&
+              SameMatchType(TALOS_MATCH_TYPE_QUALIFICATION,
+                            driver_station::MatchType::kQualification) &&
+              SameMatchType(TALOS_MATCH_TYPE_ELIMINATION,
+                            driver_station::MatchType::kElimination));
 
 // Every struct this ABI passes, field by field, as talOS/python/talos/_abi.py
 // mirrors it with ctypes: talos_test.py reads these lines and checks the
@@ -185,12 +194,24 @@ static_assert(offsetof(TalosDriverStation, alliance) == 28);
 static_assert(offsetof(TalosDriverStation, station) == 32);
 static_assert(offsetof(TalosDriverStation, match_time_s) == 40);
 static_assert(offsetof(TalosDriverStation, joysticks) == 48);
-static_assert(sizeof(TalosDriverStationPacket) == 712);
+static_assert(sizeof(TalosFmsData) == 80);
+static_assert(offsetof(TalosFmsData, match_type) == 0);
+static_assert(offsetof(TalosFmsData, match_number) == 4);
+static_assert(offsetof(TalosFmsData, replay_number) == 8);
+static_assert(offsetof(TalosFmsData, match_time_s) == 12);
+static_assert(offsetof(TalosFmsData, game_specific_message) == 16);
+static_assert(offsetof(TalosFmsData, event_name) == 48);
+static_assert(sizeof(TalosDriverStationPacket) == 788);
 static_assert(offsetof(TalosDriverStationPacket, flags) == 0);
 static_assert(offsetof(TalosDriverStationPacket, alliance) == 4);
 static_assert(offsetof(TalosDriverStationPacket, station) == 8);
 static_assert(offsetof(TalosDriverStationPacket, match_time_s) == 12);
 static_assert(offsetof(TalosDriverStationPacket, joysticks) == 16);
+static_assert(offsetof(TalosDriverStationPacket, match_type) == 712);
+static_assert(offsetof(TalosDriverStationPacket, match_number) == 716);
+static_assert(offsetof(TalosDriverStationPacket, replay_number) == 720);
+static_assert(offsetof(TalosDriverStationPacket, game_specific_message) == 724);
+static_assert(offsetof(TalosDriverStationPacket, event_name) == 756);
 static_assert(sizeof(TalosMotorRequest) == 24);
 static_assert(offsetof(TalosMotorRequest, mode) == 0);
 static_assert(offsetof(TalosMotorRequest, slot) == 4);
@@ -224,26 +245,6 @@ static_assert(offsetof(TalosRollerWithSensorState, has_piece) == 4);
 static_assert(offsetof(TalosRollerWithSensorState, sensor_connected) == 8);
 static_assert(offsetof(TalosRollerWithSensorState, driving) == 12);
 static_assert(offsetof(TalosRollerWithSensorState, output_v) == 16);
-
-TalosJoystick JoystickOf(const Joystick& joystick) {
-  TalosJoystick out{};
-  out.connected = joystick.connected();
-  out.axis_count = joystick.axis_count();
-  out.button_count = joystick.button_count();
-  out.pov_count = joystick.pov_count();
-  for (int n = 1; n <= 32; ++n) {
-    if (joystick.button(n)) out.buttons |= 1u << (n - 1);
-  }
-  for (int i = 0; i < TALOS_DS_MAX_AXES; ++i) {
-    out.axes[i] = static_cast<float>(joystick.axis(i));
-  }
-  for (int i = 0; i < TALOS_DS_MAX_POVS; ++i) out.povs[i] = joystick.pov(i);
-  const std::string_view name = joystick.name();
-  if (!name.empty()) {
-    std::memcpy(out.name, name.data(), std::min(name.size(), sizeof out.name));
-  }
-  return out;
-}
 
 void Fill(TalosParam& out, detail::ParamValue value) {
   std::visit(
@@ -921,45 +922,6 @@ int32_t talos_encoder_sample(TalosNode* node, int64_t index, TalosSample* out) {
     o.valid = s.valid;
     o.position = s.position_rot;
     o.velocity = s.velocity_rps;
-    return TALOS_OK;
-  });
-}
-
-// --- Driver Station ----------------------------------------------------------
-
-int32_t talos_driver_station(TalosNode* node, TalosCallback on_packet,
-                             void* user) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    std::function<void()> callback;
-    if (on_packet != nullptr) {
-      callback = Callback(on_packet, user, "Driver Station callback");
-    }
-    // The handle is a view; the subscription and the callback live on the
-    // node.
-    talos::DriverStation{AsNode(node), std::move(callback)};
-    return TALOS_OK;
-  });
-}
-
-int32_t talos_driver_station_read(TalosNode* node, TalosDriverStation* out) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    if (out == nullptr) throw std::invalid_argument("null TalosDriverStation");
-    const talos::DriverStation ds{AsNode(node)};
-    *out = TalosDriverStation{
-        .connected = ds.connected(),
-        .enabled = ds.enabled(),
-        .autonomous = ds.autonomous(),
-        .teleop = ds.teleop(),
-        .test = ds.test(),
-        .estop = ds.estop(),
-        .fms_attached = ds.fms_attached(),
-        .alliance = static_cast<int32_t>(ds.alliance()),
-        .station = ds.station(),
-        .match_time_s = ds.match_time(),
-    };
-    for (std::size_t port = 0; port < TALOS_DS_MAX_JOYSTICKS; ++port) {
-      out->joysticks[port] = JoystickOf(ds.joystick(port));
-    }
     return TALOS_OK;
   });
 }

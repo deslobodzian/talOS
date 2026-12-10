@@ -53,6 +53,15 @@ struct TeleopDriveInput {
   // Optional per-packet angular velocity override (e.g., snap-to-angle or
   // vision aim-assist). Re-arms heading hold settling while active.
   std::optional<double> omega_override_radps;
+  // True when driving from the Red Alliance station. Applied only in field
+  // frame with a Blue-origin field-aligned heading (heading_override_rad
+  // before any manual rezero, or after SyncFieldFrame()), rotating driver
+  // forward/left by +pi (-vx, -vy) so pushing away from the Red wall drives
+  // toward field -X. Ignored in gyro-relative and robot-relative modes.
+  bool alliance_red{false};
+  // Optional Blue-origin field heading override in radians (e.g., from
+  // /pose_estimator/state). Non-finite values fail closed and release.
+  std::optional<double> heading_override_rad;
 };
 
 struct TeleopDriveCommand {
@@ -85,6 +94,11 @@ class TeleopDrive {
   // Disarms the operator and emits one falling-edge lane release if active.
   TeleopDriveCommand Stop();
 
+  // Marks field-oriented driving as aligned to the Blue-origin field frame
+  // (clearing any manual rezero) so alliance_red rotates driver forward/left
+  // by +pi even when using /drivetrain/state gyro heading.
+  void SyncFieldFrame(double field_yaw_offset_rad = 0.0);
+
   // Exposes OperatorArming so the robot node can construct TargetLanes after
   // TeleopDrive (preserving drain ordering).
   talos::OperatorArming& arming() { return arming_; }
@@ -93,15 +107,24 @@ class TeleopDrive {
   bool armed() const { return arming_.armed(); }
   DriveFrame frame() const { return frame_.frame(); }
   bool fresh_heading() const;
-  double yaw_rad() const { return yaw_rad_; }
+  double yaw_rad() const {
+    return have_heading_override_ ? heading_override_rad_ : yaw_rad_;
+  }
   double max_linear_mps() const { return max_linear_mps_; }
   double max_angular_radps() const { return max_angular_radps_; }
   double deadband_frac() const { return shaper_.deadband_frac; }
+  double translation_exponent() const { return shaper_.translation_exponent; }
+  double rotation_exponent() const { return shaper_.rotation_exponent; }
+  double turn_stopped_radps() const {
+    return heading_hold_.turn_stopped_radps();
+  }
 
  private:
   [[noreturn]] static void BadParameter(const talos::Node& node,
                                         const char* key, const char* problem);
   static double PositiveParam(const talos::Node& node, const char* key,
+                              double fallback);
+  static double ExponentParam(const talos::Node& node, const char* key,
                               double fallback);
   static double DeadbandParam(const talos::Node& node);
   static double HeadingHoldGainParam(const talos::Node& node);
@@ -126,6 +149,10 @@ class TeleopDrive {
   double measured_omega_radps_{0.0};
   talos::Time heading_at_{};
   bool have_heading_{false};
+  double heading_override_rad_{0.0};
+  talos::Time heading_override_at_{};
+  bool have_heading_override_{false};
+  bool using_heading_override_{false};
   bool rezero_was_pressed_{false};
   // True initially so the first unarmed/disabled transition emits one release.
   bool commanding_{true};

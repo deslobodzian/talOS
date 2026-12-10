@@ -17,6 +17,76 @@
 namespace driver {
 
 inline constexpr double kDefaultTurnStoppedRadps = 0.1;
+inline constexpr double kDefaultSnapDeadbandRad = 0.02;
+
+// Computes a clamped proportional angular velocity (rad/s) to snap from
+// current_yaw_rad to target_yaw_rad along the shortest wrapped path. Returns
+// 0.0 inside deadband_rad or if any input or gain is non-finite / out of
+// bounds (kp < 0, max_omega_radps <= 0, deadband_rad < 0). Zero allocations.
+inline double ComputeSnapOmegaRadps(double target_yaw_rad,
+                                    double current_yaw_rad,
+                                    double kp_radps_per_rad,
+                                    double max_omega_radps,
+                                    double deadband_rad = 0.0) noexcept {
+  if (!std::isfinite(target_yaw_rad) || !std::isfinite(current_yaw_rad) ||
+      !std::isfinite(kp_radps_per_rad) || kp_radps_per_rad < 0.0 ||
+      !std::isfinite(max_omega_radps) || max_omega_radps <= 0.0 ||
+      !std::isfinite(deadband_rad) || deadband_rad < 0.0) {
+    return 0.0;
+  }
+  const double error_rad =
+      talos::geometry::WrapAngle(target_yaw_rad - current_yaw_rad);
+  if (std::abs(error_rad) <= deadband_rad) return 0.0;
+  return std::clamp(kp_radps_per_rad * error_rad, -max_omega_radps,
+                    max_omega_radps);
+}
+
+// Zero-allocation snap-to-angle controller wrapping ComputeSnapOmegaRadps for
+// one-line TeleopDriveInput::omega_override_radps wiring.
+class SnapToAngleController {
+ public:
+  SnapToAngleController(double kp_radps_per_rad, double max_omega_radps,
+                        double deadband_rad = kDefaultSnapDeadbandRad)
+      : kp_radps_per_rad_{kp_radps_per_rad},
+        max_omega_radps_{max_omega_radps},
+        deadband_rad_{deadband_rad} {
+    if (!std::isfinite(kp_radps_per_rad_) || kp_radps_per_rad_ < 0.0) {
+      throw std::invalid_argument(
+          "SnapToAngleController kp must be finite and >= 0");
+    }
+    if (!std::isfinite(max_omega_radps_) || max_omega_radps_ <= 0.0) {
+      throw std::invalid_argument(
+          "SnapToAngleController max_omega_radps must be finite and > 0");
+    }
+    if (!std::isfinite(deadband_rad_) || deadband_rad_ < 0.0) {
+      throw std::invalid_argument(
+          "SnapToAngleController deadband_rad must be finite and >= 0");
+    }
+  }
+
+  double Compute(double target_yaw_rad, double current_yaw_rad) const noexcept {
+    return ComputeSnapOmegaRadps(target_yaw_rad, current_yaw_rad,
+                                 kp_radps_per_rad_, max_omega_radps_,
+                                 deadband_rad_);
+  }
+
+  bool AtTarget(double target_yaw_rad, double current_yaw_rad) const noexcept {
+    if (!std::isfinite(target_yaw_rad) || !std::isfinite(current_yaw_rad)) {
+      return false;
+    }
+    return std::abs(talos::geometry::WrapAngle(
+               target_yaw_rad - current_yaw_rad)) <= deadband_rad_;
+  }
+
+  double kp() const noexcept { return kp_radps_per_rad_; }
+  double max_omega_radps() const noexcept { return max_omega_radps_; }
+  double deadband_rad() const noexcept { return deadband_rad_; }
+
+ private:
+  double kp_radps_per_rad_{0.0};
+  double max_omega_radps_{0.0};
+  double deadband_rad_{kDefaultSnapDeadbandRad};
+};
 
 class HeadingHold {
  public:
@@ -71,6 +141,7 @@ class HeadingHold {
   bool settling() const { return settling_; }
   double hold_yaw_rad() const { return hold_yaw_rad_; }
   double gain_radps() const { return gain_radps_; }
+  double turn_stopped_radps() const { return turn_stopped_radps_; }
 
  private:
   double gain_radps_{0.0};

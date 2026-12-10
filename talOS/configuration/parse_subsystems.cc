@@ -145,11 +145,18 @@ std::vector<TeleopBinding> ParseTeleop(const toml::table& sub_tbl,
     if (entry == nullptr) {
       throw std::invalid_argument(entry_where + " must be a table");
     }
+    static constexpr std::array<std::string_view, 14> kBindingKeys = {
+        "button",        "axis",
+        "port",          "pov",
+        "pov_index",     "on_toggle",
+        "while_held",    "on_press",
+        "field",         "scale",
+        "deadband_frac", "threshold",
+        "radio_group",   "modifier_button",
+    };
     for (auto&& [k, v] : *entry) {
       const std::string_view ks = k.str();
-      if (ks != "button" && ks != "axis" && ks != "port" && ks != "pov" &&
-          ks != "pov_index" && ks != "on_toggle" && ks != "while_held" &&
-          ks != "field" && ks != "scale" && ks != "deadband_frac") {
+      if (std::ranges::find(kBindingKeys, ks) == kBindingKeys.end()) {
         throw std::invalid_argument(entry_where + " unknown key '" +
                                     std::string(ks) + "'");
       }
@@ -167,6 +174,10 @@ std::vector<TeleopBinding> ParseTeleop(const toml::table& sub_tbl,
     TeleopBinding b;
     if (entry->contains("pov_index") && !has_pov) {
       throw std::invalid_argument(entry_where + ".pov_index requires 'pov'");
+    }
+    const bool has_threshold = entry->contains("threshold");
+    if (has_threshold && !has_axis) {
+      throw std::invalid_argument(entry_where + ".threshold requires 'axis'");
     }
     if (has_pov) {
       const auto angle = (*entry)["pov"].value<int64_t>();
@@ -201,11 +212,46 @@ std::vector<TeleopBinding> ParseTeleop(const toml::table& sub_tbl,
       }
       b.port = static_cast<int>(*p);
     }
-    if (has_button || has_pov) {
+    if (has_axis) {
+      const auto& a_node = (*entry)["axis"];
+      if (!a_node.is_integer()) {
+        throw std::invalid_argument(
+            entry_where + ".axis must be an integer in [0, " +
+            std::to_string(driver_station::kMaxAxes - 1) + "]");
+      }
+      const auto a = a_node.value<int64_t>();
+      if (!a || *a < 0 ||
+          *a >= static_cast<int64_t>(driver_station::kMaxAxes)) {
+        throw std::invalid_argument(
+            entry_where + ".axis must be an integer in [0, " +
+            std::to_string(driver_station::kMaxAxes - 1) + "]");
+      }
+      b.axis = static_cast<int>(*a);
+      if (has_threshold) {
+        const auto& th = (*entry)["threshold"];
+        if (!th.is_floating_point() && !th.is_integer()) {
+          throw std::invalid_argument(entry_where +
+                                      ".threshold must be a number");
+        }
+        const double t = th.is_floating_point()
+                             ? th.as_floating_point()->get()
+                             : static_cast<double>(th.as_integer()->get());
+        // Negated range check refuses NaN and +/-Inf as well.
+        if (!(t >= -1.0 && t <= 1.0) || t == 0.0) {
+          throw std::invalid_argument(
+              entry_where +
+              ".threshold must be finite, non-zero, and in [-1.0, 1.0]");
+        }
+        b.threshold = t;
+      }
+    }
+    const bool is_digital = has_button || has_pov || has_threshold;
+    if (is_digital) {
       for (const char* forbidden : {"field", "scale", "deadband_frac"}) {
         if (entry->contains(forbidden)) {
-          throw std::invalid_argument(entry_where +
-                                      " button binding cannot have axis keys");
+          throw std::invalid_argument(
+              entry_where +
+              " button/trigger binding cannot have proportional axis keys");
         }
       }
       if (has_button) {
@@ -224,39 +270,70 @@ std::vector<TeleopBinding> ParseTeleop(const toml::table& sub_tbl,
         }
         b.button = static_cast<int>(*btn);
       }
-      if (entry->contains("while_held") == entry->contains("on_toggle")) {
-        throw std::invalid_argument(
-            entry_where + " requires exactly one of while_held/on_toggle");
+      if (entry->contains("modifier_button")) {
+        const auto& m_node = (*entry)["modifier_button"];
+        if (!m_node.is_integer()) {
+          throw std::invalid_argument(
+              entry_where + ".modifier_button must be an integer in [1, " +
+              std::to_string(driver_station::kMaxButtons) + "]");
+        }
+        const auto mod = m_node.value<int64_t>();
+        if (!mod || *mod < 1 ||
+            *mod > static_cast<int64_t>(driver_station::kMaxButtons)) {
+          throw std::invalid_argument(
+              entry_where + ".modifier_button must be an integer in [1, " +
+              std::to_string(driver_station::kMaxButtons) + "]");
+        }
+        b.modifier_button = static_cast<int>(*mod);
       }
-      const std::string action =
-          entry->contains("on_toggle") ? "on_toggle" : "while_held";
-      auto& assignments = action == "on_toggle" ? b.on_toggle : b.while_held;
+      const bool has_while_held = entry->contains("while_held");
+      const bool has_on_toggle = entry->contains("on_toggle");
+      const bool has_on_press = entry->contains("on_press");
+      if (static_cast<int>(has_while_held) + static_cast<int>(has_on_toggle) +
+              static_cast<int>(has_on_press) !=
+          1) {
+        throw std::invalid_argument(
+            entry_where +
+            " requires exactly one of while_held/on_toggle/on_press");
+      }
+      if (entry->contains("radio_group")) {
+        if (!has_on_toggle) {
+          throw std::invalid_argument(entry_where +
+                                      ".radio_group requires 'on_toggle'");
+        }
+        const auto rg = (*entry)["radio_group"].value_exact<std::string>();
+        if (!rg) {
+          throw std::invalid_argument(entry_where +
+                                      ".radio_group must be a string");
+        }
+        if (auto problem =
+                introspect::naming::CheckSegmentName(*rg, "radio_group")) {
+          throw std::invalid_argument(entry_where +
+                                      ".radio_group: " + *problem);
+        }
+        b.radio_group = *rg;
+      }
+      const std::string action = has_on_toggle  ? "on_toggle"
+                                 : has_on_press ? "on_press"
+                                                : "while_held";
+      auto& assignments = has_on_toggle  ? b.on_toggle
+                          : has_on_press ? b.on_press
+                                         : b.while_held;
       const auto* wh = (*entry)[action].as_table();
       if (wh == nullptr || wh->empty()) {
         throw std::invalid_argument(entry_where + "." + action +
                                     " must be a non-empty table");
       }
       assignments = ParseTeleopAssignments(*wh, entry_where + "." + action);
-    }
-    if (has_axis) {
-      if (entry->contains("while_held") || entry->contains("on_toggle")) {
-        throw std::invalid_argument(entry_where +
-                                    " axis binding cannot have action tables");
+    } else {
+      for (const char* forbidden : {"while_held", "on_toggle", "on_press",
+                                    "radio_group", "modifier_button"}) {
+        if (entry->contains(forbidden)) {
+          throw std::invalid_argument(
+              entry_where +
+              " proportional axis binding cannot have digital action keys");
+        }
       }
-      const auto& a_node = (*entry)["axis"];
-      if (!a_node.is_integer()) {
-        throw std::invalid_argument(
-            entry_where + ".axis must be an integer in [0, " +
-            std::to_string(driver_station::kMaxAxes - 1) + "]");
-      }
-      const auto a = a_node.value<int64_t>();
-      if (!a || *a < 0 ||
-          *a >= static_cast<int64_t>(driver_station::kMaxAxes)) {
-        throw std::invalid_argument(
-            entry_where + ".axis must be an integer in [0, " +
-            std::to_string(driver_station::kMaxAxes - 1) + "]");
-      }
-      b.axis = static_cast<int>(*a);
       if (!entry->contains("field")) {
         throw std::invalid_argument(entry_where +
                                     " axis binding missing 'field'");

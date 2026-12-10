@@ -496,6 +496,16 @@ TEST(Driver, BadParameterFailsConstruction) {
       // nanosecond count holds (it used to overflow the conversion).
       {"heading_timeout_s", "heading_timeout_s = 0.2"},
       {"heading_timeout_s", "heading_timeout_s = 1e300"},
+      {"translation_exponent", "translation_exponent = 0.5"},
+      {"translation_exponent", "translation_exponent = nan"},
+      {"translation_exponent", "translation_exponent = 1.0", false},
+      {"rotation_exponent", "rotation_exponent = 0.99"},
+      {"rotation_exponent", "rotation_exponent = inf"},
+      {"rotation_exponent", "rotation_exponent = 2.0", false},
+      {"turn_stopped_radps", "turn_stopped_radps = 0.0"},
+      {"turn_stopped_radps", "turn_stopped_radps = -0.1"},
+      {"turn_stopped_radps", "turn_stopped_radps = nan"},
+      {"turn_stopped_radps", "turn_stopped_radps = 0.2", false},
   };
   for (const auto& row : rows) {
     SCOPED_TRACE(row.setting);
@@ -896,6 +906,158 @@ heading_hold_radps = 4.0
       LatestTarget<drivetrain::ChassisTarget>(sim, "drivetrain", "teleop");
   ASSERT_TRUE(released.has_value());
   EXPECT_EQ(released->active, 0);
+}
+
+// REQ-CONTRACT-18: TOML parameters override TeleopDriveOptions defaults for
+// stick exponents and heading-hold turn_stopped_radps.
+TEST(Driver, TomlConfiguresStickExponentsAndTurnStoppedThreshold) {
+  Harness harness{R"(
+deadband_frac = 0.1
+field_oriented = false
+translation_exponent = 2.0
+rotation_exponent = 3.0
+heading_hold_radps = 4.0
+turn_stopped_radps = 0.5
+)"};
+  // Halfway past deadband: raw = 0.55 -> deadbanded = 0.5 ->
+  // translation^2 = 0.25, rotation^3 = 0.125.
+  harness.Push(DsState(kTeleopEnabled, Stick(0.0f, -0.55f, -0.55f)));
+  EXPECT_NEAR(harness.chassis().vx_mps(), 0.25 * kMaxLinear, 1e-6);
+  EXPECT_NEAR(harness.chassis().omega_radps(), 0.125 * kMaxAngular, 1e-6);
+
+  // Heading hold settles once measured omega drops below 0.5 rad/s (higher
+  // than compiled default 0.1 rad/s).
+  harness.PublishHeading(1.0, true, 0.4);
+  harness.Push(DsState(kTeleopEnabled, Stick(0.0f, 0.0f, 0.0f)));
+  harness.PublishHeading(0.9, true, 0.0);
+  harness.Push(DsState(kTeleopEnabled, Stick(0.0f, 0.0f, 0.0f)));
+  EXPECT_NEAR(harness.chassis().omega_radps(), 4.0 * 0.1, 1e-6);
+}
+
+// Verifies alliance-aware field-oriented driving with Blue-origin
+// heading_override_rad (e.g. from /pose_estimator/state), explicit
+// SyncFieldFrame(), manual rezero override, SnapToAngle integration, and
+// fail-closed release on non-finite heading_override_rad.
+// REQ-SAFE-13, REQ-RT-06
+TEST(Driver, AllianceAwareHeadingOverrideSyncFieldFrameAndSnapToAngle) {
+  struct FieldDriver {
+    explicit FieldDriver(talos::Node& node)
+        : drive_{node},
+          chassis_{node, "drivetrain", "teleop", drive_.arming()},
+          ds_{node, [this] { OnDriver(); }} {}
+    void update() { drive_.OnTick(ds_.connected()).Apply(chassis_); }
+    void OnDriver() {
+      const talos::Joystick stick = ds_.joystick(0);
+      std::optional<double> omega_override;
+      if (snap_target_rad) {
+        omega_override =
+            ComputeSnapOmegaRadps(*snap_target_rad, drive_.yaw_rad(), 4.0,
+                                  drive_.max_angular_radps(), 0.02);
+      }
+      drive_
+          .Step({
+              .ds_enabled = ds_.enabled(),
+              .ds_teleop = ds_.teleop(),
+              .stick_connected = stick.connected(),
+              .stick = {-stick.axis(1), -stick.axis(0), -stick.axis(2)},
+              .rezero_pressed = stick.button(1),
+              .omega_override_radps = omega_override,
+              .alliance_red = ds_.alliance() == ds::Alliance::kRed,
+              .heading_override_rad = heading_override_rad,
+          })
+          .Apply(chassis_);
+    }
+    std::optional<double> heading_override_rad;
+    std::optional<double> snap_target_rad;
+    TeleopDrive drive_;
+    talos::TargetLane<drivetrain::ChassisTarget> chassis_;
+    talos::DriverStation ds_;
+  };
+
+  Sim sim = Sim::FromToml(R"(
+[robot]
+period_us = 5000
+command_timeout_us = 100000
+
+[subsystems.mechanism.motors.unused]
+can_id = 1
+
+[subsystems.driver]
+period_us = 20000
+deadband_frac = 0.05
+field_oriented = true
+)");
+  auto& drv = sim.add<FieldDriver>("driver");
+  SimHardware hw{sim};
+
+  auto push = [&](ds::Alliance alliance, const ds::JoystickData& stick) {
+    auto pkt = DsState(kTeleopEnabled, stick);
+    pkt.fms.alliance = alliance;
+    hw.set_driver_station(pkt);
+    sim.step(20ms);
+  };
+
+  // Arm with Red alliance and Blue-origin heading_override_rad = pi (robot
+  // facing away from Red wall, toward field -X). No /drivetrain/state needed.
+  drv.heading_override_rad = std::numbers::pi;
+  push(ds::Alliance::kRed, Stick(0, 0, 0));
+
+  // Push stick forward (away from Red wall) -> robot drives forward (+X).
+  push(ds::Alliance::kRed, Stick(0, -1.0f, 0));
+  auto lane =
+      LatestTarget<drivetrain::ChassisTarget>(sim, "drivetrain", "teleop");
+  ASSERT_TRUE(lane.has_value() && lane->active != 0);
+  EXPECT_NEAR(lane->message.vx_mps(), kMaxLinear, 1e-9);
+  EXPECT_NEAR(lane->message.vy_mps(), 0.0, 1e-9);
+
+  // Blue alliance with same robot yaw = pi: pushing forward (away from Blue
+  // wall = field +X) drives robot backward (-X).
+  push(ds::Alliance::kBlue, Stick(0, -1.0f, 0));
+  lane = LatestTarget<drivetrain::ChassisTarget>(sim, "drivetrain", "teleop");
+  ASSERT_TRUE(lane.has_value() && lane->active != 0);
+  EXPECT_NEAR(lane->message.vx_mps(), -kMaxLinear, 1e-9);
+  EXPECT_NEAR(lane->message.vy_mps(), 0.0, 1e-9);
+
+  // SnapToAngle toward -pi/2 from yaw = pi -> shortest wrapped error = +pi/2
+  // -> clamped to +max_angular_radps (4.0 * pi/2 = 6.28 > 6.0 -> 6.0).
+  drv.snap_target_rad = -kQuarterTurnRad;
+  push(ds::Alliance::kRed, Stick(0, 0, 0));
+  lane = LatestTarget<drivetrain::ChassisTarget>(sim, "drivetrain", "teleop");
+  ASSERT_TRUE(lane.has_value() && lane->active != 0);
+  EXPECT_NEAR(lane->message.omega_radps(), kMaxAngular, 1e-9);
+  drv.snap_target_rad.reset();
+
+  // Manual rezero at yaw = pi/2 on Red alliance makes robot's current heading
+  // driver-forward (+X in robot frame).
+  drv.heading_override_rad = kQuarterTurnRad;
+  push(ds::Alliance::kRed, Stick(0, -1.0f, 0, 1));
+  lane = LatestTarget<drivetrain::ChassisTarget>(sim, "drivetrain", "teleop");
+  ASSERT_TRUE(lane.has_value() && lane->active != 0);
+  EXPECT_NEAR(lane->message.vx_mps(), kMaxLinear, 1e-9);
+  EXPECT_NEAR(lane->message.vy_mps(), 0.0, 1e-9);
+
+  // Explicit SyncFieldFrame() re-enables Blue-origin alliance flip on gyro
+  // heading even without heading_override_rad.
+  push(ds::Alliance::kRed, Stick(0, 0, 0));
+  drv.heading_override_rad.reset();
+  drv.drive_.SyncFieldFrame();
+  sim.publish(
+      drivetrain::topics::kState,
+      drivetrain::DrivetrainState{
+          0, true, true, true, 0, 0, 0, std::numbers::pi, {}, {}, {}, {}});
+  push(ds::Alliance::kRed, Stick(0, 0, 0));
+  push(ds::Alliance::kRed, Stick(0, -1.0f, 0));
+  lane = LatestTarget<drivetrain::ChassisTarget>(sim, "drivetrain", "teleop");
+  ASSERT_TRUE(lane.has_value() && lane->active != 0);
+  EXPECT_NEAR(lane->message.vx_mps(), kMaxLinear, 1e-9);
+  EXPECT_NEAR(lane->message.vy_mps(), 0.0, 1e-9);
+
+  // Non-finite heading_override_rad fails closed and releases the lane.
+  drv.heading_override_rad = std::numeric_limits<double>::quiet_NaN();
+  push(ds::Alliance::kRed, Stick(0, -1.0f, 0));
+  lane = LatestTarget<drivetrain::ChassisTarget>(sim, "drivetrain", "teleop");
+  ASSERT_TRUE(lane.has_value());
+  EXPECT_EQ(lane->active, 0);
 }
 
 }  // namespace

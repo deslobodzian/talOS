@@ -188,6 +188,7 @@ _ENUM_PREFIXES = {
     ("TALOS_ABI_INIT", "Wake"): "WAKE_",
     ("TALOS_ABI_DEVICES", "Mode"): "MODE_",
     ("TALOS_ABI_DEVICES", "Alliance"): "ALLIANCE_",
+    ("TALOS_ABI_DEVICES", "MatchType"): "MATCH_TYPE_",
     ("TALOS_ABI_DEVICES", "ArmingInputKind"): "ARMING_INPUT_",
     ("TALOS_ABI_DEVICES", "DynamicCompareOp"): "DYNAMIC_COMPARE_",
     ("TALOS_ABI_MECHANISMS", "PositionPhase"): "POSITION_PHASE_",

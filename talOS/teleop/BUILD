@@ -117,3 +117,21 @@ cc_test(
         "@googletest//:gtest_main",
     ],
 )
+
+cc_test(
+    name = "teleop_bindings_test",
+    size = "small",
+    srcs = ["teleop_bindings_test.cc"],
+    deps = [
+        ":teleop",
+        "//talOS/devices",
+        "//talOS/devices:testing",
+        "//talOS/driver_station",
+        "//talOS/msgs:control",
+        "//talOS/node",
+        "//talOS/node:allocation_probe",
+        "//talOS/node:testing",
+        "//talOS/teleop/messages",
+        "@googletest//:gtest_main",
+    ],
+)

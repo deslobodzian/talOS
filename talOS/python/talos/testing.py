@@ -400,7 +400,10 @@ class SimHardware:
                            teleop=False, test=False, estop=False,
                            attached=True, fms_attached=False,
                            alliance=talos.Alliance.UNKNOWN, station=0,
-                           match_time=0.0, joysticks=()):
+                           match_time=0.0, match_time_s=None,
+                           match_type=talos.MatchType.NONE, match_number=0,
+                           replay_number=0, game_specific_message="",
+                           event_name="", joysticks=()):
         """The Driver Station packet to forward every period from now on.
 
             hw.set_driver_station(enabled=True, teleop=True,
@@ -413,6 +416,14 @@ class SimHardware:
             alliance, _abi.INT32_MIN, _abi.INT32_MAX, "alliance")
         station = _abi.check_int(
             station, _abi.INT32_MIN, _abi.INT32_MAX, "station")
+        match_type = _abi.check_int(
+            match_type, _abi.INT32_MIN, _abi.INT32_MAX, "match_type")
+        match_number = _abi.check_int(
+            match_number, _abi.INT32_MIN, _abi.INT32_MAX, "match_number")
+        replay_number = _abi.check_int(
+            replay_number, _abi.INT32_MIN, _abi.INT32_MAX, "replay_number")
+        effective_match_time = (match_time if match_time_s is None
+                                else match_time_s)
         flags = 0
         for on, flag in ((attached, _abi.DS_ATTACHED),
                          (fms_attached, _abi.DS_FMS_ATTACHED),
@@ -421,9 +432,14 @@ class SimHardware:
                          (teleop, _abi.DS_TELEOP), (test, _abi.DS_TEST),
                          (estop, _abi.DS_ESTOP)):
             flags |= flag if on else 0
-        packet = _abi.DriverStationPacket(flags=flags, alliance=alliance,
-                                          station=station,
-                                          match_time_s=match_time)
+        game_msg_bytes = _abi.encode(game_specific_message)[
+            :_abi.DS_GAME_MESSAGE_LENGTH - 1]
+        event_bytes = _abi.encode(event_name)[:_abi.DS_EVENT_NAME_LENGTH - 1]
+        packet = _abi.DriverStationPacket(
+            flags=flags, alliance=alliance, station=station,
+            match_time_s=effective_match_time, match_type=match_type,
+            match_number=match_number, replay_number=replay_number,
+            game_specific_message=game_msg_bytes, event_name=event_bytes)
         for port, stick in enumerate(joysticks):
             packet.joysticks[port] = _joystick(stick)
         _abi.ok(lib.talos_sim_hardware_set_driver_station(self._handle,

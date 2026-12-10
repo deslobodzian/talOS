@@ -21,7 +21,7 @@
 extern "C" {
 #endif
 
-#define TALOS_NODE_ABI_VERSION 44u
+#define TALOS_NODE_ABI_VERSION 45u
 
 enum {
   TALOS_OK = 0,
@@ -231,14 +231,9 @@ int32_t talos_hardware_age(TalosNode* node, int64_t* out_ns);
 // (talOS/devices/devices.h), TALOS_ERR on error.
 int32_t talos_hardware_output_interruptions(TalosNode* node, uint64_t* out);
 
-// One motor command for the flush after this update() (Motor::set_* /
-// stop). TALOS_MODE_TORQUE_CURRENT is Motor::set_torque_current: it fails,
-// naming the motor and the key, unless the motor's config allows the mode.
-// A nonzero ff_volts in a mode that carries no feedforward (neutral, duty
-// cycle, voltage, torque current) fails with TALOS_ERR, the motor unset.
-// Like talos_digital_output_set and talos_pwm_set, it fails (naming the
-// device) outside the node's update() callback: the flush sends neutral for
-// every output that update() did not set.
+// One motor command for the flush after update() (Motor::set_* / stop).
+// TORQUE_CURRENT requires foc=true and max_torque_current_a>0; nonzero
+// ff_volts fails in non-FF modes; fails outside update().
 int32_t talos_motor_set(TalosNode* node, int64_t index, int32_t mode,
                         double demand, double ff_volts, int32_t slot);
 // Monotonic per-device count of adjusted/neutralized motor setter calls.
@@ -255,10 +250,7 @@ int32_t talos_motor_hardware_index(TalosNode* node, int64_t index);
 int32_t talos_motor_rezero(TalosNode* node, int64_t index, double position_rot);
 int32_t talos_gyro_rezero(TalosNode* node, int64_t index, double yaw_rot);
 // Motor::zeroed / Gyro::zeroed: 1 while a rezero holds, 0 before one takes
-// and after one was dropped (a gateway boot change, a reset masking this
-// device in the next gateway State, or any reset across a sequence gap),
-// TALOS_ERR on error. A dropped motor zero holds position and motion-magic
-// demands neutral until talos_motor_rezero.
+// or after a boot/reset drop, TALOS_ERR on error.
 int32_t talos_motor_zeroed(TalosNode* node, int64_t index);
 int32_t talos_gyro_zeroed(TalosNode* node, int64_t index);
 int32_t talos_digital_output_set(TalosNode* node, int64_t index, int32_t value);
@@ -317,6 +309,8 @@ int32_t talos_encoder_sample(TalosNode* node, int64_t index, TalosSample* out);
 #define TALOS_DS_MAX_AXES 12
 #define TALOS_DS_MAX_POVS 4
 #define TALOS_DS_NAME_LENGTH 32
+#define TALOS_DS_GAME_MESSAGE_LENGTH 32
+#define TALOS_DS_EVENT_NAME_LENGTH 32
 
 enum {  // talos::driver_station::DsFlags
   TALOS_DS_ATTACHED = 1 << 0,
@@ -332,6 +326,13 @@ enum {  // talos::driver_station::Alliance
   TALOS_ALLIANCE_UNKNOWN = 0,
   TALOS_ALLIANCE_RED = 1,
   TALOS_ALLIANCE_BLUE = 2,
+};
+
+enum {  // talos::driver_station::MatchType
+  TALOS_MATCH_TYPE_NONE = 0,
+  TALOS_MATCH_TYPE_PRACTICE = 1,
+  TALOS_MATCH_TYPE_QUALIFICATION = 2,
+  TALOS_MATCH_TYPE_ELIMINATION = 3,
 };
 
 // One joystick port, as talos::Joystick reads it: axes past axis_count are
@@ -362,12 +363,22 @@ typedef struct TalosDriverStation {
   TalosJoystick joysticks[TALOS_DS_MAX_JOYSTICKS];
 } TalosDriverStation;
 
-// Takes a DriverStation handle on `node`: call while the factory runs.
-// `on_packet`, when not NULL, runs as each packet arrives.
+// FMS match metadata from talos::DriverStation.
+typedef struct TalosFmsData {
+  int32_t match_type;     // TALOS_MATCH_TYPE_*
+  int32_t match_number;   // 0..65535
+  int32_t replay_number;  // 0..255
+  float match_time_s;
+  char game_specific_message[TALOS_DS_GAME_MESSAGE_LENGTH];  // NUL-terminated
+  char event_name[TALOS_DS_EVENT_NAME_LENGTH];               // NUL-terminated
+} TalosFmsData;
+
+// Takes a DriverStation handle on `node` (call while the factory runs).
 int32_t talos_driver_station(TalosNode* node, TalosCallback on_packet,
                              void* user);
-// Fills `out` from the node's DriverStation, taken by talos_driver_station.
 int32_t talos_driver_station_read(TalosNode* node, TalosDriverStation* out);
+// Fills `out` with FMS match metadata from the node's DriverStation.
+int32_t talos_driver_station_fms(TalosNode* node, TalosFmsData* out);
 
 // --- target lanes (talos::Target, talos::TargetLane, OperatorArming) ------
 
@@ -386,13 +397,9 @@ int32_t talos_target_get(TalosNode* node, int64_t target, void* out,
 // error.
 const char* talos_target_source_name(TalosNode* node, int64_t target,
                                      int32_t source_index);
-// Opens the lane /<subsystem>/target/<source>. Call while the factory runs.
-// `arming`: an index from talos_operator_arming_open on this node, whose
-// lane sends go out as releases while it is not armed; negative for none.
-// Required (non-negative) whenever this node explicitly reads the Driver
-// Station (talos_driver_station, talos_driver_station_read, or direct
-// /hw/state/driver_station subscription) and `source` is in `subsystem`'s
-// teleop target policy (REQ-SAFE-14); otherwise startup and LintGraph refuse.
+// Opens /<subsystem>/target/<source> (factory only). `arming` is an
+// OperatorArming index (negative for none; required when reading DS on a
+// teleop-policy lane, REQ-SAFE-14).
 int64_t talos_target_lane_open(TalosNode* node, const char* subsystem,
                                const char* source, uint32_t message_bytes,
                                uint32_t alignment, const TalosSchema* schema,
@@ -495,21 +502,9 @@ int32_t talos_dynamic_actions_until_satisfied(const TalosNode* node,
                                               int64_t action_index);
 
 // --- mechanisms (talOS/mechanisms) -----------------------------------------
-//
-// PositionMechanism, VelocityMechanism and RollerWithSensor, each opened by
-// name on a node (call while the factory runs; the mechanism lives as long
-// as the node) and addressed by the index the open returns. Each call is the
-// C++ method of the same name: requests (set_goal, hold, stop, clear_fault)
-// and update fail, naming the mechanism, outside the node's update(), and
-// the open fails, naming the key, on a missing or invalid parameter; once
-// the mechanism's constructor has begun (any open but a NULL node or a NULL
-// or empty name), a failed open also fails the node's start, naming the
-// class, as a failed talos::detail::HostCppNode does. *_state
-// fills what the getters return now (as of the last update(), when they
-// change) and, for position and velocity, `message`, unless it is NULL, with
-// the control message state() returns (control::PositionState,
-// control::VelocityState); a `message_size` other than that message's size
-// is an error.
+// PositionMechanism, VelocityMechanism and RollerWithSensor opened by name in
+// the factory; requests/update fail outside update(); *_state fills getters
+// and optional control::PositionState/VelocityState `message`.
 
 enum {  // talos::mechanisms::PositionPhase
   TALOS_POSITION_PHASE_UNHOMED = 0,
@@ -731,6 +726,11 @@ typedef struct TalosDriverStationPacket {
   int32_t station;
   float match_time_s;
   TalosJoystick joysticks[TALOS_DS_MAX_JOYSTICKS];
+  int32_t match_type;     // TALOS_MATCH_TYPE_*
+  int32_t match_number;   // 0..65535
+  int32_t replay_number;  // 0..255
+  char game_specific_message[TALOS_DS_GAME_MESSAGE_LENGTH];
+  char event_name[TALOS_DS_EVENT_NAME_LENGTH];
 } TalosDriverStationPacket;
 int32_t talos_sim_hardware_set_driver_station(
     TalosSimHardware* hw, const TalosDriverStationPacket* packet);

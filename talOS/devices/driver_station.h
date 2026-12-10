@@ -4,6 +4,7 @@
 // talOS/devices/devices.h): Joystick and DriverStation.
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <string_view>
 
@@ -76,6 +77,15 @@ class DriverStation {
   // the byte as sent).
   int station() const;
   double match_time() const;  // seconds, as the DS counts
+
+  // FMS match metadata convenience getters (safe zero/empty defaults if
+  // unbound; string views are bounded by strnlen to their fixed buffer size).
+  std::string_view game_specific_message() const noexcept;
+  std::uint16_t match_number() const noexcept;
+  driver_station::MatchType match_type() const noexcept;
+  std::string_view event_name() const noexcept;
+  std::uint8_t replay_number() const noexcept;
+  float match_time_s() const noexcept;
 
   Joystick joystick(std::size_t port) const;  // port < kMaxJoysticks
 

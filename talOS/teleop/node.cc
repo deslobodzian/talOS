@@ -59,18 +59,36 @@ struct AxisFieldAction {
   reflection::BaseType base_type{reflection::BaseType::None};
 };
 
+enum class InputKind : std::uint8_t {
+  kButton,
+  kPov,
+  kAxisThreshold,
+  kAxisProportional,
+};
+
+enum class ActionKind : std::uint8_t {
+  kWhileHeld,
+  kOnToggle,
+  kOnPress,
+  kAxis,
+};
+
 struct PrecomputedBinding {
-  bool is_button{true};
+  InputKind input_kind{InputKind::kButton};
+  ActionKind action_kind{ActionKind::kWhileHeld};
   int port{0};
   int button{0};
+  int modifier_button{0};
   std::optional<int> pov;
   int pov_index{0};
-  bool on_toggle{false};
+  uint32_t radio_group_id{0};
   bool toggled{false};
   bool was_pressed{false};
+  bool active_this_tick{false};
   bool connected{false};
   std::vector<ButtonFieldAction> button_fields;
   int axis{0};
+  double threshold{0.0};
   double scale{1.0};
   double deadband_frac{0.0};
   AxisFieldAction axis_field;
@@ -90,10 +108,40 @@ struct SubsystemState {
   bool commanding{true};
 };
 
-bool Pressed(const PrecomputedBinding& binding, const talos::Joystick& stick) {
-  return binding.is_button &&
-         (binding.pov ? stick.pov(binding.pov_index) == *binding.pov
-                      : stick.button(binding.button));
+bool TriggerActive(const PrecomputedBinding& binding,
+                   const talos::Joystick& stick) noexcept {
+  switch (binding.input_kind) {
+    case InputKind::kButton:
+      return stick.button(binding.button);
+    case InputKind::kPov:
+      return binding.pov.has_value() &&
+             stick.pov(binding.pov_index) == *binding.pov;
+    case InputKind::kAxisThreshold: {
+      const double raw = stick.axis(binding.axis);
+      if (!std::isfinite(raw)) return false;
+      return binding.threshold > 0.0 ? raw >= binding.threshold
+                                     : raw <= binding.threshold;
+    }
+    case InputKind::kAxisProportional:
+      return false;
+  }
+  return false;
+}
+
+bool Pressed(const PrecomputedBinding& binding,
+             const talos::Joystick& stick) noexcept {
+  if (binding.input_kind == InputKind::kAxisProportional) return false;
+  if (binding.modifier_button > 0 && !stick.button(binding.modifier_button)) {
+    return false;
+  }
+  return TriggerActive(binding, stick);
+}
+
+const std::vector<std::pair<std::string, config::TeleopValue>>&
+DigitalAssignments(const config::TeleopBinding& binding) {
+  if (!binding.on_toggle.empty()) return binding.on_toggle;
+  if (!binding.on_press.empty()) return binding.on_press;
+  return binding.while_held;
 }
 
 }  // namespace
@@ -120,31 +168,50 @@ struct Teleop::Impl {
   }
 
   // First non-neutral connected bound input in config order, or kNone when
-  // every connected bound input is at rest: axes finite and inside their
-  // deadband (ArmingNeutral), buttons released, POVs centred (a bound POV
-  // held in another direction is not at rest). Zero allocations.
+  // every connected bound input is at rest: proportional axes finite and
+  // inside their deadband (ArmingNeutral), thresholded axis triggers finite
+  // and below threshold, buttons and chord modifiers released, POVs centred
+  // (a bound POV held in another direction is not at rest). Zero allocations.
   talos::ArmingBlocker FirstBlockingInput() const noexcept {
     for (const auto& sub : subsystems) {
       for (const auto& binding : sub.bindings) {
         const talos::Joystick stick = ds.joystick(binding.port);
         if (!stick.connected()) continue;
         const auto port = static_cast<std::int8_t>(binding.port);
-        if (binding.is_button) {
-          if (binding.pov) {
+        switch (binding.input_kind) {
+          case InputKind::kButton:
+            if (stick.button(binding.button)) {
+              return {talos::ArmingInputKind::kButton, port,
+                      static_cast<std::int16_t>(binding.button)};
+            }
+            break;
+          case InputKind::kPov:
             if (stick.pov(binding.pov_index) >= 0) {
               return {talos::ArmingInputKind::kPov, port,
                       static_cast<std::int16_t>(binding.pov_index)};
             }
-          } else if (stick.button(binding.button)) {
-            return {talos::ArmingInputKind::kButton, port,
-                    static_cast<std::int16_t>(binding.button)};
+            break;
+          case InputKind::kAxisThreshold: {
+            const double axis = stick.axis(binding.axis);
+            if (!std::isfinite(axis) || TriggerActive(binding, stick)) {
+              return {talos::ArmingInputKind::kAxis, port,
+                      static_cast<std::int16_t>(binding.axis)};
+            }
+            break;
           }
-        } else {
-          const double axis = stick.axis(binding.axis);
-          if (!ArmingNeutral(axis, binding.deadband_frac)) {
-            return {talos::ArmingInputKind::kAxis, port,
-                    static_cast<std::int16_t>(binding.axis)};
+          case InputKind::kAxisProportional: {
+            const double axis = stick.axis(binding.axis);
+            if (!ArmingNeutral(axis, binding.deadband_frac)) {
+              return {talos::ArmingInputKind::kAxis, port,
+                      static_cast<std::int16_t>(binding.axis)};
+            }
+            break;
           }
+        }
+        if (binding.modifier_button > 0 &&
+            stick.button(binding.modifier_button)) {
+          return {talos::ArmingInputKind::kButton, port,
+                  static_cast<std::int16_t>(binding.modifier_button)};
         }
       }
     }
@@ -232,6 +299,15 @@ struct Teleop::Impl {
       return id;
     };
 
+    std::map<std::string, uint32_t> radio_groups;
+    auto get_radio_group_id = [&](const std::string& name) -> uint32_t {
+      auto it = radio_groups.find(name);
+      if (it != radio_groups.end()) return it->second;
+      const uint32_t id = static_cast<uint32_t>(radio_groups.size()) + 1u;
+      radio_groups[name] = id;
+      return id;
+    };
+
     for (std::size_t i = 0; i < bindings.size(); ++i) {
       const auto& parsed_binding = bindings[i];
       const std::string entry_where = "[subsystems." + sub_name +
@@ -240,16 +316,45 @@ struct Teleop::Impl {
       PrecomputedBinding binding;
       binding.port = parsed_binding.port;
 
-      if (parsed_binding.button.has_value() || parsed_binding.pov.has_value()) {
-        binding.is_button = true;
-        binding.button = parsed_binding.button.value_or(0);
-        binding.pov = parsed_binding.pov;
-        binding.pov_index = parsed_binding.pov_index;
-        binding.on_toggle = !parsed_binding.on_toggle.empty();
-        const auto& assignments = binding.on_toggle ? parsed_binding.on_toggle
-                                                    : parsed_binding.while_held;
+      const bool is_threshold_axis = parsed_binding.axis.has_value() &&
+                                     parsed_binding.threshold.has_value();
+      if (parsed_binding.button.has_value() || parsed_binding.pov.has_value() ||
+          is_threshold_axis) {
+        if (parsed_binding.button.has_value()) {
+          binding.input_kind = InputKind::kButton;
+          binding.button = *parsed_binding.button;
+        } else if (parsed_binding.pov.has_value()) {
+          binding.input_kind = InputKind::kPov;
+          binding.pov = parsed_binding.pov;
+          binding.pov_index = parsed_binding.pov_index;
+        } else {
+          binding.input_kind = InputKind::kAxisThreshold;
+          binding.axis = *parsed_binding.axis;
+          binding.threshold = *parsed_binding.threshold;
+          if (!std::isfinite(binding.threshold) || binding.threshold == 0.0 ||
+              binding.threshold < -1.0 || binding.threshold > 1.0) {
+            throw std::invalid_argument(
+                entry_where +
+                ": threshold must be finite, non-zero, and in [-1.0, 1.0]");
+          }
+        }
+        binding.modifier_button = parsed_binding.modifier_button;
+        if (!parsed_binding.on_toggle.empty()) {
+          binding.action_kind = ActionKind::kOnToggle;
+          if (!parsed_binding.radio_group.empty()) {
+            binding.radio_group_id =
+                get_radio_group_id(parsed_binding.radio_group);
+          }
+        } else if (!parsed_binding.on_press.empty()) {
+          binding.action_kind = ActionKind::kOnPress;
+        } else {
+          binding.action_kind = ActionKind::kWhileHeld;
+        }
+        const auto& assignments = DigitalAssignments(parsed_binding);
         const std::string action_name =
-            binding.on_toggle ? ".on_toggle." : ".while_held.";
+            binding.action_kind == ActionKind::kOnToggle  ? ".on_toggle."
+            : binding.action_kind == ActionKind::kOnPress ? ".on_press."
+                                                          : ".while_held.";
         for (const auto& [fk, fv] : assignments) {
           const std::string field_where = entry_where + action_name + fk;
           const schema::ResolvedField rf =
@@ -271,7 +376,8 @@ struct Teleop::Impl {
               entry_where +
               ": binding must specify exactly one of button/axis/pov");
         }
-        binding.is_button = false;
+        binding.input_kind = InputKind::kAxisProportional;
+        binding.action_kind = ActionKind::kAxis;
         binding.axis = *parsed_binding.axis;
         binding.scale = parsed_binding.scale;
         // ParseTeleop, the only source of a binding, already refused a
@@ -320,10 +426,10 @@ struct Teleop::Impl {
       // always written when every binding writes it.
       const bool always_assigned = std::all_of(
           bindings.begin(), bindings.end(), [&](const auto& binding) {
-            if (binding.axis) return binding.field == path;
-            const auto& assignments = binding.on_toggle.empty()
-                                          ? binding.while_held
-                                          : binding.on_toggle;
+            if (binding.axis && !binding.threshold.has_value()) {
+              return binding.field == path;
+            }
+            const auto& assignments = DigitalAssignments(binding);
             return std::any_of(
                 assignments.begin(), assignments.end(),
                 [&](const auto& entry) { return entry.first == path; });
@@ -389,7 +495,9 @@ void Teleop::update() {
     for (auto& sub : s.subsystems) {
       for (auto& binding : sub.bindings) {
         binding.toggled = false;
-        // Seed edge history; a button held through rearm is not a press.
+        binding.active_this_tick = false;
+        // Seed edge history; a button/trigger held through rearm is not a
+        // press.
         binding.was_pressed = Pressed(binding, s.ds.joystick(binding.port));
       }
       if (sub.commanding) {
@@ -411,6 +519,7 @@ void Teleop::update() {
     if (!condition_ok) {
       for (auto& binding : sub.bindings) {
         binding.toggled = false;
+        binding.active_this_tick = false;
         binding.was_pressed = false;
       }
       if (sub.commanding) {
@@ -423,22 +532,59 @@ void Teleop::update() {
     std::copy(sub.defaults.begin(), sub.defaults.end(), sub.buffer.begin());
     std::fill(sub.field_set.begin(), sub.field_set.end(), 0);
 
-    bool any_live = false;
-    bool invalid_axis = false;
-    for (auto& b : sub.bindings) {
+    // Pass 1: update digital edges, toggles, and radio-group exclusions before
+    // applying field assignments, so toggling a later binding ON clears an
+    // earlier binding in the same radio_group before any field is written.
+    for (std::size_t idx = 0; idx < sub.bindings.size(); ++idx) {
+      auto& b = sub.bindings[idx];
+      if (b.action_kind == ActionKind::kAxis) continue;
       const auto stick = s.ds.joystick(b.port);
       if (!stick.connected()) {
         b.toggled = false;
         b.was_pressed = false;
+        b.active_this_tick = false;
         continue;
       }
-      if (b.is_button) {
-        const bool pressed = Pressed(b, stick);
-        if (b.on_toggle && !b.was_pressed && pressed) {
-          b.toggled = !b.toggled;
-        }
-        b.was_pressed = pressed;
-        if (b.on_toggle ? b.toggled : pressed) {
+      const bool pressed = Pressed(b, stick);
+      const bool rising = !b.was_pressed && pressed;
+      b.was_pressed = pressed;
+      switch (b.action_kind) {
+        case ActionKind::kWhileHeld:
+          b.active_this_tick = pressed;
+          break;
+        case ActionKind::kOnPress:
+          b.active_this_tick = rising;
+          break;
+        case ActionKind::kOnToggle:
+          if (rising) {
+            b.toggled = !b.toggled;
+            if (b.toggled && b.radio_group_id != 0) {
+              for (std::size_t j = 0; j < sub.bindings.size(); ++j) {
+                if (j != idx &&
+                    sub.bindings[j].radio_group_id == b.radio_group_id) {
+                  sub.bindings[j].toggled = false;
+                }
+              }
+            }
+          }
+          break;
+        case ActionKind::kAxis:
+          break;
+      }
+    }
+
+    // Pass 2: write live bindings in declaration order (first binding wins per
+    // field).
+    bool any_live = false;
+    bool invalid_axis = false;
+    for (auto& b : sub.bindings) {
+      const auto stick = s.ds.joystick(b.port);
+      if (!stick.connected()) continue;
+      if (b.action_kind != ActionKind::kAxis) {
+        const bool live = b.action_kind == ActionKind::kOnToggle
+                              ? b.toggled
+                              : b.active_this_tick;
+        if (live) {
           any_live = true;
           for (const auto& f : b.button_fields) {
             if (!sub.field_set[f.field_id]) {

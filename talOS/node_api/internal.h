@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -83,6 +84,14 @@ inline void Check(std::int32_t status, const char* what) {
   std::string message = std::string{what} + " failed";
   if (!LastError().empty()) message += ": " + LastError();
   throw std::runtime_error(message);
+}
+
+inline std::function<void()> Callback(TalosCallback fn, void* user,
+                                      const char* what) {
+  if (fn == nullptr) {
+    throw std::invalid_argument(std::string{what} + " is NULL");
+  }
+  return [fn, user, what] { Check(fn(user), what); };
 }
 
 // The caller builds and owns its object; the framework holds nothing.

@@ -449,6 +449,14 @@ class Alliance(enum.IntEnum):
     BLUE = _abi.ALLIANCE_BLUE
 
 
+class MatchType(enum.IntEnum):
+    """talos::driver_station::MatchType."""
+    NONE = _abi.MATCH_TYPE_NONE
+    PRACTICE = _abi.MATCH_TYPE_PRACTICE
+    QUALIFICATION = _abi.MATCH_TYPE_QUALIFICATION
+    ELIMINATION = _abi.MATCH_TYPE_ELIMINATION
+
+
 class Joystick:
     """One Driver Station joystick as a DriverStation saw it; a snapshot."""
 
@@ -518,6 +526,11 @@ class DriverStation(_OnNode):
         _abi.ok(lib.talos_driver_station_read(self._node, out))
         return out
 
+    def _read_fms(self):
+        out = _abi.FmsData()
+        _abi.ok(lib.talos_driver_station_fms(self._node, out))
+        return out
+
     connected = property(lambda self: bool(self._read().connected))
     enabled = property(lambda self: bool(self._read().enabled))
     autonomous = property(lambda self: bool(self._read().autonomous))
@@ -532,6 +545,15 @@ class DriverStation(_OnNode):
     # maps it before the C ABI copies it.
     station = property(lambda self: self._read().station)
     match_time = property(lambda self: self._read().match_time_s)  # seconds
+    match_time_s = property(lambda self: float(self._read_fms().match_time_s))
+    match_type = property(lambda self: MatchType(self._read_fms().match_type))
+    match_number = property(lambda self: int(self._read_fms().match_number))
+    replay_number = property(lambda self: int(self._read_fms().replay_number))
+    game_specific_message = property(
+        lambda self: self._read_fms().game_specific_message.decode(
+            errors="replace"))
+    event_name = property(
+        lambda self: self._read_fms().event_name.decode(errors="replace"))
 
     def joystick(self, port):
         if not 0 <= port < _abi.DS_MAX_JOYSTICKS:

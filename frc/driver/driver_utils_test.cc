@@ -142,5 +142,76 @@ TEST(FieldOrientedFrame, WaitsForNeutralOnHeadingDropAndRotatesByOffset) {
   EXPECT_DOUBLE_EQ(vy5, 0.0);
 }
 
+TEST(FieldOrientedFrame, RedAllianceFlipRotatesDriverForwardByPiInFieldFrame) {
+  FieldOrientedFrame frame{true};
+  frame.OnUnarmedStep(true, true, true);
+  frame.SyncFieldFrame();
+  EXPECT_TRUE(frame.field_aligned());
+  EXPECT_FALSE(frame.rezeroed());
+
+  // Robot facing away from Red wall (Blue-origin yaw = pi): pushing stick
+  // forward (+2, 0) on Red alliance drives robot forward (+2, 0).
+  const auto [vx_red, vy_red] =
+      frame.Resolve(2.0, 0.0, false, true, std::numbers::pi, true, true);
+  EXPECT_NEAR(vx_red, 2.0, 1e-12);
+  EXPECT_NEAR(vy_red, 0.0, 1e-12);
+
+  // Pushing stick left (0, +2) on Red alliance with yaw = pi drives robot
+  // left (0, +2).
+  const auto [vx_left, vy_left] =
+      frame.Resolve(0.0, 2.0, false, true, std::numbers::pi, true, true);
+  EXPECT_NEAR(vx_left, 0.0, 1e-12);
+  EXPECT_NEAR(vy_left, 2.0, 1e-12);
+
+  // Robot-relative override never flips even with flip_for_red = true.
+  const auto [vx_robot, vy_robot] =
+      frame.Resolve(2.0, 0.0, false, true, 0.0, false, true);
+  EXPECT_DOUBLE_EQ(vx_robot, 2.0);
+  EXPECT_DOUBLE_EQ(vy_robot, 0.0);
+
+  // Manual Rezero clears field_aligned so yaw_offset defines driver forward.
+  frame.Rezero(kQuarterTurnRad);
+  EXPECT_TRUE(frame.rezeroed());
+  EXPECT_FALSE(frame.field_aligned());
+}
+
+// --- SnapToAngle ------------------------------------------------------------
+
+TEST(SnapToAngle, WrapsShortestPathAppliesDeadbandClampsAndFailsClosed) {
+  // Shortest path across +/-pi: current = pi - 0.1, target = -pi + 0.1
+  // -> wrapped error = +0.2 rad -> omega = +0.8 rad/s.
+  EXPECT_NEAR(ComputeSnapOmegaRadps(-std::numbers::pi + 0.1,
+                                    std::numbers::pi - 0.1, 4.0, 6.0, 0.02),
+              0.8, 1e-12);
+
+  // Inside deadband returns exactly 0.0.
+  EXPECT_DOUBLE_EQ(ComputeSnapOmegaRadps(1.01, 1.0, 4.0, 6.0, 0.02), 0.0);
+
+  // Clamped to [-max_omega_radps, +max_omega_radps].
+  EXPECT_DOUBLE_EQ(ComputeSnapOmegaRadps(std::numbers::pi, 0.0, 10.0, 5.0, 0.0),
+                   5.0);
+  EXPECT_DOUBLE_EQ(ComputeSnapOmegaRadps(-kQuarterTurnRad, 0.0, 10.0, 5.0, 0.0),
+                   -5.0);
+
+  // Non-finite inputs or invalid gains fail closed to 0.0.
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_DOUBLE_EQ(ComputeSnapOmegaRadps(nan, 0.0, 4.0, 6.0, 0.02), 0.0);
+  EXPECT_DOUBLE_EQ(ComputeSnapOmegaRadps(0.0, nan, 4.0, 6.0, 0.02), 0.0);
+  EXPECT_DOUBLE_EQ(ComputeSnapOmegaRadps(1.0, 0.0, -1.0, 6.0, 0.02), 0.0);
+  EXPECT_DOUBLE_EQ(ComputeSnapOmegaRadps(1.0, 0.0, 4.0, 0.0, 0.02), 0.0);
+  EXPECT_DOUBLE_EQ(ComputeSnapOmegaRadps(1.0, 0.0, 4.0, 6.0, -0.01), 0.0);
+
+  // SnapToAngleController validates constructor bounds and exposes AtTarget.
+  EXPECT_THROW((SnapToAngleController{-1.0, 6.0}), std::invalid_argument);
+  EXPECT_THROW((SnapToAngleController{4.0, 0.0}), std::invalid_argument);
+  EXPECT_THROW((SnapToAngleController{4.0, 6.0, -0.01}), std::invalid_argument);
+
+  const SnapToAngleController snap{4.0, 6.0, 0.05};
+  EXPECT_TRUE(snap.AtTarget(std::numbers::pi - 0.02, -std::numbers::pi + 0.02));
+  EXPECT_FALSE(snap.AtTarget(nan, 0.0));
+  EXPECT_DOUBLE_EQ(snap.Compute(0.03, 0.0), 0.0);
+  EXPECT_NEAR(snap.Compute(0.5, 0.0), 2.0, 1e-12);
+}
+
 }  // namespace
 }  // namespace driver

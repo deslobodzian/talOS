@@ -397,6 +397,31 @@ int32_t talos_sim_hardware_set_driver_station(
     }
     data.fms.station = static_cast<std::uint8_t>(packet->station);
     data.fms.match_time_s = packet->match_time_s;
+    if (packet->match_type < TALOS_MATCH_TYPE_NONE ||
+        packet->match_type > TALOS_MATCH_TYPE_ELIMINATION) {
+      throw std::invalid_argument("unknown match_type " +
+                                  std::to_string(packet->match_type));
+    }
+    data.fms.match_type = static_cast<ds::MatchType>(packet->match_type);
+    if (packet->match_number < 0 ||
+        packet->match_number > std::numeric_limits<std::uint16_t>::max()) {
+      throw std::invalid_argument("match_number out of range: " +
+                                  std::to_string(packet->match_number));
+    }
+    data.fms.match_number = static_cast<std::uint16_t>(packet->match_number);
+    if (packet->replay_number < 0 ||
+        packet->replay_number > std::numeric_limits<std::uint8_t>::max()) {
+      throw std::invalid_argument("replay_number out of range: " +
+                                  std::to_string(packet->replay_number));
+    }
+    data.fms.replay_number = static_cast<std::uint8_t>(packet->replay_number);
+    std::memcpy(data.fms.game_specific_message, packet->game_specific_message,
+                sizeof data.fms.game_specific_message);
+    data.fms.game_specific_message[sizeof data.fms.game_specific_message - 1] =
+        '\0';
+    std::memcpy(data.fms.event_name, packet->event_name,
+                sizeof data.fms.event_name);
+    data.fms.event_name[sizeof data.fms.event_name - 1] = '\0';
     for (std::size_t port = 0; port < ds::kMaxJoysticks; ++port) {
       const TalosJoystick& in = packet->joysticks[port];
       ds::JoystickData& out = data.joysticks[port];

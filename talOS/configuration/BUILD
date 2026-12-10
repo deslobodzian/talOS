@@ -86,3 +86,13 @@ cc_test(
         "@googletest//:gtest_main",
     ],
 )
+
+cc_test(
+    name = "teleop_config_test",
+    size = "small",
+    srcs = ["teleop_config_test.cc"],
+    deps = [
+        ":configuration",
+        "@googletest//:gtest_main",
+    ],
+)
