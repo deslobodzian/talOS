@@ -31,3 +31,25 @@ py_test(
     legacy_create_init = False,
     deps = [":field_glb"],
 )
+
+# Generic Python simulation harness utilities (REQ-DEV-05, REQ-RT-07):
+# runfile/workspace resolution, bazel-bin staging, macOS realtime checks,
+# log_dump JSONL decoding, v7/v8 .tlog walking, POSIX SHM cleanup, and dense
+# actuation-window assertions.
+py_library(
+    name = "sim_harness",
+    srcs = ["sim_harness.py"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//talOS/memory:shm_name",
+        "@rules_python//python/runfiles",
+    ],
+)
+
+py_test(
+    name = "sim_harness_test",
+    size = "small",
+    srcs = ["sim_harness_test.py"],
+    legacy_create_init = False,
+    deps = [":sim_harness"],
+)
