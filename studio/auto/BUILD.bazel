@@ -49,6 +49,7 @@ cc_library(
         "//studio/http:files",
         "//studio/http:loopback",
         "//talOS/configuration",
+        "//talOS/launcher:file_digest",
         "@nlohmann_json//:json",
     ],
 )
