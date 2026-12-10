@@ -79,19 +79,38 @@
   border-color: #3f4c5c;
   color: var(--text-3);
 }
-.inspector-group .add-plot {
+.inspector-row-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+.inspector-group .add-plot,
+.inspector-group .copy-channel {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   border: 1px solid var(--border-2);
   background: none;
-  color: var(--faint);
-  width: 20px;
-  height: 20px;
+  color: var(--text-3);
+  min-width: 24px;
+  height: 22px;
+  padding: 0 6px;
+  font-size: 10px;
   line-height: 1;
   border-radius: var(--radius-sm);
   cursor: pointer;
+  white-space: nowrap;
 }
-.inspector-group .add-plot:hover {
+.inspector-group .add-plot:hover,
+.inspector-group .copy-channel:hover {
   border-color: var(--accent);
   color: var(--accent);
+}
+.inspector-group .add-plot.in-plot,
+.inspector-group .copy-channel.copied {
+  border-color: var(--ok);
+  color: var(--ok);
 }
 .inspector-group table.grid td {
   vertical-align: middle;

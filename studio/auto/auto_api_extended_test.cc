@@ -1390,5 +1390,82 @@ TEST(AutoApiExtendedTest, EvaluateExposesSwerveModuleAnglesAndStaticPngMime) {
   fs::remove_all(tmp_root);
 }
 
+// REQ-DEV-14, REQ-SAFE-35
+TEST(AutoApiExtendedTest, DynamicAutonomousPeriodBudgetFromConfig) {
+  const fs::path root = CreateWorkspace("auto_period_budget");
+  const fs::path auto_toml = root / "main_processor" / "configuration" /
+                             "subsystems" / "autonomous.toml";
+
+  auto budget_msg = [](const json& eval) -> std::string {
+    for (const auto& w : eval["warnings"]) {
+      if (w["kind"] == "cycle_over_budget") return w["message"];
+    }
+    return {};
+  };
+
+  // 1. Omitted autonomous_period_us falls back to 15.00 s budget.
+  AutoApi api(Options{.robot_dir = root});
+  auto eval_r = [&](std::string_view step) {
+    return json::parse(
+        api.PostRoutineEvaluate(json{{"steps", {step}}}.dump()).body);
+  };
+  auto eval_p = [&](const json& spec) {
+    return json::parse(
+        api.PostEvaluate(json{{"spec", spec}, {"alliance", "blue"}}.dump())
+            .body);
+  };
+
+  const json proj_default = json::parse(api.GetProject().body);
+  EXPECT_DOUBLE_EQ(proj_default["autonomous_period_s"].get<double>(), 15.0);
+  EXPECT_NE(budget_msg(eval_r("wait 18.0")).find("15.00 s"), std::string::npos);
+
+  json long_spec = proj_default["paths"][0]["spec"];
+  long_spec["waypoints"] = json::array({
+      {{"x_m", 1.5},
+       {"y_m", 2.0},
+       {"heading_rad", 0.0},
+       {"stop", true},
+       {"stop_dwell_s", 16.5}},
+      {{"x_m", 3.5},
+       {"y_m", 2.0},
+       {"heading_rad", 0.0},
+       {"stop", true},
+       {"stop_dwell_s", 0.0}},
+  });
+  long_spec["zones"] = json::array();
+  long_spec["obstacles"] = json::array();
+  long_spec["events"] = json::array();
+  EXPECT_NE(budget_msg(eval_p(long_spec)).find("15.00 s"), std::string::npos);
+
+  // 2. autonomous_period_us = 20000000 -> 20.00 s budget on reload.
+  std::string toml_text = ReadTextFile(auto_toml);
+  const std::size_t pos = toml_text.find("period_us = 20000\n");
+  ASSERT_NE(pos, std::string::npos);
+  toml_text.insert(pos + std::string("period_us = 20000\n").size(),
+                   "autonomous_period_us = 20000000\n");
+  WriteTextFile(auto_toml, toml_text);
+
+  const Response r20 = api.HandleRequest("POST", "/api/reload", "", "{}");
+  ASSERT_EQ(r20.status, 200) << r20.body;
+  EXPECT_DOUBLE_EQ(json::parse(r20.body)["autonomous_period_s"].get<double>(),
+                   20.0);
+  EXPECT_TRUE(budget_msg(eval_r("wait 18.0")).empty());
+  EXPECT_NE(budget_msg(eval_r("wait 21.0")).find("20.00 s"), std::string::npos);
+  EXPECT_TRUE(budget_msg(eval_p(long_spec)).empty());
+  long_spec["waypoints"][0]["stop_dwell_s"] = 20.5;
+  EXPECT_NE(budget_msg(eval_p(long_spec)).find("20.00 s"), std::string::npos);
+
+  // 3. Invalid autonomous_period_us (0) falls back to 15.00 s with warning.
+  std::string bad = ReadTextFile(auto_toml);
+  bad.replace(bad.find("20000000"), std::string("20000000").size(), "0");
+  WriteTextFile(auto_toml, bad);
+  const json proj_bad =
+      json::parse(api.HandleRequest("POST", "/api/reload", "", "{}").body);
+  EXPECT_DOUBLE_EQ(proj_bad["autonomous_period_s"].get<double>(), 15.0);
+  EXPECT_FALSE(proj_bad["load_warnings"].empty());
+
+  fs::remove_all(root);
+}
+
 }  // namespace
 }  // namespace studio::auto_builder

@@ -25,7 +25,11 @@ import {
   transformPointForAlliance,
   WHEEL_OFFSETS_M,
 } from './field_math';
-import {estimateElectricalMaxModuleSpeedMps} from './path_helpers';
+import {
+  DEFAULT_AUTONOMOUS_PERIOD_S,
+  estimateElectricalMaxModuleSpeedMps,
+  resolveAutonomousPeriodS,
+} from './path_helpers';
 import {canonicalizePathSpec, sha256Hex} from './path_schema';
 import {validateAndDiffRoutine} from './routine_grammar';
 import type {
@@ -49,6 +53,7 @@ import type {
   PathSaveRequest,
   PathSaveResponse,
   ProjectResponse,
+  ReloadResponse,
   RobotManifestResponse,
   RoutineEvaluateRequest,
   RoutineEvaluateResponse,
@@ -61,7 +66,6 @@ import type {
 
 const GRAVITY_MPS2 = 9.80665;
 const MIN_EVAL_SPEED_MPS = 0.15;
-const AUTONOMOUS_BUDGET_S = 15.0;
 
 export const DEMO_FIELD: FieldDimensions = {
   length_m: 16.5,
@@ -335,6 +339,7 @@ export function createDemoProject(): ProjectResponse {
     autonomous_toml_path: 'subsystems/autonomous.toml',
     autonomous_toml_text: DEMO_AUTONOMOUS_TOML,
     autonomous_toml_sha256: sha256Hex(DEMO_AUTONOMOUS_TOML),
+    autonomous_period_s: DEFAULT_AUTONOMOUS_PERIOD_S,
   };
 }
 
@@ -386,6 +391,7 @@ export function evaluatePathOffline(
   baseDynamics: DynamicsSummary,
   dynamicsOverride?: DynamicsOverride,
   flip: AllianceFlip = 'rotate',
+  autonomousPeriodS: number = DEFAULT_AUTONOMOUS_PERIOD_S,
 ): EvaluateResponse {
   if (!spec.waypoints || spec.waypoints.length < 2) {
     return {
@@ -747,11 +753,12 @@ export function evaluatePathOffline(
     };
   });
 
-  if (tCursorS > AUTONOMOUS_BUDGET_S) {
+  const budgetS = resolveAutonomousPeriodS(autonomousPeriodS);
+  if (tCursorS > budgetS) {
     warnings.push({
       kind: 'cycle_over_budget',
       s_m: Number(totalLength.toFixed(2)),
-      message: `Cycle time ${tCursorS.toFixed(2)} s exceeds 15.00 s autonomous period`,
+      message: `Cycle time ${tCursorS.toFixed(2)} s exceeds ${budgetS.toFixed(2)} s autonomous period`,
     });
   }
 
@@ -786,6 +793,10 @@ export class DemoAutoClient implements AutoApiClient {
     return structuredClone(this.project);
   }
 
+  async reload(): Promise<ReloadResponse> {
+    return {ok: true, ...structuredClone(this.project)};
+  }
+
   async evaluate(req: EvaluateRequest): Promise<EvaluateResponse> {
     return evaluatePathOffline(
       req.spec,
@@ -794,6 +805,7 @@ export class DemoAutoClient implements AutoApiClient {
       this.project.dynamics,
       req.dynamics_override,
       req.flip ?? 'rotate',
+      this.project.autonomous_period_s,
     );
   }
 

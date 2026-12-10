@@ -18,6 +18,7 @@
 #include "nlohmann/json.hpp"
 #include "studio/auto/auto_api.h"
 #include "studio/auto/auto_discovery.h"
+#include "studio/auto/auto_eval.h"
 #include "studio/auto/auto_http_util.h"
 #include "studio/auto/auto_toml.h"
 
@@ -131,25 +132,6 @@ bool ParseOptionalStartPose(const json& req, bool& has_start, double& sx,
   return true;
 }
 
-json RoutinesToJson(const std::vector<internal::LoadedRoutine>& routines) {
-  json jroutines = json::array();
-  for (const internal::LoadedRoutine& lr : routines) {
-    json jr = {
-        {"name", lr.name},
-        {"steps", lr.steps},
-    };
-    if (lr.has_start_pose) {
-      jr["start_pose"] = {
-          {"x_m", lr.start_x_m},
-          {"y_m", lr.start_y_m},
-          {"yaw_rad", lr.start_yaw_rad},
-      };
-    }
-    jroutines.push_back(std::move(jr));
-  }
-  return jroutines;
-}
-
 void ValidateLeafStepSemantics(const RoutineStep& st, std::size_t step_index,
                                const std::set<std::string>& known_trajectories,
                                const std::set<std::string>& known_poses,
@@ -218,6 +200,29 @@ void ValidateLeafStepSemantics(const RoutineStep& st, std::size_t step_index,
 }
 
 }  // namespace
+
+namespace internal {
+
+json RoutinesToJson(const std::vector<LoadedRoutine>& routines) {
+  json jroutines = json::array();
+  for (const LoadedRoutine& lr : routines) {
+    json jr = {
+        {"name", lr.name},
+        {"steps", lr.steps},
+    };
+    if (lr.has_start_pose) {
+      jr["start_pose"] = {
+          {"x_m", lr.start_x_m},
+          {"y_m", lr.start_y_m},
+          {"yaw_rad", lr.start_yaw_rad},
+      };
+    }
+    jroutines.push_back(std::move(jr));
+  }
+  return jroutines;
+}
+
+}  // namespace internal
 
 bool AutoApi::ResolveSafeAutonomousToml(fs::path& out_abs,
                                         std::string& out_error) const {
@@ -573,12 +578,28 @@ Response AutoApi::PostRoutineSave(std::string_view body) {
                                                  has_start, sx, sy, syaw);
   }
 
+  bool force = false;
+  std::string force_err;
+  if (!internal::ParseOptionalForceFlag(req, force, force_err)) {
+    return internal::JsonResponse(
+        kHttpStatusBadRequest,
+        {{"ok", false}, {"code", "invalid_routine"}, {"error", force_err}});
+  }
+
   fs::path abs_toml;
   std::string path_err;
   if (!ResolveSafeAutonomousToml(abs_toml, path_err)) {
     return internal::JsonResponse(
         kHttpStatusBadRequest,
         {{"ok", false}, {"code", "invalid_path"}, {"error", path_err}});
+  }
+
+  if (!force) {
+    if (auto conflict = internal::CheckDiskSha256Conflict(
+            abs_toml, state_->autonomous_toml_path,
+            state_->autonomous_toml_sha256, kMaxRequestBodyBytes)) {
+      return *conflict;
+    }
   }
 
   internal::RoutineTomlPatchResult patched = internal::PatchAutonomousToml(
@@ -632,7 +653,7 @@ Response AutoApi::PostRoutineSave(std::string_view body) {
       kHttpStatusOk,
       {
           {"ok", true},
-          {"routines", RoutinesToJson(state_->routines)},
+          {"routines", internal::RoutinesToJson(state_->routines)},
           {"autonomous_toml_text", state_->autonomous_toml_text},
           {"autonomous_toml_sha256", state_->autonomous_toml_sha256},
           {"config_sha256", state_->config_sha256},

@@ -2,12 +2,16 @@
 //   - Active routine & path name + explicit Saved/Unsaved badges for BOTH path
 //     and routine (`autonomous.toml`) + Save controls
 //   - Full routine total duration (THE sole 3x+ display reading: XX.XX s of
-//     15.00 s, marking `est.` when actions lack timeout) + active path duration
+//     configured autonomous period, marking `est.` when actions lack timeout) +
+//     active path duration
 //   - Link & deployment trust indicator (Offline / Connected / Stale + Matches / Differs)
 //   - Blue/Red alliance switch + Rotate/Mirror flip symmetry, Theme toggle, Pit button
 
 import React from 'react';
-import {formatDemoBannerCopy} from '../path_helpers';
+import {
+  formatDemoBannerCopy,
+  resolveAutonomousPeriodS,
+} from '../path_helpers';
 import type {
   Alliance,
   AllianceFlip,
@@ -16,7 +20,15 @@ import type {
   TelemetryConnectionState,
   ThemeMode,
 } from '../types';
-import {IconMoon, IconRadio, IconSave, IconSun} from './Icons';
+import {
+  IconMoon,
+  IconRadio,
+  IconRefresh,
+  IconSave,
+  IconSun,
+} from './Icons';
+
+const CYCLE_WARN_MARGIN_S = 0.5;
 
 export interface HeaderBarProps {
   routineName: string;
@@ -30,9 +42,11 @@ export interface HeaderBarProps {
   isRoutineDirty?: boolean;
   hasRoutineErrors?: boolean;
   isSaving: boolean;
+  isReloading?: boolean;
   cycleDurationS: number | null;
   routineDurationS?: number | null;
   routineEstimated?: boolean;
+  autonomousPeriodS?: number;
   telemetry: TelemetryConnectionState;
   robotManifest: RobotManifestResponse | null;
   localConfigSha256: string;
@@ -41,6 +55,7 @@ export interface HeaderBarProps {
   theme: ThemeMode;
   onSave: () => void;
   onSaveRoutine?: () => void;
+  onReload?: () => void;
   onAllianceChange: (alliance: Alliance) => void;
   onFlipChange?: (flip: AllianceFlip) => void;
   onThemeToggle: () => void;
@@ -102,10 +117,12 @@ export function resolveRobotConfigComparison(
 
 export function cycleTimeTone(
   durationS: number | null,
+  autonomousPeriodS?: number,
 ): 'normal' | 'warn' | 'error' {
   if (durationS === null || !Number.isFinite(durationS)) return 'normal';
-  if (durationS > 15.0) return 'error';
-  if (durationS > 14.5) return 'warn';
+  const budgetS = resolveAutonomousPeriodS(autonomousPeriodS);
+  if (durationS > budgetS) return 'error';
+  if (durationS > Math.max(0, budgetS - CYCLE_WARN_MARGIN_S)) return 'warn';
   return 'normal';
 }
 
@@ -121,9 +138,11 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   isRoutineDirty = false,
   hasRoutineErrors = false,
   isSaving,
+  isReloading = false,
   cycleDurationS,
   routineDurationS = null,
   routineEstimated = false,
+  autonomousPeriodS,
   telemetry,
   robotManifest,
   localConfigSha256,
@@ -132,16 +151,18 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   theme,
   onSave,
   onSaveRoutine,
+  onReload,
   onAllianceChange,
   onFlipChange,
   onThemeToggle,
   onOpenPitDialog,
 }) => {
+  const budgetS = resolveAutonomousPeriodS(autonomousPeriodS);
   const headlineDurationS =
     routineDurationS !== null && Number.isFinite(routineDurationS)
       ? routineDurationS
       : cycleDurationS;
-  const tone = cycleTimeTone(headlineDurationS);
+  const tone = cycleTimeTone(headlineDurationS, budgetS);
   const formattedCycleNum =
     headlineDurationS !== null && Number.isFinite(headlineDurationS)
       ? headlineDurationS.toFixed(2)
@@ -273,6 +294,21 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             <span>Save TOML</span>
           </button>
         )}
+
+        {onReload && hasProject && !isDemo && (
+          <button
+            type="button"
+            className="btn btn-compact"
+            onClick={onReload}
+            disabled={isReloading || isSaving}
+            title="Reload paths, routines, and config from disk"
+            aria-label="Reload workspace from disk"
+            data-testid="reload-button"
+          >
+            <IconRefresh />
+            <span>{isReloading ? 'Reloading…' : 'Reload'}</span>
+          </button>
+        )}
       </div>
 
       <div
@@ -300,8 +336,8 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           )}
         </div>
         <div className="cycle-meta">
-          <span className="cycle-sub mono">
-            of 15.00 s{routineEstimated ? ' (est.)' : ''}
+          <span className="cycle-sub mono" data-testid="cycle-budget-label">
+            of {budgetS.toFixed(2)} s{routineEstimated ? ' (est.)' : ''}
           </span>
           {routineDurationS !== null &&
             cycleDurationS !== null &&

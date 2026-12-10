@@ -225,7 +225,7 @@ int Run(int argc, char** argv) {
   };
 
   for (const char* route :
-       {"/api/evaluate", "/api/path/save", "/api/path/delete",
+       {"/api/reload", "/api/evaluate", "/api/path/save", "/api/path/delete",
         "/api/path/rename", "/api/path/import-choreo", "/api/routine/validate",
         "/api/routine/save", "/api/routine/evaluate"}) {
     app.post(route, handle_api_post);

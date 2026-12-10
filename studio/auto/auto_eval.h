@@ -42,15 +42,20 @@ bool ApplyDynamicsOverride(const frc::trajectory::SwerveDynamicModel& base,
                            frc::trajectory::SwerveDynamicModel& out,
                            std::string& error_out);
 
+double EffectiveAutonomousBudgetS(double configured_s) noexcept;
+
 void AppendPathEvalWarnings(const frc::trajectory::SpatialPath& path,
                             const frc::trajectory::SpatialPathEvaluation& eval,
                             std::optional<std::size_t> step_index,
                             bool include_budget_warning,
+                            double autonomous_period_s,
                             nlohmann::json& out_warnings);
 
 nlohmann::json SubsampleEvalSamples(
     const std::vector<frc::trajectory::SpatialEvalSample>& samples,
     std::size_t max_count, std::optional<double> t_offset_s = std::nullopt);
+
+nlohmann::json RoutinesToJson(const std::vector<LoadedRoutine>& routines);
 
 Response EvaluatePathRequest(const WorkspaceState& state,
                              std::string_view body);

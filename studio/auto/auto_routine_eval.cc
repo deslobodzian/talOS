@@ -48,7 +48,6 @@ using talos::geometry::SE2;
 constexpr int kHttpStatusOk = 200;
 constexpr int kHttpStatusBadRequest = 400;
 constexpr std::size_t kMaxRoutineSegmentSamples = 400;
-constexpr double kAutonomousBudget_s = 15.0;
 constexpr double kPoseDiscontinuityThreshold_m = 0.25;
 constexpr double kGravity_mps2 = 9.80665;
 constexpr double kMinStraightLinear_mps = 0.5;
@@ -272,7 +271,8 @@ LeafEvalOutcome EvaluateLeafStep(const RoutineEvalContext& ctx,
                            path.initial_pose());
         const SpatialPathEvaluation eval = EvaluateSpatialPath(path, ctx.model);
         AppendPathEvalWarnings(path, eval, step_index,
-                               /*include_budget_warning=*/false, ctx.warnings);
+                               /*include_budget_warning=*/false,
+                               ctx.state.autonomous_period_s, ctx.warnings);
         json jmarkers = json::array();
         for (const auto& m : eval.markers) {
           jmarkers.push_back({
@@ -627,12 +627,14 @@ Response EvaluateRoutineRequest(const WorkspaceState& state,
     return JsonResponse(kHttpStatusOk, {{"ok", false}, {"error", e.what()}});
   }
 
-  if (t_cursor_s > kAutonomousBudget_s) {
+  const double budget_s = EffectiveAutonomousBudgetS(state.autonomous_period_s);
+  if (t_cursor_s > budget_s) {
     warnings.push_back({
         {"step_index", -1},
         {"kind", "cycle_over_budget"},
         {"message", "Routine duration " + FormatFixed(t_cursor_s, 2) +
-                        " s exceeds 15.00 s autonomous period"},
+                        " s exceeds " + FormatFixed(budget_s, 2) +
+                        " s autonomous period"},
     });
   }
 

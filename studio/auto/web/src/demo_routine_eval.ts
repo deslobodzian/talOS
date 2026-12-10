@@ -7,6 +7,7 @@ import {
   lerpAngleRad,
   transformPoseForAlliance,
 } from './field_math';
+import {resolveAutonomousPeriodS} from './path_helpers';
 import {canonicalizePathSpec, sha256Hex} from './path_schema';
 import {
   isMotionVerb,
@@ -42,7 +43,6 @@ const CHOREO_MAX_VERSION = 3;
 const DEFAULT_CHOREO_SPACING_M = 1.0;
 const DEFAULT_CHOREO_CORRIDOR_M = 0.25;
 const STOP_SPEED_THRESHOLD_MPS = 0.08;
-const AUTONOMOUS_BUDGET_S = 15.0;
 const POSE_DISCONTINUITY_THRESHOLD_M = 0.25;
 const STRAIGHT_LINE_MAX_SPEED_MPS = 3.2;
 const STRAIGHT_LINE_ACCEL_MPS2 = 3.0;
@@ -576,11 +576,12 @@ export function evaluateRoutineOffline(
     }
   }
 
-  if (tCursorS > AUTONOMOUS_BUDGET_S) {
+  const budgetS = resolveAutonomousPeriodS(project.autonomous_period_s);
+  if (tCursorS > budgetS) {
     warnings.push({
       step_index: -1,
       kind: 'cycle_over_budget',
-      message: `Routine duration ${tCursorS.toFixed(2)} s exceeds 15.00 s autonomous period`,
+      message: `Routine duration ${tCursorS.toFixed(2)} s exceeds ${budgetS.toFixed(2)} s autonomous period`,
     });
   }
 

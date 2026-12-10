@@ -2,7 +2,10 @@
 // Dynamics Preview Override (shown when no individual item is selected).
 
 import React, {useState} from 'react';
-import {resolveHardwareMaxModuleSpeedMps} from '../path_helpers';
+import {
+  resolveAutonomousPeriodS,
+  resolveHardwareMaxModuleSpeedMps,
+} from '../path_helpers';
 import type {
   DynamicsOverride,
   DynamicsSummary,
@@ -16,6 +19,7 @@ export interface PathSettingsInspectorProps {
   evaluation: EvaluateSuccessResponse | null;
   baseDynamics: DynamicsSummary;
   dynamicsOverride: DynamicsOverride;
+  autonomousPeriodS?: number;
   isViewerMode: boolean;
   onMutateSpec: (
     updater: (prev: SpatialPathSpec) => SpatialPathSpec,
@@ -30,7 +34,6 @@ const SPEED_CAP_PRESETS = [
   {label: '100%', fraction: 1.0},
 ] as const;
 
-const AUTONOMOUS_BUDGET_S = 15.0;
 const PRESET_MATCH_EPS_MPS = 0.05;
 const CAP_EXCEEDED_EPS_MPS = 0.02;
 
@@ -44,6 +47,7 @@ export const PathSettingsInspector: React.FC<PathSettingsInspectorProps> = ({
   evaluation,
   baseDynamics,
   dynamicsOverride,
+  autonomousPeriodS,
   isViewerMode,
   onMutateSpec,
   onDynamicsOverrideChange,
@@ -66,8 +70,9 @@ export const PathSettingsInspector: React.FC<PathSettingsInspectorProps> = ({
   const presetCeilingMps =
     autoCapMps !== null ? Math.min(effectiveCapMps, autoCapMps) : effectiveCapMps;
 
+  const budgetS = resolveAutonomousPeriodS(autonomousPeriodS);
   const isOverBudget =
-    evaluation !== null && evaluation.duration_s > AUTONOMOUS_BUDGET_S;
+    evaluation !== null && evaluation.duration_s > budgetS;
   const isClamped =
     reqVsActual !== undefined &&
     (reqVsActual.clamped_samples > 0 || reqVsActual.max_wheel_grip > 0.85);

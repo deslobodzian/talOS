@@ -19,6 +19,10 @@
 
 namespace studio::auto_builder {
 
+inline constexpr double kDefaultAutonomousPeriodS = 15.0;
+inline constexpr double kMaxAutonomousPeriodS = 120.0;
+inline constexpr double kUsPerS = 1e6;
+
 struct LoadedPath {
   std::string name;
   std::string file_path;  // relative to config_dir (POSIX)
@@ -61,11 +65,16 @@ struct WorkspaceState {
   std::string motor_type{"kraken_x60"};
   std::optional<double> auto_max_linear_mps;
   std::optional<double> auto_max_angular_radps;
+  double autonomous_period_s = kDefaultAutonomousPeriodS;
   double non_drive_current_a = 18.0;
   RobotFootprint robot_footprint{};
   std::vector<std::string> subsystems;
 
   std::vector<LoadedPath> paths;
+  // On-disk SHA-256 of each `.path.json` loaded from or written to disk,
+  // keyed by normalized POSIX relative path (`trajectories/<name>.path.json`).
+  // Absent for unsaved/synthetic paths that do not exist on disk yet.
+  std::map<std::string, std::string> path_disk_sha256;
   std::set<std::string> config_trajectories;
   std::map<std::string, std::filesystem::path> config_trajectory_files;
   std::set<std::string> known_trajectories;
@@ -112,6 +121,7 @@ void ApplyTrajectoriesPatchToState(WorkspaceState& state,
 
 void InitDemoWorkspace(WorkspaceState& state);
 void LoadDiskWorkspace(WorkspaceState& state);
+bool ReloadWorkspace(WorkspaceState& state, std::string& out_error);
 std::string ComputeConfigSha256(const WorkspaceState& state);
 
 void LoadAprilTagsFile(const std::filesystem::path& layout_path,

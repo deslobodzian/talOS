@@ -3,10 +3,10 @@
 // value at the playback cursor (with the enum label when the channel declared
 // labels), its unit, its age (since its newest reading, against the reading
 // clock, marked STALE like every other panel), a 30 s sparkline for numeric
-// channels, and an "add to plot" affordance that copies the channel name so it
-// can be pasted into the Plot panel's channel drawer.
+// channels, a direct "add to plot" action wired to the Plot panel (opening one
+// if needed), and a secondary copy-name button.
 
-import {useMemo, useState} from 'react';
+import {useEffect, useMemo, useState} from 'react';
 
 import {
   useDictionary,
@@ -17,6 +17,7 @@ import {
   useSourceVersion
 } from '../../data/hooks';
 import type {ChannelInfo} from '../../data/types';
+import {usePanelNavigation} from '../../layout/navigation';
 import {channelDisplayName} from '../../ui/channel';
 import {FreshnessNotice} from '../../ui/FreshnessNotice';
 import {duration, integer} from '../../ui/formatters';
@@ -74,6 +75,7 @@ const EMPTY = new Float64Array(0);
 // filtering brings any group's sparklines into this budget.
 export const MAX_RECORDED_SPARKLINE_CHANNELS = 64;
 const SPARKLINE_WIDTH = 90;
+const FEEDBACK_DURATION_MS = 1500;
 
 function InspectorPanel() {
   const source = useSource();
@@ -81,9 +83,20 @@ function InspectorPanel() {
   const snapshot = useSnapshot();
   const dictionary = useDictionary();
   const playback = usePlayback();
+  const navigation = usePanelNavigation();
   const [filter, setFilter] = useState('');
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [feedback, setFeedback] = useState<{
+    channel: string;
+    kind: 'added'|'copied';
+  }|null>(null);
   const needle = filter.trim().toLowerCase();
+
+  useEffect(() => {
+    if (!feedback) return;
+    const id = setTimeout(() => setFeedback(null), FEEDBACK_DURATION_MS);
+    return () => clearTimeout(id);
+  }, [feedback]);
 
   const groups = useMemo(() => {
     const visible = needle ?
@@ -135,8 +148,18 @@ function InspectorPanel() {
     });
   };
 
+  const addToPlot = (name: string) => {
+    const status = navigation.plotChannel(name);
+    if (status !== 'already_plotted') {
+      setFeedback({channel: name, kind: 'added'});
+    }
+  };
+
   const copyName = (name: string) => {
-    void navigator.clipboard?.writeText(name)?.catch(() => {});
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(name).catch(() => {});
+    }
+    setFeedback({channel: name, kind: 'copied'});
   };
 
   const visibleCount = groups.reduce((n, g) => n + g.channels.length, 0);
@@ -203,9 +226,50 @@ function InspectorPanel() {
                         <Sparkline values={values} width={90} height={20}/>}
                   </td>
                   <td className="right">
-                    <button className="add-plot" title="Add to plot"
-                            aria-label={`Add ${c.name} to plot`}
-                            onClick={() => copyName(c.name)}>+</button>
+                    <span className="inspector-row-actions">
+                      {(() => {
+                        const justAdded = feedback?.channel === c.name &&
+                            feedback.kind === 'added';
+                        const inPlot = navigation.plottedChannels.has(c.name);
+                        const label = justAdded ? 'Added' :
+                                      inPlot ? 'In plot' : '+';
+                        const title = justAdded ?
+                            `Added ${c.name} to Plot` :
+                            inPlot ? `${c.name} is already in Plot` :
+                                     `Add ${c.name} to Plot`;
+                        return <button
+                            type="button"
+                            className={'add-plot' +
+                                (justAdded || inPlot ? ' in-plot' : '')}
+                            title={title}
+                            aria-label={inPlot && !justAdded ?
+                                `${c.name} is in plot` :
+                                `Add ${c.name} to plot`}
+                            onClick={() => addToPlot(c.name)}>
+                          {label}
+                        </button>;
+                      })()}
+                      <button
+                          type="button"
+                          className={'copy-channel' +
+                              (feedback?.channel === c.name &&
+                                       feedback.kind === 'copied' ?
+                                   ' copied' :
+                                   '')}
+                          title={`Copy "${c.name}"`}
+                          aria-label={`Copy ${c.name} channel name`}
+                          onClick={() => copyName(c.name)}>
+                        {feedback?.channel === c.name &&
+                                 feedback.kind === 'copied' ?
+                             'Copied' :
+                             <svg width="12" height="12" viewBox="0 0 16 16"
+                                  fill="none" stroke="currentColor"
+                                  strokeWidth="1.5" aria-hidden="true">
+                               <rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1"/>
+                               <path d="M10.5 5.5V3.5a1 1 0 0 0-1-1H3.5a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2"/>
+                             </svg>}
+                      </button>
+                    </span>
                   </td>
                 </tr>;
               })}

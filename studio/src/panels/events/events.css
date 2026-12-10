@@ -220,7 +220,7 @@
 .plot-afford:hover {
   background: var(--surface-hover);
 }
-.plot-afford.copied {
+.plot-afford.plotted {
   color: var(--ok);
   border-color: var(--ok);
 }

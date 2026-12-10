@@ -1693,6 +1693,7 @@ dialog.auto-dialog::backdrop {
   .header-identity {
     justify-content: space-between;
     justify-self: stretch;
+    flex-wrap: wrap;
     width: 100%;
   }
 
@@ -1735,6 +1736,10 @@ dialog.auto-dialog::backdrop {
     flex-direction: column;
     align-items: flex-start;
     padding: var(--space-2) var(--space-3);
+  }
+
+  .banner-actions {
+    flex-wrap: wrap;
   }
 
   .strip-row,

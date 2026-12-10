@@ -9,6 +9,7 @@ import {renderToStaticMarkup} from 'react-dom/server';
 import {EMPTY_TIMELINE, RecordedSource} from '../src/data/recorded';
 import {createStaticStudio, StudioProvider} from '../src/data/studio';
 import type {EventCategory, RobotEvent, Severity} from '../src/data/types';
+import {PanelNavigationProvider} from '../src/layout/navigation';
 import {
   eventsPanel,
   EventsPanelView,
@@ -510,4 +511,75 @@ test('EventsPanel resets start after filter-clear and clamps effectiveStart when
   } finally {
     ro.restore();
   }
+});
+
+// REQ-DEV-14
+test('clicking plot in Events panel routes the channel to PanelNavigation.plotChannel', () => {
+  const studio = createStaticStudio();
+  const plotted: string[] = [];
+  const plotClicks: (() => void)[] = [];
+  const sampleEvent = ev(
+      'ev:1', '2000000000', 'warn', 'vision', 'Tag lost', 'rejected',
+      'front_left_camera/state/tag_count');
+
+  function walk(node: unknown) {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+    const el = node as React.ReactElement<Record<string, unknown>>;
+    if (typeof el.type === 'function') {
+      walk((el.type as (p: unknown) => unknown)(el.props));
+      return;
+    }
+    if (el.type === 'button' &&
+        String(el.props?.className ?? '').includes('plot-afford') &&
+        typeof el.props.onClick === 'function') {
+      plotClicks.push(() => (el.props.onClick as (e: {stopPropagation: () => void}) => void)(
+          {stopPropagation() {}}));
+    }
+    if (el.props?.children) walk(el.props.children);
+  }
+
+  function Probe() {
+    walk(EventsPanelView({
+      config: eventsPanel.defaultConfig,
+      setConfig() {},
+      instanceId: 'ev',
+      events: [sampleEvent],
+      playback: studio.playback,
+      actions: studio.actions,
+      recorded: false,
+      onPlotChannel(ch) {
+        plotted.push(ch);
+        return 'added';
+      }
+    }));
+    return null;
+  }
+  renderToStaticMarkup(<StudioProvider studio={studio}><Probe/></StudioProvider>);
+  assert.equal(plotClicks.length, 1);
+  plotClicks[0]();
+  assert.deepEqual(plotted, ['front_left_camera/state/tag_count']);
+
+  const inPlotHtml = renderToStaticMarkup(
+      <StudioProvider studio={studio}>
+        <PanelNavigationProvider value={{
+          openPanel() {},
+          plotChannel: () => 'already_plotted',
+          plottedChannels: new Set(['front_left_camera/state/tag_count'])
+        }}>
+          <EventsPanelView
+              config={eventsPanel.defaultConfig}
+              setConfig={() => {}}
+              instanceId="ev"
+              events={[sampleEvent]}
+              playback={studio.playback}
+              actions={studio.actions}
+              recorded={false}
+              plottedChannels={new Set(['front_left_camera/state/tag_count'])}/>
+        </PanelNavigationProvider>
+      </StudioProvider>);
+  assert.ok(inPlotHtml.includes('>in plot<'), inPlotHtml);
 });

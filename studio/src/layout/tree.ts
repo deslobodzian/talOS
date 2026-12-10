@@ -250,6 +250,86 @@ export function forEachPanel(root: LayoutNode, fn: (panel: PanelNode) => void):
   root.children.forEach(c => forEachPanel(c, fn));
 }
 
+// First panel of a given panelId in depth-first order, or null if none is open.
+export function findPanelByType(root: LayoutNode,
+                                panelId: string): PanelNode|null {
+  if (isPanel(root)) return root.panelId === panelId ? root : null;
+  for (const child of root.children) {
+    const found = findPanelByType(child, panelId);
+    if (found) return found;
+  }
+  return null;
+}
+
+function extractPlotChannels(config: unknown): string[] {
+  if (!isObject(config) || !Array.isArray(config.channels)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const entry of config.channels) {
+    if (typeof entry === 'string' && entry.length > 0 && !seen.has(entry)) {
+      seen.add(entry);
+      out.push(entry);
+    }
+  }
+  return out;
+}
+
+// Unique channel names currently configured in any Plot panel within `root`.
+export function plotChannelsInTree(root: LayoutNode): string[] {
+  const seen = new Set<string>();
+  forEachPanel(root, panel => {
+    if (panel.panelId !== 'plot') return;
+    for (const ch of extractPlotChannels(panel.config)) seen.add(ch);
+  });
+  return [...seen].sort();
+}
+
+export type AddChannelToPlotStatus = 'added'|'already_plotted'|'opened_plot';
+
+export type AddChannelToPlotResult = {
+  root: LayoutNode;
+  status: AddChannelToPlotStatus;
+  plotInstanceId: string;
+};
+
+// Add `channel` to the active (preferred) or first Plot panel in `root`,
+// deduplicating if already plotted. When no Plot panel is open on the page,
+// split-opens a new Plot panel preloaded with `channel`.
+export function addChannelToPlot(
+    root: LayoutNode,
+    channel: string,
+    preferredPlotInstanceId?: string|null,
+    makeId: () => string = newInstanceId,
+    splitAnchorInstanceId?: string|null): AddChannelToPlotResult {
+  const preferred =
+      preferredPlotInstanceId ? findPanel(root, preferredPlotInstanceId) : null;
+  const target = (preferred?.panelId === 'plot' ? preferred : null) ??
+      findPanelByType(root, 'plot');
+  if (target) {
+    const existing = extractPlotChannels(target.config);
+    if (existing.includes(channel)) {
+      return {root, status: 'already_plotted', plotInstanceId: target.instanceId};
+    }
+    const base = isObject(target.config) ? target.config :
+                                           {windowSeconds: null, events: true};
+    const nextConfig = {...base, channels: [...existing, channel]};
+    return {
+      root: setConfig(root, target.instanceId, nextConfig),
+      status: 'added',
+      plotInstanceId: target.instanceId
+    };
+  }
+  const plotInstanceId = makeId();
+  const initialConfig = {channels: [channel], windowSeconds: null, events: true};
+  const anchor = (splitAnchorInstanceId && findPanel(root, splitAnchorInstanceId)) ??
+      preferred ?? firstPanel(root);
+  const nextRoot = anchor ?
+      split(root, anchor.instanceId, 'row', 'plot', plotInstanceId,
+            initialConfig) :
+      panelNode('plot', plotInstanceId, initialConfig);
+  return {root: nextRoot, status: 'opened_plot', plotInstanceId};
+}
+
 // --- workspace -------------------------------------------------------------
 
 export function emptyWorkspace(): Workspace {

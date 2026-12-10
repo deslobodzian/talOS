@@ -8,15 +8,17 @@ import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {useActions, useEvents, usePlayback, useRecorded} from '../data/hooks';
 import {detectReviewServer} from '../data/review';
 import {useStudio} from '../data/studio';
-import {PanelNavigationProvider} from '../layout/navigation';
+import {PanelNavigationProvider, type PlotChannelStatus} from '../layout/navigation';
 import {buildPresetPage, buildPresetRoot, defaultWorkspace, PRESETS, presetByName} from '../layout/presets';
 import {
+  addChannelToPlot,
   close,
   findPanel,
   firstPanel,
   makePage,
   newInstanceId,
   panelNode,
+  plotChannelsInTree,
   replacePanel,
   resize,
   setConfig,
@@ -25,6 +27,7 @@ import {
 import type {LayoutNode, Page, Workspace} from '../layout/types';
 import {exportWorkspace, importWorkspace, loadWorkspace, saveWorkspace} from '../layout/workspace';
 import {PANELS} from '../panels/registry';
+import {channelDisplayName} from '../ui/channel';
 import {
   eventCommands,
   pageCommands,
@@ -73,6 +76,15 @@ function withActiveRoot(workspace: Workspace,
   };
 }
 
+const PLOT_TOAST_DURATION_MS = 2800;
+
+function formatPlotToastMessage(channel: string, status: PlotChannelStatus): string {
+  const label = channelDisplayName(channel);
+  if (status === 'opened_plot') return `Opened Plot panel and added ${label}`;
+  if (status === 'already_plotted') return `${label} is already in Plot`;
+  return `Added ${label} to Plot`;
+}
+
 export function Shell() {
   const [workspace, setWorkspace] = useState<Workspace>(() => loadWorkspace());
   const [maximized, setMaximized] = useState<string|null>(null);
@@ -84,6 +96,13 @@ export function Shell() {
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [reviewOpen, setReviewOpen] = useState(false);
   const [focusedPanelId, setFocusedPanelId] = useState<string|null>(null);
+  const [plotToast, setPlotToast] = useState<{id: number; message: string}|null>(null);
+  const workspaceRef = useRef(workspace);
+  workspaceRef.current = workspace;
+  const focusedPanelIdRef = useRef(focusedPanelId);
+  focusedPanelIdRef.current = focusedPanelId;
+  const lastPlotPanelIdRef = useRef<string|null>(null);
+  const toastSeqRef = useRef(0);
 
   const studio = useStudio();
   const recorded = useRecorded();
@@ -93,6 +112,12 @@ export function Shell() {
   const importFileRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => saveWorkspace(workspace), [workspace]);
+
+  useEffect(() => {
+    if (!plotToast) return;
+    const id = setTimeout(() => setPlotToast(null), PLOT_TOAST_DURATION_MS);
+    return () => clearTimeout(id);
+  }, [plotToast]);
 
   // A Studio that studio_review served reviews that server's sessions: it
   // opens straight into its picker, and offers no live connection.
@@ -191,24 +216,72 @@ export function Shell() {
     onResize: (path, sizes) => setWorkspace(w => withActiveRoot(
         w, root => resize(root, path, sizes))),
     onMaximize: (instanceId) => setMaximized(instanceId),
-    onFocusPanel: (instanceId) => setFocusedPanelId(instanceId)
+    onFocusPanel: (instanceId) => {
+      setFocusedPanelId(instanceId);
+      const page = workspaceRef.current.pages.find(
+                       p => p.id === workspaceRef.current.activePage) ??
+          workspaceRef.current.pages[0];
+      if (page && findPanel(page.root, instanceId)?.panelId === 'plot') {
+        lastPlotPanelIdRef.current = instanceId;
+      }
+    }
   };
 
-  // Navigation: "open panel X" adds a panel of that type to the active page.
+  const openPanel = useCallback((panelId: string) => {
+    setMaximized(null);
+    setWorkspace(w => withActiveRoot(w, root => {
+      const target = firstPanel(root);
+      return target ?
+          split(root, target.instanceId, 'row', panelId, newInstanceId(),
+                undefined) :
+          panelNode(panelId, newInstanceId(), undefined);
+    }));
+  }, []);
+
+  const plotChannel = useCallback((channel: string): PlotChannelStatus => {
+    const current = workspaceRef.current;
+    const page = current.pages.find(p => p.id === current.activePage) ??
+        current.pages[0];
+    if (!page) return 'added';
+    const preferredPlotId = lastPlotPanelIdRef.current;
+    const splitAnchorId = focusedPanelIdRef.current;
+    const preview = addChannelToPlot(
+        page.root, channel, preferredPlotId, newInstanceId, splitAnchorId);
+    lastPlotPanelIdRef.current = preview.plotInstanceId;
+    if (preview.status === 'opened_plot') setMaximized(null);
+    if (preview.status !== 'already_plotted') {
+      setWorkspace(w => {
+        const next = withActiveRoot(
+            w, root => addChannelToPlot(
+                           root, channel, preferredPlotId,
+                           () => preview.plotInstanceId, splitAnchorId)
+                           .root);
+        workspaceRef.current = next;
+        return next;
+      });
+    }
+    toastSeqRef.current += 1;
+    setPlotToast({
+      id: toastSeqRef.current,
+      message: formatPlotToastMessage(channel, preview.status)
+    });
+    return preview.status;
+  }, []);
+
+  const plottedKey = activePage ?
+      plotChannelsInTree(activePage.root).join('\u0000') :
+      '';
+  const plottedChannels = useMemo<ReadonlySet<string>>(
+      () => new Set(plottedKey ? plottedKey.split('\u0000') : []),
+      [plottedKey]);
+
+  // Navigation: "open panel X" adds a panel of that type to the active page,
+  // and "plot channel" adds a channel directly to the active/first Plot panel.
   // Memoised so the context value is stable: the shell re-renders on every
   // playback tick, and a new navigation object would re-render every panel.
-  const navigation = useMemo(() => ({
-    openPanel: (panelId: string) => {
-      setMaximized(null);
-      setWorkspace(w => withActiveRoot(w, root => {
-        const target = firstPanel(root);
-        return target ?
-            split(root, target.instanceId, 'row', panelId, newInstanceId(),
-                  undefined) :
-            panelNode(panelId, newInstanceId(), undefined);
-      }));
-    }
-  }), []);
+  const navigation = useMemo(
+      () => ({openPanel, plotChannel, plottedChannels}),
+      [openPanel, plotChannel, plottedChannels]);
 
   // "Add panel" splits the last-interacted panel on the active page (falling
   // back to the first panel), or replaces an empty root outright.
@@ -397,6 +470,13 @@ export function Shell() {
                                    server={reviewServer ?? undefined}/>}
       {shortcutsOpen &&
        <ShortcutsOverlay onClose={closeShortcuts}/>}
+      {plotToast && <div className="shell-toast" role="status"
+                         aria-live="polite" data-testid="plot-toast">
+        <span>{plotToast.message}</span>
+        <button type="button" className="shell-toast-dismiss"
+                aria-label="Dismiss notification"
+                onClick={() => setPlotToast(null)}>×</button>
+      </div>}
     </div>
   </PanelNavigationProvider>;
 }

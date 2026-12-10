@@ -114,6 +114,7 @@ class AutoApi {
                          std::string_view query, std::string_view body);
 
   Response GetProject();
+  Response PostReload();
   Response PostEvaluate(std::string_view body);
   Response PostPathSave(std::string_view body);
   Response PostPathDelete(std::string_view body);

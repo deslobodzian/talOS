@@ -184,6 +184,27 @@ export interface ProjectResponse {
   autonomous_toml_path: string;
   autonomous_toml_text: string;
   autonomous_toml_sha256: string;
+  autonomous_period_s?: number;
+}
+
+export interface ReloadSuccessResponse extends ProjectResponse {
+  ok: true;
+}
+
+export interface ReloadErrorResponse {
+  ok: false;
+  error: string;
+  code?: string;
+}
+
+export type ReloadResponse = ReloadSuccessResponse | ReloadErrorResponse;
+
+export interface DiskConflictDetail {
+  kind: 'path' | 'routine';
+  path: string;
+  error: string;
+  expected_sha256: string;
+  actual_sha256: string;
 }
 
 export interface EvaluateRequest {
@@ -267,11 +288,13 @@ export type PathErrorCode =
   | 'invalid_path'
   | 'demo_readonly'
   | 'not_found'
-  | 'conflict';
+  | 'conflict'
+  | 'disk_conflict';
 
 export interface PathSaveRequest {
   file_path: string;
   spec: SpatialPathSpec;
+  force?: boolean;
 }
 
 export interface PathSaveSuccessResponse {
@@ -286,6 +309,9 @@ export interface PathSaveErrorResponse {
   ok: false;
   error: string;
   code?: PathErrorCode;
+  path?: string;
+  expected_sha256?: string;
+  actual_sha256?: string;
 }
 
 export type PathSaveResponse = PathSaveSuccessResponse | PathSaveErrorResponse;
@@ -397,6 +423,7 @@ export type RoutineSaveErrorCode =
   | 'invalid_path'
   | 'not_found'
   | 'conflict'
+  | 'disk_conflict'
   | 'permission_denied'
   | 'toml_parse_error';
 
@@ -406,6 +433,7 @@ export interface RoutineSaveRequest {
   start_pose?: Pose2D;
   op?: 'upsert' | 'delete';
   rename_from?: string;
+  force?: boolean;
 }
 
 export interface RoutineSaveSuccessResponse {
@@ -421,6 +449,9 @@ export interface RoutineSaveErrorResponse {
   error: string;
   code?: RoutineSaveErrorCode;
   errors?: RoutineStepError[];
+  path?: string;
+  expected_sha256?: string;
+  actual_sha256?: string;
 }
 
 export type RoutineSaveResponse =

@@ -24,6 +24,21 @@ const KRAKEN_X60_FREE_SPEED_RPS = 6000.0 / 60.0;
 const KRAKEN_X44_FREE_SPEED_RPS = 7530.0 / 60.0;
 const FALCON_500_FREE_SPEED_RPS = 6380.0 / 60.0;
 
+export const DEFAULT_AUTONOMOUS_PERIOD_S = 15.0;
+export const MAX_AUTONOMOUS_PERIOD_S = 120.0;
+
+export function resolveAutonomousPeriodS(periodS?: number | null): number {
+  if (
+    typeof periodS === 'number' &&
+    Number.isFinite(periodS) &&
+    periodS > 0 &&
+    periodS <= MAX_AUTONOMOUS_PERIOD_S
+  ) {
+    return periodS;
+  }
+  return DEFAULT_AUTONOMOUS_PERIOD_S;
+}
+
 export function isValidBareRoutineName(name: string): boolean {
   return BARE_TOML_KEY_RE.test(name);
 }

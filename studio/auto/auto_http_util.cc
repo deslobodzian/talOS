@@ -51,7 +51,9 @@ constexpr std::size_t kReadChunkBytes = 8192;
 constexpr int kHttpStatusOk = 200;
 constexpr int kHttpStatusRedirectMin = 300;
 constexpr int kHttpStatusRedirectMax = 400;
+constexpr int kHttpStatusBadRequest = 400;
 constexpr int kHttpStatusForbidden = 403;
+constexpr int kHttpStatusNotFound = 404;
 constexpr int kHttpStatusConflict = 409;
 constexpr int kHttpStatusInternalError = 500;
 constexpr mode_t kRegularFileMode = 0644;
@@ -250,6 +252,110 @@ AtomicWriteResult WriteFileAtomically(const fs::path& abs_target,
                 std::strerror(err)};
   }
   return {true, kHttpStatusOk, {}, {}};
+}
+
+bool ParseOptionalForceFlag(const nlohmann::json& req, bool& force_out,
+                            std::string& error_out) {
+  force_out = false;
+  const auto it = req.find("force");
+  if (it == req.end() || it->is_null()) return true;
+  if (!it->is_boolean()) {
+    error_out = "'force' must be a boolean";
+    return false;
+  }
+  force_out = it->get<bool>();
+  return true;
+}
+
+std::optional<Response> CheckExistingRegularPath(const fs::path& abs_path,
+                                                 std::string_view display_rel,
+                                                 std::string_view role) {
+  struct stat st {};
+  if (::lstat(abs_path.c_str(), &st) != 0) {
+    if (errno == ENOENT) {
+      return JsonResponse(kHttpStatusNotFound,
+                          {{"ok", false},
+                           {"code", "not_found"},
+                           {"error", std::string(role) + " not found: " +
+                                         std::string(display_rel)}});
+    }
+    return JsonResponse(
+        kHttpStatusInternalError,
+        {{"ok", false},
+         {"code", "invalid_path"},
+         {"error", "cannot inspect " + std::string(display_rel) + ": " +
+                       std::strerror(errno)}});
+  }
+  if (S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode)) {
+    return JsonResponse(
+        kHttpStatusBadRequest,
+        {{"ok", false},
+         {"code", "invalid_path"},
+         {"error", std::string(role) + " is not a regular file"}});
+  }
+  return std::nullopt;
+}
+
+std::optional<Response> CheckDiskSha256Conflict(
+    const fs::path& abs_target, std::string_view display_path,
+    std::string_view expected_sha256, std::size_t max_bytes) {
+  struct stat st {};
+  if (::lstat(abs_target.c_str(), &st) != 0) {
+    const int err = errno;
+    if (err == ENOENT) {
+      if (expected_sha256.empty()) return std::nullopt;
+      return JsonResponse(
+          kHttpStatusConflict,
+          {{"ok", false},
+           {"code", "disk_conflict"},
+           {"error", std::string(display_path) +
+                         " was removed on disk since it was loaded"},
+           {"path", std::string(display_path)},
+           {"expected_sha256", std::string(expected_sha256)},
+           {"actual_sha256", ""}});
+    }
+    const bool perm = IsPermissionErrno(err);
+    return JsonResponse(
+        perm ? kHttpStatusForbidden : kHttpStatusInternalError,
+        {{"ok", false},
+         {"code", perm ? "permission_denied" : "invalid_path"},
+         {"error", "cannot inspect " + std::string(display_path) + ": " +
+                       std::strerror(err)}});
+  }
+  if (S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode)) {
+    return JsonResponse(
+        kHttpStatusBadRequest,
+        {{"ok", false},
+         {"code", "invalid_path"},
+         {"error", std::string(display_path) + " is not a regular file"}});
+  }
+  std::string read_err;
+  const auto disk_text =
+      ReadRegularFileBounded(abs_target, max_bytes, read_err);
+  if (!disk_text) {
+    return JsonResponse(kHttpStatusInternalError,
+                        {{"ok", false},
+                         {"code", "invalid_path"},
+                         {"error", "cannot read " + std::string(display_path) +
+                                       " to verify disk hash: " + read_err}});
+  }
+  const std::string actual_sha = Sha256Hex(*disk_text);
+  if (actual_sha != expected_sha256) {
+    const std::string msg =
+        expected_sha256.empty()
+            ? (std::string(display_path) +
+               " was created on disk since workspace was loaded")
+            : (std::string(display_path) +
+               " changed on disk since it was loaded");
+    return JsonResponse(kHttpStatusConflict,
+                        {{"ok", false},
+                         {"code", "disk_conflict"},
+                         {"error", msg},
+                         {"path", std::string(display_path)},
+                         {"expected_sha256", std::string(expected_sha256)},
+                         {"actual_sha256", actual_sha}});
+  }
+  return std::nullopt;
 }
 
 }  // namespace internal

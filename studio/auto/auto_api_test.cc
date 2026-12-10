@@ -1409,5 +1409,80 @@ TEST(AutoApiWorkspaceTest,
   fs::remove_all(root);
 }
 
+// REQ-SAFE-35, REQ-DEV-14
+TEST(AutoApiTest, DiskConflictReloadAndForceOverwrite) {
+  const fs::path root = CreateTempWorkspace("disk_conflict");
+  const fs::path cfg = root / "main_processor" / "configuration";
+  const fs::path path_file = cfg / "trajectories" / "sample_path.path.json";
+  const fs::path auto_toml = cfg / "subsystems" / "autonomous.toml";
+
+  AutoApi api(Options{.robot_dir = root});
+  const json proj0 = json::parse(api.GetProject().body);
+  const std::string orig_path_sha = proj0["paths"][0]["sha256"];
+  const std::string orig_toml_sha = proj0["autonomous_toml_sha256"];
+  json edited = proj0["paths"][0]["spec"];
+  edited["default_max_speed_mps"] = 2.9;
+
+  auto save_path = [&](bool force) {
+    json req = {{"file_path", "trajectories/sample_path.path.json"},
+                {"spec", edited}};
+    if (force) req["force"] = true;
+    return api.PostPathSave(req.dump());
+  };
+  auto save_routine = [&](std::vector<std::string> steps, bool force) {
+    json req = {{"name", "center_auto"}, {"steps", std::move(steps)}};
+    if (force) req["force"] = true;
+    return api.PostRoutineSave(req.dump());
+  };
+
+  // 1. External edit to .path.json -> HTTP 409 Conflict, disk untouched.
+  const std::string ext_path = ReadTextFile(path_file) + "\n";
+  WriteTextFile(path_file, ext_path);
+  const Response p_res = save_path(false);
+  ASSERT_EQ(p_res.status, 409) << p_res.body;
+  const json pbody = json::parse(p_res.body);
+  EXPECT_FALSE(pbody["ok"].get<bool>());
+  EXPECT_EQ(pbody["code"], "disk_conflict");
+  EXPECT_EQ(pbody["path"], "trajectories/sample_path.path.json");
+  EXPECT_EQ(pbody["expected_sha256"], orig_path_sha);
+  EXPECT_EQ(pbody["actual_sha256"], Sha256Hex(ext_path));
+  EXPECT_EQ(ReadTextFile(path_file), ext_path);
+
+  // 2. External edit to autonomous.toml -> HTTP 409 Conflict, disk untouched.
+  const std::string ext_toml =
+      ReadTextFile(auto_toml) + "# external VS Code edit\n";
+  WriteTextFile(auto_toml, ext_toml);
+  const Response t_res = save_routine({"mpcc sample_path", "wait 0.5"}, false);
+  ASSERT_EQ(t_res.status, 409) << t_res.body;
+  const json tbody = json::parse(t_res.body);
+  EXPECT_FALSE(tbody["ok"].get<bool>());
+  EXPECT_EQ(tbody["code"], "disk_conflict");
+  EXPECT_EQ(tbody["path"], "subsystems/autonomous.toml");
+  EXPECT_EQ(tbody["expected_sha256"], orig_toml_sha);
+  EXPECT_EQ(tbody["actual_sha256"], Sha256Hex(ext_toml));
+  EXPECT_EQ(ReadTextFile(auto_toml), ext_toml);
+
+  // 3. POST /api/reload refreshes state & disk hashes -> clean saves succeed.
+  const Response r_res = api.HandleRequest("POST", "/api/reload", "", "{}");
+  ASSERT_EQ(r_res.status, 200) << r_res.body;
+  const json reloaded = json::parse(r_res.body);
+  EXPECT_TRUE(reloaded["ok"].get<bool>());
+  EXPECT_EQ(reloaded["paths"][0]["sha256"], Sha256Hex(ext_path));
+  EXPECT_EQ(reloaded["autonomous_toml_sha256"], Sha256Hex(ext_toml));
+  ASSERT_EQ(save_path(false).status, 200);
+  ASSERT_EQ(save_routine({"mpcc sample_path", "wait 0.5"}, false).status, 200);
+
+  // 4. Subsequent external edits + explicit force: true overwrite cleanly.
+  WriteTextFile(path_file, ReadTextFile(path_file) + " ");
+  WriteTextFile(auto_toml, ReadTextFile(auto_toml) + "# second edit\n");
+  edited["default_max_speed_mps"] = 3.1;
+  ASSERT_EQ(save_path(true).status, 200);
+  EXPECT_NE(ReadTextFile(path_file).find("3.1"), std::string::npos);
+  ASSERT_EQ(save_routine({"wait 1.25"}, true).status, 200);
+  EXPECT_NE(ReadTextFile(auto_toml).find("wait 1.25"), std::string::npos);
+
+  fs::remove_all(root);
+}
+
 }  // namespace
 }  // namespace studio::auto_builder

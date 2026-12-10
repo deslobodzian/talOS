@@ -4,8 +4,8 @@
 //
 // The list is virtualized (fixed row height, a window of rows around the
 // scroll position), so a retained history of thousands of events stays smooth.
-// All browser access -- clipboard, scroll, resize -- happens in handlers and
-// effects, so react-dom/server renders the list in tests.
+// All browser access -- scroll, resize -- happens in handlers and effects, so
+// react-dom/server renders the list in tests.
 
 import {useEffect, useMemo, useRef, useState} from 'react';
 
@@ -17,6 +17,7 @@ import type {
   Severity,
   StudioActions
 } from '../../data/types';
+import {type PlotChannelStatus, usePanelNavigation} from '../../layout/navigation';
 import {timestamp} from '../../ui/formatters';
 import {EmptyState} from '../../ui/primitives';
 import type {PanelDefinition, PanelProps} from '../types';
@@ -59,16 +60,24 @@ function parseConfig(raw: unknown): EventsConfig {
 const ROW_HEIGHT = 30;
 const OVERSCAN = 8;
 const SSR_VIEWPORT = 480;
+const PLOT_FEEDBACK_MS = 1500;
+const EMPTY_PLOTTED: ReadonlySet<string> = new Set<string>();
 
-function EventRow({event, cursorNs, copied, onCopy, onSeek}: {
+function EventRow({event, cursorNs, plottedFeedback, inPlot, onPlot, onSeek}: {
   event: RobotEvent;
   cursorNs: string|null;
-  copied: boolean;
-  onCopy: (channel: string) => void;
+  plottedFeedback: boolean;
+  inPlot: boolean;
+  onPlot: (channel: string) => void;
   onSeek: (t_ns: string) => void;
 }) {
   const rel = formatRelative(event.t_ns, cursorNs);
   const channel = event.channel;
+  const active = plottedFeedback || inPlot;
+  const label = plottedFeedback ? 'added' : inPlot ? 'in plot' : 'plot';
+  const title = plottedFeedback ? `Added ${channel} to Plot` :
+                inPlot ? `${channel} is in Plot` :
+                         `Add ${channel} to Plot`;
   return <div
       className={'event-row' + (rel.future ? ' future' : '')}
       title={timestamp(event.t_ns)}
@@ -89,13 +98,16 @@ function EventRow({event, cursorNs, copied, onCopy, onSeek}: {
       {event.detail && <span className="event-detail">{event.detail}</span>}
     </span>
     {channel && <button
-        className={'plot-afford' + (copied ? ' copied' : '')}
-        title={channel}
+        type="button"
+        className={'plot-afford' + (active ? ' plotted' : '')}
+        title={title}
+        aria-label={inPlot && !plottedFeedback ? `${channel} is in plot` :
+                                                 `Add ${channel} to plot`}
         onClick={e => {
           e.stopPropagation();
-          onCopy(channel);
+          onPlot(channel);
         }}>
-      {copied ? 'copied' : 'plot'}
+      {label}
     </button>}
   </div>;
 }
@@ -114,6 +126,8 @@ export type EventsPanelViewProps = PanelProps<EventsConfig> & {
   playback: PlaybackState;
   actions: StudioActions;
   recorded: boolean;
+  plottedChannels?: ReadonlySet<string>;
+  onPlotChannel?: (channel: string) => PlotChannelStatus|void;
   hooks?: EventsPanelHooks;
 };
 
@@ -124,6 +138,8 @@ export function EventsPanelView({
   playback,
   actions,
   recorded,
+  plottedChannels = EMPTY_PLOTTED,
+  onPlotChannel,
   hooks = REACT_HOOKS
 }: EventsPanelViewProps) {
   const {
@@ -146,7 +162,7 @@ export function EventsPanelView({
   const scrollRef = useRefHook<HTMLDivElement>(null);
   const [start, setStart] = useStateHook(0);
   const [viewport, setViewport] = useStateHook(SSR_VIEWPORT);
-  const [copied, setCopied] = useStateHook<string|null>(null);
+  const [plottedFeedback, setPlottedFeedback] = useStateHook<string|null>(null);
 
   const hasList = events.length > 0 && filtered.length > 0;
   const newestId = filtered.length ? filtered[0].id : null;
@@ -185,12 +201,12 @@ export function EventsPanelView({
     }
   }, [hasList]);
 
-  // The "copied" hint fades back to "plot" on its own.
+  // The "added" hint fades back to "in plot" / "plot" on its own.
   useEffectHook(() => {
-    if (copied == null) return;
-    const id = setTimeout(() => setCopied(null), 1500);
+    if (plottedFeedback == null) return;
+    const id = setTimeout(() => setPlottedFeedback(null), PLOT_FEEDBACK_MS);
     return () => clearTimeout(id);
-  }, [copied]);
+  }, [plottedFeedback]);
 
   const onScroll = () => {
     const el = scrollRef.current;
@@ -221,10 +237,11 @@ export function EventsPanelView({
         [...config.categories, category]
   });
 
-  const copyChannel = (channel: string) => {
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText)
-      navigator.clipboard.writeText(channel).catch(() => {});
-    setCopied(channel);
+  const plotChannel = (channel: string) => {
+    const status = onPlotChannel?.(channel);
+    if (status !== 'already_plotted') {
+      setPlottedFeedback(channel);
+    }
   };
 
   return <div className="events-panel">
@@ -280,8 +297,9 @@ export function EventsPanelView({
         {rows.map((event, i) => <div key={event.id} className="event-row-slot"
             style={{top: (effectiveStart + i) * ROW_HEIGHT}}>
           <EventRow event={event} cursorNs={playback.cursor_ns}
-                    copied={copied === event.channel}
-                    onCopy={copyChannel}
+                    plottedFeedback={plottedFeedback === event.channel}
+                    inPlot={Boolean(event.channel && plottedChannels.has(event.channel))}
+                    onPlot={plotChannel}
                     onSeek={t => {
                       actions.seek(t);
                       setConfig({...config, follow: false});
@@ -297,12 +315,15 @@ function EventsPanel(props: PanelProps<EventsConfig>) {
   const playback = usePlayback();
   const actions = useActions();
   const sourceKind = useSourceKind();
+  const navigation = usePanelNavigation();
   return EventsPanelView({
     ...props,
     events,
     playback,
     actions,
-    recorded: sourceKind === 'recorded'
+    recorded: sourceKind === 'recorded',
+    plottedChannels: navigation.plottedChannels,
+    onPlotChannel: navigation.plotChannel
   });
 }
 

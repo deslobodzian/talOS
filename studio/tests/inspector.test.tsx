@@ -10,8 +10,18 @@ import type {Snapshot} from '../src/core';
 import {createStaticStudio, StudioProvider} from '../src/data/studio';
 import {TelemetryStore} from '../src/data/store';
 import {ChannelKind} from '../src/generated/talos/telemetry/channel-kind';
-import {inspectorPanel} from '../src/panels/inspector';
+import {PanelNavigationProvider} from '../src/layout/navigation';
+import {
+  addChannelToPlot,
+  findPanel,
+  panelNode,
+  plotChannelsInTree,
+  splitNode
+} from '../src/layout/tree';
+import type {LayoutNode} from '../src/layout/types';
+import {inspectorPanel, type InspectorConfig} from '../src/panels/inspector';
 import {channelAge} from '../src/panels/inspector/staleness';
+import type {PanelProps} from '../src/panels/types';
 
 function frame(t_ns: bigint, channels: Record<string, number>): Snapshot {
   return {
@@ -82,4 +92,103 @@ test('NaN, infinities and exact integers survive the store into the Inspector', 
   assert.ok(html.includes('<b>NaN</b>'), html);
   assert.ok(html.includes('<b>Infinity</b>'));
   assert.ok(html.includes('<b>9,007,199,254,740,993</b>'));
+});
+
+// REQ-DEV-14
+test('clicking + in Inspector adds the channel to Plot state without duplicating it', () => {
+  const studio = createStaticStudio({
+    frames: [frame(1_000_000_000n, {'drive/vx': 1.5, 'drive/vy': 0.25})],
+    playback: {mode: 'PAUSED', cursor_ns: '1000000000'}
+  });
+  let root: LayoutNode = splitNode('row', [
+    panelNode('plot', 'plot-1', {channels: [], windowSeconds: null, events: true}),
+    panelNode('inspector', 'insp-1', {})
+  ]);
+  const clipboardWrites: string[] = [];
+  const origClipboard = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {clipboard: {writeText: (s: string) => { clipboardWrites.push(s); return Promise.resolve(); }}}
+  });
+
+  try {
+    const findAddButton = (targetRoot: LayoutNode, channel: string): (() => void)|null => {
+      let onClick: (() => void)|null = null;
+      const plotted = new Set(plotChannelsInTree(targetRoot));
+      function walk(node: unknown) {
+        if (!node || typeof node !== 'object') return;
+        if (Array.isArray(node)) {
+          for (const item of node) walk(item);
+          return;
+        }
+        const el = node as React.ReactElement<Record<string, unknown>>;
+        if (typeof el.type === 'function') {
+          walk((el.type as (p: unknown) => unknown)(el.props));
+          return;
+        }
+        const label = typeof el.props?.['aria-label'] === 'string' ?
+            el.props['aria-label'] :
+            '';
+        if (el.type === 'button' &&
+            String(el.props?.className ?? '').includes('add-plot') &&
+            label.includes(channel) && typeof el.props.onClick === 'function') {
+          onClick = el.props.onClick as () => void;
+        }
+        if (el.props?.children) walk(el.props.children);
+      }
+      function Probe() {
+        const Component = inspectorPanel.component as React.FC<PanelProps<InspectorConfig>>;
+        walk(Component({config: {}, setConfig() {}, instanceId: 'insp-1'}));
+        return null;
+      }
+      const nav = {
+        openPanel() {},
+        plotChannel(ch: string) {
+          const res = addChannelToPlot(root, ch);
+          root = res.root;
+          return res.status;
+        },
+        plottedChannels: plotted
+      };
+      renderToStaticMarkup(
+          <StudioProvider studio={studio}>
+            <PanelNavigationProvider value={nav}><Probe/></PanelNavigationProvider>
+          </StudioProvider>);
+      return onClick;
+    };
+
+    const clickFirst = findAddButton(root, 'drive/vx');
+    assert.ok(clickFirst, 'expected + button for drive/vx');
+    clickFirst();
+    assert.deepEqual(
+        (findPanel(root, 'plot-1')!.config as {channels: string[]}).channels,
+        ['drive/vx']);
+    // Clicking + must plot directly, never silently copy to clipboard.
+    assert.deepEqual(clipboardWrites, []);
+
+    // Second click on the same channel must not duplicate it in Plot config.
+    const clickSecond = findAddButton(root, 'drive/vx');
+    assert.ok(clickSecond);
+    clickSecond();
+    assert.deepEqual(
+        (findPanel(root, 'plot-1')!.config as {channels: string[]}).channels,
+        ['drive/vx']);
+
+    // Once plotted, Inspector renders "In plot" status for that channel.
+    const htmlAfter = renderToStaticMarkup(
+        <StudioProvider studio={studio}>
+          <PanelNavigationProvider value={{
+            openPanel() {},
+            plotChannel: () => 'already_plotted',
+            plottedChannels: new Set(plotChannelsInTree(root))
+          }}>
+            <inspectorPanel.component config={{}} setConfig={() => {}} instanceId="insp-1"/>
+          </PanelNavigationProvider>
+        </StudioProvider>);
+    assert.ok(htmlAfter.includes('In plot'), htmlAfter);
+    assert.ok(htmlAfter.includes('aria-label="drive/vx is in plot"'), htmlAfter);
+  } finally {
+    if (origClipboard) Object.defineProperty(globalThis, 'navigator', origClipboard);
+    else delete (globalThis as {navigator?: unknown}).navigator;
+  }
 });

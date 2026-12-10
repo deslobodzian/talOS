@@ -199,3 +199,10 @@ export const IconClose: React.FC<IconProps> = ({size = 16}) => (
     <path d="M4.5 4.5l9 9M13.5 4.5l-9 9" />
   </svg>
 );
+
+export const IconRefresh: React.FC<IconProps> = ({size = 16}) => (
+  <svg {...base(size)}>
+    <path d="M14.5 9a5.5 5.5 0 1 1-1.4-3.7" />
+    <path d="M14.5 3.5v2.8h-2.8" />
+  </svg>
+);

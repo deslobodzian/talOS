@@ -13,6 +13,7 @@ import {
 } from './path_helpers';
 import {parsePathJson, pathSpecHash} from './path_schema';
 import type {
+  DiskConflictDetail,
   NamedPose,
   PathRenameSuccessResponse,
   ProjectPathEntry,
@@ -20,6 +21,13 @@ import type {
   Selection,
   SpatialPathSpec,
 } from './types';
+
+export interface PathDiskConflict extends DiskConflictDetail {
+  kind: 'path';
+  filePath: string;
+  spec: SpatialPathSpec;
+  pathIndex: number;
+}
 
 const HISTORY_LIMIT = 80;
 
@@ -101,6 +109,7 @@ export interface UsePathControllerParams {
   onBackendError: (msg: string | null) => void;
   onConfigShaUpdate: (sha: string) => void;
   onSaveError: (msg: string | null) => void;
+  onDiskConflict?: (conflict: PathDiskConflict | null) => void;
 }
 
 export function usePathController(params: UsePathControllerParams) {
@@ -114,6 +123,7 @@ export function usePathController(params: UsePathControllerParams) {
     onBackendError,
     onConfigShaUpdate,
     onSaveError,
+    onDiskConflict,
   } = params;
 
   const [paths, setPaths] = useState<ProjectPathEntry[]>([]);
@@ -129,14 +139,20 @@ export function usePathController(params: UsePathControllerParams) {
   const savedHashesRef = useRef(savedHashes);
   savedHashesRef.current = savedHashes;
 
-  const initFromProject = useCallback((loaded: ProjectResponse) => {
-    setPaths(loaded.paths);
-    setSavedHashes(loaded.paths.map(p => pathSpecHash(p.spec)));
-    setActivePathIndex(0);
-    setUndoStack([]);
-    setRedoStack([]);
-    setImportError(null);
-  }, []);
+  const initFromProject = useCallback(
+    (loaded: ProjectResponse, preserveFilePath?: string) => {
+      setPaths(loaded.paths);
+      setSavedHashes(loaded.paths.map(p => pathSpecHash(p.spec)));
+      const preservedIdx = preserveFilePath
+        ? loaded.paths.findIndex(p => p.file_path === preserveFilePath)
+        : -1;
+      setActivePathIndex(preservedIdx >= 0 ? preservedIdx : 0);
+      setUndoStack([]);
+      setRedoStack([]);
+      setImportError(null);
+    },
+    [],
+  );
 
   const activeEntry = paths[activePathIndex] ?? null;
   const activeSpec = activeEntry?.spec ?? null;
@@ -235,57 +251,92 @@ export function usePathController(params: UsePathControllerParams) {
     });
   }, [activePathIndex, activeSpec, redoStack]);
 
-  const handleSavePath = useCallback(async () => {
-    if (!activeEntry) return;
-    setIsSaving(true);
-    onSaveError(null);
-    try {
-      const res = await activeClient.savePath({
-        file_path: activeEntry.file_path,
-        spec: activeEntry.spec,
-      });
-      if (!mountedRef.current) return;
-      if (res.ok) {
-        setSavedHashes(prev => {
-          const next = prev.slice();
-          next[activePathIndex] = pathSpecHash(activeEntry.spec);
-          return next;
+  const handleSavePath = useCallback(
+    async (
+      force = false,
+      targetOverride?: {
+        filePath: string;
+        spec: SpatialPathSpec;
+        pathIndex: number;
+      },
+    ) => {
+      const target = targetOverride
+        ? targetOverride
+        : activeEntry
+          ? {
+              filePath: activeEntry.file_path,
+              spec: activeEntry.spec,
+              pathIndex: activePathIndex,
+            }
+          : null;
+      if (!target) return;
+      setIsSaving(true);
+      onSaveError(null);
+      try {
+        const res = await activeClient.savePath({
+          file_path: target.filePath,
+          spec: target.spec,
+          ...(force ? {force: true} : {}),
         });
-        setPaths(prev => {
-          const next = prev.slice();
-          if (next[activePathIndex]) {
-            next[activePathIndex] = {
-              ...next[activePathIndex],
-              sha256: res.sha256,
-              canonical_json: res.canonical_json,
-            };
+        if (!mountedRef.current) return;
+        if (res.ok) {
+          onDiskConflict?.(null);
+          setSavedHashes(prev => {
+            const next = prev.slice();
+            if (target.pathIndex >= 0 && target.pathIndex < next.length) {
+              next[target.pathIndex] = pathSpecHash(target.spec);
+            }
+            return next;
+          });
+          setPaths(prev => {
+            const next = prev.slice();
+            if (next[target.pathIndex]) {
+              next[target.pathIndex] = {
+                ...next[target.pathIndex],
+                sha256: res.sha256,
+                canonical_json: res.canonical_json,
+              };
+            }
+            return next;
+          });
+          if (typeof res.config_sha256 === 'string') {
+            onConfigShaUpdate(res.config_sha256);
           }
-          return next;
-        });
-        if (typeof res.config_sha256 === 'string') {
-          onConfigShaUpdate(res.config_sha256);
+          onBackendError(null);
+        } else if (res.code === 'disk_conflict' && onDiskConflict) {
+          onDiskConflict({
+            kind: 'path',
+            path: res.path ?? target.filePath,
+            error: res.error,
+            expected_sha256: res.expected_sha256 ?? '',
+            actual_sha256: res.actual_sha256 ?? '',
+            filePath: target.filePath,
+            spec: target.spec,
+            pathIndex: target.pathIndex,
+          });
+        } else {
+          onSaveError(res.error);
         }
-        onBackendError(null);
-      } else {
-        onSaveError(res.error);
+      } catch (err) {
+        if (!mountedRef.current) return;
+        const msg = err instanceof Error ? err.message : 'Save failed';
+        onSaveError(msg);
+        onBackendError(msg);
+      } finally {
+        if (mountedRef.current) setIsSaving(false);
       }
-    } catch (err) {
-      if (!mountedRef.current) return;
-      const msg = err instanceof Error ? err.message : 'Save failed';
-      onSaveError(msg);
-      onBackendError(msg);
-    } finally {
-      if (mountedRef.current) setIsSaving(false);
-    }
-  }, [
-    activeClient,
-    activeEntry,
-    activePathIndex,
-    mountedRef,
-    onBackendError,
-    onConfigShaUpdate,
-    onSaveError,
-  ]);
+    },
+    [
+      activeClient,
+      activeEntry,
+      activePathIndex,
+      mountedRef,
+      onBackendError,
+      onConfigShaUpdate,
+      onDiskConflict,
+      onSaveError,
+    ],
+  );
 
   const handleCreatePath = () => {
     const {name, filePath} = uniqueTrajectoryFilePath(

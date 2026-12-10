@@ -62,4 +62,21 @@ AtomicWriteResult WriteFileAtomically(const std::filesystem::path& abs_target,
                                       std::uint64_t& save_seq,
                                       bool refuse_overwrite = false);
 
+// Parses optional boolean `force` field from a JSON save request.
+bool ParseOptionalForceFlag(const nlohmann::json& req, bool& force_out,
+                            std::string& error_out);
+
+// Checks that `abs_path` exists and is a regular non-symlink file.
+std::optional<Response> CheckExistingRegularPath(
+    const std::filesystem::path& abs_path, std::string_view display_rel,
+    std::string_view role);
+
+// Verifies `abs_target` on disk still matches `expected_sha256` (empty means
+// the file is expected not to exist yet). Returns an HTTP 409 `disk_conflict`
+// response on mismatch, or an error response if unreadable/non-regular, or
+// std::nullopt when safe to write.
+std::optional<Response> CheckDiskSha256Conflict(
+    const std::filesystem::path& abs_target, std::string_view display_path,
+    std::string_view expected_sha256, std::size_t max_bytes);
+
 }  // namespace studio::auto_builder::internal

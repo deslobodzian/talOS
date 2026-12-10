@@ -53,35 +53,6 @@ std::string PathStemWithoutSuffix(const fs::path& p) {
   return stem;
 }
 
-std::optional<Response> CheckExistingRegularPath(const fs::path& abs_path,
-                                                 std::string_view display_rel,
-                                                 std::string_view role) {
-  struct stat st {};
-  if (::lstat(abs_path.c_str(), &st) != 0) {
-    if (errno == ENOENT) {
-      return internal::JsonResponse(
-          kHttpStatusNotFound, {{"ok", false},
-                                {"code", "not_found"},
-                                {"error", std::string(role) + " not found: " +
-                                              std::string(display_rel)}});
-    }
-    return internal::JsonResponse(
-        kHttpStatusInternalError,
-        {{"ok", false},
-         {"code", "invalid_path"},
-         {"error", "cannot inspect " + std::string(display_rel) + ": " +
-                       std::strerror(errno)}});
-  }
-  if (S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode)) {
-    return internal::JsonResponse(
-        kHttpStatusBadRequest,
-        {{"ok", false},
-         {"code", "invalid_path"},
-         {"error", std::string(role) + " is not a regular file"}});
-  }
-  return std::nullopt;
-}
-
 std::optional<Response> EnsureSafeTrajectoriesParent(
     const WorkspaceState& state, const fs::path& abs_target,
     std::string_view display_rel) {
@@ -176,25 +147,6 @@ void CommitPendingTomlState(WorkspaceState& state,
   state.autonomous_toml_text = sync.patched_toml;
   state.autonomous_toml_sha256 = Sha256Hex(state.autonomous_toml_text);
   internal::ApplyTrajectoriesPatchToState(state, sync.abs_toml, sync.patch);
-}
-
-json RoutinesToJson(const std::vector<internal::LoadedRoutine>& routines) {
-  json jroutines = json::array();
-  for (const internal::LoadedRoutine& lr : routines) {
-    json jr = {
-        {"name", lr.name},
-        {"steps", lr.steps},
-    };
-    if (lr.has_start_pose) {
-      jr["start_pose"] = {
-          {"x_m", lr.start_x_m},
-          {"y_m", lr.start_y_m},
-          {"yaw_rad", lr.start_yaw_rad},
-      };
-    }
-    jroutines.push_back(std::move(jr));
-  }
-  return jroutines;
 }
 
 }  // namespace
@@ -324,6 +276,7 @@ bool AutoApi::ResolveSafeSaveTarget(std::string_view rel_path,
 Response AutoApi::HandleRequest(std::string_view method, std::string_view url,
                                 std::string_view query, std::string_view body) {
   if (method == "GET" && url == "/api/project") return GetProject();
+  if (method == "POST" && url == "/api/reload") return PostReload();
   if (method == "POST" && url == "/api/evaluate") return PostEvaluate(body);
   if (method == "POST" && url == "/api/path/save") return PostPathSave(body);
   if (method == "POST" && url == "/api/path/delete") {
@@ -455,13 +408,31 @@ Response AutoApi::GetProject() {
           {"apriltags", std::move(japriltags)},
           {"load_warnings", state_->load_warnings},
           {"paths", std::move(jpaths)},
-          {"routines", RoutinesToJson(state_->routines)},
+          {"routines", internal::RoutinesToJson(state_->routines)},
           {"poses", std::move(jposes)},
           {"actions", std::move(jactions)},
           {"autonomous_toml_path", state_->autonomous_toml_path},
           {"autonomous_toml_text", state_->autonomous_toml_text},
           {"autonomous_toml_sha256", state_->autonomous_toml_sha256},
+          {"autonomous_period_s", state_->autonomous_period_s},
       });
+}
+
+Response AutoApi::PostReload() {
+  std::string err;
+  if (!internal::ReloadWorkspace(*state_, err)) {
+    return internal::JsonResponse(
+        kHttpStatusInternalError,
+        {{"ok", false}, {"code", "reload_failed"}, {"error", err}});
+  }
+  Response res = GetProject();
+  json payload = json::parse(res.body.begin(), res.body.end(), nullptr,
+                             /*allow_exceptions=*/false);
+  if (payload.is_object()) {
+    payload["ok"] = true;
+    return internal::JsonResponse(kHttpStatusOk, payload);
+  }
+  return res;
 }
 
 Response AutoApi::PostEvaluate(std::string_view body) {
@@ -495,6 +466,14 @@ Response AutoApi::PostPathSave(std::string_view body) {
         {{"ok", false},
          {"code", "invalid_path"},
          {"error", "expected JSON object with 'file_path' and 'spec'"}});
+  }
+
+  bool force = false;
+  std::string force_err;
+  if (!internal::ParseOptionalForceFlag(req, force, force_err)) {
+    return internal::JsonResponse(
+        kHttpStatusBadRequest,
+        {{"ok", false}, {"code", "invalid_path"}, {"error", force_err}});
   }
 
   fs::path abs_target;
@@ -564,6 +543,25 @@ Response AutoApi::PostPathSave(std::string_view body) {
     }
   }
 
+  if (!force) {
+    std::string expected_sha;
+    if (const auto it = state_->path_disk_sha256.find(norm_rel);
+        it != state_->path_disk_sha256.end()) {
+      expected_sha = it->second;
+    }
+    if (auto conflict = internal::CheckDiskSha256Conflict(
+            abs_target, norm_rel, expected_sha, kMaxRequestBodyBytes)) {
+      return *conflict;
+    }
+    if (toml_sync.needed) {
+      if (auto conflict = internal::CheckDiskSha256Conflict(
+              toml_sync.abs_toml, state_->autonomous_toml_path,
+              state_->autonomous_toml_sha256, kMaxRequestBodyBytes)) {
+        return *conflict;
+      }
+    }
+  }
+
   const internal::AtomicWriteResult wr = internal::WriteFileAtomically(
       abs_target, norm_rel, canonical_json, state_->save_seq,
       /*refuse_overwrite=*/false);
@@ -577,6 +575,7 @@ Response AutoApi::PostPathSave(std::string_view body) {
   CommitPendingTomlState(*state_, toml_sync);
 
   const std::string sha = Sha256Hex(canonical_json);
+  state_->path_disk_sha256[norm_rel] = sha;
   const std::string name =
       parsed.spec.name.empty() ? norm_rel : parsed.spec.name;
   bool updated = false;
@@ -635,8 +634,8 @@ Response AutoApi::PostPathDelete(std::string_view body) {
         {{"ok", false}, {"code", "invalid_path"}, {"error", path_err}});
   }
 
-  if (auto err_res =
-          CheckExistingRegularPath(abs_target, norm_rel, "path file")) {
+  if (auto err_res = internal::CheckExistingRegularPath(abs_target, norm_rel,
+                                                        "path file")) {
     return *err_res;
   }
 
@@ -685,6 +684,7 @@ Response AutoApi::PostPathDelete(std::string_view body) {
 
   CommitPendingTomlState(*state_, toml_sync);
 
+  state_->path_disk_sha256.erase(norm_rel);
   state_->paths.erase(std::remove_if(state_->paths.begin(), state_->paths.end(),
                                      [&](const LoadedPath& lp) {
                                        return lp.file_path == norm_rel;
@@ -752,8 +752,8 @@ Response AutoApi::PostPathRename(std::string_view body) {
         {{"ok", false}, {"code", "invalid_path"}, {"error", err}});
   }
 
-  if (auto err_res =
-          CheckExistingRegularPath(from_abs, from_rel, "source path")) {
+  if (auto err_res = internal::CheckExistingRegularPath(from_abs, from_rel,
+                                                        "source path")) {
     return *err_res;
   }
 
@@ -865,6 +865,8 @@ Response AutoApi::PostPathRename(std::string_view body) {
   CommitPendingTomlState(*state_, toml_sync);
 
   const std::string sha = Sha256Hex(canonical_json);
+  state_->path_disk_sha256.erase(from_rel);
+  state_->path_disk_sha256[to_rel] = sha;
   bool updated = false;
   for (LoadedPath& lp : state_->paths) {
     if (lp.file_path == from_rel) {

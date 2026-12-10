@@ -15,6 +15,7 @@ import {
   BackendUnavailableError,
   createDefaultClients,
 } from './api_client';
+import {DiskConflictBanner} from './components/ConflictBanner';
 import {
   ConfirmDialog,
   PitOverlayDialog,
@@ -59,8 +60,11 @@ import type {
   ToolMode,
 } from './types';
 import {useAutoEvaluators} from './useAutoEvaluators';
-import {usePathController} from './usePathController';
-import {useRoutineController} from './useRoutineController';
+import {type PathDiskConflict, usePathController} from './usePathController';
+import {
+  type RoutineDiskConflict,
+  useRoutineController,
+} from './useRoutineController';
 
 export interface AppProps {
   apiClient?: AutoApiClient;
@@ -101,6 +105,10 @@ export const App: React.FC<AppProps> = ({
   const [reconnectAttempt, setReconnectAttempt] = useState(0);
   const [reconnectEpoch, setReconnectEpoch] = useState(0);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [diskConflict, setDiskConflict] = useState<
+    PathDiskConflict | RoutineDiskConflict | null
+  >(null);
+  const [isReloading, setIsReloading] = useState(false);
 
   const [alliance, setAlliance] = useState<Alliance>('blue');
   const [flip, setFlip] = useState<AllianceFlip>('rotate');
@@ -187,6 +195,7 @@ export const App: React.FC<AppProps> = ({
       setProject(prev => (prev ? {...prev, config_sha256: sha} : prev));
     }, []),
     onSaveError: setSaveError,
+    onDiskConflict: setDiskConflict,
   });
 
   const routineCtrl = useRoutineController({
@@ -199,6 +208,7 @@ export const App: React.FC<AppProps> = ({
     activeSpec: pathCtrl.activeSpec,
     onSelect: setSelection,
     onSaveError: setSaveError,
+    onDiskConflict: setDiskConflict,
     onTomlSaved: useCallback(res => {
       setProject(prev =>
         prev
@@ -273,17 +283,94 @@ export const App: React.FC<AppProps> = ({
   }, [telemetryClient]);
 
   const applyLoadedProject = useCallback(
-    (loaded: ProjectResponse) => {
+    (
+      loaded: ProjectResponse,
+      preserve?: {filePath?: string; routineName?: string},
+    ) => {
       setProject(loaded);
-      pathCtrl.initFromProject(loaded);
-      routineCtrl.initFromProject(loaded);
+      pathCtrl.initFromProject(loaded, preserve?.filePath);
+      routineCtrl.initFromProject(loaded, preserve?.routineName);
       setSelection(null);
       resetScrubRef.current();
       setBackendError(null);
+      setDiskConflict(null);
+      setSaveError(null);
       setReconnectAttempt(0);
     },
     [pathCtrl.initFromProject, routineCtrl.initFromProject],
   );
+
+  const performReloadFromDisk = useCallback(async () => {
+    setIsReloading(true);
+    setSaveError(null);
+    try {
+      const res = await activeClient.reload();
+      if (!mountedRef.current) return;
+      if (!res.ok) {
+        setSaveError(res.error);
+        return;
+      }
+      applyLoadedProject(res, {
+        filePath: pathCtrl.activeEntry?.file_path,
+        routineName: routineCtrl.activeRoutine?.name,
+      });
+      setReconnectEpoch(e => e + 1);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      const msg = err instanceof Error ? err.message : 'Reload failed';
+      setSaveError(msg);
+      setBackendError(msg);
+    } finally {
+      if (mountedRef.current) setIsReloading(false);
+    }
+  }, [
+    activeClient,
+    applyLoadedProject,
+    pathCtrl.activeEntry?.file_path,
+    routineCtrl.activeRoutine?.name,
+  ]);
+
+  const handleRequestHeaderReload = useCallback(() => {
+    const hasUnsaved =
+      pathCtrl.isActiveDirty ||
+      pathCtrl.dirtyPathIndices.size > 0 ||
+      routineCtrl.isRoutineDirty;
+    if (hasUnsaved) {
+      dialogs.openConfirm({
+        title: 'Reload workspace from disk?',
+        message:
+          'Reloading from disk will discard unsaved path and routine changes in the editor.',
+        confirmLabel: 'Reload from disk',
+        onConfirm: () => void performReloadFromDisk(),
+      });
+      return;
+    }
+    void performReloadFromDisk();
+  }, [
+    dialogs,
+    pathCtrl.dirtyPathIndices.size,
+    pathCtrl.isActiveDirty,
+    performReloadFromDisk,
+    routineCtrl.isRoutineDirty,
+  ]);
+
+  const handleOverwriteConflict = useCallback(() => {
+    if (!diskConflict) return;
+    if (diskConflict.kind === 'path') {
+      const currentEntry = pathCtrl.paths[diskConflict.pathIndex];
+      const latestSpec =
+        currentEntry && currentEntry.file_path === diskConflict.filePath
+          ? currentEntry.spec
+          : diskConflict.spec;
+      void pathCtrl.handleSavePath(true, {
+        filePath: diskConflict.filePath,
+        spec: latestSpec,
+        pathIndex: diskConflict.pathIndex,
+      });
+    } else {
+      void routineCtrl.retryRoutineSaveWithForce(diskConflict);
+    }
+  }, [diskConflict, pathCtrl, routineCtrl]);
 
   const loadProject = useCallback(
     async (clientToUse: AutoApiClient, allowStaticDemoFallback: boolean) => {
@@ -477,9 +564,11 @@ export const App: React.FC<AppProps> = ({
         isRoutineDirty={routineCtrl.isRoutineDirty}
         hasRoutineErrors={Boolean(routineValidation && !routineValidation.ok)}
         isSaving={pathCtrl.isSaving}
+        isReloading={isReloading}
         cycleDurationS={evaluation ? evaluation.duration_s : null}
         routineDurationS={routineEval ? routineEval.total_duration_s : null}
         routineEstimated={routineEstimated}
+        autonomousPeriodS={project?.autonomous_period_s}
         telemetry={telemetry}
         robotManifest={manifestResult}
         localConfigSha256={project?.config_sha256 ?? ''}
@@ -488,6 +577,7 @@ export const App: React.FC<AppProps> = ({
         theme={theme}
         onSave={() => void pathCtrl.handleSavePath()}
         onSaveRoutine={() => routineCtrl.setSaveDialogOpen(true)}
+        onReload={handleRequestHeaderReload}
         onAllianceChange={setAlliance}
         onFlipChange={setFlip}
         onThemeToggle={() => setTheme(t => (t === 'light' ? 'dark' : 'light'))}
@@ -519,6 +609,17 @@ export const App: React.FC<AppProps> = ({
               </button>
             </div>
           </div>
+        )}
+
+        {diskConflict && (
+          <DiskConflictBanner
+            conflict={diskConflict}
+            isBusy={
+              isReloading || pathCtrl.isSaving || routineCtrl.isSavingRoutine
+            }
+            onReloadFromDisk={() => void performReloadFromDisk()}
+            onOverwriteDisk={handleOverwriteConflict}
+          />
         )}
 
         {saveError && (
@@ -749,6 +850,7 @@ export const App: React.FC<AppProps> = ({
             subsystems={project.subsystems ?? []}
             baseDynamics={project.dynamics}
             dynamicsOverride={dynamicsOverride}
+            autonomousPeriodS={project.autonomous_period_s}
             alliance={alliance}
             selection={selection}
             isViewerMode={isViewerMode}

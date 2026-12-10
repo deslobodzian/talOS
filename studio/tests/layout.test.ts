@@ -15,16 +15,19 @@ import {
 } from '../src/layout/presets';
 import {panelById} from '../src/panels/registry';
 import {
+  addChannelToPlot,
   close,
   countPanels,
   emptyWorkspace,
   findPanel,
+  findPanelByType,
   listPanelIds,
   MIN_PANEL_SIZE,
   normalizeSizes,
   nudge,
   panelNode,
   parseWorkspace,
+  plotChannelsInTree,
   replacePanel,
   resize,
   serialize,
@@ -266,4 +269,47 @@ test('workspace import rejects invalid documents without substituting defaults',
   }
   const workspace = defaultWorkspace();
   assert.deepEqual(importWorkspace(exportWorkspace(workspace)), workspace);
+});
+
+// REQ-DEV-14
+test('addChannelToPlot adds to active/first Plot panel, deduplicates, or opens one', () => {
+  // Existing Plot panel beside Inspector: adds channel and preserves config.
+  const signalsRoot = splitNode('row', [
+    panelNode('plot', 'plot-1', {channels: ['a/x'], windowSeconds: 30, events: false}),
+    p('inspector', 'insp-1')
+  ]);
+  const added = addChannelToPlot(signalsRoot, 'b/y');
+  assert.equal(added.status, 'added');
+  assert.equal(added.plotInstanceId, 'plot-1');
+  assert.deepEqual(findPanel(added.root, 'plot-1')!.config,
+                   {channels: ['a/x', 'b/y'], windowSeconds: 30, events: false});
+
+  // Clicking '+' again on the same channel deduplicates cleanly.
+  const dup = addChannelToPlot(added.root, 'b/y');
+  assert.equal(dup.status, 'already_plotted');
+  assert.equal(dup.root, added.root);
+  assert.deepEqual(plotChannelsInTree(dup.root), ['a/x', 'b/y']);
+
+  // Preferred Plot panel is chosen when multiple Plot panels are open.
+  const twoPlots = splitNode('row', [
+    panelNode('plot', 'plot-1', {channels: ['a/x'], windowSeconds: null, events: true}),
+    panelNode('plot', 'plot-2', {channels: [], windowSeconds: 10, events: true})
+  ]);
+  const toSecond = addChannelToPlot(twoPlots, 'c/z', 'plot-2');
+  assert.equal(toSecond.status, 'added');
+  assert.equal(toSecond.plotInstanceId, 'plot-2');
+  assert.deepEqual((findPanel(toSecond.root, 'plot-1')!.config as {channels: string[]}).channels,
+                   ['a/x']);
+  assert.deepEqual((findPanel(toSecond.root, 'plot-2')!.config as {channels: string[]}).channels,
+                   ['c/z']);
+
+  // Page with no Plot panel opens one preloaded with the channel.
+  const noPlotRoot = p('inspector', 'insp-only');
+  const opened = addChannelToPlot(noPlotRoot, 'drive/speed', null, () => 'plot-new', 'insp-only');
+  assert.equal(opened.status, 'opened_plot');
+  assert.equal(opened.plotInstanceId, 'plot-new');
+  const newPlot = findPanelByType(opened.root, 'plot');
+  assert.ok(newPlot);
+  assert.equal(newPlot.instanceId, 'plot-new');
+  assert.deepEqual(newPlot.config, {channels: ['drive/speed'], windowSeconds: null, events: true});
 });

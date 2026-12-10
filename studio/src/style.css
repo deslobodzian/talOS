@@ -1289,6 +1289,38 @@ th.sortable i {
   width: 100%;
 }
 
+.shell-toast {
+  position: fixed;
+  right: 16px;
+  bottom: 68px;
+  z-index: 30;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(420px, calc(100vw - 32px));
+  padding: 8px 12px;
+  border: 1px solid var(--ok);
+  border-radius: var(--radius-md);
+  background: var(--surface-3);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.shell-toast-dismiss {
+  border: none;
+  background: none;
+  color: var(--muted);
+  padding: 2px 6px;
+  min-width: 24px;
+  min-height: 24px;
+  line-height: 1;
+}
+
+.shell-toast-dismiss:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
 /* --- 11. Responsive ------------------------------------------------------- */
 
 @media (max-width: 900px) {

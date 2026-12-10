@@ -11,15 +11,25 @@ import {
 } from './path_helpers';
 import {parseRoutineStep} from './routine_grammar';
 import type {
+  DiskConflictDetail,
   Pose2D,
   ProjectPathEntry,
   ProjectResponse,
+  RoutineSaveRequest,
   RoutineSaveSuccessResponse,
   RoutineSpec,
   Selection,
   SpatialPathSpec,
 } from './types';
 import type {DialogCallbacks} from './usePathController';
+
+export interface RoutineDiskConflict extends DiskConflictDetail {
+  kind: 'routine';
+  request: RoutineSaveRequest;
+  mergeOp: RoutineSaveMergeOp;
+  preferredName?: string;
+  fallbackIdx: number;
+}
 
 export interface UseRoutineControllerParams {
   activeClient: AutoApiClient;
@@ -31,6 +41,7 @@ export interface UseRoutineControllerParams {
   activeSpec: SpatialPathSpec | null;
   onSelect: (sel: Selection) => void;
   onSaveError: (msg: string | null) => void;
+  onDiskConflict?: (conflict: RoutineDiskConflict | null) => void;
   onTomlSaved: (res: RoutineSaveSuccessResponse) => void;
 }
 
@@ -110,6 +121,7 @@ export function useRoutineController(params: UseRoutineControllerParams) {
     activeSpec,
     onSelect,
     onSaveError,
+    onDiskConflict,
     onTomlSaved,
   } = params;
 
@@ -126,11 +138,17 @@ export function useRoutineController(params: UseRoutineControllerParams) {
   const savedHashesRef = useRef(savedRoutineHashes);
   savedHashesRef.current = savedRoutineHashes;
 
-  const initFromProject = useCallback((loaded: ProjectResponse) => {
-    setRoutines(loaded.routines);
-    setSavedRoutineHashes(hashMapFor(loaded.routines));
-    setActiveRoutineIndex(0);
-  }, []);
+  const initFromProject = useCallback(
+    (loaded: ProjectResponse, preserveRoutineName?: string) => {
+      setRoutines(loaded.routines);
+      setSavedRoutineHashes(hashMapFor(loaded.routines));
+      const preservedIdx = preserveRoutineName
+        ? loaded.routines.findIndex(r => r.name === preserveRoutineName)
+        : -1;
+      setActiveRoutineIndex(preservedIdx >= 0 ? preservedIdx : 0);
+    },
+    [],
+  );
 
   const activeRoutine = routines[activeRoutineIndex] ?? null;
   const isRoutineDirty = useMemo(() => {
@@ -164,6 +182,49 @@ export function useRoutineController(params: UseRoutineControllerParams) {
       );
     }
     onTomlSaved(res);
+  };
+
+  const executeRoutineSave = async (
+    request: RoutineSaveRequest,
+    mergeOp: RoutineSaveMergeOp,
+    preferredName: string | undefined,
+    fallbackIdx: number,
+    fallbackError: string,
+  ): Promise<boolean> => {
+    setIsSavingRoutine(true);
+    onSaveError(null);
+    try {
+      const res = await activeClient.saveRoutine(request);
+      if (!mountedRef.current) return false;
+      if (!res.ok) {
+        if (res.code === 'disk_conflict' && onDiskConflict) {
+          onDiskConflict({
+            kind: 'routine',
+            path: res.path ?? 'subsystems/autonomous.toml',
+            error: res.error,
+            expected_sha256: res.expected_sha256 ?? '',
+            actual_sha256: res.actual_sha256 ?? '',
+            request,
+            mergeOp,
+            preferredName,
+            fallbackIdx,
+          });
+        } else {
+          onSaveError(res.error);
+        }
+        return false;
+      }
+      onDiskConflict?.(null);
+      applySavedResponse(res, mergeOp, preferredName, fallbackIdx);
+      return true;
+    } catch (err) {
+      if (mountedRef.current) {
+        onSaveError(err instanceof Error ? err.message : fallbackError);
+      }
+      return false;
+    } finally {
+      if (mountedRef.current) setIsSavingRoutine(false);
+    }
   };
 
   const handleCreateRoutine = () => {
@@ -234,29 +295,20 @@ export function useRoutineController(params: UseRoutineControllerParams) {
           return;
         }
         if (!isDemo && savedHashesRef.current[oldName]) {
-          try {
-            const res = await activeClient.saveRoutine({
+          await executeRoutineSave(
+            {
               name: nextName,
               steps: targetRoutine.steps,
               start_pose: targetRoutine.start_pose,
               op: 'upsert',
               rename_from: oldName,
-            });
-            if (!mountedRef.current) return;
-            if (!res.ok) {
-              onSaveError(res.error);
-              return;
-            }
-            applySavedResponse(
-              res,
-              {kind: 'upsert', savedName: nextName, renameFrom: oldName},
-              nextName,
-            );
-            return;
-          } catch (err) {
-            onSaveError(err instanceof Error ? err.message : 'Rename failed');
-            return;
-          }
+            },
+            {kind: 'upsert', savedName: nextName, renameFrom: oldName},
+            nextName,
+            targetIdx,
+            'Rename failed',
+          );
+          return;
         }
         setRoutines(prev => {
           const next = prev.slice();
@@ -284,28 +336,15 @@ export function useRoutineController(params: UseRoutineControllerParams) {
       confirmLabel: 'Delete routine',
       onConfirm: async () => {
         if (!isDemo && savedHashesRef.current[targetName]) {
-          try {
-            const res = await activeClient.saveRoutine({
-              name: targetName,
-              op: 'delete',
-            });
-            if (!mountedRef.current) return;
-            if (!res.ok) {
-              onSaveError(res.error);
-              return;
-            }
-            applySavedResponse(
-              res,
-              {kind: 'delete', deletedName: targetName},
-              undefined,
-              delIdx,
-            );
-            onSelect(null);
-            return;
-          } catch (err) {
-            onSaveError(err instanceof Error ? err.message : 'Delete failed');
-            return;
-          }
+          const ok = await executeRoutineSave(
+            {name: targetName, op: 'delete'},
+            {kind: 'delete', deletedName: targetName},
+            undefined,
+            delIdx,
+            'Delete failed',
+          );
+          if (ok) onSelect(null);
+          return;
         }
         setRoutines(prev => prev.filter((_, i) => i !== delIdx));
         setActiveRoutineIndex(Math.max(0, delIdx - 1));
@@ -317,34 +356,30 @@ export function useRoutineController(params: UseRoutineControllerParams) {
   const handleConfirmSaveRoutine = async () => {
     if (!activeRoutine || isDemo) return;
     const targetName = activeRoutine.name;
-    setIsSavingRoutine(true);
-    onSaveError(null);
-    try {
-      const res = await activeClient.saveRoutine({
+    await executeRoutineSave(
+      {
         name: targetName,
         steps: activeRoutine.steps,
         start_pose: activeRoutine.start_pose,
         op: 'upsert',
-      });
-      if (!mountedRef.current) return;
-      if (!res.ok) {
-        onSaveError(res.error);
-        setSaveDialogOpen(false);
-        return;
-      }
-      applySavedResponse(
-        res,
-        {kind: 'upsert', savedName: targetName},
-        targetName,
-        activeRoutineIndex,
-      );
-      setSaveDialogOpen(false);
-    } catch (err) {
-      onSaveError(err instanceof Error ? err.message : 'Save routine failed');
-      setSaveDialogOpen(false);
-    } finally {
-      if (mountedRef.current) setIsSavingRoutine(false);
-    }
+      },
+      {kind: 'upsert', savedName: targetName},
+      targetName,
+      activeRoutineIndex,
+      'Save routine failed',
+    );
+    if (mountedRef.current) setSaveDialogOpen(false);
+  };
+
+  const retryRoutineSaveWithForce = async (conflict: RoutineDiskConflict) => {
+    const ok = await executeRoutineSave(
+      {...conflict.request, force: true},
+      conflict.mergeOp,
+      conflict.preferredName,
+      conflict.fallbackIdx,
+      'Save routine failed',
+    );
+    if (ok && conflict.mergeOp.kind === 'delete') onSelect(null);
   };
 
   const handleUpdateStartPose = (pose: Pose2D | undefined) => {
@@ -464,6 +499,7 @@ export function useRoutineController(params: UseRoutineControllerParams) {
     handleRenameRoutine,
     handleDeleteRoutine,
     handleConfirmSaveRoutine,
+    retryRoutineSaveWithForce,
     handleUpdateStartPose,
     handleMatchFirstPathStart,
     handleReorderStep,

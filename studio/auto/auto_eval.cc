@@ -45,7 +45,6 @@ using nlohmann::json;
 constexpr int kHttpStatusOk = 200;
 constexpr int kHttpStatusBadRequest = 400;
 constexpr std::size_t kMaxPathEvalSamples = 1200;
-constexpr double kAutonomousBudget_s = 15.0;
 constexpr double kSpeedClampEps_mps = 1e-3;
 constexpr double kGripClampThreshold = 0.99;
 constexpr double kPercentScale = 100.0;
@@ -135,9 +134,10 @@ double FindWorstClampArcLength(const SpatialPath& path,
   return best_s_m;
 }
 
-double FindBudgetExceededArcLength(const SpatialPathEvaluation& eval) {
+double FindBudgetExceededArcLength(const SpatialPathEvaluation& eval,
+                                   double budget_s) {
   for (const SpatialEvalSample& s : eval.samples) {
-    if (s.t_s > kAutonomousBudget_s) return s.s_m;
+    if (s.t_s > budget_s) return s.s_m;
   }
   return eval.total_length_m;
 }
@@ -278,10 +278,18 @@ bool ApplyDynamicsOverride(const SwerveDynamicModel& base, const json& req,
   return true;
 }
 
+double EffectiveAutonomousBudgetS(double configured_s) noexcept {
+  return (std::isfinite(configured_s) && configured_s > 0.0 &&
+          configured_s <= kMaxAutonomousPeriodS)
+             ? configured_s
+             : kDefaultAutonomousPeriodS;
+}
+
 void AppendPathEvalWarnings(const SpatialPath& path,
                             const SpatialPathEvaluation& eval,
                             std::optional<std::size_t> step_index,
-                            bool include_budget_warning, json& out_warnings) {
+                            bool include_budget_warning,
+                            double autonomous_period_s, json& out_warnings) {
   auto push_warn = [&](std::string kind, double s_m, std::string msg) {
     json w = {
         {"kind", std::move(kind)},
@@ -310,10 +318,11 @@ void AppendPathEvalWarnings(const SpatialPath& path,
               std::to_string(eval.clamped_samples) +
                   " sample(s) clamped by swerve dynamics");
   }
-  if (include_budget_warning && eval.duration_s > kAutonomousBudget_s) {
-    push_warn("cycle_over_budget", FindBudgetExceededArcLength(eval),
-              "Cycle time " + FormatFixed(eval.duration_s, 2) +
-                  " s exceeds 15.00 s autonomous period");
+  const double budget_s = EffectiveAutonomousBudgetS(autonomous_period_s);
+  if (include_budget_warning && eval.duration_s > budget_s) {
+    push_warn("cycle_over_budget", FindBudgetExceededArcLength(eval, budget_s),
+              "Cycle time " + FormatFixed(eval.duration_s, 2) + " s exceeds " +
+                  FormatFixed(budget_s, 2) + " s autonomous period");
   }
 }
 
@@ -477,7 +486,8 @@ Response EvaluatePathRequest(const WorkspaceState& state,
 
     json jwarnings = json::array();
     AppendPathEvalWarnings(path, eval, /*step_index=*/std::nullopt,
-                           /*include_budget_warning=*/true, jwarnings);
+                           /*include_budget_warning=*/true,
+                           state.autonomous_period_s, jwarnings);
     if (state.auto_max_linear_mps &&
         eval.max_actual_speed_mps >
             *state.auto_max_linear_mps + kSpeedClampEps_mps) {

@@ -44,6 +44,7 @@ export interface RightInspectorProps {
   subsystems: string[];
   baseDynamics: DynamicsSummary;
   dynamicsOverride: DynamicsOverride;
+  autonomousPeriodS?: number;
   alliance: Alliance;
   selection: Selection;
   isViewerMode: boolean;
@@ -75,6 +76,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   subsystems,
   baseDynamics,
   dynamicsOverride,
+  autonomousPeriodS,
   alliance,
   selection,
   isViewerMode,
@@ -137,6 +139,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             evaluation={evaluation}
             baseDynamics={baseDynamics}
             dynamicsOverride={dynamicsOverride}
+            autonomousPeriodS={autonomousPeriodS}
             isViewerMode={isViewerMode}
             onMutateSpec={onMutateSpec}
             onDynamicsOverrideChange={onDynamicsOverrideChange}

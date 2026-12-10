@@ -279,6 +279,7 @@ void PopulateDynamicsFromConfig(const talos::config::RobotConfig& cfg,
   state.motor_type = "kraken_x60";
   state.auto_max_linear_mps = std::nullopt;
   state.auto_max_angular_radps = std::nullopt;
+  state.autonomous_period_s = kDefaultAutonomousPeriodS;
   if (const auto& ch = cfg.simulation.chassis) {
     if (ch->mass_kg > 0.0) state.dynamics.mass_kg = ch->mass_kg;
     if (ch->moment_of_inertia_kg_m2 && *ch->moment_of_inertia_kg_m2 > 0.0) {
@@ -365,6 +366,27 @@ void PopulateDynamicsFromConfig(const talos::config::RobotConfig& cfg,
     if (const auto w = (*auto_tbl)["max_angular_radps"].value<double>();
         w && std::isfinite(*w) && *w > 0.0) {
       state.auto_max_angular_radps = w;
+    }
+    if (const auto period_node = (*auto_tbl)["autonomous_period_us"]) {
+      std::optional<double> period_us;
+      if (const auto us_i = period_node.value<std::int64_t>()) {
+        period_us = static_cast<double>(*us_i);
+      } else if (const auto us_d = period_node.value<double>()) {
+        period_us = us_d;
+      }
+      if (period_us) {
+        const double period_s = *period_us / kUsPerS;
+        if (std::isfinite(period_s) && period_s > 0.0 &&
+            period_s <= kMaxAutonomousPeriodS) {
+          state.autonomous_period_s = period_s;
+        } else {
+          state.load_warnings.push_back(
+              "autonomous_period_us must be in (0, 120] s; using 15.00 s");
+        }
+      } else {
+        state.load_warnings.push_back(
+            "autonomous_period_us must be numeric; using 15.00 s");
+      }
     }
   }
   state.non_drive_current_a =
@@ -558,6 +580,7 @@ void InitDemoWorkspace(WorkspaceState& state) {
   state.motor_type = "kraken_x60";
   state.auto_max_linear_mps = std::nullopt;
   state.auto_max_angular_radps = std::nullopt;
+  state.autonomous_period_s = kDefaultAutonomousPeriodS;
   state.dynamics.mass_kg = kDemoMass_kg;
   state.dynamics.moment_of_inertia_kg_m2 = kDemoMoi_kg_m2;
   state.dynamics.traction_coefficient = kDemoTractionCoeff;
@@ -806,8 +829,10 @@ void LoadDiskWorkspace(WorkspaceState& state) {
       const std::string rel =
           p.lexically_relative(state.config_dir).generic_string();
       const std::string canonical = SerializeSpatialPathSpec(spec);
+      const std::string disk_sha = Sha256Hex(text);
+      state.path_disk_sha256[rel] = disk_sha;
       state.paths.push_back(
-          {spec.name, rel, Sha256Hex(text), canonical, std::move(spec)});
+          {spec.name, rel, disk_sha, canonical, std::move(spec)});
     }
   }
 
@@ -846,6 +871,25 @@ void LoadDiskWorkspace(WorkspaceState& state) {
                               0.0});
   }
   state.config_sha256 = ComputeConfigSha256(state);
+}
+
+bool ReloadWorkspace(WorkspaceState& state, std::string& out_error) {
+  WorkspaceState next;
+  next.options = state.options;
+  next.demo = state.demo;
+  next.save_seq = state.save_seq;
+  try {
+    if (next.demo) {
+      InitDemoWorkspace(next);
+    } else {
+      LoadDiskWorkspace(next);
+    }
+  } catch (const std::exception& e) {
+    out_error = e.what();
+    return false;
+  }
+  state = std::move(next);
+  return true;
 }
 
 std::string ComputeConfigSha256(const WorkspaceState& state) {
