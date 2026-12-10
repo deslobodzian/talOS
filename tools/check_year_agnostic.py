@@ -39,8 +39,25 @@ import argparse
 import os
 import re
 import stat
-import subprocess
 import sys
+
+if __package__:
+    from . import git_workspace as _git_workspace
+else:
+    try:
+        from tools import git_workspace as _git_workspace
+    except ModuleNotFoundError as _err:
+        if _err.name not in ("tools", "tools.git_workspace"):
+            raise
+        for _candidate in (
+            os.path.dirname(os.path.abspath(__file__)),
+            os.path.dirname(os.path.realpath(__file__)),
+        ):
+            if os.path.isfile(os.path.join(_candidate, "git_workspace.py")):
+                if _candidate not in sys.path:
+                    sys.path.insert(0, _candidate)
+                break
+        import git_workspace as _git_workspace
 
 # Paths never scanned, each with why.
 EXEMPT = {
@@ -210,20 +227,9 @@ def hits_in(text):
 
 def tracked(root):
     """The tracked paths under `root`, which must be a work tree's top."""
-    try:
-        top = subprocess.run(["git", "rev-parse", "--show-toplevel"],
-                             cwd=root, capture_output=True)
-    except OSError as error:
-        raise CannotCheck(f"git: {error}") from error
-    if top.returncode or (os.path.realpath(os.fsdecode(top.stdout.strip()))
-                          != os.path.realpath(root)):
-        raise CannotCheck(f"{root} is not the top of a git work tree")
-    listed = subprocess.run(["git", "ls-files", "-z"], cwd=root,
-                            capture_output=True)
-    if listed.returncode:
-        raise CannotCheck("git ls-files: " +
-                          listed.stderr.decode(errors="replace").strip())
-    return sorted(os.fsdecode(p) for p in listed.stdout.split(b"\0") if p)
+    _git_workspace.repo_root(root, verify_toplevel=True, error_cls=CannotCheck)
+    return sorted(_git_workspace.tracked_files(
+        root, exclude_submodules=False, error_cls=CannotCheck))
 
 
 def read(root, path):

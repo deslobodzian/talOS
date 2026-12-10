@@ -56,10 +56,26 @@ import os
 import re
 import sys
 
-try:  # under Bazel the workspace root is on sys.path
-    from tools import lint_test_time
-except ModuleNotFoundError:  # python3 tools/<script>.py: tools/ is sys.path[0]
-    import lint_test_time
+if __package__:
+    from . import cpp_lex as _cpp_lex
+    from . import lint_test_time
+else:
+    try:  # under Bazel the workspace root is on sys.path
+        from tools import cpp_lex as _cpp_lex
+        from tools import lint_test_time
+    except ModuleNotFoundError as _err:
+        if _err.name not in ("tools", "tools.cpp_lex", "tools.lint_test_time"):
+            raise
+        for _candidate in (
+            os.path.dirname(os.path.abspath(__file__)),
+            os.path.dirname(os.path.realpath(__file__)),
+        ):
+            if os.path.isfile(os.path.join(_candidate, "cpp_lex.py")):
+                if _candidate not in sys.path:
+                    sys.path.insert(0, _candidate)
+                break
+        import cpp_lex as _cpp_lex
+        import lint_test_time
 
 LIST = "tools/wire_codecs.txt"
 
@@ -140,34 +156,7 @@ def parse_list(text):
 def code_lines(text):
     """The text's lines with comments removed and string and character
     literals emptied, line breaks kept."""
-    out = []
-    i, n = 0, len(text)
-    while i < n:
-        c = text[i]
-        if text.startswith("//", i):
-            while i < n and text[i] != "\n":
-                i += 1
-        elif text.startswith("/*", i):
-            end = text.find("*/", i + 2)
-            end = n if end < 0 else end + 2
-            out.append("\n" * text.count("\n", i, end))
-            i = end
-        elif c in "\"'":
-            if c == "'" and i > 0 and (text[i - 1].isalnum()):
-                # A digit separator (1'000), not a literal.
-                out.append(c)
-                i += 1
-                continue
-            out.append(c)
-            i += 1
-            while i < n and text[i] != c and text[i] != "\n":
-                i += 2 if text[i] == "\\" else 1
-            out.append(c)
-            i += 1
-        else:
-            out.append(c)
-            i += 1
-    return "".join(out).split("\n")
+    return _cpp_lex.strip_cpp(text, strip_strings=True).split("\n")
 
 
 def bit_cast_target(line, pos):

@@ -15,9 +15,26 @@ broken link as `file:line: target: why`; exits 1 when there is one.
 
 import os
 import re
-import subprocess
 import sys
 import urllib.parse
+
+if __package__:
+    from . import git_workspace as _git_workspace
+else:
+    try:
+        from tools import git_workspace as _git_workspace
+    except ModuleNotFoundError as _err:
+        if _err.name not in ("tools", "tools.git_workspace"):
+            raise
+        for _candidate in (
+            os.path.dirname(os.path.abspath(__file__)),
+            os.path.dirname(os.path.realpath(__file__)),
+        ):
+            if os.path.isfile(os.path.join(_candidate, "git_workspace.py")):
+                if _candidate not in sys.path:
+                    sys.path.insert(0, _candidate)
+                break
+        import git_workspace as _git_workspace
 
 OPEN_FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
 CLOSE_FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})[ \t]*$")
@@ -164,13 +181,9 @@ def check(files, read, out=sys.stdout, targets=None):
 
 
 def tracked_files(root=None, recurse_submodules=False):
-    cmd = ["git", "ls-files"]
-    if recurse_submodules:
-        cmd.append("--recurse-submodules")
-    cmd.append("-z")
-    listing = subprocess.run(cmd, cwd=root, capture_output=True,
-                             check=True).stdout.decode()
-    return [p for p in listing.split("\0") if p]
+    return _git_workspace.tracked_files(
+        root, exclude_submodules=not recurse_submodules,
+        recurse_submodules=recurse_submodules)
 
 
 def read_file(path, root=None):
@@ -181,19 +194,16 @@ def read_file(path, root=None):
 
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
-    root = os.environ.get("BUILD_WORKSPACE_DIRECTORY") or None
+    root_arg = None
     if args:
         if len(args) != 2 or args[0] != "--root" or not args[1]:
             print("usage: check_links.py [--root DIR]", file=sys.stderr)
             return 2
-        root = args[1]
-        if not os.path.isabs(root):
-            working = os.environ.get("BUILD_WORKING_DIRECTORY")
-            if working:
-                root = os.path.join(working, root)
-    if root is not None and not os.path.isdir(root):
-        print(f"check_links: --root is not a directory: {root}",
-              file=sys.stderr)
+        root_arg = args[1]
+    try:
+        root = _git_workspace.resolve_cli_root(root_arg)
+    except _git_workspace.GitError as error:
+        print(f"check_links: {error}", file=sys.stderr)
         return 2
     files = tracked_files(root)
     targets = tracked_files(root, recurse_submodules=True)

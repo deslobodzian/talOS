@@ -40,8 +40,25 @@ arguments or unreachable `--base`).
 
 import os
 import re
-import subprocess
 import sys
+
+if __package__:
+    from . import git_workspace as _git_workspace
+else:
+    try:
+        from tools import git_workspace as _git_workspace
+    except ModuleNotFoundError as _err:
+        if _err.name not in ("tools", "tools.git_workspace"):
+            raise
+        for _candidate in (
+            os.path.dirname(os.path.abspath(__file__)),
+            os.path.dirname(os.path.realpath(__file__)),
+        ):
+            if os.path.isfile(os.path.join(_candidate, "git_workspace.py")):
+                if _candidate not in sys.path:
+                    sys.path.insert(0, _candidate)
+                break
+        import git_workspace as _git_workspace
 
 TODO = "TODO.md"
 BASELINE = "tools/todo_citations_baseline.txt"
@@ -175,28 +192,14 @@ def base_baseline(root, base):
     `--base REV`; CannotCheck when git cannot say or the base list is
     malformed or not a regular file. A merge base with no baseline holds no
     line, so every line a branch introduces fails under --base."""
-    rev = git(root, "merge-base", base, "HEAD").strip()
-    ls = git(root, "ls-tree", rev, "--", BASELINE).strip()
-    if not ls:
+    rev, blob_text, renames = _git_workspace.base_blob_from_git(
+        root, base, BASELINE, error_cls=CannotCheck)
+    if blob_text is None:
         return {}, {}
-    parts = ls.split(None, 3)
-    if len(parts) < 3 or parts[1] != "blob" or parts[0] == "120000":
-        raise CannotCheck(
-            f"--base {base}: {BASELINE} at {rev} is not a regular file")
     try:
-        entries = parse_baseline(git(root, "show", f"{rev}:{BASELINE}"))
+        entries = parse_baseline(blob_text)
     except CannotCheck as error:
         raise CannotCheck(f"--base {base}: {rev}: {error}") from error
-    fields = git(root, "diff", "-M", "--name-status", "-z", rev,
-                 "--").split("\0")
-    renames, i = {}, 0
-    while i < len(fields) and fields[i]:
-        if fields[i][:1] in "RC":
-            if fields[i][0] == "R":
-                renames[fields[i + 2]] = fields[i + 1]
-            i += 3
-        else:
-            i += 2
     return entries, renames
 
 
@@ -275,15 +278,11 @@ def check(files, read, out=sys.stdout, base=None):
 
 
 def git(root, *args):
-    proc = subprocess.run(["git", *args], cwd=root, capture_output=True)
-    if proc.returncode:
-        raise CannotCheck(f"git {' '.join(args)}: "
-                          f"{proc.stderr.decode(errors='replace').strip()}")
-    return proc.stdout.decode()
+    return _git_workspace.git(root, *args, error_cls=CannotCheck)
 
 
 def tracked_files(root):
-    return [p for p in git(root, "ls-files", "-z").split("\0") if p]
+    return _git_workspace.tracked_files(root, error_cls=CannotCheck)
 
 
 def reader(root):
@@ -317,7 +316,7 @@ def main(argv=None):
             return 2
         base = args[1]
     try:
-        root = git(os.getcwd(), "rev-parse", "--show-toplevel").strip()
+        root = _git_workspace.repo_root(os.getcwd(), error_cls=CannotCheck)
         base_state = base_baseline(root, base) if base is not None else None
         return 1 if check(tracked_files(root), reader(root),
                           base=base_state) else 0

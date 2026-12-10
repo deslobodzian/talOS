@@ -8,8 +8,6 @@ repository Bazel checks, and fail-closed blindness controls (`run_controls`,
 """
 
 import json
-import os
-import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -559,75 +557,9 @@ def render(target_set):
     return expr
 
 
-_ANSI_STRIP_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\r")
-_EXIT3_MAIN_REPO_PKG_RE = re.compile(
-    r"^(?:error loading package|no such package|Skipping)\s+"
-    r"'@@?(?:talos(?:[+~][^'/]*)?|_main)?//")
-_EXIT3_WORKSPACE_REF_RE = re.compile(
-    r"referenced by '(?:@@?(?:talos(?:[+~][^'/]*)?|_main)?)?//")
-_EXIT3_EXTERNAL_TALOS_PATH_RE = re.compile(
-    r"[/\\]external[/\\]talos(?:[+~][^/\\:]*)?[/\\]")
-_EXIT3_DOTDOT_RE = re.compile(r"(?:^|[/\\])\.\.(?:[/\\]|$)")
-_EXIT3_FATAL_RE = re.compile(r"^FATAL:")
-
-
-def _exit_3_is_safe_external_only(stderr, cwd=None, protected_repos=()):
-    """Fail-closed wrapper over `bazel_query.exit_3_is_external_only`.
-
-    Also rejects main-repo apparent/canonical names (`@talos//`, `@@talos+//`,
-    `@@_main//`, `@_main//`), single-`@` or main-repo `referenced by` clauses
-    on any line (including multiline error continuations), `/external/talos+/`
-    or `protected_repos` paths, errors under `cwd`, `..` path traversal inside
-    `/external/` paths, and `FATAL:` lines."""
-    if not bazel_query.exit_3_is_external_only(stderr):
-        return False
-    cwd_prefixes = ()
-    if cwd is not None:
-        cwd_prefixes = (
-            os.path.realpath(cwd) + os.sep,
-            os.path.abspath(cwd) + os.sep,
-        )
-    protected_pkg_res = []
-    protected_ref_res = []
-    protected_path_res = []
-    for repo in protected_repos:
-        if not repo:
-            continue
-        esc = re.escape(repo)
-        protected_pkg_res.append(re.compile(
-            rf"^(?:error loading package|no such package|Skipping)\s+"
-            rf"'@@?{esc}//"))
-        protected_ref_res.append(re.compile(
-            rf"referenced by '@@?{esc}//"))
-        protected_path_res.append(re.compile(
-            rf"[/\\]external[/\\]{esc}[/\\]"))
-    for raw_line in stderr.splitlines():
-        line = _ANSI_STRIP_RE.sub("", raw_line).strip()
-        if not line:
-            continue
-        if _EXIT3_FATAL_RE.match(line):
-            return False
-        if _EXIT3_WORKSPACE_REF_RE.search(line):
-            return False
-        if any(rx.search(line) for rx in protected_ref_res):
-            return False
-        if line.startswith("ERROR:"):
-            body = line[len("ERROR:"):].strip()
-            if cwd_prefixes and any(body.startswith(p) for p in cwd_prefixes):
-                return False
-            if _EXIT3_MAIN_REPO_PKG_RE.match(body):
-                return False
-            if any(rx.match(body) for rx in protected_pkg_res):
-                return False
-            path_part = body.split(":", 1)[0]
-            if _EXIT3_EXTERNAL_TALOS_PATH_RE.search(path_part):
-                return False
-            if any(rx.search(path_part) for rx in protected_path_res):
-                return False
-            if ("external/" in path_part or "external\\" in path_part) and (
-                    _EXIT3_DOTDOT_RE.search(path_part)):
-                return False
-    return True
+# Re-exported for tools/check_layers.py compatibility; hardened classifier
+# lives in tools/bazel_query.py so slow_tests.py shares the same guards.
+_exit_3_is_safe_external_only = bazel_query.exit_3_is_external_only
 
 
 def _workspace_package(label):
@@ -726,7 +658,7 @@ class Bazel:
                                f"{expr}")
         if proc.returncode == 3 and (
                 not allow_external_exit_3 or
-                not _exit_3_is_safe_external_only(
+                not bazel_query.exit_3_is_external_only(
                     proc.stderr, cwd=self.cwd,
                     protected_repos=self._protected_repos)):
             sys.stderr.write(proc.stderr)

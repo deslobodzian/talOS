@@ -254,6 +254,21 @@ class SlowTestsTest(unittest.TestCase):
                  "ERROR: error loading package 'bench/arm': broken\n"),
                 ("bzlmod_main_repo_load_error",
                  "ERROR: error loading package '@@//bench/arm': broken\n"),
+                ("apparent_main_repo_talos",
+                 "ERROR: error loading package '@talos//bench/arm': broken\n"),
+                ("canonical_main_repo_talos",
+                 "ERROR: Skipping '@@talos+//bench/arm': error loading package\n"),
+                ("canonical_main_repo_underscored",
+                 "ERROR: no such package '@@_main//bench/arm': missing\n"),
+                ("multiline_continuation_workspace_ref",
+                 "ERROR: /cache/_bazel/external/foo+/BUILD.bazel:1:1: "
+                 "no such package '@@bar//': missing\n"
+                 "  and referenced by '//bench/arm:node'\n"),
+                ("external_path_dotdot_traversal",
+                 "ERROR: /cache/_bazel/external/foo+/../../bench/arm/BUILD:1:1: "
+                 "syntax error\n"),
+                ("fatal_error_with_external_error",
+                 external_stderr + "FATAL: bazel crashed during query\n"),
                 ("mixed_external_and_workspace",
                  external_stderr +
                  "ERROR: Skipping '//bench/arm/...': error loading package\n"),
@@ -268,6 +283,25 @@ class SlowTestsTest(unittest.TestCase):
                         contextlib.redirect_stderr(io.StringIO()):
                     slow_tests.query_lanes()
                 self.assertNotEqual(raised.exception.code, 0)
+
+        # Explicit cwd and protected_repos are forwarded to exit_3_is_external_only.
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TEST_TMPDIR")) as ws:
+            cwd_err = subprocess.CompletedProcess(
+                [], 3, stdout="//a:sim_test\n",
+                stderr=f"ERROR: {os.path.realpath(ws)}/external/fake/BUILD:1:1: bad\n")
+            with mock.patch.object(slow_tests.subprocess, "run",
+                                   return_value=cwd_err), \
+                    self.assertRaises(SystemExit), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                slow_tests.query_lanes(cwd=ws)
+        prot_err = subprocess.CompletedProcess(
+            [], 3, stdout="//a:sim_test\n",
+            stderr="ERROR: error loading package '@@my_talos+//pkg': bad\n")
+        with mock.patch.object(slow_tests.subprocess, "run",
+                               return_value=prot_err), \
+                self.assertRaises(SystemExit), \
+                contextlib.redirect_stderr(io.StringIO()):
+            slow_tests.query_lanes(protected_repos=("my_talos+",))
 
     def test_check_holds_untagged_tests_to_five_seconds_and_tagged_to_their_lane(self):
         results = [("//a:unit_test", 5.5), ("//a:ok_test", 4.9),

@@ -11,8 +11,12 @@ import fnmatch
 import os
 import posixpath
 import re
-import subprocess
 import sys
+
+if __package__ and "." in __package__:
+    from .. import git_workspace as _git_workspace
+else:
+    import git_workspace as _git_workspace
 
 
 # ARCHITECTURE.md "Layers", bottom up. Each entry is (layer, packages).
@@ -727,27 +731,9 @@ def _has_symlink_component(path, root=None):
 def tracked_files(root=None):
     """Returns tracked files from git (excluding gitlink submodule entries);
     fails closed on error or empty index."""
-    proc = subprocess.run(
-        ["git", "ls-files", "-s", "-z"], cwd=root,
-        capture_output=True, text=True, check=False)
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"git ls-files failed ({proc.returncode}): {proc.stderr.strip()}")
-    files = []
-    for entry in proc.stdout.split("\0"):
-        if not entry:
-            continue
-        meta, sep, path = entry.partition("\t")
-        if not sep or not path:
-            continue
-        mode = meta.split()[0]
-        if mode == "160000":
-            continue  # git submodule directory, not a source file
-        files.append(path)
-    if not files:
-        raise RuntimeError(
-            "git ls-files returned no tracked files (fail closed)")
-    return files
+    return _git_workspace.tracked_files(
+        root, exclude_submodules=True, fail_on_empty=True,
+        error_cls=RuntimeError)
 
 
 def read_source_file(path, root=None):

@@ -593,6 +593,13 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
             with self.assertRaises(ValueError, msg=bad):
                 remote_agent.validate_target(bad)
 
+        # Shared validate_ipv4_host rejects non-string inputs cleanly with ValueError.
+        for non_str in (None, 123, ["10.0.0.2"]):
+            with self.assertRaises(ValueError, msg=repr(non_str)):
+                robot.validate_ipv4_host(non_str)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError, msg=repr(non_str)):
+                remote_agent.validate_ipv4_host(non_str)  # type: ignore[arg-type]
+
     # REQ-OPS-56
     def test_deploy_rio_requires_explicit_ipv4_companion_and_team(self):
         # Hostname address + team refuses --rio instead of silently inventing .11!

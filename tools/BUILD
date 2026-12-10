@@ -393,6 +393,7 @@ py_library(
         "node_matrix/py_analysis.py",
     ],
     deps = [
+        ":cpp_lex",
         ":layers_lib",
         ":trace_lib",
     ],
@@ -434,6 +435,37 @@ py_library(
     srcs = ["bazel_query.py"],
 )
 
+# Shared stdlib-only git workspace, tracked-file, and merge-base helpers.
+py_library(
+    name = "git_workspace",
+    srcs = ["git_workspace.py"],
+)
+
+# Canonical stdlib-only C++ comment/string/raw-string/pp-number lexer.
+py_library(
+    name = "cpp_lex",
+    srcs = ["cpp_lex.py"],
+)
+
+# Shared stdlib-only Starlark BUILD AST walker and Bazel label normalizer.
+py_library(
+    name = "build_ast_eval",
+    srcs = ["build_ast_eval.py"],
+)
+
+# Unit tests for shared tools helpers (git_workspace, cpp_lex, build_ast_eval).
+py_test(
+    name = "shared_tools_test",
+    size = "small",
+    srcs = ["shared_tools_test.py"],
+    legacy_create_init = False,
+    deps = [
+        ":build_ast_eval",
+        ":cpp_lex",
+        ":git_workspace",
+    ],
+)
+
 # Cohesive modules backing tools/check_layers.py (REQ-DEV-25).
 py_library(
     name = "layers_lib",
@@ -448,7 +480,11 @@ py_library(
         "layers/python_scan.py",
         "layers/starlark.py",
     ],
-    deps = [":bazel_query"],
+    deps = [
+        ":bazel_query",
+        ":build_ast_eval",
+        ":git_workspace",
+    ],
 )
 
 # bazel run //tools:check_layers -- [--source-only] [--root DIR]
@@ -519,7 +555,12 @@ py_library(
         "test_time/lex.py",
         "test_time/scanner.py",
     ],
-    deps = [":trace_lib"],
+    deps = [
+        ":build_ast_eval",
+        ":cpp_lex",
+        ":git_workspace",
+        ":trace_lib",
+    ],
 )
 
 # bazel run //tools:lint_test_time -- [--base REV] [--root DIR] [--allowlist PATH]
@@ -530,7 +571,10 @@ py_binary(
     name = "lint_test_time",
     srcs = ["lint_test_time.py"],
     visibility = ["//visibility:public"],
-    deps = [":test_time_lib"],
+    deps = [
+        ":git_workspace",
+        ":test_time_lib",
+    ],
 )
 
 py_test(
@@ -542,7 +586,10 @@ py_test(
     ],
     legacy_create_init = False,
     main = "lint_test_time_test.py",
-    deps = [":test_time_lib"],
+    deps = [
+        ":git_workspace",
+        ":test_time_lib",
+    ],
 )
 
 # Cohesive modules backing tools/check_testing_rules.py (REQ-DEV-25).
@@ -556,6 +603,10 @@ py_library(
         "testing_rules/pid_ports.py",
         "testing_rules/starlark.py",
         "testing_rules/tautologies.py",
+    ],
+    deps = [
+        ":build_ast_eval",
+        ":cpp_lex",
     ],
 )
 
@@ -574,7 +625,10 @@ py_test(
     ],
     legacy_create_init = False,
     main = "check_testing_rules_test.py",
-    deps = [":testing_rules_lib"],
+    deps = [
+        ":git_workspace",
+        ":testing_rules_lib",
+    ],
 )
 
 # tools/format.sh --check (tools/prepush.sh; CI: the clang-format job)
@@ -599,6 +653,7 @@ py_binary(
     name = "check_links",
     srcs = ["check_links.py"],
     visibility = ["//visibility:public"],
+    deps = [":git_workspace"],
 )
 
 py_test(
@@ -610,6 +665,7 @@ py_test(
     ],
     legacy_create_init = False,
     main = "check_links_test.py",
+    deps = [":git_workspace"],
 )
 
 # python3 tools/check_todo_citations.py (CI: the lint job)
@@ -626,6 +682,7 @@ py_test(
     ],
     legacy_create_init = False,
     main = "check_todo_citations_test.py",
+    deps = [":git_workspace"],
 )
 
 # python3 tools/check_year_agnostic.py --check (CI: the lint job)
@@ -641,6 +698,7 @@ py_test(
     ],
     legacy_create_init = False,
     main = "check_year_agnostic_test.py",
+    deps = [":git_workspace"],
 )
 
 # bazel run //tools:check_file_sizes -- [--base REV] [--root DIR] [--baseline PATH] [--update-baseline]
@@ -651,6 +709,7 @@ py_binary(
     name = "check_file_sizes",
     srcs = ["check_file_sizes.py"],
     visibility = ["//visibility:public"],
+    deps = [":git_workspace"],
 )
 
 py_test(
@@ -662,6 +721,7 @@ py_test(
     ],
     legacy_create_init = False,
     main = "check_file_sizes_test.py",
+    deps = [":git_workspace"],
 )
 
 # Cohesive modules backing tools/trace.py (REQ-DEV-25).
@@ -675,6 +735,10 @@ py_library(
         "trace_lib/build_ast.py",
         "trace_lib/catalogue.py",
         "trace_lib/engine.py",
+    ],
+    deps = [
+        ":build_ast_eval",
+        ":git_workspace",
     ],
 )
 
@@ -737,7 +801,10 @@ py_test(
     ],
     legacy_create_init = False,
     main = "check_wire_byte_order_test.py",
-    deps = [":test_time_lib"],
+    deps = [
+        ":cpp_lex",
+        ":test_time_lib",
+    ],
 )
 
 # flatc (the binary Bazel resolves, which must be MODULE.bazel's bazel_dep
@@ -948,6 +1015,7 @@ py_test(
     srcs = ["source_lints_test.py"],
     data = [
         "bazel_query.py",
+        "build_ast_eval.py",
         "check_commissioning.py",
         "check_deps_listed.py",
         "check_file_sizes.py",
@@ -965,6 +1033,8 @@ py_test(
         "commissioning/git_stream.py",
         "commissioning/reach.py",
         "commissioning/toml_guard.py",
+        "cpp_lex.py",
+        "git_workspace.py",
         "layers/__init__.py",
         "layers/bazel_checks.py",
         "layers/cpp_scan.py",

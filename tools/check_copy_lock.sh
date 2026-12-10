@@ -1,12 +1,14 @@
-# Sourced by tools/check_robot_repo_scaffold.sh and
-# tools/check_robot_repository.sh, which each build a copy of a robot
-# repository against this talOS checkout. The caller defines die() and the
-# copy's path, $copy.
+# Sourced by tools/prepush.sh, tools/check_robot_repo_scaffold.sh and
+# tools/check_robot_repository.sh, which each hold a fixed scratch path under
+# a directory/pid lock. The caller defines die() (and $copy when using
+# remove_copy).
 #
-#   take_copy_lock LOCK WHAT   mkdir LOCK, or take it from a dead holder;
-#                              dies naming WHAT when a live run holds it.
-#                              One run at a time owns a fixed scratch path
-#                              (so every run reuses one Bazel output base).
+#   take_copy_lock LOCK WHAT [CALLER]
+#                              mkdir LOCK, or take it from a dead holder;
+#                              dies naming CALLER (default "check") and WHAT
+#                              when a live run holds it. One run at a time
+#                              owns a fixed scratch path (so every run reuses
+#                              one Bazel output base).
 #   point_rc_at_talos RC FROM TALOS
 #                              rewrites the copy's .bazelrc RC so that its
 #                              `import %workspace%/FROM/talos.bazelrc` and a
@@ -33,23 +35,23 @@ _copy_lock_cleanup() {
 }
 
 take_copy_lock() {
-  local lock="$1" what="$2" holder
+  local lock="$1" what="$2" caller="${3:-check}" holder
   _copy_lock_dir=""
   _copy_retake_dir=""
   if ! mkdir "$lock" 2>/dev/null; then
     [ -f "$lock/pid" ] ||
-      die "$lock has no pid yet: another check is starting (if none is, rmdir $lock)"
+      die "$lock has no pid yet: another $caller is starting (if none is, rmdir $lock)"
     holder="$(cat "$lock/pid" 2>/dev/null || true)"
     case "$holder" in
       ''|*[!0-9]*)
-        die "$lock has no valid pid: another check is starting or releasing it (if none is, remove $lock)"
+        die "$lock has no valid pid: another $caller is starting or releasing it (if none is, remove $lock)"
         ;;
     esac
     if kill -0 "$holder" 2>/dev/null; then
-      die "another check (pid $holder) is using $what"
+      die "another $caller (pid $holder) is using $what"
     fi
     mkdir "$lock.retake" 2>/dev/null ||
-      die "another check is retaking $lock from a dead run (if none is, rmdir $lock.retake)"
+      die "another $caller is retaking $lock from a dead run (if none is, rmdir $lock.retake)"
     _copy_retake_dir="$lock.retake"
     trap 'exit 130' INT
     trap 'exit 143' TERM
@@ -60,7 +62,7 @@ take_copy_lock() {
       rmdir "$lock.retake"
       _copy_retake_dir=""
       trap - EXIT INT TERM HUP
-      die "another check took $lock first"
+      die "another $caller took $lock first"
     fi
     rm -rf "$lock"
     if ! mkdir "$lock" 2>/dev/null; then

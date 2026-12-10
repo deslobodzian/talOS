@@ -111,6 +111,7 @@ _MODULE_EXPORTS: Tuple[Tuple[types.ModuleType, Tuple[str, ...]], ...] = (
         "resolve_config",
         "say",
         "validate_host",
+        "validate_hostname",
         "validate_ipv4_host",
         "validate_prefix",
         "validate_target",

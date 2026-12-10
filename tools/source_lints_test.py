@@ -32,7 +32,8 @@ def passing(skip=None):
     return {s: "ok" for s in STEPS if s != skip}
 
 # The script and the lints it runs, with the modules they import.
-TOOLS = ("source_lints.sh", "bazel_query.py",
+TOOLS = ("source_lints.sh", "bazel_query.py", "build_ast_eval.py",
+         "cpp_lex.py", "git_workspace.py",
          "check_commissioning.py", "check_deps_listed.py",
          "check_file_sizes.py", "check_gcp_cache_ip.py", "check_layers.py",
          "check_links.py", "check_node_matrix.py", "check_testing_rules.py",

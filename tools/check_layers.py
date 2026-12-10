@@ -176,12 +176,6 @@ _resolve_build_label = _starlark._resolve_build_label
 # Bazel dependency-graph checks, controls, and query backend.
 Bazel = _bazel_checks.Bazel
 PUBLIC_NODE_API = _bazel_checks.PUBLIC_NODE_API
-_ANSI_STRIP_RE = _bazel_checks._ANSI_STRIP_RE
-_EXIT3_DOTDOT_RE = _bazel_checks._EXIT3_DOTDOT_RE
-_EXIT3_EXTERNAL_TALOS_PATH_RE = _bazel_checks._EXIT3_EXTERNAL_TALOS_PATH_RE
-_EXIT3_FATAL_RE = _bazel_checks._EXIT3_FATAL_RE
-_EXIT3_MAIN_REPO_PKG_RE = _bazel_checks._EXIT3_MAIN_REPO_PKG_RE
-_EXIT3_WORKSPACE_REF_RE = _bazel_checks._EXIT3_WORKSPACE_REF_RE
 _exit_3_is_safe_external_only = _bazel_checks._exit_3_is_safe_external_only
 _format_pattern = _bazel_checks._format_pattern
 _is_allowed_mujoco_visibility = _bazel_checks._is_allowed_mujoco_visibility

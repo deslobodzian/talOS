@@ -30,6 +30,7 @@ import subprocess
 import sys
 
 if __package__:
+    from . import git_workspace as _git_workspace
     from .test_time import (
         build_graph as _build_graph,
         engine as _engine,
@@ -38,6 +39,7 @@ if __package__:
     )
 else:
     try:
+        from tools import git_workspace as _git_workspace
         from tools.test_time import (
             build_graph as _build_graph,
             engine as _engine,
@@ -45,7 +47,7 @@ else:
             scanner as _scanner,
         )
     except ModuleNotFoundError as _err:
-        if _err.name not in ("tools", "tools.test_time"):
+        if _err.name not in ("tools", "tools.git_workspace", "tools.test_time"):
             raise
         for _candidate in (
             os.path.dirname(os.path.abspath(__file__)),
@@ -55,6 +57,7 @@ else:
                 if _candidate not in sys.path:
                     sys.path.insert(0, _candidate)
                 break
+        import git_workspace as _git_workspace
         from test_time import (
             build_graph as _build_graph,
             engine as _engine,
@@ -152,10 +155,8 @@ parse_frozen = _engine.parse_frozen
 
 
 def tracked_files(root=None):
-    listing = subprocess.run(["git", "ls-files", "-z"], cwd=root,
-                             capture_output=True, check=True).stdout.decode()
-    return [path for path in listing.split("\0")
-            if path and not path.startswith("third_party/")]
+    return [path for path in _git_workspace.tracked_files(root)
+            if not path.startswith("third_party/")]
 
 
 def read_file(path, root=None):
@@ -193,17 +194,16 @@ def main(argv=None):
                 "[--allowlist PATH]", file=sys.stderr)
             return 2
     workspace = os.environ.get("BUILD_WORKSPACE_DIRECTORY") or None
-    working = os.environ.get("BUILD_WORKING_DIRECTORY") or None
-    if root is None:
-        root = workspace
-    elif root and not os.path.isabs(root) and working is not None:
-        root = os.path.join(working, root)
-    if root is not None and not os.path.isdir(root):
-        print(f"lint_test_time: --root is not a directory: {root}",
-              file=sys.stderr)
+    try:
+        root = _git_workspace.resolve_cli_root(root)
+    except _git_workspace.GitError as exc:
+        print(f"lint_test_time: {exc}", file=sys.stderr)
         return 2
     try:
         files = tracked_files(root)
+    except _git_workspace.GitError as exc:
+        print(f"lint_test_time: {exc}", file=sys.stderr)
+        return 2
     except subprocess.CalledProcessError as exc:
         print(f"lint_test_time: git ls-files failed: "
               f"{exc.stderr.decode(errors='replace').strip()}",

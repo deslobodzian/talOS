@@ -239,25 +239,26 @@ def read_lanes(lines):
     return lanes
 
 
-def query_lanes():
+def query_lanes(cwd=None, protected_repos=()):
     """{label: lane} for every test carrying a lane tag, from bazel query.
 
     Fails closed when any target carries multiple lane tags, when a query
     fails (any exit but 0, or 3 with only external `@` repository errors under
     --keep_going), or when no test carries a lane tag: any of these would put
     tests in the wrong lane and pass an enforced lane's overrun."""
+    query_cwd = os.getcwd() if cwd is None else cwd
     lanes = {}
     conflicts = {}
     for lane in LANE_TAGS:
         expression = f"attr(tags, '[\\[ ]{lane}[,\\]]', tests(//...))"
         query = subprocess.run(
             ["bazel", "query", "--keep_going", "--noshow_progress", expression],
-            capture_output=True, text=True, check=False)
+            cwd=cwd, capture_output=True, text=True, check=False)
         if query.returncode not in (0, 3):
             sys.exit(f"slow_tests: bazel query for the {lane} lane exited "
                      f"{query.returncode}; lanes unknown\n{query.stderr}")
         if query.returncode == 3 and not bazel_query.exit_3_is_external_only(
-                query.stderr):
+                query.stderr, cwd=query_cwd, protected_repos=protected_repos):
             sys.exit(f"slow_tests: bazel query for the {lane} lane exited 3 "
                      f"with non-external package error; lanes unknown\n"
                      f"{query.stderr}")

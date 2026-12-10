@@ -34,10 +34,10 @@ Prints each finding; exits 1 on any finding, 0 when every target complies.
 """
 
 import os
-import subprocess
 import sys
 
 if __package__:
+    from . import git_workspace as _git_workspace
     from .testing_rules import (
         build_rules as _build_rules,
         common as _common,
@@ -48,6 +48,7 @@ if __package__:
     )
 else:
     try:
+        from tools import git_workspace as _git_workspace
         from tools.testing_rules import (
             build_rules as _build_rules,
             common as _common,
@@ -62,6 +63,7 @@ else:
             _tools_dir = os.path.dirname(os.path.realpath(__file__))
         if _tools_dir not in sys.path:
             sys.path.insert(0, _tools_dir)
+        import git_workspace as _git_workspace
         from testing_rules import (
             build_rules as _build_rules,
             common as _common,
@@ -214,8 +216,7 @@ check_tautologies = _tautologies.check_tautologies
 
 
 def tracked_files():
-    out = subprocess.check_output(["git", "ls-files", "-z"])
-    return [p.decode("utf-8") for p in out.split(b"\0") if p]
+    return _git_workspace.tracked_files()
 
 
 def main(argv=None):

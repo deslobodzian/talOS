@@ -10,6 +10,11 @@ import ast
 import posixpath
 import sys
 
+if __package__ and "." in __package__:
+    from .. import build_ast_eval as _build_ast_eval
+else:
+    import build_ast_eval as _build_ast_eval
+
 from .policy import (
     PUBLIC_FRAMEWORK_LIBRARIES,
     RESTRICTED_INTERNAL_TARGETS,
@@ -27,19 +32,8 @@ from .starlark import (
 def _main_repo_label(pkg, label):
     """`package:name` of a label written in `pkg`'s BUILD file, or None for
     one in another repository."""
-    for prefix in ("@@_main//", "@_main//", "@@talos//", "@talos//", "@@//",
-                   "@//"):
-        if label.startswith(prefix):
-            label = "//" + label[len(prefix):]
-            break
-    if label.startswith("@"):
-        return None
-    if label.startswith("//"):
-        body = label[2:]
-        if ":" in body:
-            return body
-        return f"{body}:{body.rsplit('/', 1)[-1]}"
-    return f"{pkg}:{label.removeprefix(':')}"
+    return _build_ast_eval.normalize_dep_label(
+        pkg, label, keep_external=False, include_leading_slashes=False)
 
 
 # Rule kinds the public library check knows, each with the files it may be

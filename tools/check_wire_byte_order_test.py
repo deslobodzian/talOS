@@ -196,5 +196,36 @@ class CheckWireByteOrderTest(unittest.TestCase):
                 self.assertEqual(lint.is_test_source(path), test)
 
 
+    # REQ-CONTRACT-03: `case'"':` / `return'"';` char literals after keywords
+    # must not be misparsed as C++14 digit separators, and C++11 raw strings
+    # containing quotes or memcpy text must neither produce false positives
+    # nor desync subsequent code.
+    def test_case_quote_char_literal_and_raw_strings(self):
+        # Raw string containing memcpy and unmatched quotes is not code.
+        raw_ok = (
+            'const char* kDoc = R"delim(std::memcpy(out, &v, 4); ")delim";\n'
+            "constexpr double kFrac = .5'0;\n"
+        )
+        self.assertEqual(run({CODEC: GOOD + raw_ok}), [])
+
+        # `case'"':`, `return'"';`, leading-dot `.5'0`, and a quote inside a
+        # raw string must never hide a real memcpy on the same line.
+        for label, line in (
+            ("case_double_quote_char",
+             'switch (c) { case\'"\': std::memcpy(out, &v, 4); }\n'),
+            ("return_double_quote_char",
+             'char f() { return\'"\'; } void g() { std::memcpy(out, &v, 4); }\n'),
+            ("raw_string_with_inner_quote",
+             'const char* r = R"d(")d"; std::memcpy(out, &v, 4);\n'),
+            ("leading_dot_digit_separator",
+             "double x = .5'0; std::memcpy(out, &v, 4);\n"),
+        ):
+            with self.subTest(case=label):
+                problems = run({CODEC: GOOD + line})
+                self.assertEqual(len(problems), 1, problems)
+                self.assertTrue(problems[0].startswith(f"{CODEC}:12: "),
+                                problems[0])
+
+
 if __name__ == "__main__":
     unittest.main()

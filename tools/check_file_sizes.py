@@ -18,8 +18,25 @@ merge base may be baselined, at most at their line count there). Exit: 0/1/2.
 """
 
 import os
-import subprocess
 import sys
+
+if __package__:
+    from . import git_workspace as _git_workspace
+else:
+    try:
+        from tools import git_workspace as _git_workspace
+    except ModuleNotFoundError as _err:
+        if _err.name not in ("tools", "tools.git_workspace"):
+            raise
+        for _candidate in (
+            os.path.dirname(os.path.abspath(__file__)),
+            os.path.dirname(os.path.realpath(__file__)),
+        ):
+            if os.path.isfile(os.path.join(_candidate, "git_workspace.py")):
+                if _candidate not in sys.path:
+                    sys.path.insert(0, _candidate)
+                break
+        import git_workspace as _git_workspace
 
 HEADER_MAX_LINES = 400
 PROD_MAX_LINES = 1000
@@ -123,14 +140,13 @@ def baseline_growth(current, base_caps, renames=None,
 
 
 def git(root, *args, stdin_bytes=None, binary=False):
-    proc = subprocess.run(["git", *args], cwd=root, input=stdin_bytes, capture_output=True)
-    if proc.returncode:
-        raise CannotCheck(f"git {' '.join(args)}: {proc.stderr.decode('utf-8', errors='replace').strip()}")
-    return proc.stdout if binary else proc.stdout.decode("utf-8", errors="replace")
+    return _git_workspace.git(
+        root, *args, stdin_bytes=stdin_bytes, binary=binary,
+        error_cls=CannotCheck)
 
 
 def tracked_files(root):
-    return [path for path in git(root, "ls-files", "-z").split("\0") if path]
+    return _git_workspace.tracked_files(root, error_cls=CannotCheck)
 
 
 def make_reader(root):
@@ -159,7 +175,7 @@ def _read_git_blob_line_counts(toplevel, rev, relpaths):
             continue
         meta, _, path = rec.partition("\t")
         parts = meta.split()
-        if len(parts) == 3 and parts[1] == "blob" and parts[0] != "120000":
+        if len(parts) == 3 and parts[1] == "blob" and parts[0] in _git_workspace.REGULAR_FILE_MODES:
             oid_to_paths.setdefault(parts[2], []).append(path)
     if not oid_to_paths:
         return {}
@@ -184,47 +200,21 @@ def _read_git_blob_line_counts(toplevel, rev, relpaths):
     return counts
 
 
-def _strip_prefix(path, prefix):
-    if not prefix:
-        return path
-    return path[len(prefix) + 1:] if path.startswith(prefix + "/") else None
+_strip_prefix = _git_workspace.strip_repo_prefix
 
 
 def base_state_from_git(root, baseline_full, base_rev, current_baseline):
     """Loads `(base_caps, renames, base_had_file)` at `merge-base(base_rev, HEAD)`."""
-    toplevel = os.path.realpath(git(root, "rev-parse", "--show-toplevel").strip())
-    rel_root = os.path.relpath(os.path.realpath(root), toplevel).replace(os.sep, "/")
-    prefix = "" if rel_root == "." else rel_root
-    if prefix.startswith(".."):
-        raise CannotCheck(f"--root is outside git worktree: {root}")
-    baseline_norm = os.path.join(
-        os.path.realpath(os.path.dirname(baseline_full)), os.path.basename(baseline_full))
-    rel_baseline = os.path.relpath(baseline_norm, toplevel).replace(os.sep, "/")
-    if rel_baseline.startswith(".."):
-        raise CannotCheck(
-            f"--base {base_rev}: baseline `{baseline_full}` is outside git repo `{toplevel}`")
-
-    rev = git(toplevel, "merge-base", base_rev, "HEAD").strip()
-    fields = git(toplevel, "diff", "-M", "--name-status", "-z", rev, "--").split("\0")
-    renames, idx = {}, 0
-    while idx < len(fields) and fields[idx]:
-        if fields[idx][:1] in ("R", "C"):
-            if fields[idx][0] == "R":
-                old_p = _strip_prefix(fields[idx + 1], prefix)
-                new_p = _strip_prefix(fields[idx + 2], prefix)
-                if old_p is not None and new_p is not None:
-                    renames[new_p] = old_p
-            idx += 3
-        else:
-            idx += 2
-
-    ls = git(toplevel, "ls-tree", rev, "--", rel_baseline).strip()
-    if ls:
-        parts = ls.split(None, 3)
-        if len(parts) < 3 or parts[1] != "blob" or parts[0] == "120000":
-            raise CannotCheck(f"--base {base_rev}: {rel_baseline} at {rev} is not a regular file")
-        parsed = parse_baseline(
-            git(toplevel, "show", f"{rev}:{rel_baseline}"), label=f"{rev}:{rel_baseline}")
+    rev, blob_text, renames = _git_workspace.base_blob_from_git(
+        root, base_rev, baseline_full, error_cls=CannotCheck)
+    toplevel, prefix = _git_workspace.repo_root_and_prefix(
+        root, error_cls=CannotCheck)
+    if blob_text is not None:
+        baseline_norm = os.path.join(
+            os.path.realpath(os.path.dirname(baseline_full)),
+            os.path.basename(baseline_full))
+        rel_baseline = os.path.relpath(baseline_norm, toplevel).replace(os.sep, "/")
+        parsed = parse_baseline(blob_text, label=f"{rev}:{rel_baseline}")
         return ({p: lim for p, (lim, _) in parsed.items()}, renames, True)
 
     # Baseline absent at `rev`: permit only files already oversized at `rev` (<= their size there).
@@ -335,15 +325,8 @@ def main(argv=None):
     try:
         base, root_arg, baseline_arg, update = _parse_args(
             list(sys.argv[1:] if argv is None else argv))
-        workspace = os.environ.get("BUILD_WORKSPACE_DIRECTORY") or None
-        working = os.environ.get("BUILD_WORKING_DIRECTORY") or None
-        if root_arg is None:
-            root = git(workspace or os.getcwd(), "rev-parse", "--show-toplevel").strip()
-        else:
-            root = (root_arg if os.path.isabs(root_arg)
-                    else os.path.join(working or os.getcwd(), root_arg))
-            if not os.path.isdir(root):
-                raise CannotCheck(f"--root is not a directory: {root}")
+        root = _git_workspace.resolve_cli_root(
+            root_arg, fallback_to_toplevel=True, error_cls=CannotCheck)
 
         baseline_label = baseline_arg or DEFAULT_BASELINE_RELPATH
         baseline_full = (baseline_label if os.path.isabs(baseline_label)

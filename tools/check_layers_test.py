@@ -3748,7 +3748,7 @@ class CheckRobotPythonTest(unittest.TestCase):
             fake_tools = os.path.join(fake_talos, "tools")
             shutil.copytree(os.path.join(tools_dir, "layers"), os.path.join(fake_tools, "layers"),
                             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-            for name in ("check_layers.py", "bazel_query.py"):
+            for name in ("check_layers.py", "bazel_query.py", "build_ast_eval.py", "git_workspace.py"):
                 shutil.copyfile(os.path.join(tools_dir, name), os.path.join(fake_tools, name))
             isolated = os.path.join(fake_tools, "check_layers.py")
 

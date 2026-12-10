@@ -7,8 +7,12 @@ ratchet (`frozen_growth`, `base_frozen`), verifies reviewed test lane claims,
 and reports every finding (`lint`).
 """
 
-import subprocess
 import sys
+
+if __package__ and "." in __package__:
+    from .. import git_workspace as _git_workspace
+else:
+    import git_workspace as _git_workspace
 
 from .build_graph import (
     BuildGraph,
@@ -140,35 +144,14 @@ def base_frozen(base, root=None):
     `--base REV`; ValueError when git cannot say or the base file is
     malformed or not a regular file. A merge base without FROZEN holds no
     entry, so every line a branch introduces fails under --base."""
-
-    def git(*args):
-        proc = subprocess.run(["git", *args], cwd=root, capture_output=True)
-        if proc.returncode:
-            raise ValueError(f"--base {base}: git {' '.join(args)}: "
-                             f"{proc.stderr.decode(errors='replace').strip()}")
-        return proc.stdout.decode("utf-8", errors="replace")
-
-    rev = git("merge-base", base, "HEAD").strip()
-    ls = git("ls-tree", rev, "--", FROZEN).strip()
-    if not ls:
+    rev, blob_text, renames = _git_workspace.base_blob_from_git(
+        root, base, FROZEN, error_cls=ValueError)
+    if blob_text is None:
         return {}, {}
-    parts = ls.split(None, 3)
-    if len(parts) < 3 or parts[1] != "blob" or parts[0] == "120000":
-        raise ValueError(
-            f"--base {base}: {FROZEN} at {rev} is not a regular file")
-    counts, errors = parse_frozen(git("show", f"{rev}:{FROZEN}"))
+    counts, errors = parse_frozen(blob_text)
     if errors:
         raise ValueError(f"--base {base}: {FROZEN} at {rev} does not parse: "
                          f"{errors[0]}")
-    fields = git("diff", "-M", "--name-status", "-z", rev, "--").split("\0")
-    renames, i = {}, 0
-    while i < len(fields) and fields[i]:
-        if fields[i][:1] in "RC":
-            if fields[i][0] == "R":
-                renames[fields[i + 2]] = fields[i + 1]
-            i += 3
-        else:
-            i += 2
     return counts, renames
 
 

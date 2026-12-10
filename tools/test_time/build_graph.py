@@ -11,8 +11,10 @@ import os
 import re
 
 if __package__ and "." in __package__:
+    from .. import build_ast_eval as _build_ast_eval
     from ..trace_lib.build_ast import rule_lane as _rule_lane
 else:
+    import build_ast_eval as _build_ast_eval
     from trace_lib.build_ast import rule_lane as _rule_lane
 
 # A test's reviewed reason starts with one of these, the lane of the test
@@ -262,9 +264,11 @@ class Rule:
         name = self.attrs.get("name")
         srcs = self._strings(self.attrs.get("srcs", []))
         if isinstance(main, str):
-            return {_label_path(main, self.package)}
+            resolved = _label_path(main, self.package)
+            return {resolved} if resolved else set()
         if isinstance(srcs, set) and f"{name}.py" in srcs:
-            return {_label_path(f"{name}.py", self.package)}
+            resolved = _label_path(f"{name}.py", self.package)
+            return {resolved} if resolved else set()
         if "fixed_args" in self.attrs:
             fixed, _ = Rule(self.kind, self.package, {
                 key: self.attrs[key]
@@ -298,28 +302,14 @@ class Rule:
 
 def _label(value, package):
     """A dependency's label as `//pkg:name`, None for another repository."""
-    if value.startswith("@talos//"):
-        value = value.removeprefix("@talos")
-    if value.startswith("@"):
-        return None
-    if value.startswith("//"):
-        pkg, _, name = value[2:].partition(":")
-        return f"//{pkg}:{name or os.path.basename(pkg)}"
-    return f"//{package}:{value.removeprefix(':')}"
+    return _build_ast_eval.normalize_dep_label(
+        package, value, keep_external=False, include_leading_slashes=True)
 
 
 def _label_path(value, package):
     """The workspace path a file in a rule's attribute names, None for
     another repository's."""
-    if value.startswith("@talos//"):
-        value = value.removeprefix("@talos")
-    if value.startswith("@"):
-        return None
-    if value.startswith("//"):
-        pkg, _, name = value[2:].partition(":")
-        return os.path.normpath(os.path.join(pkg, name or
-                                             os.path.basename(pkg)))
-    return os.path.normpath(os.path.join(package, value.removeprefix(":")))
+    return _build_ast_eval.normalize_src_path(package, value)
 
 
 def _rules_of_build(path, text, package_files):

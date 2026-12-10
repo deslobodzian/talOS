@@ -14,6 +14,8 @@ import unittest
 
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                       "check_year_agnostic.py")
+GIT_WORKSPACE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "git_workspace.py")
 
 # One line of each class, with the path and line it lands on.
 HITS = {
@@ -134,6 +136,7 @@ class CheckYearAgnosticTest(unittest.TestCase):
         self.env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
         os.makedirs(os.path.join(self.repo, "tools"))
         shutil.copy(SCRIPT, os.path.join(self.repo, "tools"))
+        shutil.copy(GIT_WORKSPACE, os.path.join(self.repo, "tools"))
         self.git("init", "-q", "--template=")
 
     def git(self, *args):
@@ -236,6 +239,7 @@ class CheckYearAgnosticTest(unittest.TestCase):
         outside = os.path.join(self.tmp, "plain")
         os.makedirs(os.path.join(outside, "tools"))
         shutil.copy(SCRIPT, os.path.join(outside, "tools"))
+        shutil.copy(GIT_WORKSPACE, os.path.join(outside, "tools"))
         code, _, _, out = self.run_lint(repo=outside)
         self.assertEqual(code, 2, out)
         self.assertIn("cannot check", out)

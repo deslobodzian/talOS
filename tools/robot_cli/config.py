@@ -12,6 +12,11 @@ import subprocess
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
+if __package__ and "." in __package__:
+    from ..remote_agent_lib import common as _agent_common
+else:
+    from remote_agent_lib import common as _agent_common
+
 
 # --- Formatting (minimal ANSI bold/red, plain when non-TTY or NO_COLOR) ------
 
@@ -46,14 +51,14 @@ def fail(msg: str) -> None:
     sys.stderr.flush()
 
 
-# --- Strict validation -------------------------------------------------------
+# --- Strict validation (authoritative Python 3.9 definitions in remote_agent_lib)
 
-SAFE_PATH_RE = re.compile(r"^[A-Za-z0-9._/+-]+$")
-USER_RE = re.compile(r"^[a-z_][a-z0-9_.-]*$")
+SAFE_PATH_RE = _agent_common.SAFE_PATH_RE
+USER_RE = _agent_common.USER_RE
 HOST_RE = re.compile(r"^[A-Za-z0-9._:\[\]-]+$")
-HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
-TARGET_RE = re.compile(r"^(?:@[A-Za-z0-9_.-]*)?//[A-Za-z0-9_./-]*(?::[A-Za-z0-9_./+-]+)?$")
-IFACE_RE = re.compile(r"^[A-Za-z0-9 ._()/-]{1,64}$")
+HOSTNAME_RE = _agent_common.HOSTNAME_RE
+TARGET_RE = _agent_common.TARGET_RE
+IFACE_RE = _agent_common.IFACE_RE
 
 ALLOWED_DEPLOY_TOML = {
     "robot": {"team"},
@@ -64,10 +69,11 @@ ALLOWED_DEPLOY_TOML = {
     "bundles": {"default", "no_studio"},
 }
 
-IPV4_OCTET_COUNT = 4
-IPV4_MAX_OCTET = 255
-IPV4_LOOPBACK_FIRST_OCTET = 127
-IPV4_MULTICAST_FIRST_OCTET = 224
+IPV4_OCTET_COUNT = _agent_common.IPV4_OCTET_COUNT
+IPV4_MAX_OCTET = _agent_common.IPV4_MAX_OCTET
+IPV4_LOOPBACK_FIRST_OCTET = _agent_common.IPV4_LOOPBACK_FIRST_OCTET
+IPV4_FIRST_OCTET_MULTICAST = _agent_common.IPV4_FIRST_OCTET_MULTICAST
+IPV4_MULTICAST_FIRST_OCTET = IPV4_FIRST_OCTET_MULTICAST
 MIN_TEAM_NUMBER = 1
 MAX_TEAM_NUMBER = 25599
 DEFAULT_STUDIO_PORT = 5800
@@ -75,21 +81,11 @@ MAX_TCP_PORT = 65535
 DEFAULT_DISK_CACHE_MAX_GB = 20
 LOCAL_IP_PROBE_TIMEOUT_S = 5
 
-
-def validate_prefix(p: str) -> str:
-    if (not isinstance(p, str) or not p.startswith("/") or p == "/"
-            or p.endswith("/") or "//" in p or not SAFE_PATH_RE.match(p)):
-        raise ValueError(f"invalid prefix {p!r}: must be a normalized absolute path of A-Za-z0-9._/+-")
-    parts = p.split("/")[1:]
-    if not parts or any(seg in ("", ".", "..") for seg in parts):
-        raise ValueError(f"invalid prefix {p!r}: '.' and '..' components disallowed")
-    return p
-
-
-def validate_user(u: str) -> str:
-    if not isinstance(u, str) or u == "root" or not USER_RE.match(u):
-        raise ValueError(f"invalid ssh_user {u!r}: must be a non-root POSIX username")
-    return u
+validate_prefix = _agent_common.validate_prefix
+validate_user = _agent_common.validate_user
+validate_ipv4_host = _agent_common.validate_ipv4_host
+validate_target = _agent_common.validate_target
+validate_hostname = _agent_common.validate_hostname
 
 
 def validate_host(raw: str) -> str:
@@ -106,33 +102,12 @@ def validate_host(raw: str) -> str:
     return raw
 
 
-def validate_ipv4_host(addr: str, field: str = "address") -> str:
-    parts = addr.split(".")
-    if len(parts) != IPV4_OCTET_COUNT:
-        raise ValueError(f"invalid {field} {addr!r}: expected dotted IPv4")
-    for p in parts:
-        if not p.isdigit() or (len(p) > 1 and p.startswith("0")) or int(p) > IPV4_MAX_OCTET:
-            raise ValueError(f"invalid {field} {addr!r}: bad octet {p!r}")
-    first = int(parts[0])
-    if (first in (0, IPV4_LOOPBACK_FIRST_OCTET) or first >= IPV4_MULTICAST_FIRST_OCTET
-            or addr == "255.255.255.255"):
-        raise ValueError(f"invalid {field} {addr!r}: reserved or loopback address")
-    return str(ipaddress.IPv4Address(addr))
-
-
 def is_ipv4_literal(s: str) -> bool:
     try:
         validate_ipv4_host(s)
         return True
     except ValueError:
         return False
-
-
-def validate_target(t: str) -> str:
-    if (not isinstance(t, str) or not TARGET_RE.match(t)
-            or t.endswith("//") or t.endswith("/") or t.endswith(":")):
-        raise ValueError(f"invalid Bazel bundle target {t!r}: expected //pkg:target")
-    return t
 
 
 def validate_team(team: Any) -> int:
@@ -255,8 +230,11 @@ def resolve_config(repo_dir: str, host_override: Optional[str] = None,
     if ssh_user:
         validate_user(ssh_user)
     hostname = str(m_sec.get("hostname") or "")
-    if hostname and not HOSTNAME_RE.match(hostname):
-        raise ValueError(f"{toml_path}: invalid main_processor.hostname {hostname!r}")
+    if hostname:
+        try:
+            validate_hostname(hostname)
+        except ValueError as exc:
+            raise ValueError(f"{toml_path}: invalid main_processor.hostname {hostname!r}") from exc
     prefix = validate_prefix(str(m_sec.get("prefix") or "/opt/talos"))
     iface = str(m_sec.get("interface") or "Ethernet")
     if not IFACE_RE.match(iface) or iface.startswith("-"):

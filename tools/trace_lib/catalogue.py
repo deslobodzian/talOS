@@ -9,7 +9,11 @@ shrink-only merge-base ratchets, and validates framework catalogues.
 import datetime
 import os
 import re
-import subprocess
+
+if __package__ and "." in __package__:
+    from .. import git_workspace as _git_workspace
+else:
+    import git_workspace as _git_workspace
 
 REQUIREMENTS = "docs/REQUIREMENTS.md"
 TODO = "TODO.md"
@@ -327,43 +331,15 @@ def baseline_growth(current, base, renames):
     return failures
 
 
-def base_baseline(base):
+def base_baseline(base, root=None):
     """(merge base, UNATTACHED's text there, {new path: old path} of the
     renames from it to the work tree) for `--base REV`; ValueError when git
     cannot say or UNATTACHED at the base is not a regular file. A merge
     base with no list holds an empty one (""), so every line a branch
     introduces fails under `--base`."""
-
-    def git(*args):
-        proc = subprocess.run(["git", *args], capture_output=True)
-        if proc.returncode:
-            raise ValueError(f"--base {base}: git {' '.join(args)}: "
-                             f"{proc.stderr.decode(errors='replace').strip()}")
-        return proc.stdout.decode(errors="replace")
-
-    if not base or base.startswith("-"):
-        raise ValueError(f"--base {base!r}: invalid revision")
-    rev = git("merge-base", base, "HEAD").strip()
-    ls = git("ls-tree", rev, "--", UNATTACHED).strip()
-    if not ls:
-        text = ""
-    else:
-        parts = ls.split(None, 3)
-        if len(parts) < 3 or parts[1] != "blob" or parts[0] not in (
-                "100644", "100755"):
-            raise ValueError(
-                f"--base {base}: {UNATTACHED} at {rev} is not a regular file")
-        text = git("show", f"{rev}:{UNATTACHED}")
-    fields = git("diff", "-M", "--name-status", "-z", rev, "--").split("\0")
-    renames, i = {}, 0
-    while i < len(fields) and fields[i]:
-        if fields[i][:1] in "RC":
-            if fields[i][0] == "R":
-                renames[fields[i + 2]] = fields[i + 1]
-            i += 3
-        else:
-            i += 2
-    return rev, text, renames
+    rev, blob_text, renames = _git_workspace.base_blob_from_git(
+        root, base, UNATTACHED, error_cls=ValueError)
+    return rev, ("" if blob_text is None else blob_text), renames
 
 
 def framework_ids(catalogue, frameworks, read):

@@ -10,8 +10,10 @@ declarations, definitions, class hierarchies, `SetUp` hooks, and quoted
 import re
 
 if __package__ and "." in __package__:
+    from .. import cpp_lex as _cpp_lex
     from ..trace_lib import attach_cpp as _trace_cpp
 else:
+    import cpp_lex as _cpp_lex
     from trace_lib import attach_cpp as _trace_cpp
 
 CC_CALL_NAME = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
@@ -73,94 +75,7 @@ def _strip_cpp_comments_and_strings(text):
     """Strips C++ comments and string/char literal bodies (including raw
     strings) while preserving newlines so commented-out or quoted TEST(...)
     macros never count as real tests."""
-    out = []
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        nxt = text[i + 1] if i + 1 < n else ""
-        if ch == "/" and nxt == "/":
-            while i < n and text[i] != "\n":
-                out.append(" ")
-                i += 1
-            continue
-        if ch == "/" and nxt == "*":
-            out.append("  ")
-            i += 2
-            while i < n:
-                if text[i] == "*" and i + 1 < n and text[i + 1] == "/":
-                    out.append("  ")
-                    i += 2
-                    break
-                out.append("\n" if text[i] == "\n" else " ")
-                i += 1
-            continue
-        if ch == "_" or ch.isalpha():
-            j = i + 1
-            while j < n and (text[j].isalnum() or text[j] == "_"):
-                j += 1
-            ident = text[i:j]
-            if (ident in ("R", "u8R", "uR", "UR", "LR") and
-                    j < n and text[j] == '"'):
-                paren = text.find("(", j + 1)
-                if paren != -1 and paren - (j + 1) <= 16:
-                    delim = text[j + 1:paren]
-                    if not any(c in delim for c in " \t\v\f\r\n\\()"):
-                        end_marker = ")" + delim + '"'
-                        end = text.find(end_marker, paren + 1)
-                        if end != -1:
-                            end_idx = end + len(end_marker)
-                            out.append('"')
-                            for c in text[i + 1:end_idx - 1]:
-                                out.append("\n" if c == "\n" else " ")
-                            out.append('"')
-                            i = end_idx
-                            continue
-            out.append(ident)
-            i = j
-            continue
-        if ch.isdigit() and (
-                i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
-            out.append(ch)
-            i += 1
-            while i < n:
-                c = text[i]
-                c_next = text[i + 1] if i + 1 < n else ""
-                if c == "'" and (c_next.isalnum() or c_next == "_"):
-                    out.append(c)
-                    out.append(c_next)
-                    i += 2
-                    continue
-                if c in ("e", "E", "p", "P") and c_next in ("+", "-"):
-                    out.append(c)
-                    out.append(c_next)
-                    i += 2
-                    continue
-                if c.isalnum() or c in ("_", "."):
-                    out.append(c)
-                    i += 1
-                    continue
-                break
-            continue
-        if ch in ('"', "'"):
-            out.append(ch)
-            i += 1
-            while i < n:
-                c = text[i]
-                i += 1
-                if c == "\\" and i < n:
-                    escaped = text[i]
-                    i += 1
-                    out.append("\n" if escaped == "\n" else "  ")
-                    continue
-                if c == ch or c == "\n":
-                    out.append(c)
-                    break
-                out.append(" ")
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
+    return _cpp_lex.strip_cpp(text, strip_strings=True)
 
 
 def _host_condition(kind, condition, host):

@@ -9,6 +9,11 @@ import ast
 import posixpath
 import re
 
+if __package__ and "." in __package__:
+    from .. import build_ast_eval as _build_ast_eval
+else:
+    import build_ast_eval as _build_ast_eval
+
 
 STARLARK_COPT_JOINED_RE = re.compile(r"^--?(?:include|imacros)=?(.+)$")
 STARLARK_PATH_TOKEN_RE = re.compile(r"[^\s\"'<>(),;=]+")
@@ -39,24 +44,7 @@ def _glob_to_regex(pattern):
     return re.compile("".join(parts))
 
 
-def _resolve_build_label(pkg, raw):
-    """Resolves a Bazel file label or package-relative path to a repo path."""
-    if not raw or raw.startswith("@"):
-        return None
-    if raw.startswith("//"):
-        body = raw[2:]
-        if ":" in body:
-            target_pkg, name = body.split(":", 1)
-            candidate = f"{target_pkg}/{name}" if target_pkg else name
-        else:
-            candidate = body
-    else:
-        rel = raw[1:] if raw.startswith(":") else raw
-        candidate = posixpath.join(pkg, rel) if pkg else rel
-    norm = posixpath.normpath(candidate)
-    if norm in ("", ".") or norm.startswith("../"):
-        return None
-    return norm
+_resolve_build_label = _build_ast_eval.normalize_src_path
 
 
 # Starlark methods that cannot mutate their receiver container. Any other
