@@ -1305,5 +1305,53 @@ TEST(MpccControllerTest, DynamicModelEnforcesCombinedPerModuleWheelSpeedCap) {
   EXPECT_TRUE(capped.IsAccelerationFeasibleBody(2.0, 0.0, 2.0, 0.0, 0.0, 0.0));
 }
 
+// Guards: SwerveDynamicModel::DistributeWrenchBody produces identical exact
+// minimum-norm wheel forces whether validated (precomputed Gram inverse) or
+// unvalidated (analytical Schur complement), and fails closed on singular or
+// non-finite inputs.
+// REQ-DEV-15
+TEST(SwerveDynamicModelTest,
+     DistributeWrenchBodyMatchesValidatedAndFailsClosed) {
+  SwerveDynamicModel unvalidated;
+  unvalidated.module_count = 3;
+  unvalidated.modules[0] = {0.35, 0.25, 0.0508};
+  unvalidated.modules[1] = {0.35, -0.30, 0.0508};
+  unvalidated.modules[2] = {-0.25, 0.05, 0.0508};
+  SwerveDynamicModel validated = unvalidated;
+  validated.Validate();
+
+  std::array<double, SwerveDynamicModel::kMaxModules> fx_u{};
+  std::array<double, SwerveDynamicModel::kMaxModules> fy_u{};
+  std::array<double, SwerveDynamicModel::kMaxModules> fx_v{};
+  std::array<double, SwerveDynamicModel::kMaxModules> fy_v{};
+  ASSERT_TRUE(unvalidated.DistributeWrenchBody(180.0, -90.0, 42.0, fx_u, fy_u));
+  ASSERT_TRUE(validated.DistributeWrenchBody(180.0, -90.0, 42.0, fx_v, fy_v));
+
+  double sum_fx = 0.0;
+  double sum_fy = 0.0;
+  double sum_tau = 0.0;
+  for (std::size_t i = 0; i < validated.module_count; ++i) {
+    EXPECT_NEAR(fx_u[i], fx_v[i], 1e-11);
+    EXPECT_NEAR(fy_u[i], fy_v[i], 1e-11);
+    sum_fx += fx_v[i];
+    sum_fy += fy_v[i];
+    sum_tau +=
+        validated.modules[i].x_m * fy_v[i] - validated.modules[i].y_m * fx_v[i];
+  }
+  EXPECT_NEAR(sum_fx, 180.0, 1e-10);
+  EXPECT_NEAR(sum_fy, -90.0, 1e-10);
+  EXPECT_NEAR(sum_tau, 42.0, 1e-10);
+
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_FALSE(validated.DistributeWrenchBody(nan, 0.0, 0.0, fx_v, fy_v));
+  EXPECT_FALSE(validated.DistributeWrenchBody(0.0, 0.0, nan, fx_v, fy_v));
+
+  SwerveDynamicModel singular = unvalidated;
+  for (std::size_t i = 0; i < singular.module_count; ++i) {
+    singular.modules[i] = {0.1, 0.1, 0.0508};
+  }
+  EXPECT_FALSE(singular.DistributeWrenchBody(10.0, 0.0, 5.0, fx_u, fy_u));
+}
+
 }  // namespace
 }  // namespace frc::trajectory

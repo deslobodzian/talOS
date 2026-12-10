@@ -27,6 +27,7 @@ namespace {
 using frc::trajectory::EventMarker;
 using frc::trajectory::FollowerOutput;
 using frc::trajectory::MakeStraightLine;
+using frc::trajectory::MpccController;
 using frc::trajectory::MpccOutput;
 using frc::trajectory::RoutineStepKind;
 using frc::trajectory::SpatialEventMarker;
@@ -37,11 +38,6 @@ using frc::trajectory::SpeedsFrame;
 using frc::trajectory::StraightLineLimits;
 using frc::trajectory::Trajectory;
 
-// Matches MpccController's interior stop capture thresholds (mpcc_controller.cc
-// kStopReleaseRadius_m = 0.06 m, kStopReleaseSpeed_mps = 0.35 m/s) so stop
-// dwells intercept interior stops before MPCC releases them.
-constexpr double kStopDwellRadiusM = 0.06;
-constexpr double kStopDwellSpeedMps = 0.35;
 constexpr double kStopPosMatchEpsM = 1e-3;
 
 bool IsFiniteInputKinematics(const RunnerInput& in) noexcept {
@@ -558,8 +554,9 @@ RoutineRunner::BranchStatus RoutineRunner::StepMpcc(
       const double dist_m =
           std::hypot(mx_m - stop_ref.x_m, my_m - stop_ref.y_m);
       const double speed_mps = std::hypot(in.vx_mps, in.vy_mps);
-      if (s_proj_m >= stop.s_m - kStopDwellRadiusM &&
-          dist_m <= kStopDwellRadiusM && speed_mps <= kStopDwellSpeedMps) {
+      if (s_proj_m >= stop.s_m - MpccController::kStopReleaseRadius_m &&
+          dist_m <= MpccController::kStopReleaseRadius_m &&
+          speed_mps <= MpccController::kStopReleaseSpeed_mps) {
         motion_.mpcc_progress_s_m =
             std::max(motion_.mpcc_progress_s_m, stop.s_m);
         if (!FireSpatialMarkers(routine, compiled_path, path,

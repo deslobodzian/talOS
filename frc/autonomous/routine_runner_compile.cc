@@ -27,6 +27,7 @@ namespace {
 using frc::trajectory::AllianceFlip;
 using frc::trajectory::EventMarker;
 using frc::trajectory::FieldDimensions;
+using frc::trajectory::IsValidAllianceFlip;
 using frc::trajectory::ParseRoutineStep;
 using frc::trajectory::RoutineStep;
 using frc::trajectory::RoutineStepKind;
@@ -34,6 +35,7 @@ using frc::trajectory::RoutineStepParseResult;
 using frc::trajectory::SpatialEventMarker;
 using frc::trajectory::SpatialPath;
 using frc::trajectory::Trajectory;
+using frc::trajectory::TryFlipPose;
 
 constexpr std::size_t kMinCompoundBranches = 2;
 
@@ -41,10 +43,6 @@ void SetError(std::string* error, std::string message) {
   if (error != nullptr) {
     *error = std::move(message);
   }
-}
-
-bool IsValidAllianceFlip(AllianceFlip flip) noexcept {
-  return flip == AllianceFlip::kRotate || flip == AllianceFlip::kMirror;
 }
 
 bool IsKnownSubsystem(std::string_view name,
@@ -339,11 +337,9 @@ bool CompileLeafStep(const RoutineStep& step, const RoutineAssets& assets,
       }
       detail::CompiledPose compiled_pose;
       compiled_pose.blue = blue_pose;
-      if (assets.field_mirror.has_value()) {
+      if (field_dims.has_value()) {
         const std::optional<talos::geometry::SE2<double>> red_pose =
-            (assets.alliance_flip == AllianceFlip::kRotate)
-                ? assets.field_mirror->FlipPose(blue_pose)
-                : assets.field_mirror->MirrorPose(blue_pose);
+            TryFlipPose(blue_pose, assets.alliance_flip, *field_dims);
         if (!red_pose.has_value() || !detail::IsFinitePose(*red_pose)) {
           SetError(error, std::string{context} + ": failed to flip pose '" +
                               step.target + "'");
@@ -640,10 +636,7 @@ std::optional<CompiledRoutine> RoutineRunner::Compile(
       SetError(error, "RoutineRunner::Compile: invalid FieldMirror dimensions");
       return std::nullopt;
     }
-    field_dims = FieldDimensions{
-        .length_m = assets.field_mirror->field().length_m,
-        .width_m = assets.field_mirror->field().width_m,
-    };
+    field_dims = assets.field_mirror->dimensions();
   }
 
   CompileScratch scratch;

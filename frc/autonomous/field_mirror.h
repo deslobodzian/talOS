@@ -1,11 +1,12 @@
 #pragma once
 
 #include <cmath>
-#include <numbers>
 #include <optional>
 
+#include "frc/trajectory/alliance_flip.h"
 #include "talOS/configuration/field_config.h"
 #include "talOS/geometry/se2.h"
+#include "talOS/geometry/so2.h"
 
 namespace frc::autonomous {
 
@@ -27,8 +28,8 @@ class FieldMirror {
   // Returns true iff both field dimensions are finite and strictly positive.
   static constexpr bool ValidateField(
       const talos::config::FieldConfig& field) noexcept {
-    return std::isfinite(field.length_m) && field.length_m > 0.0 &&
-           std::isfinite(field.width_m) && field.width_m > 0.0;
+    return frc::trajectory::IsValidFieldDimensions(
+        {.length_m = field.length_m, .width_m = field.width_m});
   }
 
   // Returns true iff `span_m` is finite and positive, `2 * span_m` is finite,
@@ -43,15 +44,14 @@ class FieldMirror {
 
   // Wraps a finite angle in radians into (-pi, pi].
   static std::optional<double> NormalizeAngle(double angle_rad) noexcept {
-    if (!std::isfinite(angle_rad)) return std::nullopt;
-    const double wrapped_rad = std::remainder(angle_rad, kTwoPiRad);
-    if (!std::isfinite(wrapped_rad)) return std::nullopt;
-    if (wrapped_rad <= -std::numbers::pi) return std::numbers::pi;
-    return wrapped_rad == 0.0 ? 0.0 : wrapped_rad;
+    return talos::geometry::TryWrapAngle(angle_rad);
   }
 
   constexpr const talos::config::FieldConfig& field() const noexcept {
     return field_;
+  }
+  constexpr frc::trajectory::FieldDimensions dimensions() const noexcept {
+    return {.length_m = field_.length_m, .width_m = field_.width_m};
   }
   constexpr bool valid() const noexcept { return ValidateField(field_); }
 
@@ -68,15 +68,8 @@ class FieldMirror {
   // Rotational symmetry (180 degrees about field center):
   //   (x, y) -> (length_m - x, width_m - y).
   std::optional<Point2d> FlipPoint(double x_m, double y_m) const noexcept {
-    if (!ValidateField(field_) || !std::isfinite(x_m) || !std::isfinite(y_m)) {
-      return std::nullopt;
-    }
-    const double out_x_m = field_.length_m - x_m;
-    const double out_y_m = field_.width_m - y_m;
-    if (!std::isfinite(out_x_m) || !std::isfinite(out_y_m)) {
-      return std::nullopt;
-    }
-    return Point2d(out_x_m, out_y_m);
+    return frc::trajectory::TryFlipPoint(
+        x_m, y_m, frc::trajectory::AllianceFlip::kRotate, dimensions());
   }
 
   std::optional<Point2d> FlipPoint(const Point2d& point_m) const noexcept {
@@ -84,14 +77,12 @@ class FieldMirror {
   }
 
   // Rotational symmetry for poses:
-  //   (x, y, yaw) -> (length_m - x, width_m - y, remainder(yaw + pi, 2*pi)).
+  //   (x, y, yaw) -> (length_m - x, width_m - y, WrapAngle(yaw + pi)).
   std::optional<Pose2d> FlipPose(double x_m, double y_m,
                                  double yaw_rad) const noexcept {
-    const auto point = FlipPoint(x_m, y_m);
-    if (!point || !std::isfinite(yaw_rad)) return std::nullopt;
-    const auto yaw = NormalizeAngle(yaw_rad + std::numbers::pi);
-    if (!yaw) return std::nullopt;
-    return Pose2d(*yaw, *point);
+    return frc::trajectory::TryFlipPose(x_m, y_m, yaw_rad,
+                                        frc::trajectory::AllianceFlip::kRotate,
+                                        dimensions());
   }
 
   std::optional<Pose2d> FlipPose(const Pose2d& pose) const noexcept {
@@ -102,12 +93,8 @@ class FieldMirror {
   // Reflection symmetry across midline x = length_m / 2:
   //   (x, y) -> (length_m - x, y).
   std::optional<Point2d> MirrorPoint(double x_m, double y_m) const noexcept {
-    if (!ValidateField(field_) || !std::isfinite(x_m) || !std::isfinite(y_m)) {
-      return std::nullopt;
-    }
-    const double out_x_m = field_.length_m - x_m;
-    if (!std::isfinite(out_x_m)) return std::nullopt;
-    return Point2d(out_x_m, y_m);
+    return frc::trajectory::TryFlipPoint(
+        x_m, y_m, frc::trajectory::AllianceFlip::kMirror, dimensions());
   }
 
   std::optional<Point2d> MirrorPoint(const Point2d& point_m) const noexcept {
@@ -115,14 +102,12 @@ class FieldMirror {
   }
 
   // Reflection symmetry for poses:
-  //   (x, y, yaw) -> (length_m - x, y, remainder(pi - yaw, 2*pi)).
+  //   (x, y, yaw) -> (length_m - x, y, WrapAngle(pi - yaw)).
   std::optional<Pose2d> MirrorPose(double x_m, double y_m,
                                    double yaw_rad) const noexcept {
-    const auto point = MirrorPoint(x_m, y_m);
-    if (!point || !std::isfinite(yaw_rad)) return std::nullopt;
-    const auto yaw = NormalizeAngle(std::numbers::pi - yaw_rad);
-    if (!yaw) return std::nullopt;
-    return Pose2d(*yaw, *point);
+    return frc::trajectory::TryFlipPose(x_m, y_m, yaw_rad,
+                                        frc::trajectory::AllianceFlip::kMirror,
+                                        dimensions());
   }
 
   std::optional<Pose2d> MirrorPose(const Pose2d& pose) const noexcept {
@@ -131,8 +116,6 @@ class FieldMirror {
   }
 
  private:
-  static constexpr double kTwoPiRad = 2.0 * std::numbers::pi;
-
   talos::config::FieldConfig field_;
 };
 

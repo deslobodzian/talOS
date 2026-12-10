@@ -25,38 +25,6 @@ constexpr double kSpeedClampEps_mps = 1e-3;
 constexpr double kGripClampThreshold = 0.99;
 constexpr int kFeasibilityBisectIters = 12;
 
-// Exact minimum-norm wrench distribution f = A^+ w for evaluation.
-bool DistributeWrenchEval(
-    const SwerveDynamicModel& model, double fx, double fy, double tau_z,
-    std::array<double, SwerveDynamicModel::kMaxModules>& fx_i,
-    std::array<double, SwerveDynamicModel::kMaxModules>& fy_i) noexcept {
-  const std::size_t n = model.module_count;
-  if (n < 2 || n > SwerveDynamicModel::kMaxModules) return false;
-  double sx = 0.0;
-  double sy = 0.0;
-  double sr2 = 0.0;
-  for (std::size_t i = 0; i < n; ++i) {
-    const double x = model.modules[i].x_m;
-    const double y = model.modules[i].y_m;
-    sx += x;
-    sy += y;
-    sr2 += x * x + y * y;
-  }
-  const auto nd = static_cast<double>(n);
-  const double cx = sx / nd;
-  const double cy = sy / nd;
-  const double denom = sr2 - (sx * sx + sy * sy) / nd;
-  if (!(denom > 1e-9)) return false;
-  const double lt = (tau_z + cy * fx - cx * fy) / denom;
-  const double lx = fx / nd + cy * lt;
-  const double ly = fy / nd - cx * lt;
-  for (std::size_t i = 0; i < n; ++i) {
-    fx_i[i] = lx - model.modules[i].y_m * lt;
-    fy_i[i] = ly + model.modules[i].x_m * lt;
-  }
-  return true;
-}
-
 // Checks exact dynamic feasibility of field-frame state & acceleration under
 // `model` (including cg_height_m weight transfer with exact weight
 // conservation, traction_margin, motor voltage/stator/supply limits, and
@@ -392,8 +360,8 @@ SpatialPathEvaluation EvaluateSpatialPath(const SpatialPath& path,
     std::array<double, SwerveDynamicModel::kMaxModules> normals{};
     double sample_max_grip = 0.0;
     if (has_mu &&
-        DistributeWrenchEval(model, model.mass_kg * ax_b, model.mass_kg * ay_b,
-                             moi * alpha, fx_i, fy_i)) {
+        model.DistributeWrenchBody(model.mass_kg * ax_b, model.mass_kg * ay_b,
+                                   moi * alpha, fx_i, fy_i)) {
       // Exact physical tire grip utilization ||f_i|| / (mu * N_i) using
       // weight-conserving quasi-static normal loads (without dividing by
       // traction_margin, matching SpatialEvalSample::wheel_grip).

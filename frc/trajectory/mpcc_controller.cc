@@ -22,8 +22,6 @@ namespace {
 
 constexpr double kMaxHeadingSlopeRadpm = 10.0;
 constexpr double kEndSnapEps_m = 0.02;
-constexpr double kStopReleaseRadius_m = 0.06;
-constexpr double kStopReleaseSpeed_mps = 0.35;
 constexpr double kObstacleInfluencePad_m = 0.70;
 
 void RequirePositive(double value, const char* name) {

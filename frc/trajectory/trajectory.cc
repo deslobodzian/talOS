@@ -4,14 +4,15 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
-#include <numbers>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "frc/trajectory/alliance_flip.h"
 #include "talOS/geometry/se2.h"
+#include "talOS/geometry/so2.h"
 
 namespace frc::trajectory {
 namespace {
@@ -109,8 +110,7 @@ TrajectorySample Hermite(const TrajectorySample& a, const TrajectorySample& b,
 }  // namespace
 
 double WrapAngle(double angle_rad) {
-  const double wrapped = std::remainder(angle_rad, 2 * std::numbers::pi);
-  return wrapped <= -std::numbers::pi ? std::numbers::pi : wrapped;
+  return talos::geometry::WrapAngle(angle_rad);
 }
 
 talos::geometry::SE2<double> TrajectorySample::pose() const {
@@ -121,18 +121,16 @@ talos::geometry::SE2<double> TrajectorySample::pose() const {
 TrajectorySample Flip(const TrajectorySample& sample, AllianceFlip flip,
                       const FieldDimensions& field) {
   TrajectorySample out = sample;
-  out.x_m = field.length_m - sample.x_m;
+  FlipPointUnchecked(out.x_m, out.y_m, flip, field);
+  out.heading_rad = FlipHeadingUnwrapped(sample.heading_rad, flip);
   out.vx_mps = -sample.vx_mps;
   out.ax_mps2 = -sample.ax_mps2;
   switch (flip) {
     case AllianceFlip::kRotate:
-      out.y_m = field.width_m - sample.y_m;
       out.vy_mps = -sample.vy_mps;
       out.ay_mps2 = -sample.ay_mps2;
-      out.heading_rad = std::numbers::pi + sample.heading_rad;
       break;
     case AllianceFlip::kMirror:
-      out.heading_rad = std::numbers::pi - sample.heading_rad;
       out.omega_radps = -sample.omega_radps;
       out.alpha_radps2 = -sample.alpha_radps2;
       break;
@@ -143,11 +141,11 @@ TrajectorySample Flip(const TrajectorySample& sample, AllianceFlip flip,
 talos::geometry::SE2<double> Flip(const talos::geometry::SE2<double>& pose,
                                   AllianceFlip flip,
                                   const FieldDimensions& field) {
-  TrajectorySample sample;
-  sample.x_m = pose.translation().x();
-  sample.y_m = pose.translation().y();
-  sample.heading_rad = pose.angle();
-  return Flip(sample, flip, field).pose();
+  double x_m = pose.translation().x();
+  double y_m = pose.translation().y();
+  FlipPointUnchecked(x_m, y_m, flip, field);
+  return talos::geometry::SE2<double>(FlipHeadingUnwrapped(pose.angle(), flip),
+                                      Eigen::Vector2d(x_m, y_m));
 }
 
 namespace {
@@ -311,9 +309,11 @@ Trajectory Trajectory::split(std::size_t index) const {
 
 Trajectory Trajectory::flipped(AllianceFlip flip,
                                const FieldDimensions& field) const {
-  if (!(std::isfinite(field.length_m) && field.length_m > 0 &&
-        std::isfinite(field.width_m) && field.width_m > 0)) {
+  if (!IsValidFieldDimensions(field)) {
     throw std::invalid_argument("field dimensions must be finite and positive");
+  }
+  if (!IsValidAllianceFlip(flip)) {
+    throw std::invalid_argument("invalid AllianceFlip value");
   }
   if (samples_.empty()) return {};
   std::vector<TrajectorySample> samples;

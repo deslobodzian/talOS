@@ -10,7 +10,6 @@
 #include <utility>
 #include <vector>
 
-#include "frc/trajectory/choreo.h"
 #include "frc/trajectory/spatial_path.h"
 #include "frc/trajectory/spatial_path_internal.h"
 #include "frc/trajectory/trajectory.h"
@@ -18,12 +17,8 @@
 namespace frc::trajectory {
 namespace {
 
-constexpr std::size_t kDenseReserveFactor = 8U;
 constexpr double kDefaultSampleSpacing_m = 0.02;
 constexpr double kDenseSampleStep_m = 0.01;
-constexpr double kDenseTimeStep_s = 0.01;
-constexpr double kMaxSubStepsPerInterval = 200.0;
-constexpr double kMinDtEps_s = 1e-6;
 
 constexpr double kMinConvertedSpeed_mps = 0.25;
 constexpr double kMaxConvertedSpeed_mps = 15.0;
@@ -45,14 +40,7 @@ constexpr double kMinAdaptiveSpan_m = 0.20;
 constexpr double kMinAdaptiveSpacingFrac = 0.25;
 constexpr int kMaxSubdivisionDepth = 8;
 
-struct DensePoint {
-  double t_s = 0.0;
-  double s_m = 0.0;
-  double x_m = 0.0;
-  double y_m = 0.0;
-  double heading_rad = 0.0;
-  double speed_mps = 0.0;
-};
+using DensePoint = detail::TrajectoryArcPoint;
 
 struct SpanAnchor {
   std::size_t dense_idx = 0;
@@ -304,85 +292,14 @@ SpatialPathSpec SpatialPathSpecFromTrajectory(const Trajectory& trajectory,
   }
 
   const std::span<const TrajectorySample> raw = trajectory.samples();
-  std::vector<DensePoint> dense;
-  dense.reserve(raw.size() * kDenseReserveFactor);
-  std::vector<std::size_t> raw_to_dense(raw.size(), 0U);
-
-  double peak_speed_mps = 0.0;
-  double peak_accel_mps2 = 0.0;
-
-  TrajectorySample prev = trajectory.sample(raw.front().t_s);
-  if (!(std::isfinite(prev.x_m) && std::isfinite(prev.y_m) &&
-        std::isfinite(prev.heading_rad) &&
-        std::abs(prev.x_m) <= kMaxCoordinate_m &&
-        std::abs(prev.y_m) <= kMaxCoordinate_m)) {
-    throw std::invalid_argument(
-        "SpatialPathSpecFromTrajectory: trajectory sample out of bounds");
-  }
-  const double v0 = std::hypot(prev.vx_mps, prev.vy_mps);
-  peak_speed_mps = std::max(peak_speed_mps, v0);
-  peak_accel_mps2 =
-      std::max(peak_accel_mps2, std::hypot(prev.ax_mps2, prev.ay_mps2));
-  dense.push_back({prev.t_s, 0.0, prev.x_m, prev.y_m, prev.heading_rad, v0});
-  raw_to_dense[0] = 0U;
-
-  for (std::size_t i = 0; i + 1 < raw.size(); ++i) {
-    const double t0 = raw[i].t_s;
-    const double t1 = raw[i + 1].t_s;
-    const double dt_seg = t1 - t0;
-    const double chord =
-        std::hypot(raw[i + 1].x_m - raw[i].x_m, raw[i + 1].y_m - raw[i].y_m);
-    const double v_est =
-        std::max(std::hypot(raw[i].vx_mps, raw[i].vy_mps),
-                 std::hypot(raw[i + 1].vx_mps, raw[i + 1].vy_mps)) *
-        dt_seg;
-    const double dist_est = std::max(chord, v_est);
-    const double sub_by_dist = std::ceil(dist_est / kDenseSampleStep_m);
-    const double sub_by_time = std::ceil(dt_seg / kDenseTimeStep_s);
-    const auto sub = static_cast<std::size_t>(std::clamp(
-        std::max(sub_by_dist, sub_by_time), 1.0, kMaxSubStepsPerInterval));
-
-    for (std::size_t j = 1; j <= sub; ++j) {
-      const double t = (j == sub) ? t1
-                                  : t0 + dt_seg * (static_cast<double>(j) /
-                                                   static_cast<double>(sub));
-      const TrajectorySample cur = trajectory.sample(t);
-      if (!(std::isfinite(cur.x_m) && std::isfinite(cur.y_m) &&
-            std::isfinite(cur.heading_rad) &&
-            std::abs(cur.x_m) <= kMaxCoordinate_m &&
-            std::abs(cur.y_m) <= kMaxCoordinate_m)) {
-        throw std::invalid_argument(
-            "SpatialPathSpecFromTrajectory: trajectory sample out of bounds");
-      }
-      const double ds = std::hypot(cur.x_m - prev.x_m, cur.y_m - prev.y_m);
-      const double dt = t - prev.t_s;
-      const double v_cur = std::hypot(cur.vx_mps, cur.vy_mps);
-      peak_speed_mps = std::max(peak_speed_mps, v_cur);
-      peak_accel_mps2 =
-          std::max(peak_accel_mps2, std::hypot(cur.ax_mps2, cur.ay_mps2));
-      if (dt > kMinDtEps_s) {
-        if (v_cur <= detail::kMinPositiveSpecValue) {
-          peak_speed_mps = std::max(peak_speed_mps, ds / dt);
-        }
-        if (trajectory.interpolation() == Interpolation::kHermite) {
-          const double dv =
-              std::hypot(cur.vx_mps - prev.vx_mps, cur.vy_mps - prev.vy_mps);
-          peak_accel_mps2 = std::max(peak_accel_mps2, dv / dt);
-        }
-      }
-      dense.push_back(
-          {t, dense.back().s_m + ds, cur.x_m, cur.y_m, cur.heading_rad, v_cur});
-      prev = cur;
-    }
-    raw_to_dense[i + 1] = dense.size() - 1;
-  }
-
-  const double total_length_m = dense.back().s_m;
-  if (!(std::isfinite(total_length_m) &&
-        total_length_m >= detail::kMinChord_m)) {
-    throw std::invalid_argument(
-        "SpatialPathSpecFromTrajectory: trajectory has zero arc length");
-  }
+  const detail::TrajectoryArcLengthTable table =
+      detail::SampleTrajectoryArcLength(trajectory, kDenseSampleStep_m,
+                                        "SpatialPathSpecFromTrajectory");
+  const std::span<const DensePoint> dense = table.points;
+  const std::vector<std::size_t>& raw_to_dense = table.raw_to_dense;
+  const double total_length_m = table.total_length_m;
+  const double peak_speed_mps = table.peak_speed_mps;
+  const double peak_accel_mps2 = table.peak_accel_mps2;
 
   // Assemble mandatory anchors: start, interior Choreo splits (stop = true),
   // and end, collapsing any split coincident with an existing anchor.
@@ -505,22 +422,7 @@ SpatialPathSpec SpatialPathSpecFromTrajectory(const Trajectory& trajectory,
   spec.events.reserve(trajectory.events().size());
   for (const EventMarker& ev : trajectory.events()) {
     if (ev.name.empty() || !std::isfinite(ev.t_s)) continue;
-    double s_traj = 0.0;
-    if (ev.t_s <= dense.front().t_s) {
-      s_traj = 0.0;
-    } else if (ev.t_s >= dense.back().t_s) {
-      s_traj = total_length_m;
-    } else {
-      const auto it = std::upper_bound(
-          dense.begin(), dense.end(), ev.t_s,
-          [](double t, const DensePoint& pt) { return t < pt.t_s; });
-      const auto hi = static_cast<std::size_t>(it - dense.begin());
-      const std::size_t lo = hi - 1;
-      const double dt = dense[hi].t_s - dense[lo].t_s;
-      const double alpha =
-          dt > 0.0 ? std::clamp((ev.t_s - dense[lo].t_s) / dt, 0.0, 1.0) : 0.0;
-      s_traj = dense[lo].s_m + alpha * (dense[hi].s_m - dense[lo].s_m);
-    }
+    const double s_traj = detail::LookupArcLengthAtTime(dense, ev.t_s);
 
     // Map `s_traj` piecewise-linearly onto the corresponding fitted spline
     // segment so start, splits, and end markers land at exact spline lengths.

@@ -11,6 +11,7 @@ cc_library(
         "//talOS/configuration",
         "//talOS/devices",
         "//talOS/driver_station",
+        "//talOS/geometry",
         "//talOS/node",
         "//talOS/teleop:deadband",
     ],

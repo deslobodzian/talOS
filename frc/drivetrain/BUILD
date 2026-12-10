@@ -26,6 +26,7 @@ cc_library(
         "//frc/kinematics:swerve",
         "//talOS/bridge:messages",
         "//talOS/devices",
+        "//talOS/geometry",
         "//talOS/node",
     ],
 )

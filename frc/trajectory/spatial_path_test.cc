@@ -167,6 +167,15 @@ TEST(SpatialPathTest, ConvertsChoreoTrajectoryAndMarkersToArcLength) {
       EXPECT_NEAR(ss.y_m, ts.y_m, 0.02);
     }
   }
+  // Consistent kMaxCoordinate_m guard shared with
+  // SpatialPathSpecFromTrajectory.
+  {
+    const Trajectory oob(
+        {{.t_s = 0.0, .x_m = 0.0, .y_m = 0.0},
+         {.t_s = 1.0, .x_m = kMaxCoordinate_m + 1.0, .y_m = 0.0}});
+    EXPECT_THROW((void)SpatialPath::FromTrajectory(oob, 0.25),
+                 std::invalid_argument);
+  }
 }
 
 // Guards: version-1 .path.json parses waypoints, zones (both m and frac),

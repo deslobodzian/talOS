@@ -258,6 +258,16 @@ struct SwerveDynamicModel {
       const std::array<double, kMaxModules>& v_long_mps,
       double measured_supply_v = 0.0) const noexcept;
 
+  // Exact minimum-norm body-frame wrench distribution f = A^+ w onto the active
+  // modules (using the precomputed `(A * A^T)^-1` when `Validate()` has run,
+  // else the equivalent analytical Schur complement). Returns false when the
+  // module layout is invalid/singular or any input wrench component is
+  // non-finite. 0 heap allocations, noexcept.
+  bool DistributeWrenchBody(
+      double fx_n, double fy_n, double tau_z_nm,
+      std::array<double, kMaxModules>& fx_i_n,
+      std::array<double, kMaxModules>& fy_i_n) const noexcept;
+
   // Returns true iff body-frame acceleration `(ax_b, ay_b, alpha)` at body
   // velocity `(vx_b, vy_b, omega)` satisfies per-module tire friction circles
   // (including `cg_height_m` quasi-static load transfer), motor

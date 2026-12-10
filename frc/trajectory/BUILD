@@ -3,6 +3,15 @@ load("@rules_cc//cc:cc_test.bzl", "cc_test")
 
 package(default_visibility = ["//visibility:public"])
 
+# Header-only planar FRC alliance-flip symmetries (FieldDimensions,
+# AllianceFlip, TryFlipPoint, TryFlipPose) shared by trajectories, spatial
+# paths, and frc/autonomous/field_mirror without pulling in JSON or dynamics.
+cc_library(
+    name = "alliance_flip",
+    hdrs = ["alliance_flip.h"],
+    deps = ["//talOS/geometry"],
+)
+
 # Time-indexed and spatial (arc-length) holonomic trajectories, the Choreo
 # .traj and spatial .path.json loaders, straight lines, alliance flips,
 # SwerveDynamicModel, HolonomicFollower, and MpccController (README.md).
@@ -12,6 +21,8 @@ cc_library(
     srcs = [
         "choreo.cc",
         "holonomic_follower.cc",
+        "json_parse_internal.cc",
+        "json_parse_internal.h",
         "mpcc_controller.cc",
         "mpcc_controller_internal.h",
         "mpcc_controller_solver.cc",
@@ -19,6 +30,7 @@ cc_library(
         "spatial_path.cc",
         "spatial_path_convert.cc",
         "spatial_path_eval.cc",
+        "spatial_path_internal.cc",
         "spatial_path_internal.h",
         "spatial_path_json.cc",
         "spatial_path_spline.cc",
@@ -39,6 +51,7 @@ cc_library(
         "trajectory.h",
     ],
     deps = [
+        ":alliance_flip",
         "//talOS/dynamics:dc_motor_model",
         "//talOS/geometry",
         "@eigen3//:eigen",

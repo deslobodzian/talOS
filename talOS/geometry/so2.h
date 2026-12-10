@@ -5,8 +5,44 @@
 
 #include <Eigen/Dense>
 #include <cmath>
+#include <limits>
+#include <numbers>
+#include <optional>
+#include <type_traits>
 
 namespace talos::geometry {
+
+// Wraps an angle in radians to the half-open principal interval (-pi, pi],
+// canonicalizing -0.0 to +0.0. Non-finite inputs return quiet_NaN.
+template <typename Scalar = double>
+inline Scalar WrapAngle(Scalar angle_rad) noexcept {
+  static_assert(std::is_floating_point_v<Scalar>,
+                "WrapAngle requires a floating-point Scalar");
+  constexpr Scalar kPi = std::numbers::pi_v<Scalar>;
+  constexpr Scalar kTwoPi = Scalar(2) * kPi;
+  if (angle_rad > -kPi && angle_rad <= kPi) {
+    return angle_rad == Scalar(0) ? Scalar(0) : angle_rad;
+  }
+  if (angle_rad == -kPi) return kPi;
+  if (!std::isfinite(angle_rad)) {
+    return std::numeric_limits<Scalar>::quiet_NaN();
+  }
+  const Scalar wrapped = std::remainder(angle_rad, kTwoPi);
+  if (wrapped <= -kPi) return kPi;
+  return wrapped == Scalar(0) ? Scalar(0) : wrapped;
+}
+
+// Fail-closed angle wrapping: wraps a finite angle in radians to (-pi, pi]
+// (canonicalizing -0.0 to +0.0), or returns std::nullopt on non-finite input.
+template <typename Scalar = double>
+inline std::optional<Scalar> TryWrapAngle(Scalar angle_rad) noexcept {
+  static_assert(std::is_floating_point_v<Scalar>,
+                "TryWrapAngle requires a floating-point Scalar");
+  if (!std::isfinite(angle_rad)) return std::nullopt;
+  const Scalar wrapped = WrapAngle(angle_rad);
+  if (!std::isfinite(wrapped)) return std::nullopt;
+  return wrapped;
+}
 
 template <typename Scalar = double>
 class SO2 {
@@ -62,22 +98,15 @@ class SO2 {
   SO2 wrapped() const { return *this; }
 
  private:
-  static constexpr double kPi = 3.14159265358979323846;
-  static Scalar CanonicalizePrincipal(Scalar wrapped) {
-    return wrapped <= -Scalar(kPi) ? Scalar(kPi) : wrapped;
-  }
   static Scalar FromCosSinAngle(Scalar cos_theta, Scalar sin_theta) {
+    constexpr Scalar kPi = std::numbers::pi_v<Scalar>;
     // IEEE 754 atan2(-0.0, -x) returns -pi (which on some libm float
     // implementations rounds toward zero to nextafter(-kPi, 0)), so map the
     // negative real axis explicitly to +kPi to keep (-pi, pi] canonical.
-    if (sin_theta == Scalar(0) && cos_theta < Scalar(0)) return Scalar(kPi);
-    return CanonicalizePrincipal(std::atan2(sin_theta, cos_theta));
+    if (sin_theta == Scalar(0) && cos_theta < Scalar(0)) return kPi;
+    return WrapAngle(std::atan2(sin_theta, cos_theta));
   }
-  static Scalar Wrap(Scalar theta) {
-    if (theta > -Scalar(kPi) && theta <= Scalar(kPi)) return theta;
-    if (theta == -Scalar(kPi)) return Scalar(kPi);
-    return CanonicalizePrincipal(std::atan2(std::sin(theta), std::cos(theta)));
-  }
+  static Scalar Wrap(Scalar theta) { return WrapAngle(theta); }
   Scalar theta_;
 };
 

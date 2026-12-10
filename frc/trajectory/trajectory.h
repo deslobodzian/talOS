@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "frc/trajectory/alliance_flip.h"
 #include "talOS/geometry/se2.h"
 
 namespace frc::trajectory {
@@ -46,22 +47,6 @@ enum class Interpolation {
   kConstantAcceleration,
   // Cubic Hermite on positions and velocities (no accelerations stored).
   kHermite,
-};
-
-// Field size for alliance flips. Choreo paths are drawn for the blue
-// alliance; the origin is the blue-alliance corner.
-struct FieldDimensions {
-  double length_m = 0;  // along x
-  double width_m = 0;   // along y
-};
-
-enum class AllianceFlip {
-  // 180-degree rotation about the field centre (a rotationally symmetric
-  // field): (x, y, heading) -> (L - x, W - y, heading + pi).
-  kRotate,
-  // Mirror across the centre line x = L / 2 (a mirror-symmetric field):
-  // (x, y, heading) -> (L - x, y, pi - heading).
-  kMirror,
 };
 
 // The flipped state, accelerations and velocities included. Heading is not

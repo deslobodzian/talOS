@@ -18,6 +18,7 @@
 #include "frc/kinematics/swerve.h"
 #include "geometry/geometry_generated.h"
 #include "talOS/devices/devices.h"
+#include "talOS/geometry/so2.h"
 #include "talOS/node/node.h"
 
 namespace drivetrain {
@@ -313,7 +314,7 @@ class Drivetrain {
     double Publish(double raw, double last, std::int64_t sample_ns,
                    std::uint32_t reset_count, double margin_s) {
       double step = raw + offset - last;
-      if (wrapped) step = std::remainder(step, kTwoPi);
+      if (wrapped) step = talos::geometry::WrapAngle(step);
       const std::int64_t gap_ns = sample_ns - previous_ns;
       const double gap_s =
           static_cast<double>(std::max<std::int64_t>(gap_ns, 0)) * 1e-9;

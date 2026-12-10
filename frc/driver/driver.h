@@ -4,7 +4,6 @@
 #include <chrono>
 #include <cmath>
 #include <format>
-#include <numbers>
 #include <stdexcept>
 #include <string>
 
@@ -13,6 +12,7 @@
 #include "talOS/configuration/config_parser.h"
 #include "talOS/devices/devices.h"
 #include "talOS/driver_station/driver_station.h"
+#include "talOS/geometry/so2.h"
 #include "talOS/node/node.h"
 #include "talOS/teleop/deadband.h"
 
@@ -250,7 +250,7 @@ class Driver {
             omega != 0 || std::abs(measured_omega_radps_) >= kTurnStoppedRadps;
       } else {
         const double error =
-            std::remainder(hold_yaw_rad_ - yaw_rad_, 2 * std::numbers::pi);
+            talos::geometry::WrapAngle(hold_yaw_rad_ - yaw_rad_);
         omega = std::clamp(heading_hold_radps_ * error, -max_angular_radps_,
                            max_angular_radps_);
       }

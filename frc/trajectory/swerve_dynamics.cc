@@ -19,15 +19,105 @@ constexpr double kTau = 2.0 * std::numbers::pi;
 constexpr double kNominalMotorVoltageV = 12.0;
 constexpr double kPatchSpeedThresholdMps = 0.05;
 constexpr double kMinGramDeterminant = 1e-9;
+constexpr double kMinForceDirN = 1e-9;
 constexpr double kMinModuleRadiusM = 1e-6;
 constexpr double kFeasibilityEps = 1e-6;
 
-double LimitDriveVoltage(const DriveMotorSpec& m, double volts, double supply_v,
-                         double rotor_velocity_rps) noexcept {
-  return talos::dynamics::LimitWindingVoltage(
-      m.dc_spec(), volts, supply_v, rotor_velocity_rps, m.max_voltage_v,
-      m.stator_limit_a, m.supply_limit_a);
-}
+// Precomputed electrical/mechanical drive-motor parameters and hoisted
+// reciprocals so `ClampModulesAtSupply`, `WheelLongitudinalForceBounds`, and
+// `ModuleSupplyCurrentImpl` execute one authoritative physics implementation
+// with zero heap allocations.
+struct PrecomputedDriveMotor {
+  talos::dynamics::DcMotorSpec dc{};
+  double max_voltage_v = kNominalMotorVoltageV;
+  double stator_limit_a = 0.0;
+  double supply_limit_a = 0.0;
+  double max_wheel_rps = 0.0;
+  double r_ohm = 0.0;
+  double inv_r_ohm = 0.0;
+  double ke_rps = 0.0;
+  double kt = 0.0;
+  double inv_kt = 0.0;
+  double bm = 0.0;
+  double gear = 1.0;
+  double inv_gear = 1.0;
+  bool has_wheel_cap = false;
+  bool has_supply_lim = false;
+
+  struct RotorState {
+    double omega_r = 0.0;
+    double rps = 0.0;
+    double v_bemf = 0.0;
+  };
+
+  static inline PrecomputedDriveMotor From(const DriveMotorSpec& dm) noexcept {
+    PrecomputedDriveMotor p;
+    p.dc = dm.dc_spec();
+    p.max_voltage_v = dm.max_voltage_v;
+    p.stator_limit_a = dm.stator_limit_a;
+    p.supply_limit_a = dm.supply_limit_a;
+    p.max_wheel_rps = dm.max_wheel_rps;
+    p.r_ohm = p.dc.resistance_ohm();
+    p.inv_r_ohm = (p.r_ohm > 0.0) ? (1.0 / p.r_ohm) : 0.0;
+    p.ke_rps = p.dc.back_emf_v_per_rps();
+    p.kt = p.dc.torque_constant_nm_per_a();
+    p.inv_kt = (p.kt > 0.0) ? (1.0 / p.kt) : 0.0;
+    p.bm = p.dc.no_load_damping_nm_per_radps();
+    p.gear = dm.gear_ratio;
+    p.inv_gear = (p.gear > 0.0) ? (1.0 / p.gear) : 0.0;
+    p.has_wheel_cap = std::isfinite(dm.max_wheel_rps) && dm.max_wheel_rps > 0.0;
+    p.has_supply_lim =
+        std::isfinite(dm.supply_limit_a) && dm.supply_limit_a > 0.0;
+    return p;
+  }
+
+  inline double LimitVoltage(double volts, double bus_v,
+                             double rps) const noexcept {
+    return talos::dynamics::LimitWindingVoltage(
+        dc, volts, bus_v, rps, max_voltage_v, stator_limit_a, supply_limit_a);
+  }
+
+  inline RotorState EvalRotor(double wheel_radius_m,
+                              double v_long_mps) const noexcept {
+    if (!(wheel_radius_m > 0.0)) return {};
+    const double omega_r = (v_long_mps / wheel_radius_m) * gear;
+    const double rps = omega_r / kTau;
+    return {omega_r, rps, ke_rps * rps};
+  }
+
+  inline WheelForceBounds ForceBounds(double wheel_radius_m, double v_long_mps,
+                                      double bus_v, double v_ceil,
+                                      const RotorState& rotor) const noexcept {
+    if (!(wheel_radius_m > 0.0)) return {};
+    const double v_hi = LimitVoltage(v_ceil, bus_v, rotor.rps);
+    const double v_lo = LimitVoltage(-v_ceil, bus_v, rotor.rps);
+    const double gear_over_r = gear / wheel_radius_m;
+    double f_min = gear_over_r * (kt * (v_lo - rotor.v_bemf) * inv_r_ohm -
+                                  bm * rotor.omega_r);
+    double f_max = gear_over_r * (kt * (v_hi - rotor.v_bemf) * inv_r_ohm -
+                                  bm * rotor.omega_r);
+    if (f_min > f_max) std::swap(f_min, f_max);
+    if (has_wheel_cap) {
+      const double v_cap = kTau * wheel_radius_m * max_wheel_rps;
+      if (v_long_mps >= v_cap) f_max = std::min(f_max, 0.0);
+      if (v_long_mps <= -v_cap) f_min = std::max(f_min, 0.0);
+    }
+    return {f_min, f_max};
+  }
+
+  inline double SupplyCurrent(double wheel_radius_m, double f_long_n,
+                              double bus_v,
+                              const RotorState& rotor) const noexcept {
+    if (!(bus_v > 0.0) || !(wheel_radius_m > 0.0)) return 0.0;
+    const double tau_rotor = f_long_n * wheel_radius_m * inv_gear;
+    const double i_stator_req = (tau_rotor + bm * rotor.omega_r) * inv_kt;
+    const double v_raw = rotor.v_bemf + i_stator_req * r_ohm;
+    const double v_lim = LimitVoltage(v_raw, bus_v, rotor.rps);
+    const double i_stator = (v_lim - rotor.v_bemf) * inv_r_ohm;
+    const double current_a = (v_lim * i_stator) / bus_v;
+    return has_supply_lim ? std::min(supply_limit_a, current_a) : current_a;
+  }
+};
 
 // Resting open-circuit minus non-drive battery voltage.
 double RestingSupplyVoltage(const BatterySpec& b) noexcept {
@@ -43,73 +133,13 @@ double RestingSupplyVoltage(const BatterySpec& b) noexcept {
   return std::clamp(v_oc - r_int * non_drive_a, 0.0, 16.0);
 }
 
-// Exact minimum-norm wrench distribution f = A^+ w using analytical block
-// Schur complement (identical to A^T (A A^T)^-1 w for any layout with >= 2
-// distinct modules).
-bool DistributeWrench(const SwerveDynamicModel& model, double fx, double fy,
-                      double tau_z,
-                      std::array<double, SwerveDynamicModel::kMaxModules>& fx_i,
-                      std::array<double, SwerveDynamicModel::kMaxModules>& fy_i,
-                      const Eigen::Matrix3d* precomputed_gram_inv) noexcept {
-  const std::size_t n = model.module_count;
-  if (n < 2 || n > SwerveDynamicModel::kMaxModules) return false;
-  double lx = 0.0;
-  double ly = 0.0;
-  double lt = 0.0;
-  if (precomputed_gram_inv != nullptr) {
-    const Eigen::Vector3d lam =
-        (*precomputed_gram_inv) * Eigen::Vector3d(fx, fy, tau_z);
-    lx = lam(0);
-    ly = lam(1);
-    lt = lam(2);
-  } else {
-    double sx = 0.0;
-    double sy = 0.0;
-    double sr2 = 0.0;
-    for (std::size_t i = 0; i < n; ++i) {
-      const double x = model.modules[i].x_m;
-      const double y = model.modules[i].y_m;
-      sx += x;
-      sy += y;
-      sr2 += x * x + y * y;
-    }
-    const auto nd = static_cast<double>(n);
-    const double cx = sx / nd;
-    const double cy = sy / nd;
-    const double denom = sr2 - (sx * sx + sy * sy) / nd;
-    if (!(denom > kMinGramDeterminant)) return false;
-    lt = (tau_z + cy * fx - cx * fy) / denom;
-    lx = fx / nd + cy * lt;
-    ly = fy / nd - cx * lt;
-  }
-  for (std::size_t i = 0; i < n; ++i) {
-    fx_i[i] = lx - model.modules[i].y_m * lt;
-    fy_i[i] = ly + model.modules[i].x_m * lt;
-  }
-  return true;
-}
-
-double ModuleSupplyCurrentImpl(const DriveMotorSpec& m, double wheel_radius_m,
-                               double f_long_n, double v_long_mps,
-                               double supply_v) noexcept {
+double ModuleSupplyCurrentImpl(const PrecomputedDriveMotor& motor,
+                               double wheel_radius_m, double f_long_n,
+                               double v_long_mps, double supply_v) noexcept {
   if (!(supply_v > 0.0) || !(wheel_radius_m > 0.0)) return 0.0;
-  const double omega_wheel = v_long_mps / wheel_radius_m;
-  const double omega_r = omega_wheel * m.gear_ratio;
-  const double rps = omega_r / kTau;
-  const double tau_rotor = (f_long_n * wheel_radius_m) / m.gear_ratio;
-  const talos::dynamics::DcMotorSpec dc = m.dc_spec();
-  const double kt = dc.torque_constant_nm_per_a();
-  const double bm = dc.no_load_damping_nm_per_radps();
-  const double i_stator_req = (tau_rotor + bm * omega_r) / kt;
-  const double r_ohm = dc.resistance_ohm();
-  const double v_bemf = dc.back_emf_v_per_rps() * rps;
-  const double v_raw = v_bemf + i_stator_req * r_ohm;
-  const double v_lim = LimitDriveVoltage(m, v_raw, supply_v, rps);
-  const double i_stator = (v_lim - v_bemf) / r_ohm;
-  const double current_a = (v_lim * i_stator) / supply_v;
-  return (std::isfinite(m.supply_limit_a) && m.supply_limit_a > 0.0)
-             ? std::min(m.supply_limit_a, current_a)
-             : current_a;
+  const PrecomputedDriveMotor::RotorState rotor =
+      motor.EvalRotor(wheel_radius_m, v_long_mps);
+  return motor.SupplyCurrent(wheel_radius_m, f_long_n, supply_v, rotor);
 }
 
 struct ModuleKinematics {
@@ -125,14 +155,13 @@ bool ComputeModuleKinematics(
     const SwerveDynamicModel& model, double vx_b, double vy_b, double omega,
     double ax_b, double ay_b, double alpha,
     const std::array<double, SwerveDynamicModel::kMaxModules>* wheel_angles_rad,
-    const Eigen::Matrix3d* gram_inv,
     std::array<ModuleKinematics, SwerveDynamicModel::kMaxModules>&
         out) noexcept {
   const double moi = model.effective_moi_kg_m2();
   std::array<double, SwerveDynamicModel::kMaxModules> fx_i{};
   std::array<double, SwerveDynamicModel::kMaxModules> fy_i{};
-  if (!DistributeWrench(model, model.mass_kg * ax_b, model.mass_kg * ay_b,
-                        moi * alpha, fx_i, fy_i, gram_inv)) {
+  if (!model.DistributeWrenchBody(model.mass_kg * ax_b, model.mass_kg * ay_b,
+                                  moi * alpha, fx_i, fy_i)) {
     return false;
   }
   for (std::size_t i = 0; i < model.module_count; ++i) {
@@ -152,7 +181,7 @@ bool ComputeModuleKinematics(
       uy = v_py / v_p;
     } else {
       const double f_mag = std::hypot(fx_i[i], fy_i[i]);
-      if (f_mag > 1e-9) {
+      if (f_mag > kMinForceDirN) {
         ux = fx_i[i] / f_mag;
         uy = fy_i[i] / f_mag;
       }
@@ -173,55 +202,28 @@ bool ComputeModuleKinematics(
 // (f_long, f_lat) to its per-module tire friction circle `f_trac[i]`, and
 // returns total motor supply current at `supply_v`.
 double ClampModulesAtSupply(
-    const SwerveDynamicModel& model,
+    const SwerveDynamicModel& model, const PrecomputedDriveMotor& motor,
     const std::array<ModuleKinematics, SwerveDynamicModel::kMaxModules>& kin,
     double supply_v,
     const std::array<double, SwerveDynamicModel::kMaxModules>& f_trac,
     std::array<double, SwerveDynamicModel::kMaxModules>& out_f_long,
     std::array<double, SwerveDynamicModel::kMaxModules>& out_f_lat) noexcept {
-  const DriveMotorSpec& dm = model.drive_motor;
-  const talos::dynamics::DcMotorSpec dc = dm.dc_spec();
   const double bus_v = (std::isfinite(supply_v) && supply_v > 0.0)
                            ? supply_v
                            : RestingSupplyVoltage(model.battery);
   const double v_ceil =
-      talos::dynamics::VoltageCeiling(dm.max_voltage_v, bus_v);
-  const double r_ohm = dc.resistance_ohm();
-  const double inv_r_ohm = 1.0 / r_ohm;
-  const double ke_rps = dc.back_emf_v_per_rps();
-  const double kt = dc.torque_constant_nm_per_a();
-  const double inv_kt = 1.0 / kt;
-  const double bm = dc.no_load_damping_nm_per_radps();
-  const double gear = dm.gear_ratio;
-  const double inv_gear = 1.0 / gear;
-  const bool has_wheel_cap =
-      std::isfinite(dm.max_wheel_rps) && dm.max_wheel_rps > 0.0;
-  const bool has_supply_lim =
-      std::isfinite(dm.supply_limit_a) && dm.supply_limit_a > 0.0;
+      talos::dynamics::VoltageCeiling(motor.max_voltage_v, bus_v);
 
   double total_motor_a = 0.0;
   for (std::size_t i = 0; i < model.module_count; ++i) {
     const double r_wheel = model.modules[i].wheel_radius_m;
     const double v_long = kin[i].v_long;
-    const double omega_r = (v_long / r_wheel) * gear;
-    const double rps = omega_r / kTau;
-    const double v_bemf = ke_rps * rps;
-    const double gear_over_r = gear / r_wheel;
+    const PrecomputedDriveMotor::RotorState rotor =
+        motor.EvalRotor(r_wheel, v_long);
+    const WheelForceBounds bounds =
+        motor.ForceBounds(r_wheel, v_long, bus_v, v_ceil, rotor);
 
-    const double v_hi = LimitDriveVoltage(dm, v_ceil, bus_v, rps);
-    const double v_lo = LimitDriveVoltage(dm, -v_ceil, bus_v, rps);
-    double f_min =
-        gear_over_r * (kt * (v_lo - v_bemf) * inv_r_ohm - bm * omega_r);
-    double f_max =
-        gear_over_r * (kt * (v_hi - v_bemf) * inv_r_ohm - bm * omega_r);
-    if (f_min > f_max) std::swap(f_min, f_max);
-    if (has_wheel_cap) {
-      const double v_cap = kTau * r_wheel * dm.max_wheel_rps;
-      if (v_long >= v_cap) f_max = std::min(f_max, 0.0);
-      if (v_long <= -v_cap) f_min = std::max(f_min, 0.0);
-    }
-
-    double f_long = std::clamp(kin[i].f_long_req, f_min, f_max);
+    double f_long = std::clamp(kin[i].f_long_req, bounds.min_n, bounds.max_n);
     double f_lat = kin[i].f_lat_req;
     if (std::isfinite(f_trac[i])) {
       const double f_mag = std::hypot(f_long, f_lat);
@@ -234,16 +236,7 @@ double ClampModulesAtSupply(
     out_f_long[i] = f_long;
     out_f_lat[i] = f_lat;
 
-    if (bus_v > 0.0) {
-      const double tau_rotor = f_long * r_wheel * inv_gear;
-      const double i_stator_req = (tau_rotor + bm * omega_r) * inv_kt;
-      const double v_raw = v_bemf + i_stator_req * r_ohm;
-      const double v_lim = LimitDriveVoltage(dm, v_raw, bus_v, rps);
-      const double i_stator = (v_lim - v_bemf) * inv_r_ohm;
-      double current_a = (v_lim * i_stator) / bus_v;
-      if (has_supply_lim) current_a = std::min(dm.supply_limit_a, current_a);
-      total_motor_a += current_a;
-    }
+    total_motor_a += motor.SupplyCurrent(r_wheel, f_long, bus_v, rotor);
   }
   return total_motor_a;
 }
@@ -252,7 +245,7 @@ double ClampModulesAtSupply(
 // sum I_supply(V_bus)) deterministically, capped by `measured_supply_v` when
 // > 0. Safeguarded secant-bisection converges in 2-5 passes to < 5 mV.
 double SolveBusVoltageForClamped(
-    const SwerveDynamicModel& model,
+    const SwerveDynamicModel& model, const PrecomputedDriveMotor& motor,
     const std::array<ModuleKinematics, SwerveDynamicModel::kMaxModules>& kin,
     const std::array<double, SwerveDynamicModel::kMaxModules>& f_trac,
     double measured_supply_v,
@@ -272,14 +265,14 @@ double SolveBusVoltageForClamped(
     } else {
       const double v_rest = v_oc - r_int * base_a;
       const double motor_a_rest = ClampModulesAtSupply(
-          model, kin, v_rest, f_trac, out_f_long, out_f_lat);
+          model, motor, kin, v_rest, f_trac, out_f_long, out_f_lat);
       const double res_rest = r_int * motor_a_rest;
       if (std::abs(res_rest) <= 5e-3) {
         v_bus = v_rest;
         already_clamped_at_v_bus = true;
       } else if (motor_a_rest < 0.0) {
         const double motor_a_voc = ClampModulesAtSupply(
-            model, kin, v_oc, f_trac, out_f_long, out_f_lat);
+            model, motor, kin, v_oc, f_trac, out_f_long, out_f_lat);
         if (base_a + motor_a_voc <= 0.0) {
           v_bus = v_oc;
           already_clamped_at_v_bus = true;
@@ -288,8 +281,8 @@ double SolveBusVoltageForClamped(
           double hi = v_oc;
           for (int iter = 0; iter < 5; ++iter) {
             const double mid = 0.5 * (lo + hi);
-            const double motor_a = ClampModulesAtSupply(model, kin, mid, f_trac,
-                                                        out_f_long, out_f_lat);
+            const double motor_a = ClampModulesAtSupply(
+                model, motor, kin, mid, f_trac, out_f_long, out_f_lat);
             const double i_total = std::max(0.0, base_a + motor_a);
             if (mid + r_int * i_total - v_oc < 0.0) {
               lo = mid;
@@ -303,7 +296,7 @@ double SolveBusVoltageForClamped(
         const double v_guess =
             std::max(0.0, v_oc - r_int * (base_a + motor_a_rest));
         const double motor_a_guess = ClampModulesAtSupply(
-            model, kin, v_guess, f_trac, out_f_long, out_f_lat);
+            model, motor, kin, v_guess, f_trac, out_f_long, out_f_lat);
         const double i_guess = std::max(0.0, base_a + motor_a_guess);
         const double res_guess = v_guess + r_int * i_guess - v_oc;
         if (std::abs(res_guess) <= 5e-3) {
@@ -325,7 +318,7 @@ double SolveBusVoltageForClamped(
               }
             }
             const double motor_a = ClampModulesAtSupply(
-                model, kin, cand, f_trac, out_f_long, out_f_lat);
+                model, motor, kin, cand, f_trac, out_f_long, out_f_lat);
             const double i_total = std::max(0.0, base_a + motor_a);
             const double f_cand = cand + r_int * i_total - v_oc;
             v_bus = cand;
@@ -349,7 +342,8 @@ double SolveBusVoltageForClamped(
   const double v_final =
       has_measured ? std::min(v_clamped, measured_supply_v) : v_clamped;
   if (!already_clamped_at_v_bus || v_final != v_bus) {
-    ClampModulesAtSupply(model, kin, v_final, f_trac, out_f_long, out_f_lat);
+    ClampModulesAtSupply(model, motor, kin, v_final, f_trac, out_f_long,
+                         out_f_lat);
   }
   return v_final;
 }
@@ -658,38 +652,12 @@ WheelForceBounds SwerveDynamicModel::WheelLongitudinalForceBounds(
   const double bus_v = (std::isfinite(supply_v) && supply_v > 0.0)
                            ? supply_v
                            : RestingSupplyVoltage(battery);
+  const PrecomputedDriveMotor motor = PrecomputedDriveMotor::From(drive_motor);
   const double v_ceil =
-      talos::dynamics::VoltageCeiling(drive_motor.max_voltage_v, bus_v);
-  const double omega_wheel = wheel_speed_mps / r_wheel;
-  const double omega_r = omega_wheel * drive_motor.gear_ratio;
-  const double rps = omega_r / kTau;
-
-  const talos::dynamics::DcMotorSpec dc = drive_motor.dc_spec();
-  const double r_ohm = dc.resistance_ohm();
-  const double v_bemf = dc.back_emf_v_per_rps() * rps;
-  const double kt = dc.torque_constant_nm_per_a();
-  const double bm = dc.no_load_damping_nm_per_radps();
-
-  const double v_hi = LimitDriveVoltage(drive_motor, v_ceil, bus_v, rps);
-  const double v_lo = LimitDriveVoltage(drive_motor, -v_ceil, bus_v, rps);
-
-  const auto force_at_v = [&](double v) {
-    const double i_stator = (v - v_bemf) / r_ohm;
-    const double tau_rotor = kt * i_stator - bm * omega_r;
-    return (drive_motor.gear_ratio * tau_rotor) / r_wheel;
-  };
-
-  double f_min = force_at_v(v_lo);
-  double f_max = force_at_v(v_hi);
-  if (f_min > f_max) std::swap(f_min, f_max);
-
-  if (std::isfinite(drive_motor.max_wheel_rps) &&
-      drive_motor.max_wheel_rps > 0.0) {
-    const double v_cap = kTau * r_wheel * drive_motor.max_wheel_rps;
-    if (wheel_speed_mps >= v_cap) f_max = std::min(f_max, 0.0);
-    if (wheel_speed_mps <= -v_cap) f_min = std::max(f_min, 0.0);
-  }
-  return {f_min, f_max};
+      talos::dynamics::VoltageCeiling(motor.max_voltage_v, bus_v);
+  const PrecomputedDriveMotor::RotorState rotor =
+      motor.EvalRotor(r_wheel, wheel_speed_mps);
+  return motor.ForceBounds(r_wheel, wheel_speed_mps, bus_v, v_ceil, rotor);
 }
 
 double SwerveDynamicModel::ModuleSupplyCurrent(std::size_t module_idx,
@@ -700,9 +668,9 @@ double SwerveDynamicModel::ModuleSupplyCurrent(std::size_t module_idx,
       !std::isfinite(f_long_n) || !std::isfinite(wheel_speed_mps)) {
     return 0.0;
   }
-  return ModuleSupplyCurrentImpl(drive_motor,
-                                 modules[module_idx].wheel_radius_m, f_long_n,
-                                 wheel_speed_mps, supply_v);
+  const PrecomputedDriveMotor motor = PrecomputedDriveMotor::From(drive_motor);
+  return ModuleSupplyCurrentImpl(motor, modules[module_idx].wheel_radius_m,
+                                 f_long_n, wheel_speed_mps, supply_v);
 }
 
 double SwerveDynamicModel::PredictSupplyVoltageFromWheelForces(
@@ -717,10 +685,12 @@ double SwerveDynamicModel::PredictSupplyVoltageFromWheelForces(
 
   double v_bus = v_oc;
   if (r_int > 0.0) {
+    const PrecomputedDriveMotor motor =
+        PrecomputedDriveMotor::From(drive_motor);
     const auto motor_supply_at = [&](double v) {
       double sum = 0.0;
       for (std::size_t i = 0; i < module_count && i < kMaxModules; ++i) {
-        sum += ModuleSupplyCurrentImpl(drive_motor, modules[i].wheel_radius_m,
+        sum += ModuleSupplyCurrentImpl(motor, modules[i].wheel_radius_m,
                                        f_long_n[i], v_long_mps[i], v);
       }
       return sum;
@@ -749,6 +719,56 @@ double SwerveDynamicModel::PredictSupplyVoltageFromWheelForces(
   return v_bus;
 }
 
+bool SwerveDynamicModel::DistributeWrenchBody(
+    double fx_n, double fy_n, double tau_z_nm,
+    std::array<double, kMaxModules>& fx_i_n,
+    std::array<double, kMaxModules>& fy_i_n) const noexcept {
+  const std::size_t n = module_count;
+  if (n < 2 || n > kMaxModules ||
+      !(std::isfinite(fx_n) && std::isfinite(fy_n) &&
+        std::isfinite(tau_z_nm))) {
+    return false;
+  }
+  double lx = 0.0;
+  double ly = 0.0;
+  double lt = 0.0;
+  if (has_precomputed_gram_inv_) {
+    const Eigen::Vector3d lam =
+        wrench_gram_inv_ * Eigen::Vector3d(fx_n, fy_n, tau_z_nm);
+    lx = lam(0);
+    ly = lam(1);
+    lt = lam(2);
+  } else {
+    double sx = 0.0;
+    double sy = 0.0;
+    double sr2 = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+      const double x = modules[i].x_m;
+      const double y = modules[i].y_m;
+      if (!(std::isfinite(x) && std::isfinite(y))) return false;
+      sx += x;
+      sy += y;
+      sr2 += x * x + y * y;
+    }
+    const auto nd = static_cast<double>(n);
+    const double cx = sx / nd;
+    const double cy = sy / nd;
+    const double denom = sr2 - (sx * sx + sy * sy) / nd;
+    if (!(denom > kMinGramDeterminant)) return false;
+    lt = (tau_z_nm + cy * fx_n - cx * fy_n) / denom;
+    lx = fx_n / nd + cy * lt;
+    ly = fy_n / nd - cx * lt;
+  }
+  if (!(std::isfinite(lx) && std::isfinite(ly) && std::isfinite(lt))) {
+    return false;
+  }
+  for (std::size_t i = 0; i < n; ++i) {
+    fx_i_n[i] = lx - modules[i].y_m * lt;
+    fy_i_n[i] = ly + modules[i].x_m * lt;
+  }
+  return true;
+}
+
 bool SwerveDynamicModel::IsAccelerationFeasibleBody(
     double vx_b, double vy_b, double omega, double ax_b, double ay_b,
     double alpha, double measured_supply_v,
@@ -757,11 +777,9 @@ bool SwerveDynamicModel::IsAccelerationFeasibleBody(
         std::isfinite(ax_b) && std::isfinite(ay_b) && std::isfinite(alpha))) {
     return false;
   }
-  const Eigen::Matrix3d* gram_ptr =
-      has_precomputed_gram_inv_ ? &wrench_gram_inv_ : nullptr;
   std::array<ModuleKinematics, kMaxModules> kin{};
   if (!ComputeModuleKinematics(*this, vx_b, vy_b, omega, ax_b, ay_b, alpha,
-                               wheel_angles_rad, gram_ptr, kin)) {
+                               wheel_angles_rad, kin)) {
     return false;
   }
 
@@ -829,15 +847,14 @@ ChassisAccel SwerveDynamicModel::ProjectAccelerationField(
   const double ax_b = c * ax_field + s * ay_field;
   const double ay_b = -s * ax_field + c * ay_field;
 
-  const Eigen::Matrix3d* gram_ptr =
-      has_precomputed_gram_inv_ ? &wrench_gram_inv_ : nullptr;
   std::array<ModuleKinematics, kMaxModules> kin{};
   if (!ComputeModuleKinematics(*this, vx_b, vy_b, omega, ax_b, ay_b, alpha,
-                               nullptr, gram_ptr, kin)) {
+                               nullptr, kin)) {
     if (out_sagged_supply_v != nullptr) *out_sagged_supply_v = 0.0;
     return {};
   }
 
+  const PrecomputedDriveMotor motor = PrecomputedDriveMotor::From(drive_motor);
   const bool has_cg = std::isfinite(cg_height_m) && cg_height_m > 0.0 &&
                       traction_coefficient > 0.0;
   const int max_cg_passes = has_cg ? 6 : 1;
@@ -854,8 +871,8 @@ ChassisAccel SwerveDynamicModel::ProjectAccelerationField(
 
   for (int pass = 0; pass < max_cg_passes; ++pass) {
     f_trac = max_tire_forces_n(ax_eff, ay_eff);
-    v_bus = SolveBusVoltageForClamped(*this, kin, f_trac, measured_supply_v,
-                                      f_long, f_lat);
+    v_bus = SolveBusVoltageForClamped(*this, motor, kin, f_trac,
+                                      measured_supply_v, f_long, f_lat);
 
     double fx_total = 0.0;
     double fy_total = 0.0;

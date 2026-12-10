@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -241,9 +242,14 @@ TEST(NoAllocationTest, SpatialMpccAndDynamicModelDoNotAllocate) {
     const WheelForce2D wf =
         ProjectDiskIntersectStrip(180.0, 90.0, 0.8, 0.6, 150.0, -200.0, 110.0);
     const double v_oc = voltage_est.update(11.4, 75.0, 0.02);
+    std::array<double, SwerveDynamicModel::kMaxModules> dist_fx{};
+    std::array<double, SwerveDynamicModel::kMaxModules> dist_fy{};
+    const bool dist_ok =
+        dyn.DistributeWrenchBody(120.0, -60.0, 25.0, dist_fx, dist_fy);
     const auto horizon = dyn_ctrl.predicted_horizon();
     sink +=
         proj.ax_mps2 + wf.fx_n + wf.fy_n + v_oc +
+        (dist_ok ? dist_fx[0] + dist_fy[0] : 0.0) +
         (horizon.empty() ? 0.0 : horizon[0].wheel_forces[0].fx_n) +
         (dyn.IsAccelerationFeasibleBody(vx, vy, omega, 1.0, 0.5, 0.2) ? 1.0
                                                                       : 0.0);

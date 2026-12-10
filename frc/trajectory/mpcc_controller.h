@@ -188,6 +188,12 @@ class MpccController {
  public:
   using Config = MpccConfig;
 
+  // Interior `stop = true` waypoint capture thresholds shared with
+  // `frc::autonomous::RoutineRunner` so stop dwells intercept interior stops
+  // before MPCC releases its internal stop latch.
+  static constexpr double kStopReleaseRadius_m = 0.06;
+  static constexpr double kStopReleaseSpeed_mps = 0.35;
+
   // Validates every field in `config` (also validates `config.dynamics` when
   // present). Throws std::invalid_argument naming the offending field.
   explicit MpccController(const MpccConfig& config = {});

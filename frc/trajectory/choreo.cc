@@ -1,127 +1,44 @@
 #include "frc/trajectory/choreo.h"
 
-#include <algorithm>
 #include <cmath>
 #include <cstddef>
-#include <cstdint>
 #include <exception>
 #include <filesystem>
-#include <fstream>
-#include <iterator>
-#include <nlohmann/json.hpp>
 #include <optional>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+#include "frc/trajectory/json_parse_internal.h"
 #include "frc/trajectory/trajectory.h"
 
 namespace frc::trajectory {
 namespace {
 
-using Json = nlohmann::json;
-
-// A problem with the file's content; the message names the JSON location.
-class FormatError : public std::runtime_error {
- public:
-  using std::runtime_error::runtime_error;
-};
-
-// "<where>.<key>: <problem>".
-FormatError FieldError(std::string_view where, const char* key,
-                       std::string_view problem) {
-  std::string message{where};
-  message.append(".").append(key).append(": ").append(problem);
-  return FormatError(message);
-}
-
-// `where` is a string_view, not a std::string, so call sites passing a
-// literal create no temporary for the returned reference to outlive (GCC's
-// -Wdangling-reference).
-const Json& Member(const Json& object, const char* key,
-                   std::string_view where) {
-  const auto it = object.find(key);
-  if (it == object.end()) {
-    std::string message{where};
-    message.append(": missing \"").append(key).append("\"");
-    throw FormatError(message);
-  }
-  return *it;
-}
-
-const Json& Object(const Json& object, const char* key,
-                   std::string_view where) {
-  const Json& value = Member(object, key, where);
-  if (!value.is_object()) throw FieldError(where, key, "expected an object");
-  return value;
-}
-
-const Json& Array(const Json& object, const char* key, std::string_view where) {
-  const Json& value = Member(object, key, where);
-  if (!value.is_array()) throw FieldError(where, key, "expected an array");
-  return value;
-}
-
-double Number(const Json& object, const char* key, std::string_view where) {
-  const Json& value = Member(object, key, where);
-  if (!value.is_number()) throw FieldError(where, key, "expected a number");
-  return value.get<double>();
-}
-
-// The number at `key`, nullopt when absent; a present non-number is an
-// error.
-std::optional<double> OptionalNumber(const Json& object, const char* key,
-                                     std::string_view where) {
-  const auto it = object.find(key);
-  if (it == object.end()) return std::nullopt;
-  if (!it->is_number()) throw FieldError(where, key, "expected a number");
-  return it->get<double>();
-}
+using detail::Array;
+using detail::CheckIntegerVersion;
+using detail::FiniteNumber;
+using detail::FormatError;
+using detail::FormatJsonError;
+using detail::Json;
+using detail::kMaxJsonEchoBytes;
+using detail::Object;
+using detail::OptionalFiniteNumber;
+using detail::ParseJsonObjectStrict;
+using detail::ReadFileText;
 
 // A short description of `value` for an error: a string, quoted and capped
-// at 64 bytes, otherwise its JSON type. Never dump(), which recurses (a
-// deeply nested value overflows the stack) and copies the whole value.
+// at kMaxJsonEchoBytes, otherwise its JSON type. Never dump(), which recurses
+// (a deeply nested value overflows the stack) and copies the whole value.
 std::string Describe(const Json& value) {
   if (!value.is_string()) {
     return std::string("(a JSON ") + value.type_name() + ")";
   }
-  constexpr std::size_t kMaxEcho = 64;
   const auto& text = value.get_ref<const std::string&>();
-  std::string out = "\"" + text.substr(0, kMaxEcho);
-  if (text.size() > kMaxEcho) out += "...";
+  std::string out = "\"" + text.substr(0, kMaxJsonEchoBytes);
+  if (text.size() > kMaxJsonEchoBytes) out += "...";
   return out + "\"";
-}
-
-void CheckVersion(const Json& root) {
-  const std::string supported = std::to_string(kChoreoMinVersion) + " to " +
-                                std::to_string(kChoreoMaxVersion);
-  const Json& version = Member(root, "version", "file");
-  if (!version.is_number_integer()) {
-    // type_name(), never dump(): dump() recurses, and a deeply nested or
-    // huge value would overflow the stack or the message.
-    throw FormatError(
-        std::string("\"version\" must be an integer, not ") +
-        (version.is_number() ? "a fraction" : version.type_name()) +
-        " (supported: " + supported + ")");
-  }
-  if (version.is_number_unsigned()) {
-    const auto major = version.get<std::uint64_t>();
-    if (major < static_cast<std::uint64_t>(kChoreoMinVersion) ||
-        major > static_cast<std::uint64_t>(kChoreoMaxVersion)) {
-      throw FormatError("unsupported Choreo trajectory version " +
-                        std::to_string(major) + " (supported: " + supported +
-                        ")");
-    }
-    return;
-  }
-  const auto major = version.get<std::int64_t>();
-  if (major < kChoreoMinVersion || major > kChoreoMaxVersion) {
-    throw FormatError("unsupported Choreo trajectory version " +
-                      std::to_string(major) + " (supported: " + supported +
-                      ")");
-  }
 }
 
 struct Samples {
@@ -162,16 +79,16 @@ Samples ReadSamples(const Json& trajectory) {
     const Json& s = samples[i];
     if (!s.is_object()) throw FormatError(where + ": expected an object");
     TrajectorySample sample;
-    sample.t_s = Number(s, "t", where);
-    sample.x_m = Number(s, "x", where);
-    sample.y_m = Number(s, "y", where);
-    sample.heading_rad = Number(s, "heading", where);
-    sample.vx_mps = Number(s, "vx", where);
-    sample.vy_mps = Number(s, "vy", where);
-    sample.omega_radps = Number(s, "omega", where);
-    const std::optional<double> ax = OptionalNumber(s, "ax", where);
-    const std::optional<double> ay = OptionalNumber(s, "ay", where);
-    const std::optional<double> alpha = OptionalNumber(s, "alpha", where);
+    sample.t_s = FiniteNumber(s, "t", where);
+    sample.x_m = FiniteNumber(s, "x", where);
+    sample.y_m = FiniteNumber(s, "y", where);
+    sample.heading_rad = FiniteNumber(s, "heading", where);
+    sample.vx_mps = FiniteNumber(s, "vx", where);
+    sample.vy_mps = FiniteNumber(s, "vy", where);
+    sample.omega_radps = FiniteNumber(s, "omega", where);
+    const std::optional<double> ax = OptionalFiniteNumber(s, "ax", where);
+    const std::optional<double> ay = OptionalFiniteNumber(s, "ay", where);
+    const std::optional<double> alpha = OptionalFiniteNumber(s, "alpha", where);
     if (ax && ay && alpha) {
       sample.ax_mps2 = *ax;
       sample.ay_mps2 = *ay;
@@ -272,8 +189,8 @@ Events ReadEvents(const Json& root) {
 }
 
 LoadResult Parse(const Json& root) {
-  if (!root.is_object()) throw FormatError("expected a JSON object");
-  CheckVersion(root);
+  CheckIntegerVersion(root, kChoreoMinVersion, kChoreoMaxVersion,
+                      "Choreo trajectory");
   const Json& trajectory = Object(root, "trajectory", "file");
   if (const auto type = trajectory.find("sampleType");
       type != trajectory.end() && !type->is_null() && *type != "Swerve") {
@@ -293,101 +210,17 @@ LoadResult Parse(const Json& root) {
   return result;
 }
 
-// Every error is "<source>: <problem>", the problem cut to this many bytes
-// (README "Choreo files"), whatever path produced it.
-constexpr std::size_t kMaxProblemBytes = 200;
-
 LoadResult Fail(std::string_view source, std::string_view problem) {
-  constexpr std::string_view kCut = "...";
   LoadResult result;
-  result.error.append(source).append(": ");
-  if (problem.size() <= kMaxProblemBytes) {
-    result.error.append(problem);
-  } else {
-    result.error.append(problem.substr(0, kMaxProblemBytes - kCut.size()))
-        .append(kCut);
-  }
+  result.error = FormatJsonError(source, problem);
   return result;
-}
-
-// The parser's reason for `ex`, without the token it was reading: nlohmann's
-// own message ends in "; last read: '<token>'" (a syntax error) or is
-// "number overflow parsing '<token>'", and that token can be the rest of
-// the file.
-std::string ParseReason(const Json::exception& ex) {
-  constexpr int kNumberOverflow = 406;  // out_of_range.406
-  if (ex.id == kNumberOverflow) return "number overflow";
-  std::string_view what = ex.what();
-  // "[json.exception.parse_error.101] parse error at line 1, column 5: ..."
-  if (const auto end = what.find("] "); end != std::string_view::npos) {
-    what.remove_prefix(end + 2);
-  }
-  if (what.starts_with("parse error")) {
-    if (const auto end = what.find(": "); end != std::string_view::npos) {
-      what.remove_prefix(end + 2);
-    }
-  }
-  return std::string{what.substr(0, what.find("; last read"))};
-}
-
-// Records the first parse error of a SAX pass and accepts every value
-// without storing it.
-class ErrorLocator final : public nlohmann::json_sax<Json> {
- public:
-  bool null() override { return true; }
-  bool boolean(bool /*val*/) override { return true; }
-  bool number_integer(number_integer_t /*val*/) override { return true; }
-  bool number_unsigned(number_unsigned_t /*val*/) override { return true; }
-  bool number_float(number_float_t /*val*/, const string_t& /*s*/) override {
-    return true;
-  }
-  bool string(string_t& /*val*/) override { return true; }
-  bool binary(binary_t& /*val*/) override { return true; }
-  bool start_object(std::size_t /*elements*/) override { return true; }
-  bool key(string_t& /*val*/) override { return true; }
-  bool end_object() override { return true; }
-  bool start_array(std::size_t /*elements*/) override { return true; }
-  bool end_array() override { return true; }
-  bool parse_error(std::size_t position, const std::string& /*last_token*/,
-                   const Json::exception& ex) override {
-    byte_ = position;
-    reason_ = ParseReason(ex);
-    return false;
-  }
-
-  // 1-based index of the last byte read; json.size() + 1 at the end.
-  std::size_t byte() const { return byte_; }
-  const std::string& reason() const { return reason_; }
-
- private:
-  std::size_t byte_ = 0;
-  std::string reason_ = "unknown parse error";
-};
-
-// "invalid JSON at line L, column C: <reason>" for text Json::parse
-// refused. A second, SAX pass finds the position, since nlohmann's
-// number-overflow error carries none; it runs only on this error path.
-std::string DescribeParseError(std::string_view json) {
-  ErrorLocator locator;
-  Json::sax_parse(json.begin(), json.end(), &locator);
-  const std::size_t before =
-      std::min(locator.byte() == 0 ? 0 : locator.byte() - 1, json.size());
-  const std::string_view read = json.substr(0, before);
-  const auto line = 1 + std::count(read.begin(), read.end(), '\n');
-  const std::size_t newline = read.rfind('\n');
-  const std::size_t column =
-      newline == std::string_view::npos ? before + 1 : before - newline;
-  return "invalid JSON at line " + std::to_string(line) + ", column " +
-         std::to_string(column) + ": " + locator.reason();
 }
 
 }  // namespace
 
 LoadResult ParseChoreo(std::string_view json, std::string_view source) {
   try {
-    Json root = Json::parse(json.begin(), json.end(), nullptr,
-                            /*allow_exceptions=*/false);
-    if (root.is_discarded()) return Fail(source, DescribeParseError(json));
+    const Json root = ParseJsonObjectStrict(json);
     return Parse(root);
   } catch (const std::exception& e) {
     // FormatError, Trajectory's own validation (std::invalid_argument) or
@@ -399,12 +232,7 @@ LoadResult ParseChoreo(std::string_view json, std::string_view source) {
 LoadResult LoadChoreoFile(const std::filesystem::path& path) {
   const std::string source = path.string();
   try {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return Fail(source, "cannot open file");
-    const std::string text{std::istreambuf_iterator<char>(in),
-                           std::istreambuf_iterator<char>()};
-    if (in.bad()) return Fail(source, "read failed");
-    return ParseChoreo(text, source);
+    return ParseChoreo(ReadFileText(path), source);
   } catch (const std::exception& e) {
     return Fail(source, e.what());
   }

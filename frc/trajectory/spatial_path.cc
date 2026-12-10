@@ -6,13 +6,13 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <numbers>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "frc/trajectory/alliance_flip.h"
 #include "frc/trajectory/spatial_path_internal.h"
 #include "frc/trajectory/trajectory.h"
 #include "talOS/geometry/se2.h"
@@ -22,6 +22,8 @@ namespace {
 
 // Guard against absurdly fine sample steps exhausting memory.
 constexpr std::size_t kMaxSampleCount = 500000;
+// Dense s(t) sampling subdivision fraction of the requested output spacing.
+constexpr double kFromTrajectoryDistStepFrac = 0.25;
 
 std::uint64_t NextSpatialPathId() noexcept {
   static std::atomic<std::uint64_t> next_id{1};
@@ -383,57 +385,14 @@ SpatialPath SpatialPath::FromTrajectory(const Trajectory& trajectory,
   }
   ValidateLimitsAndStep(hint_limits, sample_step_m);
 
-  const std::span<const TrajectorySample> raw = trajectory.samples();
-  if (raw.size() < 2) {
-    throw std::invalid_argument(
-        "SpatialPath::FromTrajectory: trajectory has zero arc length");
-  }
-
   // Build dense cumulative arc-length table s(t) from the trajectory's exact
   // sample() interpolation.
-  std::vector<double> t_table;
-  std::vector<double> s_table;
-  t_table.reserve(raw.size() * 8);
-  s_table.reserve(raw.size() * 8);
-
-  TrajectorySample prev = trajectory.sample(raw.front().t_s);
-  t_table.push_back(prev.t_s);
-  s_table.push_back(0.0);
-
-  for (std::size_t i = 0; i + 1 < raw.size(); ++i) {
-    const double t0 = raw[i].t_s;
-    const double t1 = raw[i + 1].t_s;
-    const double dt = t1 - t0;
-    const double chord =
-        std::hypot(raw[i + 1].x_m - raw[i].x_m, raw[i + 1].y_m - raw[i].y_m);
-    const double v_est =
-        std::max(std::hypot(raw[i].vx_mps, raw[i].vy_mps),
-                 std::hypot(raw[i + 1].vx_mps, raw[i + 1].vy_mps)) *
-        dt;
-    const double dist_est = std::max(chord, v_est);
-    const double sub_by_dist = std::ceil(dist_est / (0.25 * sample_step_m));
-    const double sub_by_time = std::ceil(dt / 0.01);
-    const auto sub = static_cast<std::size_t>(
-        std::clamp(std::max(sub_by_dist, sub_by_time), 1.0, 200.0));
-    for (std::size_t j = 1; j <= sub; ++j) {
-      const double t =
-          (j == sub)
-              ? t1
-              : t0 + dt * (static_cast<double>(j) / static_cast<double>(sub));
-      const TrajectorySample cur = trajectory.sample(t);
-      const double ds = std::hypot(cur.x_m - prev.x_m, cur.y_m - prev.y_m);
-      t_table.push_back(t);
-      s_table.push_back(s_table.back() + ds);
-      prev = cur;
-    }
-  }
-
-  const double total_length_m = s_table.back();
-  if (!(std::isfinite(total_length_m) &&
-        total_length_m >= detail::kMinChord_m)) {
-    throw std::invalid_argument(
-        "SpatialPath::FromTrajectory: trajectory has zero arc length");
-  }
+  const detail::TrajectoryArcLengthTable table =
+      detail::SampleTrajectoryArcLength(
+          trajectory, kFromTrajectoryDistStepFrac * sample_step_m,
+          "SpatialPath::FromTrajectory");
+  const std::span<const detail::TrajectoryArcPoint> pts = table.points;
+  const double total_length_m = table.total_length_m;
 
   const double raw_steps = std::ceil(total_length_m / sample_step_m);
   if (!(std::isfinite(raw_steps) && raw_steps >= 1.0 &&
@@ -450,17 +409,17 @@ SpatialPath SpatialPath::FromTrajectory(const Trajectory& trajectory,
   for (std::size_t k = 0; k <= num_steps; ++k) {
     const double s_m =
         (k == num_steps) ? total_length_m : static_cast<double>(k) * step_m;
-    while (cursor + 2 < s_table.size() && s_table[cursor + 1] < s_m) {
+    while (cursor + 2 < pts.size() && pts[cursor + 1].s_m < s_m) {
       ++cursor;
     }
-    const double s0 = s_table[cursor];
-    const double s1 = s_table[cursor + 1];
-    double t = t_table[cursor];
+    const double s0 = pts[cursor].s_m;
+    const double s1 = pts[cursor + 1].s_m;
+    double t = pts[cursor].t_s;
     if (s1 > s0) {
       const double alpha = std::clamp((s_m - s0) / (s1 - s0), 0.0, 1.0);
-      t = t_table[cursor] + alpha * (t_table[cursor + 1] - t_table[cursor]);
+      t = pts[cursor].t_s + alpha * (pts[cursor + 1].t_s - pts[cursor].t_s);
     } else if (k == num_steps) {
-      t = t_table.back();
+      t = pts.back().t_s;
     }
     const TrajectorySample ts = trajectory.sample(t);
     SpatialSample& out = samples[k];
@@ -520,20 +479,7 @@ SpatialPath SpatialPath::FromTrajectory(const Trajectory& trajectory,
   spatial_events.reserve(trajectory.events().size());
   for (const EventMarker& ev : trajectory.events()) {
     if (ev.name.empty() || !std::isfinite(ev.t_s)) continue;
-    double s_ev = 0.0;
-    if (ev.t_s <= t_table.front()) {
-      s_ev = 0.0;
-    } else if (ev.t_s >= t_table.back()) {
-      s_ev = total_length_m;
-    } else {
-      const auto it = std::upper_bound(t_table.begin(), t_table.end(), ev.t_s);
-      const auto hi = static_cast<std::size_t>(it - t_table.begin());
-      const std::size_t lo = hi - 1;
-      const double dt = t_table[hi] - t_table[lo];
-      const double alpha =
-          dt > 0.0 ? std::clamp((ev.t_s - t_table[lo]) / dt, 0.0, 1.0) : 0.0;
-      s_ev = s_table[lo] + alpha * (s_table[hi] - s_table[lo]);
-    }
+    const double s_ev = detail::LookupArcLengthAtTime(pts, ev.t_s);
     spatial_events.push_back(
         {ev.name, std::clamp(s_ev, 0.0, total_length_m), /*action=*/{}});
   }
@@ -705,37 +651,30 @@ double SpatialPath::project(double x_m, double y_m, double s_hint_m,
 
 SpatialPath SpatialPath::flipped(AllianceFlip flip,
                                  const FieldDimensions& field) const {
-  if (!(std::isfinite(field.length_m) && field.length_m > 0.0 &&
-        std::isfinite(field.width_m) && field.width_m > 0.0)) {
+  if (!IsValidFieldDimensions(field)) {
     throw std::invalid_argument(
         "SpatialPath::flipped: field dimensions must be finite and positive");
+  }
+  if (!IsValidAllianceFlip(flip)) {
+    throw std::invalid_argument(
+        "SpatialPath::flipped: invalid AllianceFlip value");
   }
   if (samples_.empty()) return {};
 
   std::vector<SpatialSample> out_samples = samples_;
   for (SpatialSample& s : out_samples) {
-    s.x_m = field.length_m - s.x_m;
-    switch (flip) {
-      case AllianceFlip::kRotate:
-        s.y_m = field.width_m - s.y_m;
-        s.heading_rad = std::numbers::pi + s.heading_rad;
-        s.tangent_rad = WrapAngle(s.tangent_rad + std::numbers::pi);
-        break;
-      case AllianceFlip::kMirror:
-        s.heading_rad = std::numbers::pi - s.heading_rad;
-        s.dheading_ds = -s.dheading_ds;
-        s.tangent_rad = WrapAngle(std::numbers::pi - s.tangent_rad);
-        s.curvature_radpm = -s.curvature_radpm;
-        break;
+    FlipPointUnchecked(s.x_m, s.y_m, flip, field);
+    s.heading_rad = FlipHeadingUnwrapped(s.heading_rad, flip);
+    s.tangent_rad = WrapAngle(FlipHeadingUnwrapped(s.tangent_rad, flip));
+    if (flip == AllianceFlip::kMirror) {
+      s.dheading_ds = -s.dheading_ds;
+      s.curvature_radpm = -s.curvature_radpm;
     }
   }
 
   std::vector<SpatialObstacle> out_obstacles = obstacles_;
   for (SpatialObstacle& obs : out_obstacles) {
-    obs.x_m = field.length_m - obs.x_m;
-    if (flip == AllianceFlip::kRotate) {
-      obs.y_m = field.width_m - obs.y_m;
-    }
+    FlipPointUnchecked(obs.x_m, obs.y_m, flip, field);
   }
 
   return SpatialPath{std::move(out_samples),

@@ -45,6 +45,7 @@ cc_library(
     hdrs = ["field_mirror.h"],
     visibility = ["//visibility:public"],
     deps = [
+        "//frc/trajectory:alliance_flip",
         "//talOS/configuration:field_config",
         "//talOS/geometry",
     ],

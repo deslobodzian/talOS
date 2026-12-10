@@ -319,5 +319,52 @@ TEST(ChoreoTest, MissingFileIsAnError) {
             std::string::npos);
 }
 
+// Guards: Choreo parser enforces strict JSON safety matching
+// spatial_path_json.cc — rejecting duplicate keys (including Unicode-escaped
+// duplicates), non-finite / overflowing numeric tokens, and excessive nesting
+// depth without throwing or returning unbounded errors.
+// REQ-DEV-13
+TEST(ChoreoTest, RejectsDuplicateKeysNonFiniteNumbersAndDeepNesting) {
+  constexpr std::size_t kMaxProblemBytes = 200;
+  constexpr std::string_view kSource = "auto/strict.traj";
+  const Malformed cases[] = {
+      {"duplicate top-level version",
+       R"({"version": 1, "version": 2, "trajectory": {"samples": )" +
+           std::string{kTwoSamples} + "}}",
+       "duplicate JSON key \"version\""},
+      {"unicode-escaped duplicate key",
+       R"({"version": 1, "ver\u0073ion": 2, "trajectory": {"samples": )" +
+           std::string{kTwoSamples} + "}}",
+       "duplicate JSON key \"version\""},
+      {"duplicate sample field",
+       Document("1", R"([{"t": 0, "x": 1, "x": 2, "y": 0, "heading": 0,
+                          "vx": 0, "vy": 0, "omega": 0}])"),
+       "duplicate JSON key \"x\""},
+      {"non-finite NaN", Document("1", "[" + Sample("0", "NaN") + "]"),
+       "line 1, column "},
+      {"non-finite Infinity",
+       Document("1", "[" + Sample("0", "Infinity") + "]"), "line 1, column "},
+      {"non-finite -Infinity",
+       Document("1", "[" + Sample("0", "-Infinity") + "]"), "line 1, column "},
+      {"overflowing positive double",
+       Document("1", "[" + Sample("0", "1e309") + "]"), "number overflow"},
+      {"overflowing negative double",
+       Document("1", "[" + Sample("0", "-1e309") + "]"), "number overflow"},
+      {"nesting depth over limit",
+       Document("1", kTwoSamples, R"(, "extra": )" + Nested(70, "0")),
+       "nesting depth exceeds limit"},
+  };
+  for (const Malformed& c : cases) {
+    SCOPED_TRACE(c.what);
+    LoadResult result;
+    EXPECT_NO_THROW(result = ParseChoreo(c.json, kSource));
+    EXPECT_FALSE(result);
+    EXPECT_TRUE(result.trajectory.empty());
+    EXPECT_LE(result.error.size(), kSource.size() + 2 + kMaxProblemBytes)
+        << result.error;
+    EXPECT_NE(result.error.find(c.names), std::string::npos) << result.error;
+  }
+}
+
 }  // namespace
 }  // namespace frc::trajectory

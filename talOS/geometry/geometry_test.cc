@@ -9,6 +9,7 @@
 #include <Eigen/Dense>
 #include <cmath>
 #include <limits>
+#include <numbers>
 #include <random>
 
 #include "talOS/geometry/lie.h"
@@ -461,6 +462,71 @@ TEST(SE2, DiscretizeHandlesFullTurnMultiplesAndHugeInputs) {
     EXPECT_TRUE(twist.allFinite()) << twist.transpose();
     EXPECT_DOUBLE_EQ(twist(0), omega);
   }
+}
+
+template <typename Scalar>
+void VerifyWrapAngleContract() {
+  constexpr Scalar kPiS = std::numbers::pi_v<Scalar>;
+  constexpr Scalar kTwoPiS = Scalar(2) * kPiS;
+  constexpr Scalar kEps = static_cast<Scalar>(1e-5);
+
+  // Zero and negative zero (and exact even pi multiples) canonicalize to +0.0.
+  for (const Scalar z : {Scalar(0), Scalar(-0.0), kTwoPiS, -kTwoPiS,
+                         Scalar(4) * kPiS, Scalar(-4) * kPiS}) {
+    const Scalar wrapped = WrapAngle(z);
+    EXPECT_EQ(wrapped, Scalar(0));
+    EXPECT_FALSE(std::signbit(wrapped));
+    const auto tried = TryWrapAngle(z);
+    ASSERT_TRUE(tried.has_value());
+    EXPECT_EQ(*tried, Scalar(0));
+    EXPECT_FALSE(std::signbit(*tried));
+  }
+
+  // Exact half-open principal interval (-pi, pi]: -pi maps to +pi, just above
+  // -pi stays unchanged, and odd pi multiples wrap into (-pi, pi] at +/-pi
+  // (up to 1 ULP in float where 3 * pi_f rounds down by 1 ULP).
+  EXPECT_EQ(WrapAngle(kPiS), kPiS);
+  EXPECT_EQ(WrapAngle(-kPiS), kPiS);
+  for (const Scalar odd_pi : {Scalar(3) * kPiS, Scalar(-3) * kPiS}) {
+    const Scalar wrapped = WrapAngle(odd_pi);
+    EXPECT_GT(wrapped, -kPiS);
+    EXPECT_LE(wrapped, kPiS);
+    EXPECT_NEAR(std::abs(wrapped), kPiS, kEps);
+  }
+  const Scalar above_neg_pi = std::nextafter(-kPiS, Scalar(0));
+  EXPECT_EQ(WrapAngle(above_neg_pi), above_neg_pi);
+  EXPECT_NEAR(WrapAngle(kPiS + static_cast<Scalar>(0.25)),
+              -kPiS + static_cast<Scalar>(0.25), kEps);
+  EXPECT_NEAR(WrapAngle(-kPiS - static_cast<Scalar>(0.25)),
+              kPiS - static_cast<Scalar>(0.25), kEps);
+
+  // Huge finite values remain finite inside (-pi, pi].
+  const Scalar huge = std::numeric_limits<Scalar>::max() / Scalar(2);
+  for (const Scalar big : {huge, -huge}) {
+    const Scalar wrapped = WrapAngle(big);
+    ASSERT_TRUE(std::isfinite(wrapped));
+    EXPECT_GT(wrapped, -kPiS);
+    EXPECT_LE(wrapped, kPiS);
+    const auto tried = TryWrapAngle(big);
+    ASSERT_TRUE(tried.has_value());
+    EXPECT_EQ(*tried, wrapped);
+  }
+
+  // Non-finite inputs return NaN from WrapAngle and nullopt from TryWrapAngle.
+  const Scalar nan = std::numeric_limits<Scalar>::quiet_NaN();
+  const Scalar inf = std::numeric_limits<Scalar>::infinity();
+  for (const Scalar bad : {nan, inf, -inf}) {
+    EXPECT_TRUE(std::isnan(WrapAngle(bad)));
+    EXPECT_FALSE(TryWrapAngle(bad).has_value());
+  }
+}
+
+TEST(SO2, WrapAngleAndTryWrapAngleContract) {
+  VerifyWrapAngleContract<double>();
+  VerifyWrapAngleContract<float>();
+  // In IEEE-754 double, 3 * pi is exact, so +/-3*pi map exactly to +pi.
+  EXPECT_DOUBLE_EQ(WrapAngle(3.0 * std::numbers::pi), std::numbers::pi);
+  EXPECT_DOUBLE_EQ(WrapAngle(-3.0 * std::numbers::pi), std::numbers::pi);
 }
 
 }  // namespace
