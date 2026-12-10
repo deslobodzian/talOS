@@ -1101,5 +1101,313 @@ TEST(AutoApiWorkspaceTest,
   fs::remove_all(f500_root);
 }
 
+// Guards: PatchAutonomousToml patches existing `[subsystem.routine.<name>]`
+// sections in place so saving, renaming, clearing start_pose, or emptying
+// `steps` preserves all non-Studio keys and comments verbatim without
+// duplicating Studio-owned keys.
+// REQ-DEV-14, REQ-SAFE-35
+TEST(AutoApiWorkspaceTest,
+     RoutineUpsertRenameAndClearStartPosePreserveCustomKeysAndComments) {
+  const fs::path root = CreateTempWorkspace("lossless_routine_patch");
+  const fs::path auto_toml = root / "main_processor" / "configuration" /
+                             "subsystems" / "autonomous.toml";
+
+  WriteTextFile(auto_toml,
+                "# Top file comment.\n"
+                "[subsystem]\n"
+                "name = \"autonomous\"\n"
+                "node = \"//main_processor/autonomous:node\"\n"
+                "period_us = 20000\n"
+                "routines = [\"center_auto\", \"partial_auto\", "
+                "\"no_steps_auto\"]\n"
+                "poses = [\"score_pose\"]\n"
+                "actions = [\"intake_on\"]\n"
+                "\n"
+                "[trajectories]\n"
+                "sample_path = \"../trajectories/sample_path.path.json\"\n"
+                "\n"
+                "[subsystem.pose.score_pose]\n"
+                "x_m = 2.0\n"
+                "y_m = 4.0\n"
+                "yaw_rad = 0.0\n"
+                "\n"
+                "[subsystem.action.intake_on]\n"
+                "subsystem = \"intake\"\n"
+                "source = \"auto\"\n"
+                "\n"
+                "# Routine header banner.\n"
+                "[subsystem.routine.center_auto]  # primary match auto\n"
+                "# Shooter and feeder tuning\n"
+                "shooter_velocity_rps = 72.5\n"
+                "intake_velocity_rps = 45.0\n"
+                "feed_velocity_rps = 30.0\n"
+                "feed_duration_us = 450000\n"
+                "\n"
+                "# Start pose note\n"
+                "start_x_m = 1.800  # alliance origin\n"
+                "start_y_m = 4.100\n"
+                "start_yaw_rad = 0.0000\n"
+                "# Routine steps\n"
+                "steps = [\n"
+                "  \"mpcc sample_path\",\n"
+                "  \"wait 0.25\",\n"
+                "]\n"
+                "# Post-step timeout overrides\n"
+                "spinup_timeout_s = 1.5\n"
+                "drive_timeout_s = 3.25\n"
+                "\n"
+                "[subsystem.routine.partial_auto]\n"
+                "start_x_m = 1.000\n"
+                "drive_timeout_s = 2.0\n"
+                "custom_tags = [\n"
+                "  \"alpha\",\n"
+                "  \"beta\",\n"
+                "]\n"
+                "notes = \"\"\"\n"
+                "start_x_m = 99.0\n"
+                "steps = []\n"
+                "\"\"\"\n"
+                "'steps' = [\"wait 0.2\"]\n"
+                "\n"
+                "[subsystem.routine.no_steps_auto]\n"
+                "# Custom-only routine before Studio adds steps\n"
+                "shooter_velocity_rps = 60.0\n"
+                "# Trailing file comment.\n");
+
+  Options opts;
+  opts.robot_dir = root;
+  AutoApi api(opts);
+
+  // 1. Validate diff and upsert existing routine: custom keys + comments +
+  //    header/inline comments preserved verbatim in original order.
+  const std::string upsert_req =
+      json{
+          {"name", "center_auto"},
+          {"start_pose", {{"x_m", 2.1}, {"y_m", 4.4}, {"yaw_rad", 0.25}}},
+          {"steps", {"start intake_on", "mpcc sample_path", "wait 0.5"}},
+      }
+          .dump();
+  const Response val_res = api.PostRoutineValidate(upsert_req);
+  ASSERT_EQ(val_res.status, 200) << val_res.body;
+  const json val = json::parse(val_res.body);
+  ASSERT_TRUE(val["ok"].get<bool>()) << val.dump();
+  const std::string diff = val["unified_diff"].get<std::string>();
+  EXPECT_EQ(diff.find("-shooter_velocity_rps"), std::string::npos) << diff;
+  EXPECT_EQ(diff.find("-feed_duration_us"), std::string::npos) << diff;
+  EXPECT_EQ(diff.find("-drive_timeout_s"), std::string::npos) << diff;
+  EXPECT_EQ(diff.find("-# Shooter and feeder tuning"), std::string::npos)
+      << diff;
+
+  const Response save_res = api.PostRoutineSave(upsert_req);
+  ASSERT_EQ(save_res.status, 200) << save_res.body;
+  const std::string after_upsert = ReadTextFile(auto_toml);
+  EXPECT_NE(after_upsert.find(
+                "[subsystem.routine.center_auto]  # primary match auto"),
+            std::string::npos)
+      << after_upsert;
+  EXPECT_NE(after_upsert.find("# Shooter and feeder tuning\n"
+                              "shooter_velocity_rps = 72.5\n"
+                              "intake_velocity_rps = 45.0\n"
+                              "feed_velocity_rps = 30.0\n"
+                              "feed_duration_us = 450000\n"
+                              "\n"
+                              "# Start pose note\n"
+                              "start_x_m = 2.100  # alliance origin\n"
+                              "start_y_m = 4.400\n"
+                              "start_yaw_rad = 0.2500\n"
+                              "# Routine steps\n"
+                              "steps = [\n"
+                              "  \"start intake_on\",\n"
+                              "  \"mpcc sample_path\",\n"
+                              "  \"wait 0.5\",\n"
+                              "]\n"
+                              "# Post-step timeout overrides\n"
+                              "spinup_timeout_s = 1.5\n"
+                              "drive_timeout_s = 3.25\n"),
+            std::string::npos)
+      << after_upsert;
+
+  // 2. Rename routine: rewrites routines=[...] and table header (preserving
+  //    header comment) while preserving every custom key and comment verbatim.
+  const Response ren_res = api.PostRoutineSave(json{
+      {"name", "center_score"},
+      {"rename_from", "center_auto"},
+      {"start_pose", {{"x_m", 2.1}, {"y_m", 4.4}, {"yaw_rad", 0.25}}},
+      {"steps", {"mpcc sample_path", "wait 0.6"}},
+  }
+                                                   .dump());
+  ASSERT_EQ(ren_res.status, 200) << ren_res.body;
+  const std::string after_ren = ReadTextFile(auto_toml);
+  EXPECT_NE(after_ren.find("routines = [\"center_score\", \"partial_auto\", "
+                           "\"no_steps_auto\"]"),
+            std::string::npos)
+      << after_ren;
+  EXPECT_EQ(after_ren.find("[subsystem.routine.center_auto]"),
+            std::string::npos);
+  EXPECT_NE(
+      after_ren.find("[subsystem.routine.center_score]  # primary match auto"),
+      std::string::npos)
+      << after_ren;
+  EXPECT_NE(after_ren.find("shooter_velocity_rps = 72.5"), std::string::npos);
+  EXPECT_NE(after_ren.find("feed_duration_us = 450000"), std::string::npos);
+  EXPECT_NE(after_ren.find("spinup_timeout_s = 1.5"), std::string::npos);
+  EXPECT_NE(after_ren.find("drive_timeout_s = 3.25"), std::string::npos);
+  EXPECT_NE(after_ren.find("# Routine header banner."), std::string::npos);
+  EXPECT_NE(after_ren.find("# Post-step timeout overrides"), std::string::npos);
+
+  // 3. Clear start_pose (null) with multi-line steps, then clear steps to [].
+  const Response clear_pose_res = api.PostRoutineSave(json{
+      {"name", "center_score"},
+      {"start_pose", nullptr},
+      {"steps", {"mpcc sample_path", "wait 0.75"}},
+  }
+                                                          .dump());
+  ASSERT_EQ(clear_pose_res.status, 200) << clear_pose_res.body;
+  const std::string after_clear_pose = ReadTextFile(auto_toml);
+  const std::size_t score_pos =
+      after_clear_pose.find("[subsystem.routine.center_score]");
+  const std::size_t partial_pos =
+      after_clear_pose.find("[subsystem.routine.partial_auto]");
+  ASSERT_NE(score_pos, std::string::npos);
+  ASSERT_NE(partial_pos, std::string::npos);
+  const std::string score_sec =
+      after_clear_pose.substr(score_pos, partial_pos - score_pos);
+  EXPECT_EQ(score_sec.find("start_x_m"), std::string::npos) << score_sec;
+  EXPECT_EQ(score_sec.find("start_y_m"), std::string::npos) << score_sec;
+  EXPECT_EQ(score_sec.find("start_yaw_rad"), std::string::npos) << score_sec;
+  EXPECT_NE(score_sec.find("shooter_velocity_rps = 72.5"), std::string::npos);
+  EXPECT_NE(score_sec.find("feed_duration_us = 450000"), std::string::npos);
+  EXPECT_NE(score_sec.find("drive_timeout_s = 3.25"), std::string::npos);
+  EXPECT_NE(score_sec.find("steps = [\n"
+                           "  \"mpcc sample_path\",\n"
+                           "  \"wait 0.75\",\n"
+                           "]\n"),
+            std::string::npos)
+      << score_sec;
+
+  const Response empty_steps_res = api.PostRoutineSave(json{
+      {"name", "center_score"},
+      {"steps", json::array()},
+  }
+                                                           .dump());
+  ASSERT_EQ(empty_steps_res.status, 200) << empty_steps_res.body;
+  const std::string after_empty = ReadTextFile(auto_toml);
+  const std::size_t score_pos2 =
+      after_empty.find("[subsystem.routine.center_score]");
+  const std::size_t partial_pos2 =
+      after_empty.find("[subsystem.routine.partial_auto]");
+  ASSERT_NE(score_pos2, std::string::npos);
+  ASSERT_NE(partial_pos2, std::string::npos);
+  const std::string score_sec2 =
+      after_empty.substr(score_pos2, partial_pos2 - score_pos2);
+  EXPECT_NE(score_sec2.find("# Routine steps\n"
+                            "steps = []\n"
+                            "# Post-step timeout overrides\n"
+                            "spinup_timeout_s = 1.5\n"
+                            "drive_timeout_s = 3.25\n"),
+            std::string::npos)
+      << score_sec2;
+  EXPECT_EQ(score_sec2.find("mpcc sample_path"), std::string::npos)
+      << score_sec2;
+  const json empty_saved = json::parse(empty_steps_res.body);
+  ASSERT_EQ(empty_saved["routines"].size(), 3U);
+  EXPECT_TRUE(empty_saved["routines"][0]["steps"].empty());
+  EXPECT_FALSE(empty_saved["routines"][0].contains("start_pose"));
+
+  // 4. Re-adding start_pose and steps after `steps = []` plus brand-new empty
+  //    routine, partial start_*, quoted `'steps'`, multi-line non-Studio
+  //    values, and missing `steps`.
+  const Response restore_res = api.PostRoutineSave(json{
+      {"name", "center_score"},
+      {"start_pose", {{"x_m", 1.5}, {"y_m", 3.5}, {"yaw_rad", 0.1}}},
+      {"steps", {"wait 0.4"}},
+  }
+                                                       .dump());
+  ASSERT_EQ(restore_res.status, 200) << restore_res.body;
+
+  const Response partial_res = api.PostRoutineSave(json{
+      {"name", "partial_auto"},
+      {"start_pose", {{"x_m", 2.5}, {"y_m", 3.5}, {"yaw_rad", 0.5}}},
+      {"steps", {"wait 0.8"}},
+  }
+                                                       .dump());
+  ASSERT_EQ(partial_res.status, 200) << partial_res.body;
+
+  const Response no_steps_res = api.PostRoutineSave(json{
+      {"name", "no_steps_auto"},
+      {"steps", {"wait 0.3"}},
+  }
+                                                        .dump());
+  ASSERT_EQ(no_steps_res.status, 200) << no_steps_res.body;
+
+  const Response brand_new_empty = api.PostRoutineSave(json{
+      {"name", "empty_new"},
+      {"steps", json::array()},
+  }
+                                                           .dump());
+  ASSERT_EQ(brand_new_empty.status, 200) << brand_new_empty.body;
+
+  const std::string final_toml = ReadTextFile(auto_toml);
+  EXPECT_NE(final_toml.find("# Routine steps\n"
+                            "steps = [\n"
+                            "  \"wait 0.4\",\n"
+                            "]\n"
+                            "# Post-step timeout overrides\n"
+                            "spinup_timeout_s = 1.5\n"
+                            "drive_timeout_s = 3.25\n"
+                            "start_x_m = 1.500\n"
+                            "start_y_m = 3.500\n"
+                            "start_yaw_rad = 0.1000\n"),
+            std::string::npos)
+      << final_toml;
+  EXPECT_NE(final_toml.find("start_x_m = 2.500\n"
+                            "start_y_m = 3.500\n"
+                            "start_yaw_rad = 0.5000\n"
+                            "drive_timeout_s = 2.0\n"
+                            "custom_tags = [\n"
+                            "  \"alpha\",\n"
+                            "  \"beta\",\n"
+                            "]\n"
+                            "notes = \"\"\"\n"
+                            "start_x_m = 99.0\n"
+                            "steps = []\n"
+                            "\"\"\"\n"
+                            "steps = [\n"
+                            "  \"wait 0.8\",\n"
+                            "]\n"),
+            std::string::npos)
+      << final_toml;
+  EXPECT_NE(final_toml.find("[subsystem.routine.no_steps_auto]\n"
+                            "# Custom-only routine before Studio adds steps\n"
+                            "shooter_velocity_rps = 60.0\n"
+                            "steps = [\n"
+                            "  \"wait 0.3\",\n"
+                            "]\n"
+                            "# Trailing file comment.\n"
+                            "\n"
+                            "[subsystem.routine.empty_new]\n"
+                            "steps = []\n"),
+            std::string::npos)
+      << final_toml;
+
+  // Reloading AutoApi verifies the patched TOML is valid and lossless.
+  AutoApi reloaded(opts);
+  const json proj = json::parse(reloaded.GetProject().body);
+  ASSERT_EQ(proj["routines"].size(), 4U);
+  EXPECT_EQ(proj["routines"][0]["name"], "center_score");
+  EXPECT_EQ(proj["routines"][0]["steps"], json::array({"wait 0.4"}));
+  EXPECT_DOUBLE_EQ(proj["routines"][0]["start_pose"]["x_m"].get<double>(), 1.5);
+  EXPECT_EQ(proj["routines"][1]["name"], "partial_auto");
+  EXPECT_DOUBLE_EQ(proj["routines"][1]["start_pose"]["x_m"].get<double>(), 2.5);
+  EXPECT_EQ(proj["routines"][1]["steps"], json::array({"wait 0.8"}));
+  EXPECT_EQ(proj["routines"][2]["name"], "no_steps_auto");
+  EXPECT_EQ(proj["routines"][2]["steps"], json::array({"wait 0.3"}));
+  EXPECT_EQ(proj["routines"][3]["name"], "empty_new");
+  EXPECT_TRUE(proj["routines"][3]["steps"].empty());
+  EXPECT_FALSE(proj["routines"][3].contains("start_pose"));
+
+  fs::remove_all(root);
+}
+
 }  // namespace
 }  // namespace studio::auto_builder

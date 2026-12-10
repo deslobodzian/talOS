@@ -1,6 +1,7 @@
 #include "studio/auto/auto_toml.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <exception>
@@ -31,9 +32,9 @@ bool IsBareRoutineKeyStart(char c) noexcept {
          (c >= '0' && c <= '9') || c == '_';
 }
 
-// Extracts any trailing unquoted `# ...` comment (including preceding spaces
-// or tabs) from `line`, or returns empty string if none.
-std::string ExtractInlineCommentSuffix(std::string_view line) {
+// Returns the index of the first unquoted `target` outside `#` comments (or
+// `#` itself when `target == '#'`), or `std::string_view::npos`.
+std::size_t FindUnquotedChar(std::string_view line, char target) {
   bool in_double = false;
   bool in_single = false;
   bool escaped = false;
@@ -57,53 +58,33 @@ std::string ExtractInlineCommentSuffix(std::string_view line) {
       in_double = true;
     } else if (c == '\'') {
       in_single = true;
+    } else if (c == target) {
+      return i;
     } else if (c == '#') {
-      std::size_t ws_start = i;
-      while (ws_start > 0 &&
-             (line[ws_start - 1] == ' ' || line[ws_start - 1] == '\t')) {
-        --ws_start;
-      }
-      return std::string(line.substr(ws_start));
+      break;
     }
   }
-  return {};
+  return std::string_view::npos;
+}
+
+// Extracts any trailing unquoted `# ...` comment (including preceding spaces
+// or tabs) from `line`, or returns empty string if none.
+std::string ExtractInlineCommentSuffix(std::string_view line) {
+  const std::size_t hash_pos = FindUnquotedChar(line, '#');
+  if (hash_pos == std::string_view::npos) return {};
+  std::size_t ws_start = hash_pos;
+  while (ws_start > 0 &&
+         (line[ws_start - 1] == ' ' || line[ws_start - 1] == '\t')) {
+    --ws_start;
+  }
+  return std::string(line.substr(ws_start));
 }
 
 // Extracts the key name from a single-line TOML `key = value` assignment, or
 // std::nullopt if `line` is blank, a comment, or not a simple assignment.
 std::optional<std::string> ExtractTomlKeyFromAssignmentLine(
     std::string_view line) {
-  bool in_double = false;
-  bool in_single = false;
-  bool escaped = false;
-  std::size_t eq_pos = std::string_view::npos;
-  for (std::size_t i = 0; i < line.size(); ++i) {
-    const char c = line[i];
-    if (in_double) {
-      if (escaped) {
-        escaped = false;
-      } else if (c == '\\') {
-        escaped = true;
-      } else if (c == '"') {
-        in_double = false;
-      }
-      continue;
-    }
-    if (in_single) {
-      if (c == '\'') in_single = false;
-      continue;
-    }
-    if (c == '"') {
-      in_double = true;
-    } else if (c == '\'') {
-      in_single = true;
-    } else if (c == '#') {
-      break;
-    } else if (c == '=') {
-      eq_pos = i;
-      break;
-    }
-  }
+  const std::size_t eq_pos = FindUnquotedChar(line, '=');
   if (eq_pos == std::string_view::npos) return std::nullopt;
   std::string key = TrimCopy(line.substr(0, eq_pos));
   if (key.empty()) return std::nullopt;
@@ -126,34 +107,9 @@ std::optional<std::string> ExtractTomlKeyFromAssignmentLine(
 
 // Strips an unquoted `# ...` inline comment from a TOML line and trims spaces.
 std::string StripTomlLineComment(std::string_view line) {
-  bool in_double = false;
-  bool in_single = false;
-  bool escaped = false;
-  for (std::size_t i = 0; i < line.size(); ++i) {
-    const char c = line[i];
-    if (in_double) {
-      if (escaped) {
-        escaped = false;
-      } else if (c == '\\') {
-        escaped = true;
-      } else if (c == '"') {
-        in_double = false;
-      }
-      continue;
-    }
-    if (in_single) {
-      if (c == '\'') in_single = false;
-      continue;
-    }
-    if (c == '"') {
-      in_double = true;
-    } else if (c == '\'') {
-      in_single = true;
-    } else if (c == '#') {
-      return TrimCopy(line.substr(0, i));
-    }
-  }
-  return TrimCopy(line);
+  const std::size_t hash_pos = FindUnquotedChar(line, '#');
+  return TrimCopy(
+      hash_pos == std::string_view::npos ? line : line.substr(0, hash_pos));
 }
 
 bool IsTableHeaderLine(std::string_view line) {
@@ -327,6 +283,187 @@ std::string JoinLinesWithTrailingNewline(
     out.push_back('\n');
   }
   return out;
+}
+
+// Returns the one-past-end line index for the TOML assignment starting at
+// `lines[start_idx]`, spanning multi-line `[...]` arrays and `"""..."""` /
+// `'''...'''` strings without crossing `end_limit`.
+std::size_t AdvanceTomlValueEnd(const std::vector<std::string>& lines,
+                                std::size_t start_idx, std::size_t end_limit) {
+  const std::string_view first = lines[start_idx];
+  const std::size_t eq_pos = FindUnquotedChar(first, '=');
+  if (eq_pos == std::string_view::npos) return start_idx + 1;
+
+  std::size_t rhs_pos = eq_pos + 1;
+  while (rhs_pos < first.size() &&
+         (first[rhs_pos] == ' ' || first[rhs_pos] == '\t')) {
+    ++rhs_pos;
+  }
+  const std::string_view rhs = first.substr(rhs_pos);
+
+  if (rhs.starts_with("\"\"\"") || rhs.starts_with("'''")) {
+    const char quote = rhs[0];
+    const bool allow_escape = (quote == '"');
+    constexpr std::size_t kTripleQuoteLen = 3;
+    auto has_closing_delim = [&](std::string_view sv, std::size_t pos) -> bool {
+      bool esc = false;
+      for (std::size_t i = pos; i < sv.size(); ++i) {
+        if (allow_escape && esc) {
+          esc = false;
+          continue;
+        }
+        if (allow_escape && sv[i] == '\\') {
+          esc = true;
+          continue;
+        }
+        if (sv[i] == quote && i + 2 < sv.size() && sv[i + 1] == quote &&
+            sv[i + 2] == quote) {
+          return true;
+        }
+      }
+      return false;
+    };
+    if (has_closing_delim(rhs, kTripleQuoteLen)) return start_idx + 1;
+    std::size_t end_i = start_idx + 1;
+    while (end_i < end_limit) {
+      const bool closed = has_closing_delim(lines[end_i], 0);
+      ++end_i;
+      if (closed) break;
+    }
+    return end_i;
+  }
+
+  bool saw_open = false;
+  int depth = BracketDelta(rhs, saw_open);
+  std::size_t end_i = start_idx + 1;
+  while (end_i < end_limit && saw_open && depth > 0) {
+    depth += BracketDelta(lines[end_i], saw_open);
+    ++end_i;
+  }
+  return end_i;
+}
+
+constexpr std::size_t kStartPoseKeyCount = 3;
+constexpr std::array<std::string_view, kStartPoseKeyCount> kStartPoseKeys = {
+    "start_x_m", "start_y_m", "start_yaw_rad"};
+
+std::optional<std::size_t> StartPoseKeyIndex(std::string_view key) noexcept {
+  for (std::size_t idx = 0; idx < kStartPoseKeys.size(); ++idx) {
+    if (kStartPoseKeys[idx] == key) return idx;
+  }
+  return std::nullopt;
+}
+
+struct StudioRoutineFields {
+  std::array<std::optional<std::string>, kStartPoseKeyCount> start_lines;
+  std::optional<std::vector<std::string>> steps_lines;
+};
+
+StudioRoutineFields ExtractStudioRoutineFields(
+    const std::vector<std::string>& snip_lines) {
+  StudioRoutineFields fields;
+  for (std::size_t i = 0; i < snip_lines.size();) {
+    const auto key_opt = ExtractTomlKeyFromAssignmentLine(snip_lines[i]);
+    if (!key_opt) {
+      ++i;
+      continue;
+    }
+    const std::size_t end_i =
+        AdvanceTomlValueEnd(snip_lines, i, snip_lines.size());
+    if (const auto idx = StartPoseKeyIndex(*key_opt)) {
+      fields.start_lines[*idx] = snip_lines[i];
+    } else if (*key_opt == "steps") {
+      fields.steps_lines.emplace(
+          snip_lines.begin() + static_cast<std::ptrdiff_t>(i),
+          snip_lines.begin() + static_cast<std::ptrdiff_t>(end_i));
+    }
+    i = end_i;
+  }
+  return fields;
+}
+
+// Patches an existing `[subsystem.routine.<name>]` table in place so only
+// Studio-owned keys (`start_x_m`, `start_y_m`, `start_yaw_rad`, `steps`) and
+// a renamed table header are updated while every non-Studio key, blank line,
+// and comment is preserved verbatim in its original order.
+void PatchRoutineSectionInPlace(std::vector<std::string>& lines,
+                                const SectionRange& range,
+                                std::string_view target_header, bool is_rename,
+                                const std::vector<std::string>& snip_lines) {
+  const StudioRoutineFields fields = ExtractStudioRoutineFields(snip_lines);
+
+  std::string header_line = lines[range.start_idx];
+  if (is_rename) {
+    const std::string suffix = ExtractInlineCommentSuffix(header_line);
+    const std::size_t first_non_ws = header_line.find_first_not_of(" \t");
+    const std::string lead = (first_non_ws == std::string::npos)
+                                 ? std::string{}
+                                 : header_line.substr(0, first_non_ws);
+    header_line = lead + std::string(target_header) + suffix;
+  }
+
+  std::vector<std::string> next_body;
+  std::array<bool, kStartPoseKeyCount> emitted_start = {false, false, false};
+  bool emitted_steps = false;
+  std::optional<std::size_t> last_start_pose_end;
+
+  for (std::size_t i = range.start_idx + 1; i < range.block_end;) {
+    const auto key_opt = ExtractTomlKeyFromAssignmentLine(lines[i]);
+    if (!key_opt) {
+      next_body.push_back(lines[i]);
+      ++i;
+      continue;
+    }
+
+    const std::size_t end_i = AdvanceTomlValueEnd(lines, i, range.block_end);
+    if (const auto idx = StartPoseKeyIndex(*key_opt)) {
+      const std::optional<std::string>& start_line = fields.start_lines[*idx];
+      if (start_line.has_value() && !emitted_start[*idx]) {
+        next_body.push_back(*start_line + ExtractInlineCommentSuffix(lines[i]));
+        emitted_start[*idx] = true;
+        last_start_pose_end = next_body.size();
+      }
+    } else if (*key_opt == "steps") {
+      if (fields.steps_lines && !emitted_steps) {
+        std::vector<std::string> block = *fields.steps_lines;
+        if (!block.empty()) {
+          block.front() += ExtractInlineCommentSuffix(lines[i]);
+        }
+        next_body.insert(next_body.end(), block.begin(), block.end());
+        emitted_steps = true;
+      }
+    } else {
+      next_body.insert(next_body.end(),
+                       lines.begin() + static_cast<std::ptrdiff_t>(i),
+                       lines.begin() + static_cast<std::ptrdiff_t>(end_i));
+    }
+    i = end_i;
+  }
+
+  std::vector<std::string> missing_start;
+  for (std::size_t idx = 0; idx < kStartPoseKeyCount; ++idx) {
+    const std::optional<std::string>& start_line = fields.start_lines[idx];
+    if (start_line.has_value() && !emitted_start[idx]) {
+      missing_start.push_back(*start_line);
+    }
+  }
+  if (!missing_start.empty()) {
+    const std::size_t insert_pos =
+        last_start_pose_end.value_or(next_body.size());
+    next_body.insert(
+        next_body.begin() + static_cast<std::ptrdiff_t>(insert_pos),
+        missing_start.begin(), missing_start.end());
+  }
+  if (fields.steps_lines && !emitted_steps) {
+    next_body.insert(next_body.end(), fields.steps_lines->begin(),
+                     fields.steps_lines->end());
+  }
+
+  lines[range.start_idx] = std::move(header_line);
+  lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(range.start_idx + 1),
+              lines.begin() + static_cast<std::ptrdiff_t>(range.block_end));
+  lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(range.start_idx + 1),
+               next_body.begin(), next_body.end());
 }
 
 }  // namespace
@@ -576,6 +713,10 @@ std::string FormatRoutineTomlSnippet(const std::string& name,
         "start_yaw_rad = " + FormatFixed(start_yaw_rad, kAnglePrecisionDigits) +
         "\n";
   }
+  if (steps.empty()) {
+    out += "steps = []\n";
+    return out;
+  }
   out += "steps = [\n";
   for (const std::string& step : steps) {
     out += "  \"" + EscapeTomlString(step) + "\",\n";
@@ -685,10 +826,8 @@ RoutineTomlPatchResult PatchAutonomousToml(std::string_view original_toml,
   } else {
     const std::vector<std::string> snip_lines = SplitLines(snippet);
     if (range.found) {
-      lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(range.start_idx),
-                  lines.begin() + static_cast<std::ptrdiff_t>(range.block_end));
-      lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(range.start_idx),
-                   snip_lines.begin(), snip_lines.end());
+      PatchRoutineSectionInPlace(lines, range, target_header, is_rename,
+                                 snip_lines);
     } else {
       while (!lines.empty() && lines.back().empty()) lines.pop_back();
       if (!lines.empty()) lines.emplace_back();
