@@ -224,7 +224,7 @@ class ClassifyChangesTest(unittest.TestCase):
     def test_frc_tree_classification_and_fail_closed(self) -> None:
         cases = (
             (
-                "frc/drivetrain/drivetrain.cc",
+                "frc/drivetrain/swerve_drivetrain.cc",
                 {
                     "rio_adapter": False,
                     "rio_in_the_loop": True,

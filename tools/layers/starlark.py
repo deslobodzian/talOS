@@ -11,8 +11,10 @@ import re
 
 if __package__ and "." in __package__:
     from .. import build_ast_eval as _build_ast_eval
+    from .policy import NODE_GENERATORS, STARLARK_BASENAMES, SourceViolation
 else:
     import build_ast_eval as _build_ast_eval
+    from layers.policy import NODE_GENERATORS, STARLARK_BASENAMES, SourceViolation
 
 
 STARLARK_COPT_JOINED_RE = re.compile(r"^--?(?:include|imacros)=?(.+)$")
@@ -853,3 +855,51 @@ def verify_cli_envelope_files(cli_paths, cpp_files, starlark_trees):
         else:
             verified.add(path)
     return frozenset(verified), errors
+
+
+def scan_frc_library_only_nodes(path, tree):
+    """Enforces that `frc/` stays library-only: BUILD files under `frc/` may
+    never declare non-testonly talOS node rules (`talos_cc_node`,
+    `talos_py_node`, `talos_cc_shared_node`). Production robot nodes belong in
+    each robot repository; `testonly = True` fixture nodes stay allowed for
+    in-repo integration tests."""
+    if not path.startswith("frc/") or posixpath.basename(path) not in STARLARK_BASENAMES:
+        return []
+    node_names = set(NODE_GENERATORS)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "load":
+            for kw in node.keywords:
+                if (kw.arg and isinstance(kw.value, ast.Constant)
+                        and kw.value.value in NODE_GENERATORS):
+                    node_names.add(kw.arg)
+    # Track simple aliases (`n = talos_cc_node`).
+    for stmt in getattr(tree, "body", ()):
+        if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)
+                and isinstance(stmt.value, ast.Name)
+                and stmt.value.id in node_names):
+            node_names.add(stmt.targets[0].id)
+
+    violations = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        callee_name = None
+        if isinstance(node.func, ast.Name):
+            callee_name = node.func.id
+        elif isinstance(node.func, ast.Attribute):
+            callee_name = node.func.attr
+        if callee_name not in node_names:
+            continue
+        is_testonly = any(
+            kw.arg == "testonly"
+            and isinstance(kw.value, ast.Constant)
+            and kw.value.value is True
+            for kw in node.keywords)
+        if not is_testonly:
+            violations.append(SourceViolation(
+                path, node.lineno, "frc-production-node",
+                f"declares non-testonly `{callee_name}` under `frc/` "
+                f"(`frc/` provides reusable libraries only; production robot "
+                f"nodes belong in robot repositories)"))
+    return violations

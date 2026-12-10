@@ -244,6 +244,37 @@ class CliAllowlistTest(unittest.TestCase):
             1, buf.getvalue(),
         )
 
+    # REQ-CONTRACT-15: frc/ exposes libraries only (no non-testonly node rules).
+    def test_frc_forbids_non_testonly_node_rules(self):
+        # testonly = True fixture nodes remain permitted.
+        failures, out = _run({
+            "frc/integration/BUILD": (
+                'load("//talOS/build:contract.bzl", "talos_cc_node", "talos_py_node")\n'
+                'talos_cc_node(name = "drv", testonly = True, srcs = ["drv.cc"], node_name = "drivetrain")\n'
+                'talos_py_node(name = "pe", testonly = True, main = "pe.py", class_name = "PE", node_name = "pe")\n'
+            ),
+            "frc/integration/drv.cc": "int x = 0;\n",
+            "frc/integration/pe.py": "class PE: pass\n",
+        })
+        self.assertEqual(failures, 0, out)
+
+        # Production talos_cc_node / talos_py_node / aliased load fail closed.
+        for label, build_text in (
+            ("cc_node",
+             'load("//talOS/build:contract.bzl", "talos_cc_node")\n'
+             'talos_cc_node(name = "node", srcs = ["d.cc"], node_name = "d")\n'),
+            ("py_node_false",
+             'load("//talOS/build:contract.bzl", "talos_py_node")\n'
+             'talos_py_node(name = "node", testonly = False, main = "p.py", class_name = "P", node_name = "p")\n'),
+            ("aliased_load",
+             'load("//talOS/build:contract.bzl", my_node = "talos_cc_node")\n'
+             'my_node(name = "node", srcs = ["d.cc"], node_name = "d")\n'),
+        ):
+            with self.subTest(label=label):
+                failures, out = _run({"frc/drivetrain/BUILD": build_text})
+                self.assertEqual(failures, 1, out)
+                self.assertIn("non-testonly", out)
+
 
 if __name__ == "__main__":
     unittest.main()

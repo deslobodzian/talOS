@@ -1,6 +1,6 @@
-# Drivetrain Node
+# Swerve Drivetrain Library
 
-Four-module, robot-relative swerve control with separate processes:
+Reusable four-module, robot-relative swerve building blocks (`//frc/drivetrain:swerve_drivetrain`, `field_frame_slew`, `signal_anchor`, and `//frc/drivetrain:messages`). Compose `drivetrain::SwerveDrivetrain` inside your robot repository's drivetrain node (no production `talos_cc_node` lives under `frc/`):
 
 ```text
 ChassisTarget publisher -> drivetrain node -> hardware bridge -> RoboRIO
@@ -104,9 +104,16 @@ compensation takes away the damping the drive loop gave the azimuth.
 
 ## Code
 
-- [`drivetrain.h`](drivetrain.h): the node, a `talos::Node` class with eight
-  `talos::Motor`s and the Pigeon (`drivetrain_imu`); `drivetrain.cc` is
-  `TALOS_NODE`.
+- [`swerve_drivetrain.h`](swerve_drivetrain.h) / [`swerve_drivetrain.cc`](swerve_drivetrain.cc):
+  `drivetrain::SwerveDrivetrain`, a reusable hardware/kinematics component with
+  eight `talos::Motor`s, four `talos::CANcoder`s, and a `talos::Gyro`
+  (`drivetrain_imu` by default). Exposes `Sample()`, `Drive()`, `LockX()`,
+  `SetModuleStates()`, and `Stop()` for composition inside a robot's drivetrain
+  node (see [`../integration/drivetrain_fixture.cc`](../integration/drivetrain_fixture.cc)).
+- [`field_frame_slew.h`](field_frame_slew.h): pure field-frame linear and
+  angular acceleration slew limiter (`FieldFrameSlewLimiter`).
+- [`signal_anchor.h`](signal_anchor.h): `ContinuousAnchor`, `SteerTurnTracker`,
+  and `MeasurementWindow` for reset-safe odometry and bounded measurement skew.
 - [`../kinematics/swerve.h`](../kinematics/swerve.h): inverse and full
   least-squares forward kinematics (including off-center layouts), using
   `talos::geometry::SO2` for principal-valued steering deltas and

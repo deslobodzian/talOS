@@ -1,3 +1,5 @@
+#include "frc/driver/teleop_drive.h"
+
 #include <gtest/gtest.h>
 
 #include <chrono>
@@ -14,7 +16,6 @@
 
 #include "drivetrain/drive_message_generated.h"
 #include "drivetrain/topics.h"
-#include "frc/driver/driver.h"
 #include "talOS/devices/testing.h"
 #include "talOS/driver_station/driver_station.h"
 #include "talOS/node/allocation_probe.h"
@@ -22,6 +23,39 @@
 
 namespace driver {
 namespace {
+
+// Minimal robot-node composition around TeleopDrive for unit tests.
+class Driver {
+ public:
+  explicit Driver(talos::Node& node)
+      : drive_{node},
+        rezero_button_id_{
+            ValidateJoystickButtonParam(node, "rezero_button_id", 1)},
+        chassis_{node, "drivetrain", "teleop", drive_.arming()},
+        ds_{node, [this] { OnDriver(); }} {}
+
+  void update() { drive_.OnTick(ds_.connected()).Apply(chassis_); }
+
+ private:
+  void OnDriver() {
+    const talos::Joystick stick = ds_.joystick(0);
+    drive_
+        .Step({
+            .ds_enabled = ds_.enabled(),
+            .ds_teleop = ds_.teleop(),
+            .stick_connected = stick.connected(),
+            .stick = {-stick.axis(1), -stick.axis(0), -stick.axis(2)},
+            .rezero_pressed =
+                rezero_button_id_ > 0 && stick.button(rezero_button_id_),
+        })
+        .Apply(chassis_);
+  }
+
+  TeleopDrive drive_;
+  int rezero_button_id_;
+  talos::TargetLane<drivetrain::ChassisTarget> chassis_;
+  talos::DriverStation ds_;
+};
 
 using namespace std::chrono_literals;
 using talos::testing::LatestTarget;
@@ -783,6 +817,85 @@ TEST(Driver, UpdateDoesNotAllocate) {
   // The window held lane writes, and the lane still drives.
   EXPECT_GT(harness.chassis_count(), before);
   EXPECT_TRUE(harness.chassis_active());
+}
+
+// Verifies per-packet slow-mode scaling, omega override, robot-relative
+// override, and fail-closed release on non-finite override.
+// REQ-SAFE-13
+TEST(Driver, TeleopDriveSupportsSlowModeAndOverrides) {
+  struct CustomDriver {
+    explicit CustomDriver(talos::Node& node)
+        : drive_{node, {.translation_exponent = 2.0}},
+          chassis_{node, "drivetrain", "teleop", drive_.arming()},
+          ds_{node, [this] { OnDriver(); }} {}
+    void update() { drive_.OnTick(ds_.connected()).Apply(chassis_); }
+    void OnDriver() {
+      const talos::Joystick stick = ds_.joystick(0);
+      drive_
+          .Step({
+              .ds_enabled = ds_.enabled(),
+              .ds_teleop = ds_.teleop(),
+              .stick_connected = stick.connected(),
+              .stick = {-stick.axis(1), -stick.axis(0), -stick.axis(2)},
+              .linear_scale = linear_scale,
+              .field_oriented_override = field_override,
+              .omega_override_radps = omega_override,
+          })
+          .Apply(chassis_);
+    }
+    double linear_scale{1.0};
+    std::optional<bool> field_override;
+    std::optional<double> omega_override;
+    TeleopDrive drive_;
+    talos::TargetLane<drivetrain::ChassisTarget> chassis_;
+    talos::DriverStation ds_;
+  };
+
+  Sim sim = Sim::FromToml(R"(
+[robot]
+period_us = 5000
+command_timeout_us = 100000
+
+[subsystems.mechanism.motors.unused]
+can_id = 1
+
+[subsystems.driver]
+period_us = 20000
+deadband_frac = 0.05
+field_oriented = true
+heading_hold_radps = 4.0
+)");
+  auto& custom = sim.add<CustomDriver>("driver");
+  SimHardware hw{sim};
+  sim.publish(
+      drivetrain::topics::kState,
+      drivetrain::DrivetrainState{
+          0, true, true, true, 0, 0, 0, kQuarterTurnRad, {}, {}, {}, {}});
+  hw.set_driver_station(DsState(kTeleopEnabled, Stick(0, 0, 0)));
+  sim.step(20ms);
+
+  // Robot-relative override + 50% slow mode + clamped omega override.
+  custom.linear_scale = 0.5;
+  custom.field_override = false;
+  custom.omega_override = 2.5;
+  hw.set_driver_station(DsState(kTeleopEnabled, Stick(0, -1.0f, 0)));
+  sim.step(20ms);
+  const auto lane =
+      LatestTarget<drivetrain::ChassisTarget>(sim, "drivetrain", "teleop");
+  ASSERT_TRUE(lane.has_value());
+  EXPECT_NE(lane->active, 0);
+  EXPECT_NEAR(lane->message.vx_mps(), 0.5 * kMaxLinear, 1e-9);
+  EXPECT_NEAR(lane->message.vy_mps(), 0.0, 1e-9);
+  EXPECT_NEAR(lane->message.omega_radps(), 2.5, 1e-9);
+
+  // Non-finite omega override fails closed and releases the lane.
+  custom.omega_override = std::numeric_limits<double>::quiet_NaN();
+  hw.set_driver_station(DsState(kTeleopEnabled, Stick(0, -1.0f, 0)));
+  sim.step(20ms);
+  const auto released =
+      LatestTarget<drivetrain::ChassisTarget>(sim, "drivetrain", "teleop");
+  ASSERT_TRUE(released.has_value());
+  EXPECT_EQ(released->active, 0);
 }
 
 }  // namespace

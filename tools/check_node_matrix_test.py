@@ -92,6 +92,8 @@ class CheckNodeMatrixTest(unittest.TestCase):
                 # examples/superstructure: the Motor is the block's.
                 (["talos::mechanisms::PositionMechanism lift_;\n"],
                  "actuator"),
+                # frc/drivetrain: SwerveDrivetrain owns the module motors.
+                (["drivetrain::SwerveDrivetrain swerve_;\n"], "actuator"),
                 # C++ that names the device without `talos::` in front.
                 (["using namespace talos;\nMotor motor_;\n"], "actuator"),
                 (["namespace t = talos;\nt::PwmOutput light_;\n"],

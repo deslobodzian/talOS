@@ -14,8 +14,10 @@
 #include <stdexcept>
 #include <string>
 
-#include "frc/driver/driver.h"
-#include "frc/drivetrain/drivetrain.h"
+#include "drivetrain/drive_message_generated.h"
+#include "drivetrain/topics.h"
+#include "frc/driver/teleop_drive.h"
+#include "frc/drivetrain/swerve_drivetrain.h"
 #include "rules_cc/cc/runfiles/runfiles.h"
 #include "talOS/configuration/config_parser.h"
 #include "talOS/devices/testing.h"
@@ -30,6 +32,63 @@ using namespace std::chrono_literals;
 using talos::testing::Sim;
 using talos::testing::SimHardware;
 namespace ds = talos::driver_station;
+
+// Thin robot-style nodes composing frc/driver and frc/drivetrain libraries.
+class Driver {
+ public:
+  explicit Driver(talos::Node& node)
+      : drive_{node},
+        rezero_button_id_{
+            driver::ValidateJoystickButtonParam(node, "rezero_button_id", 1)},
+        chassis_{node, "drivetrain", "teleop", drive_.arming()},
+        ds_{node, [this] { OnDriver(); }} {}
+
+  void update() { drive_.OnTick(ds_.connected()).Apply(chassis_); }
+
+ private:
+  void OnDriver() {
+    const talos::Joystick stick = ds_.joystick(0);
+    drive_
+        .Step({
+            .ds_enabled = ds_.enabled(),
+            .ds_teleop = ds_.teleop(),
+            .stick_connected = stick.connected(),
+            .stick = {-stick.axis(1), -stick.axis(0), -stick.axis(2)},
+            .rezero_pressed =
+                rezero_button_id_ > 0 && stick.button(rezero_button_id_),
+        })
+        .Apply(chassis_);
+  }
+
+  driver::TeleopDrive drive_;
+  int rezero_button_id_;
+  talos::TargetLane<drivetrain::ChassisTarget> chassis_;
+  talos::DriverStation ds_;
+};
+
+class Drivetrain {
+ public:
+  explicit Drivetrain(talos::Node& node)
+      : swerve_{node},
+        target_{node},
+        state_{node.publish<drivetrain::DrivetrainState>(
+            drivetrain::topics::kState)} {}
+
+  void update() {
+    const drivetrain::DrivetrainState& state = swerve_.Sample();
+    if (const drivetrain::ChassisTarget* target = target_.get()) {
+      swerve_.Drive(*target);
+    } else {
+      swerve_.Stop();
+    }
+    state_.send(state);
+  }
+
+ private:
+  drivetrain::SwerveDrivetrain swerve_;
+  talos::Target<drivetrain::ChassisTarget> target_;
+  talos::Publisher<drivetrain::DrivetrainState> state_;
+};
 
 ds::JoystickData Stick(float axis0, float axis1, float axis2) {
   ds::JoystickData stick{};
@@ -85,9 +144,8 @@ class TeleopChain : public ::testing::Test {
   }
 
   Sim sim{RobotConfig()};
-  driver::Driver& driver_node = sim.add<driver::Driver>("driver");
-  drivetrain::Drivetrain& drivetrain_node =
-      sim.add<drivetrain::Drivetrain>("drivetrain");
+  Driver& driver_node = sim.add<Driver>("driver");
+  Drivetrain& drivetrain_node = sim.add<Drivetrain>("drivetrain");
   SimHardware hw{sim};
   const drivetrain::SwerveGeometry geometry = drivetrain::BuildSwerveGeometry(
       talos::config::ParseRobotConfig(RobotConfig()), "drivetrain");

@@ -3,7 +3,6 @@
 # while the robot is disabled.
 [subsystem]
 name = "pose_estimator"
-node = "//frc/pose_estimator:node"
 critical = false
 period_us = 20000
 backend = "factor_graph"

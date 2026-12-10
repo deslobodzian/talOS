@@ -40,6 +40,7 @@ from .starlark import (
     _is_empty_starlark_includes,
     _is_safe_starlark_kwargs_dict,
     _resolve_build_label,
+    scan_frc_library_only_nodes,
     verify_cli_envelope_files,
 )
 
@@ -834,6 +835,10 @@ def run_source_checks(files, read, exempt_cli_files=None, out=sys.stdout,
             failures += 1
             print(f"VIOLATION {violation.path}:{violation.line}: "
                   f"{violation.detail} (RULES.md 2 / REQ-SAFE-27)", file=out)
+        for violation in scan_frc_library_only_nodes(path, tree):
+            failures += 1
+            print(f"VIOLATION {violation.path}:{violation.line}: "
+                  f"{violation.detail} (REQ-CONTRACT-15)", file=out)
 
     for path, allowed_headers in sorted(exempt_cli_files.items()):
         if not allowed_headers:

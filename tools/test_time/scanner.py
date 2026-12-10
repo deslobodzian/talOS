@@ -20,8 +20,16 @@ NODE_ROOTS = ("bench/", "examples/", "frc/", "tools/scaffold_testdata/")
 # A top-level directory holding this file is an in-tree robot, the layout
 # `new_robot` writes, and a node root too (check_layers.robot_roots).
 ROBOT_CONFIG = "main_processor/configuration/robot.toml"
-# Framework nodes: packages outside NODE_ROOTS whose sources are node code.
-FRAMEWORK_NODE_PACKAGES = ("talOS/teleop", "talOS/telemetry")
+# Framework nodes and real-time FRC component libraries whose non-test sources
+# execute inside robot node ticks and stay subject to NODE_TIME_PATTERNS
+# (no wall clock, sleep, randomness, blocking I/O, or locks).
+FRAMEWORK_NODE_PACKAGES = (
+    "talOS/teleop",
+    "talOS/telemetry",
+    "frc/driver",
+    "frc/drivetrain",
+    "frc/pose_estimator",
+)
 STUDIO_TESTS = "studio/tests/"
 NODE_MACRO_NAMES = frozenset({
     "talos_cc_node",

@@ -607,7 +607,7 @@ class PoseEstimator:
         self.drive_sample = None
         # Whether the last published estimate had valid=True, and whether a
         # newly integrated sample since then jumped past drivetrain_timeout_ns
-        # (past drivetrain.h's kMaxBridgedGapNs, where gap travel was dropped).
+        # (past signal_anchor.h's kDefaultMaxBridgedGapNs, where gap travel was dropped).
         self.last_valid = False
         self.gap_invalidated = False
         self.checked_ns = 0
@@ -794,7 +794,7 @@ class PoseEstimator:
         one at least an update period older, else the oldest since the last
         start or reset) stays within the wheel speed and yaw rate limits.
         Judged over at least one update period (update_period_ns; 20 ms on
-        the robot, equal to drivetrain.h's kMaxMeasurementSkewNs at this
+        the robot, equal to signal_anchor.h's kDefaultMaxMeasurementSkewNs at this
         period), as when one sample was integrated per tick:
         sample_time_ns is a state's oldest reading and a wheel may be read
         up to the drivetrain's skew bound later, so between two 5 ms states
@@ -810,7 +810,7 @@ class PoseEstimator:
                 break
         reference_ns, reference_yaw, reference_positions = reference
         # Floor dt at one update period (update_period_ns; 20 ms on the
-        # robot, equal to drivetrain.h's kMaxMeasurementSkewNs at this
+        # robot, equal to signal_anchor.h's kDefaultMaxMeasurementSkewNs at this
         # period, and the same window steady state uses) so a microsecond
         # sample_time_ns advance right after start or reset is judged by
         # the same budget as steady state.

@@ -10,20 +10,38 @@ cc_library(
     deps = ["//talOS/geometry"],
 )
 
-# Swerve kinematics on talOS geometry, with module locations read from config.
+# Pure four-module swerve kinematics, unit conversions, and coaxial steer
+# coupling math (no talOS/node, devices, or config dependencies).
 cc_library(
-    name = "swerve",
-    hdrs = [
-        "geometry.h",
-        "swerve.h",
-    ],
+    name = "swerve_kinematics",
+    hdrs = ["swerve.h"],
     visibility = ["//visibility:public"],
     deps = [
         ":swerve_module",
+        "//talOS/geometry",
+    ],
+)
+
+# Loads and validates [subsystems.<name>.geometry] into SwerveGeometry.
+cc_library(
+    name = "swerve_geometry",
+    hdrs = ["geometry.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":swerve_kinematics",
         "//talOS/configuration",
         "//talOS/devices",
-        "//talOS/geometry",
         "//talOS/node",
+    ],
+)
+
+# Convenience umbrella exporting both pure swerve kinematics and config loading.
+cc_library(
+    name = "swerve",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":swerve_geometry",
+        ":swerve_kinematics",
     ],
 )
 

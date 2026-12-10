@@ -606,7 +606,7 @@ class EstimatorTest(EstimatorTestCase):
         """Right after startup or a rejected step, the plausibility window
         holds only the baseline sample. A 1 us advance in sample_time_ns
         (oldest reading changing under CAN skew) with realistic wheel travel
-        (6.75 cm: 15 ms catch-up at 4.5 m/s, inside drivetrain.h's 20 ms
+        (6.75 cm: 15 ms catch-up at 4.5 m/s, inside signal_anchor.h's 20 ms
         skew bound and under the 20 cm update-period limit) must be accepted
         rather than rejected and cascading into invalid estimates, while
         genuine single-sample and cumulative jumps within the update period

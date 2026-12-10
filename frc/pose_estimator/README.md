@@ -1,10 +1,13 @@
 # pose_estimator
 
-Field pose estimator for a swerve robot: swerve odometry from
-`/drivetrain/state`, corrected by camera pose observations, published every
-tick (20 ms) as `geometry.PoseEstimate` on `/pose_estimator/state`. Python
-(`talos_py_node`); it owns no devices and keeps estimating while the robot is
-disabled. Telemetry draws it through `[studio] pose_topic`.
+Field pose estimator library (`//frc/pose_estimator:pose_estimator`) for a
+swerve robot: swerve odometry from `/drivetrain/state`, corrected by camera
+pose observations, published every tick (20 ms) as `geometry.PoseEstimate` on
+`/pose_estimator/state`. Wrap `frc.pose_estimator.pose_estimator.PoseEstimator`
+in a thin `talos_py_node` inside your robot repository (see
+[`../integration/pose_estimator_fixture.py`](../integration/pose_estimator_fixture.py));
+it owns no devices and keeps estimating while the robot is disabled. Telemetry
+draws it through `[studio] pose_topic`.
 
 ## Inputs and output
 
@@ -168,7 +171,7 @@ are most of a cold probe's time.
   a sample exactly that old is still valid), a drivetrain state,
   usable or not, published within that timeout, and no catch-up sample on
   that tick jumping more than `drivetrain_timeout_us` past the held sample
-  while valid (past [drivetrain.h](../drivetrain/drivetrain.h)'s
+  while valid (past [signal_anchor.h](../drivetrain/signal_anchor.h)'s
   `kMaxBridgedGapNs`, where gap travel was re-anchored; the tick publishes
   invalid and drops the held sample until a newer usable sample arrives,
   releasing autonomous cleanly). A state with nothing usable (invalid modules

@@ -1,0 +1,259 @@
+#include <gtest/gtest.h>
+
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <limits>
+#include <numbers>
+#include <optional>
+#include <stdexcept>
+#include <string>
+
+#include "drivetrain/drive_message_generated.h"
+#include "drivetrain/topics.h"
+#include "frc/drivetrain/field_frame_slew.h"
+#include "frc/drivetrain/signal_anchor.h"
+#include "frc/drivetrain/swerve_drivetrain.h"
+#include "rules_cc/cc/runfiles/runfiles.h"
+#include "talOS/configuration/config_parser.h"
+#include "talOS/devices/testing.h"
+#include "talOS/node/testing.h"
+
+namespace drivetrain {
+namespace {
+
+using namespace std::chrono_literals;
+using talos::hardware::Mode;
+using talos::testing::Sim;
+using talos::testing::SimHardware;
+namespace ds = talos::driver_station;
+
+constexpr double kQuarterTurnRad = std::numbers::pi / 2.0;
+constexpr double kEighthTurnRot = 0.125;
+
+std::string ConfigPath() {
+  std::string error;
+  std::unique_ptr<rules_cc::cc::runfiles::Runfiles> runfiles(
+      rules_cc::cc::runfiles::Runfiles::CreateForTest(BAZEL_CURRENT_REPOSITORY,
+                                                      &error));
+  const char* location = std::getenv("TALOS_TEST_CONFIG");
+  if (!runfiles || location == nullptr) {
+    throw std::runtime_error("runfile unavailable: " + error);
+  }
+  return runfiles->Rlocation(location);
+}
+
+// --- FieldFrameSlewLimiter --------------------------------------------------
+
+TEST(FieldFrameSlewLimiter, RejectsNegativeOrNonFiniteLimits) {
+  EXPECT_THROW(FieldFrameSlewLimiter(-1.0, 0.0), std::invalid_argument);
+  EXPECT_THROW(FieldFrameSlewLimiter(0.0, -0.5), std::invalid_argument);
+  EXPECT_THROW(
+      FieldFrameSlewLimiter(std::numeric_limits<double>::quiet_NaN(), 0.0),
+      std::invalid_argument);
+  EXPECT_THROW(
+      FieldFrameSlewLimiter(0.0, std::numeric_limits<double>::infinity()),
+      std::invalid_argument);
+}
+
+TEST(FieldFrameSlewLimiter, PreservesConstantFieldVelocityWhileRotating) {
+  // Constant field +X velocity of 2 m/s while rotating CCW by 90 deg in one
+  // step: expressed in the new robot frame, the previous velocity is (0, -2).
+  // Requesting (0, -2) in the new robot frame requires zero field acceleration.
+  FieldFrameSlewLimiter slew{4.0, 0.0};
+  const auto first = slew.Step({2.0, 0.0, 0.0}, 0.0, 1.0);
+  ASSERT_TRUE(first.has_value());
+  EXPECT_NEAR(first->vx_mps, 2.0, 1e-12);
+  EXPECT_NEAR(first->vy_mps, 0.0, 1e-12);
+
+  const auto rotated = slew.Step({0.0, -2.0, 0.0}, kQuarterTurnRad, 0.005);
+  ASSERT_TRUE(rotated.has_value());
+  EXPECT_NEAR(rotated->vx_mps, 0.0, 1e-12);
+  EXPECT_NEAR(rotated->vy_mps, -2.0, 1e-12);
+}
+
+TEST(FieldFrameSlewLimiter, LimitsLinearVectorMagnitudeAndResetsOnNonFinite) {
+  FieldFrameSlewLimiter slew{10.0, 20.0};
+  const auto step = slew.Step({3.0, 4.0, 10.0}, 0.0, 0.1);
+  ASSERT_TRUE(step.has_value());
+  // Vector limit = 1.0 m/s along (3/5, 4/5).
+  EXPECT_NEAR(step->vx_mps, 0.6, 1e-12);
+  EXPECT_NEAR(step->vy_mps, 0.8, 1e-12);
+  EXPECT_NEAR(step->omega_radps, 2.0, 1e-12);
+
+  const auto bad =
+      slew.Step({std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0}, 0.0, 0.1);
+  EXPECT_FALSE(bad.has_value());
+  EXPECT_EQ(slew.commanded().vx_mps, 0.0);
+  EXPECT_EQ(slew.commanded().vy_mps, 0.0);
+  EXPECT_EQ(slew.commanded().omega_radps, 0.0);
+}
+
+// --- ContinuousAnchor / SteerTurnTracker / MeasurementWindow ----------------
+
+TEST(SignalAnchor, ReanchorsOnResetGapOrRateJump) {
+  ContinuousAnchor anchor{.max_rate = 10.0};
+  double v = anchor.Publish(5.0, 0.0, 10'000'000, 0, 0.005);
+  EXPECT_DOUBLE_EQ(v, 5.0);
+
+  // Normal step: +0.05 in 5 ms (rate 10/s) passes.
+  v = anchor.Publish(5.05, v, 15'000'000, 0, 0.005);
+  EXPECT_NEAR(v, 5.05, 1e-12);
+
+  // Device reset drops raw counter back to 0.0 -> output holds continuous 5.05.
+  v = anchor.Publish(0.0, v, 20'000'000, 1, 0.005);
+  EXPECT_NEAR(v, 5.05, 1e-12);
+
+  // Subsequent travel after reset adds onto 5.05.
+  v = anchor.Publish(0.04, v, 25'000'000, 1, 0.005);
+  EXPECT_NEAR(v, 5.09, 1e-12);
+
+  // Gap > 100 ms re-anchors instead of jumping.
+  v = anchor.Publish(2.0, v, 200'000'000, 1, 0.005);
+  EXPECT_NEAR(v, 5.09, 1e-12);
+}
+
+TEST(SignalAnchor, SteerTurnTrackerUnwrapsAcrossWrapBoundary) {
+  SteerTurnTracker tracker;
+  tracker.Observe(0.45);
+  EXPECT_DOUBLE_EQ(tracker.turns, 0.0);
+  // Crossing +0.5 -> -0.45 is +0.10 rotations, not -0.90.
+  tracker.Observe(-0.45);
+  EXPECT_NEAR(tracker.turns, 0.10, 1e-12);
+  // Non-finite samples are ignored.
+  tracker.Observe(std::numeric_limits<double>::quiet_NaN());
+  EXPECT_NEAR(tracker.turns, 0.10, 1e-12);
+}
+
+TEST(SignalAnchor, MeasurementWindowRejectsFutureStaleAndSkewedSamples) {
+  constexpr std::int64_t kNowNs = 100'000'000;
+  MeasurementWindow ok{kNowNs};
+  ok.Add(90'000'000);
+  ok.Add(95'000'000);
+  EXPECT_TRUE(ok.Valid());
+  EXPECT_EQ(ok.oldest_ns, 90'000'000);
+
+  MeasurementWindow skewed{kNowNs};
+  skewed.Add(60'000'000);
+  skewed.Add(90'000'000);
+  EXPECT_FALSE(skewed.Valid());
+
+  MeasurementWindow stale{kNowNs};
+  stale.Add(40'000'000);
+  EXPECT_FALSE(stale.Valid());
+
+  MeasurementWindow future{kNowNs};
+  future.Add(101'000'000);
+  EXPECT_FALSE(future.Valid());
+
+  MeasurementWindow missing{kNowNs};
+  missing.Add(std::nullopt);
+  EXPECT_FALSE(missing.Valid());
+}
+
+// --- SwerveDrivetrain custom modes (LockX, SetModuleStates, auto-reset) -----
+
+class ModeTestDrivetrain {
+ public:
+  explicit ModeTestDrivetrain(talos::Node& node)
+      : swerve_{node}, target_{node} {}
+
+  void update() {
+    swerve_.Sample();
+    const ChassisTarget* target = target_.get();
+    if (lock_x && target != nullptr) {
+      swerve_.LockX();
+    } else if (direct_states && target != nullptr) {
+      swerve_.SetModuleStates(*direct_states);
+    } else if (drive_when_target && target != nullptr) {
+      swerve_.Drive(*target);
+    }
+    // Intentionally omits Stop() when target is null to verify SwerveDrivetrain
+    // automatically resets its slew ramp on idle ticks.
+  }
+
+  bool lock_x{false};
+  bool drive_when_target{true};
+  std::optional<std::array<ModuleState, kModuleCount>> direct_states;
+  SwerveDrivetrain swerve_;
+  talos::Target<ChassisTarget> target_;
+};
+
+// REQ-SAFE-07
+TEST(SwerveDrivetrainModes, LockXPointsAllFourWheelsRadiallyAtZeroSpeed) {
+  Sim sim{ConfigPath()};
+  auto& node = sim.add<ModeTestDrivetrain>("drivetrain");
+  SimHardware hw{sim};
+  const SwerveGeometry geometry = BuildSwerveGeometry(
+      talos::config::ParseRobotConfig(ConfigPath()), "drivetrain");
+
+  hw.enable();
+  hw.set_driver_station(talos::testing::DsPacket(ds::kEnabled | ds::kTeleop));
+  sim.step(10ms);
+  node.lock_x = true;
+  talos::testing::PublishTarget(sim, "drivetrain", "teleop",
+                                ChassisTarget{0.0, 0.0, 0.0});
+  sim.step(20ms);
+
+  // testdata order: back_left (-0.3,+0.3), back_right (-0.3,-0.3),
+  // front_left (+0.3,+0.3), front_right (+0.3,-0.3).
+  // Shortest path from 0 rot puts BL/FR at -0.125 rot and BR/FL at +0.125 rot.
+  const std::array<double, kModuleCount> expected_rot = {
+      -kEighthTurnRot, kEighthTurnRot, kEighthTurnRot, -kEighthTurnRot};
+  for (std::size_t i = 0; i < kModuleCount; ++i) {
+    const auto drive =
+        hw.motor_request("drivetrain", geometry.modules[i].drive);
+    const auto steer =
+        hw.motor_request("drivetrain", geometry.modules[i].steer);
+    EXPECT_EQ(drive.mode, Mode::kVelocity) << geometry.modules[i].name;
+    EXPECT_NEAR(drive.demand, 0.0, 1e-12) << geometry.modules[i].name;
+    EXPECT_EQ(steer.mode, Mode::kPosition) << geometry.modules[i].name;
+    EXPECT_NEAR(steer.demand, expected_rot[i], 1e-12)
+        << geometry.modules[i].name;
+  }
+}
+
+// REQ-SAFE-04
+TEST(SwerveDrivetrainModes, SetModuleStatesCommandsDirectAndRejectsNonFinite) {
+  Sim sim{ConfigPath()};
+  auto& node = sim.add<ModeTestDrivetrain>("drivetrain");
+  SimHardware hw{sim};
+  const SwerveGeometry geometry = BuildSwerveGeometry(
+      talos::config::ParseRobotConfig(ConfigPath()), "drivetrain");
+
+  hw.enable();
+  hw.set_driver_station(talos::testing::DsPacket(ds::kEnabled | ds::kTeleop));
+  sim.step(10ms);
+  node.direct_states = std::array<ModuleState, kModuleCount>{
+      ModuleState{3.0, 0.1}, ModuleState{4.0, 0.2}, ModuleState{5.0, -0.1},
+      ModuleState{6.0, -0.2}};
+  talos::testing::PublishTarget(sim, "drivetrain", "teleop",
+                                ChassisTarget{0.0, 0.0, 0.0});
+  sim.step(20ms);
+
+  for (std::size_t i = 0; i < kModuleCount; ++i) {
+    const auto drive =
+        hw.motor_request("drivetrain", geometry.modules[i].drive);
+    const auto steer =
+        hw.motor_request("drivetrain", geometry.modules[i].steer);
+    EXPECT_EQ(drive.mode, Mode::kVelocity);
+    EXPECT_NEAR(drive.demand, (*node.direct_states)[i].drive_rps, 1e-12);
+    EXPECT_EQ(steer.mode, Mode::kPosition);
+    EXPECT_NEAR(steer.demand, (*node.direct_states)[i].steer_rot, 1e-12);
+  }
+
+  // A single non-finite module setpoint fails closed for the entire drivetrain.
+  (*node.direct_states)[2].drive_rps = std::numeric_limits<double>::quiet_NaN();
+  talos::testing::PublishTarget(sim, "drivetrain", "teleop",
+                                ChassisTarget{0.0, 0.0, 0.0});
+  sim.step(20ms);
+  for (std::size_t i = 0; i < kModuleCount; ++i) {
+    EXPECT_EQ(hw.motor_request("drivetrain", geometry.modules[i].drive).mode,
+              Mode::kNeutral);
+    EXPECT_EQ(hw.motor_request("drivetrain", geometry.modules[i].steer).mode,
+              Mode::kNeutral);
+  }
+}
+
+}  // namespace
+}  // namespace drivetrain

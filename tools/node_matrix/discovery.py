@@ -37,10 +37,13 @@ NODES = re.compile(r"^NODES = \[(.*?)\]", re.MULTILINE | re.DOTALL)
 LABEL = re.compile(r'"//([^:"]*):[^"]*"')
 ACTUATORS = r"(?:Motor|DigitalOutput|PwmOutput)"
 MECHANISMS = r"(?:PositionMechanism|VelocityMechanism|RollerWithSensor)"
+FRC_ACTUATORS = r"(?:SwerveDrivetrain)"
 ACTUATOR = (
     re.compile(rf"\btalos(?:::|\.(?:devices\.)?){ACTUATORS}\b"),
     # A talOS/mechanisms block constructs its Motor inside the library.
     re.compile(rf"\btalos(?:::mechanisms::|\.mechanisms\.){MECHANISMS}\b"),
+    # A frc/drivetrain component constructs its Motors inside the library.
+    re.compile(rf"\b(?:drivetrain::)?{FRC_ACTUATORS}\b"),
     # Python: from talos import Motor / from talos.devices import (Motor, ...)
     re.compile(rf"(?:^|;)[ \t]*from\s+talos(?:\.devices)?\s+import\s+"
                rf"(?:\([^)]*|[^\n(]*)\b{ACTUATORS}\b", re.MULTILINE),

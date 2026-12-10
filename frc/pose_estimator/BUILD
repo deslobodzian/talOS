@@ -1,6 +1,6 @@
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
-load("//talOS/build:contract.bzl", "talos_messages", "talos_py_node")
+load("//talOS/build:contract.bzl", "talos_messages")
 
 exports_files(["pose_estimator.py"])
 
@@ -19,15 +19,17 @@ talos_messages(
     deps = ["//talOS/msgs:geometry"],
 )
 
-talos_py_node(
-    name = "node",
-    class_name = "PoseEstimator",
-    main = "pose_estimator.py",
-    node_name = "pose_estimator",
+# Importable swerve pose estimator library (Kalman + GTSAM fixed-lag smoother).
+# Wrap PoseEstimator in a thin talos_py_node inside your robot repository (no
+# production talos_py_node lives in frc/).
+py_library(
+    name = "pose_estimator",
+    srcs = ["pose_estimator.py"],
     visibility = ["//visibility:public"],
     deps = [
         ":messages_py",
         "//frc/drivetrain:messages_py",
+        "//talOS/python:talos",
         "@pypi//gtsam",
         "@pypi//numpy",
         "@pypi//robotpy_wpimath",
@@ -88,11 +90,11 @@ py_test(
     srcs = ["backend_test.py"],
     data = [
         "testdata/robot.toml",
-        ":node",
         ":replay_session_tool",
+        "//frc/integration:pose_estimator_fixture_node",
     ],
     env = {
-        "POSE_ESTIMATOR_BINARY": "$(rlocationpath :node)",
+        "POSE_ESTIMATOR_BINARY": "$(rlocationpath //frc/integration:pose_estimator_fixture_node)",
         "REPLAY_SESSION_TOOL_BINARY": "$(rlocationpath :replay_session_tool)",
     },
     legacy_create_init = False,

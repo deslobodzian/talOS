@@ -1,3 +1,5 @@
+#include "frc/drivetrain/swerve_drivetrain.h"
+
 #include <gtest/gtest.h>
 #include <sys/wait.h>
 
@@ -20,7 +22,7 @@
 #include <utility>
 #include <vector>
 
-#include "frc/drivetrain/drivetrain.h"
+#include "drivetrain/topics.h"
 #include "rules_cc/cc/runfiles/runfiles.h"
 #include "talOS/configuration/config_parser.h"
 #include "talOS/devices/testing.h"
@@ -30,6 +32,30 @@
 
 namespace drivetrain {
 namespace {
+
+// Minimal robot-node composition around SwerveDrivetrain for unit tests.
+class Drivetrain {
+ public:
+  explicit Drivetrain(talos::Node& node)
+      : swerve_{node},
+        target_{node},
+        state_{node.publish<DrivetrainState>(topics::kState)} {}
+
+  void update() {
+    const DrivetrainState& state = swerve_.Sample();
+    if (const ChassisTarget* target = target_.get()) {
+      swerve_.Drive(*target);
+    } else {
+      swerve_.Stop();
+    }
+    state_.send(state);
+  }
+
+ private:
+  SwerveDrivetrain swerve_;
+  talos::Target<ChassisTarget> target_;
+  talos::Publisher<DrivetrainState> state_;
+};
 
 using namespace std::chrono_literals;
 using talos::hardware::Mode;
