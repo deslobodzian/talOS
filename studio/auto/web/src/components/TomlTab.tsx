@@ -45,18 +45,22 @@ export const TomlTab: React.FC<TomlTabProps> = ({
       ? 'Fix routine errors before saving autonomous.toml.'
       : `Preview diff and write ${autonomousTomlPath || 'autonomous.toml'}`;
 
+  const diffBasename =
+    (autonomousTomlPath || 'autonomous.toml').split('/').pop() ??
+    'autonomous.toml';
+
   return (
     <>
-      <div className="section-head">
-        <h2 className="section-title">TOML routine snippet</h2>
-        <div className="btn-row">
+      <div className="section-head toml-section-head">
+        <h2 className="section-title">TOML snippet</h2>
+        <div className="toml-head-actions">
           <button
             type="button"
             className="btn btn-compact"
             onClick={() => void handleCopySnippet()}
             data-testid="copy-toml-button"
           >
-            <IconCopy size={14} />
+            <IconCopy size={13} />
             <span>{copied ? 'Copied' : 'Copy'}</span>
           </button>
           <button
@@ -67,7 +71,7 @@ export const TomlTab: React.FC<TomlTabProps> = ({
             title={saveTitle}
             data-testid="toml-tab-save-button"
           >
-            <IconSave size={14} />
+            <IconSave size={13} />
             <span>Save</span>
           </button>
         </div>
@@ -76,10 +80,14 @@ export const TomlTab: React.FC<TomlTabProps> = ({
         {routineValidation?.toml_snippet ?? '# Select a routine'}
       </pre>
 
-      <div className="section-head">
-        <h2 className="section-title">
-          Unified diff vs. {autonomousTomlPath || 'autonomous.toml'}
-        </h2>
+      <div className="section-head toml-section-head">
+        <h2 className="section-title">Unified diff</h2>
+        <span
+          className="item-meta mono toml-diff-path"
+          title={autonomousTomlPath || 'autonomous.toml'}
+        >
+          {diffBasename}
+        </span>
       </div>
       <pre className="code-block" data-testid="toml-diff">
         {diffLines.map((line, i) => {

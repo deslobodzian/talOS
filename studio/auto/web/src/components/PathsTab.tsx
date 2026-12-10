@@ -12,9 +12,7 @@ import type {
   SpatialZone,
 } from '../types';
 import {
-  IconCopy,
   IconDownload,
-  IconEdit,
   IconPlus,
   IconTrash,
   IconUpload,
@@ -100,14 +98,15 @@ export const PathsTab: React.FC<PathsTabProps> = ({
         <span className="item-meta">{paths.length}</span>
       </div>
 
-      <div className="btn-row">
+      <div className="paths-crud-grid">
         <button
           type="button"
           className="btn btn-compact"
           onClick={onCreatePath}
+          title="Create new path"
           data-testid="new-path-button"
         >
-          <IconPlus size={14} />
+          <IconPlus size={13} />
           <span>New</span>
         </button>
         <button
@@ -117,7 +116,6 @@ export const PathsTab: React.FC<PathsTabProps> = ({
           title="Duplicate active path"
           data-testid="duplicate-path-button"
         >
-          <IconCopy size={14} />
           <span>Dup</span>
         </button>
         <button
@@ -132,12 +130,11 @@ export const PathsTab: React.FC<PathsTabProps> = ({
           }
           data-testid="rename-path-button"
         >
-          <IconEdit size={14} />
           <span>Rename</span>
         </button>
         <button
           type="button"
-          className="btn btn-compact btn-danger"
+          className="btn btn-icon btn-danger"
           disabled={deleteDisabled}
           onClick={onDeletePath}
           aria-label="Delete active path"
@@ -148,33 +145,38 @@ export const PathsTab: React.FC<PathsTabProps> = ({
         </button>
       </div>
 
-      <div className="btn-row">
+      <div className="paths-io-grid">
         <button
           type="button"
           className="btn btn-compact"
           onClick={() => pathFileRef.current?.click()}
+          aria-label="Import .path.json"
+          title="Import a .path.json spatial path file"
           data-testid="import-json-button"
         >
-          <IconUpload size={14} />
-          <span>Import JSON</span>
+          <IconUpload size={13} />
+          <span>JSON</span>
         </button>
         <button
           type="button"
           className="btn btn-compact"
           onClick={() => choreoFileRef.current?.click()}
+          aria-label="Import Choreo .traj"
           title="Convert a Choreo .traj file into an editable spatial .path.json"
           data-testid="import-choreo-button"
         >
-          <IconUpload size={14} />
-          <span>Choreo .traj</span>
+          <IconUpload size={13} />
+          <span>Choreo</span>
         </button>
         <button
           type="button"
           className="btn btn-compact"
           onClick={onExportActivePath}
+          aria-label="Export .path.json"
+          title="Export active path as .path.json"
           data-testid="export-json-button"
         >
-          <IconDownload size={14} />
+          <IconDownload size={13} />
           <span>Export</span>
         </button>
         <input
@@ -228,7 +230,7 @@ export const PathsTab: React.FC<PathsTabProps> = ({
       </ul>
 
       <div className="section-head">
-        <h2 className="section-title">Speed &amp; corridor zones</h2>
+        <h2 className="section-title">Speed zones</h2>
         <button type="button" className="btn btn-compact" onClick={onAddZone}>
           <IconPlus size={14} />
           <span>Zone</span>

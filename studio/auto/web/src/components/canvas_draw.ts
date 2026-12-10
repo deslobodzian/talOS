@@ -139,6 +139,53 @@ export interface DrawFieldParams {
   trail: PoseRingBuffer;
 }
 
+const LABEL_BACKING_ALPHA = 0.82;
+const LABEL_PAD_X_PX = 4;
+const LABEL_PAD_Y_PX = 2;
+const LABEL_TEXT_HEIGHT_PX = 11;
+const LABEL_RADIUS_PX = 3;
+const START_OVERLAP_DIST_M = 0.6;
+
+function fillRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+): void {
+  const rad = Math.min(r, w * 0.5, h * 0.5);
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.lineTo(x + w - rad, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+  ctx.lineTo(x + w, y + h - rad);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+  ctx.lineTo(x + rad, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+  ctx.lineTo(x, y + rad);
+  ctx.quadraticCurveTo(x, y, x + rad, y);
+  ctx.closePath();
+  ctx.fill();
+}
+
+interface LabelBox {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+function boxesOverlap(a: LabelBox, b: LabelBox): boolean {
+  const pad = 2;
+  return (
+    a.x < b.x + b.w + pad &&
+    a.x + a.w + pad > b.x &&
+    a.y < b.y + b.h + pad &&
+    a.y + a.h + pad > b.y
+  );
+}
+
 function drawLabel(
   ctx: CanvasRenderingContext2D,
   pal: CanvasPalette,
@@ -147,16 +194,50 @@ function drawLabel(
   y: number,
   color: string,
   align: CanvasTextAlign = 'left',
+  placed?: LabelBox[],
 ): void {
   ctx.save();
   ctx.font = `11px ${pal.fontMono}`;
   ctx.textAlign = align;
-  ctx.lineWidth = 3.5;
+  const textW = ctx.measureText(text).width;
+  const rx =
+    align === 'center'
+      ? x - textW * 0.5 - LABEL_PAD_X_PX
+      : align === 'right'
+        ? x - textW - LABEL_PAD_X_PX
+        : x - LABEL_PAD_X_PX;
+  const rw = textW + LABEL_PAD_X_PX * 2;
+  const rh = LABEL_TEXT_HEIGHT_PX + LABEL_PAD_Y_PX * 2 + 1;
+
+  let drawY = y;
+  let ry = drawY - LABEL_TEXT_HEIGHT_PX + 1 - LABEL_PAD_Y_PX;
+  if (placed) {
+    const offsets = [0, -24, 18, -38, 34, -52, 50];
+    for (const dy of offsets) {
+      const candY = y + dy;
+      const candRy = candY - LABEL_TEXT_HEIGHT_PX + 1 - LABEL_PAD_Y_PX;
+      const cand: LabelBox = {x: rx, y: candRy, w: rw, h: rh};
+      if (!placed.some(p => boxesOverlap(p, cand))) {
+        drawY = candY;
+        ry = candRy;
+        break;
+      }
+    }
+    placed.push({x: rx, y: ry, w: rw, h: rh});
+  }
+
+  ctx.save();
+  ctx.globalAlpha = LABEL_BACKING_ALPHA;
+  ctx.fillStyle = pal.field;
+  fillRoundedRect(ctx, rx, ry, rw, rh, LABEL_RADIUS_PX);
+  ctx.restore();
+
+  ctx.lineWidth = 2.5;
   ctx.lineJoin = 'round';
   ctx.strokeStyle = pal.field;
-  ctx.strokeText(text, x, y);
+  ctx.strokeText(text, x, drawY);
   ctx.fillStyle = color;
-  ctx.fillText(text, x, y);
+  ctx.fillText(text, x, drawY);
   ctx.restore();
 }
 
@@ -197,6 +278,7 @@ export function drawFieldScene(params: DrawFieldParams): void {
   const halfWidM = fp.width_m * 0.5;
   const modules =
     fp.modules.length > 0 ? fp.modules : DEFAULT_ROBOT_FOOTPRINT.modules;
+  const placedLabels: LabelBox[] = [];
 
   // 1. Canvas ground & field surface
   ctx.fillStyle = pal.bg;
@@ -403,7 +485,17 @@ export function drawFieldScene(params: DrawFieldParams): void {
     ctx.closePath();
     ctx.stroke();
     ctx.restore();
-    drawLabel(ctx, pal, 'START', sc.x, sc.y - 14, pal.startPose, 'center');
+    const startLabelOffsetPx = Math.max(24, halfWidM * proj.scale + 10);
+    drawLabel(
+      ctx,
+      pal,
+      'START',
+      sc.x,
+      sc.y - startLabelOffsetPx,
+      pal.startPose,
+      'center',
+      placedLabels,
+    );
   }
 
   // 5. Active path corridor band & spline curve (dimmed & dashed when stale)
@@ -511,6 +603,7 @@ export function drawFieldScene(params: DrawFieldParams): void {
       labelY,
       evalObs?.collided ? pal.obstacleStroke : pal.axisLabel,
       'center',
+      placedLabels,
     );
   });
 
@@ -535,7 +628,7 @@ export function drawFieldScene(params: DrawFieldParams): void {
     ctx.stroke();
     ctx.restore();
     const evY = i % 2 === 0 ? c.y - 12 : c.y + 19;
-    drawLabel(ctx, pal, m.name, c.x, evY, pal.event, 'center');
+    drawLabel(ctx, pal, m.name, c.x, evY, pal.event, 'center', placedLabels);
   });
 
   // 8. Waypoints, per-waypoint corridor hints, heading arrows, tangent handles
@@ -613,7 +706,39 @@ export function drawFieldScene(params: DrawFieldParams): void {
       wp.stop && wp.stop_dwell_s && wp.stop_dwell_s > 0
         ? ` (${wp.stop_dwell_s.toFixed(2)}s)`
         : '';
-    drawLabel(ctx, pal, `W${i + 1}${dwellSuffix}`, c.x + 11, c.y + 4, pal.axisLabel, 'left');
+    const nearStart =
+      i === 0 &&
+      routineStartPose !== undefined &&
+      Math.hypot(
+        wp.x_m - routineStartPose.x_m,
+        wp.y_m - routineStartPose.y_m,
+      ) < START_OVERLAP_DIST_M;
+    if (nearStart) {
+      const belowOffsetPx = Math.max(24, halfWidM * proj.scale + 16);
+      drawLabel(
+        ctx,
+        pal,
+        `W${i + 1}${dwellSuffix}`,
+        c.x,
+        c.y + belowOffsetPx,
+        pal.axisLabel,
+        'center',
+        placedLabels,
+      );
+    } else {
+      const arrowPointsRight =
+        Math.cos(heading) > 0.65 && Math.abs(Math.sin(heading)) < 0.55;
+      drawLabel(
+        ctx,
+        pal,
+        `W${i + 1}${dwellSuffix}`,
+        c.x + 11,
+        arrowPointsRight ? c.y + 16 : c.y + 4,
+        pal.axisLabel,
+        'left',
+        placedLabels,
+      );
+    }
   });
 
   // 9. Live / recorded pit pose trail & robot pose reticle

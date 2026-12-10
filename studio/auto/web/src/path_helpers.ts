@@ -4,6 +4,8 @@ import {clamp, lerpAngleRad, sampleAtArcLength} from './field_math';
 import {canonicalizePathSpec, sha256Hex} from './path_schema';
 import {formatRoutineTomlSnippet} from './routine_grammar';
 import type {
+  DynamicsOverride,
+  DynamicsSummary,
   EvaluateSuccessResponse,
   ProjectPathEntry,
   RoutineSpec,
@@ -15,6 +17,12 @@ import type {
 const BARE_TOML_KEY_RE = /^[A-Za-z0-9_][A-Za-z0-9_-]*$/;
 const MAX_PATH_STEM_LEN = 24;
 const EVENT_MATCH_EPS_M = 1e-2;
+const BASE_NON_DRIVE_CURRENT_A = 4.0;
+const NOMINAL_MOTOR_VOLTAGE_V = 12.0;
+const MIN_RESTING_SUPPLY_V = 6.0;
+const KRAKEN_X60_FREE_SPEED_RPS = 6000.0 / 60.0;
+const KRAKEN_X44_FREE_SPEED_RPS = 7530.0 / 60.0;
+const FALCON_500_FREE_SPEED_RPS = 6380.0 / 60.0;
 
 export function isValidBareRoutineName(name: string): boolean {
   return BARE_TOML_KEY_RE.test(name);
@@ -304,4 +312,77 @@ export function serializePathForExport(
     return entry.canonical_json;
   }
   return canonicalizePathSpec(entry.spec);
+}
+
+function motorFreeSpeedRpsAt12V(motorType?: string): number {
+  const norm = (motorType ?? 'kraken_x60').trim().toLowerCase();
+  if (norm === 'kraken_x44') return KRAKEN_X44_FREE_SPEED_RPS;
+  if (norm === 'falcon_500' || norm === 'falcon500') {
+    return FALCON_500_FREE_SPEED_RPS;
+  }
+  return KRAKEN_X60_FREE_SPEED_RPS;
+}
+
+// Estimates free wheel ground speed from drive motor, gearing, resting battery
+// voltage, and optional `max_wheel_rps`, matching `swerve_dynamics.cc`.
+export function estimateElectricalMaxModuleSpeedMps(
+  dyn: DynamicsSummary,
+): number {
+  const totalNonDriveA =
+    BASE_NON_DRIVE_CURRENT_A + Math.max(0, dyn.non_drive_current_a);
+  const restingV = clamp(
+    dyn.nominal_voltage_v - dyn.internal_resistance_ohm * totalNonDriveA,
+    MIN_RESTING_SUPPLY_V,
+    NOMINAL_MOTOR_VOLTAGE_V,
+  );
+  const freeRps =
+    (restingV / NOMINAL_MOTOR_VOLTAGE_V) *
+    motorFreeSpeedRpsAt12V(dyn.motor_type);
+  const wheelCircM = 2 * Math.PI * Math.max(0.01, dyn.wheel_radius_m);
+  const gearRatio = Math.max(1.0, dyn.drive_gear_ratio);
+  const electricalMps = (freeRps / gearRatio) * wheelCircM;
+  if (
+    dyn.max_wheel_rps !== undefined &&
+    Number.isFinite(dyn.max_wheel_rps) &&
+    dyn.max_wheel_rps > 0
+  ) {
+    return Math.min(electricalMps, dyn.max_wheel_rps * wheelCircM);
+  }
+  return electricalMps;
+}
+
+export function resolveHardwareMaxModuleSpeedMps(
+  baseDynamics: DynamicsSummary,
+  override?: DynamicsOverride,
+  evaluation?: EvaluateSuccessResponse | null,
+): {robotCapMps: number; effectiveCapMps: number} {
+  const overrideCap = override?.max_module_speed_mps;
+  const hasOverrideCap =
+    overrideCap !== undefined && Number.isFinite(overrideCap) && overrideCap > 0;
+  const baseCapFromToml =
+    baseDynamics.max_module_speed_mps !== undefined &&
+    Number.isFinite(baseDynamics.max_module_speed_mps) &&
+    baseDynamics.max_module_speed_mps > 0
+      ? baseDynamics.max_module_speed_mps
+      : null;
+  const evalCap =
+    evaluation?.hardware_max_module_speed_mps !== undefined &&
+    Number.isFinite(evaluation.hardware_max_module_speed_mps) &&
+    evaluation.hardware_max_module_speed_mps > 0
+      ? evaluation.hardware_max_module_speed_mps
+      : null;
+
+  const robotCapMps =
+    baseCapFromToml ??
+    (!hasOverrideCap && evalCap !== null ? evalCap : null) ??
+    estimateElectricalMaxModuleSpeedMps(baseDynamics);
+
+  const effectiveCapMps = hasOverrideCap
+    ? overrideCap
+    : evalCap ??
+      (override && Object.keys(override).length > 0
+        ? estimateElectricalMaxModuleSpeedMps({...baseDynamics, ...override})
+        : robotCapMps);
+
+  return {robotCapMps, effectiveCapMps};
 }

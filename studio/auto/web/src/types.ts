@@ -77,6 +77,15 @@ export interface DynamicsSummary {
   nominal_voltage_v: number;
   internal_resistance_ohm: number;
   non_drive_current_a: number;
+  motor_type?: string;
+  max_wheel_rps?: number;
+  max_module_speed_mps?: number;
+  auto_max_linear_mps?: number;
+  auto_max_angular_radps?: number;
+}
+
+export interface DynamicsOverride extends Partial<DynamicsSummary> {
+  max_module_speed_mps?: number;
 }
 
 export interface WaypointProvenance {
@@ -181,7 +190,7 @@ export interface EvaluateRequest {
   spec: SpatialPathSpec;
   alliance: Alliance;
   flip?: AllianceFlip;
-  dynamics_override?: Partial<DynamicsSummary>;
+  dynamics_override?: DynamicsOverride;
 }
 
 export interface EvaluatedSample {
@@ -241,6 +250,8 @@ export interface EvaluateSuccessResponse {
   obstacles: EvaluatedObstacle[];
   warnings: EvaluationWarning[];
   requested_vs_actual: RequestedVsActualSummary;
+  peak_module_speed_mps?: number;
+  hardware_max_module_speed_mps?: number;
   solver_source: 'cpp' | 'demo_preview';
 }
 
@@ -422,7 +433,7 @@ export interface RoutineEvaluateRequest {
   start_pose?: Pose2D;
   alliance?: Alliance;
   flip?: AllianceFlip;
-  dynamics_override?: Partial<DynamicsSummary>;
+  dynamics_override?: DynamicsOverride;
   path_overrides?: Record<string, SpatialPathSpec>;
 }
 

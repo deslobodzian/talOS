@@ -692,7 +692,7 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
               >
                 {GRID_SNAP_OPTIONS.map(opt => (
                   <option key={opt} value={opt}>
-                    {opt === 0 ? 'Snap: Off' : `Snap: ${opt.toFixed(2)} m`}
+                    {opt === 0 ? 'Snap: Off' : `${opt.toFixed(2)} m`}
                   </option>
                 ))}
               </select>
@@ -738,7 +738,7 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
             {fieldBg.customLabel && (
               <option value="custom">Custom: {fieldBg.customLabel}</option>
             )}
-            <option value="upload">Custom image…</option>
+            <option value="upload">Custom…</option>
           </select>
           <input
             ref={customBgInputRef}
@@ -837,21 +837,6 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
           >
             <IconFit />
           </button>
-
-          {!isViewerMode && (
-            <button
-              type="button"
-              className="btn toolbar-edit-only"
-              disabled={stampDisabled}
-              onClick={onRequestStampPose}
-              title={stampTitle}
-              aria-label={`Stamp at robot pose. ${stampTitle}`}
-              data-testid="stamp-pose-button"
-            >
-              <IconStamp />
-              <span className="toolbar-btn-label">Stamp pose</span>
-            </button>
-          )}
         </div>
       </div>
 
@@ -872,6 +857,21 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
           onWheel={handleWheel}
           data-testid="field-canvas"
         />
+        {!isViewerMode && (
+          <div className="field-overlay-controls">
+            <button
+              type="button"
+              className="btn btn-icon toolbar-edit-only"
+              disabled={stampDisabled}
+              onClick={onRequestStampPose}
+              title={stampTitle}
+              aria-label={`Stamp at robot pose. ${stampTitle}`}
+              data-testid="stamp-pose-button"
+            >
+              <IconStamp />
+            </button>
+          </div>
+        )}
         <div className="field-hud" aria-hidden="true">
           <span>
             {alliance === 'blue'

@@ -25,11 +25,13 @@ import {
   transformPointForAlliance,
   WHEEL_OFFSETS_M,
 } from './field_math';
+import {estimateElectricalMaxModuleSpeedMps} from './path_helpers';
 import {canonicalizePathSpec, sha256Hex} from './path_schema';
 import {validateAndDiffRoutine} from './routine_grammar';
 import type {
   Alliance,
   AllianceFlip,
+  DynamicsOverride,
   DynamicsSummary,
   EvaluateRequest,
   EvaluateResponse,
@@ -66,7 +68,7 @@ export const DEMO_FIELD: FieldDimensions = {
   width_m: 8.2,
 };
 
-export const DEMO_DYNAMICS: DynamicsSummary = {
+const DEMO_DYNAMICS_BASE: DynamicsSummary = {
   mass_kg: 58.5,
   moment_of_inertia_kg_m2: 6.2,
   traction_coefficient: 1.05,
@@ -78,6 +80,15 @@ export const DEMO_DYNAMICS: DynamicsSummary = {
   nominal_voltage_v: 12.2,
   internal_resistance_ohm: 0.022,
   non_drive_current_a: 18.0,
+  motor_type: 'kraken_x60',
+  max_wheel_rps: 0,
+};
+
+export const DEMO_DYNAMICS: DynamicsSummary = {
+  ...DEMO_DYNAMICS_BASE,
+  max_module_speed_mps: Number(
+    estimateElectricalMaxModuleSpeedMps(DEMO_DYNAMICS_BASE).toFixed(3),
+  ),
 };
 
 const DEMO_CYCLE_PATH: SpatialPathSpec = {
@@ -373,7 +384,7 @@ export function evaluatePathOffline(
   alliance: Alliance,
   field: FieldDimensions,
   baseDynamics: DynamicsSummary,
-  dynamicsOverride?: Partial<DynamicsSummary>,
+  dynamicsOverride?: DynamicsOverride,
   flip: AllianceFlip = 'rotate',
 ): EvaluateResponse {
   if (!spec.waypoints || spec.waypoints.length < 2) {
@@ -453,10 +464,32 @@ export function evaluatePathOffline(
 
   const mu = clamp(dyn.traction_coefficient, 0.2, 2.0);
   const tractionAccelMax = mu * GRAVITY_MPS2;
-  const motorFreeRps = (dyn.nominal_voltage_v / 12.0) * 100.0;
-  const physicalMaxSpeed =
-    (motorFreeRps / Math.max(1.0, dyn.drive_gear_ratio)) *
-    (2 * Math.PI * dyn.wheel_radius_m);
+  const electricalMaxSpeed = estimateElectricalMaxModuleSpeedMps(dyn);
+  const overrideCapMps = dynamicsOverride?.max_module_speed_mps;
+  const hasOverrideCap =
+    overrideCapMps !== undefined &&
+    Number.isFinite(overrideCapMps) &&
+    overrideCapMps > 0;
+  const baseCapMps =
+    dyn.max_module_speed_mps !== undefined &&
+    Number.isFinite(dyn.max_module_speed_mps) &&
+    dyn.max_module_speed_mps > 0
+      ? dyn.max_module_speed_mps
+      : null;
+  const electricalInputsOverridden =
+    dynamicsOverride !== undefined &&
+    (dynamicsOverride.nominal_voltage_v !== undefined ||
+      dynamicsOverride.internal_resistance_ohm !== undefined ||
+      dynamicsOverride.non_drive_current_a !== undefined ||
+      dynamicsOverride.drive_gear_ratio !== undefined ||
+      dynamicsOverride.wheel_radius_m !== undefined ||
+      dynamicsOverride.max_wheel_rps !== undefined ||
+      dynamicsOverride.motor_type !== undefined);
+  const physicalMaxSpeed = hasOverrideCap
+    ? overrideCapMps
+    : baseCapMps !== null && !electricalInputsOverridden
+      ? Math.min(electricalMaxSpeed, baseCapMps)
+      : electricalMaxSpeed;
 
   const reqSpeed = new Float64Array(n);
   const dynLimit = new Float64Array(n);
@@ -512,6 +545,7 @@ export function evaluatePathOffline(
   let maxRequested = 0;
   let maxActual = 0;
   let maxGrip = 0;
+  let peakModuleSpeedMps = 0;
   let gripWarnEmitted = false;
   let clampWarnEmitted = false;
 
@@ -555,6 +589,11 @@ export function evaluatePathOffline(
       dheadingDs,
       DEFAULT_ROBOT_FOOTPRINT.modules,
     );
+    for (let w = 0; w < 4; w++) {
+      if (modKin.speeds_mps[w] > peakModuleSpeedMps) {
+        peakModuleSpeedMps = modKin.speeds_mps[w];
+      }
+    }
 
     const vForGrip = Math.min(
       reqSpeed[i],
@@ -606,10 +645,14 @@ export function evaluatePathOffline(
     }
     if (!clampWarnEmitted && reqSpeed[i] > dynLimit[i] + 0.05) {
       clampWarnEmitted = true;
+      const limitSource =
+        Math.abs(dynLimit[i] - physicalMaxSpeed) < 1e-3
+          ? 'hardware module speed cap'
+          : 'lateral traction';
       warnings.push({
         kind: 'speed_clamped',
         s_m: Number(p.s_m.toFixed(2)),
-        message: `Requested ${reqSpeed[i].toFixed(2)} m/s clamped to ${dynLimit[i].toFixed(2)} m/s by lateral traction`,
+        message: `Requested ${reqSpeed[i].toFixed(2)} m/s clamped to ${dynLimit[i].toFixed(2)} m/s by ${limitSource}`,
       });
     }
 
@@ -726,6 +769,8 @@ export function evaluatePathOffline(
       max_wheel_grip: Number(maxGrip.toFixed(3)),
       clamped_samples: clampedSamples,
     },
+    peak_module_speed_mps: Number(peakModuleSpeedMps.toFixed(3)),
+    hardware_max_module_speed_mps: Number(physicalMaxSpeed.toFixed(3)),
     solver_source: 'demo_preview',
   };
 }

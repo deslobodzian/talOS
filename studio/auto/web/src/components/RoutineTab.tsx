@@ -260,38 +260,38 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
           ))}
         </select>
 
-        <div className="btn-row">
+        <div className="routine-action-grid">
           <button
             type="button"
-            className="btn btn-compact"
+            className="btn btn-icon"
             onClick={onCreateRoutine}
+            aria-label="New routine"
             title="Create new routine"
             data-testid="new-routine-button"
           >
-            <IconPlus size={14} />
-            <span>New</span>
+            <IconPlus size={15} />
           </button>
           <button
             type="button"
-            className="btn btn-compact"
+            className="btn btn-icon"
             onClick={onDuplicateRoutine}
+            aria-label="Duplicate active routine"
             title="Duplicate active routine"
           >
-            <IconCopy size={14} />
-            <span>Dup</span>
+            <IconCopy size={15} />
           </button>
           <button
             type="button"
-            className="btn btn-compact"
+            className="btn btn-icon"
             onClick={onRenameRoutine}
+            aria-label="Rename active routine"
             title="Rename active routine"
           >
-            <IconEdit size={14} />
-            <span>Rename</span>
+            <IconEdit size={15} />
           </button>
           <button
             type="button"
-            className="btn btn-compact btn-danger"
+            className="btn btn-icon btn-danger"
             disabled={routines.length <= 1}
             onClick={onDeleteRoutine}
             aria-label="Delete active routine"
@@ -302,18 +302,18 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
             }
             data-testid="delete-routine-button"
           >
-            <IconTrash size={14} />
+            <IconTrash size={15} />
           </button>
           <button
             type="button"
-            className={`btn btn-compact ${isRoutineDirty && !saveDisabled ? 'btn-primary' : ''}`}
+            className={`btn btn-icon ${isRoutineDirty && !saveDisabled ? 'btn-primary' : ''}`}
             disabled={saveDisabled}
             onClick={onSaveRoutine}
+            aria-label="Save autonomous.toml"
             title={saveTitle}
             data-testid="save-routine-button"
           >
-            <IconSave size={14} />
-            <span>Save TOML</span>
+            <IconSave size={15} />
           </button>
         </div>
         {routineLevelErrors.map((msg, i) => (
@@ -498,37 +498,39 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
                   )}
                 </button>
 
-                <div className="step-actions">
-                  <button
-                    type="button"
-                    className="btn btn-icon"
-                    disabled={i === 0}
-                    onClick={() => onReorderStep(i, i - 1)}
-                    aria-label={`Move step ${i + 1} up`}
-                    title="Move up"
-                  >
-                    <IconChevronUp />
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-icon"
-                    disabled={i === routine.steps.length - 1}
-                    onClick={() => onReorderStep(i, i + 1)}
-                    aria-label={`Move step ${i + 1} down`}
-                    title="Move down"
-                  >
-                    <IconChevronDown />
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-icon btn-danger"
-                    onClick={() => onRequestDeleteStep(i)}
-                    aria-label={`Delete step ${i + 1}`}
-                    title="Delete step"
-                  >
-                    <IconTrash />
-                  </button>
-                </div>
+                {isSel && (
+                  <div className="step-actions">
+                    <button
+                      type="button"
+                      className="btn btn-icon"
+                      disabled={i === 0}
+                      onClick={() => onReorderStep(i, i - 1)}
+                      aria-label={`Move step ${i + 1} up`}
+                      title="Move up"
+                    >
+                      <IconChevronUp />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-icon"
+                      disabled={i === routine.steps.length - 1}
+                      onClick={() => onReorderStep(i, i + 1)}
+                      aria-label={`Move step ${i + 1} down`}
+                      title="Move down"
+                    >
+                      <IconChevronDown />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-icon btn-danger"
+                      onClick={() => onRequestDeleteStep(i)}
+                      aria-label={`Delete step ${i + 1}`}
+                      title="Delete step"
+                    >
+                      <IconTrash />
+                    </button>
+                  </div>
+                )}
 
                 {errMsg && (
                   <div className="step-error" role="alert">

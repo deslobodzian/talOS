@@ -925,7 +925,7 @@ test('SSR renders HeaderBar, WarningsPanel, TractionStrip, LeftRail, RightInspec
     ),
   );
   assert.ok(settingsHtml.includes('Path Settings'));
-  assert.ok(settingsHtml.includes('Dynamics preview override'));
+  assert.ok(settingsHtml.includes('Dynamics override'));
   assert.ok(settingsHtml.includes('Reset to robot config'));
 
   const wpHtml = renderToStaticMarkup(
@@ -1419,4 +1419,59 @@ test('swerve module kinematics and FRC year field presets align accurately', () 
     const dims = fieldPresetDimensionsM(preset);
     assert.equal(selectMatchingFrcYear(dims), preset.year);
   }
+});
+
+// REQ-DEV-13, REQ-DEV-14: hardware module speed limits, collapsible override, centered header & decluttered rails.
+test('hardware speed limits, dynamics override parity, header 3-col layout, and collapsed inspector defaults', () => {
+  assert.equal(DEMO_DYNAMICS.motor_type, 'kraken_x60');
+  assert.equal(DEMO_DYNAMICS.max_wheel_rps, 0);
+  assert.ok((DEMO_DYNAMICS.max_module_speed_mps ?? 0) > 4.0);
+
+  const proj = createDemoProject();
+  const baseEv = evaluatePathOffline(proj.paths[0].spec, 'blue', DEMO_FIELD, DEMO_DYNAMICS);
+  assert.equal(baseEv.ok, true);
+  if (!baseEv.ok) return;
+  assert.ok((baseEv.peak_module_speed_mps ?? 0) > 0);
+  assert.ok((baseEv.hardware_max_module_speed_mps ?? 0) > 4.0);
+
+  const cappedEv = evaluatePathOffline(
+    proj.paths[0].spec, 'blue', DEMO_FIELD, DEMO_DYNAMICS,
+    {max_module_speed_mps: 2.2},
+  );
+  assert.equal(cappedEv.ok, true);
+  if (!cappedEv.ok) return;
+  assert.equal(cappedEv.hardware_max_module_speed_mps, 2.2);
+  assert.ok(cappedEv.requested_vs_actual.max_actual_speed_mps <= 2.201);
+
+  const headerHtml = renderToStaticMarkup(
+    React.createElement(HeaderBar, makeHeaderProps({mode: 'demo', solverSource: 'cpp'})),
+  );
+  assert.ok(headerHtml.includes('class="header-right"'));
+  assert.ok(headerHtml.includes('local C++ physics solver active'));
+
+  const stripHtml = renderToStaticMarkup(
+    React.createElement(TractionStrip, {
+      evaluation: cappedEv, events: proj.paths[0].spec.events,
+      scrubS: cappedEv.total_length_m * 0.4, scrubT: cappedEv.duration_s * 0.4,
+      theme: 'light', onScrubSChange: noop,
+    }),
+  );
+  assert.ok(stripHtml.includes('data-testid="strip-peak-wheel"'));
+  assert.ok(stripHtml.includes('/ 2.20 m/s'));
+
+  const collapsedSettingsHtml = renderToStaticMarkup(
+    React.createElement(
+      RightInspector,
+      makeInspectorProps(proj, proj.paths[0].spec, {
+        evaluation: baseEv,
+        baseDynamics: {...DEMO_DYNAMICS, auto_max_linear_mps: 3.8},
+        dynamicsOverride: {},
+      }),
+    ),
+  );
+  assert.ok(collapsedSettingsHtml.includes('Robot cap:'));
+  assert.ok(collapsedSettingsHtml.includes('Auto cap: 3.80 m/s'));
+  assert.ok(collapsedSettingsHtml.includes('data-testid="speed-preset-75"'));
+  assert.ok(collapsedSettingsHtml.includes('data-testid="dyn-max-module-speed"'));
+  assert.ok(!/<details[^>]*data-testid="dynamics-override-disclosure"[^>]*open/.test(collapsedSettingsHtml));
 });

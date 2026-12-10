@@ -35,9 +35,9 @@ import {
   transformPoseForAlliance,
 } from './field_math';
 import {
-  formatDemoBannerCopy,
   insertWaypointAfter,
   normalizeManifestTarget,
+  resolveHardwareMaxModuleSpeedMps,
 } from './path_helpers';
 import {
   evaluateStampEligibility,
@@ -46,7 +46,7 @@ import {
 import type {
   Alliance,
   AllianceFlip,
-  DynamicsSummary,
+  DynamicsOverride,
   GridSnapM,
   LeftRailTab,
   PlaybackSpeed,
@@ -113,9 +113,9 @@ export const App: React.FC<AppProps> = ({
   const [gridSnapM, setGridSnapM] = useState<GridSnapM>(0);
   const [angleSnap, setAngleSnap] = useState(false);
   const [showAprilTags, setShowAprilTags] = useState(true);
-  const [dynamicsOverride, setDynamicsOverride] = useState<
-    Partial<DynamicsSummary>
-  >({});
+  const [dynamicsOverride, setDynamicsOverride] = useState<DynamicsOverride>(
+    {},
+  );
   const [isViewerMode, setIsViewerMode] = useState(detectViewerMode);
 
   const [telemetry, setTelemetry] = useState<TelemetryConnectionState>(() =>
@@ -470,6 +470,7 @@ export const App: React.FC<AppProps> = ({
         pathName={pathCtrl.activeSpec?.name ?? 'No path'}
         filePath={pathCtrl.activeEntry?.file_path ?? '—'}
         mode={project?.mode ?? 'workspace'}
+        solverSource={evaluation?.solver_source}
         hasProject={project !== null && pathCtrl.activeSpec !== null}
         hasBackendError={backendError !== null}
         isDirty={pathCtrl.isActiveDirty}
@@ -494,19 +495,6 @@ export const App: React.FC<AppProps> = ({
       />
 
       <div className="banner-stack">
-        {isDemo && !backendError && (() => {
-          const demoCopy = formatDemoBannerCopy(evaluation?.solver_source);
-          return (
-            <div className="banner" data-tone="info" data-testid="demo-mode-banner">
-              <div className="banner-copy">
-                <span>
-                  <strong>{demoCopy.lead}</strong> {demoCopy.detail}
-                </span>
-              </div>
-            </div>
-          );
-        })()}
-
         {backendError && (
           <div
             className="banner"
@@ -733,6 +721,13 @@ export const App: React.FC<AppProps> = ({
             <TractionStrip
               evaluation={evaluation}
               events={pathCtrl.activeSpec.events}
+              hardwareCapMps={
+                resolveHardwareMaxModuleSpeedMps(
+                  project.dynamics,
+                  dynamicsOverride,
+                  evaluation,
+                ).effectiveCapMps
+              }
               isStale={backendError !== null}
               scrubS={scrubS}
               scrubT={scrubT}

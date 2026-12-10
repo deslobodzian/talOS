@@ -24,6 +24,7 @@ import type {
 export interface TractionStripProps {
   evaluation: EvaluateSuccessResponse | null;
   events?: readonly SpatialEventMarker[];
+  hardwareCapMps?: number;
   isStale?: boolean;
   scrubS: number;
   scrubT: number;
@@ -34,7 +35,7 @@ export interface TractionStripProps {
 
 const LEFT_GUTTER_PX = 48;
 const RIGHT_GUTTER_PX = 40;
-const STRIP_HEIGHT_PX = 152;
+const STRIP_HEIGHT_PX = 124;
 const WHEEL_LABELS = ['FL', 'FR', 'RL', 'RR'] as const;
 const VOLT_MIN_V = 8.0;
 const VOLT_MAX_V = 13.0;
@@ -42,6 +43,7 @@ const VOLT_MAX_V = 13.0;
 export const TractionStrip: React.FC<TractionStripProps> = ({
   evaluation,
   events,
+  hardwareCapMps,
   isStale = false,
   scrubS,
   scrubT,
@@ -142,13 +144,13 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
     ctx.fillRect(0, 0, width, STRIP_HEIGHT_PX);
 
     const plotW = Math.max(40, width - LEFT_GUTTER_PX - RIGHT_GUTTER_PX);
-    const speedTop = 10;
-    const speedHeight = 50;
+    const speedTop = 8;
+    const speedHeight = 42;
     const speedBottom = speedTop + speedHeight;
-    const gripTop = 68;
-    const rowH = 11;
-    const rowGap = 3;
-    const axisY = gripTop + 4 * (rowH + rowGap) + 4;
+    const gripTop = 56;
+    const rowH = 9;
+    const rowGap = 2.5;
+    const axisY = gripTop + 4 * (rowH + rowGap) + 3;
 
     if (samples.length < 2 || totalLen <= 1e-6) {
       ctx.font = `12px ${fontMono}`;
@@ -178,7 +180,7 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
     ctx.fillStyle = textMuted;
     ctx.textAlign = 'right';
     ctx.fillText(`${vMax.toFixed(1)}`, LEFT_GUTTER_PX - 6, speedTop + 9);
-    ctx.fillText('m/s', LEFT_GUTTER_PX - 6, speedTop + 27);
+    ctx.fillText('m/s', LEFT_GUTTER_PX - 6, speedTop + 23);
     ctx.fillText('0.0', LEFT_GUTTER_PX - 6, speedBottom);
 
     // Right-hand voltage axis labels
@@ -252,7 +254,7 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
       ctx.font = `10px ${fontMono}`;
       ctx.fillStyle = textMuted;
       ctx.textAlign = 'right';
-      ctx.fillText(WHEEL_LABELS[w], LEFT_GUTTER_PX - 6, ry + rowH - 2);
+      ctx.fillText(WHEEL_LABELS[w], LEFT_GUTTER_PX - 6, ry + rowH - 1);
 
       for (let i = 0; i < samples.length - 1; i++) {
         const s0 = samples[i];
@@ -285,9 +287,9 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
       const x = sToX(s, width);
       ctx.beginPath();
       ctx.moveTo(x, axisY);
-      ctx.lineTo(x, axisY + 4);
+      ctx.lineTo(x, axisY + 3);
       ctx.stroke();
-      ctx.fillText(`${s.toFixed(0)}m`, x, axisY + 15);
+      ctx.fillText(`${s.toFixed(0)}m`, x, axisY + 13);
     }
 
     resolvedMarkers.forEach(m => {
@@ -384,6 +386,23 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
     : 0;
   const gripTone =
     peakGripPct > 100 ? 'error' : peakGripPct >= 85 ? 'warn' : 'neutral';
+  const samplePeakWheelMps = activeSample?.module_speeds_mps
+    ? Math.max(...activeSample.module_speeds_mps)
+    : evaluation?.peak_module_speed_mps ?? null;
+  const hwCapMps =
+    evaluation?.hardware_max_module_speed_mps !== undefined &&
+    Number.isFinite(evaluation.hardware_max_module_speed_mps) &&
+    evaluation.hardware_max_module_speed_mps > 0
+      ? evaluation.hardware_max_module_speed_mps
+      : hardwareCapMps !== undefined &&
+          Number.isFinite(hardwareCapMps) &&
+          hardwareCapMps > 0
+        ? hardwareCapMps
+        : null;
+  const wheelNearCap =
+    samplePeakWheelMps !== null &&
+    hwCapMps !== null &&
+    samplePeakWheelMps >= hwCapMps - 0.05;
 
   return (
     <section
@@ -393,32 +412,43 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
       data-testid="traction-strip"
     >
       <div className="strip-header">
-        <span className="section-title">Speed, Voltage &amp; Grip vs. s (m)</span>
-        <div className="strip-readouts" data-testid="strip-readouts">
-          {isStale && (
-            <span
-              className="status-tag"
-              data-tone="warn"
-              data-testid="strip-stale-badge"
-            >
-              Stale
-            </span>
-          )}
-          <span>t = {scrubT.toFixed(2)} s</span>
-          <span>s = {scrubS.toFixed(2)} m</span>
-          {activeSample && (
-            <>
-              <span>
-                v = {activeSample.speed_mps.toFixed(2)} /{' '}
-                {activeSample.speed_limit_mps.toFixed(2)} m/s
-              </span>
-              <span>a = {activeSample.accel_mps2.toFixed(2)} m/s²</span>
-              <span>ω = {activeSample.omega_radps.toFixed(2)} rad/s</span>
-              <span>
-                hdg = {(activeSample.heading_rad * RAD_TO_DEG).toFixed(1)}°
-              </span>
+        <div className="strip-row strip-row-primary">
+          <div className="strip-title-group">
+            <span className="section-title">Speed &amp; Grip</span>
+            {isStale && (
               <span
-                className="status-tag"
+                className="status-tag strip-tag"
+                data-tone="warn"
+                data-testid="strip-stale-badge"
+              >
+                Stale
+              </span>
+            )}
+          </div>
+          <div className="strip-readouts" data-testid="strip-readouts">
+            <span>t = {scrubT.toFixed(2)} s</span>
+            <span>s = {scrubS.toFixed(2)} m</span>
+            {activeSample && (
+              <>
+                <span>
+                  v = {activeSample.speed_mps.toFixed(2)} /{' '}
+                  {activeSample.speed_limit_mps.toFixed(2)} m/s
+                </span>
+                <span>a = {activeSample.accel_mps2.toFixed(2)} m/s²</span>
+                <span>ω = {activeSample.omega_radps.toFixed(2)} rad/s</span>
+                <span>
+                  hdg = {(activeSample.heading_rad * RAD_TO_DEG).toFixed(1)}°
+                </span>
+              </>
+            )}
+          </div>
+        </div>
+
+        {activeSample && (
+          <div className="strip-row strip-row-secondary">
+            <div className="strip-secondary-metrics mono">
+              <span
+                className="status-tag strip-tag"
                 data-tone={gripTone}
                 title="Peak wheel grip at scrubbed point (FL/FR/RL/RR)"
               >
@@ -439,10 +469,25 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
                     .join('/')}
                 </span>
               )}
-              <span>{activeSample.voltage_v.toFixed(1)} V</span>
-            </>
-          )}
-        </div>
+              {samplePeakWheelMps !== null && (
+                <span
+                  className={wheelNearCap ? 'strip-metric-warn' : undefined}
+                  title="Peak swerve module wheel speed vs. robot hardware ceiling"
+                  data-testid="strip-peak-wheel"
+                >
+                  peak wheel {samplePeakWheelMps.toFixed(2)}
+                  {hwCapMps !== null ? ` / ${hwCapMps.toFixed(2)}` : ''} m/s
+                </span>
+              )}
+            </div>
+            <span
+              className="strip-voltage-readout mono"
+              title="Predicted sagged battery bus voltage"
+            >
+              {activeSample.voltage_v.toFixed(1)} V
+            </span>
+          </div>
+        )}
       </div>
 
       <div className="strip-canvas-wrap" ref={wrapRef}>

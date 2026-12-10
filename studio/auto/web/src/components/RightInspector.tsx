@@ -17,6 +17,7 @@ import {
 import type {
   ActionSummary,
   Alliance,
+  DynamicsOverride,
   DynamicsSummary,
   EvaluateSuccessResponse,
   NamedPose,
@@ -42,7 +43,7 @@ export interface RightInspectorProps {
   actions: ActionSummary[];
   subsystems: string[];
   baseDynamics: DynamicsSummary;
-  dynamicsOverride: Partial<DynamicsSummary>;
+  dynamicsOverride: DynamicsOverride;
   alliance: Alliance;
   selection: Selection;
   isViewerMode: boolean;
@@ -51,7 +52,7 @@ export interface RightInspectorProps {
     updater: (prev: SpatialPathSpec) => SpatialPathSpec,
     recordHistory?: boolean,
   ) => void;
-  onDynamicsOverrideChange: (next: Partial<DynamicsSummary>) => void;
+  onDynamicsOverrideChange: (next: DynamicsOverride) => void;
   onInsertWaypointAfter: (index: number) => void;
   onUpdateStep: (index: number, nextValue: string) => void;
   onRequestDeleteSelection: () => void;
@@ -375,23 +376,24 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
                 {hasClamping && reqVsActual && (
                   <div
-                    className="notice-box"
+                    className="req-actual-summary"
                     data-tone={reqVsActual.max_wheel_grip > 1 ? 'error' : 'warn'}
                     data-testid="requested-vs-actual-notice"
                   >
-                    <strong>Requested vs. Actual:</strong>{' '}
-                    <span className="mono">
-                      {reqVsActual.max_requested_speed_mps.toFixed(2)} m/s
-                    </span>{' '}
-                    requested vs{' '}
-                    <span className="mono">
-                      {reqVsActual.max_actual_speed_mps.toFixed(2)} m/s
-                    </span>{' '}
-                    actual; peak grip{' '}
-                    <span className="mono">
-                      {Math.round(reqVsActual.max_wheel_grip * 100)}%
-                    </span>
-                    .
+                    <div className="req-actual-row">
+                      <span>
+                        Speed{' '}
+                        <strong className="mono">
+                          {reqVsActual.max_actual_speed_mps.toFixed(2)}
+                        </strong>{' '}
+                        <span className="req-actual-muted mono">
+                          / {reqVsActual.max_requested_speed_mps.toFixed(2)} m/s
+                        </span>
+                      </span>
+                      <span className="mono">
+                        Grip {Math.round(reqVsActual.max_wheel_grip * 100)}%
+                      </span>
+                    </div>
                   </div>
                 )}
 

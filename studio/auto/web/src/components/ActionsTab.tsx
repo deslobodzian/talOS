@@ -148,14 +148,14 @@ export const ActionsTab: React.FC<ActionsTabProps> = ({
                   </span>
                 </div>
 
-                <div className="btn-row">
+                <div className="action-card-btns">
                   <button
                     type="button"
                     className="btn btn-compact"
                     onClick={() => onAddActionToRoutine(entry.name)}
                     title={`Append "do ${entry.name}" to the active routine`}
                   >
-                    <IconPlus size={14} />
+                    <IconPlus size={13} />
                     <span>Routine</span>
                   </button>
                   <button
@@ -165,20 +165,19 @@ export const ActionsTab: React.FC<ActionsTabProps> = ({
                     onClick={() => onPlaceActionOnPath(entry.name)}
                     title={`Place "${entry.name}" event marker at current scrub arc length`}
                   >
-                    <IconFlag size={14} />
+                    <IconFlag size={13} />
                     <span>Path</span>
                   </button>
                   <button
                     type="button"
                     className="btn btn-compact"
                     onClick={() => void handleCopyCpp(entry)}
-                    title="Copy C++ ActionRegistry::RegisterFn snippet"
+                    aria-label="Copy C++ snippet"
+                    title="Copy C++ snippet (ActionRegistry::RegisterFn)"
                     data-testid={`copy-cpp-${entry.name}`}
                   >
-                    <IconCopy size={14} />
-                    <span>
-                      {copiedName === entry.name ? 'Copied C++' : 'C++ snippet'}
-                    </span>
+                    <IconCopy size={13} />
+                    <span>{copiedName === entry.name ? 'Copied' : 'C++'}</span>
                   </button>
                 </div>
 

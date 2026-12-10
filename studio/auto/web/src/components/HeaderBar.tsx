@@ -7,6 +7,7 @@
 //   - Blue/Red alliance switch + Rotate/Mirror flip symmetry, Theme toggle, Pit button
 
 import React from 'react';
+import {formatDemoBannerCopy} from '../path_helpers';
 import type {
   Alliance,
   AllianceFlip,
@@ -22,6 +23,7 @@ export interface HeaderBarProps {
   pathName: string;
   filePath: string;
   mode: 'workspace' | 'demo';
+  solverSource?: 'cpp' | 'demo_preview';
   hasProject: boolean;
   hasBackendError: boolean;
   isDirty: boolean;
@@ -112,6 +114,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   pathName,
   filePath,
   mode,
+  solverSource,
   hasProject,
   hasBackendError,
   isDirty,
@@ -145,6 +148,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
       : '--.--';
 
   const isDemo = hasProject && mode === 'demo';
+  const demoCopy = isDemo ? formatDemoBannerCopy(solverSource) : null;
   const saveTone: 'neutral' | 'ok' | 'warn' | 'error' = !hasProject
     ? hasBackendError
       ? 'error'
@@ -208,6 +212,9 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
               className="status-tag"
               data-tone={saveTone}
               data-testid="save-state"
+              title={
+                demoCopy ? `${demoCopy.lead} ${demoCopy.detail}` : undefined
+              }
             >
               <span className="status-dot" aria-hidden="true" />
               {saveLabel}
@@ -225,13 +232,13 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             )}
             <span
               className="header-disk-path mono"
-              title={mode === 'demo' ? `Demo mode — ${filePath}` : filePath}
+              title={
+                demoCopy
+                  ? `${demoCopy.lead} ${demoCopy.detail} (${filePath})`
+                  : filePath
+              }
             >
-              {!hasProject
-                ? 'No workspace loaded'
-                : mode === 'demo'
-                  ? 'Demo mode'
-                  : filePath}
+              {!hasProject ? 'No workspace loaded' : filePath}
             </span>
           </div>
         </div>
@@ -273,15 +280,15 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
         data-stale={hasBackendError || undefined}
         aria-label="Autonomous cycle time"
       >
-        <span
-          className="cycle-value"
-          data-tone={hasBackendError ? 'warn' : tone}
-          data-testid="cycle-time-value"
-        >
-          {formattedCycleNum}
-          <span className="cycle-unit">s</span>
-        </span>
-        <div className="cycle-meta">
+        <div className="cycle-primary-row">
+          <span
+            className="cycle-value"
+            data-tone={hasBackendError ? 'warn' : tone}
+            data-testid="cycle-time-value"
+          >
+            {formattedCycleNum}
+            <span className="cycle-unit">s</span>
+          </span>
           {hasBackendError && (
             <span
               className="status-tag"
@@ -291,108 +298,117 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
               Stale
             </span>
           )}
+        </div>
+        <div className="cycle-meta">
           <span className="cycle-sub mono">
             of 15.00 s{routineEstimated ? ' (est.)' : ''}
           </span>
           {routineDurationS !== null &&
             cycleDurationS !== null &&
             Number.isFinite(cycleDurationS) && (
-              <span className="cycle-sub mono" data-testid="path-duration-sub">
-                Path {cycleDurationS.toFixed(2)} s
-              </span>
+              <>
+                <span className="cycle-sep" aria-hidden="true">
+                  ·
+                </span>
+                <span className="cycle-sub mono" data-testid="path-duration-sub">
+                  Path {cycleDurationS.toFixed(2)} s
+                </span>
+              </>
             )}
         </div>
       </div>
 
-      <div className="header-trust">
-        <span
-          className="status-tag mono"
-          data-tone={linkTone}
-          data-testid="telemetry-link-status"
-          title={telemetry.error ?? linkLabel}
-        >
-          <span className="status-dot" aria-hidden="true" />
-          {linkLabel}
-        </span>
-        {configComparison && (
+      <div className="header-right">
+        <div className="header-trust">
           <span
-            className="status-tag"
-            data-tone={configComparison.tone}
-            data-status={configComparison.status}
-            data-testid="robot-match-status"
-            title={configComparison.detail}
+            className="status-tag mono"
+            data-tone={linkTone}
+            data-testid="telemetry-link-status"
+            title={telemetry.error ?? linkLabel}
           >
-            {configComparison.label}
+            <span className="status-dot" aria-hidden="true" />
+            {linkLabel}
           </span>
-        )}
-      </div>
-
-      <div className="header-controls">
-        <div
-          className="segmented"
-          role="group"
-          aria-label="Alliance perspective"
-        >
-          <button
-            type="button"
-            className="segmented-btn"
-            data-alliance="blue"
-            aria-pressed={alliance === 'blue'}
-            onClick={() => onAllianceChange('blue')}
-          >
-            Blue
-          </button>
-          <button
-            type="button"
-            className="segmented-btn"
-            data-alliance="red"
-            aria-pressed={alliance === 'red'}
-            onClick={() => onAllianceChange('red')}
-          >
-            Red
-          </button>
+          {configComparison && (
+            <span
+              className="status-tag"
+              data-tone={configComparison.tone}
+              data-status={configComparison.status}
+              data-testid="robot-match-status"
+              title={configComparison.detail}
+            >
+              {configComparison.label}
+            </span>
+          )}
         </div>
 
-        {onFlipChange && (
-          <>
-            <label className="sr-only" htmlFor="flip-symmetry-select">
-              Alliance flip symmetry
-            </label>
-            <select
-              id="flip-symmetry-select"
-              className="select header-flip-select"
-              value={flip}
-              onChange={e => onFlipChange(e.target.value as AllianceFlip)}
-              title="Field alliance symmetry (Rotate 180° or Mirror across centerline)"
-              data-testid="flip-symmetry-select"
+        <div className="header-controls">
+          <div
+            className="segmented"
+            role="group"
+            aria-label="Alliance perspective"
+          >
+            <button
+              type="button"
+              className="segmented-btn"
+              data-alliance="blue"
+              aria-pressed={alliance === 'blue'}
+              onClick={() => onAllianceChange('blue')}
             >
-              <option value="rotate">Rotate 180°</option>
-              <option value="mirror">Mirror</option>
-            </select>
-          </>
-        )}
+              Blue
+            </button>
+            <button
+              type="button"
+              className="segmented-btn"
+              data-alliance="red"
+              aria-pressed={alliance === 'red'}
+              onClick={() => onAllianceChange('red')}
+            >
+              Red
+            </button>
+          </div>
 
-        <button
-          type="button"
-          className="btn btn-icon"
-          onClick={onThemeToggle}
-          aria-label={`Switch to ${theme === 'light' ? 'dark pit' : 'light gym'} theme`}
-          title={`Theme: ${theme === 'light' ? 'Light (bright gym)' : 'Dark (dim pit)'}`}
-          data-testid="theme-toggle"
-        >
-          {theme === 'light' ? <IconMoon /> : <IconSun />}
-        </button>
+          {onFlipChange && (
+            <>
+              <label className="sr-only" htmlFor="flip-symmetry-select">
+                Alliance flip symmetry
+              </label>
+              <select
+                id="flip-symmetry-select"
+                className="select header-flip-select"
+                value={flip}
+                onChange={e => onFlipChange(e.target.value as AllianceFlip)}
+                title="Field alliance symmetry (Rotate 180° or Mirror across centerline)"
+                data-testid="flip-symmetry-select"
+              >
+                <option value="rotate">Rotate 180°</option>
+                <option value="mirror">Mirror</option>
+              </select>
+            </>
+          )}
 
-        <button
-          type="button"
-          className="btn"
-          onClick={onOpenPitDialog}
-          aria-label="Open Pit Overlay and robot connection settings"
-          data-testid="pit-overlay-button"
-        >
-          <IconRadio />
-          <span>Pit</span>
-        </button>
+          <button
+            type="button"
+            className="btn btn-icon"
+            onClick={onThemeToggle}
+            aria-label={`Switch to ${theme === 'light' ? 'dark pit' : 'light gym'} theme`}
+            title={`Theme: ${theme === 'light' ? 'Light (bright gym)' : 'Dark (dim pit)'}`}
+            data-testid="theme-toggle"
+          >
+            {theme === 'light' ? <IconMoon /> : <IconSun />}
+          </button>
+
+          <button
+            type="button"
+            className="btn"
+            onClick={onOpenPitDialog}
+            aria-label="Open Pit Overlay and robot connection settings"
+            data-testid="pit-overlay-button"
+          >
+            <IconRadio />
+            <span>Pit</span>
+          </button>
+        </div>
       </div>
     </header>
   );
