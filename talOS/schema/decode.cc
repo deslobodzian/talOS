@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "flatbuffers/reflection.h"
+#include "talOS/schema/field_path.h"
 #include "talOS/schema/verify.h"
 
 namespace talos::schema {
@@ -25,48 +26,18 @@ void AppendFloat(float value, std::string& out) {
   out.append(buffer, result.ptr);
 }
 
-template <class T>
-std::int64_t Read(const std::uint8_t* data) {
-  T value;
-  std::memcpy(&value, data, sizeof value);
-  return static_cast<std::int64_t>(value);
-}
-
-// An integer, bool or enum scalar of `base` at `data`.
-std::int64_t ReadInteger(reflection::BaseType base, const std::uint8_t* data) {
-  using reflection::BaseType;
-  switch (base) {
-    case BaseType::Bool:
-    case BaseType::UByte:
-    case BaseType::UType:
-      return Read<std::uint8_t>(data);
-    case BaseType::Byte:
-      return Read<std::int8_t>(data);
-    case BaseType::Short:
-      return Read<std::int16_t>(data);
-    case BaseType::UShort:
-      return Read<std::uint16_t>(data);
-    case BaseType::Int:
-      return Read<std::int32_t>(data);
-    case BaseType::UInt:
-      return Read<std::uint32_t>(data);
-    default:
-      return Read<std::int64_t>(data);
-  }
-}
-
 constexpr int kMaxDepth = 32;
 constexpr std::size_t kMaxStructVisits = 4096;
 constexpr std::size_t kMaxElements = 16384;
 
 bool AppendStruct(const reflection::Schema& schema,
-                  const reflection::Object& object, const std::uint8_t* data,
+                  const reflection::Object& object, const std::byte* data,
                   std::string& out, int depth, std::vector<bool>& open,
                   std::size_t& visits, std::size_t& elements);
 
 // A scalar, enum or nested struct of `base`/`index` at `data`.
 bool AppendValue(const reflection::Schema& schema, reflection::BaseType base,
-                 std::int32_t index, const std::uint8_t* data, std::string& out,
+                 std::int32_t index, const std::byte* data, std::string& out,
                  int depth, std::vector<bool>& open, std::size_t& visits,
                  std::size_t& elements) {
   using reflection::BaseType;
@@ -113,7 +84,7 @@ bool AppendValue(const reflection::Schema& schema, reflection::BaseType base,
     out += std::to_string(value);
     return true;
   }
-  const std::int64_t value = ReadInteger(base, data);
+  const std::int64_t value = ReadInt64(base, data);
   if (base == BaseType::Bool) {
     out += value != 0 ? "true" : "false";
     return true;
@@ -135,7 +106,7 @@ bool AppendValue(const reflection::Schema& schema, reflection::BaseType base,
 }
 
 bool AppendStruct(const reflection::Schema& schema,
-                  const reflection::Object& object, const std::uint8_t* data,
+                  const reflection::Object& object, const std::byte* data,
                   std::string& out, int depth, std::vector<bool>& open,
                   std::size_t& visits, std::size_t& elements) {
   if (depth >= kMaxDepth || visits >= kMaxStructVisits || !object.is_struct() ||
@@ -172,7 +143,7 @@ bool AppendStruct(const reflection::Schema& schema,
     if (i != 0) out += ", ";
     out += field.name()->str();
     out += ": ";
-    const std::uint8_t* at = data + field.offset();
+    const std::byte* at = data + field.offset();
     if (type.base_type() != reflection::BaseType::Array) {
       if (!AppendValue(schema, type.base_type(), type.index(), at, out,
                        depth + 1, open, visits, elements))
@@ -235,22 +206,11 @@ void AppendMessage(const std::string& bfbs, std::string_view name,
     return;
   }
   const std::size_t start = out.size();
-  const std::size_t num_objects =
-      schema.objects() != nullptr ? schema.objects()->size() : 0;
-  std::vector<bool> open(num_objects, false);
-  if (schema.objects() != nullptr) {
-    for (flatbuffers::uoffset_t i = 0; i < schema.objects()->size(); ++i) {
-      if (schema.objects()->Get(i) == object) {
-        open[i] = true;
-        break;
-      }
-    }
-  }
+  std::vector<bool> open = InitOpenObjects(schema, *object);
   std::size_t visits = 0;
   std::size_t elements = 0;
-  if (!AppendStruct(schema, *object,
-                    reinterpret_cast<const std::uint8_t*>(payload.data()), out,
-                    0, open, visits, elements)) {
+  if (!AppendStruct(schema, *object, payload.data(), out, 0, open, visits,
+                    elements)) {
     out.resize(start);
     out += "<invalid struct schema>";
   }

@@ -24,24 +24,15 @@ bool DrivesNothing(const Command& c, const Config& config) {
       c.pwm_output_count != config.pwm_outputs.size()) {
     return false;
   }
+  if (!CommandDrivesNothing(c)) return false;
   for (std::size_t i = 0; i < c.count; ++i) {
-    const auto& r = c.motors[i];
-    if (r.id != config.motors[i].id || r.mode != Mode::kNeutral || r.slot > 2 ||
-        r.demand != 0 || r.feedforward_v != 0) {
-      return false;
-    }
+    if (c.motors[i].id != config.motors[i].id) return false;
   }
   for (std::size_t i = 0; i < c.digital_output_count; ++i) {
-    if (c.digital_outputs[i].id != config.digital_outputs[i].id ||
-        c.digital_outputs[i].value) {
-      return false;
-    }
+    if (c.digital_outputs[i].id != config.digital_outputs[i].id) return false;
   }
   for (std::size_t i = 0; i < c.pwm_output_count; ++i) {
-    if (c.pwm_outputs[i].id != config.pwm_outputs[i].id ||
-        c.pwm_outputs[i].mode != PwmMode::kOff) {
-      return false;
-    }
+    if (c.pwm_outputs[i].id != config.pwm_outputs[i].id) return false;
   }
   return true;
 }

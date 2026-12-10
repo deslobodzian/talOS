@@ -20,6 +20,7 @@
 #include "talOS/hardware/gateway.h"
 #include "talOS/hardware/sim_rings.h"
 #include "talOS/simulation/mujoco/gateway_extension.h"
+#include "talOS/simulation/mujoco/plant_internal.h"
 #include "talOS/simulation/mujoco/scripted_shooter.h"
 #include "talOS/simulation/plant_clock.h"
 
@@ -39,14 +40,6 @@ constexpr double kVisionBackingClearanceM = 0.02;
 static_assert(sizeof(::sim::GamePieces) == 16 + kMaxGamePieces * 13);
 static_assert(sizeof(::sim::WheelContacts) == 144);
 static_assert(sizeof(::sim::VisionVisibility) == 112);
-
-struct ScopedHook {
-  explicit ScopedHook(bool& active) : active_(active) { active_ = true; }
-  ~ScopedHook() { active_ = false; }
-  ScopedHook(const ScopedHook&) = delete;
-  ScopedHook& operator=(const ScopedHook&) = delete;
-  bool& active_;
-};
 
 }  // namespace
 
@@ -111,7 +104,7 @@ void MujocoGatewayExtension::BeforeTick(const TickInput& tick) {
     throw std::logic_error(
         "MujocoGatewayExtension::BeforeTick called reentrantly");
   }
-  ScopedHook guard(in_hook_);
+  internal::ScopedHook guard(in_hook_);
   if (plant_ != nullptr) plant_->SetMatchInput(MatchInputOf(tick));
 }
 
@@ -155,7 +148,7 @@ void MujocoGatewayExtension::AfterTick(uint64_t now_us) {
         "MujocoGatewayExtension::AfterTick called reentrantly");
   }
   if (plant_ == nullptr || backend_ == nullptr) return;
-  ScopedHook guard(in_hook_);
+  internal::ScopedHook guard(in_hook_);
   if (!table_printed_) {  // the first tick, after the gateway bound the plant
     if (options_.log != nullptr) {
       *options_.log << plant_->binding_table() << std::flush;

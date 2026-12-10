@@ -226,5 +226,65 @@ TEST(GateTest, NeutralCommandEchoesStateAndCoastsAtMostMaxMotors) {
   EXPECT_EQ(NeutralCommand(state, too_many).count, kMaxMotors);
 }
 
+// REQ-OPS-20, REQ-SAFE-02: CommandDrivesNothing holds only for valid counts
+// with neutral zero-demand/feedforward motors on slots 0..2, false digital
+// outputs, and kOff PWM outputs (failing closed on NaN, pulse-0, or oversize
+// counts).
+TEST(GateTest, CommandDrivesNothingRejectsAnyDriveOrMalformedEntry) {
+  Command cmd{};
+  EXPECT_TRUE(CommandDrivesNothing(cmd));
+
+  cmd.count = 1;
+  cmd.motors[0] = MotorRequest{1, Mode::kNeutral, 2, 0.0, 0.0};
+  cmd.digital_output_count = 1;
+  cmd.digital_outputs[0] = DigitalOutputRequest{1, false};
+  cmd.pwm_output_count = 1;
+  cmd.pwm_outputs[0] = PwmRequest{1, PwmMode::kOff, 0.0};
+  EXPECT_TRUE(CommandDrivesNothing(cmd));
+
+  Command non_neutral = cmd;
+  non_neutral.motors[0].mode = Mode::kVoltage;
+  EXPECT_FALSE(CommandDrivesNothing(non_neutral));
+
+  Command bad_slot = cmd;
+  bad_slot.motors[0].slot = 3;
+  EXPECT_FALSE(CommandDrivesNothing(bad_slot));
+
+  Command nonzero_demand = cmd;
+  nonzero_demand.motors[0].demand = 0.01;
+  EXPECT_FALSE(CommandDrivesNothing(nonzero_demand));
+
+  Command nan_demand = cmd;
+  nan_demand.motors[0].demand = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_FALSE(CommandDrivesNothing(nan_demand));
+
+  Command nan_ff = cmd;
+  nan_ff.motors[0].feedforward_v = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_FALSE(CommandDrivesNothing(nan_ff));
+
+  Command active_dio = cmd;
+  active_dio.digital_outputs[0].value = true;
+  EXPECT_FALSE(CommandDrivesNothing(active_dio));
+
+  // A kPulse PWM with output 0.0 still drives the centre pulse.
+  Command center_pwm = cmd;
+  center_pwm.pwm_outputs[0].mode = PwmMode::kPulse;
+  center_pwm.pwm_outputs[0].output = 0.0;
+  EXPECT_FALSE(CommandDrivesNothing(center_pwm));
+
+  Command bad_motor_count = cmd;
+  bad_motor_count.count = static_cast<uint16_t>(kMaxMotors + 1);
+  EXPECT_FALSE(CommandDrivesNothing(bad_motor_count));
+
+  Command bad_dio_count = cmd;
+  bad_dio_count.digital_output_count =
+      static_cast<uint16_t>(kMaxDigitalOutputs + 1);
+  EXPECT_FALSE(CommandDrivesNothing(bad_dio_count));
+
+  Command bad_pwm_count = cmd;
+  bad_pwm_count.pwm_output_count = static_cast<uint16_t>(kMaxPwmOutputs + 1);
+  EXPECT_FALSE(CommandDrivesNothing(bad_pwm_count));
+}
+
 }  // namespace
 }  // namespace talos::hardware

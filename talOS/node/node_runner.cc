@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cerrno>
-#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -98,40 +97,6 @@ struct Flags {
   bool log_set = false;  // --log was passed (vs. the /tmp default)
 };
 
-std::uint64_t ParseUint64Flag(std::string_view value, const char* flag) {
-  if (value.empty()) {
-    throw std::invalid_argument(std::string{flag} +
-                                " requires a nonnegative integer");
-  }
-  std::uint64_t result = 0;
-  const char* begin = value.data();
-  const char* end = begin + value.size();
-  const auto [ptr, ec] = std::from_chars(begin, end, result);
-  if (ec != std::errc{} || ptr != end) {
-    throw std::invalid_argument(std::string{flag} +
-                                ": invalid nonnegative integer '" +
-                                std::string{value} + "'");
-  }
-  return result;
-}
-
-int ParseNonNegativeIntFlag(std::string_view value, const char* flag) {
-  if (value.empty()) {
-    throw std::invalid_argument(std::string{flag} +
-                                " requires a nonnegative integer");
-  }
-  int result = 0;
-  const char* begin = value.data();
-  const char* end = begin + value.size();
-  const auto [ptr, ec] = std::from_chars(begin, end, result);
-  if (ec != std::errc{} || ptr != end || result < 0) {
-    throw std::invalid_argument(std::string{flag} +
-                                ": invalid nonnegative integer '" +
-                                std::string{value} + "'");
-  }
-  return result;
-}
-
 Flags ParseFlags(int argc, char** argv, const char* node_name) {
   if (node_name == nullptr) throw std::invalid_argument("null node_name");
   if (argc < 0 || (argc > 0 && argv == nullptr)) {
@@ -158,11 +123,12 @@ Flags ParseFlags(int argc, char** argv, const char* node_name) {
       flags.log_path = argv[++i];
       flags.log_set = true;
     } else if (arg == "--log-max-bytes" && i + 1 < argc) {
-      flags.log_max_bytes = ParseUint64Flag(argv[++i], "--log-max-bytes");
+      flags.log_max_bytes =
+          config::ParseUint64Flag("--log-max-bytes", argv[++i]);
     } else if (arg == "--log-window-us" && i + 1 < argc) {
       flags.log_window = event::log::ParseLogWindowUs(argv[++i]);
     } else if (arg == "--session-id" && i + 1 < argc) {
-      flags.session_id = ParseUint64Flag(argv[++i], "--session-id");
+      flags.session_id = config::ParseUint64Flag("--session-id", argv[++i]);
     } else if (arg == "--config" && i + 1 < argc) {
       flags.config_path = argv[++i];
     } else if (arg == "--graph" && i + 1 < argc) {
@@ -172,7 +138,7 @@ Flags ParseFlags(int argc, char** argv, const char* node_name) {
     } else if (arg == "--replay-inputs" && i + 1 < argc) {
       flags.replay_inputs = argv[++i];
     } else if (arg == "--duration-s" && i + 1 < argc) {
-      flags.duration_s = ParseNonNegativeIntFlag(argv[++i], "--duration-s");
+      flags.duration_s = config::ParseIntFlag("--duration-s", argv[++i], 0);
     } else {
       throw std::invalid_argument(
           "usage: node [--sim] [--describe] [--targeted-outputs] "

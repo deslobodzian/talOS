@@ -497,6 +497,13 @@ void AppendJsonString(std::string& out, std::string_view value) {
   out += '"';
 }
 
+std::string QuoteJsonString(std::string_view value) {
+  std::string out;
+  out.reserve(value.size() + 2);
+  AppendJsonString(out, value);
+  return out;
+}
+
 std::string HexHash(std::uint64_t hash) {
   std::string out = "0x";
   for (int shift = kHexHashTopShiftBits; shift >= 0; shift -= kHexNibbleBits) {

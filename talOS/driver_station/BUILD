@@ -88,6 +88,7 @@ cc_binary(
     srcs = ["send_joystick.cc"],
     deps = [
         ":driver_station",
+        ":schedule",
         "//talOS/events:events_os",
         "//talOS/hardware",
         "//talOS/ipc",

@@ -239,6 +239,17 @@ void IgnoreDataFile(const std::string& path, const std::string& label);
 uint16_t ParsePortFlag(std::string_view flag, std::string_view value,
                        bool allow_zero = false);
 
+// A decimal integer CLI flag value >= `min_value` (no leading whitespace or
+// '+', no negative sign when `min_value >= 0`, no trailing characters or
+// overflow), else std::invalid_argument naming `flag`.
+int ParseIntFlag(std::string_view flag, std::string_view value,
+                 int min_value = 0);
+
+// An unsigned 64-bit decimal integer CLI flag value (ASCII digits only, no
+// sign, whitespace, trailing characters, or overflow), else
+// std::invalid_argument naming `flag`.
+uint64_t ParseUint64Flag(std::string_view flag, std::string_view value);
+
 // Effective controller endpoint: an explicit CLI value wins, otherwise the
 // deployment configuration. A zero CLI port means "not given". A CLI address
 // that is not an IPv4 literal throws std::invalid_argument, as config load

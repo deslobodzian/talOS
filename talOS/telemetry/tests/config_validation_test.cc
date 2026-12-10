@@ -185,5 +185,45 @@ TEST(ConfigValidationTest, ChannelSourceBucketNormalizesTopicsAndChannels) {
   EXPECT_EQ(ChannelSourceBucket("pose/valid"), "pose/valid");
 }
 
+// REQ-OPS-22: ForEachTelemetryTopic selects unique SENDER state/status topics
+// matching include/exclude globs, keeping /hw/state/driver_station without
+// .bfbs and skipping schema-less topics like /hw/state.
+TEST(ConfigValidationTest, ForEachTelemetryTopicFiltersDeduplicatesAndOrders) {
+  const std::string bfbs = MakeDoubleStructSchema("arm.State", 1, 1);
+  auto make_source = [](event::SourceKind kind, std::string name,
+                        std::string schema_bfbs) {
+    introspect::naming::SourceShape source;
+    source.kind = kind;
+    source.name = std::move(name);
+    source.bfbs = std::move(schema_bfbs);
+    return source;
+  };
+  introspect::Description node;
+  node.name = "arm";
+  node.target = "//arm:node";
+  node.sources = {
+      make_source(event::SourceKind::WATCHER, "/arm/state", bfbs),
+      make_source(event::SourceKind::SENDER, "/arm/target/teleop", bfbs),
+      make_source(event::SourceKind::SENDER, "/hw/state", ""),
+      make_source(event::SourceKind::SENDER, std::string{kDriverStationTopic},
+                  ""),
+      make_source(event::SourceKind::SENDER, "/arm/state", bfbs),
+      make_source(event::SourceKind::SENDER, "/arm/state", bfbs),
+      make_source(event::SourceKind::SENDER, "/arm/status", bfbs),
+      make_source(event::SourceKind::SENDER, "/secret/state", bfbs),
+  };
+
+  std::vector<std::string> visited;
+  ForEachTelemetryTopic({node}, {"*"}, {"/secret/*"},
+                        [&](const introspect::naming::SourceShape& s) {
+                          visited.push_back(s.name);
+                        });
+  EXPECT_EQ(visited, (std::vector<std::string>{
+                         std::string{kDriverStationTopic},
+                         "/arm/state",
+                         "/arm/status",
+                     }));
+}
+
 }  // namespace
 }  // namespace talos::telemetry

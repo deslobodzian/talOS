@@ -1,14 +1,16 @@
 #pragma once
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
+#include "talOS/driver_station/schedule.h"
 #include "talOS/hardware/sim_physics.h"
 
 namespace talos::simulation {
@@ -27,22 +29,13 @@ inline std::vector<std::string> Split(const std::string& text, char delimiter) {
   return parts;
 }
 
-inline double Number(const std::string& text) {
-  if (text.empty() ||
-      std::isspace(static_cast<unsigned char>(text.front())) != 0) {
+inline double Number(std::string_view text) {
+  const std::optional<double> value =
+      talos::driver_station::ParseFiniteDecimal(text);
+  if (!value) {
     throw std::invalid_argument("schedule numbers must be finite");
   }
-  std::size_t used = 0;
-  double value = 0.0;
-  try {
-    value = std::stod(text, &used);
-  } catch (const std::out_of_range&) {
-    throw std::invalid_argument("schedule numbers must be finite");
-  }
-  if (used != text.size() || !std::isfinite(value)) {
-    throw std::invalid_argument("schedule numbers must be finite");
-  }
-  return value;
+  return *value;
 }
 
 enum class FaultKind {

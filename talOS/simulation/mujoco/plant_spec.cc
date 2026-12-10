@@ -42,30 +42,6 @@ struct SpecDeleter {
 };
 using SpecPtr = std::unique_ptr<mjSpec, SpecDeleter>;
 
-void ValidatePerturbations(const hardware::sim::PlantPerturbations& p,
-                           const std::string& file) {
-  if (!std::isfinite(p.friction_scale) || !(p.friction_scale > 0.0)) {
-    Refuse(file + ": friction_scale must be finite and positive");
-  }
-  if (!std::isfinite(p.mass_scale) || !(p.mass_scale > 0.0)) {
-    Refuse(file + ": mass_scale must be finite and positive");
-  }
-  if (!std::isfinite(p.cg_offset_x_m) || !std::isfinite(p.cg_offset_y_m) ||
-      !std::isfinite(p.cg_offset_z_m)) {
-    Refuse(file + ": cg_offset_m coordinates must be finite");
-  }
-  if (!std::isfinite(p.wheel_radius_scale) || !(p.wheel_radius_scale > 0.0)) {
-    Refuse(file + ": wheel_radius_scale must be finite and positive");
-  }
-  if (!std::isfinite(p.battery_voltage_offset_v)) {
-    Refuse(file + ": battery_voltage_offset_v must be finite");
-  }
-  if (!std::isfinite(p.battery_resistance_scale) ||
-      !(p.battery_resistance_scale > 0.0)) {
-    Refuse(file + ": battery_resistance_scale must be finite and positive");
-  }
-}
-
 struct SpecSwerveWheel {
   mjsBody* steer_body{nullptr};
   mjsBody* wheel_body{nullptr};
@@ -569,7 +545,7 @@ CompiledWorld CompileWorld(const PlantModel& model,
       !std::isfinite(model.start_yaw_rad)) {
     Refuse(robot_file + ": start_pose coordinates and yaw must be finite");
   }
-  ValidatePerturbations(model.perturbations, robot_file);
+  hardware::sim::ValidatePlantPerturbations(model.perturbations, robot_file);
   SpecPtr world =
       model.field_xml.empty() ? FlatCarpet() : Parse(model.field_xml, "field");
   SpecPtr robot = Parse(robot_file, "robot");

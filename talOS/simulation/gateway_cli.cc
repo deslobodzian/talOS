@@ -1,7 +1,6 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <cctype>
 #include <charconv>
 #include <cmath>
 #include <cstddef>
@@ -50,7 +49,6 @@ constexpr const char* kUsage =
 
 constexpr double kMaxWheelRadiusErrorFrac = 0.5;
 constexpr double kMaxBatteryVoltageV = 16.0;
-constexpr int kMaxUdpPort = 65535;
 constexpr std::size_t kNumberBufferBytes = 32;
 
 // Shared-memory slot contracts: docs/DATA_FLOW.md.
@@ -58,34 +56,14 @@ static_assert(sizeof(::geometry::OdometrySample) == 56);
 static_assert(sizeof(::sim::ChassisPose) == 104);
 
 // Each value parser takes the flag it parses for, so a refusal names it.
-double FiniteNumber(std::string_view flag, const std::string& text) {
-  const auto refuse = [&] {
-    return std::invalid_argument(std::string{flag} +
-                                 " must be a finite decimal number: " + text);
-  };
-  if (text.empty() ||
-      std::isspace(static_cast<unsigned char>(text.front())) != 0) {
-    throw refuse();
+double FiniteNumber(std::string_view flag, std::string_view text) {
+  const std::optional<double> value = ds::ParseFiniteDecimal(text);
+  if (!value) {
+    throw std::invalid_argument(
+        std::string{flag} +
+        " must be a finite decimal number: " + std::string{text});
   }
-  std::string_view digits{text};
-  if (digits.front() == '+' || digits.front() == '-') {
-    digits.remove_prefix(1);
-  }
-  if (digits.size() >= 2 && digits[0] == '0' &&
-      (digits[1] == 'x' || digits[1] == 'X')) {
-    throw refuse();
-  }
-  std::size_t used = 0;
-  double value = 0.0;
-  try {
-    value = std::stod(text, &used);
-  } catch (const std::exception&) {
-    throw refuse();
-  }
-  if (used != text.size() || !std::isfinite(value)) {
-    throw refuse();
-  }
-  return value;
+  return *value;
 }
 
 talos::config::SimulationStartPose StartPose(const std::string& text) {
@@ -137,50 +115,6 @@ double DurationSeconds(const std::string& text) {
   const double value = FiniteNumber("--duration-s", text);
   if (value < 0.0 || std::signbit(value)) {
     throw std::invalid_argument("--duration-s must be finite and nonnegative");
-  }
-  return value;
-}
-
-bool AllAsciiDigits(const std::string& text) {
-  return !text.empty() && std::all_of(text.begin(), text.end(), [](char c) {
-    return c >= '0' && c <= '9';
-  });
-}
-
-uint16_t Port(std::string_view flag, const std::string& text) {
-  const auto refuse = [&] {
-    return std::invalid_argument(std::string{flag} +
-                                 " must be between 1 and 65535: " + text);
-  };
-  if (!AllAsciiDigits(text)) {
-    throw refuse();
-  }
-  std::size_t used = 0;
-  int value = 0;
-  try {
-    value = std::stoi(text, &used);
-  } catch (const std::out_of_range&) {
-    throw refuse();
-  }
-  if (used != text.size() || value <= 0 || value > kMaxUdpPort) {
-    throw refuse();
-  }
-  return static_cast<uint16_t>(value);
-}
-
-uint64_t SessionId(const std::string& text) {
-  if (!AllAsciiDigits(text)) {
-    throw std::invalid_argument("--session-id must be an unsigned integer");
-  }
-  std::size_t used = 0;
-  uint64_t value = 0;
-  try {
-    value = std::stoull(text, &used);
-  } catch (const std::out_of_range&) {
-    throw std::invalid_argument("--session-id must be an unsigned integer");
-  }
-  if (used != text.size()) {
-    throw std::invalid_argument("--session-id must be an unsigned integer");
   }
   return value;
 }
@@ -291,14 +225,16 @@ GatewayArgs ParseGatewayArgs(int argc, char** argv,
     } else if (arg == "--sim-scene-out") {
       args.sim_scene_out = require_value(i, "--sim-scene-out");
     } else if (arg == "--session-id") {
-      args.session_id = SessionId(require_value(i, "--session-id"));
+      args.session_id = talos::config::ParseUint64Flag(
+          "--session-id", require_value(i, "--session-id"));
     } else if (arg == "--schedule-start-file") {
       args.schedule_start_file = require_value(i, "--schedule-start-file");
     } else if (arg == "--port") {
-      args.port_flag = Port("--port", require_value(i, "--port"));
+      args.port_flag =
+          talos::config::ParsePortFlag("--port", require_value(i, "--port"));
     } else if (arg == "--remote-port") {
-      args.remote_port_flag =
-          Port("--remote-port", require_value(i, "--remote-port"));
+      args.remote_port_flag = talos::config::ParsePortFlag(
+          "--remote-port", require_value(i, "--remote-port"));
     } else if (arg == "--duration-s") {
       args.duration_s = DurationSeconds(require_value(i, "--duration-s"));
     } else if (arg == "--mode-schedule") {

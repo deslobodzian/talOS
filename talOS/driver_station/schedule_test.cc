@@ -86,5 +86,27 @@ TEST(Schedule, RejectsMalformedJoystickSchedules) {
   }
 }
 
+// REQ-CONTRACT-17: ParseFiniteDecimal accepts finite decimal numbers and
+// rejects whitespace, hex floats, non-finite literals, overflow, and embedded
+// NUL bytes.
+TEST(Schedule, ParseFiniteDecimalAcceptsOnlyFiniteDecimals) {
+  ASSERT_TRUE(ParseFiniteDecimal("0").has_value());
+  EXPECT_DOUBLE_EQ(*ParseFiniteDecimal("0"), 0.0);
+  ASSERT_TRUE(ParseFiniteDecimal("-1.25e2").has_value());
+  EXPECT_DOUBLE_EQ(*ParseFiniteDecimal("-1.25e2"), -125.0);
+  ASSERT_TRUE(ParseFiniteDecimal("+0.5").has_value());
+  EXPECT_DOUBLE_EQ(*ParseFiniteDecimal("+0.5"), 0.5);
+
+  for (const std::string_view bad :
+       {std::string_view{""}, std::string_view{" 1"}, std::string_view{"1 "},
+        std::string_view{"0x1p4"}, std::string_view{"+0X1p0"},
+        std::string_view{"-0x1p-1"}, std::string_view{"nan"},
+        std::string_view{"inf"}, std::string_view{"-inf"},
+        std::string_view{"1e400"}, std::string_view{"1.5x"},
+        std::string_view{"1\0x", 3}}) {
+    EXPECT_FALSE(ParseFiniteDecimal(bad).has_value()) << bad;
+  }
+}
+
 }  // namespace
 }  // namespace talos::driver_station

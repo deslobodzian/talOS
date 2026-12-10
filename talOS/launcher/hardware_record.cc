@@ -21,6 +21,7 @@
 #include "talOS/events/session_manifest.h"
 #include "talOS/hardware/messages.h"
 #include "talOS/hardware/packet.h"
+#include "talOS/introspection/describe.h"
 #include "talOS/protocol/types.h"
 #include "talOS/schema/field_path.h"
 #include "talOS/schema/identity.h"
@@ -29,37 +30,6 @@ namespace talos::launcher {
 namespace {
 
 namespace ds = driver_station;
-
-// The length of the well-formed UTF-8 sequence (RFC 3629) that `text`
-// starts with a non-ASCII byte of, or 0 if it does not start one.
-std::size_t Utf8Length(std::string_view text) {
-  const auto at = [&](std::size_t i) {
-    return static_cast<unsigned char>(text[i]);
-  };
-  const unsigned char lead = at(0);
-  std::size_t length = 0;
-  unsigned char low = 0x80;
-  unsigned char high = 0xBF;
-  if (lead >= 0xC2 && lead <= 0xDF) {
-    length = 2;
-  } else if (lead >= 0xE0 && lead <= 0xEF) {
-    length = 3;
-    if (lead == 0xE0) low = 0xA0;   // Overlong.
-    if (lead == 0xED) high = 0x9F;  // Surrogates.
-  } else if (lead >= 0xF0 && lead <= 0xF4) {
-    length = 4;
-    if (lead == 0xF0) low = 0x90;   // Overlong.
-    if (lead == 0xF4) high = 0x8F;  // Past U+10FFFF.
-  } else {
-    return 0;
-  }
-  if (text.size() < length) return 0;
-  if (at(1) < low || at(1) > high) return 0;
-  for (std::size_t i = 2; i < length; ++i) {
-    if (at(i) < 0x80 || at(i) > 0xBF) return 0;
-  }
-  return length;
-}
 
 // Appends `"key":` members to an object under construction; the caller adds
 // the braces and brackets.
@@ -81,37 +51,7 @@ class Json {
   // names are cut at a fixed length, possibly inside a character, so a byte
   // that does not begin a complete UTF-8 sequence is written as \u00XX.
   Json& Text(std::string_view value) {
-    constexpr char kHex[] = "0123456789abcdef";
-    const auto escape = [&](unsigned char c) {
-      out_ += "\\u00";
-      out_ += kHex[c >> 4];
-      out_ += kHex[c & 15];
-    };
-    out_ += '"';
-    for (std::size_t i = 0; i < value.size();) {
-      const auto c = static_cast<unsigned char>(value[i]);
-      if (c < 0x80) {
-        if (c == '"' || c == '\\') {
-          out_ += '\\';
-          out_ += static_cast<char>(c);
-        } else if (c < 0x20) {
-          escape(c);
-        } else {
-          out_ += static_cast<char>(c);
-        }
-        ++i;
-        continue;
-      }
-      const std::size_t length = Utf8Length(value.substr(i));
-      if (length == 0) {
-        escape(c);
-        ++i;
-      } else {
-        out_ += value.substr(i, length);
-        i += length;
-      }
-    }
-    out_ += '"';
+    introspect::AppendJsonString(out_, value);
     return *this;
   }
   Json& Bool(bool value) {

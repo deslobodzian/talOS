@@ -172,6 +172,37 @@ inline bool TorqueCurrentAllowed(const MotorConfig& m, const MotorRequest& r) {
          std::abs(r.demand) <= m.max_torque_current_a && r.feedforward_v == 0;
 }
 
+// Whether `c` drives no actuator: valid output counts, every addressed motor
+// is kNeutral with valid slot and zero demand and feedforward (NaN fails the
+// != 0.0 check), every digital output is false, and every PWM output is kOff
+// (a pulse of 0 is the centre pulse, which drives).
+inline bool CommandDrivesNothing(const Command& c) {
+  if (c.count > c.motors.size() ||
+      c.digital_output_count > c.digital_outputs.size() ||
+      c.pwm_output_count > c.pwm_outputs.size()) {
+    return false;
+  }
+  constexpr uint8_t kMaxMotorSlot = 2;
+  for (std::size_t i = 0; i < c.count; ++i) {
+    const auto& r = c.motors[i];
+    if (r.mode != Mode::kNeutral || r.slot > kMaxMotorSlot || r.demand != 0.0 ||
+        r.feedforward_v != 0.0) {
+      return false;
+    }
+  }
+  for (std::size_t i = 0; i < c.digital_output_count; ++i) {
+    if (c.digital_outputs[i].value) {
+      return false;
+    }
+  }
+  for (std::size_t i = 0; i < c.pwm_output_count; ++i) {
+    if (c.pwm_outputs[i].mode != PwmMode::kOff) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // Whether the gateway is ready to be commanded: configured and enabled, with
 // no hardware fault latched.
 inline bool GatewayReady(const State& state) {

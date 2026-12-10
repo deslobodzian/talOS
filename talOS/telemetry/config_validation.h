@@ -115,6 +115,23 @@ void CheckDictionaryChannelCap(
 // `std::runtime_error` naming the page counts, burst limit and `slot_count`.
 PageBudget CheckDictionaryPageBudget(std::span<const ChannelDef> dictionary);
 
+// The Driver Station packet topic whose fixed channel schema is decoded by
+// `DriverStationChannels()` / `ReadDriverStation()` rather than `.bfbs`.
+inline constexpr std::string_view kDriverStationTopic =
+    "/hw/state/driver_station";
+
+// Visits every unique SENDER `state` or `status` topic in `graph` matching
+// `include_globs` and not excluded by `exclude_globs`, in graph declaration
+// order, that contributes telemetry channels (either `kDriverStationTopic` or
+// a topic with non-empty `.bfbs` reflection bytes; schema-less topics such as
+// `/hw/state` are skipped). Shared by `BuildTelemetryDictionary` and
+// `Telemetry::Impl::BuildFromGraph`.
+void ForEachTelemetryTopic(
+    const introspect::DeclaredGraph& graph,
+    const std::vector<std::string>& include_globs,
+    const std::vector<std::string>& exclude_globs,
+    const std::function<void(const introspect::naming::SourceShape&)>& visit);
+
 // Builds the telemetry dictionary that `Telemetry::BuildFromGraph` constructs
 // from `graph` under `include_globs` and `exclude_globs` (excluding
 // subscriptions and pose extraction). When `uncounted` is non-null, clears it

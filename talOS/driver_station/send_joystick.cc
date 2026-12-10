@@ -5,16 +5,17 @@
 // wire encoding the Rio sends, so nodes downstream cannot tell the difference.
 #include <cctype>
 #include <chrono>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
 
 #include "talOS/driver_station/driver_station.h"
+#include "talOS/driver_station/schedule.h"
 #include "talOS/events/os/poller.h"
 #include "talOS/hardware/packet.h"
 #include "talOS/ipc/publisher.h"
@@ -22,33 +23,14 @@
 
 namespace {
 
-float AxisValue(const std::string& text) {
-  if (text.empty() || std::isspace(static_cast<unsigned char>(text.front()))) {
-    throw std::invalid_argument("axis values must be within [-1, 1]: '" + text +
-                                "'");
+float AxisValue(std::string_view text) {
+  const std::optional<double> value =
+      talos::driver_station::ParseFiniteDecimal(text);
+  if (!value || *value < -1.0 || *value > 1.0) {
+    throw std::invalid_argument("axis values must be within [-1, 1]: '" +
+                                std::string{text} + "'");
   }
-  std::string_view digits{text};
-  if (digits.front() == '+' || digits.front() == '-') {
-    digits.remove_prefix(1);
-  }
-  if (digits.size() >= 2 && digits[0] == '0' &&
-      (digits[1] == 'x' || digits[1] == 'X')) {
-    throw std::invalid_argument("axis values must be within [-1, 1]: '" + text +
-                                "'");
-  }
-  std::size_t used = 0;
-  double value = 0;
-  try {
-    value = std::stod(text, &used);
-  } catch (const std::exception&) {
-    used = 0;
-  }
-  if (used == 0 || used != text.size() || !std::isfinite(value) ||
-      value < -1.0 || value > 1.0) {
-    throw std::invalid_argument("axis values must be within [-1, 1]: '" + text +
-                                "'");
-  }
-  return static_cast<float>(value);
+  return static_cast<float>(*value);
 }
 
 uint32_t ButtonMask(const std::string& text) {

@@ -36,6 +36,7 @@ cc_library(
     name = "decode",
     srcs = ["decode.cc"],
     hdrs = ["decode.h"],
+    implementation_deps = [":field_path"],
     deps = [
         ":identity",
         ":verify",
@@ -118,6 +119,7 @@ cc_library(
     name = "schema_hash",
     srcs = ["schema_hash.cc"],
     hdrs = ["schema_hash.h"],
+    implementation_deps = [":identity"],
     deps = [
         ":verify",
         "@flatbuffers//:runtime_cc",

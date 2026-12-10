@@ -47,6 +47,18 @@ cc_library(
     ],
 )
 
+# Streaming SHA-256 (FIPS 180-4) of bytes or a file: header-only with zero
+# dependencies so both the launcher and Studio's offline tools can share it
+# (REQ-SAFE-35).
+cc_library(
+    name = "file_digest",
+    hdrs = ["file_digest.h"],
+    visibility = [
+        "//studio:__subpackages__",
+        "//talOS/launcher:__pkg__",
+    ],
+)
+
 # A session's records: its manifest, run history, lock, retention facts and
 # the atomic writes that keep them.
 cc_library(
@@ -56,7 +68,6 @@ cc_library(
         "session_lock.cc",
     ],
     hdrs = [
-        "file_digest.h",
         "session.h",
         "session_lock.h",
     ],
@@ -64,9 +75,11 @@ cc_library(
         ":console_line",
         "//talOS/introspection:lock_file",
         "//talOS/memory:shared_memory",
+        "//talOS/process:signals_blocked",
     ],
     visibility = ["//studio/review:__pkg__"],
     deps = [
+        ":file_digest",
         ":session_retention",
         "//talOS/events:session_manifest",
         "//talOS/introspection:describe",
@@ -82,6 +95,7 @@ cc_library(
     name = "session_file_worker",
     srcs = ["session_file_worker.cc"],
     hdrs = ["session_file_worker.h"],
+    implementation_deps = ["//talOS/process:signals_blocked"],
     deps = ["//talOS/process"],
 )
 
@@ -151,6 +165,7 @@ cc_library(
     name = "child_output",
     srcs = ["child_output.cc"],
     hdrs = ["child_output.h"],
+    implementation_deps = ["//talOS/process:signals_blocked"],
     deps = [
         ":console_line",
         ":spawn",
@@ -564,6 +579,7 @@ cc_library(
     deps = [
         ":child_output",
         ":describe_graph",
+        ":file_digest",
         ":hardware_record",
         ":roster",
         ":session",
@@ -591,6 +607,7 @@ cc_library(
     name = "hardware_record",
     srcs = ["hardware_record.cc"],
     hdrs = ["hardware_record.h"],
+    implementation_deps = ["//talOS/introspection:describe"],
     visibility = ["//studio/review:__pkg__"],
     deps = [
         "//talOS/bridge:messages",
@@ -1021,6 +1038,7 @@ cc_test(
         "no_macos_sanitizer",
     ],
     deps = [
+        ":file_digest",
         ":first_exec",
         ":launcher_lib",
         ":log_budget",

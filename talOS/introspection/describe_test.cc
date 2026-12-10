@@ -511,5 +511,23 @@ TEST(Describe, SourceIdScopedAttributesDoNotSmearAcrossSameTopic) {
   EXPECT_EQ(desc.sources[3].flags, naming::kSourceFlagExternal);
 }
 
+// REQ-OPS-08: QuoteJsonString preserves valid RFC 3629 UTF-8 and escapes
+// quotes, backslashes, control characters, and invalid/overlong/surrogate
+// bytes as \u00XX.
+TEST(Describe, QuoteJsonStringPreservesValidUtf8AndEscapesInvalidBytes) {
+  EXPECT_EQ(QuoteJsonString(""), "\"\"");
+  EXPECT_EQ(QuoteJsonString(R"(a"b\c)"), R"("a\"b\\c")");
+  EXPECT_EQ(QuoteJsonString(std::string_view{"\0\n\x1f", 3}),
+            R"("\u0000\u000a\u001f")");
+  // Valid 2-, 3-, and 4-byte UTF-8 sequences pass through unchanged.
+  EXPECT_EQ(QuoteJsonString("a\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80"),
+            "\"a\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80\"");
+  // Invalid bytes, overlong 0xC0 0xAF, UTF-16 surrogate 0xED 0xA0 0x80, and
+  // truncated multi-byte sequences are escaped byte-by-byte.
+  EXPECT_EQ(
+      QuoteJsonString(std::string_view{"\xff\xc0\xaf\xed\xa0\x80\xe2\x82", 8}),
+      R"("\u00ff\u00c0\u00af\u00ed\u00a0\u0080\u00e2\u0082")");
+}
+
 }  // namespace
 }  // namespace talos::introspect

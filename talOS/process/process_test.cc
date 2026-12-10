@@ -27,6 +27,7 @@
 
 #include "talOS/memory/residency.h"
 #include "talOS/process/durable_sync.h"
+#include "talOS/process/signals_blocked.h"
 #include "talOS/process/stop_drain_hook.h"
 
 #if defined(__APPLE__)
@@ -1075,6 +1076,37 @@ TEST(ProcessTest, MemlockZeroReportsRingAndStackLockRefusalsOnceOnStderr) {
   EXPECT_EXIT(RunMemlockZeroChild(), ::testing::ExitedWithCode(0), "");
 }
 #endif
+
+// REQ-OPS-07: SignalsBlocked blocks signals for newly spawned threads and
+// restores the caller's signal mask on normal exit and exception unwind.
+TEST(ProcessTest, SignalsBlockedBlocksChildThreadsAndRestoresOnUnwind) {
+  sigset_t initial{};
+  ASSERT_EQ(::pthread_sigmask(SIG_SETMASK, nullptr, &initial), 0);
+  const bool usr1_was_blocked = sigismember(&initial, SIGUSR1) == 1;
+
+  bool child_saw_usr1_blocked = false;
+  try {
+    const SignalsBlocked guard;
+    sigset_t during{};
+    ASSERT_EQ(::pthread_sigmask(SIG_SETMASK, nullptr, &during), 0);
+    EXPECT_EQ(sigismember(&during, SIGUSR1), 1);
+
+    std::thread worker([&] {
+      sigset_t child_mask{};
+      if (::pthread_sigmask(SIG_SETMASK, nullptr, &child_mask) == 0) {
+        child_saw_usr1_blocked = sigismember(&child_mask, SIGUSR1) == 1;
+      }
+    });
+    worker.join();
+    throw 1;
+  } catch (int) {
+  }
+
+  EXPECT_TRUE(child_saw_usr1_blocked);
+  sigset_t after{};
+  ASSERT_EQ(::pthread_sigmask(SIG_SETMASK, nullptr, &after), 0);
+  EXPECT_EQ(sigismember(&after, SIGUSR1) == 1, usr1_was_blocked);
+}
 
 }  // namespace
 }  // namespace talos::process

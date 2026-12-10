@@ -3,13 +3,11 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
-#include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
-#include <csignal>
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -19,6 +17,7 @@
 
 #include "talOS/launcher/console_line.h"
 #include "talOS/launcher/spawn.h"
+#include "talOS/process/signals_blocked.h"
 
 namespace talos::launcher {
 namespace {
@@ -92,30 +91,14 @@ uint64_t WriteLog(LogFile& file, const std::string& path, std::string bytes) {
   return lost + unwritten;
 }
 
-// A pipe for waking a thread out of poll(): close-on-exec, both ends
-// nonblocking, so a full one already holds a wakeup. Relocates any end
-// assigned below 3 so closed standard descriptors are never occupied by an
-// internal pipe.
+// A pipe for waking a thread out of poll(): close-on-exec, relocated above
+// standard descriptors (CloseOnExecPipe), and both ends nonblocking, so a
+// full one already holds a wakeup.
 void WakePipe(int (&fds)[2], const char* what) {
   {
     const std::lock_guard lock{SpawnMutex()};
     if (!CloseOnExecPipe(fds))
       throw std::system_error(errno, std::generic_category(), what);
-    for (int& fd : fds) {
-      if (fd < 3) {
-        const int moved = ::fcntl(fd, F_DUPFD_CLOEXEC, 3);
-        if (moved < 0) {
-          const int code = errno;
-          ::close(fds[0]);
-          ::close(fds[1]);
-          fds[0] = -1;
-          fds[1] = -1;
-          throw std::system_error(code, std::generic_category(), what);
-        }
-        ::close(fd);
-        fd = moved;
-      }
-    }
   }
   for (const int fd : fds)
     ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL) | O_NONBLOCK);
@@ -132,22 +115,6 @@ void DrainWakes(int reader) {
   while (::read(reader, drained, sizeof drained) > 0) {
   }
 }
-
-// While it lives, threads the calling thread starts block every signal.
-class SignalsBlocked {
- public:
-  SignalsBlocked() {
-    sigset_t all;
-    sigfillset(&all);
-    ::pthread_sigmask(SIG_SETMASK, &all, &previous_);
-  }
-  ~SignalsBlocked() { ::pthread_sigmask(SIG_SETMASK, &previous_, nullptr); }
-  SignalsBlocked(const SignalsBlocked&) = delete;
-  SignalsBlocked& operator=(const SignalsBlocked&) = delete;
-
- private:
-  sigset_t previous_{};
-};
 
 }  // namespace
 
@@ -298,7 +265,7 @@ LauncherOutput::LauncherOutput()
   }
   WakePipe(state.wake, "launcher output wake pipe");
   try {
-    const SignalsBlocked blocked;
+    const process::SignalsBlocked blocked;
     descriptor_writer_ =
         std::thread{[held = state_] { held->DescriptorLoop(); }};
     file_writer_ = std::thread{[held = state_] { held->FileLoop(); }};
@@ -604,7 +571,7 @@ void LauncherOutput::State::FileLoop() {
 ChildOutput::ChildOutput(LauncherOutput* echo) : echo_{echo} {
   WakePipe(wake_, "child output wake pipe");
   try {
-    const SignalsBlocked blocked;
+    const process::SignalsBlocked blocked;
     reader_ = std::thread{[this] { ReadLoop(); }};
     writer_ = std::thread{[this] { WriteLoop(); }};
   } catch (...) {

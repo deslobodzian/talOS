@@ -159,72 +159,6 @@ bool Matches(const Options& options, const talos::launcher::MergedRecord& r,
   return ms >= options.since_ms && ms <= options.until_ms;
 }
 
-std::size_t Utf8Length(std::string_view text) {
-  const auto at = [&](std::size_t i) {
-    return static_cast<unsigned char>(text[i]);
-  };
-  const unsigned char lead = at(0);
-  std::size_t length = 0;
-  unsigned char low = 0x80;
-  unsigned char high = 0xBF;
-  if (lead >= 0xC2 && lead <= 0xDF) {
-    length = 2;
-  } else if (lead >= 0xE0 && lead <= 0xEF) {
-    length = 3;
-    if (lead == 0xE0) low = 0xA0;
-    if (lead == 0xED) high = 0x9F;
-  } else if (lead >= 0xF0 && lead <= 0xF4) {
-    length = 4;
-    if (lead == 0xF0) low = 0x90;
-    if (lead == 0xF4) high = 0x8F;
-  } else {
-    return 0;
-  }
-  if (text.size() < length) return 0;
-  if (at(1) < low || at(1) > high) return 0;
-  for (std::size_t i = 2; i < length; ++i) {
-    if (at(i) < 0x80 || at(i) > 0xBF) return 0;
-  }
-  return length;
-}
-
-std::string JsonString(std::string_view value) {
-  constexpr char kHex[] = "0123456789abcdef";
-  std::string result;
-  result.reserve(value.size() + 2);
-  const auto escape = [&](unsigned char c) {
-    result += "\\u00";
-    result += kHex[c >> 4];
-    result += kHex[c & 15];
-  };
-  result += '"';
-  for (std::size_t i = 0; i < value.size();) {
-    const auto c = static_cast<unsigned char>(value[i]);
-    if (c < 0x80) {
-      if (c == '"' || c == '\\') {
-        result += '\\';
-        result += static_cast<char>(c);
-      } else if (c < 0x20) {
-        escape(c);
-      } else {
-        result += static_cast<char>(c);
-      }
-      ++i;
-      continue;
-    }
-    const std::size_t length = Utf8Length(value.substr(i));
-    if (length == 0) {
-      escape(c);
-      ++i;
-    } else {
-      result += value.substr(i, length);
-      i += length;
-    }
-  }
-  result += '"';
-  return result;
-}
-
 std::string CsvString(std::string_view value) {
   if (value.find_first_of(",\"\r\n") == std::string_view::npos) {
     return std::string{value};
@@ -339,7 +273,7 @@ void ExportRecord(const talos::launcher::MergedRecord& r, std::int64_t base_ns,
   } else if (gap.has_value()) {
     decoded = talos::event::log::DescribeGap(*gap);
   }
-  const auto quote = json ? JsonString : CsvString;
+  const auto quote = json ? talos::introspect::QuoteJsonString : CsvString;
   std::cout << std::setprecision(std::numeric_limits<double>::max_digits10);
   if (json) {
     std::cout << "{\"process\":" << quote(r.process_name())
@@ -517,9 +451,9 @@ std::string AlertsJson(std::string_view topic, const std::string& decoded) {
         const auto alert = talos::introspect::naming::ParseAlertField(field);
         if (!alert) return;
         alerts += alerts.empty() ? "[" : ",";
-        alerts.append("{\"name\":")
-            .append(JsonString(path))
-            .append(",\"level\":\"")
+        alerts.append("{\"name\":");
+        talos::introspect::AppendJsonString(alerts, path);
+        alerts.append(",\"level\":\"")
             .append(AlertLevelName(alert->level))
             .append("\",\"active\":")
             .append(token)

@@ -1,8 +1,5 @@
 #include "talOS/launcher/session_file_worker.h"
 
-#include <pthread.h>
-#include <signal.h>
-
 #include <condition_variable>
 #include <cstdint>
 #include <exception>
@@ -13,6 +10,7 @@
 #include <vector>
 
 #include "talOS/process/process.h"
+#include "talOS/process/signals_blocked.h"
 
 namespace talos::launcher {
 
@@ -85,18 +83,8 @@ SessionFileWorker::~SessionFileWorker() {
 
 void SessionFileWorker::Start() {
   if (thread_.joinable() || stopped_) return;
-  sigset_t all;
-  sigset_t previous;
-  sigfillset(&all);
-  ::pthread_sigmask(SIG_SETMASK, &all, &previous);
-  try {
-    thread_ = std::thread{[state = state_] { Run(state); }};
-  } catch (...) {
-    // The caller's signals stay as they were, whatever the host refused.
-    ::pthread_sigmask(SIG_SETMASK, &previous, nullptr);
-    throw;
-  }
-  ::pthread_sigmask(SIG_SETMASK, &previous, nullptr);
+  const process::SignalsBlocked blocked;
+  thread_ = std::thread{[state = state_] { Run(state); }};
 }
 
 void SessionFileWorker::Post(SessionFileJob kind, std::size_t member, Job job) {

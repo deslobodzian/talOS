@@ -1,11 +1,15 @@
 #pragma once
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
 #include <span>
+#include <stdexcept>
+#include <string>
 #include <string_view>
+#include <utility>
 
 #include "config_error.h"
 
@@ -73,6 +77,40 @@ struct PlantPerturbations {
 
   bool operator==(const PlantPerturbations&) const = default;
 };
+
+// Validates `p`, throwing std::invalid_argument prefixed with `context` if any
+// scale is non-finite or <= 0, or any offset is non-finite.
+inline void ValidatePlantPerturbations(const PlantPerturbations& p,
+                                       std::string_view context) {
+  const auto refuse = [context](std::string_view detail) {
+    std::string message;
+    message.reserve(context.size() + 2 + detail.size());
+    message.append(context);
+    message.append(": ");
+    message.append(detail);
+    throw std::invalid_argument(std::move(message));
+  };
+  if (!std::isfinite(p.friction_scale) || !(p.friction_scale > 0.0)) {
+    refuse("friction_scale must be finite and positive");
+  }
+  if (!std::isfinite(p.mass_scale) || !(p.mass_scale > 0.0)) {
+    refuse("mass_scale must be finite and positive");
+  }
+  if (!std::isfinite(p.cg_offset_x_m) || !std::isfinite(p.cg_offset_y_m) ||
+      !std::isfinite(p.cg_offset_z_m)) {
+    refuse("cg_offset_m coordinates must be finite");
+  }
+  if (!std::isfinite(p.wheel_radius_scale) || !(p.wheel_radius_scale > 0.0)) {
+    refuse("wheel_radius_scale must be finite and positive");
+  }
+  if (!std::isfinite(p.battery_voltage_offset_v)) {
+    refuse("battery_voltage_offset_v must be finite");
+  }
+  if (!std::isfinite(p.battery_resistance_scale) ||
+      !(p.battery_resistance_scale > 0.0)) {
+    refuse("battery_resistance_scale must be finite and positive");
+  }
+}
 
 class ExternalPlant {
  public:

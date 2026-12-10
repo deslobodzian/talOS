@@ -9,7 +9,6 @@
 #include <limits>
 #include <map>
 #include <memory>
-#include <set>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -175,30 +174,15 @@ struct Telemetry::Impl {
       }
     }
 
-    std::set<std::string> seen_topics;
-    for (const auto& node_desc : graph) {
-      for (const auto& source : node_desc.sources) {
-        if (source.kind != event::SourceKind::SENDER) continue;
-        if (seen_topics.contains(source.name)) continue;
-
-        const std::string_view role = introspect::naming::Role(source.name);
-        if (role != "state" && role != "status") continue;
-
-        if (!MatchesGlobs(source.name, include_globs_, exclude_globs_)) {
-          continue;
-        }
-
-        seen_topics.insert(source.name);
-        // Schema-less state/status packets (notably /hw/state) contribute
-        // neither subscriptions nor dictionary channels.
-
-        if (source.name == "/hw/state/driver_station") {
-          ObserveDriverStation(source);
-        } else if (!source.bfbs.empty()) {
-          ObserveDescribedTopic(source, uncounted);
-        }
-      }
-    }
+    ForEachTelemetryTopic(
+        graph, include_globs_, exclude_globs_,
+        [this, &uncounted](const introspect::naming::SourceShape& source) {
+          if (source.name == kDriverStationTopic) {
+            ObserveDriverStation(source);
+          } else {
+            ObserveDescribedTopic(source, uncounted);
+          }
+        });
   }
 
   void SetupPoseExtraction(const introspect::naming::SourceShape& source) {

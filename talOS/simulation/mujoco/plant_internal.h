@@ -1,7 +1,8 @@
 #pragma once
 
 // Package-private interfaces shared across the translation units of
-// //talOS/simulation/mujoco:plant. Not part of the public API (plant.h).
+// //talOS/simulation/mujoco:plant and :gateway_extension. Not part of the
+// public API (plant.h).
 
 #include <mujoco/mujoco.h>
 
@@ -58,6 +59,15 @@ inline bool IsHorizontalAxis(const double axis[3]) {
 [[noreturn]] inline void Refuse(const std::string& message) {
   throw std::invalid_argument(message);
 }
+
+// RAII reentrancy guard for MuJoCo hook and world-rule callbacks.
+struct ScopedHook {
+  explicit ScopedHook(bool& active) : active_(active) { active_ = true; }
+  ~ScopedHook() { active_ = false; }
+  ScopedHook(const ScopedHook&) = delete;
+  ScopedHook& operator=(const ScopedHook&) = delete;
+  bool& active_;
+};
 
 // Pre-compile actuator parameters recorded while rewriting actuators onto the
 // assembled spec before mj_compile.

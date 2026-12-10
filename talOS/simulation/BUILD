@@ -137,7 +137,10 @@ cc_library(
         "//talOS:__subpackages__",
         "//tools:__pkg__",
     ],
-    deps = ["//talOS/hardware"],
+    deps = [
+        "//talOS/driver_station:schedule",
+        "//talOS/hardware",
+    ],
 )
 
 cc_test(

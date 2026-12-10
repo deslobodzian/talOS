@@ -13,37 +13,6 @@
 #include "talOS/protocol/udp.h"
 
 namespace talos::hardware {
-namespace {
-
-constexpr uint8_t kMaxMotorSlot = 2;
-
-// Whether a subsystem's partial request drives no actuator: every addressed
-// motor is kNeutral with valid slot and zero demand and feedforward, every
-// digital output is false, and every PWM output is kOff (a pulse of 0 is the
-// centre pulse, which drives). Mirrors Gateway's DrivesNothing for a single
-// subsystem's partial request.
-bool RequestDrivesNothing(const Command& partial) {
-  for (std::size_t i = 0; i < partial.count; ++i) {
-    const auto& r = partial.motors[i];
-    if (r.mode != Mode::kNeutral || r.slot > kMaxMotorSlot || r.demand != 0.0 ||
-        r.feedforward_v != 0.0) {
-      return false;
-    }
-  }
-  for (std::size_t i = 0; i < partial.digital_output_count; ++i) {
-    if (partial.digital_outputs[i].value) {
-      return false;
-    }
-  }
-  for (std::size_t i = 0; i < partial.pwm_output_count; ++i) {
-    if (partial.pwm_outputs[i].mode != PwmMode::kOff) {
-      return false;
-    }
-  }
-  return true;
-}
-
-}  // namespace
 
 bool HardwareNode::Impl::HasRequestIdentity(const SubsystemTracker& tracker,
                                             const Command& partial) const {
@@ -64,7 +33,7 @@ bool HardwareNode::Impl::IsSupersededNeutral(const SubsystemTracker& tracker,
          !tracker.merge.seen &&
          tracker.merge.Admits(partial.observed_time_us, last_sample_time_us_,
                               config_.command_timeout_us) &&
-         OwnsRequestDevices(tracker, partial) && RequestDrivesNothing(partial);
+         OwnsRequestDevices(tracker, partial) && CommandDrivesNothing(partial);
 }
 
 bool HardwareNode::Impl::OwnsRequestDevices(const SubsystemTracker& tracker,

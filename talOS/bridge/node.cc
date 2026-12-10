@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cerrno>
-#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -39,28 +38,6 @@ std::string ParseNonEmptyFlag(std::string_view flag, std::string_view value) {
     throw std::invalid_argument("empty value for " + std::string{flag});
   }
   return std::string{value};
-}
-
-int ParseIntFlag(std::string_view flag, std::string_view value, int min_value) {
-  int parsed = 0;
-  const char* const end = value.data() + value.size();
-  const auto [ptr, ec] = std::from_chars(value.data(), end, parsed);
-  if (value.empty() || ec != std::errc{} || ptr != end || parsed < min_value) {
-    throw std::invalid_argument("invalid value for " + std::string{flag} +
-                                ": " + std::string{value});
-  }
-  return parsed;
-}
-
-uint64_t ParseUint64Flag(std::string_view flag, std::string_view value) {
-  uint64_t parsed = 0;
-  const char* const end = value.data() + value.size();
-  const auto [ptr, ec] = std::from_chars(value.data(), end, parsed);
-  if (value.empty() || ec != std::errc{} || ptr != end) {
-    throw std::invalid_argument("invalid value for " + std::string{flag} +
-                                ": " + std::string{value});
-  }
-  return parsed;
 }
 
 constexpr const char* kUsageMessage =
@@ -552,7 +529,7 @@ int RunHardwareNodeMain(int argc, char** argv) {
       } else if (arg == "--local-port" && i + 1 < argc) {
         local_port_cli = talos::config::ParsePortFlag(arg, argv[++i]);
       } else if (arg == "--duration-s" && i + 1 < argc) {
-        duration_s = ParseIntFlag(arg, argv[++i], 0);
+        duration_s = talos::config::ParseIntFlag(arg, argv[++i], 0);
       } else if (arg == "--sim") {
         simulation = true;
       } else if (arg == "--describe") {
@@ -560,11 +537,11 @@ int RunHardwareNodeMain(int argc, char** argv) {
       } else if (arg == "--log" && i + 1 < argc) {
         log_path = ParseNonEmptyFlag(arg, argv[++i]);
       } else if (arg == "--log-max-bytes" && i + 1 < argc) {
-        log_max_bytes = ParseUint64Flag(arg, argv[++i]);
+        log_max_bytes = talos::config::ParseUint64Flag(arg, argv[++i]);
       } else if (arg == "--log-window-us" && i + 1 < argc) {
         log_window = talos::event::log::ParseLogWindowUs(argv[++i]);
       } else if (arg == "--session-id" && i + 1 < argc) {
-        session_id = ParseUint64Flag(arg, argv[++i]);
+        session_id = talos::config::ParseUint64Flag(arg, argv[++i]);
       } else {
         throw std::invalid_argument(kUsageMessage);
       }

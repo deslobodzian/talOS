@@ -257,17 +257,7 @@ ResolvedField ResolveField(const reflection::Schema& schema,
 std::vector<std::string> ScalarPaths(const reflection::Schema& schema,
                                      const reflection::Object& root) {
   std::vector<std::string> paths;
-  const std::size_t num_objects =
-      schema.objects() != nullptr ? schema.objects()->size() : 0;
-  std::vector<bool> open(num_objects, false);
-  if (schema.objects() != nullptr) {
-    for (flatbuffers::uoffset_t i = 0; i < schema.objects()->size(); ++i) {
-      if (schema.objects()->Get(i) == &root) {
-        open[i] = true;
-        break;
-      }
-    }
-  }
+  std::vector<bool> open = InitOpenObjects(schema, root);
   std::size_t visits = 0;
   AppendScalarPaths(schema, root, "", paths, 0, open, visits);
   return paths;

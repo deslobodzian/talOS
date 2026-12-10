@@ -27,6 +27,7 @@
 #include "sim/topics.h"
 #include "talOS/hardware/sim_plant.h"
 #include "talOS/hardware/sim_rings.h"
+#include "talOS/simulation/mujoco/plant_internal.h"
 #include "talOS/simulation/mujoco/scripted_shooter.h"
 
 namespace talos::simulation::mujoco {
@@ -50,43 +51,6 @@ std::string BodyName(const mjModel& model, int body) {
   const char* name = mj_id2name(&model, mjOBJ_BODY, body);
   return name != nullptr && name[0] != '\0' ? std::string(name)
                                             : "body " + std::to_string(body);
-}
-
-struct ScopedHook {
-  explicit ScopedHook(bool& active) : active_(active) { active_ = true; }
-  ~ScopedHook() { active_ = false; }
-  ScopedHook(const ScopedHook&) = delete;
-  ScopedHook& operator=(const ScopedHook&) = delete;
-  bool& active_;
-};
-
-void ValidatePerturbations(const hardware::sim::PlantPerturbations& p) {
-  if (!std::isfinite(p.friction_scale) || !(p.friction_scale > 0.0)) {
-    throw std::invalid_argument(
-        "mujoco_gateway: friction_scale must be finite and positive");
-  }
-  if (!std::isfinite(p.mass_scale) || !(p.mass_scale > 0.0)) {
-    throw std::invalid_argument(
-        "mujoco_gateway: mass_scale must be finite and positive");
-  }
-  if (!std::isfinite(p.cg_offset_x_m) || !std::isfinite(p.cg_offset_y_m) ||
-      !std::isfinite(p.cg_offset_z_m)) {
-    throw std::invalid_argument(
-        "mujoco_gateway: cg_offset_m coordinates must be finite");
-  }
-  if (!std::isfinite(p.wheel_radius_scale) || !(p.wheel_radius_scale > 0.0)) {
-    throw std::invalid_argument(
-        "mujoco_gateway: wheel_radius_scale must be finite and positive");
-  }
-  if (!std::isfinite(p.battery_voltage_offset_v)) {
-    throw std::invalid_argument(
-        "mujoco_gateway: battery_voltage_offset_v must be finite");
-  }
-  if (!std::isfinite(p.battery_resistance_scale) ||
-      !(p.battery_resistance_scale > 0.0)) {
-    throw std::invalid_argument(
-        "mujoco_gateway: battery_resistance_scale must be finite and positive");
-  }
 }
 
 std::string ReadBoundedFile(const std::string& path, std::size_t max_bytes,
@@ -215,7 +179,7 @@ void MujocoGatewayExtension::SetPerturbations(
     throw std::logic_error(
         "MujocoGatewayExtension::SetPerturbations: already configured");
   }
-  ValidatePerturbations(perturbations);
+  hardware::sim::ValidatePlantPerturbations(perturbations, "mujoco_gateway");
   perturbations_ = perturbations;
 }
 
@@ -247,7 +211,7 @@ void MujocoGatewayExtension::Configure(
     throw std::logic_error(
         "MujocoGatewayExtension::Configure: already configured");
   }
-  ScopedHook guard(in_hook_);
+  internal::ScopedHook guard(in_hook_);
   if (!config.simulation.mujoco) {
     throw std::invalid_argument(
         "[simulation.mujoco] robot_model: the config sets no robot model; "

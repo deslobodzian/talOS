@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
+#include <vector>
 
 #include "flatbuffers/reflection.h"
 #include "flatbuffers/table.h"
@@ -144,6 +145,24 @@ inline bool ValueSize(const reflection::Schema& schema,
     return false;
   size = flatbuffers::GetTypeSize(base);
   return true;
+}
+
+// Cycle-detection bitset over `schema.objects()`, initialized with `root`
+// marked open so recursive walks reject cyclic struct graphs.
+inline std::vector<bool> InitOpenObjects(const reflection::Schema& schema,
+                                         const reflection::Object& root) {
+  const auto* objects = schema.objects();
+  const std::size_t num_objects = objects != nullptr ? objects->size() : 0;
+  std::vector<bool> open(num_objects, false);
+  if (objects != nullptr) {
+    for (flatbuffers::uoffset_t i = 0; i < objects->size(); ++i) {
+      if (objects->Get(i) == &root) {
+        open[i] = true;
+        break;
+      }
+    }
+  }
+  return open;
 }
 
 }  // namespace talos::schema

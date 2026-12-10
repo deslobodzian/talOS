@@ -35,6 +35,14 @@ cc_library(
     visibility = ["//visibility:public"],
 )
 
+# Zero-dep RAII signal-mask blocker for spawning background helper threads
+# without letting them intercept process stop signals (REQ-SAFE-35 clean).
+cc_library(
+    name = "signals_blocked",
+    hdrs = ["signals_blocked.h"],
+    visibility = ["//talOS:__subpackages__"],
+)
+
 # Host scheduling-noise probe and latency percentile helper for timed perf and
 # integration tests (docs/TESTING.md §6.7, §6.8).
 cc_library(
@@ -51,6 +59,7 @@ cc_test(
     deps = [
         ":durable_sync",
         ":process",
+        ":signals_blocked",
         ":stop_drain_hook",
         "//talOS/memory:residency",
         "@googletest//:gtest_main",

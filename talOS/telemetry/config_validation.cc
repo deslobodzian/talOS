@@ -377,17 +377,12 @@ std::vector<std::string> ReadTelemetryGlobParam(
   return result;
 }
 
-std::vector<ChannelDef> BuildTelemetryDictionary(
+void ForEachTelemetryTopic(
     const introspect::DeclaredGraph& graph,
     const std::vector<std::string>& include_globs,
     const std::vector<std::string>& exclude_globs,
-    std::map<std::string, std::size_t>* uncounted) {
-  if (uncounted != nullptr) uncounted->clear();
-  std::vector<ChannelDef> dictionary;
-  AppendValidatedChannel(dictionary, exclude_globs, "pose/valid",
-                         Talos::Telemetry::ChannelKind_Bool);
-
-  std::set<std::string> seen_topics;
+    const std::function<void(const introspect::naming::SourceShape&)>& visit) {
+  std::set<std::string_view> seen_topics;
   for (const auto& node_desc : graph) {
     for (const auto& source : node_desc.sources) {
       if (source.kind != event::SourceKind::SENDER) continue;
@@ -399,13 +394,36 @@ std::vector<ChannelDef> BuildTelemetryDictionary(
       if (!MatchesGlobs(source.name, include_globs, exclude_globs)) continue;
       seen_topics.insert(source.name);
 
-      if (source.name == "/hw/state/driver_station") {
-        for (const Channel& channel : DriverStationChannels()) {
-          AppendValidatedChannel(dictionary, exclude_globs, channel.name,
-                                 channel.kind, channel.unit, channel.labels,
-                                 channel.alert);
+      // Schema-less state/status packets (notably /hw/state) contribute
+      // neither subscriptions nor dictionary channels.
+      if (source.name == kDriverStationTopic || !source.bfbs.empty()) {
+        visit(source);
+      }
+    }
+  }
+}
+
+std::vector<ChannelDef> BuildTelemetryDictionary(
+    const introspect::DeclaredGraph& graph,
+    const std::vector<std::string>& include_globs,
+    const std::vector<std::string>& exclude_globs,
+    std::map<std::string, std::size_t>* uncounted) {
+  if (uncounted != nullptr) uncounted->clear();
+  std::vector<ChannelDef> dictionary;
+  AppendValidatedChannel(dictionary, exclude_globs, "pose/valid",
+                         Talos::Telemetry::ChannelKind_Bool);
+
+  ForEachTelemetryTopic(
+      graph, include_globs, exclude_globs,
+      [&](const introspect::naming::SourceShape& source) {
+        if (source.name == kDriverStationTopic) {
+          for (const Channel& channel : DriverStationChannels()) {
+            AppendValidatedChannel(dictionary, exclude_globs, channel.name,
+                                   channel.kind, channel.unit, channel.labels,
+                                   channel.alert);
+          }
+          return;
         }
-      } else if (!source.bfbs.empty()) {
         FlattenOptions options;
         options.keep = [&exclude_globs](std::string_view name) {
           return !MatchesAnyGlob(name, exclude_globs);
@@ -425,9 +443,7 @@ std::vector<ChannelDef> BuildTelemetryDictionary(
                                  std::move(channel.unit),
                                  std::move(channel.labels), channel.alert);
         }
-      }
-    }
-  }
+      });
   return dictionary;
 }
 

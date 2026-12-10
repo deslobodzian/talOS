@@ -379,6 +379,17 @@ TEST(Schedules, RejectsNonFiniteElapsedOverflowAndAmbiguousTargets) {
   EXPECT_FALSE(events[0].finished);
 }
 
+// REQ-DEV-05, REQ-CONTRACT-17: fault schedules reject hexadecimal floats (such
+// as "0x1p4") that std::stod accepts by default, matching schedule.h.
+TEST(Schedules, RejectsHexadecimalFloatsInFaultNumbers) {
+  for (const char* spec :
+       {"0x1p4:20:reset:drive", "0:0X1p2:reset:drive",
+        "0:1:supply_voltage:all:0x1p2", "0:1:supply_voltage:all:+0x1p2",
+        "-0x1p0:1:reset:drive"}) {
+    EXPECT_THROW(ParseFaults(spec), std::invalid_argument) << spec;
+  }
+}
+
 // REQ-DEV-05, REQ-DEV-10: a supply_voltage fault overrides the battery model
 // during its interval and restores the configured battery model (not a
 // hardcoded 12.8 V resting bus) via ClearSupplyVoltageOverride() at its end.

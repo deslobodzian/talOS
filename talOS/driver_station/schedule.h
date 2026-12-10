@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -47,6 +48,39 @@ struct JoystickEvent {
   JoystickData joystick;
 };
 
+// Parses the whole of `text` as a finite decimal floating-point number (no
+// leading or trailing whitespace, no hexadecimal floats such as "0x1p4", no
+// NaN/Inf, no trailing characters); returns std::nullopt otherwise.
+inline std::optional<double> ParseFiniteDecimal(std::string_view text) {
+  if (text.empty() ||
+      std::isspace(static_cast<unsigned char>(text.front())) != 0) {
+    return std::nullopt;
+  }
+  std::string_view digits = text;
+  if (digits.front() == '+' || digits.front() == '-') {
+    digits.remove_prefix(1);
+  }
+  if (digits.size() >= 2 && digits[0] == '0' &&
+      (digits[1] == 'x' || digits[1] == 'X')) {
+    return std::nullopt;
+  }
+  if (text.find('\0') != std::string_view::npos) {
+    return std::nullopt;
+  }
+  const std::string owned{text};
+  std::size_t used = 0;
+  double value = 0.0;
+  try {
+    value = std::stod(owned, &used);
+  } catch (const std::exception&) {
+    return std::nullopt;
+  }
+  if (used == 0 || used != owned.size() || !std::isfinite(value)) {
+    return std::nullopt;
+  }
+  return value;
+}
+
 namespace schedule_detail {
 
 inline constexpr double kMaxSeconds = 1e9;
@@ -68,35 +102,15 @@ inline std::vector<std::string> Split(std::string_view text, char delimiter) {
   }
 }
 
-// The whole of `text` as a finite decimal number (no leading whitespace or
-// hexadecimal floats); std::stod's own exceptions are reported as
-// std::invalid_argument too.
-inline double Finite(const std::string& text, const char* what) {
-  if (text.empty() || std::isspace(static_cast<unsigned char>(text.front()))) {
+// The whole of `text` as a finite decimal number (ParseFiniteDecimal), else
+// std::invalid_argument naming `what`.
+inline double Finite(std::string_view text, const char* what) {
+  const std::optional<double> value = ParseFiniteDecimal(text);
+  if (!value) {
     throw std::invalid_argument(std::string{what} + " must be finite: '" +
-                                text + "'");
+                                std::string{text} + "'");
   }
-  std::string_view digits{text};
-  if (digits.front() == '+' || digits.front() == '-') {
-    digits.remove_prefix(1);
-  }
-  if (digits.size() >= 2 && digits[0] == '0' &&
-      (digits[1] == 'x' || digits[1] == 'X')) {
-    throw std::invalid_argument(std::string{what} + " must be finite: '" +
-                                text + "'");
-  }
-  std::size_t used = 0;
-  double value = 0;
-  try {
-    value = std::stod(text, &used);
-  } catch (const std::exception&) {
-    used = 0;
-  }
-  if (used == 0 || used != text.size() || !std::isfinite(value)) {
-    throw std::invalid_argument(std::string{what} + " must be finite: '" +
-                                text + "'");
-  }
-  return value;
+  return *value;
 }
 
 inline std::chrono::microseconds Micros(double seconds) {

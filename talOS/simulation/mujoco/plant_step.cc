@@ -23,6 +23,7 @@ namespace {
 
 using internal::At;
 using internal::kTwoPi;
+using internal::ScopedHook;
 using internal::Yaw;
 
 // The warnings after which the world is not trusted (D). mjWARN_INERTIA is
@@ -30,14 +31,6 @@ using internal::Yaw;
 constexpr std::array<int, 6> kFatalWarnings = {
     mjWARN_CONTACTFULL, mjWARN_CNSTRFULL, mjWARN_BADQPOS,
     mjWARN_BADQVEL,     mjWARN_BADQACC,   mjWARN_BADCTRL,
-};
-
-struct ScopedHook {
-  explicit ScopedHook(bool& active) : active_(active) { active_ = true; }
-  ~ScopedHook() { active_ = false; }
-  ScopedHook(const ScopedHook&) = delete;
-  ScopedHook& operator=(const ScopedHook&) = delete;
-  bool& active_;
 };
 
 // Roll and pitch of a body quaternion (w, x, y, z): intrinsic ZYX Euler angles

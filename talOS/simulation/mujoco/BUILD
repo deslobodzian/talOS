@@ -175,6 +175,7 @@ cc_library(
     srcs = [
         "gateway_extension.cc",
         "gateway_extension_tick.cc",
+        "plant_internal.h",
     ],
     hdrs = ["gateway_extension.h"],
     visibility = ["//talOS/simulation/mujoco:__subpackages__"],

@@ -76,6 +76,9 @@ bool FromBase64(std::string_view text, std::string& out);
 // and escaping control characters and invalid bytes as `\u00XX`.
 void AppendJsonString(std::string& out, std::string_view value);
 
+// Returns `value` as a JSON string literal (AppendJsonString).
+std::string QuoteJsonString(std::string_view value);
+
 // "0x" and 16 lowercase hex digits: how describe writes a schema hash.
 std::string HexHash(std::uint64_t hash);
 
