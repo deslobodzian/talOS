@@ -76,11 +76,12 @@ enum class HardwareRecord : std::uint8_t {
   kDriverStation
 };
 
-// The names log_dump gives a motor request's and a PWM request's mode
-// ("neutral", "voltage", ...; "off", "pulse"); "unknown" for a value outside
-// the enum.
+// The names log_dump gives a motor, PWM, or LED request's mode
+// ("neutral", "voltage", ...; "off", "pulse"; "off", "solid", ...);
+// "unknown" for a value outside the enum.
 const char* HardwareModeName(hardware::Mode mode);
 const char* PwmModeName(hardware::PwmMode mode);
+const char* LedModeName(hardware::LedMode mode);
 
 // Which packet a recorded topic carries; kNone unless `schema_name` is the
 // hardware Packet's (talOS/schema/identity.h kPacketName).
@@ -94,7 +95,7 @@ struct DeviceNames {
   std::uint64_t config_id{};
   std::uint64_t commissioned_config_id{};
   std::map<std::uint16_t, std::string> motors, sensors, digital_inputs,
-      digital_outputs, analog_inputs, encoders, pwm_outputs;
+      digital_outputs, analog_inputs, encoders, pwm_outputs, leds;
   // The State's CAN bus slots, in slot order (hardware::CanBuses).
   std::vector<std::string> can_buses;
 

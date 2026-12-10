@@ -151,6 +151,16 @@ const char* HardwareModeName(hardware::Mode mode) {
       return "motion_magic";
     case hardware::Mode::kTorqueCurrent:
       return "torque_current";
+    case hardware::Mode::kVelocityTorqueCurrent:
+      return "velocity_torque_current";
+    case hardware::Mode::kPositionTorqueCurrent:
+      return "position_torque_current";
+    case hardware::Mode::kMotionMagicTorqueCurrent:
+      return "motion_magic_torque_current";
+    case hardware::Mode::kMotionMagicExpo:
+      return "motion_magic_expo";
+    case hardware::Mode::kMotionMagicExpoTorqueCurrent:
+      return "motion_magic_expo_torque_current";
   }
   return "unknown";
 }
@@ -161,6 +171,26 @@ const char* PwmModeName(hardware::PwmMode mode) {
       return "off";
     case hardware::PwmMode::kPulse:
       return "pulse";
+  }
+  return "unknown";
+}
+
+const char* LedModeName(hardware::LedMode mode) {
+  switch (mode) {
+    case hardware::LedMode::kOff:
+      return "off";
+    case hardware::LedMode::kSolid:
+      return "solid";
+    case hardware::LedMode::kStrobe:
+      return "strobe";
+    case hardware::LedMode::kRainbow:
+      return "rainbow";
+    case hardware::LedMode::kSingleFade:
+      return "single_fade";
+    case hardware::LedMode::kLarson:
+      return "larson";
+    case hardware::LedMode::kColorFlow:
+      return "color_flow";
   }
   return "unknown";
 }
@@ -252,6 +282,9 @@ void StateJson(Json& json, const hardware::State& s, const DeviceNames* n) {
             json.Key("valid").Bool(x.valid);
             json.Key("position_rot").Number(x.position_rot);
             json.Key("velocity_rps").Number(x.velocity_rps);
+            json.Key("pitch_rot").Number(x.pitch_rot);
+            json.Key("roll_rot").Number(x.roll_rot);
+            json.Key("detected").Bool(x.detected);
             json.Key("position_age_us").Int(x.position_age_us);
             json.Key("velocity_age_us").Int(x.velocity_age_us);
           });
@@ -288,6 +321,10 @@ void StateJson(Json& json, const hardware::State& s, const DeviceNames* n) {
             json.Key("valid").Bool(x.valid);
             json.Key("output").Number(x.output);
           });
+  Samples(json, "leds", s.leds, s.led_count, [&](const hardware::LedSample& x) {
+    Name(json, n ? &n->leds : nullptr, x.id);
+    json.Key("valid").Bool(x.valid);
+  });
   json.Key("health").Raw("{");
   json.Key("valid").Bool(s.health.valid);
   json.Key("battery_v").Number(s.health.battery_v);
@@ -340,6 +377,19 @@ void CommandJson(Json& json, const hardware::Command& c, const DeviceNames* n) {
             Name(json, n ? &n->pwm_outputs : nullptr, x.id);
             json.Key("mode").Text(PwmModeName(x.mode));
             json.Key("output").Number(x.output);
+          });
+  Samples(json, "leds", c.leds, c.led_count,
+          [&](const hardware::LedRequest& x) {
+            Name(json, n ? &n->leds : nullptr, x.id);
+            json.Key("mode").Text(LedModeName(x.mode));
+            json.Key("r").Int(x.r);
+            json.Key("g").Int(x.g);
+            json.Key("b").Int(x.b);
+            json.Key("w").Int(x.w);
+            json.Key("start_index").Int(x.start_index);
+            json.Key("count").Int(x.count);
+            json.Key("rate_hz").Number(x.rate_hz, 9);
+            json.Key("brightness").Int(x.brightness);
           });
 }
 
@@ -642,6 +692,7 @@ DeviceNames DeviceNames::FromConfig(const hardware::Config& config) {
   add(names.analog_inputs, config.analog_inputs);
   add(names.encoders, config.encoders);
   add(names.pwm_outputs, config.pwm_outputs);
+  add(names.leds, config.leds);
   const hardware::CanBusList buses = hardware::CanBuses(config);
   for (std::size_t i = 0; i < buses.count; ++i) {
     names.can_buses.emplace_back(buses.names[i]);

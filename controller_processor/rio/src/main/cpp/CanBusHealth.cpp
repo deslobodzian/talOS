@@ -122,7 +122,7 @@ void CanBusHealth::Configure(const hardware::Config& config, bool simulation) {
       !config.motors.empty() || !config.sensors.empty() ||
       !config.digital_inputs.empty() || !config.digital_outputs.empty() ||
       !config.analog_inputs.empty() || !config.encoders.empty() ||
-      !config.pwm_outputs.empty();
+      !config.pwm_outputs.empty() || !config.leds.empty();
   if (!simulation && any_device) {
     auto board = std::make_shared<Board>();
     for (std::size_t i = 0; i < buses.count; ++i) board->Add(buses.names[i]);

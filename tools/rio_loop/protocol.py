@@ -1,7 +1,7 @@
 """RoboRIO UDP wire frame, State, Command, Driver Station, and boot-id decoders.
 
 Leaf module of `tools/rio_loop`: standard library only (`re`, `struct`).
-Decodes protocol version 12 frames matching `talOS/hardware/messages.cc`,
+Decodes protocol version 13 frames matching `talOS/hardware/messages.cc`,
 `talOS/protocol/frame.h`, and `talOS/driver_station/driver_station.cc`, plus
 gateway boot-id agreement checks (REQ-SAFE-11).
 """
@@ -10,36 +10,40 @@ import re
 import struct
 
 # What the scenario decodes of the RoboRIO link, as talOS/hardware/messages.cc
-# and talOS/protocol/frame.h encode it at protocol version 12. A frame of
+# and talOS/protocol/frame.h encode it at protocol version 13. A frame of
 # another version fails the run rather than being misread: a layout change
 # updates this decoder (RULES.md 9).
-PROTOCOL_VERSION = 12
+PROTOCOL_VERSION = 13
 FRAME_MAGIC = 0x4F4952534F4C4154
 FRAME_HEADER = struct.Struct("<QHHHHQQII")
 STATE_FRAME, COMMAND_FRAME, DRIVER_STATION_FRAME = 20, 21, 24
 # config, boot, epoch, sample time, last command sequence, clock probe, tick
-# sequence, build revision; build program and dirty; flags; seven counts.
-STATE_BASE = struct.Struct("<8QBBI7H")
-# id, valid, position, velocity, voltage, stator current, two ages, faults,
-# temperature, supply current.
-MOTOR_SAMPLE = struct.Struct("<HBdddhIIIhh")
-SENSOR_SAMPLE_SIZE = 27
-DIGITAL_INPUT_SAMPLE_SIZE = 4
-DIGITAL_OUTPUT_SAMPLE = struct.Struct("<HBB")
-ANALOG_INPUT_SAMPLE_SIZE = 15
-ENCODER_SAMPLE_SIZE = 23
-PWM_SAMPLE = struct.Struct("<HBd")
+# sequence, build revision; build program and dirty; flags; eight u8 counts.
+STATE_BASE = struct.Struct("<8QBBI8B")
+# id, valid, position (f64), velocity (f64), voltage_mv (i16), stator tenths
+# (i16), two 24-bit ages (6 B), faults, temperature tenths (i16), supply (i16).
+MOTOR_SAMPLE = struct.Struct("<HBddhh6sIhh")
+SENSOR_SAMPLE_SIZE = 29
+DIGITAL_INPUT_SAMPLE_SIZE = 3
+DIGITAL_OUTPUT_SAMPLE = struct.Struct("<HB")
+ANALOG_INPUT_SAMPLE_SIZE = 14
+ENCODER_SAMPLE_SIZE = 22
+PWM_SAMPLE = struct.Struct("<HBf")
+LED_SAMPLE = struct.Struct("<HB")
 HEALTH_SAMPLE_SIZE = 31
 # rejected commands, neutralized motors, apply failures, device resets.
 COUNTERS = struct.Struct("<4I")
-# config, boot, epoch, observed time; motor, digital and PWM counts.
-COMMAND_BASE = struct.Struct("<4Q3H")
+# config, boot, epoch, observed time; motor, digital, PWM, and LED counts.
+COMMAND_BASE = struct.Struct("<4Q4H")
 MOTOR_REQUEST = struct.Struct("<HBBdd")
 DIGITAL_OUTPUT_REQUEST = struct.Struct("<HB")
 DIGITAL_OUTPUT_REQUEST_SIZE = DIGITAL_OUTPUT_REQUEST.size
 # id, mode (0 no pulse, 1 a pulse), output.
 PWM_REQUEST = struct.Struct("<HBd")
 PWM_REQUEST_SIZE = PWM_REQUEST.size
+# id, mode, r, g, b, w, start_index, count, rate_hz, brightness.
+LED_REQUEST = struct.Struct("<HB4BHHfB")
+LED_REQUEST_SIZE = LED_REQUEST.size
 NEUTRAL_MODE = 0
 FLAG_CONFIGURED, FLAG_ENABLED = 1, 2
 FLAG_COMMAND_ACTIVE, FLAG_HARDWARE_FAULT = 4, 8
@@ -77,31 +81,32 @@ def decode_state(payload):
     (config, boot, epoch, sample_us, last_command_sequence, _probe,
      sequence, _revision, _program, _dirty, flags, motor_count, sensor_count,
      digital_input_count, digital_output_count, analog_input_count,
-     encoder_count, pwm_count) = STATE_BASE.unpack_from(payload)
+     encoder_count, pwm_count, led_count) = STATE_BASE.unpack_from(payload)
     expected = (STATE_BASE.size + motor_count * MOTOR_SAMPLE.size +
                 sensor_count * SENSOR_SAMPLE_SIZE +
                 digital_input_count * DIGITAL_INPUT_SAMPLE_SIZE +
                 digital_output_count * DIGITAL_OUTPUT_SAMPLE.size +
                 analog_input_count * ANALOG_INPUT_SAMPLE_SIZE +
                 encoder_count * ENCODER_SAMPLE_SIZE +
-                pwm_count * PWM_SAMPLE.size + HEALTH_SAMPLE_SIZE +
-                COUNTERS.size)
+                pwm_count * PWM_SAMPLE.size + led_count * LED_SAMPLE.size +
+                HEALTH_SAMPLE_SIZE + COUNTERS.size)
     if len(payload) != expected:
         raise RuntimeError(f"State of {len(payload)} bytes, its counts give "
                            f"{expected}: update this script's decoder")
     offset = STATE_BASE.size
     motors = []
     for _ in range(motor_count):
-        (motor_id, valid, _position, velocity_rps, voltage, *_rest) = (
+        (motor_id, valid, _position, velocity_rps, voltage_mv, *_rest) = (
             MOTOR_SAMPLE.unpack_from(payload, offset))
-        motors.append((motor_id, bool(valid), velocity_rps, voltage))
+        motors.append((motor_id, bool(valid), velocity_rps,
+                       voltage_mv * 0.001))
         offset += MOTOR_SAMPLE.size
     offset += (sensor_count * SENSOR_SAMPLE_SIZE +
                digital_input_count * DIGITAL_INPUT_SAMPLE_SIZE)
     digital_outputs = []
     for _ in range(digital_output_count):
-        digital_outputs.append(DIGITAL_OUTPUT_SAMPLE.unpack_from(payload,
-                                                                 offset))
+        output_id, dflags = DIGITAL_OUTPUT_SAMPLE.unpack_from(payload, offset)
+        digital_outputs.append((output_id, dflags & 1, (dflags >> 1) & 1))
         offset += DIGITAL_OUTPUT_SAMPLE.size
     offset += (analog_input_count * ANALOG_INPUT_SAMPLE_SIZE +
                encoder_count * ENCODER_SAMPLE_SIZE)
@@ -109,25 +114,29 @@ def decode_state(payload):
     for _ in range(pwm_count):
         pwm_outputs.append(PWM_SAMPLE.unpack_from(payload, offset))
         offset += PWM_SAMPLE.size
+    leds = []
+    for _ in range(led_count):
+        leds.append(LED_SAMPLE.unpack_from(payload, offset))
+        offset += LED_SAMPLE.size
     rejected, _neutralized, apply_failures, resets = COUNTERS.unpack_from(
         payload, len(payload) - COUNTERS.size)
     return {
         "sequence": sequence, "sample_us": sample_us, "epoch": epoch,
         "flags": flags, "last_command_sequence": last_command_sequence,
         "motors": motors, "digital_outputs": digital_outputs,
-        "pwm_outputs": pwm_outputs, "apply_failures": apply_failures,
-        "resets": resets, "rejected": rejected, "boot": boot,
-        "config": config,
+        "pwm_outputs": pwm_outputs, "leds": leds,
+        "apply_failures": apply_failures, "resets": resets,
+        "rejected": rejected, "boot": boot, "config": config,
     }
 
 
 def decode_command(payload):
     """(observed_time_us, [(motor id, mode)]) of a Command."""
     (_config, _boot, _epoch, observed_us, motor_count, digital_count,
-     pwm_count) = COMMAND_BASE.unpack_from(payload)
+     pwm_count, led_count) = COMMAND_BASE.unpack_from(payload)
     expected = (COMMAND_BASE.size + motor_count * MOTOR_REQUEST.size +
                 digital_count * DIGITAL_OUTPUT_REQUEST_SIZE +
-                pwm_count * PWM_REQUEST_SIZE)
+                pwm_count * PWM_REQUEST_SIZE + led_count * LED_REQUEST_SIZE)
     if len(payload) != expected:
         raise RuntimeError(f"Command of {len(payload)} bytes, its counts give "
                            f"{expected}: update this script's decoder")
@@ -143,16 +152,13 @@ def decode_command(payload):
 def command_identity(payload):
     """What Gateway::Accept's count turns on in a Command besides its
     observation and sequence, as a dict: its config, boot and epoch, its
-    device ids (motors, digital outputs, PWM outputs, in order), and
-    whether it drives nothing by gateway.cc's DrivesNothing (every motor
-    neutral, slot at most 2, zero demand and feedforward; every digital
-    output off; every PWM output off; the ids are compared with a State's
-    by the caller). The payload has passed decode_command."""
+    device ids (motors, digital outputs, PWM outputs, LEDs, in order), and
+    whether it drives nothing by gateway.cc's DrivesNothing."""
     (config, boot, epoch, _observed, motor_count, digital_count,
-     pwm_count) = COMMAND_BASE.unpack_from(payload)
+     pwm_count, led_count) = COMMAND_BASE.unpack_from(payload)
     offset = COMMAND_BASE.size
     nothing = True
-    motor_ids, digital_ids, pwm_ids = [], [], []
+    motor_ids, digital_ids, pwm_ids, led_ids = [], [], [], []
     for _ in range(motor_count):
         motor_id, mode, slot, demand, feedforward = (
             MOTOR_REQUEST.unpack_from(payload, offset))
@@ -170,17 +176,24 @@ def command_identity(payload):
         pwm_ids.append(output_id)
         nothing = nothing and mode == 0
         offset += PWM_REQUEST.size
+    for _ in range(led_count):
+        led_id, mode, *_rest = LED_REQUEST.unpack_from(payload, offset)
+        led_ids.append(led_id)
+        nothing = nothing and mode == 0
+        offset += LED_REQUEST.size
     return {"config": config, "boot": boot, "epoch": epoch,
-            "ids": (tuple(motor_ids), tuple(digital_ids), tuple(pwm_ids)),
+            "ids": (tuple(motor_ids), tuple(digital_ids), tuple(pwm_ids),
+                    tuple(led_ids)),
             "drives_nothing": nothing}
 
 
 def state_ids(state):
     """A State's device ids in the order command_identity gives a
-    Command's: the configuration's motors, digital outputs, PWM outputs."""
+    Command's: the configuration's motors, digital outputs, PWM outputs, LEDs."""
     return (tuple(m[0] for m in state["motors"]),
             tuple(d[0] for d in state["digital_outputs"]),
-            tuple(p[0] for p in state["pwm_outputs"]))
+            tuple(p[0] for p in state["pwm_outputs"]),
+            tuple(l[0] for l in state.get("leds", ())))
 
 
 def decode_driver_station(payload):

@@ -75,13 +75,18 @@ class Backend {
   // through BeginRestoreAfterReset(). Backends whose sends cannot fail per
   // device return an empty span.
   virtual std::span<const uint16_t> ApplyFailedDevices() const = 0;
-  // Each PWM request, in config order, is off (PwmMode::kOff: stop the
-  // output's pulse) or a pulse (kPulse: `output` in [-1, 1], 0 the centre);
-  // the gateway has refused any other. Neutral() turns every PWM output off.
+  // Each PWM request, in config order, is off (PwmMode::kOff) or a pulse in
+  // [-1, 1]; each LED request is kOff or a bounded CANdle request; the gateway
+  // has refused any other. Neutral() turns every PWM output and LED off.
   virtual bool ApplyOutputs(
       std::span<const DigitalOutputRequest> /*digital_outputs*/,
-      std::span<const PwmRequest> /*pwm_outputs*/) {
+      std::span<const PwmRequest> /*pwm_outputs*/,
+      std::span<const LedRequest> /*leds*/) {
     return true;
+  }
+  bool ApplyOutputs(std::span<const DigitalOutputRequest> digital_outputs,
+                    std::span<const PwmRequest> pwm_outputs) {
+    return ApplyOutputs(digital_outputs, pwm_outputs, {});
   }
   // Called every Tick while no accepted command is active (and on every
   // safe-state transition); a dropped neutral is retried on the next Tick.
@@ -321,8 +326,8 @@ class Gateway {
   bool restoring_{false};
   bool configuring_{false};
   Config pending_config_;
-  FixedVector<uint16_t, kMaxMotors + kMaxSensors> unavailable_;
-  FixedVector<uint16_t, kMaxMotors + kMaxSensors> restoring_ids_;
+  FixedVector<uint16_t, kMaxMotors + kMaxSensors + kMaxLeds> unavailable_;
+  FixedVector<uint16_t, kMaxMotors + kMaxSensors + kMaxLeds> restoring_ids_;
   // One device's restore schedule: when its next restore may start, the
   // delay after that one if it leaves the device unavailable or fails/resets
   // again inside kRepeatRestoreWindowUs, and when its last restore ended (or
@@ -333,9 +338,9 @@ class Gateway {
     uint64_t restored_at_us{};
     bool has_restored{false};
   };
-  // By configuration slot (motors, then CAN sensors), and one slot shared by
-  // any id the configuration does not name (RestoreTimerOf).
-  std::array<RestoreTimer, kMaxMotors + kMaxSensors + 1> restore_timers_{};
+  // By configuration slot (motors, sensors, LEDs), plus one fallback slot.
+  std::array<RestoreTimer, kMaxMotors + kMaxSensors + kMaxLeds + 1>
+      restore_timers_{};
   std::array<MotorRequest, kMaxMotors> last_requests_{};
   // Per motor, the earliest observation time a command may drive it on: one
   // past the last State in which it could not drive (MayDrive false), the

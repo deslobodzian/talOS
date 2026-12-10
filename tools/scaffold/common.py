@@ -83,9 +83,9 @@ TELEOP_NODE = "//talOS/teleop:node"
 SUBSYSTEM_FILE_KEYS = {
     "subsystem", "node", "critical", "period_us", "remap", "targets", "teleop",
     "motors", "sensors", "encoders", "digital_inputs", "digital_outputs",
-    "analog_inputs", "pwm_outputs", "trajectories", "target", "motor",
+    "analog_inputs", "pwm_outputs", "leds", "trajectories", "target", "motor",
     "sensor", "encoder", "digital_input", "digital_output", "analog_input",
-    "pwm_output", "trajectory", "simulation",
+    "pwm_output", "led", "trajectory", "simulation",
 }
 
 

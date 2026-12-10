@@ -24,12 +24,13 @@ units and reads 0 (connected False) until the first state.
 import ctypes
 import dataclasses
 import enum
-import json
 import math
 from datetime import timedelta
 
 from talos import _abi
 from talos._abi import TalosError, lib
+from talos._dynamic_actions import (DynamicActionSpec, DynamicActions,
+                                    DynamicCompareOp, DynamicUntilSpec)
 from talos._messages import message_type
 
 
@@ -42,6 +43,22 @@ class Mode(enum.IntEnum):
     POSITION = _abi.MODE_POSITION
     MOTION_MAGIC = _abi.MODE_MOTION_MAGIC
     TORQUE_CURRENT = _abi.MODE_TORQUE_CURRENT
+    VELOCITY_TORQUE_CURRENT = _abi.MODE_VELOCITY_TORQUE_CURRENT
+    POSITION_TORQUE_CURRENT = _abi.MODE_POSITION_TORQUE_CURRENT
+    MOTION_MAGIC_TORQUE_CURRENT = _abi.MODE_MOTION_MAGIC_TORQUE_CURRENT
+    MOTION_MAGIC_EXPO = _abi.MODE_MOTION_MAGIC_EXPO
+    MOTION_MAGIC_EXPO_TORQUE_CURRENT = _abi.MODE_MOTION_MAGIC_EXPO_TORQUE_CURRENT
+
+
+class LedMode(enum.IntEnum):
+    """A CANdle LED request mode (talos::hardware::LedMode)."""
+    OFF = _abi.LED_MODE_OFF
+    SOLID = _abi.LED_MODE_SOLID
+    STROBE = _abi.LED_MODE_STROBE
+    RAINBOW = _abi.LED_MODE_RAINBOW
+    SINGLE_FADE = _abi.LED_MODE_SINGLE_FADE
+    LARSON = _abi.LED_MODE_LARSON
+    COLOR_FLOW = _abi.LED_MODE_COLOR_FLOW
 
 
 def robot_enabled(node):
@@ -308,6 +325,21 @@ class Motor(_Rezeroable, _PositionTimedInput):
     def set_motion_magic(self, rot, ff_volts=0.0, slot=0):  # onboard profile
         self._set(Mode.MOTION_MAGIC, rot, ff_volts, slot)
 
+    def set_velocity_torque_current(self, rps, ff_amps=0.0, slot=0):
+        self._set(Mode.VELOCITY_TORQUE_CURRENT, rps, ff_amps, slot)
+
+    def set_position_torque_current(self, rot, ff_amps=0.0, slot=0):
+        self._set(Mode.POSITION_TORQUE_CURRENT, rot, ff_amps, slot)
+
+    def set_motion_magic_torque_current(self, rot, ff_amps=0.0, slot=0):
+        self._set(Mode.MOTION_MAGIC_TORQUE_CURRENT, rot, ff_amps, slot)
+
+    def set_motion_magic_expo(self, rot, ff_volts=0.0, slot=0):
+        self._set(Mode.MOTION_MAGIC_EXPO, rot, ff_volts, slot)
+
+    def set_motion_magic_expo_torque_current(self, rot, ff_amps=0.0, slot=0):
+        self._set(Mode.MOTION_MAGIC_EXPO_TORQUE_CURRENT, rot, ff_amps, slot)
+
     def set_torque_current(self, amperes):
         """Stator current, amperes, through Phoenix TorqueCurrentFOC
         (Motor::set_torque_current). Raises TalosError naming the motor and
@@ -395,6 +427,93 @@ class Gyro(_Rezeroable, _TimedInput):
     @property
     def yaw_rate(self):
         return self._sample().velocity
+
+    @property
+    def pitch(self):
+        return self._sample().pitch_rot
+
+    @property
+    def roll(self):
+        return self._sample().roll_rot
+
+
+class CANrange(_Device):
+    """CANrange Time-of-Flight distance and proximity sensor (talos::CANrange)."""
+    _KIND = _abi.DEVICE_CANRANGE
+    _SAMPLE = lib.talos_sensor_sample
+
+    def _sample(self):
+        sample = _abi.Sample()
+        _abi.ok(self._SAMPLE(self._node, self._index, sample))
+        return sample
+
+    @property
+    def valid(self):
+        return bool(self._sample().valid)
+
+    @property
+    def distance_m(self):
+        return self._sample().position
+
+    @property
+    def detected(self):
+        return bool(self._sample().detected)
+
+    @property
+    def signal_strength(self):
+        return self._sample().velocity
+
+    @property
+    def distance_std_dev_m(self):
+        return self._sample().pitch_rot
+
+
+_UINT8_MAX = 255
+_UINT16_MAX = 65535
+_DEFAULT_LED_RATE_HZ = 4.0
+_DEFAULT_LED_BRIGHTNESS = 255
+
+
+class CANdle(_Device):
+    """CANdle addressable LED controller (talos::CANdle)."""
+    _KIND = _abi.DEVICE_CANDLE
+
+    @property
+    def valid(self):
+        return _abi.boolean(lib.talos_candle_valid(self._node, self._index))
+
+    def set_off(self):
+        _abi.ok(lib.talos_candle_set_off(self._node, self._index))
+
+    def set_solid(self, r, g, b, w=0, start_index=0, count=0,
+                  brightness=_DEFAULT_LED_BRIGHTNESS):
+        r = _abi.check_int(r, 0, _UINT8_MAX, "r")
+        g = _abi.check_int(g, 0, _UINT8_MAX, "g")
+        b = _abi.check_int(b, 0, _UINT8_MAX, "b")
+        w = _abi.check_int(w, 0, _UINT8_MAX, "w")
+        start_index = _abi.check_int(
+            start_index, 0, _UINT16_MAX, "start_index")
+        count = _abi.check_int(count, 0, _UINT16_MAX, "count")
+        brightness = _abi.check_int(brightness, 0, _UINT8_MAX, "brightness")
+        _abi.ok(lib.talos_candle_set_solid(
+            self._node, self._index, r, g, b, w, start_index, count,
+            brightness))
+
+    def set_animation(self, mode, r=0, g=0, b=0, w=0,
+                      rate_hz=_DEFAULT_LED_RATE_HZ, start_index=0, count=0,
+                      brightness=_DEFAULT_LED_BRIGHTNESS):
+        mode = _abi.check_int(mode, _abi.INT32_MIN, _abi.INT32_MAX, "mode")
+        r = _abi.check_int(r, 0, _UINT8_MAX, "r")
+        g = _abi.check_int(g, 0, _UINT8_MAX, "g")
+        b = _abi.check_int(b, 0, _UINT8_MAX, "b")
+        w = _abi.check_int(w, 0, _UINT8_MAX, "w")
+        start_index = _abi.check_int(
+            start_index, 0, _UINT16_MAX, "start_index")
+        count = _abi.check_int(count, 0, _UINT16_MAX, "count")
+        brightness = _abi.check_int(brightness, 0, _UINT8_MAX, "brightness")
+        _abi.ok(lib.talos_candle_set_animation(
+            self._node, self._index, mode, r, g, b, w, rate_hz,
+            start_index, count, brightness))
 
 
 class DigitalInput(_Input):
@@ -757,173 +876,3 @@ class TargetLane(_OnNode):
     def release(self):
         return _abi.boolean(lib.talos_target_lane_release(
             self._node, self._index))
-
-
-class DynamicCompareOp(enum.IntEnum):
-    """Comparison operator for DynamicActions `until` conditions."""
-    EQUALS = _abi.DYNAMIC_COMPARE_EQUALS
-    NOT_EQUALS = _abi.DYNAMIC_COMPARE_NOT_EQUALS
-    AT_LEAST = _abi.DYNAMIC_COMPARE_AT_LEAST
-    AT_MOST = _abi.DYNAMIC_COMPARE_AT_MOST
-
-
-@dataclasses.dataclass(frozen=True)
-class DynamicUntilSpec:
-    """Completion condition watched by a DynamicActions entry."""
-    field: str
-    value: object
-    op: object = DynamicCompareOp.EQUALS
-    topic: str = ""
-
-
-@dataclasses.dataclass(frozen=True)
-class DynamicActionSpec:
-    """One declarative target-lane action for DynamicActions."""
-    name: str
-    subsystem: str
-    target: dict
-    source: str = "auto"
-    defaults: dict = dataclasses.field(default_factory=dict)
-    until: object = None
-
-
-def _normalize_dynamic_until(until):
-    if until is None:
-        return None
-    if isinstance(until, dict):
-        out = dict(until)
-    elif dataclasses.is_dataclass(until) and not isinstance(until, type):
-        out = {
-            "topic": until.topic,
-            "field": until.field,
-            "op": until.op,
-            "value": until.value,
-        }
-    else:
-        raise TypeError(
-            "until must be a DynamicUntilSpec, dict, or None, got "
-            f"{type(until).__name__}")
-    if "op" in out and isinstance(out["op"], DynamicCompareOp):
-        out["op"] = int(out["op"])
-    return out
-
-
-def _serialize_dynamic_specs(specs):
-    if isinstance(specs, (str, bytes, bytearray, dict)):
-        raise TypeError(
-            "specs must be a sequence of DynamicActionSpec or dict, got "
-            f"{type(specs).__name__}")
-    items = []
-    for spec in specs:
-        if isinstance(spec, dict):
-            entry = dict(spec)
-        elif dataclasses.is_dataclass(spec) and not isinstance(spec, type):
-            entry = {
-                "name": spec.name,
-                "subsystem": spec.subsystem,
-                "source": spec.source,
-                "target": dict(spec.target),
-                "defaults": dict(spec.defaults),
-                "until": spec.until,
-            }
-        else:
-            raise TypeError(
-                "each spec must be a DynamicActionSpec or dict, got "
-                f"{type(spec).__name__}")
-        if "until" in entry:
-            entry["until"] = _normalize_dynamic_until(entry["until"])
-        items.append(entry)
-    return json.dumps(items, allow_nan=False)
-
-
-class DynamicActions(_OnNode):
-    """Declarative target-lane actions and `until` watches
-    (talos::DynamicActions in talOS/devices/dynamic_action.h).
-
-    Takes a sequence of DynamicActionSpec dataclasses or dicts with keys
-    `name`, `subsystem`, `target`, and optional `source` ("auto"), `defaults`,
-    and `until` (`topic`, `field`, `op`, `value`). All schema validation,
-    payload encoding, lane opening, and subscription setup happen in __init__.
-    """
-
-    def __init__(self, node, specs):
-        super().__init__(node)
-        specs_json = _serialize_dynamic_specs(specs)
-        self._index = _abi.index(lib.talos_dynamic_actions_open(
-            self._node, _abi.encode(specs_json)))
-        self._found_out = ctypes.c_int64(-1)
-
-    @property
-    def bound(self) -> bool:
-        """True once bound against a non-null DeclaredGraph (False in Pass 1
-        or when constructed with empty specs)."""
-        return _abi.boolean(lib.talos_dynamic_actions_bound(
-            self._node, self._index))
-
-    @property
-    def action_count(self) -> int:
-        return _abi.index(lib.talos_dynamic_actions_action_count(
-            self._node, self._index))
-
-    @property
-    def lane_count(self) -> int:
-        return _abi.index(lib.talos_dynamic_actions_lane_count(
-            self._node, self._index))
-
-    def lane_of(self, action_index: int) -> int:
-        idx = _abi.check_int(action_index, _abi.INT64_MIN, _abi.INT64_MAX,
-                             "action_index")
-        return _abi.index(lib.talos_dynamic_actions_lane_of(
-            self._node, self._index, idx))
-
-    def find_action(self, name: str):
-        found = _abi.ok(lib.talos_dynamic_actions_find_action(
-            self._node, self._index, _abi.encode(name),
-            ctypes.byref(self._found_out)))
-        return self._found_out.value if found else None
-
-    def find_lane(self, subsystem: str, source: str = "auto"):
-        found = _abi.ok(lib.talos_dynamic_actions_find_lane(
-            self._node, self._index, _abi.encode(subsystem),
-            _abi.encode(source), ctypes.byref(self._found_out)))
-        return self._found_out.value if found else None
-
-    def send(self, action_index: int) -> bool:
-        idx = _abi.check_int(action_index, _abi.INT64_MIN, _abi.INT64_MAX,
-                             "action_index")
-        return _abi.boolean(lib.talos_dynamic_actions_send(
-            self._node, self._index, idx))
-
-    def release_lane(self, lane_index: int) -> bool:
-        idx = _abi.check_int(lane_index, _abi.INT64_MIN, _abi.INT64_MAX,
-                             "lane_index")
-        return _abi.boolean(lib.talos_dynamic_actions_release_lane(
-            self._node, self._index, idx))
-
-    def release_action(self, action_index: int) -> bool:
-        idx = _abi.check_int(action_index, _abi.INT64_MIN, _abi.INT64_MAX,
-                             "action_index")
-        return _abi.boolean(lib.talos_dynamic_actions_release_action(
-            self._node, self._index, idx))
-
-    def release_all(self) -> None:
-        _abi.ok(lib.talos_dynamic_actions_release_all(
-            self._node, self._index))
-
-    def has_until(self, action_index: int) -> bool:
-        idx = _abi.check_int(action_index, _abi.INT64_MIN, _abi.INT64_MAX,
-                             "action_index")
-        return _abi.boolean(lib.talos_dynamic_actions_has_until(
-            self._node, self._index, idx))
-
-    def until_fresh(self, action_index: int) -> bool:
-        idx = _abi.check_int(action_index, _abi.INT64_MIN, _abi.INT64_MAX,
-                             "action_index")
-        return _abi.boolean(lib.talos_dynamic_actions_until_fresh(
-            self._node, self._index, idx))
-
-    def until_satisfied(self, action_index: int) -> bool:
-        idx = _abi.check_int(action_index, _abi.INT64_MIN, _abi.INT64_MAX,
-                             "action_index")
-        return _abi.boolean(lib.talos_dynamic_actions_until_satisfied(
-            self._node, self._index, idx))

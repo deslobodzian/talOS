@@ -126,6 +126,7 @@ cc_library(
 cc_library(
     name = "codecs",
     srcs = [
+        "config_wire.cc",
         "gateway.cc",
         "messages.cc",
     ],
@@ -341,6 +342,16 @@ cc_test(
     srcs = ["merge_test.cc"],
     deps = [
         ":merge",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "phoenix6_wave2_test",
+    size = "small",
+    srcs = ["phoenix6_wave2_test.cc"],
+    deps = [
+        ":hardware",
         "@googletest//:gtest_main",
     ],
 )

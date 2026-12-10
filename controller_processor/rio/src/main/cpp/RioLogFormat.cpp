@@ -198,8 +198,9 @@ std::string RioLog::Format(const LogEvent& e) {
       break;
     case LogKind::kDeviceReset:
       out << "[phoenix] device reset detected: "
-          << (e.flag ? "sensor " : "motor ") << e.name << " (id=" << e.id
-          << ", bus=" << e.bus << ", can_id=" << e.can_id << ")";
+          << (e.flag ? "sensor " : (e.value == 1 ? "led " : "motor ")) << e.name
+          << " (id=" << e.id << ", bus=" << e.bus << ", can_id=" << e.can_id
+          << ")";
       break;
     case LogKind::kCanBusStatus:
     case LogKind::kMessage:

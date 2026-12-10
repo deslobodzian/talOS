@@ -54,6 +54,9 @@ bool HardwareNode::Impl::OwnsRequestDevices(const SubsystemTracker& tracker,
       return false;
     }
   }
+  for (std::size_t i = 0; i < partial.led_count; ++i) {
+    if (!owns(tracker.devices.leds, partial.leds[i].id)) return false;
+  }
   return true;
 }
 
@@ -67,6 +70,9 @@ void HardwareNode::Impl::NeutralizeSubsystem(const SubsystemTracker& tracker) {
   for (auto j : tracker.pwm_output_slots) {
     full_cmd_.pwm_outputs[j] = PwmRequest{.id = full_cmd_.pwm_outputs[j].id};
   }
+  for (auto j : tracker.led_slots) {
+    full_cmd_.leds[j] = LedRequest{.id = full_cmd_.leds[j].id};
+  }
 }
 
 void HardwareNode::Impl::NeutralizeAll() {
@@ -78,6 +84,9 @@ void HardwareNode::Impl::NeutralizeAll() {
   }
   for (std::size_t j = 0; j < full_cmd_.pwm_output_count; ++j) {
     full_cmd_.pwm_outputs[j] = PwmRequest{.id = full_cmd_.pwm_outputs[j].id};
+  }
+  for (std::size_t j = 0; j < full_cmd_.led_count; ++j) {
+    full_cmd_.leds[j] = LedRequest{.id = full_cmd_.leds[j].id};
   }
 }
 
@@ -182,6 +191,12 @@ void HardwareNode::Impl::MergeAndPublishCommands(uint64_t now_us) {
             if (auto it = pwm_output_index_.find(pp.id);
                 it != pwm_output_index_.end()) {
               full_cmd_.pwm_outputs[it->second] = pp;
+            }
+          }
+          for (std::size_t i = 0; i < partial.led_count; ++i) {
+            const auto& pl = partial.leds[i];
+            if (auto it = led_index_.find(pl.id); it != led_index_.end()) {
+              full_cmd_.leds[it->second] = pl;
             }
           }
           // Adopt the request's identity words. The merged observed header is

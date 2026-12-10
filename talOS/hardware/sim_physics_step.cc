@@ -2,6 +2,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <numbers>
 
 #include "sim_models.h"
@@ -40,6 +41,18 @@ MotorModel MotorModelFor(MotorType type) {
       break;
     case MotorType::kFalcon500:
       spec = dynamics::DcMotorSpec::Falcon500();
+      break;
+    case MotorType::kMinion:
+      spec = dynamics::DcMotorSpec::Minion();
+      break;
+    case MotorType::kNeo:
+      spec = dynamics::DcMotorSpec::Neo();
+      break;
+    case MotorType::kNeo550:
+      spec = dynamics::DcMotorSpec::Neo550();
+      break;
+    case MotorType::kVortex:
+      spec = dynamics::DcMotorSpec::NeoVortex();
       break;
   }
   MotorModel model;
@@ -114,7 +127,7 @@ AxisState StepAxis(const MotorModel& motor, const MechanismModel& mech,
 bool DriveVoltage(const MotorRequest& req, const MotorConfig& cfg,
                   double mech_pos, double mech_vel, double supply_v,
                   double& volts_out) {
-  if (req.mode == Mode::kNeutral || req.mode == Mode::kTorqueCurrent) {
+  if (req.mode == Mode::kNeutral || IsTorqueCurrentMode(req.mode)) {
     return false;
   }
   if (!std::isfinite(req.demand) || !std::isfinite(req.feedforward_v) ||
@@ -135,6 +148,10 @@ bool DriveVoltage(const MotorRequest& req, const MotorConfig& cfg,
   switch (req.mode) {
     case Mode::kNeutral:
     case Mode::kTorqueCurrent:
+    case Mode::kVelocityTorqueCurrent:
+    case Mode::kPositionTorqueCurrent:
+    case Mode::kMotionMagicTorqueCurrent:
+    case Mode::kMotionMagicExpoTorqueCurrent:
       return false;
     case Mode::kDutyCycle:
       return finish(req.demand * supply);
@@ -150,8 +167,9 @@ bool DriveVoltage(const MotorRequest& req, const MotorConfig& cfg,
           gains.v * req.demand + GravityVoltage(gains, mech_pos));
     }
     case Mode::kPosition:
-    case Mode::kMotionMagic: {
-      // Without positive cruise/acceleration limits, MotionMagic falls back
+    case Mode::kMotionMagic:
+    case Mode::kMotionMagicExpo: {
+      // Without positive profile limits, MotionMagic/Expo falls back
       // to position control. Profiled requests are handled by the backend.
       const auto& gains = cfg.slots[req.slot < kGainSlotCount ? req.slot : 0];
       const double error = cfg.continuous_wrap
@@ -255,6 +273,116 @@ double PhysicsSimBackend::AdvanceProfile(Profile& p, const MotorConfig& cfg,
   p.profile_pos_rot = next_pos * direction;
   p.profile_vel_rps = next_vel * direction;
   return (p.profile_vel_rps - previous_vel) / dt;
+}
+
+// Motion Magic Expo profile: exponential voltage-headroom acceleration governed
+// by motion_magic_expo_kv (V/rps) and motion_magic_expo_ka (V/rps^2), with
+// optional cruise_velocity_rps ceiling and exact overshoot-free deceleration.
+double PhysicsSimBackend::AdvanceExpoProfile(Profile& p, const MotorConfig& cfg,
+                                             double goal, double dt) {
+  if (!std::isfinite(dt) || dt <= 0.0 || !std::isfinite(goal)) return 0.0;
+  const double kv = cfg.motion_magic_expo_kv;
+  const double ka = cfg.motion_magic_expo_ka;
+  if (!std::isfinite(kv) || kv <= 0.0 || !std::isfinite(ka) || ka <= 0.0) {
+    return 0.0;
+  }
+  const double v_max_v = std::isfinite(cfg.max_voltage) && cfg.max_voltage > 0.0
+                             ? cfg.max_voltage
+                             : kNominalVoltageV;
+  double v_cruise = v_max_v / kv;
+  if (std::isfinite(cfg.cruise_velocity_rps) && cfg.cruise_velocity_rps > 0.0) {
+    v_cruise = std::min(v_cruise, cfg.cruise_velocity_rps);
+  }
+  if (std::isfinite(cfg.max_velocity_rps) && cfg.max_velocity_rps > 0.0) {
+    v_cruise = std::min(v_cruise, cfg.max_velocity_rps);
+  }
+  const double a_brake = v_max_v / ka;
+  const double previous_vel = p.profile_vel_rps;
+  const double stop_pos = p.profile_pos_rot + p.profile_vel_rps *
+                                                  std::abs(p.profile_vel_rps) /
+                                                  (2.0 * a_brake);
+  const double stop_error = goal - stop_pos;
+  const double dir =
+      (stop_error > 0.0 || (stop_error == 0.0 && p.profile_vel_rps < 0.0))
+          ? 1.0
+          : -1.0;
+  double pos = p.profile_pos_rot * dir;
+  double vel = p.profile_vel_rps * dir;
+  const double target = goal * dir;
+  const double rem_dist = std::max(0.0, target - pos);
+  if (vel < 0.0) {
+    const double t_stop = std::min(dt, -vel / a_brake);
+    pos += vel * t_stop + 0.5 * a_brake * t_stop * t_stop;
+    vel += a_brake * t_stop;
+  } else if (rem_dist <= (vel * vel) / (2.0 * a_brake) + kZeroSpeedEpsRps) {
+    const double decel = rem_dist > kZeroSpeedEpsRps
+                             ? std::min(a_brake, (vel * vel) / (2.0 * rem_dist))
+                             : a_brake;
+    const double t_stop = decel > 0.0 ? std::min(dt, vel / decel) : dt;
+    pos += vel * t_stop - 0.5 * decel * t_stop * t_stop;
+    vel = std::max(0.0, vel - decel * t_stop);
+    if (t_stop < dt || pos >= target) {
+      pos = target;
+      vel = 0.0;
+    }
+  } else {
+    // Exponential velocity step: dv/dt = (v_max_v - kv * v) / ka.
+    const double tau = ka / kv;
+    const double v_inf = v_max_v / kv;
+    const double decay = std::exp(-dt / tau);
+    double next_vel = std::min(v_cruise, v_inf - (v_inf - vel) * decay);
+    const double next_pos = pos + 0.5 * (vel + next_vel) * dt;
+    if (next_pos >= target) {
+      pos = target;
+      vel = 0.0;
+    } else {
+      pos = next_pos;
+      vel = next_vel;
+    }
+  }
+  p.profile_pos_rot = pos * dir;
+  p.profile_vel_rps = vel * dir;
+  return (p.profile_vel_rps - previous_vel) / dt;
+}
+
+std::optional<double> PhysicsSimBackend::TorqueCurrentDemandA(
+    std::size_t i, bool profiled, double profile_accel) const {
+  const auto& req = commands_[i];
+  const auto& m = config_.motors[i];
+  if (!IsTorqueCurrentMode(req.mode) || !std::isfinite(req.demand) ||
+      !std::isfinite(req.feedforward_v)) {
+    return std::nullopt;
+  }
+  if (req.mode == Mode::kTorqueCurrent) return req.demand;
+  const auto& gains = m.slots[req.slot < kGainSlotCount ? req.slot : 0];
+  const double mech_pos = FramePosition(i);
+  const double mech_vel = MechVelocity(i);
+  double raw_a = 0.0;
+  if (profiled) {
+    const auto& profile = profiles_[i];
+    const double velocity = profile.profile_vel_rps;
+    const double sign = velocity > 0.0 ? 1.0 : velocity < 0.0 ? -1.0 : 0.0;
+    const double pos_error =
+        m.continuous_wrap
+            ? std::remainder(profile.profile_pos_rot - mech_pos, 1.0)
+            : (profile.profile_pos_rot - mech_pos);
+    raw_a = req.feedforward_v + gains.p * pos_error + gains.v * velocity +
+            gains.a * profile_accel + gains.s * sign +
+            gains.d * (velocity - mech_vel) + GravityVoltage(gains, mech_pos);
+  } else if (req.mode == Mode::kVelocityTorqueCurrent) {
+    const double error = req.demand - mech_vel;
+    raw_a = req.feedforward_v + gains.p * error +
+            gains.s * (req.demand >= 0.0 ? 1.0 : -1.0) *
+                (std::abs(req.demand) > kNonZeroDemandEpsRps ? 1.0 : 0.0) +
+            gains.v * req.demand + GravityVoltage(gains, mech_pos);
+  } else {
+    const double error = m.continuous_wrap
+                             ? std::remainder(req.demand - mech_pos, 1.0)
+                             : (req.demand - mech_pos);
+    raw_a = req.feedforward_v + gains.p * error - gains.d * mech_vel +
+            GravityVoltage(gains, mech_pos);
+  }
+  return std::isfinite(raw_a) ? std::optional<double>(raw_a) : std::nullopt;
 }
 
 void PhysicsSimBackend::ApplyRestingBattery() {
@@ -418,7 +546,15 @@ double PhysicsSimBackend::ResolveCommandsAtSupply(
     const double mech_vel = MechVelocity(i);
     const auto& req = commands_[i];
     bool want_power = false;
-    if (profiled[i]) {
+    if (IsTorqueCurrentMode(req.mode)) {
+      if (std::isfinite(torque_demand_a_[i]) && std::isfinite(req.demand) &&
+          std::isfinite(req.feedforward_v)) {
+        // Powered at any finite demand: 0 A is zero torque, not neutral.
+        volts = TorqueCurrentVoltsAt(i, m, torque_demand_a_[i], supply,
+                                     axes_[i].rotor_velocity_rps);
+        want_power = FeedbackValid(i);
+      }
+    } else if (profiled[i]) {
       const auto& profile = profiles_[i];
       const auto& gains = m.slots[req.slot < kGainSlotCount ? req.slot : 0];
       const double velocity = profile.profile_vel_rps;
@@ -434,13 +570,6 @@ double PhysicsSimBackend::ResolveCommandsAtSupply(
                            GravityVoltage(gains, mech_pos);
       if (!std::isnan(raw_v)) {
         volts = std::clamp(raw_v, -ceiling, ceiling);
-        want_power = FeedbackValid(i);
-      }
-    } else if (req.mode == Mode::kTorqueCurrent) {
-      if (std::isfinite(req.demand)) {
-        // Powered at any finite demand: 0 A is zero torque, not neutral.
-        volts = TorqueCurrentVoltsAt(i, m, req.demand, supply,
-                                     axes_[i].rotor_velocity_rps);
         want_power = FeedbackValid(i);
       }
     } else {
@@ -502,18 +631,26 @@ double PhysicsSimBackend::ResolveCommandsAtSupply(
 void PhysicsSimBackend::StepModels(double dt_s, int plant_steps) {
   if (!std::isfinite(dt_s) || dt_s < 0.0) return;
 
-  // Advance Motion Magic profiles once per tick before battery sag iteration
-  // (profile kinematics are independent of supply voltage).
+  // Advance Motion Magic / Expo profiles and evaluate closed-loop torque
+  // demands once per tick before battery sag iteration.
   std::array<double, kMaxMotors> profile_accel{};
   std::array<bool, kMaxMotors> profiled{};
+  torque_demand_a_.fill(0.0);
   for (std::size_t i = 0; i < config_.motors.size(); ++i) {
     const auto& m = config_.motors[i];
     if (m.master_id != 0) continue;
     const auto& req = commands_[i];
-    if (req.mode == Mode::kMotionMagic && std::isfinite(req.demand) &&
-        std::isfinite(req.feedforward_v) &&
+    const bool valid_trapezoid =
+        IsProfiledMode(req.mode) && !IsExpoMode(req.mode) &&
+        std::isfinite(req.demand) && std::isfinite(req.feedforward_v) &&
         std::isfinite(m.cruise_velocity_rps) && m.cruise_velocity_rps > 0.0 &&
-        std::isfinite(m.acceleration_rps2) && m.acceleration_rps2 > 0.0) {
+        std::isfinite(m.acceleration_rps2) && m.acceleration_rps2 > 0.0;
+    const bool valid_expo =
+        IsExpoMode(req.mode) && std::isfinite(req.demand) &&
+        std::isfinite(req.feedforward_v) &&
+        std::isfinite(m.motion_magic_expo_kv) && m.motion_magic_expo_kv > 0.0 &&
+        std::isfinite(m.motion_magic_expo_ka) && m.motion_magic_expo_ka > 0.0;
+    if (valid_trapezoid || valid_expo) {
       const double mech_pos = FramePosition(i);
       const double mech_vel = MechVelocity(i);
       auto& profile = profiles_[i];
@@ -523,10 +660,17 @@ void PhysicsSimBackend::StepModels(double dt_s, int plant_steps) {
               ? profile.profile_pos_rot +
                     std::remainder(req.demand - profile.profile_pos_rot, 1.0)
               : req.demand;
-      profile_accel[i] = AdvanceProfile(profile, m, goal, dt_s);
+      profile_accel[i] = valid_expo ? AdvanceExpoProfile(profile, m, goal, dt_s)
+                                    : AdvanceProfile(profile, m, goal, dt_s);
       profiled[i] = true;
     } else {
       profiles_[i].active = false;
+    }
+    if (IsTorqueCurrentMode(req.mode)) {
+      const auto demand_a =
+          TorqueCurrentDemandA(i, profiled[i], profile_accel[i]);
+      torque_demand_a_[i] =
+          demand_a.value_or(std::numeric_limits<double>::quiet_NaN());
     }
   }
 
@@ -633,9 +777,9 @@ void PhysicsSimBackend::StepModels(double dt_s, int plant_steps) {
                         supply_v_, dt_s);
     const bool stopped = EnforceHardStop(i);
     if (powered_[i]) {
-      if (commands_[i].mode == Mode::kTorqueCurrent && m.master_id == 0) {
+      if (IsTorqueCurrentMode(commands_[i].mode) && m.master_id == 0) {
         applied_volts_[i] = LimitWindingVoltage(
-            i, m, TorqueCurrentVolts(i, m, commands_[i].demand));
+            i, m, TorqueCurrentVolts(i, m, torque_demand_a_[i]));
       } else if (stopped) {
         applied_volts_[i] = LimitWindingVoltage(i, m, applied_volts_[i]);
       }
@@ -675,6 +819,10 @@ void PhysicsSimBackend::StepModels(double dt_s, int plant_steps) {
     yaw_rate_rps_ = (truth_.omega_radps + options_.gyro_drift_radps +
                      gyro_bias_radps_ + gyro_rate_noise_sample_radps_) /
                     kTwoPiRad;
+  }
+  if (!gyro_attitude_override_) {
+    pitch_rot_ = truth_.pitch_rad / kTwoPiRad;
+    roll_rot_ = truth_.roll_rad / kTwoPiRad;
   }
 }
 

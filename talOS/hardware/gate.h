@@ -68,11 +68,11 @@ inline bool MasterSampleInvalid(std::span<const MotorConfig> motors,
   return false;
 }
 
-// Whether motor `i`'s own sample, and its remote CANcoder's, is valid.
+// Whether motor `i`'s own sample, and its CANcoder's, is valid.
 inline bool MotorFeedbackValid(std::span<const MotorConfig> motors,
                                const State& state, std::size_t i) {
   if (!state.motors[i].valid) return false;
-  if (motors[i].feedback != Feedback::kRemoteCANcoder) return true;
+  if (!UsesCANcoder(motors[i].feedback)) return true;
   for (std::size_t j = 0; j < state.sensor_count; ++j) {
     if (state.sensors[j].id == motors[i].feedback_sensor_id) {
       return state.sensors[j].valid;
@@ -158,28 +158,35 @@ inline void ResolveFollowers(std::span<const MotorConfig> motors,
   }
 }
 
-// Whether a torque-current request may drive motor `m` (REQ-SAFE-43): `m`
-// has foc and a positive max_torque_current_a, |demand| is at most that
-// limit, and feedforward_v is 0. The whole rule for the mode, feedforward
-// included: Gateway::Accept neutralizes a request that fails it, and
-// PhoenixBackend::Apply sends NeutralOut for one that reaches it anyway.
-// A NaN demand, feedforward or limit fails its comparison; an infinite demand
-// exceeds the limit, which Validate holds finite. It does not govern a
-// follower: the gateway replaces a follower's request with its master's mode
-// whatever this says, and Apply sends a follower Follower without asking it.
+// Whether a torque-current request may drive motor `m` (REQ-SAFE-43): `m` is a
+// TalonFX with foc and a positive max_torque_current_a. For open-loop
+// kTorqueCurrent, |demand| <= max_torque_current_a and feedforward_v == 0; for
+// closed-loop torque-current modes, demand and feedforward_v are finite and
+// |feedforward_v| <= max_torque_current_a (demand range is checked by
+// Gateway::Accept). Gateway::Accept neutralizes a request that fails this rule,
+// and PhoenixBackend::Apply sends NeutralOut for one that reaches it anyway.
+// Does not govern a follower: Gateway resolves followers from their master.
 inline bool TorqueCurrentAllowed(const MotorConfig& m, const MotorRequest& r) {
-  return m.foc && m.max_torque_current_a > 0 &&
-         std::abs(r.demand) <= m.max_torque_current_a && r.feedforward_v == 0;
+  if (m.controller != ControllerKind::kTalonFX || !m.foc ||
+      !(m.max_torque_current_a > 0) || !IsTorqueCurrentMode(r.mode) ||
+      !std::isfinite(r.demand) || !std::isfinite(r.feedforward_v)) {
+    return false;
+  }
+  if (r.mode == Mode::kTorqueCurrent) {
+    return std::abs(r.demand) <= m.max_torque_current_a && r.feedforward_v == 0;
+  }
+  return std::abs(r.feedforward_v) <= m.max_torque_current_a;
 }
 
 // Whether `c` drives no actuator: valid output counts, every addressed motor
 // is kNeutral with valid slot and zero demand and feedforward (NaN fails the
-// != 0.0 check), every digital output is false, and every PWM output is kOff
-// (a pulse of 0 is the centre pulse, which drives).
+// != 0.0 check), every digital output is false, every PWM output is kOff
+// (a pulse of 0 is the centre pulse, which drives), and every LED is kOff.
 inline bool CommandDrivesNothing(const Command& c) {
   if (c.count > c.motors.size() ||
       c.digital_output_count > c.digital_outputs.size() ||
-      c.pwm_output_count > c.pwm_outputs.size()) {
+      c.pwm_output_count > c.pwm_outputs.size() ||
+      c.led_count > c.leds.size()) {
     return false;
   }
   constexpr uint8_t kMaxMotorSlot = 2;
@@ -197,6 +204,11 @@ inline bool CommandDrivesNothing(const Command& c) {
   }
   for (std::size_t i = 0; i < c.pwm_output_count; ++i) {
     if (c.pwm_outputs[i].mode != PwmMode::kOff) {
+      return false;
+    }
+  }
+  for (std::size_t i = 0; i < c.led_count; ++i) {
+    if (c.leds[i].mode != LedMode::kOff) {
       return false;
     }
   }

@@ -128,6 +128,9 @@ void SimHardware::Impl::Neutralize(const hardware::Devices& devices) {
   for (const auto id : devices.pwm_outputs) {
     applied_pwm_outputs.erase(id);
   }
+  for (const auto id : devices.leds) {
+    applied_leds[id] = hardware::LedRequest{.id = id};
+  }
 }
 
 // Records `request` in `outputs`: its pulse, or no entry when it is off.
@@ -172,6 +175,9 @@ void SimHardware::Impl::Collect() {
       }
       for (std::size_t i = 0; i < command.pwm_output_count; ++i) {
         SetPwm(pwm_outputs, command.pwm_outputs[i]);
+      }
+      for (std::size_t i = 0; i < command.led_count; ++i) {
+        led_requests[command.leds[i].id] = command.leds[i];
       }
       // The gateway refuses every request while the latest State showed
       // total feedback loss, so none enters the merge.
@@ -219,6 +225,12 @@ void SimHardware::Impl::Collect() {
       }
       for (std::size_t i = 0; i < command.pwm_output_count; ++i) {
         SetPwm(applied_pwm_outputs, command.pwm_outputs[i]);
+      }
+      for (std::size_t i = 0; i < command.led_count; ++i) {
+        const auto& req = command.leds[i];
+        applied_leds[req.id] = masked.contains({Kind::kCANdle, req.id})
+                                   ? hardware::LedRequest{.id = req.id}
+                                   : req;
       }
     }
     if (tracker.owner.Expire(Micros(sim.now())) || !enabled) {
@@ -362,11 +374,16 @@ void SimHardware::Impl::ApplyIdeal(const hardware::MotorConfig& motor,
       break;
     }
     case hardware::Mode::kVelocity:
+    case hardware::Mode::kVelocityTorqueCurrent:
       axis.velocity = request.demand;
       axis.position += request.demand * dt;
       break;
     case hardware::Mode::kPosition:
     case hardware::Mode::kMotionMagic:
+    case hardware::Mode::kPositionTorqueCurrent:
+    case hardware::Mode::kMotionMagicTorqueCurrent:
+    case hardware::Mode::kMotionMagicExpo:
+    case hardware::Mode::kMotionMagicExpoTorqueCurrent:
       axis.position = request.demand;
       axis.velocity = 0;
       break;
@@ -406,6 +423,13 @@ void SimHardware::Impl::MaskUnable(hardware::State& state) {
   for (std::size_t i = 0; i < state.sensor_count; ++i) {
     if (masked.contains({Kind::kCANcoder, state.sensors[i].id})) {
       hardware::MarkInvalid(state.sensors[i]);
+    }
+  }
+  for (std::size_t i = 0; i < state.led_count; ++i) {
+    if (masked.contains({Kind::kCANdle, state.leds[i].id})) {
+      state.leds[i].valid = false;
+      applied_leds[state.leds[i].id] =
+          hardware::LedRequest{.id = state.leds[i].id};
     }
   }
   unable.clear();
@@ -525,7 +549,7 @@ void SimHardware::Impl::Publish() {
   });
   fill(state.sensors, state.sensor_count, hw.sensors, [&](const auto& c) {
     const bool connected = Connected(Kind::kCANcoder, c.id);
-    Axis axis = ValueOr(sensors, c.id, Axis{});
+    SensorAxis axis = ValueOr(sensors, c.id, SensorAxis{});
     if (connected) {
       last_frames[{Kind::kCANcoder, c.id}] = {
           .sample_time_us = state.sample_time_us,
@@ -542,7 +566,10 @@ void SimHardware::Impl::Publish() {
                                   .position_rot = axis.position,
                                   .velocity_rps = axis.velocity,
                                   .position_age_us = axis.position_age_us,
-                                  .velocity_age_us = axis.velocity_age_us};
+                                  .velocity_age_us = axis.velocity_age_us,
+                                  .pitch_rot = axis.pitch_rot,
+                                  .roll_rot = axis.roll_rot,
+                                  .detected = axis.detected};
     if (!connected || !Fresh(axis)) {
       hardware::MarkInvalid(sample);
     }
@@ -592,6 +619,10 @@ void SimHardware::Impl::Publish() {
          return hardware::PwmSample{c.id, true,
                                     ValueOr(applied_pwm_outputs, c.id, 0.0)};
        });
+  fill(state.leds, state.led_count, hw.leds, [&](const auto& c) {
+    return hardware::LedSample{.id = c.id,
+                               .valid = Connected(Kind::kCANdle, c.id)};
+  });
   // Where the gateway applies it: after Backend::Read, before its masks.
   hardware::ReplaceNonFinite(state);
   MaskUnable(state);

@@ -72,6 +72,7 @@ int main() {
   Print("caps.analog_inputs", hw::kMaxAnalogInputs);
   Print("caps.encoders", hw::kMaxEncoders);
   Print("caps.pwm_outputs", hw::kMaxPwmOutputs);
+  Print("caps.leds", hw::kMaxLeds);
   Print("caps.can_buses", hw::kMaxCanBuses);
 
   // State, type 20.
@@ -93,6 +94,7 @@ int main() {
   Print("state.analog_input_bytes", hw::kAnalogInputSampleSize);
   Print("state.encoder_bytes", hw::kEncoderSampleSize);
   Print("state.pwm_output_bytes", hw::kPwmSampleSize);
+  Print("state.led_bytes", hw::kLedSampleSize);
 
   // Command, type 21.
   Print("command.max_payload_bytes", hw::kMaxCommandSize);
@@ -102,6 +104,7 @@ int main() {
   Print("command.motor_bytes", hw::kMotorRequestSize);
   Print("command.digital_output_bytes", hw::kDigitalOutputRequestSize);
   Print("command.pwm_output_bytes", hw::kPwmRequestSize);
+  Print("command.led_bytes", hw::kLedRequestSize);
 
   // Config chunk (22) and ConfigAck (23).
   Print("config.chunk_header_bytes", sizeof(hw::ConfigChunkHeader));

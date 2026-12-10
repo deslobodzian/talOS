@@ -53,6 +53,20 @@ int32_t Pulse(std::optional<double> pulse, double& out) {
   return pulse.has_value() ? 1 : 0;
 }
 
+TalosLedRequest ToAbiLed(const talos::hardware::LedRequest& request) {
+  return TalosLedRequest{
+      .mode = static_cast<int32_t>(request.mode),
+      .r = request.r,
+      .g = request.g,
+      .b = request.b,
+      .w = request.w,
+      .start_index = request.start_index,
+      .count = request.count,
+      .rate_hz = request.rate_hz,
+      .brightness = request.brightness,
+  };
+}
+
 }  // namespace
 
 extern "C" {
@@ -330,6 +344,31 @@ int32_t talos_sim_hardware_set_gyro(TalosSimHardware* hw, const char* node,
   });
 }
 
+int32_t talos_sim_hardware_set_gyro_attitude(TalosSimHardware* hw,
+                                             const char* node,
+                                             const char* device,
+                                             double pitch_rot,
+                                             double roll_rot) {
+  return Guard<int32_t>(TALOS_ERR, [&] {
+    AsHardware(hw).set_gyro_attitude(
+        NonNull(node, "node"), NonNull(device, "device"), pitch_rot, roll_rot);
+    return TALOS_OK;
+  });
+}
+
+int32_t talos_sim_hardware_set_canrange(TalosSimHardware* hw, const char* node,
+                                        const char* device, double distance_m,
+                                        int32_t detected,
+                                        double signal_strength,
+                                        double std_dev_m) {
+  return Guard<int32_t>(TALOS_ERR, [&] {
+    AsHardware(hw).set_canrange(NonNull(node, "node"),
+                                NonNull(device, "device"), distance_m,
+                                detected != 0, signal_strength, std_dev_m);
+    return TALOS_OK;
+  });
+}
+
 int32_t talos_sim_hardware_set_gateway_clock(TalosSimHardware* hw,
                                              int64_t gateway_offset_ns,
                                              int64_t latency_ns) {
@@ -488,6 +527,16 @@ int32_t talos_sim_hardware_pwm(const TalosSimHardware* hw, const char* node,
   });
 }
 
+int32_t talos_sim_hardware_led(const TalosSimHardware* hw, const char* node,
+                               const char* device, TalosLedRequest* out) {
+  return Guard<int32_t>(TALOS_ERR, [&] {
+    if (out == nullptr) throw std::invalid_argument("null TalosLedRequest");
+    *out = ToAbiLed(
+        AsHardware(hw).led(NonNull(node, "node"), NonNull(device, "device")));
+    return TALOS_OK;
+  });
+}
+
 int32_t talos_sim_hardware_applied_motor(const TalosSimHardware* hw,
                                          const char* node, const char* device,
                                          TalosMotorRequest* out) {
@@ -524,6 +573,17 @@ int32_t talos_sim_hardware_applied_pwm(const TalosSimHardware* hw,
     return Pulse(AsHardware(hw).applied_pwm(NonNull(node, "node"),
                                             NonNull(device, "device")),
                  *out);
+  });
+}
+
+int32_t talos_sim_hardware_applied_led(const TalosSimHardware* hw,
+                                       const char* node, const char* device,
+                                       TalosLedRequest* out) {
+  return Guard<int32_t>(TALOS_ERR, [&] {
+    if (out == nullptr) throw std::invalid_argument("null TalosLedRequest");
+    *out = ToAbiLed(AsHardware(hw).applied_led(NonNull(node, "node"),
+                                               NonNull(device, "device")));
+    return TALOS_OK;
   });
 }
 

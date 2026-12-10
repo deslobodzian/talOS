@@ -37,40 +37,11 @@ thread_local std::vector<double> g_param_numbers;
 // What talos_node_session_dir returns, until the next call.
 thread_local std::string g_session_dir;
 
-using detail::HardwareAccess;
 using detail::NodeAccess;
 
-HardwareLink& EnsureLink(TalosNode* node) {
-  return AsNode(node).extension<HardwareLink>();
-}
-
-HardwareLink& FindLink(TalosNode* node, std::size_t index) {
-  auto* link = static_cast<HardwareLink*>(
-      NodeAccess::find_extension(AsNode(node), typeid(HardwareLink)));
-  if (link == nullptr) {
-    throw std::out_of_range("no device handle at index " +
-                            std::to_string(index));
-  }
-  return *link;
-}
-
-detail::DeviceKind DeviceKindOf(std::int32_t kind) {
-  if (kind < TALOS_DEVICE_MOTOR || kind > TALOS_DEVICE_PWM) {
-    throw std::invalid_argument("unknown device kind " + std::to_string(kind));
-  }
-  return static_cast<detail::DeviceKind>(kind);
-}
-
-hardware::Mode MotorMode(std::int32_t mode) {
-  if (mode < TALOS_MODE_NEUTRAL || mode > TALOS_MODE_TORQUE_CURRENT) {
-    throw std::invalid_argument("unknown motor mode " + std::to_string(mode));
-  }
-  return static_cast<hardware::Mode>(mode);
-}
-
-// DeviceKindOf and MotorMode cast the ABI value straight to the C++ enum, so
-// every enumerator must match; Python takes these values from _abi.py, which
-// api_parity_test compares with node_api.h.
+// DeviceKindOf, MotorMode, and LedModeOf in devices_api.cc cast the ABI value
+// straight to the C++ enum, so every enumerator must match; Python takes these
+// values from _abi.py, which api_parity_test compares with node_api.h.
 constexpr bool SameKind(std::int32_t abi, detail::DeviceKind kind) {
   return abi == static_cast<std::int32_t>(kind);
 }
@@ -82,7 +53,9 @@ static_assert(
     SameKind(TALOS_DEVICE_DIGITAL_OUTPUT, detail::DeviceKind::kDigitalOutput) &&
     SameKind(TALOS_DEVICE_ANALOG_INPUT, detail::DeviceKind::kAnalogInput) &&
     SameKind(TALOS_DEVICE_ENCODER, detail::DeviceKind::kEncoder) &&
-    SameKind(TALOS_DEVICE_PWM, detail::DeviceKind::kPwm));
+    SameKind(TALOS_DEVICE_PWM, detail::DeviceKind::kPwm) &&
+    SameKind(TALOS_DEVICE_CANRANGE, detail::DeviceKind::kCANrange) &&
+    SameKind(TALOS_DEVICE_CANDLE, detail::DeviceKind::kCANdle));
 constexpr bool SameMode(std::int32_t abi, hardware::Mode mode) {
   return abi == static_cast<std::int32_t>(mode);
 }
@@ -93,17 +66,35 @@ static_assert(SameMode(TALOS_MODE_NEUTRAL, hardware::Mode::kNeutral) &&
               SameMode(TALOS_MODE_POSITION, hardware::Mode::kPosition) &&
               SameMode(TALOS_MODE_MOTION_MAGIC, hardware::Mode::kMotionMagic) &&
               SameMode(TALOS_MODE_TORQUE_CURRENT,
-                       hardware::Mode::kTorqueCurrent));
-static_assert(hardware::kLastMode == hardware::Mode::kTorqueCurrent,
+                       hardware::Mode::kTorqueCurrent) &&
+              SameMode(TALOS_MODE_VELOCITY_TORQUE_CURRENT,
+                       hardware::Mode::kVelocityTorqueCurrent) &&
+              SameMode(TALOS_MODE_POSITION_TORQUE_CURRENT,
+                       hardware::Mode::kPositionTorqueCurrent) &&
+              SameMode(TALOS_MODE_MOTION_MAGIC_TORQUE_CURRENT,
+                       hardware::Mode::kMotionMagicTorqueCurrent) &&
+              SameMode(TALOS_MODE_MOTION_MAGIC_EXPO,
+                       hardware::Mode::kMotionMagicExpo) &&
+              SameMode(TALOS_MODE_MOTION_MAGIC_EXPO_TORQUE_CURRENT,
+                       hardware::Mode::kMotionMagicExpoTorqueCurrent));
+static_assert(hardware::kLastMode ==
+                  hardware::Mode::kMotionMagicExpoTorqueCurrent,
               "a new hardware::Mode needs its TALOS_MODE_* and MotorMode()");
+constexpr bool SameLedMode(std::int32_t abi, hardware::LedMode mode) {
+  return abi == static_cast<std::int32_t>(mode);
+}
+static_assert(
+    SameLedMode(TALOS_LED_MODE_OFF, hardware::LedMode::kOff) &&
+    SameLedMode(TALOS_LED_MODE_SOLID, hardware::LedMode::kSolid) &&
+    SameLedMode(TALOS_LED_MODE_STROBE, hardware::LedMode::kStrobe) &&
+    SameLedMode(TALOS_LED_MODE_RAINBOW, hardware::LedMode::kRainbow) &&
+    SameLedMode(TALOS_LED_MODE_SINGLE_FADE, hardware::LedMode::kSingleFade) &&
+    SameLedMode(TALOS_LED_MODE_LARSON, hardware::LedMode::kLarson) &&
+    SameLedMode(TALOS_LED_MODE_COLOR_FLOW, hardware::LedMode::kColorFlow));
+static_assert(hardware::kLastLedMode == hardware::LedMode::kColorFlow,
+              "a new hardware::LedMode needs its TALOS_LED_MODE_*");
 static_assert(TALOS_WAKE_ON_PUBLISH == static_cast<int>(Wake::kOnPublish) &&
               TALOS_WAKE_AT_DRAIN == static_cast<int>(Wake::kAtDrain));
-
-TalosSample* Out(TalosSample* out) {
-  if (out == nullptr) throw std::invalid_argument("null TalosSample");
-  *out = TalosSample{};
-  return out;
-}
 
 static_assert(TALOS_DS_MAX_JOYSTICKS == driver_station::kMaxJoysticks);
 static_assert(TALOS_DS_MAX_AXES == driver_station::kMaxAxes);
@@ -162,7 +153,7 @@ static_assert(offsetof(TalosParam, string) == 24);
 static_assert(offsetof(TalosParam, count) == 32);
 static_assert(offsetof(TalosParam, numbers) == 40);
 static_assert(offsetof(TalosParam, strings) == 48);
-static_assert(sizeof(TalosSample) == 64);
+static_assert(sizeof(TalosSample) == 88);
 static_assert(offsetof(TalosSample, valid) == 0);
 static_assert(offsetof(TalosSample, value) == 4);
 static_assert(offsetof(TalosSample, position) == 8);
@@ -173,6 +164,9 @@ static_assert(offsetof(TalosSample, temperature_c) == 40);
 static_assert(offsetof(TalosSample, supply_current_a) == 48);
 static_assert(offsetof(TalosSample, forward_limit) == 56);
 static_assert(offsetof(TalosSample, reverse_limit) == 60);
+static_assert(offsetof(TalosSample, pitch_rot) == 64);
+static_assert(offsetof(TalosSample, roll_rot) == 72);
+static_assert(offsetof(TalosSample, detected) == 80);
 static_assert(sizeof(TalosJoystick) == 116);
 static_assert(offsetof(TalosJoystick, connected) == 0);
 static_assert(offsetof(TalosJoystick, axis_count) == 4);
@@ -217,6 +211,16 @@ static_assert(offsetof(TalosMotorRequest, mode) == 0);
 static_assert(offsetof(TalosMotorRequest, slot) == 4);
 static_assert(offsetof(TalosMotorRequest, demand) == 8);
 static_assert(offsetof(TalosMotorRequest, ff_volts) == 16);
+static_assert(sizeof(TalosLedRequest) == 24);
+static_assert(offsetof(TalosLedRequest, mode) == 0);
+static_assert(offsetof(TalosLedRequest, r) == 4);
+static_assert(offsetof(TalosLedRequest, g) == 5);
+static_assert(offsetof(TalosLedRequest, b) == 6);
+static_assert(offsetof(TalosLedRequest, w) == 7);
+static_assert(offsetof(TalosLedRequest, start_index) == 8);
+static_assert(offsetof(TalosLedRequest, count) == 12);
+static_assert(offsetof(TalosLedRequest, rate_hz) == 16);
+static_assert(offsetof(TalosLedRequest, brightness) == 20);
 static_assert(sizeof(TalosPositionMechanismState) == 72);
 static_assert(offsetof(TalosPositionMechanismState, phase) == 0);
 static_assert(offsetof(TalosPositionMechanismState, fault) == 4);
@@ -350,7 +354,6 @@ const HostErrorRegistrar kHostErrorRegistrar{};
 }  // namespace talos::node_api
 
 using namespace talos::node_api;
-using talos::detail::HardwareAccess;
 using talos::detail::NodeAccess;
 using talos::detail::NodeDetail;
 
@@ -659,270 +662,6 @@ int32_t talos_state_machine_just_entered(const TalosNode* node, int64_t index) {
     return NodeAccess::state_machine_just_entered(AsNode(node), Index(index))
                ? 1
                : 0;
-  });
-}
-
-// --- devices -----------------------------------------------------------------
-
-int64_t talos_device(TalosNode* node, int32_t kind, const char* name) {
-  return Guard<int64_t>(-1, [&] {
-    return static_cast<int64_t>(HardwareAccess::add_device(
-        EnsureLink(node), DeviceKindOf(kind), NonNull(name, "device name")));
-  });
-}
-
-int32_t talos_robot_enabled(TalosNode* node) {
-  return Guard<int32_t>(TALOS_ERR,
-                        [&] { return talos::robot_enabled(AsNode(node)); });
-}
-
-int32_t talos_allow_untargeted_outputs(TalosNode* node) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    talos::AllowUntargetedOutputs(AsNode(node));
-    return TALOS_OK;
-  });
-}
-
-int32_t talos_hardware_sample_time(TalosNode* node, int64_t* out_ns) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    if (out_ns == nullptr) throw std::invalid_argument("null out_ns");
-    const std::optional<talos::Time> sampled = EnsureLink(node).sample_time();
-    if (!sampled) return 0;
-    *out_ns = sampled->nanos();
-    return 1;
-  });
-}
-
-int32_t talos_hardware_fresh(TalosNode* node, int64_t max_age_ns) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    const talos::HardwareLink& link = EnsureLink(node);
-    return static_cast<int32_t>(max_age_ns < 0
-                                    ? link.fresh()
-                                    : link.fresh(talos::Duration{max_age_ns}));
-  });
-}
-
-int32_t talos_hardware_age(TalosNode* node, int64_t* out_ns) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    if (out_ns == nullptr) throw std::invalid_argument("null out_ns");
-    const talos::Duration age = EnsureLink(node).age();
-    if (age == talos::Duration::max()) return 0;
-    *out_ns = age.count();
-    return 1;
-  });
-}
-
-int32_t talos_hardware_output_interruptions(TalosNode* node, uint64_t* out) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    if (out == nullptr) throw std::invalid_argument("null out");
-    *out = EnsureLink(node).output_interruptions();
-    return TALOS_OK;
-  });
-}
-
-int32_t talos_motor_set(TalosNode* node, int64_t index, int32_t mode,
-                        double demand, double ff_volts, int32_t slot) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    const std::size_t idx = Index(index);
-    HardwareAccess::motor_set(FindLink(node, idx), idx, MotorMode(mode), demand,
-                              ff_volts, slot);
-    return TALOS_OK;
-  });
-}
-
-int32_t talos_motor_rezero(TalosNode* node, int64_t index,
-                           double position_rot) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    const std::size_t idx = Index(index);
-    HardwareAccess::motor_rezero(FindLink(node, idx), idx, position_rot);
-    return TALOS_OK;
-  });
-}
-
-int32_t talos_gyro_rezero(TalosNode* node, int64_t index, double yaw_rot) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    const std::size_t idx = Index(index);
-    HardwareAccess::gyro_rezero(FindLink(node, idx), idx, yaw_rot);
-    return TALOS_OK;
-  });
-}
-
-int32_t talos_motor_zeroed(TalosNode* node, int64_t index) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    const std::size_t idx = Index(index);
-    return static_cast<int32_t>(
-        HardwareAccess::motor_zeroed(FindLink(node, idx), idx));
-  });
-}
-
-int32_t talos_gyro_zeroed(TalosNode* node, int64_t index) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    const std::size_t idx = Index(index);
-    return static_cast<int32_t>(
-        HardwareAccess::gyro_zeroed(FindLink(node, idx), idx));
-  });
-}
-
-int32_t talos_motor_clamped_count(TalosNode* node, int64_t index,
-                                  uint64_t* out) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    if (out == nullptr) throw std::invalid_argument("null out");
-    const std::size_t idx = Index(index);
-    *out = HardwareAccess::motor_clamped_count(FindLink(node, idx), idx);
-    return TALOS_OK;
-  });
-}
-
-int32_t talos_motor_hardware_index(TalosNode* node, int64_t index) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    const std::size_t idx = Index(index);
-    return static_cast<int32_t>(
-        HardwareAccess::motor_hardware_index(FindLink(node, idx), idx));
-  });
-}
-
-int32_t talos_digital_output_set(TalosNode* node, int64_t index,
-                                 int32_t value) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    const std::size_t idx = Index(index);
-    HardwareAccess::digital_output_set(FindLink(node, idx), idx, value != 0);
-    return TALOS_OK;
-  });
-}
-
-int32_t talos_pwm_set(TalosNode* node, int64_t index, double output) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    const std::size_t idx = Index(index);
-    HardwareAccess::pwm_set(FindLink(node, idx), idx, output);
-    return TALOS_OK;
-  });
-}
-
-int32_t talos_pwm_stop(TalosNode* node, int64_t index) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    const std::size_t idx = Index(index);
-    HardwareAccess::pwm_stop(FindLink(node, idx), idx);
-    return TALOS_OK;
-  });
-}
-
-int32_t talos_motor_sample(TalosNode* node, int64_t index, TalosSample* out) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    TalosSample& o = *Out(out);
-    const std::size_t idx = Index(index);
-    const auto s = HardwareAccess::motor_sample(FindLink(node, idx), idx);
-    o.valid = s.valid;
-    o.position = s.position_rot;
-    o.velocity = s.velocity_rps;
-    o.voltage = s.voltage;
-    o.current = s.stator_current_a;
-    o.temperature_c = s.temperature_c;
-    o.supply_current_a = s.supply_current_a;
-    o.forward_limit = HardwareAccess::motor_hard_limit(s, /*forward=*/true);
-    o.reverse_limit = HardwareAccess::motor_hard_limit(s, /*forward=*/false);
-    return TALOS_OK;
-  });
-}
-
-int32_t talos_sensor_sample(TalosNode* node, int64_t index, TalosSample* out) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    TalosSample& o = *Out(out);
-    const std::size_t idx = Index(index);
-    const auto s = HardwareAccess::sensor_sample(FindLink(node, idx), idx);
-    o.valid = s.valid;
-    o.position = s.position_rot;
-    o.velocity = s.velocity_rps;
-    return TALOS_OK;
-  });
-}
-
-int32_t talos_motor_time(TalosNode* node, int64_t index, int32_t velocity,
-                         int64_t* out_ns) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    if (out_ns == nullptr) throw std::invalid_argument("null out_ns");
-    const std::size_t idx = Index(index);
-    const auto time =
-        HardwareAccess::motor_time(FindLink(node, idx), idx, velocity != 0);
-    if (!time) return 0;
-    *out_ns = time->nanos();
-    return 1;
-  });
-}
-
-int32_t talos_sensor_time(TalosNode* node, int64_t index, int32_t velocity,
-                          int64_t* out_ns) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    if (out_ns == nullptr) throw std::invalid_argument("null out_ns");
-    const std::size_t idx = Index(index);
-    const auto time =
-        HardwareAccess::sensor_time(FindLink(node, idx), idx, velocity != 0);
-    if (!time) return 0;
-    *out_ns = time->nanos();
-    return 1;
-  });
-}
-
-int32_t talos_motor_age(TalosNode* node, int64_t index, int32_t velocity,
-                        int64_t* out_ns) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    if (out_ns == nullptr) throw std::invalid_argument("null out_ns");
-    const std::size_t idx = Index(index);
-    const auto age =
-        HardwareAccess::motor_age(FindLink(node, idx), idx, velocity != 0);
-    if (!age) return 0;
-    *out_ns = age->count();
-    return 1;
-  });
-}
-
-int32_t talos_sensor_age(TalosNode* node, int64_t index, int32_t velocity,
-                         int64_t* out_ns) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    if (out_ns == nullptr) throw std::invalid_argument("null out_ns");
-    const std::size_t idx = Index(index);
-    const auto age =
-        HardwareAccess::sensor_age(FindLink(node, idx), idx, velocity != 0);
-    if (!age) return 0;
-    *out_ns = age->count();
-    return 1;
-  });
-}
-
-int32_t talos_digital_input_sample(TalosNode* node, int64_t index,
-                                   TalosSample* out) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    TalosSample& o = *Out(out);
-    const std::size_t idx = Index(index);
-    const auto s =
-        HardwareAccess::digital_input_sample(FindLink(node, idx), idx);
-    o.valid = s.valid;
-    o.value = s.value;
-    return TALOS_OK;
-  });
-}
-
-int32_t talos_analog_input_sample(TalosNode* node, int64_t index,
-                                  TalosSample* out) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    TalosSample& o = *Out(out);
-    const std::size_t idx = Index(index);
-    const auto s =
-        HardwareAccess::analog_input_sample(FindLink(node, idx), idx);
-    o.valid = s.valid;
-    o.voltage = s.voltage;
-    return TALOS_OK;
-  });
-}
-
-int32_t talos_encoder_sample(TalosNode* node, int64_t index, TalosSample* out) {
-  return Guard<int32_t>(TALOS_ERR, [&] {
-    TalosSample& o = *Out(out);
-    const std::size_t idx = Index(index);
-    const auto s = HardwareAccess::encoder_sample(FindLink(node, idx), idx);
-    o.valid = s.valid;
-    o.position = s.position_rot;
-    o.velocity = s.velocity_rps;
-    return TALOS_OK;
   });
 }
 

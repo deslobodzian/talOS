@@ -1,5 +1,12 @@
 [subsystems.test.motors.motor]
 can_id = 1
+motion_magic_expo_kv = 0.12
+motion_magic_expo_ka = 0.1
+
+[subsystems.test.motors.fxs_motor]
+type = "TalonFXS"
+motor_arrangement = "minion_jst"
+can_id = 5
 
 [subsystems.test.sensors.cancoder]
 type = "CANcoder"
@@ -14,6 +21,28 @@ bus = "rio"
 can_id = 3
 inverted = true
 offset_rot = -0.125
+mount_pitch_rot = 0.01
+mount_roll_rot = -0.01
+
+[subsystems.test.sensors.canrange]
+type = "CANrange"
+bus = "rio"
+can_id = 6
+proximity_threshold_m = 0.35
+proximity_hysteresis_m = 0.02
+min_signal_strength = 3000.0
+fov_center_x_deg = 0.0
+fov_center_y_deg = 0.0
+fov_range_x_deg = 27.0
+fov_range_y_deg = 27.0
+
+[subsystems.test.leds.candle]
+type = "CANdle"
+bus = "rio"
+can_id = 7
+strip_type = "GRB"
+brightness = 0.8
+led_count = 30
 
 [subsystems.test.digital_inputs.digital_input]
 dio = 0

@@ -21,7 +21,7 @@
 extern "C" {
 #endif
 
-#define TALOS_NODE_ABI_VERSION 45u
+#define TALOS_NODE_ABI_VERSION 46u
 
 enum {
   TALOS_OK = 0,
@@ -50,10 +50,7 @@ typedef struct TalosSchema {
 } TalosSchema;
 
 uint32_t talos_abi_version(void);
-// Last error on this thread: set by the call that failed, empty after one
-// that succeeded, so it tells a failure from a failure value that is also a
-// valid result (talos_state_machine_state's 0). Valid until the next call.
-// Never NULL.
+// Last error on this thread: set on failure, cleared on success. Never NULL.
 const char* talos_last_error(void);
 
 // --- running a node ------------------------------------------------------
@@ -81,16 +78,11 @@ int64_t talos_node_command_timeout_ns(const TalosNode* node);
 int32_t talos_node_field(const TalosNode* node, double* out_length_m,
                          double* out_width_m);
 const char* talos_node_config_path(const TalosNode* node);
-// The session output directory (the parent of --log), or NULL when there is
-// none: without --log (tests), and under --describe, --replay and
-// --replay-inputs with or without it. The pointer is valid until the next
-// talos_node_session_dir call on this thread.
+// Session output directory (parent of --log), or NULL when absent. Valid until
+// the next call on this thread.
 const char* talos_node_session_dir(const TalosNode* node);
-// Copies this subsystem's [trajectories] entry `name`, as an absolute path
-// (talos::Node::trajectory_path), NUL-terminated into `out`. TALOS_ERR, with
-// `out` untouched, when the config does not declare `name` (the error names
-// the node, subsystem and key) or when the path and its NUL do not fit in
-// `out_size` bytes (the error gives the size needed); never truncates.
+// Copies this subsystem's [trajectories] entry `name` as an absolute path into
+// `out` (NUL-terminated). TALOS_ERR if undeclared or `out_size` is too small.
 int32_t talos_node_trajectory_path(const TalosNode* node, const char* name,
                                    char* out, uint32_t out_size);
 
@@ -117,28 +109,18 @@ typedef struct TalosParam {
   const double* numbers;       // DOUBLE_LIST: `count` values
   const char* const* strings;  // STRING_LIST: `count` strings
 } TalosParam;
-// A key of this node's subsystem table as `kind`. Returns 1 when found, 0
-// when absent and not `required`, TALOS_ERR when absent and required or of
-// the wrong type (the error names the node and key, and for a list the
-// offending element's index and type).
+// Parameter key from this subsystem's table (1 found, 0 optional missing,
+// TALOS_ERR if required missing or wrong type).
 int32_t talos_node_param(const TalosNode* node, const char* key, int32_t kind,
                          int32_t required, TalosParam* out);
-// talos_node_param on another subsystem's table (talos::Node::param_of):
-// only while the factory runs; a subsystem the config lacks is TALOS_ERR
-// whether or not the key is `required`.
+// Same on another subsystem's table (factory only; missing subsystem errors).
 int32_t talos_node_param_of(const TalosNode* node, const char* subsystem,
                             const char* key, int32_t kind, int32_t required,
                             TalosParam* out);
 
-// Registration: call while the factory runs. Indexes are >= 0; -1 is an
-// error. `schema` names the message type; the topic refuses another.
-// No on_message: each drain keeps only the newest message, counting skipped
-// messages as dropped. With on_message: sequence delivery, capped at 64
-// messages per topic per drain, and `wake` (talos::Wake) says when:
-// TALOS_WAKE_ON_PUBLISH makes each publication wake the node to run it;
-// TALOS_WAKE_AT_DRAIN wakes nothing and delivers at the node's next drain.
-// `wake` is ignored without on_message; another value is an error. Both
-// kinds measure freshness from publication.
+// Registration (factory only; returns index >= 0 or -1). Without on_message:
+// keeps newest; with on_message: up to 64/drain, woken per `wake`
+// (talos::Wake).
 enum {  // talos::Wake
   TALOS_WAKE_ON_PUBLISH = 0,
   TALOS_WAKE_AT_DRAIN = 1,
@@ -196,6 +178,8 @@ enum {  // talos::detail::DeviceKind
   TALOS_DEVICE_ANALOG_INPUT = 5,
   TALOS_DEVICE_ENCODER = 6,
   TALOS_DEVICE_PWM = 7,
+  TALOS_DEVICE_CANRANGE = 8,
+  TALOS_DEVICE_CANDLE = 9,
 };
 enum {  // talos::hardware::Mode
   TALOS_MODE_NEUTRAL = 0,
@@ -204,95 +188,92 @@ enum {  // talos::hardware::Mode
   TALOS_MODE_VELOCITY = 3,
   TALOS_MODE_POSITION = 4,
   TALOS_MODE_MOTION_MAGIC = 5,
-  TALOS_MODE_TORQUE_CURRENT = 6,  // stator amperes; ff_volts 0, slot 0
+  TALOS_MODE_TORQUE_CURRENT = 6,  // stator A; ff_volts 0, slot 0
+  TALOS_MODE_VELOCITY_TORQUE_CURRENT = 7,
+  TALOS_MODE_POSITION_TORQUE_CURRENT = 8,
+  TALOS_MODE_MOTION_MAGIC_TORQUE_CURRENT = 9,
+  TALOS_MODE_MOTION_MAGIC_EXPO = 10,
+  TALOS_MODE_MOTION_MAGIC_EXPO_TORQUE_CURRENT = 11,
+};
+enum {  // talos::hardware::LedMode
+  TALOS_LED_MODE_OFF = 0,
+  TALOS_LED_MODE_SOLID = 1,
+  TALOS_LED_MODE_STROBE = 2,
+  TALOS_LED_MODE_RAINBOW = 3,
+  TALOS_LED_MODE_SINGLE_FADE = 4,
+  TALOS_LED_MODE_LARSON = 5,
+  TALOS_LED_MODE_COLOR_FLOW = 6,
 };
 
-// A device of this node's subsystem, by its config key ([motors.roller] is
-// "roller"). Returns its index, or -1 naming the device in the error.
+// Device lookup by config key; returns index >= 0 or -1.
 int64_t talos_device(TalosNode* node, int32_t kind, const char* name);
 int32_t talos_robot_enabled(TalosNode* node);
-// AllowUntargetedOutputs (talOS/devices/devices.h). Call while the factory
-// runs: TALOS_OK, or TALOS_ERR after it returned.
+// AllowUntargetedOutputs (factory only).
 int32_t talos_allow_untargeted_outputs(TalosNode* node);
-// HardwareLink::sample_time: the node-clock time (ns) at which the gateway
-// sampled the latest accepted hardware state. Returns 1 with *out_ns set, 0
-// when there is none (no fresh state, or the bridge's clock mapping for its
-// gateway boot has not converged), TALOS_ERR on error.
+// HardwareLink::sample_time (1 with *out_ns, 0 unavailable, TALOS_ERR).
 int32_t talos_hardware_sample_time(TalosNode* node, int64_t* out_ns);
-// HardwareLink::fresh: 1 when an accepted hardware state has arrived and
-// is younger than max_age_ns (or [robot] command_timeout_us when
-// max_age_ns < 0), 0 when stale or absent, TALOS_ERR on error.
+// HardwareLink::fresh (max_age_ns < 0 uses command_timeout_us).
 int32_t talos_hardware_fresh(TalosNode* node, int64_t max_age_ns);
-// HardwareLink::age: 1 with *out_ns set to the age (ns) of the latest
-// accepted hardware state, 0 when none has arrived, TALOS_ERR on error.
+// HardwareLink::age (1 with *out_ns, 0 before first state, TALOS_ERR).
 int32_t talos_hardware_age(TalosNode* node, int64_t* out_ns);
-// HardwareLink::output_interruptions: TALOS_OK with *out set to how many
-// times this node's outputs may have gone neutral whatever it requested
-// (talOS/devices/devices.h), TALOS_ERR on error.
+// HardwareLink::output_interruptions count.
 int32_t talos_hardware_output_interruptions(TalosNode* node, uint64_t* out);
 
-// One motor command for the flush after update() (Motor::set_* / stop).
-// TORQUE_CURRENT requires foc=true and max_torque_current_a>0; nonzero
-// ff_volts fails in non-FF modes; fails outside update().
+// Motor command for this update() flush. Torque-current modes need TalonFX,
+// foc=true, max_torque_current_a>0; nonzero ff fails in open-loop modes.
 int32_t talos_motor_set(TalosNode* node, int64_t index, int32_t mode,
                         double demand, double ff_volts, int32_t slot);
-// Monotonic per-device count of adjusted/neutralized motor setter calls.
 int32_t talos_motor_clamped_count(TalosNode* node, int64_t index,
                                   uint64_t* out);
-// Motor::hardware_index: the motor's slot index in configured motor order
-// (0..kMaxMotors-1, the bit position in /hw/status motor_fault_mask), or
-// TALOS_ERR (-1) on error.
 int32_t talos_motor_hardware_index(TalosNode* node, int64_t index);
-// Node-shared software offsets; ignored for disconnected/non-finite samples,
-// a motor position older than RezeroAgeBound (devices.h), or non-finite
-// inputs. Motor goals translate to hardware coordinates before
-// applying configured soft limits, which remain in the hardware frame.
+// Node-shared software zero (ignored unless fresh/valid/finite).
 int32_t talos_motor_rezero(TalosNode* node, int64_t index, double position_rot);
 int32_t talos_gyro_rezero(TalosNode* node, int64_t index, double yaw_rot);
-// Motor::zeroed / Gyro::zeroed: 1 while a rezero holds, 0 before one takes
-// or after a boot/reset drop, TALOS_ERR on error.
 int32_t talos_motor_zeroed(TalosNode* node, int64_t index);
 int32_t talos_gyro_zeroed(TalosNode* node, int64_t index);
 int32_t talos_digital_output_set(TalosNode* node, int64_t index, int32_t value);
-// PwmOutput::set: a pulse for `output`, clamped to [-1, 1]; 0 is the 1.5 ms
-// centre pulse, and a non-finite output sends no pulse.
 int32_t talos_pwm_set(TalosNode* node, int64_t index, double output);
-// PwmOutput::stop: no pulse in this tick's flush. Fails (naming the device)
-// outside the node's update() callback, like talos_pwm_set.
 int32_t talos_pwm_stop(TalosNode* node, int64_t index);
+// CANdle LED status and commands (set_* inside update() only; start_index and
+// count are in 0..65535; count == 0 targets the full strip; invalid strip
+// bounds or non-positive/non-finite animation rate_hz fail closed to OFF).
+int32_t talos_candle_valid(TalosNode* node, int64_t index);
+int32_t talos_candle_set_off(TalosNode* node, int64_t index);
+int32_t talos_candle_set_solid(TalosNode* node, int64_t index, uint8_t r,
+                               uint8_t g, uint8_t b, uint8_t w,
+                               int32_t start_index, int32_t count,
+                               uint8_t brightness);
+int32_t talos_candle_set_animation(TalosNode* node, int64_t index, int32_t mode,
+                                   uint8_t r, uint8_t g, uint8_t b, uint8_t w,
+                                   float rate_hz, int32_t start_index,
+                                   int32_t count, uint8_t brightness);
 
-// The latched feedback of device `index`, zeros (valid == 0) until an
-// accepted hardware state carries it. Fields a kind lacks stay 0.
+// Latched device feedback (zeros until an accepted hardware state arrives).
 typedef struct TalosSample {
   int32_t valid;
   int32_t value;    // digital input level
-  double position;  // rotations (gyro: yaw)
-  double velocity;  // rotations/s (gyro: yaw rate)
+  double position;  // rot (gyro: yaw; CANrange: distance_m)
+  double velocity;  // rot/s (gyro: yaw rate; CANrange: signal_strength)
   double voltage;   // applied volts (motor), input volts (analog input)
   double current;   // stator amps (motor)
 
   double temperature_c;     // controller temperature, Celsius (motor)
-  double supply_current_a;  // supply amps (motor), distinct from stator amps
-  // Motor::forward_limit / reverse_limit: 1 while that TalonFX hardware limit
-  // switch is asserted; 0 unless the sample is valid and the state fresh.
+  double supply_current_a;  // supply amps (motor)
   int32_t forward_limit;
   int32_t reverse_limit;
+  double pitch_rot;  // gyro pitch (rot), or CANrange distance std dev (m)
+  double roll_rot;   // gyro roll (rot)
+  int32_t detected;  // CANrange proximity detected (0/1)
 } TalosSample;
 int32_t talos_motor_sample(TalosNode* node, int64_t index, TalosSample* out);
 int32_t talos_sensor_sample(TalosNode* node, int64_t index,
-                            TalosSample* out);  // CANcoder, gyro
-// Per-signal node-clock acquisition time: velocity selects rate rather than
-// position/yaw. Returns 1 with *out_ns, 0 if unavailable (including unknown
-// UINT32_MAX age), TALOS_ERR on error. Independent of robot enable.
+                            TalosSample* out);  // CANcoder, gyro, CANrange
+// Per-signal node-clock acquisition time (1 with *out_ns, 0 unavailable).
 int32_t talos_motor_time(TalosNode* node, int64_t index, int32_t velocity,
                          int64_t* out_ns);
 int32_t talos_sensor_time(TalosNode* node, int64_t index, int32_t velocity,
                           int64_t* out_ns);
-// Motor::position_age / velocity_age, CANcoder::position_age / velocity_age
-// (velocity selects the rate): the signal's age (ns) at the State it arrived
-// in, read from that State, so without the clock mapping. Returns 1 with
-// *out_ns, 0 unless the device is connected or when the age is unknown,
-// TALOS_ERR on error.
+// Per-signal age (ns) at the State it arrived in (1 with *out_ns, 0 unavail).
 int32_t talos_motor_age(TalosNode* node, int64_t index, int32_t velocity,
                         int64_t* out_ns);
 int32_t talos_sensor_age(TalosNode* node, int64_t index, int32_t velocity,
@@ -697,19 +678,26 @@ int32_t talos_sim_hardware_set_gyro(TalosSimHardware* hw, const char* node,
                                     const char* device, double yaw,
                                     double yaw_rate, uint32_t yaw_age_us,
                                     uint32_t yaw_rate_age_us);
+int32_t talos_sim_hardware_set_gyro_attitude(TalosSimHardware* hw,
+                                             const char* node,
+                                             const char* device,
+                                             double pitch_rot, double roll_rot);
+int32_t talos_sim_hardware_set_canrange(TalosSimHardware* hw, const char* node,
+                                        const char* device, double distance_m,
+                                        int32_t detected,
+                                        double signal_strength,
+                                        double std_dev_m);
 // SimHardware::set_gateway_clock: the gateway clock reads sim time +
 // gateway_offset_ns, and each state, and the Driver Station packet sent with
 // it, is sampled latency_ns before it goes out.
 int32_t talos_sim_hardware_set_gateway_clock(TalosSimHardware* hw,
                                              int64_t gateway_offset_ns,
                                              int64_t latency_ns);
-// Marks every device of `node` named `device` (dis)connected
-// (SimHardware::set_connected).
+// Marks every device of `node` named `device` (dis)connected.
 int32_t talos_sim_hardware_set_connected(TalosSimHardware* hw, const char* node,
                                          const char* device, int32_t connected);
-// SimHardware::reset_device: the next state counts a reset of the motor or
-// sensor of `node` named `device`, and it and the state after mask it with
-// what the gateway masks along with it.
+// SimHardware::reset_device: the next state counts a reset of the device, and
+// it and the state after mask it with what the gateway masks along with it.
 int32_t talos_sim_hardware_reset_device(TalosSimHardware* hw, const char* node,
                                         const char* device);
 // SimHardware::lose_states: the next `count` gateway ticks publish nothing.
@@ -748,13 +736,22 @@ int32_t talos_sim_hardware_motor_request(const TalosSimHardware* hw,
 // Returns 0/1, or TALOS_ERR.
 int32_t talos_sim_hardware_digital_output(const TalosSimHardware* hw,
                                           const char* node, const char* device);
-// SimHardware::pwm, and talos_sim_hardware_applied_pwm below
-// (SimHardware::applied_pwm): 1 with *out set while the output pulses, 0
-// when it sends no pulse (*out = 0), TALOS_ERR on error.
+typedef struct TalosLedRequest {
+  int32_t mode;  // TALOS_LED_MODE_*
+  uint8_t r;
+  uint8_t g;
+  uint8_t b;
+  uint8_t w;
+  int32_t start_index;
+  int32_t count;
+  float rate_hz;
+  int32_t brightness;
+} TalosLedRequest;
 int32_t talos_sim_hardware_pwm(const TalosSimHardware* hw, const char* node,
                                const char* device, double* out);
-// Applied outputs after per-node timeout, omission, and the enabled gate.
-// Motor returns TALOS_OK or TALOS_ERR; digital returns 0/1 or TALOS_ERR.
+int32_t talos_sim_hardware_led(const TalosSimHardware* hw, const char* node,
+                               const char* device, TalosLedRequest* out);
+// Applied outputs after expiry, omission, and enabled gate.
 int32_t talos_sim_hardware_applied_motor(const TalosSimHardware* hw,
                                          const char* node, const char* device,
                                          TalosMotorRequest* out);
@@ -764,6 +761,9 @@ int32_t talos_sim_hardware_applied_digital_output(const TalosSimHardware* hw,
 int32_t talos_sim_hardware_applied_pwm(const TalosSimHardware* hw,
                                        const char* node, const char* device,
                                        double* out);
+int32_t talos_sim_hardware_applied_led(const TalosSimHardware* hw,
+                                       const char* node, const char* device,
+                                       TalosLedRequest* out);
 
 #ifdef __cplusplus
 }  // extern "C"

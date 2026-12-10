@@ -36,7 +36,7 @@ inline constexpr double kCanBusWarnFrac = 0.70;
 // that 0.05, against 0.16 to 0.18 measured on /hw/status.
 struct CanBusLoad {
   std::string bus;
-  std::size_t motors{0}, cancoders{0}, gyros{0};
+  std::size_t motors{0}, cancoders{0}, gyros{0}, canranges{0}, leds{0};
   double estimate_frac{0};
 };
 
@@ -54,9 +54,15 @@ inline std::vector<CanBusLoad> EstimateCanBusLoads(
   for (const auto& motor : config.motors) ++at(motor.bus).motors;
   for (const auto& sensor : config.sensors) {
     CanBusLoad& load = at(sensor.bus);
-    ++(sensor.kind == hardware::SensorKind::kPigeon2 ? load.gyros
-                                                     : load.cancoders);
+    if (sensor.kind == hardware::SensorKind::kPigeon2) {
+      ++load.gyros;
+    } else if (sensor.kind == hardware::SensorKind::kCANrange) {
+      ++load.canranges;
+    } else {
+      ++load.cancoders;
+    }
   }
+  for (const auto& led : config.leds) ++at(led.bus).leds;
   std::vector<CanBusLoad> out;
   out.reserve(buses.size());
   for (auto& [name, load] : buses) {
@@ -64,7 +70,9 @@ inline std::vector<CanBusLoad> EstimateCanBusLoads(
     const double per_100_hz =
         static_cast<double>(load.motors) * (classic ? 0.041 : 0.018) +
         static_cast<double>(load.cancoders) * (classic ? 0.017 : 0.009) +
-        static_cast<double>(load.gyros) * (classic ? 0.031 : 0.013);
+        static_cast<double>(load.gyros) * (classic ? 0.031 : 0.013) +
+        static_cast<double>(load.canranges) * (classic ? 0.017 : 0.009) +
+        static_cast<double>(load.leds) * (classic ? 0.008 : 0.004);
     load.estimate_frac = per_100_hz * config.status_hz / 100.0 + 0.05;
     out.push_back(std::move(load));
   }

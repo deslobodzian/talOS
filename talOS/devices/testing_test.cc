@@ -1263,7 +1263,7 @@ TEST(SimHardwareNonFinite,
         sim.publish(hardware::RequestTopic("mech"), packet);
       };
       const hardware::Command base_cmd = DriveAll(active, devices);
-      constexpr std::size_t kCommandHeaderBytes = 38;
+      constexpr std::size_t kCommandHeaderBytes = hardware::kCommandBaseSize;
       constexpr std::size_t kMotorRecordBytes = 20;
       constexpr std::size_t kDigitalOutputRecordBytes = 3;
       // Motor 0 demand follows id (2) + mode (1) + slot (1).

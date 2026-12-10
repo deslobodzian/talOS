@@ -46,10 +46,10 @@ void CheckSubsystemFileHeader(const toml::table& document,
   if (header == nullptr) {
     throw std::invalid_argument(file + ": [subsystem] must be a table");
   }
-  static constexpr std::array<std::string_view, 10> kTopLevelOnlySections = {
+  static constexpr std::array<std::string_view, 11> kTopLevelOnlySections = {
       "targets",     "teleop",         "motors",          "sensors",
       "encoders",    "digital_inputs", "digital_outputs", "analog_inputs",
-      "pwm_outputs", "trajectories",
+      "pwm_outputs", "leds",           "trajectories",
   };
   for (const std::string_view section : kTopLevelOnlySections) {
     if (header->contains(section)) {

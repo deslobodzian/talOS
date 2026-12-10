@@ -136,6 +136,9 @@ class FakeBackend : public Backend {
       input.valid = true;
       input.value = true;
     }
+    for (std::size_t i = 0; i < s.led_count; ++i) {
+      s.leds[i].valid = healthy;
+    }
     s.health = {.valid = true, .battery_v = 12};
     return healthy && !read_fails;
   }
@@ -162,9 +165,11 @@ class FakeBackend : public Backend {
     return apply_failed;
   }
   bool ApplyOutputs(std::span<const DigitalOutputRequest> digital,
-                    std::span<const PwmRequest> pwm) override {
+                    std::span<const PwmRequest> pwm,
+                    std::span<const LedRequest> leds) override {
     last_digital_outputs.assign(digital.begin(), digital.end());
     last_pwm_outputs.assign(pwm.begin(), pwm.end());
+    last_leds.assign(leds.begin(), leds.end());
     return outputs_ok;
   }
   void Neutral() override {
@@ -214,6 +219,7 @@ class FakeBackend : public Backend {
   std::vector<uint16_t> failing_motors, apply_failed;
   std::vector<DigitalOutputRequest> last_digital_outputs;
   std::vector<PwmRequest> last_pwm_outputs;
+  std::vector<LedRequest> last_leds;
   int applied{}, neutral{}, configure_calls{};
   uint16_t invalid_motor{}, invalid_sensor{};
   std::vector<MotorRequest> last_requests{};

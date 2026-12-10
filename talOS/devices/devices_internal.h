@@ -71,6 +71,8 @@ struct HardwareLink::Impl {
     double held_position = 0;
     bool digital = false;
     hardware::PwmRequest pwm{};  // off: no pulse
+    hardware::LedRequest led{};  // off
+    const hardware::LedConfig* led_config = nullptr;
     // Where this device's sample was in the state arrays last time it was
     // read; a hint only, checked against the id on every read.
     mutable std::size_t sample_index = 0;

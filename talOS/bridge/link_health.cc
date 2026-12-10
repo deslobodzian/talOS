@@ -31,7 +31,7 @@ static_assert(alignof(bridge::BridgeStatus) == 8);
 static_assert(sizeof(bridge::BridgeStatus) == 304,
               "BridgeStatus size changed; update docs/DATA_FLOW.md");
 // Each actuator-owning subsystem owns at least one such device.
-static_assert(kMaxMotors + kMaxDigitalOutputs + kMaxPwmOutputs <=
+static_assert(kMaxMotors + kMaxDigitalOutputs + kMaxPwmOutputs + kMaxLeds <=
                   kStatusMaskBits,
               "BridgeStatus masks are 32 bits wide");
 

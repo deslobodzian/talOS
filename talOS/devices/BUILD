@@ -188,6 +188,19 @@ cc_test(
 )
 
 cc_test(
+    name = "phoenix6_devices_test",
+    size = "small",
+    srcs = ["phoenix6_devices_test.cc"],
+    deps = [
+        ":devices",
+        ":testing",
+        "//talOS/hardware",
+        "//talOS/node:testing",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
     name = "driver_station_fms_test",
     size = "small",
     srcs = ["driver_station_fms_test.cc"],

@@ -29,13 +29,13 @@ namespace talos::hardware {
 namespace {
 
 // The encodings this file pins and the protocol version they belong to.
-constexpr std::uint16_t kGoldenVersion = 12;
-constexpr std::size_t kStateBytes = 1419;
-constexpr std::uint64_t kStateHash = 0x270781b104f788b0;
-constexpr std::size_t kCommandBytes = 414;
-constexpr std::uint64_t kCommandHash = 0xa05ceda133052918;
-constexpr std::size_t kConfigBytes = 10227;
-constexpr std::uint64_t kConfigHash = 0x181304adda19ad10;
+constexpr std::uint16_t kGoldenVersion = 13;
+constexpr std::size_t kStateBytes = 1427;
+constexpr std::uint64_t kStateHash = 0x2c1becc42372bd69;
+constexpr std::size_t kCommandBytes = 528;
+constexpr std::uint64_t kCommandHash = 0xedfd982fc7a386ee;
+constexpr std::size_t kConfigBytes = 13411;
+constexpr std::uint64_t kConfigHash = 0x563ea6fb7871367d;
 constexpr std::size_t kConfigAckBytes = 73;
 constexpr std::uint64_t kConfigAckHash = 0x5bb2a6a1ba54817a;
 
@@ -74,6 +74,7 @@ State FullState() {
   s.analog_input_count = kMaxAnalogInputs;
   s.encoder_count = kMaxEncoders;
   s.pwm_output_count = kMaxPwmOutputs;
+  s.led_count = kMaxLeds;
   for (std::size_t i = 0; i < kMaxMotors; ++i) {
     const double k = static_cast<double>(i);
     auto& m = s.motors[i];
@@ -96,6 +97,9 @@ State FullState() {
     m.valid = i % 2 == 1;
     m.position_rot = 0.125 + k;
     m.velocity_rps = -0.25 - k;
+    m.pitch_rot = 0.0625 + k / 8;
+    m.roll_rot = -0.0625 - k / 8;
+    m.detected = i % 3 == 0;
     m.position_age_us = static_cast<std::uint32_t>(3000 + i);
     m.velocity_age_us = static_cast<std::uint32_t>(4000 + i);
   }
@@ -122,6 +126,9 @@ State FullState() {
     s.pwm_outputs[i] = {static_cast<std::uint16_t>(0x700 + i), true,
                         -0.5 + static_cast<double>(i) / 4};
   }
+  for (std::size_t i = 0; i < kMaxLeds; ++i) {
+    s.leds[i] = {static_cast<std::uint16_t>(0x780 + i), i % 2 == 0};
+  }
   s.health.valid = true;
   s.health.battery_v = 12.25;
   s.health.brownout = true;
@@ -147,11 +154,13 @@ Command FullCommand() {
   c.count = kMaxMotors;
   c.digital_output_count = kMaxDigitalOutputs;
   c.pwm_output_count = kMaxPwmOutputs;
+  c.led_count = kMaxLeds;
   for (std::size_t i = 0; i < kMaxMotors; ++i) {
-    c.motors[i] = {static_cast<std::uint16_t>(0x800 + i),
-                   static_cast<Mode>(i % 7), static_cast<std::uint8_t>(i % 2),
-                   0.5 + static_cast<double>(i),
-                   -0.25 - static_cast<double>(i)};
+    c.motors[i] = {
+        static_cast<std::uint16_t>(0x800 + i),
+        static_cast<Mode>(i % (static_cast<std::size_t>(kLastMode) + 1)),
+        static_cast<std::uint8_t>(i % 3), 0.5 + static_cast<double>(i),
+        -0.25 - static_cast<double>(i)};
   }
   for (std::size_t i = 0; i < kMaxDigitalOutputs; ++i) {
     c.digital_outputs[i] = {static_cast<std::uint16_t>(0x900 + i), i % 2 == 1};
@@ -163,6 +172,14 @@ Command FullCommand() {
         i % 2 == 0
             ? PwmRequest{id, PwmMode::kPulse, 0.75 - static_cast<double>(i) / 2}
             : PwmRequest{.id = id};
+  }
+  for (std::size_t i = 0; i < kMaxLeds; ++i) {
+    const auto id = static_cast<std::uint16_t>(0xB00 + i);
+    c.leds[i] =
+        i % 2 == 0
+            ? LedRequest{id, LedMode::kStrobe, 255, 128, 64, 32, 0, 16, 4.0f,
+                         200}
+            : LedRequest{.id = id};
   }
   return c;
 }
@@ -194,7 +211,7 @@ Config FullConfig() {
     m.supply_limit_a = 20.5 + k;
     m.stator_limit_a = 40.25 + k;
     m.max_voltage = 6.125 + k / 4;
-    m.feedback = i % 3 == 1 ? Feedback::kRemoteCANcoder : Feedback::kRotor;
+    m.feedback = static_cast<Feedback>(i % 4);
     m.feedback_sensor_id = static_cast<std::uint16_t>(0x200 + i);
     m.rotor_to_sensor_ratio = 1.5 + k;
     m.sensor_to_mechanism_ratio = 2.75 + k;
@@ -208,13 +225,20 @@ Config FullConfig() {
     m.cruise_velocity_rps = 25.25 + k;
     m.acceleration_rps2 = 60.75 + k;
     m.jerk_rps3 = 100.0 + k;
+    m.motion_magic_expo_kv = 0.125 + k / 32;
+    m.motion_magic_expo_ka = 0.25 + k / 32;
     for (std::size_t s = 0; s < m.slots.size(); ++s) {
       const double j = k + static_cast<double>(s) / 8;
       m.slots[s] = {
           0.5 + j,  0.25 + j, 0.125 + j, 0.0625 + j,
           0.75 + j, 1.5 + j,  2.25 + j,  static_cast<GravityType>((i + s) % 2)};
     }
-    m.foc = i % 2 == 0;
+    m.controller =
+        i % 5 == 0 ? ControllerKind::kTalonFXS : ControllerKind::kTalonFX;
+    m.motor_arrangement = m.controller == ControllerKind::kTalonFXS
+                              ? MotorArrangement::kMinionJst
+                              : MotorArrangement::kNone;
+    m.foc = m.controller == ControllerKind::kTalonFX && i % 2 == 0;
     m.max_torque_current_a = m.foc ? 20.125 + k : 0;
     c.motors.push_back(m);
   }
@@ -222,11 +246,22 @@ Config FullConfig() {
     SensorConfig s;
     s.name = name('s');
     s.id = next_id++;
-    s.kind = i % 2 == 0 ? SensorKind::kCANcoder : SensorKind::kPigeon2;
+    s.kind = i % 3 == 0   ? SensorKind::kCANcoder
+             : i % 3 == 1 ? SensorKind::kPigeon2
+                          : SensorKind::kCANrange;
     s.can_id = static_cast<int>(20 + i);
     s.bus = std::string(63, static_cast<char>('e' + i % 4));
     s.inverted = i % 2 == 1;
     s.offset_rot = -0.5 + static_cast<double>(i) / 16;
+    s.mount_pitch_rot = -0.25 + static_cast<double>(i) / 32;
+    s.mount_roll_rot = 0.125 - static_cast<double>(i) / 32;
+    s.proximity_threshold_m = 0.5 + static_cast<double>(i) / 8;
+    s.proximity_hysteresis_m = 0.0625;
+    s.min_signal_strength = 2048.0 + static_cast<double>(i) * 16;
+    s.fov_center_x_deg = -4.0 + static_cast<double>(i) / 2;
+    s.fov_center_y_deg = 4.0 - static_cast<double>(i) / 2;
+    s.fov_range_x_deg = 16.0;
+    s.fov_range_y_deg = 20.0;
     c.sensors.push_back(s);
   }
   for (std::size_t i = 0; i < kMaxDigitalInputs; ++i) {
@@ -255,6 +290,17 @@ Config FullConfig() {
   for (std::size_t i = 0; i < kMaxPwmOutputs; ++i) {
     c.pwm_outputs.push_back({next_id, name('p'), static_cast<int>(i)});
     ++next_id;
+  }
+  for (std::size_t i = 0; i < kMaxLeds; ++i) {
+    LedConfig l;
+    l.name = name('l');
+    l.id = next_id++;
+    l.can_id = static_cast<int>(40 + i);
+    l.bus = std::string(63, static_cast<char>('i' + i));
+    l.strip_type = static_cast<LedStripType>(i % 6);
+    l.brightness = 0.5 + static_cast<double>(i) / 4;
+    l.led_count = static_cast<std::uint16_t>(30 + i * 10);
+    c.leds.push_back(l);
   }
   return c;
 }

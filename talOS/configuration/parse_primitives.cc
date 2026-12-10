@@ -195,8 +195,8 @@ void CheckDocumentStructure(const toml::table& tbl, const std::string& where) {
       CheckSubsystemKeys(*sub_tbl, sub_where);
       for (const char* section :
            {"targets", "teleop", "motors", "sensors", "encoders",
-            "digital_inputs", "digital_outputs", "analog_inputs",
-            "pwm_outputs"}) {
+            "digital_inputs", "digital_outputs", "analog_inputs", "pwm_outputs",
+            "leds"}) {
         if (sub_tbl->contains(section) && !(*sub_tbl)[section].is_table()) {
           throw std::invalid_argument(sub_where + ": '" + section +
                                       "' must be a table");

@@ -91,8 +91,9 @@ class FaultyBackend : public Backend {
     return sim_.ApplyFailedDevices();
   }
   bool ApplyOutputs(std::span<const DigitalOutputRequest> digital_outputs,
-                    std::span<const PwmRequest> pwm_outputs) override {
-    return sim_.ApplyOutputs(digital_outputs, pwm_outputs);
+                    std::span<const PwmRequest> pwm_outputs,
+                    std::span<const LedRequest> leds) override {
+    return sim_.ApplyOutputs(digital_outputs, pwm_outputs, leds);
   }
   void Neutral() override {
     applied_.clear();

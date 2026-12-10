@@ -28,13 +28,18 @@ class SimBackendBase : public Backend {
     return true;
   }
   std::span<const uint16_t> ApplyFailedDevices() const override { return {}; }
+  using Backend::ApplyOutputs;
   bool ApplyOutputs(std::span<const DigitalOutputRequest> digital_outputs,
-                    std::span<const PwmRequest> pwm_outputs) override {
+                    std::span<const PwmRequest> pwm_outputs,
+                    std::span<const LedRequest> leds) override {
     for (const auto& d : digital_outputs) {
       digital_outputs_[d.id] = d.value;
     }
     for (const auto& p : pwm_outputs) {
       pwm_outputs_[p.id] = p;
+    }
+    for (const auto& l : leds) {
+      leds_[l.id] = l;
     }
     return true;
   }
@@ -67,6 +72,10 @@ class SimBackendBase : public Backend {
     auto it = pwm_outputs_.find(id);
     return it != pwm_outputs_.end() ? it->second : PwmRequest{.id = id};
   }
+  LedRequest GetLed(uint16_t id) const {
+    auto it = leds_.find(id);
+    return it != leds_.end() ? it->second : LedRequest{.id = id};
+  }
 
  protected:
   std::array<MotorRequest, kMaxMotors> commands_{};
@@ -76,6 +85,7 @@ class SimBackendBase : public Backend {
   bool restore_fails_{false};
   std::unordered_map<uint16_t, bool> digital_outputs_{};
   std::unordered_map<uint16_t, PwmRequest> pwm_outputs_{};
+  std::unordered_map<uint16_t, LedRequest> leds_{};
 };
 // A deterministic ideal-actuator fake for integration tests, not a motor or
 // tire physics model. Real hardware always uses the Phoenix backend.
@@ -91,13 +101,14 @@ class SimBackend final : public SimBackendBase {
     pending_resets_.clear();
     restoring_.fill(false);
     commands_.fill(MotorRequest{});
+    leds_.clear();
     samples_.fill(MotorSample{});
     previous_time_ = 0;
     motor_sensor_.fill(-1);
     sensor_driver_.fill(-1);
     for (std::size_t i = 0; i < config_.motors.size(); ++i) {
       samples_[i].position_rot = SimMotorStartRot(config_, config_.motors[i]);
-      if (config_.motors[i].feedback == Feedback::kRemoteCANcoder) {
+      if (UsesCANcoder(config_.motors[i].feedback)) {
         for (std::size_t s = 0; s < config_.sensors.size(); ++s) {
           const auto& sensor = config_.sensors[s];
           if (sensor.id == config_.motors[i].feedback_sensor_id) {
@@ -135,8 +146,8 @@ class SimBackend final : public SimBackendBase {
       m.valid = true;
       if (config_.motors[i].master_id != 0) continue;
       resolved[i] = true;
-      m.velocity_rps = r.mode == Mode::kVelocity ? r.demand : 0;
-      if (r.mode == Mode::kPosition || r.mode == Mode::kMotionMagic)
+      m.velocity_rps = IsVelocityMode(r.mode) ? r.demand : 0;
+      if (IsPositionMode(r.mode))
         m.position_rot = r.demand;
       else
         m.position_rot += m.velocity_rps * dt;
@@ -191,7 +202,19 @@ class SimBackend final : public SimBackendBase {
       state.sensors[i] = {sensor.id, true, 0, 0};
       if (sensor.kind == SensorKind::kPigeon2) {
         state.sensors[i].position_rot = SimSensorStartRot(sensor);
+        state.sensors[i].pitch_rot = gyro_pitch_rot_ + sensor.mount_pitch_rot;
+        state.sensors[i].roll_rot = gyro_roll_rot_ + sensor.mount_roll_rot;
         continue;  // The ideal fake has no chassis motion.
+      }
+      if (sensor.kind == SensorKind::kCANrange) {
+        const auto it = canranges_.find(sensor.id);
+        if (it != canranges_.end()) {
+          state.sensors[i].position_rot = it->second.distance_m;
+          state.sensors[i].velocity_rps = it->second.signal_strength;
+          state.sensors[i].pitch_rot = it->second.std_dev_m;
+          state.sensors[i].detected = it->second.detected;
+        }
+        continue;
       }
       if (sensor_driver_[i] >= 0) {
         // Absolute on the sensor shaft, as the RoboRIO reports a CANcoder;
@@ -226,20 +249,16 @@ class SimBackend final : public SimBackendBase {
       const auto id = config_.pwm_outputs[i].id;
       state.pwm_outputs[i] = PwmSampleOf(GetPwm(id));
     }
+    for (std::size_t i = 0; i < config_.leds.size(); ++i) {
+      state.leds[i] = {config_.leds[i].id, true};
+    }
     return AnyFeedbackValid(state);
   }
-  // Safe-state policy: every output type turns off on disable, command
-  // timeout, and failure. The gateway invokes this Neutral() identically for
-  // all three transitions, so they share one safe state: motors fall back to
-  // kNeutral with zero demand, PWM outputs send no pulse (PwmMode::kOff), and
-  // digital outputs go to false (de-energized). Nothing holds its last demand
-  // and nothing takes a configured value — DigitalOutputConfig/PwmConfig
-  // carry no safe-state field. Clearing the maps reads back as off: a missing
-  // digital entry reports false and a missing PWM entry reports off.
   void Neutral() override {
     commands_ = {};
     digital_outputs_ = {};
     pwm_outputs_ = {};
+    leds_ = {};
   }
 
   // Reset handling (SimulateDeviceReset): the gateway restores
@@ -269,6 +288,14 @@ class SimBackend final : public SimBackendBase {
   }
   void SetEncoder(uint16_t id, double position_rot, double velocity_rps) {
     encoders_[id] = {position_rot, velocity_rps};
+  }
+  void SetGyroAttitude(double pitch_rot, double roll_rot) {
+    gyro_pitch_rot_ = pitch_rot;
+    gyro_roll_rot_ = roll_rot;
+  }
+  void SetCanRange(uint16_t id, double distance_m, bool detected,
+                   double signal_strength = 5000.0, double std_dev_m = 0.0) {
+    canranges_[id] = {distance_m, detected, signal_strength, std_dev_m};
   }
 
  private:
@@ -328,17 +355,26 @@ class SimBackend final : public SimBackendBase {
     double position_rot{};
     double velocity_rps{};
   };
+  struct SimCanRange {
+    double distance_m{};
+    bool detected{};
+    double signal_strength{};
+    double std_dev_m{};
+  };
   Config config_;
   std::size_t can_bus_count_{};
   SimPower power_{true, kSimRestingSupplyV, false};
   uint64_t previous_time_{};
+  double gyro_pitch_rot_{};
+  double gyro_roll_rot_{};
   std::array<MotorSample, kMaxMotors> samples_{};
-  // Each motor's remote CANcoder, as an index into config_.sensors, and each
+  // Each motor's CANcoder, as an index into config_.sensors, and each
   // CANcoder's CANcoderDriver, as an index into config_.motors; -1 for none.
   std::array<int, kMaxMotors> motor_sensor_{};
   std::array<int, kMaxSensors> sensor_driver_{};
   std::unordered_map<uint16_t, bool> digital_inputs_{};
   std::unordered_map<uint16_t, double> analog_inputs_{};
   std::unordered_map<uint16_t, SimEncoder> encoders_{};
+  std::unordered_map<uint16_t, SimCanRange> canranges_{};
 };
 }  // namespace talos::hardware

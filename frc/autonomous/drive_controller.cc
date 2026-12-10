@@ -55,6 +55,14 @@ const talos::hardware::MotorConfig* FindSubsystemMotor(
 
 frc::trajectory::DriveMotorSpec MakeDriveMotorSpec(
     talos::hardware::MotorType type) {
+  const auto from_dc = [](talos::dynamics::DcMotorSpec dc) {
+    frc::trajectory::DriveMotorSpec spec{};
+    spec.free_speed_rps_at_12v = dc.free_speed_rps_at_12v;
+    spec.stall_current_a_at_12v = dc.stall_current_a_at_12v;
+    spec.free_current_a_at_12v = dc.free_current_a_at_12v;
+    spec.stall_torque_nm_at_12v = dc.stall_torque_nm_at_12v;
+    return spec;
+  };
   switch (type) {
     case talos::hardware::MotorType::kKrakenX60:
       return frc::trajectory::DriveMotorSpec::KrakenX60();
@@ -62,6 +70,14 @@ frc::trajectory::DriveMotorSpec MakeDriveMotorSpec(
       return frc::trajectory::DriveMotorSpec::KrakenX44();
     case talos::hardware::MotorType::kFalcon500:
       return frc::trajectory::DriveMotorSpec::Falcon500();
+    case talos::hardware::MotorType::kMinion:
+      return from_dc(talos::dynamics::DcMotorSpec::Minion());
+    case talos::hardware::MotorType::kNeo:
+      return from_dc(talos::dynamics::DcMotorSpec::Neo());
+    case talos::hardware::MotorType::kNeo550:
+      return from_dc(talos::dynamics::DcMotorSpec::Neo550());
+    case talos::hardware::MotorType::kVortex:
+      return from_dc(talos::dynamics::DcMotorSpec::NeoVortex());
   }
   throw std::invalid_argument(
       "LoadSwerveDynamicsFromConfig: unknown drivetrain motor_type");

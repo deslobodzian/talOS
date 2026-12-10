@@ -7,11 +7,12 @@ namespace talos::protocol {
 // Bumped by any change to a payload codec's bytes or to what it accepts,
 // even one that keeps every length: recorded sessions are decoded only under
 // the version they were recorded with (docs/DATA_FLOW.md#protocol-version).
-constexpr uint16_t kProtocolVersion = 12;
-static_assert(kProtocolVersion == 12,
-              "Update docs/DATA_FLOW.md and docs/DEPLOYMENT.md, and regenerate "
-              "the wire_golden_test constants in talOS/hardware and "
-              "talOS/driver_station (docs/DATA_FLOW.md#protocol-version)");
+constexpr uint16_t kProtocolVersion = 13;
+static_assert(
+    kProtocolVersion == 13,
+    "Update tools/data_flow_sizes_test.cc, tools/rio_loop/protocol.py, "
+    "and regenerate the wire_golden_test constants in talOS/hardware "
+    "and talOS/driver_station");
 constexpr uint64_t kFrameMagic = 0x4F4952534F4C4154ull;  // "TALOSRIO" LE
 
 enum class FrameType : uint16_t {

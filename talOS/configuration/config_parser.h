@@ -202,7 +202,7 @@ inline constexpr std::string_view kFrameworkSubsystemKeys[] = {
     "node",        "critical",       "period_us",       "remap",
     "targets",     "teleop",         "motors",          "sensors",
     "encoders",    "digital_inputs", "digital_outputs", "analog_inputs",
-    "pwm_outputs", "trajectories",
+    "pwm_outputs", "leds",           "trajectories",
 };
 
 constexpr bool IsFrameworkSubsystemKey(std::string_view key) {
@@ -224,6 +224,7 @@ inline constexpr std::pair<std::string_view, std::string_view> kSections[] = {
     {"digital_output", "digital_outputs"},
     {"analog_input", "analog_inputs"},
     {"pwm_output", "pwm_outputs"},
+    {"led", "leds"},
     {"trajectory", "trajectories"},
 };
 static_assert(std::ranges::all_of(kSections, [](const auto& section) {

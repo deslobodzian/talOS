@@ -9,16 +9,49 @@
 
 namespace talos::hardware {
 enum class Mode : uint8_t {
-  kNeutral,
-  kDutyCycle,
-  kVoltage,
-  kVelocity,
-  kPosition,
-  kMotionMagic,
-  kTorqueCurrent,  // stator amperes: Phoenix TorqueCurrentFOC (needs foc)
+  kNeutral = 0,
+  kDutyCycle = 1,
+  kVoltage = 2,
+  kVelocity = 3,
+  kPosition = 4,
+  kMotionMagic = 5,
+  kTorqueCurrent = 6,  // open-loop stator A (TorqueCurrentFOC)
+  kVelocityTorqueCurrent = 7,
+  kPositionTorqueCurrent = 8,
+  kMotionMagicTorqueCurrent = 9,
+  kMotionMagicExpo = 10,
+  kMotionMagicExpoTorqueCurrent = 11,
 };
 // Decode rejects a mode above it; adding one bumps protocol::kProtocolVersion.
-inline constexpr Mode kLastMode = Mode::kTorqueCurrent;
+inline constexpr Mode kLastMode = Mode::kMotionMagicExpoTorqueCurrent;
+
+inline constexpr bool IsTorqueCurrentMode(Mode m) noexcept {
+  return m == Mode::kTorqueCurrent || m == Mode::kVelocityTorqueCurrent ||
+         m == Mode::kPositionTorqueCurrent ||
+         m == Mode::kMotionMagicTorqueCurrent ||
+         m == Mode::kMotionMagicExpoTorqueCurrent;
+}
+inline constexpr bool IsPositionMode(Mode m) noexcept {
+  return m == Mode::kPosition || m == Mode::kMotionMagic ||
+         m == Mode::kPositionTorqueCurrent ||
+         m == Mode::kMotionMagicTorqueCurrent || m == Mode::kMotionMagicExpo ||
+         m == Mode::kMotionMagicExpoTorqueCurrent;
+}
+inline constexpr bool IsVelocityMode(Mode m) noexcept {
+  return m == Mode::kVelocity || m == Mode::kVelocityTorqueCurrent;
+}
+inline constexpr bool IsClosedLoopMode(Mode m) noexcept {
+  return IsVelocityMode(m) || IsPositionMode(m);
+}
+inline constexpr bool IsProfiledMode(Mode m) noexcept {
+  return m == Mode::kMotionMagic || m == Mode::kMotionMagicTorqueCurrent ||
+         m == Mode::kMotionMagicExpo ||
+         m == Mode::kMotionMagicExpoTorqueCurrent;
+}
+inline constexpr bool IsExpoMode(Mode m) noexcept {
+  return m == Mode::kMotionMagicExpo ||
+         m == Mode::kMotionMagicExpoTorqueCurrent;
+}
 enum StateFlags : uint32_t {
   kConfigured = 1,  // a config applied and commissioned
   kEnabled = 2,
@@ -29,9 +62,10 @@ struct MotorRequest {
   uint16_t id{};
   Mode mode{Mode::kNeutral};
   uint8_t slot{};
-  // Duty ratio, volts, mechanism rotations/s, rotations, or stator amperes.
+  // Duty ratio, volts, mechanism rot/s, rot, or stator amperes.
   double demand{};
-  // Volts; 0 unless velocity, position or motion magic.
+  // Volts in voltage closed-loop modes; stator amperes in torque-current
+  // closed-loop modes; 0 otherwise.
   double feedforward_v{};
   bool operator==(const MotorRequest&) const = default;
 };
@@ -51,19 +85,41 @@ inline constexpr PwmMode kLastPwmMode = PwmMode::kPulse;
 struct PwmRequest {
   uint16_t id{};
   PwmMode mode{PwmMode::kOff};
-  // [-1, 1] under kPulse. Under kOff, Encode sends +0.0 whatever it holds and
-  // Decode yields +0.0.
+  // [-1, 1] under kPulse. Under kOff, Encode sends +0.0 and Decode yields +0.0.
   double output{};
   bool operator==(const PwmRequest&) const = default;
+};
+// CANdle LED request mode. Wire values, never renumbered.
+enum class LedMode : uint8_t {
+  kOff = 0,
+  kSolid = 1,
+  kStrobe = 2,
+  kRainbow = 3,
+  kSingleFade = 4,
+  kLarson = 5,
+  kColorFlow = 6,
+};
+inline constexpr LedMode kLastLedMode = LedMode::kColorFlow;
+struct LedRequest {
+  uint16_t id{};
+  LedMode mode{LedMode::kOff};
+  uint8_t r{}, g{}, b{}, w{};
+  uint16_t start_index{};  // 0..7 onboard, 8+ external strip
+  uint16_t count{};        // 0 targets full strip (8 + config.led_count)
+  float rate_hz{};         // > 0 for animated modes; +0.0f for kOff/kSolid
+  uint8_t brightness{};    // [0..255]; 0 for kOff
+  bool operator==(const LedRequest&) const = default;
 };
 struct Command {
   uint64_t config_id{}, boot_id{}, epoch{}, observed_time_us{};
   uint16_t count{};
   uint16_t digital_output_count{};
   uint16_t pwm_output_count{};
+  uint16_t led_count{};
   std::array<MotorRequest, kMaxMotors> motors{};
   std::array<DigitalOutputRequest, kMaxDigitalOutputs> digital_outputs{};
   std::array<PwmRequest, kMaxPwmOutputs> pwm_outputs{};
+  std::array<LedRequest, kMaxLeds> leds{};
   bool operator==(const Command&) const = default;
 };
 struct MotorSample {
@@ -107,8 +163,17 @@ inline constexpr bool MotorFaulted(uint32_t fault_flags) {
 struct SensorSample {
   uint16_t id{};
   bool valid{};
-  double position_rot{}, velocity_rps{};  // Pigeon yaw and yaw rate, CCW+.
+  // CANcoder position (rot), Pigeon2 yaw (rot, CCW+), or CANrange distance (m).
+  double position_rot{};
+  // CANcoder vel (rps), Pigeon2 yaw rate (rps, CCW+), or CANrange strength.
+  double velocity_rps{};
   uint32_t position_age_us{}, velocity_age_us{};
+  // Pigeon2 pitch (rot), or CANrange distance std dev (m).
+  double pitch_rot{};
+  // Pigeon2 roll (rot); 0 for CANcoder / CANrange.
+  double roll_rot{};
+  // CANrange proximity detection; false for CANcoder / Pigeon2.
+  bool detected{};
   bool operator==(const SensorSample&) const = default;
 };
 struct DigitalInputSample {
@@ -143,6 +208,11 @@ struct PwmSample {
   bool valid{};
   double output{};
   bool operator==(const PwmSample&) const = default;
+};
+struct LedSample {
+  uint16_t id{};
+  bool valid{};
+  bool operator==(const LedSample&) const = default;
 };
 // How a CAN bus's last status read stands (CanBusSample::read_state). Wire
 // values, never renumbered: decode rejects a value above kSimulated.
@@ -237,6 +307,7 @@ struct State {
   uint16_t motor_count{}, sensor_count{};
   uint16_t digital_input_count{}, digital_output_count{};
   uint16_t analog_input_count{}, encoder_count{}, pwm_output_count{};
+  uint16_t led_count{};
   std::array<MotorSample, kMaxMotors> motors{};
   std::array<SensorSample, kMaxSensors> sensors{};
   std::array<DigitalInputSample, kMaxDigitalInputs> digital_inputs{};
@@ -244,20 +315,22 @@ struct State {
   std::array<AnalogInputSample, kMaxAnalogInputs> analog_inputs{};
   std::array<EncoderSample, kMaxEncoders> encoders{};
   std::array<PwmSample, kMaxPwmOutputs> pwm_outputs{};
+  std::array<LedSample, kMaxLeds> leds{};
   HealthSample health{};
   GatewayCounters counters{};
   bool operator==(const State&) const = default;
 };
 
 // Canonical encoded bytes, independent of native struct padding.
-inline constexpr std::size_t kCommandBaseSize = 4 * 8 + 3 * 2;
+inline constexpr std::size_t kCommandBaseSize = 4 * 8 + 4 * 2;
 inline constexpr std::size_t kMotorRequestSize = 2 + 1 + 1 + 2 * 8;
 inline constexpr std::size_t kDigitalOutputRequestSize = 2 + 1;
 inline constexpr std::size_t kPwmRequestSize = 2 + 1 + 8;
+inline constexpr std::size_t kLedRequestSize = 2 + 1 + 4 + 2 + 2 + 4 + 1;
 inline constexpr std::size_t kMaxCommandSize =
     kCommandBaseSize + kMaxMotors * kMotorRequestSize +
     kMaxDigitalOutputs * kDigitalOutputRequestSize +
-    kMaxPwmOutputs * kPwmRequestSize;
+    kMaxPwmOutputs * kPwmRequestSize + kMaxLeds * kLedRequestSize;
 
 // Read state u8, utilization f32, bus-off u32, buffer-full u32, receive and
 // transmit error counters u8, failed reads u32.
@@ -269,29 +342,37 @@ inline constexpr std::size_t kGatewayCountersSize = std::size_t{4} * 4;
 // Revision u64, program u8, dirty u8.
 inline constexpr std::size_t kGatewayBuildSize = 8 + 1 + 1;
 inline constexpr std::size_t kStateBaseSize =
-    std::size_t{7} * 8 + kGatewayBuildSize + 4 + std::size_t{7} * 2 +
+    std::size_t{7} * 8 + kGatewayBuildSize + 4 + std::size_t{8} * 1 +
     kHealthSampleSize + kGatewayCountersSize;
-// Current and temperature use signed tenths (saturating int16) on the wire.
-inline constexpr std::size_t kMotorSampleSize = 2 + 1 + 3 * 8 + 3 * 2 + 3 * 4;
-inline constexpr std::size_t kSensorSampleSize = 2 + 1 + 2 * 8 + 2 * 4;
-inline constexpr std::size_t kDigitalInputSampleSize = 2 + 1 + 1;
-inline constexpr std::size_t kDigitalOutputSampleSize = 2 + 1 + 1;
-inline constexpr std::size_t kAnalogInputSampleSize = 2 + 1 + 8 + 4;
-inline constexpr std::size_t kEncoderSampleSize = 2 + 1 + 2 * 8 + 4;
-inline constexpr std::size_t kPwmSampleSize = 2 + 1 + 8;
+// Voltage uses signed millivolts (int16); currents/temp use tenths (int16);
+// position and velocity use f64; ages use 24-bit unsigned microseconds
+// (0..16,777,214 us, 0xFFFFFF = UINT32_MAX unknown).
+inline constexpr std::size_t kMotorSampleSize =
+    2 + 1 + 8 + 8 + 2 + 3 * 2 + 2 * 3 + 4;
+// id u16, flags u8 (bit0 valid, bit1 detected), pos/dist f64, vel/strength f32,
+// pitch/std_dev f32, roll f32, pos_age u24, vel_age u24.
+inline constexpr std::size_t kSensorSampleSize = 2 + 1 + 8 + 3 * 4 + 2 * 3;
+// id u16, flags u8 (bit0 valid, bit1 value).
+inline constexpr std::size_t kDigitalInputSampleSize = 2 + 1;
+inline constexpr std::size_t kDigitalOutputSampleSize = 2 + 1;
+inline constexpr std::size_t kAnalogInputSampleSize = 2 + 1 + 8 + 3;
+inline constexpr std::size_t kEncoderSampleSize = 2 + 1 + 8 + 8 + 3;
+inline constexpr std::size_t kPwmSampleSize = 2 + 1 + 4;
+inline constexpr std::size_t kLedSampleSize = 2 + 1;
 inline constexpr std::size_t kMaxStateSize =
     kStateBaseSize + kMaxMotors * kMotorSampleSize +
     kMaxSensors * kSensorSampleSize +
     kMaxDigitalInputs * kDigitalInputSampleSize +
     kMaxDigitalOutputs * kDigitalOutputSampleSize +
     kMaxAnalogInputs * kAnalogInputSampleSize +
-    kMaxEncoders * kEncoderSampleSize + kMaxPwmOutputs * kPwmSampleSize;
+    kMaxEncoders * kEncoderSampleSize + kMaxPwmOutputs * kPwmSampleSize +
+    kMaxLeds * kLedSampleSize;
 
-static_assert(kMaxCommandSize == 414, "Update docs/DATA_FLOW.md");
-static_assert(kStateBaseSize - kHealthSampleSize - kGatewayCountersSize == 84,
-              "Update docs/DATA_FLOW.md");
-static_assert(kHealthSampleSize == 31, "Update docs/DATA_FLOW.md");
-static_assert(kMaxStateSize == 1419, "Update docs/DATA_FLOW.md");
+static_assert(kMaxCommandSize == 528, "Update tools/data_flow_sizes_test.cc");
+static_assert(kStateBaseSize - kHealthSampleSize - kGatewayCountersSize == 78,
+              "Update tools/data_flow_sizes_test.cc");
+static_assert(kHealthSampleSize == 31, "Update tools/data_flow_sizes_test.cc");
+static_assert(kMaxStateSize == 1427, "Update tools/data_flow_sizes_test.cc");
 
 // Explicit little-endian codecs: no padding, native bool layout, or alignment
 // assumptions cross the RoboRIO/companion boundary.

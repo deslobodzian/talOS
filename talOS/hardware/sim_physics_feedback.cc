@@ -160,16 +160,31 @@ bool PhysicsSimBackend::Read(State& state) {
       }
     }
     if (s.kind == SensorKind::kPigeon2) {
-      // Pigeon yaw comes from simulated chassis motion, never from a motor
-      // demand directly.
       out.valid = true;
       const double sign = s.inverted ? -1.0 : 1.0;
       out.position_rot = (yaw_rot_ + s.offset_rot) * sign;
       out.velocity_rps = yaw_rate_rps_ * sign;
+      out.pitch_rot = pitch_rot_ + s.mount_pitch_rot;
+      out.roll_rot = roll_rot_ + s.mount_roll_rot;
+      out.detected = false;
+    } else if (s.kind == SensorKind::kCANrange) {
+      out.valid = true;
+      const auto it = canranges_.find(s.id);
+      if (it != canranges_.end()) {
+        out.position_rot = it->second.distance_m;
+        out.velocity_rps = it->second.signal_strength;
+        out.pitch_rot = it->second.std_dev_m;
+        out.roll_rot = 0.0;
+        out.detected = it->second.detected;
+      } else {
+        out.position_rot = 0.0;
+        out.velocity_rps = 0.0;
+        out.pitch_rot = 0.0;
+        out.roll_rot = 0.0;
+        out.detected = false;
+      }
     } else {
-      // CANcoder sits on the sensor shaft its driver turns (CANcoderReading);
-      // its own health is independent of whether a motor reading it is
-      // connected or frozen.
+      // CANcoder sits on the sensor shaft its driver turns (CANcoderReading).
       out.valid = true;
       const SensorReading reading = CANcoderReading(i);
       double pos = reading.position_rot;
@@ -184,6 +199,9 @@ bool PhysicsSimBackend::Read(State& state) {
       }
       out.position_rot = CANcoderAbsoluteRot(pos);
       out.velocity_rps = vel;
+      out.pitch_rot = 0.0;
+      out.roll_rot = 0.0;
+      out.detected = false;
     }
     if (noise_model_.can_status_jitter_us > 0) {
       const uint32_t can_age_us = SaturateAgeUs(
@@ -244,6 +262,9 @@ bool PhysicsSimBackend::Read(State& state) {
   }
   for (std::size_t i = 0; i < config_.pwm_outputs.size(); ++i) {
     state.pwm_outputs[i] = PwmSampleOf(GetPwm(config_.pwm_outputs[i].id));
+  }
+  for (std::size_t i = 0; i < config_.leds.size(); ++i) {
+    state.leds[i] = {config_.leds[i].id, led_connected_[i]};
   }
   if (plant_failed_) {
     // No motion sample can be trusted: the gateway's total loss.
@@ -368,7 +389,7 @@ double PhysicsSimBackend::MechVelocity(std::size_t i) const {
 
 bool PhysicsSimBackend::FeedbackValid(std::size_t i) const {
   if (!motor_connected_[i]) return false;
-  if (config_.motors[i].feedback != Feedback::kRemoteCANcoder) return true;
+  if (!UsesCANcoder(config_.motors[i].feedback)) return true;
   const int sensor = motor_to_sensor_[i];
   return sensor >= 0 && sensor_connected_[sensor];
 }
@@ -384,7 +405,7 @@ bool PhysicsSimBackend::SoftLimitBlocks(std::size_t i, double volts) const {
     return false;
   }
   const double output =
-      commands_[i].mode == Mode::kTorqueCurrent ? commands_[i].demand : volts;
+      IsTorqueCurrentMode(commands_[i].mode) ? torque_demand_a_[i] : volts;
   const double lo = std::min(m.reverse_limit_rot, m.forward_limit_rot);
   const double hi = std::max(m.reverse_limit_rot, m.forward_limit_rot);
   const double position_rot = FramePosition(i);
@@ -404,8 +425,8 @@ bool PhysicsSimBackend::ReadingSoftLimitBlocks(std::size_t i,
     return false;
   }
   const std::size_t root = ResolveRootMaster(i).first;
-  const double output = commands_[root].mode == Mode::kTorqueCurrent
-                            ? commands_[root].demand
+  const double output = IsTorqueCurrentMode(commands_[root].mode)
+                            ? torque_demand_a_[root]
                             : root_volts;
   const double sensor_direction =
       config_.sensors[static_cast<std::size_t>(motor_to_sensor_[i])].inverted
@@ -453,7 +474,7 @@ bool PhysicsSimBackend::EnforceHardStop(std::size_t i) {
 bool PhysicsSimBackend::LimitSwitchBlocks(std::size_t i, double volts) const {
   const auto& m = config_.motors[i];
   const double output =
-      commands_[i].mode == Mode::kTorqueCurrent ? commands_[i].demand : volts;
+      IsTorqueCurrentMode(commands_[i].mode) ? torque_demand_a_[i] : volts;
   return (output > 0.0 && forward_pressed_[i] &&
           m.forward_limit_switch != LimitSwitch::kDisabled) ||
          (output < 0.0 && reverse_pressed_[i] &&

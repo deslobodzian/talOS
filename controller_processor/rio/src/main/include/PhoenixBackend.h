@@ -11,11 +11,18 @@
 #include <chrono>
 #include <cstdint>
 #include <ctre/phoenix6/CANcoder.hpp>
+#include <ctre/phoenix6/CANdle.hpp>
+#include <ctre/phoenix6/CANrange.hpp>
 #include <ctre/phoenix6/Pigeon2.hpp>
 #include <ctre/phoenix6/TalonFX.hpp>
+#include <ctre/phoenix6/TalonFXS.hpp>
 #include <ctre/phoenix6/hardware/ParentDevice.hpp>
+#include <ctre/phoenix6/hardware/traits/CommonTalon.hpp>
 #include <ctre/phoenix6/sim/CANcoderSimState.hpp>
+#include <ctre/phoenix6/sim/CANdleSimState.hpp>
+#include <ctre/phoenix6/sim/CANrangeSimState.hpp>
 #include <ctre/phoenix6/sim/Pigeon2SimState.hpp>
+#include <ctre/phoenix6/sim/TalonFXSSimState.hpp>
 #include <ctre/phoenix6/sim/TalonFXSimState.hpp>
 #include <functional>
 #include <future>
@@ -60,9 +67,11 @@ class PhoenixBackend final : public talos::hardware::Backend {
   std::span<const uint16_t> ApplyFailedDevices() const override {
     return apply_failed_;
   }
+  using talos::hardware::Backend::ApplyOutputs;
   bool ApplyOutputs(
       std::span<const talos::hardware::DigitalOutputRequest> digital_outputs,
-      std::span<const talos::hardware::PwmRequest> pwm_outputs) override;
+      std::span<const talos::hardware::PwmRequest> pwm_outputs,
+      std::span<const talos::hardware::LedRequest> leds) override;
   void Neutral() override;
   // The loop watchdog's thread (LoopWatchdog.h), while the loop thread is
   // stalled: PWM outputs disabled, DIO outputs false, then NeutralOut to every
@@ -94,6 +103,7 @@ class PhoenixBackend final : public talos::hardware::Backend {
   friend class PhoenixBackendRecovery;
   friend class PhoenixBackendSharedCancoder;
   friend class PhoenixBackendWatchdog;
+  friend class PhoenixBackendWave2;
 #ifndef __FRC_ROBORIO__
   void ConfigureSimulation(const talos::hardware::Config& c);
   void UpdateSimulation(double dt);
@@ -116,6 +126,25 @@ class PhoenixBackend final : public talos::hardware::Backend {
   // erases every unlicensed id from unavailable_, so an unlicensed motor or
   // follower never churns the restore loop. Loop-thread safe (no allocation).
   void SyncUnlicensedAndPruneUnavailable();
+  // Motor slot `i` via its common Talon control/signal interface or Phoenix
+  // ParentDevice base (works uniformly across TalonFX and TalonFXS).
+  ctre::phoenix6::hardware::traits::CommonTalon* MotorTalon(
+      std::size_t i) const noexcept {
+    if (i < motors_.size() && motors_[i]) return motors_[i].get();
+    if (i < fxs_motors_.size() && fxs_motors_[i]) return fxs_motors_[i].get();
+    return nullptr;
+  }
+  ctre::phoenix6::hardware::ParentDevice* MotorDevice(
+      std::size_t i) const noexcept {
+    if (i < motors_.size() && motors_[i]) return motors_[i].get();
+    if (i < fxs_motors_.size() && fxs_motors_[i]) return fxs_motors_[i].get();
+    return nullptr;
+  }
+  // CANdle output helpers (PhoenixBackendLeds.cpp).
+  void ApplyLedRequest(std::size_t index,
+                       const talos::hardware::LedRequest& raw_request);
+  void NeutralLeds();
+  void WatchdogNeutralLeds();
 
   // Declared first, so destroyed last: the configure worker (configure_) may
   // still post while the backend is destroyed.
@@ -125,10 +154,23 @@ class PhoenixBackend final : public talos::hardware::Backend {
   struct Sensor {
     std::unique_ptr<ctre::phoenix6::hardware::CANcoder> encoder;
     std::unique_ptr<ctre::phoenix6::hardware::Pigeon2> imu;
+    std::unique_ptr<ctre::phoenix6::hardware::CANrange> range;
+    ctre::phoenix6::hardware::ParentDevice* device() const noexcept {
+      if (encoder) return encoder.get();
+      if (imu) return imu.get();
+      return range.get();
+    }
   };
   talos::hardware::Config config_;
+  // Parallel to config_.motors: motors_[i] holds TalonFX handles (nullptr for
+  // TalonFXS), fxs_motors_[i] holds TalonFXS handles (nullptr for TalonFX).
   std::vector<std::unique_ptr<ctre::phoenix6::hardware::TalonFX>> motors_;
+  std::vector<std::unique_ptr<ctre::phoenix6::hardware::TalonFXS>> fxs_motors_;
   std::vector<Sensor> sensors_;
+  std::vector<std::unique_ptr<ctre::phoenix6::hardware::CANdle>> leds_;
+  std::array<std::optional<talos::hardware::LedRequest>,
+             talos::hardware::kMaxLeds>
+      applied_leds_{};
   std::array<uint32_t, talos::hardware::kMaxMotors> last_fault_flags_{};
   std::array<bool, talos::hardware::kMaxMotors> last_motor_valid_{};
   std::array<bool, talos::hardware::kMaxSensors> last_sensor_valid_{};

@@ -260,8 +260,8 @@ can_id = @CAN_ID@
 # (talOS/hardware/config.h kCeiling*; new_subsystem_test holds the numbers to
 # them).
 MOTOR_LIMIT_CEILINGS = """\
-# The gateway configures at most supply_limit_a = 60, stator_limit_a = 100,
-# max_voltage = 12 and max_velocity_rps = 100; config load refuses more.
+# The gateway configures at most supply_limit_a = 80, stator_limit_a = 160,
+# max_voltage = 12 and max_velocity_rps = 130; config load refuses more.
 """
 
 # A position motor's table up to its supply limit.

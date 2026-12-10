@@ -278,7 +278,12 @@ TEST(SimHardwareRemoteCANcoderDifferential, MatchesTheGatewayOverSimBackend) {
       tick();
 
       const auto sim_state = LatestState(sim);
-      const auto gateway_state = gateway.snapshot();
+      hardware::Packet gw_packet{};
+      gw_packet.size = static_cast<std::uint32_t>(
+          hardware::Encode(gateway.snapshot(), gw_packet.data));
+      ASSERT_GT(gw_packet.size, 0u);
+      hardware::State gateway_state{};
+      ASSERT_TRUE(hardware::Decode(gw_packet.bytes(), gateway_state));
       for (const auto& motor : motors) {
         SCOPED_TRACE(motor.name);
         const auto motor_id = id(Kind::kMotor, motor.name);
@@ -487,7 +492,12 @@ TEST(SimHardwareRemoteCANcoderDifferential, FollowerGroupsMatchSimBackend) {
       const bool velocity = drive.mode == Mode::kVelocity;
       if (!position && !velocity) continue;  // neutral motion differs
       const auto sim_state = LatestState(sim);
-      const auto gateway_state = gateway.snapshot();
+      hardware::Packet gw_packet{};
+      gw_packet.size = static_cast<std::uint32_t>(
+          hardware::Encode(gateway.snapshot(), gw_packet.data));
+      ASSERT_GT(gw_packet.size, 0u);
+      hardware::State gateway_state{};
+      ASSERT_TRUE(hardware::Decode(gw_packet.bytes(), gateway_state));
       for (const auto& motor : group) {
         SCOPED_TRACE(motor.name);
         const auto motor_id = id(Kind::kMotor, motor.name);

@@ -43,6 +43,7 @@ cc_library(
 cc_library(
     name = "node_api",
     srcs = [
+        "devices_api.cc",
         "driver_station_api.cc",
         "dynamic_actions_api.cc",
         "mechanisms_api.cc",
@@ -164,6 +165,17 @@ cc_test(
         ":node_api_testing",
         "//talOS/msgs:control",
         "//talOS/schema:identity",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "phoenix6_api_test",
+    size = "small",
+    srcs = ["phoenix6_api_test.cc"],
+    deps = [
+        ":node_api_testing",
+        "//talOS/node:allocation_probe",
         "@googletest//:gtest_main",
     ],
 )

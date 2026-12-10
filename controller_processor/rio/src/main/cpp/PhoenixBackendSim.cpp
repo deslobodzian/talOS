@@ -51,6 +51,14 @@ frc::DCMotor MakeSimDcMotor(const hw::MotorConfig& m) {
       return m.foc ? frc::DCMotor::KrakenX44FOC(1) : frc::DCMotor::KrakenX44(1);
     case hw::MotorType::kFalcon500:
       return m.foc ? frc::DCMotor::Falcon500FOC(1) : frc::DCMotor::Falcon500(1);
+    case hw::MotorType::kMinion:
+      return frc::DCMotor::Minion(1);
+    case hw::MotorType::kNeo:
+      return frc::DCMotor::NEO(1);
+    case hw::MotorType::kNeo550:
+      return frc::DCMotor::NEO550(1);
+    case hw::MotorType::kVortex:
+      return frc::DCMotor::NeoVortex(1);
     case hw::MotorType::kKrakenX60:
     default:
       return m.foc ? frc::DCMotor::KrakenX60FOC(1) : frc::DCMotor::KrakenX60(1);
@@ -74,7 +82,7 @@ void PhoenixBackend::ConfigureSimulation(const hw::Config& c) {
   for (std::size_t i = 0; i < motors_.size() && i < sim_plants_.size(); ++i) {
     const auto& m = c.motors[i];
     double gear_ratio =
-        m.feedback == hw::Feedback::kRemoteCANcoder
+        hw::UsesCANcoder(m.feedback)
             ? m.rotor_to_sensor_ratio * m.sensor_to_mechanism_ratio
             : m.sensor_to_mechanism_ratio;
     if (!std::isfinite(gear_ratio) || gear_ratio <= 0.0) gear_ratio = 1.0;
@@ -84,19 +92,26 @@ void PhoenixBackend::ConfigureSimulation(const hw::Config& c) {
                                        MakeSimDcMotor(m), j_mech, gear_ratio),
                                    frc::Vectord<2>::Zero(), gear_ratio};
 
-    auto& sim = motors_[i]->GetSimState();
-    // Phoenix 6 TalonFXSimState::MotorType only defines KrakenX60 and
-    // KrakenX44 (no Falcon500); WPILib's DCMotorSystem models Falcon500 via
-    // MakeSimDcMotor().
-    sim.SetMotorType(m.motor_type.value == hw::MotorType::kKrakenX44
-                         ? ph::sim::TalonFXSimState::MotorType::KrakenX44
-                         : ph::sim::TalonFXSimState::MotorType::KrakenX60);
-    sim.SetSupplyVoltage(units::volt_t{supply_v});
-    sim.SetRawRotorPosition(0_tr);
-    sim.SetRotorVelocity(0_tps);
-    sim.SetRotorAcceleration(units::turns_per_second_squared_t{0.0});
+    const auto init_motor_sim = [&](auto& sim) {
+      sim.SetSupplyVoltage(units::volt_t{supply_v});
+      sim.SetRawRotorPosition(0_tr);
+      sim.SetRotorVelocity(0_tps);
+      sim.SetRotorAcceleration(units::turns_per_second_squared_t{0.0});
+    };
+    if (motors_[i]) {
+      auto& sim = motors_[i]->GetSimState();
+      // Phoenix 6 TalonFXSimState::MotorType only defines KrakenX60 and
+      // KrakenX44 (no Falcon500); WPILib's DCMotorSystem models Falcon500 via
+      // MakeSimDcMotor().
+      sim.SetMotorType(m.motor_type.value == hw::MotorType::kKrakenX44
+                           ? ph::sim::TalonFXSimState::MotorType::KrakenX44
+                           : ph::sim::TalonFXSimState::MotorType::KrakenX60);
+      init_motor_sim(sim);
+    } else if (fxs_motors_[i]) {
+      init_motor_sim(fxs_motors_[i]->GetSimState());
+    }
 
-    if (m.feedback == hw::Feedback::kRemoteCANcoder) {
+    if (hw::UsesCANcoder(m.feedback)) {
       for (std::size_t s_idx = 0; s_idx < c.sensors.size(); ++s_idx) {
         if (c.sensors[s_idx].id == m.feedback_sensor_id) {
           motor_to_sensor_map_[i] = static_cast<int>(s_idx);
@@ -115,8 +130,16 @@ void PhoenixBackend::ConfigureSimulation(const hw::Config& c) {
       auto& sim = device.imu->GetSimState();
       sim.SetSupplyVoltage(units::volt_t{supply_v});
       sim.SetRawYaw(0_deg);
+      sim.SetPitch(0_deg);
+      sim.SetRoll(0_deg);
       sim.SetAngularVelocityZ(units::degrees_per_second_t{0.0});
+    } else if (device.range) {
+      auto& sim = device.range->GetSimState();
+      sim.SetSupplyVoltage(units::volt_t{supply_v});
     }
+  }
+  for (auto& led : leds_) {
+    led->GetSimState().SetSupplyVoltage(units::volt_t{supply_v});
   }
 
   // Infer swerve modules from conventional names (<prefix>_drive +
@@ -204,61 +227,77 @@ void PhoenixBackend::UpdateSimulation(double dt) {
     if (supply_v != last_sim_supply_v_) {
       last_sim_supply_v_ = supply_v;
       const units::volt_t supply{supply_v};
-      for (auto& motor : motors_) {
-        motor->GetSimState().SetSupplyVoltage(supply);
+      for (std::size_t i = 0; i < motors_.size(); ++i) {
+        if (motors_[i]) {
+          motors_[i]->GetSimState().SetSupplyVoltage(supply);
+        } else if (fxs_motors_[i]) {
+          fxs_motors_[i]->GetSimState().SetSupplyVoltage(supply);
+        }
       }
       for (auto& device : sensors_) {
         if (device.encoder) {
           device.encoder->GetSimState().SetSupplyVoltage(supply);
         } else if (device.imu) {
           device.imu->GetSimState().SetSupplyVoltage(supply);
+        } else if (device.range) {
+          device.range->GetSimState().SetSupplyVoltage(supply);
         }
+      }
+      for (auto& led : leds_) {
+        led->GetSimState().SetSupplyVoltage(supply);
       }
     }
   }
 
   for (std::size_t i = 0; i < motors_.size() && i < sim_plants_.size(); ++i) {
     const auto& m_cfg = config_.motors[i];
-    auto& sim = motors_[i]->GetSimState();
     auto& plant = sim_plants_[i];
     const double prev_vel_radps = plant.state(1);
 
-    // Voltage is the only driver: a closed-loop request with missing gains
-    // produces ~0 V, so the plant brakes/coasts instead of jumping to the
-    // requested demand. Powered and brake-neutral step WPILib's DCMotorSystem
-    // plant (0 V for brake neutral = shorted windings back-EMF braking). Under
-    // TorqueCurrentFOC Phoenix reports the volts its current loop applies
-    // against this rotor's speed, up to the duty cap; at 0 A it reports 0 V
-    // (talOS/hardware/README.md says what is known of 0 A). Coast neutral opens
-    // the windings, decaying exponentially with tau = 1.0 s.
-    if (!sim_neutral_[i] || m_cfg.brake) {
-      const double raw_v =
-          sim_neutral_[i] ? 0.0 : sim.GetMotorVoltage().value();
-      const double applied_v = std::isfinite(raw_v) ? raw_v : 0.0;
-      const frc::Vectord<1> u{applied_v};
-      plant.state =
-          plant.system.CalculateX(plant.state, u, units::second_t{dt});
-    } else {
-      const double decay = std::exp(-dt / kSimNeutralCoastTauS);
-      plant.state(0) += prev_vel_radps * kSimNeutralCoastTauS * (1.0 - decay);
-      plant.state(1) = prev_vel_radps * decay;
-    }
+    const auto step_motor_sim = [&](auto& sim) {
+      // Voltage is the only driver: a closed-loop request with missing gains
+      // produces ~0 V, so the plant brakes/coasts instead of jumping to the
+      // requested demand. Powered and brake-neutral step WPILib's DCMotorSystem
+      // plant (0 V for brake neutral = shorted windings back-EMF braking).
+      // Under TorqueCurrentFOC Phoenix reports the volts its current loop
+      // applies against this rotor's speed, up to the duty cap; at 0 A it
+      // reports 0 V (talOS/hardware/README.md says what is known of 0 A). Coast
+      // neutral opens the windings, decaying exponentially with tau = 1.0 s.
+      if (!sim_neutral_[i] || m_cfg.brake) {
+        const double raw_v =
+            sim_neutral_[i] ? 0.0 : sim.GetMotorVoltage().value();
+        const double applied_v = std::isfinite(raw_v) ? raw_v : 0.0;
+        const frc::Vectord<1> u{applied_v};
+        plant.state =
+            plant.system.CalculateX(plant.state, u, units::second_t{dt});
+      } else {
+        const double decay = std::exp(-dt / kSimNeutralCoastTauS);
+        plant.state(0) += prev_vel_radps * kSimNeutralCoastTauS * (1.0 - decay);
+        plant.state(1) = prev_vel_radps * decay;
+      }
 
-    double rotor_vel_rps = plant.state(1) * plant.gear_ratio / kTauRad;
-    if (sim_neutral_[i] && std::abs(rotor_vel_rps) < kSimNeutralStandstillRps) {
-      plant.state(1) = 0.0;
-      rotor_vel_rps = 0.0;
-    }
-    const double rotor_pos_rot = plant.state(0) * plant.gear_ratio / kTauRad;
-    const double rotor_accel_rps2 =
-        dt > 0.0 ? ((plant.state(1) - prev_vel_radps) / dt) * plant.gear_ratio /
-                       kTauRad
-                 : 0.0;
+      double rotor_vel_rps = plant.state(1) * plant.gear_ratio / kTauRad;
+      if (sim_neutral_[i] &&
+          std::abs(rotor_vel_rps) < kSimNeutralStandstillRps) {
+        plant.state(1) = 0.0;
+        rotor_vel_rps = 0.0;
+      }
+      const double rotor_pos_rot = plant.state(0) * plant.gear_ratio / kTauRad;
+      const double rotor_accel_rps2 =
+          dt > 0.0 ? ((plant.state(1) - prev_vel_radps) / dt) *
+                         plant.gear_ratio / kTauRad
+                   : 0.0;
 
-    sim.SetRawRotorPosition(units::turn_t{rotor_pos_rot});
-    sim.SetRotorVelocity(units::turns_per_second_t{rotor_vel_rps});
-    sim.SetRotorAcceleration(
-        units::turns_per_second_squared_t{rotor_accel_rps2});
+      sim.SetRawRotorPosition(units::turn_t{rotor_pos_rot});
+      sim.SetRotorVelocity(units::turns_per_second_t{rotor_vel_rps});
+      sim.SetRotorAcceleration(
+          units::turns_per_second_squared_t{rotor_accel_rps2});
+    };
+    if (motors_[i]) {
+      step_motor_sim(motors_[i]->GetSimState());
+    } else if (fxs_motors_[i]) {
+      step_motor_sim(fxs_motors_[i]->GetSimState());
+    }
   }
 
   // Each remote CANcoder has one reading (REQ-DEV-47), written once from the

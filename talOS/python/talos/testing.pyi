@@ -3,7 +3,7 @@
 from collections.abc import Sequence
 from typing import Any, NamedTuple, TypeVar
 
-from talos import Alliance, MatchType, Message, Mode, Node
+from talos import Alliance, LedMode, MatchType, Message, Mode, Node
 
 _NodeObjT = TypeVar("_NodeObjT")
 
@@ -12,6 +12,17 @@ class MotorRequest(NamedTuple):
     demand: float
     ff_volts: float
     slot: int
+
+class LedRequest(NamedTuple):
+    mode: LedMode
+    r: int
+    g: int
+    b: int
+    w: int
+    start_index: int
+    count: int
+    rate_hz: float
+    brightness: int
 
 class Stick(NamedTuple):
     axes: Sequence[float] = ()
@@ -125,6 +136,22 @@ class SimHardware:
         yaw_age_us: int = 0,
         yaw_rate_age_us: int = 0,
     ) -> None: ...
+    def set_gyro_attitude(
+        self,
+        node: str | bytes,
+        device: str | bytes,
+        pitch_rot: float,
+        roll_rot: float,
+    ) -> None: ...
+    def set_canrange(
+        self,
+        node: str | bytes,
+        device: str | bytes,
+        distance_m: float,
+        detected: bool,
+        signal_strength: float = 5000.0,
+        std_dev_m: float = 0.0,
+    ) -> None: ...
     def set_gateway_clock(
         self, offset: float = 0.0, latency: float = 0.0
     ) -> None: ...
@@ -166,6 +193,7 @@ class SimHardware:
         self, node: str | bytes, device: str | bytes
     ) -> bool: ...
     def pwm(self, node: str | bytes, device: str | bytes) -> float | None: ...
+    def led(self, node: str | bytes, device: str | bytes) -> LedRequest: ...
     def applied_motor(
         self, node: str | bytes, device: str | bytes
     ) -> MotorRequest: ...
@@ -175,3 +203,6 @@ class SimHardware:
     def applied_pwm(
         self, node: str | bytes, device: str | bytes
     ) -> float | None: ...
+    def applied_led(
+        self, node: str | bytes, device: str | bytes
+    ) -> LedRequest: ...

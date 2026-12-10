@@ -9,7 +9,7 @@ import math
 import os
 import threading
 
-_EXPECTED_ABI_VERSION = 45
+_EXPECTED_ABI_VERSION = 46
 _LIBRARIES = ("libtalos_node_testing.so", "libtalos_node.so")
 
 c_int8, c_uint8, c_int16 = (ctypes.c_int8, ctypes.c_uint8, ctypes.c_int16)
@@ -45,6 +45,8 @@ DEVICE_DIGITAL_OUTPUT = 4
 DEVICE_ANALOG_INPUT = 5
 DEVICE_ENCODER = 6
 DEVICE_PWM = 7
+DEVICE_CANRANGE = 8
+DEVICE_CANDLE = 9
 MODE_NEUTRAL = 0
 MODE_DUTY_CYCLE = 1
 MODE_VOLTAGE = 2
@@ -52,6 +54,18 @@ MODE_VELOCITY = 3
 MODE_POSITION = 4
 MODE_MOTION_MAGIC = 5
 MODE_TORQUE_CURRENT = 6
+MODE_VELOCITY_TORQUE_CURRENT = 7
+MODE_POSITION_TORQUE_CURRENT = 8
+MODE_MOTION_MAGIC_TORQUE_CURRENT = 9
+MODE_MOTION_MAGIC_EXPO = 10
+MODE_MOTION_MAGIC_EXPO_TORQUE_CURRENT = 11
+LED_MODE_OFF = 0
+LED_MODE_SOLID = 1
+LED_MODE_STROBE = 2
+LED_MODE_RAINBOW = 3
+LED_MODE_SINGLE_FADE = 4
+LED_MODE_LARSON = 5
+LED_MODE_COLOR_FLOW = 6
 DS_MAX_JOYSTICKS = 6
 DS_MAX_AXES = 12
 DS_MAX_POVS = 4
@@ -123,12 +137,20 @@ class Sample(ctypes.Structure):
                 ("velocity", c_double), ("voltage", c_double),
                 ("current", c_double), ("temperature_c", c_double),
                 ("supply_current_a", c_double), ("forward_limit", c_int32),
-                ("reverse_limit", c_int32)]
+                ("reverse_limit", c_int32), ("pitch_rot", c_double),
+                ("roll_rot", c_double), ("detected", c_int32)]
 
 
 class MotorRequest(ctypes.Structure):
     _fields_ = [("mode", c_int32), ("slot", c_int32), ("demand", c_double),
                 ("ff_volts", c_double)]
+
+
+class LedRequest(ctypes.Structure):
+    _fields_ = [("mode", c_int32), ("r", c_uint8), ("g", c_uint8),
+                ("b", c_uint8), ("w", c_uint8), ("start_index", c_int32),
+                ("count", c_int32), ("rate_hz", c_float),
+                ("brightness", c_int32)]
 
 
 class Joystick(ctypes.Structure):
@@ -266,6 +288,14 @@ _SIGNATURES = {
     "talos_digital_output_set": (c_int32, [c_void_p, c_int64, c_int32]),
     "talos_pwm_set": (c_int32, [c_void_p, c_int64, c_double]),
     "talos_pwm_stop": (c_int32, [c_void_p, c_int64]),
+    "talos_candle_valid": (c_int32, [c_void_p, c_int64]),
+    "talos_candle_set_off": (c_int32, [c_void_p, c_int64]),
+    "talos_candle_set_solid": (c_int32, [
+        c_void_p, c_int64, c_uint8, c_uint8, c_uint8, c_uint8, c_int32,
+        c_int32, c_uint8]),
+    "talos_candle_set_animation": (c_int32, [
+        c_void_p, c_int64, c_int32, c_uint8, c_uint8, c_uint8, c_uint8,
+        c_float, c_int32, c_int32, c_uint8]),
     "talos_motor_sample": (c_int32, [c_void_p, c_int64, _P(Sample)]),
     "talos_sensor_sample": (c_int32, [c_void_p, c_int64, _P(Sample)]),
     "talos_motor_time": (c_int32, [c_void_p, c_int64, c_int32, _P(c_int64)]),
@@ -394,6 +424,11 @@ _TESTING_SIGNATURES = {
     "talos_sim_hardware_set_gyro": (c_int32, [c_void_p, c_char_p, c_char_p,
                                               c_double, c_double,
                                               c_uint32, c_uint32]),
+    "talos_sim_hardware_set_gyro_attitude": (
+        c_int32, [c_void_p, c_char_p, c_char_p, c_double, c_double]),
+    "talos_sim_hardware_set_canrange": (
+        c_int32, [c_void_p, c_char_p, c_char_p, c_double, c_int32,
+                  c_double, c_double]),
     "talos_sim_hardware_set_gateway_clock": (c_int32, [c_void_p, c_int64,
                                                        c_int64]),
     "talos_sim_hardware_set_connected": (c_int32, [c_void_p, c_char_p,
@@ -411,6 +446,8 @@ _TESTING_SIGNATURES = {
                                                     c_char_p]),
     "talos_sim_hardware_pwm": (c_int32, [c_void_p, c_char_p, c_char_p,
                                          _P(c_double)]),
+    "talos_sim_hardware_led": (c_int32, [c_void_p, c_char_p, c_char_p,
+                                         _P(LedRequest)]),
     "talos_sim_hardware_applied_motor": (c_int32, [c_void_p, c_char_p,
                                                    c_char_p,
                                                    _P(MotorRequest)]),
@@ -418,6 +455,8 @@ _TESTING_SIGNATURES = {
         c_int32, [c_void_p, c_char_p, c_char_p]),
     "talos_sim_hardware_applied_pwm": (c_int32, [c_void_p, c_char_p, c_char_p,
                                                  _P(c_double)]),
+    "talos_sim_hardware_applied_led": (c_int32, [c_void_p, c_char_p, c_char_p,
+                                                 _P(LedRequest)]),
 }
 
 

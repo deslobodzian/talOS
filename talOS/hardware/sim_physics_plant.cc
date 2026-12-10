@@ -362,17 +362,17 @@ PlantDrive PhysicsSimBackend::DriveFor(
                ? mirrored
                : held;
   }
-  if (m.master_id != 0 || commands_[i].mode != Mode::kTorqueCurrent) {
+  if (m.master_id != 0 || !IsTorqueCurrentMode(commands_[i].mode)) {
     const double volts = supply_limited
                              ? dir * limited_v
                              : std::clamp(dir * raw_volts, -ceiling, ceiling);
     return {volts, true, -stator_nm, stator_nm};
   }
-  if (!std::isfinite(commands_[i].demand)) {
+  if (!std::isfinite(torque_demand_a_[i])) {
     return {0.0, m.brake, -kInf, kInf};
   }
   const double peak_a = PeakTorqueCurrent(m);
-  const double amperes = dir * std::clamp(commands_[i].demand, -peak_a, peak_a);
+  const double amperes = dir * std::clamp(torque_demand_a_[i], -peak_a, peak_a);
   const double demand_nm = kt * amperes;
   if (supply_limited) {
     return {dir * limited_v, true, amperes < 0.0 ? demand_nm : -stator_nm,

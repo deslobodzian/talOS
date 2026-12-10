@@ -840,19 +840,19 @@ dio = 2
                     sim._handle, b"/hw/state", buf, packet_size)), 1)
             raw = bytearray(buf.raw)
             (wire_size,) = struct.unpack_from("<I", raw, 0)
-            self.assertGreaterEqual(wire_size, 84 + 45)
+            self.assertGreaterEqual(wire_size, 78 + 37)
             self.assertLessEqual(wire_size, packet_size - wire)
-            (motor_count,) = struct.unpack_from("<H", raw, wire + 70)
+            motor_count = raw[wire + 70]
             self.assertEqual(motor_count, 1)
-            self.assertEqual(raw[wire + 84 + 2], 1)  # motors[0].valid
-            pos, vel = struct.unpack_from("<dd", raw, wire + 84 + 3)
+            self.assertEqual(raw[wire + 78 + 2], 1)  # motors[0].valid
+            pos, vel = struct.unpack_from("<dd", raw, wire + 78 + 3)
             self.assertAlmostEqual(pos, expected_pos)
             self.assertAlmostEqual(vel, expected_vel)
             (sample_time_us,) = struct.unpack_from("<Q", raw, wire + 24)
             (sequence,) = struct.unpack_from("<Q", raw, wire + 48)
             struct.pack_into("<Q", raw, wire + 24, sample_time_us + 1000)
             struct.pack_into("<Q", raw, wire + 48, sequence + 1)
-            struct.pack_into("<d", raw, wire + 84 + 19, voltage)
+            struct.pack_into("<h", raw, wire + 78 + 19, round(voltage * 1000))
             hw.lose_states(1)
             _abi.ok(_abi.lib.talos_sim_publish_raw(
                 sim._handle, b"/hw/state", bytes(raw), packet_size))

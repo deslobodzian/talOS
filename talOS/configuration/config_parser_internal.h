@@ -28,13 +28,13 @@ using DeviceConfig =
     std::variant<hardware::MotorConfig, hardware::SensorConfig,
                  hardware::DigitalInputConfig, hardware::DigitalOutputConfig,
                  hardware::AnalogInputConfig, hardware::EncoderConfig,
-                 hardware::PwmConfig>;
+                 hardware::PwmConfig, hardware::LedConfig>;
 
 struct RawDevice {
   std::string subsystem;
   std::string name;
   DeviceConfig config;
-  std::string feedback_sensor;  // Motors with RemoteCANcoder feedback only.
+  std::string feedback_sensor;  // Motors with CANcoder feedback only.
   std::string follow_motor;
 };
 

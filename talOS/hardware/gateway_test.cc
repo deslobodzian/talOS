@@ -40,8 +40,9 @@ TEST(Messages, FullyCappedEncodingsHaveExactSizes) {
   state.analog_input_count = kMaxAnalogInputs;
   state.encoder_count = kMaxEncoders;
   state.pwm_output_count = kMaxPwmOutputs;
+  state.led_count = kMaxLeds;
   std::array<uint8_t, kMaxStateSize> state_bytes{};
-  ASSERT_EQ(Encode(state, state_bytes), 1419u);
+  ASSERT_EQ(Encode(state, state_bytes), 1427u);
   State decoded_state;
   ASSERT_TRUE(Decode(state_bytes, decoded_state));
   EXPECT_EQ(decoded_state, state);
@@ -52,8 +53,9 @@ TEST(Messages, FullyCappedEncodingsHaveExactSizes) {
   command.count = kMaxMotors;
   command.digital_output_count = kMaxDigitalOutputs;
   command.pwm_output_count = kMaxPwmOutputs;
+  command.led_count = kMaxLeds;
   std::array<uint8_t, kMaxCommandSize> command_bytes{};
-  ASSERT_EQ(Encode(command, command_bytes), 414u);
+  ASSERT_EQ(Encode(command, command_bytes), 528u);
   Command decoded_command;
   ASSERT_TRUE(Decode(command_bytes, decoded_command));
   EXPECT_EQ(decoded_command, command);
@@ -108,10 +110,8 @@ TEST(Messages, CanBusSlotRoundTripsAndRejectsWhatItCannotPlace) {
   ASSERT_TRUE(Decode(std::span{bytes}.first(size), decoded));
   EXPECT_EQ(decoded.health, state.health);
 
-  // A State with no device: the health sample follows the 84-byte prefix
-  // (valid, battery f64, brownout, then the bus count and index, the read
-  // state and the utilization f32).
-  constexpr std::size_t kCount = 84 + 10;
+  // A State with no device: the health sample follows the 78-byte prefix.
+  constexpr std::size_t kCount = 78 + 10;
   constexpr std::size_t kIndex = kCount + 1;
   constexpr std::size_t kReadState = kCount + 2;
   constexpr std::size_t kUtilization = kCount + 3;
@@ -220,7 +220,7 @@ TEST(Messages, CommandIsLittleEndianOnTheWire) {
       0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11,   // boot_id
       0x28, 0x27, 0x26, 0x25, 0x24, 0x23, 0x22, 0x21,   // epoch
       0x38, 0x37, 0x36, 0x35, 0x34, 0x33, 0x32, 0x31,   // observed_time_us
-      1,    0,    2,    0,    3,    0,                  // counts
+      1,    0,    2,    0,    3,    0,    0,    0,      // counts
       0x02, 0x01, 2,    1,                              // motor id, mode, slot
       0,    0,    0,    0,    0,    0,    0xF0, 0x3F,   // demand 1.0
       0,    0,    0,    0,    0,    0,    0,    0xC0,   // feedforward_v -2.0
@@ -317,23 +317,21 @@ TEST(Messages, AnOffPwmRequestEncodesAsOffWhateverItsOutput) {
   }
 }
 
-// The motor mode byte runs to kLastMode, torque current (6), and no further:
-// a torque-current request round-trips as sent, and a mode byte past it is
-// refused, so a peer of a later protocol is never misread.
+// Motor mode runs to kLastMode (11) and no further.
 // REQ-SAFE-43, REQ-CONTRACT-03
 TEST(Messages, MotorModeRunsToTorqueCurrentAndNoFurther) {
   Command command;
   command.count = 1;
-  command.motors[0] = {0x0102, Mode::kTorqueCurrent, 0, -2.5, 0.0};
+  command.motors[0] = {0x0102, kLastMode, 0, -2.5, 0.0};
   std::array<uint8_t, kMaxCommandSize> bytes{};
   const auto size = Encode(command, bytes);
   ASSERT_EQ(size, kCommandBaseSize + kMotorRequestSize);
   const std::size_t mode_at = kCommandBaseSize + 2;
-  ASSERT_EQ(bytes[mode_at], 6);
+  ASSERT_EQ(bytes[mode_at], static_cast<uint8_t>(kLastMode));
   Command decoded;
   ASSERT_TRUE(Decode(std::span{bytes}.first(size), decoded));
   EXPECT_EQ(decoded, command);
-  bytes[mode_at] = 7;
+  bytes[mode_at] = static_cast<uint8_t>(kLastMode) + 1;
   EXPECT_FALSE(Decode(std::span{bytes}.first(size), decoded));
 }
 
@@ -368,16 +366,16 @@ TEST(Messages, StateIsLittleEndianOnTheWire) {
   motor.velocity_rps = -2.0;
   motor.voltage = 0.5;
   motor.stator_current_a = 12.3;
-  motor.position_age_us = 0x01020304;
-  motor.velocity_age_us = 0x05060708;
+  motor.position_age_us = 0x010203;
+  motor.velocity_age_us = 0x050607;
   motor.fault_flags = 0x090A0B0C;
   motor.temperature_c = -4.5;
   motor.supply_current_a = 0.1;
-  state.sensors[0] = {0x0910, true, 0.25, -0.5, 0x11121314, 0x15161718};
+  state.sensors[0] = {0x0910, true, 0.25, -0.5, 0x111213, 0x151617};
   state.digital_inputs[0] = {0x0A0B, true, true};
   state.digital_outputs[0] = {0x0C0D, true, false};
-  state.analog_inputs[0] = {0x0E0F, true, 2.5, 0x21222324};
-  state.encoders[0] = {0x1011, true, -2.0, 4.0, 0x25262728};
+  state.analog_inputs[0] = {0x0E0F, true, 2.5, 0x212223};
+  state.encoders[0] = {0x1011, true, -2.0, 4.0, 0x252627};
   state.pwm_outputs[0] = {0x1213, true, -0.25};
   state.health.valid = true;
   state.health.battery_v = 12.5;
@@ -397,9 +395,7 @@ TEST(Messages, StateIsLittleEndianOnTheWire) {
       0x78, 0x77, 0x76, 0x75, 0x74, 0x73, 0x72, 0x71,  // build.revision
       1,    1,                                         // program, dirty
       0x0D, 0x0C, 0x0B, 0x0A,                          // flags
-      5,    0,    6,    0,    7,    0,    4,    0,     // motor, sensor, DI, DO
-      2,    0,    1,    0,    3,    0};                // analog, encoder, PWM
-  // `first`, then `more` samples of its size, all zero.
+      5,    6,    7,    4,    2,    1,    3,    0};    // 8 device counts
   const auto section = [&expected](std::initializer_list<uint8_t> first,
                                    std::size_t more) {
     expected.insert(expected.end(), first);
@@ -408,30 +404,31 @@ TEST(Messages, StateIsLittleEndianOnTheWire) {
   section({0x08, 0x07, 1,                                   // motor id, valid
            0,    0,    0,    0,    0,    0,    0xF0, 0x3F,  // position 1.0
            0,    0,    0,    0,    0,    0,    0,    0xC0,  // velocity -2.0
-           0,    0,    0,    0,    0,    0,    0xE0, 0x3F,  // voltage 0.5
+           0xF4, 0x01,                                      // voltage 500 mV
            123,  0,                                         // stator 12.3 A
-           0x04, 0x03, 0x02, 0x01, 0x08, 0x07, 0x06, 0x05,  // ages
+           0x03, 0x02, 0x01, 0x07, 0x06, 0x05,              // 24-bit ages
            0x0C, 0x0B, 0x0A, 0x09,                          // fault_flags
            0xD3, 0xFF, 1,    0},                            // -4.5 C, 0.1 A
           4);
-  section({0x10, 0x09, 1,                                    // sensor id, valid
-           0,    0,    0,    0,    0,    0,    0xD0, 0x3F,   // position 0.25
-           0,    0,    0,    0,    0,    0,    0xE0, 0xBF,   // velocity -0.5
-           0x14, 0x13, 0x12, 0x11, 0x18, 0x17, 0x16, 0x15},  // ages
+  section({0x10, 0x09, 1,                                  // sensor id, flags
+           0,    0,    0,    0,    0,    0,   0xD0, 0x3F,  // position 0.25
+           0,    0,    0,    0xBF,                         // velocity -0.5f
+           0,    0,    0,    0,    0,    0,   0,    0,     // pitch, roll 0f
+           0x13, 0x12, 0x11, 0x17, 0x16, 0x15},            // 24-bit ages
           5);
-  section({0x0B, 0x0A, 1, 1}, 6);         // digital input id, valid, value
-  section({0x0D, 0x0C, 1, 0}, 3);         // digital output id, valid, value
+  section({0x0B, 0x0A, 3}, 6);            // digital input id, flags (valid|val)
+  section({0x0D, 0x0C, 1}, 3);            // digital output id, flags (valid)
   section({0x0F, 0x0E, 1,                 // analog id, valid
            0, 0, 0, 0, 0, 0, 0x04, 0x40,  // voltage 2.5
-           0x24, 0x23, 0x22, 0x21},       // age
+           0x23, 0x22, 0x21},             // 24-bit age
           1);
-  section({0x11, 0x10, 1,                            // encoder id, valid
-           0,    0,    0,    0,   0, 0, 0,    0xC0,  // position -2.0
-           0,    0,    0,    0,   0, 0, 0x10, 0x40,  // velocity 4.0
-           0x28, 0x27, 0x26, 0x25},                  // age
+  section({0x11, 0x10, 1,                         // encoder id, valid
+           0,    0,    0,   0, 0, 0, 0,    0xC0,  // position -2.0
+           0,    0,    0,   0, 0, 0, 0x10, 0x40,  // velocity 4.0
+           0x27, 0x26, 0x25},                     // 24-bit age
           0);
-  section({0x13, 0x12, 1,                  // PWM id, valid
-           0, 0, 0, 0, 0, 0, 0xD0, 0xBF},  // output -0.25
+  section({0x13, 0x12, 1,      // PWM id, valid
+           0, 0, 0x80, 0xBE},  // output -0.25f
           2);
   expected.insert(
       expected.end(),
@@ -2869,7 +2866,7 @@ TEST(Gateway, AnEnableKeepsTheFaultOfAFailedConfiguration) {
           ASSERT_TRUE(g.Reconfigure(changed));
           break;
         case Failure::kInvalid:
-          changed.motors[0].stator_limit_a = 150.0;
+          changed.motors[0].stator_limit_a = 200.0;
           ASSERT_FALSE(g.Reconfigure(changed));
           break;
         case Failure::kConfigure:
@@ -2948,11 +2945,12 @@ TEST(Wire, ExplicitEncodingRoundTripsAndRejectsMalformedFrames) {
     std::size_t cap;
     std::size_t record_size;
   };
-  const std::array<CountSpec, 3> command_counts{{
+  const std::array<CountSpec, 4> command_counts{{
       {"motor_count", 32, kMaxMotors, kMotorRequestSize},
       {"digital_output_count", 34, kMaxDigitalOutputs,
        kDigitalOutputRequestSize},
       {"pwm_output_count", 36, kMaxPwmOutputs, kPwmRequestSize},
+      {"led_count", 38, kMaxLeds, kLedRequestSize},
   }};
   for (const auto& spec : command_counts) {
     SCOPED_TRACE(spec.name);
@@ -2979,6 +2977,7 @@ TEST(Wire, ExplicitEncodingRoundTripsAndRejectsMalformedFrames) {
   state.analog_input_count = kMaxAnalogInputs;
   state.encoder_count = kMaxEncoders;
   state.pwm_output_count = kMaxPwmOutputs;
+  state.led_count = kMaxLeds;
   state.health = {true, 9.2, true,
                   4,    3,   {CanBusReadState::kStale, 0.73F, 1, 2, 3, 4, 5}};
   state.counters = {1, 2, 3, 4};
@@ -3018,14 +3017,15 @@ TEST(Wire, ExplicitEncodingRoundTripsAndRejectsMalformedFrames) {
   for (std::size_t i = 0; i < kMaxPwmOutputs; ++i) {
     state.pwm_outputs[i] = {static_cast<uint16_t>(300 + i), true, 0.75};
   }
+  for (std::size_t i = 0; i < kMaxLeds; ++i) {
+    state.leds[i] = {static_cast<uint16_t>(350 + i), true};
+  }
 
   const auto state_size = Encode(state, bytes);
-  // The same per-device widths the payload-budget static_asserts in messages.cc
-  // are built from, so raising a device cap moves both together or neither.
   constexpr std::size_t kWidestState =
-      70 + 14 + 47 + kMaxMotors * 45 + kMaxSensors * 27 +
-      kMaxDigitalInputs * 4 + kMaxDigitalOutputs * 4 + kMaxAnalogInputs * 15 +
-      kMaxEncoders * 23 + kMaxPwmOutputs * 11;
+      70 + 8 + 47 + kMaxMotors * 37 + kMaxSensors * 29 + kMaxDigitalInputs * 3 +
+      kMaxDigitalOutputs * 3 + kMaxAnalogInputs * 14 + kMaxEncoders * 22 +
+      kMaxPwmOutputs * 7 + kMaxLeds * 3;
   ASSERT_EQ(state_size, kWidestState);
   ASSERT_LE(state_size, protocol::kMaxPayloadSize);
   State copy;
@@ -3038,31 +3038,27 @@ TEST(Wire, ExplicitEncodingRoundTripsAndRejectsMalformedFrames) {
   EXPECT_FALSE(
       Decode(std::span<const uint8_t>{bytes.data(), state_size + 1}, copy));
 
-  // Every device count in State's prefix (starting at byte 70) accepts cap and
-  // rejects cap + 1 even when the wire buffer holds cap + 1 valid records (so
-  // rejection proves the cap check itself, not truncated EOF).
-  const std::array<CountSpec, 7> state_counts{{
+  const std::array<CountSpec, 8> state_counts{{
       {"motor_count", 70, kMaxMotors, kMotorSampleSize},
-      {"sensor_count", 72, kMaxSensors, kSensorSampleSize},
-      {"digital_input_count", 74, kMaxDigitalInputs, kDigitalInputSampleSize},
-      {"digital_output_count", 76, kMaxDigitalOutputs,
+      {"sensor_count", 71, kMaxSensors, kSensorSampleSize},
+      {"digital_input_count", 72, kMaxDigitalInputs, kDigitalInputSampleSize},
+      {"digital_output_count", 73, kMaxDigitalOutputs,
        kDigitalOutputSampleSize},
-      {"analog_input_count", 78, kMaxAnalogInputs, kAnalogInputSampleSize},
-      {"encoder_count", 80, kMaxEncoders, kEncoderSampleSize},
-      {"pwm_output_count", 82, kMaxPwmOutputs, kPwmSampleSize},
+      {"analog_input_count", 74, kMaxAnalogInputs, kAnalogInputSampleSize},
+      {"encoder_count", 75, kMaxEncoders, kEncoderSampleSize},
+      {"pwm_output_count", 76, kMaxPwmOutputs, kPwmSampleSize},
+      {"led_count", 77, kMaxLeds, kLedSampleSize},
   }};
   for (const auto& spec : state_counts) {
     SCOPED_TRACE(spec.name);
     std::vector<uint8_t> at_cap(kStateBaseSize + spec.cap * spec.record_size,
                                 0);
-    at_cap[spec.offset] = static_cast<uint8_t>(spec.cap & 0xFFu);
-    at_cap[spec.offset + 1] = static_cast<uint8_t>(spec.cap >> 8);
+    at_cap[spec.offset] = static_cast<uint8_t>(spec.cap);
     ASSERT_TRUE(Decode(at_cap, copy));
 
     const auto over = spec.cap + 1;
     std::vector<uint8_t> over_cap(kStateBaseSize + over * spec.record_size, 0);
-    over_cap[spec.offset] = static_cast<uint8_t>(over & 0xFFu);
-    over_cap[spec.offset + 1] = static_cast<uint8_t>(over >> 8);
+    over_cap[spec.offset] = static_cast<uint8_t>(over);
     EXPECT_FALSE(Decode(over_cap, copy));
   }
 
@@ -3151,6 +3147,7 @@ Config FullyCappedConfig() {
   config.analog_inputs.resize(kMaxAnalogInputs);
   config.encoders.resize(kMaxEncoders);
   config.pwm_outputs.resize(kMaxPwmOutputs);
+  config.leds.resize(kMaxLeds);
   uint16_t next_id = 1;
   const auto name_devices = [&](auto& devices) {
     for (auto& device : devices) {
@@ -3166,15 +3163,17 @@ Config FullyCappedConfig() {
   name_devices(config.analog_inputs);
   name_devices(config.encoders);
   name_devices(config.pwm_outputs);
+  name_devices(config.leds);
   int next_can_id = 0;
-  for (auto& motor : config.motors) {
-    motor.bus.assign(63, 'b');
-    motor.can_id = next_can_id++;
-  }
-  for (auto& sensor : config.sensors) {
-    sensor.bus.assign(63, 'b');
-    sensor.can_id = next_can_id++;
-  }
+  const auto assign_can = [&](auto& devices) {
+    for (auto& d : devices) {
+      d.bus.assign(63, 'b');
+      d.can_id = next_can_id++;
+    }
+  };
+  assign_can(config.motors);
+  assign_can(config.sensors);
+  assign_can(config.leds);
   int next_dio = 0;
   for (auto& input : config.digital_inputs) input.dio = next_dio++;
   for (auto& output : config.digital_outputs) output.dio = next_dio++;
@@ -3182,12 +3181,10 @@ Config FullyCappedConfig() {
     encoder.dio_a = next_dio++;
     encoder.dio_b = next_dio++;
   }
-  for (std::size_t i = 0; i < config.analog_inputs.size(); ++i) {
+  for (std::size_t i = 0; i < config.analog_inputs.size(); ++i)
     config.analog_inputs[i].channel = static_cast<int>(i);
-  }
-  for (std::size_t i = 0; i < config.pwm_outputs.size(); ++i) {
+  for (std::size_t i = 0; i < config.pwm_outputs.size(); ++i)
     config.pwm_outputs[i].channel = static_cast<int>(i);
-  }
   return config;
 }
 
@@ -3234,7 +3231,7 @@ TEST(ConfigWire, DeserializeConfigRejectsTruncatedTrailingAndOverCapCounts) {
     std::size_t cap;
     void (*add_one)(Config&);
   };
-  const std::array<ListSpec, 7> lists{{
+  const std::array<ListSpec, 8> lists{{
       {"motors", 0, kMaxMotors,
        [](Config& c) { c.motors.push_back(MotorConfig{}); }},
       {"sensors", 1, kMaxSensors,
@@ -3249,10 +3246,9 @@ TEST(ConfigWire, DeserializeConfigRejectsTruncatedTrailingAndOverCapCounts) {
        [](Config& c) { c.encoders.push_back(EncoderConfig{}); }},
       {"pwm_outputs", 6, kMaxPwmOutputs,
        [](Config& c) { c.pwm_outputs.push_back(PwmConfig{}); }},
+      {"leds", 7, kMaxLeds, [](Config& c) { c.leds.push_back(LedConfig{}); }},
   }};
 
-  // Config wire header is 17 bytes (period, timeout, status_hz, commissioned),
-  // followed by the 7 device lists each prefixed by a u16 count.
   constexpr std::size_t kHeaderBytes = 17;
   for (const auto& spec : lists) {
     SCOPED_TRACE(spec.name);
@@ -3260,7 +3256,7 @@ TEST(ConfigWire, DeserializeConfigRejectsTruncatedTrailingAndOverCapCounts) {
     spec.add_one(one);
     const auto one_bytes = SerializeConfig(one);
     const std::size_t count_offset = kHeaderBytes + spec.list_index * 2;
-    const std::size_t trailing_count_bytes = (6 - spec.list_index) * 2;
+    const std::size_t trailing_count_bytes = (7 - spec.list_index) * 2;
     ASSERT_GT(one_bytes.size(), count_offset + 2 + trailing_count_bytes);
     const std::span<const uint8_t> record{
         one_bytes.data() + count_offset + 2,
@@ -3522,7 +3518,7 @@ TEST(ConfigWire, RejectsChangedTransferTotalsAndRecovers) {
 
 TEST(ConfigWire, RejectsCeilingViolations) {
   auto cfg = SwerveConfig(false);
-  cfg.motors[0].stator_limit_a = 150.0;
+  cfg.motors[0].stator_limit_a = 200.0;
   auto res = CheckCeilings(cfg);
   EXPECT_FALSE(res.ok);
 
@@ -3634,11 +3630,19 @@ TEST(ConfigWire, SerializedConfigIsLittleEndian) {
   motor.reverse_limit_switch = LimitSwitch::kDisabled;
   motor.slots[0].p = 1.5;
   motor.slots[0].gravity_type = GravityType::kArmCosine;
+  motor.motion_magic_expo_kv = 0.25;
+  motor.motion_magic_expo_ka = 0.5;
   motor.foc = true;
   motor.max_torque_current_a = 0.5;
   config.motors.push_back(motor);
-  config.sensors.push_back(
-      {0x0708, "s", SensorKind::kPigeon2, 0x11121314, "cv", true, -0.25});
+  SensorConfig sensor{0x0708, "s",  SensorKind::kPigeon2, 0x11121314, "cv",
+                      true,   -0.25};
+  sensor.proximity_threshold_m = 0.5;
+  sensor.proximity_hysteresis_m = 0.25;
+  sensor.min_signal_strength = 2048.0;
+  sensor.fov_range_x_deg = 16.0;
+  sensor.fov_range_y_deg = 16.0;
+  config.sensors.push_back(sensor);
   config.digital_inputs.push_back({0x0901, "a", 0x21222324});
   config.digital_outputs.push_back({0x0902, "b", 0x31323334});
   config.analog_inputs.push_back({0x0903, "c", 0x41424344});
@@ -3646,50 +3650,41 @@ TEST(ConfigWire, SerializedConfigIsLittleEndian) {
       {0x0904, "e", EncoderKind::kDutyCycle, 0x51525354, -1, 2048, 0.5});
   config.pwm_outputs.push_back({0x0905, "p", 0x61626364});
   std::vector<uint8_t> expected{
-      0x88, 0x13, 0,    0,    0xA0, 0x86, 0x01, 0,     // period, timeout
-      0,    0,    0,    0,    0,    0,    0x69, 0x40,  // status_hz 200
-      1,    1,    0,                                   // commissioned, motors
-      0x02, 0x01, 1,    0,    'm',                     // id, name
-      0x04, 0x03, 0x02, 0x01, 3,    0,    'r',  'i',  'o',  // can_id, bus
-      0,    1,    0,    0,    0,                            // inverted..oppose
-      0,    0,    0,    0,    0,    0,    0x44, 0x40,       // supply 40 A
-      0,    0,    0,    0,    0,    0,    0x54, 0x40,       // stator 80 A
-      0,    0,    0,    0,    0,    0,    0x28, 0x40,       // max_voltage 12 V
-      1,    0x06, 0x05,                                 // feedback, its sensor
-      0,    0,    0,    0,    0,    0,    0xF0, 0x3F,   // rotor_to_sensor 1
-      0,    0,    0,    0,    0,    0,    0xF0, 0x3F,   // sensor_to_mechanism 1
-      0,    0,                                          // wrap, soft limits
-      0,    0,    0,    0,    0,    0,    0xF0, 0xBF,   // reverse limit -1
-      0,    0,    0,    0,    0,    0,    0xF0, 0x3F,   // forward limit 1
-      0,    2,                                          // limit switches
-      0,    0,    0,    0,    0,    0,    0x59, 0x40,   // max velocity 100
-      0,    0,    0,    0,    0,    0,    0x34, 0x40,   // cruise 20
-      0,    0,    0,    0,    0,    0,    0x44, 0x40,   // acceleration 40
-      0,    0,    0,    0,    0,    0,    0,    0,      // jerk 0
-      0,    0,    0,    0,    0,    0,    0xF8, 0x3F};  // slot 0 p 1.5
-  // Slot 0's i, d, s, v, a and g, then its gravity type; slots 1 and 2.
+      0x88, 0x13, 0,    0,    0xA0, 0x86, 0x01, 0,    0,    0,    0, 0,
+      0,    0,    0x69, 0x40, 1,    1,    0,    0x02, 0x01, 1,    0, 'm',
+      0x04, 0x03, 0x02, 0x01, 3,    0,    'r',  'i',  'o',  0,    1, 0,
+      0,    0,    0,    0,    0,    0,    0,    0,    0x44, 0x40, 0, 0,
+      0,    0,    0,    0,    0x54, 0x40, 0,    0,    0,    0,    0, 0,
+      0x28, 0x40, 1,    0x06, 0x05, 0,    0,    0,    0,    0,    0, 0xF0,
+      0x3F, 0,    0,    0,    0,    0,    0,    0xF0, 0x3F, 0,    0, 0,
+      0,    0,    0,    0,    0,    0xF0, 0xBF, 0,    0,    0,    0, 0,
+      0,    0xF0, 0x3F, 0,    2,    0,    0,    0,    0,    0,    0, 0x59,
+      0x40, 0,    0,    0,    0,    0,    0,    0x34, 0x40, 0,    0, 0,
+      0,    0,    0,    0x44, 0x40, 0,    0,    0,    0,    0,    0, 0,
+      0,    0,    0,    0,    0,    0,    0,    0xD0, 0x3F, 0,    0, 0,
+      0,    0,    0,    0xE0, 0x3F, 0,    0,    0,    0,    0,    0, 0xF8,
+      0x3F};
   expected.insert(expected.end(), size_t{6} * 8, uint8_t{0});
   expected.push_back(1);
   expected.insert(expected.end(), size_t{2} * (7 * 8 + 1), uint8_t{0});
   expected.insert(
       expected.end(),
-      {1,                                                  // foc
-       0,    0,    0,    0,    0,    0,    0xE0, 0x3F,     // torque current 0.5
-       1,    0,    0x08, 0x07, 1,    0,    's',  2,        // sensor, Pigeon 2
-       0x14, 0x13, 0x12, 0x11, 2,    0,    'c',  'v',  1,  // can_id, bus, inv
-       0,    0,    0,    0,    0,    0,    0xD0, 0xBF,     // offset -0.25
-       1,    0,    0x01, 0x09, 1,    0,    'a',            // digital input
-       0x24, 0x23, 0x22, 0x21,                             //
-       1,    0,    0x02, 0x09, 1,    0,    'b',            // digital output
-       0x34, 0x33, 0x32, 0x31,                             //
-       1,    0,    0x03, 0x09, 1,    0,    'c',            // analog input
-       0x44, 0x43, 0x42, 0x41,                             //
-       1,    0,    0x04, 0x09, 1,    0,    'e',  2,     // encoder, duty cycle
-       0x54, 0x53, 0x52, 0x51, 0xFF, 0xFF, 0xFF, 0xFF,  // dio_a, dio_b -1
-       0,    0,    0,    0,    0,    0,    0xA0, 0x40,  // counts_per_rev 2048
-       0,    0,    0,    0,    0,    0,    0xE0, 0x3F,  // offset 0.5
-       1,    0,    0x05, 0x09, 1,    0,    'p',         // PWM output
-       0x64, 0x63, 0x62, 0x61});
+      {0,    0,    1,    0,    0,    0,    0,    0,    0,    0xE0, 0x3F, 1,
+       0,    0x08, 0x07, 1,    0,    's',  2,    0x14, 0x13, 0x12, 0x11, 2,
+       0,    'c',  'v',  1,    0,    0,    0,    0,    0,    0,    0xD0, 0xBF,
+       0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+       0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0xE0, 0x3F,
+       0,    0,    0,    0,    0,    0,    0xD0, 0x3F, 0,    0,    0,    0,
+       0,    0,    0xA0, 0x40, 0,    0,    0,    0,    0,    0,    0,    0,
+       0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+       0,    0,    0x30, 0x40, 0,    0,    0,    0,    0,    0,    0x30, 0x40,
+       1,    0,    0x01, 0x09, 1,    0,    'a',  0x24, 0x23, 0x22, 0x21, 1,
+       0,    0x02, 0x09, 1,    0,    'b',  0x34, 0x33, 0x32, 0x31, 1,    0,
+       0x03, 0x09, 1,    0,    'c',  0x44, 0x43, 0x42, 0x41, 1,    0,    0x04,
+       0x09, 1,    0,    'e',  2,    0x54, 0x53, 0x52, 0x51, 0xFF, 0xFF, 0xFF,
+       0xFF, 0,    0,    0,    0,    0,    0,    0xA0, 0x40, 0,    0,    0,
+       0,    0,    0,    0xE0, 0x3F, 1,    0,    0x05, 0x09, 1,    0,    'p',
+       0x64, 0x63, 0x62, 0x61, 0,    0});
   EXPECT_EQ(SerializeConfig(config), expected);
   Config decoded;
   ASSERT_TRUE(DeserializeConfig(expected, decoded));
@@ -3717,7 +3712,7 @@ TEST(Gateway, StartsUnconfiguredAndRefusesEnableUntilReconfigured) {
 
   // Ceiling violation rejected
   auto invalid_cfg = SwerveConfig(true);
-  invalid_cfg.motors[0].stator_limit_a = 150.0;
+  invalid_cfg.motors[0].stator_limit_a = 200.0;
   EXPECT_FALSE(g.Reconfigure(invalid_cfg));
   EXPECT_FALSE(g.configured());
 
@@ -3961,8 +3956,9 @@ TEST(SimBackend, NeutralTurnsOffEveryOutputOnDisableTimeoutAndFailure) {
       return sim.ApplyFailedDevices();
     }
     bool ApplyOutputs(std::span<const DigitalOutputRequest> digital,
-                      std::span<const PwmRequest> pwm) override {
-      return sim.ApplyOutputs(digital, pwm);
+                      std::span<const PwmRequest> pwm,
+                      std::span<const LedRequest> leds) override {
+      return sim.ApplyOutputs(digital, pwm, leds);
     }
     void Neutral() override { sim.Neutral(); }
     bool fail_read{false};
@@ -4324,9 +4320,10 @@ TEST(Gateway, ASendFailureThatMasksTheLastValidSampleIsTotalLoss) {
   class SolenoidBackend : public FakeBackend {
    public:
     bool ApplyOutputs(std::span<const DigitalOutputRequest> digital,
-                      std::span<const PwmRequest> pwm) override {
+                      std::span<const PwmRequest> pwm,
+                      std::span<const LedRequest> leds) override {
       solenoid_on = !digital.empty() && digital[0].value;
-      return FakeBackend::ApplyOutputs(digital, pwm);
+      return FakeBackend::ApplyOutputs(digital, pwm, leds);
     }
     void Neutral() override {
       solenoid_on = false;
@@ -5038,7 +5035,7 @@ TEST(Gateway, DeviceLocalApplyFailureIsolatesOnlyThatChain) {
 // global apply failure neutralizes every output
 TEST(Gateway, ASendFailedMotorTheUnavailableSetCannotHoldNeutralizesAll) {
   FakeBackend backend;
-  for (std::size_t i = 0; i < kMaxMotors + kMaxSensors; ++i) {
+  for (std::size_t i = 0; i < kMaxMotors + kMaxSensors + kMaxLeds; ++i) {
     backend.unavailable.push_back(static_cast<uint16_t>(100 + i));
   }
   const auto config = SwerveConfig(true);
@@ -5930,7 +5927,7 @@ TEST(ConfigWire, RefusalsPreserveHeaderConfigIdAndRejectIdMismatch) {
   // 5. Ceiling violation preserves hdr.config_id.
   {
     auto ceiling = valid;
-    ceiling.motors[0].stator_limit_a = 150.0;
+    ceiling.motors[0].stator_limit_a = 200.0;
     const uint64_t ceiling_id = ConfigurationId(ceiling);
     ASSERT_NE(ceiling_id, 0u);
     const auto chunks = CreateConfigChunks(ceiling, 200);

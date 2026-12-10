@@ -64,6 +64,9 @@ inline void MarkInvalid(SensorSample& sample) {
   sample.valid = false;
   sample.position_rot = 0;
   sample.velocity_rps = 0;
+  sample.pitch_rot = 0;
+  sample.roll_rot = 0;
+  sample.detected = false;
 }
 
 // A CANcoder's absolute position as the RoboRIO reports it: Phoenix 6
@@ -91,7 +94,7 @@ inline std::optional<std::size_t> CANcoderDriver(
     std::span<const MotorConfig> motors, uint16_t sensor_id) {
   std::optional<std::size_t> first;
   for (std::size_t i = 0; i < motors.size(); ++i) {
-    if (motors[i].feedback != Feedback::kRemoteCANcoder ||
+    if (!UsesCANcoder(motors[i].feedback) ||
         motors[i].feedback_sensor_id != sensor_id) {
       continue;
     }
@@ -131,8 +134,8 @@ inline bool RestoredWith(std::span<const MotorConfig> motors, std::size_t i,
     return std::find(ids.begin(), ids.end(), id) != ids.end();
   };
   const auto reapplied = [&listed](const MotorConfig& m) {
-    return listed(m.id) || (m.feedback == Feedback::kRemoteCANcoder &&
-                            listed(m.feedback_sensor_id));
+    return listed(m.id) ||
+           (UsesCANcoder(m.feedback) && listed(m.feedback_sensor_id));
   };
   if (reapplied(motors[i])) return true;
   // Config refuses follower chains, so a master is never a follower.
@@ -224,18 +227,19 @@ inline double SensorToMechanism(const MotorConfig& m) {
 // The reading a simulated CAN sensor at rest starts at: a CANcoder its
 // offset_rot (its magnet at 0; reported wrapped, CANcoderAbsoluteRot), a
 // Pigeon2 its mount yaw offset_rot, negated when inverted ((raw yaw +
-// offset_rot) * sign, raw yaw 0). SimBackend starts every sensor there and
-// testing::SimHardware alike.
+// offset_rot) * sign, raw yaw 0), a CANrange 0.0 m. SimBackend starts every
+// sensor there and testing::SimHardware alike.
 inline double SimSensorStartRot(const SensorConfig& sensor) {
+  if (sensor.kind == SensorKind::kCANrange) return 0.0;
   return sensor.kind == SensorKind::kPigeon2 && sensor.inverted
              ? -sensor.offset_rot
              : sensor.offset_rot;
 }
-// The position SimBackend starts a motor at: on a remote CANcoder, that
+// The position SimBackend starts a motor at: on a CANcoder feedback mode, that
 // CANcoder's start over the motor's ratio (SensorToMechanism); on its rotor,
 // 0. testing::SimHardware starts it alike.
 inline double SimMotorStartRot(const Config& config, const MotorConfig& motor) {
-  if (motor.feedback != Feedback::kRemoteCANcoder) return 0.0;
+  if (!UsesCANcoder(motor.feedback)) return 0.0;
   for (const auto& sensor : config.sensors) {
     if (sensor.id == motor.feedback_sensor_id) {
       return SimSensorStartRot(sensor) / SensorToMechanism(motor);

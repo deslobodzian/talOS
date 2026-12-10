@@ -254,7 +254,7 @@ def gate_state(sequence, arrival, flags, last_command=0, rejected=0,
 
 def sent_command(forwarded_us, drives_nothing=False, epoch=1):
     """A forwarded command's command_identity, as the relay records it."""
-    return {"config": 9, "boot": 7, "epoch": epoch, "ids": ((1,), (), ()),
+    return {"config": 9, "boot": 7, "epoch": epoch, "ids": ((1,), (), (), ()),
             "drives_nothing": drives_nothing, "forwarded_us": forwarded_us}
 
 
@@ -448,27 +448,30 @@ class CommandIdentityTest(unittest.TestCase):
     # command drives nothing by Gateway::Accept's DrivesNothing; any motor
     # demand or feedforward, a digital output on or a PWM pulse drives.
     def test_drives_nothing_by_the_gateways_rule(self):
-        def payload(motor=(0, 0, 0.0, 0.0), digital=0, pwm=0):
+        def payload(motor=(0, 0, 0.0, 0.0), digital=0, pwm=0, led_mode=0):
             mode, slot, demand, feedforward = motor
-            return (rio.COMMAND_BASE.pack(9, 7, 2, 1_000, 1, 1, 1) +
+            return (rio.COMMAND_BASE.pack(9, 7, 2, 1_000, 1, 1, 1, 1) +
                     rio.MOTOR_REQUEST.pack(1, mode, slot, demand,
                                            feedforward) +
                     rio.DIGITAL_OUTPUT_REQUEST.pack(2, digital) +
-                    rio.PWM_REQUEST.pack(3, pwm, 0.0))
+                    rio.PWM_REQUEST.pack(3, pwm, 0.0) +
+                    rio.LED_REQUEST.pack(4, led_mode, 0, 0, 0, 0, 0, 0, 0.0,
+                                         0))
 
         identity = rio.command_identity(payload())
         self.assertEqual(rio.decode_command(payload())[0], 1_000)
         self.assertEqual(
             (identity["config"], identity["boot"], identity["epoch"],
              identity["ids"], identity["drives_nothing"]),
-            (9, 7, 2, ((1,), (2,), (3,)), True))
+            (9, 7, 2, ((1,), (2,), (3,), (4,)), True))
         for label, driving in (
                 ("mode", payload(motor=(1, 0, 0.0, 0.0))),
                 ("slot", payload(motor=(0, 3, 0.0, 0.0))),
                 ("demand", payload(motor=(0, 0, 0.5, 0.0))),
                 ("feedforward", payload(motor=(0, 0, 0.0, 0.1))),
                 ("digital output", payload(digital=1)),
-                ("PWM pulse", payload(pwm=1))):
+                ("PWM pulse", payload(pwm=1)),
+                ("LED mode", payload(led_mode=1))):
             with self.subTest(label=label):
                 self.assertFalse(
                     rio.command_identity(driving)["drives_nothing"])

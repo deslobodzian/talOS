@@ -501,7 +501,7 @@ TEST(ConfigTest, HardwareRangesAreRefusedPastTheirBounds) {
       return key + " = " + std::to_string(static_cast<int>(i) + first) + "\n";
     };
   };
-  cap("motors", "motors", 16, hardware::kMaxMotors, numbered("can_id", 1));
+  cap("motors", "motors", 20, hardware::kMaxMotors, numbered("can_id", 1));
   cap("sensors", "sensors", 12, hardware::kMaxSensors, numbered("can_id", 1));
   cap("digital_inputs", "digital inputs", 8, hardware::kMaxDigitalInputs,
       numbered("dio", 0));
@@ -515,6 +515,7 @@ TEST(ConfigTest, HardwareRangesAreRefusedPastTheirBounds) {
   });
   cap("pwm_outputs", "PWM outputs", 4, hardware::kMaxPwmOutputs,
       numbered("channel", 0));
+  cap("leds", "LEDs", 2, hardware::kMaxLeds, numbered("can_id", 1));
   for (const auto& bound : rows) ExpectBound(bound);
 }
 
@@ -531,11 +532,10 @@ TEST(ConfigTest, MotorLimitsAboveTheGatewayCeilingsAreRefusedAtLoad) {
     std::string_view past_ceiling;
     std::string_view ceiling;
   } kCeilings[] = {
-      {"supply_limit_a", "60", "60.000000000000007", "60"},
-      {"stator_limit_a", "100", "100.00000000000001", "100"},
-      // Phoenix 6's default stator limit.
-      {"stator_limit_a", "100", "120", "100"},
-      {"max_velocity_rps", "100", "100.00000000000001", "100"},
+      {"supply_limit_a", "80", "80.00000000000001", "80"},
+      {"stator_limit_a", "160", "160.00000000000003", "160"},
+      {"stator_limit_a", "160", "180", "160"},
+      {"max_velocity_rps", "130", "130.00000000000003", "130"},
   };
   for (const auto& row : kCeilings) {
     const auto config = [&](std::string_view value) {

@@ -21,7 +21,8 @@ namespace {
 bool DrivesNothing(const Command& c, const Config& config) {
   if (c.count != config.motors.size() ||
       c.digital_output_count != config.digital_outputs.size() ||
-      c.pwm_output_count != config.pwm_outputs.size()) {
+      c.pwm_output_count != config.pwm_outputs.size() ||
+      c.led_count != config.leds.size()) {
     return false;
   }
   if (!CommandDrivesNothing(c)) return false;
@@ -33,6 +34,9 @@ bool DrivesNothing(const Command& c, const Config& config) {
   }
   for (std::size_t i = 0; i < c.pwm_output_count; ++i) {
     if (c.pwm_outputs[i].id != config.pwm_outputs[i].id) return false;
+  }
+  for (std::size_t i = 0; i < c.led_count; ++i) {
+    if (c.leds[i].id != config.leds[i].id) return false;
   }
   return true;
 }
@@ -47,35 +51,26 @@ void PlaceConfiguredDevices(State& state, const Config& config) {
   state.analog_input_count = config.analog_inputs.size();
   state.encoder_count = config.encoders.size();
   state.pwm_output_count = config.pwm_outputs.size();
+  state.led_count = config.leds.size();
   state.health.can_bus_count = static_cast<uint8_t>(CanBuses(config).count);
-  for (std::size_t i = 0; i < config.motors.size(); ++i) {
+  for (std::size_t i = 0; i < config.motors.size(); ++i)
     state.motors[i].id = config.motors[i].id;
-  }
-  for (std::size_t i = 0; i < config.sensors.size(); ++i) {
+  for (std::size_t i = 0; i < config.sensors.size(); ++i)
     state.sensors[i].id = config.sensors[i].id;
-  }
-  for (std::size_t i = 0; i < config.digital_inputs.size(); ++i) {
+  for (std::size_t i = 0; i < config.digital_inputs.size(); ++i)
     state.digital_inputs[i].id = config.digital_inputs[i].id;
-  }
-  for (std::size_t i = 0; i < config.digital_outputs.size(); ++i) {
+  for (std::size_t i = 0; i < config.digital_outputs.size(); ++i)
     state.digital_outputs[i].id = config.digital_outputs[i].id;
-  }
-  for (std::size_t i = 0; i < config.analog_inputs.size(); ++i) {
+  for (std::size_t i = 0; i < config.analog_inputs.size(); ++i)
     state.analog_inputs[i].id = config.analog_inputs[i].id;
-  }
-  for (std::size_t i = 0; i < config.encoders.size(); ++i) {
+  for (std::size_t i = 0; i < config.encoders.size(); ++i)
     state.encoders[i].id = config.encoders[i].id;
-  }
-  for (std::size_t i = 0; i < config.pwm_outputs.size(); ++i) {
+  for (std::size_t i = 0; i < config.pwm_outputs.size(); ++i)
     state.pwm_outputs[i].id = config.pwm_outputs[i].id;
-  }
+  for (std::size_t i = 0; i < config.leds.size(); ++i)
+    state.leds[i].id = config.leds[i].id;
 }
 
-// A State no Backend::Read filled: the gateway reads no device while a
-// configure runs or after one failed, and none under a new configuration
-// before its first Read. Every motor and CAN-sensor sample is invalid with zero
-// measurements (MarkInvalid); every RIO device sample and the health sample
-// is invalid, its value as last read.
 void MarkUnread(State& state) {
   for (auto& m : state.motors) MarkInvalid(m);
   for (auto& sensor : state.sensors) MarkInvalid(sensor);
@@ -84,6 +79,7 @@ void MarkUnread(State& state) {
   for (auto& input : state.analog_inputs) input.valid = false;
   for (auto& encoder : state.encoders) encoder.valid = false;
   for (auto& output : state.pwm_outputs) output.valid = false;
+  for (auto& led : state.leds) led.valid = false;
   state.health.valid = false;
   state.health.can_bus = {};
 }
@@ -223,6 +219,10 @@ Gateway::RestoreTimer& Gateway::RestoreTimerOf(uint16_t id) {
   for (std::size_t i = 0; i < config_.sensors.size(); ++i) {
     if (config_.sensors[i].id == id) return restore_timers_[kMaxMotors + i];
   }
+  for (std::size_t i = 0; i < config_.leds.size(); ++i) {
+    if (config_.leds[i].id == id)
+      return restore_timers_[kMaxMotors + kMaxSensors + i];
+  }
   return restore_timers_.back();
 }
 
@@ -254,10 +254,13 @@ void Gateway::MaskUnavailable() {
     if (DeviceUnavailable(config_.sensors[i].id))
       state_.sensors[i].valid = false;
   }
+  for (std::size_t i = 0; i < config_.leds.size(); ++i) {
+    if (DeviceUnavailable(config_.leds[i].id)) state_.leds[i].valid = false;
+  }
   for (std::size_t i = 0; i < config_.motors.size(); ++i) {
     const auto& motor = config_.motors[i];
     if (DeviceUnavailable(motor.id) ||
-        (motor.feedback == Feedback::kRemoteCANcoder &&
+        (UsesCANcoder(motor.feedback) &&
          DeviceUnavailable(motor.feedback_sensor_id))) {
       MaskMotor(i);
     }
@@ -371,6 +374,12 @@ void Gateway::PollResets() {
         if (std::find(restoring_ids_.begin(), restoring_ids_.end(),
                       config_.sensors[i].id) != restoring_ids_.end()) {
           state_.sensors[i].valid = false;
+        }
+      }
+      for (std::size_t i = 0; i < config_.leds.size(); ++i) {
+        if (std::find(restoring_ids_.begin(), restoring_ids_.end(),
+                      config_.leds[i].id) != restoring_ids_.end()) {
+          state_.leds[i].valid = false;
         }
       }
       for (std::size_t i = 0; i < config_.motors.size(); ++i) {
@@ -538,11 +547,14 @@ void Gateway::FindPositionJumps(std::vector<uint16_t>& reset_ids) {
 // long the reads failed.
 void ReplaceNonFinite(State& state) {
   const auto finite = [](double x) { return std::isfinite(x); };
+  const auto finite_f32 = [](double x) {
+    return std::isfinite(x) && std::isfinite(static_cast<float>(x));
+  };
   const std::size_t motors =
       std::min<std::size_t>(state.motor_count, state.motors.size());
   for (std::size_t i = 0; i < motors; ++i) {
     auto& m = state.motors[i];
-    if (!finite(m.position_rot) || !finite(m.velocity_rps)) MarkInvalid(m);
+    if (!finite(m.position_rot) || !finite_f32(m.velocity_rps)) MarkInvalid(m);
     for (double* x : {&m.voltage, &m.stator_current_a, &m.temperature_c,
                       &m.supply_current_a}) {
       if (!finite(*x)) *x = 0;
@@ -552,7 +564,8 @@ void ReplaceNonFinite(State& state) {
       std::min<std::size_t>(state.sensor_count, state.sensors.size());
   for (std::size_t i = 0; i < sensors; ++i) {
     auto& sensor = state.sensors[i];
-    if (!finite(sensor.position_rot) || !finite(sensor.velocity_rps)) {
+    if (!finite(sensor.position_rot) || !finite_f32(sensor.velocity_rps) ||
+        !finite_f32(sensor.pitch_rot) || !finite_f32(sensor.roll_rot)) {
       MarkInvalid(sensor);
     }
   }
@@ -566,7 +579,7 @@ void ReplaceNonFinite(State& state) {
       std::min<std::size_t>(state.encoder_count, state.encoders.size());
   for (std::size_t i = 0; i < encoders; ++i) {
     auto& encoder = state.encoders[i];
-    if (!finite(encoder.position_rot) || !finite(encoder.velocity_rps)) {
+    if (!finite(encoder.position_rot) || !finite_f32(encoder.velocity_rps)) {
       encoder = {encoder.id, false, 0, 0, encoder.age_us};
     }
   }
@@ -574,7 +587,7 @@ void ReplaceNonFinite(State& state) {
       std::min<std::size_t>(state.pwm_output_count, state.pwm_outputs.size());
   for (std::size_t i = 0; i < pwm_outputs; ++i) {
     auto& output = state.pwm_outputs[i];
-    if (!finite(output.output)) output = {output.id, false, 0};
+    if (!finite_f32(output.output)) output = {output.id, false, 0};
   }
   if (!finite(state.health.battery_v)) {
     state.health.valid = false;
@@ -769,32 +782,27 @@ bool Gateway::Accept(const Command& c, uint64_t sequence, uint64_t now) {
       return false;
     }
     requests[i] = r;
+    const double ff_limit =
+        IsTorqueCurrentMode(r.mode) ? m.max_torque_current_a : m.max_voltage;
     const bool invalid =
         (r.mode != Mode::kNeutral && !may_drive(i)) ||
         !std::isfinite(r.demand) || !std::isfinite(r.feedforward_v) ||
-        std::abs(r.feedforward_v) > m.max_voltage ||
+        std::abs(r.feedforward_v) > ff_limit ||
         (r.mode == Mode::kDutyCycle && std::abs(r.demand) > 1) ||
         (r.mode == Mode::kVoltage && std::abs(r.demand) > m.max_voltage) ||
-        (r.mode == Mode::kVelocity &&
-         std::abs(r.demand) > m.max_velocity_rps) ||
-        ((r.mode == Mode::kPosition || r.mode == Mode::kMotionMagic) &&
-         m.soft_limits &&
+        (IsVelocityMode(r.mode) && std::abs(r.demand) > m.max_velocity_rps) ||
+        (IsPositionMode(r.mode) && m.soft_limits &&
          (r.demand < m.reverse_limit_rot || r.demand > m.forward_limit_rot)) ||
-        // TorqueCurrentFOC: the mode's whole rule, feedforward included
-        // (gate.h); it holds whatever the config.
-        (r.mode == Mode::kTorqueCurrent && !TorqueCurrentAllowed(m, r)) ||
-        ((r.mode == Mode::kNeutral || r.mode == Mode::kDutyCycle ||
-          r.mode == Mode::kVoltage) &&
-         r.feedforward_v != 0);
+        (IsTorqueCurrentMode(r.mode) && !TorqueCurrentAllowed(m, r)) ||
+        (!IsClosedLoopMode(r.mode) && r.feedforward_v != 0);
     if (invalid) requests[i] = MotorRequest{m.id, Mode::kNeutral, 0, 0, 0};
   }
-  // Resolve followers after every master has been sanitized, independent of
-  // manifest order (gate.h). Invalid local/remote feedback or an invalid
-  // master demand must neutralize its followers in the same transaction.
+  // Resolve followers after every master has been sanitized (gate.h).
   ResolveFollowers({config_.motors.data(), c.count}, {requests.data(), c.count},
                    may_drive);
   if (c.digital_output_count != config_.digital_outputs.size() ||
-      c.pwm_output_count != config_.pwm_outputs.size()) {
+      c.pwm_output_count != config_.pwm_outputs.size() ||
+      c.led_count != config_.leds.size()) {
     ++state_.counters.rejected_command_count;
     return false;
   }
@@ -804,8 +812,6 @@ bool Gateway::Accept(const Command& c, uint64_t sequence, uint64_t now) {
       return false;
     }
   }
-  // Off is applied as off whatever its output (decode admits only +0.0); a
-  // pulse must be finite and within [-1, 1].
   for (std::size_t i = 0; i < c.pwm_output_count; ++i) {
     const auto& p = c.pwm_outputs[i];
     if (p.id != config_.pwm_outputs[i].id || p.mode > kLastPwmMode ||
@@ -815,26 +821,46 @@ bool Gateway::Accept(const Command& c, uint64_t sequence, uint64_t now) {
       return false;
     }
   }
+  constexpr uint32_t kOnboardLedCount = 8;
+  constexpr float kMaxLedRateHz = 1000.0f;
+  for (std::size_t i = 0; i < c.led_count; ++i) {
+    const auto& l = c.leds[i];
+    const uint32_t total_leds = kOnboardLedCount + config_.leds[i].led_count;
+    const bool animated = l.mode != LedMode::kOff && l.mode != LedMode::kSolid;
+    if (l.id != config_.leds[i].id || l.mode > kLastLedMode ||
+        (l.mode != LedMode::kOff &&
+         (l.start_index >= total_leds ||
+          (l.count != 0 &&
+           static_cast<uint32_t>(l.start_index) + l.count > total_leds))) ||
+        (animated && (!std::isfinite(l.rate_hz) || l.rate_hz <= 0.0f ||
+                      l.rate_hz > kMaxLedRateHz))) {
+      ++state_.counters.rejected_command_count;
+      return false;
+    }
+  }
   for (std::size_t i = 0; i < c.count; ++i) {
     if (requests[i].mode == Mode::kNeutral && requests[i] != c.motors[i])
       ++state_.counters.neutralized_motor_count;
   }
-  // A command observing a State of total loss drives no output after the
-  // loss clears in its epoch: its motors are held (may_drive), its digital
-  // outputs go false and its PWM outputs off.
   auto digital_outputs = c.digital_outputs;
   auto pwm_outputs = c.pwm_outputs;
+  auto leds = c.leds;
+  for (std::size_t i = 0; i < c.led_count; ++i) {
+    if (leds[i].mode == LedMode::kOff || DeviceUnavailable(config_.leds[i].id))
+      leds[i] = LedRequest{leds[i].id};
+  }
   if (c.observed_time_us < outputs_drive_from_) {
-    for (std::size_t i = 0; i < c.digital_output_count; ++i) {
+    for (std::size_t i = 0; i < c.digital_output_count; ++i)
       digital_outputs[i] = DigitalOutputRequest{digital_outputs[i].id};
-    }
-    for (std::size_t i = 0; i < c.pwm_output_count; ++i) {
+    for (std::size_t i = 0; i < c.pwm_output_count; ++i)
       pwm_outputs[i] = PwmRequest{pwm_outputs[i].id};
-    }
+    for (std::size_t i = 0; i < c.led_count; ++i)
+      leds[i] = LedRequest{leds[i].id};
   }
   if (!ApplyMotors({requests.data(), c.count}) ||
       !backend_.ApplyOutputs({digital_outputs.data(), c.digital_output_count},
-                             {pwm_outputs.data(), c.pwm_output_count})) {
+                             {pwm_outputs.data(), c.pwm_output_count},
+                             {leds.data(), c.led_count})) {
     FailApply();
     return false;
   }

@@ -20,7 +20,13 @@ namespace talos::hardware {
 namespace {
 constexpr std::size_t kMaxTotalDevices =
     kMaxMotors + kMaxSensors + kMaxDigitalInputs + kMaxDigitalOutputs +
-    kMaxAnalogInputs + kMaxEncoders + kMaxPwmOutputs;
+    kMaxAnalogInputs + kMaxEncoders + kMaxPwmOutputs + kMaxLeds;
+constexpr double kCanRangeMaxThresholdM = 4.0;
+constexpr double kCanRangeMaxHysteresisM = 1.0;
+constexpr double kCanRangeMaxFovCenterDeg = 11.8;
+constexpr double kCanRangeMinFovRangeDeg = 6.75;
+constexpr double kCanRangeMaxFovRangeDeg = 27.0;
+constexpr uint16_t kMaxCandleExternalLeds = 512;
 
 bool EqualIgnoringAsciiCase(std::string_view a, std::string_view b) noexcept {
   const auto lower = [](char ch) {
@@ -101,7 +107,7 @@ bool CanBusesImpl(const Config& c, CanBusList& out, bool throw_on_error) {
   // would then be split over two slots.
   constexpr std::size_t kCanDeviceCapacity =
       decltype(Config::motors)::kCapacity +
-      decltype(Config::sensors)::kCapacity;
+      decltype(Config::sensors)::kCapacity + decltype(Config::leds)::kCapacity;
   std::array<std::pair<std::string_view, std::string_view>,
              kCanDeviceCapacity + 1>
       buses{};
@@ -144,6 +150,9 @@ bool CanBusesImpl(const Config& c, CanBusList& out, bool throw_on_error) {
   }
   for (const auto& s : c.sensors) {
     if (!add(s.bus, s.name)) return false;
+  }
+  for (const auto& l : c.leds) {
+    if (!add(l.bus, l.name)) return false;
   }
   std::array<std::string_view, kCanDeviceCapacity> others{};
   const std::size_t other_count = bus_count - 1;
@@ -211,7 +220,8 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
                    "digital outputs") &&
         count_fits(c.analog_inputs.size(), kMaxAnalogInputs, "analog inputs") &&
         count_fits(c.encoders.size(), kMaxEncoders, "encoders") &&
-        count_fits(c.pwm_outputs.size(), kMaxPwmOutputs, "PWM outputs"))) {
+        count_fits(c.pwm_outputs.size(), kMaxPwmOutputs, "PWM outputs") &&
+        count_fits(c.leds.size(), kMaxLeds, "LEDs"))) {
     return false;
   }
   // The RoboRIO loop's period, which its watchdog deadline follows.
@@ -267,7 +277,8 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
   std::size_t id_count = 0;
   std::array<std::string_view, kMaxTotalDevices> names{};
   std::size_t name_count = 0;
-  std::array<std::pair<std::string_view, int>, kMaxMotors + kMaxSensors>
+  std::array<std::pair<std::string_view, int>,
+             kMaxMotors + kMaxSensors + kMaxLeds>
       addresses{};
   std::size_t address_count = 0;
   std::array<PinOwner, kMaxDioChannel + 1> dio_owners{};
@@ -363,13 +374,77 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
 
   for (const auto& s : c.sensors) {
     if (!device("sensor", s.id, s.name, s.bus, s.can_id)) return false;
-    if (!(s.kind == SensorKind::kCANcoder || s.kind == SensorKind::kPigeon2)) {
+    if (!(s.kind == SensorKind::kCANcoder || s.kind == SensorKind::kPigeon2 ||
+          s.kind == SensorKind::kCANrange)) {
       return fail("unknown sensor kind");
     }
     if (!(std::isfinite(s.offset_rot) && s.offset_rot >= -0.5 &&
           s.offset_rot < 0.5)) {
       return refuse_key("sensor", s.name.view(), "offset_rot", s.offset_rot,
                         "is outside [-0.5, 0.5)");
+    }
+    if (!(std::isfinite(s.mount_pitch_rot) && s.mount_pitch_rot >= -0.5 &&
+          s.mount_pitch_rot < 0.5)) {
+      return refuse_key("sensor", s.name.view(), "mount_pitch_rot",
+                        s.mount_pitch_rot, "is outside [-0.5, 0.5)");
+    }
+    if (!(std::isfinite(s.mount_roll_rot) && s.mount_roll_rot >= -0.5 &&
+          s.mount_roll_rot < 0.5)) {
+      return refuse_key("sensor", s.name.view(), "mount_roll_rot",
+                        s.mount_roll_rot, "is outside [-0.5, 0.5)");
+    }
+    if (!(Positive(s.proximity_threshold_m) &&
+          s.proximity_threshold_m <= kCanRangeMaxThresholdM)) {
+      return refuse_key("sensor", s.name.view(), "proximity_threshold_m",
+                        s.proximity_threshold_m, "is outside (0, 4]");
+    }
+    if (!(std::isfinite(s.proximity_hysteresis_m) &&
+          s.proximity_hysteresis_m >= 0.0 &&
+          s.proximity_hysteresis_m <= kCanRangeMaxHysteresisM &&
+          s.proximity_hysteresis_m < s.proximity_threshold_m)) {
+      return refuse_key("sensor", s.name.view(), "proximity_hysteresis_m",
+                        s.proximity_hysteresis_m,
+                        "must be in [0, 1] and below proximity_threshold_m");
+    }
+    if (!(std::isfinite(s.min_signal_strength) &&
+          s.min_signal_strength >= 0.0)) {
+      return refuse_key("sensor", s.name.view(), "min_signal_strength",
+                        s.min_signal_strength, "must be finite and >= 0");
+    }
+    if (!(std::isfinite(s.fov_center_x_deg) &&
+          std::abs(s.fov_center_x_deg) <= kCanRangeMaxFovCenterDeg)) {
+      return refuse_key("sensor", s.name.view(), "fov_center_x_deg",
+                        s.fov_center_x_deg, "is outside [-11.8, 11.8]");
+    }
+    if (!(std::isfinite(s.fov_center_y_deg) &&
+          std::abs(s.fov_center_y_deg) <= kCanRangeMaxFovCenterDeg)) {
+      return refuse_key("sensor", s.name.view(), "fov_center_y_deg",
+                        s.fov_center_y_deg, "is outside [-11.8, 11.8]");
+    }
+    if (!(std::isfinite(s.fov_range_x_deg) &&
+          s.fov_range_x_deg >= kCanRangeMinFovRangeDeg &&
+          s.fov_range_x_deg <= kCanRangeMaxFovRangeDeg)) {
+      return refuse_key("sensor", s.name.view(), "fov_range_x_deg",
+                        s.fov_range_x_deg, "is outside [6.75, 27]");
+    }
+    if (!(std::isfinite(s.fov_range_y_deg) &&
+          s.fov_range_y_deg >= kCanRangeMinFovRangeDeg &&
+          s.fov_range_y_deg <= kCanRangeMaxFovRangeDeg)) {
+      return refuse_key("sensor", s.name.view(), "fov_range_y_deg",
+                        s.fov_range_y_deg, "is outside [6.75, 27]");
+    }
+  }
+  for (const auto& l : c.leds) {
+    if (!device("LED", l.id, l.name, l.bus, l.can_id)) return false;
+    if (l.strip_type > LedStripType::kBrgw) return fail("unknown strip type");
+    if (!(std::isfinite(l.brightness) && l.brightness >= 0.0 &&
+          l.brightness <= 1.0)) {
+      return refuse_key("LED", l.name.view(), "brightness", l.brightness,
+                        "is outside [0, 1]");
+    }
+    if (l.led_count > kMaxCandleExternalLeds) {
+      return refuse_key("LED", l.name.view(), "led_count", l.led_count,
+                        "is outside [0, 512]");
     }
   }
   for (const auto& m : c.motors) {
@@ -385,6 +460,30 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
       }
       if (master->master_id != 0) {
         return fail("follower chains are not supported");
+      }
+    }
+    if (!(m.controller == ControllerKind::kTalonFX ||
+          m.controller == ControllerKind::kTalonFXS)) {
+      return fail("unknown controller kind");
+    }
+    if (m.motor_arrangement > MotorArrangement::kVortexJst) {
+      return fail("unknown motor arrangement");
+    }
+    if (m.controller == ControllerKind::kTalonFX &&
+        m.motor_arrangement != MotorArrangement::kNone) {
+      return fail("TalonFX cannot set motor_arrangement");
+    }
+    if (m.controller == ControllerKind::kTalonFXS) {
+      if (m.motor_arrangement == MotorArrangement::kNone) {
+        return fail("TalonFXS requires motor_arrangement");
+      }
+      if (m.foc) return fail("TalonFXS does not support foc");
+      if (m.max_torque_current_a > 0) {
+        return fail("TalonFXS does not support max_torque_current_a");
+      }
+      if (m.motor_arrangement == MotorArrangement::kBrushedDc &&
+          FeedbackNeedsPro(m.feedback)) {
+        return fail("brushed TalonFXS cannot use FusedCANcoder/SyncCANcoder");
       }
     }
     if (!(m.master_id == 0 || !m.foc)) return fail("a follower cannot set foc");
@@ -477,6 +576,12 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
       return refuse("jerk_rps3", m.jerk_rps3,
                     "must be a finite number, 0 or more");
     }
+    if (!Positive(m.motion_magic_expo_kv)) {
+      return refuse("motion_magic_expo_kv", m.motion_magic_expo_kv, kAboveZero);
+    }
+    if (!Positive(m.motion_magic_expo_ka)) {
+      return refuse("motion_magic_expo_ka", m.motion_magic_expo_ka, kAboveZero);
+    }
     if (!(std::isfinite(m.reverse_limit_rot) &&
           std::isfinite(m.forward_limit_rot) &&
           m.reverse_limit_rot < m.forward_limit_rot)) {
@@ -517,11 +622,10 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
         return fail("unknown gravity type");
       }
     }
-    if (!(m.feedback == Feedback::kRotor ||
-          m.feedback == Feedback::kRemoteCANcoder)) {
+    if (!(m.feedback == Feedback::kRotor || UsesCANcoder(m.feedback))) {
       return fail("unknown feedback source");
     }
-    if (m.feedback == Feedback::kRemoteCANcoder) {
+    if (UsesCANcoder(m.feedback)) {
       std::size_t sensor_index = c.sensors.size();
       for (std::size_t si = 0; si < c.sensors.size(); ++si) {
         const auto& s = c.sensors[si];
@@ -650,9 +754,12 @@ uint64_t HashConfig(const Config& c) noexcept {
   h.Add(c.analog_inputs.size());
   h.Add(c.encoders.size());
   h.Add(c.pwm_outputs.size());
+  h.Add(c.leds.size());
   for (const auto& m : c.motors) {
     h.Add(m.id);
     h.Text(m.name);
+    h.Add(static_cast<uint8_t>(m.controller));
+    h.Add(static_cast<uint8_t>(m.motor_arrangement));
     h.Add(m.can_id);
     h.Text(m.bus);
     h.Add(m.inverted);
@@ -676,6 +783,8 @@ uint64_t HashConfig(const Config& c) noexcept {
     h.Number(m.cruise_velocity_rps);
     h.Number(m.acceleration_rps2);
     h.Number(m.jerk_rps3);
+    h.Number(m.motion_magic_expo_kv);
+    h.Number(m.motion_magic_expo_ka);
     for (const auto& g : m.slots) {
       for (double x : {g.p, g.i, g.d, g.s, g.v, g.a, g.g}) h.Number(x);
       h.Add(static_cast<uint8_t>(g.gravity_type));
@@ -691,6 +800,15 @@ uint64_t HashConfig(const Config& c) noexcept {
     h.Text(s.bus);
     h.Add(s.inverted);
     h.Number(s.offset_rot);
+    h.Number(s.mount_pitch_rot);
+    h.Number(s.mount_roll_rot);
+    h.Number(s.proximity_threshold_m);
+    h.Number(s.proximity_hysteresis_m);
+    h.Number(s.min_signal_strength);
+    h.Number(s.fov_center_x_deg);
+    h.Number(s.fov_center_y_deg);
+    h.Number(s.fov_range_x_deg);
+    h.Number(s.fov_range_y_deg);
   }
   for (const auto& di : c.digital_inputs) {
     h.Add(di.id);
@@ -720,6 +838,15 @@ uint64_t HashConfig(const Config& c) noexcept {
     h.Add(pwm.id);
     h.Text(pwm.name);
     h.Add(pwm.channel);
+  }
+  for (const auto& l : c.leds) {
+    h.Add(l.id);
+    h.Text(l.name);
+    h.Add(l.can_id);
+    h.Text(l.bus);
+    h.Add(static_cast<uint8_t>(l.strip_type));
+    h.Number(l.brightness);
+    h.Add(l.led_count);
   }
   return h.value;
 }

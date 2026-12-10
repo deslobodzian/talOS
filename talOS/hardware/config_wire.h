@@ -142,14 +142,16 @@ ConfigChunkHeader DecodeConfigChunkHeader(const uint8_t* in);
 // also carry a two-byte length; the remaining sizes mirror SerializeConfig.
 inline constexpr std::size_t kMaxConfigTextBytes = 2 + 63;
 inline constexpr std::size_t kMaxSerializedConfigSize =
-    17 + 7 * 2 + kMaxMotors * (286 + 2 * kMaxConfigTextBytes) +
-    kMaxSensors * (16 + 2 * kMaxConfigTextBytes) +
+    17 + 8 * 2 + kMaxMotors * (304 + 2 * kMaxConfigTextBytes) +
+    kMaxSensors * (88 + 2 * kMaxConfigTextBytes) +
     (kMaxDigitalInputs + kMaxDigitalOutputs + kMaxAnalogInputs +
      kMaxPwmOutputs) *
         (6 + kMaxConfigTextBytes) +
-    kMaxEncoders * (27 + kMaxConfigTextBytes);
-static_assert(kMaxSerializedConfigSize == 10227,
-              "Serialized config maximum changed; update docs/DATA_FLOW.md");
+    kMaxEncoders * (27 + kMaxConfigTextBytes) +
+    kMaxLeds * (17 + 2 * kMaxConfigTextBytes);
+static_assert(
+    kMaxSerializedConfigSize == 13411,
+    "Serialized config maximum changed; update tools/data_flow_sizes_test.cc");
 inline constexpr std::size_t kMaxConfigChunkData =
     protocol::kMaxPayloadSize - sizeof(ConfigChunkHeader);
 // A custom payload budget may leave only one data byte per chunk.

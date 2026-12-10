@@ -102,7 +102,7 @@ enum class LogKind : uint8_t {
   kBrownout,        // flag = active, a = battery volts
   kApplyControl,    // control send failed/recovered (flag = failed)
   kNeutralSend,     // NeutralOut send failing/recovered (flag = failed)
-  kDeviceReset,     // device reset latched (flag = sensor)
+  kDeviceReset,     // device reset latched (flag = sensor, value = 1 for led)
   kCanBusStatus,    // text only; index = bus * 2 + (recovered ? 1 : 0)
   kMessage,         // text only; index is a RioMessage (below)
   kCount,
@@ -141,7 +141,7 @@ class RioLog {
   using Sink = std::function<void(std::string_view line)>;
   static constexpr std::size_t kCapacity = 256;
   static constexpr uint64_t kWindowUs = 1'000'000;
-  static constexpr std::size_t kKeysPerKind = 32;
+  static constexpr std::size_t kKeysPerKind = 48;
 
   // Lines go to `sink` (default: stderr, each prefixed with ConsoleTime of
   // its writing, within one 20 ms drain of the event unless the logger
@@ -260,7 +260,7 @@ enum RioMessage : uint16_t {
   // PhoenixBackendRecovery.cpp: a Pro licence refusal, one key per motor slot,
   // from here to kRioMessageEnd.
   kProLicenceRefusedMessage,
-  kRioMessageEnd = kProLicenceRefusedMessage + 16,
+  kRioMessageEnd = kProLicenceRefusedMessage + 20,
 };
 static_assert(kRioMessageEnd <= RioLog::kKeysPerKind);
 static_assert(kConfigureFailedMessage == 0 && kSocketMessage == 1 &&

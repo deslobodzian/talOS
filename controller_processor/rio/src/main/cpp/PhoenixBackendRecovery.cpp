@@ -26,6 +26,8 @@ using talos::rio::phoenix_internal::PhaseTimer;
 
 static_assert(kProLicenceRefusedMessage + hw::kMaxMotors <=
               talos::rio::kRioMessageEnd);
+static_assert(hw::kMaxMotors + hw::kMaxSensors + hw::kMaxLeds <=
+              talos::rio::RioLog::kKeysPerKind);
 
 // Logs an exception from BeginRestoreAfterReset() or PollRestore() without
 // heap allocation on the SCHED_FIFO loop thread or letting any exception
@@ -53,7 +55,7 @@ std::optional<bool> PhoenixBackend::ReadProLicence(
   } else if (is_simulation_) {
     licensed = true;
   } else {
-    auto& signal = motors_[index]->GetIsProLicensed(false);
+    auto& signal = MotorTalon(index)->GetIsProLicensed(false);
     status = signal.WaitForUpdate(kProLicenceWaitTimeout).GetStatus();
     if (status.IsOK()) licensed = signal.GetValue();
   }
@@ -83,8 +85,14 @@ void PhoenixBackend::RefuseProLicence(std::size_t index, bool record_error) {
   // and a two-digit CAN id, the line up to the message takes 123 bytes
   // ("[phoenix] config failed for '<name>' on bus '<bus>' CAN <id> during
   // check_pro_license (vendor status 0): "), so each message stays within
-  // 36: the follower's 33, the motor's own 31.
-  refuse(index, "foc needs a Phoenix Pro licence");
+  // 36: the follower's 33, the motor's own 31-32.
+  const std::string reason =
+      !master.foc && hw::FeedbackNeedsPro(master.feedback)
+          ? (master.feedback == hw::Feedback::kFusedCANcoder
+                 ? "fused CANcoder needs Pro licence"
+                 : "sync CANcoder needs Pro licence")
+          : "foc needs a Phoenix Pro licence";
+  refuse(index, reason);
   for (std::size_t i = 0; i < config_.motors.size(); ++i) {
     if (config_.motors[i].master_id == master.id && !licence_refused_[i])
       refuse(i, "master " + master.name + " unlicensed");
@@ -127,7 +135,7 @@ bool PhoenixBackend::PollDeviceResets(std::vector<uint16_t>& reset_ids) {
   reset_ids.clear();
   for (std::size_t i = 0; i < motors_.size() && i < config_.motors.size();
        ++i) {
-    if (has_reset(*motors_[i])) {
+    if (has_reset(*MotorDevice(i))) {
       const auto& motor = config_.motors[i];
       reset_ids.push_back(motor.id);
       talos::rio::LogEvent event;
@@ -142,9 +150,7 @@ bool PhoenixBackend::PollDeviceResets(std::vector<uint16_t>& reset_ids) {
   }
   for (std::size_t i = 0; i < sensors_.size() && i < config_.sensors.size();
        ++i) {
-    const bool reset = sensors_[i].encoder ? has_reset(*sensors_[i].encoder)
-                                           : has_reset(*sensors_[i].imu);
-    if (reset) {
+    if (has_reset(*sensors_[i].device())) {
       const auto& sensor = config_.sensors[i];
       reset_ids.push_back(sensor.id);
       talos::rio::LogEvent event;
@@ -156,6 +162,21 @@ bool PhoenixBackend::PollDeviceResets(std::vector<uint16_t>& reset_ids) {
       event.can_id = sensor.can_id;
       event.SetName(sensor.name);
       event.SetBus(sensor.bus);
+      log_->Post(event);
+    }
+  }
+  for (std::size_t i = 0; i < leds_.size() && i < config_.leds.size(); ++i) {
+    if (has_reset(*leds_[i])) {
+      const auto& led = config_.leds[i];
+      reset_ids.push_back(led.id);
+      talos::rio::LogEvent event;
+      event.kind = talos::rio::LogKind::kDeviceReset;
+      event.index = static_cast<uint16_t>(hw::kMaxMotors + hw::kMaxSensors + i);
+      event.value = 1;
+      event.id = led.id;
+      event.can_id = led.can_id;
+      event.SetName(led.name);
+      event.SetBus(led.bus);
       log_->Post(event);
     }
   }
@@ -180,12 +201,16 @@ void PhoenixBackend::BeginRestoreAfterReset(std::span<const uint16_t> ids) {
     for (const auto& motor : config_.motors) {
       if (!restoring_contains(motor.id) &&
           ((motor.master_id != 0 && restoring_contains(motor.master_id)) ||
-           (motor.feedback == hw::Feedback::kRemoteCANcoder &&
+           (hw::UsesCANcoder(motor.feedback) &&
             restoring_contains(motor.feedback_sensor_id))) &&
           restoring_ids_.size() < restoring_ids_.capacity()) {
         restoring_ids_.push_back(motor.id);
       }
     }
+  }
+  for (std::size_t i = 0; i < config_.leds.size() && i < applied_leds_.size();
+       ++i) {
+    if (restoring_contains(config_.leds[i].id)) applied_leds_[i].reset();
   }
   for (const uint16_t id : restoring_ids_) {
     if (std::find(unavailable_.begin(), unavailable_.end(), id) ==
@@ -194,7 +219,8 @@ void PhoenixBackend::BeginRestoreAfterReset(std::span<const uint16_t> ids) {
       unavailable_.push_back(id);
     }
   }
-  hw::FixedVector<uint16_t, hw::kMaxMotors + hw::kMaxSensors> worker_ids;
+  hw::FixedVector<uint16_t, hw::kMaxMotors + hw::kMaxSensors + hw::kMaxLeds>
+      worker_ids;
   for (const uint16_t id : restoring_ids_) {
     if (worker_ids.size() < worker_ids.capacity()) worker_ids.push_back(id);
   }

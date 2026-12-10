@@ -8,6 +8,10 @@
 namespace talos::rio::phoenix_internal {
 
 inline constexpr uint64_t kNsPerUs = 1'000;
+// CANrange's ShortRange100Hz ToF mode measures at 100 Hz; capping its status
+// signal update frequency here avoids redundant CAN frames and aligns
+// NoteLateness with its physical measurement period.
+inline constexpr double kCanRangeSignalMaxHz = 100.0;
 
 // One clock_gettime(CLOCK_MONOTONIC) per phase boundary of the tick.
 inline uint64_t NowNs() {

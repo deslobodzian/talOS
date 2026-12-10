@@ -29,9 +29,12 @@ if not hasattr(lib, "talos_sim_create"):
                           "depend on //talOS/python:testing")
 
 _NS = 1e9
+_DEFAULT_CANRANGE_SIGNAL_STRENGTH = 5000.0
 
 MotorRequest = collections.namedtuple("MotorRequest",
                                       "mode demand ff_volts slot")
+LedRequest = collections.namedtuple(
+    "LedRequest", "mode r g b w start_index count rate_hz brightness")
 
 # One joystick for SimHardware.set_driver_station: axes in [-1, 1], the
 # pressed buttons by their 1-based numbers (button_count defaults to the
@@ -350,6 +353,16 @@ class SimHardware:
         self._set(lib.talos_sim_hardware_set_gyro, node, device, yaw, yaw_rate,
                   yaw_age_us, yaw_rate_age_us)
 
+    def set_gyro_attitude(self, node, device, pitch_rot, roll_rot):
+        self._set(lib.talos_sim_hardware_set_gyro_attitude, node, device,
+                  pitch_rot, roll_rot)
+
+    def set_canrange(self, node, device, distance_m, detected,
+                     signal_strength=_DEFAULT_CANRANGE_SIGNAL_STRENGTH,
+                     std_dev_m=0.0):
+        self._set(lib.talos_sim_hardware_set_canrange, node, device,
+                  distance_m, bool(detected), signal_strength, std_dev_m)
+
     def set_gateway_clock(self, offset=0.0, latency=0.0):
         """From now on the gateway clock reads sim time + `offset` seconds,
         and each state, and the Driver Station packet sent with it, is
@@ -479,6 +492,10 @@ class SimHardware:
         carried it."""
         return self._pwm(lib.talos_sim_hardware_pwm, node, device)
 
+    def led(self, node, device):
+        """Last explicitly requested CANdle LedRequest (OFF before any)."""
+        return self._led(lib.talos_sim_hardware_led, node, device)
+
     def applied_motor(self, node, device):
         """Applied (mode, demand, ff_volts, slot), after expiry/neutral gates."""
         return self._motor(lib.talos_sim_hardware_applied_motor, node, device)
@@ -493,11 +510,22 @@ class SimHardware:
         stop() or a non-finite set."""
         return self._pwm(lib.talos_sim_hardware_applied_pwm, node, device)
 
+    def applied_led(self, node, device):
+        """Applied CANdle LedRequest, OFF on expiry, omission or disable."""
+        return self._led(lib.talos_sim_hardware_applied_led, node, device)
+
     def _motor(self, function, node, device):
         out = _abi.MotorRequest()
         self._set(function, node, device, out)
         return MotorRequest(talos.Mode(out.mode), out.demand, out.ff_volts,
                             out.slot)
+
+    def _led(self, function, node, device):
+        out = _abi.LedRequest()
+        self._set(function, node, device, out)
+        return LedRequest(
+            talos.LedMode(out.mode), out.r, out.g, out.b, out.w,
+            out.start_index, out.count, out.rate_hz, out.brightness)
 
     def _digital_output(self, function, node, device):
         return _abi.boolean(function(

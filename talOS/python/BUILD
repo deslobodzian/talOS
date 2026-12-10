@@ -12,6 +12,7 @@ py_library(
     srcs = [
         "talos/__init__.py",
         "talos/_abi.py",
+        "talos/_dynamic_actions.py",
         "talos/_messages.py",
         "talos/devices.py",
     ],
@@ -205,6 +206,7 @@ py_test(
     ],
     env = {
         "TALOS_ABI_DEVICES": "$(rlocationpath talos/devices.py)",
+        "TALOS_ABI_DYNAMIC_ACTIONS": "$(rlocationpath talos/_dynamic_actions.py)",
         "TALOS_ABI_HEADER": "$(rlocationpath //talOS/node_api:node_api.h)",
         "TALOS_ABI_INIT": "$(rlocationpath talos/__init__.py)",
         "TALOS_ABI_MECHANISMS": "$(rlocationpath talos/mechanisms.py)",
@@ -277,6 +279,19 @@ py_test(
         "//talOS/msgs:geometry_py",
         "@rules_python//python/runfiles",
     ],
+)
+
+py_test(
+    name = "phoenix6_devices_test",
+    size = "small",
+    srcs = ["phoenix6_devices_test.py"],
+    legacy_create_init = False,
+    # ctypes cannot initialize sanitizer runtimes inside the Python host.
+    tags = [
+        "no_asan",
+        "no_tsan",
+    ],
+    deps = [":testing"],
 )
 
 py_test(

@@ -106,6 +106,7 @@ struct SubsystemTracker {
   std::vector<uint16_t> motor_slots;
   std::vector<uint16_t> digital_output_slots;
   std::vector<uint16_t> pwm_output_slots;
+  std::vector<uint16_t> led_slots;
 };
 
 struct HardwareNode::Impl {
@@ -217,6 +218,7 @@ struct HardwareNode::Impl {
   std::unordered_map<uint16_t, uint16_t> motor_index_;
   std::unordered_map<uint16_t, uint16_t> digital_output_index_;
   std::unordered_map<uint16_t, uint16_t> pwm_output_index_;
+  std::unordered_map<uint16_t, uint16_t> led_index_;
 
   event::Manifest introspection_manifest_;
   // Declared before log_, so the registry row outlives LogWriter's thread

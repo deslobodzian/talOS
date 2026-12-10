@@ -127,6 +127,10 @@ HardwareNode::HardwareNode(config::RobotConfig robot_config,
   for (std::size_t i = 0; i < s.config_.pwm_outputs.size(); ++i) {
     s.full_cmd_.pwm_outputs[i] = PwmRequest{.id = s.config_.pwm_outputs[i].id};
   }
+  s.full_cmd_.led_count = static_cast<uint16_t>(s.config_.leds.size());
+  for (std::size_t i = 0; i < s.config_.leds.size(); ++i) {
+    s.full_cmd_.leds[i] = LedRequest{.id = s.config_.leds[i].id};
+  }
 
   // Setup subsystem trackers. Input-only subsystems own no actuators, so they
   // publish nothing under kRequestTopicPrefix and have nothing to neutralize.
@@ -215,6 +219,7 @@ void HardwareNode::Impl::IndexActuators() {
   index(digital_output_index_, full_cmd_.digital_outputs,
         full_cmd_.digital_output_count);
   index(pwm_output_index_, full_cmd_.pwm_outputs, full_cmd_.pwm_output_count);
+  index(led_index_, full_cmd_.leds, full_cmd_.led_count);
 
   const auto slots = [](std::vector<uint16_t>& out, const auto& table,
                         const std::vector<uint16_t>& ids) {
@@ -231,6 +236,7 @@ void HardwareNode::Impl::IndexActuators() {
           tracker.devices.digital_outputs);
     slots(tracker.pwm_output_slots, pwm_output_index_,
           tracker.devices.pwm_outputs);
+    slots(tracker.led_slots, led_index_, tracker.devices.leds);
   }
 }
 

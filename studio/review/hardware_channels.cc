@@ -58,6 +58,10 @@ std::optional<int> RequestModeAt(std::string_view prefix,
     return ModeNamed(name, talos::hardware::kLastPwmMode,
                      &talos::launcher::PwmModeName);
   }
+  if (IsElementOf(prefix, "leds")) {
+    return ModeNamed(name, talos::hardware::kLastLedMode,
+                     &talos::launcher::LedModeName);
+  }
   return std::nullopt;
 }
 

@@ -1,27 +1,8 @@
 #pragma once
 
-// Physics-backed simulation backend for software tests.
-//
-// Two backends, two jobs:
-//   SimBackend (sim_backend.h) ....... ideal actuators for fast logic tests.
-//     Velocity/position demands apply instantly; zero gains still move.
-//   PhysicsSimBackend (this file) .... believability for PID, gearing,
-//     direction, and limit checks. Demands pass through an emulated
-//     controller voltage first; zero gains yield ~0 V and a stalled rotor,
-//     and nothing teleports.
-//
-// Physics is driven by controller voltage output. Closed-loop modes emulate a
-// TalonFX-style P+FF loop producing volts from the configured gain slot; the
-// volts drive the physical CCW+ rotor (or an attached ExternalPlant such as
-// MuJoCo, while this backend stays the controller and electrical model), and
-// positions/velocities report back in mechanism units (REQ-DEV-47).
-//
-// Explicit sim clock, deterministic stepping: Read() derives dt from
-// state.sample_time_us deltas (capped at kMaxReadStepUs without a plant, or
-// rounded to whole plant steps with one), and Step() advances without a
-// Gateway. No wall-clock or non-deterministic randomness is consulted anywhere
-// (opt-in noise/jitter uses an explicit seeded SplitMix64 PRNG, REQ-DEV-55).
-// The GradleRIO build excludes sim_* headers (see build.gradle).
+// Physics-backed simulation backend for software tests (GradleRIO excludes
+// sim_* headers; see build.gradle). Explicit sim clock, deterministic stepping,
+// TalonFX/TalonFXS P+FF + TorqueCurrentFOC + Motion Magic/Expo emulation.
 
 #include <array>
 #include <cstddef>
@@ -91,6 +72,7 @@ class PhysicsSimBackend final : public SimBackendBase {
 
   bool GetDigitalOutput(uint16_t id) const;
   PwmRequest GetPwm(uint16_t id) const;
+  LedRequest GetLed(uint16_t id) const;
 
   // Backend interface. With a plant attached, Configure also binds it and
   // refuses incompatible chains, specs, step_us, duplicate world inputs, or a
@@ -118,6 +100,9 @@ class PhysicsSimBackend final : public SimBackendBase {
   void UnfreezeFeedback(uint16_t motor_id);
   void SetMotorConnected(uint16_t motor_id, bool connected);
   void SetSensorConnected(uint16_t sensor_id, bool connected);
+  void SetLedConnected(uint16_t led_id, bool connected);
+  void SetCanRange(uint16_t sensor_id, double distance_m, bool detected,
+                   double signal_strength = 5000.0, double std_dev_m = 0.0);
   void SetSupplyVoltage(double volts);
   double supply_voltage() const { return supply_v_; }
   void SetPowerHealth(double battery_v, bool brownout);
@@ -126,6 +111,7 @@ class PhysicsSimBackend final : public SimBackendBase {
   // Explicit reported-gyro overrides (rot/s); does not move physical truth_.
   void SetChassisYawRate(double yaw_rate_rps);
   void SetGyro(double yaw_rot, double yaw_rate_rps);
+  void SetGyroAttitude(double pitch_rot, double roll_rot);
   // Override inferred placement, or register arbitrarily named module pairs.
   void SetSwerveModuleGeometry(uint16_t drive_id, uint16_t steer_id, double x_m,
                                double y_m);
@@ -169,6 +155,12 @@ class PhysicsSimBackend final : public SimBackendBase {
   struct ManualEncoder {
     double position_rot{};
     double velocity_rps{};
+  };
+  struct SimCanRange {
+    double distance_m{};
+    bool detected{};
+    double signal_strength{};
+    double std_dev_m{};
   };
   struct SensorReading {
     double position_rot{};
@@ -262,6 +254,10 @@ class PhysicsSimBackend final : public SimBackendBase {
   // (sim_physics_step.cc).
   static double AdvanceProfile(Profile& p, const MotorConfig& cfg, double goal,
                                double dt);
+  static double AdvanceExpoProfile(Profile& p, const MotorConfig& cfg,
+                                   double goal, double dt);
+  std::optional<double> TorqueCurrentDemandA(std::size_t i, bool profiled,
+                                             double profile_accel) const;
   void ApplyRestingBattery();
   void UpdateBrownout();
   bool OutputsNeutralizedByBrownout() const;
@@ -315,8 +311,10 @@ class PhysicsSimBackend final : public SimBackendBase {
   std::array<Profile, kMaxMotors> profiles_{};
   std::vector<Module> modules_;
   bool gyro_override_{false};
+  bool gyro_attitude_override_{false};
   bool brownout_{false};
   std::array<double, kMaxMotors> applied_volts_{};
+  std::array<double, kMaxMotors> torque_demand_a_{};
   std::array<bool, kMaxMotors> powered_{};
   std::array<bool, kMaxMotors> frozen_{};
   std::array<MotorSample, kMaxMotors> held_{};
@@ -326,11 +324,13 @@ class PhysicsSimBackend final : public SimBackendBase {
   std::array<bool, kMaxMotors> reverse_pressed_{};
   std::array<bool, kMaxSensors> sensor_connected_{};
   std::array<uint64_t, kMaxSensors> sensor_read_at_us_{};
+  std::array<bool, kMaxLeds> led_connected_{};
   std::array<int, kMaxMotors> motor_to_sensor_;
   std::array<int, kMaxSensors> sensor_driver_;
   std::unordered_map<uint16_t, bool> digital_inputs_{};
   std::unordered_map<uint16_t, double> analog_inputs_{};
   std::unordered_map<uint16_t, ManualEncoder> encoders_{};
+  std::unordered_map<uint16_t, SimCanRange> canranges_{};
   std::unordered_map<std::string, MotorType> local_motor_types_{};
   std::vector<HomeSwitch> home_switches_;
   std::vector<BoundHomeSwitch> bound_home_switches_;
@@ -365,6 +365,8 @@ class PhysicsSimBackend final : public SimBackendBase {
   double supply_v_{kSimRestingSupplyV};
   double yaw_rot_{0.0};
   double yaw_rate_rps_{0.0};
+  double pitch_rot_{0.0};
+  double roll_rot_{0.0};
   ExternalPlant* plant_{nullptr};
   bool plant_bound_{false};
   bool plant_failed_{false};

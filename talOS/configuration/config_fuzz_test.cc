@@ -296,11 +296,11 @@ type = "TalonFX"
 can_id = 1
 foc = true
 max_torque_current_a = 40.0
-supply_limit_a = 60.0
-stator_limit_a = 100.0
+supply_limit_a = 80.0
+stator_limit_a = 160.0
 max_voltage = 12.0
-max_velocity_rps = 100.0
-cruise_velocity_rps = 100.0
+max_velocity_rps = 130.0
+cruise_velocity_rps = 130.0
 acceleration_rps2 = 200.0
 jerk_rps3 = 0.0
 slot0 = { p = 1.0, gravity_type = "Elevator" }
@@ -622,10 +622,10 @@ class ConfigGenerator {
                            std::initializer_list<std::string_view> bad) {
       if (Chance(40)) text += Line(key, Value(good, bad));
     };
-    maybe("supply_limit_a", {kSmallestPositive, "40", "60"},
-          {"0", "60.000000000000007", "120"});
-    maybe("stator_limit_a", {kSmallestPositive, "80", "100"},
-          {"0", "100.00000000000001", "120"});
+    maybe("supply_limit_a", {kSmallestPositive, "40", "80"},
+          {"0", "80.00000000000001", "120"});
+    maybe("stator_limit_a", {kSmallestPositive, "80", "160"},
+          {"0", "160.00000000000003", "180"});
     maybe("max_voltage", {kSmallestPositive, "4", "12"},
           {"0", "12.000000000000002"});
     maybe("acceleration_rps2", {kSmallestPositive, "40"}, {"0"});
@@ -640,9 +640,9 @@ class ConfigGenerator {
     if (Chance(50)) {
       // Cruise at, below or just past the motor's own velocity limit.
       const bool fast = Chance(50);
-      const std::string max = fast ? "100" : "10";
+      const std::string max = fast ? "130" : "10";
       const std::string past =
-          fast ? "100.00000000000001" : "10.000000000000002";
+          fast ? "130.00000000000003" : "10.000000000000002";
       text += Line("max_velocity_rps", Chance(10) ? past : max);
       text += Line("cruise_velocity_rps",
                    Value({kSmallestPositive, "5", max}, {"0", past}));

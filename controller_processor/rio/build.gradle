@@ -649,7 +649,8 @@ model {
                     // those packages (tests, sims, companion-side nodes)
                     // builds with Bazel.
                     include '**/*.cpp', 'frame.cc', 'udp.cc', 'config.cc',
-                            'messages.cc', 'gateway.cc', 'driver_station.cc'
+                            'config_wire.cc', 'messages.cc', 'gateway.cc',
+                            'driver_station.cc'
                 }
                 exportedHeaders {
                     srcDir 'src/main/include'

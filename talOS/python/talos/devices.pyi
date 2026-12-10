@@ -18,6 +18,22 @@ class Mode(enum.IntEnum):
     POSITION: int
     MOTION_MAGIC: int
     TORQUE_CURRENT: int
+    VELOCITY_TORQUE_CURRENT: int
+    POSITION_TORQUE_CURRENT: int
+    MOTION_MAGIC_TORQUE_CURRENT: int
+    MOTION_MAGIC_EXPO: int
+    MOTION_MAGIC_EXPO_TORQUE_CURRENT: int
+
+class LedMode(enum.IntEnum):
+    """CANdle LED mode (talos::hardware::LedMode)."""
+
+    OFF: int
+    SOLID: int
+    STROBE: int
+    RAINBOW: int
+    SINGLE_FADE: int
+    LARSON: int
+    COLOR_FLOW: int
 
 def robot_enabled(node: Node) -> bool:
     """Whether this node's outputs reach the hardware."""
@@ -81,6 +97,21 @@ class Motor:
     def set_motion_magic(
         self, rot: float, ff_volts: float = 0.0, slot: int = 0
     ) -> None: ...
+    def set_velocity_torque_current(
+        self, rps: float, ff_amps: float = 0.0, slot: int = 0
+    ) -> None: ...
+    def set_position_torque_current(
+        self, rot: float, ff_amps: float = 0.0, slot: int = 0
+    ) -> None: ...
+    def set_motion_magic_torque_current(
+        self, rot: float, ff_amps: float = 0.0, slot: int = 0
+    ) -> None: ...
+    def set_motion_magic_expo(
+        self, rot: float, ff_volts: float = 0.0, slot: int = 0
+    ) -> None: ...
+    def set_motion_magic_expo_torque_current(
+        self, rot: float, ff_amps: float = 0.0, slot: int = 0
+    ) -> None: ...
     def set_torque_current(self, amperes: float) -> None: ...
     def stop(self) -> None: ...
     @property
@@ -126,12 +157,61 @@ class Gyro:
     @property
     def yaw_rate(self) -> float: ...
     @property
+    def pitch(self) -> float: ...
+    @property
+    def roll(self) -> float: ...
+    @property
     def yaw_time(self) -> int | None: ...
     @property
     def yaw_rate_time(self) -> int | None: ...
     @property
     def zeroed(self) -> bool: ...
     def rezero(self, yaw_rot: float = 0) -> None: ...
+
+class CANrange:
+    """CANrange Time-of-Flight distance and proximity sensor handle."""
+
+    def __init__(self, node: Node, name: str) -> None: ...
+    @property
+    def valid(self) -> bool: ...
+    @property
+    def distance_m(self) -> float: ...
+    @property
+    def detected(self) -> bool: ...
+    @property
+    def signal_strength(self) -> float: ...
+    @property
+    def distance_std_dev_m(self) -> float: ...
+
+class CANdle:
+    """CANdle addressable LED controller handle (command inside update())."""
+
+    def __init__(self, node: Node, name: str) -> None: ...
+    @property
+    def valid(self) -> bool: ...
+    def set_off(self) -> None: ...
+    def set_solid(
+        self,
+        r: int,
+        g: int,
+        b: int,
+        w: int = 0,
+        start_index: int = 0,
+        count: int = 0,
+        brightness: int = 255,
+    ) -> None: ...
+    def set_animation(
+        self,
+        mode: LedMode | int,
+        r: int = 0,
+        g: int = 0,
+        b: int = 0,
+        w: int = 0,
+        rate_hz: float = 4.0,
+        start_index: int = 0,
+        count: int = 0,
+        brightness: int = 255,
+    ) -> None: ...
 
 class DigitalInput:
     """DIO digital input handle."""

@@ -183,10 +183,11 @@ inline SwerveGeometry BuildSwerveGeometry(
     // The steer motor closes its position loop on the module's own encoder,
     // so its position is the absolute azimuth. Rotor feedback would make
     // every steer angle relative to wherever the rotor booted.
-    if (steer.feedback != talos::hardware::Feedback::kRemoteCANcoder)
+    if (!talos::hardware::UsesCANcoder(steer.feedback))
       throw std::invalid_argument(
           where + ": steer motor '" + module.steer +
-          "' needs feedback = \"RemoteCANcoder\" with feedback_sensor = \"" +
+          "' needs CANcoder feedback (RemoteCANcoder, FusedCANcoder, or "
+          "SyncCANcoder) with feedback_sensor = \"" +
           encoder + "\"");
     if (steer.feedback_sensor_id != cancoder.id)
       throw std::invalid_argument(

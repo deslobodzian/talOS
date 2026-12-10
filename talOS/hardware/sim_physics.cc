@@ -143,6 +143,11 @@ PwmRequest PhysicsSimBackend::GetPwm(uint16_t id) const {
   return SimBackendBase::GetPwm(id);
 }
 
+LedRequest PhysicsSimBackend::GetLed(uint16_t id) const {
+  if (OutputsNeutralizedByBrownout()) return LedRequest{.id = id};
+  return SimBackendBase::GetLed(id);
+}
+
 void PhysicsSimBackend::SetChassisDynamics(const ChassisDynamics& dynamics) {
   chassis_dynamics_.mass_kg =
       std::isfinite(dynamics.mass_kg) && dynamics.mass_kg > 0.0
@@ -194,9 +199,11 @@ bool PhysicsSimBackend::Configure(const Config& config) {
   frame_origin_rot_.fill(0.0);
   profiles_.fill(Profile{});
   gyro_override_ = false;
+  gyro_attitude_override_ = false;
   modules_.clear();
   commands_.fill(MotorRequest{});
   applied_volts_.fill(0.0);
+  torque_demand_a_.fill(0.0);
   powered_.fill(false);
   drives_.fill(PlantDrive{});
   plant_amperes_.fill(0.0);
@@ -207,6 +214,7 @@ bool PhysicsSimBackend::Configure(const Config& config) {
   motor_connected_.fill(true);
   sensor_connected_.fill(true);
   sensor_read_at_us_.fill(0);
+  led_connected_.fill(true);
   motor_to_sensor_.fill(-1);
   forward_pressed_.fill(false);
   reverse_pressed_.fill(false);
@@ -218,7 +226,9 @@ bool PhysicsSimBackend::Configure(const Config& config) {
   digital_outputs_.clear();
   analog_inputs_.clear();
   encoders_.clear();
+  canranges_.clear();
   pwm_outputs_.clear();
+  leds_.clear();
   pending_resets_.clear();
   restoring_.fill(false);
   supply_voltage_override_.reset();
@@ -228,6 +238,8 @@ bool PhysicsSimBackend::Configure(const Config& config) {
   ApplyRestingBattery();
   yaw_rot_ = 0.0;
   yaw_rate_rps_ = 0.0;
+  pitch_rot_ = 0.0;
+  roll_rot_ = 0.0;
   truth_ = {.x_m = options_.start_x_m,
             .y_m = options_.start_y_m,
             .yaw_rad = options_.start_yaw_rad};
@@ -243,7 +255,7 @@ bool PhysicsSimBackend::Configure(const Config& config) {
     const auto& m = config.motors[i];
     held_[i].id = m.id;
     held_[i].valid = true;
-    if (m.feedback == Feedback::kRemoteCANcoder) {
+    if (UsesCANcoder(m.feedback)) {
       for (std::size_t s = 0; s < config.sensors.size(); ++s) {
         if (config.sensors[s].id == m.feedback_sensor_id &&
             config.sensors[s].kind == SensorKind::kCANcoder) {
@@ -277,9 +289,11 @@ void PhysicsSimBackend::Neutral() {
   commands_ = {};
   profiles_.fill(Profile{});
   applied_volts_.fill(0.0);
+  torque_demand_a_.fill(0.0);
   powered_.fill(false);
   digital_outputs_.clear();
   pwm_outputs_.clear();
+  leds_.clear();
   brownout_neutral_tick_ = false;
   if (!supply_voltage_override_) {
     ApplyRestingBattery();
@@ -351,6 +365,9 @@ void PhysicsSimBackend::BeginRestoreAfterReset(std::span<const uint16_t> ids) {
     for (std::size_t j = 0; j < config_.sensors.size(); ++j) {
       if (config_.sensors[j].id == id) sensor_connected_[j] = true;
     }
+    for (std::size_t j = 0; j < config_.leds.size(); ++j) {
+      if (config_.leds[j].id == id) led_connected_[j] = true;
+    }
   }
 }
 
@@ -371,6 +388,18 @@ void PhysicsSimBackend::SetSensorConnected(uint16_t sensor_id, bool connected) {
   for (std::size_t i = 0; i < config_.sensors.size(); ++i) {
     if (config_.sensors[i].id == sensor_id) sensor_connected_[i] = connected;
   }
+}
+
+void PhysicsSimBackend::SetLedConnected(uint16_t led_id, bool connected) {
+  for (std::size_t i = 0; i < config_.leds.size(); ++i) {
+    if (config_.leds[i].id == led_id) led_connected_[i] = connected;
+  }
+}
+
+void PhysicsSimBackend::SetCanRange(uint16_t sensor_id, double distance_m,
+                                    bool detected, double signal_strength,
+                                    double std_dev_m) {
+  canranges_[sensor_id] = {distance_m, detected, signal_strength, std_dev_m};
 }
 
 void PhysicsSimBackend::SetSupplyVoltage(double volts) {
@@ -394,8 +423,10 @@ void PhysicsSimBackend::RestartController() {
   frame_origin_rot_.fill(0.0);
   profiles_.fill(Profile{});
   gyro_override_ = false;
+  gyro_attitude_override_ = false;
   commands_.fill(MotorRequest{});
   applied_volts_.fill(0.0);
+  torque_demand_a_.fill(0.0);
   powered_.fill(false);
   drives_.fill(PlantDrive{});
   plant_amperes_.fill(0.0);
@@ -403,6 +434,7 @@ void PhysicsSimBackend::RestartController() {
   restoring_.fill(false);
   motor_connected_.fill(true);
   sensor_connected_.fill(true);
+  led_connected_.fill(true);
   explicit_brownout_ = false;
   brownout_latched_ = false;
   brownout_neutral_tick_ = false;
@@ -413,6 +445,8 @@ void PhysicsSimBackend::RestartController() {
   }
   yaw_rot_ = 0.0;
   yaw_rate_rps_ = 0.0;
+  pitch_rot_ = 0.0;
+  roll_rot_ = 0.0;
   gyro_zero_yaw_rad_ = truth_.yaw_rad;
   elapsed_s_ = 0.0;
   ResetNoiseState();
@@ -439,6 +473,12 @@ void PhysicsSimBackend::SetChassisYawRate(double yaw_rate_rps) {
 void PhysicsSimBackend::SetGyro(double yaw_rot, double yaw_rate_rps) {
   SetChassisYawRate(yaw_rate_rps);
   yaw_rot_ = yaw_rot;
+}
+
+void PhysicsSimBackend::SetGyroAttitude(double pitch_rot, double roll_rot) {
+  gyro_attitude_override_ = true;
+  pitch_rot_ = pitch_rot;
+  roll_rot_ = roll_rot;
 }
 
 void PhysicsSimBackend::SetSwerveModuleGeometry(uint16_t drive_id,

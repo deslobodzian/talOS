@@ -45,14 +45,16 @@ std::size_t StateBytes(const hardware::Config& c) {
          c.digital_outputs.size() * hardware::kDigitalOutputSampleSize +
          c.analog_inputs.size() * hardware::kAnalogInputSampleSize +
          c.encoders.size() * hardware::kEncoderSampleSize +
-         c.pwm_outputs.size() * hardware::kPwmSampleSize;
+         c.pwm_outputs.size() * hardware::kPwmSampleSize +
+         c.leds.size() * hardware::kLedSampleSize;
 }
 
 std::size_t CommandBytes(std::size_t motors, std::size_t digital_outputs,
-                         std::size_t pwm_outputs) {
+                         std::size_t pwm_outputs, std::size_t leds = 0) {
   return hardware::kCommandBaseSize + motors * hardware::kMotorRequestSize +
          digital_outputs * hardware::kDigitalOutputRequestSize +
-         pwm_outputs * hardware::kPwmRequestSize;
+         pwm_outputs * hardware::kPwmRequestSize +
+         leds * hardware::kLedRequestSize;
 }
 
 }  // namespace
@@ -80,6 +82,7 @@ TopicLoads DeclaredTopicLoads(const std::vector<NodeDescription>& described,
   std::size_t motors = 0;
   std::size_t digital_outputs = 0;
   std::size_t pwm_outputs = 0;
+  std::size_t leds = 0;
   for (const auto& node : described) {
     if (!node.answered) continue;
     const double rate = PerSecond(MemberPeriodUs(config, node.roster_name));
@@ -97,14 +100,15 @@ TopicLoads DeclaredTopicLoads(const std::vector<NodeDescription>& described,
       if (devices == nullptr) continue;
       load.stored_bytes =
           kPacketSizeBytes +
-          static_cast<double>(CommandBytes(devices->motors.size(),
-                                           devices->digital_outputs.size(),
-                                           devices->pwm_outputs.size()));
+          static_cast<double>(CommandBytes(
+              devices->motors.size(), devices->digital_outputs.size(),
+              devices->pwm_outputs.size(), devices->leds.size()));
       if (!devices->owns_actuators()) continue;
       command_per_second += rate;
       motors += devices->motors.size();
       digital_outputs += devices->digital_outputs.size();
       pwm_outputs += devices->pwm_outputs.size();
+      leds += devices->leds.size();
     }
   }
   // The bridge's topics, from the config: whatever the bridge declared, these
@@ -120,7 +124,7 @@ TopicLoads DeclaredTopicLoads(const std::vector<NodeDescription>& described,
   loads[hardware::kCommandTopic] = {
       command_per_second,
       kPacketSizeBytes + static_cast<double>(CommandBytes(
-                             motors, digital_outputs, pwm_outputs))};
+                             motors, digital_outputs, pwm_outputs, leds))};
   if (auto status = loads.find(::bridge::topics::kStatus);
       status != loads.end()) {
     status->second.per_second = kBridgeStatusPerSecond;

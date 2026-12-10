@@ -41,10 +41,18 @@ struct SimHardware::Impl {
     double stator_current_a = 0;
   };
 
-  // CANcoders and gyros share the sensors table, and so its ids.
+  struct SensorAxis : Axis {
+    double pitch_rot = 0;  // Pigeon2 pitch (rot), or CANrange std dev (m)
+    double roll_rot = 0;   // Pigeon2 roll (rot)
+    bool detected = false;
+  };
+
+  // CANcoders, gyros, and CANranges share the sensors table, and so its ids.
   static detail::DeviceKind TableOf(detail::DeviceKind kind) {
-    return kind == detail::DeviceKind::kGyro ? detail::DeviceKind::kCANcoder
-                                             : kind;
+    return (kind == detail::DeviceKind::kGyro ||
+            kind == detail::DeviceKind::kCANrange)
+               ? detail::DeviceKind::kCANcoder
+               : kind;
   }
 
   template <class Map>
@@ -66,7 +74,8 @@ struct SimHardware::Impl {
 
   std::map<std::uint16_t, MotorAxis> motors;
   std::map<std::uint16_t, std::uint32_t> motor_limit_flags;
-  std::map<std::uint16_t, Axis> sensors, encoders;
+  std::map<std::uint16_t, SensorAxis> sensors;
+  std::map<std::uint16_t, Axis> encoders;
   // A CANcoder some motor reads as its remote sensor, with the one reading
   // SimBackend gives it (REQ-DEV-47). Its driver is
   // hardware::CANcoderDriver's; the motor that turns it is that driver, or
@@ -107,6 +116,8 @@ struct SimHardware::Impl {
   std::map<std::uint16_t, double> pwm_outputs;
   std::map<std::uint16_t, bool> applied_digital_outputs;
   std::map<std::uint16_t, double> applied_pwm_outputs;
+  std::map<std::uint16_t, hardware::LedRequest> led_requests;
+  std::map<std::uint16_t, hardware::LedRequest> applied_leds;
   // One per actuator-owning subsystem, merged by the bridge's rules
   // (talOS/hardware/merge.h) on sim-time microseconds.
   struct RequestTracker {

@@ -26,6 +26,24 @@ using detail::HardwareAccess;
 using hardware::Mode;
 using Kind = detail::DeviceKind;
 
+constexpr std::uint32_t kOnboardLedCount = 8;
+constexpr float kMaxLedRateHz = 1000.0f;
+
+constexpr bool SameLedMode(LedMode public_mode, hardware::LedMode wire_mode) {
+  return static_cast<std::uint8_t>(public_mode) ==
+         static_cast<std::uint8_t>(wire_mode);
+}
+static_assert(SameLedMode(LedMode::kOff, hardware::LedMode::kOff) &&
+              SameLedMode(LedMode::kSolid, hardware::LedMode::kSolid) &&
+              SameLedMode(LedMode::kStrobe, hardware::LedMode::kStrobe) &&
+              SameLedMode(LedMode::kRainbow, hardware::LedMode::kRainbow) &&
+              SameLedMode(LedMode::kSingleFade,
+                          hardware::LedMode::kSingleFade) &&
+              SameLedMode(LedMode::kLarson, hardware::LedMode::kLarson) &&
+              SameLedMode(LedMode::kColorFlow, hardware::LedMode::kColorFlow));
+static_assert(hardware::kLastLedMode == hardware::LedMode::kColorFlow,
+              "Update talos::LedMode to match talos::hardware::LedMode");
+
 // A motor or CAN-sensor sample as a node reads it. An invalid one, whether
 // the gateway invalidated it or the link is stale (no State younger than
 // command_timeout_us, which a node cannot tell apart through connected()),
@@ -98,40 +116,40 @@ void HardwareAccess::motor_set(HardwareLink& link, std::size_t index,
                                 ": motor slot " + std::to_string(slot) +
                                 " is not 0, 1 or 2");
   }
-  if (ff_volts != 0 && mode != hardware::Mode::kVelocity &&
-      mode != hardware::Mode::kPosition &&
-      mode != hardware::Mode::kMotionMagic) {
-    // Only velocity, position and motion magic carry a feedforward; the
-    // gateway neutralizes any other request with one (Gateway::Accept), which
-    // testing::SimHardware would apply as sent. No Motor setter sends one: a
-    // raw caller (the C ABI) fails here, and this call sets nothing: a motor
-    // not otherwise set in the tick is sent neutral.
+  if (ff_volts != 0 && !hardware::IsClosedLoopMode(mode)) {
+    // Only closed-loop modes carry a feedforward; the gateway neutralizes any
+    // other request with one (Gateway::Accept), which testing::SimHardware
+    // would apply as sent. A raw caller (the C ABI) fails here, and this call
+    // sets nothing: a motor not otherwise set in the tick is sent neutral.
     throw std::invalid_argument(std::string{link.impl_->node.name()} +
                                 ": motor '" + device.name +
                                 "' takes no feedforward in this mode; "
                                 "ff_volts must be 0");
   }
   const auto& config = *device.motor_config;
-  if (mode == hardware::Mode::kTorqueCurrent &&
-      !(config.foc && config.max_torque_current_a > 0)) {
-    // TorqueCurrentFOC is a Phoenix Pro request bounded only by the motor's
-    // own limit: a motor without both keys could only be neutralized by the
-    // gateway, so a node asking for it fails in its first update(), in Sim
-    // too, naming what to set.
-    throw std::invalid_argument(
-        std::string{link.impl_->node.name()} +
-        ": Motor::set_torque_current on motor '" + device.name +
-        "' needs [motors." + device.name + "] " +
-        (config.foc ? "max_torque_current_a > 0"
-                    : "foc = true and max_torque_current_a > 0"));
+  if (hardware::IsTorqueCurrentMode(mode) &&
+      (config.controller != hardware::ControllerKind::kTalonFX || !config.foc ||
+       !(config.max_torque_current_a > 0))) {
+    // TorqueCurrentFOC is a TalonFX Phoenix Pro request bounded only by the
+    // motor's own limit: a motor without TalonFX + foc + max_torque_current_a
+    // could only be neutralized by the gateway, so a node asking for it fails
+    // in its first update(), in Sim too, naming what to set.
+    const char* requirement =
+        config.controller != hardware::ControllerKind::kTalonFX
+            ? "type = \"TalonFX\", foc = true and max_torque_current_a > 0"
+        : config.foc ? "max_torque_current_a > 0"
+                     : "foc = true and max_torque_current_a > 0";
+    throw std::invalid_argument(std::string{link.impl_->node.name()} +
+                                ": Motor::set_torque_current on motor '" +
+                                device.name + "' needs [motors." + device.name +
+                                "] " + requirement);
   }
-  if (mode == hardware::Mode::kPosition ||
-      mode == hardware::Mode::kMotionMagic) {
+  if (hardware::IsPositionMode(mode)) {
     // A position needs a frame that no reset has restarted since it was
-    // taken: a rezero that still holds, or a remote CANcoder's absolute frame
+    // taken: a rezero that still holds, or a CANcoder's absolute frame
     // ([motors.*] position_frame = "absolute"). The rotor position a TalonFX
     // powers on or resets with is no frame: neutral until the node rezeroes.
-    // Other modes, torque current included, need no frame.
+    // Other modes, velocity and open-loop torque current included, need none.
     if (!device.zeroed && !config.absolute_position_frame.value) {
       device.motor = {.id = device.id};
       link.impl_->Commanded(device);
@@ -161,11 +179,16 @@ void HardwareAccess::motor_set(HardwareLink& link, std::size_t index,
         demand = std::clamp(demand, -config.max_voltage, config.max_voltage);
         break;
       case hardware::Mode::kVelocity:
+      case hardware::Mode::kVelocityTorqueCurrent:
         demand = std::clamp(demand, -config.max_velocity_rps,
                             config.max_velocity_rps);
         break;
       case hardware::Mode::kPosition:
       case hardware::Mode::kMotionMagic:
+      case hardware::Mode::kPositionTorqueCurrent:
+      case hardware::Mode::kMotionMagicTorqueCurrent:
+      case hardware::Mode::kMotionMagicExpo:
+      case hardware::Mode::kMotionMagicExpoTorqueCurrent:
         if (config.soft_limits) {
           demand = std::clamp(demand, config.reverse_limit_rot,
                               config.forward_limit_rot);
@@ -178,7 +201,10 @@ void HardwareAccess::motor_set(HardwareLink& link, std::size_t index,
       case hardware::Mode::kNeutral:
         break;
     }
-    ff_volts = std::clamp(ff_volts, -config.max_voltage, config.max_voltage);
+    const double ff_limit = hardware::IsTorqueCurrentMode(mode)
+                                ? config.max_torque_current_a
+                                : config.max_voltage;
+    ff_volts = std::clamp(ff_volts, -ff_limit, ff_limit);
   }
   if (demand != requested_demand || ff_volts != requested_ff) {
     ++device.clamped_count;
@@ -365,6 +391,67 @@ void HardwareAccess::pwm_stop(HardwareLink& link, std::size_t index) {
   link.impl_->Commanded(device);
 }
 
+hardware::LedSample HardwareAccess::led_sample(const HardwareLink& link,
+                                               std::size_t index) {
+  const auto& impl = *link.impl_;
+  const auto& device = impl.At(index, Kind::kCANdle);
+  auto sample = FindSample(impl.state.leds, impl.state.led_count, device.id,
+                           device.sample_index);
+  if (!impl.Fresh()) sample.valid = false;
+  return sample;
+}
+
+void HardwareAccess::led_set(HardwareLink& link, std::size_t index,
+                             const hardware::LedRequest& request) {
+  auto& device = link.impl_->Output(index, Kind::kCANdle, "CANdle command");
+  if (static_cast<std::uint8_t>(request.mode) >
+      static_cast<std::uint8_t>(hardware::kLastLedMode)) {
+    throw std::invalid_argument(std::string{link.impl_->node.name()} +
+                                ": unknown LED mode " +
+                                std::to_string(static_cast<int>(request.mode)));
+  }
+  if (request.mode == hardware::LedMode::kOff) {
+    device.led = hardware::LedRequest{.id = device.id};
+    link.impl_->Commanded(device);
+    return;
+  }
+  const std::uint32_t total_leds =
+      kOnboardLedCount +
+      (device.led_config != nullptr ? device.led_config->led_count : 0u);
+  const bool animated = request.mode != hardware::LedMode::kSolid;
+  const bool out_of_bounds =
+      request.start_index >= total_leds ||
+      (request.count != 0 &&
+       static_cast<std::uint32_t>(request.start_index) + request.count >
+           total_leds);
+  const bool bad_rate =
+      animated && (!std::isfinite(request.rate_hz) || request.rate_hz <= 0.0f ||
+                   request.rate_hz > kMaxLedRateHz);
+  if (out_of_bounds || bad_rate) {
+    device.led = hardware::LedRequest{.id = device.id};
+  } else {
+    device.led = hardware::LedRequest{
+        .id = device.id,
+        .mode = request.mode,
+        .r = request.r,
+        .g = request.g,
+        .b = request.b,
+        .w = request.w,
+        .start_index = request.start_index,
+        .count = request.count,
+        .rate_hz = animated ? request.rate_hz : 0.0f,
+        .brightness = request.brightness,
+    };
+  }
+  link.impl_->Commanded(device);
+}
+
+void HardwareAccess::led_off(HardwareLink& link, std::size_t index) {
+  auto& device = link.impl_->Output(index, Kind::kCANdle, "CANdle::set_off");
+  device.led = hardware::LedRequest{.id = device.id};
+  link.impl_->Commanded(device);
+}
+
 // --- handles -----------------------------------------------------------------
 
 Motor::Motor(Node& node, std::string_view name)
@@ -389,6 +476,30 @@ void Motor::set_position(double rot, double ff_volts, int slot) {
 void Motor::set_motion_magic(double rot, double ff_volts, int slot) {
   HardwareAccess::motor_set(RequireLink(link_, "Motor"), index_,
                             Mode::kMotionMagic, rot, ff_volts, slot);
+}
+void Motor::set_velocity_torque_current(double rps, double ff_amps, int slot) {
+  HardwareAccess::motor_set(RequireLink(link_, "Motor"), index_,
+                            Mode::kVelocityTorqueCurrent, rps, ff_amps, slot);
+}
+void Motor::set_position_torque_current(double rot, double ff_amps, int slot) {
+  HardwareAccess::motor_set(RequireLink(link_, "Motor"), index_,
+                            Mode::kPositionTorqueCurrent, rot, ff_amps, slot);
+}
+void Motor::set_motion_magic_torque_current(double rot, double ff_amps,
+                                            int slot) {
+  HardwareAccess::motor_set(RequireLink(link_, "Motor"), index_,
+                            Mode::kMotionMagicTorqueCurrent, rot, ff_amps,
+                            slot);
+}
+void Motor::set_motion_magic_expo(double rot, double ff_volts, int slot) {
+  HardwareAccess::motor_set(RequireLink(link_, "Motor"), index_,
+                            Mode::kMotionMagicExpo, rot, ff_volts, slot);
+}
+void Motor::set_motion_magic_expo_torque_current(double rot, double ff_amps,
+                                                 int slot) {
+  HardwareAccess::motor_set(RequireLink(link_, "Motor"), index_,
+                            Mode::kMotionMagicExpoTorqueCurrent, rot, ff_amps,
+                            slot);
 }
 void Motor::set_torque_current(double amperes) {
   HardwareAccess::motor_set(RequireLink(link_, "Motor"), index_,
@@ -511,6 +622,14 @@ double Gyro::yaw_rate() const {
   return HardwareAccess::sensor_sample(RequireLink(link_, "Gyro"), index_)
       .velocity_rps;
 }
+double Gyro::pitch() const {
+  return HardwareAccess::sensor_sample(RequireLink(link_, "Gyro"), index_)
+      .pitch_rot;
+}
+double Gyro::roll() const {
+  return HardwareAccess::sensor_sample(RequireLink(link_, "Gyro"), index_)
+      .roll_rot;
+}
 bool Gyro::connected() const {
   return HardwareAccess::sensor_sample(RequireLink(link_, "Gyro"), index_)
       .valid;
@@ -582,6 +701,73 @@ void PwmOutput::set(double output) {
 }
 void PwmOutput::stop() {
   HardwareAccess::pwm_stop(RequireLink(link_, "PwmOutput"), index_);
+}
+
+CANrange::CANrange(Node& node, std::string_view name)
+    : link_{LinkOf(node)},
+      index_{HardwareAccess::add_device(*link_, Kind::kCANrange, name)} {}
+bool CANrange::valid() const {
+  return HardwareAccess::sensor_sample(RequireLink(link_, "CANrange"), index_)
+      .valid;
+}
+double CANrange::distance_m() const {
+  return HardwareAccess::sensor_sample(RequireLink(link_, "CANrange"), index_)
+      .position_rot;
+}
+bool CANrange::detected() const {
+  return HardwareAccess::sensor_sample(RequireLink(link_, "CANrange"), index_)
+      .detected;
+}
+double CANrange::signal_strength() const {
+  return HardwareAccess::sensor_sample(RequireLink(link_, "CANrange"), index_)
+      .velocity_rps;
+}
+double CANrange::distance_std_dev_m() const {
+  return HardwareAccess::sensor_sample(RequireLink(link_, "CANrange"), index_)
+      .pitch_rot;
+}
+
+CANdle::CANdle(Node& node, std::string_view name)
+    : link_{LinkOf(node)},
+      index_{HardwareAccess::add_device(*link_, Kind::kCANdle, name)} {}
+bool CANdle::valid() const {
+  return HardwareAccess::led_sample(RequireLink(link_, "CANdle"), index_).valid;
+}
+void CANdle::set_off() {
+  HardwareAccess::led_off(RequireLink(link_, "CANdle"), index_);
+}
+void CANdle::set_solid(std::uint8_t r, std::uint8_t g, std::uint8_t b,
+                       std::uint8_t w, std::uint16_t start_index,
+                       std::uint16_t count, std::uint8_t brightness) {
+  HardwareAccess::led_set(RequireLink(link_, "CANdle"), index_,
+                          hardware::LedRequest{
+                              .mode = hardware::LedMode::kSolid,
+                              .r = r,
+                              .g = g,
+                              .b = b,
+                              .w = w,
+                              .start_index = start_index,
+                              .count = count,
+                              .rate_hz = 0.0f,
+                              .brightness = brightness,
+                          });
+}
+void CANdle::set_animation(LedMode mode, std::uint8_t r, std::uint8_t g,
+                           std::uint8_t b, std::uint8_t w, float rate_hz,
+                           std::uint16_t start_index, std::uint16_t count,
+                           std::uint8_t brightness) {
+  HardwareAccess::led_set(RequireLink(link_, "CANdle"), index_,
+                          hardware::LedRequest{
+                              .mode = static_cast<hardware::LedMode>(mode),
+                              .r = r,
+                              .g = g,
+                              .b = b,
+                              .w = w,
+                              .start_index = start_index,
+                              .count = count,
+                              .rate_hz = rate_hz,
+                              .brightness = brightness,
+                          });
 }
 
 }  // namespace talos

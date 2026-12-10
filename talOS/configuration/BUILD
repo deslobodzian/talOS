@@ -96,3 +96,14 @@ cc_test(
         "@googletest//:gtest_main",
     ],
 )
+
+cc_test(
+    name = "phoenix6_config_test",
+    size = "small",
+    srcs = ["phoenix6_config_test.cc"],
+    deps = [
+        ":configuration",
+        "//talOS/hardware:config",
+        "@googletest//:gtest_main",
+    ],
+)

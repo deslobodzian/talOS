@@ -42,7 +42,7 @@ using Kind = detail::DeviceKind;
 
 bool IsOutput(Kind kind) {
   return kind == Kind::kMotor || kind == Kind::kDigitalOutput ||
-         kind == Kind::kPwm;
+         kind == Kind::kPwm || kind == Kind::kCANdle;
 }
 
 const char* KindLabel(Kind kind) {
@@ -63,6 +63,10 @@ const char* KindLabel(Kind kind) {
       return "encoder";
     case Kind::kPwm:
       return "PWM output";
+    case Kind::kCANrange:
+      return "CANrange";
+    case Kind::kCANdle:
+      return "CANdle";
   }
   return "device";
 }
@@ -73,6 +77,7 @@ const char* KindTable(Kind kind) {
       return "motors";
     case Kind::kCANcoder:
     case Kind::kGyro:
+    case Kind::kCANrange:
       return "sensors";
     case Kind::kDigitalInput:
       return "digital_inputs";
@@ -84,6 +89,8 @@ const char* KindTable(Kind kind) {
       return "encoders";
     case Kind::kPwm:
       return "pwm_outputs";
+    case Kind::kCANdle:
+      return "leds";
   }
   return "devices";
 }
@@ -175,6 +182,13 @@ std::uint16_t HardwareAccess::device_id(const config::RobotConfig& config,
         break;
       case Kind::kPwm:
         found = search(hw.pwm_outputs, owned->pwm_outputs, any);
+        break;
+      case Kind::kCANrange:
+        found = search(hw.sensors, owned->sensors,
+                       sensor_of(hardware::SensorKind::kCANrange));
+        break;
+      case Kind::kCANdle:
+        found = search(hw.leds, owned->leds, any);
         break;
     }
   }
@@ -321,7 +335,8 @@ std::string HardwareLink::Impl::OffThreadLabel(std::size_t index,
 const HardwareLink::Impl::Device& HardwareLink::Impl::SensorAt(
     std::size_t index) const {
   if (index < devices.size() && (devices[index].kind == Kind::kGyro ||
-                                 devices[index].kind == Kind::kCANcoder)) {
+                                 devices[index].kind == Kind::kCANcoder ||
+                                 devices[index].kind == Kind::kCANrange)) {
     return devices[index];
   }
   throw std::out_of_range(std::string{node.name()} +
@@ -474,7 +489,9 @@ bool HardwareLink::Impl::SetNonNeutral(std::uint64_t tick) const {
          device.motor.mode != hardware::Mode::kNeutral) ||
         (device.kind == Kind::kDigitalOutput && device.digital) ||
         (device.kind == Kind::kPwm &&
-         device.pwm.mode != hardware::PwmMode::kOff)) {
+         device.pwm.mode != hardware::PwmMode::kOff) ||
+        (device.kind == Kind::kCANdle &&
+         device.led.mode != hardware::LedMode::kOff)) {
       return true;
     }
   }
@@ -509,6 +526,10 @@ void HardwareLink::Impl::Flush() {
                  command.pwm_output_count < hardware::kMaxPwmOutputs) {
         command.pwm_outputs[command.pwm_output_count++] =
             drive ? device.pwm : hardware::PwmRequest{.id = device.id};
+      } else if (device.kind == Kind::kCANdle &&
+                 command.led_count < hardware::kMaxLeds) {
+        command.leds[command.led_count++] =
+            drive ? device.led : hardware::LedRequest{.id = device.id};
       }
     }
     Packet packet{};
@@ -682,6 +703,13 @@ std::size_t HardwareAccess::add_device(HardwareLink& link, Kind kind,
       if (impl.config.hardware.motors[i].id == id) {
         impl.devices.back().motor_config = &impl.config.hardware.motors[i];
         impl.devices.back().hardware_index = static_cast<std::uint8_t>(i);
+        break;
+      }
+    }
+  } else if (kind == Kind::kCANdle) {
+    for (std::size_t i = 0; i < impl.config.hardware.leds.size(); ++i) {
+      if (impl.config.hardware.leds[i].id == id) {
+        impl.devices.back().led_config = &impl.config.hardware.leds[i];
         break;
       }
     }

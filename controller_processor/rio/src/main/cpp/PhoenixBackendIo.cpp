@@ -5,10 +5,15 @@
 #include <cmath>
 #include <ctre/phoenix6/controls/DutyCycleOut.hpp>
 #include <ctre/phoenix6/controls/Follower.hpp>
+#include <ctre/phoenix6/controls/MotionMagicExpoTorqueCurrentFOC.hpp>
+#include <ctre/phoenix6/controls/MotionMagicExpoVoltage.hpp>
+#include <ctre/phoenix6/controls/MotionMagicTorqueCurrentFOC.hpp>
 #include <ctre/phoenix6/controls/MotionMagicVoltage.hpp>
 #include <ctre/phoenix6/controls/NeutralOut.hpp>
+#include <ctre/phoenix6/controls/PositionTorqueCurrentFOC.hpp>
 #include <ctre/phoenix6/controls/PositionVoltage.hpp>
 #include <ctre/phoenix6/controls/TorqueCurrentFOC.hpp>
+#include <ctre/phoenix6/controls/VelocityTorqueCurrentFOC.hpp>
 #include <ctre/phoenix6/controls/VelocityVoltage.hpp>
 #include <ctre/phoenix6/controls/VoltageOut.hpp>
 #include <limits>
@@ -37,6 +42,7 @@ constexpr double kSimDefaultDtS = 0.005;
 constexpr double kSimMaxDtS = 0.05;
 #endif
 
+using talos::rio::phoenix_internal::kCanRangeSignalMaxHz;
 using talos::rio::phoenix_internal::kNsPerUs;
 using talos::rio::phoenix_internal::NowNs;
 using talos::rio::phoenix_internal::PhaseTimer;
@@ -50,13 +56,17 @@ bool Fresh(const ph::BaseStatusSignal& signal, units::second_t max_age) {
 }
 
 // Defense-in-depth at the backend boundary: a driving motor request must carry
-// finite demand/feedforward, a valid closed-loop gain slot (0..2), and satisfy
-// TorqueCurrentAllowed for kTorqueCurrent. Any disallowed request neutralizes
-// that motor (and its followers) instead of reaching Phoenix SetControl.
+// finite demand/feedforward, a valid closed-loop gain slot (0..2), never drive
+// FOC or torque-current modes on TalonFXS, and satisfy TorqueCurrentAllowed
+// for every torque-current mode. Any disallowed request neutralizes that motor
+// (and its followers) instead of reaching Phoenix SetControl.
 bool MotorRequestAllowed(const hw::MotorConfig& config,
                          const hw::MotorRequest& r) {
   if (r.mode == hw::Mode::kNeutral) return true;
   if (!std::isfinite(r.demand) || !std::isfinite(r.feedforward_v)) {
+    return false;
+  }
+  if (config.controller == hw::ControllerKind::kTalonFXS && config.foc) {
     return false;
   }
   switch (r.mode) {
@@ -66,9 +76,16 @@ bool MotorRequestAllowed(const hw::MotorConfig& config,
     case hw::Mode::kVelocity:
     case hw::Mode::kPosition:
     case hw::Mode::kMotionMagic:
+    case hw::Mode::kMotionMagicExpo:
       return r.slot <= kMaxClosedLoopSlot;
     case hw::Mode::kTorqueCurrent:
       return hw::TorqueCurrentAllowed(config, r);
+    case hw::Mode::kVelocityTorqueCurrent:
+    case hw::Mode::kPositionTorqueCurrent:
+    case hw::Mode::kMotionMagicTorqueCurrent:
+    case hw::Mode::kMotionMagicExpoTorqueCurrent:
+      return r.slot <= kMaxClosedLoopSlot &&
+             hw::TorqueCurrentAllowed(config, r);
     default:
       return false;
   }
@@ -212,7 +229,7 @@ bool PhoenixBackend::Read(hw::State& s) {
   const units::second_t diagnostic_max_age = units::microsecond_t{
       static_cast<double>(hw::DiagnosticMaxAgeUs(config_.status_hz))};
   for (std::size_t i = 0; i < motors_.size(); ++i) {
-    auto& motor = *motors_[i];
+    auto& motor = *MotorTalon(i);
     auto& out = s.motors[i];
     auto& p = motor.GetPosition(false);
     auto& v = motor.GetVelocity(false);
@@ -322,8 +339,9 @@ bool PhoenixBackend::Read(hw::State& s) {
   for (std::size_t i = 0; i < sensors_.size(); ++i) {
     auto& device = sensors_[i];
     auto& out = s.sensors[i];
-    const ph::BaseStatusSignal* position_signal;
-    const ph::BaseStatusSignal* velocity_signal;
+    const auto& sensor = config_.sensors[i];
+    const ph::BaseStatusSignal* position_signal = nullptr;
+    const ph::BaseStatusSignal* velocity_signal = nullptr;
     if (device.encoder) {
       auto& p = device.encoder->GetAbsolutePosition(false);
       auto& v = device.encoder->GetVelocity(false);
@@ -331,25 +349,60 @@ bool PhoenixBackend::Read(hw::State& s) {
       velocity_signal = &v;
       out.position_rot = p.GetValue().value();
       out.velocity_rps = v.GetValue().value();
-      out.valid = p.GetStatus().IsOK() && v.GetStatus().IsOK();
+      out.pitch_rot = 0.0;
+      out.roll_rot = 0.0;
+      out.detected = false;
+      out.valid = p.GetStatus().IsOK() && v.GetStatus().IsOK() &&
+                  std::isfinite(out.position_rot) &&
+                  std::isfinite(out.velocity_rps);
       out.position_age_us = Age(p);
       out.velocity_age_us = Age(v);
-    } else {
+    } else if (device.imu) {
       auto& p = device.imu->GetYaw(false);
       auto& v = device.imu->GetAngularVelocityZWorld(false);
+      auto& pitch = device.imu->GetPitch(false);
+      auto& roll = device.imu->GetRoll(false);
       position_signal = &p;
       velocity_signal = &v;
-      const double sign = config_.sensors[i].inverted ? -1.0 : 1.0;
+      const double sign = sensor.inverted ? -1.0 : 1.0;
       out.position_rot = sign * p.GetValue().value() / kDegreesPerRot;
       out.velocity_rps = sign * v.GetValue().value() / kDegreesPerRot;
-      out.valid = p.GetStatus().IsOK() && v.GetStatus().IsOK();
-      out.position_age_us = Age(p);
+      out.pitch_rot = pitch.GetValue().value() / kDegreesPerRot;
+      out.roll_rot = roll.GetValue().value() / kDegreesPerRot;
+      out.detected = false;
+      out.valid = p.GetStatus().IsOK() && v.GetStatus().IsOK() &&
+                  pitch.GetStatus().IsOK() && roll.GetStatus().IsOK() &&
+                  std::isfinite(out.position_rot) &&
+                  std::isfinite(out.velocity_rps) &&
+                  std::isfinite(out.pitch_rot) && std::isfinite(out.roll_rot);
+      out.position_age_us = std::max({Age(p), Age(pitch), Age(roll)});
       out.velocity_age_us = Age(v);
+    } else {
+      auto& dist = device.range->GetDistance(false);
+      auto& detected = device.range->GetIsDetected(false);
+      auto& strength = device.range->GetSignalStrength(false);
+      auto& std_dev = device.range->GetDistanceStdDev(false);
+      position_signal = &dist;
+      velocity_signal = &strength;
+      out.position_rot = dist.GetValue().value();
+      out.velocity_rps = strength.GetValue().value();
+      out.pitch_rot = std_dev.GetValue().value();
+      out.roll_rot = 0.0;
+      out.detected = detected.GetValue();
+      out.valid = dist.GetStatus().IsOK() && detected.GetStatus().IsOK() &&
+                  strength.GetStatus().IsOK() && std_dev.GetStatus().IsOK() &&
+                  std::isfinite(out.position_rot) &&
+                  std::isfinite(out.velocity_rps) &&
+                  std::isfinite(out.pitch_rot);
+      out.position_age_us = std::max({Age(dist), Age(detected), Age(std_dev)});
+      out.velocity_age_us = Age(strength);
     }
-    // Status and value only: the gateway judges the ages.
-    out.valid &=
-        std::isfinite(out.position_rot) && std::isfinite(out.velocity_rps);
-    const auto& sensor = config_.sensors[i];
+    const double sensor_hz =
+        sensor.kind == hw::SensorKind::kCANrange
+            ? std::min(config_.status_hz, kCanRangeSignalMaxHz)
+            : config_.status_hz;
+    const auto sensor_late_us = static_cast<uint32_t>(
+        std::ceil((kLateStatusPeriods * kUsPerS) / sensor_hz));
     if (out.valid != last_sensor_valid_[i]) {
       LogFeedbackChange(*log_, talos::rio::LogKind::kSensorFeedback, i,
                         sensor.name, sensor.id, sensor.bus, sensor.can_id,
@@ -357,14 +410,11 @@ bool PhoenixBackend::Read(hw::State& s) {
       last_sensor_valid_[i] = out.valid;
     }
     NoteLateness(*log_, talos::rio::LogKind::kSensorFeedbackLate, i,
-                 sensor.name, sensor.id, sensor.bus, sensor.can_id, late_us,
-                 *position_signal, *velocity_signal, sensor_late_[i],
-                 sensor_peak_age_us_[i]);
+                 sensor.name, sensor.id, sensor.bus, sensor.can_id,
+                 sensor_late_us, *position_signal, *velocity_signal,
+                 sensor_late_[i], sensor_peak_age_us_[i]);
     healthy |= out.valid;
-    if (!out.valid) {
-      out.position_rot = 0;
-      out.velocity_rps = 0;
-    }
+    if (!out.valid) hw::MarkInvalid(out);
   }
   const uint64_t devices_end_ns = NowNs();
   log_->AddPhase(TickPhase::kDevices, devices_end_ns - devices_start_ns);
@@ -432,6 +482,12 @@ bool PhoenixBackend::Read(hw::State& s) {
     out.output = pwm_outputs_[i]->GetSpeed();
     out.valid = true;
   }
+  for (std::size_t i = 0; i < leds_.size() && i < config_.leds.size(); ++i) {
+    auto& out = s.leds[i];
+    out.id = config_.leds[i].id;
+    out.valid = std::find(unavailable_.begin(), unavailable_.end(),
+                          config_.leds[i].id) == unavailable_.end();
+  }
   uint32_t motor_fault_mask = 0;
   for (std::size_t i = 0; i < motors_.size(); ++i) {
     if (hw::MotorFaulted(s.motors[i].fault_flags))
@@ -480,7 +536,8 @@ bool PhoenixBackend::Apply(std::span<const hw::MotorRequest> commands) {
     }
     apply_failing_[i] = failed;
     if (!failed) return;
-    motors_[i]->SetControl(ph::controls::NeutralOut{}.WithUpdateFreqHz(0_Hz));
+    MotorTalon(i)->SetControl(
+        ph::controls::NeutralOut{}.WithUpdateFreqHz(0_Hz));
     sim_neutral_[i] = true;
     apply_failed_.push_back(config.id);
   };
@@ -494,7 +551,7 @@ bool PhoenixBackend::Apply(std::span<const hw::MotorRequest> commands) {
   };
   const auto remote_sensor_valid = [&](const hw::MotorConfig& cfg,
                                        uint64_t bound) {
-    if (cfg.feedback != hw::Feedback::kRemoteCANcoder) return true;
+    if (!hw::UsesCANcoder(cfg.feedback)) return true;
     for (std::size_t j = 0; j < config_.sensors.size(); ++j) {
       if (config_.sensors[j].id == cfg.feedback_sensor_id &&
           sensors_[j].encoder) {
@@ -507,7 +564,7 @@ bool PhoenixBackend::Apply(std::span<const hw::MotorRequest> commands) {
   };
   for (std::size_t i = 0; i < commands.size(); ++i) {
     const auto& r = commands[i];
-    auto& m = *motors_[i];
+    auto& m = *MotorTalon(i);
     ctre::phoenix::StatusCode result;
     const auto& config = config_.motors[i];
     if (std::find(unavailable_.begin(), unavailable_.end(), config.id) !=
@@ -516,7 +573,7 @@ bool PhoenixBackend::Apply(std::span<const hw::MotorRequest> commands) {
             foc_unlicensed_.end()) {
       // A missing device cannot acknowledge NeutralOut. Keep trying neutral,
       // but do not turn its transport failure into a whole-robot Apply failure.
-      // A foc motor not read licensed (or its follower) is held the same way.
+      // A Pro-unlicensed motor (or its follower) is held the same way.
       m.SetControl(ph::controls::NeutralOut{}.WithUpdateFreqHz(0_Hz));
       sim_neutral_[i] = true;
       continue;
@@ -530,8 +587,9 @@ bool PhoenixBackend::Apply(std::span<const hw::MotorRequest> commands) {
       if (master == config_.motors.end()) return false;
       const auto master_index =
           static_cast<std::size_t>(master - config_.motors.begin());
-      auto& position = motors_[master_index]->GetPosition(false);
-      auto& velocity = motors_[master_index]->GetVelocity(false);
+      auto& master_talon = *MotorTalon(master_index);
+      auto& position = master_talon.GetPosition(false);
+      auto& velocity = master_talon.GetVelocity(false);
       const uint64_t bound = config_.command_timeout_us;
       const bool feedback_valid =
           ValidMotionFeedback(m.GetPosition(false), m.GetVelocity(false),
@@ -564,6 +622,15 @@ bool PhoenixBackend::Apply(std::span<const hw::MotorRequest> commands) {
       note_send(i, result);
       continue;
     }
+    const bool enable_foc =
+        config.controller == hw::ControllerKind::kTalonFX && config.foc;
+    const auto send_torque = [&](auto&& request) {
+      if (!motors_[i] || !hw::TorqueCurrentAllowed(config, r)) {
+        sim_neutral_[i] = true;
+        return m.SetControl(ph::controls::NeutralOut{}.WithUpdateFreqHz(0_Hz));
+      }
+      return motors_[i]->SetControl(request);
+    };
     sim_neutral_[i] = r.mode == hw::Mode::kNeutral;
     switch (r.mode) {
       case hw::Mode::kNeutral:
@@ -578,13 +645,13 @@ bool PhoenixBackend::Apply(std::span<const hw::MotorRequest> commands) {
             VoltageDutyCap(config.max_voltage, last_battery_v_);
         const double duty = std::clamp(r.demand, -duty_cap, duty_cap);
         result = m.SetControl(ph::controls::DutyCycleOut{duty}
-                                  .WithEnableFOC(config.foc)
+                                  .WithEnableFOC(enable_foc)
                                   .WithUpdateFreqHz(0_Hz));
         break;
       }
       case hw::Mode::kVoltage:
         result = m.SetControl(ph::controls::VoltageOut{units::volt_t{r.demand}}
-                                  .WithEnableFOC(config.foc)
+                                  .WithEnableFOC(enable_foc)
                                   .WithUpdateFreqHz(0_Hz));
         break;
       case hw::Mode::kVelocity:
@@ -592,7 +659,7 @@ bool PhoenixBackend::Apply(std::span<const hw::MotorRequest> commands) {
             ph::controls::VelocityVoltage{units::turns_per_second_t{r.demand}}
                 .WithSlot(r.slot)
                 .WithFeedForward(units::volt_t{r.feedforward_v})
-                .WithEnableFOC(config.foc)
+                .WithEnableFOC(enable_foc)
                 .WithUpdateFreqHz(0_Hz));
         break;
       case hw::Mode::kPosition:
@@ -600,7 +667,7 @@ bool PhoenixBackend::Apply(std::span<const hw::MotorRequest> commands) {
             m.SetControl(ph::controls::PositionVoltage{units::turn_t{r.demand}}
                              .WithSlot(r.slot)
                              .WithFeedForward(units::volt_t{r.feedforward_v})
-                             .WithEnableFOC(config.foc)
+                             .WithEnableFOC(enable_foc)
                              .WithUpdateFreqHz(0_Hz));
         break;
       case hw::Mode::kMotionMagic:
@@ -608,7 +675,15 @@ bool PhoenixBackend::Apply(std::span<const hw::MotorRequest> commands) {
             ph::controls::MotionMagicVoltage{units::turn_t{r.demand}}
                 .WithSlot(r.slot)
                 .WithFeedForward(units::volt_t{r.feedforward_v})
-                .WithEnableFOC(config.foc)
+                .WithEnableFOC(enable_foc)
+                .WithUpdateFreqHz(0_Hz));
+        break;
+      case hw::Mode::kMotionMagicExpo:
+        result = m.SetControl(
+            ph::controls::MotionMagicExpoVoltage{units::turn_t{r.demand}}
+                .WithSlot(r.slot)
+                .WithFeedForward(units::volt_t{r.feedforward_v})
+                .WithEnableFOC(enable_foc)
                 .WithUpdateFreqHz(0_Hz));
         break;
       case hw::Mode::kTorqueCurrent:
@@ -619,17 +694,41 @@ bool PhoenixBackend::Apply(std::span<const hw::MotorRequest> commands) {
         // motor does at exactly 0 A is unmeasured (talOS/hardware/README.md,
         // "Supported Hardware Requests"). A request the gateway would have
         // neutralized is this motor's neutral here too.
-        if (!hw::TorqueCurrentAllowed(config, r)) {
-          sim_neutral_[i] = true;
-          result =
-              m.SetControl(ph::controls::NeutralOut{}.WithUpdateFreqHz(0_Hz));
-          break;
-        }
-        result = m.SetControl(
+        result = send_torque(
             ph::controls::TorqueCurrentFOC{units::ampere_t{r.demand}}
                 .WithMaxAbsDutyCycle(
                     VoltageDutyCap(config.max_voltage, last_battery_v_))
                 .WithUpdateFreqHz(0_Hz));
+        break;
+      case hw::Mode::kVelocityTorqueCurrent:
+        result =
+            send_torque(ph::controls::VelocityTorqueCurrentFOC{
+                units::turns_per_second_t{r.demand}}
+                            .WithSlot(r.slot)
+                            .WithFeedForward(units::ampere_t{r.feedforward_v})
+                            .WithUpdateFreqHz(0_Hz));
+        break;
+      case hw::Mode::kPositionTorqueCurrent:
+        result = send_torque(
+            ph::controls::PositionTorqueCurrentFOC{units::turn_t{r.demand}}
+                .WithSlot(r.slot)
+                .WithFeedForward(units::ampere_t{r.feedforward_v})
+                .WithUpdateFreqHz(0_Hz));
+        break;
+      case hw::Mode::kMotionMagicTorqueCurrent:
+        result = send_torque(
+            ph::controls::MotionMagicTorqueCurrentFOC{units::turn_t{r.demand}}
+                .WithSlot(r.slot)
+                .WithFeedForward(units::ampere_t{r.feedforward_v})
+                .WithUpdateFreqHz(0_Hz));
+        break;
+      case hw::Mode::kMotionMagicExpoTorqueCurrent:
+        result =
+            send_torque(ph::controls::MotionMagicExpoTorqueCurrentFOC{
+                units::turn_t{r.demand}}
+                            .WithSlot(r.slot)
+                            .WithFeedForward(units::ampere_t{r.feedforward_v})
+                            .WithUpdateFreqHz(0_Hz));
         break;
       default:
         return false;
@@ -641,10 +740,12 @@ bool PhoenixBackend::Apply(std::span<const hw::MotorRequest> commands) {
 
 bool PhoenixBackend::ApplyOutputs(
     std::span<const hw::DigitalOutputRequest> digital_outputs,
-    std::span<const hw::PwmRequest> pwm_outputs) {
+    std::span<const hw::PwmRequest> pwm_outputs,
+    std::span<const hw::LedRequest> leds) {
   const PhaseTimer timer{*log_, talos::rio::TickPhase::kOther};
   if (digital_outputs.size() != digital_outputs_.size() ||
-      pwm_outputs.size() != pwm_outputs_.size()) {
+      pwm_outputs.size() != pwm_outputs_.size() ||
+      leds.size() != leds_.size()) {
     return false;
   }
   for (std::size_t i = 0; i < digital_outputs_.size(); ++i) {
@@ -662,6 +763,9 @@ bool PhoenixBackend::ApplyOutputs(
       pwm_outputs_[i]->SetDisabled();
     }
   }
+  for (std::size_t i = 0; i < leds_.size(); ++i) {
+    ApplyLedRequest(i, leds[i]);
+  }
   return true;
 }
 
@@ -671,7 +775,7 @@ void PhoenixBackend::Neutral() {
   // only each motor's ok<->failing transition to avoid a 200 Hz log flood.
   const uint64_t control_start_ns = NowNs();
   for (std::size_t i = 0; i < motors_.size(); ++i) {
-    const auto status = motors_[i]->SetControl(
+    const auto status = MotorTalon(i)->SetControl(
         ph::controls::NeutralOut{}.WithUpdateFreqHz(0_Hz));
     const bool failed = !status.IsOK();
     if (failed) ++neutral_send_failure_count_;
@@ -696,6 +800,7 @@ void PhoenixBackend::Neutral() {
   for (auto& pwm : pwm_outputs_) pwm->SetDisabled();
   // Support matrix: DIO outputs de-energize on every safe-state transition.
   for (auto& dio : digital_outputs_) dio->Set(false);
+  NeutralLeds();
   // Sim: neutral keeps rotor momentum; UpdateSimulation decays it per brake.
   if (is_simulation_) sim_neutral_.fill(true);
   const uint64_t other_end_ns = NowNs();
@@ -709,14 +814,16 @@ bool PhoenixBackend::WatchdogNeutral() {
   if (!devices_lock.owns_lock()) return false;
   // Phoenix 6 serializes SetControl per device (ParentDevice's control lock)
   // and the HAL DIO and PWM writes are safe from any thread, so this may run
-  // beside the loop thread's own sends; the last one sent wins. PWM and DIO
-  // first: a motor whose control lock the stalled loop holds would hold them
-  // back too.
+  // beside the loop thread's own sends; the last one sent wins. PWM, DIO and
+  // LEDs first: a motor whose control lock the stalled loop holds would hold
+  // them back too.
   for (auto& pwm : pwm_outputs_) pwm->SetDisabled();
   for (auto& dio : digital_outputs_) dio->Set(false);
+  WatchdogNeutralLeds();
   bool sent = true;
-  for (auto& motor : motors_) {
-    sent &= motor->SetControl(ph::controls::NeutralOut{}.WithUpdateFreqHz(0_Hz))
+  for (std::size_t i = 0; i < motors_.size(); ++i) {
+    sent &= MotorTalon(i)
+                ->SetControl(ph::controls::NeutralOut{}.WithUpdateFreqHz(0_Hz))
                 .IsOK();
   }
   return sent;

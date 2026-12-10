@@ -71,9 +71,11 @@ class RecordingBackend : public Backend {
   std::span<const uint16_t> ApplyFailedDevices() const override { return {}; }
 
   bool ApplyOutputs(std::span<const DigitalOutputRequest> digital_outputs,
-                    std::span<const PwmRequest> pwm_outputs) override {
+                    std::span<const PwmRequest> pwm_outputs,
+                    std::span<const LedRequest> leds) override {
     last_digital_outputs.assign(digital_outputs.begin(), digital_outputs.end());
     last_pwm_outputs.assign(pwm_outputs.begin(), pwm_outputs.end());
+    (void)leds;
     return true;
   }
 

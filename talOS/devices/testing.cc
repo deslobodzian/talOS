@@ -44,7 +44,8 @@ std::vector<std::pair<Kind, std::uint16_t>> SimHardware::Impl::Keys(
   std::vector<std::pair<Kind, std::uint16_t>> keys;
   for (const Kind kind :
        {Kind::kMotor, Kind::kCANcoder, Kind::kGyro, Kind::kDigitalInput,
-        Kind::kDigitalOutput, Kind::kAnalogInput, Kind::kEncoder, Kind::kPwm}) {
+        Kind::kDigitalOutput, Kind::kAnalogInput, Kind::kEncoder, Kind::kPwm,
+        Kind::kCANrange, Kind::kCANdle}) {
     try {
       keys.emplace_back(TableOf(kind), Id(node, kind, device));
     } catch (const std::invalid_argument&) {
@@ -83,10 +84,18 @@ SimHardware::SimHardware(Sim& sim) : impl_{std::make_shared<Impl>(sim)} {
   // wrapped as set_cancoder() wraps it.
   for (const auto& sensor : impl.config.hardware.sensors) {
     const double start = hardware::SimSensorStartRot(sensor);
-    impl.sensors[sensor.id].position =
-        sensor.kind == hardware::SensorKind::kCANcoder
-            ? hardware::CANcoderAbsoluteRot(start)
-            : start;
+    auto& axis = impl.sensors[sensor.id];
+    axis.position = sensor.kind == hardware::SensorKind::kCANcoder
+                        ? hardware::CANcoderAbsoluteRot(start)
+                        : start;
+    if (sensor.kind == hardware::SensorKind::kPigeon2) {
+      axis.pitch_rot = sensor.mount_pitch_rot;
+      axis.roll_rot = sensor.mount_roll_rot;
+    }
+  }
+  for (const auto& led : impl.config.hardware.leds) {
+    impl.led_requests[led.id] = hardware::LedRequest{.id = led.id};
+    impl.applied_leds[led.id] = hardware::LedRequest{.id = led.id};
   }
   for (const auto& motor : impl.config.hardware.motors) {
     impl.motors[motor.id].position =
@@ -96,10 +105,10 @@ SimHardware::SimHardware(Sim& sim) : impl_{std::make_shared<Impl>(sim)} {
   // held from the start, so an ideal tick allocates nothing.
   const auto& motors = impl.config.hardware.motors;
   const auto& sensors = impl.config.hardware.sensors;
-  // The CANcoder a motor reads as its remote sensor, or none.
+  // The CANcoder a motor reads as its feedback sensor, or none.
   const auto cancoder_of =
       [&](const hardware::MotorConfig& motor) -> const hardware::SensorConfig* {
-    if (motor.feedback != hardware::Feedback::kRemoteCANcoder) return nullptr;
+    if (!hardware::UsesCANcoder(motor.feedback)) return nullptr;
     for (const auto& sensor : sensors) {
       if (sensor.id == motor.feedback_sensor_id) {
         return sensor.kind == hardware::SensorKind::kCANcoder ? &sensor
@@ -209,8 +218,11 @@ void SimHardware::set_cancoder(std::string_view node, std::string_view device,
                                std::uint32_t position_age_us,
                                std::uint32_t velocity_age_us) {
   const std::uint16_t id = impl_->Id(node, Kind::kCANcoder, device);
-  impl_->sensors[id] = {hardware::CANcoderAbsoluteRot(position), velocity,
-                        position_age_us, velocity_age_us};
+  auto& axis = impl_->sensors[id];
+  axis.position = hardware::CANcoderAbsoluteRot(position);
+  axis.velocity = velocity;
+  axis.position_age_us = position_age_us;
+  axis.velocity_age_us = velocity_age_us;
   impl_->Reanchor(Kind::kCANcoder, id);
 }
 
@@ -218,8 +230,30 @@ void SimHardware::set_gyro(std::string_view node, std::string_view device,
                            double yaw, double yaw_rate,
                            std::uint32_t yaw_age_us,
                            std::uint32_t yaw_rate_age_us) {
-  impl_->sensors[impl_->Id(node, Kind::kGyro, device)] = {
-      yaw, yaw_rate, yaw_age_us, yaw_rate_age_us};
+  auto& axis = impl_->sensors[impl_->Id(node, Kind::kGyro, device)];
+  axis.position = yaw;
+  axis.velocity = yaw_rate;
+  axis.position_age_us = yaw_age_us;
+  axis.velocity_age_us = yaw_rate_age_us;
+}
+
+void SimHardware::set_gyro_attitude(std::string_view node,
+                                    std::string_view device, double pitch_rot,
+                                    double roll_rot) {
+  auto& axis = impl_->sensors[impl_->Id(node, Kind::kGyro, device)];
+  axis.pitch_rot = pitch_rot;
+  axis.roll_rot = roll_rot;
+}
+
+void SimHardware::set_canrange(std::string_view node, std::string_view device,
+                               double distance_m, bool detected,
+                               double signal_strength, double std_dev_m) {
+  auto& axis = impl_->sensors[impl_->Id(node, Kind::kCANrange, device)];
+  axis.position = distance_m;
+  axis.velocity = signal_strength;
+  axis.pitch_rot = std_dev_m;
+  axis.roll_rot = 0.0;
+  axis.detected = detected;
 }
 
 void SimHardware::set_gateway_clock(Duration gateway_offset, Duration latency) {
@@ -258,15 +292,18 @@ void SimHardware::set_connected(std::string_view node, std::string_view device,
 void SimHardware::reset_device(std::string_view node, std::string_view device) {
   bool found = false;
   for (const auto& key : impl_->Keys(node, device)) {
-    if (key.first != Kind::kMotor && key.first != Kind::kCANcoder) continue;
+    if (key.first != Kind::kMotor && key.first != Kind::kCANcoder &&
+        key.first != Kind::kCANdle) {
+      continue;
+    }
     impl_->resetting[key] = Impl::kRestoreStates;
     ++impl_->device_reset_count;
     found = true;
   }
   if (!found) {
-    throw std::invalid_argument(std::string{node} + ": '" +
-                                std::string{device} +
-                                "' is not a motor, CANcoder or gyro");
+    throw std::invalid_argument(
+        std::string{node} + ": '" + std::string{device} +
+        "' is not a motor, CANcoder, gyro, CANrange or CANdle");
   }
 }
 
@@ -330,6 +367,13 @@ std::optional<double> SimHardware::pwm(std::string_view node,
   return found->second;
 }
 
+hardware::LedRequest SimHardware::led(std::string_view node,
+                                      std::string_view device) const {
+  const std::uint16_t id = impl_->Id(node, Kind::kCANdle, device);
+  impl_->Collect();
+  return Impl::ValueOr(impl_->led_requests, id, hardware::LedRequest{.id = id});
+}
+
 hardware::MotorRequest SimHardware::applied_motor(
     std::string_view node, std::string_view device) const {
   const std::uint16_t id = impl_->Id(node, Kind::kMotor, device);
@@ -351,6 +395,13 @@ std::optional<double> SimHardware::applied_pwm(std::string_view node,
   const auto found = impl_->applied_pwm_outputs.find(id);
   if (found == impl_->applied_pwm_outputs.end()) return std::nullopt;
   return found->second;
+}
+
+hardware::LedRequest SimHardware::applied_led(std::string_view node,
+                                              std::string_view device) const {
+  const std::uint16_t id = impl_->Id(node, Kind::kCANdle, device);
+  impl_->Collect();
+  return impl_->applied_leds.at(id);
 }
 
 driver_station::DriverStationData DsPacket(std::uint32_t flags) {

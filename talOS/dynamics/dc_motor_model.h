@@ -33,6 +33,11 @@ struct DcMotorSpec {
   //     4.05 N*m stall (ReCalc / CTRE Kraken X44 datasheet).
   //   Falcon 500 (CTRE/VEXpro, non-FOC): 6380 rpm free, 257 A stall, 1.5 A
   //     free, 4.69 N*m stall (ReCalc / CTRE Falcon 500 datasheet).
+  //   Minion (CTRE/WCP, TalonFXS): 7200 rpm free, 200 A stall, 2.0 A free,
+  //     3.1 N*m stall (CTRE Minion datasheet).
+  //   NEO (REV): 5676 rpm free, 105 A stall, 1.8 A free, 2.6 N*m stall.
+  //   NEO 550 (REV): 11000 rpm free, 100 A stall, 1.4 A free, 0.97 N*m stall.
+  //   NEO Vortex (REV): 6784 rpm free, 211 A stall, 3.6 A free, 3.60 N*m stall.
   static constexpr DcMotorSpec KrakenX60() noexcept {
     return {6000.0 / 60.0, 366.0, 2.0, 7.09};
   }
@@ -41,6 +46,18 @@ struct DcMotorSpec {
   }
   static constexpr DcMotorSpec Falcon500() noexcept {
     return {6380.0 / 60.0, 257.0, 1.5, 4.69};
+  }
+  static constexpr DcMotorSpec Minion() noexcept {
+    return {7200.0 / 60.0, 200.0, 2.0, 3.1};
+  }
+  static constexpr DcMotorSpec Neo() noexcept {
+    return {5676.0 / 60.0, 105.0, 1.8, 2.6};
+  }
+  static constexpr DcMotorSpec Neo550() noexcept {
+    return {11000.0 / 60.0, 100.0, 1.4, 0.97};
+  }
+  static constexpr DcMotorSpec NeoVortex() noexcept {
+    return {6784.0 / 60.0, 211.0, 3.6, 3.60};
   }
 
   double resistance_ohm() const noexcept {

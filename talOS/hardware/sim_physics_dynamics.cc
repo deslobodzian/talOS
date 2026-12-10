@@ -130,10 +130,10 @@ void PhysicsSimBackend::StepRigidBodyShaft(
     }
     if (stopped && powered_[root]) {
       const auto& m_root = config_.motors[root];
-      if (commands_[root].mode == Mode::kTorqueCurrent) {
+      if (IsTorqueCurrentMode(commands_[root].mode)) {
         applied_volts_[root] = LimitWindingVoltage(
             root, m_root,
-            TorqueCurrentVolts(root, m_root, commands_[root].demand));
+            TorqueCurrentVolts(root, m_root, torque_demand_a_[root]));
       } else {
         applied_volts_[root] =
             LimitWindingVoltage(root, m_root, raw_volts[root]);
@@ -196,10 +196,10 @@ void PhysicsSimBackend::StepRigidBodyShaft(
         const double ceiling = dynamics::VoltageCeiling(mk.max_voltage, supply);
         const double dir_k = Direction(k);
         const bool is_tc =
-            (k == root && commands_[k].mode == Mode::kTorqueCurrent);
+            (k == root && IsTorqueCurrentMode(commands_[k].mode));
         double cmd_v_cfg = 0.0;
         if (k == root) {
-          cmd_v_cfg = is_tc ? TorqueCurrentVoltsAt(k, mk, commands_[k].demand,
+          cmd_v_cfg = is_tc ? TorqueCurrentVoltsAt(k, mk, torque_demand_a_[k],
                                                    supply, rps_k)
                             : raw_volts[k];
         } else {
@@ -216,8 +216,8 @@ void PhysicsSimBackend::StepRigidBodyShaft(
         if (is_tc) {
           const double peak_a = PeakTorqueCurrent(mk);
           const double i_req =
-              std::isfinite(commands_[k].demand)
-                  ? std::clamp(commands_[k].demand, -peak_a, peak_a)
+              std::isfinite(torque_demand_a_[k])
+                  ? std::clamp(torque_demand_a_[k], -peak_a, peak_a)
                   : 0.0;
           if (std::abs(i_req) > kZeroDemandEpsA) {
             v_ceil_rotor = dir_k * (i_req > 0.0 ? ceiling : -ceiling);
@@ -369,10 +369,10 @@ void PhysicsSimBackend::StepRigidBodyShaft(
   // consistent.
   if (powered_[root]) {
     const auto& m_root = config_.motors[root];
-    if (commands_[root].mode == Mode::kTorqueCurrent) {
+    if (IsTorqueCurrentMode(commands_[root].mode)) {
       applied_volts_[root] = LimitWindingVoltage(
           root, m_root,
-          TorqueCurrentVolts(root, m_root, commands_[root].demand));
+          TorqueCurrentVolts(root, m_root, torque_demand_a_[root]));
     } else {
       applied_volts_[root] = LimitWindingVoltage(root, m_root, raw_volts[root]);
     }
@@ -496,9 +496,9 @@ void PhysicsSimBackend::StepChassisDynamic(
 
       if (powered_[d]) {
         const double ceiling = dynamics::VoltageCeiling(md.max_voltage, supply);
-        const bool is_tc = (commands_[d].mode == Mode::kTorqueCurrent);
+        const bool is_tc = IsTorqueCurrentMode(commands_[d].mode);
         const double cmd_v =
-            is_tc ? TorqueCurrentVoltsAt(d, md, commands_[d].demand, supply,
+            is_tc ? TorqueCurrentVoltsAt(d, md, torque_demand_a_[d], supply,
                                          rps_d)
                   : raw_volts[d];
         const double v_lim_cfg =
@@ -512,8 +512,8 @@ void PhysicsSimBackend::StepChassisDynamic(
         if (is_tc) {
           const double peak_a = PeakTorqueCurrent(md);
           const double i_req =
-              std::isfinite(commands_[d].demand)
-                  ? std::clamp(commands_[d].demand, -peak_a, peak_a)
+              std::isfinite(torque_demand_a_[d])
+                  ? std::clamp(torque_demand_a_[d], -peak_a, peak_a)
                   : 0.0;
           v_ceil_rotor = dir_d * (i_req > 0.0   ? ceiling
                                   : i_req < 0.0 ? -ceiling
@@ -719,9 +719,9 @@ void PhysicsSimBackend::StepChassisDynamic(
                                      r_true;
     if (powered_[d]) {
       const auto& md = config_.motors[d];
-      if (commands_[d].mode == Mode::kTorqueCurrent && md.master_id == 0) {
+      if (IsTorqueCurrentMode(commands_[d].mode) && md.master_id == 0) {
         applied_volts_[d] = LimitWindingVoltage(
-            d, md, TorqueCurrentVolts(d, md, commands_[d].demand));
+            d, md, TorqueCurrentVolts(d, md, torque_demand_a_[d]));
       } else {
         applied_volts_[d] = LimitWindingVoltage(d, md, raw_volts[d]);
       }

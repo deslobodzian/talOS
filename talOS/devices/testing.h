@@ -105,6 +105,8 @@
 
 namespace talos::testing {
 
+inline constexpr double kDefaultCanrangeSignalStrength = 5000.0;
+
 class SimHardware {
  public:
   explicit SimHardware(Sim& sim);
@@ -189,6 +191,12 @@ class SimHardware {
   void set_gyro(std::string_view node, std::string_view device, double yaw,
                 double yaw_rate, std::uint32_t yaw_age_us = 0,
                 std::uint32_t yaw_rate_age_us = 0);
+  void set_gyro_attitude(std::string_view node, std::string_view device,
+                         double pitch_rot, double roll_rot);
+  void set_canrange(std::string_view node, std::string_view device,
+                    double distance_m, bool detected,
+                    double signal_strength = kDefaultCanrangeSignalStrength,
+                    double std_dev_m = 0.0);
   // The RoboRIO's clock and link: from now on the gateway clock reads sim
   // time + `gateway_offset` (states and Driver Station packets are stamped
   // with it), and each state, and the Driver Station packet sent with it, is
@@ -222,9 +230,10 @@ class SimHardware {
   // A device reset, as the gateway reports one: the next state counts it in
   // device_reset_count, and that state and the one after mask it (valid ==
   // false) with what the gateway masks along with it: its followers and the
-  // motors it feeds as a remote CANcoder. Applies to the motor, CANcoder or
-  // gyro of the node so named; throws std::invalid_argument when there is
-  // none (an unknown name, or only another kind of device).
+  // motors it feeds as a remote CANcoder. Applies to the motor, CANcoder,
+  // gyro, CANrange or CANdle of the node so named; throws
+  // std::invalid_argument when there is none (an unknown name, or only another
+  // kind of device).
   void reset_device(std::string_view node, std::string_view device);
   // The next `count` gateway ticks happen (their sequence numbers are used)
   // but their States, Driver Station packets and /hw/status go nowhere, as
@@ -261,6 +270,8 @@ class SimHardware {
   bool digital_output(std::string_view node, std::string_view device) const;
   std::optional<double> pwm(std::string_view node,
                             std::string_view device) const;
+  hardware::LedRequest led(std::string_view node,
+                           std::string_view device) const;
 
   // Applied outputs after per-node expiry, the gateway's merged-observation
   // check, omitted-output neutralization, follower resolution and the
@@ -273,6 +284,8 @@ class SimHardware {
                               std::string_view device) const;
   std::optional<double> applied_pwm(std::string_view node,
                                     std::string_view device) const;
+  hardware::LedRequest applied_led(std::string_view node,
+                                   std::string_view device) const;
 
  private:
   struct Impl;

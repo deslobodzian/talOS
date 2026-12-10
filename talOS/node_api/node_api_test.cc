@@ -783,16 +783,15 @@ dio = 2
         talos_sim_latest_raw(sim, "/hw/state", packet.data(), kPacketSize), 1);
     uint32_t wire_size = 0;
     std::memcpy(&wire_size, packet.data(), sizeof wire_size);
-    ASSERT_GE(wire_size, 84u + 45u);
+    ASSERT_GE(wire_size, 78u + 37u);
     ASSERT_LE(wire_size, kPacketSize - kWire);
-    uint16_t motor_count = 0;
-    std::memcpy(&motor_count, packet.data() + kWire + 70, sizeof motor_count);
+    const uint8_t motor_count = packet[kWire + 70];
     ASSERT_EQ(motor_count, 1u);
-    ASSERT_EQ(packet[kWire + 84 + 2], 1u);  // motors[0].valid
+    ASSERT_EQ(packet[kWire + 78 + 2], 1u);  // motors[0].valid
     double pos = 0;
     double vel = 0;
-    std::memcpy(&pos, packet.data() + kWire + 84 + 3, sizeof pos);
-    std::memcpy(&vel, packet.data() + kWire + 84 + 11, sizeof vel);
+    std::memcpy(&pos, packet.data() + kWire + 78 + 3, sizeof pos);
+    std::memcpy(&vel, packet.data() + kWire + 78 + 11, sizeof vel);
     ASSERT_DOUBLE_EQ(pos, expected_pos);
     ASSERT_DOUBLE_EQ(vel, expected_vel);
     uint64_t sample_time_us = 0;
@@ -805,9 +804,9 @@ dio = 2
     std::memcpy(packet.data() + kWire + 24, &sample_time_us,
                 sizeof sample_time_us);
     std::memcpy(packet.data() + kWire + 48, &sequence, sizeof sequence);
-    std::memcpy(packet.data() + kWire + 84 + 19, &voltage, sizeof voltage);
-    ASSERT_EQ(talos_sim_hardware_lose_states(hw, 1), TALOS_OK)
-        << talos_last_error();
+    const auto mv = static_cast<int16_t>(voltage * 1000.0);
+    std::memcpy(packet.data() + kWire + 78 + 19, &mv, sizeof mv);
+    ASSERT_EQ(talos_sim_hardware_lose_states(hw, 1), TALOS_OK);
     ASSERT_EQ(
         talos_sim_publish_raw(sim, "/hw/state", packet.data(), kPacketSize),
         TALOS_OK)
@@ -833,7 +832,7 @@ dio = 2
   EXPECT_DOUBLE_EQ(wheel.supply_current_a, 18.0);
   EXPECT_EQ(cc.valid, 1);
   EXPECT_DOUBLE_EQ(cc.position, 0.2);
-  EXPECT_DOUBLE_EQ(cc.velocity, 0.3);
+  EXPECT_DOUBLE_EQ(cc.velocity, static_cast<double>(0.3f));
   EXPECT_EQ(gyro.valid, 1);
   EXPECT_DOUBLE_EQ(gyro.position, 0.0);
   EXPECT_DOUBLE_EQ(gyro.velocity, -0.5);
@@ -1012,7 +1011,7 @@ TEST(NodeApiTorque, TorqueCurrentModeReachesTheRequestAndTheNextIsRefused) {
   EXPECT_EQ(request.ff_volts, 0.0);
   EXPECT_EQ(request.slot, 0);
 
-  torquer.mode = TALOS_MODE_TORQUE_CURRENT + 1;
+  torquer.mode = TALOS_MODE_MOTION_MAGIC_EXPO_TORQUE_CURRENT + 1;
   ASSERT_EQ(talos_sim_step(sim, 30 * kMs), TALOS_OK) << talos_last_error();
   EXPECT_EQ(torquer.result, TALOS_ERR);
   talos_sim_hardware_destroy(hw);

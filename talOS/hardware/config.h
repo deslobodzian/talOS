@@ -13,27 +13,60 @@
 
 namespace talos::hardware {
 
-inline constexpr std::size_t kMaxMotors = 16;
+inline constexpr std::size_t kMaxMotors = 20;
 inline constexpr std::size_t kMaxSensors = 12;
 inline constexpr std::size_t kMaxDigitalInputs = 8;
 inline constexpr std::size_t kMaxDigitalOutputs = 4;
 inline constexpr std::size_t kMaxAnalogInputs = 4;
 inline constexpr std::size_t kMaxEncoders = 4;
 inline constexpr std::size_t kMaxPwmOutputs = 4;
+inline constexpr std::size_t kMaxLeds = 2;
 inline constexpr std::size_t kMaxConfigNameLength = 63;
 // The longest Config::command_timeout_us config load accepts (Validate).
 inline constexpr uint32_t kMaxCommandTimeoutUs = 500'000;
 
 using ConfigString = FixedString<kMaxConfigNameLength>;
 
-enum class SensorKind : uint8_t { kCANcoder = 1, kPigeon2 = 2 };
-enum class Feedback : uint8_t { kRotor = 0, kRemoteCANcoder = 1 };
+enum class ControllerKind : uint8_t { kTalonFX = 0, kTalonFXS = 1 };
+enum class MotorArrangement : uint8_t {
+  kNone = 0,
+  kMinionJst = 1,
+  kBrushedDc = 2,
+  kNeoJst = 3,
+  kNeo550Jst = 4,
+  kVortexJst = 5,
+};
+enum class SensorKind : uint8_t {
+  kCANcoder = 1,
+  kPigeon2 = 2,
+  kCANrange = 3,
+};
+enum class Feedback : uint8_t {
+  kRotor = 0,
+  kRemoteCANcoder = 1,
+  kFusedCANcoder = 2,
+  kSyncCANcoder = 3,
+};
+inline constexpr bool UsesCANcoder(Feedback feedback) noexcept {
+  return feedback == Feedback::kRemoteCANcoder ||
+         feedback == Feedback::kFusedCANcoder ||
+         feedback == Feedback::kSyncCANcoder;
+}
+inline constexpr bool FeedbackNeedsPro(Feedback feedback) noexcept {
+  return feedback == Feedback::kFusedCANcoder ||
+         feedback == Feedback::kSyncCANcoder;
+}
 enum class GravityType : uint8_t { kElevatorStatic = 0, kArmCosine = 1 };
-// A switch wired to the TalonFX's own forward or reverse limit input. While it
-// is asserted (a normally open switch closed, a normally closed one open) the
-// TalonFX itself holds output toward that direction neutral, in every control
-// mode and whatever the position frame; output away from it still drives.
-// kNormallyOpen, enabled, is Phoenix's default for both inputs.
+enum class LedStripType : uint8_t {
+  kGrb = 0,
+  kRgb = 1,
+  kBrg = 2,
+  kGrbw = 3,
+  kRgbw = 4,
+  kBrgw = 5,
+};
+// Hardware limit switch wired to the Talon's forward or reverse limit input.
+// kNormallyOpen (enabled) matches Phoenix's default.
 enum class LimitSwitch : uint8_t {
   kNormallyOpen = 0,
   kNormallyClosed = 1,
@@ -54,9 +87,16 @@ struct LocalMotorSetting {
   bool operator==(const LocalMotorSetting&) const { return true; }
 };
 
-// The motor a TalonFX drives. Only the physics simulator reads it, for its
-// winding model (sim_physics.h MotorModelFor).
-enum class MotorType : uint8_t { kKrakenX60 = 0, kKrakenX44, kFalcon500 };
+// The motor a Talon drives (physics simulator winding model only).
+enum class MotorType : uint8_t {
+  kKrakenX60 = 0,
+  kKrakenX44,
+  kFalcon500,
+  kMinion,
+  kNeo,
+  kNeo550,
+  kVortex,
+};
 
 // A motor type the RoboRIO never reads: like LocalMotorSetting, not on the
 // config wire and equal whatever its value.
@@ -86,37 +126,24 @@ struct MotorConfig {
   LimitSwitch reverse_limit_switch{LimitSwitch::kNormallyOpen};
   double max_velocity_rps{100};
   double cruise_velocity_rps{20}, acceleration_rps2{40}, jerk_rps3{0};
+  // Motion Magic Expo profile constants (Phoenix 6 defaults: 0.12 V/rps,
+  // 0.1 V/rps^2). On the config wire and in ConfigurationId.
+  double motion_magic_expo_kv{0.12};
+  double motion_magic_expo_ka{0.1};
   std::array<Gains, 3> slots{};
   uint16_t master_id{0};  // Zero denotes an independent motor.
   bool oppose_master{false};
-  // [motors.*] foc: FOC commutation (Phoenix EnableFOC) on every duty-cycle,
-  // voltage, velocity, position and motion-magic request the RoboRIO sends
-  // this motor. Needs a Phoenix Pro licence, which the RoboRIO checks at
-  // configure by reading the device's IsProLicensed signal (whether a
-  // CANivore's licence shows there is unconfirmed). On the config wire and in
-  // ConfigurationId; refused on a follower, which copies its master's output.
+  ControllerKind controller{ControllerKind::kTalonFX};
+  // External motor wiring for TalonFXS; kNone on TalonFX.
+  MotorArrangement motor_arrangement{MotorArrangement::kNone};
+  // FOC commutation (Phoenix Pro, TalonFX only; refused on followers/TalonFXS).
   bool foc{false};
-  // [motors.*] max_torque_current_a: the largest stator current a
-  // torque-current demand may ask for, amperes; 0 (the default) refuses the
-  // mode. Needs foc, at most stator_limit_a, refused on a follower and on a
-  // motor with one (the mode drives a single motor). On the config wire and
-  // in ConfigurationId.
+  // Max stator current for TorqueCurrentFOC modes (A); 0 refuses torque modes.
+  // Requires TalonFX + foc, <= stator_limit_a, single motor only.
   double max_torque_current_a{0};
-  // Main processor only (talOS/devices), not sent to the controller and not
-  // part of ConfigurationId: [motors.*] position_frame = "absolute" (true)
-  // or "rezero" (false, the default). A rezero-frame motor's position and
-  // motion-magic demands go out neutral until the owning node's
-  // Motor::rezero holds, and again once a device reset or gateway boot drops
-  // it. An absolute-frame motor (remote CANcoder feedback only) commands
-  // positions in the sensor's frame, which survives a reset, from its first
-  // state, and keeps its rezero across resets.
+  // Main-processor only: "absolute" (true, CANcoder feedback only) vs "rezero".
   LocalMotorSetting absolute_position_frame{};
-  // [motors.*] motor_type = "kraken_x60" (the default), "kraken_x44" or
-  // "falcon_500": the physics simulator's stall current and free speed. Not
-  // sent to the controller and not part of ConfigurationId; the physics
-  // backend inside sim_gateway takes it from sim_gateway's own parse of the
-  // robot config, since a pushed config carries none
-  // (sim::PhysicsSimBackend::SetLocalMotorTypes).
+  // Main-processor only: physics simulator winding model.
   LocalMotorType motor_type{};
   bool operator==(const MotorConfig&) const = default;
 };
@@ -128,8 +155,19 @@ struct SensorConfig {
   int can_id{};
   ConfigString bus{"rio"};
   bool inverted{false};
-  // CANcoder magnet offset, or Pigeon mount yaw added before inversion.
+  // CANcoder magnet offset, or Pigeon2 mount yaw added before inversion.
   double offset_rot{0};  // rotations, [-0.5, 0.5)
+  // Pigeon2 mount pitch and roll offsets, rotations in [-0.5, 0.5).
+  double mount_pitch_rot{0};
+  double mount_roll_rot{0};
+  // CANrange proximity and FoV parameters (Phoenix 6 defaults).
+  double proximity_threshold_m{0.4};
+  double proximity_hysteresis_m{0.01};
+  double min_signal_strength{2500.0};
+  double fov_center_x_deg{0.0};
+  double fov_center_y_deg{0.0};
+  double fov_range_x_deg{27.0};
+  double fov_range_y_deg{27.0};
   bool operator==(const SensorConfig&) const = default;
 };
 
@@ -207,6 +245,17 @@ struct PwmConfig {
   bool operator==(const PwmConfig&) const = default;
 };
 
+struct LedConfig {
+  uint16_t id{};
+  ConfigString name;
+  int can_id{};
+  ConfigString bus{"rio"};
+  LedStripType strip_type{LedStripType::kGrb};
+  double brightness{1.0};  // [0.0, 1.0]
+  uint16_t led_count{0};   // external strip LEDs beyond the 8 onboard LEDs
+  bool operator==(const LedConfig&) const = default;
+};
+
 // The RoboRIO's channels (WPILib 2026 athena HAL, PortsInternal.h), which
 // Validate holds every configuration to: digital channels 0-30 (0-9 the DIO
 // header, 10-25 the MXP, 26-30 the SPI header), PWM channels 0-19 (0-9 the
@@ -237,12 +286,13 @@ struct Devices {
   std::vector<uint16_t> analog_inputs;
   std::vector<uint16_t> encoders;
   std::vector<uint16_t> pwm_outputs;
-  // Whether this subsystem drives an output (motor, digital output or PWM
-  // output): the bridge merges and times out its requests, the configuration
-  // bounds its period_us, and the launcher treats it as an actuator owner. A
-  // new output kind joins here first.
+  std::vector<uint16_t> leds;
+  // Whether this subsystem drives an output (motor, digital output, PWM output,
+  // or CANdle LED): the bridge merges and times out its requests, config bounds
+  // its period_us, and the launcher treats it as an actuator owner.
   bool owns_actuators() const {
-    return !motors.empty() || !digital_outputs.empty() || !pwm_outputs.empty();
+    return !motors.empty() || !digital_outputs.empty() ||
+           !pwm_outputs.empty() || !leds.empty();
   }
   bool operator==(const Devices&) const = default;
 };
@@ -258,6 +308,7 @@ struct Config {
   FixedVector<AnalogInputConfig, kMaxAnalogInputs> analog_inputs;
   FixedVector<EncoderConfig, kMaxEncoders> encoders;
   FixedVector<PwmConfig, kMaxPwmOutputs> pwm_outputs;
+  FixedVector<LedConfig, kMaxLeds> leds;
   uint32_t period_us{
       5000};  // 200 Hz setpoints/telemetry, PID stays on TalonFX.
   uint32_t command_timeout_us{100000};
@@ -289,10 +340,10 @@ uint64_t TryConfigurationId(const Config& config) noexcept;
 // The largest motor limits a gateway configures. A configuration with a
 // motor past one, or with one not finite, is refused by the gateway when it
 // arrives (or is restored) and by config load, which runs the same check.
-inline constexpr double kCeilingMaxSupplyCurrentA = 60.0;
-inline constexpr double kCeilingMaxStatorCurrentA = 100.0;
+inline constexpr double kCeilingMaxSupplyCurrentA = 80.0;
+inline constexpr double kCeilingMaxStatorCurrentA = 160.0;
 inline constexpr double kCeilingMaxVoltageV = 12.0;
-inline constexpr double kCeilingMaxVelocityRps = 100.0;
+inline constexpr double kCeilingMaxVelocityRps = 130.0;
 
 struct CeilingCheckResult {
   bool ok{true};

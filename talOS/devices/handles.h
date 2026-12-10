@@ -1,8 +1,8 @@
 #pragma once
 
 // Hardware device handles for talos::Node (included by
-// talOS/devices/devices.h): Motor, CANcoder, Gyro, DigitalInput, DigitalOutput,
-// AnalogInput, Encoder and PwmOutput.
+// talOS/devices/devices.h): Motor, CANcoder, Gyro, CANrange, CANdle,
+// DigitalInput, DigitalOutput, AnalogInput, Encoder and PwmOutput.
 
 #include <cstddef>
 #include <cstdint>
@@ -32,6 +32,18 @@ class Motor {
   void set_velocity(double rps, double ff_volts = 0, int slot = 0);  // PID
   void set_position(double rot, double ff_volts = 0, int slot = 0);  // PID
   void set_motion_magic(double rot, double ff_volts = 0, int slot = 0);
+  // Closed-loop TorqueCurrentFOC modes (stator A feedforward; need TalonFX,
+  // foc = true, max_torque_current_a > 0). Position/MotionMagic modes require
+  // a position frame (zeroed or position_frame = "absolute").
+  void set_velocity_torque_current(double rps, double ff_amps = 0,
+                                   int slot = 0);
+  void set_position_torque_current(double rot, double ff_amps = 0,
+                                   int slot = 0);
+  void set_motion_magic_torque_current(double rot, double ff_amps = 0,
+                                       int slot = 0);
+  void set_motion_magic_expo(double rot, double ff_volts = 0, int slot = 0);
+  void set_motion_magic_expo_torque_current(double rot, double ff_amps = 0,
+                                            int slot = 0);
   // Stator current, amperes, through Phoenix TorqueCurrentFOC. Needs
   // [motors.*] foc = true and max_torque_current_a > 0, else it throws
   // std::invalid_argument naming the motor and the key. Clamped to
@@ -137,6 +149,8 @@ class Gyro {  // Pigeon2
   bool zeroed() const;
   double yaw() const;       // rotations, CCW+
   double yaw_rate() const;  // rotations/s, CCW+
+  double pitch() const;     // rotations, 0 while invalid
+  double roll() const;      // rotations, 0 while invalid
   bool connected() const;   // sample valid and hardware state fresh
   std::optional<Time> yaw_time() const;
   std::optional<Time> yaw_rate_time() const;
@@ -205,6 +219,60 @@ class PwmOutput {
   // No pulse in this tick's flush: a servo goes limp and a PWM motor
   // controller sees no signal. The same as not calling set() in this update().
   void stop();
+
+ private:
+  HardwareLink* link_{nullptr};
+  std::size_t index_{0};
+};
+
+// CANdle LED request mode (matches talos::hardware::LedMode).
+enum class LedMode : std::uint8_t {
+  kOff = 0,
+  kSolid = 1,
+  kStrobe = 2,
+  kRainbow = 3,
+  kSingleFade = 4,
+  kLarson = 5,
+  kColorFlow = 6,
+};
+
+// CANrange Time-of-Flight distance and proximity sensor. All numeric getters
+// return 0.0 and detected() returns false when valid() is false.
+class CANrange {
+ public:
+  CANrange() = default;
+  CANrange(Node& node, std::string_view name);
+  bool valid() const;
+  double distance_m() const;
+  bool detected() const;
+  double signal_strength() const;
+  double distance_std_dev_m() const;
+
+ private:
+  HardwareLink* link_{nullptr};
+  std::size_t index_{0};
+};
+
+inline constexpr std::uint8_t kFullLedBrightness = 255;
+inline constexpr float kDefaultLedAnimationRateHz = 4.0f;
+
+// CANdle addressable LED controller (commanded inside update(); fails closed to
+// kOff when disabled, untargeted, omitted, or given invalid bounds/rate).
+class CANdle {
+ public:
+  CANdle() = default;
+  CANdle(Node& node, std::string_view name);
+  bool valid() const;
+  void set_off();
+  void set_solid(std::uint8_t r, std::uint8_t g, std::uint8_t b,
+                 std::uint8_t w = 0, std::uint16_t start_index = 0,
+                 std::uint16_t count = 0,
+                 std::uint8_t brightness = kFullLedBrightness);
+  void set_animation(LedMode mode, std::uint8_t r = 0, std::uint8_t g = 0,
+                     std::uint8_t b = 0, std::uint8_t w = 0,
+                     float rate_hz = kDefaultLedAnimationRateHz,
+                     std::uint16_t start_index = 0, std::uint16_t count = 0,
+                     std::uint8_t brightness = kFullLedBrightness);
 
  private:
   HardwareLink* link_{nullptr};
