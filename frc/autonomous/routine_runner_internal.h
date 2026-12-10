@@ -1,8 +1,8 @@
 #pragma once
 
-// Internal startup/runtime helpers shared between `routine_runner_compile.cc`
-// and `routine_runner.cc`. Not part of the public `//frc/autonomous` header
-// surface.
+// Internal startup/runtime helpers shared between `routine_runner_compile.cc`,
+// `routine_runner.cc`, and `routine_runner_motion.cc`. Not part of the public
+// `//frc/autonomous` header surface.
 
 #include <cstddef>
 #include <cstdint>

@@ -597,6 +597,59 @@ TEST(ActionRegistryTest, ExportManifestJsonIsDeterministicAndMatchesSchema) {
   EXPECT_DOUBLE_EQ(parsed["actions"][2]["default_timeout_s"], 0.5);
 }
 
+TEST(ActionRegistryTest, PhaseTagMetadataContextAndManifestSchemaUnchanged) {
+  constexpr std::uint8_t kTagInitial = 3;
+  constexpr std::uint8_t kTagUpdated = 7;
+  constexpr std::uint8_t kTagDynamic = 11;
+
+  ActionRegistry registry;
+  const ActionId id = registry.RegisterInstant(
+      "score_piece", "Score game piece", [] {}, "launcher", 1.5);
+
+  EXPECT_EQ(registry.Metadata(id).phase_tag, std::nullopt);
+  const std::string manifest_before = registry.ExportManifestJson();
+
+  registry.SetPhaseTag(id, kTagInitial);
+  EXPECT_EQ(registry.Metadata(id).phase_tag,
+            std::optional<std::uint8_t>{kTagInitial});
+  EXPECT_EQ(registry.Descriptors()[id].phase_tag,
+            std::optional<std::uint8_t>{kTagInitial});
+
+  registry.SetPhaseTag(id, kTagUpdated);
+  EXPECT_EQ(registry.Metadata(id).phase_tag,
+            std::optional<std::uint8_t>{kTagUpdated});
+
+  // ExportManifestJson() schema v1 stays identical when phase tags are set.
+  EXPECT_EQ(registry.ExportManifestJson(), manifest_before);
+  const auto parsed = nlohmann::json::parse(registry.ExportManifestJson());
+  EXPECT_EQ(parsed.at("schema_version"), kActionManifestSchemaVersion);
+  ASSERT_EQ(parsed.at("actions").size(), 1u);
+  EXPECT_FALSE(parsed["actions"][0].contains("phase_tag"));
+
+  // Out-of-range ActionId fails closed with std::out_of_range.
+  EXPECT_THROW(registry.SetPhaseTag(registry.size(), kTagInitial),
+               std::out_of_range);
+  EXPECT_THROW(registry.SetPhaseTag(kInvalidActionId, kTagInitial),
+               std::out_of_range);
+
+  // ActionContext defaults and SetPhaseTag null/non-null behavior.
+  ActionContext default_ctx{};
+  EXPECT_FALSE(default_ctx.motion_paused);
+  EXPECT_EQ(default_ctx.phase_tag_out, nullptr);
+  default_ctx.SetPhaseTag(
+      kTagDynamic);  // Safe no-op when phase_tag_out == nullptr.
+
+  std::optional<std::uint8_t> slot;
+  const ActionContext tagged_ctx{
+      .now = talos::Time::from_nanos(kNowBaseNs),
+      .motion_paused = true,
+      .phase_tag_out = &slot,
+  };
+  EXPECT_TRUE(tagged_ctx.motion_paused);
+  tagged_ctx.SetPhaseTag(kTagDynamic);
+  EXPECT_EQ(slot, std::optional<std::uint8_t>{kTagDynamic});
+}
+
 // ---------------------------------------------------------------------------
 // DynamicActions integration under talos::testing::Sim
 // ---------------------------------------------------------------------------
@@ -852,12 +905,15 @@ TEST(ActionAllocationTest, PerTickCppDispatchAllocatesNothing) {
       },
       "shooter");
 
-  const ActionContext ctx = MakeContext(kNowBaseNs, kStepDtNs, kTickPeriodNs,
-                                        /*alliance_red=*/false);
+  std::optional<std::uint8_t> phase_slot;
+  ActionContext ctx = MakeContext(kNowBaseNs, kStepDtNs, kTickPeriodNs,
+                                  /*alliance_red=*/false);
+  ctx.phase_tag_out = &phase_slot;
 
   AllocationProbe probe;
   probe.start();
   for (int i = 0; i < 10; ++i) {
+    ctx.SetPhaseTag(static_cast<std::uint8_t>(i));
     const auto f0 = registry.Find("sub_act");
     const auto f1 = registry.Find("instant_act");
     const auto f2 = registry.Find("large_lambda");

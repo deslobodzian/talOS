@@ -52,6 +52,12 @@ struct ActionContext {
   // Non-negative clamped tick step since the previous Step() (0 on first tick).
   talos::Duration dt{0};
   bool alliance_red = false;
+  // True when a sibling motion branch in the same compound step is paused
+  // (e.g., pose invalid or unplannable so `drive.active == false`).
+  bool motion_paused = false;
+  // Non-owning pointer to the active step's phase tag; set by RoutineRunner
+  // for foreground `do` branches so an action can override it per tick.
+  std::optional<std::uint8_t>* phase_tag_out = nullptr;
 
   constexpr double elapsed_s() const noexcept {
     return std::chrono::duration<double>(elapsed).count();
@@ -59,6 +65,10 @@ struct ActionContext {
 
   constexpr double dt_s() const noexcept {
     return std::chrono::duration<double>(dt).count();
+  }
+
+  void SetPhaseTag(std::uint8_t tag) const noexcept {
+    if (phase_tag_out != nullptr) *phase_tag_out = tag;
   }
 };
 
@@ -224,6 +234,7 @@ struct ActionMetadata {
   std::string source_kind{kActionSourceCpp};
   std::string subsystem;
   double default_timeout_s = 0.0;
+  std::optional<std::uint8_t> phase_tag;
 };
 
 // Startup-populated registry mapping action names to O(1)-indexed AutoActions.
@@ -300,6 +311,10 @@ class ActionRegistry {
 
   // Throws std::out_of_range when `id >= size()`.
   const ActionMetadata& Metadata(ActionId id) const;
+
+  // Attaches a caller-defined phase tag to `id`'s metadata.
+  // Throws std::out_of_range when `id >= size()`.
+  void SetPhaseTag(ActionId id, std::uint8_t tag);
 
   // O(1), noexcept, zero-allocation dispatch. Precondition: `id < size()`.
   AutoAction& Action(ActionId id) noexcept { return *actions_[id]; }

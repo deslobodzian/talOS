@@ -57,6 +57,7 @@ cc_library(
         "routine_runner.cc",
         "routine_runner_compile.cc",
         "routine_runner_internal.h",
+        "routine_runner_motion.cc",
     ],
     hdrs = ["routine_runner.h"],
     visibility = ["//visibility:public"],
@@ -86,6 +87,25 @@ cc_test(
     name = "routine_runner_test",
     size = "small",
     srcs = ["routine_runner_test.cc"],
+    deps = [
+        ":action",
+        ":autonomous",
+        ":field_mirror",
+        ":routine_runner",
+        "//frc/trajectory",
+        "//talOS/configuration:field_config",
+        "//talOS/geometry",
+        "//talOS/node",
+        "//talOS/node:allocation_probe",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "routine_runner_drive_test",
+    size = "small",
+    srcs = ["routine_runner_drive_test.cc"],
     deps = [
         ":action",
         ":autonomous",

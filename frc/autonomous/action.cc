@@ -222,6 +222,14 @@ const ActionMetadata& ActionRegistry::Metadata(ActionId id) const {
   return metadata_[id];
 }
 
+void ActionRegistry::SetPhaseTag(ActionId id, std::uint8_t tag) {
+  if (id >= actions_.size()) {
+    throw std::out_of_range("autonomous: ActionId " + std::to_string(id) +
+                            " out of range");
+  }
+  metadata_[id].phase_tag = tag;
+}
+
 std::string ActionRegistry::ExportManifestJson() const {
   nlohmann::json actions_json = nlohmann::json::array();
   // Iterate by_name_ (lexicographically ordered) for deterministic output

@@ -1,12 +1,9 @@
 #pragma once
 
 // Fail-closed, zero-allocation (REQ-RT-06) autonomous routine executor.
-//
-// All routine parsing, asset/action resolution, split extraction, and
-// red-alliance flipping happen during RoutineRunner::Compile() and
-// RoutineRunner construction. Per-tick execution (Start(), Step(), Cancel(),
-// Reset()) indexes dense tables and fixed-size slots with zero heap
-// allocations.
+// Routine parsing, asset/action resolution, split extraction, and red-alliance
+// flipping happen in Compile()/construction; Start/ResumeAt/Step/Cancel/Reset
+// index fixed tables with zero heap allocations.
 
 #include <array>
 #include <cstddef>
@@ -42,24 +39,18 @@ inline constexpr double kDefaultStraightLineMaxLinearAccelMps2 = 4.0;
 inline constexpr double kDefaultStraightLineMaxAngularRadps = 3.0;
 inline constexpr double kDefaultStraightLineMaxAngularAccelRadps2 = 6.0;
 
-// Startup-owned asset catalog passed to RoutineRunner::Compile().
-// Referenced paths, trajectories (including pre-extracted splits), and poses
-// are copied (and pre-flipped for red alliance when `field_mirror` is set) into
-// each CompiledRoutine so Start() and Step() never allocate or dangle.
+// Startup-owned asset catalog copied (and pre-flipped when `field_mirror` is
+// set) into each CompiledRoutine by RoutineRunner::Compile().
 struct RoutineAssets {
   std::map<std::string, frc::trajectory::SpatialPath, std::less<>> paths;
   std::map<std::string, frc::trajectory::Trajectory, std::less<>> trajectories;
   std::map<std::string, talos::geometry::SE2<double>, std::less<>> poses;
-  // Optional field geometry used to pre-compute red-alliance paths,
-  // trajectories, and poses during Compile().
   std::optional<FieldMirror> field_mirror;
   frc::trajectory::AllianceFlip alliance_flip =
       frc::trajectory::AllianceFlip::kRotate;
-  // Optional extra subsystem names accepted by bare `stop <subsystem>` steps
-  // in addition to subsystems declared on registered ActionMetadata entries.
+  // Extra subsystem names accepted by `stop <subsystem>`.
   std::vector<std::string> subsystems;
-  // Non-owning pointer to the action registry; must outlive any RoutineRunner
-  // that executes compiled routines referencing these actions.
+  // Non-owning pointer; must outlive any RoutineRunner executing its actions.
   ActionRegistry* actions = nullptr;
 };
 
@@ -78,6 +69,12 @@ struct RoutineMotionConfig {
   // `stop <subsystem>:<source>` lane releases (`source` is empty when omitted).
   std::function<void(std::string_view subsystem, std::string_view source)>
       on_stop_subsystem;
+  // Velocity-explained pose jump thresholds for `drive_to` replanning
+  // (0.0 disables jump replanning on that axis).
+  double drive_to_replan_step_m = 0.0;
+  double drive_to_replan_step_rad = 0.0;
+  // Optional phase tag reported for steps containing a motion branch.
+  std::optional<std::uint8_t> motion_phase_tag;
 };
 
 // Authored autonomous routine specification (e.g. loaded from autonomous.toml).
@@ -101,11 +98,9 @@ struct DriveCommand {
   double omega_radps = 0.0;
 };
 
-// Per-tick observations fed into RoutineRunner::Step().
-// `pose` is in the field frame; `vx_mps` / `vy_mps` default to robot frame
-// (matching DrivetrainState and DriveCommand), configurable via
-// `velocity_frame`. Alliance color is latched once for the entire routine run
-// by `RoutineRunner::Start(routine_index, now, alliance_red)`.
+// Per-tick observations fed into RoutineRunner::Step(). `pose` is field-frame;
+// `vx_mps`/`vy_mps` default to robot frame (`velocity_frame`). Alliance color
+// is latched for the run by Start()/ResumeAt().
 struct RunnerInput {
   talos::Time now{};
   talos::geometry::SE2<double> pose{};
@@ -115,6 +110,8 @@ struct RunnerInput {
   bool pose_valid = false;
   frc::trajectory::SpeedsFrame velocity_frame =
       frc::trajectory::SpeedsFrame::kRobot;
+  // Pose estimator sample timestamp in ns (0 if unavailable).
+  std::uint64_t pose_sample_time_ns = 0;
 };
 
 struct RunnerOutput {
@@ -122,6 +119,7 @@ struct RunnerOutput {
   std::size_t step_index = 0;
   DriveCommand drive{};
   std::size_t active_background_actions = 0;
+  std::optional<std::uint8_t> phase_tag;
 };
 
 namespace detail {
@@ -210,26 +208,19 @@ class CompiledRoutine {
 // zero per-tick heap allocations (REQ-RT-06).
 class RoutineRunner {
  public:
-  // Parses, validates, resolves all assets/actions/event markers, extracts
-  // trajectory splits, and pre-computes red-alliance variants. Returns
-  // std::nullopt and writes a diagnostic into `error` (when non-null) on any
-  // syntax error, missing asset/action, invalid split, or dual-motion compound
-  // step.
+  // Parses, validates, resolves assets/actions/markers, extracts splits, and
+  // pre-flips red-alliance assets; returns nullopt and sets `error` on failure.
   static std::optional<CompiledRoutine> Compile(const RoutineSpec& spec,
                                                 const RoutineAssets& assets,
                                                 std::string* error = nullptr);
 
-  // Compiles every spec in `specs` and constructs a validated RoutineRunner.
-  // Fails closed with std::nullopt and sets `error` (when non-null) if any
-  // spec, asset, action, or motion configuration is invalid.
+  // Compiles `specs` and constructs a validated RoutineRunner (nullopt on err).
   static std::optional<RoutineRunner> Create(std::span<const RoutineSpec> specs,
                                              const RoutineAssets& assets,
                                              RoutineMotionConfig config = {},
                                              std::string* error = nullptr);
 
-  // Constructs a runner over pre-compiled routines. Throws
-  // std::invalid_argument if `actions` is null, any referenced ActionId is out
-  // of range for `actions`, or any field in `config` is invalid.
+  // Throws std::invalid_argument on null `actions`, OOB ActionId, or bad cfg.
   RoutineRunner(std::vector<CompiledRoutine> routines, ActionRegistry* actions,
                 RoutineMotionConfig config = {});
 
@@ -240,25 +231,34 @@ class RoutineRunner {
   RoutineRunner(RoutineRunner&&) noexcept = default;
   RoutineRunner& operator=(RoutineRunner&&) noexcept = default;
 
-  // Starts executing `routines_[routine_index]` and latches `alliance_red` for
-  // the duration of the routine run (subsequent Step() ticks and ActionContext
-  // callbacks use this latched alliance). Cancels any previously running
-  // routine cleanly. Fails closed to kAborted if `routine_index` is out of
-  // range or `alliance_red` is requested for a routine with motion steps
-  // compiled without a FieldMirror. Zero allocations.
+  // Starts `routines_[routine_index]` at step 0; delegates to ResumeAt().
   void Start(std::size_t routine_index, talos::Time now, bool alliance_red);
 
-  // Advances active background actions and the current routine step by one
-  // tick. Zero heap allocations (REQ-RT-06).
+  // Starts `routines_[routine_index]` at `step_index`, latching `alliance_red`
+  // and cancelling any active routine cleanly. Fails closed to kAborted on
+  // out-of-range routine/step or missing red assets for motion routines;
+  // `step_index == step_count()` finishes cleanly on the next Step(). Zero
+  // allocations (REQ-RT-06).
+  void ResumeAt(std::size_t routine_index, std::size_t step_index,
+                talos::Time now, bool alliance_red) noexcept;
+
+  // Advances active background actions and the current step. Zero allocations.
   RunnerOutput Step(const RunnerInput& in);
 
-  // Cancels any active step branches and all active background actions cleanly
-  // and returns the runner to kIdle. Zero heap allocations (REQ-RT-06).
+  // Cancels active step branches and background actions; returns to kIdle.
   void Cancel(talos::Time now);
 
-  // Equivalent to Cancel() using the most recent tick timestamp. Zero
-  // allocations (REQ-RT-06).
+  // Equivalent to Cancel() at the most recent tick timestamp. Zero allocations.
   void Reset();
+
+  // Breaks motion continuity so disabled/outage/resume ticks force `drive_to`
+  // to replan from rest without resetting `step_index_`.
+  void ResetMotionContinuity() noexcept;
+
+  // Returns the default phase tag for `step_index` (`motion_phase_tag` if any
+  // branch is motion, else the first `do` branch's metadata tag, else nullopt).
+  std::optional<std::uint8_t> StepPhaseTag(
+      std::size_t routine_index, std::size_t step_index) const noexcept;
 
   RunnerPhase phase() const noexcept { return phase_; }
   std::size_t step_index() const noexcept { return step_index_; }
@@ -295,6 +295,12 @@ class RoutineRunner {
     bool initialized = false;
     bool prev_valid = false;
     std::int64_t elapsed_ns = 0;
+    talos::Time last_follow_time{};
+    talos::geometry::SE2<double> prev_pose{};
+    std::uint64_t prev_sample_time_ns = 0;
+    double prev_field_vx_mps = 0.0;
+    double prev_field_vy_mps = 0.0;
+    double prev_omega_radps = 0.0;
     double mpcc_progress_s_m = 0.0;
     std::size_t mpcc_next_stop_idx = 0;
     bool mpcc_dwelling = false;
@@ -313,23 +319,27 @@ class RoutineRunner {
 
   BranchStatus StepCurrentStep(const CompiledRoutine& routine,
                                const RunnerInput& in, std::int64_t dt_ns,
-                               DriveCommand& drive_out);
+                               DriveCommand& drive_out,
+                               std::optional<std::uint8_t>* step_phase_tag);
   BranchStatus StepLeaf(const CompiledRoutine& routine,
                         const detail::CompiledLeafStep& leaf,
                         BranchState& state, const RunnerInput& in,
-                        std::int64_t dt_ns, DriveCommand& drive_out);
+                        std::int64_t dt_ns, bool motion_paused,
+                        std::optional<std::uint8_t>* step_phase_tag,
+                        DriveCommand& drive_out);
   BranchStatus StepMpcc(const CompiledRoutine& routine,
                         const detail::CompiledLeafStep& leaf,
                         const RunnerInput& in, std::int64_t dt_ns,
                         DriveCommand& drive_out);
   BranchStatus StepFollow(const CompiledRoutine& routine,
                           const detail::CompiledLeafStep& leaf,
-                          const RunnerInput& in, std::int64_t dt_ns,
-                          DriveCommand& drive_out);
+                          const RunnerInput& in, DriveCommand& drive_out);
   BranchStatus StepDriveTo(const CompiledRoutine& routine,
                            const detail::CompiledLeafStep& leaf,
-                           const RunnerInput& in, std::int64_t dt_ns,
-                           DriveCommand& drive_out);
+                           const RunnerInput& in, DriveCommand& drive_out);
+  bool HasEstimateStepped(const RunnerInput& in, double curr_field_vx_mps,
+                          double curr_field_vy_mps,
+                          std::int64_t step_ns) const noexcept;
   bool FireSpatialMarkers(const CompiledRoutine& routine,
                           const detail::CompiledSpatialPath& compiled_path,
                           const frc::trajectory::SpatialPath& path,
@@ -340,11 +350,14 @@ class RoutineRunner {
   void CancelActiveStep(talos::Time now);
   void ResetStepRuntime() noexcept;
   void Abort(talos::Time now);
-  RunnerOutput MakeOutput(const DriveCommand& drive) const noexcept;
+  RunnerOutput MakeOutput(
+      const DriveCommand& drive,
+      std::optional<std::uint8_t> phase_tag = std::nullopt) const noexcept;
 
   std::vector<CompiledRoutine> routines_;
   ActionRegistry* actions_ = nullptr;
   RoutineMotionConfig config_;
+  std::int64_t max_path_step_ns_ = 0;
 
   frc::trajectory::MpccController mpcc_;
   frc::trajectory::HolonomicFollower follower_;

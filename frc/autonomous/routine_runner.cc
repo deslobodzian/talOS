@@ -1,10 +1,9 @@
 #include "frc/autonomous/routine_runner.h"
 
-#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <span>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -12,38 +11,15 @@
 
 #include "frc/autonomous/action.h"
 #include "frc/autonomous/routine_runner_internal.h"
-#include "frc/trajectory/holonomic_follower.h"
-#include "frc/trajectory/mpcc_controller.h"
 #include "frc/trajectory/routine_grammar.h"
-#include "frc/trajectory/spatial_path.h"
 #include "frc/trajectory/straight_line.h"
-#include "frc/trajectory/trajectory.h"
-#include "talOS/geometry/se2.h"
 #include "talOS/node/handles.h"
 
 namespace frc::autonomous {
 namespace {
 
-using frc::trajectory::EventMarker;
-using frc::trajectory::FollowerOutput;
-using frc::trajectory::MakeStraightLine;
-using frc::trajectory::MpccController;
-using frc::trajectory::MpccOutput;
 using frc::trajectory::RoutineStepKind;
-using frc::trajectory::SpatialEventMarker;
-using frc::trajectory::SpatialPath;
-using frc::trajectory::SpatialSample;
-using frc::trajectory::SpatialStop;
-using frc::trajectory::SpeedsFrame;
 using frc::trajectory::StraightLineLimits;
-using frc::trajectory::Trajectory;
-
-constexpr double kStopPosMatchEpsM = 1e-3;
-
-bool IsFiniteInputKinematics(const RunnerInput& in) noexcept {
-  return detail::IsFinitePose(in.pose) && std::isfinite(in.vx_mps) &&
-         std::isfinite(in.vy_mps) && std::isfinite(in.omega_radps);
-}
 
 bool IsValidStraightLineLimits(const StraightLineLimits& limits) noexcept {
   return std::isfinite(limits.max_linear_mps) && limits.max_linear_mps > 0.0 &&
@@ -59,14 +35,17 @@ talos::Duration ClampNonNegativeDuration(talos::Duration d) noexcept {
   return d.count() > 0 ? d : talos::Duration{0};
 }
 
-ActionContext MakeActionContext(talos::Time now, talos::Time start_time,
-                                talos::Time last_step_time,
-                                bool alliance_red) noexcept {
+ActionContext MakeActionContext(
+    talos::Time now, talos::Time start_time, talos::Time last_step_time,
+    bool alliance_red, bool motion_paused = false,
+    std::optional<std::uint8_t>* phase_tag_out = nullptr) noexcept {
   return ActionContext{
       .now = now,
       .elapsed = ClampNonNegativeDuration(now - start_time),
       .dt = ClampNonNegativeDuration(now - last_step_time),
       .alliance_red = alliance_red,
+      .motion_paused = motion_paused,
+      .phase_tag_out = phase_tag_out,
   };
 }
 
@@ -88,6 +67,22 @@ RoutineRunner::RoutineRunner(std::vector<CompiledRoutine> routines,
     throw std::invalid_argument(
         "RoutineRunner: straight_line limits must all be finite and positive");
   }
+  if (!std::isfinite(config_.drive_to_replan_step_m) ||
+      config_.drive_to_replan_step_m < 0.0) {
+    throw std::invalid_argument(
+        "RoutineRunner: drive_to_replan_step_m must be finite and >= 0");
+  }
+  if (!std::isfinite(config_.drive_to_replan_step_rad) ||
+      config_.drive_to_replan_step_rad < 0.0) {
+    throw std::invalid_argument(
+        "RoutineRunner: drive_to_replan_step_rad must be finite and >= 0");
+  }
+  if (config_.follower.max_step_s > 0.0 &&
+      !detail::ConvertDurationToNanos(config_.follower.max_step_s,
+                                      max_path_step_ns_)) {
+    throw std::invalid_argument(
+        "RoutineRunner: follower.max_step_s exceeds representable duration");
+  }
   for (const CompiledRoutine& routine : routines_) {
     detail::ValidateCompiledRoutine(routine.steps_, routine.paths_,
                                     routine.trajectories_, routine.poses_,
@@ -107,6 +102,11 @@ std::string_view RoutineRunner::routine_name(
 
 void RoutineRunner::Start(std::size_t routine_index, talos::Time now,
                           bool alliance_red) {
+  ResumeAt(routine_index, 0, now, alliance_red);
+}
+
+void RoutineRunner::ResumeAt(std::size_t routine_index, std::size_t step_index,
+                             talos::Time now, bool alliance_red) noexcept {
   if (phase_ == RunnerPhase::kRunning) {
     CancelActiveStep(now);
   }
@@ -122,13 +122,50 @@ void RoutineRunner::Start(std::size_t routine_index, talos::Time now,
     return;
   }
   const CompiledRoutine& routine = routines_[routine_index];
+  if (step_index > routine.steps_.size()) {
+    phase_ = RunnerPhase::kAborted;
+    return;
+  }
   if (alliance_red && routine.requires_motion() && !routine.has_red_assets()) {
     phase_ = RunnerPhase::kAborted;
     return;
   }
 
   active_routine_index_ = routine_index;
+  step_index_ = step_index;
   phase_ = RunnerPhase::kRunning;
+}
+
+void RoutineRunner::ResetMotionContinuity() noexcept {
+  motion_.prev_valid = false;
+}
+
+std::optional<std::uint8_t> RoutineRunner::StepPhaseTag(
+    std::size_t routine_index, std::size_t step_index) const noexcept {
+  if (routine_index >= routines_.size()) {
+    return std::nullopt;
+  }
+  const CompiledRoutine& routine = routines_[routine_index];
+  if (step_index >= routine.steps_.size()) {
+    return std::nullopt;
+  }
+  const detail::CompiledStep& step = routine.steps_[step_index];
+  const auto descriptors = actions_->Descriptors();
+  std::optional<std::uint8_t> first_do_tag;
+  bool found_do = false;
+  for (std::size_t i = 0; i < step.branch_count; ++i) {
+    const detail::CompiledLeafStep& branch = step.branches[i];
+    if (detail::IsMotionKind(branch.kind)) {
+      return config_.motion_phase_tag;
+    }
+    if (!found_do && branch.kind == RoutineStepKind::kDo) {
+      found_do = true;
+      if (branch.action_id < descriptors.size()) {
+        first_do_tag = descriptors[branch.action_id].phase_tag;
+      }
+    }
+  }
+  return first_do_tag;
 }
 
 RunnerOutput RoutineRunner::Step(const RunnerInput& in) {
@@ -158,13 +195,16 @@ RunnerOutput RoutineRunner::Step(const RunnerInput& in) {
     }
 
     DriveCommand drive{};
-    const BranchStatus status = StepCurrentStep(routine, in, dt_ns, drive);
+    std::optional<std::uint8_t> step_phase_tag =
+        StepPhaseTag(active_routine_index_, step_index_);
+    const BranchStatus status =
+        StepCurrentStep(routine, in, dt_ns, drive, &step_phase_tag);
     if (status == BranchStatus::kFailed) {
       Abort(in.now);
       return MakeOutput({});
     }
     if (status == BranchStatus::kRunning) {
-      return MakeOutput(drive);
+      return MakeOutput(drive, step_phase_tag);
     }
 
     ResetStepRuntime();
@@ -342,24 +382,70 @@ void RoutineRunner::InvokeStopSubsystem(const CompiledRoutine& routine,
 
 RoutineRunner::BranchStatus RoutineRunner::StepCurrentStep(
     const CompiledRoutine& routine, const RunnerInput& in, std::int64_t dt_ns,
-    DriveCommand& drive_out) {
+    DriveCommand& drive_out, std::optional<std::uint8_t>* step_phase_tag) {
   const detail::CompiledStep& step = routine.steps_[step_index_];
   if (!detail::IsCompoundKind(step.kind)) {
     return StepLeaf(routine, step.branches[0], branch_states_[0], in, dt_ns,
-                    drive_out);
+                    /*motion_paused=*/false, step_phase_tag, drive_out);
   }
 
-  bool all_finished = true;
+  std::size_t motion_idx = step.branch_count;
   for (std::size_t i = 0; i < step.branch_count; ++i) {
-    if (branch_states_[i].finished) {
-      continue;
+    if (detail::IsMotionKind(step.branches[i].kind)) {
+      motion_idx = i;
+      break;
     }
+  }
+  const bool has_motion_branch = motion_idx < step.branch_count;
+  bool motion_branch_ran = false;
+  bool all_finished = true;
+
+  auto finish_compound_early = [&](std::size_t winner_idx) {
+    for (std::size_t j = 0; j < step.branch_count; ++j) {
+      if (j != winner_idx && branch_states_[j].initialized &&
+          !branch_states_[j].finished) {
+        CancelBranch(step.branches[j], branch_states_[j], in.now);
+      }
+    }
+    drive_out = {};
+    return BranchStatus::kSucceeded;
+  };
+
+  // Run any active motion branch first so sibling action branches observe this
+  // tick's exact `drive_out.active` through `ActionContext::motion_paused`.
+  if (has_motion_branch && !branch_states_[motion_idx].finished) {
     DriveCommand branch_drive{};
     const BranchStatus st = StepLeaf(
-        routine, step.branches[i], branch_states_[i], in, dt_ns, branch_drive);
-    if (detail::IsMotionKind(step.branches[i].kind)) {
-      drive_out = branch_drive;
+        routine, step.branches[motion_idx], branch_states_[motion_idx], in,
+        dt_ns, /*motion_paused=*/false, step_phase_tag, branch_drive);
+    drive_out = branch_drive;
+    if (st == BranchStatus::kFailed) {
+      return BranchStatus::kFailed;
     }
+    if (st == BranchStatus::kSucceeded) {
+      branch_states_[motion_idx].finished = true;
+      if (step.kind == RoutineStepKind::kRace ||
+          (step.kind == RoutineStepKind::kDeadline && motion_idx == 0)) {
+        return finish_compound_early(motion_idx);
+      }
+    } else {
+      motion_branch_ran = true;
+      all_finished = false;
+    }
+  }
+
+  const bool motion_paused =
+      has_motion_branch &&
+      (motion_branch_ran ? !drive_out.active : !in.pose_valid);
+
+  for (std::size_t i = 0; i < step.branch_count; ++i) {
+    if (i == motion_idx || branch_states_[i].finished) {
+      continue;
+    }
+    DriveCommand unused_drive{};
+    const BranchStatus st =
+        StepLeaf(routine, step.branches[i], branch_states_[i], in, dt_ns,
+                 motion_paused, step_phase_tag, unused_drive);
     if (st == BranchStatus::kFailed) {
       return BranchStatus::kFailed;
     }
@@ -367,14 +453,7 @@ RoutineRunner::BranchStatus RoutineRunner::StepCurrentStep(
       branch_states_[i].finished = true;
       if (step.kind == RoutineStepKind::kRace ||
           (step.kind == RoutineStepKind::kDeadline && i == 0)) {
-        for (std::size_t j = 0; j < step.branch_count; ++j) {
-          if (j != i && branch_states_[j].initialized &&
-              !branch_states_[j].finished) {
-            CancelBranch(step.branches[j], branch_states_[j], in.now);
-          }
-        }
-        drive_out = {};
-        return BranchStatus::kSucceeded;
+        return finish_compound_early(i);
       }
     } else {
       all_finished = false;
@@ -390,6 +469,7 @@ RoutineRunner::BranchStatus RoutineRunner::StepCurrentStep(
 RoutineRunner::BranchStatus RoutineRunner::StepLeaf(
     const CompiledRoutine& routine, const detail::CompiledLeafStep& leaf,
     BranchState& state, const RunnerInput& in, std::int64_t dt_ns,
+    bool motion_paused, std::optional<std::uint8_t>* step_phase_tag,
     DriveCommand& drive_out) {
   switch (leaf.kind) {
     case RoutineStepKind::kMpcc:
@@ -397,10 +477,10 @@ RoutineRunner::BranchStatus RoutineRunner::StepLeaf(
       return StepMpcc(routine, leaf, in, dt_ns, drive_out);
     case RoutineStepKind::kFollow:
       state.initialized = true;
-      return StepFollow(routine, leaf, in, dt_ns, drive_out);
+      return StepFollow(routine, leaf, in, drive_out);
     case RoutineStepKind::kDriveTo:
       state.initialized = true;
-      return StepDriveTo(routine, leaf, in, dt_ns, drive_out);
+      return StepDriveTo(routine, leaf, in, drive_out);
     case RoutineStepKind::kWait: {
       if (!state.initialized) {
         state.initialized = true;
@@ -422,7 +502,8 @@ RoutineRunner::BranchStatus RoutineRunner::StepLeaf(
         state.start_time = in.now;
         state.last_step_time = in.now;
         const ActionContext ctx =
-            MakeActionContext(in.now, in.now, in.now, alliance_red_);
+            MakeActionContext(in.now, in.now, in.now, alliance_red_,
+                              motion_paused, step_phase_tag);
         action.Start(ctx);
         const ActionStatus st = action.Step(ctx);
         if (st == ActionStatus::kRunning) {
@@ -432,12 +513,16 @@ RoutineRunner::BranchStatus RoutineRunner::StepLeaf(
         return st == ActionStatus::kSucceeded ? BranchStatus::kSucceeded
                                               : BranchStatus::kFailed;
       }
-      const ActionContext ctx = MakeActionContext(
-          in.now, state.start_time, state.last_step_time, alliance_red_);
+      const talos::Time prev_step_time = state.last_step_time;
       state.last_step_time = in.now;
+      const ActionContext ctx =
+          MakeActionContext(in.now, state.start_time, prev_step_time,
+                            alliance_red_, motion_paused, step_phase_tag);
       if (leaf.duration_ns > 0 && ctx.elapsed.count() >= leaf.duration_ns) {
         state.finished = true;
-        action.Cancel(ctx);
+        const ActionContext cancel_ctx = MakeActionContext(
+            in.now, state.start_time, prev_step_time, alliance_red_);
+        action.Cancel(cancel_ctx);
         return BranchStatus::kFailed;
       }
       const ActionStatus st = action.Step(ctx);
@@ -467,322 +552,6 @@ RoutineRunner::BranchStatus RoutineRunner::StepLeaf(
     default:
       return BranchStatus::kFailed;
   }
-}
-
-RoutineRunner::BranchStatus RoutineRunner::StepMpcc(
-    const CompiledRoutine& routine, const detail::CompiledLeafStep& leaf,
-    const RunnerInput& in, std::int64_t dt_ns, DriveCommand& drive_out) {
-  drive_out = {};
-  if (!in.pose_valid || !IsFiniteInputKinematics(in)) {
-    motion_.prev_valid = false;
-    return BranchStatus::kRunning;
-  }
-
-  const detail::CompiledSpatialPath& compiled_path =
-      routine.paths_[leaf.asset_index];
-  if (alliance_red_ && !compiled_path.red.has_value()) {
-    return BranchStatus::kFailed;
-  }
-  const SpatialPath& path =
-      alliance_red_ ? *compiled_path.red : compiled_path.blue;
-  const std::span<const SpatialStop> stops = path.stops();
-
-  auto skip_zero_dwells = [&]() noexcept {
-    while (motion_.mpcc_next_stop_idx < stops.size() &&
-           !(stops[motion_.mpcc_next_stop_idx].dwell_s > 0.0)) {
-      ++motion_.mpcc_next_stop_idx;
-    }
-  };
-  auto enter_dwell = [&](double dwell_s, bool is_end_dwell) noexcept {
-    std::int64_t target_ns = 0;
-    (void)detail::ConvertDurationToNanos(dwell_s, target_ns);
-    ++motion_.mpcc_next_stop_idx;
-    motion_.mpcc_dwelling = true;
-    motion_.mpcc_end_dwell_pending = is_end_dwell;
-    motion_.mpcc_dwell_elapsed_ns = 0;
-    motion_.mpcc_dwell_target_ns = target_ns;
-    drive_out = DriveCommand{.active = true};
-  };
-
-  const bool had_prev_valid = motion_.prev_valid;
-  if (!motion_.initialized) {
-    mpcc_.reset();
-    spatial_event_cursor_.reset(path);
-    motion_ = MotionState{.initialized = true, .prev_valid = true};
-    skip_zero_dwells();
-    if (motion_.mpcc_next_stop_idx < stops.size() &&
-        stops[motion_.mpcc_next_stop_idx].s_m <= kStopPosMatchEpsM) {
-      if (!FireSpatialMarkers(routine, compiled_path, path, 0.0, in.now)) {
-        return BranchStatus::kFailed;
-      }
-      enter_dwell(stops[motion_.mpcc_next_stop_idx].dwell_s,
-                  /*is_end_dwell=*/false);
-      return BranchStatus::kRunning;
-    }
-  } else {
-    motion_.prev_valid = true;
-  }
-
-  if (motion_.mpcc_dwelling) {
-    if (had_prev_valid) {
-      motion_.mpcc_dwell_elapsed_ns += dt_ns;
-    }
-    if (motion_.mpcc_dwell_elapsed_ns < motion_.mpcc_dwell_target_ns) {
-      drive_out = DriveCommand{.active = true};
-      return BranchStatus::kRunning;
-    }
-    motion_.mpcc_dwelling = false;
-    if (motion_.mpcc_end_dwell_pending) {
-      motion_.mpcc_end_dwell_pending = false;
-      drive_out = {};
-      return BranchStatus::kSucceeded;
-    }
-  }
-
-  // Intercept interior stop waypoints with positive dwell_s before
-  // MpccController releases its internal stop latch.
-  skip_zero_dwells();
-  const double total_len_m = path.total_length_m();
-  if (motion_.mpcc_next_stop_idx < stops.size()) {
-    const SpatialStop& stop = stops[motion_.mpcc_next_stop_idx];
-    if (stop.s_m < total_len_m - kStopPosMatchEpsM) {
-      const double mx_m = in.pose.translation().x();
-      const double my_m = in.pose.translation().y();
-      const double s_proj_m =
-          path.project(mx_m, my_m, motion_.mpcc_progress_s_m);
-      const SpatialSample stop_ref = path.sample(stop.s_m);
-      const double dist_m =
-          std::hypot(mx_m - stop_ref.x_m, my_m - stop_ref.y_m);
-      const double speed_mps = std::hypot(in.vx_mps, in.vy_mps);
-      if (s_proj_m >= stop.s_m - MpccController::kStopReleaseRadius_m &&
-          dist_m <= MpccController::kStopReleaseRadius_m &&
-          speed_mps <= MpccController::kStopReleaseSpeed_mps) {
-        motion_.mpcc_progress_s_m =
-            std::max(motion_.mpcc_progress_s_m, stop.s_m);
-        if (!FireSpatialMarkers(routine, compiled_path, path,
-                                motion_.mpcc_progress_s_m, in.now)) {
-          return BranchStatus::kFailed;
-        }
-        enter_dwell(stop.dwell_s, /*is_end_dwell=*/false);
-        return BranchStatus::kRunning;
-      }
-    }
-  }
-
-  const double dt_s = static_cast<double>(dt_ns) * detail::kSecondsPerNano;
-  // MpccController requires strictly positive cmd_dt_s; fall back to nominal
-  // configured dt on the first tick or duplicate timestamps.
-  const double cmd_dt_s =
-      dt_s > 0.0 ? dt_s
-                 : std::min(mpcc_.config().dt_s, mpcc_.config().max_step_s);
-  const MpccOutput mpcc_out =
-      mpcc_.step(path, in.pose, in.vx_mps, in.vy_mps, in.omega_radps, cmd_dt_s,
-                 SpeedsFrame::kRobot, in.velocity_frame);
-
-  motion_.mpcc_progress_s_m =
-      std::max(motion_.mpcc_progress_s_m, mpcc_out.progress_s_m);
-  if (mpcc_out.finished) {
-    motion_.mpcc_progress_s_m = total_len_m;
-  }
-  if (!FireSpatialMarkers(routine, compiled_path, path,
-                          motion_.mpcc_progress_s_m, in.now)) {
-    return BranchStatus::kFailed;
-  }
-
-  if (mpcc_out.finished) {
-    // Advance past any unreached interior stops or zero-dwell stops so an
-    // earlier interior stop can never masquerade as a final-waypoint dwell.
-    while (motion_.mpcc_next_stop_idx < stops.size() &&
-           (stops[motion_.mpcc_next_stop_idx].s_m <
-                total_len_m - kStopPosMatchEpsM ||
-            !(stops[motion_.mpcc_next_stop_idx].dwell_s > 0.0))) {
-      ++motion_.mpcc_next_stop_idx;
-    }
-    if (motion_.mpcc_next_stop_idx < stops.size() &&
-        stops[motion_.mpcc_next_stop_idx].s_m >=
-            total_len_m - kStopPosMatchEpsM) {
-      enter_dwell(stops[motion_.mpcc_next_stop_idx].dwell_s,
-                  /*is_end_dwell=*/true);
-      return BranchStatus::kRunning;
-    }
-    drive_out = {};
-    return BranchStatus::kSucceeded;
-  }
-
-  if (!std::isfinite(mpcc_out.vx_mps) || !std::isfinite(mpcc_out.vy_mps) ||
-      !std::isfinite(mpcc_out.omega_radps)) {
-    drive_out = {};
-    return BranchStatus::kRunning;
-  }
-  drive_out = DriveCommand{
-      .active = true,
-      .vx_mps = mpcc_out.vx_mps,
-      .vy_mps = mpcc_out.vy_mps,
-      .omega_radps = mpcc_out.omega_radps,
-  };
-  return BranchStatus::kRunning;
-}
-
-RoutineRunner::BranchStatus RoutineRunner::StepFollow(
-    const CompiledRoutine& routine, const detail::CompiledLeafStep& leaf,
-    const RunnerInput& in, std::int64_t dt_ns, DriveCommand& drive_out) {
-  drive_out = {};
-  if (!in.pose_valid || !IsFiniteInputKinematics(in)) {
-    motion_.prev_valid = false;
-    return BranchStatus::kRunning;
-  }
-
-  const detail::CompiledTrajectory& compiled_traj =
-      routine.trajectories_[leaf.asset_index];
-  if (alliance_red_ && !compiled_traj.red.has_value()) {
-    return BranchStatus::kFailed;
-  }
-  const Trajectory& traj =
-      alliance_red_ ? *compiled_traj.red : compiled_traj.blue;
-
-  const bool first_tick = !motion_.initialized;
-  const bool advance_time = !first_tick && motion_.prev_valid;
-  if (first_tick) {
-    follower_.reset();
-    event_cursor_.reset();
-    motion_ = MotionState{.initialized = true, .prev_valid = true};
-  } else {
-    motion_.prev_valid = true;
-    if (advance_time) {
-      motion_.elapsed_ns += dt_ns;
-    }
-  }
-
-  const double t_s =
-      static_cast<double>(motion_.elapsed_ns) * detail::kSecondsPerNano;
-  const std::span<const EventMarker> all_events = traj.events();
-  const std::span<const EventMarker> fired = event_cursor_.advance(traj, t_s);
-  for (const EventMarker& marker : fired) {
-    const auto idx = static_cast<std::size_t>(&marker - all_events.data());
-    const ActionId action_id = compiled_traj.event_actions[idx];
-    if (action_id != kInvalidActionId) {
-      if (!LaunchBackgroundAction(action_id, /*timeout_ns=*/0,
-                                  /*abort_on_failure=*/false, in.now)) {
-        return BranchStatus::kFailed;
-      }
-    }
-  }
-
-  const double step_dt_s =
-      advance_time ? static_cast<double>(dt_ns) * detail::kSecondsPerNano : 0.0;
-  const FollowerOutput out =
-      follower_.step(traj, t_s, in.pose, step_dt_s, SpeedsFrame::kRobot);
-  if (!out.valid) {
-    drive_out = {};
-    return BranchStatus::kRunning;
-  }
-  if (out.finished) {
-    drive_out = {};
-    return BranchStatus::kSucceeded;
-  }
-  drive_out = DriveCommand{
-      .active = true,
-      .vx_mps = out.speeds.vx_mps,
-      .vy_mps = out.speeds.vy_mps,
-      .omega_radps = out.speeds.omega_radps,
-  };
-  return BranchStatus::kRunning;
-}
-
-RoutineRunner::BranchStatus RoutineRunner::StepDriveTo(
-    const CompiledRoutine& routine, const detail::CompiledLeafStep& leaf,
-    const RunnerInput& in, std::int64_t dt_ns, DriveCommand& drive_out) {
-  drive_out = {};
-  if (!in.pose_valid || !IsFiniteInputKinematics(in)) {
-    motion_.prev_valid = false;
-    return BranchStatus::kRunning;
-  }
-
-  const detail::CompiledPose& compiled_pose = routine.poses_[leaf.asset_index];
-  if (alliance_red_ && !compiled_pose.red.has_value()) {
-    return BranchStatus::kFailed;
-  }
-  const talos::geometry::SE2<double>& target =
-      alliance_red_ ? *compiled_pose.red : compiled_pose.blue;
-
-  const bool first_tick = !motion_.initialized;
-  const bool advance_time = !first_tick && motion_.prev_valid;
-  if (first_tick) {
-    follower_.reset();
-    const auto res = MakeStraightLine(in.pose, target, config_.straight_line,
-                                      straight_line_traj_);
-    if (!res) {
-      straight_line_traj_.clear();
-      return BranchStatus::kFailed;
-    }
-    motion_ = MotionState{.initialized = true, .prev_valid = true};
-  } else {
-    motion_.prev_valid = true;
-    if (advance_time) {
-      motion_.elapsed_ns += dt_ns;
-    }
-  }
-
-  const double t_s =
-      static_cast<double>(motion_.elapsed_ns) * detail::kSecondsPerNano;
-  const double step_dt_s =
-      advance_time ? static_cast<double>(dt_ns) * detail::kSecondsPerNano : 0.0;
-  const FollowerOutput out = follower_.step(straight_line_traj_, t_s, in.pose,
-                                            step_dt_s, SpeedsFrame::kRobot);
-  if (!out.valid) {
-    drive_out = {};
-    return BranchStatus::kRunning;
-  }
-  if (out.finished) {
-    drive_out = {};
-    return BranchStatus::kSucceeded;
-  }
-  drive_out = DriveCommand{
-      .active = true,
-      .vx_mps = out.speeds.vx_mps,
-      .vy_mps = out.speeds.vy_mps,
-      .omega_radps = out.speeds.omega_radps,
-  };
-  return BranchStatus::kRunning;
-}
-
-bool RoutineRunner::FireSpatialMarkers(
-    const CompiledRoutine& routine,
-    const detail::CompiledSpatialPath& compiled_path, const SpatialPath& path,
-    double progress_s_m, talos::Time now) {
-  const std::span<const SpatialEventMarker> all_events = path.events();
-  bool ok = true;
-  spatial_event_cursor_.advance(progress_s_m, [&](const SpatialEventMarker& m) {
-    if (!ok) {
-      return;
-    }
-    const auto idx = static_cast<std::size_t>(&m - all_events.data());
-    const detail::CompiledMarkerAction& action =
-        compiled_path.marker_actions[idx];
-    switch (action.kind) {
-      case detail::MarkerActionKind::kNone:
-        break;
-      case detail::MarkerActionKind::kStartAction:
-        if (!LaunchBackgroundAction(action.action_id, /*timeout_ns=*/0,
-                                    /*abort_on_failure=*/false, now)) {
-          ok = false;
-        }
-        break;
-      case detail::MarkerActionKind::kDoAction:
-        if (!LaunchBackgroundAction(action.action_id, action.timeout_ns,
-                                    /*abort_on_failure=*/true, now)) {
-          ok = false;
-        }
-        break;
-      case detail::MarkerActionKind::kStopAction:
-        CancelBackgroundAction(action.action_id, now);
-        break;
-      case detail::MarkerActionKind::kStopSubsystem:
-        InvokeStopSubsystem(routine, action.stop_target_index);
-        break;
-    }
-  });
-  return ok;
 }
 
 void RoutineRunner::CancelBranch(const detail::CompiledLeafStep& leaf,
@@ -853,12 +622,14 @@ void RoutineRunner::Abort(talos::Time now) {
 }
 
 RunnerOutput RoutineRunner::MakeOutput(
-    const DriveCommand& drive) const noexcept {
+    const DriveCommand& drive,
+    std::optional<std::uint8_t> phase_tag) const noexcept {
   return RunnerOutput{
       .phase = phase_,
       .step_index = step_index_,
       .drive = drive,
       .active_background_actions = active_background_count_,
+      .phase_tag = phase_tag,
   };
 }
 
