@@ -1,0 +1,24 @@
+[subsystem]
+name = "roller_cpp"
+period_us = 20000
+
+[roller_cpp]
+sensor = "roller_cpp_sensor"
+sensor_inverted = false
+sensor_debounce_us = 0
+intake_v = 6.0
+hold_v = 1.0
+eject_v = -8.0
+eject_us = 100000
+feed_v = 10.0
+feed_us = 100000
+idle_runs = false
+
+[motors.roller_cpp]
+type = "TalonFX"
+bus = "rio"
+can_id = 1
+slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
+
+[digital_inputs.roller_cpp_sensor]
+dio = 0

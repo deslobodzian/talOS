@@ -1,7 +1,7 @@
 """Node tests: the class on talos.testing.Sim.
 
-PositionPyTest is the node test matrix, docs/TESTING.md §7 in the talos
-repository: the case names are the matrix's, which talos's
+PositionPyTest is the node test matrix (tools/check_node_matrix.py in the talos
+repository): the case names are the matrix's, which talos's
 //tools:check_node_matrix looks for.
 """
 
@@ -232,8 +232,8 @@ class PositionPyTest(unittest.TestCase):
     # there, clamps goals to min_rot..max_rot and latches FAILED when homing
     # does not move. If you drive the Motor yourself instead, replace them
     # with tests of your own behaviour. The tests above are the node test
-    # matrix (docs/TESTING.md §7 in the talos repository) that every actuator
-    # node keeps; they expect Motion Magic requests
+    # matrix (tools/check_node_matrix.py in the talos repository) that every
+    # actuator node keeps; they expect Motion Magic requests
     # (talos.Mode.MOTION_MAGIC), PositionMechanism's mode, so change that if
     # your node drives another, and replace the matrix's n/a 9 with
     # test_bad_parameter_fails_construction once the node reads parameters of

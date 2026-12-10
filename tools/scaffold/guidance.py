@@ -4,6 +4,7 @@ import posixpath
 import textwrap
 
 from .common import TELEOP_BUTTONS
+from .templates_toml import simulation_block
 from .workspace import SIM_CONFIGS, layout_of, sim_config_header
 
 # What ./sim.sh drives a scaffold with: teleop after a second disabled, and
@@ -64,79 +65,12 @@ def gateway_schedule_args(button):
             f"--sim-gateway-arg '{joystick_schedule(button)}'")
 
 
-def simulation_block(name, kind, button=TELEOP_BUTTONS[0], raw=False,
-                     config="robot.toml"):
-    """The TOML a student appends to the robot's simulation config so that
-    `name` moves under `./sim.sh --sim-gateway` with joystick 0's `button`
-    held (teleop_button's choice). A --raw position node's travel is a
-    constant in its file, so its block sets none. `config` is the file name
-    of the robot config the simulation config includes.
-
-    The values go there, not in the subsystem file, because the robot's own
-    configs never read the simulation config: a live button binding, gains
-    nobody tuned and an unmeasured travel cannot reach a real robot,
-    commissioned or not. The scaffold leaves the subsystem file with its
-    binding commented and every gain zero. next_steps prints the block;
-    new_robot_test and scaffold_sim_test append it as printed.
-    """
-    lane = f"/{name}/target/teleop"
-    sub = f"subsystems.{name}"
-    if kind == "position":
-        motor, demand = name, "position_rot = 1.0"
-        measure = " and\n# measure its travel"
-    else:
-        motor, demand, measure = f"{name}_motor", "velocity_rps = 20.0", ""
-    block = f"""\
-# {name}: simulation values only. {config} never reads this file; before
-# a real robot drives the {name}, tune slot0 on the mechanism{measure}.
-# Holding joystick button {button} writes {demand} on {lane}.
-[[{sub}.teleop.bindings]]
-button = {button}
-while_held = {{ {demand} }}
-# Until an autonomous node writes /{name}/target/auto, the binding is the
-# {name}'s only producer; a policy that lists "auto" with
-# require_target_coverage = true refuses the graph without this. Its lane
-# is listed here, since the subsystem file may list none.
-[{sub}.targets]
-teleop = ["teleop"]
-autonomous = []
-"""
-    zero = "p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0"
-    if kind == "position":
-        gains = (zero.replace("p = 0.0", "p = 1.0")
-                 .replace("d = 0.0", "d = 0.05").replace("v = 0.0", "v = 0.12"))
-        travel = "" if raw else f"""\
-# The simulated travel.
-[{sub}.{name}]
-max_rot = 2.0
-home_margin_rot = 0.5
-"""
-        push = "the homing push" if raw else "homing_v"
-        return block + travel + f"""\
-# The simulated home switch: it reads closed while the motor, which starts
-# at 0, is at or below -0.1 rotations, where {push} drives it.
-[{sub}.digital_inputs.{name}_home]
-sim_motor = "{motor}"
-sim_closed_at_rot = -0.1
-# The simulated motor's gains, not the mechanism's.
-[{sub}.motors.{motor}]
-slot0 = {{ {gains} }}
-"""
-    return block + f"""\
-# The simulated motor's feedforward (volts per rps), not the mechanism's:
-# with every gain zero the physics simulation stalls the motor.
-[{sub}.motors.{motor}]
-slot0 = {{ {zero.replace("v = 0.0", "v = 0.12")} }}
-"""
-
-
 def next_steps(robot, name, can_id, kind="velocity", lang="cpp",
                golden_test=False, sim=None, button=TELEOP_BUTTONS[0],
                raw=False, coverage=False, sim_target=None,
-               programs=()):
+               programs=(), wire_sim=False, has_source_lints=False):
     """What to do after scaffolding `name` into `robot`. `golden_test`: the
-    robot pins its hardware config in configuration/config_golden_test.cc
-    (bench does; a new_robot robot does not). `sim`: sim_config's
+    robot has configuration/config_golden_test.cc. `sim`: sim_config's
     (path, exists) for the robot; default, a robot_sim.toml that exists.
     `button`: teleop_button's choice for the robot before the scaffold.
     `raw`: a --raw position node, whose constants are in its own file
@@ -149,7 +83,9 @@ def next_steps(robot, name, can_id, kind="velocity", lang="cpp",
     config its root talos_sim runs, or None if it cannot tell): `bazel run
     //:sim` runs the simulation config only when that is it, otherwise the
     launcher runs it directly after `programs` (the hardware bridge and
-    simulator the config names) are built."""
+    simulator the config names) are built. `wire_sim`: simulation_block was
+    already appended to `sim_path` by `--wire-sim`. `has_source_lints`: the
+    workspace contains `tools/source_lints.sh`."""
     layout = layout_of(robot)
     package = f"//{layout.package(name)}"
     configuration = layout.configuration
@@ -164,6 +100,12 @@ def next_steps(robot, name, can_id, kind="velocity", lang="cpp",
         build = (f"  bazel build //talOS/launcher //talOS/bridge:hardware_node "
                  f"//{layout.packages}/...")
     launcher = f"{talos}//talOS/launcher"
+    lint_step = "\n  bash tools/source_lints.sh" if has_source_lints else ""
+    commit_step = (
+        f"{lint_step}\n"
+        "  Commit (adds robot config entries / CAN ids; REQ-DEV-33):\n"
+        '    git commit --trailer "Commissioned-By: <name>"'
+    )
     # An estimator owns no device, so it has no teleop button (`button` is
     # None) and its next steps run no joystick-driven simulation.
     if can_id is None:
@@ -174,7 +116,7 @@ Next:
   bazel run {launcher} -- --config $PWD/{layout.config} --describe-only
   {subsystem}
     List the camera nodes in `cameras`; point telemetry at the pose with
-    [studio] pose_topic = "/{name}/state"."""
+    [studio] pose_topic = "/{name}/state".{commit_step}"""
     if talos:
         if sim_target == sim_path:
             run = f"  {dependent_sim_run(button)}"
@@ -194,17 +136,33 @@ Next:
         run = f"  ./sim.sh --config {sim_path} {sim_run(button)}"
         sync = "bazel run //tools:sync_manifest --"
         checks = "./sim.sh checks"
-    lines = simulation_block(name, kind, button, raw,
-                             posixpath.basename(layout.config))
-    if sim_exists:
-        step, manifest = "append these lines to", ""
+    if wire_sim:
+        sim_intro = (
+            f"  Simulation wiring was appended to {sim_path} (--wire-sim);\n"
+            f"  {subsystem} keeps its binding commented and its gains zero.\n"
+            f"  Check the graph and run it (button {button} held from second "
+            f"3 to 6):"
+        )
     else:
-        step = "create"
-        lines = sim_config_header(layout, sim_path) + lines
-        manifest = (
-            f"\n  and generate its manifest, which {checks}:\n"
-            f"  {sync} {sim_path}")
-    lines = textwrap.indent(lines, "    ").rstrip("\n")
+        lines = simulation_block(name, kind, button, raw,
+                                 posixpath.basename(layout.config))
+        if sim_exists:
+            step, manifest = "append these lines to", ""
+        else:
+            step = "create"
+            lines = sim_config_header(layout, sim_path) + lines
+            manifest = (
+                f"\n  and generate its manifest, which {checks}:\n"
+                f"  {sync} {sim_path}")
+        lines = textwrap.indent(lines, "    ").rstrip("\n")
+        sim_intro = (
+            f"  To see it move in simulation, {step} {sim_path},\n"
+            f"  the simulation-only config; {subsystem}\n"
+            f"  keeps its binding commented and its gains zero:\n"
+            f"{lines}{manifest}\n"
+            f"  Then check the graph and run it (button {button} held from "
+            f"second 3 to 6):"
+        )
     travel = """
     The home switch's dio is a placeholder too: replace it with its physical
     channel. Set max_rot to the measured travel. Wire the switch normally
@@ -234,24 +192,29 @@ Next:
     the push moves toward the switch, time it, and set each."""
     listing = (' and listing teleop = ["teleop"] in its [targets]'
                if coverage else "")
+    if kind == "roller":
+        tuning = f"""
+    The piece sensor's dio is a placeholder too: replace it with its physical
+    channel, and check sensor_inverted and sensor_debounce_us.
+    Set intake_v, eject_v and feed_v (currently 0.0) on the mechanism before
+    uncommenting its teleop binding{listing}."""
+    else:
+        tuning = (f"{travel}\n    Tune slot0 on the mechanism before "
+                  f"uncommenting its teleop binding{listing}.")
     golden = f"""
   {configuration}/config_golden_test.cc
-    pins the hardware config: update it once a human has checked the CAN id.""" \
+    checks robot configuration invariants (such as hardware config or safety
+    policies): run it and update if your new subsystem changes a checked invariant.""" \
         if golden_test else ""
     return f"""\
 Next:
   bazel test {package}:all
-  To see it move in simulation, {step} {sim_path},
-  the simulation-only config; {subsystem}
-  keeps its binding commented and its gains zero:
-{lines}{manifest}
-  Then check the graph and run it (button {button} held from second 3 to 6):
+{sim_intro}
 {build}
   bazel run {launcher} -- --config $PWD/{sim_path} --describe-only
 {run}
   Before a real robot drives the motor, in {subsystem}:
-    can_id = {can_id} is a placeholder: replace it with the motor's physical id.{travel}
-    Tune slot0 on the mechanism before uncommenting its teleop binding{listing}.{own}{golden}"""
+    can_id = {can_id} is a placeholder: replace it with the motor's physical id.{tuning}{own}{golden}{commit_step}"""
 
 
 def standalone_next_steps(target_dir, name, kind="velocity", raw=False,
@@ -259,6 +222,8 @@ def standalone_next_steps(target_dir, name, kind="velocity", raw=False,
     edit = {"velocity": "add the motor's physical can_id",
             "position": "add the motor's physical can_id and the home "
                         "switch's dio, set its travel and homing_v",
+            "roller": "add the motor's physical can_id and the piece "
+                      "sensor's dio, and set intake_v, eject_v and feed_v",
             "estimator": "list its camera nodes in `cameras`"}[kind]
     if raw:  # its travel and homing push are constants in the node
         edit = "add the motor's physical can_id and the home switch's dio"

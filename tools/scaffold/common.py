@@ -25,7 +25,7 @@ ABBREVIATIONS = {
 DIRECTION_SUFFIXES = ("_in", "_out", "_pub", "_sub", "_tx", "_rx", "_topic",
                       "_send", "_recv")
 # The members the launcher adds to a roster itself, and when; it refuses a
-# subsystem of the same name then (talOS/NAMING.md "Nodes"). Held to
+# subsystem of the same name then (talOS/introspection/names.h). Held to
 # names.h's kHardwareBridgeNode and talOS/launcher/roster.h's
 # kSimGatewayName and kStudioBridgeName by new_subsystem_test.
 LAUNCHER_MEMBERS = {
@@ -67,7 +67,7 @@ MAX_CAN_ID = 62  # 63 is the CAN broadcast id
 # talOS/hardware/config.h kMaxDioChannel: the RoboRIO's DIO channels 0..30.
 MAX_DIO = 30
 # The joystick 0 buttons a scaffold's teleop binding may take, lowest first
-# (talOS/teleop/README.md: buttons 1..32). It starts at 3, the button every
+# (talOS/teleop/node.cc: buttons 1..32). It starts at 3, the button every
 # scaffold took before it skipped the ones a robot already binds.
 TELEOP_BUTTONS = range(3, 33)
 # The teleop node's own subsystem file, whose comments show a binding as an
@@ -154,11 +154,12 @@ def check_package_name(name):
 
 def check_kind(name, lang, kind, raw=False):
     """Why `name` cannot name a subsystem of this language and kind, or
-    None. Both languages' library position nodes take the same [<name>]
-    table; a --raw one has none."""
+    None. Both languages' library position and roller nodes take a [<name>]
+    table; a --raw position node has none."""
     del lang
-    if kind == "position" and not raw and name in SUBSYSTEM_FILE_KEYS:
-        return (f"node name '{name}' would name the position mechanism's "
+    if ((kind == "position" and not raw)
+            or kind == "roller") and name in SUBSYSTEM_FILE_KEYS:
+        return (f"node name '{name}' would name the {kind} mechanism's "
                 f"parameter table [{name}], which the subsystem file "
                 "reserves")
     return None
@@ -265,6 +266,8 @@ KINDS = {
     "velocity": "a motor held at a speed, such as a flywheel or roller",
     "position": "a motor moved to a position counted from a home switch, "
                 "such as an arm, wrist or elevator",
+    "roller": "a roller on voltage with a piece sensor, such as an intake "
+              "or indexer",
     "estimator": "a pose estimator from camera observations, with no device",
 }
 

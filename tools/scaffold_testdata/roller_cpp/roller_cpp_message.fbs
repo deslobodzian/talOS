@@ -1,0 +1,37 @@
+namespace roller_cpp;
+
+// What a producer asks for on its lane, /roller_cpp/target/<source>. Values match
+// talos::mechanisms::RollerCommand (talOS/mechanisms/roller_with_sensor.h).
+enum RollerCppCommand : ubyte {
+  IDLE = 0,
+  INTAKE = 1,
+  EJECT = 2,
+  FEED = 3
+}
+
+// Target published on /roller_cpp/target/<source>. The node drives the roller only
+// while the robot is enabled and a lane of its target policy is live.
+struct RollerCppTarget {
+  command:RollerCppCommand;
+}
+
+// What the roller state machine is doing (matches RollerPhase).
+enum RollerCppPhase : ubyte {
+  IDLE = 0,
+  INTAKING = 1,
+  HOLDING = 2,
+  EJECTING = 3,
+  FEEDING = 4
+}
+
+// What the roller_cpp is doing, published every tick (REQ-SAFE-38, REQ-SAFE-46).
+// sensor_connected reports whether the piece sensor sample is valid;
+// piece_present keeps its last valid reading while disconnected, and intaking
+// stays neutral until valid readings resume.
+struct RollerCppState {
+  enabled:bool;
+  piece_present:bool;
+  sensor_connected:bool;
+  phase:RollerCppPhase;
+  output_v:double;
+}

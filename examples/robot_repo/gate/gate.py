@@ -4,7 +4,8 @@ Every tick the gate drives the motor at the target's velocity while a lane
 of its target policy is live (robot enabled, lane active and fresh), the motor
 is connected and the demand is finite, and reports what it did on
 /gate/state. Gains live in the robot config ([motors.gate_motor] slot0);
-the motor controller closes the velocity loop onboard.
+the motor controller closes the velocity loop onboard. For at_speed readiness
+or spin-down limiting, see talOS/mechanisms/velocity_mechanism.h.
 
 Nothing asks yet. A teleop or autonomous producer writes its own lane,
 /gate/target/<source>, with talos.TargetLane; talos.Target picks the live

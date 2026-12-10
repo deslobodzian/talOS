@@ -47,6 +47,17 @@ from .templates_py import (
     PY_POSITION_TESTS,
     PY_TEST,
 )
+from .templates_roller import (
+    CC_ROLLER_HEADER,
+    CC_ROLLER_IMPL,
+    CC_ROLLER_TEST,
+    CC_ROLLER_TESTDATA_SUBSYSTEM,
+    PY_ROLLER_NODE,
+    PY_ROLLER_TEST,
+    PY_ROLLER_TESTDATA_ROBOT,
+    ROLLER_FBS,
+    STANDALONE_ROLLER_DEFAULTS_TOML,
+)
 from .templates_toml import (
     CC_POSITION_RAW_TESTDATA_SUBSYSTEM,
     CC_POSITION_TESTDATA_SUBSYSTEM,
@@ -146,9 +157,12 @@ def package_files(name, lang, standalone=False, kind="velocity", raw=False,
     in a repository that depends on it (standalone always), empty in talOS."""
     effective_talos = "@talos" if standalone else talos
     values = dict(NAME=name, PASCAL=pascal(name), PERIOD=PERIOD_US)
-    files = (estimator_files(name, lang, effective_talos)
-             if kind == "estimator"
-             else mechanism_files(name, lang, kind, raw, effective_talos))
+    if kind == "estimator":
+        files = estimator_files(name, lang, effective_talos)
+    elif kind == "roller":
+        files = roller_files(name, lang, effective_talos)
+    else:
+        files = mechanism_files(name, lang, kind, raw, effective_talos)
     if standalone:
         # The repo root is the package, so defaults.toml is exported after
         # the loads.
@@ -173,6 +187,7 @@ def package_files(name, lang, standalone=False, kind="velocity", raw=False,
             STANDALONE_POSITION_RAW_DEFAULTS_TOML if raw else {
                 "velocity": STANDALONE_DEFAULTS_TOML,
                 "position": STANDALONE_POSITION_DEFAULTS_TOML,
+                "roller": STANDALONE_ROLLER_DEFAULTS_TOML,
                 "estimator": STANDALONE_ESTIMATOR_DEFAULTS_TOML,
             }[kind], **values)
     return files
@@ -181,6 +196,87 @@ def package_files(name, lang, standalone=False, kind="velocity", raw=False,
 def neighbor_of(name):
     """The test robot's other subsystem: any name but the package's."""
     return "bystander" if name == "neighbor" else "neighbor"
+
+
+def roller_files(name, lang, talos=""):
+    """{relative path: content} of a RollerWithSensor package."""
+    pascal_name = pascal(name)
+    values = dict(NAME=name, PASCAL=pascal_name, PERIOD=PERIOD_US,
+                  NEIGHBOR=neighbor_of(name), TALOS=talos)
+    messages = fill(MESSAGES_BUILD, **values)
+    files = {f"{name}_message.fbs": fill(ROLLER_FBS, **values)}
+    if lang == "cpp":
+        hdr_includes = [f"{name}/{name}_message_generated.h",
+                        "talOS/devices/devices.h",
+                        "talOS/mechanisms/roller_with_sensor.h",
+                        "talOS/node/node.h"]
+        impl_includes = [f"{name}/topics.h"]
+        test_includes = ["rules_cc/cc/runfiles/runfiles.h",
+                         f"{name}/{name}.h", f"{name}/topics.h",
+                         "talOS/devices/devices.h",
+                         "talOS/devices/testing.h",
+                         "talOS/node/allocation_probe.h",
+                         "talOS/node/testing.h"]
+        neighbor = values["NEIGHBOR"]
+        data = ["testdata/robot.toml", f"testdata/{name}.toml",
+                f"testdata/{neighbor}.toml"]
+        lib_deps = [":messages", f"{talos}//talOS/devices",
+                    f"{talos}//talOS/mechanisms", f"{talos}//talOS/node"]
+        build = fill(CC_BUILD, MESSAGES=messages,
+                     DATA=bazel_list(data),
+                     LIB_DEPS=bazel_list(lib_deps),
+                     TEST_DEPS=bazel_list(cc_test_deps(name, talos)),
+                     **values)
+        files.update({
+            "BUILD": build,
+            f"{name}.h": fill(CC_ROLLER_HEADER,
+                              INCLUDES=includes(hdr_includes), **values),
+            f"{name}.cc": fill(CC_ROLLER_IMPL,
+                               INCLUDES=includes(impl_includes), **values),
+            f"{name}_main.cc": fill(CC_MAIN, **values),
+            "node_test.cc": fill(CC_ROLLER_TEST,
+                                 INCLUDES=includes(test_includes), **values),
+            "testdata/robot.toml": fill(CC_TESTDATA_ROBOT, **values),
+            f"testdata/{name}.toml": fill(CC_ROLLER_TESTDATA_SUBSYSTEM,
+                                          **values),
+            f"testdata/{neighbor}.toml": fill(CC_TESTDATA_NEIGHBOR, **values),
+        })
+    else:
+        data = [f"{name}.py", "testdata/robot.toml"]
+        node_imports = {
+            name: "topics",
+            f"{name}.{pascal_name}Command": f"{pascal_name}Command",
+            f"{name}.{pascal_name}Phase": f"{pascal_name}Phase",
+            f"{name}.{pascal_name}State": f"{pascal_name}State",
+            f"{name}.{pascal_name}Target": f"{pascal_name}Target",
+            "talos.mechanisms": "RollerCommand, RollerPhase, RollerWithSensor",
+        }
+        test_imports = {
+            name: "topics",
+            f"{name}.{pascal_name}Command": f"{pascal_name}Command",
+            f"{name}.{pascal_name}Phase": f"{pascal_name}Phase",
+            f"{name}.{pascal_name}State": f"{pascal_name}State",
+            f"{name}.{pascal_name}Target": f"{pascal_name}Target",
+            "talos.testing": "Sim, SimHardware",
+        }
+        py_node_deps = bazel_list(
+            [":messages_py", f"{talos}//talOS/python:mechanisms"])
+        py_test_deps = [":messages_py", f"{talos}//talOS/python:mechanisms",
+                        f"{talos}//talOS/python:testing"]
+        files.update({
+            "BUILD": fill(PY_BUILD, MESSAGES=messages,
+                          DATA=bazel_list(data),
+                          NODE_DEPS=py_node_deps,
+                          TEST_DEPS=bazel_list(py_test_deps), **values),
+            f"{name}.py": fill(PY_ROLLER_NODE,
+                               FROM_IMPORTS=import_lines(node_imports),
+                               **values),
+            "node_test.py": fill(PY_ROLLER_TEST,
+                                 FROM_IMPORTS=import_lines(test_imports),
+                                 **values),
+            "testdata/robot.toml": fill(PY_ROLLER_TESTDATA_ROBOT, **values),
+        })
+    return files
 
 
 def mechanism_files(name, lang, kind, raw=False, talos=""):
@@ -281,7 +377,10 @@ def mechanism_files(name, lang, kind, raw=False, talos=""):
                  "motor on its home\n"
                  "    // switch has zeroed (home_samples ticks).\n"
                  "    sim.step(60ms);\n"),
-                (f"// matrix: n/a 9 (the {name} reads no parameters)\n",
+                (f"// matrix: n/a 9 (the {name} reads no parameters)\n"
+                 "// Once this node calls node.param(...), replace the line "
+                 "above with a\n"
+                 "// BadParameterFailsConstruction test.\n",
                  fill(CC_POSITION_PARAMETERS, **values)),
                 (NAMESPACE_END.format(name=name),
                  fill(CC_POSITION_TESTS, **values)
@@ -388,7 +487,10 @@ def mechanism_files(name, lang, kind, raw=False, talos=""):
             node = fill(PY_POSITION_NODE,
                         FROM_IMPORTS=import_lines(node_imports), **values)
             py_test = edited(py_test, [
-                (f"    # matrix: n/a 9 (the {name} reads no parameters)\n",
+                (f"    # matrix: n/a 9 (the {name} reads no parameters)\n"
+                 "    # Once this node calls node.param(...), replace the "
+                 "line above with a\n"
+                 "    # test_bad_parameter_fails_construction test.\n",
                  fill(PY_POSITION_PARAMETERS, **values)),
                 # A motor on its home switch zeroes after home_samples ticks.
                 ("        self.sim.step(0.01)\n",

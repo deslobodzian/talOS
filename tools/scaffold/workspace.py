@@ -28,11 +28,13 @@ from .common import (
 from .packages import package_files
 from .starlark_edit import SIM_TESTS, retarget_talos_sim, sim_test_loads
 from .templates_estimator import ESTIMATOR_SUBSYSTEM_TOML
+from .templates_roller import ROLLER_SUBSYSTEM_TOML
 from .templates_toml import (
     MANIFEST_ENTRY,
     POSITION_RAW_SUBSYSTEM_TOML,
     POSITION_SUBSYSTEM_TOML,
     SUBSYSTEM_TOML,
+    simulation_block,
 )
 
 def int_values(tree, keys):
@@ -331,12 +333,15 @@ def teleop_button(root, robot):
     return button
 
 
-def plan(root, robot, name, lang, kind="velocity", raw=False):
+def plan(root, robot, name, lang, kind="velocity", raw=False, wire_sim=False):
     """([(path, old content or None, new content)], placeholder CAN id, or
     None for an estimator, which owns no devices). `robot`: a robot directory
     of talOS, or the Layout of a robot repository (dependent_layout)."""
     if problem := check_name(name) or check_kind(name, lang, kind, raw):
         raise Refused(problem)
+    if wire_sim and kind == "estimator":
+        raise Refused("--wire-sim wires a mechanism into simulation; "
+                      "--type estimator owns no devices")
     layout = layout_of(robot)
     config = layout.config
     configuration = os.path.join(root, layout.configuration)
@@ -366,7 +371,7 @@ def plan(root, robot, name, lang, kind="velocity", raw=False):
             raise Refused(f"every CAN id 1..{MAX_CAN_ID} is taken in "
                           f"{rel(root, configuration)}")
     dio = None
-    if kind == "position":
+    if kind in ("position", "roller"):
         dio = free_dio_channel(used_dio_channels(subsystems))
         if dio is None:
             raise Refused(f"every DIO channel 0..{MAX_DIO} is taken in "
@@ -380,10 +385,11 @@ def plan(root, robot, name, lang, kind="velocity", raw=False):
         POSITION_RAW_SUBSYSTEM_TOML if raw else
         {"velocity": SUBSYSTEM_TOML,
          "position": POSITION_SUBSYSTEM_TOML,
+         "roller": ROLLER_SUBSYSTEM_TOML,
          "estimator": ESTIMATOR_SUBSYSTEM_TOML}[kind],
         NAME=name, PASCAL=pascal(name), CONFIG=config,
         PACKAGE=layout.package(name), PERIOD=PERIOD_US,
-        CAN_ID=can_id, DIO=dio, BUTTON=button)
+        CAN_ID=can_id, DIO=dio, BUTTON=button, TALOS=layout.talos)
     configs = including_configs(root, layout)
     if kind != "estimator" and coverage_required(root, configs):
         subsystem = without_producer(subsystem, name)
@@ -393,11 +399,48 @@ def plan(root, robot, name, lang, kind="velocity", raw=False):
     new_robot = old.rstrip("\n") + "\n" + fill(MANIFEST_ENTRY, NAME=name)
     writes.append((robot_toml, old, new_robot))
 
+    overrides = {config: new_robot, rel(root, subsystem_toml): subsystem}
+    # A robot repository has no simulation config until its first
+    # mechanism: give it one, with the tests that check it.
+    sim_writes = (robot_sim_files(root, layout, overrides)
+                  if layout.talos and kind != "estimator" else [])
+    if wire_sim:
+        pending_sim = next(
+            ((rel(root, path), content) for path, old_c, content in sim_writes
+             if old_c is None and path.endswith(".toml")),
+            None,
+        )
+        sim_path = find_wire_sim_config(root, layout, configs, pending_sim)
+        block = simulation_block(name, kind, button, raw,
+                                 posixpath.basename(config))
+        full_sim = os.path.join(root, sim_path)
+        if pending_sim is not None and pending_sim[0] == sim_path:
+            new_sim = pending_sim[1].rstrip("\n") + "\n\n" + block
+            _validate_wired_sim(root, sim_path, new_sim, overrides, name)
+            manifest_rel = sync_manifest.manifest_path(sim_path)
+            try:
+                new_manifest = sync_manifest.generate(
+                    root, sim_path, overrides={**overrides, sim_path: new_sim})
+            except sync_manifest.ManifestError as err:
+                raise Refused(
+                    f"cannot regenerate the manifest of {sim_path}: {err}")
+            sim_writes = [
+                (full_sim, None, new_sim) if p == full_sim else
+                (p, old_c, new_manifest) if rel(root, p) == manifest_rel else
+                (p, old_c, content)
+                for p, old_c, content in sim_writes
+            ]
+        else:
+            old_sim = read(full_sim)
+            new_sim = old_sim.rstrip("\n") + "\n\n" + block
+            _validate_wired_sim(root, sim_path, new_sim, overrides, name)
+            overrides[sim_path] = new_sim
+            writes.append((full_sim, old_sim, new_sim))
+
     # The bundle and graph test take their node and file lists from the
     # generated manifest, so regenerate it from the edited config, and every
     # other manifest in the robot whose config reads it (an `include` of
     # it), which the new entry changes too.
-    overrides = {config: new_robot, rel(root, subsystem_toml): subsystem}
     for path in configs:
         try:
             manifest = sync_manifest.generate(root, path, overrides=overrides)
@@ -406,10 +449,7 @@ def plan(root, robot, name, lang, kind="velocity", raw=False):
         manifest_file = os.path.join(root, sync_manifest.manifest_path(path))
         old = read(manifest_file) if os.path.isfile(manifest_file) else None
         writes.append((manifest_file, old, manifest))
-    # A robot repository has no simulation config until its first
-    # mechanism: give it one, with the tests that check it.
-    if layout.talos and kind != "estimator":
-        writes += robot_sim_files(root, layout, overrides)
+    writes += sim_writes
     return writes, can_id
 
 
@@ -713,14 +753,164 @@ simulation_only = true
 """
 
 
+def _config_includes(doc, config_path):
+    """Workspace-relative paths `doc`'s `include` resolves to."""
+    inc = doc.get("include")
+    items = ([inc] if isinstance(inc, str) else
+             inc if isinstance(inc, list) else [])
+    here = posixpath.dirname(config_path)
+    return [
+        posixpath.normpath(item if posixpath.isabs(item) else
+                           posixpath.join(here, item))
+        for item in items if isinstance(item, str)
+    ]
+
+
+def _sibling_sim_configs(root, layout):
+    """Sorted workspace-relative `*.toml` beside `layout.config` that set
+    `[robot] simulation_only = true` and include `layout.config`."""
+    cfg_dir = os.path.join(root, layout.configuration)
+    if not os.path.isdir(cfg_dir):
+        return []
+    target_config = posixpath.normpath(layout.config)
+    found = []
+    for entry in sorted(os.listdir(cfg_dir)):
+        if not entry.endswith(".toml"):
+            continue
+        candidate = posixpath.normpath(
+            posixpath.join(layout.configuration, entry))
+        if candidate == target_config:
+            continue
+        full = os.path.join(root, candidate)
+        if not os.path.isfile(full):
+            continue
+        try:
+            with open(full, "rb") as f:
+                doc = tomllib.load(f)
+        except (OSError, tomllib.TOMLDecodeError):
+            continue
+        if (doc.get("robot", {}).get("simulation_only") is True
+                and target_config in _config_includes(doc, candidate)):
+            found.append(candidate)
+    return found
+
+
+def _assert_not_included_by_real_config(root, layout, sim_path, configs):
+    """Fail closed if `layout.config` or any non-simulation_only config
+    includes `sim_path`."""
+    target = posixpath.normpath(sim_path)
+    checked = set(configs)
+    cfg_dir = os.path.join(root, layout.configuration)
+    if os.path.isdir(cfg_dir):
+        for entry in sorted(os.listdir(cfg_dir)):
+            if entry.endswith(".toml"):
+                checked.add(posixpath.normpath(
+                    posixpath.join(layout.configuration, entry)))
+    for path in sorted(checked):
+        norm = posixpath.normpath(path)
+        if norm == target:
+            continue
+        full = os.path.join(root, norm)
+        if not os.path.isfile(full):
+            continue
+        try:
+            with open(full, "rb") as f:
+                doc = tomllib.load(f)
+        except (OSError, tomllib.TOMLDecodeError):
+            continue
+        if doc.get("robot", {}).get("simulation_only") is True:
+            continue
+        if target in _config_includes(doc, norm):
+            raise Refused(
+                f"{norm} includes {sim_path} without simulation_only = true; "
+                "refusing --wire-sim so simulation values cannot reach a real "
+                "robot")
+
+
+def _validate_wired_sim(root, sim_path, new_sim, overrides, name):
+    """Verify the edited simulation config parses and resolves cleanly."""
+    try:
+        tomllib.loads(new_sim)
+    except tomllib.TOMLDecodeError as err:
+        raise Refused(f"wired simulation block makes {sim_path} invalid "
+                      f"TOML: {err}") from err
+    try:
+        subsystems, _ = sync_manifest.effective(
+            root, sim_path, overrides={**overrides, sim_path: new_sim})
+    except sync_manifest.ManifestError as err:
+        raise Refused(f"cannot resolve {sim_path} with --wire-sim: {err}")
+    if name not in subsystems:
+        raise Refused(f"{sim_path} does not include subsystem '{name}' after "
+                      "wiring; refusing --wire-sim")
+
+
+def find_wire_sim_config(root, robot, configs=(), pending_sim=None):
+    """Workspace-relative path of the `simulation_only = true` config beside
+    `robot`'s config to append `simulation_block` to, or Refused."""
+    layout = layout_of(robot)
+    target_config = posixpath.normpath(layout.config)
+    sim_path = None
+    doc = None
+    for name in SIM_CONFIGS:
+        candidate = posixpath.normpath(
+            posixpath.join(layout.configuration, name))
+        full = os.path.join(root, candidate)
+        if not os.path.isfile(full):
+            continue
+        if candidate == target_config:
+            raise Refused(
+                f"{candidate} is the primary robot config; refusing --wire-sim")
+        try:
+            with open(full, "rb") as f:
+                doc = tomllib.load(f)
+        except (OSError, tomllib.TOMLDecodeError) as err:
+            raise Refused(f"cannot read {candidate} for --wire-sim: {err}")
+        if doc.get("robot", {}).get("simulation_only") is not True:
+            raise Refused(
+                f"{candidate} does not set [robot] simulation_only = true; "
+                "refusing --wire-sim")
+        if target_config not in _config_includes(doc, candidate):
+            raise Refused(
+                f"{candidate} does not include {target_config}; "
+                "refusing --wire-sim")
+        sim_path = candidate
+        break
+    if sim_path is None:
+        siblings = _sibling_sim_configs(root, layout)
+        if len(siblings) == 1:
+            sim_path = siblings[0]
+        elif len(siblings) > 1:
+            raise Refused(
+                f"multiple simulation_only = true configs beside "
+                f"{layout.config}: {', '.join(siblings)}")
+        elif pending_sim is not None:
+            candidate, text = pending_sim
+            doc = tomllib.loads(text)
+            if (doc.get("robot", {}).get("simulation_only") is True
+                    and target_config in _config_includes(doc, candidate)):
+                sim_path = posixpath.normpath(candidate)
+    if sim_path is None:
+        raise Refused(
+            f"no simulation_only = true config found beside {layout.config} "
+            f"(expected {' or '.join(SIM_CONFIGS)}); create one first or "
+            "omit --wire-sim")
+    _assert_not_included_by_real_config(root, layout, sim_path, configs)
+    return sim_path
+
+
 def sim_config(root, robot):
     """(workspace-relative simulation config of `robot`, a robot directory or
     a Layout, whether it exists): the first of SIM_CONFIGS beside its config
-    that does, else robot_sim.toml to create."""
-    configuration = layout_of(robot).configuration
+    that does, else a unique sibling `simulation_only = true` config, else
+    robot_sim.toml to create."""
+    layout = layout_of(robot)
+    configuration = layout.configuration
     for name in SIM_CONFIGS:
         if os.path.isfile(os.path.join(root, configuration, name)):
             return posixpath.join(configuration, name), True
+    siblings = _sibling_sim_configs(root, layout)
+    if len(siblings) == 1:
+        return siblings[0], True
     return posixpath.join(configuration, SIM_CONFIGS[0]), False
 
 

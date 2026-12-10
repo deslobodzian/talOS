@@ -15,8 +15,8 @@ namespace position_cpp {
 // The control is a talos::mechanisms::PositionMechanism, configured by the
 // subsystem file: the motor [motors.position_cpp] and the
 // parameter table [position_cpp] (keys and units in the talos repository's
-// talOS/mechanisms/README.md). It runs Motion Magic to the goal, clamped to
-// min_rot..max_rot, and homes on the switch position_cpp_home:
+// talOS/mechanisms/position_mechanism.h). It runs Motion Magic to the goal,
+// clamped to min_rot..max_rot, and homes on the switch position_cpp_home:
 // positions count from that switch, not from where the motor powered on.
 // Until the switch has zeroed the motor, and again after a motor reset or a
 // RoboRIO reboot drops that zero, a live goal drives toward the switch at
@@ -38,7 +38,7 @@ class PositionCpp {
 
   // A helper, not a requirement: it homes, clamps goals to the travel and
   // latches faults. The node may drive its talos::Motor directly instead
-  // (docs/FIRST_MECHANISM.md in the talos repository).
+  // (or scaffold with --type position --raw; see docs/BRINGUP.md).
   talos::mechanisms::PositionMechanism mechanism_;
   talos::Target<Target> target_;
   talos::Publisher<State> state_;

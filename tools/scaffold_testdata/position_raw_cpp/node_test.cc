@@ -44,8 +44,8 @@ std::string Runfile(const char* env) {
   return runfiles->Rlocation(location);
 }
 
-// The node test matrix, docs/TESTING.md §7 in the talos repository: the case
-// names are the matrix's, which talos's //tools:check_node_matrix looks for.
+// The node test matrix (tools/check_node_matrix.py in the talos repository):
+// the case names are the matrix's, which //tools:check_node_matrix checks.
 class PositionRawCppTest : public ::testing::Test {
  protected:
   using Target = PositionRawCpp::Target;
@@ -229,6 +229,8 @@ TEST_F(PositionRawCppTest, NonFiniteDemandGoesNeutral) {
 }
 
 // matrix: n/a 9 (the position_raw_cpp reads no parameters)
+// Once this node calls node.param(...), replace the line above with a
+// BadParameterFailsConstruction test.
 
 // REQ-SAFE-07: matrix case 10, the current mode's lane drives the node end to
 // end through its Target; the other mode's lane going neutral is the
@@ -297,8 +299,8 @@ TEST_F(PositionRawCppTest, UpdateDoesNotAllocate) {
 }
 
 // The node's own homing bounds. The tests above are the node test matrix
-// (docs/TESTING.md §7 in the talos repository) that every actuator node
-// keeps; these guard the rules this node adds. Their times and positions
+// (tools/check_node_matrix.py in the talos repository) that every actuator
+// node keeps; these guard the rules this node adds. Their times and positions
 // follow the constants in
 // position_raw_cpp.h: kMaxPushTicks (50 ticks, 1 s),
 // kHomeMarginRot (0.15) and kMaxRot (2.0); change them together.

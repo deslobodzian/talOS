@@ -9,7 +9,8 @@ namespace gripper {
 // Drives the motor at the velocity its target asks for and reports what it
 // did on /gripper/state. Gains live in the robot config, slot0 of
 // [motors.gripper_motor]; the motor controller closes the velocity loop
-// onboard.
+// onboard. For at_speed readiness or spin-down limiting, see
+// talOS/mechanisms/velocity_mechanism.h.
 //
 // Nothing asks yet. A teleop or autonomous producer writes its own lane,
 // /gripper/target/<source>, with talos::TargetLane; talos::Target

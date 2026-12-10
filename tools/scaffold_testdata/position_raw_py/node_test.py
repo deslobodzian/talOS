@@ -1,7 +1,7 @@
 """Node tests: the class on talos.testing.Sim.
 
-PositionRawPyTest is the node test matrix, docs/TESTING.md §7 in the talos
-repository: the case names are the matrix's, which talos's
+PositionRawPyTest is the node test matrix (tools/check_node_matrix.py in the talos
+repository): the case names are the matrix's, which talos's
 //tools:check_node_matrix looks for.
 """
 
@@ -179,6 +179,8 @@ class PositionRawPyTest(unittest.TestCase):
                 self.assertTrue(math.isfinite(state.position_rot))
 
     # matrix: n/a 9 (the position_raw_py reads no parameters)
+    # Once this node calls node.param(...), replace the line above with a
+    # test_bad_parameter_fails_construction test.
 
     # REQ-SAFE-07: matrix case 10, the current mode's lane drives the node end
     # to end through its Target; the other mode's lane going neutral is the
@@ -229,7 +231,7 @@ class PositionRawPyTest(unittest.TestCase):
     # matrix: n/a 12 (a Python tick allocates in the interpreter)
 
     # The node's own homing bounds. The tests above are the node test
-    # matrix (docs/TESTING.md §7 in the talos repository) that every
+    # matrix (tools/check_node_matrix.py in the talos repository) that every
     # actuator node keeps; these guard the rules this node adds. Their
     # times and positions follow the constants in
     # position_raw_py.py: MAX_PUSH_TICKS (50 ticks, 1 s),

@@ -1,7 +1,7 @@
 """Node tests: the class on talos.testing.Sim.
 
-ScaffoldPyTest is the node test matrix, docs/TESTING.md §7 in the talos
-repository: the case names are the matrix's, which talos's
+ScaffoldPyTest is the node test matrix (tools/check_node_matrix.py in the talos
+repository): the case names are the matrix's, which talos's
 //tools:check_node_matrix looks for.
 """
 
@@ -174,6 +174,8 @@ class ScaffoldPyTest(unittest.TestCase):
                 self.assertTrue(math.isfinite(state.velocity_rps))
 
     # matrix: n/a 9 (the scaffold_py reads no parameters)
+    # Once this node calls node.param(...), replace the line above with a
+    # test_bad_parameter_fails_construction test.
 
     # REQ-SAFE-07: matrix case 10, the current mode's lane drives the node end
     # to end through its Target; the other mode's lane going neutral is the

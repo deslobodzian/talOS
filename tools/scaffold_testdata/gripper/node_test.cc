@@ -44,8 +44,8 @@ std::string Runfile(const char* env) {
   return runfiles->Rlocation(location);
 }
 
-// The node test matrix, docs/TESTING.md §7 in the talos repository: the case
-// names are the matrix's, which talos's //tools:check_node_matrix looks for.
+// The node test matrix (tools/check_node_matrix.py in the talos repository):
+// the case names are the matrix's, which //tools:check_node_matrix checks.
 class GripperTest : public ::testing::Test {
  protected:
   using Target = Gripper::Target;
@@ -214,6 +214,8 @@ TEST_F(GripperTest, NonFiniteDemandGoesNeutral) {
 }
 
 // matrix: n/a 9 (the gripper reads no parameters)
+// Once this node calls node.param(...), replace the line above with a
+// BadParameterFailsConstruction test.
 
 // REQ-SAFE-07: matrix case 10, the current mode's lane drives the node end to
 // end through its Target; the other mode's lane going neutral is the

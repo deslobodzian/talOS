@@ -1,0 +1,34 @@
+# RollerPy test robot: one roller motor, one piece sensor, and a neighbor.
+# The neighbor subsystem's motor stays connected: losing the node's motor
+# is one device lost, as on a robot, which only the node's own feedback
+# gate stops. Losing every motor and CAN sensor is the gateway's fault.
+[robot]
+name = "roller_py_test"
+period_us = 20000
+command_timeout_us = 100000
+
+[subsystems.roller_py.roller_py]
+sensor = "roller_py_sensor"
+sensor_inverted = false
+sensor_debounce_us = 0
+intake_v = 6.0
+hold_v = 1.0
+eject_v = -8.0
+eject_us = 100000
+feed_v = 10.0
+feed_us = 100000
+idle_runs = false
+
+[subsystems.roller_py.motors.roller_py]
+type = "TalonFX"
+bus = "test"
+can_id = 1
+slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
+
+[subsystems.roller_py.digital_inputs.roller_py_sensor]
+dio = 0
+
+[subsystems.neighbor.motors.wheel]
+type = "TalonFX"
+bus = "test"
+can_id = 2

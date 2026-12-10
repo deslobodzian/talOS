@@ -44,8 +44,8 @@ std::string Runfile(const char* env) {
   return runfiles->Rlocation(location);
 }
 
-// The node test matrix, docs/TESTING.md §7 in the talos repository: the case
-// names are the matrix's, which talos's //tools:check_node_matrix looks for.
+// The node test matrix (tools/check_node_matrix.py in the talos repository):
+// the case names are the matrix's, which //tools:check_node_matrix checks.
 class PositionCppTest : public ::testing::Test {
  protected:
   using Target = PositionCpp::Target;
@@ -300,8 +300,8 @@ TEST_F(PositionCppTest, UpdateDoesNotAllocate) {
 // clamps goals to min_rot..max_rot and latches FAILED when homing does not
 // move. If you drive the Motor yourself instead, replace them with tests of
 // your own behaviour. The tests above are the node test matrix
-// (docs/TESTING.md §7 in the talos repository) that every actuator node
-// keeps; they expect Motion Magic requests (Mode::kMotionMagic),
+// (tools/check_node_matrix.py in the talos repository) that every actuator
+// node keeps; they expect Motion Magic requests (Mode::kMotionMagic),
 // PositionMechanism's mode, so change that if your node drives another, and
 // replace the matrix's n/a 9 with BadParameterFailsConstruction once the node
 // reads parameters of its own.

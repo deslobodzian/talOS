@@ -106,8 +106,8 @@ bazel run @talos//tools:new_subsystem -- <name> --lang cpp    # a mechanism (or 
 bazel run //:sim -- --start-studio-bridge                     # Studio at http://localhost:5800, /drive
 ```
 
-The walkthrough is talOS's
-[docs/FIRST_MECHANISM.md](@TALOS@/docs/FIRST_MECHANISM.md).
+Bring-up and safety steps are in talOS's
+[docs/BRINGUP.md](@TALOS@/docs/BRINGUP.md).
 Device ids in subsystem files are placeholders until a person checks them
 at the robot and sets `commissioned = true`.
 
@@ -476,7 +476,7 @@ Next:
   cd {target}
   bazel test //...                      # graph, manifest, simulation and Studio checks
   bazel run //:sim -- --duration-s 10   # the robot against the simulator for 10 s
-  Add a mechanism, then write its node (docs/FIRST_MECHANISM.md):
+  Add a mechanism, then write its node (docs/BRINGUP.md):
     bazel run @talos//tools:new_subsystem -- <name> --lang cpp|py
   Studio: its pages are built in the talOS checkout, once and after each talOS
   update; until then / and /drive answer 503 with the build command:

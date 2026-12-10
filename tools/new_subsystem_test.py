@@ -17,6 +17,7 @@ from unittest import mock
 from python.runfiles import runfiles
 
 from tools import new_subsystem
+from tools.scaffold.roller_wire_sim_test import RollerAndWireSimTest  # noqa: F401
 
 GOLDEN_FILEGROUP = """
 # Golden copy of //tools:new_subsystem output; only this target is not generated.
@@ -91,7 +92,7 @@ class NewSubsystemTest(unittest.TestCase):
         self.assertIsNone(new_subsystem.check_name("a" * 16))
 
     # REQ-DEV-01: a member the launcher adds itself cannot name a subsystem
-    # (talOS/NAMING.md "Nodes"): hardware_node always, sim_gateway and
+    # (talOS/introspection/names.h): hardware_node always, sim_gateway and
     # studio_bridge under the flags ./sim.sh and talos_sim pass, so a
     # scaffold of that name would write a graph its own sim run refuses.
     def test_check_name_refuses_members_the_launcher_adds(self):
@@ -215,7 +216,8 @@ class NewSubsystemTest(unittest.TestCase):
         })
         for template in (new_subsystem.SUBSYSTEM_TOML,
                          new_subsystem.POSITION_SUBSYSTEM_TOML,
-                         new_subsystem.POSITION_RAW_SUBSYSTEM_TOML):
+                         new_subsystem.POSITION_RAW_SUBSYSTEM_TOML,
+                         new_subsystem.ROLLER_SUBSYSTEM_TOML):
             self.assertIn(new_subsystem.MOTOR_LIMIT_CEILINGS, template)
 
     def test_plan_scaffolds_into_custom_robot_and_assigns_lowest_free_can_id(self):
@@ -589,7 +591,7 @@ class NewSubsystemTest(unittest.TestCase):
         # neighbor must not merge into it (its test would lose the
         # neighbor, or the config would name one subsystem twice).
         for lang in ("cpp", "py"):
-            for kind in ("velocity", "position"):
+            for kind in ("velocity", "position", "roller"):
                 with self.subTest(lang=lang, kind=kind):
                     files = new_subsystem.package_files("neighbor", lang,
                                                         kind=kind)
@@ -606,14 +608,11 @@ class NewSubsystemTest(unittest.TestCase):
         # tests pass only while this equality holds. Each golden BUILD adds
         # one filegroup, which hands the files to this test.
         for name, lang, kind, raw in (
-                ("gripper", "cpp", "velocity", False),
-                ("scaffold_py", "py", "velocity", False),
-                ("position_cpp", "cpp", "position", False),
-                ("position_py", "py", "position", False),
-                ("position_raw_cpp", "cpp", "position", True),
-                ("position_raw_py", "py", "position", True),
-                ("localizer", "cpp", "estimator", False),
-                ("py_localizer", "py", "estimator", False)):
+                ("gripper", "cpp", "velocity", False), ("scaffold_py", "py", "velocity", False),
+                ("position_cpp", "cpp", "position", False), ("position_py", "py", "position", False),
+                ("position_raw_cpp", "cpp", "position", True), ("position_raw_py", "py", "position", True),
+                ("roller_cpp", "cpp", "roller", False), ("roller_py", "py", "roller", False),
+                ("localizer", "cpp", "estimator", False), ("py_localizer", "py", "estimator", False)):
             golden = os.path.join("tools", "scaffold_testdata", name)
             on_disk = {}
             for directory, _, files in os.walk(golden):
@@ -1600,7 +1599,8 @@ class NewSubsystemTest(unittest.TestCase):
         # spawn it.
         for lang in ("cpp", "py"):
             for kind, raw in (("velocity", False), ("position", False),
-                              ("position", True), ("estimator", False)):
+                              ("position", True), ("roller", False),
+                              ("estimator", False)):
                 with self.subTest(lang=lang, kind=kind, raw=raw):
                     files = new_subsystem.package_files("arm", lang,
                                                         kind=kind, raw=raw)
@@ -1832,7 +1832,7 @@ class NewSubsystemTest(unittest.TestCase):
         self.assertFalse(hasattr(new_subsystem, "TALOS_LABEL"))
         bare_talos = re.compile(r"(?<![@\w])//talOS/")
         for lang in ("cpp", "py"):
-            for kind in ("velocity", "position", "estimator"):
+            for kind in ("velocity", "position", "roller", "estimator"):
                 with self.subTest(lang=lang, kind=kind):
                     build = new_subsystem.package_files(
                         "intake", lang, kind=kind,

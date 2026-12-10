@@ -205,7 +205,9 @@ def main(argv):
               f"trailer `{TRAILER}: <name>` (docs/BRINGUP.md "
               f"\"Human commissioning\"); a person also adds it to a commit "
               f"that moves, renames or adds a whole config, or re-points an "
-              f"`include` or subsystem config path/defaults")
+              f"`include` or subsystem config path/defaults.\n"
+              f"  New commit:  git commit --trailer \"{TRAILER}: <name>\"\n"
+              f"  Amend HEAD:  git commit --amend --trailer \"{TRAILER}: <name>\"")
         return 1
     return 0
 

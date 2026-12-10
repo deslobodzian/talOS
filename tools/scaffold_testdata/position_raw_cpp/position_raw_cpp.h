@@ -18,8 +18,8 @@ namespace position_raw_cpp {
 // RoboRIO reboot drops that zero, a live goal pushes toward the switch at
 // kHomingVolts instead. A push that runs past its bound, or the switch still
 // reading closed after the first move off it, latches FAILED, neutral, until
-// the Driver Station reports disabled. "Writing the arm yourself" in the
-// talos repository's mechanisms README explains each rule.
+// the Driver Station reports disabled. docs/BRINGUP.md in the talos
+// repository covers bring-up and safety checks for the mechanism.
 class PositionRawCpp {
  public:
   using Target = PositionRawCppTarget;

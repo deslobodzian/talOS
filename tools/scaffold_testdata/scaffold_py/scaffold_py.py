@@ -4,7 +4,8 @@ Every tick the scaffold_py drives the motor at the target's velocity while a lan
 of its target policy is live (robot enabled, lane active and fresh), the motor
 is connected and the demand is finite, and reports what it did on
 /scaffold_py/state. Gains live in the robot config ([motors.scaffold_py_motor] slot0);
-the motor controller closes the velocity loop onboard.
+the motor controller closes the velocity loop onboard. For at_speed readiness
+or spin-down limiting, see talOS/mechanisms/velocity_mechanism.h.
 
 Nothing asks yet. A teleop or autonomous producer writes its own lane,
 /scaffold_py/target/<source>, with talos.TargetLane; talos.Target picks the live

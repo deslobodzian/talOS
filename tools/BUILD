@@ -31,6 +31,7 @@ py_library(
         "scaffold/templates_cpp.py",
         "scaffold/templates_estimator.py",
         "scaffold/templates_py.py",
+        "scaffold/templates_roller.py",
         "scaffold/templates_toml.py",
         "scaffold/workspace.py",
     ],
@@ -67,6 +68,7 @@ py_test(
     srcs = [
         "new_subsystem.py",
         "new_subsystem_test.py",
+        "scaffold/roller_wire_sim_test.py",
     ],
     data = [
         ":node_name_verdicts",
@@ -84,6 +86,8 @@ py_test(
         "//tools/scaffold_testdata/position_raw_cpp:golden",
         "//tools/scaffold_testdata/position_raw_py:golden",
         "//tools/scaffold_testdata/py_localizer:golden",
+        "//tools/scaffold_testdata/roller_cpp:golden",
+        "//tools/scaffold_testdata/roller_py:golden",
         "//tools/scaffold_testdata/scaffold_py:golden",
         "@wrist//:scaffold_files",
     ],

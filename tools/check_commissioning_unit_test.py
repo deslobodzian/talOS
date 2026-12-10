@@ -9,6 +9,7 @@ without spawning git. Full end-to-end git-repository tests live in
 `//tools:check_commissioning_test` (integration lane).
 """
 
+import contextlib
 import io
 import tomllib
 import unittest
@@ -571,6 +572,24 @@ class CheckCommissioningUnitTest(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaises(cc.CannotCheck):
                     cc.parse_pre_push_lines(bad)
+
+    # REQ-DEV-33, RULES.md 4: failure banner includes exact copy-pasteable
+    # git commit and git commit --amend trailer commands.
+    def test_main_failure_banner_prints_copy_pasteable_trailer_commands(self):
+        finding = "deadbeef1234 robot.toml: sets a CAN id: motors.m.can_id = 3"
+        out = io.StringIO()
+        with mock.patch.object(cc, "check", return_value=[finding]), \
+                mock.patch.dict("os.environ",
+                                {"BUILD_WORKSPACE_DIRECTORY": ""},
+                                clear=False), \
+                contextlib.redirect_stdout(out):
+            status = cc.main(["--base", "origin/main"])
+        text = out.getvalue()
+        self.assertEqual(status, 1, text)
+        self.assertIn(finding, text)
+        self.assertIn('git commit --trailer "Commissioned-By: <name>"', text)
+        self.assertIn(
+            'git commit --amend --trailer "Commissioned-By: <name>"', text)
 
 
 if __name__ == "__main__":

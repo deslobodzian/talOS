@@ -35,7 +35,8 @@ Every tick the @NAME@ drives the motor at the target's velocity while a lane
 of its target policy is live (robot enabled, lane active and fresh), the motor
 is connected and the demand is finite, and reports what it did on
 /@NAME@/state. Gains live in the robot config ([motors.@NAME@_motor] slot0);
-the motor controller closes the velocity loop onboard.
+the motor controller closes the velocity loop onboard. For at_speed readiness
+or spin-down limiting, see talOS/mechanisms/velocity_mechanism.h.
 
 Nothing asks yet. A teleop or autonomous producer writes its own lane,
 /@NAME@/target/<source>, with talos.TargetLane; talos.Target picks the live
@@ -81,9 +82,10 @@ PY_POSITION_NODE = PY_POSITION_DOC + '''\
 The control is a talos.mechanisms.PositionMechanism (the C++
 talos::mechanisms::PositionMechanism), configured by the subsystem file: the
 motor [motors.@NAME@] and the parameter table [@NAME@] (keys and units in
-the talos repository's talOS/mechanisms/README.md). It runs Motion Magic to
-the goal, clamped to min_rot..max_rot, and homes on the switch @NAME@_home:
-positions count from that switch, not from where the motor powered on.
+the talos repository's talOS/mechanisms/position_mechanism.h). It runs Motion
+Magic to the goal, clamped to min_rot..max_rot, and homes on the switch
+@NAME@_home: positions count from that switch, not from where the motor powered
+on.
 Until the switch has zeroed the motor, and again after a motor reset or a
 RoboRIO reboot drops that zero, a live goal drives toward the switch at
 homing_v instead. A homing timeout, a homing push that does not move, or the
@@ -99,7 +101,7 @@ class @PASCAL@:
     def __init__(self, node):
         # A helper, not a requirement: it homes, clamps goals to the travel
         # and latches faults. The node may drive its talos.Motor directly
-        # instead (docs/FIRST_MECHANISM.md in the talos repository).
+        # instead (or scaffold with --type position --raw; docs/BRINGUP.md).
         self.mechanism = PositionMechanism(node, "@NAME@")
         self.target = talos.Target(node, @PASCAL@Target)
         self.state = node.publish(@PASCAL@State, topics.STATE)
@@ -136,8 +138,8 @@ the switch has zeroed the motor, and again after a motor reset or a RoboRIO
 reboot drops that zero, a live goal pushes toward the switch at HOMING_VOLTS
 instead. A push that runs past its bound, or the switch still reading closed
 after the first move off it, latches FAILED, neutral, until the Driver
-Station reports disabled. "Writing the arm yourself" in the talos
-repository's mechanisms README explains each rule.
+Station reports disabled. docs/BRINGUP.md in the talos repository covers
+bring-up and safety checks for the mechanism.
 """
 
 import math
@@ -279,8 +281,8 @@ if __name__ == "__main__":
 PY_TEST = '''\
 """Node tests: the class on talos.testing.Sim.
 
-@PASCAL@Test is the node test matrix, docs/TESTING.md §7 in the talos
-repository: the case names are the matrix's, which talos's
+@PASCAL@Test is the node test matrix (tools/check_node_matrix.py in the talos
+repository): the case names are the matrix's, which talos's
 //tools:check_node_matrix looks for.
 """
 
@@ -434,6 +436,8 @@ repository: the case names are the matrix's, which talos's
                 self.assertTrue(math.isfinite(state.velocity_rps))
 
     # matrix: n/a 9 (the @NAME@ reads no parameters)
+    # Once this node calls node.param(...), replace the line above with a
+    # test_bad_parameter_fails_construction test.
 
     # REQ-SAFE-07: matrix case 10, the current mode's lane drives the node end
     # to end through its Target; the other mode's lane going neutral is the
@@ -498,8 +502,8 @@ PY_POSITION_TESTS = '''
     # there, clamps goals to min_rot..max_rot and latches FAILED when homing
     # does not move. If you drive the Motor yourself instead, replace them
     # with tests of your own behaviour. The tests above are the node test
-    # matrix (docs/TESTING.md §7 in the talos repository) that every actuator
-    # node keeps; they expect Motion Magic requests
+    # matrix (tools/check_node_matrix.py in the talos repository) that every
+    # actuator node keeps; they expect Motion Magic requests
     # (talos.Mode.MOTION_MAGIC), PositionMechanism's mode, so change that if
     # your node drives another, and replace the matrix's n/a 9 with
     # test_bad_parameter_fails_construction once the node reads parameters of
@@ -556,7 +560,7 @@ PY_POSITION_TESTS = '''
 # Replaces PY_POSITION_TESTS for --raw: the node's own homing bounds.
 PY_POSITION_RAW_TESTS = '''
     # The node's own homing bounds. The tests above are the node test
-    # matrix (docs/TESTING.md §7 in the talos repository) that every
+    # matrix (tools/check_node_matrix.py in the talos repository) that every
     # actuator node keeps; these guard the rules this node adds. Their
     # times and positions follow the constants in
     # @NAME@.py: MAX_PUSH_TICKS (50 ticks, 1 s),

@@ -1,7 +1,7 @@
 """Scaffolds a talos subsystem: a node package plus its robot wiring.
 
     bazel run //tools:new_subsystem -- <name> --lang cpp|py \\
-        [--type velocity|position|estimator] [--raw] \\
+        [--type velocity|position|roller|estimator] [--raw] [--wire-sim] \\
         (--robot DIR | --standalone DIR) [--dry-run]
 
 Writes <robot>/main_processor/<name>/ (messages, node, Sim test, testdata),
@@ -124,6 +124,7 @@ from tools.scaffold.packages import (
     mechanism_files,
     neighbor_of,
     package_files,
+    roller_files,
 )
 from tools.scaffold.starlark_edit import (
     SIM_TESTS,
@@ -185,6 +186,19 @@ from tools.scaffold.templates_py import (
     PY_TEST_END,
     PY_TEST_SETUP,
 )
+from tools.scaffold.templates_roller import (
+    CC_ROLLER_HEADER,
+    CC_ROLLER_IMPL,
+    CC_ROLLER_TEST,
+    CC_ROLLER_TESTDATA_SUBSYSTEM,
+    PY_ROLLER_NODE,
+    PY_ROLLER_TEST,
+    PY_ROLLER_TESTDATA_ROBOT,
+    ROLLER_FBS,
+    ROLLER_SUBSYSTEM_TOML,
+    STANDALONE_ROLLER_DEFAULTS_TOML,
+    TESTDATA_ROLLER_PARAMETERS,
+)
 from tools.scaffold.templates_toml import (
     CC_POSITION_RAW_TESTDATA_SUBSYSTEM,
     CC_POSITION_TESTDATA_SUBSYSTEM,
@@ -236,6 +250,7 @@ from tools.scaffold.workspace import (
     checkout_problem,
     coverage_required,
     dependent_layout,
+    find_wire_sim_config,
     free_dio_channel,
     in_contents_cache,
     in_output_base,
@@ -274,18 +289,25 @@ def main(argv):
         prog=f"bazel run {talos}//tools:new_subsystem --",
         description="Scaffold a talos subsystem node package and wire it into "
         "a robot, or generate a standalone Bzlmod subsystem repository.")
-    parser.add_argument("name", help="node name, e.g. wrist (talOS/NAMING.md)")
+    parser.add_argument("name", help="node name, e.g. wrist "
+                        "(talOS/introspection/names.h)")
     parser.add_argument("--lang", choices=("cpp", "py"), required=True)
     parser.add_argument("--type", dest="kind",
                         choices=tuple(KINDS),
                         default="velocity",
-                        help="archetype: a velocity or position mechanism, or "
-                        "a hardware-free pose estimator (default: %(default)s)")
+                        help="archetype: a velocity, position, or roller "
+                        "mechanism, or a hardware-free pose estimator "
+                        "(default: %(default)s)")
     parser.add_argument("--raw", action="store_true",
                         help="with --type position: write every line of "
                         "homing and limits in the node's own file, with its "
                         "tests, instead of using talOS/mechanisms' "
                         "PositionMechanism (less code, shared behaviour)")
+    parser.add_argument("--wire-sim", action="store_true",
+                        help="append simulation_block to the "
+                        "simulation_only = true sim config beside the robot "
+                        "config (subsystems/<name>.toml stays untouched with "
+                        "zero gains and commented bindings)")
     parser.add_argument("--robot", metavar="DIR",
                         help="in talOS, required unless --standalone: the "
                         "robot directory at the workspace root, e.g. bench")
@@ -312,6 +334,12 @@ def main(argv):
     if args.raw and args.kind != "position":
         parser.error(f"--raw writes a position node's homing and limits; "
                      f"it takes --type position, not --type {args.kind}")
+    if args.wire_sim and args.kind == "estimator":
+        parser.error("--wire-sim wires a mechanism into simulation; "
+                     "--type estimator owns no devices")
+    if args.wire_sim and args.standalone:
+        parser.error("--wire-sim cannot be used with --standalone "
+                     "(a standalone repository has no robot simulation config)")
 
     if talos and args.robot:
         parser.error("--robot names a robot directory of talOS; in a robot "
@@ -367,7 +395,8 @@ def main(argv):
             can_id = None
         else:
             writes, can_id = plan(root, robot, args.name, args.lang,
-                                  kind=args.kind, raw=args.raw)
+                                  kind=args.kind, raw=args.raw,
+                                  wire_sim=args.wire_sim)
             # Plan's choice, from the robot as it stands before the writes.
             button = (teleop_button(root, robot)
                       if can_id is not None else None)
@@ -404,9 +433,13 @@ def main(argv):
             sim_target = sim_target_config(
                 root, {path: content for path, _, content in writes})
             programs = sim_programs(root, layout.config, layout.talos)
+        has_source_lints = os.path.isfile(
+            os.path.join(root, "tools", "source_lints.sh"))
         print(next_steps(robot, args.name, can_id, args.kind, args.lang,
                          golden_test, sim, button,
-                         args.raw, coverage, sim_target, programs or ()))
+                         args.raw, coverage, sim_target, programs or (),
+                         wire_sim=args.wire_sim,
+                         has_source_lints=has_source_lints))
     return 0
 
 
