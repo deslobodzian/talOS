@@ -1,5 +1,6 @@
 #include "frc/autonomous/action.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <memory>
@@ -230,6 +231,26 @@ void ActionRegistry::SetPhaseTag(ActionId id, std::uint8_t tag) {
   metadata_[id].phase_tag = tag;
 }
 
+void ActionRegistry::SetRequirements(ActionId id,
+                                     std::vector<std::string> subsystems) {
+  if (id >= metadata_.size()) {
+    throw std::out_of_range("autonomous: ActionId " + std::to_string(id) +
+                            " out of range");
+  }
+  std::vector<std::string> deduped;
+  deduped.reserve(subsystems.size());
+  for (std::string& sub : subsystems) {
+    if (sub.empty()) {
+      throw std::invalid_argument(
+          "autonomous: requirement subsystem name must not be empty");
+    }
+    if (std::ranges::find(deduped, sub) == deduped.end()) {
+      deduped.push_back(std::move(sub));
+    }
+  }
+  metadata_[id].requirements = std::move(deduped);
+}
+
 std::string ActionRegistry::ExportManifestJson() const {
   nlohmann::json actions_json = nlohmann::json::array();
   // Iterate by_name_ (lexicographically ordered) for deterministic output
@@ -242,6 +263,7 @@ std::string ActionRegistry::ExportManifestJson() const {
         {"summary", meta.summary},
         {"kind", meta.source_kind},
         {"subsystem", meta.subsystem},
+        {"requirements", meta.requirements},
         {"default_timeout_s", meta.default_timeout_s},
     });
   }
@@ -279,6 +301,9 @@ ActionId ActionRegistry::RegisterInternal(std::string_view name,
       .subsystem = std::string{subsystem},
       .default_timeout_s = normalized_timeout_s,
   };
+  if (!meta.subsystem.empty()) {
+    meta.requirements.push_back(meta.subsystem);
+  }
 
   const ActionId id = actions_.size();
   metadata_.reserve(id + 1);

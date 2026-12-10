@@ -233,6 +233,7 @@ struct ActionMetadata {
   std::string summary;
   std::string source_kind{kActionSourceCpp};
   std::string subsystem;
+  std::vector<std::string> requirements;
   double default_timeout_s = 0.0;
   std::optional<std::uint8_t> phase_tag;
 };
@@ -316,6 +317,12 @@ class ActionRegistry {
   // Throws std::out_of_range when `id >= size()`.
   void SetPhaseTag(ActionId id, std::uint8_t tag);
 
+  // Replaces `id`'s required subsystems (used for compound conflict checks and
+  // background preemption). Deduplicates preserving first-seen order. Throws
+  // std::out_of_range when `id >= size()`, or std::invalid_argument on any
+  // empty subsystem name.
+  void SetRequirements(ActionId id, std::vector<std::string> subsystems);
+
   // O(1), noexcept, zero-allocation dispatch. Precondition: `id < size()`.
   AutoAction& Action(ActionId id) noexcept { return *actions_[id]; }
   const AutoAction& Action(ActionId id) const noexcept { return *actions_[id]; }
@@ -327,7 +334,7 @@ class ActionRegistry {
 
   // Exports a deterministic JSON manifest sorted by action name:
   // {"schema_version":1,"actions":[{"name":...,"summary":...,"kind":...,
-  //   "subsystem":...,"default_timeout_s":...}]}
+  //   "subsystem":...,"requirements":[...],"default_timeout_s":...}]}
   std::string ExportManifestJson() const;
 
  private:

@@ -17,9 +17,14 @@
 #include "autonomous/autonomous_message_generated.h"
 #include "frc/autonomous/field_mirror.h"
 #include "frc/autonomous/routine_runner.h"
+#include "frc/trajectory/swerve_dynamics.h"
 #include "geometry/geometry_generated.h"
 #include "talOS/configuration/field_config.h"
 #include "talOS/node/node.h"
+
+namespace talos::config {
+struct RobotConfig;
+}  // namespace talos::config
 
 namespace frc::autonomous {
 
@@ -54,7 +59,17 @@ struct DriveConfig {
   double yaw_feedback_per_rad_radps = kDefaultYawFeedbackPerRadRadps;
   talos::Duration period{};
   talos::Duration command_timeout{};
+  // Optional 1:1 swerve dynamic model forwarded to RoutineMotionConfig::mpcc.
+  std::optional<frc::trajectory::SwerveDynamicModel> swerve_dynamics;
 };
+
+// Builds a validated SwerveDynamicModel from `[simulation]` and
+// `[subsystems.drivetrain]` in `config` when chassis mass, 3..4 swerve module
+// coordinates, wheel radius, and drive motor specs are present; returns
+// std::nullopt when any required section is absent (e.g. minimal configs).
+// Throws std::invalid_argument if present dynamics parameters are invalid.
+std::optional<frc::trajectory::SwerveDynamicModel> LoadSwerveDynamicsFromConfig(
+    const talos::config::RobotConfig& config);
 
 class DriveController {
  public:
@@ -86,12 +101,14 @@ class DriveController {
       talos::Time now) const noexcept;
 
   // Builds a RoutineMotionConfig matching this controller's tolerances,
-  // kinematic limits, replan thresholds, 2 * period stall cap, and phase tag.
+  // kinematic limits, optional swerve dynamics, replan thresholds, 2 * period
+  // stall cap, and phase tags.
   RoutineMotionConfig BuildRoutineMotionConfig(
       std::function<void(std::string_view, std::string_view)>
           on_stop_subsystem = {},
       std::uint8_t motion_phase_tag =
-          static_cast<std::uint8_t>(::autonomous::Phase::DRIVE)) const;
+          static_cast<std::uint8_t>(::autonomous::Phase::DRIVE),
+      std::optional<std::uint8_t> wait_phase_tag = std::nullopt) const;
 
  private:
   DriveConfig config_;

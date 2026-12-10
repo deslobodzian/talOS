@@ -186,6 +186,15 @@ class BinaryTest(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0, proc.stdout)
         self.assertIn("prior_std_x_m", proc.stderr)
 
+        with tempfile.TemporaryDirectory() as tmp:
+            config = os.path.join(tmp, "robot.toml")
+            with open(config, "w", encoding="utf-8") as f:
+                f.write(robot_toml("kalman",
+                                   extra='alliance_flip = "invalid"'))
+            proc = self.start_binary("--describe", "--config", config)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("alliance_flip", proc.stderr)
+
     def test_describe_lists_the_drivetrain_and_camera_inputs(self):
         doc = json.loads(self.run_binary("--describe", "--config", CONFIG))
         sources = {(s["kind"], s["name"]): s for s in doc["sources"]}
@@ -195,6 +204,8 @@ class BinaryTest(unittest.TestCase):
             self.assertTrue(sources[("WATCHER", camera)]["optional"])
         self.assertIn(("SENDER", topics.STATE), sources)
         self.assertIn(("SENDER", topics.STATUS), sources)
+        self.assertEqual(topics.SEED, "/pose_estimator/command/seed")
+        self.assertTrue(sources[("WATCHER", topics.SEED)]["optional"])
         self.assertNotIn(("SENDER", "/hw/request/pose_estimator"), sources)
 
     def test_sim_run_replays_without_divergence(self):

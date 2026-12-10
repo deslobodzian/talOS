@@ -7,3 +7,14 @@ struct PoseEstimatorStatus {
   factor_graph_observation_failure_count:uint64;
   alert_warning_factor_graph_failure:bool;
 }
+
+// Published while disabled on /pose_estimator/command/seed to re-seed the
+// estimator (for multi-start-pose autonomous routines). When alliance_flip is
+// true, the pose is blue-origin and flipped for Red using pose_estimator's
+// configured alliance_flip symmetry; when false, the exact pose is applied.
+struct PoseSeed {
+  x_m:double;
+  y_m:double;
+  yaw_rad:double;
+  alliance_flip:bool;
+}

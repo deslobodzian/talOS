@@ -16,6 +16,7 @@ from geometry.PoseEstimate import PoseEstimate
 from geometry.PoseObservation import PoseObservation
 from pose_estimator import topics
 from pose_estimator.PoseEstimatorStatus import PoseEstimatorStatus
+from pose_estimator.PoseSeed import PoseSeed
 from talos.testing import Sim, SimHardware
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -215,3 +216,8 @@ class EstimatorTestCase(unittest.TestCase):
     def counts(self):
         e = self.estimate()
         return (e.observation_accepted_count, e.observation_rejected_count)
+
+    def send_seed(self, x_m, y_m, yaw_rad, *, alliance_flip=True):
+        self.sim.publish(
+            PoseSeed, topics.SEED,
+            x_m=x_m, y_m=y_m, yaw_rad=yaw_rad, alliance_flip=alliance_flip)

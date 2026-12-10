@@ -21,6 +21,38 @@ namespace {
 using frc::trajectory::RoutineStepKind;
 using frc::trajectory::StraightLineLimits;
 
+constexpr std::string_view kDrivetrainSubsystem = "drivetrain";
+
+bool ActionsShareRequirement(const ActionRegistry& actions, ActionId a,
+                             ActionId b) noexcept {
+  const auto descriptors = actions.Descriptors();
+  if (a >= descriptors.size() || b >= descriptors.size()) {
+    return false;
+  }
+  for (const std::string& req_a : descriptors[a].requirements) {
+    for (const std::string& req_b : descriptors[b].requirements) {
+      if (req_a == req_b) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool ActionRequiresSubsystem(const ActionRegistry& actions, ActionId id,
+                             std::string_view subsystem) noexcept {
+  const auto descriptors = actions.Descriptors();
+  if (id >= descriptors.size()) {
+    return false;
+  }
+  for (const std::string& req : descriptors[id].requirements) {
+    if (req == subsystem) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool IsValidStraightLineLimits(const StraightLineLimits& limits) noexcept {
   return std::isfinite(limits.max_linear_mps) && limits.max_linear_mps > 0.0 &&
          std::isfinite(limits.max_linear_accel_mps2) &&
@@ -153,6 +185,7 @@ std::optional<std::uint8_t> RoutineRunner::StepPhaseTag(
   const auto descriptors = actions_->Descriptors();
   std::optional<std::uint8_t> first_do_tag;
   bool found_do = false;
+  bool found_wait = false;
   for (std::size_t i = 0; i < step.branch_count; ++i) {
     const detail::CompiledLeafStep& branch = step.branches[i];
     if (detail::IsMotionKind(branch.kind)) {
@@ -163,9 +196,14 @@ std::optional<std::uint8_t> RoutineRunner::StepPhaseTag(
       if (branch.action_id < descriptors.size()) {
         first_do_tag = descriptors[branch.action_id].phase_tag;
       }
+    } else if (branch.kind == RoutineStepKind::kWait) {
+      found_wait = true;
     }
   }
-  return first_do_tag;
+  if (found_do) {
+    return first_do_tag;
+  }
+  return found_wait ? config_.wait_phase_tag : std::nullopt;
 }
 
 RunnerOutput RoutineRunner::Step(const RunnerInput& in) {
@@ -284,14 +322,20 @@ bool RoutineRunner::LaunchBackgroundAction(ActionId action_id,
                                            talos::Time now) {
   BackgroundSlot* target = nullptr;
   for (BackgroundSlot& slot : background_slots_) {
-    if (slot.active && slot.action_id == action_id) {
+    if (!slot.active) {
+      continue;
+    }
+    if (slot.action_id == action_id ||
+        ActionsShareRequirement(*actions_, slot.action_id, action_id)) {
+      const ActionId prev_id = slot.action_id;
       const ActionContext cancel_ctx = MakeActionContext(
           now, slot.start_time, slot.last_step_time, alliance_red_);
       slot = BackgroundSlot{};
       --active_background_count_;
-      actions_->Action(action_id).Cancel(cancel_ctx);
-      target = &slot;
-      break;
+      actions_->Action(prev_id).Cancel(cancel_ctx);
+      if (target == nullptr) {
+        target = &slot;
+      }
     }
   }
   if (target == nullptr) {
@@ -350,6 +394,41 @@ void RoutineRunner::CancelBackgroundAction(ActionId action_id,
       --active_background_count_;
       actions_->Action(action_id).Cancel(ctx);
       return;
+    }
+  }
+}
+
+void RoutineRunner::CancelBackgroundConflicts(ActionId action_id,
+                                              talos::Time now) {
+  for (BackgroundSlot& slot : background_slots_) {
+    if (!slot.active) {
+      continue;
+    }
+    if (slot.action_id == action_id ||
+        ActionsShareRequirement(*actions_, slot.action_id, action_id)) {
+      const ActionId prev_id = slot.action_id;
+      const ActionContext ctx = MakeActionContext(
+          now, slot.start_time, slot.last_step_time, alliance_red_);
+      slot = BackgroundSlot{};
+      --active_background_count_;
+      actions_->Action(prev_id).Cancel(ctx);
+    }
+  }
+}
+
+void RoutineRunner::CancelBackgroundBySubsystem(std::string_view subsystem,
+                                                talos::Time now) {
+  for (BackgroundSlot& slot : background_slots_) {
+    if (!slot.active) {
+      continue;
+    }
+    if (ActionRequiresSubsystem(*actions_, slot.action_id, subsystem)) {
+      const ActionId prev_id = slot.action_id;
+      const ActionContext ctx = MakeActionContext(
+          now, slot.start_time, slot.last_step_time, alliance_red_);
+      slot = BackgroundSlot{};
+      --active_background_count_;
+      actions_->Action(prev_id).Cancel(ctx);
     }
   }
 }
@@ -473,12 +552,21 @@ RoutineRunner::BranchStatus RoutineRunner::StepLeaf(
     DriveCommand& drive_out) {
   switch (leaf.kind) {
     case RoutineStepKind::kMpcc:
+      if (!state.initialized) {
+        CancelBackgroundBySubsystem(kDrivetrainSubsystem, in.now);
+      }
       state.initialized = true;
       return StepMpcc(routine, leaf, in, dt_ns, drive_out);
     case RoutineStepKind::kFollow:
+      if (!state.initialized) {
+        CancelBackgroundBySubsystem(kDrivetrainSubsystem, in.now);
+      }
       state.initialized = true;
       return StepFollow(routine, leaf, in, drive_out);
     case RoutineStepKind::kDriveTo:
+      if (!state.initialized) {
+        CancelBackgroundBySubsystem(kDrivetrainSubsystem, in.now);
+      }
       state.initialized = true;
       return StepDriveTo(routine, leaf, in, drive_out);
     case RoutineStepKind::kWait: {
@@ -497,7 +585,7 @@ RoutineRunner::BranchStatus RoutineRunner::StepLeaf(
     case RoutineStepKind::kDo: {
       AutoAction& action = actions_->Action(leaf.action_id);
       if (!state.initialized) {
-        CancelBackgroundAction(leaf.action_id, in.now);
+        CancelBackgroundConflicts(leaf.action_id, in.now);
         state.initialized = true;
         state.start_time = in.now;
         state.last_step_time = in.now;

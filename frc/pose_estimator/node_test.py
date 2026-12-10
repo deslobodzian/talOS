@@ -1065,6 +1065,8 @@ class EstimatorTest(EstimatorTestCase):
         """Each row: the key the error must name, and the config."""
         cases = [
             ("backend", robot_toml("particle_filter")),
+            ("alliance_flip",
+             robot_toml("kalman", extra='alliance_flip = "diagonal"')),
             ("backend", robot_toml("kalman").replace(
                 'backend = "kalman"', "")),
             ("max_observation_age_us",
@@ -1121,6 +1123,103 @@ class EstimatorTest(EstimatorTestCase):
         with self.assertRaises(ValueError) as raised:
             estimator._drivetrain_period_s(fake_node)
         self.assertIn("period_us", str(raised.exception))
+
+    # REQ-CONTRACT-26
+    # REQ-DEV-14
+    def test_mirror_alliance_flip_reflects_red_seed_and_preserves_push(self):
+        """With alliance_flip = 'mirror', Red reflects (L - x, y, pi - yaw)
+        across x = L / 2 while keeping subsequent robot-frame motion/gyro."""
+        seed = (2.0, 3.0, 0.5)
+        red = (FIELD_LENGTH_M - seed[0], seed[1], math.pi - seed[2])
+        push = 0.2
+        for backend in BACKENDS:
+            with self.subTest(backend=backend):
+                chassis = self.start(
+                    backend, alliance=talos.Alliance.RED,
+                    extra=(f'alliance_flip = "mirror"\n'
+                           f"initial_x_m = {seed[0]}\n"
+                           f"initial_y_m = {seed[1]}\n"
+                           f"initial_yaw_rad = {seed[2]}"))
+                chassis.hold(2 * DT)
+                self.assertTrue(self.estimate().localized)
+                self.assertPose(red)
+                # Robot drives forward + turns CCW; mirror must preserve both.
+                chassis.drive(1.0, 0.0, 0.0, push)
+                self.assertPose((red[0] + push * math.cos(red[2]),
+                                 red[1] + push * math.sin(red[2]), red[2]))
+                chassis.drive(0.0, 0.0, 1.0, 0.2)
+                self.assertAlmostEqual(
+                    math.remainder(self.pose()[2] - (red[2] + 0.2),
+                                   2 * math.pi),
+                    0.0, delta=1e-3)
+
+    # REQ-CONTRACT-26
+    # REQ-DEV-14
+    def test_runtime_pose_seed_applies_only_while_disabled_and_finite(self):
+        """Runtime PoseSeed re-seeds while disabled (with or without
+        alliance_flip, under rotate or mirror, and across multi-start switches),
+        ignores non-finite values, and never fires while enabled or detached."""
+        for backend in BACKENDS:
+            for flip_mode in ("rotate", "mirror"):
+                with self.subTest(backend=backend, flip_mode=flip_mode):
+                    chassis = self.start(
+                        backend, alliance=talos.Alliance.RED,
+                        extra=f'alliance_flip = "{flip_mode}"')
+                    # Push away from origin before seeding; runtime seed must
+                    # replace current pose rather than replay pre-seed motion.
+                    chassis.drive(1.0, 0.0, 0.0, 0.4)
+
+                    # 1. Disabled runtime seed with alliance_flip=True on Red.
+                    s1 = (2.5, 6.0, 0.4)
+                    expected_s1 = (
+                        (FIELD_LENGTH_M - s1[0], s1[1], math.pi - s1[2])
+                        if flip_mode == "mirror"
+                        else (FIELD_LENGTH_M - s1[0], FIELD_WIDTH_M - s1[1],
+                              s1[2] + math.pi))
+                    self.send_seed(*s1, alliance_flip=True)
+                    chassis.hold(2 * DT)
+                    self.assertTrue(self.estimate().localized)
+                    self.assertPose(expected_s1)
+
+                    # 2. Disabled runtime seed with alliance_flip=False applies
+                    # exact coordinates even on Red.
+                    s2 = (11.5, 2.25, -0.75)
+                    self.send_seed(*s2, alliance_flip=False)
+                    chassis.hold(2 * DT)
+                    self.assertPose(s2)
+
+                    # 3. Non-finite seeds fail closed and leave pose untouched.
+                    for bad in ((math.nan, 1.0, 0.0), (1.0, math.inf, 0.0),
+                                (1.0, 1.0, -math.inf)):
+                        self.send_seed(*bad, alliance_flip=True)
+                        chassis.hold(2 * DT)
+                        self.assertPose(s2)
+
+                    # 4. Enabled: PoseSeed must be ignored and never buffered.
+                    self.hw.set_driver_station(enabled=True, teleop=True,
+                                               alliance=talos.Alliance.RED)
+                    chassis.hold(DT)
+                    self.send_seed(1.0, 1.0, 0.0, alliance_flip=False)
+                    chassis.hold(2 * DT)
+                    self.assertPose(s2)
+                    # Disabling afterward must not apply the ignored seed.
+                    self.hw.set_driver_station(enabled=False, teleop=True,
+                                               alliance=talos.Alliance.RED)
+                    chassis.hold(2 * DT)
+                    self.assertPose(s2)
+
+                    # 5. Re-seeding while disabled AFTER an enable cycle works.
+                    s3 = (3.0, 1.5, 0.2)
+                    self.send_seed(*s3, alliance_flip=False)
+                    chassis.hold(2 * DT)
+                    self.assertPose(s3)
+
+                    # 6. Disconnected DS refuses PoseSeed fail-closed.
+                    self.hw.stop_driver_station()
+                    self.sim.step(0.2)
+                    self.send_seed(7.0, 4.0, 0.0, alliance_flip=False)
+                    chassis.hold(2 * DT)
+                    self.assertPose(s3)
 
 
 if __name__ == "__main__":

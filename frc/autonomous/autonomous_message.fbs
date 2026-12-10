@@ -14,6 +14,8 @@ enum Phase : ubyte {
   HOLD,
   ABORTED,
   INHIBITED,
+  RUNNING,
+  WAIT,
 }
 
 // Studio view: the phase enum is forwarded by talOS/telemetry as the

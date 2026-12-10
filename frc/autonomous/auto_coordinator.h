@@ -31,6 +31,7 @@
 #include "geometry/geometry_generated.h"
 #include "talOS/configuration/field_config.h"
 #include "talOS/devices/devices.h"
+#include "talOS/devices/dynamic_action.h"
 #include "talOS/node/node.h"
 
 namespace talos::config {
@@ -76,6 +77,12 @@ struct AutoCoordinatorOptions {
   // Phase tag assigned by RoutineRunner to steps containing a motion branch.
   std::uint8_t motion_phase_tag =
       static_cast<std::uint8_t>(::autonomous::Phase::DRIVE);
+  // Optional phase tag assigned by RoutineRunner to pure wait steps.
+  std::optional<std::uint8_t> wait_phase_tag =
+      static_cast<std::uint8_t>(::autonomous::Phase::WAIT);
+  // When true and `[subsystems.<name>.action.*]` defines TOML actions, open
+  // `talos::DynamicActions` on `node` and register them into `actions()`.
+  bool auto_register_dynamic_actions = true;
   // Shared-memory object path for match progress (empty uses kProgressObject).
   std::string progress_object;
 
@@ -126,7 +133,8 @@ class AutoCoordinator {
   // progress write-ahead before returning `active == true`.
   AutoStepResult Step(const talos::DriverStation& ds,
                       const talos::Subscription<geometry::PoseEstimate>& pose,
-                      talos::Time now);
+                      talos::Time now,
+                      std::optional<double> supply_voltage_v = std::nullopt);
 
   ActionRegistry& actions() noexcept { return actions_; }
   const ActionRegistry& actions() const noexcept { return actions_; }
@@ -174,7 +182,8 @@ class AutoCoordinator {
   void EnterPhase(::autonomous::Phase next, talos::Time now) noexcept;
   void CheckDeadline(talos::Time now);
   AutoStepResult StepRoutine(
-      const talos::Subscription<geometry::PoseEstimate>& pose, talos::Time now);
+      const talos::Subscription<geometry::PoseEstimate>& pose, talos::Time now,
+      std::optional<double> supply_voltage_v);
   void Persist() noexcept;
   AutoStepResult StopResult() noexcept;
 
@@ -198,6 +207,9 @@ class AutoCoordinator {
   ActiveTimer active_timer_{};
   bool start_pose_mismatch_ = false;
 
+  // Declared before `actions_` and `runner_` so DynamicActionAdapter pointers
+  // remain valid through teardown.
+  std::optional<talos::DynamicActions> dynamic_actions_;
   ActionRegistry actions_;
   std::optional<RoutineRunner> runner_;
 };

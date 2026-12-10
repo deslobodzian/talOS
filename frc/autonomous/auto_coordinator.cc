@@ -24,6 +24,205 @@ namespace {
 
 constexpr std::size_t kMaxRoutineCount = 256;
 
+struct ParsedDynamicAction {
+  talos::DynamicActionSpec spec;
+  std::string summary;
+  double default_timeout_s = 0.0;
+  std::vector<std::string> requirements;
+};
+
+talos::DynamicCompareOp ParseDynamicCompareOp(const talos::Node& node,
+                                              std::string_view key,
+                                              std::string_view op) {
+  if (op == "equals" || op == "==") return talos::DynamicCompareOp::kEquals;
+  if (op == "not_equals" || op == "!=") {
+    return talos::DynamicCompareOp::kNotEquals;
+  }
+  if (op == "at_least" || op == ">=") return talos::DynamicCompareOp::kAtLeast;
+  if (op == "at_most" || op == "<=") return talos::DynamicCompareOp::kAtMost;
+  BadParameter(node, key,
+               "must be one of 'equals', 'not_equals', 'at_least', 'at_most'");
+}
+
+talos::DynamicFieldValue ReadDynamicFieldParam(const talos::Node& node,
+                                               std::string_view toml_key,
+                                               const toml::node& value_node) {
+  if (value_node.is_boolean()) {
+    return node.param<bool>(toml_key);
+  }
+  if (value_node.is_integer()) {
+    return node.param<std::int64_t>(toml_key);
+  }
+  if (value_node.is_floating_point()) {
+    const double v = node.param<double>(toml_key);
+    if (!std::isfinite(v)) {
+      BadParameter(node, toml_key, "must be finite");
+    }
+    return v;
+  }
+  if (value_node.is_string()) {
+    return node.param<std::string>(toml_key);
+  }
+  BadParameter(node, toml_key,
+               "must be a bool, integer, finite float, or string");
+}
+
+void ReadDynamicFieldMap(const talos::Node& node, const toml::table& tbl,
+                         const std::string& toml_prefix,
+                         const std::string& field_prefix,
+                         std::map<std::string, talos::DynamicFieldValue>& out) {
+  for (const auto& [k, v] : tbl) {
+    const std::string seg{k.str()};
+    const std::string toml_key = toml_prefix + "." + seg;
+    const std::string field_path =
+        field_prefix.empty() ? seg : (field_prefix + "/" + seg);
+    if (const toml::table* nested = v.as_table()) {
+      if (nested->empty()) {
+        BadParameter(node, toml_key, "must not be an empty table");
+      }
+      ReadDynamicFieldMap(node, *nested, toml_key, field_path, out);
+    } else {
+      out.emplace(field_path, ReadDynamicFieldParam(node, toml_key, v));
+    }
+  }
+}
+
+std::vector<ParsedDynamicAction> ParseDynamicActionsFromConfig(
+    const talos::Node& node, const talos::config::RobotConfig& config) {
+  std::vector<ParsedDynamicAction> parsed;
+  const toml::table* sub = config.GetSubsystemTable(std::string{node.name()});
+  if (sub == nullptr) return parsed;
+  const toml::node* action_node = (*sub)["action"].node();
+  if (action_node == nullptr) return parsed;
+  const toml::table* action_tbl = action_node->as_table();
+  if (action_tbl == nullptr) {
+    BadParameter(node, "action", "must be a table");
+  }
+
+  for (const auto& [aname, aentry] : *action_tbl) {
+    const std::string name{aname.str()};
+    const std::string prefix = "action." + name;
+    const toml::table* at = aentry.as_table();
+    if (at == nullptr) {
+      BadParameter(node, prefix, "must be a table");
+    }
+    if (!IsValidActionName(name)) {
+      BadParameter(node, prefix, "is not a valid action name");
+    }
+    for (const auto& [k, _] : *at) {
+      const std::string_view key = k.str();
+      if (key != "kind" && key != "subsystem" && key != "source" &&
+          key != "summary" && key != "default_timeout_s" &&
+          key != "requirements" && key != "target" && key != "defaults" &&
+          key != "until") {
+        BadParameter(node, prefix + "." + std::string{key}, "is unknown");
+      }
+    }
+
+    const std::string kind = node.param<std::string>(prefix + ".kind", "toml");
+    if (kind != "toml" && kind != "cpp" && kind != "code") {
+      BadParameter(node, prefix + ".kind", "must be 'toml', 'cpp', or 'code'");
+    }
+    if (kind == "cpp" || kind == "code") {
+      if (at->contains("target") || at->contains("defaults") ||
+          at->contains("until")) {
+        BadParameter(node, prefix,
+                     "with kind = '" + kind +
+                         "' must not set target, defaults, or until");
+      }
+      if (at->contains("subsystem")) {
+        (void)node.param<std::string>(prefix + ".subsystem");
+      }
+      if (at->contains("source")) {
+        (void)node.param<std::string>(prefix + ".source");
+      }
+      if (at->contains("summary")) {
+        (void)node.param<std::string>(prefix + ".summary");
+      }
+      if (at->contains("default_timeout_s")) {
+        const double t = FiniteParam(node, prefix + ".default_timeout_s", 0.0);
+        if (t < 0.0) {
+          BadParameter(node, prefix + ".default_timeout_s",
+                       "must be finite and >= 0");
+        }
+      }
+      if (at->contains("requirements")) {
+        (void)node.param<std::vector<std::string>>(prefix + ".requirements");
+      }
+      continue;
+    }
+
+    ParsedDynamicAction entry{};
+    entry.spec.name = name;
+    entry.spec.subsystem = node.param<std::string>(prefix + ".subsystem");
+    entry.spec.source = node.param<std::string>(prefix + ".source", "auto");
+    entry.summary = node.param<std::string>(prefix + ".summary", "");
+    entry.default_timeout_s =
+        FiniteParam(node, prefix + ".default_timeout_s", 0.0);
+    if (entry.default_timeout_s < 0.0) {
+      BadParameter(node, prefix + ".default_timeout_s",
+                   "must be finite and >= 0");
+    }
+    if (at->contains("requirements")) {
+      entry.requirements =
+          node.param<std::vector<std::string>>(prefix + ".requirements");
+      for (const std::string& req : entry.requirements) {
+        if (req.empty()) {
+          BadParameter(node, prefix + ".requirements",
+                       "must not contain empty subsystem names");
+        }
+      }
+    }
+
+    const toml::table* target_tbl = (*at)["target"].as_table();
+    if (target_tbl == nullptr || target_tbl->empty()) {
+      BadParameter(node, prefix + ".target",
+                   "must be a non-empty table for dynamic actions");
+    }
+    ReadDynamicFieldMap(node, *target_tbl, prefix + ".target", "",
+                        entry.spec.target);
+
+    if (const toml::node* def_node = (*at)["defaults"].node()) {
+      const toml::table* def_tbl = def_node->as_table();
+      if (def_tbl == nullptr) {
+        BadParameter(node, prefix + ".defaults", "must be a table");
+      }
+      ReadDynamicFieldMap(node, *def_tbl, prefix + ".defaults", "",
+                          entry.spec.defaults);
+    }
+
+    if (const toml::node* until_node = (*at)["until"].node()) {
+      const toml::table* until_tbl = until_node->as_table();
+      if (until_tbl == nullptr) {
+        BadParameter(node, prefix + ".until", "must be a table");
+      }
+      for (const auto& [k, _] : *until_tbl) {
+        const std::string_view key = k.str();
+        if (key != "topic" && key != "field" && key != "op" && key != "value") {
+          BadParameter(node, prefix + ".until." + std::string{key},
+                       "is unknown");
+        }
+      }
+      talos::DynamicUntilSpec until{};
+      until.topic = node.param<std::string>(prefix + ".until.topic", "");
+      until.field = node.param<std::string>(prefix + ".until.field");
+      const std::string op_str =
+          node.param<std::string>(prefix + ".until.op", "equals");
+      until.op = ParseDynamicCompareOp(node, prefix + ".until.op", op_str);
+      const toml::node* val_node = (*until_tbl)["value"].node();
+      if (val_node == nullptr) {
+        BadParameter(node, prefix + ".until.value", "is required");
+      }
+      until.value =
+          ReadDynamicFieldParam(node, prefix + ".until.value", *val_node);
+      entry.spec.until = std::move(until);
+    }
+
+    parsed.push_back(std::move(entry));
+  }
+  return parsed;
+}
+
 struct StartPosePresence {
   bool x = false;
   bool y = false;
@@ -96,6 +295,7 @@ struct AutoCoordinator::LoadedConfig {
   MatchSessionConfig session_config{};
   std::vector<RoutineSpec> runner_specs;
   RoutineAssets runner_assets{};
+  std::vector<ParsedDynamicAction> dynamic_actions;
 };
 
 AutoCoordinator::LoadedConfig AutoCoordinator::LoadConfig(
@@ -108,6 +308,8 @@ AutoCoordinator::LoadedConfig AutoCoordinator::LoadConfig(
 
   out.drive_config = DriveController::LoadConfig(node, hints.command_timeout,
                                                  options.default_field);
+  out.drive_config.swerve_dynamics =
+      LoadSwerveDynamicsFromConfig(*out.robot_config);
   const DriveController drive_preview{out.drive_config};
   const double field_length_m = out.drive_config.field_length_m;
   const double field_width_m = out.drive_config.field_width_m;
@@ -270,6 +472,10 @@ AutoCoordinator::LoadedConfig AutoCoordinator::LoadConfig(
   if (!options.progress_object.empty()) {
     out.session_config.progress_object = options.progress_object;
   }
+  if (options.auto_register_dynamic_actions) {
+    out.dynamic_actions =
+        ParseDynamicActionsFromConfig(node, *out.robot_config);
+  }
   return out;
 }
 
@@ -289,6 +495,31 @@ AutoCoordinator::AutoCoordinator(talos::Node& node, LoadedConfig&& loaded,
       extra_deadline_expired_(std::move(options.extra_deadline_expired)),
       on_before_step_runner_(std::move(options.on_before_step_runner)),
       on_reset_routine_(std::move(options.on_reset_routine)) {
+  if (!loaded.dynamic_actions.empty()) {
+    std::vector<talos::DynamicActionSpec> specs;
+    specs.reserve(loaded.dynamic_actions.size());
+    for (const ParsedDynamicAction& entry : loaded.dynamic_actions) {
+      specs.push_back(entry.spec);
+    }
+    dynamic_actions_.emplace(node, specs);
+    for (std::size_t i = 0; i < loaded.dynamic_actions.size(); ++i) {
+      const ParsedDynamicAction& entry = loaded.dynamic_actions[i];
+      std::string summary = entry.summary;
+      if (summary.empty()) {
+        summary = "Dynamic action on " + entry.spec.subsystem + "/" +
+                  entry.spec.source;
+        if (entry.spec.until.has_value()) {
+          summary += " (until " + entry.spec.until->field + ")";
+        }
+      }
+      const ActionId id = actions_.RegisterDynamic(
+          entry.spec.name, summary, &*dynamic_actions_, i, entry.spec.subsystem,
+          entry.default_timeout_s);
+      if (!entry.requirements.empty()) {
+        actions_.SetRequirements(id, entry.requirements);
+      }
+    }
+  }
   if (options.register_actions) {
     options.register_actions(actions_);
   }
@@ -298,11 +529,34 @@ AutoCoordinator::AutoCoordinator(talos::Node& node, LoadedConfig&& loaded,
   loaded.runner_assets.subsystems = std::move(options.subsystems);
   loaded.runner_assets.actions = &actions_;
 
+  auto stop_hook = std::move(options.on_stop_subsystem);
+  std::function<void(std::string_view, std::string_view)> effective_stop_hook;
+  if (dynamic_actions_.has_value()) {
+    effective_stop_hook = [this, user_stop = std::move(stop_hook)](
+                              std::string_view subsystem,
+                              std::string_view source) {
+      if (dynamic_actions_.has_value()) {
+        const std::string_view lane_source = source.empty() ? "auto" : source;
+        if (const auto lane =
+                dynamic_actions_->find_lane(subsystem, lane_source);
+            lane.has_value()) {
+          (void)dynamic_actions_->release_lane(*lane);
+        }
+      }
+      if (user_stop) {
+        user_stop(subsystem, source);
+      }
+    };
+  } else {
+    effective_stop_hook = std::move(stop_hook);
+  }
+
   std::string error;
   runner_ = RoutineRunner::Create(
       loaded.runner_specs, loaded.runner_assets,
-      drive_controller_.BuildRoutineMotionConfig(
-          std::move(options.on_stop_subsystem), options.motion_phase_tag),
+      drive_controller_.BuildRoutineMotionConfig(std::move(effective_stop_hook),
+                                                 options.motion_phase_tag,
+                                                 options.wait_phase_tag),
       &error);
   if (!runner_) {
     BadParameter(node, "routines", "failed to compile routine steps: " + error);
@@ -320,7 +574,7 @@ std::string_view AutoCoordinator::routine_name(
 ::autonomous::Phase AutoCoordinator::PhaseFromTag(
     std::optional<std::uint8_t> tag) noexcept {
   if (!tag.has_value()) {
-    return ::autonomous::Phase::DRIVE;
+    return ::autonomous::Phase::RUNNING;
   }
   switch (static_cast<::autonomous::Phase>(*tag)) {
     case ::autonomous::Phase::SPINUP:
@@ -329,6 +583,10 @@ std::string_view AutoCoordinator::routine_name(
       return ::autonomous::Phase::FEED;
     case ::autonomous::Phase::DRIVE:
       return ::autonomous::Phase::DRIVE;
+    case ::autonomous::Phase::RUNNING:
+      return ::autonomous::Phase::RUNNING;
+    case ::autonomous::Phase::WAIT:
+      return ::autonomous::Phase::WAIT;
     default:
       return ::autonomous::Phase::ABORTED;
   }
@@ -336,7 +594,8 @@ std::string_view AutoCoordinator::routine_name(
 
 AutoStepResult AutoCoordinator::Step(
     const talos::DriverStation& ds,
-    const talos::Subscription<geometry::PoseEstimate>& pose, talos::Time now) {
+    const talos::Subscription<geometry::PoseEstimate>& pose, talos::Time now,
+    std::optional<double> supply_voltage_v) {
   start_pose_mismatch_ = false;
   active_timer_.BeginTick(now);
 
@@ -419,7 +678,7 @@ AutoStepResult AutoCoordinator::Step(
     return StopResult();
   }
 
-  return StepRoutine(pose, now);
+  return StepRoutine(pose, now, supply_voltage_v);
 }
 
 bool AutoCoordinator::Armed() const noexcept {
@@ -483,6 +742,9 @@ void AutoCoordinator::ResetRoutine() {
   if (runner_) {
     runner_->Reset();
   }
+  if (dynamic_actions_.has_value()) {
+    dynamic_actions_->release_all();
+  }
   if (on_reset_routine_) {
     on_reset_routine_();
   }
@@ -533,14 +795,19 @@ void AutoCoordinator::CheckDeadline(talos::Time now) {
 }
 
 AutoStepResult AutoCoordinator::StepRoutine(
-    const talos::Subscription<geometry::PoseEstimate>& pose, talos::Time now) {
+    const talos::Subscription<geometry::PoseEstimate>& pose, talos::Time now,
+    std::optional<double> supply_voltage_v) {
   if (!runner_.has_value()) {
     phase_ = ::autonomous::Phase::ABORTED;
     return StopResult();
   }
 
   const bool pose_valid = drive_controller_.HasUsableLocalizedPose(pose, now);
-  RunnerInput in{.now = now, .pose_valid = pose_valid};
+  RunnerInput in{
+      .now = now,
+      .pose_valid = pose_valid,
+      .supply_voltage_v = supply_voltage_v,
+  };
   if (pose_valid) {
     const auto& est = *pose;
     in.pose = talos::geometry::SE2<double>{
@@ -593,6 +860,9 @@ void AutoCoordinator::Persist() noexcept {
 }
 
 AutoStepResult AutoCoordinator::StopResult() noexcept {
+  if (dynamic_actions_.has_value()) {
+    dynamic_actions_->release_all();
+  }
   Persist();
   return AutoStepResult{
       .active = false,

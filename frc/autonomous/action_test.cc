@@ -584,17 +584,64 @@ TEST(ActionRegistryTest, ExportManifestJsonIsDeterministicAndMatchesSchema) {
   EXPECT_EQ(parsed["actions"][0]["summary"], "Prime mechanism");
   EXPECT_EQ(parsed["actions"][0]["kind"], "cpp");
   EXPECT_EQ(parsed["actions"][0]["subsystem"], "flywheel");
+  EXPECT_EQ(parsed["actions"][0]["requirements"],
+            nlohmann::json::array({"flywheel"}));
   EXPECT_DOUBLE_EQ(parsed["actions"][0]["default_timeout_s"], 2.0);
 
   EXPECT_EQ(parsed["actions"][1]["name"], "mid_stow");
   EXPECT_EQ(parsed["actions"][1]["subsystem"], "");
+  EXPECT_EQ(parsed["actions"][1]["requirements"], nlohmann::json::array());
   EXPECT_DOUBLE_EQ(parsed["actions"][1]["default_timeout_s"], 0.0);
 
   EXPECT_EQ(parsed["actions"][2]["name"], "zeta_release");
   EXPECT_EQ(parsed["actions"][2]["summary"], "Release \"piece\"\nnow");
   EXPECT_EQ(parsed["actions"][2]["kind"], "cpp");
   EXPECT_EQ(parsed["actions"][2]["subsystem"], "gripper");
+  EXPECT_EQ(parsed["actions"][2]["requirements"],
+            nlohmann::json::array({"gripper"}));
   EXPECT_DOUBLE_EQ(parsed["actions"][2]["default_timeout_s"], 0.5);
+}
+
+// REQ-CONTRACT-18
+TEST(ActionRegistryTest, RequirementsAutoPopulationDeduplicationAndManifest) {
+  ActionRegistry registry;
+  const ActionId single_id = registry.RegisterInstant(
+      "run_intake", "Spin intake", [] {}, "intake", 1.0);
+  const ActionId empty_id =
+      registry.RegisterInstant("log_mark", "Mark event", [] {});
+
+  EXPECT_EQ(registry.Metadata(single_id).requirements,
+            (std::vector<std::string>{"intake"}));
+  EXPECT_TRUE(registry.Metadata(empty_id).requirements.empty());
+
+  registry.SetRequirements(
+      single_id, {"intake", "superstructure", "intake", "manipulator"});
+  EXPECT_EQ(
+      registry.Metadata(single_id).requirements,
+      (std::vector<std::string>{"intake", "superstructure", "manipulator"}));
+  // Primary `subsystem` field stays backwards-compatible.
+  EXPECT_EQ(registry.Metadata(single_id).subsystem, "intake");
+
+  const auto parsed = nlohmann::json::parse(registry.ExportManifestJson());
+  ASSERT_EQ(parsed.at("actions").size(), 2u);
+  EXPECT_EQ(parsed["actions"][0]["name"], "log_mark");
+  EXPECT_EQ(parsed["actions"][0]["requirements"], nlohmann::json::array());
+  EXPECT_EQ(parsed["actions"][1]["name"], "run_intake");
+  EXPECT_EQ(parsed["actions"][1]["subsystem"], "intake");
+  EXPECT_EQ(parsed["actions"][1]["requirements"],
+            nlohmann::json::array({"intake", "superstructure", "manipulator"}));
+
+  // Clearing requirements to empty is valid.
+  registry.SetRequirements(single_id, {});
+  EXPECT_TRUE(registry.Metadata(single_id).requirements.empty());
+
+  // Fail closed on OOB ActionId or empty subsystem requirement.
+  EXPECT_THROW(registry.SetRequirements(registry.size(), {"intake"}),
+               std::out_of_range);
+  EXPECT_THROW(registry.SetRequirements(kInvalidActionId, {"intake"}),
+               std::out_of_range);
+  EXPECT_THROW(registry.SetRequirements(single_id, {"intake", ""}),
+               std::invalid_argument);
 }
 
 TEST(ActionRegistryTest, PhaseTagMetadataContextAndManifestSchemaUnchanged) {

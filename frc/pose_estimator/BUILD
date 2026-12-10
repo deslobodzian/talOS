@@ -15,6 +15,7 @@ talos_messages(
     topics = {
         "state": "/pose_estimator/state",
         "status": "/pose_estimator/status",
+        "seed": "/pose_estimator/command/seed",
     },
     deps = ["//talOS/msgs:geometry"],
 )

@@ -38,6 +38,29 @@ using frc::trajectory::Trajectory;
 using frc::trajectory::TryFlipPose;
 
 constexpr std::size_t kMinCompoundBranches = 2;
+constexpr std::string_view kDrivetrainSubsystem = "drivetrain";
+
+std::optional<std::string_view> FindSharedRequirement(
+    const ActionMetadata& a, const ActionMetadata& b) noexcept {
+  for (const std::string& req_a : a.requirements) {
+    for (const std::string& req_b : b.requirements) {
+      if (req_a == req_b) {
+        return req_a;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+bool RequiresSubsystem(const ActionMetadata& meta,
+                       std::string_view subsystem) noexcept {
+  for (const std::string& req : meta.requirements) {
+    if (req == subsystem) {
+      return true;
+    }
+  }
+  return false;
+}
 
 void SetError(std::string* error, std::string message) {
   if (error != nullptr) {
@@ -57,7 +80,8 @@ bool IsKnownSubsystem(std::string_view name,
   }
   if (assets.actions != nullptr) {
     for (const ActionMetadata& meta : assets.actions->Descriptors()) {
-      if (!meta.subsystem.empty() && meta.subsystem == name) {
+      if ((!meta.subsystem.empty() && meta.subsystem == name) ||
+          RequiresSubsystem(meta, name)) {
         return true;
       }
     }
@@ -423,24 +447,48 @@ bool CheckCompoundActionConflicts(const detail::CompiledStep& step,
                                   const ActionRegistry& actions,
                                   std::string_view step_ctx,
                                   std::string* error) {
+  bool has_motion = false;
+  for (std::size_t i = 0; i < step.branch_count; ++i) {
+    if (detail::IsMotionKind(step.branches[i].kind)) {
+      has_motion = true;
+      break;
+    }
+  }
+
   for (std::size_t i = 0; i < step.branch_count; ++i) {
     const detail::CompiledLeafStep& a = step.branches[i];
     if (a.kind != RoutineStepKind::kDo && a.kind != RoutineStepKind::kStart) {
       continue;
     }
+    const ActionMetadata& meta_a = actions.Metadata(a.action_id);
+    if (has_motion && RequiresSubsystem(meta_a, kDrivetrainSubsystem)) {
+      SetError(error, std::string{step_ctx} + ": motion branch and action '" +
+                          meta_a.name +
+                          "' conflict on required subsystem 'drivetrain'");
+      return false;
+    }
     for (std::size_t j = i + 1; j < step.branch_count; ++j) {
       const detail::CompiledLeafStep& b = step.branches[j];
-      if ((b.kind == RoutineStepKind::kDo ||
-           b.kind == RoutineStepKind::kStart) &&
-          a.action_id == b.action_id) {
+      if (b.kind != RoutineStepKind::kDo && b.kind != RoutineStepKind::kStart) {
+        continue;
+      }
+      if (a.action_id == b.action_id) {
         SetError(error, std::string{step_ctx} + ": duplicate action '" +
-                            actions.Metadata(a.action_id).name +
-                            "' in compound step");
+                            meta_a.name + "' in compound step");
+        return false;
+      }
+      const ActionMetadata& meta_b = actions.Metadata(b.action_id);
+      if (const auto shared = FindSharedRequirement(meta_a, meta_b);
+          shared.has_value()) {
+        SetError(error, std::string{step_ctx} + ": actions '" + meta_a.name +
+                            "' and '" + meta_b.name +
+                            "' conflict on required subsystem '" +
+                            std::string{*shared} + "'");
         return false;
       }
     }
     // Reject a motion branch whose event markers launch the same AutoAction
-    // already owned by a sibling do/start branch.
+    // or require a subsystem already owned by a sibling do/start branch.
     for (std::size_t j = 0; j < step.branch_count; ++j) {
       if (j == i) {
         continue;
@@ -449,23 +497,46 @@ bool CheckCompoundActionConflicts(const detail::CompiledStep& step,
       if (b.kind == RoutineStepKind::kMpcc) {
         for (const detail::CompiledMarkerAction& mk :
              scratch.paths[b.asset_index].marker_actions) {
-          if ((mk.kind == detail::MarkerActionKind::kStartAction ||
-               mk.kind == detail::MarkerActionKind::kDoAction) &&
-              mk.action_id == a.action_id) {
+          if (mk.kind != detail::MarkerActionKind::kStartAction &&
+              mk.kind != detail::MarkerActionKind::kDoAction) {
+            continue;
+          }
+          if (mk.action_id == a.action_id) {
             SetError(error, std::string{step_ctx} + ": path marker action '" +
-                                actions.Metadata(a.action_id).name +
-                                "' collides with sibling branch");
+                                meta_a.name + "' collides with sibling branch");
+            return false;
+          }
+          const ActionMetadata& meta_mk = actions.Metadata(mk.action_id);
+          if (const auto shared = FindSharedRequirement(meta_a, meta_mk);
+              shared.has_value()) {
+            SetError(error, std::string{step_ctx} + ": path marker action '" +
+                                meta_mk.name + "' and sibling action '" +
+                                meta_a.name +
+                                "' conflict on required subsystem '" +
+                                std::string{*shared} + "'");
             return false;
           }
         }
       } else if (b.kind == RoutineStepKind::kFollow) {
         for (const ActionId mk_id :
              scratch.trajectories[b.asset_index].event_actions) {
+          if (mk_id == kInvalidActionId) {
+            continue;
+          }
           if (mk_id == a.action_id) {
             SetError(error, std::string{step_ctx} +
-                                ": trajectory marker action '" +
-                                actions.Metadata(a.action_id).name +
+                                ": trajectory marker action '" + meta_a.name +
                                 "' collides with sibling branch");
+            return false;
+          }
+          const ActionMetadata& meta_mk = actions.Metadata(mk_id);
+          if (const auto shared = FindSharedRequirement(meta_a, meta_mk);
+              shared.has_value()) {
+            SetError(error, std::string{step_ctx} +
+                                ": trajectory marker action '" + meta_mk.name +
+                                "' and sibling action '" + meta_a.name +
+                                "' conflict on required subsystem '" +
+                                std::string{*shared} + "'");
             return false;
           }
         }

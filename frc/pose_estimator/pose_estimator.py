@@ -91,6 +91,7 @@ from geometry.PoseEstimate import PoseEstimate
 from geometry.PoseObservation import PoseObservation
 from pose_estimator import topics
 from pose_estimator.PoseEstimatorStatus import PoseEstimatorStatus
+from pose_estimator.PoseSeed import PoseSeed
 
 # wpimath, bound by _load_wpimath() when the backend is built.
 Pose2d = Rotation2d = Transform2d = Translation2d = Twist2d = None
@@ -126,6 +127,7 @@ MAX_PENDING_OBSERVATIONS = 64
 # times.
 MAX_REFERENCE_SAMPLES = 64
 _KNOWN_ALLIANCES = (talos.Alliance.BLUE, talos.Alliance.RED)
+_ALLIANCE_FLIPS = ("rotate", "mirror")
 
 
 def _load_wpimath():
@@ -544,6 +546,11 @@ class PoseEstimator:
         self.max_yaw_innovation_rad = _positive(
             node, "max_yaw_innovation_rad", 0.2618)
         initial = _initial_pose(node)
+        self.alliance_flip = node.param("alliance_flip", "rotate")
+        if self.alliance_flip not in _ALLIANCE_FLIPS:
+            raise ValueError(
+                f"pose_estimator: alliance_flip must be \"rotate\" or "
+                f"\"mirror\", got {self.alliance_flip!r}")
         backend = node.param("backend")
         # Both backends' tables are read and validated whichever is
         # selected: reading declares the keys (the launcher refuses a key no
@@ -594,6 +601,9 @@ class PoseEstimator:
                 wake=talos.Wake.AT_DRAIN)
         self.state = node.publish(PoseEstimate, topics.STATE)
         self.status = node.publish(PoseEstimatorStatus, topics.STATUS)
+        self.seed_sub = node.subscribe(
+            PoseSeed, topics.SEED, optional=True,
+            callback=self.on_pose_seed, wake=talos.Wake.AT_DRAIN)
         self.last_reported_factor_graph_failures = 0
         self.first_ns = None  # first integrated sample; None before it
         self.latest_ns = 0
@@ -622,9 +632,9 @@ class PoseEstimator:
         # The startup seed: open to the Driver Station until its first
         # enabled view; trusted for seed_alliance once a disabled view
         # names one; applied to the backend for seeded_alliance.
-        self.seed_open = True
-        self.seed_alliance = None
-        self.seeded_alliance = None
+        self.seed_open, self.seed_alliance, self.seeded_alliance = True, None, None
+        self.seed_pose, self.seed_flip, self.seed_anchor = initial, True, None
+        self.seed_dirty, self.pending_seed = False, None
         self.vision_localized = False  # cameras confirmed a field pose
         # No packet listener: update() reads the Driver Station each tick,
         # and the DS topic is drained before every update().
@@ -652,8 +662,14 @@ class PoseEstimator:
         if self.integrate(d):
             self.drive_sample = d
 
+    def on_pose_seed(self, seed):
+        """Captures a fresh runtime PoseSeed at drain for update() to gate."""
+        if self.seed_sub.fresh(self.drivetrain_timeout_s):
+            self.pending_seed = seed
+
     def update(self):
         self.observe_driver_station()
+        self.consume_pose_seed()
         drive = self.drive_sample
         # Valid while the held sample is at most drivetrain_timeout_us old by
         # its sample time (a sample the gateway stopped refreshing ages like
@@ -671,9 +687,12 @@ class PoseEstimator:
                    or self.node.now_ns - self.latest_ns
                    > self.drivetrain_timeout_ns)):
             drive = None
-        if self.first_ns is not None and self.seed_alliance is not None:
-            if (self.seed_alliance != self.seeded_alliance
-                    and not self.vision_localized):
+        can_seed = (not self.seed_flip) or (self.seed_alliance is not None)
+        if self.first_ns is not None and can_seed:
+            alliance_changed = (self.seed_flip
+                                and self.seed_alliance != self.seeded_alliance
+                                and not self.vision_localized)
+            if self.seed_dirty or alliance_changed:
                 self.apply_seed()
             self.localized = True
         # Every queued observation, oldest capture first (stable: ties keep
@@ -730,21 +749,44 @@ class PoseEstimator:
         if alliance in _KNOWN_ALLIANCES:
             self.seed_alliance = alliance
 
+    def consume_pose_seed(self):
+        """Accepts a fresh, finite PoseSeed only while connected and disabled."""
+        seed, self.pending_seed = self.pending_seed, None
+        if seed is None or not self.ds.connected or self.ds.enabled:
+            return
+        values = (seed.x_m, seed.y_m, seed.yaw_rad)
+        if not all(map(math.isfinite, values)):
+            return
+        flip = bool(seed.alliance_flip)
+        if flip:
+            if self.ds.alliance in _KNOWN_ALLIANCES:
+                self.seed_alliance = self.ds.alliance
+            elif not self.seed_open:
+                return
+            else:
+                self.seed_alliance = None
+        self.seed_pose, self.seed_flip, self.seed_dirty = values, flip, True
+        self.seed_anchor = (self.backend.samples[-1].odometry
+                            if self.first_ns is not None else None)
+        self.vision_localized = False
+        self.relocalization_candidates.clear()
+
     def apply_seed(self):
-        """Restarts the backend at seed_alliance's seed moved by all odometry
-        integrated since startup. Both backends dead-reckon their samples
-        from the configured (blue-origin) seed, so the blue estimate is the
-        newest sample's odometry; red is that pose rotated by pi about the
-        field centre, which carries the seed and the motion since alike.
-        Observations fused before the seed was trusted are discarded with
-        the previous estimate."""
-        pose = self.backend.samples[-1].odometry
-        if self.seed_alliance == talos.Alliance.RED:
-            pose = Pose2d(self.field_length_m - pose.X(),
-                          self.field_width_m - pose.Y(),
-                          pose.rotation() + Rotation2d(math.pi))
+        """Restarts the backend at the active seed moved by odometry since anchor."""
+        x_m, y_m, yaw_rad = self.seed_pose
+        if self.seed_flip and self.seed_alliance == talos.Alliance.RED:
+            if self.alliance_flip == "mirror":
+                x_m, yaw_rad = self.field_length_m - x_m, math.pi - yaw_rad
+            else:
+                x_m, y_m, yaw_rad = (
+                    self.field_length_m - x_m, self.field_width_m - y_m,
+                    yaw_rad + math.pi)
+        anchor = (self.backend.initial_pose if self.seed_anchor is None
+                  else self.seed_anchor)
+        pose = Pose2d(x_m, y_m, Rotation2d(yaw_rad)).transformBy(
+            Transform2d(anchor, self.backend.samples[-1].odometry))
         self.backend.reset(self.backend.yaw, self.backend.positions, pose)
-        self.seeded_alliance = self.seed_alliance
+        self.seeded_alliance, self.seed_dirty = self.seed_alliance, False
 
     def integrate(self, d):
         """Folds in one delivered drivetrain state; whether it is usable

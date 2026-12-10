@@ -155,6 +155,8 @@ TEST(AutonomousMessages, WireLayoutAndTopicsMatchContract) {
   EXPECT_EQ(static_cast<std::uint8_t>(::autonomous::Phase::HOLD), 4u);
   EXPECT_EQ(static_cast<std::uint8_t>(::autonomous::Phase::ABORTED), 5u);
   EXPECT_EQ(static_cast<std::uint8_t>(::autonomous::Phase::INHIBITED), 6u);
+  EXPECT_EQ(static_cast<std::uint8_t>(::autonomous::Phase::RUNNING), 7u);
+  EXPECT_EQ(static_cast<std::uint8_t>(::autonomous::Phase::WAIT), 8u);
 
   const ::autonomous::AutonomousState state(::autonomous::Phase::DRIVE, 3);
   EXPECT_EQ(state.phase(), ::autonomous::Phase::DRIVE);

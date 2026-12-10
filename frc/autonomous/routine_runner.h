@@ -75,6 +75,8 @@ struct RoutineMotionConfig {
   double drive_to_replan_step_rad = 0.0;
   // Optional phase tag reported for steps containing a motion branch.
   std::optional<std::uint8_t> motion_phase_tag;
+  // Optional phase tag reported for pure wait steps (nullopt keeps untagged).
+  std::optional<std::uint8_t> wait_phase_tag;
 };
 
 // Authored autonomous routine specification (e.g. loaded from autonomous.toml).
@@ -112,6 +114,8 @@ struct RunnerInput {
       frc::trajectory::SpeedsFrame::kRobot;
   // Pose estimator sample timestamp in ns (0 if unavailable).
   std::uint64_t pose_sample_time_ns = 0;
+  // Optional measured battery bus voltage in Volts forwarded to dynamic MPCC.
+  std::optional<double> supply_voltage_v;
 };
 
 struct RunnerOutput {
@@ -313,6 +317,8 @@ class RoutineRunner {
   bool LaunchBackgroundAction(ActionId action_id, std::int64_t timeout_ns,
                               bool abort_on_failure, talos::Time now);
   void CancelBackgroundAction(ActionId action_id, talos::Time now);
+  void CancelBackgroundConflicts(ActionId action_id, talos::Time now);
+  void CancelBackgroundBySubsystem(std::string_view subsystem, talos::Time now);
   void CancelAllBackground(talos::Time now);
   void InvokeStopSubsystem(const CompiledRoutine& routine,
                            std::size_t stop_target_index) const;
