@@ -52,6 +52,20 @@ cc_library(
 )
 
 cc_library(
+    name = "params",
+    srcs = ["params.cc"],
+    hdrs = ["params.h"],
+    implementation_deps = [
+        ":field_mirror",
+        "//talOS/configuration",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//talOS/node",
+    ],
+)
+
+cc_library(
     name = "routine_runner",
     srcs = [
         "routine_runner.cc",
@@ -71,12 +85,80 @@ cc_library(
 )
 
 cc_library(
+    name = "drive_controller",
+    srcs = ["drive_controller.cc"],
+    hdrs = ["drive_controller.h"],
+    implementation_deps = [
+        ":params",
+        "//talOS/geometry",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":field_mirror",
+        ":messages",
+        ":routine_runner",
+        "//talOS/configuration:field_config",
+        "//talOS/msgs:geometry",
+        "//talOS/node",
+    ],
+)
+
+cc_library(
+    name = "match_session",
+    srcs = ["match_session.cc"],
+    hdrs = ["match_session.h"],
+    implementation_deps = [
+        ":params",
+        "//talOS/geometry",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":field_mirror",
+        ":progress",
+        ":selection",
+        "//frc/trajectory:alliance_flip",
+        "//talOS/devices",
+        "//talOS/msgs:geometry",
+        "//talOS/node",
+    ],
+)
+
+cc_library(
+    name = "auto_coordinator",
+    srcs = ["auto_coordinator.cc"],
+    hdrs = ["auto_coordinator.h"],
+    implementation_deps = [
+        ":params",
+        "//frc/trajectory",
+        "//talOS/configuration",
+        "//talOS/geometry",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":action",
+        ":drive_controller",
+        ":match_session",
+        ":messages",
+        ":routine_runner",
+        "//frc/trajectory:alliance_flip",
+        "//talOS/configuration:field_config",
+        "//talOS/devices",
+        "//talOS/msgs:geometry",
+        "//talOS/node",
+    ],
+)
+
+cc_library(
     name = "autonomous",
     visibility = ["//visibility:public"],
     deps = [
         ":action",
+        ":auto_coordinator",
+        ":drive_controller",
         ":field_mirror",
+        ":match_session",
         ":messages",
+        ":params",
         ":progress",
         ":routine_runner",
         ":selection",
@@ -154,6 +236,35 @@ cc_test(
         "//talOS/configuration:field_config",
         "//talOS/geometry",
         "//talOS/node:allocation_probe",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "auto_coordinator_test",
+    size = "small",
+    srcs = ["auto_coordinator_test.cc"],
+    deps = [
+        ":action",
+        ":auto_coordinator",
+        ":autonomous",
+        ":drive_controller",
+        ":field_mirror",
+        ":match_session",
+        ":messages",
+        ":params",
+        ":progress",
+        ":routine_runner",
+        "//talOS/configuration",
+        "//talOS/configuration:field_config",
+        "//talOS/devices",
+        "//talOS/devices:testing",
+        "//talOS/driver_station",
+        "//talOS/msgs:geometry",
+        "//talOS/node",
+        "//talOS/node:allocation_probe",
+        "//talOS/node:testing",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
     ],
