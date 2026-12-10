@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <exception>
 #include <limits>
+#include <numbers>
 #include <optional>
 #include <span>
 #include <string>
@@ -50,6 +51,7 @@ constexpr double kGripClampThreshold = 0.99;
 constexpr double kPercentScale = 100.0;
 constexpr double kDefaultChoreoSpacing_m = 1.0;
 constexpr double kDefaultChoreoCorridor_m = 0.25;
+constexpr double kTau = 2.0 * std::numbers::pi;
 
 json EvalSampleToJson(const SpatialEvalSample& s,
                       std::optional<double> routine_t_s = std::nullopt) {
@@ -140,6 +142,18 @@ double FindBudgetExceededArcLength(const SpatialPathEvaluation& eval) {
   return eval.total_length_m;
 }
 
+double FindPeakSpeedArcLength(const SpatialPathEvaluation& eval) {
+  double best_speed_mps = -1.0;
+  double best_s_m = 0.0;
+  for (const SpatialEvalSample& s : eval.samples) {
+    if (s.speed_mps > best_speed_mps) {
+      best_speed_mps = s.speed_mps;
+      best_s_m = s.s_m;
+    }
+  }
+  return best_s_m;
+}
+
 }  // namespace
 
 bool ParseAllianceAndFlip(const json& req, std::string& alliance_out,
@@ -228,6 +242,32 @@ bool ApplyDynamicsOverride(const SwerveDynamicModel& base, const json& req,
       return false;
     }
     for (auto& m : out.modules) m.wheel_radius_m = wr;
+  }
+  if (const auto it = ov.find("max_module_speed_mps");
+      it != ov.end() && !it->is_null()) {
+    if (!it->is_number()) {
+      error_out =
+          "dynamics_override.max_module_speed_mps must be a finite number";
+      return false;
+    }
+    const double v_cap_mps = it->get<double>();
+    if (!(std::isfinite(v_cap_mps) && v_cap_mps > 0.0)) {
+      error_out =
+          "dynamics_override.max_module_speed_mps must be finite and positive";
+      return false;
+    }
+    double min_wheel_r_m = std::numeric_limits<double>::infinity();
+    const std::size_t n_mod =
+        std::min(out.module_count, SwerveDynamicModel::kMaxModules);
+    for (std::size_t i = 0; i < n_mod; ++i) {
+      const double r = out.modules[i].wheel_radius_m;
+      if (std::isfinite(r) && r > 0.0) {
+        min_wheel_r_m = std::min(min_wheel_r_m, r);
+      }
+    }
+    if (std::isfinite(min_wheel_r_m) && min_wheel_r_m > 0.0) {
+      out.drive_motor.max_wheel_rps = v_cap_mps / (kTau * min_wheel_r_m);
+    }
   }
   try {
     out.Validate();
@@ -438,6 +478,31 @@ Response EvaluatePathRequest(const WorkspaceState& state,
     json jwarnings = json::array();
     AppendPathEvalWarnings(path, eval, /*step_index=*/std::nullopt,
                            /*include_budget_warning=*/true, jwarnings);
+    if (state.auto_max_linear_mps &&
+        eval.max_actual_speed_mps >
+            *state.auto_max_linear_mps + kSpeedClampEps_mps) {
+      jwarnings.push_back({
+          {"kind", "auto_speed_cap_exceeded"},
+          {"s_m", FindPeakSpeedArcLength(eval)},
+          {"message", "Peak speed " +
+                          FormatFixed(eval.max_actual_speed_mps, 2) +
+                          " m/s exceeds autonomous.toml max_linear_mps (" +
+                          FormatFixed(*state.auto_max_linear_mps, 2) + " m/s)"},
+      });
+    }
+
+    double peak_module_speed_mps = 0.0;
+    const std::size_t n_mod =
+        std::min(model.module_count, SwerveDynamicModel::kMaxModules);
+    for (const SpatialEvalSample& s : eval.samples) {
+      for (std::size_t i = 0; i < n_mod; ++i) {
+        if (std::isfinite(s.module_speeds_mps[i])) {
+          peak_module_speed_mps =
+              std::max(peak_module_speed_mps, s.module_speeds_mps[i]);
+        }
+      }
+    }
+    const double hardware_max_module_speed_mps = model.max_linear_speed_mps();
 
     return JsonResponse(
         kHttpStatusOk,
@@ -445,6 +510,8 @@ Response EvaluatePathRequest(const WorkspaceState& state,
             {"ok", true},
             {"duration_s", eval.duration_s},
             {"total_length_m", eval.total_length_m},
+            {"peak_module_speed_mps", peak_module_speed_mps},
+            {"hardware_max_module_speed_mps", hardware_max_module_speed_mps},
             {"samples",
              SubsampleEvalSamples(eval.samples, kMaxPathEvalSamples)},
             {"markers", std::move(jmarkers)},

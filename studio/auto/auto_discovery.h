@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -57,6 +58,9 @@ struct WorkspaceState {
 
   frc::trajectory::FieldDimensions field{16.5, 8.2};
   frc::trajectory::SwerveDynamicModel dynamics{};
+  std::string motor_type{"kraken_x60"};
+  std::optional<double> auto_max_linear_mps;
+  std::optional<double> auto_max_angular_radps;
   double non_drive_current_a = 18.0;
   RobotFootprint robot_footprint{};
   std::vector<std::string> subsystems;

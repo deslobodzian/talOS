@@ -220,6 +220,12 @@ struct SwerveDynamicModel {
                                      double ay_body_mps2 = 0.0,
                                      double extra_margin = 1.0) const noexcept;
 
+  // Maximum wheel ground speed (m/s) for module `module_idx` at `supply_v`
+  // (<= 0 uses resting battery voltage), respecting `max_wheel_rps`,
+  // `max_voltage_v`, and bus voltage. Returns 0.0 for invalid index/params.
+  double max_module_speed_mps(std::size_t module_idx,
+                              double supply_v = 0.0) const noexcept;
+
   // Maximum chassis linear speed (m/s) at `supply_v` (<= 0 uses resting
   // battery voltage), respecting `max_wheel_rps`, `max_voltage_v`, and bus
   // voltage.

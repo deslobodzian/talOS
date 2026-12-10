@@ -1440,5 +1440,44 @@ TEST(SpatialPathTest, EvaluateSpatialPathComputesSwerveModuleAngles) {
   }
 }
 
+// Guards: EvaluateSpatialPath enforces combined translate+rotate per-module
+// wheel speed caps under both drive_motor.max_wheel_rps and electrical free
+// speed ceilings.
+// REQ-DEV-15
+TEST(SpatialPathTest, EvaluateSpatialPathClampsCombinedTranslateRotateWheels) {
+  const std::vector<SpatialWaypoint> wps = {
+      {.x_m = 0.0, .y_m = 0.0, .yaw_rad = 0.0, .stop = true},
+      {.x_m = 2.0, .y_m = 0.0, .yaw_rad = 2.5},
+      {.x_m = 4.0, .y_m = 0.0, .yaw_rad = 5.0, .stop = true},
+  };
+  const SpatialPath path = SpatialPath::FromWaypoints(
+      wps, {}, {}, {}, {.max_linear_mps = 6.0, .max_linear_accel_mps2 = 8.0});
+
+  auto check_cap = [&](double max_wheel_rps) {
+    SwerveDynamicModel model{};
+    model.drive_motor.max_wheel_rps = max_wheel_rps;
+    model.Validate();
+    const double v_cap = model.max_module_speed_mps(0);
+    const SpatialPathEvaluation eval = EvaluateSpatialPath(path, model);
+    ASSERT_GT(eval.samples.size(), 10U);
+    double peak_mod = 0.0;
+    double peak_omega = 0.0;
+    for (const SpatialEvalSample& s : eval.samples) {
+      peak_omega = std::max(peak_omega, std::abs(s.omega_radps));
+      for (std::size_t i = 0; i < 4; ++i) {
+        EXPECT_LE(s.module_speeds_mps[i], v_cap + 1e-3);
+        peak_mod = std::max(peak_mod, s.module_speeds_mps[i]);
+      }
+    }
+    EXPECT_GT(peak_omega, 1.0);
+    EXPECT_GT(peak_mod, 0.85 * v_cap);
+    EXPECT_LT(eval.max_actual_speed_mps, 0.85 * v_cap);
+    EXPECT_GT(eval.clamped_samples, 0U);
+  };
+
+  check_cap(10.0);  // Tighter mechanical/firmware max_wheel_rps cap.
+  check_cap(0.0);   // Electrical 12 V free-speed cap.
+}
+
 }  // namespace
 }  // namespace frc::trajectory

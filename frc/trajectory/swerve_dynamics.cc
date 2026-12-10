@@ -16,8 +16,11 @@ namespace frc::trajectory {
 namespace {
 
 constexpr double kTau = 2.0 * std::numbers::pi;
+constexpr double kNominalMotorVoltageV = 12.0;
 constexpr double kPatchSpeedThresholdMps = 0.05;
 constexpr double kMinGramDeterminant = 1e-9;
+constexpr double kMinModuleRadiusM = 1e-6;
+constexpr double kFeasibilityEps = 1e-6;
 
 double LimitDriveVoltage(const DriveMotorSpec& m, double volts, double supply_v,
                          double rotor_velocity_rps) noexcept {
@@ -112,6 +115,7 @@ double ModuleSupplyCurrentImpl(const DriveMotorSpec& m, double wheel_radius_m,
 struct ModuleKinematics {
   double ux = 1.0;
   double uy = 0.0;
+  double v_patch = 0.0;
   double v_long = 0.0;
   double f_long_req = 0.0;
   double f_lat_req = 0.0;
@@ -157,6 +161,7 @@ bool ComputeModuleKinematics(
     const double lat_y = ux;
     out[i].ux = ux;
     out[i].uy = uy;
+    out[i].v_patch = v_p;
     out[i].v_long = v_px * ux + v_py * uy;
     out[i].f_long_req = fx_i[i] * ux + fy_i[i] * uy;
     out[i].f_lat_req = fx_i[i] * lat_x + fy_i[i] * lat_y;
@@ -590,23 +595,39 @@ double SwerveDynamicModel::max_tire_force_for_module_n(
                            extra_margin)[module_idx];
 }
 
-double SwerveDynamicModel::max_linear_speed_mps(
-    double supply_v) const noexcept {
-  if (module_count == 0) return 0.0;
+double SwerveDynamicModel::max_module_speed_mps(
+    std::size_t module_idx, double supply_v) const noexcept {
+  if (module_idx >= module_count || module_idx >= kMaxModules) return 0.0;
+  const double r_wheel = modules[module_idx].wheel_radius_m;
+  if (!(std::isfinite(r_wheel) && r_wheel > 0.0) ||
+      !(std::isfinite(drive_motor.free_speed_rps_at_12v) &&
+        drive_motor.free_speed_rps_at_12v > 0.0) ||
+      !(std::isfinite(drive_motor.gear_ratio) &&
+        drive_motor.gear_ratio > 0.0)) {
+    return 0.0;
+  }
   const double bus_v = (std::isfinite(supply_v) && supply_v > 0.0)
                            ? supply_v
                            : RestingSupplyVoltage(battery);
   const double v_ceil =
       talos::dynamics::VoltageCeiling(drive_motor.max_voltage_v, bus_v);
-  double max_wheel_rps = (v_ceil / 12.0) * (drive_motor.free_speed_rps_at_12v /
-                                            drive_motor.gear_ratio);
+  double max_wheel_rps =
+      (v_ceil / kNominalMotorVoltageV) *
+      (drive_motor.free_speed_rps_at_12v / drive_motor.gear_ratio);
   if (std::isfinite(drive_motor.max_wheel_rps) &&
       drive_motor.max_wheel_rps > 0.0) {
     max_wheel_rps = std::min(max_wheel_rps, drive_motor.max_wheel_rps);
   }
+  const double v_wheel = kTau * r_wheel * max_wheel_rps;
+  return std::isfinite(v_wheel) ? std::max(0.0, v_wheel) : 0.0;
+}
+
+double SwerveDynamicModel::max_linear_speed_mps(
+    double supply_v) const noexcept {
+  if (module_count == 0) return 0.0;
   double v_max = std::numeric_limits<double>::infinity();
   for (std::size_t i = 0; i < module_count && i < kMaxModules; ++i) {
-    v_max = std::min(v_max, kTau * modules[i].wheel_radius_m * max_wheel_rps);
+    v_max = std::min(v_max, max_module_speed_mps(i, supply_v));
   }
   return std::isfinite(v_max) ? std::max(0.0, v_max) : 0.0;
 }
@@ -614,23 +635,12 @@ double SwerveDynamicModel::max_linear_speed_mps(
 double SwerveDynamicModel::max_angular_speed_radps(
     double supply_v) const noexcept {
   if (module_count == 0) return 0.0;
-  const double bus_v = (std::isfinite(supply_v) && supply_v > 0.0)
-                           ? supply_v
-                           : RestingSupplyVoltage(battery);
-  const double v_ceil =
-      talos::dynamics::VoltageCeiling(drive_motor.max_voltage_v, bus_v);
-  double max_wheel_rps = (v_ceil / 12.0) * (drive_motor.free_speed_rps_at_12v /
-                                            drive_motor.gear_ratio);
-  if (std::isfinite(drive_motor.max_wheel_rps) &&
-      drive_motor.max_wheel_rps > 0.0) {
-    max_wheel_rps = std::min(max_wheel_rps, drive_motor.max_wheel_rps);
-  }
   double omega_max = std::numeric_limits<double>::infinity();
   for (std::size_t i = 0; i < module_count && i < kMaxModules; ++i) {
     const double r_mod = std::hypot(modules[i].x_m, modules[i].y_m);
-    if (r_mod > 1e-6) {
-      const double v_wheel = kTau * modules[i].wheel_radius_m * max_wheel_rps;
-      omega_max = std::min(omega_max, v_wheel / r_mod);
+    if (r_mod > kMinModuleRadiusM) {
+      omega_max =
+          std::min(omega_max, max_module_speed_mps(i, supply_v) / r_mod);
     }
   }
   return std::isfinite(omega_max) ? std::max(0.0, omega_max) : 0.0;
@@ -755,10 +765,27 @@ bool SwerveDynamicModel::IsAccelerationFeasibleBody(
     return false;
   }
 
+  // Reject states where any module's wheel ground speed exceeds its physical
+  // speed ceiling (min of electrical free speed and `max_wheel_rps`), even at
+  // steady cruise (`f_long_req == 0`).
+  const double v_rest = RestingSupplyVoltage(battery);
+  const double v_supply_cap =
+      (std::isfinite(measured_supply_v) && measured_supply_v > 0.0)
+          ? std::min(v_rest, measured_supply_v)
+          : v_rest;
+  for (std::size_t i = 0; i < module_count; ++i) {
+    const double v_cap = max_module_speed_mps(i, v_supply_cap);
+    if (kin[i].v_patch > v_cap + kFeasibilityEps ||
+        std::abs(kin[i].v_long) > v_cap + kFeasibilityEps) {
+      return false;
+    }
+  }
+
   const std::array<double, kMaxModules> f_trac = max_tire_forces_n(ax_b, ay_b);
   for (std::size_t i = 0; i < module_count; ++i) {
     if (std::isfinite(f_trac[i]) &&
-        std::hypot(kin[i].f_long_req, kin[i].f_lat_req) > f_trac[i] + 1e-6) {
+        std::hypot(kin[i].f_long_req, kin[i].f_lat_req) >
+            f_trac[i] + kFeasibilityEps) {
       return false;
     }
   }

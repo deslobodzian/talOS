@@ -1238,5 +1238,72 @@ TEST(MpccControllerTest, ResetsStateOnInPlacePathFlipWithSameBufferAndLength) {
   EXPECT_GT(after_rebuild.vx_mps, 0.0);
 }
 
+// Guards: SwerveDynamicModel::max_module_speed_mps respects both electrical
+// free speed (scaled by bus voltage) and drive_motor.max_wheel_rps, and
+// IsAccelerationFeasibleBody rejects steady-cruise and combined
+// translate+rotate states whose wheel ground speed exceeds that ceiling.
+// REQ-DEV-15
+TEST(MpccControllerTest, DynamicModelEnforcesCombinedPerModuleWheelSpeedCap) {
+  constexpr double kTau = 2.0 * std::numbers::pi;
+  constexpr double kWheelRadiusM = 0.0508;
+  constexpr double kGearRatio = 6.75;
+
+  SwerveDynamicModel x60;
+  x60.drive_motor =
+      DriveMotorSpec::KrakenX60(kGearRatio, 80.0, 40.0, 12.0, 0.0);
+  x60.battery = {12.6, 0.018, 4.0, 6.75, 0.0};
+  x60.Validate();
+
+  SwerveDynamicModel x44 = x60;
+  x44.drive_motor =
+      DriveMotorSpec::KrakenX44(kGearRatio, 80.0, 40.0, 12.0, 0.0);
+  x44.Validate();
+
+  SwerveDynamicModel f500 = x60;
+  f500.drive_motor =
+      DriveMotorSpec::Falcon500(kGearRatio, 80.0, 40.0, 12.0, 0.0);
+  f500.Validate();
+
+  EXPECT_DOUBLE_EQ(x60.max_module_speed_mps(99), 0.0);
+  const double v_x60 = x60.max_module_speed_mps(0);
+  const double v_f500 = f500.max_module_speed_mps(0);
+  const double v_x44 = x44.max_module_speed_mps(0);
+  EXPECT_NEAR(v_x60, kTau * kWheelRadiusM * (100.0 / kGearRatio), 1e-9);
+  EXPECT_GT(v_f500, v_x60);
+  EXPECT_GT(v_x44, v_f500);
+  EXPECT_NEAR(x60.max_module_speed_mps(0, 10.0), v_x60 * (10.0 / 12.0), 1e-9);
+
+  // Electrical free speed rejects combined translate + rotate whose outer
+  // corner exceeds v_x60 even though vx_b < v_x60 and omega < w_max alone.
+  const double r_mod = std::hypot(0.30, 0.30);
+  ASSERT_TRUE(x60.IsAccelerationFeasibleBody(3.5, 0.0, 0.0, 0.0, 0.0, 0.0));
+  ASSERT_TRUE(x60.IsAccelerationFeasibleBody(0.0, 0.0, 4.0, 0.0, 0.0, 0.0));
+  ASSERT_GT(std::hypot(3.5 + 4.0 * 0.30, 4.0 * 0.30), v_x60);
+  EXPECT_FALSE(x60.IsAccelerationFeasibleBody(3.5, 0.0, 4.0, 0.0, 0.0, 0.0));
+
+  // Explicit max_wheel_rps tighter than electrical free speed must reject
+  // steady-state cruise (f_long_req == 0) and combined translate + rotate.
+  SwerveDynamicModel capped = x60;
+  capped.drive_motor.max_wheel_rps = 10.0;
+  capped.Validate();
+  const double v_cap = kTau * kWheelRadiusM * 10.0;
+  EXPECT_NEAR(capped.max_module_speed_mps(0), v_cap, 1e-9);
+  EXPECT_NEAR(capped.max_linear_speed_mps(), v_cap, 1e-9);
+  EXPECT_NEAR(capped.max_angular_speed_radps(), v_cap / r_mod, 1e-9);
+
+  EXPECT_TRUE(
+      capped.IsAccelerationFeasibleBody(v_cap - 0.01, 0.0, 0.0, 0.0, 0.0, 0.0));
+  EXPECT_FALSE(
+      capped.IsAccelerationFeasibleBody(v_cap + 0.05, 0.0, 0.0, 0.0, 0.0, 0.0));
+  EXPECT_FALSE(capped.IsAccelerationFeasibleBody(-(v_cap + 0.05), 0.0, 0.0, 0.0,
+                                                 0.0, 0.0));
+  // Combined translate (2.5 m/s) + rotate (3.0 rad/s): outer corner at
+  // hypot(2.5 + 0.9, 0.9) = 3.517 m/s > v_cap (~3.192 m/s) must be rejected.
+  EXPECT_TRUE(capped.IsAccelerationFeasibleBody(2.5, 0.0, 0.0, 0.0, 0.0, 0.0));
+  EXPECT_TRUE(capped.IsAccelerationFeasibleBody(0.0, 0.0, 3.0, 0.0, 0.0, 0.0));
+  EXPECT_FALSE(capped.IsAccelerationFeasibleBody(2.5, 0.0, 3.0, 0.0, 0.0, 0.0));
+  EXPECT_TRUE(capped.IsAccelerationFeasibleBody(2.0, 0.0, 2.0, 0.0, 0.0, 0.0));
+}
+
 }  // namespace
 }  // namespace frc::trajectory

@@ -270,9 +270,15 @@ std::optional<fs::path> FindVisionLayoutPath(
 void PopulateDynamicsFromConfig(const talos::config::RobotConfig& cfg,
                                 WorkspaceState& state) {
   auto apply_pos = [](const toml::table& tbl, const char* key, double& dst) {
-    if (const auto v = tbl[key].value<double>(); v && *v > 0.0) dst = *v;
+    if (const auto v = tbl[key].value<double>();
+        v && std::isfinite(*v) && *v > 0.0) {
+      dst = *v;
+    }
   };
   state.dynamics = SwerveDynamicModel{};
+  state.motor_type = "kraken_x60";
+  state.auto_max_linear_mps = std::nullopt;
+  state.auto_max_angular_radps = std::nullopt;
   if (const auto& ch = cfg.simulation.chassis) {
     if (ch->mass_kg > 0.0) state.dynamics.mass_kg = ch->mass_kg;
     if (ch->moment_of_inertia_kg_m2 && *ch->moment_of_inertia_kg_m2 > 0.0) {
@@ -307,19 +313,58 @@ void PopulateDynamicsFromConfig(const talos::config::RobotConfig& cfg,
   if (const auto* dt = cfg.GetSubsystemTable("drivetrain")) {
     apply_pos(*dt, "max_steer_radps", state.dynamics.max_steer_radps);
     if (const auto* motors = (*dt)["motors"].as_table()) {
+      const toml::table* primary_drive = nullptr;
+      std::optional<double> min_max_wheel_rps;
       for (const auto& [mname, mval] : *motors) {
         if (mname.str().find("drive") == std::string_view::npos) continue;
         const auto* mt = mval.as_table();
         if (mt == nullptr) continue;
-        apply_pos(*mt, "sensor_to_mechanism_ratio",
-                  state.dynamics.drive_motor.gear_ratio);
-        apply_pos(*mt, "stator_limit_a",
-                  state.dynamics.drive_motor.stator_limit_a);
-        apply_pos(*mt, "supply_limit_a",
-                  state.dynamics.drive_motor.supply_limit_a);
-        apply_pos(*mt, "max_voltage", state.dynamics.drive_motor.max_voltage_v);
-        break;
+        if (primary_drive == nullptr) primary_drive = mt;
+        if (state.motor_type == "kraken_x60") {
+          if (const auto mtype = (*mt)["motor_type"].value<std::string_view>();
+              mtype && (*mtype == "kraken_x44" || *mtype == "falcon_500")) {
+            state.motor_type = std::string(*mtype);
+          }
+        }
+        if (const auto rps = (*mt)["max_velocity_rps"].value<double>();
+            rps && std::isfinite(*rps) && *rps > 0.0) {
+          min_max_wheel_rps =
+              min_max_wheel_rps ? std::min(*min_max_wheel_rps, *rps) : *rps;
+        }
       }
+      if (state.motor_type == "kraken_x44") {
+        state.dynamics.drive_motor =
+            frc::trajectory::DriveMotorSpec::KrakenX44();
+      } else if (state.motor_type == "falcon_500") {
+        state.dynamics.drive_motor =
+            frc::trajectory::DriveMotorSpec::Falcon500();
+      } else {
+        state.dynamics.drive_motor =
+            frc::trajectory::DriveMotorSpec::KrakenX60();
+      }
+      if (primary_drive != nullptr) {
+        apply_pos(*primary_drive, "sensor_to_mechanism_ratio",
+                  state.dynamics.drive_motor.gear_ratio);
+        apply_pos(*primary_drive, "stator_limit_a",
+                  state.dynamics.drive_motor.stator_limit_a);
+        apply_pos(*primary_drive, "supply_limit_a",
+                  state.dynamics.drive_motor.supply_limit_a);
+        apply_pos(*primary_drive, "max_voltage",
+                  state.dynamics.drive_motor.max_voltage_v);
+      }
+      if (min_max_wheel_rps) {
+        state.dynamics.drive_motor.max_wheel_rps = *min_max_wheel_rps;
+      }
+    }
+  }
+  if (const auto* auto_tbl = cfg.GetSubsystemTable("autonomous")) {
+    if (const auto v = (*auto_tbl)["max_linear_mps"].value<double>();
+        v && std::isfinite(*v) && *v > 0.0) {
+      state.auto_max_linear_mps = v;
+    }
+    if (const auto w = (*auto_tbl)["max_angular_radps"].value<double>();
+        w && std::isfinite(*w) && *w > 0.0) {
+      state.auto_max_angular_radps = w;
     }
   }
   state.non_drive_current_a =
@@ -510,6 +555,9 @@ void InitDemoWorkspace(WorkspaceState& state) {
   state.field = {kDefaultFieldLength_m, kDefaultFieldWidth_m};
 
   state.dynamics = SwerveDynamicModel{};
+  state.motor_type = "kraken_x60";
+  state.auto_max_linear_mps = std::nullopt;
+  state.auto_max_angular_radps = std::nullopt;
   state.dynamics.mass_kg = kDemoMass_kg;
   state.dynamics.moment_of_inertia_kg_m2 = kDemoMoi_kg_m2;
   state.dynamics.traction_coefficient = kDemoTractionCoeff;

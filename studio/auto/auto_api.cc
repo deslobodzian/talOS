@@ -407,6 +407,32 @@ Response AutoApi::GetProject() {
   const double wheel_r = state_->dynamics.module_count > 0
                              ? state_->dynamics.modules[0].wheel_radius_m
                              : kDefaultWheelRadius_m;
+  const double max_wheel_rps = state_->dynamics.drive_motor.max_wheel_rps > 0.0
+                                   ? state_->dynamics.drive_motor.max_wheel_rps
+                                   : 0.0;
+  json jdynamics = {
+      {"mass_kg", state_->dynamics.mass_kg},
+      {"moment_of_inertia_kg_m2", state_->dynamics.effective_moi_kg_m2()},
+      {"traction_coefficient", state_->dynamics.traction_coefficient},
+      {"cg_height_m", state_->dynamics.cg_height_m},
+      {"wheel_radius_m", wheel_r},
+      {"drive_gear_ratio", state_->dynamics.drive_motor.gear_ratio},
+      {"stator_limit_a", state_->dynamics.drive_motor.stator_limit_a},
+      {"supply_limit_a", state_->dynamics.drive_motor.supply_limit_a},
+      {"nominal_voltage_v", state_->dynamics.battery.nominal_voltage_v},
+      {"internal_resistance_ohm",
+       state_->dynamics.battery.internal_resistance_ohm},
+      {"non_drive_current_a", state_->non_drive_current_a},
+      {"motor_type", state_->motor_type},
+      {"max_wheel_rps", max_wheel_rps},
+      {"max_module_speed_mps", state_->dynamics.max_linear_speed_mps()},
+  };
+  if (state_->auto_max_linear_mps) {
+    jdynamics["auto_max_linear_mps"] = *state_->auto_max_linear_mps;
+  }
+  if (state_->auto_max_angular_radps) {
+    jdynamics["auto_max_angular_radps"] = *state_->auto_max_angular_radps;
+  }
 
   return internal::JsonResponse(
       kHttpStatusOk,
@@ -418,23 +444,7 @@ Response AutoApi::GetProject() {
           {"field",
            {{"length_m", state_->field.length_m},
             {"width_m", state_->field.width_m}}},
-          {"dynamics",
-           {
-               {"mass_kg", state_->dynamics.mass_kg},
-               {"moment_of_inertia_kg_m2",
-                state_->dynamics.effective_moi_kg_m2()},
-               {"traction_coefficient", state_->dynamics.traction_coefficient},
-               {"cg_height_m", state_->dynamics.cg_height_m},
-               {"wheel_radius_m", wheel_r},
-               {"drive_gear_ratio", state_->dynamics.drive_motor.gear_ratio},
-               {"stator_limit_a", state_->dynamics.drive_motor.stator_limit_a},
-               {"supply_limit_a", state_->dynamics.drive_motor.supply_limit_a},
-               {"nominal_voltage_v",
-                state_->dynamics.battery.nominal_voltage_v},
-               {"internal_resistance_ohm",
-                state_->dynamics.battery.internal_resistance_ohm},
-               {"non_drive_current_a", state_->non_drive_current_a},
-           }},
+          {"dynamics", std::move(jdynamics)},
           {"robot_footprint",
            {
                {"length_m", state_->robot_footprint.length_m},

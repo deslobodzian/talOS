@@ -22,6 +22,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <numbers>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -975,6 +976,203 @@ TEST(AutoBuilderLoopbackBinaryTest, ServesBuiltUiEnforcesCsrfAndAsyncManifest) {
   while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {
   }
   fs::remove_all(root);
+}
+
+// Guards: Studio Auto discovers drive motor_type (kraken_x44 / falcon_500 /
+// kraken_x60), tightest drive max_velocity_rps (ignoring steer motors), and
+// autonomous.toml max_linear_mps/max_angular_radps; exposes exact module speed
+// peaks and limits in /api/project and /api/evaluate; honors
+// dynamics_override.max_module_speed_mps; and warns when exceeding
+// autonomous.toml max_linear_mps.
+// REQ-DEV-15
+TEST(AutoApiWorkspaceTest,
+     DiscoversMotorTypeWheelRpsAutonomousCapsAndOverrides) {
+  constexpr double kTau = 2.0 * std::numbers::pi;
+  constexpr double kWheelRadiusM = 0.0508;
+  constexpr double kGearRatio = 6.75;
+
+  // 1. Default workspace (kraken_x60, uncapped max_wheel_rps, no auto caps).
+  const fs::path base_root = CreateTempWorkspace("dyn_default");
+  {
+    Options opts;
+    opts.robot_dir = base_root;
+    AutoApi api(opts);
+    const json proj = json::parse(api.GetProject().body);
+    const json& dyn = proj["dynamics"];
+    EXPECT_EQ(dyn["motor_type"], "kraken_x60");
+    EXPECT_DOUBLE_EQ(dyn["max_wheel_rps"].get<double>(), 0.0);
+    const double expected_x60 = kTau * kWheelRadiusM * (100.0 / kGearRatio);
+    EXPECT_NEAR(dyn["max_module_speed_mps"].get<double>(), expected_x60, 1e-6);
+    EXPECT_FALSE(dyn.contains("auto_max_linear_mps"));
+    EXPECT_FALSE(dyn.contains("auto_max_angular_radps"));
+  }
+  fs::remove_all(base_root);
+
+  // 2. Kraken X44 + tightest drive max_velocity_rps (ignoring steer 100 rps)
+  //    + autonomous.toml max_linear_mps / max_angular_radps.
+  const fs::path x44_root = CreateTempWorkspace("dyn_x44_caps");
+  const fs::path cfg = x44_root / "main_processor" / "configuration";
+  WriteTextFile(cfg / "subsystems" / "drivetrain.toml",
+                "[subsystem]\n"
+                "name = \"drivetrain\"\n"
+                "node = \"//main_processor/drivetrain:node\"\n"
+                "period_us = 5000\n"
+                "max_steer_radps = 24.0\n"
+                "\n"
+                "[motors.front_left_drive]\n"
+                "type = \"TalonFX\"\n"
+                "motor_type = \"kraken_x44\"\n"
+                "bus = \"rio\"\n"
+                "can_id = 1\n"
+                "supply_limit_a = 45.0\n"
+                "stator_limit_a = 80.0\n"
+                "max_voltage = 12.0\n"
+                "sensor_to_mechanism_ratio = 6.75\n"
+                "max_velocity_rps = 14.5\n"
+                "\n"
+                "[motors.front_right_drive]\n"
+                "type = \"TalonFX\"\n"
+                "motor_type = \"kraken_x44\"\n"
+                "bus = \"rio\"\n"
+                "can_id = 3\n"
+                "supply_limit_a = 45.0\n"
+                "stator_limit_a = 80.0\n"
+                "max_voltage = 12.0\n"
+                "sensor_to_mechanism_ratio = 6.75\n"
+                "max_velocity_rps = 12.0\n"
+                "\n"
+                "[motors.front_left_steer]\n"
+                "type = \"TalonFX\"\n"
+                "bus = \"rio\"\n"
+                "can_id = 2\n"
+                "max_velocity_rps = 100.0\n");
+
+  WriteTextFile(cfg / "subsystems" / "autonomous.toml",
+                "[subsystem]\n"
+                "name = \"autonomous\"\n"
+                "node = \"//main_processor/autonomous:node\"\n"
+                "period_us = 20000\n"
+                "max_linear_mps = 2.4\n"
+                "max_angular_radps = 5.5\n"
+                "routines = [\"center_auto\"]\n"
+                "\n"
+                "[trajectories]\n"
+                "sample_path = \"../trajectories/sample_path.path.json\"\n"
+                "\n"
+                "[subsystem.routine.center_auto]\n"
+                "steps = [\"mpcc sample_path\"]\n");
+
+  {
+    Options opts;
+    opts.robot_dir = x44_root;
+    AutoApi api(opts);
+    const json proj = json::parse(api.GetProject().body);
+    const json& dyn = proj["dynamics"];
+    EXPECT_EQ(dyn["motor_type"], "kraken_x44");
+    EXPECT_DOUBLE_EQ(dyn["max_wheel_rps"].get<double>(), 12.0);
+    const double expected_capped = kTau * kWheelRadiusM * 12.0;
+    EXPECT_NEAR(dyn["max_module_speed_mps"].get<double>(), expected_capped,
+                1e-6);
+    ASSERT_TRUE(dyn.contains("auto_max_linear_mps"));
+    ASSERT_TRUE(dyn.contains("auto_max_angular_radps"));
+    EXPECT_DOUBLE_EQ(dyn["auto_max_linear_mps"].get<double>(), 2.4);
+    EXPECT_DOUBLE_EQ(dyn["auto_max_angular_radps"].get<double>(), 5.5);
+
+    // Evaluate fast path: peak_module_speed_mps bounded by hardware cap and
+    // auto_speed_cap_exceeded notice emitted for autonomous.toml
+    // max_linear_mps.
+    const json fast_spec = proj["paths"][0]["spec"];
+    const json fast_eval = json::parse(
+        api.PostEvaluate(json{{"spec", fast_spec}, {"alliance", "blue"}}.dump())
+            .body);
+    ASSERT_TRUE(fast_eval["ok"].get<bool>()) << fast_eval.dump();
+    EXPECT_NEAR(fast_eval["hardware_max_module_speed_mps"].get<double>(),
+                expected_capped, 1e-6);
+    EXPECT_GT(fast_eval["peak_module_speed_mps"].get<double>(), 2.4);
+    EXPECT_LE(fast_eval["peak_module_speed_mps"].get<double>(),
+              expected_capped + 1e-3);
+    bool saw_auto_cap_warn = false;
+    for (const auto& w : fast_eval["warnings"]) {
+      if (w["kind"] == "auto_speed_cap_exceeded") {
+        saw_auto_cap_warn = true;
+        EXPECT_NE(w["message"].get<std::string>().find(
+                      "autonomous.toml max_linear_mps"),
+                  std::string::npos);
+      }
+    }
+    EXPECT_TRUE(saw_auto_cap_warn) << fast_eval["warnings"].dump();
+
+    // Slower path staying below 2.4 m/s does not emit auto_speed_cap_exceeded.
+    json slow_spec = fast_spec;
+    slow_spec["default_max_speed_mps"] = 2.0;
+    const json slow_eval = json::parse(
+        api.PostEvaluate(json{{"spec", slow_spec}, {"alliance", "blue"}}.dump())
+            .body);
+    ASSERT_TRUE(slow_eval["ok"].get<bool>()) << slow_eval.dump();
+    for (const auto& w : slow_eval["warnings"]) {
+      EXPECT_NE(w["kind"], "auto_speed_cap_exceeded");
+    }
+
+    // dynamics_override.max_module_speed_mps clamps module speed & slows path.
+    const json ov_eval =
+        json::parse(api.PostEvaluate(json{{"spec", fast_spec},
+                                          {"alliance", "blue"},
+                                          {"dynamics_override",
+                                           {{"max_module_speed_mps", 2.0}}}}
+                                         .dump())
+                        .body);
+    ASSERT_TRUE(ov_eval["ok"].get<bool>()) << ov_eval.dump();
+    EXPECT_NEAR(ov_eval["hardware_max_module_speed_mps"].get<double>(), 2.0,
+                1e-6);
+    EXPECT_LE(ov_eval["peak_module_speed_mps"].get<double>(), 2.0 + 1e-3);
+    EXPECT_GT(ov_eval["duration_s"].get<double>(),
+              fast_eval["duration_s"].get<double>());
+
+    // Invalid max_module_speed_mps override fails closed.
+    for (const json& bad_val : {json(0.0), json(-2.0), json("fast")}) {
+      const json bad_eval = json::parse(
+          api.PostEvaluate(json{{"spec", fast_spec},
+                                {"alliance", "blue"},
+                                {"dynamics_override",
+                                 {{"max_module_speed_mps", bad_val}}}}
+                               .dump())
+              .body);
+      EXPECT_FALSE(bad_eval["ok"].get<bool>()) << bad_val.dump();
+    }
+  }
+  fs::remove_all(x44_root);
+
+  // 3. Falcon 500 without max_velocity_rps exposes Falcon 500 free speed.
+  const fs::path f500_root = CreateTempWorkspace("dyn_falcon_500");
+  WriteTextFile(f500_root / "main_processor" / "configuration" / "subsystems" /
+                    "drivetrain.toml",
+                "[subsystem]\n"
+                "name = \"drivetrain\"\n"
+                "node = \"//main_processor/drivetrain:node\"\n"
+                "period_us = 5000\n"
+                "\n"
+                "[motors.front_left_drive]\n"
+                "type = \"TalonFX\"\n"
+                "motor_type = \"falcon_500\"\n"
+                "bus = \"rio\"\n"
+                "can_id = 1\n"
+                "supply_limit_a = 45.0\n"
+                "stator_limit_a = 80.0\n"
+                "max_voltage = 12.0\n"
+                "sensor_to_mechanism_ratio = 6.75\n");
+  {
+    Options opts;
+    opts.robot_dir = f500_root;
+    AutoApi api(opts);
+    const json proj = json::parse(api.GetProject().body);
+    const json& dyn = proj["dynamics"];
+    EXPECT_EQ(dyn["motor_type"], "falcon_500");
+    EXPECT_DOUBLE_EQ(dyn["max_wheel_rps"].get<double>(), 0.0);
+    const double expected_f500 =
+        kTau * kWheelRadiusM * ((6380.0 / 60.0) / kGearRatio);
+    EXPECT_NEAR(dyn["max_module_speed_mps"].get<double>(), expected_f500, 1e-6);
+  }
+  fs::remove_all(f500_root);
 }
 
 }  // namespace

@@ -158,10 +158,21 @@ SpatialPathEvaluation EvaluateSpatialPath(const SpatialPath& path,
   const double w_max = model.max_angular_speed_radps(supply_voltage_v);
   const bool has_mu = std::isfinite(model.traction_coefficient) &&
                       model.traction_coefficient > 0.0;
+  const std::size_t n_mod =
+      std::min(model.module_count, SwerveDynamicModel::kMaxModules);
+  std::array<double, SwerveDynamicModel::kMaxModules> mod_xs{};
+  std::array<double, SwerveDynamicModel::kMaxModules> mod_ys{};
+  std::array<double, SwerveDynamicModel::kMaxModules> mod_v_max_mps{};
+  for (std::size_t i = 0; i < n_mod; ++i) {
+    mod_xs[i] = model.modules[i].x_m;
+    mod_ys[i] = model.modules[i].y_m;
+    mod_v_max_mps[i] = model.max_module_speed_mps(i, supply_voltage_v);
+  }
 
   // Stage 1: exact steady-speed (a_tan = 0) feasibility ceiling at each sample,
-  // accounting for curvature, cg_height_m lateral load transfer, yaw rate &
-  // angular acceleration, motor limits, and battery sag.
+  // accounting for combined translate+spin module speed caps, curvature,
+  // cg_height_m lateral load transfer, yaw rate & angular acceleration, motor
+  // limits, and battery sag.
   std::vector<double> speed_limit(n, 0.0);
   std::vector<double> speed(n, 0.0);
   for (std::size_t k = 0; k < n; ++k) {
@@ -172,12 +183,25 @@ SpatialPathEvaluation EvaluateSpatialPath(const SpatialPath& path,
     if (abs_dpsi > kMinHeadingRateEps_radpm && w_max > 0.0) {
       v_hi = std::min(v_hi, w_max / abs_dpsi);
     }
-    v_hi = std::max(0.0, v_hi);
 
     const double tx = std::cos(raw[k].tangent_rad);
     const double ty = std::sin(raw[k].tangent_rad);
     const double nx = -ty;
     const double ny = tx;
+    const double c_h = std::cos(raw[k].heading_rad);
+    const double s_h = std::sin(raw[k].heading_rad);
+    const double tx_b = c_h * tx + s_h * ty;
+    const double ty_b = -s_h * tx + c_h * ty;
+    // Exact combined translation + rotation wheel speed bound:
+    //   v * ||t_b + dheading_ds * (-y_i, x_i)|| <= v_wheel_max_i.
+    for (std::size_t i = 0; i < n_mod; ++i) {
+      const double gain_i = std::hypot(tx_b - raw[k].dheading_ds * mod_ys[i],
+                                       ty_b + raw[k].dheading_ds * mod_xs[i]);
+      if (gain_i > kMinModuleDirEps) {
+        v_hi = std::min(v_hi, mod_v_max_mps[i] / gain_i);
+      }
+    }
+    v_hi = std::max(0.0, v_hi);
     auto steady_ok = [&](double v) noexcept {
       const double a_cent = v * v * raw[k].curvature_radpm;
       const double omega = v * raw[k].dheading_ds;
@@ -279,14 +303,6 @@ SpatialPathEvaluation EvaluateSpatialPath(const SpatialPath& path,
   eval.samples.resize(n);
   double t_s = 0.0;
   const double moi = model.effective_moi_kg_m2();
-  std::array<double, SwerveDynamicModel::kMaxModules> mod_xs{};
-  std::array<double, SwerveDynamicModel::kMaxModules> mod_ys{};
-  const std::size_t n_mod =
-      std::min(model.module_count, SwerveDynamicModel::kMaxModules);
-  for (std::size_t i = 0; i < n_mod; ++i) {
-    mod_xs[i] = model.modules[i].x_m;
-    mod_ys[i] = model.modules[i].y_m;
-  }
 
   for (std::size_t k = 0; k < n; ++k) {
     const SpatialSample& rk = raw[k];
