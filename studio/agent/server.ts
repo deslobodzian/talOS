@@ -3,6 +3,7 @@ import {pathToFileURL} from 'node:url';
 import {WebSocket, WebSocketServer} from 'ws';
 
 import {type Snapshot, TelemetryDecoder} from '../src/core';
+import {PayloadTooLargeError, readBoundedText} from '../src/data/http';
 import {isPiecesMessage} from '../src/data/pieces';
 import {TelemetryHistory} from '../src/history';
 import {
@@ -135,55 +136,18 @@ export function startAgent(
         declaredError = `Declared graph unavailable: HTTP ${response.status}`;
         return;
       }
-      // Advisory fast path before reading chunks; the stream loop below
-      // enforces the real cap for chunked or missing Content-Length.
-      const contentLength = response.headers.get('content-length');
-      const declaredSize = contentLength === null ? 0 : Number(contentLength);
-      if (Number.isFinite(declaredSize) && declaredSize > MAX_DECLARED_BYTES) {
-        declaredError = 'Invalid declared graph: document too large';
-        void response.body?.cancel().catch(() => {});
-        controller.abort();
-        return;
-      }
-      let text: string;
-      if (!response.body) {
-        text = await response.text();
-        if (stale()) return;
-        if (Buffer.byteLength(text, 'utf8') > MAX_DECLARED_BYTES) {
-          declaredError = 'Invalid declared graph: document too large';
-          return;
-        }
-      } else {
-        const reader = response.body.getReader();
-        const chunks: Uint8Array[] = [];
-        let total = 0;
-        let finished = false;
-        try {
-          for (;;) {
-            const {done, value} = await reader.read();
-            if (stale()) return;
-            if (done) {
-              finished = true;
-              break;
-            }
-            total += value.byteLength;
-            if (total > MAX_DECLARED_BYTES) {
-              declaredError = 'Invalid declared graph: document too large';
-              void reader.cancel().catch(() => {});
-              finished = true;
-              controller.abort();
-              return;
-            }
-            chunks.push(value);
-          }
-        } finally {
-          if (!finished) void reader.cancel().catch(() => {});
-        }
-        text = Buffer.concat(chunks, total).toString('utf8');
-      }
+      const text = await readBoundedText(
+          response, MAX_DECLARED_BYTES, 'declared graph', {
+            signal: controller.signal,
+            onLimitExceeded: () => controller.abort(),
+          });
       if (stale()) return;
       ingestDeclaredGraph(text);
-    } catch {
+    } catch (e) {
+      if (e instanceof PayloadTooLargeError && !stopped &&
+          declaredFetch === controller) {
+        declaredError = e.message;
+      }
       // Unreachable bridge or aborted fetch; the upstream socket is the thing
       // that reports connection loss.
     } finally {

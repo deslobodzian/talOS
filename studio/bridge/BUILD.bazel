@@ -120,6 +120,9 @@ cc_library(
     srcs = ["static_files.cc"],
     hdrs = ["static_files.h"],
     visibility = ["//studio:__subpackages__"],
+    deps = [
+        "//studio/http:files",
+    ],
 )
 
 # The driver dashboard's feed (/drive): the reserved egress budget, the
@@ -258,6 +261,8 @@ cc_binary(
         ":static_files",
         ":system",
         ":telemetry",
+        "//studio/http:files",
+        "//studio/http:uws_loopback",
         "//talOS/configuration",
         "//talOS/hardware:sim_messages",
         "//talOS/hardware:sim_rings",
@@ -396,6 +401,7 @@ cc_test(
         "local",
     ],
     deps = [
+        "//studio/http:loopback_test_util",
         "//talOS/events:events_core",
         "//talOS/hardware:sim_messages",
         "//talOS/introspection:registry",
@@ -403,7 +409,6 @@ cc_test(
         "//talOS/telemetry:wire",
         "@googletest//:gtest_main",
         "@nlohmann_json//:json",
-        "@rules_cc//cc/runfiles",
     ],
 )
 

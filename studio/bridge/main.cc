@@ -16,6 +16,7 @@
 #include "studio/bridge/bridge_internal.h"
 #include "studio/bridge/static_files.h"
 #include "studio/bridge/telemetry.h"
+#include "studio/http/bounded_file.h"
 #include "talOS/introspection/registry.h"
 #include "talOS/process/process.h"
 
@@ -30,7 +31,6 @@ namespace {
 
 namespace fs = std::filesystem;
 using studio::LinkedOut;
-using studio::bridge_internal::BoundedReadStatus;
 using studio::bridge_internal::Bridge;
 using studio::bridge_internal::BridgeCliOptions;
 using studio::bridge_internal::ClaimRegistration;
@@ -42,7 +42,6 @@ using studio::bridge_internal::MaybeHandleDescribe;
 using studio::bridge_internal::MissingPage;
 using studio::bridge_internal::ParseBridgeCli;
 using studio::bridge_internal::ParsePort;
-using studio::bridge_internal::ReadBoundedFile;
 using studio::bridge_internal::RegisterRoutes;
 
 // Puts `fd` in the uSockets loop as a callback poll that runs `on_ready`
@@ -93,8 +92,11 @@ int main(int argc, char** argv) try {
   // spawned anything. Served verbatim and never parsed.
   std::string declared_json;
   if (!options.declared_path.empty()) {
-    if (ReadBoundedFile(options.declared_path, kMaxManifestBytes,
-                        declared_json) != BoundedReadStatus::kOk) {
+    auto read =
+        studio::http::ReadBoundedFile(options.declared_path, kMaxManifestBytes);
+    if (read.status == studio::http::BoundedFileStatus::kOk) {
+      declared_json = std::move(read.body);
+    } else {
       std::cerr << "declared graph unreadable at " << options.declared_path
                 << "; /declared.json will report it absent\n";
     }

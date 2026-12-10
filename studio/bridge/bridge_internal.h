@@ -25,6 +25,8 @@
 #include "studio/bridge/pieces.h"
 #include "studio/bridge/system.h"
 #include "studio/bridge/telemetry.h"
+#include "studio/http/bounded_file.h"
+#include "studio/http/scoped_fd.h"
 #include "talOS/introspection/names.h"
 #include "talOS/introspection/registry.h"
 #include "talOS/rtms/rtms.h"
@@ -69,18 +71,7 @@ struct Client {
 };
 
 using Socket = uWS::WebSocket<false, true, Client>;
-
-enum class BoundedReadStatus { kOk, kNotFound, kTooLarge };
-
-struct ScopedFd {
-  int fd{-1};
-  explicit ScopedFd(int descriptor) : fd(descriptor) {}
-  ~ScopedFd() {
-    if (fd >= 0) ::close(fd);
-  }
-  ScopedFd(const ScopedFd&) = delete;
-  ScopedFd& operator=(const ScopedFd&) = delete;
-};
+using ScopedFd = studio::http::ScopedFd;
 
 struct BridgeCliOptions {
   std::string topic{kDefaultTopic};
@@ -216,8 +207,6 @@ struct Bridge {
 // OS, shared-memory, and bounded-file utilities (bridge_runtime.cc).
 bool LoopbackPortHeld(int port);
 int OpenShmReadOnly(const std::string& segment);
-BoundedReadStatus ReadBoundedFile(const std::filesystem::path& path,
-                                  std::uintmax_t max_bytes, std::string& out);
 std::string ReadManifest(const std::string& path);
 std::optional<std::uint64_t> SegmentId(const std::string& segment);
 

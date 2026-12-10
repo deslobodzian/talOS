@@ -5,6 +5,7 @@
 // and the exact spelling is recovered from the raw text because the launcher
 // writes them as JSON numbers, which JSON.parse would round past 2^53.
 
+import {bridgeHttpUrl} from './http';
 import {bool, boundedString, fail, flag, list, nonNegInt, parsing, record} from './validate';
 
 // One run of a node (launcher README "Session manifest"). Wall times are
@@ -382,15 +383,5 @@ export function parseManifest(raw: string): SessionManifest {
 // serves it from the same origin, so the http base is the ws base with the
 // scheme and path swapped; null when the URL is not a WebSocket URL.
 export function manifestUrl(socketUrl: string): string|null {
-  try {
-    const target = new URL(socketUrl);
-    if (target.protocol !== 'ws:' && target.protocol !== 'wss:') return null;
-    target.protocol = target.protocol === 'wss:' ? 'https:' : 'http:';
-    target.pathname = '/manifest.json';
-    target.search = '';
-    target.hash = '';
-    return target.toString();
-  } catch {
-    return null;
-  }
+  return bridgeHttpUrl(socketUrl, '/manifest.json');
 }

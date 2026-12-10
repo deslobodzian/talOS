@@ -18,6 +18,7 @@
 
 #include "nlohmann/json.hpp"
 #include "studio/bridge/static_files.h"
+#include "studio/http/path_confinement.h"
 #include "studio/review/session_internal.h"
 #include "talOS/configuration/config_parser.h"
 #include "talOS/events/log/log_reader.h"
@@ -46,50 +47,13 @@ std::string TruncateUtf8(std::string_view text, std::size_t max_bytes) {
   return std::string{text.substr(0, len)};
 }
 
-// Resolves `target` strictly within `session_dir` (`canonical_root` is
-// fs::canonical(session_dir)), rejecting any symlink leaf, any symlink
-// directory component inside `session_dir`, non-regular files, and any path
-// escaping `canonical_root` (REQ-OPS-42, REQ-SAFE-35).
+// Resolves `target` strictly within `session_dir`, rejecting any symlink leaf,
+// any symlink directory component inside `session_dir`, non-regular files, and
+// any path escaping `session_dir` (REQ-OPS-42, REQ-SAFE-35).
 std::optional<fs::path> ConfinedRegularFile(const fs::path& session_dir,
-                                            const fs::path& canonical_root,
                                             const fs::path& target) {
-  std::error_code ec;
-  const fs::path abs_dir = fs::absolute(session_dir, ec).lexically_normal();
-  if (ec) return std::nullopt;
-  const fs::path path = target.is_absolute() ? target : abs_dir / target;
-  const fs::file_status leaf_st = fs::symlink_status(path, ec);
-  if (ec || fs::is_symlink(leaf_st) || !fs::is_regular_file(leaf_st)) {
-    return std::nullopt;
-  }
-  fs::path canonical_path = fs::canonical(path, ec);
-  if (ec) return std::nullopt;
-  const fs::path rel = canonical_path.lexically_relative(canonical_root);
-  if (rel.empty() || rel == "." || rel.is_absolute() || *rel.begin() == "..") {
-    return std::nullopt;
-  }
-  // Reject any symlink component inside the session directory (while allowing
-  // OS-level symlink ancestors above `session_dir`, e.g. /var -> /private/var).
-  const fs::path norm = path.lexically_normal();
-  fs::path check_base;
-  fs::path check_rel = norm.lexically_relative(abs_dir);
-  if (!check_rel.empty() && !check_rel.is_absolute() &&
-      *check_rel.begin() != "..") {
-    check_base = abs_dir;
-  } else {
-    check_rel = norm.lexically_relative(canonical_root);
-    if (check_rel.empty() || check_rel.is_absolute() ||
-        *check_rel.begin() == "..") {
-      return std::nullopt;
-    }
-    check_base = canonical_root;
-  }
-  fs::path cur = check_base;
-  for (const fs::path& part : check_rel) {
-    cur /= part;
-    const fs::file_status st = fs::symlink_status(cur, ec);
-    if (ec || fs::is_symlink(st)) return std::nullopt;
-  }
-  return canonical_path;
+  return studio::http::ConfinePathUnderDir(
+      session_dir, target, {.require_existing_regular_file = true});
 }
 
 // Reads a confined, non-symlink regular TOML file up to kMaxConfigBytes
@@ -130,11 +94,7 @@ std::optional<std::string> ReadPoseTopicFromConfig(
     return val;
   };
 
-  std::error_code ec;
-  const fs::path canonical_root = fs::canonical(session_dir, ec);
-  if (ec) return std::nullopt;
-  const auto confined_root =
-      ConfinedRegularFile(session_dir, canonical_root, config_path);
+  const auto confined_root = ConfinedRegularFile(session_dir, config_path);
   if (!confined_root) return std::nullopt;
   const auto root = ReadBoundedToml(*confined_root);
   if (!root) return std::nullopt;
@@ -150,8 +110,7 @@ std::optional<std::string> ReadPoseTopicFromConfig(
     const fs::path inc_path = inc_rel.is_absolute() || base_dir.empty()
                                   ? inc_rel
                                   : base_dir / inc_rel;
-    const auto confined_inc =
-        ConfinedRegularFile(session_dir, canonical_root, inc_path);
+    const auto confined_inc = ConfinedRegularFile(session_dir, inc_path);
     if (!confined_inc) return std::nullopt;
     const auto base = ReadBoundedToml(*confined_inc);
     if (!base) return std::nullopt;

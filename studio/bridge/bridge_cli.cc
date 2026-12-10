@@ -19,6 +19,8 @@
 #include "studio/bridge/bridge_internal.h"
 #include "studio/bridge/drive.h"
 #include "studio/bridge/static_files.h"
+#include "studio/http/bounded_file.h"
+#include "studio/http/uws_loopback.h"
 #include "talOS/configuration/config_parser.h"
 #include "talOS/hardware/sim_rings.h"
 #include "talOS/introspection/describe.h"
@@ -33,7 +35,6 @@ namespace {
 
 namespace fs = std::filesystem;
 
-constexpr unsigned long kMaxPortNumber = 65535;
 constexpr std::size_t kMaxPositionalArgs = 4;
 constexpr std::size_t kMaxNotBuiltLineBytes = 1024;
 constexpr std::uint32_t kRefusalDriveSlotCount = 4;
@@ -46,9 +47,10 @@ constexpr std::uint32_t kRefusalDriveBudgetBytesPerS = 24000;
 // bridge cannot know which checkout (talOS's own, a submodule, a sibling
 // `local_path_override`) the reader uses.
 std::string NotBuiltCommand(const fs::path& webroot) {
-  std::string content;
-  if (ReadBoundedFile(webroot / "NOT_BUILT.txt", kMaxManifestBytes, content) ==
-      BoundedReadStatus::kOk) {
+  const auto read = studio::http::ReadBoundedFile(
+      webroot / "NOT_BUILT.txt", kMaxManifestBytes, {.follow_symlinks = true});
+  if (read.status == studio::http::BoundedFileStatus::kOk) {
+    const std::string& content = read.body;
     const std::size_t nl = content.find('\n');
     std::string_view line = nl == std::string::npos
                                 ? std::string_view{content}
@@ -303,14 +305,11 @@ std::optional<BridgeCliOptions> ParseBridgeCli(int argc, char** argv) {
 }
 
 std::uint16_t ParsePort(std::string_view text) {
-  unsigned long port = 0;
-  const auto [end, error] =
-      std::from_chars(text.data(), text.data() + text.size(), port);
-  if (error != std::errc{} || end != text.data() + text.size() ||
-      port > kMaxPortNumber) {
+  std::uint16_t port = 0;
+  if (!studio::http::ParsePort(text, port)) {
     throw std::runtime_error("invalid port");
   }
-  return static_cast<std::uint16_t>(port);
+  return port;
 }
 
 std::string MissingPage(const fs::path& webroot, std::string_view page) {

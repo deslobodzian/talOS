@@ -8,6 +8,7 @@
 
 import {poseError, type PlanarPose, type Pose, type Snapshot} from '../core';
 import {discoverEstimators, discoverPoseTopic} from './discovery';
+import {bridgeHttpUrl} from './http';
 import type {ChannelInfo} from './types';
 import {boundedString, fail, list, nonNegInt, parsing, record} from './validate';
 
@@ -258,17 +259,7 @@ export function parseSimScene(raw: string): SimScene {
 
 // Where to fetch GET /sim/scene.json given the live telemetry WebSocket URL.
 export function simSceneUrl(socketUrl: string): string|null {
-  try {
-    const target = new URL(socketUrl);
-    if (target.protocol !== 'ws:' && target.protocol !== 'wss:') return null;
-    target.protocol = target.protocol === 'wss:' ? 'https:' : 'http:';
-    target.pathname = '/sim/scene.json';
-    target.search = '';
-    target.hash = '';
-    return target.toString();
-  } catch {
-    return null;
-  }
+  return bridgeHttpUrl(socketUrl, '/sim/scene.json');
 }
 
 // --- 6-DoF truth & 2D estimate pose readers ---------------------------------

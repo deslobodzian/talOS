@@ -30,13 +30,18 @@
 #include <vector>
 
 #include "nlohmann/json.hpp"
-#include "rules_cc/cc/runfiles/runfiles.h"
+#include "studio/http/loopback_test_util.h"
 
 namespace studio::auto_builder {
 namespace {
 
 namespace fs = std::filesystem;
 using nlohmann::json;
+using studio::http::testing::LoopbackHttpReply;
+using studio::http::testing::ResolveTestRunfile;
+using studio::http::testing::ScopedServerProcess;
+using studio::http::testing::SendLoopbackHttp;
+using studio::http::testing::TestRunfilesEnvVars;
 
 void WriteTextFile(const fs::path& path, std::string_view content) {
   fs::create_directories(path.parent_path());
@@ -54,14 +59,7 @@ std::string ReadTextFile(const fs::path& path) {
 }
 
 fs::path ResolveRunfile(const char* env_name) {
-  std::string err;
-  std::unique_ptr<rules_cc::cc::runfiles::Runfiles> rf(
-      rules_cc::cc::runfiles::Runfiles::CreateForTest(BAZEL_CURRENT_REPOSITORY,
-                                                      &err));
-  if (rf == nullptr) return {};
-  const char* val = std::getenv(env_name);
-  if (val == nullptr) return {};
-  return rf->Rlocation(val);
+  return ResolveTestRunfile(env_name);
 }
 
 fs::path CreateTempWorkspace(const std::string& suffix) {
@@ -324,61 +322,19 @@ class HoldableTcpServer {
   std::thread thread_;
 };
 
-struct HttpReply {
-  int status = 0;
-  std::string headers;
-  std::string body;
-};
+using HttpReply = LoopbackHttpReply;
 
 HttpReply SendHttp(std::uint16_t port, const std::string& method,
                    const std::string& target, const std::string& body = "",
                    const std::string& host_override = "",
                    const std::string& extra_headers = "",
                    const std::string& content_type = "application/json") {
-  HttpReply reply;
-  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-  if (fd < 0) return reply;
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_port = htons(port);
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-    ::close(fd);
-    return reply;
-  }
-  const std::string host = host_override.empty()
-                               ? ("127.0.0.1:" + std::to_string(port))
-                               : host_override;
-  std::string req = method + " " + target + " HTTP/1.1\r\nHost: " + host +
-                    "\r\nConnection: close\r\n" + extra_headers;
-  if (!body.empty()) {
-    if (!content_type.empty()) {
-      req += "Content-Type: " + content_type + "\r\n";
-    }
-    req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
-  }
-  req += "\r\n" + body;
-  std::size_t sent = 0;
-  while (sent < req.size()) {
-    const ssize_t n = ::send(fd, req.data() + sent, req.size() - sent, 0);
-    if (n <= 0) break;
-    sent += static_cast<std::size_t>(n);
-  }
-  std::string raw;
-  char buf[8192];
-  while (true) {
-    const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-    if (n < 0 && errno == EINTR) continue;
-    if (n <= 0) break;
-    raw.append(buf, static_cast<std::size_t>(n));
-  }
-  ::close(fd);
-  const std::size_t hdr_end = raw.find("\r\n\r\n");
-  if (hdr_end == std::string::npos) return reply;
-  reply.status = std::stoi(raw.substr(9, 3));
-  reply.headers = raw.substr(0, hdr_end);
-  reply.body = raw.substr(hdr_end + 4);
-  return reply;
+  return SendLoopbackHttp(port, {.method = method,
+                                 .target = target,
+                                 .body = body,
+                                 .host = host_override,
+                                 .extra_headers = extra_headers,
+                                 .content_type = content_type});
 }
 
 // REQ-SAFE-35
@@ -819,41 +775,14 @@ TEST(AutoBuilderLoopbackBinaryTest, ServesBuiltUiEnforcesCsrfAndAsyncManifest) {
   const fs::path bin = ResolveRunfile("TALOS_AUTO_BUILDER");
   ASSERT_FALSE(bin.empty());
 
-  std::string rf_err;
-  std::unique_ptr<rules_cc::cc::runfiles::Runfiles> rf(
-      rules_cc::cc::runfiles::Runfiles::CreateForTest(BAZEL_CURRENT_REPOSITORY,
-                                                      &rf_err));
-  ASSERT_NE(rf, nullptr) << rf_err;
-
-  int pipefd[2];
-  ASSERT_EQ(::pipe(pipefd), 0);
-  const pid_t child = ::fork();
-  ASSERT_GE(child, 0);
-  if (child == 0) {
-    for (const auto& [k, v] : rf->EnvVars()) {
-      ::setenv(k.c_str(), v.c_str(), 1);
-    }
-    ::dup2(pipefd[1], STDOUT_FILENO);
-    ::close(pipefd[0]);
-    ::close(pipefd[1]);
-    const std::string dir_str = root.string();
-    ::execl(bin.c_str(), bin.c_str(), "--robot-dir", dir_str.c_str(), "--port",
-            "0", static_cast<char*>(nullptr));
-    ::_exit(127);
-  }
-  ::close(pipefd[1]);
-
-  std::string line;
-  char ch = 0;
-  while (::read(pipefd[0], &ch, 1) == 1) {
-    if (ch == '\n') break;
-    line.push_back(ch);
-  }
-  ::close(pipefd[0]);
-
-  ASSERT_TRUE(line.starts_with("listening 127.0.0.1:")) << line;
-  const auto port = static_cast<std::uint16_t>(
-      std::stoul(line.substr(std::string_view("listening 127.0.0.1:").size())));
+  ScopedServerProcess server;
+  ASSERT_TRUE(server.Start(
+      {.args = {bin.string(), "--robot-dir", root.string(), "--port", "0"},
+       .set_env = TestRunfilesEnvVars()}))
+      << server.listening_line();
+  ASSERT_TRUE(server.listening_line().starts_with("listening 127.0.0.1:"))
+      << server.listening_line();
+  const std::uint16_t port = server.port();
   ASSERT_GT(port, 0);
 
   // Built UI served at / and /auto.
@@ -971,10 +900,7 @@ TEST(AutoBuilderLoopbackBinaryTest, ServesBuiltUiEnforcesCsrfAndAsyncManifest) {
   const HttpReply del_rep = SendHttp(port, "DELETE", "/api/project");
   EXPECT_EQ(del_rep.status, 405);
 
-  ::kill(child, SIGTERM);
-  int status = 0;
-  while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {
-  }
+  (void)server.Stop();
   fs::remove_all(root);
 }
 

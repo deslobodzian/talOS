@@ -1,0 +1,77 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
+
+# Zero-RTMS, zero-talOS shared HTTP, file, path-confinement, and loopback
+# server primitives for studio/bridge, studio/review, and studio/auto
+# (REQ-SAFE-35).
+
+# Hardened POSIX file descriptor RAII, bounded regular-file reading
+# (O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, EINTR retry, fstat S_ISREG),
+# and component-wise directory confinement.
+cc_library(
+    name = "files",
+    srcs = [
+        "bounded_file.cc",
+        "path_confinement.cc",
+    ],
+    hdrs = [
+        "bounded_file.h",
+        "path_confinement.h",
+        "scoped_fd.h",
+    ],
+    visibility = ["//studio:__subpackages__"],
+)
+
+# Socket-free HTTP response, static-file adapter, loopback Host/Origin checks,
+# and strict fail-closed query parsing shared by studio/review and studio/auto.
+cc_library(
+    name = "loopback",
+    srcs = ["loopback.cc"],
+    hdrs = ["loopback.h"],
+    visibility = ["//studio:__subpackages__"],
+    deps = [
+        "//studio/bridge:static_files",
+    ],
+)
+
+# Shared uWebSockets loopback server primitives: RFC 9110 status lines,
+# exclusive 127.0.0.1 bind, duplicate-Host rejection, parameterized CORS/CSRF
+# security headers, and clean shutdown.
+cc_library(
+    name = "uws_loopback",
+    srcs = ["uws_loopback.cc"],
+    hdrs = ["uws_loopback.h"],
+    visibility = ["//studio:__subpackages__"],
+    deps = [
+        ":loopback",
+        "@studio_usockets//:usockets",
+        "@studio_uws//:uws",
+    ],
+)
+
+# Shared loopback HTTP test harness: runfiles lookup, RAII spawned server
+# process, and bounded-timeout raw/parsed TCP loopback HTTP client.
+cc_library(
+    name = "loopback_test_util",
+    testonly = True,
+    srcs = ["loopback_test_util.cc"],
+    hdrs = ["loopback_test_util.h"],
+    visibility = ["//studio:__subpackages__"],
+    deps = [
+        ":files",
+        "@rules_cc//cc/runfiles",
+    ],
+)
+
+cc_test(
+    name = "http_test",
+    size = "small",
+    srcs = ["http_test.cc"],
+    deps = [
+        ":files",
+        ":loopback",
+        ":uws_loopback",
+        "@googletest//:gtest_main",
+        "@studio_uws//:uws",
+    ],
+)

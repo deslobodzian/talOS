@@ -19,6 +19,8 @@
 #include "studio/bridge/pieces.h"
 #include "studio/bridge/static_files.h"
 #include "studio/bridge/telemetry.h"
+#include "studio/http/bounded_file.h"
+#include "studio/http/uws_loopback.h"
 #include "talOS/introspection/registry.h"
 
 namespace studio::bridge_internal {
@@ -232,21 +234,20 @@ void RegisterRoutes(uWS::App& app, Bridge& bridge,
     // as nodes start, restart, and exit, so /manifest.json is the live view of
     // restart counts and exit status. 404 when no path was given or the file
     // is unreadable, so "no manifest" is not confused with "an empty manifest".
-    std::string body;
-    const BoundedReadStatus status =
-        ReadBoundedFile(options.manifest_path, kMaxManifestBytes, body);
-    if (status == BoundedReadStatus::kNotFound) {
-      res->writeStatus("404 Not Found")->end();
+    const auto read =
+        studio::http::ReadBoundedFile(options.manifest_path, kMaxManifestBytes);
+    if (read.status == studio::http::BoundedFileStatus::kNotFound) {
+      res->writeStatus(studio::http::StatusLine(404))->end();
       return;
     }
-    if (status == BoundedReadStatus::kTooLarge) {
-      res->writeStatus("413 Content Too Large")->end();
+    if (read.status == studio::http::BoundedFileStatus::kTooLarge) {
+      res->writeStatus(studio::http::StatusLine(413))->end();
       return;
     }
     res->writeHeader("Content-Type", "application/json")
         ->writeHeader("X-Content-Type-Options", "nosniff")
         ->writeHeader("Cache-Control", kLiveCacheControl)
-        ->end(body);
+        ->end(read.body);
   });
   app.get("/sim/scene.json", [&options](auto* res, auto*) {
     // Read-only static 3D scene exported once by the simulator (REQ-DEV-56,
@@ -255,11 +256,11 @@ void RegisterRoutes(uWS::App& app, Bridge& bridge,
     // files with 404), and never cached by browsers.
     const BoundedFileResult read =
         options.sim_scene_path.empty()
-            ? BoundedFileResult{BoundedFileStatus::kNotFound, {}}
+            ? BoundedFileResult{BoundedFileStatus::kNotFound, {}, {}}
             : ReadBoundedRegularFileWithStatus(options.sim_scene_path,
                                                kMaxSimSceneBytes);
     if (read.status == BoundedFileStatus::kNotFound) {
-      res->writeStatus("404 Not Found")
+      res->writeStatus(studio::http::StatusLine(404))
           ->writeHeader("Content-Type", "text/plain; charset=utf-8")
           ->writeHeader("X-Content-Type-Options", "nosniff")
           ->writeHeader("Cache-Control", kLiveCacheControl)
@@ -267,7 +268,7 @@ void RegisterRoutes(uWS::App& app, Bridge& bridge,
       return;
     }
     if (read.status == BoundedFileStatus::kTooLarge) {
-      res->writeStatus("413 Payload Too Large")
+      res->writeStatus(studio::http::StatusLine(413))
           ->writeHeader("Content-Type", "text/plain; charset=utf-8")
           ->writeHeader("X-Content-Type-Options", "nosniff")
           ->writeHeader("Cache-Control", kLiveCacheControl)
@@ -295,11 +296,11 @@ void RegisterRoutes(uWS::App& app, Bridge& bridge,
       return;
     }
     if (result.status == 400) {
-      res->writeStatus("400 Bad Request")->end();
+      res->writeStatus(studio::http::StatusLine(400))->end();
       return;
     }
     if (result.status == 413) {
-      res->writeStatus("413 Content Too Large")->end();
+      res->writeStatus(studio::http::StatusLine(413))->end();
       return;
     }
     if (mapped == "/index.html" || mapped == "/drive.html") {

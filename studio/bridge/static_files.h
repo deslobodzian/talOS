@@ -12,6 +12,8 @@
 #include <string>
 #include <string_view>
 
+#include "studio/http/bounded_file.h"
+
 namespace studio {
 
 // Static files are read synchronously on the server loop thread, so each is
@@ -84,23 +86,15 @@ StaticFileResult ReadStaticFile(const std::filesystem::path& root,
                                 std::string_view url,
                                 StaticFileOptions options = {});
 
-enum class BoundedFileStatus {
-  kOk,
-  kNotFound,
-  kTooLarge,
-};
-
-struct BoundedFileResult {
-  BoundedFileStatus status = BoundedFileStatus::kNotFound;
-  std::string body;
-};
+using BoundedFileStatus = studio::http::BoundedFileStatus;
+using BoundedFileResult = studio::http::BoundedFileResult;
 
 // Reads one regular non-symlink file up to `max_bytes` using O_NOFOLLOW +
-// O_NONBLOCK + fstat + bounded chunked reads, so symlinks, FIFOs, device nodes,
-// and growing files never escape confinement, hang, or allocate unbounded
-// memory (REQ-OPS-42, REQ-SAFE-35, REQ-DEV-56). Distinguishes kTooLarge (>
-// max_bytes, HTTP 413) from kNotFound (absent, symlink, non-regular, empty, or
-// unreadable, HTTP 404).
+// O_NONBLOCK + O_CLOEXEC + fstat + bounded chunked reads, so symlinks, FIFOs,
+// device nodes, and growing files never escape confinement, hang, or allocate
+// unbounded memory (REQ-OPS-42, REQ-SAFE-35, REQ-DEV-56). Distinguishes
+// kTooLarge (> max_bytes, HTTP 413) from kNotFound (absent, symlink,
+// non-regular, empty, or unreadable, HTTP 404).
 BoundedFileResult ReadBoundedRegularFileWithStatus(
     const std::filesystem::path& path, std::uintmax_t max_bytes);
 

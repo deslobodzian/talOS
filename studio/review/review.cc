@@ -12,6 +12,7 @@
 #include "nlohmann/json.hpp"
 #include "studio/bridge/json_format.h"
 #include "studio/bridge/static_files.h"
+#include "studio/http/loopback.h"
 #include "talOS/launcher/session_retention.h"
 #include "talOS/telemetry/frames.h"
 
@@ -21,34 +22,7 @@ namespace {
 namespace fs = std::filesystem;
 
 Response Error(int status, std::string message) {
-  return {status, "text/plain; charset=utf-8", std::move(message) + "\n"};
-}
-
-int Hex(char c) {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-  return -1;
-}
-
-bool Decode(std::string_view text, std::string& out) {
-  out.clear();
-  for (std::size_t i = 0; i < text.size(); ++i) {
-    const char c = text[i];
-    if (c == '+') {
-      out += ' ';
-    } else if (c != '%') {
-      out += c;
-    } else {
-      if (i + 2 >= text.size()) return false;
-      const int high = Hex(text[i + 1]);
-      const int low = Hex(text[i + 2]);
-      if (high < 0 || low < 0) return false;
-      out += static_cast<char>(high * 16 + low);
-      i += 2;
-    }
-  }
-  return true;
+  return studio::http::Plain(status, std::move(message));
 }
 
 bool ParseInt(std::string_view text, std::int64_t& out) {
@@ -203,23 +177,7 @@ bool ValidSessionId(std::string_view id) {
 
 bool ParseQuery(std::string_view query,
                 std::vector<std::pair<std::string, std::string>>& out) {
-  out.clear();
-  while (!query.empty()) {
-    const std::size_t amp = query.find('&');
-    const std::string_view part = query.substr(0, amp);
-    query = amp == std::string_view::npos ? std::string_view{}
-                                          : query.substr(amp + 1);
-    if (part.empty()) continue;
-    const std::size_t eq = part.find('=');
-    std::string key;
-    std::string value;
-    if (!Decode(part.substr(0, eq), key)) return false;
-    if (eq != std::string_view::npos && !Decode(part.substr(eq + 1), value)) {
-      return false;
-    }
-    out.emplace_back(std::move(key), std::move(value));
-  }
-  return true;
+  return studio::http::ParseQuery(query, out);
 }
 
 Review::Review(fs::path library, std::size_t cache_bytes)

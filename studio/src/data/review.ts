@@ -9,9 +9,10 @@
 // (data/types.ts), with an integer JSON number also accepted.
 
 import {AlertLevel} from '../generated/talos/telemetry/alert-level';
-import {parseDeclaredGraph, type DeclaredGraph} from '../system';
-import {parseManifest, type SessionManifest} from './manifest';
-import {MAX_SIM_SCENE_BYTES, parseSimScene, type SimSceneState} from './sim_scene';
+import {MAX_DECLARED_BYTES, parseDeclaredGraph, type DeclaredGraph} from '../system';
+import {fetchSimSceneFromUrl, isAbortError, readBoundedText} from './http';
+import {MAX_MANIFEST_BYTES, parseManifest, type SessionManifest} from './manifest';
+import type {SimSceneState} from './sim_scene';
 import type {ChannelInfo} from './types';
 import {bool as checkBool, nonNegInt as checkNonNegInt, record as checkRecord} from './validate';
 
@@ -420,7 +421,7 @@ export async function getBytes(fetchFn: FetchLike, url: string,
 }
 
 export function isAbort(e: unknown): boolean {
-  return !!e && typeof e === 'object' && (e as {name?: unknown}).name === 'AbortError';
+  return isAbortError(e);
 }
 
 export function errorMessage(e: unknown): string {
@@ -452,8 +453,11 @@ export async function fetchDeclared(server: string, id: string, fetchFn: FetchLi
   if (response.status === 404) return null;
   if (!response.ok) fail(`${url}: HTTP ${response.status}`);
   try {
-    return parseDeclaredGraph(await response.text());
+    const text = await readBoundedText(
+        response, MAX_DECLARED_BYTES, 'declared graph', {signal});
+    return parseDeclaredGraph(text);
   } catch (e) {
+    if (isAbort(e)) throw e;
     return fail(`${url}: ${errorMessage(e)}`);
   }
 }
@@ -477,8 +481,11 @@ export async function fetchManifest(
   if (response.status === 404) return {manifest: null, error: ''};
   if (!response.ok) return {manifest: null, error: `${url}: HTTP ${response.status}`};
   try {
-    return {manifest: parseManifest(await response.text()), error: ''};
+    const text = await readBoundedText(
+        response, MAX_MANIFEST_BYTES, 'session manifest', {signal});
+    return {manifest: parseManifest(text), error: ''};
   } catch (e) {
+    if (isAbort(e)) throw e;
     return {manifest: null, error: errorMessage(e)};
   }
 }
@@ -490,35 +497,12 @@ export async function fetchSimScene(
     server: string, id: string, fetchFn: FetchLike,
     signal?: AbortSignal): Promise<SimSceneState> {
   const url = reviewUrl(server, id, 'sim', 'scene.json');
-  let response: Response;
-  try {
-    response = await fetchFn(url, signal ? {signal} : undefined);
-  } catch (e) {
-    if (isAbort(e)) throw e;
-    return {scene: null, status: 'error', error: `${url}: ${errorMessage(e)}`};
-  }
-  if (response.status === 404) {
-    return {scene: null, status: 'absent', error: ''};
-  }
-  if (response.status === 413) {
-    return {scene: null, status: 'too_large', error: 'Sim scene exceeds 256 KiB limit'};
-  }
-  if (!response.ok) {
-    return {scene: null, status: 'error', error: `${url}: HTTP ${response.status}`};
-  }
-  const declaredSize = Number(response.headers?.get?.('content-length') ?? 0);
-  if (declaredSize > MAX_SIM_SCENE_BYTES) {
-    return {scene: null, status: 'too_large', error: 'Sim scene exceeds 256 KiB limit'};
-  }
-  try {
-    const text = await response.text();
-    if (text.length > MAX_SIM_SCENE_BYTES) {
-      return {scene: null, status: 'too_large', error: 'Sim scene exceeds 256 KiB limit'};
-    }
-    return {scene: parseSimScene(text), status: 'ready', error: ''};
-  } catch (e) {
-    return {scene: null, status: 'error', error: errorMessage(e)};
-  }
+  return fetchSimSceneFromUrl(url, {
+    fetchFn,
+    signal,
+    formatHttpError: status => `${url}: HTTP ${status}`,
+    formatNetworkError: e => `${url}: ${errorMessage(e)}`
+  });
 }
 
 // `origin` when the page was served by a review server (studio_review serves

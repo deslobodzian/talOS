@@ -12,6 +12,7 @@
 // already follow: a JSON number is a double, and a sequence counter or a
 // nanosecond timestamp loses precision past 2^53.
 
+import {bridgeHttpUrl} from './data/http';
 import {bool, boundedString, fail, flag, list, parsing, record} from './data/validate';
 
 export const MAX_SYSTEM_BYTES = 1 << 20;
@@ -601,19 +602,7 @@ function parseDiagnostic(value: unknown, where: string): DeclaredDiagnostic {
 // is not a WebSocket URL, which is not an error but an absence of anywhere to
 // ask.
 export function declaredUrl(socketUrl: string): string|null {
-  try {
-    const target = new URL(socketUrl);
-    if (target.protocol !== 'ws:' && target.protocol !== 'wss:') return null;
-    // ws and http are both special schemes, so the URL parser allows this
-    // swap; it keeps the host and port, which is the whole point.
-    target.protocol = target.protocol === 'wss:' ? 'https:' : 'http:';
-    target.pathname = '/declared.json';
-    target.search = '';
-    target.hash = '';
-    return target.toString();
-  } catch {
-    return null;
-  }
+  return bridgeHttpUrl(socketUrl, '/declared.json');
 }
 
 function parseCanBuses(root: Record<string, unknown>): string[] {

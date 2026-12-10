@@ -17,15 +17,13 @@
 #include <utility>
 #include <vector>
 
+#include "studio/http/loopback.h"
+
 namespace studio::auto_builder {
 
 struct WorkspaceState;
 
-struct Response {
-  int status = 200;
-  std::string content_type = "application/json; charset=utf-8";
-  std::string body;
-};
+using Response = studio::http::Response;
 
 struct Options {
   bool demo = false;

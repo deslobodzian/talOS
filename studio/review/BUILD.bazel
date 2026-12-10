@@ -28,6 +28,7 @@ cc_library(
     ],
     implementation_deps = [
         "//studio/bridge:json_format",
+        "//studio/http:files",
         "//talOS/configuration",
         "//talOS/events:events_log",
         "//talOS/hardware:codecs",
@@ -39,6 +40,7 @@ cc_library(
     ],
     deps = [
         "//studio/bridge:static_files",
+        "//studio/http:loopback",
         "//talOS/events:events_core",
         "//talOS/launcher:hardware_record",
         "//talOS/telemetry:channels",
@@ -57,6 +59,7 @@ cc_binary(
     visibility = ["//visibility:public"],
     deps = [
         ":review",
+        "//studio/http:uws_loopback",
         "@rules_cc//cc/runfiles",
         "@studio_usockets//:usockets",
         "@studio_uws//:uws",
@@ -153,9 +156,9 @@ cc_test(
     env = {"TALOS_STUDIO_REVIEW": "$(rlocationpath :studio_review)"},
     deps = [
         ":fixture",
+        "//studio/http:loopback_test_util",
         "@googletest//:gtest_main",
         "@nlohmann_json//:json",
-        "@rules_cc//cc/runfiles",
     ],
 )
 

@@ -46,6 +46,8 @@ cc_library(
     deps = [
         "//frc/trajectory",
         "//studio/bridge:static_files",
+        "//studio/http:files",
+        "//studio/http:loopback",
         "//talOS/configuration",
         "@nlohmann_json//:json",
     ],
@@ -67,6 +69,7 @@ cc_binary(
     visibility = ["//visibility:public"],
     deps = [
         ":auto_api",
+        "//studio/http:uws_loopback",
         "@rules_cc//cc/runfiles",
         "@studio_usockets//:usockets",
         "@studio_uws//:uws",
@@ -91,9 +94,9 @@ cc_test(
     visibility = ["//studio:__pkg__"],
     deps = [
         ":auto_api",
+        "//studio/http:loopback_test_util",
         "@googletest//:gtest_main",
         "@nlohmann_json//:json",
-        "@rules_cc//cc/runfiles",
     ],
 )
 
@@ -115,8 +118,8 @@ cc_test(
     visibility = ["//studio:__pkg__"],
     deps = [
         ":auto_api",
+        "//studio/http:loopback_test_util",
         "@googletest//:gtest_main",
         "@nlohmann_json//:json",
-        "@rules_cc//cc/runfiles",
     ],
 )

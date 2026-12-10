@@ -5,13 +5,12 @@ import {concatPages} from './encode';
 import {checkExportFormat, Coordinator, type Dictionary, dictionaryKey, exportPages, TelemetryDecoder, Timeline, type Snapshot} from './core';
 import {AlertTracker} from './data/alerts';
 import {graphStale} from './data/freshness';
+import {fetchSimSceneFromUrl, isAbortError, PayloadTooLargeError, readBoundedText} from './data/http';
 import {MAX_MANIFEST_BYTES, manifestUrl, parseManifest, type SessionManifest} from './data/manifest';
 import {isPiecesMessage, PiecesDecoder, PiecesHistory} from './data/pieces';
 import {
   EMPTY_SIM_SCENE_STATE,
   hasSimTelemetry,
-  MAX_SIM_SCENE_BYTES,
-  parseSimScene,
   simSceneUrl,
   type SimSceneState
 } from './data/sim_scene';
@@ -252,24 +251,27 @@ async function fetchDeclared(url: string, openGen: number, signal?: AbortSignal)
   let text: string;
   try {
     const response = await fetch(target, {cache: 'no-store', signal});
-    if (openGen !== openGeneration) return;
-    if (response.status === 404) return;
+    if (openGen !== openGeneration) {
+      void response.body?.cancel().catch(() => {});
+      return;
+    }
+    if (response.status === 404) {
+      void response.body?.cancel().catch(() => {});
+      return;
+    }
     if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
       declaredError = `Declared graph unavailable: HTTP ${response.status}`;
       postSystem();
       return;
     }
-    // Advisory, and checked before the body is read rather than after: the
-    // parser enforces the real bound, but there is no reason to hold a
-    // gigabyte in memory first to find out it was too big.
-    const declaredSize = Number(response.headers.get('content-length') ?? 0);
-    if (declaredSize > MAX_DECLARED_BYTES) {
-      declaredError = 'Invalid declared graph: document too large';
+    text = await readBoundedText(
+        response, MAX_DECLARED_BYTES, 'declared graph', {signal});
+  } catch (e) {
+    if (openGen === openGeneration && e instanceof PayloadTooLargeError) {
+      declaredError = e.message;
       postSystem();
-      return;
     }
-    text = await response.text();
-  } catch {
     return;
   }
   if (openGen !== openGeneration) return;
@@ -301,8 +303,12 @@ async function fetchManifest(url: string, openGen: number, signal?: AbortSignal)
   let text: string;
   try {
     const response = await fetch(target, {cache: 'no-store', signal});
-    if (openGen !== openGeneration) return;
+    if (openGen !== openGeneration) {
+      void response.body?.cancel().catch(() => {});
+      return;
+    }
     if (response.status === 404) {
+      void response.body?.cancel().catch(() => {});
       // "Not offered" is not a fault; it clears whatever the previous bridge
       // was serving.
       if (manifest !== null || manifestError !== '') {
@@ -314,18 +320,18 @@ async function fetchManifest(url: string, openGen: number, signal?: AbortSignal)
       return;
     }
     if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
       manifestError = `Session manifest unavailable: HTTP ${response.status}`;
       postManifest();
       return;
     }
-    const size = Number(response.headers.get('content-length') ?? 0);
-    if (size > MAX_MANIFEST_BYTES) {
-      manifestError = 'Invalid session manifest: document too large';
+    text = await readBoundedText(
+        response, MAX_MANIFEST_BYTES, 'session manifest', {signal});
+  } catch (e) {
+    if (openGen === openGeneration && e instanceof PayloadTooLargeError) {
+      manifestError = e.message;
       postManifest();
-      return;
     }
-    text = await response.text();
-  } catch {
     return;
   } finally {
     if (openGen === openGeneration) manifestInFlight = false;
@@ -358,73 +364,18 @@ async function fetchSimScene(url: string, openGen: number, signal?: AbortSignal)
     simScene = {scene: null, status: 'loading', error: ''};
     postSimScene();
   }
-  let text: string;
   try {
-    const response = await fetch(target, {cache: 'no-store', signal});
+    const state = await fetchSimSceneFromUrl(target, {cache: 'no-store', signal});
     if (openGen !== openGeneration) return;
-    if (response.status === 404) {
-      simScene = {scene: null, status: 'absent', error: ''};
-      postSimScene();
-      return;
-    }
-    if (response.status === 413) {
-      simScene = {
-        scene: null,
-        status: 'too_large',
-        error: 'Sim scene exceeds 256 KiB limit'
-      };
-      postSimScene();
-      return;
-    }
-    if (!response.ok) {
-      simScene = {
-        scene: null,
-        status: 'error',
-        error: `Sim scene unavailable: HTTP ${response.status}`
-      };
-      postSimScene();
-      return;
-    }
-    const size = Number(response.headers?.get?.('content-length') ?? 0);
-    if (size > MAX_SIM_SCENE_BYTES) {
-      simScene = {
-        scene: null,
-        status: 'too_large',
-        error: 'Sim scene exceeds 256 KiB limit'
-      };
-      postSimScene();
-      return;
-    }
-    text = await response.text();
+    simScene = state;
+    postSimScene();
   } catch (e) {
-    if (openGen !== openGeneration) return;
-    if (e && typeof e === 'object' && (e as {name?: unknown}).name === 'AbortError') return;
+    if (openGen !== openGeneration || isAbortError(e)) return;
     simScene = {scene: null, status: 'error', error: 'Sim scene request failed'};
     postSimScene();
-    return;
   } finally {
     if (openGen === openGeneration) simSceneInFlight = false;
   }
-  if (openGen !== openGeneration) return;
-  if (text.length > MAX_SIM_SCENE_BYTES) {
-    simScene = {
-      scene: null,
-      status: 'too_large',
-      error: 'Sim scene exceeds 256 KiB limit'
-    };
-    postSimScene();
-    return;
-  }
-  try {
-    simScene = {scene: parseSimScene(text), status: 'ready', error: ''};
-  } catch (e) {
-    simScene = {
-      scene: null,
-      status: 'error',
-      error: e instanceof Error ? e.message : String(e)
-    };
-  }
-  postSimScene();
 }
 
 function ingestSystem(text: string) {

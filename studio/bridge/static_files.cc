@@ -1,15 +1,11 @@
 #include "studio/bridge/static_files.h"
 
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
 #include <algorithm>
-#include <array>
-#include <cerrno>
 #include <cstddef>
 #include <system_error>
 #include <utility>
+
+#include "studio/http/bounded_file.h"
 
 namespace studio {
 namespace {
@@ -17,16 +13,6 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr std::size_t kAssetHashChars = 8;
-
-struct ScopedFd {
-  int fd{-1};
-  explicit ScopedFd(int descriptor) : fd(descriptor) {}
-  ~ScopedFd() {
-    if (fd >= 0) ::close(fd);
-  }
-  ScopedFd(const ScopedFd&) = delete;
-  ScopedFd& operator=(const ScopedFd&) = delete;
-};
 
 }  // namespace
 
@@ -121,84 +107,28 @@ StaticFileResult ReadStaticFile(const fs::path& root, std::string_view url,
     file = root / relative;
   }
 
-  // Open non-blocking (+ O_NOFOLLOW for kCanonical) and verify with fstat +
-  // bounded chunked reads so FIFOs, device nodes, TOCTOU symlink swaps, and
-  // growing files cannot hang the loop, escape confinement, or OOM.
-  int open_flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC;
-  if (options.containment == Containment::kCanonical) {
-    open_flags |= O_NOFOLLOW;
-  }
-  const ScopedFd opened{::open(file.c_str(), open_flags)};
-  if (opened.fd < 0) {
-    return {.status = 404};
-  }
-  struct stat sb {};
-  if (::fstat(opened.fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size < 0) {
-    return {.status = 404};
-  }
-  if (static_cast<std::uintmax_t>(sb.st_size) > options.max_bytes) {
+  const studio::http::BoundedFileResult read = studio::http::ReadBoundedFile(
+      file, options.max_bytes,
+      {.follow_symlinks = (options.containment == Containment::kLexical),
+       .allow_empty = true});
+  if (read.status == BoundedFileStatus::kTooLarge) {
     return {.status = 413};
   }
-  std::string body;
-  body.reserve(static_cast<std::size_t>(sb.st_size));
-  std::array<char, 8192> chunk{};
-  for (;;) {
-    const ssize_t got = ::read(opened.fd, chunk.data(), chunk.size());
-    if (got == 0) break;
-    if (got < 0) {
-      if (errno == EINTR) continue;
-      return {.status = 404};
-    }
-    const auto got_size = static_cast<std::size_t>(got);
-    if (static_cast<std::uintmax_t>(got_size) >
-        options.max_bytes - body.size()) {
-      return {.status = 413};
-    }
-    body.append(chunk.data(), got_size);
+  if (read.status != BoundedFileStatus::kOk) {
+    return {.status = 404};
   }
   return {
       .status = 200,
       .content_type = MimeType(file),
       .cache_control = CacheControl(relative),
-      .body = std::move(body),
+      .body = std::move(read.body),
   };
 }
 
 BoundedFileResult ReadBoundedRegularFileWithStatus(const fs::path& path,
                                                    std::uintmax_t max_bytes) {
-  std::error_code error;
-  const fs::file_status st = fs::symlink_status(path, error);
-  if (error || fs::is_symlink(st) || !fs::is_regular_file(st)) {
-    return {.status = BoundedFileStatus::kNotFound};
-  }
-  const ScopedFd file{
-      ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
-  if (file.fd < 0) return {.status = BoundedFileStatus::kNotFound};
-  struct stat sb {};
-  if (::fstat(file.fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size <= 0) {
-    return {.status = BoundedFileStatus::kNotFound};
-  }
-  if (static_cast<std::uintmax_t>(sb.st_size) > max_bytes) {
-    return {.status = BoundedFileStatus::kTooLarge};
-  }
-  std::string body;
-  body.reserve(static_cast<std::size_t>(sb.st_size));
-  std::array<char, 8192> chunk{};
-  for (;;) {
-    const ssize_t got = ::read(file.fd, chunk.data(), chunk.size());
-    if (got == 0) break;
-    if (got < 0) {
-      if (errno == EINTR) continue;
-      return {.status = BoundedFileStatus::kNotFound};
-    }
-    const auto got_size = static_cast<std::size_t>(got);
-    if (static_cast<std::uintmax_t>(got_size) > max_bytes - body.size()) {
-      return {.status = BoundedFileStatus::kTooLarge};
-    }
-    body.append(chunk.data(), got_size);
-  }
-  if (body.empty()) return {.status = BoundedFileStatus::kNotFound};
-  return {.status = BoundedFileStatus::kOk, .body = std::move(body)};
+  return studio::http::ReadBoundedFile(
+      path, max_bytes, {.follow_symlinks = false, .allow_empty = false});
 }
 
 std::optional<std::string> ReadBoundedRegularFile(const fs::path& path,

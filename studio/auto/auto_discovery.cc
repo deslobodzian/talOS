@@ -883,7 +883,7 @@ std::string ComputeConfigSha256(const WorkspaceState& state) {
     for (const auto& [k, v] : state.options.bundle_builder_env) {
       ::setenv(k.c_str(), v.c_str(), 1);
     }
-    ::dup2(wr.fd, STDOUT_FILENO);
+    ::dup2(wr.get(), STDOUT_FILENO);
     rd.reset();
     wr.reset();
     ::execv(argv[0], argv.data());
@@ -894,7 +894,7 @@ std::string ComputeConfigSha256(const WorkspaceState& state) {
   std::string out;
   char buf[kPipeReadBufBytes];
   while (true) {
-    const ssize_t n = ::read(rd.fd, buf, sizeof(buf));
+    const ssize_t n = ::read(rd.get(), buf, sizeof(buf));
     if (n < 0 && errno == EINTR) continue;
     if (n <= 0) break;
     out.append(buf, static_cast<std::size_t>(n));

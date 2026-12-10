@@ -30,18 +30,17 @@
 #include <vector>
 
 #include "studio/auto/auto_api.h"
-#include "studio/bridge/static_files.h"
+#include "studio/http/bounded_file.h"
+#include "studio/http/loopback.h"
+#include "studio/http/path_confinement.h"
 
 namespace studio::auto_builder {
 namespace {
 
 namespace fs = std::filesystem;
 
-constexpr std::string_view kLoopbackNames[] = {"127.0.0.1", "localhost",
-                                               "[::1]"};
 constexpr int kMinTcpPort = 1;
 constexpr int kMaxTcpPort = 65535;
-constexpr std::uint16_t kHttpDefaultPort = 80;
 constexpr std::size_t kMaxTargetBytes = 255;
 constexpr unsigned char kMinPrintableAscii = 0x20U;
 constexpr unsigned char kDelAscii = 0x7fU;
@@ -51,11 +50,8 @@ constexpr std::size_t kReadChunkBytes = 8192;
 constexpr int kHttpStatusOk = 200;
 constexpr int kHttpStatusRedirectMin = 300;
 constexpr int kHttpStatusRedirectMax = 400;
-constexpr int kHttpStatusBadRequest = 400;
 constexpr int kHttpStatusForbidden = 403;
-constexpr int kHttpStatusNotFound = 404;
 constexpr int kHttpStatusConflict = 409;
-constexpr int kHttpStatusPayloadTooLarge = 413;
 constexpr int kHttpStatusInternalError = 500;
 constexpr mode_t kRegularFileMode = 0644;
 constexpr std::size_t kHttpStatusCodeDigits = 3;
@@ -76,26 +72,6 @@ constexpr std::uint8_t kByteMask = 0xffU;
 constexpr std::uint32_t kNibbleMask = 0xfU;
 constexpr int kTopNibbleShift = 28;
 constexpr int kNibbleBits = 4;
-constexpr int kHexDigitBase = 10;
-
-int LoopbackPort(std::string_view text) {
-  for (const std::string_view name : kLoopbackNames) {
-    if (!text.starts_with(name) || text.size() <= name.size() + 1 ||
-        text[name.size()] != ':') {
-      continue;
-    }
-    const std::string_view digits = text.substr(name.size() + 1);
-    int port = -1;
-    const auto [end, error] =
-        std::from_chars(digits.data(), digits.data() + digits.size(), port);
-    if (error != std::errc{} || end != digits.data() + digits.size() ||
-        digits.front() == '0' || port < kMinTcpPort || port > kMaxTcpPort) {
-      return -1;
-    }
-    return port;
-  }
-  return -1;
-}
 
 int RemainingMs(std::chrono::steady_clock::time_point deadline) {
   const auto now = std::chrono::steady_clock::now();
@@ -118,7 +94,7 @@ Response JsonResponse(int status, const nlohmann::json& payload) {
 }
 
 Response PlainResponse(int status, std::string message) {
-  return {status, "text/plain; charset=utf-8", std::move(message) + "\n"};
+  return studio::http::Plain(status, std::move(message));
 }
 
 std::string ReadWholeFile(const fs::path& path) {
@@ -132,42 +108,13 @@ std::string ReadWholeFile(const fs::path& path) {
 std::optional<std::string> ReadRegularFileBounded(const fs::path& path,
                                                   std::size_t max_bytes,
                                                   std::string& out_error) {
-  const ScopedFd fd(::open(path.c_str(), O_RDONLY | O_NOFOLLOW));
-  if (fd.fd < 0) {
-    out_error = std::strerror(errno);
+  auto result = studio::http::ReadBoundedFile(
+      path, max_bytes, {.follow_symlinks = false, .allow_empty = true});
+  if (result.status != studio::http::BoundedFileStatus::kOk) {
+    out_error = std::move(result.error);
     return std::nullopt;
   }
-  struct stat st {};
-  if (::fstat(fd.fd, &st) != 0) {
-    out_error = std::strerror(errno);
-    return std::nullopt;
-  }
-  if (!S_ISREG(st.st_mode)) {
-    out_error = "not a regular file";
-    return std::nullopt;
-  }
-  if (st.st_size < 0 || static_cast<std::size_t>(st.st_size) > max_bytes) {
-    out_error = "file exceeds maximum allowed size";
-    return std::nullopt;
-  }
-  std::string out;
-  out.reserve(static_cast<std::size_t>(st.st_size));
-  char buf[kReadChunkBytes];
-  while (true) {
-    const ssize_t n = ::read(fd.fd, buf, sizeof(buf));
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      out_error = std::strerror(errno);
-      return std::nullopt;
-    }
-    if (n == 0) break;
-    if (out.size() + static_cast<std::size_t>(n) > max_bytes) {
-      out_error = "file exceeds maximum allowed size";
-      return std::nullopt;
-    }
-    out.append(buf, static_cast<std::size_t>(n));
-  }
-  return out;
+  return std::move(result.body);
 }
 
 std::string TrimCopy(std::string_view sv) {
@@ -233,80 +180,17 @@ std::string EscapeTomlString(std::string_view text) {
   return out;
 }
 
-std::string UrlDecode(std::string_view raw) {
-  std::string out;
-  out.reserve(raw.size());
-  for (std::size_t i = 0; i < raw.size(); ++i) {
-    const char c = raw[i];
-    if (c == '+') {
-      out.push_back(' ');
-    } else if (c == '%' && i + 2 < raw.size()) {
-      auto hex = [](char ch) -> int {
-        if (ch >= '0' && ch <= '9') return ch - '0';
-        if (ch >= 'a' && ch <= 'f') return ch - 'a' + kHexDigitBase;
-        if (ch >= 'A' && ch <= 'F') return ch - 'A' + kHexDigitBase;
-        return -1;
-      };
-      const int hi = hex(raw[i + 1]);
-      const int lo = hex(raw[i + 2]);
-      if (hi >= 0 && lo >= 0) {
-        out.push_back(static_cast<char>((hi << kNibbleBits) | lo));
-        i += 2;
-      } else {
-        out.push_back(c);
-      }
-    } else {
-      out.push_back(c);
-    }
-  }
-  return out;
-}
-
 std::optional<std::string> QueryParam(std::string_view query,
                                       std::string_view key) {
-  std::size_t pos = 0;
-  while (pos <= query.size()) {
-    const std::size_t amp = query.find('&', pos);
-    const std::string_view pair = amp == std::string_view::npos
-                                      ? query.substr(pos)
-                                      : query.substr(pos, amp - pos);
-    const std::size_t eq = pair.find('=');
-    const std::string_view k =
-        eq == std::string_view::npos ? pair : pair.substr(0, eq);
-    if (k == key) {
-      if (eq == std::string_view::npos) return std::string{};
-      return UrlDecode(pair.substr(eq + 1));
-    }
-    if (amp == std::string_view::npos) break;
-    pos = amp + 1;
-  }
-  return std::nullopt;
+  return studio::http::QueryParam(query, key);
 }
 
 bool PathStaysInsideDir(const fs::path& canonical_root,
                         const fs::path& candidate_abs) {
-  std::error_code ec;
-  const fs::path rel = candidate_abs.lexically_relative(canonical_root);
-  if (rel.empty() || rel.is_absolute()) return false;
-  fs::path current = canonical_root;
-  for (const fs::path& part : rel) {
-    const std::string s = part.string();
-    if (s.empty() || s == "." || s == "..") return false;
-    current /= part;
-    struct stat st {};
-    if (::lstat(current.c_str(), &st) == 0) {
-      if (S_ISLNK(st.st_mode)) return false;
-    } else if (errno != ENOENT) {
-      return false;
-    }
-  }
-  const fs::path parent_canon =
-      fs::weakly_canonical(candidate_abs.parent_path(), ec);
-  if (ec) return false;
-  const fs::path root_with_sep = canonical_root / "";
-  const fs::path parent_with_sep = parent_canon / "";
-  return parent_with_sep.generic_string().starts_with(
-      root_with_sep.generic_string());
+  return studio::http::ConfinePathUnderDir(
+             canonical_root, candidate_abs,
+             {.require_existing_regular_file = false})
+      .has_value();
 }
 
 AtomicWriteResult WriteFileAtomically(const fs::path& abs_target,
@@ -318,9 +202,10 @@ AtomicWriteResult WriteFileAtomically(const fs::path& abs_target,
       abs_target.parent_path() /
       ("." + abs_target.filename().string() + ".tmp." +
        std::to_string(::getpid()) + "." + std::to_string(++save_seq));
-  ScopedFd fd(::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW,
+  ScopedFd fd(::open(tmp_path.c_str(),
+                     O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
                      kRegularFileMode));
-  if (fd.fd < 0) {
+  if (!fd.valid()) {
     const int err = errno;
     const bool perm = IsPermissionErrno(err);
     return {false, perm ? kHttpStatusForbidden : kHttpStatusInternalError,
@@ -332,7 +217,7 @@ AtomicWriteResult WriteFileAtomically(const fs::path& abs_target,
   std::size_t written = 0;
   while (written < content.size()) {
     const ssize_t n =
-        ::write(fd.fd, content.data() + written, content.size() - written);
+        ::write(fd.get(), content.data() + written, content.size() - written);
     if (n < 0) {
       if (errno == EINTR) continue;
       const int err = errno;
@@ -346,7 +231,7 @@ AtomicWriteResult WriteFileAtomically(const fs::path& abs_target,
     }
     written += static_cast<std::size_t>(n);
   }
-  (void)::fsync(fd.fd);
+  (void)::fsync(fd.get());
   fd.reset();
 
   if (refuse_overwrite) {
@@ -384,19 +269,11 @@ AtomicWriteResult WriteFileAtomically(const fs::path& abs_target,
 // --- Public HTTP Host / Origin / Static helpers -----------------------------
 
 bool AllowedHost(std::string_view host, std::uint16_t port) {
-  if (port == kHttpDefaultPort &&
-      std::find(std::begin(kLoopbackNames), std::end(kLoopbackNames), host) !=
-          std::end(kLoopbackNames)) {
-    return true;
-  }
-  return LoopbackPort(host) == port;
+  return studio::http::AllowedHost(host, port);
 }
 
 std::string AllowedOrigin(std::string_view origin) {
-  constexpr std::string_view kScheme = "http://";
-  if (!origin.starts_with(kScheme)) return {};
-  return LoopbackPort(origin.substr(kScheme.size())) > 0 ? std::string{origin}
-                                                         : std::string{};
+  return studio::http::AllowedOrigin(origin);
 }
 
 bool IsJsonContentType(std::string_view content_type) {
@@ -421,19 +298,8 @@ std::string ExtractManifestTargetQuery(std::string_view query) {
 
 Response StaticFile(const fs::path& root, std::string_view url) {
   const std::string_view mapped =
-      (url == "/" || url == "/auto" || url == "/auto/") ? "/auto.html" : url;
-  const studio::StaticFileResult result = studio::ReadStaticFile(
-      root, mapped, {.containment = studio::Containment::kLexical});
-  switch (result.status) {
-    case kHttpStatusOk:
-      return {kHttpStatusOk, std::string{result.content_type}, result.body};
-    case kHttpStatusBadRequest:
-      return internal::PlainResponse(kHttpStatusBadRequest, "bad path");
-    case kHttpStatusPayloadTooLarge:
-      return internal::PlainResponse(kHttpStatusPayloadTooLarge, "too large");
-    default:
-      return internal::PlainResponse(kHttpStatusNotFound, "not found");
-  }
+      (url == "/auto" || url == "/auto/") ? "/" : url;
+  return studio::http::StaticFile(root, mapped, "/auto.html");
 }
 
 // --- FIPS 180-4 SHA-256 -----------------------------------------------------
@@ -616,12 +482,13 @@ RawManifestFetch FetchRobotManifestRaw(std::string_view target, int timeout_ms,
   for (addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
     internal::ScopedFd candidate(
         ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol));
-    if (candidate.fd < 0) continue;
-    const int flags = ::fcntl(candidate.fd, F_GETFL, 0);
-    if (flags < 0 || ::fcntl(candidate.fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+    if (!candidate.valid()) continue;
+    const int flags = ::fcntl(candidate.get(), F_GETFL, 0);
+    if (flags < 0 ||
+        ::fcntl(candidate.get(), F_SETFL, flags | O_NONBLOCK) < 0) {
       continue;
     }
-    const int rc = ::connect(candidate.fd, ai->ai_addr, ai->ai_addrlen);
+    const int rc = ::connect(candidate.get(), ai->ai_addr, ai->ai_addrlen);
     if (rc == 0) {
       sock.reset(candidate.release());
       break;
@@ -634,14 +501,14 @@ RawManifestFetch FetchRobotManifestRaw(std::string_view target, int timeout_ms,
           prc = 0;
           break;
         }
-        pollfd pfd{candidate.fd, POLLOUT, 0};
+        pollfd pfd{candidate.get(), POLLOUT, 0};
         prc = ::poll(&pfd, 1, rem);
       } while (prc < 0 && errno == EINTR);
       if (prc > 0) {
         int so_err = 0;
         socklen_t len = sizeof(so_err);
-        if (::getsockopt(candidate.fd, SOL_SOCKET, SO_ERROR, &so_err, &len) ==
-                0 &&
+        if (::getsockopt(candidate.get(), SOL_SOCKET, SO_ERROR, &so_err,
+                         &len) == 0 &&
             so_err == 0) {
           sock.reset(candidate.release());
           break;
@@ -659,7 +526,7 @@ RawManifestFetch FetchRobotManifestRaw(std::string_view target, int timeout_ms,
   }
   ::freeaddrinfo(res);
 
-  if (sock.fd < 0) {
+  if (!sock.valid()) {
     out.error = last_connect_err;
     return out;
   }
@@ -676,7 +543,7 @@ RawManifestFetch FetchRobotManifestRaw(std::string_view target, int timeout_ms,
         prc = 0;
         break;
       }
-      pollfd pfd{sock.fd, POLLOUT, 0};
+      pollfd pfd{sock.get(), POLLOUT, 0};
       prc = ::poll(&pfd, 1, rem);
     } while (prc < 0 && errno == EINTR);
     if (prc <= 0) {
@@ -686,7 +553,7 @@ RawManifestFetch FetchRobotManifestRaw(std::string_view target, int timeout_ms,
       return out;
     }
     const ssize_t n =
-        ::send(sock.fd, request.data() + sent, request.size() - sent, 0);
+        ::send(sock.get(), request.data() + sent, request.size() - sent, 0);
     if (n < 0) {
       if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
       out.error = std::string("send error: ") + std::strerror(errno);
@@ -704,7 +571,7 @@ RawManifestFetch FetchRobotManifestRaw(std::string_view target, int timeout_ms,
       out.error = "timed out reading manifest from " + std::string(target);
       return out;
     }
-    pollfd pfd{sock.fd, POLLIN, 0};
+    pollfd pfd{sock.get(), POLLIN, 0};
     const int prc = ::poll(&pfd, 1, rem);
     if (prc < 0) {
       if (errno == EINTR) continue;
@@ -715,7 +582,7 @@ RawManifestFetch FetchRobotManifestRaw(std::string_view target, int timeout_ms,
       out.error = "timed out reading manifest from " + std::string(target);
       return out;
     }
-    const ssize_t n = ::recv(sock.fd, chunk, sizeof(chunk), 0);
+    const ssize_t n = ::recv(sock.get(), chunk, sizeof(chunk), 0);
     if (n < 0) {
       if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
       out.error = std::string("recv error: ") + std::strerror(errno);

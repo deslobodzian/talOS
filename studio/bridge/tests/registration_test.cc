@@ -26,9 +26,9 @@
 #include <string_view>
 #include <vector>
 
-#include "rules_cc/cc/runfiles/runfiles.h"
 #include "sim/sim_generated.h"
 #include "sim/topics.h"
+#include "studio/http/loopback_test_util.h"
 #include "talOS/events/manifest.h"
 #include "talOS/introspection/registry.h"
 #include "talOS/process/realtime_outcome.h"
@@ -37,15 +37,15 @@
 namespace studio {
 namespace {
 
+using studio::http::testing::ResolveTestRunfile;
+using studio::http::testing::ScopedServerProcess;
+using studio::http::testing::SendLoopbackHttp;
+
 std::string BridgeBinary() {
-  std::string error;
-  std::unique_ptr<rules_cc::cc::runfiles::Runfiles> runfiles{
-      rules_cc::cc::runfiles::Runfiles::CreateForTest(BAZEL_CURRENT_REPOSITORY,
-                                                      &error)};
-  if (!runfiles) throw std::runtime_error(error);
-  const char* binary = std::getenv("TALOS_STUDIO_BRIDGE");
-  if (binary == nullptr) throw std::runtime_error("missing studio_bridge");
-  return runfiles->Rlocation(binary);
+  const std::filesystem::path binary =
+      ResolveTestRunfile("TALOS_STUDIO_BRIDGE");
+  if (binary.empty()) throw std::runtime_error("missing studio_bridge");
+  return binary.string();
 }
 
 int RunToExit(const std::vector<std::string>& args) {
@@ -65,44 +65,11 @@ int RunToExit(const std::vector<std::string>& args) {
 }
 
 std::string HttpGet(uint16_t port, std::string_view path) {
-  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-  if (fd < 0) throw std::runtime_error("socket failed");
-  struct timeval timeout {};
-  timeout.tv_sec = 5;
-  ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-  ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_port = htons(port);
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-    ::close(fd);
-    throw std::runtime_error("connect failed");
-  }
-  const std::string request = "GET " + std::string{path} +
-                              " HTTP/1.1\r\nHost: localhost\r\n"
-                              "Connection: close\r\n\r\n";
-  std::size_t sent = 0;
-  while (sent < request.size()) {
-    const ssize_t n =
-        ::send(fd, request.data() + sent, request.size() - sent, 0);
-    if (n <= 0) {
-      ::close(fd);
-      throw std::runtime_error("send failed");
-    }
-    sent += static_cast<std::size_t>(n);
-  }
-  std::string response;
-  char buffer[4096];
-  for (;;) {
-    const ssize_t n = ::recv(fd, buffer, sizeof(buffer), 0);
-    if (n < 0 && errno == EINTR) continue;
-    if (n <= 0) break;
-    response.append(buffer, static_cast<std::size_t>(n));
-  }
-  ::close(fd);
-  const std::size_t body = response.find("\r\n\r\n");
-  return body == std::string::npos ? std::string{} : response.substr(body + 4);
+  const auto reply = SendLoopbackHttp(
+      port,
+      {.method = "GET", .target = std::string{path}, .host = "localhost"});
+  if (reply.raw.empty()) throw std::runtime_error("loopback HTTP failed");
+  return reply.body;
 }
 
 std::optional<talos::introspect::NodeSnapshot> FindRow(pid_t pid) {
@@ -284,37 +251,13 @@ TEST(BridgeRegistration, RegistersAdvancesProgressAndDeduplicatesSystemJson) {
   EXPECT_EQ(RunToExit({binary, topic, "0", webroot, "--session-id"}), 2);
   EXPECT_EQ(RunToExit({binary, "--describe", "--session-id", "12345"}), 0);
 
-  int stdout_pipe[2]{-1, -1};
-  ASSERT_EQ(::pipe(stdout_pipe), 0);
-  const std::vector<std::string> args = {binary,         topic,    "0",
-                                         webroot,        "--host", "127.0.0.1",
-                                         "--session-id", "12345"};
-  std::vector<char*> argv;
-  argv.reserve(args.size() + 1);
-  for (const auto& arg : args) argv.push_back(const_cast<char*>(arg.c_str()));
-  argv.push_back(nullptr);
-
-  const pid_t pid = ::fork();
-  ASSERT_GE(pid, 0);
-  if (pid == 0) {
-    ::unsetenv("TALOS_REALTIME");
-    ::close(stdout_pipe[0]);
-    ::dup2(stdout_pipe[1], STDOUT_FILENO);
-    ::close(stdout_pipe[1]);
-    ::execv(argv[0], argv.data());
-    ::_exit(127);
-  }
-  ::close(stdout_pipe[1]);
-
-  std::string line;
-  char ch = '\0';
-  while (::read(stdout_pipe[0], &ch, 1) == 1) {
-    if (ch == '\n') break;
-    line.push_back(ch);
-  }
-  ::close(stdout_pipe[0]);
-  ASSERT_TRUE(line.starts_with("listening ")) << line;
-  const auto port = static_cast<uint16_t>(std::stoul(line.substr(10)));
+  ScopedServerProcess server;
+  ASSERT_TRUE(server.Start({.args = {binary, topic, "0", webroot, "--host",
+                                     "127.0.0.1", "--session-id", "12345"},
+                            .unset_env = {"TALOS_REALTIME"}}))
+      << server.listening_line();
+  const pid_t pid = server.pid();
+  const std::uint16_t port = server.port();
 
   const auto first = FindRow(pid);
   ASSERT_TRUE(first.has_value()) << "studio_bridge did not register a row";
@@ -390,10 +333,7 @@ TEST(BridgeRegistration, RegistersAdvancesProgressAndDeduplicatesSystemJson) {
   EXPECT_EQ(source["dropped"].get<std::string>(), "0") << body;
   EXPECT_EQ(source["sequence"].get<std::string>(), "0") << body;
 
-  ::kill(pid, SIGTERM);
-  int status = 0;
-  while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-  }
+  const int status = server.Stop();
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
   EXPECT_FALSE(FindRow(pid).has_value());
   std::filesystem::remove_all(webroot);
@@ -410,35 +350,12 @@ TEST(BridgeRegistration, StandaloneDoesNotRegisterARow) {
       ::testing::TempDir() + "/bridge_standalone_" + std::to_string(::getpid());
   std::filesystem::create_directories(webroot);
 
-  int stdout_pipe[2]{-1, -1};
-  ASSERT_EQ(::pipe(stdout_pipe), 0);
-  const std::vector<std::string> args = {binary,  topic,    "0",
-                                         webroot, "--host", "127.0.0.1"};
-  std::vector<char*> argv;
-  argv.reserve(args.size() + 1);
-  for (const auto& arg : args) argv.push_back(const_cast<char*>(arg.c_str()));
-  argv.push_back(nullptr);
-
-  const pid_t pid = ::fork();
-  ASSERT_GE(pid, 0);
-  if (pid == 0) {
-    ::close(stdout_pipe[0]);
-    ::dup2(stdout_pipe[1], STDOUT_FILENO);
-    ::close(stdout_pipe[1]);
-    ::execv(argv[0], argv.data());
-    ::_exit(127);
-  }
-  ::close(stdout_pipe[1]);
-
-  std::string line;
-  char ch = '\0';
-  while (::read(stdout_pipe[0], &ch, 1) == 1) {
-    if (ch == '\n') break;
-    line.push_back(ch);
-  }
-  ::close(stdout_pipe[0]);
-  ASSERT_TRUE(line.starts_with("listening ")) << line;
-  const auto port = static_cast<uint16_t>(std::stoul(line.substr(10)));
+  ScopedServerProcess server;
+  ASSERT_TRUE(server.Start(
+      {.args = {binary, topic, "0", webroot, "--host", "127.0.0.1"}}))
+      << server.listening_line();
+  const pid_t pid = server.pid();
+  const std::uint16_t port = server.port();
 
   EXPECT_FALSE(FindRow(pid).has_value())
       << "standalone studio_bridge must not claim a registry row";
@@ -459,10 +376,7 @@ TEST(BridgeRegistration, StandaloneDoesNotRegisterARow) {
   EXPECT_EQ(reported["session_id"].get<std::string>(), "0") << body;
   EXPECT_FALSE(FindRow(pid).has_value());
 
-  ::kill(pid, SIGTERM);
-  int status = 0;
-  while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-  }
+  const int status = server.Stop();
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
   std::filesystem::remove_all(webroot);
 }
@@ -584,42 +498,13 @@ TEST(BridgeRegistration, CliEqualsConfigAndIdleTimeoutAccepted) {
 
   // Normal startup accepts --config=<path> and --idle-timeout-s=<valid>.
   {
-    int stdout_pipe[2]{-1, -1};
-    ASSERT_EQ(::pipe(stdout_pipe), 0);
-    const std::vector<std::string> args = {binary,
-                                           topic,
-                                           "0",
-                                           dir,
-                                           "--config=" + config_file,
-                                           "--idle-timeout-s=20"};
-    std::vector<char*> argv;
-    argv.reserve(args.size() + 1);
-    for (const auto& arg : args) argv.push_back(const_cast<char*>(arg.c_str()));
-    argv.push_back(nullptr);
-    const pid_t pid = ::fork();
-    ASSERT_GE(pid, 0);
-    if (pid == 0) {
-      ::close(stdout_pipe[0]);
-      ::dup2(stdout_pipe[1], STDOUT_FILENO);
-      ::close(stdout_pipe[1]);
-      ::execv(argv[0], argv.data());
-      ::_exit(127);
-    }
-    ::close(stdout_pipe[1]);
-    std::string line;
-    char ch = '\0';
-    while (::read(stdout_pipe[0], &ch, 1) == 1) {
-      if (ch == '\n') break;
-      line.push_back(ch);
-    }
-    ::close(stdout_pipe[0]);
-    ASSERT_TRUE(line.starts_with("listening ")) << line;
-    const auto port = static_cast<uint16_t>(std::stoul(line.substr(10)));
-    EXPECT_FALSE(HttpGet(port, "/system.json").empty());
-    ::kill(pid, SIGTERM);
-    int status = 0;
-    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-    }
+    ScopedServerProcess server;
+    ASSERT_TRUE(server.Start(
+        {.args = {binary, topic, "0", dir, "--config=" + config_file,
+                  "--idle-timeout-s=20"}}))
+        << server.listening_line();
+    EXPECT_FALSE(HttpGet(server.port(), "/system.json").empty());
+    const int status = server.Stop();
     EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
   }
 
@@ -680,61 +565,22 @@ TEST(BridgeRegistration, RealtimeSchedulingHonorsEnvironmentAndSim) {
     SCOPED_TRACE(c.label);
     const std::string topic =
         "/test/telemetry/rt_" + std::to_string(::getpid());
-    std::vector<std::string> args = {binary,         topic,    "0",
-                                     webroot,        "--host", "127.0.0.1",
-                                     "--session-id", "12345"};
-    if (c.simulation) args.push_back("--sim");
-    std::vector<char*> argv;
-    argv.reserve(args.size() + 1);
-    for (const auto& arg : args) argv.push_back(const_cast<char*>(arg.c_str()));
-    argv.push_back(nullptr);
-
-    int stdout_pipe[2]{-1, -1};
-    ASSERT_EQ(::pipe(stdout_pipe), 0);
-    const pid_t pid = ::fork();
-    ASSERT_GE(pid, 0);
-    if (pid == 0) {
-      if (c.env_realtime != nullptr) {
-        ::setenv("TALOS_REALTIME", c.env_realtime, 1);
-      } else {
-        ::unsetenv("TALOS_REALTIME");
-      }
-      ::close(stdout_pipe[0]);
-      ::dup2(stdout_pipe[1], STDOUT_FILENO);
-      ::close(stdout_pipe[1]);
-      ::execv(argv[0], argv.data());
-      ::_exit(127);
+    studio::http::testing::ServerProcessOptions opts;
+    opts.args = {binary,      topic,          "0",    webroot, "--host",
+                 "127.0.0.1", "--session-id", "12345"};
+    if (c.simulation) opts.args.push_back("--sim");
+    if (c.env_realtime != nullptr) {
+      opts.set_env.emplace_back("TALOS_REALTIME", c.env_realtime);
+    } else {
+      opts.unset_env.emplace_back("TALOS_REALTIME");
     }
-    ::close(stdout_pipe[1]);
-
-    std::string line;
-    char ch = '\0';
-    while (::read(stdout_pipe[0], &ch, 1) == 1) {
-      if (ch == '\n') break;
-      line.push_back(ch);
-    }
-    ::close(stdout_pipe[0]);
-
-    struct ChildGuard {
-      pid_t pid;
-      bool reaped = false;
-      int stop() {
-        if (reaped || pid <= 0) return 0;
-        ::kill(pid, SIGTERM);
-        int status = 0;
-        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-        }
-        reaped = true;
-        return status;
-      }
-      ~ChildGuard() { stop(); }
-    } child{pid};
-
-    if (!line.starts_with("listening ")) {
-      child.stop();
-      ADD_FAILURE() << "bridge did not listen: " << line;
+    ScopedServerProcess child;
+    if (!child.Start(opts)) {
+      child.Stop();
+      ADD_FAILURE() << "bridge did not listen: " << child.listening_line();
       continue;
     }
+    const pid_t pid = child.pid();
 
     const auto row = FindRow(pid);
     ASSERT_TRUE(row.has_value()) << "studio_bridge did not register a row";
@@ -749,7 +595,7 @@ TEST(BridgeRegistration, RealtimeSchedulingHonorsEnvironmentAndSim) {
                 talos::process::RealtimeGrant::kNotRequested);
     }
 
-    const int status = child.stop();
+    const int status = child.Stop();
     EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     EXPECT_FALSE(FindRow(pid).has_value());
   }
@@ -774,50 +620,11 @@ TEST(BridgeRegistration, StandaloneRecoversFromUnlinkedAndReplacedRegistry) {
   alpha.emplace(talos::introspect::NodeRegistration::Identity{
       .name = "alpha", .session_id = 101});
 
-  int stdout_pipe[2]{-1, -1};
-  ASSERT_EQ(::pipe(stdout_pipe), 0);
-  const std::vector<std::string> args = {binary,  topic,    "0",
-                                         webroot, "--host", "127.0.0.1"};
-  std::vector<char*> argv;
-  argv.reserve(args.size() + 1);
-  for (const auto& arg : args) argv.push_back(const_cast<char*>(arg.c_str()));
-  argv.push_back(nullptr);
-
-  const pid_t pid = ::fork();
-  ASSERT_GE(pid, 0);
-  if (pid == 0) {
-    ::close(stdout_pipe[0]);
-    ::dup2(stdout_pipe[1], STDOUT_FILENO);
-    ::close(stdout_pipe[1]);
-    ::execv(argv[0], argv.data());
-    ::_exit(127);
-  }
-  ::close(stdout_pipe[1]);
-
-  struct ChildGuard {
-    pid_t pid;
-    bool reaped = false;
-    int stop() {
-      if (reaped || pid <= 0) return 0;
-      ::kill(pid, SIGTERM);
-      int status = 0;
-      while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-      }
-      reaped = true;
-      return status;
-    }
-    ~ChildGuard() { stop(); }
-  } child{pid};
-
-  std::string line;
-  char ch = '\0';
-  while (::read(stdout_pipe[0], &ch, 1) == 1) {
-    if (ch == '\n') break;
-    line.push_back(ch);
-  }
-  ::close(stdout_pipe[0]);
-  ASSERT_TRUE(line.starts_with("listening ")) << line;
-  const auto port = static_cast<std::uint16_t>(std::stoul(line.substr(10)));
+  ScopedServerProcess child;
+  ASSERT_TRUE(child.Start(
+      {.args = {binary, topic, "0", webroot, "--host", "127.0.0.1"}}))
+      << child.listening_line();
+  const std::uint16_t port = child.port();
 
   WsClient ws(port, "/telemetry");
   const auto wait_graph =
@@ -890,7 +697,7 @@ TEST(BridgeRegistration, StandaloneRecoversFromUnlinkedAndReplacedRegistry) {
   EXPECT_FALSE(GraphHasNode(http_gamma, "beta"));
 
   ws.close();
-  const int status = child.stop();
+  const int status = child.Stop();
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
   gamma.reset();
   talos::introspect::RegistryMapping::unlink();
@@ -918,69 +725,12 @@ TEST(BridgeRegistration, RefusalModeHonorsBudgetRetryWithoutBusySpin) {
     out << nlohmann::json{{"refused", true}, {"reason", reason}}.dump();
   }
 
-  int stdout_pipe[2]{-1, -1};
-  int stderr_pipe[2]{-1, -1};
-  ASSERT_EQ(::pipe(stdout_pipe), 0);
-  ASSERT_EQ(::pipe(stderr_pipe), 0);
-  const std::vector<std::string> args = {binary, topic, "0", dir,
-                                         "--refusal-file=" + refusal_file};
-  std::vector<char*> argv;
-  argv.reserve(args.size() + 1);
-  for (const auto& arg : args) argv.push_back(const_cast<char*>(arg.c_str()));
-  argv.push_back(nullptr);
-
-  const pid_t pid = ::fork();
-  ASSERT_GE(pid, 0);
-  if (pid == 0) {
-    ::close(stdout_pipe[0]);
-    ::close(stderr_pipe[0]);
-    ::dup2(stdout_pipe[1], STDOUT_FILENO);
-    ::dup2(stderr_pipe[1], STDERR_FILENO);
-    ::close(stdout_pipe[1]);
-    ::close(stderr_pipe[1]);
-    ::execv(argv[0], argv.data());
-    ::_exit(127);
-  }
-  ::close(stdout_pipe[1]);
-  ::close(stderr_pipe[1]);
-
-  struct ChildGuard {
-    pid_t pid;
-    int stderr_fd;
-    bool reaped = false;
-    std::string stderr_text;
-    int stop() {
-      if (reaped || pid <= 0) return 0;
-      ::kill(pid, SIGTERM);
-      if (stderr_fd >= 0) {
-        char buf[4096];
-        for (;;) {
-          const ssize_t n = ::read(stderr_fd, buf, sizeof(buf));
-          if (n < 0 && errno == EINTR) continue;
-          if (n <= 0) break;
-          stderr_text.append(buf, static_cast<std::size_t>(n));
-        }
-        ::close(stderr_fd);
-        stderr_fd = -1;
-      }
-      int status = 0;
-      while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-      }
-      reaped = true;
-      return status;
-    }
-    ~ChildGuard() { stop(); }
-  } child{pid, stderr_pipe[0]};
-
-  std::string line;
-  char ch = '\0';
-  while (::read(stdout_pipe[0], &ch, 1) == 1) {
-    if (ch == '\n') break;
-    line.push_back(ch);
-  }
-  ::close(stdout_pipe[0]);
-  ASSERT_TRUE(line.starts_with("listening ")) << line;
-  const auto port = static_cast<std::uint16_t>(std::stoul(line.substr(10)));
+  ScopedServerProcess child;
+  ASSERT_TRUE(child.Start(
+      {.args = {binary, topic, "0", dir, "--refusal-file=" + refusal_file},
+       .capture_stderr = true}))
+      << child.listening_line();
+  const std::uint16_t port = child.port();
 
   // Sequentially connect and close /drive to exhaust the refusal drive slot
   // burst (64,000 B per slot, ~20 summaries of ~3.2 KiB each; up to 90 covers
@@ -1014,19 +764,20 @@ TEST(BridgeRegistration, RefusalModeHonorsBudgetRetryWithoutBusySpin) {
   EXPECT_TRUE(got_heartbeat);
   ws.close();
 
-  const int status = child.stop();
+  const int status = child.Stop();
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  const std::string& stderr_text = child.stderr_output();
   const std::string_view marker = "deadline_wakes=";
-  const std::size_t pos = child.stderr_text.find(marker);
-  ASSERT_NE(pos, std::string::npos) << child.stderr_text;
+  const std::size_t pos = stderr_text.find(marker);
+  ASSERT_NE(pos, std::string::npos) << stderr_text;
   std::uint64_t deadline_wakes = 0;
-  const char* begin = child.stderr_text.data() + pos + marker.size();
-  const char* end = child.stderr_text.data() + child.stderr_text.size();
+  const char* begin = stderr_text.data() + pos + marker.size();
+  const char* end = stderr_text.data() + stderr_text.size();
   const auto [parsed_end, error] = std::from_chars(begin, end, deadline_wakes);
-  ASSERT_EQ(error, std::errc{}) << child.stderr_text;
-  ASSERT_GT(parsed_end, begin) << child.stderr_text;
+  ASSERT_EQ(error, std::errc{}) << stderr_text;
+  ASSERT_GT(parsed_end, begin) << stderr_text;
   EXPECT_LT(deadline_wakes, 100u)
-      << "refusal mode deadline timer busy-spun: " << child.stderr_text;
+      << "refusal mode deadline timer busy-spun: " << stderr_text;
 
   std::filesystem::remove_all(dir);
 }

@@ -26,62 +26,28 @@
 #include <vector>
 
 #include "nlohmann/json.hpp"
-#include "rules_cc/cc/runfiles/runfiles.h"
+#include "studio/http/loopback_test_util.h"
 #include "studio/review/testdata/fixture.h"
 
 namespace {
 
 using nlohmann::json;
+using studio::http::testing::LoopbackHttpReply;
+using studio::http::testing::ResolveTestRunfile;
+using studio::http::testing::ScopedServerProcess;
+using studio::http::testing::SendLoopbackHttp;
+using studio::http::testing::SendRawLoopbackHttp;
+using studio::http::testing::TestRunfilesEnvVars;
 
-struct Reply {
-  int status{0};
-  std::string headers;
-  std::string body;
-};
+using Reply = LoopbackHttpReply;
 
-// One GET over a fresh connection (the server closes nothing, so the body
-// is read by its Content-Length), with Host `host` (by default this server's
-// 127.0.0.1:<port>) and any `headers` ("Name: value\r\n" each).
 Reply Get(std::uint16_t port, const std::string& target,
           const std::string& host = "", const std::string& headers = "") {
-  const int fd = socket(AF_INET, SOCK_STREAM, 0);
-  sockaddr_in address{};
-  address.sin_family = AF_INET;
-  address.sin_port = htons(port);
-  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  Reply reply;
-  if (connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof address) != 0) {
-    close(fd);
-    return reply;
-  }
-  const std::string request =
-      "GET " + target + " HTTP/1.1\r\nHost: " +
-      (host.empty() ? "127.0.0.1:" + std::to_string(port) : host) + "\r\n" +
-      headers + "\r\n";
-  (void)!write(fd, request.data(), request.size());
-  std::string data;
-  char buffer[65536];
-  std::size_t header_end = std::string::npos;
-  std::size_t length = 0;
-  while (true) {
-    const ssize_t n = read(fd, buffer, sizeof buffer);
-    if (n < 0 && errno == EINTR) continue;
-    if (n <= 0) break;
-    data.append(buffer, static_cast<std::size_t>(n));
-    if (header_end == std::string::npos) {
-      header_end = data.find("\r\n\r\n");
-      if (header_end == std::string::npos) continue;
-      const auto at = data.find("Content-Length: ");
-      length = at < header_end ? std::stoul(data.substr(at + 16)) : 0;
-    }
-    if (data.size() >= header_end + 4 + length) break;
-  }
-  close(fd);
-  if (header_end == std::string::npos) return reply;
-  reply.status = std::stoi(data.substr(9, 3));
-  reply.headers = data.substr(0, header_end);
-  reply.body = data.substr(header_end + 4, length);
-  return reply;
+  return SendLoopbackHttp(port, {.method = "GET",
+                                 .target = target,
+                                 .host = host,
+                                 .extra_headers = headers,
+                                 .keep_alive = true});
 }
 
 class HttpTest : public testing::Test {
@@ -96,52 +62,27 @@ class HttpTest : public testing::Test {
     studio::review::testing::WriteFixtureSession(directory_ + "/s1");
     studio::review::testing::WriteFixtureSession(directory_ + "/s2");
     std::filesystem::remove(directory_ + "/s2/manifest.json");
-    std::string error;
-    std::unique_ptr<rules_cc::cc::runfiles::Runfiles> runfiles(
-        rules_cc::cc::runfiles::Runfiles::CreateForTest(
-            BAZEL_CURRENT_REPOSITORY, &error));
-    ASSERT_NE(runfiles, nullptr) << error;
-    const char* server = std::getenv("TALOS_STUDIO_REVIEW");
-    if (server == nullptr) FAIL() << "TALOS_STUDIO_REVIEW is not set";
-    const std::string binary = runfiles->Rlocation(server);
-    int out[2];
-    ASSERT_EQ(pipe(out), 0);
-    child_ = fork();
-    if (child_ == 0) {
-      // The server finds the built Studio it serves at "/" in these
-      // runfiles, as it finds its own under bazel run.
-      for (const auto& [name, value] : runfiles->EnvVars()) {
-        setenv(name.c_str(), value.c_str(), 1);
-      }
-      dup2(out[1], STDOUT_FILENO);
-      close(out[0]);
-      execl(binary.c_str(), binary.c_str(), "--library", directory_.c_str(),
-            "--port", "0", static_cast<char*>(nullptr));
-      _exit(127);
-    }
-    close(out[1]);
-    // The first line, once listening; EOF if it exits first.
-    FILE* stream = fdopen(out[0], "r");
-    char line[256] = {};
-    ASSERT_NE(fgets(line, sizeof line, stream), nullptr);
-    fclose(stream);
-    listening_ = line;
-    const auto colon = listening_.rfind(':');
-    ASSERT_NE(colon, std::string::npos) << listening_;
-    port_ =
-        static_cast<std::uint16_t>(std::stoul(listening_.substr(colon + 1)));
+    const std::filesystem::path binary =
+        ResolveTestRunfile("TALOS_STUDIO_REVIEW");
+    ASSERT_FALSE(binary.empty()) << "TALOS_STUDIO_REVIEW is not set";
+    // The server finds the built Studio it serves at "/" in these
+    // runfiles, as it finds its own under bazel run.
+    ASSERT_TRUE(server_.Start(
+        {.args = {binary.string(), "--library", directory_, "--port", "0"},
+         .set_env = TestRunfilesEnvVars()}))
+        << server_.listening_line();
+    child_ = server_.pid();
+    listening_ = server_.listening_line();
+    port_ = server_.port();
   }
 
   void TearDown() override {
-    if (child_ > 0) {
-      kill(child_, SIGTERM);
-      while (waitpid(child_, nullptr, 0) < 0 && errno == EINTR) {
-      }
-    }
+    (void)server_.Stop();
     std::filesystem::remove_all(directory_);
   }
 
   std::string directory_;
+  ScopedServerProcess server_;
   pid_t child_{-1};
   std::string listening_;
   std::uint16_t port_{0};
@@ -249,28 +190,9 @@ TEST_F(HttpTest, ServesSimSceneAndRejectsOversizedOrNonGet) {
             std::string::npos);
 
   // Non-GET rejected with 405 Method Not Allowed and Allow: GET.
-  const int fd = socket(AF_INET, SOCK_STREAM, 0);
-  ASSERT_GE(fd, 0);
-  sockaddr_in address{};
-  address.sin_family = AF_INET;
-  address.sin_port = htons(port_);
-  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  ASSERT_EQ(connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof address),
-            0);
-  const std::string post =
-      "POST /review/s1/sim/scene.json HTTP/1.1\r\nHost: 127.0.0.1:" +
-      std::to_string(port_) + "\r\nConnection: close\r\n\r\n";
-  ASSERT_EQ(write(fd, post.data(), post.size()),
-            static_cast<ssize_t>(post.size()));
-  std::string reply;
-  char buffer[4096];
-  for (;;) {
-    const ssize_t n = read(fd, buffer, sizeof buffer);
-    if (n < 0 && errno == EINTR) continue;
-    if (n <= 0) break;
-    reply.append(buffer, static_cast<std::size_t>(n));
-  }
-  close(fd);
+  const std::string reply = SendRawLoopbackHttp(
+      port_, "POST /review/s1/sim/scene.json HTTP/1.1\r\nHost: 127.0.0.1:" +
+                 std::to_string(port_) + "\r\nConnection: close\r\n\r\n");
   EXPECT_EQ(reply.rfind("HTTP/1.1 405 ", 0), 0u) << reply;
   EXPECT_NE(reply.find("Allow: GET\r\n"), std::string::npos) << reply;
   EXPECT_NE(reply.find("Cache-Control: no-store\r\n"), std::string::npos)
@@ -331,27 +253,7 @@ TEST_F(HttpTest, AllowsOnlyLoopbackOrigins) {
 // REQ-OPS-41
 TEST_F(HttpTest, RejectsHttpSmugglingDuplicateOriginAndNonGetMethods) {
   const auto send_raw = [this](const std::string& raw) {
-    const int fd = socket(AF_INET, SOCK_STREAM, 0);
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(port_);
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    std::string data;
-    if (connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof address) !=
-        0) {
-      close(fd);
-      return data;
-    }
-    (void)!write(fd, raw.data(), raw.size());
-    char buffer[8192];
-    for (;;) {
-      const ssize_t n = read(fd, buffer, sizeof buffer);
-      if (n < 0 && errno == EINTR) continue;
-      if (n <= 0) break;
-      data.append(buffer, static_cast<std::size_t>(n));
-    }
-    close(fd);
-    return data;
+    return SendRawLoopbackHttp(port_, raw);
   };
   const std::string host = "127.0.0.1:" + std::to_string(port_);
 
@@ -823,60 +725,21 @@ TEST(HttpListen, RefusesAPortAnotherListenerHolds) {
   const std::string library =
       testing::TempDir() + "/review_listen_" + std::to_string(getpid());
   std::filesystem::create_directories(library);
-  std::string error;
-  std::unique_ptr<rules_cc::cc::runfiles::Runfiles> runfiles(
-      rules_cc::cc::runfiles::Runfiles::CreateForTest(BAZEL_CURRENT_REPOSITORY,
-                                                      &error));
-  ASSERT_NE(runfiles, nullptr) << error;
-  const char* server = std::getenv("TALOS_STUDIO_REVIEW");
-  ASSERT_NE(server, nullptr) << "TALOS_STUDIO_REVIEW is not set";
-  const std::string binary = runfiles->Rlocation(server);
-  int out[2];
-  int err[2];
-  ASSERT_EQ(pipe(out), 0);
-  ASSERT_EQ(pipe(err), 0);
-  const pid_t child = fork();
-  if (child == 0) {
-    for (const auto& [name, value] : runfiles->EnvVars()) {
-      setenv(name.c_str(), value.c_str(), 1);
-    }
-    dup2(out[1], STDOUT_FILENO);
-    dup2(err[1], STDERR_FILENO);
-    close(out[0]);
-    close(err[0]);
-    close(holder);
-    execl(binary.c_str(), binary.c_str(), "--library", library.c_str(),
-          "--port", port.c_str(), static_cast<char*>(nullptr));
-    _exit(127);
-  }
-  close(out[1]);
-  close(err[1]);
-  // A server that listens prints its line and runs on; one refused exits,
-  // and the line is EOF.
-  FILE* stream = fdopen(out[0], "r");
-  char line[256] = {};
-  const bool listened = fgets(line, sizeof line, stream) != nullptr;
-  fclose(stream);
-  if (listened) kill(child, SIGTERM);
-  int status = 0;
-  while (waitpid(child, &status, 0) < 0 && errno == EINTR) {
-  }
-  std::string messages;
-  char buffer[4096];
-  for (;;) {
-    const ssize_t n = read(err[0], buffer, sizeof buffer);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      break;
-    }
-    if (n == 0) break;
-    messages.append(buffer, static_cast<std::size_t>(n));
-  }
-  close(err[0]);
+  const std::filesystem::path binary =
+      ResolveTestRunfile("TALOS_STUDIO_REVIEW");
+  ASSERT_FALSE(binary.empty()) << "TALOS_STUDIO_REVIEW is not set";
+  ScopedServerProcess server;
+  const bool listened = server.Start(
+      {.args = {binary.string(), "--library", library, "--port", port},
+       .set_env = TestRunfilesEnvVars(),
+       .capture_stderr = true});
+  const int status = listened ? server.Stop() : server.Wait();
+  const std::string& messages = server.stderr_output();
   close(holder);
   std::filesystem::remove_all(library);
 
-  EXPECT_FALSE(listened) << "listened beside the holder: " << line;
+  EXPECT_FALSE(listened) << "listened beside the holder: "
+                         << server.listening_line();
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) != 0) << status;
   EXPECT_NE(messages.find("cannot listen on 127.0.0.1:" + port),
             std::string::npos)
@@ -894,79 +757,33 @@ TEST(HttpCli, CacheMbDefaultValidOverrideAndInvalidRefusals) {
   std::filesystem::create_directories(library);
   studio::review::testing::WriteFixtureSession(library + "/s1");
 
-  std::string error;
-  std::unique_ptr<rules_cc::cc::runfiles::Runfiles> runfiles(
-      rules_cc::cc::runfiles::Runfiles::CreateForTest(BAZEL_CURRENT_REPOSITORY,
-                                                      &error));
-  ASSERT_NE(runfiles, nullptr) << error;
-  const char* server = std::getenv("TALOS_STUDIO_REVIEW");
-  ASSERT_NE(server, nullptr) << "TALOS_STUDIO_REVIEW is not set";
-  const std::string binary = runfiles->Rlocation(server);
+  const std::filesystem::path binary =
+      ResolveTestRunfile("TALOS_STUDIO_REVIEW");
+  ASSERT_FALSE(binary.empty()) << "TALOS_STUDIO_REVIEW is not set";
+  const auto env = TestRunfilesEnvVars();
 
   const auto run_server = [&](const std::vector<std::string>& extra_args,
                               bool expect_start, std::string* stderr_out) {
-    int out[2];
-    int err[2];
-    ASSERT_EQ(pipe(out), 0);
-    ASSERT_EQ(pipe(err), 0);
-    const pid_t child = fork();
-    if (child == 0) {
-      for (const auto& [name, value] : runfiles->EnvVars()) {
-        setenv(name.c_str(), value.c_str(), 1);
-      }
-      dup2(out[1], STDOUT_FILENO);
-      dup2(err[1], STDERR_FILENO);
-      close(out[0]);
-      close(out[1]);
-      close(err[0]);
-      close(err[1]);
-      std::vector<const char*> argv{binary.c_str(), "--library",
-                                    library.c_str(), "--port", "0"};
-      for (const std::string& arg : extra_args) argv.push_back(arg.c_str());
-      argv.push_back(nullptr);
-      execv(binary.c_str(), const_cast<char* const*>(argv.data()));
-      _exit(127);
-    }
-    close(out[1]);
-    close(err[1]);
-    FILE* stream = fdopen(out[0], "r");
-    char line[256] = {};
-    const bool listened = fgets(line, sizeof line, stream) != nullptr;
-    fclose(stream);
+    std::vector<std::string> args{binary.string(), "--library", library,
+                                  "--port", "0"};
+    args.insert(args.end(), extra_args.begin(), extra_args.end());
+    ScopedServerProcess server;
+    const bool listened = server.Start(
+        {.args = std::move(args), .set_env = env, .capture_stderr = true});
+    int status = 0;
     if (expect_start) {
       ASSERT_TRUE(listened) << "server exited before listening";
-      const std::string listening = line;
-      const auto colon = listening.rfind(':');
-      ASSERT_NE(colon, std::string::npos) << listening;
-      const auto port =
-          static_cast<std::uint16_t>(std::stoul(listening.substr(colon + 1)));
-      const Reply reply = Get(port, "/review/sessions.json");
+      const Reply reply = Get(server.port(), "/review/sessions.json");
       EXPECT_EQ(reply.status, 200) << reply.headers;
-      kill(child, SIGTERM);
-    } else if (listened) {
-      kill(child, SIGTERM);
-    }
-    int status = 0;
-    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {
-    }
-    std::string stderr_text;
-    char buffer[4096];
-    for (;;) {
-      const ssize_t n = read(err[0], buffer, sizeof buffer);
-      if (n < 0) {
-        if (errno == EINTR) continue;
-        break;
-      }
-      if (n == 0) break;
-      stderr_text.append(buffer, static_cast<std::size_t>(n));
-    }
-    close(err[0]);
-    if (!expect_start) {
-      EXPECT_FALSE(listened) << "listened on invalid args: " << line;
+      status = server.Stop();
+    } else {
+      status = listened ? server.Stop() : server.Wait();
+      EXPECT_FALSE(listened)
+          << "listened on invalid args: " << server.listening_line();
       EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 2)
-          << "status=" << status << " stderr=" << stderr_text;
+          << "status=" << status << " stderr=" << server.stderr_output();
     }
-    if (stderr_out != nullptr) *stderr_out = std::move(stderr_text);
+    if (stderr_out != nullptr) *stderr_out = server.stderr_output();
   };
 
   // Default (flag omitted) and valid overrides (0 and 16 MiB) start and serve.

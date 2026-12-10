@@ -31,6 +31,7 @@
 #include "studio/bridge/pieces.h"
 #include "studio/bridge/system.h"
 #include "studio/bridge/telemetry.h"
+#include "studio/http/bounded_file.h"
 #include "talOS/hardware/sim_rings.h"
 #include "talOS/introspection/registry.h"
 #include "talOS/rtms/rtms.h"
@@ -42,7 +43,6 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr int kMaxPortNumber = 65535;
-constexpr std::size_t kReadChunkBytes = 8192;
 constexpr int kMaxPiecesReadAttempts = 4;
 constexpr unsigned kMaxQueuePagesPerPass = 256;
 constexpr int kMaxWakeArmAttempts = 3;
@@ -61,14 +61,14 @@ bool LoopbackPortHeld(int port) {
   if (port <= 0 || port > kMaxPortNumber) return false;
   const auto probe = [](int family, const sockaddr* address, socklen_t length) {
     const ScopedFd fd{::socket(family, SOCK_STREAM, 0)};
-    if (fd.fd < 0) return false;
+    if (!fd.valid()) return false;
     if (family == AF_INET6) {
       const int v6only = 1;
-      ::setsockopt(fd.fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof v6only);
+      ::setsockopt(fd.get(), IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof v6only);
     }
     const int reuse = 1;
-    ::setsockopt(fd.fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof reuse);
-    return ::bind(fd.fd, address, length) != 0 && errno == EADDRINUSE;
+    ::setsockopt(fd.get(), SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof reuse);
+    return ::bind(fd.get(), address, length) != 0 && errno == EADDRINUSE;
   };
   sockaddr_in v4{};
   v4.sin_family = AF_INET;
@@ -92,52 +92,12 @@ int OpenShmReadOnly(const std::string& segment) {
   return fd;
 }
 
-// Reads one regular file up to `max_bytes` using O_NONBLOCK + fstat + bounded
-// chunked reads so FIFOs, device nodes, and growing files cannot block the
-// loop thread or allocate unbounded memory.
-BoundedReadStatus ReadBoundedFile(const fs::path& path,
-                                  std::uintmax_t max_bytes, std::string& out) {
-  out.clear();
-  if (path.empty()) return BoundedReadStatus::kNotFound;
-  int raw_fd = -1;
-  do {
-    raw_fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-  } while (raw_fd < 0 && errno == EINTR);
-  const ScopedFd opened{raw_fd};
-  if (opened.fd < 0) return BoundedReadStatus::kNotFound;
-  struct stat sb {};
-  if (::fstat(opened.fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size < 0) {
-    return BoundedReadStatus::kNotFound;
-  }
-  if (static_cast<std::uintmax_t>(sb.st_size) > max_bytes) {
-    return BoundedReadStatus::kTooLarge;
-  }
-  out.reserve(static_cast<std::size_t>(sb.st_size));
-  std::array<char, kReadChunkBytes> chunk{};
-  for (;;) {
-    const ssize_t got = ::read(opened.fd, chunk.data(), chunk.size());
-    if (got == 0) break;
-    if (got < 0) {
-      if (errno == EINTR) continue;
-      out.clear();
-      return BoundedReadStatus::kNotFound;
-    }
-    const auto got_size = static_cast<std::size_t>(got);
-    if (static_cast<std::uintmax_t>(got_size) > max_bytes - out.size()) {
-      out.clear();
-      return BoundedReadStatus::kTooLarge;
-    }
-    out.append(chunk.data(), got_size);
-  }
-  return BoundedReadStatus::kOk;
-}
-
 std::string ReadManifest(const std::string& path) {
-  std::string out;
-  if (ReadBoundedFile(path, kMaxManifestBytes, out) != BoundedReadStatus::kOk) {
+  auto result = studio::http::ReadBoundedFile(path, kMaxManifestBytes);
+  if (result.status != studio::http::BoundedFileStatus::kOk) {
     return {};
   }
-  return out;
+  return std::move(result.body);
 }
 
 // The id of the segment the shared-memory name `segment` holds now, or
@@ -145,15 +105,15 @@ std::string ReadManifest(const std::string& path) {
 // it. Maps only the header, read-only, and keeps nothing open.
 std::optional<std::uint64_t> SegmentId(const std::string& segment) {
   const ScopedFd opened{OpenShmReadOnly(segment)};
-  if (opened.fd < 0) return std::nullopt;
+  if (!opened.valid()) return std::nullopt;
   std::optional<std::uint64_t> id;
   struct stat status {};
   // A segment still being sized is shorter than its header; mapping past
   // its end would fault on the first read.
-  if (::fstat(opened.fd, &status) == 0 &&
+  if (::fstat(opened.get(), &status) == 0 &&
       status.st_size >= static_cast<off_t>(sizeof(RTMSHeader))) {
     void* mapped = ::mmap(nullptr, sizeof(RTMSHeader), PROT_READ, MAP_SHARED,
-                          opened.fd, 0);
+                          opened.get(), 0);
     if (mapped != MAP_FAILED) {
       const auto* header = static_cast<const RTMSHeader*>(mapped);
       if (header->magic.load(std::memory_order_acquire) == kRtmsMagic) {
@@ -428,13 +388,13 @@ void Bridge::refresh_drive_summary() {
 
 void Bridge::sync_registry() {
   const ScopedFd before{OpenShmReadOnly(registry_segment)};
-  if (before.fd < 0) {
+  if (!before.valid()) {
     registry.reset();
     registry_identity.reset();
     return;
   }
   struct stat before_stat {};
-  if (::fstat(before.fd, &before_stat) != 0) {
+  if (::fstat(before.get(), &before_stat) != 0) {
     registry.reset();
     registry_identity.reset();
     return;
@@ -450,7 +410,7 @@ void Bridge::sync_registry() {
     return;
   }
 
-  // Reopen while `before.fd` pins the observed inode so an unlink+recreate
+  // Reopen while `before` pins the observed inode so an unlink+recreate
   // cannot recycle (st_dev, st_ino) underneath RegistryReader::open().
   registry.reset();
   registry_identity.reset();
@@ -461,7 +421,7 @@ void Bridge::sync_registry() {
   if (!current.valid()) return;
   const ScopedFd after{OpenShmReadOnly(registry_segment)};
   struct stat after_stat {};
-  if (after.fd >= 0 && ::fstat(after.fd, &after_stat) == 0 &&
+  if (after.valid() && ::fstat(after.get(), &after_stat) == 0 &&
       RegistryIdentity{after_stat.st_dev, after_stat.st_ino} == current) {
     registry_identity = current;
   }

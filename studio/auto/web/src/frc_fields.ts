@@ -1,59 +1,34 @@
 // Official top-down FRC season field images (MIT-licensed assets from
 // `//frc/fields:images`, bundled offline under `./fields/<year>.png`).
-// Single pixel-scale catalog matching `frc/fields/catalog.json`; field lengths
-// and widths derive directly from `width_px / pixels_per_m - 2 * margin_m`.
+// Imported statically from the single source of truth `frc/fields/catalog.json`
+// and inlined by Vite at build time (zero runtime fetch); field lengths and
+// widths derive directly from `width_px / pixels_per_m - 2 * margin_m`.
 
+import fieldCatalog from '../../../../frc/fields/catalog.json';
 import type {FieldDimensions, FrcFieldPreset} from './types';
 
-export const FRC_FIELD_PRESETS: readonly FrcFieldPreset[] = [
-  {
-    year: 2026,
-    label: 'FRC 2026',
-    url: './fields/2026.png',
-    width_px: 3508,
-    height_px: 1814,
-    pixels_per_m: 200.0,
-    margin_m: 0.5,
-  },
-  {
-    year: 2025,
-    label: 'FRC 2025',
-    url: './fields/2025.png',
-    width_px: 3510,
-    height_px: 1610,
-    pixels_per_m: 200.0,
-    margin_m: 0.0,
-  },
-  {
-    year: 2024,
-    label: 'FRC 2024',
-    url: './fields/2024.png',
-    width_px: 3256,
-    height_px: 1616,
-    pixels_per_m: 196.85,
-    margin_m: 0.0,
-  },
-  {
-    year: 2023,
-    label: 'FRC 2023',
-    url: './fields/2023.png',
-    width_px: 3256,
-    height_px: 1578,
-    pixels_per_m: 196.85,
-    margin_m: 0.0,
-  },
-  {
-    year: 2022,
-    label: 'FRC 2022',
-    url: './fields/2022.png',
-    width_px: 3240,
-    height_px: 1620,
-    pixels_per_m: 196.85,
-    margin_m: 0.0,
-  },
-];
+interface CatalogFieldEntry {
+  year: number;
+  file: string;
+  width_px: number;
+  height_px: number;
+  pixels_per_m: number;
+  margin_m: number;
+}
 
-export const DEFAULT_FRC_YEAR = 2026;
+export const FRC_FIELD_PRESETS: readonly FrcFieldPreset[] = (
+  fieldCatalog.fields as readonly CatalogFieldEntry[]
+).map(entry => ({
+  year: entry.year,
+  label: `FRC ${entry.year}`,
+  url: `./fields/${entry.file}`,
+  width_px: entry.width_px,
+  height_px: entry.height_px,
+  pixels_per_m: entry.pixels_per_m,
+  margin_m: entry.margin_m,
+}));
+
+export const DEFAULT_FRC_YEAR = FRC_FIELD_PRESETS[0]?.year ?? 2026;
 const AUTO_MATCH_TOLERANCE_M = 0.25;
 
 export function fieldPresetDimensionsM(preset: FrcFieldPreset): FieldDimensions {

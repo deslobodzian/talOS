@@ -99,6 +99,7 @@
 #include <utility>
 #include <vector>
 
+#include "studio/http/loopback.h"
 #include "studio/review/series_cache.h"
 #include "studio/review/session.h"
 
@@ -145,11 +146,7 @@ inline constexpr std::uintmax_t kMaxManifestBytes = std::uintmax_t{4} << 20;
 // (REQ-DEV-56): 256 KiB.
 inline constexpr std::uintmax_t kMaxSimSceneBytes = std::uintmax_t{256} << 10;
 
-struct Response {
-  int status{200};
-  std::string content_type{"application/json"};
-  std::string body;
-};
+using Response = studio::http::Response;
 
 // Whether `id` can name a session directory of a library: one path segment
 // of letters, digits, '_', '-' and '.', not starting with '.', so it never
