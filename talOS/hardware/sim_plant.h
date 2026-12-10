@@ -88,7 +88,7 @@ inline void ValidatePlantPerturbations(const PlantPerturbations& p,
     message.append(context);
     message.append(": ");
     message.append(detail);
-    throw std::invalid_argument(std::move(message));
+    throw std::invalid_argument(message);
   };
   if (!std::isfinite(p.friction_scale) || !(p.friction_scale > 0.0)) {
     refuse("friction_scale must be finite and positive");

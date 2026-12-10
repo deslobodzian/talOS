@@ -101,9 +101,9 @@ std::optional<fs::path> ConfinePathUnderDir(const fs::path& root,
   // Resolve the unnormalized `path` through the OS so a symlink followed by
   // ".." (e.g. `symlink_dir/../file`) cannot silently collapse away before
   // symlink resolution and escape `canonical_root`.
-  const fs::path resolved = StripTrailingSlash(
-      options.require_existing_regular_file ? fs::canonical(path, ec)
-                                            : fs::weakly_canonical(path, ec));
+  fs::path resolved = StripTrailingSlash(options.require_existing_regular_file
+                                             ? fs::canonical(path, ec)
+                                             : fs::weakly_canonical(path, ec));
   if (ec || resolved.empty()) return std::nullopt;
 
   const fs::path resolved_rel = resolved.lexically_relative(canonical_root);

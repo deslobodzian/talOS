@@ -1099,7 +1099,8 @@ TEST(ProcessTest, SignalsBlockedBlocksChildThreadsAndRestoresOnUnwind) {
     });
     worker.join();
     throw 1;
-  } catch (int) {
+  } catch (int value) {
+    EXPECT_EQ(value, 1);
   }
 
   EXPECT_TRUE(child_saw_usr1_blocked);

@@ -107,7 +107,7 @@ StaticFileResult ReadStaticFile(const fs::path& root, std::string_view url,
     file = root / relative;
   }
 
-  const studio::http::BoundedFileResult read = studio::http::ReadBoundedFile(
+  studio::http::BoundedFileResult read = studio::http::ReadBoundedFile(
       file, options.max_bytes,
       {.follow_symlinks = (options.containment == Containment::kLexical),
        .allow_empty = true});

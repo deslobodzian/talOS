@@ -57,6 +57,9 @@ constexpr int kHttpStatusInternalError = 500;
 constexpr mode_t kRegularFileMode = 0644;
 constexpr std::size_t kHttpStatusCodeDigits = 3;
 constexpr std::size_t kHttpHeaderTerminatorBytes = 4;
+constexpr std::size_t kTomlEscapeReservePadBytes = 4;
+constexpr unsigned int kNibbleMask = 0xfU;
+constexpr int kNibbleBits = 4;
 
 int RemainingMs(std::chrono::steady_clock::time_point deadline) {
   const auto now = std::chrono::steady_clock::now();
@@ -141,7 +144,7 @@ std::string FormatFixed(double value, int precision) {
 std::string EscapeTomlString(std::string_view text) {
   static constexpr char kHexDigits[] = "0123456789abcdef";
   std::string out;
-  out.reserve(text.size() + kWordBytes);
+  out.reserve(text.size() + kTomlEscapeReservePadBytes);
   for (const char c : text) {
     const auto uc = static_cast<unsigned char>(c);
     if (c == '\\') {
