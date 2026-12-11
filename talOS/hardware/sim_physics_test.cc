@@ -29,6 +29,10 @@ namespace {
 
 using sim::PhysicsSimBackend;
 
+constexpr double kTauRad = 2.0 * std::numbers::pi;
+constexpr std::array<const char*, 4> kSwerveCornerNames{
+    "front_left", "front_right", "back_left", "back_right"};
+
 MotorConfig TestMotor(uint16_t id, const char* name, int can_id) {
   MotorConfig m;
   m.id = id;
@@ -36,6 +40,24 @@ MotorConfig TestMotor(uint16_t id, const char* name, int can_id) {
   m.can_id = can_id;
   m.bus = "rio";
   return m;  // Zero gains: honesty checks rely on the missing-gain default.
+}
+
+SensorConfig CancoderSensor(uint16_t id, const std::string& name, int can_id,
+                            bool inverted = false, double offset_rot = 0.0,
+                            const char* bus = "rio") {
+  SensorConfig s{id, name, SensorKind::kCANcoder, can_id, bus};
+  s.inverted = inverted;
+  s.offset_rot = offset_rot;
+  return s;
+}
+
+SensorConfig PigeonSensor(uint16_t id, const std::string& name, int can_id,
+                          bool inverted = false, double offset_rot = 0.0,
+                          const char* bus = "rio") {
+  SensorConfig s{id, name, SensorKind::kPigeon2, can_id, bus};
+  s.inverted = inverted;
+  s.offset_rot = offset_rot;
+  return s;
 }
 
 Config SingleMotorConfig() {
@@ -47,11 +69,35 @@ Config SingleMotorConfig() {
 }
 
 MotorRequest Duty(uint16_t id, double demand) {
-  MotorRequest r;
-  r.id = id;
-  r.mode = Mode::kDutyCycle;
-  r.demand = demand;
-  return r;
+  return {id, Mode::kDutyCycle, 0, demand, 0.0};
+}
+
+MotorRequest Voltage(uint16_t id, double volts) {
+  return {id, Mode::kVoltage, 0, volts, 0.0};
+}
+
+MotorRequest TorqueCurrent(uint16_t id, double amps) {
+  return {id, Mode::kTorqueCurrent, 0, amps, 0.0};
+}
+
+MotorRequest VelocityReq(uint16_t id, double rps) {
+  return {id, Mode::kVelocity, 0, rps, 0.0};
+}
+
+MotorRequest PositionReq(uint16_t id, double rot) {
+  return {id, Mode::kPosition, 0, rot, 0.0};
+}
+
+MotorRequest MotionMagicReq(uint16_t id, double rot, double ff = 0.0) {
+  return {id, Mode::kMotionMagic, 0, rot, ff};
+}
+
+std::array<MotorRequest, kMaxMotors> FourDriveVoltageCmd(double volts) {
+  std::array<MotorRequest, kMaxMotors> cmd{};
+  for (std::size_t i = 0; i < 4; ++i) {
+    cmd[2 * i] = Voltage(static_cast<uint16_t>(2 * i + 1), volts);
+  }
+  return cmd;
 }
 
 // Deterministic stepping through the Backend boundary: each Read advances
@@ -88,6 +134,29 @@ LastDriven StepUntilNeutral(Backend& backend, State& s, uint64_t& now_us,
                 << " steps";
   return last;
 }
+
+struct PhysicsRig {
+  PhysicsSimBackend backend;
+  State state{};
+  uint64_t now_us = 0;
+
+  explicit PhysicsRig(sim::PhysicsOptions options = {}) : backend{options} {}
+  bool Configure(const Config& cfg) { return backend.Configure(cfg); }
+  bool Apply(MotorRequest req) {
+    return backend.Apply(std::array<MotorRequest, 1>{req});
+  }
+  bool Apply(std::span<const MotorRequest> reqs) { return backend.Apply(reqs); }
+  void Step(int steps, uint64_t step_us = 5000) {
+    StepBackend(backend, state, now_us, step_us, steps);
+  }
+  bool ReadAt(uint64_t sample_time_us) {
+    state.sample_time_us = sample_time_us;
+    return backend.Read(state);
+  }
+  LastDriven UntilNeutral(std::size_t i, int max_steps) {
+    return StepUntilNeutral(backend, state, now_us, i, max_steps);
+  }
+};
 
 TEST(SimMotorDiagnostics, AmbientAndEffortPlaceholdersAcrossNeutral) {
   auto cfg = SingleMotorConfig();
@@ -134,8 +203,7 @@ TEST(SimGravity, ClosedLoopUsesSelectedSlotAndMechanismAngle) {
       EXPECT_DOUBLE_EQ(volts, 3.5);
       cfg.slots[1].gravity_type = GravityType::kArmCosine;
       ASSERT_TRUE(sim::DriveVoltage(req, cfg, position, 0.0, 12.0, volts));
-      EXPECT_NEAR(volts, 0.5 + 3.0 * std::cos(position * 2.0 * std::acos(-1.0)),
-                  1e-12);
+      EXPECT_NEAR(volts, 0.5 + 3.0 * std::cos(position * kTauRad), 1e-12);
     }
     req.slot = 0;
     double volts = 0.0;
@@ -422,36 +490,26 @@ TEST(SimMotorDiagnostics, StatorCurrentIsTheWindingModel) {
     cfg.motors[0].stator_limit_a = 1000.0;  // above stall: unclamped
     cfg.motors[0].supply_limit_a = 1000.0;
     cfg.motors[0].motor_type.value = c.type;
-    PhysicsSimBackend backend;
-    ASSERT_TRUE(backend.Configure(cfg));
-    std::array<MotorRequest, 1> command{{{1, Mode::kVoltage, 0, 1.0, 0.0}}};
-    ASSERT_TRUE(backend.Apply(command));
-    State s{};
-    s.motor_count = 1;
-    uint64_t now_us = 0;
-    StepBackend(backend, s, now_us, 5000, 1);  // the first Read: at rest
-    EXPECT_NEAR(s.motors[0].stator_current_a, c.stall_a / 12.0, 1e-9);
-    command[0].demand = 6.0;
-    ASSERT_TRUE(backend.Apply(command));
-    StepBackend(backend, s, now_us, 5000, 400);  // 2 s: free speed for 6 V
-    EXPECT_NEAR(s.motors[0].stator_current_a, 0.0, 0.01 * c.stall_a);
-    command[0].demand = 12.0;
-    ASSERT_TRUE(backend.Apply(command));
-    StepBackend(backend, s, now_us, 1, 1);  // 1 us later: still that speed
-    EXPECT_NEAR(s.motors[0].stator_current_a, c.stall_a / 2.0,
+    PhysicsRig rig;
+    ASSERT_TRUE(rig.Configure(cfg));
+    ASSERT_TRUE(rig.Apply(Voltage(1, 1.0)));
+    rig.Step(1);  // the first Read: at rest
+    EXPECT_NEAR(rig.state.motors[0].stator_current_a, c.stall_a / 12.0, 1e-9);
+    ASSERT_TRUE(rig.Apply(Voltage(1, 6.0)));
+    rig.Step(400);  // 2 s: free speed for 6 V
+    EXPECT_NEAR(rig.state.motors[0].stator_current_a, 0.0, 0.01 * c.stall_a);
+    ASSERT_TRUE(rig.Apply(Voltage(1, 12.0)));
+    rig.Step(1, 1);  // 1 us later: still that speed
+    EXPECT_NEAR(rig.state.motors[0].stator_current_a, c.stall_a / 2.0,
                 0.01 * c.stall_a);
   }
   auto cfg = SingleMotorConfig();
   cfg.motors[0].stator_limit_a = 80.0;
-  PhysicsSimBackend backend;
-  ASSERT_TRUE(backend.Configure(cfg));
-  std::array<MotorRequest, 1> command{{{1, Mode::kVoltage, 0, 12.0, 0.0}}};
-  ASSERT_TRUE(backend.Apply(command));
-  State s{};
-  s.motor_count = 1;
-  uint64_t now_us = 0;
-  StepBackend(backend, s, now_us, 5000, 1);
-  EXPECT_NEAR(s.motors[0].stator_current_a, 80.0, 1e-9);
+  PhysicsRig rig;
+  ASSERT_TRUE(rig.Configure(cfg));
+  ASSERT_TRUE(rig.Apply(Voltage(1, 12.0)));
+  rig.Step(1);
+  EXPECT_NEAR(rig.state.motors[0].stator_current_a, 80.0, 1e-9);
 }
 
 // A soft limit is no stop: a motor driven into it goes neutral there, as the
@@ -466,25 +524,21 @@ TEST(SimMotorDiagnostics, MotorAtASoftLimitIsNeutralNotStalled) {
   cfg.motors[0].soft_limits = true;
   cfg.motors[0].reverse_limit_rot = -1.0;
   cfg.motors[0].forward_limit_rot = 1.0;
-  PhysicsSimBackend backend;
-  ASSERT_TRUE(backend.Configure(cfg));
-  std::array<MotorRequest, 1> command{{{1, Mode::kVoltage, 0, 1.0, 0.0}}};
-  ASSERT_TRUE(backend.Apply(command));
-  State s{};
-  s.motor_count = 1;
-  uint64_t now_us = 0;
-  StepBackend(backend, s, now_us, 5000, 400);  // 2 s at ~8 rps: at the limit
-  EXPECT_GT(s.motors[0].position_rot, 1.0);
-  EXPECT_DOUBLE_EQ(s.motors[0].velocity_rps, 0.0);  // brake: at rest
-  EXPECT_DOUBLE_EQ(s.motors[0].voltage, 0.0);
-  EXPECT_DOUBLE_EQ(s.motors[0].stator_current_a, 0.0);
+  PhysicsRig rig;
+  ASSERT_TRUE(rig.Configure(cfg));
+  ASSERT_TRUE(rig.Apply(Voltage(1, 1.0)));
+  rig.Step(400);  // 2 s at ~8 rps: at the limit
+  EXPECT_GT(rig.state.motors[0].position_rot, 1.0);
+  EXPECT_DOUBLE_EQ(rig.state.motors[0].velocity_rps, 0.0);  // brake: at rest
+  EXPECT_DOUBLE_EQ(rig.state.motors[0].voltage, 0.0);
+  EXPECT_DOUBLE_EQ(rig.state.motors[0].stator_current_a, 0.0);
 
   cfg.motors[0].reverse_limit_rot = 1.5;
   cfg.motors[0].forward_limit_rot = 2.0;
-  PhysicsSimBackend outside;
+  PhysicsRig outside;
   ASSERT_TRUE(outside.Configure(cfg));
-  StepBackend(outside, s, now_us, 5000, 1);
-  EXPECT_DOUBLE_EQ(s.motors[0].position_rot, 0.0);
+  outside.Step(1);
+  EXPECT_DOUBLE_EQ(outside.state.motors[0].position_rot, 0.0);
 }
 
 // A torque-current demand passes that stator current through the winding at
@@ -502,37 +556,30 @@ TEST(SimMotorDiagnostics, TorqueCurrentAcceleratesToTheVoltageCeiling) {
     cfg.motors[0].foc = true;
     cfg.motors[0].max_torque_current_a = 5.0;
     cfg.motors[0].max_voltage = 4.0;
-    PhysicsSimBackend backend;
-    ASSERT_TRUE(backend.Configure(cfg));
-    std::array<MotorRequest, 1> command{
-        {{1, Mode::kTorqueCurrent, 0, 8.0, 0.0}}};
-    ASSERT_TRUE(backend.Apply(command));
-    State s{};
-    s.motor_count = 1;
-    uint64_t now_us = 0;
-    StepBackend(backend, s, now_us, 5000, 1);  // At rest: clamped to 5 A.
-    EXPECT_NEAR(s.motors[0].stator_current_a, 5.0, 1e-9);
-    command[0].demand = 2.0;
-    ASSERT_TRUE(backend.Apply(command));
-    StepBackend(backend, s, now_us, 5000, 200);  // 1 s: still accelerating
-    EXPECT_GT(s.motors[0].velocity_rps, 1.0);
-    EXPECT_LT(s.motors[0].velocity_rps, 30.0);
-    EXPECT_GT(s.motors[0].stator_current_a, 1.5);
-    EXPECT_LE(s.motors[0].stator_current_a, 2.0 + 1e-9);
-    StepBackend(backend, s, now_us, 5000, 800);  // 5 s: at the 4 V ceiling
+    PhysicsRig rig;
+    ASSERT_TRUE(rig.Configure(cfg));
+    ASSERT_TRUE(rig.Apply(TorqueCurrent(1, 8.0)));
+    rig.Step(1);  // At rest: clamped to 5 A.
+    EXPECT_NEAR(rig.state.motors[0].stator_current_a, 5.0, 1e-9);
+    ASSERT_TRUE(rig.Apply(TorqueCurrent(1, 2.0)));
+    rig.Step(200);  // 1 s: still accelerating
+    EXPECT_GT(rig.state.motors[0].velocity_rps, 1.0);
+    EXPECT_LT(rig.state.motors[0].velocity_rps, 30.0);
+    EXPECT_GT(rig.state.motors[0].stator_current_a, 1.5);
+    EXPECT_LE(rig.state.motors[0].stator_current_a, 2.0 + 1e-9);
+    rig.Step(800);  // 5 s: at the 4 V ceiling
     const double ceiling_rps = 4.0 / 12.0 * 100.0;
-    const double vel_at_ceiling = s.motors[0].velocity_rps;
+    const double vel_at_ceiling = rig.state.motors[0].velocity_rps;
     EXPECT_NEAR(vel_at_ceiling, ceiling_rps, 0.01 * ceiling_rps);
-    EXPECT_NEAR(s.motors[0].voltage, 4.0, 1e-9);
-    EXPECT_LE(s.motors[0].stator_current_a, 2.0 + 1e-9);
-    command[0].demand = 0.0;
-    ASSERT_TRUE(backend.Apply(command));
-    StepBackend(backend, s, now_us, 5000, 200);  // 1 s of zero stator current
+    EXPECT_NEAR(rig.state.motors[0].voltage, 4.0, 1e-9);
+    EXPECT_LE(rig.state.motors[0].stator_current_a, 2.0 + 1e-9);
+    ASSERT_TRUE(rig.Apply(TorqueCurrent(1, 0.0)));
+    rig.Step(200);  // 1 s of zero stator current
     // At 0 A electromagnetic torque, only no-load drag slows the rotor slightly
     // (rather than braking to 0 as Neutral() does on a brake-mode motor).
-    EXPECT_GT(s.motors[0].velocity_rps, 0.85 * vel_at_ceiling);
-    EXPECT_LT(s.motors[0].velocity_rps, vel_at_ceiling);
-    EXPECT_NEAR(s.motors[0].stator_current_a, 0.0, 1e-9);
+    EXPECT_GT(rig.state.motors[0].velocity_rps, 0.85 * vel_at_ceiling);
+    EXPECT_LT(rig.state.motors[0].velocity_rps, vel_at_ceiling);
+    EXPECT_NEAR(rig.state.motors[0].stator_current_a, 0.0, 1e-9);
   }
 }
 
@@ -545,9 +592,9 @@ TEST(SimMotorDiagnostics, TorqueCurrentAcceleratesToTheVoltageCeiling) {
 TEST(SimMotorDiagnostics, PushedConfigKeepsTheLocalMotorType) {
   auto local = SingleMotorConfig();  // 80 A stator limit: 1 V stays under it
   local.motors[0].motor_type.value = MotorType::kKrakenX44;
-  PhysicsSimBackend backend;
-  backend.SetLocalMotorTypes(local);  // as sim_gateway does from its parse
-  Gateway gateway{backend, 1};
+  PhysicsRig rig;
+  rig.backend.SetLocalMotorTypes(local);  // as sim_gateway does from its parse
+  Gateway gateway{rig.backend, 1};
   ASSERT_TRUE(gateway.Reconfigure(local));
   auto pushed = local;
   pushed.motors[0].max_voltage = 11.0;  // differs: Configure runs again
@@ -555,55 +602,45 @@ TEST(SimMotorDiagnostics, PushedConfigKeepsTheLocalMotorType) {
   ASSERT_TRUE(DeserializeConfig(SerializeConfig(pushed), wire));
   ASSERT_EQ(wire.motors[0].motor_type.value, MotorType::kKrakenX60);
   ASSERT_TRUE(gateway.Reconfigure(wire));
-  std::array<MotorRequest, 1> command{{{1, Mode::kVoltage, 0, 1.0, 0.0}}};
-  ASSERT_TRUE(backend.Apply(command));
-  State s{};
-  s.motor_count = 1;
-  uint64_t now_us = 0;
-  StepBackend(backend, s, now_us, 5000, 1);  // the first Read: at rest
-  EXPECT_NEAR(s.motors[0].stator_current_a, 275.0 / 12.0, 1e-9);
+  ASSERT_TRUE(rig.Apply(Voltage(1, 1.0)));
+  rig.Step(1);  // the first Read: at rest
+  EXPECT_NEAR(rig.state.motors[0].stator_current_a, 275.0 / 12.0, 1e-9);
 }
 
 // Voltage ramps the mechanism rather than snapping it to demand; position
 // integrates velocity.
 TEST(SimBelievability, VoltageRampsMechanismAndPositionIntegrates) {
-  PhysicsSimBackend backend;
-  ASSERT_TRUE(backend.Configure(SingleMotorConfig()));
-  std::array<MotorRequest, kMaxMotors> cmd{};
-  cmd[0] = Duty(1, 0.5);
-  ASSERT_TRUE(backend.Apply(cmd));
-  State s{};
-  uint64_t now_us = 0;
+  PhysicsRig rig;
+  ASSERT_TRUE(rig.Configure(SingleMotorConfig()));
+  ASSERT_TRUE(rig.Apply(Duty(1, 0.5)));
   // Two Reads: the first establishes the timestamp (dt = 0), the second
   // advances one 5 ms step, which only starts the ramp.
-  StepBackend(backend, s, now_us, 5000, 2);
-  EXPECT_GT(s.motors[0].velocity_rps, 0.0);
-  EXPECT_LT(s.motors[0].velocity_rps, 50.0);   // Far from the ~50 rps target.
-  StepBackend(backend, s, now_us, 5000, 198);  // 1 s at ~6 V.
-  const double pos_1s = s.motors[0].position_rot;
-  const double vel_1s = s.motors[0].velocity_rps;
+  rig.Step(2);
+  EXPECT_GT(rig.state.motors[0].velocity_rps, 0.0);
+  EXPECT_LT(rig.state.motors[0].velocity_rps, 50.0);  // Far from ~50 rps.
+  rig.Step(198);                                      // 1 s at ~6 V.
+  const double pos_1s = rig.state.motors[0].position_rot;
+  const double vel_1s = rig.state.motors[0].velocity_rps;
   EXPECT_GT(vel_1s, 5.0);
   EXPECT_GT(pos_1s, 0.0);
-  StepBackend(backend, s, now_us, 5000, 200);  // Another second.
+  rig.Step(200);  // Another second.
   // Near steady state, the second second adds ~vel * 1 s.
-  EXPECT_NEAR(s.motors[0].position_rot - pos_1s, vel_1s, vel_1s * 0.25 + 1.0);
-  EXPECT_NEAR(s.motors[0].voltage, 0.5 * kSimRestingSupplyV, 1e-9);
+  EXPECT_NEAR(rig.state.motors[0].position_rot - pos_1s, vel_1s,
+              vel_1s * 0.25 + 1.0);
+  EXPECT_NEAR(rig.state.motors[0].voltage, 0.5 * kSimRestingSupplyV, 1e-9);
 }
 
 // Honesty: zero gains yield ~0 V, so velocity/position demands stall.
 TEST(SimBelievability, ZeroGainsStallInsteadOfTeleporting) {
   for (const auto mode : {Mode::kVelocity, Mode::kPosition}) {
-    PhysicsSimBackend backend;
-    ASSERT_TRUE(backend.Configure(SingleMotorConfig()));
-    std::array<MotorRequest, kMaxMotors> cmd{};
-    cmd[0] = {1, mode, 0, mode == Mode::kVelocity ? 10.0 : 5.0, 0};
-    ASSERT_TRUE(backend.Apply(cmd));
-    State s{};
-    uint64_t now_us = 0;
-    StepBackend(backend, s, now_us, 5000, 200);
-    EXPECT_LT(std::abs(s.motors[0].velocity_rps), 0.5);
-    EXPECT_LT(std::abs(s.motors[0].position_rot), 0.5);
-    EXPECT_LT(std::abs(s.motors[0].voltage), 0.5);
+    PhysicsRig rig;
+    ASSERT_TRUE(rig.Configure(SingleMotorConfig()));
+    ASSERT_TRUE(
+        rig.Apply({1, mode, 0, mode == Mode::kVelocity ? 10.0 : 5.0, 0.0}));
+    rig.Step(200);
+    EXPECT_LT(std::abs(rig.state.motors[0].velocity_rps), 0.5);
+    EXPECT_LT(std::abs(rig.state.motors[0].position_rot), 0.5);
+    EXPECT_LT(std::abs(rig.state.motors[0].voltage), 0.5);
   }
 }
 
@@ -623,16 +660,12 @@ TEST(SimBelievability, TunedVelocityLoopTracksDemand) {
   Config c = SingleMotorConfig();
   c.motors[0].slots[0].p = kP;
   c.motors[0].slots[0].v = kV;
-  PhysicsSimBackend backend;
-  ASSERT_TRUE(backend.Configure(c));
-  std::array<MotorRequest, kMaxMotors> cmd{};
-  cmd[0] = {1, Mode::kVelocity, 0, kDemand, 0};
-  ASSERT_TRUE(backend.Apply(cmd));
-  State s{};
-  uint64_t now_us = 0;
-  StepBackend(backend, s, now_us, 5000, 600);  // 3 s to settle.
-  EXPECT_NEAR(s.motors[0].velocity_rps, (kP + kV) * kDemand / (kP + kSlope),
-              1e-9);
+  PhysicsRig rig;
+  ASSERT_TRUE(rig.Configure(c));
+  ASSERT_TRUE(rig.Apply(VelocityReq(1, kDemand)));
+  rig.Step(600);  // 3 s to settle.
+  EXPECT_NEAR(rig.state.motors[0].velocity_rps,
+              (kP + kV) * kDemand / (kP + kSlope), 1e-9);
 }
 
 // Gearing divides rotor speed into mechanism speed. A soft limit gates
@@ -643,27 +676,18 @@ TEST(SimBelievability, TunedVelocityLoopTracksDemand) {
 TEST(SimBelievability, GearingAndLimits) {
   // Gearing: identical volts, gear 2 must run half mechanism speed of gear 1.
   {
-    PhysicsSimBackend geared, direct;
-    Config g = SingleMotorConfig(), d = SingleMotorConfig();
+    PhysicsRig geared, direct;
+    Config g = SingleMotorConfig();
     g.motors[0].rotor_to_sensor_ratio = 2.0;
     ASSERT_TRUE(geared.Configure(g));
-    ASSERT_TRUE(direct.Configure(d));
-    std::array<MotorRequest, kMaxMotors> cmd{};
-    cmd[0] = Duty(1, 0.5);
-    ASSERT_TRUE(geared.Apply(cmd));
-    ASSERT_TRUE(direct.Apply(cmd));
-    State sg{}, sd{};
-    uint64_t now_us = 0;
-    // Step both in lockstep on the same timestamps.
-    for (int i = 0; i < 200; ++i) {
-      now_us += 5000;
-      sg.sample_time_us = now_us;
-      sd.sample_time_us = now_us;
-      geared.Read(sg);
-      direct.Read(sd);
-    }
-    EXPECT_NEAR(sg.motors[0].velocity_rps * 2.0, sd.motors[0].velocity_rps,
-                std::abs(sd.motors[0].velocity_rps) * 0.05 + 1e-6);
+    ASSERT_TRUE(direct.Configure(SingleMotorConfig()));
+    ASSERT_TRUE(geared.Apply(Duty(1, 0.5)));
+    ASSERT_TRUE(direct.Apply(Duty(1, 0.5)));
+    geared.Step(200);
+    direct.Step(200);
+    EXPECT_NEAR(geared.state.motors[0].velocity_rps * 2.0,
+                direct.state.motors[0].velocity_rps,
+                std::abs(direct.state.motors[0].velocity_rps) * 0.05 + 1e-6);
   }
   // Limits: forward output goes neutral at the forward soft limit; the axis
   // is not stopped there, braked or coasting.
@@ -674,27 +698,23 @@ TEST(SimBelievability, GearingAndLimits) {
     c.motors[0].soft_limits = true;
     c.motors[0].reverse_limit_rot = -1.0;
     c.motors[0].forward_limit_rot = 1.0;
-    PhysicsSimBackend backend;
-    ASSERT_TRUE(backend.Configure(c));
-    std::array<MotorRequest, kMaxMotors> cmd{};
-    cmd[0] = Duty(1, 1.0);
-    ASSERT_TRUE(backend.Apply(cmd));
-    State s{};
-    uint64_t now_us = 0;
-    const LastDriven last = StepUntilNeutral(backend, s, now_us, 0, 600);
+    PhysicsRig rig;
+    ASSERT_TRUE(rig.Configure(c));
+    ASSERT_TRUE(rig.Apply(Duty(1, 1.0)));
+    const LastDriven last = rig.UntilNeutral(0, 600);
     EXPECT_LT(last.before_rot, 1.0);
     EXPECT_GE(last.at_rot, 1.0);
     EXPECT_GT(last.velocity_rps, 1.0);
-    EXPECT_GT(s.motors[0].position_rot, last.at_rot);  // momentum carries it
-    StepBackend(backend, s, now_us, 5000, 600);
-    EXPECT_DOUBLE_EQ(backend.applied_voltage(0), 0.0);
-    EXPECT_GT(s.motors[0].position_rot, 1.0);
+    EXPECT_GT(rig.state.motors[0].position_rot,
+              last.at_rot);  // momentum carries it
+    rig.Step(600);
+    EXPECT_DOUBLE_EQ(rig.backend.applied_voltage(0), 0.0);
+    EXPECT_GT(rig.state.motors[0].position_rot, 1.0);
     // Reverse output, away from the limit, drives.
-    cmd[0] = Duty(1, -1.0);
-    ASSERT_TRUE(backend.Apply(cmd));
-    StepBackend(backend, s, now_us, 5000, 2);
-    EXPECT_LT(backend.applied_voltage(0), 0.0);
-    EXPECT_LT(s.motors[0].velocity_rps, 0.0);
+    ASSERT_TRUE(rig.Apply(Duty(1, -1.0)));
+    rig.Step(2);
+    EXPECT_LT(rig.backend.applied_voltage(0), 0.0);
+    EXPECT_LT(rig.state.motors[0].velocity_rps, 0.0);
   }
 }
 
@@ -711,16 +731,13 @@ TEST(SimBelievability, InvertedMotorReportsItsConfiguredDirection) {
       c.motors[0].slots[0].p = 1.0;
       c.motors[0].slots[0].d = 0.05;
       c.motors[0].slots[0].v = 0.12;
-      PhysicsSimBackend backend;
-      ASSERT_TRUE(backend.Configure(c));
-      std::array<MotorRequest, 1> cmd{{{1, mode, 0, 2.0, 0.0}}};
-      ASSERT_TRUE(backend.Apply(cmd));
-      State s{};
-      uint64_t now_us = 0;
-      StepBackend(backend, s, now_us, 5000, 1000);
-      EXPECT_NEAR(s.motors[0].position_rot, 2.0, 0.01)
+      PhysicsRig rig;
+      ASSERT_TRUE(rig.Configure(c));
+      ASSERT_TRUE(rig.Apply({1, mode, 0, 2.0, 0.0}));
+      rig.Step(1000);
+      EXPECT_NEAR(rig.state.motors[0].position_rot, 2.0, 0.01)
           << "inverted=" << inverted << " mode=" << static_cast<int>(mode);
-      EXPECT_NEAR(s.motors[0].velocity_rps, 0.0, 0.01);
+      EXPECT_NEAR(rig.state.motors[0].velocity_rps, 0.0, 0.01);
     }
   }
 }
@@ -734,30 +751,25 @@ TEST(SimBelievability, RemoteCancoderFeedbackKeepsTheEncoderDirection) {
     for (const bool sensor_inverted : {false, true}) {
       Config c = SingleMotorConfig();
       c.motors[0].inverted = motor_inverted;
-      SensorConfig encoder{2, "encoder", SensorKind::kCANcoder, 20, "rio"};
-      encoder.inverted = sensor_inverted;
-      c.sensors.push_back(encoder);
+      c.sensors.push_back(CancoderSensor(2, "encoder", 20, sensor_inverted));
       c.motors[0].feedback = Feedback::kRemoteCANcoder;
       c.motors[0].feedback_sensor_id = 2;
       c.motors[0].slots[0].p = 1.0;
       c.motors[0].slots[0].d = 0.05;
-      PhysicsSimBackend backend;
-      ASSERT_TRUE(backend.Configure(c));
-      std::array<MotorRequest, 1> cmd{{{1, Mode::kPosition, 0, 2.0, 0.0}}};
-      ASSERT_TRUE(backend.Apply(cmd));
-      State s{};
-      uint64_t now_us = 0;
-      StepBackend(backend, s, now_us, 5000, 1000);
+      PhysicsRig rig;
+      ASSERT_TRUE(rig.Configure(c));
+      ASSERT_TRUE(rig.Apply(PositionReq(1, 2.0)));
+      rig.Step(1000);
       // The CANcoder's absolute position, wrapped; the motor's continuous.
-      EXPECT_NEAR(
-          std::remainder(s.motors[0].position_rot - s.sensors[0].position_rot,
-                         1.0),
-          0.0, 1e-9);
+      EXPECT_NEAR(std::remainder(rig.state.motors[0].position_rot -
+                                     rig.state.sensors[0].position_rot,
+                                 1.0),
+                  0.0, 1e-9);
       if (motor_inverted == sensor_inverted) {
-        EXPECT_NEAR(s.motors[0].position_rot, 2.0, 0.01)
+        EXPECT_NEAR(rig.state.motors[0].position_rot, 2.0, 0.01)
             << "motor_inverted=" << motor_inverted;
       } else {
-        EXPECT_LT(s.motors[0].position_rot, -100.0)
+        EXPECT_LT(rig.state.motors[0].position_rot, -100.0)
             << "motor_inverted=" << motor_inverted;
       }
     }
@@ -828,32 +840,28 @@ TEST(SimLimitSwitches, PressedForwardSwitchStopsOnlyForwardOutput) {
     Config c = SingleMotorConfig();
     c.motors[0].inverted = true;
     if (disabled) c.motors[0].forward_limit_switch = LimitSwitch::kDisabled;
-    PhysicsSimBackend backend;
-    ASSERT_TRUE(backend.Configure(c));
-    backend.SetForwardLimitPressed(1, true);
-    std::array<MotorRequest, 1> cmd{Duty(1, 0.5)};
-    ASSERT_TRUE(backend.Apply(cmd));
-    State s{};
-    uint64_t now_us = 0;
-    StepBackend(backend, s, now_us, 5000, 100);
+    PhysicsRig rig;
+    ASSERT_TRUE(rig.Configure(c));
+    rig.backend.SetForwardLimitPressed(1, true);
+    ASSERT_TRUE(rig.Apply(Duty(1, 0.5)));
+    rig.Step(100);
     if (disabled) {
-      EXPECT_GT(backend.applied_voltage(0), 5.0);
-      EXPECT_GT(std::abs(s.motors[0].velocity_rps), 10.0);
-      EXPECT_EQ(s.motors[0].fault_flags, 0u);
+      EXPECT_GT(rig.backend.applied_voltage(0), 5.0);
+      EXPECT_GT(std::abs(rig.state.motors[0].velocity_rps), 10.0);
+      EXPECT_EQ(rig.state.motors[0].fault_flags, 0u);
       continue;
     }
-    EXPECT_DOUBLE_EQ(backend.applied_voltage(0), 0.0);
-    EXPECT_DOUBLE_EQ(s.motors[0].velocity_rps, 0.0);
-    EXPECT_EQ(s.motors[0].fault_flags, kMotorForwardHardLimitFlag);
-    EXPECT_FALSE(MotorFaulted(s.motors[0].fault_flags));
-    cmd[0] = Duty(1, -0.5);
-    ASSERT_TRUE(backend.Apply(cmd));
-    StepBackend(backend, s, now_us, 5000, 100);
-    EXPECT_LT(backend.applied_voltage(0), -5.0);
-    EXPECT_GT(std::abs(s.motors[0].velocity_rps), 10.0);
-    backend.SetForwardLimitPressed(1, false);
-    StepBackend(backend, s, now_us, 5000, 1);
-    EXPECT_EQ(s.motors[0].fault_flags, 0u);
+    EXPECT_DOUBLE_EQ(rig.backend.applied_voltage(0), 0.0);
+    EXPECT_DOUBLE_EQ(rig.state.motors[0].velocity_rps, 0.0);
+    EXPECT_EQ(rig.state.motors[0].fault_flags, kMotorForwardHardLimitFlag);
+    EXPECT_FALSE(MotorFaulted(rig.state.motors[0].fault_flags));
+    ASSERT_TRUE(rig.Apply(Duty(1, -0.5)));
+    rig.Step(100);
+    EXPECT_LT(rig.backend.applied_voltage(0), -5.0);
+    EXPECT_GT(std::abs(rig.state.motors[0].velocity_rps), 10.0);
+    rig.backend.SetForwardLimitPressed(1, false);
+    rig.Step(1);
+    EXPECT_EQ(rig.state.motors[0].fault_flags, 0u);
   }
 }
 
@@ -874,9 +882,10 @@ TEST(SimLimitSwitches, HomeSwitchClosesAtItsPositionExactly) {
     c.digital_inputs.push_back({.id = id, .name = name, .dio = id});
   }
   const double below = std::nextafter(-0.3, -1.0);
-  PhysicsSimBackend backend;
-  backend.SetHardStops({{.motor = "roller", .min_rot = -0.3, .max_rot = 0.3}});
-  backend.SetHomeSwitches(
+  PhysicsRig rig;
+  rig.backend.SetHardStops(
+      {{.motor = "roller", .min_rot = -0.3, .max_rot = 0.3}});
+  rig.backend.SetHomeSwitches(
       {{.input = "bottom", .motor = "roller", .closed_at_rot = -0.3},
        {.input = "top",
         .motor = "roller",
@@ -884,58 +893,50 @@ TEST(SimLimitSwitches, HomeSwitchClosesAtItsPositionExactly) {
         .closed_above = true,
         .closed_reads = true},
        {.input = "below", .motor = "roller", .closed_at_rot = below}});
-  ASSERT_TRUE(backend.Configure(c));
-  State s{};
-  s.motor_count = 1;
-  uint64_t now_us = 0;
+  ASSERT_TRUE(rig.Configure(c));
   int bottom_closed = 0;
   int top_closed = 0;
   const auto sweep = [&](double volts) {
-    std::array<MotorRequest, 1> command{{{1, Mode::kVoltage, 0, volts, 0.0}}};
-    ASSERT_TRUE(backend.Apply(command));
+    ASSERT_TRUE(rig.Apply(Voltage(1, volts)));
     for (int i = 0; i < 100; ++i) {  // 0.5 s at about 8 rps: limit to limit
-      StepBackend(backend, s, now_us, 5000, 1);
-      const double p = s.motors[0].position_rot;
-      EXPECT_EQ(s.digital_inputs[0].value, !(p <= -0.3)) << p;
-      EXPECT_EQ(s.digital_inputs[1].value, p >= 0.25) << p;
-      EXPECT_EQ(s.digital_inputs[2].value, !(p <= below)) << p;
+      rig.Step(1);
+      const double p = rig.state.motors[0].position_rot;
+      EXPECT_EQ(rig.state.digital_inputs[0].value, !(p <= -0.3)) << p;
+      EXPECT_EQ(rig.state.digital_inputs[1].value, p >= 0.25) << p;
+      EXPECT_EQ(rig.state.digital_inputs[2].value, !(p <= below)) << p;
       bottom_closed += p <= -0.3 ? 1 : 0;
       top_closed += p >= 0.25 ? 1 : 0;
     }
   };
   sweep(-1.0);
-  ASSERT_EQ(s.motors[0].position_rot, -0.3);
-  EXPECT_FALSE(s.digital_inputs[0].value);  // closed at its point
-  EXPECT_TRUE(s.digital_inputs[2].value);   // open an ulp short of its point
+  ASSERT_EQ(rig.state.motors[0].position_rot, -0.3);
+  EXPECT_FALSE(rig.state.digital_inputs[0].value);  // closed at its point
+  EXPECT_TRUE(
+      rig.state.digital_inputs[2].value);  // open an ulp short of its point
   sweep(1.0);
-  EXPECT_EQ(s.motors[0].position_rot, 0.3);
+  EXPECT_EQ(rig.state.motors[0].position_rot, 0.3);
   EXPECT_GT(bottom_closed, 0);
   EXPECT_GT(top_closed, 0);
 
   // Reconfigured, the axis restarts at 0, between the switches: open.
   c.motors[0].max_voltage = 11.0;
-  ASSERT_TRUE(backend.Configure(c));
-  StepBackend(backend, s, now_us, 5000, 1);
-  EXPECT_TRUE(s.digital_inputs[0].value);
-  EXPECT_FALSE(s.digital_inputs[1].value);
+  ASSERT_TRUE(rig.Configure(c));
+  rig.Step(1);
+  EXPECT_TRUE(rig.state.digital_inputs[0].value);
+  EXPECT_FALSE(rig.state.digital_inputs[1].value);
 }
 
 TEST(SimBelievability, PigeonMountOffsetPrecedesInversion) {
   for (const bool inverted : {false, true}) {
     Config config = SingleMotorConfig();
-    SensorConfig imu{9, "imu", SensorKind::kPigeon2, 30, "rio"};
-    imu.offset_rot = 0.125;
-    imu.inverted = inverted;
-    config.sensors.push_back(imu);
-    PhysicsSimBackend backend;
-    ASSERT_TRUE(backend.Configure(config));
-    backend.SetChassisYawRate(0.25);
-    State state{};
-    uint64_t now_us = 0;
-    StepBackend(backend, state, now_us, 5000, 201);
+    config.sensors.push_back(PigeonSensor(9, "imu", 30, inverted, 0.125));
+    PhysicsRig rig;
+    ASSERT_TRUE(rig.Configure(config));
+    rig.backend.SetChassisYawRate(0.25);
+    rig.Step(201);
     const double sign = inverted ? -1.0 : 1.0;
-    EXPECT_NEAR(state.sensors[0].position_rot, sign * 0.375, 1e-9);
-    EXPECT_NEAR(state.sensors[0].velocity_rps, sign * 0.25, 1e-9);
+    EXPECT_NEAR(rig.state.sensors[0].position_rot, sign * 0.375, 1e-9);
+    EXPECT_NEAR(rig.state.sensors[0].velocity_rps, sign * 0.25, 1e-9);
   }
 }
 
@@ -948,41 +949,38 @@ TEST(SimBelievability, PigeonMountOffsetPrecedesInversion) {
 // share, so a caller holding only that gets the physics backend's reset.
 // REQ-DEV-10
 TEST(SimBelievability, ResetRestartsTheReportedFrameAndKeepsTheMotion) {
-  PhysicsSimBackend backend;
-  ASSERT_TRUE(backend.Configure(SingleMotorConfig()));  // brake
-  const std::array commands{Duty(1, 0.5)};
-  ASSERT_TRUE(backend.Apply(commands));
-  State state{};
-  uint64_t now_us = 0;
-  StepBackend(backend, state, now_us, 5000, 201);
-  const double position = state.motors[0].position_rot;
-  const double velocity = state.motors[0].velocity_rps;
+  PhysicsRig rig;
+  ASSERT_TRUE(rig.Configure(SingleMotorConfig()));  // brake
+  ASSERT_TRUE(rig.Apply(Duty(1, 0.5)));
+  rig.Step(201);
+  const double position = rig.state.motors[0].position_rot;
+  const double velocity = rig.state.motors[0].velocity_rps;
   ASSERT_GT(position, 1.0);
   ASSERT_GT(velocity, 10.0);
-  SimBackendBase& simulated = backend;
+  SimBackendBase& simulated = rig.backend;
   simulated.SimulateDeviceReset(1);
   std::vector<uint16_t> resets;
-  ASSERT_TRUE(backend.PollDeviceResets(resets));
-  backend.BeginRestoreAfterReset(resets);
-  ASSERT_EQ(backend.PollRestore(), Backend::RestoreStatus::kDone);
-  StepBackend(backend, state, now_us, 5000, 1);
-  ASSERT_TRUE(state.motors[0].valid);
-  EXPECT_GT(state.motors[0].position_rot, 0.0);
-  EXPECT_LE(state.motors[0].position_rot, velocity * 0.005);
-  EXPECT_GT(state.motors[0].velocity_rps, 0.5 * velocity);
-  EXPECT_DOUBLE_EQ(state.motors[0].voltage, 0.0);
-  const double restarted = state.motors[0].position_rot;
-  StepBackend(backend, state, now_us, 5000, 40);
-  EXPECT_GT(state.motors[0].position_rot, restarted);
-  EXPECT_LT(state.motors[0].position_rot, position);
-  EXPECT_NEAR(state.motors[0].velocity_rps, 0.0, 1e-3);
+  ASSERT_TRUE(rig.backend.PollDeviceResets(resets));
+  rig.backend.BeginRestoreAfterReset(resets);
+  ASSERT_EQ(rig.backend.PollRestore(), Backend::RestoreStatus::kDone);
+  rig.Step(1);
+  ASSERT_TRUE(rig.state.motors[0].valid);
+  EXPECT_GT(rig.state.motors[0].position_rot, 0.0);
+  EXPECT_LE(rig.state.motors[0].position_rot, velocity * 0.005);
+  EXPECT_GT(rig.state.motors[0].velocity_rps, 0.5 * velocity);
+  EXPECT_DOUBLE_EQ(rig.state.motors[0].voltage, 0.0);
+  const double restarted = rig.state.motors[0].position_rot;
+  rig.Step(40);
+  EXPECT_GT(rig.state.motors[0].position_rot, restarted);
+  EXPECT_LT(rig.state.motors[0].position_rot, position);
+  EXPECT_NEAR(rig.state.motors[0].velocity_rps, 0.0, 1e-3);
 
-  const double settled = state.motors[0].position_rot;
+  const double settled = rig.state.motors[0].position_rot;
   const std::array<uint16_t, 1> restored{1};
-  backend.BeginRestoreAfterReset(restored);
-  ASSERT_EQ(backend.PollRestore(), Backend::RestoreStatus::kDone);
-  ASSERT_TRUE(backend.Read(state));
-  EXPECT_NEAR(state.motors[0].position_rot, settled, 1e-6);
+  rig.backend.BeginRestoreAfterReset(restored);
+  ASSERT_EQ(rig.backend.PollRestore(), Backend::RestoreStatus::kDone);
+  ASSERT_TRUE(rig.backend.Read(rig.state));
+  EXPECT_NEAR(rig.state.motors[0].position_rot, settled, 1e-6);
 }
 
 // CANcoders mirror the linked sensor shaft through the boundary, reporting its
@@ -993,39 +991,36 @@ TEST(SimBelievability, ResetRestartsTheReportedFrameAndKeepsTheMotion) {
 TEST(SimBelievability, CancoderMirrorsLinkedMechanism) {
   constexpr double kSensorToMechanism = 2.0;
   Config c = SingleMotorConfig();
-  c.sensors.push_back({2, "encoder", SensorKind::kCANcoder, 20, "rio"});
+  c.sensors.push_back(CancoderSensor(2, "encoder", 20));
   c.motors[0].feedback = Feedback::kRemoteCANcoder;
   c.motors[0].feedback_sensor_id = 2;
   c.motors[0].sensor_to_mechanism_ratio = kSensorToMechanism;
-  PhysicsSimBackend backend;
-  ASSERT_TRUE(backend.Configure(c));
-  std::array<MotorRequest, kMaxMotors> cmd{};
-  cmd[0] = Duty(1, 0.5);
-  ASSERT_TRUE(backend.Apply(cmd));
-  State s{};
-  uint64_t now_us = 0;
-  StepBackend(backend, s, now_us, 5000, 200);
-  EXPECT_TRUE(s.sensors[0].valid);
-  ASSERT_GT(s.motors[0].position_rot, 1.0);
-  EXPECT_GE(s.sensors[0].position_rot, -0.5);
-  EXPECT_LT(s.sensors[0].position_rot, 0.5);
-  EXPECT_NEAR(std::remainder(s.sensors[0].position_rot -
-                                 s.motors[0].position_rot * kSensorToMechanism,
-                             1.0),
-              0.0, 1e-9);
-  EXPECT_NEAR(s.sensors[0].velocity_rps,
-              s.motors[0].velocity_rps * kSensorToMechanism, 1e-9);
+  PhysicsRig rig;
+  ASSERT_TRUE(rig.Configure(c));
+  ASSERT_TRUE(rig.Apply(Duty(1, 0.5)));
+  rig.Step(200);
+  EXPECT_TRUE(rig.state.sensors[0].valid);
+  ASSERT_GT(rig.state.motors[0].position_rot, 1.0);
+  EXPECT_GE(rig.state.sensors[0].position_rot, -0.5);
+  EXPECT_LT(rig.state.sensors[0].position_rot, 0.5);
+  EXPECT_NEAR(
+      std::remainder(rig.state.sensors[0].position_rot -
+                         rig.state.motors[0].position_rot * kSensorToMechanism,
+                     1.0),
+      0.0, 1e-9);
+  EXPECT_NEAR(rig.state.sensors[0].velocity_rps,
+              rig.state.motors[0].velocity_rps * kSensorToMechanism, 1e-9);
   // Backwards past -0.5 wraps the other way.
-  cmd[0] = Duty(1, -0.5);
-  ASSERT_TRUE(backend.Apply(cmd));
-  StepBackend(backend, s, now_us, 5000, 400);
-  ASSERT_LT(s.motors[0].position_rot, -1.0);
-  EXPECT_GE(s.sensors[0].position_rot, -0.5);
-  EXPECT_LT(s.sensors[0].position_rot, 0.5);
-  EXPECT_NEAR(std::remainder(s.sensors[0].position_rot -
-                                 s.motors[0].position_rot * kSensorToMechanism,
-                             1.0),
-              0.0, 1e-9);
+  ASSERT_TRUE(rig.Apply(Duty(1, -0.5)));
+  rig.Step(400);
+  ASSERT_LT(rig.state.motors[0].position_rot, -1.0);
+  EXPECT_GE(rig.state.sensors[0].position_rot, -0.5);
+  EXPECT_LT(rig.state.sensors[0].position_rot, 0.5);
+  EXPECT_NEAR(
+      std::remainder(rig.state.sensors[0].position_rot -
+                         rig.state.motors[0].position_rot * kSensorToMechanism,
+                     1.0),
+      0.0, 1e-9);
 }
 
 // Commanded neutral coasts/brakes per model; it never teleports to a
@@ -1034,53 +1029,42 @@ TEST(SimBelievability, NeutralDecaysPerBrakeWhileZeroVelocityHolds) {
   auto spin_up = [](bool brake) {
     Config c = SingleMotorConfig();
     c.motors[0].brake = brake;
-    auto backend = std::make_unique<PhysicsSimBackend>();
-    EXPECT_TRUE(backend->Configure(c));
-    std::array<MotorRequest, kMaxMotors> cmd{};
-    cmd[0] = Duty(1, 1.0);
-    EXPECT_TRUE(backend->Apply(cmd));
-    State s{};
-    uint64_t now_us = 0;
-    StepBackend(*backend, s, now_us, 5000, 400);
-    EXPECT_GT(s.motors[0].velocity_rps, 50.0);
-    return std::make_tuple(std::move(backend), s, now_us);
+    auto rig = std::make_unique<PhysicsRig>();
+    EXPECT_TRUE(rig->Configure(c));
+    EXPECT_TRUE(rig->Apply(Duty(1, 1.0)));
+    rig->Step(400);
+    EXPECT_GT(rig->state.motors[0].velocity_rps, 50.0);
+    return rig;
   };
   // Brake: neutral stops quickly.
   {
-    auto [backend, s, now_us] = spin_up(true);
-    std::array<MotorRequest, kMaxMotors> cmd{};  // kNeutral default.
-    EXPECT_TRUE(backend->Apply(cmd));
-    StepBackend(*backend, s, now_us, 5000, 100);  // 0.5 s coasting down.
-    EXPECT_DOUBLE_EQ(s.motors[0].velocity_rps, 0.0);
-    EXPECT_DOUBLE_EQ(s.motors[0].voltage, 0.0);
+    auto rig = spin_up(true);
+    EXPECT_TRUE(rig->Apply(MotorRequest{}));  // kNeutral default.
+    rig->Step(100);                           // 0.5 s coasting down.
+    EXPECT_DOUBLE_EQ(rig->state.motors[0].velocity_rps, 0.0);
+    EXPECT_DOUBLE_EQ(rig->state.motors[0].voltage, 0.0);
   }
   // Coast: neutral keeps the roller moving well past the brake stop time.
   {
-    auto [backend, s, now_us] = spin_up(false);
-    std::array<MotorRequest, kMaxMotors> cmd{};
-    EXPECT_TRUE(backend->Apply(cmd));
-    StepBackend(*backend, s, now_us, 5000, 100);
-    EXPECT_GT(s.motors[0].velocity_rps, 5.0);
-    EXPECT_GT(s.motors[0].position_rot, 0.0);
+    auto rig = spin_up(false);
+    EXPECT_TRUE(rig->Apply(MotorRequest{}));
+    rig->Step(100);
+    EXPECT_GT(rig->state.motors[0].velocity_rps, 5.0);
+    EXPECT_GT(rig->state.motors[0].position_rot, 0.0);
   }
   // Standstill: a tuned zero-velocity demand holds at zero without rolling.
   {
     Config c = SingleMotorConfig();
     c.motors[0].slots[0].p = 2.0;
-    PhysicsSimBackend backend;
-    ASSERT_TRUE(backend.Configure(c));
-    std::array<MotorRequest, kMaxMotors> cmd{};
-    cmd[0] = Duty(1, 0.25);  // Gentle spin-up so the 80 A-limited stop fits.
-    ASSERT_TRUE(backend.Apply(cmd));
-    State s{};
-    uint64_t now_us = 0;
-    StepBackend(backend, s, now_us, 5000, 400);
-    cmd[0] = {1, Mode::kVelocity, 0, 0.0, 0};
-    ASSERT_TRUE(backend.Apply(cmd));
-    const double pos_at_hold = s.motors[0].position_rot;
-    StepBackend(backend, s, now_us, 5000, 200);
-    EXPECT_LT(std::abs(s.motors[0].velocity_rps), 0.5);
-    EXPECT_LT(std::abs(s.motors[0].position_rot - pos_at_hold), 1.0);
+    PhysicsRig rig;
+    ASSERT_TRUE(rig.Configure(c));
+    ASSERT_TRUE(rig.Apply(Duty(1, 0.25)));  // Gentle spin-up for 80 A stop.
+    rig.Step(400);
+    ASSERT_TRUE(rig.Apply(VelocityReq(1, 0.0)));
+    const double pos_at_hold = rig.state.motors[0].position_rot;
+    rig.Step(200);
+    EXPECT_LT(std::abs(rig.state.motors[0].velocity_rps), 0.5);
+    EXPECT_LT(std::abs(rig.state.motors[0].position_rot - pos_at_hold), 1.0);
   }
 }
 
@@ -1121,53 +1105,43 @@ TEST(SimBelievability, GatewayDisableDecaysRatherThanSnaps) {
 
 // Frozen feedback holds stale samples while physics keeps moving.
 TEST(SimBelievability, FrozenFeedbackHoldsStaleSamples) {
-  PhysicsSimBackend backend;
-  ASSERT_TRUE(backend.Configure(SingleMotorConfig()));
-  std::array<MotorRequest, kMaxMotors> cmd{};
-  cmd[0] = Duty(1, 0.5);
-  ASSERT_TRUE(backend.Apply(cmd));
-  State s{};
-  uint64_t now_us = 0;
-  StepBackend(backend, s, now_us, 5000, 100);
-  backend.FreezeFeedback(1);
-  const double held_pos = s.motors[0].position_rot;
-  StepBackend(backend, s, now_us, 5000, 100);
-  EXPECT_DOUBLE_EQ(s.motors[0].position_rot, held_pos);
-  EXPECT_TRUE(s.motors[0].valid);  // Frozen is stale, not disconnected.
+  PhysicsRig rig;
+  ASSERT_TRUE(rig.Configure(SingleMotorConfig()));
+  ASSERT_TRUE(rig.Apply(Duty(1, 0.5)));
+  rig.Step(100);
+  rig.backend.FreezeFeedback(1);
+  const double held_pos = rig.state.motors[0].position_rot;
+  rig.Step(100);
+  EXPECT_DOUBLE_EQ(rig.state.motors[0].position_rot, held_pos);
+  EXPECT_TRUE(rig.state.motors[0].valid);  // Frozen is stale, not disconnected.
   // Its age says so, so the gateway's reset check widens its bound by the
   // freeze instead of reading the unfreeze as a reset.
-  EXPECT_EQ(s.motors[0].position_age_us, 500000u);
-  backend.UnfreezeFeedback(1);
-  StepBackend(backend, s, now_us, 5000, 100);
-  EXPECT_GT(s.motors[0].position_rot, held_pos);
+  EXPECT_EQ(rig.state.motors[0].position_age_us, 500000u);
+  rig.backend.UnfreezeFeedback(1);
+  rig.Step(100);
+  EXPECT_GT(rig.state.motors[0].position_rot, held_pos);
 }
 
 // Individual disconnects invalidate only that sample; total bus loss fails.
 TEST(SimBelievability, DisconnectIsIsolatedUntilAllDevicesAreLost) {
   Config c = SingleMotorConfig();
-  c.sensors.push_back({9, "imu", SensorKind::kPigeon2, 30, "rio"});
-  PhysicsSimBackend backend;
-  ASSERT_TRUE(backend.Configure(c));
-  State s{};
-  s.sample_time_us = 5000;
-  ASSERT_TRUE(backend.Read(s));
-  backend.SetMotorConnected(1, false);
-  s.sample_time_us = 10000;
-  EXPECT_TRUE(backend.Read(s));
-  EXPECT_FALSE(s.motors[0].valid);
-  backend.SetMotorConnected(1, true);
-  s.sample_time_us = 15000;
-  EXPECT_TRUE(backend.Read(s));
-  EXPECT_TRUE(s.motors[0].valid);
-  backend.SetSensorConnected(9, false);
-  s.sample_time_us = 20000;
-  EXPECT_TRUE(backend.Read(s));
-  EXPECT_FALSE(s.sensors[0].valid);
-  backend.SetMotorConnected(1, false);
-  EXPECT_FALSE(backend.Read(s));
-  backend.SetSensorConnected(9, true);
-  s.sample_time_us = 25000;
-  EXPECT_TRUE(backend.Read(s));
+  c.sensors.push_back(PigeonSensor(9, "imu", 30));
+  PhysicsRig rig;
+  ASSERT_TRUE(rig.Configure(c));
+  ASSERT_TRUE(rig.ReadAt(5000));
+  rig.backend.SetMotorConnected(1, false);
+  EXPECT_TRUE(rig.ReadAt(10000));
+  EXPECT_FALSE(rig.state.motors[0].valid);
+  rig.backend.SetMotorConnected(1, true);
+  EXPECT_TRUE(rig.ReadAt(15000));
+  EXPECT_TRUE(rig.state.motors[0].valid);
+  rig.backend.SetSensorConnected(9, false);
+  EXPECT_TRUE(rig.ReadAt(20000));
+  EXPECT_FALSE(rig.state.sensors[0].valid);
+  rig.backend.SetMotorConnected(1, false);
+  EXPECT_FALSE(rig.backend.Read(rig.state));
+  rig.backend.SetSensorConnected(9, true);
+  EXPECT_TRUE(rig.ReadAt(25000));
 }
 
 // REQ-CONTRACT-32, REQ-DEV-10
@@ -1180,45 +1154,41 @@ TEST(SimBelievability, DisconnectIsIsolatedUntilAllDevicesAreLost) {
 // simulation what it would see on the robot.
 TEST(SimBelievability, ADisconnectedDeviceAgesAsPhoenixReportsIt) {
   Config c = SingleMotorConfig();
-  c.sensors.push_back({9, "imu", SensorKind::kPigeon2, 30, "rio"});
-  PhysicsSimBackend backend;
-  ASSERT_TRUE(backend.Configure(c));
-  backend.SetForwardLimitPressed(1, true);
-  State s{};
+  c.sensors.push_back(PigeonSensor(9, "imu", 30));
+  PhysicsRig rig;
+  ASSERT_TRUE(rig.Configure(c));
+  rig.backend.SetForwardLimitPressed(1, true);
   constexpr uint64_t kLastReadUs = 5000;
-  s.sample_time_us = kLastReadUs;
-  ASSERT_TRUE(backend.Read(s));
-  ASSERT_EQ(s.motors[0].fault_flags, kMotorForwardHardLimitFlag);
-  ASSERT_DOUBLE_EQ(s.motors[0].temperature_c, 25.0);
-  backend.SetMotorConnected(1, false);
-  backend.SetSensorConnected(9, false);
+  ASSERT_TRUE(rig.ReadAt(kLastReadUs));
+  ASSERT_EQ(rig.state.motors[0].fault_flags, kMotorForwardHardLimitFlag);
+  ASSERT_DOUBLE_EQ(rig.state.motors[0].temperature_c, 25.0);
+  rig.backend.SetMotorConnected(1, false);
+  rig.backend.SetSensorConnected(9, false);
   const auto read_at = [&](uint64_t age_us) {
-    s.sample_time_us = kLastReadUs + age_us;
-    backend.Read(s);
-    EXPECT_FALSE(s.motors[0].valid);
-    EXPECT_EQ(s.motors[0].position_age_us, age_us);
-    EXPECT_EQ(s.motors[0].velocity_age_us, age_us);
-    EXPECT_FALSE(s.sensors[0].valid);
-    EXPECT_EQ(s.sensors[0].position_age_us, age_us);
-    EXPECT_EQ(s.sensors[0].velocity_age_us, age_us);
+    rig.ReadAt(kLastReadUs + age_us);
+    EXPECT_FALSE(rig.state.motors[0].valid);
+    EXPECT_EQ(rig.state.motors[0].position_age_us, age_us);
+    EXPECT_EQ(rig.state.motors[0].velocity_age_us, age_us);
+    EXPECT_FALSE(rig.state.sensors[0].valid);
+    EXPECT_EQ(rig.state.sensors[0].position_age_us, age_us);
+    EXPECT_EQ(rig.state.sensors[0].velocity_age_us, age_us);
   };
   read_at(kFaultFieldMaxAgeUs - 1);
-  EXPECT_EQ(s.motors[0].fault_flags, kMotorForwardHardLimitFlag);
+  EXPECT_EQ(rig.state.motors[0].fault_flags, kMotorForwardHardLimitFlag);
   read_at(kFaultFieldMaxAgeUs);
-  EXPECT_EQ(s.motors[0].fault_flags, 0u);
+  EXPECT_EQ(rig.state.motors[0].fault_flags, 0u);
   read_at(kTemperatureMaxAgeUs - 1);
-  EXPECT_DOUBLE_EQ(s.motors[0].temperature_c, 25.0);
+  EXPECT_DOUBLE_EQ(rig.state.motors[0].temperature_c, 25.0);
   read_at(kTemperatureMaxAgeUs);
-  EXPECT_DOUBLE_EQ(s.motors[0].temperature_c, 0.0);
+  EXPECT_DOUBLE_EQ(rig.state.motors[0].temperature_c, 0.0);
   // Reconnected, it reads current again.
-  backend.SetMotorConnected(1, true);
-  backend.SetSensorConnected(9, true);
-  s.sample_time_us += 5000;
-  ASSERT_TRUE(backend.Read(s));
-  EXPECT_EQ(s.motors[0].position_age_us, 0u);
-  EXPECT_EQ(s.sensors[0].position_age_us, 0u);
-  EXPECT_EQ(s.motors[0].fault_flags, kMotorForwardHardLimitFlag);
-  EXPECT_DOUBLE_EQ(s.motors[0].temperature_c, 25.0);
+  rig.backend.SetMotorConnected(1, true);
+  rig.backend.SetSensorConnected(9, true);
+  ASSERT_TRUE(rig.ReadAt(rig.state.sample_time_us + 5000));
+  EXPECT_EQ(rig.state.motors[0].position_age_us, 0u);
+  EXPECT_EQ(rig.state.sensors[0].position_age_us, 0u);
+  EXPECT_EQ(rig.state.motors[0].fault_flags, kMotorForwardHardLimitFlag);
+  EXPECT_DOUBLE_EQ(rig.state.motors[0].temperature_c, 25.0);
 }
 
 // REQ-CONTRACT-32, REQ-DEV-10
@@ -1226,35 +1196,28 @@ TEST(SimBelievability, ADisconnectedDeviceAgesAsPhoenixReportsIt) {
 // valid: its held limit bits clear and its held temperature reads 0 by the
 // same ages as a disconnected one's.
 TEST(SimBelievability, FrozenFeedbackAgesItsTemperatureAndLimitBits) {
-  PhysicsSimBackend backend;
-  ASSERT_TRUE(backend.Configure(SingleMotorConfig()));
-  backend.SetForwardLimitPressed(1, true);
-  State s{};
+  PhysicsRig rig;
+  ASSERT_TRUE(rig.Configure(SingleMotorConfig()));
+  rig.backend.SetForwardLimitPressed(1, true);
   constexpr uint64_t kLastReadUs = 5000;
-  s.sample_time_us = kLastReadUs;
-  ASSERT_TRUE(backend.Read(s));
-  backend.FreezeFeedback(1);
-  s.sample_time_us = kLastReadUs + kFaultFieldMaxAgeUs - 1;
-  ASSERT_TRUE(backend.Read(s));
-  EXPECT_EQ(s.motors[0].fault_flags, kMotorForwardHardLimitFlag);
-  s.sample_time_us = kLastReadUs + kFaultFieldMaxAgeUs;
-  ASSERT_TRUE(backend.Read(s));
-  EXPECT_EQ(s.motors[0].fault_flags, 0u);
-  s.sample_time_us = kLastReadUs + kTemperatureMaxAgeUs - 1;
-  ASSERT_TRUE(backend.Read(s));
-  EXPECT_DOUBLE_EQ(s.motors[0].temperature_c, 25.0);
-  s.sample_time_us = kLastReadUs + kTemperatureMaxAgeUs;
-  ASSERT_TRUE(backend.Read(s));
-  EXPECT_TRUE(s.motors[0].valid);
-  EXPECT_EQ(s.motors[0].position_age_us, kTemperatureMaxAgeUs);
-  EXPECT_DOUBLE_EQ(s.motors[0].temperature_c, 0.0);
+  ASSERT_TRUE(rig.ReadAt(kLastReadUs));
+  rig.backend.FreezeFeedback(1);
+  ASSERT_TRUE(rig.ReadAt(kLastReadUs + kFaultFieldMaxAgeUs - 1));
+  EXPECT_EQ(rig.state.motors[0].fault_flags, kMotorForwardHardLimitFlag);
+  ASSERT_TRUE(rig.ReadAt(kLastReadUs + kFaultFieldMaxAgeUs));
+  EXPECT_EQ(rig.state.motors[0].fault_flags, 0u);
+  ASSERT_TRUE(rig.ReadAt(kLastReadUs + kTemperatureMaxAgeUs - 1));
+  EXPECT_DOUBLE_EQ(rig.state.motors[0].temperature_c, 25.0);
+  ASSERT_TRUE(rig.ReadAt(kLastReadUs + kTemperatureMaxAgeUs));
+  EXPECT_TRUE(rig.state.motors[0].valid);
+  EXPECT_EQ(rig.state.motors[0].position_age_us, kTemperatureMaxAgeUs);
+  EXPECT_DOUBLE_EQ(rig.state.motors[0].temperature_c, 0.0);
 }
 
 TEST(SimBelievability, EmptyBusRemainsHealthy) {
-  PhysicsSimBackend backend;
-  ASSERT_TRUE(backend.Configure(Config{}));
-  State state{};
-  EXPECT_TRUE(backend.Read(state));
+  PhysicsRig rig;
+  ASSERT_TRUE(rig.Configure(Config{}));
+  EXPECT_TRUE(rig.backend.Read(rig.state));
 }
 
 TEST(SimBelievability, MotionMagicProfilesCruiseAndSettlesInBothDirections) {
@@ -1266,23 +1229,19 @@ TEST(SimBelievability, MotionMagicProfilesCruiseAndSettlesInBothDirections) {
     motor.slots[0].p = 1.0;
     motor.slots[0].v = 0.12;
     motor.slots[0].a = 0.006;  // 50 ms mechanism time constant times kV.
-    PhysicsSimBackend backend;
-    ASSERT_TRUE(backend.Configure(config));
-    std::array<MotorRequest, kMaxMotors> commands{};
-    commands[0] = {1, Mode::kMotionMagic, 0, direction * 6.0, 0};
-    ASSERT_TRUE(backend.Apply(commands));
-    State state{};
-    uint64_t now = 0;
+    PhysicsRig rig;
+    ASSERT_TRUE(rig.Configure(config));
+    ASSERT_TRUE(rig.Apply(MotionMagicReq(1, direction * 6.0)));
     double peak_velocity = 0.0;
     for (int i = 0; i < 1600; ++i) {
-      StepBackend(backend, state, now, 5000, 1);
+      rig.Step(1);
       peak_velocity =
-          std::max(peak_velocity, std::abs(state.motors[0].velocity_rps));
+          std::max(peak_velocity, std::abs(rig.state.motors[0].velocity_rps));
     }
     EXPECT_GT(peak_velocity, 1.9);
     EXPECT_LT(peak_velocity, 2.1);
-    EXPECT_NEAR(state.motors[0].position_rot, direction * 6.0, 0.01);
-    EXPECT_NEAR(state.motors[0].velocity_rps, 0.0, 0.01);
+    EXPECT_NEAR(rig.state.motors[0].position_rot, direction * 6.0, 0.01);
+    EXPECT_NEAR(rig.state.motors[0].velocity_rps, 0.0, 0.01);
   }
 }
 
@@ -1290,112 +1249,91 @@ TEST(SimBelievability, MotionMagicProfilesCruiseAndSettlesInBothDirections) {
 // rotates the chassis that the Pigeon reports.
 TEST(SimBelievability, SwerveRotationDrivesPigeonAndExplicitOverrideWins) {
   Config config;
-  const std::array<const char*, 4> names{"front_left", "front_right",
-                                         "back_left", "back_right"};
   const std::array<double, 4> angles{0.375, 0.125, -0.375, -0.125};
   std::array<MotorRequest, kMaxMotors> commands{};
-  for (std::size_t i = 0; i < names.size(); ++i) {
+  for (std::size_t i = 0; i < kSwerveCornerNames.size(); ++i) {
     auto drive = TestMotor(2 * i + 1, "drive", static_cast<int>(2 * i + 1));
-    drive.name = std::string(names[i]) + "_drive";
+    drive.name = std::string(kSwerveCornerNames[i]) + "_drive";
     auto steer = TestMotor(2 * i + 2, "steer", static_cast<int>(2 * i + 2));
-    steer.name = std::string(names[i]) + "_steer";
+    steer.name = std::string(kSwerveCornerNames[i]) + "_steer";
     steer.slots[0].p = 1.0;
     config.motors.push_back(drive);
     config.motors.push_back(steer);
-    commands[2 * i + 1] = {steer.id, Mode::kPosition, 0, angles[i], 0};
+    commands[2 * i + 1] = PositionReq(steer.id, angles[i]);
   }
-  config.sensors.push_back({20, "imu", SensorKind::kPigeon2, 30, "rio"});
-  PhysicsSimBackend backend;
-  ASSERT_TRUE(backend.Configure(config));
-  ASSERT_TRUE(backend.Apply(commands));
-  State state{};
-  uint64_t now = 0;
-  StepBackend(backend, state, now, 5000, 400);
-  for (std::size_t i = 0; i < names.size(); ++i) {
+  config.sensors.push_back(PigeonSensor(20, "imu", 30));
+  PhysicsRig rig;
+  ASSERT_TRUE(rig.Configure(config));
+  ASSERT_TRUE(rig.Apply(commands));
+  rig.Step(400);
+  for (std::size_t i = 0; i < kSwerveCornerNames.size(); ++i) {
     commands[2 * i] = Duty(2 * i + 1, 0.02);
   }
-  ASSERT_TRUE(backend.Apply(commands));
-  StepBackend(backend, state, now, 5000, 201);
-  EXPECT_GT(state.sensors[0].position_rot, 0.15);
-  EXPECT_GT(state.sensors[0].velocity_rps, 0.2);
-  backend.SetGyro(2.0, -0.25);
-  StepBackend(backend, state, now, 5000, 200);
-  EXPECT_NEAR(state.sensors[0].position_rot, 1.75, 1e-9);
-  EXPECT_DOUBLE_EQ(state.sensors[0].velocity_rps, -0.25);
+  ASSERT_TRUE(rig.Apply(commands));
+  rig.Step(201);
+  EXPECT_GT(rig.state.sensors[0].position_rot, 0.15);
+  EXPECT_GT(rig.state.sensors[0].velocity_rps, 0.2);
+  rig.backend.SetGyro(2.0, -0.25);
+  rig.Step(200);
+  EXPECT_NEAR(rig.state.sensors[0].position_rot, 1.75, 1e-9);
+  EXPECT_DOUBLE_EQ(rig.state.sensors[0].velocity_rps, -0.25);
 }
 
 // Supply-voltage change scales speed; restart clears motion safely.
 TEST(SimBelievability, SupplyVoltageScalesSpeedAndRestartZeroesMotion) {
-  PhysicsSimBackend low, high;
-  Config c = SingleMotorConfig();
+  PhysicsRig low, high;
+  const Config c = SingleMotorConfig();
   ASSERT_TRUE(low.Configure(c));
   ASSERT_TRUE(high.Configure(c));
-  low.SetSupplyVoltage(6.0);
-  std::array<MotorRequest, kMaxMotors> cmd{};
-  cmd[0] = Duty(1, 1.0);  // Full duty: 6 V vs 12 V rails.
-  ASSERT_TRUE(low.Apply(cmd));
-  ASSERT_TRUE(high.Apply(cmd));
-  State sl{}, sh{};
-  uint64_t now_us = 0;
-  for (int i = 0; i < 400; ++i) {
-    now_us += 5000;
-    sl.sample_time_us = now_us;
-    sh.sample_time_us = now_us;
-    low.Read(sl);
-    high.Read(sh);
-  }
-  EXPECT_NEAR(sl.motors[0].velocity_rps, sh.motors[0].velocity_rps / 2.0,
-              std::abs(sh.motors[0].velocity_rps) * 0.1 + 1e-6);
-  high.RestartController();
-  sh.sample_time_us = now_us + 5000;
-  ASSERT_TRUE(high.Read(sh));
-  EXPECT_DOUBLE_EQ(sh.motors[0].position_rot, 0.0);
-  EXPECT_DOUBLE_EQ(sh.motors[0].velocity_rps, 0.0);
+  low.backend.SetSupplyVoltage(6.0);
+  ASSERT_TRUE(low.Apply(Duty(1, 1.0)));  // Full duty: 6 V vs 12 V rails.
+  ASSERT_TRUE(high.Apply(Duty(1, 1.0)));
+  low.Step(400);
+  high.Step(400);
+  EXPECT_NEAR(low.state.motors[0].velocity_rps,
+              high.state.motors[0].velocity_rps / 2.0,
+              std::abs(high.state.motors[0].velocity_rps) * 0.1 + 1e-6);
+  high.backend.RestartController();
+  ASSERT_TRUE(high.ReadAt(high.now_us + 5000));
+  EXPECT_DOUBLE_EQ(high.state.motors[0].position_rot, 0.0);
+  EXPECT_DOUBLE_EQ(high.state.motors[0].velocity_rps, 0.0);
 }
 
 // Deterministic stepping: the same timestamps always give the same
 // state, and a lone Step() matches timestamp-driven Reads.
 TEST(SimBelievability, SteppingIsDeterministic) {
   auto run = [] {
-    PhysicsSimBackend backend;
-    EXPECT_TRUE(backend.Configure(SingleMotorConfig()));
-    std::array<MotorRequest, kMaxMotors> cmd{};
-    cmd[0] = Duty(1, 0.7);
-    EXPECT_TRUE(backend.Apply(cmd));
-    State s{};
-    uint64_t now_us = 0;
-    StepBackend(backend, s, now_us, 5000, 123);
-    return s.motors[0];
+    PhysicsRig rig;
+    EXPECT_TRUE(rig.Configure(SingleMotorConfig()));
+    EXPECT_TRUE(rig.Apply(Duty(1, 0.7)));
+    rig.Step(123);
+    return rig.state.motors[0];
   };
   const MotorSample a = run();
   const MotorSample b = run();
   EXPECT_DOUBLE_EQ(a.position_rot, b.position_rot);
   EXPECT_DOUBLE_EQ(a.velocity_rps, b.velocity_rps);
   // Direct Step() agrees with timestamp-driven Reads for the same dt.
-  PhysicsSimBackend stepped, stamped;
+  PhysicsRig stepped, stamped;
   ASSERT_TRUE(stepped.Configure(SingleMotorConfig()));
   ASSERT_TRUE(stamped.Configure(SingleMotorConfig()));
-  std::array<MotorRequest, kMaxMotors> cmd{};
-  cmd[0] = Duty(1, 0.7);
-  ASSERT_TRUE(stepped.Apply(cmd));
-  ASSERT_TRUE(stamped.Apply(cmd));
-  for (int i = 0; i < 50; ++i) stepped.Step(0.005);
-  State s{};
-  uint64_t now_us = 0;
+  ASSERT_TRUE(stepped.Apply(Duty(1, 0.7)));
+  ASSERT_TRUE(stamped.Apply(Duty(1, 0.7)));
+  for (int i = 0; i < 50; ++i) stepped.backend.Step(0.005);
   // 51 Reads: the first establishes the timestamp (dt = 0), the next 50 step.
-  StepBackend(stamped, s, now_us, 5000, 51);
-  State q{};
-  q.sample_time_us = 1;  // No previous timestamp: dt = 0, reports as-is.
-  ASSERT_TRUE(stepped.Read(q));
-  EXPECT_NEAR(s.motors[0].position_rot, q.motors[0].position_rot, 1e-6);
-  EXPECT_NEAR(s.motors[0].velocity_rps, q.motors[0].velocity_rps, 1e-6);
+  stamped.Step(51);
+  ASSERT_TRUE(stepped.ReadAt(1));  // No previous timestamp: dt = 0, as-is.
+  EXPECT_NEAR(stamped.state.motors[0].position_rot,
+              stepped.state.motors[0].position_rot, 1e-6);
+  EXPECT_NEAR(stamped.state.motors[0].velocity_rps,
+              stepped.state.motors[0].velocity_rps, 1e-6);
 }
 
 // Four independently controlled modules; all observations cross Read() with
 // an explicit sim clock. Non-centered layouts exercise translation elimination
 // in the chassis least-squares solve rather than assuming symmetry.
 struct WorldFixture {
-  static constexpr double kTau = 6.28318530717958647692;
+  static constexpr double kTau = kTauRad;
   static constexpr double kRadius = 0.0508;
   PhysicsSimBackend backend;
   State state{};
@@ -1417,7 +1355,7 @@ struct WorldFixture {
       config.motors.push_back(drive);
       config.motors.push_back(steer);
     }
-    config.sensors.push_back({20, "imu", SensorKind::kPigeon2, 30, "rio"});
+    config.sensors.push_back(PigeonSensor(20, "imu", 30));
     EXPECT_TRUE(backend.Configure(config));
     for (std::size_t i = 0; i < 4; ++i) {
       if (off_center) {
@@ -1433,8 +1371,8 @@ struct WorldFixture {
     for (std::size_t i = 0; i < 4; ++i) {
       const double wheel_vx = vx - omega * y[i];
       const double wheel_vy = vy + omega * x[i];
-      commands[2 * i + 1] = {static_cast<uint16_t>(2 * i + 2), Mode::kPosition,
-                             0, std::atan2(wheel_vy, wheel_vx) / kTau, 0.0};
+      commands[2 * i + 1] = PositionReq(static_cast<uint16_t>(2 * i + 2),
+                                        std::atan2(wheel_vy, wheel_vx) / kTau);
     }
     EXPECT_TRUE(backend.Apply(commands));
     Advance(2000);  // Settle azimuths before applying drive power.
@@ -1683,21 +1621,17 @@ TEST(SimMotorDiagnostics, FreeCurrentAndSupplyCurrentMatchMotorSpecs) {
     cfg.motors[0].motor_type.value = s.type;
     cfg.motors[0].stator_limit_a = 1000.0;
     cfg.motors[0].supply_limit_a = 1000.0;
-    PhysicsSimBackend backend;
-    ASSERT_TRUE(backend.Configure(cfg));
-    std::array<MotorRequest, 1> cmd{{{1, Mode::kVoltage, 0, 12.0, 0.0}}};
-    ASSERT_TRUE(backend.Apply(cmd));
-    State st{};
-    st.motor_count = 1;
-    uint64_t now_us = 0;
-    StepBackend(backend, st, now_us, 5000, 1);  // At rest: 12 V stall.
-    EXPECT_NEAR(st.motors[0].stator_current_a, s.stall_a, 1e-9);
-    EXPECT_NEAR(st.motors[0].supply_current_a,
+    PhysicsRig rig;
+    ASSERT_TRUE(rig.Configure(cfg));
+    ASSERT_TRUE(rig.Apply(Voltage(1, 12.0)));
+    rig.Step(1);  // At rest: 12 V stall.
+    EXPECT_NEAR(rig.state.motors[0].stator_current_a, s.stall_a, 1e-9);
+    EXPECT_NEAR(rig.state.motors[0].supply_current_a,
                 12.0 * s.stall_a / kSimRestingSupplyV, 1e-9);
-    StepBackend(backend, st, now_us, 5000, 400);  // 2 s: 12 V free speed.
-    EXPECT_NEAR(st.motors[0].velocity_rps, s.free_rps, 1e-4);
-    EXPECT_NEAR(st.motors[0].stator_current_a, s.free_a, 1e-3);
-    EXPECT_NEAR(st.motors[0].supply_current_a,
+    rig.Step(400);  // 2 s: 12 V free speed.
+    EXPECT_NEAR(rig.state.motors[0].velocity_rps, s.free_rps, 1e-4);
+    EXPECT_NEAR(rig.state.motors[0].stator_current_a, s.free_a, 1e-3);
+    EXPECT_NEAR(rig.state.motors[0].supply_current_a,
                 12.0 * s.free_a / kSimRestingSupplyV, 1e-3);
   }
 }
@@ -1712,27 +1646,23 @@ TEST(SimMotorDiagnostics, StatorLimitClampsAppliedVoltageAndSlowsSpinUp) {
     cfg.motors[0].supply_limit_a = 400.0;
     return cfg;
   };
-  PhysicsSimBackend tight, loose;
+  PhysicsRig tight, loose;
   ASSERT_TRUE(tight.Configure(make_cfg(20.0)));
   ASSERT_TRUE(loose.Configure(make_cfg(200.0)));
-  std::array<MotorRequest, 1> cmd{{{1, Mode::kVoltage, 0, 12.0, 0.0}}};
-  ASSERT_TRUE(tight.Apply(cmd));
-  ASSERT_TRUE(loose.Apply(cmd));
-  State st{}, sl{};
-  st.motor_count = sl.motor_count = 1;
-  uint64_t now_t = 0;
-  uint64_t now_l = 0;
+  ASSERT_TRUE(tight.Apply(Voltage(1, 12.0)));
+  ASSERT_TRUE(loose.Apply(Voltage(1, 12.0)));
   const double r_ohm = 12.0 / 366.0;
-  StepBackend(tight, st, now_t, 5000, 1);  // dt = 0, at rest.
-  StepBackend(loose, sl, now_l, 5000, 1);
-  EXPECT_NEAR(st.motors[0].voltage, 20.0 * r_ohm, 1e-9);
-  EXPECT_NEAR(st.motors[0].stator_current_a, 20.0, 1e-9);
-  EXPECT_NEAR(sl.motors[0].voltage, 200.0 * r_ohm, 1e-9);
-  StepBackend(tight, st, now_t, 5000, 10);  // 50 ms of acceleration.
-  StepBackend(loose, sl, now_l, 5000, 10);
-  EXPECT_LT(st.motors[0].velocity_rps, sl.motors[0].velocity_rps * 0.25);
-  EXPECT_LE(st.motors[0].stator_current_a, 20.0 + 1e-9);
-  EXPECT_LT(st.motors[0].voltage, 12.0);
+  tight.Step(1);  // dt = 0, at rest.
+  loose.Step(1);
+  EXPECT_NEAR(tight.state.motors[0].voltage, 20.0 * r_ohm, 1e-9);
+  EXPECT_NEAR(tight.state.motors[0].stator_current_a, 20.0, 1e-9);
+  EXPECT_NEAR(loose.state.motors[0].voltage, 200.0 * r_ohm, 1e-9);
+  tight.Step(10);  // 50 ms of acceleration.
+  loose.Step(10);
+  EXPECT_LT(tight.state.motors[0].velocity_rps,
+            loose.state.motors[0].velocity_rps * 0.25);
+  EXPECT_LE(tight.state.motors[0].stator_current_a, 20.0 + 1e-9);
+  EXPECT_LT(tight.state.motors[0].voltage, 12.0);
 }
 
 // REQ-DEV-10: supply_limit_a caps power drawn from the battery consistently
@@ -1742,40 +1672,36 @@ TEST(SimMotorDiagnostics, SupplyLimitCapsPowerAndDropsToZeroWhenUnpowered) {
   auto cfg = SingleMotorConfig();
   cfg.motors[0].stator_limit_a = 1000.0;
   cfg.motors[0].supply_limit_a = 15.0;
-  PhysicsSimBackend limited;
+  PhysicsRig limited, unlimited;
   ASSERT_TRUE(limited.Configure(cfg));
   auto unlimited_cfg = cfg;
   unlimited_cfg.motors[0].supply_limit_a = 400.0;
-  PhysicsSimBackend unlimited;
   ASSERT_TRUE(unlimited.Configure(unlimited_cfg));
-  std::array<MotorRequest, 1> cmd{{{1, Mode::kVoltage, 0, 12.0, 0.0}}};
-  ASSERT_TRUE(limited.Apply(cmd));
-  ASSERT_TRUE(unlimited.Apply(cmd));
-  State sl{}, su{};
-  sl.motor_count = su.motor_count = 1;
-  uint64_t now_l = 0;
-  uint64_t now_u = 0;
-  StepBackend(limited, sl, now_l, 5000, 1);
-  StepBackend(unlimited, su, now_u, 5000, 1);
-  EXPECT_NEAR(sl.motors[0].supply_current_a, 15.0, 1e-9);
-  EXPECT_NEAR(std::abs(sl.motors[0].voltage * sl.motors[0].stator_current_a) /
+  ASSERT_TRUE(limited.Apply(Voltage(1, 12.0)));
+  ASSERT_TRUE(unlimited.Apply(Voltage(1, 12.0)));
+  limited.Step(1);
+  unlimited.Step(1);
+  EXPECT_NEAR(limited.state.motors[0].supply_current_a, 15.0, 1e-9);
+  EXPECT_NEAR(std::abs(limited.state.motors[0].voltage *
+                       limited.state.motors[0].stator_current_a) /
                   kSimRestingSupplyV,
               15.0, 1e-9);
-  EXPECT_LT(sl.motors[0].voltage, 12.0);
-  StepBackend(limited, sl, now_l, 5000, 10);
-  StepBackend(unlimited, su, now_u, 5000, 10);
-  EXPECT_LE(sl.motors[0].supply_current_a, 15.0 + 1e-9);
-  EXPECT_LT(sl.motors[0].velocity_rps, su.motors[0].velocity_rps);
+  EXPECT_LT(limited.state.motors[0].voltage, 12.0);
+  limited.Step(10);
+  unlimited.Step(10);
+  EXPECT_LE(limited.state.motors[0].supply_current_a, 15.0 + 1e-9);
+  EXPECT_LT(limited.state.motors[0].velocity_rps,
+            unlimited.state.motors[0].velocity_rps);
 
-  limited.SetSupplyVoltage(0.0);
-  StepBackend(limited, sl, now_l, 5000, 1);
-  EXPECT_DOUBLE_EQ(sl.motors[0].supply_current_a, 0.0);
+  limited.backend.SetSupplyVoltage(0.0);
+  limited.Step(1);
+  EXPECT_DOUBLE_EQ(limited.state.motors[0].supply_current_a, 0.0);
 
-  limited.SetSupplyVoltage(kSimRestingSupplyV);
-  limited.Neutral();
-  StepBackend(limited, sl, now_l, 5000, 1);
-  EXPECT_DOUBLE_EQ(sl.motors[0].supply_current_a, 0.0);
-  EXPECT_DOUBLE_EQ(sl.motors[0].stator_current_a, 0.0);
+  limited.backend.SetSupplyVoltage(kSimRestingSupplyV);
+  limited.backend.Neutral();
+  limited.Step(1);
+  EXPECT_DOUBLE_EQ(limited.state.motors[0].supply_current_a, 0.0);
+  EXPECT_DOUBLE_EQ(limited.state.motors[0].stator_current_a, 0.0);
 }
 
 // REQ-DEV-10: End-of-travel hard stops clamp position, zero velocity when
@@ -1789,49 +1715,40 @@ TEST(SimMotorDiagnostics,
     cfg.motors[0].soft_limits = false;
     cfg.motors[0].inverted = inverted;
     cfg.motors[0].sensor_to_mechanism_ratio = 5.0;
-    PhysicsSimBackend backend;
-    backend.SetHardStops(
+    PhysicsRig rig;
+    rig.backend.SetHardStops(
         {{.motor = "roller", .min_rot = -0.3, .max_rot = 0.5}});
-    ASSERT_TRUE(backend.Configure(cfg));
+    ASSERT_TRUE(rig.Configure(cfg));
     // Reconfigure (as a config pushed by the bridge): hard stops survive.
     cfg.motors[0].max_voltage = 11.0;
-    ASSERT_TRUE(backend.Configure(cfg));
+    ASSERT_TRUE(rig.Configure(cfg));
 
-    State s{};
-    s.motor_count = 1;
-    uint64_t now_us = 0;
-    std::array<MotorRequest, 1> cmd{{{1, Mode::kVoltage, 0, -1.5, 0.0}}};
-    ASSERT_TRUE(backend.Apply(cmd));
-    StepBackend(backend, s, now_us, 5000, 200);  // 1 s into min_rot stop.
-    EXPECT_DOUBLE_EQ(s.motors[0].position_rot, -0.3);
-    EXPECT_DOUBLE_EQ(s.motors[0].velocity_rps, 0.0);
-    EXPECT_NEAR(s.motors[0].stator_current_a, 1.5 * 366.0 / 12.0, 1e-9);
+    ASSERT_TRUE(rig.Apply(Voltage(1, -1.5)));
+    rig.Step(200);  // 1 s into min_rot stop.
+    EXPECT_DOUBLE_EQ(rig.state.motors[0].position_rot, -0.3);
+    EXPECT_DOUBLE_EQ(rig.state.motors[0].velocity_rps, 0.0);
+    EXPECT_NEAR(rig.state.motors[0].stator_current_a, 1.5 * 366.0 / 12.0, 1e-9);
 
     // Reversing drives freely off min_rot and stalls at max_rot.
-    cmd[0].demand = 1.5;
-    ASSERT_TRUE(backend.Apply(cmd));
-    StepBackend(backend, s, now_us, 5000, 5);
-    EXPECT_GT(s.motors[0].position_rot, -0.3);
-    EXPECT_GT(s.motors[0].velocity_rps, 0.0);
-    StepBackend(backend, s, now_us, 5000, 200);
-    EXPECT_DOUBLE_EQ(s.motors[0].position_rot, 0.5);
-    EXPECT_DOUBLE_EQ(s.motors[0].velocity_rps, 0.0);
-    EXPECT_NEAR(s.motors[0].stator_current_a, 1.5 * 366.0 / 12.0, 1e-9);
+    ASSERT_TRUE(rig.Apply(Voltage(1, 1.5)));
+    rig.Step(5);
+    EXPECT_GT(rig.state.motors[0].position_rot, -0.3);
+    EXPECT_GT(rig.state.motors[0].velocity_rps, 0.0);
+    rig.Step(200);
+    EXPECT_DOUBLE_EQ(rig.state.motors[0].position_rot, 0.5);
+    EXPECT_DOUBLE_EQ(rig.state.motors[0].velocity_rps, 0.0);
+    EXPECT_NEAR(rig.state.motors[0].stator_current_a, 1.5 * 366.0 / 12.0, 1e-9);
   }
 
   // One-sided hard stop (min_rot only): clamps below, free above.
   auto cfg = SingleMotorConfig();
   cfg.motors[0].soft_limits = false;
-  PhysicsSimBackend backend;
-  backend.SetHardStops({{.motor = "roller", .min_rot = -0.2}});
-  ASSERT_TRUE(backend.Configure(cfg));
-  State s{};
-  s.motor_count = 1;
-  uint64_t now_us = 0;
-  std::array<MotorRequest, 1> cmd{{{1, Mode::kVoltage, 0, 2.0, 0.0}}};
-  ASSERT_TRUE(backend.Apply(cmd));
-  StepBackend(backend, s, now_us, 5000, 100);
-  EXPECT_GT(s.motors[0].position_rot, 5.0);
+  PhysicsRig rig;
+  rig.backend.SetHardStops({{.motor = "roller", .min_rot = -0.2}});
+  ASSERT_TRUE(rig.Configure(cfg));
+  ASSERT_TRUE(rig.Apply(Voltage(1, 2.0)));
+  rig.Step(100);
+  EXPECT_GT(rig.state.motors[0].position_rot, 5.0);
 }
 
 // REQ-DEV-10: SupplyCurrent is signed (positive when drawing from the battery,
@@ -1848,40 +1765,35 @@ TEST(SimMotorDiagnostics,
     cfg.motors[0].inverted = inverted;
     cfg.motors[0].stator_limit_a = 40.0;
     cfg.motors[0].supply_limit_a = 15.0;
-    PhysicsSimBackend backend;
-    ASSERT_TRUE(backend.Configure(cfg));
-    State s{};
-    s.motor_count = 1;
-    uint64_t now_us = 0;
+    PhysicsRig rig;
+    ASSERT_TRUE(rig.Configure(cfg));
 
     // Motoring from rest: positive battery draw capped at supply_limit_a.
-    std::array<MotorRequest, 1> cmd{{{1, Mode::kVoltage, 0, 12.0, 0.0}}};
-    ASSERT_TRUE(backend.Apply(cmd));
-    StepBackend(backend, s, now_us, 5000, 1);
-    EXPECT_GT(s.motors[0].supply_current_a, 0.0);
-    EXPECT_LE(s.motors[0].supply_current_a, 15.0 + 1e-9);
+    ASSERT_TRUE(rig.Apply(Voltage(1, 12.0)));
+    rig.Step(1);
+    EXPECT_GT(rig.state.motors[0].supply_current_a, 0.0);
+    EXPECT_LE(rig.state.motors[0].supply_current_a, 15.0 + 1e-9);
 
     // Spin up to 12 V free speed (~100 rps, back-EMF ~11.93 V).
-    StepBackend(backend, s, now_us, 5000, 400);
-    ASSERT_GT(s.motors[0].velocity_rps, 95.0);
-    EXPECT_GT(s.motors[0].supply_current_a, 0.0);
+    rig.Step(400);
+    ASSERT_GT(rig.state.motors[0].velocity_rps, 95.0);
+    EXPECT_GT(rig.state.motors[0].supply_current_a, 0.0);
 
     // Regenerative braking: commanding 6 V below ~11.93 V back-EMF holds
     // applied voltage at back-EMF - 40 A * R (~10.62 V), returning ~33.7 A to
     // the battery (negative, and not clamped to -15 A by supply_limit_a).
-    cmd[0].demand = 6.0;
-    ASSERT_TRUE(backend.Apply(cmd));
-    StepBackend(backend, s, now_us, 1, 1);  // 1 us later: still near 100 rps.
-    EXPECT_NEAR(s.motors[0].stator_current_a, 40.0, 0.5);
-    EXPECT_LT(s.motors[0].supply_current_a, -25.0);
+    ASSERT_TRUE(rig.Apply(Voltage(1, 6.0)));
+    rig.Step(1, 1);  // 1 us later: still near 100 rps.
+    EXPECT_NEAR(rig.state.motors[0].stator_current_a, 40.0, 0.5);
+    EXPECT_LT(rig.state.motors[0].supply_current_a, -25.0);
 
     // Brownout while still near 100 rps: voltage ceiling drops to 6.0 V, which
     // is ~5.93 V below back-EMF (~181 A). StatorCurrent must report the actual
     // winding current rather than hiding it behind a second stator_limit_a cap.
-    backend.SetSupplyVoltage(6.0);
-    StepBackend(backend, s, now_us, 1, 1);
-    EXPECT_GT(s.motors[0].stator_current_a, 100.0);
-    EXPECT_LT(s.motors[0].supply_current_a, -100.0);
+    rig.backend.SetSupplyVoltage(6.0);
+    rig.Step(1, 1);
+    EXPECT_GT(rig.state.motors[0].stator_current_a, 100.0);
+    EXPECT_LT(rig.state.motors[0].supply_current_a, -100.0);
   }
 }
 
@@ -1907,43 +1819,38 @@ TEST(SimMotorDiagnostics, HardStopOnMasterClampsAndStallsFollowers) {
         follower.sensor_to_mechanism_ratio = follower_gear;
         cfg.motors.push_back(follower);
 
-        PhysicsSimBackend backend;
-        backend.SetHardStops(
+        PhysicsRig rig;
+        rig.backend.SetHardStops(
             {{.motor = "roller", .min_rot = -0.3, .max_rot = 0.5}});
-        ASSERT_TRUE(backend.Configure(cfg));
+        ASSERT_TRUE(rig.Configure(cfg));
 
-        State s{};
-        s.motor_count = 2;
-        uint64_t now_us = 0;
         const double sign = oppose ? -1.0 : 1.0;
         const double scale = 5.0 / follower_gear;
-        std::array<MotorRequest, 2> cmd{
-            {{1, Mode::kVoltage, 0, -1.5, 0.0}, Duty(2, 0.0)}};
-        ASSERT_TRUE(backend.Apply(cmd));
-        StepBackend(backend, s, now_us, 5000, 200);  // 1 s into min_rot stop.
-        EXPECT_DOUBLE_EQ(s.motors[0].position_rot, -0.3);
-        EXPECT_DOUBLE_EQ(s.motors[0].velocity_rps, 0.0);
-        EXPECT_DOUBLE_EQ(s.motors[1].position_rot, -0.3 * sign * scale);
-        EXPECT_DOUBLE_EQ(s.motors[1].velocity_rps, 0.0);
-        EXPECT_NEAR(s.motors[1].stator_current_a, s.motors[0].stator_current_a,
+        ASSERT_TRUE(rig.Apply(std::array{Voltage(1, -1.5), Duty(2, 0.0)}));
+        rig.Step(200);  // 1 s into min_rot stop.
+        EXPECT_DOUBLE_EQ(rig.state.motors[0].position_rot, -0.3);
+        EXPECT_DOUBLE_EQ(rig.state.motors[0].velocity_rps, 0.0);
+        EXPECT_DOUBLE_EQ(rig.state.motors[1].position_rot, -0.3 * sign * scale);
+        EXPECT_DOUBLE_EQ(rig.state.motors[1].velocity_rps, 0.0);
+        EXPECT_NEAR(rig.state.motors[1].stator_current_a,
+                    rig.state.motors[0].stator_current_a, 1e-9);
+        EXPECT_NEAR(rig.state.motors[1].stator_current_a, 1.5 * 366.0 / 12.0,
                     1e-9);
-        EXPECT_NEAR(s.motors[1].stator_current_a, 1.5 * 366.0 / 12.0, 1e-9);
 
         // Reversing drives both master and follower freely off min_rot to
         // max_rot.
-        cmd[0].demand = 1.5;
-        ASSERT_TRUE(backend.Apply(cmd));
-        StepBackend(backend, s, now_us, 5000, 5);
-        EXPECT_GT(s.motors[0].position_rot, -0.3);
-        EXPECT_GT(s.motors[1].position_rot * sign, -0.3 * scale);
-        EXPECT_GT(s.motors[1].velocity_rps * sign, 0.0);
-        StepBackend(backend, s, now_us, 5000, 200);
-        EXPECT_DOUBLE_EQ(s.motors[0].position_rot, 0.5);
-        EXPECT_DOUBLE_EQ(s.motors[0].velocity_rps, 0.0);
-        EXPECT_DOUBLE_EQ(s.motors[1].position_rot, 0.5 * sign * scale);
-        EXPECT_DOUBLE_EQ(s.motors[1].velocity_rps, 0.0);
-        EXPECT_NEAR(s.motors[1].stator_current_a, s.motors[0].stator_current_a,
-                    1e-9);
+        ASSERT_TRUE(rig.Apply(std::array{Voltage(1, 1.5), Duty(2, 0.0)}));
+        rig.Step(5);
+        EXPECT_GT(rig.state.motors[0].position_rot, -0.3);
+        EXPECT_GT(rig.state.motors[1].position_rot * sign, -0.3 * scale);
+        EXPECT_GT(rig.state.motors[1].velocity_rps * sign, 0.0);
+        rig.Step(200);
+        EXPECT_DOUBLE_EQ(rig.state.motors[0].position_rot, 0.5);
+        EXPECT_DOUBLE_EQ(rig.state.motors[0].velocity_rps, 0.0);
+        EXPECT_DOUBLE_EQ(rig.state.motors[1].position_rot, 0.5 * sign * scale);
+        EXPECT_DOUBLE_EQ(rig.state.motors[1].velocity_rps, 0.0);
+        EXPECT_NEAR(rig.state.motors[1].stator_current_a,
+                    rig.state.motors[0].stator_current_a, 1e-9);
       }
     }
   }
@@ -1959,38 +1866,30 @@ TEST(SimMotorDiagnostics, HardStopUsesRemoteCancoderFeedbackDirection) {
   cfg.motors[0].soft_limits = false;
   cfg.motors[0].inverted = false;
   cfg.motors[0].sensor_to_mechanism_ratio = 5.0;
-  SensorConfig encoder{2, "encoder", SensorKind::kCANcoder, 20, "rio"};
-  encoder.inverted = true;
-  cfg.sensors.push_back(encoder);
+  cfg.sensors.push_back(CancoderSensor(2, "encoder", 20, /*inverted=*/true));
   cfg.motors[0].feedback = Feedback::kRemoteCANcoder;
   cfg.motors[0].feedback_sensor_id = 2;
 
-  PhysicsSimBackend backend;
-  backend.SetHardStops({{.motor = "roller", .min_rot = -0.3, .max_rot = 0.5}});
-  ASSERT_TRUE(backend.Configure(cfg));
-
-  State s{};
-  s.motor_count = 1;
-  s.sensor_count = 1;
-  uint64_t now_us = 0;
+  PhysicsRig rig;
+  rig.backend.SetHardStops(
+      {{.motor = "roller", .min_rot = -0.3, .max_rot = 0.5}});
+  ASSERT_TRUE(rig.Configure(cfg));
 
   // Positive motor voltage moves the inverted CANcoder reading negatively into
   // min_rot = -0.3 (not -0.5, which Direction would clamp it to).
-  std::array<MotorRequest, 1> cmd{{{1, Mode::kVoltage, 0, 1.5, 0.0}}};
-  ASSERT_TRUE(backend.Apply(cmd));
-  StepBackend(backend, s, now_us, 5000, 200);
-  EXPECT_DOUBLE_EQ(s.motors[0].position_rot, -0.3);
-  EXPECT_DOUBLE_EQ(s.motors[0].velocity_rps, 0.0);
-  EXPECT_NEAR(s.motors[0].stator_current_a, 1.5 * 366.0 / 12.0, 1e-9);
+  ASSERT_TRUE(rig.Apply(Voltage(1, 1.5)));
+  rig.Step(200);
+  EXPECT_DOUBLE_EQ(rig.state.motors[0].position_rot, -0.3);
+  EXPECT_DOUBLE_EQ(rig.state.motors[0].velocity_rps, 0.0);
+  EXPECT_NEAR(rig.state.motors[0].stator_current_a, 1.5 * 366.0 / 12.0, 1e-9);
 
   // Negative motor voltage moves the inverted CANcoder reading positively into
   // max_rot = +0.5 (not +0.3).
-  cmd[0].demand = -1.5;
-  ASSERT_TRUE(backend.Apply(cmd));
-  StepBackend(backend, s, now_us, 5000, 200);
-  EXPECT_DOUBLE_EQ(s.motors[0].position_rot, 0.5);
-  EXPECT_DOUBLE_EQ(s.motors[0].velocity_rps, 0.0);
-  EXPECT_NEAR(s.motors[0].stator_current_a, 1.5 * 366.0 / 12.0, 1e-9);
+  ASSERT_TRUE(rig.Apply(Voltage(1, -1.5)));
+  rig.Step(200);
+  EXPECT_DOUBLE_EQ(rig.state.motors[0].position_rot, 0.5);
+  EXPECT_DOUBLE_EQ(rig.state.motors[0].velocity_rps, 0.0);
+  EXPECT_NEAR(rig.state.motors[0].stator_current_a, 1.5 * 366.0 / 12.0, 1e-9);
 }
 
 // REQ-DEV-10, REQ-DEV-05: StepChassis applies drive motor inversion, steer
@@ -2223,37 +2122,32 @@ TEST(SimBelievability, ContinuousWrapTakesShortestPathAcrossHalfTurnSeam) {
     c.motors[0].slots[0].p = 12.0;
     c.motors[0].slots[0].d = 0.2;
     c.motors[0].slots[0].v = 0.12;
-    PhysicsSimBackend backend;
-    ASSERT_TRUE(backend.Configure(c));
+    PhysicsRig rig;
+    ASSERT_TRUE(rig.Configure(c));
 
-    State s{};
-    uint64_t now_us = 0;
-    std::array<MotorRequest, 1> cmd{{{1, mode, 0, 0.48, 0.0}}};
-    ASSERT_TRUE(backend.Apply(cmd));
-    StepBackend(backend, s, now_us, 5000, 400);
-    ASSERT_NEAR(s.motors[0].position_rot, 0.48, 0.01);
+    ASSERT_TRUE(rig.Apply({1, mode, 0, 0.48, 0.0}));
+    rig.Step(400);
+    ASSERT_NEAR(rig.state.motors[0].position_rot, 0.48, 0.01);
 
     // Cross the +0.5 seam: 0.48 -> -0.48 must travel +0.04 to +0.52.
-    cmd[0].demand = -0.48;
-    ASSERT_TRUE(backend.Apply(cmd));
-    double min_pos = s.motors[0].position_rot;
+    ASSERT_TRUE(rig.Apply({1, mode, 0, -0.48, 0.0}));
+    double min_pos = rig.state.motors[0].position_rot;
     for (int i = 0; i < 400; ++i) {
-      StepBackend(backend, s, now_us, 5000, 1);
-      min_pos = std::min(min_pos, s.motors[0].position_rot);
+      rig.Step(1);
+      min_pos = std::min(min_pos, rig.state.motors[0].position_rot);
     }
     EXPECT_GT(min_pos, 0.45);
-    EXPECT_NEAR(s.motors[0].position_rot, 0.52, 0.01);
+    EXPECT_NEAR(rig.state.motors[0].position_rot, 0.52, 0.01);
 
     // Cross back across the seam: 0.52 -> +0.48 must travel -0.04 to +0.48.
-    cmd[0].demand = 0.48;
-    ASSERT_TRUE(backend.Apply(cmd));
-    double max_pos = s.motors[0].position_rot;
+    ASSERT_TRUE(rig.Apply({1, mode, 0, 0.48, 0.0}));
+    double max_pos = rig.state.motors[0].position_rot;
     for (int i = 0; i < 400; ++i) {
-      StepBackend(backend, s, now_us, 5000, 1);
-      max_pos = std::max(max_pos, s.motors[0].position_rot);
+      rig.Step(1);
+      max_pos = std::max(max_pos, rig.state.motors[0].position_rot);
     }
     EXPECT_LT(max_pos, 0.55);
-    EXPECT_NEAR(s.motors[0].position_rot, 0.48, 0.01);
+    EXPECT_NEAR(rig.state.motors[0].position_rot, 0.48, 0.01);
   }
 }
 
@@ -2278,33 +2172,29 @@ TEST(SimBelievability,
     m.slots[0].a = 0.05;
     m.slots[0].d = 0.1;
 
-    PhysicsSimBackend backend;
-    ASSERT_TRUE(backend.Configure(c));
-    State s{};
-    uint64_t now_us = 0;
-    std::array<MotorRequest, 1> cmd{{{1, Mode::kMotionMagic, 0, 20.0, 0.0}}};
-    ASSERT_TRUE(backend.Apply(cmd));
+    PhysicsRig rig;
+    ASSERT_TRUE(rig.Configure(c));
+    ASSERT_TRUE(rig.Apply(MotionMagicReq(1, 20.0)));
     // Accelerate to cruise (~10 rps); stopping distance is ~5 rot.
-    StepBackend(backend, s, now_us, 5000, 250);
-    ASSERT_GT(s.motors[0].velocity_rps, 8.0);
+    rig.Step(250);
+    ASSERT_GT(rig.state.motors[0].velocity_rps, 8.0);
 
-    const double pos_at_change = s.motors[0].position_rot;
-    const double vel_at_change = s.motors[0].velocity_rps;
+    const double pos_at_change = rig.state.motors[0].position_rot;
+    const double vel_at_change = rig.state.motors[0].velocity_rps;
     const double shortened_goal = pos_at_change + 0.5;
-    cmd[0].demand = shortened_goal;
-    ASSERT_TRUE(backend.Apply(cmd));
+    ASSERT_TRUE(rig.Apply(MotionMagicReq(1, shortened_goal)));
 
     // First step after shortening: must continue forward and not spike accel
     // (old code teleported profile_pos backwards and spiked voltage to -12 V).
-    StepBackend(backend, s, now_us, 5000, 1);
-    EXPECT_GT(s.motors[0].position_rot, pos_at_change);
-    EXPECT_GT(s.motors[0].velocity_rps, 0.5 * vel_at_change);
-    EXPECT_GT(backend.applied_voltage(0), -6.0);
+    rig.Step(1);
+    EXPECT_GT(rig.state.motors[0].position_rot, pos_at_change);
+    EXPECT_GT(rig.state.motors[0].velocity_rps, 0.5 * vel_at_change);
+    EXPECT_GT(rig.backend.applied_voltage(0), -6.0);
 
     // Continue stepping: must settle cleanly at the shortened goal.
-    StepBackend(backend, s, now_us, 5000, 1200);
-    EXPECT_NEAR(s.motors[0].position_rot, shortened_goal, 0.02);
-    EXPECT_NEAR(s.motors[0].velocity_rps, 0.0, 0.02);
+    rig.Step(1200);
+    EXPECT_NEAR(rig.state.motors[0].position_rot, shortened_goal, 0.02);
+    EXPECT_NEAR(rig.state.motors[0].velocity_rps, 0.0, 0.02);
   }
 
   // Direct acceleration bound check: kA = 0.5, kP = kV = kD = 0 so applied
@@ -2321,21 +2211,18 @@ TEST(SimBelievability,
     m.supply_limit_a = 400.0;
     m.slots[0].a = 0.5;  // Expected |applied_voltage| <= 5.0 V.
 
-    PhysicsSimBackend backend;
-    ASSERT_TRUE(backend.Configure(c));
-    State s{};
-    uint64_t now_us = 0;
+    PhysicsRig rig;
+    ASSERT_TRUE(rig.Configure(c));
     // Spin rotor to > 20 rps (above cruise = 5 rps), then engage Motion Magic.
-    std::array<MotorRequest, 1> cmd{Duty(1, 0.4)};
-    ASSERT_TRUE(backend.Apply(cmd));
-    StepBackend(backend, s, now_us, 5000, 100);
-    ASSERT_GT(s.motors[0].velocity_rps, 20.0);
+    ASSERT_TRUE(rig.Apply(Duty(1, 0.4)));
+    rig.Step(100);
+    ASSERT_GT(rig.state.motors[0].velocity_rps, 20.0);
 
-    cmd[0] = {1, Mode::kMotionMagic, 0, s.motors[0].position_rot + 0.5, 0.0};
-    ASSERT_TRUE(backend.Apply(cmd));
+    ASSERT_TRUE(
+        rig.Apply(MotionMagicReq(1, rig.state.motors[0].position_rot + 0.5)));
     for (int i = 0; i < 400; ++i) {
-      StepBackend(backend, s, now_us, 5000, 1);
-      EXPECT_LE(std::abs(backend.applied_voltage(0)), 5.0 + 1e-6)
+      rig.Step(1);
+      EXPECT_LE(std::abs(rig.backend.applied_voltage(0)), 5.0 + 1e-6)
           << "step " << i;
     }
   }
@@ -2370,19 +2257,16 @@ TEST(SimBelievability, ZeroSupplyVoltageAppliesZeroVoltsAcrossAllModes) {
     c.motors[0].max_torque_current_a = 40.0;
     c.motors[0].slots[0].p = 10.0;
     c.motors[0].slots[0].v = 0.5;
-    PhysicsSimBackend backend;
-    ASSERT_TRUE(backend.Configure(c));
-    backend.SetSupplyVoltage(0.0);
-    std::array<MotorRequest, 1> cmd{{{1, mode, 0, 5.0, 0.0}}};
-    ASSERT_TRUE(backend.Apply(cmd));
-    State s{};
-    uint64_t now_us = 0;
-    StepBackend(backend, s, now_us, 5000, 20);
-    EXPECT_DOUBLE_EQ(backend.applied_voltage(0), 0.0);
-    EXPECT_DOUBLE_EQ(s.motors[0].voltage, 0.0);
-    EXPECT_DOUBLE_EQ(s.motors[0].velocity_rps, 0.0);
-    EXPECT_DOUBLE_EQ(s.motors[0].position_rot, 0.0);
-    EXPECT_DOUBLE_EQ(s.motors[0].supply_current_a, 0.0);
+    PhysicsRig rig;
+    ASSERT_TRUE(rig.Configure(c));
+    rig.backend.SetSupplyVoltage(0.0);
+    ASSERT_TRUE(rig.Apply({1, mode, 0, 5.0, 0.0}));
+    rig.Step(20);
+    EXPECT_DOUBLE_EQ(rig.backend.applied_voltage(0), 0.0);
+    EXPECT_DOUBLE_EQ(rig.state.motors[0].voltage, 0.0);
+    EXPECT_DOUBLE_EQ(rig.state.motors[0].velocity_rps, 0.0);
+    EXPECT_DOUBLE_EQ(rig.state.motors[0].position_rot, 0.0);
+    EXPECT_DOUBLE_EQ(rig.state.motors[0].supply_current_a, 0.0);
   }
 }
 
@@ -2391,66 +2275,59 @@ TEST(SimBelievability, ZeroSupplyVoltageAppliesZeroVoltsAcrossAllModes) {
 TEST(SimBelievability,
      DisconnectingOrFreezingMotorKeepsHealthyCancoderReading) {
   Config c = SingleMotorConfig();
-  SensorConfig enc{2, "encoder", SensorKind::kCANcoder, 20, "rio"};
-  enc.offset_rot = 0.1;
-  c.sensors.push_back(enc);
+  c.sensors.push_back(CancoderSensor(2, "encoder", 20, false, 0.1));
   c.motors[0].feedback = Feedback::kRemoteCANcoder;
   c.motors[0].feedback_sensor_id = 2;
   c.motors[0].sensor_to_mechanism_ratio = 2.0;
 
-  PhysicsSimBackend backend;
-  ASSERT_TRUE(backend.Configure(c));
-  std::array<MotorRequest, 1> cmd{{{1, Mode::kVoltage, 0, 2.0, 0.0}}};
-  ASSERT_TRUE(backend.Apply(cmd));
-  State s{};
-  uint64_t now_us = 0;
-  StepBackend(backend, s, now_us, 5000, 10);
+  PhysicsRig rig;
+  ASSERT_TRUE(rig.Configure(c));
+  ASSERT_TRUE(rig.Apply(Voltage(1, 2.0)));
+  rig.Step(10);
   // Stop motor away from 0.0 rot on the CANcoder.
-  backend.Neutral();
-  StepBackend(backend, s, now_us, 5000, 50);
-  const double settled_sensor = s.sensors[0].position_rot;
+  rig.backend.Neutral();
+  rig.Step(50);
+  const double settled_sensor = rig.state.sensors[0].position_rot;
   ASSERT_GT(std::abs(settled_sensor), 0.05);
 
-  backend.SetMotorConnected(1, false);
-  StepBackend(backend, s, now_us, 5000, 2);
-  EXPECT_FALSE(s.motors[0].valid);
-  EXPECT_TRUE(s.sensors[0].valid);
-  EXPECT_NEAR(s.sensors[0].position_rot, settled_sensor, 1e-9);
+  rig.backend.SetMotorConnected(1, false);
+  rig.Step(2);
+  EXPECT_FALSE(rig.state.motors[0].valid);
+  EXPECT_TRUE(rig.state.sensors[0].valid);
+  EXPECT_NEAR(rig.state.sensors[0].position_rot, settled_sensor, 1e-9);
 
-  backend.SetMotorConnected(1, true);
-  backend.FreezeFeedback(1);
-  StepBackend(backend, s, now_us, 5000, 2);
-  EXPECT_TRUE(s.motors[0].valid);
-  EXPECT_TRUE(s.sensors[0].valid);
-  EXPECT_NEAR(s.sensors[0].position_rot, settled_sensor, 1e-9);
+  rig.backend.SetMotorConnected(1, true);
+  rig.backend.FreezeFeedback(1);
+  rig.Step(2);
+  EXPECT_TRUE(rig.state.motors[0].valid);
+  EXPECT_TRUE(rig.state.sensors[0].valid);
+  EXPECT_NEAR(rig.state.sensors[0].position_rot, settled_sensor, 1e-9);
 }
 
 // REQ-DEV-10: Configure() and RestartController() both clear an explicit
 // brownout (SetPowerHealth's flag), here at 7 V, above the brownout voltage.
 TEST(SimHealth, ConfigureAndRestartControllerClearBrownout) {
   const Config cfg = SingleMotorConfig();
-  PhysicsSimBackend backend;
-  ASSERT_TRUE(backend.Configure(cfg));
-  State s{};
-  uint64_t now_us = 0;
+  PhysicsRig rig;
+  ASSERT_TRUE(rig.Configure(cfg));
 
-  backend.SetPowerHealth(7.0, true);
-  StepBackend(backend, s, now_us, 5000, 1);
-  ASSERT_TRUE(s.health.brownout);
-  ASSERT_DOUBLE_EQ(s.health.battery_v, 7.0);
+  rig.backend.SetPowerHealth(7.0, true);
+  rig.Step(1);
+  ASSERT_TRUE(rig.state.health.brownout);
+  ASSERT_DOUBLE_EQ(rig.state.health.battery_v, 7.0);
 
-  backend.RestartController();
-  StepBackend(backend, s, now_us, 5000, 1);
-  EXPECT_FALSE(s.health.brownout);
+  rig.backend.RestartController();
+  rig.Step(1);
+  EXPECT_FALSE(rig.state.health.brownout);
 
-  backend.SetPowerHealth(7.0, true);
-  StepBackend(backend, s, now_us, 5000, 1);
-  ASSERT_TRUE(s.health.brownout);
+  rig.backend.SetPowerHealth(7.0, true);
+  rig.Step(1);
+  ASSERT_TRUE(rig.state.health.brownout);
 
-  ASSERT_TRUE(backend.Configure(cfg));
-  StepBackend(backend, s, now_us, 5000, 1);
-  EXPECT_FALSE(s.health.brownout);
-  EXPECT_DOUBLE_EQ(s.health.battery_v, kSimRestingSupplyV);
+  ASSERT_TRUE(rig.Configure(cfg));
+  rig.Step(1);
+  EXPECT_FALSE(rig.state.health.brownout);
+  EXPECT_DOUBLE_EQ(rig.state.health.battery_v, kSimRestingSupplyV);
 }
 
 // REQ-DEV-10: both simulated backends report brownout below the brownout
@@ -2620,22 +2497,16 @@ TEST(SimBelievability,
   }
 }
 
-namespace {
-
-constexpr double kTestTau = 6.28318530717958647692;
-
 Config FourCornerSwerveConfig(double gear_ratio = 6.75,
                               double stator_limit_a = 80.0,
                               double supply_limit_a = 400.0) {
   Config config;
   config.commissioned = true;
   config.command_timeout_us = 100000;
-  const std::array<const char*, 4> names{"front_left", "front_right",
-                                         "back_left", "back_right"};
-  for (std::size_t i = 0; i < names.size(); ++i) {
+  for (std::size_t i = 0; i < kSwerveCornerNames.size(); ++i) {
     auto drive = TestMotor(static_cast<uint16_t>(2 * i + 1), "drive",
                            static_cast<int>(2 * i + 1));
-    drive.name = std::string(names[i]) + "_drive";
+    drive.name = std::string(kSwerveCornerNames[i]) + "_drive";
     drive.sensor_to_mechanism_ratio = gear_ratio;
     drive.stator_limit_a = stator_limit_a;
     drive.supply_limit_a = supply_limit_a;
@@ -2643,7 +2514,7 @@ Config FourCornerSwerveConfig(double gear_ratio = 6.75,
 
     auto steer = TestMotor(static_cast<uint16_t>(2 * i + 2), "steer",
                            static_cast<int>(2 * i + 2));
-    steer.name = std::string(names[i]) + "_steer";
+    steer.name = std::string(kSwerveCornerNames[i]) + "_steer";
     steer.continuous_wrap = true;
     steer.slots[0].p = 20.0;
     steer.slots[0].d = 0.2;
@@ -2653,11 +2524,9 @@ Config FourCornerSwerveConfig(double gear_ratio = 6.75,
     config.motors.push_back(drive);
     config.motors.push_back(steer);
   }
-  config.sensors.push_back({20, "imu", SensorKind::kPigeon2, 30, "rio"});
+  config.sensors.push_back(PigeonSensor(20, "imu", 30));
   return config;
 }
-
-}  // namespace
 
 // REQ-DEV-10: Rigid-body mechanism ODE obeys analytical current-limited
 // flywheel spin-up (delta_omega ~= (G * k_t * I_lim / J_mech) * dt), scales
@@ -2671,7 +2540,7 @@ TEST(SimMechanismOde, FlywheelSpinUpInertiaGearingAndStaticFriction) {
   const sim::MotorModel x60 = sim::MotorModelFor(MotorType::kKrakenX60);
   const double expected_delta_rps =
       (kGear * x60.torque_constant_nm_per_a() * kStatorLimit / kInertia) * kDt /
-      kTestTau;
+      kTauRad;
 
   Config cfg = SingleMotorConfig();
   cfg.motors[0].sensor_to_mechanism_ratio = kGear;
@@ -2679,20 +2548,17 @@ TEST(SimMechanismOde, FlywheelSpinUpInertiaGearingAndStaticFriction) {
   cfg.motors[0].supply_limit_a = 400.0;
 
   // SetMechanisms before Configure() must survive Configure().
-  PhysicsSimBackend backend;
-  backend.SetMechanisms({{.motor = "roller",
-                          .inertia_kg_m2 = kInertia,
-                          .load = sim::LoadKind::kFlywheel}});
-  ASSERT_TRUE(backend.Configure(cfg));
-  std::array<MotorRequest, 1> cmd{{{1, Mode::kVoltage, 0, 12.0, 0.0}}};
-  ASSERT_TRUE(backend.Apply(cmd));
-  State s{};
-  uint64_t now_us = 0;
-  StepBackend(backend, s, now_us, 5000, 1);   // dt = 0
-  StepBackend(backend, s, now_us, 5000, 10);  // 50 ms
-  EXPECT_NEAR(s.motors[0].velocity_rps, expected_delta_rps,
+  PhysicsRig rig;
+  rig.backend.SetMechanisms({{.motor = "roller",
+                              .inertia_kg_m2 = kInertia,
+                              .load = sim::LoadKind::kFlywheel}});
+  ASSERT_TRUE(rig.Configure(cfg));
+  ASSERT_TRUE(rig.Apply(Voltage(1, 12.0)));
+  rig.Step(1);   // dt = 0
+  rig.Step(10);  // 50 ms
+  EXPECT_NEAR(rig.state.motors[0].velocity_rps, expected_delta_rps,
               0.02 * expected_delta_rps);
-  EXPECT_NEAR(s.motors[0].stator_current_a, kStatorLimit, 0.5);
+  EXPECT_NEAR(rig.state.motors[0].stator_current_a, kStatorLimit, 0.5);
 
   // Monotonicity in J: larger inertia yields strictly slower spin-up, scaling
   // inversely with J while current-limited.
@@ -2700,17 +2566,14 @@ TEST(SimMechanismOde, FlywheelSpinUpInertiaGearingAndStaticFriction) {
   std::array<double, 3> vels_by_j{};
   const std::array<double, 3> inertias{0.005, 0.02, 0.08};
   for (std::size_t idx = 0; idx < inertias.size(); ++idx) {
-    PhysicsSimBackend b;
-    b.SetMechanisms({{.motor = "roller",
-                      .inertia_kg_m2 = inertias[idx],
-                      .load = sim::LoadKind::kFlywheel}});
+    PhysicsRig b;
+    b.backend.SetMechanisms({{.motor = "roller",
+                              .inertia_kg_m2 = inertias[idx],
+                              .load = sim::LoadKind::kFlywheel}});
     ASSERT_TRUE(b.Configure(cfg));
-    ASSERT_TRUE(b.Apply(cmd));
-    State st{};
-    uint64_t t = 0;
-    StepBackend(b, st, t, 5000, 1);
-    StepBackend(b, st, t, 5000, 10);
-    vels_by_j[idx] = st.motors[0].velocity_rps;
+    ASSERT_TRUE(b.Apply(Voltage(1, 12.0)));
+    b.Step(11);
+    vels_by_j[idx] = b.state.motors[0].velocity_rps;
     EXPECT_LT(vels_by_j[idx], prev_vel);
     prev_vel = vels_by_j[idx];
   }
@@ -2723,48 +2586,42 @@ TEST(SimMechanismOde, FlywheelSpinUpInertiaGearingAndStaticFriction) {
   for (const double gear : {1.0, 2.0, 4.0}) {
     Config gcfg = cfg;
     gcfg.motors[0].sensor_to_mechanism_ratio = gear;
-    PhysicsSimBackend b;
-    b.SetMechanisms({{.motor = "roller",
-                      .inertia_kg_m2 = 0.05,
-                      .load = sim::LoadKind::kFlywheel}});
+    PhysicsRig b;
+    b.backend.SetMechanisms({{.motor = "roller",
+                              .inertia_kg_m2 = 0.05,
+                              .load = sim::LoadKind::kFlywheel}});
     ASSERT_TRUE(b.Configure(gcfg));
-    ASSERT_TRUE(b.Apply(cmd));
-    State st{};
-    uint64_t t = 0;
-    StepBackend(b, st, t, 5000, 1);
-    StepBackend(b, st, t, 5000, 5);  // 25 ms, still current-limited
-    EXPECT_GT(st.motors[0].velocity_rps, prev_gear_vel);
-    prev_gear_vel = st.motors[0].velocity_rps;
+    ASSERT_TRUE(b.Apply(Voltage(1, 12.0)));
+    b.Step(6);  // dt=0 + 25 ms, still current-limited
+    EXPECT_GT(b.state.motors[0].velocity_rps, prev_gear_vel);
+    prev_gear_vel = b.state.motors[0].velocity_rps;
   }
 
   // Static friction holds the shaft at 0 below breakaway torque and lets it
   // spin above breakaway torque.
   {
-    PhysicsSimBackend b;
-    b.SetMechanisms({{.motor = "roller",
-                      .inertia_kg_m2 = 0.01,
-                      .load = sim::LoadKind::kRoller,
-                      .viscous_damping_nm_per_radps = 0.0,
-                      .static_friction_nm = 2.0}});
+    PhysicsRig b;
+    b.backend.SetMechanisms({{.motor = "roller",
+                              .inertia_kg_m2 = 0.01,
+                              .load = sim::LoadKind::kRoller,
+                              .viscous_damping_nm_per_radps = 0.0,
+                              .static_friction_nm = 2.0}});
     ASSERT_TRUE(
         b.Configure(cfg));  // G = 2 -> 1.0 N*m rotor breakaway (~51.6 A)
     // Stator limit 40 A gives G * k_t * 40 = 1.55 N*m < 2.0 N*m static
     // friction.
-    ASSERT_TRUE(b.Apply(cmd));
-    State st{};
-    uint64_t t = 0;
-    StepBackend(b, st, t, 5000, 20);
-    EXPECT_DOUBLE_EQ(st.motors[0].velocity_rps, 0.0);
-    EXPECT_DOUBLE_EQ(st.motors[0].position_rot, 0.0);
+    ASSERT_TRUE(b.Apply(Voltage(1, 12.0)));
+    b.Step(20);
+    EXPECT_DOUBLE_EQ(b.state.motors[0].velocity_rps, 0.0);
+    EXPECT_DOUBLE_EQ(b.state.motors[0].position_rot, 0.0);
 
     // Raise stator limit to 80 A -> 3.10 N*m > 2.0 N*m: breaks away cleanly.
     Config strong = cfg;
     strong.motors[0].stator_limit_a = 80.0;
     ASSERT_TRUE(b.Configure(strong));
-    ASSERT_TRUE(b.Apply(cmd));
-    StepBackend(b, st, t, 5000, 1);
-    StepBackend(b, st, t, 5000, 20);
-    EXPECT_GT(st.motors[0].velocity_rps, 1.0);
+    ASSERT_TRUE(b.Apply(Voltage(1, 12.0)));
+    b.Step(21);
+    EXPECT_GT(b.state.motors[0].velocity_rps, 1.0);
   }
 }
 
@@ -2780,18 +2637,14 @@ TEST(SimMechanismOde, MasterAndFollowerDoubleAccelerationOnSharedShaft) {
     return c;
   };
 
-  PhysicsSimBackend single_backend;
-  single_backend.SetMechanisms({{.motor = "roller",
-                                 .inertia_kg_m2 = 0.05,
-                                 .load = sim::LoadKind::kFlywheel}});
-  ASSERT_TRUE(single_backend.Configure(make_single()));
-  std::array<MotorRequest, 1> single_cmd{{{1, Mode::kVoltage, 0, 12.0, 0.0}}};
-  ASSERT_TRUE(single_backend.Apply(single_cmd));
-  State single_state{};
-  uint64_t t0 = 0;
-  StepBackend(single_backend, single_state, t0, 5000, 1);
-  StepBackend(single_backend, single_state, t0, 5000, 10);
-  const double single_vel = single_state.motors[0].velocity_rps;
+  PhysicsRig single_rig;
+  single_rig.backend.SetMechanisms({{.motor = "roller",
+                                     .inertia_kg_m2 = 0.05,
+                                     .load = sim::LoadKind::kFlywheel}});
+  ASSERT_TRUE(single_rig.Configure(make_single()));
+  ASSERT_TRUE(single_rig.Apply(Voltage(1, 12.0)));
+  single_rig.Step(11);
+  const double single_vel = single_rig.state.motors[0].velocity_rps;
   ASSERT_GT(single_vel, 0.2);
 
   for (const bool oppose : {false, true}) {
@@ -2810,24 +2663,22 @@ TEST(SimMechanismOde, MasterAndFollowerDoubleAccelerationOnSharedShaft) {
       const std::size_t master_idx = follower_first ? 1 : 0;
       const std::size_t slave_idx = 1 - master_idx;
 
-      PhysicsSimBackend dual_backend;
-      dual_backend.SetMechanisms({{.motor = "roller",
-                                   .inertia_kg_m2 = 0.05,
-                                   .load = sim::LoadKind::kFlywheel}});
-      ASSERT_TRUE(dual_backend.Configure(dual));
+      PhysicsRig dual_rig;
+      dual_rig.backend.SetMechanisms({{.motor = "roller",
+                                       .inertia_kg_m2 = 0.05,
+                                       .load = sim::LoadKind::kFlywheel}});
+      ASSERT_TRUE(dual_rig.Configure(dual));
       std::array<MotorRequest, 2> cmd{};
-      cmd[master_idx] = {1, Mode::kVoltage, 0, 12.0, 0.0};
+      cmd[master_idx] = Voltage(1, 12.0);
       cmd[slave_idx] = Duty(2, 0.0);  // Non-neutral activates follower.
-      ASSERT_TRUE(dual_backend.Apply(cmd));
-      State st{};
-      uint64_t t = 0;
-      StepBackend(dual_backend, st, t, 5000, 1);
-      StepBackend(dual_backend, st, t, 5000, 10);
+      ASSERT_TRUE(dual_rig.Apply(cmd));
+      dual_rig.Step(11);
 
-      EXPECT_NEAR(st.motors[master_idx].velocity_rps, 2.0 * single_vel,
-                  0.03 * single_vel);
-      EXPECT_NEAR(st.motors[slave_idx].velocity_rps,
-                  st.motors[master_idx].velocity_rps * (oppose ? -1.0 : 1.0),
+      EXPECT_NEAR(dual_rig.state.motors[master_idx].velocity_rps,
+                  2.0 * single_vel, 0.03 * single_vel);
+      EXPECT_NEAR(dual_rig.state.motors[slave_idx].velocity_rps,
+                  dual_rig.state.motors[master_idx].velocity_rps *
+                      (oppose ? -1.0 : 1.0),
                   1e-9);
     }
   }
@@ -2842,22 +2693,18 @@ TEST(SimMechanismOde, BrakeNeutralStopsFasterThanCoastNeutral) {
     cfg.motors[0].brake = brake;
     cfg.motors[0].stator_limit_a = 400.0;
     cfg.motors[0].supply_limit_a = 400.0;
-    PhysicsSimBackend backend;
-    backend.SetMechanisms({{.motor = "roller",
-                            .inertia_kg_m2 = 0.005,
-                            .load = sim::LoadKind::kFlywheel,
-                            .viscous_damping_nm_per_radps = viscous}});
-    EXPECT_TRUE(backend.Configure(cfg));
-    std::array<MotorRequest, 1> cmd{{{1, Mode::kVoltage, 0, 12.0, 0.0}}};
-    EXPECT_TRUE(backend.Apply(cmd));
-    State s{};
-    uint64_t t = 0;
-    StepBackend(backend, s, t, 5000, 1);
-    StepBackend(backend, s, t, 5000, 120);  // 0.6 s spin-up
-    const double peak = s.motors[0].velocity_rps;
-    backend.Neutral();
-    StepBackend(backend, s, t, 5000, 100);  // 0.5 s unpowered decay
-    return std::pair{peak, s.motors[0].velocity_rps};
+    PhysicsRig rig;
+    rig.backend.SetMechanisms({{.motor = "roller",
+                                .inertia_kg_m2 = 0.005,
+                                .load = sim::LoadKind::kFlywheel,
+                                .viscous_damping_nm_per_radps = viscous}});
+    EXPECT_TRUE(rig.Configure(cfg));
+    EXPECT_TRUE(rig.Apply(Voltage(1, 12.0)));
+    rig.Step(121);  // dt=0 + 0.6 s spin-up
+    const double peak = rig.state.motors[0].velocity_rps;
+    rig.backend.Neutral();
+    rig.Step(100);  // 0.5 s unpowered decay
+    return std::pair{peak, rig.state.motors[0].velocity_rps};
   };
 
   const auto [brake_peak, brake_after] = run_neutral(true, 0.0);
@@ -2888,19 +2735,17 @@ TEST(SimMechanismOde, TwelveVoltFreeSpeedAndFreeCurrentMatchDatasheet) {
     cfg.motors[0].motor_type.value = c.type;
     cfg.motors[0].stator_limit_a = 1000.0;
     cfg.motors[0].supply_limit_a = 1000.0;
-    PhysicsSimBackend backend;
-    backend.SetMechanisms({{.motor = "roller",
-                            .inertia_kg_m2 = 0.001,
-                            .load = sim::LoadKind::kRoller}});
-    ASSERT_TRUE(backend.Configure(cfg));
-    std::array<MotorRequest, 1> cmd{{{1, Mode::kVoltage, 0, 12.0, 0.0}}};
-    ASSERT_TRUE(backend.Apply(cmd));
-    State s{};
-    uint64_t t = 0;
-    StepBackend(backend, s, t, 5000, 1);
-    StepBackend(backend, s, t, 5000, 500);  // 2.5 s -> > 12 time constants
-    EXPECT_NEAR(s.motors[0].velocity_rps, c.free_rps, 0.001 * c.free_rps);
-    EXPECT_NEAR(s.motors[0].stator_current_a, c.free_a, 0.02 * c.free_a);
+    PhysicsRig rig;
+    rig.backend.SetMechanisms({{.motor = "roller",
+                                .inertia_kg_m2 = 0.001,
+                                .load = sim::LoadKind::kRoller}});
+    ASSERT_TRUE(rig.Configure(cfg));
+    ASSERT_TRUE(rig.Apply(Voltage(1, 12.0)));
+    rig.Step(501);  // dt=0 + 2.5 s -> > 12 time constants
+    EXPECT_NEAR(rig.state.motors[0].velocity_rps, c.free_rps,
+                0.001 * c.free_rps);
+    EXPECT_NEAR(rig.state.motors[0].stator_current_a, c.free_a,
+                0.02 * c.free_a);
   }
 }
 
@@ -2917,34 +2762,31 @@ TEST(SimMechanismOde, SmallInertiaRemainsNumericallyStable) {
         cfg.motors[0].sensor_to_mechanism_ratio = gear;
         cfg.motors[0].stator_limit_a = 80.0;
         cfg.motors[0].supply_limit_a = 40.0;
-        PhysicsSimBackend backend;
-        backend.SetMechanisms({{.motor = "roller",
-                                .inertia_kg_m2 = j,
-                                .load = sim::LoadKind::kRoller}});
-        ASSERT_TRUE(backend.Configure(cfg));
-        std::array<MotorRequest, 1> cmd{{{1, Mode::kVoltage, 0, 12.0, 0.0}}};
-        ASSERT_TRUE(backend.Apply(cmd));
-        State s{};
-        uint64_t t = 0;
-        StepBackend(backend, s, t, dt_us, 1);
+        PhysicsRig rig;
+        rig.backend.SetMechanisms({{.motor = "roller",
+                                    .inertia_kg_m2 = j,
+                                    .load = sim::LoadKind::kRoller}});
+        ASSERT_TRUE(rig.Configure(cfg));
+        ASSERT_TRUE(rig.Apply(Voltage(1, 12.0)));
+        rig.Step(1, dt_us);
         const double free_mech_rps = 100.0 / gear;
         double prev_vel = 0.0;
         for (int step = 0; step < 30; ++step) {
-          StepBackend(backend, s, t, dt_us, 1);
-          ASSERT_TRUE(std::isfinite(s.motors[0].velocity_rps));
-          ASSERT_TRUE(std::isfinite(s.motors[0].position_rot));
-          EXPECT_GE(s.motors[0].velocity_rps, prev_vel - 1e-6);
-          EXPECT_LE(s.motors[0].velocity_rps, free_mech_rps * 1.005);
-          prev_vel = s.motors[0].velocity_rps;
+          rig.Step(1, dt_us);
+          ASSERT_TRUE(std::isfinite(rig.state.motors[0].velocity_rps));
+          ASSERT_TRUE(std::isfinite(rig.state.motors[0].position_rot));
+          EXPECT_GE(rig.state.motors[0].velocity_rps, prev_vel - 1e-6);
+          EXPECT_LE(rig.state.motors[0].velocity_rps, free_mech_rps * 1.005);
+          prev_vel = rig.state.motors[0].velocity_rps;
         }
         // Brake neutral from speed must also decay monotonically to >= 0.
-        backend.Neutral();
+        rig.backend.Neutral();
         for (int step = 0; step < 20; ++step) {
-          StepBackend(backend, s, t, dt_us, 1);
-          ASSERT_TRUE(std::isfinite(s.motors[0].velocity_rps));
-          EXPECT_LE(s.motors[0].velocity_rps, prev_vel + 1e-6);
-          EXPECT_GE(s.motors[0].velocity_rps, -1e-9);
-          prev_vel = s.motors[0].velocity_rps;
+          rig.Step(1, dt_us);
+          ASSERT_TRUE(std::isfinite(rig.state.motors[0].velocity_rps));
+          EXPECT_LE(rig.state.motors[0].velocity_rps, prev_vel + 1e-6);
+          EXPECT_GE(rig.state.motors[0].velocity_rps, -1e-9);
+          prev_vel = rig.state.motors[0].velocity_rps;
         }
       }
     }
@@ -2963,7 +2805,7 @@ TEST(SimMechanismOde, SharedCanIdAcrossBusesBindsByMotorName) {
   const sim::MotorModel x60 = sim::MotorModelFor(MotorType::kKrakenX60);
   const double expected_ode_rps =
       (kGear * x60.torque_constant_nm_per_a() * kStatorLimit / kInertia) * kDt /
-      kTestTau;
+      kTauRad;
 
   auto make_motor = [](uint16_t id, const char* name, const char* bus) {
     MotorConfig m = TestMotor(id, name, /*can_id=*/1);
@@ -2979,15 +2821,11 @@ TEST(SimMechanismOde, SharedCanIdAcrossBusesBindsByMotorName) {
   legacy_cfg.commissioned = true;
   legacy_cfg.command_timeout_us = 100000;
   legacy_cfg.motors.push_back(make_motor(1, "fl_drive", "canivore"));
-  PhysicsSimBackend legacy_backend;
-  ASSERT_TRUE(legacy_backend.Configure(legacy_cfg));
-  std::array<MotorRequest, 1> legacy_cmd{{{1, Mode::kVoltage, 0, 12.0, 0.0}}};
-  ASSERT_TRUE(legacy_backend.Apply(legacy_cmd));
-  State legacy_state{};
-  uint64_t legacy_t = 0;
-  StepBackend(legacy_backend, legacy_state, legacy_t, 5000, 1);
-  StepBackend(legacy_backend, legacy_state, legacy_t, 5000, 10);
-  const double legacy_rps = legacy_state.motors[0].velocity_rps;
+  PhysicsRig legacy_rig;
+  ASSERT_TRUE(legacy_rig.Configure(legacy_cfg));
+  ASSERT_TRUE(legacy_rig.Apply(Voltage(1, 12.0)));
+  legacy_rig.Step(11);
+  const double legacy_rps = legacy_rig.state.motors[0].velocity_rps;
   ASSERT_GT(legacy_rps, 5.0 * expected_ode_rps);
 
   // Two master motors sharing can_id = 1 across two buses; fl_drive appears
@@ -2999,23 +2837,18 @@ TEST(SimMechanismOde, SharedCanIdAcrossBusesBindsByMotorName) {
   cfg.motors.push_back(make_motor(1, "fl_drive", "canivore"));
   cfg.motors.push_back(make_motor(2, "flywheel", "rio"));
 
-  PhysicsSimBackend backend;
-  backend.SetMechanisms({{.motor = "flywheel",
-                          .inertia_kg_m2 = kInertia,
-                          .load = sim::LoadKind::kFlywheel}});
-  ASSERT_TRUE(backend.Configure(cfg));
-  std::array<MotorRequest, 2> cmd{
-      {{1, Mode::kVoltage, 0, 12.0, 0.0}, {2, Mode::kVoltage, 0, 12.0, 0.0}}};
-  ASSERT_TRUE(backend.Apply(cmd));
-  State s{};
-  uint64_t t = 0;
-  StepBackend(backend, s, t, 5000, 1);   // dt = 0
-  StepBackend(backend, s, t, 5000, 10);  // 50 ms
+  PhysicsRig rig;
+  rig.backend.SetMechanisms({{.motor = "flywheel",
+                              .inertia_kg_m2 = kInertia,
+                              .load = sim::LoadKind::kFlywheel}});
+  ASSERT_TRUE(rig.Configure(cfg));
+  ASSERT_TRUE(rig.Apply(std::array{Voltage(1, 12.0), Voltage(2, 12.0)}));
+  rig.Step(11);  // dt=0 + 50 ms
 
   // "fl_drive" (index 0, canivore, can_id = 1) keeps the legacy lag.
-  EXPECT_NEAR(s.motors[0].velocity_rps, legacy_rps, 1e-9);
+  EXPECT_NEAR(rig.state.motors[0].velocity_rps, legacy_rps, 1e-9);
   // "flywheel" (index 1, rio, can_id = 1) runs the rigid-body ODE.
-  EXPECT_NEAR(s.motors[1].velocity_rps, expected_ode_rps,
+  EXPECT_NEAR(rig.state.motors[1].velocity_rps, expected_ode_rps,
               0.02 * expected_ode_rps);
 }
 
@@ -3029,34 +2862,31 @@ TEST(SimBatteryModel, SagMultiMotorStallBrownoutOverrideAndBackwardCompat) {
     Config cfg = SingleMotorConfig();
     cfg.motors[0].stator_limit_a = 80.0;
     cfg.motors[0].supply_limit_a = 80.0;
-    PhysicsSimBackend backend;
+    PhysicsRig rig;
     const sim::BatteryModel batt{.nominal_voltage_v = 12.6,
                                  .internal_resistance_ohm = 0.025,
                                  .base_current_a = 4.0,
                                  .brownout_voltage_v = 6.75};
-    backend.SetBatteryModel(batt);
-    ASSERT_TRUE(backend.Configure(cfg));
+    rig.backend.SetBatteryModel(batt);
+    ASSERT_TRUE(rig.Configure(cfg));
 
     // Unloaded resting voltage reflects base_current_a.
-    State s{};
-    uint64_t t = 0;
-    StepBackend(backend, s, t, 5000, 1);
-    EXPECT_NEAR(s.health.battery_v, 12.6 - 0.025 * 4.0, 1e-6);
-    EXPECT_FALSE(s.health.brownout);
+    rig.Step(1);
+    EXPECT_NEAR(rig.state.health.battery_v, 12.6 - 0.025 * 4.0, 1e-6);
+    EXPECT_FALSE(rig.state.health.brownout);
 
     // Under stall (dt = 0 after fresh Configure -> rotor at rest), bus voltage
     // satisfies V_batt = V_oc - R_int * (base + supply_current_a).
-    ASSERT_TRUE(backend.Configure(cfg));
-    std::array<MotorRequest, 1> cmd{{{1, Mode::kVoltage, 0, 12.0, 0.0}}};
-    ASSERT_TRUE(backend.Apply(cmd));
-    StepBackend(backend, s, t, 5000, 1);
+    ASSERT_TRUE(rig.Configure(cfg));
+    ASSERT_TRUE(rig.Apply(Voltage(1, 12.0)));
+    rig.Step(1);
     const double expected_v =
         batt.nominal_voltage_v -
         batt.internal_resistance_ohm *
-            (batt.base_current_a + s.motors[0].supply_current_a);
-    EXPECT_LT(s.health.battery_v, 12.5);
-    EXPECT_NEAR(s.health.battery_v, expected_v, 1e-5);
-    EXPECT_FALSE(s.health.brownout);
+            (batt.base_current_a + rig.state.motors[0].supply_current_a);
+    EXPECT_LT(rig.state.health.battery_v, 12.5);
+    EXPECT_NEAR(rig.state.health.battery_v, expected_v, 1e-5);
+    EXPECT_FALSE(rig.state.health.brownout);
   }
 
   // 2. Multi-motor stall where R_eq < R_int: 4 Kraken X60s stalled against
@@ -3068,6 +2898,7 @@ TEST(SimBatteryModel, SagMultiMotorStallBrownoutOverrideAndBackwardCompat) {
     cfg.commissioned = true;
     cfg.command_timeout_us = 100000;
     std::vector<sim::HardStop> stops;
+    std::array<MotorRequest, 4> cmd{};
     for (int i = 0; i < 4; ++i) {
       auto m = TestMotor(static_cast<uint16_t>(i + 1),
                          ("m" + std::to_string(i)).c_str(), i + 1);
@@ -3076,80 +2907,76 @@ TEST(SimBatteryModel, SagMultiMotorStallBrownoutOverrideAndBackwardCompat) {
       cfg.motors.push_back(m);
       stops.push_back(
           {.motor = m.name.str(), .min_rot = -0.01, .max_rot = 0.0});
+      cmd[i] = Voltage(static_cast<uint16_t>(i + 1), 12.0);
     }
-    PhysicsSimBackend backend;
-    backend.SetHardStops(stops);
-    backend.SetBatteryModel({.nominal_voltage_v = 12.8,
-                             .internal_resistance_ohm = 0.02,
-                             .base_current_a = 0.0,
-                             .brownout_voltage_v = 6.75});
-    ASSERT_TRUE(backend.Configure(cfg));
+    PhysicsRig rig;
+    rig.backend.SetHardStops(stops);
+    rig.backend.SetBatteryModel({.nominal_voltage_v = 12.8,
+                                 .internal_resistance_ohm = 0.02,
+                                 .base_current_a = 0.0,
+                                 .brownout_voltage_v = 6.75});
+    ASSERT_TRUE(rig.Configure(cfg));
 
     const double r_eq = (12.0 / 366.0) / 4.0;
     const double expected_stall_v = 12.8 * r_eq / (r_eq + 0.02);
     ASSERT_LT(r_eq, 0.02);
     ASSERT_LT(expected_stall_v, 6.75);
 
-    std::array<MotorRequest, 4> cmd{};
-    for (std::size_t i = 0; i < 4; ++i) {
-      cmd[i] = {static_cast<uint16_t>(i + 1), Mode::kVoltage, 0, 12.0, 0.0};
-    }
-    ASSERT_TRUE(backend.Apply(cmd));
-    State s{};
-    uint64_t t = 0;
-    StepBackend(backend, s, t, 5000, 1);  // dt = 0
+    ASSERT_TRUE(rig.Apply(cmd));
+    rig.Step(1);  // dt = 0
     for (int step = 0; step < 15; ++step) {
-      StepBackend(backend, s, t, 5000, 1);
-      EXPECT_NEAR(s.health.battery_v, expected_stall_v, 1e-4)
+      rig.Step(1);
+      EXPECT_NEAR(rig.state.health.battery_v, expected_stall_v, 1e-4)
           << "step " << step;
-      EXPECT_TRUE(s.health.brownout) << "step " << step;
+      EXPECT_TRUE(rig.state.health.brownout) << "step " << step;
     }
 
     // Explicit SetSupplyVoltage overrides BatteryModel and clears
     // auto-brownout.
-    backend.SetSupplyVoltage(11.5);
-    StepBackend(backend, s, t, 5000, 1);
-    EXPECT_DOUBLE_EQ(s.health.battery_v, 11.5);
-    EXPECT_FALSE(s.health.brownout);
+    rig.backend.SetSupplyVoltage(11.5);
+    rig.Step(1);
+    EXPECT_DOUBLE_EQ(rig.state.health.battery_v, 11.5);
+    EXPECT_FALSE(rig.state.health.brownout);
 
     // ClearSupplyVoltageOverride resumes BatteryModel -> sags and browns out.
-    backend.ClearSupplyVoltageOverride();
-    StepBackend(backend, s, t, 5000, 1);
-    EXPECT_NEAR(s.health.battery_v, expected_stall_v, 1e-4);
-    EXPECT_TRUE(s.health.brownout);
+    rig.backend.ClearSupplyVoltageOverride();
+    rig.Step(1);
+    EXPECT_NEAR(rig.state.health.battery_v, expected_stall_v, 1e-4);
+    EXPECT_TRUE(rig.state.health.brownout);
 
     // Neutral removes load -> battery recovers and brownout clears.
-    backend.Neutral();
-    StepBackend(backend, s, t, 5000, 1);
-    EXPECT_DOUBLE_EQ(s.health.battery_v, 12.8);
-    EXPECT_FALSE(s.health.brownout);
+    rig.backend.Neutral();
+    rig.Step(1);
+    EXPECT_DOUBLE_EQ(rig.state.health.battery_v, 12.8);
+    EXPECT_FALSE(rig.state.health.brownout);
   }
 
   // 3. Backward compatibility: R_int = 0 with nominal = 12.8 is bit-for-bit
   // identical to never calling SetBatteryModel.
   {
-    Config cfg = SingleMotorConfig();
-    PhysicsSimBackend unset_backend;
-    PhysicsSimBackend default_batt_backend;
-    default_batt_backend.SetBatteryModel(sim::BatteryModel{});
-    ASSERT_TRUE(unset_backend.Configure(cfg));
-    ASSERT_TRUE(default_batt_backend.Configure(cfg));
-    std::array<MotorRequest, 1> cmd{{{1, Mode::kVoltage, 0, 8.0, 0.0}}};
-    ASSERT_TRUE(unset_backend.Apply(cmd));
-    ASSERT_TRUE(default_batt_backend.Apply(cmd));
-    State sa{}, sb{};
-    uint64_t ta = 0, tb = 0;
-    StepBackend(unset_backend, sa, ta, 5000, 50);
-    StepBackend(default_batt_backend, sb, tb, 5000, 50);
-    EXPECT_DOUBLE_EQ(sa.health.battery_v, sb.health.battery_v);
-    EXPECT_EQ(sa.health.brownout, sb.health.brownout);
-    EXPECT_DOUBLE_EQ(sa.motors[0].position_rot, sb.motors[0].position_rot);
-    EXPECT_DOUBLE_EQ(sa.motors[0].velocity_rps, sb.motors[0].velocity_rps);
-    EXPECT_DOUBLE_EQ(sa.motors[0].voltage, sb.motors[0].voltage);
-    EXPECT_DOUBLE_EQ(sa.motors[0].stator_current_a,
-                     sb.motors[0].stator_current_a);
-    EXPECT_DOUBLE_EQ(sa.motors[0].supply_current_a,
-                     sb.motors[0].supply_current_a);
+    const Config cfg = SingleMotorConfig();
+    PhysicsRig unset_rig, default_batt_rig;
+    default_batt_rig.backend.SetBatteryModel(sim::BatteryModel{});
+    ASSERT_TRUE(unset_rig.Configure(cfg));
+    ASSERT_TRUE(default_batt_rig.Configure(cfg));
+    ASSERT_TRUE(unset_rig.Apply(Voltage(1, 8.0)));
+    ASSERT_TRUE(default_batt_rig.Apply(Voltage(1, 8.0)));
+    unset_rig.Step(50);
+    default_batt_rig.Step(50);
+    EXPECT_DOUBLE_EQ(unset_rig.state.health.battery_v,
+                     default_batt_rig.state.health.battery_v);
+    EXPECT_EQ(unset_rig.state.health.brownout,
+              default_batt_rig.state.health.brownout);
+    EXPECT_DOUBLE_EQ(unset_rig.state.motors[0].position_rot,
+                     default_batt_rig.state.motors[0].position_rot);
+    EXPECT_DOUBLE_EQ(unset_rig.state.motors[0].velocity_rps,
+                     default_batt_rig.state.motors[0].velocity_rps);
+    EXPECT_DOUBLE_EQ(unset_rig.state.motors[0].voltage,
+                     default_batt_rig.state.motors[0].voltage);
+    EXPECT_DOUBLE_EQ(unset_rig.state.motors[0].stator_current_a,
+                     default_batt_rig.state.motors[0].stator_current_a);
+    EXPECT_DOUBLE_EQ(unset_rig.state.motors[0].supply_current_a,
+                     default_batt_rig.state.motors[0].supply_current_a);
   }
 }
 
@@ -3168,22 +2995,14 @@ TEST(SimChassisDynamics, MassMoiTractionSlipAndBackwardCompat) {
   {
     const Config cfg = FourCornerSwerveConfig(kGear, kStatorLimit, 400.0);
     auto run_mass = [&](double mass_kg) {
-      PhysicsSimBackend b;
-      b.SetChassisDynamics({.mass_kg = mass_kg});  // Survives Configure().
+      PhysicsRig b;
+      b.backend.SetChassisDynamics({.mass_kg = mass_kg});  // Survives Configure
       EXPECT_TRUE(b.Configure(cfg));
-      std::array<MotorRequest, kMaxMotors> cmd{};
-      for (std::size_t i = 0; i < 4; ++i) {
-        cmd[2 * i] = {static_cast<uint16_t>(2 * i + 1), Mode::kVoltage, 0, 12.0,
-                      0.0};
-      }
-      EXPECT_TRUE(b.Apply(cmd));
-      State s{};
-      uint64_t t = 0;
-      StepBackend(b, s, t, 5000, 1);   // dt = 0
-      StepBackend(b, s, t, 5000, 10);  // 50 ms
+      EXPECT_TRUE(b.Apply(FourDriveVoltageCmd(12.0)));
+      b.Step(11);  // dt=0 + 50 ms
       const double enc_speed =
-          s.motors[0].velocity_rps * kTestTau * kWheelRadius;
-      return std::pair{b.truth().vx_mps, enc_speed};
+          b.state.motors[0].velocity_rps * kTauRad * kWheelRadius;
+      return std::pair{b.backend.truth().vx_mps, enc_speed};
     };
 
     const auto [vx_40, enc_40] = run_mass(40.0);
@@ -3203,27 +3022,25 @@ TEST(SimChassisDynamics, MassMoiTractionSlipAndBackwardCompat) {
     const Config cfg = FourCornerSwerveConfig(kGear, kStatorLimit, 400.0);
     const std::array<double, 4> spin_angles{0.375, 0.125, -0.375, -0.125};
     auto run_spin = [&](double moi) {
-      PhysicsSimBackend b;
-      b.SetChassisDynamics({.mass_kg = 50.0, .moment_of_inertia_kg_m2 = moi});
+      PhysicsRig b;
+      b.backend.SetChassisDynamics(
+          {.mass_kg = 50.0, .moment_of_inertia_kg_m2 = moi});
       EXPECT_TRUE(b.Configure(cfg));
       std::array<MotorRequest, kMaxMotors> cmd{};
       for (std::size_t i = 0; i < 4; ++i) {
-        cmd[2 * i + 1] = {static_cast<uint16_t>(2 * i + 2), Mode::kPosition, 0,
-                          spin_angles[i], 0.0};
+        cmd[2 * i + 1] =
+            PositionReq(static_cast<uint16_t>(2 * i + 2), spin_angles[i]);
       }
       EXPECT_TRUE(b.Apply(cmd));
-      State s{};
-      uint64_t t = 0;
-      StepBackend(b, s, t, 5000, 100);  // Steer modules into spin tangent.
+      b.Step(100);  // Steer modules into spin tangent.
       for (std::size_t i = 0; i < 4; ++i) {
-        cmd[2 * i] = {static_cast<uint16_t>(2 * i + 1), Mode::kVoltage, 0, 12.0,
-                      0.0};
+        cmd[2 * i] = Voltage(static_cast<uint16_t>(2 * i + 1), 12.0);
       }
       EXPECT_TRUE(b.Apply(cmd));
-      StepBackend(b, s, t, 5000, 10);  // 50 ms spin acceleration
-      EXPECT_NEAR(s.sensors[0].position_rot, b.truth().yaw_rad / kTestTau,
-                  1e-9);
-      return b.truth().omega_radps;
+      b.Step(10);  // 50 ms spin acceleration
+      EXPECT_NEAR(b.state.sensors[0].position_rot,
+                  b.backend.truth().yaw_rad / kTauRad, 1e-9);
+      return b.backend.truth().omega_radps;
     };
 
     // Default MOI for (±0.3, ±0.3): 50 * (0.09 + 0.09) = 9.0 kg*m^2.
@@ -3241,71 +3058,61 @@ TEST(SimChassisDynamics, MassMoiTractionSlipAndBackwardCompat) {
     const Config cfg = FourCornerSwerveConfig(kGear, 80.0, 400.0);
     constexpr double kMu = 0.4;
     constexpr double kG = 9.80665;
-    PhysicsSimBackend backend;
-    backend.SetChassisDynamics({.mass_kg = 50.0, .traction_coefficient = kMu});
-    ASSERT_TRUE(backend.Configure(cfg));
-    std::array<MotorRequest, kMaxMotors> cmd{};
-    for (std::size_t i = 0; i < 4; ++i) {
-      cmd[2 * i] = {static_cast<uint16_t>(2 * i + 1), Mode::kVoltage, 0, 12.0,
-                    0.0};
-    }
-    ASSERT_TRUE(backend.Apply(cmd));
-    State s{};
-    uint64_t t = 0;
-    StepBackend(backend, s, t, 5000, 1);   // dt = 0
-    StepBackend(backend, s, t, 5000, 10);  // 50 ms
-    const double ground_vx = backend.truth().vx_mps;
+    PhysicsRig rig;
+    rig.backend.SetChassisDynamics(
+        {.mass_kg = 50.0, .traction_coefficient = kMu});
+    ASSERT_TRUE(rig.Configure(cfg));
+    ASSERT_TRUE(rig.Apply(FourDriveVoltageCmd(12.0)));
+    rig.Step(11);  // dt=0 + 50 ms
+    const double ground_vx = rig.backend.truth().vx_mps;
     const double encoder_vx =
-        s.motors[0].velocity_rps * kTestTau * kWheelRadius;
+        rig.state.motors[0].velocity_rps * kTauRad * kWheelRadius;
     EXPECT_NEAR(ground_vx, kMu * kG * 0.05, 0.01);
     EXPECT_GT(encoder_vx, ground_vx * 2.0);
 
     // Lateral scrub: steer wheels 90 deg while moving in +x and neutral drive;
     // lateral friction decelerates +x smoothly without instability.
+    std::array<MotorRequest, kMaxMotors> cmd{};
     for (std::size_t i = 0; i < 4; ++i) {
       cmd[2 * i] = {static_cast<uint16_t>(2 * i + 1), Mode::kNeutral, 0, 0.0,
                     0.0};
-      cmd[2 * i + 1] = {static_cast<uint16_t>(2 * i + 2), Mode::kPosition, 0,
-                        0.25, 0.0};
+      cmd[2 * i + 1] = PositionReq(static_cast<uint16_t>(2 * i + 2), 0.25);
     }
-    ASSERT_TRUE(backend.Apply(cmd));
-    StepBackend(backend, s, t, 5000, 60);
-    EXPECT_TRUE(std::isfinite(backend.truth().vx_mps));
-    EXPECT_LT(std::abs(backend.truth().vx_mps), ground_vx);
+    ASSERT_TRUE(rig.Apply(cmd));
+    rig.Step(60);
+    EXPECT_TRUE(std::isfinite(rig.backend.truth().vx_mps));
+    EXPECT_LT(std::abs(rig.backend.truth().vx_mps), ground_vx);
   }
 
   // 4. Backward compatibility: omitted or mass_kg <= 0 stays bit-for-bit
   // identical to legacy kinematics.
   {
     const Config cfg = FourCornerSwerveConfig(kGear, 80.0, 400.0);
-    PhysicsSimBackend unset_backend;
-    PhysicsSimBackend zero_mass_backend;
-    zero_mass_backend.SetChassisDynamics(sim::ChassisDynamics{.mass_kg = 0.0});
-    ASSERT_TRUE(unset_backend.Configure(cfg));
-    ASSERT_TRUE(zero_mass_backend.Configure(cfg));
-    std::array<MotorRequest, kMaxMotors> cmd{};
+    PhysicsRig unset_rig, zero_mass_rig;
+    zero_mass_rig.backend.SetChassisDynamics(
+        sim::ChassisDynamics{.mass_kg = 0.0});
+    ASSERT_TRUE(unset_rig.Configure(cfg));
+    ASSERT_TRUE(zero_mass_rig.Configure(cfg));
+    auto cmd = FourDriveVoltageCmd(6.0);
     for (std::size_t i = 0; i < 4; ++i) {
-      cmd[2 * i] = {static_cast<uint16_t>(2 * i + 1), Mode::kVoltage, 0, 6.0,
-                    0.0};
-      cmd[2 * i + 1] = {static_cast<uint16_t>(2 * i + 2), Mode::kPosition, 0,
-                        0.1, 0.0};
+      cmd[2 * i + 1] = PositionReq(static_cast<uint16_t>(2 * i + 2), 0.1);
     }
-    ASSERT_TRUE(unset_backend.Apply(cmd));
-    ASSERT_TRUE(zero_mass_backend.Apply(cmd));
-    State sa{}, sb{};
-    uint64_t ta = 0, tb = 0;
-    StepBackend(unset_backend, sa, ta, 5000, 40);
-    StepBackend(zero_mass_backend, sb, tb, 5000, 40);
-    EXPECT_DOUBLE_EQ(unset_backend.truth().x_m, zero_mass_backend.truth().x_m);
-    EXPECT_DOUBLE_EQ(unset_backend.truth().y_m, zero_mass_backend.truth().y_m);
-    EXPECT_DOUBLE_EQ(unset_backend.truth().yaw_rad,
-                     zero_mass_backend.truth().yaw_rad);
-    EXPECT_DOUBLE_EQ(unset_backend.truth().vx_mps,
-                     zero_mass_backend.truth().vx_mps);
-    EXPECT_DOUBLE_EQ(unset_backend.truth().vy_mps,
-                     zero_mass_backend.truth().vy_mps);
-    EXPECT_DOUBLE_EQ(unset_backend.truth().omega_radps,
-                     zero_mass_backend.truth().omega_radps);
+    ASSERT_TRUE(unset_rig.Apply(cmd));
+    ASSERT_TRUE(zero_mass_rig.Apply(cmd));
+    unset_rig.Step(40);
+    zero_mass_rig.Step(40);
+    EXPECT_DOUBLE_EQ(unset_rig.backend.truth().x_m,
+                     zero_mass_rig.backend.truth().x_m);
+    EXPECT_DOUBLE_EQ(unset_rig.backend.truth().y_m,
+                     zero_mass_rig.backend.truth().y_m);
+    EXPECT_DOUBLE_EQ(unset_rig.backend.truth().yaw_rad,
+                     zero_mass_rig.backend.truth().yaw_rad);
+    EXPECT_DOUBLE_EQ(unset_rig.backend.truth().vx_mps,
+                     zero_mass_rig.backend.truth().vx_mps);
+    EXPECT_DOUBLE_EQ(unset_rig.backend.truth().vy_mps,
+                     zero_mass_rig.backend.truth().vy_mps);
+    EXPECT_DOUBLE_EQ(unset_rig.backend.truth().omega_radps,
+                     zero_mass_rig.backend.truth().omega_radps);
   }
 }
 
@@ -3320,31 +3127,26 @@ TEST(SimChassisDynamics, QuasiStaticWeightTransferUnloadsFrontAxleOnLaunch) {
   constexpr double kMass = 60.0;
   constexpr double kMu = 1.1;
   constexpr double kCgHeight = 0.25;
+  const auto full_cmd = FourDriveVoltageCmd(12.0);
 
   // 1. cg_height_m == 0 matches default-omitted chassis dynamics bit-for-bit.
   {
     const Config cfg = FourCornerSwerveConfig(kGear, 55.0, 400.0);
-    PhysicsSimBackend b_default;
-    PhysicsSimBackend b_zero;
-    b_default.SetChassisDynamics(
+    PhysicsRig b_default, b_zero;
+    b_default.backend.SetChassisDynamics(
         {.mass_kg = kMass, .traction_coefficient = kMu});
-    b_zero.SetChassisDynamics(
+    b_zero.backend.SetChassisDynamics(
         {.mass_kg = kMass, .traction_coefficient = kMu, .cg_height_m = 0.0});
     ASSERT_TRUE(b_default.Configure(cfg));
     ASSERT_TRUE(b_zero.Configure(cfg));
-    std::array<MotorRequest, kMaxMotors> cmd{};
-    for (std::size_t i = 0; i < 4; ++i) {
-      cmd[2 * i] = {static_cast<uint16_t>(2 * i + 1), Mode::kVoltage, 0, 12.0,
-                    0.0};
-    }
-    ASSERT_TRUE(b_default.Apply(cmd));
-    ASSERT_TRUE(b_zero.Apply(cmd));
-    State sd{}, sz{};
-    uint64_t td = 0, tz = 0;
-    StepBackend(b_default, sd, td, 5000, 12);
-    StepBackend(b_zero, sz, tz, 5000, 12);
-    EXPECT_DOUBLE_EQ(b_default.truth().vx_mps, b_zero.truth().vx_mps);
-    EXPECT_DOUBLE_EQ(sd.motors[0].velocity_rps, sz.motors[0].velocity_rps);
+    ASSERT_TRUE(b_default.Apply(full_cmd));
+    ASSERT_TRUE(b_zero.Apply(full_cmd));
+    b_default.Step(12);
+    b_zero.Step(12);
+    EXPECT_DOUBLE_EQ(b_default.backend.truth().vx_mps,
+                     b_zero.backend.truth().vx_mps);
+    EXPECT_DOUBLE_EQ(b_default.state.motors[0].velocity_rps,
+                     b_zero.state.motors[0].velocity_rps);
   }
 
   // 2. Equal-effort launch at 55 A stator limit (~141.6 N/wheel -> 9.44 m/s^2
@@ -3354,51 +3156,32 @@ TEST(SimChassisDynamics, QuasiStaticWeightTransferUnloadsFrontAxleOnLaunch) {
   //     axle gains normal force and remains completely gripped.
   {
     const Config cfg = FourCornerSwerveConfig(kGear, 55.0, 400.0);
-    PhysicsSimBackend flat;
-    PhysicsSimBackend tall;
-    flat.SetChassisDynamics(
+    PhysicsRig flat, tall;
+    flat.backend.SetChassisDynamics(
         {.mass_kg = kMass, .traction_coefficient = kMu, .cg_height_m = 0.0});
-    tall.SetChassisDynamics({.mass_kg = kMass,
-                             .traction_coefficient = kMu,
-                             .cg_height_m = kCgHeight});
+    tall.backend.SetChassisDynamics({.mass_kg = kMass,
+                                     .traction_coefficient = kMu,
+                                     .cg_height_m = kCgHeight});
     ASSERT_TRUE(flat.Configure(cfg));
     ASSERT_TRUE(tall.Configure(cfg));
-    std::array<MotorRequest, kMaxMotors> cmd{};
-    for (std::size_t i = 0; i < 4; ++i) {
-      cmd[2 * i] = {static_cast<uint16_t>(2 * i + 1), Mode::kVoltage, 0, 12.0,
-                    0.0};
-    }
-    ASSERT_TRUE(flat.Apply(cmd));
-    ASSERT_TRUE(tall.Apply(cmd));
-    State sf{}, st{};
-    uint64_t tf = 0, tt = 0;
-    StepBackend(flat, sf, tf, 5000, 1);   // dt = 0
-    StepBackend(tall, st, tt, 5000, 1);   // dt = 0
-    StepBackend(flat, sf, tf, 5000, 10);  // 50 ms
-    StepBackend(tall, st, tt, 5000, 10);  // 50 ms
+    ASSERT_TRUE(flat.Apply(full_cmd));
+    ASSERT_TRUE(tall.Apply(full_cmd));
+    flat.Step(11);  // dt=0 + 50 ms
+    tall.Step(11);
 
-    const double flat_vx = flat.truth().vx_mps;
-    const double flat_enc_fl =
-        sf.motors[0].velocity_rps * kTestTau * kWheelRadius;
-    const double flat_enc_rl =
-        sf.motors[4].velocity_rps * kTestTau * kWheelRadius;
-    EXPECT_NEAR(flat_enc_fl, flat_vx, 1e-4);
-    EXPECT_NEAR(flat_enc_rl, flat_vx, 1e-4);
+    const auto wheel_mps = [&](const State& s, std::size_t idx) {
+      return s.motors[idx].velocity_rps * kTauRad * kWheelRadius;
+    };
+    const double flat_vx = flat.backend.truth().vx_mps;
+    EXPECT_NEAR(wheel_mps(flat.state, 0), flat_vx, 1e-4);
+    EXPECT_NEAR(wheel_mps(flat.state, 4), flat_vx, 1e-4);
 
-    const double tall_vx = tall.truth().vx_mps;
-    const double tall_enc_fl =
-        st.motors[0].velocity_rps * kTestTau * kWheelRadius;
-    const double tall_enc_fr =
-        st.motors[2].velocity_rps * kTestTau * kWheelRadius;
-    const double tall_enc_rl =
-        st.motors[4].velocity_rps * kTestTau * kWheelRadius;
-    const double tall_enc_rr =
-        st.motors[6].velocity_rps * kTestTau * kWheelRadius;
+    const double tall_vx = tall.backend.truth().vx_mps;
     // Front wheels unload and spin faster than ground speed; rear wheels grip.
-    EXPECT_GT(tall_enc_fl, tall_vx * 1.4);
-    EXPECT_GT(tall_enc_fr, tall_vx * 1.4);
-    EXPECT_NEAR(tall_enc_rl, tall_vx, 1e-3);
-    EXPECT_NEAR(tall_enc_rr, tall_vx, 1e-3);
+    EXPECT_GT(wheel_mps(tall.state, 0), tall_vx * 1.4);
+    EXPECT_GT(wheel_mps(tall.state, 2), tall_vx * 1.4);
+    EXPECT_NEAR(wheel_mps(tall.state, 4), tall_vx, 1e-3);
+    EXPECT_NEAR(wheel_mps(tall.state, 6), tall_vx, 1e-3);
     // Net forward speed is lower because front wheels shed traction.
     EXPECT_LT(tall_vx, flat_vx * 0.85);
     // Steady-state equal-effort accel ~6.94 m/s^2 over 50 ms -> ~0.35 m/s.
@@ -3410,23 +3193,16 @@ TEST(SimChassisDynamics, QuasiStaticWeightTransferUnloadsFrontAxleOnLaunch) {
   {
     auto run_stator = [&](double stator_a) {
       const Config cfg = FourCornerSwerveConfig(kGear, stator_a, 400.0);
-      PhysicsSimBackend b;
-      b.SetChassisDynamics({.mass_kg = kMass,
-                            .traction_coefficient = kMu,
-                            .cg_height_m = kCgHeight});
+      PhysicsRig b;
+      b.backend.SetChassisDynamics({.mass_kg = kMass,
+                                    .traction_coefficient = kMu,
+                                    .cg_height_m = kCgHeight});
       EXPECT_TRUE(b.Configure(cfg));
-      std::array<MotorRequest, kMaxMotors> cmd{};
-      for (std::size_t i = 0; i < 4; ++i) {
-        cmd[2 * i] = {static_cast<uint16_t>(2 * i + 1), Mode::kVoltage, 0, 12.0,
-                      0.0};
-      }
-      EXPECT_TRUE(b.Apply(cmd));
-      State s{};
-      uint64_t t = 0;
-      StepBackend(b, s, t, 5000, 1);
-      StepBackend(b, s, t, 5000, 12);  // 60 ms
-      const double enc_fl = s.motors[0].velocity_rps * kTestTau * kWheelRadius;
-      return std::pair{b.truth().vx_mps, enc_fl};
+      EXPECT_TRUE(b.Apply(full_cmd));
+      b.Step(13);  // dt=0 + 60 ms
+      const double enc_fl =
+          b.state.motors[0].velocity_rps * kTauRad * kWheelRadius;
+      return std::pair{b.backend.truth().vx_mps, enc_fl};
     };
     const auto [vx_below, enc_below] = run_stator(30.0);
     const auto [vx_above, enc_above] = run_stator(36.0);
@@ -3515,7 +3291,25 @@ class FakePlant final : public sim::ExternalPlant {
 };
 
 constexpr double kInf = std::numeric_limits<double>::infinity();
-constexpr double kTauRad = 2.0 * std::numbers::pi;
+
+struct PlantRig {
+  FakePlant plant;
+  PhysicsSimBackend backend;
+  State state{};
+
+  explicit PlantRig(sim::PhysicsOptions options = {}) : backend{options} {
+    backend.SetPlant(&plant);
+  }
+  bool Configure(const Config& cfg) { return backend.Configure(cfg); }
+  bool Apply(MotorRequest req) {
+    return backend.Apply(std::array<MotorRequest, 1>{req});
+  }
+  bool Apply(std::span<const MotorRequest> reqs) { return backend.Apply(reqs); }
+  bool Read(uint64_t sample_time_us = 0) {
+    state.sample_time_us = sample_time_us;
+    return backend.Read(state);
+  }
+};
 
 // The torque the plant law (sim_plant.h) gives at rotor speed `rps`, less
 // the no-load drag both models add on their own.
@@ -3587,51 +3381,40 @@ TEST(SimPlant, StepsTheNearestWholeStepsAndDropsTimePastTheCap) {
     SCOPED_TRACE(c.name);
     Config cfg = SingleMotorConfig();
     cfg.period_us = 5000;
-    SensorConfig pigeon;
-    pigeon.id = 20;
-    pigeon.name = "gyro";
-    pigeon.kind = SensorKind::kPigeon2;
-    pigeon.can_id = 20;
-    cfg.sensors.push_back(pigeon);
-    FakePlant plant;
-    plant.binds = {"roller"};
-    PhysicsSimBackend backend({.gyro_drift_radps = kDriftRadps});
-    backend.SetPlant(&plant);
-    ASSERT_TRUE(backend.Configure(cfg));
-    EXPECT_EQ(backend.plant_time().max_steps, 2u);
-    State state{};
+    cfg.sensors.push_back(PigeonSensor(20, "gyro", 20));
+    PlantRig rig({.gyro_drift_radps = kDriftRadps});
+    rig.plant.binds = {"roller"};
+    ASSERT_TRUE(rig.Configure(cfg));
+    EXPECT_EQ(rig.backend.plant_time().max_steps, 2u);
     for (std::size_t t = 0; t < c.ticks_us.size(); ++t) {
       SCOPED_TRACE(testing::Message() << "tick at " << c.ticks_us[t] << " us");
-      state.sample_time_us = c.ticks_us[t];
-      ASSERT_TRUE(backend.Read(state));
-      ASSERT_EQ(plant.step_log.size(), t + 1);
-      EXPECT_EQ(plant.step_log.back(), c.steps[t]);
-      EXPECT_EQ(backend.plant_time().lag_us, c.lag_us[t]);
+      ASSERT_TRUE(rig.Read(c.ticks_us[t]));
+      ASSERT_EQ(rig.plant.step_log.size(), t + 1);
+      EXPECT_EQ(rig.plant.step_log.back(), c.steps[t]);
+      EXPECT_EQ(rig.backend.plant_time().lag_us, c.lag_us[t]);
       const auto age_us =
           static_cast<uint32_t>(std::max<int32_t>(c.lag_us[t], 0));
-      EXPECT_EQ(state.motors[0].position_age_us, age_us);
-      EXPECT_EQ(state.motors[0].velocity_age_us, age_us);
-      EXPECT_EQ(state.sensors[0].position_age_us, age_us);
+      EXPECT_EQ(rig.state.motors[0].position_age_us, age_us);
+      EXPECT_EQ(rig.state.motors[0].velocity_age_us, age_us);
+      EXPECT_EQ(rig.state.sensors[0].position_age_us, age_us);
     }
-    const auto& time = backend.plant_time();
+    const auto& time = rig.backend.plant_time();
     EXPECT_EQ(time.dropped_us, c.dropped_us);
     EXPECT_EQ(time.dropped_ticks, c.dropped_ticks);
     EXPECT_EQ(
         static_cast<int64_t>(time.stepped_us + time.dropped_us) + time.lag_us,
         static_cast<int64_t>(c.ticks_us.back()));
     EXPECT_NEAR(
-        state.sensors[0].position_rot,
+        rig.state.sensors[0].position_rot,
         kDriftRadps * static_cast<double>(time.stepped_us) * 1e-6 / kTauRad,
         1e-12);
   }
   // A step longer than the period still allows two steps a tick: 32-bit
   // arithmetic would wrap period + step - 1 and allow none.
-  FakePlant plant;
-  plant.step = 4294967294u;
-  PhysicsSimBackend backend;
-  backend.SetPlant(&plant);
-  ASSERT_TRUE(backend.Configure(SingleMotorConfig()));
-  EXPECT_EQ(backend.plant_time().max_steps, 2u);
+  PlantRig rig;
+  rig.plant.step = 4294967294u;
+  ASSERT_TRUE(rig.Configure(SingleMotorConfig()));
+  EXPECT_EQ(rig.backend.plant_time().max_steps, 2u);
 }
 
 // REQ-DEV-10: without a plant, a Read advances the models by the time since
@@ -3639,15 +3422,11 @@ TEST(SimPlant, StepsTheNearestWholeStepsAndDropsTimePastTheCap) {
 // counted in plant_time(), as a plant's is, so a run can tell a stall from a
 // slow mechanism. A 50 ms interval drops nothing, one 1 µs longer drops 1 µs.
 TEST(SimPhysics, AnalyticReadCountsTimePastItsCapAsDropped) {
-  PhysicsSimBackend backend;
-  ASSERT_TRUE(backend.Configure(SingleMotorConfig()));
+  PhysicsRig rig;
+  ASSERT_TRUE(rig.Configure(SingleMotorConfig()));
   const std::vector<uint64_t> ticks_us{0, 50000, 100001, 300001, 305001};
-  State state{};
-  for (const uint64_t t : ticks_us) {
-    state.sample_time_us = t;
-    ASSERT_TRUE(backend.Read(state));
-  }
-  const auto& time = backend.plant_time();
+  for (const uint64_t t : ticks_us) ASSERT_TRUE(rig.ReadAt(t));
+  const auto& time = rig.backend.plant_time();
   EXPECT_EQ(time.dropped_us, 1u + 150000u);
   EXPECT_EQ(time.dropped_ticks, 2u);
   EXPECT_EQ(time.stepped_us, 50000u + 50000u + 50000u + 5000u);
@@ -4381,24 +4160,19 @@ TEST(SimPlant, DeviceResetLeavesTheJointMoving) {
   Config cfg = SingleMotorConfig();
   cfg.motors[0].slots[0].p = 0.2;
   cfg.motors[0].stator_limit_a = cfg.motors[0].supply_limit_a = 0.0;
-  FakePlant plant;
-  plant.binds = {"roller"};
-  plant.rotors[0] = {3.0, 30.0};
-  PhysicsSimBackend backend;
-  backend.SetPlant(&plant);
-  ASSERT_TRUE(backend.Configure(cfg));
-  State state{};
-  ASSERT_TRUE(backend.Read(state));
+  PlantRig rig;
+  rig.plant.binds = {"roller"};
+  rig.plant.rotors[0] = {3.0, 30.0};
+  ASSERT_TRUE(rig.Configure(cfg));
+  ASSERT_TRUE(rig.Read());
   const std::array<uint16_t, 1> reset_ids{1};
-  backend.BeginRestoreAfterReset(reset_ids);
-  ASSERT_EQ(backend.PollRestore(), Backend::RestoreStatus::kDone);
-  const std::array commands{MotorRequest{1, Mode::kVelocity, 0, 40.0, 0.0}};
-  ASSERT_TRUE(backend.Apply(commands));
-  state.sample_time_us = 5000;
-  ASSERT_TRUE(backend.Read(state));
-  EXPECT_NEAR(plant.last_drives[0].volts, 0.2 * (40.0 - 30.0), 1e-12);
-  EXPECT_DOUBLE_EQ(state.motors[0].position_rot, 3.0);
-  EXPECT_DOUBLE_EQ(state.motors[0].velocity_rps, 30.0);
+  rig.backend.BeginRestoreAfterReset(reset_ids);
+  ASSERT_EQ(rig.backend.PollRestore(), Backend::RestoreStatus::kDone);
+  ASSERT_TRUE(rig.Apply(VelocityReq(1, 40.0)));
+  ASSERT_TRUE(rig.Read(5000));
+  EXPECT_NEAR(rig.plant.last_drives[0].volts, 0.2 * (40.0 - 30.0), 1e-12);
+  EXPECT_DOUBLE_EQ(rig.state.motors[0].position_rot, 3.0);
+  EXPECT_DOUBLE_EQ(rig.state.motors[0].velocity_rps, 30.0);
 }
 
 // REQ-DEV-37: a bound motor's soft limit stops its output toward the limit
@@ -4413,10 +4187,10 @@ TEST(SimPlant, SoftLimitGatesOutputAndLeavesTheJoint) {
     bool gated;
   };
   const std::vector<Case> cases{
-      {{1, Mode::kVoltage, 0, 6.0, 0.0}, 10.0, true},
-      {{1, Mode::kVoltage, 0, -6.0, 0.0}, 10.0, false},
-      {{1, Mode::kTorqueCurrent, 0, 10.0, 0.0}, -30.0, true},
-      {{1, Mode::kTorqueCurrent, 0, -10.0, 0.0}, -30.0, false},
+      {Voltage(1, 6.0), 10.0, true},
+      {Voltage(1, -6.0), 10.0, false},
+      {TorqueCurrent(1, 10.0), -30.0, true},
+      {TorqueCurrent(1, -10.0), -30.0, false},
   };
   for (const Case& c : cases) {
     SCOPED_TRACE(testing::Message()
@@ -4429,16 +4203,13 @@ TEST(SimPlant, SoftLimitGatesOutputAndLeavesTheJoint) {
     cfg.motors[0].supply_limit_a = 0.0;
     cfg.motors[0].foc = true;
     cfg.motors[0].max_torque_current_a = 60.0;
-    FakePlant plant;
-    plant.binds = {"roller"};
-    plant.rotors[0] = {1.5, c.rps};  // past the forward limit
-    PhysicsSimBackend backend;
-    backend.SetPlant(&plant);
-    ASSERT_TRUE(backend.Configure(cfg));
-    ASSERT_TRUE(backend.Apply(std::array{c.command}));
-    State state{};
-    ASSERT_TRUE(backend.Read(state));
-    const sim::PlantDrive& drive = plant.last_drives[0];
+    PlantRig rig;
+    rig.plant.binds = {"roller"};
+    rig.plant.rotors[0] = {1.5, c.rps};  // past the forward limit
+    ASSERT_TRUE(rig.Configure(cfg));
+    ASSERT_TRUE(rig.Apply(c.command));
+    ASSERT_TRUE(rig.Read());
+    const sim::PlantDrive& drive = rig.plant.last_drives[0];
     if (c.gated) {  // the brake neutral drive
       EXPECT_EQ(drive.volts, 0.0);
       EXPECT_EQ(drive.min_torque_nm, -kInf);
@@ -4446,8 +4217,8 @@ TEST(SimPlant, SoftLimitGatesOutputAndLeavesTheJoint) {
     } else {
       EXPECT_LT(drive.volts, 0.0);
     }
-    EXPECT_DOUBLE_EQ(state.motors[0].position_rot, 1.5);
-    EXPECT_DOUBLE_EQ(state.motors[0].velocity_rps, c.rps);
+    EXPECT_DOUBLE_EQ(rig.state.motors[0].position_rot, 1.5);
+    EXPECT_DOUBLE_EQ(rig.state.motors[0].velocity_rps, c.rps);
   }
 }
 
@@ -4457,43 +4228,32 @@ TEST(SimPlant, SoftLimitGatesOutputAndLeavesTheJoint) {
 // Configure refuses naming its failure.
 TEST(SimPlant, PlantFailureLatchesTotalLoss) {
   Config cfg = SingleMotorConfig();
-  SensorConfig encoder;
-  encoder.id = 10;
-  encoder.name = "roller_encoder";
-  encoder.can_id = 10;
-  cfg.sensors.push_back(encoder);
-  DigitalInputConfig beam;
-  beam.id = 3;
-  beam.name = "intake_beam";
-  cfg.digital_inputs.push_back(beam);
-  FakePlant plant;
-  plant.binds = {"roller"};
-  plant.rotors[0] = {0.25, 1.0};
-  plant.closed[0] = true;
-  PhysicsSimBackend backend;
-  backend.SetPlant(&plant);
-  backend.SetWorldInputs({{"intake_beam", "beam_rangefinder", false}});
-  ASSERT_TRUE(backend.Configure(cfg));
-  State state{};
-  ASSERT_TRUE(backend.Read(state));
-  plant.fail_next_step = true;
+  cfg.sensors.push_back(CancoderSensor(10, "roller_encoder", 10));
+  cfg.digital_inputs.push_back({.id = 3, .name = "intake_beam"});
+  PlantRig rig;
+  rig.plant.binds = {"roller"};
+  rig.plant.rotors[0] = {0.25, 1.0};
+  rig.plant.closed[0] = true;
+  rig.backend.SetWorldInputs({{"intake_beam", "beam_rangefinder", false}});
+  ASSERT_TRUE(rig.Configure(cfg));
+  ASSERT_TRUE(rig.Read());
+  rig.plant.fail_next_step = true;
   for (const uint64_t now_us : {5000, 10000}) {
     SCOPED_TRACE(testing::Message() << "tick at " << now_us << " us");
-    state.sample_time_us = now_us;
-    EXPECT_FALSE(backend.Read(state));
-    EXPECT_FALSE(state.motors[0].valid);
-    EXPECT_FALSE(state.sensors[0].valid);
-    EXPECT_FALSE(state.digital_inputs[0].value);  // closed reads false
-    EXPECT_EQ(plant.step_log.size(), 2u);
-    plant.closed[0] = false;
+    EXPECT_FALSE(rig.Read(now_us));
+    EXPECT_FALSE(rig.state.motors[0].valid);
+    EXPECT_FALSE(rig.state.sensors[0].valid);
+    EXPECT_FALSE(rig.state.digital_inputs[0].value);  // closed reads false
+    EXPECT_EQ(rig.plant.step_log.size(), 2u);
+    rig.plant.closed[0] = false;
   }
-  backend.RestartController();
-  EXPECT_FALSE(backend.Configure(cfg));
-  const auto error = backend.last_config_error();
+  rig.backend.RestartController();
+  EXPECT_FALSE(rig.Configure(cfg));
+  const auto error = rig.backend.last_config_error();
   ASSERT_TRUE(error.has_value());
   EXPECT_NE(error->message.find("BADQACC at 1.2 s"), std::string::npos)
       << error->message;
-  EXPECT_EQ(plant.calls_after_failure, 0);
+  EXPECT_EQ(rig.plant.calls_after_failure, 0);
 }
 
 // REQ-DEV-37: a model that owns the chassis is the field truth and the
@@ -4504,40 +4264,30 @@ TEST(SimPlant, PlantFailureLatchesTotalLoss) {
 TEST(SimPlant, AModelOwnedChassisIsTheTruthAndThePigeons) {
   Config cfg = SingleMotorConfig();
   AddSwerveModule(cfg);
-  SensorConfig pigeon;
-  pigeon.id = 20;
-  pigeon.name = "gyro";
-  pigeon.kind = SensorKind::kPigeon2;
-  pigeon.can_id = 20;
-  cfg.sensors.push_back(pigeon);
-  FakePlant plant;
-  plant.binds = {"front_left_drive", "front_left_steer"};
-  plant.rotors[1] = {0.0, 50.0};  // front_left_drive, spinning
+  cfg.sensors.push_back(PigeonSensor(20, "gyro", 20));
+  PlantRig rig({.start_x_m = 5.0, .start_yaw_rad = -1.0});
+  rig.plant.binds = {"front_left_drive", "front_left_steer"};
+  rig.plant.rotors[1] = {0.0, 50.0};  // front_left_drive, spinning
   const sim::PlantChassis start{1.0, 2.0, 0.5, 0.0, 0.0, 0.0};
   const sim::PlantChassis moved{1.2, 2.1, 0.8, 0.4, 0.2, 0.6};
-  plant.chassis_state = start;
-  plant.chassis_after_step = moved;
-  PhysicsSimBackend backend({.start_x_m = 5.0, .start_yaw_rad = -1.0});
-  backend.SetPlant(&plant);
-  ASSERT_TRUE(backend.Configure(cfg));
-  EXPECT_DOUBLE_EQ(backend.truth().x_m, start.x_m);
-  EXPECT_DOUBLE_EQ(backend.truth().yaw_rad, start.yaw_rad);
-  State state{};
-  state.sample_time_us = 0;
-  ASSERT_TRUE(backend.Read(state));
-  const sim::WorldState& truth = backend.truth();
+  rig.plant.chassis_state = start;
+  rig.plant.chassis_after_step = moved;
+  ASSERT_TRUE(rig.Configure(cfg));
+  EXPECT_DOUBLE_EQ(rig.backend.truth().x_m, start.x_m);
+  EXPECT_DOUBLE_EQ(rig.backend.truth().yaw_rad, start.yaw_rad);
+  ASSERT_TRUE(rig.Read(0));
+  const sim::WorldState& truth = rig.backend.truth();
   EXPECT_DOUBLE_EQ(truth.x_m, moved.x_m);
   EXPECT_DOUBLE_EQ(truth.y_m, moved.y_m);
   EXPECT_DOUBLE_EQ(truth.yaw_rad, moved.yaw_rad);
   EXPECT_DOUBLE_EQ(truth.vx_mps, moved.vx_mps);
   EXPECT_DOUBLE_EQ(truth.vy_mps, moved.vy_mps);
   EXPECT_DOUBLE_EQ(truth.omega_radps, moved.omega_radps);
-  EXPECT_NEAR(state.sensors[0].position_rot, (0.8 - 0.5) / kTauRad, 1e-12);
-  EXPECT_NEAR(state.sensors[0].velocity_rps, 0.6 / kTauRad, 1e-12);
-  state.sample_time_us = 5000;
-  ASSERT_TRUE(backend.Read(state));
-  EXPECT_DOUBLE_EQ(backend.truth().x_m, moved.x_m);
-  EXPECT_DOUBLE_EQ(backend.truth().yaw_rad, moved.yaw_rad);
+  EXPECT_NEAR(rig.state.sensors[0].position_rot, (0.8 - 0.5) / kTauRad, 1e-12);
+  EXPECT_NEAR(rig.state.sensors[0].velocity_rps, 0.6 / kTauRad, 1e-12);
+  ASSERT_TRUE(rig.Read(5000));
+  EXPECT_DOUBLE_EQ(rig.backend.truth().x_m, moved.x_m);
+  EXPECT_DOUBLE_EQ(rig.backend.truth().yaw_rad, moved.yaw_rad);
 }
 
 // REQ-DEV-37: a world input reads the plant's sensor of that name through
@@ -4545,23 +4295,18 @@ TEST(SimPlant, AModelOwnedChassisIsTheTruthAndThePigeons) {
 // not name is not bound.
 TEST(SimPlant, WorldInputReadsThePlantSensor) {
   Config cfg = SingleMotorConfig();
-  DigitalInputConfig beam;
-  beam.id = 3;
-  beam.name = "intake_beam";
-  cfg.digital_inputs.push_back(beam);
-  FakePlant plant;
-  PhysicsSimBackend backend;
-  backend.SetPlant(&plant);
-  backend.SetWorldInputs({{"intake_beam", "beam_rangefinder", false},
-                          {"missing_input", "other_sensor", true}});
-  ASSERT_TRUE(backend.Configure(cfg));
-  EXPECT_EQ(plant.sensors, std::vector<std::string>{"beam_rangefinder"});
-  backend.SetDigitalInput(3, true);
+  cfg.digital_inputs.push_back({.id = 3, .name = "intake_beam"});
+  PlantRig rig;
+  rig.backend.SetWorldInputs({{"intake_beam", "beam_rangefinder", false},
+                              {"missing_input", "other_sensor", true}});
+  ASSERT_TRUE(rig.Configure(cfg));
+  EXPECT_EQ(rig.plant.sensors, std::vector<std::string>{"beam_rangefinder"});
+  rig.backend.SetDigitalInput(3, true);
   for (const bool closed : {true, false}) {
-    plant.closed[0] = closed;
-    State state{};
-    ASSERT_TRUE(backend.Read(state));
-    EXPECT_EQ(state.digital_inputs[0].value, !closed) << "closed " << closed;
+    rig.plant.closed[0] = closed;
+    ASSERT_TRUE(rig.Read());
+    EXPECT_EQ(rig.state.digital_inputs[0].value, !closed)
+        << "closed " << closed;
   }
 }
 
@@ -4577,73 +4322,63 @@ TEST(SimBelievability, LowStatusHzHeldSampleScalesDiagnosticMaxAge) {
   const uint64_t diag_max_us = DiagnosticMaxAgeUs(c.status_hz);
   ASSERT_EQ(diag_max_us, 250'000u);
 
-  PhysicsSimBackend backend;
-  ASSERT_TRUE(backend.Configure(c));
-  backend.SetForwardLimitPressed(1, true);
+  PhysicsRig rig;
+  ASSERT_TRUE(rig.Configure(c));
+  rig.backend.SetForwardLimitPressed(1, true);
   // Reverse voltage is not blocked by the pressed forward switch, so voltage
   // and currents are non-zero before freezing.
-  std::array<MotorRequest, 1> cmd{{{1, Mode::kVoltage, 0, -6.0, 0.0}}};
-  ASSERT_TRUE(backend.Apply(cmd));
-  State s{};
+  ASSERT_TRUE(rig.Apply(Voltage(1, -6.0)));
   constexpr uint64_t kLastReadUs = 5000;
-  s.sample_time_us = kLastReadUs;
-  ASSERT_TRUE(backend.Read(s));
-  ASSERT_EQ(s.motors[0].fault_flags, kMotorForwardHardLimitFlag);
-  ASSERT_LT(s.motors[0].voltage, -1.0);
-  ASSERT_GT(s.motors[0].stator_current_a, 1.0);
-  ASSERT_GT(s.motors[0].supply_current_a, 0.1);
+  ASSERT_TRUE(rig.ReadAt(kLastReadUs));
+  ASSERT_EQ(rig.state.motors[0].fault_flags, kMotorForwardHardLimitFlag);
+  ASSERT_LT(rig.state.motors[0].voltage, -1.0);
+  ASSERT_GT(rig.state.motors[0].stator_current_a, 1.0);
+  ASSERT_GT(rig.state.motors[0].supply_current_a, 0.1);
 
   // Frozen feedback: past 50 ms but below 250 ms, diagnostics stay held.
-  backend.FreezeFeedback(1);
+  rig.backend.FreezeFeedback(1);
   for (const uint64_t age_us : {kFaultFieldMaxAgeUs, diag_max_us - 1}) {
     SCOPED_TRACE(age_us);
-    s.sample_time_us = kLastReadUs + age_us;
-    ASSERT_TRUE(backend.Read(s));
-    EXPECT_TRUE(s.motors[0].valid);
-    EXPECT_EQ(s.motors[0].fault_flags, kMotorForwardHardLimitFlag);
-    EXPECT_LT(s.motors[0].voltage, -1.0);
-    EXPECT_GT(s.motors[0].stator_current_a, 1.0);
-    EXPECT_GT(s.motors[0].supply_current_a, 0.1);
-    EXPECT_DOUBLE_EQ(s.motors[0].temperature_c, 25.0);
+    ASSERT_TRUE(rig.ReadAt(kLastReadUs + age_us));
+    EXPECT_TRUE(rig.state.motors[0].valid);
+    EXPECT_EQ(rig.state.motors[0].fault_flags, kMotorForwardHardLimitFlag);
+    EXPECT_LT(rig.state.motors[0].voltage, -1.0);
+    EXPECT_GT(rig.state.motors[0].stator_current_a, 1.0);
+    EXPECT_GT(rig.state.motors[0].supply_current_a, 0.1);
+    EXPECT_DOUBLE_EQ(rig.state.motors[0].temperature_c, 25.0);
   }
-  s.sample_time_us = kLastReadUs + diag_max_us;
-  ASSERT_TRUE(backend.Read(s));
-  EXPECT_TRUE(s.motors[0].valid);
-  EXPECT_EQ(s.motors[0].fault_flags, 0u);
-  EXPECT_DOUBLE_EQ(s.motors[0].voltage, 0.0);
-  EXPECT_DOUBLE_EQ(s.motors[0].stator_current_a, 0.0);
-  EXPECT_DOUBLE_EQ(s.motors[0].supply_current_a, 0.0);
-  EXPECT_DOUBLE_EQ(s.motors[0].temperature_c, 25.0);
+  ASSERT_TRUE(rig.ReadAt(kLastReadUs + diag_max_us));
+  EXPECT_TRUE(rig.state.motors[0].valid);
+  EXPECT_EQ(rig.state.motors[0].fault_flags, 0u);
+  EXPECT_DOUBLE_EQ(rig.state.motors[0].voltage, 0.0);
+  EXPECT_DOUBLE_EQ(rig.state.motors[0].stator_current_a, 0.0);
+  EXPECT_DOUBLE_EQ(rig.state.motors[0].supply_current_a, 0.0);
+  EXPECT_DOUBLE_EQ(rig.state.motors[0].temperature_c, 25.0);
 
-  s.sample_time_us = kLastReadUs + kTemperatureMaxAgeUs;
-  ASSERT_TRUE(backend.Read(s));
-  EXPECT_DOUBLE_EQ(s.motors[0].temperature_c, 0.0);
+  ASSERT_TRUE(rig.ReadAt(kLastReadUs + kTemperatureMaxAgeUs));
+  EXPECT_DOUBLE_EQ(rig.state.motors[0].temperature_c, 0.0);
 
   // Disconnected feedback uses the same DiagnosticMaxAgeUs bound for limits.
-  backend.UnfreezeFeedback(1);
+  rig.backend.UnfreezeFeedback(1);
   const uint64_t reconnect_us = kLastReadUs + kTemperatureMaxAgeUs + 5000;
-  s.sample_time_us = reconnect_us;
-  ASSERT_TRUE(backend.Read(s));
-  ASSERT_EQ(s.motors[0].fault_flags, kMotorForwardHardLimitFlag);
-  backend.SetMotorConnected(1, false);
-  s.sample_time_us = reconnect_us + diag_max_us - 1;
-  EXPECT_FALSE(backend.Read(s));
-  EXPECT_FALSE(s.motors[0].valid);
-  EXPECT_EQ(s.motors[0].fault_flags, kMotorForwardHardLimitFlag);
-  s.sample_time_us = reconnect_us + diag_max_us;
-  EXPECT_FALSE(backend.Read(s));
-  EXPECT_FALSE(s.motors[0].valid);
-  EXPECT_EQ(s.motors[0].fault_flags, 0u);
+  ASSERT_TRUE(rig.ReadAt(reconnect_us));
+  ASSERT_EQ(rig.state.motors[0].fault_flags, kMotorForwardHardLimitFlag);
+  rig.backend.SetMotorConnected(1, false);
+  EXPECT_FALSE(rig.ReadAt(reconnect_us + diag_max_us - 1));
+  EXPECT_FALSE(rig.state.motors[0].valid);
+  EXPECT_EQ(rig.state.motors[0].fault_flags, kMotorForwardHardLimitFlag);
+  EXPECT_FALSE(rig.ReadAt(reconnect_us + diag_max_us));
+  EXPECT_FALSE(rig.state.motors[0].valid);
+  EXPECT_EQ(rig.state.motors[0].fault_flags, 0u);
 }
 
 // REQ-DEV-10: Configure rejects configs with more than kMaxMotors
 // motors without overwriting a prior valid configuration, and Apply rejects
 // spans longer than kMaxMotors.
 TEST(SimHardening, ConfigureAndApplyRejectOutOfBoundsMotorCount) {
-  PhysicsSimBackend backend;
-  ASSERT_TRUE(backend.Configure(SingleMotorConfig()));
-  std::array<MotorRequest, 1> valid_cmd{{{1, Mode::kVoltage, 0, 2.0, 0.0}}};
-  ASSERT_TRUE(backend.Apply(valid_cmd));
+  PhysicsRig rig;
+  ASSERT_TRUE(rig.Configure(SingleMotorConfig()));
+  ASSERT_TRUE(rig.Apply(Voltage(1, 2.0)));
 
   Config oversized;
   for (std::size_t i = 0; i <= kMaxMotors; ++i) {
@@ -4651,20 +4386,18 @@ TEST(SimHardening, ConfigureAndApplyRejectOutOfBoundsMotorCount) {
     oversized.motors.push_back(TestMotor(static_cast<uint16_t>(i + 1),
                                          name.c_str(), static_cast<int>(i)));
   }
-  EXPECT_FALSE(backend.Configure(oversized));
-  const auto err = backend.last_config_error();
+  EXPECT_FALSE(rig.Configure(oversized));
+  const auto err = rig.backend.last_config_error();
   ASSERT_TRUE(err.has_value());
   EXPECT_NE(err.value().message.find("kMaxMotors"), std::string::npos);
 
   std::vector<MotorRequest> oversized_cmd(kMaxMotors + 1);
-  EXPECT_FALSE(backend.Apply(oversized_cmd));
+  EXPECT_FALSE(rig.Apply(oversized_cmd));
 
   // The previously configured motor still runs cleanly after both refusals.
-  State s{};
-  s.sample_time_us = 5000;
-  ASSERT_TRUE(backend.Read(s));
-  EXPECT_TRUE(s.motors[0].valid);
-  EXPECT_NEAR(s.motors[0].voltage, 2.0, 1e-9);
+  ASSERT_TRUE(rig.ReadAt(5000));
+  EXPECT_TRUE(rig.state.motors[0].valid);
+  EXPECT_NEAR(rig.state.motors[0].voltage, 2.0, 1e-9);
 }
 
 // REQ-DEV-10: Non-finite demands, feedforwards, supply voltages,
@@ -4709,40 +4442,34 @@ TEST(SimHardening, NonFiniteCommandsSupplyAndExtremeDtStayFinite) {
   cfg.motors[0].slots[0].v = 0.12;
   cfg.motors[0].cruise_velocity_rps = 5.0;
   cfg.motors[0].acceleration_rps2 = 10.0;
-  PhysicsSimBackend backend;
-  backend.SetBatteryModel({.internal_resistance_ohm = 0.05});
-  ASSERT_TRUE(backend.Configure(cfg));
+  PhysicsRig rig;
+  rig.backend.SetBatteryModel({.internal_resistance_ohm = 0.05});
+  ASSERT_TRUE(rig.Configure(cfg));
 
   for (const Mode mode :
        {Mode::kDutyCycle, Mode::kVoltage, Mode::kVelocity, Mode::kPosition,
         Mode::kMotionMagic, Mode::kTorqueCurrent}) {
     for (const double bad : {kNan, kInf, -kInf}) {
-      ASSERT_TRUE(
-          backend.Apply(std::array{MotorRequest{1, mode, 0, bad, 0.0}}));
-      backend.Step(0.005);
-      EXPECT_DOUBLE_EQ(backend.applied_voltage(0), 0.0);
+      ASSERT_TRUE(rig.Apply({1, mode, 0, bad, 0.0}));
+      rig.backend.Step(0.005);
+      EXPECT_DOUBLE_EQ(rig.backend.applied_voltage(0), 0.0);
     }
   }
-  backend.SetSupplyVoltage(kNan);
-  EXPECT_DOUBLE_EQ(backend.supply_voltage(), 0.0);
-  backend.ClearSupplyVoltageOverride();
-  ASSERT_TRUE(backend.Apply(
-      std::array{MotorRequest{1, Mode::kMotionMagic, 0, 2.0, 0.0}}));
-  for (const double dt : {kNan, kInf, -kInf, 1e300}) {
-    backend.Step(dt);
-  }
-  State s{};
-  s.sample_time_us = 5000;
-  ASSERT_TRUE(backend.Read(s));
-  EXPECT_TRUE(std::isfinite(s.motors[0].position_rot));
-  EXPECT_TRUE(std::isfinite(s.motors[0].velocity_rps));
-  EXPECT_TRUE(std::isfinite(s.motors[0].voltage));
-  EXPECT_TRUE(std::isfinite(s.motors[0].stator_current_a));
-  EXPECT_TRUE(std::isfinite(backend.supply_voltage()));
+  rig.backend.SetSupplyVoltage(kNan);
+  EXPECT_DOUBLE_EQ(rig.backend.supply_voltage(), 0.0);
+  rig.backend.ClearSupplyVoltageOverride();
+  ASSERT_TRUE(rig.Apply(MotionMagicReq(1, 2.0)));
+  for (const double dt : {kNan, kInf, -kInf, 1e300}) rig.backend.Step(dt);
+  ASSERT_TRUE(rig.ReadAt(5000));
+  EXPECT_TRUE(std::isfinite(rig.state.motors[0].position_rot));
+  EXPECT_TRUE(std::isfinite(rig.state.motors[0].velocity_rps));
+  EXPECT_TRUE(std::isfinite(rig.state.motors[0].voltage));
+  EXPECT_TRUE(std::isfinite(rig.state.motors[0].stator_current_a));
+  EXPECT_TRUE(std::isfinite(rig.backend.supply_voltage()));
   // Motion Magic profile was not poisoned and still converges to 2.0 rot.
-  uint64_t now_us = 5000;
-  StepBackend(backend, s, now_us, 5000, 600);
-  EXPECT_NEAR(s.motors[0].position_rot, 2.0, 0.05);
+  rig.now_us = 5000;
+  rig.Step(600);
+  EXPECT_NEAR(rig.state.motors[0].position_rot, 2.0, 0.05);
 }
 
 // REQ-DEV-10: A TorqueCurrent motor driven into its soft limit never draws
@@ -4760,28 +4487,25 @@ TEST(SimHardening, TorqueCurrentSoftLimitAndBackdrivenLimitSwitch) {
     cfg.motors[0].soft_limits = true;
     cfg.motors[0].reverse_limit_rot = -1.0;
     cfg.motors[0].forward_limit_rot = 1.0;
-    PhysicsSimBackend backend;
-    ASSERT_TRUE(backend.Configure(cfg));
-    ASSERT_TRUE(backend.Apply(
-        std::array{MotorRequest{1, Mode::kTorqueCurrent, 0, 2.0, 0.0}}));
-    State s{};
-    uint64_t now_us = 0;
+    PhysicsRig rig;
+    ASSERT_TRUE(rig.Configure(cfg));
+    ASSERT_TRUE(rig.Apply(TorqueCurrent(1, 2.0)));
     bool gated = false;
     for (int step = 0; step < 400; ++step) {
-      StepBackend(backend, s, now_us, 5000, 1);
-      EXPECT_LE(s.motors[0].stator_current_a, 2.0 + 1e-6) << "step " << step;
-      if (s.motors[0].voltage == 0.0) {
+      rig.Step(1);
+      EXPECT_LE(rig.state.motors[0].stator_current_a, 2.0 + 1e-6)
+          << "step " << step;
+      if (rig.state.motors[0].voltage == 0.0) {
         gated = true;
-        EXPECT_GE(s.motors[0].position_rot, 1.0);
-        EXPECT_DOUBLE_EQ(s.motors[0].stator_current_a, 0.0);
+        EXPECT_GE(rig.state.motors[0].position_rot, 1.0);
+        EXPECT_DOUBLE_EQ(rig.state.motors[0].stator_current_a, 0.0);
         break;
       }
     }
     EXPECT_TRUE(gated);
-    ASSERT_TRUE(backend.Apply(
-        std::array{MotorRequest{1, Mode::kTorqueCurrent, 0, -2.0, 0.0}}));
-    StepBackend(backend, s, now_us, 5000, 1);
-    EXPECT_NEAR(s.motors[0].stator_current_a, 2.0, 1e-6);
+    ASSERT_TRUE(rig.Apply(TorqueCurrent(1, -2.0)));
+    rig.Step(1);
+    EXPECT_NEAR(rig.state.motors[0].stator_current_a, 2.0, 1e-6);
   }
   // Part B: Back-driven at -30 rps, +10 A demands negative winding volts but
   // forward torque, so forward limit switch blocks it and reverse allows it.
@@ -4789,32 +4513,25 @@ TEST(SimHardening, TorqueCurrentSoftLimitAndBackdrivenLimitSwitch) {
     Config cfg = SingleMotorConfig();
     cfg.motors[0].foc = true;
     cfg.motors[0].max_torque_current_a = 40.0;
-    FakePlant plant;
-    plant.binds = {"roller"};
-    plant.rotors[0] = {0.0, -30.0};
-    PhysicsSimBackend backend;
-    backend.SetPlant(&plant);
-    ASSERT_TRUE(backend.Configure(cfg));
-    backend.SetForwardLimitPressed(1, true);
-    ASSERT_TRUE(backend.Apply(
-        std::array{MotorRequest{1, Mode::kTorqueCurrent, 0, 10.0, 0.0}}));
-    State s{};
-    ASSERT_TRUE(backend.Read(s));
-    EXPECT_DOUBLE_EQ(backend.applied_voltage(0), 0.0);
-    EXPECT_DOUBLE_EQ(plant.last_drives[0].volts, 0.0);
+    PlantRig rig;
+    rig.plant.binds = {"roller"};
+    rig.plant.rotors[0] = {0.0, -30.0};
+    ASSERT_TRUE(rig.Configure(cfg));
+    rig.backend.SetForwardLimitPressed(1, true);
+    ASSERT_TRUE(rig.Apply(TorqueCurrent(1, 10.0)));
+    ASSERT_TRUE(rig.Read());
+    EXPECT_DOUBLE_EQ(rig.backend.applied_voltage(0), 0.0);
+    EXPECT_DOUBLE_EQ(rig.plant.last_drives[0].volts, 0.0);
 
-    backend.SetForwardLimitPressed(1, false);
-    backend.SetReverseLimitPressed(1, true);
-    s.sample_time_us = 5000;
-    ASSERT_TRUE(backend.Read(s));
+    rig.backend.SetForwardLimitPressed(1, false);
+    rig.backend.SetReverseLimitPressed(1, true);
+    ASSERT_TRUE(rig.Read(5000));
     // Forward torque (+10 A) drives off the pressed reverse limit switch.
-    EXPECT_NEAR(s.motors[0].stator_current_a, 10.0, 1e-6);
+    EXPECT_NEAR(rig.state.motors[0].stator_current_a, 10.0, 1e-6);
 
-    ASSERT_TRUE(backend.Apply(
-        std::array{MotorRequest{1, Mode::kTorqueCurrent, 0, -10.0, 0.0}}));
-    s.sample_time_us = 10000;
-    ASSERT_TRUE(backend.Read(s));
-    EXPECT_DOUBLE_EQ(backend.applied_voltage(0), 0.0);
+    ASSERT_TRUE(rig.Apply(TorqueCurrent(1, -10.0)));
+    ASSERT_TRUE(rig.Read(10000));
+    EXPECT_DOUBLE_EQ(rig.backend.applied_voltage(0), 0.0);
   }
 }
 
@@ -4825,42 +4542,34 @@ TEST(SimPlant, HugeTimestampJumpAndLargePeriodDoNotOverflow) {
   {
     Config cfg = SingleMotorConfig();
     cfg.period_us = std::numeric_limits<uint32_t>::max();
-    FakePlant plant;
-    plant.step = 2;
-    PhysicsSimBackend backend;
-    backend.SetPlant(&plant);
-    ASSERT_TRUE(backend.Configure(cfg));
-    EXPECT_EQ(backend.plant_time().max_steps,
+    PlantRig rig;
+    rig.plant.step = 2;
+    ASSERT_TRUE(rig.Configure(cfg));
+    EXPECT_EQ(rig.backend.plant_time().max_steps,
               static_cast<uint32_t>(std::numeric_limits<int>::max()));
   }
   {
     Config cfg = SingleMotorConfig();
     cfg.period_us = 5000;
-    FakePlant plant;
-    plant.binds = {"roller"};
-    plant.step = 5000;
-    PhysicsSimBackend backend;
-    backend.SetPlant(&plant);
-    ASSERT_TRUE(backend.Configure(cfg));
-    State s{};
-    s.sample_time_us = 5000;
-    ASSERT_TRUE(backend.Read(s));
-    s.sample_time_us =
+    PlantRig rig;
+    rig.plant.binds = {"roller"};
+    rig.plant.step = 5000;
+    ASSERT_TRUE(rig.Configure(cfg));
+    ASSERT_TRUE(rig.Read(5000));
+    ASSERT_TRUE(rig.Read(
         5000u + static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) +
-        100'000u;
-    ASSERT_TRUE(backend.Read(s));
-    ASSERT_FALSE(plant.step_log.empty());
-    EXPECT_EQ(plant.step_log.back(), 2);
-    EXPECT_GE(backend.plant_time().lag_us, -2500);
-    EXPECT_LT(backend.plant_time().lag_us, 2500);
-    EXPECT_EQ(backend.plant_time().dropped_ticks, 1u);
+        100'000u));
+    ASSERT_FALSE(rig.plant.step_log.empty());
+    EXPECT_EQ(rig.plant.step_log.back(), 2);
+    EXPECT_GE(rig.backend.plant_time().lag_us, -2500);
+    EXPECT_LT(rig.backend.plant_time().lag_us, 2500);
+    EXPECT_EQ(rig.backend.plant_time().dropped_ticks, 1u);
 
-    s.sample_time_us = std::numeric_limits<uint64_t>::max();
-    ASSERT_TRUE(backend.Read(s));
-    EXPECT_EQ(plant.step_log.back(), 2);
-    EXPECT_GE(backend.plant_time().lag_us, -2500);
-    EXPECT_LT(backend.plant_time().lag_us, 2500);
-    EXPECT_EQ(backend.plant_time().dropped_ticks, 2u);
+    ASSERT_TRUE(rig.Read(std::numeric_limits<uint64_t>::max()));
+    EXPECT_EQ(rig.plant.step_log.back(), 2);
+    EXPECT_GE(rig.backend.plant_time().lag_us, -2500);
+    EXPECT_LT(rig.backend.plant_time().lag_us, 2500);
+    EXPECT_EQ(rig.backend.plant_time().dropped_ticks, 2u);
   }
 }
 
@@ -4868,10 +4577,20 @@ TEST(SimPlant, HugeTimestampJumpAndLargePeriodDoNotOverflow) {
 // truth() without loss, a legacy 2D PlantChassis defaults wz_radps to
 // omega_radps, and the 2D analytic chassis zeroes the out-of-plane axes.
 TEST(SimPlant, Syncs6DofPlantChassisAndDefaults2DLegacyWz) {
+  auto expect_zero_out_of_plane = [](const sim::WorldState& t,
+                                     double expected_wz) {
+    EXPECT_DOUBLE_EQ(t.z_m, 0.0);
+    EXPECT_DOUBLE_EQ(t.roll_rad, 0.0);
+    EXPECT_DOUBLE_EQ(t.pitch_rad, 0.0);
+    EXPECT_DOUBLE_EQ(t.vz_mps, 0.0);
+    EXPECT_DOUBLE_EQ(t.wx_radps, 0.0);
+    EXPECT_DOUBLE_EQ(t.wy_radps, 0.0);
+    EXPECT_DOUBLE_EQ(t.wz_radps, expected_wz);
+  };
   {
-    FakePlant plant;
-    plant.binds = {"roller"};
-    plant.chassis_state = sim::PlantChassis{
+    PlantRig rig;
+    rig.plant.binds = {"roller"};
+    rig.plant.chassis_state = sim::PlantChassis{
         .x_m = 3.5,
         .y_m = 2.25,
         .yaw_rad = 0.75,
@@ -4886,29 +4605,28 @@ TEST(SimPlant, Syncs6DofPlantChassisAndDefaults2DLegacyWz) {
         .wy_radps = -0.2,
         .wz_radps = 0.95,
     };
-    PhysicsSimBackend backend;
-    backend.SetPlant(&plant);
-    ASSERT_TRUE(backend.Configure(SingleMotorConfig()));
-    EXPECT_DOUBLE_EQ(backend.truth().x_m, 3.5);
-    EXPECT_DOUBLE_EQ(backend.truth().y_m, 2.25);
-    EXPECT_DOUBLE_EQ(backend.truth().z_m, 0.14);
-    EXPECT_DOUBLE_EQ(backend.truth().roll_rad, 0.08);
-    EXPECT_DOUBLE_EQ(backend.truth().pitch_rad, -0.11);
-    EXPECT_DOUBLE_EQ(backend.truth().yaw_rad, 0.75);
-    EXPECT_DOUBLE_EQ(backend.truth().vx_mps, 1.2);
-    EXPECT_DOUBLE_EQ(backend.truth().vy_mps, -0.4);
-    EXPECT_DOUBLE_EQ(backend.truth().vz_mps, -0.25);
-    EXPECT_DOUBLE_EQ(backend.truth().wx_radps, 0.3);
-    EXPECT_DOUBLE_EQ(backend.truth().wy_radps, -0.2);
-    EXPECT_DOUBLE_EQ(backend.truth().wz_radps, 0.95);
-    EXPECT_DOUBLE_EQ(backend.truth().omega_radps, 0.9);
+    ASSERT_TRUE(rig.Configure(SingleMotorConfig()));
+    const auto& t = rig.backend.truth();
+    EXPECT_DOUBLE_EQ(t.x_m, 3.5);
+    EXPECT_DOUBLE_EQ(t.y_m, 2.25);
+    EXPECT_DOUBLE_EQ(t.z_m, 0.14);
+    EXPECT_DOUBLE_EQ(t.roll_rad, 0.08);
+    EXPECT_DOUBLE_EQ(t.pitch_rad, -0.11);
+    EXPECT_DOUBLE_EQ(t.yaw_rad, 0.75);
+    EXPECT_DOUBLE_EQ(t.vx_mps, 1.2);
+    EXPECT_DOUBLE_EQ(t.vy_mps, -0.4);
+    EXPECT_DOUBLE_EQ(t.vz_mps, -0.25);
+    EXPECT_DOUBLE_EQ(t.wx_radps, 0.3);
+    EXPECT_DOUBLE_EQ(t.wy_radps, -0.2);
+    EXPECT_DOUBLE_EQ(t.wz_radps, 0.95);
+    EXPECT_DOUBLE_EQ(t.omega_radps, 0.9);
   }
   {
     // Legacy 2D plant leaves all 7 3D fields at 0; wz_radps falls back to
     // omega_radps.
-    FakePlant plant;
-    plant.binds = {"roller"};
-    plant.chassis_state = sim::PlantChassis{
+    PlantRig rig;
+    rig.plant.binds = {"roller"};
+    rig.plant.chassis_state = sim::PlantChassis{
         .x_m = 1.0,
         .y_m = 2.0,
         .yaw_rad = 0.5,
@@ -4916,16 +4634,8 @@ TEST(SimPlant, Syncs6DofPlantChassisAndDefaults2DLegacyWz) {
         .vy_mps = -0.3,
         .omega_radps = 1.4,
     };
-    PhysicsSimBackend backend;
-    backend.SetPlant(&plant);
-    ASSERT_TRUE(backend.Configure(SingleMotorConfig()));
-    EXPECT_DOUBLE_EQ(backend.truth().z_m, 0.0);
-    EXPECT_DOUBLE_EQ(backend.truth().roll_rad, 0.0);
-    EXPECT_DOUBLE_EQ(backend.truth().pitch_rad, 0.0);
-    EXPECT_DOUBLE_EQ(backend.truth().vz_mps, 0.0);
-    EXPECT_DOUBLE_EQ(backend.truth().wx_radps, 0.0);
-    EXPECT_DOUBLE_EQ(backend.truth().wy_radps, 0.0);
-    EXPECT_DOUBLE_EQ(backend.truth().wz_radps, 1.4);
+    ASSERT_TRUE(rig.Configure(SingleMotorConfig()));
+    expect_zero_out_of_plane(rig.backend.truth(), 1.4);
   }
   {
     // 2D analytic chassis zeroes out-of-plane axes and sets wz_radps = omega.
@@ -4936,28 +4646,15 @@ TEST(SimPlant, Syncs6DofPlantChassisAndDefaults2DLegacyWz) {
     cfg.motors.push_back(TestMotor(2, "front_left_steer", 2));
     cfg.motors.push_back(TestMotor(3, "back_right_drive", 3));
     cfg.motors.push_back(TestMotor(4, "back_right_steer", 4));
-    PhysicsSimBackend backend;
-    ASSERT_TRUE(backend.Configure(cfg));
-    std::array<MotorRequest, 4> cmds{};
-    for (std::size_t i = 0; i < cfg.motors.size(); ++i) {
-      cmds[i].id = cfg.motors[i].id;
-      if (cfg.motors[i].name.view().ends_with("_drive")) {
-        cmds[i].mode = Mode::kVoltage;
-        cmds[i].demand = 6.0;
-      }
-    }
-    ASSERT_TRUE(backend.Apply(cmds));
-    State s{};
-    uint64_t now_us = 0;
-    StepBackend(backend, s, now_us, 5000, 10);
-    EXPECT_GT(backend.truth().vx_mps, 0.0);
-    EXPECT_DOUBLE_EQ(backend.truth().z_m, 0.0);
-    EXPECT_DOUBLE_EQ(backend.truth().roll_rad, 0.0);
-    EXPECT_DOUBLE_EQ(backend.truth().pitch_rad, 0.0);
-    EXPECT_DOUBLE_EQ(backend.truth().vz_mps, 0.0);
-    EXPECT_DOUBLE_EQ(backend.truth().wx_radps, 0.0);
-    EXPECT_DOUBLE_EQ(backend.truth().wy_radps, 0.0);
-    EXPECT_DOUBLE_EQ(backend.truth().wz_radps, backend.truth().omega_radps);
+    PhysicsRig rig;
+    ASSERT_TRUE(rig.Configure(cfg));
+    const std::array cmds{Voltage(1, 6.0), MotorRequest{.id = 2},
+                          Voltage(3, 6.0), MotorRequest{.id = 4}};
+    ASSERT_TRUE(rig.Apply(cmds));
+    rig.Step(10);
+    EXPECT_GT(rig.backend.truth().vx_mps, 0.0);
+    expect_zero_out_of_plane(rig.backend.truth(),
+                             rig.backend.truth().omega_radps);
   }
 }
 
@@ -4976,108 +4673,86 @@ TEST(SimPhysics, BrownoutDisablesOutputsWithRecoveryHysteresis) {
         PwmConfig{.id = 20, .name = "servo", .channel = 2});
     return cfg;
   };
-  const std::array<MotorRequest, 1> drive{{{1, Mode::kVoltage, 0, 6.0, 0.0}}};
   const std::array<DigitalOutputRequest, 1> dio{{{10, true}}};
   const std::array<PwmRequest, 1> pwm{{{20, PwmMode::kPulse, 0.75}}};
+  auto setup_rig = [&](const sim::BatteryModel& batt) {
+    PhysicsRig rig;
+    rig.backend.SetBatteryModel(batt);
+    EXPECT_TRUE(rig.Configure(make_cfg()));
+    EXPECT_TRUE(rig.Apply(Voltage(1, 6.0)));
+    EXPECT_TRUE(rig.backend.ApplyOutputs(dio, pwm));
+    return rig;
+  };
+  auto expect_active = [](const State& s, bool brownout) {
+    EXPECT_EQ(s.health.brownout, brownout);
+    EXPECT_NEAR(s.motors[0].voltage, 6.0, 1e-6);
+    EXPECT_TRUE(s.digital_outputs[0].value);
+    EXPECT_DOUBLE_EQ(s.pwm_outputs[0].output, 0.75);
+  };
+  auto expect_neutral = [](const State& s) {
+    EXPECT_TRUE(s.health.brownout);
+    EXPECT_DOUBLE_EQ(s.motors[0].voltage, 0.0);
+    EXPECT_FALSE(s.digital_outputs[0].value);
+    EXPECT_DOUBLE_EQ(s.pwm_outputs[0].output, 0.0);
+  };
 
   // Part A: Explicit supply override exercises exact hysteresis thresholds.
   {
-    PhysicsSimBackend backend;
-    backend.SetBatteryModel({.nominal_voltage_v = 12.8,
-                             .brownout_voltage_v = 6.75,
-                             .brownout_disables_outputs = true,
-                             .brownout_recovery_voltage_v = 7.5});
-    ASSERT_TRUE(backend.Configure(make_cfg()));
-    ASSERT_TRUE(backend.Apply(drive));
-    ASSERT_TRUE(backend.ApplyOutputs(dio, pwm));
-
-    State s{};
-    uint64_t now_us = 0;
-    StepBackend(backend, s, now_us, 5000, 1);
-    EXPECT_FALSE(s.health.brownout);
-    EXPECT_NEAR(s.motors[0].voltage, 6.0, 1e-6);
-    EXPECT_TRUE(s.digital_outputs[0].value);
-    EXPECT_DOUBLE_EQ(s.pwm_outputs[0].output, 0.75);
+    auto rig = setup_rig({.nominal_voltage_v = 12.8,
+                          .brownout_voltage_v = 6.75,
+                          .brownout_disables_outputs = true,
+                          .brownout_recovery_voltage_v = 7.5});
+    rig.Step(1);
+    expect_active(rig.state, /*brownout=*/false);
 
     // Drop below 6.75 V: brownout latches, all outputs neutralize.
-    backend.SetSupplyVoltage(6.5);
-    StepBackend(backend, s, now_us, 5000, 1);
-    EXPECT_TRUE(s.health.brownout);
-    EXPECT_DOUBLE_EQ(s.motors[0].voltage, 0.0);
-    EXPECT_FALSE(s.digital_outputs[0].value);
-    EXPECT_DOUBLE_EQ(s.pwm_outputs[0].output, 0.0);
-    EXPECT_FALSE(backend.GetDigitalOutput(10));
-    EXPECT_EQ(backend.GetPwm(20).mode, PwmMode::kOff);
+    rig.backend.SetSupplyVoltage(6.5);
+    rig.Step(1);
+    expect_neutral(rig.state);
+    EXPECT_FALSE(rig.backend.GetDigitalOutput(10));
+    EXPECT_EQ(rig.backend.GetPwm(20).mode, PwmMode::kOff);
 
     // Recover above brownout_voltage_v (6.75 V) but still below recovery
     // (7.5 V): hysteresis holds brownout latched and outputs neutralized.
-    backend.SetSupplyVoltage(7.2);
-    StepBackend(backend, s, now_us, 5000, 1);
-    EXPECT_TRUE(s.health.brownout);
-    EXPECT_DOUBLE_EQ(s.motors[0].voltage, 0.0);
-    EXPECT_FALSE(s.digital_outputs[0].value);
-    EXPECT_DOUBLE_EQ(s.pwm_outputs[0].output, 0.0);
+    rig.backend.SetSupplyVoltage(7.2);
+    rig.Step(1);
+    expect_neutral(rig.state);
 
     // Reach recovery threshold (7.5 V): unlatches and outputs resume.
-    backend.SetSupplyVoltage(7.5);
-    StepBackend(backend, s, now_us, 5000, 1);
-    EXPECT_FALSE(s.health.brownout);
-    EXPECT_NEAR(s.motors[0].voltage, 6.0, 1e-6);
-    EXPECT_TRUE(s.digital_outputs[0].value);
-    EXPECT_DOUBLE_EQ(s.pwm_outputs[0].output, 0.75);
+    rig.backend.SetSupplyVoltage(7.5);
+    rig.Step(1);
+    expect_active(rig.state, /*brownout=*/false);
   }
 
   // Part B: Load-induced voltage sag latches brownout, drops load next tick,
   // and stays latched when base load holds bus below recovery voltage.
   {
-    PhysicsSimBackend backend;
     // Resting voltage = 9.0 - 0.1 * 20 = 7.0 V (in [6.75, 7.5)).
-    backend.SetBatteryModel({.nominal_voltage_v = 9.0,
-                             .internal_resistance_ohm = 0.1,
-                             .base_current_a = 20.0,
-                             .brownout_voltage_v = 6.75,
-                             .brownout_disables_outputs = true});
-    ASSERT_TRUE(backend.Configure(make_cfg()));
-    ASSERT_TRUE(backend.Apply(drive));
-    ASSERT_TRUE(backend.ApplyOutputs(dio, pwm));
-
-    State s{};
-    uint64_t now_us = 0;
+    auto rig = setup_rig({.nominal_voltage_v = 9.0,
+                          .internal_resistance_ohm = 0.1,
+                          .base_current_a = 20.0,
+                          .brownout_voltage_v = 6.75,
+                          .brownout_disables_outputs = true});
     // Tick 1: motor load sags bus below 6.75 V -> trips brownout & neutralizes.
-    StepBackend(backend, s, now_us, 5000, 1);
-    EXPECT_TRUE(s.health.brownout);
-    EXPECT_LT(s.health.battery_v, 6.75);
-    EXPECT_DOUBLE_EQ(s.motors[0].voltage, 0.0);
-    EXPECT_FALSE(s.digital_outputs[0].value);
-    EXPECT_DOUBLE_EQ(s.pwm_outputs[0].output, 0.0);
+    rig.Step(1);
+    expect_neutral(rig.state);
+    EXPECT_LT(rig.state.health.battery_v, 6.75);
 
     // Tick 2: unloaded bus rises to resting 7.0 V, still < default 7.5 V
     // recovery -> stays latched browned-out and neutral.
-    StepBackend(backend, s, now_us, 5000, 1);
-    EXPECT_NEAR(s.health.battery_v, 7.0, 1e-6);
-    EXPECT_TRUE(s.health.brownout);
-    EXPECT_DOUBLE_EQ(s.motors[0].voltage, 0.0);
-    EXPECT_FALSE(s.digital_outputs[0].value);
-    EXPECT_DOUBLE_EQ(s.pwm_outputs[0].output, 0.0);
+    rig.Step(1);
+    EXPECT_NEAR(rig.state.health.battery_v, 7.0, 1e-6);
+    expect_neutral(rig.state);
   }
 
   // Part C: Default brownout_disables_outputs = false keeps legacy behavior.
   {
-    PhysicsSimBackend backend;
-    backend.SetBatteryModel({.nominal_voltage_v = 12.8,
-                             .brownout_voltage_v = 6.75,
-                             .brownout_disables_outputs = false});
-    ASSERT_TRUE(backend.Configure(make_cfg()));
-    ASSERT_TRUE(backend.Apply(drive));
-    ASSERT_TRUE(backend.ApplyOutputs(dio, pwm));
-    backend.SetSupplyVoltage(6.0);
-    State s{};
-    uint64_t now_us = 0;
-    StepBackend(backend, s, now_us, 5000, 1);
-    EXPECT_TRUE(s.health.brownout);
-    EXPECT_NEAR(s.motors[0].voltage, 6.0, 1e-6);
-    EXPECT_TRUE(s.digital_outputs[0].value);
-    EXPECT_DOUBLE_EQ(s.pwm_outputs[0].output, 0.75);
+    auto rig = setup_rig({.nominal_voltage_v = 12.8,
+                          .brownout_voltage_v = 6.75,
+                          .brownout_disables_outputs = false});
+    rig.backend.SetSupplyVoltage(6.0);
+    rig.Step(1);
+    expect_active(rig.state, /*brownout=*/true);
   }
 }
 
@@ -5091,18 +4766,8 @@ TEST(SimPhysics, NoiseModelDeterministicSeedGyroEncoderAndCanJitter) {
   auto make_cfg = [] {
     Config cfg = SingleMotorConfig();
     cfg.status_hz = 200.0;  // 5000 us nominal CAN frame period.
-    SensorConfig pigeon;
-    pigeon.id = 10;
-    pigeon.name = "gyro";
-    pigeon.kind = SensorKind::kPigeon2;
-    pigeon.can_id = 10;
-    cfg.sensors.push_back(pigeon);
-    SensorConfig cancoder;
-    cancoder.id = 11;
-    cancoder.name = "steer_encoder";
-    cancoder.kind = SensorKind::kCANcoder;
-    cancoder.can_id = 11;
-    cfg.sensors.push_back(cancoder);
+    cfg.sensors.push_back(PigeonSensor(10, "gyro", 10));
+    cfg.sensors.push_back(CancoderSensor(11, "steer_encoder", 11));
     cfg.encoders.push_back(EncoderConfig{.id = 20,
                                          .name = "rio_enc",
                                          .kind = EncoderKind::kQuadrature,
@@ -5121,20 +4786,17 @@ TEST(SimPhysics, NoiseModelDeterministicSeedGyroEncoderAndCanJitter) {
   };
 
   auto run_trace = [&](const sim::NoiseModel& model) {
-    PhysicsSimBackend backend;
-    backend.SetNoiseModel(model);
-    EXPECT_TRUE(backend.Configure(make_cfg()));
-    backend.SetEncoder(20, 1.25, 3.5);
-    EXPECT_TRUE(backend.Apply(
-        std::array{MotorRequest{1, Mode::kVoltage, 0, 4.0, 0.0}}));
+    PhysicsRig rig;
+    rig.backend.SetNoiseModel(model);
+    EXPECT_TRUE(rig.Configure(make_cfg()));
+    rig.backend.SetEncoder(20, 1.25, 3.5);
+    EXPECT_TRUE(rig.Apply(Voltage(1, 4.0)));
     std::vector<State> trace;
-    State s{};
-    uint64_t now_us = 0;
     for (int i = 0; i < 40; ++i) {
-      StepBackend(backend, s, now_us, 2500, 1);
-      trace.push_back(s);
+      rig.Step(1, 2500);
+      trace.push_back(rig.state);
     }
-    return std::pair{trace, backend.truth()};
+    return std::pair{trace, rig.backend.truth()};
   };
 
   const auto [trace_a, truth_a] = run_trace(noise);

@@ -12,8 +12,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <filesystem>
-#include <fstream>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <span>
@@ -35,12 +34,15 @@
 #include "talOS/hardware/messages.h"
 #include "talOS/ipc/publisher.h"
 #include "talOS/ipc/subscriber.h"
+#include "talOS/process/test_support.h"
 
 namespace talos::hardware {
 int RunHardwareNodeMain(int argc, char** argv);
 
 namespace {
 using namespace bridge_test;  // NOLINT(google-build-using-namespace)
+using talos::testing::ScopedTempDir;
+using talos::testing::WriteTextFile;
 
 // A bridge as --sim launches it (so its config id forces commissioning,
 // NodeConfigId), with the gateway end of its link in process.
@@ -98,40 +100,120 @@ uint32_t TimedOutMask(const HardwareNode& node, uint64_t now_us) {
   return status.timed_out_mask();
 }
 
-// The gateway acknowledging configuration `config_id` at `now_us`, and the
-// Tick that takes it in.
-void Acknowledge(Bridge& rig, uint64_t config_id, uint64_t now_us) {
+void SendConfigAck(Bridge& rig, uint64_t config_id, ConfigAckStatus status,
+                   std::string_view reason, uint64_t now_us, bool tick = true) {
   ConfigAckPayload ack{};
   ack.config_id = config_id;
-  ack.status = ConfigAckStatus::kOk;
+  ack.status = status;
+  if (!reason.empty()) {
+    std::memcpy(ack.reason, reason.data(),
+                std::min(reason.size(), sizeof(ack.reason)));
+  }
   std::array<uint8_t, sizeof(ConfigAckPayload)> bytes{};
   ASSERT_EQ(EncodeConfigAck(ack, bytes), sizeof(ConfigAckPayload));
   rig.gateway.Receive(protocol::FrameType::kHardwareConfigAck, now_us, bytes);
-  rig.node.Tick(now_us);
+  if (tick) rig.node.Tick(now_us);
 }
 
+// The gateway acknowledging configuration `config_id` at `now_us`, and the
+// Tick that takes it in.
+void Acknowledge(Bridge& rig, uint64_t config_id, uint64_t now_us) {
+  SendConfigAck(rig, config_id, ConfigAckStatus::kOk, "", now_us);
+}
+
+Command MakeCmd(uint64_t config_id, uint64_t boot_id, uint64_t epoch,
+                uint64_t observed_us) {
+  Command cmd{};
+  cmd.config_id = config_id;
+  cmd.boot_id = boot_id;
+  cmd.epoch = epoch;
+  cmd.observed_time_us = observed_us;
+  return cmd;
+}
+
+Command MotorCmd(uint64_t config_id, uint64_t boot_id, uint64_t epoch,
+                 uint64_t observed_us, MotorRequest motor) {
+  Command cmd = MakeCmd(config_id, boot_id, epoch, observed_us);
+  cmd.count = 1;
+  cmd.motors[0] = motor;
+  return cmd;
+}
+
+template <typename Sub>
+void Drain(Sub& sub) {
+  while (sub.read()) {
+  }
+}
+
+void TickCollectCommands(Bridge& rig, uint64_t now_us,
+                         std::vector<SentCommand>& out) {
+  rig.node.Tick(now_us);
+  for (const auto& command : Commands(rig.gateway.TakeSent())) {
+    out.push_back({now_us, command});
+  }
+}
+
+std::optional<driver_station::DriverStationData> SendDsPacket(
+    Bridge& rig, ipc::Subscriber<Packet>& ds_sub, uint64_t boot_id,
+    uint64_t sample_time_us, uint64_t mode_since_us, uint64_t now_us,
+    uint32_t flags = driver_station::kDsAttached) {
+  driver_station::DriverStationData data{};
+  data.boot_id = boot_id;
+  data.sample_time_us = sample_time_us;
+  data.mode_since_us = mode_since_us;
+  data.fms.flags = flags;
+  std::array<uint8_t, driver_station::kMaxEncodedSize> payload{};
+  const auto size = driver_station::Encode(data, payload);
+  EXPECT_GT(size, 0u);
+  rig.gateway.Receive(protocol::FrameType::kDriverStation, now_us,
+                      std::span<const uint8_t>{payload.data(), size});
+  rig.node.Tick(now_us);
+  const auto pkt = ds_sub.read();
+  if (!pkt) return std::nullopt;
+  driver_station::DriverStationData forwarded{};
+  EXPECT_TRUE(driver_station::Decode(pkt->bytes(), forwarded));
+  return forwarded;
+}
+
+std::string TwoOwnerToml(std::string_view name, uint32_t drive_period_us,
+                         uint32_t intake_period_us) {
+  return "[robot]\nname = \"" + std::string{name} +
+         "\"\nperiod_us = 5000\n\n"
+         "[subsystems.drivetrain]\nperiod_us = " +
+         std::to_string(drive_period_us) +
+         "\n\n[subsystems.drivetrain.motors.drive]\n"
+         "type = \"TalonFX\"\nbus = \"rio\"\ncan_id = 1\n\n"
+         "[subsystems.intake]\nperiod_us = " +
+         std::to_string(intake_period_us) +
+         "\n\n[subsystems.intake.motors.roller]\n"
+         "type = \"TalonFX\"\nbus = \"rio\"\ncan_id = 2\n";
+}
+
+class HardwareNodeTrustTest : public ::testing::Test {
+ protected:
+  config::RobotConfig cfg = config::ParseRobotConfigString(kTrustToml);
+  uint64_t config_id = NodeConfigId(cfg);
+  uint16_t drive = cfg.hardware.motors[0].id;
+  uint16_t roller = cfg.hardware.motors[1].id;
+  uint16_t beacon = cfg.hardware.digital_outputs[0].id;
+  uint16_t strip = cfg.hardware.pwm_outputs[0].id;
+  uint64_t timeout_us = cfg.hardware.command_timeout_us;
+  uint64_t owner_timeout_us = OwnerTimeoutUs(5000, timeout_us);
+};
+
 // REQ-SAFE-15
-TEST(HardwareNodeTrustTest, LastSubsystemTimeoutSendsOneFreshNeutralFrame) {
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
+TEST_F(HardwareNodeTrustTest, LastSubsystemTimeoutSendsOneFreshNeutralFrame) {
   Bridge bridge{cfg};
   HardwareNode& node = bridge.node;
   InProcessGateway& gateway = bridge.gateway;
-  const auto config_id = NodeConfigId(cfg);
   ASSERT_TRUE(gateway.Deliver(TrustState(config_id, 11, 1, 1000), 1000000));
   ipc::Publisher<Packet> pub{RequestTopic("intake")};
-  Command request{};
-  request.config_id = config_id;
-  request.boot_id = 11;
-  request.epoch = 1;
-  request.observed_time_us = 1000;
-  request.count = 1;
-  request.motors[0] = {cfg.subsystems.at("intake").motors[0], Mode::kVoltage, 0,
-                       4.0, 1.0};
+  Command request =
+      MotorCmd(config_id, 11, 1, 1000, {roller, Mode::kVoltage, 0, 4.0, 1.0});
   request.digital_output_count = 1;
-  request.digital_outputs[0] = {cfg.hardware.digital_outputs[0].id, true};
+  request.digital_outputs[0] = {beacon, true};
   request.pwm_output_count = 1;
-  request.pwm_outputs[0] = {cfg.hardware.pwm_outputs[0].id, PwmMode::kPulse,
-                            0.7};
+  request.pwm_outputs[0] = {strip, PwmMode::kPulse, 0.7};
   PublishCommand(pub, request);
   node.Tick(1001000);
   ASSERT_EQ(node.commands_sent(), 1u);
@@ -162,8 +244,7 @@ TEST(HardwareNodeTrustTest, LastSubsystemTimeoutSendsOneFreshNeutralFrame) {
   EXPECT_FALSE(neutral.digital_outputs[0].value);
   ASSERT_EQ(neutral.pwm_output_count, 1u);
   // No pulse, not a pulse of 0 (a servo's centre).
-  EXPECT_EQ(neutral.pwm_outputs[0],
-            (PwmRequest{.id = cfg.hardware.pwm_outputs[0].id}));
+  EXPECT_EQ(neutral.pwm_outputs[0], (PwmRequest{.id = strip}));
 
   for (uint64_t now_us = 1052000; now_us <= 1152000; now_us += 1000) {
     node.Tick(now_us);
@@ -175,22 +256,17 @@ TEST(HardwareNodeTrustTest, LastSubsystemTimeoutSendsOneFreshNeutralFrame) {
 // REQ-SAFE-03, REQ-SAFE-19: omitted DIO, PWM and motors go neutral. A PWM
 // output its owner pulses at 0 (the 1.5 ms centre) merges as that pulse; once
 // omitted it sends no pulse, not that pulse.
-TEST(HardwareNodeTrustTest, LatestRequestNeutralizesOmittedOutputs) {
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
+TEST_F(HardwareNodeTrustTest, LatestRequestNeutralizesOmittedOutputs) {
   Bridge bridge{cfg};
   HardwareNode& node = bridge.node;
   node.Tick(1000000);
   ipc::Publisher<Packet> pub{RequestTopic("intake")};
-  Command request{};
-  request.config_id = NodeConfigId(cfg);
-  request.count = 1;
-  request.motors[0] = {cfg.subsystems.at("intake").motors[0], Mode::kVoltage, 0,
-                       4.0, 0.0};
+  Command request =
+      MotorCmd(config_id, 0, 0, 0, {roller, Mode::kVoltage, 0, 4.0, 0.0});
   request.digital_output_count = 1;
-  request.digital_outputs[0] = {cfg.hardware.digital_outputs[0].id, true};
+  request.digital_outputs[0] = {beacon, true};
   request.pwm_output_count = 1;
-  const PwmRequest centred{cfg.hardware.pwm_outputs[0].id, PwmMode::kPulse,
-                           0.0};
+  const PwmRequest centred{strip, PwmMode::kPulse, 0.0};
   request.pwm_outputs[0] = centred;
   PublishCommand(pub, request);
   node.Tick(1001000);
@@ -211,15 +287,11 @@ TEST(HardwareNodeTrustTest, LatestRequestNeutralizesOmittedOutputs) {
 }
 
 // REQ-SAFE-19: a request for another subsystem's device is rejected whole
-TEST(HardwareNodeTrustTest, RejectsRequestsForDevicesOwnedByAnotherSubsystem) {
-  auto cfg = talos::config::ParseRobotConfigString(kTrustToml);
+TEST_F(HardwareNodeTrustTest,
+       RejectsRequestsForDevicesOwnedByAnotherSubsystem) {
   ASSERT_EQ(cfg.hardware.motors.size(), 2u);
   ASSERT_EQ(cfg.hardware.digital_outputs.size(), 1u);
   ASSERT_EQ(cfg.hardware.pwm_outputs.size(), 1u);
-  const uint16_t drive = cfg.hardware.motors[0].id;
-  const uint16_t roller = cfg.hardware.motors[1].id;
-  const uint16_t beacon = cfg.hardware.digital_outputs[0].id;
-  const uint16_t strip = cfg.hardware.pwm_outputs[0].id;
   ASSERT_TRUE(cfg.subsystems.at("drivetrain").motors.size() == 1u &&
               cfg.subsystems.at("drivetrain").motors[0] == drive);
   ASSERT_TRUE(cfg.subsystems.at("intake").motors.size() == 1u &&
@@ -227,23 +299,18 @@ TEST(HardwareNodeTrustTest, RejectsRequestsForDevicesOwnedByAnotherSubsystem) {
 
   Bridge bridge{cfg};
   HardwareNode& node = bridge.node;
-  const uint64_t config_id = NodeConfigId(cfg);
   ASSERT_TRUE(
       bridge.gateway.Deliver(TrustState(config_id, 11, 1, 1000), 1000000));
 
-  ipc::Publisher<talos::hardware::Packet> intake_pub{RequestTopic("intake")};
-  ipc::Publisher<talos::hardware::Packet> drive_pub{RequestTopic("drivetrain")};
+  ipc::Publisher<Packet> intake_pub{RequestTopic("intake")};
+  ipc::Publisher<Packet> drive_pub{RequestTopic("drivetrain")};
 
   // An intake request that accidentally addresses the drivetrain motor: the
   // whole request is rejected, so neither the stray drive demand nor the
   // intake's own roller demand merges.
-  Command cross{};
-  cross.config_id = config_id;
-  cross.boot_id = 11;
-  cross.epoch = 1;
-  cross.observed_time_us = 1000;
+  Command cross =
+      MotorCmd(config_id, 11, 1, 1000, {roller, Mode::kVelocity, 0, 30.0, 0.0});
   cross.count = 2;
-  cross.motors[0] = {roller, Mode::kVelocity, 0, 30.0, 0.0};
   cross.motors[1] = {drive, Mode::kVelocity, 0, 99.0, 0.0};
   PublishCommand(intake_pub, cross);
   node.Tick(1001000);
@@ -257,13 +324,9 @@ TEST(HardwareNodeTrustTest, RejectsRequestsForDevicesOwnedByAnotherSubsystem) {
 
   // Same for the other actuator kinds: drivetrain must not drive the intake's
   // digital output or PWM channel.
-  Command cross_do{};
-  cross_do.config_id = config_id;
-  cross_do.boot_id = 11;
-  cross_do.epoch = 1;
-  cross_do.observed_time_us = 1000;
-  cross_do.count = 1;
-  cross_do.motors[0] = {drive, Mode::kVelocity, 0, 15.0, 0.0};
+  const Command drive_base =
+      MotorCmd(config_id, 11, 1, 1000, {drive, Mode::kVelocity, 0, 15.0, 0.0});
+  Command cross_do = drive_base;
   cross_do.digital_output_count = 1;
   cross_do.digital_outputs[0] = {beacon, true};
   PublishCommand(drive_pub, cross_do);
@@ -273,13 +336,7 @@ TEST(HardwareNodeTrustTest, RejectsRequestsForDevicesOwnedByAnotherSubsystem) {
   EXPECT_EQ(cmd1.motors[0].mode, Mode::kNeutral);
   EXPECT_FALSE(node.current_command().digital_outputs[0].value);
 
-  Command cross_pwm{};
-  cross_pwm.config_id = config_id;
-  cross_pwm.boot_id = 11;
-  cross_pwm.epoch = 1;
-  cross_pwm.observed_time_us = 1000;
-  cross_pwm.count = 1;
-  cross_pwm.motors[0] = {drive, Mode::kVelocity, 0, 15.0, 0.0};
+  Command cross_pwm = drive_base;
   cross_pwm.pwm_output_count = 1;
   cross_pwm.pwm_outputs[0] = {strip, PwmMode::kPulse, 0.9};
   PublishCommand(drive_pub, cross_pwm);
@@ -290,26 +347,14 @@ TEST(HardwareNodeTrustTest, RejectsRequestsForDevicesOwnedByAnotherSubsystem) {
 
   // Positive control: requests that stay inside their own ownership still
   // merge.
-  Command intake_ok{};
-  intake_ok.config_id = config_id;
-  intake_ok.boot_id = 11;
-  intake_ok.epoch = 1;
-  intake_ok.observed_time_us = 1000;
-  intake_ok.count = 1;
-  intake_ok.motors[0] = {roller, Mode::kVelocity, 0, 30.0, 0.0};
+  Command intake_ok =
+      MotorCmd(config_id, 11, 1, 1000, {roller, Mode::kVelocity, 0, 30.0, 0.0});
   intake_ok.digital_output_count = 1;
   intake_ok.digital_outputs[0] = {beacon, true};
   intake_ok.pwm_output_count = 1;
   intake_ok.pwm_outputs[0] = {strip, PwmMode::kPulse, 0.5};
   PublishCommand(intake_pub, intake_ok);
-  Command drive_ok{};
-  drive_ok.config_id = config_id;
-  drive_ok.boot_id = 11;
-  drive_ok.epoch = 1;
-  drive_ok.observed_time_us = 1000;
-  drive_ok.count = 1;
-  drive_ok.motors[0] = {drive, Mode::kVelocity, 0, 15.0, 0.0};
-  PublishCommand(drive_pub, drive_ok);
+  PublishCommand(drive_pub, drive_base);
   node.Tick(1004000);
 
   EXPECT_EQ(node.ownership_rejected(), 3u);
@@ -325,34 +370,19 @@ TEST(HardwareNodeTrustTest, RejectsRequestsForDevicesOwnedByAnotherSubsystem) {
 }
 
 // REQ-SAFE-16
-TEST(HardwareNodeTrustTest, FreshSubsystemCannotRefreshStaleSubsystem) {
-  auto cfg = talos::config::ParseRobotConfigString(kTrustToml);
-  const uint16_t drive = cfg.hardware.motors[0].id;
-  const uint16_t roller = cfg.hardware.motors[1].id;
-  const uint64_t config_id = NodeConfigId(cfg);
-
+TEST_F(HardwareNodeTrustTest, FreshSubsystemCannotRefreshStaleSubsystem) {
   Bridge bridge{cfg};
   HardwareNode& node = bridge.node;
   InProcessGateway& gateway = bridge.gateway;
   ASSERT_TRUE(gateway.Deliver(TrustState(config_id, 11, 1, 5000), 1000000));
 
-  ipc::Publisher<talos::hardware::Packet> drive_pub{RequestTopic("drivetrain")};
-  ipc::Publisher<talos::hardware::Packet> intake_pub{RequestTopic("intake")};
+  ipc::Publisher<Packet> drive_pub{RequestTopic("drivetrain")};
+  ipc::Publisher<Packet> intake_pub{RequestTopic("intake")};
 
-  Command d{};
-  d.config_id = config_id;
-  d.boot_id = 11;
-  d.epoch = 1;
-  d.observed_time_us = 5000;
-  d.count = 1;
-  d.motors[0] = {drive, Mode::kVelocity, 0, 15.0, 0.0};
-  Command r{};
-  r.config_id = config_id;
-  r.boot_id = 11;
-  r.epoch = 1;
-  r.observed_time_us = 5000;
-  r.count = 1;
-  r.motors[0] = {roller, Mode::kVelocity, 0, 30.0, 0.0};
+  const Command d =
+      MotorCmd(config_id, 11, 1, 5000, {drive, Mode::kVelocity, 0, 15.0, 0.0});
+  const Command r =
+      MotorCmd(config_id, 11, 1, 5000, {roller, Mode::kVelocity, 0, 30.0, 0.0});
   PublishCommand(drive_pub, d);
   PublishCommand(intake_pub, r);
   node.Tick(1001000);
@@ -400,48 +430,31 @@ TEST(HardwareNodeTrustTest, FreshSubsystemCannotRefreshStaleSubsystem) {
   EXPECT_EQ(node.current_command().observed_time_us, 6000u);
 }
 
-TEST(HardwareNodeTrustTest, RejectsWrongIdentityWordsEvenWithinBound) {
-  auto cfg = talos::config::ParseRobotConfigString(kTrustToml);
-  const uint16_t roller = cfg.hardware.motors[1].id;
-  const uint64_t config_id = NodeConfigId(cfg);
-
+TEST_F(HardwareNodeTrustTest, RejectsWrongIdentityWordsEvenWithinBound) {
   Bridge bridge{cfg};
   HardwareNode& node = bridge.node;
   ASSERT_TRUE(
       bridge.gateway.Deliver(TrustState(config_id, 11, 1, 5000), 1000000));
 
-  ipc::Publisher<talos::hardware::Packet> intake_pub{RequestTopic("intake")};
+  ipc::Publisher<Packet> intake_pub{RequestTopic("intake")};
 
   // Age zero (observed == last_sample): freshness passes, so each rejection
   // below proves the config/boot/epoch words are still exact-match, and a
   // future observation is still rejected.
-  Command base{};
-  base.config_id = config_id;
-  base.boot_id = 11;
-  base.epoch = 1;
-  base.observed_time_us = 5000;
-  base.count = 1;
-  base.motors[0] = {roller, Mode::kVelocity, 0, 30.0, 0.0};
-
-  Command bad_config = base;
-  bad_config.config_id = config_id + 1;
-  PublishCommand(intake_pub, bad_config);
-  node.Tick(1001000);
-
-  Command bad_boot = base;
-  bad_boot.boot_id = 12;
-  PublishCommand(intake_pub, bad_boot);
-  node.Tick(1002000);
-
-  Command bad_epoch = base;
-  bad_epoch.epoch = 2;
-  PublishCommand(intake_pub, bad_epoch);
-  node.Tick(1003000);
-
-  Command bad_future = base;
-  bad_future.observed_time_us = 6000;
-  PublishCommand(intake_pub, bad_future);
-  node.Tick(1004000);
+  const Command base =
+      MotorCmd(config_id, 11, 1, 5000, {roller, Mode::kVelocity, 0, 30.0, 0.0});
+  const std::array<Command, 4> bad_cmds = {
+      MotorCmd(config_id + 1, 11, 1, 5000, base.motors[0]),
+      MotorCmd(config_id, 12, 1, 5000, base.motors[0]),
+      MotorCmd(config_id, 11, 2, 5000, base.motors[0]),
+      MotorCmd(config_id, 11, 1, 6000, base.motors[0]),
+  };
+  uint64_t now_us = 1001000;
+  for (const Command& bad : bad_cmds) {
+    PublishCommand(intake_pub, bad);
+    node.Tick(now_us);
+    now_us += 1000;
+  }
 
   EXPECT_EQ(node.identity_rejected(), 4u);
   EXPECT_TRUE(node.is_subsystem_timed_out("intake"));
@@ -469,13 +482,9 @@ TEST(HardwareNodeTrustTest, RejectsWrongIdentityWordsEvenWithinBound) {
 // 1000: admitted while the latest State is command_timeout_us - 1 newer,
 // refused once it is command_timeout_us newer, its demand left out.
 // REQ-SAFE-16, REQ-SAFE-39
-TEST(HardwareNodeTrustTest,
-     AdmitsARequestOnlyWhileItsStateIsYoungerThanTheTimeout) {
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
-  const uint16_t roller = cfg.subsystems.at("intake").motors[0];
-  const uint64_t config_id = NodeConfigId(cfg);
-  const uint64_t timeout_us = cfg.hardware.command_timeout_us;
-  ASSERT_LT(OwnerTimeoutUs(5000, timeout_us), timeout_us)
+TEST_F(HardwareNodeTrustTest,
+       AdmitsARequestOnlyWhileItsStateIsYoungerThanTheTimeout) {
+  ASSERT_LT(owner_timeout_us, timeout_us)
       << "the owner timeout must differ from the bound for this to tell them "
          "apart";
   Bridge bridge{cfg};
@@ -509,37 +518,21 @@ TEST(HardwareNodeTrustTest,
 // demand: motors neutral and the intake's PWM output, which it pulsed at its
 // centre, sending no pulse, until fresh requests of the new identity.
 // REQ-SAFE-18, REQ-SAFE-03
-TEST(HardwareNodeTrustTest, RequiresFreshRequestsAfterControllerTransitions) {
-  auto cfg = talos::config::ParseRobotConfigString(kTrustToml);
-  const uint16_t drive = cfg.hardware.motors[0].id;
-  const uint16_t roller = cfg.hardware.motors[1].id;
-  const uint16_t strip = cfg.hardware.pwm_outputs[0].id;
-  const uint64_t config_id = NodeConfigId(cfg);
-
+TEST_F(HardwareNodeTrustTest, RequiresFreshRequestsAfterControllerTransitions) {
   Bridge bridge{cfg};
   HardwareNode& node = bridge.node;
   InProcessGateway& gateway = bridge.gateway;
-  ipc::Publisher<talos::hardware::Packet> intake_pub{RequestTopic("intake")};
-  ipc::Publisher<talos::hardware::Packet> drive_pub{RequestTopic("drivetrain")};
+  ipc::Publisher<Packet> intake_pub{RequestTopic("intake")};
+  ipc::Publisher<Packet> drive_pub{RequestTopic("drivetrain")};
 
   const auto publish_valid = [&](uint64_t boot, uint64_t epoch,
                                  uint64_t observed, double drive_demand,
                                  double roller_demand) {
-    Command d{};
-    d.config_id = config_id;
-    d.boot_id = boot;
-    d.epoch = epoch;
-    d.observed_time_us = observed;
-    d.count = 1;
-    d.motors[0] = {drive, Mode::kVelocity, 0, drive_demand, 0.0};
-    PublishCommand(drive_pub, d);
-    Command r{};
-    r.config_id = config_id;
-    r.boot_id = boot;
-    r.epoch = epoch;
-    r.observed_time_us = observed;
-    r.count = 1;
-    r.motors[0] = {roller, Mode::kVelocity, 0, roller_demand, 0.0};
+    PublishCommand(drive_pub,
+                   MotorCmd(config_id, boot, epoch, observed,
+                            {drive, Mode::kVelocity, 0, drive_demand, 0.0}));
+    Command r = MotorCmd(config_id, boot, epoch, observed,
+                         {roller, Mode::kVelocity, 0, roller_demand, 0.0});
     r.pwm_output_count = 1;
     r.pwm_outputs[0] = {strip, PwmMode::kPulse, 0.0};
     PublishCommand(intake_pub, r);
@@ -640,32 +633,22 @@ TEST(HardwareNodeTrustTest, RequiresFreshRequestsAfterControllerTransitions) {
 // identity, freshness, the cached requests, /hw/state or the config push. A
 // genuine new boot still recovers.
 // REQ-SAFE-11
-TEST(HardwareNodeTrustTest, ReorderedAndRetiredBootStatesChangeNothing) {
-  auto cfg = talos::config::ParseRobotConfigString(kTrustToml);
-  const uint16_t drive = cfg.hardware.motors[0].id;
-  const uint16_t roller = cfg.hardware.motors[1].id;
-  const uint64_t config_id = NodeConfigId(cfg);
-
+TEST_F(HardwareNodeTrustTest, ReorderedAndRetiredBootStatesChangeNothing) {
   Bridge bridge{cfg};
   HardwareNode& node = bridge.node;
   InProcessGateway& gateway = bridge.gateway;
-  ipc::Publisher<talos::hardware::Packet> intake_pub{RequestTopic("intake")};
-  ipc::Publisher<talos::hardware::Packet> drive_pub{RequestTopic("drivetrain")};
-  ipc::Subscriber<talos::hardware::Packet> state_sub{kStateTopic};
+  ipc::Publisher<Packet> intake_pub{RequestTopic("intake")};
+  ipc::Publisher<Packet> drive_pub{RequestTopic("drivetrain")};
+  ipc::Subscriber<Packet> state_sub{kStateTopic};
   const auto drain_configs = [&] { return ConfigPushes(gateway.TakeSent()); };
   const auto publish = [&](uint64_t boot, uint64_t epoch, uint64_t observed,
                            double demand) {
-    Command d{};
-    d.config_id = config_id;
-    d.boot_id = boot;
-    d.epoch = epoch;
-    d.observed_time_us = observed;
-    d.count = 1;
-    d.motors[0] = {drive, Mode::kVelocity, 0, demand, 0.0};
-    PublishCommand(drive_pub, d);
-    Command r = d;
-    r.motors[0] = {roller, Mode::kVelocity, 0, demand, 0.0};
-    PublishCommand(intake_pub, r);
+    PublishCommand(drive_pub,
+                   MotorCmd(config_id, boot, epoch, observed,
+                            {drive, Mode::kVelocity, 0, demand, 0.0}));
+    PublishCommand(intake_pub,
+                   MotorCmd(config_id, boot, epoch, observed,
+                            {roller, Mode::kVelocity, 0, demand, 0.0}));
   };
 
   // Boot 10 ran for a long time; boot 11 restarts the gateway clock low.
@@ -675,23 +658,14 @@ TEST(HardwareNodeTrustTest, ReorderedAndRetiredBootStatesChangeNothing) {
       Answering(node, TrustState(config_id, 11, 2, 1000)), 1001000));
   ASSERT_TRUE(gateway.Deliver(TrustState(config_id, 11, 2, 2000), 1002000));
   // Configured, so nothing but a transition pushes the configuration again.
-  ConfigAckPayload ack{};
-  ack.config_id = config_id;
-  ack.status = ConfigAckStatus::kOk;
-  std::array<uint8_t, 128> ack_bytes{};
-  const auto ack_size = EncodeConfigAck(ack, ack_bytes);
-  ASSERT_GT(ack_size, 0u);
-  gateway.Receive(protocol::FrameType::kHardwareConfigAck, 1002000,
-                  std::span<const uint8_t>{ack_bytes.data(), ack_size});
-  node.Tick(1002000);
+  Acknowledge(bridge, config_id, 1002000);
   ASSERT_TRUE(node.is_configured());
   publish(11, 2, 2000, 15.0);
   node.Tick(1002500);
   ASSERT_FALSE(node.is_subsystem_timed_out("drivetrain"));
   ASSERT_FALSE(node.is_subsystem_timed_out("intake"));
   ASSERT_DOUBLE_EQ(node.current_command().motors[0].demand, 15.0);
-  while (state_sub.read()) {
-  }
+  Drain(state_sub);
   drain_configs();
   const uint64_t ignored_before = node.Status(1002500).clock_ignored_count();
 
@@ -758,35 +732,17 @@ TEST(HardwareNodeTrustTest, ReorderedAndRetiredBootStatesChangeNothing) {
 // right after the reboot, and a boot-A packet delayed past it, or one from a
 // boot whose State has not arrived, does not.
 // REQ-SAFE-11: only Driver Station packets of the accepted boot are forwarded
-TEST(HardwareNodeTrustTest,
-     ForwardsDriverStationPacketsOnlyFromTheCurrentBoot) {
-  auto cfg = talos::config::ParseRobotConfigString(kTrustToml);
-  const uint64_t config_id = NodeConfigId(cfg);
+TEST_F(HardwareNodeTrustTest,
+       ForwardsDriverStationPacketsOnlyFromTheCurrentBoot) {
   Bridge bridge{cfg};
   HardwareNode& node = bridge.node;
   InProcessGateway& gateway = bridge.gateway;
-  ipc::Subscriber<talos::hardware::Packet> ds_sub{kDriverStationTopic};
-
-  // Hands the node one packet, ticks, and returns the boot id of what it
-  // forwarded (nullopt: nothing).
+  ipc::Subscriber<Packet> ds_sub{kDriverStationTopic};
   const auto send = [&](uint64_t boot_id, uint64_t sample_time_us,
                         uint64_t now_us) -> std::optional<uint64_t> {
-    driver_station::DriverStationData data{};
-    data.boot_id = boot_id;
-    data.sample_time_us = sample_time_us;
-    data.mode_since_us = sample_time_us;
-    data.fms.flags = driver_station::kDsAttached;
-    std::array<uint8_t, driver_station::kMaxEncodedSize> payload{};
-    const auto size = driver_station::Encode(data, payload);
-    EXPECT_GT(size, 0u);
-    gateway.Receive(protocol::FrameType::kDriverStation, now_us,
-                    std::span<const uint8_t>{payload.data(), size});
-    node.Tick(now_us);
-    const auto pkt = ds_sub.read();
-    if (!pkt) return std::nullopt;
-    driver_station::DriverStationData forwarded{};
-    EXPECT_TRUE(driver_station::Decode(pkt->bytes(), forwarded));
-    return forwarded.boot_id;
+    const auto fwd = SendDsPacket(bridge, ds_sub, boot_id, sample_time_us,
+                                  sample_time_us, now_us);
+    return fwd ? std::optional<uint64_t>{fwd->boot_id} : std::nullopt;
   };
   constexpr uint64_t kBootA = 0xA1, kBootB = 0xB1, kBootC = 0xC1;
 
@@ -839,18 +795,8 @@ struct BootRig {
   // A Driver Station packet of `boot`, received now; whether it was
   // forwarded.
   bool DriverStationPacket(uint64_t boot, uint64_t sample_us) {
-    driver_station::DriverStationData data{};
-    data.boot_id = boot;
-    data.sample_time_us = sample_us;
-    data.mode_since_us = sample_us;
-    data.fms.flags = driver_station::kDsAttached;
-    std::array<uint8_t, driver_station::kMaxEncodedSize> payload{};
-    const auto size = driver_station::Encode(data, payload);
-    EXPECT_GT(size, 0u);
-    bridge.gateway.Receive(protocol::FrameType::kDriverStation, now_us,
-                           std::span<const uint8_t>{payload.data(), size});
-    bridge.node.Tick(now_us);
-    return ds_sub.read().has_value();
+    return SendDsPacket(bridge, ds_sub, boot, sample_us, sample_us, now_us)
+        .has_value();
   }
 
   const config::RobotConfig& cfg;
@@ -870,8 +816,7 @@ struct BootRig {
 // demands kept, no configuration push) and no Driver Station packet of the
 // stray boot forwarded.
 // REQ-SAFE-11
-TEST(HardwareNodeTrustTest, OneStrayStateOfAnUnseenBootDoesNotCutOffTheBoot) {
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
+TEST_F(HardwareNodeTrustTest, OneStrayStateOfAnUnseenBootDoesNotCutOffTheBoot) {
   BootRig rig{cfg};
   HardwareNode& node = rig.bridge.node;
   uint64_t sample_us = 1000;
@@ -879,8 +824,7 @@ TEST(HardwareNodeTrustTest, OneStrayStateOfAnUnseenBootDoesNotCutOffTheBoot) {
   rig.Request(3, sample_us, 4.0);
   ASSERT_DOUBLE_EQ(rig.Demand(), 4.0);
   (void)rig.bridge.gateway.TakeSent();
-  while (rig.state_sub.read()) {
-  }
+  Drain(rig.state_sub);
   const uint64_t ignored_before = node.Status(rig.now_us).clock_ignored_count();
 
   State stray = TrustState(rig.config_id, 99, 1, 7);
@@ -919,8 +863,7 @@ TEST(HardwareNodeTrustTest, OneStrayStateOfAnUnseenBootDoesNotCutOffTheBoot) {
 // episode ends command_timeout_us after the last: an unanswered probe is then
 // replaced after kProbeRetryUs again, not every kProbePeriodUs.
 // REQ-SAFE-11
-TEST(HardwareNodeTrustTest, StraysDuringAnOutageDoNotRetireTheBoot) {
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
+TEST_F(HardwareNodeTrustTest, StraysDuringAnOutageDoNotRetireTheBoot) {
   BootRig rig{cfg};
   HardwareNode& node = rig.bridge.node;
   uint64_t sample_us = 1000;
@@ -942,8 +885,7 @@ TEST(HardwareNodeTrustTest, StraysDuringAnOutageDoNotRetireTheBoot) {
     EXPECT_EQ(node.clock().boot_id(), 3u) << "stray " << k;
   }
   EXPECT_TRUE(node.Status(rig.now_us).alert_error_link_lost());
-  while (rig.state_sub.read()) {
-  }
+  Drain(rig.state_sub);
   rig.now_us += 5000;
   sample_us += 305'000;
   ASSERT_TRUE(rig.Stream(3, sample_us, /*answering=*/false));
@@ -953,8 +895,7 @@ TEST(HardwareNodeTrustTest, StraysDuringAnOutageDoNotRetireTheBoot) {
 
   // Boot 3 answers no probe for 500 ms: past the episode, its probes go out
   // kProbeRetryUs apart.
-  const uint64_t episode_end_us =
-      last_stray_us + cfg.hardware.command_timeout_us;
+  const uint64_t episode_end_us = last_stray_us + timeout_us;
   std::vector<uint64_t> retries;
   for (int i = 0; i < 100; ++i) {
     rig.now_us += 5000;
@@ -978,8 +919,7 @@ TEST(HardwareNodeTrustTest, StraysDuringAnOutageDoNotRetireTheBoot) {
 // Station packet. Entering the boot ends the unanswered episode, so the probe
 // retry is kProbeRetryUs again at once.
 // REQ-SAFE-11, REQ-SAFE-18
-TEST(HardwareNodeTrustTest, ARebootIsEnteredOnTheFirstStateAnsweringAProbe) {
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
+TEST_F(HardwareNodeTrustTest, ARebootIsEnteredOnTheFirstStateAnsweringAProbe) {
   BootRig rig{cfg};
   HardwareNode& node = rig.bridge.node;
   uint64_t sample_us = 900'000'000;
@@ -994,8 +934,7 @@ TEST(HardwareNodeTrustTest, ARebootIsEnteredOnTheFirstStateAnsweringAProbe) {
   // every 5 ms that answer no probe until it has received one.
   rig.now_us += 250'000;
   (void)rig.bridge.gateway.TakeSent();
-  while (rig.state_sub.read()) {
-  }
+  Drain(rig.state_sub);
   const uint64_t first_us = rig.now_us;
   uint64_t boot4_us = 1000;
   ASSERT_TRUE(rig.Stream(4, boot4_us, /*answering=*/false));
@@ -1056,11 +995,10 @@ TEST(HardwareNodeTrustTest, ARebootIsEnteredOnTheFirstStateAnsweringAProbe) {
 // longer the latest the bridge sent (a newer one may be in flight when the
 // echo of an older one returns).
 // REQ-SAFE-11
-TEST(HardwareNodeTrustTest, AnEchoAnswersOnlyWhileItsProbeIsInsideTheTimeout) {
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
+TEST_F(HardwareNodeTrustTest,
+       AnEchoAnswersOnlyWhileItsProbeIsInsideTheTimeout) {
   BootRig rig{cfg};
   HardwareNode& node = rig.bridge.node;
-  const uint64_t timeout_us = cfg.hardware.command_timeout_us;
   uint64_t sample_us = 1000;
   (void)rig.bridge.gateway.TakeSent();
   for (int i = 0; i < 80; ++i) {
@@ -1079,8 +1017,7 @@ TEST(HardwareNodeTrustTest, AnEchoAnswersOnlyWhileItsProbeIsInsideTheTimeout) {
   ASSERT_LT(first + 2, probes.size());
   const uint64_t old_probe_us = probes[first];
   const uint64_t next_probe_us = probes[first + 1];
-  while (rig.state_sub.read()) {
-  }
+  Drain(rig.state_sub);
   const uint64_t ignored_before = node.Status(rig.now_us).clock_ignored_count();
 
   State reboot = TrustState(rig.config_id, 4, 1, 1000);
@@ -1107,9 +1044,8 @@ TEST(HardwareNodeTrustTest, AnEchoAnswersOnlyWhileItsProbeIsInsideTheTimeout) {
 // dropped though both probes are inside the timeout, so a gateway that died
 // before the live one started cannot retire it; boot 6 echoing p3 enters.
 // REQ-SAFE-11
-TEST(HardwareNodeTrustTest,
-     AnEchoNoNewerThanTheOneThatEnteredTheBootIsRefused) {
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
+TEST_F(HardwareNodeTrustTest,
+       AnEchoNoNewerThanTheOneThatEnteredTheBootIsRefused) {
   BootRig rig{cfg};
   HardwareNode& node = rig.bridge.node;
   uint64_t sample_us = 1000;
@@ -1125,9 +1061,8 @@ TEST(HardwareNodeTrustTest,
   const uint64_t p1 = probes[probes.size() - 3];
   const uint64_t p2 = probes[probes.size() - 2];
   const uint64_t p3 = probes[probes.size() - 1];
-  ASSERT_LT(rig.now_us + 2000 - p1, cfg.hardware.command_timeout_us);
-  while (rig.state_sub.read()) {
-  }
+  ASSERT_LT(rig.now_us + 2000 - p1, timeout_us);
+  Drain(rig.state_sub);
   const auto deliver = [&](uint64_t boot, uint64_t echo_us) {
     State state = TrustState(rig.config_id, boot, 1, 1000);
     state.clock_probe_time_us = echo_us;
@@ -1152,9 +1087,16 @@ TEST(HardwareNodeTrustTest,
 // Conversely, an unvalidated/bogus echo on boot 1's first State (which does
 // not match any recent probe) must not lock out future reboots.
 // REQ-SAFE-11
-TEST(HardwareNodeTrustTest,
-     FirstBootEchoingRecentProbeCannotBeRetiredByReplayingIt) {
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
+TEST_F(HardwareNodeTrustTest,
+       FirstBootEchoingRecentProbeCannotBeRetiredByReplayingIt) {
+  auto deliver_echo = [&](BootRig& rig, uint64_t boot, uint64_t sample_us,
+                          uint64_t echo_us) {
+    State state = TrustState(rig.config_id, boot, 1, sample_us);
+    state.clock_probe_time_us = echo_us;
+    rig.now_us += 1000;
+    EXPECT_TRUE(rig.bridge.gateway.Deliver(state, rig.now_us));
+    return rig.state_sub.read().has_value();
+  };
   {
     BootRig rig{cfg};
     HardwareNode& node = rig.bridge.node;
@@ -1162,20 +1104,11 @@ TEST(HardwareNodeTrustTest,
     // before any gateway State arrived.
     const uint64_t p1 = node.last_probe_send_us();
     ASSERT_NE(p1, 0u);
-
-    State boot1 = TrustState(rig.config_id, 1, 1, 1000);
-    boot1.clock_probe_time_us = p1;
-    rig.now_us += 1000;
-    ASSERT_TRUE(rig.bridge.gateway.Deliver(boot1, rig.now_us));
-    ASSERT_TRUE(rig.state_sub.read().has_value());
+    ASSERT_TRUE(deliver_echo(rig, 1, 1000, p1));
     ASSERT_EQ(node.clock().boot_id(), 1u);
 
     // Replaying p1 under an unseen boot_id must be rejected.
-    State stray = TrustState(rig.config_id, 2, 1, 1000);
-    stray.clock_probe_time_us = p1;
-    rig.now_us += 1000;
-    ASSERT_TRUE(rig.bridge.gateway.Deliver(stray, rig.now_us));
-    EXPECT_FALSE(rig.state_sub.read().has_value());
+    EXPECT_FALSE(deliver_echo(rig, 2, 1000, p1));
     EXPECT_EQ(node.clock().boot_id(), 1u);
 
     // A newer probe sent after boot 1 allows a real reboot to enter.
@@ -1183,32 +1116,20 @@ TEST(HardwareNodeTrustTest,
     node.Tick(rig.now_us);
     const uint64_t p2 = node.last_probe_send_us();
     ASSERT_GT(p2, p1);
-    State reboot = TrustState(rig.config_id, 2, 1, 2000);
-    reboot.clock_probe_time_us = p2;
-    rig.now_us += 1000;
-    ASSERT_TRUE(rig.bridge.gateway.Deliver(reboot, rig.now_us));
-    EXPECT_TRUE(rig.state_sub.read().has_value());
+    EXPECT_TRUE(deliver_echo(rig, 2, 2000, p2));
     EXPECT_EQ(node.clock().boot_id(), 2u);
   }
   {
     BootRig rig{cfg};
     HardwareNode& node = rig.bridge.node;
-    State bogus_boot1 = TrustState(rig.config_id, 1, 1, 1000);
-    bogus_boot1.clock_probe_time_us = UINT64_MAX;
-    rig.now_us += 1000;
-    ASSERT_TRUE(rig.bridge.gateway.Deliver(bogus_boot1, rig.now_us));
-    ASSERT_TRUE(rig.state_sub.read().has_value());
+    ASSERT_TRUE(deliver_echo(rig, 1, 1000, UINT64_MAX));
     ASSERT_EQ(node.clock().boot_id(), 1u);
 
     rig.now_us += 120'000;
     node.Tick(rig.now_us);
     const uint64_t p_valid = node.last_probe_send_us();
     ASSERT_NE(p_valid, 0u);
-    State reboot = TrustState(rig.config_id, 2, 1, 2000);
-    reboot.clock_probe_time_us = p_valid;
-    rig.now_us += 1000;
-    ASSERT_TRUE(rig.bridge.gateway.Deliver(reboot, rig.now_us));
-    EXPECT_TRUE(rig.state_sub.read().has_value());
+    EXPECT_TRUE(deliver_echo(rig, 2, 2000, p_valid));
     EXPECT_EQ(node.clock().boot_id(), 2u);
   }
 }
@@ -1221,8 +1142,8 @@ TEST(HardwareNodeTrustTest,
 // first it drains on its next tick (as hardware::Endpoint does), and the
 // boot is entered within kProbePeriodUs plus two gateway ticks of that.
 // REQ-SAFE-11
-TEST(HardwareNodeTrustTest, ARebootWhoseProbesAreLostIsEnteredOnceOneArrives) {
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
+TEST_F(HardwareNodeTrustTest,
+       ARebootWhoseProbesAreLostIsEnteredOnceOneArrives) {
   BootRig rig{cfg};
   HardwareNode& node = rig.bridge.node;
   constexpr uint64_t kGatewayPeriodUs = 5000;
@@ -1232,8 +1153,7 @@ TEST(HardwareNodeTrustTest, ARebootWhoseProbesAreLostIsEnteredOnceOneArrives) {
     rig.now_us += kGatewayPeriodUs;
     sample_us += kGatewayPeriodUs;
   }
-  while (rig.state_sub.read()) {
-  }
+  Drain(rig.state_sub);
   (void)rig.bridge.gateway.TakeSent();
 
   // Boot 4 ticks every 5 ms, the bridge every 1 ms. Its State echoes the
@@ -1287,31 +1207,20 @@ TEST(HardwareNodeTrustTest, ARebootWhoseProbesAreLostIsEnteredOnceOneArrives) {
 // A timed-out subsystem neutralizes exactly its own motors, digital outputs
 // and PWM channels; another subsystem's merged demand stays in place.
 // REQ-SAFE-15
-TEST(HardwareNodeTrustTest,
-     TimeoutNeutralizesOnlyTheSilentSubsystemsActuators) {
-  auto cfg = talos::config::ParseRobotConfigString(kTrustToml);
-  const uint16_t drive = cfg.hardware.motors[0].id;
-  const uint16_t roller = cfg.hardware.motors[1].id;
-  const uint16_t beacon = cfg.hardware.digital_outputs[0].id;
-  const uint16_t strip = cfg.hardware.pwm_outputs[0].id;
+TEST_F(HardwareNodeTrustTest,
+       TimeoutNeutralizesOnlyTheSilentSubsystemsActuators) {
   Bridge bridge{cfg};
   HardwareNode& node = bridge.node;
-  const uint64_t config_id = NodeConfigId(cfg);
   Acknowledge(bridge, config_id, 999'500);
   ASSERT_TRUE(
       bridge.gateway.Deliver(TrustState(config_id, 11, 1, 1000), 1000000));
 
-  ipc::Publisher<talos::hardware::Packet> drive_pub{RequestTopic("drivetrain")};
-  ipc::Publisher<talos::hardware::Packet> intake_pub{RequestTopic("intake")};
-  Command drive_ok{};
-  drive_ok.config_id = config_id;
-  drive_ok.boot_id = 11;
-  drive_ok.epoch = 1;
-  drive_ok.observed_time_us = 1000;
-  drive_ok.count = 1;
-  drive_ok.motors[0] = {drive, Mode::kVelocity, 0, 15.0, 0.0};
-  Command intake_ok = drive_ok;
-  intake_ok.motors[0] = {roller, Mode::kDutyCycle, 0, 0.4, 0.0};
+  ipc::Publisher<Packet> drive_pub{RequestTopic("drivetrain")};
+  ipc::Publisher<Packet> intake_pub{RequestTopic("intake")};
+  const Command drive_ok =
+      MotorCmd(config_id, 11, 1, 1000, {drive, Mode::kVelocity, 0, 15.0, 0.0});
+  Command intake_ok =
+      MotorCmd(config_id, 11, 1, 1000, {roller, Mode::kDutyCycle, 0, 0.4, 0.0});
   intake_ok.digital_output_count = 1;
   intake_ok.digital_outputs[0] = {beacon, true};
   intake_ok.pwm_output_count = 1;
@@ -1361,30 +1270,6 @@ TEST(HardwareNodeTrustTest,
   EXPECT_DOUBLE_EQ(node.current_command().pwm_outputs[0].output, 0.5);
 }
 
-// A competition robot's mix of owner periods: one 5 ms and one 20 ms actuator
-// owner.
-constexpr std::string_view kMixedPeriodsToml = R"(
-[robot]
-name = "rate_robot"
-period_us = 5000
-
-[subsystems.drivetrain]
-period_us = 5000
-
-[subsystems.drivetrain.motors.drive]
-type = "TalonFX"
-bus = "rio"
-can_id = 1
-
-[subsystems.intake]
-period_us = 20000
-
-[subsystems.intake.motors.roller]
-type = "TalonFX"
-bus = "rio"
-can_id = 2
-)";
-
 // Ticks `node` as Run() does while no input arrives before `until_us`: at
 // each duty NextDutyUs() names before it. `now_us` ends at the last one.
 void TickDutiesBefore(HardwareNode& node, uint64_t& now_us, uint64_t until_us) {
@@ -1405,11 +1290,14 @@ void TickDutiesBefore(HardwareNode& node, uint64_t& now_us, uint64_t until_us) {
 // both owners observed the same State, 101 when a State landed between the
 // drivetrain's tick and the intake's.
 // REQ-RT-13
-TEST(HardwareNodeTrustTest, NotReadyCommandRateIsOnePerHeartbeat) {
-  auto cfg = config::ParseRobotConfigString(kMixedPeriodsToml);
-  const uint64_t config_id = NodeConfigId(cfg);
-  const std::vector<uint16_t>& drive = cfg.subsystems.at("drivetrain").motors;
-  const std::vector<uint16_t>& roller = cfg.subsystems.at("intake").motors;
+TEST_F(HardwareNodeTrustTest, NotReadyCommandRateIsOnePerHeartbeat) {
+  const auto rate_cfg =
+      config::ParseRobotConfigString(TwoOwnerToml("rate_robot", 5000, 20000));
+  const uint64_t rate_config_id = NodeConfigId(rate_cfg);
+  const std::vector<uint16_t>& drive_ids =
+      rate_cfg.subsystems.at("drivetrain").motors;
+  const std::vector<uint16_t>& roller_ids =
+      rate_cfg.subsystems.at("intake").motors;
   constexpr uint64_t kStartUs = 1'000'000;
   // The gateway clock runs this far behind the bridge's.
   constexpr uint64_t kBehindUs = 900'000;
@@ -1424,12 +1312,12 @@ TEST(HardwareNodeTrustTest, NotReadyCommandRateIsOnePerHeartbeat) {
       SCOPED_TRACE(::testing::Message()
                    << "drivetrain phase " << drive_phase_us
                    << " us, intake phase " << intake_phase_us << " us");
-      Bridge bridge{cfg};
+      Bridge bridge{rate_cfg};
       HardwareNode& node = bridge.node;
       ASSERT_EQ(node.heartbeat_us(), 20'000u);
       ipc::Publisher<Packet> drive_pub{RequestTopic("drivetrain")};
       ipc::Publisher<Packet> intake_pub{RequestTopic("intake")};
-      State state = TrustState(config_id, 11, 1, 0);
+      State state = TrustState(rate_config_id, 11, 1, 0);
       state.flags = kConfigured;  // disabled
       uint64_t now_us = kStartUs;
       uint64_t next_state_us = kStartUs;
@@ -1449,12 +1337,12 @@ TEST(HardwareNodeTrustTest, NotReadyCommandRateIsOnePerHeartbeat) {
         }
         bool published = false;
         if (event_us == next_drive_us) {
-          PublishCommand(drive_pub, NeutralCommand(state, drive));
+          PublishCommand(drive_pub, NeutralCommand(state, drive_ids));
           next_drive_us += 5'000;
           published = true;
         }
         if (event_us == next_intake_us) {
-          PublishCommand(intake_pub, NeutralCommand(state, roller));
+          PublishCommand(intake_pub, NeutralCommand(state, roller_ids));
           next_intake_us += 20'000;
           published = true;
         }
@@ -1482,8 +1370,8 @@ TEST(HardwareNodeTrustTest, NotReadyCommandRateIsOnePerHeartbeat) {
 }
 
 // NotReadyNextDutyUsIsTheHeartbeat's case for States carrying `flags`.
-void NotReadyObservationWaitsForTheHeartbeat(uint32_t flags) {
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
+void NotReadyObservationWaitsForTheHeartbeat(const config::RobotConfig& cfg,
+                                             uint32_t flags) {
   const std::vector<uint16_t>& roller = cfg.subsystems.at("intake").motors;
   Bridge rig{cfg};
   HardwareNode& node = rig.node;
@@ -1510,8 +1398,7 @@ void NotReadyObservationWaitsForTheHeartbeat(uint32_t flags) {
   node.Tick(now_us);
   EXPECT_EQ(node.commands_sent(), 1u) << "an observation alone sent at once";
   gateway.TakeSent();
-  while (statuses.read()) {
-  }
+  Drain(statuses);
 
   // Every duty before the intake's owner timeout (at kStartUs + 59'001,
   // whose Tick changes only the bridge's own merge).
@@ -1551,7 +1438,7 @@ void NotReadyObservationWaitsForTheHeartbeat(uint32_t flags) {
 // or a /hw/status), so the loop neither sends early nor wakes every
 // millisecond for a send Tick will not make.
 // REQ-RT-13
-TEST(HardwareNodeTrustTest, NotReadyNextDutyUsIsTheHeartbeat) {
+TEST_F(HardwareNodeTrustTest, NotReadyNextDutyUsIsTheHeartbeat) {
   struct Row {
     const char* name;
     uint32_t flags;
@@ -1560,7 +1447,7 @@ TEST(HardwareNodeTrustTest, NotReadyNextDutyUsIsTheHeartbeat) {
        {Row{"disabled", kConfigured}, Row{"unconfigured", kEnabled},
         Row{"faulted", kConfigured | kEnabled | kHardwareFault}}) {
     SCOPED_TRACE(row.name);
-    NotReadyObservationWaitsForTheHeartbeat(row.flags);
+    NotReadyObservationWaitsForTheHeartbeat(cfg, row.flags);
   }
 }
 
@@ -1573,11 +1460,8 @@ TEST(HardwareNodeTrustTest, NotReadyNextDutyUsIsTheHeartbeat) {
 // neutral that replaces it must not wait a heartbeat. The duties NextDutyUs()
 // names afterwards count the heartbeat from that send.
 // REQ-RT-13
-TEST(HardwareNodeTrustTest, NotReadyOutputChangeSendsAtOnce) {
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
-  const std::vector<uint16_t>& roller = cfg.subsystems.at("intake").motors;
-  const uint16_t beacon = cfg.hardware.digital_outputs[0].id;
-  const uint16_t strip = cfg.hardware.pwm_outputs[0].id;
+TEST_F(HardwareNodeTrustTest, NotReadyOutputChangeSendsAtOnce) {
+  const std::vector<uint16_t>& roller_ids = cfg.subsystems.at("intake").motors;
   struct Row {
     const char* name;
     // Makes `request` drive the row's output.
@@ -1591,21 +1475,21 @@ TEST(HardwareNodeTrustTest, NotReadyOutputChangeSendsAtOnce) {
          request.motors[0].mode = Mode::kVoltage;
          request.motors[0].demand = 4.0;
        },
-       [](const Command& command, uint16_t roller) {
-         return MotorOf(command, roller).mode == Mode::kVoltage;
+       [](const Command& command, uint16_t id) {
+         return MotorOf(command, id).mode == Mode::kVoltage;
        }},
       {"digital output",
-       [](Command& request, uint16_t beacon, uint16_t) {
+       [](Command& request, uint16_t b, uint16_t) {
          request.digital_output_count = 1;
-         request.digital_outputs[0] = {beacon, true};
+         request.digital_outputs[0] = {b, true};
        },
        [](const Command& command, uint16_t) {
          return command.digital_outputs[0].value;
        }},
       {"PWM output",
-       [](Command& request, uint16_t, uint16_t strip) {
+       [](Command& request, uint16_t, uint16_t s) {
          request.pwm_output_count = 1;
-         request.pwm_outputs[0] = {strip, PwmMode::kPulse, 0.5};
+         request.pwm_outputs[0] = {s, PwmMode::kPulse, 0.5};
        },
        [](const Command& command, uint16_t) {
          return command.pwm_outputs[0].mode == PwmMode::kPulse;
@@ -1621,10 +1505,10 @@ TEST(HardwareNodeTrustTest, NotReadyOutputChangeSendsAtOnce) {
     const uint64_t heartbeat_us = node.heartbeat_us();
     ASSERT_EQ(heartbeat_us, 20'000u);
 
-    State disabled = TrustState(NodeConfigId(cfg), 11, 1, 1000);
+    State disabled = TrustState(config_id, 11, 1, 1000);
     disabled.flags = kConfigured;
     ASSERT_TRUE(gateway.Deliver(disabled, kStartUs));
-    const Command neutral = NeutralCommand(disabled, roller);
+    const Command neutral = NeutralCommand(disabled, roller_ids);
     PublishCommand(pub, neutral);
     node.Tick(kStartUs + 7'000);
     ASSERT_EQ(node.commands_sent(), 1u);
@@ -1634,18 +1518,12 @@ TEST(HardwareNodeTrustTest, NotReadyOutputChangeSendsAtOnce) {
     Command driven = neutral;
     row.drive(driven, beacon, strip);
     std::vector<SentCommand> commands;
-    const auto tick = [&](uint64_t now_us) {
-      node.Tick(now_us);
-      for (const auto& command : Commands(gateway.TakeSent())) {
-        commands.push_back({now_us, command});
-      }
-    };
     constexpr uint64_t kDrivenUs = kStartUs + 9'000;
     constexpr uint64_t kNeutralUs = kStartUs + 10'000;
     PublishCommand(pub, driven);
-    tick(kDrivenUs);
+    TickCollectCommands(rig, kDrivenUs, commands);
     PublishCommand(pub, neutral);
-    tick(kNeutralUs);
+    TickCollectCommands(rig, kNeutralUs, commands);
 
     // Up to just before the intake's owner timeout at kNeutralUs + 50'001.
     uint64_t now_us = kNeutralUs;
@@ -1653,7 +1531,7 @@ TEST(HardwareNodeTrustTest, NotReadyOutputChangeSendsAtOnce) {
          due_us = node.NextDutyUs(now_us)) {
       ASSERT_GT(due_us, now_us) << "nothing is pending at " << now_us;
       now_us = due_us;
-      tick(now_us);
+      TickCollectCommands(rig, now_us, commands);
     }
 
     const std::array<uint64_t, 4> expected_us = {
@@ -1663,7 +1541,7 @@ TEST(HardwareNodeTrustTest, NotReadyOutputChangeSendsAtOnce) {
     for (std::size_t i = 0; i < commands.size(); ++i) {
       SCOPED_TRACE(i);
       EXPECT_EQ(commands[i].sent_us, expected_us[i]);
-      EXPECT_EQ(row.driven(commands[i].command, roller[0]), i == 0);
+      EXPECT_EQ(row.driven(commands[i].command, roller), i == 0);
       EXPECT_EQ(commands[i].command.observed_time_us, 1000u);
     }
   }
@@ -1675,10 +1553,8 @@ TEST(HardwareNodeTrustTest, NotReadyOutputChangeSendsAtOnce) {
 // observation alone right before it does not; subsequent heartbeats count from
 // that immediate send.
 // REQ-RT-13
-TEST(HardwareNodeTrustTest, NotReadyIdentityChangeSendsAtOnce) {
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
-  const uint64_t config_id = NodeConfigId(cfg);
-  const std::vector<uint16_t>& roller = cfg.subsystems.at("intake").motors;
+TEST_F(HardwareNodeTrustTest, NotReadyIdentityChangeSendsAtOnce) {
+  const std::vector<uint16_t>& roller_ids = cfg.subsystems.at("intake").motors;
   enum class IdentityChange { kEpoch, kBootId, kConfigId };
   struct Row {
     const char* name;
@@ -1700,7 +1576,7 @@ TEST(HardwareNodeTrustTest, NotReadyIdentityChangeSendsAtOnce) {
     State state = TrustState(config_id, 11, 1, 1'000);
     state.flags = kConfigured;
     ASSERT_TRUE(gateway.Deliver(state, kStartUs));
-    PublishCommand(pub, NeutralCommand(state, roller));
+    PublishCommand(pub, NeutralCommand(state, roller_ids));
     node.Tick(kStartUs + 1'000);
     ASSERT_EQ(node.commands_sent(), 1u);
     gateway.TakeSent();
@@ -1709,7 +1585,7 @@ TEST(HardwareNodeTrustTest, NotReadyIdentityChangeSendsAtOnce) {
     // heartbeat (due at kStartUs + 21'000).
     state.sample_time_us = 2'000;
     ASSERT_TRUE(gateway.Deliver(state, kStartUs + 2'000));
-    PublishCommand(pub, NeutralCommand(state, roller));
+    PublishCommand(pub, NeutralCommand(state, roller_ids));
     node.Tick(kStartUs + 3'000);
     EXPECT_EQ(node.commands_sent(), 1u)
         << "observation-only change while disabled must wait for heartbeat";
@@ -1743,16 +1619,9 @@ TEST(HardwareNodeTrustTest, NotReadyIdentityChangeSendsAtOnce) {
     gateway.TakeSent();
 
     std::vector<SentCommand> commands;
-    const auto tick = [&](uint64_t now_us) {
-      node.Tick(now_us);
-      for (const auto& command : Commands(gateway.TakeSent())) {
-        commands.push_back({now_us, command});
-      }
-    };
-
     constexpr uint64_t kChangedUs = kStartUs + 5'000;
-    PublishCommand(pub, NeutralCommand(next_state, roller));
-    tick(kChangedUs);
+    PublishCommand(pub, NeutralCommand(next_state, roller_ids));
+    TickCollectCommands(rig, kChangedUs, commands);
     ASSERT_EQ(commands.size(), 1u)
         << "identity change while !GatewayReady must send immediately";
     EXPECT_EQ(commands[0].sent_us, kChangedUs);
@@ -1768,7 +1637,7 @@ TEST(HardwareNodeTrustTest, NotReadyIdentityChangeSendsAtOnce) {
          due_us < kChangedUs + 48'000; due_us = node.NextDutyUs(now_us)) {
       ASSERT_GT(due_us, now_us) << "nothing is pending at " << now_us;
       now_us = due_us;
-      tick(now_us);
+      TickCollectCommands(rig, now_us, commands);
     }
 
     const std::array<uint64_t, 3> expected_us = {
@@ -1789,8 +1658,7 @@ TEST(HardwareNodeTrustTest, NotReadyIdentityChangeSendsAtOnce) {
 // is configured, commissioned, faulted, disabled, or enabled, and without any
 // active subsystem requests.
 // REQ-RT-13
-TEST(HardwareNodeTrustTest, ClockProbeCadenceIsIndependentOfGatewayReady) {
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
+TEST_F(HardwareNodeTrustTest, ClockProbeCadenceIsIndependentOfGatewayReady) {
   constexpr uint64_t kStartUs = 1'000'000;
   constexpr uint64_t kProbePeriodUs = 20'000;
   constexpr uint64_t kProbeRetryUs = 100'000;
@@ -1829,15 +1697,15 @@ TEST(HardwareNodeTrustTest, ClockProbeCadenceIsIndependentOfGatewayReady) {
     SCOPED_TRACE(row.name);
     HardwareNode node{cfg, "127.0.0.1", 5802, 5803, row.simulation};
     InProcessGateway gateway{node};
-    const uint64_t config_id =
-        row.simulation ? NodeConfigId(cfg) : ConfigurationId(cfg.hardware);
+    const uint64_t row_config_id =
+        row.simulation ? config_id : ConfigurationId(cfg.hardware);
 
     // Probe 1 at kStartUs.
     node.Tick(kStartUs);
     ASSERT_EQ(ClockProbes(gateway.TakeSent()), std::vector<uint64_t>{kStartUs});
 
     // Echo probe 1 in a State carrying this row's readiness flags.
-    State state = TrustState(config_id, 11, 1, 5'000);
+    State state = TrustState(row_config_id, 11, 1, 5'000);
     state.flags = row.flags;
     state.clock_probe_time_us = kStartUs;
     ASSERT_TRUE(gateway.Deliver(state, kStartUs + 5'000));
@@ -1882,12 +1750,10 @@ TEST(HardwareNodeTrustTest, ClockProbeCadenceIsIndependentOfGatewayReady) {
 // observation, and holding it for a heartbeat would spend up to 20 ms of the
 // silent-owner tolerance ARCHITECTURE.md "The tick" states.
 // REQ-RT-13
-TEST(HardwareNodeTrustTest, ReadyObservationChangeSendsAtOnce) {
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
+TEST_F(HardwareNodeTrustTest, ReadyObservationChangeSendsAtOnce) {
   Bridge bridge{cfg};
   HardwareNode& node = bridge.node;
   InProcessGateway& gateway = bridge.gateway;
-  const uint64_t config_id = NodeConfigId(cfg);
   ipc::Publisher<Packet> pub{RequestTopic("intake")};
   ASSERT_TRUE(gateway.Deliver(TrustState(config_id, 11, 1, 1000), 1'000'000));
   PublishCommand(pub, IntakeRequest(cfg, 4.0));
@@ -1911,8 +1777,7 @@ TEST(HardwareNodeTrustTest, ReadyObservationChangeSendsAtOnce) {
 // which the merge admits): there is no boot, epoch or observation a command
 // could carry that the gateway would accept.
 // REQ-RT-13
-TEST(HardwareNodeTrustTest, NoCommandBeforeTheFirstState) {
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
+TEST_F(HardwareNodeTrustTest, NoCommandBeforeTheFirstState) {
   Bridge bridge{cfg};
   HardwareNode& node = bridge.node;
   ipc::Publisher<Packet> pub{RequestTopic("intake")};
@@ -1940,7 +1805,7 @@ TEST(HardwareNodeTrustTest, NoCommandBeforeTheFirstState) {
 // merge at least five times per timeout whatever the config chose. Rows span
 // the timeouts config load accepts at a 5 ms [robot] period, 50 ms to 500 ms.
 // REQ-RT-13
-TEST(HardwareNodeTrustTest, TheHeartbeatIsAFifthOfTheTimeoutAtMost20Ms) {
+TEST_F(HardwareNodeTrustTest, TheHeartbeatIsAFifthOfTheTimeoutAtMost20Ms) {
   struct Row {
     uint32_t command_timeout_us;
     uint64_t heartbeat_us;
@@ -1954,9 +1819,9 @@ TEST(HardwareNodeTrustTest, TheHeartbeatIsAFifthOfTheTimeoutAtMost20Ms) {
     toml.insert(toml.find(period) + period.size(),
                 "command_timeout_us = " +
                     std::to_string(row.command_timeout_us) + "\n");
-    const auto cfg = config::ParseRobotConfigString(toml);
-    ASSERT_EQ(cfg.hardware.command_timeout_us, row.command_timeout_us);
-    const HardwareNode node{cfg, "127.0.0.1", 5802, 5803, true};
+    const auto row_cfg = config::ParseRobotConfigString(toml);
+    ASSERT_EQ(row_cfg.hardware.command_timeout_us, row.command_timeout_us);
+    const HardwareNode node{row_cfg, "127.0.0.1", 5802, 5803, true};
     EXPECT_EQ(node.heartbeat_us(), row.heartbeat_us);
   }
 }
@@ -1970,14 +1835,11 @@ TEST(HardwareNodeTrustTest, TheHeartbeatIsAFifthOfTheTimeoutAtMost20Ms) {
 // its next accepted request, and counts one owner-timeout episode however
 // many ticks pass in it.
 // REQ-OPS-20
-TEST(HardwareNodeTrustTest,
-     EnableEdgeSetsNoTimedOutBitAndASilentOwnerCountsOneTimeout) {
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
-  const uint64_t config_id = NodeConfigId(cfg);
-  const std::vector<uint16_t>& drive = cfg.subsystems.at("drivetrain").motors;
-  const std::vector<uint16_t>& roller = cfg.subsystems.at("intake").motors;
-  const uint64_t owner_timeout_us =
-      OwnerTimeoutUs(5000, cfg.hardware.command_timeout_us);
+TEST_F(HardwareNodeTrustTest,
+       EnableEdgeSetsNoTimedOutBitAndASilentOwnerCountsOneTimeout) {
+  const std::vector<uint16_t>& drive_ids =
+      cfg.subsystems.at("drivetrain").motors;
+  const std::vector<uint16_t>& roller_ids = cfg.subsystems.at("intake").motors;
   Bridge rig{cfg};
   HardwareNode& node = rig.node;
   ipc::Publisher<Packet> drive_pub{RequestTopic("drivetrain")};
@@ -1991,8 +1853,8 @@ TEST(HardwareNodeTrustTest,
   ASSERT_TRUE(rig.gateway.Deliver(disabled, kStartUs));
   for (uint64_t now_us = kStartUs + 1000; now_us < kStartUs + 20'000;
        now_us += 5000) {
-    PublishCommand(drive_pub, NeutralCommand(disabled, drive));
-    PublishCommand(intake_pub, NeutralCommand(disabled, roller));
+    PublishCommand(drive_pub, NeutralCommand(disabled, drive_ids));
+    PublishCommand(intake_pub, NeutralCommand(disabled, roller_ids));
     node.Tick(now_us);
   }
   ASSERT_EQ(node.Status(kStartUs + 19'000).timed_out_mask(), 0u);
@@ -2008,14 +1870,14 @@ TEST(HardwareNodeTrustTest,
   // Both owners' first requests of the new epoch, then the intake falls
   // silent while the drivetrain keeps its period.
   constexpr uint64_t kLastIntakeUs = kEnableUs + 1000;
-  PublishCommand(drive_pub, NeutralCommand(enabled, drive));
-  PublishCommand(intake_pub, NeutralCommand(enabled, roller));
+  PublishCommand(drive_pub, NeutralCommand(enabled, drive_ids));
+  PublishCommand(intake_pub, NeutralCommand(enabled, roller_ids));
   node.Tick(kLastIntakeUs);
   EXPECT_EQ(node.Status(kLastIntakeUs).timed_out_mask(), 0u);
   uint64_t now_us = kLastIntakeUs;
   while (now_us < kLastIntakeUs + owner_timeout_us + 30'000) {
     now_us += 5000;
-    PublishCommand(drive_pub, NeutralCommand(enabled, drive));
+    PublishCommand(drive_pub, NeutralCommand(enabled, drive_ids));
     node.Tick(now_us);
   }
   EXPECT_EQ(TimedOutMask(node, kLastIntakeUs + owner_timeout_us), 0u);
@@ -2032,37 +1894,13 @@ TEST(HardwareNodeTrustTest,
 
   // The intake's next request clears its bit; the episode stays counted.
   now_us += 4000;
-  PublishCommand(drive_pub, NeutralCommand(next, drive));
-  PublishCommand(intake_pub, NeutralCommand(next, roller));
+  PublishCommand(drive_pub, NeutralCommand(next, drive_ids));
+  PublishCommand(intake_pub, NeutralCommand(next, roller_ids));
   node.Tick(now_us);
   EXPECT_EQ(node.Status(now_us).timed_out_mask(), 0u);
   EXPECT_EQ(node.owner_timeouts("intake"), 1u);
   EXPECT_EQ(node.identity_rejected(), 0u);
 }
-
-// Two actuator owners at the longest period config load allows, a quarter
-// of the command timeout, so each owner timeout is exactly two periods.
-constexpr std::string_view kQuarterTimeoutToml = R"(
-[robot]
-name = "quarter_robot"
-period_us = 5000
-
-[subsystems.drivetrain]
-period_us = 25000
-
-[subsystems.drivetrain.motors.drive]
-type = "TalonFX"
-bus = "rio"
-can_id = 1
-
-[subsystems.intake]
-period_us = 25000
-
-[subsystems.intake.motors.roller]
-type = "TalonFX"
-bus = "rio"
-can_id = 2
-)";
 
 // A new-epoch State lands just after both owners drained for their next
 // tick, so the requests they flush in it carry the old epoch and are
@@ -2074,28 +1912,31 @@ can_id = 2
 // instead; an owner that stays silent for its owner timeout after the
 // transition still raises, at exactly that boundary.
 // REQ-OPS-20
-TEST(HardwareNodeTrustTest, TransitionAtTwoPeriodsOfSilenceRaisesNoTimeout) {
-  auto cfg = config::ParseRobotConfigString(kQuarterTimeoutToml);
-  const uint64_t config_id = NodeConfigId(cfg);
+TEST_F(HardwareNodeTrustTest, TransitionAtTwoPeriodsOfSilenceRaisesNoTimeout) {
+  const auto q_cfg = config::ParseRobotConfigString(
+      TwoOwnerToml("quarter_robot", 25000, 25000));
+  const uint64_t q_config_id = NodeConfigId(q_cfg);
   constexpr uint64_t kPeriodUs = 25'000;
-  ASSERT_EQ(kPeriodUs * 4, cfg.hardware.command_timeout_us);
-  const uint64_t owner_timeout_us =
-      OwnerTimeoutUs(kPeriodUs, cfg.hardware.command_timeout_us);
-  ASSERT_EQ(owner_timeout_us, 2 * kPeriodUs);
-  const std::vector<uint16_t>& drive = cfg.subsystems.at("drivetrain").motors;
-  const std::vector<uint16_t>& roller = cfg.subsystems.at("intake").motors;
-  Bridge rig{cfg};
+  ASSERT_EQ(kPeriodUs * 4, q_cfg.hardware.command_timeout_us);
+  const uint64_t q_owner_timeout_us =
+      OwnerTimeoutUs(kPeriodUs, q_cfg.hardware.command_timeout_us);
+  ASSERT_EQ(q_owner_timeout_us, 2 * kPeriodUs);
+  const std::vector<uint16_t>& drive_ids =
+      q_cfg.subsystems.at("drivetrain").motors;
+  const std::vector<uint16_t>& roller_ids =
+      q_cfg.subsystems.at("intake").motors;
+  Bridge rig{q_cfg};
   HardwareNode& node = rig.node;
   ipc::Publisher<Packet> drive_pub{RequestTopic("drivetrain")};
   ipc::Publisher<Packet> intake_pub{RequestTopic("intake")};
   constexpr uint64_t kStartUs = 1'000'000;
 
-  const State first = TrustState(config_id, 11, 1, 1000);
-  Acknowledge(rig, config_id, kStartUs - 500);
+  const State first = TrustState(q_config_id, 11, 1, 1000);
+  Acknowledge(rig, q_config_id, kStartUs - 500);
   ASSERT_TRUE(rig.gateway.Deliver(first, kStartUs));
   constexpr uint64_t kAcceptedUs = kStartUs + 1000;
-  PublishCommand(drive_pub, NeutralCommand(first, drive));
-  PublishCommand(intake_pub, NeutralCommand(first, roller));
+  PublishCommand(drive_pub, NeutralCommand(first, drive_ids));
+  PublishCommand(intake_pub, NeutralCommand(first, roller_ids));
   node.Tick(kAcceptedUs);
   ASSERT_FALSE(node.is_subsystem_timed_out("drivetrain"));
   ASSERT_FALSE(node.is_subsystem_timed_out("intake"));
@@ -2104,10 +1945,10 @@ TEST(HardwareNodeTrustTest, TransitionAtTwoPeriodsOfSilenceRaisesNoTimeout) {
   // without merging (superseded all-neutral requests do not count in
   // identity_rejected).
   constexpr uint64_t kTransitionUs = kAcceptedUs + kPeriodUs - 1;
-  const State second = TrustState(config_id, 11, 2, 1000 + kPeriodUs);
+  const State second = TrustState(q_config_id, 11, 2, 1000 + kPeriodUs);
   ASSERT_TRUE(rig.gateway.Deliver(second, kTransitionUs));
-  PublishCommand(drive_pub, NeutralCommand(first, drive));
-  PublishCommand(intake_pub, NeutralCommand(first, roller));
+  PublishCommand(drive_pub, NeutralCommand(first, drive_ids));
+  PublishCommand(intake_pub, NeutralCommand(first, roller_ids));
   node.Tick(kAcceptedUs + kPeriodUs);
   ASSERT_TRUE(node.is_subsystem_timed_out("drivetrain"));
   ASSERT_TRUE(node.is_subsystem_timed_out("intake"));
@@ -2115,23 +1956,23 @@ TEST(HardwareNodeTrustTest, TransitionAtTwoPeriodsOfSilenceRaisesNoTimeout) {
 
   // Two periods and one microsecond since each owner's last accepted
   // request: no timeout.
-  EXPECT_EQ(TimedOutMask(node, kAcceptedUs + owner_timeout_us + 1), 0u);
+  EXPECT_EQ(TimedOutMask(node, kAcceptedUs + q_owner_timeout_us + 1), 0u);
   // The intake's next tick, a millisecond late, merges; the drivetrain's
   // node has stopped.
   constexpr uint64_t kIntakeBackUs = kAcceptedUs + (2 * kPeriodUs) + 1000;
-  PublishCommand(intake_pub, NeutralCommand(second, roller));
+  PublishCommand(intake_pub, NeutralCommand(second, roller_ids));
   node.Tick(kIntakeBackUs);
   ASSERT_FALSE(node.is_subsystem_timed_out("intake"));
   // Another transition restarts the silence of the intake, heard since the
   // first, but not of the drivetrain: one per accepted request.
-  const State third = TrustState(config_id, 11, 3, 2000 + kPeriodUs);
+  const State third = TrustState(q_config_id, 11, 3, 2000 + kPeriodUs);
   ASSERT_TRUE(rig.gateway.Deliver(third, kIntakeBackUs + 1000));
-  EXPECT_EQ(TimedOutMask(node, kTransitionUs + owner_timeout_us), 0u);
-  EXPECT_EQ(TimedOutMask(node, kTransitionUs + owner_timeout_us + 1), 0b01u);
-  node.Tick(kTransitionUs + owner_timeout_us + 1);
+  EXPECT_EQ(TimedOutMask(node, kTransitionUs + q_owner_timeout_us), 0u);
+  EXPECT_EQ(TimedOutMask(node, kTransitionUs + q_owner_timeout_us + 1), 0b01u);
+  node.Tick(kTransitionUs + q_owner_timeout_us + 1);
   EXPECT_EQ(node.owner_timeouts("drivetrain"), 1u);
   EXPECT_EQ(node.owner_timeouts("intake"), 0u);
-  EXPECT_EQ(TimedOutMask(node, kIntakeBackUs + 1000 + owner_timeout_us + 1),
+  EXPECT_EQ(TimedOutMask(node, kIntakeBackUs + 1000 + q_owner_timeout_us + 1),
             0b11u);
 }
 
@@ -2146,13 +1987,10 @@ TEST(HardwareNodeTrustTest, TransitionAtTwoPeriodsOfSilenceRaisesNoTimeout) {
 // one owner timeout after the acknowledgement, with no request since, and
 // counts an episode.
 // REQ-OPS-20
-TEST(HardwareNodeTrustTest,
-     NeverHeardOwnerIsNotReportedAHeardOneIsAfterReboot) {
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
-  const uint64_t config_id = NodeConfigId(cfg);
-  const std::vector<uint16_t>& drive = cfg.subsystems.at("drivetrain").motors;
-  const uint64_t owner_timeout_us =
-      OwnerTimeoutUs(5000, cfg.hardware.command_timeout_us);
+TEST_F(HardwareNodeTrustTest,
+       NeverHeardOwnerIsNotReportedAHeardOneIsAfterReboot) {
+  const std::vector<uint16_t>& drive_ids =
+      cfg.subsystems.at("drivetrain").motors;
   Bridge rig{cfg};
   HardwareNode& node = rig.node;
   ipc::Publisher<Packet> drive_pub{RequestTopic("drivetrain")};
@@ -2163,7 +2001,7 @@ TEST(HardwareNodeTrustTest,
   const auto drive_until = [&](const State& state, uint64_t to_us) {
     for (; now_us + 5000 <= to_us;) {
       now_us += 5000;
-      PublishCommand(drive_pub, NeutralCommand(state, drive));
+      PublishCommand(drive_pub, NeutralCommand(state, drive_ids));
       node.Tick(now_us);
       EXPECT_EQ(TimedOutMask(node, now_us), 0u);
     }
@@ -2237,13 +2075,11 @@ TEST(HardwareNodeTrustTest,
 // the match. An owner is not reported before the bridge has received a
 // request from it, however long after the link became ready that is.
 // REQ-OPS-20
-TEST(HardwareNodeTrustTest, AnOwnerSilentUntilItsFirstRequestRaisesNoTimeout) {
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
-  const uint64_t config_id = NodeConfigId(cfg);
-  const std::vector<uint16_t>& drive = cfg.subsystems.at("drivetrain").motors;
-  const std::vector<uint16_t>& roller = cfg.subsystems.at("intake").motors;
-  const uint64_t owner_timeout_us =
-      OwnerTimeoutUs(5000, cfg.hardware.command_timeout_us);
+TEST_F(HardwareNodeTrustTest,
+       AnOwnerSilentUntilItsFirstRequestRaisesNoTimeout) {
+  const std::vector<uint16_t>& drive_ids =
+      cfg.subsystems.at("drivetrain").motors;
+  const std::vector<uint16_t>& roller_ids = cfg.subsystems.at("intake").motors;
   Bridge rig{cfg};
   HardwareNode& node = rig.node;
   ipc::Publisher<Packet> drive_pub{RequestTopic("drivetrain")};
@@ -2260,9 +2096,9 @@ TEST(HardwareNodeTrustTest, AnOwnerSilentUntilItsFirstRequestRaisesNoTimeout) {
   // flushes on each.
   for (uint64_t now_us = kReadyUs + 5000;
        now_us <= kFirstIntakeUs + (3 * owner_timeout_us); now_us += 5000) {
-    PublishCommand(drive_pub, NeutralCommand(state, drive));
+    PublishCommand(drive_pub, NeutralCommand(state, drive_ids));
     if (now_us >= kFirstIntakeUs) {
-      PublishCommand(intake_pub, NeutralCommand(state, roller));
+      PublishCommand(intake_pub, NeutralCommand(state, roller_ids));
     }
     state.sample_time_us += 5000;
     ASSERT_TRUE(rig.gateway.Deliver(state, now_us));
@@ -2273,46 +2109,25 @@ TEST(HardwareNodeTrustTest, AnOwnerSilentUntilItsFirstRequestRaisesNoTimeout) {
   EXPECT_EQ(node.owner_timeouts("drivetrain"), 0u);
 }
 
-// Two actuator owners at a competition robot's periods: a 5 ms drivetrain and a
-// 20 ms intake, each with a 50 ms owner timeout at the default 100 ms
-// command timeout.
-constexpr std::string_view kStartUpToml = R"(
-[robot]
-name = "start_up_robot"
-period_us = 5000
-
-[subsystems.drivetrain]
-period_us = 5000
-
-[subsystems.drivetrain.motors.drive]
-type = "TalonFX"
-bus = "rio"
-can_id = 1
-
-[subsystems.intake]
-period_us = 20000
-
-[subsystems.intake.motors.roller]
-type = "TalonFX"
-bus = "rio"
-can_id = 2
-)";
-
 // A node's first request may be refused and its next accepted: built on a
 // State it drained before the link moved on (here, one older than the
 // command timeout), then on the current one a period later. That is no
 // owner timeout, however long after the link became ready the first came:
 // the silence counts from the first received request, not from link-ready.
 // REQ-OPS-20
-TEST(HardwareNodeTrustTest, ARefusedFirstRequestThenAnAcceptedOneIsNoTimeout) {
-  auto cfg = config::ParseRobotConfigString(kStartUpToml);
-  const uint64_t config_id = NodeConfigId(cfg);
-  const uint64_t timeout_us = cfg.hardware.command_timeout_us;
-  ASSERT_EQ(OwnerTimeoutUs(5000, timeout_us), 50'000u);
-  ASSERT_EQ(OwnerTimeoutUs(20'000, timeout_us), 50'000u);
-  const std::vector<uint16_t>& drive = cfg.subsystems.at("drivetrain").motors;
-  const std::vector<uint16_t>& roller = cfg.subsystems.at("intake").motors;
-  Bridge rig{cfg};
+TEST_F(HardwareNodeTrustTest,
+       ARefusedFirstRequestThenAnAcceptedOneIsNoTimeout) {
+  const auto su_cfg = config::ParseRobotConfigString(
+      TwoOwnerToml("start_up_robot", 5000, 20000));
+  const uint64_t su_config_id = NodeConfigId(su_cfg);
+  const uint64_t su_timeout_us = su_cfg.hardware.command_timeout_us;
+  ASSERT_EQ(OwnerTimeoutUs(5000, su_timeout_us), 50'000u);
+  ASSERT_EQ(OwnerTimeoutUs(20'000, su_timeout_us), 50'000u);
+  const std::vector<uint16_t>& drive_ids =
+      su_cfg.subsystems.at("drivetrain").motors;
+  const std::vector<uint16_t>& roller_ids =
+      su_cfg.subsystems.at("intake").motors;
+  Bridge rig{su_cfg};
   HardwareNode& node = rig.node;
   ipc::Publisher<Packet> drive_pub{RequestTopic("drivetrain")};
   ipc::Publisher<Packet> intake_pub{RequestTopic("intake")};
@@ -2322,23 +2137,23 @@ TEST(HardwareNodeTrustTest, ARefusedFirstRequestThenAnAcceptedOneIsNoTimeout) {
   constexpr uint64_t kDriveFirstUs = kReadyUs + 150'000;
   constexpr uint64_t kIntakeFirstUs = kReadyUs + 152'000;
 
-  Acknowledge(rig, config_id, kReadyUs - 500);
-  State state = TrustState(config_id, 11, 1, 1000);
+  Acknowledge(rig, su_config_id, kReadyUs - 500);
+  State state = TrustState(su_config_id, 11, 1, 1000);
   const State first = state;
   ASSERT_TRUE(rig.gateway.Deliver(state, kReadyUs));
   // A State every 5 ms, a Tick every millisecond.
   for (uint64_t now_us = kReadyUs + 1000; now_us <= kReadyUs + 400'000;
        now_us += 1000) {
     if (now_us == kDriveFirstUs) {
-      PublishCommand(drive_pub, NeutralCommand(first, drive));
+      PublishCommand(drive_pub, NeutralCommand(first, drive_ids));
     } else if (now_us > kDriveFirstUs && (now_us - kDriveFirstUs) % 5000 == 0) {
-      PublishCommand(drive_pub, NeutralCommand(state, drive));
+      PublishCommand(drive_pub, NeutralCommand(state, drive_ids));
     }
     if (now_us == kIntakeFirstUs) {
-      PublishCommand(intake_pub, NeutralCommand(first, roller));
+      PublishCommand(intake_pub, NeutralCommand(first, roller_ids));
     } else if (now_us > kIntakeFirstUs &&
                (now_us - kIntakeFirstUs) % 20'000 == 0) {
-      PublishCommand(intake_pub, NeutralCommand(state, roller));
+      PublishCommand(intake_pub, NeutralCommand(state, roller_ids));
     }
     if ((now_us - kReadyUs) % 5000 == 0) {
       state.sample_time_us += 5000;
@@ -2365,13 +2180,10 @@ TEST(HardwareNodeTrustTest, ARefusedFirstRequestThenAnAcceptedOneIsNoTimeout) {
 // lags: an earlier epoch). Counted from an accepted request only, such a
 // node raised neither while the launcher showed it up.
 // REQ-OPS-20
-TEST(HardwareNodeTrustTest, AnOwnerWhoseEveryRequestIsRefusedIsReported) {
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
-  const uint64_t config_id = NodeConfigId(cfg);
-  const std::vector<uint16_t>& drive = cfg.subsystems.at("drivetrain").motors;
-  const std::vector<uint16_t>& roller = cfg.subsystems.at("intake").motors;
-  const uint64_t owner_timeout_us =
-      OwnerTimeoutUs(5000, cfg.hardware.command_timeout_us);
+TEST_F(HardwareNodeTrustTest, AnOwnerWhoseEveryRequestIsRefusedIsReported) {
+  const std::vector<uint16_t>& drive_ids =
+      cfg.subsystems.at("drivetrain").motors;
+  const std::vector<uint16_t>& roller_ids = cfg.subsystems.at("intake").motors;
   constexpr uint64_t kReadyUs = 1'000'000;
   // Two owner timeouts after the link became ready.
   const uint64_t first_us = kReadyUs + (2 * owner_timeout_us);
@@ -2389,9 +2201,10 @@ TEST(HardwareNodeTrustTest, AnOwnerWhoseEveryRequestIsRefusedIsReported) {
     uint64_t refused = 0;
     for (uint64_t now_us = kReadyUs + 5000;
          now_us <= first_us + (4 * owner_timeout_us); now_us += 5000) {
-      PublishCommand(drive_pub, NeutralCommand(state, drive));
+      PublishCommand(drive_pub, NeutralCommand(state, drive_ids));
       if (now_us >= first_us) {
-        Command request = NeutralCommand(state, identity ? roller : drive);
+        Command request =
+            NeutralCommand(state, identity ? roller_ids : drive_ids);
         if (identity) request.epoch = state.epoch - 1;
         PublishCommand(intake_pub, request);
         ++refused;
@@ -2414,29 +2227,20 @@ TEST(HardwareNodeTrustTest, AnOwnerWhoseEveryRequestIsRefusedIsReported) {
 // The alerts `status` raises, by name, in field order.
 std::vector<std::string> Alerts(const bridge::BridgeStatus& status) {
   std::vector<std::string> active;
-  if (status.alert_error_link_lost()) active.emplace_back("link_lost");
-  if (status.alert_error_not_configured()) {
-    active.emplace_back("not_configured");
-  }
-  if (status.alert_error_uncommissioned()) {
-    active.emplace_back("uncommissioned");
-  }
-  if (status.alert_error_motor_fault()) active.emplace_back("motor_fault");
-  if (status.alert_warning_owner_timed_out()) {
-    active.emplace_back("owner_timed_out");
-  }
-  if (status.alert_warning_brownout()) active.emplace_back("brownout");
-  if (status.alert_error_hardware_fault()) {
-    active.emplace_back("hardware_fault");
-  }
-  if (status.alert_error_config_refused_enabled()) {
-    active.emplace_back("config_refused_enabled");
-  }
-  if (status.alert_warning_can_bus_unread()) {
-    active.emplace_back("can_bus_unread");
-  }
-  if (status.alert_error_protocol_mismatch()) {
-    active.emplace_back("protocol_mismatch");
+  const std::pair<bool, const char*> flags[] = {
+      {status.alert_error_link_lost(), "link_lost"},
+      {status.alert_error_not_configured(), "not_configured"},
+      {status.alert_error_uncommissioned(), "uncommissioned"},
+      {status.alert_error_motor_fault(), "motor_fault"},
+      {status.alert_warning_owner_timed_out(), "owner_timed_out"},
+      {status.alert_warning_brownout(), "brownout"},
+      {status.alert_error_hardware_fault(), "hardware_fault"},
+      {status.alert_error_config_refused_enabled(), "config_refused_enabled"},
+      {status.alert_warning_can_bus_unread(), "can_bus_unread"},
+      {status.alert_error_protocol_mismatch(), "protocol_mismatch"},
+  };
+  for (const auto& [on, name] : flags) {
+    if (on) active.emplace_back(name);
   }
   return active;
 }
@@ -2447,11 +2251,8 @@ std::vector<std::string> Alerts(const bridge::BridgeStatus& status) {
 // next request, raises none, and before the link is ready only the link and
 // configuration alerts speak.
 // REQ-OPS-20, REQ-OPS-37
-TEST(HardwareNodeTrustTest, StatusAlertsFollowTheirConditions) {
+TEST_F(HardwareNodeTrustTest, StatusAlertsFollowTheirConditions) {
   using Names = std::vector<std::string>;
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
-  const uint64_t timeout_us = cfg.hardware.command_timeout_us;
-  const uint64_t owner_timeout_us = OwnerTimeoutUs(5000, timeout_us);
   ASSERT_LT(owner_timeout_us, timeout_us);
 
   // Not --sim, so the config's own commissioned (false) stands.
@@ -2463,26 +2264,15 @@ TEST(HardwareNodeTrustTest, StatusAlertsFollowTheirConditions) {
   Bridge bridge{cfg};
   HardwareNode& node = bridge.node;
   InProcessGateway& gateway = bridge.gateway;
-  const uint64_t config_id = NodeConfigId(cfg);
   ipc::Publisher<Packet> drive_pub{RequestTopic("drivetrain")};
   ipc::Publisher<Packet> intake_pub{RequestTopic("intake")};
-  // A request from `pub`'s subsystem built on the State of boot 11 at
-  // `epoch` sampled at `observed_us`.
   const auto request = [&](ipc::Publisher<Packet>& pub, uint64_t epoch,
                            uint64_t observed_us) {
-    Command command{};
-    command.config_id = config_id;
-    command.boot_id = 11;
-    command.epoch = epoch;
-    command.observed_time_us = observed_us;
-    PublishCommand(pub, command);
+    PublishCommand(pub, MakeCmd(config_id, 11, epoch, observed_us));
   };
   const auto acknowledge = [&](uint64_t now_us) {
-    ConfigAckPayload ack{};
-    ack.config_id = config_id;
-    std::array<uint8_t, sizeof(ConfigAckPayload)> bytes{};
-    ASSERT_EQ(EncodeConfigAck(ack, bytes), sizeof(ConfigAckPayload));
-    gateway.Receive(protocol::FrameType::kHardwareConfigAck, now_us, bytes);
+    SendConfigAck(bridge, config_id, ConfigAckStatus::kOk, "", now_us,
+                  /*tick=*/false);
   };
 
   // Before the link: no State, no acknowledgement, no request.
@@ -2535,7 +2325,7 @@ TEST(HardwareNodeTrustTest, StatusAlertsFollowTheirConditions) {
   // reporting neither, then a brownout in a health sample that is not valid.
   State state = TrustState(config_id, 11, 2, 201000);
   state.motor_count = 1;
-  state.motors[0].id = cfg.hardware.motors[0].id;
+  state.motors[0].id = drive;
   state.motors[0].valid = false;
   state.health = {true, 6.5, true};
   now_us += 1000;
@@ -2597,46 +2387,31 @@ TEST(HardwareNodeTrustTest, StatusAlertsFollowTheirConditions) {
 // REQ-CONTRACT-04: a refused ConfigAck logs status and NUL-bounded reason to
 // stderr once per distinct (status, reason) until a kOk ack clears it, so
 // config-push retries do not spam stderr.
-TEST(HardwareNodeTrustTest, LogsRefusedConfigAckOncePerDistinctReason) {
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
-  const uint64_t config_id = NodeConfigId(cfg);
+TEST_F(HardwareNodeTrustTest, LogsRefusedConfigAckOncePerDistinctReason) {
   Bridge bridge{cfg};
-  HardwareNode& node = bridge.node;
-  InProcessGateway& gateway = bridge.gateway;
-
-  const auto send_ack = [&](ConfigAckStatus status, const char* reason,
-                            std::size_t reason_bytes, uint64_t now_us) {
-    ConfigAckPayload ack{};
-    ack.config_id = config_id;
-    ack.status = status;
-    std::memcpy(ack.reason, reason, std::min(reason_bytes, sizeof(ack.reason)));
-    std::array<uint8_t, sizeof(ConfigAckPayload)> bytes{};
-    ASSERT_EQ(EncodeConfigAck(ack, bytes), sizeof(ConfigAckPayload));
-    gateway.Receive(protocol::FrameType::kHardwareConfigAck, now_us, bytes);
-    node.Tick(now_us);
-  };
 
   ::testing::internal::CaptureStderr();
   // First refusal (also full 64 bytes without NUL terminator).
-  std::array<char, sizeof(ConfigAckPayload::reason)> full_reason{};
-  full_reason.fill('X');
-  send_ack(ConfigAckStatus::kBackendFailed, full_reason.data(),
-           full_reason.size(), 1000);
+  const std::string sixty_four_x(sizeof(ConfigAckPayload::reason), 'X');
+  SendConfigAck(bridge, config_id, ConfigAckStatus::kBackendFailed,
+                sixty_four_x, 1000);
   // Identical retry: must be deduplicated (not logged again).
-  send_ack(ConfigAckStatus::kBackendFailed, full_reason.data(),
-           full_reason.size(), 2000);
+  SendConfigAck(bridge, config_id, ConfigAckStatus::kBackendFailed,
+                sixty_four_x, 2000);
   // Different reason: logged once.
-  const char other[] = "motor 3 offline";
-  send_ack(ConfigAckStatus::kBackendFailed, other, sizeof(other) - 1, 3000);
-  send_ack(ConfigAckStatus::kBackendFailed, other, sizeof(other) - 1, 4000);
+  constexpr std::string_view kOther = "motor 3 offline";
+  SendConfigAck(bridge, config_id, ConfigAckStatus::kBackendFailed, kOther,
+                3000);
+  SendConfigAck(bridge, config_id, ConfigAckStatus::kBackendFailed, kOther,
+                4000);
   // kOk clears deduplication; a subsequent refusal with the same reason logs
   // again.
   Acknowledge(bridge, config_id, 5000);
-  send_ack(ConfigAckStatus::kBackendFailed, other, sizeof(other) - 1, 6000);
+  SendConfigAck(bridge, config_id, ConfigAckStatus::kBackendFailed, kOther,
+                6000);
   const std::string err = ::testing::internal::GetCapturedStderr();
 
-  const std::string sixty_four_x(64, 'X');
-  auto count_substr = [&](const std::string& needle) {
+  auto count_substr = [&](std::string_view needle) {
     std::size_t count = 0;
     for (auto pos = err.find(needle); pos != std::string::npos;
          pos = err.find(needle, pos + needle.size())) {
@@ -2645,7 +2420,7 @@ TEST(HardwareNodeTrustTest, LogsRefusedConfigAckOncePerDistinctReason) {
     return count;
   };
   EXPECT_EQ(count_substr(sixty_four_x), 1u) << err;
-  EXPECT_EQ(count_substr("motor 3 offline"), 2u) << err;
+  EXPECT_EQ(count_substr(kOther), 2u) << err;
   EXPECT_NE(err.find("backend_failed"), std::string::npos) << err;
 }
 
@@ -2654,8 +2429,7 @@ TEST(HardwareNodeTrustTest, LogsRefusedConfigAckOncePerDistinctReason) {
 // the rest, until a State decodes; the next undecodable one is reported
 // again.
 // REQ-OPS-21
-TEST(HardwareNodeTrustTest, ReportsAnUndecodableStateOncePerStretch) {
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
+TEST_F(HardwareNodeTrustTest, ReportsAnUndecodableStateOncePerStretch) {
   Bridge bridge{cfg};
   InProcessGateway& gateway = bridge.gateway;
   const std::array<uint8_t, 3> truncated{1, 2, 3};
@@ -2670,7 +2444,7 @@ TEST(HardwareNodeTrustTest, ReportsAnUndecodableStateOncePerStretch) {
   const std::string stretch = ::testing::internal::GetCapturedStderr();
   EXPECT_EQ(lines(stretch), 1) << stretch;
 
-  ASSERT_TRUE(gateway.Deliver(TrustState(NodeConfigId(cfg), 11, 1, 1000),
+  ASSERT_TRUE(gateway.Deliver(TrustState(config_id, 11, 1, 1000),
                               4000));  // its stderr is the gateway build's
 
   ::testing::internal::CaptureStderr();
@@ -2683,28 +2457,16 @@ TEST(HardwareNodeTrustTest, ReportsAnUndecodableStateOncePerStretch) {
 // REQ-SAFE-11: Driver Station packets arriving before any State (even with
 // boot_id == 0) and duplicate timestamps within a boot are dropped; the first
 // packet of a boot is admitted even at sample_time_us == 0.
-TEST(HardwareNodeTrustTest, DropsDriverStationPacketsBeforeStateAndDuplicates) {
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
-  const uint64_t config_id = NodeConfigId(cfg);
+TEST_F(HardwareNodeTrustTest,
+       DropsDriverStationPacketsBeforeStateAndDuplicates) {
   Bridge bridge{cfg};
   HardwareNode& node = bridge.node;
-  InProcessGateway& gateway = bridge.gateway;
-  ipc::Subscriber<talos::hardware::Packet> ds_sub{kDriverStationTopic};
-
+  ipc::Subscriber<Packet> ds_sub{kDriverStationTopic};
   const auto send_ds = [&](uint64_t boot_id, uint64_t sample_time_us,
-                           uint64_t now_us) -> bool {
-    driver_station::DriverStationData data{};
-    data.boot_id = boot_id;
-    data.sample_time_us = sample_time_us;
-    data.mode_since_us = sample_time_us;
-    data.fms.flags = driver_station::kDsAttached;
-    std::array<uint8_t, driver_station::kMaxEncodedSize> payload{};
-    const auto size = driver_station::Encode(data, payload);
-    EXPECT_GT(size, 0u);
-    gateway.Receive(protocol::FrameType::kDriverStation, now_us,
-                    std::span<const uint8_t>{payload.data(), size});
-    node.Tick(now_us);
-    return ds_sub.read().has_value();
+                           uint64_t now_us) {
+    return SendDsPacket(bridge, ds_sub, boot_id, sample_time_us, sample_time_us,
+                        now_us)
+        .has_value();
   };
 
   // Before any State arrives, boot_id == 0 must not match initial
@@ -2714,7 +2476,8 @@ TEST(HardwareNodeTrustTest, DropsDriverStationPacketsBeforeStateAndDuplicates) {
 
   // After a State arrives, sample_time_us == 0 is admitted as first packet of
   // the boot, then duplicate timestamps are dropped.
-  ASSERT_TRUE(gateway.Deliver(TrustState(config_id, 0xA1, 1, 1000), 1000000));
+  ASSERT_TRUE(
+      bridge.gateway.Deliver(TrustState(config_id, 0xA1, 1, 1000), 1000000));
   EXPECT_TRUE(send_ds(0xA1, 0, 1001000));
   EXPECT_FALSE(send_ds(0xA1, 0, 1002000));
   EXPECT_TRUE(send_ds(0xA1, 1000, 1003000));
@@ -2729,13 +2492,9 @@ TEST(HardwareNodeTrustTest, DropsDriverStationPacketsBeforeStateAndDuplicates) {
 // boot return, owner silence restarts from the return so owners get a full
 // owner-timeout window to react before raising an alert.
 // REQ-OPS-20
-TEST(HardwareNodeTrustTest,
-     OwnerTimeoutDoesNotRaiseWhileStateIsStaleOrOnLinkReturn) {
+TEST_F(HardwareNodeTrustTest,
+       OwnerTimeoutDoesNotRaiseWhileStateIsStaleOrOnLinkReturn) {
   using Names = std::vector<std::string>;
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
-  const uint64_t config_id = NodeConfigId(cfg);
-  const uint64_t timeout_us = cfg.hardware.command_timeout_us;
-  const uint64_t owner_timeout_us = OwnerTimeoutUs(5000, timeout_us);
   ASSERT_LT(owner_timeout_us, timeout_us);
 
   Bridge rig{cfg};
@@ -2745,11 +2504,7 @@ TEST(HardwareNodeTrustTest,
   ipc::Publisher<Packet> intake_pub{RequestTopic("intake")};
 
   const auto publish_both = [&](uint64_t observed_us) {
-    Command cmd{};
-    cmd.config_id = config_id;
-    cmd.boot_id = 11;
-    cmd.epoch = 1;
-    cmd.observed_time_us = observed_us;
+    const Command cmd = MakeCmd(config_id, 11, 1, observed_us);
     PublishCommand(drive_pub, cmd);
     PublishCommand(intake_pub, cmd);
   };
@@ -2809,44 +2564,30 @@ TEST(HardwareNodeTrustTest,
 // configured is false, and the gateway refused configuration because the robot
 // is enabled, clearing on kOk, a new boot, another refusal reason, or a stale
 // link.
-TEST(HardwareNodeTrustTest,
-     HardwareFaultAndConfigRefusedEnabledAlertsActivateAndClear) {
+TEST_F(HardwareNodeTrustTest,
+       HardwareFaultAndConfigRefusedEnabledAlertsActivateAndClear) {
   using Names = std::vector<std::string>;
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
-  const uint64_t config_id = NodeConfigId(cfg);
-  const uint64_t timeout_us = cfg.hardware.command_timeout_us;
-
   Bridge rig{cfg};
   HardwareNode& node = rig.node;
   InProcessGateway& gateway = rig.gateway;
 
-  const auto send_ack = [&](ConfigAckStatus status, std::string_view reason,
-                            uint64_t now_us) {
-    ConfigAckPayload ack{};
-    ack.config_id = config_id;
-    ack.status = status;
-    std::memcpy(ack.reason, reason.data(),
-                std::min(reason.size(), sizeof(ack.reason)));
-    std::array<uint8_t, sizeof(ConfigAckPayload)> bytes{};
-    ASSERT_EQ(EncodeConfigAck(ack, bytes), sizeof(ConfigAckPayload));
-    gateway.Receive(protocol::FrameType::kHardwareConfigAck, now_us, bytes);
-    node.Tick(now_us);
-  };
-
   uint64_t now_us = 1'000'000;
+  constexpr std::string_view kRefuseEnabled =
+      "disable to accept the new configuration";
   // 1. Fresh State, unconfigured: a generic backend failure does NOT raise
   // config_refused_enabled.
   ASSERT_TRUE(gateway.Deliver(TrustState(config_id + 1, 11, 1, 1000), now_us));
-  send_ack(ConfigAckStatus::kBackendFailed, "motor 1 offline", now_us + 1000);
   now_us += 1000;
+  SendConfigAck(rig, config_id, ConfigAckStatus::kBackendFailed,
+                "motor 1 offline", now_us);
   EXPECT_FALSE(node.Status(now_us).alert_error_config_refused_enabled());
   EXPECT_EQ(Alerts(node.Status(now_us)), Names{"not_configured"});
 
   // 2. Enabled refusal raises alert_error_config_refused_enabled alongside
   // not_configured.
   now_us += 1000;
-  send_ack(ConfigAckStatus::kBackendFailed,
-           "disable to accept the new configuration", now_us);
+  SendConfigAck(rig, config_id, ConfigAckStatus::kBackendFailed, kRefuseEnabled,
+                now_us);
   EXPECT_TRUE(node.Status(now_us).alert_error_config_refused_enabled());
   EXPECT_EQ(Alerts(node.Status(now_us)),
             (Names{"not_configured", "config_refused_enabled"}));
@@ -2862,8 +2603,8 @@ TEST(HardwareNodeTrustTest,
 
   // 4. Re-raise on same boot, then a new boot clears it.
   now_us += 1000;
-  send_ack(ConfigAckStatus::kBackendFailed,
-           "disable to accept the new configuration", now_us);
+  SendConfigAck(rig, config_id, ConfigAckStatus::kBackendFailed, kRefuseEnabled,
+                now_us);
   ASSERT_TRUE(node.Status(now_us).alert_error_config_refused_enabled());
   now_us += 1000;
   ASSERT_TRUE(gateway.Deliver(
@@ -2876,9 +2617,9 @@ TEST(HardwareNodeTrustTest,
   State faulted = TrustState(config_id + 1, 12, 1, 2000);
   faulted.flags |= kHardwareFault;
   ASSERT_TRUE(gateway.Deliver(faulted, now_us));
-  send_ack(ConfigAckStatus::kBackendFailed,
-           "disable to accept the new configuration", now_us + 1000);
   now_us += 1000;
+  SendConfigAck(rig, config_id, ConfigAckStatus::kBackendFailed, kRefuseEnabled,
+                now_us);
   EXPECT_TRUE(node.Status(now_us).alert_error_config_refused_enabled());
   EXPECT_FALSE(node.Status(now_us).alert_error_hardware_fault());
 
@@ -2888,8 +2629,8 @@ TEST(HardwareNodeTrustTest,
   Acknowledge(rig, config_id, now_us);
   State configured_fault = TrustState(config_id, 12, 2, 3000);
   configured_fault.flags |= kHardwareFault;
-  ASSERT_TRUE(gateway.Deliver(configured_fault, now_us + 1000));
   now_us += 1000;
+  ASSERT_TRUE(gateway.Deliver(configured_fault, now_us));
   EXPECT_FALSE(node.Status(now_us).alert_error_config_refused_enabled());
   EXPECT_TRUE(node.Status(now_us).alert_error_hardware_fault());
   EXPECT_EQ(Alerts(node.Status(now_us)), Names{"hardware_fault"});
@@ -2911,18 +2652,9 @@ TEST(HardwareNodeTrustTest,
 // driving output, wrong device ownership, or stale-epoch neutral arriving after
 // a new-epoch request was already accepted still increments
 // identity_rejected_count.
-TEST(
+TEST_F(
     HardwareNodeTrustTest,
     SupersededNeutralAtEnableEdgeIsRefusedWithoutIncrementingIdentityRejected) {
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
-  const uint64_t config_id = NodeConfigId(cfg);
-  const uint16_t drive = cfg.hardware.motors[0].id;
-  const uint16_t roller = cfg.hardware.motors[1].id;
-  const uint16_t beacon = cfg.hardware.digital_outputs[0].id;
-  const uint16_t strip = cfg.hardware.pwm_outputs[0].id;
-  const uint64_t owner_timeout_us =
-      OwnerTimeoutUs(5000, cfg.hardware.command_timeout_us);
-
   Bridge rig{cfg};
   HardwareNode& node = rig.node;
   InProcessGateway& gateway = rig.gateway;
@@ -2935,13 +2667,8 @@ TEST(
   ASSERT_TRUE(gateway.Deliver(disabled, kStartUs));
 
   auto make_stale_neutral = [&]() {
-    Command cmd{};
-    cmd.config_id = config_id;
-    cmd.boot_id = 11;
-    cmd.epoch = 1;
-    cmd.observed_time_us = 1'000;
-    cmd.count = 1;
-    cmd.motors[0] = {roller, Mode::kNeutral, 0, 0.0, 0.0};
+    Command cmd = MotorCmd(config_id, 11, 1, 1'000,
+                           {roller, Mode::kNeutral, 0, 0.0, 0.0});
     cmd.digital_output_count = 1;
     cmd.digital_outputs[0] = {beacon, false};
     cmd.pwm_output_count = 1;
@@ -3026,10 +2753,8 @@ TEST(
 // retire the active gateway boot (locking out all subsequent valid States) or
 // leave state_accepted_ true with last_boot_id_ == 0 and bogus state_age_us.
 // REQ-SAFE-11, REQ-OPS-20
-TEST(HardwareNodeTrustTest,
-     ZeroBootIdStateIsDroppedWithoutPoisoningActiveBootOrStateAge) {
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
-  const uint64_t config_id = NodeConfigId(cfg);
+TEST_F(HardwareNodeTrustTest,
+       ZeroBootIdStateIsDroppedWithoutPoisoningActiveBootOrStateAge) {
   Bridge rig{cfg};
   HardwareNode& node = rig.node;
   InProcessGateway& gateway = rig.gateway;
@@ -3081,10 +2806,7 @@ TEST(HardwareNodeTrustTest,
 // bridge's own config_id must not pass HasRequestIdentity or
 // IsSupersededNeutral and must not be merged or transmitted to the gateway.
 // REQ-SAFE-17, REQ-SAFE-21, REQ-CONTRACT-05
-TEST(HardwareNodeTrustTest, RequestsRejectedWhileGatewayRunsDifferentConfig) {
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
-  const uint64_t config_id = NodeConfigId(cfg);
-  const uint16_t drive = cfg.hardware.motors[0].id;
+TEST_F(HardwareNodeTrustTest, RequestsRejectedWhileGatewayRunsDifferentConfig) {
   Bridge rig{cfg};
   HardwareNode& node = rig.node;
   InProcessGateway& gateway = rig.gateway;
@@ -3097,13 +2819,8 @@ TEST(HardwareNodeTrustTest, RequestsRejectedWhileGatewayRunsDifferentConfig) {
 
   // Request carries bridge's config_id + gateway's boot/epoch, but gateway is
   // actually running config_id + 1: must be rejected and not transmitted.
-  Command mismatched{};
-  mismatched.config_id = config_id;
-  mismatched.boot_id = 11;
-  mismatched.epoch = 2;
-  mismatched.observed_time_us = 2'000;
-  mismatched.count = 1;
-  mismatched.motors[0] = {drive, Mode::kVoltage, 0, 4.0, 0.0};
+  Command mismatched =
+      MotorCmd(config_id, 11, 2, 2'000, {drive, Mode::kVoltage, 0, 4.0, 0.0});
   PublishCommand(drive_pub, mismatched);
   node.Tick(kStartUs + 1'000);
   EXPECT_EQ(node.identity_rejected(), 1u);
@@ -3112,14 +2829,8 @@ TEST(HardwareNodeTrustTest, RequestsRejectedWhileGatewayRunsDifferentConfig) {
 
   // A superseded-epoch neutral while gateway runs a different config must also
   // count as identity_rejected_ (not excused by IsSupersededNeutral).
-  Command neutral_old_epoch{};
-  neutral_old_epoch.config_id = config_id;
-  neutral_old_epoch.boot_id = 11;
-  neutral_old_epoch.epoch = 1;
-  neutral_old_epoch.observed_time_us = 2'000;
-  neutral_old_epoch.count = 1;
-  neutral_old_epoch.motors[0] = {drive, Mode::kNeutral, 0, 0.0, 0.0};
-  PublishCommand(drive_pub, neutral_old_epoch);
+  PublishCommand(drive_pub, MotorCmd(config_id, 11, 1, 2'000,
+                                     {drive, Mode::kNeutral, 0, 0.0, 0.0}));
   node.Tick(kStartUs + 2'000);
   EXPECT_EQ(node.identity_rejected(), 2u);
   EXPECT_EQ(node.commands_sent(), commands_before);
@@ -3141,13 +2852,7 @@ TEST(HardwareNodeTrustTest, RequestsRejectedWhileGatewayRunsDifferentConfig) {
 // (InvalidateRequests), or SendShutdownNeutral must clear motor.slot to 0 so
 // no stale non-zero closed-loop slot leaks into neutral commands.
 // REQ-SAFE-01, REQ-RT-13
-TEST(HardwareNodeTrustTest, NeutralizationClearsStaleMotorSlot) {
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
-  const uint64_t config_id = NodeConfigId(cfg);
-  const uint16_t drive = cfg.hardware.motors[0].id;
-  const uint16_t roller = cfg.hardware.motors[1].id;
-  const uint64_t owner_timeout_us =
-      OwnerTimeoutUs(5000, cfg.hardware.command_timeout_us);
+TEST_F(HardwareNodeTrustTest, NeutralizationClearsStaleMotorSlot) {
   Bridge rig{cfg};
   HardwareNode& node = rig.node;
   InProcessGateway& gateway = rig.gateway;
@@ -3160,14 +2865,8 @@ TEST(HardwareNodeTrustTest, NeutralizationClearsStaleMotorSlot) {
 
   auto send_motor = [&](ipc::Publisher<Packet>& pub, uint16_t id, uint8_t slot,
                         uint64_t epoch, uint64_t obs_us) {
-    Command cmd{};
-    cmd.config_id = config_id;
-    cmd.boot_id = 11;
-    cmd.epoch = epoch;
-    cmd.observed_time_us = obs_us;
-    cmd.count = 1;
-    cmd.motors[0] = {id, Mode::kVelocity, slot, 5.0, 0.5};
-    PublishCommand(pub, cmd);
+    PublishCommand(pub, MotorCmd(config_id, 11, epoch, obs_us,
+                                 {id, Mode::kVelocity, slot, 5.0, 0.5}));
   };
 
   // Drive both motors on non-zero slots.
@@ -3179,13 +2878,7 @@ TEST(HardwareNodeTrustTest, NeutralizationClearsStaleMotorSlot) {
   ASSERT_EQ(node.current_command().motors[1].slot, 1u);
 
   // (a) Omission neutralization clears drivetrain's slot to 0.
-  Command omit_drive{};
-  omit_drive.config_id = config_id;
-  omit_drive.boot_id = 11;
-  omit_drive.epoch = 1;
-  omit_drive.observed_time_us = 1'000;
-  omit_drive.count = 0;
-  PublishCommand(drive_pub, omit_drive);
+  PublishCommand(drive_pub, MakeCmd(config_id, 11, 1, 1'000));
   now_us += 1'000;
   node.Tick(now_us);
   EXPECT_EQ(node.current_command().motors[0].mode, Mode::kNeutral);
@@ -3231,9 +2924,7 @@ TEST(HardwareNodeTrustTest, NeutralizationClearsStaleMotorSlot) {
 // status publications or config pushes, and deadlines near UINT64_MAX must
 // saturate rather than wrap into the past.
 // REQ-RT-20, REQ-OPS-20
-TEST(HardwareNodeTrustTest, NextDutyAndPassGuardBackwardAndNearMaxClocks) {
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
-  const uint64_t config_id = NodeConfigId(cfg);
+TEST_F(HardwareNodeTrustTest, NextDutyAndPassGuardBackwardAndNearMaxClocks) {
   Bridge rig{cfg};
   HardwareNode& node = rig.node;
   InProcessGateway& gateway = rig.gateway;
@@ -3268,10 +2959,7 @@ TEST(HardwareNodeTrustTest, NextDutyAndPassGuardBackwardAndNearMaxClocks) {
 // alert_error_link_lost must flip true at that exact same boundary so there is
 // no 1 us window where the link is stale yet link_lost is still false.
 // REQ-OPS-20
-TEST(HardwareNodeTrustTest, LinkLostAlertMatchesStateFreshBoundary) {
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
-  const uint64_t config_id = NodeConfigId(cfg);
-  const uint64_t timeout_us = cfg.hardware.command_timeout_us;
+TEST_F(HardwareNodeTrustTest, LinkLostAlertMatchesStateFreshBoundary) {
   Bridge rig{cfg};
   HardwareNode& node = rig.node;
   InProcessGateway& gateway = rig.gateway;
@@ -3296,9 +2984,8 @@ TEST(HardwareNodeTrustTest, LinkLostAlertMatchesStateFreshBoundary) {
 // the configuration redundantly. A subsequent boot change, a mismatched first
 // State, or an unacknowledged first State still pushes immediately.
 // REQ-CONTRACT-04
-TEST(HardwareNodeTrustTest, ConfigAckBeforeFirstStateSuppressesRedundantPush) {
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
-  const uint64_t config_id = NodeConfigId(cfg);
+TEST_F(HardwareNodeTrustTest,
+       ConfigAckBeforeFirstStateSuppressesRedundantPush) {
   constexpr uint64_t kStartUs = 1'000'000;
 
   // 1. ConfigAck(kOk) before first State matching config_id: no redundant push,
@@ -3352,30 +3039,19 @@ TEST(HardwareNodeTrustTest, ConfigAckBeforeFirstStateSuppressesRedundantPush) {
 // post-outage packets, and live packets right after a delayed post-outage State
 // are still forwarded.
 // REQ-SAFE-11, REQ-RT-27
-TEST(HardwareNodeTrustTest,
-     FarFutureDriverStationTimestampIsDroppedWithoutLockingOutBoot) {
-  auto cfg = config::ParseRobotConfigString(kTrustToml);
-  const uint64_t config_id = NodeConfigId(cfg);
+TEST_F(HardwareNodeTrustTest,
+       FarFutureDriverStationTimestampIsDroppedWithoutLockingOutBoot) {
   Bridge bridge{cfg};
   HardwareNode& node = bridge.node;
   InProcessGateway& gateway = bridge.gateway;
-  ipc::Subscriber<talos::hardware::Packet> ds_sub{kDriverStationTopic};
-
+  ipc::Subscriber<Packet> ds_sub{kDriverStationTopic};
   const auto send_ds = [&](uint64_t boot_id, uint64_t sample_time_us,
-                           uint64_t mode_since_us, uint64_t now_us) -> bool {
-    driver_station::DriverStationData data{};
-    data.boot_id = boot_id;
-    data.sample_time_us = sample_time_us;
-    data.mode_since_us = mode_since_us;
-    data.fms.flags = driver_station::kDsAttached | driver_station::kEnabled |
-                     driver_station::kTeleop;
-    std::array<uint8_t, driver_station::kMaxEncodedSize> payload{};
-    const auto size = driver_station::Encode(data, payload);
-    EXPECT_GT(size, 0u);
-    gateway.Receive(protocol::FrameType::kDriverStation, now_us,
-                    std::span<const uint8_t>{payload.data(), size});
-    node.Tick(now_us);
-    return ds_sub.read().has_value();
+                           uint64_t mode_since_us, uint64_t now_us) {
+    return SendDsPacket(bridge, ds_sub, boot_id, sample_time_us, mode_since_us,
+                        now_us,
+                        driver_station::kDsAttached | driver_station::kEnabled |
+                            driver_station::kTeleop)
+        .has_value();
   };
 
   constexpr uint64_t kBoot = 11;
@@ -3456,15 +3132,10 @@ TEST(HardwareNodeTrustTest,
 // --remote, --local-address, --log) must also reject empty values rather than
 // silently falling back or disabling recording.
 // REQ-CONTRACT-17
-TEST(HardwareNodeTrustTest, CliRejectsMalformedAndNegativeNumericFlags) {
-  const std::filesystem::path config_path =
-      std::filesystem::path{::testing::TempDir()} /
-      ("bridge_cli_test_" + std::to_string(::getpid()) + ".toml");
-  {
-    std::ofstream out(config_path);
-    ASSERT_TRUE(out.is_open());
-    out << kTrustToml;
-  }
+TEST_F(HardwareNodeTrustTest, CliRejectsMalformedAndNegativeNumericFlags) {
+  ScopedTempDir dir;
+  const auto config_path = dir.path() / "robot.toml";
+  WriteTextFile(config_path, kTrustToml);
 
   const auto run_cli = [](std::vector<std::string> args) {
     std::vector<char*> argv;
@@ -3482,63 +3153,43 @@ TEST(HardwareNodeTrustTest, CliRejectsMalformedAndNegativeNumericFlags) {
 
   // Positive controls: valid non-negative integers and non-empty string flags
   // succeed under --describe.
-  {
-    const auto [rc, out, err] = run_cli(
-        {"hardware_node", "--config", config_path.string(), "--describe",
-         "--duration-s", "0", "--log-max-bytes", "0", "--session-id", "0"});
-    EXPECT_EQ(rc, 0) << err;
-    EXPECT_NE(out.find("\"describe_version\""), std::string::npos) << out;
-  }
-  {
-    const auto [rc, out, err] = run_cli(
-        {"hardware_node", "--config", config_path.string(), "--describe",
-         "--remote", "127.0.0.1", "--local-address", "127.0.0.1", "--log",
-         "unused.tlog", "--duration-s", "30", "--log-max-bytes", "1048576",
-         "--session-id", "18446744073709551615"});
+  for (const std::vector<std::string>& ok_args : {
+           std::vector<std::string>{"hardware_node", "--config",
+                                    config_path.string(), "--describe",
+                                    "--duration-s", "0", "--log-max-bytes", "0",
+                                    "--session-id", "0"},
+           std::vector<std::string>{
+               "hardware_node", "--config", config_path.string(), "--describe",
+               "--remote", "127.0.0.1", "--local-address", "127.0.0.1", "--log",
+               "unused.tlog", "--duration-s", "30", "--log-max-bytes",
+               "1048576", "--session-id", "18446744073709551615"},
+       }) {
+    const auto [rc, out, err] = run_cli(ok_args);
     EXPECT_EQ(rc, 0) << err;
     EXPECT_NE(out.find("\"describe_version\""), std::string::npos) << out;
   }
 
-  struct BadCase {
-    const char* flag;
-    const char* value;
-  };
-  const BadCase bad_cases[] = {
-      {"--config", ""},
-      {"--remote", ""},
-      {"--local-address", ""},
-      {"--log", ""},
-      {"--duration-s", "-5"},
-      {"--duration-s", "-1"},
-      {"--duration-s", "5abc"},
-      {"--duration-s", ""},
-      {"--duration-s", "+5"},
-      {"--duration-s", " 5"},
-      {"--duration-s", "5 "},
-      {"--duration-s", "99999999999999999999"},
-      {"--log-max-bytes", "-1"},
-      {"--log-max-bytes", "100abc"},
-      {"--log-max-bytes", ""},
-      {"--log-max-bytes", "+10"},
-      {"--log-max-bytes", " 10"},
-      {"--log-max-bytes", "10 "},
-      {"--log-max-bytes", "18446744073709551616"},
-      {"--session-id", "-1"},
-      {"--session-id", "42xyz"},
-      {"--session-id", ""},
-      {"--session-id", "+1"},
-      {"--session-id", " 1"},
-      {"--session-id", "1 "},
-      {"--session-id", "18446744073709551616"},
-  };
-  for (const BadCase& tc : bad_cases) {
-    SCOPED_TRACE(::testing::Message() << tc.flag << " '" << tc.value << "'");
+  for (const char* flag :
+       {"--config", "--remote", "--local-address", "--log"}) {
+    SCOPED_TRACE(flag);
     const auto [rc, out, err] =
         run_cli({"hardware_node", "--config", config_path.string(),
-                 "--describe", tc.flag, tc.value});
+                 "--describe", flag, ""});
     EXPECT_EQ(rc, 1);
     EXPECT_TRUE(out.empty()) << out;
-    EXPECT_NE(err.find(tc.flag), std::string::npos) << err;
+    EXPECT_NE(err.find(flag), std::string::npos) << err;
+  }
+  for (const char* flag : {"--duration-s", "--log-max-bytes", "--session-id"}) {
+    for (const char* bad :
+         {"-5", "-1", "5abc", "", "+5", " 5", "5 ", "18446744073709551616"}) {
+      SCOPED_TRACE(::testing::Message() << flag << " '" << bad << "'");
+      const auto [rc, out, err] =
+          run_cli({"hardware_node", "--config", config_path.string(),
+                   "--describe", flag, bad});
+      EXPECT_EQ(rc, 1);
+      EXPECT_TRUE(out.empty()) << out;
+      EXPECT_NE(err.find(flag), std::string::npos) << err;
+    }
   }
   {
     const auto [rc, out, err] =
@@ -3547,9 +3198,6 @@ TEST(HardwareNodeTrustTest, CliRejectsMalformedAndNegativeNumericFlags) {
     EXPECT_TRUE(out.empty()) << out;
     EXPECT_NE(err.find("--config"), std::string::npos) << err;
   }
-
-  std::error_code ec;
-  std::filesystem::remove(config_path, ec);
 }
 
 }  // namespace

@@ -133,6 +133,7 @@ cc_test(
         ":world_rules",
         "//talOS/hardware",
         "//talOS/node:allocation_probe",
+        "//talOS/process:test_support",
         "@googletest//:gtest_main",
         "@mujoco",
     ],

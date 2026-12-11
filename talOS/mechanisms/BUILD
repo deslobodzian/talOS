@@ -44,6 +44,7 @@ cc_test(
         "//talOS/msgs:control",
         "//talOS/node:allocation_probe",
         "//talOS/node:testing",
+        "//talOS/process:test_support",
         "@googletest//:gtest_main",
     ],
 )

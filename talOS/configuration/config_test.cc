@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
 #include <initializer_list>
 #include <limits>
 #include <sstream>
@@ -15,9 +14,13 @@
 
 #include "config_parser.h"
 #include "talOS/hardware/config_wire.h"
+#include "talOS/process/test_support.h"
 
 namespace talos::config {
 namespace {
+
+using talos::testing::ScopedTempDir;
+using talos::testing::ThrowsContaining;
 
 // One valid motor, so a fixture only spells out what it is testing.
 constexpr std::string_view kMotor = R"(
@@ -33,13 +36,44 @@ void ExpectRejected(std::string_view body) {
   EXPECT_THROW(Parse(body), std::invalid_argument) << body;
 }
 
-void ExpectRejectedNaming(std::string_view body, std::string_view key) {
+template <typename Fn>
+void ExpectInvalidNaming(Fn&& fn,
+                         std::initializer_list<std::string_view> parts) {
+  EXPECT_TRUE(
+      ThrowsContaining<std::invalid_argument>(std::forward<Fn>(fn), parts));
+}
+
+template <typename Fn, typename Range>
+void ExpectInvalidNamingRange(Fn&& fn, const Range& parts) {
   try {
-    static_cast<void>(Parse(body));
-    ADD_FAILURE() << "accepted:\n" << body;
+    std::forward<Fn>(fn)();
+    ADD_FAILURE() << "expected std::invalid_argument";
   } catch (const std::invalid_argument& error) {
-    EXPECT_NE(std::string{error.what()}.find(key), std::string::npos)
-        << error.what();
+    const std::string_view what{error.what()};
+    for (const auto& part : parts) {
+      EXPECT_NE(what.find(part), std::string_view::npos)
+          << part << ": " << what;
+    }
+  }
+}
+
+void ExpectRejectedNaming(std::string_view body,
+                          std::initializer_list<std::string_view> parts) {
+  SCOPED_TRACE(body);
+  ExpectInvalidNaming([&] { static_cast<void>(Parse(body)); }, parts);
+}
+
+void ExpectRejectedNaming(std::string_view body, std::string_view key) {
+  ExpectRejectedNaming(body, {key});
+}
+
+void ExpectKeyBadValues(std::string_view prefix, std::string_view key,
+                        std::initializer_list<std::string_view> bad_values) {
+  for (const std::string_view value : bad_values) {
+    const std::string body = std::string{prefix} + std::string{key} + " = " +
+                             std::string{value} + "\n";
+    SCOPED_TRACE(body);
+    ExpectRejected(body);
   }
 }
 
@@ -93,15 +127,9 @@ TEST(ConfigTest, MotorFocDefaultsOffAndIsRefusedOnAFollower) {
   constexpr std::string_view kFollower =
       "foc = true\n[subsystems.test.motors.m2]\ncan_id = 2\nfollow = \"m1\"\n";
   EXPECT_FALSE(Parse(kFollower).hardware.motors.at(1).foc);
-  try {
-    Parse(std::string(kFollower) + "foc = true\n");
-    ADD_FAILURE() << "loaded a follower with foc";
-  } catch (const std::invalid_argument& e) {
-    // The key, the follower and its master, whatever the wording.
-    const std::string what = e.what();
-    for (const auto* name : {"foc", "m2", "m1"})
-      EXPECT_NE(what.find(name), std::string::npos) << name << ": " << what;
-  }
+  // The key, the follower and its master, whatever the wording.
+  ExpectRejectedNaming(std::string(kFollower) + "foc = true\n",
+                       {"foc", "m2", "m1"});
 }
 
 // REQ-SAFE-43: max_torque_current_a defaults to 0, which refuses the
@@ -118,38 +146,24 @@ TEST(ConfigTest, MotorTorqueCurrentLimitNeedsFocAndStaysWithinTheStatorLimit) {
                 .hardware.motors.at(0)
                 .max_torque_current_a,
             30.0);
-  const auto expect_refused =
-      [](std::string_view body,
-         std::initializer_list<std::string_view> motors) {
-        try {
-          Parse(body);
-          ADD_FAILURE() << "loaded " << body;
-        } catch (const std::invalid_argument& e) {
-          const std::string what = e.what();
-          EXPECT_NE(what.find("max_torque_current_a"), std::string::npos)
-              << what;
-          for (const auto motor : motors)
-            EXPECT_NE(what.find(motor), std::string::npos)
-                << motor << ": " << what;
-        }
-      };
   for (const auto* value : {"-1.0", "nan", "inf", "-inf"}) {
-    expect_refused(
+    ExpectRejectedNaming(
         std::string("foc = true\nmax_torque_current_a = ") + value + "\n",
-        {"m1"});
+        {"max_torque_current_a", "m1"});
   }
-  expect_refused(
+  ExpectRejectedNaming(
       "foc = true\nstator_limit_a = 30.0\nmax_torque_current_a = 30.5\n",
-      {"m1"});
-  expect_refused("max_torque_current_a = 5.0\n", {"m1"});
-  expect_refused(
+      {"max_torque_current_a", "m1"});
+  ExpectRejectedNaming("max_torque_current_a = 5.0\n",
+                       {"max_torque_current_a", "m1"});
+  ExpectRejectedNaming(
       "foc = true\n[subsystems.test.motors.m2]\ncan_id = 2\n"
       "follow = \"m1\"\nmax_torque_current_a = 5.0\n",
-      {"m2", "m1"});
-  expect_refused(
+      {"max_torque_current_a", "m2", "m1"});
+  ExpectRejectedNaming(
       "foc = true\nmax_torque_current_a = 5.0\n"
       "[subsystems.test.motors.m2]\ncan_id = 2\nfollow = \"m1\"\n",
-      {"'m1'", "'m2'"});
+      {"max_torque_current_a", "'m1'", "'m2'"});
 }
 
 // An absent key keeps Phoenix's default (an enabled normally open switch), so
@@ -285,16 +299,9 @@ dio_b = 4
   for (const auto& [body, named] :
        {std::pair{"slot0 = { p = -0.5 }\n", "slot0.p = -0.5"},
         std::pair{"slot2 = { v = -0.25 }\n", "slot2.v = -0.25"}}) {
-    const std::string config =
-        std::string("[subsystems.test.motors.m2]\ncan_id = 2\n") + body;
-    try {
-      static_cast<void>(Parse(config));
-      ADD_FAILURE() << "accepted:\n" << config;
-    } catch (const std::invalid_argument& error) {
-      const std::string what = error.what();
-      EXPECT_NE(what.find("m2"), std::string::npos) << what;
-      EXPECT_NE(what.find(named), std::string::npos) << what;
-    }
+    ExpectRejectedNaming(
+        std::string("[subsystems.test.motors.m2]\ncan_id = 2\n") + body,
+        {"m2", named});
   }
   // Negative finite s and g are accepted (e.g., over-sprung arms).
   EXPECT_NO_THROW(
@@ -336,15 +343,9 @@ void ExpectBound(const Bound& row) {
     EXPECT_NO_THROW(ParseRobotConfigString(with(row.accepted)))
         << with(row.accepted);
   }
-  try {
-    static_cast<void>(ParseRobotConfigString(with(row.refused)));
-    ADD_FAILURE() << "accepted:\n" << with(row.refused);
-  } catch (const std::invalid_argument& error) {
-    const std::string what = error.what();
-    for (const auto& named : row.named) {
-      EXPECT_NE(what.find(named), std::string::npos) << named << ": " << what;
-    }
-  }
+  ExpectInvalidNamingRange(
+      [&] { static_cast<void>(ParseRobotConfigString(with(row.refused))); },
+      row.named);
 }
 
 // TOML spellings of the doubles next to a bound: the smallest normal
@@ -546,19 +547,14 @@ TEST(ConfigTest, MotorLimitsAboveTheGatewayCeilingsAreRefusedAtLoad) {
     const auto at = ParseRobotConfigString(config(row.at_ceiling));
     EXPECT_TRUE(hardware::CheckCeilings(at.hardware).ok)
         << hardware::CheckCeilings(at.hardware).reason;
-    try {
-      const auto past = ParseRobotConfigString(config(row.past_ceiling));
-      ADD_FAILURE() << "config load accepted what the gateway refuses: "
-                    << hardware::CheckCeilings(past.hardware).reason;
-    } catch (const std::invalid_argument& error) {
-      const std::string what = error.what();
-      for (const auto& named :
-           {std::string{"lift"},
-            std::string{row.key} + " = " + std::string{row.past_ceiling},
-            std::string{row.ceiling}}) {
-        EXPECT_NE(what.find(named), std::string::npos) << named << ": " << what;
-      }
-    }
+    ExpectInvalidNaming(
+        [&] {
+          const auto past = ParseRobotConfigString(config(row.past_ceiling));
+          ADD_FAILURE() << "config load accepted what the gateway refuses: "
+                        << hardware::CheckCeilings(past.hardware).reason;
+        },
+        {"lift", std::string{row.key} + " = " + std::string{row.past_ceiling},
+         row.ceiling});
   }
 }
 
@@ -615,14 +611,8 @@ TEST(ConfigTest, ActuatorOwnerPeriodIsAtMostAQuarterOfTheCommandTimeout) {
           "\n[subsystems.arm." + device + std::string{kMotor});
     };
     EXPECT_NO_THROW(owner(25000)) << device;
-    try {
-      static_cast<void>(owner(25001));
-      ADD_FAILURE() << "accepted period_us = 25001 for " << device;
-    } catch (const std::invalid_argument& error) {
-      const std::string what = error.what();
-      EXPECT_NE(what.find("period_us"), std::string::npos) << what;
-      EXPECT_NE(what.find("command_timeout_us"), std::string::npos) << what;
-    }
+    ExpectInvalidNaming([&] { static_cast<void>(owner(25001)); },
+                        {"period_us", "command_timeout_us"});
   }
   // A node that only reads may be slow.
   EXPECT_NO_THROW(
@@ -689,70 +679,44 @@ TEST(ConfigTest, LocalAddressDefaultsEmptyValidatesIpv4AndPrefersCliOverride) {
   for (const char* bad : {"\"\"", "123", "\"roborio.local\"", "\"10.0.0\"",
                           "\"256.0.0.1\"", "\"10.0.0.1.2\"", "\"::1\"",
                           "\"fe80::1\"", "\"010.56.87.5\"", "\"10.00.87.5\""}) {
-    SCOPED_TRACE(bad);
-    try {
-      Parse(std::string("[robot]\nlocal_address = ") + bad + "\n");
-      ADD_FAILURE() << "accepted invalid local_address " << bad;
-    } catch (const std::invalid_argument& error) {
-      EXPECT_NE(std::string_view{error.what()}.find("local_address"),
-                std::string_view::npos)
-          << error.what();
-    }
+    ExpectRejectedNaming(std::string("[robot]\nlocal_address = ") + bad + "\n",
+                         "local_address");
   }
 
   for (const char* bad_cli :
        {"roborio.local", "10.0.0", "256.0.0.1", "::1", "010.56.87.5"}) {
     SCOPED_TRACE(bad_cli);
-    try {
-      (void)ResolveLocalAddress(configured, bad_cli);
-      ADD_FAILURE() << "accepted invalid --local-address " << bad_cli;
-    } catch (const std::invalid_argument& error) {
-      EXPECT_NE(std::string_view{error.what()}.find("--local-address"),
-                std::string_view::npos)
-          << error.what();
-    }
+    ExpectInvalidNaming(
+        [&] { static_cast<void>(ResolveLocalAddress(configured, bad_cli)); },
+        {"--local-address"});
   }
 
   RobotConfig invalid_config = omitted;
   invalid_config.local_address = "010.0.0.1";
-  try {
-    (void)ResolveLocalAddress(invalid_config, "");
-    ADD_FAILURE() << "accepted invalid config.local_address";
-  } catch (const std::invalid_argument& error) {
-    EXPECT_NE(std::string_view{error.what()}.find("local_address"),
-              std::string_view::npos)
-        << error.what();
-  }
+  ExpectInvalidNaming(
+      [&] { static_cast<void>(ResolveLocalAddress(invalid_config, "")); },
+      {"local_address"});
 }
 
 // REQ-CONTRACT-17
 // Log retention keys of the wrong type or sign are refused, not defaulted.
 TEST(ConfigTest, RejectsInvalidLogRetention) {
   EXPECT_EQ(Parse("[robot]\nlog_keep_sessions = 3\n").log_keep_sessions, 3);
-  ExpectRejected("[robot]\nlog_keep_sessions = \"3\"\n");
-  ExpectRejected("[robot]\nlog_keep_sessions = 0\n");
-  ExpectRejected("[robot]\nlog_max_bytes = 1.5\n");
-  ExpectRejected("[robot]\nlog_max_bytes = 0\n");
-  ExpectRejected("[robot]\nlog_max_bytes = -1\n");
+  ExpectKeyBadValues("[robot]\n", "log_keep_sessions", {"\"3\"", "0"});
+  ExpectKeyBadValues("[robot]\n", "log_max_bytes", {"1.5", "0", "-1"});
 }
 
 TEST(ConfigTest, RejectsNonBooleanTargetCoverage) {
-  ExpectRejected("[robot]\nrequire_target_coverage = 1\n");
-  ExpectRejected("[robot]\nrequire_target_coverage = \"true\"\n");
+  ExpectKeyBadValues("[robot]\n", "require_target_coverage", {"1", "\"true\""});
 }
 
 // REQ-CONTRACT-09: a commissioned robot requires target coverage, so a
 // config that commissions it and turns coverage off contradicts itself and
 // is refused, naming both keys; either key alone loads.
 TEST(ConfigTest, CommissionedRefusesTargetCoverageTurnedOff) {
-  try {
-    Parse("[robot]\ncommissioned = true\nrequire_target_coverage = false\n");
-    ADD_FAILURE() << "loaded a commissioned config without coverage";
-  } catch (const std::invalid_argument& e) {
-    const std::string what = e.what();
-    EXPECT_NE(what.find("commissioned"), std::string::npos) << what;
-    EXPECT_NE(what.find("require_target_coverage"), std::string::npos) << what;
-  }
+  ExpectRejectedNaming(
+      "[robot]\ncommissioned = true\nrequire_target_coverage = false\n",
+      {"commissioned", "require_target_coverage"});
   EXPECT_NO_THROW(Parse(
       "[robot]\ncommissioned = false\nrequire_target_coverage = false\n"));
   EXPECT_NO_THROW(
@@ -819,16 +783,38 @@ TEST(ConfigTest, RejectsBadTargetPolicies) {
 
 class ManifestTest : public ::testing::Test {
  protected:
+  struct OverlayRefusal {
+    std::string robot;  // robot.toml before its subsystem
+    const char* base;   // base.toml, which robot.toml includes when set
+    std::vector<const char*> parts;
+  };
+
   void SetUp() override {
-    dir_ = std::filesystem::path(::testing::TempDir()) /
-           ::testing::UnitTest::GetInstance()->current_test_info()->name();
+    dir_ = tmp_.path();
     std::filesystem::create_directories(dir_ / "subsystems");
   }
   void Write(const std::string& rel, std::string_view content) {
-    std::ofstream(dir_ / rel) << content;
+    tmp_.write(rel, content);
   }
   std::string Robot() const { return (dir_ / "robot.toml").string(); }
+  RobotConfig ParseFile(std::string_view rel = "robot.toml") const {
+    return ParseRobotConfig((dir_ / rel).string());
+  }
+  void ExpectRobotRefused(std::initializer_list<std::string_view> parts,
+                          std::string_view rel = "robot.toml") const {
+    ExpectInvalidNaming([&] { static_cast<void>(ParseFile(rel)); }, parts);
+  }
+  void ExpectOverlayRefusals(const std::vector<OverlayRefusal>& cases) {
+    for (const auto& c : cases) {
+      SCOPED_TRACE(c.robot);
+      Write("robot.toml", c.robot + std::string(kMotor));
+      if (c.base != nullptr) Write("base.toml", c.base);
+      ExpectInvalidNamingRange([&] { static_cast<void>(ParseFile()); },
+                               c.parts);
+    }
+  }
 
+  ScopedTempDir tmp_;
   std::filesystem::path dir_;
 };
 
@@ -839,7 +825,7 @@ TEST_F(ManifestTest, RejectsUnknownDeviceKeysInDefaults) {
         "[subsystem]\nname = \"test\"\ndefaults = \"defaults.toml\"\n"
         "[sensors.encoder]\ncan_id = 2\n");
   Write("subsystems/defaults.toml", "[sensors.encoder]\noffest_rot = 0.25\n");
-  EXPECT_THROW(ParseRobotConfig(Robot()), std::invalid_argument);
+  EXPECT_THROW(ParseFile(), std::invalid_argument);
 }
 
 // tools/check_commissioning.py finds robot configs by the `.toml` suffix, so
@@ -861,20 +847,10 @@ TEST_F(ManifestTest, RefusesAConfigFileWhoseNameDoesNotEndInToml) {
     return (dir_ / ("robot" + e)).string();
   };
   ParseRobotConfig(layout(".toml"));
-  const auto expect_refused = [](const std::string& config,
-                                 const std::string& file) {
-    try {
-      ParseRobotConfig(config);
-      ADD_FAILURE() << file << " was read";
-    } catch (const std::invalid_argument& error) {
-      const std::string what = error.what();
-      EXPECT_NE(what.find(file), std::string::npos) << what;
-      EXPECT_NE(what.find(".toml"), std::string::npos) << what;
-    }
-  };
   for (const std::string ext : {".conf", ".toml.in", ".TOML", ""}) {
     SCOPED_TRACE(ext);
-    expect_refused(layout(ext), "robot" + ext);
+    ExpectInvalidNaming([&] { ParseRobotConfig(layout(ext)); },
+                        {"robot" + ext, ".toml"});
   }
   // Each file a .toml robot config points at, in turn.
   const std::string robot = layout(".toml");
@@ -882,22 +858,25 @@ TEST_F(ManifestTest, RefusesAConfigFileWhoseNameDoesNotEndInToml) {
         "include = \"base.inc\"\n[[subsystems]]\nname = \"arm\"\n"
         "path = \"subsystems/arm.toml\"\n");
   Write("base.inc", "[robot]\ncommissioned = false\n");
-  expect_refused(robot, "base.inc");
+  ExpectInvalidNaming([&] { ParseRobotConfig(robot); }, {"base.inc", ".toml"});
   Write("robot.toml",
         "[[subsystems]]\nname = \"arm\"\npath = \"subsystems/arm.conf\"\n");
   Write("subsystems/arm.conf", "[subsystem]\nname = \"arm\"\n");
-  expect_refused(robot, "subsystems/arm.conf");
+  ExpectInvalidNaming([&] { ParseRobotConfig(robot); },
+                      {"subsystems/arm.conf", ".toml"});
   Write("robot.toml",
         "[[subsystems]]\nname = \"arm\"\npath = \"subsystems/arm.toml\"\n"
         "defaults = \"subsystems/d.txt\"\n");
   Write("subsystems/d.txt", "[motors.m]\ninverted = false\n");
-  expect_refused(robot, "subsystems/d.txt");
+  ExpectInvalidNaming([&] { ParseRobotConfig(robot); },
+                      {"subsystems/d.txt", ".toml"});
   Write("robot.toml",
         "[[subsystems]]\nname = \"arm\"\npath = \"subsystems/arm.toml\"\n");
   Write("subsystems/arm.toml",
         "[subsystem]\nname = \"arm\"\ndefaults = \"d.txt\"\n"
         "[motors.m]\ncan_id = 1\n");
-  expect_refused(robot, "subsystems/d.txt");
+  ExpectInvalidNaming([&] { ParseRobotConfig(robot); },
+                      {"subsystems/d.txt", ".toml"});
 }
 
 // `[target]` for `[targets]` would otherwise parse as a node parameter and
@@ -906,30 +885,17 @@ TEST_F(ManifestTest, RefusesAConfigFileWhoseNameDoesNotEndInToml) {
 TEST_F(ManifestTest, RefusesASingularSectionNamingTheKeyAndFile) {
   Write("robot.toml",
         "[[subsystems]]\nname = \"arm\"\npath = \"subsystems/arm.toml\"\n");
-  const auto expect_refused = [this](const std::string& file) {
-    try {
-      ParseRobotConfig(Robot());
-      ADD_FAILURE() << "a [target] section in " << file << " was accepted";
-    } catch (const std::invalid_argument& error) {
-      const std::string what = error.what();
-      EXPECT_NE(what.find(file), std::string::npos) << what;
-      EXPECT_NE(what.find("'target'"), std::string::npos) << what;
-    }
-  };
   Write("subsystems/arm.toml",
         "[subsystem]\nname = \"arm\"\n[target]\nteleop = [\"align\"]\n");
-  expect_refused("subsystems/arm.toml");
+  ExpectRobotRefused({"subsystems/arm.toml", "'target'"});
   // In a defaults file, the error names the defaults file, not the
   // subsystem file the key would have been merged into.
   Write("subsystems/arm.toml",
         "[subsystem]\nname = \"arm\"\ndefaults = \"base.toml\"\n");
   Write("subsystems/base.toml", "[target]\nteleop = [\"align\"]\n");
-  expect_refused("subsystems/base.toml");
+  ExpectRobotRefused({"subsystems/base.toml", "'target'"});
   // The single-file form is refused too.
-  EXPECT_THROW(ParseRobotConfigString("[subsystems.arm.target]\nteleop = "
-                                      "[\"align\"]\n" +
-                                      std::string(kMotor)),
-               std::invalid_argument);
+  ExpectRejected("[subsystems.arm.target]\nteleop = [\"align\"]\n");
 }
 
 // [simulation] is the robot config's: in a subsystem's table it would be a
@@ -942,52 +908,34 @@ TEST_F(ManifestTest, RefusesASingularSectionNamingTheKeyAndFile) {
 TEST_F(ManifestTest, RefusesSimulationInASubsystemNamingTheFile) {
   Write("robot.toml",
         "[[subsystems]]\nname = \"arm\"\npath = \"subsystems/arm.toml\"\n");
-  const auto expect_refused = [this](const std::string& file) {
-    try {
-      ParseRobotConfig(Robot());
-      ADD_FAILURE() << "a [simulation] section in " << file << " was accepted";
-    } catch (const std::invalid_argument& error) {
-      const std::string what = error.what();
-      EXPECT_NE(what.find(file), std::string::npos) << what;
-      EXPECT_NE(what.find("[simulation]"), std::string::npos) << what;
-      EXPECT_NE(what.find("robot config"), std::string::npos) << what;
-    }
-  };
   constexpr std::string_view kPose = "x_m = 1.0\ny_m = 2.0\nyaw_rad = 0.0\n";
   for (const std::string& section :
        {std::string("[simulation]\nwheel_radius_m = 0.05\n"),
         std::string("[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"),
         "[simulation.start_pose]\n" + std::string(kPose)}) {
     Write("subsystems/arm.toml", "[subsystem]\nname = \"arm\"\n" + section);
-    expect_refused("subsystems/arm.toml");
+    ExpectRobotRefused({"subsystems/arm.toml", "[simulation]", "robot config"});
   }
   Write("subsystems/arm.toml",
         "[subsystem]\nname = \"arm\"\n"
         "[subsystem.simulation]\nwheel_radius_m = 0.05\n");
-  expect_refused("subsystems/arm.toml");
+  ExpectRobotRefused({"subsystems/arm.toml", "[simulation]", "robot config"});
   Write("subsystems/arm.toml",
         "[subsystem]\nname = \"arm\"\ndefaults = \"base.toml\"\n");
   Write("subsystems/base.toml",
         "[simulation.start_pose]\n" + std::string(kPose));
-  expect_refused("subsystems/base.toml");
-  try {
-    ParseRobotConfigString("[subsystems.arm.simulation.start_pose]\n" +
-                           std::string(kPose) + std::string(kMotor));
-    ADD_FAILURE() << "a [simulation] section in [subsystems.arm] was accepted";
-  } catch (const std::invalid_argument& error) {
-    const std::string what = error.what();
-    EXPECT_NE(what.find("[subsystems.arm]"), std::string::npos) << what;
-    EXPECT_NE(what.find("robot config"), std::string::npos) << what;
-  }
+  ExpectRobotRefused({"subsystems/base.toml", "[simulation]", "robot config"});
+  ExpectRejectedNaming(
+      "[subsystems.arm.simulation.start_pose]\n" + std::string(kPose),
+      {"[subsystems.arm]", "robot config"});
   // The robot config's own [simulation] loads, in either layout.
   Write("subsystems/arm.toml", "[subsystem]\nname = \"arm\"\n");
   Write("robot.toml",
         "[[subsystems]]\nname = \"arm\"\npath = \"subsystems/arm.toml\"\n"
         "[simulation.start_pose]\n" +
             std::string(kPose));
-  EXPECT_DOUBLE_EQ(ParseRobotConfig(Robot()).simulation.start_pose->x_m, 1.0);
-  EXPECT_NO_THROW(ParseRobotConfigString(
-      "[simulation.start_pose]\n" + std::string(kPose) + std::string(kMotor)));
+  EXPECT_DOUBLE_EQ(ParseFile().simulation.start_pose->x_m, 1.0);
+  EXPECT_NO_THROW(Parse("[simulation.start_pose]\n" + std::string(kPose)));
 }
 
 // A `remap` that is not a table would remap nothing, silently: the node
@@ -998,40 +946,23 @@ TEST_F(ManifestTest, RefusesSimulationInASubsystemNamingTheFile) {
 TEST_F(ManifestTest, RefusesARemapThatIsNotATableNamingTheKeyAndFile) {
   Write("robot.toml",
         "[[subsystems]]\nname = \"arm\"\npath = \"subsystems/arm.toml\"\n");
-  const auto expect_refused = [this](const std::string& file) {
-    try {
-      ParseRobotConfig(Robot());
-      ADD_FAILURE() << "a remap array in " << file << " was accepted";
-    } catch (const std::invalid_argument& error) {
-      const std::string what = error.what();
-      EXPECT_NE(what.find(file), std::string::npos) << what;
-      EXPECT_NE(what.find("'remap'"), std::string::npos) << what;
-    }
-  };
   Write("subsystems/arm.toml",
         "remap = [\"state\", \"/arm/state\"]\n"
         "[subsystem]\nname = \"arm\"\n");
-  expect_refused("subsystems/arm.toml");
+  ExpectRobotRefused({"subsystems/arm.toml", "'remap'"});
   Write("subsystems/arm.toml",
         "[subsystem]\nname = \"arm\"\nremap = \"/arm/state\"\n");
-  expect_refused("subsystems/arm.toml");
+  ExpectRobotRefused({"subsystems/arm.toml", "'remap'"});
   Write("subsystems/arm.toml",
         "[subsystem]\nname = \"arm\"\ndefaults = \"base.toml\"\n");
   Write("subsystems/base.toml", "remap = []\n");
-  expect_refused("subsystems/base.toml");
-  try {
-    ParseRobotConfigString("[subsystems.arm]\nremap = [\"state\"]\n" +
-                           std::string(kMotor));
-    ADD_FAILURE() << "a remap array in [subsystems.arm] was accepted";
-  } catch (const std::invalid_argument& error) {
-    const std::string what = error.what();
-    EXPECT_NE(what.find("[subsystems.arm]"), std::string::npos) << what;
-    EXPECT_NE(what.find("'remap'"), std::string::npos) << what;
-  }
+  ExpectRobotRefused({"subsystems/base.toml", "'remap'"});
+  ExpectRejectedNaming("[subsystems.arm]\nremap = [\"state\"]\n",
+                       {"[subsystems.arm]", "'remap'"});
   // A table is accepted.
   Write("subsystems/arm.toml",
         "[subsystem]\nname = \"arm\"\n[remap]\nstate = \"/arm/state\"\n");
-  EXPECT_NO_THROW(ParseRobotConfig(Robot()));
+  EXPECT_NO_THROW(ParseFile());
 }
 
 // A [trajectories] entry a node could not open on the robot fails config load
@@ -1052,44 +983,35 @@ TEST_F(ManifestTest, RefusesABadTrajectoryEntryNamingTheFileAndKey) {
       {"missing file",
        "[trajectories]\ntwo_piece = \"../trajectories/"
        "two_piece.traj\"\n",
-       {"trajectories.two_piece", missing}},
+       {"subsystems/auto.toml", "trajectories.two_piece", missing}},
       {"not a string",
        "[trajectories]\ntwo_piece = 3\n",
-       {"trajectories.two_piece"}},
+       {"subsystems/auto.toml", "trajectories.two_piece"}},
       {"empty path",
        "[trajectories]\ntwo_piece = \"\"\n",
-       {"trajectories.two_piece"}},
+       {"subsystems/auto.toml", "trajectories.two_piece"}},
       {"not a segment name",
        "[trajectories]\nTwoPiece = \"a.traj\"\n",
-       {"trajectories.TwoPiece"}},
+       {"subsystems/auto.toml", "trajectories.TwoPiece"}},
       {"not a table",
        "trajectories = \"a.traj\"\n",
-       {"'trajectories'"},
+       {"subsystems/auto.toml", "'trajectories'"},
        /*top_level=*/true},
       {"singular section",
        "[trajectory]\ntwo_piece = \"a.traj\"\n",
-       {"'trajectory'"}},
+       {"subsystems/auto.toml", "'trajectory'"}},
       // Merged into the subsystem's table and then replaced by a top-level
       // [trajectories], it would be resolved and bundled but never read.
       {"under the header",
        "[subsystem.trajectories]\ntwo_piece = \"a.traj\"\n",
-       {"[subsystem.trajectories]"}},
+       {"subsystems/auto.toml", "[subsystem.trajectories]"}},
   };
   for (const auto& c : cases) {
     SCOPED_TRACE(c.name);
     const std::string header = "[subsystem]\nname = \"auto\"\n";
     Write("subsystems/auto.toml",
           c.top_level ? c.section + header : header + c.section);
-    try {
-      ParseRobotConfig(Robot());
-      ADD_FAILURE() << "accepted";
-    } catch (const std::invalid_argument& error) {
-      const std::string what = error.what();
-      EXPECT_NE(what.find("subsystems/auto.toml"), std::string::npos) << what;
-      for (const auto& part : c.named) {
-        EXPECT_NE(what.find(part), std::string::npos) << what;
-      }
-    }
+    ExpectInvalidNamingRange([&] { static_cast<void>(ParseFile()); }, c.named);
   }
 }
 
@@ -1098,7 +1020,6 @@ TEST_F(ManifestTest, RefusesABadTrajectoryEntryNamingTheFileAndKey) {
 // (REQ-CONTRACT-19).
 // REQ-CONTRACT-31
 TEST_F(ManifestTest, TrajectoryPathResolvesAgainstTheSubsystemFile) {
-  std::filesystem::create_directories(dir_ / "trajectories");
   Write("trajectories/two_piece.traj", "{}\n");
   Write("robot.toml",
         "[[subsystems]]\nname = \"auto\"\npath = \"subsystems/auto.toml\"\n");
@@ -1106,24 +1027,19 @@ TEST_F(ManifestTest, TrajectoryPathResolvesAgainstTheSubsystemFile) {
         "[subsystem]\nname = \"auto\"\n"
         "[trajectories]\ntwo_piece = \"../trajectories/two_piece.traj\"\n"
         "[motors.m]\ncan_id = 1\n");
-  const auto cfg = ParseRobotConfig(Robot());
+  const auto cfg = ParseFile();
   const auto path = cfg.TrajectoryPath("auto", "two_piece");
   EXPECT_TRUE(path.is_absolute()) << path;
   EXPECT_TRUE(
       std::filesystem::equivalent(path, dir_ / "trajectories/two_piece.traj"))
       << path;
-  for (const auto& [subsystem, name] :
+  for (const auto& entry :
        {std::pair{"auto", "three_piece"}, std::pair{"other", "two_piece"}}) {
-    try {
-      cfg.TrajectoryPath(subsystem, name);
-      ADD_FAILURE() << subsystem << " " << name << " was found";
-    } catch (const std::invalid_argument& error) {
-      const std::string what = error.what();
-      EXPECT_NE(what.find(std::string("trajectories.") + name),
-                std::string::npos)
-          << what;
-      EXPECT_NE(what.find(subsystem), std::string::npos) << what;
-    }
+    ExpectInvalidNaming(
+        [&] {
+          static_cast<void>(cfg.TrajectoryPath(entry.first, entry.second));
+        },
+        {std::string("trajectories.") + entry.second, entry.first});
   }
 }
 
@@ -1134,7 +1050,6 @@ TEST_F(ManifestTest, TrajectoryPathResolvesAgainstTheSubsystemFile) {
 // reject_studio_dashboard_missing_file prove it is a listed dependency.)
 // REQ-OPS-39
 TEST_F(ManifestTest, StudioDashboardResolvesAgainstTheFileThatSetsIt) {
-  std::filesystem::create_directories(dir_ / "base" / "layouts");
   Write("base/layouts/dashboard.toml", "");
   Write("subsystems/test.toml",
         "[subsystem]\nname = \"test\"\n[motors.m]\ncan_id = 1\n");
@@ -1143,28 +1058,20 @@ TEST_F(ManifestTest, StudioDashboardResolvesAgainstTheFileThatSetsIt) {
       "[studio]\ndashboard = \"layouts/dashboard.toml\"\n"
       "[[subsystems]]\nname = \"test\"\npath = \"../subsystems/test.toml\"\n");
   Write("robot.toml", "include = \"base/robot.toml\"\n");
-  EXPECT_TRUE(
-      std::filesystem::equivalent(ParseRobotConfig(Robot()).studio.dashboard,
-                                  dir_ / "base/layouts/dashboard.toml"));
+  EXPECT_TRUE(std::filesystem::equivalent(
+      ParseFile().studio.dashboard, dir_ / "base/layouts/dashboard.toml"));
 
   Write("drive.toml", "");
   Write("robot.toml",
         "include = \"base/robot.toml\"\n[studio]\ndashboard = "
         "\"drive.toml\"\n");
-  EXPECT_TRUE(std::filesystem::equivalent(
-      ParseRobotConfig(Robot()).studio.dashboard, dir_ / "drive.toml"));
+  EXPECT_TRUE(std::filesystem::equivalent(ParseFile().studio.dashboard,
+                                          dir_ / "drive.toml"));
 
   Write("robot.toml",
         "include = \"base/robot.toml\"\n[studio]\ndashboard = "
         "\"missing.toml\"\n");
-  try {
-    ParseRobotConfig(Robot());
-    ADD_FAILURE() << "a missing dashboard layout was accepted";
-  } catch (const std::invalid_argument& error) {
-    const std::string what = error.what();
-    EXPECT_NE(what.find(Robot()), std::string::npos) << what;
-    EXPECT_NE(what.find("[studio] dashboard"), std::string::npos) << what;
-  }
+  ExpectRobotRefused({Robot(), "[studio] dashboard"});
 }
 
 // The TalonFX applies soft limits in its own position frame, which a reset
@@ -1176,16 +1083,7 @@ TEST_F(ManifestTest, RefusesSoftLimitsOutsideAnAbsolutePositionFrame) {
   Write("subsystems/lift.toml",
         "[subsystem]\nname = \"lift\"\n[motors.winch]\ncan_id = 1\n"
         "soft_limits = true\n");
-  try {
-    ParseRobotConfig(Robot());
-    ADD_FAILURE() << "soft limits on a rezero-frame motor were accepted";
-  } catch (const std::invalid_argument& error) {
-    const std::string what = error.what();
-    EXPECT_NE(what.find("soft_limits"), std::string::npos) << what;
-    EXPECT_NE(what.find("winch"), std::string::npos) << what;
-    EXPECT_NE(what.find("position_frame = \"absolute\""), std::string::npos)
-        << what;
-  }
+  ExpectRobotRefused({"soft_limits", "winch", "position_frame = \"absolute\""});
   ExpectRejectedNaming("soft_limits = true\n", "soft_limits");
   const auto absolute = Parse(R"(
 [subsystems.test.sensors.encoder]
@@ -1238,19 +1136,8 @@ TEST(ConfigTest, RefusesAbsoluteFrameSoftLimitsOutsideTheCANcoderWindow) {
            std::tuple{2.0, -0.25, 0.25, "forward_limit_rot"},
            std::tuple{2.0, -0.2501, 0.0, "reverse_limit_rot"},
        }) {
-    const std::string body = config(ratio, reverse, forward);
-    SCOPED_TRACE(body);
-    try {
-      static_cast<void>(Parse(body));
-      ADD_FAILURE() << "absolute-frame soft limits outside the window were "
-                       "accepted";
-    } catch (const std::invalid_argument& error) {
-      const std::string what = error.what();
-      EXPECT_NE(what.find("winch"), std::string::npos) << what;
-      EXPECT_NE(what.find(key), std::string::npos) << what;
-      EXPECT_NE(what.find("sensor_to_mechanism_ratio"), std::string::npos)
-          << what;
-    }
+    ExpectRejectedNaming(config(ratio, reverse, forward),
+                         {"winch", key, "sensor_to_mechanism_ratio"});
   }
 }
 
@@ -1278,15 +1165,7 @@ TEST_F(ManifestTest, MotorTypeSetsThePhysicsModelAndRefusesUnknownTypes) {
   Write("subsystems/lift.toml",
         "[subsystem]\nname = \"lift\"\n[motors.winch]\ncan_id = 1\n"
         "motor_type = \"KrakenX44\"\n");
-  try {
-    ParseRobotConfig(Robot());
-    ADD_FAILURE() << "an unknown motor_type was accepted";
-  } catch (const std::invalid_argument& error) {
-    const std::string what = error.what();
-    for (const char* part : {"motor_type", "winch", "subsystems/lift.toml"}) {
-      EXPECT_NE(what.find(part), std::string::npos) << what;
-    }
-  }
+  ExpectRobotRefused({"motor_type", "winch", "subsystems/lift.toml"});
 }
 
 TEST_F(ManifestTest, UnknownMotorKeyReportsSubsystemFilePath) {
@@ -1295,15 +1174,7 @@ TEST_F(ManifestTest, UnknownMotorKeyReportsSubsystemFilePath) {
   Write("subsystems/lift.toml",
         "[subsystem]\nname = \"lift\"\n[motors.winch]\ncan_id = 1\n"
         "unknown_key = 1\n");
-  try {
-    ParseRobotConfig(Robot());
-    ADD_FAILURE() << "an unknown motor key was accepted";
-  } catch (const std::invalid_argument& error) {
-    const std::string what = error.what();
-    for (const char* part : {"unknown_key", "winch", "subsystems/lift.toml"}) {
-      EXPECT_NE(what.find(part), std::string::npos) << what;
-    }
-  }
+  ExpectRobotRefused({"unknown_key", "winch", "subsystems/lift.toml"});
 }
 
 // A simulated home switch is bound in configuration, but only sim_gateway
@@ -1327,38 +1198,27 @@ TEST(ConfigTest, SimHomeSwitchKeysStayOffTheWireAndRefuseWhatCannotBind) {
   EXPECT_EQ(hardware::ConfigurationId(with.hardware),
             hardware::ConfigurationId(plain.hardware));
 
-  const auto expect_refused = [&](const std::string& body,
-                                  std::initializer_list<const char*> parts) {
-    SCOPED_TRACE(body);
-    try {
-      Parse(input + body);
-      ADD_FAILURE() << "accepted";
-    } catch (const std::invalid_argument& error) {
-      const std::string what = error.what();
-      for (const char* part : parts) {
-        EXPECT_NE(what.find(part), std::string::npos) << what;
-      }
-    }
-  };
   for (const char* key : {"sim_closed_at_rot", "sim_closed_above"}) {
     const std::string value =
         std::string_view{key} == "sim_closed_at_rot" ? "0.0" : "true";
-    expect_refused(std::string{key} + " = " + value + "\n",
-                   {key, "home", "sim_motor"});
+    ExpectRejectedNaming(input + std::string{key} + " = " + value + "\n",
+                         {key, "home", "sim_motor"});
   }
-  expect_refused("sim_motor = \"m1\"\n", {"sim_closed_at_rot", "home"});
+  ExpectRejectedNaming(input + "sim_motor = \"m1\"\n",
+                       {"sim_closed_at_rot", "home"});
   for (const char* value : {"nan", "inf"}) {
-    expect_refused(
-        std::string{"sim_motor = \"m1\"\nsim_closed_at_rot = "} + value + "\n",
+    ExpectRejectedNaming(
+        input + "sim_motor = \"m1\"\nsim_closed_at_rot = " + value + "\n",
         {"sim_closed_at_rot", "home", "finite"});
   }
   // A motor of another subsystem, and a device that is no motor.
-  expect_refused(
-      "sim_motor = \"m2\"\nsim_closed_at_rot = 0.0\n"
-      "[subsystems.other.motors.m2]\ncan_id = 2\n",
-      {"sim_motor", "m2", "home"});
-  expect_refused("sim_motor = \"home\"\nsim_closed_at_rot = 0.0\n",
-                 {"sim_motor", "'home'"});
+  ExpectRejectedNaming(input +
+                           "sim_motor = \"m2\"\nsim_closed_at_rot = 0.0\n"
+                           "[subsystems.other.motors.m2]\ncan_id = 2\n",
+                       {"sim_motor", "m2", "home"});
+  ExpectRejectedNaming(
+      input + "sim_motor = \"home\"\nsim_closed_at_rot = 0.0\n",
+      {"sim_motor", "'home'"});
 }
 
 // A digital input bound to a MuJoCo model sensor: only the MuJoCo gateway
@@ -1384,29 +1244,22 @@ TEST(ConfigTest, SimSensorStaysOffTheWireAndExcludesSimMotor) {
     const char* body;
     std::vector<const char*> parts;
   };
-  const std::vector<Case> cases = {
-      {"sim_sensor = \"\"\n", {"sim_sensor", "home"}},
-      {"sim_sensor = 1\n", {"sim_sensor", "home"}},
-      {"sim_sensor = \"beam\"\nsim_motor = \"m1\"\nsim_closed_at_rot = 0.0\n",
-       {"sim_sensor", "sim_motor", "home"}},
-      {"sim_sensor = \"beam\"\nsim_closed_at_rot = 0.0\n",
-       {"sim_closed_at_rot", "sim_motor", "home"}},
-      {"sim_sensor = \"beam\"\nsim_closed_above = true\n",
-       {"sim_closed_above", "sim_motor", "home"}},
-      {"sim_closed_reads = true\n",
-       {"sim_closed_reads", "sim_motor", "sim_sensor", "home"}},
-  };
-  for (const auto& c : cases) {
+  for (const auto& c : std::vector<Case>{
+           {"sim_sensor = \"\"\n", {"sim_sensor", "home"}},
+           {"sim_sensor = 1\n", {"sim_sensor", "home"}},
+           {"sim_sensor = \"beam\"\nsim_motor = \"m1\"\n"
+            "sim_closed_at_rot = 0.0\n",
+            {"sim_sensor", "sim_motor", "home"}},
+           {"sim_sensor = \"beam\"\nsim_closed_at_rot = 0.0\n",
+            {"sim_closed_at_rot", "sim_motor", "home"}},
+           {"sim_sensor = \"beam\"\nsim_closed_above = true\n",
+            {"sim_closed_above", "sim_motor", "home"}},
+           {"sim_closed_reads = true\n",
+            {"sim_closed_reads", "sim_motor", "sim_sensor", "home"}},
+       }) {
     SCOPED_TRACE(c.body);
-    try {
-      Parse(input + c.body);
-      ADD_FAILURE() << "accepted";
-    } catch (const std::invalid_argument& error) {
-      const std::string what = error.what();
-      for (const char* part : c.parts) {
-        EXPECT_NE(what.find(part), std::string::npos) << what;
-      }
-    }
+    ExpectInvalidNamingRange([&] { static_cast<void>(Parse(input + c.body)); },
+                             c.parts);
   }
 }
 
@@ -1503,19 +1356,11 @@ TEST_F(ManifestTest, SimulationMujocoSleepingIsOnUnlessAFileSetsIt) {
 TEST_F(ManifestTest, SimulationMujocoRefusalsNameTheKeyAndFile) {
   Write("robot.xml", "<mujoco/>\n");
   Write("field.xml", "<mujoco/>\n");
-  struct Case {
-    std::string robot;  // robot.toml before its subsystem
-    const char* base;   // base.toml, which robot.toml includes when set
-    std::vector<const char*> parts;
-  };
-  const std::vector<Case> cases = {
-      {"[simulation.mujoco]\nrobot_model = \"robot.xml\"\nmodel = 1\n",
-       nullptr,
-       {"'model'", "robot.toml"}},
-      {"[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
-       "field = \"arena\"\n",
-       nullptr,
-       {"'field'", "robot.toml"}},
+  const std::string m = "[simulation.mujoco]\nrobot_model = \"robot.xml\"\n";
+  const std::string mf = m + "field_model = \"field.xml\"\n";
+  ExpectOverlayRefusals({
+      {m + "model = 1\n", nullptr, {"'model'", "robot.toml"}},
+      {m + "field = \"arena\"\n", nullptr, {"'field'", "robot.toml"}},
       {"[simulation.mujoco]\nfield_model = \"field.xml\"\n",
        nullptr,
        {"robot_model", "robot.toml"}},
@@ -1525,12 +1370,10 @@ TEST_F(ManifestTest, SimulationMujocoRefusalsNameTheKeyAndFile) {
       {"[simulation.mujoco]\nrobot_model = 1\n",
        nullptr,
        {"robot_model", "robot.toml"}},
-      {"[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
-       "robot_model_files = \"robot.xml\"\n",
+      {m + "robot_model_files = \"robot.xml\"\n",
        nullptr,
        {"robot_model_files", "robot.toml"}},
-      {"[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
-       "robot_model_files = [\"robot.xml\", 2]\n",
+      {m + "robot_model_files = [\"robot.xml\", 2]\n",
        nullptr,
        {"robot_model_files[1]", "robot.toml"}},
       // An absolute path to a file that exists.
@@ -1541,65 +1384,39 @@ TEST_F(ManifestTest, SimulationMujocoRefusalsNameTheKeyAndFile) {
       {"[simulation.mujoco]\nrobot_model = \"absent.xml\"\n",
        nullptr,
        {"robot_model", "absent.xml", "robot.toml"}},
-      {"[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
-       "robot_model_files = [\"robot.xml\", \"absent.stl\"]\n",
+      {m + "robot_model_files = [\"robot.xml\", \"absent.stl\"]\n",
        nullptr,
        {"robot_model_files[1]", "absent.stl", "robot.toml"}},
-      {"[simulation.mujoco]\nrobot_model = \"robot.xml\"\nfield_model = 3\n",
+      {m + "field_model = 3\n", nullptr, {"field_model", "robot.toml"}},
+      {m + "field_model = \"" + (dir_ / "field.xml").generic_string() + "\"\n",
        nullptr,
        {"field_model", "robot.toml"}},
-      {"[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
-       "field_model = \"" +
-           (dir_ / "field.xml").generic_string() + "\"\n",
-       nullptr,
-       {"field_model", "robot.toml"}},
-      {"[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
-       "field_model = \"absent_field.xml\"\n",
+      {m + "field_model = \"absent_field.xml\"\n",
        nullptr,
        {"field_model", "absent_field.xml", "robot.toml"}},
-      {"[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
-       "field_model = \"field.xml\"\nfield_model_files = \"field.xml\"\n",
+      {mf + "field_model_files = \"field.xml\"\n",
        nullptr,
        {"field_model_files", "robot.toml"}},
-      {"[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
-       "field_model = \"field.xml\"\n"
-       "field_model_files = [\"field.xml\", 2]\n",
+      {mf + "field_model_files = [\"field.xml\", 2]\n",
        nullptr,
        {"field_model_files[1]", "robot.toml"}},
-      {"[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
-       "field_model = \"field.xml\"\n"
-       "field_model_files = [\"field.xml\", \"absent_field.stl\"]\n",
+      {mf + "field_model_files = [\"field.xml\", \"absent_field.stl\"]\n",
        nullptr,
        {"field_model_files[1]", "absent_field.stl", "robot.toml"}},
-      {"[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
-       "field_model = \"\"\nfield_model_files = [\"field.xml\"]\n",
+      {m + "field_model = \"\"\nfield_model_files = [\"field.xml\"]\n",
        nullptr,
        {"field_model_files", "robot.toml"}},
-      {"[simulation.mujoco]\nrobot_model = \"robot.xml\"\nseed = -1\n",
-       nullptr,
-       {"seed", "robot.toml"}},
-      {"[simulation.mujoco]\nrobot_model = \"robot.xml\"\nseed = 1.0\n",
-       nullptr,
-       {"seed", "robot.toml"}},
-      {"[simulation.mujoco]\nrobot_model = \"robot.xml\"\nseed = \"1\"\n",
-       nullptr,
-       {"seed", "robot.toml"}},
+      {m + "seed = -1\n", nullptr, {"seed", "robot.toml"}},
+      {m + "seed = 1.0\n", nullptr, {"seed", "robot.toml"}},
+      {m + "seed = \"1\"\n", nullptr, {"seed", "robot.toml"}},
       // Past a TOML integer: the TOML parser refuses it, naming the file.
-      {"[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
-       "seed = 9223372036854775808\n",
-       nullptr,
-       {"robot.toml"}},
+      {m + "seed = 9223372036854775808\n", nullptr, {"robot.toml"}},
       // An include's negative seed names the include.
       {"include = \"base.toml\"\n",
        "[simulation.mujoco]\nrobot_model = \"robot.xml\"\nseed = -1\n",
        {"seed", "base.toml"}},
-      {"[simulation.mujoco]\nrobot_model = \"robot.xml\"\nsleeping = 1\n",
-       nullptr,
-       {"sleeping", "robot.toml"}},
-      {"[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
-       "sleeping = \"true\"\n",
-       nullptr,
-       {"sleeping", "robot.toml"}},
+      {m + "sleeping = 1\n", nullptr, {"sleeping", "robot.toml"}},
+      {m + "sleeping = \"true\"\n", nullptr, {"sleeping", "robot.toml"}},
       {"include = \"base.toml\"\n",
        "[simulation.mujoco]\nrobot_model = \"robot.xml\"\nsleeping = 1\n",
        {"sleeping", "base.toml"}},
@@ -1623,21 +1440,7 @@ TEST_F(ManifestTest, SimulationMujocoRefusalsNameTheKeyAndFile) {
        "[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
        "field_model = \"field.xml\"\n",
        {"field_model_files", "robot.toml"}},
-  };
-  for (const auto& c : cases) {
-    SCOPED_TRACE(c.robot);
-    Write("robot.toml", c.robot + std::string(kMotor));
-    if (c.base != nullptr) Write("base.toml", c.base);
-    try {
-      ParseRobotConfig(Robot());
-      ADD_FAILURE() << "accepted";
-    } catch (const std::invalid_argument& error) {
-      const std::string what = error.what();
-      for (const char* part : c.parts) {
-        EXPECT_NE(what.find(part), std::string::npos) << what;
-      }
-    }
-  }
+  });
 }
 
 // [simulation.start_pose]: unset when no file sets it (the gateway then
@@ -1684,12 +1487,7 @@ TEST_F(ManifestTest, SimulationStartPoseParsesTheFileThatSetsIt) {
 // REQ-DEV-37
 TEST_F(ManifestTest, SimulationStartPoseRefusalsNameTheKeyAndFile) {
   const std::string pose = "[simulation.start_pose]\n";
-  struct Case {
-    std::string robot;  // robot.toml before its subsystem
-    const char* base;   // base.toml, which robot.toml includes when set
-    std::vector<const char*> parts;
-  };
-  const std::vector<Case> cases = {
+  ExpectOverlayRefusals({
       {"[simulation]\nstart_pose = [1.0, 2.0, 0.0]\n",
        nullptr,
        {"[simulation.start_pose]", "robot.toml"}},
@@ -1712,31 +1510,10 @@ TEST_F(ManifestTest, SimulationStartPoseRefusalsNameTheKeyAndFile) {
       {"include = \"base.toml\"\n",
        "[simulation.start_pose]\nx_m = 1.0\ny_m = inf\nyaw_rad = 0.0\n",
        {"y_m", "base.toml"}},
-  };
-  for (const auto& c : cases) {
-    SCOPED_TRACE(c.robot);
-    Write("robot.toml", c.robot + std::string(kMotor));
-    if (c.base != nullptr) Write("base.toml", c.base);
-    try {
-      ParseRobotConfig(Robot());
-      ADD_FAILURE() << "accepted";
-    } catch (const std::invalid_argument& error) {
-      const std::string what = error.what();
-      for (const char* part : c.parts) {
-        EXPECT_NE(what.find(part), std::string::npos) << what;
-      }
-    }
-  }
+  });
   // A parsed string names "config".
-  try {
-    Parse("[simulation.start_pose]\nx_m = 1.0\ny_m = 1.0\n");
-    ADD_FAILURE() << "accepted";
-  } catch (const std::invalid_argument& error) {
-    EXPECT_NE(
-        std::string_view(error.what()).find("config: [simulation.start_pose]"),
-        std::string_view::npos)
-        << error.what();
-  }
+  ExpectRejectedNaming("[simulation.start_pose]\nx_m = 1.0\ny_m = 1.0\n",
+                       "config: [simulation.start_pose]");
 }
 
 // [field]: unset when no file sets it; a file's whole floor, integers read as
@@ -1789,12 +1566,7 @@ TEST_F(ManifestTest, FieldParsesTheFileThatSetsIt) {
 TEST_F(ManifestTest, FieldRefusalsNameTheKeyAndFile) {
   const std::string field = "[field]\nlength_m = 10.0\nwidth_m = 5.0\n";
   const std::string pose = "[simulation.start_pose]\n";
-  struct Case {
-    std::string robot;  // robot.toml before its subsystem
-    const char* base;   // base.toml, which robot.toml includes when set
-    std::vector<const char*> parts;
-  };
-  const std::vector<Case> cases = {
+  ExpectOverlayRefusals({
       {"field = 16.5\n", nullptr, {"[field]", "table", "robot.toml"}},
       {"[field]\nlength_m = 10.0\n", nullptr, {"width_m", "robot.toml"}},
       {"[field]\nwidth_m = 5.0\n", nullptr, {"length_m", "robot.toml"}},
@@ -1836,34 +1608,12 @@ TEST_F(ManifestTest, FieldRefusalsNameTheKeyAndFile) {
       {"include = \"base.toml\"\n" + field,
        "[simulation.start_pose]\nx_m = 11.0\ny_m = 1.0\nyaw_rad = 0.0\n",
        {"x_m", "[field]", "base.toml"}},
-  };
-  for (const auto& c : cases) {
-    SCOPED_TRACE(c.robot);
-    Write("robot.toml", c.robot + std::string(kMotor));
-    if (c.base != nullptr) Write("base.toml", c.base);
-    try {
-      ParseRobotConfig(Robot());
-      ADD_FAILURE() << "accepted";
-    } catch (const std::invalid_argument& error) {
-      const std::string what = error.what();
-      for (const char* part : c.parts) {
-        EXPECT_NE(what.find(part), std::string::npos) << what;
-      }
-    }
-  }
+  });
   // A parsed string names "config", and its pose check runs too.
   for (const std::string& body :
        {std::string("[field]\nlength_m = 10.0\n"),
         field + pose + "x_m = 1.0\ny_m = 5.5\nyaw_rad = 0.0\n"}) {
-    SCOPED_TRACE(body);
-    try {
-      Parse(body);
-      ADD_FAILURE() << "accepted";
-    } catch (const std::invalid_argument& error) {
-      EXPECT_NE(std::string_view(error.what()).find("config: "),
-                std::string_view::npos)
-          << error.what();
-    }
+    ExpectRejectedNaming(body, "config: ");
   }
 }
 
@@ -2069,15 +1819,8 @@ TEST_F(ManifestTest, IncludeKeepsBaseSubsystemTablesUnderAManifest) {
   Write("robot_clash.toml",
         "include = \"robot.toml\"\n[[subsystems]]\nname = \"arm\"\n"
         "path = \"subsystems/arm.toml\"\n");
-  try {
-    ParseRobotConfig((dir_ / "robot_clash.toml").string());
-    ADD_FAILURE() << "a subsystem defined in both forms was accepted";
-  } catch (const std::invalid_argument& error) {
-    const std::string what = error.what();
-    EXPECT_NE(what.find("arm"), std::string::npos) << what;
-    EXPECT_NE(what.find("robot_clash.toml"), std::string::npos) << what;
-    EXPECT_NE(what.find("robot.toml"), std::string::npos) << what;
-  }
+  ExpectRobotRefused({"arm", "robot_clash.toml", "robot.toml"},
+                     "robot_clash.toml");
 }
 
 // `[robot] simulation_only` reaches the config through an
@@ -2096,24 +1839,14 @@ TEST_F(ManifestTest, SimulationOnlyIsInheritedAndNeverUnsetByAnInclude) {
   Write("unsets.toml",
         "include = \"sim_only_base.toml\"\n[robot]\n"
         "simulation_only = false\n");
-  const auto parse = [this](std::string_view file) {
-    return ParseRobotConfig((dir_ / file).string());
-  };
-  EXPECT_FALSE(parse("deployable.toml").simulation_only);
-  EXPECT_TRUE(parse("sim.toml").simulation_only);
-  EXPECT_TRUE(parse("inherits.toml").simulation_only);
-  try {
-    parse("unsets.toml");
-    ADD_FAILURE() << "unsets.toml loaded as a deployable config";
-  } catch (const std::invalid_argument& e) {
-    const std::string what = e.what();
-    EXPECT_NE(what.find("simulation_only"), std::string::npos) << what;
-    EXPECT_NE(what.find("unsets.toml"), std::string::npos) << what;
-    EXPECT_NE(what.find("sim_only_base.toml"), std::string::npos) << what;
-  }
+  EXPECT_FALSE(ParseFile("deployable.toml").simulation_only);
+  EXPECT_TRUE(ParseFile("sim.toml").simulation_only);
+  EXPECT_TRUE(ParseFile("inherits.toml").simulation_only);
+  ExpectRobotRefused({"simulation_only", "unsets.toml", "sim_only_base.toml"},
+                     "unsets.toml");
   Write("not_bool.toml",
         "[robot]\nsimulation_only = 1\n" + std::string{kMotor});
-  EXPECT_THROW(parse("not_bool.toml"), std::invalid_argument);
+  EXPECT_THROW(ParseFile("not_bool.toml"), std::invalid_argument);
 }
 
 TEST_F(ManifestTest, SubsystemDefaultsLayerDeviceAndSubsystemTables) {
@@ -2199,14 +1932,8 @@ TEST(ConfigTest, RejectsInvalidTeleopDefaultTypes) {
 // REQ-CONTRACT-17: unknown keys in [robot] (such as a misspelled safety or
 // timing key) are refused naming the key instead of silently using defaults.
 TEST(ConfigTest, RejectsUnknownRobotKeys) {
-  try {
-    Parse("[robot]\ncommand_timout_us = 100000\n");
-    ADD_FAILURE() << "unknown [robot] key was accepted";
-  } catch (const std::invalid_argument& error) {
-    const std::string what = error.what();
-    EXPECT_NE(what.find("[robot]"), std::string::npos) << what;
-    EXPECT_NE(what.find("command_timout_us"), std::string::npos) << what;
-  }
+  ExpectRejectedNaming("[robot]\ncommand_timout_us = 100000\n",
+                       {"[robot]", "command_timout_us"});
   // Every known [robot] key still loads.
   EXPECT_NO_THROW(Parse(R"(
 [robot]
@@ -2266,18 +1993,9 @@ TEST(ConfigTest, RejectsTeleopAxisDeadbandBelowTheFloor) {
   };
   EXPECT_NO_THROW(Parse(binding("0.05")));
   for (const std::string_view deadband : {"0.049", "0.0499999999", "nan"}) {
-    SCOPED_TRACE(deadband);
-    try {
-      Parse(binding(deadband));
-      ADD_FAILURE() << "deadband_frac = " << deadband << " accepted";
-    } catch (const std::invalid_argument& error) {
-      const std::string what = error.what();
-      for (const std::string_view named :
-           {std::string_view{"[subsystems.test] teleop.bindings[0]"}, deadband,
-            std::string_view{"0.05"}}) {
-        EXPECT_NE(what.find(named), std::string::npos) << what;
-      }
-    }
+    ExpectRejectedNaming(
+        binding(deadband),
+        {"[subsystems.test] teleop.bindings[0]", deadband, "0.05"});
   }
 }
 
@@ -2322,8 +2040,8 @@ TEST(ConfigTest, SharedResolutionCases) {
         toml::parse_file((dir.path() / "expect.toml").string());
     const std::string config = expect["config"].value_or("robot.toml");
     // A private copy, so files can be deleted to prove which are read.
-    const fs::path copy = fs::path(::testing::TempDir()) / "cases" / name;
-    fs::remove_all(copy);
+    ScopedTempDir tmp;
+    const fs::path copy = tmp.path() / name;
     fs::create_directories(copy);
     fs::copy(dir.path(), copy, fs::copy_options::recursive);
     const std::string path = (copy / config).string();
@@ -2586,17 +2304,12 @@ max_rot = 1.5
 
   // A hard stop targeting a follower motor is refused, naming both follower and
   // master so the user configures the stop on the master instead.
-  try {
-    Parse(devices +
+  ExpectRejectedNaming(
+      devices +
           "[subsystems.lift.motors.m_follower]\ncan_id = 13\n"
           "follow = \"m_lift\"\n"
-          "[[simulation.hard_stops]]\nmotor = \"m_follower\"\nmin_rot = 0.0\n");
-    ADD_FAILURE() << "accepted hard stop on follower motor";
-  } catch (const std::invalid_argument& e) {
-    const std::string what = e.what();
-    EXPECT_NE(what.find("m_follower"), std::string::npos) << what;
-    EXPECT_NE(what.find("m_lift"), std::string::npos) << what;
-  }
+          "[[simulation.hard_stops]]\nmotor = \"m_follower\"\nmin_rot = 0.0\n",
+      {"m_follower", "m_lift"});
 }
 
 // REQ-CONTRACT-17, REQ-DEV-10, REQ-DEV-55: [simulation.battery] defaults to
@@ -2654,56 +2367,27 @@ brownout_recovery_voltage_v = 7.8
   EXPECT_EQ(hardware::ConfigurationId(hysteresis.hardware),
             hardware::ConfigurationId(plain.hardware));
 
-  for (const std::string_view bad : {
-           "[simulation]\nbattery = 1\n",
-           "[simulation]\nbattery = []\n",
-           "[simulation.battery]\nunknown = 1\n",
-           "[simulation.battery]\nnominal_voltage_v = 0.0\n",
-           "[simulation.battery]\nnominal_voltage_v = -1.0\n",
-           "[simulation.battery]\nnominal_voltage_v = 16.01\n",
-           "[simulation.battery]\nnominal_voltage_v = nan\n",
-           "[simulation.battery]\nnominal_voltage_v = inf\n",
-           "[simulation.battery]\nnominal_voltage_v = -inf\n",
-           "[simulation.battery]\nnominal_voltage_v = \"12.8\"\n",
-           "[simulation.battery]\nnominal_voltage_v = true\n",
-           "[simulation.battery]\ninternal_resistance_ohm = -0.001\n",
-           "[simulation.battery]\ninternal_resistance_ohm = nan\n",
-           "[simulation.battery]\ninternal_resistance_ohm = inf\n",
-           "[simulation.battery]\ninternal_resistance_ohm = -inf\n",
-           "[simulation.battery]\ninternal_resistance_ohm = \"0.02\"\n",
-           "[simulation.battery]\ninternal_resistance_ohm = false\n",
-           "[simulation.battery]\nbase_current_a = -0.1\n",
-           "[simulation.battery]\nbase_current_a = nan\n",
-           "[simulation.battery]\nbase_current_a = inf\n",
-           "[simulation.battery]\nbase_current_a = -inf\n",
-           "[simulation.battery]\nbase_current_a = \"1.5\"\n",
-           "[simulation.battery]\nbase_current_a = true\n",
-           "[simulation.battery]\nbrownout_voltage_v = -0.1\n",
-           "[simulation.battery]\nbrownout_voltage_v = 12.8\n",
-           "[simulation.battery]\nbrownout_voltage_v = 13.0\n",
-           "[simulation.battery]\nnominal_voltage_v = 6.75\n",
-           "[simulation.battery]\nnominal_voltage_v = 6.0\n",
-           "[simulation.battery]\nbrownout_voltage_v = nan\n",
-           "[simulation.battery]\nbrownout_voltage_v = inf\n",
-           "[simulation.battery]\nbrownout_voltage_v = -inf\n",
-           "[simulation.battery]\nbrownout_voltage_v = \"6.75\"\n",
-           "[simulation.battery]\nbrownout_voltage_v = true\n",
-           "[simulation.battery]\nbrownout_disables_outputs = \"true\"\n",
-           "[simulation.battery]\nbrownout_disables_outputs = 1\n",
-           "[simulation.battery]\nbrownout_recovery_voltage_v = 6.75\n",
-           "[simulation.battery]\nbrownout_recovery_voltage_v = 6.5\n",
-           "[simulation.battery]\nbrownout_recovery_voltage_v = nan\n",
-           "[simulation.battery]\nbrownout_recovery_voltage_v = inf\n",
-           "[simulation.battery]\nbrownout_recovery_voltage_v = -inf\n",
-           "[simulation.battery]\nbrownout_recovery_voltage_v = \"7.5\"\n",
-           "[simulation.battery]\nbrownout_recovery_voltage_v = true\n",
-       }) {
-    SCOPED_TRACE(bad);
+  for (const std::string_view bad :
+       {"[simulation]\nbattery = 1\n", "[simulation]\nbattery = []\n",
+        "[simulation.battery]\nunknown = 1\n",
+        "[simulation.battery]\nnominal_voltage_v = 12.0\n"
+        "brownout_voltage_v = 12.0\n"}) {
     ExpectRejected(bad);
   }
-  ExpectRejected(
-      "[simulation.battery]\nnominal_voltage_v = 12.0\n"
-      "brownout_voltage_v = 12.0\n");
+  constexpr std::string_view kBatt = "[simulation.battery]\n";
+  ExpectKeyBadValues(kBatt, "nominal_voltage_v",
+                     {"0.0", "-1.0", "16.01", "6.75", "6.0", "nan", "inf",
+                      "-inf", "\"12.8\"", "true"});
+  ExpectKeyBadValues(kBatt, "internal_resistance_ohm",
+                     {"-0.001", "nan", "inf", "-inf", "\"0.02\"", "false"});
+  ExpectKeyBadValues(kBatt, "base_current_a",
+                     {"-0.1", "nan", "inf", "-inf", "\"1.5\"", "true"});
+  ExpectKeyBadValues(
+      kBatt, "brownout_voltage_v",
+      {"-0.1", "12.8", "13.0", "nan", "inf", "-inf", "\"6.75\"", "true"});
+  ExpectKeyBadValues(kBatt, "brownout_disables_outputs", {"\"true\"", "1"});
+  ExpectKeyBadValues(kBatt, "brownout_recovery_voltage_v",
+                     {"6.75", "6.5", "nan", "inf", "-inf", "\"7.5\"", "true"});
 }
 
 // REQ-CONTRACT-17, REQ-DEV-10: [simulation.chassis] defaults to unset when
@@ -2739,63 +2423,23 @@ cg_height_m = 0.25
   ASSERT_TRUE(zero_cg.simulation.chassis.has_value());
   EXPECT_EQ(zero_cg.simulation.chassis->cg_height_m, 0.0);
 
-  for (const std::string_view bad : {
-           "[simulation]\nchassis = 1\n",
-           "[simulation]\nchassis = []\n",
-           "[simulation.chassis]\n",
-           "[simulation.chassis]\ntraction_coefficient = 1.1\n",
-           "[simulation.chassis]\nmass_kg = 50.0\nunknown = 1\n",
-           "[simulation.chassis]\nmass_kg = 0.0\n",
-           "[simulation.chassis]\nmass_kg = -5.0\n",
-           "[simulation.chassis]\nmass_kg = nan\n",
-           "[simulation.chassis]\nmass_kg = inf\n",
-           "[simulation.chassis]\nmass_kg = -inf\n",
-           "[simulation.chassis]\nmass_kg = \"50\"\n",
-           "[simulation.chassis]\nmass_kg = true\n",
-           "[simulation.chassis]\nmass_kg = 50.0\n"
-           "moment_of_inertia_kg_m2 = 0.0\n",
-           "[simulation.chassis]\nmass_kg = 50.0\n"
-           "moment_of_inertia_kg_m2 = -1.0\n",
-           "[simulation.chassis]\nmass_kg = 50.0\n"
-           "moment_of_inertia_kg_m2 = nan\n",
-           "[simulation.chassis]\nmass_kg = 50.0\n"
-           "moment_of_inertia_kg_m2 = inf\n",
-           "[simulation.chassis]\nmass_kg = 50.0\n"
-           "moment_of_inertia_kg_m2 = -inf\n",
-           "[simulation.chassis]\nmass_kg = 50.0\n"
-           "moment_of_inertia_kg_m2 = \"6.0\"\n",
-           "[simulation.chassis]\nmass_kg = 50.0\n"
-           "moment_of_inertia_kg_m2 = false\n",
-           "[simulation.chassis]\nmass_kg = 50.0\n"
-           "traction_coefficient = 0.0\n",
-           "[simulation.chassis]\nmass_kg = 50.0\n"
-           "traction_coefficient = -0.5\n",
-           "[simulation.chassis]\nmass_kg = 50.0\n"
-           "traction_coefficient = nan\n",
-           "[simulation.chassis]\nmass_kg = 50.0\n"
-           "traction_coefficient = inf\n",
-           "[simulation.chassis]\nmass_kg = 50.0\n"
-           "traction_coefficient = -inf\n",
-           "[simulation.chassis]\nmass_kg = 50.0\n"
-           "traction_coefficient = \"1.1\"\n",
-           "[simulation.chassis]\nmass_kg = 50.0\n"
-           "traction_coefficient = true\n",
-           "[simulation.chassis]\nmass_kg = 50.0\n"
-           "cg_height_m = -0.1\n",
-           "[simulation.chassis]\nmass_kg = 50.0\n"
-           "cg_height_m = nan\n",
-           "[simulation.chassis]\nmass_kg = 50.0\n"
-           "cg_height_m = inf\n",
-           "[simulation.chassis]\nmass_kg = 50.0\n"
-           "cg_height_m = -inf\n",
-           "[simulation.chassis]\nmass_kg = 50.0\n"
-           "cg_height_m = \"0.25\"\n",
-           "[simulation.chassis]\nmass_kg = 50.0\n"
-           "cg_height_m = true\n",
-       }) {
-    SCOPED_TRACE(bad);
+  for (const std::string_view bad :
+       {"[simulation]\nchassis = 1\n", "[simulation]\nchassis = []\n",
+        "[simulation.chassis]\n",
+        "[simulation.chassis]\ntraction_coefficient = 1.1\n",
+        "[simulation.chassis]\nmass_kg = 50.0\nunknown = 1\n"}) {
     ExpectRejected(bad);
   }
+  ExpectKeyBadValues("[simulation.chassis]\n", "mass_kg",
+                     {"0.0", "-5.0", "nan", "inf", "-inf", "\"50\"", "true"});
+  constexpr std::string_view kWithMass =
+      "[simulation.chassis]\nmass_kg = 50.0\n";
+  ExpectKeyBadValues(kWithMass, "moment_of_inertia_kg_m2",
+                     {"0.0", "-1.0", "nan", "inf", "-inf", "\"6.0\"", "false"});
+  ExpectKeyBadValues(kWithMass, "traction_coefficient",
+                     {"0.0", "-0.5", "nan", "inf", "-inf", "\"1.1\"", "true"});
+  ExpectKeyBadValues(kWithMass, "cg_height_m",
+                     {"-0.1", "nan", "inf", "-inf", "\"0.25\"", "true"});
 }
 
 // REQ-CONTRACT-17, REQ-DEV-10: [[simulation.mechanisms]] configures per-motor
@@ -2853,60 +2497,10 @@ static_friction_nm = 0.0
   for (const std::string_view bad : {
            "[simulation]\nmechanisms = {}\n",
            "[simulation]\nmechanisms = [1]\n",
-           // Unknown key.
            "[[simulation.mechanisms]]\nmotor = \"m_roller\"\n"
            "inertia_kg_m2 = 0.02\nextra = 1\n",
-           // Missing, empty, or wrong-type motor.
            "[[simulation.mechanisms]]\ninertia_kg_m2 = 0.02\n",
-           "[[simulation.mechanisms]]\nmotor = \"\"\ninertia_kg_m2 = 0.02\n",
-           "[[simulation.mechanisms]]\nmotor = 1\ninertia_kg_m2 = 0.02\n",
-           // Missing, non-positive, non-finite, or wrong-type inertia_kg_m2.
            "[[simulation.mechanisms]]\nmotor = \"m_roller\"\n",
-           "[[simulation.mechanisms]]\nmotor = \"m_roller\"\n"
-           "inertia_kg_m2 = 0.0\n",
-           "[[simulation.mechanisms]]\nmotor = \"m_roller\"\n"
-           "inertia_kg_m2 = -0.02\n",
-           "[[simulation.mechanisms]]\nmotor = \"m_roller\"\n"
-           "inertia_kg_m2 = nan\n",
-           "[[simulation.mechanisms]]\nmotor = \"m_roller\"\n"
-           "inertia_kg_m2 = inf\n",
-           "[[simulation.mechanisms]]\nmotor = \"m_roller\"\n"
-           "inertia_kg_m2 = -inf\n",
-           "[[simulation.mechanisms]]\nmotor = \"m_roller\"\n"
-           "inertia_kg_m2 = \"0.02\"\n",
-           "[[simulation.mechanisms]]\nmotor = \"m_roller\"\n"
-           "inertia_kg_m2 = true\n",
-           // Invalid load kind or type.
-           "[[simulation.mechanisms]]\nmotor = \"m_roller\"\n"
-           "inertia_kg_m2 = 0.02\nload = \"arm\"\n",
-           "[[simulation.mechanisms]]\nmotor = \"m_roller\"\n"
-           "inertia_kg_m2 = 0.02\nload = \"\"\n",
-           "[[simulation.mechanisms]]\nmotor = \"m_roller\"\n"
-           "inertia_kg_m2 = 0.02\nload = 1\n",
-           // Invalid viscous_damping_nm_per_radps.
-           "[[simulation.mechanisms]]\nmotor = \"m_roller\"\n"
-           "inertia_kg_m2 = 0.02\nviscous_damping_nm_per_radps = -0.01\n",
-           "[[simulation.mechanisms]]\nmotor = \"m_roller\"\n"
-           "inertia_kg_m2 = 0.02\nviscous_damping_nm_per_radps = nan\n",
-           "[[simulation.mechanisms]]\nmotor = \"m_roller\"\n"
-           "inertia_kg_m2 = 0.02\nviscous_damping_nm_per_radps = inf\n",
-           "[[simulation.mechanisms]]\nmotor = \"m_roller\"\n"
-           "inertia_kg_m2 = 0.02\nviscous_damping_nm_per_radps = \"0\"\n",
-           // Invalid static_friction_nm.
-           "[[simulation.mechanisms]]\nmotor = \"m_roller\"\n"
-           "inertia_kg_m2 = 0.02\nstatic_friction_nm = -0.01\n",
-           "[[simulation.mechanisms]]\nmotor = \"m_roller\"\n"
-           "inertia_kg_m2 = 0.02\nstatic_friction_nm = nan\n",
-           "[[simulation.mechanisms]]\nmotor = \"m_roller\"\n"
-           "inertia_kg_m2 = 0.02\nstatic_friction_nm = -inf\n",
-           "[[simulation.mechanisms]]\nmotor = \"m_roller\"\n"
-           "inertia_kg_m2 = 0.02\nstatic_friction_nm = false\n",
-           // Unknown motor or non-motor device.
-           "[[simulation.mechanisms]]\nmotor = \"missing\"\n"
-           "inertia_kg_m2 = 0.02\n",
-           "[[simulation.mechanisms]]\nmotor = \"enc\"\n"
-           "inertia_kg_m2 = 0.02\n",
-           // Duplicate motor.
            "[[simulation.mechanisms]]\nmotor = \"m_roller\"\n"
            "inertia_kg_m2 = 0.02\n"
            "[[simulation.mechanisms]]\nmotor = \"m_roller\"\n"
@@ -2915,21 +2509,29 @@ static_friction_nm = 0.0
     SCOPED_TRACE(bad);
     ExpectRejected(devices + std::string{bad});
   }
+  const std::string mech_hdr = devices + "[[simulation.mechanisms]]\n";
+  ExpectKeyBadValues(mech_hdr + "inertia_kg_m2 = 0.02\n", "motor",
+                     {"\"\"", "1", "\"missing\"", "\"enc\""});
+  ExpectKeyBadValues(
+      mech_hdr + "motor = \"m_roller\"\n", "inertia_kg_m2",
+      {"0.0", "-0.02", "nan", "inf", "-inf", "\"0.02\"", "true"});
+  const std::string mech_base =
+      mech_hdr + "motor = \"m_roller\"\ninertia_kg_m2 = 0.02\n";
+  ExpectKeyBadValues(mech_base, "load", {"\"arm\"", "\"\"", "1"});
+  ExpectKeyBadValues(mech_base, "viscous_damping_nm_per_radps",
+                     {"-0.01", "nan", "inf", "\"0\""});
+  ExpectKeyBadValues(mech_base, "static_friction_nm",
+                     {"-0.01", "nan", "-inf", "false"});
 
   // A mechanism targeting a follower motor is refused, naming both follower
   // and master so the user configures it on the master instead.
-  try {
-    Parse(devices +
+  ExpectRejectedNaming(
+      devices +
           "[subsystems.shooter.motors.m_follower]\ncan_id = 12\n"
           "follow = \"m_flywheel\"\n"
           "[[simulation.mechanisms]]\nmotor = \"m_follower\"\n"
-          "inertia_kg_m2 = 0.05\n");
-    ADD_FAILURE() << "accepted mechanism on follower motor";
-  } catch (const std::invalid_argument& e) {
-    const std::string what = e.what();
-    EXPECT_NE(what.find("m_follower"), std::string::npos) << what;
-    EXPECT_NE(what.find("m_flywheel"), std::string::npos) << what;
-  }
+          "inertia_kg_m2 = 0.05\n",
+      {"m_follower", "m_flywheel"});
 }
 
 // REQ-CONTRACT-17, REQ-DEV-10: [simulation.battery] and [simulation.chassis]
@@ -3081,14 +2683,7 @@ taxi = "override.traj"
 
   // Unoverridden base trajectory missing -> error names the subsystem file.
   std::filesystem::remove(dir_ / "subsystems/kept.traj");
-  try {
-    static_cast<void>(ParseRobotConfig(Robot()));
-    ADD_FAILURE() << "accepted missing unoverridden base trajectory";
-  } catch (const std::invalid_argument& error) {
-    const std::string what = error.what();
-    EXPECT_NE(what.find("subsystems/auto.toml"), std::string::npos) << what;
-    EXPECT_NE(what.find("trajectories.keep"), std::string::npos) << what;
-  }
+  ExpectRobotRefused({"subsystems/auto.toml", "trajectories.keep"});
 }
 
 // REQ-SAFE-26, REQ-CONTRACT-17: subsystem period_us must be a positive exact
@@ -3151,30 +2746,23 @@ can_id = 2
   for (const bool validate_hw : {true, false}) {
     SCOPED_TRACE(validate_hw ? "validate_hardware=true"
                              : "validate_hardware=false");
-    try {
-      static_cast<void>(
-          ParseRobotConfigTable(toml::parse(dup_across_subs), validate_hw));
-      ADD_FAILURE() << "accepted duplicate device name across subsystems";
-    } catch (const std::invalid_argument& error) {
-      const std::string what = error.what();
-      EXPECT_NE(what.find("shared_name"), std::string::npos) << what;
-      EXPECT_NE(what.find("arm"), std::string::npos) << what;
-      EXPECT_NE(what.find("intake"), std::string::npos) << what;
-    }
+    ExpectInvalidNaming(
+        [&] {
+          static_cast<void>(
+              ParseRobotConfigTable(toml::parse(dup_across_subs), validate_hw));
+        },
+        {"shared_name", "arm", "intake"});
   }
 
   // Same subsystem, different device tables.
-  try {
-    static_cast<void>(ParseRobotConfigTable(
-        toml::parse("[subsystems.arm.motors.dup]\ncan_id = 1\n"
-                    "[subsystems.arm.sensors.dup]\ncan_id = 2\n"),
-        /*validate_hardware=*/false));
-    ADD_FAILURE() << "accepted duplicate device name in same subsystem";
-  } catch (const std::invalid_argument& error) {
-    const std::string what = error.what();
-    EXPECT_NE(what.find("dup"), std::string::npos) << what;
-    EXPECT_NE(what.find("arm"), std::string::npos) << what;
-  }
+  ExpectInvalidNaming(
+      [&] {
+        static_cast<void>(ParseRobotConfigTable(
+            toml::parse("[subsystems.arm.motors.dup]\ncan_id = 1\n"
+                        "[subsystems.arm.sensors.dup]\ncan_id = 2\n"),
+            /*validate_hardware=*/false));
+      },
+      {"dup", "arm"});
 
   // Follower motor named as swerve_modules drive or steer.
   const std::string swerve_devices = R"(
@@ -3195,15 +2783,7 @@ m_s_follow = { can_id = 13, follow = "m_s0" }
                       "m_s_follow", "m_s0"},
        }) {
     SCOPED_TRACE(follower);
-    try {
-      static_cast<void>(Parse(swerve_devices + toml_entry));
-      ADD_FAILURE() << "accepted follower motor in swerve_modules: "
-                    << follower;
-    } catch (const std::invalid_argument& error) {
-      const std::string what = error.what();
-      EXPECT_NE(what.find(follower), std::string::npos) << what;
-      EXPECT_NE(what.find(master), std::string::npos) << what;
-    }
+    ExpectRejectedNaming(swerve_devices + toml_entry, {follower, master});
   }
 
   // Explicit empty follow or feedback_sensor strings.
@@ -3236,17 +2816,10 @@ feedback_sensor = "enc"
       "soft_limits");
 
   // continuous_wrap and soft_limits contradict each other.
-  try {
-    static_cast<void>(Parse(remote_prefix + "position_frame = \"absolute\"\n"
-                                            "soft_limits = true\n"
-                                            "continuous_wrap = true\n"));
-    ADD_FAILURE() << "accepted soft_limits = true with continuous_wrap = true";
-  } catch (const std::invalid_argument& error) {
-    const std::string what = error.what();
-    EXPECT_NE(what.find("soft_limits"), std::string::npos) << what;
-    EXPECT_NE(what.find("continuous_wrap"), std::string::npos) << what;
-    EXPECT_NE(what.find("arm"), std::string::npos) << what;
-  }
+  ExpectRejectedNaming(remote_prefix +
+                           "position_frame = \"absolute\"\n"
+                           "soft_limits = true\ncontinuous_wrap = true\n",
+                       {"soft_limits", "continuous_wrap", "arm"});
 
   // Inverted, equal, and non-finite soft limit bounds are refused for both
   // runtime (validate_hardware = true) and build-time (validate_hardware =
@@ -3269,16 +2842,12 @@ feedback_sensor = "enc"
                              "soft_limits = true\n" +
                              limits_toml;
     for (const bool validate_hw : {true, false}) {
-      try {
-        static_cast<void>(
-            ParseRobotConfigTable(toml::parse(full), validate_hw));
-        ADD_FAILURE() << "accepted invalid limits with validate_hardware="
-                      << validate_hw;
-      } catch (const std::invalid_argument& error) {
-        const std::string what = error.what();
-        EXPECT_NE(what.find(expected_key), std::string::npos) << what;
-        EXPECT_NE(what.find("arm"), std::string::npos) << what;
-      }
+      ExpectInvalidNaming(
+          [&] {
+            static_cast<void>(
+                ParseRobotConfigTable(toml::parse(full), validate_hw));
+          },
+          {expected_key, "arm"});
     }
   }
 
@@ -3292,16 +2861,13 @@ feedback_sensor = "enc"
            "feedback = \"RemoteCANcoder\"\nfeedback_sensor = \"m1\"\n",
        }) {
     SCOPED_TRACE(bad_sensor);
-    try {
-      static_cast<void>(ParseRobotConfigTable(
-          toml::parse(std::string(kMotor) + std::string(bad_sensor)),
-          /*validate_hardware=*/false));
-      ADD_FAILURE() << "accepted non-CANcoder feedback_sensor";
-    } catch (const std::invalid_argument& error) {
-      const std::string what = error.what();
-      EXPECT_NE(what.find("feedback_sensor"), std::string::npos) << what;
-      EXPECT_NE(what.find("arm"), std::string::npos) << what;
-    }
+    ExpectInvalidNaming(
+        [&] {
+          static_cast<void>(ParseRobotConfigTable(
+              toml::parse(std::string(kMotor) + std::string(bad_sensor)),
+              /*validate_hardware=*/false));
+        },
+        {"feedback_sensor", "arm"});
   }
 
   // Valid absolute RemoteCANcoder motor with ordered soft limits parses.
@@ -3329,74 +2895,49 @@ TEST_F(ManifestTest,
   Write("outside.stl", "solid\n");
   Write("sub/robot.xml", "<mujoco/>\n");
 
+  const std::string m = "[simulation.mujoco]\nrobot_model = \"robot.xml\"\n";
+  const std::string mf = m + "field_model = \"robot.xml\"\n";
   const struct {
     const char* name;
-    const char* config_rel;
     std::string content;
     std::vector<const char*> parts;
   } cases[] = {
       {"robot_model parent traversal",
-       "sub/robot.toml",
        "[simulation.mujoco]\nrobot_model = \"../outside.xml\"\n",
        {"robot_model", "sub/robot.toml"}},
       {"robot_model interior parent traversal",
-       "sub/robot.toml",
        "[simulation.mujoco]\nrobot_model = \"nested/../robot.xml\"\n",
        {"robot_model", "sub/robot.toml"}},
       {"robot_model_files parent traversal",
-       "sub/robot.toml",
-       "[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
-       "robot_model_files = [\"../outside.stl\"]\n",
+       m + "robot_model_files = [\"../outside.stl\"]\n",
        {"robot_model_files[0]", "sub/robot.toml"}},
       {"robot_model_files interior traversal",
-       "sub/robot.toml",
-       "[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
-       "robot_model_files = [\"nested/../../outside.stl\"]\n",
+       m + "robot_model_files = [\"nested/../../outside.stl\"]\n",
        {"robot_model_files[0]", "sub/robot.toml"}},
       {"robot_model NUL byte",
-       "sub/robot.toml",
        "[simulation.mujoco]\nrobot_model = \"robot\\u0000.xml\"\n",
        {"robot_model", "NUL"}},
       {"robot_model_files NUL byte",
-       "sub/robot.toml",
-       "[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
-       "robot_model_files = [\"mesh\\u0000.stl\"]\n",
+       m + "robot_model_files = [\"mesh\\u0000.stl\"]\n",
        {"robot_model_files[0]", "NUL"}},
       {"field_model parent traversal",
-       "sub/robot.toml",
-       "[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
-       "field_model = \"../outside.xml\"\n",
+       m + "field_model = \"../outside.xml\"\n",
        {"field_model", "sub/robot.toml"}},
       {"field_model_files parent traversal",
-       "sub/robot.toml",
-       "[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
-       "field_model = \"robot.xml\"\n"
-       "field_model_files = [\"../outside.stl\"]\n",
+       mf + "field_model_files = [\"../outside.stl\"]\n",
        {"field_model_files[0]", "sub/robot.toml"}},
       {"field_model NUL byte",
-       "sub/robot.toml",
-       "[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
-       "field_model = \"field\\u0000.xml\"\n",
+       m + "field_model = \"field\\u0000.xml\"\n",
        {"field_model", "NUL"}},
       {"field_model_files NUL byte",
-       "sub/robot.toml",
-       "[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
-       "field_model = \"robot.xml\"\n"
-       "field_model_files = [\"asset\\u0000.stl\"]\n",
+       mf + "field_model_files = [\"asset\\u0000.stl\"]\n",
        {"field_model_files[0]", "NUL"}},
   };
   for (const auto& c : cases) {
     SCOPED_TRACE(c.name);
-    Write(c.config_rel, c.content + std::string(kMotor));
-    try {
-      static_cast<void>(ParseRobotConfig((dir_ / c.config_rel).string()));
-      ADD_FAILURE() << "accepted " << c.name;
-    } catch (const std::invalid_argument& error) {
-      const std::string what = error.what();
-      for (const char* part : c.parts) {
-        EXPECT_NE(what.find(part), std::string::npos) << what;
-      }
-    }
+    Write("sub/robot.toml", c.content + std::string(kMotor));
+    ExpectInvalidNamingRange(
+        [&] { static_cast<void>(ParseFile("sub/robot.toml")); }, c.parts);
   }
 
   // String-parsed configs also refuse absolute paths and '..' traversal in
@@ -3409,35 +2950,15 @@ TEST_F(ManifestTest,
            std::pair{std::string("[simulation.mujoco]\n"
                                  "robot_model = \"../outside.xml\"\n"),
                      "robot_model"},
-           std::pair{std::string("[simulation.mujoco]\n"
-                                 "robot_model = \"robot.xml\"\n"
-                                 "robot_model_files = [\"../outside.stl\"]\n"),
+           std::pair{m + "robot_model_files = [\"../outside.stl\"]\n",
                      "robot_model_files[0]"},
-           std::pair{std::string("[simulation.mujoco]\n"
-                                 "robot_model = \"robot.xml\"\n"
-                                 "field_model = \"" +
-                                 abs_model + "\"\n"),
+           std::pair{m + "field_model = \"" + abs_model + "\"\n",
                      "field_model"},
-           std::pair{std::string("[simulation.mujoco]\n"
-                                 "robot_model = \"robot.xml\"\n"
-                                 "field_model = \"../outside.xml\"\n"),
-                     "field_model"},
-           std::pair{std::string("[simulation.mujoco]\n"
-                                 "robot_model = \"robot.xml\"\n"
-                                 "field_model = \"robot.xml\"\n"
-                                 "field_model_files = [\"../outside.stl\"]\n"),
+           std::pair{m + "field_model = \"../outside.xml\"\n", "field_model"},
+           std::pair{mf + "field_model_files = [\"../outside.stl\"]\n",
                      "field_model_files[0]"},
        }) {
-    SCOPED_TRACE(toml_body);
-    try {
-      static_cast<void>(Parse(toml_body));
-      ADD_FAILURE() << "accepted string config: " << toml_body;
-    } catch (const std::invalid_argument& error) {
-      const std::string what = error.what();
-      EXPECT_NE(what.find("config: [simulation.mujoco]"), std::string::npos)
-          << what;
-      EXPECT_NE(what.find(key), std::string::npos) << what;
-    }
+    ExpectRejectedNaming(toml_body, {"config: [simulation.mujoco]", key});
   }
 }
 
@@ -3529,14 +3050,7 @@ can_id = 1
        }) {
     SCOPED_TRACE(broken_base);
     Write("base.toml", broken_base);
-    try {
-      static_cast<void>(ParseRobotConfig(Robot()));
-      ADD_FAILURE() << "silently overwrote broken base: " << broken_base;
-    } catch (const std::invalid_argument& error) {
-      EXPECT_NE(std::string_view{error.what()}.find("base.toml"),
-                std::string_view::npos)
-          << error.what();
-    }
+    ExpectRobotRefused({"base.toml"});
   }
 
   // Subsystem files refuse framework section tables placed under [subsystem]
@@ -3556,14 +3070,7 @@ can_id = 1
        }) {
     SCOPED_TRACE(sub_toml);
     Write("subsystems/arm.toml", sub_toml);
-    try {
-      static_cast<void>(ParseRobotConfig(Robot()));
-      ADD_FAILURE() << "accepted invalid subsystem file:\n" << sub_toml;
-    } catch (const std::invalid_argument& error) {
-      const std::string what = error.what();
-      EXPECT_NE(what.find("subsystems/arm.toml"), std::string::npos) << what;
-      EXPECT_NE(what.find(expected), std::string::npos) << what;
-    }
+    ExpectRobotRefused({"subsystems/arm.toml", expected});
   }
 
   // Nested defaults and non-table [subsystem] in a defaults file are refused.
@@ -3577,26 +3084,16 @@ can_id = 1
        }) {
     SCOPED_TRACE(def_toml);
     Write("subsystems/defaults.toml", def_toml);
-    try {
-      static_cast<void>(ParseRobotConfig(Robot()));
-      ADD_FAILURE() << "accepted invalid defaults file:\n" << def_toml;
-    } catch (const std::invalid_argument& error) {
-      const std::string what = error.what();
-      EXPECT_NE(what.find("defaults.toml"), std::string::npos) << what;
-      EXPECT_NE(what.find(expected), std::string::npos) << what;
-    }
+    ExpectRobotRefused({"defaults.toml", expected});
   }
 
   // Unexpanded top-level include in ParseRobotConfigString is refused.
-  try {
-    static_cast<void>(ParseRobotConfigString("include = \"base.toml\"\n" +
-                                             std::string(kMotor)));
-    ADD_FAILURE() << "accepted unexpanded top-level include in string config";
-  } catch (const std::invalid_argument& error) {
-    const std::string what = error.what();
-    EXPECT_NE(what.find("include"), std::string::npos) << what;
-    EXPECT_NE(what.find("ParseRobotConfig"), std::string::npos) << what;
-  }
+  ExpectInvalidNaming(
+      [&] {
+        static_cast<void>(ParseRobotConfigString("include = \"base.toml\"\n" +
+                                                 std::string(kMotor)));
+      },
+      {"include", "ParseRobotConfig"});
 
   // Empty field name in teleop assignments is refused.
   ExpectRejected("[subsystems.test.teleop.defaults]\n\"\" = 1.0\n");
@@ -3650,33 +3147,20 @@ encoder_velocity_noise_rps = 0.01
   EXPECT_EQ(hardware::ConfigurationId(custom.hardware),
             hardware::ConfigurationId(plain.hardware));
 
-  for (const std::string_view bad : {
-           "[simulation]\nnoise = 1\n",
-           "[simulation.noise]\nunknown = 1\n",
-           "[simulation.noise]\nseed = -1\n",
-           "[simulation.noise]\nseed = 1.5\n",
-           "[simulation.noise]\nseed = \"1\"\n",
-           "[simulation.noise]\ncan_status_jitter_us = -1\n",
-           "[simulation.noise]\ncan_status_jitter_us = 4294967296\n",
-           "[simulation.noise]\ncan_status_jitter_us = 1.5\n",
-           "[simulation.noise]\ncan_status_jitter_us = \"100\"\n",
-           "[simulation.noise]\ngyro_rate_noise_radps = -0.01\n",
-           "[simulation.noise]\ngyro_rate_noise_radps = nan\n",
-           "[simulation.noise]\ngyro_rate_noise_radps = inf\n",
-           "[simulation.noise]\ngyro_rate_noise_radps = \"0.1\"\n",
-           "[simulation.noise]\ngyro_bias_walk_radps_per_sqrt_s = -0.01\n",
-           "[simulation.noise]\ngyro_bias_walk_radps_per_sqrt_s = nan\n",
-           "[simulation.noise]\ngyro_bias_walk_radps_per_sqrt_s = inf\n",
-           "[simulation.noise]\nencoder_position_noise_rot = -0.001\n",
-           "[simulation.noise]\nencoder_position_noise_rot = nan\n",
-           "[simulation.noise]\nencoder_position_noise_rot = inf\n",
-           "[simulation.noise]\nencoder_velocity_noise_rps = -0.001\n",
-           "[simulation.noise]\nencoder_velocity_noise_rps = nan\n",
-           "[simulation.noise]\nencoder_velocity_noise_rps = inf\n",
-       }) {
-    SCOPED_TRACE(bad);
-    ExpectRejected(bad);
-  }
+  ExpectRejected("[simulation]\nnoise = 1\n");
+  ExpectRejected("[simulation.noise]\nunknown = 1\n");
+  constexpr std::string_view kNoise = "[simulation.noise]\n";
+  ExpectKeyBadValues(kNoise, "seed", {"-1", "1.5", "\"1\""});
+  ExpectKeyBadValues(kNoise, "can_status_jitter_us",
+                     {"-1", "4294967296", "1.5", "\"100\""});
+  ExpectKeyBadValues(kNoise, "gyro_rate_noise_radps",
+                     {"-0.01", "nan", "inf", "\"0.1\""});
+  ExpectKeyBadValues(kNoise, "gyro_bias_walk_radps_per_sqrt_s",
+                     {"-0.01", "nan", "inf"});
+  ExpectKeyBadValues(kNoise, "encoder_position_noise_rot",
+                     {"-0.001", "nan", "inf"});
+  ExpectKeyBadValues(kNoise, "encoder_velocity_noise_rps",
+                     {"-0.001", "nan", "inf"});
 }
 
 // REQ-DEV-54: [simulation.mujoco.vision] resolves field_layout relative to the
@@ -3746,51 +3230,33 @@ tag_size_m = 0.2
             (std::vector<std::string>{"front_camera", "rear_camera"}));
 
   // Fail-closed validation cases.
-  for (const std::string_view bad_vision : {
+  const std::string valid_layout =
+      "[simulation.mujoco.vision]\nfield_layout = \"vision/field_tags.json\"\n";
+  for (const std::string& bad_vision : std::vector<std::string>{
            "vision = 1\n",
            "[simulation.mujoco.vision]\n",  // missing field_layout
            "[simulation.mujoco.vision]\nfield_layout = \"\"\n",
            "[simulation.mujoco.vision]\nfield_layout = \"vision/tags.toml\"\n",
            "[simulation.mujoco.vision]\nfield_layout = \"/abs/tags.json\"\n",
            "[simulation.mujoco.vision]\nfield_layout = \"../tags.json\"\n",
-           "[simulation.mujoco.vision]\nfield_layout = "
-           "\"vision/missing.json\"\n",
-           "[simulation.mujoco.vision]\nfield_layout = "
-           "\"vision/field_tags.json\"\n"
-           "unknown = 1\n",
-           "[simulation.mujoco.vision]\nfield_layout = "
-           "\"vision/field_tags.json\"\n"
-           "tag_size_m = 0.0\n",
-           "[simulation.mujoco.vision]\nfield_layout = "
-           "\"vision/field_tags.json\"\n"
-           "tag_size_m = -0.1\n",
-           "[simulation.mujoco.vision]\nfield_layout = "
-           "\"vision/field_tags.json\"\n"
-           "tag_size_m = nan\n",
-           "[simulation.mujoco.vision]\nfield_layout = "
-           "\"vision/field_tags.json\"\n"
-           "cameras = \"front_camera\"\n",
-           "[simulation.mujoco.vision]\nfield_layout = "
-           "\"vision/field_tags.json\"\n"
-           "cameras = [\"\"]\n",
-           "[simulation.mujoco.vision]\nfield_layout = "
-           "\"vision/field_tags.json\"\n"
-           "cameras = [\"Bad-Camera\"]\n",
-           "[simulation.mujoco.vision]\nfield_layout = "
-           "\"vision/field_tags.json\"\n"
-           "cameras = [\"sim\"]\n",
-           "[simulation.mujoco.vision]\nfield_layout = "
-           "\"vision/field_tags.json\"\n"
-           "cameras = [\"front_camera\", \"front_camera\"]\n",
+           std::string("[simulation.mujoco.vision]\n") +
+               "field_layout = \"vision/missing.json\"\n",
+           valid_layout + "unknown = 1\n",
+           valid_layout + "tag_size_m = 0.0\n",
+           valid_layout + "tag_size_m = -0.1\n",
+           valid_layout + "tag_size_m = nan\n",
+           valid_layout + "cameras = \"front_camera\"\n",
+           valid_layout + "cameras = [\"\"]\n",
+           valid_layout + "cameras = [\"Bad-Camera\"]\n",
+           valid_layout + "cameras = [\"sim\"]\n",
+           valid_layout + "cameras = [\"front_camera\", \"front_camera\"]\n",
        }) {
     SCOPED_TRACE(bad_vision);
     Write("bad.toml",
           "[simulation.mujoco]\nrobot_model = \"models/robot.xml\"\n" +
-              std::string(bad_vision) +
-              "\n[subsystems.arm.motors.m]\ncan_id = 1\n");
-    EXPECT_THROW(
-        static_cast<void>(ParseRobotConfig((dir_ / "bad.toml").string())),
-        std::invalid_argument);
+              bad_vision + "\n[subsystems.arm.motors.m]\ncan_id = 1\n");
+    EXPECT_THROW(static_cast<void>(ParseFile("bad.toml")),
+                 std::invalid_argument);
   }
 }
 

@@ -186,6 +186,7 @@ cc_test(
         "//talOS/hardware",
         "//talOS/hardware:bridge_messages",
         "//talOS/node:testing",
+        "//talOS/process:test_support",
         "@googletest//:gtest_main",
     ],
 )
@@ -235,6 +236,7 @@ cc_test(
         "//talOS/hardware",
         "//talOS/node:access",
         "//talOS/node:testing",
+        "//talOS/process:test_support",
         "@googletest//:gtest_main",
     ],
 )

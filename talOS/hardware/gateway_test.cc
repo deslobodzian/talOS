@@ -23,12 +23,98 @@
 #include "gateway_test_support.h"
 #include "sim_backend.h"
 #include "sim_physics.h"
+#include "talOS/process/test_support.h"
 #include "talOS/protocol/frame.h"
 
 namespace talos::hardware {
 namespace {
 
 using namespace gateway_test;  // NOLINT(google-build-using-namespace)
+using talos::testing::ThrowsContaining;
+
+std::size_t FindMotor(const Config& config, uint16_t id) {
+  for (std::size_t i = 0; i < config.motors.size(); ++i) {
+    if (config.motors[i].id == id) return i;
+  }
+  return config.motors.size();
+}
+
+MotorConfig MakeMotor(uint16_t id, const char* name, int can_id,
+                      double max_velocity_rps = 20.0) {
+  MotorConfig m;
+  m.id = id;
+  m.name = name;
+  m.can_id = can_id;
+  m.max_velocity_rps = max_velocity_rps;
+  return m;
+}
+
+Config WithSolenoidAndServo(Config config = SwerveConfig(true)) {
+  config.digital_outputs.push_back({40, "solenoid", 1});
+  config.pwm_outputs.push_back({41, "servo", 0});
+  return config;
+}
+
+Command WithOutputs(Command c, bool solenoid, PwmMode pwm_mode,
+                    double pwm_out = 0.0) {
+  c.digital_output_count = 1;
+  c.digital_outputs[0] = {40, solenoid};
+  c.pwm_output_count = 1;
+  c.pwm_outputs[0] = {41, pwm_mode, pwm_out};
+  return c;
+}
+
+Command DutyCommand(const Gateway& g, double duty = 0.2) {
+  auto c = Request(g);
+  for (std::size_t i = 0; i < c.count; ++i) {
+    c.motors[i] = {c.motors[i].id, Mode::kDutyCycle, 0, duty};
+  }
+  return c;
+}
+
+// `c` with every motor neutral at zero demand and feedforward.
+Command AllMotorsNeutral(Command c) {
+  for (std::size_t i = 0; i < c.count; ++i) c.motors[i] = {c.motors[i].id};
+  return c;
+}
+
+int CountFinishedRestores(const FakeBackend& b) {
+  return static_cast<int>(std::count_if(
+      b.calls.begin(), b.calls.end(), [](const FakeBackend::Call& call) {
+        return call.kind == FakeBackend::Call::kRestoreFinished;
+      }));
+}
+
+void ExpectAssembles(ConfigAssembler& assembler,
+                     const std::vector<std::vector<uint8_t>>& chunks,
+                     const Config& expected, std::size_t start = 0) {
+  std::string error;
+  for (std::size_t i = start; i < chunks.size(); ++i) {
+    EXPECT_EQ(assembler.AddChunk(chunks[i], error),
+              i + 1 == chunks.size() ? ConfigAssembler::Status::kComplete
+                                     : ConfigAssembler::Status::kIncomplete)
+        << error;
+  }
+  EXPECT_EQ(assembler.config(), expected);
+}
+
+void ExpectFinalChunkStatus(ConfigAssembler& assembler,
+                            const std::vector<std::vector<uint8_t>>& chunks,
+                            ConfigAssembler::Status final_status,
+                            std::string& error) {
+  for (std::size_t i = 0; i < chunks.size(); ++i) {
+    EXPECT_EQ(assembler.AddChunk(chunks[i], error),
+              i + 1 == chunks.size() ? final_status
+                                     : ConfigAssembler::Status::kIncomplete)
+        << error;
+  }
+}
+
+struct SwerveGatewayTest : public ::testing::Test {
+  Config config = SwerveConfig(true);
+  FakeBackend backend;
+  Gateway g{config, backend, 1};
+};
 
 // REQ-CONTRACT-02: fully capped State and Command encode at exact maxima
 TEST(Messages, FullyCappedEncodingsHaveExactSizes) {
@@ -681,15 +767,8 @@ TEST(Config, CanBusesListRioThenTheOthersInByteOrderAndRefuseAFifth) {
   EXPECT_EQ(names(c), (std::vector<std::string>{"rio", "C", "a", "b"}));
 
   c.motors[1].bus = "Shooter";
-  try {
-    Validate(c);
-    FAIL() << "four buses besides rio were accepted";
-  } catch (const std::invalid_argument& e) {
-    for (const char* bus : {"C", "Shooter", "a", "b"}) {
-      EXPECT_NE(std::string{e.what()}.find(bus), std::string::npos)
-          << bus << " is not named: " << e.what();
-    }
-  }
+  EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+      [&] { Validate(c); }, {"C", "Shooter", "a", "b"}));
 }
 
 // Bus names are compared byte for byte (the wire carries them so), but
@@ -700,15 +779,8 @@ TEST(Config, CanBusesListRioThenTheOthersInByteOrderAndRefuseAFifth) {
 // REQ-OPS-20
 TEST(Config, RefusesCanBusNamesThatDifferOnlyByCase) {
   auto c = BusConfig({"Shooter", "rio", "shooter"});
-  try {
-    Validate(c);
-    FAIL() << "Shooter and shooter were accepted as two buses";
-  } catch (const std::invalid_argument& e) {
-    for (const char* text : {"Shooter", "shooter", "motor1", "motor3"}) {
-      EXPECT_NE(std::string{e.what()}.find(text), std::string::npos)
-          << text << " is not named: " << e.what();
-    }
-  }
+  EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+      [&] { Validate(c); }, {"Shooter", "shooter", "motor1", "motor3"}));
   c = BusConfig({"RIO"});
   EXPECT_THROW(Validate(c), std::invalid_argument);
 }
@@ -799,14 +871,8 @@ TEST(Config, StatusRateBelowFourPerTimeoutIsRefused) {
   c.status_hz = 40;
   EXPECT_NO_THROW(Validate(c));
   c.status_hz = std::nextafter(40.0, 0.0);
-  try {
-    Validate(c);
-    ADD_FAILURE() << "status_hz just below 40 at 100000 us loaded";
-  } catch (const std::invalid_argument& error) {
-    const std::string message = error.what();
-    EXPECT_NE(message.find("status_hz"), std::string::npos) << message;
-    EXPECT_NE(message.find("command_timeout_us"), std::string::npos) << message;
-  }
+  EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+      [&] { Validate(c); }, {"status_hz", "command_timeout_us"}));
 }
 
 // A command timeout above half a second would let a stalled node or a lost
@@ -818,13 +884,8 @@ TEST(Config, CommandTimeoutAboveHalfASecondIsRefused) {
   c.command_timeout_us = 500000;
   EXPECT_NO_THROW(Validate(c));
   c.command_timeout_us = 500001;
-  try {
-    Validate(c);
-    ADD_FAILURE() << "command_timeout_us 500001 loaded";
-  } catch (const std::invalid_argument& error) {
-    const std::string message = error.what();
-    EXPECT_NE(message.find("command_timeout_us"), std::string::npos) << message;
-  }
+  EXPECT_TRUE(ThrowsContaining<std::invalid_argument>([&] { Validate(c); },
+                                                      {"command_timeout_us"}));
 }
 // One device of every kind, every motor setting class (follower, remote
 // CANcoder, soft and switch limits, three gain slots) off its default, and
@@ -964,19 +1025,14 @@ TEST(ConfigWire, BothEndsComputeOneIdCoveringEveryWireSetting) {
     EXPECT_NE(mutated_id, base_id);
     EXPECT_EQ(GatewayConfigId(mutated), mutated_id);
   };
-
-  // foc (isolated on a motor without max_torque_current_a) and
-  // max_torque_current_a (isolated on an FOC motor).
-  {
+  const auto check_mut = [&](const char* label, auto fn) {
     auto m = config;
-    m.motors[0].foc = true;
-    expect_id_changes("arm.foc", config, m);
-  }
-  {
-    auto m = config;
-    m.motors[2].max_torque_current_a = 20;
-    expect_id_changes("roller.max_torque_current_a nonzero", config, m);
-  }
+    fn(m);
+    expect_id_changes(label, config, m);
+  };
+  check_mut("arm.foc", [](Config& m) { m.motors[0].foc = true; });
+  check_mut("roller.max_torque_current_a nonzero",
+            [](Config& m) { m.motors[2].max_torque_current_a = 20; });
   {
     auto m = config;
     m.motors[2].max_torque_current_a = 0;
@@ -985,13 +1041,8 @@ TEST(ConfigWire, BothEndsComputeOneIdCoveringEveryWireSetting) {
     no_foc.motors[2].foc = false;
     expect_id_changes("roller.foc", m, no_foc);
   }
-  // follower.master_id: clearing to independent (0) and retargeting to another
-  // valid non-torque master.
-  {
-    auto m = config;
-    m.motors[1].master_id = 0;
-    expect_id_changes("follower.master_id to 0", config, m);
-  }
+  check_mut("follower.master_id to 0",
+            [](Config& m) { m.motors[1].master_id = 0; });
   {
     auto base = config;
     base.motors[2].max_torque_current_a = 0;
@@ -999,14 +1050,10 @@ TEST(ConfigWire, BothEndsComputeOneIdCoveringEveryWireSetting) {
     m.motors[1].master_id = m.motors[2].id;
     expect_id_changes("follower.master_id retarget", base, m);
   }
-  // arm.feedback and arm.feedback_sensor_id (isolated by adding a second
-  // CANcoder on the same bus).
-  {
-    auto m = config;
+  check_mut("arm.feedback", [](Config& m) {
     m.motors[0].feedback = Feedback::kRotor;
     m.motors[0].feedback_sensor_id = 0;
-    expect_id_changes("arm.feedback", config, m);
-  }
+  });
   {
     auto base = config;
     base.sensors.push_back(
@@ -1015,74 +1062,33 @@ TEST(ConfigWire, BothEndsComputeOneIdCoveringEveryWireSetting) {
     m.motors[0].feedback_sensor_id = 12;
     expect_id_changes("arm.feedback_sensor_id", base, m);
   }
-  // Referenced device ids and shared CAN bus (must move with their references).
-  {
-    auto m = config;
+  check_mut("referenced arm.id", [](Config& m) {
     m.motors[0].id = 101;
     m.motors[1].master_id = 101;
-    expect_id_changes("referenced arm.id", config, m);
-  }
-  {
-    auto m = config;
+  });
+  check_mut("referenced sensor.id", [](Config& m) {
     m.sensors[0].id = 110;
     m.motors[0].feedback_sensor_id = 110;
-    expect_id_changes("referenced sensor.id", config, m);
-  }
-  {
-    auto m = config;
+  });
+  check_mut("referenced CAN bus", [](Config& m) {
     m.motors[0].bus = "canivore";
     m.motors[1].bus = "canivore";
     m.sensors[0].bus = "canivore";
-    expect_id_changes("referenced CAN bus", config, m);
-  }
-  // Two-bit-apart enums (SensorKind, EncoderKind) that single-bit flips never
-  // land on validly.
-  {
-    auto m = config;
-    m.sensors[1].kind = SensorKind::kCANcoder;
-    expect_id_changes("sensor.kind", config, m);
-  }
-  {
-    auto m = config;
-    m.encoders[0].kind = EncoderKind::kDutyCycle;
-    expect_id_changes("encoder.kind", config, m);
-  }
-  // Every device list count: removing one unreferenced device from each list.
-  {
-    auto m = config;
-    m.motors.pop_back();
-    expect_id_changes("motors.size()", config, m);
-  }
-  {
-    auto m = config;
-    m.sensors.pop_back();
-    expect_id_changes("sensors.size()", config, m);
-  }
-  {
-    auto m = config;
-    m.digital_inputs.pop_back();
-    expect_id_changes("digital_inputs.size()", config, m);
-  }
-  {
-    auto m = config;
-    m.digital_outputs.pop_back();
-    expect_id_changes("digital_outputs.size()", config, m);
-  }
-  {
-    auto m = config;
-    m.analog_inputs.pop_back();
-    expect_id_changes("analog_inputs.size()", config, m);
-  }
-  {
-    auto m = config;
-    m.encoders.pop_back();
-    expect_id_changes("encoders.size()", config, m);
-  }
-  {
-    auto m = config;
-    m.pwm_outputs.pop_back();
-    expect_id_changes("pwm_outputs.size()", config, m);
-  }
+  });
+  check_mut("sensor.kind",
+            [](Config& m) { m.sensors[1].kind = SensorKind::kCANcoder; });
+  check_mut("encoder.kind",
+            [](Config& m) { m.encoders[0].kind = EncoderKind::kDutyCycle; });
+  check_mut("motors.size()", [](Config& m) { m.motors.pop_back(); });
+  check_mut("sensors.size()", [](Config& m) { m.sensors.pop_back(); });
+  check_mut("digital_inputs.size()",
+            [](Config& m) { m.digital_inputs.pop_back(); });
+  check_mut("digital_outputs.size()",
+            [](Config& m) { m.digital_outputs.pop_back(); });
+  check_mut("analog_inputs.size()",
+            [](Config& m) { m.analog_inputs.pop_back(); });
+  check_mut("encoders.size()", [](Config& m) { m.encoders.pop_back(); });
+  check_mut("pwm_outputs.size()", [](Config& m) { m.pwm_outputs.pop_back(); });
   // Identical element fields in different device lists (id=1, name="dev",
   // channel/dio=0) must hash differently, proving list counts enter the hash.
   {
@@ -1106,9 +1112,7 @@ TEST(ConfigWire, BothEndsComputeOneIdCoveringEveryWireSetting) {
 }
 // Consumers tell consecutive States from a gap by sequence + 1, so every
 // tick counts, across a reconfigure too.
-TEST(Gateway, SequenceCountsEveryTick) {
-  FakeBackend backend;
-  Gateway g{SwerveConfig(true), backend, 1};
+TEST_F(SwerveGatewayTest, SequenceCountsEveryTick) {
   EXPECT_EQ(g.snapshot().sequence, 0u);
   g.Tick(1000, false);
   EXPECT_EQ(g.snapshot().sequence, 1u);
@@ -1120,9 +1124,7 @@ TEST(Gateway, SequenceCountsEveryTick) {
 
 // REQ-SAFE-20, REQ-CONTRACT-05: refused while disabled, uncommissioned or
 // mismatched
-TEST(Gateway, RequiresEnableCommissioningAndMatchingManifest) {
-  FakeBackend backend;
-  Gateway g{SwerveConfig(true), backend, 1};
+TEST_F(SwerveGatewayTest, RequiresEnableCommissioningAndMatchingManifest) {
   g.Tick(1000, false);
   EXPECT_FALSE(g.Accept(Request(g), 1, 1000));
   EXPECT_EQ(g.snapshot().counters.rejected_command_count, 1u);
@@ -1151,10 +1153,7 @@ TEST(Gateway, NeutralRefusedWhileUnableToDriveIsNotARejection) {
     FakeBackend backend;
     Gateway g{SwerveConfig(commissioned), backend, 1};
     g.Tick(1000, !commissioned);
-    auto neutral = Request(g);
-    for (std::size_t i = 0; i < neutral.count; ++i) {
-      neutral.motors[i] = {neutral.motors[i].id};
-    }
+    const auto neutral = AllMotorsNeutral(Request(g));
     for (uint64_t sequence = 1; sequence <= 3; ++sequence) {
       EXPECT_FALSE(g.Accept(neutral, sequence, 1000));
     }
@@ -1184,9 +1183,7 @@ TEST(Gateway, NeutralRefusedWhileUnableToDriveIsNotARejection) {
   }
 }
 // REQ-SAFE-17: a command with a wrong boot, epoch, sequence or age is rejected
-TEST(Gateway, RejectsOldBootEpochSequenceAndDelayedCommands) {
-  FakeBackend backend;
-  Gateway g{SwerveConfig(true), backend, 1};
+TEST_F(SwerveGatewayTest, RejectsOldBootEpochSequenceAndDelayedCommands) {
   g.Tick(1000, true);
   auto command = Request(g);
   EXPECT_TRUE(g.Accept(command, 7, 1000));
@@ -1227,11 +1224,6 @@ TEST(Gateway, RejectsOldBootEpochSequenceAndDelayedCommands) {
       g.Accept(Request(g), 0, 101000));  // A restarted companion can reconnect.
   EXPECT_EQ(g.snapshot().counters.rejected_command_count, expected_rejections);
 }
-// `c` with every motor neutral at zero demand and feedforward.
-Command AllMotorsNeutral(Command c) {
-  for (std::size_t i = 0; i < c.count; ++i) c.motors[i] = {c.motors[i].id};
-  return c;
-}
 // The bridge keeps forwarding the neutral merge it built from the last State
 // it saw. The tick that first sees an enable or a disable starts a new epoch
 // before it accepts the commands drained with it, so a neutral already sent
@@ -1241,25 +1233,18 @@ Command AllMotorsNeutral(Command c) {
 // REQ-SAFE-17
 TEST(Gateway, NeutralInFlightAcrossAnEpochChangeIsNotARejection) {
   // Every output is addressed and off: all-neutral covers digital and PWM.
-  auto config = SwerveConfig(true);
-  config.digital_outputs.push_back({40, "solenoid", 1});
-  config.pwm_outputs.push_back({41, "servo", 0});
-  const auto outputs_off = [](Command c) {
-    c.digital_output_count = 1;
-    c.digital_outputs[0] = {40, false};
-    c.pwm_output_count = 1;
-    c.pwm_outputs[0] = {41, PwmMode::kOff, 0.0};
-    return c;
-  };
+  const auto config = WithSolenoidAndServo();
   for (const bool enabling : {true, false}) {
     SCOPED_TRACE(enabling ? "enable edge" : "disable edge");
     FakeBackend backend;
     Gateway g{config, backend, 1};
     g.Tick(1000, !enabling);
     if (!enabling) {
-      ASSERT_TRUE(g.Accept(outputs_off(Request(g)), 1, 1000));
+      ASSERT_TRUE(
+          g.Accept(WithOutputs(Request(g), false, PwmMode::kOff), 1, 1000));
     }
-    const auto in_flight = outputs_off(AllMotorsNeutral(Request(g)));
+    const auto in_flight =
+        WithOutputs(AllMotorsNeutral(Request(g)), false, PwmMode::kOff);
     g.Tick(2000, enabling);
     ASSERT_GT(g.snapshot().epoch, in_flight.epoch);
     const auto applied = backend.applied;
@@ -1276,17 +1261,10 @@ TEST(Gateway, NeutralInFlightAcrossAnEpochChangeIsNotARejection) {
 // are each refused and counted.
 // REQ-SAFE-17
 TEST(Gateway, RefusedCommandsAroundAnEpochChangeStillCount) {
-  auto config = SwerveConfig(true);
-  config.digital_outputs.push_back({40, "solenoid", 1});
-  config.pwm_outputs.push_back({41, "servo", 0});
+  const auto config = WithSolenoidAndServo();
   // Neutral, its outputs off, observing `g`'s State.
   const auto neutral = [](const Gateway& g) {
-    auto c = AllMotorsNeutral(Request(g));
-    c.digital_output_count = 1;
-    c.digital_outputs[0] = {40, false};
-    c.pwm_output_count = 1;
-    c.pwm_outputs[0] = {41, PwmMode::kOff, 0.0};
-    return c;
+    return WithOutputs(AllMotorsNeutral(Request(g)), false, PwmMode::kOff);
   };
   enum class Epoch { kOlder, kNewer, kNeverIssued };
   struct Row {
@@ -1379,9 +1357,8 @@ TEST(Gateway, PwmRequestsReachTheBackendAsSentAndABadOneRejectsTheCommand) {
 // first tick time that invalidates the command, counted from the older of its
 // acceptance and the State it was built from.
 // REQ-SAFE-16
-TEST(Gateway, CommandExpiryIsTheFirstTickThatInvalidatesTheCommand) {
-  FakeBackend backend;
-  Gateway g{SwerveConfig(true), backend, 1};
+TEST_F(SwerveGatewayTest,
+       CommandExpiryIsTheFirstTickThatInvalidatesTheCommand) {
   g.Tick(1000, true);
   EXPECT_EQ(g.command_expiry_us(), 0u);
   ASSERT_TRUE(g.Accept(Request(g), 1, 30000));
@@ -1394,9 +1371,8 @@ TEST(Gateway, CommandExpiryIsTheFirstTickThatInvalidatesTheCommand) {
   EXPECT_EQ(g.command_expiry_us(), 0u);
 }
 // REQ-SAFE-18
-TEST(Gateway, DisableAndTelemetryFailureInvalidateOutstandingCommands) {
-  FakeBackend backend;
-  Gateway g{SwerveConfig(true), backend, 1};
+TEST_F(SwerveGatewayTest,
+       DisableAndTelemetryFailureInvalidateOutstandingCommands) {
   g.Tick(1000, true);
   auto command = Request(g);
   ASSERT_TRUE(g.Accept(command, 1, 1000));
@@ -1415,11 +1391,8 @@ TEST(Gateway, DisableAndTelemetryFailureInvalidateOutstandingCommands) {
   EXPECT_TRUE(g.Accept(Request(g), 0, 5000));
 }
 // REQ-SAFE-22
-TEST(Gateway, InvalidMotorFeedbackIsolatesOnlyThatMotor) {
-  FakeBackend backend;
-  auto config = SwerveConfig(true);
+TEST_F(SwerveGatewayTest, InvalidMotorFeedbackIsolatesOnlyThatMotor) {
   backend.invalid_motor = config.motors[0].id;
-  Gateway g{config, backend, 1};
   g.Tick(1000, true);
   ASSERT_TRUE(g.Accept(Request(g), 1, 1000));
   ASSERT_EQ(backend.last_requests.size(), config.motors.size());
@@ -1541,17 +1514,12 @@ TEST(Gateway, ANonFiniteReadingInvalidatesOnlyItsSampleAndTheStateDecodes) {
   config.analog_inputs = {{22, "pressure", 2}};
   config.encoders = {{23, "wheel", EncoderKind::kQuadrature, 2, 3, 2048, 0}};
   config.pwm_outputs = {{25, "servo", 5}};
-  const auto motor_index = [&config](uint16_t id) {
-    std::size_t i = 0;
-    while (config.motors[i].id != id) ++i;
-    return i;
-  };
   // Three rotor-feedback drive motors on none of which another motor
   // depends, and a steer motor whose remote feedback is CANcoder 5.
-  const std::size_t bad = motor_index(1);
-  const std::size_t effort = motor_index(4);
-  const std::size_t good = motor_index(8);
-  const std::size_t steer = motor_index(6);
+  const std::size_t bad = FindMotor(config, 1);
+  const std::size_t effort = FindMotor(config, 4);
+  const std::size_t good = FindMotor(config, 8);
+  const std::size_t steer = FindMotor(config, 6);
   ASSERT_EQ(config.motors[steer].feedback, Feedback::kRemoteCANcoder);
   std::size_t cancoder = 0;
   while (config.sensors[cancoder].id != config.motors[steer].feedback_sensor_id)
@@ -1995,12 +1963,7 @@ TEST(Gateway, EndpointEncodesNonFiniteHalReadingsAsValidDecodableState) {
 TEST(Gateway, LateFeedbackUnderTheTimeoutKeepsDriving) {
   Config config;
   config.commissioned = true;
-  MotorConfig motor;
-  motor.id = 1;
-  motor.name = "motor";
-  motor.can_id = 1;
-  motor.max_velocity_rps = 20;
-  config.motors.push_back(motor);
+  config.motors.push_back(MakeMotor(1, "motor", 1));
   ASSERT_EQ(config.command_timeout_us, 100000u);
   FakeBackend backend;
   Gateway g{config, backend, 1};
@@ -2223,10 +2186,7 @@ TEST(Gateway, RecoveredMotorNeedsALaterObservation) {
 // the epoch advances and outputs go neutral, so a command built before the
 // loss never drives after the feedback returns.
 // REQ-SAFE-22, REQ-SAFE-18
-TEST(Gateway, EveryDeviceAtTheTimeoutIsTotalLoss) {
-  FakeBackend backend;
-  const auto config = SwerveConfig(true);
-  Gateway g{config, backend, 1};
+TEST_F(SwerveGatewayTest, EveryDeviceAtTheTimeoutIsTotalLoss) {
   g.Tick(1000, true);
   const auto before = Request(g);
   ASSERT_TRUE(g.Accept(before, 1, 1000));
@@ -2252,9 +2212,7 @@ TEST(Gateway, EveryDeviceAtTheTimeoutIsTotalLoss) {
 // feedback returns, still inside command_timeout_us, must not drive on that
 // pre-loss observation.
 // REQ-SAFE-18
-TEST(Gateway, TotalLossWhileInactiveAdvancesTheEpoch) {
-  FakeBackend backend;
-  Gateway g{SwerveConfig(true), backend, 1};
+TEST_F(SwerveGatewayTest, TotalLossWhileInactiveAdvancesTheEpoch) {
   g.Tick(1000, true);
   ASSERT_FALSE(g.snapshot().flags & kCommandActive);
   const auto before = Request(g);
@@ -2270,48 +2228,46 @@ TEST(Gateway, TotalLossWhileInactiveAdvancesTheEpoch) {
   EXPECT_TRUE(g.Accept(Request(g), 2, 11000));
 }
 
+void ExpectCurrentNeutralExemptWhileFaulted(Gateway& g, FakeBackend& backend,
+                                            uint64_t& seq, uint64_t now) {
+  const int applied_before = backend.applied;
+  const auto neutral = AllMotorsNeutral(Request(g));
+  ASSERT_EQ(neutral.epoch, g.snapshot().epoch);
+  for (int i = 0; i < 3; ++i) {
+    EXPECT_FALSE(g.Accept(neutral, seq++, now));
+  }
+  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 0u);
+  EXPECT_FALSE(g.Accept(Request(g), seq++, now));
+  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 1u);
+  auto misidentified = neutral;
+  ++misidentified.config_id;
+  EXPECT_FALSE(g.Accept(misidentified, seq++, now));
+  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 2u);
+  const uint64_t timeout = SwerveConfig().command_timeout_us;
+  EXPECT_FALSE(g.Accept(neutral, seq++, now + timeout - 1));
+  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 2u);
+  EXPECT_FALSE(g.Accept(neutral, seq++, now + timeout));
+  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 3u);
+  auto miscounted = neutral;
+  --miscounted.count;
+  EXPECT_FALSE(g.Accept(miscounted, seq++, now));
+  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 4u);
+  EXPECT_EQ(backend.applied, applied_before);
+}
+
 // During total loss every node flushes neutral (its State carries
 // kHardwareFault, so robot_enabled is false) and the bridge keeps forwarding
 // that merge, stamped with the loss's own epoch. Refusing it is the gate
 // working, as while disabled, so it is not counted; a command of the same
 // epoch that drives an output is still refused and counted.
 // REQ-SAFE-17
-TEST(Gateway, NeutralRefusedDuringTotalLossIsNotARejection) {
-  FakeBackend backend;
-  Gateway g{SwerveConfig(true), backend, 1};
+TEST_F(SwerveGatewayTest, NeutralRefusedDuringTotalLossIsNotARejection) {
   g.Tick(1000, true);
   backend.healthy = false;
   g.Tick(6000, true);
   ASSERT_TRUE(g.snapshot().flags & kHardwareFault);
-  const auto neutral = AllMotorsNeutral(Request(g));
-  ASSERT_EQ(neutral.epoch, g.snapshot().epoch);
-  for (uint64_t sequence = 1; sequence <= 3; ++sequence) {
-    EXPECT_FALSE(g.Accept(neutral, sequence, 6000));
-  }
-  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 0u);
-  EXPECT_FALSE(g.Accept(Request(g), 4, 6000));
-  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 1u);
-  // The exemption is for the bridge's own neutral: one that fails an
-  // identity check still counts.
-  auto misidentified = neutral;
-  ++misidentified.config_id;
-  EXPECT_FALSE(g.Accept(misidentified, 5, 6000));
-  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 2u);
-  // Nor is a neutral that is not current: its observation is current one
-  // microsecond inside command_timeout_us and expired at it, and one of
-  // another motor count matches no configuration. (No sequence is old here:
-  // the loss's new epoch forgot the last accepted one, and none is accepted
-  // during the loss.)
-  const uint64_t timeout = SwerveConfig().command_timeout_us;
-  EXPECT_FALSE(g.Accept(neutral, 6, 6000 + timeout - 1));
-  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 2u);
-  EXPECT_FALSE(g.Accept(neutral, 7, 6000 + timeout));
-  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 3u);
-  auto miscounted = neutral;
-  --miscounted.count;
-  EXPECT_FALSE(g.Accept(miscounted, 8, 6000));
-  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 4u);
-  EXPECT_EQ(backend.applied, 0);
+  uint64_t seq = 1;
+  ExpectCurrentNeutralExemptWhileFaulted(g, backend, seq, 6000);
 }
 
 // While enabled and faulted (e.g. after consecutive global apply failures
@@ -2320,9 +2276,7 @@ TEST(Gateway, NeutralRefusedDuringTotalLossIsNotARejection) {
 // current neutrals is the gate working and must not inflate
 // rejected_command_count; a driving or misidentified command still counts.
 // REQ-OPS-20, REQ-SAFE-17
-TEST(Gateway, NeutralRefusedWhileFaultedIsNotARejection) {
-  FakeBackend backend;
-  Gateway g{SwerveConfig(true), backend, 1};
+TEST_F(SwerveGatewayTest, NeutralRefusedWhileFaultedIsNotARejection) {
   g.Tick(1000, true);
   backend.apply_ok = false;
   uint64_t seq = 1;
@@ -2336,36 +2290,7 @@ TEST(Gateway, NeutralRefusedWhileFaultedIsNotARejection) {
   ASSERT_EQ(g.snapshot().counters.apply_failure_count,
             Gateway::kConsecutiveApplyFailureLimit);
   ASSERT_EQ(g.snapshot().counters.rejected_command_count, 0u);
-
-  const int applied_before = backend.applied;
-  const auto neutral = AllMotorsNeutral(Request(g));
-  ASSERT_EQ(neutral.epoch, g.snapshot().epoch);
-  for (int i = 0; i < 3; ++i) {
-    EXPECT_FALSE(g.Accept(neutral, seq++, now));
-  }
-  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 0u);
-
-  // Driving or misidentified commands while faulted still count as rejections.
-  EXPECT_FALSE(g.Accept(Request(g), seq++, now));
-  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 1u);
-  auto misidentified = neutral;
-  ++misidentified.config_id;
-  EXPECT_FALSE(g.Accept(misidentified, seq++, now));
-  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 2u);
-  // So does a neutral that is not current: expired at command_timeout_us
-  // (current one microsecond inside it), or of another motor count. (No
-  // sequence is old here: the fault's new epoch forgot the last accepted
-  // one, and none is accepted while faulted.)
-  const uint64_t timeout = SwerveConfig().command_timeout_us;
-  EXPECT_FALSE(g.Accept(neutral, seq++, now + timeout - 1));
-  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 2u);
-  EXPECT_FALSE(g.Accept(neutral, seq++, now + timeout));
-  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 3u);
-  auto miscounted = neutral;
-  --miscounted.count;
-  EXPECT_FALSE(g.Accept(miscounted, seq++, now));
-  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 4u);
-  EXPECT_EQ(backend.applied, applied_before);
+  ExpectCurrentNeutralExemptWhileFaulted(g, backend, seq, now);
 }
 
 // While a configure is in progress, enabled or not, the gateway takes no
@@ -2434,15 +2359,9 @@ TEST(Gateway, NeutralRefusedWhileUnconfiguredIsNotARejection) {
 // State applies them as sent.
 // REQ-SAFE-18, REQ-SAFE-22
 TEST(Gateway, ACommandObservingTotalLossDrivesNoOutputAfterIt) {
-  auto config = SwerveConfig(true);
-  config.digital_outputs.push_back({40, "solenoid", 1});
-  config.pwm_outputs.push_back({41, "servo", 0});
+  const auto config = WithSolenoidAndServo();
   const auto with_outputs = [](Command c) {
-    c.digital_output_count = 1;
-    c.digital_outputs[0] = {40, true};
-    c.pwm_output_count = 1;
-    c.pwm_outputs[0] = {41, PwmMode::kPulse, 0.5};
-    return c;
+    return WithOutputs(c, true, PwmMode::kPulse, 0.5);
   };
   FakeBackend backend;
   Gateway g{config, backend, 1};
@@ -2491,9 +2410,7 @@ TEST(Gateway, ACommandObservingTotalLossDrivesNoOutputAfterIt) {
 // holds the digital and PWM outputs: the hold may not depend on the backend
 // also marking every sample invalid.
 // REQ-SAFE-22
-TEST(Gateway, ACommandObservingAFailedReadHoldsAValidMotor) {
-  FakeBackend backend;
-  Gateway g{SwerveConfig(true), backend, 1};
+TEST_F(SwerveGatewayTest, ACommandObservingAFailedReadHoldsAValidMotor) {
   g.Tick(1000, true);
   backend.read_fails = true;
   g.Tick(6000, true);
@@ -2570,20 +2487,14 @@ TEST(Gateway, EverySampleMaskedIsTotalLoss) {
 // whole command before anything applies, and each refusal is counted.
 // REQ-SAFE-17
 TEST(Gateway, RejectsWholeTransactionBeforeApplyingAnyMotor) {
-  auto config = SwerveConfig(true);
-  config.digital_outputs.push_back({40, "solenoid", 1});
-  config.pwm_outputs.push_back({41, "servo", 0});
+  const auto config = WithSolenoidAndServo();
   FakeBackend backend;
   Gateway g{config, backend, 1};
   g.Tick(1000, true);
   constexpr uint64_t kCases = 10;
   for (uint64_t invalid = 0; invalid < kCases; ++invalid) {
     SCOPED_TRACE(invalid);
-    auto c = Request(g);
-    c.digital_output_count = 1;
-    c.digital_outputs[0] = {40, false};
-    c.pwm_output_count = 1;
-    c.pwm_outputs[0] = {41, PwmMode::kOff, 0.0};
+    auto c = WithOutputs(Request(g), false, PwmMode::kOff);
     auto& m = c.motors[c.count - 1];
     if (invalid == 0) m.id = 65535;
     if (invalid == 1) m.id = c.motors[0].id;
@@ -2603,9 +2514,7 @@ TEST(Gateway, RejectsWholeTransactionBeforeApplyingAnyMotor) {
   EXPECT_TRUE(backend.last_pwm_outputs.empty());
 }
 // REQ-SAFE-21: outputs are neutralized before devices are reconfigured
-TEST(Gateway, NeutralizesOutputsBeforeReconfiguringDevices) {
-  FakeBackend backend;
-  Gateway g{SwerveConfig(true), backend, 1};
+TEST_F(SwerveGatewayTest, NeutralizesOutputsBeforeReconfiguringDevices) {
   g.Tick(1000, false);
   backend.events
       .clear();  // Tick neutralizes while disabled; isolate Reconfigure.
@@ -2637,9 +2546,7 @@ TEST(Gateway, NeutralizesOutputsBeforeReconfiguringDevices) {
   EXPECT_EQ(async.events[1], "begin_configure");
 }
 // REQ-SAFE-21: an identical push succeeds with no device traffic
-TEST(Gateway, RepeatedConfigurationPushIsIdempotent) {
-  FakeBackend backend;
-  Gateway g{SwerveConfig(true), backend, 1};
+TEST_F(SwerveGatewayTest, RepeatedConfigurationPushIsIdempotent) {
   g.Tick(1000, false);
   const int configures = backend.configure_calls;
   const int neutrals = backend.neutral;
@@ -2664,12 +2571,9 @@ TEST(Gateway, RepeatedConfigurationPushIsIdempotent) {
 // refused, disabled too, until PollRestore ends it. An identical push touches
 // no device, so it succeeds, enabled or not, and the restore runs on.
 // REQ-SAFE-21
-TEST(Gateway, OnlyAnIdenticalPushSucceedsWhileARestoreRuns) {
-  const auto config = SwerveConfig(true);
+TEST_F(SwerveGatewayTest, OnlyAnIdenticalPushSucceedsWhileARestoreRuns) {
   auto changed = config;
   changed.motors[0].slots[0].p = 1.0;
-  FakeBackend backend;
-  Gateway g{config, backend, 1};
   g.Tick(1000, true);
   backend.resets = {config.motors[0].id};
   backend.pending_ticks = 1;
@@ -2690,19 +2594,12 @@ TEST(Gateway, OnlyAnIdenticalPushSucceedsWhileARestoreRuns) {
   EXPECT_EQ(backend.configure_calls, configures);
   g.Tick(4000, false);  // The restore ends.
   EXPECT_EQ(g.restore_attempt_count(), 1u);
-  EXPECT_EQ(std::count_if(backend.calls.begin(), backend.calls.end(),
-                          [](const auto& call) {
-                            return call.kind ==
-                                   FakeBackend::Call::kRestoreFinished;
-                          }),
-            1);
+  EXPECT_EQ(CountFinishedRestores(backend), 1);
   EXPECT_TRUE(g.Reconfigure(changed));
   EXPECT_EQ(backend.configure_calls, configures + 1);
 }
 // REQ-SAFE-21: a config change applies only while disabled
-TEST(Gateway, ReconfigurationRequiresDisabledOperation) {
-  FakeBackend backend;
-  Gateway g{SwerveConfig(true), backend, 1};
+TEST_F(SwerveGatewayTest, ReconfigurationRequiresDisabledOperation) {
   g.Tick(1000, true);  // Enabled: hardware configuration is refused.
   auto changed = SwerveConfig(true);
   changed.motors[0].slots[0].p = 1.0;
@@ -2726,10 +2623,8 @@ TEST(Gateway, ReconfigurationRequiresDisabledOperation) {
 }
 // REQ-SAFE-23: only consecutive global apply failures latch a fault (a
 // successful apply restarts the count), and re-enable clears it
-TEST(Gateway, ApplyFailureRetriesThenLatchesAndReenableClears) {
+TEST_F(SwerveGatewayTest, ApplyFailureRetriesThenLatchesAndReenableClears) {
   constexpr uint32_t kLimit = Gateway::kConsecutiveApplyFailureLimit;
-  FakeBackend backend;
-  Gateway g{SwerveConfig(true), backend, 1};
   g.Tick(1000, true);
   uint32_t sequence = 0;
   // One short of the limit, a success, then one short again: never latched.
@@ -2759,9 +2654,7 @@ TEST(Gateway, ApplyFailureRetriesThenLatchesAndReenableClears) {
 // REQ-SAFE-18: a backend stop (a global apply failure) advances the epoch, so
 // a command built before it never actuates once the backend applies again;
 // only a command built on the new epoch does.
-TEST(Gateway, ABackendStopRefusesACommandBuiltBeforeIt) {
-  FakeBackend backend;
-  Gateway g{SwerveConfig(true), backend, 1};
+TEST_F(SwerveGatewayTest, ABackendStopRefusesACommandBuiltBeforeIt) {
   g.Tick(1000, true);
   const auto before = Request(g);
   ASSERT_TRUE(g.Accept(before, 1, 1000));
@@ -3379,12 +3272,7 @@ TEST(ConfigWire, RejectsUnboundedChunkMetadataAndRecovers) {
         noexcept(assembler.AddChunk(std::span<const uint8_t>{}, error)));
     EXPECT_EQ(assembler.AddChunk(bad_chunk, error),
               ConfigAssembler::Status::kInvalidChunk);
-    for (std::size_t i = 0; i < chunks.size(); ++i) {
-      EXPECT_EQ(assembler.AddChunk(chunks[i], error),
-                i + 1 == chunks.size() ? ConfigAssembler::Status::kComplete
-                                       : ConfigAssembler::Status::kIncomplete);
-    }
-    EXPECT_EQ(assembler.config(), config);
+    ExpectAssembles(assembler, chunks, config);
   }
 }
 
@@ -3434,14 +3322,7 @@ TEST(ConfigWire, RefusesAConsistentTransferPastTheCeilingsAndRecovers) {
       EncodeConfigChunkHeader(header, chunk.data());
       EXPECT_EQ(assembler.AddChunk(chunk, error),
                 ConfigAssembler::Status::kInvalidChunk);
-      const auto chunks = CreateConfigChunks(config);
-      for (std::size_t i = 0; i < chunks.size(); ++i) {
-        EXPECT_EQ(assembler.AddChunk(chunks[i], error),
-                  i + 1 == chunks.size() ? ConfigAssembler::Status::kComplete
-                                         : ConfigAssembler::Status::kIncomplete)
-            << error;
-      }
-      EXPECT_EQ(assembler.config(), config);
+      ExpectAssembles(assembler, CreateConfigChunks(config), config);
     }
   }
 }
@@ -3507,12 +3388,7 @@ TEST(ConfigWire, RejectsChangedTransferTotalsAndRecovers) {
 
     EXPECT_EQ(assembler.AddChunk(changed, error),
               ConfigAssembler::Status::kInvalidChunk);
-    for (std::size_t i = 0; i < chunks.size(); ++i) {
-      EXPECT_EQ(assembler.AddChunk(chunks[i], error),
-                i + 1 == chunks.size() ? ConfigAssembler::Status::kComplete
-                                       : ConfigAssembler::Status::kIncomplete);
-    }
-    EXPECT_EQ(assembler.config(), config);
+    ExpectAssembles(assembler, chunks, config);
   }
 }
 
@@ -4189,10 +4065,7 @@ TEST(Gateway, RestoredCANcoderIsInvalidInTheTickItsRestoreEnds) {
   EXPECT_FALSE(g.snapshot().sensors[encoder].valid);
   backend.calls.clear();
   g.Tick(3000, true);  // The restore ends, in a State read before it did.
-  ASSERT_TRUE(std::any_of(
-      backend.calls.begin(), backend.calls.end(), [](const auto& call) {
-        return call.kind == FakeBackend::Call::kRestoreFinished;
-      }));
+  ASSERT_GT(CountFinishedRestores(backend), 0);
   auto s = g.snapshot();
   EXPECT_FALSE(s.sensors[encoder].valid);
   EXPECT_FALSE(s.motors[steer].valid);
@@ -4212,10 +4085,7 @@ TEST(Gateway, RestoredCANcoderIsInvalidInTheTickItsRestoreEnds) {
 // Tick without an accepted command refreshes neutral until a fresh command
 // supersedes it, matching the disabled and unhealthy paths.
 // REQ-SAFE-17
-TEST(Gateway, WatchdogNeutralRefreshesEveryTickUntilFreshCommand) {
-  FakeBackend backend;
-  const auto config = SwerveConfig(true);
-  Gateway g{config, backend, 1};
+TEST_F(SwerveGatewayTest, WatchdogNeutralRefreshesEveryTickUntilFreshCommand) {
   g.Tick(1000, true);
   ASSERT_TRUE(g.Accept(Request(g), 1, 1000));
   g.Tick(6000, true);
@@ -4264,12 +4134,7 @@ TEST(Gateway, PhysicsResetRestartsTheFrameAndRejectsOldDemand) {
   Gateway gateway{SwerveConfig(true), backend, 1};
   gateway.Tick(1000, true);
   for (uint64_t now = 6000; now <= 101000; now += 5000) {
-    auto command = Request(gateway);
-    for (std::size_t i = 0; i < command.count; ++i) {
-      command.motors[i].mode = Mode::kDutyCycle;
-      command.motors[i].demand = 0.2;
-    }
-    ASSERT_TRUE(gateway.Accept(command, now, now));
+    ASSERT_TRUE(gateway.Accept(DutyCommand(gateway), now, now));
     gateway.Tick(now, true);
   }
   const auto stale = Request(gateway);
@@ -4798,15 +4663,9 @@ TEST(Gateway, RotorPositionJumpBoundRunsFromTheEarlierTickToThisRead) {
 // REQ-CONTRACT-32
 TEST(Gateway, InvalidSamplesCarryZeroMeasurements) {
   const auto config = SwerveConfig(true);
-  const auto index_of = [&config](uint16_t id) {
-    for (std::size_t i = 0; i < config.motors.size(); ++i) {
-      if (config.motors[i].id == id) return i;
-    }
-    return config.motors.size();
-  };
-  const auto aged = index_of(1);    // back_left_drive
-  const auto masked = index_of(4);  // back_right_drive
-  const auto valid = index_of(8);   // front_left_drive
+  const auto aged = FindMotor(config, 1);    // back_left_drive
+  const auto masked = FindMotor(config, 4);  // back_right_drive
+  const auto valid = FindMotor(config, 8);   // front_left_drive
   std::size_t gyro = 0;
   while (config.sensors[gyro].kind != SensorKind::kPigeon2) ++gyro;
   FakeBackend backend;
@@ -4883,9 +4742,7 @@ TEST(Gateway, FailedDeviceConfigureAndRestoreLeaveOthersDriving) {
   Gateway g{config, backend, 1};
   g.Tick(1000, true);
   ASSERT_TRUE(g.configured());
-  auto command = Request(g);
-  for (std::size_t i = 0; i < command.count; ++i)
-    command.motors[i] = {config.motors[i].id, Mode::kDutyCycle, 0, 0.2};
+  auto command = DutyCommand(g);
   ASSERT_TRUE(g.Accept(command, 1, 1000));
   EXPECT_EQ(backend.last_requests[0].mode, Mode::kNeutral);
   EXPECT_EQ(backend.last_requests[1].mode, Mode::kDutyCycle);
@@ -4916,21 +4773,13 @@ TEST(Gateway, FailedDeviceConfigureAndRestoreLeaveOthersDriving) {
 // REQ-SAFE-23: a device-local apply failure neutralizes only its motor chain
 TEST(Gateway, DeviceLocalApplyFailureIsolatesOnlyThatChain) {
   FakeBackend backend;
-  auto config = SwerveConfig(true);
+  auto config = WithSolenoidAndServo();
   config.motors[1].master_id = config.motors[0].id;
-  config.digital_outputs.push_back({40, "solenoid", 1});
-  config.pwm_outputs.push_back({41, "servo", 0});
   const auto failed_id = config.motors[0].id;
   Gateway g{config, backend, 1};
   const auto command_at = [&](uint64_t now) {
-    auto c = Request(g);
+    auto c = WithOutputs(DutyCommand(g), true, PwmMode::kPulse, 0.5);
     c.observed_time_us = now;
-    for (std::size_t i = 0; i < c.count; ++i)
-      c.motors[i] = {config.motors[i].id, Mode::kDutyCycle, 0, 0.2};
-    c.digital_output_count = 1;
-    c.digital_outputs[0] = {40, true};
-    c.pwm_output_count = 1;
-    c.pwm_outputs[0] = {41, PwmMode::kPulse, 0.5};
     return c;
   };
   const auto expect_isolated = [&](const char* phase) {
@@ -5097,10 +4946,7 @@ TEST(Gateway, RepeatedSendFailureRetriesAtTheRestoreBackoffRate) {
       g.Tick(now, true);
       if (g.restore_attempt_count() != restores) starts.push_back(now);
       if (g.snapshot().motors[0].valid) ++valid_states;
-      auto c = Request(g);
-      for (std::size_t i = 0; i < c.count; ++i)
-        c.motors[i] = {config.motors[i].id, Mode::kDutyCycle, 0, 0.2};
-      ASSERT_TRUE(g.Accept(c, ++sequence, now)) << now;
+      ASSERT_TRUE(g.Accept(DutyCommand(g), ++sequence, now)) << now;
       EXPECT_FALSE(g.snapshot().motors[0].valid) << now;
       for (std::size_t m = 1; m < config.motors.size(); ++m)
         ASSERT_EQ(backend.last_requests[m].mode, Mode::kDutyCycle) << now;
@@ -5135,10 +4981,7 @@ uint64_t FailSendsUntil(Gateway& g, FakeBackend& backend, uint16_t failing,
   backend.failing_motors = {failing};
   for (; now <= until; now += 5000) {
     g.Tick(now, true);
-    auto c = Request(g);
-    for (std::size_t i = 0; i < c.count; ++i)
-      c.motors[i] = {c.motors[i].id, Mode::kDutyCycle, 0, 0.2};
-    EXPECT_TRUE(g.Accept(c, ++sequence, now)) << now;
+    EXPECT_TRUE(g.Accept(DutyCommand(g), ++sequence, now)) << now;
   }
   backend.failing_motors.clear();
   return now;
@@ -5164,21 +5007,16 @@ TEST(Gateway, OneSendFailureLongAfterARecoveryRestoresAtOnce) {
     for (; now <= 10001000; now += 5000) {
       g.Tick(now, !disable);
       if (disable) continue;
-      auto c = Request(g);
-      for (std::size_t i = 0; i < c.count; ++i)
-        c.motors[i] = {c.motors[i].id, Mode::kNeutral, 0, 0};
-      ASSERT_TRUE(g.Accept(c, ++sequence, now)) << now;
+      ASSERT_TRUE(g.Accept(AllMotorsNeutral(Request(g)), ++sequence, now))
+          << now;
     }
     ASSERT_EQ(g.restore_attempt_count(), 5u);
     ASSERT_TRUE(g.snapshot().motors[0].valid);
 
     // One transient failure of its first driving send.
     g.Tick(now, true);
-    auto c = Request(g);
-    for (std::size_t i = 0; i < c.count; ++i)
-      c.motors[i] = {c.motors[i].id, Mode::kDutyCycle, 0, 0.2};
     backend.failing_motors = {a};
-    ASSERT_TRUE(g.Accept(c, ++sequence, now));
+    ASSERT_TRUE(g.Accept(DutyCommand(g), ++sequence, now));
     EXPECT_FALSE(g.snapshot().motors[0].valid);
     backend.failing_motors.clear();
     now += 5000;
@@ -5190,10 +5028,7 @@ TEST(Gateway, OneSendFailureLongAfterARecoveryRestoresAtOnce) {
     now += 5000;
     g.Tick(now, true);
     EXPECT_TRUE(g.snapshot().motors[0].valid);
-    c = Request(g);
-    for (std::size_t i = 0; i < c.count; ++i)
-      c.motors[i] = {c.motors[i].id, Mode::kDutyCycle, 0, 0.2};
-    ASSERT_TRUE(g.Accept(c, ++sequence, now));
+    ASSERT_TRUE(g.Accept(DutyCommand(g), ++sequence, now));
     EXPECT_EQ(backend.last_requests[0].mode, Mode::kDutyCycle);
   }
 }
@@ -5213,11 +5048,8 @@ TEST(Gateway, RepeatSendFailureWindowEndsExactlyAtItsLength) {
     Gateway g{config, backend, 1};
     uint64_t sequence = 0;
     const auto drive_failing = [&](uint64_t now) {
-      auto c = Request(g);
-      for (std::size_t i = 0; i < c.count; ++i)
-        c.motors[i] = {c.motors[i].id, Mode::kDutyCycle, 0, 0.2};
       backend.failing_motors = {a};
-      const bool accepted = g.Accept(c, ++sequence, now);
+      const bool accepted = g.Accept(DutyCommand(g), ++sequence, now);
       backend.failing_motors.clear();
       return accepted;
     };
@@ -5286,10 +5118,7 @@ TEST(Gateway, AlternatingSendFailuresBackOffUntilSustainedHealthyWindow) {
     const auto restores = g.restore_attempt_count();
     g.Tick(now, true);
     if (g.restore_attempt_count() != restores) starts.push_back(now);
-    auto c = Request(g);
-    for (std::size_t i = 0; i < c.count; ++i)
-      c.motors[i] = {c.motors[i].id, Mode::kDutyCycle, 0, 0.2};
-    ASSERT_TRUE(g.Accept(c, ++sequence, now)) << now;
+    ASSERT_TRUE(g.Accept(DutyCommand(g), ++sequence, now)) << now;
   }
   // Failure 1 at 1 ms -> restore 1 at 6 ms (ends 11 ms); 16 ms drives OK;
   // Failure 2 at 21 ms -> +250 ms -> restore 2 at 271 ms (ends 276 ms);
@@ -5309,22 +5138,14 @@ TEST(Gateway, AlternatingSendFailuresBackOffUntilSustainedHealthyWindow) {
   uint64_t now = 3826000;
   for (; now < 5821000; now += 5000) {
     g.Tick(now, true);
-    auto c = Request(g);
-    for (std::size_t i = 0; i < c.count; ++i)
-      c.motors[i] = {c.motors[i].id, Mode::kDutyCycle, 0, 0.2};
-    ASSERT_TRUE(g.Accept(c, ++sequence, now)) << now;
+    ASSERT_TRUE(g.Accept(DutyCommand(g), ++sequence, now)) << now;
   }
   ASSERT_EQ(now, 5821000u);
   g.Tick(now, true);
   ASSERT_EQ(g.restore_attempt_count(), 5u);
   ASSERT_TRUE(g.snapshot().motors[0].valid);
   backend.failing_motors = {backend.motor};
-  {
-    auto c = Request(g);
-    for (std::size_t i = 0; i < c.count; ++i)
-      c.motors[i] = {c.motors[i].id, Mode::kDutyCycle, 0, 0.2};
-    ASSERT_TRUE(g.Accept(c, ++sequence, now));
-  }
+  ASSERT_TRUE(g.Accept(DutyCommand(g), ++sequence, now));
   backend.failing_motors.clear();
   now += 5000;
   g.Tick(now, true);
@@ -5367,10 +5188,7 @@ TEST(Gateway, RepeatedRapidResetsBackOffAfterImmediateFirstRestore) {
       const auto restores = g.restore_attempt_count();
       g.Tick(now, true);
       if (g.restore_attempt_count() != restores) starts.push_back(now);
-      auto c = Request(g);
-      for (std::size_t i = 0; i < c.count; ++i)
-        c.motors[i] = {c.motors[i].id, Mode::kDutyCycle, 0, 0.2};
-      ASSERT_TRUE(g.Accept(c, ++sequence, now)) << now;
+      ASSERT_TRUE(g.Accept(DutyCommand(g), ++sequence, now)) << now;
       EXPECT_EQ(backend.last_requests[1].mode, Mode::kDutyCycle) << now;
     }
     EXPECT_EQ(starts,
@@ -5458,10 +5276,7 @@ TEST(Gateway, EachDeviceKeepsItsOwnRestoreBackoff) {
     if (g.restore_attempt_count() != restores)
       starts.emplace_back(now, backend.restoring_ids);
     if (now >= 1266000) EXPECT_TRUE(g.snapshot().motors[steer].valid) << now;
-    auto c = Request(g);
-    for (std::size_t i = 0; i < c.count; ++i)
-      c.motors[i] = {c.motors[i].id, Mode::kDutyCycle, 0, 0.2};
-    ASSERT_TRUE(g.Accept(c, ++sequence, now)) << now;
+    ASSERT_TRUE(g.Accept(DutyCommand(g), ++sequence, now)) << now;
     if (now >= 1266000) {
       EXPECT_EQ(backend.last_requests[steer].mode, Mode::kDutyCycle) << now;
     }
@@ -5503,18 +5318,12 @@ TEST(Gateway, EveryMotorOrOutputApplyFailureStillLatches) {
 }
 
 // REQ-SAFE-23: a global apply failure latches even while a chain is isolated
-TEST(Gateway, GlobalFailureDuringIsolationStillLatches) {
-  FakeBackend backend;
-  const auto config = SwerveConfig(true);
-  Gateway g{config, backend, 1};
+TEST_F(SwerveGatewayTest, GlobalFailureDuringIsolationStillLatches) {
   g.Tick(1000, true);
   backend.failing_motors = {config.motors[0].id};
   backend.fail_all_after_neutral = true;
   for (uint32_t i = 0; i < Gateway::kConsecutiveApplyFailureLimit; ++i) {
-    auto command = Request(g);
-    for (std::size_t m = 0; m < command.count; ++m)
-      command.motors[m] = {config.motors[m].id, Mode::kDutyCycle, 0, 0.2};
-    EXPECT_FALSE(g.Accept(command, i + 1, 1000));
+    EXPECT_FALSE(g.Accept(DutyCommand(g), i + 1, 1000));
   }
   EXPECT_TRUE(g.snapshot().flags & kHardwareFault);
   EXPECT_FALSE(g.snapshot().flags & kCommandActive);
@@ -5540,9 +5349,7 @@ TEST(Gateway, RemoteSensorResetIsolatesItsMotorAndFollower) {
   backend.pending_ticks = 10;
   Gateway g{config, backend, 1};
   g.Tick(1000, true);
-  auto command = Request(g);
-  for (std::size_t i = 0; i < command.count; ++i)
-    command.motors[i] = {config.motors[i].id, Mode::kDutyCycle, 0, 0.2};
+  const auto command = DutyCommand(g);
   ASSERT_TRUE(g.Accept(command, 1, 1000));
   backend.resets = {config.motors[index].feedback_sensor_id};
   g.Tick(2000, true);
@@ -5763,12 +5570,8 @@ TEST(ConfigWire, PersistenceValidatesCrcAndAssemblerResetsAfterCompletion) {
   auto chunks = CreateConfigChunks(config, 200);
   ASSERT_GT(chunks.size(), 1u);
   ConfigAssembler assembler;
+  ExpectAssembles(assembler, chunks, config);
   std::string error;
-  for (std::size_t i = 0; i < chunks.size(); ++i) {
-    EXPECT_EQ(assembler.AddChunk(chunks[i], error),
-              i + 1 == chunks.size() ? ConfigAssembler::Status::kComplete
-                                     : ConfigAssembler::Status::kIncomplete);
-  }
   EXPECT_EQ(assembler.AddChunk(chunks[0], error),
             ConfigAssembler::Status::kIncomplete);
 }
@@ -5849,22 +5652,12 @@ TEST(ConfigWire, RefusalsPreserveHeaderConfigIdAndRejectIdMismatch) {
     }
     ConfigAssembler assembler;
     std::string error;
-    for (std::size_t i = 0; i < chunks.size(); ++i) {
-      EXPECT_EQ(assembler.AddChunk(chunks[i], error),
-                i + 1 == chunks.size()
-                    ? ConfigAssembler::Status::kMalformedConfig
-                    : ConfigAssembler::Status::kIncomplete);
-    }
+    ExpectFinalChunkStatus(assembler, chunks,
+                           ConfigAssembler::Status::kMalformedConfig, error);
     EXPECT_EQ(assembler.config_id(), wrong_id);
     EXPECT_FALSE(error.empty());
     // Assembly state was cleared, so a valid transfer completes cleanly next.
-    const auto good_chunks = CreateConfigChunks(valid, 200);
-    for (std::size_t i = 0; i < good_chunks.size(); ++i) {
-      EXPECT_EQ(assembler.AddChunk(good_chunks[i], error),
-                i + 1 == good_chunks.size()
-                    ? ConfigAssembler::Status::kComplete
-                    : ConfigAssembler::Status::kIncomplete);
-    }
+    ExpectAssembles(assembler, CreateConfigChunks(valid, 200), valid);
     EXPECT_EQ(assembler.config_id(), valid_id);
   }
 
@@ -5872,11 +5665,7 @@ TEST(ConfigWire, RefusalsPreserveHeaderConfigIdAndRejectIdMismatch) {
   // even when hdr.config_id == 0 (0 must never match 0).
   {
     Config invalid;
-    MotorConfig motor;
-    motor.id = 1;
-    motor.name = "bad_motor";
-    motor.can_id = 1;
-    motor.bus = "rio";
+    MotorConfig motor = MakeMotor(1, "bad_motor", 1);
     motor.max_voltage = -1.0;
     invalid.motors.push_back(motor);
     ASSERT_EQ(TryConfigurationId(invalid), 0u);
@@ -5903,11 +5692,8 @@ TEST(ConfigWire, RefusalsPreserveHeaderConfigIdAndRejectIdMismatch) {
     chunks.front().back() ^= 0xFF;
     ConfigAssembler assembler;
     std::string error;
-    for (std::size_t i = 0; i < chunks.size(); ++i) {
-      EXPECT_EQ(assembler.AddChunk(chunks[i], error),
-                i + 1 == chunks.size() ? ConfigAssembler::Status::kCrcMismatch
-                                       : ConfigAssembler::Status::kIncomplete);
-    }
+    ExpectFinalChunkStatus(assembler, chunks,
+                           ConfigAssembler::Status::kCrcMismatch, error);
     EXPECT_EQ(assembler.config_id(), valid_id);
   }
 
@@ -5930,15 +5716,10 @@ TEST(ConfigWire, RefusalsPreserveHeaderConfigIdAndRejectIdMismatch) {
     ceiling.motors[0].stator_limit_a = 200.0;
     const uint64_t ceiling_id = ConfigurationId(ceiling);
     ASSERT_NE(ceiling_id, 0u);
-    const auto chunks = CreateConfigChunks(ceiling, 200);
     ConfigAssembler assembler;
     std::string error;
-    for (std::size_t i = 0; i < chunks.size(); ++i) {
-      EXPECT_EQ(assembler.AddChunk(chunks[i], error),
-                i + 1 == chunks.size()
-                    ? ConfigAssembler::Status::kCeilingExceeded
-                    : ConfigAssembler::Status::kIncomplete);
-    }
+    ExpectFinalChunkStatus(assembler, CreateConfigChunks(ceiling, 200),
+                           ConfigAssembler::Status::kCeilingExceeded, error);
     EXPECT_EQ(assembler.config_id(), ceiling_id);
   }
 
@@ -5958,11 +5739,7 @@ TEST(ConfigWire, RefusalsPreserveHeaderConfigIdAndRejectIdMismatch) {
     EXPECT_EQ(assembler.AddChunk(bad_meta, error),
               ConfigAssembler::Status::kInvalidChunk);
     EXPECT_EQ(assembler.config_id(), valid_id);
-    for (std::size_t i = 0; i < chunks.size(); ++i) {
-      EXPECT_EQ(assembler.AddChunk(chunks[i], error),
-                i + 1 == chunks.size() ? ConfigAssembler::Status::kComplete
-                                       : ConfigAssembler::Status::kIncomplete);
-    }
+    ExpectAssembles(assembler, chunks, valid);
     EXPECT_EQ(assembler.config_id(), valid_id);
   }
 
@@ -5982,11 +5759,7 @@ TEST(ConfigWire, RefusalsPreserveHeaderConfigIdAndRejectIdMismatch) {
               ConfigAssembler::Status::kInvalidChunk);
     EXPECT_EQ(assembler.config_id(), 0u);
     // Remaining chunks of the in-progress transfer still complete it.
-    for (std::size_t i = 1; i < chunks.size(); ++i) {
-      EXPECT_EQ(assembler.AddChunk(chunks[i], error),
-                i + 1 == chunks.size() ? ConfigAssembler::Status::kComplete
-                                       : ConfigAssembler::Status::kIncomplete);
-    }
+    ExpectAssembles(assembler, chunks, valid, /*start=*/1);
     EXPECT_EQ(assembler.config_id(), valid_id);
     assembler.Reset();
     EXPECT_EQ(assembler.config_id(), 0u);
@@ -6077,9 +5850,7 @@ TEST(Gateway,
 // age is measured on a clock that went back. At the acceptance instant the
 // command stays in force.
 // REQ-SAFE-18
-TEST(Gateway, ATickBehindTheCommandsAcceptanceExpiresIt) {
-  FakeBackend backend;
-  Gateway g{SwerveConfig(true), backend, 1};
+TEST_F(SwerveGatewayTest, ATickBehindTheCommandsAcceptanceExpiresIt) {
   g.Tick(1000, true);
   ASSERT_TRUE(g.Accept(Request(g), 1, 5000));
   g.Tick(5000, true);
@@ -6098,12 +5869,10 @@ TEST(Gateway, ATickBehindTheCommandsAcceptanceExpiresIt) {
 // not carry over: a later device-local apply failure on a healthy motor
 // starts its first restore immediately instead of waiting up to 2 s.
 // REQ-SAFE-23, REQ-SAFE-24
-TEST(Gateway, DeviceLocalIsolationDoesNotInheritStaleRestoreBackoff) {
-  FakeBackend backend;
-  const auto config = SwerveConfig(true);
+TEST_F(SwerveGatewayTest,
+       DeviceLocalIsolationDoesNotInheritStaleRestoreBackoff) {
   const uint16_t motor0 = config.motors[0].id;
   const uint16_t motor1 = config.motors[1].id;
-  Gateway g{config, backend, 1};
 
   // Drive restore backoff up to kRestoreMaxBackoffUs (2 s) on motor0, then let
   // motor0 recover so unavailable_ becomes empty.
@@ -6144,13 +5913,10 @@ TEST(Gateway, DeviceLocalIsolationDoesNotInheritStaleRestoreBackoff) {
 // the in-flight restore finishes instead of being pushed behind the offline
 // device's 2 s backoff.
 // REQ-SAFE-23, REQ-SAFE-24
-TEST(Gateway,
-     PendingRestoreCompletionDoesNotPushNewlyResetDeviceBehindBackoff) {
-  FakeBackend backend;
-  const auto config = SwerveConfig(true);
+TEST_F(SwerveGatewayTest,
+       PendingRestoreCompletionDoesNotPushNewlyResetDeviceBehindBackoff) {
   const uint16_t motor0 = config.motors[0].id;
   const uint16_t motor1 = config.motors[1].id;
-  Gateway g{config, backend, 1};
 
   uint64_t now = 1000;
   g.Tick(now, true);
@@ -6245,15 +6011,8 @@ TEST(Gateway, InvalidFollowerFeedbackNeutralizesOnlyFollowerUntilPostRecovery) {
                      : "follower remote CANcoder aged");
     Config config;
     config.commissioned = true;
-    MotorConfig master;
-    master.id = 1;
-    master.name = "master";
-    master.can_id = 1;
-    master.max_velocity_rps = 20;
-    MotorConfig follower = master;
-    follower.id = 2;
-    follower.name = "follower";
-    follower.can_id = 2;
+    MotorConfig master = MakeMotor(1, "master", 1);
+    MotorConfig follower = MakeMotor(2, "follower", 2);
     follower.master_id = master.id;
     if (fault == Fault::kAgedRemoteCANcoder) {
       config.sensors.push_back(
@@ -6337,27 +6096,12 @@ TEST(Gateway,
   config.commissioned = true;
   config.sensors.push_back(
       {10, "master_enc", SensorKind::kCANcoder, 10, "rio"});
-  MotorConfig master;
-  master.id = 1;
-  master.name = "master";
-  master.can_id = 1;
+  MotorConfig master = MakeMotor(1, "master", 1);
   master.feedback = Feedback::kRemoteCANcoder;
   master.feedback_sensor_id = 10;
-  master.max_velocity_rps = 20;
-  MotorConfig follower;
-  follower.id = 2;
-  follower.name = "follower";
-  follower.can_id = 2;
-  follower.feedback = Feedback::kRotor;
+  MotorConfig follower = MakeMotor(2, "follower", 2);
   follower.master_id = master.id;
-  follower.max_velocity_rps = 20;
-  MotorConfig other;
-  other.id = 3;
-  other.name = "other";
-  other.can_id = 3;
-  other.feedback = Feedback::kRotor;
-  other.max_velocity_rps = 20;
-  config.motors = {master, follower, other};
+  config.motors = {master, follower, MakeMotor(3, "other", 3)};
   ASSERT_NO_THROW(Validate(config));
 
   FakeBackend backend;
@@ -6427,20 +6171,10 @@ TEST(Gateway, BackendReadOmittingRemoteCANcoderNeutralizesMotor) {
   config.commissioned = true;
   config.sensors.push_back({10, "steer_enc", SensorKind::kCANcoder, 10, "rio"});
   config.sensors.push_back({11, "imu", SensorKind::kPigeon2, 11, "rio"});
-  MotorConfig steer;
-  steer.id = 1;
-  steer.name = "steer";
-  steer.can_id = 1;
+  MotorConfig steer = MakeMotor(1, "steer", 1);
   steer.feedback = Feedback::kRemoteCANcoder;
   steer.feedback_sensor_id = 10;
-  steer.max_velocity_rps = 20;
-  MotorConfig drive;
-  drive.id = 2;
-  drive.name = "drive";
-  drive.can_id = 2;
-  drive.feedback = Feedback::kRotor;
-  drive.max_velocity_rps = 20;
-  config.motors = {steer, drive};
+  config.motors = {steer, MakeMotor(2, "drive", 2)};
   ASSERT_NO_THROW(Validate(config));
 
   for (const auto mode : {OmittingSensorBackend::OmitMode::kZeroSensors,
@@ -6484,31 +6218,13 @@ TEST(Gateway, BackendReadOmittingRemoteCANcoderNeutralizesMotor) {
 // immediately (restore_attempt_count() == 2), and motor 1 drives again only on
 // a command observing a State read after restore 2 completes.
 // REQ-SAFE-24
-TEST(Gateway, ResetDuringPendingRestoreKeepsMotorMaskedUntilSecondRestore) {
-  const auto config = SwerveConfig(true);
+TEST_F(SwerveGatewayTest,
+       ResetDuringPendingRestoreKeepsMotorMaskedUntilSecondRestore) {
   constexpr uint16_t kResetId = 1;
-  std::size_t reset_idx = config.motors.size();
-  std::size_t other_idx = config.motors.size();
-  for (std::size_t i = 0; i < config.motors.size(); ++i) {
-    if (config.motors[i].id == kResetId) {
-      reset_idx = i;
-    } else if (other_idx == config.motors.size()) {
-      other_idx = i;
-    }
-  }
+  const std::size_t reset_idx = FindMotor(config, kResetId);
+  const std::size_t other_idx = reset_idx == 0 ? 1 : 0;
   ASSERT_LT(reset_idx, config.motors.size());
-  ASSERT_LT(other_idx, config.motors.size());
-
-  const auto finished_restores = [](const FakeBackend& b) {
-    return std::count_if(
-        b.calls.begin(), b.calls.end(), [](const FakeBackend::Call& call) {
-          return call.kind == FakeBackend::Call::kRestoreFinished;
-        });
-  };
-
-  FakeBackend backend;
   backend.pending_ticks = 2;
-  Gateway g{config, backend, 1};
   g.Tick(1000, true);
   ASSERT_TRUE(g.Accept(Request(g), 1, 1000));
   ASSERT_EQ(backend.last_requests[reset_idx].mode, Mode::kVelocity);
@@ -6529,18 +6245,18 @@ TEST(Gateway, ResetDuringPendingRestoreKeepsMotorMaskedUntilSecondRestore) {
   EXPECT_EQ(g.restore_attempt_count(), 1u);
   EXPECT_EQ(g.snapshot().counters.device_reset_count, 2u);
   EXPECT_FALSE(g.snapshot().motors[reset_idx].valid);
-  EXPECT_EQ(finished_restores(backend), 0);
+  EXPECT_EQ(CountFinishedRestores(backend), 0);
 
   // Tick 4000: restore 1 still pending (1 -> 0).
   g.Tick(4000, true);
   EXPECT_EQ(g.restore_attempt_count(), 1u);
   EXPECT_FALSE(g.snapshot().motors[reset_idx].valid);
-  EXPECT_EQ(finished_restores(backend), 0);
+  EXPECT_EQ(CountFinishedRestores(backend), 0);
 
   // Tick 5000: restore 1 finishes (0 -> -1), but motor 1 stays invalid/neutral
   // and restore 2 begins immediately.
   g.Tick(5000, true);
-  ASSERT_EQ(finished_restores(backend), 1);
+  ASSERT_EQ(CountFinishedRestores(backend), 1);
   EXPECT_EQ(g.restore_attempt_count(), 2u);
   EXPECT_EQ(backend.restoring_ids, std::vector<uint16_t>{kResetId});
   EXPECT_FALSE(g.snapshot().motors[reset_idx].valid);
@@ -6551,7 +6267,7 @@ TEST(Gateway, ResetDuringPendingRestoreKeepsMotorMaskedUntilSecondRestore) {
 
   // Tick 6000: restore 2 completes in a State read before restore 2 finished.
   g.Tick(6000, true);
-  ASSERT_EQ(finished_restores(backend), 2);
+  ASSERT_EQ(CountFinishedRestores(backend), 2);
   EXPECT_FALSE(g.snapshot().motors[reset_idx].valid);
   const auto at_restore2_end = Request(g);
   ASSERT_TRUE(g.Accept(at_restore2_end, 3, 6000));

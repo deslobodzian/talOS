@@ -111,6 +111,7 @@ cc_test(
         "//talOS/msgs:control",
         "//talOS/node:allocation_probe",
         "//talOS/node:testing",
+        "//talOS/process:test_support",
         "//talOS/schema:field_path",
         "//talOS/schema:test_messages",
         "//talOS/teleop/messages",

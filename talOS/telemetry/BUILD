@@ -267,6 +267,7 @@ cc_test(
         "//talOS/node:access",
         "//talOS/node:allocation_probe",
         "//talOS/node:testing",
+        "//talOS/process:test_support",
         "//talOS/rtms",
         "//talOS/schema:identity",
         "//talOS/schema:test_messages",

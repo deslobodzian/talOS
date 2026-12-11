@@ -41,6 +41,7 @@
 #include "talOS/hardware/sim_physics.h"
 #include "talOS/node/allocation_probe.h"
 #include "talOS/node/testing.h"
+#include "talOS/process/test_support.h"
 
 namespace talos::mechanisms {
 namespace {
@@ -51,7 +52,26 @@ using testing::DsPacket;
 using testing::PublishTarget;
 using testing::Sim;
 using testing::SimHardware;
+using testing::ThrowsContaining;
 namespace ds = driver_station;
+
+std::string MechRobotToml(std::string_view body,
+                          std::string_view robot_extra = "") {
+  return "[robot]\nperiod_us = 5000\ncommand_timeout_us = 100000\n" +
+         std::string{robot_extra} + std::string{body};
+}
+
+std::string AbsoluteMechSub(std::string_view name, int motor_can,
+                            int sensor_can, std::string_view params) {
+  const std::string n{name};
+  return "[subsystems." + n + ".motors." + n +
+         "]\ncan_id = " + std::to_string(motor_can) +
+         "\nfeedback = \"RemoteCANcoder\"\nfeedback_sensor = \"" + n +
+         "_cc\"\nposition_frame = \"absolute\"\n[subsystems." + n +
+         ".sensors." + n +
+         "_cc]\ntype = \"CANcoder\"\ncan_id = " + std::to_string(sensor_can) +
+         "\n[subsystems." + n + "." + n + "]\n" + std::string{params};
+}
 
 // Each subsystem's mechanism is named like the subsystem: [motors.<name>]
 // and the [<name>] parameter table. arm, turret and lift command a remote
@@ -189,10 +209,15 @@ max_rot = 0.75
 
 // A robot node around one PositionMechanism: its goal is the teleop lane's,
 // and with no live target it stops. With `hold_mode` a live target means
-// "hold where you are".
+// "hold where you are". Setting `clear_next` calls clear_fault() once inside
+// the next update().
 struct PositionNode {
   explicit PositionNode(Node& node) : mech{node, node.name()}, target{node} {}
   void update() {
+    if (clear_next) {
+      mech.clear_fault();
+      clear_next = false;
+    }
     if (const control::PositionTarget* t = target.get()) {
       if (hold_mode) {
         mech.hold(t->feedforward_v());
@@ -207,6 +232,7 @@ struct PositionNode {
   PositionMechanism mech;
   Target<control::PositionTarget> target;
   bool hold_mode = false;
+  bool clear_next = false;
 };
 
 // One subsystem of kRobotToml on an enabled robot. Set feedback, then
@@ -393,13 +419,8 @@ TEST(PositionMechanism, RequestOutsideUpdateThrows) {
     };
     auto sim = Sim::FromToml(kRobotToml);
     sim.add<TimerNode>("arm").call = c.call;
-    try {
-      sim.step(50ms);
-      ADD_FAILURE() << c.name << " from every() was accepted";
-    } catch (const std::logic_error& e) {
-      EXPECT_NE(std::string{e.what()}.find(kExpectedName), std::string::npos)
-          << e.what();
-    }
+    EXPECT_TRUE(ThrowsContaining<std::logic_error>([&] { sim.step(50ms); },
+                                                   kExpectedName));
   }
 
   // Subscription callback (which would act on a goal no Target selected).
@@ -422,13 +443,8 @@ TEST(PositionMechanism, RequestOutsideUpdateThrows) {
     hw.enable();
     sim.step(10ms);
     sim.publish("/test/goal", control::PositionTarget{0.2, 0.0});
-    try {
-      sim.step(10ms);
-      ADD_FAILURE() << c.name << " from a callback was accepted";
-    } catch (const std::logic_error& e) {
-      EXPECT_NE(std::string{e.what()}.find(kExpectedName), std::string::npos)
-          << e.what();
-    }
+    EXPECT_TRUE(ThrowsContaining<std::logic_error>([&] { sim.step(10ms); },
+                                                   kExpectedName));
   }
 
   // Off the loop thread while update() is running (joined before update()
@@ -565,33 +581,37 @@ TEST(PositionMechanism, OneRequestDrivesOneTick) {
 // Each bad [m] table throws at construction, naming the key.
 // REQ-SAFE-36
 TEST(PositionMechanism, BadParameterFailsConstruction) {
-  const auto toml =
-      [](const std::string& table, const std::string& motor = "") {
-        return std::string{R"(
-[robot]
-period_us = 5000
-command_timeout_us = 100000
-[subsystems.m.motors.m]
-can_id = 1
-)"} + motor + R"(
-[subsystems.m.digital_inputs.bottom]
-dio = 0
-[subsystems.m.sensors.cc]
-type = "CANcoder"
-can_id = 2
-[subsystems.m.m]
-)" + table;
-      };
-  // A valid stall-homed mechanism, less homing_v and homing_stall_us.
+  const auto toml = [](const std::string& table,
+                       const std::string& motor = "") {
+    return MechRobotToml(
+        "[subsystems.m.motors.m]\ncan_id = 1\n" + motor +
+        "[subsystems.m.digital_inputs.bottom]\ndio = 0\n"
+        "[subsystems.m.sensors.cc]\ntype = \"CANcoder\"\ncan_id = 2\n"
+        "[subsystems.m.m]\n" +
+        table);
+  };
+  // Valid bases for each homing mode so each invalid row mutates only one key.
+  const std::string stall_hdr =
+      "tolerance_rot = 0.1\nhoming = \"stall\"\nmin_rot = 0.0\nmax_rot = 1.0\n"
+      "homing_stall_rps = 0.1\n";
   const std::string stall =
-      "tolerance_rot = 0.1\nhoming = \"stall\"\nmin_rot = 0.0\n"
-      "max_rot = 1.0\nhoming_timeout_us = 500000\nhoming_stall_rps = 0.1\n"
-      "homing_stall_current_a = 20.0\nhoming_min_push_us = 50000\n"
-      "homing_min_travel_rot = 0.05\n";
+      stall_hdr +
+      "homing_timeout_us = 500000\nhoming_stall_current_a = 20.0\n"
+      "homing_min_push_us = 50000\nhoming_min_travel_rot = 0.05\n";
   const std::string ok = stall + "homing_v = -1.0\nhoming_stall_us = 50000\n";
   const std::string absolute =
       "tolerance_rot = 0.1\nhoming = \"absolute\"\nabsolute_sensor = \"cc\"\n"
       "absolute_margin_rot = 0.05\n";
+  const std::string limit_down =
+      "tolerance_rot = 0.1\nhoming = \"limit_switch\"\n"
+      "limit_switch = \"bottom\"\nmin_rot = 0.0\nmax_rot = 1.0\n"
+      "homing_v = -1.0\nhoming_timeout_us = 500000\n"
+      "homing_stall_rps = 0.1\nhoming_stall_us = 50000\n";
+  const std::string limit_up =
+      "tolerance_rot = 0.1\nhoming = \"limit_switch\"\n"
+      "limit_switch = \"bottom\"\nmin_rot = 0.0\nmax_rot = 1.0\n"
+      "homing_v = 1.0\nhome_rot = 1.0\nhoming_timeout_us = 500000\n"
+      "homing_stall_rps = 0.1\nhoming_stall_us = 50000\n";
   {
     auto sim = Sim::FromToml(toml(ok));
     EXPECT_NO_THROW(sim.add<PositionNode>("m"));
@@ -600,13 +620,8 @@ can_id = 2
                                   const std::string& config) {
     SCOPED_TRACE(key + " in:\n" + config);
     auto sim = Sim::FromToml(config);
-    try {
-      sim.add<PositionNode>("m");
-      ADD_FAILURE() << "constructed";
-    } catch (const std::invalid_argument& e) {
-      EXPECT_NE(std::string{e.what()}.find("m." + key), std::string::npos)
-          << e.what();
-    }
+    EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+        [&] { sim.add<PositionNode>("m"); }, "m." + key));
   };
   const std::vector<std::pair<std::string, std::string>> bad{
       {"tolerance_rot", "homing = \"absolute\"\nabsolute_sensor = \"cc\"\n"},
@@ -623,26 +638,20 @@ can_id = 2
       {"homing_v", stall + "homing_v = -7.0\nhoming_stall_us = 50000\n"},
       {"homing_stall_us", stall + "homing_v = -1.0\n"},
       {"homing_stall_current_a",
-       "tolerance_rot = 0.1\nhoming = \"stall\"\nmin_rot = 0.0\n"
-       "max_rot = 1.0\nhoming_timeout_us = 100000\nhoming_stall_rps = 0.1\n"
-       "homing_v = -1.0\nhoming_stall_us = 50000\n"
-       "homing_min_push_us = 50000\n"},
+       stall_hdr + "homing_timeout_us = 100000\nhoming_v = -1.0\n"
+                   "homing_stall_us = 50000\nhoming_min_push_us = 50000\n"},
       {"homing_min_push_us",
-       "tolerance_rot = 0.1\nhoming = \"stall\"\nmin_rot = 0.0\n"
-       "max_rot = 1.0\nhoming_timeout_us = 100000\nhoming_stall_rps = 0.1\n"
-       "homing_v = -1.0\nhoming_stall_us = 50000\n"
-       "homing_stall_current_a = 20.0\n"},
+       stall_hdr + "homing_timeout_us = 100000\nhoming_v = -1.0\n"
+                   "homing_stall_us = 50000\nhoming_stall_current_a = 20.0\n"},
       {"homing_timeout_us",
-       "tolerance_rot = 0.1\nhoming = \"stall\"\nmin_rot = 0.0\n"
-       "max_rot = 1.0\nhoming_stall_rps = 0.1\nhoming_v = -1.0\n"
-       "homing_stall_us = 50000\nhoming_stall_current_a = 20.0\n"
-       "homing_min_push_us = 50000\n"},
+       stall_hdr +
+           "homing_v = -1.0\nhoming_stall_us = 50000\n"
+           "homing_stall_current_a = 20.0\nhoming_min_push_us = 50000\n"},
       {"homing_timeout_us",
-       "tolerance_rot = 0.1\nhoming = \"stall\"\nmin_rot = 0.0\n"
-       "max_rot = 1.0\nhoming_timeout_us = 18446744073709552\n"
-       "homing_stall_rps = 0.1\nhoming_v = -1.0\n"
-       "homing_stall_us = 50000\nhoming_stall_current_a = 20.0\n"
-       "homing_min_push_us = 50000\nhoming_min_travel_rot = 0.05\n"},
+       stall_hdr +
+           "homing_timeout_us = 18446744073709552\nhoming_v = -1.0\n"
+           "homing_stall_us = 50000\nhoming_stall_current_a = 20.0\n"
+           "homing_min_push_us = 50000\nhoming_min_travel_rot = 0.05\n"},
       {"at_goal_debounce_us", ok + "at_goal_debounce_us = 9223372036854776\n"},
       {"gravity", ok + "gravity = \"down\"\n"},
       // A homed mechanism needs a finite travel.
@@ -677,33 +686,28 @@ can_id = 2
        "min_rot = 0.0\nmax_rot = 0.4\n"},
       // At or above the motor's stator_limit_a (80 A by default): never met.
       {"homing_stall_current_a",
-       "tolerance_rot = 0.1\nhoming = \"stall\"\nmin_rot = 0.0\n"
-       "max_rot = 1.0\nhoming_timeout_us = 500000\nhoming_stall_rps = 0.1\n"
-       "homing_v = -1.0\nhoming_stall_us = 50000\n"
-       "homing_stall_current_a = 80.0\nhoming_min_push_us = 50000\n"
-       "homing_min_travel_rot = 0.05\n"},
+       stall_hdr +
+           "homing_timeout_us = 500000\nhoming_v = -1.0\n"
+           "homing_stall_us = 50000\nhoming_stall_current_a = 80.0\n"
+           "homing_min_push_us = 50000\nhoming_min_travel_rot = 0.05\n"},
       {"homing_min_travel_rot",
-       "tolerance_rot = 0.1\nhoming = \"stall\"\nmin_rot = 0.0\n"
-       "max_rot = 1.0\nhoming_timeout_us = 500000\nhoming_stall_rps = 0.1\n"
-       "homing_v = -1.0\nhoming_stall_us = 50000\n"
-       "homing_stall_current_a = 20.0\nhoming_min_push_us = 50000\n"
-       "homing_min_travel_rot = 1.0\n"},
+       stall_hdr + "homing_timeout_us = 500000\nhoming_v = -1.0\n"
+                   "homing_stall_us = 50000\nhoming_stall_current_a = 20.0\n"
+                   "homing_min_push_us = 50000\nhoming_min_travel_rot = 1.0\n"},
       // No time left to find the stop before the timeout faults.
       {"homing_timeout_us",
-       "tolerance_rot = 0.1\nhoming = \"stall\"\nmin_rot = 0.0\n"
-       "max_rot = 1.0\nhoming_timeout_us = 100000\nhoming_stall_rps = 0.1\n"
-       "homing_v = -1.0\nhoming_stall_us = 50000\n"
-       "homing_stall_current_a = 20.0\nhoming_min_push_us = 50000\n"
-       "homing_min_travel_rot = 0.05\n"},
+       stall_hdr +
+           "homing_timeout_us = 100000\nhoming_v = -1.0\n"
+           "homing_stall_us = 50000\nhoming_stall_current_a = 20.0\n"
+           "homing_min_push_us = 50000\nhoming_min_travel_rot = 0.05\n"},
       // Large valid durations whose sum would overflow signed 64-bit ns must
       // still fail validation without signed integer overflow UB.
-      {"homing_timeout_us",
-       "tolerance_rot = 0.1\nhoming = \"stall\"\nmin_rot = 0.0\n"
-       "max_rot = 1.0\nhoming_timeout_us = 1\nhoming_stall_rps = 0.1\n"
-       "homing_v = -1.0\nhoming_stall_us = 5000000000000000\n"
-       "homing_stall_current_a = 20.0\n"
-       "homing_min_push_us = 5000000000000000\n"
-       "homing_min_travel_rot = 0.05\n"},
+      {"homing_timeout_us", stall_hdr +
+                                "homing_timeout_us = 1\nhoming_v = -1.0\n"
+                                "homing_stall_us = 5000000000000000\n"
+                                "homing_stall_current_a = 20.0\n"
+                                "homing_min_push_us = 5000000000000000\n"
+                                "homing_min_travel_rot = 0.05\n"},
       // Absolute window endpoints overflowing to +-inf are refused.
       {"absolute_offset_rot", absolute +
                                   "min_rot = 1.2e308\nmax_rot = 1.7e308\n"
@@ -711,30 +715,10 @@ can_id = 2
                                   "absolute_offset_rot = 1.5e308\n"},
       // home_margin_rot >= travel from home_rot to far limit makes stuck-switch
       // detection unreachable inside [min_rot, max_rot].
-      {"home_margin_rot",
-       "tolerance_rot = 0.1\nhoming = \"limit_switch\"\n"
-       "limit_switch = \"bottom\"\nmin_rot = 0.0\nmax_rot = 1.0\n"
-       "homing_v = -1.0\nhoming_timeout_us = 500000\n"
-       "homing_stall_rps = 0.1\nhoming_stall_us = 50000\n"
-       "home_margin_rot = 1.0\n"},
-      {"home_margin_rot",
-       "tolerance_rot = 0.1\nhoming = \"limit_switch\"\n"
-       "limit_switch = \"bottom\"\nmin_rot = 0.0\nmax_rot = 1.0\n"
-       "homing_v = -1.0\nhoming_timeout_us = 500000\n"
-       "homing_stall_rps = 0.1\nhoming_stall_us = 50000\n"
-       "home_margin_rot = 1.5\n"},
-      {"home_margin_rot",
-       "tolerance_rot = 0.1\nhoming = \"limit_switch\"\n"
-       "limit_switch = \"bottom\"\nmin_rot = 0.0\nmax_rot = 1.0\n"
-       "homing_v = 1.0\nhome_rot = 1.0\nhoming_timeout_us = 500000\n"
-       "homing_stall_rps = 0.1\nhoming_stall_us = 50000\n"
-       "home_margin_rot = 1.0\n"},
-      {"home_margin_rot",
-       "tolerance_rot = 0.1\nhoming = \"limit_switch\"\n"
-       "limit_switch = \"bottom\"\nmin_rot = 0.0\nmax_rot = 1.0\n"
-       "homing_v = 1.0\nhome_rot = 1.0\nhoming_timeout_us = 500000\n"
-       "homing_stall_rps = 0.1\nhoming_stall_us = 50000\n"
-       "home_margin_rot = 1.5\n"},
+      {"home_margin_rot", limit_down + "home_margin_rot = 1.0\n"},
+      {"home_margin_rot", limit_down + "home_margin_rot = 1.5\n"},
+      {"home_margin_rot", limit_up + "home_margin_rot = 1.0\n"},
+      {"home_margin_rot", limit_up + "home_margin_rot = 1.5\n"},
       // The gain slot indexes the motor's three slots.
       {"slot", ok + "slot = -1\n"},
       {"slot", ok + "slot = 3\n"},
@@ -747,28 +731,15 @@ can_id = 2
       {"limit_switch", ok + "limit_switch = \"bottom\"\n"},
   };
   for (const auto& [key, table] : bad) expect_refused(key, toml(table));
-  {  // home_margin_rot strictly below travel is accepted in either direction
-    auto sim = Sim::FromToml(
-        toml("tolerance_rot = 0.1\nhoming = \"limit_switch\"\n"
-             "limit_switch = \"bottom\"\nmin_rot = 0.0\nmax_rot = 1.0\n"
-             "homing_v = -1.0\nhoming_timeout_us = 500000\n"
-             "homing_stall_rps = 0.1\nhoming_stall_us = 50000\n"
-             "home_margin_rot = 0.9\n"));
-    EXPECT_NO_THROW(sim.add<PositionNode>("m"));
-  }
-  {
-    auto sim = Sim::FromToml(
-        toml("tolerance_rot = 0.1\nhoming = \"limit_switch\"\n"
-             "limit_switch = \"bottom\"\nmin_rot = 0.0\nmax_rot = 1.0\n"
-             "homing_v = 1.0\nhome_rot = 1.0\nhoming_timeout_us = 500000\n"
-             "homing_stall_rps = 0.1\nhoming_stall_us = 50000\n"
-             "home_margin_rot = 0.9\n"));
-    EXPECT_NO_THROW(sim.add<PositionNode>("m"));
-  }
-  {  // a negative ratio with the margin inside its window is accepted
-    auto sim = Sim::FromToml(toml(absolute + "min_rot = -0.4\nmax_rot = 0.4\n"
-                                             "absolute_rot_per_sensor_rot = "
-                                             "-1.0\n"));
+  // home_margin_rot strictly below travel is accepted in either direction,
+  // and a negative ratio with the margin inside its window is accepted.
+  for (const std::string& valid : {
+           limit_down + "home_margin_rot = 0.9\n",
+           limit_up + "home_margin_rot = 0.9\n",
+           absolute + "min_rot = -0.4\nmax_rot = 0.4\n"
+                      "absolute_rot_per_sensor_rot = -1.0\n",
+       }) {
+    auto sim = Sim::FromToml(toml(valid));
     EXPECT_NO_THROW(sim.add<PositionNode>("m"));
   }
   // Gravity from one source: the motor's slot g, or gravity_v, not both.
@@ -787,38 +758,24 @@ can_id = 2
 // REQ-SAFE-36
 TEST(PositionMechanism, AbsoluteMarginBoundaryIsStrict) {
   const auto build = [](double min_rot, double max_rot) {
-    auto sim = Sim::FromToml(std::string{R"(
-[robot]
-period_us = 5000
-command_timeout_us = 100000
-[subsystems.m.motors.m]
-can_id = 1
-[subsystems.m.sensors.cc]
-type = "CANcoder"
-can_id = 2
-[subsystems.m.m]
-tolerance_rot = 0.1
-homing = "absolute"
-absolute_sensor = "cc"
-absolute_margin_rot = 0.125
-)"} + "min_rot = " + std::to_string(min_rot) +
-                             "\nmax_rot = " + std::to_string(max_rot) + "\n");
+    auto sim = Sim::FromToml(MechRobotToml(
+        "[subsystems.m.motors.m]\ncan_id = 1\n"
+        "[subsystems.m.sensors.cc]\ntype = \"CANcoder\"\ncan_id = 2\n"
+        "[subsystems.m.m]\ntolerance_rot = 0.1\nhoming = \"absolute\"\n"
+        "absolute_sensor = \"cc\"\nabsolute_margin_rot = 0.125\nmin_rot = " +
+        std::to_string(min_rot) + "\nmax_rot = " + std::to_string(max_rot) +
+        "\n"));
     sim.add<PositionNode>("m");
   };
   EXPECT_NO_THROW(build(-0.25, 0.374));
   EXPECT_NO_THROW(build(-0.374, 0.25));
-  for (const auto& [min_rot, max_rot] :
+  for (const auto& bounds :
        {std::pair{-0.25, 0.375}, std::pair{-0.25, 0.376},
         std::pair{-0.375, 0.25}, std::pair{-0.376, 0.25}}) {
-    SCOPED_TRACE(std::to_string(min_rot) + " .. " + std::to_string(max_rot));
-    try {
-      build(min_rot, max_rot);
-      ADD_FAILURE() << "constructed";
-    } catch (const std::invalid_argument& e) {
-      EXPECT_NE(std::string{e.what()}.find("m.absolute_offset_rot"),
-                std::string::npos)
-          << e.what();
-    }
+    SCOPED_TRACE(std::to_string(bounds.first) + " .. " +
+                 std::to_string(bounds.second));
+    EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+        [&] { build(bounds.first, bounds.second); }, "m.absolute_offset_rot"));
   }
 }
 
@@ -1128,62 +1085,30 @@ TEST(PositionMechanism, StallHomingCountsOnlyTravelTowardHome) {
   }
   {
     SCOPED_TRACE("positive homing_v");
-    constexpr const char* kPositiveStallToml = R"(
-[robot]
-period_us = 5000
-command_timeout_us = 100000
-
-[subsystems.hood.motors.hood]
-can_id = 7
-[subsystems.hood.hood]
-tolerance_rot = 0.01
-control = "position"
-min_rot = 0.0
-max_rot = 1.0
-homing = "stall"
-homing_v = 1.0
-home_rot = 1.0
-homing_timeout_us = 500000
-homing_stall_rps = 0.05
-homing_stall_us = 50000
-homing_stall_current_a = 20.0
-homing_min_push_us = 200000
-homing_min_travel_rot = 0.05
-)";
-    Sim sim = Sim::FromToml(kPositiveStallToml);
-    auto& node = sim.add<PositionNode>("hood");
-    SimHardware hw{sim};
-    hw.enable();
-    hw.set_motor("hood", "hood", 2.0, 0.0, 0, 0, 0, 0, 5.0);
-    hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
-    sim.step(10ms);
-    const auto drive = [&](std::chrono::milliseconds duration) {
-      for (auto t = 0ms; t < duration; t += 5ms) {
-        PublishTarget(sim, "hood", "teleop", control::PositionTarget{0.5, 0.0});
-        sim.step(5ms);
-      }
-    };
-
-    drive(10ms);  // starts push at 2.0
-    EXPECT_EQ(node.mech.phase(), PositionPhase::kHoming);
+    std::string pos_toml = kRobotToml;
+    const std::string needle = "homing_v = -1.0\n";
+    pos_toml.replace(pos_toml.find(needle), needle.size(),
+                     "homing_v = 1.0\nhome_rot = 1.0\n");
+    Rig hood{"hood", pos_toml};
+    hood.SetMotor(2.0, 0.0, 5.0);
+    hood.Start();
+    hood.Drive(0.5, 10ms);  // starts push at 2.0
+    EXPECT_EQ(hood.mech().phase(), PositionPhase::kHoming);
 
     // Backdriven -0.2 rot (opposite to homing_v = +1.0) and stalled under load
     // before homing_min_push_us (200 ms): must not home.
-    hw.set_motor("hood", "hood", 1.8, 0.0, 0, 0, 0, 0, 30.0);
-    drive(90ms);
-    EXPECT_FALSE(node.mech.homed());
-    EXPECT_EQ(node.mech.phase(), PositionPhase::kHoming);
-    EXPECT_EQ(hw.applied_motor("hood", "hood").mode, Mode::kVoltage);
-    EXPECT_DOUBLE_EQ(hw.applied_motor("hood", "hood").demand, 1.0);
+    hood.SetMotor(1.8, 0.0, 30.0);
+    hood.Drive(0.5, 90ms);
+    hood.ExpectHoming(1.0);
 
     // Move in homing_v's direction to 2.1 (+0.1 rot from push_start_rot 2.0)
     // and stall before homing_min_push_us: homes cleanly at home_rot (1.0).
-    hw.set_motor("hood", "hood", 2.1, 0.0, 0, 0, 0, 0, 30.0);
-    drive(70ms);
-    EXPECT_TRUE(node.mech.homed());
-    EXPECT_NEAR(node.mech.position_rot(), 1.0, 1e-9);
-    EXPECT_EQ(hw.applied_motor("hood", "hood").mode, Mode::kPosition);
-    EXPECT_DOUBLE_EQ(hw.applied_motor("hood", "hood").demand, 1.6);
+    hood.SetMotor(2.1, 0.0, 30.0);
+    hood.Drive(0.5, 70ms);
+    EXPECT_TRUE(hood.mech().homed());
+    EXPECT_NEAR(hood.mech().position_rot(), 1.0, 1e-9);
+    EXPECT_EQ(hood.Applied().mode, Mode::kPosition);
+    EXPECT_DOUBLE_EQ(hood.Applied().demand, 1.6);
   }
 }
 
@@ -1357,6 +1282,20 @@ TEST(PositionMechanism, LimitSwitchHomingSettlesBeforeTheFirstMove) {
       << carriage.position_rot();
 }
 
+// Drives carriage toward its open home switch, then closes the switch while
+// moving so the frame zeroes and settling begins.
+void ZeroCarriageWhileMoving(Rig<>& carriage) {
+  carriage.SetMotor(1.0, -0.5);  // moving down: no stall
+  carriage.hw.set_digital_input("carriage", "carriage_home", true);  // open
+  carriage.Start();
+  carriage.Drive(0.5, 30ms);
+  carriage.ExpectHoming(-1.0);
+  carriage.hw.set_digital_input("carriage", "carriage_home", false);  // closed
+  carriage.Drive(0.5, 30ms);  // the switch sets the frame while moving
+  ASSERT_EQ(carriage.mech().phase(), PositionPhase::kHoming);
+  ASSERT_FALSE(carriage.mech().homed());
+}
+
 // While it settles the mechanism is still homing: neutral, not homed, and
 // bounded by homing_timeout_us. One that never comes to rest (back-driven
 // past its switch at 0.5 rot/s, ten times homing_stall_rps) faults with the
@@ -1365,15 +1304,7 @@ TEST(PositionMechanism, LimitSwitchHomingSettlesBeforeTheFirstMove) {
 // REQ-SAFE-36
 TEST(PositionMechanism, LimitSwitchHomingThatNeverSettlesTimesOut) {
   Rig carriage{"carriage"};
-  carriage.SetMotor(1.0, -0.5);  // moving down: no stall
-  carriage.hw.set_digital_input("carriage", "carriage_home", true);  // open
-  carriage.Start();
-  carriage.Drive(0.5, 30ms);
-  carriage.ExpectHoming(-1.0);
-  carriage.hw.set_digital_input("carriage", "carriage_home", false);
-  carriage.Drive(0.5, 30ms);  // the switch has set the frame
-  EXPECT_EQ(carriage.mech().phase(), PositionPhase::kHoming);
-  EXPECT_FALSE(carriage.mech().homed());
+  ZeroCarriageWhileMoving(carriage);
   carriage.ExpectNeutral();
   bool moved = false;
   for (int i = 0; i < 100; ++i) {  // 500 ms, homing_timeout_us
@@ -1429,14 +1360,8 @@ TEST(PositionMechanism, DisableWhileSettlingEndsTheHomingRun) {
 // REQ-SAFE-36
 TEST(PositionMechanism, LimitSwitchRehomesLongAfterHoming) {
   Rig carriage{"carriage"};
-  carriage.SetMotor(1.0, -0.5);
-  carriage.hw.set_digital_input("carriage", "carriage_home", true);  // open
-  carriage.Start();
-  carriage.Drive(0.5, 30ms);
-  carriage.ExpectHoming(-1.0);
-  carriage.hw.set_digital_input("carriage", "carriage_home", false);
-  carriage.Drive(0.5, 30ms);  // the switch sets the frame while moving
-  carriage.SetMotor(1.0);     // at rest
+  ZeroCarriageWhileMoving(carriage);
+  carriage.SetMotor(1.0);  // at rest
   carriage.Drive(0.5, 20ms);
   ASSERT_TRUE(carriage.mech().homed());
 
@@ -1460,15 +1385,7 @@ TEST(PositionMechanism, LimitSwitchRehomesLongAfterHoming) {
 TEST(PositionMechanism,
      LimitSwitchSettlingRequiresConsecutiveValidSlowSamples) {
   Rig carriage{"carriage"};
-  carriage.SetMotor(1.0, -0.5);  // moving down: no stall
-  carriage.hw.set_digital_input("carriage", "carriage_home", true);  // open
-  carriage.Start();
-  carriage.Drive(0.5, 30ms);
-  carriage.ExpectHoming(-1.0);
-  carriage.hw.set_digital_input("carriage", "carriage_home", false);  // closed
-  carriage.Drive(0.5, 30ms);  // switch sets the frame while moving
-  ASSERT_EQ(carriage.mech().phase(), PositionPhase::kHoming);
-  ASSERT_FALSE(carriage.mech().homed());
+  ZeroCarriageWhileMoving(carriage);
   carriage.ExpectNeutral();
 
   // SimHardware publishes after the node ticks, so a motor update set before
@@ -1527,16 +1444,6 @@ TEST(PositionMechanism,
 // run of slow ones as an invalid one does.
 // REQ-SAFE-36
 TEST(PositionMechanism, LimitSwitchSettlingCountsOnlyRecentVelocitySamples) {
-  const auto zeroed_while_moving = [](Rig<>& carriage) {
-    carriage.SetMotor(1.0, -0.5);
-    carriage.hw.set_digital_input("carriage", "carriage_home", true);  // open
-    carriage.Start();
-    carriage.Drive(0.5, 30ms);
-    carriage.hw.set_digital_input("carriage", "carriage_home", false);
-    carriage.Drive(0.5, 30ms);  // the switch sets the frame while moving
-    ASSERT_EQ(carriage.mech().phase(), PositionPhase::kHoming);
-    ASSERT_FALSE(carriage.mech().homed());
-  };
   struct Row {
     std::uint32_t velocity_age_us;
     bool homes;
@@ -1544,7 +1451,7 @@ TEST(PositionMechanism, LimitSwitchSettlingCountsOnlyRecentVelocitySamples) {
   for (const Row& row : {Row{10'000, true}, Row{10'001, false}}) {
     SCOPED_TRACE(row.velocity_age_us);
     Rig carriage{"carriage"};
-    zeroed_while_moving(carriage);
+    ZeroCarriageWhileMoving(carriage);
     carriage.hw.set_motor("carriage", "carriage", 1.0, -0.02, 0,
                           row.velocity_age_us);
     carriage.Drive(0.5, 90ms);  // the same slow sample on every State
@@ -1556,7 +1463,7 @@ TEST(PositionMechanism, LimitSwitchSettlingCountsOnlyRecentVelocitySamples) {
   // A late reading between two recent slow ones breaks the run (home_samples
   // is 2), as an invalid one does.
   Rig carriage{"carriage"};
-  zeroed_while_moving(carriage);
+  ZeroCarriageWhileMoving(carriage);
   carriage.SetMotor(1.0, 0.0);
   carriage.Drive(0.5, 5ms);  // reads -0.5; publishes 0.0
   carriage.hw.set_motor("carriage", "carriage", 1.0, 0.0, 0, 50'000);
@@ -1583,32 +1490,14 @@ TEST(PositionMechanism, LimitSwitchSettlingCountsOnlyRecentVelocitySamples) {
 //   - two acquired 2.501 ms apart are two: homed.
 // REQ-SAFE-36
 TEST(PositionMechanism, LimitSwitchSettlingDatesASampleByItsAcquisition) {
-  constexpr const char* kToml = R"(
-[robot]
-period_us = 5000
-command_timeout_us = 100000
-status_hz = 200.0
-
-[subsystems.carriage]
-period_us = 4000
-[subsystems.carriage.motors.carriage]
-can_id = 11
-[subsystems.carriage.digital_inputs.carriage_home]
-dio = 1
-[subsystems.carriage.carriage]
-tolerance_rot = 0.01
-min_rot = 0.0
-max_rot = 2.0
-homing = "limit_switch"
-limit_switch = "carriage_home"
-homing_v = -1.0
-home_samples = 2
-home_margin_rot = 0.2
-homing_timeout_us = 500000
-homing_stall_rps = 0.05
-homing_stall_us = 200000
-)";
-  Rig carriage{"carriage", kToml};
+  std::string toml = kRobotToml;
+  const std::string r_anchor = "command_timeout_us = 100000\n";
+  toml.replace(toml.find(r_anchor), r_anchor.size(),
+               r_anchor + "status_hz = 200.0\n");
+  const std::string c_anchor = "[subsystems.carriage.motors.carriage]\n";
+  toml.replace(toml.find(c_anchor), c_anchor.size(),
+               "[subsystems.carriage]\nperiod_us = 4000\n" + c_anchor);
+  Rig carriage{"carriage", toml};
   // One State per call: SimHardware publishes it in this 5 ms step, and the
   // 4 ms node reads it at least once before the next.
   const auto state = [&](double velocity_rps, std::uint32_t velocity_age_us) {
@@ -1616,14 +1505,7 @@ homing_stall_us = 200000
                           velocity_age_us);
     carriage.Drive(0.5, 5ms);
   };
-  carriage.SetMotor(1.0, -0.5);
-  carriage.hw.set_digital_input("carriage", "carriage_home", true);  // open
-  carriage.Start();
-  carriage.Drive(0.5, 30ms);
-  carriage.hw.set_digital_input("carriage", "carriage_home", false);
-  carriage.Drive(0.5, 30ms);  // the switch sets the frame while moving
-  ASSERT_EQ(carriage.mech().phase(), PositionPhase::kHoming);
-  ASSERT_FALSE(carriage.mech().homed());
+  ZeroCarriageWhileMoving(carriage);
 
   for (int spell = 0; spell < 4; ++spell) {
     SCOPED_TRACE("frozen spell " + std::to_string(spell));
@@ -1772,34 +1654,13 @@ TEST(PositionMechanism, LimitSwitchHomingUpwardAndAStuckSwitch) {
 // (home_rot 2.0), so raw 4.75 is exactly 0.25 below home.
 // REQ-SAFE-36
 TEST(PositionMechanism, StuckSwitchMarginIsStrict) {
-  constexpr const char* kToml = R"(
-[robot]
-period_us = 5000
-command_timeout_us = 100000
-
-[subsystems.top.motors.top]
-can_id = 10
-[subsystems.top.digital_inputs.top_switch]
-dio = 0
-[subsystems.top.top]
-tolerance_rot = 0.01
-min_rot = 0.0
-max_rot = 2.0
-homing = "limit_switch"
-limit_switch = "top_switch"
-limit_switch_closed_reads = true
-homing_v = 1.0
-home_rot = 2.0
-home_samples = 2
-home_margin_rot = 0.25
-homing_timeout_us = 500000
-homing_stall_rps = 0.05
-homing_stall_us = 200000
-)";
+  std::string toml = kRobotToml;
+  const std::string needle = "home_margin_rot = 0.2\n";
+  toml.replace(toml.find(needle), needle.size(), "home_margin_rot = 0.25\n");
   for (const double raw_rot : {4.75, std::nextafter(4.75, 0.0)}) {
     const bool stuck = raw_rot < 4.75;
     SCOPED_TRACE(stuck ? "past the margin" : "at the margin");
-    Rig top{"top", kToml};
+    Rig top{"top", toml};
     top.SetMotor(5.0);
     top.hw.set_digital_input("top", "top_switch", true);  // closed
     top.Start();
@@ -1921,23 +1782,14 @@ TEST(PositionMechanism, AbsoluteHomingScalesTheCancoderIntoTheFrame) {
                0.10},
        }) {
     SCOPED_TRACE(row.ratio);
-    const std::string toml = std::string{R"(
-[robot]
-period_us = 5000
-command_timeout_us = 100000
-
-[subsystems.wrist.motors.wrist]
-can_id = 8
-[subsystems.wrist.sensors.angle]
-type = "CANcoder"
-can_id = 9
-[subsystems.wrist.wrist]
-tolerance_rot = 0.01
-homing = "absolute"
-absolute_sensor = "angle"
-absolute_offset_rot = 0.25
-absolute_rot_per_sensor_rot = )"} +
-                             row.ratio + "\n" + row.travel + "\n";
+    const std::string toml = MechRobotToml(
+        "[subsystems.wrist.motors.wrist]\ncan_id = 8\n"
+        "[subsystems.wrist.sensors.angle]\ntype = \"CANcoder\"\ncan_id = 9\n"
+        "[subsystems.wrist.wrist]\ntolerance_rot = 0.01\nhoming = "
+        "\"absolute\"\n"
+        "absolute_sensor = \"angle\"\nabsolute_offset_rot = 0.25\n"
+        "absolute_rot_per_sensor_rot = " +
+        std::string{row.ratio} + "\n" + row.travel + "\n");
     Rig wrist{"wrist", toml};
     wrist.SetMotor(5.0);
     wrist.hw.set_cancoder("wrist", "angle", 0.1, 0.0);
@@ -2042,26 +1894,7 @@ TEST(PositionMechanism, StallFaultLatchesUntilTheDriverStationDisables) {
 // disabling the Driver Station, returning the mechanism to driving.
 // REQ-SAFE-36
 TEST(PositionMechanism, ClearFaultInsideUpdateResumesDrivingWhileEnabled) {
-  struct ClearableNode {
-    explicit ClearableNode(Node& node)
-        : mech{node, node.name()}, target{node} {}
-    void update() {
-      if (clear_next) {
-        mech.clear_fault();
-        clear_next = false;
-      }
-      if (const control::PositionTarget* t = target.get()) {
-        mech.set_goal(t->position_rot(), t->feedforward_v());
-      } else {
-        mech.stop();
-      }
-      mech.update();
-    }
-    PositionMechanism mech;
-    Target<control::PositionTarget> target;
-    bool clear_next = false;
-  };
-  Rig<ClearableNode> lift{"lift"};
+  Rig lift{"lift"};
   lift.Start();
   lift.Drive(1.0, 250ms);  // stalls (velocity 0) past stall_time_us (200 ms)
   ASSERT_EQ(lift.mech().phase(), PositionPhase::kFaulted);
@@ -2205,53 +2038,16 @@ TEST(PositionMechanism, ArmGravityFollowsTheCosine) {
 // Mechanisms whose parameters differ from the defaults: an arm level at
 // 0.25 rot (gravity_zero_rot) on gain slot 1, a pivot on plain position
 // control in slot 2, and a hoist that stalls only at 20 A or more.
-constexpr const char* kParamsToml = R"(
-[robot]
-period_us = 5000
-command_timeout_us = 100000
-
-[subsystems.tilt.motors.tilt]
-can_id = 1
-feedback = "RemoteCANcoder"
-feedback_sensor = "tilt_cc"
-position_frame = "absolute"
-[subsystems.tilt.sensors.tilt_cc]
-type = "CANcoder"
-can_id = 2
-[subsystems.tilt.tilt]
-tolerance_rot = 0.01
-gravity = "arm"
-gravity_v = 1.0
-gravity_zero_rot = 0.25
-slot = 1
-
-[subsystems.pivot.motors.pivot]
-can_id = 3
-feedback = "RemoteCANcoder"
-feedback_sensor = "pivot_cc"
-position_frame = "absolute"
-[subsystems.pivot.sensors.pivot_cc]
-type = "CANcoder"
-can_id = 4
-[subsystems.pivot.pivot]
-tolerance_rot = 0.01
-control = "position"
-slot = 2
-
-[subsystems.hoist.motors.hoist]
-can_id = 5
-feedback = "RemoteCANcoder"
-feedback_sensor = "hoist_cc"
-position_frame = "absolute"
-[subsystems.hoist.sensors.hoist_cc]
-type = "CANcoder"
-can_id = 6
-[subsystems.hoist.hoist]
-tolerance_rot = 0.05
-stall_time_us = 200000
-stall_velocity_rps = 0.05
-stall_current_a = 20.0
-)";
+const std::string kParamsToml = MechRobotToml(
+    AbsoluteMechSub("tilt", 1, 2,
+                    "tolerance_rot = 0.01\ngravity = \"arm\"\ngravity_v = 1.0\n"
+                    "gravity_zero_rot = 0.25\nslot = 1\n") +
+    AbsoluteMechSub(
+        "pivot", 3, 4,
+        "tolerance_rot = 0.01\ncontrol = \"position\"\nslot = 2\n") +
+    AbsoluteMechSub("hoist", 5, 6,
+                    "tolerance_rot = 0.05\nstall_time_us = 200000\n"
+                    "stall_velocity_rps = 0.05\nstall_current_a = 20.0\n"));
 
 // gravity_zero_rot is where the arm is level with gravity_v up: the
 // feedforward is gravity_v * cos(2 pi (position - gravity_zero_rot)), so
@@ -2515,25 +2311,15 @@ TEST(PositionMechanism, AtGoalDropsWhenPositionAgePlusLinkAgeExceedsBound) {
   for (const auto& [age_us, expected] :
        {std::pair{35'000u, true}, std::pair{35'001u, false}}) {
     SCOPED_TRACE(age_us);
-    Sim sim = Sim::FromToml(slow_toml);
-    auto& lift = sim.add<PositionNode>("lift");
-    SimHardware hw{sim};
-    hw.enable();
-    hw.set_motor("lift", "lift", 1.0, 0.0);
-    hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
-    sim.step(10ms);
-    const auto drive = [&](std::chrono::milliseconds duration) {
-      for (auto t = 0ms; t < duration; t += 5ms) {
-        PublishTarget(sim, "lift", "teleop", control::PositionTarget{1.0, 0.0});
-        sim.step(5ms);
-      }
-    };
-    drive(50ms);
-    ASSERT_TRUE(lift.mech.at_goal());
-    hw.set_motor("lift", "lift", 1.0, 0.0, age_us, 0);
-    drive(10ms);
-    EXPECT_EQ(lift.mech.at_goal(), expected);
-    EXPECT_TRUE(lift.mech.driving());
+    Rig lift{"lift", slow_toml};
+    lift.SetMotor(1.0);
+    lift.Start();
+    lift.Drive(1.0, 50ms);
+    ASSERT_TRUE(lift.mech().at_goal());
+    lift.hw.set_motor("lift", "lift", 1.0, 0.0, age_us, 0);
+    lift.Drive(1.0, 10ms);
+    EXPECT_EQ(lift.mech().at_goal(), expected);
+    EXPECT_TRUE(lift.mech().driving());
   }
 }
 
@@ -2819,47 +2605,22 @@ TEST(PositionMechanism, HoldRelatchesAfterAnotherOwnersNeutral) {
 // Huge finite goals with wrap_rot < 1 must not overflow wrap() into NaN/Inf.
 // REQ-SAFE-36
 TEST(PositionMechanism, WrapHandlesHugeFiniteGoalWithoutOverflow) {
-  constexpr const char* kSmallWrapToml = R"(
-[robot]
-period_us = 5000
-command_timeout_us = 100000
-
-[subsystems.turret.motors.turret]
-can_id = 1
-feedback = "RemoteCANcoder"
-feedback_sensor = "turret_cc"
-position_frame = "absolute"
-[subsystems.turret.sensors.turret_cc]
-type = "CANcoder"
-can_id = 2
-[subsystems.turret.turret]
-tolerance_rot = 0.005
-wrap_rot = 0.1
-min_rot = -0.075
-max_rot = 0.075
-)";
-  Sim sim = Sim::FromToml(kSmallWrapToml);
-  auto& node = sim.add<PositionNode>("turret");
-  SimHardware hw{sim};
-  hw.enable();
-  hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
-  hw.set_motor("turret", "turret", 0.0, 0.0);
-  sim.step(10ms);
-
+  Rig turret{"turret",
+             MechRobotToml(AbsoluteMechSub(
+                 "turret", 1, 2,
+                 "tolerance_rot = 0.005\nwrap_rot = 0.1\nmin_rot = -0.075\n"
+                 "max_rot = 0.075\n"))};
+  turret.SetMotor(0.0);
+  turret.Start();
   for (const double huge_goal : {1e308, -1e308}) {
     SCOPED_TRACE(huge_goal);
-    for (int i = 0; i < 4; ++i) {
-      PublishTarget(sim, "turret", "teleop",
-                    control::PositionTarget{huge_goal, 0.0});
-      sim.step(5ms);
-    }
-    EXPECT_TRUE(node.mech.driving());
-    EXPECT_TRUE(std::isfinite(node.mech.goal_rot()));
-    EXPECT_GE(node.mech.goal_rot(), -0.075);
-    EXPECT_LE(node.mech.goal_rot(), 0.075);
-    const hardware::MotorRequest applied = hw.applied_motor("turret", "turret");
-    EXPECT_EQ(applied.mode, Mode::kMotionMagic);
-    EXPECT_DOUBLE_EQ(applied.demand, node.mech.goal_rot());
+    turret.Drive(huge_goal, 20ms);
+    EXPECT_TRUE(turret.mech().driving());
+    EXPECT_TRUE(std::isfinite(turret.mech().goal_rot()));
+    EXPECT_GE(turret.mech().goal_rot(), -0.075);
+    EXPECT_LE(turret.mech().goal_rot(), 0.075);
+    EXPECT_EQ(turret.Applied().mode, Mode::kMotionMagic);
+    EXPECT_DOUBLE_EQ(turret.Applied().demand, turret.mech().goal_rot());
   }
 }
 
@@ -2951,38 +2712,15 @@ TEST(PositionMechanism, ArmGravityAndWrapDeadZoneHandleExtremeFinitePositions) {
   }
   {
     SCOPED_TRACE("wrap dead zone picks the nearer stop without overflow");
-    constexpr const char* kHugeSectorToml = R"(
-[robot]
-period_us = 5000
-command_timeout_us = 100000
-[subsystems.sector.motors.sector]
-can_id = 1
-feedback = "RemoteCANcoder"
-feedback_sensor = "sector_cc"
-position_frame = "absolute"
-[subsystems.sector.sensors.sector_cc]
-type = "CANcoder"
-can_id = 2
-[subsystems.sector.sector]
-tolerance_rot = 0.01
-wrap_rot = 1.0e308
-min_rot = 1.2e308
-max_rot = 1.6e308
-)";
-    Sim sim = Sim::FromToml(kHugeSectorToml);
-    auto& node = sim.add<PositionNode>("sector");
-    SimHardware hw{sim};
-    hw.enable();
-    hw.set_motor("sector", "sector", 1.2e308, 0.0);
-    hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
-    sim.step(10ms);
-    for (int i = 0; i < 4; ++i) {
-      PublishTarget(sim, "sector", "teleop",
-                    control::PositionTarget{1.0e308, 0.0});
-      sim.step(5ms);
-    }
-    EXPECT_TRUE(node.mech.driving());
-    EXPECT_DOUBLE_EQ(node.mech.goal_rot(), 1.2e308);
+    Rig sector{"sector", MechRobotToml(AbsoluteMechSub(
+                             "sector", 1, 2,
+                             "tolerance_rot = 0.01\nwrap_rot = 1.0e308\n"
+                             "min_rot = 1.2e308\nmax_rot = 1.6e308\n"))};
+    sector.SetMotor(1.2e308);
+    sector.Start();
+    sector.Drive(1.0e308, 20ms);
+    EXPECT_TRUE(sector.mech().driving());
+    EXPECT_DOUBLE_EQ(sector.mech().goal_rot(), 1.2e308);
   }
 }
 
@@ -2993,25 +2731,10 @@ max_rot = 1.6e308
 // REQ-SAFE-36
 TEST(PositionMechanism,
      SwitchStuckFaultDoesNotRezeroMidTravelAfterDeviceReset) {
-  struct InspectNode {
+  struct InspectNode : PositionNode {
     explicit InspectNode(Node& node)
-        : mech{node, node.name()}, motor{node, node.name()}, target{node} {}
-    void update() {
-      if (clear_next) {
-        mech.clear_fault();
-        clear_next = false;
-      }
-      if (const control::PositionTarget* t = target.get()) {
-        mech.set_goal(t->position_rot(), t->feedforward_v());
-      } else {
-        mech.stop();
-      }
-      mech.update();
-    }
-    PositionMechanism mech;
+        : PositionNode{node}, motor{node, node.name()} {}
     Motor motor;
-    Target<control::PositionTarget> target;
-    bool clear_next = false;
   };
   for (const bool use_ds_disable : {false, true}) {
     SCOPED_TRACE(use_ds_disable ? "ds_disable" : "clear_fault");
@@ -3077,28 +2800,9 @@ TEST(PositionMechanism,
 // re-faulting on tick 1.
 // REQ-SAFE-36
 TEST(PositionMechanism, ClearFaultInsideUpdateRestartsHomingAfterHomingFaults) {
-  struct ClearableNode {
-    explicit ClearableNode(Node& node)
-        : mech{node, node.name()}, target{node} {}
-    void update() {
-      if (clear_next) {
-        mech.clear_fault();
-        clear_next = false;
-      }
-      if (const control::PositionTarget* t = target.get()) {
-        mech.set_goal(t->position_rot(), t->feedforward_v());
-      } else {
-        mech.stop();
-      }
-      mech.update();
-    }
-    PositionMechanism mech;
-    Target<control::PositionTarget> target;
-    bool clear_next = false;
-  };
   {
     SCOPED_TRACE("kHomingTimeout during push");
-    Rig<ClearableNode> hood{"hood"};
+    Rig hood{"hood"};
     hood.SetMotor(2.3, -0.5, 5.0);
     hood.Start();
     hood.Drive(0.5, 550ms);  // past homing_timeout_us (500 ms)
@@ -3120,7 +2824,7 @@ TEST(PositionMechanism, ClearFaultInsideUpdateRestartsHomingAfterHomingFaults) {
   }
   {
     SCOPED_TRACE("kHomingTimeout during settle");
-    Rig<ClearableNode> carriage{"carriage"};
+    Rig carriage{"carriage"};
     carriage.SetMotor(1.0, -0.5);
     carriage.hw.set_digital_input("carriage", "carriage_home", true);
     carriage.Start();
@@ -3149,7 +2853,7 @@ TEST(PositionMechanism, ClearFaultInsideUpdateRestartsHomingAfterHomingFaults) {
   }
   {
     SCOPED_TRACE("kHomingStall during limit-switch push");
-    Rig<ClearableNode> carriage{"carriage"};
+    Rig carriage{"carriage"};
     carriage.SetMotor(1.0, 0.0);  // still while switch is open
     carriage.hw.set_digital_input("carriage", "carriage_home", true);
     carriage.Start();

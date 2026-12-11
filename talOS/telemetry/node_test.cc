@@ -3,11 +3,10 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
-#include <fstream>
 #include <initializer_list>
 #include <limits>
 #include <map>
@@ -29,6 +28,7 @@
 #include "talOS/node/allocation_probe.h"
 #include "talOS/node/internal.h"
 #include "talOS/node/testing.h"
+#include "talOS/process/test_support.h"
 #include "talOS/rtms/rtms.h"
 #include "talOS/schema/identity.h"
 #include "talOS/telemetry/wire.h"
@@ -38,7 +38,119 @@ namespace {
 
 using namespace std::chrono_literals;
 using Talos::Telemetry::Frame;
+using testing::ScopedTempDir;
 using testing::Sim;
+using testing::ThrowsContaining;
+
+struct SubsystemToml {
+  std::string_view name;
+  std::string_view node;
+  std::string extra;
+  std::string_view motor;
+};
+
+struct TelemetryTomlOptions {
+  bool include_studio = true;
+  std::string_view pose_topic;
+  std::string_view dashboard;
+  std::vector<SubsystemToml> subsystems;
+  std::string telemetry_keys;
+  std::string trailing;
+};
+
+std::string TelemetryToml(const TelemetryTomlOptions& opts = {}) {
+  std::string out = "[robot]\nperiod_us = 10000\n";
+  if (opts.include_studio || !opts.pose_topic.empty() ||
+      !opts.dashboard.empty()) {
+    out += "[studio]\ntopic = \"/talos/telemetry\"\n";
+    if (!opts.pose_topic.empty()) {
+      out += "pose_topic = \"" + std::string{opts.pose_topic} + "\"\n";
+    }
+    if (!opts.dashboard.empty()) {
+      out += "dashboard = \"" + std::string{opts.dashboard} + "\"\n";
+    }
+  }
+  int can_id = 1;
+  for (const auto& sub : opts.subsystems) {
+    if (!sub.node.empty() || !sub.extra.empty()) {
+      out += "[subsystems." + std::string{sub.name} + "]\n";
+      if (!sub.node.empty()) {
+        out += "node = \"" + std::string{sub.node} + "\"\n";
+      }
+      out += sub.extra;
+    }
+    if (!sub.motor.empty()) {
+      out += "[subsystems." + std::string{sub.name} + ".motors." +
+             std::string{sub.motor} +
+             "]\ncan_id = " + std::to_string(can_id++) + "\n";
+    }
+  }
+  out += "[subsystems.telemetry]\nnode = \"//talOS/telemetry:node\"\n";
+  out += opts.telemetry_keys;
+  out += opts.trailing;
+  return out;
+}
+
+SubsystemToml Sub(std::string_view name, std::string_view node = "",
+                  std::string_view motor = "", std::string extra = {}) {
+  return SubsystemToml{name, node.empty() ? std::string_view{} : node,
+                       std::move(extra), motor};
+}
+
+// Builds a flat reflection schema for a struct of `count` doubles, each field
+// named with `name_bytes` characters.
+std::string MakeDoubleStructSchema(std::string_view object_name,
+                                   std::size_t count, std::size_t name_bytes) {
+  flatbuffers::FlatBufferBuilder builder;
+  std::vector<flatbuffers::Offset<reflection::Field>> fields;
+  fields.reserve(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    std::string name = std::to_string(i);
+    if (name.size() < name_bytes) name.resize(name_bytes, 'x');
+    const auto field_name = builder.CreateString(name);
+    reflection::TypeBuilder type_builder{builder};
+    type_builder.add_base_type(reflection::BaseType::Double);
+    type_builder.add_index(-1);
+    const auto type = type_builder.Finish();
+    reflection::FieldBuilder field_builder{builder};
+    field_builder.add_name(field_name);
+    field_builder.add_type(type);
+    field_builder.add_id(static_cast<std::uint16_t>(i));
+    field_builder.add_offset(static_cast<std::uint16_t>(i * sizeof(double)));
+    fields.push_back(field_builder.Finish());
+  }
+  const auto obj_name = builder.CreateString(object_name);
+  const auto field_vector = builder.CreateVector(fields);
+  reflection::ObjectBuilder object_builder{builder};
+  object_builder.add_name(obj_name);
+  object_builder.add_fields(field_vector);
+  object_builder.add_is_struct(true);
+  object_builder.add_minalign(8);
+  object_builder.add_bytesize(
+      static_cast<std::int32_t>(count * sizeof(double)));
+  const auto object = object_builder.Finish();
+  const auto objects = builder.CreateVector(
+      std::vector<flatbuffers::Offset<reflection::Object>>{object});
+  const auto enums = builder.CreateVector(
+      std::vector<flatbuffers::Offset<reflection::Enum>>{});
+  reflection::SchemaBuilder schema_builder{builder};
+  schema_builder.add_objects(objects);
+  schema_builder.add_enums(enums);
+  reflection::FinishSchemaBuffer(builder, schema_builder.Finish());
+  return {reinterpret_cast<const char*>(builder.GetBufferPointer()),
+          builder.GetSize()};
+}
+
+void ExpectZeroChassis(const Frame* frame) {
+  ASSERT_NE(frame, nullptr);
+  ASSERT_NE(frame->chassis(), nullptr);
+  EXPECT_DOUBLE_EQ(frame->chassis()->x(), 0.0);
+  EXPECT_DOUBLE_EQ(frame->chassis()->y(), 0.0);
+  EXPECT_DOUBLE_EQ(frame->chassis()->z(), 0.0);
+  EXPECT_DOUBLE_EQ(frame->chassis()->roll(), 0.0);
+  EXPECT_DOUBLE_EQ(frame->chassis()->pitch(), 0.0);
+  EXPECT_DOUBLE_EQ(frame->chassis()->yaw(), 0.0);
+}
 
 // Test node that publishes schemas with nested structs, arrays, enums, bools.
 class ShapesNode {
@@ -157,26 +269,9 @@ std::map<std::string, double> DecodeChannels(const Telemetry& telemetry,
 }
 
 TEST(TelemetryTest, SchemaLessStateIsSilentlyExcluded) {
-  const std::string kConfig = R"(
-[robot]
-period_us = 10000
-
-[studio]
-topic = "/talos/telemetry"
-
-[subsystems.demo]
-node = "//demo:node"
-
-[subsystems.hw]
-node = "//hw:node"
-
-[subsystems.hw.motors.m]
-can_id = 1
-
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-)";
-  Sim sim = Sim::FromToml(kConfig);
+  Sim sim = Sim::FromToml(
+      TelemetryToml({.subsystems = {Sub("demo", "//demo:node"),
+                                    Sub("hw", "//hw:node", "m")}}));
   sim.add<HardwareNode>("hw");
   auto& shapes = sim.add<ShapesNode>("demo");
 
@@ -214,23 +309,9 @@ node = "//talOS/telemetry:node"
 // pieces' telemetry topic (its 2,560 fields would also overrun the channel
 // cap) puts nothing in the feed or its recording.
 TEST(TelemetryTest, TelemetryRoleTopicIsNotObserved) {
-  const std::string kConfig = R"(
-[robot]
-period_us = 10000
-
-[studio]
-topic = "/talos/telemetry"
-
-[subsystems.demo]
-node = "//demo:node"
-
-[subsystems.gateway]
-node = "//gateway:node"
-
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-)";
-  Sim sim = Sim::FromToml(kConfig);
+  Sim sim = Sim::FromToml(
+      TelemetryToml({.subsystems = {Sub("demo", "//demo:node"),
+                                    Sub("gateway", "//gateway:node")}}));
   sim.add<ShapesNode>("demo");
   sim.add<PiecesNode>("gateway");
   auto& telemetry = sim.add<Telemetry>("telemetry");
@@ -242,91 +323,50 @@ node = "//talOS/telemetry:node"
 }
 
 TEST(TelemetryTest, SchemaLessPoseTopicIsStillAnError) {
-  const std::string kConfig = R"(
-[robot]
-period_us = 10000
-
-[studio]
-topic = "/talos/telemetry"
-pose_topic = "/hw/state"
-
-[subsystems.hw]
-node = "//hw:node"
-
-[subsystems.hw.motors.m]
-can_id = 1
-
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-)";
-  Sim sim = Sim::FromToml(kConfig);
+  Sim sim = Sim::FromToml(
+      TelemetryToml({.pose_topic = "/hw/state",
+                     .subsystems = {Sub("hw", "//hw:node", "m")}}));
   sim.add<HardwareNode>("hw");
   EXPECT_THROW(sim.add<Telemetry>("telemetry"), std::invalid_argument);
 }
 
 TEST(TelemetryTest, FlatteningAndUnits) {
-  const std::string kConfig = R"(
-[robot]
-period_us = 10000
-
-[studio]
-topic = "/talos/telemetry"
-
-[subsystems.demo]
-node = "//demo:node"
-
-[subsystems.demo.motors.m]
-can_id = 1
-
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-)";
-
-  Sim sim = Sim::FromToml(kConfig);
+  Sim sim = Sim::FromToml(
+      TelemetryToml({.subsystems = {Sub("demo", "//demo:node", "m")}}));
   auto& shapes = sim.add<ShapesNode>("demo");
   auto& telemetry = sim.add<Telemetry>("telemetry");
 
   const auto dict = DictionaryMap(telemetry);
 
   // Check nested struct and scalar field names and derived units
-  ASSERT_TRUE(dict.contains("demo/state/flag"));
-  EXPECT_EQ(dict.at("demo/state/flag")->unit, "");
-
-  ASSERT_TRUE(dict.contains("demo/state/position_m"));
-  EXPECT_EQ(dict.at("demo/state/position_m")->unit, "m");
-
-  ASSERT_TRUE(dict.contains("demo/state/level"));
-  EXPECT_EQ(dict.at("demo/state/level")->unit, "");
-  EXPECT_FALSE(dict.at("demo/state/level")->labels.empty());
-
-  ASSERT_TRUE(dict.contains("demo/state/sample_count"));
-  EXPECT_EQ(dict.at("demo/state/sample_count")->unit, "");
-
-  ASSERT_TRUE(dict.contains("demo/state/inner/mode"));
-  EXPECT_EQ(dict.at("demo/state/inner/mode")->unit, "");
-  EXPECT_FALSE(dict.at("demo/state/inner/mode")->labels.empty());
-
-  ASSERT_TRUE(dict.contains("demo/state/inner/offset_m"));
-  EXPECT_EQ(dict.at("demo/state/inner/offset_m")->unit, "m");
-
-  ASSERT_TRUE(dict.contains("demo/state/speed_frac"));
-  EXPECT_EQ(dict.at("demo/state/speed_frac")->unit, "");
-
-  // Check array elements
-  ASSERT_TRUE(dict.contains("demo/status/samples_m/0"));
-  ASSERT_TRUE(dict.contains("demo/status/samples_m/1"));
-  ASSERT_TRUE(dict.contains("demo/status/samples_m/2"));
-  EXPECT_EQ(dict.at("demo/status/samples_m/0")->unit, "m");
-  EXPECT_EQ(dict.at("demo/status/samples_m/1")->unit, "m");
-  EXPECT_EQ(dict.at("demo/status/samples_m/2")->unit, "m");
-
-  ASSERT_TRUE(dict.contains("demo/status/modes/0"));
+  struct ExpectedField {
+    std::string_view name;
+    std::string_view unit;
+    bool has_labels = false;
+  };
+  for (const auto& f : std::initializer_list<ExpectedField>{
+           {"demo/state/flag", ""},
+           {"demo/state/position_m", "m"},
+           {"demo/state/level", "", true},
+           {"demo/state/sample_count", ""},
+           {"demo/state/inner/mode", "", true},
+           {"demo/state/inner/offset_m", "m"},
+           {"demo/state/speed_frac", ""},
+           {"demo/status/samples_m/0", "m"},
+           {"demo/status/samples_m/1", "m"},
+           {"demo/status/samples_m/2", "m"},
+           {"demo/status/modes/0", ""},
+           {"demo/status/inners/0/offset_m", "m"},
+       }) {
+    const std::string key{f.name};
+    ASSERT_TRUE(dict.contains(key)) << key;
+    EXPECT_EQ(dict.at(key)->unit, f.unit) << key;
+    if (f.has_labels) {
+      EXPECT_FALSE(dict.at(key)->labels.empty()) << key;
+    }
+  }
   ASSERT_TRUE(dict.contains("demo/status/modes/1"));
-  EXPECT_EQ(dict.at("demo/status/modes/0")->unit, "");
-
-  ASSERT_TRUE(dict.contains("demo/status/inners/0/offset_m"));
   ASSERT_TRUE(dict.contains("demo/status/inners/1/offset_m"));
-  EXPECT_EQ(dict.at("demo/status/inners/0/offset_m")->unit, "m");
 
   // Publish values and verify they are decoded into values array
   schema_test::Mixed mixed{true,
@@ -355,26 +395,10 @@ node = "//talOS/telemetry:node"
 }
 
 TEST(TelemetryTest, IncludeExcludeFiltering) {
-  const std::string kConfig = R"(
-[robot]
-period_us = 10000
-
-[studio]
-topic = "/talos/telemetry"
-
-[subsystems.demo]
-node = "//demo:node"
-
-[subsystems.demo.motors.m]
-can_id = 1
-
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-include = ["*/status"]
-exclude = ["*state*"]
-)";
-
-  Sim sim = Sim::FromToml(kConfig);
+  Sim sim = Sim::FromToml(TelemetryToml(
+      {.subsystems = {Sub("demo", "//demo:node", "m")},
+       .telemetry_keys =
+           "include = [\"*/status\"]\nexclude = [\"*state*\"]\n"}));
   sim.add<ShapesNode>("demo");
   auto& telemetry = sim.add<Telemetry>("telemetry");
 
@@ -388,22 +412,8 @@ exclude = ["*state*"]
 }
 
 TEST(TelemetryTest, ChannelExcludePreservesOtherChannels) {
-  const std::string config = R"(
-[robot]
-period_us = 10000
-
-[studio]
-topic = "/talos/telemetry"
-
-[subsystems.demo]
-node = "//demo:node"
-
-[subsystems.demo.motors.m]
-can_id = 1
-
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-)";
+  const std::string config =
+      TelemetryToml({.subsystems = {Sub("demo", "//demo:node", "m")}});
   Sim baseline = Sim::FromToml(config);
   baseline.add<ShapesNode>("demo");
   const auto& original = baseline.add<Telemetry>("telemetry");
@@ -451,25 +461,9 @@ node = "//talOS/telemetry:node"
 // Absent means only that the topic was not published (or went stale); a NaN
 // or infinite reading is a reading, and travels with its bits.
 TEST(TelemetryTest, StaleIsAbsentWhileNaNAndInfinityAreReadings) {
-  const std::string kConfig = R"(
-[robot]
-period_us = 10000
-
-[studio]
-topic = "/talos/telemetry"
-
-[subsystems.demo]
-node = "//demo:node"
-
-[subsystems.demo.motors.m]
-can_id = 1
-
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-stale_timeout_us = 50000
-)";
-
-  Sim sim = Sim::FromToml(kConfig);
+  Sim sim = Sim::FromToml(
+      TelemetryToml({.subsystems = {Sub("demo", "//demo:node", "m")},
+                     .telemetry_keys = "stale_timeout_us = 50000\n"}));
   auto& shapes = sim.add<ShapesNode>("demo");
   auto& telemetry = sim.add<Telemetry>("telemetry");
 
@@ -512,65 +506,31 @@ stale_timeout_us = 50000
 // keyframe as current (and past about 106 days the nanosecond conversion
 // wraps negative). Construction refuses both sides, naming the key.
 TEST(TelemetryTest, StaleTimeoutOutsideItsRangeIsRefusedNamingTheKey) {
-  const auto construct = [](std::string_view value) -> std::string {
-    const std::string config = std::string{R"(
-[robot]
-period_us = 10000
-
-[studio]
-topic = "/talos/telemetry"
-
-[subsystems.demo]
-node = "//demo:node"
-
-[subsystems.demo.motors.m]
-can_id = 1
-
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-stale_timeout_us = )"} + std::string{value} +
-                               "\n";
-    Sim sim = Sim::FromToml(config);
+  const auto make_sim = [](std::string_view value) {
+    Sim sim = Sim::FromToml(TelemetryToml(
+        {.subsystems = {Sub("demo", "//demo:node", "m")},
+         .telemetry_keys = "stale_timeout_us = " + std::string{value} + "\n"}));
     sim.add<ShapesNode>("demo");
-    try {
-      sim.add<Telemetry>("telemetry");
-    } catch (const std::invalid_argument& error) {
-      return error.what();
-    }
-    return "";
+    return sim;
   };
-
   for (const std::string_view refused :
        {"0", "-1", "500001", "9223372036854775807"}) {
-    const std::string error = construct(refused);
-    EXPECT_NE(error.find("stale_timeout_us"), std::string::npos)
-        << refused << ": '" << error << "'";
+    SCOPED_TRACE(refused);
+    Sim sim = make_sim(refused);
+    EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+        [&] { sim.add<Telemetry>("telemetry"); }, "stale_timeout_us"));
   }
   for (const std::string_view accepted : {"1", "500000"}) {
-    EXPECT_EQ(construct(accepted), "") << accepted;
+    SCOPED_TRACE(accepted);
+    Sim sim = make_sim(accepted);
+    EXPECT_NO_THROW(sim.add<Telemetry>("telemetry"));
   }
 }
 
 TEST(TelemetryTest, PoseTopicExtraction) {
-  const std::string kConfig = R"(
-[robot]
-period_us = 10000
-
-[studio]
-topic = "/talos/telemetry"
-pose_topic = "/pose_estimator/state"
-
-[subsystems.pose_estimator]
-node = "//estimator:node"
-
-[subsystems.pose_estimator.motors.m]
-can_id = 1
-
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-)";
-
-  Sim sim = Sim::FromToml(kConfig);
+  Sim sim = Sim::FromToml(TelemetryToml(
+      {.pose_topic = "/pose_estimator/state",
+       .subsystems = {Sub("pose_estimator", "//estimator:node", "m")}}));
   auto& estimator = sim.add<EstimatorNode>("pose_estimator");
   auto& telemetry = sim.add<Telemetry>("telemetry");
 
@@ -623,24 +583,8 @@ node = "//talOS/telemetry:node"
 }
 
 TEST(TelemetryTest, DriverStationDecoding) {
-  const std::string kConfig = R"(
-[robot]
-period_us = 10000
-
-[studio]
-topic = "/talos/telemetry"
-
-[subsystems.hw]
-node = "//hw:node"
-
-[subsystems.hw.motors.m]
-can_id = 1
-
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-)";
-
-  Sim sim = Sim::FromToml(kConfig);
+  Sim sim = Sim::FromToml(
+      TelemetryToml({.subsystems = {Sub("hw", "//hw:node", "m")}}));
   auto& hw = sim.add<HardwareNode>("hw");
   auto& telemetry = sim.add<Telemetry>("telemetry");
 
@@ -715,20 +659,10 @@ class BoundaryChannelsNode {
 // sequence, each within the page cap. (The Studio bridge's telemetry_test
 // reassembles such pages channel by channel.)
 TEST(TelemetryTest, ValuesPastOnePagePublishInPages) {
-  Sim sim = Sim::FromToml(R"(
-[robot]
-period_us = 10000
-[studio]
-topic = "/talos/telemetry"
-[subsystems.budget]
-node = "//budget:node"
-channel_count = 300
-[subsystems.budget.motors.m]
-can_id = 1
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-exclude = ["budget/state/*/offset_m"]
-)");
+  Sim sim = Sim::FromToml(TelemetryToml(
+      {.subsystems = {Sub("budget", "//budget:node", "m",
+                          "channel_count = 300\n")},
+       .telemetry_keys = "exclude = [\"budget/state/*/offset_m\"]\n"}));
   auto& source = sim.add<BoundaryChannelsNode>("budget");
   const auto& telemetry = sim.add<Telemetry>("telemetry");
   ASSERT_EQ(telemetry.dictionary().size(), 301u);
@@ -754,21 +688,12 @@ exclude = ["budget/state/*/offset_m"]
 // REQ-CONTRACT-28
 TEST(TelemetryTest, ChannelCapAdmitsExactlyMaxChannels) {
   const auto config = [](std::string_view exclude) {
-    return std::string{R"(
-[robot]
-period_us = 10000
-[studio]
-topic = "/talos/telemetry"
-[subsystems.budget]
-node = "//budget:node"
-channel_count = )"} +
-           std::to_string(telemetry_wire::kMaxChannels / 2) + R"(
-[subsystems.budget.motors.m]
-can_id = 1
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-exclude = [)" +
-           std::string{exclude} + "]\n";
+    return TelemetryToml(
+        {.subsystems = {Sub(
+             "budget", "//budget:node", "m",
+             "channel_count = " +
+                 std::to_string(telemetry_wire::kMaxChannels / 2) + "\n")},
+         .telemetry_keys = "exclude = [" + std::string{exclude} + "]\n"});
   };
   // Two channels per topic plus pose/valid, less one excluded.
   Sim at_cap = Sim::FromToml(config(R"("budget/state/0/offset_m")"));
@@ -778,17 +703,9 @@ exclude = [)" +
 
   Sim over = Sim::FromToml(config(""));
   over.add<BoundaryChannelsNode>("budget");
-  try {
-    over.add<Telemetry>("telemetry");
-    ADD_FAILURE() << "a dictionary past the channel cap constructed";
-  } catch (const std::runtime_error& error) {
-    EXPECT_NE(std::string_view{error.what()}.find("2049 channels"),
-              std::string_view::npos)
-        << error.what();
-    EXPECT_NE(std::string_view{error.what()}.find("budget/state"),
-              std::string_view::npos)
-        << error.what();
-  }
+  EXPECT_TRUE(ThrowsContaining<std::runtime_error>(
+      [&] { over.add<Telemetry>("telemetry"); },
+      {"2049 channels", "budget/state"}));
 }
 
 // `/budget/state` as a struct of `field_count` doubles, each named
@@ -800,43 +717,7 @@ class LongNamesNode {
         static_cast<std::size_t>(node.param<std::int64_t>("field_count", 1));
     const auto name_bytes =
         static_cast<std::size_t>(node.param<std::int64_t>("name_bytes", 1));
-    flatbuffers::FlatBufferBuilder builder;
-    std::vector<flatbuffers::Offset<reflection::Field>> fields;
-    for (std::size_t i = 0; i < count; ++i) {
-      std::string name = std::to_string(i);
-      name.resize(name_bytes, 'x');
-      const auto field_name = builder.CreateString(name);
-      reflection::TypeBuilder type_builder{builder};
-      type_builder.add_base_type(reflection::BaseType::Double);
-      type_builder.add_index(-1);
-      const auto type = type_builder.Finish();
-      reflection::FieldBuilder field_builder{builder};
-      field_builder.add_name(field_name);
-      field_builder.add_type(type);
-      field_builder.add_id(static_cast<std::uint16_t>(i));
-      field_builder.add_offset(static_cast<std::uint16_t>(i * sizeof(double)));
-      fields.push_back(field_builder.Finish());
-    }
-    const auto object_name = builder.CreateString("budget.State");
-    const auto field_vector = builder.CreateVector(fields);
-    reflection::ObjectBuilder object_builder{builder};
-    object_builder.add_name(object_name);
-    object_builder.add_fields(field_vector);
-    object_builder.add_is_struct(true);
-    object_builder.add_minalign(8);
-    object_builder.add_bytesize(
-        static_cast<std::int32_t>(count * sizeof(double)));
-    const auto object = object_builder.Finish();
-    const auto objects = builder.CreateVector(
-        std::vector<flatbuffers::Offset<reflection::Object>>{object});
-    const auto enums = builder.CreateVector(
-        std::vector<flatbuffers::Offset<reflection::Enum>>{});
-    reflection::SchemaBuilder schema_builder{builder};
-    schema_builder.add_objects(objects);
-    schema_builder.add_enums(enums);
-    reflection::FinishSchemaBuffer(builder, schema_builder.Finish());
-    schema_.assign(reinterpret_cast<const char*>(builder.GetBufferPointer()),
-                   builder.GetSize());
+    schema_ = MakeDoubleStructSchema("budget.State", count, name_bytes);
     talos::detail::NodeAccess::add_publisher(
         node, "/budget/state", count * sizeof(double), 8,
         talos::schema::Identity{"budget.State", 12345, schema_});
@@ -861,19 +742,13 @@ std::string LongChannelName(std::size_t name_bytes) {
 
 std::string LongNamesConfig(std::size_t field_count, std::size_t name_bytes,
                             std::string_view telemetry_keys = "") {
-  return R"(
-[robot]
-period_us = 10000
-[subsystems.budget]
-node = "//budget:node"
-field_count = )" +
-         std::to_string(field_count) +
-         "\nname_bytes = " + std::to_string(name_bytes) + R"(
-[subsystems.budget.motors.m]
-can_id = 1
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-)" + std::string{telemetry_keys};
+  return TelemetryToml(
+      {.include_studio = false,
+       .subsystems = {Sub("budget", "//budget:node", "m",
+                          "field_count = " + std::to_string(field_count) +
+                              "\nname_bytes = " + std::to_string(name_bytes) +
+                              "\n")},
+       .telemetry_keys = std::string{telemetry_keys}});
 }
 
 // A node may declare a message of more scalars than a dictionary holds; the
@@ -900,14 +775,8 @@ TEST(TelemetryTest, ExcludedChannelsDoNotCountAgainstATopicsCap) {
   // cap plus one, so the author knows how much to exclude.
   Sim over = Sim::FromToml(LongNamesConfig(2100, 4));
   over.add<LongNamesNode>("budget");
-  try {
-    over.add<Telemetry>("telemetry");
-    ADD_FAILURE() << "a dictionary past the channel cap constructed";
-  } catch (const std::runtime_error& error) {
-    EXPECT_NE(std::string_view{error.what()}.find("budget/state (2100)"),
-              std::string_view::npos)
-        << error.what();
-  }
+  EXPECT_TRUE(ThrowsContaining<std::runtime_error>(
+      [&] { over.add<Telemetry>("telemetry"); }, "budget/state (2100)"));
 }
 
 TEST(TelemetryTest, DictionaryPastOneSlotPagesAndOneChannelMustFitAPage) {
@@ -923,14 +792,8 @@ TEST(TelemetryTest, DictionaryPastOneSlotPagesAndOneChannelMustFitAPage) {
   const std::vector<ChannelDef> oversized{
       {"status/huge", "",
        std::vector<std::string>(1024, std::string(256, 'x'))}};
-  try {
-    MeasurePages(oversized);
-    ADD_FAILURE() << "a channel larger than a dictionary page was accepted";
-  } catch (const std::runtime_error& error) {
-    EXPECT_NE(std::string{error.what()}.find("'status/huge'"),
-              std::string::npos)
-        << error.what();
-  }
+  EXPECT_TRUE(ThrowsContaining<std::runtime_error>(
+      [&] { static_cast<void>(MeasurePages(oversized)); }, "'status/huge'"));
 }
 
 // Owns a topic whose channels fall under Studio's derived/ prefix.
@@ -945,44 +808,28 @@ class DerivedOwnerNode {
 // Studio refuses a whole dictionary over one channel it cannot decode, which
 // blanks the stream; construction refuses that channel instead, by name.
 TEST(TelemetryTest, ChannelStudioCannotDecodeIsRefusedByName) {
-  const auto refusal = [](Sim& sim) -> std::string {
-    try {
-      sim.add<Telemetry>("telemetry");
-    } catch (const std::invalid_argument& error) {
-      return error.what();
-    }
-    return "";
-  };
   Sim at_limit = Sim::FromToml(LongNamesConfig(1, kLongestFieldName));
   at_limit.add<LongNamesNode>("budget");
-  EXPECT_EQ(refusal(at_limit), "");
+  EXPECT_NO_THROW(at_limit.add<Telemetry>("telemetry"));
 
   const std::string over_limit = LongChannelName(kLongestFieldName + 1);
   Sim over = Sim::FromToml(LongNamesConfig(1, kLongestFieldName + 1));
   over.add<LongNamesNode>("budget");
-  const std::string message = refusal(over);
-  EXPECT_NE(message.find("'" + over_limit + "'"), std::string::npos) << message;
+  EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+      [&] { over.add<Telemetry>("telemetry"); }, "'" + over_limit + "'"));
 
   // The remedy the refusal points at: excluding the channel.
   Sim excluded = Sim::FromToml(LongNamesConfig(
       1, kLongestFieldName + 1, "exclude = [\"" + over_limit + "\"]\n"));
   excluded.add<LongNamesNode>("budget");
-  EXPECT_EQ(refusal(excluded), "");
+  EXPECT_NO_THROW(excluded.add<Telemetry>("telemetry"));
 
-  Sim derived = Sim::FromToml(R"(
-[robot]
-period_us = 10000
-[subsystems.derived]
-node = "//derived:node"
-[subsystems.derived.motors.m]
-can_id = 1
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-)");
+  Sim derived = Sim::FromToml(
+      TelemetryToml({.include_studio = false,
+                     .subsystems = {Sub("derived", "//derived:node", "m")}}));
   derived.add<DerivedOwnerNode>("derived");
-  const std::string reserved = refusal(derived);
-  EXPECT_NE(reserved.find("'derived/state/mode'"), std::string::npos)
-      << reserved;
+  EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+      [&] { derived.add<Telemetry>("telemetry"); }, "'derived/state/mode'"));
 }
 
 // REQ-CONTRACT-28: enum labels admit exactly kMaxEnumLabels (1024) labels at
@@ -999,25 +846,13 @@ TEST(TelemetryTest, EnumLabelCapAdmitsMaxLabelsAndRefusesOneMore) {
     return array;
   };
   const auto config = [&](std::size_t count) {
-    return R"(
-[robot]
-period_us = 10000
-[studio]
-topic = "/talos/telemetry"
-[subsystems.demo]
-node = "//demo:node"
-[subsystems.demo.motors.m]
-can_id = 1
-[subsystems.autonomous]
-node = "//autonomous:node"
-routines = )" +
-           make_labels(count) + R"(
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-[[subsystems.telemetry.labels]]
-channel = "demo/state/sample_count"
-from = "autonomous.routines"
-)";
+    return TelemetryToml(
+        {.subsystems = {Sub("demo", "//demo:node", "m"),
+                        Sub("autonomous", "//autonomous:node", "",
+                            "routines = " + make_labels(count) + "\n")},
+         .trailing = "[[subsystems.telemetry.labels]]\n"
+                     "channel = \"demo/state/sample_count\"\n"
+                     "from = \"autonomous.routines\"\n"});
   };
 
   Sim at_cap = Sim::FromToml(config(telemetry_wire::kMaxEnumLabels));
@@ -1047,53 +882,20 @@ from = "autonomous.routines"
 
   Sim over = Sim::FromToml(config(telemetry_wire::kMaxEnumLabels + 1));
   over.add<ShapesNode>("demo");
-  try {
-    over.add<Telemetry>("telemetry");
-    ADD_FAILURE() << "a channel past kMaxEnumLabels constructed";
-  } catch (const std::invalid_argument& error) {
-    const std::string_view msg{error.what()};
-    EXPECT_NE(msg.find("labels[0].from"), std::string_view::npos) << msg;
-    EXPECT_NE(msg.find("1025 labels"), std::string_view::npos) << msg;
-    EXPECT_NE(msg.find("1024-label limit"), std::string_view::npos) << msg;
-  }
+  EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+      [&] { over.add<Telemetry>("telemetry"); },
+      {"labels[0].from", "1025 labels", "1024-label limit"}));
 }
 
 TEST(TelemetryTest, PoseTopicMissingErrors) {
-  const std::string kAbsentConfig = R"(
-[robot]
-period_us = 10000
-
-[studio]
-topic = "/talos/telemetry"
-pose_topic = "/absent/state"
-
-[subsystems.demo.motors.m_demo]
-can_id = 1
-
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-)";
-  Sim sim1 = Sim::FromToml(kAbsentConfig);
+  Sim sim1 =
+      Sim::FromToml(TelemetryToml({.pose_topic = "/absent/state",
+                                   .subsystems = {Sub("demo", "", "m_demo")}}));
   EXPECT_THROW(sim1.add<Telemetry>("telemetry"), std::invalid_argument);
 
-  const std::string kNoPoseFieldConfig = R"(
-[robot]
-period_us = 10000
-
-[studio]
-topic = "/talos/telemetry"
-pose_topic = "/demo/state"
-
-[subsystems.demo]
-node = "//demo:node"
-
-[subsystems.demo.motors.m]
-can_id = 1
-
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-)";
-  Sim sim2 = Sim::FromToml(kNoPoseFieldConfig);
+  Sim sim2 = Sim::FromToml(
+      TelemetryToml({.pose_topic = "/demo/state",
+                     .subsystems = {Sub("demo", "//demo:node", "m")}}));
   sim2.add<ShapesNode>("demo");
   EXPECT_THROW(sim2.add<Telemetry>("telemetry"), std::invalid_argument);
 }
@@ -1120,65 +922,20 @@ class MissingObjectNode {
 };
 
 TEST(TelemetryTest, BadBfbsAndMissingObjectErrors) {
-  const std::string kBadBfbsConfig = R"(
-[robot]
-period_us = 10000
-
-[studio]
-topic = "/talos/telemetry"
-
-[subsystems.bad]
-node = "//bad:node"
-
-[subsystems.bad.motors.m_bad]
-can_id = 1
-
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-)";
-  Sim sim1 = Sim::FromToml(kBadBfbsConfig);
+  Sim sim1 = Sim::FromToml(
+      TelemetryToml({.subsystems = {Sub("bad", "//bad:node", "m_bad")}}));
   sim1.add<BadBfbsNode>("bad");
   EXPECT_THROW(sim1.add<Telemetry>("telemetry"), std::invalid_argument);
 
-  const std::string kMissingObjConfig = R"(
-[robot]
-period_us = 10000
-
-[studio]
-topic = "/talos/telemetry"
-
-[subsystems.missing]
-node = "//missing:node"
-
-[subsystems.missing.motors.m_missing]
-can_id = 1
-
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-)";
-  Sim sim2 = Sim::FromToml(kMissingObjConfig);
+  Sim sim2 = Sim::FromToml(TelemetryToml(
+      {.subsystems = {Sub("missing", "//missing:node", "m_missing")}}));
   sim2.add<MissingObjectNode>("missing");
   EXPECT_THROW(sim2.add<Telemetry>("telemetry"), std::invalid_argument);
 }
 
 TEST(TelemetryTest, EnumLabelsExtraction) {
-  const std::string kConfig = R"(
-[robot]
-period_us = 10000
-
-[studio]
-topic = "/talos/telemetry"
-
-[subsystems.demo]
-node = "//demo:node"
-
-[subsystems.demo.motors.m]
-can_id = 1
-
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-)";
-  Sim sim = Sim::FromToml(kConfig);
+  Sim sim = Sim::FromToml(
+      TelemetryToml({.subsystems = {Sub("demo", "//demo:node", "m")}}));
   sim.add<ShapesNode>("demo");
   auto& telemetry = sim.add<Telemetry>("telemetry");
 
@@ -1194,18 +951,8 @@ node = "//talOS/telemetry:node"
 // Integer fields travel as their exact value, not through a double: 2^53 + 1
 // has no double representation.
 TEST(TelemetryTest, IntegerAbove2To53TravelsExactly) {
-  Sim sim = Sim::FromToml(R"(
-[robot]
-period_us = 10000
-[studio]
-topic = "/talos/telemetry"
-[subsystems.pose_estimator]
-node = "//estimator:node"
-[subsystems.pose_estimator.motors.m]
-can_id = 1
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-)");
+  Sim sim = Sim::FromToml(TelemetryToml(
+      {.subsystems = {Sub("pose_estimator", "//estimator:node", "m")}}));
   auto& estimator = sim.add<EstimatorNode>("pose_estimator");
   const auto& telemetry = sim.add<Telemetry>("telemetry");
   const auto dict = DictionaryMap(telemetry);
@@ -1226,30 +973,11 @@ node = "//talOS/telemetry:node"
 }
 
 TEST(TelemetryTest, AllSourcesStaleEmitsOneClearingFrameThenResumes) {
-  const std::string kConfig = R"(
-[robot]
-period_us = 10000
-
-[studio]
-topic = "/talos/telemetry"
-pose_topic = "/pose_estimator/state"
-
-[subsystems.pose_estimator]
-node = "//estimator:node"
-
-[subsystems.pose_estimator.motors.m_est]
-can_id = 1
-
-[subsystems.demo]
-node = "//demo:node"
-
-[subsystems.demo.motors.m_demo]
-can_id = 2
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-stale_timeout_us = 50000
-)";
-  Sim sim = Sim::FromToml(kConfig);
+  Sim sim = Sim::FromToml(TelemetryToml(
+      {.pose_topic = "/pose_estimator/state",
+       .subsystems = {Sub("pose_estimator", "//estimator:node", "m_est"),
+                      Sub("demo", "//demo:node", "m_demo")},
+       .telemetry_keys = "stale_timeout_us = 50000\n"}));
   auto& estimator = sim.add<EstimatorNode>("pose_estimator");
   auto& shapes = sim.add<ShapesNode>("demo");
   auto& telemetry = sim.add<Telemetry>("telemetry");
@@ -1281,12 +1009,7 @@ stale_timeout_us = 50000
   ASSERT_NE(frame, nullptr);
   const auto stale_sequence = frame->sequence_id();
   EXPECT_EQ(stale_sequence, fresh_sequence + 1);
-  EXPECT_DOUBLE_EQ(frame->chassis()->x(), 0.0);
-  EXPECT_DOUBLE_EQ(frame->chassis()->y(), 0.0);
-  EXPECT_DOUBLE_EQ(frame->chassis()->z(), 0.0);
-  EXPECT_DOUBLE_EQ(frame->chassis()->roll(), 0.0);
-  EXPECT_DOUBLE_EQ(frame->chassis()->pitch(), 0.0);
-  EXPECT_DOUBLE_EQ(frame->chassis()->yaw(), 0.0);
+  ExpectZeroChassis(frame.get());
   // Every other channel is absent: a keyframe carries only pose/valid.
   const auto cleared = DecodeChannels(telemetry, frame);
   ASSERT_EQ(cleared.size(), 1u);
@@ -1533,25 +1256,13 @@ TEST(TelemetryMatrix, BadParameterFailsConstruction) {
 
   // A 256-byte label is accepted at Telemetry construction.
   {
-    Sim sim = Sim::FromToml(R"(
-[robot]
-period_us = 10000
-[studio]
-topic = "/talos/telemetry"
-[subsystems.shooter]
-node = "//shooter:node"
-[subsystems.shooter.motors.m]
-can_id = 1
-[subsystems.autonomous]
-node = "//autonomous:node"
-exact_len = [")" + max_label_str +
-                            R"("]
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-[[subsystems.telemetry.labels]]
-channel = "shooter/status/routine_index"
-from = "autonomous.exact_len"
-)");
+    Sim sim = Sim::FromToml(TelemetryToml(
+        {.subsystems = {Sub("shooter", "//shooter:node", "m"),
+                        Sub("autonomous", "//autonomous:node", "",
+                            "exact_len = [\"" + max_label_str + "\"]\n")},
+         .trailing = "[[subsystems.telemetry.labels]]\n"
+                     "channel = \"shooter/status/routine_index\"\n"
+                     "from = \"autonomous.exact_len\"\n"}));
     sim.add<AlertsNode>("shooter");
     const auto& telemetry = sim.add<Telemetry>("telemetry");
     const auto dict = DictionaryMap(telemetry);
@@ -1562,22 +1273,13 @@ from = "autonomous.exact_len"
   // ApplyLabelSpecs accepts a signed integer (ChannelKind_Int) channel, not
   // only unsigned integers.
   {
-    Sim sim = Sim::FromToml(R"(
-[robot]
-period_us = 10000
-[studio]
-topic = "/talos/telemetry"
-[subsystems.signed_int]
-node = "//signed_int:node"
-[subsystems.autonomous]
-node = "//autonomous:node"
-routines = ["preload", "none", "taxi"]
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-[[subsystems.telemetry.labels]]
-channel = "signed_int/state/mode_index"
-from = "autonomous.routines"
-)");
+    Sim sim = Sim::FromToml(TelemetryToml(
+        {.subsystems = {Sub("signed_int", "//signed_int:node"),
+                        Sub("autonomous", "//autonomous:node", "",
+                            "routines = [\"preload\", \"none\", \"taxi\"]\n")},
+         .trailing = "[[subsystems.telemetry.labels]]\n"
+                     "channel = \"signed_int/state/mode_index\"\n"
+                     "from = \"autonomous.routines\"\n"}));
     sim.add<SignedIntNode>("signed_int");
     const auto& telemetry = sim.add<Telemetry>("telemetry");
     const auto dict = DictionaryMap(telemetry);
@@ -1600,51 +1302,24 @@ from = "autonomous.routines"
                          "labels[0]"},
        }) {
     SCOPED_TRACE(c.what);
-    Sim sim = Sim::FromToml(std::string{R"(
-[robot]
-period_us = 10000
-[studio]
-topic = "/talos/telemetry"
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-)"} + c.body);
-    try {
-      sim.add<Telemetry>("telemetry");
-      ADD_FAILURE() << "constructed";
-    } catch (const std::invalid_argument& error) {
-      EXPECT_NE(std::string_view{error.what()}.find(c.key),
-                std::string_view::npos)
-          << error.what();
-    }
+    Sim sim = Sim::FromToml(TelemetryToml({.telemetry_keys = c.body}));
+    EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+        [&] { sim.add<Telemetry>("telemetry"); }, c.key));
   }
   // An .fbs enum channel already carries labels from reflection and must be
   // refused with "already has labels", not overwritten.
   {
-    Sim sim = Sim::FromToml(R"(
-[robot]
-period_us = 10000
-[studio]
-topic = "/talos/telemetry"
-[subsystems.demo]
-node = "//demo:node"
-[subsystems.autonomous]
-node = "//autonomous:node"
-routines = ["preload", "none", "taxi"]
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-[[subsystems.telemetry.labels]]
-channel = "demo/state/inner/mode"
-from = "autonomous.routines"
-)");
+    Sim sim = Sim::FromToml(TelemetryToml(
+        {.subsystems = {Sub("demo", "//demo:node"),
+                        Sub("autonomous", "//autonomous:node", "",
+                            "routines = [\"preload\", \"none\", \"taxi\"]\n")},
+         .trailing = "[[subsystems.telemetry.labels]]\n"
+                     "channel = \"demo/state/inner/mode\"\n"
+                     "from = \"autonomous.routines\"\n"}));
     sim.add<ShapesNode>("demo");
-    try {
-      sim.add<Telemetry>("telemetry");
-      ADD_FAILURE() << "constructed";
-    } catch (const std::invalid_argument& error) {
-      const std::string_view msg = error.what();
-      EXPECT_NE(msg.find("labels[0].channel"), std::string_view::npos) << msg;
-      EXPECT_NE(msg.find("already has labels"), std::string_view::npos) << msg;
-    }
+    EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+        [&] { sim.add<Telemetry>("telemetry"); },
+        {"labels[0].channel", "already has labels"}));
   }
 
   struct Case {
@@ -1657,6 +1332,17 @@ from = "autonomous.routines"
            std::string{from} + "\"\n";
   };
   const std::string kIndex = "shooter/status/routine_index";
+  const std::string kAutoParams =
+      "routines = [\"preload\", \"none\", \"taxi\"]\n"
+      "empty = []\n"
+      "mixed = [\"a\", 1]\n"
+      "overlong = [\"" +
+      overlong_label_str +
+      "\"]\n"
+      "speeds = [1.0, 2.0]\n"
+      "name_text = \"preload\"\n"
+      "many = " +
+      many + "\n";
   for (const auto& [what, labels, key] : std::vector<Case>{
            {"unknown channel",
             entry("shooter/status/nope", "autonomous.routines"),
@@ -1700,66 +1386,29 @@ from = "autonomous.routines"
             "labels[1].channel"},
        }) {
     SCOPED_TRACE(what);
-    const std::string config = R"(
-[robot]
-period_us = 10000
-[studio]
-topic = "/talos/telemetry"
-[subsystems.shooter]
-node = "//shooter:node"
-[subsystems.shooter.motors.m]
-can_id = 1
-[subsystems.autonomous]
-node = "//autonomous:node"
-routines = ["preload", "none", "taxi"]
-empty = []
-mixed = ["a", 1]
-overlong = [")" + overlong_label_str +
-                               R"("]
-speeds = [1.0, 2.0]
-name_text = "preload"
-many = )" + many + R"(
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-[[subsystems.telemetry.labels]]
-)" + labels;
-    Sim sim = Sim::FromToml(config);
+    Sim sim = Sim::FromToml(TelemetryToml(
+        {.subsystems = {Sub("shooter", "//shooter:node", "m"),
+                        Sub("autonomous", "//autonomous:node", "",
+                            kAutoParams)},
+         .trailing = "[[subsystems.telemetry.labels]]\n" + labels}));
     sim.add<AlertsNode>("shooter");
-    try {
-      sim.add<Telemetry>("telemetry");
-      ADD_FAILURE() << "constructed";
-    } catch (const std::invalid_argument& error) {
-      EXPECT_NE(std::string_view{error.what()}.find(key),
-                std::string_view::npos)
-          << error.what();
-    }
+    EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+        [&] { sim.add<Telemetry>("telemetry"); }, key));
   }
 
-  const char* tmp = std::getenv("TEST_TMPDIR");
-  ASSERT_NE(tmp, nullptr);
-  const std::string file = std::string{tmp} + "/dashboard.toml";
+  ScopedTempDir tmp;
+  const std::string file = tmp.file("dashboard.toml").string();
   // Writes `layout` to `file` and constructs every node of a config that
   // names it, with `telemetry` added to [subsystems.telemetry].
-  const auto construct = [&file](const std::string& layout,
-                                 const std::string& telemetry) {
-    std::ofstream(file) << layout;
-    Sim sim = Sim::FromToml(R"(
-[robot]
-period_us = 10000
-[studio]
-topic = "/talos/telemetry"
-dashboard = ")" + file + R"("
-[subsystems.shooter]
-node = "//shooter:node"
-[subsystems.shooter.motors.m]
-can_id = 1
-[subsystems.hw]
-node = "//hw:node"
-[subsystems.pose_estimator]
-node = "//pose_estimator:node"
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-)" + telemetry);
+  const auto construct = [&tmp, &file](const std::string& layout,
+                                       const std::string& telemetry) {
+    tmp.write("dashboard.toml", layout);
+    Sim sim = Sim::FromToml(TelemetryToml(
+        {.dashboard = file,
+         .subsystems = {Sub("shooter", "//shooter:node", "m"),
+                        Sub("hw", "//hw:node"),
+                        Sub("pose_estimator", "//pose_estimator:node")},
+         .telemetry_keys = telemetry}));
     sim.add<AlertsNode>("shooter");
     sim.add<HardwareNode>("hw");
     sim.add<EstimatorNode>("pose_estimator");
@@ -1821,14 +1470,8 @@ at = [1, 0, 1, 1]
             "[dashboard].budget_bytes_per_s"},
        }) {
     SCOPED_TRACE(what);
-    try {
-      construct(layout, telemetry);
-      ADD_FAILURE() << "constructed";
-    } catch (const DashboardLayoutError& error) {
-      const std::string_view message = error.what();
-      EXPECT_NE(message.find(file), std::string_view::npos) << message;
-      EXPECT_NE(message.find(key), std::string_view::npos) << message;
-    }
+    EXPECT_TRUE(ThrowsContaining<DashboardLayoutError>(
+        [&] { construct(layout, telemetry); }, {file, key}));
   }
 }
 
@@ -1848,32 +1491,22 @@ class HardwareStatusNode {
 // worst case once the dictionary holds it, and once only beside an `alerts`
 // widget; a graph without /hw/status adds nothing.
 TEST(TelemetryMatrix, DriveFeedBudgetCountsTheRoboRioLinkChannel) {
-  const char* tmp = std::getenv("TEST_TMPDIR");
-  ASSERT_NE(tmp, nullptr);
-  const std::string file = std::string{tmp} + "/link_dashboard.toml";
-  const auto construct = [&file](std::uint32_t budget, bool alerts_widget,
-                                 bool hardware_status) {
-    std::ofstream(file) << "[dashboard]\nupdate_hz = 10\n"
-                        << "budget_bytes_per_s = " << budget << "\n"
-                        << "[[widgets]]\nkind = \"number\"\n"
-                        << "at = [0, 0, 1, 1]\n"
-                        << "channel = \"shooter/status/supply_v\"\n"
-                        << (alerts_widget ? "[[widgets]]\nkind = \"alerts\"\n"
-                                            "at = [1, 0, 1, 1]\n"
-                                          : "");
-    Sim sim = Sim::FromToml(R"(
-[robot]
-period_us = 10000
-[studio]
-topic = "/talos/telemetry"
-dashboard = ")" + file + R"("
-[subsystems.shooter]
-node = "//shooter:node"
-[subsystems.hw]
-node = "//hw:node"
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-)");
+  ScopedTempDir tmp;
+  const std::string file = tmp.file("link_dashboard.toml").string();
+  const auto construct = [&tmp, &file](std::uint32_t budget, bool alerts_widget,
+                                       bool hardware_status) {
+    tmp.write("link_dashboard.toml",
+              "[dashboard]\nupdate_hz = 10\nbudget_bytes_per_s = " +
+                  std::to_string(budget) +
+                  "\n[[widgets]]\nkind = \"number\"\nat = [0, 0, 1, 1]\n"
+                  "channel = \"shooter/status/supply_v\"\n" +
+                  std::string{alerts_widget ? "[[widgets]]\nkind = \"alerts\"\n"
+                                              "at = [1, 0, 1, 1]\n"
+                                            : ""});
+    Sim sim = Sim::FromToml(
+        TelemetryToml({.dashboard = file,
+                       .subsystems = {Sub("shooter", "//shooter:node"),
+                                      Sub("hw", "//hw:node")}}));
     sim.add<AlertsNode>("shooter");
     if (hardware_status) sim.add<HardwareStatusNode>("hw");
     sim.add<Telemetry>("telemetry");
@@ -1899,16 +1532,10 @@ node = "//talOS/telemetry:node"
     SCOPED_TRACE(c.what);
     if (c.constructs) {
       EXPECT_NO_THROW(construct(c.budget, c.alerts_widget, c.hardware_status));
-      continue;
-    }
-    try {
-      construct(c.budget, c.alerts_widget, c.hardware_status);
-      ADD_FAILURE() << "constructed";
-    } catch (const DashboardLayoutError& error) {
-      EXPECT_NE(
-          std::string_view{error.what()}.find("[dashboard].budget_bytes_per_s"),
-          std::string_view::npos)
-          << error.what();
+    } else {
+      EXPECT_TRUE(ThrowsContaining<DashboardLayoutError>(
+          [&] { construct(c.budget, c.alerts_widget, c.hardware_status); },
+          "[dashboard].budget_bytes_per_s"));
     }
   }
 }
@@ -2012,25 +1639,14 @@ TEST(TelemetryMatrix, UpdateDoesNotAllocate) {
       !why.empty()) {
     GTEST_SKIP() << why;
   }
-  Sim sim = Sim::FromToml(R"(
-[robot]
-period_us = 10000
-[studio]
-topic = "/talos/telemetry"
-pose_topic = "/pose_estimator/state"
-[subsystems.demo]
-node = "//demo:node"
-[subsystems.demo.motors.m]
-can_id = 1
-[subsystems.autonomous]
-node = "//autonomous:node"
-routines = ["preload", "none", "taxi"]
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-[[subsystems.telemetry.labels]]
-channel = "demo/status/alerts/routine_index"
-from = "autonomous.routines"
-)");
+  Sim sim = Sim::FromToml(TelemetryToml(
+      {.pose_topic = "/pose_estimator/state",
+       .subsystems = {Sub("demo", "//demo:node", "m"),
+                      Sub("autonomous", "//autonomous:node", "",
+                          "routines = [\"preload\", \"none\", \"taxi\"]\n")},
+       .trailing = "[[subsystems.telemetry.labels]]\n"
+                   "channel = \"demo/status/alerts/routine_index\"\n"
+                   "from = \"autonomous.routines\"\n"}));
   sim.add<LiveSources>("demo");
   const auto& telemetry = sim.add<Telemetry>("telemetry");
   ASSERT_GE(MeasurePages(telemetry.dictionary()).value_pages, 2u);
@@ -2189,23 +1805,9 @@ class OutOfBoundsValidPoseTopicNode {
 // x_m/y_m/yaw_rad, Bool for valid) and message_bytes bounds before recording
 // offsets read by memcpy in update().
 TEST(TelemetryTest, PoseExtractionRefusesWrongTypesAndOutOfBoundsOffsets) {
-  const std::string kConfig = R"(
-[robot]
-period_us = 10000
-
-[studio]
-topic = "/talos/telemetry"
-pose_topic = "/pose_estimator/state"
-
-[subsystems.pose_estimator]
-node = "//pose_estimator:node"
-
-[subsystems.pose_estimator.motors.m]
-can_id = 1
-
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-)";
+  const std::string kConfig = TelemetryToml(
+      {.pose_topic = "/pose_estimator/state",
+       .subsystems = {Sub("pose_estimator", "//pose_estimator:node", "m")}});
 
   // 1. Float fields inside geometry.Pose2d instead of Double.
   {
@@ -2264,49 +1866,62 @@ class CollectingPort final
   std::vector<FrameHolder>& frames_;
 };
 
-// Builds a flat reflection schema for a struct of `count` doubles, each field
-// named with `name_bytes` characters.
-std::string MakeDoubleStructSchema(std::string_view object_name,
-                                   std::size_t count, std::size_t name_bytes) {
-  flatbuffers::FlatBufferBuilder builder;
-  std::vector<flatbuffers::Offset<reflection::Field>> fields;
-  fields.reserve(count);
-  for (std::size_t i = 0; i < count; ++i) {
-    std::string name = std::to_string(i);
-    if (name.size() < name_bytes) name.resize(name_bytes, 'x');
-    const auto field_name = builder.CreateString(name);
-    reflection::TypeBuilder type_builder{builder};
-    type_builder.add_base_type(reflection::BaseType::Double);
-    type_builder.add_index(-1);
-    const auto type = type_builder.Finish();
-    reflection::FieldBuilder field_builder{builder};
-    field_builder.add_name(field_name);
-    field_builder.add_type(type);
-    field_builder.add_id(static_cast<std::uint16_t>(i));
-    field_builder.add_offset(static_cast<std::uint16_t>(i * sizeof(double)));
-    fields.push_back(field_builder.Finish());
+// Runs a source node alongside Telemetry with a CollectingPort capturing every
+// frame emitted on each tick.
+template <typename SourceNode>
+struct CollectingHarness {
+  ScopedTempDir tmp;
+  std::string config_path;
+  std::shared_ptr<const config::RobotConfig> config;
+  event::SimulationEnvironment env;
+  event::SimulatedEventLoop<> src_loop{env};
+  talos::detail::LoopPortFor<event::SimulatedEventLoop<>> src_port{src_loop};
+  std::unique_ptr<talos::Node> src_node;
+  std::unique_ptr<SourceNode> src;
+  talos::detail::DeclaredGraph graph;
+  std::vector<FrameHolder> collected;
+  event::SimulatedEventLoop<> tel_loop{env};
+  CollectingPort tel_port{tel_loop, collected};
+  std::unique_ptr<talos::Node> tel_node;
+  std::unique_ptr<Telemetry> telemetry;
+
+  CollectingHarness(std::string_view toml, std::string_view src_name,
+                    std::string_view src_target)
+      : config_path{tmp.write("robot.toml", toml).string()},
+        config{std::make_shared<const config::RobotConfig>(
+            config::ParseRobotConfig(config_path))} {
+    src_node = talos::detail::NodeAccess::create(talos::detail::NodeSetup{
+        .name = std::string{src_name},
+        .config_path = config_path,
+        .config = config,
+        .loop = &src_port,
+    });
+    src = std::make_unique<SourceNode>(*src_node);
+    talos::detail::NodeAccess::set_update(*src_node, [this] { src->update(); });
+    talos::detail::NodeAccess::start(*src_node);
+    graph.push_back(talos::detail::DescribeNode(
+        *src_node, std::string{src_target}, src_loop.manifest(),
+        introspect::LoopSourceFlags(src_loop)));
+
+    tel_node = talos::detail::NodeAccess::create(talos::detail::NodeSetup{
+        .name = "telemetry",
+        .config_path = config_path,
+        .config = config,
+        .loop = &tel_port,
+        .graph = [this] { return &graph; },
+    });
+    telemetry = std::make_unique<Telemetry>(*tel_node);
+    talos::detail::NodeAccess::set_update(*tel_node,
+                                          [this] { telemetry->update(); });
+    talos::detail::NodeAccess::start(*tel_node);
   }
-  const auto obj_name = builder.CreateString(object_name);
-  const auto field_vector = builder.CreateVector(fields);
-  reflection::ObjectBuilder object_builder{builder};
-  object_builder.add_name(obj_name);
-  object_builder.add_fields(field_vector);
-  object_builder.add_is_struct(true);
-  object_builder.add_minalign(8);
-  object_builder.add_bytesize(
-      static_cast<std::int32_t>(count * sizeof(double)));
-  const auto object = object_builder.Finish();
-  const auto objects = builder.CreateVector(
-      std::vector<flatbuffers::Offset<reflection::Object>>{object});
-  const auto enums = builder.CreateVector(
-      std::vector<flatbuffers::Offset<reflection::Enum>>{});
-  reflection::SchemaBuilder schema_builder{builder};
-  schema_builder.add_objects(objects);
-  schema_builder.add_enums(enums);
-  reflection::FinishSchemaBuffer(builder, schema_builder.Finish());
-  return {reinterpret_cast<const char*>(builder.GetBufferPointer()),
-          builder.GetSize()};
-}
+
+  void run_until_ns(std::int64_t nanos) {
+    const auto at = event::MonotonicTime::from_nanos(nanos);
+    src_loop.run_until(at);
+    tel_loop.run_until(at);
+  }
+};
 
 // Publishes `/budget/state` with enough long-named double channels that both
 // dictionary pages and value pages span multiple frames each tick.
@@ -2340,57 +1955,11 @@ class MultiPageSourceNode {
 // emits every dictionary page before its value pages; ticks 1..99 emit value
 // pages only.
 TEST(TelemetryTest, DictionaryPagesEmitFirstOnTick0AndEvery100thTick) {
-  const char* tmp = std::getenv("TEST_TMPDIR");
-  ASSERT_NE(tmp, nullptr);
-  const std::string config_path = std::string{tmp} + "/telemetry_cadence_" +
-                                  std::to_string(::getpid()) + ".toml";
-  {
-    std::ofstream out{config_path};
-    out << R"(
-[robot]
-period_us = 10000
-[studio]
-topic = "/talos/telemetry"
-[subsystems.budget]
-node = "//budget:node"
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-)";
-  }
-  const auto config = std::make_shared<const config::RobotConfig>(
-      config::ParseRobotConfig(config_path));
-
-  event::SimulationEnvironment env;
-  event::SimulatedEventLoop<> src_loop{env};
-  talos::detail::LoopPortFor<event::SimulatedEventLoop<>> src_port{src_loop};
-  auto src_node = talos::detail::NodeAccess::create(talos::detail::NodeSetup{
-      .name = "budget",
-      .config_path = config_path,
-      .config = config,
-      .loop = &src_port,
-  });
-  MultiPageSourceNode src{*src_node};
-  talos::detail::NodeAccess::set_update(*src_node, [&] { src.update(); });
-  talos::detail::NodeAccess::start(*src_node);
-
-  talos::detail::DeclaredGraph graph;
-  graph.push_back(talos::detail::DescribeNode(
-      *src_node, "//budget:node", src_loop.manifest(),
-      introspect::LoopSourceFlags(src_loop)));
-
-  std::vector<FrameHolder> collected;
-  event::SimulatedEventLoop<> tel_loop{env};
-  CollectingPort tel_port{tel_loop, collected};
-  auto tel_node = talos::detail::NodeAccess::create(talos::detail::NodeSetup{
-      .name = "telemetry",
-      .config_path = config_path,
-      .config = config,
-      .loop = &tel_port,
-      .graph = [&graph] { return &graph; },
-  });
-  Telemetry telemetry{*tel_node};
-  talos::detail::NodeAccess::set_update(*tel_node, [&] { telemetry.update(); });
-  talos::detail::NodeAccess::start(*tel_node);
+  CollectingHarness<MultiPageSourceNode> harness{
+      TelemetryToml({.subsystems = {Sub("budget", "//budget:node")}}), "budget",
+      "//budget:node"};
+  const Telemetry& telemetry = *harness.telemetry;
+  const auto& collected = harness.collected;
 
   const PageBudget budget = MeasurePages(telemetry.dictionary());
   ASSERT_GE(budget.dictionary_pages, 2u);
@@ -2400,10 +1969,7 @@ node = "//talOS/telemetry:node"
   for (std::uint64_t tick = 0; tick < kTicks; ++tick) {
     SCOPED_TRACE("tick " + std::to_string(tick));
     const std::size_t before = collected.size();
-    const auto at = event::MonotonicTime::from_nanos(
-        static_cast<std::int64_t>((tick + 1) * 10'000'000LL));
-    src_loop.run_until(at);
-    tel_loop.run_until(at);
+    harness.run_until_ns(static_cast<std::int64_t>((tick + 1) * 10'000'000LL));
 
     const std::size_t emitted = collected.size() - before;
     const bool expect_dict = (tick % 100 == 0);
@@ -2445,7 +2011,6 @@ node = "//talOS/telemetry:node"
       EXPECT_EQ(frame->page_count(), budget.value_pages);
     }
   }
-  std::remove(config_path.c_str());
 }
 
 // Publishes four topics with distinct channel counts whose alphabetical order
@@ -2485,16 +2050,8 @@ class DistinctSizedTopicsNode {
 // listing the largest contributing topics in descending channel-count order
 // and omitting smaller topics beyond the top three.
 TEST(TelemetryTest, ChannelCapErrorOrdersLargestSourcesDescending) {
-  Sim sim = Sim::FromToml(R"(
-[robot]
-period_us = 10000
-[studio]
-topic = "/talos/telemetry"
-[subsystems.sized]
-node = "//sized:node"
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-)");
+  Sim sim = Sim::FromToml(
+      TelemetryToml({.subsystems = {Sub("sized", "//sized:node")}}));
   sim.add<DistinctSizedTopicsNode>("sized");
   try {
     sim.add<Telemetry>("telemetry");
@@ -2554,42 +2111,21 @@ class OmittedObjectsPoseTopicNode {
 // be refused with std::invalid_argument naming the schema and/or pose topic,
 // never dereferenced.
 TEST(TelemetryTest, PoseExtractionRefusesSchemaWithEmptyOrOmittedObjects) {
-  constexpr const char* kConfig = R"(
-[robot]
-period_us = 10000
-[studio]
-topic = "/talos/telemetry"
-pose_topic = "/pose_estimator/state"
-[subsystems.pose_estimator]
-node = "//pose_estimator:node"
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-)";
+  const std::string kConfig = TelemetryToml(
+      {.pose_topic = "/pose_estimator/state",
+       .subsystems = {Sub("pose_estimator", "//pose_estimator:node")}});
   {
     Sim sim = Sim::FromToml(kConfig);
     sim.add<EmptyObjectsPoseTopicNode>("pose_estimator");
-    try {
-      sim.add<Telemetry>("telemetry");
-      ADD_FAILURE() << "constructed despite empty schema->objects()";
-    } catch (const std::invalid_argument& error) {
-      const std::string_view msg = error.what();
-      EXPECT_NE(msg.find("pose_test.EmptySchema"), std::string_view::npos)
-          << msg;
-      EXPECT_NE(msg.find("/pose_estimator/state"), std::string_view::npos)
-          << msg;
-    }
+    EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+        [&] { sim.add<Telemetry>("telemetry"); },
+        {"pose_test.EmptySchema", "/pose_estimator/state"}));
   }
   {
     Sim sim = Sim::FromToml(kConfig);
     sim.add<OmittedObjectsPoseTopicNode>("pose_estimator");
-    try {
-      sim.add<Telemetry>("telemetry");
-      ADD_FAILURE() << "constructed despite omitted schema->objects()";
-    } catch (const std::invalid_argument& error) {
-      const std::string_view msg = error.what();
-      EXPECT_NE(msg.find("/pose_estimator/state"), std::string_view::npos)
-          << msg;
-    }
+    EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+        [&] { sim.add<Telemetry>("telemetry"); }, "/pose_estimator/state"));
   }
 }
 
@@ -2657,79 +2193,32 @@ TEST(TelemetryTest, CombinedPagesExceedingRingSlotCountIsRefused) {
   }
   big_labels += "]";
   const auto make_config = [&big_labels](std::size_t count) {
-    std::string toml =
-        "[robot]\nperiod_us = 10000\n"
-        "[studio]\ntopic = \"/talos/telemetry\"\n"
-        "[subsystems.budget]\nnode = \"//budget:node\"\n"
-        "field_count = " +
-        std::to_string(count) +
-        "\n"
-        "big_labels = " +
-        big_labels +
-        "\n"
-        "[subsystems.telemetry]\nnode = \"//talOS/telemetry:node\"\n";
+    std::string trailing;
     for (std::size_t i = 0; i < count; ++i) {
-      toml += "[[subsystems.telemetry.labels]]\nchannel = \"budget/state/f" +
-              std::to_string(i) + "\"\nfrom = \"budget.big_labels\"\n";
+      trailing +=
+          "[[subsystems.telemetry.labels]]\nchannel = \"budget/state/f" +
+          std::to_string(i) + "\"\nfrom = \"budget.big_labels\"\n";
     }
-    return toml;
+    return TelemetryToml(
+        {.subsystems = {Sub("budget", "//budget:node", "",
+                            "field_count = " + std::to_string(count) +
+                                "\nbig_labels = " + big_labels + "\n")},
+         .trailing = std::move(trailing)});
   };
 
   // Exact boundary 63 (62 dictionary + 1 value): accepted, and tick 0 drains
   // all 63 pages intact (dropped == 0) through a 64-slot OVERWRITE_OLDEST ring.
   {
-    const char* tmp = std::getenv("TEST_TMPDIR");
-    ASSERT_NE(tmp, nullptr);
-    const std::string config_path = std::string{tmp} + "/telemetry_burst63_" +
-                                    std::to_string(::getpid()) + ".toml";
-    {
-      std::ofstream out{config_path};
-      out << make_config(telemetry_wire::slot_count - 2);
-    }
-    const auto config = std::make_shared<const config::RobotConfig>(
-        config::ParseRobotConfig(config_path));
-
-    event::SimulationEnvironment env;
-    event::SimulatedEventLoop<> src_loop{env};
-    talos::detail::LoopPortFor<event::SimulatedEventLoop<>> src_port{src_loop};
-    auto src_node = talos::detail::NodeAccess::create(talos::detail::NodeSetup{
-        .name = "budget",
-        .config_path = config_path,
-        .config = config,
-        .loop = &src_port,
-    });
-    LabelledBytesSourceNode src{*src_node};
-    talos::detail::NodeAccess::set_update(*src_node, [&] { src.update(); });
-    talos::detail::NodeAccess::start(*src_node);
-
-    talos::detail::DeclaredGraph graph;
-    graph.push_back(talos::detail::DescribeNode(
-        *src_node, "//budget:node", src_loop.manifest(),
-        introspect::LoopSourceFlags(src_loop)));
-
-    std::vector<FrameHolder> collected;
-    event::SimulatedEventLoop<> tel_loop{env};
-    CollectingPort tel_port{tel_loop, collected};
-    auto tel_node = talos::detail::NodeAccess::create(talos::detail::NodeSetup{
-        .name = "telemetry",
-        .config_path = config_path,
-        .config = config,
-        .loop = &tel_port,
-        .graph = [&graph] { return &graph; },
-    });
-    Telemetry telemetry{*tel_node};
-    const PageBudget budget = MeasurePages(telemetry.dictionary());
+    CollectingHarness<LabelledBytesSourceNode> harness{
+        make_config(telemetry_wire::slot_count - 2), "budget", "//budget:node"};
+    const PageBudget budget = MeasurePages(harness.telemetry->dictionary());
     ASSERT_EQ(budget.dictionary_pages, telemetry_wire::slot_count - 2);
     ASSERT_EQ(budget.value_pages, 1u);
     ASSERT_EQ(budget.dictionary_pages + budget.value_pages,
               telemetry_wire::slot_count - 1);
 
-    talos::detail::NodeAccess::set_update(*tel_node,
-                                          [&] { telemetry.update(); });
-    talos::detail::NodeAccess::start(*tel_node);
-    const auto at = event::MonotonicTime::from_nanos(10'000'000LL);
-    src_loop.run_until(at);
-    tel_loop.run_until(at);
+    harness.run_until_ns(10'000'000LL);
+    const auto& collected = harness.collected;
     ASSERT_EQ(collected.size(), telemetry_wire::slot_count - 1);
 
     const std::string topic = "/test/telemetry/b" + std::to_string(::getpid());
@@ -2777,24 +2266,15 @@ TEST(TelemetryTest, CombinedPagesExceedingRingSlotCountIsRefused) {
     }
     EXPECT_EQ(reader_q.read_next(*reader, slot, info), ReadResult::EMPTY);
     reader_q.release_reader(*reader);
-    std::remove(config_path.c_str());
   }
 
   // Exact boundary 64 (63 dictionary + 1 value): refused because writing 64
   // pages into a 64-slot OVERWRITE_OLDEST ring self-laps dictionary page 0.
   Sim over = Sim::FromToml(make_config(telemetry_wire::slot_count - 1));
   over.add<LabelledBytesSourceNode>("budget");
-  try {
-    over.add<Telemetry>("telemetry");
-    ADD_FAILURE() << "accepted dictionary requiring 64 combined pages";
-  } catch (const std::runtime_error& error) {
-    const std::string_view msg = error.what();
-    EXPECT_NE(msg.find("64 pages"), std::string_view::npos) << msg;
-    EXPECT_NE(msg.find("63 dictionary + 1 value"), std::string_view::npos)
-        << msg;
-    EXPECT_NE(msg.find("63-page"), std::string_view::npos) << msg;
-    EXPECT_NE(msg.find("64-slot"), std::string_view::npos) << msg;
-  }
+  EXPECT_TRUE(ThrowsContaining<std::runtime_error>(
+      [&] { over.add<Telemetry>("telemetry"); },
+      {"64 pages", "63 dictionary + 1 value", "63-page", "64-slot"}));
 }
 
 // Publishes a 3-segment topic `/big/state/sub` with 2100 doubles so excess
@@ -2816,16 +2296,8 @@ class ThreeSegmentOversizedNode {
 // REQ-OPS-22: excess channels on a 3-segment topic bucket under `owner/role`
 // together with its built channels in the cap refusal.
 TEST(TelemetryTest, ExcessChannelsBucketByOwnerAndRole) {
-  Sim sim = Sim::FromToml(R"(
-[robot]
-period_us = 10000
-[studio]
-topic = "/talos/telemetry"
-[subsystems.big]
-node = "//big:node"
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-)");
+  Sim sim =
+      Sim::FromToml(TelemetryToml({.subsystems = {Sub("big", "//big:node")}}));
   sim.add<ThreeSegmentOversizedNode>("big");
   try {
     sim.add<Telemetry>("telemetry");
@@ -2842,23 +2314,11 @@ node = "//talOS/telemetry:node"
 // `[subsystems.telemetry]` constructs cleanly and records a read of `"labels"`
 // so `LintParameterKeys` never flags it as unread.
 TEST(TelemetryTest, EmptyLabelsArrayRecordsParamRead) {
-  const char* tmp = std::getenv("TEST_TMPDIR");
-  ASSERT_NE(tmp, nullptr);
-  const std::string config_path = std::string{tmp} +
-                                  "/telemetry_empty_labels_" +
-                                  std::to_string(::getpid()) + ".toml";
-  {
-    std::ofstream out{config_path};
-    out << R"(
-[robot]
-period_us = 10000
-[studio]
-topic = "/talos/telemetry"
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-labels = []
-)";
-  }
+  ScopedTempDir tmp;
+  const std::string config_path =
+      tmp.write("robot.toml",
+                TelemetryToml({.telemetry_keys = "labels = []\n"}))
+          .string();
   const auto config = std::make_shared<const config::RobotConfig>(
       config::ParseRobotConfig(config_path));
   event::SimulationEnvironment env;
@@ -2882,7 +2342,6 @@ labels = []
     }
   }
   EXPECT_TRUE(saw_labels);
-  std::remove(config_path.c_str());
 }
 
 // REQ-OPS-42: EnvelopeChannels prepends two header channels (`mode_since_us`,
@@ -2955,22 +2414,9 @@ class ChassisPoseNode {
 // guards finiteness across all 6 axes, and performs zero heap allocations in
 // update().
 TEST(TelemetryTest, SixDofChassisPoseExtractsAllAxesGuardsFinitenessNoAlloc) {
-  const std::string kConfig = R"(
-[robot]
-period_us = 10000
-
-[studio]
-topic = "/talos/telemetry"
-pose_topic = "/sim/state/chassis"
-
-[subsystems.sim_node]
-node = "//sim_node:node"
-
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-)";
-
-  Sim sim = Sim::FromToml(kConfig);
+  Sim sim = Sim::FromToml(
+      TelemetryToml({.pose_topic = "/sim/state/chassis",
+                     .subsystems = {Sub("sim_node", "//sim_node:node")}}));
   auto& pub = sim.add<ChassisPoseNode>("sim_node");
   auto& telemetry = sim.add<Telemetry>("telemetry");
 
@@ -3011,16 +2457,9 @@ node = "//talOS/telemetry:node"
     pub.pose_.send(bad);
     sim.step(20ms);
     const auto bad_frame = LatestFrame(sim, "/talos/telemetry");
-    ASSERT_NE(bad_frame, nullptr);
-    ASSERT_NE(bad_frame->chassis(), nullptr);
+    ExpectZeroChassis(bad_frame.get());
     EXPECT_DOUBLE_EQ(DecodeChannels(telemetry, bad_frame).at("pose/valid"),
                      0.0);
-    EXPECT_DOUBLE_EQ(bad_frame->chassis()->x(), 0.0);
-    EXPECT_DOUBLE_EQ(bad_frame->chassis()->y(), 0.0);
-    EXPECT_DOUBLE_EQ(bad_frame->chassis()->z(), 0.0);
-    EXPECT_DOUBLE_EQ(bad_frame->chassis()->roll(), 0.0);
-    EXPECT_DOUBLE_EQ(bad_frame->chassis()->pitch(), 0.0);
-    EXPECT_DOUBLE_EQ(bad_frame->chassis()->yaw(), 0.0);
   }
 
   // Zero allocation in steady-state update() with 6-DoF pose extraction.
@@ -3089,17 +2528,9 @@ class HybridPoseNode {
 // axes to 0, and fails closed when an optional 3D field has the wrong type or
 // exceeds message_bytes.
 TEST(TelemetryTest, SixDofOptionalFieldsValidateTypeAndBounds) {
-  const std::string kConfig = R"(
-[robot]
-period_us = 10000
-[studio]
-topic = "/talos/telemetry"
-pose_topic = "/crafted/state"
-[subsystems.crafted]
-node = "//crafted:node"
-[subsystems.telemetry]
-node = "//talOS/telemetry:node"
-)";
+  const std::string kConfig =
+      TelemetryToml({.pose_topic = "/crafted/state",
+                     .subsystems = {Sub("crafted", "//crafted:node")}});
 
   // Wrong type (float instead of double) for z_m is refused.
   {

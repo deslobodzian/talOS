@@ -30,6 +30,7 @@
 #include "talOS/hardware/gateway.h"
 #include "talOS/hardware/packet.h"
 #include "talOS/node/testing.h"
+#include "talOS/process/test_support.h"
 
 namespace talos {
 namespace {
@@ -39,6 +40,7 @@ using hardware::Mode;
 using hardware::Packet;
 using testing::Sim;
 using testing::SimHardware;
+using testing::ThrowsContaining;
 
 constexpr const char* kRobotToml = R"(
 [robot]
@@ -141,6 +143,69 @@ hardware::State LatestState(const Sim& sim) {
   return state;
 }
 
+void PublishState(Sim& sim, const hardware::State& state) {
+  Packet packet{};
+  packet.size =
+      static_cast<std::uint32_t>(hardware::Encode(state, packet.data));
+  sim.publish(hardware::kStateTopic, packet);
+}
+
+void PublishDs(Sim& sim, const driver_station::DriverStationData& data) {
+  Packet packet{};
+  packet.size =
+      static_cast<std::uint32_t>(driver_station::Encode(data, packet.data));
+  sim.publish(hardware::kDriverStationTopic, packet);
+}
+
+struct MechTest : public ::testing::Test {
+  Sim sim = Sim::FromToml(kRobotToml);
+  Mech& mech = sim.add<Mech>("mech");
+  Node& node = sim.node("mech");
+  const HardwareLink& link = node.extension<HardwareLink>();
+  std::unique_ptr<SimHardware> hw = std::make_unique<SimHardware>(sim);
+};
+
+struct Watcher {
+  explicit Watcher(Node& n) : node{n}, sw{n, "switch"} {}
+  Node& node;
+  DigitalInput sw;
+};
+
+struct WatcherTest : public ::testing::Test {
+  Sim sim = Sim::FromToml(kRobotToml);
+  Watcher& watcher = sim.add<Watcher>("watcher");
+  Node& node = sim.node("watcher");
+  HardwareLink& link = node.extension<HardwareLink>();
+  std::uint64_t config_id = hardware::ConfigurationId(link.config().hardware);
+};
+
+// Two handles on one node share its subscription and both hear each packet.
+struct Pilot {
+  explicit Pilot(Node& n)
+      : ds{n, [this] { ++packets; }}, second{n, [this] { ++second_packets; }} {}
+  DriverStation ds;
+  DriverStation second;
+  int packets = 0;
+  int second_packets = 0;
+};
+
+struct PilotTest : public ::testing::Test {
+  Sim sim = Sim::FromToml(kRobotToml);
+  Pilot& pilot = sim.add<Pilot>("watcher");
+};
+
+void PublishManualState(Sim& sim, std::uint64_t config_id,
+                        std::uint64_t sample_time_us, std::uint32_t flags,
+                        std::uint64_t boot_id = 7) {
+  hardware::State state{};
+  state.config_id = config_id;
+  state.boot_id = boot_id;
+  state.sample_time_us = sample_time_us;
+  state.flags = flags;
+  PublishState(sim, state);
+  sim.step(5ms);
+}
+
 // REQ-CONTRACT-34
 TEST(Devices, NothingIsSentBeforeTheFirstAcceptedState) {
   auto sim = Sim::FromToml(kRobotToml);
@@ -183,46 +248,40 @@ TEST(Devices, NothingIsSentBeforeTheFirstAcceptedState) {
 // is dropped) goes out neutral in that tick's request.
 // REQ-SAFE-02
 // REQ-SAFE-42: the opt-out keeps the robot_enabled half of the gate.
-TEST(Devices, MotorsAreNeutralUntilEnabledAndEchoTheStateIdentity) {
-  auto sim = Sim::FromToml(kRobotToml);
-  auto& mech = sim.add<Mech>("mech");
-  SimHardware hw{sim};
+TEST_F(MechTest, MotorsAreNeutralUntilEnabledAndEchoTheStateIdentity) {
   mech.a_velocity = 12.5;
   sim.step(20ms);
 
   EXPECT_FALSE(mech.enabled_in_update);
-  EXPECT_EQ(hw.motor_request("mech", "a").mode, Mode::kNeutral);
+  EXPECT_EQ(hw->motor_request("mech", "a").mode, Mode::kNeutral);
   const auto command = LastCommand(sim);
-  if (!command.has_value()) {
-    FAIL() << "no command sent";
-  }
+  ASSERT_TRUE(command.has_value()) << "no command sent";
   EXPECT_EQ(command->count, 2);  // every owned motor, every flush
   EXPECT_EQ(command->boot_id, 1u);
   EXPECT_EQ(command->epoch, 1u);
-  const auto& link = sim.node("mech").extension<HardwareLink>();
   EXPECT_EQ(command->config_id,
             hardware::ConfigurationId(link.config().hardware));
   EXPECT_GT(command->observed_time_us, 0u);
   EXPECT_LE(command->observed_time_us, 20000u);
 
-  hw.enable();
+  hw->enable();
   sim.step(10ms);
   EXPECT_TRUE(mech.enabled_in_update);
-  const auto a = hw.motor_request("mech", "a");
+  const auto a = hw->motor_request("mech", "a");
   EXPECT_EQ(a.mode, Mode::kVelocity);
   EXPECT_DOUBLE_EQ(a.demand, 12.5);
   EXPECT_DOUBLE_EQ(a.feedforward_v, 0.5);
   EXPECT_EQ(a.slot, 1);
-  EXPECT_EQ(hw.motor_request("mech", "b").mode, Mode::kNeutral);  // unset
+  EXPECT_EQ(hw->motor_request("mech", "b").mode, Mode::kNeutral);  // unset
 
   mech.a_velocity.reset();  // no longer set: neutral on the next flush
   sim.step(10ms);
-  EXPECT_EQ(hw.motor_request("mech", "a").mode, Mode::kNeutral);
+  EXPECT_EQ(hw->motor_request("mech", "a").mode, Mode::kNeutral);
 
-  hw.enable(false);
+  hw->enable(false);
   mech.a_velocity = 3;
   sim.step(10ms);
-  EXPECT_EQ(hw.motor_request("mech", "a").mode, Mode::kNeutral);
+  EXPECT_EQ(hw->motor_request("mech", "a").mode, Mode::kNeutral);
 }
 
 // REQ-SAFE-02: robot_enabled() is false and every motor command goes out
@@ -236,27 +295,14 @@ TEST(Devices, UnconfiguredOrFaultedStateForcesNeutralEvenWhenEnabled) {
       node.extension<HardwareLink>().config().hardware);
   mech.a_velocity = 12.5;
 
-  const auto publish = [&](std::uint64_t sample_time_us, std::uint32_t flags) {
-    hardware::State state{};
-    state.config_id = id;
-    state.boot_id = 7;
-    state.sample_time_us = sample_time_us;
-    state.flags = flags;
-    Packet packet{};
-    packet.size =
-        static_cast<std::uint32_t>(hardware::Encode(state, packet.data));
-    sim.publish(hardware::kStateTopic, packet);
-    sim.step(5ms);
-  };
-
-  publish(1000, hardware::kConfigured | hardware::kEnabled);
+  PublishManualState(sim, id, 1000, hardware::kConfigured | hardware::kEnabled);
   ASSERT_TRUE(robot_enabled(node));
   ASSERT_TRUE(mech.enabled_in_update);
   auto command = LastCommand(sim);
   ASSERT_TRUE(command.has_value());
   ASSERT_EQ(command->motors[0].mode, Mode::kVelocity);
 
-  publish(2000, hardware::kEnabled);  // missing kConfigured
+  PublishManualState(sim, id, 2000, hardware::kEnabled);  // missing kConfigured
   EXPECT_FALSE(robot_enabled(node));
   EXPECT_FALSE(mech.enabled_in_update);
   command = LastCommand(sim);
@@ -264,14 +310,15 @@ TEST(Devices, UnconfiguredOrFaultedStateForcesNeutralEvenWhenEnabled) {
   EXPECT_EQ(command->motors[0].mode, Mode::kNeutral);
   EXPECT_EQ(command->motors[0].demand, 0.0);
 
-  publish(3000, hardware::kConfigured | hardware::kEnabled);
+  PublishManualState(sim, id, 3000, hardware::kConfigured | hardware::kEnabled);
   ASSERT_TRUE(robot_enabled(node));
   command = LastCommand(sim);
   ASSERT_TRUE(command.has_value());
   ASSERT_EQ(command->motors[0].mode, Mode::kVelocity);
 
-  publish(4000, hardware::kConfigured | hardware::kEnabled |
-                    hardware::kHardwareFault);
+  PublishManualState(
+      sim, id, 4000,
+      hardware::kConfigured | hardware::kEnabled | hardware::kHardwareFault);
   EXPECT_FALSE(robot_enabled(node));
   EXPECT_FALSE(mech.enabled_in_update);
   command = LastCommand(sim);
@@ -295,20 +342,6 @@ TEST(Devices,
   mech.led_on = true;
   mech.servo_out = 0.75;
 
-  const auto publish = [&](std::uint64_t config_id,
-                           std::uint64_t sample_time_us, std::uint32_t flags) {
-    hardware::State state{};
-    state.config_id = config_id;
-    state.boot_id = 7;
-    state.sample_time_us = sample_time_us;
-    state.flags = flags;
-    Packet packet{};
-    packet.size =
-        static_cast<std::uint32_t>(hardware::Encode(state, packet.data));
-    sim.publish(hardware::kStateTopic, packet);
-    sim.step(5ms);
-  };
-
   // (a) Before any /hw/state is published: disabled and nothing sent.
   EXPECT_FALSE(robot_enabled(node));
   sim.step(20ms);
@@ -318,7 +351,8 @@ TEST(Devices,
 
   // (b) A kConfigured | kEnabled /hw/state with a mismatched config_id is
   // rejected before any accepted state: still disabled and nothing sent.
-  publish(id ^ 1u, 1000, hardware::kConfigured | hardware::kEnabled);
+  PublishManualState(sim, id ^ 1u, 1000,
+                     hardware::kConfigured | hardware::kEnabled);
   EXPECT_FALSE(robot_enabled(node));
   EXPECT_FALSE(mech.enabled_in_update);
   EXPECT_EQ(Sent(sim), 0u);
@@ -326,12 +360,13 @@ TEST(Devices,
   // Accept a matching disabled state so flushes emit /hw/request/mech, then
   // send a mismatched kConfigured | kEnabled state: robot_enabled stays false
   // and every flushed output (motor, DIO, PWM) stays neutral.
-  publish(id, 2000, hardware::kConfigured);
+  PublishManualState(sim, id, 2000, hardware::kConfigured);
   ASSERT_FALSE(robot_enabled(node));
   ASSERT_FALSE(mech.enabled_in_update);
   ASSERT_GT(Sent(sim), 0u);
 
-  publish(id ^ 1u, 3000, hardware::kConfigured | hardware::kEnabled);
+  PublishManualState(sim, id ^ 1u, 3000,
+                     hardware::kConfigured | hardware::kEnabled);
   EXPECT_FALSE(robot_enabled(node));
   EXPECT_FALSE(mech.enabled_in_update);
   auto command = LastCommand(sim);
@@ -347,7 +382,7 @@ TEST(Devices,
             hardware::PwmRequest{.id = command->pwm_outputs[0].id});
 
   // Control check: a matching kConfigured | kEnabled state enables and drives.
-  publish(id, 4000, hardware::kConfigured | hardware::kEnabled);
+  PublishManualState(sim, id, 4000, hardware::kConfigured | hardware::kEnabled);
   EXPECT_TRUE(robot_enabled(node));
   EXPECT_TRUE(mech.enabled_in_update);
   command = LastCommand(sim);
@@ -363,19 +398,13 @@ TEST(Devices,
 }
 
 // REQ-SAFE-02
-TEST(Devices, StaleStateForcesNeutralButKeepsFlushing) {
-  auto sim = Sim::FromToml(kRobotToml);
-  auto& mech = sim.add<Mech>("mech");
-  const auto& link = sim.node("mech").extension<HardwareLink>();
-  auto hw = std::make_unique<SimHardware>(sim);
+TEST_F(MechTest, StaleStateForcesNeutralButKeepsFlushing) {
   hw->enable();
   hw->set_motor("mech", "a", 1.5, -2.0);
   mech.a_velocity = 20;
   sim.step(20ms);
   const auto first = LastCommand(sim);
-  if (!first.has_value()) {
-    FAIL() << "no command sent";
-  }
+  ASSERT_TRUE(first.has_value()) << "no command sent";
   ASSERT_EQ(first->motors[0].mode, Mode::kVelocity);
   EXPECT_TRUE(link.fresh());
   EXPECT_TRUE(mech.a.connected());
@@ -387,7 +416,7 @@ TEST(Devices, StaleStateForcesNeutralButKeepsFlushing) {
 
   hw.reset();       // the bridge goes silent
   sim.step(150ms);  // past [robot] command_timeout_us
-  EXPECT_FALSE(robot_enabled(sim.node("mech")));
+  EXPECT_FALSE(robot_enabled(node));
   EXPECT_FALSE(link.fresh());
   EXPECT_GE(link.age(), 100ms);
   EXPECT_TRUE(link.fresh(1s));
@@ -402,9 +431,7 @@ TEST(Devices, StaleStateForcesNeutralButKeepsFlushing) {
   sim.step(10ms);
   EXPECT_EQ(Sent(sim), sent + 2);
   const auto command = LastCommand(sim);
-  if (!command.has_value()) {
-    FAIL() << "no command sent";
-  }
+  ASSERT_TRUE(command.has_value()) << "no command sent";
   EXPECT_EQ(command->motors[0].mode, Mode::kNeutral);
   EXPECT_EQ(command->motors[0].demand, 0.0);
 }
@@ -414,17 +441,13 @@ TEST(Devices, StaleStateForcesNeutralButKeepsFlushing) {
 // old, not some margin later. States stop (a link outage) while the node keeps
 // ticking every 5 ms; each tick's request is judged against the State's age at
 // that tick.
-TEST(Devices, StaleStateBoundaryIsTheCommandTimeout) {
-  auto sim = Sim::FromToml(kRobotToml);
-  auto& mech = sim.add<Mech>("mech");
-  const auto& link = sim.node("mech").extension<HardwareLink>();
-  SimHardware hw{sim};
-  hw.enable();
+TEST_F(MechTest, StaleStateBoundaryIsTheCommandTimeout) {
+  hw->enable();
   mech.a_velocity = 20;
   sim.step(20ms);
-  ASSERT_EQ(hw.motor_request("mech", "a").mode, Mode::kVelocity);
+  ASSERT_EQ(hw->motor_request("mech", "a").mode, Mode::kVelocity);
 
-  hw.lose_states(1000);
+  hw->lose_states(1000);
   bool drove_late = false;
   bool went_neutral = false;
   for (int tick = 0; tick < 40; ++tick) {
@@ -621,10 +644,7 @@ TEST(Devices, EveryClampHoldsAtBothBounds) {
 
 // REQ-SAFE-03: DIO goes false and PWM off (no pulse) while disabled or after
 // requests stop
-TEST(Devices, DigitalAndPwmOutputsNeutralizeWhileDisabledOrStale) {
-  auto sim = Sim::FromToml(kRobotToml);
-  auto& mech = sim.add<Mech>("mech");
-  auto hw = std::make_unique<SimHardware>(sim);
+TEST_F(MechTest, DigitalAndPwmOutputsNeutralizeWhileDisabledOrStale) {
   mech.led_on = true;
   mech.servo_out = 0.75;
   sim.step(10ms);
@@ -643,25 +663,19 @@ TEST(Devices, DigitalAndPwmOutputsNeutralizeWhileDisabledOrStale) {
   hw.reset();
   sim.step(150ms);
   const auto command = LastCommand(sim);
-  if (!command.has_value()) {
-    FAIL() << "Expected the last hardware command";
-  }
-  const auto& last_command = *command;
-  ASSERT_EQ(last_command.digital_output_count, 1);
-  ASSERT_EQ(last_command.pwm_output_count, 1);
-  EXPECT_FALSE(last_command.digital_outputs[0].value);
-  EXPECT_EQ(last_command.pwm_outputs[0],
-            hardware::PwmRequest{.id = last_command.pwm_outputs[0].id});
+  ASSERT_TRUE(command.has_value());
+  ASSERT_EQ(command->digital_output_count, 1);
+  ASSERT_EQ(command->pwm_output_count, 1);
+  EXPECT_FALSE(command->digital_outputs[0].value);
+  EXPECT_EQ(command->pwm_outputs[0],
+            hardware::PwmRequest{.id = command->pwm_outputs[0].id});
 }
 
 // REQ-SAFE-03: in a tick that drives, a finite set() pulses, clamped to
 // [-1, 1], and 0 is the centre pulse; stop() and a non-finite set() send no
 // pulse. None of them touches the motor command beside it.
-TEST(Devices, PwmPulsesOnlyForAFiniteSetAndStopSendsNoPulse) {
-  auto sim = Sim::FromToml(kRobotToml);
-  auto& mech = sim.add<Mech>("mech");
-  SimHardware hw{sim};
-  hw.enable();
+TEST_F(MechTest, PwmPulsesOnlyForAFiniteSetAndStopSendsNoPulse) {
+  hw->enable();
   mech.a_velocity = 10;
   struct Case {
     const char* label;
@@ -681,10 +695,10 @@ TEST(Devices, PwmPulsesOnlyForAFiniteSetAndStopSendsNoPulse) {
     mech.servo_out = set;
     mech.servo_stop = stop;
     sim.step(10ms);
-    EXPECT_EQ(hw.pwm("mech", "servo"), pulse);
-    EXPECT_EQ(hw.applied_pwm("mech", "servo"), pulse);
-    EXPECT_EQ(hw.motor_request("mech", "a").mode, Mode::kVelocity);
-    EXPECT_DOUBLE_EQ(hw.motor_request("mech", "a").demand, 10);
+    EXPECT_EQ(hw->pwm("mech", "servo"), pulse);
+    EXPECT_EQ(hw->applied_pwm("mech", "servo"), pulse);
+    EXPECT_EQ(hw->motor_request("mech", "a").mode, Mode::kVelocity);
+    EXPECT_DOUBLE_EQ(hw->motor_request("mech", "a").demand, 10);
     const auto command = LastCommand(sim);
     ASSERT_TRUE(command.has_value());
     ASSERT_EQ(command->pwm_output_count, 1);
@@ -700,19 +714,14 @@ TEST(Devices, PwmPulsesOnlyForAFiniteSetAndStopSendsNoPulse) {
 
 // REQ-SAFE-03: an output update() did not set is omitted from the request,
 // and the bridge applies it neutral
-TEST(Devices, DigitalAndPwmOutputsRideAlongOnlyWhenSet) {
-  auto sim = Sim::FromToml(kRobotToml);
-  auto& mech = sim.add<Mech>("mech");
-  SimHardware hw{sim};
-  hw.enable();
+TEST_F(MechTest, DigitalAndPwmOutputsRideAlongOnlyWhenSet) {
+  hw->enable();
   mech.led_on = true;
   mech.servo_out = 0.25;
   sim.step(10ms);
 
   auto command = LastCommand(sim);
-  if (!command.has_value()) {
-    FAIL() << "no command sent";
-  }
+  ASSERT_TRUE(command.has_value()) << "no command sent";
   EXPECT_EQ(command->digital_output_count, 1);
   EXPECT_EQ(command->pwm_output_count, 1);
 
@@ -720,19 +729,14 @@ TEST(Devices, DigitalAndPwmOutputsRideAlongOnlyWhenSet) {
   mech.servo_out.reset();
   sim.step(10ms);
   command = LastCommand(sim);
-  if (!command.has_value()) {
-    FAIL() << "no command sent";
-  }
+  ASSERT_TRUE(command.has_value()) << "no command sent";
   EXPECT_EQ(command->digital_output_count, 0);
   EXPECT_EQ(command->pwm_output_count, 0);
   // The bridge applies an omitted PWM output as no pulse.
-  EXPECT_EQ(hw.applied_pwm("mech", "servo"), std::nullopt);
+  EXPECT_EQ(hw->applied_pwm("mech", "servo"), std::nullopt);
 }
 
-TEST(Devices, MotorHealthFeedbackRoundTripsWithoutEnablingOutputs) {
-  auto sim = Sim::FromToml(kRobotToml);
-  auto& mech = sim.add<Mech>("mech");
-  auto hw = std::make_unique<SimHardware>(sim);
+TEST_F(MechTest, MotorHealthFeedbackRoundTripsWithoutEnablingOutputs) {
   hw->set_motor("mech", "a", 1.5, -2.0, 0, 0, 62.5, 18.25, 40.04);
   sim.step(10ms);
   EXPECT_FALSE(mech.enabled_in_update);
@@ -763,10 +767,7 @@ TEST(Devices, MotorHealthFeedbackRoundTripsWithoutEnablingOutputs) {
 
 // The TalonFX's own limit switches read as asserted only from a connected
 // sample; a stale or invalid one reads no limit.
-TEST(Devices, MotorLimitSwitchesReadOnlyFromAConnectedSample) {
-  auto sim = Sim::FromToml(kRobotToml);
-  auto& mech = sim.add<Mech>("mech");
-  auto hw = std::make_unique<SimHardware>(sim);
+TEST_F(MechTest, MotorLimitSwitchesReadOnlyFromAConnectedSample) {
   sim.step(10ms);
   EXPECT_TRUE(mech.a.connected());
   EXPECT_FALSE(mech.a.forward_limit());
@@ -798,11 +799,7 @@ TEST(Devices, MotorLimitSwitchesReadOnlyFromAConnectedSample) {
 
 // REQ-CONTRACT-23
 // REQ-DEV-22: Motor::*_age() reads the State's age, without the mapping.
-TEST(Devices, AcquisitionTimesSubtractEachSignalsAge) {
-  auto sim = Sim::FromToml(kRobotToml);
-  auto& mech = sim.add<Mech>("mech");
-  const auto& link = sim.node("mech").extension<HardwareLink>();
-  auto hw = std::make_unique<SimHardware>(sim);
+TEST_F(MechTest, AcquisitionTimesSubtractEachSignalsAge) {
   hw->set_gateway_clock(1250ms, 0ms);
   hw->set_motor("mech", "a", 1.5, -2.0, 1000, 3000);
   hw->set_cancoder("mech", "cc", 0.2, 0.3, 2000, 4000);
@@ -820,7 +817,7 @@ TEST(Devices, AcquisitionTimesSubtractEachSignalsAge) {
   sim.step(40ms);
   ASSERT_TRUE(link.sample_time());
   const Time sampled = *link.sample_time();
-  EXPECT_FALSE(robot_enabled(sim.node("mech")));
+  EXPECT_FALSE(robot_enabled(node));
   EXPECT_EQ(mech.a.position_time(), sampled - 1ms);
   EXPECT_EQ(mech.a.velocity_time(), sampled - 3ms);
   EXPECT_EQ(mech.cc.position_time(), sampled - 2ms);
@@ -922,19 +919,15 @@ TEST(Devices, RezeroSharesSoftwareFramesAndPreservesHardwareLimits) {
 // at most two status periods (10 ms at the default 200 Hz) before that
 // State; an older one is refused, zeroed() stays false, and a later call on
 // a fresh sample takes.
-TEST(Devices, RezeroRefusesAPositionOlderThanTwoStatusPeriods) {
-  auto sim = Sim::FromToml(kRobotToml);
-  auto& mech = sim.add<Mech>("mech");
-  SimHardware hw{sim};
-  const auto& link = sim.node("mech").extension<HardwareLink>();
+TEST_F(MechTest, RezeroRefusesAPositionOlderThanTwoStatusPeriods) {
   EXPECT_EQ(RezeroAgeBound(link.config().hardware), 10ms);
-  hw.set_motor("mech", "b", 3, 1, 10'001, 0);
+  hw->set_motor("mech", "b", 3, 1, 10'001, 0);
   sim.step(10ms);
   ASSERT_TRUE(mech.b.connected());
   mech.b.rezero(1);
   EXPECT_FALSE(mech.b.zeroed());
   EXPECT_DOUBLE_EQ(mech.b.position(), 3);
-  hw.set_motor("mech", "b", 3, 1, 10'000, 0);
+  hw->set_motor("mech", "b", 3, 1, 10'000, 0);
   sim.step(10ms);
   mech.b.rezero(1);
   EXPECT_TRUE(mech.b.zeroed());
@@ -1036,12 +1029,9 @@ TEST(Devices, InvalidRezeroLeavesUnzeroedMotorNeutralInPositionModes) {
 // consecutive gateway States drops only the zero of the device it masked
 // (also when that device was already invalid, as after a power loss), and a
 // gateway boot change drops every zero. Dropping does not move position().
-TEST(Devices, RezeroIsDroppedWhenTheHardwareFrameMayHaveRestarted) {
-  auto sim = Sim::FromToml(kRobotToml);
-  auto& mech = sim.add<Mech>("mech");
-  SimHardware hw{sim};
-  hw.set_motor("mech", "b", 3, 0);
-  hw.set_gyro("mech", "gyro", 0.25, 0);
+TEST_F(MechTest, RezeroIsDroppedWhenTheHardwareFrameMayHaveRestarted) {
+  hw->set_motor("mech", "b", 3, 0);
+  hw->set_gyro("mech", "gyro", 0.25, 0);
   sim.step(10ms);
   EXPECT_FALSE(mech.b.zeroed());
   mech.a.rezero();
@@ -1049,13 +1039,13 @@ TEST(Devices, RezeroIsDroppedWhenTheHardwareFrameMayHaveRestarted) {
   mech.gyro.rezero();
   ASSERT_TRUE(mech.b.zeroed());
 
-  hw.set_connected("mech", "b", false);
+  hw->set_connected("mech", "b", false);
   sim.step(10ms);
-  hw.set_connected("mech", "b", true);
+  hw->set_connected("mech", "b", true);
   sim.step(10ms);
   EXPECT_TRUE(mech.b.zeroed());
 
-  hw.reset_device("mech", "b");
+  hw->reset_device("mech", "b");
   sim.step(20ms);
   ASSERT_TRUE(mech.b.connected());
   EXPECT_FALSE(mech.b.zeroed());
@@ -1065,17 +1055,17 @@ TEST(Devices, RezeroIsDroppedWhenTheHardwareFrameMayHaveRestarted) {
 
   // Power loss: b is already invalid when the gateway counts its reset.
   mech.b.rezero();
-  hw.set_connected("mech", "b", false);
+  hw->set_connected("mech", "b", false);
   sim.step(10ms);
-  hw.reset_device("mech", "b");
+  hw->reset_device("mech", "b");
   sim.step(10ms);
-  hw.set_connected("mech", "b", true);
+  hw->set_connected("mech", "b", true);
   sim.step(20ms);
   EXPECT_FALSE(mech.b.zeroed());
   EXPECT_TRUE(mech.a.zeroed());
   EXPECT_TRUE(mech.gyro.zeroed());
 
-  hw.reboot();
+  hw->reboot();
   sim.step(10ms);
   EXPECT_FALSE(mech.a.zeroed());
   EXPECT_FALSE(mech.gyro.zeroed());
@@ -1318,17 +1308,14 @@ can_id = 6
 }
 
 // REQ-SAFE-04
-TEST(Devices, NonFiniteDemandIsNeutral) {
-  auto sim = Sim::FromToml(kRobotToml);
-  auto& mech = sim.add<Mech>("mech");
-  SimHardware hw{sim};
-  hw.enable();
+TEST_F(MechTest, NonFiniteDemandIsNeutral) {
+  hw->enable();
   for (const double demand : {std::numeric_limits<double>::quiet_NaN(),
                               std::numeric_limits<double>::infinity(),
                               -std::numeric_limits<double>::infinity()}) {
     mech.a_velocity = demand;
     sim.step(10ms);
-    EXPECT_EQ(hw.motor_request("mech", "a").mode, Mode::kNeutral);
+    EXPECT_EQ(hw->motor_request("mech", "a").mode, Mode::kNeutral);
   }
 }
 
@@ -1490,22 +1477,10 @@ TEST(Devices, TorqueCurrentThrowsUnlessTheMotorAllowsIt) {
     SCOPED_TRACE(missing);
     auto sim = Sim::FromToml(WithMotorAKeys(keys));
     sim.add<Torquer>("mech").amperes = 1;
-    try {
-      sim.step(10ms);
-      ADD_FAILURE() << "a torque-current demand was accepted";
-    } catch (const std::invalid_argument& error) {
-      const std::string what = error.what();
-      EXPECT_NE(what.find("'a'"), std::string::npos) << what;
-      EXPECT_NE(what.find(missing), std::string::npos) << what;
-    }
+    EXPECT_TRUE(ThrowsContaining<std::invalid_argument>([&] { sim.step(10ms); },
+                                                        {"'a'", missing}));
   }
 }
-
-struct Watcher {
-  explicit Watcher(Node& n) : node{n}, sw{n, "switch"} {}
-  Node& node;
-  DigitalInput sw;
-};
 
 Packet StatePacket(std::uint64_t config_id, std::uint64_t sample_time_us,
                    bool enabled) {
@@ -1520,27 +1495,21 @@ Packet StatePacket(std::uint64_t config_id, std::uint64_t sample_time_us,
   return packet;
 }
 
-TEST(Devices, AcceptStateRejectsAnotherConfigAndStaleSamples) {
-  auto sim = Sim::FromToml(kRobotToml);
-  sim.add<Watcher>("watcher");
-  Node& node = sim.node("watcher");
-  const std::uint64_t id = hardware::ConfigurationId(
-      node.extension<HardwareLink>().config().hardware);
-
-  sim.publish(hardware::kStateTopic, StatePacket(id + 1, 1000, true));
+TEST_F(WatcherTest, AcceptStateRejectsAnotherConfigAndStaleSamples) {
+  sim.publish(hardware::kStateTopic, StatePacket(config_id + 1, 1000, true));
   sim.step(2ms);
   EXPECT_FALSE(robot_enabled(node)) << "another config's state was accepted";
 
-  sim.publish(hardware::kStateTopic, StatePacket(id, 1000, true));
+  sim.publish(hardware::kStateTopic, StatePacket(config_id, 1000, true));
   sim.step(2ms);
   EXPECT_TRUE(robot_enabled(node));
 
-  sim.publish(hardware::kStateTopic, StatePacket(id, 1000, false));  // dup
-  sim.publish(hardware::kStateTopic, StatePacket(id, 500, false));   // older
+  sim.publish(hardware::kStateTopic, StatePacket(config_id, 1000, false));
+  sim.publish(hardware::kStateTopic, StatePacket(config_id, 500, false));
   sim.step(2ms);
   EXPECT_TRUE(robot_enabled(node)) << "a stale sample replaced a newer one";
 
-  sim.publish(hardware::kStateTopic, StatePacket(id, 2000, false));
+  sim.publish(hardware::kStateTopic, StatePacket(config_id, 2000, false));
   sim.step(2ms);
   EXPECT_FALSE(robot_enabled(node));
 }
@@ -1655,10 +1624,7 @@ TEST(Devices, HardwareStateFollowsAGatewayRebootAndIgnoresRetiredBoots) {
     state.motors[1] = {.id = b_id, .valid = true, .position_rot = 3.0};
     state.sensor_count = 1;
     state.sensors[0] = {.id = gyro_id, .valid = true, .position_rot = 0.25};
-    Packet packet{};
-    packet.size =
-        static_cast<std::uint32_t>(hardware::Encode(state, packet.data));
-    sim.publish(hardware::kStateTopic, packet);
+    PublishState(sim, state);
     sim.step(5ms);
   };
 
@@ -1755,12 +1721,8 @@ can_id = 1
 
   sim.step(10ms);
   sim.publish(hardware::kStateTopic, StatePacket(id, 1000, true));
-  const auto ds =
-      testing::DsPacket(driver_station::kEnabled | driver_station::kTeleop);
-  Packet packet{};
-  packet.size =
-      static_cast<std::uint32_t>(driver_station::Encode(ds, packet.data));
-  sim.publish(hardware::kDriverStationTopic, packet);
+  PublishDs(sim, testing::DsPacket(driver_station::kEnabled |
+                                   driver_station::kTeleop));
   sim.step(190ms);  // Both packets first arrive after the command timeout.
 
   EXPECT_EQ(link.age(), 190ms);
@@ -1784,13 +1746,7 @@ can_id = 1
 // sample_time() is the latched state's sample_time_us plus the offset the
 // bridge published for that state's gateway boot, and nothing when the
 // bridge has no valid mapping for it.
-TEST(Devices, SampleTimeMapsTheStateThroughTheBridgesOffset) {
-  auto sim = Sim::FromToml(kRobotToml);
-  sim.add<Watcher>("watcher");
-  Node& node = sim.node("watcher");
-  const auto& link = node.extension<HardwareLink>();
-  const std::uint64_t id = hardware::ConfigurationId(link.config().hardware);
-
+TEST_F(WatcherTest, SampleTimeMapsTheStateThroughTheBridgesOffset) {
   // A valid mapping but no state yet.
   sim.publish(::bridge::topics::kStatus, ClockStatus(7, 4'000'000, true));
   sim.step(2ms);
@@ -1798,7 +1754,7 @@ TEST(Devices, SampleTimeMapsTheStateThroughTheBridgesOffset) {
 
   // StatePacket is boot 7. The gateway sampled at its 1000 us; the bridge's
   // clock read 4 s more.
-  sim.publish(hardware::kStateTopic, StatePacket(id, 1000, false));
+  sim.publish(hardware::kStateTopic, StatePacket(config_id, 1000, false));
   sim.step(2ms);
   ASSERT_TRUE(link.fresh());
   EXPECT_FALSE(robot_enabled(node));
@@ -1817,7 +1773,7 @@ TEST(Devices, SampleTimeMapsTheStateThroughTheBridgesOffset) {
 
   // A negative offset (the gateway clock ahead) maps too.
   sim.publish(::bridge::topics::kStatus, ClockStatus(7, -500, true));
-  sim.publish(hardware::kStateTopic, StatePacket(id, 2000, true));
+  sim.publish(hardware::kStateTopic, StatePacket(config_id, 2000, true));
   sim.step(2ms);
   EXPECT_EQ(link.sample_time(), Time::from_nanos(1'500'000));
 
@@ -1826,17 +1782,13 @@ TEST(Devices, SampleTimeMapsTheStateThroughTheBridgesOffset) {
   ASSERT_FALSE(link.fresh());
   EXPECT_EQ(link.sample_time(), std::nullopt);
 }
-TEST(Devices, SampleTimeRejectsStaleBridgeStatusWithFreshHardware) {
-  auto sim = Sim::FromToml(kRobotToml);
-  sim.add<Watcher>("watcher");
-  auto& link = sim.node("watcher").extension<HardwareLink>();
-  const auto id = hardware::ConfigurationId(link.config().hardware);
+TEST_F(WatcherTest, SampleTimeRejectsStaleBridgeStatusWithFreshHardware) {
   sim.publish(::bridge::topics::kStatus, ClockStatus(7, 4'000'000, true));
-  sim.publish(hardware::kStateTopic, StatePacket(id, 1000, false));
+  sim.publish(hardware::kStateTopic, StatePacket(config_id, 1000, false));
   sim.step(2ms);
   ASSERT_TRUE(link.sample_time());
   sim.step(110ms);
-  sim.publish(hardware::kStateTopic, StatePacket(id, 2000, false));
+  sim.publish(hardware::kStateTopic, StatePacket(config_id, 2000, false));
   sim.step(2ms);
   ASSERT_TRUE(link.fresh());
   EXPECT_EQ(link.sample_time(), std::nullopt);
@@ -1845,10 +1797,7 @@ TEST(Devices, SampleTimeRejectsStaleBridgeStatusWithFreshHardware) {
 // SimHardware runs the bridge's filter: no sample time until it converges,
 // then the sim time each state was sampled at, whatever the gateway's own
 // clock reads, enabled or not, until the hardware goes quiet.
-TEST(Devices, SimHardwareSampleTimeConvergesFollowsLatencyAndGoesStale) {
-  auto sim = Sim::FromToml(kRobotToml);  // [robot] period_us = 5000
-  sim.add<Watcher>("watcher");
-  const auto& link = sim.node("watcher").extension<HardwareLink>();
+TEST_F(WatcherTest, SimHardwareSampleTimeConvergesFollowsLatencyAndGoesStale) {
   auto hw = std::make_unique<SimHardware>(sim);
   // The RoboRIO's clock is 1.25 s ahead of sim time.
   hw->set_gateway_clock(1250ms, 0ms);
@@ -1860,34 +1809,28 @@ TEST(Devices, SimHardwareSampleTimeConvergesFollowsLatencyAndGoesStale) {
 
   // The 8th state went out at 35 ms.
   sim.step(15ms);
-  EXPECT_FALSE(robot_enabled(sim.node("watcher")));
+  EXPECT_FALSE(robot_enabled(node));
   const std::optional<Time> sampled = link.sample_time();
-  if (!sampled.has_value()) {
-    FAIL() << "Expected a sampled time";
-  }
-  const auto& sampled_time = *sampled;
+  ASSERT_TRUE(sampled.has_value());
   const Time now = sim.now();
-  EXPECT_LE(sampled_time, now);
-  EXPECT_LE(now - sampled_time, 10ms);  // the node drains before its 5 ms tick
+  EXPECT_LE(*sampled, now);
+  EXPECT_LE(now - *sampled, 10ms);  // the node drains before its 5 ms tick
   // A publication time: a multiple of the period in sim time, not the
   // gateway's clock 1.25 s off it.
-  EXPECT_EQ(sampled_time.nanos() % 5'000'000, 0);
+  EXPECT_EQ(sampled->nanos() % 5'000'000, 0);
 
   // States now leave 2 ms after sampling; the known simulated clock relation
   // still maps each one to its true sample time.
   hw->set_gateway_clock(1250ms, 2ms);
   sim.step(20ms);
   const std::optional<Time> delayed = link.sample_time();
-  if (!delayed.has_value()) {
-    FAIL() << "Expected a delayed time";
-  }
-  const auto& delayed_time = *delayed;
-  EXPECT_EQ(delayed_time.nanos() % 5'000'000, 3'000'000);
-  EXPECT_LE(sim.now() - delayed_time, 12ms);
+  ASSERT_TRUE(delayed.has_value());
+  EXPECT_EQ(delayed->nanos() % 5'000'000, 3'000'000);
+  EXPECT_LE(sim.now() - *delayed, 12ms);
 
   hw->enable();
   sim.step(10ms);
-  EXPECT_TRUE(robot_enabled(sim.node("watcher")));
+  EXPECT_TRUE(robot_enabled(node));
   EXPECT_TRUE(link.sample_time().has_value());
 
   hw.reset();  // the bridge goes silent
@@ -1907,13 +1850,9 @@ TEST(Devices, SimHardwareRejectsAGatewayClockBeforeZero) {
 
 // A read finds its device wherever the newest state put it, including after
 // the state reorders its devices or drops one.
-TEST(Devices, SamplesFollowTheirDeviceAcrossStates) {
-  auto sim = Sim::FromToml(kRobotToml);
-  auto& watcher = sim.add<Watcher>("watcher");
-  Node& node = sim.node("watcher");
-  const config::RobotConfig& config = node.extension<HardwareLink>().config();
-  const std::uint64_t config_id = hardware::ConfigurationId(config.hardware);
-  const std::uint16_t own = config.GetDevices("watcher")->digital_inputs.at(0);
+TEST_F(WatcherTest, SamplesFollowTheirDeviceAcrossStates) {
+  const std::uint16_t own =
+      link.config().GetDevices("watcher")->digital_inputs.at(0);
   const std::uint16_t other = own + 100;
 
   std::uint64_t sample_time_us = 1000;
@@ -1927,10 +1866,7 @@ TEST(Devices, SamplesFollowTheirDeviceAcrossStates) {
     for (const auto& sample : in) {
       state.digital_inputs[state.digital_input_count++] = sample;
     }
-    Packet packet{};
-    packet.size =
-        static_cast<std::uint32_t>(hardware::Encode(state, packet.data));
-    sim.publish(hardware::kStateTopic, packet);
+    PublishState(sim, state);
     sim.step(2ms);
   };
 
@@ -1952,9 +1888,7 @@ TEST(Devices, SamplesFollowTheirDeviceAcrossStates) {
   EXPECT_TRUE(watcher.sw.get());
 }
 
-TEST(Devices, InputOnlyNodesSendNoRequest) {
-  auto sim = Sim::FromToml(kRobotToml);
-  auto& watcher = sim.add<Watcher>("watcher");
+TEST_F(WatcherTest, InputOnlyNodesSendNoRequest) {
   SimHardware hw{sim};
   hw.enable();
   hw.set_digital_input("watcher", "switch", true);
@@ -2005,15 +1939,9 @@ constexpr std::array<OutputSetterCase, 10> kOutputSetterCases = {{
 }};
 
 template <class Fn>
-void ExpectLogicErrorNaming(Fn&& fn, std::string_view device,
-                            std::string_view context) {
-  try {
-    fn();
-    ADD_FAILURE() << context << " was accepted for " << device;
-  } catch (const std::logic_error& error) {
-    const std::string what = error.what();
-    EXPECT_NE(what.find(device), std::string::npos) << what;
-  }
+void ExpectLogicErrorNaming(Fn&& fn, std::string_view device) {
+  EXPECT_TRUE(
+      ThrowsContaining<std::logic_error>(std::forward<Fn>(fn), {device}));
 }
 
 // The flush after each update() sends neutral for every output that update()
@@ -2022,54 +1950,36 @@ void ExpectLogicErrorNaming(Fn&& fn, std::string_view device,
 // a constructor command (flushed at most once, on the first tick) is too.
 // REQ-SAFE-06: setters called outside update() throw, naming the device
 TEST(Devices, OutputSettersOutsideUpdateThrow) {
-  struct EagerLed {
-    explicit EagerLed(Node& node) : led{node, "led"} { led.set(true); }
-    void update() {}
-    DigitalOutput led;
-  };
   // Both set() and stop() are output setters: no pulse from the constructor
   // would still be a command outside update().
   struct EagerServoSet {
-    explicit EagerServoSet(Node& node) : servo{node, "servo"} {
-      servo.set(0.5);
-    }
-    void update() {}
-    PwmOutput servo;
+    explicit EagerServoSet(Node& n) : s{n, "servo"} { s.set(0.5); }
+    PwmOutput s;
   };
   struct EagerServoStop {
-    explicit EagerServoStop(Node& node) : servo{node, "servo"} { servo.stop(); }
-    void update() {}
-    PwmOutput servo;
+    explicit EagerServoStop(Node& n) : s{n, "servo"} { s.stop(); }
+    PwmOutput s;
+  };
+  struct EagerLed {
+    explicit EagerLed(Node& n) : l{n, "led"} { l.set(true); }
+    DigitalOutput l;
   };
   struct EagerMotor {
-    explicit EagerMotor(Node& node) : motor{node, "a"} { motor.set_voltage(6); }
-    void update() {}
-    Motor motor;
+    explicit EagerMotor(Node& n) : m{n, "a"} { m.set_voltage(6); }
+    Motor m;
   };
-  ExpectLogicErrorNaming(
-      [] {
-        auto sim = Sim::FromToml(kRobotToml);
-        sim.add<EagerServoSet>("mech");
-      },
-      "'servo'", "output setter in constructor");
-  ExpectLogicErrorNaming(
-      [] {
-        auto sim = Sim::FromToml(kRobotToml);
-        sim.add<EagerServoStop>("mech");
-      },
-      "'servo'", "output setter in constructor");
-  ExpectLogicErrorNaming(
-      [] {
-        auto sim = Sim::FromToml(kRobotToml);
-        sim.add<EagerLed>("mech");
-      },
-      "'led'", "output setter in constructor");
-  ExpectLogicErrorNaming(
-      [] {
-        auto sim = Sim::FromToml(kRobotToml);
-        sim.add<EagerMotor>("mech");
-      },
-      "'a'", "output setter in constructor");
+  const auto check_ctor = [](auto add, std::string_view device) {
+    ExpectLogicErrorNaming(
+        [&] {
+          auto sim = Sim::FromToml(kRobotToml);
+          add(sim);
+        },
+        device);
+  };
+  check_ctor([](Sim& s) { s.add<EagerServoSet>("mech"); }, "'servo'");
+  check_ctor([](Sim& s) { s.add<EagerServoStop>("mech"); }, "'servo'");
+  check_ctor([](Sim& s) { s.add<EagerLed>("mech"); }, "'led'");
+  check_ctor([](Sim& s) { s.add<EagerMotor>("mech"); }, "'a'");
 
   // Every Motor, DigitalOutput and PwmOutput setter called from every() throws
   // std::logic_error naming the device (with torque current configured so the
@@ -2090,8 +2000,7 @@ TEST(Devices, OutputSettersOutsideUpdateThrow) {
     SCOPED_TRACE(name);
     auto sim = Sim::FromToml(torque_toml);
     sim.add<Pulser>("mech").call = call;
-    ExpectLogicErrorNaming([&] { sim.step(50ms); }, device,
-                           "output setter in every()");
+    ExpectLogicErrorNaming([&] { sim.step(50ms); }, device);
   }
 }
 
@@ -2148,8 +2057,7 @@ TEST(Devices, OutputSettersFromACallbackOrAnotherThreadThrow) {
     auto sim = Sim::FromToml(torque_toml);
     sim.add<Listener>("mech").call = call;
     sim.publish("/test/poke", ::bridge::BridgeStatus{});
-    ExpectLogicErrorNaming([&] { sim.step(10ms); }, device,
-                           "output setter in a subscription callback");
+    ExpectLogicErrorNaming([&] { sim.step(10ms); }, device);
   }
   auto sim = Sim::FromToml(torque_toml);
   auto& threaded = sim.add<Threaded>("mech");
@@ -2174,13 +2082,7 @@ TEST(Devices, AllowUntargetedOutputsOnlyInTheConstructor) {
   };
   auto sim = Sim::FromToml(kRobotToml);
   sim.add<Late>("mech");
-  try {
-    sim.step(10ms);
-    ADD_FAILURE() << "AllowUntargetedOutputs from update() was accepted";
-  } catch (const std::logic_error& error) {
-    EXPECT_NE(std::string{error.what()}.find("mech"), std::string::npos)
-        << error.what();
-  }
+  ExpectLogicErrorNaming([&] { sim.step(10ms); }, "mech");
 }
 
 // RequireInUpdate is the output setters' rule for a layer that holds a
@@ -2204,31 +2106,21 @@ TEST(Devices, RequireInUpdateRefusesOutsideUpdate) {
   {
     auto sim = Sim::FromToml(kRobotToml);
     auto& requester = sim.add<Requester>("mech");
-    try {
-      sim.step(50ms);
-      ADD_FAILURE() << "a request from every() was accepted";
-    } catch (const std::logic_error& error) {
-      EXPECT_NE(std::string{error.what()}.find("Lift::set_goal"),
-                std::string::npos)
-          << error.what();
-    }
+    ExpectLogicErrorNaming([&] { sim.step(50ms); }, "Lift::set_goal");
     EXPECT_GT(requester.updates, 0);  // accepted inside update()
   }
   auto sim = Sim::FromToml(kRobotToml);
   EXPECT_THROW(sim.add<EagerRequester>("mech"), std::logic_error);
 }
 
-TEST(Devices, DisconnectedDevicesReadInvalidAndZero) {
-  auto sim = Sim::FromToml(kRobotToml);
-  auto& mech = sim.add<Mech>("mech");
-  SimHardware hw{sim};
-  hw.set_motor("mech", "a", 1.5, -2.0);
-  hw.set_motor("mech", "b", 0.5, 0.0);
-  hw.set_cancoder("mech", "cc", 0.2, 0.3);
-  hw.set_gyro("mech", "gyro", 0.125, -0.5);
-  hw.set_connected("mech", "a", false);
-  hw.set_connected("mech", "cc", false);
-  hw.set_connected("mech", "beam", false);
+TEST_F(MechTest, DisconnectedDevicesReadInvalidAndZero) {
+  hw->set_motor("mech", "a", 1.5, -2.0);
+  hw->set_motor("mech", "b", 0.5, 0.0);
+  hw->set_cancoder("mech", "cc", 0.2, 0.3);
+  hw->set_gyro("mech", "gyro", 0.125, -0.5);
+  hw->set_connected("mech", "a", false);
+  hw->set_connected("mech", "cc", false);
+  hw->set_connected("mech", "beam", false);
   sim.step(10ms);
 
   EXPECT_FALSE(mech.a.connected());
@@ -2243,7 +2135,7 @@ TEST(Devices, DisconnectedDevicesReadInvalidAndZero) {
   EXPECT_FALSE(mech.beam.connected());
   EXPECT_TRUE(mech.pressure.connected());
 
-  hw.set_connected("mech", "a", true);
+  hw->set_connected("mech", "a", true);
   sim.step(10ms);
   EXPECT_TRUE(mech.a.connected());
   EXPECT_DOUBLE_EQ(mech.a.position(), 1.5);
@@ -2282,21 +2174,10 @@ void PublishLiveMotorVoltage(Sim& sim, SimHardware& hw,
   sim.step(5ms);
 }
 
-// An invalid sample carries zero (hardware::MarkInvalid), which is no
-// position: read through a rezero it would be a jump to -offset, and on any
-// position a jump to 0, that a display, a log or an odometry delta takes for
-// motion. Scenario: a rezeroed motor at 1 (raw 3) with non-zero voltage and
-// currents, a rezeroed gyro at 0 (raw 0.25), a CANcoder at 0.2 and an encoder
-// at 0.4 all stop answering. Each position reads the last valid value it had,
-// connected() reads false, and the rates and efforts read the State's zero;
-// the next valid sample is read as it is.
-// REQ-CONTRACT-34
-TEST(Devices, InvalidSampleHoldsTheLastValidPosition) {
-  auto sim = Sim::FromToml(kRobotToml);
-  auto& mech = sim.add<Mech>("mech");
-  SimHardware hw{sim};
+void SeedRezeroedDevices(Sim& sim, Mech& mech, SimHardware& hw,
+                         double gyro_rate) {
   hw.set_motor("mech", "b", 3, 2, 0, 0, 40.0, 18.0, 30.0);
-  hw.set_gyro("mech", "gyro", 0.25, 0.5);
+  hw.set_gyro("mech", "gyro", 0.25, gyro_rate);
   hw.set_cancoder("mech", "cc", 0.2, 0.3);
   hw.set_encoder("mech", "enc", 0.4, 0.6);
   sim.step(10ms);
@@ -2308,11 +2189,9 @@ TEST(Devices, InvalidSampleHoldsTheLastValidPosition) {
   ASSERT_DOUBLE_EQ(mech.b.voltage(), 11.5);
   ASSERT_DOUBLE_EQ(mech.b.current(), 30.0);
   ASSERT_DOUBLE_EQ(mech.b.supply_current_a(), 18.0);
+}
 
-  for (const char* device : {"b", "gyro", "cc", "enc"}) {
-    hw.set_connected("mech", device, false);
-  }
-  sim.step(10ms);
+void ExpectHeldPositionsAndZeroedRates(const Mech& mech) {
   ASSERT_FALSE(mech.b.connected());
   ASSERT_FALSE(mech.gyro.connected());
   ASSERT_FALSE(mech.cc.connected());
@@ -2328,11 +2207,29 @@ TEST(Devices, InvalidSampleHoldsTheLastValidPosition) {
   EXPECT_EQ(mech.gyro.yaw_rate(), 0.0);
   EXPECT_EQ(mech.cc.velocity(), 0.0);
   EXPECT_EQ(mech.enc.velocity(), 0.0);
+}
 
-  hw.set_motor("mech", "b", 5, 2);
-  hw.set_gyro("mech", "gyro", 0.5, 0.5);
+// An invalid sample carries zero (hardware::MarkInvalid), which is no
+// position: read through a rezero it would be a jump to -offset, and on any
+// position a jump to 0, that a display, a log or an odometry delta takes for
+// motion. Scenario: a rezeroed motor at 1 (raw 3) with non-zero voltage and
+// currents, a rezeroed gyro at 0 (raw 0.25), a CANcoder at 0.2 and an encoder
+// at 0.4 all stop answering. Each position reads the last valid value it had,
+// connected() reads false, and the rates and efforts read the State's zero;
+// the next valid sample is read as it is.
+// REQ-CONTRACT-34
+TEST_F(MechTest, InvalidSampleHoldsTheLastValidPosition) {
+  ASSERT_NO_FATAL_FAILURE(SeedRezeroedDevices(sim, mech, *hw, 0.5));
   for (const char* device : {"b", "gyro", "cc", "enc"}) {
-    hw.set_connected("mech", device, true);
+    hw->set_connected("mech", device, false);
+  }
+  sim.step(10ms);
+  ExpectHeldPositionsAndZeroedRates(mech);
+
+  hw->set_motor("mech", "b", 5, 2);
+  hw->set_gyro("mech", "gyro", 0.5, 0.5);
+  for (const char* device : {"b", "gyro", "cc", "enc"}) {
+    hw->set_connected("mech", device, true);
   }
   sim.step(10ms);
   EXPECT_DOUBLE_EQ(mech.b.position(), 3);
@@ -2348,44 +2245,15 @@ TEST(Devices, InvalidSampleHoldsTheLastValidPosition) {
 // rezero offset, and every rate and effort reads zero, not the last live value
 // (a yaw rate of -0.5 rot/s on a gyro reported disconnected).
 // REQ-CONTRACT-34
-TEST(Devices, StaleLinkHoldsPositionsAndZeroesRatesAndEfforts) {
-  auto sim = Sim::FromToml(kRobotToml);
-  auto& mech = sim.add<Mech>("mech");
-  auto hw = std::make_unique<SimHardware>(sim);
-  hw->set_motor("mech", "b", 3, 2, 0, 0, 40.0, 18.0, 30.0);
-  hw->set_gyro("mech", "gyro", 0.25, -0.5);
-  hw->set_cancoder("mech", "cc", 0.2, 0.3);
-  hw->set_encoder("mech", "enc", 0.4, 0.6);
-  sim.step(10ms);
-  mech.b.rezero(1);
-  mech.gyro.rezero();
-  ASSERT_TRUE(mech.b.zeroed());
-  ASSERT_TRUE(mech.gyro.zeroed());
-  PublishLiveMotorVoltage(sim, *hw, "b", 11.5);
+TEST_F(MechTest, StaleLinkHoldsPositionsAndZeroesRatesAndEfforts) {
+  ASSERT_NO_FATAL_FAILURE(SeedRezeroedDevices(sim, mech, *hw, -0.5));
   ASSERT_DOUBLE_EQ(mech.b.velocity(), 2);
-  ASSERT_DOUBLE_EQ(mech.b.voltage(), 11.5);
-  ASSERT_DOUBLE_EQ(mech.b.current(), 30.0);
-  ASSERT_DOUBLE_EQ(mech.b.supply_current_a(), 18.0);
   ASSERT_DOUBLE_EQ(mech.gyro.yaw_rate(), -0.5);
   ASSERT_DOUBLE_EQ(mech.enc.velocity(), 0.6);
 
   hw.reset();       // the bridge goes silent
   sim.step(150ms);  // past [robot] command_timeout_us
-  ASSERT_FALSE(mech.b.connected());
-  ASSERT_FALSE(mech.gyro.connected());
-  ASSERT_FALSE(mech.cc.connected());
-  ASSERT_FALSE(mech.enc.connected());
-  EXPECT_DOUBLE_EQ(mech.b.position(), 1);
-  EXPECT_DOUBLE_EQ(mech.gyro.yaw(), 0);
-  EXPECT_DOUBLE_EQ(mech.cc.position(), 0.2);
-  EXPECT_DOUBLE_EQ(mech.enc.position(), 0.4);
-  EXPECT_EQ(mech.b.velocity(), 0.0);
-  EXPECT_EQ(mech.b.voltage(), 0.0);
-  EXPECT_EQ(mech.b.current(), 0.0);
-  EXPECT_EQ(mech.b.supply_current_a(), 0.0);
-  EXPECT_EQ(mech.gyro.yaw_rate(), 0.0);
-  EXPECT_EQ(mech.cc.velocity(), 0.0);
-  EXPECT_EQ(mech.enc.velocity(), 0.0);
+  ExpectHeldPositionsAndZeroedRates(mech);
 }
 
 // A backend whose every Read returns `read`, as PhoenixBackend reports a
@@ -2422,19 +2290,16 @@ class FixedReadBackend final : public hardware::Backend {
 // stator, with 300 and 400 us ages, and CANcoder cc at 0.2 rot, 0.3 rot/s,
 // with 500 and 600 us ages, stop answering.
 // REQ-CONTRACT-34
-TEST(Devices, ADisconnectedDeviceIsTheGatewaysInvalidSample) {
-  auto sim = Sim::FromToml(kRobotToml);
-  auto& mech = sim.add<Mech>("mech");
-  SimHardware hw{sim};
-  hw.set_motor("mech", "a", 1.5, -2.0, 300, 400, 62.5, 18.25, 40.04);
-  hw.set_cancoder("mech", "cc", 0.2, 0.3, 500, 600);
+TEST_F(MechTest, ADisconnectedDeviceIsTheGatewaysInvalidSample) {
+  hw->set_motor("mech", "a", 1.5, -2.0, 300, 400, 62.5, 18.25, 40.04);
+  hw->set_cancoder("mech", "cc", 0.2, 0.3, 500, 600);
   sim.step(5ms);
   hardware::State read = LatestState(sim);  // as the devices last answered
   ASSERT_TRUE(read.motors[0].valid);
   ASSERT_TRUE(read.sensors[0].valid);
 
-  hw.set_connected("mech", "a", false);
-  hw.set_connected("mech", "cc", false);
+  hw->set_connected("mech", "a", false);
+  hw->set_connected("mech", "cc", false);
   sim.step(10ms);  // a State the node has drained
   const hardware::State simulated = LatestState(sim);
 
@@ -2449,8 +2314,7 @@ TEST(Devices, ADisconnectedDeviceIsTheGatewaysInvalidSample) {
   read.sensors[0].position_age_us += since_us;
   read.sensors[0].velocity_age_us += since_us;
   FixedReadBackend backend{read};
-  hardware::Gateway gateway{
-      sim.node("mech").extension<HardwareLink>().config().hardware, backend, 1};
+  hardware::Gateway gateway{link.config().hardware, backend, 1};
   gateway.Tick(1'000'000, false);
   Packet packet{};
   packet.size = static_cast<std::uint32_t>(
@@ -2464,16 +2328,6 @@ TEST(Devices, ADisconnectedDeviceIsTheGatewaysInvalidSample) {
   EXPECT_DOUBLE_EQ(mech.a.temperature_c(), 62.5);
   EXPECT_EQ(mech.a.velocity(), 0.0);
 }
-
-// Two handles on one node share its subscription and both hear each packet.
-struct Pilot {
-  explicit Pilot(Node& n)
-      : ds{n, [this] { ++packets; }}, second{n, [this] { ++second_packets; }} {}
-  DriverStation ds;
-  DriverStation second;
-  int packets = 0;
-  int second_packets = 0;
-};
 
 driver_station::DriverStationData TeleopStick() {
   driver_station::DriverStationData data{};
@@ -2494,9 +2348,7 @@ driver_station::DriverStationData TeleopStick() {
   return data;
 }
 
-TEST(Devices, DriverStationReadsTheForwardedPacket) {
-  auto sim = Sim::FromToml(kRobotToml);
-  auto& pilot = sim.add<Pilot>("watcher");
+TEST_F(PilotTest, DriverStationReadsTheForwardedPacket) {
   auto hw = std::make_unique<SimHardware>(sim);
   sim.step(10ms);
   const DriverStation& ds = pilot.ds;
@@ -2565,9 +2417,7 @@ TEST(Devices, DriverStationReadsTheForwardedPacket) {
 // the accessors read them in their documented ranges, both sides of each
 // bound: an axis outside [-1, 1] at the nearer bound, a POV that is not -1
 // or in [0, 360) as -1 (centred).
-TEST(Devices, JoystickReadsAnAcceptedOutOfRangeValueInRange) {
-  auto sim = Sim::FromToml(kRobotToml);
-  auto& pilot = sim.add<Pilot>("watcher");
+TEST_F(PilotTest, JoystickReadsAnAcceptedOutOfRangeValueInRange) {
   SimHardware hw{sim};
   auto data = TeleopStick();
   auto& stick = data.joysticks[1];
@@ -2595,9 +2445,7 @@ TEST(Devices, JoystickReadsAnAcceptedOutOfRangeValueInRange) {
 // alliance() reads one outside the enum as kUnknown and the last enumerator
 // as itself; station() reads one outside 1-3 as 0 (unknown), both sides of
 // each bound. data() keeps the bytes as sent.
-TEST(Devices, DriverStationReadsAnUnknownFmsByteAsUnknown) {
-  auto sim = Sim::FromToml(kRobotToml);
-  auto& pilot = sim.add<Pilot>("watcher");
+TEST_F(PilotTest, DriverStationReadsAnUnknownFmsByteAsUnknown) {
   SimHardware hw{sim};
   auto data = TeleopStick();
   for (const int byte : {3, 255}) {
@@ -2623,9 +2471,7 @@ TEST(Devices, DriverStationReadsAnUnknownFmsByteAsUnknown) {
   }
 }
 
-TEST(Devices, DriverStationDropsACorruptPacket) {
-  auto sim = Sim::FromToml(kRobotToml);
-  auto& pilot = sim.add<Pilot>("watcher");
+TEST_F(PilotTest, DriverStationDropsACorruptPacket) {
   Packet corrupt{};
   corrupt.size = 2;  // too small to decode
   corrupt.data[0] = 0xFF;
@@ -2635,14 +2481,10 @@ TEST(Devices, DriverStationDropsACorruptPacket) {
   EXPECT_FALSE(pilot.ds.connected());
 }
 // REQ-SAFE-11
-TEST(Devices, DriverStationRejectsReorderedSampleAndModeTimes) {
-  auto sim = Sim::FromToml(kRobotToml);
-  auto& pilot = sim.add<Pilot>("watcher");
+TEST_F(PilotTest, DriverStationRejectsReorderedSampleAndModeTimes) {
   auto data = TeleopStick();
   const auto publish = [&] {
-    Packet packet{};
-    packet.size = driver_station::Encode(data, packet.data);
-    sim.publish(hardware::kDriverStationTopic, packet);
+    PublishDs(sim, data);
     sim.step(10ms);
   };
   data.sample_time_us = 200;
@@ -2681,9 +2523,7 @@ TEST(Devices, DriverStationRejectsReorderedSampleAndModeTimes) {
 // start low where boot A's were high. A running consumer takes B's packets
 // at once (no restart), keeps ordering within B, and never goes back to A,
 // not even for a packet of A's delayed past the reboot.
-TEST(Devices, DriverStationFollowsAGatewayRebootAndRetiresTheOldBoot) {
-  auto sim = Sim::FromToml(kRobotToml);
-  auto& pilot = sim.add<Pilot>("watcher");
+TEST_F(PilotTest, DriverStationFollowsAGatewayRebootAndRetiresTheOldBoot) {
   const auto publish = [&](uint64_t boot_id, uint64_t sample_time_us,
                            uint64_t mode_since_us, uint32_t flags) {
     auto data = TeleopStick();
@@ -2691,9 +2531,7 @@ TEST(Devices, DriverStationFollowsAGatewayRebootAndRetiresTheOldBoot) {
     data.boot_id = boot_id;
     data.sample_time_us = sample_time_us;
     data.mode_since_us = mode_since_us;
-    Packet packet{};
-    packet.size = driver_station::Encode(data, packet.data);
-    sim.publish(hardware::kDriverStationTopic, packet);
+    PublishDs(sim, data);
     sim.step(10ms);
   };
   constexpr uint32_t kTeleop = driver_station::kDsAttached |
@@ -2769,11 +2607,7 @@ dio = 3
   const int updates_at_2ms = pilot.updates;
   ASSERT_EQ(pilot.packet_time, std::nullopt);
 
-  const auto data = TeleopStick();
-  Packet packet{};
-  packet.size =
-      static_cast<std::uint32_t>(driver_station::Encode(data, packet.data));
-  sim.publish(hardware::kDriverStationTopic, packet);
+  PublishDs(sim, TeleopStick());
   sim.step(1ms);  // 3 ms, well before the 10 ms update()
 
   EXPECT_EQ(pilot.updates, updates_at_2ms);
@@ -2831,26 +2665,22 @@ TEST(Devices, DefaultConstructedHandlesThrowInsteadOfDereferencingNull) {
 // REQ-CONTRACT-23: HardwareLink::sample_time returns nullopt on
 // clock-mapping overflow rather than signed int64 overflow UB, and
 // RezeroAgeBound / ReadinessAgeBound reject invalid or overflowing status_hz.
-TEST(Devices, SampleTimeAndAgeBoundsGuardAgainstOverflow) {
-  auto sim = Sim::FromToml(kRobotToml);
-  sim.add<Watcher>("watcher");
-  auto& link = sim.node("watcher").extension<HardwareLink>();
-  const auto id = hardware::ConfigurationId(link.config().hardware);
-
+TEST_F(WatcherTest, SampleTimeAndAgeBoundsGuardAgainstOverflow) {
   // sample_time_us * 1000 overflows int64_t.
   const std::uint64_t huge_us =
       static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) /
           1000 +
       5000;
   sim.publish(::bridge::topics::kStatus, ClockStatus(7, 0, true));
-  sim.publish(hardware::kStateTopic, StatePacket(id, huge_us, false));
+  sim.publish(hardware::kStateTopic, StatePacket(config_id, huge_us, false));
   sim.step(2ms);
   EXPECT_EQ(link.sample_time(), std::nullopt);
 
   // sample_time_us + clock_offset_us overflows int64_t.
   sim.publish(::bridge::topics::kStatus,
               ClockStatus(7, std::numeric_limits<std::int64_t>::max(), true));
-  sim.publish(hardware::kStateTopic, StatePacket(id, huge_us + 1, false));
+  sim.publish(hardware::kStateTopic,
+              StatePacket(config_id, huge_us + 1, false));
   sim.step(2ms);
   EXPECT_EQ(link.sample_time(), std::nullopt);
 

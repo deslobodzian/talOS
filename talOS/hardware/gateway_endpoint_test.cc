@@ -282,19 +282,121 @@ std::optional<State> TickForState(Endpoint& endpoint, Companion& companion,
   return std::nullopt;
 }
 
-TEST(Endpoint, ClockProbeEchoUsesLaterSampleWhileDisabledAndUnconfigured) {
-  SimBackend backend;
-  Gateway gateway{backend, 2003};
-  Endpoint endpoint{gateway};
+template <typename BackendT = FakeBackend>
+struct EndpointRig {
+  BackendT backend;
+  Gateway gateway;
+  Endpoint endpoint;
   Companion companion;
-  ASSERT_TRUE(companion.Connect(endpoint));
-  ASSERT_EQ(companion.SendFrame(protocol::FrameType::kClockProbe, 0, 9000,
-                                nullptr, 0),
+
+  explicit EndpointRig(uint64_t boot_id)
+      : gateway(backend, boot_id), endpoint(gateway) {}
+  EndpointRig(const Config& config, uint64_t boot_id)
+      : gateway(config, backend, boot_id), endpoint(gateway) {}
+
+  ::testing::AssertionResult Connect() { return companion.Connect(endpoint); }
+  ::testing::AssertionResult ConnectSynchronous() {
+    if (auto r = companion.Connect(endpoint); !r) return r;
+    return companion.MakeDeliverySynchronous();
+  }
+};
+
+void SendChunks(Companion& companion,
+                const std::vector<std::vector<uint8_t>>& chunks,
+                uint64_t time_us = 1000, bool index_as_flags = false) {
+  for (std::size_t i = 0; i < chunks.size(); ++i) {
+    const uint16_t flags =
+        index_as_flags ? static_cast<uint16_t>(i + 1) : protocol::kFlagNone;
+    EXPECT_EQ(companion.SendFrame(protocol::FrameType::kHardwareConfig, flags,
+                                  time_us, chunks[i].data(), chunks[i].size()),
+              protocol::UdpStatus::kOk);
+  }
+}
+
+void SendCommand(Companion& companion, const Command& command,
+                 uint64_t time_us = 1000, uint16_t flags = protocol::kFlagNone,
+                 std::optional<uint64_t> sequence = std::nullopt,
+                 uint16_t version = protocol::kProtocolVersion) {
+  std::array<uint8_t, kMaxCommandSize> bytes{};
+  const auto size = Encode(command, bytes);
+  ASSERT_GT(size, 0u);
+  if (sequence) companion.set_next_send_sequence(*sequence);
+  ASSERT_EQ(companion.SendFrame(protocol::FrameType::kHardwareCommand, flags,
+                                time_us, bytes.data(), size, version),
+            protocol::UdpStatus::kOk);
+}
+
+std::optional<ConfigAckPayload> ReceiveAck(Companion& companion) {
+  protocol::DecodedFrame frame;
+  if (!companion.Receive(protocol::FrameType::kHardwareConfigAck, &frame)) {
+    return std::nullopt;
+  }
+  ConfigAckPayload ack{};
+  if (!DecodeConfigAck({frame.payload, frame.payload_size}, ack)) {
+    return std::nullopt;
+  }
+  return ack;
+}
+
+std::optional<ConfigAckPayload> AwaitAck(Endpoint& endpoint,
+                                         Companion& companion, uint64_t& now_us,
+                                         bool enabled = false) {
+  std::optional<ConfigAckPayload> ack;
+  EXPECT_TRUE(Eventually([&] {
+    protocol::DecodedFrame frame;
+    while (!ack && companion.TryReceive(&frame) == protocol::UdpStatus::kOk) {
+      if (frame.header.type != protocol::FrameType::kHardwareConfigAck) {
+        continue;
+      }
+      ack.emplace();
+      EXPECT_TRUE(DecodeConfigAck({frame.payload, frame.payload_size}, *ack));
+    }
+    if (ack) return true;
+    endpoint.Tick(now_us, enabled);
+    now_us += 1000;
+    return false;
+  }));
+  return ack;
+}
+
+void ExpectNoAckUntilState(Companion& companion, uint64_t sample_time_us,
+                           const char* message = nullptr) {
+  protocol::DecodedFrame frame;
+  while (companion.Receive(&frame) == protocol::UdpStatus::kOk) {
+    if (message != nullptr) {
+      EXPECT_NE(frame.header.type, protocol::FrameType::kHardwareConfigAck)
+          << message;
+    } else {
+      EXPECT_NE(frame.header.type, protocol::FrameType::kHardwareConfigAck);
+    }
+    State state;
+    if (frame.header.type == protocol::FrameType::kHardwareState &&
+        Decode({frame.payload, frame.payload_size}, state) &&
+        state.sample_time_us == sample_time_us) {
+      break;
+    }
+  }
+}
+
+void StampConfigId(std::vector<std::vector<uint8_t>>& chunks,
+                   uint64_t config_id) {
+  for (auto& ch : chunks) {
+    ConfigChunkHeader hdr = DecodeConfigChunkHeader(ch.data());
+    hdr.config_id = config_id;
+    EncodeConfigChunkHeader(hdr, ch.data());
+  }
+}
+
+TEST(Endpoint, ClockProbeEchoUsesLaterSampleWhileDisabledAndUnconfigured) {
+  EndpointRig<SimBackend> rig{2003};
+  ASSERT_TRUE(rig.Connect());
+  ASSERT_EQ(rig.companion.SendFrame(protocol::FrameType::kClockProbe, 0, 9000,
+                                    nullptr, 0),
             protocol::UdpStatus::kOk);
   // The State of the tick that receives the probe cannot echo it yet: that
   // tick's sample was taken before its receive.
   const auto expect_state = [&](uint64_t tick, uint64_t echo_us) {
-    const auto state = TickForState(endpoint, companion, tick, false);
+    const auto state = TickForState(rig.endpoint, rig.companion, tick, false);
     ASSERT_TRUE(state.has_value()) << "tick " << tick;
     EXPECT_EQ(state->clock_probe_time_us, echo_us) << "tick " << tick;
     EXPECT_FALSE(state->flags & (kEnabled | kCommandActive));
@@ -303,75 +405,64 @@ TEST(Endpoint, ClockProbeEchoUsesLaterSampleWhileDisabledAndUnconfigured) {
   uint64_t tick = 1000;
   ASSERT_TRUE(Eventually([&] {
     expect_state(tick++, 0);
-    return HasFailure() || endpoint.peer_contact().frame_us != 0;
+    return HasFailure() || rig.endpoint.peer_contact().frame_us != 0;
   }));
   ASSERT_FALSE(HasFailure());
   expect_state(6000, 9000);
 }
 
 TEST(Endpoint, OutboundBlackoutPreservesReceiveAndSafetyTicks) {
-  SimBackend backend;
-  Gateway gateway{backend, 2002};
-  Endpoint endpoint{gateway};
-  Companion companion;
-  ASSERT_TRUE(companion.Connect(endpoint));
+  EndpointRig<SimBackend> rig{2002};
+  ASSERT_TRUE(rig.Connect());
 
-  endpoint.SetSendEnabled(false);
+  rig.endpoint.SetSendEnabled(false);
   const auto cfg = SwerveConfig(true);
-  const auto chunks = CreateConfigChunks(cfg);
-  for (std::size_t i = 0; i < chunks.size(); ++i) {
-    ASSERT_EQ(companion.SendFrame(protocol::FrameType::kHardwareConfig, i + 1,
-                                  1000, chunks[i].data(), chunks[i].size()),
-              protocol::UdpStatus::kOk);
-  }
+  SendChunks(rig.companion, CreateConfigChunks(cfg), 1000,
+             /*index_as_flags=*/true);
   // Receives config, but drops its ACK.
   ASSERT_TRUE(Eventually([&] {
-    EXPECT_EQ(endpoint.Tick(2000, false), protocol::UdpStatus::kOk);
-    return gateway.configured();
+    EXPECT_EQ(rig.endpoint.Tick(2000, false), protocol::UdpStatus::kOk);
+    return rig.gateway.configured();
   }));
-  ASSERT_EQ(endpoint.Tick(3000, true), protocol::UdpStatus::kOk);
-  EXPECT_TRUE(gateway.snapshot().flags & kEnabled);
-  Command command = Request(gateway);
+  ASSERT_EQ(rig.endpoint.Tick(3000, true), protocol::UdpStatus::kOk);
+  EXPECT_TRUE(rig.gateway.snapshot().flags & kEnabled);
+  Command command = Request(rig.gateway);
   command.motors[0].demand = 5.0;
-  std::array<uint8_t, kMaxCommandSize> command_bytes{};
-  const auto command_size = Encode(command, command_bytes);
-  ASSERT_GT(command_size, 0u);
-  ASSERT_EQ(companion.SendFrame(protocol::FrameType::kHardwareCommand, 100,
-                                3000, command_bytes.data(), command_size),
-            protocol::UdpStatus::kOk);
+  ASSERT_NO_FATAL_FAILURE(SendCommand(rig.companion, command, 3000, 100));
   ASSERT_TRUE(Eventually([&] {
-    EXPECT_EQ(endpoint.Tick(4000, true), protocol::UdpStatus::kOk);
-    return (gateway.snapshot().flags & kCommandActive) != 0;
+    EXPECT_EQ(rig.endpoint.Tick(4000, true), protocol::UdpStatus::kOk);
+    return (rig.gateway.snapshot().flags & kCommandActive) != 0;
   }));
-  ASSERT_EQ(endpoint.Tick(5000, true), protocol::UdpStatus::kOk);
-  EXPECT_TRUE(gateway.snapshot().flags & kCommandActive);
-  EXPECT_DOUBLE_EQ(gateway.snapshot().motors[0].velocity_rps, 5.0);
-  ASSERT_EQ(endpoint.Tick(5000 + cfg.command_timeout_us, true),
+  ASSERT_EQ(rig.endpoint.Tick(5000, true), protocol::UdpStatus::kOk);
+  EXPECT_TRUE(rig.gateway.snapshot().flags & kCommandActive);
+  EXPECT_DOUBLE_EQ(rig.gateway.snapshot().motors[0].velocity_rps, 5.0);
+  ASSERT_EQ(rig.endpoint.Tick(5000 + cfg.command_timeout_us, true),
             protocol::UdpStatus::kOk);
-  EXPECT_FALSE(gateway.snapshot().flags & kCommandActive);
-  EXPECT_DOUBLE_EQ(gateway.snapshot().motors[0].velocity_rps, 0.0);
+  EXPECT_FALSE(rig.gateway.snapshot().flags & kCommandActive);
+  EXPECT_DOUBLE_EQ(rig.gateway.snapshot().motors[0].velocity_rps, 0.0);
   const std::array<uint8_t, 1> ds_payload{0};
-  ASSERT_EQ(endpoint.SendFrame(protocol::FrameType::kDriverStation, 3000,
-                               ds_payload.data(), ds_payload.size()),
+  ASSERT_EQ(rig.endpoint.SendFrame(protocol::FrameType::kDriverStation, 3000,
+                                   ds_payload.data(), ds_payload.size()),
             protocol::UdpStatus::kOk);
 
   // One sender to one receiver on loopback keeps its order, so the first
   // frame after the blackout shows that the ACK, every State and the Driver
   // Station frame of the blackout were dropped, not queued.
-  endpoint.SetSendEnabled(true);
+  rig.endpoint.SetSendEnabled(true);
   const uint64_t resumed_at = 6000 + cfg.command_timeout_us;
-  ASSERT_EQ(endpoint.Tick(resumed_at, false), protocol::UdpStatus::kOk);
-  ASSERT_EQ(endpoint.SendFrame(protocol::FrameType::kDriverStation, resumed_at,
-                               ds_payload.data(), ds_payload.size()),
-            protocol::UdpStatus::kOk);
+  ASSERT_EQ(rig.endpoint.Tick(resumed_at, false), protocol::UdpStatus::kOk);
+  ASSERT_EQ(
+      rig.endpoint.SendFrame(protocol::FrameType::kDriverStation, resumed_at,
+                             ds_payload.data(), ds_payload.size()),
+      protocol::UdpStatus::kOk);
   protocol::DecodedFrame frame;
-  ASSERT_EQ(companion.Receive(&frame), protocol::UdpStatus::kOk);
+  ASSERT_EQ(rig.companion.Receive(&frame), protocol::UdpStatus::kOk);
   EXPECT_EQ(frame.header.type, protocol::FrameType::kHardwareState);
   State state;
   ASSERT_TRUE(Decode({frame.payload, frame.payload_size}, state));
   EXPECT_EQ(state.sample_time_us, resumed_at);
   EXPECT_FALSE(state.flags & kEnabled);
-  ASSERT_EQ(companion.Receive(&frame), protocol::UdpStatus::kOk);
+  ASSERT_EQ(rig.companion.Receive(&frame), protocol::UdpStatus::kOk);
   EXPECT_EQ(frame.header.type, protocol::FrameType::kDriverStation);
   EXPECT_EQ(frame.header.monotonic_time_us, resumed_at);
 }
@@ -384,41 +475,32 @@ TEST(Endpoint, OutboundBlackoutPreservesReceiveAndSafetyTicks) {
 // have another layout) never reaches the gateway.
 // REQ-CONTRACT-01
 TEST(Endpoint, PeerContactRecordsProbesCommandsAndForeignProtocolVersions) {
-  SimBackend backend;
-  Gateway gateway{backend, 2004};
-  Endpoint endpoint{gateway};
-  Companion companion;
-  ASSERT_TRUE(companion.Connect(endpoint));
+  EndpointRig<SimBackend> rig{2004};
+  ASSERT_TRUE(rig.Connect());
   // Ticks at `now_us` until the endpoint has received what was sent.
   const auto tick_until = [&](uint64_t now_us, const uint64_t& heard_us) {
     return Eventually([&] {
-      endpoint.Tick(now_us, false);
+      rig.endpoint.Tick(now_us, false);
       return heard_us != 0;
     });
   };
-  const auto& contact = endpoint.peer_contact();
+  const auto& contact = rig.endpoint.peer_contact();
 
-  ASSERT_EQ(
-      companion.SendFrame(protocol::FrameType::kClockProbe, 0, 0, nullptr, 0),
-      protocol::UdpStatus::kOk);
+  ASSERT_EQ(rig.companion.SendFrame(protocol::FrameType::kClockProbe, 0, 0,
+                                    nullptr, 0),
+            protocol::UdpStatus::kOk);
   ASSERT_TRUE(tick_until(1000, contact.frame_us));
   EXPECT_EQ(contact.frame_us, 1000u);
   EXPECT_EQ(contact.command_us, 0u);
 
-  std::array<uint8_t, kMaxCommandSize> command{};
-  const auto command_size = Encode(Command{}, command);
-  ASSERT_GT(command_size, 0u);
-  ASSERT_EQ(companion.SendFrame(protocol::FrameType::kHardwareCommand, 0, 0,
-                                command.data(), command_size),
-            protocol::UdpStatus::kOk);
+  ASSERT_NO_FATAL_FAILURE(SendCommand(rig.companion, Command{}, 0));
   ASSERT_TRUE(tick_until(2000, contact.command_us));
   EXPECT_EQ(contact.command_us, 2000u);
   EXPECT_EQ(contact.version_mismatch_us, 0u);
 
   const auto foreign = static_cast<uint16_t>(protocol::kProtocolVersion - 1);
-  ASSERT_EQ(companion.SendFrame(protocol::FrameType::kHardwareCommand, 0, 0,
-                                command.data(), command_size, foreign),
-            protocol::UdpStatus::kOk);
+  ASSERT_NO_FATAL_FAILURE(
+      SendCommand(rig.companion, Command{}, 0, 0, std::nullopt, foreign));
   ASSERT_TRUE(tick_until(3000, contact.version_mismatch_us));
   EXPECT_EQ(contact.version_mismatch_us, 3000u);
   EXPECT_EQ(contact.mismatched_version, foreign);
@@ -427,46 +509,35 @@ TEST(Endpoint, PeerContactRecordsProbesCommandsAndForeignProtocolVersions) {
 }
 
 TEST(Endpoint, PushesConfigOverUdpAndAcknowledgesIt) {
-  SimBackend backend;
-  Gateway gateway{backend, 2002};
-  Endpoint endpoint{gateway};
-  Companion companion;
-  ASSERT_TRUE(companion.Connect(endpoint));
+  EndpointRig<SimBackend> rig{2002};
+  ASSERT_TRUE(rig.Connect());
 
   // 1. Companion sees state with config_id = 0
-  auto state = TickForState(endpoint, companion, 1000, true);
+  auto state = TickForState(rig.endpoint, rig.companion, 1000, true);
   ASSERT_TRUE(state.has_value());
   EXPECT_EQ(state->config_id, 0u);
   EXPECT_EQ(state->boot_id, 2002u);
 
   // 2. Companion pushes config chunks
-  auto cfg = SwerveConfig(true);
-  auto chunks = CreateConfigChunks(cfg);
-  for (std::size_t i = 0; i < chunks.size(); ++i) {
-    ASSERT_EQ(companion.SendFrame(protocol::FrameType::kHardwareConfig, i + 1,
-                                  1000, chunks[i].data(), chunks[i].size()),
-              protocol::UdpStatus::kOk);
-  }
+  const auto cfg = SwerveConfig(true);
+  SendChunks(rig.companion, CreateConfigChunks(cfg), 1000,
+             /*index_as_flags=*/true);
 
   // 3. Endpoint ticks, processes chunks, sends ACK. Hardware configuration
   // requires disabled operation, so the config push is serviced disabled.
   ASSERT_TRUE(Eventually([&] {
-    endpoint.Tick(2000, false);
-    return gateway.configured();
+    rig.endpoint.Tick(2000, false);
+    return rig.gateway.configured();
   }));
 
   // 4. Companion receives ACK
-  protocol::DecodedFrame ack_frame;
-  ASSERT_TRUE(
-      companion.Receive(protocol::FrameType::kHardwareConfigAck, &ack_frame));
-  ConfigAckPayload ack{};
-  ASSERT_TRUE(
-      DecodeConfigAck({ack_frame.payload, ack_frame.payload_size}, ack));
-  EXPECT_EQ(ack.status, ConfigAckStatus::kOk);
-  EXPECT_EQ(ack.config_id, ConfigurationId(cfg));
+  const auto ack = ReceiveAck(rig.companion);
+  ASSERT_TRUE(ack.has_value());
+  EXPECT_EQ(ack->status, ConfigAckStatus::kOk);
+  EXPECT_EQ(ack->config_id, ConfigurationId(cfg));
 
   // 5. Subsequent state from endpoint has config_id set and kConfigured set
-  state = TickForState(endpoint, companion, 3000, true);
+  state = TickForState(rig.endpoint, rig.companion, 3000, true);
   ASSERT_TRUE(state.has_value());
   EXPECT_EQ(state->config_id, ConfigurationId(cfg));
   EXPECT_TRUE(state->flags & kConfigured);
@@ -479,12 +550,7 @@ std::optional<ConfigAckPayload> PushConfig(Endpoint& endpoint,
                                            Companion& companion,
                                            const Config& cfg,
                                            bool enabled = false) {
-  for (const auto& chunk : CreateConfigChunks(cfg)) {
-    EXPECT_EQ(companion.SendFrame(protocol::FrameType::kHardwareConfig,
-                                  protocol::kFlagNone, 1000, chunk.data(),
-                                  chunk.size()),
-              protocol::UdpStatus::kOk);
-  }
+  SendChunks(companion, CreateConfigChunks(cfg));
   std::optional<ConfigAckPayload> ack;
   const bool answered = Eventually([&] {
     endpoint.Tick(2000, enabled);
@@ -502,24 +568,20 @@ std::optional<ConfigAckPayload> PushConfig(Endpoint& endpoint,
 }
 
 TEST(Endpoint, FailedConfigurationAcknowledgementBoundsReason) {
-  FakeBackend backend;
-  backend.configure_ok = false;
-  ConfigError err;
-  err.device_name = "front_left_drive";
-  err.bus = "rio";
-  err.can_id = 3;
-  err.operation = "apply_talonfx_config";
-  err.vendor_status = -1;
-  err.message = "timeout waiting for device response; retries exhausted";
-  backend.config_error = err;
-  Gateway gateway{backend, 3003};
-  Endpoint endpoint{gateway};
-  Companion companion;
-  ASSERT_TRUE(companion.Connect(endpoint));
-  const auto ack = PushConfig(endpoint, gateway, companion, SwerveConfig(true));
-  if (!ack.has_value()) {
-    FAIL() << "no config ack";
-  }
+  EndpointRig rig{3003};
+  rig.backend.configure_ok = false;
+  rig.backend.config_error = ConfigError{
+      .device_name = "front_left_drive",
+      .bus = "rio",
+      .can_id = 3,
+      .operation = "apply_talonfx_config",
+      .vendor_status = -1,
+      .message = "timeout waiting for device response; retries exhausted",
+  };
+  ASSERT_TRUE(rig.Connect());
+  const auto ack =
+      PushConfig(rig.endpoint, rig.gateway, rig.companion, SwerveConfig(true));
+  ASSERT_TRUE(ack.has_value()) << "no config ack";
   EXPECT_EQ(ack->status, ConfigAckStatus::kBackendFailed);
   EXPECT_NE(std::find(std::begin(ack->reason), std::end(ack->reason), '\0'),
             std::end(ack->reason));
@@ -533,50 +595,33 @@ TEST(Endpoint, FailedConfigurationAcknowledgementBoundsReason) {
 // reports the failed send, so the program learns the socket is lost.
 // REQ-CONTRACT-04
 TEST(Endpoint, SendsAgainAConfigAckWhoseSendFailed) {
-  FakeBackend backend;
-  Gateway gateway{backend, 3006};
-  Endpoint endpoint{gateway};
-  Companion companion;
-  ASSERT_TRUE(companion.Connect(endpoint));
-  const int endpoint_fd = companion.EndpointFd();
+  EndpointRig rig{3006};
+  ASSERT_TRUE(rig.Connect());
+  const int endpoint_fd = rig.companion.EndpointFd();
   ASSERT_GE(endpoint_fd, 0) << "the endpoint's socket was not found";
   const auto cfg = SwerveConfig(true);
-  for (const auto& chunk : CreateConfigChunks(cfg)) {
-    ASSERT_EQ(companion.SendFrame(protocol::FrameType::kHardwareConfig,
-                                  protocol::kFlagNone, 1000, chunk.data(),
-                                  chunk.size()),
-              protocol::UdpStatus::kOk);
-  }
+  SendChunks(rig.companion, CreateConfigChunks(cfg));
   // The socket can no longer send (EPIPE): the ACK of the tick that
   // completes the configuration fails, with that tick's State.
   ASSERT_EQ(::shutdown(endpoint_fd, SHUT_WR), 0);
   ASSERT_TRUE(Eventually([&] {
-    EXPECT_EQ(endpoint.Tick(2000, false), protocol::UdpStatus::kSocketError);
-    return gateway.configured();
+    EXPECT_EQ(rig.endpoint.Tick(2000, false),
+              protocol::UdpStatus::kSocketError);
+    return rig.gateway.configured();
   }));
-  EXPECT_EQ(endpoint.udp_stats().last_send_error, EPIPE);
+  EXPECT_EQ(rig.endpoint.udp_stats().last_send_error, EPIPE);
 
-  ASSERT_EQ(endpoint.Reopen(), protocol::UdpStatus::kOk);
-  ASSERT_TRUE(companion.Reconnect());
-  ASSERT_EQ(endpoint.Tick(3000, false), protocol::UdpStatus::kOk);
-  protocol::DecodedFrame frame;
-  ASSERT_TRUE(
-      companion.Receive(protocol::FrameType::kHardwareConfigAck, &frame))
+  ASSERT_EQ(rig.endpoint.Reopen(), protocol::UdpStatus::kOk);
+  ASSERT_TRUE(rig.companion.Reconnect());
+  ASSERT_EQ(rig.endpoint.Tick(3000, false), protocol::UdpStatus::kOk);
+  const auto ack = ReceiveAck(rig.companion);
+  ASSERT_TRUE(ack.has_value())
       << "the ACK whose send failed was never sent again";
-  ConfigAckPayload ack{};
-  ASSERT_TRUE(DecodeConfigAck({frame.payload, frame.payload_size}, ack));
-  EXPECT_EQ(ack.status, ConfigAckStatus::kOk);
-  EXPECT_EQ(ack.config_id, ConfigurationId(cfg));
+  EXPECT_EQ(ack->status, ConfigAckStatus::kOk);
+  EXPECT_EQ(ack->config_id, ConfigurationId(cfg));
   // Sent once it went out: no further copy follows.
-  ASSERT_EQ(endpoint.Tick(4000, false), protocol::UdpStatus::kOk);
-  while (companion.Receive(&frame) == protocol::UdpStatus::kOk) {
-    EXPECT_NE(frame.header.type, protocol::FrameType::kHardwareConfigAck);
-    State state;
-    if (frame.header.type == protocol::FrameType::kHardwareState &&
-        Decode({frame.payload, frame.payload_size}, state) &&
-        state.sample_time_us == 4000)
-      break;
-  }
+  ASSERT_EQ(rig.endpoint.Tick(4000, false), protocol::UdpStatus::kOk);
+  ExpectNoAckUntilState(rig.companion, 4000);
 }
 
 // An ACK still unsent when a newer transfer completes into a pending
@@ -600,95 +645,68 @@ TEST(Endpoint, DropsAnUnsentAckOnceANewerTransferBeginsConfiguring) {
       return complete ? ConfigureStatus::kDone : ConfigureStatus::kPending;
     }
     bool pending{}, started{}, complete{};
-  } backend;
-  backend.configure_ok = false;
-  Gateway gateway{backend, 3012};
-  Endpoint endpoint{gateway};
-  Companion companion;
-  ASSERT_TRUE(companion.Connect(endpoint));
-  const int endpoint_fd = companion.EndpointFd();
+  };
+  EndpointRig<SwitchingBackend> rig{3012};
+  rig.backend.configure_ok = false;
+  ASSERT_TRUE(rig.Connect());
+  const int endpoint_fd = rig.companion.EndpointFd();
   ASSERT_GE(endpoint_fd, 0) << "the endpoint's socket was not found";
   const auto cfg = SwerveConfig(true);
-  const auto push = [&] {
-    for (const auto& chunk : CreateConfigChunks(cfg)) {
-      ASSERT_EQ(companion.SendFrame(protocol::FrameType::kHardwareConfig,
-                                    protocol::kFlagNone, 1000, chunk.data(),
-                                    chunk.size()),
-                protocol::UdpStatus::kOk);
-    }
-  };
   // The first push's configure fails at once; its failure ACK cannot leave.
   ASSERT_EQ(::shutdown(endpoint_fd, SHUT_WR), 0);
-  push();
+  SendChunks(rig.companion, CreateConfigChunks(cfg));
   ASSERT_TRUE(Eventually([&] {
-    endpoint.Tick(2000, false);
-    return backend.configure_calls == 1;
+    rig.endpoint.Tick(2000, false);
+    return rig.backend.configure_calls == 1;
   }));
-  ASSERT_FALSE(gateway.configured());
+  ASSERT_FALSE(rig.gateway.configured());
   // The second begins a configure that stays pending.
-  backend.pending = true;
-  push();
+  rig.backend.pending = true;
+  SendChunks(rig.companion, CreateConfigChunks(cfg));
   ASSERT_TRUE(Eventually([&] {
-    endpoint.Tick(3000, false);
-    return backend.started;
+    rig.endpoint.Tick(3000, false);
+    return rig.backend.started;
   }));
-  ASSERT_TRUE(gateway.configuring());
+  ASSERT_TRUE(rig.gateway.configuring());
 
   // Sends work again; ticks while the configure is pending send no ACK.
-  ASSERT_EQ(endpoint.Reopen(), protocol::UdpStatus::kOk);
-  ASSERT_TRUE(companion.Reconnect());
-  ASSERT_EQ(endpoint.Tick(4000, false), protocol::UdpStatus::kOk);
-  protocol::DecodedFrame frame;
-  while (companion.Receive(&frame) == protocol::UdpStatus::kOk) {
-    EXPECT_NE(frame.header.type, protocol::FrameType::kHardwareConfigAck)
-        << "an ACK went out while the newest push was still configuring";
-    State state;
-    if (frame.header.type == protocol::FrameType::kHardwareState &&
-        Decode({frame.payload, frame.payload_size}, state) &&
-        state.sample_time_us == 4000)
-      break;
-  }
-  backend.complete = true;
-  ASSERT_EQ(endpoint.Tick(5000, false), protocol::UdpStatus::kOk);
-  ASSERT_TRUE(
-      companion.Receive(protocol::FrameType::kHardwareConfigAck, &frame));
-  ConfigAckPayload ack{};
-  ASSERT_TRUE(DecodeConfigAck({frame.payload, frame.payload_size}, ack));
-  EXPECT_EQ(ack.status, ConfigAckStatus::kOk);
-  EXPECT_EQ(ack.config_id, ConfigurationId(cfg));
+  ASSERT_EQ(rig.endpoint.Reopen(), protocol::UdpStatus::kOk);
+  ASSERT_TRUE(rig.companion.Reconnect());
+  ASSERT_EQ(rig.endpoint.Tick(4000, false), protocol::UdpStatus::kOk);
+  ExpectNoAckUntilState(
+      rig.companion, 4000,
+      "an ACK went out while the newest push was still configuring");
+  rig.backend.complete = true;
+  ASSERT_EQ(rig.endpoint.Tick(5000, false), protocol::UdpStatus::kOk);
+  const auto ack = ReceiveAck(rig.companion);
+  ASSERT_TRUE(ack.has_value());
+  EXPECT_EQ(ack->status, ConfigAckStatus::kOk);
+  EXPECT_EQ(ack->config_id, ConfigurationId(cfg));
 }
 
 // The ACK is a frame type, not a flag: its header flags stay zero no matter
 // which incoming sequence it answers.
 TEST(Endpoint, ConfigAckFlagsIgnoreIncomingSequence) {
-  FakeBackend backend;
-  Gateway gateway{backend, 3005};
-  Endpoint endpoint{gateway};
-  Companion companion;
-  ASSERT_TRUE(companion.Connect(endpoint));
+  EndpointRig rig{3005};
+  ASSERT_TRUE(rig.Connect());
   // Advance the companion's sequence so its low bits are nonzero flag bits if
   // the incoming sequence leaked into the ACK header.
   const std::array<uint8_t, 1> junk{};
   for (int i = 0; i < 0xff; ++i) {
-    ASSERT_EQ(companion.SendFrame(protocol::FrameType::kDriverStation,
-                                  protocol::kFlagNone, 1000, junk.data(),
-                                  junk.size()),
+    ASSERT_EQ(rig.companion.SendFrame(protocol::FrameType::kDriverStation,
+                                      protocol::kFlagNone, 1000, junk.data(),
+                                      junk.size()),
               protocol::UdpStatus::kOk);
-    if (i % 16 == 15) endpoint.Tick(1000, false);
+    if (i % 16 == 15) rig.endpoint.Tick(1000, false);
   }
-  for (const auto& chunk : CreateConfigChunks(SwerveConfig(true))) {
-    ASSERT_EQ(companion.SendFrame(protocol::FrameType::kHardwareConfig,
-                                  protocol::kFlagNone, 1000, chunk.data(),
-                                  chunk.size()),
-              protocol::UdpStatus::kOk);
-  }
-  ASSERT_GT(companion.next_send_sequence(), 0xffu);
+  SendChunks(rig.companion, CreateConfigChunks(SwerveConfig(true)));
+  ASSERT_GT(rig.companion.next_send_sequence(), 0xffu);
   std::optional<uint16_t> ack_flags;
   uint64_t tick = 2000;
   ASSERT_TRUE(Eventually([&] {
-    endpoint.Tick(tick++, false);
+    rig.endpoint.Tick(tick++, false);
     protocol::DecodedFrame frame;
-    while (companion.TryReceive(&frame) == protocol::UdpStatus::kOk) {
+    while (rig.companion.TryReceive(&frame) == protocol::UdpStatus::kOk) {
       EXPECT_EQ(frame.header.flags, protocol::kFlagNone);
       if (frame.header.type == protocol::FrameType::kHardwareConfigAck)
         ack_flags = frame.header.flags;
@@ -703,22 +721,17 @@ TEST(Endpoint, RestoredGatewayAcknowledgesIdenticalConfigWhileEnabled) {
   Config restored;
   ASSERT_TRUE(
       LoadPersistedConfig(PersistedConfig(SwerveConfig(true)), restored));
-  FakeBackend backend;
-  Gateway gateway{backend, 3010};
-  ASSERT_TRUE(gateway.Reconfigure(restored));
-  gateway.Tick(1000, true);
-  const auto configure_calls = backend.configure_calls;
-  Endpoint endpoint{gateway};
-  Companion companion;
-  ASSERT_TRUE(companion.Connect(endpoint));
-  const auto ack = PushConfig(endpoint, gateway, companion, restored, true);
-  if (!ack.has_value()) {
-    FAIL() << "Expected configuration acknowledgement";
-  }
-  const auto& acknowledgement = *ack;
-  EXPECT_EQ(acknowledgement.status, ConfigAckStatus::kOk);
-  EXPECT_EQ(backend.configure_calls, configure_calls);
-  EXPECT_TRUE(gateway.Accept(Request(gateway), 1, 2000));
+  EndpointRig rig{3010};
+  ASSERT_TRUE(rig.gateway.Reconfigure(restored));
+  rig.gateway.Tick(1000, true);
+  const auto configure_calls = rig.backend.configure_calls;
+  ASSERT_TRUE(rig.Connect());
+  const auto ack =
+      PushConfig(rig.endpoint, rig.gateway, rig.companion, restored, true);
+  ASSERT_TRUE(ack.has_value()) << "Expected configuration acknowledgement";
+  EXPECT_EQ(ack->status, ConfigAckStatus::kOk);
+  EXPECT_EQ(rig.backend.configure_calls, configure_calls);
+  EXPECT_TRUE(rig.gateway.Accept(Request(rig.gateway), 1, 2000));
 }
 
 // REQ-SAFE-21: an identical push touches no device, so one that arrives
@@ -727,25 +740,25 @@ TEST(Endpoint, RestoredGatewayAcknowledgesIdenticalConfigWhileEnabled) {
 // bridge reports as not configured), and leaves the restore running.
 TEST(Endpoint, IdenticalPushDuringARestoreIsAcknowledged) {
   const auto config = SwerveConfig(true);
-  FakeBackend backend;
-  Gateway gateway{config, backend, 3011};
-  gateway.Tick(1000, true);
-  backend.resets = {config.motors[0].id};
-  backend.pending_ticks = 1000000;  // The restore outlasts the push.
-  gateway.Tick(1500, true);
-  ASSERT_EQ(backend.restoring_ids, std::vector<uint16_t>{config.motors[0].id});
-  const auto configure_calls = backend.configure_calls;
-  Endpoint endpoint{gateway};
-  Companion companion;
-  ASSERT_TRUE(companion.Connect(endpoint));
-  const auto ack = PushConfig(endpoint, gateway, companion, config, true);
+  EndpointRig rig{config, 3011};
+  rig.gateway.Tick(1000, true);
+  rig.backend.resets = {config.motors[0].id};
+  rig.backend.pending_ticks = 1000000;  // The restore outlasts the push.
+  rig.gateway.Tick(1500, true);
+  ASSERT_EQ(rig.backend.restoring_ids,
+            std::vector<uint16_t>{config.motors[0].id});
+  const auto configure_calls = rig.backend.configure_calls;
+  ASSERT_TRUE(rig.Connect());
+  const auto ack =
+      PushConfig(rig.endpoint, rig.gateway, rig.companion, config, true);
   ASSERT_TRUE(ack.has_value());
   EXPECT_EQ(ack->config_id, ConfigurationId(config));
   EXPECT_EQ(ack->status, ConfigAckStatus::kOk) << ack->reason;
-  EXPECT_EQ(backend.configure_calls, configure_calls);
-  EXPECT_EQ(backend.restoring_ids, std::vector<uint16_t>{config.motors[0].id});
+  EXPECT_EQ(rig.backend.configure_calls, configure_calls);
+  EXPECT_EQ(rig.backend.restoring_ids,
+            std::vector<uint16_t>{config.motors[0].id});
   EXPECT_TRUE(std::none_of(
-      backend.calls.begin(), backend.calls.end(), [](const auto& call) {
+      rig.backend.calls.begin(), rig.backend.calls.end(), [](const auto& call) {
         return call.kind == FakeBackend::Call::kRestoreFinished;
       }));
 }
@@ -756,16 +769,14 @@ TEST(Endpoint, IdenticalPushDuringARestoreIsAcknowledged) {
 // leave the State's config id, the gateway's config and the devices it
 // drives as they were, with no backend configure.
 TEST(Endpoint, PartialOrRejectedTransferKeepsTheActiveConfig) {
-  FakeBackend backend;
-  Gateway gateway{backend, 3013};
-  Endpoint endpoint{gateway};
-  Companion companion;
-  ASSERT_TRUE(companion.Connect(endpoint));
+  EndpointRig rig{3013};
+  ASSERT_TRUE(rig.Connect());
   const auto active = SwerveConfig(true);
-  const auto accepted = PushConfig(endpoint, gateway, companion, active);
+  const auto accepted =
+      PushConfig(rig.endpoint, rig.gateway, rig.companion, active);
   ASSERT_TRUE(accepted.has_value());
   ASSERT_EQ(accepted->status, ConfigAckStatus::kOk);
-  const int configures = backend.configure_calls;
+  const int configures = rig.backend.configure_calls;
 
   auto partial = active;
   partial.motors[0].slots[0].p = 1.0;
@@ -781,47 +792,26 @@ TEST(Endpoint, PartialOrRejectedTransferKeepsTheActiveConfig) {
   // (ConfigWire.ReassemblesOutOfOrderIgnoresDuplicatesAndChecksTheCrc).
   const auto deliver = [&](const std::vector<std::vector<uint8_t>>& chunks,
                            bool enabled) {
-    const uint64_t received = endpoint.udp_stats().received_frames;
-    for (const auto& chunk : chunks) {
-      ASSERT_EQ(companion.SendFrame(protocol::FrameType::kHardwareConfig,
-                                    protocol::kFlagNone, 1000, chunk.data(),
-                                    chunk.size()),
-                protocol::UdpStatus::kOk);
-    }
+    const uint64_t received = rig.endpoint.udp_stats().received_frames;
+    SendChunks(rig.companion, chunks);
     ASSERT_TRUE(Eventually([&] {
-      endpoint.Tick(now_us, enabled);
+      rig.endpoint.Tick(now_us, enabled);
       now_us += 1000;
-      return endpoint.udp_stats().received_frames >= received + chunks.size();
+      return rig.endpoint.udp_stats().received_frames >=
+             received + chunks.size();
     }));
-  };
-  // Ticks until the endpoint's answer to the newest transfer arrives.
-  const auto await_ack = [&](bool enabled) {
-    std::optional<ConfigAckPayload> ack;
-    EXPECT_TRUE(Eventually([&] {
-      protocol::DecodedFrame frame;
-      while (!ack && companion.TryReceive(&frame) == protocol::UdpStatus::kOk) {
-        if (frame.header.type != protocol::FrameType::kHardwareConfigAck)
-          continue;
-        ack.emplace();
-        EXPECT_TRUE(DecodeConfigAck({frame.payload, frame.payload_size}, *ack));
-      }
-      if (ack) return true;
-      endpoint.Tick(now_us, enabled);
-      now_us += 1000;
-      return false;
-    }));
-    return ack;
   };
   const auto expect_active = [&](bool enabled) {
-    const auto state = TickForState(endpoint, companion, now_us, enabled);
+    const auto state =
+        TickForState(rig.endpoint, rig.companion, now_us, enabled);
     now_us += 1000;
     ASSERT_TRUE(state.has_value());
     EXPECT_EQ(state->config_id, ConfigurationId(active));
     EXPECT_TRUE(state->flags & kConfigured);
     EXPECT_EQ(std::size_t{state->motor_count}, active.motors.size());
     EXPECT_EQ(std::size_t{state->sensor_count}, active.sensors.size());
-    EXPECT_EQ(gateway.config(), active);
-    EXPECT_EQ(backend.configure_calls, configures);
+    EXPECT_EQ(rig.gateway.config(), active);
+    EXPECT_EQ(rig.backend.configure_calls, configures);
   };
 
   {
@@ -837,7 +827,7 @@ TEST(Endpoint, PartialOrRejectedTransferKeepsTheActiveConfig) {
     auto chunks = CreateConfigChunks(corrupt, 200);
     chunks.front().back() ^= 0xff;  // data; the header stays whole
     deliver(chunks, false);
-    const auto ack = await_ack(false);
+    const auto ack = AwaitAck(rig.endpoint, rig.companion, now_us, false);
     ASSERT_TRUE(ack.has_value());
     EXPECT_EQ(ack->status, ConfigAckStatus::kInvalidCrc);
     expect_active(false);
@@ -846,13 +836,13 @@ TEST(Endpoint, PartialOrRejectedTransferKeepsTheActiveConfig) {
     SCOPED_TRACE("a changed config pushed while enabled");
     expect_active(true);
     deliver(CreateConfigChunks(changed), true);
-    const auto ack = await_ack(true);
+    const auto ack = AwaitAck(rig.endpoint, rig.companion, now_us, true);
     ASSERT_TRUE(ack.has_value());
     EXPECT_NE(ack->status, ConfigAckStatus::kOk);
     expect_active(true);
   }
   // Still the active config's devices: a command built for it drives.
-  EXPECT_TRUE(gateway.Accept(Request(gateway), 1, now_us));
+  EXPECT_TRUE(rig.gateway.Accept(Request(rig.gateway), 1, now_us));
 }
 
 // REQ-SAFE-21, REQ-OPS-20: pushing a changed configuration
@@ -860,29 +850,30 @@ TEST(Endpoint, PartialOrRejectedTransferKeepsTheActiveConfig) {
 // drive team to disable to accept the new configuration, without changing the
 // wire protocol version or ConfigAckPayload layout.
 TEST(Endpoint, EnabledReconfigurationRefusalExplainsToDisable) {
-  FakeBackend backend;
-  Gateway gateway{backend, 3014};
-  Endpoint endpoint{gateway};
-  Companion companion;
-  ASSERT_TRUE(companion.Connect(endpoint));
+  EndpointRig rig{3014};
+  ASSERT_TRUE(rig.Connect());
 
   const auto active = SwerveConfig(true);
-  const auto accepted = PushConfig(endpoint, gateway, companion, active, false);
+  const auto accepted =
+      PushConfig(rig.endpoint, rig.gateway, rig.companion, active, false);
   ASSERT_TRUE(accepted.has_value());
   ASSERT_EQ(accepted->status, ConfigAckStatus::kOk);
 
   // Transition gateway to enabled, then push a changed configuration.
-  ASSERT_TRUE(TickForState(endpoint, companion, 3000, true).has_value());
+  ASSERT_TRUE(
+      TickForState(rig.endpoint, rig.companion, 3000, true).has_value());
   auto changed = active;
   changed.motors[0].slots[0].p = 4.25;
-  const auto refused = PushConfig(endpoint, gateway, companion, changed, true);
+  const auto refused =
+      PushConfig(rig.endpoint, rig.gateway, rig.companion, changed, true);
   ASSERT_TRUE(refused.has_value());
   EXPECT_EQ(refused->config_id, ConfigurationId(changed));
   EXPECT_EQ(refused->status, ConfigAckStatus::kBackendFailed);
   EXPECT_STREQ(refused->reason, "disable to accept the new configuration");
 
   // Disabling lets the same configuration apply cleanly.
-  const auto applied = PushConfig(endpoint, gateway, companion, changed, false);
+  const auto applied =
+      PushConfig(rig.endpoint, rig.gateway, rig.companion, changed, false);
   ASSERT_TRUE(applied.has_value());
   EXPECT_EQ(applied->config_id, ConfigurationId(changed));
   EXPECT_EQ(applied->status, ConfigAckStatus::kOk);
@@ -896,72 +887,57 @@ TEST(Endpoint, PendingDegradedConfigureDoesNotBlockTicksAndRecoversDevice) {
       return complete ? ConfigureStatus::kDone : ConfigureStatus::kPending;
     }
     bool started{}, complete{};
-  } backend;
+  };
   const auto config = SwerveConfig(true);
-  backend.unavailable = {config.motors[0].id};
-  Gateway gateway{backend, 3011};
-  Endpoint endpoint{gateway};
-  Companion companion;
-  ASSERT_TRUE(companion.Connect(endpoint));
-  EXPECT_FALSE(PushConfig(endpoint, gateway, companion, config).has_value());
-  EXPECT_TRUE(backend.started);
-  EXPECT_EQ(backend.configure_calls, 0);
-  EXPECT_TRUE(gateway.configuring());
-  endpoint.Tick(7000, true);
-  EXPECT_EQ(gateway.snapshot().sample_time_us, 7000u);
-  EXPECT_FALSE(gateway.Accept(Request(gateway), 1, 7000));
-  backend.complete = true;
-  endpoint.Tick(12000, true);
-  EXPECT_TRUE(gateway.configured());
-  EXPECT_FALSE(gateway.snapshot().motors[0].valid);
+  EndpointRig<PendingBackend> rig{3011};
+  rig.backend.unavailable = {config.motors[0].id};
+  ASSERT_TRUE(rig.Connect());
+  EXPECT_FALSE(
+      PushConfig(rig.endpoint, rig.gateway, rig.companion, config).has_value());
+  EXPECT_TRUE(rig.backend.started);
+  EXPECT_EQ(rig.backend.configure_calls, 0);
+  EXPECT_TRUE(rig.gateway.configuring());
+  rig.endpoint.Tick(7000, true);
+  EXPECT_EQ(rig.gateway.snapshot().sample_time_us, 7000u);
+  EXPECT_FALSE(rig.gateway.Accept(Request(rig.gateway), 1, 7000));
+  rig.backend.complete = true;
+  rig.endpoint.Tick(12000, true);
+  EXPECT_TRUE(rig.gateway.configured());
+  EXPECT_FALSE(rig.gateway.snapshot().motors[0].valid);
   // The first ACK is the completed configure's: none went out while it was
   // pending.
-  protocol::DecodedFrame frame;
-  ASSERT_TRUE(
-      companion.Receive(protocol::FrameType::kHardwareConfigAck, &frame));
-  ConfigAckPayload ack{};
-  ASSERT_TRUE(DecodeConfigAck({frame.payload, frame.payload_size}, ack));
-  EXPECT_EQ(ack.status, ConfigAckStatus::kOk);
-  auto command = Request(gateway);
+  const auto ack = ReceiveAck(rig.companion);
+  ASSERT_TRUE(ack.has_value());
+  EXPECT_EQ(ack->status, ConfigAckStatus::kOk);
+  auto command = Request(rig.gateway);
   for (std::size_t i = 0; i < command.count; ++i)
     command.motors[i] = {config.motors[i].id, Mode::kDutyCycle, 0, 0.2};
-  ASSERT_TRUE(gateway.Accept(command, 2, 12000));
-  EXPECT_EQ(backend.last_requests[0].mode, Mode::kNeutral);
-  EXPECT_EQ(backend.last_requests[1].mode, Mode::kDutyCycle);
-  endpoint.Tick(262000, true);
-  endpoint.Tick(267000, true);  // Restored, in a State read before it was.
-  endpoint.Tick(272000, true);
+  ASSERT_TRUE(rig.gateway.Accept(command, 2, 12000));
+  EXPECT_EQ(rig.backend.last_requests[0].mode, Mode::kNeutral);
+  EXPECT_EQ(rig.backend.last_requests[1].mode, Mode::kDutyCycle);
+  rig.endpoint.Tick(262000, true);
+  rig.endpoint.Tick(267000, true);  // Restored, in a State read before it was.
+  rig.endpoint.Tick(272000, true);
   command.observed_time_us = 272000;
-  command.epoch = gateway.snapshot().epoch;
-  ASSERT_TRUE(gateway.Accept(command, 3, 272000));
-  EXPECT_EQ(backend.last_requests[0].mode, Mode::kDutyCycle);
+  command.epoch = rig.gateway.snapshot().epoch;
+  ASSERT_TRUE(rig.gateway.Accept(command, 3, 272000));
+  EXPECT_EQ(rig.backend.last_requests[0].mode, Mode::kDutyCycle);
 }
 
 // After a stall the socket holds a command backlog; replaying it would put
 // every superseded demand on the CAN bus back-to-back.
 // REQ-SAFE-17: only the newest command a tick drains is applied.
 TEST(Endpoint, AppliesOnlyTheNewestQueuedCommand) {
-  FakeBackend backend;
-  Gateway gateway{backend, 3012};
-  ASSERT_TRUE(gateway.Reconfigure(SwerveConfig(true)));
-  gateway.Tick(1000, true);
-  Endpoint endpoint{gateway};
-  Companion companion;
-  ASSERT_TRUE(companion.Connect(endpoint));
+  EndpointRig rig{3012};
+  ASSERT_TRUE(rig.gateway.Reconfigure(SwerveConfig(true)));
+  rig.gateway.Tick(1000, true);
   // Every frame sent is queued before the next Tick, so that Tick drains
   // the whole backlog.
-  ASSERT_TRUE(companion.MakeDeliverySynchronous());
-  auto command = Request(gateway);
+  ASSERT_TRUE(rig.ConnectSynchronous());
+  auto command = Request(rig.gateway);
   const auto send = [&](uint64_t sequence, double demand) {
     command.motors[0].demand = demand;
-    std::array<uint8_t, kMaxCommandSize> bytes{};
-    const auto size = Encode(command, bytes);
-    ASSERT_GT(size, 0u);
-    companion.set_next_send_sequence(sequence);
-    ASSERT_EQ(
-        companion.SendFrame(protocol::FrameType::kHardwareCommand,
-                            protocol::kFlagNone, 1000, bytes.data(), size),
-        protocol::UdpStatus::kOk);
+    SendCommand(rig.companion, command, 1000, protocol::kFlagNone, sequence);
   };
   // Each command's demand is its sequence, so the applied demand names the
   // command it came from.
@@ -969,15 +945,15 @@ TEST(Endpoint, AppliesOnlyTheNewestQueuedCommand) {
     send(sequence, static_cast<double>(sequence));
   }
   ASSERT_FALSE(HasFailure());
-  uint64_t received = endpoint.udp_stats().received_frames;
-  int applied = backend.applied;
-  ASSERT_EQ(endpoint.Tick(2000, true), protocol::UdpStatus::kOk);
-  ASSERT_EQ(endpoint.udp_stats().received_frames - received, 5u);
-  EXPECT_EQ(backend.applied - applied, 1);
-  EXPECT_EQ(gateway.snapshot().last_command_sequence, 5u);
-  ASSERT_FALSE(backend.last_requests.empty());
-  EXPECT_DOUBLE_EQ(backend.last_requests[0].demand, 5.0);
-  EXPECT_EQ(gateway.snapshot().counters.rejected_command_count, 0u);
+  uint64_t received = rig.endpoint.udp_stats().received_frames;
+  int applied = rig.backend.applied;
+  ASSERT_EQ(rig.endpoint.Tick(2000, true), protocol::UdpStatus::kOk);
+  ASSERT_EQ(rig.endpoint.udp_stats().received_frames - received, 5u);
+  EXPECT_EQ(rig.backend.applied - applied, 1);
+  EXPECT_EQ(rig.gateway.snapshot().last_command_sequence, 5u);
+  ASSERT_FALSE(rig.backend.last_requests.empty());
+  EXPECT_DOUBLE_EQ(rig.backend.last_requests[0].demand, 5.0);
+  EXPECT_EQ(rig.gateway.snapshot().counters.rejected_command_count, 0u);
 
   // Arrival order is not sequence order: of a tick's commands the highest
   // sequence is applied, not the last received. The pair is sent higher
@@ -985,15 +961,15 @@ TEST(Endpoint, AppliesOnlyTheNewestQueuedCommand) {
   send(7, 0.07);
   send(6, 0.06);
   ASSERT_FALSE(HasFailure());
-  received = endpoint.udp_stats().received_frames;
-  applied = backend.applied;
-  ASSERT_EQ(endpoint.Tick(2000, true), protocol::UdpStatus::kOk);
-  ASSERT_EQ(endpoint.udp_stats().received_frames - received, 2u);
-  EXPECT_EQ(backend.applied - applied, 1);
-  EXPECT_EQ(gateway.snapshot().last_command_sequence, 7u);
-  ASSERT_FALSE(backend.last_requests.empty());
-  EXPECT_DOUBLE_EQ(backend.last_requests[0].demand, 0.07);
-  EXPECT_EQ(gateway.snapshot().counters.rejected_command_count, 0u);
+  received = rig.endpoint.udp_stats().received_frames;
+  applied = rig.backend.applied;
+  ASSERT_EQ(rig.endpoint.Tick(2000, true), protocol::UdpStatus::kOk);
+  ASSERT_EQ(rig.endpoint.udp_stats().received_frames - received, 2u);
+  EXPECT_EQ(rig.backend.applied - applied, 1);
+  EXPECT_EQ(rig.gateway.snapshot().last_command_sequence, 7u);
+  ASSERT_FALSE(rig.backend.last_requests.empty());
+  EXPECT_DOUBLE_EQ(rig.backend.last_requests[0].demand, 0.07);
+  EXPECT_EQ(rig.gateway.snapshot().counters.rejected_command_count, 0u);
 }
 
 // A command frame the gateway refuses on identity (another boot,
@@ -1009,19 +985,13 @@ TEST(Endpoint, AppliesOnlyTheNewestQueuedCommand) {
 // would pick is still counted, and so is the newest that passes identity.
 // REQ-SAFE-17
 TEST(Endpoint, RefusedCommandFramesChangeNoAppliedCommand) {
-  struct Link {
-    FakeBackend backend;
-    Gateway gateway{backend, 3016};
-    Endpoint endpoint{gateway};
-    Companion companion;
-  };
+  using Link = EndpointRig<FakeBackend>;
   uint64_t now_us = 1000000;
   const auto make_link = [&] {
-    auto link = std::make_unique<Link>();
+    auto link = std::make_unique<Link>(3016);
     EXPECT_TRUE(link->gateway.Reconfigure(SwerveConfig(true)));
-    EXPECT_TRUE(link->companion.Connect(link->endpoint));
     // Every frame of a batch is queued before the Tick that judges it.
-    EXPECT_TRUE(link->companion.MakeDeliverySynchronous());
+    EXPECT_TRUE(link->ConnectSynchronous());
     EXPECT_EQ(link->endpoint.Tick(now_us, true), protocol::UdpStatus::kOk);
     return link;
   };
@@ -1133,14 +1103,8 @@ TEST(Endpoint, RefusedCommandFramesChangeNoAppliedCommand) {
         picked = &frame;
     }
     const auto send = [&](Link& link, const Frame& frame) {
-      std::array<uint8_t, kMaxCommandSize> bytes{};
-      const auto size = Encode(frame.command, bytes);
-      ASSERT_GT(size, 0u);
-      link.companion.set_next_send_sequence(frame.sequence);
-      ASSERT_EQ(link.companion.SendFrame(protocol::FrameType::kHardwareCommand,
-                                         protocol::kFlagNone, now_us,
-                                         bytes.data(), size),
-                protocol::UdpStatus::kOk);
+      SendCommand(link.companion, frame.command, now_us, protocol::kFlagNone,
+                  frame.sequence);
     };
     const auto received = [](const Link& link) {
       return link.endpoint.udp_stats().received_frames;
@@ -1227,65 +1191,52 @@ TEST(Endpoint, RefusedCommandFramesChangeNoAppliedCommand) {
 // whether the gateway took it; a Tick that decoded none reports none.
 // REQ-RT-25
 TEST(Endpoint, ReportsTheCommandHandedToTheGatewayAndWhetherItWasAccepted) {
-  SimBackend backend;
-  Gateway gateway{backend, 3013};
-  ASSERT_TRUE(gateway.Reconfigure(SwerveConfig(true)));
-  Endpoint endpoint{gateway};
-  Companion companion;
-  ASSERT_TRUE(companion.Connect(endpoint));
+  EndpointRig<SimBackend> rig{3013};
+  ASSERT_TRUE(rig.gateway.Reconfigure(SwerveConfig(true)));
   // A command sent is queued before the next Tick, which drains it.
-  ASSERT_TRUE(companion.MakeDeliverySynchronous());
-  ASSERT_EQ(endpoint.Tick(5000, true), protocol::UdpStatus::kOk);
-  EXPECT_FALSE(endpoint.drained().present);
-  auto command = Request(gateway);
+  ASSERT_TRUE(rig.ConnectSynchronous());
+  ASSERT_EQ(rig.endpoint.Tick(5000, true), protocol::UdpStatus::kOk);
+  EXPECT_FALSE(rig.endpoint.drained().present);
+  auto command = Request(rig.gateway);
   ASSERT_EQ(command.observed_time_us, 5000u);
   const auto send = [&](uint64_t observed_time_us) {
     command.observed_time_us = observed_time_us;
-    std::array<uint8_t, kMaxCommandSize> bytes{};
-    const auto size = Encode(command, bytes);
-    ASSERT_GT(size, 0u);
-    ASSERT_EQ(companion.SendFrame(protocol::FrameType::kHardwareCommand,
-                                  protocol::kFlagNone, observed_time_us,
-                                  bytes.data(), size),
-              protocol::UdpStatus::kOk);
+    SendCommand(rig.companion, command, observed_time_us);
   };
   // Ticks at `now_us`; true when that Tick decoded a command.
   const auto drain = [&](uint64_t now_us, bool enabled) {
-    EXPECT_EQ(endpoint.Tick(now_us, enabled), protocol::UdpStatus::kOk);
-    return endpoint.drained().present;
+    EXPECT_EQ(rig.endpoint.Tick(now_us, enabled), protocol::UdpStatus::kOk);
+    return rig.endpoint.drained().present;
   };
 
   // Observed at 5000, drained by the tick at 10000 and taken.
   send(5000);
   ASSERT_TRUE(drain(10000, true));
-  EXPECT_TRUE(endpoint.drained().accepted);
-  EXPECT_EQ(endpoint.drained().observed_time_us, 5000u);
-  EXPECT_EQ(gateway.snapshot().last_command_sequence, 1u);
+  EXPECT_TRUE(rig.endpoint.drained().accepted);
+  EXPECT_EQ(rig.endpoint.drained().observed_time_us, 5000u);
+  EXPECT_EQ(rig.gateway.snapshot().last_command_sequence, 1u);
   // Nothing sent, nothing decoded.
-  ASSERT_EQ(endpoint.Tick(15000, true), protocol::UdpStatus::kOk);
-  EXPECT_FALSE(endpoint.drained().present);
+  ASSERT_EQ(rig.endpoint.Tick(15000, true), protocol::UdpStatus::kOk);
+  EXPECT_FALSE(rig.endpoint.drained().present);
 
   // Disabled, the gateway refuses it; the endpoint still reports it.
   send(15000);
   ASSERT_TRUE(drain(20000, false));
-  EXPECT_FALSE(endpoint.drained().accepted);
-  EXPECT_EQ(endpoint.drained().observed_time_us, 15000u);
+  EXPECT_FALSE(rig.endpoint.drained().accepted);
+  EXPECT_EQ(rig.endpoint.drained().observed_time_us, 15000u);
 
   // Of a backlog drained by one tick, the newest is reported. Each command's
   // observation is 30000 plus its sequence, so the report names the command.
-  ASSERT_EQ(endpoint.Tick(40000, true), protocol::UdpStatus::kOk);
-  command = Request(gateway);
-  const auto send_backlog = [&] {
-    for (int i = 0; i < 5; ++i) send(30000 + companion.next_send_sequence());
-  };
-  send_backlog();
-  const uint64_t received = endpoint.udp_stats().received_frames;
+  ASSERT_EQ(rig.endpoint.Tick(40000, true), protocol::UdpStatus::kOk);
+  command = Request(rig.gateway);
+  for (int i = 0; i < 5; ++i) send(30000 + rig.companion.next_send_sequence());
+  const uint64_t received = rig.endpoint.udp_stats().received_frames;
   ASSERT_TRUE(drain(40000, true));
-  ASSERT_EQ(endpoint.udp_stats().received_frames - received, 5u);
-  const auto sequence = gateway.snapshot().last_command_sequence;
-  EXPECT_EQ(sequence, companion.next_send_sequence() - 1);
-  EXPECT_TRUE(endpoint.drained().accepted) << "sequence " << sequence;
-  EXPECT_EQ(endpoint.drained().observed_time_us, 30000 + sequence);
+  ASSERT_EQ(rig.endpoint.udp_stats().received_frames - received, 5u);
+  const auto sequence = rig.gateway.snapshot().last_command_sequence;
+  EXPECT_EQ(sequence, rig.companion.next_send_sequence() - 1);
+  EXPECT_TRUE(rig.endpoint.drained().accepted) << "sequence " << sequence;
+  EXPECT_EQ(rig.endpoint.drained().observed_time_us, 30000 + sequence);
 }
 
 // A command frame whose payload does not decode (here one trailing byte) is a
@@ -1293,48 +1244,45 @@ TEST(Endpoint, ReportsTheCommandHandedToTheGatewayAndWhetherItWasAccepted) {
 // and leaves the command in force to its own expiry.
 // REQ-SAFE-17
 TEST(Endpoint, CountsACommandWhosePayloadDoesNotDecode) {
-  FakeBackend backend;
-  Gateway gateway{backend, 3015};
-  ASSERT_TRUE(gateway.Reconfigure(SwerveConfig(true)));
-  gateway.Tick(1000, true);
-  Endpoint endpoint{gateway};
-  Companion companion;
-  ASSERT_TRUE(companion.Connect(endpoint));
+  EndpointRig rig{3015};
+  ASSERT_TRUE(rig.gateway.Reconfigure(SwerveConfig(true)));
+  rig.gateway.Tick(1000, true);
+  ASSERT_TRUE(rig.Connect());
   const auto send = [&](const Command& command, bool trailing_byte) {
     std::array<uint8_t, kMaxCommandSize + 1> bytes{};
     auto size = Encode(command, std::span{bytes}.first(kMaxCommandSize));
     ASSERT_GT(size, 0u);
     if (trailing_byte) ++size;
     ASSERT_EQ(
-        companion.SendFrame(protocol::FrameType::kHardwareCommand,
-                            protocol::kFlagNone, 1000, bytes.data(), size),
+        rig.companion.SendFrame(protocol::FrameType::kHardwareCommand,
+                                protocol::kFlagNone, 1000, bytes.data(), size),
         protocol::UdpStatus::kOk);
   };
   // Ticks until the endpoint has received one more frame.
   const auto deliver = [&] {
-    const uint64_t received = endpoint.udp_stats().received_frames;
+    const uint64_t received = rig.endpoint.udp_stats().received_frames;
     return Eventually([&] {
-      EXPECT_EQ(endpoint.Tick(2000, true), protocol::UdpStatus::kOk);
-      return endpoint.udp_stats().received_frames > received;
+      EXPECT_EQ(rig.endpoint.Tick(2000, true), protocol::UdpStatus::kOk);
+      return rig.endpoint.udp_stats().received_frames > received;
     });
   };
-  const auto command = Request(gateway);
+  const auto command = Request(rig.gateway);
   send(command, false);
   ASSERT_TRUE(deliver());
-  ASSERT_TRUE(endpoint.drained().accepted);
-  const auto accepted = gateway.snapshot();
+  ASSERT_TRUE(rig.endpoint.drained().accepted);
+  const auto accepted = rig.gateway.snapshot();
   ASSERT_TRUE(accepted.flags & kCommandActive);
-  const int applied = backend.applied;
+  const int applied = rig.backend.applied;
 
   send(command, true);
   ASSERT_TRUE(deliver());
-  EXPECT_FALSE(endpoint.drained().present);
-  const auto state = gateway.snapshot();
+  EXPECT_FALSE(rig.endpoint.drained().present);
+  const auto state = rig.gateway.snapshot();
   EXPECT_EQ(state.counters.rejected_command_count,
             accepted.counters.rejected_command_count + 1);
   EXPECT_EQ(state.last_command_sequence, accepted.last_command_sequence);
   EXPECT_TRUE(state.flags & kCommandActive);
-  EXPECT_EQ(backend.applied, applied);
+  EXPECT_EQ(rig.backend.applied, applied);
 }
 
 // Of one tick's command frames only the highest sequence is judged: an
@@ -1344,25 +1292,21 @@ TEST(Endpoint, CountsACommandWhosePayloadDoesNotDecode) {
 // way.
 // REQ-SAFE-17
 TEST(Endpoint, CountsAnUndecodableCommandWhateverItsArrivalOrder) {
-  FakeBackend backend;
-  Gateway gateway{backend, 3017};
-  ASSERT_TRUE(gateway.Reconfigure(SwerveConfig(true)));
-  gateway.Tick(1000, true);
-  Endpoint endpoint{gateway};
-  Companion companion;
-  ASSERT_TRUE(companion.Connect(endpoint));
+  EndpointRig rig{3017};
+  ASSERT_TRUE(rig.gateway.Reconfigure(SwerveConfig(true)));
+  rig.gateway.Tick(1000, true);
   // Both frames of a pair are queued before the Tick that judges them.
-  ASSERT_TRUE(companion.MakeDeliverySynchronous());
+  ASSERT_TRUE(rig.ConnectSynchronous());
   const auto send = [&](uint64_t sequence, bool undecodable) {
     std::array<uint8_t, kMaxCommandSize + 1> bytes{};
     auto size =
-        Encode(Request(gateway), std::span{bytes}.first(kMaxCommandSize));
+        Encode(Request(rig.gateway), std::span{bytes}.first(kMaxCommandSize));
     EXPECT_GT(size, 0u);
     if (undecodable) ++size;  // One trailing byte: Decode refuses it.
-    companion.set_next_send_sequence(sequence);
+    rig.companion.set_next_send_sequence(sequence);
     EXPECT_EQ(
-        companion.SendFrame(protocol::FrameType::kHardwareCommand,
-                            protocol::kFlagNone, 1000, bytes.data(), size),
+        rig.companion.SendFrame(protocol::FrameType::kHardwareCommand,
+                                protocol::kFlagNone, 1000, bytes.data(), size),
         protocol::UdpStatus::kOk);
   };
   uint64_t next = 10;
@@ -1375,18 +1319,18 @@ TEST(Endpoint, CountsAnUndecodableCommandWhateverItsArrivalOrder) {
       const uint64_t good = next;
       const uint64_t bad = good + offset;
       next += 3;
-      const uint64_t received = endpoint.udp_stats().received_frames;
+      const uint64_t received = rig.endpoint.udp_stats().received_frames;
       const uint64_t rejected =
-          gateway.snapshot().counters.rejected_command_count;
+          rig.gateway.snapshot().counters.rejected_command_count;
       if (undecodable_first) send(bad, true);
       send(good, false);
       if (!undecodable_first) send(bad, true);
-      ASSERT_EQ(endpoint.Tick(2000, true), protocol::UdpStatus::kOk);
-      ASSERT_EQ(endpoint.udp_stats().received_frames - received, 2u);
-      const auto state = gateway.snapshot();
+      ASSERT_EQ(rig.endpoint.Tick(2000, true), protocol::UdpStatus::kOk);
+      ASSERT_EQ(rig.endpoint.udp_stats().received_frames - received, 2u);
+      const auto state = rig.gateway.snapshot();
       EXPECT_EQ(state.counters.rejected_command_count - rejected, expected);
       EXPECT_EQ(state.last_command_sequence, good);
-      EXPECT_TRUE(endpoint.drained().accepted);
+      EXPECT_TRUE(rig.endpoint.drained().accepted);
     }
   }
 }
@@ -1405,24 +1349,20 @@ TEST(Endpoint, NewestCommandFailingStructureDisplacesAnOlderValidOne) {
   auto config = SwerveConfig(true);
   config.digital_outputs.push_back({40, "solenoid", 1});
   config.pwm_outputs.push_back({41, "servo", 0});
-  FakeBackend backend;
-  Gateway gateway{backend, 3018};
-  ASSERT_TRUE(gateway.Reconfigure(config));
-  Endpoint endpoint{gateway};
-  Companion companion;
-  ASSERT_TRUE(companion.Connect(endpoint));
+  EndpointRig rig{3018};
+  ASSERT_TRUE(rig.gateway.Reconfigure(config));
   // Every frame sent is queued before the next Tick, which drains them all.
-  ASSERT_TRUE(companion.MakeDeliverySynchronous());
+  ASSERT_TRUE(rig.ConnectSynchronous());
   uint64_t now_us = 1000;
   // Ticks `step_us` later and returns the State that tick sent.
   const auto tick = [&](uint64_t step_us = 1000) {
     now_us += step_us;
-    return TickForState(endpoint, companion, now_us, true);
+    return TickForState(rig.endpoint, rig.companion, now_us, true);
   };
   ASSERT_TRUE(tick());
   // A command the gateway takes, its first motor's demand naming it.
   const auto valid = [&](double demand) {
-    auto c = Request(gateway);
+    auto c = Request(rig.gateway);
     c.motors[0].demand = demand;
     c.digital_output_count = 1;
     c.digital_outputs[0] = {40, false};
@@ -1431,14 +1371,7 @@ TEST(Endpoint, NewestCommandFailingStructureDisplacesAnOlderValidOne) {
     return c;
   };
   const auto send = [&](uint64_t sequence, const Command& c) {
-    std::array<uint8_t, kMaxCommandSize> bytes{};
-    const auto size = Encode(c, bytes);
-    EXPECT_GT(size, 0u);
-    companion.set_next_send_sequence(sequence);
-    EXPECT_EQ(
-        companion.SendFrame(protocol::FrameType::kHardwareCommand,
-                            protocol::kFlagNone, now_us, bytes.data(), size),
-        protocol::UdpStatus::kOk);
+    SendCommand(rig.companion, c, now_us, protocol::kFlagNone, sequence);
   };
   constexpr double kPrior = 0.25, kGood = 0.5, kBad = 0.75;
   uint64_t next = 1;
@@ -1479,32 +1412,32 @@ TEST(Endpoint, NewestCommandFailingStructureDisplacesAnOlderValidOne) {
         next += 2;
         auto malformed = valid(kBad);
         malformation.apply(malformed);
-        const int applied = backend.applied;
+        const int applied = rig.backend.applied;
         const uint64_t rejected =
-            gateway.snapshot().counters.rejected_command_count;
-        const uint64_t received = endpoint.udp_stats().received_frames;
+            rig.gateway.snapshot().counters.rejected_command_count;
+        const uint64_t received = rig.endpoint.udp_stats().received_frames;
         if (bad_first) send(bad, malformed);
         send(good, valid(kGood));
         if (!bad_first) send(bad, malformed);
         const auto state = tick();
         ASSERT_TRUE(state);
-        ASSERT_EQ(endpoint.udp_stats().received_frames - received, 2u);
+        ASSERT_EQ(rig.endpoint.udp_stats().received_frames - received, 2u);
         EXPECT_TRUE(state->flags & kCommandActive);
-        EXPECT_TRUE(endpoint.drained().present);
-        ASSERT_FALSE(backend.last_requests.empty());
+        EXPECT_TRUE(rig.endpoint.drained().present);
+        ASSERT_FALSE(rig.backend.last_requests.empty());
         if (bad_newest) {
           // Nothing applied: the prior command still drives.
-          EXPECT_EQ(backend.applied, applied);
+          EXPECT_EQ(rig.backend.applied, applied);
           EXPECT_EQ(state->last_command_sequence, prior);
           EXPECT_EQ(state->counters.rejected_command_count, rejected + 1);
-          EXPECT_FALSE(endpoint.drained().accepted);
-          EXPECT_DOUBLE_EQ(backend.last_requests[0].demand, kPrior);
+          EXPECT_FALSE(rig.endpoint.drained().accepted);
+          EXPECT_DOUBLE_EQ(rig.backend.last_requests[0].demand, kPrior);
         } else {
-          EXPECT_EQ(backend.applied, applied + 1);
+          EXPECT_EQ(rig.backend.applied, applied + 1);
           EXPECT_EQ(state->last_command_sequence, good);
           EXPECT_EQ(state->counters.rejected_command_count, rejected);
-          EXPECT_TRUE(endpoint.drained().accepted);
-          EXPECT_DOUBLE_EQ(backend.last_requests[0].demand, kGood);
+          EXPECT_TRUE(rig.endpoint.drained().accepted);
+          EXPECT_DOUBLE_EQ(rig.backend.last_requests[0].demand, kGood);
         }
       }
     }
@@ -1515,32 +1448,33 @@ TEST(Endpoint, NewestCommandFailingStructureDisplacesAnOlderValidOne) {
   // expiry, then the gateway goes neutral.
   ASSERT_TRUE(apply_prior());
   const uint64_t prior = next - 1;
-  const int applied = backend.applied;
-  const int neutrals = backend.neutral;
-  const uint64_t rejected = gateway.snapshot().counters.rejected_command_count;
+  const int applied = rig.backend.applied;
+  const int neutrals = rig.backend.neutral;
+  const uint64_t rejected =
+      rig.gateway.snapshot().counters.rejected_command_count;
   auto malformed = valid(kBad);
   malformations[0].apply(malformed);
-  const uint64_t received = endpoint.udp_stats().received_frames;
+  const uint64_t received = rig.endpoint.udp_stats().received_frames;
   send(next++, malformed);
   auto state = tick();
   ASSERT_TRUE(state);
-  ASSERT_EQ(endpoint.udp_stats().received_frames - received, 1u);
-  EXPECT_FALSE(endpoint.drained().accepted);
+  ASSERT_EQ(rig.endpoint.udp_stats().received_frames - received, 1u);
+  EXPECT_FALSE(rig.endpoint.drained().accepted);
   EXPECT_EQ(state->counters.rejected_command_count, rejected + 1);
   EXPECT_EQ(state->last_command_sequence, prior);
   EXPECT_TRUE(state->flags & kCommandActive);
-  EXPECT_EQ(backend.applied, applied);
-  EXPECT_EQ(backend.neutral, neutrals);
-  const uint64_t expiry_us = gateway.command_expiry_us();
+  EXPECT_EQ(rig.backend.applied, applied);
+  EXPECT_EQ(rig.backend.neutral, neutrals);
+  const uint64_t expiry_us = rig.gateway.command_expiry_us();
   ASSERT_GT(expiry_us, now_us + 1);
   state = tick(expiry_us - 1 - now_us);
   ASSERT_TRUE(state);
   EXPECT_TRUE(state->flags & kCommandActive);
-  EXPECT_EQ(backend.neutral, neutrals);
+  EXPECT_EQ(rig.backend.neutral, neutrals);
   state = tick(1);
   ASSERT_TRUE(state);
   EXPECT_FALSE(state->flags & kCommandActive);
-  EXPECT_GT(backend.neutral, neutrals);
+  EXPECT_GT(rig.backend.neutral, neutrals);
 }
 
 // Encode(state, buffer_) returns 0 when a State cannot be encoded (e.g. an
@@ -1549,29 +1483,27 @@ TEST(Endpoint, NewestCommandFailingStructureDisplacesAnOlderValidOne) {
 // State is encodable again.
 // REQ-CONTRACT-02, REQ-CONTRACT-30
 TEST(Endpoint, DoesNotSendZeroByteStateFrameWhenEncodeReturnsZero) {
-  SimBackend backend;
-  Gateway gateway{backend, 3014};
-  Endpoint endpoint{gateway};
-  Companion companion;
-  ASSERT_TRUE(companion.Connect(endpoint));
+  EndpointRig<SimBackend> rig{3014};
+  ASSERT_TRUE(rig.Connect());
 
   // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
   const auto invalid_program = static_cast<GatewayProgram>(
       static_cast<uint8_t>(kLastGatewayProgram) + 1);
-  gateway.SetBuild({0, invalid_program, false});
+  rig.gateway.SetBuild({0, invalid_program, false});
   std::array<uint8_t, kMaxStateSize> scratch{};
-  ASSERT_EQ(Encode(gateway.snapshot(), scratch), 0u);
+  ASSERT_EQ(Encode(rig.gateway.snapshot(), scratch), 0u);
 
-  const uint64_t sent_before = endpoint.udp_stats().sent_frames;
-  EXPECT_EQ(endpoint.Tick(1000, false), protocol::UdpStatus::kInvalidArgument);
-  EXPECT_EQ(endpoint.udp_stats().sent_frames, sent_before);
+  const uint64_t sent_before = rig.endpoint.udp_stats().sent_frames;
+  EXPECT_EQ(rig.endpoint.Tick(1000, false),
+            protocol::UdpStatus::kInvalidArgument);
+  EXPECT_EQ(rig.endpoint.udp_stats().sent_frames, sent_before);
 
-  gateway.SetBuild({0, GatewayProgram::kSimGateway, false});
-  ASSERT_EQ(endpoint.Tick(2000, false), protocol::UdpStatus::kOk);
-  EXPECT_EQ(endpoint.udp_stats().sent_frames, sent_before + 1);
+  rig.gateway.SetBuild({0, GatewayProgram::kSimGateway, false});
+  ASSERT_EQ(rig.endpoint.Tick(2000, false), protocol::UdpStatus::kOk);
+  EXPECT_EQ(rig.endpoint.udp_stats().sent_frames, sent_before + 1);
 
   protocol::DecodedFrame frame;
-  ASSERT_EQ(companion.Receive(&frame), protocol::UdpStatus::kOk);
+  ASSERT_EQ(rig.companion.Receive(&frame), protocol::UdpStatus::kOk);
   EXPECT_EQ(frame.header.type, protocol::FrameType::kHardwareState);
   EXPECT_GT(frame.payload_size, 0u);
   State state;
@@ -1589,63 +1521,64 @@ int TakeEndpointRecvError() {
 // ignoring transient ECONNREFUSED and continuing to drain frames.
 // REQ-RT-22
 TEST(Endpoint, SurfacesPermanentReceiveErrorsWhileIgnoringTransientErrors) {
-  SimBackend backend;
-  Gateway gateway{backend, 3015};
-  Endpoint endpoint{gateway};
-  Companion companion;
-  ASSERT_TRUE(companion.Connect(endpoint));
+  EndpointRig<SimBackend> rig{3015};
+  ASSERT_TRUE(rig.Connect());
 
   // 1. Transient ECONNREFUSED: Tick records it with receive_needs_reopen()
   // false and continues draining subsequent queued frames.
-  endpoint.SetReceiveErrorSeam(&TakeEndpointRecvError);
-  ASSERT_EQ(companion.SendFrame(protocol::FrameType::kClockProbe, 0, 5000,
-                                nullptr, 0),
+  rig.endpoint.SetReceiveErrorSeam(&TakeEndpointRecvError);
+  ASSERT_EQ(rig.companion.SendFrame(protocol::FrameType::kClockProbe, 0, 5000,
+                                    nullptr, 0),
             protocol::UdpStatus::kOk);
   pending_endpoint_recv_error = ECONNREFUSED;
-  ASSERT_EQ(endpoint.Tick(1000, false), protocol::UdpStatus::kOk);
-  EXPECT_EQ(endpoint.last_receive_status(), protocol::UdpStatus::kSocketError);
-  EXPECT_EQ(endpoint.last_receive_error(), ECONNREFUSED);
-  EXPECT_FALSE(endpoint.receive_needs_reopen());
+  ASSERT_EQ(rig.endpoint.Tick(1000, false), protocol::UdpStatus::kOk);
+  EXPECT_EQ(rig.endpoint.last_receive_status(),
+            protocol::UdpStatus::kSocketError);
+  EXPECT_EQ(rig.endpoint.last_receive_error(), ECONNREFUSED);
+  EXPECT_FALSE(rig.endpoint.receive_needs_reopen());
   // Ensure the queued probe was still received (on this tick or the next once
   // loopback delivers it).
   uint64_t now_us = 2000;
   ASSERT_TRUE(Eventually([&] {
-    EXPECT_EQ(endpoint.Tick(now_us, false), protocol::UdpStatus::kOk);
+    EXPECT_EQ(rig.endpoint.Tick(now_us, false), protocol::UdpStatus::kOk);
     now_us += 1000;
-    return endpoint.peer_contact().frame_us != 0;
+    return rig.endpoint.peer_contact().frame_us != 0;
   }));
-  EXPECT_EQ(endpoint.last_receive_status(), protocol::UdpStatus::kOk);
-  EXPECT_EQ(endpoint.last_receive_error(), 0);
-  EXPECT_FALSE(endpoint.receive_needs_reopen());
+  EXPECT_EQ(rig.endpoint.last_receive_status(), protocol::UdpStatus::kOk);
+  EXPECT_EQ(rig.endpoint.last_receive_error(), 0);
+  EXPECT_FALSE(rig.endpoint.receive_needs_reopen());
 
   // 2. Permanent ENETUNREACH: Tick breaks out of the receive loop and surfaces
   // receive_needs_reopen() == true.
   pending_endpoint_recv_error = ENETUNREACH;
-  ASSERT_EQ(endpoint.Tick(now_us, false), protocol::UdpStatus::kOk);
-  EXPECT_EQ(endpoint.last_receive_status(), protocol::UdpStatus::kSocketError);
-  EXPECT_EQ(endpoint.last_receive_error(), ENETUNREACH);
-  EXPECT_TRUE(endpoint.receive_needs_reopen());
+  ASSERT_EQ(rig.endpoint.Tick(now_us, false), protocol::UdpStatus::kOk);
+  EXPECT_EQ(rig.endpoint.last_receive_status(),
+            protocol::UdpStatus::kSocketError);
+  EXPECT_EQ(rig.endpoint.last_receive_error(), ENETUNREACH);
+  EXPECT_TRUE(rig.endpoint.receive_needs_reopen());
   now_us += 1000;
 
   // 3. Real EBADF from the OS socket (no seam): closing the underlying fd
   // causes TryReceive() to fail with EBADF; Close() + Reopen() restores it.
-  endpoint.SetReceiveErrorSeam(nullptr);
-  const int endpoint_fd = companion.EndpointFd();
+  rig.endpoint.SetReceiveErrorSeam(nullptr);
+  const int endpoint_fd = rig.companion.EndpointFd();
   ASSERT_GE(endpoint_fd, 0);
   ASSERT_EQ(::close(endpoint_fd), 0);
-  EXPECT_EQ(endpoint.Tick(now_us, false), protocol::UdpStatus::kSocketError);
-  EXPECT_EQ(endpoint.last_receive_status(), protocol::UdpStatus::kSocketError);
-  EXPECT_EQ(endpoint.last_receive_error(), EBADF);
-  EXPECT_TRUE(endpoint.receive_needs_reopen());
+  EXPECT_EQ(rig.endpoint.Tick(now_us, false),
+            protocol::UdpStatus::kSocketError);
+  EXPECT_EQ(rig.endpoint.last_receive_status(),
+            protocol::UdpStatus::kSocketError);
+  EXPECT_EQ(rig.endpoint.last_receive_error(), EBADF);
+  EXPECT_TRUE(rig.endpoint.receive_needs_reopen());
 
-  endpoint.Close();
-  ASSERT_EQ(endpoint.Reopen(), protocol::UdpStatus::kOk);
-  ASSERT_TRUE(companion.Reconnect());
+  rig.endpoint.Close();
+  ASSERT_EQ(rig.endpoint.Reopen(), protocol::UdpStatus::kOk);
+  ASSERT_TRUE(rig.companion.Reconnect());
   now_us += 1000;
-  ASSERT_EQ(endpoint.Tick(now_us, false), protocol::UdpStatus::kOk);
-  EXPECT_EQ(endpoint.last_receive_status(), protocol::UdpStatus::kOk);
-  EXPECT_EQ(endpoint.last_receive_error(), 0);
-  EXPECT_FALSE(endpoint.receive_needs_reopen());
+  ASSERT_EQ(rig.endpoint.Tick(now_us, false), protocol::UdpStatus::kOk);
+  EXPECT_EQ(rig.endpoint.last_receive_status(), protocol::UdpStatus::kOk);
+  EXPECT_EQ(rig.endpoint.last_receive_error(), 0);
+  EXPECT_FALSE(rig.endpoint.receive_needs_reopen());
 }
 
 // A transfer whose serialized payload and CRC are valid but whose
@@ -1654,18 +1587,16 @@ TEST(Endpoint, SurfacesPermanentReceiveErrorsWhileIgnoringTransientErrors) {
 // configuration untouched and stamping the rejected hdr.config_id on the ACK.
 // REQ-SAFE-21, REQ-CONTRACT-05
 TEST(Endpoint, MismatchedHeaderConfigIdRefusalPreservesActiveConfig) {
-  FakeBackend backend;
-  Gateway gateway{backend, 3016};
-  Endpoint endpoint{gateway};
-  Companion companion;
-  ASSERT_TRUE(companion.Connect(endpoint));
+  EndpointRig rig{3016};
+  ASSERT_TRUE(rig.Connect());
 
   const auto active = SwerveConfig(true);
-  const auto accepted = PushConfig(endpoint, gateway, companion, active, false);
+  const auto accepted =
+      PushConfig(rig.endpoint, rig.gateway, rig.companion, active, false);
   ASSERT_TRUE(accepted.has_value());
   ASSERT_EQ(accepted->status, ConfigAckStatus::kOk);
   ASSERT_EQ(accepted->config_id, ConfigurationId(active));
-  const int configures_before = backend.configure_calls;
+  const int configures_before = rig.backend.configure_calls;
 
   auto other = active;
   other.motors[0].slots[0].p = 7.5;
@@ -1677,44 +1608,24 @@ TEST(Endpoint, MismatchedHeaderConfigIdRefusalPreservesActiveConfig) {
 
   auto chunks = CreateConfigChunks(other, 200);
   ASSERT_GT(chunks.size(), 1u);
-  for (auto& ch : chunks) {
-    ConfigChunkHeader hdr = DecodeConfigChunkHeader(ch.data());
-    hdr.config_id = wrong_id;
-    EncodeConfigChunkHeader(hdr, ch.data());
-  }
-  for (const auto& ch : chunks) {
-    ASSERT_EQ(
-        companion.SendFrame(protocol::FrameType::kHardwareConfig,
-                            protocol::kFlagNone, 3000, ch.data(), ch.size()),
-        protocol::UdpStatus::kOk);
-  }
+  StampConfigId(chunks, wrong_id);
+  SendChunks(rig.companion, chunks, 3000);
 
-  std::optional<ConfigAckPayload> ack;
   uint64_t now_us = 4000;
-  ASSERT_TRUE(Eventually([&] {
-    endpoint.Tick(now_us, false);
-    now_us += 1000;
-    protocol::DecodedFrame frame;
-    while (!ack && companion.TryReceive(&frame) == protocol::UdpStatus::kOk) {
-      if (frame.header.type != protocol::FrameType::kHardwareConfigAck)
-        continue;
-      ack.emplace();
-      EXPECT_TRUE(DecodeConfigAck({frame.payload, frame.payload_size}, *ack));
-    }
-    return ack.has_value();
-  }));
+  const auto ack = AwaitAck(rig.endpoint, rig.companion, now_us);
+  ASSERT_TRUE(ack.has_value());
   EXPECT_EQ(ack->status, ConfigAckStatus::kMalformed);
   EXPECT_EQ(ack->config_id, wrong_id);
   EXPECT_NE(ack->reason[0], '\0');
 
   // The gateway never replaced its active config or touched the backend.
-  EXPECT_EQ(backend.configure_calls, configures_before);
-  EXPECT_EQ(gateway.config(), active);
-  const auto state = TickForState(endpoint, companion, now_us, true);
+  EXPECT_EQ(rig.backend.configure_calls, configures_before);
+  EXPECT_EQ(rig.gateway.config(), active);
+  const auto state = TickForState(rig.endpoint, rig.companion, now_us, true);
   ASSERT_TRUE(state.has_value());
   EXPECT_EQ(state->config_id, ConfigurationId(active));
   EXPECT_TRUE(state->flags & kConfigured);
-  EXPECT_TRUE(gateway.Accept(Request(gateway), 1, now_us));
+  EXPECT_TRUE(rig.gateway.Accept(Request(rig.gateway), 1, now_us));
 }
 
 // Every config refusal ACK (CRC mismatch, malformed payload, inconsistent
@@ -1723,37 +1634,14 @@ TEST(Endpoint, MismatchedHeaderConfigIdRefusalPreservesActiveConfig) {
 // of dropping ACKs with config_id == 0 and retrying at 50 ms forever.
 // REQ-CONTRACT-04, REQ-OPS-20
 TEST(Endpoint, RefusalAcksCarryTransferConfigId) {
-  FakeBackend backend;
-  Gateway gateway{backend, 3017};
-  Endpoint endpoint{gateway};
-  Companion companion;
-  ASSERT_TRUE(companion.Connect(endpoint));
+  EndpointRig rig{3017};
+  ASSERT_TRUE(rig.Connect());
 
   uint64_t now_us = 1000;
   const auto send_and_await_ack =
       [&](const std::vector<std::vector<uint8_t>>& chunks) {
-        for (const auto& ch : chunks) {
-          EXPECT_EQ(companion.SendFrame(protocol::FrameType::kHardwareConfig,
-                                        protocol::kFlagNone, now_us, ch.data(),
-                                        ch.size()),
-                    protocol::UdpStatus::kOk);
-        }
-        std::optional<ConfigAckPayload> ack;
-        EXPECT_TRUE(Eventually([&] {
-          endpoint.Tick(now_us, false);
-          now_us += 1000;
-          protocol::DecodedFrame frame;
-          while (!ack &&
-                 companion.TryReceive(&frame) == protocol::UdpStatus::kOk) {
-            if (frame.header.type != protocol::FrameType::kHardwareConfigAck)
-              continue;
-            ack.emplace();
-            EXPECT_TRUE(
-                DecodeConfigAck({frame.payload, frame.payload_size}, *ack));
-          }
-          return ack.has_value();
-        }));
-        return ack;
+        SendChunks(rig.companion, chunks, now_us);
+        return AwaitAck(rig.endpoint, rig.companion, now_us);
       };
 
   const auto base = SwerveConfig(true);
@@ -1824,11 +1712,7 @@ TEST(Endpoint, RefusalAcksCarryTransferConfigId) {
     SCOPED_TRACE("kMalformed_id_mismatch");
     constexpr uint64_t kWrongId = 0xDEADBEEF12345678ULL;
     auto chunks = CreateConfigChunks(base, 200);
-    for (auto& ch : chunks) {
-      ConfigChunkHeader hdr = DecodeConfigChunkHeader(ch.data());
-      hdr.config_id = kWrongId;
-      EncodeConfigChunkHeader(hdr, ch.data());
-    }
+    StampConfigId(chunks, kWrongId);
     const auto ack = send_and_await_ack(chunks);
     ASSERT_TRUE(ack.has_value());
     EXPECT_EQ(ack->status, ConfigAckStatus::kMalformed);
@@ -1849,11 +1733,8 @@ TEST(Endpoint, RefusalAcksCarryTransferConfigId) {
 // tick across unconfigured-disabled, configured-disabled, enabled, and
 // disabled-again operation.
 TEST(Endpoint, EmitsExactlyOneStatePerTickWhileDisabledAndEnabled) {
-  SimBackend backend;
-  Gateway gateway{backend, 3018};
-  Endpoint endpoint{gateway};
-  Companion companion;
-  ASSERT_TRUE(companion.Connect(endpoint));
+  EndpointRig<SimBackend> rig{3018};
+  ASSERT_TRUE(rig.Connect());
 
   constexpr uint64_t kPeriodUs = 5'000;
   uint64_t now_us = 10'000;
@@ -1862,29 +1743,30 @@ TEST(Endpoint, EmitsExactlyOneStatePerTickWhileDisabledAndEnabled) {
   const auto check_phase = [&](const char* label, std::size_t count,
                                bool enabled, bool configured) {
     SCOPED_TRACE(label);
-    const uint64_t sent_before = endpoint.udp_stats().sent_frames;
+    const uint64_t sent_before = rig.endpoint.udp_stats().sent_frames;
     std::vector<uint64_t> expected_times;
     expected_times.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {
       now_us += kPeriodUs;
       expected_times.push_back(now_us);
-      ASSERT_EQ(endpoint.Tick(now_us, enabled), protocol::UdpStatus::kOk);
+      ASSERT_EQ(rig.endpoint.Tick(now_us, enabled), protocol::UdpStatus::kOk);
     }
-    EXPECT_EQ(endpoint.udp_stats().sent_frames - sent_before, count);
+    EXPECT_EQ(rig.endpoint.udp_stats().sent_frames - sent_before, count);
 
     // Trailing DriverStation sentinel bounds the batch in loopback order so a
     // dropped State fails immediately instead of waiting on a hang deadline.
     const uint64_t sentinel_us = now_us + 1;
     const std::array<uint8_t, 1> sentinel{0x5A};
-    ASSERT_EQ(endpoint.SendFrame(protocol::FrameType::kDriverStation,
-                                 sentinel_us, sentinel.data(), sentinel.size()),
-              protocol::UdpStatus::kOk);
+    ASSERT_EQ(
+        rig.endpoint.SendFrame(protocol::FrameType::kDriverStation, sentinel_us,
+                               sentinel.data(), sentinel.size()),
+        protocol::UdpStatus::kOk);
 
     std::vector<State> states;
     std::vector<uint64_t> sequences;
     uint64_t sentinel_seq = 0;
     protocol::DecodedFrame frame;
-    while (companion.Receive(&frame) == protocol::UdpStatus::kOk) {
+    while (rig.companion.Receive(&frame) == protocol::UdpStatus::kOk) {
       if (frame.header.type == protocol::FrameType::kDriverStation &&
           frame.header.monotonic_time_us == sentinel_us) {
         sentinel_seq = frame.header.sequence;
@@ -1914,7 +1796,7 @@ TEST(Endpoint, EmitsExactlyOneStatePerTickWhileDisabledAndEnabled) {
 
   check_phase("unconfigured disabled", 4, /*enabled=*/false,
               /*configured=*/false);
-  ASSERT_TRUE(gateway.Reconfigure(SwerveConfig(true)));
+  ASSERT_TRUE(rig.gateway.Reconfigure(SwerveConfig(true)));
   check_phase("configured disabled", 8, /*enabled=*/false, /*configured=*/true);
   check_phase("configured enabled", 8, /*enabled=*/true, /*configured=*/true);
   check_phase("disabled again", 4, /*enabled=*/false, /*configured=*/true);
@@ -1941,20 +1823,12 @@ int EndpointSendErrorSeam(protocol::FrameType type) {
 // REQ-CONTRACT-04, REQ-RT-22
 TEST(Endpoint,
      AckSocketErrorIsNotMaskedByStateWouldBlockAndFatalAckSkipsState) {
-  FakeBackend backend;
-  Gateway gateway{backend, 3018};
-  Endpoint endpoint{gateway};
-  Companion companion;
-  ASSERT_TRUE(companion.Connect(endpoint));
+  EndpointRig rig{3018};
+  ASSERT_TRUE(rig.Connect());
 
   // Push a valid config so Endpoint queues an ACK and tries to send it.
   const auto cfg = SwerveConfig(true);
-  for (const auto& chunk : CreateConfigChunks(cfg)) {
-    ASSERT_EQ(companion.SendFrame(protocol::FrameType::kHardwareConfig,
-                                  protocol::kFlagNone, 1000, chunk.data(),
-                                  chunk.size()),
-              protocol::UdpStatus::kOk);
-  }
+  SendChunks(rig.companion, CreateConfigChunks(cfg));
 
   // 1. Transient SendAck kSocketError (ECONNREFUSED) + State kWouldBlock:
   // State send still runs, but Worse() prioritizes kSocketError over
@@ -1962,12 +1836,12 @@ TEST(Endpoint,
   g_ack_send_error = ECONNREFUSED;
   g_state_send_error = EAGAIN;
   g_state_send_attempts = 0;
-  endpoint.SetSendErrorSeam(&EndpointSendErrorSeam);
+  rig.endpoint.SetSendErrorSeam(&EndpointSendErrorSeam);
   uint64_t now_us = 2000;
   ASSERT_TRUE(Eventually([&] {
-    const auto status = endpoint.Tick(now_us, false);
+    const auto status = rig.endpoint.Tick(now_us, false);
     now_us += 1000;
-    if (!gateway.configured()) return false;
+    if (!rig.gateway.configured()) return false;
     EXPECT_EQ(status, protocol::UdpStatus::kSocketError);
     return true;
   }));
@@ -1980,20 +1854,18 @@ TEST(Endpoint,
   g_ack_send_error = ENETUNREACH;
   g_state_send_error = EAGAIN;
   g_state_send_attempts = 0;
-  EXPECT_EQ(endpoint.Tick(now_us, false), protocol::UdpStatus::kSocketError);
+  EXPECT_EQ(rig.endpoint.Tick(now_us, false),
+            protocol::UdpStatus::kSocketError);
   EXPECT_EQ(g_state_send_attempts, 0);
   now_us += 1000;
 
   // 3. Once the error clears, the still-queued ACK and State both go out.
-  endpoint.SetSendErrorSeam(nullptr);
-  ASSERT_EQ(endpoint.Tick(now_us, false), protocol::UdpStatus::kOk);
-  protocol::DecodedFrame frame;
-  ASSERT_TRUE(
-      companion.Receive(protocol::FrameType::kHardwareConfigAck, &frame));
-  ConfigAckPayload ack{};
-  ASSERT_TRUE(DecodeConfigAck({frame.payload, frame.payload_size}, ack));
-  EXPECT_EQ(ack.status, ConfigAckStatus::kOk);
-  EXPECT_EQ(ack.config_id, ConfigurationId(cfg));
+  rig.endpoint.SetSendErrorSeam(nullptr);
+  ASSERT_EQ(rig.endpoint.Tick(now_us, false), protocol::UdpStatus::kOk);
+  const auto ack = ReceiveAck(rig.companion);
+  ASSERT_TRUE(ack.has_value());
+  EXPECT_EQ(ack->status, ConfigAckStatus::kOk);
+  EXPECT_EQ(ack->config_id, ConfigurationId(cfg));
 }
 }  // namespace
 }  // namespace talos::hardware

@@ -22,6 +22,7 @@
 #include "talOS/hardware/packet.h"
 #include "talOS/node/allocation_probe.h"
 #include "talOS/node/testing.h"
+#include "talOS/process/test_support.h"
 #include "talOS/schema/field_path.h"
 #include "talOS/teleop/node.h"
 #include "teleop/status_generated.h"
@@ -33,6 +34,7 @@ namespace {
 using namespace std::chrono_literals;
 using talos::testing::Sim;
 using talos::testing::SimHardware;
+using talos::testing::ThrowsContaining;
 namespace ds = talos::driver_station;
 template <class M>
 struct ConsumerNode {
@@ -88,24 +90,73 @@ inline void Push(SimHardware& hw, Sim& sim, const ds::DriverStationData& data,
   sim.step(d);
 }
 
-constexpr const char* kRollerToml = R"(
-[robot]
-period_us = 20000
-command_timeout_us = 100000
+ds::JoystickData NeutralPovStick() {
+  auto s = MakeStick();
+  s.pov_count = 2;
+  s.povs[0] = -1;
+  s.povs[1] = -1;
+  return s;
+}
 
-[subsystems.roller]
-period_us = 20000
+std::optional<::teleop::TeleopStatus> LatestStatus(const Sim& sim) {
+  return sim.latest<::teleop::TeleopStatus>(::teleop::topics::kStatus);
+}
 
-[subsystems.roller.teleop]
-defaults = { feedforward_v = 0.0 }
+void ExpectStatus(const Sim& sim, bool armed, bool disarmed_alert,
+                  ::teleop::BlockingInputKind kind, int joy = -1,
+                  int input = -1) {
+  const auto st = LatestStatus(sim);
+  ASSERT_TRUE(st.has_value());
+  EXPECT_EQ(st->armed(), armed);
+  EXPECT_EQ(st->alert_warning_disarmed(), disarmed_alert);
+  EXPECT_EQ(st->blocking_kind(), kind);
+  EXPECT_EQ(st->blocking_joystick_index(), joy);
+  EXPECT_EQ(st->blocking_input_index(), input);
+}
 
-[[subsystems.roller.teleop.bindings]]
-button = 1
-while_held = { velocity_rps = 60.0 }
+std::string SubTeleop(std::string_view sub, std::string_view defaults,
+                      std::initializer_list<std::string_view> bindings,
+                      std::string_view extra = "") {
+  std::string out =
+      "[subsystems." + std::string{sub} + "]\nperiod_us = 20000\n";
+  out += extra;
+  if (!defaults.empty()) {
+    out += "[subsystems." + std::string{sub} + ".teleop]\ndefaults = { " +
+           std::string{defaults} + " }\n";
+  }
+  for (const std::string_view b : bindings) {
+    out += "[[subsystems." + std::string{sub} + ".teleop.bindings]]\n" +
+           std::string{b} + "\n";
+  }
+  return out;
+}
 
-[subsystems.teleop]
-period_us = 20000
-)";
+std::string TeleopToml(std::string_view subsystems_toml) {
+  return "[robot]\nperiod_us = 20000\ncommand_timeout_us = 100000\n" +
+         std::string{subsystems_toml} +
+         "[subsystems.teleop]\nperiod_us = 20000\n";
+}
+
+constexpr std::string_view kMixedDefaults =
+    "flag = false, position_m = 0.0, level = 'NONE', sample_count = 0, "
+    "speed_frac = 0.0, 'inner/mode' = 'OFF', 'inner/offset_m' = 0.0";
+
+const std::string kRollerToml =
+    TeleopToml(SubTeleop("roller", "feedforward_v = 0.0",
+                         {"button = 1\nwhile_held = { velocity_rps = 60.0 }"}));
+
+const std::string kAxisToml =
+    TeleopToml(SubTeleop("arm", "feedforward_v = 0.0",
+                         {"axis = 0\nfield = \"velocity_rps\"\nscale = 10.0\n"
+                          "deadband_frac = 0.125"}));
+
+const std::string kMultiInputToml = TeleopToml(
+    SubTeleop("roller", "velocity_rps = 0.0, feedforward_v = 0.0",
+              {"port = 0\naxis = 1\nfield = \"velocity_rps\"\nscale = 10.0\n"
+               "deadband_frac = 0.1",
+               "port = 1\nbutton = 3\nwhile_held = { velocity_rps = 20.0 }",
+               "port = 0\npov = 90\npov_index = 1\nwhile_held = { velocity_rps "
+               "= 30.0 }"}));
 
 // The node test matrix for a producer, docs/TESTING.md §7: the case names are
 // the matrix's, which //tools:check_node_matrix looks for. The producer cases
@@ -157,15 +208,9 @@ TEST(TeleopNode, PovAndToggleEdgesResetOnSafetyTransitions) {
   for (const std::string trigger : {"button = 1", "pov = 90\npov_index = 1"}) {
     for (const std::string action : {"while_held", "on_toggle"}) {
       SCOPED_TRACE(trigger + action);
-      std::string config =
-          "[robot]\nperiod_us = 20000\ncommand_timeout_us = 100000\n"
-          "[subsystems.roller]\n[subsystems.roller.teleop]\n"
-          "defaults = { feedforward_v = 0.0 }\n"
-          "[[subsystems.roller.teleop.bindings]]\n";
-      config.append(trigger);
-      config.append("\n");
-      config.append(action);
-      config.append(" = { velocity_rps = 60.0 }\n[subsystems.teleop]\n");
+      const std::string config = TeleopToml(
+          SubTeleop("roller", "feedforward_v = 0.0",
+                    {trigger + "\n" + action + " = { velocity_rps = 60.0 }"}));
       Sim sim = MakeSim(config);
       auto& roller = sim.add<ConsumerNode<control::VelocityTarget>>("roller");
       sim.add<Teleop>("teleop");
@@ -222,27 +267,12 @@ TEST(TeleopNode, PovAndToggleEdgesResetOnSafetyTransitions) {
   }
 }
 
-constexpr const char* kRichToml = R"(
-[robot]
-period_us = 20000
-command_timeout_us = 100000
-
-[subsystems.mechanism]
-period_us = 20000
-
-[subsystems.mechanism.teleop]
-defaults = { sample_count = 0, speed_frac = 0.0 }
-
-[[subsystems.mechanism.teleop.bindings]]
-button = 2
-while_held = { flag = true, position_m = 3.5, level = "TOP", "inner/mode" = "HIGH", "inner/offset_m" = 1.25 }
-
-[subsystems.teleop]
-period_us = 20000
-)";
-
 TEST(TeleopNode, RichStructFieldEncoding) {
-  Sim sim = MakeSim(kRichToml);
+  Sim sim = MakeSim(TeleopToml(
+      SubTeleop("mechanism", "sample_count = 0, speed_frac = 0.0",
+                {"button = 2\nwhile_held = { flag = true, position_m = 3.5, "
+                 "level = \"TOP\", \"inner/mode\" = \"HIGH\", "
+                 "\"inner/offset_m\" = 1.25 }"})));
   auto& mech = sim.add<ConsumerNode<schema_test::Mixed>>("mechanism");
   sim.add<Teleop>("teleop");
   SimHardware hw{sim};
@@ -251,9 +281,7 @@ TEST(TeleopNode, RichStructFieldEncoding) {
 
   // Button 2 (bit 1: mask 2)
   Push(hw, sim, DsPacket(kTeleopEnabled, MakeStick(0, 0, 0, 2)));
-  if (!mech.seen.has_value()) {
-    FAIL() << "Expected teleop target";
-  }
+  ASSERT_TRUE(mech.seen.has_value());
   const auto& seen = mech.seen.value();
   EXPECT_TRUE(seen.flag());
   EXPECT_DOUBLE_EQ(seen.position_m(), 3.5);
@@ -262,31 +290,11 @@ TEST(TeleopNode, RichStructFieldEncoding) {
   EXPECT_FLOAT_EQ(seen.inner().offset_m(), 1.25f);
 }
 
-constexpr const char* kPrecedenceToml = R"(
-[robot]
-period_us = 20000
-command_timeout_us = 100000
-
-[subsystems.roller]
-period_us = 20000
-
-[subsystems.roller.teleop]
-defaults = { feedforward_v = 0.0 }
-
-[[subsystems.roller.teleop.bindings]]
-button = 1
-while_held = { velocity_rps = 10.0 }
-
-[[subsystems.roller.teleop.bindings]]
-button = 2
-while_held = { velocity_rps = 20.0 }
-
-[subsystems.teleop]
-period_us = 20000
-)";
-
 TEST(TeleopNode, PrecedenceBetweenTwoBindingsOnOneField) {
-  Sim sim = MakeSim(kPrecedenceToml);
+  Sim sim = MakeSim(TeleopToml(
+      SubTeleop("roller", "feedforward_v = 0.0",
+                {"button = 1\nwhile_held = { velocity_rps = 10.0 }",
+                 "button = 2\nwhile_held = { velocity_rps = 20.0 }"})));
   auto& roller = sim.add<ConsumerNode<control::VelocityTarget>>("roller");
   sim.add<Teleop>("teleop");
   SimHardware hw{sim};
@@ -295,46 +303,19 @@ TEST(TeleopNode, PrecedenceBetweenTwoBindingsOnOneField) {
 
   // Both button 1 and button 2 held (mask 3: bits 0 and 1)
   Push(hw, sim, DsPacket(kTeleopEnabled, MakeStick(0, 0, 0, 3)));
-  if (!roller.seen.has_value()) {
-    FAIL() << "Expected teleop target";
-  }
-  const auto& both_pressed = roller.seen.value();
-  EXPECT_DOUBLE_EQ(both_pressed.velocity_rps(),
+  ASSERT_TRUE(roller.seen.has_value());
+  EXPECT_DOUBLE_EQ(roller.seen->velocity_rps(),
                    10.0);  // First binding in list wins
 
   // Only button 2 held (mask 2)
   Push(hw, sim, DsPacket(kTeleopEnabled, MakeStick(0, 0, 0, 2)));
-  if (!roller.seen.has_value()) {
-    FAIL() << "Expected teleop target";
-  }
-  const auto& second_pressed = roller.seen.value();
-  EXPECT_DOUBLE_EQ(second_pressed.velocity_rps(), 20.0);
+  ASSERT_TRUE(roller.seen.has_value());
+  EXPECT_DOUBLE_EQ(roller.seen->velocity_rps(), 20.0);
 
   // Neither held
   Push(hw, sim, DsPacket(kTeleopEnabled, MakeStick(0, 0, 0, 0)));
   EXPECT_FALSE(roller.seen.has_value());
 }
-
-constexpr const char* kAxisToml = R"(
-[robot]
-period_us = 20000
-command_timeout_us = 100000
-
-[subsystems.arm]
-period_us = 20000
-
-[subsystems.arm.teleop]
-defaults = { feedforward_v = 0.0 }
-
-[[subsystems.arm.teleop.bindings]]
-axis = 0
-field = "velocity_rps"
-scale = 10.0
-deadband_frac = 0.125
-
-[subsystems.teleop]
-period_us = 20000
-)";
 
 TEST(TeleopNode, AxisDeadbandEdgeAndContinuousScaling) {
   Sim sim = MakeSim(kAxisToml);
@@ -352,33 +333,15 @@ TEST(TeleopNode, AxisDeadbandEdgeAndContinuousScaling) {
   Push(hw, sim, DsPacket(kTeleopEnabled, MakeStick(0.125f)));
   EXPECT_FALSE(arm.seen.has_value());
 
-  // Just above deadband (axis = 0.2125):
-  // rescaled = (0.2125 - 0.125) / (1.0 - 0.125) = 0.0875 / 0.875 = 0.1
-  // value = scale * 0.1 = 1.0
-  Push(hw, sim, DsPacket(kTeleopEnabled, MakeStick(0.2125f)));
-  if (!arm.seen.has_value()) {
-    FAIL() << "Expected teleop target";
+  // Just above deadband (0.2125 -> 1.0), full scale (1.0 -> 10.0), and
+  // negative axis (-0.5625 -> -5.0).
+  for (const auto& [axis, expected_rps] :
+       {std::pair{0.2125f, 1.0}, std::pair{1.0f, 10.0},
+        std::pair{-0.5625f, -5.0}}) {
+    Push(hw, sim, DsPacket(kTeleopEnabled, MakeStick(axis)));
+    ASSERT_TRUE(arm.seen.has_value()) << axis;
+    EXPECT_NEAR(arm.seen->velocity_rps(), expected_rps, 1e-6);
   }
-  const auto& above_deadband = arm.seen.value();
-  EXPECT_NEAR(above_deadband.velocity_rps(), 1.0, 1e-6);
-
-  // Full scale (axis = 1.0): rescaled = 1.0 -> 10.0
-  Push(hw, sim, DsPacket(kTeleopEnabled, MakeStick(1.0f)));
-  if (!arm.seen.has_value()) {
-    FAIL() << "Expected teleop target";
-  }
-  const auto& full_scale = arm.seen.value();
-  EXPECT_NEAR(full_scale.velocity_rps(), 10.0, 1e-6);
-
-  // Negative axis: axis = -0.5625:
-  // rescaled = copysign((0.5625 - 0.125) / 0.875, -0.5625) = -0.4375 / 0.875 =
-  // -0.5 value = 10.0 * -0.5 = -5.0
-  Push(hw, sim, DsPacket(kTeleopEnabled, MakeStick(-0.5625f)));
-  if (!arm.seen.has_value()) {
-    FAIL() << "Expected teleop target";
-  }
-  const auto& negative_axis = arm.seen.value();
-  EXPECT_NEAR(negative_axis.velocity_rps(), -5.0, 1e-6);
 }
 
 // REQ-RT-06: with a held axis, each tick's binding evaluation, field
@@ -409,19 +372,10 @@ TEST(TeleopNode, UpdateDoesNotAllocate) {
 // recovers on the next output that fits. A float field is the one an axis
 // in [-1, 1] (REQ-CONTRACT-44) can overflow: a finite scale past FLT_MAX.
 TEST(TeleopNode, OverflowingAxisOutputReleasesEntireLaneAndRecovers) {
-  const std::string config =
-      "[robot]\nperiod_us = 20000\ncommand_timeout_us = 100000\n"
-      "[subsystems.mechanism]\n"
-      "[subsystems.mechanism.teleop]\n"
-      "defaults = { flag = false, position_m = 0.0, level = 'NONE', "
-      "sample_count = 0, speed_frac = 0.0, "
-      "'inner/mode' = 'OFF', 'inner/offset_m' = 0.0 }\n"
-      "[[subsystems.mechanism.teleop.bindings]]\n"
-      "button = 1\nwhile_held = { flag = true }\n"
-      "[[subsystems.mechanism.teleop.bindings]]\n"
-      "axis = 0\nfield = \"inner/offset_m\"\nscale = 1e40\n"
-      "[subsystems.teleop]\n";
-  Sim sim = MakeSim(config);
+  Sim sim = MakeSim(TeleopToml(
+      SubTeleop("mechanism", kMixedDefaults,
+                {"button = 1\nwhile_held = { flag = true }",
+                 "axis = 0\nfield = \"inner/offset_m\"\nscale = 1e40"})));
   auto& mechanism = sim.add<ConsumerNode<schema_test::Mixed>>("mechanism");
   sim.add<Teleop>("teleop");
   SimHardware hw{sim};
@@ -462,17 +416,9 @@ TEST(TeleopNode, OverflowingAxisOutputReleasesEntireLaneAndRecovers) {
 // field at most at full scale, so the largest finite scale cannot overflow
 // to infinity and the target is sent, not released.
 TEST(TeleopNode, OutOfRangeAxisDrivesAtMostFullScale) {
-  const std::string config =
-      "[robot]\nperiod_us = 20000\ncommand_timeout_us = 100000\n"
-      "[subsystems.mechanism]\n"
-      "[subsystems.mechanism.teleop]\n"
-      "defaults = { flag = false, position_m = 0.0, level = 'NONE', "
-      "sample_count = 0, speed_frac = 0.0, "
-      "'inner/mode' = 'OFF', 'inner/offset_m' = 0.0 }\n"
-      "[[subsystems.mechanism.teleop.bindings]]\n"
-      "axis = 0\nfield = \"position_m\"\nscale = 1e308\n"
-      "[subsystems.teleop]\n";
-  Sim sim = MakeSim(config);
+  Sim sim = MakeSim(TeleopToml(
+      SubTeleop("mechanism", kMixedDefaults,
+                {"axis = 0\nfield = \"position_m\"\nscale = 1e308"})));
   auto& mechanism = sim.add<ConsumerNode<schema_test::Mixed>>("mechanism");
   sim.add<Teleop>("teleop");
   SimHardware hw{sim};
@@ -834,37 +780,29 @@ TEST(TeleopNode, HeldInputsWaitForNeutralAcrossRebootDsDropoutAndStall) {
     ds::JoystickData held;
     ds::JoystickData alt_non_neutral;
   };
-  const auto neutral_stick = [] {
-    auto s = MakeStick();
-    s.pov_count = 2;
-    s.povs[0] = -1;
-    s.povs[1] = -1;
-    return s;
-  };
-  auto held_axis = neutral_stick();
+  auto held_axis = NeutralPovStick();
   held_axis.axes[0] = 1.0f;
-  auto held_button = neutral_stick();
+  auto held_button = NeutralPovStick();
   held_button.buttons = 1u;
-  auto held_pov = neutral_stick();
+  auto held_pov = NeutralPovStick();
   held_pov.povs[1] = 90;
-  auto alt_pov = neutral_stick();
+  auto alt_pov = NeutralPovStick();
   alt_pov.povs[1] = 180;
 
   const InputSpec inputs[] = {
       {"axis",
        "axis = 0\nfield = \"velocity_rps\"\nscale = 10.0\n"
-       "deadband_frac = 0.125\n",
-       false, false, held_axis, neutral_stick()},
-      {"button while_held",
-       "button = 1\nwhile_held = { velocity_rps = 60.0 }\n", false, false,
-       held_button, neutral_stick()},
-      {"button on_toggle", "button = 1\non_toggle = { velocity_rps = 60.0 }\n",
-       true, false, held_button, neutral_stick()},
+       "deadband_frac = 0.125",
+       false, false, held_axis, NeutralPovStick()},
+      {"button while_held", "button = 1\nwhile_held = { velocity_rps = 60.0 }",
+       false, false, held_button, NeutralPovStick()},
+      {"button on_toggle", "button = 1\non_toggle = { velocity_rps = 60.0 }",
+       true, false, held_button, NeutralPovStick()},
       {"pov while_held",
-       "pov = 90\npov_index = 1\nwhile_held = { velocity_rps = 60.0 }\n", false,
+       "pov = 90\npov_index = 1\nwhile_held = { velocity_rps = 60.0 }", false,
        true, held_pov, alt_pov},
       {"pov on_toggle",
-       "pov = 90\npov_index = 1\non_toggle = { velocity_rps = 60.0 }\n", true,
+       "pov = 90\npov_index = 1\non_toggle = { velocity_rps = 60.0 }", true,
        true, held_pov, alt_pov},
   };
   enum class Transition { kGatewayReboot, kDsDropout, kProducerStall };
@@ -877,32 +815,21 @@ TEST(TeleopNode, HeldInputsWaitForNeutralAcrossRebootDsDropoutAndStall) {
   for (const InputSpec& input : inputs) {
     for (const auto& [transition_name, transition] : transitions) {
       SCOPED_TRACE(std::string{input.name} + " across " + transition_name);
-      const std::string config =
-          "[robot]\nperiod_us = 20000\ncommand_timeout_us = 100000\n"
-          "[subsystems.roller]\nperiod_us = 20000\n"
-          "[subsystems.roller.teleop]\n"
-          "defaults = { feedforward_v = 0.0 }\n"
-          "[[subsystems.roller.teleop.bindings]]\n" +
-          std::string{input.binding_toml} +
-          "[subsystems.teleop]\nperiod_us = 20000\n";
-      Sim sim = MakeSim(config);
+      Sim sim = MakeSim(TeleopToml(
+          SubTeleop("roller", "feedforward_v = 0.0", {input.binding_toml})));
       auto& roller = sim.add<ConsumerNode<control::VelocityTarget>>("roller");
       auto& teleop = sim.add<PausableTeleop>("teleop");
       SimHardware hw{sim};
       hw.enable();
 
-      const auto latest_status = [&sim] {
-        return sim.latest<::teleop::TeleopStatus>(::teleop::topics::kStatus);
-      };
-
       // Arm at neutral, then hold the input and confirm the lane is active.
-      Push(hw, sim, DsPacket(kTeleopEnabled, neutral_stick()));
+      Push(hw, sim, DsPacket(kTeleopEnabled, NeutralPovStick()));
       Push(hw, sim, DsPacket(kTeleopEnabled, input.held));
       ASSERT_TRUE(roller.seen.has_value());
       ASSERT_TRUE(RollerLane(sim).has_value());
       EXPECT_EQ(RollerLane(sim)->active, 1);
-      ASSERT_TRUE(latest_status().has_value());
-      EXPECT_TRUE(latest_status()->armed());
+      ASSERT_TRUE(LatestStatus(sim).has_value());
+      EXPECT_TRUE(LatestStatus(sim)->armed());
 
       switch (transition) {
         case Transition::kGatewayReboot:
@@ -930,36 +857,34 @@ TEST(TeleopNode, HeldInputsWaitForNeutralAcrossRebootDsDropoutAndStall) {
       EXPECT_FALSE(roller.seen.has_value());
       ASSERT_TRUE(RollerLane(sim).has_value());
       EXPECT_EQ(RollerLane(sim)->active, 0);
-      ASSERT_TRUE(latest_status().has_value());
-      EXPECT_FALSE(latest_status()->armed());
-      EXPECT_TRUE(latest_status()->alert_warning_disarmed());
+      ASSERT_TRUE(LatestStatus(sim).has_value());
+      EXPECT_FALSE(LatestStatus(sim)->armed());
+      EXPECT_TRUE(LatestStatus(sim)->alert_warning_disarmed());
 
       // Continuing to hold the input never rearms.
       Push(hw, sim, DsPacket(kTeleopEnabled, input.held));
       EXPECT_FALSE(roller.seen.has_value());
       EXPECT_EQ(RollerLane(sim)->active, 0);
-      EXPECT_FALSE(latest_status()->armed());
+      EXPECT_FALSE(LatestStatus(sim)->armed());
 
       // For POVs, moving to a different non-neutral angle does not rearm.
       if (input.is_pov) {
-        Push(hw, sim, DsPacket(kTeleopEnabled, input.alt_non_neutral));
-        EXPECT_FALSE(roller.seen.has_value());
-        EXPECT_EQ(RollerLane(sim)->active, 0);
-        EXPECT_FALSE(latest_status()->armed());
-        Push(hw, sim, DsPacket(kTeleopEnabled, input.held));
-        EXPECT_FALSE(roller.seen.has_value());
-        EXPECT_EQ(RollerLane(sim)->active, 0);
-        EXPECT_FALSE(latest_status()->armed());
+        for (const auto& stick : {input.alt_non_neutral, input.held}) {
+          Push(hw, sim, DsPacket(kTeleopEnabled, stick));
+          EXPECT_FALSE(roller.seen.has_value());
+          EXPECT_EQ(RollerLane(sim)->active, 0);
+          EXPECT_FALSE(LatestStatus(sim)->armed());
+        }
       }
 
       // Returning to neutral rearms without commanding or synthesizing a
       // toggle.
-      Push(hw, sim, DsPacket(kTeleopEnabled, neutral_stick()));
+      Push(hw, sim, DsPacket(kTeleopEnabled, NeutralPovStick()));
       EXPECT_FALSE(roller.seen.has_value());
       EXPECT_EQ(RollerLane(sim)->active, 0);
-      ASSERT_TRUE(latest_status().has_value());
-      EXPECT_TRUE(latest_status()->armed());
-      EXPECT_FALSE(latest_status()->alert_warning_disarmed());
+      ASSERT_TRUE(LatestStatus(sim).has_value());
+      EXPECT_TRUE(LatestStatus(sim)->armed());
+      EXPECT_FALSE(LatestStatus(sim)->alert_warning_disarmed());
 
       // Fresh input after neutral drives the lane again.
       Push(hw, sim, DsPacket(kTeleopEnabled, input.held));
@@ -968,7 +893,7 @@ TEST(TeleopNode, HeldInputsWaitForNeutralAcrossRebootDsDropoutAndStall) {
 
       // For on_toggle, releasing after the fresh press keeps it latched.
       if (input.is_toggle) {
-        Push(hw, sim, DsPacket(kTeleopEnabled, neutral_stick()));
+        Push(hw, sim, DsPacket(kTeleopEnabled, NeutralPovStick()));
         EXPECT_TRUE(roller.seen.has_value());
         EXPECT_EQ(RollerLane(sim)->active, 1);
       }
@@ -980,16 +905,9 @@ TEST(TeleopNode, HeldInputsWaitForNeutralAcrossRebootDsDropoutAndStall) {
 // latch and release the target lane across gateway reboot, DS dropout, and
 // producer stall, staying inactive until freshly pressed again.
 TEST(TeleopNode, LatchedToggleClearsAcrossRebootDsDropoutAndStallWhenReleased) {
-  const auto neutral_stick = [] {
-    auto s = MakeStick();
-    s.pov_count = 2;
-    s.povs[0] = -1;
-    s.povs[1] = -1;
-    return s;
-  };
-  auto pressed_button = neutral_stick();
+  auto pressed_button = NeutralPovStick();
   pressed_button.buttons = 1u;
-  auto pressed_pov = neutral_stick();
+  auto pressed_pov = NeutralPovStick();
   pressed_pov.povs[1] = 90;
 
   struct TriggerSpec {
@@ -998,9 +916,9 @@ TEST(TeleopNode, LatchedToggleClearsAcrossRebootDsDropoutAndStallWhenReleased) {
     ds::JoystickData pressed;
   };
   const TriggerSpec triggers[] = {
-      {"button", "button = 1\non_toggle = { velocity_rps = 60.0 }\n",
+      {"button", "button = 1\non_toggle = { velocity_rps = 60.0 }",
        pressed_button},
-      {"pov", "pov = 90\npov_index = 1\non_toggle = { velocity_rps = 60.0 }\n",
+      {"pov", "pov = 90\npov_index = 1\non_toggle = { velocity_rps = 60.0 }",
        pressed_pov},
   };
   enum class Transition { kGatewayReboot, kDsDropout, kProducerStall };
@@ -1013,24 +931,17 @@ TEST(TeleopNode, LatchedToggleClearsAcrossRebootDsDropoutAndStallWhenReleased) {
   for (const TriggerSpec& trigger : triggers) {
     for (const auto& [transition_name, transition] : transitions) {
       SCOPED_TRACE(std::string{trigger.name} + " across " + transition_name);
-      const std::string config =
-          "[robot]\nperiod_us = 20000\ncommand_timeout_us = 100000\n"
-          "[subsystems.roller]\nperiod_us = 20000\n"
-          "[subsystems.roller.teleop]\n"
-          "defaults = { feedforward_v = 0.0 }\n"
-          "[[subsystems.roller.teleop.bindings]]\n" +
-          std::string{trigger.binding_toml} +
-          "[subsystems.teleop]\nperiod_us = 20000\n";
-      Sim sim = MakeSim(config);
+      Sim sim = MakeSim(TeleopToml(
+          SubTeleop("roller", "feedforward_v = 0.0", {trigger.binding_toml})));
       auto& roller = sim.add<ConsumerNode<control::VelocityTarget>>("roller");
       auto& teleop = sim.add<PausableTeleop>("teleop");
       SimHardware hw{sim};
       hw.enable();
 
       // Arm, press to latch on, then release trigger while staying latched.
-      Push(hw, sim, DsPacket(kTeleopEnabled, neutral_stick()));
+      Push(hw, sim, DsPacket(kTeleopEnabled, NeutralPovStick()));
       Push(hw, sim, DsPacket(kTeleopEnabled, trigger.pressed));
-      Push(hw, sim, DsPacket(kTeleopEnabled, neutral_stick()));
+      Push(hw, sim, DsPacket(kTeleopEnabled, NeutralPovStick()));
       ASSERT_TRUE(roller.seen.has_value());
       ASSERT_TRUE(RollerLane(sim).has_value());
       EXPECT_EQ(RollerLane(sim)->active, 1);
@@ -1043,7 +954,7 @@ TEST(TeleopNode, LatchedToggleClearsAcrossRebootDsDropoutAndStallWhenReleased) {
         case Transition::kDsDropout:
           hw.stop_driver_station();
           sim.step(150ms);
-          Push(hw, sim, DsPacket(kTeleopEnabled, neutral_stick()));
+          Push(hw, sim, DsPacket(kTeleopEnabled, NeutralPovStick()));
           break;
         case Transition::kProducerStall:
           teleop.paused = true;
@@ -1349,13 +1260,8 @@ TEST(TeleopNode, BadParameterFailsConstruction) {
     } else if (std::string_view{row.message} == "mixed") {
       sim.add<ConsumerNode<schema_test::Mixed>>(sub);
     }
-    try {
-      sim.add<Teleop>("teleop");
-      ADD_FAILURE() << "constructed";
-    } catch (const std::invalid_argument& error) {
-      EXPECT_NE(std::string{error.what()}.find(row.key), std::string::npos)
-          << error.what();
-    }
+    EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+        [&] { sim.add<Teleop>("teleop"); }, row.key));
   }
 }
 
@@ -1364,47 +1270,12 @@ TEST(TeleopNode, BadParameterFailsConstruction) {
 // or in autonomous), and the exact blocking axis/button/POV until inputs return
 // to neutral.
 TEST(TeleopNode, PublishesStatusAndDisarmedAlertForHeldAxisButtonAndPov) {
-  constexpr const char* kMultiInputToml = R"(
-[robot]
-period_us = 20000
-command_timeout_us = 100000
-
-[subsystems.roller]
-period_us = 20000
-
-[subsystems.roller.teleop]
-defaults = { velocity_rps = 0.0, feedforward_v = 0.0 }
-
-[[subsystems.roller.teleop.bindings]]
-port = 0
-axis = 1
-field = "velocity_rps"
-scale = 10.0
-deadband_frac = 0.1
-
-[[subsystems.roller.teleop.bindings]]
-port = 1
-button = 3
-while_held = { velocity_rps = 20.0 }
-
-[[subsystems.roller.teleop.bindings]]
-port = 0
-pov = 90
-pov_index = 1
-while_held = { velocity_rps = 30.0 }
-
-[subsystems.teleop]
-period_us = 20000
-)";
   Sim sim = MakeSim(kMultiInputToml);
   sim.add<ConsumerNode<control::VelocityTarget>>("roller");
   sim.add<Teleop>("teleop");
   SimHardware hw{sim};
   hw.enable();
 
-  const auto latest_status = [&sim] {
-    return sim.latest<::teleop::TeleopStatus>(::teleop::topics::kStatus);
-  };
   const auto push_sticks = [&](std::uint32_t flags,
                                const ds::JoystickData& stick0,
                                const ds::JoystickData& stick1) {
@@ -1414,107 +1285,61 @@ period_us = 20000
     data.joysticks[1] = stick1;
     Push(hw, sim, data);
   };
-  const auto neutral_stick = [] {
-    auto s = MakeStick();
-    s.pov_count = 2;
-    s.povs[0] = -1;
-    s.povs[1] = -1;
-    return s;
-  };
 
   // Disabled with an axis held: disarmed, but alert_warning_disarmed is FALSE.
   constexpr std::uint32_t kTeleopDisabled = ds::kTeleop | ds::kDsAttached;
-  auto held_axis = neutral_stick();
+  auto held_axis = NeutralPovStick();
   held_axis.axes[1] = 0.8f;
-  push_sticks(kTeleopDisabled, held_axis, neutral_stick());
-  auto st = latest_status();
-  ASSERT_TRUE(st.has_value());
-  EXPECT_FALSE(st->armed());
-  EXPECT_FALSE(st->alert_warning_disarmed());
+  push_sticks(kTeleopDisabled, held_axis, NeutralPovStick());
+  ASSERT_TRUE(LatestStatus(sim).has_value());
+  EXPECT_FALSE(LatestStatus(sim)->armed());
+  EXPECT_FALSE(LatestStatus(sim)->alert_warning_disarmed());
 
   // Autonomous enabled: teleop is inactive, alert_warning_disarmed is FALSE.
   constexpr std::uint32_t kAutoEnabled =
       ds::kEnabled | ds::kAutonomous | ds::kDsAttached;
-  push_sticks(kAutoEnabled, neutral_stick(), neutral_stick());
-  st = latest_status();
-  ASSERT_TRUE(st.has_value());
-  EXPECT_FALSE(st->armed());
-  EXPECT_FALSE(st->alert_warning_disarmed());
+  push_sticks(kAutoEnabled, NeutralPovStick(), NeutralPovStick());
+  ASSERT_TRUE(LatestStatus(sim).has_value());
+  EXPECT_FALSE(LatestStatus(sim)->armed());
+  EXPECT_FALSE(LatestStatus(sim)->alert_warning_disarmed());
 
   // Enable teleop with axis 1 on port 0 held -> disarmed alert + exact axis.
-  push_sticks(kTeleopEnabled, held_axis, neutral_stick());
-  st = latest_status();
-  ASSERT_TRUE(st.has_value());
-  EXPECT_FALSE(st->armed());
-  EXPECT_TRUE(st->alert_warning_disarmed());
-  EXPECT_EQ(st->blocking_kind(), ::teleop::BlockingInputKind::AXIS);
-  EXPECT_EQ(st->blocking_joystick_index(), 0);
-  EXPECT_EQ(st->blocking_input_index(), 1);
+  push_sticks(kTeleopEnabled, held_axis, NeutralPovStick());
+  ExpectStatus(sim, false, true, ::teleop::BlockingInputKind::AXIS, 0, 1);
 
   // Release -> armed, alert clears, blocker resets to NONE/-1/-1.
-  push_sticks(kTeleopEnabled, neutral_stick(), neutral_stick());
-  st = latest_status();
-  ASSERT_TRUE(st.has_value());
-  EXPECT_TRUE(st->armed());
-  EXPECT_FALSE(st->alert_warning_disarmed());
-  EXPECT_EQ(st->blocking_kind(), ::teleop::BlockingInputKind::NONE);
-  EXPECT_EQ(st->blocking_joystick_index(), -1);
-  EXPECT_EQ(st->blocking_input_index(), -1);
+  push_sticks(kTeleopEnabled, NeutralPovStick(), NeutralPovStick());
+  ExpectStatus(sim, true, false, ::teleop::BlockingInputKind::NONE);
 
   // E-stopped teleop with an axis held: disarms and keeps
   // alert_warning_disarmed FALSE.
-  push_sticks(kTeleopEnabled | ds::kEStop, held_axis, neutral_stick());
-  st = latest_status();
-  ASSERT_TRUE(st.has_value());
-  EXPECT_FALSE(st->armed());
-  EXPECT_FALSE(st->alert_warning_disarmed());
+  push_sticks(kTeleopEnabled | ds::kEStop, held_axis, NeutralPovStick());
+  ASSERT_TRUE(LatestStatus(sim).has_value());
+  EXPECT_FALSE(LatestStatus(sim)->armed());
+  EXPECT_FALSE(LatestStatus(sim)->alert_warning_disarmed());
 
   // Disable then re-enable with button 3 on port 1 held -> BUTTON / 1 / 3.
-  auto held_btn = neutral_stick();
+  auto held_btn = NeutralPovStick();
   held_btn.buttons = 1u << 2;  // 1-based button 3
-  push_sticks(kTeleopDisabled, neutral_stick(), held_btn);
-  EXPECT_FALSE(latest_status()->alert_warning_disarmed());
-  push_sticks(kTeleopEnabled, neutral_stick(), held_btn);
-  st = latest_status();
-  ASSERT_TRUE(st.has_value());
-  EXPECT_FALSE(st->armed());
-  EXPECT_TRUE(st->alert_warning_disarmed());
-  EXPECT_EQ(st->blocking_kind(), ::teleop::BlockingInputKind::BUTTON);
-  EXPECT_EQ(st->blocking_joystick_index(), 1);
-  EXPECT_EQ(st->blocking_input_index(), 3);
+  push_sticks(kTeleopDisabled, NeutralPovStick(), held_btn);
+  EXPECT_FALSE(LatestStatus(sim)->alert_warning_disarmed());
+  push_sticks(kTeleopEnabled, NeutralPovStick(), held_btn);
+  ExpectStatus(sim, false, true, ::teleop::BlockingInputKind::BUTTON, 1, 3);
 
   // Release -> armed again.
-  push_sticks(kTeleopEnabled, neutral_stick(), neutral_stick());
-  st = latest_status();
-  ASSERT_TRUE(st.has_value());
-  EXPECT_TRUE(st->armed());
-  EXPECT_FALSE(st->alert_warning_disarmed());
-  EXPECT_EQ(st->blocking_kind(), ::teleop::BlockingInputKind::NONE);
-  EXPECT_EQ(st->blocking_joystick_index(), -1);
-  EXPECT_EQ(st->blocking_input_index(), -1);
+  push_sticks(kTeleopEnabled, NeutralPovStick(), NeutralPovStick());
+  ExpectStatus(sim, true, false, ::teleop::BlockingInputKind::NONE);
 
   // Disable then re-enable with POV 1 on port 0 deflected in another direction.
-  auto held_pov = neutral_stick();
+  auto held_pov = NeutralPovStick();
   held_pov.povs[1] = 180;
-  push_sticks(kTeleopDisabled, held_pov, neutral_stick());
-  push_sticks(kTeleopEnabled, held_pov, neutral_stick());
-  st = latest_status();
-  ASSERT_TRUE(st.has_value());
-  EXPECT_FALSE(st->armed());
-  EXPECT_TRUE(st->alert_warning_disarmed());
-  EXPECT_EQ(st->blocking_kind(), ::teleop::BlockingInputKind::POV);
-  EXPECT_EQ(st->blocking_joystick_index(), 0);
-  EXPECT_EQ(st->blocking_input_index(), 1);
+  push_sticks(kTeleopDisabled, held_pov, NeutralPovStick());
+  push_sticks(kTeleopEnabled, held_pov, NeutralPovStick());
+  ExpectStatus(sim, false, true, ::teleop::BlockingInputKind::POV, 0, 1);
 
   // Release POV -> armed, alert clears, blocker resets.
-  push_sticks(kTeleopEnabled, neutral_stick(), neutral_stick());
-  st = latest_status();
-  ASSERT_TRUE(st.has_value());
-  EXPECT_TRUE(st->armed());
-  EXPECT_FALSE(st->alert_warning_disarmed());
-  EXPECT_EQ(st->blocking_kind(), ::teleop::BlockingInputKind::NONE);
-  EXPECT_EQ(st->blocking_joystick_index(), -1);
-  EXPECT_EQ(st->blocking_input_index(), -1);
+  push_sticks(kTeleopEnabled, NeutralPovStick(), NeutralPovStick());
+  ExpectStatus(sim, true, false, ::teleop::BlockingInputKind::NONE);
 }
 
 // REQ-OPS-55, REQ-RT-06: while disarmed with a held axis, button, or POV,
@@ -1525,56 +1350,17 @@ TEST(TeleopNode, DisarmedStatusUpdateDoesNotAllocate) {
       !why.empty()) {
     GTEST_SKIP() << why;
   }
-  constexpr const char* kMultiInputToml = R"(
-[robot]
-period_us = 20000
-command_timeout_us = 100000
-
-[subsystems.roller]
-period_us = 20000
-
-[subsystems.roller.teleop]
-defaults = { velocity_rps = 0.0, feedforward_v = 0.0 }
-
-[[subsystems.roller.teleop.bindings]]
-port = 0
-axis = 1
-field = "velocity_rps"
-scale = 10.0
-deadband_frac = 0.1
-
-[[subsystems.roller.teleop.bindings]]
-port = 1
-button = 3
-while_held = { velocity_rps = 20.0 }
-
-[[subsystems.roller.teleop.bindings]]
-port = 0
-pov = 90
-pov_index = 1
-while_held = { velocity_rps = 30.0 }
-
-[subsystems.teleop]
-period_us = 20000
-)";
   Sim sim = MakeSim(kMultiInputToml);
   sim.add<ConsumerNode<control::VelocityTarget>>("roller");
   sim.add<Teleop>("teleop");
   SimHardware hw{sim};
   hw.enable();
 
-  const auto neutral_stick = [] {
-    auto s = MakeStick();
-    s.pov_count = 2;
-    s.povs[0] = -1;
-    s.povs[1] = -1;
-    return s;
-  };
-  auto held_axis = neutral_stick();
+  auto held_axis = NeutralPovStick();
   held_axis.axes[1] = 0.8f;
-  auto held_btn = neutral_stick();
+  auto held_btn = NeutralPovStick();
   held_btn.buttons = 1u << 2;
-  auto held_pov = neutral_stick();
+  auto held_pov = NeutralPovStick();
   held_pov.povs[1] = 180;
 
   struct Case {
@@ -1584,11 +1370,11 @@ period_us = 20000
     ::teleop::BlockingInputKind kind;
   };
   constexpr std::uint32_t kTeleopDisabled = ds::kTeleop | ds::kDsAttached;
-  for (const Case& c : {Case{"held axis", held_axis, neutral_stick(),
+  for (const Case& c : {Case{"held axis", held_axis, NeutralPovStick(),
                              ::teleop::BlockingInputKind::AXIS},
-                        Case{"held button", neutral_stick(), held_btn,
+                        Case{"held button", NeutralPovStick(), held_btn,
                              ::teleop::BlockingInputKind::BUTTON},
-                        Case{"held pov", held_pov, neutral_stick(),
+                        Case{"held pov", held_pov, NeutralPovStick(),
                              ::teleop::BlockingInputKind::POV}}) {
     SCOPED_TRACE(c.label);
     ds::DriverStationData data{};
@@ -1604,8 +1390,7 @@ period_us = 20000
     sim.step(100ms);
     EXPECT_EQ(probe.stop(), 0u) << probe.sites();
 
-    const auto st =
-        sim.latest<::teleop::TeleopStatus>(::teleop::topics::kStatus);
+    const auto st = LatestStatus(sim);
     ASSERT_TRUE(st.has_value());
     EXPECT_FALSE(st->armed());
     EXPECT_TRUE(st->alert_warning_disarmed());
@@ -1618,39 +1403,13 @@ period_us = 20000
 // input disarms shared arming_ and releases subsystem A's lane until every
 // connected bound input returns to neutral.
 TEST(TeleopNode, MultiControllerConnectAndReconnectWithHeldInputDisarmsAll) {
-  constexpr const char* kTwoStickToml = R"(
-[robot]
-period_us = 20000
-command_timeout_us = 100000
-
-[subsystems.roller]
-period_us = 20000
-
-[subsystems.roller.teleop]
-defaults = { feedforward_v = 0.0 }
-
-[[subsystems.roller.teleop.bindings]]
-port = 0
-button = 1
-while_held = { velocity_rps = 60.0 }
-
-[subsystems.arm]
-period_us = 20000
-
-[subsystems.arm.teleop]
-defaults = { feedforward_v = 0.0 }
-
-[[subsystems.arm.teleop.bindings]]
-port = 1
-axis = 0
-field = "velocity_rps"
-scale = 10.0
-deadband_frac = 0.1
-
-[subsystems.teleop]
-period_us = 20000
-)";
-  Sim sim = MakeSim(kTwoStickToml);
+  Sim sim = MakeSim(TeleopToml(
+      SubTeleop(
+          "roller", "feedforward_v = 0.0",
+          {"port = 0\nbutton = 1\nwhile_held = { velocity_rps = 60.0 }"}) +
+      SubTeleop("arm", "feedforward_v = 0.0",
+                {"port = 1\naxis = 0\nfield = \"velocity_rps\"\nscale = 10.0\n"
+                 "deadband_frac = 0.1"})));
   auto& roller = sim.add<ConsumerNode<control::VelocityTarget>>("roller");
   auto& arm = sim.add<ConsumerNode<control::VelocityTarget>>("arm");
   sim.add<Teleop>("teleop");
@@ -1787,36 +1546,11 @@ TEST(TeleopNode, CombinedButtonAndAxisOnSameFieldRespectsBindingOrder) {
 // releases only that subsystem's lane and leaves another subsystem's live lane
 // unaffected (including a subsystem evaluated later in map order).
 TEST(TeleopNode, InvalidAxisOnOneSubsystemLeavesOtherSubsystemUnaffected) {
-  constexpr const char* kTwoSubToml = R"(
-[robot]
-period_us = 20000
-command_timeout_us = 100000
-
-[subsystems.mechanism]
-period_us = 20000
-
-[subsystems.mechanism.teleop]
-defaults = { flag = false, position_m = 0.0, level = 'NONE', sample_count = 0, speed_frac = 0.0, 'inner/mode' = 'OFF', 'inner/offset_m' = 0.0 }
-
-[[subsystems.mechanism.teleop.bindings]]
-axis = 0
-field = "inner/offset_m"
-scale = 1e40
-
-[subsystems.roller]
-period_us = 20000
-
-[subsystems.roller.teleop]
-defaults = { feedforward_v = 0.0 }
-
-[[subsystems.roller.teleop.bindings]]
-button = 1
-while_held = { velocity_rps = 60.0 }
-
-[subsystems.teleop]
-period_us = 20000
-)";
-  Sim sim = MakeSim(kTwoSubToml);
+  Sim sim = MakeSim(TeleopToml(
+      SubTeleop("mechanism", kMixedDefaults,
+                {"axis = 0\nfield = \"inner/offset_m\"\nscale = 1e40"}) +
+      SubTeleop("roller", "feedforward_v = 0.0",
+                {"button = 1\nwhile_held = { velocity_rps = 60.0 }"})));
   auto& mechanism = sim.add<ConsumerNode<schema_test::Mixed>>("mechanism");
   auto& roller = sim.add<ConsumerNode<control::VelocityTarget>>("roller");
   sim.add<Teleop>("teleop");
@@ -1955,27 +1689,17 @@ TEST(TeleopNode,
 // tracking later on_toggle button edges and clearing any latched toggle on
 // that subsystem, in either binding order.
 TEST(TeleopNode, OverflowingAxisUpdatesToggleEdgesAndClearsLatchedToggle) {
-  const std::string axis_binding =
-      "[[subsystems.mechanism.teleop.bindings]]\n"
-      "axis = 0\nfield = \"inner/offset_m\"\nscale = 1e40\n";
-  const std::string toggle_binding =
-      "[[subsystems.mechanism.teleop.bindings]]\n"
-      "button = 1\non_toggle = { flag = true }\n";
-
+  constexpr std::string_view kAxisB =
+      "axis = 0\nfield = \"inner/offset_m\"\nscale = 1e40";
+  constexpr std::string_view kToggleB =
+      "button = 1\non_toggle = { flag = true }";
   for (const bool toggle_first : {false, true}) {
     SCOPED_TRACE(toggle_first ? "toggle_first" : "axis_first");
-    const std::string config =
-        "[robot]\nperiod_us = 20000\ncommand_timeout_us = 100000\n"
-        "[subsystems.mechanism]\n"
-        "[subsystems.mechanism.teleop]\n"
-        "defaults = { flag = false, position_m = 0.0, level = 'NONE', "
-        "sample_count = 0, speed_frac = 0.0, "
-        "'inner/mode' = 'OFF', 'inner/offset_m' = 0.0 }\n" +
-        (toggle_first ? toggle_binding + axis_binding
-                      : axis_binding + toggle_binding) +
-        "[subsystems.teleop]\nperiod_us = 20000\n";
-
-    Sim sim = MakeSim(config);
+    Sim sim = MakeSim(TeleopToml(SubTeleop(
+        "mechanism", kMixedDefaults,
+        toggle_first
+            ? std::initializer_list<std::string_view>{kToggleB, kAxisB}
+            : std::initializer_list<std::string_view>{kAxisB, kToggleB})));
     auto& mechanism = sim.add<ConsumerNode<schema_test::Mixed>>("mechanism");
     sim.add<Teleop>("teleop");
     SimHardware hw{sim};

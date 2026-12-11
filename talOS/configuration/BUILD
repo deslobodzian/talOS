@@ -69,6 +69,7 @@ cc_test(
         ":configuration",
         "//talOS/hardware:codecs",
         "//talOS/hardware:config",
+        "//talOS/process:test_support",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
     ],

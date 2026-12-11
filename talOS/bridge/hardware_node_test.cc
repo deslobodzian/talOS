@@ -24,15 +24,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <functional>
-#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -59,11 +58,15 @@
 #include "talOS/introspection/registry.h"
 #include "talOS/node/allocation_probe.h"
 #include "talOS/process/process.h"
+#include "talOS/process/test_support.h"
 #include "talOS/protocol/udp_test_helpers.h"
 
 namespace talos::hardware {
 namespace {
 using namespace bridge_test;  // NOLINT(google-build-using-namespace)
+using talos::testing::ReadTextFile;
+using talos::testing::ScopedTempDir;
+using talos::testing::WriteTextFile;
 
 // Waits until the bridge's socket is readable, so the next Tick reads what is
 // there: a loopback send can complete before the datagram is queued (notably
@@ -82,6 +85,131 @@ bool DatagramQueued(const HardwareNode& node) {
 int QueuedBytes(const HardwareNode& node) {
   int bytes = 0;
   return ::ioctl(node.udp_fd(), FIONREAD, &bytes) == 0 ? bytes : -1;
+}
+
+bool SendConfigAckFrame(protocol::RuntimeUdpPeer& gateway, uint64_t config_id,
+                        uint64_t now_us,
+                        ConfigAckStatus status = ConfigAckStatus::kOk,
+                        uint64_t seq = 1) {
+  ConfigAckPayload ack{};
+  ack.config_id = config_id;
+  ack.status = status;
+  std::array<uint8_t, sizeof(ConfigAckPayload)> bytes{};
+  if (EncodeConfigAck(ack, bytes) != sizeof(ConfigAckPayload)) return false;
+  return gateway.SendFrame(protocol::FrameType::kHardwareConfigAck, seq, now_us,
+                           bytes.data(),
+                           bytes.size()) == protocol::UdpStatus::kOk;
+}
+
+void AcknowledgeConfig(HardwareNode& node, protocol::RuntimeUdpPeer& gateway,
+                       uint64_t config_id, uint64_t now_us, uint64_t seq = 1) {
+  ASSERT_TRUE(SendConfigAckFrame(gateway, config_id, now_us,
+                                 ConfigAckStatus::kOk, seq));
+  while (!node.is_configured()) {
+    ASSERT_TRUE(DatagramQueued(node)) << "no config ACK configured the bridge";
+    node.Tick(now_us);
+  }
+  ASSERT_TRUE(node.is_configured());
+}
+
+void SendWrongProtocolState(protocol::RuntimeUdpPeer& gateway,
+                            uint64_t config_id, uint16_t version,
+                            uint64_t seq) {
+  talos::hardware::Packet payload{};
+  payload.size = static_cast<uint32_t>(
+      Encode(TrustState(config_id, 42, 1, 1000), payload.data));
+  std::array<uint8_t, protocol::kMaxFrameSize> frame{};
+  const std::size_t size = protocol::EncodeFrame(
+      protocol::FrameType::kHardwareState, protocol::kFlagNone, seq, 1000,
+      payload.data.data(), payload.size, frame.data(), frame.size());
+  ASSERT_NE(size, 0u);
+  frame[8] = static_cast<uint8_t>(version & 0xFFu);
+  frame[9] = static_cast<uint8_t>((version >> 8) & 0xFFu);
+  ASSERT_EQ(::send(gateway.NativeFd(), frame.data(), size, 0),
+            static_cast<ssize_t>(size));
+}
+
+std::size_t CountOccurrences(std::string_view text, std::string_view needle) {
+  std::size_t count = 0;
+  for (auto at = text.find(needle); at != std::string_view::npos;
+       at = text.find(needle, at + 1)) {
+    ++count;
+  }
+  return count;
+}
+
+unsigned DrainConfigFrames(protocol::RuntimeUdpPeer& gateway) {
+  unsigned count = 0;
+  protocol::DecodedFrame frame;
+  while (gateway.TryReceive(&frame) == protocol::UdpStatus::kOk) {
+    count += frame.header.type == protocol::FrameType::kHardwareConfig;
+  }
+  return count;
+}
+
+std::optional<introspect::NodeSnapshot> LatestBridgeRow(
+    const introspect::RegistryReader& reader) {
+  std::optional<introspect::NodeSnapshot> bridge;
+  for (auto& row : reader.nodes()) {
+    if (row.name == kNodeName &&
+        row.pid == static_cast<std::uint64_t>(getpid()) &&
+        (!bridge || row.generation > bridge->generation)) {
+      bridge = std::move(row);
+    }
+  }
+  return bridge;
+}
+
+std::string HardwareNodeExecutable() {
+  std::string error;
+  std::unique_ptr<rules_cc::cc::runfiles::Runfiles> runfiles(
+      rules_cc::cc::runfiles::Runfiles::CreateForTest(BAZEL_CURRENT_REPOSITORY,
+                                                      &error));
+  EXPECT_TRUE(runfiles) << error;
+  const char* executable_path = std::getenv("HARDWARE_NODE");
+  EXPECT_NE(executable_path, nullptr);
+  if (!runfiles || executable_path == nullptr) return {};
+  return runfiles->Rlocation(executable_path);
+}
+
+std::pair<int, std::string> RunStoppedCapturingStdout(HardwareNode& node) {
+  struct StopGuard {
+    bool capturing{false};
+    ~StopGuard() {
+      if (capturing) (void)::testing::internal::GetCapturedStdout();
+      process::stop_requested.store(false);
+      static_cast<void>(process::ConsumeStopWake());
+    }
+  } guard;
+  process::stop_requested.store(true);
+  ::testing::internal::CaptureStdout();
+  guard.capturing = true;
+  const int status = node.Run();
+  guard.capturing = false;
+  std::string output = ::testing::internal::GetCapturedStdout();
+  return {status, std::move(output)};
+}
+
+template <typename SendFn>
+void DeliverRawDatagram(HardwareNode& node, uint64_t& now_us, uint64_t step_us,
+                        SendFn&& send_one) {
+  send_one();
+  for (;;) {
+    ASSERT_TRUE(DatagramQueued(node));
+    const bool had_bytes = QueuedBytes(node) > 0;
+    now_us += step_us;
+    node.Tick(now_us);
+    if (had_bytes && QueuedBytes(node) == 0) break;
+  }
+}
+
+void SendRawClockProbeSeq(protocol::RuntimeUdpPeer& gateway, uint64_t seq) {
+  std::array<uint8_t, protocol::kFrameHeaderSize> buf{};
+  const std::size_t n = protocol::EncodeFrame(
+      protocol::FrameType::kClockProbe, protocol::kFlagNone, seq, seq * 1000,
+      nullptr, 0, buf.data(), buf.size());
+  ASSERT_EQ(::send(gateway.NativeFd(), buf.data(), n, 0),
+            static_cast<ssize_t>(n));
 }
 
 TEST(HardwareNodeTest, RejectsMalformedDriverStationPackets) {
@@ -167,17 +295,6 @@ TEST(HardwareNodeTest, ARequestPassedOverBetweenTwoReadsIsCounted) {
   HardwareNode& node = link.node.value();
   const auto reader = introspect::RegistryReader::open();
   ASSERT_TRUE(reader.has_value());
-  // This process's bridge row.
-  const auto row = [&reader] {
-    std::optional<introspect::NodeSnapshot> bridge;
-    for (auto& node : reader->nodes()) {
-      if (node.name == kNodeName &&
-          node.pid == static_cast<std::uint64_t>(getpid()) &&
-          (!bridge || node.generation > bridge->generation))
-        bridge = std::move(node);
-    }
-    return bridge;
-  };
   const auto skipped = [](const introspect::NodeSnapshot& bridge,
                           std::string_view topic) {
     std::optional<std::uint64_t> dropped;
@@ -200,7 +317,7 @@ TEST(HardwareNodeTest, ARequestPassedOverBetweenTwoReadsIsCounted) {
   node.Tick(1'001'000);
   node.PublishIntrospection();
 
-  const auto bridge = row();
+  const auto bridge = LatestBridgeRow(*reader);
   ASSERT_TRUE(bridge.has_value());
   EXPECT_EQ(skipped(*bridge, RequestTopic("intake")), 1u);
   EXPECT_EQ(skipped(*bridge, RequestTopic("drivetrain")), 0u)
@@ -378,31 +495,15 @@ TEST(HardwareNodeTest, RefusesAnOlderProtocolsStatesAndSaysSoOnce) {
   Link link;
   ASSERT_TRUE(link.Open(cfg));
   HardwareNode& node = link.node.value();
-  talos::hardware::Packet payload{};
-  payload.size = static_cast<uint32_t>(
-      Encode(TrustState(NodeConfigId(cfg), 42, 1, 1000), payload.data));
-  std::array<uint8_t, protocol::kMaxFrameSize> frame{};
-  const std::size_t size = protocol::EncodeFrame(
-      protocol::FrameType::kHardwareState, protocol::kFlagNone, 1, 1000,
-      payload.data.data(), payload.size, frame.data(), frame.size());
-  ASSERT_NE(size, 0u);
-  frame[8] = static_cast<uint8_t>(protocol::kProtocolVersion - 1);
-  frame[9] = 0;
+  const uint64_t config_id = NodeConfigId(cfg);
+  const auto older = static_cast<uint16_t>(protocol::kProtocolVersion - 1);
 
   ::testing::internal::CaptureStderr();
   for (int i = 0; i < 2; ++i) {
-    ASSERT_EQ(::send(link.gateway.NativeFd(), frame.data(), size, 0),
-              static_cast<ssize_t>(size));
+    SendWrongProtocolState(link.gateway, config_id, older, 1);
   }
   // A current frame behind them: once the bridge has it, it read both.
-  ConfigAckPayload ack{};
-  ack.config_id = NodeConfigId(cfg);
-  ack.status = ConfigAckStatus::kOk;
-  std::array<uint8_t, sizeof(ConfigAckPayload)> ack_bytes{};
-  ASSERT_EQ(EncodeConfigAck(ack, ack_bytes), sizeof(ConfigAckPayload));
-  ASSERT_EQ(link.gateway.SendFrame(protocol::FrameType::kHardwareConfigAck, 1,
-                                   1000, ack_bytes.data(), ack_bytes.size()),
-            protocol::UdpStatus::kOk);
+  ASSERT_TRUE(SendConfigAckFrame(link.gateway, config_id, 1000));
   const bool delivered = WaitFor([&] {
     node.Tick(1'000'000);
     return node.is_configured();
@@ -412,14 +513,8 @@ TEST(HardwareNodeTest, RefusesAnOlderProtocolsStatesAndSaysSoOnce) {
   EXPECT_EQ(node.states_received(), 0u);
   EXPECT_EQ(node.commands_sent(), 0u);
   EXPECT_TRUE(node.Status(1'000'000).alert_error_link_lost());
-  const std::string version =
-      "protocol " + std::to_string(protocol::kProtocolVersion - 1);
-  std::size_t lines = 0;
-  for (auto at = err.find(version); at != std::string::npos;
-       at = err.find(version, at + 1)) {
-    ++lines;
-  }
-  EXPECT_EQ(lines, 1u) << err;
+  EXPECT_EQ(CountOccurrences(err, "protocol " + std::to_string(older)), 1u)
+      << err;
 }
 
 // REQ-OPS-20: receiving a UDP frame with an unsupported protocol version raises
@@ -428,6 +523,7 @@ TEST(HardwareNodeTest, RefusesAnOlderProtocolsStatesAndSaysSoOnce) {
 // (non-latching), and receiving any valid-version frame clears both at once.
 TEST(HardwareNodeTest, ReportsAndClearsProtocolMismatchOnStatus) {
   auto cfg = config::ParseRobotConfigString(kTrustToml);
+  const uint64_t config_id = NodeConfigId(cfg);
   const uint64_t timeout_us = cfg.hardware.command_timeout_us;
   Link link;
   ASSERT_TRUE(link.Open(cfg));
@@ -440,24 +536,9 @@ TEST(HardwareNodeTest, ReportsAndClearsProtocolMismatchOnStatus) {
   EXPECT_EQ(initial.mismatched_protocol_version_id(), 0u);
   EXPECT_EQ(initial.protocol_version_id(), protocol::kProtocolVersion);
 
-  const auto send_wrong_version = [&](uint16_t version, uint64_t seq) {
-    talos::hardware::Packet payload{};
-    payload.size = static_cast<uint32_t>(
-        Encode(TrustState(NodeConfigId(cfg), 42, 1, 1000), payload.data));
-    std::array<uint8_t, protocol::kMaxFrameSize> frame{};
-    const std::size_t size = protocol::EncodeFrame(
-        protocol::FrameType::kHardwareState, protocol::kFlagNone, seq, 1000,
-        payload.data.data(), payload.size, frame.data(), frame.size());
-    ASSERT_NE(size, 0u);
-    frame[8] = static_cast<uint8_t>(version & 0xFFu);
-    frame[9] = static_cast<uint8_t>((version >> 8) & 0xFFu);
-    ASSERT_EQ(::send(link.gateway.NativeFd(), frame.data(), size, 0),
-              static_cast<ssize_t>(size));
-  };
-
   // Wrong-version frame raises the alert and records the peer's version.
-  const uint16_t older = static_cast<uint16_t>(protocol::kProtocolVersion - 1);
-  send_wrong_version(older, 1);
+  const auto older = static_cast<uint16_t>(protocol::kProtocolVersion - 1);
+  SendWrongProtocolState(link.gateway, config_id, older, 1);
   ASSERT_TRUE(DatagramQueued(node));
   ::testing::internal::CaptureStderr();
   node.Tick(kStartUs + 1000);
@@ -479,22 +560,16 @@ TEST(HardwareNodeTest, ReportsAndClearsProtocolMismatchOnStatus) {
 
   // Another mismatch raises again, and a valid-version frame clears both
   // immediately (well before command_timeout_us).
-  const uint16_t newer = static_cast<uint16_t>(protocol::kProtocolVersion + 1);
+  const auto newer = static_cast<uint16_t>(protocol::kProtocolVersion + 1);
   const uint64_t t1 = kStartUs + 2 * timeout_us;
-  send_wrong_version(newer, 2);
+  SendWrongProtocolState(link.gateway, config_id, newer, 2);
   ASSERT_TRUE(DatagramQueued(node));
   node.Tick(t1);
   EXPECT_TRUE(node.Status(t1).alert_error_protocol_mismatch());
   EXPECT_EQ(node.Status(t1).mismatched_protocol_version_id(), newer);
 
-  ConfigAckPayload ack{};
-  ack.config_id = NodeConfigId(cfg);
-  ack.status = ConfigAckStatus::kOk;
-  std::array<uint8_t, sizeof(ConfigAckPayload)> ack_bytes{};
-  ASSERT_EQ(EncodeConfigAck(ack, ack_bytes), sizeof(ConfigAckPayload));
-  ASSERT_EQ(link.gateway.SendFrame(protocol::FrameType::kHardwareConfigAck, 3,
-                                   2000, ack_bytes.data(), ack_bytes.size()),
-            protocol::UdpStatus::kOk);
+  ASSERT_TRUE(SendConfigAckFrame(link.gateway, config_id, 2000,
+                                 ConfigAckStatus::kOk, 3));
   ASSERT_TRUE(WaitFor([&] {
     node.Tick(t1 + 1000);
     return node.is_configured();
@@ -540,16 +615,8 @@ TEST(HardwareNodeTest, ReportsTheBuildOfTheAcceptedGatewayBoot) {
   rollback.sample_time_us = 5050;
   ASSERT_TRUE(InjectState(node, link.gateway, rollback, 1006000));
   const std::string err = ::testing::internal::GetCapturedStderr();
-  const auto count = [&err](const std::string& revision) {
-    std::size_t lines = 0;
-    for (auto at = err.find(revision); at != std::string::npos;
-         at = err.find(revision, at + 1)) {
-      ++lines;
-    }
-    return lines;
-  };
-  EXPECT_EQ(count("0123456789abcdef"), 1u) << err;
-  EXPECT_EQ(count("00fedcba98765432"), 1u) << err;
+  EXPECT_EQ(CountOccurrences(err, "0123456789abcdef"), 1u) << err;
+  EXPECT_EQ(CountOccurrences(err, "00fedcba98765432"), 1u) << err;
 }
 
 // Guards: hardware_node --log records the merged /hw/command, the decoded
@@ -562,21 +629,12 @@ TEST(HardwareNodeTest, ReportsTheBuildOfTheAcceptedGatewayBoot) {
 // its GAP records, and refuses one without it.
 // REQ-OPS-21, REQ-OPS-44, REQ-OPS-14
 TEST(HardwareNodeTest, LogOptionRecordsSentCommandsAndReceivedStates) {
-  const std::string base = ::testing::TempDir() + "bridge";
-  const std::string config_path = base + ".toml";
-  const std::string log_path = base + ".tlog";
-  {
-    std::ofstream file(config_path);
-    file << kTrustToml;
-  }
-  std::string error;
-  std::unique_ptr<rules_cc::cc::runfiles::Runfiles> runfiles(
-      rules_cc::cc::runfiles::Runfiles::CreateForTest(BAZEL_CURRENT_REPOSITORY,
-                                                      &error));
-  ASSERT_TRUE(runfiles) << error;
-  const char* executable_path = std::getenv("HARDWARE_NODE");
-  ASSERT_NE(executable_path, nullptr);
-  const auto executable = runfiles->Rlocation(executable_path);
+  ScopedTempDir dir;
+  const std::string config_path = (dir.path() / "bridge.toml").string();
+  const std::string log_path = (dir.path() / "bridge.tlog").string();
+  WriteTextFile(config_path, kTrustToml);
+  const std::string executable = HardwareNodeExecutable();
+  ASSERT_FALSE(executable.empty());
   // Keep both ephemeral ports reserved until their respective owners open.
   // Fixed ports collide when Bazel runs repetitions concurrently.
   uint16_t gateway_port = 0;
@@ -746,27 +804,16 @@ TEST(HardwareNodeTest, LogOptionRecordsSentCommandsAndReceivedStates) {
 // answers, so the launcher's --describe-only probe without --sim works.
 // REQ-SAFE-40
 TEST(HardwareNodeTest, ASimulationOnlyConfigRunsOnlyWithSim) {
-  const std::string base = ::testing::TempDir() + "simulation_only";
-  const std::string deployable_path = base + "_deployable.toml";
-  const std::string config_path = base + ".toml";
-  {
-    std::ofstream file(deployable_path);
-    file << kTrustToml;
-  }
-  {
-    std::ofstream file(config_path);
-    file << "include = \""
-         << std::filesystem::path(deployable_path).filename().string()
-         << "\"\n[robot]\nsimulation_only = true\n";
-  }
-  std::string error;
-  std::unique_ptr<rules_cc::cc::runfiles::Runfiles> runfiles(
-      rules_cc::cc::runfiles::Runfiles::CreateForTest(BAZEL_CURRENT_REPOSITORY,
-                                                      &error));
-  ASSERT_TRUE(runfiles) << error;
-  const char* executable_path = std::getenv("HARDWARE_NODE");
-  ASSERT_NE(executable_path, nullptr);
-  const auto executable = runfiles->Rlocation(executable_path);
+  ScopedTempDir dir;
+  const auto deployable_path = dir.path() / "simulation_only_deployable.toml";
+  const std::string config_path =
+      (dir.path() / "simulation_only.toml").string();
+  WriteTextFile(deployable_path, kTrustToml);
+  WriteTextFile(config_path, "include = \"" +
+                                 deployable_path.filename().string() +
+                                 "\"\n[robot]\nsimulation_only = true\n");
+  const std::string executable = HardwareNodeExecutable();
+  ASSERT_FALSE(executable.empty());
   // Runs hardware_node with `args`, its stdout and stderr in `output_path`,
   // and returns its exit status, or -1 if it did not exit.
   const auto run = [&executable](const std::vector<std::string>& args,
@@ -792,10 +839,6 @@ TEST(HardwareNodeTest, ASimulationOnlyConfigRunsOnlyWithSim) {
     if (waitpid(child, &status, 0) != child || !WIFEXITED(status)) return -1;
     return WEXITSTATUS(status);
   };
-  const auto read = [](const std::string& path) {
-    std::ifstream file(path);
-    return std::string{std::istreambuf_iterator<char>(file), {}};
-  };
 
   // The controller's end: a bound loopback socket the bridge would send its
   // probes and configuration to. The bridge's own port stays reserved
@@ -816,14 +859,14 @@ TEST(HardwareNodeTest, ASimulationOnlyConfigRunsOnlyWithSim) {
 
   // --duration-s bounds a bridge that wrongly runs: it then exits 0 after
   // sending to the gateway, instead of hanging the test.
-  const std::string run_output = base + "_run.txt";
+  const std::string run_output = (dir.path() / "run.txt").string();
   EXPECT_EQ(run({"--config", config_path, "--remote", "127.0.0.1",
                  "--remote-port", std::to_string(gateway_port), "--local-port",
                  std::to_string(node_port), "--duration-s", "1"},
                 run_output),
             1);
   Release(node_reservation);
-  const std::string message = read(run_output);
+  const std::string message = ReadTextFile(run_output);
   EXPECT_NE(message.find(config_path + " sets [robot] simulation_only = true; "
                                        "hardware_node runs it only with --sim"),
             std::string::npos)
@@ -834,12 +877,12 @@ TEST(HardwareNodeTest, ASimulationOnlyConfigRunsOnlyWithSim) {
   EXPECT_EQ(gateway.TryReceive(&frame), protocol::UdpStatus::kWouldBlock)
       << "the bridge sent a frame to the controller";
 
-  const std::string describe_output = base + "_describe.json";
+  const std::string describe_output = (dir.path() / "describe.json").string();
   EXPECT_EQ(run({"--config", config_path, "--describe"}, describe_output), 0)
-      << read(describe_output);
-  EXPECT_NE(read(describe_output).find("\"describe_version\""),
+      << ReadTextFile(describe_output);
+  EXPECT_NE(ReadTextFile(describe_output).find("\"describe_version\""),
             std::string::npos)
-      << read(describe_output);
+      << ReadTextFile(describe_output);
 }
 
 // REQ-OPS-14: replaying a session into a node that did not watch /hw/state
@@ -849,11 +892,8 @@ TEST(HardwareNodeTest, ASimulationOnlyConfigRunsOnlyWithSim) {
 // --log and the log of one live reader, written as a node's loop writes it.
 TEST(HardwareNodeTest, ReplayFeedsEachPublishedStateOnceAsReadersSawIt) {
   constexpr uint64_t kSession = 41;
-  const std::filesystem::path session = ::testing::TempDir() +
-                                        "/bridge_replay_session_" +
-                                        std::to_string(::getpid());
-  std::filesystem::remove_all(session);
-  std::filesystem::create_directories(session);
+  ScopedTempDir dir;
+  const std::filesystem::path& session = dir.path();
   auto cfg = config::ParseRobotConfigString(kTrustToml);
   Link link;
   ASSERT_TRUE(link.Open(cfg, true, (session / "hardware_node.tlog").string(),
@@ -967,22 +1007,7 @@ TEST(HardwareNodeTest, PublishesBridgeStatus) {
   const uint64_t config_id = NodeConfigId(cfg);
 
   // The RoboRIO acknowledges this configuration.
-  ConfigAckPayload ack{};
-  ack.config_id = config_id;
-  std::array<uint8_t, sizeof(ConfigAckPayload)> ack_bytes{};
-  ASSERT_EQ(EncodeConfigAck(ack, ack_bytes), sizeof(ConfigAckPayload));
-  ASSERT_EQ(gateway.SendFrame(protocol::FrameType::kHardwareConfigAck, 1,
-                              999500, ack_bytes.data(), ack_bytes.size()),
-            protocol::UdpStatus::kOk);
-  // The first tick sent to the gateway port before anything was bound there,
-  // so the socket may first be readable for that error alone: tick until the
-  // ACK has been read. Each wait is bounded; with no ACK accepted the last one
-  // times out.
-  while (!node.is_configured()) {
-    ASSERT_TRUE(DatagramQueued(node)) << "no config ACK configured the bridge";
-    node.Tick(999500);
-  }
-  ASSERT_TRUE(node.is_configured());
+  AcknowledgeConfig(node, gateway, config_id, 999500);
   EXPECT_TRUE(node.Status(999500).configured());
 
   // State age runs on the bridge clock from the frame's receipt.
@@ -1036,8 +1061,8 @@ TEST(HardwareNodeTest, PublishesBridgeStatus) {
 // manifest's version, the launcher's).
 // REQ-OPS-51
 TEST(HardwareNodeTest, TheFirstTickLogsTheBridgesProtocol) {
-  const std::string log_path = ::testing::TempDir() + "/bridge_first_tick_" +
-                               std::to_string(::getpid()) + ".tlog";
+  ScopedTempDir dir;
+  const std::string log_path = (dir.path() / "bridge_first_tick.tlog").string();
   auto cfg = config::ParseRobotConfigString(kTrustToml);
   Link link;
   ASSERT_TRUE(link.Open(cfg, true, log_path, 43));
@@ -1068,7 +1093,6 @@ TEST(HardwareNodeTest, TheFirstTickLogsTheBridgesProtocol) {
     versions.push_back(status.protocol_version_id());
   }
   EXPECT_EQ(versions, std::vector<uint16_t>{protocol::kProtocolVersion});
-  std::filesystem::remove(log_path);
 }
 
 // REQ-OPS-20: /hw/status.configured is the current gateway boot's
@@ -1085,17 +1109,11 @@ TEST(HardwareNodeTest, ConfiguredDropsOnGatewayRebootUntilAcknowledged) {
   HardwareNode& node = link.node.value();
   protocol::RuntimeUdpPeer& gateway = link.gateway;
   const uint64_t config_id = NodeConfigId(cfg);
-  ConfigAckPayload ack{};
-  ack.config_id = config_id;
-  ack.status = ConfigAckStatus::kOk;
-  std::array<uint8_t, 128> ack_bytes{};
-  const auto ack_size = EncodeConfigAck(ack, ack_bytes);
   // Only Tick reads the socket, so the ack crosses real loopback; WaitFor's
   // 10 s deadline bounds a hang only (docs/TESTING.md §6).
   const auto acknowledge = [&](uint64_t now_us) {
-    return gateway.SendFrame(protocol::FrameType::kHardwareConfigAck, 0, now_us,
-                             ack_bytes.data(),
-                             ack_size) == protocol::UdpStatus::kOk &&
+    return SendConfigAckFrame(gateway, config_id, now_us, ConfigAckStatus::kOk,
+                              0) &&
            WaitFor([&] {
              node.Tick(now_us);
              return node.is_configured();
@@ -1299,35 +1317,22 @@ TEST(HardwareNodeTest, FailedConfigPushBacksOffWithoutStoppingCommands) {
   const auto id = NodeConfigId(cfg);
   uint64_t now = 1000000;
   ASSERT_TRUE(InjectState(node, gateway, TrustState(id, 11, 1, now), now));
-  const auto drain_configs = [&] {
-    unsigned count = 0;
-    protocol::DecodedFrame frame;
-    while (gateway.TryReceive(&frame) == protocol::UdpStatus::kOk)
-      count += frame.header.type == protocol::FrameType::kHardwareConfig;
-    return count;
-  };
   ASSERT_EQ(ReceiveConfigs(gateway), 1u);
   ipc::Publisher<Packet> pub{RequestTopic("drivetrain")};
   for (uint64_t delay :
        {100000u, 200000u, 400000u, 800000u, 1600000u, 2000000u, 2000000u}) {
-    ConfigAckPayload ack{};
-    ack.config_id = id;
-    ack.status = ConfigAckStatus::kBackendFailed;
-    std::array<uint8_t, 128> bytes{};
-    const auto size = EncodeConfigAck(ack, bytes);
-    ASSERT_EQ(gateway.SendFrame(protocol::FrameType::kHardwareConfigAck, 0, now,
-                                bytes.data(), size),
-              protocol::UdpStatus::kOk);
+    ASSERT_TRUE(SendConfigAckFrame(gateway, id, now,
+                                   ConfigAckStatus::kBackendFailed, 0));
     // The following state is an in-order receive barrier for the ACK: unlike
     // sleeping, InjectState proves Tick consumed the preceding datagram.
     ASSERT_TRUE(
         InjectState(node, gateway, TrustState(id, 11, 1, now + 1), now));
-    EXPECT_EQ(drain_configs(), 0u);
+    EXPECT_EQ(DrainConfigFrames(gateway), 0u);
     const auto before = node.commands_sent();
     ASSERT_TRUE(InjectState(node, gateway,
                             TrustState(id, 11, 1, now + delay - 1),
                             now + delay - 1));
-    EXPECT_EQ(drain_configs(), 0u);
+    EXPECT_EQ(DrainConfigFrames(gateway), 0u);
     Command request{};
     request.config_id = id;
     request.boot_id = 11;
@@ -1340,7 +1345,7 @@ TEST(HardwareNodeTest, FailedConfigPushBacksOffWithoutStoppingCommands) {
     node.Tick(now + delay - 1);
     EXPECT_GT(node.commands_sent(), before);
     EXPECT_EQ(node.current_command().motors[0].mode, Mode::kDutyCycle);
-    EXPECT_EQ(drain_configs(), 0u);
+    EXPECT_EQ(DrainConfigFrames(gateway), 0u);
     now += delay;
     ASSERT_TRUE(InjectState(node, gateway, TrustState(id, 11, 1, now), now));
     ASSERT_EQ(ReceiveConfigs(gateway), 1u);
@@ -1358,7 +1363,7 @@ TEST(HardwareNodeTest, FailedConfigPushBacksOffWithoutStoppingCommands) {
   ASSERT_TRUE(InjectState(node, gateway,
                           TrustState(id, 12, 1, reboot_sample_us + 49'999),
                           now + 49'999));
-  EXPECT_EQ(drain_configs(), 0u);
+  EXPECT_EQ(DrainConfigFrames(gateway), 0u);
   ASSERT_TRUE(InjectState(node, gateway,
                           TrustState(id, 12, 1, reboot_sample_us + 50'000),
                           now + 50'000));
@@ -1376,20 +1381,13 @@ TEST(HardwareNodeTest, LostConfigPushRetriesAt50MsWithoutStoppingCommands) {
   const auto id = NodeConfigId(cfg);
   uint64_t now = 1'000'000;
   ASSERT_TRUE(InjectState(node, gateway, TrustState(id, 11, 1, now), now));
-  const auto drain_configs = [&] {
-    unsigned count = 0;
-    protocol::DecodedFrame frame;
-    while (gateway.TryReceive(&frame) == protocol::UdpStatus::kOk)
-      count += frame.header.type == protocol::FrameType::kHardwareConfig;
-    return count;
-  };
   ASSERT_EQ(ReceiveConfigs(gateway), 1u);
 
   ipc::Publisher<Packet> pub{RequestTopic("drivetrain")};
   const auto before = node.commands_sent();
   ASSERT_TRUE(InjectState(node, gateway, TrustState(id, 11, 1, now + 49'999),
                           now + 49'999));
-  EXPECT_EQ(drain_configs(), 0u);
+  EXPECT_EQ(DrainConfigFrames(gateway), 0u);
   Command request{};
   request.config_id = id;
   request.boot_id = 11;
@@ -1402,7 +1400,7 @@ TEST(HardwareNodeTest, LostConfigPushRetriesAt50MsWithoutStoppingCommands) {
   node.Tick(now + 49'999);
   EXPECT_GT(node.commands_sent(), before);
   EXPECT_EQ(node.current_command().motors[0].mode, Mode::kDutyCycle);
-  EXPECT_EQ(drain_configs(), 0u);
+  EXPECT_EQ(DrainConfigFrames(gateway), 0u);
 
   ASSERT_TRUE(InjectState(node, gateway, TrustState(id, 11, 1, now + 50'000),
                           now + 50'000));
@@ -1750,13 +1748,7 @@ TEST(HardwareNodeTest, AnArmThatNeverCatchesUpCannotSpinTheLoop) {
   EXPECT_EQ(node.wakeups().stalled_arms, 3u) << "intake stalled again";
 
   node.PublishIntrospection();
-  std::optional<introspect::NodeSnapshot> bridge;
-  for (auto& row : reader->nodes()) {
-    if (row.name == kNodeName &&
-        row.pid == static_cast<std::uint64_t>(getpid()) &&
-        (!bridge || row.generation > bridge->generation))
-      bridge = std::move(row);
-  }
+  const auto bridge = LatestBridgeRow(*reader);
   ASSERT_TRUE(bridge.has_value());
   EXPECT_EQ(bridge->delivery_loss().stalled_arms, 3u);
 }
@@ -1811,13 +1803,7 @@ TEST(HardwareNodeTest, StalledRequestArmTripsUnderSteadyUdpTraffic) {
   EXPECT_EQ(node.wakeups().stalled_arms, 2u);
 
   node.PublishIntrospection();
-  std::optional<introspect::NodeSnapshot> bridge;
-  for (auto& row : reader->nodes()) {
-    if (row.name == kNodeName &&
-        row.pid == static_cast<std::uint64_t>(getpid()) &&
-        (!bridge || row.generation > bridge->generation))
-      bridge = std::move(row);
-  }
+  const auto bridge = LatestBridgeRow(*reader);
   ASSERT_TRUE(bridge.has_value());
   EXPECT_EQ(bridge->delivery_loss().stalled_arms, 2u);
 }
@@ -2089,34 +2075,19 @@ TEST(HardwareNodeTest, ASocketThatSendsButNeverHearsKeepsTheReopenLimit) {
     node.Tick(now_us);
   }
   const std::string text = ::testing::internal::GetCapturedStderr();
-  std::size_t lines = 0;
-  for (std::size_t at = text.find("UDP socket to the gateway");
-       at != std::string::npos;
-       at = text.find("UDP socket to the gateway", at + 1)) {
-    ++lines;
-  }
   // Every send succeeded (the probe and its retries); every receive failed.
   EXPECT_EQ(node.socket_counters().send_failures, 0u);
   EXPECT_GE(node.socket_counters().recv_failures, 10u);
   EXPECT_EQ(node.socket_counters().reopen_attempts, 10u);
   EXPECT_EQ(node.socket_counters().reopens, 10u);
-  EXPECT_EQ(lines, 1u) << text;
+  EXPECT_EQ(CountOccurrences(text, "UDP socket to the gateway"), 1u) << text;
 }
 
 // This process's bridge row's heartbeat in the live registry, which a
 // liveness sample stamps; 0 while it has no row.
 std::int64_t BridgeHeartbeat(const introspect::RegistryReader& reader) {
-  std::int64_t heartbeat_ns = 0;
-  std::uint64_t generation = 0;
-  for (const auto& row : reader.nodes()) {
-    if (row.name != kNodeName ||
-        row.pid != static_cast<std::uint64_t>(getpid()) ||
-        row.generation < generation)
-      continue;
-    generation = row.generation;
-    heartbeat_ns = row.heartbeat_monotonic_ns;
-  }
-  return heartbeat_ns;
+  const auto row = LatestBridgeRow(reader);
+  return row ? row->heartbeat_monotonic_ns : 0;
 }
 
 }  // namespace
@@ -2131,17 +2102,8 @@ namespace {
 // Whether this process's newest bridge row in the live registry has
 // kFlagLogGap.
 bool BridgeHasLogGap(const introspect::RegistryReader& reader) {
-  bool gap = false;
-  std::uint64_t generation = 0;
-  for (const auto& row : reader.nodes()) {
-    if (row.name != kNodeName ||
-        row.pid != static_cast<std::uint64_t>(getpid()) ||
-        row.generation < generation)
-      continue;
-    generation = row.generation;
-    gap = row.log_gap();
-  }
-  return gap;
+  const auto row = LatestBridgeRow(reader);
+  return row && row->log_gap();
 }
 
 // A bridge with a --log whose writer is held before its first write, so
@@ -2206,8 +2168,8 @@ bool PassUntilTheRowShowsAGap(HardwareNode& node, uint64_t start_us,
 // REQ-OPS-52
 TEST(HardwareNodeTest, ItsRowHasTheLogGapBitAsTheGapOpens) {
   auto cfg = config::ParseRobotConfigString(kTrustToml);
-  const std::string log_path = ::testing::TempDir() + "/bridge_row_gap_" +
-                               std::to_string(getpid()) + ".tlog";
+  ScopedTempDir dir;
+  const std::string log_path = (dir.path() / "bridge_row_gap.tlog").string();
   Link link;  // destroyed after `held` lets its writer go
   HeldBridgeLog held;
   ASSERT_TRUE(link.Open(cfg, true, log_path, 51));
@@ -2217,7 +2179,6 @@ TEST(HardwareNodeTest, ItsRowHasTheLogGapBitAsTheGapOpens) {
       << "no kFlagLogGap in the bridge's row once its pool filled";
   held.Release();
   link.node.reset();
-  std::filesystem::remove(log_path);
 }
 
 // A bridge run whose own --log has a gap exits 1 when stopped, as a node
@@ -2227,8 +2188,8 @@ TEST(HardwareNodeTest, ItsRowHasTheLogGapBitAsTheGapOpens) {
 // REQ-OPS-52
 TEST(HardwareNodeTest, ARunWhoseOwnLogHasAGapExits1) {
   auto cfg = config::ParseRobotConfigString(kTrustToml);
-  const std::string log_path = ::testing::TempDir() + "/bridge_exit_gap_" +
-                               std::to_string(getpid()) + ".tlog";
+  ScopedTempDir dir;
+  const std::string log_path = (dir.path() / "bridge_exit_gap.tlog").string();
   Link link;  // destroyed after `held` lets its writer go
   HeldBridgeLog held;
   ASSERT_TRUE(link.Open(cfg, true, log_path, 52));
@@ -2238,15 +2199,10 @@ TEST(HardwareNodeTest, ARunWhoseOwnLogHasAGapExits1) {
   held.Release();
   // Stopped before its first wait: it exits through the summary at once,
   // having reached no duration of its own.
-  process::stop_requested.store(true);
-  ::testing::internal::CaptureStdout();
-  const int status = link.node->Run();
-  const std::string output = ::testing::internal::GetCapturedStdout();
-  process::stop_requested.store(false);
+  const auto [status, output] = RunStoppedCapturingStdout(*link.node);
   EXPECT_EQ(status, 1) << output;
   EXPECT_NE(output.find("recording_gaps=1 "), std::string::npos) << output;
   link.node.reset();
-  std::filesystem::remove(log_path);
 }
 
 // The bridge's loop picks the highest tier itself, above every control
@@ -2266,27 +2222,16 @@ TEST(HardwareNodeTest, RunReportsTheBridgeLoopTierInItsRow) {
       previous == nullptr ? std::nullopt : std::optional<std::string>{previous};
   ::setenv("TALOS_REALTIME", "0", 1);
   // Stopped before its first wait: Run() reports its tier and returns.
-  process::stop_requested.store(true);
-  ::testing::internal::CaptureStdout();
-  link.node->Run();
-  ::testing::internal::GetCapturedStdout();
-  process::stop_requested.store(false);
+  (void)RunStoppedCapturingStdout(*link.node);
   if (saved) {
     ::setenv("TALOS_REALTIME", saved->c_str(), 1);
   } else {
     ::unsetenv("TALOS_REALTIME");
   }
 
-  std::optional<process::RealtimeOutcome> realtime;
-  std::uint64_t generation = 0;
-  for (const auto& row : reader->nodes()) {
-    if (row.name != kNodeName ||
-        row.pid != static_cast<std::uint64_t>(getpid()) ||
-        row.generation < generation)
-      continue;
-    generation = row.generation;
-    realtime = row.realtime();
-  }
+  const auto bridge = LatestBridgeRow(*reader);
+  ASSERT_TRUE(bridge.has_value());
+  const auto realtime = bridge->realtime();
   ASSERT_TRUE(realtime.has_value());
   EXPECT_EQ(realtime->tier, process::LoopTier::kBridge);
   EXPECT_FALSE(realtime->requested);
@@ -2391,13 +2336,8 @@ TEST(HardwareNodeTest, SteadyStateTickDoesNotAllocate) {
   State state = TrustState(config_id, 11, 1, now_us - kBehindUs);
   ASSERT_TRUE(InjectState(node, gateway, state, now_us));
   ASSERT_GE(ReceiveConfigs(gateway), 1u);
-  ConfigAckPayload ack{};
-  ack.config_id = config_id;
-  std::array<uint8_t, 128> ack_bytes{};
-  const auto ack_size = EncodeConfigAck(ack, ack_bytes);
-  ASSERT_EQ(gateway.SendFrame(protocol::FrameType::kHardwareConfigAck, 0,
-                              now_us, ack_bytes.data(), ack_size),
-            protocol::UdpStatus::kOk);
+  ASSERT_TRUE(
+      SendConfigAckFrame(gateway, config_id, now_us, ConfigAckStatus::kOk, 0));
 
   ipc::Publisher<Packet> drive_pub{RequestTopic("drivetrain")};
   ipc::Publisher<Packet> intake_pub{RequestTopic("intake")};
@@ -2479,9 +2419,9 @@ TEST(HardwareNodeTest, SteadyStateTickDoesNotAllocate) {
 // SendToGateway succeeds, so IPC observers and the event log match what
 // actually left on the wire.
 TEST(HardwareNodeTest, FailedCommandSendIsNotPublishedOrLogged) {
-  const std::string log_path = ::testing::TempDir() + "/bridge_failed_send_" +
-                               std::to_string(getpid()) + ".tlog";
-  std::filesystem::remove(log_path);
+  ScopedTempDir dir;
+  const std::string log_path =
+      (dir.path() / "bridge_failed_send.tlog").string();
   auto cfg = config::ParseRobotConfigString(kTrustToml);
   Link link;
   ASSERT_TRUE(link.Open(cfg, true, log_path, 61));
@@ -2522,7 +2462,6 @@ TEST(HardwareNodeTest, FailedCommandSendIsNotPublishedOrLogged) {
     }
   }
   EXPECT_EQ(logged_commands, 1u);
-  std::filesystem::remove(log_path);
 }
 
 // REQ-RT-22 (TODO.md RT-28): the exit summary prints UDP transport loss and
@@ -2535,44 +2474,19 @@ TEST(HardwareNodeTest, ExitSummaryReportsUdpGapsDecodeFailuresAndWouldBlock) {
 
   // Send seq 1, a corrupt frame (decode failure), then seq 5 (gap of 3) over
   // the connected gateway socket so the bridge accepts them.
-  auto send_raw_seq = [&](uint64_t seq) {
-    std::array<uint8_t, protocol::kFrameHeaderSize> buf{};
-    const std::size_t n = protocol::EncodeFrame(
-        protocol::FrameType::kClockProbe, protocol::kFlagNone, seq, seq * 1000,
-        nullptr, 0, buf.data(), buf.size());
-    ASSERT_EQ(::send(link.gateway.NativeFd(), buf.data(), n, 0),
-              static_cast<ssize_t>(n));
-  };
-
-  // Deliver each datagram and drain it before sending the next so macOS
-  // loopback delivery of later datagrams cannot lag behind the first
-  // DatagramQueued() wake.
   uint64_t now_us = 1'000'000;
-  auto deliver = [&](auto&& send_one) {
-    send_one();
-    for (;;) {
-      ASSERT_TRUE(DatagramQueued(node));
-      const bool had_bytes = QueuedBytes(node) > 0;
-      now_us += 1'000;
-      node.Tick(now_us);
-      if (had_bytes && QueuedBytes(node) == 0) break;
-    }
-  };
-
-  deliver([&] { send_raw_seq(1); });
+  DeliverRawDatagram(node, now_us, 1'000,
+                     [&] { SendRawClockProbeSeq(link.gateway, 1); });
   const uint8_t garbage[] = {0xDE, 0xAD, 0xBE, 0xEF};
-  deliver([&] {
+  DeliverRawDatagram(node, now_us, 1'000, [&] {
     ASSERT_EQ(::send(link.gateway.NativeFd(), garbage, sizeof(garbage), 0),
               static_cast<ssize_t>(sizeof(garbage)));
   });
-  deliver([&] { send_raw_seq(5); });
+  DeliverRawDatagram(node, now_us, 1'000,
+                     [&] { SendRawClockProbeSeq(link.gateway, 5); });
 
-  process::stop_requested.store(true);
-  ::testing::internal::CaptureStdout();
-  static_cast<void>(node.Run());
-  const std::string output = ::testing::internal::GetCapturedStdout();
-  process::stop_requested.store(false);
-
+  const auto [exit_code, output] = RunStoppedCapturingStdout(node);
+  static_cast<void>(exit_code);
   EXPECT_NE(output.find("sequence_gaps=3"), std::string::npos) << output;
   EXPECT_NE(output.find("decode_failures=1"), std::string::npos) << output;
   EXPECT_NE(output.find("send_would_block=0"), std::string::npos) << output;
@@ -2591,19 +2505,7 @@ TEST(HardwareNodeTest, ExitSummaryReportsOwnerTimeoutEpisodes) {
   HardwareNode& node = link.node.value();
 
   constexpr uint64_t kStartUs = 1'000'000;
-  ConfigAckPayload ack{};
-  ack.config_id = config_id;
-  ack.status = ConfigAckStatus::kOk;
-  std::array<uint8_t, sizeof(ConfigAckPayload)> ack_bytes{};
-  ASSERT_EQ(EncodeConfigAck(ack, ack_bytes), sizeof(ConfigAckPayload));
-  ASSERT_EQ(link.gateway.SendFrame(protocol::FrameType::kHardwareConfigAck, 1,
-                                   kStartUs - 500, ack_bytes.data(),
-                                   ack_bytes.size()),
-            protocol::UdpStatus::kOk);
-  while (!node.is_configured()) {
-    ASSERT_TRUE(DatagramQueued(node)) << "no config ACK configured the bridge";
-    node.Tick(kStartUs - 500);
-  }
+  AcknowledgeConfig(node, link.gateway, config_id, kStartUs - 500);
   ASSERT_TRUE(InjectState(node, link.gateway,
                           TrustState(config_id, 11, 1, 1000), kStartUs));
 
@@ -2644,27 +2546,7 @@ TEST(HardwareNodeTest, ExitSummaryReportsOwnerTimeoutEpisodes) {
   ASSERT_FALSE(node.is_subsystem_timed_out("intake"));
   ASSERT_EQ(node.owner_timeouts("intake"), 2u);
 
-  struct RunStopGuard {
-    bool capturing{false};
-    ~RunStopGuard() {
-      if (capturing) (void)::testing::internal::GetCapturedStdout();
-      process::stop_requested.store(false);
-      static_cast<void>(process::ConsumeStopWake());
-    }
-    RunStopGuard() = default;
-    RunStopGuard(const RunStopGuard&) = delete;
-    RunStopGuard& operator=(const RunStopGuard&) = delete;
-  };
-  RunStopGuard guard;
-  process::stop_requested.store(true);
-  ::testing::internal::CaptureStdout();
-  guard.capturing = true;
-  const int exit_code = node.Run();
-  guard.capturing = false;
-  const std::string output = ::testing::internal::GetCapturedStdout();
-  process::stop_requested.store(false);
-  static_cast<void>(process::ConsumeStopWake());
-
+  const auto [exit_code, output] = RunStoppedCapturingStdout(node);
   EXPECT_EQ(exit_code, 0) << output;
   EXPECT_NE(
       output.find(
@@ -2707,35 +2589,16 @@ TEST(HardwareNodeTest, BridgeStatusReportsUdpSocketAndStateLossCounters) {
   ASSERT_EQ(node.socket_counters().reopens, 1u);
 
   // 2. Send seq 1, a corrupt frame (decode failure), then seq 6 (gap of 4).
-  auto send_raw_seq = [&](uint64_t seq) {
-    std::array<uint8_t, protocol::kFrameHeaderSize> buf{};
-    const std::size_t n = protocol::EncodeFrame(
-        protocol::FrameType::kClockProbe, protocol::kFlagNone, seq, seq * 1000,
-        nullptr, 0, buf.data(), buf.size());
-    ASSERT_EQ(::send(link.gateway.NativeFd(), buf.data(), n, 0),
-              static_cast<ssize_t>(n));
-  };
-  // Deliver each datagram and drain it before sending the next so macOS
-  // loopback delivery of later datagrams cannot lag behind the first
-  // DatagramQueued() wake.
   uint64_t now_us = 1'220'000;
-  auto deliver = [&](auto&& send_one) {
-    send_one();
-    for (;;) {
-      ASSERT_TRUE(DatagramQueued(node));
-      const bool had_bytes = QueuedBytes(node) > 0;
-      now_us += 5'000;
-      node.Tick(now_us);
-      if (had_bytes && QueuedBytes(node) == 0) break;
-    }
-  };
-  deliver([&] { send_raw_seq(1); });
+  DeliverRawDatagram(node, now_us, 5'000,
+                     [&] { SendRawClockProbeSeq(link.gateway, 1); });
   const uint8_t garbage[] = {0xDE, 0xAD, 0xBE, 0xEF};
-  deliver([&] {
+  DeliverRawDatagram(node, now_us, 5'000, [&] {
     ASSERT_EQ(::send(link.gateway.NativeFd(), garbage, sizeof(garbage), 0),
               static_cast<ssize_t>(sizeof(garbage)));
   });
-  deliver([&] { send_raw_seq(6); });
+  DeliverRawDatagram(node, now_us, 5'000,
+                     [&] { SendRawClockProbeSeq(link.gateway, 6); });
 
   // Ensure a fresh /hw/status publication after draining.
   now_us += 20'000;
@@ -3144,19 +3007,7 @@ TEST(HardwareNodeTest, FarFutureStateSampleTimeIsIgnoredWithoutLockingOutBoot) {
 
   // Acknowledge config and establish active driving on boot 11.
   constexpr uint64_t kStartUs = 1'000'000;
-  ConfigAckPayload ack{};
-  ack.config_id = config_id;
-  ack.status = ConfigAckStatus::kOk;
-  std::array<uint8_t, sizeof(ConfigAckPayload)> ack_bytes{};
-  ASSERT_EQ(EncodeConfigAck(ack, ack_bytes), sizeof(ConfigAckPayload));
-  ASSERT_EQ(link.gateway.SendFrame(protocol::FrameType::kHardwareConfigAck, 1,
-                                   kStartUs - 500, ack_bytes.data(),
-                                   ack_bytes.size()),
-            protocol::UdpStatus::kOk);
-  while (!node.is_configured()) {
-    ASSERT_TRUE(DatagramQueued(node)) << "no config ACK configured the bridge";
-    node.Tick(kStartUs - 500);
-  }
+  AcknowledgeConfig(node, link.gateway, config_id, kStartUs - 500);
 
   ASSERT_TRUE(InjectState(node, link.gateway,
                           TrustState(config_id, 11, 1, 1'000), kStartUs));
@@ -3367,19 +3218,7 @@ TEST(HardwareNodeTest,
 
   // Configure bridge and establish boot 11.
   constexpr uint64_t kStartUs = 1'000'000;
-  ConfigAckPayload ack{};
-  ack.config_id = config_id;
-  ack.status = ConfigAckStatus::kOk;
-  std::array<uint8_t, sizeof(ConfigAckPayload)> ack_bytes{};
-  ASSERT_EQ(EncodeConfigAck(ack, ack_bytes), sizeof(ConfigAckPayload));
-  ASSERT_EQ(link.gateway.SendFrame(protocol::FrameType::kHardwareConfigAck, 1,
-                                   kStartUs - 500, ack_bytes.data(),
-                                   ack_bytes.size()),
-            protocol::UdpStatus::kOk);
-  while (!node.is_configured()) {
-    ASSERT_TRUE(DatagramQueued(node)) << "no config ACK configured the bridge";
-    node.Tick(kStartUs - 500);
-  }
+  AcknowledgeConfig(node, link.gateway, config_id, kStartUs - 500);
   ASSERT_TRUE(InjectState(node, link.gateway,
                           TrustState(config_id, 11, 1, 1'000'000), kStartUs));
   ASSERT_TRUE(state_sub.read().has_value());
@@ -3445,14 +3284,7 @@ TEST(HardwareNodeTest,
   ASSERT_TRUE(Decode(entered_pkt->bytes(), decoded12));
   EXPECT_EQ(decoded12.boot_id, 12u);
   // Re-ACK config for the new boot so the bridge is configured on boot 12.
-  ASSERT_EQ(link.gateway.SendFrame(protocol::FrameType::kHardwareConfigAck, 2,
-                                   live1_now + 100, ack_bytes.data(),
-                                   ack_bytes.size()),
-            protocol::UdpStatus::kOk);
-  while (!node.is_configured()) {
-    ASSERT_TRUE(DatagramQueued(node));
-    node.Tick(live1_now + 100);
-  }
+  AcknowledgeConfig(node, link.gateway, config_id, live1_now + 100, /*seq=*/2);
   const uint64_t live2_now = boot12_receipt_base + 10'000;
   ASSERT_TRUE(InjectState(node, link.gateway,
                           TrustState(config_id, 12, 1, 13'010'000), live2_now));

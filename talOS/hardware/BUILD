@@ -219,6 +219,7 @@ cc_test(
     deps = [
         ":gateway_test_support",
         ":hardware",
+        "//talOS/process:test_support",
         "//talOS/protocol",
         "@googletest//:gtest_main",
     ],

@@ -28,6 +28,7 @@
 #include "talOS/node/access.h"
 #include "talOS/node/sim_access.h"
 #include "talOS/node/testing.h"
+#include "talOS/process/test_support.h"
 #include "target_test/target_test_message_generated.h"
 
 namespace talos {
@@ -41,6 +42,7 @@ using testing::PublishTarget;
 using testing::ReleaseTarget;
 using testing::Sim;
 using testing::SimHardware;
+using testing::ThrowsContaining;
 namespace ds = driver_station;
 
 // A double-aligned message and a 4-byte one, so both alignments run
@@ -89,6 +91,84 @@ struct Consumer {
 
 constexpr std::uint32_t kTeleop = ds::kEnabled | ds::kTeleop;
 constexpr std::uint32_t kAuto = ds::kEnabled | ds::kAutonomous;
+
+struct EmptyNode {
+  explicit EmptyNode(Node&) {}
+};
+
+void StartTeleop(Sim& sim, SimHardware& hw,
+                 std::chrono::milliseconds step = 10ms) {
+  hw.enable();
+  hw.set_driver_station(DsPacket(kTeleop));
+  sim.step(step);
+}
+
+void PublishState(Sim& sim, const hardware::State& state) {
+  hardware::Packet packet{};
+  packet.size =
+      static_cast<std::uint32_t>(hardware::Encode(state, packet.data));
+  sim.publish(hardware::kStateTopic, packet);
+}
+
+void PublishDs(Sim& sim, const ds::DriverStationData& data) {
+  hardware::Packet packet{};
+  packet.size = static_cast<std::uint32_t>(ds::Encode(data, packet.data));
+  sim.publish(hardware::kDriverStationTopic, packet);
+}
+
+std::optional<hardware::State> LatestState(const Sim& sim) {
+  const auto pkt = sim.latest<hardware::Packet>(hardware::kStateTopic);
+  hardware::State state{};
+  if (!pkt || !hardware::Decode(pkt->bytes(), state)) return std::nullopt;
+  return state;
+}
+
+std::optional<ds::DriverStationData> LatestDs(const Sim& sim) {
+  const auto pkt = sim.latest<hardware::Packet>(hardware::kDriverStationTopic);
+  ds::DriverStationData data{};
+  if (!pkt || !ds::Decode(pkt->bytes(), data)) return std::nullopt;
+  return data;
+}
+
+ds::DriverStationData ButtonDs(std::uint32_t flags, bool held,
+                               std::optional<float> axis0 = std::nullopt) {
+  auto data = DsPacket(flags);
+  data.joysticks[0].connected = true;
+  data.joysticks[0].button_count = 1;
+  data.joysticks[0].buttons = held ? 1u : 0u;
+  if (axis0.has_value()) {
+    data.joysticks[0].axis_count = 1;
+    data.joysticks[0].axes[0] = *axis0;
+  }
+  return data;
+}
+
+template <class Fn>
+bool ThrowsLogicError(Fn&& fn) {
+  try {
+    fn();
+    return false;
+  } catch (const std::logic_error&) {
+    return true;
+  }
+}
+
+template <class Fn>
+bool ThrowsLogicErrorOffThread(Fn&& fn) {
+  bool refused = false;
+  std::thread worker{[&] { refused = ThrowsLogicError(fn); }};
+  worker.join();
+  return refused;
+}
+
+std::size_t CountOccurrences(std::string_view hay, std::string_view needle) {
+  std::size_t count = 0;
+  for (std::size_t at = hay.find(needle); at != std::string_view::npos;
+       at = hay.find(needle, at + 1)) {
+    ++count;
+  }
+  return count;
+}
 
 class TargetTest : public ::testing::Test {
  protected:
@@ -177,9 +257,7 @@ TEST(Target,
   sim.add<PausableProducer>("wrist");
   sim.add<ActuatingConsumer>("lift");
   SimHardware hw{sim};
-  hw.enable();
-  hw.set_driver_station(DsPacket(kTeleop));
-  sim.step(20ms);
+  StartTeleop(sim, hw, 20ms);
   ASSERT_EQ(hw.motor_request("lift", "m").mode, hardware::Mode::kDutyCycle);
   sim.pause("wrist", 200ms);
   sim.step(105ms);
@@ -202,9 +280,7 @@ TEST(Target, PausedConsumerNeverActuatesOnExpiredQueuedTargetAfterResume) {
   auto sim = Sim::FromToml(kRobotToml);
   auto& lift = sim.add<ActuatingConsumer>("lift");
   SimHardware hw{sim};
-  hw.enable();
-  hw.set_driver_station(DsPacket(kTeleop));
-  sim.step(20ms);
+  StartTeleop(sim, hw, 20ms);
   const int updates = lift.updates;
   sim.pause("lift", 125ms);
   PublishTarget(sim, "lift", "teleop", Goal{0.5});
@@ -242,9 +318,7 @@ TEST(Target, EachSelectingUpdateLogsOneReadOfTheLane) {
   auto sim = Sim::FromToml(kRobotToml);
   auto& lift = sim.add<RepeatedlyAskingConsumer>("lift");
   SimHardware hw{sim};
-  hw.enable();
-  hw.set_driver_station(DsPacket(kTeleop));
-  sim.step(12ms);  // off the tick grid
+  StartTeleop(sim, hw, 12ms);  // off the tick grid
   const auto reads = [&] { return detail::SimAccess::reads(sim, "lift"); };
   ASSERT_EQ(reads().count, 0U);
   // 20 ms of updates that log no READ.
@@ -302,9 +376,7 @@ can_id = 1
 )");
   auto& lift = sim.add<Consumer<Goal>>("lift");
   SimHardware hw{sim};
-  hw.enable();
-  hw.set_driver_station(DsPacket(kTeleop));
-  sim.step(10ms);
+  StartTeleop(sim, hw);
   PublishTarget(sim, "lift", "teleop", Goal{2.0});
   sim.step(190ms);  // First consumer drain; the producer has been silent.
   EXPECT_TRUE(robot_enabled(sim.node("lift")));
@@ -363,9 +435,7 @@ TEST_F(TargetTest, FlapBetweenPublishedSamplesRejectsTheOldGeneration) {
     auto data = DsPacket(kTeleop);
     data.sample_time_us = static_cast<uint64_t>(sim.now().nanos() / 1000);
     tracker.Stamp(data);
-    hardware::Packet packet{};
-    packet.size = static_cast<uint32_t>(ds::Encode(data, packet.data));
-    sim.publish(hardware::kDriverStationTopic, packet);
+    PublishDs(sim, data);
     return data.mode_since_us;
   };
 
@@ -399,10 +469,8 @@ TEST_F(TargetTest, FlapBetweenPublishedSamplesRejectsTheOldGeneration) {
 // producer, blind to the same loss, still stamps its generation. No lane
 // drives the new enable spell until a packet sampled in it arrives.
 TEST_F(TargetTest, AnEnableSpellNoPacketShowedDrivesNoEarlierGeneration) {
-  const auto latest_state = sim.latest<hardware::Packet>(hardware::kStateTopic);
-  ASSERT_TRUE(latest_state.has_value());
-  hardware::State hw_state{};
-  ASSERT_TRUE(hardware::Decode(latest_state->bytes(), hw_state));
+  const auto hw_state = LatestState(sim);
+  ASSERT_TRUE(hw_state.has_value());
   hw.stop_driver_station();
   sim.step(5ms);  // past SimHardware's last packet, sampled at this instant
   ds::ModeTracker tracker;  // the RoboRIO's: it observes every tick
@@ -411,12 +479,10 @@ TEST_F(TargetTest, AnEnableSpellNoPacketShowedDrivesNoEarlierGeneration) {
   };
   const auto publish_ds = [&](std::uint32_t flags) {
     auto data = DsPacket(flags);
-    data.boot_id = hw_state.boot_id;
+    data.boot_id = hw_state->boot_id;
     data.sample_time_us = now_us();  // SimHardware's gateway clock, offset 0
     tracker.Stamp(data);
-    hardware::Packet packet{};
-    packet.size = static_cast<uint32_t>(ds::Encode(data, packet.data));
-    sim.publish(hardware::kDriverStationTopic, packet);
+    PublishDs(sim, data);
     return data.mode_since_us;
   };
 
@@ -469,9 +535,7 @@ TEST(Target, SimHardwareSamplesItsPacketNoLaterThanItsState) {
     auto& lift = sim.add<Consumer<Goal>>("lift");
     SimHardware hw{sim};
     hw.set_gateway_clock(std::chrono::seconds{1}, latency);
-    hw.enable();
-    hw.set_driver_station(DsPacket(kTeleop));
-    sim.step(10ms);
+    StartTeleop(sim, hw);
     const std::uint64_t before = DriverStationGeneration(sim);
     PublishTarget(sim, "lift", "teleop", Goal{1.0}, before);
     sim.step(5ms);
@@ -506,16 +570,12 @@ TEST_F(TargetTest, RebootedGatewayRetiresTheOldBootsGeneration) {
     data.boot_id = boot_id;
     data.sample_time_us = sample_time_us;
     tracker.Stamp(data);
-    hardware::Packet packet{};
-    packet.size = static_cast<uint32_t>(ds::Encode(data, packet.data));
-    sim.publish(hardware::kDriverStationTopic, packet);
+    PublishDs(sim, data);
     return data.mode_since_us;
   };
-  const auto latest_state = sim.latest<hardware::Packet>(hardware::kStateTopic);
-  ASSERT_TRUE(latest_state.has_value());
-  hardware::State hw_state{};
-  ASSERT_TRUE(hardware::Decode(latest_state->bytes(), hw_state));
-  const uint64_t boot_a_id = hw_state.boot_id;
+  const auto hw_state = LatestState(sim);
+  ASSERT_TRUE(hw_state.has_value());
+  const uint64_t boot_a_id = hw_state->boot_id;
   const uint64_t boot_b_id = boot_a_id + 1;
 
   const uint64_t a = publish_ds(boot_a, boot_a_id, 900'000'000, kTeleop);
@@ -587,22 +647,18 @@ TEST_F(TargetTest, TargetFromAProducerWithNoModeIsRejected) {
 // with no mode or a stale view too. Once that boot's packets carry a
 // generation, a lane stamped with it drives.
 TEST_F(TargetTest, AZeroGenerationInAModeNeverMatchesALaneStampedZero) {
-  const auto last = sim.latest<hardware::Packet>(hardware::kDriverStationTopic);
-  ASSERT_TRUE(last.has_value());
-  ds::DriverStationData data{};
-  ASSERT_TRUE(ds::Decode(last->bytes(), data));
+  auto data = LatestDs(sim);
+  ASSERT_TRUE(data.has_value());
   hw.stop_driver_station();
   hw.reboot();
-  data.boot_id += 1;
+  data->boot_id += 1;
   // The new boot's teleop packets stamped `generation`, every 5 ms for
   // 30 ms, beside an align lane (the lift's first) stamped the same.
   const auto hold = [&](std::uint64_t generation) {
-    data.mode_since_us = generation;
+    data->mode_since_us = generation;
     for (auto t = 0ms; t < 30ms; t += 5ms) {
-      data.sample_time_us += 5000;
-      hardware::Packet packet{};
-      packet.size = static_cast<std::uint32_t>(ds::Encode(data, packet.data));
-      sim.publish(hardware::kDriverStationTopic, packet);
+      data->sample_time_us += 5000;
+      PublishDs(sim, *data);
       PublishTarget(sim, "lift", "align", Goal{0.25}, generation);
       sim.step(5ms);
     }
@@ -647,9 +703,7 @@ TEST(Target, HardwareStateNotReadyIsNullWithFreshTeleopAndTarget) {
   auto& lift = sim.add<ConsumerWithDs>("lift");
   Node& node = sim.node("lift");
   auto hw = std::make_unique<SimHardware>(sim);
-  hw->enable();
-  hw->set_driver_station(DsPacket(kTeleop));
-  sim.step(10ms);
+  StartTeleop(sim, *hw);
 
   const std::uint64_t gen = DriverStationGeneration(sim);
   ASSERT_NE(gen, 0u);
@@ -660,17 +714,13 @@ TEST(Target, HardwareStateNotReadyIsNullWithFreshTeleopAndTarget) {
   ASSERT_TRUE(lift.seen.has_value());
   ASSERT_DOUBLE_EQ(lift.seen->position_rot(), 1.0);
 
-  const auto latest_ds_packet =
-      sim.latest<hardware::Packet>(hardware::kDriverStationTopic);
-  ASSERT_TRUE(latest_ds_packet.has_value());
-  ds::DriverStationData ds_data{};
-  ASSERT_TRUE(ds::Decode(latest_ds_packet->bytes(), ds_data));
+  auto ds_data_opt = LatestDs(sim);
+  ASSERT_TRUE(ds_data_opt.has_value());
+  ds::DriverStationData ds_data = *ds_data_opt;
   ASSERT_EQ(ds_data.mode_since_us, gen);
   const auto publish_ds = [&] {
     ds_data.sample_time_us += 5000;
-    hardware::Packet packet{};
-    packet.size = static_cast<std::uint32_t>(ds::Encode(ds_data, packet.data));
-    sim.publish(hardware::kDriverStationTopic, packet);
+    PublishDs(sim, ds_data);
   };
 
   // (a) /hw/state stale past command_timeout_us while DS and target stay fresh.
@@ -688,12 +738,9 @@ TEST(Target, HardwareStateNotReadyIsNullWithFreshTeleopAndTarget) {
   EXPECT_EQ(lift.source, "");
 
   // Drop SimHardware so we control /hw/state flags directly.
-  const auto latest_state_packet =
-      sim.latest<hardware::Packet>(hardware::kStateTopic);
-  ASSERT_TRUE(latest_state_packet.has_value());
-  hardware::State last_state{};
-  ASSERT_TRUE(hardware::Decode(latest_state_packet->bytes(), last_state));
-  const std::uint64_t config_id = last_state.config_id;
+  const auto last_state = LatestState(sim);
+  ASSERT_TRUE(last_state.has_value());
+  const std::uint64_t config_id = last_state->config_id;
   hw.reset();
   ds_data.boot_id = 0x55;
   const auto publish_state = [&](std::uint64_t sample_time_us,
@@ -703,10 +750,7 @@ TEST(Target, HardwareStateNotReadyIsNullWithFreshTeleopAndTarget) {
     state.boot_id = 0x55;
     state.sample_time_us = sample_time_us;
     state.flags = flags;
-    hardware::Packet packet{};
-    packet.size =
-        static_cast<std::uint32_t>(hardware::Encode(state, packet.data));
-    sim.publish(hardware::kStateTopic, packet);
+    PublishState(sim, state);
   };
 
   // Control: fresh kConfigured | kEnabled selects the target again.
@@ -773,10 +817,9 @@ TEST(Target, AnEnableSpellNeedsAPacketSampledInIt) {
     auto hw = std::make_unique<SimHardware>(sim);
     hw->enable();
     sim.step(10ms);
-    const auto latest = sim.latest<hardware::Packet>(hardware::kStateTopic);
+    const auto latest = LatestState(sim);
     ASSERT_TRUE(latest.has_value());
-    hardware::State state{};
-    ASSERT_TRUE(hardware::Decode(latest->bytes(), state));
+    hardware::State state = *latest;
     hw.reset();  // this test writes /hw/state itself
     state.boot_id = 0x77;
     const auto publish_state = [&](std::uint64_t sequence, std::uint64_t epoch,
@@ -785,10 +828,7 @@ TEST(Target, AnEnableSpellNeedsAPacketSampledInIt) {
       state.epoch = epoch;
       state.sample_time_us = sample_us;
       state.flags = hardware::kConfigured | (enabled ? hardware::kEnabled : 0u);
-      hardware::Packet packet{};
-      packet.size =
-          static_cast<std::uint32_t>(hardware::Encode(state, packet.data));
-      sim.publish(hardware::kStateTopic, packet);
+      PublishState(sim, state);
     };
     ds::ModeTracker tracker;
     const auto publish_ds = [&](std::uint64_t sample_us) {
@@ -796,9 +836,7 @@ TEST(Target, AnEnableSpellNeedsAPacketSampledInIt) {
       data.boot_id = 0x77;
       data.sample_time_us = sample_us;
       tracker.Stamp(data);
-      hardware::Packet packet{};
-      packet.size = static_cast<std::uint32_t>(ds::Encode(data, packet.data));
-      sim.publish(hardware::kDriverStationTopic, packet);
+      PublishDs(sim, data);
       return data.mode_since_us;
     };
     const auto drive = [&](std::uint64_t generation, double position) {
@@ -855,10 +893,9 @@ TEST(Target, ABootZeroPacketNeedsAPacketSampledInTheSpell) {
   auto hw = std::make_unique<SimHardware>(sim);
   hw->enable();
   sim.step(10ms);
-  const auto latest = sim.latest<hardware::Packet>(hardware::kStateTopic);
+  const auto latest = LatestState(sim);
   ASSERT_TRUE(latest.has_value());
-  hardware::State state{};
-  ASSERT_TRUE(hardware::Decode(latest->bytes(), state));
+  hardware::State state = *latest;
   hw.reset();  // this test writes /hw/state itself
   state.boot_id = 0x77;
   const auto publish_state = [&](std::uint64_t sequence, std::uint64_t epoch,
@@ -867,10 +904,7 @@ TEST(Target, ABootZeroPacketNeedsAPacketSampledInTheSpell) {
     state.epoch = epoch;
     state.sample_time_us = sample_us;
     state.flags = hardware::kConfigured | hardware::kEnabled;
-    hardware::Packet packet{};
-    packet.size =
-        static_cast<std::uint32_t>(hardware::Encode(state, packet.data));
-    sim.publish(hardware::kStateTopic, packet);
+    PublishState(sim, state);
   };
   ds::ModeTracker tracker;
   const auto publish_ds = [&](std::uint64_t sample_us) {
@@ -878,9 +912,7 @@ TEST(Target, ABootZeroPacketNeedsAPacketSampledInTheSpell) {
     data.boot_id = 0;
     data.sample_time_us = sample_us;
     tracker.Stamp(data);
-    hardware::Packet packet{};
-    packet.size = static_cast<std::uint32_t>(ds::Encode(data, packet.data));
-    sim.publish(hardware::kDriverStationTopic, packet);
+    PublishDs(sim, data);
     return data.mode_since_us;
   };
   const auto drive = [&](std::uint64_t generation, double position) {
@@ -925,10 +957,9 @@ TEST(Target, TheFirstStateOfABootRefusesItsEarlierPackets) {
       SimHardware template_hw{template_sim};
       template_hw.enable();
       template_sim.step(10ms);
-      const auto latest =
-          template_sim.latest<hardware::Packet>(hardware::kStateTopic);
+      const auto latest = LatestState(template_sim);
       ASSERT_TRUE(latest.has_value());
-      ASSERT_TRUE(hardware::Decode(latest->bytes(), state));
+      state = *latest;
     }
     auto sim = Sim::FromToml(kRobotToml);
     auto& lift = sim.add<Consumer<Goal>>("lift");
@@ -942,10 +973,7 @@ TEST(Target, TheFirstStateOfABootRefusesItsEarlierPackets) {
       state.sequence = sequence;
       state.sample_time_us = sample_us;
       state.flags = hardware::kConfigured | hardware::kEnabled;
-      hardware::Packet packet{};
-      packet.size =
-          static_cast<std::uint32_t>(hardware::Encode(state, packet.data));
-      sim.publish(hardware::kStateTopic, packet);
+      PublishState(sim, state);
     };
     ds::ModeTracker tracker;  // the sampling boot's
     const auto publish_ds = [&](std::uint64_t boot, std::uint64_t sample_us) {
@@ -953,9 +981,7 @@ TEST(Target, TheFirstStateOfABootRefusesItsEarlierPackets) {
       data.boot_id = boot;
       data.sample_time_us = sample_us;
       tracker.Stamp(data);
-      hardware::Packet packet{};
-      packet.size = static_cast<std::uint32_t>(ds::Encode(data, packet.data));
-      sim.publish(hardware::kDriverStationTopic, packet);
+      PublishDs(sim, data);
       return data.mode_since_us;
     };
     const auto drive = [&](std::uint64_t generation, double position) {
@@ -1038,10 +1064,11 @@ class SpellLink {
     auto hw = std::make_unique<SimHardware>(sim_);
     hw->enable();
     sim_.step(5ms);
-    const auto latest = sim_.latest<hardware::Packet>(hardware::kStateTopic);
-    if (!latest || !hardware::Decode(latest->bytes(), template_)) {
+    const auto latest = LatestState(sim_);
+    if (!latest) {
       throw std::runtime_error("SpellLink: SimHardware published no State");
     }
+    template_ = *latest;
     // SimHardware's States and its boot end here; this link writes /hw/state.
   }
 
@@ -1091,10 +1118,7 @@ class SpellLink {
       state.sample_time_us = t_us_ + in.read_us;
       state.flags =
           hardware::kConfigured | (in.enabled ? hardware::kEnabled : 0u);
-      hardware::Packet packet{};
-      packet.size =
-          static_cast<std::uint32_t>(hardware::Encode(state, packet.data));
-      sim_.publish(hardware::kStateTopic, packet);
+      PublishState(sim_, state);
       held_state_ = Held{.boot = boot_, .spell = spell, .tick = tick_};
     }
     last_state_delivered_ = !in.lose_state;
@@ -1103,9 +1127,7 @@ class SpellLink {
       data.boot_id = BootId();
       data.sample_time_us = t_us_;
       data.mode_since_us = generation_;
-      hardware::Packet packet{};
-      packet.size = static_cast<std::uint32_t>(ds::Encode(data, packet.data));
-      sim_.publish(hardware::kDriverStationTopic, packet);
+      PublishDs(sim_, data);
       held_packet_ = Held{.boot = boot_,
                           .spell = spell,
                           .tick = tick_,
@@ -1343,24 +1365,8 @@ TEST(Target, NoTargetDrivesAnEnableSpellItsPacketWasSampledBefore) {
 TEST_F(TargetTest, TargetGetAndSourceRefuseOffLoopThread) {
   Hold("teleop", 1.0, 20ms);
   ASSERT_EQ(Seen(), 1.0);
-
-  bool get_refused = false;
-  bool source_refused = false;
-  std::thread worker{[&] {
-    try {
-      (void)lift.target.get();
-    } catch (const std::logic_error&) {
-      get_refused = true;
-    }
-    try {
-      (void)lift.target.source();
-    } catch (const std::logic_error&) {
-      source_refused = true;
-    }
-  }};
-  worker.join();
-  EXPECT_TRUE(get_refused);
-  EXPECT_TRUE(source_refused);
+  EXPECT_TRUE(ThrowsLogicErrorOffThread([&] { (void)lift.target.get(); }));
+  EXPECT_TRUE(ThrowsLogicErrorOffThread([&] { (void)lift.target.source(); }));
 }
 
 TEST_F(TargetTest, DriverStationLossIsNull) {
@@ -1440,9 +1446,7 @@ TEST(TargetPolicy, SubsystemTargetsReplaceTheListedModes) {
   auto sim = Sim::FromToml(kRobotToml);
   auto& wrist = sim.add<Consumer<Small>>("wrist");
   SimHardware hw{sim};
-  hw.enable();
-  hw.set_driver_station(DsPacket(kTeleop));
-  sim.step(10ms);
+  StartTeleop(sim, hw);
 
   // Teleop is the wrist's own list; the robot's align and teleop lanes are
   // not even subscribed.
@@ -1451,11 +1455,8 @@ TEST(TargetPolicy, SubsystemTargetsReplaceTheListedModes) {
   EXPECT_EQ(wrist.seen, std::nullopt);
   PublishTarget(sim, "wrist", "driver", Small{2.5f});
   sim.step(5ms);
-  if (!wrist.seen.has_value()) {
-    FAIL() << "Expected a wrist target";
-  }
-  const auto& wrist_target = *wrist.seen;
-  EXPECT_FLOAT_EQ(wrist_target.speed_rps(), 2.5f);
+  ASSERT_TRUE(wrist.seen.has_value());
+  EXPECT_FLOAT_EQ(wrist.seen->speed_rps(), 2.5f);
 
   // Test mode opted in; autonomous kept the robot default.
   hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTest));
@@ -1495,20 +1496,15 @@ TEST(TargetPolicy, RemapRedirectsOneLane) {
   auto sim = Sim::FromToml(kRemapToml);
   auto& lift = sim.add<Consumer<Goal>>("lift");
   SimHardware hw{sim};
-  hw.enable();
-  hw.set_driver_station(DsPacket(kTeleop));
-  sim.step(10ms);
+  StartTeleop(sim, hw);
 
   PublishTarget(sim, "lift", "teleop", Goal{1.0});
   sim.step(5ms);
   EXPECT_EQ(lift.seen, std::nullopt);  // not the lift's teleop lane any more
   PublishTarget(sim, "left_lift", "teleop", Goal{2.0});
   sim.step(5ms);
-  if (!lift.seen.has_value()) {
-    FAIL() << "Expected a remapped lift target";
-  }
-  const auto& remapped_target = *lift.seen;
-  EXPECT_EQ(remapped_target.position_rot(), 2.0);
+  ASSERT_TRUE(lift.seen.has_value());
+  EXPECT_EQ(lift.seen->position_rot(), 2.0);
   EXPECT_EQ(lift.source, "teleop");
   // Still the second priority: align, not remapped, preempts it.
   PublishTarget(sim, "lift", "align", Goal{3.0});
@@ -1536,9 +1532,7 @@ TEST(TargetSelection, TheNodeReportsWhoDrivesAndNobodyWhenStaleOrDisabled) {
   auto sim = Sim::FromToml(kRobotToml);
   auto& lift = sim.add<Driven>("lift");
   SimHardware hw{sim};
-  hw.enable();
-  hw.set_driver_station(DsPacket(kTeleop));
-  sim.step(10ms);
+  StartTeleop(sim, hw);
 
   ASSERT_EQ(detail::NodeAccess::selection_count(lift.node), 1u);
   const auto sources = detail::NodeAccess::selection_sources(lift.node, 0);
@@ -1592,32 +1586,21 @@ TEST(TargetLane, SendsAndReleasesTheEnvelope) {
   auto& producer = sim.add<Producer>("producer");
   auto& lift = sim.add<Consumer<Goal>>("lift");
   SimHardware hw{sim};
-  hw.enable();
-  hw.set_driver_station(DsPacket(kTeleop));
-  sim.step(20ms);
+  StartTeleop(sim, hw, 20ms);
 
   auto envelope = LatestTarget<Goal>(sim, "lift", "teleop");
-  if (!envelope.has_value()) {
-    FAIL() << "Expected an active target envelope";
-  }
-  const auto& active_envelope = *envelope;
-  EXPECT_EQ(active_envelope.active, 1);
-  EXPECT_EQ(active_envelope.message.position_rot(), 0.75);
-  if (!lift.seen.has_value()) {
-    FAIL() << "Expected a lift target";
-  }
-  const auto& seen_target = *lift.seen;
-  EXPECT_EQ(seen_target.position_rot(), 0.75);
+  ASSERT_TRUE(envelope.has_value());
+  EXPECT_EQ(envelope->active, 1);
+  EXPECT_EQ(envelope->message.position_rot(), 0.75);
+  ASSERT_TRUE(lift.seen.has_value());
+  EXPECT_EQ(lift.seen->position_rot(), 0.75);
 
   producer.talking = false;
   sim.step(10ms);
   envelope = LatestTarget<Goal>(sim, "lift", "teleop");
-  if (!envelope.has_value()) {
-    FAIL() << "Expected a released target envelope";
-  }
-  const auto& released_envelope = *envelope;
-  EXPECT_EQ(released_envelope.active, 0);
-  EXPECT_EQ(released_envelope.message.position_rot(), 0.0);
+  ASSERT_TRUE(envelope.has_value());
+  EXPECT_EQ(envelope->active, 0);
+  EXPECT_EQ(envelope->message.position_rot(), 0.0);
   EXPECT_EQ(lift.seen, std::nullopt);
 }
 
@@ -1627,27 +1610,19 @@ TEST(TargetLane, StampsTheGenerationItsNodeDrained) {
   sim.add<Producer>("producer");
   auto& lift = sim.add<Consumer<Goal>>("lift");
   SimHardware hw{sim};
-  hw.enable();
-  hw.set_driver_station(DsPacket(kTeleop));
-  sim.step(20ms);
+  StartTeleop(sim, hw, 20ms);
   const std::uint64_t first = DriverStationGeneration(sim);
   ASSERT_NE(first, 0u);
   auto envelope = LatestTarget<Goal>(sim, "lift", "teleop");
-  if (!envelope.has_value()) {
-    FAIL() << "Expected the first target envelope";
-  }
-  const auto& first_envelope = *envelope;
-  EXPECT_EQ(first_envelope.mode_since_us(), first);
+  ASSERT_TRUE(envelope.has_value());
+  EXPECT_EQ(envelope->mode_since_us(), first);
 
   // Disabled: the producer keeps sending, stamped 0.
   hw.set_driver_station(DsPacket(0));
   sim.step(20ms);
   envelope = LatestTarget<Goal>(sim, "lift", "teleop");
-  if (!envelope.has_value()) {
-    FAIL() << "Expected a disabled target envelope";
-  }
-  const auto& disabled_envelope = *envelope;
-  EXPECT_EQ(disabled_envelope.mode_since_us(), 0u);
+  ASSERT_TRUE(envelope.has_value());
+  EXPECT_EQ(envelope->mode_since_us(), 0u);
   EXPECT_EQ(lift.seen, std::nullopt);
 
   // Re-enabled: a new generation, which the producer picks up on its own.
@@ -1656,16 +1631,10 @@ TEST(TargetLane, StampsTheGenerationItsNodeDrained) {
   const std::uint64_t second = DriverStationGeneration(sim);
   EXPECT_NE(second, first);
   envelope = LatestTarget<Goal>(sim, "lift", "teleop");
-  if (!envelope.has_value()) {
-    FAIL() << "Expected the second target envelope";
-  }
-  const auto& second_envelope = *envelope;
-  EXPECT_EQ(second_envelope.mode_since_us(), second);
-  if (!lift.seen.has_value()) {
-    FAIL() << "Expected a lift target";
-  }
-  const auto& seen_target = *lift.seen;
-  EXPECT_EQ(seen_target.position_rot(), 0.75);
+  ASSERT_TRUE(envelope.has_value());
+  EXPECT_EQ(envelope->mode_since_us(), second);
+  ASSERT_TRUE(lift.seen.has_value());
+  EXPECT_EQ(lift.seen->position_rot(), 0.75);
 }
 
 // REQ-SAFE-12: once its node's Driver Station view is stale, a lane stamps 0
@@ -1677,9 +1646,7 @@ TEST(TargetLane, StampsZeroOnceItsNodesDriverStationViewIsStale) {
   sim.add<Producer>("producer");
   sim.add<Consumer<Goal>>("lift");
   SimHardware hw{sim};
-  hw.enable();
-  hw.set_driver_station(DsPacket(kTeleop));
-  sim.step(20ms);
+  StartTeleop(sim, hw, 20ms);
   auto envelope = LatestTarget<Goal>(sim, "lift", "teleop");
   ASSERT_TRUE(envelope.has_value());
   ASSERT_NE(envelope->mode_since_us(), 0u);
@@ -1706,12 +1673,9 @@ TEST(TargetLane, StampsZeroWhileItsNodesDriverStationShowsNoMode) {
     hw.enable();
     hw.set_driver_station(DsPacket(flags));
     sim.step(20ms);
-    const auto packet =
-        sim.latest<hardware::Packet>(hardware::kDriverStationTopic);
-    ASSERT_TRUE(packet.has_value());
-    ds::DriverStationData data{};
-    ASSERT_TRUE(ds::Decode(packet->bytes(), data));
-    ASSERT_NE(data.mode_since_us, 0u);
+    const auto data = LatestDs(sim);
+    ASSERT_TRUE(data.has_value());
+    ASSERT_NE(data->mode_since_us, 0u);
     const auto envelope = LatestTarget<Goal>(sim, "lift", "teleop");
     ASSERT_TRUE(envelope.has_value());
     EXPECT_EQ(envelope->active, 1);
@@ -1732,18 +1696,13 @@ TEST(TargetLane, AProducerThatSeesNoDriverStationNeverDrives) {
   sim.add<BlindProducer>("blind_producer");
   auto& lift = sim.add<Consumer<Goal>>("lift");
   SimHardware hw{sim};
-  hw.enable();
-  hw.set_driver_station(DsPacket(kTeleop));
-  sim.step(50ms);
+  StartTeleop(sim, hw, 50ms);
   // The lift is enabled in teleop, and align is its first lane, fresh and
   // active; but its producer never saw the mode it would be driving.
   const auto envelope = LatestTarget<Goal>(sim, "lift", "align");
-  if (!envelope.has_value()) {
-    FAIL() << "Expected a target envelope without driver station state";
-  }
-  const auto& blind_envelope = *envelope;
-  EXPECT_EQ(blind_envelope.active, 1);
-  EXPECT_EQ(blind_envelope.mode_since_us(), 0u);
+  ASSERT_TRUE(envelope.has_value());
+  EXPECT_EQ(envelope->active, 1);
+  EXPECT_EQ(envelope->mode_since_us(), 0u);
   EXPECT_EQ(lift.seen, std::nullopt);
   PublishTarget(sim, "left_lift", "teleop", Goal{2.0});
   sim.step(5ms);
@@ -1770,41 +1729,67 @@ TEST(TargetLane, RejectsASourceThatIsNotATopicSegment) {
 TEST(TargetLane, OperatorProducerTeleopLaneRequiresOperatorArming) {
   const auto expect_refused = [](const auto& fn, std::string_view expected_node,
                                  std::string_view expected_topic) {
-    try {
-      fn();
-      FAIL() << "expected std::invalid_argument for " << expected_topic;
-    } catch (const std::invalid_argument& e) {
-      const std::string msg{e.what()};
-      EXPECT_NE(msg.find(expected_node), std::string::npos) << msg;
-      EXPECT_NE(msg.find(expected_topic), std::string::npos) << msg;
-      EXPECT_NE(msg.find("OperatorArming"), std::string::npos) << msg;
-      EXPECT_NE(msg.find("REQ-SAFE-14"), std::string::npos) << msg;
-    }
+    EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+        fn, {expected_node, expected_topic, "OperatorArming", "REQ-SAFE-14"}));
   };
 
-  {
-    SCOPED_TRACE("DriverStation before unarmed teleop TargetLane");
-    struct DsBeforeLane {
-      explicit DsBeforeLane(Node& n) : ds{n}, lane{n, "lift", "teleop"} {}
-      DriverStation ds;
-      TargetLane<Goal> lane;
-    };
-    auto sim = Sim::FromToml(kRobotToml);
-    expect_refused([&] { sim.add<DsBeforeLane>("driver"); }, "driver",
-                   "/lift/target/teleop");
-  }
-
-  {
-    SCOPED_TRACE("unarmed teleop TargetLane before DriverStation");
-    struct LaneBeforeDs {
-      explicit LaneBeforeDs(Node& n) : lane{n, "lift", "teleop"}, ds{n} {}
-      TargetLane<Goal> lane;
-      DriverStation ds;
-    };
-    auto sim = Sim::FromToml(kRobotToml);
-    expect_refused([&] { sim.add<LaneBeforeDs>("driver"); }, "driver",
-                   "/lift/target/teleop");
-  }
+  struct DsBeforeLane {
+    explicit DsBeforeLane(Node& n) : ds{n}, lane{n, "lift", "teleop"} {}
+    DriverStation ds;
+    TargetLane<Goal> lane;
+  };
+  struct LaneBeforeDs {
+    explicit LaneBeforeDs(Node& n) : lane{n, "lift", "teleop"}, ds{n} {}
+    TargetLane<Goal> lane;
+    DriverStation ds;
+  };
+  struct RawPublish {
+    explicit RawPublish(Node& n)
+        : ds{n}, pub{n.publish<TargetEnvelope<Goal>>("/lift/target/teleop")} {}
+    DriverStation ds;
+    Publisher<TargetEnvelope<Goal>> pub;
+  };
+  struct RawBytePublish {
+    explicit RawBytePublish(Node& n)
+        : ds{n}, pub{n.publish_bytes("/lift/target/teleop", 64)} {}
+    DriverStation ds;
+    BytePublisher pub;
+  };
+  struct RemappedAutoToTeleop {
+    explicit RemappedAutoToTeleop(Node& n) : ds{n}, lane{n, "lift", "auto"} {}
+    DriverStation ds;
+    TargetLane<Goal> lane;
+  };
+  struct RawDsSub {
+    explicit RawDsSub(Node& n)
+        : raw_ds{n.subscribe<hardware::Packet>(hardware::kDriverStationTopic)},
+          lane{n, "lift", "teleop"} {}
+    Subscription<hardware::Packet> raw_ds;
+    TargetLane<Goal> lane;
+  };
+  const std::string remapped_toml = std::string{kRobotToml} + R"(
+[subsystems.driver.remap]
+"/lift/target/auto" = "/lift/target/teleop"
+)";
+  const auto check_refused = [&](const char* label, std::string_view toml,
+                                 auto add_fn) {
+    SCOPED_TRACE(label);
+    auto sim = Sim::FromToml(toml);
+    expect_refused([&] { add_fn(sim); }, "driver", "/lift/target/teleop");
+  };
+  check_refused("DriverStation before unarmed teleop TargetLane", kRobotToml,
+                [](Sim& s) { s.add<DsBeforeLane>("driver"); });
+  check_refused("unarmed teleop TargetLane before DriverStation", kRobotToml,
+                [](Sim& s) { s.add<LaneBeforeDs>("driver"); });
+  check_refused("DriverStation + raw publish<TargetEnvelope<Goal>>", kRobotToml,
+                [](Sim& s) { s.add<RawPublish>("driver"); });
+  check_refused("DriverStation + raw publish_bytes on teleop lane", kRobotToml,
+                [](Sim& s) { s.add<RawBytePublish>("driver"); });
+  check_refused("DriverStation + remapped /lift/target/auto -> teleop",
+                remapped_toml,
+                [](Sim& s) { s.add<RemappedAutoToTeleop>("driver"); });
+  check_refused("direct subscribe to /hw/state/driver_station + unarmed lane",
+                kRobotToml, [](Sim& s) { s.add<RawDsSub>("driver"); });
 
   {
     SCOPED_TRACE("two teleop lanes: one armed, one unarmed names the unarmed");
@@ -1824,69 +1809,12 @@ TEST(TargetLane, OperatorProducerTeleopLaneRequiresOperatorArming) {
       sim.add<MixedLanes>("driver");
       FAIL() << "expected std::invalid_argument";
     } catch (const std::invalid_argument& e) {
-      const std::string msg{e.what()};
-      EXPECT_NE(msg.find("/wrist/target/driver"), std::string::npos) << msg;
-      EXPECT_EQ(msg.find("/lift/target/teleop"), std::string::npos) << msg;
-      EXPECT_NE(msg.find("OperatorArming"), std::string::npos) << msg;
+      const std::string_view msg{e.what()};
+      EXPECT_NE(msg.find("/wrist/target/driver"), std::string_view::npos)
+          << msg;
+      EXPECT_EQ(msg.find("/lift/target/teleop"), std::string_view::npos) << msg;
+      EXPECT_NE(msg.find("OperatorArming"), std::string_view::npos) << msg;
     }
-  }
-
-  {
-    SCOPED_TRACE("DriverStation + raw publish<TargetEnvelope<Goal>>");
-    struct RawPublish {
-      explicit RawPublish(Node& n)
-          : ds{n},
-            pub{n.publish<TargetEnvelope<Goal>>("/lift/target/teleop")} {}
-      DriverStation ds;
-      Publisher<TargetEnvelope<Goal>> pub;
-    };
-    auto sim = Sim::FromToml(kRobotToml);
-    expect_refused([&] { sim.add<RawPublish>("driver"); }, "driver",
-                   "/lift/target/teleop");
-  }
-
-  {
-    SCOPED_TRACE("DriverStation + raw publish_bytes on teleop lane");
-    struct RawBytePublish {
-      explicit RawBytePublish(Node& n)
-          : ds{n}, pub{n.publish_bytes("/lift/target/teleop", 64)} {}
-      DriverStation ds;
-      BytePublisher pub;
-    };
-    auto sim = Sim::FromToml(kRobotToml);
-    expect_refused([&] { sim.add<RawBytePublish>("driver"); }, "driver",
-                   "/lift/target/teleop");
-  }
-
-  {
-    SCOPED_TRACE("DriverStation + remapped /lift/target/auto -> teleop");
-    struct RemappedAutoToTeleop {
-      explicit RemappedAutoToTeleop(Node& n) : ds{n}, lane{n, "lift", "auto"} {}
-      DriverStation ds;
-      TargetLane<Goal> lane;
-    };
-    const std::string toml = std::string{kRobotToml} + R"(
-[subsystems.driver.remap]
-"/lift/target/auto" = "/lift/target/teleop"
-)";
-    auto sim = Sim::FromToml(toml);
-    expect_refused([&] { sim.add<RemappedAutoToTeleop>("driver"); }, "driver",
-                   "/lift/target/teleop");
-  }
-
-  {
-    SCOPED_TRACE("direct subscribe to /hw/state/driver_station + unarmed lane");
-    struct RawDsSub {
-      explicit RawDsSub(Node& n)
-          : raw_ds{n.subscribe<hardware::Packet>(
-                hardware::kDriverStationTopic)},
-            lane{n, "lift", "teleop"} {}
-      Subscription<hardware::Packet> raw_ds;
-      TargetLane<Goal> lane;
-    };
-    auto sim = Sim::FromToml(kRobotToml);
-    expect_refused([&] { sim.add<RawDsSub>("driver"); }, "driver",
-                   "/lift/target/teleop");
   }
 
   {
@@ -1895,15 +1823,14 @@ TEST(TargetLane, OperatorProducerTeleopLaneRequiresOperatorArming) {
       explicit LazyDs(Node& n) : node{n}, lane{n, "lift", "teleop"} {}
       void update() {
         for (int attempt = 0; attempt < 2; ++attempt) {
-          try {
-            const DriverStation ds{node};
-            (void)ds.joystick(0).button(1);
-            ++succeeded;
-          } catch (const std::invalid_argument& e) {
-            if (std::string_view{e.what()}.find("OperatorArming") !=
-                std::string_view::npos) {
-              ++refused;
-            }
+          if (ThrowsContaining<std::invalid_argument>(
+                  [&] {
+                    const DriverStation ds{node};
+                    (void)ds.joystick(0).button(1);
+                    ++succeeded;
+                  },
+                  {"OperatorArming"})) {
+            ++refused;
           }
         }
       }
@@ -1924,15 +1851,14 @@ TEST(TargetLane, OperatorProducerTeleopLaneRequiresOperatorArming) {
     struct LazyLane {
       explicit LazyLane(Node& n) : node{n}, ds{n} {}
       void update() {
-        try {
-          TargetLane<Goal> lane{node, "lift", "teleop"};
-          lane.send(Goal{1.0});
-          ++succeeded;
-        } catch (const std::invalid_argument& e) {
-          if (std::string_view{e.what()}.find("OperatorArming") !=
-              std::string_view::npos) {
-            ++refused;
-          }
+        if (ThrowsContaining<std::invalid_argument>(
+                [&] {
+                  TargetLane<Goal> lane{node, "lift", "teleop"};
+                  lane.send(Goal{1.0});
+                  ++succeeded;
+                },
+                {"OperatorArming"})) {
+          ++refused;
         }
       }
       Node& node;
@@ -2020,16 +1946,9 @@ TEST(TargetLane, AnUnarmedWriterOfALaneARemapGaveATeleopSourceIsRefused) {
                                       std::string_view expected_topic) {
     auto sim = Sim::FromToml(toml);
     sim.add<Consumer<Goal>>("lift");
-    try {
-      add(sim);
-      ADD_FAILURE() << "expected std::invalid_argument for " << expected_topic;
-    } catch (const std::invalid_argument& e) {
-      const std::string msg{e.what()};
-      EXPECT_NE(msg.find("producer"), std::string::npos) << msg;
-      EXPECT_NE(msg.find(expected_topic), std::string::npos) << msg;
-      EXPECT_NE(msg.find("OperatorArming"), std::string::npos) << msg;
-      EXPECT_NE(msg.find("REQ-SAFE-14"), std::string::npos) << msg;
-    }
+    EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+        [&] { add(sim); },
+        {"producer", expected_topic, "OperatorArming", "REQ-SAFE-14"}));
   };
 
   {
@@ -2037,9 +1956,7 @@ TEST(TargetLane, AnUnarmedWriterOfALaneARemapGaveATeleopSourceIsRefused) {
     auto sim = Sim::FromToml(toml);
     auto& lift = sim.add<Consumer<Goal>>("lift");
     SimHardware hw{sim};
-    hw.enable();
-    hw.set_driver_station(DsPacket(kTeleop));
-    sim.step(10ms);
+    StartTeleop(sim, hw);
     PublishTarget(sim, "lift", "driver", Goal{1.5});
     sim.step(5ms);
     EXPECT_EQ(lift.source, "teleop");
@@ -2124,11 +2041,7 @@ class OperatorArmingTest : public ::testing::Test {
 
   // A teleop (or `flags`) packet with joystick 0's button 1 held or not.
   void Packet(std::uint32_t flags, bool held) {
-    auto data = DsPacket(flags);
-    data.joysticks[0].connected = true;
-    data.joysticks[0].button_count = 1;
-    data.joysticks[0].buttons = held ? 1u : 0u;
-    hw.set_driver_station(data);
+    hw.set_driver_station(ButtonDs(flags, held));
   }
   bool Active() {
     const auto envelope = LatestTarget<Goal>(sim, "lift", "teleop");
@@ -2294,22 +2207,18 @@ TEST_F(OperatorArmingTest, NeutralWhileDisabledDoesNotArmTheNextEnable) {
 // Driver Station stays fresh throughout.
 TEST_F(OperatorArmingTest, InputHeldThroughANewBootOfTheSameGenerationWaits) {
   ASSERT_NO_FATAL_FAILURE(ArmAndHold());
-  const auto last = sim.latest<hardware::Packet>(hardware::kDriverStationTopic);
-  ASSERT_TRUE(last.has_value());
-  ds::DriverStationData data{};
-  ASSERT_TRUE(ds::Decode(last->bytes(), data));
-  ASSERT_NE(data.mode_since_us, 0u);
+  auto data = LatestDs(sim);
+  ASSERT_TRUE(data.has_value());
+  ASSERT_NE(data->mode_since_us, 0u);
   hw.stop_driver_station();
   hw.reboot();
-  data.boot_id += 1;
+  data->boot_id += 1;
   // The new boot's packets every 5 ms for `d`, with the button held or not.
   const auto publish = [&](bool held, std::chrono::milliseconds d) {
     for (auto t = 0ms; t < d; t += 5ms) {
-      data.sample_time_us += 5000;
-      data.joysticks[0].buttons = held ? 1u : 0u;
-      hardware::Packet packet{};
-      packet.size = static_cast<std::uint32_t>(ds::Encode(data, packet.data));
-      sim.publish(hardware::kDriverStationTopic, packet);
+      data->sample_time_us += 5000;
+      data->joysticks[0].buttons = held ? 1u : 0u;
+      PublishDs(sim, *data);
       sim.step(5ms);
     }
   };
@@ -2340,21 +2249,17 @@ TEST_F(OperatorArmingTest, InputHeldThroughAnEStopWaitsForNeutral) {
 // reattached with the button still held, it waits for neutral.
 TEST_F(OperatorArmingTest, InputHeldThroughADsDetachWaitsForNeutral) {
   ASSERT_NO_FATAL_FAILURE(ArmAndHold());
-  const auto last = sim.latest<hardware::Packet>(hardware::kDriverStationTopic);
-  ASSERT_TRUE(last.has_value());
-  ds::DriverStationData data{};
-  ASSERT_TRUE(ds::Decode(last->bytes(), data));
-  ASSERT_NE(data.mode_since_us, 0u);
+  auto data = LatestDs(sim);
+  ASSERT_TRUE(data.has_value());
+  ASSERT_NE(data->mode_since_us, 0u);
   hw.stop_driver_station();
   const auto publish = [&](std::uint32_t flags, bool held,
                            std::chrono::milliseconds d) {
-    data.fms.flags = flags;
-    data.joysticks[0].buttons = held ? 1u : 0u;
+    data->fms.flags = flags;
+    data->joysticks[0].buttons = held ? 1u : 0u;
     for (auto t = 0ms; t < d; t += 5ms) {
-      data.sample_time_us += 5000;
-      hardware::Packet packet{};
-      packet.size = static_cast<std::uint32_t>(ds::Encode(data, packet.data));
-      sim.publish(hardware::kDriverStationTopic, packet);
+      data->sample_time_us += 5000;
+      PublishDs(sim, *data);
       sim.step(5ms);
     }
   };
@@ -2405,9 +2310,7 @@ TEST(OperatorArmingBoundary, EvaluationGapDisarmsAtExactCommandTimeout) {
                            "[subsystems.operator]\nperiod_us = 20000\n");
   auto& op = sim.add<TimedOp>("operator");
   SimHardware hw{sim};
-  hw.enable();
-  hw.set_driver_station(DsPacket(kTeleop));
-  sim.step(20ms);
+  StartTeleop(sim, hw, 20ms);
 
   // Neutral evaluation arms the lane.
   EXPECT_FALSE(op.arming.evaluate(true));
@@ -2453,9 +2356,7 @@ TEST(OperatorArmingBlocker, RecordsBlockingInputWhileDisarmedAndClearsOnArm) {
                            "[subsystems.operator]\nperiod_us = 20000\n");
   auto& op = sim.add<BlockerOp>("operator");
   SimHardware hw{sim};
-  hw.enable();
-  hw.set_driver_station(DsPacket(kTeleop));
-  sim.step(20ms);
+  StartTeleop(sim, hw, 20ms);
 
   const ArmingBlocker kNone{};
   EXPECT_FALSE(op.arming.armed());
@@ -2499,16 +2400,7 @@ TEST(OperatorArmingBlocker, RecordsBlockingInputWhileDisarmedAndClearsOnArm) {
   EXPECT_EQ(op.arming.blocker(), kNone);
 
   // Off-thread access throws std::logic_error, matching armed().
-  bool off_thread_refused = false;
-  std::thread worker{[&] {
-    try {
-      (void)op.arming.blocker();
-    } catch (const std::logic_error&) {
-      off_thread_refused = true;
-    }
-  }};
-  worker.join();
-  EXPECT_TRUE(off_thread_refused);
+  EXPECT_TRUE(ThrowsLogicErrorOffThread([&] { (void)op.arming.blocker(); }));
 }
 
 // The live-target gate at the devices flush (RULES.md 1): a tick drives only
@@ -2587,42 +2479,50 @@ struct StickDirect {
   PwmOutput servo;
 };
 
+template <class NodeT>
+struct GateRig {
+  explicit GateRig(std::string_view toml = kGateToml, bool enable_now = true)
+      : sim{Sim::FromToml(toml)}, gate{sim.add<NodeT>("gate")}, hw{sim} {
+    hw.set_driver_station(DsPacket(kTeleop));
+    if (enable_now) {
+      hw.enable();
+      sim.step(10ms);
+    }
+  }
+  void Hold(std::chrono::milliseconds d, double value = 0.5) {
+    for (auto t = 0ms; t < d; t += 5ms) {
+      PublishTarget(sim, "gate", "teleop", Goal{value});
+      sim.step(5ms);
+    }
+  }
+  Sim sim;
+  NodeT& gate;
+  SimHardware hw;
+};
+
 // REQ-SAFE-41
 TEST(TargetGate, OutputsSetWithoutATargetAreSentNeutral) {
-  auto sim = Sim::FromToml(kGateToml);
-  sim.add<StickDirect>("gate");
-  SimHardware hw{sim};
-  auto held = DsPacket(kTeleop);
-  held.joysticks[0].connected = true;
-  held.joysticks[0].axis_count = 1;
-  held.joysticks[0].axes = {0.5f};
-  held.joysticks[0].button_count = 1;
-  held.joysticks[0].buttons = 1;
-  hw.set_driver_station(held);
+  GateRig<StickDirect> rig{kGateToml, /*enable_now=*/false};
+  rig.hw.set_driver_station(ButtonDs(kTeleop, true, 0.5f));
   ::testing::internal::CaptureStderr();
-  hw.enable();
-  sim.step(20ms);
-  ASSERT_TRUE(robot_enabled(sim.node("gate")));
-  ExpectNeutral(hw);
+  rig.hw.enable();
+  rig.sim.step(20ms);
+  ASSERT_TRUE(robot_enabled(rig.sim.node("gate")));
+  ExpectNeutral(rig.hw);
   // The request still goes out every tick.
-  const std::uint64_t sent = GateRequests(sim);
-  sim.step(20ms);
-  EXPECT_EQ(GateRequests(sim), sent + 4);
-  ExpectNeutral(hw);
+  const std::uint64_t sent = GateRequests(rig.sim);
+  rig.sim.step(20ms);
+  EXPECT_EQ(GateRequests(rig.sim), sent + 4);
+  ExpectNeutral(rig.hw);
 
   // One line per enabled spell: this one, and the next after a disable.
-  hw.enable(false);
-  sim.step(20ms);
-  hw.enable();
-  sim.step(20ms);
-  ExpectNeutral(hw);
+  rig.hw.enable(false);
+  rig.sim.step(20ms);
+  rig.hw.enable();
+  rig.sim.step(20ms);
+  ExpectNeutral(rig.hw);
   const std::string err = ::testing::internal::GetCapturedStderr();
-  std::size_t lines = 0;
-  for (std::size_t at = err.find("gate: "); at != std::string::npos;
-       at = err.find("gate: ", at + 1)) {
-    ++lines;
-  }
-  EXPECT_EQ(lines, 2u) << err;
+  EXPECT_EQ(CountOccurrences(err, "gate: "), 2u) << err;
 }
 
 // What a Target-driven node does: drive only from what get() returned. It
@@ -2640,17 +2540,9 @@ struct Targeted {
 
 // REQ-SAFE-41
 TEST(TargetGate, ALiveTargetDrivesEveryOutputItsTickSet) {
-  auto sim = Sim::FromToml(kGateToml);
-  sim.add<Targeted>("gate");
-  SimHardware hw{sim};
-  hw.enable();
-  hw.set_driver_station(DsPacket(kTeleop));
-  sim.step(10ms);
-  for (auto t = 0ms; t < 20ms; t += 5ms) {
-    PublishTarget(sim, "gate", "teleop", Goal{0.5});
-    sim.step(5ms);
-  }
-  ExpectDriving(hw, 0.5);
+  GateRig<Targeted> rig;
+  rig.Hold(20ms);
+  ExpectDriving(rig.hw, 0.5);
 }
 
 // Keeps driving from the last target it got, whatever get() says now.
@@ -2671,42 +2563,34 @@ TEST(TargetGate, ATickWithoutALiveTargetIsNeutralWhateverUpdateSet) {
   for (const Loss loss :
        {Loss::kReleased, Loss::kStale, Loss::kEarlierGeneration}) {
     SCOPED_TRACE(static_cast<int>(loss));
-    auto sim = Sim::FromToml(kGateToml);
-    auto& gate = sim.add<Latching>("gate");
-    SimHardware hw{sim};
-    hw.enable();
-    hw.set_driver_station(DsPacket(kTeleop));
-    sim.step(10ms);
-    for (auto t = 0ms; t < 20ms; t += 5ms) {
-      PublishTarget(sim, "gate", "teleop", Goal{0.5});
-      sim.step(5ms);
-    }
-    ExpectDriving(hw, 0.5);
+    GateRig<Latching> rig;
+    rig.Hold(20ms);
+    ExpectDriving(rig.hw, 0.5);
     switch (loss) {
       case Loss::kReleased:
-        ReleaseTarget<Goal>(sim, "gate", "teleop");
-        sim.step(5ms);  // the next tick
+        ReleaseTarget<Goal>(rig.sim, "gate", "teleop");
+        rig.sim.step(5ms);  // the next tick
         break;
       case Loss::kStale:
         // The last publication is 5 ms old: at 95 ms it still drives, and
         // the first tick at an age of command_timeout_us does not.
-        sim.step(90ms);
-        ExpectDriving(hw, 0.5);
-        sim.step(5ms);
+        rig.sim.step(90ms);
+        ExpectDriving(rig.hw, 0.5);
+        rig.sim.step(5ms);
         break;
       case Loss::kEarlierGeneration: {
-        const std::uint64_t before = DriverStationGeneration(sim);
-        hw.set_driver_station(DsPacket(kAuto));
-        sim.step(10ms);
-        ASSERT_NE(DriverStationGeneration(sim), before);
-        PublishTarget(sim, "gate", "auto", Goal{0.5}, before);
-        sim.step(5ms);  // the drain that takes it
+        const std::uint64_t before = DriverStationGeneration(rig.sim);
+        rig.hw.set_driver_station(DsPacket(kAuto));
+        rig.sim.step(10ms);
+        ASSERT_NE(DriverStationGeneration(rig.sim), before);
+        PublishTarget(rig.sim, "gate", "auto", Goal{0.5}, before);
+        rig.sim.step(5ms);  // the drain that takes it
         break;
       }
     }
-    ASSERT_TRUE(gate.latched.has_value());
-    EXPECT_TRUE(robot_enabled(sim.node("gate")));
-    ExpectNeutral(hw);
+    ASSERT_TRUE(rig.gate.latched.has_value());
+    EXPECT_TRUE(robot_enabled(rig.sim.node("gate")));
+    ExpectNeutral(rig.hw);
   }
 }
 
@@ -2735,40 +2619,30 @@ struct Asking {
 
 // REQ-SAFE-41
 TEST(TargetGate, OnlyAGetInsideThisUpdateCounts) {
-  auto sim = Sim::FromToml(kGateToml);
-  auto& gate = sim.add<Asking>("gate");
-  SimHardware hw{sim};
-  hw.enable();
-  hw.set_driver_station(DsPacket(kTeleop));
-  sim.step(10ms);
-  const auto hold = [&](std::chrono::milliseconds d) {
-    for (auto t = 0ms; t < d; t += 5ms) {
-      PublishTarget(sim, "gate", "teleop", Goal{0.5});
-      sim.step(5ms);
-    }
-  };
+  GateRig<Asking> rig;
 
   // A live get() in every() alone leaves every tick neutral.
-  gate.ask_in_every = true;
-  hold(20ms);
-  ASSERT_TRUE(gate.seen_in_every);
-  ExpectNeutral(hw);
+  rig.gate.ask_in_every = true;
+  rig.Hold(20ms);
+  ASSERT_TRUE(rig.gate.seen_in_every);
+  ExpectNeutral(rig.hw);
 
   // Asked on alternate ticks: each tick drives exactly when it asked.
-  gate.ask_in_every = false;
-  gate.seen_in_every = false;
-  gate.ask_in_update = true;
-  hold(10ms);
-  ASSERT_TRUE(gate.seen);
+  rig.gate.ask_in_every = false;
+  rig.gate.seen_in_every = false;
+  rig.gate.ask_in_update = true;
+  rig.Hold(10ms);
+  ASSERT_TRUE(rig.gate.seen);
   for (int i = 0; i < 6; ++i) {
     SCOPED_TRACE(i);
-    hold(5ms);
-    const auto packet = sim.latest<hardware::Packet>("/hw/request/gate");
+    rig.Hold(5ms);
+    const auto packet = rig.sim.latest<hardware::Packet>("/hw/request/gate");
     ASSERT_TRUE(packet.has_value());
     hardware::Command command{};
     ASSERT_TRUE(hardware::Decode(packet->bytes(), command));
-    EXPECT_EQ(command.motors[0].mode, gate.asked ? hardware::Mode::kDutyCycle
-                                                 : hardware::Mode::kNeutral);
+    EXPECT_EQ(command.motors[0].mode, rig.gate.asked
+                                          ? hardware::Mode::kDutyCycle
+                                          : hardware::Mode::kNeutral);
   }
 }
 
@@ -2786,27 +2660,22 @@ TEST(TargetGate, SourceAloneInsideUpdateCountsAsALiveTarget) {
     GateDevices devices;
     std::string last_source;
   };
-  auto sim = Sim::FromToml(kGateToml);
-  auto& gate = sim.add<SourceOnly>("gate");
-  SimHardware hw{sim};
-  hw.enable();
-  hw.set_driver_station(DsPacket(kTeleop));
-  sim.step(10ms);
-  ASSERT_EQ(gate.last_source, "");
-  ExpectNeutral(hw);
-  EXPECT_TRUE(detail::NodeAccess::outputs_held(gate.node));
+  GateRig<SourceOnly> rig;
+  ASSERT_EQ(rig.gate.last_source, "");
+  ExpectNeutral(rig.hw);
+  EXPECT_TRUE(detail::NodeAccess::outputs_held(rig.gate.node));
 
-  PublishTarget(sim, "gate", "teleop", Goal{0.5});
-  sim.step(5ms);
-  EXPECT_EQ(gate.last_source, "teleop");
-  ExpectDriving(hw, 0.5);
-  EXPECT_FALSE(detail::NodeAccess::outputs_held(gate.node));
+  PublishTarget(rig.sim, "gate", "teleop", Goal{0.5});
+  rig.sim.step(5ms);
+  EXPECT_EQ(rig.gate.last_source, "teleop");
+  ExpectDriving(rig.hw, 0.5);
+  EXPECT_FALSE(detail::NodeAccess::outputs_held(rig.gate.node));
 
-  ReleaseTarget<Goal>(sim, "gate", "teleop");
-  sim.step(5ms);
-  EXPECT_EQ(gate.last_source, "");
-  ExpectNeutral(hw);
-  EXPECT_TRUE(detail::NodeAccess::outputs_held(gate.node));
+  ReleaseTarget<Goal>(rig.sim, "gate", "teleop");
+  rig.sim.step(5ms);
+  EXPECT_EQ(rig.gate.last_source, "");
+  ExpectNeutral(rig.hw);
+  EXPECT_TRUE(detail::NodeAccess::outputs_held(rig.gate.node));
 }
 
 // REQ-SAFE-41: a Target::get() made in the constructor or in a message
@@ -2836,35 +2705,30 @@ TEST(TargetGate, GetInConstructorOrCallbackDoesNotCountForUpdate) {
     bool seen_in_callback = false;
     bool ask_in_update = false;
   };
-  auto sim = Sim::FromToml(kGateToml);
-  auto& gate = sim.add<NonUpdateAsker>("gate");
-  ASSERT_TRUE(gate.asked_in_ctor);
-  SimHardware hw{sim};
-  hw.enable();
-  hw.set_driver_station(DsPacket(kTeleop));
-  sim.step(10ms);
+  GateRig<NonUpdateAsker> rig;
+  ASSERT_TRUE(rig.gate.asked_in_ctor);
   // Publish a fresh target so the next tick drains it into the Target's
   // subscription; update() itself does not ask.
-  PublishTarget(sim, "gate", "teleop", Goal{0.5});
-  sim.step(5ms);
-  ExpectNeutral(hw);
-  EXPECT_TRUE(detail::NodeAccess::outputs_held(gate.node));
+  PublishTarget(rig.sim, "gate", "teleop", Goal{0.5});
+  rig.sim.step(5ms);
+  ExpectNeutral(rig.hw);
+  EXPECT_TRUE(detail::NodeAccess::outputs_held(rig.gate.node));
 
   // Between ticks, wake the message callback while the drained target is live:
   // target.get() returns non-null in the callback, yet the next update() still
   // has no live target of its own and its outputs are held neutral.
-  sim.step(1ms);
-  sim.publish("/test/ping", Small{1.0f});
-  sim.step(4ms);
-  ASSERT_TRUE(gate.seen_in_callback);
-  ExpectNeutral(hw);
-  EXPECT_TRUE(detail::NodeAccess::outputs_held(gate.node));
+  rig.sim.step(1ms);
+  rig.sim.publish("/test/ping", Small{1.0f});
+  rig.sim.step(4ms);
+  ASSERT_TRUE(rig.gate.seen_in_callback);
+  ExpectNeutral(rig.hw);
+  EXPECT_TRUE(detail::NodeAccess::outputs_held(rig.gate.node));
 
   // Once update() itself asks, the same live target drives the tick.
-  gate.ask_in_update = true;
-  sim.step(5ms);
-  ExpectDriving(hw, 0.5);
-  EXPECT_FALSE(detail::NodeAccess::outputs_held(gate.node));
+  rig.gate.ask_in_update = true;
+  rig.sim.step(5ms);
+  ExpectDriving(rig.hw, 0.5);
+  EXPECT_FALSE(detail::NodeAccess::outputs_held(rig.gate.node));
 }
 
 // Drives from a live target each tick until told to throw: that update()
@@ -2906,35 +2770,27 @@ TEST(TargetGate, AThrownUpdateLeavesNothingToTheNextTick) {
        {Case{"sets without asking", false, true},
         Case{"asks and sets nothing", true, false}}) {
     SCOPED_TRACE(label);
-    auto sim = Sim::FromToml(kGateToml);
-    auto& gate = sim.add<Throwing>("gate");
-    SimHardware hw{sim};
-    hw.enable();
-    hw.set_driver_station(DsPacket(kTeleop));
-    sim.step(10ms);
-    for (auto t = 0ms; t < 20ms; t += 5ms) {
-      PublishTarget(sim, "gate", "teleop", Goal{0.5});
-      sim.step(5ms);
-    }
-    ExpectDriving(hw, 0.5);
+    GateRig<Throwing> rig;
+    rig.Hold(20ms);
+    ExpectDriving(rig.hw, 0.5);
 
-    gate.throw_now = true;
-    PublishTarget(sim, "gate", "teleop", Goal{0.5});
-    EXPECT_THROW(sim.step(5ms), std::runtime_error);
-    gate.ask = ask;
-    gate.set = set;
+    rig.gate.throw_now = true;
+    PublishTarget(rig.sim, "gate", "teleop", Goal{0.5});
+    EXPECT_THROW(rig.sim.step(5ms), std::runtime_error);
+    rig.gate.ask = ask;
+    rig.gate.set = set;
     // Up to the next update(), wherever the throw left the Sim's clock.
-    const int before = gate.updates;
-    for (int i = 0; i < 4 && gate.updates == before; ++i) {
-      PublishTarget(sim, "gate", "teleop", Goal{0.5});
-      sim.step(5ms);
+    const int before = rig.gate.updates;
+    for (int i = 0; i < 4 && rig.gate.updates == before; ++i) {
+      PublishTarget(rig.sim, "gate", "teleop", Goal{0.5});
+      rig.sim.step(5ms);
     }
-    ASSERT_EQ(gate.updates, before + 1) << "one update() after the throw";
+    ASSERT_EQ(rig.gate.updates, before + 1) << "one update() after the throw";
     // Applied, not requested: an output the request omits keeps its last
     // requested value in SimHardware's inspection view.
-    EXPECT_EQ(hw.applied_motor("gate", "m").mode, hardware::Mode::kNeutral);
-    EXPECT_FALSE(hw.applied_digital_output("gate", "led"));
-    EXPECT_EQ(hw.applied_pwm("gate", "servo"), std::nullopt);
+    EXPECT_EQ(rig.hw.applied_motor("gate", "m").mode, hardware::Mode::kNeutral);
+    EXPECT_FALSE(rig.hw.applied_digital_output("gate", "led"));
+    EXPECT_EQ(rig.hw.applied_pwm("gate", "servo"), std::nullopt);
   }
 }
 
@@ -2958,44 +2814,41 @@ struct Insisting {
 // nothing, and a disable. A disabled robot holds nothing back.
 // REQ-SAFE-41
 TEST(TargetGate, TheNodeReportsOutputsHeldOnlyWhileTheFlushHoldsThem) {
-  auto sim = Sim::FromToml(kGateToml);
-  auto& gate = sim.add<Insisting>("gate");
-  SimHardware hw{sim};
-  hw.set_driver_station(DsPacket(kTeleop));
-  const auto held = [&gate] {
-    return detail::NodeAccess::outputs_held(gate.node);
+  GateRig<Insisting> rig{kGateToml, /*enable_now=*/false};
+  const auto held = [&rig] {
+    return detail::NodeAccess::outputs_held(rig.gate.node);
   };
-  sim.step(10ms);
-  ASSERT_FALSE(robot_enabled(gate.node));
-  ExpectNeutral(hw);
+  rig.sim.step(10ms);
+  ASSERT_FALSE(robot_enabled(rig.gate.node));
+  ExpectNeutral(rig.hw);
   EXPECT_FALSE(held());
 
-  hw.enable();
-  sim.step(10ms);
-  ASSERT_TRUE(robot_enabled(gate.node));
-  ExpectNeutral(hw);
+  rig.hw.enable();
+  rig.sim.step(10ms);
+  ASSERT_TRUE(robot_enabled(rig.gate.node));
+  ExpectNeutral(rig.hw);
   EXPECT_TRUE(held());
 
-  PublishTarget(sim, "gate", "teleop", Goal{0.5});
-  sim.step(5ms);
-  ExpectDriving(hw, 0.5);
+  PublishTarget(rig.sim, "gate", "teleop", Goal{0.5});
+  rig.sim.step(5ms);
+  ExpectDriving(rig.hw, 0.5);
   EXPECT_FALSE(held());
 
-  ReleaseTarget<Goal>(sim, "gate", "teleop");
-  sim.step(5ms);
-  ExpectNeutral(hw);
+  ReleaseTarget<Goal>(rig.sim, "gate", "teleop");
+  rig.sim.step(5ms);
+  ExpectNeutral(rig.hw);
   EXPECT_TRUE(held());
 
-  gate.set = false;
-  sim.step(5ms);
+  rig.gate.set = false;
+  rig.sim.step(5ms);
   EXPECT_FALSE(held());
-  gate.set = true;
-  sim.step(5ms);
+  rig.gate.set = true;
+  rig.sim.step(5ms);
   EXPECT_TRUE(held());
 
-  hw.enable(false);
-  sim.step(20ms);
-  ASSERT_FALSE(robot_enabled(gate.node));
+  rig.hw.enable(false);
+  rig.sim.step(20ms);
+  ASSERT_FALSE(robot_enabled(rig.gate.node));
   EXPECT_FALSE(held());
 }
 
@@ -3013,16 +2866,12 @@ TEST(TargetGate, ACentrePulseWithoutATargetIsHeld) {
     Target<Goal> target;
     PwmOutput servo;
   };
-  auto sim = Sim::FromToml(kGateToml);
-  auto& gate = sim.add<Centring>("gate");
-  SimHardware hw{sim};
-  hw.set_driver_station(DsPacket(kTeleop));
-  hw.enable();
-  sim.step(20ms);
-  ASSERT_TRUE(robot_enabled(gate.node));
-  EXPECT_EQ(hw.pwm("gate", "servo"), std::nullopt);
-  EXPECT_EQ(hw.applied_pwm("gate", "servo"), std::nullopt);
-  EXPECT_TRUE(detail::NodeAccess::outputs_held(gate.node));
+  GateRig<Centring> rig;
+  rig.sim.step(10ms);
+  ASSERT_TRUE(robot_enabled(rig.gate.node));
+  EXPECT_EQ(rig.hw.pwm("gate", "servo"), std::nullopt);
+  EXPECT_EQ(rig.hw.applied_pwm("gate", "servo"), std::nullopt);
+  EXPECT_TRUE(detail::NodeAccess::outputs_held(rig.gate.node));
 }
 
 // Whether a node with no live target reports outputs held and prints the
@@ -3063,24 +2912,16 @@ TEST(TargetGate, OnlyANonNeutralOutputSetWithoutATargetIsReportedHeld) {
         Case{"nothing", Sets::kNothing, false, 0},
         Case{"only neutral", Sets::kOnlyNeutral, false, 0}}) {
     SCOPED_TRACE(label);
-    auto sim = Sim::FromToml(kGateToml);
-    auto& gate = sim.add<Untargeted>("gate");
-    gate.sets = sets;
-    SimHardware hw{sim};
-    hw.set_driver_station(DsPacket(kTeleop));
+    GateRig<Untargeted> rig{kGateToml, /*enable_now=*/false};
+    rig.gate.sets = sets;
     ::testing::internal::CaptureStderr();
-    hw.enable();
-    sim.step(40ms);
+    rig.hw.enable();
+    rig.sim.step(40ms);
     const std::string err = ::testing::internal::GetCapturedStderr();
-    ASSERT_TRUE(robot_enabled(gate.node));
-    EXPECT_FALSE(hw.applied_digital_output("gate", "led"));
-    EXPECT_EQ(detail::NodeAccess::outputs_held(gate.node), held);
-    std::size_t printed = 0;
-    for (std::size_t at = err.find("gate: "); at != std::string::npos;
-         at = err.find("gate: ", at + 1)) {
-      ++printed;
-    }
-    EXPECT_EQ(printed, lines) << err;
+    ASSERT_TRUE(robot_enabled(rig.gate.node));
+    EXPECT_FALSE(rig.hw.applied_digital_output("gate", "led"));
+    EXPECT_EQ(detail::NodeAccess::outputs_held(rig.gate.node), held);
+    EXPECT_EQ(CountOccurrences(err, "gate: "), lines) << err;
   }
 }
 
@@ -3102,21 +2943,18 @@ TEST(TargetGate, AZeroTorqueDemandIsAnOutputTheGateHolds) {
   std::string toml{kGateToml};
   toml.insert(toml.find("can_id = 1\n") + 11,
               "foc = true\nmax_torque_current_a = 5\n");
-  auto sim = Sim::FromToml(toml);
-  auto& gate = sim.add<Holding>("gate");
-  SimHardware hw{sim};
-  hw.set_driver_station(DsPacket(kTeleop));
-  hw.enable();
-  sim.step(20ms);
-  ASSERT_TRUE(robot_enabled(gate.node));
-  EXPECT_EQ(hw.applied_motor("gate", "m").mode, hardware::Mode::kNeutral);
-  EXPECT_TRUE(detail::NodeAccess::outputs_held(gate.node));
+  GateRig<Holding> rig{toml};
+  rig.sim.step(10ms);
+  ASSERT_TRUE(robot_enabled(rig.gate.node));
+  EXPECT_EQ(rig.hw.applied_motor("gate", "m").mode, hardware::Mode::kNeutral);
+  EXPECT_TRUE(detail::NodeAccess::outputs_held(rig.gate.node));
 
-  PublishTarget(sim, "gate", "teleop", Goal{0.5});
-  sim.step(5ms);
-  EXPECT_EQ(hw.applied_motor("gate", "m").mode, hardware::Mode::kTorqueCurrent);
-  EXPECT_EQ(hw.applied_motor("gate", "m").demand, 0.0);
-  EXPECT_FALSE(detail::NodeAccess::outputs_held(gate.node));
+  PublishTarget(rig.sim, "gate", "teleop", Goal{0.5});
+  rig.sim.step(5ms);
+  EXPECT_EQ(rig.hw.applied_motor("gate", "m").mode,
+            hardware::Mode::kTorqueCurrent);
+  EXPECT_EQ(rig.hw.applied_motor("gate", "m").demand, 0.0);
+  EXPECT_FALSE(detail::NodeAccess::outputs_held(rig.gate.node));
 }
 
 TEST(TargetEnvelope, IsTheHeaderThenTheMessage) {
@@ -3153,9 +2991,7 @@ TEST(Target, AConsumerStartedAfterATargetWasPublishedNeverDrivesOnIt) {
     auto sim = Sim::FromToml(kRobotToml);
     sim.add<ActuatingConsumer>("lift");
     SimHardware hw{sim};
-    hw.enable();
-    hw.set_driver_station(DsPacket(kTeleop));
-    sim.step(10ms);
+    StartTeleop(sim, hw);
     return DriverStationGeneration(sim);
   }();
   ASSERT_NE(generation, 0U);
@@ -3165,9 +3001,7 @@ TEST(Target, AConsumerStartedAfterATargetWasPublishedNeverDrivesOnIt) {
   PublishTarget(sim, "lift", "teleop", Goal{0.5}, generation);
   auto& lift = sim.add<ActuatingConsumer>("lift");
   SimHardware hw{sim};
-  hw.enable();
-  hw.set_driver_station(DsPacket(kTeleop));
-  sim.step(10ms);
+  StartTeleop(sim, hw);
   ASSERT_EQ(DriverStationGeneration(sim), generation);
   ASSERT_TRUE(robot_enabled(sim.node("lift")));
   // Every tick while the target is young enough for Target::get.
@@ -3223,12 +3057,7 @@ TEST(Target,
   auto sim = Sim::FromToml(kRobotToml);
   SimHardware hw{sim};
   hw.enable();
-  auto held_ds = DsPacket(kTeleop);
-  held_ds.joysticks[0].connected = true;
-  held_ds.joysticks[0].axis_count = 1;
-  held_ds.joysticks[0].axes[0] = 0.8f;
-  held_ds.joysticks[0].button_count = 1;
-  held_ds.joysticks[0].buttons = 1u;
+  const auto held_ds = ButtonDs(kTeleop, true, 0.8f);
   hw.set_driver_station(held_ds);
   sim.step(10ms);
 
@@ -3321,11 +3150,8 @@ TEST(Target, TargetEnvelopeBytesRejectsOverflowAndUint32Truncation) {
 // REQ-SAFE-07: opening a Target after start() fails atomically without leaking
 // lane subscriptions onto the node.
 TEST(Target, LateOpenTargetFailsAtomicallyWithoutLeakingSubscriptions) {
-  struct Empty {
-    explicit Empty(Node&) {}
-  };
   auto sim = Sim::FromToml(kRobotToml);
-  sim.add<Empty>("lift");
+  sim.add<EmptyNode>("lift");
   Node& node = sim.node("lift");
   EXPECT_THROW((void)Target<Goal>(node), std::logic_error);
   EXPECT_TRUE(detail::NodeAccess::optional_topics(node).empty());
@@ -3337,33 +3163,23 @@ TEST(Target, LateOpenTargetFailsAtomicallyWithoutLeakingSubscriptions) {
 // Once DS(B2) arrives, OperatorArming disarms until neutral, then drives on B2.
 // A zero ds.boot_id (send_joystick) still selects with nonzero hw.boot_id.
 TEST(Target, TargetGetRefusesCrossBootStateAndDriverStation) {
-  const auto make_ds = [](bool held) {
-    auto data = DsPacket(kTeleop);
-    data.joysticks[0].connected = true;
-    data.joysticks[0].button_count = 1;
-    data.joysticks[0].buttons = held ? 1u : 0u;
-    return data;
-  };
-
   auto sim = Sim::FromToml(std::string{kRobotToml} +
                            "[subsystems.operator]\nperiod_us = 20000\n");
   auto& op = sim.add<Operator>("operator");
   auto& lift = sim.add<ActuatingConsumer>("lift");
   SimHardware hw{sim};
   hw.enable();
-  hw.set_driver_station(make_ds(false));
+  hw.set_driver_station(ButtonDs(kTeleop, false));
   sim.step(60ms);
-  hw.set_driver_station(make_ds(true));
+  hw.set_driver_station(ButtonDs(kTeleop, true));
   sim.step(40ms);
   ASSERT_TRUE(op.arming.armed());
   ASSERT_NE(lift.target.get(), nullptr);
   ASSERT_EQ(hw.motor_request("lift", "m").mode, hardware::Mode::kDutyCycle);
 
-  const auto state1_pkt = sim.latest<hardware::Packet>(hardware::kStateTopic);
-  ASSERT_TRUE(state1_pkt.has_value());
-  hardware::State state1{};
-  ASSERT_TRUE(hardware::Decode(state1_pkt->bytes(), state1));
-  ASSERT_NE(state1.boot_id, 0u);
+  const auto state1 = LatestState(sim);
+  ASSERT_TRUE(state1.has_value());
+  ASSERT_NE(state1->boot_id, 0u);
 
   // Gateway reboots to B2 and publishes State(B2, kConfigured|kEnabled) while
   // DS(B2) is withheld and DS(B1) stays fresh (< 100 ms command_timeout_us).
@@ -3371,11 +3187,9 @@ TEST(Target, TargetGetRefusesCrossBootStateAndDriverStation) {
   hw.reboot();
   sim.step(20ms);
 
-  const auto state2_pkt = sim.latest<hardware::Packet>(hardware::kStateTopic);
-  ASSERT_TRUE(state2_pkt.has_value());
-  hardware::State state2{};
-  ASSERT_TRUE(hardware::Decode(state2_pkt->bytes(), state2));
-  ASSERT_NE(state2.boot_id, state1.boot_id);
+  const auto state2 = LatestState(sim);
+  ASSERT_TRUE(state2.has_value());
+  ASSERT_NE(state2->boot_id, state1->boot_id);
   EXPECT_TRUE(robot_enabled(sim.node("lift")));
   EXPECT_TRUE(op.arming.armed());
   const auto active_b1 = LatestTarget<Goal>(sim, "lift", "teleop");
@@ -3389,22 +3203,22 @@ TEST(Target, TargetGetRefusesCrossBootStateAndDriverStation) {
   ASSERT_TRUE(req_pkt.has_value());
   hardware::Command req{};
   ASSERT_TRUE(hardware::Decode(req_pkt->bytes(), req));
-  EXPECT_EQ(req.boot_id, state2.boot_id);
+  EXPECT_EQ(req.boot_id, state2->boot_id);
   ASSERT_GE(req.count, 1u);
   EXPECT_EQ(req.motors[0].mode, hardware::Mode::kNeutral);
 
   // Deliver DS(B2) with button still held: OperatorArming disarms until
   // neutral, then drives on B2.
-  hw.set_driver_station(make_ds(true));
+  hw.set_driver_station(ButtonDs(kTeleop, true));
   sim.step(40ms);
   EXPECT_FALSE(op.arming.armed());
   EXPECT_EQ(lift.target.get(), nullptr);
   EXPECT_EQ(hw.motor_request("lift", "m").mode, hardware::Mode::kNeutral);
 
-  hw.set_driver_station(make_ds(false));
+  hw.set_driver_station(ButtonDs(kTeleop, false));
   sim.step(40ms);
   EXPECT_TRUE(op.arming.armed());
-  hw.set_driver_station(make_ds(true));
+  hw.set_driver_station(ButtonDs(kTeleop, true));
   sim.step(40ms);
   EXPECT_NE(lift.target.get(), nullptr);
   EXPECT_EQ(hw.motor_request("lift", "m").mode, hardware::Mode::kDutyCycle);
@@ -3418,22 +3232,16 @@ TEST(Target, TargetGetRefusesCrossBootStateAndDriverStation) {
     SimHardware hw2{sim2};
     hw2.enable();
     sim2.step(10ms);
-    const auto hw2_state_pkt =
-        sim2.latest<hardware::Packet>(hardware::kStateTopic);
-    ASSERT_TRUE(hw2_state_pkt.has_value());
-    hardware::State hw2_state{};
-    ASSERT_TRUE(hardware::Decode(hw2_state_pkt->bytes(), hw2_state));
-    ASSERT_NE(hw2_state.boot_id, 0u);
+    const auto hw2_state = LatestState(sim2);
+    ASSERT_TRUE(hw2_state.has_value());
+    ASSERT_NE(hw2_state->boot_id, 0u);
 
     ds::ModeTracker tracker;
     auto zero_boot_ds = DsPacket(kTeleop);
     zero_boot_ds.boot_id = 0;
     zero_boot_ds.sample_time_us = 10000;
     tracker.Stamp(zero_boot_ds);
-    hardware::Packet packet{};
-    packet.size =
-        static_cast<std::uint32_t>(ds::Encode(zero_boot_ds, packet.data));
-    sim2.publish(hardware::kDriverStationTopic, packet);
+    PublishDs(sim2, zero_boot_ds);
     PublishTarget(sim2, "lift", "teleop", Goal{0.5},
                   zero_boot_ds.mode_since_us);
     sim2.step(5ms);
@@ -3470,18 +3278,11 @@ dio = 1
     void update() {
       if (!probe_post_start) return;
       probe_post_start = false;
-      const auto expect_refused = [](const auto& fn) {
-        try {
-          fn();
-          return false;
-        } catch (const std::logic_error&) {
-          return true;
-        }
-      };
-      motor_b_refused = expect_refused([&] { (void)Motor(node, "b"); });
-      dout_refused = expect_refused([&] { (void)DigitalOutput(node, "led"); });
-      pwm_refused = expect_refused([&] { (void)PwmOutput(node, "servo"); });
-      din_refused = expect_refused([&] { (void)DigitalInput(node, "beam"); });
+      motor_b_refused = ThrowsLogicError([&] { (void)Motor(node, "b"); });
+      dout_refused =
+          ThrowsLogicError([&] { (void)DigitalOutput(node, "led"); });
+      pwm_refused = ThrowsLogicError([&] { (void)PwmOutput(node, "servo"); });
+      din_refused = ThrowsLogicError([&] { (void)DigitalInput(node, "beam"); });
     }
     Node& node;
     Motor a;
@@ -3502,40 +3303,19 @@ dio = 1
   EXPECT_TRUE(mech.din_refused);
 
   // Off-loop-thread construction refuses both existing and new handles.
-  bool off_motor_a = false;
-  bool off_motor_b = false;
-  bool off_dout = false;
-  bool off_pwm = false;
-  bool off_din = false;
-  std::thread worker{[&] {
-    const auto refused = [](const auto& fn) {
-      try {
-        fn();
-        return false;
-      } catch (const std::logic_error&) {
-        return true;
-      }
-    };
-    off_motor_a = refused([&] { (void)Motor(mech.node, "a"); });
-    off_motor_b = refused([&] { (void)Motor(mech.node, "b"); });
-    off_dout = refused([&] { (void)DigitalOutput(mech.node, "led"); });
-    off_pwm = refused([&] { (void)PwmOutput(mech.node, "servo"); });
-    off_din = refused([&] { (void)DigitalInput(mech.node, "beam"); });
-  }};
-  worker.join();
-  EXPECT_TRUE(off_motor_a);
-  EXPECT_TRUE(off_motor_b);
-  EXPECT_TRUE(off_dout);
-  EXPECT_TRUE(off_pwm);
-  EXPECT_TRUE(off_din);
+  EXPECT_TRUE(ThrowsLogicErrorOffThread([&] { (void)Motor(mech.node, "a"); }));
+  EXPECT_TRUE(ThrowsLogicErrorOffThread([&] { (void)Motor(mech.node, "b"); }));
+  EXPECT_TRUE(ThrowsLogicErrorOffThread(
+      [&] { (void)DigitalOutput(mech.node, "led"); }));
+  EXPECT_TRUE(
+      ThrowsLogicErrorOffThread([&] { (void)PwmOutput(mech.node, "servo"); }));
+  EXPECT_TRUE(ThrowsLogicErrorOffThread(
+      [&] { (void)DigitalInput(mech.node, "beam"); }));
 
   // Post-start input construction on a node without HardwareLink fails without
   // lazily attaching HardwareLink.
-  struct Empty {
-    explicit Empty(Node&) {}
-  };
   auto sim_empty = Sim::FromToml(kDeviceGuardToml);
-  sim_empty.add<Empty>("mech");
+  sim_empty.add<EmptyNode>("mech");
   Node& empty_node = sim_empty.node("mech");
   EXPECT_THROW((void)DigitalInput(empty_node, "beam"), std::logic_error);
   EXPECT_EQ(
@@ -3547,11 +3327,8 @@ dio = 1
 // fail cleanly without lazily attaching Targets, and target_sources /
 // target_bytes refuse off-loop-thread calls.
 TEST(Target, InvalidTargetLookupsDoNotAttachExtensionAndRefuseOffLoopThread) {
-  struct Empty {
-    explicit Empty(Node&) {}
-  };
   auto sim = Sim::FromToml(kRobotToml);
-  sim.add<Empty>("lift");
+  sim.add<EmptyNode>("lift");
   Node& empty = sim.node("lift");
   std::int32_t source = -1;
   EXPECT_THROW((void)detail::TargetAccess::target_get(empty, 0, source),
@@ -3568,23 +3345,10 @@ TEST(Target, InvalidTargetLookupsDoNotAttachExtensionAndRefuseOffLoopThread) {
   auto sim2 = Sim::FromToml(kRobotToml);
   sim2.add<Consumer<Goal>>("lift");
   Node& node = sim2.node("lift");
-  bool sources_refused = false;
-  bool bytes_refused = false;
-  std::thread worker{[&] {
-    try {
-      (void)detail::TargetAccess::target_sources(node, 0);
-    } catch (const std::logic_error&) {
-      sources_refused = true;
-    }
-    try {
-      (void)detail::TargetAccess::target_bytes(node, 0);
-    } catch (const std::logic_error&) {
-      bytes_refused = true;
-    }
-  }};
-  worker.join();
-  EXPECT_TRUE(sources_refused);
-  EXPECT_TRUE(bytes_refused);
+  EXPECT_TRUE(ThrowsLogicErrorOffThread(
+      [&] { (void)detail::TargetAccess::target_sources(node, 0); }));
+  EXPECT_TRUE(ThrowsLogicErrorOffThread(
+      [&] { (void)detail::TargetAccess::target_bytes(node, 0); }));
 
   // Post-start and off-loop-thread OperatorArming and TargetLane construction
   // must fail closed without mutating node state or attaching Targets (even
@@ -3605,23 +3369,10 @@ TEST(Target, InvalidTargetLookupsDoNotAttachExtensionAndRefuseOffLoopThread) {
   EXPECT_THROW((void)detail::TargetAccess::lane_release(ds_node, 0),
                std::out_of_range);
 
-  bool off_arming_refused = false;
-  bool off_lane_refused = false;
-  std::thread off_worker{[&] {
-    try {
-      (void)OperatorArming(ds_node);
-    } catch (const std::logic_error&) {
-      off_arming_refused = true;
-    }
-    try {
-      (void)TargetLane<Goal>(ds_node, "lift", "auto");
-    } catch (const std::logic_error&) {
-      off_lane_refused = true;
-    }
-  }};
-  off_worker.join();
-  EXPECT_TRUE(off_arming_refused);
-  EXPECT_TRUE(off_lane_refused);
+  EXPECT_TRUE(
+      ThrowsLogicErrorOffThread([&] { (void)OperatorArming(ds_node); }));
+  EXPECT_TRUE(ThrowsLogicErrorOffThread(
+      [&] { (void)TargetLane<Goal>(ds_node, "lift", "auto"); }));
   EXPECT_THROW((void)detail::TargetAccess::arming_armed(ds_node, 0),
                std::out_of_range);
   EXPECT_THROW((void)detail::TargetAccess::lane_release(ds_node, 0),

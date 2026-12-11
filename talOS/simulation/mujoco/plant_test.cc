@@ -11,7 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <numbers>
@@ -19,10 +19,12 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "talOS/hardware/sim_plant.h"
 #include "talOS/node/allocation_probe.h"
+#include "talOS/process/test_support.h"
 #include "talOS/simulation/mujoco/world_rules.h"
 
 namespace talos::simulation::mujoco {
@@ -32,6 +34,8 @@ using hardware::ConfigError;
 using hardware::sim::PlantDrive;
 using hardware::sim::PlantInput;
 using hardware::sim::PlantMotor;
+using testing::ScopedTempDir;
+using testing::ThrowsContaining;
 
 constexpr double kPi = std::numbers::pi;
 constexpr double kH = 0.005;  // the option table's step
@@ -52,21 +56,16 @@ const T* At(const T* array, int stride, int index) {
   return array + static_cast<std::ptrdiff_t>(stride) * index;
 }
 
-std::string Write(const std::string& name, const std::string& xml) {
-  const std::string path = ::testing::TempDir() + "/" + name;
-  std::ofstream(path) << xml;
-  return path;
-}
-
 std::unique_ptr<MujocoPlant> Make(const std::string& name,
                                   const std::string& robot_xml,
                                   std::span<const PlantMotor> motors,
                                   PlantModel model = {},
                                   const std::string& field_xml = "") {
   InstallMujocoProcessHandlers();
-  model.robot_xml = Write(name + "_robot.xml", robot_xml);
+  ScopedTempDir tmp;
+  model.robot_xml = tmp.write(name + "_robot.xml", robot_xml).string();
   if (!field_xml.empty()) {
-    model.field_xml = Write(name + "_field.xml", field_xml);
+    model.field_xml = tmp.write(name + "_field.xml", field_xml).string();
   }
   return MakePlant(model, motors);
 }
@@ -82,22 +81,58 @@ std::vector<bool> Bind(MujocoPlant& plant, std::span<const PlantMotor> motors,
   return std::vector<bool>(owned.get(), owned.get() + motors.size());
 }
 
+std::string RobotXml(std::string_view worldbody,
+                     std::string_view after_world = "",
+                     std::string_view before_world = "") {
+  return std::string(R"(<mujoco><compiler angle="radian"/>)") +
+         std::string(before_world) + "<worldbody>" + std::string(worldbody) +
+         "</worldbody>" + std::string(after_world) + "</mujoco>";
+}
+
+std::string FieldXml(std::string_view extra_world = "",
+                     std::string_view before_world = "",
+                     bool dual_carpet = false) {
+  const std::string_view carpet =
+      dual_carpet
+          ? R"(<geom name="carpet_piece" type="plane" pos="8 4 0" size="11 7 0.1" contype="8" conaffinity="0" condim="6" friction="0.8 0.001 0.01" group="0"/>)"
+            R"(<geom name="carpet_robot" type="plane" pos="8 4 0" size="11 7 0.1" contype="16" conaffinity="0" condim="3" friction="0.8 0.005 0.0001" group="3"/>)"
+          : R"(<geom name="carpet_robot" type="plane" size="5 5 0.1" contype="16" conaffinity="0"/>)";
+  return std::string("<mujoco>") + std::string(before_world) + "<worldbody>" +
+         std::string(carpet) + std::string(extra_world) +
+         "</worldbody></mujoco>";
+}
+
+// Minimal callback-driven WorldRules for focused one-off hooks.
+class CallbackRule final : public WorldRules {
+ public:
+  std::function<void(const mjModel&, mjData&)> on_attach;
+  std::function<bool(mjModel&, mjData&, uint64_t, const MatchInput&)>
+      on_after_step;
+  void Attach(const mjModel& m, mjData& d) override {
+    if (on_attach) on_attach(m, d);
+  }
+  bool AfterStep(mjModel& m, mjData& d, uint64_t step,
+                 const MatchInput& in) override {
+    return on_after_step ? on_after_step(m, d, step, in) : true;
+  }
+  std::string_view failure() const override { return {}; }
+};
+
 // A robot whose welded root holds one hinge `joint` about z, of inertia
 // `inertia` about it, driven by <motor name="arm">.
 std::string HingeRobot(double inertia, std::string_view joint_extra = "") {
-  return R"(<mujoco><compiler angle="radian"/><worldbody>
-  <body name="base" pos="0 0 0.5">
+  const std::string j = std::to_string(inertia);
+  return RobotXml(
+      R"(<body name="base" pos="0 0 0.5">
     <inertial pos="0 0 0" mass="1" diaginertia="0.1 0.1 0.1"/>
     <body name="arm">
       <joint name="arm_joint" type="hinge" axis="0 0 1" )" +
-         std::string(joint_extra) + R"(/>
+          std::string(joint_extra) + R"(/>
       <inertial pos="0 0 0" mass="1" diaginertia=")" +
-         std::to_string(inertia) + " " + std::to_string(inertia) + " " +
-         std::to_string(inertia) + R"("/>
+          j + " " + j + " " + j + R"("/>
     </body>
-  </body>
-</worldbody>
-<actuator><motor name="arm" joint="arm_joint"/></actuator></mujoco>)";
+  </body>)",
+      R"(<actuator><motor name="arm" joint="arm_joint"/></actuator>)");
 }
 
 // REQ-DEV-37: a motor is bound by the actuator of its name, whatever the
@@ -286,17 +321,14 @@ TEST(MujocoPlant, RotorCountsFromTheActuatorsReferenceLength) {
 // A free root's chassis heading is continuous: a root spun past ±π by the
 // reaction of a motor reads a yaw that keeps going, at the rate it reports.
 TEST(MujocoPlant, ChassisYawIsContinuousAcrossPi) {
-  const std::string field = R"(<mujoco><option gravity="0 0 0"/><worldbody>
-  <geom name="carpet_robot" type="plane" size="5 5 0.1" contype="16" conaffinity="0"/>
-</worldbody></mujoco>)";
-  const std::string robot = R"(<mujoco><compiler angle="radian"/><worldbody>
-  <body name="chassis" pos="0 0 1"><freejoint name="root"/>
+  const std::string field = FieldXml("", R"(<option gravity="0 0 0"/>)");
+  const std::string robot = RobotXml(
+      R"(<body name="chassis" pos="0 0 1"><freejoint name="root"/>
     <inertial pos="0 0 0" mass="1" diaginertia="0.01 0.01 0.01"/>
     <body name="flywheel"><joint name="spin_joint" axis="0 0 1"/>
       <inertial pos="0 0 0" mass="1" diaginertia="0.01 0.01 0.02"/></body>
-  </body>
-</worldbody>
-<actuator><motor name="spin" joint="spin_joint"/></actuator></mujoco>)";
+  </body>)",
+      R"(<actuator><motor name="spin" joint="spin_joint"/></actuator>)");
   const std::vector<PlantMotor> motors = {Motor("spin")};
   auto plant = Make("yaw", robot, motors, {}, field);
   Bind(*plant, motors);
@@ -332,41 +364,33 @@ TEST(MujocoPlant, ChassisYawIsContinuousAcrossPi) {
 // semi-implicit Euler advances x by h·vx exactly; a swap or the robot frame
 // puts a component 0.6 m/s or more off.
 TEST(MujocoPlant, ChassisVelocityIsTheRootsInTheFieldFrame) {
-  const std::string field = R"(<mujoco><option gravity="0 0 0"/><worldbody>
-  <geom name="carpet_robot" type="plane" size="5 5 0.1" contype="16" conaffinity="0"/>
-</worldbody></mujoco>)";
-  const std::string robot = R"(<mujoco><compiler angle="radian"/><worldbody>
-  <body name="chassis" pos="0 0 1"><freejoint name="root"/>
+  const std::string field = FieldXml("", R"(<option gravity="0 0 0"/>)");
+  const std::string robot = RobotXml(
+      R"(<body name="chassis" pos="0 0 1"><freejoint name="root"/>
     <inertial pos="0 0 0" mass="20" diaginertia="1 1 2"/>
-  </body>
-</worldbody></mujoco>)";
+  </body>)");
   constexpr double kVx = 1.2;     // field frame, m/s
   constexpr double kVy = 0.5;     // field frame, m/s
   constexpr double kOmega = 0.8;  // rad/s about field z
   // Sets the root's velocity once, after the first step: a free joint's
   // linear velocity is in the world frame, its angular one in the body's,
   // whose z is the world's while the root stays level.
-  class Launch final : public WorldRules {
-   public:
-    void Attach(const mjModel& model, mjData& /*data*/) override {
-      dof_ = model.jnt_dofadr[model.body_jntadr[mj_name2id(&model, mjOBJ_BODY,
-                                                           "chassis")]];
-    }
-    bool AfterStep(mjModel& /*model*/, mjData& data, uint64_t step,
-                   const MatchInput& /*input*/) override {
-      if (step != 1) return true;
-      mjtNum* v = data.qvel + dof_;
-      v[0] = kVx;
-      v[1] = kVy;
-      v[2] = v[3] = v[4] = 0.0;
-      v[5] = kOmega;
-      return true;
-    }
-    std::string_view failure() const override { return {}; }
-
-   private:
-    int dof_{};
-  } launch;
+  int dof = 0;
+  CallbackRule launch;
+  launch.on_attach = [&dof](const mjModel& model, mjData&) {
+    dof = model.jnt_dofadr[model.body_jntadr[mj_name2id(&model, mjOBJ_BODY,
+                                                        "chassis")]];
+  };
+  launch.on_after_step = [&dof](mjModel&, mjData& data, uint64_t step,
+                                const MatchInput&) {
+    if (step != 1) return true;
+    mjtNum* v = data.qvel + dof;
+    v[0] = kVx;
+    v[1] = kVy;
+    v[2] = v[3] = v[4] = 0.0;
+    v[5] = kOmega;
+    return true;
+  };
   PlantModel pose;
   pose.start_x_m = 1.0;
   pose.start_y_m = -0.5;
@@ -613,29 +637,14 @@ TEST(MujocoPlant, AFailingRuleFailsThePlantForGood) {
 // naming the warning and the joint, not blamed on the first Step; the plant
 // is failed and takes no further rule.
 TEST(MujocoPlant, AnUnstableAttachIsRefusedWhenAdded) {
-  class BadPlacement final : public WorldRules {
-   public:
-    void Attach(const mjModel& /*model*/, mjData& data) override {
-      data.qpos[0] = std::numeric_limits<double>::quiet_NaN();
-    }
-    bool AfterStep(mjModel& /*model*/, mjData& /*data*/, uint64_t /*step*/,
-                   const MatchInput& /*input*/) override {
-      return true;
-    }
-    std::string_view failure() const override { return {}; }
+  CallbackRule bad;
+  bad.on_attach = [](const mjModel&, mjData& data) {
+    data.qpos[0] = std::numeric_limits<double>::quiet_NaN();
   };
   const std::vector<PlantMotor> motors = {Motor("arm")};
   auto plant = Make("bad_attach", HingeRobot(0.01), motors);
-  BadPlacement bad;
-  try {
-    plant->AddRules(bad);
-    ADD_FAILURE() << "not refused";
-  } catch (const std::invalid_argument& error) {
-    const std::string_view message = error.what();
-    EXPECT_NE(message.find("Attach"), std::string_view::npos) << message;
-    EXPECT_NE(message.find("BADQPOS"), std::string_view::npos) << message;
-    EXPECT_NE(message.find("arm_joint"), std::string_view::npos) << message;
-  }
+  EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+      [&] { plant->AddRules(bad); }, {"Attach", "BADQPOS", "arm_joint"}));
   EXPECT_FALSE(plant->failure().empty());
   EXPECT_FALSE(plant->Step(1, {}));
   std::vector<RuleCall> log;
@@ -646,10 +655,8 @@ TEST(MujocoPlant, AnUnstableAttachIsRefusedWhenAdded) {
 // A model MakePlant cannot bind or place is refused before it runs, naming
 // the element and the file.
 TEST(MakePlant, RefusesAModelItCannotBindOrPlace) {
-  const std::string field = R"(<mujoco><worldbody>
-  <geom name="carpet_robot" type="plane" size="5 5 0.1" contype="16" conaffinity="0"/>
-  <site name="blue_hub_score" pos="1 1 1"/>
-</worldbody></mujoco>)";
+  const std::string field =
+      FieldXml(R"(<site name="blue_hub_score" pos="1 1 1"/>)");
   const auto robot = [](std::string_view body, std::string_view actuator,
                         std::string_view world = "",
                         std::string_view joint = "",
@@ -746,15 +753,9 @@ TEST(MakePlant, RefusesAModelItCannotBindOrPlace) {
   const std::vector<PlantMotor> motors = {Motor("arm")};
   for (const Case& row : cases) {
     SCOPED_TRACE(row.what);
-    try {
-      Make("refused", row.xml, motors, {}, field);
-      ADD_FAILURE() << "not refused";
-    } catch (const std::invalid_argument& error) {
-      const std::string message = error.what();
-      EXPECT_NE(message.find(row.names), std::string::npos) << message;
-      EXPECT_NE(message.find("refused_robot.xml"), std::string::npos)
-          << message;
-    }
+    EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+        [&] { Make("refused", row.xml, motors, {}, field); },
+        {row.names, "refused_robot.xml"}));
   }
 }
 
@@ -835,17 +836,14 @@ TEST(MakePlant, StartPoseComposesWithTheAuthoredPose) {
 // A robot whose angles are radians, attached to a field in MJCF's default
 // degrees, keeps its own unit, and the field keeps its.
 TEST(MakePlant, RadianRobotInADegreeFieldKeepsItsAngles) {
-  const std::string field = R"(<mujoco><worldbody>
-  <geom name="carpet_robot" type="plane" size="5 5 0.1" contype="16" conaffinity="0"/>
-  <geom name="ramp" type="box" size="1 1 0.1" euler="0 0 90" pos="3 3 0" contype="1" conaffinity="0"/>
-</worldbody></mujoco>)";
-  const std::string robot = R"(<mujoco><compiler angle="radian"/><worldbody>
-  <body name="chassis" pos="0 0 0.5" euler="0 0 0.5">
+  const std::string field = FieldXml(
+      R"(<geom name="ramp" type="box" size="1 1 0.1" euler="0 0 90" pos="3 3 0" contype="1" conaffinity="0"/>)");
+  const std::string robot = RobotXml(
+      R"(<body name="chassis" pos="0 0 0.5" euler="0 0 0.5">
     <inertial pos="0 0 0" mass="1" diaginertia="0.1 0.1 0.1"/>
     <body name="arm"><joint name="arm_joint" axis="0 0 1" range="0 1.5" limited="true"/>
       <inertial pos="0 0 0" mass="1" diaginertia="0.01 0.01 0.01"/></body>
-  </body>
-</worldbody></mujoco>)";
+  </body>)");
   auto plant = Make("units", robot, {}, {}, field);
   const mjModel* m = plant->model();
   const int joint = mj_name2id(m, mjOBJ_JOINT, "arm_joint");
@@ -860,28 +858,20 @@ TEST(MakePlant, RadianRobotInADegreeFieldKeepsItsAngles) {
 // A robot default class named like a field class (and both models' main
 // class) applies to the robot's geoms only, and the field's to its own.
 TEST(MakePlant, SameNamedDefaultClassesStayApart) {
-  const std::string field = R"(<mujoco>
-<default>
-  <geom friction="0.6"/>
-  <default class="structure"><geom contype="1" conaffinity="0" friction="0.4"/></default>
-</default>
-<worldbody>
-  <geom name="carpet_robot" type="plane" size="5 5 0.1" contype="16" conaffinity="0"/>
-  <geom name="wall" class="structure" type="box" size="1 0.1 0.5" pos="3 0 0.5"/>
-  <geom name="plain_field" type="box" size="0.1 0.1 0.1" pos="4 0 0.1" contype="1" conaffinity="0"/>
-</worldbody></mujoco>)";
-  const std::string robot = R"(<mujoco><compiler angle="radian"/>
-<default>
-  <geom contype="4" conaffinity="21" friction="0.9"/>
-  <default class="structure"><geom contype="0" conaffinity="0" friction="0.3"/></default>
-</default>
-<worldbody>
-  <body name="chassis" pos="0 0 0.5">
+  const std::string field = FieldXml(
+      R"(<geom name="wall" class="structure" type="box" size="1 0.1 0.5" pos="3 0 0.5"/>
+  <geom name="plain_field" type="box" size="0.1 0.1 0.1" pos="4 0 0.1" contype="1" conaffinity="0"/>)",
+      R"(<default><geom friction="0.6"/>
+  <default class="structure"><geom contype="1" conaffinity="0" friction="0.4"/></default></default>)");
+  const std::string robot = RobotXml(
+      R"(<body name="chassis" pos="0 0 0.5">
     <inertial pos="0 0 0" mass="1" diaginertia="0.1 0.1 0.1"/>
     <geom name="bumper" class="structure" type="box" size="0.3 0.05 0.05"/>
     <geom name="plain_robot" type="box" size="0.3 0.3 0.05"/>
-  </body>
-</worldbody></mujoco>)";
+  </body>)",
+      "",
+      R"(<default><geom contype="4" conaffinity="21" friction="0.9"/>
+  <default class="structure"><geom contype="0" conaffinity="0" friction="0.3"/></default></default>)");
   auto plant = Make("classes", robot, {}, {}, field);
   const mjModel* m = plant->model();
   struct Expected {
@@ -905,21 +895,14 @@ TEST(MakePlant, SameNamedDefaultClassesStayApart) {
 // The option table wins over the field's and the robot's <option> and
 // <size>, and step_us comes from it.
 TEST(MakePlant, OptionTableWinsOverBothModels) {
-  const std::string field = R"(<mujoco>
-<option timestep="0.002" cone="pyramidal" iterations="5"/>
-<worldbody>
-  <geom name="carpet_robot" type="plane" size="5 5 0.1" contype="16" conaffinity="0"/>
-</worldbody></mujoco>)";
-  const std::string robot = R"(<mujoco><compiler angle="radian"/>
-<option timestep="0.001" iterations="50" integrator="RK4" solver="Newton" tolerance="1e-3">
-  <flag sleep="enable" autoreset="enable"/>
-</option>
-<size memory="1M"/>
-<worldbody>
-  <body name="chassis" pos="0 0 0.5">
-    <inertial pos="0 0 0" mass="1" diaginertia="0.1 0.1 0.1"/>
-  </body>
-</worldbody></mujoco>)";
+  const std::string field = FieldXml(
+      "", R"(<option timestep="0.002" cone="pyramidal" iterations="5"/>)");
+  const std::string robot = RobotXml(
+      R"(<body name="chassis" pos="0 0 0.5">
+    <inertial pos="0 0 0" mass="1" diaginertia="0.1 0.1 0.1"/></body>)",
+      "",
+      R"(<option timestep="0.001" iterations="50" integrator="RK4" solver="Newton" tolerance="1e-3">
+  <flag sleep="enable" autoreset="enable"/></option><size memory="1M"/>)");
   auto plant = Make("options", robot, {}, {}, field);
   const mjOption& option = plant->model()->opt;
   EXPECT_EQ(plant->step_us(), 5000u);
@@ -1203,31 +1186,22 @@ TEST(MujocoPlant, StepRefusesNonFiniteAndInvertedDrivesWithoutMutatingState) {
 // REQ-DEV-37: a WorldRules::AfterStep that writes NaN or Inf into qpos or qvel
 // fails that Step immediately rather than leaking non-finite rotor state.
 TEST(MujocoPlant, RuleWritingNonFiniteStateFailsThatStep) {
-  class CorruptingRule final : public WorldRules {
-   public:
-    explicit CorruptingRule(bool corrupt_vel) : corrupt_vel_(corrupt_vel) {}
-    void Attach(const mjModel& /*model*/, mjData& /*data*/) override {}
-    bool AfterStep(mjModel& /*model*/, mjData& data, uint64_t /*step*/,
-                   const MatchInput& /*input*/) override {
-      if (corrupt_vel_) {
-        data.qvel[0] = std::numeric_limits<double>::infinity();
-      } else {
-        data.qpos[0] = std::numeric_limits<double>::quiet_NaN();
-      }
-      return true;
-    }
-    std::string_view failure() const override { return {}; }
-
-   private:
-    bool corrupt_vel_;
-  };
   const std::vector<PlantMotor> motors = {Motor("arm")};
   const PlantDrive drive{.volts = 0.0};
   for (const bool corrupt_vel : {false, true}) {
     SCOPED_TRACE(corrupt_vel ? "qvel" : "qpos");
     auto plant = Make("corrupt_rule", HingeRobot(0.01), motors);
     Bind(*plant, motors);
-    CorruptingRule rule(corrupt_vel);
+    CallbackRule rule;
+    rule.on_after_step = [corrupt_vel](mjModel&, mjData& data, uint64_t,
+                                       const MatchInput&) {
+      if (corrupt_vel) {
+        data.qvel[0] = std::numeric_limits<double>::infinity();
+      } else {
+        data.qpos[0] = std::numeric_limits<double>::quiet_NaN();
+      }
+      return true;
+    };
     plant->AddRules(rule);
     EXPECT_FALSE(plant->Step(1, std::span(&drive, 1)));
     EXPECT_NE(plant->failure().find(corrupt_vel ? "BADQVEL" : "BADQPOS"),
@@ -1241,15 +1215,6 @@ TEST(MujocoPlant, RuleWritingNonFiniteStateFailsThatStep) {
 // REQ-DEV-37: reentrant calls into MujocoPlant from WorldRules hooks fail
 // closed without corrupting rule iteration or state.
 TEST(MujocoPlant, ReentrantRuleHookFailsClosed) {
-  class DummyRule final : public WorldRules {
-   public:
-    void Attach(const mjModel& /*model*/, mjData& /*data*/) override {}
-    bool AfterStep(mjModel& /*model*/, mjData& /*data*/, uint64_t /*step*/,
-                   const MatchInput& /*input*/) override {
-      return true;
-    }
-    std::string_view failure() const override { return {}; }
-  };
   class ReentrantRule final : public WorldRules {
    public:
     enum class Kind { kStep, kMatchInput, kAddInObserve };
@@ -1284,15 +1249,11 @@ TEST(MujocoPlant, ReentrantRuleHookFailsClosed) {
         ReentrantRule::Kind::kAddInObserve}) {
     auto plant = Make("reentrant", HingeRobot(0.01), motors);
     Bind(*plant, motors);
-    DummyRule extra;
+    CallbackRule extra;
     ReentrantRule rule(*plant, kind, extra);
     plant->AddRules(rule);
-    if (kind == ReentrantRule::Kind::kAddInObserve) {
-      plant->SetMatchInput({});
-      EXPECT_FALSE(plant->Step(1, std::span(&drive, 1)));
-    } else {
-      EXPECT_FALSE(plant->Step(1, std::span(&drive, 1)));
-    }
+    if (kind == ReentrantRule::Kind::kAddInObserve) plant->SetMatchInput({});
+    EXPECT_FALSE(plant->Step(1, std::span(&drive, 1)));
     EXPECT_NE(plant->failure().find("reentrant"), std::string_view::npos)
         << plant->failure();
   }
@@ -1301,33 +1262,22 @@ TEST(MujocoPlant, ReentrantRuleHookFailsClosed) {
 // REQ-DEV-37: non-finite sensor data (NaN or +Inf) never falsely closes a
 // touch input.
 TEST(MujocoPlant, TouchInputIgnoresNonFiniteSensorData) {
-  class InjectSensor final : public WorldRules {
-   public:
-    explicit InjectSensor(double value) : value_(value) {}
-    void Attach(const mjModel& /*model*/, mjData& /*data*/) override {}
-    bool AfterStep(mjModel& /*model*/, mjData& data, uint64_t /*step*/,
-                   const MatchInput& /*input*/) override {
-      data.sensordata[0] = value_;
-      return true;
-    }
-    std::string_view failure() const override { return {}; }
-
-   private:
-    double value_;
-  };
-  const std::string robot = R"(<mujoco><compiler angle="radian"/><worldbody>
-  <body name="base" pos="0 0 0.5">
+  const std::string robot = RobotXml(
+      R"(<body name="base" pos="0 0 0.5">
     <inertial pos="0 0 0" mass="1" diaginertia="0.1 0.1 0.1"/>
-    <site name="zone" type="sphere" size="0.08"/>
-  </body>
-</worldbody>
-<sensor><touch name="bumper" site="zone"/></sensor></mujoco>)";
+    <site name="zone" type="sphere" size="0.08"/></body>)",
+      R"(<sensor><touch name="bumper" site="zone"/></sensor>)");
   for (const double bad : {std::numeric_limits<double>::quiet_NaN(),
                            std::numeric_limits<double>::infinity()}) {
     auto plant = Make("touch_nonfinite", robot, {});
     const std::vector<PlantInput> inputs = {{"bumper", "bumper"}};
     Bind(*plant, {}, inputs);
-    InjectSensor rule(bad);
+    CallbackRule rule;
+    rule.on_after_step = [bad](mjModel&, mjData& data, uint64_t,
+                               const MatchInput&) {
+      data.sensordata[0] = bad;
+      return true;
+    };
     plant->AddRules(rule);
     ASSERT_TRUE(plant->Step(1, {}));
     EXPECT_FALSE(plant->input_closed(0));
@@ -1335,14 +1285,42 @@ TEST(MujocoPlant, TouchInputIgnoresNonFiniteSensorData) {
 }
 
 std::string SwerveTestRobotXml(double chassis_z_m = 0.002) {
-  std::string xml = R"(<mujoco model="test_swerve">
+  std::string modules;
+  std::string excludes;
+  std::string actuators;
+  struct Corner {
+    const char* id;
+    const char* xy;
+  };
+  for (const Corner& c :
+       {Corner{"fl", "0.273 0.273"}, Corner{"fr", "0.273 -0.273"},
+        Corner{"bl", "-0.273 0.273"}, Corner{"br", "-0.273 -0.273"}}) {
+    const std::string p{c.id};
+    modules +=
+        "<body name=\"" + p + "_module\" pos=\"" + c.xy +
+        R"( 0.0508"><joint name=")" + p +
+        R"(_steer_joint" type="hinge" axis="0 0 1" armature="0.02"/>)"
+        R"(<inertial pos="0 0 0.05" mass="1.5" diaginertia="0.004 0.004 0.004"/>)"
+        R"(<body name=")" +
+        p + R"(_wheel" pos="0 0 0"><joint name=")" + p +
+        R"(_drive_joint" type="hinge" axis="0 1 0" armature="0.001"/>)"
+        R"(<geom name=")" +
+        p +
+        R"(_wheel_geom" type="sphere" size="0.0508" mass="0.5" )"
+        R"(friction="1.1 0.005 0.0001" condim="3" solref="0.02 1" )"
+        R"(solimp="0.9 0.95 0.001" priority="1"/></body></body>)";
+    excludes += "<exclude body1=\"chassis\" body2=\"" + p +
+                "_module\"/><exclude body1=\"chassis\" body2=\"" + p +
+                "_wheel\"/>";
+    actuators += "<motor name=\"" + p + "_drive\" joint=\"" + p +
+                 "_drive_joint\"/><motor name=\"" + p + "_steer\" joint=\"" +
+                 p + "_steer_joint\"/>";
+  }
+  return R"(<mujoco model="test_swerve">
   <compiler angle="radian" autolimits="true"/>
-  <default>
-    <geom contype="4" conaffinity="21" condim="3" friction="0.6 0.005 0.0001"/>
-  </default>
-  <worldbody>
-    <body name="chassis" pos="0 0 )" +
-                    std::to_string(chassis_z_m) + R"(">
+  <default><geom contype="4" conaffinity="21" condim="3" friction="0.6 0.005 0.0001"/></default>
+  <worldbody><body name="chassis" pos="0 0 )" +
+         std::to_string(chassis_z_m) + R"(">
       <freejoint name="chassis_joint" align="false"/>
       <inertial pos="0 0 0.22" mass="40" diaginertia="2.4 2.4 3.8"/>
       <geom name="rail_front" type="box" pos="0.32 0 0.08" size="0.025 0.345 0.025"/>
@@ -1353,71 +1331,22 @@ std::string SwerveTestRobotXml(double chassis_z_m = 0.002) {
       <geom name="bumper_front" type="box" pos="0.385 0 0.10" size="0.04 0.425 0.07"/>
       <geom name="bumper_back" type="box" pos="-0.385 0 0.10" size="0.04 0.425 0.07"/>
       <geom name="bumper_left" type="box" pos="0 0.385 0.10" size="0.345 0.04 0.07"/>
-      <geom name="bumper_right" type="box" pos="0 -0.385 0.10" size="0.345 0.04 0.07"/>
-      <body name="fl_module" pos="0.273 0.273 0.0508">
-        <joint name="fl_steer_joint" type="hinge" axis="0 0 1" armature="0.02"/>
-        <inertial pos="0 0 0.05" mass="1.5" diaginertia="0.004 0.004 0.004"/>
-        <body name="fl_wheel" pos="0 0 0">
-          <joint name="fl_drive_joint" type="hinge" axis="0 1 0" armature="0.001"/>
-          <geom name="fl_wheel_geom" type="sphere" size="0.0508" mass="0.5"
-                friction="1.1 0.005 0.0001" condim="3" solref="0.02 1"
-                solimp="0.9 0.95 0.001" priority="1"/>
-        </body>
-      </body>
-      <body name="fr_module" pos="0.273 -0.273 0.0508">
-        <joint name="fr_steer_joint" type="hinge" axis="0 0 1" armature="0.02"/>
-        <inertial pos="0 0 0.05" mass="1.5" diaginertia="0.004 0.004 0.004"/>
-        <body name="fr_wheel" pos="0 0 0">
-          <joint name="fr_drive_joint" type="hinge" axis="0 1 0" armature="0.001"/>
-          <geom name="fr_wheel_geom" type="sphere" size="0.0508" mass="0.5"
-                friction="1.1 0.005 0.0001" condim="3" solref="0.02 1"
-                solimp="0.9 0.95 0.001" priority="1"/>
-        </body>
-      </body>
-      <body name="bl_module" pos="-0.273 0.273 0.0508">
-        <joint name="bl_steer_joint" type="hinge" axis="0 0 1" armature="0.02"/>
-        <inertial pos="0 0 0.05" mass="1.5" diaginertia="0.004 0.004 0.004"/>
-        <body name="bl_wheel" pos="0 0 0">
-          <joint name="bl_drive_joint" type="hinge" axis="0 1 0" armature="0.001"/>
-          <geom name="bl_wheel_geom" type="sphere" size="0.0508" mass="0.5"
-                friction="1.1 0.005 0.0001" condim="3" solref="0.02 1"
-                solimp="0.9 0.95 0.001" priority="1"/>
-        </body>
-      </body>
-      <body name="br_module" pos="-0.273 -0.273 0.0508">
-        <joint name="br_steer_joint" type="hinge" axis="0 0 1" armature="0.02"/>
-        <inertial pos="0 0 0.05" mass="1.5" diaginertia="0.004 0.004 0.004"/>
-        <body name="br_wheel" pos="0 0 0">
-          <joint name="br_drive_joint" type="hinge" axis="0 1 0" armature="0.001"/>
-          <geom name="br_wheel_geom" type="sphere" size="0.0508" mass="0.5"
-                friction="1.1 0.005 0.0001" condim="3" solref="0.02 1"
-                solimp="0.9 0.95 0.001" priority="1"/>
-        </body>
-      </body>
-    </body>
-  </worldbody>
-  <contact>
-    <exclude body1="chassis" body2="fl_module"/>
-    <exclude body1="chassis" body2="fl_wheel"/>
-    <exclude body1="chassis" body2="fr_module"/>
-    <exclude body1="chassis" body2="fr_wheel"/>
-    <exclude body1="chassis" body2="bl_module"/>
-    <exclude body1="chassis" body2="bl_wheel"/>
-    <exclude body1="chassis" body2="br_module"/>
-    <exclude body1="chassis" body2="br_wheel"/>
-  </contact>
-  <actuator>
-    <motor name="fl_drive" joint="fl_drive_joint"/>
-    <motor name="fl_steer" joint="fl_steer_joint"/>
-    <motor name="fr_drive" joint="fr_drive_joint"/>
-    <motor name="fr_steer" joint="fr_steer_joint"/>
-    <motor name="bl_drive" joint="bl_drive_joint"/>
-    <motor name="bl_steer" joint="bl_steer_joint"/>
-    <motor name="br_drive" joint="br_drive_joint"/>
-    <motor name="br_steer" joint="br_steer_joint"/>
-  </actuator>
-</mujoco>)";
-  return xml;
+      <geom name="bumper_right" type="box" pos="0 -0.385 0.10" size="0.345 0.04 0.07"/>)" +
+         modules + "</body></worldbody><contact>" + excludes +
+         "</contact><actuator>" + actuators + "</actuator></mujoco>";
+}
+
+std::vector<PlantDrive> SwerveDriveVolts(
+    double volts,
+    double torque_limit_nm = std::numeric_limits<double>::infinity()) {
+  std::vector<PlantDrive> drives(8);
+  for (std::size_t m_idx : {0u, 2u, 4u, 6u}) {
+    drives[m_idx] = {.volts = volts,
+                     .back_emf = true,
+                     .min_torque_nm = -torque_limit_nm,
+                     .max_torque_nm = torque_limit_nm};
+  }
+  return drives;
 }
 
 std::vector<PlantMotor> SwerveTestMotors() {
@@ -1570,19 +1499,9 @@ TEST(MujocoPlant, PreCompilePerturbationsModifyCompiledModelAndStayGrounded) {
 TEST(MujocoPlant, Chassis6DofTracksElevationPitchAndTwistOnRamp) {
   // Ramp pitched up along +X (~12 deg, rising from z=0 around x=2.0 to z~0.42
   // around x=4.0), with contype=1 so robot wheels collide with it.
-  const std::string ramp_field = R"(<mujoco model="ramp_field">
-  <compiler angle="radian"/>
-  <worldbody>
-    <geom name="carpet_piece" type="plane" pos="8 4 0" size="11 7 0.1"
-          contype="8" conaffinity="0" condim="6" friction="0.8 0.001 0.01"
-          group="0"/>
-    <geom name="carpet_robot" type="plane" pos="8 4 0" size="11 7 0.1"
-          contype="16" conaffinity="0" condim="3" friction="0.8 0.005 0.0001"
-          group="3"/>
-    <geom name="ramp" type="box" pos="3.5 2.0 0.16" size="1.5 1.5 0.04"
-          euler="0 -0.21 0" contype="1" conaffinity="0"
-          friction="1.0 0.005 0.0001"/>
-  </worldbody></mujoco>)";
+  const std::string ramp_field = FieldXml(
+      R"(<geom name="ramp" type="box" pos="3.5 2.0 0.16" size="1.5 1.5 0.04" euler="0 -0.21 0" contype="1" conaffinity="0" friction="1.0 0.005 0.0001"/>)",
+      R"(<compiler angle="radian"/>)", /*dual_carpet=*/true);
 
   const std::vector<PlantMotor> motors = SwerveTestMotors();
   // Place robot directly over the ramp slope so it settles pitched nose-up
@@ -1593,12 +1512,7 @@ TEST(MujocoPlant, Chassis6DofTracksElevationPitchAndTwistOnRamp) {
   Bind(*plant, motors);
 
   // Drive gently forward up the ramp.
-  std::vector<PlantDrive> drives(motors.size());
-  for (std::size_t m_idx : {0u, 2u, 4u, 6u}) {
-    drives[m_idx].volts = 4.0;
-    drives[m_idx].back_emf = true;
-  }
-  ASSERT_TRUE(plant->Step(100, drives));
+  ASSERT_TRUE(plant->Step(100, SwerveDriveVolts(4.0)));
   ASSERT_TRUE(plant->chassis().has_value());
   const hardware::sim::PlantChassis c = *plant->chassis();
   // Nose pitched up around +Y -> negative pitch_rad in right-handed Z-up;
@@ -1671,14 +1585,7 @@ TEST(MujocoPlant, WheelContactsReportLoadTransferSlipAndAirborneZero) {
 
   // Forward acceleration shifts normal load from front (fl, fr) to rear
   // (bl, br) due to elevated CG height (0.22 m) without lifting the chassis.
-  std::vector<PlantDrive> accel_drives(motors.size());
-  for (std::size_t m_idx : {0u, 2u, 4u, 6u}) {
-    accel_drives[m_idx].volts = 5.0;
-    accel_drives[m_idx].back_emf = true;
-    accel_drives[m_idx].min_torque_nm = -1.5;
-    accel_drives[m_idx].max_torque_nm = 1.5;
-  }
-  ASSERT_TRUE(plant->Step(20, accel_drives));
+  ASSERT_TRUE(plant->Step(20, SwerveDriveVolts(5.0, 1.5)));
   std::array<WheelContactSample, 4> accel{};
   ASSERT_EQ(plant->QueryWheelContacts(accel), 4u);
   const float front_load = accel[0].normal_force_n + accel[1].normal_force_n;
@@ -1702,14 +1609,7 @@ TEST(MujocoPlant, WheelContactsReportLoadTransferSlipAndAirborneZero) {
   auto slick = Make("wheel_slick", swerve_xml, motors, slick_model);
   Bind(*slick, motors);
   ASSERT_TRUE(slick->Step(60, zero_drives));
-  std::vector<PlantDrive> slick_drives(motors.size());
-  for (std::size_t m_idx : {0u, 2u, 4u, 6u}) {
-    slick_drives[m_idx].volts = 5.0;
-    slick_drives[m_idx].back_emf = true;
-    slick_drives[m_idx].min_torque_nm = -0.6;
-    slick_drives[m_idx].max_torque_nm = 0.6;
-  }
-  ASSERT_TRUE(slick->Step(30, slick_drives));
+  ASSERT_TRUE(slick->Step(30, SwerveDriveVolts(5.0, 0.6)));
   std::array<WheelContactSample, 4> slick_contacts{};
   ASSERT_EQ(slick->QueryWheelContacts(slick_contacts), 4u);
   for (const auto& w : slick_contacts) {
@@ -1736,27 +1636,16 @@ TEST(MujocoPlant, WheelContactsReportLoadTransferSlipAndAirborneZero) {
 // (group 4), honors ignore_body_id for chassis self-body exclusion, and fails
 // closed on invalid inputs.
 TEST(MujocoPlant, IsRayClearDetectsObstaclesAndHonorsClearanceAndExclusions) {
-  const std::string field_xml = R"(<mujoco model="ray_field">
-  <compiler angle="radian"/>
-  <worldbody>
-    <geom name="carpet_piece" type="plane" pos="8 4 0" size="11 7 0.1"
-          contype="8" conaffinity="0" group="0"/>
-    <geom name="carpet_robot" type="plane" pos="8 4 0" size="11 7 0.1"
-          contype="16" conaffinity="0" group="3"/>
-    <geom name="obstacle_wall" type="box" pos="4.0 2.0 0.75" size="0.1 0.5 0.75"
-          contype="1" conaffinity="0" group="0"/>
-    <geom name="visual_banner" type="box" pos="3.0 3.5 0.75" size="0.05 0.5 0.5"
-          contype="0" conaffinity="0" group="4"/>
-  </worldbody></mujoco>)";
+  const std::string field_xml = FieldXml(
+      R"(<geom name="obstacle_wall" type="box" pos="4.0 2.0 0.75" size="0.1 0.5 0.75" contype="1" conaffinity="0" group="0"/>
+    <geom name="visual_banner" type="box" pos="3.0 3.5 0.75" size="0.05 0.5 0.5" contype="0" conaffinity="0" group="4"/>)",
+      R"(<compiler angle="radian"/>)", /*dual_carpet=*/true);
 
-  const std::string robot_xml = R"(<mujoco><compiler angle="radian"/>
-  <default><geom contype="4" conaffinity="21"/></default>
-  <worldbody>
-    <body name="chassis" pos="0 0 0.5">
+  const std::string robot_xml = RobotXml(
+      R"(<body name="chassis" pos="0 0 0.5">
       <freejoint name="root_jnt" align="false"/>
-      <geom name="chassis_box" type="box" size="0.3 0.3 0.3" mass="10"/>
-    </body>
-  </worldbody></mujoco>)";
+      <geom name="chassis_box" type="box" size="0.3 0.3 0.3" mass="10"/></body>)",
+      "", R"(<default><geom contype="4" conaffinity="21"/></default>)");
 
   PlantModel model{.start_x_m = 2.0, .start_y_m = 2.0};
   auto plant = Make("ray_test", robot_xml, {}, model, field_xml);
@@ -1800,21 +1689,12 @@ TEST(MujocoPlant, IsRayClearDetectsObstaclesAndHonorsClearanceAndExclusions) {
 // (excluding planes, carpet, and robot geoms), field_centre dimensions, and
 // swerve robot frame/bumper/wheel/module anchors including scaled wheel radius.
 TEST(MujocoPlant, ExtractStaticSceneCapturesFieldGeomsAndRobotAnchors) {
-  const std::string field_xml = R"(<mujoco model="scene_field">
-  <compiler angle="radian"/>
-  <worldbody>
-    <geom name="carpet_piece" type="plane" pos="8 4 0" size="11 7 0.1"
-          contype="8" conaffinity="0" group="0"/>
-    <geom name="carpet_robot" type="plane" pos="8 4 0" size="11 7 0.1"
-          contype="16" conaffinity="0" group="3"/>
-    <site name="field_centre" pos="8.25 4.10 0" size="0.05" group="4"/>
-    <geom name="wall_box" type="box" pos="4.0 2.0 0.5" size="0.1 0.5 0.5"
-          contype="1" conaffinity="0" rgba="0.2 0.4 0.6 1.0"/>
-    <geom name="post_cyl" type="cylinder" pos="6.0 3.0 0.4" size="0.08 0.4"
-          contype="1" conaffinity="0"/>
-    <geom name="visual_marker" type="box" pos="1.0 1.0 0.5" size="0.1 0.1 0.1"
-          contype="0" conaffinity="0"/>
-  </worldbody></mujoco>)";
+  const std::string field_xml = FieldXml(
+      R"(<site name="field_centre" pos="8.25 4.10 0" size="0.05" group="4"/>
+    <geom name="wall_box" type="box" pos="4.0 2.0 0.5" size="0.1 0.5 0.5" contype="1" conaffinity="0" rgba="0.2 0.4 0.6 1.0"/>
+    <geom name="post_cyl" type="cylinder" pos="6.0 3.0 0.4" size="0.08 0.4" contype="1" conaffinity="0"/>
+    <geom name="visual_marker" type="box" pos="1.0 1.0 0.5" size="0.1 0.1 0.1" contype="0" conaffinity="0"/>)",
+      R"(<compiler angle="radian"/>)", /*dual_carpet=*/true);
 
   const std::vector<PlantMotor> motors = SwerveTestMotors();
   PlantModel model{.start_x_m = 2.0, .start_y_m = 2.0};
