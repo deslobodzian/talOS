@@ -113,72 +113,50 @@ bool PhoenixBackend::RestoreProLicence(std::size_t index) {
 void PhoenixBackend::SyncUnlicensedAndPruneUnavailable() {
   for (std::size_t i = 0; i < config_.motors.size(); ++i) {
     const uint16_t id = config_.motors[i].id;
-    if (licence_refused_[i] &&
-        std::find(foc_unlicensed_.begin(), foc_unlicensed_.end(), id) ==
-            foc_unlicensed_.end()) {
+    if (licence_refused_[i] && !IsUnlicensed(id)) {
       foc_unlicensed_.push_back(id);
     }
   }
-  std::erase_if(unavailable_, [this](uint16_t id) {
-    return std::find(foc_unlicensed_.begin(), foc_unlicensed_.end(), id) !=
-           foc_unlicensed_.end();
-  });
+  std::erase_if(unavailable_, [this](uint16_t id) { return IsUnlicensed(id); });
 }
 
 bool PhoenixBackend::PollDeviceResets(std::vector<uint16_t>& reset_ids) {
   const PhaseTimer timer{*log_, talos::rio::TickPhase::kDevices};
   // HasResetOccurred reports (and clears) one device's reset latch.
-  const auto has_reset = [this](ph::hardware::ParentDevice& device) {
-    return poll_device_reset_ ? poll_device_reset_(device)
-                              : device.HasResetOccurred();
+  const auto poll_device = [&](ph::hardware::ParentDevice& device,
+                               const auto& desc, uint16_t index, bool is_sensor,
+                               uint32_t value) {
+    const bool reset = poll_device_reset_ ? poll_device_reset_(device)
+                                          : device.HasResetOccurred();
+    if (!reset) return;
+    reset_ids.push_back(desc.id);
+    talos::rio::LogEvent event;
+    event.kind = talos::rio::LogKind::kDeviceReset;
+    event.index = index;
+    event.flag = is_sensor;
+    event.value = value;
+    event.id = desc.id;
+    event.can_id = desc.can_id;
+    event.SetName(desc.name);
+    event.SetBus(desc.bus);
+    log_->Post(event);
   };
   reset_ids.clear();
   for (std::size_t i = 0; i < motors_.size() && i < config_.motors.size();
        ++i) {
-    if (has_reset(*MotorDevice(i))) {
-      const auto& motor = config_.motors[i];
-      reset_ids.push_back(motor.id);
-      talos::rio::LogEvent event;
-      event.kind = talos::rio::LogKind::kDeviceReset;
-      event.index = static_cast<uint16_t>(i);
-      event.id = motor.id;
-      event.can_id = motor.can_id;
-      event.SetName(motor.name);
-      event.SetBus(motor.bus);
-      log_->Post(event);
-    }
+    poll_device(*MotorDevice(i), config_.motors[i], static_cast<uint16_t>(i),
+                false, 0);
   }
   for (std::size_t i = 0; i < sensors_.size() && i < config_.sensors.size();
        ++i) {
-    if (has_reset(*sensors_[i].device())) {
-      const auto& sensor = config_.sensors[i];
-      reset_ids.push_back(sensor.id);
-      talos::rio::LogEvent event;
-      event.kind = talos::rio::LogKind::kDeviceReset;
-      // Sensor slots follow the motor slots in the rate-limit key.
-      event.index = static_cast<uint16_t>(hw::kMaxMotors + i);
-      event.flag = true;
-      event.id = sensor.id;
-      event.can_id = sensor.can_id;
-      event.SetName(sensor.name);
-      event.SetBus(sensor.bus);
-      log_->Post(event);
-    }
+    // Sensor slots follow motor slots in the rate-limit key.
+    poll_device(*sensors_[i].device(), config_.sensors[i],
+                static_cast<uint16_t>(hw::kMaxMotors + i), true, 0);
   }
   for (std::size_t i = 0; i < leds_.size() && i < config_.leds.size(); ++i) {
-    if (has_reset(*leds_[i])) {
-      const auto& led = config_.leds[i];
-      reset_ids.push_back(led.id);
-      talos::rio::LogEvent event;
-      event.kind = talos::rio::LogKind::kDeviceReset;
-      event.index = static_cast<uint16_t>(hw::kMaxMotors + hw::kMaxSensors + i);
-      event.value = 1;
-      event.id = led.id;
-      event.can_id = led.can_id;
-      event.SetName(led.name);
-      event.SetBus(led.bus);
-      log_->Post(event);
-    }
+    poll_device(*leds_[i], config_.leds[i],
+                static_cast<uint16_t>(hw::kMaxMotors + hw::kMaxSensors + i),
+                false, 1);
   }
   return !reset_ids.empty();
 }
@@ -186,9 +164,8 @@ bool PhoenixBackend::PollDeviceResets(std::vector<uint16_t>& reset_ids) {
 void PhoenixBackend::BeginRestoreAfterReset(std::span<const uint16_t> ids) {
   restore_launch_failed_ = false;
   restoring_ids_.clear();
-  const auto restoring_contains = [&](uint16_t id) {
-    return std::find(restoring_ids_.begin(), restoring_ids_.end(), id) !=
-           restoring_ids_.end();
+  const auto restoring_contains = [this](uint16_t id) {
+    return ContainsId(restoring_ids_, id);
   };
   for (const uint16_t id : ids) {
     if (!restoring_contains(id) &&
@@ -213,9 +190,7 @@ void PhoenixBackend::BeginRestoreAfterReset(std::span<const uint16_t> ids) {
     if (restoring_contains(config_.leds[i].id)) applied_leds_[i].reset();
   }
   for (const uint16_t id : restoring_ids_) {
-    if (std::find(unavailable_.begin(), unavailable_.end(), id) ==
-            unavailable_.end() &&
-        unavailable_.size() < unavailable_.capacity()) {
+    if (!IsUnavailable(id) && unavailable_.size() < unavailable_.capacity()) {
       unavailable_.push_back(id);
     }
   }
@@ -231,8 +206,7 @@ void PhoenixBackend::BeginRestoreAfterReset(std::span<const uint16_t> ids) {
       for (const auto& operation : restore_operations_) {
         if (std::find(ids.begin(), ids.end(), operation.id) == ids.end())
           continue;
-        if (!operation.apply() && std::find(failures.begin(), failures.end(),
-                                            operation.id) == failures.end()) {
+        if (!operation.apply() && !ContainsId(failures, operation.id)) {
           failures.push_back(operation.id);
         }
       }
@@ -290,9 +264,7 @@ PhoenixBackend::RestoreStatus PhoenixBackend::PollRestore() {
     return RestoreStatus::kFailed;
   }
   std::erase_if(unavailable_, [this, &failures](uint16_t id) {
-    return std::find(restoring_ids_.begin(), restoring_ids_.end(), id) !=
-               restoring_ids_.end() &&
-           std::find(failures->begin(), failures->end(), id) == failures->end();
+    return ContainsId(restoring_ids_, id) && !ContainsId(*failures, id);
   });
   return RestoreStatus::kDone;
 }

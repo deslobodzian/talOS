@@ -1,37 +1,14 @@
-#include <algorithm>
-
 #include "PhoenixBackend.h"
+#include "PhoenixBackendInternal.h"
 
 namespace ph = ctre::phoenix6;
 namespace hw = talos::hardware;
 
 namespace {
 
-constexpr int kTuningRetryAttempts = 5;
-
-template <typename Call>
-ctre::phoenix::StatusCode RetryTuning(Call call) {
-  ctre::phoenix::StatusCode status = call();
-  for (int attempt = 1; attempt < kTuningRetryAttempts && !status.IsOK();
-       ++attempt) {
-    status = call();
-  }
-  return status;
-}
-
-template <typename Slot>
-void FillSlot(Slot& slot, const hw::Gains& gains) {
-  slot.kP = gains.p;
-  slot.kI = gains.i;
-  slot.kD = gains.d;
-  slot.kS = gains.s;
-  slot.kV = gains.v;
-  slot.kA = gains.a;
-  slot.kG = gains.g;
-  slot.GravityType = gains.gravity_type == hw::GravityType::kArmCosine
-                         ? ph::signals::GravityTypeValue::Arm_Cosine
-                         : ph::signals::GravityTypeValue::Elevator_Static;
-}
+using talos::rio::phoenix_internal::FillMotionMagic;
+using talos::rio::phoenix_internal::Retry;
+using talos::rio::phoenix_internal::SetGains;
 
 template <typename Slot>
 void ReadSlot(const Slot& slot, hw::Gains& out) {
@@ -48,57 +25,26 @@ void ReadSlot(const Slot& slot, hw::Gains& out) {
           : hw::GravityType::kElevatorStatic;
 }
 
-template <typename Configurator>
-bool ApplyAndReadbackTuning(Configurator& cfg, const hw::MotorTuningRequest& r,
-                            hw::MotorTuningAck& ack) {
-  ctre::phoenix::StatusCode slot_status = ctre::phoenix::StatusCode::OK;
-  if (r.slot == 0) {
-    ph::configs::Slot0Configs s{};
-    FillSlot(s, r.gains);
-    slot_status = RetryTuning([&] { return cfg.Apply(s); });
-  } else if (r.slot == 1) {
-    ph::configs::Slot1Configs s{};
-    FillSlot(s, r.gains);
-    slot_status = RetryTuning([&] { return cfg.Apply(s); });
-  } else if (r.slot == 2) {
-    ph::configs::Slot2Configs s{};
-    FillSlot(s, r.gains);
-    slot_status = RetryTuning([&] { return cfg.Apply(s); });
-  } else {
-    return false;
-  }
-  if (!slot_status.IsOK()) return false;
+template <typename SlotCfg, typename Configurator>
+bool ApplyAndRefreshSlot(Configurator& cfg, const hw::MotorTuningRequest& r,
+                         hw::MotorTuningAck& ack) {
+  SlotCfg slot_cfg{};
+  SetGains(slot_cfg, r.gains);
+  if (!Retry([&] { return cfg.Apply(slot_cfg); }).IsOK()) return false;
 
   ph::configs::MotionMagicConfigs mm{};
-  mm.MotionMagicCruiseVelocity =
-      units::turns_per_second_t{r.cruise_velocity_rps};
-  mm.MotionMagicAcceleration =
-      units::turns_per_second_squared_t{r.acceleration_rps2};
-  mm.MotionMagicJerk = decltype(mm.MotionMagicJerk){r.jerk_rps3};
-  mm.MotionMagicExpo_kV =
-      decltype(mm.MotionMagicExpo_kV){r.motion_magic_expo_kv};
-  mm.MotionMagicExpo_kA =
-      decltype(mm.MotionMagicExpo_kA){r.motion_magic_expo_ka};
-  const auto mm_status = RetryTuning([&] { return cfg.Apply(mm); });
-  if (!mm_status.IsOK()) return false;
+  FillMotionMagic(mm, r.cruise_velocity_rps, r.acceleration_rps2, r.jerk_rps3,
+                  r.motion_magic_expo_kv, r.motion_magic_expo_ka);
+  if (!Retry([&] { return cfg.Apply(mm); }).IsOK()) return false;
 
   // Read back authoritative applied values from the controller so Studio shows
   // true hardware Actual vs Requested (REQ-SAFE-49).
-  if (r.slot == 0) {
-    ph::configs::Slot0Configs read_s{};
-    if (!RetryTuning([&] { return cfg.Refresh(read_s); }).IsOK()) return false;
-    ReadSlot(read_s, ack.gains);
-  } else if (r.slot == 1) {
-    ph::configs::Slot1Configs read_s{};
-    if (!RetryTuning([&] { return cfg.Refresh(read_s); }).IsOK()) return false;
-    ReadSlot(read_s, ack.gains);
-  } else {
-    ph::configs::Slot2Configs read_s{};
-    if (!RetryTuning([&] { return cfg.Refresh(read_s); }).IsOK()) return false;
-    ReadSlot(read_s, ack.gains);
-  }
+  SlotCfg read_s{};
+  if (!Retry([&] { return cfg.Refresh(read_s); }).IsOK()) return false;
+  ReadSlot(read_s, ack.gains);
+
   ph::configs::MotionMagicConfigs read_mm{};
-  if (!RetryTuning([&] { return cfg.Refresh(read_mm); }).IsOK()) return false;
+  if (!Retry([&] { return cfg.Refresh(read_mm); }).IsOK()) return false;
   ack.cruise_velocity_rps = read_mm.MotionMagicCruiseVelocity.value();
   ack.acceleration_rps2 = read_mm.MotionMagicAcceleration.value();
   ack.jerk_rps3 = read_mm.MotionMagicJerk.value();
@@ -107,26 +53,38 @@ bool ApplyAndReadbackTuning(Configurator& cfg, const hw::MotorTuningRequest& r,
   return true;
 }
 
+template <typename Configurator>
+bool ApplyAndReadbackTuning(Configurator& cfg, const hw::MotorTuningRequest& r,
+                            hw::MotorTuningAck& ack) {
+  switch (r.slot) {
+    case 0:
+      return ApplyAndRefreshSlot<ph::configs::Slot0Configs>(cfg, r, ack);
+    case 1:
+      return ApplyAndRefreshSlot<ph::configs::Slot1Configs>(cfg, r, ack);
+    case 2:
+      return ApplyAndRefreshSlot<ph::configs::Slot2Configs>(cfg, r, ack);
+    default:
+      return false;
+  }
+}
+
 }  // namespace
 
 bool PhoenixBackend::ApplyMotorTuning(const hw::MotorTuningRequest& request,
                                       hw::MotorTuningAck& out_ack) {
-  if (std::find(unavailable_.begin(), unavailable_.end(), request.motor_id) !=
-      unavailable_.end()) {
-    return false;
-  }
+  if (IsUnavailable(request.motor_id)) return false;
   for (std::size_t i = 0; i < config_.motors.size(); ++i) {
     const auto& m = config_.motors[i];
     if (m.id != request.motor_id) continue;
     if (!hw::ValidateMotorTuning(m, request)) return false;
     if (m.controller == hw::ControllerKind::kTalonFXS) {
       if (i >= fxs_motors_.size() || !fxs_motors_[i]) return false;
-      auto& cfg = fxs_motors_[i]->GetConfigurator();
-      return ApplyAndReadbackTuning(cfg, request, out_ack);
+      return ApplyAndReadbackTuning(fxs_motors_[i]->GetConfigurator(), request,
+                                    out_ack);
     }
     if (i >= motors_.size() || !motors_[i]) return false;
-    auto& cfg = motors_[i]->GetConfigurator();
-    return ApplyAndReadbackTuning(cfg, request, out_ack);
+    return ApplyAndReadbackTuning(motors_[i]->GetConfigurator(), request,
+                                  out_ack);
   }
   return false;
 }

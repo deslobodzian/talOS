@@ -52,14 +52,31 @@ hw::LedRequest CanonicalizeLedRequest(const hw::LedConfig& cfg,
   return out;
 }
 
-bool SendLedOff(ph::hardware::CANdle& led, int full_end) {
+bool SendLedSolid(ph::hardware::CANdle& led, int start, int end,
+                  const ph::signals::RGBWColor& color) {
   const auto clear_status = led.SetControl(
       ph::controls::EmptyAnimation{kCandleAnimationSlot}.WithUpdateFreqHz(
           0_Hz));
-  const auto blank_status =
-      led.SetControl(ph::controls::SolidColor{0, full_end}.WithColor(
-          ph::signals::RGBWColor{0, 0, 0, 0}));
-  return clear_status.IsOK() && blank_status.IsOK();
+  const auto solid_status =
+      led.SetControl(ph::controls::SolidColor{start, end}.WithColor(color));
+  return clear_status.IsOK() && solid_status.IsOK();
+}
+
+bool SendLedOff(ph::hardware::CANdle& led, int full_end) {
+  return SendLedSolid(led, 0, full_end, ph::signals::RGBWColor{0, 0, 0, 0});
+}
+
+template <typename Anim>
+bool SendColorAnimation(ph::hardware::CANdle& led, int start, int end,
+                        const ph::signals::RGBWColor& color, float rate_hz,
+                        double min_hz, double max_hz) {
+  const double hz = std::clamp(static_cast<double>(rate_hz), min_hz, max_hz);
+  return led
+      .SetControl(Anim{start, end}
+                      .WithSlot(kCandleAnimationSlot)
+                      .WithColor(color)
+                      .WithFrameRate(units::hertz_t{hz}))
+      .IsOK();
 }
 
 }  // namespace
@@ -71,17 +88,14 @@ void PhoenixBackend::ApplyLedRequest(std::size_t index,
     return;
   }
   const auto& cfg = config_.leds[index];
-  const bool unavailable = std::find(unavailable_.begin(), unavailable_.end(),
-                                     cfg.id) != unavailable_.end();
   const hw::LedRequest req =
-      CanonicalizeLedRequest(cfg, raw_request, unavailable);
+      CanonicalizeLedRequest(cfg, raw_request, IsUnavailable(cfg.id));
   if (applied_leds_[index].has_value() && *applied_leds_[index] == req) {
     return;
   }
   auto& led = *leds_[index];
-  const int total_leds =
-      kCandleOnboardLedCount + static_cast<int>(cfg.led_count);
-  const int full_end = total_leds - 1;
+  const int full_end =
+      kCandleOnboardLedCount + static_cast<int>(cfg.led_count) - 1;
   bool ok = false;
   if (req.mode == hw::LedMode::kOff) {
     ok = SendLedOff(led, full_end);
@@ -93,25 +107,13 @@ void PhoenixBackend::ApplyLedRequest(std::size_t index,
     const ph::signals::RGBWColor color =
         ph::signals::RGBWColor{req.r, req.g, req.b, req.w} * scale;
     switch (req.mode) {
-      case hw::LedMode::kSolid: {
-        const auto clear = led.SetControl(
-            ph::controls::EmptyAnimation{kCandleAnimationSlot}.WithUpdateFreqHz(
-                0_Hz));
-        const auto solid = led.SetControl(
-            ph::controls::SolidColor{start, end}.WithColor(color));
-        ok = clear.IsOK() && solid.IsOK();
+      case hw::LedMode::kSolid:
+        ok = SendLedSolid(led, start, end, color);
         break;
-      }
-      case hw::LedMode::kStrobe: {
-        const double hz = std::clamp(static_cast<double>(req.rate_hz),
-                                     kStrobeMinHz, kStrobeMaxHz);
-        ok = led.SetControl(ph::controls::StrobeAnimation{start, end}
-                                .WithSlot(kCandleAnimationSlot)
-                                .WithColor(color)
-                                .WithFrameRate(units::hertz_t{hz}))
-                 .IsOK();
+      case hw::LedMode::kStrobe:
+        ok = SendColorAnimation<ph::controls::StrobeAnimation>(
+            led, start, end, color, req.rate_hz, kStrobeMinHz, kStrobeMaxHz);
         break;
-      }
       case hw::LedMode::kRainbow: {
         const double hz = std::clamp(static_cast<double>(req.rate_hz),
                                      kAnimMinHz, kAnimMaxHz);
@@ -122,36 +124,18 @@ void PhoenixBackend::ApplyLedRequest(std::size_t index,
                  .IsOK();
         break;
       }
-      case hw::LedMode::kSingleFade: {
-        const double hz = std::clamp(static_cast<double>(req.rate_hz),
-                                     kAnimMinHz, kAnimMaxHz);
-        ok = led.SetControl(ph::controls::SingleFadeAnimation{start, end}
-                                .WithSlot(kCandleAnimationSlot)
-                                .WithColor(color)
-                                .WithFrameRate(units::hertz_t{hz}))
-                 .IsOK();
+      case hw::LedMode::kSingleFade:
+        ok = SendColorAnimation<ph::controls::SingleFadeAnimation>(
+            led, start, end, color, req.rate_hz, kAnimMinHz, kAnimMaxHz);
         break;
-      }
-      case hw::LedMode::kLarson: {
-        const double hz = std::clamp(static_cast<double>(req.rate_hz),
-                                     kAnimMinHz, kAnimMaxHz);
-        ok = led.SetControl(ph::controls::LarsonAnimation{start, end}
-                                .WithSlot(kCandleAnimationSlot)
-                                .WithColor(color)
-                                .WithFrameRate(units::hertz_t{hz}))
-                 .IsOK();
+      case hw::LedMode::kLarson:
+        ok = SendColorAnimation<ph::controls::LarsonAnimation>(
+            led, start, end, color, req.rate_hz, kAnimMinHz, kAnimMaxHz);
         break;
-      }
-      case hw::LedMode::kColorFlow: {
-        const double hz = std::clamp(static_cast<double>(req.rate_hz),
-                                     kAnimMinHz, kAnimMaxHz);
-        ok = led.SetControl(ph::controls::ColorFlowAnimation{start, end}
-                                .WithSlot(kCandleAnimationSlot)
-                                .WithColor(color)
-                                .WithFrameRate(units::hertz_t{hz}))
-                 .IsOK();
+      case hw::LedMode::kColorFlow:
+        ok = SendColorAnimation<ph::controls::ColorFlowAnimation>(
+            led, start, end, color, req.rate_hz, kAnimMinHz, kAnimMaxHz);
         break;
-      }
       case hw::LedMode::kOff:
       default:
         ok = SendLedOff(led, full_end);

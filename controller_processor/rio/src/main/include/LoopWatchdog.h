@@ -10,29 +10,13 @@
 #include <string_view>
 #include <thread>
 
-// A backstop for the RoboRIO loop (Robot.cpp), the one thread that enforces
-// the command timeout and output neutral (Gateway::Tick). If that loop stops
-// ticking (starved of the CPU, or blocked) right after it applied a command,
-// nothing else would stop the outputs: TalonFX controls are one-shot and
-// their device-side expiry is unmeasured, and DIO and PWM outputs hold their
-// last value. So each tick ends with a beat carrying the deadline by which
-// the loop's next tick would have neutralized the command in force (its
-// expiry plus two loop periods: one for the tick that sees it and one for
-// that tick's own work before its beat; WatchdogDeadlineUs in
-// RobotSafety.h), and a thread of its own, at a realtime priority above the
-// loop, neutralizes every output on every poll once that deadline has
-// passed, until a beat moves it.
+// Real-time backstop for the RoboRIO loop thread (see README.md).
 //
-// It does not fight a running loop: a loop on time beats a later deadline
-// before each one passes. Neutralizing on every poll, not once per stall,
-// also covers a loop that resumes on a stale clock reading, re-applies a
-// command and stalls again before its next beat.
-//
-// Its reports (a Driver Station error: a NetComm round trip that can block for
-// milliseconds) never run on its thread: it copies each into a fixed ring and
-// a reporter thread of its own, at the default scheduling, delivers them, as
-// RioLog's logger thread does for the loop. The watchdog thread touches no
-// lock and makes no call for a report, so its next poll never waits on one.
+// Runs at SCHED_FIFO strictly above the loop (`LoopMayRunRealtime`). Each tick
+// calls Beat(now_us, deadline_us) with the active command's neutral deadline
+// (expiry + 2 periods; 0 when disarmed). Once past deadline, neutralizes every
+// output on every poll until a new beat advances it, and queues NetComm stall
+// reports into a lock-free SPSC ring drained by a default-scheduled reporter.
 namespace talos::rio {
 
 // Whether the loop thread may take SCHED_FIFO `loop_priority` beside a
@@ -75,37 +59,22 @@ class LoopWatchdog {
   LoopWatchdog(const LoopWatchdog&) = delete;
   LoopWatchdog& operator=(const LoopWatchdog&) = delete;
 
-  // The loop thread, every tick, after the gateway ran: `now_us` is the
-  // tick's time and `deadline_us` the time by which the loop would have
-  // neutralized the command still in force, or 0 when none is (this tick
-  // neutralized every output itself), which disarms the watchdog until a
-  // beat arms it. Both on one clock. Never blocks.
+  // Loop thread (lock-free): records beat time and neutral deadline (0
+  // disarms).
   void Beat(uint64_t now_us, uint64_t deadline_us);
-
-  // The watchdog thread, every kPollPeriod; tests call it directly on a
-  // watchdog that was not started. `now_us` is on the clock Beat uses.
+  // Watchdog thread every kPollPeriod (callable directly in unit tests).
   void Poll(uint64_t now_us);
-
-  // The reporter thread, every kReportPeriod: hands each queued report to
-  // WatchdogOutputs::Report, oldest first. Tests call it directly on a
-  // watchdog that was not started.
+  // Reporter thread every kReportPeriod (callable directly in unit tests).
   void DeliverReports();
 
-  // Starts the reporter thread, at the caller's scheduling, then the
-  // watchdog thread, which reads `clock` (microseconds, the clock the
-  // loop beats with). `realtime_priority` 1-99 asks for SCHED_FIFO at that
-  // priority (frc::SetCurrentThreadPriority); 0 keeps the default
-  // scheduling. A refused request is reported once and the thread runs on.
-  // Returns once the thread has made that request (or after
-  // kStartHandshakeTimeout), so held_priority() is then the outcome.
-  // Stop() (also the destructor) joins both, after the reporter delivered
-  // what was queued.
+  // Starts reporter (caller scheduling) and watchdog thread
+  // (`realtime_priority` 1-99 requests SCHED_FIFO; 0 keeps default), waiting up
+  // to kStartHandshakeTimeout so held_priority() reflects kernel grant. Stop()
+  // flushes queued reports and joins both threads.
   void Start(std::function<uint64_t()> clock, int realtime_priority);
   void Stop();
 
-  // The SCHED_FIFO priority the watchdog thread holds, read back from the
-  // kernel after its request; 0 when it holds none (refused, not asked,
-  // not started, or not on Linux). The loop raises itself only below it.
+  // Kernel-verified SCHED_FIFO priority (0 if ungranted/non-Linux).
   int held_priority() const {
     return held_priority_.load(std::memory_order_acquire);
   }
@@ -145,13 +114,8 @@ class LoopWatchdog {
   std::atomic<uint64_t> stalls_{0};
 
   std::atomic<int> held_priority_{0};
-  // The watchdog thread's realtime request for itself (true when granted)
-  // and its read-back of the SCHED_FIFO priority the kernel then holds for
-  // it (0 for none), both made once by Run before it lets Start return. Empty:
-  // frc::SetCurrentThreadPriority(true, priority), and the kernel's
-  // sched_getscheduler and sched_getparam (0 off Linux). phoenixTest sets
-  // them: on the desktop the simulated HAL never asks the kernel, so neither
-  // a refusal nor a grant can happen there.
+  // Test hooks (phoenixTest) overriding SCHED_FIFO request and kernel priority
+  // read-back; empty uses frc::SetCurrentThreadPriority and sched_getparam.
   std::function<bool(int priority)> request_priority_;
   std::function<int()> read_held_priority_;
   std::atomic<bool> stop_{false};

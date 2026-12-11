@@ -8,73 +8,29 @@
 #include <string>
 #include <string_view>
 
-// Diagnostics for the RoboRIO program, kept off its loop thread.
+// Off-loop diagnostics, phase timing, and REQ-RT-25 latency histograms for the
+// RoboRIO program (see README.md).
 //
-// That one thread enforces the command timeout and DIO/PWM neutral
-// (Gateway::Tick); LoopWatchdog only backstops it once it stops ticking with
-// a command in force. A report written from it (std::cerr is unit-buffered:
-// one write syscall per <<) can block on the console, and FaultField bits such
-// as the current limits toggle at the fault-field rate while the robot
-// accelerates hard. So the loop thread only copies a fixed-size
-// LogEvent into a preallocated bounded queue, never waiting: a full queue
-// drops the event and counts it. A low-priority logger thread formats and
-// writes, at most one line per second for each (kind, device): the first
-// change prints at once, and the changes after it are coalesced into one line
-// a second later with their count (and, for a fault field, the bits that
-// toggled), then one such line per second for as long as they continue.
-//
-// The same thread prints a summary once in each second that saw dropped
-// events or loop timing faults: overruns (a tick's work, from wake to sleep,
-// longer than the period) and late ticks (one starting more than 1.5 periods
-// after the previous, as when the loop is starved of the CPU, which delays
-// command-timeout enforcement however short the work), with that window's
-// longest work, that single worst-work tick's 8-phase split (published
-// lock-free with the window's counters and maxima through double-buffered
-// atomic seqlocks), and longest interval. None has a field in State, so all
-// stay RIO-local.
-//
-// Every 10 s (and on Flush()/Stop() for the final partial window) it also
-// prints where the ticks' work went (TickPhase), when that window had ticks:
-// per phase the mean and longest time per tick, and the device counts. The
-// loop thread adds a tick's phases with plain arithmetic and hands a finished
-// window over on the first tick after the logger asks for it: relaxed stores
-// between an acquire load of the request and a release store, once per window.
-//
-// Beside that line, the same window's latency line (REQ-RT-25): the p50, p99
-// and max of each drained command's observation age (accepted and refused
-// apart) and of each sent Driver Station snapshot's refresh age, all on the
-// RoboRIO's own clock. The loop records at most one of each per tick; the
-// tick folds them into its window at RecordTick. Each figure is a fixed
-// histogram (kLatencyBuckets of kLatencyBucketUs, an overflow bucket and the
-// exact max), double-buffered: the handover only switches the loop to the
-// other buffer, which the logger cleared after printing it.
+// The loop thread posts fixed-size LogEvents into a preallocated lock-free
+// queue (dropping when full, never blocking) and updates single-writer tick,
+// phase, and latency counters handed off lock-free via double-buffered
+// seqlocks/buffers. A nice-19 logger thread drains every 20 ms, coalescing to
+// <= 1 line/s per (kind, device) and emitting 1 s fault and 10 s phase/latency
+// summaries.
 namespace talos::rio {
 
-// Where a tick's work goes. PhoenixBackend measures the backend's phases
-// (AddPhase); the loop (Robot.cpp) measures its own between boundaries
-// (BeginTick, ClosePhase), less the backend's phases nested inside them, so
-// a tick's phases sum to its work, wake to sleep, as RecordTick receives it.
+// Tick work breakdown: PhoenixBackend times backend phases via AddPhase;
+// Robot.cpp brackets outer phases via BeginTick/ClosePhase (subtracting nested
+// AddPhase time so all phases sum to total tick work).
 enum class TickPhase : uint8_t {
-  kRefresh,  // BaseStatusSignal::RefreshAll, one per CAN network
-  kDevices,  // per-device validity, latency and reset (HasResetOccurred) pass
-  kControl,  // TalonFX SetControl for every motor (Apply or Neutral)
-  kHealth,   // CAN status, battery voltage, brownout
-  kOther,    // the rest of the backend's phases in Read, Apply, ApplyOutputs
-             // and Neutral
-  // The loop's: the socket retry, the endpoint's tick (receive, the
-  // gateway's own command and State work, the State send) or, with no socket
-  // open, the gateway's tick alone, and the Driver Station packet's send,
-  // less the backend phases inside them.
-  kLink,
-  // The loop's: reading the Driver Station (the snapshot the talos-ds
-  // thread last published, DriverStationReader::Read, and the mode
-  // generation; the desktop simulation's Driver Station) and copying and
-  // encoding that snapshot as its packet. The refresh, the snapshot and the
-  // mode report are that thread's, outside every phase.
-  kDriverStation,
-  // The loop's: the console's checks (LoopConsole), the watchdog beat, the
-  // companion report, the config persister's tick.
-  kLoop,
+  kRefresh,        // BaseStatusSignal::RefreshAll (one per CAN network)
+  kDevices,        // per-device validity, lateness, and HasResetOccurred pass
+  kControl,        // TalonFX SetControl for every motor (Apply or Neutral)
+  kHealth,         // CAN status, battery voltage, brownout
+  kOther,          // remaining backend work in Read/Apply/ApplyOutputs/Neutral
+  kLink,           // socket retry, endpoint/gateway tick, State + DS send
+  kDriverStation,  // DriverStationReader::Read + mode generation + DS encode
+  kLoop,           // LoopConsole, watchdog beat, companion report, persister
   kCount,
 };
 
@@ -143,75 +99,46 @@ class RioLog {
   static constexpr uint64_t kWindowUs = 1'000'000;
   static constexpr std::size_t kKeysPerKind = 48;
 
-  // Lines go to `sink` (default: stderr, each prefixed with ConsoleTime of
-  // its writing, within one 20 ms drain of the event unless the logger
-  // thread is starved), only ever from the thread that calls Drain/Flush:
-  // the logger thread once Start() has run.
+  // Default sink is stderr (prefixed with ConsoleTime), called only from
+  // Drain()/Flush() (the logger thread once started).
   explicit RioLog(Sink sink = {});
   ~RioLog();
   RioLog(const RioLog&) = delete;
   RioLog& operator=(const RioLog&) = delete;
 
-  // Any thread; never blocks, allocates or writes. False (and counted in
-  // dropped()) when the queue is full.
+  // Thread-safe, lock-free, zero-alloc; returns false (increments dropped())
+  // when full.
   bool Post(const LogEvent& event);
 
-  // The loop thread, once per tick: `interval_us` from the previous tick's
-  // start to this one's (0 for the first), `duration_us` from wake to sleep.
-  // Work longer than `period_us` is an overrun; an interval longer than 1.5
-  // periods is a late tick. Single writer.
-  // It also closes the tick's phases (AddPhase): the tick joins the current
-  // phase window, after handing the logger the previous window if it asked.
+  // Single-writer loop thread: records tick interval/duration (overrun >
+  // period_us; late > 1.5 periods) and folds the tick's phases into the window.
   void RecordTick(uint64_t interval_us, uint64_t duration_us,
                   uint64_t period_us);
 
-  // The loop thread, during a tick: adds `duration_ns` to this tick's
-  // `phase`, and records the device counts the phase line reports. Plain
-  // arithmetic on loop-thread state; RecordTick closes the tick.
+  // Loop-thread phase accounting: BeginTick starts the tick, AddPhase records
+  // nested backend time, ClosePhase attributes delta minus nested AddPhase.
   void AddPhase(TickPhase phase, uint64_t duration_ns);
-  // The loop thread: the tick's work starts at `now_ns` (steady clock), its
-  // first phase boundary.
   void BeginTick(uint64_t now_ns);
-  // The loop thread: adds to `phase` the time from the previous boundary
-  // (BeginTick or ClosePhase) to `now_ns`, less what AddPhase added since
-  // (the backend's phases, nested in the loop's calls), and makes `now_ns`
-  // the next boundary. A tick closed up to its last instant this way has
-  // phases that sum to its work.
   void ClosePhase(TickPhase phase, uint64_t now_ns);
   void SetTickDevices(std::size_t motors, std::size_t sensors);
   static constexpr uint64_t kPhaseWindowUs = 10'000'000;
 
-  // The loop thread, at most once per tick each (a second call in one tick
-  // folds the first into the window at once): the age, on the RoboRIO's
-  // clock, of the command the endpoint's tick drained, at the end of that
-  // tick, and whether the gateway accepted it; and the age of the sent Driver
-  // Station snapshot's refresh at its send. Plain stores; RecordTick adds them
-  // to the tick's window. An age of 2^63 us or more is a difference that
-  // wrapped (an observation ahead of the clock: one from before an OS
-  // reboot, a corrupt stamp) and is not recorded. A previous program run's
-  // command is no such case: the clock runs on across a program restart, so
-  // its observation lies in the past and it counts with its age.
+  // Loop thread (REQ-RT-25): records drained command observation age and sent
+  // DS snapshot refresh age (folded into the window at RecordTick). Ignores
+  // ages >= 2^63 us (unsigned wrap / corrupt future stamp).
   void RecordCommandAge(uint64_t age_us, bool accepted);
   void RecordDriverStationAge(uint64_t age_us);
   static constexpr std::size_t kLatencyBuckets = 512;
   static constexpr uint64_t kLatencyBucketUs = 100;
 
-  // Starts the logger thread (nice 19 on Linux, best effort), which
-  // drains every 20 ms. Stop() (also the destructor) drains, flushes the
-  // coalesced lines and final partial phase/latency window, and joins it.
-  // Precondition for Stop(): the loop thread must have stopped calling
-  // RecordTick, AddPhase/BeginTick/ClosePhase/SetTickDevices, and
-  // RecordCommandAge/RecordDriverStationAge before Stop() is called (and
-  // those calls must happen-before Stop(), e.g. because the loop thread calls
-  // Stop() itself after exiting the loop).
+  // Starts the nice-19 logger thread (20 ms drain). Stop() flushes and joins.
+  // Precondition: all loop-thread Record*/Phase/Age calls must happen-before
+  // Stop() (e.g. loop thread calls Stop() after exiting).
   void Start();
   void Stop();
 
-  // Pops every queued event and writes due lines as of `now_us` (a
-  // steady-clock time). Called by the logger thread; tests call it directly
-  // on a log that was not started.
+  // Drains queued events and emits due lines; Flush also emits pending windows.
   void Drain(uint64_t now_us);
-  // Drain, then write every pending coalesced line regardless of its window.
   void Flush(uint64_t now_us);
 
   uint64_t dropped() const;

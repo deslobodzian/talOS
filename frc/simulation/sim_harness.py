@@ -17,13 +17,13 @@ import math
 import os
 from pathlib import Path
 import re
-import struct
 import sys
 import time
 import tomllib
 from typing import Any
 
 from python.runfiles import runfiles
+from talOS.launcher import tlog_read
 from talOS.memory.shm_name import shm_name
 
 NEUTRAL = ("neutral", 0, 0.0, 0.0)
@@ -48,27 +48,6 @@ MIN_DRIVE_VELOCITY_RPS = 0.1
 
 # Matches frc::autonomous::kProgressObject (frc/autonomous/progress.h).
 AUTONOMOUS_PROGRESS_OBJECT = "/autonomous/progress"
-
-# talOS/events/log/format.h v7/v8 dispatch-log framing constants and
-# talOS/events/context.h EventKind::SEND.
-_TLOG_MAGIC = b"TALOSLOG"
-_TLOG_VERSIONS = (7, 8)
-_TLOG_HEADER_BYTES = 120
-_TLOG_MANIFEST_ENTRY_BYTES = 112
-_TLOG_RECORD_HEADER_BYTES = 64
-_TLOG_ORIGIN_OFFSET_BYTES = 24
-_TLOG_MANIFEST_COUNT_OFFSET_BYTES = 40
-_TLOG_SCHEMA_BYTES_OFFSET_BYTES = 112
-_TLOG_MANIFEST_NAME_START_BYTES = 32
-_TLOG_MANIFEST_NAME_END_BYTES = 96
-_TLOG_MANIFEST_NAME_SLICE = slice(
-    _TLOG_MANIFEST_NAME_START_BYTES, _TLOG_MANIFEST_NAME_END_BYTES
-)
-_TLOG_REC_KIND_OFFSET_BYTES = 4
-_TLOG_REC_EVENT_TIME_OFFSET_BYTES = 16
-_TLOG_REC_NOW_OFFSET_BYTES = 24
-_TLOG_REC_STORED_OFFSET_BYTES = 60
-_TLOG_EVENT_KIND_SEND = 4
 
 # Hardware device sections in robot.toml (talOS/configuration/parse_hardware.cc).
 _DEVICE_KINDS = (
@@ -226,27 +205,6 @@ def ds_buttons(row: dict[str, Any]) -> int:
     return joystick(row)[1]["buttons"]
 
 
-def _read_tlog_header(stream: Any, path: Path) -> tuple[int, int, int, int]:
-    header = stream.read(_TLOG_HEADER_BYTES)
-    if len(header) != _TLOG_HEADER_BYTES:
-        raise ValueError(f"truncated log file header: {path}")
-    magic, version, header_bytes = struct.unpack_from("<8sII", header)
-    if (
-        magic != _TLOG_MAGIC
-        or version not in _TLOG_VERSIONS
-        or header_bytes < _TLOG_HEADER_BYTES
-    ):
-        raise ValueError(f"unsupported log format: {path}")
-    (origin_ns,) = struct.unpack_from("<q", header, _TLOG_ORIGIN_OFFSET_BYTES)
-    (manifests,) = struct.unpack_from(
-        "<I", header, _TLOG_MANIFEST_COUNT_OFFSET_BYTES
-    )
-    (schema_bytes,) = struct.unpack_from(
-        "<Q", header, _TLOG_SCHEMA_BYTES_OFFSET_BYTES
-    )
-    return header_bytes, origin_ns, manifests, schema_bytes
-
-
 def log_baseline_ns(session: Path | str | Iterable[Path | str]) -> int:
     """Find log_dump's exact origin by walking v7/v8 `.tlog` record headers."""
     if isinstance(session, (str, os.PathLike)):
@@ -262,27 +220,18 @@ def log_baseline_ns(session: Path | str | Iterable[Path | str]) -> int:
     for raw_path in paths:
         path = Path(raw_path)
         with path.open("rb") as stream:
-            header_bytes, _, manifests, schema_bytes = _read_tlog_header(
-                stream, path
+            header_bytes, _, manifests, _, schema_bytes = (
+                tlog_read.read_tlog_header(stream, path)
             )
             stream.seek(
-                header_bytes
-                + _TLOG_MANIFEST_ENTRY_BYTES * manifests
-                + schema_bytes
+                header_bytes + tlog_read.ENTRY.size * manifests + schema_bytes
             )
-            while record := stream.read(_TLOG_RECORD_HEADER_BYTES):
-                if len(record) != _TLOG_RECORD_HEADER_BYTES:
-                    raise ValueError(f"truncated log header: {path}")
-                (timestamp,) = struct.unpack_from(
-                    "<q", record, _TLOG_REC_EVENT_TIME_OFFSET_BYTES
-                )
+            for _, _, event_ns, _ in tlog_read.iter_tlog_records(
+                stream, path, allow_truncated=False
+            ):
                 baseline = (
-                    timestamp if baseline is None else min(baseline, timestamp)
+                    event_ns if baseline is None else min(baseline, event_ns)
                 )
-                (stored,) = struct.unpack_from(
-                    "<I", record, _TLOG_REC_STORED_OFFSET_BYTES
-                )
-                stream.seek(stored, 1)
     if baseline is None:
         raise ValueError("no recorded events")
     return baseline
@@ -292,45 +241,21 @@ def restart_timeline(
     path: Path | str, topic: str
 ) -> tuple[int, int | None, int | None]:
     """Return `(loop_origin_ns, first_record_ns, first_send_ns)` for a `.tlog`."""
-    tlog = Path(path)
-    with tlog.open("rb") as stream:
-        header_bytes, origin, manifests, schema_bytes = _read_tlog_header(
-            stream, tlog
-        )
-        stream.seek(header_bytes)
-        ids: set[int] = set()
-        for _ in range(manifests):
-            entry = stream.read(_TLOG_MANIFEST_ENTRY_BYTES)
-            if len(entry) != _TLOG_MANIFEST_ENTRY_BYTES:
-                raise ValueError(f"truncated log manifest: {tlog}")
-            name = (
-                entry[_TLOG_MANIFEST_NAME_SLICE]
-                .split(b"\0", 1)[0]
-                .decode(errors="replace")
-            )
-            if name == topic:
-                ids.add(struct.unpack_from("<H", entry, 0)[0])
-        stream.seek(
-            header_bytes + _TLOG_MANIFEST_ENTRY_BYTES * manifests + schema_bytes
-        )
-        first: int | None = None
-        send: int | None = None
-        while (
-            record := stream.read(_TLOG_RECORD_HEADER_BYTES)
-        ) and len(record) == _TLOG_RECORD_HEADER_BYTES:
-            kind, source = struct.unpack_from(
-                "<HH", record, _TLOG_REC_KIND_OFFSET_BYTES
-            )
-            (now,) = struct.unpack_from("<q", record, _TLOG_REC_NOW_OFFSET_BYTES)
-            first = now if first is None else first
-            if kind == _TLOG_EVENT_KIND_SEND and source in ids:
-                send = now
-                break
-            (stored,) = struct.unpack_from(
-                "<I", record, _TLOG_REC_STORED_OFFSET_BYTES
-            )
-            stream.seek(stored, 1)
-    return origin, first, send
+    tlog = tlog_read.read_tlog(Path(path))
+    ids = {
+        source_id
+        for source_id, source in tlog["sources"].items()
+        if source["name"] == topic
+    }
+    first: int | None = None
+    send: int | None = None
+    for kind, source_id, _, now_ns in tlog["records"]:
+        if first is None:
+            first = now_ns
+        if kind == tlog_read.SEND and source_id in ids:
+            send = now_ns
+            break
+    return tlog["origin_ns"], first, send
 
 
 def assert_window(

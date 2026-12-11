@@ -75,6 +75,69 @@ void ValidateSpecAngle(double v, std::string_view where, const char* key) {
   }
 }
 
+std::optional<std::string> OptionalString(const Json& obj, const char* key,
+                                          std::string_view where) {
+  const auto it = obj.find(key);
+  if (it == obj.end()) return std::nullopt;
+  if (!it->is_string()) throw FieldError(where, key, "expected a string");
+  return it->get<std::string>();
+}
+
+std::string RequiredNonEmptyString(const Json& obj, const char* key,
+                                   std::string_view where) {
+  const Json& val = Member(obj, key, where);
+  if (!val.is_string() || val.get_ref<const std::string&>().empty()) {
+    throw FieldError(where, key, "expected a non-empty string");
+  }
+  return val.get<std::string>();
+}
+
+std::optional<double> OptionalPositiveSpec(const Json& obj, const char* key,
+                                           std::string_view where) {
+  const auto v = OptionalFiniteNumber(obj, key, where);
+  if (v) ValidateSpecPositive(*v, where, key);
+  return v;
+}
+
+std::optional<double> OptionalExclusivePositive(const Json& obj,
+                                                const char* key_a,
+                                                const char* key_b,
+                                                std::string_view where) {
+  const auto a = OptionalFiniteNumber(obj, key_a, where);
+  const auto b = OptionalFiniteNumber(obj, key_b, where);
+  if (a && b) {
+    throw FormatError(std::string(where) + ": specify at most one of \"" +
+                      key_a + "\" or \"" + key_b + "\"");
+  }
+  if (a) {
+    ValidateSpecPositive(*a, where, key_a);
+    return a;
+  }
+  if (b) {
+    ValidateSpecPositive(*b, where, key_b);
+    return b;
+  }
+  return std::nullopt;
+}
+
+double ParseZoneBound(const Json& obj, const char* key_m, const char* key_frac,
+                      double total_length_m, std::string_view where) {
+  const auto m = OptionalFiniteNumber(obj, key_m, where);
+  const auto frac = OptionalFiniteNumber(obj, key_frac, where);
+  if (m.has_value() == frac.has_value()) {
+    throw FormatError(std::string(where) + ": specify exactly one of \"" +
+                      key_m + "\" or \"" + key_frac + "\"");
+  }
+  if (m) {
+    if (!(*m >= 0.0)) throw FieldError(where, key_m, "must be non-negative");
+    return *m;
+  }
+  if (!(*frac >= 0.0 && *frac <= 1.0)) {
+    throw FieldError(where, key_frac, "must be in [0, 1]");
+  }
+  return *frac * total_length_m;
+}
+
 std::string FormatFixed6Trimmed(double v, const char* what) {
   if (!std::isfinite(v)) {
     throw std::invalid_argument(std::string("SerializeSpatialPathSpec: ") +
@@ -97,6 +160,43 @@ std::string FormatFixed6Trimmed(double v, const char* what) {
 }
 
 std::string QuoteJsonString(const std::string& s) { return Json(s).dump(); }
+
+constexpr std::size_t kInitialJsonReserveBytes = 512;
+constexpr std::size_t kBytesPerWaypointEstimate = 128;
+
+// Compact canonical JSON writer producing one-object-per-line arrays so a
+// single waypoint/zone/obstacle/event edit produces a 1-line git diff.
+struct JsonWriter {
+  std::string out;
+  bool first = true;
+
+  void Field(std::string_view k, std::string_view v) {
+    out.append(first ? "\"" : ", \"").append(k).append("\": ").append(v);
+    first = false;
+  }
+  void Num(std::string_view k, double v, const char* what) {
+    Field(k, FormatFixed6Trimmed(v, what));
+  }
+  void Opt(std::string_view k, std::optional<double> v, const char* what) {
+    if (v) Num(k, *v, what);
+  }
+  void Top(std::string_view k, std::string_view v) {
+    out.append("  \"").append(k).append("\": ").append(v).append(",\n");
+  }
+  template <typename Range, typename Fn>
+  void Arr(std::string_view k, const Range& items, bool comma, const Fn& fn) {
+    out.append("  \"").append(k).append("\": [");
+    if (!items.empty()) out += '\n';
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      out += "    {";
+      first = true;
+      fn(items[i]);
+      out += (i + 1 < items.size()) ? "},\n" : "}\n";
+    }
+    out += items.empty() ? "]" : "  ]";
+    out += comma ? ",\n" : "\n";
+  }
+};
 
 SpatialPathSpecLoadResult FailSpec(std::string_view source,
                                    std::string_view problem) {
@@ -128,11 +228,8 @@ SpatialPathSpecLoadResult ParseSpatialPathSpec(std::string_view json,
                         kSpatialPathSchemaVersion, "spatial path");
 
     SpatialPathSpec spec;
-    if (const auto it = root.find("name"); it != root.end()) {
-      if (!it->is_string()) {
-        throw FieldError("file", "name", "expected a string");
-      }
-      spec.name = it->get<std::string>();
+    if (auto name = OptionalString(root, "name", "file")) {
+      spec.name = std::move(*name);
     }
     if (const auto v = OptionalFiniteNumber(root, "sample_spacing_m", "file")) {
       if (!(*v >= kMinSampleSpacing_m && *v <= kMaxSpecScalarValue)) {
@@ -140,21 +237,14 @@ SpatialPathSpecLoadResult ParseSpatialPathSpec(std::string_view json,
       }
       spec.sample_spacing_m = *v;
     }
-    if (const auto v =
-            OptionalFiniteNumber(root, "default_corridor_m", "file")) {
-      ValidateSpecPositive(*v, "file", "default_corridor_m");
+    if (const auto v = OptionalPositiveSpec(root, "default_corridor_m", "file"))
       spec.default_corridor_m = *v;
-    }
     if (const auto v =
-            OptionalFiniteNumber(root, "default_max_speed_mps", "file")) {
-      ValidateSpecPositive(*v, "file", "default_max_speed_mps");
+            OptionalPositiveSpec(root, "default_max_speed_mps", "file"))
       spec.default_max_speed_mps = *v;
-    }
     if (const auto v =
-            OptionalFiniteNumber(root, "default_max_accel_mps2", "file")) {
-      ValidateSpecPositive(*v, "file", "default_max_accel_mps2");
+            OptionalPositiveSpec(root, "default_max_accel_mps2", "file"))
       spec.default_max_accel_mps2 = *v;
-    }
 
     const Json& wp_array = Array(root, "waypoints", "file");
     if (wp_array.size() < 2) {
@@ -194,18 +284,12 @@ SpatialPathSpecLoadResult ParseSpatialPathSpec(std::string_view json,
       ValidateSpecAngle(wp.yaw_rad, where,
                         yaw_opt.has_value() ? "yaw_rad" : "heading_rad");
 
-      if (const auto corr = OptionalFiniteNumber(w, "corridor_m", where)) {
-        ValidateSpecPositive(*corr, where, "corridor_m");
-        wp.corridor_m = corr;
-      }
+      wp.corridor_m = OptionalPositiveSpec(w, "corridor_m", where);
       if (const auto tr = OptionalFiniteNumber(w, "tangent_rad", where)) {
         ValidateSpecAngle(*tr, where, "tangent_rad");
         wp.tangent_rad = tr;
       }
-      if (const auto ts = OptionalFiniteNumber(w, "tangent_strength", where)) {
-        ValidateSpecPositive(*ts, where, "tangent_strength");
-        wp.tangent_strength = ts;
-      }
+      wp.tangent_strength = OptionalPositiveSpec(w, "tangent_strength", where);
       if (const auto stop_it = w.find("stop"); stop_it != w.end()) {
         if (!stop_it->is_boolean()) {
           throw FieldError(where, "stop", "expected a boolean");
@@ -228,11 +312,7 @@ SpatialPathSpecLoadResult ParseSpatialPathSpec(std::string_view json,
         RejectUnknownKeys(*prov_it, {"source", "timestamp_iso", "pose_std_m"},
                           pwhere);
         WaypointProvenance prov;
-        const Json& src = Member(*prov_it, "source", pwhere);
-        if (!src.is_string() || src.get_ref<const std::string&>().empty()) {
-          throw FieldError(pwhere, "source", "expected a non-empty string");
-        }
-        prov.source = src.get<std::string>();
+        prov.source = RequiredNonEmptyString(*prov_it, "source", pwhere);
         const Json& ts_iso = Member(*prov_it, "timestamp_iso", pwhere);
         if (!ts_iso.is_string()) {
           throw FieldError(pwhere, "timestamp_iso", "expected a string");
@@ -278,86 +358,21 @@ SpatialPathSpecLoadResult ParseSpatialPathSpec(std::string_view json,
              "max_accel_mps2", "corridor_m"},
             where);
         SpatialZoneSpec zone;
-        if (const auto nit = z.find("name"); nit != z.end()) {
-          if (!nit->is_string()) {
-            throw FieldError(where, "name", "expected a string");
-          }
-          zone.name = nit->get<std::string>();
+        if (auto name = OptionalString(z, "name", where)) {
+          zone.name = std::move(*name);
         }
-        const auto s_start_m = OptionalFiniteNumber(z, "s_start_m", where);
-        const auto s_start_frac =
-            OptionalFiniteNumber(z, "s_start_frac", where);
-        if (s_start_m.has_value() == s_start_frac.has_value()) {
-          throw FormatError(where +
-                            ": specify exactly one of \"s_start_m\" or "
-                            "\"s_start_frac\"");
-        }
-        const auto s_end_m = OptionalFiniteNumber(z, "s_end_m", where);
-        const auto s_end_frac = OptionalFiniteNumber(z, "s_end_frac", where);
-        if (s_end_m.has_value() == s_end_frac.has_value()) {
-          throw FormatError(where +
-                            ": specify exactly one of \"s_end_m\" or "
-                            "\"s_end_frac\"");
-        }
-        if (s_start_m) {
-          if (!(*s_start_m >= 0.0)) {
-            throw FieldError(where, "s_start_m", "must be non-negative");
-          }
-          zone.s_start_m = *s_start_m;
-        } else {
-          if (!(*s_start_frac >= 0.0 && *s_start_frac <= 1.0)) {
-            throw FieldError(where, "s_start_frac", "must be in [0, 1]");
-          }
-          zone.s_start_m = *s_start_frac * total_length_m;
-        }
-        if (s_end_m) {
-          if (!(*s_end_m >= 0.0)) {
-            throw FieldError(where, "s_end_m", "must be non-negative");
-          }
-          zone.s_end_m = *s_end_m;
-        } else {
-          if (!(*s_end_frac >= 0.0 && *s_end_frac <= 1.0)) {
-            throw FieldError(where, "s_end_frac", "must be in [0, 1]");
-          }
-          zone.s_end_m = *s_end_frac * total_length_m;
-        }
+        zone.s_start_m = ParseZoneBound(z, "s_start_m", "s_start_frac",
+                                        total_length_m, where);
+        zone.s_end_m =
+            ParseZoneBound(z, "s_end_m", "s_end_frac", total_length_m, where);
         if (!(zone.s_end_m - zone.s_start_m >= kMinPositiveSpecValue)) {
           throw FormatError(where + ": zone span must be at least 1e-5 m");
         }
-        const auto max_lin = OptionalFiniteNumber(z, "max_linear_mps", where);
-        const auto max_spd = OptionalFiniteNumber(z, "max_speed_mps", where);
-        if (max_lin && max_spd) {
-          throw FormatError(where +
-                            ": specify at most one of \"max_linear_mps\" or "
-                            "\"max_speed_mps\"");
-        }
-        if (max_lin) {
-          ValidateSpecPositive(*max_lin, where, "max_linear_mps");
-          zone.max_linear_mps = max_lin;
-        } else if (max_spd) {
-          ValidateSpecPositive(*max_spd, where, "max_speed_mps");
-          zone.max_linear_mps = max_spd;
-        }
-
-        const auto max_la =
-            OptionalFiniteNumber(z, "max_linear_accel_mps2", where);
-        const auto max_ac = OptionalFiniteNumber(z, "max_accel_mps2", where);
-        if (max_la && max_ac) {
-          throw FormatError(where +
-                            ": specify at most one of "
-                            "\"max_linear_accel_mps2\" or \"max_accel_mps2\"");
-        }
-        if (max_la) {
-          ValidateSpecPositive(*max_la, where, "max_linear_accel_mps2");
-          zone.max_linear_accel_mps2 = max_la;
-        } else if (max_ac) {
-          ValidateSpecPositive(*max_ac, where, "max_accel_mps2");
-          zone.max_linear_accel_mps2 = max_ac;
-        }
-        if (const auto zcorr = OptionalFiniteNumber(z, "corridor_m", where)) {
-          ValidateSpecPositive(*zcorr, where, "corridor_m");
-          zone.corridor_m = zcorr;
-        }
+        zone.max_linear_mps = OptionalExclusivePositive(z, "max_linear_mps",
+                                                        "max_speed_mps", where);
+        zone.max_linear_accel_mps2 = OptionalExclusivePositive(
+            z, "max_linear_accel_mps2", "max_accel_mps2", where);
+        zone.corridor_m = OptionalPositiveSpec(z, "corridor_m", where);
         spec.zones.push_back(std::move(zone));
       }
     }
@@ -373,11 +388,8 @@ SpatialPathSpecLoadResult ParseSpatialPathSpec(std::string_view json,
         if (!o.is_object()) throw FormatError(where + ": expected an object");
         RejectUnknownKeys(o, {"name", "x_m", "y_m", "radius_m"}, where);
         SpatialObstacle obs;
-        if (const auto nit = o.find("name"); nit != o.end()) {
-          if (!nit->is_string()) {
-            throw FieldError(where, "name", "expected a string");
-          }
-          obs.name = nit->get<std::string>();
+        if (auto name = OptionalString(o, "name", where)) {
+          obs.name = std::move(*name);
         }
         obs.x_m = FiniteNumber(o, "x_m", where);
         obs.y_m = FiniteNumber(o, "y_m", where);
@@ -414,17 +426,10 @@ SpatialPathSpecLoadResult ParseSpatialPathSpec(std::string_view json,
                           {"name", "s_m", "at_s_m", "at_frac",
                            "at_distance_before_end_m", "action"},
                           where);
-        const Json& name_val = Member(mk, "name", where);
-        if (!name_val.is_string() ||
-            name_val.get_ref<const std::string&>().empty()) {
-          throw FieldError(where, "name", "expected a non-empty string");
-        }
+        std::string ev_name = RequiredNonEmptyString(mk, "name", where);
         std::string action;
-        if (const auto act_it = mk.find("action"); act_it != mk.end()) {
-          if (!act_it->is_string()) {
-            throw FieldError(where, "action", "expected a string");
-          }
-          action = act_it->get<std::string>();
+        if (auto act = OptionalString(mk, "action", where)) {
+          action = std::move(*act);
           if (!detail::IsValidSpatialEventAction(action)) {
             throw FieldError(
                 where, "action",
@@ -469,8 +474,7 @@ SpatialPathSpecLoadResult ParseSpatialPathSpec(std::string_view json,
           }
           s_m = total_length_m - *at_before_end;
         }
-        spec.events.push_back(
-            {name_val.get<std::string>(), s_m, std::move(action)});
+        spec.events.push_back({std::move(ev_name), s_m, std::move(action)});
       }
     }
 
@@ -487,146 +491,65 @@ SpatialPathSpecLoadResult ParseSpatialPathSpec(std::string_view json,
 }
 
 std::string SerializeSpatialPathSpec(const SpatialPathSpec& spec) {
-  std::string out;
-  out.reserve(512 + spec.waypoints.size() * 128);
-  out += "{\n";
-  out += "  \"version\": " + std::to_string(kSpatialPathSchemaVersion) + ",\n";
-  out += "  \"name\": " + QuoteJsonString(spec.name) + ",\n";
-  out += "  \"sample_spacing_m\": " +
-         FormatFixed6Trimmed(spec.sample_spacing_m, "sample_spacing_m") + ",\n";
-  out += "  \"default_corridor_m\": " +
-         FormatFixed6Trimmed(spec.default_corridor_m, "default_corridor_m") +
-         ",\n";
-  out +=
-      "  \"default_max_speed_mps\": " +
-      FormatFixed6Trimmed(spec.default_max_speed_mps, "default_max_speed_mps") +
-      ",\n";
-  out += "  \"default_max_accel_mps2\": " +
-         FormatFixed6Trimmed(spec.default_max_accel_mps2,
-                             "default_max_accel_mps2") +
-         ",\n";
+  JsonWriter w;
+  w.out.reserve(kInitialJsonReserveBytes +
+                spec.waypoints.size() * kBytesPerWaypointEstimate);
+  w.out += "{\n";
+  w.Top("version", std::to_string(kSpatialPathSchemaVersion));
+  w.Top("name", QuoteJsonString(spec.name));
+  w.Top("sample_spacing_m",
+        FormatFixed6Trimmed(spec.sample_spacing_m, "sample_spacing_m"));
+  w.Top("default_corridor_m",
+        FormatFixed6Trimmed(spec.default_corridor_m, "default_corridor_m"));
+  w.Top("default_max_speed_mps", FormatFixed6Trimmed(spec.default_max_speed_mps,
+                                                     "default_max_speed_mps"));
+  w.Top("default_max_accel_mps2",
+        FormatFixed6Trimmed(spec.default_max_accel_mps2,
+                            "default_max_accel_mps2"));
 
-  // Waypoints: one compact object per line so a 1-waypoint edit = 1-line diff.
-  out += "  \"waypoints\": [";
-  if (!spec.waypoints.empty()) out += "\n";
-  for (std::size_t i = 0; i < spec.waypoints.size(); ++i) {
-    const SpatialWaypointSpec& wp = spec.waypoints[i];
-    out += "    {\"x_m\": " + FormatFixed6Trimmed(wp.x_m, "waypoints.x_m") +
-           ", \"y_m\": " + FormatFixed6Trimmed(wp.y_m, "waypoints.y_m") +
-           ", \"yaw_rad\": " +
-           FormatFixed6Trimmed(wp.yaw_rad, "waypoints.yaw_rad");
-    if (wp.corridor_m) {
-      out += ", \"corridor_m\": " +
-             FormatFixed6Trimmed(*wp.corridor_m, "waypoints.corridor_m");
-    }
-    if (wp.tangent_rad) {
-      out += ", \"tangent_rad\": " +
-             FormatFixed6Trimmed(*wp.tangent_rad, "waypoints.tangent_rad");
-    }
-    if (wp.tangent_strength) {
-      out += ", \"tangent_strength\": " +
-             FormatFixed6Trimmed(*wp.tangent_strength,
-                                 "waypoints.tangent_strength");
-    }
-    if (wp.stop) {
-      out += ", \"stop\": true";
-    }
-    if (wp.stop_dwell_s) {
-      out += ", \"stop_dwell_s\": " +
-             FormatFixed6Trimmed(*wp.stop_dwell_s, "waypoints.stop_dwell_s");
-    }
+  w.Arr("waypoints", spec.waypoints, true, [&](const SpatialWaypointSpec& wp) {
+    w.Num("x_m", wp.x_m, "waypoints.x_m");
+    w.Num("y_m", wp.y_m, "waypoints.y_m");
+    w.Num("yaw_rad", wp.yaw_rad, "waypoints.yaw_rad");
+    w.Opt("corridor_m", wp.corridor_m, "waypoints.corridor_m");
+    w.Opt("tangent_rad", wp.tangent_rad, "waypoints.tangent_rad");
+    w.Opt("tangent_strength", wp.tangent_strength,
+          "waypoints.tangent_strength");
+    if (wp.stop) w.Field("stop", "true");
+    w.Opt("stop_dwell_s", wp.stop_dwell_s, "waypoints.stop_dwell_s");
     if (wp.provenance) {
-      out += ", \"provenance\": {\"source\": " +
-             QuoteJsonString(wp.provenance->source) + ", \"timestamp_iso\": " +
-             QuoteJsonString(wp.provenance->timestamp_iso) +
-             ", \"pose_std_m\": " +
-             FormatFixed6Trimmed(wp.provenance->pose_std_m,
-                                 "waypoints.provenance.pose_std_m") +
-             "}";
+      w.Field("provenance", "{");
+      w.first = true;
+      w.Field("source", QuoteJsonString(wp.provenance->source));
+      w.Field("timestamp_iso", QuoteJsonString(wp.provenance->timestamp_iso));
+      w.Num("pose_std_m", wp.provenance->pose_std_m,
+            "waypoints.provenance.pose_std_m");
+      w.out += '}';
+      w.first = false;
     }
-    out += "}";
-    if (i + 1 < spec.waypoints.size()) out += ",";
-    out += "\n";
-  }
-  out += spec.waypoints.empty() ? "],\n" : "  ],\n";
-
-  // Zones: one compact object per line.
-  out += "  \"zones\": [";
-  if (!spec.zones.empty()) out += "\n";
-  for (std::size_t i = 0; i < spec.zones.size(); ++i) {
-    const SpatialZoneSpec& z = spec.zones[i];
-    out += "    {";
-    bool first = true;
-    auto sep = [&]() {
-      if (!first) out += ", ";
-      first = false;
-    };
-    if (!z.name.empty()) {
-      sep();
-      out += "\"name\": " + QuoteJsonString(z.name);
-    }
-    sep();
-    out +=
-        "\"s_start_m\": " + FormatFixed6Trimmed(z.s_start_m, "zones.s_start_m");
-    sep();
-    out += "\"s_end_m\": " + FormatFixed6Trimmed(z.s_end_m, "zones.s_end_m");
-    if (z.max_linear_mps) {
-      sep();
-      out += "\"max_linear_mps\": " +
-             FormatFixed6Trimmed(*z.max_linear_mps, "zones.max_linear_mps");
-    }
-    if (z.max_linear_accel_mps2) {
-      sep();
-      out += "\"max_linear_accel_mps2\": " +
-             FormatFixed6Trimmed(*z.max_linear_accel_mps2,
-                                 "zones.max_linear_accel_mps2");
-    }
-    if (z.corridor_m) {
-      sep();
-      out += "\"corridor_m\": " +
-             FormatFixed6Trimmed(*z.corridor_m, "zones.corridor_m");
-    }
-    out += "}";
-    if (i + 1 < spec.zones.size()) out += ",";
-    out += "\n";
-  }
-  out += spec.zones.empty() ? "],\n" : "  ],\n";
-
-  // Obstacles: one compact object per line.
-  out += "  \"obstacles\": [";
-  if (!spec.obstacles.empty()) out += "\n";
-  for (std::size_t i = 0; i < spec.obstacles.size(); ++i) {
-    const SpatialObstacle& o = spec.obstacles[i];
-    out += "    {";
-    if (!o.name.empty()) {
-      out += "\"name\": " + QuoteJsonString(o.name) + ", ";
-    }
-    out += "\"x_m\": " + FormatFixed6Trimmed(o.x_m, "obstacles.x_m") +
-           ", \"y_m\": " + FormatFixed6Trimmed(o.y_m, "obstacles.y_m") +
-           ", \"radius_m\": " +
-           FormatFixed6Trimmed(o.radius_m, "obstacles.radius_m") + "}";
-    if (i + 1 < spec.obstacles.size()) out += ",";
-    out += "\n";
-  }
-  out += spec.obstacles.empty() ? "],\n" : "  ],\n";
-
-  // Events: one compact object per line.
-  out += "  \"events\": [";
-  if (!spec.events.empty()) out += "\n";
-  for (std::size_t i = 0; i < spec.events.size(); ++i) {
-    const SpatialEventSpec& ev = spec.events[i];
-    out += "    {\"name\": " + QuoteJsonString(ev.name) +
-           ", \"s_m\": " + FormatFixed6Trimmed(ev.s_m, "events.s_m");
-    if (!ev.action.empty()) {
-      out += ", \"action\": " + QuoteJsonString(ev.action);
-    }
-    out += "}";
-    if (i + 1 < spec.events.size()) out += ",";
-    out += "\n";
-  }
-  out += spec.events.empty() ? "]\n" : "  ]\n";
-  out += "}\n";
-  return out;
+  });
+  w.Arr("zones", spec.zones, true, [&](const SpatialZoneSpec& z) {
+    if (!z.name.empty()) w.Field("name", QuoteJsonString(z.name));
+    w.Num("s_start_m", z.s_start_m, "zones.s_start_m");
+    w.Num("s_end_m", z.s_end_m, "zones.s_end_m");
+    w.Opt("max_linear_mps", z.max_linear_mps, "zones.max_linear_mps");
+    w.Opt("max_linear_accel_mps2", z.max_linear_accel_mps2,
+          "zones.max_linear_accel_mps2");
+    w.Opt("corridor_m", z.corridor_m, "zones.corridor_m");
+  });
+  w.Arr("obstacles", spec.obstacles, true, [&](const SpatialObstacle& o) {
+    if (!o.name.empty()) w.Field("name", QuoteJsonString(o.name));
+    w.Num("x_m", o.x_m, "obstacles.x_m");
+    w.Num("y_m", o.y_m, "obstacles.y_m");
+    w.Num("radius_m", o.radius_m, "obstacles.radius_m");
+  });
+  w.Arr("events", spec.events, false, [&](const SpatialEventSpec& ev) {
+    w.Field("name", QuoteJsonString(ev.name));
+    w.Num("s_m", ev.s_m, "events.s_m");
+    if (!ev.action.empty()) w.Field("action", QuoteJsonString(ev.action));
+  });
+  w.out += "}\n";
+  return std::move(w.out);
 }
 
 SpatialPathLoadResult ParseSpatialPath(std::string_view json,

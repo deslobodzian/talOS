@@ -1,42 +1,9 @@
 #pragma once
 
-// An automated stand-in for the Driver Station, for runs of this program
-// headless on a desktop. It exists only in the desktop build: on the RoboRIO
-// the enable state comes from the real Driver Station and nothing here can
-// forge it. It is off unless TALOS_SIM_DS or TALOS_SIM_DS_SCHEDULE is set, so
-// an interactive `./gradlew simulateNative` behaves like any other WPILib
-// robot: it starts disabled and you enable it in the simulation GUI.
-//
-//   TALOS_SIM_DS=1                      enable in teleop at startup
-//   TALOS_SIM_DS=0                      attach a Driver Station, stay disabled
-//   TALOS_SIM_DS=auto                   stay disabled until the gateway
-//                                       acknowledges a configuration push,
-//                                       then enable in teleop
-//   TALOS_SIM_DS_DISABLE_AFTER_MS=2000  ... then disable two seconds after
-//                                       program start
-//   TALOS_SIM_DS_SCHEDULE=teleop:60,auto:15,disabled:5
-//                                       stay disabled until the gateway
-//                                       acknowledges a configuration push,
-//                                       then run these
-//                                       mode:seconds phases and hold the last;
-//                                       replaces TALOS_SIM_DS
-//   TALOS_SIM_JOYSTICK_SCHEDULE='2:axes=0,-0.5;buttons=0;pov=-1'
-//                                       script joystick 0 as seconds:fields
-//                                       events (needs TALOS_SIM_DS or a
-//                                       schedule), timed like the mode
-//                                       schedule from configuration
-//   TALOS_SIM_DS_ALLIANCE=red           the alliance (blue or red; default
-//                                       blue, as sim_gateway's --alliance),
-//                                       station 1
-//   TALOS_SIM_RUN_MS=10000              stop after ten seconds and print a
-//                                       summary (read by Robot.cpp)
-//
-// Both schedules use sim_gateway's --mode-schedule and --joystick-schedule
-// syntax and rules (talOS/driver_station/schedule.h). A mode schedule cannot be
-// combined with TALOS_SIM_DS_DISABLE_AFTER_MS. Joystick 0 is disconnected
-// before the first joystick event, including until a push is acknowledged.
-// Like a real Driver Station it keeps reporting the stick in every mode;
-// disabling is what neutralizes the robot.
+// Headless desktop stand-in for the Driver Station (compiled only outside
+// __FRC_ROBORIO__ so RoboRIO enable state can never be forged). Inactive
+// unless TALOS_SIM_DS or TALOS_SIM_DS_SCHEDULE is set; see README.md for the
+// full TALOS_SIM_DS* environment variable reference.
 
 #ifndef __FRC_ROBORIO__
 

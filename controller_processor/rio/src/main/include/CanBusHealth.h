@@ -16,43 +16,15 @@
 #include "hardware/config.h"
 #include "hardware/messages.h"
 
-// State's CAN health (HealthSample::can_bus): one slot per bus
-// hardware::CanBuses lists for the applied configuration, the RoboRIO's own
-// bus ("rio") in slot 0 and each CANivore after it, and the gateway asks for
-// one slot per State in turn.
+// Off-loop CAN bus health tracking ("rio" in slot 0 + configured CANivores in
+// hardware::CanBuses order; see README.md).
 //
-// "rio" is read with HAL_CAN_GetCANStatus and always has a slot: the power
-// distribution and pneumatics modules, which no configuration names, share
-// it. Every other bus a motor or sensor names is a CANivore (its name or
-// serial number, or "*"), read with Phoenix 6's CANBus::GetStatus, which
-// blocks about 1 ms on the bench (Phoenix 26.3 documents "up to 1 ms"). Both
-// are vendor library calls the 5 ms loop must not make (the HAL call reaches
-// the NetComm library, and frc::RobotController::GetCANStatus throws on a
-// failed one), so a reader thread (CanBusSampler) reads one bus per
-// kSamplePeriodUs, the configured buses in turn, and publishes each read on
-// the configuration's Board; the loop (Poll) only copies the published
-// reads, under the Board's mutex, which it try-locks.
-//
-// Each slot's read state, judged on the loop's clock (Poll):
-// - kOk: its last read succeeded (an OK status and a finite, non-negative
-//   utilization) and is current;
-// - kPending: never read, and less than StaleUs since the loop's first tick
-//   under this configuration;
-// - kFailed: its last read failed and is current;
-// - kStale: its last read started StaleUs (kStaleReads of its own sampling
-//   periods: kStaleReads * buses * kSamplePeriodUs) or more before the tick,
-//   or it was never read and that long has passed since the first tick, so a
-//   hung vendor call or a starved reader never leaves an old figure standing
-//   as current.
-// In any state but kOk the figures are the last good read's (0 before one);
-// read_failure_count counts the failed reads since the configuration was
-// applied. PhoenixBackend prints each bus's failing spell, its start and its
-// end, from Poll's `on_change`.
-//
-// Under WPILib simulation no bus is read (Phoenix simulates every device
-// whatever its bus) and every slot reads kSimulated with zero figures; a
-// configuration with no device at all reads no bus either, and its "rio"
-// slot stays kNone. Neither starts a reader thread.
+// Vendor bus-status calls (HAL_CAN_GetCANStatus, CANBus::GetStatus) run only on
+// CanBusSampler's background thread and publish onto a per-config Board. The
+// loop thread try-locks Board in Poll() (zero alloc, no blocking) and
+// classifies each bus as kOk/kPending/kFailed/kStale (stale after kStaleReads *
+// buses * kSamplePeriodUs). Simulation reports kSimulated; empty configs report
+// kNone.
 namespace talos::rio {
 
 class CanBusHealth {
@@ -114,12 +86,9 @@ class CanBusHealth {
   };
 
  public:
-  // One configuration's buses and what its reader published. Shared
-  // (std::shared_ptr) by CanBusHealth, which reads it until a new
-  // configuration replaces it, and by that configuration's reader thread,
-  // which keeps it alive for as long as a vendor call takes: a reader
-  // abandoned in a read (CanBusSampler::Stop) writes only here, where nobody
-  // looks any more. The bus names never change once the Board is built.
+  // Per-configuration board shared between CanBusHealth and its reader thread.
+  // Bus names are immutable after build; an abandoned reader writes only to its
+  // detached Board.
   class Board {
    public:
     std::size_t bus_count() const { return count_; }
@@ -127,45 +96,36 @@ class CanBusHealth {
       return {names_[index].data(), sizes_[index]};
     }
 
-    // The reader: unless stopped, reads the next bus in turn, `now_us`
-    // (steady clock) being the read's start, with `read(bus_name)`
-    // (returning Sample), and publishes it. The mutex is held only to pick
-    // the bus and to publish, never across `read`. False once stopped,
-    // without reading: no read starts after StopAndWait. Never allocates.
+    // Reader thread (zero alloc): picks next bus under lock, calls `read`
+    // without holding mutex_, then publishes. Returns false once stopped.
     template <typename ReadBus>
     bool SampleNext(uint64_t now_us, ReadBus&& read) {
-      struct Invoker {
-        ReadBus&& fn;
-        static Sample Call(void* ctx, std::string_view bus_name) {
-          return std::forward<ReadBus>(static_cast<Invoker*>(ctx)->fn)(
-              bus_name);
-        }
-      } invoker{std::forward<ReadBus>(read)};
-      return SampleNextImpl(now_us, &invoker, &Invoker::Call);
+      auto fn = [&](std::string_view bus_name) {
+        return std::forward<ReadBus>(read)(bus_name);
+      };
+      return SampleNextImpl(
+          now_us, &fn, [](void* ctx, std::string_view bus_name) -> Sample {
+            return (*static_cast<decltype(fn)*>(ctx))(bus_name);
+          });
     }
 
-    // The reader thread, between reads: waits `period` or until stopped;
-    // false once stopped.
+    // Waits `period` or until stopped; false once stopped.
     bool WaitPeriod(std::chrono::microseconds period);
-
-    // The reader thread, as it ends: marks the reader exited. True when it
-    // had been abandoned by then.
+    // Marks reader exited; returns true if already abandoned.
     bool Exit();
     bool exited();
 
-    // Stops the reader and waits up to `bound` for it to exit: true when it
-    // did. Otherwise marks it abandoned and calls `on_abandon(bus)` under the
-    // mutex, `bus` the bus whose read is in flight (empty when none is),
-    // before the reader can see that it was abandoned, and returns false.
+    // Stops reader and waits up to `bound`. On timeout, marks abandoned and
+    // invokes `on_abandon(in_flight_bus)` under mutex_ before returning false.
     template <typename OnAbandon>
     bool StopAndWait(std::chrono::microseconds bound, OnAbandon&& on_abandon) {
-      struct Invoker {
-        OnAbandon&& fn;
-        static void Call(void* ctx, std::string_view bus_name) {
-          std::forward<OnAbandon>(static_cast<Invoker*>(ctx)->fn)(bus_name);
-        }
-      } invoker{std::forward<OnAbandon>(on_abandon)};
-      return StopAndWaitImpl(bound, &invoker, &Invoker::Call);
+      auto fn = [&](std::string_view bus_name) {
+        std::forward<OnAbandon>(on_abandon)(bus_name);
+      };
+      return StopAndWaitImpl(bound, &fn,
+                             [](void* ctx, std::string_view bus_name) {
+                               (*static_cast<decltype(fn)*>(ctx))(bus_name);
+                             });
     }
 
    private:
@@ -196,51 +156,37 @@ class CanBusHealth {
     std::array<Published, kMaxBuses> published_{};
   };
 
-  // Builds a new Board for `config` (validated), its buses in
-  // hardware::CanBuses order; none when `simulation` or for a configuration
-  // with no device at all. Forgets every read and spell of the previous one,
-  // whose reader, if any, writes only into the previous Board. Allocates;
-  // never runs beside Poll (Gateway reads no State while it configures).
+  // Builds a new Board in hardware::CanBuses order (none for sim or empty
+  // config). Allocates; never runs concurrently with Poll().
   void Configure(const hardware::Config& config, bool simulation);
-
-  // The current Board, for its reader; null when no bus is read.
   std::shared_ptr<Board> board() const { return board_; }
-
-  // Fixed between Configure calls.
   std::size_t bus_count() const { return board_ ? board_->count_ : 0; }
   std::string_view bus(std::size_t index) const { return board_->bus(index); }
-  // The age at which a bus's last read no longer counts.
   uint64_t StaleUs() const {
     return kStaleReads * bus_count() * kSamplePeriodUs;
   }
 
-  // Board::SampleNext on the current Board (which the read keeps alive, even
-  // across a Configure), for a test to drive a reader step by step.
+  // Test helper: steps SampleNext on the current Board.
   template <typename ReadBus>
   void SampleNext(uint64_t now_us, ReadBus&& read) {
     const std::shared_ptr<Board> board = board_;
     if (board) board->SampleNext(now_us, std::forward<ReadBus>(read));
   }
 
-  // The loop thread, each Read at `now_us` (steady clock): copies what the
-  // reader published (try-locking the Board's mutex: when the reader holds
-  // it, the previous tick's copy serves), judges each bus's slot (Slot),
-  // and calls `on_change(Change)` for each bus whose slot stopped or started
-  // reading kOk. Never waits, allocates or calls into a vendor library.
+  // Loop thread (try-lock only, zero alloc): snapshots published reads,
+  // updates Slot() states, and invokes `on_change(Change)` on kOk transitions.
   template <typename OnChange>
   void Poll(uint64_t now_us, OnChange&& on_change) {
-    struct Invoker {
-      OnChange&& fn;
-      static void Call(void* ctx, const Change& change) {
-        std::forward<OnChange>(static_cast<Invoker*>(ctx)->fn)(change);
-      }
-    } invoker{std::forward<OnChange>(on_change)};
-    PollImpl(now_us, &invoker, &Invoker::Call);
+    auto fn = [&](const Change& change) {
+      std::forward<OnChange>(on_change)(change);
+    };
+    PollImpl(now_us, &fn, [](void* ctx, const Change& change) {
+      (*static_cast<decltype(fn)*>(ctx))(change);
+    });
   }
 
-  // Slot `index`'s health as the last Poll judged it: kSimulated under
-  // simulation, kNone for a slot past the configuration's buses or when no
-  // bus is read.
+  // Last polled health for slot `index` (kSimulated in sim; kNone out of
+  // range).
   hardware::CanBusSample Slot(std::size_t index) const;
 
  private:
@@ -269,43 +215,14 @@ class CanBusHealth {
 void LogCanBusStatus(RioLog& log, std::string_view bus, uint64_t stale_us,
                      const CanBusHealth::Change& change);
 
-// The reader thread that reads the configured buses for CanBusHealth.
+// Background reader thread (`talos-canbus`, SCHED_OTHER nice 0) polling
+// configured CAN buses for CanBusHealth (see README.md).
 //
-// Reconfigure, on PhoenixBackend's configure worker and outside its device
-// lock, stops the reader, applies the new configuration, and starts a reader
-// for its Board: for every configuration with a device ("rio" is always
-// read), none under simulation or for a configuration with no device. The
-// reader calls Board::SampleNext with `read` (HAL_CAN_GetCANStatus for "rio",
-// Phoenix's CANBus::GetStatus for a CANivore), then waits `period_us` or
-// until stopped. No read starts once Stop has begun, so no bus the new
-// configuration dropped is read after Reconfigure returns, except a read
-// already in flight.
-//
-// Stop (from Reconfigure and the destructor) waits for the reader to exit for
-// at most `stop_bound` (kStopBound, 50 ms: fifty times the ~1 ms a read
-// takes). A reader that has not exited by then, a vendor call that did not
-// return, is abandoned: it is left running, `report` gets one line naming the
-// bus in flight, and Stop returns. An abandoned reader owns all it can still
-// touch: its Board (whose late result nobody reads), a copy of `read`, the
-// clock (a function pointer) and the StuckReaders count, which it decrements
-// as it exits. It never touches the sampler, CanBusHealth or the backend, so
-// neither a configure, the device lock nor destruction ever waits on it. At
-// most kMaxStuckReaders abandoned readers may still be blocked: while that
-// many are, Reconfigure starts no new reader (`report` says so once per
-// configure), and every bus of that configuration reads stale. An abandoned
-// reader that exits is joined at the next Reconfigure or at destruction; one
-// still blocked at destruction is detached.
-//
-// On Linux the reader names itself talos-canbus and puts itself on
-// SCHED_OTHER, whatever the thread that started it, so it always runs below
-// the loop's SCHED_FIFO; its nice is its starter's (0: the configure worker
-// is started by the loop thread, whose SCHED_RESET_ON_FORK gives it the
-// default scheduling, or before the loop raises itself). Not nice 19 like the
-// logger: a starved reader goes stale, and /hw/status says so. Its own code
-// allocates nothing once started. Phoenix's CANBus::GetStatus builds a
-// std::string of the bus name (no allocation for a name of 15 bytes or
-// fewer, as "Shooter") before an indirect call into the vendor's CAN
-// library, whose allocations are not known.
+// Reconfigure() runs on the configure worker outside devices_mutex_. Stop()
+// waits up to kStopBound before abandoning a reader stuck in a vendor call (up
+// to kMaxStuckReaders concurrent abandoned readers); abandoned readers own
+// everything they touch via shared_ptr<Board> and never reference CanBusSampler
+// or PhoenixBackend.
 class CanBusSampler {
  public:
   using Read = std::function<CanBusHealth::Sample(std::string_view bus)>;

@@ -9,6 +9,7 @@
 #include <numbers>
 #include <stdexcept>
 #include <string>
+#include <variant>
 
 #include "frc/trajectory/holonomic_follower.h"
 #include "frc/trajectory/mpcc_controller_internal.h"
@@ -35,6 +36,15 @@ void RequireNonNegative(double value, const char* name) {
   if (!(std::isfinite(value) && value >= 0.0)) {
     throw std::invalid_argument(std::string("MpccController: ") + name +
                                 " must be finite and non-negative");
+  }
+}
+
+template <typename Variant, typename Fn>
+void VisitControlBuffers(Variant& ctrl, Fn&& fn) noexcept {
+  if (auto* s = std::get_if<0>(&ctrl)) {
+    fn(*s);
+  } else if (auto* d = std::get_if<1>(&ctrl)) {
+    fn(*d);
   }
 }
 
@@ -109,12 +119,19 @@ MpccController::MpccController(const MpccConfig& config) : config_(config) {
   b_dyn_(5, 2) = dt;
   b_dyn_(6, 3) = dt;
 
+  scalar_r_mat_.setZero();
+  scalar_r_mat_(0, 0) = config_.accel_weight;
+  scalar_r_mat_(1, 1) = config_.accel_weight;
+  scalar_r_mat_(2, 2) = config_.angular_accel_weight;
+  scalar_r_mat_(3, 3) = config_.progress_rate_weight;
+
   // Precompute constant body-frame wrench-to-acceleration map and wheel-force
   // cost matrix in normalized O(1) wheel-force coordinates
   // (`u_scaled = f / force_scale_n_`, where `force_scale_n_ = m*g / M`).
   w_body_scaled_.setZero();
   dyn_r_mat_.setZero();
   if (config_.dynamics) {
+    ws_.ctrl.emplace<ControlBuffers<kDynNu>>();
     const SwerveDynamicModel& dyn = *config_.dynamics;
     const std::size_t n_mod = dyn.module_count;
     const double inv_m = 1.0 / dyn.mass_kg;
@@ -180,11 +197,11 @@ void MpccController::reset() noexcept {
   has_predicted_horizon_ = false;
   last_path_id_ = 0;
   for (auto& v : warm_x_) v.setZero();
-  for (auto& v : warm_u_) v.setZero();
   for (auto& v : warm_y_x_) v.setZero();
-  for (auto& v : warm_y_u_) v.setZero();
-  for (auto& v : warm_dyn_u_) v.setZero();
-  for (auto& v : warm_dyn_y_u_) v.setZero();
+  VisitControlBuffers(ws_.ctrl, [](auto& c) noexcept {
+    for (auto& v : c.warm_u) v.setZero();
+    for (auto& v : c.warm_y_u) v.setZero();
+  });
   warm_ax_b_.fill(0.0);
   warm_ay_b_.fill(0.0);
 }
@@ -358,18 +375,15 @@ MpccOutput MpccController::step(
       const int idx0 = std::min(static_cast<int>(src), kN - 1);
       const int idx1 = std::min(idx0 + 1, kN - 1);
       const double frac = src - static_cast<double>(idx0);
+      VisitControlBuffers(ws_.ctrl, [&](auto& c) noexcept {
+        c.z_u[k] = (1.0 - frac) * c.warm_u[idx0] + frac * c.warm_u[idx1];
+        c.y_u[k] = (1.0 - frac) * c.warm_y_u[idx0] + frac * c.warm_y_u[idx1];
+      });
       if (config_.dynamics) {
-        ws_.dyn_z_u[k] =
-            (1.0 - frac) * warm_dyn_u_[idx0] + frac * warm_dyn_u_[idx1];
-        ws_.dyn_y_u[k] =
-            (1.0 - frac) * warm_dyn_y_u_[idx0] + frac * warm_dyn_y_u_[idx1];
         ws_.dyn_stage[k].ax_b_lin =
             (1.0 - frac) * warm_ax_b_[idx0] + frac * warm_ax_b_[idx1];
         ws_.dyn_stage[k].ay_b_lin =
             (1.0 - frac) * warm_ay_b_[idx0] + frac * warm_ay_b_[idx1];
-      } else {
-        ws_.z_u[k] = (1.0 - frac) * warm_u_[idx0] + frac * warm_u_[idx1];
-        ws_.y_u[k] = (1.0 - frac) * warm_y_u_[idx0] + frac * warm_y_u_[idx1];
       }
     }
   } else {
@@ -413,10 +427,12 @@ MpccOutput MpccController::step(
           vy_next, 0.0, s_next;
       ws_.y_x[k + 1].setZero();
 
+      VisitControlBuffers(ws_.ctrl, [&](auto& c) noexcept {
+        c.z_u[k].setZero();
+        c.z_u[k](c.z_u[k].size() - 1) = (s_next - ws_.s_bar[k]) / dt;
+        c.y_u[k].setZero();
+      });
       if (config_.dynamics) {
-        ws_.dyn_z_u[k].setZero();
-        ws_.dyn_z_u[k](kDynNu - 1) = (s_next - ws_.s_bar[k]) / dt;
-        ws_.dyn_y_u[k].setZero();
         const double ax_f_est =
             (vx_next - v_prev * std::cos(rk.tangent_rad)) / dt;
         const double ay_f_est =
@@ -428,9 +444,6 @@ MpccOutput MpccController::step(
                               ay_b_est);
         ws_.dyn_stage[k].ax_b_lin = ax_b_est;
         ws_.dyn_stage[k].ay_b_lin = ay_b_est;
-      } else {
-        ws_.z_u[k] << 0.0, 0.0, 0.0, (s_next - ws_.s_bar[k]) / dt;
-        ws_.y_u[k].setZero();
       }
     }
   }
@@ -569,9 +582,6 @@ MpccOutput MpccController::step(
   const double ql = config_.lag_weight;
   const double qpsi = config_.heading_weight;
   const double qs = config_.progress_weight;
-  const double ra = config_.accel_weight;
-  const double ralpha = config_.angular_accel_weight;
-  const double rvs = config_.progress_rate_weight;
   const double q_term_p = config_.terminal_position_weight;
   const double q_term_psi = config_.terminal_heading_weight;
   const double q_term_v = config_.terminal_velocity_weight;
@@ -643,21 +653,10 @@ MpccOutput MpccController::step(
       const double rem_next = std::max(0.0, active_end_s - ws_.s_bar[k + 1]);
       const double qs_eff =
           at_end ? 0.0 : qs * std::clamp(rem_next / 0.25, 0.0, 1.0);
-      if (config_.dynamics) {
-        ws_.dyn_r_vec[k].setZero();
-        ws_.dyn_r_vec[k](kDynNu - 1) = -qs_eff;
-      } else {
-        ControlMat R = ControlMat::Zero();
-        R(0, 0) = ra;
-        R(1, 1) = ra;
-        R(2, 2) = ralpha;
-        R(3, 3) = rvs;
-        ws_.r_mat[k] = R;
-
-        ControlVec r = ControlVec::Zero();
-        r(3) = -qs_eff;
-        ws_.r_vec[k] = r;
-      }
+      VisitControlBuffers(ws_.ctrl, [&](auto& c) noexcept {
+        c.r_vec[k].setZero();
+        c.r_vec[k](c.r_vec[k].size() - 1) = -qs_eff;
+      });
     }
   }
 
@@ -697,8 +696,9 @@ MpccOutput MpccController::step(
       ps.omega_radps = x_roll(5);
       ps.s_m = x_roll(6);
       if (k < kN) {
-        if (config_.dynamics) {
-          const DynControlVec& zk = ws_.dyn_z_u[k];
+        if (const auto* dyn_ctrl =
+                std::get_if<ControlBuffers<kDynNu>>(&ws_.ctrl)) {
+          const DynControlVec& zk = dyn_ctrl->z_u[k];
           const DynStageConstraint& ds = ws_.dyn_stage[k];
           const Eigen::Vector3d acc_b = w_body_scaled_ * zk.head<kDynNu - 1>();
           double ax_f = 0.0;
@@ -724,8 +724,9 @@ MpccOutput MpccController::step(
           warm_ax_b_[k] = 0.5 * ds.ax_b_lin + 0.5 * acc_b(0);
           warm_ay_b_[k] = 0.5 * ds.ay_b_lin + 0.5 * acc_b(1);
           x_roll = a_dyn_ * x_roll + ws_.dyn_b[k] * zk;
-        } else {
-          const ControlVec& zk = ws_.z_u[k];
+        } else if (const auto* scal_ctrl =
+                       std::get_if<ControlBuffers<kNu>>(&ws_.ctrl)) {
+          const ControlVec& zk = scal_ctrl->z_u[k];
           ps.ax_field_mps2 = zk(0);
           ps.ay_field_mps2 = zk(1);
           ps.alpha_radps2 = zk(2);
@@ -750,15 +751,12 @@ MpccOutput MpccController::step(
       warm_x_[k] = ws_.x[k];
       warm_y_x_[k] = ws_.y_x[k];
     }
-    for (int k = 0; k < kN; ++k) {
-      if (config_.dynamics) {
-        warm_dyn_u_[k] = ws_.dyn_z_u[k];
-        warm_dyn_y_u_[k] = ws_.dyn_y_u[k];
-      } else {
-        warm_u_[k] = ws_.z_u[k];
-        warm_y_u_[k] = ws_.y_u[k];
+    VisitControlBuffers(ws_.ctrl, [&](auto& c) noexcept {
+      for (int k = 0; k < kN; ++k) {
+        c.warm_u[k] = c.z_u[k];
+        c.warm_y_u[k] = c.y_u[k];
       }
-    }
+    });
     has_warm_start_ = true;
     out.used_fallback = false;
     out.iterations = stats.iterations;
@@ -851,6 +849,15 @@ MpccOutput MpccController::step(
   }
   s_hint_ = s0;
   return out;
+}
+
+template <typename Variant, typename Fn>
+void VisitControlBuffers(Variant& ctrl, Fn&& fn) noexcept {
+  if (auto* s = std::get_if<0>(&ctrl)) {
+    fn(*s);
+  } else if (auto* d = std::get_if<1>(&ctrl)) {
+    fn(*d);
+  }
 }
 
 }  // namespace frc::trajectory

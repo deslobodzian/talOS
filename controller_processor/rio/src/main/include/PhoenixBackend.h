@@ -7,6 +7,7 @@
 #include <frc/Encoder.h>
 #include <frc/PWM.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -44,15 +45,10 @@
 
 class PhoenixBackend final : public talos::hardware::Backend {
  public:
-  // Reports go to `log`, which must outlive the backend; without one the
-  // backend starts its own. Read, Apply and Neutral run on the RoboRIO loop
-  // thread, so they only post fixed-size events (RioLog.h), never write.
-  // They and PollDeviceResets and ApplyOutputs also time their phases into
-  // `log` (RioLog::AddPhase, TickPhase): one steady-clock read per phase
-  // boundary, ten per disabled tick on the RoboRIO.
-  // Under desktop simulation (`is_simulation`) it sets WPILib's simulated
-  // battery to hardware::kSimRestingSupplyV, the charged supply sim_gateway
-  // reports, in place of WPILib's 12 V.
+  // `log` must outlive the backend (starts its own if null). Loop-thread
+  // methods (Read/Apply/Neutral/PollDeviceResets/ApplyOutputs) post only
+  // fixed-size RioLog events and never block on I/O. Under desktop simulation,
+  // sets WPILib's simulated battery to hardware::kSimRestingSupplyV.
   explicit PhoenixBackend(bool is_simulation = false,
                           talos::rio::RioLog* log = nullptr);
 
@@ -75,19 +71,14 @@ class PhoenixBackend final : public talos::hardware::Backend {
   void Neutral() override;
   bool ApplyMotorTuning(const talos::hardware::MotorTuningRequest& request,
                         talos::hardware::MotorTuningAck& out_ack) override;
-  // The loop watchdog's thread (LoopWatchdog.h), while the loop thread is
-  // stalled: PWM outputs disabled, DIO outputs false, then NeutralOut to every
-  // motor. It touches only the device handles, never the loop thread's
-  // bookkeeping, and posts nothing. False when a configure holds the device
-  // lists or a NeutralOut send failed. A loop preempted inside a device call
-  // can hold that device's lock (Phoenix's per-device control mutex, the HAL
-  // DIO mutex; neither inherits priority), and then this waits until the
-  // loop runs again, and so does every output after it.
+  // Called on the LoopWatchdog thread when the loop stalls: disables PWM,
+  // clears DIO outputs, and sends NeutralOut to every motor without touching
+  // loop bookkeeping or logging. Returns false if Configure holds
+  // `devices_mutex_` or any NeutralOut failed. Note: Phoenix/HAL per-device
+  // mutexes do not inherit priority, so a loop preempted inside a device call
+  // can block that call until it resumes.
   bool WatchdogNeutral();
-  // Motor NeutralOut sends that returned a non-OK status, cumulative since
-  // construction. State has no counter for this without a wire change, so it
-  // stays RIO-local (with a transition log line); Gateway retries neutral
-  // every tick while no command is active.
+  // Cumulative non-OK NeutralOut sends (RIO-local; Gateway retries neutral).
   uint64_t neutral_send_failure_count() const {
     return neutral_send_failure_count_;
   }
@@ -112,22 +103,29 @@ class PhoenixBackend final : public talos::hardware::Backend {
 #endif
   // Builds refresh_signals_ and refresh_groups_ from signals_ (Configure).
   void GroupSignalsByNetwork(const talos::hardware::Config& c);
-  // The licence check of the motor at `index` (MotorConfig::foc), on the
-  // configure or restore worker. ReadProLicence: true or false as read;
-  // nullopt, with the status in `status`, when the read got no answer (up
-  // to 0.5 s). RefuseProLicence: marks the motor and its followers in
-  // licence_refused_ and posts a console line naming each; with
-  // `record_error`, the first becomes last_error_ unless one is set.
-  // RestoreProLicence: the restore loop's step: false while still unread;
-  // reads only a motor whose licence got no answer before.
+  // Pro-licence checks run on the configure/restore worker (PhoenixBackend
+  // README). ReadProLicence returns nullopt on timeout; RefuseProLicence marks
+  // the motor + followers in licence_refused_; RestoreProLicence skips already-
+  // read motors. SyncUnlicensedAndPruneUnavailable is loop-thread safe (no
+  // allocation) and removes refused ids from unavailable_.
   std::optional<bool> ReadProLicence(std::size_t index,
                                      ctre::phoenix::StatusCode& status);
   void RefuseProLicence(std::size_t index, bool record_error);
   bool RestoreProLicence(std::size_t index);
-  // Copies licence_refused_ into foc_unlicensed_ (reserved at Configure) and
-  // erases every unlicensed id from unavailable_, so an unlicensed motor or
-  // follower never churns the restore loop. Loop-thread safe (no allocation).
   void SyncUnlicensedAndPruneUnavailable();
+  static bool ContainsId(const std::vector<uint16_t>& ids,
+                         uint16_t id) noexcept {
+    return std::find(ids.begin(), ids.end(), id) != ids.end();
+  }
+  bool IsUnavailable(uint16_t id) const noexcept {
+    return ContainsId(unavailable_, id);
+  }
+  bool IsUnlicensed(uint16_t id) const noexcept {
+    return ContainsId(foc_unlicensed_, id);
+  }
+  bool IsMotorBlocked(uint16_t id) const noexcept {
+    return IsUnavailable(id) || IsUnlicensed(id);
+  }
   // Motor slot `i` via its common Talon control/signal interface or Phoenix
   // ParentDevice base (works uniformly across TalonFX and TalonFXS).
   ctre::phoenix6::hardware::traits::CommonTalon* MotorTalon(
@@ -188,12 +186,9 @@ class PhoenixBackend final : public talos::hardware::Backend {
   std::array<bool, talos::hardware::kMaxMotors> apply_failing_{};
   std::vector<uint16_t> apply_failed_;
   bool last_brownout_{false};
-  // State's CAN health: one slot per configured CAN bus, the RoboRIO's own
-  // first (CanBusHealth.h). Configure rebuilds both through the sampler,
-  // whose thread reads the buses; Read polls what it published. Declared
-  // before configure_, so a Configure still running finishes before the
-  // sampler stops its reader (bounded: CanBusSampler::Stop), and the sampler
-  // after the health it reconfigures.
+  // State's CAN health ("rio" + CANivores). Destruction order: declared before
+  // configure_ so any running Configure finishes before can_sampler_ stops;
+  // can_sampler_ after can_health_ so the sampler stops before health destroys.
   talos::rio::CanBusHealth can_health_;
   talos::rio::CanBusSampler can_sampler_;
   std::vector<ctre::phoenix6::BaseStatusSignal*> signals_;
@@ -231,35 +226,19 @@ class PhoenixBackend final : public talos::hardware::Backend {
   std::vector<uint16_t> signal_ids_;
   std::vector<uint16_t> unavailable_;
   std::vector<uint16_t> restoring_ids_;
-  // Motors with foc set, or following a master with it, read not Phoenix Pro
-  // licensed (MotorConfig::foc), and the followers of such a master, by
-  // logical id: failed devices until the next Configure. Read reports them
-  // invalid and Apply sends them NeutralOut. They are not in
-  // UnavailableDevices(): a licence does not arrive by retrying, so the
-  // restore loop never churns on them. The loop thread's copy of
-  // licence_refused_, taken at Configure and at each finished restore;
-  // reserved for every motor, so PollRestore adds to it without allocating.
+  // Loop-thread copy of licence_refused_ (reserved at Configure so PollRestore
+  // never allocates). Unlicensed motors/followers stay invalid/neutral until
+  // next Configure and are excluded from unavailable_.
   std::vector<uint16_t> foc_unlicensed_;
-  // By motor index, the motors refused as foc_unlicensed_ describes. Written
-  // only by the configure and restore workers (ReadProLicence's callers);
-  // the loop thread reads it once the worker's future is ready.
+  // Worker-written; loop reads only after configure_/restore_ future completes.
   std::array<bool, talos::hardware::kMaxMotors> licence_refused_{};
-  // By motor index, whether the motor's licence was read (true or false)
-  // under this configuration: a restore reads only one that got no answer,
-  // so a device reset costs no read. Written only by the configure and
-  // restore workers, read by the next of them; the gateway never runs a
-  // configure and a restore at once, and each starts after the last one's
-  // future was taken, which orders their accesses.
+  // Worker-written across non-overlapping configure/restore runs (ordered by
+  // future::get). Prevents re-reading licences on device reset.
   std::array<bool, talos::hardware::kMaxMotors> licence_read_{};
-  // Whether the motor at `motor_index` of the configuration is Phoenix Pro
-  // licensed: true or false as read, nullopt when the read got no answer.
-  // Empty: its IsProLicensed signal off simulation, and true under
-  // simulation, which needs no licence. phoenixTest sets it.
+  // Test hook (phoenixTest); empty reads IsProLicensed off sim, true in sim.
   std::function<std::optional<bool>(std::size_t motor_index)> pro_licensed_;
-  // The battery voltage a duty-cycle or torque-current request's duty cap
-  // divides max_voltage by (Apply): Read's last reading that was finite and
-  // above 1 V, kept across a reading that is not. 0 until the first such
-  // reading, and the cap is then 0: neither mode drives on a guess.
+  // Last finite battery voltage > 1 V from Read; 0 before first valid reading
+  // forces duty/torque-current voltage caps to 0 (fail-closed).
   double last_battery_v_{0};
 
   bool is_simulation_{false};

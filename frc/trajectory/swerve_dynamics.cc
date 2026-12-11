@@ -22,6 +22,10 @@ constexpr double kMinGramDeterminant = 1e-9;
 constexpr double kMinForceDirN = 1e-9;
 constexpr double kMinModuleRadiusM = 1e-6;
 constexpr double kFeasibilityEps = 1e-6;
+constexpr double kDefaultRestingBatteryV = 12.6;
+constexpr double kMaxBatteryVoltageV = 16.0;
+constexpr double kBatterySagTolV = 5e-3;
+constexpr int kBatterySagMaxIters = 13;
 
 // Precomputed electrical/mechanical drive-motor parameters and hoisted
 // reciprocals so `ClampModulesAtSupply`, `WheelLongitudinalForceBounds`, and
@@ -124,13 +128,13 @@ double RestingSupplyVoltage(const BatterySpec& b) noexcept {
   const double v_oc =
       (std::isfinite(b.nominal_voltage_v) && b.nominal_voltage_v > 0.0)
           ? b.nominal_voltage_v
-          : 12.6;
+          : kDefaultRestingBatteryV;
   const double r_int = (std::isfinite(b.internal_resistance_ohm) &&
                         b.internal_resistance_ohm > 0.0)
                            ? b.internal_resistance_ohm
                            : 0.0;
   const double non_drive_a = b.total_non_drive_current_a();
-  return std::clamp(v_oc - r_int * non_drive_a, 0.0, 16.0);
+  return std::clamp(v_oc - r_int * non_drive_a, 0.0, kMaxBatteryVoltageV);
 }
 
 double ModuleSupplyCurrentImpl(const PrecomputedDriveMotor& motor,
@@ -241,9 +245,61 @@ double ClampModulesAtSupply(
   return total_motor_a;
 }
 
-// Solves the battery sag equation V_bus = V_oc - R_int * max(0, I_non_drive +
-// sum I_supply(V_bus)) deterministically, capped by `measured_supply_v` when
-// > 0. Safeguarded secant-bisection converges in 2-5 passes to < 5 mV.
+// Solves V_bus = V_oc - R_int * max(0, I_non_drive + motor_current_at(V_bus))
+// to < 5 mV, clamped to [0, kMaxBatteryVoltageV] and capped by
+// `measured_supply_v` when finite and positive.
+template <typename MotorCurrentFn>
+double SolveBatterySagVoltage(const BatterySpec& battery,
+                              double measured_supply_v,
+                              MotorCurrentFn&& motor_current_at) noexcept {
+  const double v_oc = battery.nominal_voltage_v;
+  const double r_int = battery.internal_resistance_ohm;
+  const double base_a = battery.total_non_drive_current_a();
+  if (!std::isfinite(v_oc) || !std::isfinite(r_int) || !std::isfinite(base_a)) {
+    return 0.0;
+  }
+  double v_bus = v_oc;
+  if (r_int > 0.0) {
+    if (r_int * base_a >= v_oc) {
+      v_bus = 0.0;
+    } else {
+      const auto residual = [&](double v) noexcept {
+        const double motor_a = motor_current_at(v);
+        const double i_total =
+            std::isfinite(motor_a) ? std::max(0.0, base_a + motor_a) : base_a;
+        return v + r_int * i_total - v_oc;
+      };
+      const double v_rest = v_oc - r_int * base_a;
+      const double f_rest = residual(v_rest);
+      if (std::abs(f_rest) <= kBatterySagTolV) {
+        v_bus = v_rest;
+      } else if (f_rest < 0.0 && residual(v_oc) <= 0.0) {
+        v_bus = v_oc;
+      } else {
+        double lo = f_rest < 0.0 ? v_rest : 0.0;
+        double hi = f_rest < 0.0 ? v_oc : v_rest;
+        for (int iter = 0;
+             iter < kBatterySagMaxIters && (hi - lo) > kBatterySagTolV;
+             ++iter) {
+          const double mid = 0.5 * (lo + hi);
+          const double f_mid = residual(mid);
+          if (std::abs(f_mid) <= kBatterySagTolV) {
+            lo = hi = mid;
+            break;
+          }
+          (f_mid < 0.0 ? lo : hi) = mid;
+        }
+        v_bus = 0.5 * (lo + hi);
+      }
+    }
+  }
+  double v_final = std::clamp(v_bus, 0.0, kMaxBatteryVoltageV);
+  if (std::isfinite(measured_supply_v) && measured_supply_v > 0.0) {
+    v_final = std::min(v_final, measured_supply_v);
+  }
+  return v_final;
+}
+
 double SolveBusVoltageForClamped(
     const SwerveDynamicModel& model, const PrecomputedDriveMotor& motor,
     const std::array<ModuleKinematics, SwerveDynamicModel::kMaxModules>& kin,
@@ -251,97 +307,14 @@ double SolveBusVoltageForClamped(
     double measured_supply_v,
     std::array<double, SwerveDynamicModel::kMaxModules>& out_f_long,
     std::array<double, SwerveDynamicModel::kMaxModules>& out_f_lat) noexcept {
-  const double v_oc = model.battery.nominal_voltage_v;
-  const double r_int = model.battery.internal_resistance_ohm;
-  const double base_a = model.battery.total_non_drive_current_a();
-  const bool has_measured =
-      std::isfinite(measured_supply_v) && measured_supply_v > 0.0;
-
-  double v_bus = v_oc;
-  bool already_clamped_at_v_bus = false;
-  if (r_int > 0.0) {
-    if (r_int * base_a >= v_oc) {
-      v_bus = 0.0;
-    } else {
-      const double v_rest = v_oc - r_int * base_a;
-      const double motor_a_rest = ClampModulesAtSupply(
-          model, motor, kin, v_rest, f_trac, out_f_long, out_f_lat);
-      const double res_rest = r_int * motor_a_rest;
-      if (std::abs(res_rest) <= 5e-3) {
-        v_bus = v_rest;
-        already_clamped_at_v_bus = true;
-      } else if (motor_a_rest < 0.0) {
-        const double motor_a_voc = ClampModulesAtSupply(
-            model, motor, kin, v_oc, f_trac, out_f_long, out_f_lat);
-        if (base_a + motor_a_voc <= 0.0) {
-          v_bus = v_oc;
-          already_clamped_at_v_bus = true;
-        } else {
-          double lo = v_rest;
-          double hi = v_oc;
-          for (int iter = 0; iter < 5; ++iter) {
-            const double mid = 0.5 * (lo + hi);
-            const double motor_a = ClampModulesAtSupply(
-                model, motor, kin, mid, f_trac, out_f_long, out_f_lat);
-            const double i_total = std::max(0.0, base_a + motor_a);
-            if (mid + r_int * i_total - v_oc < 0.0) {
-              lo = mid;
-            } else {
-              hi = mid;
-            }
-          }
-          v_bus = 0.5 * (lo + hi);
-        }
-      } else {
-        const double v_guess =
-            std::max(0.0, v_oc - r_int * (base_a + motor_a_rest));
-        const double motor_a_guess = ClampModulesAtSupply(
-            model, motor, kin, v_guess, f_trac, out_f_long, out_f_lat);
-        const double i_guess = std::max(0.0, base_a + motor_a_guess);
-        const double res_guess = v_guess + r_int * i_guess - v_oc;
-        if (std::abs(res_guess) <= 5e-3) {
-          v_bus = v_guess;
-          already_clamped_at_v_bus = true;
-        } else {
-          double lo = (res_guess < 0.0) ? v_guess : 0.0;
-          double f_lo = (res_guess < 0.0) ? res_guess : (r_int * base_a - v_oc);
-          double hi = (res_guess < 0.0) ? v_rest : v_guess;
-          double f_hi = (res_guess < 0.0) ? res_rest : res_guess;
-          v_bus = 0.5 * (lo + hi);
-          for (int iter = 0; iter < 6; ++iter) {
-            double cand = 0.5 * (lo + hi);
-            const double denom = f_hi - f_lo;
-            if (denom > 1e-9 && (iter % 2 == 0)) {
-              const double sec = (lo * f_hi - hi * f_lo) / denom;
-              if (sec > lo + 0.05 * (hi - lo) && sec < hi - 0.05 * (hi - lo)) {
-                cand = sec;
-              }
-            }
-            const double motor_a = ClampModulesAtSupply(
-                model, motor, kin, cand, f_trac, out_f_long, out_f_lat);
-            const double i_total = std::max(0.0, base_a + motor_a);
-            const double f_cand = cand + r_int * i_total - v_oc;
-            v_bus = cand;
-            if (std::abs(f_cand) <= 5e-3) {
-              already_clamped_at_v_bus = true;
-              break;
-            }
-            if (f_cand < 0.0) {
-              lo = cand;
-              f_lo = f_cand;
-            } else {
-              hi = cand;
-              f_hi = f_cand;
-            }
-          }
-        }
-      }
-    }
-  }
-  const double v_clamped = std::clamp(v_bus, 0.0, 16.0);
-  const double v_final =
-      has_measured ? std::min(v_clamped, measured_supply_v) : v_clamped;
-  if (!already_clamped_at_v_bus || v_final != v_bus) {
+  double last_clamped_v = std::numeric_limits<double>::quiet_NaN();
+  const double v_final = SolveBatterySagVoltage(
+      model.battery, measured_supply_v, [&](double v) noexcept {
+        last_clamped_v = v;
+        return ClampModulesAtSupply(model, motor, kin, v, f_trac, out_f_long,
+                                    out_f_lat);
+      });
+  if (last_clamped_v != v_final) {
     ClampModulesAtSupply(model, motor, kin, v_final, f_trac, out_f_long,
                          out_f_lat);
   }
@@ -677,46 +650,16 @@ double SwerveDynamicModel::PredictSupplyVoltageFromWheelForces(
     const std::array<double, kMaxModules>& f_long_n,
     const std::array<double, kMaxModules>& v_long_mps,
     double measured_supply_v) const noexcept {
-  const double v_oc = battery.nominal_voltage_v;
-  const double r_int = battery.internal_resistance_ohm;
-  const double base_a = battery.total_non_drive_current_a();
-  const bool has_measured =
-      std::isfinite(measured_supply_v) && measured_supply_v > 0.0;
-
-  double v_bus = v_oc;
-  if (r_int > 0.0) {
-    const PrecomputedDriveMotor motor =
-        PrecomputedDriveMotor::From(drive_motor);
-    const auto motor_supply_at = [&](double v) {
-      double sum = 0.0;
-      for (std::size_t i = 0; i < module_count && i < kMaxModules; ++i) {
-        sum += ModuleSupplyCurrentImpl(motor, modules[i].wheel_radius_m,
-                                       f_long_n[i], v_long_mps[i], v);
-      }
-      return sum;
-    };
-    if (r_int * base_a >= v_oc) {
-      v_bus = 0.0;
-    } else if (base_a + motor_supply_at(v_oc) <= 0.0) {
-      v_bus = v_oc;
-    } else {
-      double lo = 0.0;
-      double hi = v_oc;
-      for (int iter = 0; iter < 12; ++iter) {
-        const double mid = 0.5 * (lo + hi);
-        const double i_total = std::max(0.0, base_a + motor_supply_at(mid));
-        if (mid + r_int * i_total - v_oc < 0.0) {
-          lo = mid;
-        } else {
-          hi = mid;
+  const PrecomputedDriveMotor motor = PrecomputedDriveMotor::From(drive_motor);
+  return SolveBatterySagVoltage(
+      battery, measured_supply_v, [&](double v) noexcept {
+        double sum = 0.0;
+        for (std::size_t i = 0; i < module_count && i < kMaxModules; ++i) {
+          sum += ModuleSupplyCurrentImpl(motor, modules[i].wheel_radius_m,
+                                         f_long_n[i], v_long_mps[i], v);
         }
-      }
-      v_bus = 0.5 * (lo + hi);
-    }
-  }
-  v_bus = std::clamp(v_bus, 0.0, 16.0);
-  if (has_measured) v_bus = std::min(v_bus, measured_supply_v);
-  return v_bus;
+        return sum;
+      });
 }
 
 bool SwerveDynamicModel::DistributeWrenchBody(

@@ -86,12 +86,24 @@ cc_library(
 )
 
 cc_library(
+    name = "swerve_dynamics_config",
+    srcs = ["swerve_dynamics_config.cc"],
+    hdrs = ["swerve_dynamics_config.h"],
+    implementation_deps = [
+        "//talOS/configuration",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//frc/trajectory",
+    ],
+)
+
+cc_library(
     name = "drive_controller",
     srcs = ["drive_controller.cc"],
     hdrs = ["drive_controller.h"],
     implementation_deps = [
         ":params",
-        "//talOS/configuration",
         "//talOS/geometry",
     ],
     visibility = ["//visibility:public"],
@@ -99,6 +111,7 @@ cc_library(
         ":field_mirror",
         ":messages",
         ":routine_runner",
+        ":swerve_dynamics_config",
         "//frc/trajectory",
         "//talOS/configuration:field_config",
         "//talOS/msgs:geometry",
@@ -165,6 +178,7 @@ cc_library(
         ":progress",
         ":routine_runner",
         ":selection",
+        ":swerve_dynamics_config",
     ],
 )
 

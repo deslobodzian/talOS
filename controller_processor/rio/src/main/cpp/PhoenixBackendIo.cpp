@@ -308,13 +308,10 @@ bool PhoenixBackend::Read(hw::State& s) {
       last_fault_flags_[i] = out.fault_flags;
     }
     // Status, value and isolation only: the gateway judges the ages.
-    out.valid =
-        p.GetStatus().IsOK() && v.GetStatus().IsOK() &&
-        std::isfinite(out.position_rot) && std::isfinite(out.velocity_rps) &&
-        std::find(unavailable_.begin(), unavailable_.end(), motor_config.id) ==
-            unavailable_.end() &&
-        std::find(foc_unlicensed_.begin(), foc_unlicensed_.end(),
-                  motor_config.id) == foc_unlicensed_.end();
+    out.valid = p.GetStatus().IsOK() && v.GetStatus().IsOK() &&
+                std::isfinite(out.position_rot) &&
+                std::isfinite(out.velocity_rps) &&
+                !IsMotorBlocked(motor_config.id);
     if (out.valid != last_motor_valid_[i]) {
       LogFeedbackChange(*log_, talos::rio::LogKind::kMotorFeedback, i,
                         motor_config.name, motor_config.id, motor_config.bus,
@@ -485,8 +482,7 @@ bool PhoenixBackend::Read(hw::State& s) {
   for (std::size_t i = 0; i < leds_.size() && i < config_.leds.size(); ++i) {
     auto& out = s.leds[i];
     out.id = config_.leds[i].id;
-    out.valid = std::find(unavailable_.begin(), unavailable_.end(),
-                          config_.leds[i].id) == unavailable_.end();
+    out.valid = !IsUnavailable(config_.leds[i].id);
   }
   uint32_t motor_fault_mask = 0;
   for (std::size_t i = 0; i < motors_.size(); ++i) {
@@ -541,13 +537,8 @@ bool PhoenixBackend::Apply(std::span<const hw::MotorRequest> commands) {
     sim_neutral_[i] = true;
     apply_failed_.push_back(config.id);
   };
-  const auto device_blocked = [&](uint16_t id) {
-    return std::find(unavailable_.begin(), unavailable_.end(), id) !=
-               unavailable_.end() ||
-           std::find(foc_unlicensed_.begin(), foc_unlicensed_.end(), id) !=
-               foc_unlicensed_.end() ||
-           std::find(apply_failed_.begin(), apply_failed_.end(), id) !=
-               apply_failed_.end();
+  const auto device_blocked = [this](uint16_t id) {
+    return IsMotorBlocked(id) || ContainsId(apply_failed_, id);
   };
   const auto remote_sensor_valid = [&](const hw::MotorConfig& cfg,
                                        uint64_t bound) {
@@ -567,10 +558,7 @@ bool PhoenixBackend::Apply(std::span<const hw::MotorRequest> commands) {
     auto& m = *MotorTalon(i);
     ctre::phoenix::StatusCode result;
     const auto& config = config_.motors[i];
-    if (std::find(unavailable_.begin(), unavailable_.end(), config.id) !=
-            unavailable_.end() ||
-        std::find(foc_unlicensed_.begin(), foc_unlicensed_.end(), config.id) !=
-            foc_unlicensed_.end()) {
+    if (IsMotorBlocked(config.id)) {
       // A missing device cannot acknowledge NeutralOut. Keep trying neutral,
       // but do not turn its transport failure into a whole-robot Apply failure.
       // A Pro-unlicensed motor (or its follower) is held the same way.

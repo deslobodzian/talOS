@@ -65,79 +65,40 @@ class ConfigFile {
 std::optional<hardware::Config> BeginRestore(hardware::Gateway& gateway,
                                              const std::string& path);
 
-// Persists acknowledged configurations without the loop thread ever waiting
-// on storage.
+// Persists acknowledged hardware configs asynchronously off the loop thread
+// (see README.md).
 //
-// The loop thread (Robot.cpp) hands each acknowledged configuration to
-// Acknowledged() and calls Tick() once per tick, as it polls a configure
-// (Gateway::Tick, Backend::PollConfigure). A saver thread of its own runs
-// `save` (ConfigFile::Save: two fsyncs, hundreds of milliseconds on a slow
-// flash). The two share one mutex, which the saver holds only to move a
-// configuration in or a result out, never across a save, and which the loop
-// thread only ever try-locks: when it is taken, the tick goes on and the next
-// one tries again. Three fixed-size persisted-byte slots are allocated once at
-// construction (unsaved, pending, saving) and swapped by index under the mutex,
-// so once constructed neither the loop thread (Acknowledged, Tick) nor the
-// saver thread allocates or frees (and `save` allocates nothing either:
-// ConfigFile::Save off Windows).
-//
-// The newest acknowledged configuration is the one left on disk: one
-// acknowledged while a save is in flight is saved after it, and one handed
-// over but not yet started is replaced by a newer one, so an older
-// configuration is never written last. A configuration is handed over only
-// on a disabled tick, as before this ran on its own thread (REQ-CONTRACT-06);
-// its save may finish after an enable. A configuration the file already holds
-// is not saved again unless another was handed over since. A failed save
-// leaves the previous file (ConfigFile::Save is atomic); Tick() counts it for
-// the loop to report, and the same configuration acknowledged again is saved
-// again.
+// Three preallocated slots (unsaved/pending/saving) swap by index under
+// `mutex_` with zero runtime allocation/free. The loop thread only try-locks
+// `mutex_` and hands over new configs on disabled ticks (REQ-CONTRACT-06); the
+// saver thread never holds `mutex_` across `save`. Newest config always wins.
 class ConfigPersister {
  public:
-  // Writes one configuration's persisted bytes (hardware::PersistedConfig);
-  // true once they are on disk. Runs on the saver thread, so it must neither
-  // allocate nor free.
+  // Writes one persisted config blob on the saver thread; must not allocate or
+  // free. Returns true once durable on disk.
   using Save = std::function<bool(std::span<const uint8_t> persisted)>;
 
-  // `on_disk_id`: the ConfigurationId the file holds (the restored one), 0
-  // when there is none.
+  // `on_disk_id`: ConfigurationId already on disk (0 if none).
   ConfigPersister(Save save, uint64_t on_disk_id);
   ~ConfigPersister();
   ConfigPersister(const ConfigPersister&) = delete;
   ConfigPersister& operator=(const ConfigPersister&) = delete;
 
-  // Starts the saver thread (nice 19 on Linux). The thread takes the
-  // scheduling of the thread that starts it, so Robot.cpp starts it before
-  // the loop raises itself to SCHED_FIFO; started later, SCHED_RESET_ON_FORK
-  // on the loop would still give it the default scheduling. Throws
-  // std::system_error when the thread cannot be created.
+  // Starts the nice-19 saver thread (call before loop raises to SCHED_FIFO, or
+  // rely on SCHED_RESET_ON_FORK). Throws std::system_error on failure.
   void Start();
-  // Saves the newest acknowledged configuration not yet saved, whether or
-  // not a tick handed it over (a clean exit right after an acknowledgement,
-  // or while enabled), then joins the thread. Called on the loop thread after
-  // the loop has stopped ticking (also by the destructor).
-  //
-  // The join is unbounded: a save stuck in fsync keeps Stop() from
-  // returning. Bounding it could not let the program exit sooner: Linux does
-  // not finish exiting a process while one of its threads sleeps
-  // uninterruptibly in fsync, and returning without the join would leave the
-  // saver touching this object after its destruction. Robot.cpp calls Stop()
-  // only after neutralizing every output. On the RoboRIO it is not reached in
-  // normal operation: with no HAL main loop, StartCompetition returns only on
-  // EndCompetition, and the program is otherwise ended by a signal
-  // (redeploy, restart robot code), which cuts a save short; the save's
-  // rename keeps the file whole either way.
+  // Flushes any newest unsaved config and joins the saver thread (unbounded
+  // join across fsync; call only after the loop stopped and outputs are
+  // neutral).
   void Stop();
 
-  // Loop thread: a configuration the gateway acknowledged
-  // (Endpoint::OnConfigured). Encodes it into the preallocated unsaved slot
-  // (hardware::PersistedConfigInto); never waits, allocates or frees.
+  // Loop thread (lock-free, zero-alloc): encodes acknowledged config into the
+  // preallocated unsaved slot.
   void Acknowledged(const hardware::Config& config);
 
-  // Loop thread, every tick: collects finished saves and, on a `disabled`
-  // tick, hands the newest acknowledged configuration not yet handed over to
-  // the saver. Returns how many saves failed since the previous call that
-  // collected results. Never waits, allocates or frees; touches the mutex only
-  // while a save is pending or outstanding.
+  // Loop thread, every tick (try-lock only, zero-alloc): collects finished
+  // saves, hands over newest unsaved config when `disabled`, and returns the
+  // failed-save count since the last collection.
   uint32_t Tick(bool disabled);
 
  private:

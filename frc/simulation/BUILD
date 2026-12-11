@@ -41,6 +41,7 @@ py_library(
     srcs = ["sim_harness.py"],
     visibility = ["//visibility:public"],
     deps = [
+        "//talOS/launcher:tlog_read",
         "//talOS/memory:shm_name",
         "@rules_python//python/runfiles",
     ],
@@ -51,5 +52,8 @@ py_test(
     size = "small",
     srcs = ["sim_harness_test.py"],
     legacy_create_init = False,
-    deps = [":sim_harness"],
+    deps = [
+        ":sim_harness",
+        "//talOS/launcher:tlog_read",
+    ],
 )

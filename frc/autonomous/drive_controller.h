@@ -17,14 +17,11 @@
 #include "autonomous/autonomous_message_generated.h"
 #include "frc/autonomous/field_mirror.h"
 #include "frc/autonomous/routine_runner.h"
+#include "frc/autonomous/swerve_dynamics_config.h"
 #include "frc/trajectory/swerve_dynamics.h"
 #include "geometry/geometry_generated.h"
 #include "talOS/configuration/field_config.h"
 #include "talOS/node/node.h"
-
-namespace talos::config {
-struct RobotConfig;
-}  // namespace talos::config
 
 namespace frc::autonomous {
 
@@ -62,14 +59,6 @@ struct DriveConfig {
   // Optional 1:1 swerve dynamic model forwarded to RoutineMotionConfig::mpcc.
   std::optional<frc::trajectory::SwerveDynamicModel> swerve_dynamics;
 };
-
-// Builds a validated SwerveDynamicModel from `[simulation]` and
-// `[subsystems.drivetrain]` in `config` when chassis mass, 3..4 swerve module
-// coordinates, wheel radius, and drive motor specs are present; returns
-// std::nullopt when any required section is absent (e.g. minimal configs).
-// Throws std::invalid_argument if present dynamics parameters are invalid.
-std::optional<frc::trajectory::SwerveDynamicModel> LoadSwerveDynamicsFromConfig(
-    const talos::config::RobotConfig& config);
 
 class DriveController {
  public:

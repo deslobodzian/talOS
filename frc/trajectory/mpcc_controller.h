@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <variant>
 
 #include "frc/trajectory/holonomic_follower.h"
 #include "frc/trajectory/spatial_path.h"
@@ -241,12 +242,10 @@ class MpccController {
   using ControlVec = Eigen::Matrix<double, kNu, 1>;
   using StateMat = Eigen::Matrix<double, kNx, kNx>;
   using InputMat = Eigen::Matrix<double, kNx, kNu>;
-  using GainMat = Eigen::Matrix<double, kNu, kNx>;
   using ControlMat = Eigen::Matrix<double, kNu, kNu>;
 
   using DynControlVec = Eigen::Matrix<double, kDynNu, 1>;
   using DynInputMat = Eigen::Matrix<double, kNx, kDynNu>;
-  using DynGainMat = Eigen::Matrix<double, kDynNu, kNx>;
   using DynControlMat = Eigen::Matrix<double, kDynNu, kDynNu>;
   using WrenchToAccelMat = Eigen::Matrix<double, 3, kDynNu - 1>;
 
@@ -287,46 +286,33 @@ class MpccController {
     std::array<WheelStageBound, SwerveDynamicModel::kMaxModules> wheels{};
   };
 
+  template <int Nu>
+  struct ControlBuffers {
+    using Vec = Eigen::Matrix<double, Nu, 1>;
+    using Gain = Eigen::Matrix<double, Nu, kNx>;
+    using Mat = Eigen::Matrix<double, Nu, Nu>;
+    std::array<Vec, kN> r_vec{}, u{}, z_u{}, y_u{}, z_u_prev{}, d_ff{};
+    std::array<Vec, kN> warm_u{}, warm_y_u{};
+    std::array<Gain, kN> k_gain{};
+    std::array<Mat, kN> h_inv{};
+  };
+
+  using AdmmControlVariant =
+      std::variant<ControlBuffers<kNu>, ControlBuffers<kDynNu>>;
+
   // Fixed-size pre-allocated solver scratch buffers (0 heap allocations).
   struct Workspace {
     std::array<SpatialSample, kN + 1> refs{};
-    std::array<double, kN + 1> s_bar{};
-    std::array<double, kN + 1> ws_px{};
-    std::array<double, kN + 1> ws_py{};
+    std::array<double, kN + 1> s_bar{}, ws_px{}, ws_py{};
     std::array<StageConstraint, kN + 1> stage{};
-
     std::array<StateMat, kN + 1> q_mat{};
     std::array<StateVec, kN + 1> q_vec{};
     std::array<StateMat, kN> a_cl_t{};
-
-    // Shared ADMM state primal, consensus, and scaled dual trajectories.
-    std::array<StateVec, kN + 1> x{};
-    std::array<StateVec, kN + 1> z_x{};
-    std::array<StateVec, kN + 1> y_x{};
-    std::array<StateVec, kN + 1> z_x_prev{};
-
-    // Scalar 4-input solver buffers (used when !config.dynamics).
-    std::array<ControlMat, kN> r_mat{};
-    std::array<ControlVec, kN> r_vec{};
-    std::array<GainMat, kN> k_gain{};
-    std::array<ControlMat, kN> h_inv{};
-    std::array<ControlVec, kN> u{};
-    std::array<ControlVec, kN> z_u{};
-    std::array<ControlVec, kN> y_u{};
-    std::array<ControlVec, kN> z_u_prev{};
-    std::array<ControlVec, kN> d_ff{};
-
-    // Dynamic 9-input per-wheel RTI-ADMM buffers (used when config.dynamics).
+    std::array<StateVec, kN + 1> x{}, z_x{}, y_x{}, z_x_prev{};
+    // Inline union for scalar (4-input) or dynamic (9-input) ADMM buffers.
+    AdmmControlVariant ctrl{std::in_place_type<ControlBuffers<kNu>>};
     std::array<DynStageConstraint, kN> dyn_stage{};
     std::array<DynInputMat, kN> dyn_b{};
-    std::array<DynControlVec, kN> dyn_r_vec{};
-    std::array<DynGainMat, kN> dyn_k_gain{};
-    std::array<DynControlMat, kN> dyn_h_inv{};
-    std::array<DynControlVec, kN> dyn_u{};
-    std::array<DynControlVec, kN> dyn_z_u{};
-    std::array<DynControlVec, kN> dyn_y_u{};
-    std::array<DynControlVec, kN> dyn_z_u_prev{};
-    std::array<DynControlVec, kN> dyn_d_ff{};
   };
 
   StateMat StageRhoXMat(int k) const noexcept;
@@ -335,6 +321,14 @@ class MpccController {
                      double w_max_global, double& r_prim, double& r_dual,
                      double& norm_prim, double& norm_dual,
                      bool& nonfinite) noexcept;
+  template <int Nu, typename GetBMat, typename ProjectControl>
+  bool RunRiccatiAdmm(const StateVec& x0, double s0, double active_end_s,
+                      double w_max_global,
+                      const Eigen::Matrix<double, Nu, Nu>& r_mat,
+                      const Eigen::Matrix<double, Nu, 1>& rho_u_vec,
+                      ControlBuffers<Nu>& ctrl, const GetBMat& b_mat,
+                      const ProjectControl& project_control,
+                      detail::AdmmSolveStats& stats) noexcept;
   bool SolveDynamicAdmm(const StateVec& x0, double s0, double active_end_s,
                         double myaw, double vx_f, double vy_f,
                         double measured_omega_radps, double w_max_global,
@@ -347,6 +341,7 @@ class MpccController {
   MpccConfig config_;
   StateMat a_dyn_ = StateMat::Identity();
   InputMat b_dyn_ = InputMat::Zero();
+  ControlMat scalar_r_mat_ = ControlMat::Zero();
 
   // Precomputed constant dynamic-mode matrices in normalized wheel-force
   // coordinates (`u_scaled = f / force_scale_n_`, populated in constructor).
@@ -360,11 +355,7 @@ class MpccController {
   bool has_predicted_horizon_ = false;
   std::uint64_t last_path_id_ = 0;
   std::array<StateVec, kN + 1> warm_x_{};
-  std::array<ControlVec, kN> warm_u_{};
   std::array<StateVec, kN + 1> warm_y_x_{};
-  std::array<ControlVec, kN> warm_y_u_{};
-  std::array<DynControlVec, kN> warm_dyn_u_{};
-  std::array<DynControlVec, kN> warm_dyn_y_u_{};
   std::array<double, kN> warm_ax_b_{};
   std::array<double, kN> warm_ay_b_{};
   std::array<MpccPredictedStep, kN + 1> predicted_horizon_{};

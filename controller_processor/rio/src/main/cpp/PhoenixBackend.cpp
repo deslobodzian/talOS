@@ -23,7 +23,6 @@ using namespace units::literals;
 
 namespace {
 
-constexpr int kConfigRetryAttempts = 5;
 constexpr double kDegreesPerRot = 360.0;
 constexpr double kDiagnosticSignalMaxHz = 50.0;
 constexpr double kTempSignalMaxHz = 4.0;
@@ -33,37 +32,12 @@ constexpr double kFollowerSignalMinHz = 20.0;
 
 using talos::rio::kCanBusReaderMessage;
 using talos::rio::kConfigureFailedMessage;
+using talos::rio::phoenix_internal::FillMotionMagic;
 using talos::rio::phoenix_internal::kCanRangeSignalMaxHz;
 using talos::rio::phoenix_internal::kNsPerUs;
 using talos::rio::phoenix_internal::NowNs;
-
-template <typename Slot>
-void SetGains(Slot& slot, const hw::Gains& gains) {
-  slot.kP = gains.p;
-  slot.kI = gains.i;
-  slot.kD = gains.d;
-  slot.kS = gains.s;
-  slot.kV = gains.v;
-  slot.kA = gains.a;
-  slot.kG = gains.g;
-  slot.GravityType = gains.gravity_type == hw::GravityType::kArmCosine
-                         ? ph::signals::GravityTypeValue::Arm_Cosine
-                         : ph::signals::GravityTypeValue::Elevator_Static;
-}
-
-// A config apply or a signal-rate change can miss its reply window while a
-// device is still booting, or in simulation while a re-created sim device comes
-// up. CTRE's guidance is to retry; five tries bound each call to about half a
-// second.
-template <typename Call>
-ctre::phoenix::StatusCode Retry(Call call) {
-  ctre::phoenix::StatusCode status = call();
-  for (int attempt = 1; attempt < kConfigRetryAttempts && !status.IsOK();
-       ++attempt) {
-    status = call();
-  }
-  return status;
-}
+using talos::rio::phoenix_internal::Retry;
+using talos::rio::phoenix_internal::SetGains;
 
 int FindSensorCanId(const hw::Config& c, uint16_t sensor_id) {
   for (const auto& s : c.sensors) {
@@ -114,16 +88,8 @@ void ConfigureCommonTalonSettings(Cfg& cfg, const hw::MotorConfig& m) {
       m.reverse_limit_switch == hw::LimitSwitch::kNormallyClosed
           ? ph::signals::ReverseLimitTypeValue::NormallyClosed
           : ph::signals::ReverseLimitTypeValue::NormallyOpen;
-  cfg.MotionMagic.MotionMagicCruiseVelocity =
-      units::turns_per_second_t{m.cruise_velocity_rps};
-  cfg.MotionMagic.MotionMagicAcceleration =
-      units::turns_per_second_squared_t{m.acceleration_rps2};
-  cfg.MotionMagic.MotionMagicJerk =
-      decltype(cfg.MotionMagic.MotionMagicJerk){m.jerk_rps3};
-  cfg.MotionMagic.MotionMagicExpo_kV =
-      decltype(cfg.MotionMagic.MotionMagicExpo_kV){m.motion_magic_expo_kv};
-  cfg.MotionMagic.MotionMagicExpo_kA =
-      decltype(cfg.MotionMagic.MotionMagicExpo_kA){m.motion_magic_expo_ka};
+  FillMotionMagic(cfg.MotionMagic, m.cruise_velocity_rps, m.acceleration_rps2,
+                  m.jerk_rps3, m.motion_magic_expo_kv, m.motion_magic_expo_ka);
   SetGains(cfg.Slot0, m.slots[0]);
   SetGains(cfg.Slot1, m.slots[1]);
   SetGains(cfg.Slot2, m.slots[2]);
@@ -409,20 +375,12 @@ bool PhoenixBackend::Configure(const hw::Config& c) {
   last_brownout_ = false;
   // The first failed device apply wins the precise error: device
   // name, bus, CAN ID, operation, and the raw vendor status value.
-  const auto note_failure = [this](std::string_view name, std::string_view bus,
-                                   int can_id, const std::string& operation,
+  const auto note_failure = [this](uint16_t id, std::string_view name,
+                                   std::string_view bus, int can_id,
+                                   const std::string& operation,
                                    const ctre::phoenix::StatusCode& code) {
     if (code.IsOK()) return true;
-    uint16_t id = 0;
-    for (const auto& m : config_.motors)
-      if (m.name == name) id = m.id;
-    for (const auto& s : config_.sensors)
-      if (s.name == name) id = s.id;
-    for (const auto& l : config_.leds)
-      if (l.name == name) id = l.id;
-    if (id != 0 && std::find(unavailable_.begin(), unavailable_.end(), id) ==
-                       unavailable_.end())
-      unavailable_.push_back(id);
+    if (id != 0 && !IsUnavailable(id)) unavailable_.push_back(id);
     if (last_error_.has_value()) return false;
     hw::ConfigError err;
     err.device_name = name;
@@ -433,6 +391,27 @@ bool PhoenixBackend::Configure(const hw::Config& c) {
     err.message = code.GetName();
     last_error_ = err;
     return false;
+  };
+  bool ok = true;
+  const auto apply_and_record = [&](uint16_t id, std::string_view name,
+                                    std::string_view bus, int can_id,
+                                    const char* operation, auto op) {
+    ok &= note_failure(id, name, bus, can_id, operation, op());
+    restore_operations_.push_back(
+        {id, [op = std::move(op)] { return op().IsOK(); }});
+  };
+  const auto apply_config = [&](const auto& desc, auto* dev, const auto& cfg,
+                                const char* operation) {
+    apply_and_record(
+        desc.id, desc.name, desc.bus, desc.can_id, operation, [dev, cfg] {
+          return Retry([&] { return dev->GetConfigurator().Apply(cfg); });
+        });
+  };
+  const auto optimize_bus = [&](const auto& desc,
+                                ph::hardware::ParentDevice* dev) {
+    apply_and_record(
+        desc.id, desc.name, desc.bus, desc.can_id, "optimize_bus_utilization",
+        [dev] { return Retry([&] { return dev->OptimizeBusUtilization(); }); });
   };
   config_ = c;
   refresh_signals_.clear();
@@ -478,7 +457,6 @@ bool PhoenixBackend::Configure(const hw::Config& c) {
     pwm_outputs_.push_back(std::make_unique<frc::PWM>(p.channel));
   }
 
-  bool ok = true;
   for (const auto& s : c.sensors) {
     Sensor device;
     if (s.kind == hw::SensorKind::kCANcoder) {
@@ -491,14 +469,7 @@ bool PhoenixBackend::Configure(const hw::Config& c) {
           s.inverted
               ? ph::signals::SensorDirectionValue::Clockwise_Positive
               : ph::signals::SensorDirectionValue::CounterClockwise_Positive;
-      ok &= note_failure(
-          s.name, s.bus, s.can_id, "apply_cancoder_config",
-          Retry([&] { return device.encoder->GetConfigurator().Apply(cfg); }));
-      restore_operations_.push_back(
-          {s.id, [ptr = device.encoder.get(), cfg] {
-             return Retry([&] { return ptr->GetConfigurator().Apply(cfg); })
-                 .IsOK();
-           }});
+      apply_config(s, device.encoder.get(), cfg, "apply_cancoder_config");
       signals_.push_back(&device.encoder->GetAbsolutePosition(false));
       signals_.push_back(&device.encoder->GetVelocity(false));
     } else if (s.kind == hw::SensorKind::kPigeon2) {
@@ -511,14 +482,7 @@ bool PhoenixBackend::Configure(const hw::Config& c) {
           units::degree_t{s.mount_pitch_rot * kDegreesPerRot};
       cfg.MountPose.MountPoseRoll =
           units::degree_t{s.mount_roll_rot * kDegreesPerRot};
-      ok &= note_failure(
-          s.name, s.bus, s.can_id, "apply_pigeon2_config",
-          Retry([&] { return device.imu->GetConfigurator().Apply(cfg); }));
-      restore_operations_.push_back(
-          {s.id, [ptr = device.imu.get(), cfg] {
-             return Retry([&] { return ptr->GetConfigurator().Apply(cfg); })
-                 .IsOK();
-           }});
+      apply_config(s, device.imu.get(), cfg, "apply_pigeon2_config");
       signals_.push_back(&device.imu->GetYaw(false));
       signals_.push_back(&device.imu->GetAngularVelocityZWorld(false));
       signals_.push_back(&device.imu->GetPitch(false));
@@ -539,14 +503,7 @@ bool PhoenixBackend::Configure(const hw::Config& c) {
       cfg.FovParams.FOVRangeY = units::degree_t{s.fov_range_y_deg};
       // Leave ToFParams at Phoenix's default (ShortRange100Hz) so high robot
       // status_hz never trips ToFParams::UpdateFrequency's [5..50 Hz] bound.
-      ok &= note_failure(
-          s.name, s.bus, s.can_id, "apply_canrange_config",
-          Retry([&] { return device.range->GetConfigurator().Apply(cfg); }));
-      restore_operations_.push_back(
-          {s.id, [ptr = device.range.get(), cfg] {
-             return Retry([&] { return ptr->GetConfigurator().Apply(cfg); })
-                 .IsOK();
-           }});
+      apply_config(s, device.range.get(), cfg, "apply_canrange_config");
       signals_.push_back(&device.range->GetDistance(false));
       signals_.push_back(&device.range->GetIsDetected(false));
       signals_.push_back(&device.range->GetSignalStrength(false));
@@ -560,30 +517,16 @@ bool PhoenixBackend::Configure(const hw::Config& c) {
     if (m.controller == hw::ControllerKind::kTalonFXS) {
       auto motor =
           std::make_unique<ph::hardware::TalonFXS>(m.can_id, ph::CANBus{m.bus});
-      const ph::configs::TalonFXSConfiguration cfg = BuildTalonFxsConfig(c, m);
-      ok &= note_failure(
-          m.name, m.bus, m.can_id, "apply_talonfxs_config",
-          Retry([&] { return motor->GetConfigurator().Apply(cfg); }));
-      restore_operations_.push_back(
-          {m.id, [ptr = motor.get(), cfg] {
-             return Retry([&] { return ptr->GetConfigurator().Apply(cfg); })
-                 .IsOK();
-           }});
+      apply_config(m, motor.get(), BuildTalonFxsConfig(c, m),
+                   "apply_talonfxs_config");
       talon = motor.get();
       motors_.push_back(nullptr);
       fxs_motors_.push_back(std::move(motor));
     } else {
       auto motor =
           std::make_unique<ph::hardware::TalonFX>(m.can_id, ph::CANBus{m.bus});
-      const ph::configs::TalonFXConfiguration cfg = BuildTalonConfig(c, m);
-      ok &= note_failure(
-          m.name, m.bus, m.can_id, "apply_talonfx_config",
-          Retry([&] { return motor->GetConfigurator().Apply(cfg); }));
-      restore_operations_.push_back(
-          {m.id, [ptr = motor.get(), cfg] {
-             return Retry([&] { return ptr->GetConfigurator().Apply(cfg); })
-                 .IsOK();
-           }});
+      apply_config(m, motor.get(), BuildTalonConfig(c, m),
+                   "apply_talonfx_config");
       talon = motor.get();
       motors_.push_back(std::move(motor));
       fxs_motors_.push_back(nullptr);
@@ -607,15 +550,7 @@ bool PhoenixBackend::Configure(const hw::Config& c) {
   for (const auto& l : c.leds) {
     auto led =
         std::make_unique<ph::hardware::CANdle>(l.can_id, ph::CANBus{l.bus});
-    const ph::configs::CANdleConfiguration cfg = BuildCandleConfig(l);
-    ok &=
-        note_failure(l.name, l.bus, l.can_id, "apply_candle_config",
-                     Retry([&] { return led->GetConfigurator().Apply(cfg); }));
-    restore_operations_.push_back(
-        {l.id, [ptr = led.get(), cfg] {
-           return Retry([&] { return ptr->GetConfigurator().Apply(cfg); })
-               .IsOK();
-         }});
+    apply_config(l, led.get(), BuildCandleConfig(l), "apply_candle_config");
     leds_.push_back(std::move(led));
   }
   // FOC and Fused/SyncCANcoder need a Phoenix Pro licence, and so does a
@@ -644,7 +579,8 @@ bool PhoenixBackend::Configure(const hw::Config& c) {
     ctre::phoenix::StatusCode status;
     const auto licensed = ReadProLicence(i, status);
     if (!licensed) {
-      ok &= note_failure(m.name, m.bus, m.can_id, "check_pro_license", status);
+      ok &= note_failure(m.id, m.name, m.bus, m.can_id, "check_pro_license",
+                         status);
     } else if (!*licensed) {
       ok = false;
       const bool had_error = last_error_.has_value();
@@ -719,43 +655,20 @@ bool PhoenixBackend::Configure(const hw::Config& c) {
         hz = std::min(hz, kCanRangeSignalMaxHz);
       }
     }
-    const auto operation = [signal, hz] {
-      return Retry(
-          [&] { return signal->SetUpdateFrequency(units::hertz_t{hz}); });
-    };
-    ok &= note_failure(name, bus, can_id, "set_signal_frequency", operation());
-    restore_operations_.push_back(
-        {id, [operation] { return operation().IsOK(); }});
+    apply_and_record(
+        id, name, bus, can_id, "set_signal_frequency", [signal, hz] {
+          return Retry(
+              [&] { return signal->SetUpdateFrequency(units::hertz_t{hz}); });
+        });
   }
   for (std::size_t i = 0; i < motors_.size(); ++i) {
-    const auto& m = c.motors[i];
-    const auto operation = [ptr = MotorDevice(i)] {
-      return Retry([&] { return ptr->OptimizeBusUtilization(); });
-    };
-    ok &= note_failure(m.name, m.bus, m.can_id, "optimize_bus_utilization",
-                       operation());
-    restore_operations_.push_back(
-        {m.id, [operation] { return operation().IsOK(); }});
+    optimize_bus(c.motors[i], MotorDevice(i));
   }
   for (std::size_t i = 0; i < sensors_.size(); ++i) {
-    const auto& s = c.sensors[i];
-    const auto operation = [ptr = sensors_[i].device()] {
-      return Retry([&] { return ptr->OptimizeBusUtilization(); });
-    };
-    ok &= note_failure(s.name, s.bus, s.can_id, "optimize_bus_utilization",
-                       operation());
-    restore_operations_.push_back(
-        {s.id, [operation] { return operation().IsOK(); }});
+    optimize_bus(c.sensors[i], sensors_[i].device());
   }
   for (std::size_t i = 0; i < leds_.size(); ++i) {
-    const auto& l = c.leds[i];
-    const auto operation = [ptr = leds_[i].get()] {
-      return Retry([&] { return ptr->OptimizeBusUtilization(); });
-    };
-    ok &= note_failure(l.name, l.bus, l.can_id, "optimize_bus_utilization",
-                       operation());
-    restore_operations_.push_back(
-        {l.id, [operation] { return operation().IsOK(); }});
+    optimize_bus(c.leds[i], leds_[i].get());
   }
   // A licence refusal is permanent until the next Configure: populate
   // foc_unlicensed_ and erase every refused motor (and follower) from
