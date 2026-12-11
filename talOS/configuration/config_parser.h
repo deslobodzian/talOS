@@ -157,6 +157,10 @@ struct RobotConfig {
     // from a string, the working directory); empty when unset. Config load
     // refused a file that does not exist.
     std::string dashboard;
+    // Optional path to a field 3D model (.glb) served by studio_bridge at
+    // /field.glb for Studio's 3D viewport (REQ-DEV-56). Empty when unset;
+    // existence is checked when served rather than at config parse time.
+    std::string field_glb;
     // Opt-in disabled-only write endpoints on studio_bridge (/drive Auto
     // Selector and live PID/param tuning; REQ-SAFE-35, REQ-SAFE-49). Default
     // false keeps studio_bridge strictly read-only.

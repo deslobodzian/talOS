@@ -77,6 +77,8 @@ void PrintUsage() {
          "/manifest.json\n"
          "       [--sim-scene PATH]  static 3D sim scene JSON, served at "
          "/sim/scene.json\n"
+         "       [--field-glb PATH]  configured field 3D GLB, served at "
+         "/field.glb\n"
          "       [--config PATH]     reads [studio] max_clients and "
          "dashboard\n"
          "       [--refusal-file PATH]  serve a launcher phase-1 refusal on "
@@ -88,6 +90,10 @@ void PrintUsage() {
          "interface)\n"
          "       [--sim]               simulation mode (timeshare unless "
          "TALOS_REALTIME=1)\n"
+         "       [--sim-ds-port PORT]  sim-only loopback UDP port for "
+         "Virtual DS (requires --sim)\n"
+         "       [--sim-ds-port-file PATH] sim-only file carrying sim_gateway "
+         "UDP port (requires --sim)\n"
          "       [--allow-disabled-writes] opt-in disabled-only auto/tuning "
          "writes (REQ-SAFE-49)\n"
          "       [--config-write-root DIR] writable config root for TOML "
@@ -120,6 +126,12 @@ std::optional<int> MaybeHandleDescribe(int argc, char** argv) {
     static constexpr std::string_view kConfig = "--config";
     if (argument == "--allow-disabled-writes") {
       allow_disabled_writes = true;
+    } else if (argument == "--sim-ds-port" ||
+               argument == "--sim-ds-port-file" || argument == "--field-glb" ||
+               argument == "--sim-scene") {
+      // Accepted and ignored by --describe (launcher probes all binaries with
+      // the same session flags).
+      if (j + 1 < argc) ++j;
     } else if (argument == kConfig) {
       if (j + 1 >= argc || std::string_view(argv[j + 1]).empty()) {
         std::cerr << "studio_bridge --describe: --config requires a path\n";
@@ -204,10 +216,18 @@ std::optional<BridgeCliOptions> ParseBridgeCli(int argc, char** argv) {
   bool bad_idle_timeout = false;
 
   const auto parse_nonempty = [&](std::string_view value, std::string& target) {
-    if (value.empty()) {
+    if (value.empty() || value.find('\0') != std::string_view::npos) {
       bad_option = true;
     } else {
       target.assign(value);
+    }
+  };
+  const auto parse_sim_ds_port = [&](std::string_view value) {
+    std::uint16_t parsed = 0;
+    if (!ParseNonZeroPort(value, parsed)) {
+      bad_option = true;
+    } else {
+      options.sim_ds_port = parsed;
     }
   };
   const auto parse_session_id = [&](std::string_view value) {
@@ -302,7 +322,29 @@ std::optional<BridgeCliOptions> ParseBridgeCli(int argc, char** argv) {
         })) {
       continue;
     }
+    if (match_value_option(i, "--field-glb", [&](std::string_view value) {
+          parse_nonempty(value, options.field_glb_path);
+        })) {
+      continue;
+    }
+    if (match_value_option(i, "--sim-ds-port", parse_sim_ds_port)) {
+      continue;
+    }
+    if (match_value_option(i, "--sim-ds-port-file", [&](std::string_view val) {
+          parse_nonempty(val, options.sim_ds_port_file);
+        })) {
+      continue;
+    }
     args.push_back(argv[i]);
+  }
+
+  // HARD REQ-SAFE-35 INVARIANT: Virtual DS forwarding is strictly --sim only.
+  if (!options.simulation &&
+      (options.sim_ds_port != 0 || !options.sim_ds_port_file.empty())) {
+    std::cerr << "studio_bridge: --sim-ds-port and --sim-ds-port-file require "
+                 "--sim\n";
+    PrintUsage();
+    return std::nullopt;
   }
 
   const std::size_t count = args.size();
@@ -456,6 +498,11 @@ void ConfigureBridge(Bridge& bridge, const BridgeCliOptions& options) {
           .open_rtms = !bridge.refusal_mode,
       },
       parsed_robot ? &*parsed_robot : nullptr);
+  bridge.sim_ds.Configure(SimDsOptions{
+      .simulation = !bridge.refusal_mode && options.simulation,
+      .port = options.sim_ds_port,
+      .port_file = options.sim_ds_port_file,
+  });
 }
 
 void ClaimRegistration(Bridge& bridge, bool simulation) {

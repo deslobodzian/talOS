@@ -15,6 +15,7 @@ import {plotPanel} from './plot';
 import {pose3dPanel} from './pose3d';
 import {robotPanel} from './robot';
 import {sessionPanel} from './session';
+import {simDsPanel} from './sim_ds';
 import {subsystemsPanel} from './subsystems';
 import {systemPanel} from './system';
 import {timingPanel} from './timing';
@@ -24,6 +25,7 @@ import {visionPanel} from './vision';
 // Order within a category is the picker's order: the most useful first.
 export const PANELS: AnyPanelDefinition[] = [
   robotPanel,
+  simDsPanel,
   subsystemsPanel,
   visionPanel,
   eventsPanel,

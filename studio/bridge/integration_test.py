@@ -1,11 +1,13 @@
 """Exercise real IPC -> WebSocket bytes with bridge_client's stdlib WebSocket client."""
 import base64
 import ctypes
+import http.client
 import json
 import mmap
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -1292,6 +1294,180 @@ class BridgeIntegration(unittest.TestCase):
                         reply = raw_upgrade(port, path, f"10.0.0.2:{port}", bad)
                         self.assertIn(b"403 Forbidden", reply, f"{path} {bad!r}: {reply!r}")
             finally:
+                stop(processes)
+                for process in processes:
+                    self.assertEqual(process.returncode, 0)
+
+    # REQ-SAFE-35
+    def test_default_bridge_refuses_sim_ds_and_keeps_zero_udp_sockets(self):
+        """Non---sim bridge refuses --sim-ds-port(-file), returns 405 on POST /api/sim/ds, and holds zero UDP sockets."""
+        workspace = Path(os.environ["TEST_SRCDIR"]) / os.environ.get("TEST_WORKSPACE", "_main")
+        bridge_bin = str(workspace / "studio/bridge/studio_bridge")
+        for flag_args in (["--sim-ds-port", "12345"], ["--sim-ds-port-file", "/tmp/unused"]):
+            proc = subprocess.run(
+                [bridge_bin, *flag_args], capture_output=True, text=True, timeout=15
+            )
+            self.assertNotEqual(proc.returncode, 0, flag_args)
+            self.assertIn("--sim", proc.stderr)
+
+        # --describe accepts --sim-ds-port, --sim-ds-port-file, and --field-glb cleanly.
+        desc = subprocess.run(
+            [bridge_bin, "--describe", "--sim-ds-port", "12345",
+             "--sim-ds-port-file", "/nonexistent", "--field-glb", "/nonexistent.glb"],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(desc.returncode, 0, desc.stderr)
+
+        topic = f"/test/telemetry/nosim_{secrets.token_hex(6)}"
+        processes = []
+        with tempfile.TemporaryDirectory() as webroot:
+            try:
+                bridge = subprocess.Popen(
+                    [bridge_bin, topic, "0", webroot, "--host", "127.0.0.1"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                processes.append(bridge)
+                port = bound_port(bridge)
+
+                with http_open(f"http://127.0.0.1:{port}/api/capabilities", timeout=5) as resp:
+                    caps = json.loads(resp.read())
+                self.assertIs(caps["simulation"], False)
+                self.assertIs(caps["sim_ds_enabled"], False)
+                self.assertIsNone(caps["field_glb"])
+
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request(
+                        "POST", "/api/sim/ds",
+                        body=b'{"mode":"teleop","enabled":true}',
+                        headers={"Host": f"127.0.0.1:{port}", "Content-Type": "application/json"},
+                    )
+                    reply = conn.getresponse()
+                    reply.read()
+                    self.assertEqual(reply.status, 405)
+                    self.assertEqual(reply.getheader("Allow"), "GET")
+
+                    conn.request("GET", "/field.glb", headers={"Host": f"127.0.0.1:{port}"})
+                    glb_reply = conn.getresponse()
+                    glb_reply.read()
+                    self.assertEqual(glb_reply.status, 404)
+                finally:
+                    conn.close()
+
+                if sys.platform.startswith("linux"):
+                    held = socket_inodes(bridge.pid)
+                    datagram = held & table_inodes("udp", "udp6", "udplite", "udplite6")
+                    self.assertEqual(datagram, set(), f"non-sim bridge holds UDP sockets: {datagram}")
+                    bridge_word = process_word(bridge.pid)
+                    written = [n for n, w, _ in rtms_segments() if w == bridge_word]
+                    self.assertEqual(written, [], f"non-sim bridge writes RTMS segments: {written}")
+            finally:
+                stop(processes)
+                for process in processes:
+                    self.assertEqual(process.returncode, 0)
+
+    # REQ-DEV-05, REQ-DEV-42, REQ-SAFE-35
+    def test_sim_bridge_forwards_virtual_ds_udp_and_serves_field_glb(self):
+        """--sim bridge delivers valid TALOSVDS UDP datagrams and serves symlinked /field.glb."""
+        workspace = Path(os.environ["TEST_SRCDIR"]) / os.environ.get("TEST_WORKSPACE", "_main")
+        bridge_bin = str(workspace / "studio/bridge/studio_bridge")
+        topic = f"/test/telemetry/simds_{secrets.token_hex(6)}"
+        processes = []
+
+        udp_rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp_rx.settimeout(3.0)
+        udp_rx.bind(("127.0.0.1", 0))
+        udp_port = udp_rx.getsockname()[1]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            webroot = tmp_path / "webroot"
+            webroot.mkdir()
+            real_glb = tmp_path / "real_field.glb"
+            glb_bytes = b"glTF" + struct.pack("<II", 2, 20) + b"JSON\x00\x00\x00\x00"
+            real_glb.write_bytes(glb_bytes)
+            symlink_glb = tmp_path / "field_link.glb"
+            symlink_glb.symlink_to(real_glb)
+
+            try:
+                bridge = subprocess.Popen(
+                    [
+                        bridge_bin, topic, "0", str(webroot),
+                        "--host", "127.0.0.1", "--sim",
+                        "--sim-ds-port", str(udp_port),
+                        "--field-glb", str(symlink_glb),
+                    ],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                processes.append(bridge)
+                port = bound_port(bridge)
+
+                with http_open(f"http://127.0.0.1:{port}/api/capabilities", timeout=5) as resp:
+                    caps = json.loads(resp.read())
+                self.assertIs(caps["simulation"], True)
+                self.assertIs(caps["sim_ds_enabled"], True)
+                self.assertEqual(caps["field_glb"], "/field.glb")
+
+                with http_open(f"http://127.0.0.1:{port}/field.glb", timeout=5) as resp:
+                    self.assertEqual(resp.headers.get("Content-Type"), "model/gltf-binary")
+                    self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+                    self.assertEqual(resp.headers.get("Cache-Control"), "no-cache")
+                    self.assertEqual(resp.read(), glb_bytes)
+
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    # Preflight OPTIONS allowed for loopback dev Origin.
+                    conn.request("OPTIONS", "/api/sim/ds", headers={
+                        "Host": f"127.0.0.1:{port}", "Origin": "http://127.0.0.1:5173"})
+                    opt = conn.getresponse()
+                    opt.read()
+                    self.assertEqual(opt.status, 204)
+
+                    # Cross-origin POST rejected with 403.
+                    conn.request("POST", "/api/sim/ds", body=b'{"mode":"teleop","enabled":true}',
+                                 headers={"Host": f"127.0.0.1:{port}",
+                                          "Origin": "https://evil.example",
+                                          "Content-Type": "application/json"})
+                    bad_origin = conn.getresponse()
+                    bad_origin.read()
+                    self.assertEqual(bad_origin.status, 403)
+
+                    # Valid loopback POST forwards VirtualDsPacket over 127.0.0.1 UDP.
+                    payload = json.dumps({
+                        "mode": "teleop", "enabled": True, "alliance": "red", "station": 2,
+                        "override_joysticks": True,
+                        "joysticks": [{"port": 0, "connected": True,
+                                       "axes": [0.25, -0.5, 0.75], "buttons": 5, "povs": [180]}],
+                    }).encode("utf-8")
+                    conn.request("POST", "/api/sim/ds", body=payload, headers={
+                        "Host": f"127.0.0.1:{port}", "Origin": "http://127.0.0.1:5173",
+                        "Content-Type": "application/json"})
+                    post = conn.getresponse()
+                    post_doc = json.loads(post.read())
+                    self.assertEqual(post.status, 200, post_doc)
+                    self.assertIs(post_doc["ok"], True)
+                    self.assertEqual(post_doc["sequence"], 1)
+                    self.assertEqual(post_doc["port"], udp_port)
+                finally:
+                    conn.close()
+
+                datagram, sender = udp_rx.recvfrom(2048)
+                self.assertEqual(sender[0], "127.0.0.1")
+                magic, version, ctrl_flags, payload_len, seq = struct.unpack_from(
+                    "<QHHIQ", datagram, 0)
+                self.assertEqual(magic, 0x534456534F4C4154)
+                self.assertEqual(version, 1)
+                self.assertEqual(ctrl_flags, 1 << 2)
+                self.assertEqual(seq, 1)
+                self.assertEqual(len(datagram), 24 + payload_len)
+                _, mode_since, _, ds_flags, alliance_id, station_id = struct.unpack_from(
+                    "<QQQIBB", datagram, 24)
+                self.assertGreater(mode_since, 0)
+                self.assertEqual(ds_flags, (1 << 0) | (1 << 2) | (1 << 4))
+                self.assertEqual(alliance_id, 1)  # Alliance::kRed
+                self.assertEqual(station_id, 2)
+            finally:
+                udp_rx.close()
                 stop(processes)
                 for process in processes:
                     self.assertEqual(process.returncode, 0)

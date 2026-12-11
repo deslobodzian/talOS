@@ -277,6 +277,9 @@ inline constexpr std::string_view kSimScheduleStartFile = "sim_schedule_start";
 // simulation gateway (`--sim-scene-out`) and served read-only by
 // `studio_bridge` (`--sim-scene`) (REQ-DEV-56).
 inline constexpr std::string_view kSimSceneFile = "sim_scene.json";
+// Loopback UDP port file written by sim_gateway (--sim-ds-port-file) and read
+// by studio_bridge in --sim mode (REQ-DEV-05, REQ-SAFE-35).
+inline constexpr std::string_view kSimDsPortFile = "sim_ds_port";
 
 // Resolves a node target to an executable path: an override (bundle manifest
 // or test) wins, then the target's bazel-bin output relative to the
@@ -346,6 +349,9 @@ bool HasSimulatorScheduleStartArg(const std::vector<std::string>& args);
 // when a caller supplies its own path, the launcher leaves it untouched
 // instead of passing <session_dir>/sim_scene.json (REQ-DEV-56).
 bool HasSimulatorSimSceneOutArg(const std::vector<std::string>& args);
+
+// Whether `args` already passes --sim-ds-port or --sim-ds-port-file.
+bool HasSimulatorSimDsArg(const std::vector<std::string>& args);
 
 // The roster: the hardware bridge (with ControllerArgs), the subsystems, the
 // sim gateway under --sim-gateway (with SimulatorArgs), and the Studio bridge

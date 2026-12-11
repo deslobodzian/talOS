@@ -44,8 +44,9 @@ constexpr const char* kUsage =
     "[--mode-schedule mode:seconds,...] [--alliance blue|red] "
     "[--joystick-schedule 'time:axes=...;buttons=MASK;pov=DEG|...'] "
     "[--fault-schedule 'start:end:kind:target[:volts]|...'] "
-    "[--schedule-start-file PATH] [--port N] [--remote-port N] [--session-id "
-    "N]";
+    "[--schedule-start-file PATH] [--gamepad none|auto|PATH] "
+    "[--sim-ds-port PORT] [--sim-ds-port-file PATH] [--port N] "
+    "[--remote-port N] [--session-id N]";
 
 constexpr double kMaxWheelRadiusErrorFrac = 0.5;
 constexpr double kMaxBatteryVoltageV = 16.0;
@@ -224,6 +225,19 @@ GatewayArgs ParseGatewayArgs(int argc, char** argv,
                         require_value(i, "--battery-resistance-scale"));
     } else if (arg == "--sim-scene-out") {
       args.sim_scene_out = require_value(i, "--sim-scene-out");
+    } else if (arg == "--gamepad") {
+      args.gamepad = ParseGamepadSpec(require_value(i, "--gamepad"));
+    } else if (arg == "--sim-ds-port") {
+      args.sim_ds_port = talos::config::ParsePortFlag(
+          "--sim-ds-port", require_value(i, "--sim-ds-port"),
+          /*allow_zero=*/true);
+    } else if (arg == "--sim-ds-port-file") {
+      const std::string path = require_value(i, "--sim-ds-port-file");
+      if (path.find('\0') != std::string::npos) {
+        throw std::invalid_argument(
+            "--sim-ds-port-file must not contain NUL bytes");
+      }
+      args.sim_ds_port_file = path;
     } else if (arg == "--session-id") {
       args.session_id = talos::config::ParseUint64Flag(
           "--session-id", require_value(i, "--session-id"));
@@ -272,6 +286,12 @@ GatewayArgs ParseGatewayArgs(int argc, char** argv,
       args.port_flag == args.remote_port_flag) {
     throw std::invalid_argument(
         "simulator --port and --remote-port must differ");
+  }
+  if (args.sim_ds_port && *args.sim_ds_port != 0 &&
+      (*args.sim_ds_port == args.port_flag ||
+       *args.sim_ds_port == args.remote_port_flag)) {
+    throw std::invalid_argument(
+        "simulator --sim-ds-port must differ from --port and --remote-port");
   }
   return args;
 }

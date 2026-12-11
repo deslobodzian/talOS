@@ -78,6 +78,12 @@ export const PRESETS: WorkspacePreset[] = [
     layout: row([panel('field'), panel('pose3d')])
   },
   {
+    name: 'Sim',
+    description: '3D simulation viewport paired with the Virtual Driver Station and robot status.',
+    layout: row([panel('pose3d'), column([panel('sim_ds'), panel('robot')], [3, 2])],
+                [13, 7])
+  },
+  {
     name: 'Tools',
     description: 'The JSON-RPC agent and the offline camera frame viewer.',
     layout: row([panel('agent'), panel('frames')])

@@ -91,8 +91,8 @@ TEST(MujocoGatewayExtension, ChassisOwnerRefusesEachAnalyticChassisSetting) {
        "[[simulation.swerve_modules]]\ndrive = \"d\"\nsteer = \"t\"\n"
        "x_m = 0.3\ny_m = 0.3\n",
        kNone, "[[simulation.swerve_modules]]"},
-      {"chassis dynamics", "ROVER_XML", "roller",
-       "[simulation.chassis]\nmass_kg = 50.0\n", kNone, "[simulation.chassis]"},
+      {"chassis dynamics shared with controller/planner", "ROVER_XML", "roller",
+       "[simulation.chassis]\nmass_kg = 50.0\n", kNone, nullptr},
       {"wheel radius error",
        "ROVER_XML",
        "roller",

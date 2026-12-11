@@ -17,6 +17,7 @@ import {OrbitControls} from 'three/examples/jsm/controls/OrbitControls.js';
 import type {Pose} from '../../core';
 import {
   useActions,
+  useBridgeHttpUrl,
   useChannelStale,
   useChassis,
   useDictionary,
@@ -43,7 +44,13 @@ import {
   type WheelContactsState
 } from '../../data/sim_scene';
 import type {PanelDefinition, PanelProps} from '../types';
-import {disposeFieldModel, FieldModelLoader} from './field_model';
+import {
+  autoLoadBridgeFieldGlb,
+  disposeFieldModel,
+  fetchFieldGlbSource,
+  FieldModelLoader,
+  shouldRenderSimFieldScene
+} from './field_model';
 import {floorOf} from './floor';
 import {
   buildFieldSceneGroup,
@@ -478,6 +485,7 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
   const playback = usePlayback();
   const recorded = useRecorded();
   const actions = useActions();
+  const bridgeHttpUrl = useBridgeHttpUrl();
   const {manifest} = useManifest();
   const simScene = useSimScene();
   const simChassisStale = useChannelStale('sim/state/chassis/x_m');
@@ -519,15 +527,21 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
   }, [wheels]);
 
   const [model, setModel] = useState<THREE.Group|null>(null);
+  const [modelOrigin, setModelOrigin] = useState<'none'|'bridge'|'file'>('none');
+  const [bridgeGlbUrl, setBridgeGlbUrl] = useState<string|null>(null);
   const [glbError, setGlbError] = useState('');
   const [presetVersion, setPresetVersion] = useState(0);
   const isBrowser = typeof window !== 'undefined';
   const loaderRef = useRef<FieldModelLoader|null>(null);
+  const pendingOriginRef = useRef<'bridge'|'file'>('file');
+  const modelOriginRef = useRef<'none'|'bridge'|'file'>('none');
+  modelOriginRef.current = modelOrigin;
 
   useEffect(() => {
     const loader = new FieldModelLoader({
       onLoad(scene) {
         setModel(scene);
+        setModelOrigin(pendingOriginRef.current);
         setGlbError('');
       },
       onError(message) {
@@ -544,6 +558,55 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
   useEffect(() => {
     loaderRef.current?.retain(model);
   }, [model]);
+
+  // Auto-load bridge-configured field `.glb` once per live bridge URL when
+  // advertised by `/api/capabilities` (REQ-DEV-42).
+  useEffect(() => {
+    if (!isBrowser || !bridgeHttpUrl) {
+      setBridgeGlbUrl(null);
+      if (modelOriginRef.current === 'bridge') {
+        setModel(null);
+        setModelOrigin('none');
+      }
+      return;
+    }
+    const controller = new AbortController();
+    const loader = loaderRef.current;
+    if (!loader) return;
+    void (async () => {
+      const result = await autoLoadBridgeFieldGlb(bridgeHttpUrl, {
+        async load(source) {
+          if (controller.signal.aborted || modelOriginRef.current === 'file') return;
+          pendingOriginRef.current = 'bridge';
+          await loader.load(source);
+        }
+      }, {
+        signal: controller.signal
+      });
+      if (controller.signal.aborted) return;
+      setBridgeGlbUrl(result.availableUrl);
+    })();
+    return () => {
+      controller.abort();
+    };
+  }, [isBrowser, bridgeHttpUrl]);
+
+  const clearFieldModel = () => {
+    setModel(null);
+    setModelOrigin('none');
+    setGlbError('');
+  };
+
+  const reloadBridgeFieldModel = async () => {
+    if (!bridgeGlbUrl || !loaderRef.current) return;
+    const source = await fetchFieldGlbSource(bridgeGlbUrl);
+    if (!source) {
+      setGlbError('Could not load model');
+      return;
+    }
+    pendingOriginRef.current = 'bridge';
+    await loaderRef.current.load(source);
+  };
 
   const setCameraPreset = (camera: CameraPreset) => {
     setConfig({...config, camera});
@@ -633,19 +696,41 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
         </button>
       </div>
 
-      {isBrowser && <label className="pose3d-btn pose3d-file-btn">
-        Load GLB
-        <input
-            className="pose3d-sr-only"
-            aria-label="Load self-contained field model in meters, glTF Y-up"
-            type="file"
-            accept=".glb"
-            onChange={(e) => {
-              const f = e.currentTarget.files?.[0];
-              e.currentTarget.value = '';
-              if (f) void loaderRef.current?.load(f);
-            }}/>
-      </label>}
+      {isBrowser && <div className="pose3d-group pose3d-glb-group" role="group" aria-label="Field 3D model">
+        {model && <span
+            className="pose3d-glb-badge"
+            title={modelOrigin === 'bridge' ? 'Auto-loaded bridge field model' : 'Local field GLB loaded'}>
+          GLB
+        </span>}
+        {model && <button
+            type="button"
+            className="pose3d-btn"
+            onClick={clearFieldModel}>
+          Clear
+        </button>}
+        {bridgeGlbUrl && (!model || modelOrigin === 'file') && <button
+            type="button"
+            className="pose3d-btn"
+            onClick={() => { void reloadBridgeFieldModel(); }}>
+          Reload
+        </button>}
+        <label className="pose3d-btn pose3d-file-btn">
+          Load GLB
+          <input
+              className="pose3d-sr-only"
+              aria-label="Load self-contained field model in meters, glTF Y-up"
+              type="file"
+              accept=".glb"
+              onChange={(e) => {
+                const f = e.currentTarget.files?.[0];
+                e.currentTarget.value = '';
+                if (f) {
+                  pendingOriginRef.current = 'file';
+                  void loaderRef.current?.load(f);
+                }
+              }}/>
+        </label>
+      </div>}
     </div>
 
     <div className="spatial">
@@ -669,7 +754,9 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
                          rotation={[Math.PI / 2, 0, 0]}
                          position={[centre[0], centre[1], 0.001]}/>
              {!slab && <axesHelper args={[1]}/>}
-             {config.layers.scene && simScene.scene &&
+             {shouldRenderSimFieldScene(
+                  config.layers.scene, Boolean(simScene.scene), Boolean(model)) &&
+                 simScene.scene &&
                  <SimFieldSceneMesh field={simScene.scene.field}/>}
              {config.layers.vision && simScene.scene &&
                  <AprilTagsMesh tags={simScene.scene.tags} vision={vision}/>}

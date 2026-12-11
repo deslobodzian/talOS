@@ -31,7 +31,13 @@ import {
 import {createStaticStudio, StudioProvider} from '../src/data/studio';
 import {ChannelKind} from '../src/generated/talos/telemetry/channel-kind';
 import {parsePose3dConfig, pose3dPanel} from '../src/panels/pose3d';
-import {disposeFieldModel} from '../src/panels/pose3d/field_model';
+import {
+  autoLoadBridgeFieldGlb,
+  disposeFieldModel,
+  FIELD_MODEL_ROTATION_X,
+  FieldModelLoader,
+  shouldRenderSimFieldScene
+} from '../src/panels/pose3d/field_model';
 import {
   buildFieldSceneGroup,
   buildGeomGeometry,
@@ -604,4 +610,108 @@ test('Pose3dPanel renders SSR-safely with honest HUD readouts and failure states
   assert.ok(staleEst.primary);
   assert.equal(staleEst.primary.stale, false);
   assert.ok(staleEst.ghost);
+});
+
+// REQ-DEV-42, REQ-DEV-56
+test('autoLoadBridgeFieldGlb auto-loads /field.glb when advertised, skips when null, and suppresses z-fighting primitives', async () => {
+  // Build a minimal valid self-contained GLB 2.0 binary (1 triangle).
+  const rawJson = new TextEncoder().encode(JSON.stringify({
+    asset: {version: '2.0'},
+    scene: 0,
+    scenes: [{nodes: [0]}],
+    nodes: [{name: 'field_tri', mesh: 0}],
+    meshes: [{primitives: [{attributes: {POSITION: 0}}]}],
+    accessors: [{
+      bufferView: 0, componentType: 5126, count: 3, type: 'VEC3',
+      min: [0, 0, 0], max: [1, 1, 0]
+    }],
+    bufferViews: [{buffer: 0, byteOffset: 0, byteLength: 36, target: 34962}],
+    buffers: [{byteLength: 36}]
+  }));
+  const jsonPad = (4 - (rawJson.length % 4)) % 4;
+  const jsonLen = rawJson.length + jsonPad;
+  const bin = new Uint8Array(36);
+  const binView = new DataView(bin.buffer);
+  [0, 0, 0, 1, 0, 0, 0, 1, 0].forEach((v, i) => binView.setFloat32(i * 4, v, true));
+  const total = 12 + 8 + jsonLen + 8 + bin.length;
+  const glb = new Uint8Array(total);
+  const view = new DataView(glb.buffer);
+  view.setUint32(0, 0x46546c67, true);
+  view.setUint32(4, 2, true);
+  view.setUint32(8, total, true);
+  view.setUint32(12, jsonLen, true);
+  view.setUint32(16, 0x4e4f534a, true);
+  glb.set(rawJson, 20);
+  glb.fill(0x20, 20 + rawJson.length, 20 + jsonLen);
+  const binAt = 20 + jsonLen;
+  view.setUint32(binAt, bin.length, true);
+  view.setUint32(binAt + 4, 0x004e4942, true);
+  glb.set(bin, binAt + 8);
+
+  // 1. Advertised "/field.glb" -> fetches /api/capabilities then /field.glb and loads rotated scene.
+  const fetchedUrls: string[] = [];
+  let loadedScene: THREE.Group|null = null;
+  let loadError = '';
+  const loader = new FieldModelLoader({
+    onLoad(scene) { loadedScene = scene; },
+    onError(msg) { loadError = msg; }
+  });
+  const okResult = await autoLoadBridgeFieldGlb('http://127.0.0.1:5800', loader, {
+    fetchFn: async (url) => {
+      fetchedUrls.push(url);
+      if (url.endsWith('/api/capabilities')) {
+        return new Response(JSON.stringify({field_glb: '/field.glb'}), {status: 200});
+      }
+      if (url.endsWith('/field.glb')) {
+        return new Response(glb, {
+          status: 200,
+          headers: {'Content-Type': 'model/gltf-binary'}
+        });
+      }
+      return new Response('', {status: 404});
+    }
+  });
+  assert.deepEqual(fetchedUrls, [
+    'http://127.0.0.1:5800/api/capabilities',
+    'http://127.0.0.1:5800/field.glb'
+  ]);
+  assert.deepEqual(okResult, {availableUrl: 'http://127.0.0.1:5800/field.glb', loaded: true});
+  assert.equal(loadError, '');
+  assert.ok(loadedScene);
+  assert.ok(Math.abs((loadedScene as THREE.Group).rotation.x - FIELD_MODEL_ROTATION_X) < 1e-6);
+  loader.destroy();
+
+  // 2. Unconfigured (field_glb: null) -> skips /field.glb completely (zero 404 console spam).
+  const nullUrls: string[] = [];
+  let nullLoads = 0;
+  const nullResult = await autoLoadBridgeFieldGlb('http://127.0.0.1:5800', {
+    async load() { nullLoads++; }
+  }, {
+    fetchFn: async (url) => {
+      nullUrls.push(url);
+      return new Response(JSON.stringify({field_glb: null}), {status: 200});
+    }
+  });
+  assert.deepEqual(nullUrls, ['http://127.0.0.1:5800/api/capabilities']);
+  assert.deepEqual(nullResult, {availableUrl: null, loaded: false});
+  assert.equal(nullLoads, 0);
+
+  // 3. External/non-relative URL in field_glb is refused (zero CDN).
+  const extUrls: string[] = [];
+  const extResult = await autoLoadBridgeFieldGlb('http://127.0.0.1:5800', {
+    async load() { assert.fail('must never load external field_glb'); }
+  }, {
+    fetchFn: async (url) => {
+      extUrls.push(url);
+      return new Response(JSON.stringify({field_glb: 'https://evil.example/field.glb'}), {status: 200});
+    }
+  });
+  assert.deepEqual(extUrls, ['http://127.0.0.1:5800/api/capabilities']);
+  assert.deepEqual(extResult, {availableUrl: null, loaded: false});
+
+  // 4. Zero z-fighting: suppress SimFieldSceneMesh while a GLB model is loaded.
+  assert.equal(shouldRenderSimFieldScene(true, true, false), true);
+  assert.equal(shouldRenderSimFieldScene(true, true, true), false);
+  assert.equal(shouldRenderSimFieldScene(false, true, false), false);
+  assert.equal(shouldRenderSimFieldScene(true, false, false), false);
 });

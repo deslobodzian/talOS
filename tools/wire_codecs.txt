@@ -14,6 +14,7 @@ codec talOS/protocol/types.h
 codec talOS/driver_station/little_endian.h
 codec talOS/driver_station/driver_station.h
 codec talOS/driver_station/driver_station.cc
+codec talOS/driver_station/virtual_ds_wire.h
 codec talOS/hardware/messages.h
 codec talOS/hardware/messages.cc
 codec talOS/hardware/config_wire.h

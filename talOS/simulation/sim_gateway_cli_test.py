@@ -37,6 +37,20 @@ REFUSED = (
     (("--describe", "--schedule-start-file"), "--schedule-start-file"),
     (("--describe", "--sim-scene-out"), "--sim-scene-out"),
     (("--describe", "--sim-scene-out", ""), "--sim-scene-out"),
+    (("--describe", "--gamepad"), "--gamepad"),
+    (("--describe", "--gamepad", ""), "--gamepad"),
+    (("--describe", "--gamepad", "bogus"), "--gamepad"),
+    (("--describe", "--sim-ds-port"), "--sim-ds-port"),
+    (("--describe", "--sim-ds-port", ""), "--sim-ds-port"),
+    (("--describe", "--sim-ds-port", "65536"), "--sim-ds-port"),
+    (("--describe", "--sim-ds-port", "-1"), "--sim-ds-port"),
+    (("--describe", "--sim-ds-port", "abc"), "--sim-ds-port"),
+    (("--describe", "--port", "25000", "--sim-ds-port", "25000"),
+     "--sim-ds-port"),
+    (("--describe", "--remote-port", "25001", "--sim-ds-port", "25001"),
+     "--sim-ds-port"),
+    (("--describe", "--sim-ds-port-file"), "--sim-ds-port-file"),
+    (("--describe", "--sim-ds-port-file", ""), "--sim-ds-port-file"),
     (("--describe", "--bogus"), "--bogus"),
     (("--describe", "--schedule-start-file", ""), "--schedule-start-file"),
     # Without a config the gateway would stamp config_id 0, which every
@@ -194,6 +208,17 @@ class SimGatewayCliTest(unittest.TestCase):
         ))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         proc = run(("--describe", "--sim-scene-out", "/tmp/sim_scene.json"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc = run((
+            "--describe",
+            "--gamepad", "none",
+            "--sim-ds-port", "0",
+            "--sim-ds-port-file", "/tmp/sim_ds_port",
+        ))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc = run(("--describe", "--gamepad", "auto"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc = run(("--describe", "--gamepad", "/dev/input/js0"))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         proc = run(("--config", "--describe"))
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)

@@ -20,6 +20,7 @@
 #include "studio/bridge/drive.h"
 #include "studio/bridge/origin.h"
 #include "studio/bridge/pieces.h"
+#include "studio/bridge/sim_ds.h"
 #include "studio/bridge/static_files.h"
 #include "studio/bridge/telemetry.h"
 #include "studio/http/bounded_file.h"
@@ -317,15 +318,66 @@ void RegisterRoutes(uWS::App& app, Bridge& bridge,
         ->writeHeader("Cache-Control", kLiveCacheControl)
         ->end(read.body);
   });
+  app.get("/field.glb", [&options](auto* res, auto* req) {
+    // Configured field 3D model (REQ-DEV-42): bounded at 32 MiB, follows
+    // symlinks (Bazel runfiles), verifies S_ISREG and "glTF" magic header.
+    const auto headers = CollectSecurityHeaders(req);
+    const std::string allowed_origin = AllowedCorsOriginForHeaders(headers);
+    const FieldGlbResult read = ReadFieldGlb(options.field_glb_path);
+    if (read.status == BoundedFileStatus::kNotFound) {
+      res->writeStatus(studio::http::StatusLine(404));
+      if (!allowed_origin.empty()) {
+        res->writeHeader("Access-Control-Allow-Origin", allowed_origin);
+        res->writeHeader("Vary", "Origin");
+      }
+      res->writeHeader("Content-Type", "text/plain; charset=utf-8")
+          ->writeHeader("X-Content-Type-Options", "nosniff")
+          ->writeHeader("Cache-Control", kLiveCacheControl)
+          ->end("field glb not found\n");
+      return;
+    }
+    if (read.status == BoundedFileStatus::kTooLarge) {
+      res->writeStatus(studio::http::StatusLine(413));
+      if (!allowed_origin.empty()) {
+        res->writeHeader("Access-Control-Allow-Origin", allowed_origin);
+        res->writeHeader("Vary", "Origin");
+      }
+      res->writeHeader("Content-Type", "text/plain; charset=utf-8")
+          ->writeHeader("X-Content-Type-Options", "nosniff")
+          ->writeHeader("Cache-Control", kLiveCacheControl)
+          ->end("field glb exceeds 32 MiB limit\n");
+      return;
+    }
+    if (!allowed_origin.empty()) {
+      res->writeHeader("Access-Control-Allow-Origin", allowed_origin);
+      res->writeHeader("Vary", "Origin");
+    }
+    res->writeHeader("Content-Type", "model/gltf-binary")
+        ->writeHeader("X-Content-Type-Options", "nosniff")
+        ->writeHeader("Cache-Control", kRevalidateCacheControl)
+        ->end(read.body);
+  });
 
-  // Disabled-only Auto Selector and Tuning API (REQ-SAFE-35, REQ-SAFE-49).
-  app.get("/api/capabilities", [&bridge](auto* res, auto* req) {
+  // Disabled-only Auto Selector and Tuning API (REQ-SAFE-35, REQ-SAFE-49),
+  // plus simulation-only Virtual DS status and field GLB advertisement.
+  app.get("/api/capabilities", [&bridge, &options](auto* res, auto* req) {
     const std::int64_t now_ns = RtmsMonotonicNowNs();
     bridge.disabled_writes.CheckSegments(bridge.wake);
     bridge.disabled_writes.Poll(now_ns);
     const auto headers = CollectSecurityHeaders(req);
     const ApiResponse reply =
         bridge.disabled_writes.HandleGetCapabilities(now_ns);
+    const bool sim_ds_enabled = bridge.simulation && bridge.sim_ds.configured();
+    const bool field_glb_available = FieldGlbAvailable(options.field_glb_path);
+    const std::string enriched = EnrichCapabilitiesJson(
+        reply.body, bridge.simulation, sim_ds_enabled, field_glb_available);
+    SendApiJson(res, reply.status, enriched,
+                AllowedCorsOriginForHeaders(headers));
+  });
+  app.get("/api/sim/ds", [&bridge](auto* res, auto* req) {
+    const auto headers = CollectSecurityHeaders(req);
+    const ApiResponse reply =
+        bridge.sim_ds.HandleGetSimDs(RtmsMonotonicNowNs());
     SendApiJson(res, reply.status, reply.body,
                 AllowedCorsOriginForHeaders(headers));
   });
@@ -418,8 +470,55 @@ void RegisterRoutes(uWS::App& app, Bridge& bridge,
     return bridge.disabled_writes.HandlePostTuningSave(body, now_ns);
   });
 
+  // Simulation-only Virtual Driver Station input endpoint (REQ-DEV-05,
+  // REQ-SAFE-35): strictly 405 unless --sim + --sim-ds-port(-file) is active.
+  app.post("/api/sim/ds", [&bridge](auto* res, auto* req) {
+    if (!bridge.simulation || !bridge.sim_ds.configured()) {
+      SendApiJson(res, kHttpStatusMethodNotAllowed,
+                  "{\"ok\":false,\"error\":\"sim virtual DS is not enabled\"}",
+                  {}, "GET");
+      return;
+    }
+    const auto headers = CollectSecurityHeaders(req);
+    const WriteSecurityResult sec = CheckWriteRequestHeaders(
+        headers, bridge.bound_port, bridge.loopback_listen,
+        /*require_json_content_type=*/true);
+    if (!sec.ok) {
+      SendApiJson(res, sec.status,
+                  nlohmann::json{{"ok", false}, {"error", sec.error}}.dump());
+      return;
+    }
+    struct BodyState {
+      std::string body;
+      bool aborted{false};
+    };
+    auto state = std::make_shared<BodyState>();
+    const std::string allowed_origin = sec.allowed_origin;
+    res->onAborted([state]() { state->aborted = true; });
+    res->onData([res, &bridge, allowed_origin, state](std::string_view chunk,
+                                                      bool is_last) {
+      if (state->aborted) return;
+      if (state->body.size() + chunk.size() > kMaxWriteRequestBodyBytes) {
+        state->aborted = true;
+        SendApiJson(res, kHttpStatusContentTooLarge,
+                    "{\"ok\":false,\"error\":\"request body exceeds 16 KiB "
+                    "limit\"}",
+                    allowed_origin);
+        return;
+      }
+      state->body.append(chunk.data(), chunk.size());
+      if (!is_last) return;
+      const ApiResponse reply =
+          bridge.sim_ds.HandlePostSimDs(state->body, RtmsMonotonicNowNs());
+      SendApiJson(res, reply.status, reply.body, allowed_origin);
+    });
+  });
+
   app.options("/api/*", [&bridge](auto* res, auto* req) {
-    if (!bridge.disabled_writes.writes_enabled()) {
+    const bool any_post_enabled =
+        bridge.disabled_writes.writes_enabled() ||
+        (bridge.simulation && bridge.sim_ds.configured());
+    if (!any_post_enabled) {
       res->writeStatus("405 Method Not Allowed")
           ->writeHeader("Allow", "GET")
           ->writeHeader("Content-Type", "text/plain; charset=utf-8")

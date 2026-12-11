@@ -70,6 +70,21 @@ def _isolated_env(test_case, namespace):
     return env
 
 
+# talOS/hardware/messages.cc v14 State wire layout (after 40-byte frame header).
+FRAME_HEADER_BYTES = 40
+STATE_COUNTS_OFFSET = FRAME_HEADER_BYTES + 70
+STATE_BASE_BYTES = 78  # 70-byte fixed header + 8 u8 device counts
+MOTOR_SAMPLE_BYTES = 37
+MOTOR_POS_AGE_OFFSET = 23
+MOTOR_VEL_AGE_OFFSET = 26
+SENSOR_SAMPLE_BYTES = 29
+DIGITAL_SAMPLE_BYTES = 3
+
+
+def _unpack_u24(buf, offset):
+    return buf[offset] | (buf[offset + 1] << 8) | (buf[offset + 2] << 16)
+
+
 def _decode_state_build(packet):
     """Return (revision, program, dirty) from a State frame (type 20)."""
     return struct.unpack_from("<QBB", packet, 40 + 56)
@@ -187,10 +202,11 @@ class SimGatewayStartup(unittest.TestCase):
                             continue
                         if struct.unpack_from("<H", packet, 12)[0] != 20:
                             continue
-                        # The State's seven u16 counts after the 40-byte
-                        # frame header: motors, sensors, digital inputs,
-                        # digital outputs, analog inputs, encoders, PWM.
-                        counts = struct.unpack_from("<7H", packet, 40 + 70)
+                        # The State's eight u8 counts after the 40-byte frame
+                        # header: motors, sensors, digital inputs, digital
+                        # outputs, analog inputs, encoders, PWM, LEDs.
+                        counts = struct.unpack_from(
+                            "<8B", packet, STATE_COUNTS_OFFSET)
                         # State's sixth u64 echoes the last clock probe's
                         # send time (talOS/hardware/messages.h).
                         echoed = struct.unpack_from("<Q", packet, 40 + 40)[0]
@@ -207,7 +223,7 @@ class SimGatewayStartup(unittest.TestCase):
                         proc.kill()
                         proc.communicate()
                 self.assertEqual(proc.returncode, 0, stdout + stderr)
-                self.assertEqual(counts, (2, 1, 1, 0, 0, 0, 1),
+                self.assertEqual(counts, (2, 1, 1, 0, 0, 0, 1, 0),
                                  stdout + stderr)
                 self.assertTrue(probe_echoed, stdout + stderr)
 
@@ -348,17 +364,22 @@ class SimGatewayStartup(unittest.TestCase):
                             continue
                         if struct.unpack_from("<H", packet, 12)[0] != 20:
                             continue
-                        # talOS/hardware/messages.cc Encode(State): an 84-byte
-                        # base after the 40-byte frame header, whose counts
-                        # start at 70; 45 bytes per motor; then (id, valid,
-                        # value) per digital input.
+                        # talOS/hardware/messages.cc Encode(State): a 78-byte
+                        # base after the 40-byte frame header, whose u8 counts
+                        # start at 70; 37 bytes per motor; then (id, flags)
+                        # per digital input (bit 0 = valid, bit 1 = value).
                         motors, sensors, digital_inputs = struct.unpack_from(
-                            "<HHH", packet, 40 + 70)
+                            "<BBB", packet, STATE_COUNTS_OFFSET)
                         self.assertEqual((motors, sensors), (1, 0))
-                        offset = 40 + 84 + 45 * motors
-                        inputs = [struct.unpack_from("<H??", packet,
-                                                     offset + 4 * i)
-                                  for i in range(digital_inputs)]
+                        offset = (FRAME_HEADER_BYTES + STATE_BASE_BYTES
+                                  + MOTOR_SAMPLE_BYTES * motors)
+                        inputs = []
+                        for i in range(digital_inputs):
+                            d_id, d_flags = struct.unpack_from(
+                                "<HB", packet,
+                                offset + DIGITAL_SAMPLE_BYTES * i)
+                            inputs.append((d_id, bool(d_flags & 1),
+                                           bool(d_flags & 2)))
                     stdout, stderr = proc.communicate(timeout=5)
                 finally:
                     if proc.poll() is None:
@@ -454,21 +475,23 @@ class SimGatewayStartup(unittest.TestCase):
                         config_id, boot_id, epoch, sample_time_us = (
                             struct.unpack_from("<QQQQ", packet, 40))
                         motors, sensors = struct.unpack_from(
-                            "<HH", packet, 40 + 70)
+                            "<BB", packet, STATE_COUNTS_OFFSET)
                         self.assertEqual((motors, sensors), (8, 1))
                         # Motor index 2 is back_right_drive (id 3, +0.15 duty).
-                        m_off = 40 + 84 + 45 * 2
+                        m_off = (FRAME_HEADER_BYTES + STATE_BASE_BYTES
+                                 + MOTOR_SAMPLE_BYTES * 2)
                         _, _, _, drive_vel_rps = struct.unpack_from(
                             "<HBdd", packet, m_off)
-                        s_off = 40 + 84 + 45 * motors
+                        s_off = (FRAME_HEADER_BYTES + STATE_BASE_BYTES
+                                 + MOTOR_SAMPLE_BYTES * motors)
                         _, _, _, pigeon_vel_rps = struct.unpack_from(
-                            "<HBdd", packet, s_off)
+                            "<HBdf", packet, s_off)
                         if drive_vel_rps > 1.0:
                             observed = (drive_vel_rps, pigeon_vel_rps)
                         cmd_seq += 1
                         payload = bytearray(struct.pack(
-                            "<QQQQHHH", config_id, boot_id, epoch,
-                            sample_time_us, len(motor_demands), 0, 0))
+                            "<QQQQHHHH", config_id, boot_id, epoch,
+                            sample_time_us, len(motor_demands), 0, 0, 0))
                         for motor_id, mode, demand in motor_demands:
                             payload += struct.pack(
                                 "<HBBdd", motor_id, mode, 0, demand, 0.0)
@@ -581,7 +604,7 @@ class SimGatewayStartup(unittest.TestCase):
                          last_cmd_seq) = struct.unpack_from(
                              "<QQQQQ", packet, 40)
                         motors, sensors = struct.unpack_from(
-                            "<HH", packet, 40 + 70)
+                            "<BB", packet, STATE_COUNTS_OFFSET)
                         self.assertEqual((motors, sensors), (5, 1))
                         # Motor order is alphabetical: flywheel(0),
                         # left_drive(1), left_steer(2), right_drive(3),
@@ -589,15 +612,17 @@ class SimGatewayStartup(unittest.TestCase):
                         motor_ids = []
                         motor_vels = []
                         for i in range(motors):
-                            m_off = 40 + 84 + 45 * i
+                            m_off = (FRAME_HEADER_BYTES + STATE_BASE_BYTES
+                                     + MOTOR_SAMPLE_BYTES * i)
                             m_id, _, _, vel_rps = struct.unpack_from(
                                 "<HBdd", packet, m_off)
                             motor_ids.append(m_id)
                             motor_vels.append(vel_rps)
-                        s_off = 40 + 84 + 45 * motors
+                        s_off = (FRAME_HEADER_BYTES + STATE_BASE_BYTES
+                                 + MOTOR_SAMPLE_BYTES * motors)
                         _, _, _, pigeon_vel_rps = struct.unpack_from(
-                            "<HBdd", packet, s_off)
-                        health_off = s_off + 27 * sensors
+                            "<HBdf", packet, s_off)
+                        health_off = s_off + SENSOR_SAMPLE_BYTES * sensors
                         health_valid, battery_v, _ = struct.unpack_from(
                             "<?d?", packet, health_off)
                         self.assertTrue(health_valid)
@@ -625,8 +650,8 @@ class SimGatewayStartup(unittest.TestCase):
                         ]
                         cmd_seq += 1
                         payload = bytearray(struct.pack(
-                            "<QQQQHHH", config_id, boot_id, epoch,
-                            sample_time_us, len(demands), 0, 0))
+                            "<QQQQHHHH", config_id, boot_id, epoch,
+                            sample_time_us, len(demands), 0, 0, 0))
                         for motor_id, mode, demand in demands:
                             payload += struct.pack(
                                 "<HBBdd", motor_id, mode, 0, demand, 0.0)
@@ -903,13 +928,16 @@ class SimGatewayStartup(unittest.TestCase):
                              last_cmd_seq, _, state_seq) = struct.unpack_from(
                                  "<QQQQQQQ", packet, 40)
                             motors, sensors = struct.unpack_from(
-                                "<HH", packet, 40 + 70)
+                                "<BB", packet, STATE_COUNTS_OFFSET)
                             self.assertEqual((motors, sensors), (8, 1))
                             _, _, drive_pos_rot, drive_vel_rps = (
-                                struct.unpack_from("<HBdd", packet, 40 + 84))
-                            s_off = 40 + 84 + 45 * motors
+                                struct.unpack_from(
+                                    "<HBdd", packet,
+                                    FRAME_HEADER_BYTES + STATE_BASE_BYTES))
+                            s_off = (FRAME_HEADER_BYTES + STATE_BASE_BYTES
+                                     + MOTOR_SAMPLE_BYTES * motors)
                             _, s_valid, pigeon_pos_rot, pigeon_vel_rps = (
-                                struct.unpack_from("<HBdd", packet, s_off))
+                                struct.unpack_from("<HBdf", packet, s_off))
                             self.assertEqual(s_valid, 1)
                             states_by_seq[state_seq] = (
                                 sample_time_us, last_cmd_seq, drive_pos_rot,
@@ -930,8 +958,8 @@ class SimGatewayStartup(unittest.TestCase):
                                 break
                             cmd_seq += 1
                             payload = bytearray(struct.pack(
-                                "<QQQQHHH", config_id, boot_id, epoch,
-                                sample_time_us, len(motor_demands), 0, 0))
+                                "<QQQQHHHH", config_id, boot_id, epoch,
+                                sample_time_us, len(motor_demands), 0, 0, 0))
                             for motor_id, mode, demand in motor_demands:
                                 payload += struct.pack(
                                     "<HBBdd", motor_id, mode, 0, demand, 0.0)
@@ -1127,15 +1155,20 @@ class SimGatewayStartup(unittest.TestCase):
                             continue
                         state_builds.add(_decode_state_build(packet))
                         motors, sensors = struct.unpack_from(
-                            "<HH", packet, 40 + 70)
+                            "<BB", packet, STATE_COUNTS_OFFSET)
                         self.assertEqual((motors, sensors), (1, 1))
-                        _, m_valid_byte, m_pos, m_vel, m_volts = (
-                            struct.unpack_from("<HBddd", packet, 40 + 84))
+                        _, m_valid_byte, m_pos, m_vel, m_mv = (
+                            struct.unpack_from(
+                                "<HBddh", packet,
+                                FRAME_HEADER_BYTES + STATE_BASE_BYTES))
+                        m_volts = m_mv / 1000.0
                         m_valid = m_valid_byte == 1
                         if not m_valid:
                             self.assertEqual((m_pos, m_vel, m_volts),
                                              (0.0, 0.0, 0.0))
-                        health_off = 40 + 84 + 45 * motors + 27 * sensors
+                        health_off = (FRAME_HEADER_BYTES + STATE_BASE_BYTES
+                                      + MOTOR_SAMPLE_BYTES * motors
+                                      + SENSOR_SAMPLE_BYTES * sensors)
                         health_valid, battery_v = struct.unpack_from(
                             "<?d", packet, health_off)
                         self.assertTrue(health_valid)
@@ -1213,17 +1246,19 @@ class SimGatewayStartup(unittest.TestCase):
                         if struct.unpack_from("<H", packet, 12)[0] != 20:
                             continue
                         motors, sensors = struct.unpack_from(
-                            "<HH", packet, 40 + 70)
+                            "<BB", packet, STATE_COUNTS_OFFSET)
                         self.assertEqual((motors, sensors), (1, 1))
-                        # MotorSample wire layout: 45 B; position_age_us at +29.
-                        pos_age_us, vel_age_us = struct.unpack_from(
-                            "<II", packet, 40 + 84 + 29)
+                        m_off = FRAME_HEADER_BYTES + STATE_BASE_BYTES
+                        pos_age_us = _unpack_u24(
+                            packet, m_off + MOTOR_POS_AGE_OFFSET)
+                        vel_age_us = _unpack_u24(
+                            packet, m_off + MOTOR_VEL_AGE_OFFSET)
                         motor_ages.append((pos_age_us, vel_age_us))
-                        s_off = 40 + 84 + 45 * motors
+                        s_off = m_off + MOTOR_SAMPLE_BYTES * motors
                         _, _, _, gyro_rps = struct.unpack_from(
-                            "<HBdd", packet, s_off)
+                            "<HBdf", packet, s_off)
                         gyro_rates.append(gyro_rps)
-                        health_off = s_off + 27 * sensors
+                        health_off = s_off + SENSOR_SAMPLE_BYTES * sensors
                         health_valid, battery_v = struct.unpack_from(
                             "<?d", packet, health_off)
                         self.assertTrue(health_valid)

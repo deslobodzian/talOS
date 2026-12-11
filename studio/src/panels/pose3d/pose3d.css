@@ -143,9 +143,25 @@
   cursor: not-allowed;
 }
 
+.pose3d-glb-group {
+  margin-left: auto;
+}
+
+.pose3d-glb-badge {
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--pose3d-ok);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--pose3d-ok);
+  font: 700 11px/1 var(--font-mono);
+  letter-spacing: 0.05em;
+}
+
 .pose3d-file-btn {
   position: relative;
-  margin-left: auto;
 }
 
 .pose3d-sr-only {
@@ -313,6 +329,7 @@
     flex-shrink: 0;
   }
 
+  .pose3d-glb-group,
   .pose3d-file-btn {
     margin-left: 0;
     flex-shrink: 0;

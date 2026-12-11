@@ -41,9 +41,12 @@ HEADERS = ('.h', '.hpp')
 OFF_GRAPH = (
     'controller_processor/rio/',
 ) + (
-    ('talOS/events/os/epoll_poller.cc',)
+    ('talOS/events/os/epoll_poller.cc', 'talOS/simulation/gamepad_linux.cc')
     if sys.platform == 'darwin'
-    else ('talOS/events/os/kqueue_poller.cc',)
+    else (
+        'talOS/events/os/kqueue_poller.cc',
+        'talOS/simulation/gamepad_stub.cc',
+    )
 )
 # A changed header is analyzed through at most this many translation units
 # that include it, nearest includers first.

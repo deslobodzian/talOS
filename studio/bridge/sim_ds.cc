@@ -1,0 +1,518 @@
+#include "studio/bridge/sim_ds.h"
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <charconv>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <nlohmann/json.hpp>
+#include <string>
+#include <string_view>
+#include <utility>
+
+#include "studio/http/bounded_file.h"
+#include "studio/http/scoped_fd.h"
+#include "talOS/driver_station/driver_station.h"
+#include "talOS/driver_station/virtual_ds_wire.h"
+
+namespace studio {
+namespace {
+
+namespace ds = talos::driver_station;
+using json = nlohmann::json;
+
+constexpr std::string_view kGlbMagic = "glTF";
+constexpr int kHttpOk = 200;
+constexpr int kHttpBadRequest = 400;
+constexpr int kHttpMethodNotAllowed = 405;
+constexpr int kHttpInternalError = 500;
+constexpr int kHttpServiceUnavailable = 503;
+
+constexpr int kMinStation = 1;
+constexpr int kMaxStation = 3;
+constexpr std::uint32_t kMaxPortNumber = 65535u;
+constexpr double kMaxAxisMagnitude = 1.001;
+constexpr int kMinPovDeg = 0;
+constexpr int kMaxPovDeg = 359;
+constexpr std::int64_t kNsPerUs = 1'000;
+constexpr double kNsPerMs = 1'000'000.0;
+constexpr std::string_view kVirtualJoystickName = "Studio Virtual DS";
+
+ApiResponse JsonError(int status, std::string_view message) {
+  json doc = json::object();
+  doc["ok"] = false;
+  doc["error"] = std::string{message};
+  return {status, doc.dump()};
+}
+
+std::string_view TrimAsciiWhitespace(std::string_view text) noexcept {
+  while (!text.empty() && (text.front() == ' ' || text.front() == '\t' ||
+                           text.front() == '\r' || text.front() == '\n')) {
+    text.remove_prefix(1);
+  }
+  while (!text.empty() && (text.back() == ' ' || text.back() == '\t' ||
+                           text.back() == '\r' || text.back() == '\n')) {
+    text.remove_suffix(1);
+  }
+  return text;
+}
+
+bool ReadOptionalBool(const json& obj, const char* field, bool& out) {
+  if (!obj.contains(field)) return true;
+  if (!obj[field].is_boolean()) return false;
+  out = obj[field].get<bool>();
+  return true;
+}
+
+bool ReadStrictInt64(const json& value, std::int64_t& out) {
+  if (value.is_boolean()) return false;
+  if (value.is_number_unsigned()) {
+    const auto u = value.get<std::uint64_t>();
+    if (u >
+        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+      return false;
+    }
+    out = static_cast<std::int64_t>(u);
+    return true;
+  }
+  if (value.is_number_integer()) {
+    out = value.get<std::int64_t>();
+    return true;
+  }
+  return false;
+}
+
+bool ReadStrictUint32(const json& value, std::uint32_t& out) {
+  if (value.is_boolean()) return false;
+  if (value.is_number_unsigned()) {
+    const auto u = value.get<std::uint64_t>();
+    if (u > std::numeric_limits<std::uint32_t>::max()) return false;
+    out = static_cast<std::uint32_t>(u);
+    return true;
+  }
+  if (value.is_number_integer()) {
+    const auto s = value.get<std::int64_t>();
+    if (s < 0 || s > std::numeric_limits<std::uint32_t>::max()) return false;
+    out = static_cast<std::uint32_t>(s);
+    return true;
+  }
+  return false;
+}
+
+bool ParseJoysticksArray(const json& joysticks_val, ds::DriverStationData& out,
+                         std::string& error) {
+  if (!joysticks_val.is_array()) {
+    error = "joysticks must be an array";
+    return false;
+  }
+  if (joysticks_val.size() > ds::kMaxJoysticks) {
+    error = "joysticks exceeds maximum of 6 ports";
+    return false;
+  }
+
+  std::array<bool, ds::kMaxJoysticks> seen_port{};
+  for (const auto& entry : joysticks_val) {
+    if (!entry.is_object()) {
+      error = "each joystick entry must be an object";
+      return false;
+    }
+    if (!entry.contains("port")) {
+      error = "joystick entry missing port";
+      return false;
+    }
+    std::int64_t port = -1;
+    if (!ReadStrictInt64(entry["port"], port) || port < 0 ||
+        static_cast<std::size_t>(port) >= ds::kMaxJoysticks) {
+      error = "joystick port must be an integer in 0..5";
+      return false;
+    }
+    const auto port_idx = static_cast<std::size_t>(port);
+    if (seen_port[port_idx]) {
+      error = "duplicate joystick port";
+      return false;
+    }
+    seen_port[port_idx] = true;
+
+    bool connected = false;
+    if (!ReadOptionalBool(entry, "connected", connected)) {
+      error = "joystick connected must be a boolean";
+      return false;
+    }
+
+    ds::JoystickData stick{};
+    stick.connected = connected;
+    if (connected) {
+      stick.button_count = static_cast<std::uint8_t>(ds::kMaxButtons);
+      const std::size_t name_len = std::min<std::size_t>(
+          kVirtualJoystickName.size(), ds::kMaxNameLength - 1);
+      std::memcpy(stick.name, kVirtualJoystickName.data(), name_len);
+      stick.name[name_len] = '\0';
+    }
+
+    if (entry.contains("axes")) {
+      if (!entry["axes"].is_array()) {
+        error = "joystick axes must be an array";
+        return false;
+      }
+      if (entry["axes"].size() > ds::kMaxAxes) {
+        error = "joystick axes exceeds maximum of 12";
+        return false;
+      }
+      std::size_t axis_i = 0;
+      for (const auto& axis_val : entry["axes"]) {
+        if (axis_val.is_boolean() || !axis_val.is_number()) {
+          error = "joystick axis must be a finite number";
+          return false;
+        }
+        const double v = axis_val.get<double>();
+        if (!std::isfinite(v) || std::fabs(v) > kMaxAxisMagnitude) {
+          error = "joystick axis out of range [-1.001, 1.001]";
+          return false;
+        }
+        stick.axes[axis_i++] = static_cast<float>(std::clamp(v, -1.0, 1.0));
+      }
+      stick.axis_count = static_cast<std::uint8_t>(axis_i);
+    }
+
+    if (entry.contains("buttons")) {
+      std::uint32_t buttons = 0;
+      if (!ReadStrictUint32(entry["buttons"], buttons)) {
+        error = "joystick buttons must be a uint32";
+        return false;
+      }
+      stick.buttons = buttons;
+    }
+
+    if (entry.contains("povs")) {
+      if (!entry["povs"].is_array()) {
+        error = "joystick povs must be an array";
+        return false;
+      }
+      if (entry["povs"].size() > ds::kMaxPovs) {
+        error = "joystick povs exceeds maximum of 4";
+        return false;
+      }
+      std::size_t pov_i = 0;
+      for (const auto& pov_val : entry["povs"]) {
+        std::int64_t pov = 0;
+        if (!ReadStrictInt64(pov_val, pov) ||
+            (pov != -1 && (pov < kMinPovDeg || pov > kMaxPovDeg))) {
+          error = "joystick pov must be -1 or integer degrees 0..359";
+          return false;
+        }
+        stick.povs[pov_i++] = static_cast<std::int16_t>(pov);
+      }
+      stick.pov_count = static_cast<std::uint8_t>(pov_i);
+    }
+
+    out.joysticks[port_idx] = stick;
+  }
+  return true;
+}
+
+}  // namespace
+
+bool ParseNonZeroPort(std::string_view text, std::uint16_t& port_out) noexcept {
+  if (text.empty()) return false;
+  std::uint32_t parsed = 0;
+  const auto [end, ec] =
+      std::from_chars(text.data(), text.data() + text.size(), parsed);
+  if (ec != std::errc{} || end != text.data() + text.size() || parsed == 0 ||
+      parsed > kMaxPortNumber) {
+    return false;
+  }
+  port_out = static_cast<std::uint16_t>(parsed);
+  return true;
+}
+
+FieldGlbResult ReadFieldGlb(const std::filesystem::path& path,
+                            std::uintmax_t max_bytes) {
+  if (path.empty() || path.native().find('\0') != std::string::npos) {
+    return {.status = studio::http::BoundedFileStatus::kNotFound};
+  }
+  // Follow symlinks so Bazel runfiles (`bazel-bin/.../*.glb`) work cleanly
+  // while still enforcing S_ISREG, O_CLOEXEC, O_NONBLOCK, and max_bytes.
+  studio::http::BoundedFileResult read = studio::http::ReadBoundedFile(
+      path, max_bytes, {.follow_symlinks = true, .allow_empty = false});
+  if (read.status == studio::http::BoundedFileStatus::kTooLarge) {
+    return {.status = studio::http::BoundedFileStatus::kTooLarge};
+  }
+  if (read.status != studio::http::BoundedFileStatus::kOk) {
+    return {.status = studio::http::BoundedFileStatus::kNotFound};
+  }
+  if (read.body.size() < kMinFieldGlbBytes ||
+      std::string_view{read.body}.substr(0, kGlbMagic.size()) != kGlbMagic) {
+    return {.status = studio::http::BoundedFileStatus::kNotFound};
+  }
+  return {.status = studio::http::BoundedFileStatus::kOk,
+          .body = std::move(read.body)};
+}
+
+bool FieldGlbAvailable(const std::filesystem::path& path,
+                       std::uintmax_t max_bytes) {
+  if (path.empty() || path.native().find('\0') != std::string::npos) {
+    return false;
+  }
+  int raw_fd = -1;
+  do {
+    raw_fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  } while (raw_fd < 0 && errno == EINTR);
+  const studio::http::ScopedFd opened{raw_fd};
+  if (!opened.valid()) return false;
+
+  struct stat sb {};
+  if (::fstat(opened.get(), &sb) != 0 || !S_ISREG(sb.st_mode)) return false;
+  if (sb.st_size < static_cast<off_t>(kMinFieldGlbBytes)) return false;
+  if (static_cast<std::uintmax_t>(sb.st_size) > max_bytes) return false;
+
+  std::array<char, 4> magic{};
+  std::size_t got_total = 0;
+  while (got_total < magic.size()) {
+    const ssize_t got = ::read(opened.get(), magic.data() + got_total,
+                               magic.size() - got_total);
+    if (got < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (got == 0) return false;
+    got_total += static_cast<std::size_t>(got);
+  }
+  return std::string_view{magic.data(), magic.size()} == kGlbMagic;
+}
+
+std::string EnrichCapabilitiesJson(std::string_view base_capabilities_json,
+                                   bool simulation, bool sim_ds_enabled,
+                                   bool field_glb_available) {
+  json doc = json::parse(base_capabilities_json, nullptr, false);
+  if (doc.is_discarded() || !doc.is_object()) {
+    doc = json::object();
+  }
+  doc["simulation"] = json(simulation);
+  doc["sim_ds_enabled"] = json(sim_ds_enabled);
+  doc["field_glb"] = field_glb_available ? json("/field.glb") : json(nullptr);
+  return doc.dump();
+}
+
+void SimDsClient::Configure(const SimDsOptions& options) {
+  sock_.reset();
+  simulation_ = options.simulation;
+  fixed_port_ = options.simulation ? options.port : 0;
+  port_file_ = options.simulation ? options.port_file : std::string{};
+  configured_ = simulation_ && (fixed_port_ > 0 || !port_file_.empty());
+  mode_tracker_ = ds::ModeTracker{};
+  sequence_ = 0;
+  last_sequence_ = 0;
+  has_sent_ = false;
+  last_sent_ns_ = 0;
+}
+
+std::uint16_t SimDsClient::ResolvePort() const {
+  if (!configured_) return 0;
+  if (fixed_port_ > 0) return fixed_port_;
+  if (port_file_.empty()) return 0;
+  const studio::http::BoundedFileResult read = studio::http::ReadBoundedFile(
+      port_file_, kMaxSimDsPortFileBytes,
+      {.follow_symlinks = false, .allow_empty = false});
+  if (read.status != studio::http::BoundedFileStatus::kOk) return 0;
+  std::uint16_t parsed = 0;
+  if (!ParseNonZeroPort(TrimAsciiWhitespace(read.body), parsed)) return 0;
+  return parsed;
+}
+
+bool SimDsClient::EnsureSocket() {
+  if (!configured_) return false;
+  if (sock_.valid()) return true;
+  const int raw = ::socket(AF_INET, SOCK_DGRAM, 0);
+  if (raw < 0) return false;
+  studio::http::ScopedFd candidate{raw};
+  if (::fcntl(candidate.get(), F_SETFD, FD_CLOEXEC) != 0) return false;
+  const int flags = ::fcntl(candidate.get(), F_GETFL, 0);
+  if (flags < 0 || ::fcntl(candidate.get(), F_SETFL, flags | O_NONBLOCK) != 0) {
+    return false;
+  }
+  sock_ = std::move(candidate);
+  return true;
+}
+
+bool SimDsClient::SendDatagram(std::uint16_t port, const std::uint8_t* data,
+                               std::size_t bytes) {
+  if (!configured_ || port == 0 || !EnsureSocket()) return false;
+  sockaddr_in dest{};
+  dest.sin_family = AF_INET;
+  // Strictly hardcoded IPv4 loopback; never configurable to another host.
+  dest.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  dest.sin_port = htons(port);
+  ssize_t sent = -1;
+  do {
+    sent = ::sendto(sock_.get(), data, bytes, 0,
+                    reinterpret_cast<const sockaddr*>(&dest), sizeof(dest));
+  } while (sent < 0 && errno == EINTR);
+  return sent == static_cast<ssize_t>(bytes);
+}
+
+ApiResponse SimDsClient::HandleGetSimDs(std::int64_t now_ns) const {
+  json doc = json::object();
+  doc["simulation"] = json(simulation_);
+  doc["sim_ds_enabled"] = json(configured_);
+  doc["port_ready"] = json(configured_ && ResolvePort() > 0);
+  doc["last_sequence"] = json(last_sequence_);
+  if (has_sent_ && now_ns >= last_sent_ns_) {
+    const double age_ms =
+        static_cast<double>(now_ns - last_sent_ns_) / kNsPerMs;
+    doc["last_sent_age_ms"] = json(age_ms);
+  } else {
+    doc["last_sent_age_ms"] = json(nullptr);
+  }
+  return {kHttpOk, doc.dump()};
+}
+
+ApiResponse SimDsClient::HandlePostSimDs(std::string_view body,
+                                         std::int64_t now_ns) {
+  if (!configured_) {
+    return JsonError(kHttpMethodNotAllowed, "sim virtual DS is not enabled");
+  }
+
+  const json req = json::parse(body, nullptr, false);
+  if (req.is_discarded() || !req.is_object()) {
+    return JsonError(kHttpBadRequest, "request body must be a JSON object");
+  }
+
+  std::string mode = "disabled";
+  if (req.contains("mode")) {
+    if (!req["mode"].is_string()) {
+      return JsonError(kHttpBadRequest, "mode must be a string");
+    }
+    mode = req["mode"].get<std::string>();
+    if (mode != "disabled" && mode != "teleop" && mode != "autonomous" &&
+        mode != "test") {
+      return JsonError(
+          kHttpBadRequest,
+          "mode must be one of disabled, teleop, autonomous, test");
+    }
+  }
+
+  bool enabled = false;
+  bool estop = false;
+  bool clear_estop = false;
+  bool release = false;
+  bool override_joysticks = false;
+  if (!ReadOptionalBool(req, "enabled", enabled) ||
+      !ReadOptionalBool(req, "estop", estop) ||
+      !ReadOptionalBool(req, "clear_estop", clear_estop) ||
+      !ReadOptionalBool(req, "release", release) ||
+      !ReadOptionalBool(req, "override_joysticks", override_joysticks)) {
+    return JsonError(
+        kHttpBadRequest,
+        "enabled, estop, clear_estop, release, and override_joysticks must be "
+        "booleans");
+  }
+
+  std::string alliance = "blue";
+  if (req.contains("alliance")) {
+    if (!req["alliance"].is_string()) {
+      return JsonError(kHttpBadRequest, "alliance must be a string");
+    }
+    alliance = req["alliance"].get<std::string>();
+    if (alliance != "blue" && alliance != "red") {
+      return JsonError(kHttpBadRequest, "alliance must be blue or red");
+    }
+  }
+
+  std::int64_t station = kMinStation;
+  if (req.contains("station")) {
+    if (!ReadStrictInt64(req["station"], station) || station < kMinStation ||
+        station > kMaxStation) {
+      return JsonError(kHttpBadRequest, "station must be an integer in 1..3");
+    }
+  }
+
+  ds::VirtualDsPacket packet{};
+  if (req.contains("joysticks")) {
+    std::string joy_error;
+    if (!ParseJoysticksArray(req["joysticks"], packet.data, joy_error)) {
+      return JsonError(kHttpBadRequest, joy_error);
+    }
+  }
+
+  const std::uint16_t port = ResolvePort();
+  if (port == 0) {
+    return JsonError(kHttpServiceUnavailable,
+                     "sim_gateway virtual DS port not ready");
+  }
+
+  // Disabled mode or E-Stop always forces enabled = false (fail closed).
+  const bool effective_enabled = enabled && mode != "disabled" && !estop;
+  std::uint32_t flags = ds::kDsAttached;
+  if (mode == "teleop") {
+    flags |= ds::kTeleop;
+  } else if (mode == "autonomous") {
+    flags |= ds::kAutonomous;
+  } else if (mode == "test") {
+    flags |= ds::kTest;
+  }
+  if (effective_enabled) flags |= ds::kEnabled;
+  if (estop) flags |= ds::kEStop;
+
+  std::uint16_t control_flags = 0;
+  if (release) control_flags |= ds::kVirtualDsControlRelease;
+  if (clear_estop) control_flags |= ds::kVirtualDsControlClearEStop;
+  if (override_joysticks) {
+    control_flags |= ds::kVirtualDsControlOverrideJoysticks;
+  }
+
+  const std::uint64_t next_seq = sequence_ + 1;
+  packet.sequence = next_seq;
+  packet.control_flags = control_flags;
+  packet.data.sample_time_us =
+      now_ns > 0 ? static_cast<std::uint64_t>(now_ns / kNsPerUs) : 1u;
+  packet.data.fms.flags = flags;
+  packet.data.fms.alliance =
+      (alliance == "red") ? ds::Alliance::kRed : ds::Alliance::kBlue;
+  packet.data.fms.station = static_cast<std::uint8_t>(station);
+  mode_tracker_.Stamp(packet.data);
+
+  std::array<std::uint8_t, ds::kVirtualDsMaxBytes> encoded{};
+  const std::size_t encoded_bytes = ds::EncodeVirtualDs(packet, encoded);
+  if (encoded_bytes == 0) {
+    return JsonError(kHttpInternalError, "failed to encode virtual DS packet");
+  }
+
+  std::uint16_t sent_port = port;
+  bool sent_ok = SendDatagram(sent_port, encoded.data(), encoded_bytes);
+  if (!sent_ok && fixed_port_ == 0 && !port_file_.empty()) {
+    // Re-resolve port file once on send error in case sim_gateway restarted.
+    const std::uint16_t retry_port = ResolvePort();
+    if (retry_port != 0 && retry_port != sent_port) {
+      sent_port = retry_port;
+      sent_ok = SendDatagram(sent_port, encoded.data(), encoded_bytes);
+    }
+  }
+  if (!sent_ok) {
+    return JsonError(kHttpServiceUnavailable,
+                     "failed to send virtual DS datagram");
+  }
+
+  sequence_ = next_seq;
+  last_sequence_ = next_seq;
+  has_sent_ = true;
+  last_sent_ns_ = now_ns;
+
+  json doc = json::object();
+  doc["ok"] = true;
+  doc["sequence"] = json(next_seq);
+  doc["port"] = json(sent_port);
+  return {kHttpOk, doc.dump()};
+}
+
+}  // namespace studio

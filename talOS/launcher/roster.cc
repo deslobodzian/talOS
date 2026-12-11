@@ -543,6 +543,14 @@ bool HasSimulatorSimSceneOutArg(const std::vector<std::string>& args) {
   });
 }
 
+bool HasSimulatorSimDsArg(const std::vector<std::string>& args) {
+  return std::any_of(args.begin(), args.end(), [](const std::string& arg) {
+    return arg == "--sim-ds-port" || arg.starts_with("--sim-ds-port=") ||
+           arg == "--sim-ds-port-file" ||
+           arg.starts_with("--sim-ds-port-file=");
+  });
+}
+
 uint16_t EffectiveStudioHttpPort(const config::RobotConfig& config,
                                  const LauncherOptions& options) {
   return options.studio_http_port.value_or(config.studio.http_port);

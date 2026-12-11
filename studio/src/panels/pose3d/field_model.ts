@@ -260,3 +260,89 @@ export class FieldModelLoader {
     this.owned.clear();
   }
 }
+
+export type FieldGlbFetchFn = (
+    url: string, init?: {cache?: RequestCache; signal?: AbortSignal}) => Promise<Response>;
+
+// Suppresses duplicate primitive static field geometry while a GLB field model
+// is loaded to avoid z-fighting; robot, wheels, cameras, AprilTags, and dynamic
+// game pieces stay visible.
+export function shouldRenderSimFieldScene(
+    layerEnabled: boolean, hasSimScene: boolean, hasGlbModel: boolean): boolean {
+  return layerEnabled && hasSimScene && !hasGlbModel;
+}
+
+// Queries `/api/capabilities` on the connected bridge and returns the same-origin
+// URL for the configured field `.glb`, or null when unconfigured (avoiding any
+// speculative `/field.glb` fetch and zero 404 console errors).
+export async function fetchBridgeFieldGlbUrl(
+    bridgeHttpUrl: string,
+    options?: {fetchFn?: FieldGlbFetchFn; signal?: AbortSignal}): Promise<string|null> {
+  const fetchFn = options?.fetchFn ?? globalThis.fetch;
+  try {
+    const resp = await fetchFn(`${bridgeHttpUrl}/api/capabilities`, {
+      cache: 'no-store',
+      signal: options?.signal
+    });
+    if (!resp.ok) return null;
+    const raw: unknown = await resp.json();
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const fieldGlb = (raw as Record<string, unknown>).field_glb;
+    if (typeof fieldGlb !== 'string' || !fieldGlb.startsWith('/') ||
+        fieldGlb.startsWith('//')) {
+      return null;
+    }
+    return `${bridgeHttpUrl}${fieldGlb}`;
+  } catch {
+    return null;
+  }
+}
+
+// Fetches a bridge-served field `.glb` into a validated `FieldModelSource`
+// suitable for `FieldModelLoader.load()`.
+export async function fetchFieldGlbSource(
+    url: string,
+    options?: {fetchFn?: FieldGlbFetchFn; signal?: AbortSignal}):
+    Promise<FieldModelSource|null> {
+  const fetchFn = options?.fetchFn ?? globalThis.fetch;
+  try {
+    const resp = await fetchFn(url, {cache: 'no-store', signal: options?.signal});
+    if (!resp.ok) return null;
+    const rawLen = resp.headers?.get?.('content-length');
+    if (rawLen) {
+      const declared = Number(rawLen);
+      if (Number.isFinite(declared) && declared > MAX_FIELD_MODEL_BYTES) {
+        return null;
+      }
+    }
+    const buf = await resp.arrayBuffer();
+    if (buf.byteLength === 0 || buf.byteLength > MAX_FIELD_MODEL_BYTES) {
+      return null;
+    }
+    return {
+      size: buf.byteLength,
+      arrayBuffer: async () => buf
+    };
+  } catch {
+    return null;
+  }
+}
+
+// Auto-loads a configured bridge field `.glb` through `FieldModelLoader` when
+// advertised by `/api/capabilities`, skipping `/field.glb` entirely when absent.
+export async function autoLoadBridgeFieldGlb(
+    bridgeHttpUrl: string,
+    loader: Pick<FieldModelLoader, 'load'>,
+    options?: {fetchFn?: FieldGlbFetchFn; signal?: AbortSignal}):
+    Promise<{availableUrl: string|null; loaded: boolean}> {
+  const availableUrl = await fetchBridgeFieldGlbUrl(bridgeHttpUrl, options);
+  if (!availableUrl || options?.signal?.aborted) {
+    return {availableUrl: null, loaded: false};
+  }
+  const source = await fetchFieldGlbSource(availableUrl, options);
+  if (!source || options?.signal?.aborted) {
+    return {availableUrl, loaded: false};
+  }
+  await loader.load(source);
+  return {availableUrl, loaded: true};
+}

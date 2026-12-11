@@ -214,6 +214,12 @@ void Launcher::PrepareLaunch(const NodeSpec& spec,
                   {"--sim-scene-out",
                    options_.output_dir + "/" + std::string{kSimSceneFile}});
     }
+    if (!options_.output_dir.empty() &&
+        !HasSimulatorSimDsArg(options_.sim_gateway_args)) {
+      args.insert(args.end(),
+                  {"--sim-ds-port-file",
+                   options_.output_dir + "/" + std::string{kSimDsPortFile}});
+    }
   } else {
     args.insert(args.end(),
                 {"--session-id", std::to_string(options_.session_id), "--log"});

@@ -282,8 +282,13 @@ void MujocoGatewayExtension::Configure(
     if (!config.simulation.swerve_modules.empty()) {
       throw std::invalid_argument(OwnsChassis("[[simulation.swerve_modules]]"));
     }
-    if (config.simulation.chassis) {
-      throw std::invalid_argument(OwnsChassis("[simulation.chassis]"));
+    // [simulation.chassis] is also read by autonomous (SwerveDynamicModel) and
+    // Studio Auto from robot.toml; accept it and note that MuJoCo's freejoint
+    // model owns simulated chassis dynamics rather than PhysicsSimBackend.
+    if (config.simulation.chassis && options_.log != nullptr) {
+      *options_.log << "sim_gateway: freejoint MuJoCo model owns simulated "
+                       "chassis physics; [simulation.chassis] applies only to "
+                       "controller/planner nodes\n";
     }
     if (options.wheel_radius_error_frac != 0.0) {
       throw std::invalid_argument(OwnsChassis("--wheel-radius-error"));

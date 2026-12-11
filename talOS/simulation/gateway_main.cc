@@ -37,10 +37,12 @@
 #include "talOS/ipc/publisher.h"
 #include "talOS/memory/residency.h"
 #include "talOS/process/process.h"
+#include "talOS/simulation/gamepad.h"
 #include "talOS/simulation/gateway_internal.h"
 #include "talOS/simulation/plant_clock.h"
 #include "talOS/simulation/ports.h"
 #include "talOS/simulation/schedules.h"
+#include "talOS/simulation/virtual_ds.h"
 
 namespace {
 
@@ -214,6 +216,12 @@ int Run(int argc, char** argv,
     const talos::simulation::GatewayPorts ports =
         talos::simulation::ResolveGatewayPorts(robot_config, args.port_flag,
                                                args.remote_port_flag);
+    if (args.sim_ds_port && *args.sim_ds_port != 0 &&
+        (*args.sim_ds_port == ports.listen ||
+         *args.sim_ds_port == ports.send)) {
+      throw std::invalid_argument(
+          "simulator --sim-ds-port must differ from controller ports");
+    }
     args.options.wheel_radius_m = robot_config.simulation.wheel_radius_m *
                                   args.perturbations.wheel_radius_scale;
     const std::string_view start_pose_source =
@@ -304,6 +312,19 @@ int Run(int argc, char** argv,
                                std::to_string(ports.send) + "): " + detail);
     }
     CleanupGuard cleanup{&backend, &endpoint};
+    talos::simulation::GamepadReader gamepad{args.gamepad};
+    talos::simulation::VirtualDsReceiver virtual_ds;
+    if (args.sim_ds_port || args.sim_ds_port_file) {
+      const uint16_t ds_port = args.sim_ds_port.value_or(0);
+      const std::string_view port_file =
+          args.sim_ds_port_file ? std::string_view{*args.sim_ds_port_file}
+                                : std::string_view{};
+      std::string vds_error;
+      if (!virtual_ds.Open(ds_port, port_file, vds_error)) {
+        throw std::runtime_error("cannot open virtual DS receiver: " +
+                                 vds_error);
+      }
+    }
     std::optional<ipc::Publisher<geometry::OdometrySample>> truth_publisher;
     std::optional<ipc::Publisher<sim::ChassisPose>> pose_publisher;
     if (args.physics) {
@@ -358,6 +379,7 @@ int Run(int argc, char** argv,
     ds::Sampler ds_sampler;
     ds::DriverStationData ds_packet;
     ds::DriverStationData driver_station;
+    ds::JoystickData scheduled_joystick0{};
     driver_station.fms.alliance = args.alliance;
     driver_station.boot_id = boot_id;
     std::array<uint8_t, talos::protocol::kMaxPayloadSize> ds_buffer{};
@@ -412,16 +434,24 @@ int Run(int argc, char** argv,
       }
       while (joystick_event < args.joysticks.size() &&
              elapsed >= args.joysticks[joystick_event].start) {
-        driver_station.joysticks[0] = args.joysticks[joystick_event++].joystick;
+        scheduled_joystick0 = args.joysticks[joystick_event++].joystick;
       }
       endpoint.SetSendEnabled(!talos::simulation::ApplyFaults(
           args.faults, elapsed_s, physics_backend));
       const uint64_t now = static_cast<uint64_t>(
           std::max<int64_t>(0, tick_time.nanos()) / kNsPerUs);
       driver_station.sample_time_us = now;
-      driver_station.fms.flags = ds::ShownFlags(
-          args.phases.empty() ? ds::kDsAttached | ds::kEnabled | ds::kTeleop
-                              : args.phases[phase].flags);
+      driver_station.joysticks = {};
+      driver_station.joysticks[0] = scheduled_joystick0;
+      gamepad.Poll(now);
+      const uint8_t gamepad_mask = gamepad.ApplyTo(driver_station.joysticks);
+      const bool has_schedule = !args.phases.empty();
+      const uint32_t schedule_flags = ds::ShownFlags(
+          has_schedule ? args.phases[phase].flags
+                       : ds::kDsAttached | ds::kEnabled | ds::kTeleop);
+      virtual_ds.Poll(now);
+      virtual_ds.ApplyTo(now, has_schedule, schedule_flags, args.alliance,
+                         gamepad_mask, driver_station);
       // Every tick, socket open or not, so a new mode's generation starts on
       // the tick that first sees it.
       ds_sampler.Observe(driver_station.fms.flags, now);
@@ -622,6 +652,7 @@ int Run(int argc, char** argv,
         }
       }
     }
+    virtual_ds.Close();
     cleanup.Release();
     PrintSummary(active_ticks, gateway.snapshot());
     if (analytic_physics) {

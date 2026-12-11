@@ -19,6 +19,9 @@ export interface CapabilitiesResponse {
   tuning_available: boolean;
   save_toml_supported: boolean;
   disabled_gate: DisabledGate;
+  simulation?: boolean;
+  sim_ds_enabled?: boolean;
+  field_glb?: string|null;
 }
 
 export interface StartPose {

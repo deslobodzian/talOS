@@ -24,6 +24,7 @@
 #include "studio/bridge/disabled_writes.h"
 #include "studio/bridge/drive.h"
 #include "studio/bridge/pieces.h"
+#include "studio/bridge/sim_ds.h"
 #include "studio/bridge/system.h"
 #include "studio/bridge/telemetry.h"
 #include "studio/http/bounded_file.h"
@@ -81,6 +82,7 @@ struct BridgeCliOptions {
   std::string declared_path;
   std::string manifest_path;
   std::string sim_scene_path;
+  std::string field_glb_path;
   std::string config_path;
   std::string refusal_file;
   std::string refusal_reason;
@@ -88,6 +90,8 @@ struct BridgeCliOptions {
   std::uint64_t session_id = 0;
   unsigned idle_timeout_s = kIdleTimeoutS;
   bool simulation = false;
+  std::uint16_t sim_ds_port = 0;
+  std::string sim_ds_port_file;
   bool allow_disabled_writes = false;
   std::string config_write_root;
 };
@@ -143,6 +147,7 @@ struct Bridge {
   WakeSchedule schedule;
   PiecesTopic pieces;
   DisabledWritesManager disabled_writes;
+  SimDsClient sim_ds;
   std::uint16_t bound_port = 0;
   bool loopback_listen = false;
   std::string attach_error;

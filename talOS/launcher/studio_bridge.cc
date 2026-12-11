@@ -100,7 +100,15 @@ StudioBridge::StudioBridge(std::size_t index, const NodeSpec& spec,
     if (!options.output_dir.empty()) {
       args_.push_back("--sim-scene");
       args_.push_back(options.output_dir + "/" + std::string{kSimSceneFile});
+      if (options.start_sim_gateway) {
+        args_.push_back("--sim-ds-port-file");
+        args_.push_back(options.output_dir + "/" + std::string{kSimDsPortFile});
+      }
     }
+  }
+  if (!robot_config.studio.field_glb.empty()) {
+    args_.push_back("--field-glb");
+    args_.push_back(robot_config.studio.field_glb);
   }
   if (robot_config.studio.allow_disabled_writes) {
     args_.push_back("--allow-disabled-writes");

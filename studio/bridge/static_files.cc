@@ -27,6 +27,7 @@ std::string_view MimeType(const fs::path& path) {
   if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
   if (ext == ".webp") return "image/webp";
   if (ext == ".wasm") return "application/wasm";
+  if (ext == ".glb") return "model/gltf-binary";
   return "application/octet-stream";
 }
 

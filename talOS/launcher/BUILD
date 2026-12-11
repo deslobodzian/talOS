@@ -1650,6 +1650,35 @@ cc_test(
     ],
 )
 
+# Regression tests for interactive simulation launcher wiring:
+# --sim-ds-port-file handoff between sim_gateway and studio_bridge and
+# [studio].field_glb -> --field-glb forwarding (REQ-DEV-05, REQ-DEV-56,
+# REQ-SAFE-35).
+cc_test(
+    name = "studio_sim_wiring_test",
+    size = "small",
+    srcs = ["studio_sim_wiring_test.cc"],
+    # Spawns shell stubs via Launcher::Run() and StudioBridge::Start(); each
+    # spawn is two fork()s, so macOS sanitizer timing windows do not hold.
+    # Linux sanitizer legs still run this test.
+    tags = [
+        "integration",
+        "no_macos_sanitizer",
+    ],
+    deps = [
+        ":child_output",
+        ":first_exec",
+        ":launcher_lib",
+        ":registry_cleanup",
+        ":roster",
+        ":stop_signal_guard",
+        ":supervision_events",
+        "//talOS/configuration",
+        "//talOS/introspection:describe",
+        "@googletest//:gtest_main",
+    ],
+)
+
 # graph.json's one golden: GraphToJson's output for a fixed graph, held byte
 # for byte here and parsed by //studio:declared_test (REQ-CONTRACT-29).
 cc_test(

@@ -26,9 +26,11 @@ cc_library(
     hdrs = ["gateway_main.h"],
     visibility = ["//talOS/simulation:__subpackages__"],
     deps = [
+        ":gamepad",
         ":plant_clock",
         ":ports",
         ":schedules",
+        ":virtual_ds",
         "//talOS/configuration",
         "//talOS/driver_station",
         "//talOS/driver_station:sampler",
@@ -96,6 +98,54 @@ cc_library(
     name = "ports",
     hdrs = ["ports.h"],
     deps = ["//talOS/configuration"],
+)
+
+# Zero-dependency native USB gamepad reader (<linux/joystick.h> on Linux;
+# safe no-op stub on other platforms; REQ-DEV-05).
+cc_library(
+    name = "gamepad",
+    srcs = select({
+        "@platforms//os:linux": ["gamepad_linux.cc"],
+        "//conditions:default": ["gamepad_stub.cc"],
+    }),
+    hdrs = ["gamepad.h"],
+    deps = ["//talOS/driver_station"],
+)
+
+cc_test(
+    name = "gamepad_test",
+    size = "small",
+    srcs = ["gamepad_test.cc"],
+    deps = [
+        ":gamepad",
+        "//talOS/driver_station",
+        "@googletest//:gtest_main",
+    ],
+)
+
+# Loopback-only (127.0.0.1) Virtual Driver Station UDP receiver with dead-man
+# timeout, latched E-Stop, and native-gamepad arbitration (REQ-DEV-05,
+# REQ-SAFE-35).
+cc_library(
+    name = "virtual_ds",
+    srcs = ["virtual_ds.cc"],
+    hdrs = ["virtual_ds.h"],
+    deps = [
+        "//talOS/driver_station",
+        "//talOS/driver_station:virtual_ds_wire",
+    ],
+)
+
+cc_test(
+    name = "virtual_ds_test",
+    size = "small",
+    srcs = ["virtual_ds_test.cc"],
+    deps = [
+        ":virtual_ds",
+        "//talOS/driver_station",
+        "//talOS/driver_station:virtual_ds_wire",
+        "@googletest//:gtest_main",
+    ],
 )
 
 cc_test(
@@ -206,6 +256,23 @@ py_test(
     env = {"SIM_GATEWAY": "$(rlocationpath :sim_gateway)"},
     legacy_create_init = False,
     deps = ["@rules_python//python/runfiles"],
+)
+
+# Integration: live loopback Virtual-DS UDP input and atomic port-file
+# lifecycle in sim_gateway (REQ-DEV-05, REQ-SAFE-35).
+py_test(
+    name = "sim_gateway_virtual_ds_test",
+    size = "small",
+    srcs = ["sim_gateway_virtual_ds_test.py"],
+    data = [":sim_gateway"],
+    env = {"SIM_GATEWAY": "$(rlocationpath :sim_gateway)"},
+    legacy_create_init = False,
+    tags = ["integration"],
+    deps = [
+        "//talOS/build:udp_ports",
+        "//talOS/memory:shm_name",
+        "@rules_python//python/runfiles",
+    ],
 )
 
 talos_cc_node(

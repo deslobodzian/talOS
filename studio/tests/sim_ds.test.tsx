@@ -1,0 +1,327 @@
+// Unit and SSR tests for Studio's simulation-only Virtual Driver Station
+// (`Sim DS` panel, keyboard & HTML5 Gamepad mappers, POST /api/sim/ds
+// dispatch, and real-robot REQ-SAFE-35 lockout) (REQ-DEV-05, REQ-SAFE-35).
+
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+
+import React from 'react';
+import {renderToStaticMarkup} from 'react-dom/server';
+
+import {
+  buildSimDsPayload,
+  computeKeyboardJoystick,
+  describeRequestedVsActual,
+  isTextInputTarget,
+  mapBrowserGamepad,
+  mapDpadToPov,
+  parseSimCapabilities,
+  parseSimDsStatus,
+  type BrowserGamepadLike,
+} from '../src/data/sim_ds';
+import {createStaticStudio, StudioProvider} from '../src/data/studio';
+import {
+  buildPresetRoot,
+  DEFAULT_PAGES,
+  presetByName,
+} from '../src/layout/presets';
+import {listPanelIds} from '../src/layout/tree';
+import {panelById} from '../src/panels/registry';
+import {
+  postSimDsPayload,
+  simDsPanel,
+  SimDsPanelView,
+  type SimDsViewProps,
+} from '../src/panels/sim_ds';
+
+function baseViewProps(overrides: Partial<SimDsViewProps> = {}): SimDsViewProps {
+  return {
+    bridgeHttpUrl: 'http://127.0.0.1:5800',
+    loading: false,
+    offline: false,
+    simulation: true,
+    simDsEnabled: true,
+    portReady: true,
+    controlling: true,
+    mode: 'teleop',
+    enabled: true,
+    estop: false,
+    alliance: 'blue',
+    station: 1,
+    keyboardEnabled: false,
+    gamepadName: null,
+    axisProfile: 'sim_axis2',
+    overrideJoysticks: false,
+    axes: [0, 0, 0, 0, 0, 0],
+    buttonsMask: 0,
+    virtualButtonsMask: 0,
+    lastSequence: 12,
+    error: '',
+    actual: {mode: 'teleop', enabled: true, alliance: 'Blue'},
+    onSelectMode() {},
+    onToggleEnable() {},
+    onEStop() {},
+    onClearEStop() {},
+    onRelease() {},
+    onSelectAlliance() {},
+    onSelectStation() {},
+    onToggleKeyboard() {},
+    onSelectAxisProfile() {},
+    onVirtualButtonChange() {},
+    ...overrides
+  };
+}
+
+// REQ-DEV-05
+test('computeKeyboardJoystick maps WASD/Arrows, Q/E turn profiles, and buttons 1..8', () => {
+  // sim_axis2: axis 0=Strafe, axis 1=Forward (W=-1), axis 2=Turn (Q=-1, E=+1).
+  const simFwdTurn = computeKeyboardJoystick(
+      new Set(['KeyW', 'KeyD', 'KeyE', 'Digit1', 'Digit8']), 'sim_axis2');
+  assert.deepEqual(simFwdTurn.axes, [1, -1, 1, 0, 0, 0]);
+  assert.equal(simFwdTurn.buttons, (1 << 0) | (1 << 7));
+  assert.deepEqual(simFwdTurn.povs, [-1]);
+
+  // xbox_axis4: axis 4 = Turn (RX), axes 2 & 3 = triggers (0).
+  const xboxTurn = computeKeyboardJoystick(
+      new Set(['ArrowDown', 'ArrowLeft', 'KeyQ', '2']), 'xbox_axis4', 1 << 3);
+  assert.deepEqual(xboxTurn.axes, [-1, 1, 0, 0, -1, 0]);
+  assert.equal(xboxTurn.buttons, (1 << 1) | (1 << 3));
+
+  // Opposing keys cancel cleanly to exact 0 (never -0).
+  const cancelled = computeKeyboardJoystick(
+      new Set(['KeyW', 'KeyS', 'KeyA', 'KeyD', 'KeyQ', 'KeyE']), 'sim_axis2');
+  assert.deepEqual(cancelled.axes, [0, 0, 0, 0, 0, 0]);
+  for (const v of cancelled.axes) assert.ok(!Object.is(v, -0));
+});
+
+// REQ-DEV-05
+test('mapBrowserGamepad maps axis profiles, clamps non-finite values, and decodes D-pad POVs', () => {
+  const buttons = Array.from({length: 16}, () => ({pressed: false, value: 0}));
+  buttons[0] = {pressed: true, value: 1};    // A -> bit 0
+  buttons[5] = {pressed: true, value: 1};    // RB -> bit 5
+  buttons[6] = {pressed: false, value: 0.4}; // LT analog
+  buttons[7] = {pressed: true, value: 0.9};  // RT analog -> bit 7
+  buttons[12] = {pressed: true, value: 1};   // D-pad Up
+  buttons[15] = {pressed: true, value: 1};   // D-pad Right -> POV 45
+
+  const pad: BrowserGamepadLike = {
+    id: 'Generic USB Controller',
+    connected: true,
+    axes: [0.5, -1.5, Number.NaN, -0.25],
+    buttons
+  };
+
+  const simMapped = mapBrowserGamepad(pad, 'sim_axis2');
+  assert.equal(simMapped.connected, true);
+  assert.deepEqual(simMapped.axes, [0.5, -1, 0, -0.25, 0.4, 0.9]);
+  assert.equal(simMapped.buttons, (1 << 0) | (1 << 5) | (1 << 7));
+  assert.deepEqual(simMapped.povs, [45]);
+
+  const xboxMapped = mapBrowserGamepad(pad, 'xbox_axis4');
+  assert.deepEqual(xboxMapped.axes, [0.5, -1, 0.4, 0.9, 0, -0.25]);
+
+  // All cardinal + opposing D-pad POV angles.
+  const makeDpad = (...held: number[]) =>
+      Array.from({length: 16}, (_, i) => ({pressed: held.includes(i)}));
+  assert.equal(mapDpadToPov(makeDpad()), -1);
+  assert.equal(mapDpadToPov(makeDpad(12)), 0);
+  assert.equal(mapDpadToPov(makeDpad(15)), 90);
+  assert.equal(mapDpadToPov(makeDpad(13)), 180);
+  assert.equal(mapDpadToPov(makeDpad(14)), 270);
+  assert.equal(mapDpadToPov(makeDpad(13, 14)), 225);
+  assert.equal(mapDpadToPov(makeDpad(12, 13)), -1);
+
+  // Disconnected or null gamepad returns zeroed disconnected state.
+  assert.equal(mapBrowserGamepad(null).connected, false);
+  assert.deepEqual(mapBrowserGamepad({...pad, connected: false}).axes, [0, 0, 0, 0, 0, 0]);
+});
+
+// REQ-DEV-05, REQ-SAFE-35
+test('buildSimDsPayload enforces fail-closed enable, E-Stop, release, and sanitization', () => {
+  // Disabled mode forces enabled=false.
+  const dis = buildSimDsPayload({mode: 'disabled', enabled: true});
+  assert.equal(dis.enabled, false);
+  assert.equal(dis.alliance, 'blue');
+  assert.equal(dis.station, 1);
+
+  // E-Stop forces enabled=false.
+  const estop = buildSimDsPayload({
+    mode: 'teleop', enabled: true, estop: true, alliance: 'red', station: 3
+  });
+  assert.equal(estop.enabled, false);
+  assert.equal(estop.estop, true);
+  assert.equal(estop.alliance, 'red');
+  assert.equal(estop.station, 3);
+
+  // Release forces enabled=false and override_joysticks=false.
+  const rel = buildSimDsPayload({
+    mode: 'teleop', enabled: true, release: true, overrideJoysticks: true
+  });
+  assert.equal(rel.enabled, false);
+  assert.equal(rel.release, true);
+  assert.equal(rel.override_joysticks, false);
+
+  // Clear E-Stop + joystick clamping and filtering.
+  const cleared = buildSimDsPayload({
+    mode: 'autonomous',
+    enabled: true,
+    clearEstop: true,
+    overrideJoysticks: true,
+    joysticks: [
+      {port: 0, connected: true, axes: [2.0, -3.0, Number.NaN], buttons: 5, povs: [90, 999]},
+      {port: 9, connected: true, axes: [0], buttons: 0, povs: [-1]}
+    ]
+  });
+  assert.equal(cleared.enabled, true);
+  assert.equal(cleared.clear_estop, true);
+  assert.equal(cleared.joysticks.length, 1);
+  assert.deepEqual(cleared.joysticks[0].axes, [1, -1, 0]);
+  assert.deepEqual(cleared.joysticks[0].povs, [90, -1]);
+
+  // Text input guard protects form controls from keyboard capture.
+  assert.equal(isTextInputTarget({tagName: 'INPUT'}), true);
+  assert.equal(isTextInputTarget({tagName: 'textarea'}), true);
+  assert.equal(isTextInputTarget({tagName: 'SELECT'}), true);
+  assert.equal(isTextInputTarget({tagName: 'DIV', isContentEditable: true}), true);
+  assert.equal(isTextInputTarget({tagName: 'BUTTON'}), false);
+  assert.equal(isTextInputTarget(null), false);
+
+  // Response parsers reject malformed payloads and non-relative field_glb URLs.
+  assert.ok(parseSimDsStatus({
+    simulation: true, sim_ds_enabled: true, port_ready: true,
+    last_sequence: 3, last_sent_age_ms: 12.5
+  }));
+  assert.equal(parseSimDsStatus({simulation: true}), null);
+  assert.deepEqual(
+      parseSimCapabilities({simulation: true, sim_ds_enabled: true, field_glb: '/field.glb'}),
+      {simulation: true, sim_ds_enabled: true, field_glb: '/field.glb'});
+  assert.equal(
+      parseSimCapabilities({simulation: false, sim_ds_enabled: false, field_glb: 'https://cdn.example/f.glb'})?.field_glb,
+      null);
+});
+
+// REQ-DEV-05, REQ-SAFE-35
+test('postSimDsPayload dispatches POST /api/sim/ds and classifies 200, 503, 405, and network errors', async () => {
+  const sent: Array<{url: string; init?: RequestInit}> = [];
+  const okFetch: typeof fetch = async (input, init) => {
+    sent.push({url: String(input), init});
+    return new Response(JSON.stringify({ok: true, sequence: 7, port: 44123}), {
+      status: 200,
+      headers: {'Content-Type': 'application/json'}
+    });
+  };
+
+  const payload = buildSimDsPayload({
+    mode: 'teleop', enabled: true, alliance: 'red', station: 2,
+    overrideJoysticks: true,
+    joysticks: [{port: 0, connected: true, axes: [0, -1, 0], buttons: 1, povs: [-1]}]
+  });
+  const ok = await postSimDsPayload('http://127.0.0.1:5800', payload, okFetch);
+  assert.deepEqual(ok, {ok: true, sequence: 7, port: 44123});
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].url, 'http://127.0.0.1:5800/api/sim/ds');
+  assert.equal(sent[0].init?.method, 'POST');
+  assert.deepEqual(JSON.parse(String(sent[0].init?.body)), payload);
+
+  const notReady = await postSimDsPayload(
+      'http://127.0.0.1:5800', payload,
+      async () => new Response(JSON.stringify({ok: false, error: 'port not ready'}), {status: 503}));
+  assert.equal(notReady.ok, false);
+  if (!notReady.ok) {
+    assert.equal(notReady.status, 503);
+    assert.equal(notReady.portNotReady, true);
+  }
+
+  const locked = await postSimDsPayload(
+      'http://127.0.0.1:5800', payload,
+      async () => new Response(JSON.stringify({ok: false, error: 'not enabled'}), {status: 405}));
+  assert.equal(locked.ok, false);
+  if (!locked.ok) assert.equal(locked.status, 405);
+
+  const netErr = await postSimDsPayload(
+      'http://127.0.0.1:5800', payload,
+      async () => { throw new Error('ECONNREFUSED'); });
+  assert.equal(netErr.ok, false);
+  if (!netErr.ok) assert.equal(netErr.status, 0);
+});
+
+// REQ-DEV-05, REQ-SAFE-35
+test('Sim DS panel is registered, Sim preset wires pose3d + sim_ds + robot, and SSR states stay honest', () => {
+  const registered = panelById('sim_ds');
+  assert.ok(registered);
+  assert.equal(registered.category, 'Robot');
+  assert.equal(registered.recorded, false);
+  assert.match(registered.liveOnlyReason ?? '', /^Live-only:/);
+
+  const simPreset = presetByName('Sim');
+  assert.ok(simPreset);
+  assert.deepEqual(listPanelIds(buildPresetRoot(simPreset)), ['pose3d', 'sim_ds', 'robot']);
+  assert.ok(!DEFAULT_PAGES.includes('Sim'));
+
+  // 1. Disconnected / static studio: zero active DS controls.
+  const disconnectedHtml = renderToStaticMarkup(
+      <StudioProvider studio={createStaticStudio()}>
+        <simDsPanel.component config={simDsPanel.defaultConfig} setConfig={() => {}}
+                              instanceId="simds-test"/>
+      </StudioProvider>);
+  assert.match(disconnectedHtml, /SIM ONLY/);
+  assert.match(disconnectedHtml, /DISCONNECTED/);
+  assert.doesNotMatch(disconnectedHtml, /E-STOP|Keyboard Drive|Release to Schedule/);
+
+  // 2. Real robot (!simDsEnabled, simulation=false): explicit REQ-SAFE-35 lockout, ZERO controls.
+  const realRobotHtml = renderToStaticMarkup(
+      <SimDsPanelView {...baseViewProps({
+        simulation: false,
+        simDsEnabled: false,
+        controlling: false,
+        enabled: false
+      })}/>);
+  assert.match(realRobotHtml, /UNAVAILABLE \(REAL ROBOT\)/);
+  assert.match(realRobotHtml, /REQ-SAFE-35/);
+  assert.doesNotMatch(realRobotHtml, /E-STOP|Keyboard Drive|Release to Schedule/);
+
+  // 3. Active simulation teleop with gamepad + Requested vs Actual confirmation.
+  const activeHtml = renderToStaticMarkup(
+      <SimDsPanelView {...baseViewProps({
+        gamepadName: 'Xbox Wireless Controller',
+        keyboardEnabled: true,
+        overrideJoysticks: true,
+        axes: [0.5, -0.75, 0.25, 0, 0, 0],
+        buttonsMask: (1 << 0) | (1 << 2),
+        virtualButtonsMask: 1 << 0
+      })}/>);
+  assert.match(activeHtml, /VIRTUAL DS ACTIVE/);
+  assert.match(activeHtml, /TELEOP · BLUE 1/);
+  assert.match(activeHtml, /TELEOP · BLUE/);
+  assert.match(activeHtml, /Disable/);
+  assert.match(activeHtml, /E-STOP/);
+  assert.match(activeHtml, /Xbox Wireless Controller/);
+  assert.match(activeHtml, /Keyboard Drive: ON/);
+  assert.match(activeHtml, /-0\.75/);
+  assert.match(activeHtml, /Seq #12/);
+
+  // 4. E-Stop latched shows Clear E-Stop and disables Enable button.
+  const estopHtml = renderToStaticMarkup(
+      <SimDsPanelView {...baseViewProps({
+        estop: true,
+        enabled: false,
+        actual: {mode: 'estop', enabled: false, alliance: 'Blue'}
+      })}/>);
+  assert.match(estopHtml, /E-STOP LATCHED/);
+  assert.match(estopHtml, /Clear E-Stop/);
+  assert.match(estopHtml, /<button[^>]*disabled=""[^>]*>Enable<\/button>/);
+
+  // 5. Port not ready (503) surfaces explicit waiting banner.
+  const waitingHtml = renderToStaticMarkup(
+      <SimDsPanelView {...baseViewProps({portReady: false})}/>);
+  assert.match(waitingHtml, /PORT NOT READY/);
+  assert.match(waitingHtml, /Waiting for sim_gateway virtual DS UDP port/);
+
+  // 6. Requested vs Actual mismatch detection.
+  const mismatch = describeRequestedVsActual(
+      true,
+      {mode: 'teleop', enabled: true, estop: false, alliance: 'red', station: 2},
+      {mode: 'disabled', enabled: false, alliance: 'Red'});
+  assert.equal(mismatch.mismatch, true);
+  assert.equal(mismatch.tone, 'warn');
+});

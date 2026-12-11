@@ -18,6 +18,8 @@
 #                            ... and a scripted joystick 0
 #   ./sim.sh --no-rio        use an existing controller (no WPILib, no gateway)
 #   ./sim.sh --sim-gateway   lightweight physics simulator instead of WPILib
+#   ./sim.sh --sim-gateway --gamepad [SPEC]
+#                            native Linux USB gamepad (auto, none, or /dev/input/jsN)
 #   ./sim.sh --no-studio     robot only, no bridge and no browser
 #   ./sim.sh --no-open       Studio without opening a browser
 #   ./sim.sh --sim-gateway --gateway-arg ARG
@@ -51,6 +53,7 @@ DURATION=""
 MODE_SCHEDULE=""
 JOYSTICK_SCHEDULE=""
 ALLIANCE=""
+GAMEPAD=""
 GATEWAY_ARGS=()
 CONFIG=""
 # HTTP port only: defaults to the resolved config's [studio] http_port (else
@@ -101,6 +104,9 @@ Options:
                     --lightweight-sim)
   --gateway-arg ARG forward one argument verbatim to sim_gateway (repeatable;
                     requires --sim-gateway, which always enables --physics)
+  --gamepad [SPEC]  enable native Linux USB gamepad input in sim_gateway
+                    (requires --sim-gateway; SPEC is auto, none, or a device
+                    path such as /dev/input/js0; default: auto)
   --no-open         start Studio but do not open a browser
   --duration-s N    pass --duration-s N to the launcher
   --http-port N     Studio HTTP port (default: config [studio] http_port, else 5800)
@@ -127,6 +133,21 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] || { echo "sim.sh: --gateway-arg needs an argument" >&2; exit 2; }
       GATEWAY_ARGS+=(--sim-gateway-arg "$2")
       shift
+      ;;
+    --gamepad)
+      if [ $# -ge 2 ]; then
+        case "$2" in
+          "") echo "sim.sh: --gamepad needs a non-empty spec" >&2; exit 2 ;;
+          -*) GAMEPAD="auto" ;;
+          *)  GAMEPAD="$2"; shift ;;
+        esac
+      else
+        GAMEPAD="auto"
+      fi
+      ;;
+    --gamepad=*)
+      GAMEPAD="${1#--gamepad=}"
+      [ -n "$GAMEPAD" ] || { echo "sim.sh: --gamepad needs a non-empty spec" >&2; exit 2; }
       ;;
     --no-open)     WANT_OPEN=0 ;;
     --duration-s)
@@ -163,6 +184,13 @@ done
 if [ "${#GATEWAY_ARGS[@]}" -gt 0 ] && [ "$WANT_GATEWAY" != "1" ]; then
   echo "sim.sh: --gateway-arg requires --sim-gateway" >&2
   exit 2
+fi
+if [ -n "$GAMEPAD" ]; then
+  if [ "$WANT_GATEWAY" != "1" ]; then
+    echo "sim.sh: --gamepad requires --sim-gateway" >&2
+    exit 2
+  fi
+  GATEWAY_ARGS+=(--sim-gateway-arg --gamepad --sim-gateway-arg "$GAMEPAD")
 fi
 if [ -n "$MODE_SCHEDULE" ]; then
   if [ "$WANT_GATEWAY" = "1" ]; then

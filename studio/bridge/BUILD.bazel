@@ -165,6 +165,37 @@ cc_test(
     ],
 )
 
+# Simulation-only loopback Virtual Driver Station client and field GLB file
+# reader (REQ-DEV-05, REQ-DEV-42, REQ-SAFE-35).
+cc_library(
+    name = "sim_ds",
+    srcs = ["sim_ds.cc"],
+    hdrs = ["sim_ds.h"],
+    implementation_deps = [
+        "//talOS/driver_station:virtual_ds_wire",
+        "@nlohmann_json//:json",
+    ],
+    deps = [
+        ":disabled_writes",
+        "//studio/http:files",
+        "//talOS/driver_station",
+    ],
+)
+
+cc_test(
+    name = "sim_ds_test",
+    size = "small",
+    srcs = ["sim_ds_test.cc"],
+    deps = [
+        ":sim_ds",
+        ":static_files",
+        "//talOS/driver_station",
+        "//talOS/driver_station:virtual_ds_wire",
+        "@googletest//:gtest_main",
+        "@nlohmann_json//:json",
+    ],
+)
+
 cc_test(
     name = "origin_test",
     size = "small",
@@ -322,6 +353,7 @@ cc_binary(
         ":drive",
         ":origin",
         ":pieces",
+        ":sim_ds",
         ":static_files",
         ":system",
         ":telemetry",

@@ -12,6 +12,28 @@ cc_library(
     deps = [":little_endian"],
 )
 
+# Simulation-only loopback Virtual Driver Station datagram framing
+# (studio_bridge --sim -> sim_gateway, REQ-DEV-05, REQ-SAFE-35).
+cc_library(
+    name = "virtual_ds_wire",
+    hdrs = ["virtual_ds_wire.h"],
+    deps = [
+        ":driver_station",
+        ":little_endian",
+    ],
+)
+
+cc_test(
+    name = "virtual_ds_wire_test",
+    size = "small",
+    srcs = ["virtual_ds_wire_test.cc"],
+    deps = [
+        ":virtual_ds_wire",
+        "//talOS/protocol",
+        "@googletest//:gtest_main",
+    ],
+)
+
 # The bounded little-endian payload cursors this codec and the hardware
 # Command, State and configuration codecs (//talOS/hardware:codecs) derive
 # theirs from. Header only, so the RoboRIO program's GradleRIO build compiles

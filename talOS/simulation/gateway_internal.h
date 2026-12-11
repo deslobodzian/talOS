@@ -12,6 +12,7 @@
 #include "talOS/events/manifest.h"
 #include "talOS/hardware/config.h"
 #include "talOS/hardware/sim_physics.h"
+#include "talOS/simulation/gamepad.h"
 #include "talOS/simulation/gateway_main.h"
 #include "talOS/simulation/schedules.h"
 
@@ -35,6 +36,9 @@ struct GatewayArgs {
   hardware::sim::PhysicsOptions options;
   hardware::sim::PlantPerturbations perturbations;
   std::optional<std::string> sim_scene_out;
+  GamepadConfig gamepad;
+  std::optional<uint16_t> sim_ds_port;
+  std::optional<std::string> sim_ds_port_file;
   // --start-pose's pose; unset, the config's or the default applies.
   std::optional<config::SimulationStartPose> start_pose_flag;
   const char* config_path{nullptr};

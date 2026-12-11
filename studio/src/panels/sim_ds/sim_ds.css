@@ -1,0 +1,692 @@
+/* Simulation-only Virtual Driver Station panel (REQ-DEV-05, REQ-SAFE-35).
+ * Scoped strictly under .simds-root. Uses Studio CSS custom properties
+ * exclusively, tabular numerals on all live readouts, >= 44px touch/click
+ * targets on interactive controls, WCAG AA contrast, and fluid responsiveness
+ * down to 320px / narrow split panes with zero horizontal overflow.
+ */
+
+.simds-root {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--text);
+  overflow-x: hidden;
+  overflow-y: auto;
+  container-type: inline-size;
+  container-name: simds;
+}
+
+.simds-topbar {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-1) var(--space-2);
+  padding: 6px var(--space-2);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+  min-width: 0;
+}
+
+.simds-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.simds-badge,
+.simds-pill {
+  display: inline-flex;
+  align-items: center;
+  font: 700 11px/1.2 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.05em;
+  padding: 3px 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-2);
+  background: var(--surface);
+  color: var(--text-2);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.simds-badge-sim {
+  border-color: var(--info);
+  color: var(--info);
+}
+
+.simds-pill-good {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+
+.simds-pill-warn {
+  border-color: var(--ds-test);
+  color: var(--ds-test);
+}
+
+.simds-pill-bad {
+  border-color: var(--error);
+  color: var(--error);
+}
+
+.simds-pill-neutral {
+  border-color: var(--border-2);
+  color: var(--text-3);
+}
+
+.simds-sync-bar {
+  flex: none;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+  padding: 6px var(--space-2);
+  border-bottom: 1px solid var(--border-soft);
+  background: var(--surface);
+}
+
+.simds-sync-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.simds-sync-label {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.simds-sync-value {
+  font: 600 12px/1.3 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.simds-sync-value.good {
+  color: var(--ok);
+}
+
+.simds-sync-value.warn {
+  color: var(--ds-test);
+}
+
+.simds-sync-value.bad {
+  color: var(--error);
+}
+
+.simds-banner {
+  flex: none;
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--border-soft);
+  background: var(--surface-3);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-2);
+}
+
+.simds-banner-warn {
+  border-left: 3px solid var(--ds-test);
+  color: var(--ds-test);
+}
+
+.simds-banner-error {
+  border-left: 3px solid var(--error);
+  color: var(--error);
+}
+
+.simds-readonly {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: var(--space-2);
+  padding: var(--space-4);
+  max-width: 62ch;
+}
+
+.simds-readonly h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.simds-readonly p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-3);
+}
+
+.simds-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  min-width: 0;
+}
+
+.simds-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  min-width: 0;
+}
+
+.simds-section-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.simds-section-title {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+
+/* Segmented controls (Mode, Alliance, Station) */
+.simds-segmented {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  border: 1px solid var(--border-2);
+  border-radius: var(--radius);
+  overflow: hidden;
+  background: var(--bg);
+}
+
+.simds-seg-btn {
+  min-height: 44px;
+  padding: 0 var(--space-2);
+  border: none;
+  border-right: 1px solid var(--border-2);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background 150ms ease-out, color 150ms ease-out;
+}
+
+.simds-seg-btn:last-child {
+  border-right: none;
+}
+
+.simds-seg-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.simds-seg-btn.active {
+  background: var(--surface-2);
+  color: var(--accent);
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+.simds-seg-btn.active-blue {
+  background: var(--surface-2);
+  color: var(--info);
+  box-shadow: inset 0 -2px 0 var(--info);
+}
+
+.simds-seg-btn.active-red {
+  background: var(--surface-2);
+  color: var(--error);
+  box-shadow: inset 0 -2px 0 var(--error);
+}
+
+/* Primary Enable / E-Stop / Release action row */
+.simds-primary-actions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: var(--space-2);
+}
+
+.simds-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 44px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border-2);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background 150ms ease-out, border-color 150ms ease-out, color 150ms ease-out;
+}
+
+.simds-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--text-3);
+}
+
+.simds-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.simds-btn-enable {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--bg);
+}
+
+.simds-btn-enable.enabled {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 700;
+}
+
+.simds-btn-estop {
+  border: 2px solid var(--error);
+  background: var(--error);
+  color: var(--bg);
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.simds-btn-estop:hover:not(:disabled) {
+  background: var(--warn);
+  border-color: var(--warn);
+  color: var(--bg);
+}
+
+.simds-secondary-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.simds-secondary-actions .simds-btn {
+  flex: 1 1 0;
+  font-size: 12px;
+}
+
+/* Alliance + Station row */
+.simds-alliance-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: var(--space-2);
+}
+
+.simds-field-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.simds-field-label {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+/* Drive Input (Keyboard + Gamepad + Meters) */
+.simds-drive-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.simds-btn-kbd {
+  flex: 0 0 auto;
+  font-size: 12px;
+}
+
+.simds-btn-kbd.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 700;
+}
+
+.simds-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.simds-legend kbd {
+  display: inline-block;
+  padding: 1px 5px;
+  border: 1px solid var(--border-2);
+  border-radius: 3px;
+  background: var(--bg);
+  color: var(--text-2);
+  font: 600 10px/1.3 var(--font-mono);
+}
+
+.simds-gamepad-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+}
+
+.simds-gamepad-status {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 160px;
+}
+
+.simds-gamepad-name {
+  font: 600 12px/1.3 var(--font-mono);
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.simds-gamepad-name.empty {
+  font-family: var(--font-sans);
+  font-weight: 400;
+  color: var(--text-3);
+  white-space: normal;
+}
+
+.simds-profile-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.simds-profile-wrap label {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.simds-profile-wrap select {
+  min-height: 44px;
+  min-width: 0;
+  max-width: 100%;
+  font: 12px var(--font-mono);
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border-2);
+  border-radius: var(--radius-sm);
+  padding: 0 var(--space-2);
+}
+
+/* 6-axis center-zero dual-direction meters */
+.simds-axes-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-1) var(--space-3);
+}
+
+.simds-axis-row {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr) 44px;
+  align-items: center;
+  gap: var(--space-2);
+  font: 11px/1.2 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.simds-axis-label {
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.simds-axis-track {
+  position: relative;
+  height: 10px;
+  border: 1px solid var(--border-2);
+  border-radius: 3px;
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.simds-axis-center {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+  background: var(--border);
+}
+
+.simds-axis-fill {
+  position: absolute;
+  top: 1px;
+  bottom: 1px;
+  background: var(--accent);
+}
+
+.simds-axis-fill.neg {
+  background: var(--info);
+}
+
+.simds-axis-val {
+  text-align: right;
+  color: var(--text-2);
+}
+
+/* 8-button live indicators + 1..6 virtual hold pads */
+.simds-btn-indicators {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.simds-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 1px solid var(--border-2);
+  background: var(--bg);
+  color: var(--muted);
+  font: 600 10px/1 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.simds-dot.pressed {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.simds-hold-pads {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: var(--space-1);
+}
+
+.simds-hold-pad {
+  min-height: 44px;
+  min-width: 0;
+  padding: 0 4px;
+  border: 1px solid var(--border-2);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--text-2);
+  font: 600 12px/1 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  user-select: none;
+  touch-action: manipulation;
+}
+
+.simds-hold-pad:hover {
+  background: var(--surface-hover);
+  border-color: var(--text-3);
+}
+
+.simds-hold-pad.held {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.simds-footer {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-top: 1px solid var(--border-soft);
+  background: var(--surface-2);
+  font: 11px/1.3 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+}
+
+.simds-btn:focus-visible,
+.simds-seg-btn:focus-visible,
+.simds-hold-pad:focus-visible,
+.simds-profile-wrap select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@container simds (max-width: 420px) {
+  .simds-sync-bar,
+  .simds-alliance-row,
+  .simds-axes-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .simds-hold-pads {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@container simds (max-width: 280px) {
+  .simds-segmented {
+    grid-auto-flow: row;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .simds-seg-btn {
+    border-right: none;
+    border-bottom: 1px solid var(--border-2);
+    padding: 0 4px;
+    font-size: 11px;
+  }
+
+  .simds-primary-actions {
+    grid-template-columns: 1fr;
+  }
+
+  .simds-btn,
+  .simds-btn-kbd {
+    white-space: normal;
+    line-height: 1.2;
+    padding: 4px 6px;
+    font-size: 11px;
+  }
+
+  .simds-axis-row {
+    grid-template-columns: 40px minmax(0, 1fr) 38px;
+    gap: 4px;
+  }
+
+  .simds-hold-pads {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 420px) {
+  .simds-sync-bar,
+  .simds-alliance-row,
+  .simds-axes-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .simds-hold-pads {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .simds-btn,
+  .simds-seg-btn,
+  .simds-hold-pad {
+    transition: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .simds-btn,
+  .simds-seg-btn,
+  .simds-hold-pad,
+  .simds-badge,
+  .simds-pill {
+    border: 1px solid ButtonText;
+  }
+  .simds-seg-btn.active,
+  .simds-btn-enable.enabled,
+  .simds-hold-pad.held {
+    outline: 2px solid Highlight;
+  }
+}
