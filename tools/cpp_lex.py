@@ -73,8 +73,9 @@ def _build_line_map(text):
     return line_map
 
 
-def _strip_cpp_impl(text, *, strip_strings=False, splice_continuations=False,
-                    track_lines=False):
+def _strip_cpp_impl(text, *, strip_strings=False, strip_raw_strings=False,
+                    splice_continuations=False, track_lines=False,
+                    collapse_directive_comments=False, errors=None):
     if splice_continuations:
         src, src_lines = splice_cpp_continuations(text)
         if not track_lines:
@@ -87,16 +88,37 @@ def _strip_cpp_impl(text, *, strip_strings=False, splice_continuations=False,
     out_lines = [] if track_lines else None
     i = 0
     n = len(src)
+    at_bol = True
+    in_directive = False
 
     def emit(s, line_no):
+        nonlocal at_bol, in_directive
         out.append(s)
         if out_lines is not None:
             out_lines.extend([line_no] * len(s))
+        if collapse_directive_comments:
+            for ch_e in s:
+                if ch_e == "\n":
+                    at_bol = True
+                    in_directive = False
+                elif at_bol and ch_e not in (" ", "\t"):
+                    in_directive = ch_e == "#"
+                    at_bol = False
 
     def emit_slice(start, end):
-        out.append(src[start:end])
+        nonlocal at_bol, in_directive
+        chunk = src[start:end]
+        out.append(chunk)
         if out_lines is not None:
             out_lines.extend(src_lines[start:end])
+        if collapse_directive_comments:
+            for ch_e in chunk:
+                if ch_e == "\n":
+                    at_bol = True
+                    in_directive = False
+                elif at_bol and ch_e not in (" ", "\t"):
+                    in_directive = ch_e == "#"
+                    at_bol = False
 
     while i < n:
         ch = src[i]
@@ -118,6 +140,7 @@ def _strip_cpp_impl(text, *, strip_strings=False, splice_continuations=False,
             emit("  ", ln) if src_lines is None else (
                 emit(" ", ln), emit(" ", src_lines[i + 1]))
             i += 2
+            closed = False
             while i < n:
                 if src[i] == "*" and i + 1 < n and src[i + 1] == "/":
                     if src_lines is None:
@@ -126,10 +149,16 @@ def _strip_cpp_impl(text, *, strip_strings=False, splice_continuations=False,
                         emit(" ", src_lines[i])
                         emit(" ", src_lines[i + 1])
                     i += 2
+                    closed = True
                     break
-                emit("\n" if src[i] == "\n" else " ",
+                nl_rep = (" " if (collapse_directive_comments and in_directive)
+                          else "\n")
+                emit(nl_rep if src[i] == "\n" else " ",
                      src_lines[i] if src_lines is not None else 0)
                 i += 1
+            if not closed and errors is not None:
+                errors.append((ln, "unterminated-comment",
+                               "unterminated block comment"))
             continue
 
         # Identifier or C++11 prefixed raw string `[u8|u|U|L]R"delim(...)delim"`.
@@ -149,7 +178,7 @@ def _strip_cpp_impl(text, *, strip_strings=False, splice_continuations=False,
                         end = src.find(end_marker, paren + 1)
                         if end != -1:
                             end_idx = end + len(end_marker)
-                            if strip_strings:
+                            if strip_strings or strip_raw_strings:
                                 emit('"', ln)
                                 for k in range(i + 1, end_idx - 1):
                                     emit(
@@ -165,6 +194,11 @@ def _strip_cpp_impl(text, *, strip_strings=False, splice_continuations=False,
                             else:
                                 emit_slice(i, end_idx)
                             i = end_idx
+                            continue
+                        if errors is not None:
+                            errors.append((ln, "unterminated-string",
+                                           "unterminated raw string literal"))
+                            i = n
                             continue
             emit_slice(i, j)
             i = j
@@ -224,13 +258,17 @@ def _strip_cpp_impl(text, *, strip_strings=False, splice_continuations=False,
     return "".join(out), out_lines
 
 
-def strip_cpp_with_lines(text, *, strip_strings=False,
-                         splice_continuations=False):
+def strip_cpp_with_lines(text, *, strip_strings=False, strip_raw_strings=False,
+                         splice_continuations=False,
+                         collapse_directive_comments=False, errors=None):
     """Strips C++ comments (and optionally string/char/raw-string interiors),
-    returning `(stripped_text, line_map)` with 1-based original line numbers."""
+    returning `(stripped_text, line_map)` with 1-based original line numbers.
+    When `errors` (a list) is provided, appends `(line, kind, detail)` tuples
+    for unterminated block comments or raw string literals."""
     return _strip_cpp_impl(
-        text, strip_strings=strip_strings,
-        splice_continuations=splice_continuations, track_lines=True)
+        text, strip_strings=strip_strings, strip_raw_strings=strip_raw_strings,
+        splice_continuations=splice_continuations, track_lines=True,
+        collapse_directive_comments=collapse_directive_comments, errors=errors)
 
 
 def strip_cpp(text, *, strip_strings=False, splice_continuations=False):

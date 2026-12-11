@@ -100,246 +100,72 @@ def c_abi_symbols(files, read):
 
 
 def _literal_string_tuple_names(tree, parents, expr):
-    """When `expr` is a name proven to iterate only literal tuples of strings
-    (directly or through an unmutated constant tuple binding) with no other
-    binding, parameter shadowing, or global/nonlocal mutation in its scope,
-    returns the tuple of those string names; otherwise None."""
+    """Returns a tuple of literal strings when `expr` is a loop/comprehension
+    target iterating directly over a literal tuple of strings or a single-
+    assigned module-level constant tuple of strings; otherwise None."""
     if not isinstance(expr, ast.Name):
         return None
     target_name = expr.id
-
-    mutated_scope_names = set()
+    # Collect single-assigned module-level constant string tuples (excluding
+    # any name mutated or reassigned anywhere in the file).
+    const_tuples, assign_counts = {}, {}
+    mutated = set()
     for node in ast.walk(tree):
         if isinstance(node, (ast.Global, ast.Nonlocal)):
-            mutated_scope_names.update(node.names)
+            mutated.update(node.names)
+        elif isinstance(node, (ast.AugAssign, ast.NamedExpr)):
+            mutated.update(n.id for n in ast.walk(node.target)
+                           if isinstance(n, ast.Name))
+        elif isinstance(node, ast.Delete):
+            for t in node.targets:
+                mutated.update(n.id for n in ast.walk(t)
+                               if isinstance(n, ast.Name))
+        elif isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name):
+                    assign_counts[t.id] = assign_counts.get(t.id, 0) + 1
+    if target_name in mutated:
+        return None
+    for stmt in tree.body:
+        if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)):
+            name = stmt.targets[0].id
+            if (assign_counts.get(name) == 1 and name not in mutated and
+                    isinstance(stmt.value, ast.Tuple) and
+                    all(isinstance(e, ast.Constant) and isinstance(e.value, str)
+                        for e in stmt.value.elts)):
+                const_tuples[name] = tuple(e.value for e in stmt.value.elts)
 
-    def _scope_params(scope):
-        if not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef,
-                                  ast.Lambda)):
-            return set()
-        args = scope.args
-        return {a.arg for a in (args.posonlyargs + args.args + args.kwonlyargs +
-                                [a for a in (args.vararg, args.kwarg) if a])}
-
-    def _iter_scope_nodes(scope):
-        stack = list(ast.iter_child_nodes(scope))
-        while stack:
-            node = stack.pop()
-            yield node
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
-                                 ast.Lambda, ast.ClassDef)):
-                continue
-            if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp,
-                                 ast.GeneratorExp)):
-                for sub in ast.walk(node):
-                    if isinstance(sub, ast.NamedExpr):
-                        yield sub
-                continue
-            stack.extend(ast.iter_child_nodes(node))
-
-    def _bound_names(target):
-        return {sub.id for sub in ast.walk(target) if isinstance(sub, ast.Name)}
-
-    def _class_stmt_index(node, cls):
-        direct = {id(stmt): idx for idx, stmt in enumerate(cls.body)}
-        cur = node
-        while cur is not None:
-            idx = direct.get(id(cur))
-            if idx is not None:
-                return idx
-            if cur is cls:
-                return None
-            cur = parents.get(cur)
+    def resolve_iter(node):
+        if isinstance(node, ast.Tuple) and all(
+                isinstance(e, ast.Constant) and isinstance(e.value, str)
+                for e in node.elts):
+            return tuple(e.value for e in node.elts)
+        if isinstance(node, ast.Name) and node.id in const_tuples:
+            return const_tuples[node.id]
         return None
 
-    def _tuple_strings(node, scope_chain, seen=frozenset()):
-        if isinstance(node, ast.Tuple):
-            if all(isinstance(el, ast.Constant) and isinstance(el.value, str)
-                   for el in node.elts):
-                return tuple(el.value for el in node.elts)
-            return None
-        if not isinstance(node, ast.Name) or node.id in seen:
-            return None
-        name = node.id
-        if name in mutated_scope_names:
-            return None
-        for j, scope in enumerate(scope_chain):
-            if name in _scope_params(scope):
-                return None
-            class_body = None
-            node_stmt_idx = None
-            if isinstance(scope, ast.ClassDef):
-                # Class-body statements execute sequentially and fall back to
-                # enclosing scopes if a binding has not run yet (a later
-                # statement, a conditional branch, or after `del`). Accept
-                # class bindings only when every binding of `name` in the class
-                # body is an unconditional top-level statement strictly before
-                # `node`.
-                node_stmt_idx = _class_stmt_index(node, scope)
-                if node_stmt_idx is None:
-                    return None
-                class_body = {id(s): idx for idx, s in enumerate(scope.body)}
-            rhs_list = []
-            has_other = False
-            for st in _iter_scope_nodes(scope):
-                if isinstance(st, ast.Assign):
-                    matching = [t for t in st.targets
-                                if name in _bound_names(t)]
-                    if matching:
-                        if (class_body is not None and
-                                (id(st) not in class_body or
-                                 class_body[id(st)] >= node_stmt_idx)):
-                            has_other = True
-                        elif all(isinstance(t, ast.Name) and t.id == name
-                                 for t in matching):
-                            rhs_list.append(st.value)
-                        else:
-                            has_other = True
-                elif isinstance(st, ast.AnnAssign):
-                    if name in _bound_names(st.target):
-                        if (class_body is not None and
-                                (id(st) not in class_body or
-                                 class_body[id(st)] >= node_stmt_idx)):
-                            has_other = True
-                        elif (isinstance(st.target, ast.Name) and
-                                st.target.id == name and
-                                st.value is not None):
-                            rhs_list.append(st.value)
-                        else:
-                            has_other = True
-                elif isinstance(st, ast.Delete):
-                    if any(isinstance(t, ast.Name) and t.id == name
-                           for t in st.targets):
-                        has_other = True
-                elif isinstance(st, (ast.AugAssign, ast.NamedExpr)):
-                    if name in _bound_names(st.target):
-                        has_other = True
-                elif isinstance(st, (ast.For, ast.AsyncFor)):
-                    if name in _bound_names(st.target):
-                        has_other = True
-                elif isinstance(st, ast.withitem) and st.optional_vars:
-                    if name in _bound_names(st.optional_vars):
-                        has_other = True
-                elif isinstance(st, ast.ExceptHandler) and st.name == name:
-                    has_other = True
-                elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef,
-                                     ast.ClassDef)) and st.name == name:
-                    has_other = True
-                elif isinstance(st, (ast.Import, ast.ImportFrom)):
-                    if any((a.asname or a.name.split(".")[0]) == name
-                           for a in st.names):
-                        has_other = True
-                elif isinstance(st, ast.Match):
-                    for case in st.cases:
-                        for sub in ast.walk(case.pattern):
-                            if getattr(sub, "name", None) == name or (
-                                    getattr(sub, "rest", None) == name):
-                                has_other = True
-            if has_other:
-                return None
-            if rhs_list:
-                out = []
-                for rhs in rhs_list:
-                    resolved = _tuple_strings(rhs, scope_chain[j:],
-                                              seen | {name})
-                    if resolved is None:
-                        return None
-                    out.extend(resolved)
-                return tuple(out)
-        return None
-
-    scope_chain = []
     cur = expr
-    enclosing_comp = None
     while cur in parents:
         cur = parents[cur]
-        if (enclosing_comp is None and
-                isinstance(cur, (ast.ListComp, ast.SetComp, ast.DictComp,
-                                 ast.GeneratorExp))):
-            if any(target_name in _bound_names(g.target)
-                   for g in cur.generators):
-                enclosing_comp = cur
+        if isinstance(cur, (ast.ListComp, ast.SetComp, ast.DictComp,
+                            ast.GeneratorExp)):
+            for gen in cur.generators:
+                if isinstance(gen.target, ast.Name) and gen.target.id == target_name:
+                    return resolve_iter(gen.iter)
+        elif isinstance(cur, (ast.For, ast.AsyncFor)):
+            if isinstance(cur.target, ast.Name) and cur.target.id == target_name:
+                return resolve_iter(cur.iter)
         elif isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef,
-                              ast.Lambda, ast.Module)):
-            scope_chain.append(cur)
-        elif isinstance(cur, ast.ClassDef) and not scope_chain:
-            # PEP 227: a class body is never an enclosing lexical scope for
-            # functions, lambdas, or nested classes defined inside it.
-            scope_chain.append(cur)
-    if not scope_chain or scope_chain[-1] is not tree:
-        scope_chain.append(tree)
-
-    if enclosing_comp is not None:
-        if any(isinstance(sub, ast.NamedExpr) and
-               target_name in _bound_names(sub.target)
-               for sub in ast.walk(enclosing_comp)):
-            return None
-        out = []
-        non_class_scopes = [s for s in scope_chain
-                            if not isinstance(s, ast.ClassDef)]
-        for gen_idx, g in enumerate(enclosing_comp.generators):
-            if target_name not in _bound_names(g.target):
-                continue
-            if not (isinstance(g.target, ast.Name) and
-                    g.target.id == target_name):
+                              ast.Lambda)):
+            args = cur.args
+            params = {a.arg for a in (args.posonlyargs + args.args + args.kwonlyargs +
+                                      [x for x in (args.vararg, args.kwarg) if x])}
+            if target_name in params:
                 return None
-            # Only the outermost generator's iter evaluates in a class body.
-            gen_scopes = scope_chain if gen_idx == 0 else non_class_scopes
-            resolved = _tuple_strings(g.iter, gen_scopes)
-            if resolved is None:
-                return None
-            out.extend(resolved)
-        return tuple(out)
-
-    if target_name in mutated_scope_names:
-        return None
-    for idx, scope in enumerate(scope_chain):
-        if target_name in _scope_params(scope):
-            return None
-        iters = []
-        has_other = False
-        for st in _iter_scope_nodes(scope):
-            if isinstance(st, (ast.For, ast.AsyncFor)):
-                if target_name in _bound_names(st.target):
-                    if (isinstance(st.target, ast.Name) and
-                            st.target.id == target_name):
-                        iters.append(st.iter)
-                    else:
-                        has_other = True
-            elif isinstance(st, ast.Assign):
-                if any(target_name in _bound_names(t) for t in st.targets):
-                    has_other = True
-            elif isinstance(st, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
-                if target_name in _bound_names(st.target):
-                    has_other = True
-            elif isinstance(st, ast.withitem) and st.optional_vars:
-                if target_name in _bound_names(st.optional_vars):
-                    has_other = True
-            elif isinstance(st, ast.ExceptHandler) and st.name == target_name:
-                has_other = True
-            elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef,
-                                 ast.ClassDef)) and st.name == target_name:
-                has_other = True
-            elif isinstance(st, (ast.Import, ast.ImportFrom)):
-                if any((a.asname or a.name.split(".")[0]) == target_name
-                       for a in st.names):
-                    has_other = True
-            elif isinstance(st, ast.Match):
-                for case in st.cases:
-                    for sub in ast.walk(case.pattern):
-                        if getattr(sub, "name", None) == target_name or (
-                                getattr(sub, "rest", None) == target_name):
-                            has_other = True
-        if has_other:
-            return None
-        if iters:
-            out = []
-            for it in iters:
-                resolved = _tuple_strings(it, scope_chain[idx:])
-                if resolved is None:
-                    return None
-                out.extend(resolved)
-            return tuple(out)
+            break
+        elif isinstance(cur, ast.ClassDef):
+            break
     return None
 
 

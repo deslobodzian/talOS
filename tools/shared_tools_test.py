@@ -255,6 +255,63 @@ class BuildAstEvalTest(unittest.TestCase):
             "pkg/a.cc",
         )
 
+    # REQ-DEV-45, REQ-DEV-46
+    def test_unified_parse_build_rules_eval_strings_and_glob_match(self):
+        self.assertEqual(
+            build_ast_eval.glob_match(
+                ["**/*.cc"], exclude=["**/skip_*.cc"],
+                package_files=["a.cc", "sub/b.cc", "sub/skip_c.cc", "d.h"],
+            ),
+            ["a.cc", "sub/b.cc"],
+        )
+        env = {"COMMON": ast.parse('["a", "b"]', mode="eval").body}
+        expr = ast.parse(
+            'COMMON + select({"//c:x": ["x", "shared"], "//conditions:default": ["y", "shared"]})',
+            mode="eval",
+        ).body
+        self.assertIsNone(build_ast_eval.eval_strings(expr, env, mode="exact"))
+        self.assertEqual(
+            build_ast_eval.eval_strings(expr, env, mode="union"),
+            ({"a", "b", "x", "y", "shared"}, True),
+        )
+        self.assertEqual(
+            build_ast_eval.eval_strings(expr, env, mode="intersection"),
+            {"a", "b", "shared"},
+        )
+        rules = build_ast_eval.parse_build_rules(
+            "pkg/BUILD",
+            'load("@rules_cc//cc:defs.bzl", my_test = "cc_test")\n'
+            'NAMES = ["one", "two"]\n'
+            '[my_test(name = n + "_test", srcs = glob(["*.cc"])) for n in NAMES]\n',
+            package_files=["x.cc", "y.h"],
+        )
+        self.assertEqual(len(rules), 2)
+        self.assertEqual([r.kind for r in rules], ["cc_test", "cc_test"])
+        self.assertEqual([r.label for r in rules], ["//pkg:one_test", "//pkg:two_test"])
+        self.assertEqual(rules[0].attrs["srcs"], ["x.cc"])
+
+    # REQ-DEV-45, REQ-DEV-46
+    def test_container_alias_and_subscript_mutations_invalidate_source_binding(self):
+        cases = (
+            ("alias_append", 'T = ["fast"]\nA = T\nA.append("x")\n', "T"),
+            ("alias_subscript", 'T = ["fast"]\nA = T\nA[0] = "x"\n', "T"),
+            ("orig_append_via_alias", 'T = []\nA = T\nT.append("x")\n', "A"),
+            ("alias_aug_assign", 'T = ["fast"]\nA = T\nA += ["x"]\n', "T"),
+            ("contained_item", 'T = ["fast"]\nB = [T]\nI = B[0]\nI.append("x")\n', "T"),
+            ("binop_container", 'T = ["fast"]\nB = [T] + []\nB[0].append("x")\n', "T"),
+            ("post_insert_dict", 'T = ["fast"]\nB = {}\nB["k"] = T\nB["k"].append("x")\n', "T"),
+            ("post_insert_list", 'T = ["fast"]\nB = []\nB.append(T)\nB[0].append("x")\n', "T"),
+            ("ifexp_alias", 'T = ["fast"]\nA = T if True else ["fast"]\nA.append("x")\n', "T"),
+            ("dict_call_container", 'T = ["fast"]\nB = dict(k=T)\nB["k"].append("x")\n', "T"),
+        )
+        for name, code, check_var in cases:
+            with self.subTest(case=name):
+                state = build_ast_eval.BuildEvalState()
+                build_ast_eval.walk_statements(ast.parse(code).body, state)
+                self.assertIsInstance(
+                    state.bindings[check_var], build_ast_eval.Unresolvable, name
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -397,6 +397,7 @@ py_library(
         "node_matrix/py_analysis.py",
     ],
     deps = [
+        ":build_ast_eval",
         ":cpp_lex",
         ":layers_lib",
         ":trace_lib",
@@ -487,6 +488,7 @@ py_library(
     deps = [
         ":bazel_query",
         ":build_ast_eval",
+        ":cpp_lex",
         ":git_workspace",
     ],
 )
@@ -742,6 +744,7 @@ py_library(
     ],
     deps = [
         ":build_ast_eval",
+        ":cpp_lex",
         ":git_workspace",
     ],
 )
@@ -1242,6 +1245,7 @@ py_test(
     name = "run_rio_clang_tidy_test",
     size = "small",
     srcs = [
+        "run_clang_tidy.py",
         "run_rio_clang_tidy.py",
         "run_rio_clang_tidy_test.py",
     ],

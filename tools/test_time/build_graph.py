@@ -6,9 +6,7 @@ lane claims (`fast`, `heavy`, `integration`, `e2e`, `perf`, `soak`, `gradle`,
 `script`) against every test rule that compiles or imports a file.
 """
 
-import ast
 import os
-import re
 
 from .. import build_ast_eval as _build_ast_eval
 from ..trace_lib.build_ast import rule_lane as _rule_lane
@@ -53,141 +51,12 @@ def claimed_lane(reason):
     return word if word in LANES + OUTSIDE_BAZEL else None
 
 
-class Unknown:
-    """A BUILD value the lint cannot read, and why."""
-
-    def __init__(self, why):
-        self.why = why
+Unknown = _build_ast_eval.Unknown
+Select = _build_ast_eval.Select
 
 
-class Select:
-    """A `select()`: every branch's value, any of which a build may take."""
-
-    def __init__(self, branches):
-        self.branches = branches
-
-
-def _glob(patterns, exclude, package_files):
-    """The files of a package (`package_files`, paths relative to it, no
-    subpackage's) a Bazel glob matches: `*` within a segment, `**` across
-    any number of them."""
-
-    def regex(pattern):
-        segments = pattern.split("/")
-        out = ""
-        for i, segment in enumerate(segments):
-            last = i == len(segments) - 1
-            if segment == "**":
-                out += "(?:[^/]+/)*" + ("[^/]+" if last else "")
-            else:
-                out += (re.escape(segment).replace(r"\*", "[^/]*") +
-                        ("" if last else "/"))
-        return re.compile(out + "$")
-
-    include = [regex(p) for p in patterns]
-    excluded = [regex(p) for p in exclude]
-    return [f for f in sorted(package_files)
-            if any(r.match(f) for r in include) and
-            not any(r.match(f) for r in excluded)]
-
-
-def _add(left, right):
-    if isinstance(left, Unknown):
-        return left
-    if isinstance(right, Unknown):
-        return right
-    if isinstance(left, Select):
-        return Select([_add(b, right) for b in left.branches])
-    if isinstance(right, Select):
-        return Select([_add(left, b) for b in right.branches])
-    if isinstance(left, list) and isinstance(right, list):
-        return left + right
-    if isinstance(left, str) and isinstance(right, str):
-        return left + right
-    return Unknown("a `+` the lint cannot add")
-
-
-def _eval(node, env, package_files):
-    """The value of a BUILD expression: constants, lists, dicts, the file's
-    own names, `+`, `select()`, `glob()` over the tracked files, a dict's
-    `get`, `items`, `keys` and `values`; anything else is Unknown."""
-    if isinstance(node, ast.Constant):
-        return node.value
-    if isinstance(node, (ast.List, ast.Tuple)):
-        items = [_eval(e, env, package_files) for e in node.elts]
-        for item in items:
-            if isinstance(item, Unknown):
-                return item
-            if isinstance(item, Select):
-                return Unknown("a select() inside a list")
-        return items
-    if isinstance(node, ast.Dict):
-        if any(k is None for k in node.keys):
-            return Unknown("a `**` in a dict")
-        keys = [_eval(k, env, package_files) for k in node.keys]
-        values = [_eval(v, env, package_files) for v in node.values]
-        for item in keys + values:
-            if isinstance(item, (Unknown, Select)):
-                return Unknown("a dict holding a value the lint cannot read")
-        if not all(isinstance(k, (str, int, bool)) for k in keys):
-            return Unknown("a dict with a key the lint cannot read")
-        return dict(zip(keys, values))
-    if isinstance(node, ast.Name):
-        return env.get(node.id, Unknown(f"`{node.id}`, a name the file does "
-                                        f"not define"))
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        return _add(_eval(node.left, env, package_files),
-                    _eval(node.right, env, package_files))
-    if isinstance(node, ast.Call):
-        func = node.func
-        args = [_eval(a, env, package_files) for a in node.args]
-        kws = {kw.arg: _eval(kw.value, env, package_files)
-               for kw in node.keywords if kw.arg}
-        if any(kw.arg is None for kw in node.keywords) or any(
-                isinstance(v, (Unknown, Select))
-                for v in args + list(kws.values())):
-            return Unknown(f"`{ast.unparse(func)}()` of a value the lint "
-                           f"cannot read")
-        if isinstance(func, ast.Name) and func.id == "select" and args:
-            if isinstance(args[0], dict):
-                return Select(list(args[0].values()))
-        if (isinstance(func, ast.Name) and func.id == "glob" and
-                package_files is not None and args and
-                isinstance(args[0], list) and
-                all(isinstance(p, str) for p in args[0]) and
-                set(kws) <= {"exclude", "allow_empty"} and
-                all(isinstance(p, str) for p in kws.get("exclude", []))):
-            return _glob(args[0], kws.get("exclude", []), package_files)
-        if isinstance(func, ast.Attribute) and not kws:
-            obj = _eval(func.value, env, package_files)
-            if isinstance(obj, dict):
-                if func.attr == "items" and not args:
-                    return [[k, v] for k, v in obj.items()]
-                if func.attr == "keys" and not args:
-                    return list(obj)
-                if func.attr == "values" and not args:
-                    return list(obj.values())
-                if (func.attr == "get" and 1 <= len(args) <= 2 and
-                        isinstance(args[0], (str, int, bool))):
-                    return obj.get(args[0], args[1] if len(args) == 2 else
-                                   None)
-        return Unknown(f"`{ast.unparse(func)}()`")
-    return Unknown(f"`{ast.unparse(node)}`")
-
-
-class Rule:
+class Rule(_build_ast_eval.BuildRule):
     """One rule a BUILD file instantiates, its attributes evaluated."""
-
-    def __init__(self, kind, package, attrs, splat=False, why=None):
-        self.kind = kind
-        self.package = package
-        self.attrs = attrs
-        self.splat = splat
-        # Set when the rule's attributes could not be read at all (a
-        # comprehension over a value the lint cannot read).
-        self.why = why
-        name = attrs.get("name")
-        self.label = f"//{package}:{name if isinstance(name, str) else '?'}"
 
     @property
     def is_test(self):
@@ -309,95 +178,8 @@ def _label_path(value, package):
 
 
 def _rules_of_build(path, text, package_files):
-    """The rules a BUILD file instantiates, at its top level or in a
-    comprehension over its own literals, or None when it does not parse."""
-    package = os.path.dirname(path)
-    try:
-        tree = ast.parse(text.removeprefix("\ufeff"))
-    except SyntaxError:
-        return None
-    env, kinds, rules = {}, {}, []
-
-    def kind_of(func):
-        if isinstance(func, ast.Name):
-            return kinds.get(func.id, func.id)
-        if isinstance(func, ast.Attribute):
-            return func.attr
-        return "?"
-
-    def rule(call, scope):
-        attrs = {kw.arg: _eval(kw.value, scope, package_files)
-                 for kw in call.keywords if kw.arg}
-        return Rule(kind_of(call.func), package, attrs,
-                    splat=any(kw.arg is None for kw in call.keywords))
-
-    for stmt in tree.body:
-        value = getattr(stmt, "value", None)
-        if (isinstance(stmt, ast.Expr) and isinstance(value, ast.Call) and
-                isinstance(value.func, ast.Name) and value.func.id == "load"):
-            for arg in value.args[1:]:
-                if isinstance(arg, ast.Constant):
-                    env[arg.value] = Unknown(f"`{arg.value}`, loaded from a "
-                                             f".bzl file")
-                    kinds[arg.value] = arg.value
-            for kw in value.keywords:
-                if kw.arg and isinstance(kw.value, ast.Constant):
-                    env[kw.arg] = Unknown(f"`{kw.arg}`, loaded from a .bzl "
-                                          f"file")
-                    kinds[kw.arg] = kw.value.value
-        elif (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and
-              isinstance(stmt.targets[0], ast.Name)):
-            env[stmt.targets[0].id] = _eval(value, env, package_files)
-        elif isinstance(stmt, ast.Expr) and isinstance(value, ast.Call):
-            rules.append(rule(value, env))
-        elif (isinstance(stmt, ast.Expr) and
-              isinstance(value, ast.ListComp) and
-              isinstance(value.elt, ast.Call)):
-            rules.extend(_comprehension(value, env, package_files, rule,
-                                        kind_of, package))
-    return rules
-
-
-def _comprehension(comp, env, package_files, rule, kind_of, package):
-    """One rule per binding of a comprehension over a value the file
-    defines; one unreadable rule when its iteration cannot be read."""
-
-    def unreadable(why):
-        return [Rule(kind_of(comp.elt.func), package, {},
-                     why=f"a comprehension over {why}")]
-
-    if len(comp.generators) != 1 or comp.generators[0].is_async:
-        return unreadable("more than one `for`")
-    gen = comp.generators[0]
-    items = _eval(gen.iter, env, package_files)
-    if not isinstance(items, list):
-        return unreadable(items.why if isinstance(items, Unknown) else
-                          "a value that is not a list")
-    if isinstance(gen.target, ast.Name):
-        names = [gen.target.id]
-    elif (isinstance(gen.target, ast.Tuple) and
-          all(isinstance(e, ast.Name) for e in gen.target.elts)):
-        names = [e.id for e in gen.target.elts]
-    else:
-        return unreadable("a target the lint cannot bind")
-    rules = []
-    for item in items:
-        if len(names) == 1:
-            values = [item]
-        elif isinstance(item, list) and len(item) == len(names):
-            values = item
-        else:
-            return unreadable("items that do not unpack")
-        scope = {**env, **dict(zip(names, values))}
-        keep = True
-        for condition in gen.ifs:
-            result = _eval(condition, scope, package_files)
-            if isinstance(result, (Unknown, Select)):
-                return unreadable("a condition the lint cannot read")
-            keep = keep and bool(result)
-        if keep:
-            rules.append(rule(comp.elt, scope))
-    return rules
+    return _build_ast_eval.parse_build_rules(
+        path, text, package_files=package_files, rule_cls=Rule)
 
 
 class BuildGraph:

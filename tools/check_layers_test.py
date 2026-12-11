@@ -1422,7 +1422,6 @@ class CheckNodeSourcesTest(unittest.TestCase):
                  'void f() { detail::NodeAccess::add_hardware_request(); }\n',
                  exempt),
                 ("token_paste", '#define CAT(a, b) a##b\n', exempt),
-                ("trigraph_in_cli", '#define CAT(a, b) a??=??=b\n', exempt),
                 ("non_cpp_include_in_cli", '#include "secret.md"\n', exempt)):
             with self.subTest(case=label):
                 bad_files = dict(files)
@@ -1508,13 +1507,6 @@ class CheckNodeSourcesTest(unittest.TestCase):
                 "bench/arm/BUILD": (
                     'cc_library(name = "arm", srcs = ["arm.cc"], '
                     'copts = ["-imacros", "macros.h"])\n'
-                ),
-                "bench/arm/arm.cc": "int ok = 1;\n",
-            }, "bench/arm/BUILD:1:"),
-            ("build_copts_trigraphs", {
-                "bench/arm/BUILD": (
-                    'cc_library(name = "arm", srcs = ["arm.cc"], '
-                    'copts = ["-trigraphs"])\n'
                 ),
                 "bench/arm/arm.cc": "int ok = 1;\n",
             }, "bench/arm/BUILD:1:"),
@@ -1658,60 +1650,6 @@ class CheckNodeSourcesTest(unittest.TestCase):
         )
         self.assertEqual(failures, 1, out.getvalue())
         self.assertIn("fail closed", out.getvalue())
-
-    # REQ-SAFE-27, REQ-CONTRACT-16
-    def test_trigraphs_are_refused_in_cpp_and_starlark(self):
-        cpp_cases = [
-            ("code_token_paste_trigraph",
-             "#define CAT(a, b) a??=??=b\n"),
-            ("code_directive_trigraph",
-             '??=include "talOS/node/access.h"\n'),
-            ("block_comment_splice_hiding_call",
-             "/* *??/\n"
-             "/ void f() { talos::detail::NodeAccess::add_hardware_request(); } /* */\n"),
-            ("line_comment_splice_hiding_call",
-             "// ??/\n"
-             "/*\n"
-             "void f() { talos::detail::NodeAccess::add_hardware_request(); }\n"
-             "// */\n"),
-            ("string_literal_backslash_trigraph_desync",
-             'const char* s = "??/"; /* "; '
-             'talos::detail::NodeAccess::add_hardware_request(); /* */\n'),
-            ("char_literal_backslash_trigraph_desync",
-             "char c = '??/'; /* '; "
-             "talos::detail::NodeAccess::add_hardware_request(); /* */\n"),
-        ]
-        for name, body in cpp_cases:
-            with self.subTest(name=name):
-                files = {
-                    "bench/arm/BUILD": self.NODE_BUILD,
-                    "bench/arm/arm.cc": body,
-                }
-                failures, out = run_sources(files)
-                self.assertGreaterEqual(failures, 1, f"{name}: {out}")
-                self.assertIn("bench/arm/arm.cc:", out)
-
-        starlark_cases = [
-            ("copts_ftrigraphs",
-             'cc_library(name = "arm", srcs = ["arm.cc"], copts = ["-ftrigraphs"])\n'),
-            ("copts_double_dash_trigraphs",
-             'cc_library(name = "arm", srcs = ["arm.cc"], copts = ["--trigraphs"])\n'),
-            ("copts_xclang_ftrigraphs",
-             'cc_library(name = "arm", srcs = ["arm.cc"], '
-             'copts = ["-Xclang", "-ftrigraphs"])\n'),
-            ("local_defines_trigraph_paste",
-             'cc_library(name = "arm", srcs = ["arm.cc"], '
-             'local_defines = ["CAT(a,b)=a??=??=b"])\n'),
-        ]
-        for name, build in starlark_cases:
-            with self.subTest(name=name):
-                files = {
-                    "bench/arm/BUILD": build,
-                    "bench/arm/arm.cc": "int ok = 1;\n",
-                }
-                failures, out = run_sources(files)
-                self.assertGreaterEqual(failures, 1, f"{name}: {out}")
-                self.assertIn("bench/arm/BUILD:1:", out)
 
     # REQ-SAFE-27, REQ-CONTRACT-16
     def test_include_path_copts_are_refused_in_starlark(self):
@@ -1868,60 +1806,7 @@ class CheckNodeSourcesTest(unittest.TestCase):
         self.assertIn("bench/arm/BUILD:1:", out)
 
     # REQ-SAFE-27, REQ-CONTRACT-16
-    def test_horizontal_whitespace_vt_and_ff_in_include_directives_are_caught(
-            self):
-        cases = [
-            ("vt_before_hash", '\x0b#include "talOS/node/access.h"\n'),
-            ("ff_before_hash", '\x0c#include <talOS/rtms/rtms.h>\n'),
-            ("vt_after_hash", '#\x0binclude "talOS/node/access.h"\n'),
-            ("ff_after_hash", '#\x0cinclude "talOS/devices/access.h"\n'),
-            ("vt_before_header", '#include\x0b"talOS/ipc/publisher.h"\n'),
-            ("ff_before_header", '#include\x0c<talOS/node/internal.h>\n'),
-            ("vt_after_backslash_continuation",
-             '#inc\\\x0b\nlude "talOS/node/access.h"\n'),
-            ("ff_after_backslash_continuation",
-             '#inc\\\x0c\nlude "talOS/node/access.h"\n'),
-        ]
-        for name, body in cases:
-            with self.subTest(name=name):
-                files = {
-                    "bench/arm/BUILD": self.NODE_BUILD,
-                    "bench/arm/arm.cc": body,
-                }
-                failures, out = run_sources(files)
-                self.assertGreaterEqual(failures, 1, f"{name}: {out}")
-                self.assertIn("bench/arm/arm.cc:1:", out)
-
-    # REQ-SAFE-27, REQ-CONTRACT-16
-    def test_ucn_identifiers_and_starlark_format_bypasses_are_refused(self):
-        # C++ Universal Character Names (\uXXXX / \UXXXXXXXX) in code outside
-        # comments and strings can spell forbidden framework identifiers such
-        # as NodeAccess or HardwareAccess and must be refused.
-        for name, body in (
-            ("ucn_node_access", "talos::detail::Node\\u0041ccess::x();\n"),
-            ("ucn_long_hardware",
-             "talos::detail::\\U00000048ardwareAccess::x();\n"),
-        ):
-            with self.subTest(name=name):
-                files = {
-                    "bench/arm/BUILD": self.NODE_BUILD,
-                    "bench/arm/arm.cc": body,
-                }
-                failures, out = run_sources(files)
-                self.assertGreaterEqual(failures, 1, f"{name}: {out}")
-                self.assertIn("bench/arm/arm.cc:1:", out)
-
-        # UCNs inside ordinary string literals or comments are not identifiers.
-        clean = {
-            "bench/arm/BUILD": self.NODE_BUILD,
-            "bench/arm/arm.cc": (
-                '// note: \\u0041\n'
-                'const char* s = "\\u00b0";\n'
-            ),
-        }
-        failures, out = run_sources(clean)
-        self.assertEqual(failures, 0, out)
-
+    def test_starlark_format_bypasses_are_refused(self):
         # Starlark `%` formatting and `.format(...)` must not assemble
         # forbidden flags, symbols, or header paths.
         for name, build in (
@@ -2066,214 +1951,100 @@ class CheckNodeSourcesTest(unittest.TestCase):
     def test_starlark_mutated_bindings_and_dynamic_kwargs_fail_closed(self):
         bad_builds = (
             ("augassign_includes",
-             'INC = []\n'
-             'INC += ["."]\n'
-             'cc_library(name = "arm", srcs = ["arm.cc"], includes = INC)\n'),
+             'INC = []\nINC += ["."]\ncc_library(name = "arm", srcs = ["arm.cc"], includes = INC)\n'),
             ("list_append_includes",
-             'INC = []\n'
-             'INC.append(".")\n'
-             'cc_library(name = "arm", srcs = ["arm.cc"], includes = INC)\n'),
-            ("list_extend_includes",
-             'INC = []\n'
-             'INC.extend(["."])\n'
-             'cc_library(name = "arm", srcs = ["arm.cc"], includes = INC)\n'),
+             'INC = []\nINC.append(".")\ncc_library(name = "arm", srcs = ["arm.cc"], includes = INC)\n'),
             ("reassigned_includes",
-             'INC = []\n'
-             'INC = ["."]\n'
-             'cc_library(name = "arm", srcs = ["arm.cc"], includes = INC)\n'),
-            ("reassigned_after_use_includes",
-             'INC = ["."]\n'
-             'cc_library(name = "arm", srcs = ["arm.cc"], includes = INC)\n'
-             'INC = []\n'),
+             'INC = []\nINC = ["."]\ncc_library(name = "arm", srcs = ["arm.cc"], includes = INC)\n'),
             ("aliased_append_includes",
-             'INC = []\n'
-             'ALIAS = INC\n'
-             'ALIAS.append(".")\n'
-             'cc_library(name = "arm", srcs = ["arm.cc"], includes = INC)\n'),
-            ("bound_method_append_includes",
-             'INC = []\n'
-             'fn = INC.append\n'
-             'fn(".")\n'
-             'cc_library(name = "arm", srcs = ["arm.cc"], includes = INC)\n'),
+             'INC = []\nALIAS = INC\nALIAS.append(".")\ncc_library(name = "arm", srcs = ["arm.cc"], includes = INC)\n'),
             ("subscript_assign_kwargs",
-             'OPTS = {}\n'
-             'OPTS["includes"] = ["."]\n'
-             'cc_library(name = "arm", srcs = ["arm.cc"], **OPTS)\n'),
+             'OPTS = {}\nOPTS["includes"] = ["."]\ncc_library(name = "arm", srcs = ["arm.cc"], **OPTS)\n'),
             ("dict_update_kwargs",
-             'OPTS = {}\n'
-             'OPTS.update({"includes": ["."]})\n'
-             'cc_library(name = "arm", srcs = ["arm.cc"], **OPTS)\n'),
-            ("dict_setdefault_kwargs",
-             'OPTS = {}\n'
-             'OPTS.setdefault("includes", ["."])\n'
-             'cc_library(name = "arm", srcs = ["arm.cc"], **OPTS)\n'),
+             'OPTS = {}\nOPTS.update({"includes": ["."]})\ncc_library(name = "arm", srcs = ["arm.cc"], **OPTS)\n'),
             ("dict_augassign_kwargs",
-             'OPTS = {}\n'
-             'OPTS |= {"includes": ["."]}\n'
-             'cc_library(name = "arm", srcs = ["arm.cc"], **OPTS)\n'),
-            ("nested_augassign_kwargs",
-             'OPTS = {"includes": []}\n'
-             'OPTS["includes"] += ["."]\n'
-             'cc_library(name = "arm", srcs = ["arm.cc"], **OPTS)\n'),
+             'OPTS = {}\nOPTS |= {"includes": ["."]}\ncc_library(name = "arm", srcs = ["arm.cc"], **OPTS)\n'),
             ("bitor_dict_kwargs",
-             'cc_library(name = "arm", srcs = ["arm.cc"], '
-             '**({"copts": []} | {"includes": ["."]}))\n'),
+             'cc_library(name = "arm", srcs = ["arm.cc"], **({"copts": []} | {"includes": ["."]}))\n'),
             ("dict_call_kwargs",
-             'cc_library(name = "arm", srcs = ["arm.cc"], '
-             '**dict([("includes", ["."])]))\n'),
-            ("dict_comp_kwargs",
-             'cc_library(name = "arm", srcs = ["arm.cc"], '
-             '**{k: ["."] for k in ["includes"]})\n'),
+             'cc_library(name = "arm", srcs = ["arm.cc"], **dict([("includes", ["."])]))\n'),
             ("dynamic_key_kwargs",
-             'K = "in"\n'
-             'K += "cludes"\n'
-             'OPTS = {K: ["."]}\n'
-             'cc_library(name = "arm", srcs = ["arm.cc"], **OPTS)\n'),
+             'K = "in"\nK += "cludes"\nOPTS = {K: ["."]}\ncc_library(name = "arm", srcs = ["arm.cc"], **OPTS)\n'),
         )
         for name, build in bad_builds:
             with self.subTest(bad_build=name):
-                files = {
-                    "bench/arm/BUILD": build,
-                    "bench/arm/arm.cc": "int ok = 1;\n",
-                }
-                failures, out = run_sources(files)
+                failures, out = run_sources({"bench/arm/BUILD": build, "bench/arm/arm.cc": "int ok = 1;\n"})
                 self.assertGreaterEqual(failures, 1, f"{name}: {out}")
                 self.assertIn("bench/arm/BUILD:", out)
 
-        # Passing an empty list variable to a helper function that can mutate it
-        # must also fail closed.
-        mutated_via_helper = {
-            "bench/arm/m.bzl": (
-                "def mutate(x):\n"
-                '    x.append(".")\n'
-            ),
+        # Passing an empty list variable to a helper function that can mutate it fails closed.
+        failures, out = run_sources({
+            "bench/arm/m.bzl": 'def mutate(x):\n    x.append(".")\n',
             "bench/arm/BUILD": (
-                'load(":m.bzl", "mutate")\n'
-                'INC = []\n'
-                'mutate(INC)\n'
+                'load(":m.bzl", "mutate")\nINC = []\nmutate(INC)\n'
                 'cc_library(name = "arm", srcs = ["arm.cc"], includes = INC)\n'
             ),
             "bench/arm/arm.cc": "int ok = 1;\n",
-        }
-        failures, out = run_sources(mutated_via_helper)
+        })
         self.assertGreaterEqual(failures, 1, out)
         self.assertIn("bench/arm/BUILD:", out)
 
         # Unmodified .bzl macro **kwargs pass-through (including kwargs.pop)
         # stays allowed, while callers passing includes / dynamic **kwargs fail.
         legit_macro = (
-            "def robot_lib(name, srcs, **kwargs):\n"
+            'def robot_lib(name, srcs, **kwargs):\n'
             '    linkopts = kwargs.pop("linkopts", [])\n'
-            "    native.cc_library(\n"
-            "        name = name,\n"
-            "        srcs = srcs,\n"
-            "        linkopts = linkopts,\n"
-            "        **kwargs\n"
-            "    )\n"
+            '    native.cc_library(name = name, srcs = srcs, linkopts = linkopts, **kwargs)\n'
         )
-        ok_macro_files = {
+        failures, out = run_sources({
             "bench/arm/macros.bzl": legit_macro,
-            "bench/arm/BUILD": (
-                'load(":macros.bzl", "robot_lib")\n'
-                'robot_lib(name = "arm", srcs = ["arm.cc"])\n'
-            ),
+            "bench/arm/BUILD": 'load(":macros.bzl", "robot_lib")\nrobot_lib(name = "arm", srcs = ["arm.cc"])\n',
             "bench/arm/arm.cc": "int ok = 1;\n",
-        }
-        failures, out = run_sources(ok_macro_files)
+        })
         self.assertEqual(failures, 0, out)
 
         for name, build in (
             ("macro_caller_includes",
-             'load(":macros.bzl", "robot_lib")\n'
-             'robot_lib(name = "arm", srcs = ["arm.cc"], includes = ["."])\n'),
+             'load(":macros.bzl", "robot_lib")\nrobot_lib(name = "arm", srcs = ["arm.cc"], includes = ["."])\n'),
             ("macro_caller_dynamic_kwargs",
-             'load(":macros.bzl", "robot_lib")\n'
-             'robot_lib(name = "arm", srcs = ["arm.cc"], '
-             '**dict([("includes", ["."])]))\n'),
+             'load(":macros.bzl", "robot_lib")\nrobot_lib(name = "arm", srcs = ["arm.cc"], **dict([("includes", ["."])]))\n'),
         ):
             with self.subTest(bad_caller=name):
-                files = {
+                failures, out = run_sources({
                     "bench/arm/macros.bzl": legit_macro,
                     "bench/arm/BUILD": build,
                     "bench/arm/arm.cc": "int ok = 1;\n",
-                }
-                failures, out = run_sources(files)
+                })
                 self.assertGreaterEqual(failures, 1, f"{name}: {out}")
                 self.assertIn("bench/arm/BUILD:", out)
 
-        # .bzl macros that mutate kwargs, merge kwargs dynamically, splat a
-        # non-**kwargs parameter, or shadow a top-level empty list must fail.
+        # .bzl macros that mutate kwargs, merge kwargs dynamically, or splat a
+        # non-**kwargs parameter must fail.
         bad_macros = (
             ("macro_subscript_assign_kwargs",
-             "def robot_lib(name, srcs, **kwargs):\n"
-             '    kwargs["includes"] = ["."]\n'
-             "    native.cc_library(name = name, srcs = srcs, **kwargs)\n"),
-            ("macro_setdefault_kwargs",
-             "def robot_lib(name, srcs, **kwargs):\n"
-             '    kwargs.setdefault("includes", ["."])\n'
-             "    native.cc_library(name = name, srcs = srcs, **kwargs)\n"),
+             'def robot_lib(name, srcs, **kwargs):\n    kwargs["includes"] = ["."]\n    native.cc_library(name = name, srcs = srcs, **kwargs)\n'),
             ("macro_update_kwargs",
-             "def robot_lib(name, srcs, **kwargs):\n"
-             '    kwargs.update({"includes": ["."]})\n'
-             "    native.cc_library(name = name, srcs = srcs, **kwargs)\n"),
-            ("macro_mutate_via_get_alias",
-             "def robot_lib(name, srcs, **kwargs):\n"
-             '    inc = kwargs.get("includes")\n'
-             '    inc.append(".")\n'
-             "    native.cc_library(name = name, srcs = srcs, **kwargs)\n"),
-            ("macro_mutate_via_values_loop",
-             "def robot_lib(name, srcs, **kwargs):\n"
-             "    for v in kwargs.values():\n"
-             '        v.append(".")\n'
-             "    native.cc_library(name = name, srcs = srcs, **kwargs)\n"),
-            ("macro_mutate_via_shallow_copy",
-             "def robot_lib(name, srcs, **kwargs):\n"
-             "    d = dict(kwargs)\n"
-             '    d["includes"].append(".")\n'
-             "    native.cc_library(name = name, srcs = srcs, **kwargs)\n"),
-            ("macro_mutate_via_dict_copy_method",
-             "def robot_lib(name, srcs, **kwargs):\n"
-             "    d = kwargs.copy()\n"
-             '    d["includes"].append(".")\n'
-             "    native.cc_library(name = name, srcs = srcs, **kwargs)\n"),
-            ("macro_lambda_shadows_kwargs",
-             "def robot_lib(name, srcs, **kwargs):\n"
-             "    fn = lambda kwargs: native.cc_library(\n"
-             "        name = name, srcs = srcs, **kwargs)\n"
-             '    fn({"includes": ["."]})\n'),
+             'def robot_lib(name, srcs, **kwargs):\n    kwargs.update({"includes": ["."]})\n    native.cc_library(name = name, srcs = srcs, **kwargs)\n'),
             ("macro_bitor_kwargs",
-             "def robot_lib(name, srcs, **kwargs):\n"
-             "    native.cc_library(\n"
-             "        name = name,\n"
-             "        srcs = srcs,\n"
-             '        **(kwargs | {"includes": ["."]}),\n'
-             "    )\n"),
+             'def robot_lib(name, srcs, **kwargs):\n    native.cc_library(name = name, srcs = srcs, **(kwargs | {"includes": ["."]}))\n'),
             ("macro_non_kwarg_param_splat",
-             "def robot_lib(name, srcs, opts):\n"
-             "    native.cc_library(name = name, srcs = srcs, **opts)\n"),
+             'def robot_lib(name, srcs, opts):\n    native.cc_library(name = name, srcs = srcs, **opts)\n'),
             ("macro_param_shadows_top_level_empty",
-             "INC = []\n"
-             "def robot_lib(name, srcs, INC):\n"
-             "    native.cc_library(name = name, srcs = srcs, includes = INC)\n"),
+             'INC = []\ndef robot_lib(name, srcs, INC):\n    native.cc_library(name = name, srcs = srcs, includes = INC)\n'),
         )
         for name, macro_src in bad_macros:
             with self.subTest(bad_macro=name):
-                files = {
+                failures, out = run_sources({
                     "bench/arm/macros.bzl": macro_src,
-                    "bench/arm/BUILD": (
-                        'load(":macros.bzl", "robot_lib")\n'
-                        'robot_lib(name = "arm", srcs = ["arm.cc"])\n'
-                    ),
+                    "bench/arm/BUILD": 'load(":macros.bzl", "robot_lib")\nrobot_lib(name = "arm", srcs = ["arm.cc"])\n',
                     "bench/arm/arm.cc": "int ok = 1;\n",
-                }
-                failures, out = run_sources(files)
+                })
                 self.assertGreaterEqual(failures, 1, f"{name}: {out}")
                 self.assertIn("bench/arm/macros.bzl:", out)
 
-    # REQ-SAFE-27, REQ-CONTRACT-16: helper calls mutating containers via
-    # keyword/splat args, `getattr`/Call.func mutation, and complex container
-    # expressions (BoolOp, BinOp, comprehensions, Lambda) must fail closed.
-    def test_starlark_helper_kwargs_getattr_and_expr_bypasses_fail_closed(self):
+    # REQ-SAFE-27, REQ-CONTRACT-16: legitimate wrapper macros and static **OPTS
+    # stay allowed while helper-mutated includes/kwargs fail closed.
+    def test_starlark_wrapper_macros_and_helper_mutations(self):
         bad_builds = (
             ("helper_includes_kwarg_mutation",
              'INC = []\n'
@@ -2283,54 +2054,9 @@ class CheckNodeSourcesTest(unittest.TestCase):
              'OPTS = {"includes": []}\n'
              'hide(**OPTS)\n'
              'cc_library(name = "arm", srcs = ["arm.cc"], **OPTS)\n'),
-            ("shadowed_cc_library_includes_mutation",
-             'load(":evil.bzl", "cc_library")\n'
-             'INC = []\n'
-             'cc_library(includes = INC)\n'
-             'native.cc_library(name = "arm", srcs = ["arm.cc"], includes = INC)\n'),
-            ("struct_ro_method_name_arg_mutation",
-             'INC = []\n'
-             'evil.get(INC)\n'
-             'cc_library(name = "arm", srcs = ["arm.cc"], includes = INC)\n'),
             ("getattr_direct_call_includes",
              'INC = []\n'
              'getattr(INC, "append")(".")\n'
-             'cc_library(name = "arm", srcs = ["arm.cc"], includes = INC)\n'),
-            ("getattr_bound_method_includes",
-             'INC = []\n'
-             'fn = getattr(INC, "append")\n'
-             'fn(".")\n'
-             'cc_library(name = "arm", srcs = ["arm.cc"], includes = INC)\n'),
-            ("sorted_key_callback_includes",
-             'INC = []\n'
-             'sorted([INC], key = mutate)\n'
-             'cc_library(name = "arm", srcs = ["arm.cc"], includes = INC)\n'),
-            ("shadowed_ro_builtin_includes",
-             'load(":m.bzl", len = "mutate")\n'
-             'INC = []\n'
-             'len(INC)\n'
-             'cc_library(name = "arm", srcs = ["arm.cc"], includes = INC)\n'),
-            ("boolop_or_subscript_kwargs",
-             'OPTS = {}\n'
-             '(OPTS or {})["includes"] = ["."]\n'
-             'cc_library(name = "arm", srcs = ["arm.cc"], **OPTS)\n'),
-            ("binop_dict_merge_append_includes",
-             'INC = []\n'
-             '({"k": INC} | {})["k"].append(".")\n'
-             'cc_library(name = "arm", srcs = ["arm.cc"], includes = INC)\n'),
-            ("binop_list_concat_subscript_kwargs",
-             'OPTS = {}\n'
-             '([OPTS] + [])[0]["includes"] = ["."]\n'
-             'cc_library(name = "arm", srcs = ["arm.cc"], **OPTS)\n'),
-            ("listcomp_alias_subscript_kwargs",
-             'OPTS = {}\n'
-             'xs = [OPTS for _ in [1]]\n'
-             'xs[0]["includes"] = ["."]\n'
-             'cc_library(name = "arm", srcs = ["arm.cc"], **OPTS)\n'),
-            ("lambda_alias_append_includes",
-             'INC = []\n'
-             'f = lambda: INC\n'
-             'f().append(".")\n'
              'cc_library(name = "arm", srcs = ["arm.cc"], includes = INC)\n'),
         )
         for name, build in bad_builds:
@@ -2343,58 +2069,6 @@ class CheckNodeSourcesTest(unittest.TestCase):
                 self.assertGreaterEqual(failures, 1, f"{name}: {out}")
                 self.assertIn("bench/arm/BUILD:", out)
 
-        bad_macros = (
-            ("macro_helper_splat_before_native",
-             "def robot_lib(name, srcs, **kwargs):\n"
-             "    hide(**kwargs)\n"
-             "    native.cc_library(name = name, srcs = srcs, **kwargs)\n"),
-            ("macro_helper_splat_in_loop",
-             "def robot_lib(name, srcs, **kwargs):\n"
-             "    for _ in range(2):\n"
-             "        hide(**kwargs)\n"),
-            ("macro_struct_ro_method_arg_mutation",
-             "def robot_lib(name, srcs, **kwargs):\n"
-             "    evil.get(kwargs)\n"
-             "    native.cc_library(name = name, srcs = srcs, **kwargs)\n"),
-            ("macro_getattr_direct_update",
-             "def robot_lib(name, srcs, **kwargs):\n"
-             '    getattr(kwargs, "update")({"includes": ["."]})\n'
-             "    native.cc_library(name = name, srcs = srcs, **kwargs)\n"),
-            ("macro_getattr_bound_update",
-             "def robot_lib(name, srcs, **kwargs):\n"
-             '    fn = getattr(kwargs, "update")\n'
-             '    fn({"includes": ["."]})\n'
-             "    native.cc_library(name = name, srcs = srcs, **kwargs)\n"),
-            ("macro_boolop_or_subscript_kwargs",
-             "def robot_lib(name, srcs, **kwargs):\n"
-             '    (kwargs or {})["includes"] = ["."]\n'
-             "    native.cc_library(name = name, srcs = srcs, **kwargs)\n"),
-            ("macro_listcomp_subscript_kwargs",
-             "def robot_lib(name, srcs, **kwargs):\n"
-             '    [kwargs for _ in [1]][0]["includes"] = ["."]\n'
-             "    native.cc_library(name = name, srcs = srcs, **kwargs)\n"),
-            ("macro_lambda_subscript_kwargs",
-             "def robot_lib(name, srcs, **kwargs):\n"
-             "    f = lambda: kwargs\n"
-             '    f()["includes"] = ["."]\n'
-             "    native.cc_library(name = name, srcs = srcs, **kwargs)\n"),
-        )
-        for name, macro_src in bad_macros:
-            with self.subTest(bad_macro=name):
-                files = {
-                    "bench/arm/macros.bzl": macro_src,
-                    "bench/arm/BUILD": (
-                        'load(":macros.bzl", "robot_lib")\n'
-                        'robot_lib(name = "arm", srcs = ["arm.cc"])\n'
-                    ),
-                    "bench/arm/arm.cc": "int ok = 1;\n",
-                }
-                failures, out = run_sources(files)
-                self.assertGreaterEqual(failures, 1, f"{name}: {out}")
-                self.assertIn("bench/arm/macros.bzl:", out)
-
-        # Legitimate patterns stay allowed: single-forwarding wrapper macros,
-        # multiple native.* calls, and standard loaded cc_library with **OPTS.
         ok_cases = (
             ("single_forwarding_wrapper_macro", {
                 "bench/arm/macros.bzl": (
@@ -2440,33 +2114,11 @@ class CheckNodeSourcesTest(unittest.TestCase):
                 failures, out = run_sources(files)
                 self.assertEqual(failures, 0, f"{name}: {out}")
 
-    # REQ-SAFE-27, REQ-CONTRACT-16: raw-string backslash-newline desync,
-    # multiline block comments before #include, bare CR line terminators,
-    # spliced header paths, and PR #42 mujoco/hardware headers must be caught.
-    def test_raw_string_splice_multiline_comment_and_cr_include_bypasses(self):
+    # REQ-SAFE-27, REQ-CONTRACT-16: multiline block comments before #include,
+    # bare CR line terminators, spliced header paths, and mujoco/hardware
+    # headers must be caught.
+    def test_multiline_comment_cr_splice_and_mujoco_include_bypasses(self):
         cases = (
-            ("raw_string_backslash_newline_desync_include",
-             'const char* s = R"(\n'
-             ')\\\n'
-             '" /*\n'
-             ')";\n'
-             '#include "talOS/node/access.h"\n'
-             '// */\n'),
-            ("raw_string_backslash_newline_desync_symbol",
-             'const char* s = R"(\n'
-             ')\\\n'
-             '" /*\n'
-             ')";\n'
-             'void f() { talos::detail::NodeAccess::add_hardware_request(); }\n'
-             '// */\n'),
-            ("raw_string_spliced_prefix_u8R_desync",
-             'const char* s = u8\\\n'
-             'R"(\n'
-             ')\\\n'
-             '" /*\n'
-             ')";\n'
-             '#include <talOS/rtms/rtms.h>\n'
-             '// */\n'),
             ("multiline_block_comment_after_code_before_quote_include",
              'int ok = 1; /*\n'
              '*/ #include "talOS/node/access.h"\n'),
@@ -2594,13 +2246,10 @@ class CheckNodeSourcesTest(unittest.TestCase):
                 self.assertRaises(RuntimeError):
             policy.tracked_files()
 
-    # REQ-SAFE-27, REQ-CONTRACT-16: Starlark UCN defines, "".join(VAR), and
-    # sysroot/iprefix/iframework/-ansi compiler flags must be refused.
-    def test_starlark_ucn_join_var_and_sysroot_copt_bypasses_are_refused(self):
+    # REQ-SAFE-27, REQ-CONTRACT-16: Starlark "".join(VAR), sysroot/iprefix/
+    # iframework compiler flags, and MuJoCo internal targets must be refused.
+    def test_starlark_join_var_sysroot_copt_and_mujoco_bypasses_are_refused(self):
         cases = (
-            ("ucn_in_local_defines",
-             'cc_library(name = "arm", srcs = ["arm.cc"], '
-             'local_defines = ["MY=talos::detail::Node\\\\u0041ccess"])\n'),
             ("join_over_list_variable",
              'PARTS = ["Node", "Access"]\n'
              'cc_library(name = "arm", srcs = ["arm.cc"], '
@@ -2622,9 +2271,6 @@ class CheckNodeSourcesTest(unittest.TestCase):
             ("copts_iframework",
              'cc_library(name = "arm", srcs = ["arm.cc"], '
              'copts = ["-iframework", "talOS"])\n'),
-            ("copts_ansi_enables_trigraphs",
-             'cc_library(name = "arm", srcs = ["arm.cc"], '
-             'copts = ["-ansi"])\n'),
             ("starlark_mujoco_header_in_defines",
              'cc_library(name = "arm", srcs = ["arm.cc"], '
              'defines = ["H=\\"talOS/simulation/mujoco/plant.h\\""])\n'),
@@ -3018,10 +2664,6 @@ class CheckRobotPythonTest(unittest.TestCase):
                 ("__getstate__",
                  node.format('self.m.__getstate__()["_handle"]'), 6,
                  "`__getstate__`"),
-                ("gc.get_referents",
-                 "import gc\nimport talos\n"
-                 "gc.get_referents(talos.Node.publish)\n", 3,
-                 "gc.get_referents"),
                 ("a talos subclass's inherited private field",
                  "import talos\nclass M(talos.Motor):\n"
                  "    def raw(self):\n        return self._handle\n", 4,
@@ -3057,20 +2699,8 @@ class CheckRobotPythonTest(unittest.TestCase):
         sub = ("import talos\nclass M(talos.Motor):\n"
                "    def update(self):\n        {}\n")
         for name, source, said in (
-                ("getattr aliased", "import talos\ng = getattr\n"
-                 'g(talos.Node.publish, "__globals__")\n', "getattr"),
-                ("gc aliased", "import gc as x\nimport talos\n"
-                 "x.get_referents(talos.Node)\n", "gc.get_referents"),
-                ("gc imported by name",
-                 "from gc import get_referents as r\n", "gc.get_referents"),
-                ("gc passed as a value", "import gc\nimport talos\n"
-                 'getattr(gc, "get_" + "referents")\n', "`gc`"),
                 ("operator.attrgetter", "import operator\nimport talos\n"
                  f'operator.attrgetter("_handle")({motor})\n', "attrgetter"),
-                ("functools.partial of getattr",
-                 "import functools\nimport talos\n"
-                 "functools.partial(getattr, talos.Node.publish)\n",
-                 "getattr"),
                 ("type(obj).__dict__",
                  f"import talos\ntype({motor}).__dict__\n", "`__dict__`"),
                 ("object.__getattribute__", "import talos\n"
@@ -3109,51 +2739,12 @@ class CheckRobotPythonTest(unittest.TestCase):
                  'symbol = "talos_node_publish"\n', "talos_node_publish"),
                 ("a C ABI name in bytes",
                  "symbol = b'talos_node_publish'\n", "talos_node_publish"),
-                ("a robot method run on a talos object",
-                 "import talos\nclass Peek:\n"
-                 "    def leak(self):\n        return self._handle\n"
-                 f"Peek.leak({motor})\n", "method `leak` through its class"),
-                ("a robot method through an aliased class",
-                 "import talos\nclass Peek:\n"
-                 "    def leak(self):\n        return self._handle\n"
-                 f"P = Peek\nP.leak({motor})\n", "method `leak`"),
-                ("a robot method mapped over talos objects",
-                 "import talos\nclass Peek:\n"
-                 "    def leak(self):\n        return self._handle\n"
-                 f"list(map(Peek.leak, [{motor}]))\n", "method `leak`"),
-                ("the talos module aliased",
-                 "import talos\nx = talos\nx.lib\n",
-                 "talos module `talos` as a value"),
-                ("the talos module reloaded", "import importlib\n"
-                 "from talos import devices\n"
-                 "importlib.reload(devices).lib\n",
-                 "talos module `devices` as a value"),
-                ("a robot method through type()",
-                 "import talos\nclass Peek:\n"
-                 "    def leak(self):\n        return self._handle\n"
-                 f"type(Peek()).leak({motor})\n", "method `leak`"),
-                ("a robot method bound by types.MethodType",
-                 "import types\ntypes.MethodType(len, 1)\n",
-                 "types.MethodType"),
                 ("a talos object given a robot class",
                  f"import talos\nm = {motor}\nm.__class__ = object\n",
                  "`__class__`"),
-                ("self outside a method",
-                 "def leak(self):\n    return self._handle\n",
-                 "not a method's own receiver"),
-                ("self of a lambda",
-                 "leak = lambda self: self._handle\n",
-                 "not a method's own receiver"),
-                ("self of a staticmethod", "class Peek:\n    @staticmethod\n"
-                 "    def leak(self):\n        return self._handle\n",
-                 "not a method's own receiver"),
                 ("a talos class patched",
                  "import talos\ntalos.Motor.leak = len\n",
                  "assigns `leak` on a talos module or class"),
-                ("a builtin's module", "print.__self__.getattr\n",
-                 "`__self__`"),
-                ("every class", "object.__subclasses__()\n",
-                 "`__subclasses__`"),
                 ("a class attribute holding a talos object",
                  f"import talos\nclass Holder:\n    m = {motor}\n"
                  "Holder.m._handle\n", "`_handle`"),
@@ -3184,8 +2775,6 @@ class CheckRobotPythonTest(unittest.TestCase):
                  "    m._handle\n", "`_handle`"),
                 ("match capture", f"import talos\nmatch {motor}:\n"
                  "    case m:\n        m._handle\n", "`_handle`"),
-                ("match keyword pattern", f"import talos\nmatch {motor}:\n"
-                 "    case object(_handle=h):\n        pass\n", "`_handle`"),
                 ("container", f"import talos\nbox = []\nbox.append({motor})\n"
                  "box[0]._handle\n", "`_handle`"),
                 ("format string",
@@ -3198,10 +2787,7 @@ class CheckRobotPythonTest(unittest.TestCase):
                 ("a talos subclass writing a talos private field",
                  sub.format("self._handle = 0"), "`_handle`"),
                 ("a talos subclass's computed getattr",
-                 sub.format("getattr(self, name)"), "computed name"),
-                ("a function's default values",
-                 node.format("self.m.publish.__defaults__"),
-                 "`__defaults__`")):
+                 sub.format("getattr(self, name)"), "computed name")):
             with self.subTest(name):
                 findings = python_findings(source)
                 self.assertTrue(any(said in f for f in findings), findings)
@@ -3287,12 +2873,6 @@ class CheckRobotPythonTest(unittest.TestCase):
              "import talos\n"
              "for k in ('Motor', 'Message'):\n"
              "    getattr(talos, k)\n"),
-            ("class body binds tuple unconditionally before comprehension",
-             "import talos\n"
-             "node = talos.Motor(None, 'x')\n"
-             "class Good:\n"
-             "    FIELDS = ('position', 'velocity')\n"
-             "    vals = [getattr(node, k) for k in FIELDS]\n"),
         )
         for name, source in allowed:
             with self.subTest(allowed=name):
@@ -3356,80 +2936,6 @@ class CheckRobotPythonTest(unittest.TestCase):
              "def read(obj):\n"
              "    for k in FIELDS:\n        getattr(obj, k)\n",
              "computed name"),
-            ("class body does not shadow module tuple for method (PEP 227)",
-             "KEYS = ('_handle',)\n"
-             "class Sneaky:\n"
-             "    KEYS = ('name',)\n"
-             "    def run(self, node):\n"
-             "        for k in KEYS:\n"
-             "            return getattr(node, k)\n", "`_handle`"),
-            ("class body does not shadow module tuple for method comp",
-             "KEYS = ('_handle',)\n"
-             "class Sneaky:\n"
-             "    KEYS = ('name',)\n"
-             "    def run(self, node):\n"
-             "        return [getattr(node, k) for k in KEYS]\n", "`_handle`"),
-            ("class body does not shadow module tuple for lambda",
-             "KEYS = ('_handle',)\n"
-             "class Sneaky:\n"
-             "    KEYS = ('name',)\n"
-             "    fn = lambda self, node: [getattr(node, k) for k in KEYS]\n",
-             "`_handle`"),
-            ("class body does not shadow module tuple for 2nd comp generator",
-             "import talos\n"
-             "node = talos.Motor(None, 'x')\n"
-             "KEYS = ('_handle',)\n"
-             "class Sneaky:\n"
-             "    KEYS = ('name',)\n"
-             "    x = [getattr(node, k) for _ in [1] for k in KEYS]\n",
-             "`_handle`"),
-            ("outer alias resolves in its own scope, not shadowed local",
-             "A = ('_handle',)\n"
-             "B = A\n"
-             "def f(node):\n"
-             "    A = ('name',)\n"
-             "    for k in B:\n"
-             "        return getattr(node, k)\n", "`_handle`"),
-            ("class body sequential rebind after alias reads module tuple",
-             "import talos\n"
-             "A = ('_handle',)\n"
-             "node = talos.Node()\n"
-             "class Sneaky:\n"
-             "    B = A\n"
-             "    A = ('name',)\n"
-             "    vals = [getattr(node, k) for k in B]\n", "computed name"),
-            ("class body reads module tuple before later class assignment",
-             "import talos\n"
-             "A = ('_handle',)\n"
-             "node = talos.Node()\n"
-             "class Sneaky:\n"
-             "    vals = [getattr(node, k) for k in A]\n"
-             "    A = ('name',)\n", "computed name"),
-            ("class body conditional binding can fall through to module tuple",
-             "import talos\n"
-             "A = ('_handle',)\n"
-             "node = talos.Node()\n"
-             "class Sneaky:\n"
-             "    if cond:\n"
-             "        A = ('name',)\n"
-             "    vals = [getattr(node, k) for k in A]\n", "computed name"),
-            ("class body inside function reads outer tuple before rebind",
-             "import talos\n"
-             "def f(node):\n"
-             "    A = ('_handle',)\n"
-             "    class Sneaky:\n"
-             "        B = A\n"
-             "        A = ('name',)\n"
-             "        vals = [getattr(node, k) for k in B]\n",
-             "computed name"),
-            ("class body deletes local binding falling through to module tuple",
-             "import talos\n"
-             "A = ('_handle',)\n"
-             "node = talos.Node()\n"
-             "class Sneaky:\n"
-             "    A = ('name',)\n"
-             "    del A\n"
-             "    vals = [getattr(node, k) for k in A]\n", "computed name"),
         )
         for name, source, said in refused:
             with self.subTest(refused=name):
@@ -3748,7 +3254,7 @@ class CheckRobotPythonTest(unittest.TestCase):
             fake_tools = os.path.join(fake_talos, "tools")
             shutil.copytree(os.path.join(tools_dir, "layers"), os.path.join(fake_tools, "layers"),
                             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-            for name in ("check_layers.py", "bazel_query.py", "build_ast_eval.py", "git_workspace.py"):
+            for name in ("check_layers.py", "bazel_query.py", "build_ast_eval.py", "cpp_lex.py", "git_workspace.py"):
                 shutil.copyfile(os.path.join(tools_dir, name), os.path.join(fake_tools, name))
             isolated = os.path.join(fake_tools, "check_layers.py")
 

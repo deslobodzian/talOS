@@ -39,7 +39,7 @@ talOS/simulation/mujoco/plant_test.cc 1854
 talOS/telemetry/node_test.cc 3125
 talOS/teleop/node_test.cc 2051
 tools/check_commissioning_test.py 1789
-tools/check_layers_test.py 5430
+tools/check_layers_test.py 4936
 tools/lint_test_time_test.py 1557
 tools/new_subsystem_test.py 1907
-tools/trace_test.py 1641
+tools/trace_test.py 1541

@@ -386,53 +386,7 @@ CC_TEST_FIXTURE_END = """\
 };
 """
 
-# std::isfinite, for the non-finite demand case. The comment inside
-# Request() and Applied() keeps clang-format from joining either into one
-# line for a short name (examples/wrist_repo), so the file is formatted
-# whatever the name's length.
-CC_TEST = CC_TEST_HEAD.replace("#include <chrono>\n",
-                               "#include <chrono>\n#include <cmath>\n") + """\
-using talos::hardware::Mode;
-using talos::testing::AllocationProbe;
-using talos::testing::DriverStationGeneration;
-using talos::testing::DsPacket;
-using talos::testing::PublishTarget;
-using talos::testing::ReleaseTarget;
-using talos::testing::Sim;
-using talos::testing::SimHardware;
-namespace ds = talos::driver_station;
-
-""" + CC_TEST_RUNFILE + """
-// The node test matrix (tools/check_node_matrix.py in the talos repository):
-// the case names are the matrix's, which //tools:check_node_matrix checks.
-class @PASCAL@Test : public ::testing::Test {
- protected:
-  using Target = @PASCAL@::Target;
-  using State = @PASCAL@::State;
-
-  // An enabled teleop robot: the default policy reads the teleop lane.
-  void Teleop() {
-    hw.enable();
-    hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
-    sim.step(10ms);  // the mode is current before any lane arrives
-  }
-  // Holds a lane the way a producer does: republished every 20 ms.
-  void Hold(double demand, std::chrono::milliseconds duration,
-            const char* source = "teleop") {
-    for (auto t = 0ms; t < duration; t += 20ms) {
-      PublishTarget(sim, "@NAME@", source, Target{demand});
-      sim.step(20ms);
-    }
-  }
-  Mode Request() const {
-    // What the node asked for (the flush sends neutral for an unset motor).
-    return hw.motor_request("@NAME@", "@NAME@_motor").mode;
-  }
-  Mode Applied() const {
-    // What the gateway applies, after its enable and expiry gates.
-    return hw.applied_motor("@NAME@", "@NAME@_motor").mode;
-  }
-""" + CC_TEST_FIXTURE_END + """
+_CC_VELOCITY_DRIVES_TEST = """\
 // REQ-SAFE-07
 TEST_F(@PASCAL@Test, DrivesAtALiveLane) {
   hw.ideal_motors();
@@ -447,100 +401,9 @@ TEST_F(@PASCAL@Test, DrivesAtALiveLane) {
   EXPECT_DOUBLE_EQ(state.velocity_rps(), 30.0);
   EXPECT_TRUE(state.connected());
 }
+"""
 
-// REQ-CONTRACT-25: matrix case 2, `state` still published with
-// `enabled == false` while disabled. The neutral request is the
-// devices flush's (REQ-SAFE-02, proved in talOS/devices), not this
-// node's evidence.
-TEST_F(@PASCAL@Test, DisabledRobotGoesNeutral) {
-  Teleop();
-  Hold(30.0, 40ms);
-  ASSERT_EQ(Applied(), Mode::kVelocity);  // driving before the disable
-  hw.enable(false);
-  Hold(30.0, 60ms);
-  EXPECT_EQ(Request(), Mode::kNeutral);
-  EXPECT_EQ(Applied(), Mode::kNeutral);
-  EXPECT_FALSE(Latest().enabled());  // state keeps publishing
-}
-
-// REQ-CONTRACT-25: matrix case 3, the node's `state` still published, `enabled`
-// false, once its lane is stale. The neutral request is the devices flush's
-// (Target::get returns no target: REQ-SAFE-41, proved in talOS/devices), not
-// this node's evidence.
-TEST_F(@PASCAL@Test, StaleLaneGoesNeutral) {
-  Teleop();
-  Hold(30.0, 40ms);
-  ASSERT_EQ(Request(), Mode::kVelocity);
-
-  sim.step(150ms);  // past command_timeout_us: the lane is stale
-  EXPECT_EQ(Request(), Mode::kNeutral);
-  EXPECT_EQ(Applied(), Mode::kNeutral);
-  EXPECT_FALSE(Latest().enabled());  // state keeps publishing
-}
-
-// REQ-CONTRACT-25: matrix case 4, the node's `state` still published,
-// `enabled` false, once its lane is released. The neutral request is the
-// devices flush's (Target::get returns no target: REQ-SAFE-41, proved in
-// talOS/devices), not this node's evidence.
-TEST_F(@PASCAL@Test, ReleasedLaneGoesNeutral) {
-  Teleop();
-  Hold(30.0, 40ms);
-  ASSERT_EQ(Request(), Mode::kVelocity);
-
-  ReleaseTarget<Target>(sim, "@NAME@", "teleop");
-  sim.step(40ms);
-  EXPECT_EQ(Request(), Mode::kNeutral);
-  EXPECT_EQ(Applied(), Mode::kNeutral);
-  // The node's own evidence: it stopped driving the moment the lane went.
-  EXPECT_FALSE(Latest().enabled());
-}
-
-// REQ-CONTRACT-25: matrix case 5, the node's `state` published, `enabled`
-// false, while no target was ever sent. The neutral request is the devices
-// flush's (Target::get returns no target: REQ-SAFE-41, proved in
-// talOS/devices), not this node's evidence.
-TEST_F(@PASCAL@Test, NeverSentGoesNeutral) {
-  Teleop();
-  sim.step(60ms);
-  EXPECT_EQ(Request(), Mode::kNeutral);
-  EXPECT_FALSE(Latest().enabled());
-}
-
-// REQ-CONTRACT-25: matrix case 6, the node's `state` still published,
-// `enabled` false, once the Driver Station view is stale. The neutral request
-// is the devices flush's (Target::get returns no target: REQ-SAFE-41, proved
-// in talOS/devices), not this node's evidence.
-TEST_F(@PASCAL@Test, DriverStationLossGoesNeutral) {
-  Teleop();
-  Hold(30.0, 40ms);
-  ASSERT_EQ(Request(), Mode::kVelocity);
-
-  hw.stop_driver_station();  // the bridge stops forwarding DS packets
-  Hold(30.0, 160ms);         // past command_timeout_us: the DS is stale
-  EXPECT_EQ(Request(), Mode::kNeutral);
-  EXPECT_EQ(Applied(), Mode::kNeutral);
-  // The node's own evidence: it does not keep driving on its last target.
-  EXPECT_FALSE(Latest().enabled());
-}
-
-// REQ-CONTRACT-25
-TEST_F(@PASCAL@Test, DisconnectedFeedbackGoesNeutral) {
-  Teleop();
-  Hold(30.0, 40ms);
-  ASSERT_EQ(Request(), Mode::kVelocity);
-
-  hw.set_connected("@NAME@", "@NAME@_motor", false);
-  Hold(30.0, 40ms);
-  // The neighbor's motor keeps the robot enabled (testdata/robot.toml), so
-  // the node's own feedback gate is what stops it.
-  ASSERT_TRUE(talos::robot_enabled(sim.node("@NAME@")));
-  EXPECT_EQ(Request(), Mode::kNeutral);
-  EXPECT_EQ(Applied(), Mode::kNeutral);
-  const State state = Latest();
-  EXPECT_FALSE(state.connected());
-  EXPECT_FALSE(state.enabled());
-}
-
+_CC_VELOCITY_CASES_8_9 = """\
 // REQ-SAFE-04: NaN and either infinity, each sent while driving, go neutral.
 // The flush neutralizes a non-finite demand of any node, so `enabled` false
 // is what shows this node refused it (a check for NaN alone would not), and
@@ -565,74 +428,268 @@ TEST_F(@PASCAL@Test, NonFiniteDemandGoesNeutral) {
 // matrix: n/a 9 (the @NAME@ reads no parameters)
 // Once this node calls node.param(...), replace the line above with a
 // BadParameterFailsConstruction test.
+"""
 
-// REQ-SAFE-07: matrix case 10, the current mode's lane drives the node end to
-// end through its Target; the other mode's lane going neutral is the
-// flush's (REQ-SAFE-41).
-TEST_F(@PASCAL@Test, OtherModesLaneIsIgnored) {
+_CC_DEFAULT_COMMENTS = {
+    2: "// REQ-CONTRACT-25: matrix case 2, `state` still published with\n"
+       "// `enabled == false` while disabled. The neutral request is the\n"
+       "// devices flush's (REQ-SAFE-02, proved in talOS/devices), not this\n"
+       "// node's evidence.",
+    3: "// REQ-CONTRACT-25: matrix case 3, the node's `state` still published, `enabled`\n"
+       "// false, once its lane is stale. The neutral request is the devices flush's\n"
+       "// (Target::get returns no target: REQ-SAFE-41, proved in talOS/devices), not\n"
+       "// this node's evidence.",
+    4: "// REQ-CONTRACT-25: matrix case 4, the node's `state` still published,\n"
+       "// `enabled` false, once its lane is released. The neutral request is the\n"
+       "// devices flush's (Target::get returns no target: REQ-SAFE-41, proved in\n"
+       "// talOS/devices), not this node's evidence.",
+    5: "// REQ-CONTRACT-25: matrix case 5, the node's `state` published, `enabled`\n"
+       "// false, while no target was ever sent. The neutral request is the devices\n"
+       "// flush's (Target::get returns no target: REQ-SAFE-41, proved in\n"
+       "// talOS/devices), not this node's evidence.",
+    6: "// REQ-CONTRACT-25: matrix case 6, the node's `state` still published,\n"
+       "// `enabled` false, once the Driver Station view is stale. The neutral request\n"
+       "// is the devices flush's (Target::get returns no target: REQ-SAFE-41, proved\n"
+       "// in talOS/devices), not this node's evidence.",
+    7: "// REQ-CONTRACT-25",
+    10: "// REQ-SAFE-07: matrix case 10, the current mode's lane drives the node end to\n"
+        "// end through its Target; the other mode's lane going neutral is the\n"
+        "// flush's (REQ-SAFE-41).",
+    12: "// REQ-RT-06: the steady-state tick (target read, request, flush, state\n"
+        "// publish) allocates nothing. The target is published before the window and\n"
+        "// stays fresh through it (60 ms < command_timeout_us).",
+}
+
+
+def build_cc_actuator_test(
+    *,
+    head=None,
+    fixture_aliases="  using Target = @PASCAL@::Target;\n  using State = @PASCAL@::State;\n",
+    hold_param=("double", "demand"),
+    motor_name="@NAME@_motor",
+    active_mode="Mode::kVelocity",
+    cmd="30.0",
+    auto_cmd="20.0",
+    auto_demand="20.0",
+    drives_test=_CC_VELOCITY_DRIVES_TEST,
+    cases_8_9=_CC_VELOCITY_CASES_8_9,
+    comments=None,
+    feedback_device="@NAME@_motor",
+    feedback_field="connected",
+    feedback_gate_comment="  // The neighbor's motor keeps the robot enabled (testdata/robot.toml), so\n"
+                          "  // the node's own feedback gate is what stops it.\n",
+    fixture_extra="",
+    feedback_pre_assert="",
+    verbose_notes=True,
+    extra_tests="",
+):
+    """Build the C++ actuator node test matrix template (defaults to velocity)."""
+    if head is None:
+        head = CC_TEST_HEAD.replace("#include <chrono>\n", "#include <chrono>\n#include <cmath>\n")
+    c = comments if comments is not None else _CC_DEFAULT_COMMENTS
+    hold_type, hold_name = hold_param
+    ds_hold = "         // past command_timeout_us: the DS is stale" if verbose_notes else ""
+    rel_note = "  // The node's own evidence: it stopped driving the moment the lane went.\n" if verbose_notes else ""
+    ds_note = "  // The node's own evidence: it does not keep driving on its last target.\n" if verbose_notes else ""
+    reenable_note = (
+        "  // Re-enabled. SimHardware publishes the packet at its next 20 ms hook,\n"
+        "  // which the Sim runs after the node's tick at that instant, so the packet\n"
+        "  // waits for the node's next drain; a target its producer queued under the\n"
+        "  // earlier enable, published before that drain, arrives in the same one.\n"
+        if verbose_notes else ""
+    )
+    current_note = (
+        "  // The same target stamped with the current generation drives at once.\n"
+        if verbose_notes else ""
+    )
+    return (
+        head
+        + """\
+using talos::hardware::Mode;
+using talos::testing::AllocationProbe;
+using talos::testing::DriverStationGeneration;
+using talos::testing::DsPacket;
+using talos::testing::PublishTarget;
+using talos::testing::ReleaseTarget;
+using talos::testing::Sim;
+using talos::testing::SimHardware;
+namespace ds = talos::driver_station;
+
+"""
+        + CC_TEST_RUNFILE
+        + f"""
+// The node test matrix (tools/check_node_matrix.py in the talos repository):
+// the case names are the matrix's, which //tools:check_node_matrix checks.
+class @PASCAL@Test : public ::testing::Test {{
+ protected:
+{fixture_aliases}
+  // An enabled teleop robot: the default policy reads the teleop lane.
+  void Teleop() {{
+    hw.enable();
+    hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
+    sim.step(10ms);  // the mode is current before any lane arrives
+  }}
+  // Holds a lane the way a producer does: republished every 20 ms.
+  void Hold({hold_type} {hold_name}, std::chrono::milliseconds duration,
+            const char* source = "teleop") {{
+    for (auto t = 0ms; t < duration; t += 20ms) {{
+      PublishTarget(sim, "@NAME@", source, Target{{{hold_name}}});
+      sim.step(20ms);
+    }}
+  }}
+{fixture_extra}  Mode Request() const {{
+    // What the node asked for (the flush sends neutral for an unset motor).
+    return hw.motor_request("@NAME@", "{motor_name}").mode;
+  }}
+  Mode Applied() const {{
+    // What the gateway applies, after its enable and expiry gates.
+    return hw.applied_motor("@NAME@", "{motor_name}").mode;
+  }}
+"""
+        + CC_TEST_FIXTURE_END
+        + f"""
+{drives_test}
+{c[2]}
+TEST_F(@PASCAL@Test, DisabledRobotGoesNeutral) {{
   Teleop();
-  Hold(30.0, 40ms, "auto");  // autonomous's lane, live, in teleop
+  Hold({cmd}, 40ms);
+  ASSERT_EQ(Applied(), {active_mode});  // driving before the disable
+  hw.enable(false);
+  Hold({cmd}, 60ms);
+  EXPECT_EQ(Request(), Mode::kNeutral);
+  EXPECT_EQ(Applied(), Mode::kNeutral);
+  EXPECT_FALSE(Latest().enabled());  // state keeps publishing
+}}
+
+{c[3]}
+TEST_F(@PASCAL@Test, StaleLaneGoesNeutral) {{
+  Teleop();
+  Hold({cmd}, 40ms);
+  ASSERT_EQ(Request(), {active_mode});
+
+  sim.step(150ms);  // past command_timeout_us: the lane is stale
+  EXPECT_EQ(Request(), Mode::kNeutral);
+  EXPECT_EQ(Applied(), Mode::kNeutral);
+  EXPECT_FALSE(Latest().enabled());  // state keeps publishing
+}}
+
+{c[4]}
+TEST_F(@PASCAL@Test, ReleasedLaneGoesNeutral) {{
+  Teleop();
+  Hold({cmd}, 40ms);
+  ASSERT_EQ(Request(), {active_mode});
+
+  ReleaseTarget<Target>(sim, "@NAME@", "teleop");
+  sim.step(40ms);
+  EXPECT_EQ(Request(), Mode::kNeutral);
+  EXPECT_EQ(Applied(), Mode::kNeutral);
+{rel_note}  EXPECT_FALSE(Latest().enabled());
+}}
+
+{c[5]}
+TEST_F(@PASCAL@Test, NeverSentGoesNeutral) {{
+  Teleop();
+  sim.step(60ms);
+  EXPECT_EQ(Request(), Mode::kNeutral);
+  EXPECT_FALSE(Latest().enabled());
+}}
+
+{c[6]}
+TEST_F(@PASCAL@Test, DriverStationLossGoesNeutral) {{
+  Teleop();
+  Hold({cmd}, 40ms);
+  ASSERT_EQ(Request(), {active_mode});
+
+  hw.stop_driver_station();  // the bridge stops forwarding DS packets
+  Hold({cmd}, 160ms);{ds_hold}
+  EXPECT_EQ(Request(), Mode::kNeutral);
+  EXPECT_EQ(Applied(), Mode::kNeutral);
+{ds_note}  EXPECT_FALSE(Latest().enabled());
+}}
+
+{c[7]}
+TEST_F(@PASCAL@Test, DisconnectedFeedbackGoesNeutral) {{
+  Teleop();
+  Hold({cmd}, 40ms);
+  ASSERT_EQ(Request(), {active_mode});
+{feedback_pre_assert}
+  hw.set_connected("@NAME@", "{feedback_device}", false);
+  Hold({cmd}, 40ms);
+{feedback_gate_comment}  ASSERT_TRUE(talos::robot_enabled(sim.node("@NAME@")));
+  EXPECT_EQ(Request(), Mode::kNeutral);
+  EXPECT_EQ(Applied(), Mode::kNeutral);
+  const State state = Latest();
+  EXPECT_FALSE(state.{feedback_field}());
+  EXPECT_FALSE(state.enabled());
+}}
+
+{cases_8_9}
+{c[10]}
+TEST_F(@PASCAL@Test, OtherModesLaneIsIgnored) {{
+  Teleop();
+  Hold({cmd}, 40ms, "auto");  // autonomous's lane, live, in teleop
   EXPECT_EQ(Request(), Mode::kNeutral);
   ReleaseTarget<Target>(sim, "@NAME@", "auto");
-  Hold(30.0, 40ms);  // teleop's lane drives in teleop
-  ASSERT_EQ(Request(), Mode::kVelocity);
+  Hold({cmd}, 40ms);  // teleop's lane drives in teleop
+  ASSERT_EQ(Request(), {active_mode});
 
   hw.set_driver_station(DsPacket(ds::kEnabled | ds::kAutonomous));
   sim.step(10ms);
-  Hold(30.0, 40ms);  // teleop's lane, live, in autonomous
+  Hold({cmd}, 40ms);  // teleop's lane, live, in autonomous
   EXPECT_EQ(Request(), Mode::kNeutral);
-  Hold(20.0, 40ms, "auto");
-  const auto request = hw.motor_request("@NAME@", "@NAME@_motor");
-  EXPECT_EQ(request.mode, Mode::kVelocity);
-  EXPECT_DOUBLE_EQ(request.demand, 20.0);
-}
+  Hold({auto_cmd}, 40ms, "auto");
+  const auto request = hw.motor_request("@NAME@", "{motor_name}");
+  EXPECT_EQ(request.mode, {active_mode});
+  EXPECT_DOUBLE_EQ(request.demand, {auto_demand});
+}}
 
 // Matrix case 11: the node drives again on a target of the current generation.
 // Refusing the earlier one is Target's and the flush's (REQ-SAFE-09 in
 // talOS/devices/target_test.cc, and REQ-SAFE-41).
-TEST_F(@PASCAL@Test, EarlierGenerationTargetIsIgnored) {
+TEST_F(@PASCAL@Test, EarlierGenerationTargetIsIgnored) {{
   Teleop();
-  Hold(30.0, 40ms);
-  ASSERT_EQ(Request(), Mode::kVelocity);
+  Hold({cmd}, 40ms);
+  ASSERT_EQ(Request(), {active_mode});
   const std::uint64_t before = DriverStationGeneration(sim);
   hw.set_driver_station(DsPacket(ds::kTeleop));  // disabled
   sim.step(40ms);
-  // Re-enabled. SimHardware publishes the packet at its next 20 ms hook,
-  // which the Sim runs after the node's tick at that instant, so the packet
-  // waits for the node's next drain; a target its producer queued under the
-  // earlier enable, published before that drain, arrives in the same one.
-  hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
+{reenable_note}  hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
   sim.step(20ms);
   ASSERT_NE(DriverStationGeneration(sim), before);
-  PublishTarget(sim, "@NAME@", "teleop", Target{30.0}, before);
+  PublishTarget(sim, "@NAME@", "teleop", Target{{{cmd}}}, before);
   sim.step(20ms);
   EXPECT_EQ(Request(), Mode::kNeutral);
-  // The same target stamped with the current generation drives at once.
-  PublishTarget(sim, "@NAME@", "teleop", Target{30.0});
+{current_note}  PublishTarget(sim, "@NAME@", "teleop", Target{{{cmd}}});
   sim.step(20ms);
-  EXPECT_EQ(Request(), Mode::kVelocity);
-}
+  EXPECT_EQ(Request(), {active_mode});
+}}
 
-// REQ-RT-06: the steady-state tick (target read, request, flush, state
-// publish) allocates nothing. The target is published before the window and
-// stays fresh through it (60 ms < command_timeout_us).
-TEST_F(@PASCAL@Test, UpdateDoesNotAllocate) {
-  if (const auto why = AllocationProbe::Unsupported(); !why.empty()) {
+{c[12]}
+TEST_F(@PASCAL@Test, UpdateDoesNotAllocate) {{
+  if (const auto why = AllocationProbe::Unsupported(); !why.empty()) {{
     GTEST_SKIP() << why;
-  }
+  }}
   Teleop();
-  Hold(30.0, 40ms);
-  PublishTarget(sim, "@NAME@", "teleop", Target{30.0});
+  Hold({cmd}, 40ms);
+  PublishTarget(sim, "@NAME@", "teleop", Target{{{cmd}}});
   AllocationProbe probe;
   probe.start();
   sim.step(60ms);
   EXPECT_EQ(probe.stop(), 0u) << probe.sites();
-  EXPECT_EQ(Request(), Mode::kVelocity);
-}
-
-}  // namespace
-}  // namespace @NAME@
+  EXPECT_EQ(Request(), {active_mode});
+}}
+{extra_tests}
+}}  // namespace
+}}  // namespace @NAME@
 """
+    )
+
+
+# std::isfinite, for the non-finite demand case. The comment inside
+# Request() and Applied() keeps clang-format from joining either into one
+# line for a short name (examples/wrist_repo), so the file is formatted
+# whatever the name's length.
+CC_TEST = build_cc_actuator_test()
 
 # The end of a generated node_test.cc, before which the position tests go.
 NAMESPACE_END = "}}  // namespace\n}}  // namespace {name}\n"

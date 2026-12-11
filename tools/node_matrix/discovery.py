@@ -7,11 +7,11 @@ subsystem configs (`_Configs`, `output_owners`), and enumerates test targets
 across explicit paths or workspace default roots (`default_roots`, `targets`).
 """
 
-import ast
 import os
 import re
 import tomllib
 
+from .. import build_ast_eval as _build_ast_eval
 from ..layers import policy as _layers_policy
 
 from .common import (
@@ -19,7 +19,6 @@ from .common import (
     NON_ROBOT_ROOTS,
     MatrixError,
     _repository_root,
-    callee,
     is_test,
     language,
     read,
@@ -125,37 +124,18 @@ def package_sources(directory):
 
 def node_rules(directory):
     """[(language, testonly)] of the nodes `directory`'s BUILD file
-    declares, parsed via AST (failing closed on SyntaxError)."""
+    declares, parsed via `build_ast_eval.parse_build_rules` (failing closed on
+    SyntaxError)."""
     for build in ("BUILD", "BUILD.bazel"):
         path = os.path.join(directory, build)
         if os.path.isfile(path):
-            text = read(path)
-            try:
-                tree = ast.parse(text, filename=path)
-            except SyntaxError as error:
-                raise MatrixError(
-                    f"{path}: cannot parse BUILD file: {error}") from error
-            aliases = dict(NODE_RULE_LANG)
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Call) and callee(node) == "load":
-                    for kw in node.keywords:
-                        if (kw.arg and isinstance(kw.value, ast.Constant)
-                                and kw.value.value in NODE_RULE_LANG):
-                            aliases[kw.arg] = NODE_RULE_LANG[kw.value.value]
-            rules = []
-            for node in ast.walk(tree):
-                if not isinstance(node, ast.Call):
-                    continue
-                lang = aliases.get(callee(node))
-                if lang is None:
-                    continue
-                is_testonly = any(
-                    kw.arg == "testonly"
-                    and isinstance(kw.value, ast.Constant)
-                    and kw.value.value is True
-                    for kw in node.keywords)
-                rules.append((lang, is_testonly))
-            return rules
+            parsed = _build_ast_eval.parse_build_rules(path, read(path))
+            if parsed is None:
+                raise MatrixError(f"{path}: cannot parse BUILD file")
+            return [
+                (NODE_RULE_LANG[rule.kind], rule.attrs.get("testonly") is True)
+                for rule in parsed if rule.kind in NODE_RULE_LANG
+            ]
     return []
 
 

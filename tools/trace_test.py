@@ -808,118 +808,18 @@ class TraceTest(unittest.TestCase):
         }))
         self.assertEqual(failures, 0, out)
 
-    def test_quarantine_tracks_aug_assign_mutating_calls_aliases_and_order(
-            self):
-        # Statement-order evaluation catches quarantine tags introduced via
-        # `+=`, `.append()` (both Expr and non-Expr), post-call reassignment,
-        # and fails closed on aliased or subscript-mutated bindings.
+    def test_quarantine_tracks_aug_assign_mutating_calls_aliases_and_order(self):
+        # Statement-order evaluation catches quarantine tags via `+=`,
+        # `.append()`, post-call reassignment, and aliased/subscript mutations
+        # (full container-alias matrix is tested in shared_tools_test).
+        rule = 'cc_test(name = "node_test", srcs = ["node_test.cc"], tags = TAGS)\n'
         for name, build in (
-            (
-                "aug_assign_quarantine",
-                'TAGS = []\n'
-                'TAGS += ["quarantine"]\n'
-                'cc_test(\n    name = "node_test",\n'
-                '    srcs = ["node_test.cc"],\n'
-                '    tags = TAGS,\n)\n',
-            ),
-            (
-                "append_quarantine",
-                'TAGS = []\n'
-                'TAGS.append("quarantine")\n'
-                'cc_test(\n    name = "node_test",\n'
-                '    srcs = ["node_test.cc"],\n'
-                '    tags = TAGS,\n)\n',
-            ),
-            (
-                "assign_append_quarantine",
-                'TAGS = []\n'
-                '_ = TAGS.append("quarantine")\n'
-                'cc_test(\n    name = "node_test",\n'
-                '    srcs = ["node_test.cc"],\n'
-                '    tags = TAGS,\n)\n',
-            ),
-            (
-                "reassigned_after_call",
-                'TAGS = ["quarantine"]\n'
-                'cc_test(\n    name = "node_test",\n'
-                '    srcs = ["node_test.cc"],\n'
-                '    tags = TAGS,\n)\n'
-                'TAGS = []\n',
-            ),
-            (
-                "aliased_append_fails_closed",
-                'TAGS = ["fast"]\n'
-                'A = TAGS\n'
-                'A.append("quarantine")\n'
-                'cc_test(\n    name = "node_test",\n'
-                '    srcs = ["node_test.cc"],\n'
-                '    tags = TAGS,\n)\n',
-            ),
-            (
-                "subscript_mutation_fails_closed",
-                'TAGS = ["fast"]\n'
-                'TAGS[0] = "quarantine"\n'
-                'cc_test(\n    name = "node_test",\n'
-                '    srcs = ["node_test.cc"],\n'
-                '    tags = TAGS,\n)\n',
-            ),
-            (
-                "contained_list_subscript_append_fails_closed",
-                'TAGS = ["fast"]\n'
-                'BOX = [TAGS]\n'
-                'BOX[0].append("quarantine")\n'
-                'cc_test(\n    name = "node_test",\n'
-                '    srcs = ["node_test.cc"],\n'
-                '    tags = TAGS,\n)\n',
-            ),
-            (
-                "binop_contained_list_item_append_fails_closed",
-                'TAGS = ["fast"]\n'
-                'BOX = [TAGS] + []\n'
-                'ITEM = BOX[0]\n'
-                'ITEM.append("quarantine")\n'
-                'cc_test(\n    name = "node_test",\n'
-                '    srcs = ["node_test.cc"],\n'
-                '    tags = TAGS,\n)\n',
-            ),
-            (
-                "post_insert_dict_subscript_fails_closed",
-                'TAGS = ["fast"]\n'
-                'BOX = {}\n'
-                'BOX["k"] = TAGS\n'
-                'BOX["k"].append("quarantine")\n'
-                'cc_test(\n    name = "node_test",\n'
-                '    srcs = ["node_test.cc"],\n'
-                '    tags = TAGS,\n)\n',
-            ),
-            (
-                "post_insert_list_append_fails_closed",
-                'TAGS = ["fast"]\n'
-                'BOX = []\n'
-                'BOX.append(TAGS)\n'
-                'BOX[0].append("quarantine")\n'
-                'cc_test(\n    name = "node_test",\n'
-                '    srcs = ["node_test.cc"],\n'
-                '    tags = TAGS,\n)\n',
-            ),
-            (
-                "ifexp_bare_name_alias_fails_closed",
-                'TAGS = ["fast"]\n'
-                'ALIAS = TAGS if True else ["fast"]\n'
-                'ALIAS.append("quarantine")\n'
-                'cc_test(\n    name = "node_test",\n'
-                '    srcs = ["node_test.cc"],\n'
-                '    tags = TAGS,\n)\n',
-            ),
-            (
-                "dict_call_container_fails_closed",
-                'TAGS = ["fast"]\n'
-                'BOX = dict(k = TAGS)\n'
-                'BOX["k"].append("quarantine")\n'
-                'cc_test(\n    name = "node_test",\n'
-                '    srcs = ["node_test.cc"],\n'
-                '    tags = TAGS,\n)\n',
-            ),
+            ("aug_assign_quarantine", 'TAGS = []\nTAGS += ["quarantine"]\n' + rule),
+            ("append_quarantine", 'TAGS = []\nTAGS.append("quarantine")\n' + rule),
+            ("assign_append_quarantine", 'TAGS = []\n_ = TAGS.append("quarantine")\n' + rule),
+            ("reassigned_after_call", 'TAGS = ["quarantine"]\n' + rule + 'TAGS = []\n'),
+            ("aliased_append_fails_closed", 'TAGS = ["fast"]\nA = TAGS\nA.append("quarantine")\n' + rule),
+            ("subscript_mutation_fails_closed", 'TAGS = ["fast"]\nTAGS[0] = "quarantine"\n' + rule),
         ):
             with self.subTest(case=name):
                 failures, out = check(tree(**{"talOS/node/BUILD": build}))

@@ -1,13 +1,12 @@
 """RollerWithSensor archetype BUILD, C++/Python node, test, and TOML templates."""
 
 from .templates_cpp import (
-    CC_TEST_FIXTURE_END,
     CC_TEST_HEAD,
-    CC_TEST_RUNFILE,
+    build_cc_actuator_test,
 )
 from .templates_py import (
-    PY_TEST_END,
     PY_TEST_SETUP,
+    build_py_actuator_test,
 )
 from .templates_toml import (
     CC_TESTDATA_SUBSYSTEM_TABLE,
@@ -163,53 +162,27 @@ talos::mechanisms::RollerCommand @PASCAL@::ToRollerCommand(Command command) {
 }  // namespace @NAME@
 """
 
-CC_ROLLER_TEST = CC_TEST_HEAD + """\
-using talos::hardware::Mode;
-using talos::testing::AllocationProbe;
-using talos::testing::DriverStationGeneration;
-using talos::testing::DsPacket;
-using talos::testing::PublishTarget;
-using talos::testing::ReleaseTarget;
-using talos::testing::Sim;
-using talos::testing::SimHardware;
-namespace ds = talos::driver_station;
-
-""" + CC_TEST_RUNFILE + """
-// The node test matrix (tools/check_node_matrix.py in the talos repository):
-// the case names are the matrix's, which //tools:check_node_matrix checks.
-class @PASCAL@Test : public ::testing::Test {
- protected:
-  using Command = @PASCAL@::Command;
-  using Target = @PASCAL@::Target;
-  using Phase = @PASCAL@::Phase;
-  using State = @PASCAL@::State;
-
-  // An enabled teleop robot: the default policy reads the teleop lane.
-  void Teleop() {
-    hw.enable();
-    hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
-    sim.step(10ms);  // the mode is current before any lane arrives
-  }
-  // Holds a lane the way a producer does: republished every 20 ms.
-  void Hold(Command command, std::chrono::milliseconds duration,
-            const char* source = "teleop") {
-    for (auto t = 0ms; t < duration; t += 20ms) {
-      PublishTarget(sim, "@NAME@", source, Target{command});
-      sim.step(20ms);
-    }
-  }
-  void SetPiece(bool present) {
-    hw.set_digital_input("@NAME@", "@NAME@_sensor", present);
-  }
-  Mode Request() const {
-    // What the node asked for (the flush sends neutral for an unset motor).
-    return hw.motor_request("@NAME@", "@NAME@").mode;
-  }
-  Mode Applied() const {
-    // What the gateway applies, after its enable and expiry gates.
-    return hw.applied_motor("@NAME@", "@NAME@").mode;
-  }
-""" + CC_TEST_FIXTURE_END + """
+CC_ROLLER_TEST = build_cc_actuator_test(
+    head=CC_TEST_HEAD,
+    fixture_aliases=(
+        "  using Command = @PASCAL@::Command;\n"
+        "  using Target = @PASCAL@::Target;\n"
+        "  using Phase = @PASCAL@::Phase;\n"
+        "  using State = @PASCAL@::State;\n"
+    ),
+    hold_param=("Command", "command"),
+    motor_name="@NAME@",
+    active_mode="Mode::kVoltage",
+    cmd="Command::INTAKE",
+    auto_cmd="Command::INTAKE",
+    auto_demand="6.0",
+    verbose_notes=False,
+    fixture_extra=(
+        "  void SetPiece(bool present) {\n"
+        '    hw.set_digital_input("@NAME@", "@NAME@_sensor", present);\n'
+        "  }\n"
+    ),
+    drives_test="""\
 // REQ-SAFE-07, REQ-SAFE-38
 TEST_F(@PASCAL@Test, DrivesAtALiveLane) {
   Teleop();
@@ -246,148 +219,43 @@ TEST_F(@PASCAL@Test, DrivesAtALiveLane) {
   EXPECT_EQ(Latest().phase(), Phase::IDLE);
   EXPECT_FALSE(Latest().enabled());
 }
-
-// REQ-CONTRACT-25, REQ-SAFE-38: matrix case 2, `state` still published with
-// `enabled == false` while disabled.
-TEST_F(@PASCAL@Test, DisabledRobotGoesNeutral) {
-  Teleop();
-  Hold(Command::INTAKE, 40ms);
-  ASSERT_EQ(Applied(), Mode::kVoltage);  // driving before the disable
-  hw.enable(false);
-  Hold(Command::INTAKE, 60ms);
-  EXPECT_EQ(Request(), Mode::kNeutral);
-  EXPECT_EQ(Applied(), Mode::kNeutral);
-  EXPECT_FALSE(Latest().enabled());  // state keeps publishing
-}
-
-// REQ-CONTRACT-25, REQ-SAFE-38: matrix case 3, stale lane goes neutral.
-TEST_F(@PASCAL@Test, StaleLaneGoesNeutral) {
-  Teleop();
-  Hold(Command::INTAKE, 40ms);
-  ASSERT_EQ(Request(), Mode::kVoltage);
-
-  sim.step(150ms);  // past command_timeout_us: the lane is stale
-  EXPECT_EQ(Request(), Mode::kNeutral);
-  EXPECT_EQ(Applied(), Mode::kNeutral);
-  EXPECT_FALSE(Latest().enabled());  // state keeps publishing
-}
-
-// REQ-CONTRACT-25, REQ-SAFE-38: matrix case 4, released lane goes neutral.
-TEST_F(@PASCAL@Test, ReleasedLaneGoesNeutral) {
-  Teleop();
-  Hold(Command::INTAKE, 40ms);
-  ASSERT_EQ(Request(), Mode::kVoltage);
-
-  ReleaseTarget<Target>(sim, "@NAME@", "teleop");
-  sim.step(40ms);
-  EXPECT_EQ(Request(), Mode::kNeutral);
-  EXPECT_EQ(Applied(), Mode::kNeutral);
-  EXPECT_FALSE(Latest().enabled());
-}
-
-// REQ-CONTRACT-25, REQ-SAFE-38: matrix case 5, never-sent lane stays neutral.
-TEST_F(@PASCAL@Test, NeverSentGoesNeutral) {
-  Teleop();
-  sim.step(60ms);
-  EXPECT_EQ(Request(), Mode::kNeutral);
-  EXPECT_FALSE(Latest().enabled());
-}
-
-// REQ-CONTRACT-25, REQ-SAFE-38: matrix case 6, Driver Station loss goes
-// neutral.
-TEST_F(@PASCAL@Test, DriverStationLossGoesNeutral) {
-  Teleop();
-  Hold(Command::INTAKE, 40ms);
-  ASSERT_EQ(Request(), Mode::kVoltage);
-
-  hw.stop_driver_station();  // the bridge stops forwarding DS packets
-  Hold(Command::INTAKE, 160ms);
-  EXPECT_EQ(Request(), Mode::kNeutral);
-  EXPECT_EQ(Applied(), Mode::kNeutral);
-  EXPECT_FALSE(Latest().enabled());
-}
-
-// REQ-CONTRACT-25, REQ-SAFE-38, REQ-SAFE-46: intaking stays neutral while the
-// piece sensor is disconnected and reports sensor_connected == false.
-TEST_F(@PASCAL@Test, DisconnectedFeedbackGoesNeutral) {
-  Teleop();
-  Hold(Command::INTAKE, 40ms);
-  ASSERT_EQ(Request(), Mode::kVoltage);
-  ASSERT_TRUE(Latest().sensor_connected());
-
-  hw.set_connected("@NAME@", "@NAME@_sensor", false);
-  Hold(Command::INTAKE, 40ms);
-  // The neighbor's motor keeps the robot enabled (testdata/robot.toml), so the
-  // roller's own sensor-validity gate is what stops intaking.
-  ASSERT_TRUE(talos::robot_enabled(sim.node("@NAME@")));
-  EXPECT_EQ(Request(), Mode::kNeutral);
-  EXPECT_EQ(Applied(), Mode::kNeutral);
-  const State state = Latest();
-  EXPECT_FALSE(state.sensor_connected());
-  EXPECT_FALSE(state.enabled());
-}
-
+""",
+    cases_8_9="""\
 // matrix: n/a 8 (command is an enum; no numeric demand to be non-finite)
 // matrix: n/a 9 (RollerWithSensor parameters, tested in talos)
 // Once this node calls node.param(...), replace n/a 9 above with a
 // BadParameterFailsConstruction test.
-
-// REQ-SAFE-07: matrix case 10, only the current mode's lane drives the node.
-TEST_F(@PASCAL@Test, OtherModesLaneIsIgnored) {
-  Teleop();
-  Hold(Command::INTAKE, 40ms, "auto");  // autonomous's lane, live, in teleop
-  EXPECT_EQ(Request(), Mode::kNeutral);
-  ReleaseTarget<Target>(sim, "@NAME@", "auto");
-  Hold(Command::INTAKE, 40ms);  // teleop's lane drives in teleop
-  ASSERT_EQ(Request(), Mode::kVoltage);
-
-  hw.set_driver_station(DsPacket(ds::kEnabled | ds::kAutonomous));
-  sim.step(10ms);
-  Hold(Command::INTAKE, 40ms);  // teleop's lane, live, in autonomous
-  EXPECT_EQ(Request(), Mode::kNeutral);
-  Hold(Command::INTAKE, 40ms, "auto");
-  const auto request = hw.motor_request("@NAME@", "@NAME@");
-  EXPECT_EQ(request.mode, Mode::kVoltage);
-  EXPECT_DOUBLE_EQ(request.demand, 6.0);
-}
-
-// Matrix case 11: the node drives again on a target of the current generation.
-// Refusing the earlier one is Target's and the flush's (REQ-SAFE-09 in
-// talOS/devices/target_test.cc, and REQ-SAFE-41).
-TEST_F(@PASCAL@Test, EarlierGenerationTargetIsIgnored) {
-  Teleop();
-  Hold(Command::INTAKE, 40ms);
-  ASSERT_EQ(Request(), Mode::kVoltage);
-  const std::uint64_t before = DriverStationGeneration(sim);
-  hw.set_driver_station(DsPacket(ds::kTeleop));  // disabled
-  sim.step(40ms);
-  hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
-  sim.step(20ms);
-  ASSERT_NE(DriverStationGeneration(sim), before);
-  PublishTarget(sim, "@NAME@", "teleop", Target{Command::INTAKE}, before);
-  sim.step(20ms);
-  EXPECT_EQ(Request(), Mode::kNeutral);
-  PublishTarget(sim, "@NAME@", "teleop", Target{Command::INTAKE});
-  sim.step(20ms);
-  EXPECT_EQ(Request(), Mode::kVoltage);
-}
-
-// REQ-RT-06: the steady-state tick (target read, request, flush, state
-// publish) allocates nothing.
-TEST_F(@PASCAL@Test, UpdateDoesNotAllocate) {
-  if (const auto why = AllocationProbe::Unsupported(); !why.empty()) {
-    GTEST_SKIP() << why;
-  }
-  Teleop();
-  Hold(Command::INTAKE, 40ms);
-  PublishTarget(sim, "@NAME@", "teleop", Target{Command::INTAKE});
-  AllocationProbe probe;
-  probe.start();
-  sim.step(60ms);
-  EXPECT_EQ(probe.stop(), 0u) << probe.sites();
-  EXPECT_EQ(Request(), Mode::kVoltage);
-}
-
+""",
+    comments={
+        2: (
+            "// REQ-CONTRACT-25, REQ-SAFE-38: matrix case 2, `state` still published with\n"
+            "// `enabled == false` while disabled."
+        ),
+        3: "// REQ-CONTRACT-25, REQ-SAFE-38: matrix case 3, stale lane goes neutral.",
+        4: "// REQ-CONTRACT-25, REQ-SAFE-38: matrix case 4, released lane goes neutral.",
+        5: "// REQ-CONTRACT-25, REQ-SAFE-38: matrix case 5, never-sent lane stays neutral.",
+        6: (
+            "// REQ-CONTRACT-25, REQ-SAFE-38: matrix case 6, Driver Station loss goes\n"
+            "// neutral."
+        ),
+        7: (
+            "// REQ-CONTRACT-25, REQ-SAFE-38, REQ-SAFE-46: intaking stays neutral while the\n"
+            "// piece sensor is disconnected and reports sensor_connected == false."
+        ),
+        10: "// REQ-SAFE-07: matrix case 10, only the current mode's lane drives the node.",
+        12: (
+            "// REQ-RT-06: the steady-state tick (target read, request, flush, state\n"
+            "// publish) allocates nothing."
+        ),
+    },
+    feedback_device="@NAME@_sensor",
+    feedback_field="sensor_connected",
+    feedback_pre_assert="  ASSERT_TRUE(Latest().sensor_connected());\n",
+    feedback_gate_comment=(
+        "  // The neighbor's motor keeps the robot enabled (testdata/robot.toml), so the\n"
+        "  // roller's own sensor-validity gate is what stops intaking.\n"
+    ),
+    extra_tests="""
 // REQ-SAFE-38: feeding a held piece drives feed_v for feed_us, then idles.
 TEST_F(@PASCAL@Test, FeedsAHeldPiece) {
   SetPiece(true);
@@ -405,10 +273,8 @@ TEST_F(@PASCAL@Test, FeedsAHeldPiece) {
   EXPECT_EQ(Request(), Mode::kNeutral);
   EXPECT_EQ(Latest().phase(), Phase::IDLE);
 }
-
-}  // namespace
-}  // namespace @NAME@
-"""
+""",
+)
 
 PY_ROLLER_NODE = '''\
 """@PASCAL@: drives a roller with a piece sensor using RollerWithSensor.
@@ -465,52 +331,21 @@ class @PASCAL@:
                         output_v=r.output_v)
 '''
 
-PY_ROLLER_TEST = '''\
-"""Node tests: the class on talos.testing.Sim.
-
-@PASCAL@Test is the node test matrix (tools/check_node_matrix.py in the talos
-repository): the case names are the matrix's, which talos's
-//tools:check_node_matrix looks for.
-"""
-
-''' + PY_TEST_SETUP + '''\
-        self.set_piece(False)
-
-    def teleop(self, enabled=True):
-        """Robot enabled (or not) in teleop: the default policy reads the
-        teleop lane. Steps so the mode is current before any lane."""
-        self.hw.enable(enabled)
-        self.hw.set_driver_station(enabled=True, teleop=True)
-        self.sim.step(0.01)
-
-    def set_piece(self, present):
-        self.hw.set_digital_input("@NAME@", "@NAME@_sensor", present)
-
-    def send(self, command, source="teleop", mode_since_us=None):
-        """One target on a lane, stamped like a producer that has drained
-        the newest Driver Station packet, or with `mode_since_us`."""
-        self.sim.publish_target(@PASCAL@Target, "@NAME@", source,
-                                mode_since_us=mode_since_us,
-                                command=command)
-
-    def hold(self, command, seconds, source="teleop"):
-        """Republishes a lane every 20 ms, as a producer does."""
-        for _ in range(round(seconds / 0.02)):
-            self.send(command, source)
-            self.sim.step(0.02)
-
-    def mode(self):
-        """What the node asked for (the flush sends neutral for an unset
-        motor)."""
-        return self.hw.motor_request("@NAME@", "@NAME@").mode
-
-    def applied(self):
-        """What the gateway applies, after its enable and expiry gates."""
-        return self.hw.applied_motor("@NAME@", "@NAME@").mode
-
-    def state(self):
-        return self.sim.latest(@PASCAL@State, topics.STATE)
-
+PY_ROLLER_TEST = build_py_actuator_test(
+    setup_head=PY_TEST_SETUP,
+    setup_extra="self.set_piece(False)",
+    send_arg=("command", "command"),
+    motor_name="@NAME@",
+    active_mode="talos.Mode.VOLTAGE",
+    cmd="@PASCAL@Command.INTAKE",
+    auto_cmd="@PASCAL@Command.INTAKE",
+    auto_demand="6.0",
+    verbose_notes=False,
+    helper_extra=(
+        "    def set_piece(self, present):\n"
+        '        self.hw.set_digital_input("@NAME@", "@NAME@_sensor", present)\n\n'
+    ),
+    drives_test="""\
     # REQ-SAFE-07, REQ-SAFE-38
     def test_drives_at_a_live_lane(self):
         self.teleop()
@@ -546,120 +381,49 @@ repository): the case names are the matrix's, which talos's
         self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
         self.assertEqual(self.state().phase, @PASCAL@Phase.IDLE)
         self.assertFalse(self.state().enabled)
-
-    # REQ-CONTRACT-25, REQ-SAFE-38: matrix case 2, `state` still published
-    # with `enabled` false while disabled.
-    def test_disabled_robot_goes_neutral(self):
-        self.teleop()
-        self.hold(@PASCAL@Command.INTAKE, 0.04)
-        self.assertEqual(self.applied(), talos.Mode.VOLTAGE)
-        self.hw.enable(False)
-        self.hold(@PASCAL@Command.INTAKE, 0.06)
-        self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
-        self.assertEqual(self.applied(), talos.Mode.NEUTRAL)
-        self.assertFalse(self.state().enabled)  # state keeps publishing
-
-    # REQ-CONTRACT-25, REQ-SAFE-38: matrix case 3, stale lane goes neutral.
-    def test_stale_lane_goes_neutral(self):
-        self.teleop()
-        self.hold(@PASCAL@Command.INTAKE, 0.04)
-        self.assertEqual(self.mode(), talos.Mode.VOLTAGE)
-        self.sim.step(0.15)  # past command_timeout_us
-        self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
-        self.assertEqual(self.applied(), talos.Mode.NEUTRAL)
-        self.assertFalse(self.state().enabled)
-
-    # REQ-CONTRACT-25, REQ-SAFE-38: matrix case 4, released lane goes neutral.
-    def test_released_lane_goes_neutral(self):
-        self.teleop()
-        self.hold(@PASCAL@Command.INTAKE, 0.04)
-        self.assertEqual(self.mode(), talos.Mode.VOLTAGE)
-        self.sim.release_target(@PASCAL@Target, "@NAME@", "teleop")
-        self.sim.step(0.04)
-        self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
-        self.assertEqual(self.applied(), talos.Mode.NEUTRAL)
-        self.assertFalse(self.state().enabled)
-
-    # REQ-CONTRACT-25, REQ-SAFE-38: matrix case 5, never-sent lane stays
-    # neutral.
-    def test_never_sent_goes_neutral(self):
-        self.teleop()
-        self.sim.step(0.06)
-        self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
-        self.assertFalse(self.state().enabled)
-
-    # REQ-CONTRACT-25, REQ-SAFE-38: matrix case 6, Driver Station loss goes
-    # neutral.
-    def test_driver_station_loss_goes_neutral(self):
-        self.teleop()
-        self.hold(@PASCAL@Command.INTAKE, 0.04)
-        self.assertEqual(self.mode(), talos.Mode.VOLTAGE)
-        self.hw.stop_driver_station()
-        self.hold(@PASCAL@Command.INTAKE, 0.16)
-        self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
-        self.assertEqual(self.applied(), talos.Mode.NEUTRAL)
-        self.assertFalse(self.state().enabled)
-
-    # REQ-CONTRACT-25, REQ-SAFE-38, REQ-SAFE-46: intaking stays neutral while
-    # the piece sensor is disconnected and reports sensor_connected False.
-    def test_disconnected_feedback_goes_neutral(self):
-        self.teleop()
-        self.hold(@PASCAL@Command.INTAKE, 0.04)
-        self.assertEqual(self.mode(), talos.Mode.VOLTAGE)
-        self.assertTrue(self.state().sensor_connected)
-        self.hw.set_connected("@NAME@", "@NAME@_sensor", False)
-        self.hold(@PASCAL@Command.INTAKE, 0.04)
-        # The neighbor's motor keeps the robot enabled (testdata/robot.toml),
-        # so the roller's own sensor-validity gate is what stops intaking.
-        self.assertTrue(talos.robot_enabled(self.sim.node("@NAME@")))
-        self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
-        self.assertEqual(self.applied(), talos.Mode.NEUTRAL)
-        state = self.state()
-        self.assertFalse(state.sensor_connected)
-        self.assertFalse(state.enabled)
-
+""",
+    cases_8_9="""\
     # matrix: n/a 8 (command is an enum; no numeric demand to be non-finite)
     # matrix: n/a 9 (RollerWithSensor parameters, tested in talos)
     # Once this node calls node.param(...), replace n/a 9 above with a
     # test_bad_parameter_fails_construction test.
-
-    # REQ-SAFE-07: matrix case 10, only the current mode's lane drives the
-    # node.
-    def test_other_modes_lane_is_ignored(self):
-        self.teleop()
-        self.hold(@PASCAL@Command.INTAKE, 0.04, source="auto")
-        self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
-        self.sim.release_target(@PASCAL@Target, "@NAME@", "auto")
-        self.hold(@PASCAL@Command.INTAKE, 0.04)
-        self.assertEqual(self.mode(), talos.Mode.VOLTAGE)
-        self.hw.set_driver_station(enabled=True, autonomous=True)
-        self.sim.step(0.02)
-        self.hold(@PASCAL@Command.INTAKE, 0.04)
-        self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
-        self.hold(@PASCAL@Command.INTAKE, 0.04, source="auto")
-        request = self.hw.motor_request("@NAME@", "@NAME@")
-        self.assertEqual(request.mode, talos.Mode.VOLTAGE)
-        self.assertEqual(request.demand, 6.0)
-
-    # Matrix case 11: the node drives again on a target of the current
-    # generation (REQ-SAFE-09 in talOS/devices/target_test.cc, REQ-SAFE-41).
-    def test_earlier_generation_target_is_ignored(self):
-        self.teleop()
-        self.hold(@PASCAL@Command.INTAKE, 0.04)
-        self.assertEqual(self.mode(), talos.Mode.VOLTAGE)
-        before = self.sim.driver_station_generation
-        self.hw.set_driver_station(teleop=True)  # disabled
-        self.sim.step(0.04)
-        self.hw.set_driver_station(enabled=True, teleop=True)
-        self.sim.step(0.02)
-        self.assertNotEqual(self.sim.driver_station_generation, before)
-        self.send(@PASCAL@Command.INTAKE, mode_since_us=before)
-        self.sim.step(0.02)
-        self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
-        self.send(@PASCAL@Command.INTAKE)
-        self.sim.step(0.02)
-        self.assertEqual(self.mode(), talos.Mode.VOLTAGE)
-
+""",
+    comments={
+        2: (
+            "    # REQ-CONTRACT-25, REQ-SAFE-38: matrix case 2, `state` still published\n"
+            "    # with `enabled` false while disabled."
+        ),
+        3: "    # REQ-CONTRACT-25, REQ-SAFE-38: matrix case 3, stale lane goes neutral.",
+        4: "    # REQ-CONTRACT-25, REQ-SAFE-38: matrix case 4, released lane goes neutral.",
+        5: (
+            "    # REQ-CONTRACT-25, REQ-SAFE-38: matrix case 5, never-sent lane stays\n"
+            "    # neutral."
+        ),
+        6: (
+            "    # REQ-CONTRACT-25, REQ-SAFE-38: matrix case 6, Driver Station loss goes\n"
+            "    # neutral."
+        ),
+        7: (
+            "    # REQ-CONTRACT-25, REQ-SAFE-38, REQ-SAFE-46: intaking stays neutral while\n"
+            "    # the piece sensor is disconnected and reports sensor_connected False."
+        ),
+        10: (
+            "    # REQ-SAFE-07: matrix case 10, only the current mode's lane drives the\n"
+            "    # node."
+        ),
+        11: (
+            "    # Matrix case 11: the node drives again on a target of the current\n"
+            "    # generation (REQ-SAFE-09 in talOS/devices/target_test.cc, REQ-SAFE-41)."
+        ),
+    },
+    feedback_device="@NAME@_sensor",
+    feedback_field="sensor_connected",
+    feedback_pre_assert="        self.assertTrue(self.state().sensor_connected)\n",
+    feedback_gate_comment=(
+        "        # The neighbor's motor keeps the robot enabled (testdata/robot.toml),\n"
+        "        # so the roller's own sensor-validity gate is what stops intaking.\n"
+    ),
+    extra_tests="""\
     # REQ-SAFE-38: feeding a held piece drives feed_v for feed_us, then idles.
     def test_feeds_a_held_piece(self):
         self.set_piece(True)
@@ -677,7 +441,8 @@ repository): the case names are the matrix's, which talos's
         self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
         self.assertEqual(self.state().phase, @PASCAL@Phase.IDLE)
 
-''' + PY_TEST_END
+""",
+)
 
 TESTDATA_ROLLER_PARAMETERS = """\
 sensor = "@NAME@_sensor"

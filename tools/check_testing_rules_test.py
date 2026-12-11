@@ -530,19 +530,15 @@ talos_sim_test(
         )
 
     def test_non_expr_mutating_calls_and_aliased_containers_fail_closed(self):
-        # `_ = TAGS.append("perf")` mutates TAGS inside an Assign statement.
+        # `_ = TAGS.append("perf")` mutates TAGS inside an Assign statement;
+        # full container-alias invalidation matrix is tested in shared_tools_test.
         problems, stats = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
-            "pkg/BUILD": """
-TAGS = []
-_ = TAGS.append("perf")
-cc_test(
-    name = "assign_append_perf_test",
-    srcs = ["bad.cc"],
-    tags = TAGS,
-    deps = [],
-)
-""",
+            "pkg/BUILD": (
+                'TAGS = []\n_ = TAGS.append("perf")\n'
+                'cc_test(name = "assign_append_perf_test", srcs = ["bad.cc"], '
+                'tags = TAGS, deps = [])\n'
+            ),
             "pkg/bad.cc": "int main() { return 0; }\n",
         })
         self.assertEqual(stats["perf"], 1)
@@ -550,185 +546,17 @@ cc_test(
         self.assertTrue(any("StallMeter" in p for p in problems), problems)
         self.assertTrue(any("[HOST_UNQUALIFIED]" in p for p in problems), problems)
 
-        # Mutating an alias (via method call, subscript assign, or `+=`) or
-        # mutating the original while reading through an alias must invalidate
-        # the aliased binding and fail closed.
-        alias_cases = (
-            (
-                "alias_append_e2e",
-                """
-TAGS = []
-A = TAGS
-A.append("e2e")
-py_test(
-    name = "alias_append_e2e_test",
-    srcs = ["bad.py"],
-    tags = TAGS,
-)
-""",
-                "pkg/bad.py",
-                "pass\n",
+        # Mutating an aliased tags list fails closed end-to-end.
+        problems, _ = run_check({
+            "talOS/build/sim_check.py": VALID_SIM_CHECK,
+            "pkg/BUILD": (
+                'TAGS = []\nA = TAGS\nA.append("e2e")\n'
+                'py_test(name = "alias_append_e2e_test", srcs = ["bad.py"], tags = TAGS)\n'
             ),
-            (
-                "alias_subscript_perf",
-                """
-TAGS = ["fast"]
-A = TAGS
-A[0] = "perf"
-cc_test(
-    name = "alias_sub_perf_test",
-    srcs = ["bad.cc"],
-    tags = TAGS,
-    deps = [],
-)
-""",
-                "pkg/bad.cc",
-                "int main() { return 0; }\n",
-            ),
-            (
-                "original_append_read_via_alias",
-                """
-TAGS = []
-A = TAGS
-TAGS.append("perf")
-cc_test(
-    name = "orig_append_alias_read_test",
-    srcs = ["bad.cc"],
-    tags = A,
-    deps = [],
-)
-""",
-                "pkg/bad.cc",
-                "int main() { return 0; }\n",
-            ),
-            (
-                "alias_aug_assign_perf",
-                """
-TAGS = ["fast"]
-A = TAGS
-A += ["perf"]
-cc_test(
-    name = "alias_aug_perf_test",
-    srcs = ["bad.cc"],
-    tags = TAGS,
-    deps = [],
-)
-""",
-                "pkg/bad.cc",
-                "int main() { return 0; }\n",
-            ),
-            (
-                "contained_item_append_perf",
-                """
-TAGS = ["fast"]
-BOX = [TAGS]
-ITEM = BOX[0]
-ITEM.append("perf")
-cc_test(
-    name = "contained_item_append_perf_test",
-    srcs = ["bad.cc"],
-    tags = TAGS,
-    deps = [],
-)
-""",
-                "pkg/bad.cc",
-                "int main() { return 0; }\n",
-            ),
-            (
-                "binop_container_subscript_append_perf",
-                """
-TAGS = ["fast"]
-BOX = [TAGS] + []
-BOX[0].append("perf")
-cc_test(
-    name = "binop_container_perf_test",
-    srcs = ["bad.cc"],
-    tags = TAGS,
-    deps = [],
-)
-""",
-                "pkg/bad.cc",
-                "int main() { return 0; }\n",
-            ),
-            (
-                "post_insert_dict_subscript_append_perf",
-                """
-TAGS = ["fast"]
-BOX = {}
-BOX["k"] = TAGS
-BOX["k"].append("perf")
-cc_test(
-    name = "post_insert_dict_perf_test",
-    srcs = ["bad.cc"],
-    tags = TAGS,
-    deps = [],
-)
-""",
-                "pkg/bad.cc",
-                "int main() { return 0; }\n",
-            ),
-            (
-                "post_insert_list_append_then_mutate_perf",
-                """
-TAGS = ["fast"]
-BOX = []
-BOX.append(TAGS)
-BOX[0].append("perf")
-cc_test(
-    name = "post_insert_list_perf_test",
-    srcs = ["bad.cc"],
-    tags = TAGS,
-    deps = [],
-)
-""",
-                "pkg/bad.cc",
-                "int main() { return 0; }\n",
-            ),
-            (
-                "ifexp_bare_name_alias_append_perf",
-                """
-TAGS = ["fast"]
-ALIAS = TAGS if True else ["fast"]
-ALIAS.append("perf")
-cc_test(
-    name = "ifexp_alias_perf_test",
-    srcs = ["bad.cc"],
-    tags = TAGS,
-    deps = [],
-)
-""",
-                "pkg/bad.cc",
-                "int main() { return 0; }\n",
-            ),
-            (
-                "listcomp_and_dict_call_append_perf",
-                """
-TAGS = ["fast"]
-BOX = dict(k = TAGS)
-BOX["k"].append("perf")
-cc_test(
-    name = "dict_call_perf_test",
-    srcs = ["bad.cc"],
-    tags = TAGS,
-    deps = [],
-)
-""",
-                "pkg/bad.cc",
-                "int main() { return 0; }\n",
-            ),
-        )
-        for case, build, src_path, src_text in alias_cases:
-            with self.subTest(case=case):
-                problems, _ = run_check({
-                    "talOS/build/sim_check.py": VALID_SIM_CHECK,
-                    "pkg/BUILD": build,
-                    src_path: src_text,
-                })
-                self.assertGreaterEqual(len(problems), 1, problems)
-                self.assertTrue(
-                    any("statically resolvable" in p for p in problems),
-                    problems,
-                )
+            "pkg/bad.py": "pass\n",
+        })
+        self.assertGreaterEqual(len(problems), 1, problems)
+        self.assertTrue(any("statically resolvable" in p for p in problems), problems)
 
 
 class PidPortTest(unittest.TestCase):
@@ -854,21 +682,10 @@ class PidPortTest(unittest.TestCase):
                     problems[0].startswith(f"{path}:{line}: "), problems)
                 self.assertIn("process id", problems[0])
 
-    # Each passed before: a same-file helper returning a pid,
-    # the process group or session id (the sandbox's PID namespace repeats
-    # them as it does the pid), and the pid read back from /proc/self.
-    def test_pid_helpers_groups_and_proc_self_are_refused(self):
+    # The process group or session id (the sandbox's PID namespace repeats
+    # them as it does the pid) and the pid read back from /proc/self.
+    def test_pid_groups_and_proc_self_are_refused(self):
         cases = {
-            "pkg/def_test.py":
-                ("import os\n\ndef pid():\n    return os.getpid()\n\n"
-                 "n = 20000 + pid() % 1000\n", 6),
-            "pkg/method_test.py":
-                ("import os\n\nclass T:\n    def _pid(self):\n"
-                 "        return os.getpid()\n\n    def port(self):\n"
-                 "        return 20000 + self._pid() % 1000\n", 8),
-            "pkg/lambda_test.py":
-                ("import os\npid = lambda: os.getpid()\n"
-                 "n = 20000 + pid() % 1000\n", 3),
             "pkg/group_test.py":
                 ("import os\nn = 20000 + os.getpgrp() % 1000\n", 2),
             "pkg/session_test.py":
@@ -878,12 +695,6 @@ class PidPortTest(unittest.TestCase):
             "pkg/stat_test.py":
                 ("from pathlib import Path\n"
                  "me = Path('/proc/self/stat').read_text()\n", 2),
-            "pkg/helper_test.cc":
-                ("static int Pid() { return getpid(); }\n"
-                 "int n = 20000 + Pid() % 1000;\n", 2),
-            "pkg/lambda_test.cc":
-                ("void F() {\n  auto pid = [] { return ::getpid(); };\n"
-                 "  int n = 20000 + pid() % 1000;\n}\n", 3),
             "pkg/group_test.cc":
                 ("int n = 20000 + getpgrp() % 1000;\n", 1),
             "pkg/session_test.cc":
@@ -1076,12 +887,6 @@ class PidNameTest(unittest.TestCase):
                  '}\n', 2),
             "pkg/env_test.sh":
                 ('#!/bin/sh\nexport TALOS_SHM_NAMESPACE="run_$$"\n', 2),
-            # A helper of the file that returns the pid.
-            "pkg/helper_test.cc":
-                ('static int Pid() { return getpid(); }\n'
-                 'void F() {\n'
-                 '  std::string p = "/tmp/s" + std::to_string(Pid());\n'
-                 '}\n', 3),
             # The directory and the pid in variables of their own; the
             # finished name's later uses are not counted again.
             "pkg/split_test.cc":

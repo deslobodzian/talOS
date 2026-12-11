@@ -9,6 +9,8 @@ inheritance propagation, and `_cc_attachment`.
 import bisect
 import re
 
+from .. import cpp_lex as _cpp_lex
+
 # A gtest case: `TEST`, `TEST_F`, `TEST_P`, `TYPED_TEST`, `TYPED_TEST_P`,
 # its suite and name (the head may wrap), or a fixture class.
 CC_TEST_HEAD = re.compile(
@@ -29,7 +31,6 @@ CC_OUT_OF_LINE_SETUP = re.compile(
     r"(?:void\s*)?\)[^{;]*\{")
 CC_DIRECTIVE = re.compile(
     r"^\s*#\s*(ifdef|ifndef|if|elifdef|elifndef|elif|else|endif)\b(.*)")
-CC_RAW_STRING = re.compile(r'(?:u8|[uUL])?R"([^()\\\s"]{0,16})\(')
 CC_SKIP = re.compile(r"\bGTEST_SKIP\b")
 C_COMMENT = re.compile(r"^\s*//")
 PY_COMMENT = re.compile(r"^\s*#")
@@ -58,9 +59,11 @@ def _reasons_above(lines, dead, comment):
 
 
 def _mask_code(text, cpp):
-    """`text` with every comment, string and character literal (C++ raw
-    strings, TypeScript template literals) blanked to spaces; line breaks
-    stay, so offsets and line numbers are those of `text`."""
+    """`text` with every comment, string and character literal blanked to
+    spaces while preserving line breaks. C++ delegates to `tools/cpp_lex.py`;
+    TypeScript/JS handles template literals as well."""
+    if cpp:
+        return _cpp_lex.strip_cpp(text, strip_strings=True)
     out = list(text)
     n = len(text)
 
@@ -77,32 +80,12 @@ def _mask_code(text, cpp):
             end = n if end < 0 else end
             blank(i, end)
             i = end
-            continue
-        if text.startswith("/*", i):
+        elif text.startswith("/*", i):
             end = text.find("*/", i + 2)
             end = n if end < 0 else end + 2
             blank(i, end)
             i = end
-            continue
-        if cpp and (i == 0 or not (text[i - 1].isalnum() or
-                                   text[i - 1] == "_")):
-            raw = CC_RAW_STRING.match(text, i)
-            if raw:
-                close = ")" + raw.group(1) + '"'
-                end = text.find(close, raw.end())
-                end = n if end < 0 else end + len(close)
-                blank(i, end)
-                i = end
-                continue
-        if c in "\"'" or (c == "`" and not cpp):
-            if cpp and c == "'":
-                # A digit separator (1'000) is no character literal.
-                k = i - 1
-                while k >= 0 and (text[k].isalnum() or text[k] in "_'"):
-                    k -= 1
-                if text[k + 1:i][:1].isdigit():
-                    i += 1
-                    continue
+        elif c in "\"'`":
             j = i + 1
             while j < n:
                 if text[j] == "\\":
@@ -116,8 +99,8 @@ def _mask_code(text, cpp):
                 j += 1
             blank(i, j)
             i = j
-            continue
-        i += 1
+        else:
+            i += 1
     return "".join(out)
 
 
