@@ -9,10 +9,7 @@ and reports every finding (`lint`).
 
 import sys
 
-if __package__ and "." in __package__:
-    from .. import git_workspace as _git_workspace
-else:
-    import git_workspace as _git_workspace
+from .. import git_workspace as _git_workspace
 
 from .build_graph import (
     BuildGraph,

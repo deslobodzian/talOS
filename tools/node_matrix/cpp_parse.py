@@ -9,12 +9,8 @@ declarations, definitions, class hierarchies, `SetUp` hooks, and quoted
 
 import re
 
-if __package__ and "." in __package__:
-    from .. import cpp_lex as _cpp_lex
-    from ..trace_lib import attach_cpp as _trace_cpp
-else:
-    import cpp_lex as _cpp_lex
-    from trace_lib import attach_cpp as _trace_cpp
+from .. import cpp_lex as _cpp_lex
+from ..trace_lib import attach_cpp as _trace_cpp
 
 CC_CALL_NAME = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
 # A named lambda bound inside a scope or body.

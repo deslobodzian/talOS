@@ -9,6 +9,7 @@ status protocol-mismatch reporting, logs, fetch, and clean.
 """
 
 import ast
+import getpass
 import http.server
 import json
 import os
@@ -17,14 +18,19 @@ import shlex
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
 from unittest import mock
 
 from python.runfiles import runfiles
-from tools import remote_agent
-from tools import robot
+from tools.remote_agent_lib import common as ra_common
+from tools.robot_cli import (
+    config as robot_config,
+    transport as robot_transport,
+    workspace as robot_workspace,
+)
 from tools.sharded_test_loader import bazel_test_loader
 
 
@@ -516,13 +522,13 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
                         'no_studio = "//main_processor:robot_bundle"\n',
             layout="solo",
         )
-        cfg_t = robot.resolve_config(team_only)
+        cfg_t = robot_config.resolve_config(team_only)
         self.assertEqual(cfg_t["team"], 1234)
         self.assertEqual(cfg_t["address"], "")
         self.assertEqual(cfg_t["static_ip"], "")
         self.assertEqual(cfg_t["router"], "")
         self.assertEqual(cfg_t["bundle"], "//main_processor:robot_bundle_studio")
-        self.assertEqual(robot.resolve_config(team_only, no_studio=True)["bundle"], "//main_processor:robot_bundle")
+        self.assertEqual(robot_config.resolve_config(team_only, no_studio=True)["bundle"], "//main_processor:robot_bundle")
 
         # `provision --dry-run <host>` without `--network` NEVER schedules Stage 4.
         h = self._make_harness()
@@ -537,18 +543,18 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
                         'router = "10.12.34.1"\nssh_user = "robot"\n',
             layout="solo",
         )
-        cfg = robot.resolve_config(repo)
+        cfg = robot_config.resolve_config(repo)
         self.assertEqual(cfg["address"], "10.12.34.11")
         self.assertEqual(cfg["static_ip"], "10.12.34.11")
         self.assertEqual(cfg["router"], "10.12.34.1")
 
         # _insert_toml_key inserts one key while preserving all existing comments and formatting.
         commented = "# Top comment\n\n[main_processor]\n# address = \"10.TE.AM.11\"\nprefix = \"/opt/talos\"\n"
-        updated = robot._insert_toml_key(commented, "main_processor", "address", "10.12.34.11")
+        updated = robot_config._insert_toml_key(commented, "main_processor", "address", "10.12.34.11")
         self.assertIn("# Top comment", updated)
         self.assertIn('# address = "10.TE.AM.11"', updated)
         self.assertIn('address = "10.12.34.11"', updated)
-        parsed = robot.parse_deploy_toml(updated)
+        parsed = robot_config.parse_deploy_toml(updated)
         self.assertEqual(parsed["main_processor"]["address"], "10.12.34.11")
         self.assertEqual(parsed["main_processor"]["prefix"], "/opt/talos")
 
@@ -560,7 +566,7 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
         ):
             bad_repo, _ = self._make_repo(deploy_toml=bad_toml, layout="solo")
             with self.assertRaises(ValueError):
-                robot.resolve_config(bad_repo)
+                robot_config.resolve_config(bad_repo)
 
         # Missing required fact in non-TTY fails naming the deploy.toml key.
         empty_repo, _ = self._make_repo(deploy_toml="", layout="solo")
@@ -579,26 +585,26 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
         # robot.validate_prefix rejects '/', trailing '/', '//', and '.'/'..' segments.
         for bad_pref in ("/", "/opt/talos/", "/opt/talos/.", "/opt//talos", "/opt/../etc", "rel/path"):
             with self.assertRaises(ValueError, msg=bad_pref):
-                robot.validate_prefix(bad_pref)
+                robot_config.validate_prefix(bad_pref)
             with self.assertRaises(ValueError, msg=bad_pref):
-                remote_agent.validate_prefix(bad_pref)
+                ra_common.validate_prefix(bad_pref)
 
         # robot.validate_target and remote_agent.validate_target agree on valid/invalid targets.
         for good in ("//main_processor:robot_bundle", "//main_processor", "@//main_processor:c++_node", "@repo//a/b:c"):
-            self.assertEqual(robot.validate_target(good), good)
-            self.assertEqual(remote_agent.validate_target(good), good)
+            self.assertEqual(robot_config.validate_target(good), good)
+            self.assertEqual(ra_common.validate_target(good), good)
         for bad in ("//", "//main_processor/", "//main_processor:", "//bad;rm", "not_a_target"):
             with self.assertRaises(ValueError, msg=bad):
-                robot.validate_target(bad)
+                robot_config.validate_target(bad)
             with self.assertRaises(ValueError, msg=bad):
-                remote_agent.validate_target(bad)
+                ra_common.validate_target(bad)
 
         # Shared validate_ipv4_host rejects non-string inputs cleanly with ValueError.
         for non_str in (None, 123, ["10.0.0.2"]):
             with self.assertRaises(ValueError, msg=repr(non_str)):
-                robot.validate_ipv4_host(non_str)  # type: ignore[arg-type]
+                robot_config.validate_ipv4_host(non_str)  # type: ignore[arg-type]
             with self.assertRaises(ValueError, msg=repr(non_str)):
-                remote_agent.validate_ipv4_host(non_str)  # type: ignore[arg-type]
+                ra_common.validate_ipv4_host(non_str)  # type: ignore[arg-type]
 
     # REQ-OPS-56
     def test_deploy_rio_requires_explicit_ipv4_companion_and_team(self):
@@ -884,11 +890,11 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
         self.assertIn("SSH session arrived over Wi-Fi", pw.stdout + pw.stderr)
 
         # 2. Local subnet check refuses --network up front when workstation is on another subnet.
-        with mock.patch.object(robot, "_local_ipv4_addresses", return_value=["192.168.1.42"]), \
+        with mock.patch.object(robot_config, "_local_ipv4_addresses", return_value=["192.168.1.42"]), \
              mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("TALOS_SKIP_SUBNET_CHECK", None)
             with self.assertRaises(ValueError) as cm:
-                robot._check_local_subnet_reachable("10.12.34.11", "255.255.255.0")
+                robot_config._check_local_subnet_reachable("10.12.34.11", "255.255.255.0")
             self.assertIn("10.12.34.0/24", str(cm.exception))
 
         # 3. Provision with --build-host (user-session setup.sh --yes, builds //studio:web_dist,
@@ -1069,12 +1075,12 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
         elf_p = os.path.join(self.tmp, "elf_bin")
         with open(elf_p, "wb") as f:
             f.write(make_elf_x86_64())
-        robot.verify_launcher_binary(elf_p, "Linux", "x86_64")
+        robot_workspace.verify_launcher_binary(elf_p, "Linux", "x86_64")
         with self.assertRaises(RuntimeError):
-            robot.verify_launcher_binary(elf_p, "Darwin", "arm64")
+            robot_workspace.verify_launcher_binary(elf_p, "Darwin", "arm64")
 
         # SshSession cleans up its private ControlMaster socket dir on exit.
-        sess = robot.SshSession("robot@10.12.34.11", dry_run=True)
+        sess = robot_transport.SshSession("robot@10.12.34.11", dry_run=True)
         ctl_dir = sess._ctl_dir
         self.assertTrue(os.path.isdir(ctl_dir))
         sess.close()
@@ -1083,10 +1089,10 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
         # check_git_clean ignores only freshly updated deploy.toml while still refusing other dirty files.
         repo_dirty, _ = self._make_repo(deploy_toml='[robot]\nteam = 1234\n', layout="solo")
         put(os.path.join(repo_dirty, "deploy.toml"), '[robot]\nteam = 1234\n[main_processor]\nssh_user = "robot"\n')
-        robot.check_git_clean(repo_dirty, allow_dirty=False, ignore_paths={"deploy.toml"})
+        robot_workspace.check_git_clean(repo_dirty, allow_dirty=False, ignore_paths={"deploy.toml"})
         put(os.path.join(repo_dirty, "other.txt"), "dirty\n")
         with self.assertRaises(RuntimeError):
-            robot.check_git_clean(repo_dirty, allow_dirty=False, ignore_paths={"deploy.toml"})
+            robot_workspace.check_git_clean(repo_dirty, allow_dirty=False, ignore_paths={"deploy.toml"})
 
         # logs, fetch (with BUILD_WORKING_DIRECTORY resolution), dry-run auto mode, and clean end-to-end.
         h = self._make_harness()
@@ -1137,7 +1143,7 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
     # REQ-OPS-56
     def test_sudo_stdin_framing_interactive_sudo_s_and_password_redaction(self):
         # Privileged calls refuse tty_if_interactive.
-        with robot.SshSession("robot@10.12.34.11", dry_run=True) as sess:
+        with robot_transport.SshSession("robot@10.12.34.11", dry_run=True) as sess:
             with self.assertRaises(ValueError):
                 sess.call_agent("apply", {}, use_sudo=True, tty_if_interactive=True)
 
@@ -1155,19 +1161,19 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
                 return subprocess.CompletedProcess(argv, 1, b"", b"sudo: a password is required\n")
             return orig_run_const(self_sess, argv, **kwargs)
 
-        orig_run_const = robot.SshSession.run_const
-        orig_subproc_run = robot.subprocess.run
+        orig_run_const = robot_transport.SshSession.run_const
+        orig_subproc_run = subprocess.run
 
         def spy_subproc_run(cmd, *args, **kwargs):
             seen_cmds.append(cmd)
             return orig_subproc_run(cmd, *args, **kwargs)
 
         with mock.patch.dict(os.environ, h["env"], clear=True), \
-             mock.patch.object(robot.sys.stdin, "isatty", return_value=True), \
-             mock.patch.object(robot.getpass, "getpass", return_value=secret_pw), \
-             mock.patch.object(robot.SshSession, "run_const", fake_run_const), \
-             mock.patch.object(robot.subprocess, "run", side_effect=spy_subproc_run):
-            with robot.SshSession("robot@10.12.34.11") as sess:
+             mock.patch.object(sys.stdin, "isatty", return_value=True), \
+             mock.patch.object(getpass, "getpass", return_value=secret_pw), \
+             mock.patch.object(robot_transport.SshSession, "run_const", fake_run_const), \
+             mock.patch.object(subprocess, "run", side_effect=spy_subproc_run):
+            with robot_transport.SshSession("robot@10.12.34.11") as sess:
                 res = sess.call_agent("probe", {
                     "prefix": h["remote_prefix"],
                     "user": "robot",
@@ -1181,10 +1187,10 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
 
         # Ctrl-D (EOFError) at sudo password prompt converts to a clean RuntimeError.
         with mock.patch.dict(os.environ, h["env"], clear=True), \
-             mock.patch.object(robot.sys.stdin, "isatty", return_value=True), \
-             mock.patch.object(robot.getpass, "getpass", side_effect=EOFError), \
-             mock.patch.object(robot.SshSession, "run_const", fake_run_const):
-            with robot.SshSession("robot@10.12.34.11") as sess:
+             mock.patch.object(sys.stdin, "isatty", return_value=True), \
+             mock.patch.object(getpass, "getpass", side_effect=EOFError), \
+             mock.patch.object(robot_transport.SshSession, "run_const", fake_run_const):
+            with robot_transport.SshSession("robot@10.12.34.11") as sess:
                 with self.assertRaises(RuntimeError) as cm:
                     sess.call_agent("probe", {"prefix": h["remote_prefix"]}, use_sudo=True, timeout=30.0)
                 self.assertIn("cancelled (EOF)", str(cm.exception))
@@ -1192,11 +1198,11 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
         # When sudo -S fails and echoes the password in stderr, call_agent redacts it completely.
         fail_proc = subprocess.CompletedProcess(["ssh"], 1, b"", f"bad auth: {secret_pw}\n".encode("utf-8"))
         with mock.patch.dict(os.environ, h["env"], clear=True), \
-             mock.patch.object(robot.sys.stdin, "isatty", return_value=True), \
-             mock.patch.object(robot.getpass, "getpass", return_value=secret_pw), \
-             mock.patch.object(robot.SshSession, "run_const", fake_run_const), \
-             mock.patch.object(robot.subprocess, "run", return_value=fail_proc):
-            with robot.SshSession("robot@10.12.34.11") as sess:
+             mock.patch.object(sys.stdin, "isatty", return_value=True), \
+             mock.patch.object(getpass, "getpass", return_value=secret_pw), \
+             mock.patch.object(robot_transport.SshSession, "run_const", fake_run_const), \
+             mock.patch.object(subprocess, "run", return_value=fail_proc):
+            with robot_transport.SshSession("robot@10.12.34.11") as sess:
                 err_res = sess.call_agent("probe", {"prefix": h["remote_prefix"]}, use_sudo=True, timeout=30.0)
         self.assertFalse(err_res["ok"])
         self.assertNotIn(secret_pw, err_res["error"])
@@ -1217,9 +1223,9 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
             return orig_subproc_run(cmd, *args, **kwargs)
 
         with mock.patch.dict(os.environ, h["env"], clear=True), \
-             mock.patch.object(robot.sys.stdin, "isatty", return_value=True), \
-             mock.patch.object(robot.subprocess, "run", side_effect=spy_tty_run):
-            with robot.SshSession("robot@10.12.34.11") as sess:
+             mock.patch.object(sys.stdin, "isatty", return_value=True), \
+             mock.patch.object(subprocess, "run", side_effect=spy_tty_run):
+            with robot_transport.SshSession("robot@10.12.34.11") as sess:
                 q_tty = sess.call_agent(
                     "qualify",
                     {"talos_rel": ".cache/talos-remote-build/talos"},
@@ -1279,7 +1285,7 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
 
         # 1. Direct privileged call_agent (sudo -n python3 -I -c ...) ignores rogue cwd & PYTHONPATH.
         with mock.patch.dict(os.environ, ctrl_env, clear=True):
-            with robot.SshSession("robot@10.12.34.11") as sess:
+            with robot_transport.SshSession("robot@10.12.34.11") as sess:
                 res = sess.call_agent("probe", {
                     "prefix": h["remote_prefix"],
                     "user": "robot",

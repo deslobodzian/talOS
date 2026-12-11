@@ -9,12 +9,12 @@ import struct
 import subprocess
 import sys
 import tempfile
-import unittest
-from unittest import mock
+import unittest.mock
 import zlib
 
 from python.runfiles import runfiles
 from talOS.launcher import session_report
+from talOS.launcher.session_report_lib import (analysis as sr_analysis, metrics as sr_metrics, records as sr_records, render as sr_render)
 
 # What the launcher records from the bench config's [robot]: the bounds the
 # /hw/state cadence rows are judged against.
@@ -39,7 +39,7 @@ class SessionReportTest(unittest.TestCase):
         log_dump binary) to avoid redundant Python interpreter startups while
         preserving full CLI argument, stdout/stderr, and exit-code coverage."""
         stdout, stderr = io.StringIO(), io.StringIO()
-        with mock.patch.object(sys, "argv", ["session_report", *args]), \
+        with unittest.mock.patch.object(sys, "argv", ["session_report", *args]), \
                 contextlib.redirect_stdout(stdout), \
                 contextlib.redirect_stderr(stderr):
             returncode = session_report.main()
@@ -322,8 +322,8 @@ class SessionReportTest(unittest.TestCase):
                 "last_lost_ms": last, "records": records, "cause": "pool_full",
                 "closed_at_flush": False})
         def strict(records):
-            return session_report.strict_failures(
-                session_report.analyze({"end_wall_ns": 1, "nodes": [], **BENCH_BOUNDS},
+            return sr_analysis.strict_failures(
+                sr_analysis.analyze({"end_wall_ns": 1, "nodes": [], **BENCH_BOUNDS},
                                        records))
         lane = record("lift", "MESSAGE", "/lift/target/teleop", 50)
         lane["decoded"] = "{mode_since_us: 1200, active: true, message: {position_rot: 0.5}}"
@@ -343,7 +343,7 @@ class SessionReportTest(unittest.TestCase):
                  ["hardware_node: log gap from 25 to 26 ms, 1 records lost (pool_full)"], 18)):
             with self.subTest(label):
                 self.assertEqual(strict(records), failures)
-                self.assertEqual(session_report.analyze({"nodes": []}, records)
+                self.assertEqual(sr_analysis.analyze({"nodes": []}, records)
                                  ["state_overall"]["count"], count)
 
         # Request to command spans two logs. lift's request at 20 ms carrying
@@ -366,15 +366,15 @@ class SessionReportTest(unittest.TestCase):
                 ("both logs", [gap("lift", 20, 20, 1), gap("hardware_node", 10, 10, 1)],
                  None)):
             with self.subTest(label):
-                report = session_report.analyze({"nodes": []}, traffic + gaps)
+                report = sr_analysis.analyze({"nodes": []}, traffic + gaps)
                 self.assertEqual(report["bridge_request_to_command"]["disabled"], latency)
         self.assertIn("| bridge request to command hardware_node disabled | NOT MEASURED "
-                      "| — | — | — | — |", session_report.markdown(report).splitlines())
+                      "| — | — | — | — |", sr_render.markdown(report).splitlines())
 
         # A gap at the head of lift's log, before its first kept request:
         # a request carrying observation 1 could be lost there, so the
         # 0.25 ms sample is no measurement.
-        report = session_report.analyze({"nodes": []}, traffic[:3] + [gap("lift", 2, 2, 1)])
+        report = sr_analysis.analyze({"nodes": []}, traffic[:3] + [gap("lift", 2, 2, 1)])
         self.assertIsNone(report["bridge_request_to_command"]["disabled"])
 
         # The bridge drops only the Driver Station packet disabling the robot
@@ -388,7 +388,7 @@ class SessionReportTest(unittest.TestCase):
         hidden = [ds(0, True), ds(70, False), gap("hardware_node", 50, 50, 1)]
         hidden += [record("hardware_node", "SEND", "/hw/state", t) for t in range(0, 105, 5)]
         lane_at_60 = dict(lane, now_ms=60, event_ms=60, publish_ms=60)
-        report = session_report.analyze({"nodes": []}, hidden + [lane_at_60])
+        report = sr_analysis.analyze({"nodes": []}, hidden + [lane_at_60])
         # 0 -> 45 ms only: 45 -> 55 ms meets the gap in the State log too.
         self.assertEqual(report["state_enabled"]["count"], 9)
         self.assertEqual({v["measurement"]: v["verdict"] for v in report["verdicts"]}
@@ -399,7 +399,7 @@ class SessionReportTest(unittest.TestCase):
         def status(publish, active):
             return record("watchdog", "SEND", "/watchdog/status", publish, alerts=[
                 {"name": "alert_error_link_lost", "level": "error", "active": active}])
-        alert = session_report.analyze({"nodes": []}, [
+        alert = sr_analysis.analyze({"nodes": []}, [
             status(20, True), gap("watchdog", 30, 30, 1), status(40, False)])["alerts"]
         self.assertEqual(alert["/watchdog/status/alert_error_link_lost"], {
             "level": "error", "stream": "watchdog/SEND", "first_active_ms": 20,
@@ -426,7 +426,7 @@ class SessionReportTest(unittest.TestCase):
         manifest = {"end_wall_ns": 1, "nodes": [
             {"name": "lift", "log_path": "/s/lift.tlog", "log_gap": True,
              "recorder_failed": False}]}
-        report = session_report.analyze(manifest, session)
+        report = sr_analysis.analyze(manifest, session)
         details = {v["measurement"]: v["detail"] for v in report["verdicts"]}
         lost = "; lift lost 7 records in 2 log gaps"
         for name in ("target age at tick", "timer lateness"):
@@ -434,10 +434,10 @@ class SessionReportTest(unittest.TestCase):
                 self.assertTrue(details[name].endswith(lost), details[name])
         self.assertIn("lift lost 7 records in 2 log gaps: its target receipt, target at "
                       "tick and timer rows lack the samples those held.",
-                      session_report.markdown(report).splitlines())
-        self.assertIn("lift: log_gap", session_report.strict_failures(report))
+                      sr_render.markdown(report).splitlines())
+        self.assertIn("lift: log_gap", sr_analysis.strict_failures(report))
         # Without a gap, nothing is appended.
-        quiet = session_report.analyze({"nodes": []}, session[:2])
+        quiet = sr_analysis.analyze({"nodes": []}, session[:2])
         self.assertNotIn("lost", {v["measurement"]: v["detail"]
                                   for v in quiet["verdicts"]}["timer lateness"])
 
@@ -449,7 +449,7 @@ class SessionReportTest(unittest.TestCase):
         def send(topic, now):
             return dict(process="hardware_node", kind="SEND", topic=topic, now_ms=now,
                         hardware={"boot_id": 1, "observed_time_us": 5000})
-        _, delays, _ = session_report.request_to_command(
+        _, delays, _ = sr_metrics.request_to_command(
             [send("/hw/command", 10.0), send("/hw/request/lift", 12.0)])
         self.assertEqual(delays, [])
 
@@ -473,7 +473,7 @@ class SessionReportTest(unittest.TestCase):
                    state("hardware_node", "SEND", 10, (100, 4000)),
                    state("hardware_node", "SEND", 15, (2**32 - 1, 300)),
                    state("lift", "MESSAGE", 1, (99999, 99999))]
-        report = session_report.analyze({"nodes": []}, records)
+        report = sr_analysis.analyze({"nodes": []}, records)
         self.assertEqual(report["feedback_age_us"], {
             "motor 3": {"count": 3, "min_us": 1200, "median_us": 2600, "p99_us": 4000, "max_us": 4000,
                         "sentinel": 1},
@@ -498,7 +498,7 @@ class SessionReportTest(unittest.TestCase):
                    send("lift", "/hw/request/lift", 17, boot_id="7", observed_time_us=sample_us),
                    send("arm", "/hw/request/arm", 3, boot_id="8", observed_time_us=sample_us),
                    send("arm", "/hw/request/arm", 14, boot_id="7", observed_time_us=sample_us)]
-        report = session_report.analyze({"nodes": []}, records)
+        report = sr_analysis.analyze({"nodes": []}, records)
         self.assertEqual(report["state_to_request_ms"], {
             "arm": {"count": 1, "min_ms": 4, "median_ms": 4, "p99_ms": 4, "max_ms": 4},
             "lift": {"count": 1, "min_ms": 2, "median_ms": 2, "p99_ms": 2, "max_ms": 2}})
@@ -518,7 +518,7 @@ class SessionReportTest(unittest.TestCase):
                             "start_ms": 12, "end_ms": 16, "first_lost_ms": 13,
                             "last_lost_ms": 13, "records": 1, "cause": "pool_full",
                             "closed_at_flush": False})]
-        report = session_report.analyze({"nodes": []}, records)
+        report = sr_analysis.analyze({"nodes": []}, records)
         self.assertEqual(report["state_to_request_ms"], {"lift": None})
         self.assertEqual(report["intervals_across_gaps"]["state_to_request"], 1)
 
@@ -534,7 +534,7 @@ class SessionReportTest(unittest.TestCase):
                    record("SEND", "/lift/target/teleop", 5, 5),
                    record("SEND", "/lift/target/teleop", 10, 10),
                    record("SEND", "/lift/target/teleop", 26, 26)]
-        report = session_report.analyze({"nodes": []}, records)
+        report = sr_analysis.analyze({"nodes": []}, records)
         self.assertEqual(report["driver_station_to_lane_ms"],
                          {"teleop": {"count": 2, "min_ms": 5, "median_ms": 5.5, "p99_ms": 6, "max_ms": 6}})
 
@@ -557,19 +557,19 @@ class SessionReportTest(unittest.TestCase):
                           ds_enabled=t >= 80) for t in range(0, 200, 20)]
         sends = [record("SEND", "/lift/target/teleop", t)
                  for t in [3] + list(range(82, 98, 5)) + list(range(182, 200, 5))]
-        report = session_report.analyze({"nodes": []}, packets + sends)
+        report = sr_analysis.analyze({"nodes": []}, packets + sends)
         self.assertEqual(report["driver_station_to_lane_ms"],
                          {"teleop": {"count": 3, "min_ms": 2, "median_ms": 2, "p99_ms": 3, "max_ms": 3}})
         self.assertEqual(report["driver_station_to_lane_unanswered"],
                          {"teleop": {"total": 7, "enabled": 4, "other": 3}})
-        line = next(line for line in session_report.markdown(report).splitlines()
+        line = next(line for line in sr_render.markdown(report).splitlines()
                     if line.startswith("Driver station to lane teleop:"))
         # The enabled count first.
         self.assertEqual(re.findall(r"\d+", line), ["4", "3"])
         # Packets recorded under another hardware protocol carry no enabled
         # bit: the split is not measured, never an enabled count of 0.
         undecoded = [{k: v for k, v in p.items() if k != "ds_enabled"} for p in packets]
-        report = session_report.analyze({"nodes": []}, undecoded + sends,
+        report = sr_analysis.analyze({"nodes": []}, undecoded + sends,
                                         hardware_not_decoded="not decoded")
         self.assertEqual(report["driver_station_to_lane_unanswered"],
                          {"teleop": {"total": 7, "enabled": None, "other": None}})
@@ -578,7 +578,7 @@ class SessionReportTest(unittest.TestCase):
             "start_ms": 79, "end_ms": 81, "first_lost_ms": 80, "last_lost_ms": 80,
             "records": 1, "cause": "pool_full", "closed_at_flush": False})
         hidden = [p for p in packets if p["publish_ms"] != 80] + [gap]
-        report = session_report.analyze({"nodes": []}, hidden + sends)
+        report = sr_analysis.analyze({"nodes": []}, hidden + sends)
         self.assertEqual(report["driver_station_to_lane_ms"]["teleop"]["count"], 2)
         self.assertEqual(report["intervals_across_gaps"]["driver_station_to_lane"], 1)
 
@@ -625,7 +625,7 @@ class SessionReportTest(unittest.TestCase):
                    ds(40, True), ds(60, False), *tick(61, 45, 4, 7000), command(62, 7000),
                    ds(80, True, "autonomous"), *tick(81, 80.5, 5, 8000, "auto"),
                    command(81.2, 8000)]
-        report = session_report.analyze({"nodes": []}, records)
+        report = sr_analysis.analyze({"nodes": []}, records)
         self.assertEqual(report["driver_station_to_command_ms"],
                          {"count": 1, "min_ms": 6.3, "median_ms": 6.3, "p99_ms": 6.3, "max_ms": 6.3})
 
@@ -638,7 +638,7 @@ class SessionReportTest(unittest.TestCase):
         records = [self.ds_packet(t, True) for t in range(0, 1001, 20)]
         records += [*self.selecting_tick(1005, 1003, 1, 5000),
                     self.merged_command(1005.25, 5000)]
-        self.assertEqual(session_report.analyze({"nodes": []}, records)
+        self.assertEqual(sr_analysis.analyze({"nodes": []}, records)
                          ["driver_station_to_command_ms"],
                          {"count": 1, "min_ms": 5.25, "median_ms": 5.25, "p99_ms": 5.25, "max_ms": 5.25})
 
@@ -656,7 +656,7 @@ class SessionReportTest(unittest.TestCase):
                    self.chain_record("lift", "TIMER", "update", 59995, index=1),
                    *self.selecting_tick(60001, 60000.5, 2, 9000),
                    self.merged_command(60001.25, 9000)]
-        row = session_report.analyze({"nodes": []}, records)["driver_station_to_command_ms"]
+        row = sr_analysis.analyze({"nodes": []}, records)["driver_station_to_command_ms"]
         self.assertEqual((row["count"], row["median_ms"], row["max_ms"]), (2, 6.25, 11.25))
 
     # REQ-OPS-16, REQ-RT-25: a Driver Station to command sample whose span meets
@@ -677,10 +677,10 @@ class SessionReportTest(unittest.TestCase):
                 *self.selecting_tick(6, 4, 2, 5000), self.merged_command(6.3, 5000)]
         for label, process in (("bridge", "hardware_node"), ("node", "lift")):
             with self.subTest(label):
-                report = session_report.analyze({"nodes": []}, base + [gap(process, 2, 2)])
+                report = sr_analysis.analyze({"nodes": []}, base + [gap(process, 2, 2)])
                 self.assertIsNone(report["driver_station_to_command_ms"])
                 self.assertEqual(report["intervals_across_gaps"]["driver_station_to_command"], 1)
-        unrelated = session_report.analyze({"nodes": []}, base + [gap("camera", 2, 2)])
+        unrelated = sr_analysis.analyze({"nodes": []}, base + [gap("camera", 2, 2)])
         self.assertEqual(unrelated["driver_station_to_command_ms"]["count"], 1)
         self.assertEqual(unrelated["intervals_across_gaps"]["driver_station_to_command"], 0)
 
@@ -707,7 +707,7 @@ class SessionReportTest(unittest.TestCase):
                    send("/hw/request/lift", 10, 1), send("/hw/command", 10.25, 1),
                    send("/hw/request/lift", 49, 2), send("/hw/command", 51, 2),
                    send("/hw/request/lift", 60, 3), send("/hw/command", 80, 3)]
-        bridge = session_report.analyze({"nodes": []}, records)["bridge_request_to_command"]
+        bridge = sr_analysis.analyze({"nodes": []}, records)["bridge_request_to_command"]
         self.assertEqual(bridge, {
             "process": "hardware_node",
             "enabled": {"count": 1, "min_ms": 0.25, "median_ms": 0.25, "p99_ms": 0.25, "max_ms": 0.25},
@@ -729,9 +729,9 @@ class SessionReportTest(unittest.TestCase):
         records += [status(t, 2, 900_000 + t * 0.05) for t in range(10_000, 20_000, 1000)]
         records += [status(4500, 1, 77_777, valid=False)]
         records.sort(key=lambda r: r["publish_ms"])
-        report = session_report.analyze({"nodes": []}, records)
+        report = sr_analysis.analyze({"nodes": []}, records)
         self.assertAlmostEqual(report["clock_drift_ppm"], 50)
-        self.assertIsNone(session_report.analyze({"nodes": []}, records[:1])["clock_drift_ppm"])
+        self.assertIsNone(sr_analysis.analyze({"nodes": []}, records[:1])["clock_drift_ppm"])
 
     def test_strict_names_a_damaged_log_and_its_offset(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -768,7 +768,7 @@ class SessionReportTest(unittest.TestCase):
             "{identity_rejected_count: 7, clock_offset_valid: false, clock_offset_us: -30, clock_offset_spread_us: 10, clock_uncertainty_us: 9}",
             "{identity_rejected_count: 9, clock_offset_valid: true, clock_offset_us: -20, clock_offset_spread_us: 20, clock_uncertainty_us: 4}",
             "{identity_rejected_count: 1, clock_offset_valid: true, clock_offset_us: -10, clock_offset_spread_us: 30, clock_uncertainty_us: 2}"))]
-        report = session_report.analyze({"nodes": []}, records)
+        report = sr_analysis.analyze({"nodes": []}, records)
         self.assertEqual(report["state_overall"]["count"], 2)
         self.assertIsNone(report["state_enabled"])
         self.assertEqual(report["status"]["identity_rejected_count"]["delta"], 2)
@@ -802,7 +802,7 @@ class SessionReportTest(unittest.TestCase):
         records += [record("telemetry", "MESSAGE", publish, 50, True, True)
                     for publish, *_ in timeline]
         manifest = {"end_wall_ns": 1, "nodes": []}
-        report = session_report.analyze(manifest, records)
+        report = sr_analysis.analyze(manifest, records)
         self.assertEqual(report["alerts"], {
             "/watchdog/status/alert_error_link_lost": {
                 "level": "error", "stream": "watchdog/SEND", "first_active_ms": 20,
@@ -811,10 +811,10 @@ class SessionReportTest(unittest.TestCase):
                 "level": "warning", "stream": "watchdog/SEND", "first_active_ms": 35,
                 "activations": 1, "longest_ms": 5, "total_ms": 5, "active_at_end": False}})
         self.assertIn("| /watchdog/status/alert_error_link_lost | error | 20 | 2 | 20 | 25 | yes |",
-                      session_report.markdown(report).splitlines())
+                      sr_render.markdown(report).splitlines())
         # Informational: an error alert does not change what --strict rejects.
-        self.assertEqual(session_report.strict_failures(report),
-                         session_report.strict_failures(session_report.analyze(manifest, [])))
+        self.assertEqual(sr_analysis.strict_failures(report),
+                         sr_analysis.strict_failures(sr_analysis.analyze(manifest, [])))
 
     # REQ-OPS-06, REQ-OPS-16: under the launcher a bounded session ends by
     # its stop, which the bridge exits 0 for whether or not the controller
@@ -840,11 +840,11 @@ class SessionReportTest(unittest.TestCase):
                 ("a State, /hw/state unlogged", heard_at_120, "PASS", 117),
                 ("no evidence", [], "NOT MEASURED", None)):
             with self.subTest(label):
-                report = session_report.analyze({"end_wall_ns": 1, "nodes": []}, session)
+                report = sr_analysis.analyze({"end_wall_ns": 1, "nodes": []}, session)
                 link = {v["measurement"]: v for v in report["verdicts"]}["controller link"]
                 self.assertEqual((link["verdict"], report["first_state_ms"]), (verdict, first))
                 self.assertEqual("controller link: " + verdict in
-                                 session_report.strict_failures(report), verdict != "PASS")
+                                 sr_analysis.strict_failures(report), verdict != "PASS")
 
     def test_target_age_at_tick_limit(self):
         def record(kind, topic, now, age_ms=0, **extra):
@@ -870,7 +870,7 @@ class SessionReportTest(unittest.TestCase):
                                  (enabled + lane(0, "true"), "NOT MEASURED"),
                                  # Nothing to select from.
                                  (enabled, "NOT MEASURED")):
-            report = session_report.analyze({"nodes": []}, session)
+            report = sr_analysis.analyze({"nodes": []}, session)
             self.assertEqual({v["measurement"]: v["verdict"] for v in report["verdicts"]}
                              ["target age at tick"], verdict, session)
 
@@ -882,7 +882,7 @@ class SessionReportTest(unittest.TestCase):
                     "exit_code": -1, "exit_signal": 9, "reason": reason}
         manifest = {"nodes": [{"name": "arm", "runs_dropped": 2, "runs": [
             run(10, "stalled"), run(13, "crash"), run(14, "running", end=0)]}]}
-        text = session_report.markdown(session_report.analyze(manifest, []))
+        text = sr_render.markdown(sr_analysis.analyze(manifest, []))
         runs = text[text.index("## Runs"):text.index("## Session completeness")]
         rows = [line for line in runs.splitlines() if line.startswith("| arm |")]
         self.assertEqual([row.split(" | ")[2:4] for row in rows[:3]],
@@ -923,13 +923,13 @@ class SessionReportTest(unittest.TestCase):
         authority = dict(zip(names, (v == "1" for v in verdicts)))
         self.assertEqual(sum(authority[t] for t in agree), 7)
         for topic in agree:
-            self.assertEqual(session_report.is_target_lane(topic),
+            self.assertEqual(sr_records.is_target_lane(topic),
                              authority[topic], repr(topic))
         for topic in relaxed:
             self.assertFalse(authority[topic], repr(topic))
 
     def test_empty_session_has_no_pass(self):
-        report = session_report.analyze({"nodes": []}, [])
+        report = sr_analysis.analyze({"nodes": []}, [])
         self.assertTrue(all(v["verdict"] == "NOT MEASURED" for v in report["verdicts"]))
 
     def test_strict_rejects_unmeasured_and_incomplete_sessions(self):
@@ -952,8 +952,8 @@ class SessionReportTest(unittest.TestCase):
              records, 5),
         )
         for manifest, session, failures in cases:
-            self.assertEqual(len(session_report.strict_failures(
-                session_report.analyze(manifest, session))), failures, manifest)
+            self.assertEqual(len(sr_analysis.strict_failures(
+                sr_analysis.analyze(manifest, session))), failures, manifest)
 
     # REQ-RT-09: session_report --strict rejects a bridge or control loop that
     # ran without its full realtime grant.
@@ -964,8 +964,8 @@ class SessionReportTest(unittest.TestCase):
                     "realtime": grant, "realtime_refused": refused}
         def failing(manifest):
             # The nodes whose realtime issue --strict rejects the session for.
-            report = session_report.analyze({"end_wall_ns": 1, **manifest}, [])
-            failures = session_report.strict_failures(report)
+            report = sr_analysis.analyze({"end_wall_ns": 1, **manifest}, [])
+            failures = sr_analysis.strict_failures(report)
             return {issue.split(":", 1)[0] for issue in report["realtime_issues"]
                     if issue in failures}
         robot = [node("hardware_node", "bridge", "full"),
@@ -996,9 +996,9 @@ class SessionReportTest(unittest.TestCase):
     # manifest that predates them, recorded zeros, and recorded losses.
     def test_delivery_loss_is_reported_and_strict_rejects_a_loss(self):
         def strict(nodes):
-            report = session_report.analyze({"end_wall_ns": 1, "nodes": nodes}, [])
-            failures = session_report.strict_failures(report)
-            section = session_report.markdown(report).split("## Delivery loss\n")[1]
+            report = sr_analysis.analyze({"end_wall_ns": 1, "nodes": nodes}, [])
+            failures = sr_analysis.strict_failures(report)
+            section = sr_render.markdown(report).split("## Delivery loss\n")[1]
             return ([issue for issue in report["delivery_issues"] if issue in failures],
                     section.split("\n\n")[0].splitlines())
         def node(name, **counters):
@@ -1037,7 +1037,7 @@ class SessionReportTest(unittest.TestCase):
     def test_reports_the_output_talos_log_says_was_dropped(self):
         with tempfile.TemporaryDirectory() as directory:
             manifest = {"launcher_log": "/robot/logs/7/talos.log"}
-            self.assertEqual(session_report.launcher_drops(directory, {}), None)
+            self.assertEqual(sr_records.launcher_drops(directory, {}), None)
             with open(os.path.join(directory, "talos.log"), "w") as log:
                 log.write("[launcher] Starting session 7 with 2 nodes...\n"
                           "[launcher] 812 bytes of output dropped here: the "
@@ -1050,7 +1050,7 @@ class SessionReportTest(unittest.TestCase):
                           "written, at most: the last 512 were in a write that may "
                           "still deliver them; it did not drain within 1000 ms of "
                           "the end\n")
-            self.assertEqual(session_report.launcher_drops(directory, manifest),
+            self.assertEqual(sr_records.launcher_drops(directory, manifest),
                              ["812 bytes dropped from talos.log (the launcher's log "
                               "writer fell behind)",
                               "4096 bytes dropped from arm.log",
@@ -1059,8 +1059,8 @@ class SessionReportTest(unittest.TestCase):
 
     def test_missing_log_dump_is_an_input_error(self):
         with tempfile.TemporaryDirectory() as directory, \
-                mock.patch.object(session_report.runfiles, "Create", return_value=None), \
-                mock.patch.object(sys, "argv", ["session_report", directory]):
+                unittest.mock.patch.object(session_report.runfiles, "Create", return_value=None), \
+                unittest.mock.patch.object(sys, "argv", ["session_report", directory]):
             with open(directory + "/manifest.json", "w") as manifest:
                 manifest.write('{"nodes": []}')
             self.assertEqual(session_report.main(), 1)
@@ -1069,18 +1069,18 @@ class SessionReportTest(unittest.TestCase):
     # so state-to-request and other latency rows show whether samples swept a
     # full period.
     def test_stats_includes_min_and_markdown_table_shows_it(self):
-        self.assertEqual(session_report.stats([10, 2, 6, 4]),
+        self.assertEqual(sr_records.stats([10, 2, 6, 4]),
                          {"count": 4, "min_ms": 2, "median_ms": 5.0,
                           "p99_ms": 10, "max_ms": 10})
-        self.assertEqual(session_report.stats([300, 100, 200], "us"),
+        self.assertEqual(sr_records.stats([300, 100, 200], "us"),
                          {"count": 3, "min_us": 100, "median_us": 200,
                           "p99_us": 300, "max_us": 300})
-        self.assertIsNone(session_report.stats([]))
+        self.assertIsNone(sr_records.stats([]))
         self.assertEqual(
-            session_report.stats_row("row", session_report.stats([10, 2, 6, 4])),
+            sr_render.stats_row("row", sr_records.stats([10, 2, 6, 4])),
             "| row | 4 | 2 | 5 | 10 | 10 |")
         self.assertEqual(
-            session_report.stats_row("row", None),
+            sr_render.stats_row("row", None),
             "| row | NOT MEASURED | — | — | — | — |")
 
     # TODO.md RT-28: count missed /hw/state sequences within each gateway boot,
@@ -1116,7 +1116,7 @@ class SessionReportTest(unittest.TestCase):
             state(110, 2, 100),
             state(115, 2, 101),
         ]
-        report = session_report.analyze({"nodes": []}, records)
+        report = sr_analysis.analyze({"nodes": []}, records)
         self.assertEqual(report["state_sequence_gaps"], {
             "intervals": 5,
             "missed": 6,
@@ -1125,7 +1125,7 @@ class SessionReportTest(unittest.TestCase):
             "longest_at_ms": 30,
         })
         self.assertEqual(report["intervals_across_gaps"]["state_sequence"], 1)
-        md = session_report.markdown(report)
+        md = sr_render.markdown(report)
         self.assertIn(
             "State sequence gaps: 6 missed states across 2 gaps "
             "(longest consecutive gap: 4 states at 30 ms).",
@@ -1133,7 +1133,7 @@ class SessionReportTest(unittest.TestCase):
 
         # Contiguous sequences report 0 missed states.
         clean = [state(0, 1, 1), state(5, 1, 2), state(10, 1, 3)]
-        clean_report = session_report.analyze({"nodes": []}, clean)
+        clean_report = sr_analysis.analyze({"nodes": []}, clean)
         self.assertEqual(clean_report["state_sequence_gaps"], {
             "intervals": 2,
             "missed": 0,
@@ -1147,7 +1147,7 @@ class SessionReportTest(unittest.TestCase):
                           now_ms=t, event_ms=t, publish_ms=t, decoded="")
                      for t in (0, 5, 10)]
         self.assertIsNone(
-            session_report.analyze({"nodes": []}, undecoded)["state_sequence_gaps"])
+            sr_analysis.analyze({"nodes": []}, undecoded)["state_sequence_gaps"])
 
     # REQ-OPS-20 (TODO.md RT-28): BridgeStatus socket/State loss counters
     # are surfaced in both JSON (`bridge_socket_counters`) and markdown output.
@@ -1171,10 +1171,10 @@ class SessionReportTest(unittest.TestCase):
             status(40, 0, 0, 1, 0, 0),
             status(60, 2, 1, 3, 2, 1),
         ]
-        report = session_report.analyze({"nodes": []}, records)
+        report = sr_analysis.analyze({"nodes": []}, records)
         counters = report["bridge_socket_counters"]
         self.assertIsNotNone(counters)
-        self.assertEqual(set(counters.keys()), set(session_report.BRIDGE_SOCKET_COUNTERS))
+        self.assertEqual(set(counters.keys()), set(sr_metrics.BRIDGE_SOCKET_COUNTERS))
         self.assertEqual(counters["socket_send_failures_count"]["delta"], 5)
         self.assertEqual(counters["socket_send_failures_count"]["last"], 2)
         self.assertEqual(counters["socket_send_failures_count"]["resets"], 1)
@@ -1183,7 +1183,7 @@ class SessionReportTest(unittest.TestCase):
         self.assertEqual(counters["state_decode_failures_count"]["delta"], 3)
         self.assertEqual(counters["socket_send_would_block_count"]["delta"], 3)
 
-        md = session_report.markdown(report)
+        md = sr_render.markdown(report)
         self.assertIn(
             "Bridge UDP/State loss counters: "
             "socket_send_failures_count=delta:5/last:2 (resets=1), "
@@ -1198,23 +1198,23 @@ class SessionReportTest(unittest.TestCase):
         legacy = [dict(process="hardware_node", kind="SEND", topic="/hw/status",
                        now_ms=0, event_ms=0, publish_ms=0,
                        decoded="{states_received_count: 5}")]
-        legacy_report = session_report.analyze({"nodes": []}, legacy)
+        legacy_report = sr_analysis.analyze({"nodes": []}, legacy)
         self.assertIsNone(legacy_report["bridge_socket_counters"])
         self.assertNotIn("Bridge UDP/State loss counters:",
-                         session_report.markdown(legacy_report))
+                         sr_render.markdown(legacy_report))
 
     # session_report prints `talOS revision:` right after `Source revision:`
     # when manifest.json carries `talos_git_revision`, and omits both JSON key
     # and markdown line when absent.
     def test_reports_talos_revision_after_source_revision_when_present(self):
-        plain = session_report.analyze(
+        plain = sr_analysis.analyze(
             {"session_id": 1, "git_revision": "aaaa1111", "nodes": []}, [])
         self.assertNotIn("talos_git_revision", plain)
-        self.assertNotIn("talOS revision:", session_report.markdown(plain))
+        self.assertNotIn("talOS revision:", sr_render.markdown(plain))
 
         for dirty, suffix in ((False, ""), (True, " (dirty)")):
             with self.subTest(dirty=dirty):
-                report = session_report.analyze({
+                report = sr_analysis.analyze({
                     "session_id": 2,
                     "git_revision": "aaaa1111",
                     "git_dirty": False,
@@ -1224,7 +1224,7 @@ class SessionReportTest(unittest.TestCase):
                 }, [])
                 self.assertEqual(report["talos_git_revision"],
                                  "bbbb2222" + suffix)
-                lines = session_report.markdown(report).splitlines()
+                lines = sr_render.markdown(report).splitlines()
                 src_idx = lines.index("Source revision: aaaa1111")
                 self.assertEqual(lines[src_idx + 1],
                                  "talOS revision: bbbb2222" + suffix)
@@ -1242,7 +1242,7 @@ class SessionReportTest(unittest.TestCase):
         def verdicts_for(times, bounds=BENCH_BOUNDS):
             records = [record("/hw/state/driver_station", 0, ds_enabled=True)]
             records += [record("/hw/state", t) for t in times]
-            report = session_report.analyze(
+            report = sr_analysis.analyze(
                 {"end_wall_ns": 1, "nodes": [], **bounds}, records)
             return report, {v["measurement"]: v["verdict"] for v in report["verdicts"]}
 
@@ -1329,7 +1329,7 @@ class SessionReportTest(unittest.TestCase):
 
         for bad in (0, -5000, True, False, 5000.0, "5000", None, 2**32, 10**400):
             with self.subTest(bad_value=repr(bad)):
-                report = session_report.analyze(
+                report = sr_analysis.analyze(
                     {"end_wall_ns": 1, "nodes": [],
                      "period_us": bad, "command_timeout_us": bad}, records)
                 verdicts = {v["measurement"]: v["verdict"] for v in report["verdicts"]}
@@ -1342,7 +1342,7 @@ class SessionReportTest(unittest.TestCase):
 
         # Largest valid uint32_t is accepted without overflow.
         max_u32 = 0xFFFFFFFF
-        report = session_report.analyze(
+        report = sr_analysis.analyze(
             {"end_wall_ns": 1, "nodes": [],
              "period_us": max_u32, "command_timeout_us": max_u32}, records)
         verdicts = {v["measurement"]: v["verdict"] for v in report["verdicts"]}
@@ -1354,7 +1354,7 @@ class SessionReportTest(unittest.TestCase):
         self.assertAlmostEqual(report["enabled_gap_bound_ms"], max_u32 / 1000)
 
         # Partial manifest: only period_us present.
-        only_period = session_report.analyze(
+        only_period = sr_analysis.analyze(
             {"end_wall_ns": 1, "nodes": [], "period_us": 5000}, records)
         v_period = {v["measurement"]: v for v in only_period["verdicts"]}
         self.assertEqual(v_period["overall state p99"]["verdict"], "PASS")
@@ -1367,7 +1367,7 @@ class SessionReportTest(unittest.TestCase):
         self.assertIsNone(only_period["enabled_gap_bound_ms"])
 
         # Partial manifest: only command_timeout_us present.
-        only_timeout = session_report.analyze(
+        only_timeout = sr_analysis.analyze(
             {"end_wall_ns": 1, "nodes": [], "command_timeout_us": 100000}, records)
         v_timeout = {v["measurement"]: v for v in only_timeout["verdicts"]}
         self.assertEqual(v_timeout["overall state p99"]["verdict"], "NOT MEASURED")
@@ -1427,10 +1427,10 @@ class SessionReportTest(unittest.TestCase):
                 "runs_dropped": "bad",
             }],
         }
-        report = session_report.analyze(hostile_manifest, [])
+        report = sr_analysis.analyze(hostile_manifest, [])
         self.assertIsNone(
-            session_report.launcher_drops(pathlib.Path("/nonexistent"), hostile_manifest))
-        rendered = session_report.markdown(report)
+            sr_records.launcher_drops(pathlib.Path("/nonexistent"), hostile_manifest))
+        rendered = sr_render.markdown(report)
         self.assertIn("# Session report", rendered)
         # Valid strict JSON (no NaN/Infinity).
         json.dumps(report, allow_nan=False)
@@ -1447,8 +1447,8 @@ class SessionReportTest(unittest.TestCase):
                  decoded="{clock_offset_valid: true, clock_boot_id: 1, "
                          "clock_resets_count: 0, clock_offset_us: 1e500}"),
         ]
-        self.assertIsNone(session_report.clock_drift_ppm(status_records, {}))
-        overflow_report = session_report.analyze(
+        self.assertIsNone(sr_metrics.clock_drift_ppm(status_records, {}))
+        overflow_report = sr_analysis.analyze(
             {"end_wall_ns": 1, "nodes": []}, status_records)
         json.dumps(overflow_report, allow_nan=False)
 
@@ -1458,9 +1458,9 @@ class SessionReportTest(unittest.TestCase):
              "first_lost_ms": float(i * 10), "last_lost_ms": float(i * 10 + 1)}
             for i in range(2000)
         ]
-        spans = session_report.lost_spans(many_gaps)
-        self.assertTrue(session_report.across_gap(spans, {"p"}, 5000.5, 5000.9))
-        self.assertFalse(session_report.across_gap(spans, {"p"}, 5002.0, 5009.0))
+        spans = sr_records.lost_spans(many_gaps)
+        self.assertTrue(sr_records.across_gap(spans, {"p"}, 5000.5, 5000.9))
+        self.assertFalse(sr_records.across_gap(spans, {"p"}, 5002.0, 5009.0))
 
     # REQ-OPS-16, REQ-OPS-20: BridgeStatus ends with can_buses:[CanBusStatus:4].
     # scalars() must track {}/[] nesting depth so nested fields never overwrite
@@ -1486,12 +1486,12 @@ class SessionReportTest(unittest.TestCase):
             "], trailing_flag: true}"
         )
         self.assertEqual(
-            session_report.scalars(nested_decoded),
+            sr_records.scalars(nested_decoded),
             {"states_received_count": 10, "can_bus_count": 1, "trailing_flag": True},
         )
         # Hostile deep nesting never raises RecursionError.
         deep = "{a: " * 200 + "1" + "}" * 200
-        self.assertEqual(session_report.scalars(deep), {})
+        self.assertEqual(sr_records.scalars(deep), {})
 
         # Single active bus (can_bus_count: 1, rio in slot 0) with unused
         # all-zero slots 1..3: slot 0 metrics are preserved across samples.
@@ -1518,7 +1518,7 @@ class SessionReportTest(unittest.TestCase):
             status_record(0, 1, [bus0_s1, zero_bus, zero_bus, zero_bus]),
             status_record(20, 1, [bus0_s2, zero_bus, zero_bus, zero_bus]),
         ]
-        report = session_report.analyze({"nodes": []}, records)
+        report = sr_analysis.analyze({"nodes": []}, records)
         st = report["status"]
         self.assertEqual(st["can_bus_count"]["last"], 1)
         self.assertNotIn("delta", st["can_bus_count"])
@@ -1552,7 +1552,7 @@ class SessionReportTest(unittest.TestCase):
             "transmit_buffer_full_count: 0, read_failure_count: 0, "
             "receive_error_count: 2, transmit_error_count: 0, read_state: OK}"
         )
-        two_bus_report = session_report.analyze(
+        two_bus_report = sr_analysis.analyze(
             {"nodes": []},
             [status_record(0, 2, [bus0_s1, bus1, zero_bus, zero_bus])],
         )
@@ -1590,7 +1590,7 @@ class SessionReportTest(unittest.TestCase):
             "warning: skipping /s/c.tlog: truncated header\n"
         )
         self.assertEqual(
-            session_report.DAMAGED_LOG.findall(stderr_sample),
+            sr_records.DAMAGED_LOG.findall(stderr_sample),
             ["damaged log /s/b.tlog: 1 bad record",
              "skipping /s/c.tlog: truncated header"],
         )
@@ -1610,11 +1610,11 @@ class SessionReportTest(unittest.TestCase):
         ]
         manifest = {"end_wall_ns": 1, "nodes": [], **BENCH_BOUNDS}
         self.assertEqual(
-            session_report.strict_failures(session_report.analyze(manifest, passing)), [])
+            sr_analysis.strict_failures(sr_analysis.analyze(manifest, passing)), [])
         skip_issue = "skipping /s/extra.tlog: file too short for log header"
         self.assertEqual(
-            session_report.strict_failures(
-                session_report.analyze(manifest, passing, log_damage=[skip_issue])),
+            sr_analysis.strict_failures(
+                sr_analysis.analyze(manifest, passing, log_damage=[skip_issue])),
             [skip_issue])
 
     # REQ-OPS-16, REQ-OPS-08: --strict catches any recording node's .tlog
@@ -1656,7 +1656,7 @@ class SessionReportTest(unittest.TestCase):
             # while an unrelated restart log remains missing.
             (pathlib.Path(directory) / "arm.segment0.tlog").write_bytes(b"")
             self.assertEqual(
-                session_report.missing_logs(directory, manifest),
+                sr_records.missing_logs(directory, manifest),
                 ["arm: missing log arm.restart1.tlog"],
             )
 
@@ -1672,7 +1672,7 @@ class SessionReportTest(unittest.TestCase):
                 ]
             }
             self.assertEqual(
-                session_report.missing_logs(directory, hostile),
+                sr_records.missing_logs(directory, hostile),
                 ["hostile: missing log bad\x00.tlog", "hostile: missing log /"],
             )
 
@@ -1693,20 +1693,20 @@ class SessionReportTest(unittest.TestCase):
         ]
         legacy = {"end_wall_ns": 1, "nodes": [], **BENCH_BOUNDS}
         self.assertEqual(
-            session_report.strict_failures(session_report.analyze(legacy, passing)), [])
+            sr_analysis.strict_failures(sr_analysis.analyze(legacy, passing)), [])
         final_true = {**legacy, "final_version": True}
         self.assertEqual(
-            session_report.strict_failures(session_report.analyze(final_true, passing)), [])
+            sr_analysis.strict_failures(sr_analysis.analyze(final_true, passing)), [])
 
         final_false = {**legacy, "final_version": False}
-        failures = session_report.strict_failures(session_report.analyze(final_false, passing))
+        failures = sr_analysis.strict_failures(sr_analysis.analyze(final_false, passing))
         self.assertEqual(len(failures), 1, failures)
         self.assertIn("final_version = false", failures[0])
 
         for bad in (None, 0, "true"):
             with self.subTest(final_version=bad):
-                bad_failures = session_report.strict_failures(
-                    session_report.analyze({**legacy, "final_version": bad}, passing))
+                bad_failures = sr_analysis.strict_failures(
+                    sr_analysis.analyze({**legacy, "final_version": bad}, passing))
                 self.assertEqual(len(bad_failures), 1, bad_failures)
                 self.assertIn("expected true", bad_failures[0])
 

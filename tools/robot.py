@@ -32,162 +32,26 @@ compatible with Python 3.9+ when invoked directly).
 """
 
 import argparse
-import getpass
 import os
 import subprocess
 import sys
-import types
-from typing import Any, Dict, List, Optional, Tuple
+from typing import List, Optional
 
-if __package__:
-    from .robot_cli import (
-        config as _config,
-        deploy as _deploy,
-        diagnose as _diagnose,
-        ops as _ops,
-        provision as _provision,
-        transport as _transport,
-        workspace as _workspace,
-    )
-else:
-    try:
-        from tools.robot_cli import (
-            config as _config,
-            deploy as _deploy,
-            diagnose as _diagnose,
-            ops as _ops,
-            provision as _provision,
-            transport as _transport,
-            workspace as _workspace,
-        )
-    except ModuleNotFoundError as _err:
-        if _err.name not in ("tools", "tools.robot_cli"):
-            raise
-        for _candidate in (
-            os.path.dirname(os.path.abspath(__file__)),
-            os.path.dirname(os.path.realpath(__file__)),
-        ):
-            if os.path.isdir(os.path.join(_candidate, "robot_cli")):
-                if _candidate not in sys.path:
-                    sys.path.insert(0, _candidate)
-                break
-        from robot_cli import (
-            config as _config,
-            deploy as _deploy,
-            diagnose as _diagnose,
-            ops as _ops,
-            provision as _provision,
-            transport as _transport,
-            workspace as _workspace,
-        )
+if not __package__:
+    for _base in (os.path.abspath(__file__), os.path.realpath(__file__)):
+        _root = os.path.dirname(os.path.dirname(_base))
+        if os.path.isdir(os.path.join(_root, "tools", "robot_cli")):
+            if _root not in sys.path:
+                sys.path.insert(0, _root)
+            break
 
-
-# --- Re-exports with facade setattr propagation for unit-test patching -------
-
-_MODULE_EXPORTS: Tuple[Tuple[types.ModuleType, Tuple[str, ...]], ...] = (
-    (_config, (
-        "ALLOWED_DEPLOY_TOML",
-        "HOSTNAME_RE",
-        "HOST_RE",
-        "IFACE_RE",
-        "SAFE_ID_RE",
-        "SAFE_PATH_RE",
-        "TARGET_RE",
-        "USER_RE",
-        "_bold",
-        "_check_local_subnet_reachable",
-        "_format_toml_value",
-        "_handle_gate_verdict",
-        "_insert_toml_key",
-        "_local_ipv4_addresses",
-        "_print_probe_items",
-        "_red",
-        "_split_user_host",
-        "_ssh_target",
-        "_strip_toml_comment",
-        "_use_color",
-        "_yellow",
-        "confirm_action",
-        "fail",
-        "find_tool_file",
-        "is_ipv4_literal",
-        "load_deploy_toml",
-        "parse_deploy_toml",
-        "require_fact",
-        "resolve_config",
-        "say",
-        "validate_host",
-        "validate_hostname",
-        "validate_ipv4_host",
-        "validate_node_name",
-        "validate_prefix",
-        "validate_session_id",
-        "validate_target",
-        "validate_team",
-        "validate_user",
-        "warn",
-    )),
-    (_transport, (
-        "SshSession",
-        "_DEPLOY_SH_VERBS",
-        "_REMOTE_STDIN_LOADER",
-        "_STREAMING_VERBS",
-        "_build_framed_agent_stdin",
-        "_load_standalone_agent_bytes",
-        "_quote_remote_argv",
-    )),
-    (_workspace, (
-        "_ensure_studio_web_built",
-        "_find_local_ssh_pubkey",
-        "_find_talos_dir",
-        "_sync_workspace_for_remote_build",
-        "_write_or_print_ssh_stanza",
-        "check_git_clean",
-        "discover_sibling_deps",
-        "discover_studio_web_dir",
-        "talos_bazel_prefix",
-        "verify_launcher_binary",
-    )),
-    (_provision, (
-        "cmd_provision",
-    )),
-    (_deploy, (
-        "_cmd_deploy_rio",
-        "cmd_deploy",
-    )),
-    (_ops, (
-        "cmd_check",
-        "cmd_clean",
-        "cmd_fetch",
-        "cmd_logs",
-        "cmd_rollback",
-        "cmd_status",
-    )),
-    (_diagnose, (
-        "cmd_diagnose",
-        "resolve_launcher_tool",
-    )),
+from tools.robot_cli import (
+    config as _config,
+    deploy as _deploy,
+    diagnose as _diagnose,
+    ops as _ops,
+    provision as _provision,
 )
-
-_SYMBOL_OWNER: Dict[str, types.ModuleType] = {}
-for _mod, _names in _MODULE_EXPORTS:
-    for _name in _names:
-        globals()[_name] = getattr(_mod, _name)
-        _SYMBOL_OWNER[_name] = _mod
-
-
-class _SyncedFacadeModule(types.ModuleType):
-    """Propagates attribute patches on `tools.robot` to the owning submodule."""
-
-    def __setattr__(self, name: str, value: Any) -> None:
-        owner = _SYMBOL_OWNER.get(name)
-        if owner is not None:
-            setattr(owner, name, value)
-        super().__setattr__(name, value)
-
-
-if __name__ in sys.modules:
-    sys.modules[__name__].__class__ = _SyncedFacadeModule
 
 
 # --- CLI parser (8 verbs, <= 6 primary override flags each) ------------------

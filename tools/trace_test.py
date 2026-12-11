@@ -5,10 +5,10 @@ import io
 import os
 import subprocess
 import tempfile
-import unittest
-from unittest import mock
+import unittest.mock
 
 from tools import trace
+from tools.trace_lib import catalogue as trace_catalogue, engine as trace_engine
 
 TODAY = datetime.date(2026, 11, 11)
 
@@ -53,7 +53,7 @@ def tree(**overrides):
 
 def check(files):
     out = io.StringIO()
-    failures = trace.check(sorted(files), lambda p: files.get(p, ""), TODAY,
+    failures = trace_engine.check(sorted(files), lambda p: files.get(p, ""), TODAY,
                            out)
     return failures, out.getvalue()
 
@@ -138,7 +138,7 @@ class TraceTest(unittest.TestCase):
         self.assertEqual(failures, 1, out)
         self.assertIn("REQ-OPS-02 (P0, OPS) has no tagged test", out)
         report = io.StringIO()
-        trace.report(sorted(files), lambda p: files.get(p, ""), TODAY, report)
+        trace_engine.report(sorted(files), lambda p: files.get(p, ""), TODAY, report)
         self.assertIn("REQ-OPS-02 P0 [unit]", report.getvalue())
 
     # REQ-DEV-30: a robot repository's tests tag talOS's rows, which its own
@@ -167,7 +167,7 @@ class TraceTest(unittest.TestCase):
             with self.subTest(name):
                 files = tree(**{framework: talos, **files})
                 out = io.StringIO()
-                failures = trace.check(sorted(files),
+                failures = trace_engine.check(sorted(files),
                                        lambda p, f=files: f.get(p, ""), TODAY,
                                        out, frameworks=[framework])
                 self.assertEqual(failures, expected, out.getvalue())
@@ -189,7 +189,7 @@ class TraceTest(unittest.TestCase):
             cwd = os.getcwd()
             os.chdir(root)
             try:
-                with mock.patch.dict(os.environ, {"GIT_DIR": "/nonexistent"}):
+                with unittest.mock.patch.dict(os.environ, {"GIT_DIR": "/nonexistent"}):
                     files = trace.tracked_files()
             finally:
                 os.chdir(cwd)
@@ -1389,7 +1389,7 @@ class TagAttachmentTest(unittest.TestCase):
 
     def tags(self, path, text):
         return {(number, attached) for _, number, req_id, attached
-                in trace.find_tags([path], lambda _: text)
+                in trace_engine.find_tags([path], lambda _: text)
                 if req_id == "REQ-SAFE-01"}
 
     def test_each_language_attaches_tags_only_to_a_live_test_case(self):
@@ -1413,7 +1413,7 @@ class TagAttachmentTest(unittest.TestCase):
             with self.subTest(case=name):
                 reasons = {}
                 found = {attached for _, _, req_id, attached
-                         in trace.find_tags([path], lambda _: text, reasons)
+                         in trace_engine.find_tags([path], lambda _: text, reasons)
                          if req_id == "REQ-SAFE-01"}
                 self.assertEqual(found, {False}, text)
                 if why:
@@ -1427,7 +1427,7 @@ class TagAttachmentTest(unittest.TestCase):
             with self.subTest(case=name):
                 may_skip = {}
                 found = {attached for _, _, req_id, attached
-                         in trace.find_tags([path], lambda _: text, {},
+                         in trace_engine.find_tags([path], lambda _: text, {},
                                             may_skip)
                          if req_id == "REQ-SAFE-01"}
                 self.assertEqual(found, {True}, text)
@@ -1438,7 +1438,7 @@ class TagAttachmentTest(unittest.TestCase):
             for name, text in cases.items():
                 with self.subTest(path=path, case=name):
                     may_skip = {}
-                    trace.find_tags([path], lambda _: text, {}, may_skip)
+                    trace_engine.find_tags([path], lambda _: text, {}, may_skip)
                     self.assertEqual(may_skip, {}, text)
 
     # A row the check must verify is not proven by cases that may all skip
@@ -1457,12 +1457,12 @@ class TagAttachmentTest(unittest.TestCase):
         self.assertEqual(failures, 0, out)
         self.assertIn("1 tag line(s) on cases that may skip", out)
         report = io.StringIO()
-        trace.report(sorted(files), lambda p: files.get(p, ""), TODAY, report)
+        trace_engine.report(sorted(files), lambda p: files.get(p, ""), TODAY, report)
         self.assertIn("talOS/node/node_test.cc:1 (may skip: GTEST_SKIP() on "
                       "line 3 is conditional)", report.getvalue())
         report = io.StringIO()
         files = tree(**{"talOS/node/node_test.cc": source})
-        trace.report(sorted(files), lambda p: files.get(p, ""), TODAY, report)
+        trace_engine.report(sorted(files), lambda p: files.get(p, ""), TODAY, report)
         self.assertIn("REQ-SAFE-01 P0 [component] (every tagged case may "
                       "skip)", report.getvalue())
 
@@ -1498,7 +1498,7 @@ class TagAttachmentTest(unittest.TestCase):
             with self.subTest(name):
                 failures, out = check(tree(**{
                     "talOS/node/node_test.cc": source,
-                    trace.UNATTACHED: baseline}))
+                    trace_catalogue.UNATTACHED: baseline}))
                 self.assertEqual(failures, expected, out)
                 self.assertIn(needle, out)
 
@@ -1531,9 +1531,9 @@ class TagAttachmentTest(unittest.TestCase):
                 ("not a rename", f"{b} REQ-SAFE-01 2\n", {b: "c_test.cc"},
                  f"{b} REQ-SAFE-01 is not in the list at the base")):
             with self.subTest(name):
-                found = trace.baseline_growth(
-                    trace.parse_unattached_baseline(current)[0],
-                    trace.parse_unattached_baseline(base)[0], renames)
+                found = trace_catalogue.baseline_growth(
+                    trace_catalogue.parse_unattached_baseline(current)[0],
+                    trace_catalogue.parse_unattached_baseline(base)[0], renames)
                 if needle is None:
                     self.assertEqual(found, [])
                 else:
@@ -1543,34 +1543,34 @@ class TagAttachmentTest(unittest.TestCase):
         # Through the check: one change that adds an unattached tag and its
         # line at the exact count passes without a base and fails with one.
         files = tree(**{"talOS/node/node_test.cc": UNATTACHED_CC["file header"],
-                        trace.UNATTACHED:
+                        trace_catalogue.UNATTACHED:
                             "talOS/node/node_test.cc REQ-SAFE-01 1\n"})
         out = io.StringIO()
-        self.assertEqual(trace.check(sorted(files), files.get, TODAY, out), 0)
+        self.assertEqual(trace_engine.check(sorted(files), files.get, TODAY, out), 0)
         self.assertIn("not compared with a base", out.getvalue())
         out = io.StringIO()
-        self.assertEqual(trace.check(sorted(files), files.get, TODAY, out,
+        self.assertEqual(trace_engine.check(sorted(files), files.get, TODAY, out,
                                      base=("0" * 40, "", {})), 1)
         self.assertIn("is not in the list at the base", out.getvalue())
         # A merge base that lacks the unattached list holds no lines: every
         # item introduced or swapped in fails, even when its count is exact.
         out = io.StringIO()
-        self.assertEqual(trace.check(sorted(files), files.get, TODAY, out,
+        self.assertEqual(trace_engine.check(sorted(files), files.get, TODAY, out,
                                      base=("0" * 40, None, {})), 1)
         self.assertIn("is not in the list at the base", out.getvalue())
         swapped = tree(**{
             "talOS/node/other_test.cc": UNATTACHED_CC["file header"],
-            trace.UNATTACHED: "talOS/node/other_test.cc REQ-SAFE-01 1\n",
+            trace_catalogue.UNATTACHED: "talOS/node/other_test.cc REQ-SAFE-01 1\n",
         })
         out = io.StringIO()
-        self.assertEqual(trace.check(sorted(swapped), swapped.get, TODAY, out,
+        self.assertEqual(trace_engine.check(sorted(swapped), swapped.get, TODAY, out,
                                      base=("0" * 40, "", {})), 1)
         self.assertIn("other_test.cc REQ-SAFE-01 is not in the list at the base",
                       out.getvalue())
         # Malformed lines in the base list fail closed.
         out = io.StringIO()
         self.assertEqual(
-            trace.check(sorted(files), files.get, TODAY, out,
+            trace_engine.check(sorted(files), files.get, TODAY, out,
                         base=("0" * 40, "malformed line\n", {})), 2)
         self.assertIn("malformed line", out.getvalue())
 
@@ -1585,7 +1585,7 @@ class TagAttachmentTest(unittest.TestCase):
         body = "".join(f"TEST(Node, Case{i}) {{}}\n" for i in range(20))
         listed = "talOS/a_test.cc REQ-SAFE-01 1\n"
         with tempfile.TemporaryDirectory() as tmp, \
-                mock.patch.dict(os.environ, env):
+                unittest.mock.patch.dict(os.environ, env):
             cwd = os.getcwd()
             os.chdir(tmp)
             self.addCleanup(os.chdir, cwd)
@@ -1603,22 +1603,22 @@ class TagAttachmentTest(unittest.TestCase):
             put("talOS/a_test.cc", body)
             git("add", ".")
             git("commit", "-qm", "no list")
-            first = trace.base_baseline("HEAD")
-            put(trace.UNATTACHED, listed)
+            first = trace_catalogue.base_baseline("HEAD")
+            put(trace_catalogue.UNATTACHED, listed)
             git("add", ".")
             git("commit", "-qm", "list")
             git("mv", "talOS/a_test.cc", "talOS/b_test.cc")
-            rev, text, renames = trace.base_baseline("HEAD")
+            rev, text, renames = trace_catalogue.base_baseline("HEAD")
             with self.assertRaises(ValueError):
-                trace.base_baseline("no-such-revision")
+                trace_catalogue.base_baseline("no-such-revision")
             with self.assertRaises(ValueError):
-                trace.base_baseline("--all")
-            os.unlink(trace.UNATTACHED)
-            os.symlink("a_test.cc", trace.UNATTACHED)
-            git("add", trace.UNATTACHED)
+                trace_catalogue.base_baseline("--all")
+            os.unlink(trace_catalogue.UNATTACHED)
+            os.symlink("a_test.cc", trace_catalogue.UNATTACHED)
+            git("add", trace_catalogue.UNATTACHED)
             git("commit", "-qm", "symlink list")
             with self.assertRaises(ValueError):
-                trace.base_baseline("HEAD")
+                trace_catalogue.base_baseline("HEAD")
         self.assertEqual(first[1:], ("", {}))
         self.assertEqual((len(rev), text), (40, listed))
         self.assertEqual(renames, {"talOS/b_test.cc": "talOS/a_test.cc"})
@@ -1631,7 +1631,7 @@ class TagAttachmentTest(unittest.TestCase):
                                              scope=("`talOS/nowhere`",)),
                         "talOS/node/node_test.cc": UNATTACHED_CC["helper"]})
         out = io.StringIO()
-        failures = trace.check(sorted(files), lambda p: files.get(p, ""),
+        failures = trace_engine.check(sorted(files), lambda p: files.get(p, ""),
                                TODAY, out, frameworks=[framework])
         self.assertEqual(failures, 0, out.getvalue())
         self.assertIn("1 tag(s) not attached to a test", out.getvalue())

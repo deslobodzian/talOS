@@ -12,10 +12,7 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
-if __package__ and "." in __package__:
-    from .. import bazel_query
-else:
-    import bazel_query
+from .. import bazel_query
 
 from .policy import (
     ALLOWLIST,

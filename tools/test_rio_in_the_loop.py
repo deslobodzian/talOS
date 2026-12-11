@@ -38,166 +38,45 @@ Run from any directory.
 
 import argparse
 import contextlib
-import fcntl  # noqa: F401 - re-exported for test patching (`rio.fcntl.lockf`)
 import os
 import signal
 import subprocess
 import sys
 import tempfile
 import time
-import types
 from pathlib import Path
 
-if __package__:
-    from .rio_loop import (
-        config as _config,
-        judges as _judges,
-        protocol as _protocol,
-        relay as _relay,
-        session_lock as _session_lock,
-    )
-else:
-    try:
-        from tools.rio_loop import (
-            config as _config,
-            judges as _judges,
-            protocol as _protocol,
-            relay as _relay,
-            session_lock as _session_lock,
-        )
-    except ModuleNotFoundError as _err:
-        if _err.name not in ("tools", "tools.rio_loop"):
-            raise
-        for _candidate in (
-            os.path.dirname(os.path.abspath(__file__)),
-            os.path.dirname(os.path.realpath(__file__)),
-        ):
-            if os.path.isdir(os.path.join(_candidate, "rio_loop")):
-                if _candidate not in sys.path:
-                    sys.path.insert(0, _candidate)
-                break
-        from rio_loop import (
-            config as _config,
-            judges as _judges,
-            protocol as _protocol,
-            relay as _relay,
-            session_lock as _session_lock,
-        )
+if not __package__:
+    for _base in (os.path.abspath(__file__), os.path.realpath(__file__)):
+        _root = os.path.dirname(os.path.dirname(_base))
+        if os.path.isdir(os.path.join(_root, "tools", "rio_loop")):
+            if _root not in sys.path:
+                sys.path.insert(0, _root)
+            break
 
-# Protocol wire codecs, constants, and boot-id checks.
-ANALOG_INPUT_SAMPLE_SIZE = _protocol.ANALOG_INPUT_SAMPLE_SIZE
-COMMAND_BASE = _protocol.COMMAND_BASE
-COMMAND_FRAME = _protocol.COMMAND_FRAME
-COUNTERS = _protocol.COUNTERS
-DIGITAL_INPUT_SAMPLE_SIZE = _protocol.DIGITAL_INPUT_SAMPLE_SIZE
-DIGITAL_OUTPUT_REQUEST = _protocol.DIGITAL_OUTPUT_REQUEST
-DIGITAL_OUTPUT_REQUEST_SIZE = _protocol.DIGITAL_OUTPUT_REQUEST_SIZE
-DIGITAL_OUTPUT_SAMPLE = _protocol.DIGITAL_OUTPUT_SAMPLE
-DRIVER_STATION_FRAME = _protocol.DRIVER_STATION_FRAME
-DRIVER_STATION_PREFIX = _protocol.DRIVER_STATION_PREFIX
-DS_ATTACHED = _protocol.DS_ATTACHED
-DS_ENABLED = _protocol.DS_ENABLED
-DS_ESTOP = _protocol.DS_ESTOP
-ENCODER_SAMPLE_SIZE = _protocol.ENCODER_SAMPLE_SIZE
-FLAG_COMMAND_ACTIVE = _protocol.FLAG_COMMAND_ACTIVE
-FLAG_CONFIGURED = _protocol.FLAG_CONFIGURED
-FLAG_ENABLED = _protocol.FLAG_ENABLED
-FLAG_HARDWARE_FAULT = _protocol.FLAG_HARDWARE_FAULT
-FRAME_HEADER = _protocol.FRAME_HEADER
-FRAME_MAGIC = _protocol.FRAME_MAGIC
-GATEWAY_BOOT = _protocol.GATEWAY_BOOT
-HEALTH_SAMPLE_SIZE = _protocol.HEALTH_SAMPLE_SIZE
-LED_REQUEST = _protocol.LED_REQUEST
-LED_REQUEST_SIZE = _protocol.LED_REQUEST_SIZE
-LED_SAMPLE = _protocol.LED_SAMPLE
-MOTOR_REQUEST = _protocol.MOTOR_REQUEST
-MOTOR_SAMPLE = _protocol.MOTOR_SAMPLE
-NEUTRAL_MODE = _protocol.NEUTRAL_MODE
-PROTOCOL_VERSION = _protocol.PROTOCOL_VERSION
-PWM_REQUEST = _protocol.PWM_REQUEST
-PWM_REQUEST_SIZE = _protocol.PWM_REQUEST_SIZE
-PWM_SAMPLE = _protocol.PWM_SAMPLE
-SENSOR_SAMPLE_SIZE = _protocol.SENSOR_SAMPLE_SIZE
-STATE_BASE = _protocol.STATE_BASE
-STATE_FRAME = _protocol.STATE_FRAME
-check_boots_differ = _protocol.check_boots_differ
-command_identity = _protocol.command_identity
-decode_command = _protocol.decode_command
-decode_driver_station = _protocol.decode_driver_station
-decode_frame = _protocol.decode_frame
-decode_state = _protocol.decode_state
-gateway_boot = _protocol.gateway_boot
-gateway_enabled = _protocol.gateway_enabled
-state_ids = _protocol.state_ids
-
-# Config narrowing, startup/timing checks, and summary parsing.
-GATEWAY_STARTED = _config.GATEWAY_STARTED
-LOOP_INTERVAL_LIMIT_US = _config.LOOP_INTERVAL_LIMIT_US
-LOOP_STALLED = _config.LOOP_STALLED
-LOOP_TIMING = _config.LOOP_TIMING
-RIO_LATENCY = _config.RIO_LATENCY
-SIM_SAVED_CONFIG = _config.SIM_SAVED_CONFIG
-SUBJECT = _config.SUBJECT
-SUBJECT_CONFIG = _config.SUBJECT_CONFIG
-SUBJECT_PACKAGE = _config.SUBJECT_PACKAGE
-SUMMARY = _config.SUMMARY
-TICK_PHASES = _config.TICK_PHASES
-TOML_HEADER = _config.TOML_HEADER
-TOML_NAME = _config.TOML_NAME
-TOML_PATH = _config.TOML_PATH
-check_nothing_restored = _config.check_nothing_restored
-robot_settings = _config.robot_settings
-rotations_of = _config.rotations_of
-subject_config = _config.subject_config
-
-# Session lock and UDP port checks.
-LOCK_FILE_MODE = _session_lock.LOCK_FILE_MODE
-SESSION_LOCK_NAME = _session_lock.SESSION_LOCK_NAME
-SESSION_LOCK_SECONDS = _session_lock.SESSION_LOCK_SECONDS
-SessionLock = _session_lock.SessionLock
-_SessionLockWaitExpired = _session_lock._SessionLockWaitExpired
-_lock_file_is_current = _session_lock._lock_file_is_current
-_lock_holder = _session_lock._lock_holder
-_open_lock_file = _session_lock._open_lock_file
-_session_lock_wait_expired = _session_lock._session_lock_wait_expired
-check_ports = _session_lock.check_ports
-hold_session_lock = _session_lock.hold_session_lock
-lock_file_path = _session_lock.lock_file_path
-session_lock_path = _session_lock.session_lock_path
-
-# Loopback UDP relay.
-Relay = _relay.Relay
-SILENT_WAIT_SECONDS = _relay.SILENT_WAIT_SECONDS
-
-# Safety judges and drive thresholds.
-DISABLE_JUDGED_US = _judges.DISABLE_JUDGED_US
-DRIVEN_RPS = _judges.DRIVEN_RPS
-DRIVEN_VOLTS = _judges.DRIVEN_VOLTS
-DRIVE_RPS = _judges.DRIVE_RPS
-STEER_ROT = _judges.STEER_ROT
-driven = _judges.driven
-judge_disable = _judges.judge_disable
-judge_disable_count = _judges.judge_disable_count
-judge_never_enabled = _judges.judge_never_enabled
-judge_silence = _judges.judge_silence
-turning = _judges.turning
-
-# Keep test patches on `test_rio_in_the_loop._open_lock_file` synchronized
-# with `tools.rio_loop.session_lock` without shallow wrapper functions.
-_PATCH_TARGETS = {
-    "_open_lock_file": _session_lock,
-}
-
-
-class _RioLoopFacade(types.ModuleType):
-    def __setattr__(self, name, value):
-        super().__setattr__(name, value)
-        target = _PATCH_TARGETS.get(name)
-        if target is not None:
-            setattr(target, name, value)
-
-
-sys.modules[__name__].__class__ = _RioLoopFacade
+from tools.rio_loop import config as _config
+from tools.rio_loop.config import (
+    RIO_LATENCY,
+    SIM_SAVED_CONFIG,
+    SUBJECT_CONFIG,
+    SUBJECT_PACKAGE,
+    SUMMARY,
+    check_nothing_restored,
+    robot_settings,
+    rotations_of,
+    subject_config,
+)
+from tools.rio_loop.judges import (
+    DRIVE_RPS,
+    STEER_ROT,
+    driven,
+    judge_disable,
+    judge_never_enabled,
+    judge_silence,
+)
+from tools.rio_loop.protocol import check_boots_differ, gateway_boot
+from tools.rio_loop.relay import Relay
+from tools.rio_loop.session_lock import check_ports, hold_session_lock
 
 # The gateway outlives the bridge and the bridge outlives the node, so the
 # driving scenario's final State comes after commands stop arriving. That

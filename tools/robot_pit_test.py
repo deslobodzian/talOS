@@ -24,7 +24,7 @@ import threading
 import unittest
 
 from python.runfiles import runfiles
-from tools import robot
+from tools.robot_cli import diagnose as robot_diagnose
 from tools.sharded_test_loader import bazel_test_loader
 
 
@@ -437,11 +437,11 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
         # 4. Tool resolution finds bazel-bin outputs inside both talOS and external Bzlmod layout.
         bb_tool = os.path.join(repo_in_talos, "bazel-bin", "talOS", "launcher", "log_dump")
         put(bb_tool, "#!/bin/sh\nexit 0\n", 0o755)
-        self.assertEqual(robot.resolve_launcher_tool("log_dump", repo_in_talos, []), bb_tool)
+        self.assertEqual(robot_diagnose.resolve_launcher_tool("log_dump", repo_in_talos, []), bb_tool)
 
         ext_tool = os.path.join(repo_standalone, "bazel-bin", "external", "talos+", "talOS", "launcher", "log_dump")
         put(ext_tool, "#!/bin/sh\nexit 0\n", 0o755)
-        self.assertEqual(robot.resolve_launcher_tool("log_dump", repo_standalone, []), ext_tool)
+        self.assertEqual(robot_diagnose.resolve_launcher_tool("log_dump", repo_standalone, []), ext_tool)
 
     # REQ-OPS-56: deploy --rio enforces the enabled-robot safety gate and selects
     # //controller_processor/rio:gradlew inside talOS vs @talos//... in standalone repos.

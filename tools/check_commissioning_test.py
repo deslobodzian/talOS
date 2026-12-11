@@ -19,6 +19,7 @@ import unittest
 from unittest import mock
 
 from tools import check_commissioning
+from tools.commissioning import evaluator, git_stream, toml_guard
 
 MOTOR = "[motors.drive]\ntype = \"TalonFX\"\ncan_id = 1\n"
 ROBOT = "[robot]\ncommissioned = false\n"
@@ -95,9 +96,8 @@ def remembering(read):
     return wrapper
 
 
-PURE_READS = {name: remembering(getattr(check_commissioning, name))
-              for name in ("git", "git_bytes")}
-PURE_BLOB_READ = remembering_blob_read(check_commissioning.BlobBatch.read)
+PURE_READS = {n: remembering(getattr(git_stream, n)) for n in ("git", "git_bytes")}
+PURE_BLOB_READ = remembering_blob_read(git_stream.BlobBatch.read)
 
 
 class ScratchRepository(unittest.TestCase):
@@ -129,11 +129,11 @@ class ScratchRepository(unittest.TestCase):
 
     def setUp(self):
         for name, read in PURE_READS.items():
-            patcher = mock.patch.object(check_commissioning, name, read)
+            patcher = mock.patch.object(git_stream, name, read)
             patcher.start()
             self.addCleanup(patcher.stop)
         blob_patcher = mock.patch.object(
-            check_commissioning.BlobBatch, "read", PURE_BLOB_READ)
+            git_stream.BlobBatch, "read", PURE_BLOB_READ)
         blob_patcher.start()
         self.addCleanup(blob_patcher.stop)
         self.restart()
@@ -232,7 +232,7 @@ class CheckCommissioningTest(ScratchRepository):
     def test_robot_config_commissioning_or_can_id_change_fails(self):
         self.edit_configs("bench/main_processor/configuration")
         self.commit("bench: tidy the config")
-        found = check_commissioning.check(self.base)
+        found = evaluator.check(self.base)
         self.assertEqual(len(found), 2, found)
         text = "\n".join(found)
         self.assertIn("bench/main_processor/configuration/robot.toml: "
@@ -245,7 +245,7 @@ class CheckCommissioningTest(ScratchRepository):
         self.restart()
         self.put("bench/main_processor/configuration/robot.toml", "[robot]\n")
         self.commit("bench: remove commissioned")
-        found = check_commissioning.check(self.base)
+        found = evaluator.check(self.base)
         self.assertEqual(len(found), 1, found)
         self.assertIn("removes commissioned = false at robot.commissioned",
                       found[0])
@@ -255,12 +255,12 @@ class CheckCommissioningTest(ScratchRepository):
         self.edit_configs("bench/main_processor/configuration")
         self.commit("bench: commission at the robot",
                     "Commissioned-By: A Person")
-        self.assertEqual(check_commissioning.check(self.base), [])
+        self.assertEqual(evaluator.check(self.base), [])
         # A later commit without the trailer is still checked.
         self.put("bench/main_processor/configuration/subsystems/motor.toml",
                  MOTOR.replace("= 1", "= 8"))
         self.commit("bench: renumber")
-        found = check_commissioning.check(self.base)
+        found = evaluator.check(self.base)
         self.assertEqual(len(found), 1, found)
         self.assertIn("changes a CAN id: motors.drive.can_id from 7 to 8",
                       found[0])
@@ -290,7 +290,7 @@ class CheckCommissioningTest(ScratchRepository):
                 self.restart()
                 self.put(config, f"{line}\n")
                 self.commit("bench: respell")
-                found = check_commissioning.check(self.base)
+                found = evaluator.check(self.base)
                 self.assertIn(expected, "\n".join(found), found)
 
     # REQ-DEV-33, RULES.md 4: moving a device to another CAN bus changes its
@@ -300,7 +300,7 @@ class CheckCommissioningTest(ScratchRepository):
         # Adding bus moves the device off the default "rio" bus.
         self.put(motor, MOTOR + "bus = \"Shooter\"\n")
         self.commit("bench: add bus")
-        found = check_commissioning.check(self.base)
+        found = evaluator.check(self.base)
         self.assertEqual(len(found), 1, found)
         self.assertIn("motor.toml: sets a CAN bus: motors.drive.bus = "
                       "\"Shooter\"", found[0])
@@ -309,7 +309,7 @@ class CheckCommissioningTest(ScratchRepository):
         before = self.head()
         self.put(motor, MOTOR + "bus = \"rio\"\n")
         self.commit("bench: move bus")
-        found = check_commissioning.check(before)
+        found = evaluator.check(before)
         self.assertEqual(len(found), 1, found)
         self.assertIn("motor.toml: changes a CAN bus: motors.drive.bus from "
                       "\"Shooter\" to \"rio\"", found[0])
@@ -318,7 +318,7 @@ class CheckCommissioningTest(ScratchRepository):
         before = self.head()
         self.put(motor, MOTOR)
         self.commit("bench: remove bus")
-        found = check_commissioning.check(before)
+        found = evaluator.check(before)
         self.assertEqual(len(found), 1, found)
         self.assertIn("motor.toml: removes a CAN bus: motors.drive.bus = "
                       "\"rio\"", found[0])
@@ -330,7 +330,7 @@ class CheckCommissioningTest(ScratchRepository):
                              "b = 2\n"),
             lambda: self.put(motor, MOTOR + "bus = \"canivore\"\n"))
         merge = self.head()[:12]
-        found = check_commissioning.check(before)
+        found = evaluator.check(before)
         self.assertEqual(found, [
             f"{merge} {motor}: sets a CAN bus: motors.drive.bus = "
             "\"canivore\""], found)
@@ -358,7 +358,7 @@ class CheckCommissioningTest(ScratchRepository):
                 self.restart()
                 self.put(config, f"{line}\n")
                 self.commit("bench: unicode escape key")
-                found = check_commissioning.check(self.base)
+                found = evaluator.check(self.base)
                 self.assertIn(expected, "\n".join(found), found)
 
         # Removing a unicode-escaped can_id or bus key is also caught.
@@ -373,7 +373,7 @@ class CheckCommissioningTest(ScratchRepository):
                 before = self.head()
                 self.put(config, "ok = 1\n")
                 self.commit("bench: remove escaped key")
-                found = check_commissioning.check(before)
+                found = evaluator.check(before)
                 self.assertIn(expected, "\n".join(found), found)
 
     # REQ-DEV-33, RULES.md 4: single-quoted literal keys do not process TOML
@@ -389,7 +389,7 @@ class CheckCommissioningTest(ScratchRepository):
             + r'"\\u0063an_id" = 5' + "\n",
         )
         self.commit("bench: literal escapes")
-        self.assertEqual(check_commissioning.check(self.base), [])
+        self.assertEqual(evaluator.check(self.base), [])
 
     # REQ-DEV-33, RULES.md 4: a comment, string value or unrelated key naming
     # a guarded word is not a guarded key.
@@ -402,14 +402,14 @@ class CheckCommissioningTest(ScratchRepository):
                  "can_bus_count = 2\n"
                  "[subsystems.bus]\n")
         self.commit("bench: comment and unrelated keys")
-        self.assertEqual(check_commissioning.check(self.base), [])
+        self.assertEqual(evaluator.check(self.base), [])
 
     # REQ-DEV-33, RULES.md 4: the developer's git configuration changes nothing.
     def test_no_prefix_diff_config_still_fails(self):
         self.git("config", "diff.noprefix", "true")
         self.edit_configs("bench/main_processor/configuration")
         self.commit("bench: tidy the config")
-        self.assertEqual(len(check_commissioning.check(self.base)), 2)
+        self.assertEqual(len(evaluator.check(self.base)), 2)
 
     # REQ-DEV-33, RULES.md 4: git quotes a path with a non-ASCII byte and
     # tab-terminates one with a space; neither hides the config.
@@ -421,7 +421,7 @@ class CheckCommissioningTest(ScratchRepository):
                 before = self.head()
                 self.put(f"{root}/motor.toml", MOTOR.replace("= 1", "= 7"))
                 self.commit("bench: renumber")
-                found = check_commissioning.check(before)
+                found = evaluator.check(before)
                 self.assertEqual(len(found), 1, found)
                 self.assertIn(f" {root}/motor.toml: ", found[0])
 
@@ -431,7 +431,7 @@ class CheckCommissioningTest(ScratchRepository):
         self.put(".gitattributes", "*.toml -diff\n")
         self.edit_configs("bench/main_processor/configuration")
         self.commit("bench: tidy the config")
-        self.assertEqual(len(check_commissioning.check(self.base)), 2)
+        self.assertEqual(len(evaluator.check(self.base)), 2)
 
     def branch_and_merge(self, side_edit, resolve=None):
         """Commits side_edit on a branch and an unrelated change here, then
@@ -460,7 +460,7 @@ class CheckCommissioningTest(ScratchRepository):
                              "b = 2\n"),
             lambda: self.put(motor, MOTOR.replace("= 1", "= 9")))
         merge = self.head()[:12]
-        found = check_commissioning.check(self.base)
+        found = evaluator.check(self.base)
         self.assertEqual(found, [
             f"{merge} {motor}: changes a CAN id: motors.drive.can_id from "
             "1 to 9"], found)
@@ -470,7 +470,7 @@ class CheckCommissioningTest(ScratchRepository):
     def test_clean_merge_reports_only_the_branch_commit(self):
         side = self.branch_and_merge(
             lambda: self.edit_configs("bench/main_processor/configuration"))
-        found = check_commissioning.check(self.base)
+        found = evaluator.check(self.base)
         self.assertEqual(len(found), 2, found)
         for line in found:
             self.assertTrue(line.startswith(side[:12]), found)
@@ -508,7 +508,7 @@ class CheckCommissioningTest(ScratchRepository):
                 self.restart()
                 person, merge, motor = self.merge_keeps_the_old_id(
                     main_into_branch)
-                found = check_commissioning.check(person)
+                found = evaluator.check(person)
                 self.assertEqual(found, [
                     f"{merge} {motor}: changes a CAN id: motors.drive.can_id "
                     "from 5 to 1"], found)
@@ -532,7 +532,7 @@ class CheckCommissioningTest(ScratchRepository):
         self.git("merge", "-q", "--no-commit", here, check=False)
         self.git("checkout", "--ours", "--", motor)
         self.commit("merge")
-        found = check_commissioning.check(person)
+        found = evaluator.check(person)
         self.assertIn("changes a CAN id: motors.drive.can_id from 5 to 1",
                       "\n".join(found))
 
@@ -551,7 +551,7 @@ class CheckCommissioningTest(ScratchRepository):
         self.git("merge", "-q", "--no-commit", "side", check=False)
         self.put(motor, MOTOR.replace("= 1", "= 5"))
         self.commit("merge picking main")
-        found = check_commissioning.check(person)
+        found = evaluator.check(person)
         self.assertEqual(len(found), 1, found)
         self.assertIn("resolves a merge conflict on a CAN id", found[0])
 
@@ -572,13 +572,13 @@ class CheckCommissioningTest(ScratchRepository):
         self.branch_and_merge(
             lambda: self.put("bench/main_processor/configuration/side.toml",
                              "b = 2\n"))
-        real = check_commissioning.git
+        real = git_stream.git
 
         def old_git(*args):
             return "git version 2.35.8\n" if args == ("version",) else real(
                 *args)
 
-        with mock.patch.object(check_commissioning, "git", old_git), \
+        with mock.patch.object(git_stream, "git", old_git), \
                 mock.patch("sys.stderr", new_callable=io.StringIO) as err:
             self.assertEqual(check_commissioning.main(["--base", self.base]),
                              2)
@@ -599,7 +599,7 @@ class CheckCommissioningTest(ScratchRepository):
         self.put(motor, MOTOR.replace("= 1", "= 9"))
         self.commit("merge a and b")
         merge = self.head()[:12]
-        found = check_commissioning.check(self.base)
+        found = evaluator.check(self.base)
         self.assertTrue(found, found)
         self.assertTrue(all(line.startswith(merge) for line in found), found)
         self.assertIn(motor, "\n".join(found))
@@ -654,14 +654,14 @@ class CheckCommissioningTest(ScratchRepository):
 
         # The first parent's commissioned = true, against the second's false.
         merge = self.criss_cross(commission, unrelated("b"))
-        self.assertEqual(check_commissioning.check(self.base), [
+        self.assertEqual(evaluator.check(self.base), [
             f"{merge} {robot}: changes commissioned at robot.commissioned "
             "from false to true"])
 
         # The second parent's CAN id, against the first's.
         self.restart()
         merge = self.criss_cross(unrelated("a"), renumber)
-        self.assertEqual(check_commissioning.check(self.base), [
+        self.assertEqual(evaluator.check(self.base), [
             f"{merge} {motor}: changes a CAN id: motors.drive.can_id "
             "from 1 to 5"])
 
@@ -673,7 +673,7 @@ class CheckCommissioningTest(ScratchRepository):
             self.commit("a: retype")
 
         self.criss_cross(retype, unrelated("b"))
-        self.assertEqual(check_commissioning.check(self.base), [])
+        self.assertEqual(evaluator.check(self.base), [])
 
     # REQ-DEV-33, RULES.md 4: an unrelated-history merge (no merge base) is
     # compared with every parent, so the configs it brings in are its own.
@@ -699,19 +699,19 @@ class CheckCommissioningTest(ScratchRepository):
 
         second = f"{directory}/second.toml"
         merge = merge_orphan({second: "[robot]\ncommissioned = true\n"})
-        self.assertEqual(check_commissioning.check(self.base), [
+        self.assertEqual(evaluator.check(self.base), [
             f"{merge} {second}: sets commissioned = true at "
             "robot.commissioned"])
 
         self.restart()
         merge = merge_orphan({motor: MOTOR.replace("= 1", "= 7")})
-        self.assertEqual(check_commissioning.check(self.base), [
+        self.assertEqual(evaluator.check(self.base), [
             f"{merge} {motor}: changes a CAN id: motors.drive.can_id "
             "from 1 to 7"])
 
         self.restart()
         merge_orphan({f"{directory}/notes.toml": "x = 1\n"})
-        self.assertEqual(check_commissioning.check(self.base), [])
+        self.assertEqual(evaluator.check(self.base), [])
 
     # REQ-DEV-33, RULES.md 4: parents of a two-parent merge that changed a
     # CAN id to the same value did not change it differently, so the merge
@@ -728,7 +728,7 @@ class CheckCommissioningTest(ScratchRepository):
         self.commit("main: renumber")
         main = self.head()[:12]
         self.git("merge", "-q", "--no-ff", "-m", "merge side", "side")
-        found = check_commissioning.check(self.base)
+        found = evaluator.check(self.base)
         self.assertEqual(sorted(line.split()[0] for line in found),
                          sorted([side, main]), found)
 
@@ -736,7 +736,7 @@ class CheckCommissioningTest(ScratchRepository):
     def test_example_config_passes(self):
         self.edit_configs("examples/robot")
         self.commit("examples: renumber the placeholder")
-        self.assertEqual(check_commissioning.check(self.base), [])
+        self.assertEqual(evaluator.check(self.base), [])
 
     # REQ-DEV-33, RULES.md 4: multiline strings inside inline tables cannot
     # hide bus or can_id additions or later edits.
@@ -749,7 +749,7 @@ class CheckCommissioningTest(ScratchRepository):
         )
         self.put(motor, body)
         self.commit("bench: add multiline inline table motor")
-        found = check_commissioning.check(self.base)
+        found = evaluator.check(self.base)
         text = "\n".join(found)
         self.assertIn("subsystems.a.motors.lead.bus", text, found)
         self.assertIn("subsystems.a.motors.lead.can_id", text, found)
@@ -762,7 +762,7 @@ class CheckCommissioningTest(ScratchRepository):
         before = self.head()
         self.put(motor, body.replace("can_id = 7", "can_id = 9"))
         self.commit("bench: edit line 2 can_id")
-        found = check_commissioning.check(before)
+        found = evaluator.check(before)
         self.assertIn("subsystems.a.motors.lead.can_id", "\n".join(found),
                       found)
 
@@ -778,7 +778,7 @@ class CheckCommissioningTest(ScratchRepository):
                 self.restart()
                 self.put(config, f"[motors]\n{line}\n")
                 self.commit("bench: triple-quoted inline table")
-                found = check_commissioning.check(self.base)
+                found = evaluator.check(self.base)
                 text = "\n".join(found)
                 self.assertIn("motors.lead.bus", text, found)
                 self.assertIn("motors.lead.can_id", text, found)
@@ -830,7 +830,7 @@ class CheckCommissioningTest(ScratchRepository):
                 self.git("reset", "--hard", seeded)
                 self.put(target, content)
                 self.commit(f"bench: {label}")
-                found = check_commissioning.check(seeded)
+                found = evaluator.check(seeded)
                 self.assertIn(expected, "\n".join(found), found)
 
         # Unrelated [teleop.defaults] table is not a config pointer.
@@ -839,7 +839,7 @@ class CheckCommissioningTest(ScratchRepository):
                  '[subsystem]\nname = "teleop"\n'
                  '[teleop.defaults]\ndeadband = 0.05\n')
         self.commit("bench: add teleop defaults")
-        self.assertEqual(check_commissioning.check(seeded), [])
+        self.assertEqual(evaluator.check(seeded), [])
 
     # REQ-DEV-33, RULES.md 4: once a person's commit points a config at a
     # file without the .toml suffix (which config load refuses), a later
@@ -874,7 +874,7 @@ class CheckCommissioningTest(ScratchRepository):
                 self.git("reset", "--hard", seeded)
                 self.put(target, content)
                 self.commit(f"bench: edit {label}")
-                found = check_commissioning.check(seeded)
+                found = evaluator.check(seeded)
                 self.assertEqual(len(found), 1, found)
                 self.assertIn(expected, found[0])
 
@@ -912,7 +912,7 @@ class CheckCommissioningTest(ScratchRepository):
                 seeded = self.head()
                 self.put(motor, MOTOR.replace("= 1", "= 4"))
                 self.commit("examples: renumber")
-                found = check_commissioning.check(seeded)
+                found = evaluator.check(seeded)
                 self.assertEqual(len(found), 1, found)
                 self.assertIn(f"{motor}: changes a CAN id: motors.drive.can_id"
                               " from 1 to 4", found[0])
@@ -921,7 +921,7 @@ class CheckCommissioningTest(ScratchRepository):
                     os.remove(os.path.join(self.repo, link))
                     os.symlink("elsewhere", os.path.join(self.repo, link))
                     self.commit("examples: re-point the link")
-                    found = check_commissioning.check(seeded)
+                    found = evaluator.check(seeded)
                     self.assertTrue(found)
                     for line in found:
                         self.assertIn(f"{link}: non-regular file mode 120000",
@@ -938,7 +938,7 @@ class CheckCommissioningTest(ScratchRepository):
                     self.commit("bench: use the example motor")
                 self.put(motor, MOTOR.replace("= 1", "= 4"))
                 self.commit("examples: renumber")
-                found = check_commissioning.check(self.base)
+                found = evaluator.check(self.base)
                 self.assertEqual(len(found), 2, found)
                 self.assertIn(f"{robot}: sets a subsystem config pointer",
                               "\n".join(found))
@@ -976,7 +976,7 @@ class CheckCommissioningTest(ScratchRepository):
                 self.put(target, text.replace("= false", "= true")
                          .replace("= 1", "= 4"))
                 self.commit("bench: edit the linked config")
-                found = check_commissioning.check(seeded)
+                found = evaluator.check(seeded)
                 self.assertEqual(len(found), 1, found)
                 self.assertIn(f" {target}: changes", found[0])
 
@@ -987,7 +987,7 @@ class CheckCommissioningTest(ScratchRepository):
         self.put(f"{directory}/NOTES.md", "Set can_id = 3 at the robot.\n")
         self.put(f"{directory}/spare.conf", "commissioned = true\ncan_id = 3\n")
         self.commit("bench: notes")
-        self.assertEqual(check_commissioning.check(self.base), [])
+        self.assertEqual(evaluator.check(self.base), [])
 
     # REQ-DEV-33, RULES.md 4: swapping two device table headers remaps physical
     # CAN ids/buses without touching any can_id or bus line.
@@ -1019,7 +1019,7 @@ class CheckCommissioningTest(ScratchRepository):
         )
         self.put(config, swapped)
         self.commit("bench: swap table headers")
-        found = check_commissioning.check(seeded)
+        found = evaluator.check(seeded)
         text = "\n".join(found)
         self.assertIn("subsystems.a.motors.lead.can_id from 1 to 2", text,
                       found)
@@ -1051,7 +1051,7 @@ class CheckCommissioningTest(ScratchRepository):
         )
         self.put(config, bus_swap)
         self.commit("bench: swap bus headers")
-        found = check_commissioning.check(seeded_bus)
+        found = evaluator.check(seeded_bus)
         text = "\n".join(found)
         self.assertIn("removes a CAN bus: subsystems.a.motors.lead.bus", text,
                       found)
@@ -1074,7 +1074,7 @@ class CheckCommissioningTest(ScratchRepository):
                 with open(full, "wb") as f:
                     f.write(raw)
                 self.commit(f"bench: broken {label}")
-                found = check_commissioning.check(self.base)
+                found = evaluator.check(self.base)
                 self.assertTrue(found, label)
                 self.assertIn(config, found[0])
                 self.assertIn("invalid TOML", found[0])
@@ -1085,7 +1085,7 @@ class CheckCommissioningTest(ScratchRepository):
                             "bench/main_processor/configuration/link.toml")
         os.symlink("../../../examples/robot/robot.toml", link)
         self.commit("bench: symlink config")
-        found = check_commissioning.check(self.base)
+        found = evaluator.check(self.base)
         self.assertEqual(len(found), 1, found)
         self.assertIn("non-regular file mode 120000", found[0])
 
@@ -1093,7 +1093,7 @@ class CheckCommissioningTest(ScratchRepository):
         self.restart()
         self.put("examples/robot/robot.toml", "[broken\n")
         self.commit("examples: broken")
-        self.assertEqual(check_commissioning.check(self.base), [])
+        self.assertEqual(evaluator.check(self.base), [])
 
     # REQ-DEV-33, RULES.md 4: uppercase/mixed-case .toml extensions are checked,
     # while EXEMPT_DIRECTORIES stay exact-case so exemptions are not widened.
@@ -1111,7 +1111,7 @@ class CheckCommissioningTest(ScratchRepository):
                 self.restart()
                 self.put(rel, "[robot]\ncommissioned = true\n")
                 self.commit(f"bench: add {rel}")
-                found = check_commissioning.check(self.base)
+                found = evaluator.check(self.base)
                 self.assertEqual(len(found), 1, found)
                 self.assertIn(f" {rel}: sets commissioned = true", found[0])
 
@@ -1124,7 +1124,7 @@ class CheckCommissioningTest(ScratchRepository):
         upper_ex = "EXAMPLES/robot/extra.toml"
         self.put(upper_ex, "[robot]\ncommissioned = true\n")
         self.commit(f"bench: add {upper_ex}")
-        found = check_commissioning.check(no_examples_base)
+        found = evaluator.check(no_examples_base)
         self.assertEqual(len(found), 1, found)
         self.assertIn(f" {upper_ex}: sets commissioned = true", found[0])
 
@@ -1137,7 +1137,7 @@ class CheckCommissioningTest(ScratchRepository):
         seeded = self.head()
         self.put(mixed, MOTOR.replace("= 1", "= 9"))
         self.commit("bench: edit mixed-case can_id")
-        found = check_commissioning.check(seeded)
+        found = evaluator.check(seeded)
         self.assertEqual(len(found), 1, found)
         self.assertIn(f" {mixed}: changes a CAN id: motors.drive.can_id "
                       "from 1 to 9", found[0])
@@ -1146,7 +1146,7 @@ class CheckCommissioningTest(ScratchRepository):
         self.restart()
         self.put("examples/robot/EXTRA.TOML", "[robot]\ncommissioned = true\n")
         self.commit("examples: uppercase config")
-        self.assertEqual(check_commissioning.check(self.base), [])
+        self.assertEqual(evaluator.check(self.base), [])
 
     # REQ-DEV-33, RULES.md 4: any non-exempt symlink (including a directory
     # symlink with no .toml suffix) fails closed; exempt symlinks pass.
@@ -1157,7 +1157,7 @@ class CheckCommissioningTest(ScratchRepository):
         os.makedirs(os.path.dirname(link_full), exist_ok=True)
         os.symlink("../examples/robot/subsystems", link_full)
         self.commit("robot: symlink subsystems directory")
-        found = check_commissioning.check(self.base)
+        found = evaluator.check(self.base)
         self.assertEqual(len(found), 1, found)
         self.assertIn(f" {link_rel}: non-regular file mode 120000", found[0])
 
@@ -1172,7 +1172,7 @@ class CheckCommissioningTest(ScratchRepository):
         os.unlink(link_full)
         self.put(link_rel, "not valid toml = = =\n")
         self.commit("robot: replace symlink with regular file")
-        found = check_commissioning.check(seeded)
+        found = evaluator.check(seeded)
         self.assertEqual(len(found), 1, found)
         self.assertIn(f" {link_rel}: non-regular file mode 120000 (parent)",
                       found[0])
@@ -1190,7 +1190,7 @@ class CheckCommissioningTest(ScratchRepository):
                              "b = 2\n"),
             add_merge_symlink)
         merge = self.head()[:12]
-        found = check_commissioning.check(self.base)
+        found = evaluator.check(self.base)
         self.assertEqual(found, [
             f"{merge} robot/subsystems: non-regular file mode 120000"], found)
 
@@ -1199,7 +1199,7 @@ class CheckCommissioningTest(ScratchRepository):
         exempt_link = os.path.join(self.repo, "examples/robot/subsystems_link")
         os.symlink("subsystems", exempt_link)
         self.commit("examples: symlink inside exempt dir")
-        self.assertEqual(check_commissioning.check(self.base), [])
+        self.assertEqual(evaluator.check(self.base), [])
 
     # REQ-DEV-33, RULES.md 4: in a criss-cross merge between --base and HEAD,
     # commits already reachable from --base are not re-checked, while new
@@ -1234,14 +1234,14 @@ class CheckCommissioningTest(ScratchRepository):
         # Clean commit on head_branch: neither A nor B should be re-checked.
         self.put("README.md", "note\n")
         self.commit("docs: clean note")
-        self.assertEqual(check_commissioning.check(base_tip), [])
+        self.assertEqual(evaluator.check(base_tip), [])
 
         # A real CAN id change on head_branch after the criss-cross merge is
         # still caught (and only that commit).
         self.put(motor, MOTOR.replace("= 1", "= 9"))
         self.commit("bench: renumber after criss-cross")
         head_tip = self.head()[:12]
-        found = check_commissioning.check(base_tip)
+        found = evaluator.check(base_tip)
         self.assertEqual(len(found), 1, found)
         self.assertTrue(found[0].startswith(head_tip), found)
         self.assertIn("from 2 to 9", found[0])
@@ -1263,7 +1263,7 @@ class CheckCommissioningTest(ScratchRepository):
         )
         oid = proc.stdout.decode("ascii").strip()
         self.git("reset", "--hard", "-q", oid)
-        found = check_commissioning.check(self.base)
+        found = evaluator.check(self.base)
         self.assertEqual(len(found), 1, found)
         self.assertIn("from 1 to 8", found[0])
 
@@ -1289,35 +1289,35 @@ class CheckCommissioningTest(ScratchRepository):
         self.git("branch", "-q", "local", peer_only)
         for upstream in ("mac/main", "local"):
             self.git("branch", "-q", f"--set-upstream-to={upstream}")
-            found = check_commissioning.check()
+            found = evaluator.check()
             self.assertEqual(len(found), 2, (upstream, found))
         self.git("checkout", "-q", "--detach")
-        self.assertEqual(len(check_commissioning.check()), 2)
+        self.assertEqual(len(evaluator.check()), 2)
 
         self.git("checkout", "-q", "-b", "merging", self.base)
         self.put("README.md", "note\n")
         self.commit("docs: note")
         self.git("merge", "-q", "--no-ff", "-m", "merge the peer's", peer_only)
-        found = check_commissioning.check()
+        found = evaluator.check()
         self.assertEqual([f[:12] for f in found], [peer_only[:12]] * 2, found)
 
         # Once a branch of origin holds it, origin's CI has it.
         self.push("origin", peer_only, "feature/tidy")
-        self.assertEqual(check_commissioning.check(), [])
+        self.assertEqual(evaluator.check(), [])
 
     # REQ-DEV-33, RULES.md 4: with no branch of a remote named origin,
     # nothing shows which commits are new, and --unpushed fails closed.
     def test_unpushed_without_an_origin_branch_fails_closed(self):
         def refused():
-            with self.assertRaisesRegex(check_commissioning.CannotCheck,
+            with self.assertRaisesRegex(toml_guard.CannotCheck,
                                         "no remote-tracking branch of origin"):
-                check_commissioning.check()
+                evaluator.check()
 
         refused()
         self.push("mac", "HEAD", "main")
         refused()
         self.push("origin", "HEAD", "main")
-        self.assertEqual(check_commissioning.check(), [])
+        self.assertEqual(evaluator.check(), [])
         self.git("remote", "rename", "origin", "github")
         refused()
         self.git("remote", "add", "origin", "/nonexistent")
@@ -1361,7 +1361,7 @@ class CheckCommissioningTest(ScratchRepository):
         self.git("config", "gpg.program", fake_gpg)
         self.git("config", "log.showSignature", "true")
 
-        found = check_commissioning.check(self.base)
+        found = evaluator.check(self.base)
         self.assertEqual(len(found), 1, found)
         self.assertIn("from 1 to 7", found[0])
 
@@ -1394,7 +1394,7 @@ class CheckCommissioningTest(ScratchRepository):
         self.put(motor, MOTOR.replace("= 1", "= 8"))
         self.commit("bench: edit under utf16 logOutputEncoding")
         self.git("config", "i18n.logOutputEncoding", "UTF-16")
-        found = check_commissioning.check(self.base)
+        found = evaluator.check(self.base)
         self.assertEqual(len(found), 1, found)
         self.assertIn("from 1 to 8", found[0])
 
@@ -1437,7 +1437,7 @@ class CheckCommissioningTest(ScratchRepository):
                 self.put(motor, MOTOR.replace("= 1", "= 7"))
                 self.commit(message)
                 self.git("config", key, value)
-                found = check_commissioning.check(self.base)
+                found = evaluator.check(self.base)
                 self.assertEqual(len(found), 1, found)
                 self.assertIn("from 1 to 7", found[0])
 
@@ -1446,7 +1446,7 @@ class CheckCommissioningTest(ScratchRepository):
         self.put(motor, MOTOR.replace("= 1", "= 7"))
         self.commit("bench: edit with note")
         self.git("notes", "add", "-m", "Commissioned-By: A Person", "HEAD")
-        found = check_commissioning.check(self.base)
+        found = evaluator.check(self.base)
         self.assertEqual(len(found), 1, found)
         self.assertIn("from 1 to 7", found[0])
 
@@ -1456,7 +1456,7 @@ class CheckCommissioningTest(ScratchRepository):
         self.git("config", "trailer.separators", "=")
         self.put(motor, MOTOR.replace("= 1", "= 7"))
         self.commit("bench: commission at the robot\n\nCommissioned-By: A Person")
-        self.assertEqual(check_commissioning.check(self.base), [])
+        self.assertEqual(evaluator.check(self.base), [])
 
 
 TELEOP = '[subsystem]\nname = "teleop"\nnode = "@talos//talOS/teleop:node"\n'

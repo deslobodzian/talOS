@@ -16,10 +16,11 @@ import unittest
 from unittest import mock
 
 from tools import check_commissioning as cc
+from tools.commissioning import evaluator, git_stream, toml_guard
 
 
 def _guarded(toml_text):
-    return cc.extract_guarded(tomllib.loads(toml_text))
+    return toml_guard.extract_guarded(tomllib.loads(toml_text))
 
 
 class CheckCommissioningUnitTest(unittest.TestCase):
@@ -40,8 +41,8 @@ class CheckCommissioningUnitTest(unittest.TestCase):
             "bench/TESTDATA/robot.toml",
         ):
             with self.subTest(guarded=path):
-                self.assertFalse(cc.is_exempt_path(path))
-                self.assertTrue(cc.is_robot_config(path))
+                self.assertFalse(toml_guard.is_exempt_path(path))
+                self.assertTrue(toml_guard.is_robot_config(path))
 
         for path in (
             "examples/robot/robot.toml",
@@ -55,8 +56,8 @@ class CheckCommissioningUnitTest(unittest.TestCase):
             "bench/testdata/robot.toml",
         ):
             with self.subTest(exempt=path):
-                self.assertTrue(cc.is_exempt_path(path))
-                self.assertFalse(cc.is_robot_config(path))
+                self.assertTrue(toml_guard.is_exempt_path(path))
+                self.assertFalse(toml_guard.is_robot_config(path))
 
         for path in (
             "bench/main_processor/README.md",
@@ -64,8 +65,8 @@ class CheckCommissioningUnitTest(unittest.TestCase):
             "tools/check_commissioning.py",
         ):
             with self.subTest(non_toml=path):
-                self.assertFalse(cc.is_exempt_path(path))
-                self.assertFalse(cc.is_robot_config(path))
+                self.assertFalse(toml_guard.is_exempt_path(path))
+                self.assertFalse(toml_guard.is_robot_config(path))
 
     # REQ-DEV-33, RULES.md 4: every valid TOML spelling of commissioned,
     # can_id, bus, include and subsystem pointers is extracted and diffed.
@@ -78,7 +79,7 @@ class CheckCommissioningUnitTest(unittest.TestCase):
             '[robot]\ncommissioned = true\n'
             '[motors.drive]\ntype = "TalonFX"\ncan_id = 7\nbus = "Shooter"\n'
         )
-        findings = cc.compare_guarded(base, edited)
+        findings = toml_guard.compare_guarded(base, edited)
         self.assertEqual(
             findings,
             [
@@ -89,7 +90,7 @@ class CheckCommissioningUnitTest(unittest.TestCase):
         )
 
         # Removing guarded keys is also reported.
-        removed = cc.compare_guarded(edited, _guarded('[motors.drive]\n'))
+        removed = toml_guard.compare_guarded(edited, _guarded('[motors.drive]\n'))
         self.assertEqual(
             removed,
             [
@@ -107,7 +108,7 @@ class CheckCommissioningUnitTest(unittest.TestCase):
             r'b."\U00000062us" = "canivore"' + "\n"
             'include = "other.toml"\n'
         )
-        tricky_findings = "\n".join(cc.compare_guarded({}, _guarded(tricky)))
+        tricky_findings = "\n".join(toml_guard.compare_guarded({}, _guarded(tricky)))
         for needle in (
             "sets commissioned = true at robot.commissioned",
             'sets a CAN bus: a.bus = "Drive"',
@@ -145,7 +146,7 @@ class CheckCommissioningUnitTest(unittest.TestCase):
             '[motors.lead]\ncan_id = 2\n'
         )
         motor_findings = "\n".join(
-            cc.compare_guarded(before_motors, after_motors))
+            toml_guard.compare_guarded(before_motors, after_motors))
         self.assertIn("motors.lead.can_id from 1 to 2", motor_findings)
         self.assertIn("motors.follower.can_id from 2 to 1", motor_findings)
         self.assertIn("removes a CAN bus: motors.lead.bus", motor_findings)
@@ -164,7 +165,7 @@ class CheckCommissioningUnitTest(unittest.TestCase):
             '[[subsystems]]\nname = "arm"\npath = "subsystems/wrist.toml"\n'
         )
         manifest_findings = "\n".join(
-            cc.compare_guarded(before_manifest, after_manifest))
+            toml_guard.compare_guarded(before_manifest, after_manifest))
         for needle in (
             'changes include: include from "base.toml" to "alt.toml"',
             "subsystems[arm].path",
@@ -179,7 +180,7 @@ class CheckCommissioningUnitTest(unittest.TestCase):
         sub_before = _guarded('[subsystem]\nname = "arm"\ndefaults = "a.toml"\n')
         sub_after = _guarded('[subsystem]\nname = "arm"\ndefaults = "b.toml"\n')
         self.assertEqual(
-            cc.compare_guarded(sub_before, sub_after),
+            toml_guard.compare_guarded(sub_before, sub_after),
             ['changes a subsystem config pointer: subsystem.defaults '
              'from "a.toml" to "b.toml"'],
         )
@@ -191,15 +192,15 @@ class CheckCommissioningUnitTest(unittest.TestCase):
             '[[subsystems]]\nname = "a"\npath = "1.toml"\n'
             '[[subsystems]]\nname = "b"\npath = "2.toml"\n'
         )
-        self.assertTrue(cc.compare_guarded(dup_before, dup_after))
+        self.assertTrue(toml_guard.compare_guarded(dup_before, dup_after))
 
     # REQ-DEV-33, RULES.md 4: canonical() preserves TOML value types.
     def test_canonical_distinguishes_bool_int_float_and_nan(self):
-        self.assertNotEqual(cc.canonical(True), cc.canonical(1))
-        self.assertNotEqual(cc.canonical(False), cc.canonical(0))
-        self.assertNotEqual(cc.canonical(1), cc.canonical(1.0))
-        self.assertEqual(cc.canonical(float("nan")),
-                         cc.canonical(float("nan")))
+        self.assertNotEqual(toml_guard.canonical(True), toml_guard.canonical(1))
+        self.assertNotEqual(toml_guard.canonical(False), toml_guard.canonical(0))
+        self.assertNotEqual(toml_guard.canonical(1), toml_guard.canonical(1.0))
+        self.assertEqual(toml_guard.canonical(float("nan")),
+                         toml_guard.canonical(float("nan")))
 
     # REQ-DEV-33, RULES.md 4: 3-way merge diff catches merge-introduced edits,
     # stale reverts and conflict resolutions while accepting clean merges.
@@ -211,25 +212,25 @@ class CheckCommissioningUnitTest(unittest.TestCase):
 
         # Clean merges where one parent changed and merge kept that change.
         self.assertEqual(
-            cc.compare_merge_guarded(base, p1_changed, base, p1_changed), [])
+            toml_guard.compare_merge_guarded(base, p1_changed, base, p1_changed), [])
         self.assertEqual(
-            cc.compare_merge_guarded(base, base, p2_changed, p2_changed), [])
+            toml_guard.compare_merge_guarded(base, base, p2_changed, p2_changed), [])
 
         # Merge introduces a brand new edit when neither parent changed.
         self.assertEqual(
-            cc.compare_merge_guarded(base, base, base, other),
+            toml_guard.compare_merge_guarded(base, base, base, other),
             ["changes a CAN id: m.can_id from 1 to 9"],
         )
 
         # Merge reverts p1's change back to base (stale copy).
         self.assertEqual(
-            cc.compare_merge_guarded(base, p1_changed, base, base),
+            toml_guard.compare_merge_guarded(base, p1_changed, base, base),
             ["changes a CAN id: m.can_id from 5 to 1"],
         )
 
         # Both parents changed the same key differently: conflict resolution
         # requires human sign-off regardless of which value was chosen.
-        conflict = cc.compare_merge_guarded(
+        conflict = toml_guard.compare_merge_guarded(
             base, p1_changed, p2_changed, p1_changed)
         self.assertEqual(len(conflict), 1)
         self.assertIn("resolves a merge conflict on a CAN id: m.can_id",
@@ -254,7 +255,7 @@ class CheckCommissioningUnitTest(unittest.TestCase):
             b"examples/robot/link",
             b"",
         ])
-        parsed = cc.parse_raw_diff_tree(raw)
+        parsed = git_stream.parse_raw_diff_tree(raw)
         self.assertEqual(
             parsed,
             {
@@ -270,32 +271,32 @@ class CheckCommissioningUnitTest(unittest.TestCase):
             f":100644 100644 {oid1} {oid2} M".encode(),
         ):
             with self.subTest(bad_raw=bad_raw):
-                with self.assertRaises(cc.CannotCheck):
-                    cc.parse_raw_diff_tree(bad_raw)
+                with self.assertRaises(toml_guard.CannotCheck):
+                    git_stream.parse_raw_diff_tree(bad_raw)
 
         # Non-regular modes (symlink, gitlink) and invalid UTF-8/TOML fail
         # closed without calling real git.
         self.assertEqual(
-            cc.load_guarded(("120000", oid1)),
+            evaluator.load_guarded(("120000", oid1)),
             (None, "non-regular file mode 120000"),
         )
         self.assertEqual(
-            cc.load_guarded(("160000", oid1), side_label="parent"),
+            evaluator.load_guarded(("160000", oid1), side_label="parent"),
             (None, "non-regular file mode 160000 (parent)"),
         )
-        with mock.patch.object(cc, "git_bytes", return_value=b"\xff\xfe"):
-            m, err = cc.load_guarded(("100644", oid1))
+        with mock.patch.object(git_stream, "git_bytes", return_value=b"\xff\xfe"):
+            m, err = evaluator.load_guarded(("100644", oid1))
             self.assertIsNone(m)
             self.assertIn("invalid UTF-8", err)
-        with mock.patch.object(cc, "git_bytes", return_value=b"[broken\n"):
-            m, err = cc.load_guarded(("100644", oid1))
+        with mock.patch.object(git_stream, "git_bytes", return_value=b"[broken\n"):
+            m, err = evaluator.load_guarded(("100644", oid1))
             self.assertIsNone(m)
             self.assertIn("invalid TOML", err)
 
         # Replacing a non-exempt non-TOML symlink with a regular non-TOML file
         # reports the parent symlink without parsing the regular file as TOML.
-        with mock.patch.object(cc, "git_bytes") as mocked_cat:
-            findings = cc.pair_findings(
+        with mock.patch.object(git_stream, "git_bytes") as mocked_cat:
+            findings = evaluator.pair_findings(
                 "robot/subsystems", ("120000", oid1), ("100644", oid2))
         mocked_cat.assert_not_called()
         self.assertEqual(
@@ -331,12 +332,12 @@ class CheckCommissioningUnitTest(unittest.TestCase):
                           raw_records=None, read_blob=None):
             return [(f"bench/{commit[:4]}.toml", "sets commissioned = true")]
 
-        with mock.patch.object(cc, "pinned_git", return_value=()), \
-                mock.patch.object(cc, "git") as mocked_git, \
-                mock.patch.object(cc, "git_bytes", side_effect=fake_git_bytes), \
-                mock.patch.object(cc, "commit_findings",
+        with mock.patch.object(git_stream, "pinned_git", return_value=()), \
+                mock.patch.object(git_stream, "git") as mocked_git, \
+                mock.patch.object(git_stream, "git_bytes", side_effect=fake_git_bytes), \
+                mock.patch.object(evaluator, "commit_findings",
                                   side_effect=fake_findings):
-            found = cc.check(base)
+            found = evaluator.check(base)
 
         mocked_git.assert_not_called()
         self.assertEqual(
@@ -357,10 +358,10 @@ class CheckCommissioningUnitTest(unittest.TestCase):
             ])),
         ):
             with self.subTest(range=label):
-                with mock.patch.object(cc, "pinned_git", return_value=()), \
-                        mock.patch.object(cc, "git", return_value=base + "\n") as mg, \
-                        mock.patch.object(cc, "git_bytes", return_value=stream):
-                    self.assertEqual(cc.check(base), [])
+                with mock.patch.object(git_stream, "pinned_git", return_value=()), \
+                        mock.patch.object(git_stream, "git", return_value=base + "\n") as mg, \
+                        mock.patch.object(git_stream, "git_bytes", return_value=stream):
+                    self.assertEqual(evaluator.check(base), [])
                 mg.assert_called_once_with("merge-base", base, "HEAD")
 
     # REQ-DEV-33, RULES.md 4: raw commit-message trailer parser accepts only a
@@ -393,7 +394,7 @@ class CheckCommissioningUnitTest(unittest.TestCase):
              b"bench: \xff\xfe commission\n\nCommissioned-By: Alice\n"),
         ):
             with self.subTest(accepted=label):
-                self.assertTrue(cc.has_commissioned_by_trailer(message))
+                self.assertTrue(toml_guard.has_commissioned_by_trailer(message))
 
         for label, message in (
             ("empty", ""),
@@ -433,7 +434,7 @@ class CheckCommissioningUnitTest(unittest.TestCase):
              "bench: edit\n\nCommissioned-By: A Person\n---\ndiff\n"),
         ):
             with self.subTest(rejected=label):
-                self.assertFalse(cc.has_commissioned_by_trailer(message))
+                self.assertFalse(toml_guard.has_commissioned_by_trailer(message))
 
     # REQ-DEV-33, RULES.md 4: NUL-framed log/diff-tree/cat-file parsers handle
     # adversarial filenames and trailers and fail closed on corrupt streams.
@@ -461,7 +462,7 @@ class CheckCommissioningUnitTest(unittest.TestCase):
             b"",
             b"",
         ])
-        parsed = cc.parse_log_stream(log_raw)
+        parsed = git_stream.parse_log_stream(log_raw)
         self.assertEqual(len(parsed), 3)
         self.assertEqual(parsed[0], (c0, [], False, []))
         self.assertEqual(parsed[1][:3], (c1, [c0], True))
@@ -482,13 +483,13 @@ class CheckCommissioningUnitTest(unittest.TestCase):
                         f"\n:100644 100644 {b1} {b2} M".encode(), b""]),  # missing path
         ):
             with self.subTest(bad_log=bad_log):
-                with self.assertRaises(cc.CannotCheck):
-                    cc.parse_log_stream(bad_log)
+                with self.assertRaises(toml_guard.CannotCheck):
+                    git_stream.parse_log_stream(bad_log)
 
         # Duplicate path in one diff fails closed.
         dup_rec = f":100644 100644 {b1} {b2} M".encode()
-        with self.assertRaises(cc.CannotCheck):
-            cc._filter_raw_records([(dup_rec, b"a.toml"), (dup_rec, b"a.toml")])
+        with self.assertRaises(toml_guard.CannotCheck):
+            git_stream._filter_raw_records([(dup_rec, b"a.toml"), (dup_rec, b"a.toml")])
 
         # Batched diff-tree matches empty and non-empty parent diffs 1:1.
         queries = [(m, c1), (m, c2)]
@@ -499,7 +500,7 @@ class CheckCommissioningUnitTest(unittest.TestCase):
             b"b.toml",
             b"",
         ])
-        batched = cc.parse_batch_diff_tree(batch_raw, queries)
+        batched = git_stream.parse_batch_diff_tree(batch_raw, queries)
         self.assertEqual(batched[(m, c1)], [])
         self.assertEqual([p for _, p in batched[(m, c2)]], [b"b.toml"])
         for bad_batch in (
@@ -509,12 +510,12 @@ class CheckCommissioningUnitTest(unittest.TestCase):
             b"\0".join([m.encode(), f":100644 100644 {b1} {b2} M".encode(), b""]),
         ):
             with self.subTest(bad_batch=bad_batch):
-                with self.assertRaises(cc.CannotCheck):
-                    cc.parse_batch_diff_tree(bad_batch, queries)
+                with self.assertRaises(toml_guard.CannotCheck):
+                    git_stream.parse_batch_diff_tree(bad_batch, queries)
 
         # BlobBatch fails closed on invalid OID or malformed cat-file stream.
-        with self.assertRaises(cc.CannotCheck):
-            cc.BlobBatch().read("not-an-oid")
+        with self.assertRaises(toml_guard.CannotCheck):
+            git_stream.BlobBatch().read("not-an-oid")
         for bad_stream in (
             b"",
             f"{b1} missing\n".encode(),
@@ -523,14 +524,14 @@ class CheckCommissioningUnitTest(unittest.TestCase):
             f"{b1} blob 2\nhiX".encode(),  # missing trailing newline
         ):
             with self.subTest(bad_blob_stream=bad_stream):
-                batch = cc.BlobBatch()
+                batch = git_stream.BlobBatch()
                 fake_proc = mock.Mock(
                     stdin=io.BytesIO(),
                     stdout=io.BytesIO(bad_stream),
                     stderr=io.BytesIO(b"err"),
                 )
                 with mock.patch.object(batch, "_start", return_value=fake_proc):
-                    with self.assertRaises(cc.CannotCheck):
+                    with self.assertRaises(toml_guard.CannotCheck):
                         batch.read(b1)
 
     # REQ-DEV-33, RULES.md 4: git pre-push stdin parser accepts valid SHA-1 and
@@ -542,9 +543,9 @@ class CheckCommissioningUnitTest(unittest.TestCase):
         z40 = "0" * 40
         a64 = "A" * 64
         z64 = "0" * 64
-        self.assertEqual(cc.parse_pre_push_lines(""), [])
+        self.assertEqual(git_stream.parse_pre_push_lines(""), [])
         self.assertEqual(
-            cc.parse_pre_push_lines(
+            git_stream.parse_pre_push_lines(
                 f"refs/heads/tune {a40} refs/heads/tune {z40}\n"
                 f"(delete) {z40} refs/heads/old {a40}\n"
                 f"HEAD^{{/a note}} {a40} refs/heads/tune {z40}\n"
@@ -570,15 +571,15 @@ class CheckCommissioningUnitTest(unittest.TestCase):
             f"refs/heads/tune --all refs/heads/tune {z40}\n",
         ):
             with self.subTest(bad=bad):
-                with self.assertRaises(cc.CannotCheck):
-                    cc.parse_pre_push_lines(bad)
+                with self.assertRaises(toml_guard.CannotCheck):
+                    git_stream.parse_pre_push_lines(bad)
 
     # REQ-DEV-33, RULES.md 4: failure banner includes exact copy-pasteable
     # git commit and git commit --amend trailer commands.
     def test_main_failure_banner_prints_copy_pasteable_trailer_commands(self):
         finding = "deadbeef1234 robot.toml: sets a CAN id: motors.m.can_id = 3"
         out = io.StringIO()
-        with mock.patch.object(cc, "check", return_value=[finding]), \
+        with mock.patch.object(evaluator, "check", return_value=[finding]), \
                 mock.patch.dict("os.environ",
                                 {"BUILD_WORKSPACE_DIRECTORY": ""},
                                 clear=False), \

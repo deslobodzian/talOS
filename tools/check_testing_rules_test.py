@@ -6,10 +6,7 @@ import sys
 import tempfile
 import unittest
 
-try:
-    from tools import check_testing_rules as checker
-except ModuleNotFoundError:
-    import check_testing_rules as checker
+from tools.testing_rules import build_rules, common, pid_names, pid_ports, tautologies
 
 
 VALID_SIM_CHECK = """
@@ -39,11 +36,11 @@ TEST(SamplePerf, FastEnough) {
 
 def run_check(file_map):
     files = list(file_map.keys())
-    return checker.check(files, lambda p: file_map[p])
+    return build_rules.check(files, lambda p: file_map[p])
 
 
 def run_pid_ports(file_map):
-    return checker.check_pid_ports(list(file_map), lambda p: file_map[p], {})
+    return pid_ports.check_pid_ports(list(file_map), lambda p: file_map[p], {})
 
 
 class PerfHostQualificationTest(unittest.TestCase):
@@ -385,12 +382,12 @@ cc_test(
     def test_cpp14_digit_separators_do_not_corrupt_strip_cpp(self):
         # Digit separator before StallMeter must not start a fake char literal.
         code_with_sep = "if (dt > 1'000) { StallMeter m; }\n"
-        stripped_code = checker.strip_cpp(code_with_sep, strip_strings=True)
+        stripped_code = common.strip_cpp(code_with_sep, strip_strings=True)
         self.assertIn("StallMeter", stripped_code)
 
         # Digit separator before // comment must still strip the comment.
         commented = 'return 1\'000; // [HOST_UNQUALIFIED] "host_unqualified"\n'
-        no_comments = checker.strip_cpp(commented, strip_strings=False)
+        no_comments = common.strip_cpp(commented, strip_strings=False)
         self.assertNotIn("[HOST_UNQUALIFIED]", no_comments)
         self.assertNotIn('"host_unqualified"', no_comments)
 
@@ -982,12 +979,12 @@ class PidPortTest(unittest.TestCase):
         path = "pkg/owner_test.cc"
         line = "const auto foreign = (::getpid() + 1) << 2;"
         exemptions = {(path, line): "a pid no live process has, not a port"}
-        problems, _ = checker.check_pid_ports(
+        problems, _ = pid_ports.check_pid_ports(
             [path], lambda p: f"{line}\nint n = ::getpid() + 1;\n",
             exemptions)
         self.assertEqual(len(problems), 1, problems)
         self.assertTrue(problems[0].startswith(f"{path}:2: "), problems)
-        problems, _ = checker.check_pid_ports(
+        problems, _ = pid_ports.check_pid_ports(
             [path], lambda p: "int n = 0;\n", exemptions)
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("exemption", problems[0])
@@ -1000,28 +997,28 @@ class PidPortTest(unittest.TestCase):
         line = "const auto foreign = (::getpid() + 1) << 2;"
         entry = f"{path}\t{line}\ta pid no live process has, not a port\n"
         exempted = {path: line + "\n",
-                    checker.PID_EXEMPTIONS: "# path, line, reason\n" + entry}
-        problems, _ = checker.check_pid_ports(list(exempted),
+                    pid_ports.PID_EXEMPTIONS: "# path, line, reason\n" + entry}
+        problems, _ = pid_ports.check_pid_ports(list(exempted),
                                               exempted.__getitem__)
         self.assertEqual(problems, [])
-        problems, _ = checker.check_pid_ports([path], {path: line}.get)
+        problems, _ = pid_ports.check_pid_ports([path], {path: line}.get)
         self.assertEqual(len(problems), 1, problems)
         self.assertTrue(problems[0].startswith(f"{path}:1: "), problems)
         stale = {"pkg/other_test.cc": "int n = 0;\n",
-                 checker.PID_EXEMPTIONS: entry}
-        problems, _ = checker.check_pid_ports(list(stale), stale.__getitem__)
+                 pid_ports.PID_EXEMPTIONS: entry}
+        problems, _ = pid_ports.check_pid_ports(list(stale), stale.__getitem__)
         self.assertEqual(len(problems), 1, problems)
-        self.assertIn(f"remove it from {checker.PID_EXEMPTIONS}", problems[0])
+        self.assertIn(f"remove it from {pid_ports.PID_EXEMPTIONS}", problems[0])
         for name, text in (("two fields", f"{path}\t{line}\n"),
                            ("empty reason", f"{path}\t{line}\t \n"),
                            ("duplicate", entry + entry)):
             with self.subTest(name=name):
-                files = {path: line + "\n", checker.PID_EXEMPTIONS: text}
-                problems, _ = checker.check_pid_ports(list(files),
+                files = {path: line + "\n", pid_ports.PID_EXEMPTIONS: text}
+                problems, _ = pid_ports.check_pid_ports(list(files),
                                                       files.__getitem__)
                 self.assertTrue(problems, name)
                 self.assertTrue(problems[0].startswith(
-                    f"{checker.PID_EXEMPTIONS}:"), problems)
+                    f"{pid_ports.PID_EXEMPTIONS}:"), problems)
 
     def test_unparsable_or_unreadable_test_source_fails_closed(self):
         # A source the lint cannot read proves nothing, whether or not its
@@ -1039,7 +1036,7 @@ class PidPortTest(unittest.TestCase):
         def read(path):
             return b"n = 20000 + \xff".decode("utf-8")
 
-        problems, _ = checker.check_pid_ports(["pkg/latin1_test.cc"], read,
+        problems, _ = pid_ports.check_pid_ports(["pkg/latin1_test.cc"], read,
                                               {})
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("pkg/latin1_test.cc: cannot read test source",
@@ -1047,7 +1044,7 @@ class PidPortTest(unittest.TestCase):
 
 
 def run_pid_names(file_map):
-    return checker.check_pid_names(list(file_map), file_map.__getitem__)
+    return pid_names.check_pid_names(list(file_map), file_map.__getitem__)
 
 
 class PidNameTest(unittest.TestCase):
@@ -1188,7 +1185,7 @@ class SanitizerReasonTest(unittest.TestCase):
             with self.subTest(name):
                 tags, above = block if isinstance(block, tuple) else (block,
                                                                       "")
-                problems, seen = checker.check_sanitizer_reasons(
+                problems, seen = build_rules.check_sanitizer_reasons(
                     ["pkg/BUILD"], lambda _: sanitizer_build(tags, above))
                 self.assertEqual(seen, 1)
                 self.assertEqual(len(problems), 1, problems)
@@ -1212,7 +1209,7 @@ class SanitizerReasonTest(unittest.TestCase):
         }
         for name, tags in given.items():
             with self.subTest(name):
-                problems, seen = checker.check_sanitizer_reasons(
+                problems, seen = build_rules.check_sanitizer_reasons(
                     ["pkg/BUILD.bazel", "pkg/rules.bzl", "pkg/x_test.py"],
                     lambda p, t=tags: (sanitizer_build(t) if p.endswith(
                         ("BUILD.bazel", ".bzl")) else '"no_asan"\n'))
@@ -1234,7 +1231,7 @@ class SanitizerReasonTest(unittest.TestCase):
                                      '    tags = ["no_asan"],\n'),
         }.items():
             with self.subTest(name):
-                problems, seen = checker.check_sanitizer_reasons(
+                problems, seen = build_rules.check_sanitizer_reasons(
                     ["pkg/BUILD"], lambda _, t=tags: sanitizer_build(t))
                 self.assertEqual(seen, 1)
                 self.assertEqual(len(problems), 1, problems)
@@ -1246,7 +1243,7 @@ class SanitizerReasonTest(unittest.TestCase):
                        '    # ~70 resolver starts; single-threaded; see '
                        'above\n'):
             with self.subTest(reason=reason):
-                problems, _ = checker.check_sanitizer_reasons(
+                problems, _ = build_rules.check_sanitizer_reasons(
                     ["pkg/BUILD"], lambda _, r=reason: sanitizer_build(
                         r + '    tags = ["no_asan"],\n'))
                 self.assertEqual(problems, [])
@@ -1265,13 +1262,13 @@ class SanitizerReasonTest(unittest.TestCase):
         }
         for name, text in built.items():
             with self.subTest(name):
-                problems, _ = checker.check_sanitizer_reasons(
+                problems, _ = build_rules.check_sanitizer_reasons(
                     ["pkg/rules.bzl"], lambda _, t=text: t)
                 self.assertEqual(len(problems), 1, problems)
                 self.assertIn("pkg/rules.bzl:", problems[0])
                 self.assertIn("builds a sanitizer opt-out tag", problems[0])
         # Other names built from parts are no finding.
-        problems, _ = checker.check_sanitizer_reasons(
+        problems, _ = build_rules.check_sanitizer_reasons(
             ["pkg/BUILD"], lambda _: ('NAME = "%s_test" % "x"\n'
                                       'TAGS = ["no" + "-remote"]\n'
                                       'SRCS = "{}.cc".format(NAME) + "s"\n'))
@@ -1279,7 +1276,7 @@ class SanitizerReasonTest(unittest.TestCase):
 
     # REQ-DEV-46
     def test_an_unparsable_build_file_with_an_opt_out_fails_closed(self):
-        problems, _ = checker.check_sanitizer_reasons(
+        problems, _ = build_rules.check_sanitizer_reasons(
             ["pkg/BUILD"], lambda _: 'tags = ["no_tsan"\n')
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("cannot parse BUILD file", problems[0])
@@ -1310,7 +1307,7 @@ class TautologyTest(unittest.TestCase):
         }
         for name, (path, text, line) in cases.items():
             with self.subTest(name=name):
-                problems = checker.check_tautologies([path], lambda _, t=text: t, set())
+                problems = tautologies.check_tautologies([path], lambda _, t=text: t, set())
                 expected_count = 3 if name == "expect_eq_neg_hex_sep" else 1
                 self.assertEqual(len(problems), expected_count, problems)
                 self.assertTrue(
@@ -1340,7 +1337,7 @@ class TautologyTest(unittest.TestCase):
             "pkg/helpers.cc": "void Helper() {\n  ASSERT_EQ(7, 7);\n}\n",
             "pkg/lib.cc": "void LibraryHelper() {\n  EXPECT_TRUE(true);\n}\n",
         }
-        problems = checker.check_tautologies(sorted(files), files.__getitem__)
+        problems = tautologies.check_tautologies(sorted(files), files.__getitem__)
         self.assertEqual(len(problems), 1, problems)
         self.assertTrue(problems[0].startswith("pkg/helpers.cc:2: "), problems)
 
@@ -1358,7 +1355,7 @@ class TautologyTest(unittest.TestCase):
         }
         for name, (path, text, line) in cases.items():
             with self.subTest(name=name):
-                problems = checker.check_tautologies([path], lambda _, t=text: t, set())
+                problems = tautologies.check_tautologies([path], lambda _, t=text: t, set())
                 self.assertEqual(len(problems), 1, problems)
                 self.assertTrue(problems[0].startswith(f"{path}:{line}: "), problems)
 
@@ -1383,7 +1380,7 @@ class TautologyTest(unittest.TestCase):
             ),
             "pkg/tool.py": "assert True\n",
         }
-        problems = checker.check_tautologies(sorted(files), files.__getitem__, set())
+        problems = tautologies.check_tautologies(sorted(files), files.__getitem__, set())
         self.assertEqual(problems, [])
 
     def test_main_runs_tautology_check_and_reports_in_summary(self):
@@ -1444,7 +1441,7 @@ class TautologyTest(unittest.TestCase):
                 "        self.assertEqual(1, 2)\n"
             ),
         }
-        problems = checker.check_tautologies(sorted(files), files.__getitem__, set())
+        problems = tautologies.check_tautologies(sorted(files), files.__getitem__, set())
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("pkg/foo_test.py:6:", problems[0])
         self.assertIn("python -O", problems[0])

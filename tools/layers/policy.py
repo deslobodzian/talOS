@@ -13,10 +13,7 @@ import posixpath
 import re
 import sys
 
-if __package__ and "." in __package__:
-    from .. import git_workspace as _git_workspace
-else:
-    import git_workspace as _git_workspace
+from .. import git_workspace as _git_workspace
 
 
 # ARCHITECTURE.md "Layers", bottom up. Each entry is (layer, packages).

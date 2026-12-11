@@ -10,12 +10,8 @@ import fnmatch
 import os
 import posixpath
 
-if __package__ and "." in __package__:
-    from .. import build_ast_eval as _build_ast_eval
-    from .. import cpp_lex as _cpp_lex
-else:
-    import build_ast_eval as _build_ast_eval
-    import cpp_lex as _cpp_lex
+from .. import build_ast_eval as _build_ast_eval
+from .. import cpp_lex as _cpp_lex
 
 SIM_CHECK_PATH = "talOS/build/sim_check.py"
 HOST_QUALIFICATION_DEP = "//talOS/process:host_qualification"

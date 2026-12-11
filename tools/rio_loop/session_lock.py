@@ -12,15 +12,8 @@ import signal
 import socket
 import struct
 import sys
-from pathlib import Path
 
-try:
-    from talOS.introspection.lock_file import lock_file_path
-except ImportError:  # run as python3 tools/test_rio_in_the_loop.py
-    _repo_root = str(Path(__file__).resolve().parents[2])
-    if _repo_root not in sys.path:
-        sys.path.append(_repo_root)
-    from talOS.introspection.lock_file import lock_file_path
+from talOS.introspection.lock_file import lock_file_path
 
 # The launcher's session lock (talOS/launcher/session_lock.h
 # kSessionLockName) and its lock files' mode (talOS/introspection/

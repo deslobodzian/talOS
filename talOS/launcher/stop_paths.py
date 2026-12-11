@@ -21,10 +21,10 @@ from pathlib import Path
 import subprocess
 import sys
 
-from talOS.launcher.session_report import (
+from talOS.launcher.session_report import log_dump_path
+from talOS.launcher.session_report_lib.records import (
     ENVELOPE_HEADER,
     HARDWARE_NOT_DECODED,
-    log_dump_path,
     stream as select_stream,
 )
 

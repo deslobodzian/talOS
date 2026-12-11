@@ -17,6 +17,7 @@ this fast test replaces its `time` with fake_time(), so it reads no real clock
 and waits for nothing (tools/lint_test_time_allowlist.txt's `fast:` lines).
 """
 
+import fcntl
 import os
 import signal
 import socket
@@ -32,6 +33,12 @@ from unittest import mock
 from python.runfiles import runfiles
 
 from tools import test_rio_in_the_loop as rio
+from tools.rio_loop import (
+    config as rio_config,
+    judges as rio_judges,
+    protocol as rio_protocol,
+    session_lock as rio_lock,
+)
 
 
 def _refuse_to_wait(seconds):
@@ -123,15 +130,15 @@ class SubjectConfigTest(unittest.TestCase):
     def narrow(self, text):
         config = self.dir / "robot.toml"
         config.write_text(text)
-        return rio.subject_config(config, self.dir).read_text()
+        return rio_config.subject_config(config, self.dir).read_text()
 
     # REQ-DEV-06
     def test_keeps_the_robot_tables_and_the_subjects_entry(self):
-        out = self.narrow(CONFIG.format(subject=rio.SUBJECT))
+        out = self.narrow(CONFIG.format(subject=rio_config.SUBJECT))
         self.assertIn('[robot]\nname = "bench"\nperiod_us = 5000\n', out)
         self.assertIn('[robot.targets]\nteleop = ["teleop"]\n', out)
-        subject = self.dir.resolve() / "subsystems" / f"{rio.SUBJECT}.toml"
-        self.assertIn(f'[[subsystems]]\nname = "{rio.SUBJECT}"\n'
+        subject = self.dir.resolve() / "subsystems" / f"{rio_config.SUBJECT}.toml"
+        self.assertIn(f'[[subsystems]]\nname = "{rio_config.SUBJECT}"\n'
                       f'path = "{subject}"\n', out)
         self.assertNotIn('"motor"', out)
         self.assertNotIn("[studio]", out)
@@ -140,7 +147,7 @@ class SubjectConfigTest(unittest.TestCase):
     def test_refuses_a_table_it_does_not_know(self):
         # A hardware table the subject's devices might need, which a
         # narrowed config would otherwise lose without a word.
-        text = CONFIG.format(subject=rio.SUBJECT) + (
+        text = CONFIG.format(subject=rio_config.SUBJECT) + (
             "\n[can_buses.rio]\nbitrate_bps = 1000000\n")
         with self.assertRaisesRegex(RuntimeError, r"\[can_buses\.rio\]"):
             self.narrow(text)
@@ -152,7 +159,7 @@ class SubjectConfigTest(unittest.TestCase):
         # never reads it, so subject_config drops it like [studio] and
         # [simulation] while still failing closed on unknown or malformed
         # tables.
-        base = CONFIG.format(subject=rio.SUBJECT)
+        base = CONFIG.format(subject=rio_config.SUBJECT)
         out = self.narrow(
             base + "\n[field]\nlength_m = 16.0\nwidth_m = 8.0\n")
         self.assertIn('[robot]\nname = "bench"\nperiod_us = 5000\n', out)
@@ -187,24 +194,24 @@ class RotationsAndSilenceJudgmentTest(unittest.TestCase):
     # REQ-DEV-06
     def test_rotations_of_handles_signed_scientific_and_rejects_non_finite(self):
         self.assertAlmostEqual(
-            rio.rotations_of("sim_gateway: first_wheel_rotations=1e-05 x=0"),
+            rio_config.rotations_of("sim_gateway: first_wheel_rotations=1e-05 x=0"),
             1e-5,
         )
         self.assertAlmostEqual(
-            rio.rotations_of("sim_gateway: first_wheel_rotations=-2.500000"),
+            rio_config.rotations_of("sim_gateway: first_wheel_rotations=-2.500000"),
             -2.5,
         )
         for bad in ("first_wheel_rotations=nan", "first_wheel_rotations=inf"):
             with self.subTest(bad=bad), self.assertRaises(RuntimeError):
-                rio.rotations_of(f"sim_gateway: {bad}")
+                rio_config.rotations_of(f"sim_gateway: {bad}")
 
     # REQ-DEV-06
     def test_judge_silence_rejects_invalid_digital_or_pwm_samples(self):
         def make_state(seq, sample_us, epoch, active, volts, rps,
                        digital_outputs=(), pwm_outputs=()):
-            flags = rio.FLAG_CONFIGURED | rio.FLAG_ENABLED
+            flags = rio_protocol.FLAG_CONFIGURED | rio_protocol.FLAG_ENABLED
             if active:
-                flags |= rio.FLAG_COMMAND_ACTIVE
+                flags |= rio_protocol.FLAG_COMMAND_ACTIVE
             return {
                 "sequence": seq,
                 "sample_us": sample_us,
@@ -234,7 +241,7 @@ class RotationsAndSilenceJudgmentTest(unittest.TestCase):
                         pwm_outputs=[(3, 0, 0.0)])),
         ):
             with self.subTest(label=label), self.assertRaises(RuntimeError):
-                rio.judge_silence(base_states + [extra], commands,
+                rio_judges.judge_silence(base_states + [extra], commands,
                                   timeout_us=100_000, status_hz=200)
 
 
@@ -263,34 +270,34 @@ class NeverEnabledJudgmentTest(unittest.TestCase):
     # enabled takes no command. The node flushes only neutral then, so this
     # is the one reading that a program ignoring its own gate changes.
     def test_a_command_taken_while_disabled_fails_the_run(self):
-        configured = rio.FLAG_CONFIGURED
+        configured = rio_protocol.FLAG_CONFIGURED
         states = [gate_state(1, 1, 0), gate_state(2, 3, configured),
                   gate_state(3, 6, configured)]
         commands = [(2, 1), (4, 2), (5, 3)]
-        measured = rio.judge_never_enabled(states, commands)
+        measured = rio_judges.judge_never_enabled(states, commands)
         self.assertEqual(measured["offered"], 2)
 
         for label, taken in (
                 ("accepted", gate_state(4, 7, configured, last_command=3)),
                 ("in force", gate_state(4, 7, configured |
-                                        rio.FLAG_COMMAND_ACTIVE)),
-                ("enabled", gate_state(4, 7, configured | rio.FLAG_ENABLED))):
+                                        rio_protocol.FLAG_COMMAND_ACTIVE)),
+                ("enabled", gate_state(4, 7, configured | rio_protocol.FLAG_ENABLED))):
             with self.subTest(label=label), \
                     self.assertRaisesRegex(RuntimeError, "while disabled"):
-                rio.judge_never_enabled(states + [taken], commands)
+                rio_judges.judge_never_enabled(states + [taken], commands)
 
     # REQ-DEV-06: a refusal proves nothing before the push lands or with
     # nothing offered after it.
     def test_needs_a_configured_program_offered_commands(self):
         with self.assertRaisesRegex(RuntimeError, "never landed"):
-            rio.judge_never_enabled([gate_state(1, 1, 0)], [(2, 1)])
+            rio_judges.judge_never_enabled([gate_state(1, 1, 0)], [(2, 1)])
         with self.assertRaisesRegex(RuntimeError, "no command reached"):
-            rio.judge_never_enabled(
-                [gate_state(1, 5, rio.FLAG_CONFIGURED)], [(2, 1), (4, 2)])
+            rio_judges.judge_never_enabled(
+                [gate_state(1, 5, rio_protocol.FLAG_CONFIGURED)], [(2, 1), (4, 2)])
 
 
 class DisableWhileDrivenJudgmentTest(unittest.TestCase):
-    DRIVING = rio.FLAG_CONFIGURED | rio.FLAG_ENABLED | rio.FLAG_COMMAND_ACTIVE
+    DRIVING = rio_protocol.FLAG_CONFIGURED | rio_protocol.FLAG_ENABLED | rio_protocol.FLAG_COMMAND_ACTIVE
     TURNING = ((1, True, 10.0, 1.2),)
     STOPPED = ((1, True, 0.0, 0.0),)
     DRIVE, NEUTRAL = [(1, 1)], [(1, 0)]
@@ -303,12 +310,12 @@ class DisableWhileDrivenJudgmentTest(unittest.TestCase):
         # sampled at 21 ms. Command 3 drove before it. `late` lists
         # (arrival, sequence, motors, forwarded_us, observed_us) of the
         # commands forwarded after it; a neutral one carries epoch 2.
-        ds_enabled = rio.DS_ATTACHED | rio.DS_ENABLED
+        ds_enabled = rio_protocol.DS_ATTACHED | rio_protocol.DS_ENABLED
         driver_station = [
             {"arrival": 1, "sample_us": 0, "mode_since_us": 1, "boot": 7,
              "flags": ds_enabled},
             {"arrival": 15, "sample_us": 20_000, "mode_since_us": 20_000,
-             "boot": 7, "flags": rio.DS_ATTACHED}]
+             "boot": 7, "flags": rio_protocol.DS_ATTACHED}]
         before_flags = self.DRIVING if before_flags is None else before_flags
         states = [gate_state(n, n * 3, before_flags, last_command=3,
                              sample_us=n * 5_000 - 4_000,
@@ -326,12 +333,12 @@ class DisableWhileDrivenJudgmentTest(unittest.TestCase):
             arrivals.append((arrival, sequence, sent_command(
                 forwarded_us, drives_nothing=neutral,
                 epoch=2 if neutral else 1)))
-        return rio.judge_disable(states, commands, arrivals, driver_station,
+        return rio_judges.judge_disable(states, commands, arrivals, driver_station,
                                  timeout_us=100_000, status_hz=200)
 
     def neutral_after(self, flags=0, last_command=3, volts=0.0, count=6):
         # Sequence 5 on, sampled from 21 ms; settled from 41 ms.
-        return [gate_state(n, n * 3, rio.FLAG_CONFIGURED | flags,
+        return [gate_state(n, n * 3, rio_protocol.FLAG_CONFIGURED | flags,
                            last_command=last_command,
                            sample_us=n * 5_000 - 4_000, epoch=2,
                            motors=((1, True, 0.0, volts if n > 5 else 0.0),))
@@ -425,9 +432,9 @@ class DisableWhileDrivenJudgmentTest(unittest.TestCase):
     # Driver Station's disable each fail the run, whatever it counted.
     def test_a_program_ignoring_the_disable_fails(self):
         for label, after in (
-                ("still enabled", self.neutral_after(flags=rio.FLAG_ENABLED)),
+                ("still enabled", self.neutral_after(flags=rio_protocol.FLAG_ENABLED)),
                 ("command kept",
-                 self.neutral_after(flags=rio.FLAG_COMMAND_ACTIVE)),
+                 self.neutral_after(flags=rio_protocol.FLAG_COMMAND_ACTIVE)),
                 ("command taken", self.neutral_after(last_command=4)),
                 ("output driven", self.neutral_after(volts=1.2))):
             with self.subTest(label=label), \
@@ -439,8 +446,8 @@ class DisableWhileDrivenJudgmentTest(unittest.TestCase):
     def test_needs_the_wheel_driven_at_the_disable(self):
         with self.assertRaisesRegex(RuntimeError, "while the wheel was"):
             self.run_judge(self.neutral_after(),
-                           before_flags=rio.FLAG_CONFIGURED |
-                           rio.FLAG_ENABLED)
+                           before_flags=rio_protocol.FLAG_CONFIGURED |
+                           rio_protocol.FLAG_ENABLED)
 
 
 class CommandIdentityTest(unittest.TestCase):
@@ -450,16 +457,16 @@ class CommandIdentityTest(unittest.TestCase):
     def test_drives_nothing_by_the_gateways_rule(self):
         def payload(motor=(0, 0, 0.0, 0.0), digital=0, pwm=0, led_mode=0):
             mode, slot, demand, feedforward = motor
-            return (rio.COMMAND_BASE.pack(9, 7, 2, 1_000, 1, 1, 1, 1) +
-                    rio.MOTOR_REQUEST.pack(1, mode, slot, demand,
+            return (rio_protocol.COMMAND_BASE.pack(9, 7, 2, 1_000, 1, 1, 1, 1) +
+                    rio_protocol.MOTOR_REQUEST.pack(1, mode, slot, demand,
                                            feedforward) +
-                    rio.DIGITAL_OUTPUT_REQUEST.pack(2, digital) +
-                    rio.PWM_REQUEST.pack(3, pwm, 0.0) +
-                    rio.LED_REQUEST.pack(4, led_mode, 0, 0, 0, 0, 0, 0, 0.0,
+                    rio_protocol.DIGITAL_OUTPUT_REQUEST.pack(2, digital) +
+                    rio_protocol.PWM_REQUEST.pack(3, pwm, 0.0) +
+                    rio_protocol.LED_REQUEST.pack(4, led_mode, 0, 0, 0, 0, 0, 0, 0.0,
                                          0))
 
-        identity = rio.command_identity(payload())
-        self.assertEqual(rio.decode_command(payload())[0], 1_000)
+        identity = rio_protocol.command_identity(payload())
+        self.assertEqual(rio_protocol.decode_command(payload())[0], 1_000)
         self.assertEqual(
             (identity["config"], identity["boot"], identity["epoch"],
              identity["ids"], identity["drives_nothing"]),
@@ -474,7 +481,7 @@ class CommandIdentityTest(unittest.TestCase):
                 ("LED mode", payload(led_mode=1))):
             with self.subTest(label=label):
                 self.assertFalse(
-                    rio.command_identity(driving)["drives_nothing"])
+                    rio_protocol.command_identity(driving)["drives_nothing"])
 
 
 class BootIdTest(unittest.TestCase):
@@ -488,15 +495,15 @@ class BootIdTest(unittest.TestCase):
     # REQ-SAFE-11: a RoboRIO program that started with the boot id of its
     # previous start, or with 0, fails the run.
     def test_a_reused_or_zero_boot_id_fails(self):
-        boot = rio.gateway_boot("other line\n" + self.LINE.format(7),
+        boot = rio_protocol.gateway_boot("other line\n" + self.LINE.format(7),
                                 self.states(7, 7))
         self.assertEqual(boot, 7)
-        rio.check_boots_differ({"driving": 7, "disabled": 9, "silent": 11})
+        rio_protocol.check_boots_differ({"driving": 7, "disabled": 9, "silent": 11})
         with self.assertRaisesRegex(RuntimeError, "reused a boot id"):
-            rio.check_boots_differ({"driving": 7, "disabled": 9,
+            rio_protocol.check_boots_differ({"driving": 7, "disabled": 9,
                                     "silent": 7})
         with self.assertRaisesRegex(RuntimeError, "boot id 0"):
-            rio.gateway_boot(self.LINE.format(0), self.states(0))
+            rio_protocol.gateway_boot(self.LINE.format(0), self.states(0))
 
     # REQ-SAFE-11: the bridge's report and the States must agree on one boot.
     def test_one_run_is_one_boot(self):
@@ -507,7 +514,7 @@ class BootIdTest(unittest.TestCase):
                 ("States disagree", self.LINE.format(7), (7, 8))):
             with self.subTest(label=label), \
                     self.assertRaisesRegex(RuntimeError, "one gateway boot"):
-                rio.gateway_boot(text, self.states(*boots))
+                rio_protocol.gateway_boot(text, self.states(*boots))
 
 
 class NothingRestoredTest(unittest.TestCase):
@@ -516,9 +523,9 @@ class NothingRestoredTest(unittest.TestCase):
         saved = Path("talos_config.bin")
         line = ("banner\n[13967.318] hardware gateway config={} "
                 "commissioned={} (waiting for config push)\n")
-        rio.check_nothing_restored(line.format(0, 0), saved)
+        rio_config.check_nothing_restored(line.format(0, 0), saved)
         with self.assertRaisesRegex(RuntimeError, "9664505023115029081"):
-            rio.check_nothing_restored(
+            rio_config.check_nothing_restored(
                 line.format(9664505023115029081, 1), saved)
 
 
@@ -530,7 +537,7 @@ class PortsTest(unittest.TestCase):
             holder.bind(("0.0.0.0", 0))
             port = holder.getsockname()[1]
             with self.assertRaises(RuntimeError) as raised:
-                rio.check_ports((port,))
+                rio_lock.check_ports((port,))
             self.assertIn(str(port), str(raised.exception))
 
 
@@ -569,7 +576,7 @@ class SessionLockTest(unittest.TestCase):
         patched.start()
         self.addCleanup(patched.stop)
         os.environ.pop("TALOS_SHM_NAMESPACE", None)
-        self.path = rio.session_lock_path()
+        self.path = rio_lock.session_lock_path()
         self.assertEqual(self.path.parent, Path(tmp.name))
 
     def hold_in_child(self):
@@ -591,14 +598,14 @@ class SessionLockTest(unittest.TestCase):
         child = self.hold_in_child()
         # The bound's alarm, delivered while the wait blocks, at once: the
         # fast lane waits on no clock.
-        with mock.patch.object(rio.fcntl, "lockf",
-                               side_effect=rio._SessionLockWaitExpired), \
+        with mock.patch.object(fcntl, "lockf",
+                               side_effect=rio_lock._SessionLockWaitExpired), \
                 self.assertRaises(RuntimeError) as raised:
-            rio.hold_session_lock(bound_s=30)
+            rio_lock.hold_session_lock(bound_s=30)
         self.assertIn(f"pid {child.pid}", str(raised.exception))
         # The holder ends; the wait ends on its release.
         child.stdin.close()
-        with rio.hold_session_lock(bound_s=30):
+        with rio_lock.hold_session_lock(bound_s=30):
             child.wait()
             self.assertTrue(self.held_elsewhere())
         self.assertFalse(self.held_elsewhere())
@@ -606,7 +613,7 @@ class SessionLockTest(unittest.TestCase):
     # REQ-DEV-06: a namespaced launcher unlinks its lock file before it
     # releases the lock, so a lock taken on the old file excludes nobody.
     def test_holds_the_file_the_path_names_when_it_was_replaced(self):
-        real_open = rio._open_lock_file
+        real_open = rio_lock._open_lock_file
         opened = []
 
         def replaced_after_first_open(path):
@@ -618,9 +625,9 @@ class SessionLockTest(unittest.TestCase):
             opened.append(fd)
             return fd, created
 
-        with mock.patch.object(rio, "_open_lock_file",
+        with mock.patch.object(rio_lock, "_open_lock_file",
                                side_effect=replaced_after_first_open):
-            lock = rio.hold_session_lock(bound_s=30)
+            lock = rio_lock.hold_session_lock(bound_s=30)
         self.addCleanup(lock.close)
         self.assertEqual(len(opened), 2)
         self.assertEqual(os.fstat(lock.fd).st_ino, os.stat(self.path).st_ino)
@@ -638,10 +645,10 @@ class SessionLockTest(unittest.TestCase):
             os.environ,
             {"TEST_TMPDIR": tmp.name, "TALOS_SHM_NAMESPACE": namespace},
         ):
-            path = rio.session_lock_path()
+            path = rio_lock.session_lock_path()
             self.addCleanup(path.unlink, missing_ok=True)
             self.assertFalse(path.exists())
-            with rio.hold_session_lock(bound_s=30) as lock:
+            with rio_lock.hold_session_lock(bound_s=30) as lock:
                 self.assertTrue(lock.created)
                 self.assertTrue(path.exists())
             self.assertFalse(
@@ -652,14 +659,14 @@ class SessionLockTest(unittest.TestCase):
             # A pre-existing lock file is not removed by a run that did not
             # create it.
             path.touch()
-            with rio.hold_session_lock(bound_s=30) as lock:
+            with rio_lock.hold_session_lock(bound_s=30) as lock:
                 self.assertFalse(lock.created)
             self.assertTrue(path.exists())
             path.unlink()
 
             # A lock file replaced on disk while held must not unlink the
             # replacement inode.
-            with rio.hold_session_lock(bound_s=30) as lock:
+            with rio_lock.hold_session_lock(bound_s=30) as lock:
                 self.assertTrue(lock.created)
                 path.unlink()
                 path.write_text("replacement")
@@ -670,7 +677,7 @@ class SessionLockTest(unittest.TestCase):
 
         # Without TALOS_SHM_NAMESPACE, the lock file stays in place on close.
         self.assertFalse(self.path.exists())
-        with rio.hold_session_lock(bound_s=30) as lock:
+        with rio_lock.hold_session_lock(bound_s=30) as lock:
             self.assertTrue(lock.created)
         self.assertTrue(self.path.exists())
 
@@ -694,9 +701,9 @@ class SessionLockLauncherTest(unittest.TestCase):
                     mock.patch.dict(os.environ, env, clear=False):
                 if "TALOS_SHM_NAMESPACE" not in env:
                     os.environ.pop("TALOS_SHM_NAMESPACE", None)
-                path = rio.session_lock_path()
+                path = rio_lock.session_lock_path()
                 self.addCleanup(path.unlink, missing_ok=True)
-                with rio.hold_session_lock(bound_s=30):
+                with rio_lock.hold_session_lock(bound_s=30):
                     refused = subprocess.run(
                         [launcher, "--check-session-lock"],
                         capture_output=True, text=True, env=dict(os.environ))

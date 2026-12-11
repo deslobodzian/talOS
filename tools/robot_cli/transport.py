@@ -82,24 +82,8 @@ def _build_framed_agent_stdin(agent_bytes: bytes, payload: Dict[str, Any]) -> by
 
 def _load_standalone_agent_bytes() -> bytes:
     """Assemble the plain-text standalone remote agent source in memory."""
-    if __package__ and __package__.startswith("tools."):
-        from tools import remote_agent as _ra
-    else:
-        try:
-            from tools import remote_agent as _ra
-        except ModuleNotFoundError as exc:
-            if exc.name not in ("tools", "tools.remote_agent"):
-                raise
-            for tools_dir in (
-                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                os.path.dirname(os.path.dirname(os.path.realpath(__file__))),
-            ):
-                if os.path.isfile(os.path.join(tools_dir, "remote_agent.py")):
-                    if tools_dir not in sys.path:
-                        sys.path.insert(0, tools_dir)
-                    break
-            import remote_agent as _ra  # type: ignore[import-not-found]
-    return _ra.build_standalone_source().encode("utf-8")
+    from tools import remote_agent
+    return remote_agent.build_standalone_source().encode("utf-8")
 
 
 class SshSession:

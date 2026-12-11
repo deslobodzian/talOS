@@ -10,10 +10,7 @@ verbatim) while preserving exact 1-based source line numbers.
 
 import os
 
-if __package__ and "." in __package__:
-    from .. import cpp_lex as _cpp_lex
-else:
-    import cpp_lex as _cpp_lex
+from .. import cpp_lex as _cpp_lex
 
 C_COMMENT_SUFFIXES = (".cc", ".h", ".cpp", ".hpp", ".ts", ".tsx")
 PY_COMMENT_SUFFIXES = (".py", ".bzl")

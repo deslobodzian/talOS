@@ -9,12 +9,8 @@ import ast
 import posixpath
 import re
 
-if __package__ and "." in __package__:
-    from .. import build_ast_eval as _build_ast_eval
-    from .policy import NODE_GENERATORS, STARLARK_BASENAMES, SourceViolation
-else:
-    import build_ast_eval as _build_ast_eval
-    from layers.policy import NODE_GENERATORS, STARLARK_BASENAMES, SourceViolation
+from .. import build_ast_eval as _build_ast_eval
+from .policy import NODE_GENERATORS, STARLARK_BASENAMES, SourceViolation
 
 
 STARLARK_COPT_JOINED_RE = re.compile(r"^--?(?:include|imacros)=?(.+)$")

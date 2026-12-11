@@ -10,10 +10,7 @@ import ast
 import os
 import re
 
-if __package__ and "." in __package__:
-    from .. import build_ast_eval as _build_ast_eval
-else:
-    import build_ast_eval as _build_ast_eval
+from .. import build_ast_eval as _build_ast_eval
 
 _MutatedBinding = _build_ast_eval.Unresolvable
 _MUTATED = _build_ast_eval.UNRESOLVABLE

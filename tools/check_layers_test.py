@@ -13,8 +13,8 @@ from unittest import mock
 
 from python.runfiles import runfiles
 
-from tools import check_layers
 from tools import sharded_test_loader
+from tools.layers import bazel_checks, cpp_scan, mujoco, policy, public_deps, python_scan
 
 # label -> (generator macro or None, [deps]). Every label is a rule.
 # ALLOWLIST is empty and this graph passes with no exceptions.
@@ -370,9 +370,9 @@ class FakeBazel:
         for label in sorted(self.graph):
             generator, _ = self.graph[label]
             pkg = package(label)
-            if (generator in check_layers.NODE_GENERATORS and
+            if (generator in policy.NODE_GENERATORS and
                     any(matches(label, root + "/...")
-                        for root in check_layers.NODE_ROOTS)):
+                        for root in policy.NODE_ROOTS)):
                 samples.setdefault(pkg, label)
         return samples
 
@@ -393,7 +393,7 @@ class FakeBazel:
         for label in sorted(self.graph):
             if (matches(label, "talOS/simulation/mujoco/...") and
                     self.kinds.get(label, "cc_library") in
-                    check_layers.MUJOCO_CONFINED_KINDS):
+                    policy.MUJOCO_CONFINED_KINDS):
                 out.append(label)
         return out
 
@@ -402,7 +402,7 @@ class FakeBazel:
         for t in targets:
             label = "//" + t
             vis = self.visibility.get(label, ())
-            if any(not check_layers._is_allowed_mujoco_visibility(entry)
+            if any(not bazel_checks._is_allowed_mujoco_visibility(entry)
                    for entry in vis):
                 out.append(label)
         return sorted(out)
@@ -442,7 +442,7 @@ class FakeBazel:
 
 def run(graph, kinds=None, testonly=None, visibility=None):
     out = io.StringIO()
-    return (check_layers.run(
+    return (bazel_checks.run(
         FakeBazel(graph, kinds, testonly, visibility), out), out.getvalue())
 
 
@@ -455,7 +455,7 @@ def with_edge(frm, to, generator=None):
 
 def run_sources(file_map, exempt_cli_files=None):
     out = io.StringIO()
-    failures = check_layers.run_source_checks(
+    failures = cpp_scan.run_source_checks(
         sorted(file_map.keys()),
         lambda p: file_map[p],
         exempt_cli_files={} if exempt_cli_files is None else exempt_cli_files,
@@ -618,7 +618,7 @@ class CheckLayersTest(unittest.TestCase):
                 ("visible", "visibility query does not see")):
             with self.subTest(blind=blind):
                 out = io.StringIO()
-                failures = check_layers.run(Blind(blind), out)
+                failures = bazel_checks.run(Blind(blind), out)
                 self.assertGreaterEqual(failures, 1, out.getvalue())
                 self.assertIn(finding, out.getvalue())
                 self.assertIn("fail closed", out.getvalue())
@@ -655,10 +655,10 @@ class CheckLayersTest(unittest.TestCase):
 
     # REQ-CONTRACT-15, REQ-CONTRACT-16, REQ-SAFE-27
     def test_allowlist_is_empty_and_visibility_restrictions_hold(self):
-        self.assertEqual(check_layers.ALLOWLIST, {})
+        self.assertEqual(policy.ALLOWLIST, {})
         # Making any restricted target //visibility:public fails.
-        for target in (check_layers.RESTRICTED_INTERNAL_TARGETS +
-                       check_layers.RESTRICTED_WIRE_TARGETS):
+        for target in (policy.RESTRICTED_INTERNAL_TARGETS +
+                       policy.RESTRICTED_WIRE_TARGETS):
             label = "//" + target
             with self.subTest(public=label):
                 vis = dict(VISIBILITY)
@@ -759,14 +759,14 @@ class CheckLayersTest(unittest.TestCase):
             'ERROR: Evaluation of query "somepath(//talOS/..., //bench/...)" '
             "failed: errors were encountered while computing transitive closure\n"
         )
-        bazel = check_layers.Bazel()
+        bazel = bazel_checks.Bazel()
         for name, stderr in (
                 ("external_path_errors", external_only_stderr),
                 ("external_at_package_error", external_pkg_stderr)):
             with self.subTest(allowed=name):
                 proc = subprocess.CompletedProcess(
                     [], 3, stdout="//a:b\n", stderr=stderr)
-                with mock.patch.object(check_layers.subprocess, "run",
+                with mock.patch.object(subprocess, "run",
                                        return_value=proc):
                     self.assertEqual(bazel.query("somepath(//a, //b)"),
                                      ["//a:b"])
@@ -796,9 +796,9 @@ class CheckLayersTest(unittest.TestCase):
             with self.subTest(rejected=name):
                 proc = subprocess.CompletedProcess(
                     [], 3, stdout="", stderr=stderr)
-                with mock.patch.object(check_layers.subprocess, "run",
+                with mock.patch.object(subprocess, "run",
                                        return_value=proc), \
-                        mock.patch.object(check_layers.sys, "stderr",
+                        mock.patch.object(sys, "stderr",
                                           io.StringIO()), \
                         self.assertRaises(RuntimeError):
                     bazel.query("somepath(//talOS/..., //bench/...)")
@@ -810,8 +810,8 @@ class CheckLayersTest(unittest.TestCase):
         graph = {
             label: (
                 None if (any(matches(label, root + "/...")
-                             for root in check_layers.NODE_ROOTS)
-                         and val[0] in check_layers.NODE_GENERATORS)
+                             for root in policy.NODE_ROOTS)
+                         and val[0] in policy.NODE_GENERATORS)
                 else val[0],
                 val[1],
             )
@@ -824,7 +824,7 @@ class CheckLayersTest(unittest.TestCase):
     # REQ-CONTRACT-16, REQ-SAFE-27
     def test_repo_wide_subpackages_visibility_and_codecs_are_refused(self):
         # //:__subpackages__ grants repo-wide visibility just like //visibility:public.
-        bazel = check_layers.Bazel()
+        bazel = bazel_checks.Bazel()
         with mock.patch.object(
                 bazel, "query", return_value=["//talOS/node:access"]) as q:
             bazel.public_targets(("talOS/node:access",))
@@ -834,9 +834,9 @@ class CheckLayersTest(unittest.TestCase):
 
         # //talOS/hardware:codecs is restricted and forbidden as a node dep.
         self.assertIn("talOS/hardware:codecs",
-                      check_layers.RESTRICTED_INTERNAL_TARGETS)
+                      policy.RESTRICTED_INTERNAL_TARGETS)
         self.assertIn("talOS/hardware:codecs",
-                      check_layers.FORBIDDEN_NODE_DEPS)
+                      policy.FORBIDDEN_NODE_DEPS)
         failures, out = run(with_edge(
             "//bench/main_processor/motor:motor", "//talOS/hardware:codecs"))
         self.assertGreaterEqual(failures, 1, out)
@@ -923,7 +923,7 @@ class CheckLayersTest(unittest.TestCase):
         # still forbidden as deps of any talOS/ package outside
         # talOS/simulation/mujoco/... (outside-mujoco) or any C++ node
         # (FORBIDDEN_NODE_DEPS).
-        for target in sorted(check_layers.MUJOCO_PUBLIC_PLUGIN_TARGETS):
+        for target in sorted(policy.MUJOCO_PUBLIC_PLUGIN_TARGETS):
             label = "//" + target
             with self.subTest(public_plugin=label):
                 graph = {k: (g, list(d)) for k, (g, d) in GRAPH.items()}
@@ -939,7 +939,7 @@ class CheckLayersTest(unittest.TestCase):
                     self.assertIn(f"  {label}\n", out)
 
         # Exercise Bazel.mujoco_external_visibility XML parsing directly.
-        bazel = check_layers.Bazel()
+        bazel = bazel_checks.Bazel()
         ok_xml = (
             '<query version="2">'
             '<rule class="cc_library" name="//talOS/simulation/mujoco:plant">'
@@ -983,7 +983,7 @@ class CheckLayersTest(unittest.TestCase):
 
     # REQ-CONTRACT-16, REQ-SAFE-27
     def test_bazel_query_exit_3_and_partial_results_fail_closed(self):
-        bazel = check_layers.Bazel()
+        bazel = bazel_checks.Bazel()
         external_ok = (
             "ERROR: /cache/_bazel/external/opencv+/BUILD.bazel:1:1: "
             "no such package '@@androidndk//': missing\n"
@@ -1022,9 +1022,9 @@ class CheckLayersTest(unittest.TestCase):
             with self.subTest(rejected=name):
                 proc = subprocess.CompletedProcess(
                     [], 3, stdout="", stderr=stderr)
-                with mock.patch.object(check_layers.subprocess, "run",
+                with mock.patch.object(subprocess, "run",
                                        return_value=proc), \
-                        mock.patch.object(check_layers.sys, "stderr",
+                        mock.patch.object(sys, "stderr",
                                           io.StringIO()), \
                         self.assertRaises(RuntimeError):
                     bazel.query("somepath(//talOS/..., //bench/...)")
@@ -1043,9 +1043,9 @@ class CheckLayersTest(unittest.TestCase):
                     ("talOS/node:access",))),
                 ("mujoco_cc_libraries", lambda: bazel.mujoco_cc_libraries())):
             with self.subTest(strict_query=name):
-                with mock.patch.object(check_layers.subprocess, "run",
+                with mock.patch.object(subprocess, "run",
                                        return_value=proc), \
-                        mock.patch.object(check_layers.sys, "stderr",
+                        mock.patch.object(sys, "stderr",
                                           io.StringIO()), \
                         self.assertRaises(RuntimeError):
                     fn()
@@ -1635,7 +1635,7 @@ class CheckNodeSourcesTest(unittest.TestCase):
             return self.NODE_BUILD
 
         out = io.StringIO()
-        failures = check_layers.run_source_checks(
+        failures = cpp_scan.run_source_checks(
             ["bench/arm/BUILD", "bench/arm/arm.cc"],
             broken_read,
             exempt_cli_files={},
@@ -1650,7 +1650,7 @@ class CheckNodeSourcesTest(unittest.TestCase):
             return self.NODE_BUILD
 
         out = io.StringIO()
-        failures = check_layers.run_source_checks(
+        failures = cpp_scan.run_source_checks(
             ["bench/arm/BUILD", "bench/arm/blob.txt"],
             non_utf8_read,
             exempt_cli_files={},
@@ -1953,7 +1953,7 @@ class CheckNodeSourcesTest(unittest.TestCase):
     # REQ-CONTRACT-16
     def test_bazel_query_exit_3_rejects_ansi_prefixed_and_relative_external_errors(
             self):
-        bazel = check_layers.Bazel()
+        bazel = bazel_checks.Bazel()
         external_ok = (
             "ERROR: /cache/_bazel/external/opencv+/BUILD.bazel:1:1: "
             "no such package '@@androidndk//': missing\n"
@@ -1968,9 +1968,9 @@ class CheckNodeSourcesTest(unittest.TestCase):
             with self.subTest(name=name):
                 proc = subprocess.CompletedProcess(
                     [], 3, stdout="", stderr=stderr)
-                with mock.patch.object(check_layers.subprocess, "run",
+                with mock.patch.object(subprocess, "run",
                                        return_value=proc), \
-                        mock.patch.object(check_layers.sys, "stderr",
+                        mock.patch.object(sys, "stderr",
                                           io.StringIO()), \
                         self.assertRaises(RuntimeError):
                     bazel.query("somepath(//talOS/..., //bench/...)")
@@ -2000,9 +2000,9 @@ class CheckNodeSourcesTest(unittest.TestCase):
             src = os.path.join(root, "arm.cc")
             with open(src, "wb") as f:
                 f.write(b'\xef\xbb\xbf#include "talOS/node/access.h"\n')
-            text = check_layers.read_source_file(src)
+            text = policy.read_source_file(src)
             self.assertFalse(text.startswith("\ufeff"))
-            violations = check_layers.scan_cpp_text("bench/arm/arm.cc", text)
+            violations = cpp_scan.scan_cpp_text("bench/arm/arm.cc", text)
             self.assertTrue(
                 any(v.kind == "forbidden-include" and v.line == 1
                     for v in violations),
@@ -2529,7 +2529,7 @@ class CheckNodeSourcesTest(unittest.TestCase):
                     link_path: "int ok = 1;\n",
                 }
                 out = io.StringIO()
-                failures = check_layers.run_source_checks(
+                failures = cpp_scan.run_source_checks(
                     sorted(files.keys()),
                     lambda p: files[p],
                     exempt_cli_files={},
@@ -2549,9 +2549,9 @@ class CheckNodeSourcesTest(unittest.TestCase):
                 f.write("int ok = 1;\n")
             file_link = os.path.join(root, "link.h")
             os.symlink(target, file_link)
-            self.assertTrue(check_layers._has_symlink_component(file_link))
+            self.assertTrue(policy._has_symlink_component(file_link))
             with self.assertRaises(OSError):
-                check_layers.read_source_file(file_link)
+                policy.read_source_file(file_link)
 
             real_dir = os.path.join(root, "real_dir")
             os.mkdir(real_dir)
@@ -2562,15 +2562,15 @@ class CheckNodeSourcesTest(unittest.TestCase):
             os.symlink(real_dir, dir_link)
             nested_via_link = os.path.join(dir_link, "arm.cc")
             self.assertTrue(
-                check_layers._has_symlink_component(
+                policy._has_symlink_component(
                     nested_via_link, root=root))
             old_cwd = os.getcwd()
             try:
                 os.chdir(root)
                 self.assertTrue(
-                    check_layers._has_symlink_component("dir_link/arm.cc"))
+                    policy._has_symlink_component("dir_link/arm.cc"))
                 with self.assertRaises(OSError):
-                    check_layers.read_source_file("dir_link/arm.cc")
+                    policy.read_source_file("dir_link/arm.cc")
             finally:
                 os.chdir(old_cwd)
 
@@ -2578,7 +2578,7 @@ class CheckNodeSourcesTest(unittest.TestCase):
         for link_path in ("bench/arm/BUILD", "MODULE.bazel"):
             with self.subTest(mujoco_symlink=link_path):
                 out = io.StringIO()
-                failures = check_layers.run_mujoco_checks(
+                failures = mujoco.run_mujoco_checks(
                     [link_path],
                     lambda p: 'cc_library(name = "ok")\n',
                     out=out,
@@ -2589,10 +2589,10 @@ class CheckNodeSourcesTest(unittest.TestCase):
 
         # Empty git ls-files result fails closed.
         empty_proc = subprocess.CompletedProcess([], 0, stdout="", stderr="")
-        with mock.patch.object(check_layers.subprocess, "run",
+        with mock.patch.object(subprocess, "run",
                                return_value=empty_proc), \
                 self.assertRaises(RuntimeError):
-            check_layers.tracked_files()
+            policy.tracked_files()
 
     # REQ-SAFE-27, REQ-CONTRACT-16: Starlark UCN defines, "".join(VAR), and
     # sysroot/iprefix/iframework/-ansi compiler flags must be refused.
@@ -2701,7 +2701,7 @@ class CheckNodeSourcesTest(unittest.TestCase):
                 "testdata/fixture.cc",
         ):
             with self.subTest(expected_true=path):
-                self.assertTrue(check_layers._is_test_or_fixture_path(path))
+                self.assertTrue(policy._is_test_or_fixture_path(path))
 
         for path in (
                 "bench/arm/arm.cc",
@@ -2714,7 +2714,7 @@ class CheckNodeSourcesTest(unittest.TestCase):
                 "bench/arm/arm_test_helper.cc",
         ):
             with self.subTest(expected_false=path):
-                self.assertFalse(check_layers._is_test_or_fixture_path(path))
+                self.assertFalse(policy._is_test_or_fixture_path(path))
 
     # REQ-SAFE-42, REQ-SAFE-41 (RULES.md 1 & RULES.md 8)
     def test_robot_cpp_refuses_untargeted_outputs_and_target_envelope(self):
@@ -2821,16 +2821,16 @@ class CheckNodeSourcesTest(unittest.TestCase):
             ),
         }
         failures, out = run_sources(
-            cli_files, exempt_cli_files=check_layers.NON_NODE_CLI_FILES)
+            cli_files, exempt_cli_files=policy.NON_NODE_CLI_FILES)
         self.assertEqual(failures, 0, out)
 
         out_default = io.StringIO()
-        default_failures = check_layers.run_source_checks(
+        default_failures = cpp_scan.run_source_checks(
             sorted(cli_files), cli_files.__getitem__, out=out_default)
         self.assertEqual(default_failures, 0, out_default.getvalue())
 
         self.assertEqual(
-            [v for v in check_layers.scan_cpp_text(
+            [v for v in cpp_scan.scan_cpp_text(
                 cli_path, cli_files[cli_path])
              if v.kind != "forbidden-include"],
             [])
@@ -2864,7 +2864,7 @@ TALOS_PY = {
 def run_python(robot_files):
     files = {**TALOS_PY, **robot_files}
     out = io.StringIO()
-    failures = check_layers.run_python_checks(
+    failures = python_scan.run_python_checks(
         sorted(files), files.__getitem__, out=out)
     return failures, out.getvalue()
 
@@ -3874,13 +3874,13 @@ class CheckRobotPythonTest(unittest.TestCase):
         def run_standalone(file_map):
             files = sorted(file_map.keys())
             reader = lambda p: file_map[p]
-            plugins = check_layers.discover_standalone_mujoco_plugin_packages(
+            plugins = mujoco.discover_standalone_mujoco_plugin_packages(
                 files, reader)
             out = io.StringIO()
-            failures = check_layers.run_source_checks(
+            failures = cpp_scan.run_source_checks(
                 files, reader, exempt_cli_files={}, out=out,
                 mujoco_plugin_packages=plugins)
-            failures += check_layers.run_mujoco_checks(
+            failures += mujoco.run_mujoco_checks(
                 files, reader, out=out, mujoco_plugin_packages=plugins)
             return failures, plugins, out.getvalue()
 
@@ -4064,17 +4064,17 @@ class CheckRobotPythonTest(unittest.TestCase):
         # Inside talOS itself (standalone=False -> empty plugin set), even a
         # package shaped like a plugin stays strictly refused.
         out = io.StringIO()
-        non_standalone_failures = check_layers.run_source_checks(
+        non_standalone_failures = cpp_scan.run_source_checks(
             sorted(base_files.keys()), lambda p: base_files[p],
             exempt_cli_files={}, out=out)
-        non_standalone_failures += check_layers.run_mujoco_checks(
+        non_standalone_failures += mujoco.run_mujoco_checks(
             sorted(base_files.keys()), lambda p: base_files[p], out=out)
         self.assertGreaterEqual(non_standalone_failures, 1, out.getvalue())
 
 
 def run_mujoco(file_map):
     out = io.StringIO()
-    failures = check_layers.run_mujoco_checks(
+    failures = mujoco.run_mujoco_checks(
         sorted(file_map.keys()), lambda p: file_map[p], out=out)
     return failures, out.getvalue()
 
@@ -4215,7 +4215,7 @@ class CheckLayerMappingTest(unittest.TestCase):
         ]
         out = io.StringIO()
         self.assertEqual(
-            check_layers.run_layer_mapping_checks(base_files, out=out),
+            policy.run_layer_mapping_checks(base_files, out=out),
             0, out.getvalue())
 
         for name, extra in (
@@ -4226,7 +4226,7 @@ class CheckLayerMappingTest(unittest.TestCase):
                 ("unmapped_outside_root_bazel", "robot_2026/BUILD.bazel")):
             with self.subTest(name=name):
                 out = io.StringIO()
-                failures = check_layers.run_layer_mapping_checks(
+                failures = policy.run_layer_mapping_checks(
                     base_files + [extra], out=out)
                 self.assertGreaterEqual(failures, 1, f"{name}: {out.getvalue()}")
                 self.assertIn(extra, out.getvalue())
@@ -4235,7 +4235,7 @@ class CheckLayerMappingTest(unittest.TestCase):
         standalone = ["BUILD.bazel", "arm/BUILD", "intake/BUILD.bazel"]
         out = io.StringIO()
         self.assertEqual(
-            check_layers.run_layer_mapping_checks(standalone, out=out),
+            policy.run_layer_mapping_checks(standalone, out=out),
             0, out.getvalue())
 
 
@@ -4312,7 +4312,7 @@ def run_public_library_deps(node_build=NODE_BUILD,
               **{f"{key.replace('_', '/', 1)}/BUILD": text
                  for key, text in reached.items()}, **(extra or {})}
     out = io.StringIO()
-    failures = check_layers.run_public_library_deps_checks(
+    failures = public_deps.run_public_library_deps_checks(
         sorted(builds) + ["talOS/node/node.h"], builds.__getitem__, out=out)
     return failures, out.getvalue()
 
@@ -4797,7 +4797,7 @@ def _canonical_standalone_label(label, talos_aliases=("@talos", "@@talos+")):
 def _standalone_matches(label, pattern, talos_aliases=("@talos", "@@talos+")):
     l_repo, l_rest = _canonical_standalone_label(label, talos_aliases)
     p_repo, p_rest = _canonical_standalone_label(
-        check_layers._format_pattern(pattern), talos_aliases)
+        bazel_checks._format_pattern(pattern), talos_aliases)
     if l_repo != p_repo:
         return False
     l_pkg = l_rest.split(":", 1)[0]
@@ -4853,8 +4853,8 @@ class FakeStandaloneBazel:
         samples = {}
         for label in sorted(self.graph):
             generator, _ = self.graph[label]
-            pkg = check_layers._workspace_package(label)
-            if pkg is not None and generator in check_layers.NODE_GENERATORS:
+            pkg = bazel_checks._workspace_package(label)
+            if pkg is not None and generator in policy.NODE_GENERATORS:
                 samples.setdefault(pkg, label)
         return samples
 
@@ -4990,7 +4990,7 @@ def _run_standalone(graph, kinds=None, testonly=None,
         testonly=STANDALONE_TESTONLY if testonly is None else testonly,
         talos_repo=talos_repo,
     )
-    return (check_layers.run_standalone(
+    return (bazel_checks.run_standalone(
         backend, out=out, mujoco_plugin_packages=plugins), out.getvalue())
 
 
@@ -5204,7 +5204,7 @@ class StandaloneBazelLayersTest(unittest.TestCase):
                 ("testonly", "control: standalone nodes depend directly")):
             with self.subTest(blind=blind):
                 out = io.StringIO()
-                failures = check_layers.run_standalone(
+                failures = bazel_checks.run_standalone(
                     BlindStandalone(blind), out=out,
                     mujoco_plugin_packages=STANDALONE_PLUGINS)
                 self.assertGreaterEqual(failures, 1, out.getvalue())
@@ -5213,13 +5213,13 @@ class StandaloneBazelLayersTest(unittest.TestCase):
 
         # render() formats standalone patterns cleanly.
         self.assertEqual(
-            check_layers.render(check_layers.Set(("//...",), rules_only=True)),
+            bazel_checks.render(policy.Set(("//...",), rules_only=True)),
             "kind(rule, //...)")
         self.assertEqual(
-            check_layers.render(check_layers.Set(("//:*",))),
+            bazel_checks.render(policy.Set(("//:*",))),
             "//:*")
         self.assertEqual(
-            check_layers.render(check_layers.Set(
+            bazel_checks.render(policy.Set(
                 ("@talos//talOS/rtms/...", "@@talos+//talOS/events:events"),
                 exclude=("@talos//talOS/node:node",))),
             "(@talos//talOS/rtms/... + @@talos+//talOS/events:events) "
@@ -5231,11 +5231,11 @@ class StandaloneBazelLayersTest(unittest.TestCase):
                 ({"my_talos": "talos+0.1.0"}, "@my_talos"),
                 ({"talos": "talos~0.1.0"}, "@talos")):
             with self.subTest(mapping=mapping):
-                b = check_layers.Bazel(standalone=True)
+                b = bazel_checks.Bazel(standalone=True)
                 proc = subprocess.CompletedProcess(
                     [], 0, stdout=json.dumps(mapping), stderr="")
                 with mock.patch.object(
-                        check_layers.subprocess, "run", return_value=proc):
+                        subprocess, "run", return_value=proc):
                     self.assertEqual(b.talos_repo_prefix(), expected)
 
         for name, side_effect in (
@@ -5254,20 +5254,20 @@ class StandaloneBazelLayersTest(unittest.TestCase):
                                              stderr="")),
                 ("missing_bazel", FileNotFoundError("bazel"))):
             with self.subTest(error=name):
-                b = check_layers.Bazel(standalone=True)
+                b = bazel_checks.Bazel(standalone=True)
                 kwargs = ({"side_effect": side_effect}
                           if isinstance(side_effect, Exception)
                           else {"return_value": side_effect})
                 with mock.patch.object(
-                        check_layers.subprocess, "run", **kwargs), \
-                        mock.patch.object(check_layers.sys, "stderr",
+                        subprocess, "run", **kwargs), \
+                        mock.patch.object(sys, "stderr",
                                           io.StringIO()), \
                         self.assertRaises(RuntimeError):
                     b.talos_repo_prefix()
 
         # Exit-3 classifier must fail closed on @@talos+//, /external/talos+/,
         # custom protected_repos, and errors inside cwd.
-        b = check_layers.Bazel(cwd="/tmp/external/robot", standalone=True)
+        b = bazel_checks.Bazel(cwd="/tmp/external/robot", standalone=True)
         b._protected_repos = ("my_talos", "talos+")
         for name, stderr in (
                 ("canonical_talos_pkg",
@@ -5292,8 +5292,8 @@ class StandaloneBazelLayersTest(unittest.TestCase):
                 proc = subprocess.CompletedProcess(
                     [], 3, stdout="", stderr=stderr)
                 with mock.patch.object(
-                        check_layers.subprocess, "run", return_value=proc), \
-                        mock.patch.object(check_layers.sys, "stderr",
+                        subprocess, "run", return_value=proc), \
+                        mock.patch.object(sys, "stderr",
                                           io.StringIO()), \
                         self.assertRaises(RuntimeError):
                     b.query("deps(//..., 1)")

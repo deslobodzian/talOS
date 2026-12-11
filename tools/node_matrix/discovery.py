@@ -12,10 +12,7 @@ import os
 import re
 import tomllib
 
-if __package__ and "." in __package__:
-    from ..layers import policy as _layers_policy
-else:
-    from layers import policy as _layers_policy
+from ..layers import policy as _layers_policy
 
 from .common import (
     FIXTURE,

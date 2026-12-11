@@ -10,12 +10,8 @@ import ast
 import os
 import re
 
-if __package__ and "." in __package__:
-    from .. import build_ast_eval as _build_ast_eval
-    from ..trace_lib.build_ast import rule_lane as _rule_lane
-else:
-    import build_ast_eval as _build_ast_eval
-    from trace_lib.build_ast import rule_lane as _rule_lane
+from .. import build_ast_eval as _build_ast_eval
+from ..trace_lib.build_ast import rule_lane as _rule_lane
 
 # A test's reviewed reason starts with one of these, the lane of the test
 # the line is for (docs/TESTING.md §9).

@@ -12,10 +12,7 @@ import subprocess
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
-if __package__ and "." in __package__:
-    from ..remote_agent_lib import common as _agent_common
-else:
-    from remote_agent_lib import common as _agent_common
+from ..remote_agent_lib import common as _agent_common
 
 
 # --- Formatting (minimal ANSI bold/red, plain when non-TTY or NO_COLOR) ------

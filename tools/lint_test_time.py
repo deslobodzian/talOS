@@ -17,11 +17,6 @@ organized into cohesive, acyclic modules under `tools/test_time/`:
 - `engine.py`: allowlist and frozen-baseline parsing, shrink-only git merge-base
   ratchet (`frozen_growth`, `base_frozen`), and top-level linting (`lint`).
 
-All public and test-inspected symbols are re-exported from this module so both
-`from tools import lint_test_time` and direct `python3 tools/lint_test_time.py`
-invocations from any working directory (including `python3 -P` and external
-robot repositories invoking it directly) remain 100% compatible.
-
 Exits 1 on any failure, 2 on usage or repository-read errors, 0 when clean.
 """
 
@@ -29,129 +24,17 @@ import os
 import subprocess
 import sys
 
-if __package__:
-    from . import git_workspace as _git_workspace
-    from .test_time import (
-        build_graph as _build_graph,
-        engine as _engine,
-        lex as _lex,
-        scanner as _scanner,
-    )
-else:
-    try:
-        from tools import git_workspace as _git_workspace
-        from tools.test_time import (
-            build_graph as _build_graph,
-            engine as _engine,
-            lex as _lex,
-            scanner as _scanner,
-        )
-    except ModuleNotFoundError as _err:
-        if _err.name not in ("tools", "tools.git_workspace", "tools.test_time"):
-            raise
-        for _candidate in (
-            os.path.dirname(os.path.abspath(__file__)),
-            os.path.dirname(os.path.realpath(__file__)),
-        ):
-            if os.path.isdir(os.path.join(_candidate, "test_time")):
-                if _candidate not in sys.path:
-                    sys.path.insert(0, _candidate)
-                break
-        import git_workspace as _git_workspace
-        from test_time import (
-            build_graph as _build_graph,
-            engine as _engine,
-            lex as _lex,
-            scanner as _scanner,
-        )
+if not __package__:
+    for _base in (os.path.abspath(__file__), os.path.realpath(__file__)):
+        _root = os.path.dirname(os.path.dirname(_base))
+        if os.path.isdir(os.path.join(_root, "tools", "test_time")):
+            if _root not in sys.path:
+                sys.path.insert(0, _root)
+            break
 
-# Comment/string stripping and 1-based line mapping.
-C_COMMENT_SUFFIXES = _lex.C_COMMENT_SUFFIXES
-PY_COMMENT_NAMES = _lex.PY_COMMENT_NAMES
-PY_COMMENT_SUFFIXES = _lex.PY_COMMENT_SUFFIXES
-_copy_quoted = _lex._copy_quoted
-_is_line_continuation = _lex._is_line_continuation
-_line_starts = _lex._line_starts
-_splice_cpp_continuations = _lex._splice_cpp_continuations
-_strip_c_comments = _lex._strip_c_comments
-_strip_c_comments_with_lines = _lex._strip_c_comments_with_lines
-_strip_comments_with_lines = _lex._strip_comments_with_lines
-_strip_hash_comments = _lex._strip_hash_comments
-_strip_hash_comments_with_lines = _lex._strip_hash_comments_with_lines
-strip_comments = _lex.strip_comments
-
-# Path classification, node-package discovery, patterns, and source scanner.
-ALLOWED_KINDS = _scanner.ALLOWED_KINDS
-AUTO_INITIALIZER = _scanner.AUTO_INITIALIZER
-CLOCK_ALIAS = _scanner.CLOCK_ALIAS
-FRAMEWORK_NODE_PACKAGES = _scanner.FRAMEWORK_NODE_PACKAGES
-NODE_CLOCK_ALIAS = _scanner.NODE_CLOCK_ALIAS
-NODE_MACRO = _scanner.NODE_MACRO
-NODE_MACRO_NAMES = _scanner.NODE_MACRO_NAMES
-NODE_ROOTS = _scanner.NODE_ROOTS
-NODE_TIME_PATTERNS = _scanner.NODE_TIME_PATTERNS
-NOT_A_TYPE = _scanner.NOT_A_TYPE
-POLLER_ALIAS = _scanner.POLLER_ALIAS
-PY_NODE_CLOCK_EXTRA = _scanner.PY_NODE_CLOCK_EXTRA
-PY_NODE_IO_PATTERN = _scanner.PY_NODE_IO_PATTERN
-PY_NODE_LOCK_PATTERN = _scanner.PY_NODE_LOCK_PATTERN
-PY_NODE_RANDOM_PATTERN = _scanner.PY_NODE_RANDOM_PATTERN
-REALTIME_LOOP = _scanner.REALTIME_LOOP
-REALTIME_LOOP_ALIAS = _scanner.REALTIME_LOOP_ALIAS
-RETRY_PATTERN = _scanner.RETRY_PATTERN
-ROBOT_CONFIG = _scanner.ROBOT_CONFIG
-RUN_FOR_CALL = _scanner.RUN_FOR_CALL
-SOURCE_SUFFIXES = _scanner.SOURCE_SUFFIXES
-STUDIO_TESTS = _scanner.STUDIO_TESTS
-TEMPLATE_ARGUMENT = _scanner.TEMPLATE_ARGUMENT
-TEST_TIME_PATTERNS = _scanner.TEST_TIME_PATTERNS
-TIME_PATTERNS = _scanner.TIME_PATTERNS
-TS_TIME_PATTERNS = _scanner.TS_TIME_PATTERNS
-_NULL = _scanner._NULL
-_build_declares_node = _scanner._build_declares_node
-in_package = _scanner.in_package
-is_retry_config = _scanner.is_retry_config
-is_studio_test = _scanner.is_studio_test
-is_test_helper = _scanner.is_test_helper
-is_test_source = _scanner.is_test_source
-node_packages = _scanner.node_packages
-realtime_run_for = _scanner.realtime_run_for
-scan = _scanner.scan
-
-# Bazel BUILD AST evaluation, reachability graph, and lane verification.
-BuildGraph = _build_graph.BuildGraph
-DEP_ATTRS = _build_graph.DEP_ATTRS
-INERT_KINDS = _build_graph.INERT_KINDS
-LANES = _build_graph.LANES
-LIBRARY_KINDS = _build_graph.LIBRARY_KINDS
-LISTING_ATTRS = _build_graph.LISTING_ATTRS
-NOT_TEST_KINDS = _build_graph.NOT_TEST_KINDS
-OUTSIDE_BAZEL = _build_graph.OUTSIDE_BAZEL
-Rule = _build_graph.Rule
-Select = _build_graph.Select
-Unknown = _build_graph.Unknown
-WORKFLOWS = _build_graph.WORKFLOWS
-_add = _build_graph._add
-_comprehension = _build_graph._comprehension
-_eval = _build_graph._eval
-_glob = _build_graph._glob
-_is_gradle_test = _build_graph._is_gradle_test
-_label = _build_graph._label
-_label_path = _build_graph._label_path
-_rules_of_build = _build_graph._rules_of_build
-check_lane = _build_graph.check_lane
-claimed_lane = _build_graph.claimed_lane
-test_rule_lanes = _build_graph.test_rule_lanes
-
-# Allowlist/frozen-baseline parsing, merge-base ratchet, and lint engine.
-ALLOWLIST = _engine.ALLOWLIST
-BASELINE = _engine.BASELINE
-FROZEN = _engine.FROZEN
-base_frozen = _engine.base_frozen
-frozen_growth = _engine.frozen_growth
-lint = _engine.lint
-parse_allowlist = _engine.parse_allowlist
-parse_frozen = _engine.parse_frozen
+from tools import git_workspace as _git_workspace
+from tools.test_time.engine import ALLOWLIST, FROZEN, base_frozen, lint
+from tools.test_time.scanner import is_test_helper, is_test_source, scan
 
 
 def tracked_files(root=None):

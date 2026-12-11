@@ -20,56 +20,19 @@ Strictly Python 3.9 stdlib syntax (no tomllib, no match, no runtime `X | Y`).
 """
 
 import os
-import shutil
-import subprocess
 import sys
-import types
-from typing import Any, Dict, List, Optional, Tuple
+from typing import List, Tuple
 
-if __package__:
-    from . import remote_agent_lib as _lib_pkg
-    from .remote_agent_lib import (
-        common as _common,
-        host as _host,
-        items as _items,
-        lifecycle as _lifecycle,
-        network_tx as _network_tx,
-        parsers as _parsers,
-        runtime as _runtime,
-    )
-else:
-    try:
-        from tools import remote_agent_lib as _lib_pkg
-        from tools.remote_agent_lib import (
-            common as _common,
-            host as _host,
-            items as _items,
-            lifecycle as _lifecycle,
-            network_tx as _network_tx,
-            parsers as _parsers,
-            runtime as _runtime,
-        )
-    except ModuleNotFoundError as _err:
-        if _err.name not in ("tools", "tools.remote_agent_lib"):
-            raise
-        for _candidate in (
-            os.path.dirname(os.path.abspath(__file__)),
-            os.path.dirname(os.path.realpath(__file__)),
-        ):
-            if os.path.isdir(os.path.join(_candidate, "remote_agent_lib")):
-                if _candidate not in sys.path:
-                    sys.path.insert(0, _candidate)
-                break
-        import remote_agent_lib as _lib_pkg
-        from remote_agent_lib import (
-            common as _common,
-            host as _host,
-            items as _items,
-            lifecycle as _lifecycle,
-            network_tx as _network_tx,
-            parsers as _parsers,
-            runtime as _runtime,
-        )
+if not __package__:
+    for _base in (os.path.abspath(__file__), os.path.realpath(__file__)):
+        _root = os.path.dirname(os.path.dirname(_base))
+        if os.path.isdir(os.path.join(_root, "tools", "remote_agent_lib")):
+            if _root not in sys.path:
+                sys.path.insert(0, _root)
+            break
+
+from tools import remote_agent_lib as _lib_pkg
+from tools.remote_agent_lib import common as _common, runtime as _runtime
 
 
 # --- Standalone plain-text single-file payload assembly ----------------------
@@ -184,184 +147,7 @@ def build_standalone_source() -> str:
 
 
 _common._STANDALONE_SOURCE_BUILDER = build_standalone_source
-
-
-# --- Re-exports with facade setattr propagation for unit-test patching -------
-
-_MODULE_EXPORTS: Tuple[Tuple[types.ModuleType, Tuple[str, ...]], ...] = (
-    (_common, (
-        "HOSTNAME_RE",
-        "IFACE_RE",
-        "PMSET_EXTRA_TARGETS",
-        "REPO_NAME_RE",
-        "SAFE_ID_RE",
-        "SAFE_PATH_RE",
-        "SU_PREFS",
-        "SU_RECOMMENDED_OFF",
-        "SU_REQUIRED_OFF",
-        "TARGET_RE",
-        "TX_ID_RE",
-        "USER_RE",
-        "_IN_MEMORY_AGENT_SOURCE",
-        "_USER_OP_STDIN_LOADER",
-        "_ensure_no_symlink_components_under",
-        "_force_writable",
-        "_open_dir_nofollow",
-        "_resolve_home_rel",
-        "_stat_in_dir_nofollow",
-        "_with_brew_path",
-        "fetch_json",
-        "get_standalone_source",
-        "log",
-        "parse_bundle_manifest",
-        "run_cmd",
-        "validate_hostname",
-        "validate_interface",
-        "validate_ipv4_host",
-        "validate_netmask",
-        "validate_node_name",
-        "validate_prefix",
-        "validate_repo_name",
-        "validate_session_id",
-        "validate_target",
-        "validate_user",
-    )),
-    (_parsers, (
-        "parse_bluetooth_profiler",
-        "parse_df_free_gib",
-        "parse_hardware_ports",
-        "parse_launchctl_print",
-        "parse_macos_version",
-        "parse_network_services",
-        "parse_networksetup_getinfo",
-        "parse_pmset_g",
-    )),
-    (_host, (
-        "_need_privilege_drop",
-        "_run_as_dropped_user_op",
-        "_service_and_live_status",
-        "current_user_name",
-        "detect_service_state",
-        "host_arch",
-        "host_os",
-        "newest_disk_manifest",
-        "resolve_robot_user",
-        "run_as_user",
-        "run_deploy_boot_check",
-        "snapshot_session",
-        "user_gid",
-        "user_home_dir",
-        "user_primary_group",
-        "user_uid",
-    )),
-    (_items, (
-        "Item",
-        "LINUX_ITEMS",
-        "MACOS_ITEMS",
-        "_apply_authorized_key",
-        "_apply_authorized_key_local",
-        "_apply_storage",
-        "_item_res",
-        "_linux_build_ctx",
-        "_linux_probe_account",
-        "_linux_probe_platform",
-        "_linux_probe_ssh_keys",
-        "_linux_unmanaged",
-        "_mac_apply_apfs_bg",
-        "_mac_apply_pmset",
-        "_mac_apply_radios",
-        "_mac_apply_software_update",
-        "_mac_apply_user_prefs",
-        "_mac_probe_account",
-        "_mac_probe_apfs_bg",
-        "_mac_probe_cameras",
-        "_mac_probe_clt",
-        "_mac_probe_firewall",
-        "_mac_probe_hostname",
-        "_mac_probe_network",
-        "_mac_probe_platform",
-        "_mac_probe_pmset_extra",
-        "_mac_probe_radios",
-        "_mac_probe_software_update",
-        "_mac_probe_ssh",
-        "_mac_probe_user_prefs",
-        "_probe_boot_check",
-        "_probe_build_host",
-        "_probe_disk",
-        "_probe_storage",
-        "_wifi_ssh_is_active",
-        "build_macos_ctx",
-        "verb_apply",
-        "verb_probe",
-    )),
-    (_network_tx, (
-        "NET_RECOVER_AGENT",
-        "NET_TX_DIR",
-        "_clean_net_placeholder",
-        "_cleanup_tx_files",
-        "_ensure_secure_net_tx_dir",
-        "_net_ack_dir",
-        "_net_ack_path",
-        "_net_recover_agent_path",
-        "_net_tx_path",
-        "_open_verified_net_ack_dir",
-        "_read_and_validate_tx_token",
-        "_restore_network_state",
-        "_run_commit_network",
-        "_run_rollback_timer",
-        "_setmanual_argv",
-        "_stage_net_recover_agent",
-        "_tx_is_confirmed",
-        "_validate_prev_host",
-        "_validate_prev_hostname_value",
-        "_validate_prev_net",
-        "_write_net_ack_local",
-        "verb_apply_network",
-        "verb_confirm_network",
-    )),
-    (_lifecycle, (
-        "_check_gate_allowed",
-        "_dir_size_bytes",
-        "evaluate_safety_gate",
-        "verb_clean",
-        "verb_gate_and_restart",
-        "verb_install",
-        "verb_list_sessions",
-        "verb_logs",
-        "verb_qualify",
-        "verb_remote_build",
-        "verb_rollback",
-        "verb_setup_build_host",
-        "verb_verify_session",
-    )),
-    (_runtime, (
-        "VERBS",
-        "_handle_user_op_cli",
-        "_handle_user_op_json",
-        "main",
-        "run_stdin_framed",
-    )),
-)
-
-_SYMBOL_OWNER: Dict[str, types.ModuleType] = {}
-for _mod, _names in _MODULE_EXPORTS:
-    for _name in _names:
-        globals()[_name] = getattr(_mod, _name)
-        _SYMBOL_OWNER[_name] = _mod
-
-
-class _SyncedFacadeModule(types.ModuleType):
-    """Propagates attribute patches on `tools.remote_agent` to the owning submodule."""
-
-    def __setattr__(self, name: str, value: Any) -> None:
-        owner = _SYMBOL_OWNER.get(name)
-        if owner is not None:
-            setattr(owner, name, value)
-        super().__setattr__(name, value)
-
-
-if __name__ in sys.modules:
-    sys.modules[__name__].__class__ = _SyncedFacadeModule
+main = _runtime.main
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ from unittest import mock
 
 from tools import check_node_matrix
 from tools import new_subsystem
+from tools.node_matrix import common, discovery, matrix
 
 # Every archetype //tools:new_subsystem generates, with its matrix role.
 SCAFFOLDS = (("gripper", "cpp", "velocity", False, "actuator"),
@@ -52,9 +53,9 @@ def observer_case(text, files=(), lang="cpp", case=1):
             os.makedirs(os.path.dirname(full), exist_ok=True)
             with open(full, "w", encoding="utf-8") as f:
                 f.write(content)
-        _, result = check_node_matrix.check(
+        _, result = matrix.check(
             text, lang, "observer", path=os.path.join(workspace, test),
-            sources=check_node_matrix.Sources(workspace))
+            sources=matrix.Sources(workspace))
     return result[case][0]
 
 
@@ -65,8 +66,8 @@ class CheckNodeMatrixTest(unittest.TestCase):
         for name, lang, kind, raw, role in SCAFFOLDS:
             with self.subTest(name):
                 test, sources = scaffold(name, lang, kind, raw)
-                self.assertEqual(check_node_matrix.infer_role(sources), role)
-                _, result = check_node_matrix.check(test, lang, role)
+                self.assertEqual(discovery.infer_role(sources), role)
+                _, result = matrix.check(test, lang, role)
                 self.assertEqual(missing(result), {})
 
     def test_a_scaffold_without_case_11_fails(self):
@@ -80,7 +81,7 @@ class CheckNodeMatrixTest(unittest.TestCase):
                 case_11 = ("EarlierGenerationTargetIsIgnored" if lang == "cpp"
                            else "test_earlier_generation_target_is_ignored")
                 self.assertIn(case_11, test)
-                _, result = check_node_matrix.check(
+                _, result = matrix.check(
                     test.replace(case_11, "Renamed"), lang, role)
                 self.assertEqual(missing(result), {11: case_11})
 
@@ -110,13 +111,13 @@ class CheckNodeMatrixTest(unittest.TestCase):
                 (['Elevator = talos.cpp_node("lib.so", "elevator")\n'],
                  "hosted")):
             with self.subTest(role=role, sources=sources):
-                self.assertEqual(check_node_matrix.infer_role(sources), role)
+                self.assertEqual(discovery.infer_role(sources), role)
 
     def test_a_role_override_needs_a_reason(self):
-        with self.assertRaises(check_node_matrix.MatrixError):
-            check_node_matrix.check("// matrix: role producer\n", "cpp",
+        with self.assertRaises(common.MatrixError):
+            matrix.check("// matrix: role producer\n", "cpp",
                                     "observer")
-        role, result = check_node_matrix.check(
+        role, result = matrix.check(
             "// matrix: role producer (sends through a helper)\n", "cpp",
             "observer")
         self.assertEqual(role, "producer")
@@ -125,32 +126,32 @@ class CheckNodeMatrixTest(unittest.TestCase):
     def test_an_actuator_cannot_be_overridden_to_another_role(self):
         for override in ("observer", "producer", "hosted"):
             with self.subTest(override), self.assertRaises(
-                    check_node_matrix.MatrixError):
-                check_node_matrix.check(
+                    common.MatrixError):
+                matrix.check(
                     f"// matrix: role {override} (fewer cases)\n", "cpp",
                     "actuator")
 
     def test_hosted_is_refused_in_a_file_that_defines_tests(self):
-        with self.assertRaises(check_node_matrix.MatrixError):
-            check_node_matrix.check(
+        with self.assertRaises(common.MatrixError):
+            matrix.check(
                 "# matrix: role hosted (wraps a C++ node)\n"
                 "    def test_publishes(self):\n", "py", "observer")
 
     def test_a_directive_inside_a_string_is_not_read(self):
-        _, result = check_node_matrix.check(
+        _, result = matrix.check(
             'kText = "// matrix: n/a 9 (quoted)";\n', "cpp", "observer")
         self.assertIn(9, missing(result))
 
     def test_not_applicable_needs_a_reason(self):
-        names = check_node_matrix.CASES["observer"]
+        names = common.CASES["observer"]
         body = "".join(f"TEST(T, {names[case]}) {ASSERTS}\n"
                        for case in (1, 3))
-        _, result = check_node_matrix.check(
+        _, result = matrix.check(
             body + "// matrix: n/a 9, 12 (reads no parameters)\n", "cpp",
             "observer")
         self.assertEqual(result[9], ("n/a", "reads no parameters"))
         self.assertEqual(missing(result), {})
-        _, result = check_node_matrix.check(
+        _, result = matrix.check(
             body + "// matrix: n/a 9, 12\n", "cpp", "observer")
         self.assertEqual(sorted(missing(result)), [9, 12])
 
@@ -173,7 +174,7 @@ class CheckNodeMatrixTest(unittest.TestCase):
         def sibling(files):
             return files.get
 
-        _, result = check_node_matrix.check(
+        _, result = matrix.check(
             claim + run, "py", "actuator", sibling({"node_test.cc": cpp}))
         self.assertEqual(result[3][0], "parity")
         # A test's own scenario is the one its call runs.
@@ -181,7 +182,7 @@ class CheckNodeMatrixTest(unittest.TestCase):
             "    parity.assert_same",
             '    SCENARIO = [("stale lane", wait(0.2))]\n'
             "    parity.assert_same")
-        _, result = check_node_matrix.check(
+        _, result = matrix.check(
             claim + local, "py", "actuator", sibling({"node_test.cc": cpp}))
         self.assertEqual(result[3][0], "parity")
         # A second run on a scenario built from the first (the same steps at
@@ -190,7 +191,7 @@ class CheckNodeMatrixTest(unittest.TestCase):
             "def test_parity_slow():\n"
             "    slow = [(name, *a, wait(0.01)) for name, *a in SCENARIO]\n"
             "    parity.assert_same_behaviour(Cpp, Py, SLOW, \"arm\", slow)\n")
-        _, result = check_node_matrix.check(
+        _, result = matrix.check(
             claim + derived, "py", "actuator", sibling({"node_test.cc": cpp}))
         self.assertEqual(result[3][0], "parity")
         for why, text, files in (
@@ -244,8 +245,8 @@ class CheckNodeMatrixTest(unittest.TestCase):
                                      "def run(SCENARIO):"),
                  {"node_test.cc": cpp})):
             with self.subTest(why), self.assertRaisesRegex(
-                    check_node_matrix.MatrixError, r"parity [39]:"):
-                check_node_matrix.check(text, "py", "actuator",
+                    common.MatrixError, r"parity [39]:"):
+                matrix.check(text, "py", "actuator",
                                         sibling(files))
 
     def test_finds_node_packages_and_the_nodes_a_manifest_launches(self):
@@ -266,7 +267,7 @@ class CheckNodeMatrixTest(unittest.TestCase):
                           encoding="utf-8") as f:
                     f.write(text)
             self.assertEqual(
-                check_node_matrix.targets(root, ["bot"]),
+                discovery.targets(root, ["bot"]),
                 [(os.path.join(root, "bot", "arm"), "actuator"),
                  (os.path.join(root, "lib", "teleop", "node_test.cc"),
                   "producer")])
@@ -298,7 +299,7 @@ class CheckNodeMatrixTest(unittest.TestCase):
                           encoding="utf-8") as f:
                     f.write(build)
             self.assertEqual(
-                check_node_matrix.targets(root, ["bot"]),
+                discovery.targets(root, ["bot"]),
                 [(os.path.join(root, "bot", name), role) for name, role in (
                     ("explicit", "observer"), ("fixture", "fixture"),
                     ("mixed", "observer"), ("nested", "observer"))])
@@ -348,7 +349,7 @@ class CheckNodeMatrixTest(unittest.TestCase):
                           encoding="utf-8") as f:
                     f.write(build)
             self.assertEqual(
-                check_node_matrix.targets(root, ["bot"]),
+                discovery.targets(root, ["bot"]),
                 [(os.path.join(root, "bot", name), "observer")
                  for name in ("aliased_load", "escaped_backslash",
                               "triple_quote")])
@@ -358,8 +359,8 @@ class CheckNodeMatrixTest(unittest.TestCase):
             with open(os.path.join(root, "broken", "BUILD"), "w",
                       encoding="utf-8") as f:
                 f.write('talos_cc_node(name = "node",\n')
-            with self.assertRaises(check_node_matrix.MatrixError):
-                check_node_matrix.targets(root, ["broken"])
+            with self.assertRaises(common.MatrixError):
+                discovery.targets(root, ["broken"])
             err = io.StringIO()
             with mock.patch.dict(os.environ,
                                  {"BUILD_WORKSPACE_DIRECTORY": root}), \
@@ -371,7 +372,7 @@ class CheckNodeMatrixTest(unittest.TestCase):
         # CI runs the lint over a baseline of the cases missing today,
         # which may only shrink: an unlisted missing case fails,
         # and so does a listed case that is present or a path that is gone.
-        names = check_node_matrix.CASES["actuator"]
+        names = common.CASES["actuator"]
         body = "".join(f"TEST(Arm, {names[case]}) {ASSERTS}\n"
                        for case in range(1, 11))
         with tempfile.TemporaryDirectory() as root:
@@ -415,7 +416,7 @@ class CheckNodeMatrixTest(unittest.TestCase):
             "TEST(Obs, StaleInputClearsValidity) { EXPECT_TRUE(Ok()); }\n"
             ')";\n'
         )
-        _, result = check_node_matrix.check(cpp_commented, "cpp", "observer")
+        _, result = matrix.check(cpp_commented, "cpp", "observer")
         self.assertIn(1, missing(result))
         self.assertIn(3, missing(result))
 
@@ -426,8 +427,8 @@ class CheckNodeMatrixTest(unittest.TestCase):
             'def test_parity():\n'
             '    parity.assert_same_behaviour(Cpp, Py, CONFIG, "arm", SCENARIO)\n'
         )
-        with self.assertRaisesRegex(check_node_matrix.MatrixError, r"parity 3:"):
-            check_node_matrix.check(
+        with self.assertRaisesRegex(common.MatrixError, r"parity 3:"):
+            matrix.check(
                 claim + run, "py", "actuator",
                 lambda name: (
                     f"/*\nTEST_F(ArmTest, StaleLaneGoesNeutral) {ASSERTS}\n"
@@ -451,7 +452,7 @@ class CheckNodeMatrixTest(unittest.TestCase):
             '    def test_bad_parameter_fails_construction(self):\n'
             '        self.skipTest("later")\n'
         )
-        _, result = check_node_matrix.check(py_skipped, "py", "observer")
+        _, result = matrix.check(py_skipped, "py", "observer")
         self.assertEqual(sorted(missing(result)), [1, 3, 9])
 
         # A Python actuator importing talos or talos.devices under an alias
@@ -461,7 +462,7 @@ class CheckNodeMatrixTest(unittest.TestCase):
             "import talos.devices as dev\nm = dev.PwmOutput(node, 'p')\n",
         ):
             with self.subTest(src=src):
-                self.assertEqual(check_node_matrix.infer_role([src]), "actuator")
+                self.assertEqual(discovery.infer_role([src]), "actuator")
 
     # REQ-SAFE-38: a leading UTF-8 BOM in a Python node source must not
     # downgrade an actuator to observer or break file reads.
@@ -472,7 +473,7 @@ class CheckNodeMatrixTest(unittest.TestCase):
             "\ufefffrom talos.devices import (\n    PwmOutput,\n)\n",
         ):
             with self.subTest(src=src):
-                self.assertEqual(check_node_matrix.infer_role([src]), "actuator")
+                self.assertEqual(discovery.infer_role([src]), "actuator")
 
         # Disk read via read() / targets() strips raw UTF-8 BOM bytes.
         with tempfile.TemporaryDirectory(
@@ -484,7 +485,7 @@ class CheckNodeMatrixTest(unittest.TestCase):
             with open(os.path.join(pkg, "arm.py"), "wb") as f:
                 f.write(b"\xef\xbb\xbffrom talos import Motor\n")
             self.assertEqual(
-                check_node_matrix.targets(root, ["bot"]),
+                discovery.targets(root, ["bot"]),
                 [(pkg, "actuator")])
 
     # REQ-SAFE-36, REQ-SAFE-37, REQ-SAFE-38, REQ-CONTRACT-14
@@ -502,7 +503,7 @@ class CheckNodeMatrixTest(unittest.TestCase):
             "\ufefffrom talos.mechanisms import PositionMechanism\n",
         ):
             with self.subTest(src=src):
-                self.assertEqual(check_node_matrix.infer_role([src]), "actuator")
+                self.assertEqual(discovery.infer_role([src]), "actuator")
 
     # REQ-CONTRACT-14
     def test_raise_skip_test_counts_as_skipped_in_tests_and_parity(self):
@@ -520,7 +521,7 @@ class CheckNodeMatrixTest(unittest.TestCase):
             "    def test_bad_parameter_fails_construction(self):\n"
             "        raise SkipTest\n"
         )
-        _, result = check_node_matrix.check(py_raised, "py", "observer")
+        _, result = matrix.check(py_raised, "py", "observer")
         self.assertEqual(sorted(missing(result)), [1, 3, 9])
 
         cpp = "TEST_F(ArmTest, StaleLaneGoesNeutral) { EXPECT_TRUE(Ok()); }\n"
@@ -538,8 +539,8 @@ class CheckNodeMatrixTest(unittest.TestCase):
             "raise SkipTest",
         ):
             with self.subTest(skip_stmt=skip_stmt), self.assertRaisesRegex(
-                    check_node_matrix.MatrixError, r"parity 3:"):
-                check_node_matrix.check(
+                    common.MatrixError, r"parity 3:"):
+                matrix.check(
                     claim + base_run.format(skip_stmt=skip_stmt),
                     "py",
                     "actuator",
@@ -551,7 +552,7 @@ class CheckNodeMatrixTest(unittest.TestCase):
     # sources spell the device, so it needs all twelve cases, not the
     # observer's four.
     def test_a_config_that_owns_an_output_makes_the_node_an_actuator(self):
-        names = check_node_matrix.CASES["observer"]
+        names = common.CASES["observer"]
         observer_cases = "".join(f"TEST(Arm, {name}) {ASSERTS}\n"
                                  for name in names.values())
         manifest = ('[[subsystems]]\nname = "arm"\n'
@@ -584,10 +585,10 @@ class CheckNodeMatrixTest(unittest.TestCase):
                               encoding="utf-8") as f:
                         f.write(text)
                 test = os.path.join(root, "bot", "arm", "node_test.cc")
-                self.assertEqual(check_node_matrix.targets(root, ["bot"]),
+                self.assertEqual(discovery.targets(root, ["bot"]),
                                  [(test, role)])
                 self.assertEqual(
-                    check_node_matrix.targets(root, ["bot/arm/node_test.cc"]),
+                    discovery.targets(root, ["bot/arm/node_test.cc"]),
                     [(test, role)])
                 with mock.patch.dict(os.environ,
                                      {"BUILD_WORKSPACE_DIRECTORY": root}), \
@@ -602,7 +603,7 @@ class CheckNodeMatrixTest(unittest.TestCase):
     # names the node, a subsystem whose effective config owns a motor makes
     # that node an actuator.
     def test_the_node_is_resolved_the_way_config_load_resolves_it(self):
-        names = check_node_matrix.CASES["observer"]
+        names = common.CASES["observer"]
         observer_cases = "".join(f"TEST(Arm, {name}) {ASSERTS}\n"
                                  for name in names.values())
         node = 'node = "//bot/arm:node"\n'
@@ -657,7 +658,7 @@ class CheckNodeMatrixTest(unittest.TestCase):
                               encoding="utf-8") as f:
                         f.write(text)
                 test = os.path.join(root, "bot", "arm", "node_test.cc")
-                self.assertEqual(check_node_matrix.targets(root, ["bot/arm"]),
+                self.assertEqual(discovery.targets(root, ["bot/arm"]),
                                  [(test, "actuator")])
 
     # REQ-SAFE-07: a C++ matrix test that skips before it asserts anything
@@ -665,7 +666,7 @@ class CheckNodeMatrixTest(unittest.TestCase):
     # only under a condition, or a case declared n/a with its reason,
     # stands.
     def test_a_cpp_test_that_always_skips_counts_as_missing(self):
-        names = check_node_matrix.CASES["observer"]
+        names = common.CASES["observer"]
         rest = "".join(f"TEST(Obs, {names[case]}) {ASSERTS}\n"
                        for case in (3, 9))
         for first, expected in (
@@ -677,7 +678,7 @@ class CheckNodeMatrixTest(unittest.TestCase):
                  "  if (!Supported()) GTEST_SKIP();\n"
                  "  EXPECT_TRUE(Run());\n}\n", [1])):
             with self.subTest(first=first):
-                _, result = check_node_matrix.check(first + rest, "cpp",
+                _, result = matrix.check(first + rest, "cpp",
                                                     "observer")
                 self.assertEqual(sorted(missing(result)), expected)
 
@@ -691,7 +692,7 @@ class CheckNodeMatrixTest(unittest.TestCase):
                 "  Enable();\n  GTEST_SKIP() << \"later\";\n"
                 "  EXPECT_TRUE(Ok());\n}\n"):
             with self.subTest(first=first):
-                _, result = check_node_matrix.check(first + rest, "cpp",
+                _, result = matrix.check(first + rest, "cpp",
                                                     "observer")
                 self.assertEqual(sorted(missing(result)), [1, 9, 12])
 
@@ -772,7 +773,7 @@ class CheckNodeMatrixTest(unittest.TestCase):
                  f"TEST(Obs, {case}) {{ if (!Ok()) {{ return; }}\n"
                  "  EXPECT_TRUE(Ok()); }", True)):
             with self.subTest(why):
-                _, result = check_node_matrix.check(text + "\n" + rest,
+                _, result = matrix.check(text + "\n" + rest,
                                                     "cpp", "observer")
                 self.assertEqual(1 not in missing(result), counts)
 
@@ -806,13 +807,13 @@ class CheckNodeMatrixTest(unittest.TestCase):
                 text = (head + "class ObsTest(unittest.TestCase):\n"
                         "    def test_publishes_from_a_live_input(self):\n"
                         + body)
-                _, result = check_node_matrix.check(text, "py", "observer")
+                _, result = matrix.check(text, "py", "observer")
                 self.assertEqual(1 not in missing(result), counts)
         set_up = (head + "class ObsTest(unittest.TestCase):\n"
                   "    def setUp(self):\n        later(self)\n"
                   "    def test_publishes_from_a_live_input(self):\n"
                   "        assert True\n")
-        _, result = check_node_matrix.check(set_up, "py", "observer")
+        _, result = matrix.check(set_up, "py", "observer")
         self.assertIn(1, missing(result))
 
     # REQ-SAFE-07: a C++ case whose assertions are in a helper of another
@@ -1267,7 +1268,7 @@ class CheckNodeMatrixTest(unittest.TestCase):
                  f"#ifdef __linux__\n#if 1\n{case}#endif\n#else\n"
                  f"{case}#endif\n", True)):
             with self.subTest(why):
-                _, result = check_node_matrix.check(text, "cpp", "observer")
+                _, result = matrix.check(text, "cpp", "observer")
                 self.assertEqual(result[1][0] == "present", counts)
 
     # REQ-SAFE-07, read as tools/trace.py reads run-time skips (REQ-DEV-45):
@@ -1302,7 +1303,7 @@ class CheckNodeMatrixTest(unittest.TestCase):
             for case, name in ((1, "PublishesFromALiveInput"),
                                (12, "UpdateDoesNotAllocate")):
                 with self.subTest(why, case=case):
-                    _, result = check_node_matrix.check(
+                    _, result = matrix.check(
                         f"{head}TEST(Obs, {name}) {{\n{body}"
                         "  EXPECT_TRUE(Ok());\n}\n", "cpp", "observer")
                     expected = ("missing" if status == "may skip"
@@ -1310,7 +1311,7 @@ class CheckNodeMatrixTest(unittest.TestCase):
                     self.assertEqual(result[case][0], expected)
         # A skip after the assertions: they ran, but the case reports
         # skipped, so it counts as never run (as trace.py reads it).
-        _, result = check_node_matrix.check(
+        _, result = matrix.check(
             "TEST(Obs, PublishesFromALiveInput) {\n  EXPECT_TRUE(Ok());\n"
             "  GTEST_SKIP();\n}\n", "cpp", "observer")
         self.assertIn(1, missing(result))

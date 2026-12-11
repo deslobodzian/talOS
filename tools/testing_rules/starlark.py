@@ -9,10 +9,7 @@ statement-order BUILD walker with `load(...)` and test-rule alias tracking
 
 import ast
 
-if __package__ and "." in __package__:
-    from .. import build_ast_eval as _build_ast_eval
-else:
-    import build_ast_eval as _build_ast_eval
+from .. import build_ast_eval as _build_ast_eval
 
 from .common import CC_TEST_RULES, KNOWN_TEST_RULES, SIM_TEST_RULES
 

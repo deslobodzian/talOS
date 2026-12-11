@@ -8,10 +8,6 @@ Implementation is split into cohesive, acyclic modules under
   link, and hardware state/socket counters.
 - `analysis.py`: full session analysis (`analyze`) and `--strict` failure checks.
 - `render.py`: Markdown report rendering.
-
-All public and test-inspected symbols are re-exported here so Bazel `py_binary`,
-`from talOS.launcher import session_report`, `stop_paths.py`, and
-`importlib.util.spec_from_file_location` (`sim_check.py`) remain 100% compatible.
 """
 
 import argparse
@@ -23,104 +19,28 @@ import sys
 
 from python.runfiles import runfiles
 
-if __package__:
-    from .session_report_lib import (
-        analysis as _analysis,
-        metrics as _metrics,
-        records as _records,
-        render as _render,
-    )
-else:
-    try:
-        from talOS.launcher.session_report_lib import (
-            analysis as _analysis,
-            metrics as _metrics,
-            records as _records,
-            render as _render,
-        )
-    except ModuleNotFoundError as _err:
-        if _err.name not in ("talOS", "talOS.launcher",
-                             "talOS.launcher.session_report_lib"):
-            raise
-        for _candidate in (
-            os.path.dirname(os.path.abspath(__file__)),
-            os.path.dirname(os.path.realpath(__file__)),
-        ):
-            if os.path.isdir(os.path.join(_candidate, "session_report_lib")):
-                if _candidate not in sys.path:
-                    sys.path.insert(0, _candidate)
-                break
-        from session_report_lib import (
-            analysis as _analysis,
-            metrics as _metrics,
-            records as _records,
-            render as _render,
-        )
+if not __package__:
+    for _base in (os.path.abspath(__file__), os.path.realpath(__file__)):
+        _root = os.path.dirname(os.path.dirname(os.path.dirname(_base)))
+        if os.path.isdir(os.path.join(_root, "talOS", "launcher", "session_report_lib")):
+            if _root not in sys.path:
+                sys.path.insert(0, _root)
+            break
 
-# Records, manifest, parsing, completeness, and gap utilities.
-ACTUATION_TIERS = _records.ACTUATION_TIERS
-DAMAGED_LOG = _records.DAMAGED_LOG
-DELIVERY_COUNTERS = _records.DELIVERY_COUNTERS
-ENVELOPE_HEADER = _records.ENVELOPE_HEADER
-HARDWARE_NOT_DECODED = _records.HARDWARE_NOT_DECODED
-HARDWARE_PROTOCOL_DISAGREES = _records.HARDWARE_PROTOCOL_DISAGREES
-LAUNCHER_DROPS = _records.LAUNCHER_DROPS
-MAX_TOPIC_BYTES = _records.MAX_TOPIC_BYTES
-STRICT_DELIVERY = _records.STRICT_DELIVERY
-TARGET_AGE_LIMIT_MS = _records.TARGET_AGE_LIMIT_MS
-_FIELD_KEY = _records._FIELD_KEY
-_MAX_DECODED_DEPTH = _records._MAX_DECODED_DEPTH
-_SCALAR_VALUE = _records._SCALAR_VALUE
-_SEGMENT = _records._SEGMENT
-_TARGET_LANE = _records._TARGET_LANE
-_parse_decoded_struct = _records._parse_decoded_struct
-_parse_decoded_value = _records._parse_decoded_value
-_parse_scalar_token = _records._parse_scalar_token
-_reject_non_finite_json = _records._reject_non_finite_json
-across_gap = _records.across_gap
-delivery_count = _records.delivery_count
-delivery_issues = _records.delivery_issues
-delivery_summary = _records.delivery_summary
-gap_issue = _records.gap_issue
-is_target_lane = _records.is_target_lane
-launcher_drops = _records.launcher_drops
-load_manifest = _records.load_manifest
-log_gaps = _records.log_gaps
-lost_spans = _records.lost_spans
-missing_logs = _records.missing_logs
-realtime_issue = _records.realtime_issue
-realtime_summary = _records.realtime_summary
-recorded_bound = _records.recorded_bound
-scalars = _records.scalars
-stats = _records.stats
-status_scalars = _records.status_scalars
-stream = _records.stream
-
-# Single-clock latency joins, alerts, controller link, and hardware counters.
-BRIDGE_SOCKET_COUNTERS = _metrics.BRIDGE_SOCKET_COUNTERS
-UNKNOWN_AGE_US = _metrics.UNKNOWN_AGE_US
-alert_summary = _metrics.alert_summary
-bridge_socket_counters = _metrics.bridge_socket_counters
-clock_drift_ppm = _metrics.clock_drift_ppm
-controller_link = _metrics.controller_link
-dispatches = _metrics.dispatches
-driver_station_to_command = _metrics.driver_station_to_command
-driver_station_to_lane = _metrics.driver_station_to_lane
-feedback_age = _metrics.feedback_age
-observations = _metrics.observations
-request_to_command = _metrics.request_to_command
-state_sequence_gaps = _metrics.state_sequence_gaps
-state_to_request = _metrics.state_to_request
-
-# Full report synthesis and strict verdict evaluation.
-analyze = _analysis.analyze
-strict_failures = _analysis.strict_failures
-
-# Markdown rendering.
-LATENCY_ROWS = _render.LATENCY_ROWS
-latency_lines = _render.latency_lines
-markdown = _render.markdown
-stats_row = _render.stats_row
+from talOS.launcher.session_report_lib.analysis import analyze, strict_failures
+from talOS.launcher.session_report_lib.metrics import controller_link
+from talOS.launcher.session_report_lib.records import (
+    DAMAGED_LOG,
+    HARDWARE_NOT_DECODED,
+    HARDWARE_PROTOCOL_DISAGREES,
+    TARGET_AGE_LIMIT_MS,
+    _reject_non_finite_json,
+    launcher_drops,
+    load_manifest,
+    missing_logs,
+    stream,
+)
+from talOS.launcher.session_report_lib.render import markdown
 
 
 def log_dump_path():

@@ -6,9 +6,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest import mock
 
 from tools import lint_test_time
+from tools.test_time import build_graph, engine, scanner
 
 # Built by concatenation so this file holds no hit of its own.
 SLEEP = "std::this_thread::sleep" + "_for(1ms);\n"
@@ -121,10 +121,10 @@ def lint(files, allowlist="", frozen=None):
     tree's frozen baseline file (none by default)."""
     out = io.StringIO()
     if frozen is not None:
-        files = {**files, lint_test_time.FROZEN: "".join(
+        files = {**files, engine.FROZEN: "".join(
             f"{path} {kind} {count}\n"
             for (path, kind), count in frozen.items())}
-    failures = lint_test_time.lint(sorted(files), files.get, allowlist, out)
+    failures = engine.lint(sorted(files), files.get, allowlist, out)
     return failures, out.getvalue()
 
 
@@ -309,7 +309,7 @@ class LintTestTimeTest(unittest.TestCase):
                  "tools/BUILD": ('py_test(\n    name = "probe_test",\n'
                                  '    srcs = ["probe.py", "probe_test.py"],\n'
                                  '    main = "probe_test.py",\n)\n')}
-        owned = lint_test_time.test_rule_lanes(sorted(files), files.get)
+        owned = build_graph.test_rule_lanes(sorted(files), files.get)
         self.assertEqual(owned, {"tools/probe_test.py":
                                  {("//tools:probe_test", "fast")}})
 
@@ -696,7 +696,7 @@ class LintTestTimeTest(unittest.TestCase):
                  f"{path} sleep 1 baseline: observed\n", 1,
                  "is no hit the baseline froze"),
                 ("malformed frozen line",
-                 {path: SLEEP, lint_test_time.FROZEN: f"{path} sleep\n"},
+                 {path: SLEEP, engine.FROZEN: f"{path} sleep\n"},
                  f"{path} sleep 1 baseline: observed\n", 2,
                  "tools/lint_test_time_frozen.txt:1: want one")):
             with self.subTest(name):
@@ -1150,7 +1150,7 @@ class LintTestTimeTest(unittest.TestCase):
         for rc_path in ("talos.bazelrc", "ci.bazelrc",
                         "examples/robot_repo/.bazelrc"):
             with self.subTest(rc=rc_path):
-                self.assertTrue(lint_test_time.is_retry_config(rc_path))
+                self.assertTrue(scanner.is_retry_config(rc_path))
                 failures, out = lint({rc_path: retry_line})
                 self.assertEqual(failures, 1, out)
                 self.assertIn(f"{rc_path}:1: retry", out)
@@ -1375,7 +1375,7 @@ class LintTestTimeTest(unittest.TestCase):
             with self.subTest(name):
                 base = ({} if name == "introduced against empty base"
                         else base_frozen)
-                problems = lint_test_time.frozen_growth(
+                problems = engine.frozen_growth(
                     current, base, renames)
                 self.assertEqual(len(problems), expected, problems)
 
@@ -1383,17 +1383,17 @@ class LintTestTimeTest(unittest.TestCase):
         # passes without base and fails with base.
         files = {
             path: SLEEP * 3,
-            lint_test_time.FROZEN: f"{path} sleep 3\n",
+            engine.FROZEN: f"{path} sleep 3\n",
         }
         allowlist = f"{path} sleep 3 baseline: observed\n"
         out_no_base = io.StringIO()
         self.assertEqual(
-            lint_test_time.lint(sorted(files), files.get, allowlist,
+            engine.lint(sorted(files), files.get, allowlist,
                                 out=out_no_base), 0, out_no_base.getvalue())
         self.assertIn("no --base", out_no_base.getvalue())
         out_base = io.StringIO()
         self.assertEqual(
-            lint_test_time.lint(sorted(files), files.get, allowlist,
+            engine.lint(sorted(files), files.get, allowlist,
                                 out=out_base, base=(base_frozen, {})),
             1, out_base.getvalue())
         self.assertIn("above 2 at the base", out_base.getvalue())
@@ -1437,7 +1437,7 @@ class LintTestTimeTest(unittest.TestCase):
 
             os.makedirs(repo)
             git("init", "-q", "--template=", "-b", "main")
-            put(lint_test_time.ALLOWLIST, "")
+            put(engine.ALLOWLIST, "")
             put(path, "int ok = 0;\n")
             git("add", ".")
             git("commit", "-qm", "no frozen file yet")
@@ -1446,9 +1446,9 @@ class LintTestTimeTest(unittest.TestCase):
             # Introducing a baseline+frozen entry in one commit passes without
             # --base and fails under --base against a base without the file.
             put(path, SLEEP * 2)
-            put(lint_test_time.ALLOWLIST,
+            put(engine.ALLOWLIST,
                 f"{path} sleep 2 baseline: observed\n")
-            put(lint_test_time.FROZEN, f"{path} sleep 2\n")
+            put(engine.FROZEN, f"{path} sleep 2\n")
             git("add", ".")
             git("commit", "-qm", "introduce frozen baseline")
             code, out = run()
@@ -1462,9 +1462,9 @@ class LintTestTimeTest(unittest.TestCase):
             # Raising the frozen count alongside allowlist fails under --base,
             # including through --root from outside the repo.
             put(path, SLEEP * 3)
-            put(lint_test_time.ALLOWLIST,
+            put(engine.ALLOWLIST,
                 f"{path} sleep 3 baseline: observed\n")
-            put(lint_test_time.FROZEN, f"{path} sleep 3\n")
+            put(engine.FROZEN, f"{path} sleep 3\n")
             git("add", ".")
             git("commit", "-qm", "raise frozen count")
             code, out = run("--base", with_frozen)
@@ -1492,9 +1492,9 @@ class LintTestTimeTest(unittest.TestCase):
             git("checkout", "-q", "main")
             git("mv", path, renamed)
             put(renamed, SLEEP)
-            put(lint_test_time.ALLOWLIST,
+            put(engine.ALLOWLIST,
                 f"{renamed} sleep 1 baseline: observed\n")
-            put(lint_test_time.FROZEN, f"{renamed} sleep 1\n")
+            put(engine.FROZEN, f"{renamed} sleep 1\n")
             git("add", ".")
             git("commit", "-qm", "rename and shrink")
             code, out = run("--base", with_frozen)
@@ -1511,7 +1511,7 @@ class LintTestTimeTest(unittest.TestCase):
                       "BUILD_WORKING_DIRECTORY": repo}
             ws_proc = subprocess.run(
                 [sys.executable, script, "--base", with_frozen,
-                 "--allowlist", lint_test_time.ALLOWLIST],
+                 "--allowlist", engine.ALLOWLIST],
                 cwd=other, env=ws_env, capture_output=True, text=True)
             self.assertEqual(ws_proc.returncode, 0,
                              ws_proc.stdout + ws_proc.stderr)
@@ -1527,12 +1527,12 @@ class LintTestTimeTest(unittest.TestCase):
                                      rel_proc.stdout + rel_proc.stderr)
 
             # Symlinked frozen file fails closed.
-            os.unlink(os.path.join(repo, lint_test_time.FROZEN))
-            os.symlink(lint_test_time.ALLOWLIST,
-                       os.path.join(repo, lint_test_time.FROZEN))
+            os.unlink(os.path.join(repo, engine.FROZEN))
+            os.symlink(engine.ALLOWLIST,
+                       os.path.join(repo, engine.FROZEN))
             code, out = run("--base", with_frozen)
             self.assertEqual(code, 2, out)
-            git("checkout", "-q", "--", lint_test_time.FROZEN)
+            git("checkout", "-q", "--", engine.FROZEN)
 
             # Bad arguments, missing --root dir, and unknown --base fail closed.
             for bad in (["--base"], ["--base", ""], ["--root", "/no/such/dir"],

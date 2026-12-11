@@ -10,10 +10,7 @@ import datetime
 import os
 import re
 
-if __package__ and "." in __package__:
-    from .. import git_workspace as _git_workspace
-else:
-    import git_workspace as _git_workspace
+from .. import git_workspace as _git_workspace
 
 REQUIREMENTS = "docs/REQUIREMENTS.md"
 TODO = "TODO.md"
