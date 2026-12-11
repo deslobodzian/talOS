@@ -76,6 +76,7 @@ cc_library(
         "//talOS/introspection:lock_file",
         "//talOS/memory:shared_memory",
         "//talOS/process:signals_blocked",
+        "@nlohmann_json//:json",
     ],
     visibility = ["//studio/review:__pkg__"],
     deps = [
@@ -607,7 +608,10 @@ cc_library(
     name = "hardware_record",
     srcs = ["hardware_record.cc"],
     hdrs = ["hardware_record.h"],
-    implementation_deps = ["//talOS/introspection:describe"],
+    implementation_deps = [
+        "//talOS/introspection:describe",
+        "@nlohmann_json//:json",
+    ],
     visibility = ["//studio/review:__pkg__"],
     deps = [
         "//talOS/bridge:messages",
@@ -660,6 +664,7 @@ cc_binary(
         "//talOS/introspection:describe",
         "//talOS/introspection:names",
         "//talOS/schema:decode",
+        "@nlohmann_json//:json",
     ],
 )
 

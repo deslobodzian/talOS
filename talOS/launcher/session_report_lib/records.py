@@ -44,101 +44,36 @@ def stats(values, unit="ms"):
             f"max_{unit}": values[-1]}
 
 
-_SCALAR_VALUE = re.compile(r"true|false|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?")
-_FIELD_KEY = re.compile(r"\w+")
-_MAX_DECODED_DEPTH = 64
+_DECODED_ERROR = re.compile(r"<[^>]*>")
+_DECODED_KEY = re.compile(r"([A-Za-z_]\w*)\s*:")
+_DECODED_NON_FINITE = re.compile(r"(?<=[:\[,\s])-?(?:inf|nan)\b", re.IGNORECASE)
+_DECODED_ENUM = re.compile(
+    r"(?<=[:\[,\s])(?!(?:true|false|null)\b)([A-Za-z_]\w*)(?=\s*[,}\]])"
+)
 
 
-def _parse_scalar_token(token):
-    if _SCALAR_VALUE.fullmatch(token) is None:
-        return None
-    try:
-        parsed = json.loads(token)
-    except ValueError:
-        return None
-    if isinstance(parsed, float) and not math.isfinite(parsed):
-        return None
-    return parsed
+def _is_finite_scalar(value):
+    return isinstance(value, bool) or (
+        isinstance(value, (int, float)) and math.isfinite(value)
+    )
 
 
-def _parse_decoded_value(text, pos, depth):
-    n = len(text)
-    while pos < n and text[pos].isspace():
-        pos += 1
-    if pos >= n or depth > _MAX_DECODED_DEPTH:
-        return None, n
-    ch = text[pos]
-    if ch == "{":
-        pos += 1
-        obj = {}
-        while pos < n:
-            while pos < n and text[pos].isspace():
-                pos += 1
-            if pos >= n:
-                return obj, n
-            if text[pos] == "}":
-                return obj, pos + 1
-            key_match = _FIELD_KEY.match(text, pos)
-            if key_match is None:
-                return obj, n
-            key = key_match.group(0)
-            pos = key_match.end()
-            while pos < n and text[pos].isspace():
-                pos += 1
-            if pos >= n or text[pos] != ":":
-                return obj, n
-            pos += 1
-            value, pos = _parse_decoded_value(text, pos, depth + 1)
-            obj[key] = value
-            while pos < n and text[pos].isspace():
-                pos += 1
-            if pos < n and text[pos] == ",":
-                pos += 1
-                continue
-            if pos < n and text[pos] == "}":
-                return obj, pos + 1
-            return obj, n
-        return obj, n
-    if ch == "[":
-        pos += 1
-        items = []
-        while pos < n:
-            while pos < n and text[pos].isspace():
-                pos += 1
-            if pos >= n:
-                return items, n
-            if text[pos] == "]":
-                return items, pos + 1
-            value, pos = _parse_decoded_value(text, pos, depth + 1)
-            items.append(value)
-            while pos < n and text[pos].isspace():
-                pos += 1
-            if pos < n and text[pos] == ",":
-                pos += 1
-                continue
-            if pos < n and text[pos] == "]":
-                return items, pos + 1
-            return items, n
-        return items, n
-    if ch == "<":
-        end = text.find(">", pos)
-        return None, n if end == -1 else end + 1
-    end = pos
-    while end < n and text[end] not in ",}]":
-        end += 1
-    return _parse_scalar_token(text[pos:end].strip()), end
-
-
-def _parse_decoded_struct(decoded):
+def _decode_struct(decoded):
+    if isinstance(decoded, dict):
+        return decoded
     if not isinstance(decoded, str):
         return {}
-    pos = 0
-    n = len(decoded)
-    while pos < n and decoded[pos].isspace():
-        pos += 1
-    if pos >= n or decoded[pos] != "{":
+    text = decoded.strip()
+    if not text.startswith("{"):
         return {}
-    parsed, _ = _parse_decoded_value(decoded, pos, 0)
+    as_json = _DECODED_ERROR.sub("null", text)
+    as_json = _DECODED_KEY.sub(r'"\1":', as_json)
+    as_json = _DECODED_NON_FINITE.sub("null", as_json)
+    as_json = _DECODED_ENUM.sub(r'"\1"', as_json)
+    try:
+        parsed = json.loads(as_json, parse_constant=_reject_non_finite_json)
+    except (ValueError, RecursionError):
+        return {}
     return parsed if isinstance(parsed, dict) else {}
 
 
@@ -146,11 +81,11 @@ def scalars(decoded):
     # DecodeToText uses descriptor field names and decimal scalar values. Only
     # depth-1 top-level scalar fields are returned; nested structs and arrays
     # never overwrite or leak into top-level keys.
-    parsed = _parse_decoded_struct(decoded)
+    parsed = _decode_struct(decoded)
     return {
         key: value
         for key, value in parsed.items()
-        if isinstance(value, (bool, int, float))
+        if _is_finite_scalar(value)
     }
 
 
@@ -158,11 +93,11 @@ def status_scalars(decoded):
     # Top-level BridgeStatus scalars plus active can_buses[0..can_bus_count-1]
     # slot scalars keyed as `can_buses[i].<field>`, so unused zeroed slots
     # never overwrite active CAN buses (REQ-OPS-16, REQ-OPS-20).
-    parsed = _parse_decoded_struct(decoded)
+    parsed = _decode_struct(decoded)
     found = {
         key: value
         for key, value in parsed.items()
-        if isinstance(value, (bool, int, float))
+        if _is_finite_scalar(value)
     }
     buses = parsed.get("can_buses")
     if isinstance(buses, list):
@@ -178,7 +113,7 @@ def status_scalars(decoded):
             if not isinstance(slot, dict):
                 continue
             for key, value in slot.items():
-                if isinstance(value, (bool, int, float)):
+                if _is_finite_scalar(value):
                     found[f"can_buses[{index}].{key}"] = value
     return found
 

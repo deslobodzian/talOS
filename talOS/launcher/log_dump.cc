@@ -11,9 +11,9 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <nlohmann/json.hpp>
 #include <optional>
 #include <span>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -213,8 +213,10 @@ std::string HardwareJson(const talos::launcher::MergedRecord& r,
   return talos::launcher::HardwareRecordJson(kind, r.payload, hardware.names);
 }
 
-// Defined after DecodedFields, which it walks.
-std::string AlertsJson(std::string_view topic, const std::string& decoded);
+// Defined below; walks bool alert fields directly from the message schema.
+std::string AlertsJson(std::string_view topic,
+                       const talos::schema::Identity* schema,
+                       std::span<const std::byte> payload);
 
 const char* GapCauseName(std::uint16_t cause) {
   using talos::event::log::GapCause;
@@ -227,6 +229,17 @@ const char* GapCauseName(std::uint16_t cause) {
   return "unknown";
 }
 
+// Emits exact integer-valued doubles as integers so JSON matches %.17g output
+// (e.g. 15 rather than 15.0).
+nlohmann::ordered_json JsonNumber(double value) {
+  constexpr double kMaxExactInt = 9007199254740992.0;  // 2^53
+  if (!std::isfinite(value)) return nullptr;
+  if (std::trunc(value) == value && std::abs(value) <= kMaxExactInt) {
+    return static_cast<std::int64_t>(value);
+  }
+  return value;
+}
+
 // A GAP record's `gap` member (README.md, "Filtering and exporting logs"):
 // its span and what its writer dropped, times on the session baseline. A
 // record without the detail payload has null loss times and zero counts.
@@ -234,32 +247,26 @@ std::string GapJson(const talos::event::log::LogGap& gap,
                     std::int64_t base_ns) {
   const auto& d = gap.detail;
   const auto ms = [base_ns](std::int64_t ns) {
-    std::ostringstream text;
-    text << std::setprecision(std::numeric_limits<double>::max_digits10)
-         << ToMillis(base_ns, ns);
-    return text.str();
+    return JsonNumber(ToMillis(base_ns, ns));
   };
-  const auto flag = [&d](std::uint16_t bit) {
-    return (d.flags & bit) != 0 ? "true" : "false";
+  const nlohmann::ordered_json j = {
+      {"start_ms", ms(gap.start_ns)},
+      {"end_ms", ms(gap.resumed_ns)},
+      {"first_lost_ms", gap.detailed ? ms(d.first_lost_ns) : nullptr},
+      {"last_lost_ms", gap.detailed ? ms(d.last_lost_ns) : nullptr},
+      {"first_dispatch_index", gap.first_dispatch_index},
+      {"last_dispatch_index", d.last_dispatch_index},
+      {"records", d.records},
+      {"bytes", d.bytes},
+      {"dispatches", d.dispatches},
+      {"sends", d.sends},
+      {"cause", GapCauseName(d.cause)},
+      {"splits_dispatch",
+       (d.flags & talos::event::log::GAP_SPLITS_DISPATCH) != 0},
+      {"closed_at_flush",
+       (d.flags & talos::event::log::GAP_CLOSED_AT_FLUSH) != 0},
   };
-  std::string json = "{\"start_ms\":" + ms(gap.start_ns) +
-                     ",\"end_ms\":" + ms(gap.resumed_ns) +
-                     ",\"first_lost_ms\":";
-  json += gap.detailed ? ms(d.first_lost_ns) : "null";
-  json += ",\"last_lost_ms\":";
-  json += gap.detailed ? ms(d.last_lost_ns) : "null";
-  json +=
-      ",\"first_dispatch_index\":" + std::to_string(gap.first_dispatch_index) +
-      ",\"last_dispatch_index\":" + std::to_string(d.last_dispatch_index) +
-      ",\"records\":" + std::to_string(d.records) +
-      ",\"bytes\":" + std::to_string(d.bytes) +
-      ",\"dispatches\":" + std::to_string(d.dispatches) +
-      ",\"sends\":" + std::to_string(d.sends) + ",\"cause\":\"" +
-      GapCauseName(d.cause) +
-      "\",\"splits_dispatch\":" + flag(talos::event::log::GAP_SPLITS_DISPATCH) +
-      ",\"closed_at_flush\":" + flag(talos::event::log::GAP_CLOSED_AT_FLUSH) +
-      "}";
-  return json;
+  return j.dump();
 }
 
 void ExportRecord(const talos::launcher::MergedRecord& r, std::int64_t base_ns,
@@ -291,7 +298,9 @@ void ExportRecord(const talos::launcher::MergedRecord& r, std::int64_t base_ns,
               << ",\"schema\":" << quote(schema) << ",\"payload_hex\":";
     ExportPayloadHex(r.payload);
     std::cout << ",\"decoded\":" << quote(decoded);
-    if (const auto alerts = AlertsJson(r.source_name(), decoded);
+    if (const auto alerts = AlertsJson(
+            r.source_name(), r.source != nullptr ? &r.source->schema : nullptr,
+            r.payload);
         !alerts.empty()) {
       std::cout << ",\"alerts\":" << alerts;
     }
@@ -324,99 +333,6 @@ void ExportRecord(const talos::launcher::MergedRecord& r, std::int64_t base_ns,
   }
 }
 
-// Every scalar of a DecodeToText string (talOS/schema/decode.h) with its
-// field path: `{a: 1, b: {c: [2, 3]}}` gives a=1, b.c[0]=2 and b.c[1]=3. A
-// `<...>` (a payload the schema could not decode) is one scalar. Text of any
-// other shape ends the walk early; it never reads past the string.
-class DecodedFields {
- public:
-  using Visit = std::function<void(const std::string&, std::string_view)>;
-
-  static void Walk(std::string_view text, const Visit& visit) {
-    DecodedFields walker{text, visit};
-    std::string path;
-    walker.Value(path, 0);
-  }
-
- private:
-  static constexpr int kMaxDepth = 64;
-
-  DecodedFields(std::string_view text, const Visit& visit)
-      : text_{text}, visit_{visit} {}
-
-  // Past the separator after a member; false when nothing was consumed
-  // since `before`, which only malformed text does.
-  bool Next(std::size_t before) {
-    if (at_ < text_.size() && text_.substr(at_).starts_with(", ")) at_ += 2;
-    return at_ > before;
-  }
-
-  void Value(std::string& path, int depth) {
-    if (at_ >= text_.size()) return;
-    if (depth >= kMaxDepth) {
-      at_ = text_.size();
-      return;
-    }
-    const std::size_t length = path.size();
-    if (text_[at_] == '{') {
-      ++at_;
-      while (at_ < text_.size() && text_[at_] != '}') {
-        const std::size_t before = at_;
-        const std::size_t colon = text_.find(": ", at_);
-        if (colon == std::string_view::npos) {
-          at_ = text_.size();
-          return;
-        }
-        if (length != 0) path += '.';
-        path.append(text_.substr(at_, colon - at_));
-        at_ = colon + 2;
-        Value(path, depth + 1);
-        path.resize(length);
-        if (!Next(before)) {
-          at_ = text_.size();
-          return;
-        }
-      }
-      if (at_ < text_.size() && text_[at_] == '}') {
-        ++at_;
-      } else {
-        at_ = text_.size();
-      }
-    } else if (text_[at_] == '[') {
-      ++at_;
-      for (std::size_t i = 0; at_ < text_.size() && text_[at_] != ']'; ++i) {
-        const std::size_t before = at_;
-        path += "[" + std::to_string(i) + "]";
-        Value(path, depth + 1);
-        path.resize(length);
-        if (!Next(before)) {
-          at_ = text_.size();
-          return;
-        }
-      }
-      if (at_ < text_.size() && text_[at_] == ']') {
-        ++at_;
-      } else {
-        at_ = text_.size();
-      }
-    } else {
-      std::size_t end = text_[at_] == '<' ? text_.find('>', at_)
-                                          : text_.find_first_of(",}]", at_);
-      if (end == std::string_view::npos) {
-        end = text_.size();
-      } else if (text_[at_] == '<') {
-        ++end;
-      }
-      visit_(path, text_.substr(at_, end - at_));
-      at_ = end;
-    }
-  }
-
-  std::string_view text_;
-  const Visit& visit_;
-  std::size_t at_{0};
-};
-
 const char* AlertLevelName(talos::introspect::naming::AlertLevel level) {
   using talos::introspect::naming::AlertLevel;
   switch (level) {
@@ -436,31 +352,34 @@ const char* AlertLevelName(talos::introspect::naming::AlertLevel level) {
 // nested ones included, whose own name ParseAlertField reads, as a JSON array
 // of {name: its field path, level, active}; empty for any other record, or a
 // status message with no alert field.
-std::string AlertsJson(std::string_view topic, const std::string& decoded) {
-  if (talos::introspect::naming::Role(topic) != "status" || decoded.empty()) {
+std::string AlertsJson(std::string_view topic,
+                       const talos::schema::Identity* schema,
+                       std::span<const std::byte> payload) {
+  if (schema == nullptr || payload.empty() ||
+      talos::introspect::naming::Role(topic) != "status") {
     return "";
   }
-  std::string alerts;
-  DecodedFields::Walk(
-      decoded, [&alerts](const std::string& path, std::string_view token) {
-        if (token != "true" && token != "false") return;  // Not a bool.
+  nlohmann::ordered_json alerts = nlohmann::ordered_json::array();
+  talos::schema::WalkFields(
+      *schema, payload,
+      [&alerts](const std::string& path, talos::schema::FieldKind kind,
+                std::string_view token) {
+        if (kind != talos::schema::FieldKind::kBool) return;
         std::string_view field{path};
         if (const auto dot = field.rfind('.'); dot != std::string_view::npos) {
           field.remove_prefix(dot + 1);
         }
         const auto alert = talos::introspect::naming::ParseAlertField(field);
         if (!alert) return;
-        alerts += alerts.empty() ? "[" : ",";
-        alerts.append("{\"name\":");
-        talos::introspect::AppendJsonString(alerts, path);
-        alerts.append(",\"level\":\"")
-            .append(AlertLevelName(alert->level))
-            .append("\",\"active\":")
-            .append(token)
-            .append("}");
+        alerts.push_back({
+            {"name", path},
+            {"level", AlertLevelName(alert->level)},
+            {"active", token == "true"},
+        });
       });
-  if (!alerts.empty()) alerts += ']';
-  return alerts;
+  return alerts.empty() ? ""
+                        : alerts.dump(-1, ' ', false,
+                                      nlohmann::json::error_handler_t::replace);
 }
 
 // --format summary: one topic's records folded in as they stream past, so a
@@ -487,11 +406,10 @@ class TopicSummary {
     }
     if (r.source->schema.name.empty()) return;
     latest_ = talos::schema::DecodeToText(r.source->schema, r.payload);
-    if (latest_.starts_with("bytes=")) return;  // A byte layout: no fields.
-    DecodedFields::Walk(
-        latest_, [this](const std::string& path, std::string_view token) {
-          Widen(path, token);
-        });
+    talos::schema::WalkFields(
+        r.source->schema, r.payload,
+        [this](const std::string& path, talos::schema::FieldKind kind,
+               std::string_view token) { Widen(path, kind, token); });
   }
 
   void Print(const std::string& topic) const {
@@ -531,26 +449,21 @@ class TopicSummary {
     std::vector<std::string> seen;
   };
 
-  // A number or a bool (false below true) widens its field's range; an
-  // enum's name is added to its field's values; an undecodable payload
-  // (`<...>`) is neither.
-  void Widen(const std::string& path, std::string_view token) {
+  void Widen(const std::string& path, talos::schema::FieldKind kind,
+             std::string_view token) {
+    if (kind == talos::schema::FieldKind::kEnum) {
+      See(path, std::string{token});
+      return;
+    }
     double value = 0;
-    if (token == "true" || token == "false") {
+    if (kind == talos::schema::FieldKind::kBool) {
       value = token == "true" ? 1 : 0;
     } else {
-      // strtod, not from_chars: libc++ has no floating-point from_chars
-      // before macOS 26.
       const std::string text{token};
       char* end = nullptr;
       value = std::strtod(text.c_str(), &end);
       if (text.empty() || end != text.c_str() + text.size() ||
           std::isnan(value)) {
-        // Not a number (to_chars's NaN is one): an enum's name, unless
-        // undecodable.
-        if (end != text.c_str() + text.size() && !text.starts_with('<')) {
-          See(path, text);
-        }
         return;
       }
     }

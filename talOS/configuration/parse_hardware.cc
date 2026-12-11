@@ -40,33 +40,45 @@ void CheckDeviceCount(const std::vector<RawDevice>& devices, std::size_t cap,
   }
 }
 
+template <typename E>
+E ParseNamedEnum(std::string_view value,
+                 std::initializer_list<std::pair<std::string_view, E>> entries,
+                 std::string_view label, std::string_view suffix = {}) {
+  std::string allowed;
+  std::size_t idx = 0;
+  for (const auto& [name, enumerator] : entries) {
+    if (value == name) return enumerator;
+    if (idx != 0) allowed += (idx + 1 == entries.size()) ? " or " : ", ";
+    allowed.append("\"").append(name).append("\"");
+    ++idx;
+  }
+  throw std::invalid_argument(std::string(label) + " must be " + allowed +
+                              ", not \"" + std::string(value) + "\"" +
+                              std::string(suffix));
+}
+
 // A switch on the TalonFX's own limit input; absent keeps Phoenix's default,
 // an enabled normally open switch.
 hardware::LimitSwitch ReadLimitSwitch(const toml::table& t, const char* key,
                                       const std::string& name) {
-  const auto value = Read<std::string>(t, key, "NormallyOpen");
-  if (value == "NormallyOpen") return hardware::LimitSwitch::kNormallyOpen;
-  if (value == "NormallyClosed") return hardware::LimitSwitch::kNormallyClosed;
-  if (value == "Disabled") return hardware::LimitSwitch::kDisabled;
-  throw std::invalid_argument(std::string(key) + " for " + name +
-                              " must be \"NormallyOpen\", \"NormallyClosed\" "
-                              "or \"Disabled\", not \"" +
-                              value + "\"");
+  return ParseNamedEnum<hardware::LimitSwitch>(
+      Read<std::string>(t, key, "NormallyOpen"),
+      {{"NormallyOpen", hardware::LimitSwitch::kNormallyOpen},
+       {"NormallyClosed", hardware::LimitSwitch::kNormallyClosed},
+       {"Disabled", hardware::LimitSwitch::kDisabled}},
+      std::string(key) + " for " + name);
 }
 
 hardware::MotorArrangement ReadMotorArrangement(const toml::table& t,
                                                 const std::string& name) {
-  const auto value = ReadRequired<std::string>(t, "motor_arrangement", name);
-  if (value == "minion_jst") return hardware::MotorArrangement::kMinionJst;
-  if (value == "brushed_dc") return hardware::MotorArrangement::kBrushedDc;
-  if (value == "neo_jst") return hardware::MotorArrangement::kNeoJst;
-  if (value == "neo550_jst") return hardware::MotorArrangement::kNeo550Jst;
-  if (value == "vortex_jst") return hardware::MotorArrangement::kVortexJst;
-  throw std::invalid_argument(
-      "motor_arrangement for " + name +
-      " must be \"minion_jst\", \"brushed_dc\", \"neo_jst\", \"neo550_jst\" or "
-      "\"vortex_jst\", not \"" +
-      value + "\"");
+  return ParseNamedEnum<hardware::MotorArrangement>(
+      ReadRequired<std::string>(t, "motor_arrangement", name),
+      {{"minion_jst", hardware::MotorArrangement::kMinionJst},
+       {"brushed_dc", hardware::MotorArrangement::kBrushedDc},
+       {"neo_jst", hardware::MotorArrangement::kNeoJst},
+       {"neo550_jst", hardware::MotorArrangement::kNeo550Jst},
+       {"vortex_jst", hardware::MotorArrangement::kVortexJst}},
+      "motor_arrangement for " + name);
 }
 
 hardware::MotorType DefaultMotorTypeFor(
@@ -98,42 +110,36 @@ hardware::MotorType ReadMotorType(const toml::table& t, const std::string& name,
   if (!t.contains("motor_type")) {
     return DefaultMotorTypeFor(controller, arrangement);
   }
-  const auto value = Read<std::string>(t, "motor_type", "");
-  if (value == "kraken_x60") return hardware::MotorType::kKrakenX60;
-  if (value == "kraken_x44") return hardware::MotorType::kKrakenX44;
-  if (value == "falcon_500") return hardware::MotorType::kFalcon500;
-  if (value == "minion") return hardware::MotorType::kMinion;
-  if (value == "neo") return hardware::MotorType::kNeo;
-  if (value == "neo550") return hardware::MotorType::kNeo550;
-  if (value == "vortex") return hardware::MotorType::kVortex;
-  std::string message = "motor_type for " + name +
-                        " must be \"kraken_x60\", \"kraken_x44\", "
-                        "\"falcon_500\", \"minion\", \"neo\", \"neo550\" or "
-                        "\"vortex\", not \"" +
-                        value + "\"";
+  std::string suffix;
   // The key keeps its source through table copies; a value node does not.
   for (auto&& [key, node] : t) {
     if (key.str() == "motor_type" && key.source().path) {
-      message += " in " + *key.source().path;
+      suffix += " in " + *key.source().path;
     }
   }
-  throw std::invalid_argument(message);
+  return ParseNamedEnum<hardware::MotorType>(
+      Read<std::string>(t, "motor_type", ""),
+      {{"kraken_x60", hardware::MotorType::kKrakenX60},
+       {"kraken_x44", hardware::MotorType::kKrakenX44},
+       {"falcon_500", hardware::MotorType::kFalcon500},
+       {"minion", hardware::MotorType::kMinion},
+       {"neo", hardware::MotorType::kNeo},
+       {"neo550", hardware::MotorType::kNeo550},
+       {"vortex", hardware::MotorType::kVortex}},
+      "motor_type for " + name, suffix);
 }
 
 hardware::LedStripType ReadLedStripType(const toml::table& t,
                                         const std::string& name) {
-  const auto value = Read<std::string>(t, "strip_type", "GRB");
-  if (value == "GRB") return hardware::LedStripType::kGrb;
-  if (value == "RGB") return hardware::LedStripType::kRgb;
-  if (value == "BRG") return hardware::LedStripType::kBrg;
-  if (value == "GRBW") return hardware::LedStripType::kGrbw;
-  if (value == "RGBW") return hardware::LedStripType::kRgbw;
-  if (value == "BRGW") return hardware::LedStripType::kBrgw;
-  throw std::invalid_argument(
-      "strip_type for " + name +
-      " must be \"GRB\", \"RGB\", \"BRG\", \"GRBW\", \"RGBW\" or \"BRGW\", "
-      "not \"" +
-      value + "\"");
+  return ParseNamedEnum<hardware::LedStripType>(
+      Read<std::string>(t, "strip_type", "GRB"),
+      {{"GRB", hardware::LedStripType::kGrb},
+       {"RGB", hardware::LedStripType::kRgb},
+       {"BRG", hardware::LedStripType::kBrg},
+       {"GRBW", hardware::LedStripType::kGrbw},
+       {"RGBW", hardware::LedStripType::kRgbw},
+       {"BRGW", hardware::LedStripType::kBrgw}},
+      "strip_type for " + name);
 }
 
 void CheckDeviceKeys(const toml::table& t, const std::string& name,
@@ -312,19 +318,14 @@ RawDevice ParseMotor(const toml::table& t, const std::string& name) {
   }
   // A Talon reset restarts its rotor position, so only a CANcoder's frame can
   // be absolute (see MotorConfig::absolute_position_frame).
-  const auto frame = Read<std::string>(t, "position_frame", "rezero");
-  if (frame == "absolute") {
-    if (!hardware::UsesCANcoder(m.feedback)) {
-      throw std::invalid_argument(
-          "position_frame = \"absolute\" requires CANcoder feedback "
-          "(\"RemoteCANcoder\", \"FusedCANcoder\", or \"SyncCANcoder\") for " +
-          name + ": a Talon reset restarts its rotor position");
-    }
-    m.absolute_position_frame.value = true;
-  } else if (frame != "rezero") {
-    throw std::invalid_argument("position_frame for " + name +
-                                " must be \"rezero\" or \"absolute\", not \"" +
-                                frame + "\"");
+  m.absolute_position_frame.value = ParseNamedEnum<bool>(
+      Read<std::string>(t, "position_frame", "rezero"),
+      {{"rezero", false}, {"absolute", true}}, "position_frame for " + name);
+  if (m.absolute_position_frame.value && !hardware::UsesCANcoder(m.feedback)) {
+    throw std::invalid_argument(
+        "position_frame = \"absolute\" requires CANcoder feedback "
+        "(\"RemoteCANcoder\", \"FusedCANcoder\", or \"SyncCANcoder\") for " +
+        name + ": a Talon reset restarts its rotor position");
   }
   // The TalonFX enforces its soft limits on its own position, in every
   // control mode, from thresholds applied once at configuration. A reset

@@ -24,48 +24,6 @@ namespace talos::event::log {
 
 namespace {
 
-std::vector<std::byte> read_whole_file(std::string_view path) {
-  const int fd = ::open(std::string{path}.c_str(), O_RDONLY);
-  if (fd < 0) {
-    throw std::system_error(errno, std::generic_category(),
-                            "LogReader: open failed for " + std::string{path});
-  }
-
-  struct stat st {};
-  if (::fstat(fd, &st) != 0) {
-    const int saved_errno = errno;
-    ::close(fd);
-    throw std::system_error(saved_errno, std::generic_category(),
-                            "LogReader: fstat failed for " + std::string{path});
-  }
-
-  std::vector<std::byte> data(
-      st.st_size > 0 ? static_cast<std::size_t>(st.st_size) : std::size_t{0});
-  std::size_t read_bytes = 0;
-  while (read_bytes < data.size()) {
-    const ssize_t n =
-        ::read(fd, data.data() + read_bytes, data.size() - read_bytes);
-    if (n < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      const int saved_errno = errno;
-      ::close(fd);
-      throw std::system_error(
-          saved_errno, std::generic_category(),
-          "LogReader: read failed for " + std::string{path});
-    }
-    if (n == 0) {
-      break;  // File shrank under us; treat what we got as the whole file.
-    }
-    read_bytes += static_cast<std::size_t>(n);
-  }
-  data.resize(read_bytes);
-
-  ::close(fd);
-  return data;
-}
-
 // Magic first, then version, so an older log -- whose header is shorter --
 // is reported as one, not as a truncated file.
 void check_identity(const FileHeader& header) {
@@ -121,29 +79,6 @@ std::uint32_t record_header_crc(RecordHeader header) {
   return crc32(std::span<const std::byte>{
       reinterpret_cast<const std::byte*>(&header), sizeof(header)});
 }
-
-// A log's bytes, read through view(): a whole file in memory (SpanSource) or
-// an open file through a fixed window (FileSource).
-class SpanSource {
- public:
-  static constexpr std::size_t kChunk = 1u << 20;
-  explicit SpanSource(std::span<const std::byte> data) : data_{data} {}
-  std::uint64_t size() const noexcept { return data_.size(); }
-  // Up to `n` (at most kChunk) bytes at `offset`; fewer only at the end.
-  std::span<const std::byte> view(std::uint64_t offset, std::size_t n) const {
-    if (offset >= data_.size()) return {};
-    const auto at = static_cast<std::size_t>(offset);
-    return data_.subspan(at, std::min(n, data_.size() - at));
-  }
-  std::span<const std::byte> view_at_least(std::uint64_t offset,
-                                           std::size_t /*min_n*/,
-                                           std::size_t max_n) const {
-    return view(offset, max_n);
-  }
-
- private:
-  std::span<const std::byte> data_;
-};
 
 // The descriptors every FileSource of the process holds, least recently
 // read last. A session merge keeps a reader per log, which may be more logs
@@ -320,12 +255,11 @@ void DescriptorCache::evict_oldest() {
 
 // Folds the `size` bytes at `offset` into `crc`. False if the file ends
 // first.
-template <typename Source>
-bool fold(Source& source, std::uint64_t offset, std::uint64_t size,
+bool fold(FileSource& source, std::uint64_t offset, std::uint64_t size,
           std::uint32_t& crc) {
   while (size > 0) {
-    const auto want =
-        static_cast<std::size_t>(std::min<std::uint64_t>(size, Source::kChunk));
+    const auto want = static_cast<std::size_t>(
+        std::min<std::uint64_t>(size, FileSource::kChunk));
     const std::span<const std::byte> bytes = source.view(offset, want);
     crc = crc32(bytes, crc);
     if (bytes.size() < want) return false;
@@ -336,13 +270,12 @@ bool fold(Source& source, std::uint64_t offset, std::uint64_t size,
 }
 
 // The offset of the first RECORD_MAGIC at or after `from`; size() if none.
-template <typename Source>
-std::uint64_t find_magic(Source& source, std::uint64_t from) {
+std::uint64_t find_magic(FileSource& source, std::uint64_t from) {
   std::array<std::byte, sizeof(RECORD_MAGIC)> magic{};
   std::memcpy(magic.data(), &RECORD_MAGIC, magic.size());
   while (from < source.size() && source.size() - from >= magic.size()) {
     const std::span<const std::byte> bytes =
-        source.view_at_least(from, magic.size(), Source::kChunk);
+        source.view_at_least(from, magic.size(), FileSource::kChunk);
     const auto found =
         std::search(bytes.begin(), bytes.end(), magic.begin(), magic.end());
     if (found != bytes.end()) {
@@ -357,8 +290,7 @@ std::uint64_t find_magic(Source& source, std::uint64_t from) {
 
 // Whether an intact record -- magic, lengths and checksum -- starts at
 // `offset` and ends within the file, claiming no more than `bounds` allows.
-template <typename Source>
-bool intact_at(Source& source, std::uint64_t offset,
+bool intact_at(FileSource& source, std::uint64_t offset,
                const detail::PayloadBounds& bounds, RecordHeader& header) {
   const std::span<const std::byte> bytes =
       source.view(offset, sizeof(RecordHeader));
@@ -404,8 +336,7 @@ bool can_follow(const RecordHeader& record,
 // follow `last`, moving `cursor` to it, setting `last` to it and counting
 // what was skipped in `damage`. Empty, with `cursor` at the end, once no
 // intact record is left.
-template <typename Source>
-std::optional<RecordHeader> locate(Source& source, std::uint64_t& cursor,
+std::optional<RecordHeader> locate(FileSource& source, std::uint64_t& cursor,
                                    const detail::PayloadBounds& bounds,
                                    LogDamage& damage,
                                    std::optional<RecordHeader>& last) {
@@ -530,84 +461,6 @@ class LogStream {
 
 }  // namespace
 
-LogReader::LogReader(std::string_view path)
-    : path_{path}, data_{read_whole_file(path)} {
-  constexpr std::size_t kVersionEnd = offsetof(FileHeader, header_bytes);
-  if (data_.size() < kVersionEnd) {
-    throw IncompleteLogHeader("LogReader: file too short for a header");
-  }
-
-  FileHeader header{};
-  std::memcpy(&header, data_.data(), std::min(data_.size(), sizeof(header)));
-  check_identity(header);
-  if (data_.size() < sizeof(FileHeader) ||
-      header.header_bytes < sizeof(FileHeader)) {
-    throw IncompleteLogHeader("LogReader: file too short for its header");
-  }
-  check_header_bounds(header);
-  if (data_.size() < header.header_bytes) {
-    throw IncompleteLogHeader("LogReader: file too short for its header");
-  }
-
-  const std::uint64_t manifest_bytes_size_u64 =
-      std::uint64_t{header.manifest_count} * sizeof(ManifestEntry);
-  const std::uint64_t manifest_offset = header.header_bytes;
-  if (data_.size() < manifest_offset ||
-      data_.size() - manifest_offset < manifest_bytes_size_u64) {
-    throw IncompleteLogHeader("LogReader: file too short for its manifest");
-  }
-  const auto manifest_bytes_size =
-      static_cast<std::size_t>(manifest_bytes_size_u64);
-  const std::size_t schema_offset =
-      static_cast<std::size_t>(manifest_offset) + manifest_bytes_size;
-
-  if (data_.size() - schema_offset < header.schema_bytes) {
-    throw IncompleteLogHeader("LogReader: file too short for its manifest");
-  }
-
-  const std::span<const std::byte> manifest_bytes{
-      data_.data() + manifest_offset, manifest_bytes_size};
-  const std::span<const std::byte> schema_bytes{
-      data_.data() + schema_offset,
-      static_cast<std::size_t>(header.schema_bytes)};
-  if (crc32(schema_bytes, crc32(manifest_bytes)) != header.crc32) {
-    throw std::runtime_error("manifest checksum mismatch");
-  }
-
-  manifest_.reserve(header.manifest_count);
-  std::size_t schema_at = 0;
-  for (std::uint32_t i = 0; i < header.manifest_count; ++i) {
-    ManifestEntry entry{};
-    std::memcpy(&entry,
-                data_.data() + manifest_offset + i * sizeof(ManifestEntry),
-                sizeof(entry));
-    bounds_.add(entry);
-
-    const std::size_t schema_size = std::size_t{entry.schema_name_bytes} +
-                                    std::size_t{entry.schema_bfbs_bytes};
-    if (schema_bytes.size() - schema_at < schema_size) {
-      throw std::runtime_error("LogReader: source " + std::to_string(i) +
-                               "'s schema runs past the schema block");
-    }
-    manifest_.push_back(
-        registration_of(entry, schema_bytes.data() + schema_at));
-    schema_at += schema_size;
-  }
-  if (schema_at != schema_bytes.size()) {
-    throw std::runtime_error(
-        "LogReader: schema block longer than its manifest's schemas");
-  }
-
-  start_time_ = MonotonicTime::from_nanos(header.start_monotonic_ns);
-  start_wall_ns_ = header.start_wall_ns;
-  format_version_ = header.version;
-  session_id_ = header.session_id;
-  process_name_ = read_name(header.process_name);
-
-  records_offset_ = schema_offset + schema_bytes.size();
-  cursor_ = records_offset_;
-}
-
 void detail::PayloadBounds::add(const ManifestEntry& entry) {
   const std::uint64_t bytes =
       std::min<std::uint64_t>(entry.message_bytes, kMaxRecordPayloadBytes);
@@ -636,41 +489,6 @@ std::uint64_t detail::PayloadBounds::operator()(
   return other_;
 }
 
-void LogReader::rewind() noexcept {
-  cursor_ = records_offset_;
-  damage_ = LogDamage{};
-  last_.reset();
-  record_count_ = 0;
-  gaps_ = 0;
-}
-
-bool LogReader::next(Record& out) {
-  SpanSource source{data_};
-  std::uint64_t cursor = cursor_;
-  const std::optional<RecordHeader> header =
-      locate(source, cursor, bounds_, damage_, last_);
-  cursor_ = static_cast<std::size_t>(cursor);
-  if (!header) return false;
-
-  const std::span<const std::byte> stored{
-      data_.data() + cursor_ + sizeof(RecordHeader), header->stored_bytes};
-  out.header = *header;
-  out.offset = cursor_;
-  if (header->stored_bytes == header->payload_bytes) {
-    out.payload = stored;
-  } else {
-    payload_.assign(header->payload_bytes, std::byte{0});
-    if (!stored.empty()) {
-      std::memcpy(payload_.data(), stored.data(), stored.size());
-    }
-    out.payload = payload_;
-  }
-  cursor_ += sizeof(RecordHeader) + header->stored_bytes;
-  ++record_count_;
-  if (IsGap(*header)) ++gaps_;
-  return true;
-}
-
 LogSummary SummarizeLog(std::string_view path) { return VisitLog(path, {}); }
 
 struct WindowedLogReader::State {
@@ -681,6 +499,7 @@ struct WindowedLogReader::State {
   Manifest manifest;
   MonotonicTime start_time;
   std::int64_t start_wall_ns{0};
+  std::uint32_t format_version{0};
   std::uint64_t session_id{0};
   std::string process_name;
   std::uint64_t records_offset{0};  // where the first record would start
@@ -758,6 +577,7 @@ WindowedLogReader::WindowedLogReader(std::string_view path)
 
   state.start_time = MonotonicTime::from_nanos(header.start_monotonic_ns);
   state.start_wall_ns = header.start_wall_ns;
+  state.format_version = header.version;
   state.session_id = header.session_id;
   state.process_name = read_name(header.process_name);
   // The records, through a fixed window that a resynchronising scan can
@@ -788,8 +608,14 @@ MonotonicTime WindowedLogReader::start_time() const noexcept {
 std::int64_t WindowedLogReader::start_wall_ns() const noexcept {
   return state_->start_wall_ns;
 }
+std::uint32_t WindowedLogReader::format_version() const noexcept {
+  return state_->format_version;
+}
 const std::string& WindowedLogReader::process_name() const noexcept {
   return state_->process_name;
+}
+const std::string& WindowedLogReader::path() const noexcept {
+  return state_->path;
 }
 std::uint64_t WindowedLogReader::session_id() const noexcept {
   return state_->session_id;
@@ -802,7 +628,16 @@ std::size_t WindowedLogReader::record_count() const noexcept {
 }
 std::size_t WindowedLogReader::gaps() const noexcept { return state_->gaps; }
 
-bool WindowedLogReader::next(LogReader::Record& out) {
+void WindowedLogReader::rewind() noexcept {
+  State& state = *state_;
+  state.cursor = state.records_offset;
+  state.damage = LogDamage{};
+  state.last.reset();
+  state.record_count = 0;
+  state.gaps = 0;
+}
+
+bool WindowedLogReader::next(Record& out) {
   State& state = *state_;
   // The constructor's last step makes the source; a reader always has one.
   if (!state.source.has_value()) return false;

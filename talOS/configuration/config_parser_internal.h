@@ -5,13 +5,16 @@
 
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
+#include <initializer_list>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -92,8 +95,48 @@ T ReadRequired(const toml::table& tbl, const char* key,
 
 // Primitives, structural checks, and shared file validators
 // (parse_primitives.cc).
+void CheckAllowedKeys(const toml::table& tbl, std::string_view context,
+                      std::initializer_list<std::string_view> allowed);
 std::string ReadNonEmpty(const toml::table& tbl, const char* key,
-                         std::string def, const char* table_name);
+                         std::string def, std::string_view table_name);
+std::string ReadNonEmptyString(const toml::table& tbl, const char* key,
+                               std::string_view context);
+double ReadFinite(const toml::table& tbl, const char* key,
+                  std::string_view context);
+std::optional<double> ReadOptionalFinite(const toml::table& tbl,
+                                         const char* key,
+                                         std::string_view context);
+double ReadPositive(const toml::table& tbl, const char* key,
+                    std::string_view context,
+                    std::optional<double> def = std::nullopt);
+std::optional<double> ReadOptionalPositive(const toml::table& tbl,
+                                           const char* key,
+                                           std::string_view context);
+double ReadNonNegative(const toml::table& tbl, const char* key, double def,
+                       std::string_view context);
+double ReadInRange(const toml::table& tbl, const char* key, double min_value,
+                   double max_value, bool min_inclusive, bool max_inclusive,
+                   double def, std::string_view context,
+                   std::string_view range_desc);
+std::int64_t ReadBoundedInt(const toml::table& tbl, const char* key,
+                            std::int64_t min_value, std::int64_t max_value,
+                            std::string_view field_label);
+std::int64_t ReadPositiveInt(const toml::table& tbl, const char* key,
+                             std::int64_t def, std::string_view table_name);
+std::optional<std::uint64_t> ReadNonNegativeSeed(const toml::table& tbl,
+                                                 std::string_view field_label);
+const toml::table* OptionalTable(const toml::table& parent,
+                                 std::string_view key, std::string_view label);
+const toml::array* OptionalArray(const toml::table& parent,
+                                 std::string_view key,
+                                 std::string_view error_message);
+void ClaimSimMotor(const MotorMasters& motor_masters,
+                   std::unordered_set<std::string>& seen_motors,
+                   const std::string& name, std::string_view role,
+                   std::string_view kind, std::string_view entry_where);
+std::string ResolveRelativePath(const std::filesystem::path& base,
+                                std::string_view rel_path,
+                                bool normalize = true);
 bool IsIpv4Address(std::string_view address);
 void CheckNoNulByte(std::string_view path, const std::string& context);
 void RequireRegularFile(const std::string& context, const std::string& path);

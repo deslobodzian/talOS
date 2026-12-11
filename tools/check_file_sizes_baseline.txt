@@ -18,7 +18,7 @@ talOS/devices/dynamic_action_test.cc 1621
 talOS/devices/target_test.cc 3632
 talOS/devices/testing_test.cc 1970
 talOS/events/input_replay_test.cc 5582
-talOS/events/log/log_test.cc 3649
+talOS/events/log/log_test.cc 3601
 talOS/events/realtime_event_loop_test.cc 2318
 talOS/hardware/gateway_endpoint_test.cc 1999
 talOS/hardware/gateway_test.cc 6582

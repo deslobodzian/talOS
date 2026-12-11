@@ -12,8 +12,8 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <nlohmann/json.hpp>
 #include <random>
-#include <sstream>
 #include <string_view>
 #include <utility>
 
@@ -263,170 +263,172 @@ std::string RealtimeWarning(std::string_view name, pid_t pid,
 
 namespace {
 
-// `"key": `, for a member that event::session_manifest reads back by the
-// same name.
-std::string Key(std::string_view key) { return Quoted(key) + ": "; }
+using OrderedJson = nlohmann::ordered_json;
 
-// The shortest decimal that reads back as exactly `value` (std::to_chars
-// without a precision), so 16.5 is written 16.5. `value` is finite: config
-// load refuses any other [field] value.
-std::string ShortestDouble(double value) {
-  std::array<char, 32> buffer{};
-  const auto result =
-      std::to_chars(buffer.data(), buffer.data() + buffer.size(), value);
-  return {buffer.data(), result.ptr};
+constexpr std::size_t kDoubleBufferBytes = 32;
+constexpr std::size_t kIndentStep = 2;
+
+bool IsFlat(const OrderedJson& value) {
+  return value.is_structured() &&
+         std::all_of(value.begin(), value.end(),
+                     [](const OrderedJson& c) { return !c.is_structured(); });
+}
+
+// Formats OrderedJson preserving key order, UTF-8-safe string escapes, shortest
+// double text, and single-line leaf objects/arrays (manifest.json layout).
+void FormatManifestJson(const OrderedJson& value, std::size_t indent,
+                        std::string& out) {
+  if (value.is_string()) {
+    introspect::AppendJsonString(out, value.get_ref<const std::string&>());
+    return;
+  }
+  if (value.is_number_float()) {
+    std::array<char, kDoubleBufferBytes> buf{};
+    const auto res =
+        std::to_chars(buf.data(), buf.data() + buf.size(), value.get<double>());
+    out.append(buf.data(), res.ptr);
+    return;
+  }
+  if (!value.is_structured()) {
+    out += value.dump();
+    return;
+  }
+  const bool is_obj = value.is_object();
+  if (value.empty()) {
+    out += is_obj ? "{}" : "[]";
+    return;
+  }
+  const bool flat = (!is_obj || indent > 0) && IsFlat(value);
+  out += is_obj ? '{' : '[';
+  bool first = true;
+  for (const auto& it : value.items()) {
+    if (flat) {
+      if (!first) out += ", ";
+    } else {
+      out += first ? "\n" : ",\n";
+      out.append(indent + kIndentStep, ' ');
+    }
+    first = false;
+    if (is_obj) {
+      introspect::AppendJsonString(out, it.key());
+      out += ": ";
+    }
+    FormatManifestJson(it.value(), indent + kIndentStep, out);
+  }
+  if (!flat) {
+    out += '\n';
+    out.append(indent, ' ');
+  }
+  out += is_obj ? '}' : ']';
+}
+
+void AddDelivery(OrderedJson& out, const DeliveryCounts& d, bool by_subsystem) {
+  out["wake_failures"] = d.wake_failures;
+  out["stalled_arms"] = d.stalled_arms;
+  out["wake_fallbacks"] = d.wake_fallbacks;
+  out["requests_skipped"] = d.requests_skipped_total();
+  if (!by_subsystem) return;
+  OrderedJson subs = OrderedJson::object();
+  for (const auto& [sub, count] : d.requests_skipped) subs[sub] = count;
+  out["requests_skipped_by_subsystem"] = std::move(subs);
+}
+
+OrderedJson NodeToJson(const NodeProcessInfo& n) {
+  namespace keys = event::session_manifest;
+  OrderedJson node = {
+      {"name", n.name},
+      {"target", n.target},
+      {"critical", n.critical},
+      {"studio_bridge", n.studio_bridge},
+      {"binary_path", n.binary_path},
+      {"binary_sha256", n.binary_sha256},
+      {"log_path", n.log_path},
+      {std::string{keys::kLogPaths}, n.log_paths},
+      {"pid", n.pid},
+      {"exit_code", n.exit_code},
+      {"exit_signal", n.exit_signal},
+      {"restart_count", n.restart_count},
+      {"quarantined", n.quarantined},
+      {"retry_at_monotonic_ns", n.retry_at_monotonic_ns},
+      {std::string{keys::kRecorderFailed}, n.failed},
+      {std::string{keys::kRecorderFailedLogs}, n.recorder_failed_logs},
+      {std::string{keys::kLogCapped}, n.log_capped},
+      {std::string{keys::kLogGap}, n.log_gap},
+      {std::string{keys::kGapLogs}, n.gap_logs},
+      {"described", n.described},
+      {"endpoint_mismatch", n.endpoint_mismatch},
+      {"loop_tier", n.realtime ? process::TierName(n.realtime->tier) : ""},
+      {"realtime", n.realtime ? process::GrantName(n.realtime->grant()) : ""},
+      {"realtime_refused",
+       n.realtime ? process::RefusedStepNames(n.realtime->refused) : ""},
+  };
+  if (n.delivery) AddDelivery(node, *n.delivery, /*by_subsystem=*/true);
+  node["record_count"] = n.record_count;
+  node["runs_dropped"] = n.runs_dropped;
+  if (n.http_port) node["http_port"] = *n.http_port;
+  OrderedJson runs = OrderedJson::array();
+  for (const NodeRun& run : n.runs) {
+    OrderedJson r = {
+        {"pid", run.pid},
+        {"start_wall_ns", run.start_wall_ns},
+        {"end_wall_ns", run.end_wall_ns},
+        {"exit_code", run.exit_code},
+        {"exit_signal", run.exit_signal},
+        {"reason", run.reason},
+        {"stopped_by_session", run.stopped_by_session},
+    };
+    if (run.delivery) AddDelivery(r, *run.delivery, /*by_subsystem=*/false);
+    runs.push_back(std::move(r));
+  }
+  node["runs"] = std::move(runs);
+  return node;
 }
 
 }  // namespace
 
 std::string SessionManifest::ToJson() const {
   namespace keys = event::session_manifest;
-  std::ostringstream ss;
-  ss << "{\n";
-  ss << "  " << Key(keys::kSessionId) << session_id << ",\n";
-  ss << "  " << Key(keys::kConfigPath) << Quoted(config_path) << ",\n";
-  ss << "  \"config_sha256\": " << Quoted(config_sha256) << ",\n";
-  ss << "  \"git_revision\": " << Quoted(git_revision) << ",\n";
-  ss << "  \"git_dirty\": " << (git_dirty ? "true" : "false") << ",\n";
+  OrderedJson doc = {
+      {std::string{keys::kSessionId}, session_id},
+      {std::string{keys::kConfigPath}, config_path},
+      {"config_sha256", config_sha256},
+      {"git_revision", git_revision},
+      {"git_dirty", git_dirty},
+  };
   if (!talos_git_revision.empty()) {
-    ss << "  \"talos_git_revision\": " << Quoted(talos_git_revision) << ",\n";
-    ss << "  \"talos_git_dirty\": " << (talos_git_dirty ? "true" : "false")
-       << ",\n";
+    doc["talos_git_revision"] = talos_git_revision;
+    doc["talos_git_dirty"] = talos_git_dirty;
   }
-  ss << "  \"output_dir\": " << Quoted(output_dir) << ",\n";
-  ss << "  \"launcher_log\": " << Quoted(launcher_log) << ",\n";
-  ss << "  \"simulation\": " << (simulation ? "true" : "false") << ",\n";
-  if (period_us) ss << "  \"period_us\": " << *period_us << ",\n";
-  if (command_timeout_us) {
-    ss << "  \"command_timeout_us\": " << *command_timeout_us << ",\n";
-  }
+  doc["output_dir"] = output_dir;
+  doc["launcher_log"] = launcher_log;
+  doc[std::string{keys::kSimulation}] = simulation;
+  if (period_us) doc["period_us"] = *period_us;
+  if (command_timeout_us) doc["command_timeout_us"] = *command_timeout_us;
   if (field) {
-    ss << "  \"field\": {\"length_m\": " << ShortestDouble(field->length_m)
-       << ", \"width_m\": " << ShortestDouble(field->width_m) << "},\n";
+    doc["field"] = {{"length_m", field->length_m}, {"width_m", field->width_m}};
   }
   if (hardware_protocol_version) {
-    ss << "  " << Key(keys::kHardwareProtocolVersion)
-       << *hardware_protocol_version << ",\n";
+    doc[std::string{keys::kHardwareProtocolVersion}] =
+        *hardware_protocol_version;
   }
-  ss << "  \"start_wall_ns\": " << start_wall_ns << ",\n";
-  ss << "  \"end_wall_ns\": " << end_wall_ns << ",\n";
-  ss << "  " << Key(keys::kFinalVersion) << (final_version ? "true" : "false")
-     << ",\n";
-  ss << "  \"stopped_before_start\": "
-     << (stopped_before_start ? "true" : "false") << ",\n";
-  ss << "  \"session_lock_lost\": " << (session_lock_lost ? "true" : "false")
-     << ",\n";
-  ss << "  \"directory_lock_lost\": "
-     << (directory_lock_lost ? "true" : "false") << ",\n";
-  ss << "  \"directory_lock_retaken\": "
-     << (directory_lock_retaken ? "true" : "false") << ",\n";
+  doc[std::string{keys::kStartWallNs}] = start_wall_ns;
+  doc[std::string{keys::kEndWallNs}] = end_wall_ns;
+  doc[std::string{keys::kFinalVersion}] = final_version;
+  doc["stopped_before_start"] = stopped_before_start;
+  doc["session_lock_lost"] = session_lock_lost;
+  doc["directory_lock_lost"] = directory_lock_lost;
+  doc["directory_lock_retaken"] = directory_lock_retaken;
   if (!studio_bridge_left_out.empty()) {
-    ss << "  \"studio_bridge_left_out\": " << Quoted(studio_bridge_left_out)
-       << ",\n";
+    doc["studio_bridge_left_out"] = studio_bridge_left_out;
   }
-  ss << "  " << Key(keys::kNodes) << "[\n";
-  for (std::size_t i = 0; i < nodes.size(); ++i) {
-    const auto& n = nodes[i];
-    ss << "    {\n";
-    ss << "      \"name\": " << Quoted(n.name) << ",\n";
-    ss << "      \"target\": " << Quoted(n.target) << ",\n";
-    ss << "      \"critical\": " << (n.critical ? "true" : "false") << ",\n";
-    ss << "      \"studio_bridge\": " << (n.studio_bridge ? "true" : "false")
-       << ",\n";
-    ss << "      \"binary_path\": " << Quoted(n.binary_path) << ",\n";
-    ss << "      \"binary_sha256\": " << Quoted(n.binary_sha256) << ",\n";
-    ss << "      \"log_path\": " << Quoted(n.log_path) << ",\n";
-    ss << "      " << Key(keys::kLogPaths) << "[";
-    for (std::size_t j = 0; j < n.log_paths.size(); ++j) {
-      ss << (j ? ", " : "") << Quoted(n.log_paths[j]);
-    }
-    ss << "],\n";
-    ss << "      \"pid\": " << n.pid << ",\n";
-    ss << "      \"exit_code\": " << n.exit_code << ",\n";
-    ss << "      \"exit_signal\": " << n.exit_signal << ",\n";
-    ss << "      \"restart_count\": " << n.restart_count << ",\n";
-    ss << "      \"quarantined\": " << (n.quarantined ? "true" : "false")
-       << ",\n";
-    ss << "      \"retry_at_monotonic_ns\": " << n.retry_at_monotonic_ns
-       << ",\n";
-    ss << "      " << Key(keys::kRecorderFailed)
-       << (n.failed ? "true" : "false") << ",\n";
-    ss << "      " << Key(keys::kRecorderFailedLogs) << "[";
-    for (std::size_t j = 0; j < n.recorder_failed_logs.size(); ++j) {
-      ss << (j ? ", " : "") << Quoted(n.recorder_failed_logs[j]);
-    }
-    ss << "],\n";
-    ss << "      " << Key(keys::kLogCapped) << (n.log_capped ? "true" : "false")
-       << ",\n";
-    ss << "      " << Key(keys::kLogGap) << (n.log_gap ? "true" : "false")
-       << ",\n";
-    ss << "      " << Key(keys::kGapLogs) << "[";
-    for (std::size_t j = 0; j < n.gap_logs.size(); ++j) {
-      ss << (j ? ", " : "") << Quoted(n.gap_logs[j]);
-    }
-    ss << "],\n";
-    ss << "      \"described\": " << (n.described ? "true" : "false") << ",\n";
-    ss << "      \"endpoint_mismatch\": "
-       << (n.endpoint_mismatch ? "true" : "false") << ",\n";
-    ss << "      \"loop_tier\": "
-       << Quoted(n.realtime ? process::TierName(n.realtime->tier) : "")
-       << ",\n";
-    ss << "      \"realtime\": "
-       << Quoted(n.realtime ? process::GrantName(n.realtime->grant()) : "")
-       << ",\n";
-    ss << "      \"realtime_refused\": "
-       << Quoted(n.realtime ? process::RefusedStepNames(n.realtime->refused)
-                            : "")
-       << ",\n";
-    // Absent until a run's registry row was seen, so a reader can tell
-    // nothing lost from never watched.
-    if (n.delivery) {
-      const DeliveryCounts& d = *n.delivery;
-      ss << "      \"wake_failures\": " << d.wake_failures << ",\n";
-      ss << "      \"stalled_arms\": " << d.stalled_arms << ",\n";
-      ss << "      \"wake_fallbacks\": " << d.wake_fallbacks << ",\n";
-      ss << "      \"requests_skipped\": " << d.requests_skipped_total()
-         << ",\n";
-      ss << "      \"requests_skipped_by_subsystem\": {";
-      for (std::size_t j = 0; j < d.requests_skipped.size(); ++j) {
-        ss << (j ? ", " : "") << Quoted(d.requests_skipped[j].first) << ": "
-           << d.requests_skipped[j].second;
-      }
-      ss << "},\n";
-    }
-    ss << "      \"record_count\": " << n.record_count << ",\n";
-    ss << "      \"runs_dropped\": " << n.runs_dropped << ",\n";
-    if (n.http_port) {
-      ss << "      \"http_port\": " << *n.http_port << ",\n";
-    }
-    // Last: a run holds no nested object or array, and no node field
-    // follows the runs.
-    ss << "      \"runs\": [";
-    for (std::size_t j = 0; j < n.runs.size(); ++j) {
-      const NodeRun& run = n.runs[j];
-      ss << (j ? ",\n        {" : "\n        {") << "\"pid\": " << run.pid
-         << ", \"start_wall_ns\": " << run.start_wall_ns
-         << ", \"end_wall_ns\": " << run.end_wall_ns
-         << ", \"exit_code\": " << run.exit_code
-         << ", \"exit_signal\": " << run.exit_signal
-         << ", \"reason\": " << Quoted(run.reason)
-         << ", \"stopped_by_session\": "
-         << (run.stopped_by_session ? "true" : "false");
-      if (run.delivery) {
-        ss << ", \"wake_failures\": " << run.delivery->wake_failures
-           << ", \"stalled_arms\": " << run.delivery->stalled_arms
-           << ", \"wake_fallbacks\": " << run.delivery->wake_fallbacks
-           << ", \"requests_skipped\": "
-           << run.delivery->requests_skipped_total();
-      }
-      ss << "}";
-    }
-    ss << (n.runs.empty() ? "]\n" : "\n      ]\n");
-    ss << "    }" << (i + 1 < nodes.size() ? "," : "") << "\n";
-  }
-  ss << "  ]\n";
-  ss << "}\n";
-  return ss.str();
+  OrderedJson nodes_json = OrderedJson::array();
+  for (const auto& n : nodes) nodes_json.push_back(NodeToJson(n));
+  doc[std::string{keys::kNodes}] = std::move(nodes_json);
+
+  std::string out;
+  FormatManifestJson(doc, 0, out);
+  out += '\n';
+  return out;
 }
 
 std::string NodeLogPath(const std::string& output_dir, std::string_view name,

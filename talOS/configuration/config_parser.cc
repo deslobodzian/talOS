@@ -70,24 +70,28 @@ void CheckSubsystemFileHeader(const toml::table& document,
   }
 }
 
+void MergeTrajectorySources(
+    std::map<std::string, TrajectorySources>& target,
+    std::map<std::string, TrajectorySources>& overrides) {
+  for (auto& [subsystem, entries] : overrides) {
+    for (auto& [entry, where] : entries) {
+      target[subsystem].insert_or_assign(entry, std::move(where));
+    }
+  }
+}
+
 // Rewrites `holder`'s [trajectories] paths relative to `file`'s directory,
 // validating each entry, and records into `sources` where each was set
 // (`where`). Existence is checked later, on the merged result, so an entry a
 // later file overrides is never required or listed.
 void RebaseTrajectories(toml::table& holder, const std::string& file,
                         const std::string& where, TrajectorySources& sources) {
-  namespace fs = std::filesystem;
-  const fs::path base = fs::path(file).parent_path();
+  const std::filesystem::path base = std::filesystem::path(file).parent_path();
   auto entries = internal::ReadTrajectories(holder, where);
   auto* section = holder["trajectories"].as_table();
   if (section == nullptr) return;
   for (auto& [name, path] : entries) {
-    const fs::path rel{path};
-    const std::string resolved =
-        (rel.is_absolute() || base.empty() ? rel : base / rel)
-            .lexically_normal()
-            .string();
-    section->insert_or_assign(name, resolved);
+    section->insert_or_assign(name, internal::ResolveRelativePath(base, path));
     sources.insert_or_assign(name, where);
   }
 }
@@ -140,11 +144,8 @@ std::string RebaseStudioDashboard(toml::table& document,
   }
   internal::CheckNoNulByte(*value, file + ": [studio] dashboard");
   const std::filesystem::path base = std::filesystem::path(file).parent_path();
-  const std::filesystem::path rel{*value};
-  studio->insert_or_assign(
-      "dashboard", (rel.is_absolute() || base.empty() ? rel : base / rel)
-                       .lexically_normal()
-                       .string());
+  studio->insert_or_assign("dashboard",
+                           internal::ResolveRelativePath(base, *value));
   return file;
 }
 
@@ -262,7 +263,7 @@ toml::table ExpandManifest(
                                     " (expected name, path, node, defaults)");
       }
     }
-    std::optional<std::string> node;
+    std::string node;
     if (entry->contains("node")) {
       node = internal::ReadNonEmpty(*entry, "node", "", "[[subsystems]] entry");
     }
@@ -297,12 +298,8 @@ toml::table ExpandManifest(
       const std::string raw_def =
           internal::ReadNonEmpty(*header, "defaults", "", "[subsystem]");
       internal::CheckNoNulByte(raw_def, file + ": [subsystem] defaults");
-      const fs::path sub_base = fs::path(file).parent_path();
-      const fs::path def_rel{raw_def};
-      defaults_file =
-          (def_rel.is_absolute() || sub_base.empty() ? def_rel
-                                                     : sub_base / def_rel)
-              .string();
+      defaults_file = internal::ResolveRelativePath(
+          fs::path(file).parent_path(), raw_def, /*normalize=*/false);
     }
     if (entry_defaults) {
       defaults_file = *entry_defaults;
@@ -348,7 +345,7 @@ toml::table ExpandManifest(
       if (k.str() != "subsystem")
         view.insert_or_assign(std::string(k.str()), v);
     }
-    if (node) view.insert_or_assign("node", *node);
+    if (!node.empty()) view.insert_or_assign("node", node);
     subs_view.insert_or_assign(name, std::move(view));
   }
   return subs_view;
@@ -446,12 +443,8 @@ toml::table ResolveRobotConfig(const std::string& path,
   if (tbl.contains("include")) {
     const std::string inc_str =
         internal::ReadNonEmpty(tbl, "include", "", "top-level");
-    const fs::path base_dir = fs::path(path).parent_path();
-    const fs::path inc_rel{inc_str};
-    const std::string inc_file =
-        (inc_rel.is_absolute() || base_dir.empty() ? inc_rel
-                                                   : base_dir / inc_rel)
-            .string();
+    const std::string inc_file = internal::ResolveRelativePath(
+        fs::path(path).parent_path(), inc_str, /*normalize=*/false);
     toml::table base = read(inc_file);
     internal::CheckDocumentStructure(base, inc_file);
     const std::string base_dashboard = RebaseStudioDashboard(base, inc_file);
@@ -485,11 +478,7 @@ toml::table ResolveRobotConfig(const std::string& path,
     }
     std::map<std::string, TrajectorySources> base_sources;
     RebaseSubsystemTablesTrajectories(base, inc_file, base_sources);
-    for (auto& [subsystem, entries] : table_sources) {
-      for (auto& [entry, where] : entries) {
-        base_sources[subsystem].insert_or_assign(entry, std::move(where));
-      }
-    }
+    MergeTrajectorySources(base_sources, table_sources);
     table_sources = std::move(base_sources);
     if (base.contains("include")) {
       throw std::invalid_argument("nested 'include' is not supported in " +
@@ -521,12 +510,7 @@ toml::table ResolveRobotConfig(const std::string& path,
             "subsystems",
             ExpandManifest(*base_subs, inc_file, /*paths_normalized=*/true,
                            read, data, &manifest_sources));
-        for (auto& [subsystem, entries] : table_sources) {
-          for (auto& [entry, where] : entries) {
-            manifest_sources[subsystem].insert_or_assign(entry,
-                                                         std::move(where));
-          }
-        }
+        MergeTrajectorySources(manifest_sources, table_sources);
         table_sources = std::move(manifest_sources);
       }
     } else if (auto* base_tables = base["subsystems"].as_table()) {

@@ -1,13 +1,12 @@
 #include "talOS/introspection/describe.h"
 
 #include <cctype>
-#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <nlohmann/json.hpp>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -53,13 +52,32 @@ constexpr std::uint32_t kHexNibbleMask = 0xFu;
 constexpr int kHexHashTopShiftBits = 60;
 constexpr std::size_t kHexHashTotalChars = 18;
 constexpr int kHexAlphaBase = 10;
-constexpr std::size_t kUnicodeEscapeHexDigits = 4;
-constexpr std::size_t kUnicodeEscapeAdvanceChars = 5;
-constexpr std::size_t kUnicodeEscapeDigit0Offset = 1;
-constexpr std::size_t kUnicodeEscapeDigit1Offset = 2;
-constexpr std::size_t kUnicodeEscapeDigit2Offset = 3;
-constexpr std::size_t kUnicodeEscapeDigit3Offset = 4;
-constexpr std::string_view kTrueLiteral = "true";
+constexpr std::size_t kUnicodeEscapeTotalChars = 6;
+
+// UTF-8 encoding of Private Use Area sentinel U+E000 used while round-tripping
+// raw non-UTF-8 byte escapes (\u0080..\u00ff) through nlohmann::json.
+constexpr std::string_view kPuaSentinelUtf8 = "\xEE\x80\x80";
+constexpr unsigned char kPuaUtf8Lead = 0xEE;
+constexpr unsigned char kUtf8ContMask = 0x3F;
+constexpr unsigned kUtf8ContShiftBits = 6;
+
+struct FlagField {
+  std::string_view key;
+  std::uint32_t bit;
+  bool always_emit;
+};
+
+constexpr FlagField kFlagFields[] = {
+    {"external", naming::kSourceFlagExternal, true},
+    {"optional", naming::kSourceFlagOptional, true},
+    {"observer", naming::kSourceFlagObserver, true},
+    {"hardware_request", naming::kSourceFlagHardwareRequest, false},
+    {"untargeted_outputs", naming::kSourceFlagUntargetedOutputs, false},
+    {"operator_arming", naming::kSourceFlagOperatorArming, false},
+    {"internal_driver_station", naming::kSourceFlagInternalDriverStation,
+     false},
+    {"latest_only", naming::kSourceFlagLatestOnly, false},
+};
 
 // Length of a well-formed RFC 3629 UTF-8 sequence starting at `text[0]` (a
 // non-ASCII byte), or 0 if invalid.
@@ -93,22 +111,6 @@ std::size_t Utf8Length(std::string_view text) {
   return length;
 }
 
-void SkipSpace(std::string_view text, std::size_t& at) {
-  while (at < text.size() &&
-         (std::isspace(static_cast<unsigned char>(text[at])) != 0)) {
-    ++at;
-  }
-}
-
-// Consumes `c` (after any whitespace); false when the next character is
-// anything else.
-bool Expect(std::string_view text, std::size_t& at, char c) {
-  SkipSpace(text, at);
-  if (at >= text.size() || text[at] != c) return false;
-  ++at;
-  return true;
-}
-
 int HexDigit(char c) {
   if (c >= '0' && c <= '9') return c - '0';
   if (c >= 'a' && c <= 'f') return c - 'a' + kHexAlphaBase;
@@ -116,293 +118,282 @@ int HexDigit(char c) {
   return -1;
 }
 
-// Advances `at` past `"key":` and any following whitespace. An occurrence not
-// followed by ':' is a string value (a parameter named "sources"), not the
-// key, so the search goes on past it.
-bool Field(std::string_view text, std::string_view key, std::size_t& at) {
-  const std::string needle = "\"" + std::string{key} + "\"";
-  for (std::size_t found = text.find(needle, at);
-       found != std::string_view::npos;
-       found = text.find(needle, found + needle.size())) {
-    std::size_t cursor = found + needle.size();
-    if (!Expect(text, cursor, ':')) continue;
-    SkipSpace(text, cursor);
-    at = cursor;
+// Validates that every `\u` escape inside a JSON string is `\u00XX` (rejecting
+// malformed or >0xFF escapes) and tags `\u0080..\u00ff` with a PUA sentinel so
+// nlohmann::json preserves the exact raw byte that AppendJsonString escaped.
+bool PreprocessRawByteEscapes(std::string_view text, std::string& out,
+                              bool& has_raw_bytes) {
+  has_raw_bytes = false;
+  if (text.find("\\u") == std::string_view::npos) return true;
+  out.clear();
+  out.reserve(text.size());
+  bool in_string = false;
+  for (std::size_t i = 0; i < text.size();) {
+    const char c = text[i];
+    if (!in_string || c == '"') {
+      if (c == '"') in_string = !in_string;
+      out += c;
+      ++i;
+      continue;
+    }
+    if (text.substr(i).starts_with(kPuaSentinelUtf8)) {
+      out += "\\uE000\\uE000";
+      has_raw_bytes = true;
+      i += kPuaSentinelUtf8.size();
+      continue;
+    }
+    if (c != '\\') {
+      out += c;
+      ++i;
+      continue;
+    }
+    if (i + 1 >= text.size()) return false;
+    if (text[i + 1] != 'u') {
+      out.append(text.substr(i, 2));
+      i += 2;
+      continue;
+    }
+    if (i + kUnicodeEscapeTotalChars > text.size()) return false;
+    int code = 0;
+    for (std::size_t k = 2; k < kUnicodeEscapeTotalChars; ++k) {
+      const int digit = HexDigit(text[i + k]);
+      if (digit < 0) return false;
+      code = (code << kHexNibbleBits) | digit;
+    }
+    if (code > static_cast<int>(kByteMask)) return false;
+    if (code >= kAsciiLimit) {
+      out += "\\uE000\\uE0";
+      out.append(text.substr(i + kUnicodeEscapeTotalChars - 2, 2));
+      has_raw_bytes = true;
+    } else {
+      out.append(text.substr(i, kUnicodeEscapeTotalChars));
+    }
+    i += kUnicodeEscapeTotalChars;
+  }
+  return true;
+}
+
+std::string RestoreRawBytes(std::string value, bool has_raw_bytes) {
+  if (!has_raw_bytes) return value;
+  std::string out;
+  out.reserve(value.size());
+  for (std::size_t i = 0; i < value.size();) {
+    if (std::string_view{value}.substr(i).starts_with(kPuaSentinelUtf8) &&
+        i + 2 * kUtf8SequenceLen3 <= value.size() &&
+        static_cast<unsigned char>(value[i + kUtf8SequenceLen3]) ==
+            kPuaUtf8Lead) {
+      const auto b1 =
+          static_cast<unsigned char>(value[i + kUtf8SequenceLen3 + 1]);
+      const auto b2 =
+          static_cast<unsigned char>(value[i + kUtf8SequenceLen3 + 2]);
+      const unsigned code =
+          ((b1 & kUtf8ContMask) << kUtf8ContShiftBits) | (b2 & kUtf8ContMask);
+      if (code == 0) {
+        out += kPuaSentinelUtf8;
+      } else {
+        out += static_cast<char>(code & kByteMask);
+      }
+      i += 2 * kUtf8SequenceLen3;
+    } else {
+      out += value[i++];
+    }
+  }
+  return out;
+}
+
+bool ParseJsonChecked(std::string_view text, nlohmann::json& out,
+                      bool& has_raw_bytes) {
+  std::string prepared;
+  if (!PreprocessRawByteEscapes(text, prepared, has_raw_bytes)) return false;
+  const std::string_view slice = prepared.empty() ? text : prepared;
+  out = nlohmann::json::parse(slice.begin(), slice.end(), nullptr,
+                              /*allow_exceptions=*/false);
+  return !out.is_discarded();
+}
+
+bool ReadInt64(const nlohmann::json& value, std::int64_t& out) {
+  if (value.is_number_unsigned()) {
+    const auto u = value.get<std::uint64_t>();
+    if (u >
+        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+      return false;
+    }
+    out = static_cast<std::int64_t>(u);
+    return true;
+  }
+  if (value.is_number_integer()) {
+    out = value.get<std::int64_t>();
     return true;
   }
   return false;
 }
 
-// Finds the next occurrence of `target` in `text` at or after `from` outside
-// any double-quoted JSON string literal (respecting `\` escapes). Returns npos
-// on an unterminated string or if `target` is absent.
-std::size_t FindOutsideString(std::string_view text, std::size_t from,
-                              char target) {
-  bool in_string = false;
-  for (std::size_t i = from; i < text.size(); ++i) {
-    const char c = text[i];
-    if (in_string) {
-      if (c == '\\') {
-        if (i + 1 >= text.size()) return std::string_view::npos;
-        ++i;
-      } else if (c == '"') {
-        in_string = false;
-      }
-      continue;
-    }
-    if (c == '"') {
-      in_string = true;
-    } else if (c == target) {
-      return i;
-    }
-  }
-  return std::string_view::npos;
-}
-
-bool ParseString(std::string_view text, std::size_t& at, std::string& out) {
-  if (at >= text.size() || text[at] != '"') return false;
-  out.clear();
-  std::size_t cursor = at + 1;
-  while (cursor < text.size() && text[cursor] != '"') {
-    if (text[cursor] != '\\') {
-      out += text[cursor++];
-      continue;
-    }
-    ++cursor;
-    if (cursor >= text.size()) return false;
-    const char esc = text[cursor];
-    switch (esc) {
-      case '"':
-      case '\\':
-      case '/':
-        out += esc;
-        ++cursor;
-        break;
-      case 'b':
-        out += '\b';
-        ++cursor;
-        break;
-      case 'f':
-        out += '\f';
-        ++cursor;
-        break;
-      case 'n':
-        out += '\n';
-        ++cursor;
-        break;
-      case 'r':
-        out += '\r';
-        ++cursor;
-        break;
-      case 't':
-        out += '\t';
-        ++cursor;
-        break;
-      case 'u': {
-        if (cursor + kUnicodeEscapeHexDigits >= text.size()) return false;
-        const int h0 = HexDigit(text[cursor + kUnicodeEscapeDigit0Offset]);
-        const int h1 = HexDigit(text[cursor + kUnicodeEscapeDigit1Offset]);
-        const int h2 = HexDigit(text[cursor + kUnicodeEscapeDigit2Offset]);
-        const int h3 = HexDigit(text[cursor + kUnicodeEscapeDigit3Offset]);
-        if (h0 != 0 || h1 != 0 || h2 < 0 || h3 < 0) return false;
-        out += static_cast<char>((h2 << kHexNibbleBits) | h3);
-        cursor += kUnicodeEscapeAdvanceChars;
-        break;
-      }
-      default:
-        return false;
-    }
-  }
-  if (cursor >= text.size()) return false;
-  at = cursor + 1;
+bool ReadUint32(const nlohmann::json& value, std::uint32_t& out) {
+  if (!value.is_number_unsigned()) return false;
+  const auto u = value.get<std::uint64_t>();
+  if (u > std::numeric_limits<std::uint32_t>::max()) return false;
+  out = static_cast<std::uint32_t>(u);
   return true;
 }
 
-bool ParseNumber(std::string_view text, std::size_t& at, std::int64_t& out) {
-  std::size_t cursor = at;
-  if (cursor < text.size() && text[cursor] == '-') ++cursor;
-  const std::size_t digits_start = cursor;
-  while (cursor < text.size() &&
-         (std::isdigit(static_cast<unsigned char>(text[cursor])) != 0)) {
-    ++cursor;
-  }
-  if (cursor == digits_start) return false;
-  if (cursor < text.size()) {
-    const auto next = static_cast<unsigned char>(text[cursor]);
-    if (std::isspace(next) == 0 && next != ',' && next != '}' && next != ']') {
-      return false;
-    }
-  }
-  std::int64_t value = 0;
-  const auto [end, ec] =
-      std::from_chars(text.data() + at, text.data() + cursor, value);
-  if (ec != std::errc{} || end != text.data() + cursor) return false;
-  out = value;
-  at = cursor;
+bool ReadStringField(const nlohmann::json& obj, std::string_view key,
+                     bool has_raw_bytes, std::string& out) {
+  const auto it = obj.find(key);
+  if (it == obj.end() || !it->is_string()) return false;
+  out = RestoreRawBytes(it->get<std::string>(), has_raw_bytes);
   return true;
 }
 
-bool ParseUint32(std::string_view text, std::size_t& at, std::uint32_t& out) {
-  std::int64_t value = 0;
-  if (!ParseNumber(text, at, value) || value < 0 ||
-      value > std::numeric_limits<std::uint32_t>::max()) {
-    return false;
-  }
-  out = static_cast<std::uint32_t>(value);
-  return true;
-}
-
-// By value: nothing reads the cursor afterwards, and a reference here would
-// advertise an advance that callers do not use.
-bool ParseBoolean(std::string_view text, std::size_t at) {
-  return text.compare(at, kTrueLiteral.size(), kTrueLiteral) == 0;
+bool ReadBoolFlag(const nlohmann::json& obj, std::string_view key) {
+  const auto it = obj.find(key);
+  return it != obj.end() && it->is_boolean() && it->get<bool>();
 }
 
 bool KindFromString(std::string_view text, event::SourceKind& out) {
-  if (text == "TIMER") {
-    out = event::SourceKind::TIMER;
-  } else if (text == "WATCHER") {
-    out = event::SourceKind::WATCHER;
-  } else if (text == "FETCHER") {
-    out = event::SourceKind::FETCHER;
-  } else if (text == "SENDER") {
-    out = event::SourceKind::SENDER;
-  } else {
+  constexpr std::pair<std::string_view, event::SourceKind> kKinds[] = {
+      {"TIMER", event::SourceKind::TIMER},
+      {"WATCHER", event::SourceKind::WATCHER},
+      {"FETCHER", event::SourceKind::FETCHER},
+      {"SENDER", event::SourceKind::SENDER},
+  };
+  for (const auto& [name, kind] : kKinds) {
+    if (text == name) {
+      out = kind;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ParseSourceEntry(const nlohmann::json& entry, bool has_raw_bytes,
+                      naming::SourceShape& source, std::string& error) {
+  const auto fail = [&](std::string msg) {
+    error = std::move(msg);
     return false;
-  }
-  return true;
-}
-
-// The params array at `at`, read token by token in the order DescribeToJson
-// writes: a key may hold any character, brackets and braces included, so
-// finding the next ']' would cut one short.
-bool ParseParams(std::string_view text, std::size_t at,
-                 std::vector<ParamRead>& out, std::string& error) {
-  error = "malformed params";
-  if (!Expect(text, at, '[')) return false;
-  if (Expect(text, at, ']')) {
-    error.clear();
-    return true;
-  }
-  for (;;) {
-    ParamRead read;
-    std::string label;
-    if (!Expect(text, at, '{')) return false;
-    SkipSpace(text, at);
-    if (!ParseString(text, at, label) || label != "subsystem" ||
-        !Expect(text, at, ':')) {
-      return false;
-    }
-    SkipSpace(text, at);
-    if (!ParseString(text, at, read.subsystem) || !Expect(text, at, ',')) {
-      return false;
-    }
-    SkipSpace(text, at);
-    if (!ParseString(text, at, label) || label != "key" ||
-        !Expect(text, at, ':')) {
-      return false;
-    }
-    SkipSpace(text, at);
-    if (!ParseString(text, at, read.key) || !Expect(text, at, '}')) {
-      return false;
-    }
-    out.push_back(std::move(read));
-    if (Expect(text, at, ']')) break;
-    if (!Expect(text, at, ',')) return false;
-  }
-  error.clear();
-  return true;
-}
-
-bool ParseSourceEntry(std::string_view entry, naming::SourceShape& source,
-                      std::string& error) {
-  std::size_t field = 0;
+  };
+  if (!entry.is_object()) return fail("source entry is not an object");
   std::string kind;
-  if (!Field(entry, "kind", field) || !ParseString(entry, field, kind)) {
-    error = "source has no kind";
-    return false;
+  if (!ReadStringField(entry, "kind", has_raw_bytes, kind)) {
+    return fail("source has no kind");
   }
   if (!KindFromString(kind, source.kind)) {
-    error = "unknown source kind '" + kind + "'";
-    return false;
+    return fail("unknown source kind '" + kind + "'");
   }
-  if (!Field(entry, "name", field) || !ParseString(entry, field, source.name)) {
-    error = "source of kind " + kind + " has no name";
-    return false;
+  if (!ReadStringField(entry, "name", has_raw_bytes, source.name)) {
+    return fail("source of kind " + kind + " has no name");
   }
-  if (!Field(entry, "message_bytes", field)) {
-    error = "source '" + source.name + "' has no message_bytes";
-    return false;
+  const auto bytes_it = entry.find("message_bytes");
+  if (bytes_it == entry.end()) {
+    return fail("source '" + source.name + "' has no message_bytes");
   }
-  if (!ParseUint32(entry, field, source.message_bytes)) {
-    error = "source '" + source.name + "' has invalid message_bytes";
-    return false;
+  if (!ReadUint32(*bytes_it, source.message_bytes)) {
+    return fail("source '" + source.name + "' has invalid message_bytes");
   }
-
-  // Absent attributes mean false.
-  struct FlagField {
-    std::string_view key;
-    std::uint32_t bit;
-  };
-  static constexpr FlagField kFlagFields[] = {
-      {"external", naming::kSourceFlagExternal},
-      {"optional", naming::kSourceFlagOptional},
-      {"observer", naming::kSourceFlagObserver},
-      {"hardware_request", naming::kSourceFlagHardwareRequest},
-      {"untargeted_outputs", naming::kSourceFlagUntargetedOutputs},
-      {"operator_arming", naming::kSourceFlagOperatorArming},
-      {"internal_driver_station", naming::kSourceFlagInternalDriverStation},
-      {"latest_only", naming::kSourceFlagLatestOnly},
-  };
-  for (const auto& [key, bit] : kFlagFields) {
-    std::size_t attribute = 0;
-    if (Field(entry, key, attribute) && ParseBoolean(entry, attribute)) {
-      source.flags |= bit;
-    }
+  for (const auto& flag : kFlagFields) {
+    if (ReadBoolFlag(entry, flag.key)) source.flags |= flag.bit;
   }
-
-  // Every topic end names its schema and ring layout: the launcher creates the
-  // segment from them.
   if (source.kind != event::SourceKind::TIMER) {
-    std::size_t at_schema = 0;
-    if (!Field(entry, "schema", at_schema) ||
-        !ParseString(entry, at_schema, source.schema) ||
+    if (!ReadStringField(entry, "schema", has_raw_bytes, source.schema) ||
         source.schema.empty()) {
-      error = "source '" + source.name + "' has no schema";
-      return false;
+      return fail("source '" + source.name + "' has no schema");
     }
     std::string hash;
-    std::size_t at_hash = 0;
-    if (!Field(entry, "schema_hash", at_hash) ||
-        !ParseString(entry, at_hash, hash) ||
+    if (!ReadStringField(entry, "schema_hash", has_raw_bytes, hash) ||
         !DescribeReader::ParseHex(hash, source.schema_hash)) {
-      error = "source '" + source.name + "' has no schema_hash";
-      return false;
+      return fail("source '" + source.name + "' has no schema_hash");
     }
-    std::size_t at_alignment = 0;
-    std::size_t at_slots = 0;
-    if (!Field(entry, "alignment", at_alignment) ||
-        !Field(entry, "slots", at_slots)) {
-      error = "source '" + source.name + "' has no ring layout";
-      return false;
+    const auto align_it = entry.find("alignment");
+    const auto slots_it = entry.find("slots");
+    if (align_it == entry.end() || slots_it == entry.end()) {
+      return fail("source '" + source.name + "' has no ring layout");
     }
-    if (!ParseUint32(entry, at_alignment, source.alignment) ||
-        !ParseUint32(entry, at_slots, source.slots)) {
-      error = "source '" + source.name + "' has invalid ring layout";
-      return false;
+    if (!ReadUint32(*align_it, source.alignment) ||
+        !ReadUint32(*slots_it, source.slots)) {
+      return fail("source '" + source.name + "' has invalid ring layout");
     }
-    // Absent means a layout without reflection bytes.
-    std::size_t at_bfbs = 0;
-    if (Field(entry, "bfbs", at_bfbs)) {
-      std::string encoded;
-      if (!ParseString(entry, at_bfbs, encoded) ||
-          !FromBase64(encoded, source.bfbs)) {
-        error = "source '" + source.name + "' has malformed bfbs";
-        return false;
+    if (const auto bfbs_it = entry.find("bfbs"); bfbs_it != entry.end()) {
+      if (!bfbs_it->is_string() ||
+          !FromBase64(bfbs_it->get_ref<const std::string&>(), source.bfbs)) {
+        return fail("source '" + source.name + "' has malformed bfbs");
       }
     }
   }
   return true;
+}
+
+bool ParseDescriptionObject(const nlohmann::json& obj, bool has_raw_bytes,
+                            Description& out, std::string& error) {
+  const auto fail = [&](std::string msg) {
+    error = std::move(msg);
+    return false;
+  };
+  out = Description{};
+  if (!obj.is_object()) {
+    return fail(
+        "no describe_version field; the binary did not answer --describe");
+  }
+  const auto ver_it = obj.find("describe_version");
+  if (ver_it == obj.end()) {
+    return fail(
+        "no describe_version field; the binary did not answer --describe");
+  }
+  std::int64_t version = 0;
+  if (!ReadInt64(*ver_it, version)) return fail("invalid describe_version");
+  if (version != kDescribeVersion) {
+    return fail("describe_version " + std::to_string(version) + ", expected " +
+                std::to_string(kDescribeVersion));
+  }
+  if (!ReadStringField(obj, "name", has_raw_bytes, out.name)) {
+    return fail("no name field");
+  }
+  if (!ReadStringField(obj, "target", has_raw_bytes, out.target)) {
+    return fail("no target field");
+  }
+  out.reads_graph = ReadBoolFlag(obj, "reads_graph");
+  out.holds_stop = ReadBoolFlag(obj, "holds_stop");
+  out.abi_update = ReadBoolFlag(obj, "abi_update");
+
+  if (const auto params_it = obj.find("params"); params_it != obj.end()) {
+    if (!params_it->is_array()) return fail("malformed params");
+    auto& params = out.params.emplace();
+    params.reserve(params_it->size());
+    for (const auto& entry : *params_it) {
+      ParamRead read;
+      if (!entry.is_object() || entry.size() != 2 ||
+          !ReadStringField(entry, "subsystem", has_raw_bytes, read.subsystem) ||
+          !ReadStringField(entry, "key", has_raw_bytes, read.key)) {
+        return fail("malformed params");
+      }
+      params.push_back(std::move(read));
+    }
+  }
+
+  const auto sources_it = obj.find("sources");
+  if (sources_it == obj.end()) return fail("no sources field");
+  if (!sources_it->is_array()) return fail("sources is not an array");
+  out.sources.reserve(sources_it->size());
+  for (const auto& entry : *sources_it) {
+    naming::SourceShape source;
+    if (!ParseSourceEntry(entry, has_raw_bytes, source, error)) return false;
+    out.sources.push_back(std::move(source));
+  }
+  return true;
+}
+
+// Finds the position of a `"describe_version"` key followed by `:` in `text`,
+// skipping occurrences inside string values.
+std::size_t FindDescribeVersionKey(std::string_view text) {
+  static constexpr std::string_view kKey = "\"describe_version\"";
+  for (std::size_t pos = text.find(kKey); pos != std::string_view::npos;
+       pos = text.find(kKey, pos + kKey.size())) {
+    std::size_t cur = pos + kKey.size();
+    while (cur < text.size() &&
+           std::isspace(static_cast<unsigned char>(text[cur])) != 0) {
+      ++cur;
+    }
+    if (cur < text.size() && text[cur] == ':') return pos;
+  }
+  return std::string_view::npos;
 }
 
 }  // namespace
@@ -525,7 +516,6 @@ std::string DescribeToJson(const Description& description) {
   out += description.holds_stop ? "true" : "false";
   out += ",\n  \"abi_update\": ";
   out += description.abi_update ? "true" : "false";
-  // Before the sources, whose reader looks only past them.
   if (description.params) {
     out += ",\n  \"params\": [";
     for (std::size_t i = 0; i < description.params->size(); ++i) {
@@ -548,26 +538,13 @@ std::string DescribeToJson(const Description& description) {
     out += ", \"name\": ";
     AppendJsonString(out, source.name);
     out += ", \"message_bytes\": " + std::to_string(source.message_bytes);
-    out += ", \"external\": ";
-    out += source.external() ? "true" : "false";
-    out += ", \"optional\": ";
-    out += source.optional() ? "true" : "false";
-    out += ", \"observer\": ";
-    out += source.observer() ? "true" : "false";
-    if ((source.flags & naming::kSourceFlagHardwareRequest) != 0) {
-      out += ", \"hardware_request\": true";
-    }
-    if ((source.flags & naming::kSourceFlagUntargetedOutputs) != 0) {
-      out += ", \"untargeted_outputs\": true";
-    }
-    if ((source.flags & naming::kSourceFlagOperatorArming) != 0) {
-      out += ", \"operator_arming\": true";
-    }
-    if ((source.flags & naming::kSourceFlagInternalDriverStation) != 0) {
-      out += ", \"internal_driver_station\": true";
-    }
-    if ((source.flags & naming::kSourceFlagLatestOnly) != 0) {
-      out += ", \"latest_only\": true";
+    for (const auto& flag : kFlagFields) {
+      const bool set = (source.flags & flag.bit) != 0;
+      if (!flag.always_emit && !set) continue;
+      out += ", \"";
+      out += flag.key;
+      out += "\": ";
+      out += set ? "true" : "false";
     }
     if (source.kind != event::SourceKind::TIMER) {
       // The hash as a hex string: a JSON number is a double.
@@ -630,126 +607,45 @@ Description DescribeManifest(std::string name, std::string target,
 bool DescribeReader::Parse(std::string_view text, Description& out,
                            std::string& error) {
   out = Description{};
-  std::size_t at = 0;
-
-  if (!Field(text, "describe_version", at)) {
+  const std::size_t key_pos = FindDescribeVersionKey(text);
+  if (key_pos == std::string_view::npos) {
     error = "no describe_version field; the binary did not answer --describe";
     return false;
   }
-  std::int64_t version = 0;
-  if (!ParseNumber(text, at, version)) {
-    error = "invalid describe_version";
-    return false;
-  }
-  if (version != kDescribeVersion) {
-    error = "describe_version " + std::to_string(version) + ", expected " +
-            std::to_string(kDescribeVersion);
-    return false;
-  }
-  if (!Field(text, "name", at) || !ParseString(text, at, out.name)) {
-    error = "no name field";
-    return false;
-  }
-  if (!Field(text, "target", at) || !ParseString(text, at, out.target)) {
-    error = "no target field";
-    return false;
-  }
-  const std::size_t header_end = at;
-  if (!Field(text, "sources", at)) {
-    error = "no sources field";
-    return false;
-  }
-  // Optional, so a hand-written describe (the Studio bridge's) need not say it;
-  // looked up only between the target and the sources.
-  {
-    const std::string_view header = text.substr(header_end, at - header_end);
-    std::size_t flag = 0;
-    out.reads_graph =
-        Field(header, "reads_graph", flag) && ParseBoolean(header, flag);
-    flag = 0;
-    out.holds_stop =
-        Field(header, "holds_stop", flag) && ParseBoolean(header, flag);
-    flag = 0;
-    out.abi_update =
-        Field(header, "abi_update", flag) && ParseBoolean(header, flag);
-    std::size_t params = 0;
-    if (Field(header, "params", params) &&
-        !ParseParams(header, params, out.params.emplace(), error)) {
-      return false;
+  // Tolerate any banner output printed ahead of the JSON object by scanning
+  // backwards from `"describe_version":` for its enclosing `{`.
+  for (std::size_t brace = text.rfind('{', key_pos);
+       brace != std::string_view::npos;
+       brace = brace == 0 ? std::string_view::npos
+                          : text.rfind('{', brace - 1)) {
+    nlohmann::json obj;
+    bool has_raw_bytes = false;
+    if (ParseJsonChecked(text.substr(brace), obj, has_raw_bytes) &&
+        obj.is_object()) {
+      return ParseDescriptionObject(obj, has_raw_bytes, out, error);
     }
   }
-
-  // Each source is bounded to its own object's braces so a missing field
-  // cannot silently match the next source's field.
-  const std::size_t array_begin = FindOutsideString(text, at, '[');
-  if (array_begin == std::string_view::npos) {
-    error = "sources is not an array";
-    return false;
-  }
-  const std::size_t array_end = FindOutsideString(text, array_begin + 1, ']');
-  if (array_end == std::string_view::npos) {
-    error = "sources array is not terminated";
-    return false;
-  }
-
-  std::size_t cursor = array_begin + 1;
-  for (;;) {
-    const std::size_t open = FindOutsideString(text, cursor, '{');
-    if (open == std::string_view::npos || open >= array_end) break;
-    const std::size_t close = FindOutsideString(text, open + 1, '}');
-    if (close == std::string_view::npos || close >= array_end) {
-      error = "source object is not terminated";
-      return false;
-    }
-    const std::string_view entry = text.substr(open, close - open + 1);
-    cursor = close + 1;
-
-    naming::SourceShape source;
-    if (!ParseSourceEntry(entry, source, error)) return false;
-    out.sources.push_back(std::move(source));
-  }
-  return true;
+  error = "malformed describe JSON";
+  return false;
 }
 
 bool DescribeReader::ParseGraph(std::string_view text, DeclaredGraph& out,
                                 std::string& error) {
   out.clear();
-  static constexpr std::string_view kStart = "\"describe_version\"";
-  // The key, not a string value that happens to spell it.
-  const auto start = [text](std::size_t from) {
-    for (std::size_t found = text.find(kStart, from);
-         found != std::string_view::npos;
-         found = text.find(kStart, found + kStart.size())) {
-      std::size_t cursor = found + kStart.size();
-      if (Expect(text, cursor, ':')) return found;
-    }
-    return std::string_view::npos;
-  };
-  std::size_t begin = start(0);
-  while (begin != std::string_view::npos) {
-    const std::size_t next = start(begin + kStart.size());
-    const std::string_view document = text.substr(
-        begin, next == std::string_view::npos ? next : next - begin);
+  nlohmann::json root;
+  bool has_raw_bytes = false;
+  if (!ParseJsonChecked(text, root, has_raw_bytes) || !root.is_array()) {
+    error = "not a declared graph (expected a JSON array of descriptions)";
+    return false;
+  }
+  out.reserve(root.size());
+  for (const auto& entry : root) {
     Description description;
-    if (!Parse(document, description, error)) {
+    if (!ParseDescriptionObject(entry, has_raw_bytes, description, error)) {
       error = "node " + std::to_string(out.size()) + ": " + error;
       return false;
     }
     out.push_back(std::move(description));
-    begin = next;
-  }
-  if (out.empty()) {
-    std::size_t at = 0;
-    if (!Expect(text, at, '[') || !Expect(text, at, ']')) {
-      error = "not a declared graph (expected a JSON array of descriptions)";
-      return false;
-    }
-    SkipSpace(text, at);
-    if (at != text.size()) {
-      error =
-          "not a declared graph (unexpected content after empty JSON array)";
-      return false;
-    }
   }
   return true;
 }

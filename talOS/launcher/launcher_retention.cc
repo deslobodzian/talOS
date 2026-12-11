@@ -10,7 +10,6 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -22,10 +21,10 @@
 #include <utility>
 #include <vector>
 
-#include "talOS/events/log/format.h"
 #include "talOS/introspection/lock_file.h"
 #include "talOS/launcher/child_output.h"
 #include "talOS/launcher/console_line.h"
+#include "talOS/launcher/hardware_record.h"
 #include "talOS/launcher/launcher.h"
 #include "talOS/launcher/launcher_internal.h"
 #include "talOS/launcher/session_retention.h"
@@ -53,19 +52,6 @@ std::optional<uint64_t> SessionIdNamed(std::string_view name) {
       std::to_string(id) != name)
     return std::nullopt;
   return id;
-}
-
-// The session id in the header of the event log at `path`
-// (talOS/events/log/format.h), or 0 when the file does not start with one.
-// Reads the fixed-size header only.
-uint64_t LogSessionId(const std::filesystem::path& path) {
-  event::log::FileHeader header{};
-  std::ifstream in{path, std::ios::binary};
-  if (!in.read(reinterpret_cast<char*>(&header), sizeof(header)) ||
-      std::memcmp(header.magic, event::log::FILE_MAGIC, sizeof(header.magic)) !=
-          0)
-    return 0;
-  return header.session_id;
 }
 
 // Classifies `entry`, one entry of the log root; a symlink is never a
@@ -105,7 +91,7 @@ Retained Classify(const std::filesystem::directory_entry& entry,
     const std::string name = file->path().filename().string();
     const bool regular = type == fs::file_type::regular;
     if (regular && name.ends_with(".tlog")) {
-      if (LogSessionId(file->path()) == *id) return Retained::kSession;
+      if (LogSessionId(file->path()) == id) return Retained::kSession;
       const uintmax_t bytes = file->file_size(error);
       if (error) break;
       abandoned = abandoned && bytes == 0;

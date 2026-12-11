@@ -602,10 +602,6 @@ TEST(LogFormatErrors, ReadsVersionsSevenAndEightAndRejectsOthers) {
     }
     EXPECT_FALSE(reader.next(record));
     EXPECT_TRUE(reader.damage().clean());
-    WindowedLogReader windowed{path};
-    std::size_t count = 0;
-    while (windowed.next(record)) ++count;
-    EXPECT_EQ(count, expected.size());
   }
   for (const std::uint32_t version : {4u, 6u, 9u}) {
     SCOPED_TRACE(version);
@@ -615,22 +611,15 @@ TEST(LogFormatErrors, ReadsVersionsSevenAndEightAndRejectsOthers) {
       // An empty v4 file is shorter than the current FileHeader.
       ASSERT_EQ(0, ::truncate(path.c_str(), 112));
     }
-    for (const bool windowed : {false, true}) {
-      SCOPED_TRACE(windowed);
-      try {
-        if (windowed) {
-          WindowedLogReader reader{path};
-        } else {
-          LogReader reader{path};
-        }
-        ADD_FAILURE() << "version " << version << " was read";
-      } catch (const std::runtime_error& error) {
-        const std::string what = error.what();
-        EXPECT_NE(what.find("version " + std::to_string(version)),
-                  std::string::npos)
-            << what;
-        EXPECT_NE(what.find("7 to 8"), std::string::npos) << what;
-      }
+    try {
+      LogReader reader{path};
+      ADD_FAILURE() << "version " << version << " was read";
+    } catch (const std::runtime_error& error) {
+      const std::string what = error.what();
+      EXPECT_NE(what.find("version " + std::to_string(version)),
+                std::string::npos)
+          << what;
+      EXPECT_NE(what.find("7 to 8"), std::string::npos) << what;
     }
   }
   ::unlink(path.c_str());
@@ -698,9 +687,9 @@ TEST(WindowedLogReaderLimits, MoreReadersThanTheDescriptorLimit) {
   ::unlink(source.c_str());
 }
 
-// Guards WindowedLogReader::start_wall_ns() and start_time() against LogReader:
-// callers mapping monotonic log times to wall clock (studio_review) read both
-// from WindowedLogReader without re-opening raw FileHeaders.
+// Guards LogReader::start_wall_ns() and start_time(): callers mapping
+// monotonic log times to wall clock (studio_review) read both without
+// re-opening raw FileHeaders.
 // REQ-OPS-41
 TEST(WindowedLogReaderLimits, StartWallNsMatchesLogReader) {
   const std::string path = TempPath("start_wall_ns");
@@ -714,11 +703,9 @@ TEST(WindowedLogReaderLimits, StartWallNsMatchesLogReader) {
                sizeof kPinnedWallNs);
     ASSERT_TRUE(file);
   }
-  const LogReader full{path};
-  const WindowedLogReader windowed{path};
-  EXPECT_EQ(windowed.start_wall_ns(), kPinnedWallNs);
-  EXPECT_EQ(windowed.start_wall_ns(), full.start_wall_ns());
-  EXPECT_EQ(windowed.start_time().nanos(), full.start_time().nanos());
+  const LogReader reader{path};
+  EXPECT_EQ(reader.start_wall_ns(), kPinnedWallNs);
+  EXPECT_GT(reader.start_time().nanos(), 0);
   ::unlink(path.c_str());
 }
 
@@ -762,9 +749,8 @@ TEST(LogGap, ReadersReturnAGapAndCountIt) {
   const LogGap made = CopyWithGap(path, gapped, first, end);
   const std::size_t gap_offset = FixtureRecordOffset(expected, first);
 
-  for (const bool windowed : {false, true}) {
-    SCOPED_TRACE(windowed);
-    const ReadBack back = ReadAll(gapped, windowed);
+  {
+    const ReadBack back = ReadAll(gapped, false);
     ASSERT_EQ(back.records.size(), expected.size() - (end - first) + 1);
     for (std::size_t i = 0; i < first; ++i) {
       ExpectRecordEquals(expected[i], back.records[i].view());
@@ -835,9 +821,8 @@ TEST(LogGap, ReadersReturnAGapAndCountIt) {
       sizeof(RecordHeader) +
       ReadAll(gapped, false).records[first].header.stored_bytes;
   FlipByte(gapped, gap_offset + sizeof(RecordHeader));  // its cause
-  for (const bool windowed : {false, true}) {
-    SCOPED_TRACE(windowed);
-    const ReadBack back = ReadAll(gapped, windowed);
+  {
+    const ReadBack back = ReadAll(gapped, false);
     EXPECT_EQ(back.gaps, 0u);
     EXPECT_EQ(back.records.size(), expected.size() - (end - first));
     EXPECT_EQ(back.damage.spans, 1u);
@@ -852,9 +837,8 @@ TEST(LogGap, ReadersReturnAGapAndCountIt) {
   ASSERT_NE(StoredSize(expected[first - 1].payload), 0u);
   FlipByte(gapped,
            FixtureRecordOffset(expected, first - 1) + sizeof(RecordHeader));
-  for (const bool windowed : {false, true}) {
-    SCOPED_TRACE(windowed);
-    const ReadBack back = ReadAll(gapped, windowed);
+  {
+    const ReadBack back = ReadAll(gapped, false);
     EXPECT_EQ(back.gaps, 1u);
     EXPECT_EQ(back.damage.spans, 1u);
     ASSERT_GT(back.records.size(), first - 1);
@@ -869,13 +853,10 @@ TEST(LogGap, ReadersReturnAGapAndCountIt) {
     CopyWithGap(path, gapped, first, end);
     ASSERT_EQ(0, ::truncate(gapped.c_str(), static_cast<off_t>(cut)));
     const bool kept = cut > gap_offset + gap_bytes;
-    for (const bool windowed : {false, true}) {
-      SCOPED_TRACE(windowed);
-      const ReadBack back = ReadAll(gapped, windowed);
-      EXPECT_EQ(back.records.size(), first + (kept ? 1 : 0));
-      EXPECT_EQ(back.gaps, kept ? 1u : 0u);
-      EXPECT_EQ(back.damage.tail_bytes, 20u);
-    }
+    const ReadBack back = ReadAll(gapped, false);
+    EXPECT_EQ(back.records.size(), first + (kept ? 1 : 0));
+    EXPECT_EQ(back.gaps, kept ? 1u : 0u);
+    EXPECT_EQ(back.damage.tail_bytes, 20u);
   }
   ::unlink(path.c_str());
   ::unlink(gapped.c_str());
@@ -2394,18 +2375,9 @@ TEST(LogCorruption, ScanSkipsAnotherLogsRecordInADispatchZeroLog) {
       EXPECT_EQ(reader.damage().first_offset, at);
       EXPECT_EQ(reader.damage().skipped_bytes, garbage.size() + foreign_bytes);
     };
-    {
-      SCOPED_TRACE("LogReader");
-      LogReader reader{path};
-      LogReader::Record record;
-      expect_own(reader, record);
-    }
-    {
-      SCOPED_TRACE("WindowedLogReader");
-      WindowedLogReader reader{path};
-      LogReader::Record record;
-      expect_own(reader, record);
-    }
+    LogReader reader{path};
+    LogReader::Record record;
+    expect_own(reader, record);
     ::unlink(path.c_str());
     ::unlink(other.c_str());
   }
@@ -2484,31 +2456,18 @@ TEST(LogCorruption, RecordLargerThanItsSourceIsDamage) {
   header.payload_bytes = 32;
   AppendRecord(path, header, MakePayload(32, 6));
 
-  for (const bool windowed : {false, true}) {
-    SCOPED_TRACE(windowed);
-    std::vector<std::uint64_t> dispatches;
-    LogDamage damage;
-    if (windowed) {
-      WindowedLogReader reader{path};
-      LogReader::Record record;
-      while (reader.next(record)) {
-        dispatches.push_back(record.header.dispatch_index);
-      }
-      damage = reader.damage();
-    } else {
-      LogReader reader{path};
-      LogReader::Record record;
-      while (reader.next(record)) {
-        dispatches.push_back(record.header.dispatch_index);
-      }
-      damage = reader.damage();
-    }
-    ASSERT_EQ(dispatches.size(), expected.size() + 1);
-    EXPECT_EQ(dispatches.back(), 52u);
-    EXPECT_EQ(damage.spans, 1u);
-    EXPECT_EQ(damage.first_offset, bad_offset);
-    EXPECT_EQ(damage.skipped_bytes, sizeof(RecordHeader) + oversized.size());
+  std::vector<std::uint64_t> dispatches;
+  LogReader reader{path};
+  LogReader::Record record;
+  while (reader.next(record)) {
+    dispatches.push_back(record.header.dispatch_index);
   }
+  const LogDamage damage = reader.damage();
+  ASSERT_EQ(dispatches.size(), expected.size() + 1);
+  EXPECT_EQ(dispatches.back(), 52u);
+  EXPECT_EQ(damage.spans, 1u);
+  EXPECT_EQ(damage.first_offset, bad_offset);
+  EXPECT_EQ(damage.skipped_bytes, sizeof(RecordHeader) + oversized.size());
   ::unlink(path.c_str());
 }
 
@@ -2740,13 +2699,6 @@ TEST(LogResume, EveryReturnedOffsetResumesWhereAFullReadWas) {
     const Walk full = WalkLog(file, 0);
     ASSERT_FALSE(full.records.empty());
     ASSERT_EQ(full.summary.damage.spans, file == damaged_file ? 1u : 0u);
-    // LogReader, holding the whole file, reports the same offsets.
-    LogReader whole{file};
-    LogReader::Record record;
-    for (const Walk::Visited& visited : full.records) {
-      ASSERT_TRUE(whole.next(record));
-      EXPECT_EQ(record.offset, visited.offset);
-    }
 
     for (std::size_t i = 0; i < full.records.size(); ++i) {
       const std::uint64_t offset = full.records[i].offset;

@@ -1,6 +1,7 @@
 #include "talOS/launcher/hardware_record.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -8,6 +9,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <nlohmann/json.hpp>
 #include <system_error>
 #include <utility>
 
@@ -30,87 +32,74 @@ namespace talos::launcher {
 namespace {
 
 namespace ds = driver_station;
+using OrderedJson = nlohmann::ordered_json;
 
-// Appends `"key":` members to an object under construction; the caller adds
-// the braces and brackets.
-class Json {
- public:
-  explicit Json(std::string& out) : out_(out) {}
+constexpr std::size_t kNumberBufferBytes = 32;
+constexpr std::size_t kRevisionHexBufferBytes = 17;
 
-  Json& Key(std::string_view key) {
-    if (!out_.empty() && out_.back() != '{' && out_.back() != '[') out_ += ',';
-    Text(key);
-    out_ += ':';
-    return *this;
-  }
-  Json& Item() {
-    if (!out_.empty() && out_.back() != '{' && out_.back() != '[') out_ += ',';
-    return *this;
-  }
-  // A JSON string that stays valid UTF-8 whatever the bytes: Driver Station
-  // names are cut at a fixed length, possibly inside a character, so a byte
-  // that does not begin a complete UTF-8 sequence is written as \u00XX.
-  Json& Text(std::string_view value) {
-    introspect::AppendJsonString(out_, value);
-    return *this;
-  }
-  Json& Bool(bool value) {
-    out_ += value ? "true" : "false";
-    return *this;
-  }
-  Json& Int(std::int64_t value) {
-    out_ += std::to_string(value);
-    return *this;
-  }
-  Json& UInt(std::uint64_t value) {
-    out_ += std::to_string(value);
-    return *this;
-  }
-  // A 64-bit id as a decimal string: a JSON number is a double.
-  Json& Id(std::uint64_t value) {
-    out_ += '"';
-    out_ += std::to_string(value);
-    out_ += '"';
-    return *this;
-  }
-  Json& Number(double value, int digits = 17) {
-    if (!std::isfinite(value)) {
-      out_ += "null";
-      return *this;
-    }
-    char buffer[32];
-    std::snprintf(buffer, sizeof buffer, "%.*g", digits, value);
-    out_ += buffer;
-    return *this;
-  }
-  Json& Raw(std::string_view text) {
-    out_ += text;
-    return *this;
-  }
-
- private:
-  std::string& out_;
-};
-
-void Name(Json& json, const std::map<std::uint16_t, std::string>* names,
-          std::uint16_t id) {
-  json.Key("id").Int(id);
-  if (names == nullptr) return;
-  const auto it = names->find(id);
-  if (it != names->end()) json.Key("name").Text(it->second);
+OrderedJson JsonDouble(double value) {
+  return std::isfinite(value) ? OrderedJson(value) : OrderedJson(nullptr);
 }
 
-// One array member of `count` samples, each written by `item`.
-template <typename Array, typename Item>
-void Samples(Json& json, std::string_view key, const Array& samples,
-             std::size_t count, Item item) {
-  json.Key(key).Raw("[");
-  for (std::size_t i = 0; i < count && i < samples.size(); ++i) {
-    json.Item().Raw("{");
-    item(samples[i]);
-    json.Raw("}");
+OrderedJson JsonFloat(float value) {
+  if (!std::isfinite(value)) return OrderedJson(nullptr);
+  std::array<char, kNumberBufferBytes> buf{};
+  std::snprintf(buf.data(), buf.size(), "%.9g", static_cast<double>(value));
+  return OrderedJson(std::strtod(buf.data(), nullptr));
+}
+
+// Compact JSON dump preserving key order, escaping invalid UTF-8 bytes as
+// \u00XX via AppendJsonString (Driver Station names can be truncated mid-UTF-8)
+// and formatting doubles with %.17g so integer-valued numbers omit trailing .0.
+void DumpCompactJson(const OrderedJson& value, std::string& out) {
+  if (value.is_string()) {
+    introspect::AppendJsonString(out, value.get_ref<const std::string&>());
+    return;
   }
-  json.Raw("]");
+  if (value.is_number_float()) {
+    std::array<char, kNumberBufferBytes> buf{};
+    std::snprintf(buf.data(), buf.size(), "%.17g", value.get<double>());
+    out += buf.data();
+    return;
+  }
+  if (!value.is_structured()) {
+    out += value.dump();
+    return;
+  }
+  const bool is_obj = value.is_object();
+  out += is_obj ? '{' : '[';
+  bool first = true;
+  for (const auto& it : value.items()) {
+    if (!first) out += ',';
+    first = false;
+    if (is_obj) {
+      introspect::AppendJsonString(out, it.key());
+      out += ':';
+    }
+    DumpCompactJson(it.value(), out);
+  }
+  out += is_obj ? '}' : ']';
+}
+
+OrderedJson SampleWith(const std::map<std::uint16_t, std::string>* names,
+                       std::uint16_t id, const OrderedJson& fields) {
+  OrderedJson obj = {{"id", id}};
+  if (names != nullptr) {
+    if (const auto it = names->find(id); it != names->end()) {
+      obj["name"] = it->second;
+    }
+  }
+  obj.update(fields);
+  return obj;
+}
+
+template <typename Array, typename Item>
+OrderedJson Samples(const Array& samples, std::size_t count, Item item) {
+  OrderedJson arr = OrderedJson::array();
+  for (std::size_t i = 0; i < count && i < samples.size(); ++i) {
+    arr.push_back(item(samples[i]));
+  }
+  return arr;
 }
 
 // The names log_dump gives the State's, Command's and Driver Station
@@ -232,215 +221,209 @@ const char* MatchTypeName(ds::MatchType type) {
   return "none";
 }
 
-void StateJson(Json& json, const hardware::State& s, const DeviceNames* n) {
-  json.Key("config_id").Id(s.config_id);
-  json.Key("boot_id").Id(s.boot_id);
-  // The build that sent it: the program, the first 16 hex digits of its git
-  // commit (null when unknown) and whether that checkout was dirty.
-  json.Key("gateway_program")
-      .Text(hardware::GatewayProgramName(s.build.program));
+void StateJson(OrderedJson& j, const hardware::State& s, const DeviceNames* n) {
+  // 64-bit ids as decimal strings: a JSON number is a double.
+  j["config_id"] = std::to_string(s.config_id);
+  j["boot_id"] = std::to_string(s.boot_id);
+  j["gateway_program"] = hardware::GatewayProgramName(s.build.program);
   if (s.build.revision == 0) {
-    json.Key("gateway_build_id").Raw("null");
+    j["gateway_build_id"] = nullptr;
   } else {
-    char revision[17];
-    std::snprintf(revision, sizeof(revision), "%016llx",
+    std::array<char, kRevisionHexBufferBytes> revision{};
+    std::snprintf(revision.data(), revision.size(), "%016llx",
                   static_cast<unsigned long long>(s.build.revision));
-    json.Key("gateway_build_id").Text(revision);
+    j["gateway_build_id"] = revision.data();
   }
-  json.Key("gateway_build_dirty").Bool(s.build.dirty);
-  json.Key("epoch").UInt(s.epoch);
-  json.Key("sample_time_us").UInt(s.sample_time_us);
-  json.Key("sequence").UInt(s.sequence);
-  json.Key("last_command_sequence").UInt(s.last_command_sequence);
-  json.Key("configured").Bool((s.flags & hardware::kConfigured) != 0);
-  json.Key("enabled").Bool((s.flags & hardware::kEnabled) != 0);
-  json.Key("command_active").Bool((s.flags & hardware::kCommandActive) != 0);
-  json.Key("hardware_fault").Bool((s.flags & hardware::kHardwareFault) != 0);
-  Samples(
-      json, "motors", s.motors, s.motor_count,
-      [&](const hardware::MotorSample& m) {
-        Name(json, n ? &n->motors : nullptr, m.id);
-        json.Key("valid").Bool(m.valid);
-        json.Key("position_rot").Number(m.position_rot);
-        json.Key("velocity_rps").Number(m.velocity_rps);
-        json.Key("voltage").Number(m.voltage);
-        json.Key("stator_current_a").Number(m.stator_current_a);
-        json.Key("supply_current_a").Number(m.supply_current_a);
-        json.Key("temperature_c").Number(m.temperature_c);
-        json.Key("position_age_us").Int(m.position_age_us);
-        json.Key("velocity_age_us").Int(m.velocity_age_us);
-        json.Key("fault_flags").Int(m.fault_flags);
-        json.Key("faulted").Bool(hardware::MotorFaulted(m.fault_flags));
-        json.Key("forward_limit")
-            .Bool((m.fault_flags & hardware::kMotorForwardHardLimitFlag) != 0);
-        json.Key("reverse_limit")
-            .Bool((m.fault_flags & hardware::kMotorReverseHardLimitFlag) != 0);
-      });
-  Samples(json, "sensors", s.sensors, s.sensor_count,
-          [&](const hardware::SensorSample& x) {
-            Name(json, n ? &n->sensors : nullptr, x.id);
-            json.Key("valid").Bool(x.valid);
-            json.Key("position_rot").Number(x.position_rot);
-            json.Key("velocity_rps").Number(x.velocity_rps);
-            json.Key("pitch_rot").Number(x.pitch_rot);
-            json.Key("roll_rot").Number(x.roll_rot);
-            json.Key("detected").Bool(x.detected);
-            json.Key("position_age_us").Int(x.position_age_us);
-            json.Key("velocity_age_us").Int(x.velocity_age_us);
-          });
-  Samples(json, "digital_inputs", s.digital_inputs, s.digital_input_count,
-          [&](const hardware::DigitalInputSample& x) {
-            Name(json, n ? &n->digital_inputs : nullptr, x.id);
-            json.Key("valid").Bool(x.valid);
-            json.Key("value").Bool(x.value);
-          });
-  Samples(json, "digital_outputs", s.digital_outputs, s.digital_output_count,
-          [&](const hardware::DigitalOutputSample& x) {
-            Name(json, n ? &n->digital_outputs : nullptr, x.id);
-            json.Key("valid").Bool(x.valid);
-            json.Key("value").Bool(x.value);
-          });
-  Samples(json, "analog_inputs", s.analog_inputs, s.analog_input_count,
-          [&](const hardware::AnalogInputSample& x) {
-            Name(json, n ? &n->analog_inputs : nullptr, x.id);
-            json.Key("valid").Bool(x.valid);
-            json.Key("voltage").Number(x.voltage);
-            json.Key("age_us").Int(x.age_us);
-          });
-  Samples(json, "encoders", s.encoders, s.encoder_count,
-          [&](const hardware::EncoderSample& x) {
-            Name(json, n ? &n->encoders : nullptr, x.id);
-            json.Key("valid").Bool(x.valid);
-            json.Key("position_rot").Number(x.position_rot);
-            json.Key("velocity_rps").Number(x.velocity_rps);
-            json.Key("age_us").Int(x.age_us);
-          });
-  Samples(json, "pwm_outputs", s.pwm_outputs, s.pwm_output_count,
-          [&](const hardware::PwmSample& x) {
-            Name(json, n ? &n->pwm_outputs : nullptr, x.id);
-            json.Key("valid").Bool(x.valid);
-            json.Key("output").Number(x.output);
-          });
-  Samples(json, "leds", s.leds, s.led_count, [&](const hardware::LedSample& x) {
-    Name(json, n ? &n->leds : nullptr, x.id);
-    json.Key("valid").Bool(x.valid);
+  j["gateway_build_dirty"] = s.build.dirty;
+  j["epoch"] = s.epoch;
+  j["sample_time_us"] = s.sample_time_us;
+  j["sequence"] = s.sequence;
+  j["last_command_sequence"] = s.last_command_sequence;
+  j["configured"] = (s.flags & hardware::kConfigured) != 0;
+  j["enabled"] = (s.flags & hardware::kEnabled) != 0;
+  j["command_active"] = (s.flags & hardware::kCommandActive) != 0;
+  j["hardware_fault"] = (s.flags & hardware::kHardwareFault) != 0;
+  j["motors"] = Samples(s.motors, s.motor_count, [&](const auto& m) {
+    return SampleWith(
+        n ? &n->motors : nullptr, m.id,
+        {
+            {"valid", m.valid},
+            {"position_rot", JsonDouble(m.position_rot)},
+            {"velocity_rps", JsonDouble(m.velocity_rps)},
+            {"voltage", JsonDouble(m.voltage)},
+            {"stator_current_a", JsonDouble(m.stator_current_a)},
+            {"supply_current_a", JsonDouble(m.supply_current_a)},
+            {"temperature_c", JsonDouble(m.temperature_c)},
+            {"position_age_us", m.position_age_us},
+            {"velocity_age_us", m.velocity_age_us},
+            {"fault_flags", m.fault_flags},
+            {"faulted", hardware::MotorFaulted(m.fault_flags)},
+            {"forward_limit",
+             (m.fault_flags & hardware::kMotorForwardHardLimitFlag) != 0},
+            {"reverse_limit",
+             (m.fault_flags & hardware::kMotorReverseHardLimitFlag) != 0},
+        });
   });
-  json.Key("health").Raw("{");
-  json.Key("valid").Bool(s.health.valid);
-  json.Key("battery_v").Number(s.health.battery_v);
-  json.Key("brownout").Bool(s.health.brownout);
-  // The one CAN bus slot this State reports (each State reports the next).
-  json.Key("can_bus_count").Int(s.health.can_bus_count);
+  j["sensors"] = Samples(s.sensors, s.sensor_count, [&](const auto& x) {
+    return SampleWith(n ? &n->sensors : nullptr, x.id,
+                      {
+                          {"valid", x.valid},
+                          {"position_rot", JsonDouble(x.position_rot)},
+                          {"velocity_rps", JsonDouble(x.velocity_rps)},
+                          {"pitch_rot", JsonDouble(x.pitch_rot)},
+                          {"roll_rot", JsonDouble(x.roll_rot)},
+                          {"detected", x.detected},
+                          {"position_age_us", x.position_age_us},
+                          {"velocity_age_us", x.velocity_age_us},
+                      });
+  });
+  const auto digital_sample = [&](const auto* names, const auto& x) {
+    return SampleWith(names, x.id, {{"valid", x.valid}, {"value", x.value}});
+  };
+  j["digital_inputs"] =
+      Samples(s.digital_inputs, s.digital_input_count, [&](const auto& x) {
+        return digital_sample(n ? &n->digital_inputs : nullptr, x);
+      });
+  j["digital_outputs"] =
+      Samples(s.digital_outputs, s.digital_output_count, [&](const auto& x) {
+        return digital_sample(n ? &n->digital_outputs : nullptr, x);
+      });
+  j["analog_inputs"] =
+      Samples(s.analog_inputs, s.analog_input_count, [&](const auto& x) {
+        return SampleWith(n ? &n->analog_inputs : nullptr, x.id,
+                          {{"valid", x.valid},
+                           {"voltage", JsonDouble(x.voltage)},
+                           {"age_us", x.age_us}});
+      });
+  j["encoders"] = Samples(s.encoders, s.encoder_count, [&](const auto& x) {
+    return SampleWith(n ? &n->encoders : nullptr, x.id,
+                      {{"valid", x.valid},
+                       {"position_rot", JsonDouble(x.position_rot)},
+                       {"velocity_rps", JsonDouble(x.velocity_rps)},
+                       {"age_us", x.age_us}});
+  });
+  j["pwm_outputs"] =
+      Samples(s.pwm_outputs, s.pwm_output_count, [&](const auto& x) {
+        return SampleWith(
+            n ? &n->pwm_outputs : nullptr, x.id,
+            {{"valid", x.valid}, {"output", JsonDouble(x.output)}});
+      });
+  j["leds"] = Samples(s.leds, s.led_count, [&](const auto& x) {
+    return SampleWith(n ? &n->leds : nullptr, x.id, {{"valid", x.valid}});
+  });
   const hardware::CanBusSample& bus = s.health.can_bus;
-  json.Key("can_bus").Raw("{");
-  json.Key("index").Int(s.health.can_bus_index);
+  OrderedJson can_bus = {{"index", s.health.can_bus_index}};
   if (n != nullptr && s.health.can_bus_index < n->can_buses.size()) {
-    json.Key("name").Text(n->can_buses[s.health.can_bus_index]);
+    can_bus["name"] = n->can_buses[s.health.can_bus_index];
   }
-  json.Key("read_state").Text(CanBusReadStateName(bus.read_state));
-  json.Key("utilization_frac").Number(bus.utilization_frac, 9);
-  json.Key("bus_off_count").Int(bus.bus_off_count);
-  json.Key("transmit_buffer_full_count").Int(bus.transmit_buffer_full_count);
-  json.Key("receive_error_count").Int(bus.receive_error_count);
-  json.Key("transmit_error_count").Int(bus.transmit_error_count);
-  json.Key("read_failure_count").Int(bus.read_failure_count);
-  json.Raw("}");
-  json.Raw("}");
-  json.Key("counters").Raw("{");
-  json.Key("rejected_command_count").Int(s.counters.rejected_command_count);
-  json.Key("neutralized_motor_count").Int(s.counters.neutralized_motor_count);
-  json.Key("apply_failure_count").Int(s.counters.apply_failure_count);
-  json.Key("device_reset_count").Int(s.counters.device_reset_count);
-  json.Raw("}");
+  can_bus["read_state"] = CanBusReadStateName(bus.read_state);
+  can_bus["utilization_frac"] = JsonFloat(bus.utilization_frac);
+  can_bus["bus_off_count"] = bus.bus_off_count;
+  can_bus["transmit_buffer_full_count"] = bus.transmit_buffer_full_count;
+  can_bus["receive_error_count"] = bus.receive_error_count;
+  can_bus["transmit_error_count"] = bus.transmit_error_count;
+  can_bus["read_failure_count"] = bus.read_failure_count;
+  j["health"] = {
+      {"valid", s.health.valid},
+      {"battery_v", JsonDouble(s.health.battery_v)},
+      {"brownout", s.health.brownout},
+      {"can_bus_count", s.health.can_bus_count},
+      {"can_bus", std::move(can_bus)},
+  };
+  j["counters"] = {
+      {"rejected_command_count", s.counters.rejected_command_count},
+      {"neutralized_motor_count", s.counters.neutralized_motor_count},
+      {"apply_failure_count", s.counters.apply_failure_count},
+      {"device_reset_count", s.counters.device_reset_count},
+  };
 }
 
-void CommandJson(Json& json, const hardware::Command& c, const DeviceNames* n) {
-  json.Key("config_id").Id(c.config_id);
-  json.Key("boot_id").Id(c.boot_id);
-  json.Key("epoch").UInt(c.epoch);
-  json.Key("observed_time_us").UInt(c.observed_time_us);
-  Samples(json, "motors", c.motors, c.count,
-          [&](const hardware::MotorRequest& m) {
-            Name(json, n ? &n->motors : nullptr, m.id);
-            json.Key("mode").Text(HardwareModeName(m.mode));
-            json.Key("slot").Int(m.slot);
-            json.Key("demand").Number(m.demand);
-            json.Key("feedforward_v").Number(m.feedforward_v);
-          });
-  Samples(json, "digital_outputs", c.digital_outputs, c.digital_output_count,
-          [&](const hardware::DigitalOutputRequest& x) {
-            Name(json, n ? &n->digital_outputs : nullptr, x.id);
-            json.Key("value").Bool(x.value);
-          });
-  Samples(json, "pwm_outputs", c.pwm_outputs, c.pwm_output_count,
-          [&](const hardware::PwmRequest& x) {
-            Name(json, n ? &n->pwm_outputs : nullptr, x.id);
-            json.Key("mode").Text(PwmModeName(x.mode));
-            json.Key("output").Number(x.output);
-          });
-  Samples(json, "leds", c.leds, c.led_count,
-          [&](const hardware::LedRequest& x) {
-            Name(json, n ? &n->leds : nullptr, x.id);
-            json.Key("mode").Text(LedModeName(x.mode));
-            json.Key("r").Int(x.r);
-            json.Key("g").Int(x.g);
-            json.Key("b").Int(x.b);
-            json.Key("w").Int(x.w);
-            json.Key("start_index").Int(x.start_index);
-            json.Key("count").Int(x.count);
-            json.Key("rate_hz").Number(x.rate_hz, 9);
-            json.Key("brightness").Int(x.brightness);
-          });
+void CommandJson(OrderedJson& j, const hardware::Command& c,
+                 const DeviceNames* n) {
+  j["config_id"] = std::to_string(c.config_id);
+  j["boot_id"] = std::to_string(c.boot_id);
+  j["epoch"] = c.epoch;
+  j["observed_time_us"] = c.observed_time_us;
+  j["motors"] = Samples(c.motors, c.count, [&](const auto& m) {
+    return SampleWith(n ? &n->motors : nullptr, m.id,
+                      {{"mode", HardwareModeName(m.mode)},
+                       {"slot", m.slot},
+                       {"demand", JsonDouble(m.demand)},
+                       {"feedforward_v", JsonDouble(m.feedforward_v)}});
+  });
+  j["digital_outputs"] =
+      Samples(c.digital_outputs, c.digital_output_count, [&](const auto& x) {
+        return SampleWith(n ? &n->digital_outputs : nullptr, x.id,
+                          {{"value", x.value}});
+      });
+  j["pwm_outputs"] =
+      Samples(c.pwm_outputs, c.pwm_output_count, [&](const auto& x) {
+        return SampleWith(
+            n ? &n->pwm_outputs : nullptr, x.id,
+            {{"mode", PwmModeName(x.mode)}, {"output", JsonDouble(x.output)}});
+      });
+  j["leds"] = Samples(c.leds, c.led_count, [&](const auto& x) {
+    return SampleWith(n ? &n->leds : nullptr, x.id,
+                      {{"mode", LedModeName(x.mode)},
+                       {"r", x.r},
+                       {"g", x.g},
+                       {"b", x.b},
+                       {"w", x.w},
+                       {"start_index", x.start_index},
+                       {"count", x.count},
+                       {"rate_hz", JsonFloat(x.rate_hz)},
+                       {"brightness", x.brightness}});
+  });
 }
 
-std::string_view Bounded(const char* text, std::size_t capacity) {
+std::string Bounded(const char* text, std::size_t capacity) {
   return {text, strnlen(text, capacity)};
 }
 
-void DriverStationJson(Json& json, const ds::DriverStationData& d) {
+void DriverStationJson(OrderedJson& j, const ds::DriverStationData& d) {
   const std::uint32_t flags = d.fms.flags;
-  json.Key("sample_time_us").UInt(d.sample_time_us);
-  json.Key("mode_since_us").UInt(d.mode_since_us);
-  json.Key("boot_id").Id(d.boot_id);
-  json.Key("flags").Int(flags);
-  json.Key("mode").Text(DriverStationModeName(flags));
-  json.Key("ds_attached").Bool((flags & ds::kDsAttached) != 0);
-  json.Key("fms_attached").Bool((flags & ds::kFmsAttached) != 0);
-  json.Key("enabled").Bool((flags & ds::kEnabled) != 0);
-  json.Key("estop").Bool((flags & ds::kEStop) != 0);
-  json.Key("alliance").Text(AllianceName(d.fms.alliance));
-  json.Key("station").Int(d.fms.station);
-  json.Key("match_type").Text(MatchTypeName(d.fms.match_type));
-  json.Key("match_number").Int(d.fms.match_number);
-  json.Key("replay_number").Int(d.fms.replay_number);
-  json.Key("match_time_s").Number(d.fms.match_time_s, 9);
-  json.Key("game_specific_message")
-      .Text(Bounded(d.fms.game_specific_message,
-                    sizeof d.fms.game_specific_message));
-  json.Key("event_name")
-      .Text(Bounded(d.fms.event_name, sizeof d.fms.event_name));
-  json.Key("joysticks").Raw("[");
+  j["sample_time_us"] = d.sample_time_us;
+  j["mode_since_us"] = d.mode_since_us;
+  j["boot_id"] = std::to_string(d.boot_id);
+  j["flags"] = flags;
+  j["mode"] = DriverStationModeName(flags);
+  j["ds_attached"] = (flags & ds::kDsAttached) != 0;
+  j["fms_attached"] = (flags & ds::kFmsAttached) != 0;
+  j["enabled"] = (flags & ds::kEnabled) != 0;
+  j["estop"] = (flags & ds::kEStop) != 0;
+  j["alliance"] = AllianceName(d.fms.alliance);
+  j["station"] = d.fms.station;
+  j["match_type"] = MatchTypeName(d.fms.match_type);
+  j["match_number"] = d.fms.match_number;
+  j["replay_number"] = d.fms.replay_number;
+  j["match_time_s"] = JsonFloat(d.fms.match_time_s);
+  j["game_specific_message"] =
+      Bounded(d.fms.game_specific_message, sizeof d.fms.game_specific_message);
+  j["event_name"] = Bounded(d.fms.event_name, sizeof d.fms.event_name);
+  OrderedJson sticks = OrderedJson::array();
   for (std::size_t port = 0; port < d.joysticks.size(); ++port) {
-    const ds::JoystickData& j = d.joysticks[port];
-    if (!j.connected) continue;
-    json.Item().Raw("{");
-    json.Key("port").Int(static_cast<std::int64_t>(port));
-    json.Key("name").Text(Bounded(j.name, sizeof j.name));
-    json.Key("axes").Raw("[");
-    for (std::size_t i = 0; i < j.axis_count && i < j.axes.size(); ++i) {
-      json.Item().Number(j.axes[i], 9);
+    const ds::JoystickData& stick = d.joysticks[port];
+    if (!stick.connected) continue;
+    OrderedJson axes = OrderedJson::array();
+    for (std::size_t i = 0; i < stick.axis_count && i < stick.axes.size();
+         ++i) {
+      axes.push_back(JsonFloat(stick.axes[i]));
     }
-    json.Raw("]");
-    // Bit i is button i + 1, as the Driver Station numbers them.
-    json.Key("buttons").Int(j.buttons);
-    json.Key("button_count").Int(j.button_count);
-    json.Key("povs").Raw("[");
-    for (std::size_t i = 0; i < j.pov_count && i < j.povs.size(); ++i) {
-      json.Item().Int(j.povs[i]);
+    OrderedJson povs = OrderedJson::array();
+    for (std::size_t i = 0; i < stick.pov_count && i < stick.povs.size(); ++i) {
+      povs.push_back(stick.povs[i]);
     }
-    json.Raw("]}");
+    sticks.push_back({
+        {"port", static_cast<std::int64_t>(port)},
+        {"name", Bounded(stick.name, sizeof stick.name)},
+        {"axes", std::move(axes)},
+        // Bit i is button i + 1, as the Driver Station numbers them.
+        {"buttons", stick.buttons},
+        {"button_count", stick.button_count},
+        {"povs", std::move(povs)},
+    });
   }
-  json.Raw("]");
+  j["joysticks"] = std::move(sticks);
 }
 
 const char* TypeName(HardwareRecord kind) {
@@ -479,19 +462,6 @@ std::optional<std::uint16_t> ManifestProtocolVersion(
   const auto& value = manifest.hardware_protocol_version;
   if (!value || *value < 1 || *value > 0xFFFF) return std::nullopt;
   return static_cast<std::uint16_t>(*value);
-}
-
-// The session id in the header of the event log at `path`; nullopt when it
-// has no readable header of a talOS log.
-std::optional<std::uint64_t> LogSessionId(const std::filesystem::path& path) {
-  std::ifstream stream{path, std::ios::binary};
-  event::log::FileHeader header{};
-  if (!stream.read(reinterpret_cast<char*>(&header), sizeof header) ||
-      std::memcmp(header.magic, event::log::FILE_MAGIC, sizeof header.magic) !=
-          0) {
-    return std::nullopt;
-  }
-  return header.session_id;
 }
 
 // How far into a log FirstBridgeStatusVersion looks, in record event time
@@ -570,6 +540,17 @@ std::optional<std::uint16_t> FirstBridgeStatusVersion(
 }
 
 }  // namespace
+
+std::optional<std::uint64_t> LogSessionId(const std::filesystem::path& path) {
+  std::ifstream stream{path, std::ios::binary};
+  event::log::FileHeader header{};
+  if (!stream.read(reinterpret_cast<char*>(&header), sizeof header) ||
+      std::memcmp(header.magic, event::log::FILE_MAGIC, sizeof header.magic) !=
+          0) {
+    return std::nullopt;
+  }
+  return header.session_id;
+}
 
 std::optional<ProtocolVersionField> ResolveProtocolVersionField(
     std::string_view bfbs, std::string_view schema_name,
@@ -887,43 +868,41 @@ std::string HardwareProtocolCheck::Warning() const {
 std::string HardwareRecordJson(HardwareRecord kind,
                                std::span<const std::byte> payload,
                                const DeviceNames* names) {
-  std::string out{"{"};
-  Json json{out};
-  json.Key("type").Text(TypeName(kind));
-  const auto fail = [&](const std::string& why) {
-    json.Key("error").Text(why);
-    out += '}';
+  OrderedJson doc = {{"type", TypeName(kind)}};
+  const auto finish = [](const OrderedJson& j) {
+    std::string out;
+    DumpCompactJson(j, out);
     return out;
   };
   HardwarePacket packet;
   const std::string error = DecodeHardwareRecord(kind, payload, packet);
-  if (!error.empty()) return fail(error);
+  if (!error.empty()) {
+    doc["error"] = error;
+    return finish(doc);
+  }
   try {
     switch (kind) {
       case HardwareRecord::kState:
         StateJson(
-            json, packet.state,
+            doc, packet.state,
             names && names->Matches(packet.state.config_id) ? names : nullptr);
         break;
       case HardwareRecord::kCommand:
-        CommandJson(json, packet.command,
+        CommandJson(doc, packet.command,
                     names && names->Matches(packet.command.config_id)
                         ? names
                         : nullptr);
         break;
       case HardwareRecord::kDriverStation:
-        DriverStationJson(json, packet.driver_station);
+        DriverStationJson(doc, packet.driver_station);
         break;
       case HardwareRecord::kNone:
         break;
     }
   } catch (const std::exception& e) {
-    out = "{";
-    json.Key("type").Text(TypeName(kind));
-    return fail(e.what());
+    doc = {{"type", TypeName(kind)}, {"error", e.what()}};
   }
-  out += '}';
-  return out;
+  return finish(doc);
 }
 
 }  // namespace talos::launcher

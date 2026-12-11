@@ -18,8 +18,11 @@
 // the struct, prints why in place of the fields.
 
 #include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
+#include <string_view>
 
 #include "talOS/schema/identity.h"
 
@@ -27,7 +30,19 @@ namespace talos::schema {
 
 inline constexpr std::size_t kMaxHexBytes = 64;
 
+enum class FieldKind : std::uint8_t { kBool, kNumber, kEnum };
+
+using FieldVisitor = std::function<void(const std::string& path, FieldKind kind,
+                                        std::string_view text)>;
+
 std::string DecodeToText(const Identity& schema,
                          std::span<const std::byte> payload);
+
+// Walks every scalar and enum leaf of a verified struct (or TargetEnvelope)
+// payload in declaration order, invoking `visit(path, kind, text)` with dotted
+// / indexed paths (`a.b[0]`) and the same scalar formatting as DecodeToText.
+// Visits nothing for byte-only schemas or undecodable payloads. Never throws.
+void WalkFields(const Identity& schema, std::span<const std::byte> payload,
+                const FieldVisitor& visit);
 
 }  // namespace talos::schema

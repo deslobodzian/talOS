@@ -1,9 +1,11 @@
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
 #include <optional>
 #include <sstream>
@@ -11,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -59,14 +62,191 @@ void CheckTopLevelKeys(const toml::table& tbl, const std::string& where = {}) {
 
 namespace internal {
 
+void CheckAllowedKeys(const toml::table& tbl, std::string_view context,
+                      std::initializer_list<std::string_view> allowed) {
+  for (auto&& [k, v] : tbl) {
+    const std::string_view key = k.str();
+    if (std::find(allowed.begin(), allowed.end(), key) == allowed.end()) {
+      throw std::invalid_argument(std::string(context) + " unknown key '" +
+                                  std::string(key) + "'");
+    }
+  }
+}
+
 std::string ReadNonEmpty(const toml::table& tbl, const char* key,
-                         std::string def, const char* table_name) {
+                         std::string def, std::string_view table_name) {
   std::string v = Read<std::string>(tbl, key, std::move(def));
   if (v.empty()) {
     throw std::invalid_argument(std::string(table_name) + " field '" + key +
                                 "' must be a non-empty string");
   }
   return v;
+}
+
+std::string ReadNonEmptyString(const toml::table& tbl, const char* key,
+                               std::string_view context) {
+  std::string v = ReadRequired<std::string>(tbl, key, std::string(context));
+  if (v.empty()) {
+    throw std::invalid_argument(std::string(context) + " field '" + key +
+                                "' must be a non-empty string");
+  }
+  return v;
+}
+
+double ReadFinite(const toml::table& tbl, const char* key,
+                  std::string_view context) {
+  const double v = ReadRequired<double>(tbl, key, std::string(context));
+  if (!std::isfinite(v)) {
+    throw std::invalid_argument(std::string(context) + " field '" + key +
+                                "' must be finite");
+  }
+  return v;
+}
+
+std::optional<double> ReadOptionalFinite(const toml::table& tbl,
+                                         const char* key,
+                                         std::string_view context) {
+  return tbl.contains(key) ? std::optional{ReadFinite(tbl, key, context)}
+                           : std::nullopt;
+}
+
+double ReadPositive(const toml::table& tbl, const char* key,
+                    std::string_view context, std::optional<double> def) {
+  const double v = def ? Read<double>(tbl, key, *def)
+                       : ReadRequired<double>(tbl, key, std::string(context));
+  if (!std::isfinite(v) || !(v > 0.0)) {
+    throw std::invalid_argument(std::string(context) + " field '" + key +
+                                "' must be finite and positive");
+  }
+  return v;
+}
+
+std::optional<double> ReadOptionalPositive(const toml::table& tbl,
+                                           const char* key,
+                                           std::string_view context) {
+  if (!tbl.contains(key)) return std::nullopt;
+  return ReadPositive(tbl, key, context, 0.0);
+}
+
+double ReadNonNegative(const toml::table& tbl, const char* key, double def,
+                       std::string_view context) {
+  const double v = Read<double>(tbl, key, def);
+  if (!std::isfinite(v) || v < 0.0) {
+    throw std::invalid_argument(std::string(context) + " field '" + key +
+                                "' must be finite and non-negative");
+  }
+  return v;
+}
+
+double ReadInRange(const toml::table& tbl, const char* key, double min_value,
+                   double max_value, bool min_inclusive, bool max_inclusive,
+                   double def, std::string_view context,
+                   std::string_view range_desc) {
+  const double v = Read<double>(tbl, key, def);
+  const bool above_min = min_inclusive ? (v >= min_value) : (v > min_value);
+  const bool below_max = max_inclusive ? (v <= max_value) : (v < max_value);
+  if (!std::isfinite(v) || !above_min || !below_max) {
+    throw std::invalid_argument(std::string(context) + " field '" + key +
+                                "' must be finite and in " +
+                                std::string(range_desc));
+  }
+  return v;
+}
+
+std::int64_t ReadBoundedInt(const toml::table& tbl, const char* key,
+                            std::int64_t min_value, std::int64_t max_value,
+                            std::string_view field_label) {
+  const auto v = tbl[key].value_exact<std::int64_t>();
+  if (!v || *v < min_value || *v > max_value) {
+    throw std::invalid_argument(
+        std::string(field_label) + " must be an integer in [" +
+        std::to_string(min_value) + ", " + std::to_string(max_value) + "]");
+  }
+  return *v;
+}
+
+std::int64_t ReadPositiveInt(const toml::table& tbl, const char* key,
+                             std::int64_t def, std::string_view table_name) {
+  if (!tbl.contains(key)) return def;
+  const auto v = tbl[key].value_exact<std::int64_t>();
+  if (!v || *v < 1) {
+    throw std::invalid_argument(std::string(table_name) + " field '" + key +
+                                "' must be a positive integer");
+  }
+  return *v;
+}
+
+std::optional<std::uint64_t> ReadNonNegativeSeed(const toml::table& tbl,
+                                                 std::string_view field_label) {
+  const auto* seed = tbl.get("seed");
+  if (seed == nullptr) return std::nullopt;
+  const auto value = seed->value_exact<std::int64_t>();
+  if (!value || *value < 0) {
+    throw std::invalid_argument(
+        std::string(field_label) +
+        " must be an integer from 0 to 9223372036854775807");
+  }
+  return static_cast<std::uint64_t>(*value);
+}
+
+const toml::table* OptionalTable(const toml::table& parent,
+                                 std::string_view key, std::string_view label) {
+  if (!parent.contains(key)) return nullptr;
+  const auto* tbl = parent[key].as_table();
+  if (tbl == nullptr) {
+    throw std::invalid_argument(std::string(label) + " must be a table");
+  }
+  return tbl;
+}
+
+const toml::array* OptionalArray(const toml::table& parent,
+                                 std::string_view key,
+                                 std::string_view error_message) {
+  if (!parent.contains(key)) return nullptr;
+  const auto* arr = parent[key].as_array();
+  if (arr == nullptr) {
+    throw std::invalid_argument(std::string(error_message));
+  }
+  return arr;
+}
+
+void ClaimSimMotor(const MotorMasters& motor_masters,
+                   std::unordered_set<std::string>& seen_motors,
+                   const std::string& name, std::string_view role,
+                   std::string_view kind, std::string_view entry_where) {
+  const auto motor_it = motor_masters.find(name);
+  if (motor_it == motor_masters.end()) {
+    throw std::invalid_argument(std::string(entry_where) + ": " +
+                                std::string(role) + " '" + name +
+                                "' names no configured motor");
+  }
+  if (!motor_it->second.empty()) {
+    const std::string role_label =
+        role == "motor" ? "motor" : std::string(role) + " motor";
+    throw std::invalid_argument(
+        std::string(entry_where) + ": " + role_label + " '" + name +
+        "' follows '" + std::string(motor_it->second) + "'; configure the " +
+        std::string(kind) + " on its master instead");
+  }
+  if (!seen_motors.insert(name).second) {
+    if (kind == "swerve module") {
+      throw std::invalid_argument(std::string(entry_where) + ": motor '" +
+                                  name +
+                                  "' is already used by another swerve module");
+    }
+    throw std::invalid_argument(std::string(entry_where) + ": duplicate " +
+                                std::string(kind) + " for motor '" + name +
+                                "'");
+  }
+}
+
+std::string ResolveRelativePath(const std::filesystem::path& base,
+                                std::string_view rel_path, bool normalize) {
+  const std::filesystem::path rel{std::string(rel_path)};
+  std::filesystem::path resolved =
+      (rel.is_absolute() || base.empty()) ? rel : base / rel;
+  if (normalize) resolved = resolved.lexically_normal();
+  return resolved.string();
 }
 
 // Strict dotted-quad IPv4 literal (four decimal octets in [0, 255] with no
@@ -153,33 +333,26 @@ void CheckSubsystemKeys(const toml::table& tbl, const std::string& where) {
 void CheckDocumentStructure(const toml::table& tbl, const std::string& where) {
   CheckTopLevelKeys(tbl, where);
   if (const auto* robot = tbl["robot"].as_table()) {
-    if (robot->contains("targets") && !(*robot)["targets"].is_table()) {
-      throw std::invalid_argument(
-          PrefixWhere(where, "[robot.targets] must be a table"));
-    }
+    (void)OptionalTable(*robot, "targets",
+                        PrefixWhere(where, "[robot.targets]"));
   }
   if (const auto* sim = tbl["simulation"].as_table()) {
     for (const char* table_key :
          {"battery", "noise", "chassis", "start_pose", "mujoco"}) {
-      if (sim->contains(table_key) && !(*sim)[table_key].is_table()) {
-        throw std::invalid_argument(PrefixWhere(
-            where,
-            std::string("[simulation.") + table_key + "] must be a table"));
-      }
+      (void)OptionalTable(
+          *sim, table_key,
+          PrefixWhere(where, std::string("[simulation.") + table_key + "]"));
     }
     if (const auto* mujoco = (*sim)["mujoco"].as_table()) {
-      if (mujoco->contains("vision") && !(*mujoco)["vision"].is_table()) {
-        throw std::invalid_argument(
-            PrefixWhere(where, "[simulation.mujoco.vision] must be a table"));
-      }
+      (void)OptionalTable(*mujoco, "vision",
+                          PrefixWhere(where, "[simulation.mujoco.vision]"));
     }
     for (const char* array_key :
          {"swerve_modules", "hard_stops", "mechanisms"}) {
-      if (sim->contains(array_key) && !(*sim)[array_key].is_array()) {
-        throw std::invalid_argument(
-            PrefixWhere(where, std::string("[simulation] field '") + array_key +
-                                   "' must be an array of tables"));
-      }
+      (void)OptionalArray(
+          *sim, array_key,
+          PrefixWhere(where, std::string("[simulation] field '") + array_key +
+                                 "' must be an array of tables"));
     }
   }
   if (const auto* subs = tbl["subsystems"].as_table()) {
@@ -197,10 +370,8 @@ void CheckDocumentStructure(const toml::table& tbl, const std::string& where) {
            {"targets", "teleop", "motors", "sensors", "encoders",
             "digital_inputs", "digital_outputs", "analog_inputs", "pwm_outputs",
             "leds"}) {
-        if (sub_tbl->contains(section) && !(*sub_tbl)[section].is_table()) {
-          throw std::invalid_argument(sub_where + ": '" + section +
-                                      "' must be a table");
-        }
+        (void)OptionalTable(*sub_tbl, section,
+                            sub_where + ": '" + section + "'");
       }
     }
   }

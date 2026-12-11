@@ -273,6 +273,7 @@ cc_library(
     name = "session_manifest",
     srcs = ["session_manifest.cc"],
     hdrs = ["session_manifest.h"],
+    implementation_deps = ["@nlohmann_json//:json"],
     visibility = ["//visibility:public"],
 )
 

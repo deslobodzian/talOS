@@ -58,6 +58,7 @@ cc_library(
     name = "describe",
     srcs = ["describe.cc"],
     hdrs = ["describe.h"],
+    implementation_deps = ["@nlohmann_json//:json"],
     visibility = ["//visibility:public"],
     deps = [
         ":names",

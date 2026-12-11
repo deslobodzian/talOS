@@ -4,7 +4,9 @@
 #include <charconv>
 #include <cstdint>
 #include <cstring>
-#include <system_error>
+#include <optional>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include "flatbuffers/reflection.h"
@@ -14,153 +16,193 @@
 namespace talos::schema {
 namespace {
 
-void AppendDouble(double value, std::string& out) {
-  char buffer[32];
-  const auto result = std::to_chars(buffer, buffer + sizeof buffer, value);
-  out.append(buffer, result.ptr);
-}
-
-void AppendFloat(float value, std::string& out) {
-  char buffer[32];
-  const auto result = std::to_chars(buffer, buffer + sizeof buffer, value);
-  out.append(buffer, result.ptr);
-}
-
+constexpr std::size_t kNumberBufferBytes = 32;
 constexpr int kMaxDepth = 32;
 constexpr std::size_t kMaxStructVisits = 4096;
 constexpr std::size_t kMaxElements = 16384;
+constexpr int kHexNibbleBits = 4;
+constexpr std::uint8_t kHexNibbleMask = 0xFu;
 
-bool AppendStruct(const reflection::Schema& schema,
-                  const reflection::Object& object, const std::byte* data,
-                  std::string& out, int depth, std::vector<bool>& open,
-                  std::size_t& visits, std::size_t& elements);
+struct FieldEntry {
+  std::string path;
+  FieldKind kind;
+  std::string text;
+};
+
+// Shared sink for DecodeToText (text != nullptr) and WalkFields
+// (entries != nullptr), reusing one reflection traversal.
+struct DecodeSink {
+  std::string* text{nullptr};
+  std::vector<FieldEntry>* entries{nullptr};
+  std::string path;
+
+  void Put(std::string_view s) const {
+    if (text != nullptr) *text += s;
+  }
+  void Put(char c) const {
+    if (text != nullptr) *text += c;
+  }
+  void Emit(FieldKind kind, std::string_view token) {
+    Put(token);
+    if (entries != nullptr) {
+      entries->push_back({path, kind, std::string{token}});
+    }
+  }
+};
+
+template <typename Float>
+void EmitFloatAt(const std::byte* data, DecodeSink& sink) {
+  Float value = 0;
+  std::memcpy(&value, data, sizeof value);
+  char buffer[kNumberBufferBytes];
+  const auto result = std::to_chars(buffer, buffer + sizeof buffer, value);
+  sink.Emit(FieldKind::kNumber,
+            {buffer, static_cast<std::size_t>(result.ptr - buffer)});
+}
+
+std::optional<std::string_view> LookupEnumName(const reflection::Schema& schema,
+                                               std::int32_t index,
+                                               std::int64_t raw_value) {
+  if (index < 0 || schema.enums() == nullptr) return std::nullopt;
+  const reflection::Enum* enum_def = schema.enums()->Get(index);
+  if (enum_def == nullptr || enum_def->values() == nullptr) return std::nullopt;
+  for (const reflection::EnumVal* named : *enum_def->values()) {
+    if (named != nullptr && named->name() != nullptr &&
+        named->value() == raw_value) {
+      return named->name()->string_view();
+    }
+  }
+  return std::nullopt;
+}
+
+bool VisitStruct(const reflection::Schema& schema,
+                 const reflection::Object& object, const std::byte* data,
+                 DecodeSink& sink, int depth, std::vector<bool>& open,
+                 std::size_t& visits, std::size_t& elements);
 
 // A scalar, enum or nested struct of `base`/`index` at `data`.
-bool AppendValue(const reflection::Schema& schema, reflection::BaseType base,
-                 std::int32_t index, const std::byte* data, std::string& out,
-                 int depth, std::vector<bool>& open, std::size_t& visits,
-                 std::size_t& elements) {
+bool VisitValue(const reflection::Schema& schema, reflection::BaseType base,
+                std::int32_t index, const std::byte* data, DecodeSink& sink,
+                int depth, std::vector<bool>& open, std::size_t& visits,
+                std::size_t& elements) {
   using reflection::BaseType;
-  std::size_t size;
+  std::size_t size = 0;
   if (!ValueSize(schema, base, index, size)) return false;
   if (base == BaseType::Obj) {
     const auto uidx = static_cast<std::size_t>(index);
     if (uidx >= open.size() || open[uidx]) return false;
     open[uidx] = true;
-    const bool ok = AppendStruct(schema, *schema.objects()->Get(index), data,
-                                 out, depth, open, visits, elements);
+    const bool ok = VisitStruct(schema, *schema.objects()->Get(index), data,
+                                sink, depth, open, visits, elements);
     open[uidx] = false;
     return ok;
   }
   if (elements >= kMaxElements) return false;
   ++elements;
   if (base == BaseType::Float) {
-    float value;
-    std::memcpy(&value, data, sizeof value);
-    AppendFloat(value, out);
+    EmitFloatAt<float>(data, sink);
     return true;
   }
   if (base == BaseType::Double) {
-    double value;
-    std::memcpy(&value, data, sizeof value);
-    AppendDouble(value, out);
+    EmitFloatAt<double>(data, sink);
     return true;
   }
   if (base == BaseType::ULong) {
-    std::uint64_t value;
+    std::uint64_t value = 0;
     std::memcpy(&value, data, sizeof value);
-    if (index >= 0) {
-      const reflection::Enum* enum_def = schema.enums()->Get(index);
-      if (enum_def != nullptr && enum_def->values() != nullptr) {
-        for (const reflection::EnumVal* named : *enum_def->values()) {
-          if (named != nullptr && named->name() != nullptr &&
-              static_cast<std::uint64_t>(named->value()) == value) {
-            out += named->name()->str();
-            return true;
-          }
-        }
-      }
+    if (const auto name =
+            LookupEnumName(schema, index, static_cast<std::int64_t>(value))) {
+      sink.Emit(FieldKind::kEnum, *name);
+    } else {
+      sink.Emit(FieldKind::kNumber, std::to_string(value));
     }
-    out += std::to_string(value);
     return true;
   }
   const std::int64_t value = ReadInt64(base, data);
   if (base == BaseType::Bool) {
-    out += value != 0 ? "true" : "false";
-    return true;
+    sink.Emit(FieldKind::kBool, value != 0 ? "true" : "false");
+  } else if (const auto name = LookupEnumName(schema, index, value)) {
+    sink.Emit(FieldKind::kEnum, *name);
+  } else {
+    sink.Emit(FieldKind::kNumber, std::to_string(value));
   }
-  if (index >= 0) {
-    const reflection::Enum* enum_def = schema.enums()->Get(index);
-    if (enum_def != nullptr && enum_def->values() != nullptr) {
-      for (const reflection::EnumVal* named : *enum_def->values()) {
-        if (named != nullptr && named->name() != nullptr &&
-            named->value() == value) {
-          out += named->name()->str();
-          return true;
-        }
-      }
-    }
-  }
-  out += std::to_string(value);
   return true;
 }
 
-bool AppendStruct(const reflection::Schema& schema,
-                  const reflection::Object& object, const std::byte* data,
-                  std::string& out, int depth, std::vector<bool>& open,
-                  std::size_t& visits, std::size_t& elements) {
+bool VisitStruct(const reflection::Schema& schema,
+                 const reflection::Object& object, const std::byte* data,
+                 DecodeSink& sink, int depth, std::vector<bool>& open,
+                 std::size_t& visits, std::size_t& elements) {
   if (depth >= kMaxDepth || visits >= kMaxStructVisits || !object.is_struct() ||
-      object.bytesize() <= 0 || object.fields() == nullptr)
+      object.bytesize() <= 0 || object.fields() == nullptr) {
     return false;
+  }
   ++visits;
   // reflection lists fields by name; print them as declared.
   std::vector<const reflection::Field*> fields(object.fields()->begin(),
                                                object.fields()->end());
   for (const reflection::Field* field : fields) {
     if (field == nullptr || field->type() == nullptr ||
-        field->name() == nullptr)
+        field->name() == nullptr) {
       return false;
+    }
   }
   std::sort(fields.begin(), fields.end(),
             [](const reflection::Field* a, const reflection::Field* b) {
               return a->id() < b->id();
             });
-  out += '{';
+  sink.Put('{');
+  const std::size_t base_path_len = sink.path.size();
   for (std::size_t i = 0; i < fields.size(); ++i) {
     const reflection::Field& field = *fields[i];
     const reflection::Type& type = *field.type();
     const bool array = type.base_type() == reflection::BaseType::Array;
-    std::size_t element_bytes;
+    std::size_t element_bytes = 0;
     if (!ValueSize(schema, array ? type.element() : type.base_type(),
-                   type.index(), element_bytes))
+                   type.index(), element_bytes)) {
       return false;
+    }
     const std::size_t count = array ? type.fixed_length() : 1;
     const auto bytes = static_cast<std::size_t>(object.bytesize());
     if (count == 0 || field.offset() > bytes ||
         element_bytes > (bytes - field.offset()) / count ||
-        count > kMaxElements - elements)
+        count > kMaxElements - elements) {
       return false;
-    if (i != 0) out += ", ";
-    out += field.name()->str();
-    out += ": ";
+    }
+    if (i != 0) sink.Put(", ");
+    sink.Put(field.name()->string_view());
+    sink.Put(": ");
+    if (sink.entries != nullptr) {
+      if (base_path_len != 0) sink.path += '.';
+      sink.path.append(field.name()->string_view());
+    }
     const std::byte* at = data + field.offset();
-    if (type.base_type() != reflection::BaseType::Array) {
-      if (!AppendValue(schema, type.base_type(), type.index(), at, out,
-                       depth + 1, open, visits, elements))
+    if (!array) {
+      if (!VisitValue(schema, type.base_type(), type.index(), at, sink,
+                      depth + 1, open, visits, elements)) {
         return false;
+      }
+      sink.path.resize(base_path_len);
       continue;
     }
-    out += '[';
+    sink.Put('[');
+    const std::size_t field_path_len = sink.path.size();
     for (std::uint16_t k = 0; k < type.fixed_length(); ++k) {
-      if (k != 0) out += ", ";
-      if (!AppendValue(schema, type.element(), type.index(),
-                       at + k * element_bytes, out, depth + 1, open, visits,
-                       elements))
+      if (k != 0) sink.Put(", ");
+      if (sink.entries != nullptr) {
+        sink.path.append("[").append(std::to_string(k)).append("]");
+      }
+      if (!VisitValue(schema, type.element(), type.index(),
+                      at + k * element_bytes, sink, depth + 1, open, visits,
+                      elements)) {
         return false;
+      }
+      sink.path.resize(field_path_len);
     }
-    out += ']';
+    sink.Put(']');
+    sink.path.resize(base_path_len);
   }
-  out += '}';
+  sink.Put('}');
   return true;
 }
 
@@ -172,20 +214,20 @@ void AppendHex(std::span<const std::byte> payload, std::string& out) {
   const std::size_t shown = std::min(stored, kMaxHexBytes);
   for (std::size_t i = 0; i < shown; ++i) {
     const auto byte = static_cast<std::uint8_t>(payload[i]);
-    out += kHex[byte >> 4];
-    out += kHex[byte & 0xF];
+    out += kHex[byte >> kHexNibbleBits];
+    out += kHex[byte & kHexNibbleMask];
   }
   if (shown < stored) {
     out += "...(+" + std::to_string(stored - shown) + ")";
   }
 }
 
-// `name` from `bfbs`, or why it cannot be.
-void AppendMessage(const std::string& bfbs, std::string_view name,
-                   std::span<const std::byte> payload, std::string& out) {
+// `name` from `bfbs`, or why it cannot be (when sink.text is non-null).
+void VisitMessage(const std::string& bfbs, std::string_view name,
+                  std::span<const std::byte> payload, DecodeSink& sink) {
   const reflection::Schema* verified = VerifySchema(bfbs);
   if (verified == nullptr) {
-    out += "<schema bytes are not a reflection schema>";
+    sink.Put("<schema bytes are not a reflection schema>");
     return;
   }
   const reflection::Schema& schema = *verified;
@@ -194,26 +236,66 @@ void AppendMessage(const std::string& bfbs, std::string_view name,
           ? schema.objects()->LookupByKey(std::string{name}.c_str())
           : nullptr;
   if (object == nullptr || !object->is_struct()) {
-    out += "<schema has no struct ";
-    out += name;
-    out += '>';
+    sink.Put("<schema has no struct ");
+    sink.Put(name);
+    sink.Put('>');
     return;
   }
   if (payload.size() != static_cast<std::size_t>(object->bytesize())) {
-    out += "<" + std::to_string(payload.size()) + " bytes, " +
-           std::string{name} + " is " + std::to_string(object->bytesize()) +
-           ">";
+    sink.Put("<" + std::to_string(payload.size()) + " bytes, " +
+             std::string{name} + " is " + std::to_string(object->bytesize()) +
+             ">");
     return;
   }
-  const std::size_t start = out.size();
+  const std::size_t text_start = sink.text != nullptr ? sink.text->size() : 0;
+  const std::size_t entries_start =
+      sink.entries != nullptr ? sink.entries->size() : 0;
   std::vector<bool> open = InitOpenObjects(schema, *object);
   std::size_t visits = 0;
   std::size_t elements = 0;
-  if (!AppendStruct(schema, *object, payload.data(), out, 0, open, visits,
-                    elements)) {
-    out.resize(start);
-    out += "<invalid struct schema>";
+  if (!VisitStruct(schema, *object, payload.data(), sink, 0, open, visits,
+                   elements)) {
+    if (sink.text != nullptr) sink.text->resize(text_start);
+    sink.Put("<invalid struct schema>");
+    if (sink.entries != nullptr) sink.entries->resize(entries_start);
   }
+}
+
+void DecodePayload(const Identity& identity, std::span<const std::byte> payload,
+                   DecodeSink& sink) {
+  if (identity.bfbs.empty()) {
+    if (sink.text != nullptr) AppendHex(payload, *sink.text);
+    return;
+  }
+  const std::string_view inner = EnvelopeInner(identity.name);
+  if (inner.empty()) {
+    VisitMessage(identity.bfbs, identity.name, payload, sink);
+    return;
+  }
+  if (payload.size() < kEnvelopeHeaderBytes) {
+    sink.Put("<" + std::to_string(payload.size()) +
+             " bytes, shorter than a target envelope header>");
+    return;
+  }
+  std::uint64_t mode_since_us = 0;
+  std::memcpy(&mode_since_us, payload.data(), sizeof mode_since_us);
+  const std::string mode_text = std::to_string(mode_since_us);
+  const std::string_view active_text =
+      payload[kEnvelopeActiveOffset] != std::byte{0} ? "true" : "false";
+  sink.Put("{mode_since_us: ");
+  sink.Put(mode_text);
+  sink.Put(", active: ");
+  sink.Put(active_text);
+  sink.Put(", message: ");
+  if (sink.entries != nullptr) {
+    sink.entries->push_back({"mode_since_us", FieldKind::kNumber, mode_text});
+    sink.entries->push_back(
+        {"active", FieldKind::kBool, std::string{active_text}});
+    sink.path = "message";
+  }
+  VisitMessage(identity.bfbs, inner, payload.subspan(kEnvelopeHeaderBytes),
+               sink);
+  sink.Put('}');
 }
 
 }  // namespace
@@ -221,29 +303,19 @@ void AppendMessage(const std::string& bfbs, std::string_view name,
 std::string DecodeToText(const Identity& identity,
                          std::span<const std::byte> payload) {
   std::string out;
-  if (identity.bfbs.empty()) {
-    AppendHex(payload, out);
-    return out;
-  }
-  const std::string_view inner = EnvelopeInner(identity.name);
-  if (inner.empty()) {
-    AppendMessage(identity.bfbs, identity.name, payload, out);
-    return out;
-  }
-  if (payload.size() < kEnvelopeHeaderBytes) {
-    out += "<" + std::to_string(payload.size()) +
-           " bytes, shorter than a target envelope header>";
-    return out;
-  }
-  std::uint64_t mode_since_us;
-  std::memcpy(&mode_since_us, payload.data(), sizeof mode_since_us);
-  out += "{mode_since_us: " + std::to_string(mode_since_us) + ", active: ";
-  out += payload[kEnvelopeActiveOffset] != std::byte{0} ? "true" : "false";
-  out += ", message: ";
-  AppendMessage(identity.bfbs, inner, payload.subspan(kEnvelopeHeaderBytes),
-                out);
-  out += '}';
+  DecodeSink sink{.text = &out};
+  DecodePayload(identity, payload, sink);
   return out;
+}
+
+void WalkFields(const Identity& identity, std::span<const std::byte> payload,
+                const FieldVisitor& visit) {
+  std::vector<FieldEntry> entries;
+  DecodeSink sink{.entries = &entries};
+  DecodePayload(identity, payload, sink);
+  for (const FieldEntry& entry : entries) {
+    visit(entry.path, entry.kind, entry.text);
+  }
 }
 
 }  // namespace talos::schema
