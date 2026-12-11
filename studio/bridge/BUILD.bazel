@@ -315,6 +315,16 @@ py_library(
     srcs = ["bridge_client.py"],
 )
 
+# bridge_client's running_bridge, http_request and http_json on a real bridge:
+# the yielded port answers and every exit path reaps the process.
+py_test(
+    name = "bridge_client_test",
+    size = "small",
+    srcs = ["bridge_client_test.py"],
+    data = [":studio_bridge"],
+    deps = [":bridge_client"],
+)
+
 # Hermetic: it imports only bridge_client's fast_slots.
 py_test(
     name = "fast_slots_test",

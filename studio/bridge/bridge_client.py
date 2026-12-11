@@ -1,7 +1,12 @@
 """What the Studio bridge's Python tests share: a stdlib WebSocket client, the
-system graph's fast-value order, and a bridge process's port and stop."""
+system graph's fast-value order, a bridge process's start, port and stop, and
+loopback HTTP requests."""
 import base64
+import contextlib
+import http.client
+import json
 import os
+from pathlib import Path
 import shutil
 import signal
 import struct
@@ -11,6 +16,9 @@ import urllib.error
 import urllib.request
 
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+LOOPBACK_HOST = "127.0.0.1"
+HTTP_TIMEOUT_S = 5.0
 
 
 def receive(sock, count):
@@ -87,6 +95,32 @@ def bound_port(bridge):
     return int(line.split()[1])
 
 
+def bridge_binaries():
+    """The runfiles directory holding studio/bridge's binaries in a test."""
+    return (Path(os.environ["TEST_SRCDIR"]) / os.environ.get("TEST_WORKSPACE", "_main")
+            / "studio/bridge")
+
+
+@contextlib.contextmanager
+def running_bridge(topic, webroot, *args, binary=None, env=None):
+    """Runs `studio_bridge topic 0 webroot --host 127.0.0.1 *args` and
+    yields (process, port, base_url) once it reports its port.
+
+    `binary` defaults to the test's runfiles studio_bridge and `env` to the
+    test's environment; stderr is the test's, so a failure's log holds it.
+    Leaving the block stops and reaps the bridge however the block ends,
+    including when the bridge exits before listening.
+    """
+    command = [str(binary or bridge_binaries() / "studio_bridge"), topic, "0", str(webroot),
+               "--host", LOOPBACK_HOST, *map(str, args)]
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, text=True, env=env)
+    try:
+        port = bound_port(process)
+        yield process, port, f"http://{LOOPBACK_HOST}:{port}"
+    finally:
+        stop([process])
+
+
 def stop(processes):
     """SIGTERM every process still running, then reap each (SIGKILL after 5 s).
 
@@ -129,6 +163,35 @@ def any_frame(sock):
     elif length == 127:
         length = struct.unpack("!Q", receive(sock, 8))[0]
     return first, receive(sock, length)
+
+
+def http_request(port, method, path, *, headers=None, body=None, timeout=HTTP_TIMEOUT_S):
+    """One loopback HTTP request: (status, lowercased headers, body bytes).
+
+    Any status is returned rather than raised, and no proxy is consulted.
+    """
+    connection = http.client.HTTPConnection(LOOPBACK_HOST, port, timeout=timeout)
+    try:
+        connection.request(method, path, body=body, headers=dict(headers or {}))
+        response = connection.getresponse()
+        payload = response.read()
+        return (response.status,
+                {key.lower(): value for key, value in response.getheaders()}, payload)
+    finally:
+        connection.close()
+
+
+def http_json(port, method, path, payload=None, *, headers=None, timeout=HTTP_TIMEOUT_S):
+    """http_request() with `payload` (when not None) sent as JSON:
+    (status, lowercased headers, parsed body, or None for an empty body)."""
+    headers = dict(headers or {})
+    body = None
+    if payload is not None:
+        body = json.dumps(payload).encode("utf-8")
+        headers.setdefault("Content-Type", "application/json")
+    status, reply_headers, raw = http_request(port, method, path, headers=headers,
+                                              body=body, timeout=timeout)
+    return status, reply_headers, json.loads(raw) if raw else None
 
 
 def http_open(url, timeout=3):

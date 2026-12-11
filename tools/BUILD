@@ -304,6 +304,22 @@ py_library(
     srcs = ["sharded_test_loader.py"],
 )
 
+# Shared stdlib-only scaffolding for tools/ Python tests: write_tree,
+# ScratchGitRepo, FakeBinDir and run_cli.
+py_library(
+    name = "test_support",
+    testonly = True,
+    srcs = ["test_support.py"],
+)
+
+py_test(
+    name = "test_support_test",
+    size = "small",
+    srcs = ["test_support_test.py"],
+    legacy_create_init = False,
+    deps = [":test_support"],
+)
+
 # ./sim.sh on a stub bazel, resolver, gradlew and launcher so nothing real
 # builds or starts: --config path resolution and refusals (missing, outside the
 # repository, ambiguous, stale manifest, resolver errors), failed-build
