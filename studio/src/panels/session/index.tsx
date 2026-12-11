@@ -183,9 +183,9 @@ function SessionPanel() {
     }
   };
 
-  return <div className="session">
-    <section className="card wide">
-      <div className="card-heading">
+  return <div className="panel-card-grid session">
+    <section className="panel-card wide">
+      <div className="panel-card-head">
         <h2>Session</h2><span>MANIFEST</span>
       </div>
       {manifest ?
@@ -207,8 +207,8 @@ function SessionPanel() {
        </EmptyState>}
     </section>
 
-    <section className="card wide">
-      <div className="card-heading">
+    <section className="panel-card wide">
+      <div className="panel-card-head">
         <h2>Processes</h2>
         <span>{recorded ? 'MANIFEST ∪ DECLARED' : 'MANIFEST ∪ REGISTRY ∪ DECLARED'}</span>
       </div>

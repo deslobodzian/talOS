@@ -11,7 +11,6 @@ cc_library(
     name = "review",
     srcs = [
         "hardware_channels.cc",
-        "http.cc",
         "review.cc",
         "session.cc",
         "session_internal.h",
@@ -21,7 +20,6 @@ cc_library(
     ],
     hdrs = [
         "hardware_channels.h",
-        "http.h",
         "review.h",
         "series_cache.h",
         "session.h",

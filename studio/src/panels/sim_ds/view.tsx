@@ -121,10 +121,10 @@ export function SimDsPanelView(props: SimDsViewProps) {
 
   return (
     <section className="simds-root" aria-label="Simulation Virtual Driver Station">
-      <div className="simds-topbar">
+      <div className="panel-topbar simds-topbar">
         <div className="simds-badges">
-          <span className="simds-badge simds-badge-sim">SIM ONLY</span>
-          <span className={`simds-pill simds-pill-${pill.tone}`} role="status">
+          <span className="pill" data-tone="info">SIM ONLY</span>
+          <span className="pill" data-tone={pill.tone} role="status">
             {pill.label}
           </span>
         </div>
@@ -144,13 +144,13 @@ export function SimDsPanelView(props: SimDsViewProps) {
       </div>
 
       {props.simDsEnabled && !props.portReady && !props.offline && (
-        <div className="simds-banner simds-banner-warn" role="status">
+        <div className="panel-banner" data-tone="warn" role="status">
           Waiting for sim_gateway virtual DS UDP port…
         </div>
       )}
 
       {props.error && (
-        <div className="simds-banner simds-banner-error" role="alert">
+        <div className="panel-banner" data-tone="error" role="alert">
           {props.error}
         </div>
       )}

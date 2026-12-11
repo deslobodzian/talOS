@@ -19,33 +19,6 @@
   flex-shrink: 0;
 }
 
-.robot-card {
-  display: flex;
-  flex-direction: column;
-  border: 1px solid var(--border);
-  background: var(--surface);
-  border-radius: var(--radius-md);
-  overflow: hidden;
-}
-.robot-card-head {
-  height: 38px;
-  padding: 0 14px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  border-bottom: 1px solid var(--border);
-  flex-shrink: 0;
-}
-.robot-card-head h2 {
-  font-size: 12px;
-  font-weight: 500;
-  margin: 0;
-}
-.robot-card-head > span {
-  font-size: 8px;
-  letter-spacing: 1.2px;
-  color: var(--muted);
-}
 .robot-card-body {
   flex: 1;
   padding: 12px 14px;

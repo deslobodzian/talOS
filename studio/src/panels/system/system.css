@@ -33,30 +33,9 @@
   border-radius: var(--radius-md);
 }
 
-/* Section headings (Nodes, Wiring, Topics, Declared graph) match the shell's
-   panel-chrome title: a 12px title beside a small muted hint. The title
-   truncates rather than overlapping the hint at narrow widths; the hint never
-   shrinks. */
-.system > .panel > .panel-heading h2 {
-  font-size: 12px;
-  font-weight: 500;
-  margin: 0;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 .system > .panel > .panel-heading h2 .handle {
   color: var(--faint);
   font-weight: 400;
-}
-.system > .panel > .panel-heading > span {
-  font-size: 8px;
-  letter-spacing: 1.2px;
-  color: #738a9e;
-  white-space: nowrap;
-  flex-shrink: 0;
-  margin-left: 12px;
 }
 
 .declared-counts {

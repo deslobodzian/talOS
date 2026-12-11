@@ -12,6 +12,7 @@
 
 #include "studio/bridge/disabled_writes.h"
 #include "studio/bridge/origin.h"
+#include "studio/http/loopback.h"
 #include "talOS/hardware/tuning.h"
 
 namespace studio {
@@ -33,20 +34,6 @@ constexpr int kHttpConflict = 409;
 constexpr int kHttpUnsupportedMediaType = 415;
 constexpr int kHttpNotImplemented = 501;
 constexpr int kHttpServiceUnavailable = 503;
-
-bool HasJsonMediaType(std::string_view value) {
-  while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
-    value.remove_prefix(1);
-  }
-  constexpr std::string_view kPrefix = "application/json";
-  if (value.size() < kPrefix.size()) return false;
-  if (!detail::EqualsIgnoreCase(value.substr(0, kPrefix.size()), kPrefix)) {
-    return false;
-  }
-  if (value.size() == kPrefix.size()) return true;
-  const char next = value[kPrefix.size()];
-  return next == ';' || next == ' ' || next == '\t';
-}
 
 std::optional<std::uint16_t> ExtractAuthorityPort(std::string_view authority) {
   std::string_view port_str;
@@ -236,7 +223,8 @@ WriteSecurityResult CheckWriteRequestHeaders(
     out.allowed_origin = std::string{origin};
   }
   if (require_json_content_type &&
-      (content_type_count != 1 || !HasJsonMediaType(content_type))) {
+      (content_type_count != 1 ||
+       !studio::http::IsJsonContentType(content_type))) {
     out.status = kHttpUnsupportedMediaType;
     out.error = "Content-Type must be application/json";
     return out;

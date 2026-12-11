@@ -243,3 +243,14 @@ export function parseDisabledGate(raw: unknown): DisabledGate|null {
     ds_fresh: raw.ds_fresh
   };
 }
+
+// Extracts the bridge error string and optional updated DisabledGate from any
+// non-2xx write response JSON body.
+export function parseWriteErrorPayload(
+    body: unknown): {error: string; gate: DisabledGate|null} {
+  if (!isRecord(body)) return {error: '', gate: null};
+  const error = typeof body.error === 'string' ? body.error : '';
+  const gate = body.disabled_gate !== undefined ?
+      parseDisabledGate(body.disabled_gate) : null;
+  return {error, gate};
+}

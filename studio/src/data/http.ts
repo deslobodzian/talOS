@@ -193,3 +193,54 @@ export async function fetchSimSceneFromUrl(
     };
   }
 }
+
+export type FetchJsonOptions = {
+  fetchFn?: (url: string, init?: RequestInit) => Promise<Response>;
+  method?: 'GET'|'POST';
+  jsonBody?: unknown;
+  cache?: RequestCache;
+  signal?: AbortSignal;
+};
+
+export type FetchJsonResult =
+    {ok: true; status: number; body: unknown}|
+    {ok: false; status: number; body: unknown; networkError: boolean};
+
+// Performs a JSON HTTP GET or POST with safe non-throwing JSON body decoding
+// and uniform network-error classification. Re-throws AbortError so callers
+// ignore cancelled requests cleanly.
+export async function fetchJsonResult(
+    url: string, options?: FetchJsonOptions): Promise<FetchJsonResult> {
+  const fetchFn = options?.fetchFn ?? globalThis.fetch;
+  const init: RequestInit = {};
+  if (options?.jsonBody !== undefined) {
+    init.method = options.method ?? 'POST';
+    init.headers = {'Content-Type': 'application/json'};
+    init.body = JSON.stringify(options.jsonBody);
+  } else if (options?.method !== undefined) {
+    init.method = options.method;
+  }
+  if (options?.cache !== undefined) init.cache = options.cache;
+  if (options?.signal !== undefined) init.signal = options.signal;
+
+  let response: Response;
+  try {
+    response = await fetchFn(url, Object.keys(init).length > 0 ? init : undefined);
+  } catch (e) {
+    if (isAbortError(e)) throw e;
+    return {ok: false, status: 0, body: null, networkError: true};
+  }
+
+  let body: unknown = null;
+  try {
+    body = await response.json();
+  } catch (e) {
+    if (isAbortError(e)) throw e;
+    body = null;
+  }
+
+  if (!response.ok) {
+    return {ok: false, status: response.status, body, networkError: false};
+  }
+  return {ok: true, status: response.status, body};
+}

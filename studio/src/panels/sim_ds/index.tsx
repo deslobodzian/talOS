@@ -6,8 +6,9 @@
 
 import {useCallback, useEffect, useRef, useState} from 'react';
 
-import {isRecord} from '../../data/disabled_writes';
+import {isRecord, parseWriteErrorPayload} from '../../data/disabled_writes';
 import {useBridgeHttpUrl, useRobotStatus} from '../../data/hooks';
+import {fetchJsonResult} from '../../data/http';
 import {
   type BrowserGamepadLike,
   buildSimDsPayload,
@@ -49,34 +50,24 @@ export async function postSimDsPayload(
     bridgeHttpUrl: string,
     payload: SimDsRequestPayload,
     fetchFn: typeof fetch = globalThis.fetch): Promise<SimDsDispatchResult> {
-  try {
-    const resp = await fetchFn(`${bridgeHttpUrl}/api/sim/ds`, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(payload)
-    });
-    let body: unknown = null;
-    try {
-      body = await resp.json();
-    } catch {
-      body = null;
-    }
-    if (resp.ok && isRecord(body) && body.ok === true &&
-        typeof body.sequence === 'number' && typeof body.port === 'number') {
-      return {ok: true, sequence: body.sequence, port: body.port};
-    }
-    const errText = isRecord(body) && typeof body.error === 'string' ?
-        body.error :
-        `HTTP ${resp.status}`;
-    return {
-      ok: false,
-      status: resp.status,
-      error: errText,
-      portNotReady: resp.status === 503
-    };
-  } catch {
+  const res = await fetchJsonResult(`${bridgeHttpUrl}/api/sim/ds`, {
+    jsonBody: payload,
+    fetchFn
+  });
+  if (res.ok && isRecord(res.body) && res.body.ok === true &&
+      typeof res.body.sequence === 'number' && typeof res.body.port === 'number') {
+    return {ok: true, sequence: res.body.sequence, port: res.body.port};
+  }
+  if (!res.ok && res.networkError) {
     return {ok: false, status: 0, error: 'Bridge HTTP API unreachable'};
   }
+  const {error: errText} = parseWriteErrorPayload(res.body);
+  return {
+    ok: false,
+    status: res.status,
+    error: errText || `HTTP ${res.status}`,
+    portNotReady: res.status === 503
+  };
 }
 
 function readActiveBrowserGamepad(): BrowserGamepadLike|null {
@@ -252,11 +243,10 @@ function SimDsPanel() {
     setLoading(true);
     const pollStatus = async (initial: boolean) => {
       try {
-        const dsResp = await fetch(`${bridgeHttpUrl}/api/sim/ds`, {cache: 'no-store'});
+        const dsRes = await fetchJsonResult(`${bridgeHttpUrl}/api/sim/ds`, {cache: 'no-store'});
         if (cancelled) return;
-        if (dsResp.ok) {
-          const status = parseSimDsStatus(await dsResp.json());
-          if (cancelled) return;
+        if (dsRes.ok) {
+          const status = parseSimDsStatus(dsRes.body);
           setOffline(false);
           if (status) {
             setSimulation(status.simulation);
@@ -267,27 +257,29 @@ function SimDsPanel() {
           if (initial) setError('');
           return;
         }
-        // Fallback for bridges without /api/sim/ds: inspect /api/capabilities.
-        const capResp = await fetch(`${bridgeHttpUrl}/api/capabilities`, {cache: 'no-store'});
-        if (cancelled) return;
-        if (!capResp.ok) {
-          setOffline(capResp.status >= 500);
-          setSimDsEnabled(false);
-          setError(`Sim DS status unavailable (HTTP ${dsResp.status})`);
+        if (dsRes.networkError) {
+          setOffline(true);
+          setError('Bridge HTTP API unreachable');
           return;
         }
-        const caps = parseSimCapabilities(await capResp.json());
+        // Fallback for bridges without /api/sim/ds: inspect /api/capabilities.
+        const capRes = await fetchJsonResult(
+            `${bridgeHttpUrl}/api/capabilities`, {cache: 'no-store'});
         if (cancelled) return;
+        if (!capRes.ok) {
+          setOffline(capRes.networkError || capRes.status >= 500);
+          setSimDsEnabled(false);
+          setError(capRes.networkError ? 'Bridge HTTP API unreachable' :
+              `Sim DS status unavailable (HTTP ${dsRes.status})`);
+          return;
+        }
+        const caps = parseSimCapabilities(capRes.body);
         setOffline(false);
         if (caps) {
           setSimulation(caps.simulation);
           setSimDsEnabled(caps.sim_ds_enabled);
         }
         if (initial) setError('');
-      } catch {
-        if (cancelled) return;
-        setOffline(true);
-        setError('Bridge HTTP API unreachable');
       } finally {
         if (!cancelled && initial) setLoading(false);
       }

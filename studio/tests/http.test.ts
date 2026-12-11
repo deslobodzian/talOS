@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 
+import {parseWriteErrorPayload} from '../src/data/disabled_writes';
 import {
   bridgeHttpUrl,
+  fetchJsonResult,
   fetchSimSceneFromUrl,
   isAbortError,
   PayloadTooLargeError,
@@ -289,4 +291,65 @@ test('fetchSimSceneFromUrl classifies 404, 413, HTTP error, network error, valid
   assert.equal(badJson.status, 'error');
   assert.equal(badJson.scene, null);
   assert.ok(badJson.error.length > 0);
+});
+
+test('fetchJsonResult and parseWriteErrorPayload handle GET, JSON POST, non-JSON error, network error, and abort (REQ-SAFE-35, REQ-SAFE-49)', async () => {
+  let capturedInit: RequestInit|undefined;
+  const okPost = await fetchJsonResult('http://127.0.0.1:5800/api/tuning/apply', {
+    jsonBody: {kind: 'param', value: 1.5},
+    fetchFn: async (_url, init) => {
+      capturedInit = init;
+      return new Response(JSON.stringify({ok: true, request_id: 7}), {status: 200});
+    },
+  });
+  assert.equal(capturedInit?.method, 'POST');
+  assert.deepEqual(capturedInit?.headers, {'Content-Type': 'application/json'});
+  assert.equal(capturedInit?.body, JSON.stringify({kind: 'param', value: 1.5}));
+  assert.deepEqual(okPost, {ok: true, status: 200, body: {ok: true, request_id: 7}});
+
+  const gate = {
+    allowed: false,
+    reason: 'Robot enabled',
+    ds_connected: true,
+    ds_enabled: true,
+    hw_enabled: true,
+    hw_fresh: true,
+    ds_fresh: true,
+  };
+  const err409 = await fetchJsonResult('http://127.0.0.1:5800/api/auto/select', {
+    cache: 'no-store',
+    fetchFn: async () => new Response(
+        JSON.stringify({ok: false, error: 'Refused: enabled', disabled_gate: gate}),
+        {status: 409}),
+  });
+  assert.equal(err409.ok, false);
+  assert.equal(err409.status, 409);
+  assert.equal(err409.networkError, false);
+  assert.deepEqual(parseWriteErrorPayload(err409.body), {
+    error: 'Refused: enabled',
+    gate,
+  });
+
+  const nonJsonErr = await fetchJsonResult('http://127.0.0.1:5800/api/tuning', {
+    fetchFn: async () => new Response('gateway unavailable', {status: 503}),
+  });
+  assert.deepEqual(nonJsonErr, {ok: false, status: 503, body: null, networkError: false});
+  assert.deepEqual(parseWriteErrorPayload(nonJsonErr.body), {error: '', gate: null});
+
+  const netErr = await fetchJsonResult('http://127.0.0.1:5800/api/tuning', {
+    fetchFn: async () => {
+      throw new TypeError('connection refused');
+    },
+  });
+  assert.deepEqual(netErr, {ok: false, status: 0, body: null, networkError: true});
+
+  const abortErr = new Error('aborted');
+  abortErr.name = 'AbortError';
+  await assert.rejects(
+      fetchJsonResult('http://127.0.0.1:5800/api/tuning', {
+        fetchFn: async () => {
+          throw abortErr;
+        },
+      }),
+      (err: unknown) => isAbortError(err));
 });

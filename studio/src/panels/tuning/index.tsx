@@ -6,13 +6,13 @@
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 
 import {
-  type DisabledGate,
   type GravityType,
   isRecord,
-  parseDisabledGate,
+  parseWriteErrorPayload,
   type TuningResponse,
 } from '../../data/disabled_writes';
 import {useBridgeHttpUrl} from '../../data/hooks';
+import {fetchJsonResult} from '../../data/http';
 import type {PanelDefinition} from '../types';
 import {
   classifyTuningHttpError,
@@ -46,13 +46,6 @@ export type TuningConfig = Record<string, never>;
 
 const defaultConfig: TuningConfig = {};
 const parseConfig = (_raw: unknown): TuningConfig => ({});
-
-function parseErrorPayload(body: unknown): {error: string; gate: DisabledGate|null} {
-  if (!isRecord(body)) return {error: '', gate: null};
-  const error = typeof body.error === 'string' ? body.error : '';
-  const gate = body.disabled_gate !== undefined ? parseDisabledGate(body.disabled_gate) : null;
-  return {error, gate};
-}
 
 function TuningPanel() {
   const bridgeHttpUrl = useBridgeHttpUrl();
@@ -102,22 +95,15 @@ function TuningPanel() {
     const seq = ++fetchSeqRef.current;
     if (forceResetDraft) setLoading(true);
     try {
-      const resp = await fetch(`${bridgeHttpUrl}/api/tuning`, {cache: 'no-store'});
+      const res = await fetchJsonResult(`${bridgeHttpUrl}/api/tuning`, {cache: 'no-store'});
       if (seq !== fetchSeqRef.current) return;
-      if (!resp.ok) {
-        let body: unknown = null;
-        try {
-          body = await resp.json();
-        } catch {
-          body = null;
-        }
-        const {error: errText} = parseErrorPayload(body);
-        setOffline(resp.status >= 500);
-        setError(classifyTuningHttpError(resp.status, errText, 'load'));
+      if (!res.ok) {
+        const {error: errText} = parseWriteErrorPayload(res.body);
+        setOffline(res.networkError || res.status >= 500);
+        setError(classifyTuningHttpError(res.status, errText, 'load'));
         return;
       }
-      const parsed = parseTuningResponse(await resp.json());
-      if (seq !== fetchSeqRef.current) return;
+      const parsed = parseTuningResponse(res.body);
       if (!parsed) {
         setOffline(true);
         setError({kind: 'http', message: 'Malformed /api/tuning payload from bridge.', needsReload: false});
@@ -130,10 +116,6 @@ function TuningPanel() {
           selectionRef.current : defaultSelection(parsed);
       setSelection(nextTarget);
       syncDraftFromServer(parsed, nextTarget, slotRef.current, forceResetDraft);
-    } catch {
-      if (seq !== fetchSeqRef.current) return;
-      setOffline(true);
-      setError(classifyTuningHttpError(0, '', 'load'));
     } finally {
       if (seq === fetchSeqRef.current) setLoading(false);
     }
@@ -221,30 +203,21 @@ function TuningPanel() {
     setError(null);
     setNotice('');
     try {
-      const resp = await fetch(`${bridgeHttpUrl}${path}`, {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify(payload)
-      });
-      let body: unknown = null;
-      try {
-        body = await resp.json();
-      } catch {
-        body = null;
-      }
-      if (resp.ok && isRecord(body)) {
+      const res = await fetchJsonResult(`${bridgeHttpUrl}${path}`, {jsonBody: payload});
+      if (res.ok && isRecord(res.body)) {
         setOffline(false);
-        return {ok: true, body};
+        return {ok: true, body: res.body};
       }
-      const {error: errText, gate} = parseErrorPayload(body);
+      if (!res.ok && res.networkError) {
+        setOffline(true);
+        setError(classifyTuningHttpError(0, '', action));
+        return {ok: false};
+      }
+      const {error: errText, gate} = parseWriteErrorPayload(res.body);
       if (gate) {
         setData(prev => prev ? {...prev, disabled_gate: gate} : prev);
       }
-      setError(classifyTuningHttpError(resp.status, errText, action));
-      return {ok: false};
-    } catch {
-      setOffline(true);
-      setError(classifyTuningHttpError(0, '', action));
+      setError(classifyTuningHttpError(res.status, errText, action));
       return {ok: false};
     } finally {
       setBusy(false);

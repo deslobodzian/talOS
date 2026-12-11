@@ -110,6 +110,29 @@ std::string AllowedOrigin(std::string_view origin) {
                                                          : std::string{};
 }
 
+bool IsJsonContentType(std::string_view content_type) noexcept {
+  const std::size_t semi = content_type.find(';');
+  std::string_view media = semi == std::string_view::npos
+                               ? content_type
+                               : content_type.substr(0, semi);
+  while (!media.empty() && (media.front() == ' ' || media.front() == '\t' ||
+                            media.front() == '\r' || media.front() == '\n')) {
+    media.remove_prefix(1);
+  }
+  while (!media.empty() && (media.back() == ' ' || media.back() == '\t' ||
+                            media.back() == '\r' || media.back() == '\n')) {
+    media.remove_suffix(1);
+  }
+  constexpr std::string_view kExpected = "application/json";
+  if (media.size() != kExpected.size()) return false;
+  for (std::size_t i = 0; i < kExpected.size(); ++i) {
+    char c = media[i];
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    if (c != kExpected[i]) return false;
+  }
+  return true;
+}
+
 bool ParseQuery(std::string_view query,
                 std::vector<std::pair<std::string, std::string>>& out) {
   out.clear();

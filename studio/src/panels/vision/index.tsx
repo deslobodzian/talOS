@@ -270,7 +270,7 @@ function VisionPanel() {
   };
 
   return <div className="vision">
-    <section className="panel">
+    <section className="panel-card">
       <div className="panel-heading">
         <h2>Cameras</h2>
         <span>{cameras.length ? `${cameras.length} CAMERAS` : 'NONE'}</span>
@@ -309,7 +309,7 @@ function VisionPanel() {
            </EmptyState>}
     </section>
 
-    <section className="panel">
+    <section className="panel-card">
       <div className="panel-heading">
         <h2>Estimator</h2>
         <span>{estimator ? estimator.name.toUpperCase() : 'NONE'}</span>

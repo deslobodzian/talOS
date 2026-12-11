@@ -48,6 +48,10 @@ bool AllowedHost(std::string_view host, std::uint16_t port);
 // `http://[::1]:<port>`), or empty string for any other origin.
 std::string AllowedOrigin(std::string_view origin);
 
+// Whether `content_type` has media type `application/json` (ignoring optional
+// `; charset=...` parameters, surrounding ASCII whitespace, and ASCII case).
+bool IsJsonContentType(std::string_view content_type) noexcept;
+
 // Parses `query` (`k1=v1&k2=v2`) in order, percent-decoding both keys and
 // values (`+` as space, `%XX` hex escapes). Fails closed (clears `out` and
 // returns false) on any malformed `%` escape.

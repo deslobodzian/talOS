@@ -113,6 +113,7 @@ cc_library(
     hdrs = ["toml_patch.h"],
     deps = [
         "//studio/http:files",
+        "//studio/http:toml_text_util",
         "//talOS/configuration",
         "//talOS/hardware:config",
         "//talOS/launcher:file_digest",
@@ -133,6 +134,7 @@ cc_library(
     implementation_deps = [
         ":origin",
         "//studio/http:files",
+        "//studio/http:loopback",
         "@nlohmann_json//:json",
         "@tomlplusplus//:toml++",
     ],

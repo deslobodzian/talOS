@@ -558,6 +558,23 @@ main {
   background: var(--surface-2);
   border-radius: var(--radius-md) var(--radius-md) 0 0;
 }
+.panel-heading > h2 {
+  font-size: 12px;
+  font-weight: 500;
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.panel-heading > span {
+  font-size: 8px;
+  letter-spacing: 1.2px;
+  color: #738a9e;
+  white-space: nowrap;
+  flex-shrink: 0;
+  margin-left: 12px;
+}
 
 .panel-title {
   display: flex;
@@ -881,6 +898,136 @@ th.sorted {
 th.sortable i {
   font-style: normal;
   margin-left: 4px;
+}
+
+/* Shared panel layout, status pill, topbar, banner, card, and empty primitives. */
+
+.pill {
+  font-family: var(--font-sans);
+  font-size: 9px;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-2);
+}
+.pill.on { border-color: #2f6f68; color: var(--ok); }
+.pill.off { border-color: #3f4c5c; color: var(--text-3); }
+
+.pill[data-tone] {
+  display: inline-flex;
+  align-items: center;
+  font: 700 11px/1.2 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.04em;
+  text-transform: none;
+  padding: 3px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-2);
+  background: var(--surface);
+  color: var(--text-2);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pill[data-tone='good'] { border-color: var(--ok); color: var(--ok); }
+.pill[data-tone='warn'] { border-color: var(--ds-test); color: var(--ds-test); }
+.pill[data-tone='bad'] { border-color: var(--error); color: var(--error); }
+.pill[data-tone='info'] { border-color: var(--info); color: var(--info); }
+.pill[data-tone='neutral'] { border-color: var(--border-2); color: var(--text-3); }
+
+.panel-topbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+  min-width: 0;
+}
+
+.panel-banner {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--border-soft);
+  background: var(--surface-3);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-2);
+}
+.panel-banner[data-tone='warn'] { border-left: 3px solid var(--ds-test); color: var(--ds-test); }
+.panel-banner[data-tone='error'] { border-left: 3px solid var(--error); color: var(--error); }
+.panel-banner[data-tone='ok'] { border-left: 3px solid var(--ok); color: var(--ok); }
+.panel-banner[data-tone='info'] {
+  border: 1px solid var(--border-2);
+  border-left: 3px solid var(--info);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text-2);
+}
+
+.panel-empty {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-4);
+  gap: var(--space-3);
+}
+
+.panel-card-grid {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  gap: 16px;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  align-content: start;
+  overflow: auto;
+  padding: 16px;
+}
+
+.panel-card {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+.panel-card.wide {
+  grid-column: 1 / -1;
+}
+
+.panel-card-head {
+  flex-shrink: 0;
+  height: 38px;
+  padding: 0 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--border);
+}
+.panel-card-head h2 {
+  font-size: 12px;
+  font-weight: 500;
+  margin: 0;
+}
+.panel-card-head > span {
+  font-size: 8px;
+  letter-spacing: 1.2px;
+  color: #738a9e;
 }
 
 /* Shared by System, Timing and Inspector. */
@@ -1345,5 +1492,11 @@ th.sortable i {
 @media (prefers-reduced-motion: reduce) {
   * {
     scroll-behavior: auto !important;
+  }
+}
+
+@media (forced-colors: active) {
+  .pill[data-tone] {
+    border: 1px solid ButtonText;
   }
 }

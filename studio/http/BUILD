@@ -7,18 +7,30 @@ load("@rules_cc//cc:cc_test.bzl", "cc_test")
 
 # Hardened POSIX file descriptor RAII, bounded regular-file reading
 # (O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, EINTR retry, fstat S_ISREG),
-# and component-wise directory confinement.
+# atomic regular-file writing (O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC +
+# fsync + rename/link), and component-wise directory confinement.
 cc_library(
     name = "files",
     srcs = [
+        "atomic_write.cc",
         "bounded_file.cc",
         "path_confinement.cc",
     ],
     hdrs = [
+        "atomic_write.h",
         "bounded_file.h",
         "path_confinement.h",
         "scoped_fd.h",
     ],
+    visibility = ["//studio:__subpackages__"],
+)
+
+# Zero-dependency line-level TOML text utilities shared by studio/auto and
+# studio/bridge (REQ-SAFE-35, REQ-SAFE-49).
+cc_library(
+    name = "toml_text_util",
+    srcs = ["toml_text_util.cc"],
+    hdrs = ["toml_text_util.h"],
     visibility = ["//studio:__subpackages__"],
 )
 
@@ -70,6 +82,7 @@ cc_test(
     deps = [
         ":files",
         ":loopback",
+        ":toml_text_util",
         ":uws_loopback",
         "@googletest//:gtest_main",
         "@studio_uws//:uws",

@@ -4,10 +4,8 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cerrno>
 #include <cmath>
 #include <cstddef>
-#include <cstdlib>
 #include <filesystem>
 #include <map>
 #include <optional>
@@ -19,7 +17,7 @@
 #include <vector>
 
 #include "frc/trajectory/routine_grammar.h"
-#include "studio/auto/auto_actions_scan.h"
+#include "studio/auto/auto_actions_scan_common.h"
 #include "studio/auto/auto_http_util.h"
 #include "studio/auto/auto_toml.h"
 
@@ -29,21 +27,10 @@ namespace {
 namespace fs = std::filesystem;
 using frc::trajectory::IsValidRoutineIdentifier;
 
-constexpr int kMaxPyScanDepth = 4;
-constexpr std::size_t kMaxScannedPyFiles = 64;
-constexpr std::size_t kMaxScannedPyFileBytes = std::size_t{256} << 10;
 constexpr std::size_t kMaxPyCallScanBytes = std::size_t{64} << 10;
 constexpr std::size_t kTripleQuoteLen = 3;
 constexpr std::size_t kMaxStringPrefixLen = 2;
 constexpr std::size_t kSelfPrefixLen = 5;  // "self."
-
-bool IsIdentStart(char c) noexcept {
-  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
-}
-
-bool IsIdentChar(char c) noexcept {
-  return IsIdentStart(c) || (c >= '0' && c <= '9');
-}
 
 bool IsPyKeyword(std::string_view word) noexcept {
   static constexpr std::string_view kKeywords[] = {
@@ -155,15 +142,7 @@ struct PyConstTable {
 };
 
 std::string_view TrimPyEdges(std::string_view sv) {
-  std::size_t start = 0;
-  int line = 1;
-  SkipPyWsAndComments(sv, start, line);
-  std::size_t end = sv.size();
-  while (end > start && std::string_view(" \t\r\n").find(sv[end - 1]) !=
-                            std::string_view::npos) {
-    --end;
-  }
-  return sv.substr(start, end - start);
+  return TrimSourceEdges(sv, SkipPyWsAndComments);
 }
 
 std::string_view StripPyOuterParens(std::string_view expr) {
@@ -198,11 +177,7 @@ std::string_view StripPyOuterParens(std::string_view expr) {
 
 bool IsSimpleConstRef(std::string_view sv) noexcept {
   if (sv.starts_with("self.")) sv.remove_prefix(kSelfPrefixLen);
-  if (sv.empty() || !IsIdentStart(sv[0])) return false;
-  for (char c : sv) {
-    if (!IsIdentChar(c)) return false;
-  }
-  return !IsPyKeyword(sv);
+  return IsBareIdent(sv) && !IsPyKeyword(sv);
 }
 
 std::optional<std::string> ParsePyStringExpr(std::string_view raw,
@@ -275,67 +250,18 @@ std::optional<double> ParsePyNonNegativeDouble(std::string_view raw,
     }
     return std::nullopt;
   }
-  std::string cleaned;
-  cleaned.reserve(expr.size());
-  for (std::size_t i = 0; i < expr.size(); ++i) {
-    const char c = expr[i];
-    if (c == '_' && i > 0 && i + 1 < expr.size()) continue;
-    if ((c >= '0' && c <= '9') ||
-        std::string_view(".eE+-").find(c) != std::string_view::npos) {
-      cleaned.push_back(c);
-    } else {
-      return std::nullopt;
-    }
-  }
-  if (cleaned.empty() || cleaned.front() == '-') return std::nullopt;
-  char* end = nullptr;
-  errno = 0;
-  const double v = std::strtod(cleaned.c_str(), &end);
-  return (errno != ERANGE && end == cleaned.c_str() + cleaned.size() &&
-          std::isfinite(v) && v >= 0.0)
-             ? std::optional<double>(v)
-             : std::nullopt;
+  return ParseNonNegativeDoubleLiteral(expr, /*allow_underscores=*/true,
+                                       /*allow_float_suffix=*/false);
 }
 
-struct PyArgSlice {
-  std::string_view text;
-  int line = 1;
-};
+using PyArgSlice = ScanSlice;
 
 bool SplitPyDelimited(std::string_view src, std::size_t& pos, int& line,
                       char open_ch, char close_ch,
                       std::vector<PyArgSlice>& out_items) {
-  if (pos >= src.size() || src[pos] != open_ch) return false;
-  ++pos;
-  const std::size_t limit = std::min(src.size(), pos + kMaxPyCallScanBytes);
-  std::size_t item_start = pos;
-  int item_line = line, depth = 1;
-  while (pos < limit && depth > 0) {
-    const char c = src[pos];
-    if (c == '\n') {
-      ++line;
-      ++pos;
-    } else if (SkipPyCommentOrString(src, pos, line)) {
-      continue;
-    } else if (c == ',' && depth == 1) {
-      out_items.push_back(
-          {src.substr(item_start, pos - item_start), item_line});
-      item_start = ++pos;
-      item_line = line;
-    } else {
-      if (c == '(' || c == '[' || c == '{')
-        ++depth;
-      else if (c == ')' || c == ']' || c == '}') {
-        if (--depth == 0) {
-          if (c != close_ch) return false;
-          out_items.push_back(
-              {src.substr(item_start, pos - item_start), item_line});
-        }
-      }
-      ++pos;
-    }
-  }
-  return depth == 0;
+  return SplitDelimitedSlices(src, pos, line, open_ch, close_ch,
+                              kMaxPyCallScanBytes, SkipPyCommentOrString,
+                              out_items);
 }
 
 std::optional<std::vector<std::string>> ParsePyStringSequence(
@@ -367,7 +293,7 @@ std::optional<std::vector<std::string>> ParsePyStringSequence(
     if (TrimPyEdges(item.text).empty()) continue;
     const auto s = ParsePyStringExpr(item.text, consts);
     if (!s || s->empty()) return std::nullopt;
-    if (std::find(out.begin(), out.end(), *s) == out.end()) out.push_back(*s);
+    AppendUniqueNonEmpty(out, *s);
   }
   return out;
 }
@@ -745,41 +671,10 @@ bool ShouldSkipPythonDirName(std::string_view name) noexcept {
          name == "node_modules" || name.starts_with("bazel-");
 }
 
-void CollectPythonFilesBounded(const fs::path& dir, int depth,
-                               std::set<fs::path>& visited_dirs,
-                               std::set<fs::path>& seen_files,
-                               std::vector<fs::path>& out_files) {
-  if (depth > kMaxPyScanDepth || out_files.size() >= kMaxScannedPyFiles) return;
-  struct stat dir_st {};
-  if (::lstat(dir.c_str(), &dir_st) != 0 || S_ISLNK(dir_st.st_mode) ||
-      !S_ISDIR(dir_st.st_mode)) {
-    return;
-  }
-  std::error_code ec;
-  const fs::path canon_dir = fs::weakly_canonical(dir, ec);
-  if (ec || !visited_dirs.insert(canon_dir).second) return;
-
-  std::vector<fs::path> entries;
-  for (const auto& entry : fs::directory_iterator(dir, ec)) {
-    entries.push_back(entry.path());
-  }
-  std::sort(entries.begin(), entries.end());
-  for (const fs::path& p : entries) {
-    if (out_files.size() >= kMaxScannedPyFiles) break;
-    struct stat st {};
-    if (::lstat(p.c_str(), &st) != 0 || S_ISLNK(st.st_mode)) continue;
-    const std::string fname = p.filename().string();
-    if (S_ISDIR(st.st_mode)) {
-      if (!ShouldSkipPythonDirName(fname)) {
-        CollectPythonFilesBounded(p, depth + 1, visited_dirs, seen_files,
-                                  out_files);
-      }
-    } else if (S_ISREG(st.st_mode) && p.extension() == ".py" &&
-               !fname.starts_with("test_") && !fname.ends_with("_test.py")) {
-      const fs::path canon_file = fs::weakly_canonical(p, ec);
-      if (!ec && seen_files.insert(canon_file).second) out_files.push_back(p);
-    }
-  }
+bool HasPythonActionSourceExtension(const fs::path& p) {
+  const std::string fname = p.filename().string();
+  return p.extension() == ".py" && !fname.starts_with("test_") &&
+         !fname.ends_with("_test.py");
 }
 
 std::optional<fs::path> ResolveNodeTargetDir(const fs::path& robot_dir,
@@ -862,21 +757,7 @@ void ScanPythonSourceForActions(std::string_view src,
       }
       if (const auto reqs = ParsePyStringSequence(args[1].text, consts);
           target && reqs) {
-        auto it = std::find_if(
-            file_actions.begin(), file_actions.end(),
-            [&](const LoadedAction& a) { return a.name == *target; });
-        if (it != file_actions.end()) {
-          it->requirements = *reqs;
-          it->has_explicit_requirements = true;
-        } else {
-          for (LoadedAction& a : actions) {
-            if (a.name == *target && !a.has_explicit_requirements) {
-              a.requirements = *reqs;
-              a.has_explicit_requirements = true;
-              break;
-            }
-          }
-        }
+        ApplyExplicitActionRequirements(*target, *reqs, file_actions, actions);
       }
       pos = call_pos;
       line = call_end_line;
@@ -950,9 +831,7 @@ void ScanPythonSourceForActions(std::string_view src,
       ++pos;
     }
   }
-  for (LoadedAction& act : file_actions) {
-    MergeDiscoveredAction(actions, std::move(act));
-  }
+  MergeDiscoveredActions(actions, file_actions);
 }
 
 void DiscoverPythonActions(const fs::path& robot_dir,
@@ -974,25 +853,12 @@ void DiscoverPythonActions(const fs::path& robot_dir,
   }
   scan_roots.push_back(robot_dir / "main_processor");
 
-  std::set<fs::path> visited_dirs;
-  std::set<fs::path> seen_files;
-  std::vector<fs::path> files;
-  for (const fs::path& root : scan_roots) {
-    if (files.size() >= kMaxScannedPyFiles) break;
-    CollectPythonFilesBounded(root, 0, visited_dirs, seen_files, files);
-  }
-  std::sort(files.begin(), files.end());
-  for (const fs::path& file : files) {
-    std::string read_err;
-    const std::string rel = file.lexically_relative(robot_dir).generic_string();
-    if (const auto text =
-            ReadRegularFileBounded(file, kMaxScannedPyFileBytes, read_err)) {
-      ScanPythonSourceForActions(*text, rel, actions);
-    } else {
-      warnings.push_back(rel + ": skipped Python action scan (" + read_err +
-                         ")");
-    }
-  }
+  DiscoverSourceActions(robot_dir, scan_roots,
+                        {.language_label = "Python",
+                         .accept_file = HasPythonActionSourceExtension,
+                         .skip_dir = ShouldSkipPythonDirName,
+                         .scan_source = ScanPythonSourceForActions},
+                        actions, warnings);
 }
 
 }  // namespace studio::auto_builder::internal

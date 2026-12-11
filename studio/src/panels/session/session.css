@@ -1,49 +1,7 @@
 /* Session panel (manifest header + merged process table). */
 
-.session {
-  flex: 1;
-  min-height: 0;
-  display: grid;
-  gap: 16px;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-  align-content: start;
-  overflow: auto;
-  padding: 16px;
-}
-
-.session > .card {
-  display: flex;
-  flex-direction: column;
+.session > .panel-card {
   min-height: 120px;
-  border: 1px solid var(--border);
-  background: var(--surface);
-  border-radius: var(--radius-md);
-  overflow: hidden;
-}
-
-.session > .card.wide {
-  grid-column: 1 / -1;
-}
-
-.session > .card > .card-heading {
-  height: 38px;
-  padding: 0 14px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  border-bottom: 1px solid var(--border);
-}
-
-.session > .card > .card-heading h2 {
-  font-size: 12px;
-  font-weight: 500;
-  margin: 0;
-}
-
-.session > .card > .card-heading > span {
-  font-size: 8px;
-  letter-spacing: 1.2px;
-  color: #738a9e;
 }
 
 /* --- Session header: a responsive key/value grid over the panel width ------ */

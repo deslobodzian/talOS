@@ -299,7 +299,7 @@ function HardwarePanel() {
       present.has(`${HW}mismatched_protocol_version_id`);
 
   if (!anyHardware) {
-    return <div className="hardware">
+    return <div className="panel-card-grid hardware">
       <EmptyState>
         {recorded?.bounds.hardware_not_decoded ?
             recorded.bounds.hardware_not_decoded :
@@ -323,10 +323,10 @@ function HardwarePanel() {
   const reverseLimitBits = bitHistory(
       masks.times, masks.values[`${HW}motor_reverse_limit_mask`] ?? EMPTY);
 
-  return <div className="hardware">
+  return <div className="panel-card-grid hardware">
     <FreshnessNotice prefix={HW}/>
-    <section className="card">
-      <div className="card-heading"><h2>Power</h2><span>HW/STATUS</span></div>
+    <section className="panel-card">
+      <div className="panel-card-head"><h2>Power</h2><span>HW/STATUS</span></div>
       <StatList>
         <Stat label="Battery" channel={`${HW}battery_v`}>{volts(batteryV)}</Stat>
         <Stat label="Brownout" channel={`${HW}brownout`} tone={brownout ? 'warn' : undefined}>
@@ -361,8 +361,8 @@ function HardwarePanel() {
         </div>}
     </section>
 
-    <section className="card">
-      <div className="card-heading"><h2>Link</h2><span>HW/STATUS</span></div>
+    <section className="panel-card">
+      <div className="panel-card-head"><h2>Link</h2><span>HW/STATUS</span></div>
       <StatList>
         <Stat label="Config acknowledged" channel={`${HW}configured`} tone={configured === false ? 'warn' : undefined}>
           {configured === undefined ? '—' : configured ? 'yes' : 'no'}
@@ -404,8 +404,8 @@ function HardwarePanel() {
                endSec={endSec}/>
     </section>
 
-    <section className="card">
-      <div className="card-heading"><h2>Clock</h2><span>GATEWAY ↔ NODE</span></div>
+    <section className="panel-card">
+      <div className="panel-card-head"><h2>Clock</h2><span>GATEWAY ↔ NODE</span></div>
       <StatList>
         <Stat label="Offset" channel={`${HW}clock_offset_us`}>{micros(num('clock_offset_us'))}</Stat>
         <Stat label="Spread" channel={`${HW}clock_offset_spread_us`}>{micros(num('clock_offset_spread_us'))}</Stat>
@@ -423,24 +423,24 @@ function HardwarePanel() {
       </p>
     </section>
 
-    <section className="card wide">
-      <div className="card-heading"><h2>Counters</h2><span>BRIDGE + GATEWAY</span></div>
+    <section className="panel-card wide">
+      <div className="panel-card-head"><h2>Counters</h2><span>BRIDGE + GATEWAY</span></div>
       {counterRows.length ?
           <DataTable columns={columns} rows={counterRows}
                      rowKey={row => row.name}/> :
           <EmptyState>No counter channels in this session.</EmptyState>}
     </section>
 
-    <section className="card wide">
-      <div className="card-heading"><h2>Motor faults</h2><span>MOTOR_FAULT_MASK</span></div>
+    <section className="panel-card wide">
+      <div className="panel-card-head"><h2>Motor faults</h2><span>MOTOR_FAULT_MASK</span></div>
       <BitList title="Motor fault mask (config order)" channel={`${HW}motor_fault_mask`}
                bits={faultBits} prefix="motor"
                empty="No motor fault flags are set."
                endSec={endSec}/>
     </section>
 
-    <section className="card wide">
-      <div className="card-heading"><h2>Motor limit switches</h2><span>ASSERTED</span></div>
+    <section className="panel-card wide">
+      <div className="panel-card-head"><h2>Motor limit switches</h2><span>ASSERTED</span></div>
       <BitList title="Forward limit (config order)" channel={`${HW}motor_forward_limit_mask`}
                bits={forwardLimitBits} prefix="motor"
                empty="No forward limit switch is asserted."

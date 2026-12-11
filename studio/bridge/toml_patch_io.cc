@@ -1,13 +1,6 @@
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
 #include <algorithm>
-#include <atomic>
-#include <cerrno>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <map>
@@ -20,9 +13,10 @@
 #include <vector>
 
 #include "studio/bridge/toml_patch.h"
+#include "studio/http/atomic_write.h"
 #include "studio/http/bounded_file.h"
 #include "studio/http/path_confinement.h"
-#include "studio/http/scoped_fd.h"
+#include "studio/http/toml_text_util.h"
 #include "talOS/configuration/config_parser.h"
 #include "talOS/launcher/file_digest.h"
 #include "toml.hpp"
@@ -41,16 +35,6 @@ constexpr int kHttpConflict = 409;
 constexpr int kHttpInternalError = 500;
 constexpr int kHttpNotImplemented = 501;
 
-std::string AsciiLowerCopy(std::string_view text) {
-  std::string out;
-  out.reserve(text.size());
-  for (const char c : text) {
-    out.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a')
-                                         : c);
-  }
-  return out;
-}
-
 // Collects every `commissioned` and `can_id` scalar value in a TOML AST keyed
 // by dotted path, used to verify save-back never alters hardware identity or
 // commissioning status (REQ-SAFE-49).
@@ -60,7 +44,7 @@ void CollectProtectedAstValues(const toml::node& node, const std::string& path,
     for (const auto& [k, v] : *tbl) {
       const std::string key_str{k.str()};
       const std::string next = path.empty() ? key_str : (path + "." + key_str);
-      const std::string lower = AsciiLowerCopy(key_str);
+      const std::string lower = studio::http::AsciiLowerCopy(key_str);
       if (lower == "commissioned" || lower == "can_id") {
         if (const auto b = v.value_exact<bool>()) {
           out[next] = *b ? "bool:true" : "bool:false";
@@ -123,74 +107,6 @@ bool VerifyPatchedRobotConfig(const std::string& config_path,
     error = std::string{"patched config failed validation: "} + e.what();
     return false;
   }
-}
-
-bool WriteAll(int fd, std::string_view bytes) {
-  std::size_t written = 0;
-  while (written < bytes.size()) {
-    const ssize_t n =
-        ::write(fd, bytes.data() + written, bytes.size() - written);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      return false;
-    }
-    written += static_cast<std::size_t>(n);
-  }
-  return true;
-}
-
-bool AtomicWriteRegularFile(const fs::path& target, std::string_view content,
-                            std::string& error) {
-  struct stat st {};
-  if (::lstat(target.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
-    error = "target is not a regular file";
-    return false;
-  }
-  const mode_t mode = static_cast<mode_t>(st.st_mode & 0777);
-  const fs::path parent = target.parent_path();
-  static std::atomic<std::uint64_t> counter{0};
-  const std::uint64_t seq = counter.fetch_add(1, std::memory_order_relaxed);
-  const fs::path tmp = parent / (".talos_tuning_" + std::to_string(::getpid()) +
-                                 "_" + std::to_string(seq) + ".tmp");
-
-  int raw_fd = -1;
-  do {
-    raw_fd = ::open(tmp.c_str(),
-                    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
-  } while (raw_fd < 0 && errno == EINTR);
-  if (raw_fd < 0) {
-    error = std::string{"cannot create temp file: "} + std::strerror(errno);
-    return false;
-  }
-  studio::http::ScopedFd fd{raw_fd};
-  if (!WriteAll(fd.get(), content)) {
-    error = std::string{"write failed: "} + std::strerror(errno);
-    fd.reset();
-    ::unlink(tmp.c_str());
-    return false;
-  }
-  while (::fsync(fd.get()) != 0) {
-    if (errno == EINTR) continue;
-    error = std::string{"fsync failed: "} + std::strerror(errno);
-    fd.reset();
-    ::unlink(tmp.c_str());
-    return false;
-  }
-  fd.reset();
-
-  if (::rename(tmp.c_str(), target.c_str()) != 0) {
-    error = std::string{"atomic rename failed: "} + std::strerror(errno);
-    ::unlink(tmp.c_str());
-    return false;
-  }
-
-  const studio::http::ScopedFd dir_fd{
-      ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
-  if (dir_fd.valid()) {
-    while (::fsync(dir_fd.get()) != 0 && errno == EINTR) {
-    }
-  }
-  return true;
 }
 
 bool IsSubsystemFileDoc(const toml::table& doc, std::string_view subsystem) {
@@ -287,10 +203,17 @@ TomlPatchResult SavePatchedToml(const std::string& config_path,
     return out;
   }
 
-  std::string write_err;
-  if (!AtomicWriteRegularFile(*confined, patched.patched_content, write_err)) {
+  const studio::http::AtomicWriteOutcome write_res =
+      studio::http::AtomicWriteRegularFile(
+          *confined, patched.patched_content,
+          {.temp_prefix = ".talos_tuning",
+           .require_existing_regular_file = true,
+           .preserve_existing_mode = true,
+           .fail_on_fsync_error = true,
+           .fsync_parent_dir = true});
+  if (!write_res.ok) {
     out.status = kHttpInternalError;
-    out.error = write_err;
+    out.error = write_res.error;
     return out;
   }
 

@@ -10,7 +10,6 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <vector>
 
 #include "nlohmann/json.hpp"
 #include "studio/auto/auto_api.h"
@@ -21,7 +20,6 @@ namespace studio::auto_builder::internal {
 using ScopedFd = studio::http::ScopedFd;
 
 Response JsonResponse(int status, const nlohmann::json& payload);
-Response PlainResponse(int status, std::string message);
 
 std::string ReadWholeFile(const std::filesystem::path& path);
 
@@ -33,12 +31,8 @@ std::optional<std::string> ReadRegularFileBounded(
     std::string& out_error);
 
 std::string TrimCopy(std::string_view sv);
-std::vector<std::string> SplitLines(std::string_view text);
 std::string FormatFixed(double value, int precision);
 std::string EscapeTomlString(std::string_view text);
-
-std::optional<std::string> QueryParam(std::string_view query,
-                                      std::string_view key);
 
 // Returns true iff every component of `candidate_abs` under `canonical_root`
 // stays inside `canonical_root` with no escaping or intermediate symlinks.

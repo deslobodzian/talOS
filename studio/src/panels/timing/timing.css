@@ -7,24 +7,6 @@
   flex-direction: column;
   overflow: hidden;
 }
-.timing > .panel-heading {
-  height: 38px;
-  padding: 0 14px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  border-bottom: 1px solid var(--border);
-}
-.timing > .panel-heading h2 {
-  font-size: 12px;
-  font-weight: 500;
-  margin: 0;
-}
-.timing > .panel-heading > span {
-  font-size: 8px;
-  letter-spacing: 1.2px;
-  color: #738a9e;
-}
 .timing .system-toolbar {
   padding: 10px 14px;
   border-bottom: 1px solid var(--border-soft);

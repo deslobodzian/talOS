@@ -9,13 +9,13 @@ import {
   type AutoSelectSuccess,
   type AutoStateResponse,
   classifyDisabledGate,
-  type DisabledGate,
   type GatePresentation,
   isRecord,
   parseDisabledGate,
+  parseWriteErrorPayload,
   type StartPose,
-  type WriteErrorResponse,
 } from '../data/disabled_writes';
+import {fetchJsonResult} from '../data/http';
 
 // Poll interval >= 500 ms so it stays well clear of probe.js's <= 350 ms
 // freshness-deadline timer tracking and keeps radio/pit traffic light.
@@ -130,12 +130,6 @@ function parseAutoSelectSuccess(raw: unknown): AutoSelectSuccess|null {
     seed_pose: raw.seed_pose,
     disabled_gate: gate
   };
-}
-
-function parseWriteError(raw: unknown): WriteErrorResponse|null {
-  if (!isRecord(raw) || typeof raw.error !== 'string') return null;
-  const gate = raw.disabled_gate !== undefined ? parseDisabledGate(raw.disabled_gate) : null;
-  return {ok: false, error: raw.error, disabled_gate: gate ?? undefined};
 }
 
 export function initialAutoSelectorState(): AutoSelectorViewState {
@@ -454,12 +448,15 @@ export class AutoSelectorController {
     this.inFlightPoll = true;
     const seq = ++this.pollSeq;
     try {
-      const response = await this.fetchFn(`${this.baseUrl}/api/auto`, {cache: 'no-store'});
+      const res = await fetchJsonResult(`${this.baseUrl}/api/auto`, {
+        cache: 'no-store',
+        fetchFn: this.fetchFn
+      });
       if (seq !== this.pollSeq) return;
-      if (!response.ok) {
+      if (!res.ok) {
         if (this.state.writesEnabled) {
           this.setState({...this.state, offline: true});
-        } else {
+        } else if (!res.networkError) {
           // 404 or disabled endpoint on initial probe: stay strictly read-only
           // and stop polling until reconnect.
           this.pollEnabled = false;
@@ -467,9 +464,7 @@ export class AutoSelectorController {
         }
         return;
       }
-      const raw: unknown = await response.json();
-      if (seq !== this.pollSeq) return;
-      const parsed = parseAutoStateResponse(raw);
+      const parsed = parseAutoStateResponse(res.body);
       if (!parsed) {
         if (this.state.writesEnabled) {
           this.setState({
@@ -503,11 +498,6 @@ export class AutoSelectorController {
         pendingRequestId: synced ? null : this.state.pendingRequestId,
         pendingSinceMs: synced ? null : this.state.pendingSinceMs
       });
-    } catch {
-      if (seq !== this.pollSeq) return;
-      if (this.state.writesEnabled) {
-        this.setState({...this.state, offline: true});
-      }
     } finally {
       if (seq === this.pollSeq) this.inFlightPoll = false;
     }
@@ -552,70 +542,42 @@ export class AutoSelectorController {
       feedbackNote: ''
     });
 
-    try {
-      const http = await this.fetchFn(`${this.baseUrl}/api/auto/select`, {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({routine_index: routineIndex, seed_pose: seedPose})
-      });
-      let body: unknown = null;
-      try {
-        body = await http.json();
-      } catch {
-        body = null;
-      }
-
-      if (http.ok) {
-        const ok = parseAutoSelectSuccess(body);
-        if (!ok) {
-          this.setState({
-            ...this.state,
-            busy: false,
-            feedbackError: 'Unexpected /api/auto/select response'
-          });
-          return false;
-        }
-        const current = this.state.response ?? response;
+    const res = await fetchJsonResult(`${this.baseUrl}/api/auto/select`, {
+      jsonBody: {routine_index: routineIndex, seed_pose: seedPose},
+      fetchFn: this.fetchFn
+    });
+    if (res.ok) {
+      const ok = parseAutoSelectSuccess(res.body);
+      if (!ok) {
         this.setState({
           ...this.state,
-          offline: false,
           busy: false,
-          selectedIndex: ok.requested_index,
-          pendingRequestId: ok.request_id,
-          pendingSinceMs: this.now(),
-          feedbackError: '',
-          feedbackNote: ok.seed_pose ? `Seeded pose for ${target.name} (#${ok.request_id})` : '',
-          response: {
-            ...current,
-            disabled_gate: ok.disabled_gate,
-            requested_index: ok.requested_index,
-            last_request_id: ok.request_id
-          }
-        });
-        void this.refresh();
-        return true;
-      }
-
-      const err = parseWriteError(body);
-      const nextGate: DisabledGate|undefined = err?.disabled_gate;
-      if (http.status === 405) {
-        this.pollEnabled = false;
-        this.setState({
-          ...initialAutoSelectorState(),
-          feedbackError: err?.error ?? 'Auto selection is read-only'
+          feedbackError: 'Unexpected /api/auto/select response'
         });
         return false;
       }
       const current = this.state.response ?? response;
       this.setState({
         ...this.state,
+        offline: false,
         busy: false,
-        feedbackError: err?.error ?? `Selection refused (HTTP ${http.status})`,
-        feedbackNote: '',
-        response: nextGate ? {...current, disabled_gate: nextGate} : current
+        selectedIndex: ok.requested_index,
+        pendingRequestId: ok.request_id,
+        pendingSinceMs: this.now(),
+        feedbackError: '',
+        feedbackNote: ok.seed_pose ? `Seeded pose for ${target.name} (#${ok.request_id})` : '',
+        response: {
+          ...current,
+          disabled_gate: ok.disabled_gate,
+          requested_index: ok.requested_index,
+          last_request_id: ok.request_id
+        }
       });
-      return false;
-    } catch {
+      void this.refresh();
+      return true;
+    }
+
+    if (res.networkError) {
       this.setState({
         ...this.state,
         offline: true,
@@ -625,6 +587,25 @@ export class AutoSelectorController {
       });
       return false;
     }
+
+    const {error: errText, gate: nextGate} = parseWriteErrorPayload(res.body);
+    if (res.status === 405) {
+      this.pollEnabled = false;
+      this.setState({
+        ...initialAutoSelectorState(),
+        feedbackError: errText || 'Auto selection is read-only'
+      });
+      return false;
+    }
+    const current = this.state.response ?? response;
+    this.setState({
+      ...this.state,
+      busy: false,
+      feedbackError: errText || `Selection refused (HTTP ${res.status})`,
+      feedbackNote: '',
+      response: nextGate ? {...current, disabled_gate: nextGate} : current
+    });
+    return false;
   }
 
   async step(delta: -1|1): Promise<boolean> {

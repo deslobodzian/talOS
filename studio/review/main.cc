@@ -34,7 +34,6 @@
 #include "rules_cc/cc/runfiles/runfiles.h"
 #include "studio/http/loopback.h"
 #include "studio/http/uws_loopback.h"
-#include "studio/review/http.h"
 #include "studio/review/review.h"
 
 namespace {
@@ -127,7 +126,7 @@ int Run(int argc, char** argv) {
     const std::string_view url = req->getUrl();
     const studio::review::Response response =
         url.starts_with("/review/") ? review.Get(url, req->getQuery())
-                                    : studio::review::StaticFile(webroot, url);
+                                    : studio::http::StaticFile(webroot, url);
     studio::http::WriteLoopbackResponse(res, response, check.allowed_origin,
                                         policy);
   });

@@ -21,7 +21,6 @@
   --space-2: 8px;
   --space-3: 12px;
   --space-4: 16px;
-  --space-5: 24px;
 
   /* Radii & borders */
   --radius-sm: 4px;
@@ -32,7 +31,6 @@
   /* Motion */
   --ease-out: cubic-bezier(0.2, 0.7, 0.2, 1);
   --dur-fast: 150ms;
-  --dur-mid: 200ms;
 
   /* Light palette (default — bright gym daylight) */
   color-scheme: light;
@@ -69,9 +67,7 @@
   --error-border: #e0969a;
 
   --alliance-blue: #1456b8;
-  --alliance-blue-subtle: #e5effc;
   --alliance-red: #b32420;
-  --alliance-red-subtle: #fdebec;
 
   /* Canvas tokens (Light) */
   --canvas-bg: #e6ebf1;
@@ -151,9 +147,7 @@
     --error-border: #82343b;
 
     --alliance-blue: #1e64c4;
-    --alliance-blue-subtle: #182c47;
     --alliance-red: #b8322c;
-    --alliance-red-subtle: #341819;
 
     /* Canvas tokens (Dark) */
     --canvas-bg: #090d13;
@@ -233,9 +227,7 @@
   --error-border: #82343b;
 
   --alliance-blue: #1e64c4;
-  --alliance-blue-subtle: #182c47;
   --alliance-red: #b8322c;
-  --alliance-red-subtle: #341819;
 
   /* Canvas tokens (Dark) */
   --canvas-bg: #090d13;
@@ -282,6 +274,5 @@
 @media (prefers-reduced-motion: reduce) {
   :root {
     --dur-fast: 0ms;
-    --dur-mid: 0ms;
   }
 }

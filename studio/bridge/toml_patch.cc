@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "studio/http/toml_text_util.h"
 #include "talOS/configuration/config_parser.h"
 
 namespace studio {
@@ -47,79 +48,10 @@ constexpr std::array<std::string_view, 21> kForbiddenParamSegments = {
     "simulation_only",
 };
 
-std::string AsciiLowerCopy(std::string_view text) {
-  std::string out;
-  out.reserve(text.size());
-  for (const char c : text) {
-    out.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a')
-                                         : c);
-  }
-  return out;
-}
-
-std::string_view TrimView(std::string_view sv) {
-  while (!sv.empty() &&
-         (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r')) {
-    sv.remove_prefix(1);
-  }
-  while (!sv.empty() &&
-         (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r')) {
-    sv.remove_suffix(1);
-  }
-  return sv;
-}
-
 std::string_view LeadingIndent(std::string_view line) {
   std::size_t n = 0;
   while (n < line.size() && (line[n] == ' ' || line[n] == '\t')) ++n;
   return line.substr(0, n);
-}
-
-std::size_t FindUnquotedChar(std::string_view line, char target) {
-  bool in_double = false;
-  bool in_single = false;
-  bool escaped = false;
-  for (std::size_t i = 0; i < line.size(); ++i) {
-    const char c = line[i];
-    if (in_double) {
-      if (escaped) {
-        escaped = false;
-      } else if (c == '\\') {
-        escaped = true;
-      } else if (c == '"') {
-        in_double = false;
-      }
-      continue;
-    }
-    if (in_single) {
-      if (c == '\'') in_single = false;
-      continue;
-    }
-    if (c == '"') {
-      in_double = true;
-    } else if (c == '\'') {
-      in_single = true;
-    } else if (c == target) {
-      return i;
-    } else if (c == '#') {
-      break;
-    }
-  }
-  return std::string_view::npos;
-}
-
-std::string ExtractInlineCommentSuffix(std::string_view line) {
-  const std::size_t hash_pos = FindUnquotedChar(line, '#');
-  if (hash_pos == std::string_view::npos) return {};
-  std::size_t ws = hash_pos;
-  while (ws > 0 && (line[ws - 1] == ' ' || line[ws - 1] == '\t')) --ws;
-  return std::string{line.substr(ws)};
-}
-
-std::string_view StripCommentAndTrim(std::string_view line) {
-  const std::size_t hash_pos = FindUnquotedChar(line, '#');
-  return TrimView(
-      hash_pos == std::string_view::npos ? line : line.substr(0, hash_pos));
 }
 
 std::optional<std::vector<std::string>> ParseDottedPath(std::string_view text) {
@@ -179,14 +111,9 @@ std::optional<std::vector<std::string>> ParseDottedPath(std::string_view text) {
   return parts;
 }
 
-bool IsTableHeaderLine(std::string_view line) {
-  const std::string_view clean = StripCommentAndTrim(line);
-  return clean.size() >= 2 && clean.front() == '[' && clean.back() == ']';
-}
-
 std::optional<std::vector<std::string>> ParseStandardTableHeader(
     std::string_view line) {
-  const std::string_view clean = StripCommentAndTrim(line);
+  const std::string_view clean = studio::http::StripTomlLineComment(line);
   if (clean.size() < 3 || clean.front() != '[' || clean.back() != ']') {
     return std::nullopt;
   }
@@ -203,51 +130,20 @@ struct AssignmentLine {
 };
 
 std::optional<AssignmentLine> ParseAssignmentLine(std::string_view line) {
-  const std::size_t eq = FindUnquotedChar(line, '=');
+  const std::size_t eq = studio::http::FindUnquotedChar(line, '=');
   if (eq == std::string_view::npos) return std::nullopt;
-  const std::string_view lhs = TrimView(line.substr(0, eq));
+  const std::string_view lhs = studio::http::TrimAsciiView(line.substr(0, eq));
   if (lhs.empty()) return std::nullopt;
   auto path = ParseDottedPath(lhs);
   if (!path) return std::nullopt;
-  const std::size_t hash_pos = FindUnquotedChar(line, '#');
+  const std::size_t hash_pos = studio::http::FindUnquotedChar(line, '#');
   const std::string_view after_eq =
       hash_pos == std::string_view::npos || hash_pos < eq
           ? line.substr(eq + 1)
           : line.substr(eq + 1, hash_pos - eq - 1);
   return AssignmentLine{.key_path = std::move(*path),
                         .lhs_raw = lhs,
-                        .rhs_raw = TrimView(after_eq)};
-}
-
-std::vector<std::string> SplitLines(std::string_view text,
-                                    bool& had_trailing_newline) {
-  had_trailing_newline = !text.empty() && text.back() == '\n';
-  std::vector<std::string> lines;
-  std::size_t start = 0;
-  while (start < text.size()) {
-    const std::size_t nl = text.find('\n', start);
-    if (nl == std::string_view::npos) {
-      std::string_view line = text.substr(start);
-      if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
-      lines.emplace_back(line);
-      break;
-    }
-    std::string_view line = text.substr(start, nl - start);
-    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
-    lines.emplace_back(line);
-    start = nl + 1;
-  }
-  return lines;
-}
-
-std::string JoinLines(const std::vector<std::string>& lines,
-                      bool trailing_newline) {
-  std::string out;
-  for (std::size_t i = 0; i < lines.size(); ++i) {
-    out += lines[i];
-    if (i + 1 < lines.size() || trailing_newline) out.push_back('\n');
-  }
-  return out;
+                        .rhs_raw = studio::http::TrimAsciiView(after_eq)};
 }
 
 struct SectionRange {
@@ -271,14 +167,15 @@ SectionRange FindSection(const std::vector<std::string>& lines,
   if (!range.found) return range;
   range.next_section = lines.size();
   for (std::size_t i = range.body_start; i < lines.size(); ++i) {
-    if (IsTableHeaderLine(lines[i])) {
+    if (studio::http::IsTableHeaderLine(lines[i])) {
       range.next_section = i;
       break;
     }
   }
   range.insert_idx = range.next_section;
   while (range.insert_idx > range.body_start) {
-    const std::string_view prev = TrimView(lines[range.insert_idx - 1]);
+    const std::string_view prev =
+        studio::http::TrimAsciiView(lines[range.insert_idx - 1]);
     if (prev.empty() || prev.front() == '#') {
       --range.insert_idx;
     } else {
@@ -294,14 +191,15 @@ SectionRange RootSection(const std::vector<std::string>& lines) {
   range.body_start = 0;
   range.next_section = lines.size();
   for (std::size_t i = 0; i < lines.size(); ++i) {
-    if (IsTableHeaderLine(lines[i])) {
+    if (studio::http::IsTableHeaderLine(lines[i])) {
       range.next_section = i;
       break;
     }
   }
   range.insert_idx = range.next_section;
   while (range.insert_idx > 0) {
-    const std::string_view prev = TrimView(lines[range.insert_idx - 1]);
+    const std::string_view prev =
+        studio::http::TrimAsciiView(lines[range.insert_idx - 1]);
     if (prev.empty() || prev.front() == '#') {
       --range.insert_idx;
     } else {
@@ -354,7 +252,8 @@ bool UpsertScalarInSection(std::vector<std::string>& lines,
     const auto assigned = ParseAssignmentLine(lines[i]);
     if (!assigned || assigned->key_path != key_path) continue;
     const std::string_view indent = LeadingIndent(lines[i]);
-    const std::string comment = ExtractInlineCommentSuffix(lines[i]);
+    const std::string comment =
+        studio::http::ExtractInlineCommentSuffix(lines[i]);
     lines[i] = std::string{indent} + std::string{assigned->lhs_raw} + " = " +
                std::string{formatted_value} + comment;
     return true;
@@ -385,7 +284,7 @@ bool IsForbiddenTuningParamKey(std::string_view key) noexcept {
                                      : key.substr(pos, dot - pos);
     if (seg.empty()) return true;
     if (first && talos::config::IsFrameworkSubsystemKey(seg)) return true;
-    const std::string lower = AsciiLowerCopy(seg);
+    const std::string lower = studio::http::AsciiLowerCopy(seg);
     for (const std::string_view forbidden : kForbiddenParamSegments) {
       if (lower == forbidden) return true;
     }
@@ -434,7 +333,8 @@ TomlPatchResult PatchMotorTomlText(
   slot_header.push_back(slot_key);
 
   bool trailing_nl = true;
-  std::vector<std::string> lines = SplitLines(original_toml, trailing_nl);
+  std::vector<std::string> lines =
+      studio::http::SplitLines(original_toml, &trailing_nl);
 
   SectionRange motor_sec = FindSection(lines, motor_header);
   if (!motor_sec.found) {
@@ -530,7 +430,7 @@ TomlPatchResult PatchMotorTomlText(
 
   result.ok = true;
   result.status = kHttpOk;
-  result.patched_content = JoinLines(lines, trailing_nl);
+  result.patched_content = studio::http::JoinLines(lines, trailing_nl);
   result.toml_patch = std::move(snippet);
   return result;
 }
@@ -558,7 +458,8 @@ TomlPatchResult PatchParamTomlText(std::string_view original_toml,
   }
 
   bool trailing_nl = true;
-  std::vector<std::string> lines = SplitLines(original_toml, trailing_nl);
+  std::vector<std::string> lines =
+      studio::http::SplitLines(original_toml, &trailing_nl);
   const std::string formatted = FormatTomlFloat(value);
   const std::string leaf = key_parts->back();
   const std::vector<std::string> prefix(key_parts->begin(),
@@ -656,7 +557,7 @@ TomlPatchResult PatchParamTomlText(std::string_view original_toml,
 
   result.ok = true;
   result.status = kHttpOk;
-  result.patched_content = JoinLines(lines, trailing_nl);
+  result.patched_content = studio::http::JoinLines(lines, trailing_nl);
   result.toml_patch = std::move(snippet);
   return result;
 }

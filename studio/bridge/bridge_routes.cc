@@ -34,9 +34,14 @@ namespace fs = std::filesystem;
 
 constexpr unsigned int kMaxWsPayloadBytes = 1024;
 constexpr unsigned int kMaxWsBackpressureBytes = 512 * 1024;
+constexpr int kHttpStatusOk = 200;
+constexpr int kHttpStatusBadRequest = 400;
+constexpr int kHttpStatusForbidden = 403;
+constexpr int kHttpStatusNotFound = 404;
 constexpr int kHttpStatusMethodNotAllowed = 405;
 constexpr int kHttpStatusContentTooLarge = 413;
 constexpr int kHttpStatusNotImplemented = 501;
+constexpr int kHttpStatusServiceUnavailable = 503;
 
 const char* ApiStatusLine(int status) {
   if (status == kHttpStatusNotImplemented) return "501 Not Implemented";
@@ -54,19 +59,37 @@ CollectSecurityHeaders(uWS::HttpRequest* req) {
   return headers;
 }
 
-void SendApiJson(uWS::HttpResponse<false>* res, int status,
-                 std::string_view body, std::string_view allowed_origin = {},
-                 std::string_view allow_header = {}) {
+void SendResponse(uWS::HttpResponse<false>* res, int status,
+                  std::string_view content_type, std::string_view body,
+                  std::string_view cache_control = kLiveCacheControl,
+                  std::string_view allowed_origin = {},
+                  std::string_view allow_header = {}) {
   res->writeStatus(ApiStatusLine(status));
   if (!allow_header.empty()) res->writeHeader("Allow", allow_header);
   if (!allowed_origin.empty()) {
     res->writeHeader("Access-Control-Allow-Origin", allowed_origin);
     res->writeHeader("Vary", "Origin");
   }
-  res->writeHeader("Content-Type", "application/json; charset=utf-8")
+  res->writeHeader("Content-Type", content_type)
       ->writeHeader("X-Content-Type-Options", "nosniff")
-      ->writeHeader("Cache-Control", kLiveCacheControl)
+      ->writeHeader("Cache-Control", cache_control)
       ->end(body);
+}
+
+void SendApiJson(uWS::HttpResponse<false>* res, int status,
+                 std::string_view body, std::string_view allowed_origin = {},
+                 std::string_view allow_header = {}) {
+  SendResponse(res, status, "application/json; charset=utf-8", body,
+               kLiveCacheControl, allowed_origin, allow_header);
+}
+
+void SendLiveJson(uWS::HttpResponse<false>* res, std::string_view body) {
+  SendResponse(res, kHttpStatusOk, "application/json", body);
+}
+
+void SendMethodNotAllowed(uWS::HttpResponse<false>* res) {
+  SendResponse(res, kHttpStatusMethodNotAllowed, "text/plain; charset=utf-8",
+               "method not allowed\n", kLiveCacheControl, {}, "GET");
 }
 
 // Browser Origin check on WebSocket upgrades: non-browser clients (CLI,
@@ -93,11 +116,8 @@ bool CheckWsOrigin(uWS::HttpResponse<false>* response,
       AllowedWebSocketOrigin(origin, host)) {
     return true;
   }
-  response->writeStatus("403 Forbidden")
-      ->writeHeader("Content-Type", "text/plain; charset=utf-8")
-      ->writeHeader("X-Content-Type-Options", "nosniff")
-      ->writeHeader("Cache-Control", kLiveCacheControl)
-      ->end("cross-origin WebSocket upgrade refused\n");
+  SendResponse(response, kHttpStatusForbidden, "text/plain; charset=utf-8",
+               "cross-origin WebSocket upgrade refused\n");
   return false;
 }
 
@@ -202,24 +222,18 @@ void RegisterRoutes(uWS::App& app, Bridge& bridge,
 
   app.get("/drive/layout.json", [&bridge](auto* res, auto*) {
     if (!bridge.layout && !bridge.refusal_mode) {
-      res->writeStatus("404 Not Found")->end();
+      res->writeStatus(studio::http::StatusLine(kHttpStatusNotFound))->end();
       return;
     }
-    res->writeHeader("Content-Type", "application/json")
-        ->writeHeader("X-Content-Type-Options", "nosniff")
-        ->writeHeader("Cache-Control", kLiveCacheControl)
-        ->end(bridge.layout_json);
+    SendLiveJson(res, bridge.layout_json);
   });
   app.get("/drive/summary.json", [&bridge](auto* res, auto*) {
     if (!bridge.layout && !bridge.refusal_mode) {
-      res->writeStatus("404 Not Found")->end();
+      res->writeStatus(studio::http::StatusLine(kHttpStatusNotFound))->end();
       return;
     }
     if (!bridge.refusal_mode) bridge.refresh_drive_summary();
-    res->writeHeader("Content-Type", "application/json")
-        ->writeHeader("X-Content-Type-Options", "nosniff")
-        ->writeHeader("Cache-Control", kLiveCacheControl)
-        ->end(bridge.drive_summary);
+    SendLiveJson(res, bridge.drive_summary);
   });
   app.get("/telemetry.json", [&bridge](auto* res, auto*) {
     // 503 until a dictionary and an aligned frame have both arrived: an
@@ -227,45 +241,35 @@ void RegisterRoutes(uWS::App& app, Bridge& bridge,
     // nothing", which is a different statement from "not known yet".
     if (!bridge.telemetry_state.has_dictionary ||
         !bridge.telemetry_state.has_frame) {
-      res->writeStatus("503 Service Unavailable")->end();
+      res->writeStatus(studio::http::StatusLine(kHttpStatusServiceUnavailable))
+          ->end();
       return;
     }
-    res->writeHeader("Content-Type", "application/json")
-        ->writeHeader("X-Content-Type-Options", "nosniff")
-        ->writeHeader("Cache-Control", kLiveCacheControl)
-        ->end(TelemetryJson(bridge.telemetry_state,
-                            talos::introspect::monotonic_now_ns()));
+    SendLiveJson(res, TelemetryJson(bridge.telemetry_state,
+                                    talos::introspect::monotonic_now_ns()));
   });
   app.get("/channels.json", [&bridge](auto* res, auto*) {
     if (!bridge.telemetry_state.has_dictionary) {
-      res->writeStatus("503 Service Unavailable")->end();
+      res->writeStatus(studio::http::StatusLine(kHttpStatusServiceUnavailable))
+          ->end();
       return;
     }
-    res->writeHeader("Content-Type", "application/json")
-        ->writeHeader("X-Content-Type-Options", "nosniff")
-        ->writeHeader("Cache-Control", kLiveCacheControl)
-        ->end(ChannelsJson(bridge.telemetry_state));
+    SendLiveJson(res, ChannelsJson(bridge.telemetry_state));
   });
   app.get("/system.json", [&bridge](auto* res, auto*) {
-    res->writeHeader("Content-Type", "application/json")
-        ->writeHeader("X-Content-Type-Options", "nosniff")
-        ->writeHeader("Cache-Control", kLiveCacheControl)
-        ->end(bridge.system_graph.json.empty()
-                  ? std::string_view{"{}"}
-                  : std::string_view{bridge.system_graph.json});
+    SendLiveJson(res, bridge.system_graph.json.empty()
+                          ? std::string_view{"{}"}
+                          : std::string_view{bridge.system_graph.json});
   });
   app.get("/declared.json", [&declared_json](auto* res, auto*) {
     // 404 rather than an empty document: "no declared graph was given" and "the
     // declared graph is empty" are different statements, and a viewer that
     // cannot tell them apart would draw a session with no nodes in it.
     if (declared_json.empty()) {
-      res->writeStatus("404 Not Found")->end();
+      res->writeStatus(studio::http::StatusLine(kHttpStatusNotFound))->end();
       return;
     }
-    res->writeHeader("Content-Type", "application/json")
-        ->writeHeader("X-Content-Type-Options", "nosniff")
-        ->writeHeader("Cache-Control", kLiveCacheControl)
-        ->end(declared_json);
+    SendLiveJson(res, declared_json);
   });
   app.get("/manifest.json", [&options](auto* res, auto*) {
     // Re-read on every request: the launcher atomically replaces the manifest
@@ -275,17 +279,15 @@ void RegisterRoutes(uWS::App& app, Bridge& bridge,
     const auto read =
         studio::http::ReadBoundedFile(options.manifest_path, kMaxManifestBytes);
     if (read.status == studio::http::BoundedFileStatus::kNotFound) {
-      res->writeStatus(studio::http::StatusLine(404))->end();
+      res->writeStatus(studio::http::StatusLine(kHttpStatusNotFound))->end();
       return;
     }
     if (read.status == studio::http::BoundedFileStatus::kTooLarge) {
-      res->writeStatus(studio::http::StatusLine(413))->end();
+      res->writeStatus(studio::http::StatusLine(kHttpStatusContentTooLarge))
+          ->end();
       return;
     }
-    res->writeHeader("Content-Type", "application/json")
-        ->writeHeader("X-Content-Type-Options", "nosniff")
-        ->writeHeader("Cache-Control", kLiveCacheControl)
-        ->end(read.body);
+    SendLiveJson(res, read.body);
   });
   app.get("/sim/scene.json", [&options](auto* res, auto*) {
     // Read-only static 3D scene exported once by the simulator (REQ-DEV-56,
@@ -298,25 +300,16 @@ void RegisterRoutes(uWS::App& app, Bridge& bridge,
             : ReadBoundedRegularFileWithStatus(options.sim_scene_path,
                                                kMaxSimSceneBytes);
     if (read.status == BoundedFileStatus::kNotFound) {
-      res->writeStatus(studio::http::StatusLine(404))
-          ->writeHeader("Content-Type", "text/plain; charset=utf-8")
-          ->writeHeader("X-Content-Type-Options", "nosniff")
-          ->writeHeader("Cache-Control", kLiveCacheControl)
-          ->end("sim scene not found\n");
+      SendResponse(res, kHttpStatusNotFound, "text/plain; charset=utf-8",
+                   "sim scene not found\n");
       return;
     }
     if (read.status == BoundedFileStatus::kTooLarge) {
-      res->writeStatus(studio::http::StatusLine(413))
-          ->writeHeader("Content-Type", "text/plain; charset=utf-8")
-          ->writeHeader("X-Content-Type-Options", "nosniff")
-          ->writeHeader("Cache-Control", kLiveCacheControl)
-          ->end("sim scene exceeds 256 KiB limit\n");
+      SendResponse(res, kHttpStatusContentTooLarge, "text/plain; charset=utf-8",
+                   "sim scene exceeds 256 KiB limit\n");
       return;
     }
-    res->writeHeader("Content-Type", "application/json; charset=utf-8")
-        ->writeHeader("X-Content-Type-Options", "nosniff")
-        ->writeHeader("Cache-Control", kLiveCacheControl)
-        ->end(read.body);
+    SendApiJson(res, kHttpStatusOk, read.body);
   });
   app.get("/field.glb", [&options](auto* res, auto* req) {
     // Configured field 3D model (REQ-DEV-42): bounded at 32 MiB, follows
@@ -325,37 +318,18 @@ void RegisterRoutes(uWS::App& app, Bridge& bridge,
     const std::string allowed_origin = AllowedCorsOriginForHeaders(headers);
     const FieldGlbResult read = ReadFieldGlb(options.field_glb_path);
     if (read.status == BoundedFileStatus::kNotFound) {
-      res->writeStatus(studio::http::StatusLine(404));
-      if (!allowed_origin.empty()) {
-        res->writeHeader("Access-Control-Allow-Origin", allowed_origin);
-        res->writeHeader("Vary", "Origin");
-      }
-      res->writeHeader("Content-Type", "text/plain; charset=utf-8")
-          ->writeHeader("X-Content-Type-Options", "nosniff")
-          ->writeHeader("Cache-Control", kLiveCacheControl)
-          ->end("field glb not found\n");
+      SendResponse(res, kHttpStatusNotFound, "text/plain; charset=utf-8",
+                   "field glb not found\n", kLiveCacheControl, allowed_origin);
       return;
     }
     if (read.status == BoundedFileStatus::kTooLarge) {
-      res->writeStatus(studio::http::StatusLine(413));
-      if (!allowed_origin.empty()) {
-        res->writeHeader("Access-Control-Allow-Origin", allowed_origin);
-        res->writeHeader("Vary", "Origin");
-      }
-      res->writeHeader("Content-Type", "text/plain; charset=utf-8")
-          ->writeHeader("X-Content-Type-Options", "nosniff")
-          ->writeHeader("Cache-Control", kLiveCacheControl)
-          ->end("field glb exceeds 32 MiB limit\n");
+      SendResponse(res, kHttpStatusContentTooLarge, "text/plain; charset=utf-8",
+                   "field glb exceeds 32 MiB limit\n", kLiveCacheControl,
+                   allowed_origin);
       return;
     }
-    if (!allowed_origin.empty()) {
-      res->writeHeader("Access-Control-Allow-Origin", allowed_origin);
-      res->writeHeader("Vary", "Origin");
-    }
-    res->writeHeader("Content-Type", "model/gltf-binary")
-        ->writeHeader("X-Content-Type-Options", "nosniff")
-        ->writeHeader("Cache-Control", kRevalidateCacheControl)
-        ->end(read.body);
+    SendResponse(res, kHttpStatusOk, "model/gltf-binary", read.body,
+                 kRevalidateCacheControl, allowed_origin);
   });
 
   // Disabled-only Auto Selector and Tuning API (REQ-SAFE-35, REQ-SAFE-49),
@@ -420,32 +394,22 @@ void RegisterRoutes(uWS::App& app, Bridge& bridge,
                     nlohmann::json{{"ok", false}, {"error", sec.error}}.dump());
         return;
       }
-      struct BodyState {
-        std::string body;
-        bool aborted{false};
-      };
-      auto state = std::make_shared<BodyState>();
       const std::string allowed_origin = sec.allowed_origin;
-      res->onAborted([state]() { state->aborted = true; });
-      res->onData([res, &bridge, dispatch, allowed_origin, state](
-                      std::string_view chunk, bool is_last) {
-        if (state->aborted) return;
-        if (state->body.size() + chunk.size() > kMaxWriteRequestBodyBytes) {
-          state->aborted = true;
-          SendApiJson(res, kHttpStatusContentTooLarge,
-                      "{\"ok\":false,\"error\":\"request body exceeds 16 KiB "
-                      "limit\"}",
-                      allowed_origin);
-          return;
-        }
-        state->body.append(chunk.data(), chunk.size());
-        if (!is_last) return;
-        const std::int64_t now_ns = RtmsMonotonicNowNs();
-        bridge.disabled_writes.CheckSegments(bridge.wake);
-        bridge.disabled_writes.Poll(now_ns);
-        const ApiResponse reply = dispatch(state->body, now_ns);
-        SendApiJson(res, reply.status, reply.body, allowed_origin);
-      });
+      studio::http::ReadUwsBodyBounded(
+          res, kMaxWriteRequestBodyBytes,
+          [res, &bridge, dispatch, allowed_origin](const std::string& body) {
+            const std::int64_t now_ns = RtmsMonotonicNowNs();
+            bridge.disabled_writes.CheckSegments(bridge.wake);
+            bridge.disabled_writes.Poll(now_ns);
+            const ApiResponse reply = dispatch(body, now_ns);
+            SendApiJson(res, reply.status, reply.body, allowed_origin);
+          },
+          [res, allowed_origin]() {
+            SendApiJson(res, kHttpStatusContentTooLarge,
+                        "{\"ok\":false,\"error\":\"request body exceeds 16 KiB "
+                        "limit\"}",
+                        allowed_origin);
+          });
     });
   };
 
@@ -488,30 +452,20 @@ void RegisterRoutes(uWS::App& app, Bridge& bridge,
                   nlohmann::json{{"ok", false}, {"error", sec.error}}.dump());
       return;
     }
-    struct BodyState {
-      std::string body;
-      bool aborted{false};
-    };
-    auto state = std::make_shared<BodyState>();
     const std::string allowed_origin = sec.allowed_origin;
-    res->onAborted([state]() { state->aborted = true; });
-    res->onData([res, &bridge, allowed_origin, state](std::string_view chunk,
-                                                      bool is_last) {
-      if (state->aborted) return;
-      if (state->body.size() + chunk.size() > kMaxWriteRequestBodyBytes) {
-        state->aborted = true;
-        SendApiJson(res, kHttpStatusContentTooLarge,
-                    "{\"ok\":false,\"error\":\"request body exceeds 16 KiB "
-                    "limit\"}",
-                    allowed_origin);
-        return;
-      }
-      state->body.append(chunk.data(), chunk.size());
-      if (!is_last) return;
-      const ApiResponse reply =
-          bridge.sim_ds.HandlePostSimDs(state->body, RtmsMonotonicNowNs());
-      SendApiJson(res, reply.status, reply.body, allowed_origin);
-    });
+    studio::http::ReadUwsBodyBounded(
+        res, kMaxWriteRequestBodyBytes,
+        [res, &bridge, allowed_origin](const std::string& body) {
+          const ApiResponse reply =
+              bridge.sim_ds.HandlePostSimDs(body, RtmsMonotonicNowNs());
+          SendApiJson(res, reply.status, reply.body, allowed_origin);
+        },
+        [res, allowed_origin]() {
+          SendApiJson(
+              res, kHttpStatusContentTooLarge,
+              "{\"ok\":false,\"error\":\"request body exceeds 16 KiB limit\"}",
+              allowed_origin);
+        });
   });
 
   app.options("/api/*", [&bridge](auto* res, auto* req) {
@@ -519,12 +473,7 @@ void RegisterRoutes(uWS::App& app, Bridge& bridge,
         bridge.disabled_writes.writes_enabled() ||
         (bridge.simulation && bridge.sim_ds.configured());
     if (!any_post_enabled) {
-      res->writeStatus("405 Method Not Allowed")
-          ->writeHeader("Allow", "GET")
-          ->writeHeader("Content-Type", "text/plain; charset=utf-8")
-          ->writeHeader("X-Content-Type-Options", "nosniff")
-          ->writeHeader("Cache-Control", kLiveCacheControl)
-          ->end("method not allowed\n");
+      SendMethodNotAllowed(res);
       return;
     }
     const auto headers = CollectSecurityHeaders(req);
@@ -556,19 +505,14 @@ void RegisterRoutes(uWS::App& app, Bridge& bridge,
                                     : url == "/drive" ? "/drive.html"
                                                       : url;
     const StaticFileResult result = ReadStaticFile(options.webroot, mapped);
-    if (result.status == 200) {
-      res->writeHeader("Content-Type", result.content_type)
-          ->writeHeader("X-Content-Type-Options", "nosniff")
-          ->writeHeader("Cache-Control", result.cache_control)
-          ->end(result.body);
+    if (result.status == kHttpStatusOk) {
+      SendResponse(res, kHttpStatusOk, result.content_type, result.body,
+                   result.cache_control);
       return;
     }
-    if (result.status == 400) {
-      res->writeStatus(studio::http::StatusLine(400))->end();
-      return;
-    }
-    if (result.status == 413) {
-      res->writeStatus(studio::http::StatusLine(413))->end();
+    if (result.status == kHttpStatusBadRequest ||
+        result.status == kHttpStatusContentTooLarge) {
+      res->writeStatus(studio::http::StatusLine(result.status))->end();
       return;
     }
     if (mapped == "/index.html" || mapped == "/drive.html") {
@@ -580,17 +524,10 @@ void RegisterRoutes(uWS::App& app, Bridge& bridge,
           ->end(MissingPage(error ? options.webroot : root, mapped.substr(1)));
       return;
     }
-    res->writeStatus("404 Not Found")->end();
+    res->writeStatus(studio::http::StatusLine(kHttpStatusNotFound))->end();
   });
   app.any("/*", nullptr);
-  app.any("/*", [](auto* res, auto*) {
-    res->writeStatus("405 Method Not Allowed")
-        ->writeHeader("Allow", "GET")
-        ->writeHeader("Content-Type", "text/plain; charset=utf-8")
-        ->writeHeader("X-Content-Type-Options", "nosniff")
-        ->writeHeader("Cache-Control", kLiveCacheControl)
-        ->end("method not allowed\n");
-  });
+  app.any("/*", [](auto* res, auto*) { SendMethodNotAllowed(res); });
 }
 
 }  // namespace studio::bridge_internal

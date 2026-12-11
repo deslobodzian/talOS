@@ -8,7 +8,6 @@ import React, {useState} from 'react';
 import {DEG_TO_RAD, RAD_TO_DEG, wrapAngleRad} from '../field_math';
 import {
   isCompoundVerb,
-  LEAF_ROUTINE_VERBS,
   MAX_COMPOUND_BRANCHES,
   ROUTINE_VERBS,
   type LeafRoutineVerb,
@@ -24,6 +23,12 @@ import type {
   RoutineValidateResponse,
   Selection,
 } from '../types';
+import {NumberField, TextField} from './FormFields';
+import {
+  BranchDraftRow,
+  RoutineDatalists,
+  routineDatalistIdFor,
+} from './StepInspector';
 import {
   IconChevronDown,
   IconChevronUp,
@@ -159,13 +164,8 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
     return actions[0]?.name ?? 'intake_on';
   };
 
-  const datalistForVerb = (verb: LeafRoutineVerb): string | undefined => {
-    if (verb === 'mpcc' || verb === 'follow') return 'routine-paths-list';
-    if (verb === 'drive_to') return 'routine-poses-list';
-    if (verb === 'do' || verb === 'start') return 'routine-actions-list';
-    if (verb === 'stop') return 'routine-stop-targets-list';
-    return undefined;
-  };
+  const datalistForVerb = (verb: LeafRoutineVerb) =>
+    routineDatalistIdFor('routine', verb);
 
   const handleAddStepSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -199,35 +199,24 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
       : 'Preview unified diff and save autonomous.toml';
 
   const sp = routine.start_pose;
+  const updateStartPose = (patch: Partial<Pose2D>) =>
+    onUpdateStartPose({
+      x_m: sp?.x_m ?? 1.8,
+      y_m: sp?.y_m ?? 4.1,
+      yaw_rad: sp?.yaw_rad ?? 0,
+      ...patch,
+    });
 
   return (
     <>
-      <datalist id="routine-paths-list">
-        {paths.map(p => (
-          <option key={p.file_path} value={p.spec.name} />
-        ))}
-      </datalist>
-      <datalist id="routine-poses-list">
-        {poses.map(p => (
-          <option key={p.name} value={p.name} />
-        ))}
-      </datalist>
-      <datalist id="routine-actions-list">
-        {actions.map(a => (
-          <option key={a.name} value={a.name} label={`${a.kind.toUpperCase()} · ${a.summary}`} />
-        ))}
-      </datalist>
-      <datalist id="routine-stop-targets-list">
-        {actions.map(a => (
-          <option key={`act-${a.name}`} value={a.name} />
-        ))}
-        {subsystems.map(s => (
-          <option key={`sub-${s}`} value={s} />
-        ))}
-        {subsystems.map(s => (
-          <option key={`sub-auto-${s}`} value={`${s}:auto`} />
-        ))}
-      </datalist>
+      <RoutineDatalists
+        idPrefix="routine"
+        paths={paths}
+        poses={poses}
+        actions={actions}
+        subsystems={subsystems}
+        includeActionLabels
+      />
 
       <div className="field-group">
         <div className="field-label">
@@ -342,78 +331,37 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
         {startPoseOpen && (
           <div className="collapsible-body">
             <div className="field-grid-3">
-              <div className="field-group">
-                <label className="field-label" htmlFor="sp-x">
-                  <span>X</span>
-                  <span className="field-unit">m</span>
-                </label>
-                <input
-                  id="sp-x"
-                  className="input mono"
-                  type="number"
-                  step="0.05"
-                  value={sp?.x_m ?? ''}
-                  placeholder="1.80"
-                  onChange={e => {
-                    const v = Number(e.target.value);
-                    if (Number.isFinite(v)) {
-                      onUpdateStartPose({
-                        x_m: v,
-                        y_m: sp?.y_m ?? 4.1,
-                        yaw_rad: sp?.yaw_rad ?? 0,
-                      });
-                    }
-                  }}
-                />
-              </div>
-              <div className="field-group">
-                <label className="field-label" htmlFor="sp-y">
-                  <span>Y</span>
-                  <span className="field-unit">m</span>
-                </label>
-                <input
-                  id="sp-y"
-                  className="input mono"
-                  type="number"
-                  step="0.05"
-                  value={sp?.y_m ?? ''}
-                  placeholder="4.10"
-                  onChange={e => {
-                    const v = Number(e.target.value);
-                    if (Number.isFinite(v)) {
-                      onUpdateStartPose({
-                        x_m: sp?.x_m ?? 1.8,
-                        y_m: v,
-                        yaw_rad: sp?.yaw_rad ?? 0,
-                      });
-                    }
-                  }}
-                />
-              </div>
-              <div className="field-group">
-                <label className="field-label" htmlFor="sp-yaw">
-                  <span>Yaw</span>
-                  <span className="field-unit">deg</span>
-                </label>
-                <input
-                  id="sp-yaw"
-                  className="input mono"
-                  type="number"
-                  step="1"
-                  value={sp ? Number((sp.yaw_rad * RAD_TO_DEG).toFixed(1)) : ''}
-                  placeholder="0"
-                  onChange={e => {
-                    const v = Number(e.target.value);
-                    if (Number.isFinite(v)) {
-                      onUpdateStartPose({
-                        x_m: sp?.x_m ?? 1.8,
-                        y_m: sp?.y_m ?? 4.1,
-                        yaw_rad: Number(wrapAngleRad(v * DEG_TO_RAD).toFixed(4)),
-                      });
-                    }
-                  }}
-                />
-              </div>
+              <NumberField
+                id="sp-x"
+                label="X"
+                unit="m"
+                step="0.05"
+                value={sp?.x_m ?? ''}
+                placeholder="1.80"
+                onNumber={v => updateStartPose({x_m: v})}
+              />
+              <NumberField
+                id="sp-y"
+                label="Y"
+                unit="m"
+                step="0.05"
+                value={sp?.y_m ?? ''}
+                placeholder="4.10"
+                onNumber={v => updateStartPose({y_m: v})}
+              />
+              <NumberField
+                id="sp-yaw"
+                label="Yaw"
+                unit="deg"
+                step="1"
+                value={sp ? Number((sp.yaw_rad * RAD_TO_DEG).toFixed(1)) : ''}
+                placeholder="0"
+                onNumber={v =>
+                  updateStartPose({
+                    yaw_rad: Number(wrapAngleRad(v * DEG_TO_RAD).toFixed(4)),
+                  })
+                }
+              />
             </div>
             <div className="btn-row">
               <button
@@ -574,105 +522,36 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
         {isCompoundVerb(newVerb) ? (
           <div className="compound-draft">
             {branches.map((br, bi) => (
-              <div key={bi} className="branch-draft-item">
-                <div className="branch-draft-row">
-                  <select
-                    aria-label={`Branch ${bi + 1} verb`}
-                    className="select mono"
-                    value={br.verb}
-                    onChange={e => {
-                      const next = branches.slice();
-                      next[bi] = {
-                        verb: e.target.value as LeafRoutineVerb,
-                        target: '',
-                        extra: '',
-                      };
-                      setBranches(next);
-                    }}
-                  >
-                    {LEAF_ROUTINE_VERBS.map(v => (
-                      <option key={v} value={v}>
-                        {v}
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    aria-label={`Branch ${bi + 1} target`}
-                    className="input mono"
-                    type="text"
-                    list={datalistForVerb(br.verb)}
-                    placeholder={defaultTargetForLeaf(br.verb)}
-                    value={br.target}
-                    onChange={e => {
-                      const next = branches.slice();
-                      next[bi] = {...next[bi], target: e.target.value};
-                      setBranches(next);
-                    }}
-                  />
-                  {branches.length > 2 && (
-                    <button
-                      type="button"
-                      className="btn btn-icon btn-danger"
-                      aria-label={`Remove branch ${bi + 1}`}
-                      onClick={() =>
-                        setBranches(prev => prev.filter((_, idx) => idx !== bi))
-                      }
-                    >
-                      <IconTrash size={14} />
-                    </button>
-                  )}
-                </div>
-                {br.verb === 'do' && (
-                  <div className="branch-extra-row">
-                    <label
-                      className="branch-extra-label"
-                      htmlFor={`new-branch-${bi}-timeout`}
-                    >
-                      timeout (s)
-                    </label>
-                    <input
-                      id={`new-branch-${bi}-timeout`}
-                      aria-label={`Branch ${bi + 1} timeout (s)`}
-                      className="input mono"
-                      type="number"
-                      step="0.1"
-                      min="0.01"
-                      placeholder="Default"
-                      value={br.extra}
-                      onChange={e => {
-                        const next = branches.slice();
-                        next[bi] = {...next[bi], extra: e.target.value};
-                        setBranches(next);
-                      }}
-                    />
-                  </div>
-                )}
-                {br.verb === 'follow' && (
-                  <div className="branch-extra-row">
-                    <label
-                      className="branch-extra-label"
-                      htmlFor={`new-branch-${bi}-split`}
-                    >
-                      split
-                    </label>
-                    <input
-                      id={`new-branch-${bi}-split`}
-                      aria-label={`Branch ${bi + 1} split index`}
-                      className="input mono"
-                      type="number"
-                      step="1"
-                      min="0"
-                      placeholder="Whole"
-                      value={br.extra}
-                      onChange={e => {
-                        const next = branches.slice();
-                        next[bi] = {...next[bi], extra: e.target.value};
-                        setBranches(next);
-                      }}
-                    />
-                  </div>
-                )}
-              </div>
+              <BranchDraftRow
+                key={bi}
+                index={bi}
+                verb={br.verb}
+                target={br.target}
+                extra={br.extra}
+                placeholder={defaultTargetForLeaf(br.verb)}
+                listId={datalistForVerb(br.verb)}
+                canRemove={branches.length > 2}
+                idPrefix="new-branch"
+                ariaPrefix="Branch"
+                onVerbChange={verb => {
+                  const next = branches.slice();
+                  next[bi] = {verb, target: '', extra: ''};
+                  setBranches(next);
+                }}
+                onTargetChange={target => {
+                  const next = branches.slice();
+                  next[bi] = {...next[bi], target};
+                  setBranches(next);
+                }}
+                onExtraChange={extra => {
+                  const next = branches.slice();
+                  next[bi] = {...next[bi], extra};
+                  setBranches(next);
+                }}
+                onRemove={() =>
+                  setBranches(prev => prev.filter((_, idx) => idx !== bi))
+                }
+              />
             ))}
             {branches.length < MAX_COMPOUND_BRANCHES && (
               <button
@@ -689,55 +568,38 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
           </div>
         ) : (
           <>
-            <div className="field-group">
-              <label className="sr-only" htmlFor="new-step-arg">
-                Step target
-              </label>
-              <input
-                id="new-step-arg"
-                className="input mono"
-                type="text"
-                list={datalistForVerb(newVerb)}
-                placeholder={defaultTargetForLeaf(newVerb)}
-                value={newTarget}
-                onChange={e => setNewTarget(e.target.value)}
-                data-testid="new-step-arg"
-              />
-            </div>
+            <TextField
+              id="new-step-arg"
+              label="Step target"
+              labelSrOnly
+              list={datalistForVerb(newVerb)}
+              placeholder={defaultTargetForLeaf(newVerb)}
+              value={newTarget}
+              onChange={setNewTarget}
+              testId="new-step-arg"
+            />
             {newVerb === 'do' && (
-              <div className="field-group">
-                <label className="field-label" htmlFor="new-step-timeout">
-                  <span>Optional timeout</span>
-                  <span className="field-unit">s</span>
-                </label>
-                <input
-                  id="new-step-timeout"
-                  className="input mono"
-                  type="number"
-                  step="0.1"
-                  min="0.01"
-                  placeholder="Default"
-                  value={newExtra}
-                  onChange={e => setNewExtra(e.target.value)}
-                />
-              </div>
+              <NumberField
+                id="new-step-timeout"
+                label="Optional timeout"
+                unit="s"
+                step="0.1"
+                min="0.01"
+                placeholder="Default"
+                value={newExtra}
+                onRawChange={setNewExtra}
+              />
             )}
             {newVerb === 'follow' && (
-              <div className="field-group">
-                <label className="field-label" htmlFor="new-step-split">
-                  <span>Optional split index</span>
-                </label>
-                <input
-                  id="new-step-split"
-                  className="input mono"
-                  type="number"
-                  step="1"
-                  min="0"
-                  placeholder="Whole trajectory"
-                  value={newExtra}
-                  onChange={e => setNewExtra(e.target.value)}
-                />
-              </div>
+              <NumberField
+                id="new-step-split"
+                label="Optional split index"
+                step="1"
+                min="0"
+                placeholder="Whole trajectory"
+                value={newExtra}
+                onRawChange={setNewExtra}
+              />
             )}
           </>
         )}

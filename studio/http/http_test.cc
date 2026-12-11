@@ -20,10 +20,12 @@
 #include <utility>
 #include <vector>
 
+#include "studio/http/atomic_write.h"
 #include "studio/http/bounded_file.h"
 #include "studio/http/loopback.h"
 #include "studio/http/path_confinement.h"
 #include "studio/http/scoped_fd.h"
+#include "studio/http/toml_text_util.h"
 #include "studio/http/uws_loopback.h"
 
 namespace studio::http {
@@ -182,6 +184,13 @@ TEST(LoopbackTest, ValidatesHostOriginAndStrictQueryParsing) {
   EXPECT_TRUE(AllowedOrigin("https://127.0.0.1:5800").empty());
   EXPECT_TRUE(AllowedOrigin("http://evil.example:5800").empty());
 
+  EXPECT_TRUE(IsJsonContentType("application/json"));
+  EXPECT_TRUE(IsJsonContentType("APPLICATION/JSON; charset=utf-8"));
+  EXPECT_TRUE(IsJsonContentType(" application/json ; charset=utf-8 "));
+  EXPECT_FALSE(IsJsonContentType(""));
+  EXPECT_FALSE(IsJsonContentType("text/plain"));
+  EXPECT_FALSE(IsJsonContentType("application/json+extra"));
+
   std::vector<std::pair<std::string, std::string>> params;
   ASSERT_TRUE(ParseQuery("a=1%202&b+c=foo%2Fbar&&flag", params));
   ASSERT_EQ(params.size(), 3u);
@@ -291,6 +300,65 @@ TEST(UwsLoopbackTest, StatusLinesPortsDuplicateHostAndCorsPolicies) {
       },
       [](void* u, std::string_view, bool) -> void* { return u; });
   EXPECT_TRUE(invoked);
+}
+
+// REQ-SAFE-35, REQ-SAFE-49
+TEST(TomlTextUtilTest, QuotesCommentsHeadersAndLinesRoundTrip) {
+  EXPECT_EQ(AsciiLowerCopy("Can_ID-0"), "can_id-0");
+  EXPECT_EQ(TrimAsciiView(" \t hello \r "), "hello");
+  EXPECT_EQ(FindUnquotedChar("a = \"x#y=z\" # tail", '#'), 12u);
+  EXPECT_EQ(FindUnquotedChar("a = 'x=y' = 2", '='), 2u);
+  EXPECT_EQ(ExtractInlineCommentSuffix("k = 1   # note"), "   # note");
+  EXPECT_EQ(ExtractInlineCommentSuffix("k = \"#not\""), "");
+  EXPECT_EQ(StripTomlLineComment("  [subsystem] # hdr"), "[subsystem]");
+  EXPECT_TRUE(IsTableHeaderLine(" [motors.drive] # ok"));
+  EXPECT_FALSE(IsTableHeaderLine("key = \"[not_header]\""));
+
+  bool trailing_nl = false;
+  const std::vector<std::string> lines =
+      SplitLines("a = 1\r\nb = 2\n", &trailing_nl);
+  EXPECT_TRUE(trailing_nl);
+  ASSERT_EQ(lines.size(), 2u);
+  EXPECT_EQ(lines[0], "a = 1");
+  EXPECT_EQ(lines[1], "b = 2");
+  EXPECT_EQ(JoinLines(lines, true), "a = 1\nb = 2\n");
+  EXPECT_EQ(JoinLines(lines, false), "a = 1\nb = 2");
+}
+
+// REQ-SAFE-35, REQ-SAFE-49
+TEST(AtomicWriteTest, WritesAtomicallyRefusesSymlinksAndHonorsNoOverwrite) {
+  ScopedTempDir tmp("studio_http_aw");
+  const fs::path target = tmp.path / "config.toml";
+  const fs::path link = tmp.path / "link.toml";
+
+  // require_existing_regular_file rejects missing files and symlinks.
+  EXPECT_FALSE(AtomicWriteRegularFile(target, "a = 1\n",
+                                      {.require_existing_regular_file = true})
+                   .ok);
+  const auto created =
+      AtomicWriteRegularFile(target, "a = 1\n", {.refuse_overwrite = true});
+  ASSERT_TRUE(created.ok) << created.error;
+  EXPECT_EQ(ReadBoundedFile(target, 1024).body, "a = 1\n");
+
+  // refuse_overwrite returns EEXIST when destination already exists.
+  const auto dup =
+      AtomicWriteRegularFile(target, "a = 2\n", {.refuse_overwrite = true});
+  EXPECT_FALSE(dup.ok);
+  EXPECT_EQ(dup.err_no, EEXIST);
+  EXPECT_EQ(ReadBoundedFile(target, 1024).body, "a = 1\n");
+
+  // Symlink rejected when require_existing_regular_file is set.
+  fs::create_symlink(target, link);
+  EXPECT_FALSE(AtomicWriteRegularFile(link, "evil\n",
+                                      {.require_existing_regular_file = true})
+                   .ok);
+
+  // Regular overwrite preserves content update atomically.
+  const auto updated = AtomicWriteRegularFile(
+      target, "a = 3\n",
+      {.require_existing_regular_file = true, .preserve_existing_mode = true});
+  ASSERT_TRUE(updated.ok) << updated.error;
+  EXPECT_EQ(ReadBoundedFile(target, 1024).body, "a = 3\n");
 }
 
 }  // namespace

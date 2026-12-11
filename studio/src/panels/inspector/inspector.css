@@ -62,23 +62,6 @@
 .age-fresh {
   color: var(--ok);
 }
-.inspector-group .pill {
-  font-family: var(--font-sans);
-  font-size: 9px;
-  letter-spacing: 1px;
-  text-transform: uppercase;
-  padding: 2px 7px;
-  border-radius: 999px;
-  border: 1px solid var(--border-2);
-}
-.inspector-group .pill.on {
-  border-color: #2f6f68;
-  color: var(--ok);
-}
-.inspector-group .pill.off {
-  border-color: #3f4c5c;
-  color: var(--text-3);
-}
 .inspector-row-actions {
   display: inline-flex;
   align-items: center;

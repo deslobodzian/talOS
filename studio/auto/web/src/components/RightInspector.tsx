@@ -32,6 +32,7 @@ import type {
   Selection,
   SpatialPathSpec,
 } from '../types';
+import {NumberField, TextField} from './FormFields';
 import {IconCopy, IconPlus, IconTrash} from './Icons';
 import {PathSettingsInspector} from './PathSettingsInspector';
 import {StepInspector} from './StepInspector';
@@ -61,11 +62,6 @@ export interface RightInspectorProps {
   onInsertWaypointAfter: (index: number) => void;
   onUpdateStep: (index: number, nextValue: string) => void;
   onRequestDeleteSelection: () => void;
-}
-
-function parseFiniteInput(raw: string): number | null {
-  const n = Number(raw);
-  return Number.isFinite(n) ? n : null;
 }
 
 export const RightInspector: React.FC<RightInspectorProps> = ({
@@ -182,152 +178,93 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 )}
 
                 <div className="field-grid-2">
-                  <div className="field-group">
-                    <label className="field-label" htmlFor="wp-x">
-                      <span>X (Blue)</span>
-                      <span className="field-unit">m</span>
-                    </label>
-                    <input
-                      id="wp-x"
-                      className="input mono"
-                      type="number"
-                      step="0.05"
-                      value={wp.x_m}
-                      disabled={isViewerMode}
-                      onChange={e => {
-                        const v = parseFiniteInput(e.target.value);
-                        if (v !== null) updateWp({x_m: v});
-                      }}
-                      data-testid="inspector-wp-x"
-                    />
-                  </div>
-                  <div className="field-group">
-                    <label className="field-label" htmlFor="wp-y">
-                      <span>Y (Blue)</span>
-                      <span className="field-unit">m</span>
-                    </label>
-                    <input
-                      id="wp-y"
-                      className="input mono"
-                      type="number"
-                      step="0.05"
-                      value={wp.y_m}
-                      disabled={isViewerMode}
-                      onChange={e => {
-                        const v = parseFiniteInput(e.target.value);
-                        if (v !== null) updateWp({y_m: v});
-                      }}
-                      data-testid="inspector-wp-y"
-                    />
-                  </div>
+                  <NumberField
+                    id="wp-x"
+                    label="X (Blue)"
+                    unit="m"
+                    step="0.05"
+                    value={wp.x_m}
+                    disabled={isViewerMode}
+                    onNumber={v => updateWp({x_m: v})}
+                    testId="inspector-wp-x"
+                  />
+                  <NumberField
+                    id="wp-y"
+                    label="Y (Blue)"
+                    unit="m"
+                    step="0.05"
+                    value={wp.y_m}
+                    disabled={isViewerMode}
+                    onNumber={v => updateWp({y_m: v})}
+                    testId="inspector-wp-y"
+                  />
                 </div>
 
                 <div className="field-grid-2">
-                  <div className="field-group">
-                    <label className="field-label" htmlFor="wp-heading">
-                      <span>Heading</span>
-                      <span className="field-unit">deg</span>
-                    </label>
-                    <input
-                      id="wp-heading"
-                      className="input mono"
-                      type="number"
-                      step="1"
-                      value={headingDeg}
-                      disabled={isViewerMode}
-                      onChange={e => {
-                        const v = parseFiniteInput(e.target.value);
-                        if (v !== null) {
-                          updateWp({
-                            heading_rad: Number(
-                              wrapAngleRad(v * DEG_TO_RAD).toFixed(4),
-                            ),
-                          });
-                        }
-                      }}
-                    />
-                  </div>
-                  <div className="field-group">
-                    <label className="field-label" htmlFor="wp-tangent">
-                      <span>Tangent</span>
-                      <span className="field-unit">deg</span>
-                    </label>
-                    <input
-                      id="wp-tangent"
-                      className="input mono"
-                      type="number"
-                      step="1"
-                      placeholder="Auto"
-                      value={tangentDeg}
-                      disabled={isViewerMode}
-                      onChange={e => {
-                        if (e.target.value === '') {
-                          updateWp({tangent_rad: undefined});
-                          return;
-                        }
-                        const v = parseFiniteInput(e.target.value);
-                        if (v !== null) {
-                          updateWp({
-                            tangent_rad: Number(
-                              wrapAngleRad(v * DEG_TO_RAD).toFixed(4),
-                            ),
-                          });
-                        }
-                      }}
-                    />
-                  </div>
+                  <NumberField
+                    id="wp-heading"
+                    label="Heading"
+                    unit="deg"
+                    step="1"
+                    value={headingDeg}
+                    disabled={isViewerMode}
+                    onNumber={v =>
+                      updateWp({
+                        heading_rad: Number(
+                          wrapAngleRad(v * DEG_TO_RAD).toFixed(4),
+                        ),
+                      })
+                    }
+                  />
+                  <NumberField
+                    id="wp-tangent"
+                    label="Tangent"
+                    unit="deg"
+                    step="1"
+                    placeholder="Auto"
+                    value={tangentDeg}
+                    disabled={isViewerMode}
+                    onClear={() => updateWp({tangent_rad: undefined})}
+                    onNumber={v =>
+                      updateWp({
+                        tangent_rad: Number(
+                          wrapAngleRad(v * DEG_TO_RAD).toFixed(4),
+                        ),
+                      })
+                    }
+                  />
                 </div>
 
                 <div className="field-grid-2">
-                  <div className="field-group">
-                    <label className="field-label" htmlFor="wp-strength">
-                      <span>Tangent str</span>
-                      <span className="field-unit">m</span>
-                    </label>
-                    <input
-                      id="wp-strength"
-                      className="input mono"
-                      type="number"
-                      step="0.1"
-                      min="0.1"
-                      placeholder="Auto"
-                      value={wp.tangent_strength ?? ''}
-                      disabled={isViewerMode}
-                      onChange={e => {
-                        if (e.target.value === '') {
-                          updateWp({tangent_strength: undefined});
-                          return;
-                        }
-                        const v = parseFiniteInput(e.target.value);
-                        if (v !== null && v > 0) updateWp({tangent_strength: v});
-                      }}
-                    />
-                  </div>
-                  <div className="field-group">
-                    <label className="field-label" htmlFor="wp-corridor">
-                      <span>Corridor</span>
-                      <span className="field-unit">m</span>
-                    </label>
-                    <input
-                      id="wp-corridor"
-                      className="input mono"
-                      type="number"
-                      step="0.05"
-                      min="0.05"
-                      placeholder={`${spec.default_corridor_m}`}
-                      value={wp.corridor_m ?? ''}
-                      disabled={isViewerMode}
-                      onChange={e => {
-                        if (e.target.value === '') {
-                          updateWp({corridor_m: undefined});
-                          return;
-                        }
-                        const v = parseFiniteInput(e.target.value);
-                        if (v !== null && v > 0) updateWp({corridor_m: v});
-                      }}
-                      data-testid="inspector-wp-corridor"
-                    />
-                  </div>
+                  <NumberField
+                    id="wp-strength"
+                    label="Tangent str"
+                    unit="m"
+                    step="0.1"
+                    min="0.1"
+                    placeholder="Auto"
+                    value={wp.tangent_strength ?? ''}
+                    disabled={isViewerMode}
+                    onClear={() => updateWp({tangent_strength: undefined})}
+                    onNumber={v => {
+                      if (v > 0) updateWp({tangent_strength: v});
+                    }}
+                  />
+                  <NumberField
+                    id="wp-corridor"
+                    label="Corridor"
+                    unit="m"
+                    step="0.05"
+                    min="0.05"
+                    placeholder={`${spec.default_corridor_m}`}
+                    value={wp.corridor_m ?? ''}
+                    disabled={isViewerMode}
+                    onClear={() => updateWp({corridor_m: undefined})}
+                    onNumber={v => {
+                      if (v > 0) updateWp({corridor_m: v});
+                    }}
+                    testId="inspector-wp-corridor"
+                  />
                 </div>
 
                 <label className="checkbox-row">
@@ -350,25 +287,18 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 </label>
 
                 {wp.stop && (
-                  <div className="field-group">
-                    <label className="field-label" htmlFor="wp-dwell">
-                      <span>Stop dwell</span>
-                      <span className="field-unit">s</span>
-                    </label>
-                    <input
-                      id="wp-dwell"
-                      className="input mono"
-                      type="number"
-                      step="0.05"
-                      min="0"
-                      value={wp.stop_dwell_s ?? 0}
-                      disabled={isViewerMode}
-                      onChange={e => {
-                        const v = parseFiniteInput(e.target.value);
-                        if (v !== null && v >= 0) updateWp({stop_dwell_s: v});
-                      }}
-                    />
-                  </div>
+                  <NumberField
+                    id="wp-dwell"
+                    label="Stop dwell"
+                    unit="s"
+                    step="0.05"
+                    min="0"
+                    value={wp.stop_dwell_s ?? 0}
+                    disabled={isViewerMode}
+                    onNumber={v => {
+                      if (v >= 0) updateWp({stop_dwell_s: v});
+                    }}
+                  />
                 )}
 
                 <button
@@ -439,137 +369,83 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             };
             return (
               <>
-                <div className="field-group">
-                  <label className="field-label" htmlFor="zone-name">
-                    <span>Zone name</span>
-                  </label>
-                  <input
-                    id="zone-name"
-                    className="input mono"
-                    type="text"
-                    value={zone.name}
+                <TextField
+                  id="zone-name"
+                  label="Zone name"
+                  value={zone.name}
+                  disabled={isViewerMode}
+                  onChange={name => updateZone({name})}
+                />
+                <div className="field-grid-2">
+                  <NumberField
+                    id="zone-s-start"
+                    label="Start s"
+                    unit="m"
+                    step="0.1"
+                    min="0"
+                    value={zone.s_start_m}
                     disabled={isViewerMode}
-                    onChange={e => updateZone({name: e.target.value})}
+                    onNumber={v => {
+                      if (v >= 0 && v < zone.s_end_m) updateZone({s_start_m: v});
+                    }}
                   />
-                </div>
-                <div className="field-grid-2">
-                  <div className="field-group">
-                    <label className="field-label" htmlFor="zone-s-start">
-                      <span>Start s</span>
-                      <span className="field-unit">m</span>
-                    </label>
-                    <input
-                      id="zone-s-start"
-                      className="input mono"
-                      type="number"
-                      step="0.1"
-                      min="0"
-                      value={zone.s_start_m}
-                      disabled={isViewerMode}
-                      onChange={e => {
-                        const v = parseFiniteInput(e.target.value);
-                        if (v !== null && v >= 0 && v < zone.s_end_m) {
-                          updateZone({s_start_m: v});
-                        }
-                      }}
-                    />
-                  </div>
-                  <div className="field-group">
-                    <label className="field-label" htmlFor="zone-s-end">
-                      <span>End s</span>
-                      <span className="field-unit">m</span>
-                    </label>
-                    <input
-                      id="zone-s-end"
-                      className="input mono"
-                      type="number"
-                      step="0.1"
-                      min="0.1"
-                      value={zone.s_end_m}
-                      disabled={isViewerMode}
-                      onChange={e => {
-                        const v = parseFiniteInput(e.target.value);
-                        if (v !== null && v > zone.s_start_m) {
-                          updateZone({s_end_m: v});
-                        }
-                      }}
-                    />
-                  </div>
-                </div>
-                <div className="field-grid-2">
-                  <div className="field-group">
-                    <label className="field-label" htmlFor="zone-speed">
-                      <span>Max speed</span>
-                      <span className="field-unit">m/s</span>
-                    </label>
-                    <input
-                      id="zone-speed"
-                      className="input mono"
-                      type="number"
-                      step="0.1"
-                      min="0.2"
-                      placeholder={`${spec.default_max_speed_mps}`}
-                      value={zone.max_speed_mps ?? ''}
-                      disabled={isViewerMode}
-                      onChange={e => {
-                        if (e.target.value === '') {
-                          updateZone({max_speed_mps: undefined});
-                          return;
-                        }
-                        const v = parseFiniteInput(e.target.value);
-                        if (v !== null && v > 0) updateZone({max_speed_mps: v});
-                      }}
-                    />
-                  </div>
-                  <div className="field-group">
-                    <label className="field-label" htmlFor="zone-accel">
-                      <span>Max accel</span>
-                      <span className="field-unit">m/s²</span>
-                    </label>
-                    <input
-                      id="zone-accel"
-                      className="input mono"
-                      type="number"
-                      step="0.2"
-                      min="0.2"
-                      placeholder={`${spec.default_max_accel_mps2}`}
-                      value={zone.max_accel_mps2 ?? ''}
-                      disabled={isViewerMode}
-                      onChange={e => {
-                        if (e.target.value === '') {
-                          updateZone({max_accel_mps2: undefined});
-                          return;
-                        }
-                        const v = parseFiniteInput(e.target.value);
-                        if (v !== null && v > 0) updateZone({max_accel_mps2: v});
-                      }}
-                    />
-                  </div>
-                </div>
-                <div className="field-group">
-                  <label className="field-label" htmlFor="zone-corridor">
-                    <span>Corridor half-width</span>
-                    <span className="field-unit">m</span>
-                  </label>
-                  <input
-                    id="zone-corridor"
-                    className="input mono"
-                    type="number"
-                    step="0.05"
-                    min="0.05"
-                    placeholder={`${spec.default_corridor_m}`}
-                    value={zone.corridor_m ?? ''}
+                  <NumberField
+                    id="zone-s-end"
+                    label="End s"
+                    unit="m"
+                    step="0.1"
+                    min="0.1"
+                    value={zone.s_end_m}
                     disabled={isViewerMode}
-                    onChange={e => {
-                      if (e.target.value === '') {
-                        updateZone({corridor_m: undefined});
-                        return;
-                      }
-                      const v = parseFiniteInput(e.target.value);
-                      if (v !== null && v > 0) updateZone({corridor_m: v});
+                    onNumber={v => {
+                      if (v > zone.s_start_m) updateZone({s_end_m: v});
                     }}
                   />
                 </div>
+                <div className="field-grid-2">
+                  <NumberField
+                    id="zone-speed"
+                    label="Max speed"
+                    unit="m/s"
+                    step="0.1"
+                    min="0.2"
+                    placeholder={`${spec.default_max_speed_mps}`}
+                    value={zone.max_speed_mps ?? ''}
+                    disabled={isViewerMode}
+                    onClear={() => updateZone({max_speed_mps: undefined})}
+                    onNumber={v => {
+                      if (v > 0) updateZone({max_speed_mps: v});
+                    }}
+                  />
+                  <NumberField
+                    id="zone-accel"
+                    label="Max accel"
+                    unit="m/s²"
+                    step="0.2"
+                    min="0.2"
+                    placeholder={`${spec.default_max_accel_mps2}`}
+                    value={zone.max_accel_mps2 ?? ''}
+                    disabled={isViewerMode}
+                    onClear={() => updateZone({max_accel_mps2: undefined})}
+                    onNumber={v => {
+                      if (v > 0) updateZone({max_accel_mps2: v});
+                    }}
+                  />
+                </div>
+                <NumberField
+                  id="zone-corridor"
+                  label="Corridor half-width"
+                  unit="m"
+                  step="0.05"
+                  min="0.05"
+                  placeholder={`${spec.default_corridor_m}`}
+                  value={zone.corridor_m ?? ''}
+                  disabled={isViewerMode}
+                  onClear={() => updateZone({corridor_m: undefined})}
+                  onNumber={v => {
+                    if (v > 0) updateZone({corridor_m: v});
+                  }}
+                />
               </>
             );
           })()}
@@ -590,76 +466,45 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             };
             return (
               <>
-                <div className="field-group">
-                  <label className="field-label" htmlFor="obs-name">
-                    <span>Name</span>
-                  </label>
-                  <input
-                    id="obs-name"
-                    className="input mono"
-                    type="text"
-                    value={obs.name}
-                    disabled={isViewerMode}
-                    onChange={e => updateObs({name: e.target.value})}
-                  />
-                </div>
+                <TextField
+                  id="obs-name"
+                  label="Name"
+                  value={obs.name}
+                  disabled={isViewerMode}
+                  onChange={name => updateObs({name})}
+                />
                 <div className="field-grid-2">
-                  <div className="field-group">
-                    <label className="field-label" htmlFor="obs-x">
-                      <span>X (Blue)</span>
-                      <span className="field-unit">m</span>
-                    </label>
-                    <input
-                      id="obs-x"
-                      className="input mono"
-                      type="number"
-                      step="0.05"
-                      value={obs.x_m}
-                      disabled={isViewerMode}
-                      onChange={e => {
-                        const v = parseFiniteInput(e.target.value);
-                        if (v !== null) updateObs({x_m: v});
-                      }}
-                    />
-                  </div>
-                  <div className="field-group">
-                    <label className="field-label" htmlFor="obs-y">
-                      <span>Y (Blue)</span>
-                      <span className="field-unit">m</span>
-                    </label>
-                    <input
-                      id="obs-y"
-                      className="input mono"
-                      type="number"
-                      step="0.05"
-                      value={obs.y_m}
-                      disabled={isViewerMode}
-                      onChange={e => {
-                        const v = parseFiniteInput(e.target.value);
-                        if (v !== null) updateObs({y_m: v});
-                      }}
-                    />
-                  </div>
-                </div>
-                <div className="field-group">
-                  <label className="field-label" htmlFor="obs-radius">
-                    <span>Radius</span>
-                    <span className="field-unit">m</span>
-                  </label>
-                  <input
-                    id="obs-radius"
-                    className="input mono"
-                    type="number"
+                  <NumberField
+                    id="obs-x"
+                    label="X (Blue)"
+                    unit="m"
                     step="0.05"
-                    min="0.05"
-                    value={obs.radius_m}
+                    value={obs.x_m}
                     disabled={isViewerMode}
-                    onChange={e => {
-                      const v = parseFiniteInput(e.target.value);
-                      if (v !== null && v > 0) updateObs({radius_m: v});
-                    }}
+                    onNumber={v => updateObs({x_m: v})}
+                  />
+                  <NumberField
+                    id="obs-y"
+                    label="Y (Blue)"
+                    unit="m"
+                    step="0.05"
+                    value={obs.y_m}
+                    disabled={isViewerMode}
+                    onNumber={v => updateObs({y_m: v})}
                   />
                 </div>
+                <NumberField
+                  id="obs-radius"
+                  label="Radius"
+                  unit="m"
+                  step="0.05"
+                  min="0.05"
+                  value={obs.radius_m}
+                  disabled={isViewerMode}
+                  onNumber={v => {
+                    if (v > 0) updateObs({radius_m: v});
+                  }}
+                />
                 {evalObs && (
                   <div
                     className="notice-box"
@@ -737,55 +582,34 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   ))}
                 </datalist>
 
-                <div className="field-group">
-                  <label className="field-label" htmlFor="ev-name">
-                    <span>Marker name</span>
-                  </label>
-                  <input
-                    id="ev-name"
-                    className="input mono"
-                    type="text"
-                    value={ev.name}
-                    disabled={isViewerMode}
-                    onChange={e => updateEv({name: e.target.value})}
-                  />
-                </div>
-                <div className="field-group">
-                  <label className="field-label" htmlFor="ev-s">
-                    <span>Trigger arc length s</span>
-                    <span className="field-unit">
-                      m{evalMarker ? ` (t = ${evalMarker.t_s.toFixed(2)} s)` : ''}
-                    </span>
-                  </label>
-                  <input
-                    id="ev-s"
-                    className="input mono"
-                    type="number"
-                    step="0.1"
-                    min="0"
-                    value={ev.s_m}
-                    disabled={isViewerMode}
-                    onChange={e => {
-                      const v = parseFiniteInput(e.target.value);
-                      if (v !== null && v >= 0) updateEv({s_m: v});
-                    }}
-                  />
-                </div>
-                <div className="field-group">
-                  <label className="field-label" htmlFor="ev-action">
-                    <span>Action (optional, or step syntax)</span>
-                  </label>
-                  <input
-                    id="ev-action"
-                    className="input mono"
-                    type="text"
-                    list="event-actions-list"
-                    placeholder="Empty = informational marker"
-                    value={ev.action}
-                    disabled={isViewerMode}
-                    onChange={e => updateEv({action: e.target.value})}
-                  />
-                </div>
+                <TextField
+                  id="ev-name"
+                  label="Marker name"
+                  value={ev.name}
+                  disabled={isViewerMode}
+                  onChange={name => updateEv({name})}
+                />
+                <NumberField
+                  id="ev-s"
+                  label="Trigger arc length s"
+                  unit={`m${evalMarker ? ` (t = ${evalMarker.t_s.toFixed(2)} s)` : ''}`}
+                  step="0.1"
+                  min="0"
+                  value={ev.s_m}
+                  disabled={isViewerMode}
+                  onNumber={v => {
+                    if (v >= 0) updateEv({s_m: v});
+                  }}
+                />
+                <TextField
+                  id="ev-action"
+                  label="Action (optional, or step syntax)"
+                  list="event-actions-list"
+                  placeholder="Empty = informational marker"
+                  value={ev.action}
+                  disabled={isViewerMode}
+                  onChange={action => updateEv({action})}
+                />
                 {!ev.action.trim() && (
                   <div
                     className="notice-box"

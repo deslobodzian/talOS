@@ -27,9 +27,9 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
-#include <vector>
 
 #include "studio/auto/auto_api.h"
+#include "studio/http/atomic_write.h"
 #include "studio/http/bounded_file.h"
 #include "studio/http/loopback.h"
 #include "studio/http/path_confinement.h"
@@ -83,10 +83,6 @@ Response JsonResponse(int status, const nlohmann::json& payload) {
   return {status, "application/json; charset=utf-8", payload.dump()};
 }
 
-Response PlainResponse(int status, std::string message) {
-  return studio::http::Plain(status, std::move(message));
-}
-
 std::string ReadWholeFile(const fs::path& path) {
   std::ifstream in(path, std::ios::binary);
   if (!in) return {};
@@ -118,20 +114,6 @@ std::string TrimCopy(std::string_view sv) {
     --b;
   }
   return std::string(sv.substr(a, b - a));
-}
-
-std::vector<std::string> SplitLines(std::string_view text) {
-  std::vector<std::string> lines;
-  std::size_t start = 0;
-  while (start < text.size()) {
-    std::size_t nl = text.find('\n', start);
-    if (nl == std::string_view::npos) nl = text.size();
-    std::string line(text.substr(start, nl - start));
-    if (!line.empty() && line.back() == '\r') line.pop_back();
-    lines.push_back(std::move(line));
-    start = nl < text.size() ? nl + 1 : nl;
-  }
-  return lines;
 }
 
 std::string FormatFixed(double value, int precision) {
@@ -170,11 +152,6 @@ std::string EscapeTomlString(std::string_view text) {
   return out;
 }
 
-std::optional<std::string> QueryParam(std::string_view query,
-                                      std::string_view key) {
-  return studio::http::QueryParam(query, key);
-}
-
 bool PathStaysInsideDir(const fs::path& canonical_root,
                         const fs::path& candidate_abs) {
   return studio::http::ConfinePathUnderDir(
@@ -188,70 +165,24 @@ AtomicWriteResult WriteFileAtomically(const fs::path& abs_target,
                                       std::string_view content,
                                       std::uint64_t& save_seq,
                                       bool refuse_overwrite) {
-  const fs::path tmp_path =
-      abs_target.parent_path() /
-      ("." + abs_target.filename().string() + ".tmp." +
-       std::to_string(::getpid()) + "." + std::to_string(++save_seq));
-  ScopedFd fd(::open(tmp_path.c_str(),
-                     O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
-                     kRegularFileMode));
-  if (!fd.valid()) {
-    const int err = errno;
-    const bool perm = IsPermissionErrno(err);
-    return {false, perm ? kHttpStatusForbidden : kHttpStatusInternalError,
-            perm ? "permission_denied" : "invalid_path",
-            "cannot write " + std::string(display_path) + ": " +
-                std::strerror(err)};
+  ++save_seq;
+  const std::string temp_prefix = "." + abs_target.filename().string();
+  const studio::http::AtomicWriteOutcome outcome =
+      studio::http::AtomicWriteRegularFile(
+          abs_target, content,
+          {.temp_prefix = temp_prefix,
+           .default_mode = kRegularFileMode,
+           .refuse_overwrite = refuse_overwrite,
+           .fail_on_fsync_error = false});
+  if (outcome.ok) return {true, kHttpStatusOk, {}, {}};
+  if (refuse_overwrite && outcome.err_no == EEXIST) {
+    return {false, kHttpStatusConflict, "conflict",
+            "destination already exists: " + std::string(display_path)};
   }
-
-  std::size_t written = 0;
-  while (written < content.size()) {
-    const ssize_t n =
-        ::write(fd.get(), content.data() + written, content.size() - written);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      const int err = errno;
-      fd.reset();
-      ::unlink(tmp_path.c_str());
-      const bool perm = IsPermissionErrno(err);
-      return {false, perm ? kHttpStatusForbidden : kHttpStatusInternalError,
-              perm ? "permission_denied" : "invalid_path",
-              "write failed for " + std::string(display_path) + ": " +
-                  std::strerror(err)};
-    }
-    written += static_cast<std::size_t>(n);
-  }
-  (void)::fsync(fd.get());
-  fd.reset();
-
-  if (refuse_overwrite) {
-    if (::link(tmp_path.c_str(), abs_target.c_str()) != 0) {
-      const int err = errno;
-      ::unlink(tmp_path.c_str());
-      if (err == EEXIST) {
-        return {false, kHttpStatusConflict, "conflict",
-                "destination already exists: " + std::string(display_path)};
-      }
-      const bool perm = IsPermissionErrno(err);
-      return {false, perm ? kHttpStatusForbidden : kHttpStatusInternalError,
-              perm ? "permission_denied" : "invalid_path",
-              "cannot publish " + std::string(display_path) + ": " +
-                  std::strerror(err)};
-    }
-    (void)::unlink(tmp_path.c_str());
-    return {true, kHttpStatusOk, {}, {}};
-  }
-
-  if (::rename(tmp_path.c_str(), abs_target.c_str()) != 0) {
-    const int err = errno;
-    ::unlink(tmp_path.c_str());
-    const bool perm = IsPermissionErrno(err);
-    return {false, perm ? kHttpStatusForbidden : kHttpStatusInternalError,
-            perm ? "permission_denied" : "invalid_path",
-            "rename failed for " + std::string(display_path) + ": " +
-                std::strerror(err)};
-  }
-  return {true, kHttpStatusOk, {}, {}};
+  const bool perm = IsPermissionErrno(outcome.err_no);
+  return {false, perm ? kHttpStatusForbidden : kHttpStatusInternalError,
+          perm ? "permission_denied" : "invalid_path",
+          "cannot write " + std::string(display_path) + ": " + outcome.error};
 }
 
 bool ParseOptionalForceFlag(const nlohmann::json& req, bool& force_out,
@@ -360,33 +291,10 @@ std::optional<Response> CheckDiskSha256Conflict(
 
 }  // namespace internal
 
-// --- Public HTTP Host / Origin / Static helpers -----------------------------
-
-bool AllowedHost(std::string_view host, std::uint16_t port) {
-  return studio::http::AllowedHost(host, port);
-}
-
-std::string AllowedOrigin(std::string_view origin) {
-  return studio::http::AllowedOrigin(origin);
-}
-
-bool IsJsonContentType(std::string_view content_type) {
-  const std::size_t semi = content_type.find(';');
-  const std::string media = internal::TrimCopy(
-      semi == std::string_view::npos ? content_type
-                                     : content_type.substr(0, semi));
-  static constexpr std::string_view kExpected = "application/json";
-  if (media.size() != kExpected.size()) return false;
-  for (std::size_t i = 0; i < kExpected.size(); ++i) {
-    if (std::tolower(static_cast<unsigned char>(media[i])) != kExpected[i]) {
-      return false;
-    }
-  }
-  return true;
-}
+// --- Public HTTP Static / Query helpers -------------------------------------
 
 std::string ExtractManifestTargetQuery(std::string_view query) {
-  const auto target = internal::QueryParam(query, "target");
+  const auto target = studio::http::QueryParam(query, "target");
   return target ? *target : std::string{};
 }
 

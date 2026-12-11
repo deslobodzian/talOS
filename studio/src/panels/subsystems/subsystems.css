@@ -164,9 +164,6 @@
 .channel-name {
   font-family: var(--font-mono);
   color: var(--text-2);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .channel-value {
@@ -182,24 +179,6 @@
 .channel-value.enum {
   font-family: var(--font-sans);
   color: #c8d7e6;
-}
-
-.pill {
-  font-family: var(--font-sans);
-  font-size: 9px;
-  letter-spacing: 1px;
-  text-transform: uppercase;
-  padding: 2px 7px;
-  border-radius: 999px;
-  border: 1px solid var(--border-2);
-}
-.pill.on {
-  border-color: #2f6f68;
-  color: var(--ok);
-}
-.pill.off {
-  border-color: #3f4c5c;
-  color: var(--text-3);
 }
 
 .spark-slot {

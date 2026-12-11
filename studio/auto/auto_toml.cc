@@ -15,6 +15,7 @@
 
 #include "frc/trajectory/routine_grammar.h"
 #include "studio/auto/auto_http_util.h"
+#include "studio/http/toml_text_util.h"
 
 namespace studio::auto_builder::internal {
 namespace {
@@ -32,59 +33,11 @@ bool IsBareRoutineKeyStart(char c) noexcept {
          (c >= '0' && c <= '9') || c == '_';
 }
 
-// Returns the index of the first unquoted `target` outside `#` comments (or
-// `#` itself when `target == '#'`), or `std::string_view::npos`.
-std::size_t FindUnquotedChar(std::string_view line, char target) {
-  bool in_double = false;
-  bool in_single = false;
-  bool escaped = false;
-  for (std::size_t i = 0; i < line.size(); ++i) {
-    const char c = line[i];
-    if (in_double) {
-      if (escaped) {
-        escaped = false;
-      } else if (c == '\\') {
-        escaped = true;
-      } else if (c == '"') {
-        in_double = false;
-      }
-      continue;
-    }
-    if (in_single) {
-      if (c == '\'') in_single = false;
-      continue;
-    }
-    if (c == '"') {
-      in_double = true;
-    } else if (c == '\'') {
-      in_single = true;
-    } else if (c == target) {
-      return i;
-    } else if (c == '#') {
-      break;
-    }
-  }
-  return std::string_view::npos;
-}
-
-// Extracts any trailing unquoted `# ...` comment (including preceding spaces
-// or tabs) from `line`, or returns empty string if none.
-std::string ExtractInlineCommentSuffix(std::string_view line) {
-  const std::size_t hash_pos = FindUnquotedChar(line, '#');
-  if (hash_pos == std::string_view::npos) return {};
-  std::size_t ws_start = hash_pos;
-  while (ws_start > 0 &&
-         (line[ws_start - 1] == ' ' || line[ws_start - 1] == '\t')) {
-    --ws_start;
-  }
-  return std::string(line.substr(ws_start));
-}
-
 // Extracts the key name from a single-line TOML `key = value` assignment, or
 // std::nullopt if `line` is blank, a comment, or not a simple assignment.
 std::optional<std::string> ExtractTomlKeyFromAssignmentLine(
     std::string_view line) {
-  const std::size_t eq_pos = FindUnquotedChar(line, '=');
+  const std::size_t eq_pos = studio::http::FindUnquotedChar(line, '=');
   if (eq_pos == std::string_view::npos) return std::nullopt;
   std::string key = TrimCopy(line.substr(0, eq_pos));
   if (key.empty()) return std::nullopt;
@@ -105,18 +58,6 @@ std::optional<std::string> ExtractTomlKeyFromAssignmentLine(
   return key;
 }
 
-// Strips an unquoted `# ...` inline comment from a TOML line and trims spaces.
-std::string StripTomlLineComment(std::string_view line) {
-  const std::size_t hash_pos = FindUnquotedChar(line, '#');
-  return TrimCopy(
-      hash_pos == std::string_view::npos ? line : line.substr(0, hash_pos));
-}
-
-bool IsTableHeaderLine(std::string_view line) {
-  const std::string clean = StripTomlLineComment(line);
-  return clean.size() >= 2 && clean.front() == '[' && clean.back() == ']';
-}
-
 struct SectionRange {
   bool found = false;
   std::size_t start_idx = 0;
@@ -128,7 +69,7 @@ SectionRange FindSectionRange(const std::vector<std::string>& lines,
                               std::string_view header) {
   SectionRange range;
   for (std::size_t i = 0; i < lines.size(); ++i) {
-    if (StripTomlLineComment(lines[i]) == header) {
+    if (studio::http::StripTomlLineComment(lines[i]) == header) {
       range.found = true;
       range.start_idx = i;
       break;
@@ -138,7 +79,7 @@ SectionRange FindSectionRange(const std::vector<std::string>& lines,
 
   range.next_section = lines.size();
   for (std::size_t i = range.start_idx + 1; i < lines.size(); ++i) {
-    if (IsTableHeaderLine(lines[i])) {
+    if (studio::http::IsTableHeaderLine(lines[i])) {
       range.next_section = i;
       break;
     }
@@ -275,23 +216,13 @@ void UpdateRoutinesListInLines(std::vector<std::string>& lines,
   }
 }
 
-std::string JoinLinesWithTrailingNewline(
-    const std::vector<std::string>& lines) {
-  std::string out;
-  for (const std::string& line : lines) {
-    out += line;
-    out.push_back('\n');
-  }
-  return out;
-}
-
 // Returns the one-past-end line index for the TOML assignment starting at
 // `lines[start_idx]`, spanning multi-line `[...]` arrays and `"""..."""` /
 // `'''...'''` strings without crossing `end_limit`.
 std::size_t AdvanceTomlValueEnd(const std::vector<std::string>& lines,
                                 std::size_t start_idx, std::size_t end_limit) {
   const std::string_view first = lines[start_idx];
-  const std::size_t eq_pos = FindUnquotedChar(first, '=');
+  const std::size_t eq_pos = studio::http::FindUnquotedChar(first, '=');
   if (eq_pos == std::string_view::npos) return start_idx + 1;
 
   std::size_t rhs_pos = eq_pos + 1;
@@ -394,7 +325,8 @@ void PatchRoutineSectionInPlace(std::vector<std::string>& lines,
 
   std::string header_line = lines[range.start_idx];
   if (is_rename) {
-    const std::string suffix = ExtractInlineCommentSuffix(header_line);
+    const std::string suffix =
+        studio::http::ExtractInlineCommentSuffix(header_line);
     const std::size_t first_non_ws = header_line.find_first_not_of(" \t");
     const std::string lead = (first_non_ws == std::string::npos)
                                  ? std::string{}
@@ -419,7 +351,8 @@ void PatchRoutineSectionInPlace(std::vector<std::string>& lines,
     if (const auto idx = StartPoseKeyIndex(*key_opt)) {
       const std::optional<std::string>& start_line = fields.start_lines[*idx];
       if (start_line.has_value() && !emitted_start[*idx]) {
-        next_body.push_back(*start_line + ExtractInlineCommentSuffix(lines[i]));
+        next_body.push_back(*start_line +
+                            studio::http::ExtractInlineCommentSuffix(lines[i]));
         emitted_start[*idx] = true;
         last_start_pose_end = next_body.size();
       }
@@ -427,7 +360,7 @@ void PatchRoutineSectionInPlace(std::vector<std::string>& lines,
       if (fields.steps_lines && !emitted_steps) {
         std::vector<std::string> block = *fields.steps_lines;
         if (!block.empty()) {
-          block.front() += ExtractInlineCommentSuffix(lines[i]);
+          block.front() += studio::http::ExtractInlineCommentSuffix(lines[i]);
         }
         next_body.insert(next_body.end(), block.begin(), block.end());
         emitted_steps = true;
@@ -524,7 +457,7 @@ RoutineTomlPatchResult PatchTrajectoriesToml(std::string_view original_toml,
     return {true, kHttpStatusOk, {}, {}, std::string(original_toml)};
   }
 
-  std::vector<std::string> lines = SplitLines(original_toml);
+  std::vector<std::string> lines = studio::http::SplitLines(original_toml);
   const SectionRange traj_range = FindSectionRange(lines, "[trajectories]");
   if (traj_range.found) {
     std::vector<std::string> next_body;
@@ -534,7 +467,8 @@ RoutineTomlPatchResult PatchTrajectoriesToml(std::string_view original_toml,
       if (const auto key_opt = ExtractTomlKeyFromAssignmentLine(lines[i])) {
         if (const auto it = patch.set_entries.find(*key_opt);
             it != patch.set_entries.end()) {
-          const std::string suffix = ExtractInlineCommentSuffix(lines[i]);
+          const std::string suffix =
+              studio::http::ExtractInlineCommentSuffix(lines[i]);
           next_body.push_back(it->first + " = \"" +
                               EscapeTomlString(it->second) + "\"" + suffix);
           updated_keys.insert(it->first);
@@ -582,7 +516,7 @@ RoutineTomlPatchResult PatchTrajectoriesToml(std::string_view original_toml,
     return {true, kHttpStatusOk, {}, {}, std::string(original_toml)};
   }
 
-  const std::string patched = JoinLinesWithTrailingNewline(lines);
+  const std::string patched = studio::http::JoinLines(lines, true);
   try {
     (void)toml::parse(patched);
   } catch (const std::exception& e) {
@@ -788,7 +722,7 @@ RoutineTomlPatchResult PatchAutonomousToml(std::string_view original_toml,
         "invalid rename_from identifier \"" + std::string(rename_from) + "\"",
         {}};
   }
-  std::vector<std::string> lines = SplitLines(original_toml);
+  std::vector<std::string> lines = studio::http::SplitLines(original_toml);
   const bool is_rename = (op == RoutineTomlOp::kUpsert &&
                           !rename_from.empty() && rename_from != routine_name);
 
@@ -866,7 +800,8 @@ RoutineTomlPatchResult PatchAutonomousToml(std::string_view original_toml,
                   lines.begin() + static_cast<std::ptrdiff_t>(range.block_end));
     }
   } else {
-    const std::vector<std::string> snip_lines = SplitLines(snippet);
+    const std::vector<std::string> snip_lines =
+        studio::http::SplitLines(snippet);
     if (range.found) {
       PatchRoutineSectionInPlace(lines, range, target_header, is_rename,
                                  snip_lines);
@@ -877,7 +812,7 @@ RoutineTomlPatchResult PatchAutonomousToml(std::string_view original_toml,
     }
   }
 
-  const std::string patched = JoinLinesWithTrailingNewline(lines);
+  const std::string patched = studio::http::JoinLines(lines, true);
   try {
     (void)toml::parse(patched);
   } catch (const std::exception& e) {
@@ -898,8 +833,8 @@ std::string BuildUnifiedDiff(const std::string& file_path,
     return "--- a/" + file_path + "\n+++ b/" + file_path +
            "\n(no changes against disk)\n";
   }
-  const std::vector<std::string> a = SplitLines(before_text);
-  const std::vector<std::string> b = SplitLines(after_text);
+  const std::vector<std::string> a = studio::http::SplitLines(before_text);
+  const std::vector<std::string> b = studio::http::SplitLines(after_text);
   const std::size_t m = a.size();
   const std::size_t n = b.size();
 

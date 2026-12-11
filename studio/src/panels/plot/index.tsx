@@ -521,7 +521,7 @@ function PlotPanel({config, setConfig}: PanelProps<PlotConfig>) {
       {drawerOpen &&
           <ChannelDrawer channels={dictionary} selected={keys} onToggle={toggle}/>}
       {keys.length === 0 ?
-          <div className="plot-empty">
+          <div className="panel-empty">
             <EmptyState>Select channels from the drawer, or search.</EmptyState>
           </div> :
           <div className="plot" ref={root}/>}

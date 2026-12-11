@@ -20,16 +20,8 @@
 }
 
 .simds-topbar {
-  flex: none;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
   gap: var(--space-1) var(--space-2);
   padding: 6px var(--space-2);
-  border-bottom: 1px solid var(--border);
-  background: var(--surface-2);
-  min-width: 0;
 }
 
 .simds-badges {
@@ -39,49 +31,6 @@
   gap: var(--space-1);
   min-width: 0;
   max-width: 100%;
-}
-
-.simds-badge,
-.simds-pill {
-  display: inline-flex;
-  align-items: center;
-  font: 700 11px/1.2 var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  letter-spacing: 0.05em;
-  padding: 3px 7px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-2);
-  background: var(--surface);
-  color: var(--text-2);
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.simds-badge-sim {
-  border-color: var(--info);
-  color: var(--info);
-}
-
-.simds-pill-good {
-  border-color: var(--ok);
-  color: var(--ok);
-}
-
-.simds-pill-warn {
-  border-color: var(--ds-test);
-  color: var(--ds-test);
-}
-
-.simds-pill-bad {
-  border-color: var(--error);
-  color: var(--error);
-}
-
-.simds-pill-neutral {
-  border-color: var(--border-2);
-  color: var(--text-3);
 }
 
 .simds-sync-bar {
@@ -127,26 +76,6 @@
 }
 
 .simds-sync-value.bad {
-  color: var(--error);
-}
-
-.simds-banner {
-  flex: none;
-  padding: var(--space-2) var(--space-3);
-  border-bottom: 1px solid var(--border-soft);
-  background: var(--surface-3);
-  font-size: 12px;
-  line-height: 1.45;
-  color: var(--text-2);
-}
-
-.simds-banner-warn {
-  border-left: 3px solid var(--ds-test);
-  color: var(--ds-test);
-}
-
-.simds-banner-error {
-  border-left: 3px solid var(--error);
   color: var(--error);
 }
 
@@ -679,9 +608,7 @@
 @media (forced-colors: active) {
   .simds-btn,
   .simds-seg-btn,
-  .simds-hold-pad,
-  .simds-badge,
-  .simds-pill {
+  .simds-hold-pad {
     border: 1px solid ButtonText;
   }
   .simds-seg-btn.active,

@@ -25,7 +25,176 @@ import type {
   RoutineEvaluateSuccessResponse,
   RoutineValidateResponse,
 } from '../types';
+import {NumberField, TextField} from './FormFields';
 import {IconPlus, IconTrash} from './Icons';
+
+export function routineDatalistIdFor(
+  prefix: string,
+  verb: LeafRoutineVerb,
+): string | undefined {
+  if (verb === 'mpcc' || verb === 'follow') return `${prefix}-paths-list`;
+  if (verb === 'drive_to') return `${prefix}-poses-list`;
+  if (verb === 'do' || verb === 'start') return `${prefix}-actions-list`;
+  if (verb === 'stop') return `${prefix}-stop-list`;
+  return undefined;
+}
+
+export const RoutineDatalists: React.FC<{
+  idPrefix: string;
+  paths: readonly ProjectPathEntry[];
+  poses: readonly NamedPose[];
+  actions: readonly ActionSummary[];
+  subsystems: readonly string[];
+  includeActionLabels?: boolean;
+}> = ({idPrefix, paths, poses, actions, subsystems, includeActionLabels}) => (
+  <>
+    <datalist id={`${idPrefix}-paths-list`}>
+      {paths.map(p => (
+        <option key={p.file_path} value={p.spec.name} />
+      ))}
+    </datalist>
+    <datalist id={`${idPrefix}-poses-list`}>
+      {poses.map(p => (
+        <option key={p.name} value={p.name} />
+      ))}
+    </datalist>
+    <datalist id={`${idPrefix}-actions-list`}>
+      {actions.map(a => (
+        <option
+          key={a.name}
+          value={a.name}
+          label={
+            includeActionLabels
+              ? `${a.kind.toUpperCase()} · ${a.summary}`
+              : undefined
+          }
+        />
+      ))}
+    </datalist>
+    <datalist id={`${idPrefix}-stop-list`}>
+      {actions.map(a => (
+        <option key={`a-${a.name}`} value={a.name} />
+      ))}
+      {subsystems.map(s => (
+        <option key={`s-${s}`} value={s} />
+      ))}
+      {subsystems.map(s => (
+        <option key={`sa-${s}`} value={`${s}:auto`} />
+      ))}
+    </datalist>
+  </>
+);
+
+export const BranchDraftRow: React.FC<{
+  index: number;
+  verb: LeafRoutineVerb;
+  target: string;
+  extra: string;
+  placeholder: string;
+  listId?: string;
+  canRemove: boolean;
+  idPrefix: string;
+  ariaPrefix: string;
+  onVerbChange: (verb: LeafRoutineVerb) => void;
+  onTargetChange: (target: string) => void;
+  onExtraChange: (extra: string) => void;
+  onRemove: () => void;
+  children?: React.ReactNode;
+}> = ({
+  index,
+  verb,
+  target,
+  extra,
+  placeholder,
+  listId,
+  canRemove,
+  idPrefix,
+  ariaPrefix,
+  onVerbChange,
+  onTargetChange,
+  onExtraChange,
+  onRemove,
+  children,
+}) => (
+  <div className="branch-draft-item">
+    <div className="branch-draft-row">
+      <select
+        aria-label={`${ariaPrefix} ${index + 1} verb`}
+        className="select mono"
+        value={verb}
+        onChange={e => onVerbChange(e.target.value as LeafRoutineVerb)}
+      >
+        {LEAF_ROUTINE_VERBS.map(v => (
+          <option key={v} value={v}>
+            {v}
+          </option>
+        ))}
+      </select>
+      <input
+        aria-label={`${ariaPrefix} ${index + 1} target`}
+        className="input mono"
+        type="text"
+        list={listId}
+        placeholder={placeholder}
+        value={target}
+        onChange={e => onTargetChange(e.target.value)}
+      />
+      {canRemove && (
+        <button
+          type="button"
+          className="btn btn-icon btn-danger"
+          aria-label={`Remove branch ${index + 1}`}
+          onClick={onRemove}
+        >
+          <IconTrash size={14} />
+        </button>
+      )}
+    </div>
+    {verb === 'do' && (
+      <div className="branch-extra-row">
+        <label
+          className="branch-extra-label"
+          htmlFor={`${idPrefix}-${index}-timeout`}
+        >
+          timeout (s)
+        </label>
+        <input
+          id={`${idPrefix}-${index}-timeout`}
+          aria-label={`${ariaPrefix} ${index + 1} timeout (s)`}
+          className="input mono"
+          type="number"
+          step="0.1"
+          min="0.01"
+          placeholder="Default"
+          value={extra}
+          onChange={e => onExtraChange(e.target.value)}
+        />
+      </div>
+    )}
+    {verb === 'follow' && (
+      <div className="branch-extra-row">
+        <label
+          className="branch-extra-label"
+          htmlFor={`${idPrefix}-${index}-split`}
+        >
+          split
+        </label>
+        <input
+          id={`${idPrefix}-${index}-split`}
+          aria-label={`${ariaPrefix} ${index + 1} split index`}
+          className="input mono"
+          type="number"
+          step="1"
+          min="0"
+          placeholder="Whole"
+          value={extra}
+          onChange={e => onExtraChange(e.target.value)}
+        />
+      </div>
+    )}
+    {children}
+  </div>
+);
 
 export interface StepInspectorProps {
   stepIndex: number;
@@ -265,13 +434,7 @@ export const StepInspector: React.FC<StepInspectorProps> = ({
     t => t.step_index === stepIndex,
   );
 
-  const listIdFor = (v: LeafRoutineVerb): string | undefined => {
-    if (v === 'mpcc' || v === 'follow') return 'insp-paths-list';
-    if (v === 'drive_to') return 'insp-poses-list';
-    if (v === 'do' || v === 'start') return 'insp-actions-list';
-    if (v === 'stop') return 'insp-stop-list';
-    return undefined;
-  };
+  const listIdFor = (v: LeafRoutineVerb) => routineDatalistIdFor('insp', v);
 
   const renderActionRequirements = (verb: LeafRoutineVerb, target: string) => {
     if (verb !== 'do' && verb !== 'start') return null;
@@ -316,32 +479,13 @@ export const StepInspector: React.FC<StepInspectorProps> = ({
 
   return (
     <>
-      <datalist id="insp-paths-list">
-        {paths.map(p => (
-          <option key={p.file_path} value={p.spec.name} />
-        ))}
-      </datalist>
-      <datalist id="insp-poses-list">
-        {poses.map(p => (
-          <option key={p.name} value={p.name} />
-        ))}
-      </datalist>
-      <datalist id="insp-actions-list">
-        {actions.map(a => (
-          <option key={a.name} value={a.name} />
-        ))}
-      </datalist>
-      <datalist id="insp-stop-list">
-        {actions.map(a => (
-          <option key={`a-${a.name}`} value={a.name} />
-        ))}
-        {subsystems.map(s => (
-          <option key={`s-${s}`} value={s} />
-        ))}
-        {subsystems.map(s => (
-          <option key={`sa-${s}`} value={`${s}:auto`} />
-        ))}
-      </datalist>
+      <RoutineDatalists
+        idPrefix="insp"
+        paths={paths}
+        poses={poses}
+        actions={actions}
+        subsystems={subsystems}
+      />
 
       {timing && (
         <div className="notice-box mono">
@@ -383,109 +527,41 @@ export const StepInspector: React.FC<StepInspectorProps> = ({
             Branches ({draft.branches.length})
           </span>
           {draft.branches.map((br, bi) => (
-            <div key={bi} className="branch-draft-item">
-              <div className="branch-draft-row">
-                <select
-                  aria-label={`Edit branch ${bi + 1} verb`}
-                  className="select mono"
-                  value={br.verb}
-                  onChange={e =>
-                    updateBranch(bi, cur =>
-                      switchBranchDraftVerb(
-                        cur,
-                        e.target.value as LeafRoutineVerb,
-                        targetCtx,
-                      ),
-                    )
-                  }
-                >
-                  {LEAF_ROUTINE_VERBS.map(v => (
-                    <option key={v} value={v}>
-                      {v}
-                    </option>
-                  ))}
-                </select>
-                <input
-                  aria-label={`Edit branch ${bi + 1} target`}
-                  className="input mono"
-                  type="text"
-                  list={listIdFor(br.verb)}
-                  placeholder={defaultTargetForVerb(br.verb, targetCtx)}
-                  value={br.target}
-                  onChange={e =>
-                    updateBranch(bi, cur => ({...cur, target: e.target.value}))
-                  }
-                />
-                {draft.branches.length > 2 && (
-                  <button
-                    type="button"
-                    className="btn btn-icon btn-danger"
-                    aria-label={`Remove branch ${bi + 1}`}
-                    onClick={() =>
-                      commitDraft({
-                        ...draft,
-                        branches: draft.branches.filter((_, idx) => idx !== bi),
-                      })
-                    }
-                  >
-                    <IconTrash size={14} />
-                  </button>
-                )}
-              </div>
-              {br.verb === 'do' && (
-                <div className="branch-extra-row">
-                  <label
-                    className="branch-extra-label"
-                    htmlFor={`insp-branch-${bi}-timeout`}
-                  >
-                    timeout (s)
-                  </label>
-                  <input
-                    id={`insp-branch-${bi}-timeout`}
-                    aria-label={`Edit branch ${bi + 1} timeout (s)`}
-                    className="input mono"
-                    type="number"
-                    step="0.1"
-                    min="0.01"
-                    placeholder="Default"
-                    value={br.timeout}
-                    onChange={e =>
-                      updateBranch(bi, cur => ({
-                        ...cur,
-                        timeout: e.target.value,
-                      }))
-                    }
-                  />
-                </div>
-              )}
-              {br.verb === 'follow' && (
-                <div className="branch-extra-row">
-                  <label
-                    className="branch-extra-label"
-                    htmlFor={`insp-branch-${bi}-split`}
-                  >
-                    split
-                  </label>
-                  <input
-                    id={`insp-branch-${bi}-split`}
-                    aria-label={`Edit branch ${bi + 1} split index`}
-                    className="input mono"
-                    type="number"
-                    step="1"
-                    min="0"
-                    placeholder="Whole"
-                    value={br.split}
-                    onChange={e =>
-                      updateBranch(bi, cur => ({
-                        ...cur,
-                        split: e.target.value,
-                      }))
-                    }
-                  />
-                </div>
-              )}
+            <BranchDraftRow
+              key={bi}
+              index={bi}
+              verb={br.verb}
+              target={br.target}
+              extra={br.verb === 'do' ? br.timeout : br.split}
+              placeholder={defaultTargetForVerb(br.verb, targetCtx)}
+              listId={listIdFor(br.verb)}
+              canRemove={draft.branches.length > 2}
+              idPrefix="insp-branch"
+              ariaPrefix="Edit branch"
+              onVerbChange={nextVerb =>
+                updateBranch(bi, cur =>
+                  switchBranchDraftVerb(cur, nextVerb, targetCtx),
+                )
+              }
+              onTargetChange={target =>
+                updateBranch(bi, cur => ({...cur, target}))
+              }
+              onExtraChange={extra =>
+                updateBranch(bi, cur =>
+                  cur.verb === 'do'
+                    ? {...cur, timeout: extra}
+                    : {...cur, split: extra},
+                )
+              }
+              onRemove={() =>
+                commitDraft({
+                  ...draft,
+                  branches: draft.branches.filter((_, idx) => idx !== bi),
+                })
+              }
+            >
               {renderActionRequirements(br.verb, br.target)}
-            </div>
+            </BranchDraftRow>
           ))}
           {draft.branches.length < MAX_COMPOUND_BRANCHES && (
             <button
@@ -513,74 +589,51 @@ export const StepInspector: React.FC<StepInspectorProps> = ({
         </div>
       ) : (
         <>
-          <div className="field-group">
-            <label className="field-label" htmlFor="step-target">
-              <span>Target</span>
-              {draft.verb === 'wait' && <span className="field-unit">s</span>}
-            </label>
-            <input
-              id="step-target"
-              className="input mono"
-              type="text"
-              list={listIdFor(draft.verb)}
-              placeholder={defaultTargetForVerb(draft.verb, targetCtx)}
-              value={draft.target}
-              onChange={e => commitDraft({...draft, target: e.target.value})}
-            />
+          <TextField
+            id="step-target"
+            label="Target"
+            unit={draft.verb === 'wait' ? 's' : undefined}
+            list={listIdFor(draft.verb)}
+            placeholder={defaultTargetForVerb(draft.verb, targetCtx)}
+            value={draft.target}
+            onChange={target => commitDraft({...draft, target})}
+          >
             {renderActionRequirements(draft.verb, draft.target)}
-          </div>
+          </TextField>
 
           {draft.verb === 'do' && (
-            <div className="field-group">
-              <label className="field-label" htmlFor="step-timeout">
-                <span>Timeout</span>
-                <span className="field-unit">s</span>
-              </label>
-              <input
-                id="step-timeout"
-                className="input mono"
-                type="number"
-                step="0.1"
-                min="0.01"
-                placeholder="Default"
-                value={draft.timeout}
-                onChange={e => commitDraft({...draft, timeout: e.target.value})}
-              />
-            </div>
+            <NumberField
+              id="step-timeout"
+              label="Timeout"
+              unit="s"
+              step="0.1"
+              min="0.01"
+              placeholder="Default"
+              value={draft.timeout}
+              onRawChange={timeout => commitDraft({...draft, timeout})}
+            />
           )}
 
           {draft.verb === 'follow' && (
-            <div className="field-group">
-              <label className="field-label" htmlFor="step-split">
-                <span>Split index</span>
-              </label>
-              <input
-                id="step-split"
-                className="input mono"
-                type="number"
-                step="1"
-                min="0"
-                placeholder="Whole trajectory"
-                value={draft.split}
-                onChange={e => commitDraft({...draft, split: e.target.value})}
-              />
-            </div>
+            <NumberField
+              id="step-split"
+              label="Split index"
+              step="1"
+              min="0"
+              placeholder="Whole trajectory"
+              value={draft.split}
+              onRawChange={split => commitDraft({...draft, split})}
+            />
           )}
         </>
       )}
 
-      <div className="field-group">
-        <label className="field-label" htmlFor="step-raw">
-          <span>Raw step expression</span>
-        </label>
-        <input
-          id="step-raw"
-          className="input mono"
-          type="text"
-          value={rawStep}
-          onChange={e => onUpdateStep(stepIndex, e.target.value)}
-        />
-      </div>
+      <TextField
+        id="step-raw"
+        label="Raw step expression"
+        value={rawStep}
+        onChange={val => onUpdateStep(stepIndex, val)}
+      />
 
       {stepErr && (
         <div className="notice-box" data-tone="error" role="alert">

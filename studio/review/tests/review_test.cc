@@ -39,7 +39,7 @@
 #include "review_test/review_message_generated.h"
 #include "rules_cc/cc/runfiles/runfiles.h"
 #include "studio/review/hardware_channels.h"
-#include "studio/review/http.h"
+#include "studio/review/review.h"
 #include "studio/review/series_cache.h"
 #include "studio/review/testdata/fixture.h"
 #include "talOS/driver_station/driver_station.h"
@@ -433,7 +433,7 @@ TEST(HostTest, BareLoopbackNameIsThisServerOnlyOnPort80) {
   };
   for (const auto& row : rows) {
     SCOPED_TRACE(std::string{row.host} + " on " + std::to_string(row.port));
-    EXPECT_EQ(AllowedHost(row.host, row.port), row.allowed);
+    EXPECT_EQ(http::AllowedHost(row.host, row.port), row.allowed);
   }
 }
 
@@ -1295,20 +1295,20 @@ TEST(StaticFileTest, ServesOnlyFilesInsideTheRoot) {
   std::ofstream{dir / "root/assets/app.js"} << "export {};";
   std::ofstream{dir / "secret.txt"} << "secret";
 
-  const Response index = StaticFile(dir / "root", "/");
+  const Response index = http::StaticFile(dir / "root", "/");
   EXPECT_EQ(index.status, 200);
   EXPECT_EQ(index.content_type, "text/html; charset=utf-8");
   EXPECT_EQ(index.body, "<div id=\"root\"></div>");
-  const Response script = StaticFile(dir / "root", "/assets/app.js");
+  const Response script = http::StaticFile(dir / "root", "/assets/app.js");
   EXPECT_EQ(script.status, 200);
   EXPECT_EQ(script.content_type, "text/javascript");
   for (const std::string url : {"/../secret.txt", "/assets/../../secret.txt",
                                 "//etc/passwd", "/missing", "/assets"}) {
     SCOPED_TRACE(url);
-    EXPECT_EQ(StaticFile(dir / "root", url).status, 404);
+    EXPECT_EQ(http::StaticFile(dir / "root", url).status, 404);
   }
-  EXPECT_EQ(StaticFile(dir / "root", "/%2e%2e/secret.txt").status, 400);
-  EXPECT_EQ(StaticFile({}, "/").status, 404);
+  EXPECT_EQ(http::StaticFile(dir / "root", "/%2e%2e/secret.txt").status, 400);
+  EXPECT_EQ(http::StaticFile({}, "/").status, 404);
   fs::remove_all(dir);
 }
 

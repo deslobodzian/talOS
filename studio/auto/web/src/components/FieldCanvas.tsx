@@ -131,6 +131,46 @@ type DragTarget =
 const PLAYBACK_SPEEDS: readonly PlaybackSpeed[] = [0.25, 0.5, 1];
 const GRID_SNAP_OPTIONS: readonly GridSnapM[] = [0, 0.1, 0.25, 0.5];
 
+const TOOL_BUTTONS: ReadonlyArray<{
+  id: ToolMode;
+  label: string;
+  title: string;
+  icon: React.FC;
+  testId?: string;
+}> = [
+  {
+    id: 'select',
+    label: 'Select',
+    title: 'Select and drag waypoints, event markers, or obstacles',
+    icon: IconCursor,
+  },
+  {
+    id: 'add_waypoint',
+    label: 'Waypoint',
+    title: 'Click on field to append a waypoint',
+    icon: IconWaypoint,
+  },
+  {
+    id: 'insert_waypoint',
+    label: 'Insert',
+    title: 'Click on a path segment to insert a waypoint mid-path',
+    icon: IconInsert,
+    testId: 'insert-waypoint-tool',
+  },
+  {
+    id: 'add_obstacle',
+    label: 'Obstacle',
+    title: 'Click on field to place an obstacle',
+    icon: IconObstacle,
+  },
+  {
+    id: 'add_event',
+    label: 'Event',
+    title: 'Click near path to add a draggable action marker',
+    icon: IconFlag,
+  },
+];
+
 export const FieldCanvas: React.FC<FieldCanvasProps> = ({
   field,
   spec,
@@ -604,62 +644,21 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
       >
         {!isViewerMode && (
           <div className="toolbar-group toolbar-edit-only">
-            <button
-              type="button"
-              className={`btn ${tool === 'select' ? 'btn-active' : ''}`}
-              aria-pressed={tool === 'select'}
-              aria-label="Select"
-              onClick={() => onToolChange('select')}
-              title="Select and drag waypoints, event markers, or obstacles"
-            >
-              <IconCursor />
-              <span className="toolbar-btn-label">Select</span>
-            </button>
-            <button
-              type="button"
-              className={`btn ${tool === 'add_waypoint' ? 'btn-active' : ''}`}
-              aria-pressed={tool === 'add_waypoint'}
-              aria-label="Waypoint"
-              onClick={() => onToolChange('add_waypoint')}
-              title="Click on field to append a waypoint"
-            >
-              <IconWaypoint />
-              <span className="toolbar-btn-label">Waypoint</span>
-            </button>
-            <button
-              type="button"
-              className={`btn ${tool === 'insert_waypoint' ? 'btn-active' : ''}`}
-              aria-pressed={tool === 'insert_waypoint'}
-              aria-label="Insert"
-              onClick={() => onToolChange('insert_waypoint')}
-              title="Click on a path segment to insert a waypoint mid-path"
-              data-testid="insert-waypoint-tool"
-            >
-              <IconInsert />
-              <span className="toolbar-btn-label">Insert</span>
-            </button>
-            <button
-              type="button"
-              className={`btn ${tool === 'add_obstacle' ? 'btn-active' : ''}`}
-              aria-pressed={tool === 'add_obstacle'}
-              aria-label="Obstacle"
-              onClick={() => onToolChange('add_obstacle')}
-              title="Click on field to place an obstacle"
-            >
-              <IconObstacle />
-              <span className="toolbar-btn-label">Obstacle</span>
-            </button>
-            <button
-              type="button"
-              className={`btn ${tool === 'add_event' ? 'btn-active' : ''}`}
-              aria-pressed={tool === 'add_event'}
-              aria-label="Event"
-              onClick={() => onToolChange('add_event')}
-              title="Click near path to add a draggable action marker"
-            >
-              <IconFlag />
-              <span className="toolbar-btn-label">Event</span>
-            </button>
+            {TOOL_BUTTONS.map(({id, label, title, icon: Icon, testId}) => (
+              <button
+                key={id}
+                type="button"
+                className={`btn ${tool === id ? 'btn-active' : ''}`}
+                aria-pressed={tool === id}
+                aria-label={label}
+                onClick={() => onToolChange(id)}
+                title={title}
+                data-testid={testId}
+              >
+                <Icon />
+                <span className="toolbar-btn-label">{label}</span>
+              </button>
+            ))}
             <button
               type="button"
               className="btn"

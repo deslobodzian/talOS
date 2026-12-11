@@ -645,7 +645,7 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
   ].join('|');
 
   return <section className="pose3d-root" aria-label="3D spatial viewport">
-    <div className="pose3d-toolbar" role="toolbar" aria-label="3D viewport controls">
+    <div className="panel-topbar pose3d-toolbar" role="toolbar" aria-label="3D viewport controls">
       <div className="pose3d-group pose3d-segmented" role="group" aria-label="Camera preset">
         {CAMERA_PRESETS.map(preset => (
           <button
@@ -698,7 +698,8 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
 
       {isBrowser && <div className="pose3d-group pose3d-glb-group" role="group" aria-label="Field 3D model">
         {model && <span
-            className="pose3d-glb-badge"
+            className="pill"
+            data-tone="good"
             title={modelOrigin === 'bridge' ? 'Auto-loaded bridge field model' : 'Local field GLB loaded'}>
           GLB
         </span>}
@@ -784,7 +785,7 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
                        vision={vision}/>}
              </group>}
            </Canvas> :
-           <div className="spatial-ssr" role="status">
+           <div className="panel-empty spatial-ssr" role="status">
              3D viewport needs a browser.
            </div>}
     </div>
@@ -856,7 +857,7 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
       </div>
     </div>
 
-    {glbError && <div className="pose3d-alert" role="alert">{glbError}</div>}
+    {glbError && <div className="panel-banner" data-tone="error" role="alert">{glbError}</div>}
   </section>;
 }
 

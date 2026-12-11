@@ -49,7 +49,7 @@ function Attention({problems, action, empty}: {
   action: (problem: Problem) => ReactNode;
   empty: ReactNode;
 }) {
-  return <section className="panel wide">
+  return <section className="panel-card wide">
     <div className="panel-heading">
       <h2>Attention</h2>
       <span>{problems.length ? problems.length + ' ITEMS' : 'NOTHING'}</span>
@@ -163,8 +163,8 @@ function RecordedHealthPanel({recorded}: {recorded: RecordedSource}) {
     return out;
   }, [bounds, timeline, declared, recorded.manifest, latchedAlerts]);
 
-  return <div className="overview">
-    <section className="panel">
+  return <div className="panel-card-grid overview">
+    <section className="panel-card">
       <div className="panel-heading"><h2>Recording</h2><span>PLAYBACK</span></div>
       <StatList>
         <Stat label="Status">{playback.status}</Stat>
@@ -183,7 +183,7 @@ function RecordedHealthPanel({recorded}: {recorded: RecordedSource}) {
       </StatList>
     </section>
 
-    <section className="panel">
+    <section className="panel-card">
       <div className="panel-heading"><h2>System</h2><span>RECORDED</span></div>
       <p className="recorded-notice">
         Live registry liveness is not present in recorded sessions; node liveness
@@ -203,7 +203,7 @@ function RecordedHealthPanel({recorded}: {recorded: RecordedSource}) {
       </EmptyState>}
     </section>
 
-    <section className="panel">
+    <section className="panel-card">
       <div className="panel-heading">
         <h2>Alerts</h2>
         <span>{activeCount} ACTIVE · {latchedAlerts.length} LATCHED</span>
@@ -232,7 +232,7 @@ function RecordedHealthPanel({recorded}: {recorded: RecordedSource}) {
       </p>}
     </section>
 
-    <section className="panel">
+    <section className="panel-card">
       <div className="panel-heading">
         <h2>Node runs</h2>
         <span>{timeline.runs.length} RUNS</span>
@@ -391,8 +391,8 @@ function LiveHealthPanel() {
   const s = snapshot;
   const channels = Object.keys(s?.channels ?? {}).length;
 
-  return <div className="overview">
-    <section className="panel">
+  return <div className="panel-card-grid overview">
+    <section className="panel-card">
       <div className="panel-heading"><h2>Stream</h2><span>TELEMETRY</span></div>
       <StatList>
         <Stat label="Status">{playback.status}</Stat>
@@ -410,7 +410,7 @@ function LiveHealthPanel() {
       </StatList>
     </section>
 
-    <section className="panel">
+    <section className="panel-card">
       <div className="panel-heading"><h2>System</h2><span>REGISTRY</span></div>
       {graph && <GraphFreshnessNotice/>}
       {graph ? <StatList>

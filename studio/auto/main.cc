@@ -192,8 +192,7 @@ int Run(int argc, char** argv) {
     }
     const std::string url(req->getUrl());
     const std::string query(req->getQuery());
-    if (!studio::auto_builder::IsJsonContentType(
-            req->getHeader("content-type"))) {
+    if (!studio::http::IsJsonContentType(req->getHeader("content-type"))) {
       SendResponse(res, check.allowed_origin,
                    {415, "application/json; charset=utf-8",
                     "{\"ok\":false,\"error\":\"Content-Type must be "
@@ -202,26 +201,18 @@ int Run(int argc, char** argv) {
     }
 
     const std::string origin = check.allowed_origin;
-    auto state = std::make_shared<std::pair<std::string, bool>>("", false);
-    res->onAborted([state]() { state->second = true; });
-    res->onData([res, &api, origin, url, query, state](std::string_view chunk,
-                                                       bool is_last) {
-      if (state->second) return;
-      if (state->first.size() + chunk.size() >
-          studio::auto_builder::kMaxRequestBodyBytes) {
-        state->second = true;
-        SendResponse(
-            res, origin,
-            {413, "application/json; charset=utf-8",
-             "{\"ok\":false,\"error\":\"request body exceeds 1 MiB\"}"});
-        return;
-      }
-      state->first.append(chunk.data(), chunk.size());
-      if (is_last) {
-        SendResponse(res, origin,
-                     api.HandleRequest("POST", url, query, state->first));
-      }
-    });
+    studio::http::ReadUwsBodyBounded(
+        res, studio::auto_builder::kMaxRequestBodyBytes,
+        [res, &api, origin, url, query](const std::string& body) {
+          SendResponse(res, origin,
+                       api.HandleRequest("POST", url, query, body));
+        },
+        [res, origin]() {
+          SendResponse(
+              res, origin,
+              {413, "application/json; charset=utf-8",
+               "{\"ok\":false,\"error\":\"request body exceeds 1 MiB\"}"});
+        });
   };
 
   for (const char* route :

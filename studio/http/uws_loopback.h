@@ -8,8 +8,10 @@
 
 #include <App.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -97,6 +99,34 @@ void WriteLoopbackResponse(uWS::HttpResponse<false>* res,
                            std::string_view allowed_origin,
                            const LoopbackHeaderPolicy& policy,
                            bool emit_allow_header = false);
+
+// Accumulates a uWebSockets POST/PUT request body up to `max_bytes`, tracking
+// client aborts. Calls `on_too_large()` once if the payload exceeds
+// `max_bytes`, or `on_complete(std::string)` once the final chunk arrives.
+template <typename OnComplete, typename OnTooLarge>
+void ReadUwsBodyBounded(uWS::HttpResponse<false>* res, std::size_t max_bytes,
+                        OnComplete&& on_complete, OnTooLarge&& on_too_large) {
+  struct BodyState {
+    std::string body;
+    bool aborted = false;
+  };
+  auto state = std::make_shared<BodyState>();
+  res->onAborted([state]() { state->aborted = true; });
+  res->onData([state, max_bytes,
+               on_complete = std::forward<OnComplete>(on_complete),
+               on_too_large = std::forward<OnTooLarge>(on_too_large)](
+                  std::string_view chunk, bool is_last) mutable {
+    if (state->aborted) return;
+    if (chunk.size() > max_bytes ||
+        state->body.size() > max_bytes - chunk.size()) {
+      state->aborted = true;
+      on_too_large();
+      return;
+    }
+    state->body.append(chunk.data(), chunk.size());
+    if (is_last) on_complete(std::move(state->body));
+  });
+}
 
 // Runs `app.run()` and terminates cleanly via std::exit(0) without running
 // uWS::App's destructor (which deletes its topic tree before passing the freed

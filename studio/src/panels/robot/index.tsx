@@ -169,8 +169,8 @@ export function badgeFor(value: number|undefined, labels: string[]|undefined):
 function Card({title, eyebrow, children}: {
   title: string; eyebrow: string; children: ReactNode;
 }) {
-  return <section className="robot-card">
-    <div className="robot-card-head"><h2>{title}</h2><span>{eyebrow}</span></div>
+  return <section className="panel-card">
+    <div className="panel-card-head"><h2>{title}</h2><span>{eyebrow}</span></div>
     <div className="robot-card-body">{children}</div>
   </section>;
 }
@@ -502,7 +502,7 @@ function RobotPanel() {
     </div>
 
     <section className="robot-strip">
-      <div className="robot-card-head"><h2>Subsystems</h2><span>{subsystems.length} DRIVEN</span></div>
+      <div className="panel-card-head"><h2>Subsystems</h2><span>{subsystems.length} DRIVEN</span></div>
       {subsystems.length ?
            <div className="tiles">
              {subsystems.map(s => <SubsystemTile key={s.name} subsystem={s}
@@ -512,7 +512,7 @@ function RobotPanel() {
     </section>
 
     <section className="robot-strip">
-      <div className="robot-card-head"><h2>Cameras</h2><span>{cameras.length} VISION</span></div>
+      <div className="panel-card-head"><h2>Cameras</h2><span>{cameras.length} VISION</span></div>
       {cameras.length ?
            <div className="tiles">
              {cameras.map(c => <CameraTile key={c.name} camera={c} channels={channels}/>)}

@@ -6,7 +6,6 @@
 #include <cerrno>
 #include <cmath>
 #include <cstddef>
-#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <map>
@@ -14,12 +13,12 @@
 #include <set>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <utility>
 #include <vector>
 
 #include "frc/trajectory/routine_grammar.h"
 #include "nlohmann/json.hpp"
+#include "studio/auto/auto_actions_scan_common.h"
 #include "studio/auto/auto_http_util.h"
 #include "studio/auto/auto_toml.h"
 
@@ -30,9 +29,6 @@ namespace fs = std::filesystem;
 using frc::trajectory::IsValidRoutineIdentifier;
 using nlohmann::json;
 
-constexpr int kMaxCppScanDepth = 4;
-constexpr std::size_t kMaxScannedCppFiles = 64;
-constexpr std::size_t kMaxScannedCppFileBytes = std::size_t{256} << 10;
 constexpr std::size_t kMaxCallScanBytes = 8192;
 constexpr std::size_t kMaxConstDeclScanBytes = 512;
 constexpr std::size_t kMaxActionManifestBytes = std::size_t{1} << 20;
@@ -43,14 +39,6 @@ constexpr std::size_t kOneCallbackTimeoutArg = 4;
 constexpr std::size_t kThreeCallbackSubsysArg = 5;
 constexpr std::size_t kThreeCallbackTimeoutArg = 6;
 constexpr std::size_t kMaxThreeCallbackArgs = 7;
-
-bool IsIdentStart(char c) noexcept {
-  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
-}
-
-bool IsIdentChar(char c) noexcept {
-  return IsIdentStart(c) || (c >= '0' && c <= '9');
-}
 
 void SkipCppWsAndComments(std::string_view src, std::size_t& pos, int& line) {
   while (pos < src.size()) {
@@ -117,29 +105,31 @@ void SkipQuotedLiteral(std::string_view src, std::size_t& pos, int& line,
   }
 }
 
+bool SkipCppNonCode(std::string_view src, std::size_t& pos, int& line) {
+  const char c = src[pos];
+  if (c == '/' && pos + 1 < src.size() &&
+      (src[pos + 1] == '/' || src[pos + 1] == '*')) {
+    SkipCppWsAndComments(src, pos, line);
+    return true;
+  }
+  if (IsRawStringPrefix(src, pos)) {
+    SkipRawStringLiteral(src, pos, line);
+    return true;
+  }
+  if (c == '"' || c == '\'') {
+    SkipQuotedLiteral(src, pos, line, c);
+    return true;
+  }
+  return false;
+}
+
 struct CppConstTable {
   std::map<std::string, std::string> strings;
   std::map<std::string, double> numbers;
 };
 
 std::string_view TrimCppArg(std::string_view sv) {
-  std::size_t start = 0;
-  int line = 1;
-  SkipCppWsAndComments(sv, start, line);
-  std::size_t end = sv.size();
-  while (end > start && (sv[end - 1] == ' ' || sv[end - 1] == '\t' ||
-                         sv[end - 1] == '\r' || sv[end - 1] == '\n')) {
-    --end;
-  }
-  return sv.substr(start, end - start);
-}
-
-bool IsBareCppIdent(std::string_view sv) noexcept {
-  if (sv.empty() || !IsIdentStart(sv[0])) return false;
-  for (char c : sv) {
-    if (!IsIdentChar(c)) return false;
-  }
-  return true;
+  return TrimSourceEdges(sv, SkipCppWsAndComments);
 }
 
 // Strips optional `std::string_view{...}` / `std::string(...)` wrapper around a
@@ -166,7 +156,7 @@ std::optional<std::string> ParseCppStringArg(std::string_view raw,
                                              const CppConstTable& consts) {
   const std::string_view arg = UnwrapCppStringWrapper(TrimCppArg(raw));
   if (arg.empty()) return std::nullopt;
-  if (IsBareCppIdent(arg)) {
+  if (IsBareIdent(arg)) {
     const auto it = consts.strings.find(std::string(arg));
     return it != consts.strings.end() ? std::optional<std::string>(it->second)
                                       : std::nullopt;
@@ -235,7 +225,7 @@ std::optional<double> ParseCppNonNegativeDoubleArg(
     std::string_view raw, const CppConstTable& consts) {
   const std::string_view arg = TrimCppArg(raw);
   if (arg.empty()) return std::nullopt;
-  if (IsBareCppIdent(arg)) {
+  if (IsBareIdent(arg)) {
     const auto it = consts.numbers.find(std::string(arg));
     return (it != consts.numbers.end() && std::isfinite(it->second) &&
             it->second >= 0.0)
@@ -244,86 +234,29 @@ std::optional<double> ParseCppNonNegativeDoubleArg(
   }
 
   std::size_t pos = 0;
+  while (pos < arg.size() && arg[pos] != ' ' && arg[pos] != '\t' &&
+         arg[pos] != '\r' && arg[pos] != '\n' && arg[pos] != '/') {
+    ++pos;
+  }
+  const std::string_view token = arg.substr(0, pos);
   int line = 1;
   SkipCppWsAndComments(arg, pos, line);
-  const std::size_t start = pos;
-  while (pos < arg.size()) {
-    const char c = arg[pos];
-    if ((c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' ||
-        c == '+' || c == '-') {
-      ++pos;
-    } else {
-      break;
-    }
-  }
-  if (pos == start) return std::nullopt;
-  const std::string num_str(arg.substr(start, pos - start));
-  if (pos < arg.size() && (arg[pos] == 'f' || arg[pos] == 'F')) ++pos;
-  SkipCppWsAndComments(arg, pos, line);
   if (pos != arg.size()) return std::nullopt;
-  char* end = nullptr;
-  errno = 0;
-  const double v = std::strtod(num_str.c_str(), &end);
-  if (errno == ERANGE || end != num_str.c_str() + num_str.size() ||
-      !std::isfinite(v) || v < 0.0) {
-    return std::nullopt;
-  }
-  return v;
+  return ParseNonNegativeDoubleLiteral(token, /*allow_underscores=*/false,
+                                       /*allow_float_suffix=*/true);
 }
 
 bool SplitTopLevelCppDelimited(std::string_view src, std::size_t& pos,
                                int& line, char open_ch, char close_ch,
                                std::vector<std::string_view>& out_args) {
-  if (pos >= src.size() || src[pos] != open_ch) return false;
-  ++pos;
-  const std::size_t scan_limit = std::min(src.size(), pos + kMaxCallScanBytes);
-  std::size_t arg_start = pos;
-  int paren_depth = (open_ch == '(') ? 1 : 0;
-  int brace_depth = (open_ch == '{') ? 1 : 0;
-  int bracket_depth = (open_ch == '[') ? 1 : 0;
-  const int rp = paren_depth;
-  const int rb = brace_depth;
-  const int rk = bracket_depth;
-
-  while (pos < scan_limit &&
-         (paren_depth > 0 || brace_depth > 0 || bracket_depth > 0)) {
-    const char c = src[pos];
-    if (c == '\n') {
-      ++line;
-      ++pos;
-    } else if (c == '/' && pos + 1 < scan_limit &&
-               (src[pos + 1] == '/' || src[pos + 1] == '*')) {
-      SkipCppWsAndComments(src, pos, line);
-    } else if (IsRawStringPrefix(src, pos)) {
-      SkipRawStringLiteral(src, pos, line);
-    } else if (c == '"' || c == '\'') {
-      SkipQuotedLiteral(src, pos, line, c);
-    } else if (c == ',' && paren_depth == rp && brace_depth == rb &&
-               bracket_depth == rk) {
-      out_args.push_back(src.substr(arg_start, pos - arg_start));
-      ++pos;
-      arg_start = pos;
-    } else {
-      if (c == '(')
-        ++paren_depth;
-      else if (c == ')' && paren_depth > 0)
-        --paren_depth;
-      else if (c == '{')
-        ++brace_depth;
-      else if (c == '}' && brace_depth > 0)
-        --brace_depth;
-      else if (c == '[')
-        ++bracket_depth;
-      else if (c == ']' && bracket_depth > 0)
-        --bracket_depth;
-      if (paren_depth == 0 && brace_depth == 0 && bracket_depth == 0) {
-        if (c != close_ch) return false;
-        out_args.push_back(src.substr(arg_start, pos - arg_start));
-      }
-      ++pos;
-    }
+  std::vector<ScanSlice> slices;
+  if (!SplitDelimitedSlices(src, pos, line, open_ch, close_ch,
+                            kMaxCallScanBytes, SkipCppNonCode, slices)) {
+    return false;
   }
-  return paren_depth == 0 && brace_depth == 0 && bracket_depth == 0;
+  out_args.reserve(slices.size());
+  for (const ScanSlice& slice : slices) out_args.push_back(slice.text);
+  return true;
 }
 
 bool SplitTopLevelCallArgs(std::string_view src, std::size_t& pos, int& line,
@@ -347,20 +280,8 @@ void TryRecordCppConstexprDecl(std::string_view src, std::size_t after_kw_pos,
   std::optional<std::size_t> semi_pos;
 
   while (pos < limit) {
+    if (SkipCppNonCode(src, pos, line)) continue;
     const char c = src[pos];
-    if (c == '/' && pos + 1 < limit &&
-        (src[pos + 1] == '/' || src[pos + 1] == '*')) {
-      SkipCppWsAndComments(src, pos, line);
-      continue;
-    }
-    if (IsRawStringPrefix(src, pos)) {
-      SkipRawStringLiteral(src, pos, line);
-      continue;
-    }
-    if (c == '"' || c == '\'') {
-      SkipQuotedLiteral(src, pos, line, c);
-      continue;
-    }
     if (c == '(')
       ++paren;
     else if (c == ')' && paren > 0)
@@ -397,7 +318,7 @@ void TryRecordCppConstexprDecl(std::string_view src, std::size_t after_kw_pos,
     std::size_t id_end = lhs.size();
     while (id_end > 0 && IsIdentChar(lhs[id_end - 1])) --id_end;
     const std::string_view ident = lhs.substr(id_end);
-    if (!IsBareCppIdent(ident)) return;
+    if (!IsBareIdent(ident)) return;
     name = std::string(ident);
     init_expr = src.substr(*eq_pos + 1, *semi_pos - *eq_pos - 1);
   } else {
@@ -416,7 +337,7 @@ void TryRecordCppConstexprDecl(std::string_view src, std::size_t after_kw_pos,
     std::size_t id_end = before.size();
     while (id_end > 0 && IsIdentChar(before[id_end - 1])) --id_end;
     const std::string_view ident = before.substr(id_end);
-    if (!IsBareCppIdent(ident)) return;
+    if (!IsBareIdent(ident)) return;
     name = std::string(ident);
     init_expr = decl.substr(open_idx + 1, decl.size() - open_idx - 2);
   }
@@ -441,20 +362,8 @@ CppConstTable CollectCppConstexprs(std::string_view src) {
   std::size_t pos = 0;
   int line = 1;
   while (pos < src.size()) {
+    if (SkipCppNonCode(src, pos, line)) continue;
     const char c = src[pos];
-    if (c == '/' && pos + 1 < src.size() &&
-        (src[pos + 1] == '/' || src[pos + 1] == '*')) {
-      SkipCppWsAndComments(src, pos, line);
-      continue;
-    }
-    if (IsRawStringPrefix(src, pos)) {
-      SkipRawStringLiteral(src, pos, line);
-      continue;
-    }
-    if (c == '"' || c == '\'') {
-      SkipQuotedLiteral(src, pos, line, c);
-      continue;
-    }
     if (IsIdentStart(c)) {
       const std::size_t start = pos;
       while (pos < src.size() && IsIdentChar(src[pos])) ++pos;
@@ -481,20 +390,8 @@ std::optional<std::string> ExtractAssignedVarBeforeMember(
   int bracket = 0;
   int line = 1;
   for (std::size_t i = 0; i < prefix.size();) {
+    if (SkipCppNonCode(prefix, i, line)) continue;
     const char c = prefix[i];
-    if (c == '/' && i + 1 < prefix.size() &&
-        (prefix[i + 1] == '/' || prefix[i + 1] == '*')) {
-      SkipCppWsAndComments(prefix, i, line);
-      continue;
-    }
-    if (IsRawStringPrefix(prefix, i)) {
-      SkipRawStringLiteral(prefix, i, line);
-      continue;
-    }
-    if (c == '"' || c == '\'') {
-      SkipQuotedLiteral(prefix, i, line, c);
-      continue;
-    }
     if (c == '(')
       ++paren;
     else if (c == ')' && paren > 0)
@@ -521,8 +418,8 @@ std::optional<std::string> ExtractAssignedVarBeforeMember(
   std::size_t id_end = lhs.size();
   while (id_end > 0 && IsIdentChar(lhs[id_end - 1])) --id_end;
   const std::string_view ident = lhs.substr(id_end);
-  return IsBareCppIdent(ident) ? std::optional<std::string>(std::string(ident))
-                               : std::nullopt;
+  return IsBareIdent(ident) ? std::optional<std::string>(std::string(ident))
+                            : std::nullopt;
 }
 
 std::optional<std::vector<std::string>> ParseCppStringListArg(
@@ -546,7 +443,7 @@ std::optional<std::vector<std::string>> ParseCppStringListArg(
     if (TrimCppArg(elem).empty()) continue;
     const auto s = ParseCppStringArg(elem, consts);
     if (!s || s->empty()) return std::nullopt;
-    if (std::find(out.begin(), out.end(), *s) == out.end()) out.push_back(*s);
+    AppendUniqueNonEmpty(out, *s);
   }
   return out;
 }
@@ -611,7 +508,7 @@ std::optional<std::string> ResolveCppSetRequirementsTarget(
     var = TrimCppArg(
         var.substr(0, var.size() - std::string_view(".value()").size()));
   }
-  if (IsBareCppIdent(var)) {
+  if (IsBareIdent(var)) {
     const auto it = action_id_vars.find(std::string(var));
     return it != action_id_vars.end() ? std::optional<std::string>(it->second)
                                       : std::nullopt;
@@ -622,20 +519,8 @@ std::optional<std::string> ResolveCppSetRequirementsTarget(
   std::size_t pos = 0;
   int line = call_line;
   while (pos < arg.size()) {
+    if (SkipCppNonCode(arg, pos, line)) continue;
     const char c = arg[pos];
-    if (c == '/' && pos + 1 < arg.size() &&
-        (arg[pos + 1] == '/' || arg[pos + 1] == '*')) {
-      SkipCppWsAndComments(arg, pos, line);
-      continue;
-    }
-    if (IsRawStringPrefix(arg, pos)) {
-      SkipRawStringLiteral(arg, pos, line);
-      continue;
-    }
-    if (c == '"' || c == '\'') {
-      SkipQuotedLiteral(arg, pos, line, c);
-      continue;
-    }
     const bool is_member =
         (c == '.') || (c == '-' && pos + 1 < arg.size() && arg[pos + 1] == '>');
     if (!is_member) {
@@ -676,32 +561,6 @@ bool HasCppActionSourceExtension(const fs::path& p) {
   return !p.stem().string().ends_with("_test");
 }
 
-void CollectCppFilesBounded(const fs::path& dir, int depth,
-                            std::vector<fs::path>& out_files) {
-  if (depth > kMaxCppScanDepth || out_files.size() >= kMaxScannedCppFiles) {
-    return;
-  }
-  struct stat dir_st {};
-  if (::lstat(dir.c_str(), &dir_st) != 0 || !S_ISDIR(dir_st.st_mode)) return;
-
-  std::error_code ec;
-  std::vector<fs::path> entries;
-  for (const auto& entry : fs::directory_iterator(dir, ec)) {
-    entries.push_back(entry.path());
-  }
-  std::sort(entries.begin(), entries.end());
-  for (const fs::path& p : entries) {
-    if (out_files.size() >= kMaxScannedCppFiles) break;
-    struct stat st {};
-    if (::lstat(p.c_str(), &st) != 0 || S_ISLNK(st.st_mode)) continue;
-    if (S_ISDIR(st.st_mode)) {
-      CollectCppFilesBounded(p, depth + 1, out_files);
-    } else if (S_ISREG(st.st_mode) && HasCppActionSourceExtension(p)) {
-      out_files.push_back(p);
-    }
-  }
-}
-
 }  // namespace
 
 void ScanCppSourceForActions(std::string_view src,
@@ -721,19 +580,7 @@ void ScanCppSourceForActions(std::string_view src,
       ++pos;
       continue;
     }
-    if (c == '/' && pos + 1 < src.size() &&
-        (src[pos + 1] == '/' || src[pos + 1] == '*')) {
-      SkipCppWsAndComments(src, pos, line);
-      continue;
-    }
-    if (IsRawStringPrefix(src, pos)) {
-      SkipRawStringLiteral(src, pos, line);
-      continue;
-    }
-    if (c == '"' || c == '\'') {
-      SkipQuotedLiteral(src, pos, line, c);
-      continue;
-    }
+    if (SkipCppNonCode(src, pos, line)) continue;
     if (c == ';' || c == '{' || c == '}') {
       ++pos;
       stmt_start = pos;
@@ -786,24 +633,8 @@ void ScanCppSourceForActions(std::string_view src,
             file_actions);
         const auto reqs = ParseCppStringListArg(args[1], consts);
         if (target && reqs) {
-          bool updated = false;
-          for (LoadedAction& act : file_actions) {
-            if (act.name == *target) {
-              act.requirements = *reqs;
-              act.has_explicit_requirements = true;
-              updated = true;
-              break;
-            }
-          }
-          if (!updated) {
-            for (LoadedAction& act : actions) {
-              if (act.name == *target && !act.has_explicit_requirements) {
-                act.requirements = *reqs;
-                act.has_explicit_requirements = true;
-                break;
-              }
-            }
-          }
+          ApplyExplicitActionRequirements(*target, *reqs, file_actions,
+                                          actions);
         }
         continue;
       }
@@ -830,43 +661,7 @@ void ScanCppSourceForActions(std::string_view src,
     ++pos;
   }
 
-  for (LoadedAction& act : file_actions) {
-    MergeDiscoveredAction(actions, std::move(act));
-  }
-}
-
-void MergeDiscoveredAction(std::vector<LoadedAction>& actions,
-                           LoadedAction incoming) {
-  for (LoadedAction& existing : actions) {
-    if (existing.name != incoming.name) continue;
-    if (existing.summary.empty() || existing.summary == "TOML action") {
-      if (!incoming.summary.empty()) existing.summary = incoming.summary;
-    }
-    if (existing.subsystem.empty() && !incoming.subsystem.empty()) {
-      existing.subsystem = incoming.subsystem;
-    }
-    if (!existing.default_timeout_s.has_value() &&
-        incoming.default_timeout_s.has_value()) {
-      existing.default_timeout_s = incoming.default_timeout_s;
-    }
-    if (!existing.has_explicit_requirements && existing.requirements.empty() &&
-        (incoming.has_explicit_requirements ||
-         !incoming.requirements.empty())) {
-      existing.requirements = incoming.requirements;
-      existing.has_explicit_requirements = incoming.has_explicit_requirements;
-    }
-    if (existing.file_path.empty() && !incoming.file_path.empty()) {
-      existing.file_path = incoming.file_path;
-      existing.line = incoming.line;
-    }
-    if ((incoming.kind == ActionKind::kCpp ||
-         incoming.kind == ActionKind::kPython) &&
-        existing.kind == ActionKind::kManifest) {
-      existing.kind = incoming.kind;
-    }
-    return;
-  }
-  actions.push_back(std::move(incoming));
+  MergeDiscoveredActions(actions, file_actions);
 }
 
 void DiscoverActionManifest(const fs::path& manifest_path,
@@ -930,12 +725,7 @@ void DiscoverActionManifest(const fs::path& manifest_path,
       act.has_explicit_requirements = true;
       for (const json& req : *r_it) {
         if (!req.is_string()) continue;
-        const std::string s = req.get<std::string>();
-        if (!s.empty() &&
-            std::find(act.requirements.begin(), act.requirements.end(), s) ==
-                act.requirements.end()) {
-          act.requirements.push_back(s);
-        }
+        AppendUniqueNonEmpty(act.requirements, req.get<std::string>());
       }
     }
     MergeDiscoveredAction(actions, std::move(act));
@@ -949,32 +739,12 @@ void DiscoverCppActions(const fs::path& robot_dir,
       robot_dir / "main_processor" / "autonomous",
       robot_dir / "autonomous",
   };
-  std::set<fs::path> visited_roots;
-  std::vector<fs::path> files;
-  std::error_code ec;
-  for (const fs::path& root : scan_roots) {
-    struct stat st {};
-    if (::lstat(root.c_str(), &st) != 0 || S_ISLNK(st.st_mode) ||
-        !S_ISDIR(st.st_mode)) {
-      continue;
-    }
-    const fs::path canon = fs::weakly_canonical(root, ec);
-    if (ec || !visited_roots.insert(canon).second) continue;
-    CollectCppFilesBounded(root, 0, files);
-  }
-  std::sort(files.begin(), files.end());
-  for (const fs::path& file : files) {
-    std::string read_err;
-    const auto text =
-        ReadRegularFileBounded(file, kMaxScannedCppFileBytes, read_err);
-    if (!text) {
-      warnings.push_back(file.lexically_relative(robot_dir).generic_string() +
-                         ": skipped C++ action scan (" + read_err + ")");
-      continue;
-    }
-    const std::string rel = file.lexically_relative(robot_dir).generic_string();
-    ScanCppSourceForActions(*text, rel, actions);
-  }
+  const SourceScanConfig config{
+      .language_label = "C++",
+      .accept_file = HasCppActionSourceExtension,
+      .scan_source = ScanCppSourceForActions,
+  };
+  DiscoverSourceActions(robot_dir, scan_roots, config, actions, warnings);
 }
 
 }  // namespace studio::auto_builder::internal

@@ -77,10 +77,6 @@ export interface TuningViewProps {
   onDismissPatch: () => void;
 }
 
-function pillClass(tone: 'good'|'bad'|'warn'|'neutral'): string {
-  return `tuning-pill tuning-pill-${tone}`;
-}
-
 function SaveConfirmDialog({dialog, busy, onConfirm, onCancel}: {
   dialog: SaveDialogState;
   busy: boolean;
@@ -133,6 +129,73 @@ function SaveConfirmDialog({dialog, busy, onConfirm, onCancel}: {
       </button>
     </div>
   </dialog>;
+}
+
+function TuningActionBar({
+  writesEnabled, canWrite, saveTomlSupported, busy, valid, errorSummary,
+  dirty, draftDiffersFromSaved, hasUnappliedLocalEdits,
+  unappliedHint, readonlyText, onApply, onReset, onRequestSaveDialog, onCopyPatch
+}: {
+  writesEnabled: boolean;
+  canWrite: boolean;
+  saveTomlSupported: boolean;
+  busy: boolean;
+  valid: boolean;
+  errorSummary?: string;
+  dirty: boolean;
+  draftDiffersFromSaved: boolean;
+  hasUnappliedLocalEdits: boolean;
+  unappliedHint: string;
+  readonlyText: string;
+  onApply: () => void;
+  onReset: () => void;
+  onRequestSaveDialog: () => void;
+  onCopyPatch: () => void;
+}) {
+  if (!writesEnabled) {
+    return <div className="panel-banner" data-tone="info" role="note">
+      Read-only mode: set <code>allow_disabled_writes = true</code> under <code>[studio]</code> in robot.toml {readonlyText}
+    </div>;
+  }
+  return <div className="tuning-actions">
+    <button
+        type="button"
+        className="primary"
+        disabled={!canWrite || busy || !valid}
+        title={!valid ? errorSummary : undefined}
+        onClick={onApply}>
+      {busy ? 'Applying…' : 'Apply (Disabled Only)'}
+    </button>
+    <button
+        type="button"
+        disabled={!canWrite || busy || (!dirty && !draftDiffersFromSaved)}
+        onClick={onReset}>
+      Reset to Saved
+    </button>
+    {saveTomlSupported ?
+      <button
+          type="button"
+          disabled={!canWrite || busy || !dirty || hasUnappliedLocalEdits}
+          title={hasUnappliedLocalEdits ?
+            'Apply edits before saving to TOML' :
+            !dirty ? 'No unsaved changes to write' : undefined}
+          onClick={onRequestSaveDialog}>
+        Save to TOML
+      </button> :
+      <button
+          type="button"
+          disabled={busy}
+          onClick={onCopyPatch}>
+        Copy TOML Patch
+      </button>}
+    <span className="tuning-actions-hint">
+      {!valid ? errorSummary :
+        hasUnappliedLocalEdits ? unappliedHint :
+        !saveTomlSupported ? 'Read-only bundle: copy patch into your robot repo' :
+        dirty ? 'Applied in RAM; save to persist in TOML' :
+        'Matches saved TOML'}
+    </span>
+  </div>;
 }
 
 function MotorEditor({
@@ -225,19 +288,19 @@ function MotorEditor({
         </div>
       </div>
       <div className="tuning-detail-badges">
-        <span className={pillClass('neutral')}>{motor.controller}</span>
-        {motor.is_follower && <span className={pillClass('neutral')}>FOLLOWER</span>}
-        <span className={pillClass(reconciliation.tone)} title={reconciliation.detail}>
+        <span className="pill" data-tone="neutral">{motor.controller}</span>
+        {motor.is_follower && <span className="pill" data-tone="neutral">FOLLOWER</span>}
+        <span className="pill" data-tone={reconciliation.tone} title={reconciliation.detail}>
           {reconciliation.label}
         </span>
-        <span className={pillClass(showUnsaved ? 'warn' : 'good')}>
+        <span className="pill" data-tone={showUnsaved ? 'warn' : 'good'}>
           {showUnsaved ? 'Unsaved' : 'Saved (TOML)'}
         </span>
       </div>
     </div>
 
     {motor.is_follower &&
-      <div className="tuning-follower-notice" role="note">
+      <div className="panel-banner" data-tone="info" role="note">
         Follower motor — gains are inherited from its leader and cannot be edited directly.
       </div>}
 
@@ -296,49 +359,22 @@ function MotorEditor({
       </table>
     </div>
 
-    {!motor.is_follower && (writesEnabled ?
-      <div className="tuning-actions">
-        <button
-            type="button"
-            className="primary"
-            disabled={!canWrite || busy || !validation.ok}
-            title={!validation.ok ? validation.summary : undefined}
-            onClick={onApply}>
-          {busy ? 'Applying…' : 'Apply (Disabled Only)'}
-        </button>
-        <button
-            type="button"
-            disabled={!canWrite || busy || (!motor.dirty && !draftDiffersFromSaved)}
-            onClick={onReset}>
-          Reset to Saved
-        </button>
-        {saveTomlSupported ?
-          <button
-              type="button"
-              disabled={!canWrite || busy || !motor.dirty || hasUnappliedLocalEdits}
-              title={hasUnappliedLocalEdits ?
-                'Apply edits before saving to TOML' :
-                !motor.dirty ? 'No unsaved changes to write' : undefined}
-              onClick={onRequestSaveDialog}>
-            Save to TOML
-          </button> :
-          <button
-              type="button"
-              disabled={busy}
-              onClick={onCopyPatch}>
-            Copy TOML Patch
-          </button>}
-        <span className="tuning-actions-hint">
-          {!validation.ok ? validation.summary :
-            hasUnappliedLocalEdits ? 'Local edits not yet applied to hardware' :
-            !saveTomlSupported ? 'Read-only bundle: copy patch into your robot repo' :
-            motor.dirty ? 'Applied in RAM; save to persist in TOML' :
-            'Matches saved TOML'}
-        </span>
-      </div> :
-      <div className="tuning-readonly-notice" role="note">
-        Read-only mode: set <code>allow_disabled_writes = true</code> under <code>[studio]</code> in robot.toml to apply tuning changes.
-      </div>)}
+    {!motor.is_follower && <TuningActionBar
+        writesEnabled={writesEnabled}
+        canWrite={canWrite}
+        saveTomlSupported={saveTomlSupported}
+        busy={busy}
+        valid={validation.ok}
+        errorSummary={validation.ok ? undefined : validation.summary}
+        dirty={motor.dirty}
+        draftDiffersFromSaved={draftDiffersFromSaved}
+        hasUnappliedLocalEdits={hasUnappliedLocalEdits}
+        unappliedHint="Local edits not yet applied to hardware"
+        readonlyText="to apply tuning changes."
+        onApply={onApply}
+        onReset={onReset}
+        onRequestSaveDialog={onRequestSaveDialog}
+        onCopyPatch={onCopyPatch}/>}
   </>;
 }
 
@@ -377,7 +413,7 @@ function ParamEditor({
         </div>
       </div>
       <div className="tuning-detail-badges">
-        <span className={pillClass(showUnsaved ? 'warn' : 'good')}>
+        <span className="pill" data-tone={showUnsaved ? 'warn' : 'good'}>
           {showUnsaved ? 'Unsaved' : 'Saved (TOML)'}
         </span>
       </div>
@@ -422,49 +458,22 @@ function ParamEditor({
       </table>
     </div>
 
-    {writesEnabled ?
-      <div className="tuning-actions">
-        <button
-            type="button"
-            className="primary"
-            disabled={!canWrite || busy || !validation.ok}
-            title={!validation.ok ? validation.error : undefined}
-            onClick={onApply}>
-          {busy ? 'Applying…' : 'Apply (Disabled Only)'}
-        </button>
-        <button
-            type="button"
-            disabled={!canWrite || busy || (!param.dirty && !draftDiffersFromSaved)}
-            onClick={onReset}>
-          Reset to Saved
-        </button>
-        {saveTomlSupported ?
-          <button
-              type="button"
-              disabled={!canWrite || busy || !param.dirty || hasUnappliedLocalEdits}
-              title={hasUnappliedLocalEdits ?
-                'Apply edits before saving to TOML' :
-                !param.dirty ? 'No unsaved changes to write' : undefined}
-              onClick={onRequestSaveDialog}>
-            Save to TOML
-          </button> :
-          <button
-              type="button"
-              disabled={busy}
-              onClick={onCopyPatch}>
-            Copy TOML Patch
-          </button>}
-        <span className="tuning-actions-hint">
-          {!validation.ok ? validation.error :
-            hasUnappliedLocalEdits ? 'Local edits not yet applied' :
-            !saveTomlSupported ? 'Read-only bundle: copy patch into your robot repo' :
-            param.dirty ? 'Applied in RAM; save to persist in TOML' :
-            'Matches saved TOML'}
-        </span>
-      </div> :
-      <div className="tuning-readonly-notice" role="note">
-        Read-only mode: set <code>allow_disabled_writes = true</code> under <code>[studio]</code> in robot.toml to tune parameters.
-      </div>}
+    <TuningActionBar
+        writesEnabled={writesEnabled}
+        canWrite={canWrite}
+        saveTomlSupported={saveTomlSupported}
+        busy={busy}
+        valid={validation.ok}
+        errorSummary={validation.ok ? undefined : validation.error}
+        dirty={param.dirty}
+        draftDiffersFromSaved={draftDiffersFromSaved}
+        hasUnappliedLocalEdits={hasUnappliedLocalEdits}
+        unappliedHint="Local edits not yet applied"
+        readonlyText="to tune parameters."
+        onApply={onApply}
+        onReset={onReset}
+        onRequestSaveDialog={onRequestSaveDialog}
+        onCopyPatch={onCopyPatch}/>
   </>;
 }
 
@@ -480,7 +489,7 @@ export function TuningPanelView(props: TuningViewProps) {
 
   if (!bridgeHttpUrl) {
     return <div className="tuning">
-      <div className="tuning-empty-wrap">
+      <div className="panel-empty">
         <EmptyState>
           Connect to a live robot bridge in the header to tune motor PID/MotionMagic gains and subsystem parameters while disabled.
         </EmptyState>
@@ -490,9 +499,9 @@ export function TuningPanelView(props: TuningViewProps) {
 
   if (!data) {
     return <div className="tuning">
-      <div className="tuning-topbar">
+      <div className="panel-topbar">
         <div className="tuning-gate-group" aria-live="polite">
-          <span className={pillClass(offline ? 'bad' : 'neutral')}>
+          <span className="pill" data-tone={offline ? 'bad' : 'neutral'}>
             {offline ? 'OFFLINE' : 'CONNECTING'}
           </span>
           <span className="tuning-gate-detail">
@@ -507,7 +516,7 @@ export function TuningPanelView(props: TuningViewProps) {
           </button>
         </div>
       </div>
-      <div className="tuning-empty-wrap">
+      <div className="panel-empty">
         <EmptyState>
           {loading ? 'Fetching /api/tuning…' :
             (error?.message || 'Tuning endpoint unavailable on this bridge.')}
@@ -531,9 +540,9 @@ export function TuningPanelView(props: TuningViewProps) {
       (motorDraft ?? motorDraftFromEntry(selectedMotor, slot)) : null;
 
   return <div className="tuning">
-    <div className="tuning-topbar">
+    <div className="panel-topbar">
       <div className="tuning-gate-group" aria-live="polite">
-        <span className={`tuning-gate-pill ${pillClass(gate.tone)}`} title={gate.detail}>
+        <span className="pill" data-tone={gate.tone} title={gate.detail}>
           {gate.label}
         </span>
         <span className="tuning-gate-detail">{gate.detail}</span>
@@ -542,7 +551,7 @@ export function TuningPanelView(props: TuningViewProps) {
         <span className="tuning-config-file" title={data.config_path || 'robot.toml'}>
           {configBasename(data.config_path)}
         </span>
-        <span className={pillClass(unsavedCount > 0 ? 'warn' : 'good')}>
+        <span className="pill" data-tone={unsavedCount > 0 ? 'warn' : 'good'}>
           {unsavedCount > 0 ? `${unsavedCount} Unsaved` : 'Saved (TOML)'}
         </span>
         <button type="button" className="tuning-refresh-btn" disabled={loading}
@@ -552,7 +561,7 @@ export function TuningPanelView(props: TuningViewProps) {
       </div>
     </div>
 
-    {error && <div className="tuning-banner tuning-banner-error" role="alert">
+    {error && <div className="panel-banner" data-tone="error" role="alert">
       <span>{error.message}</span>
       {error.needsReload && <div className="tuning-banner-actions">
         <button type="button" onClick={onRefresh}>Reload from disk</button>
@@ -560,12 +569,12 @@ export function TuningPanelView(props: TuningViewProps) {
     </div>}
 
     {!error && notice &&
-      <div className="tuning-banner tuning-banner-note" role="status" aria-live="polite">
+      <div className="panel-banner" data-tone="ok" role="status" aria-live="polite">
         <span>{notice}</span>
       </div>}
 
     {data.motors.length === 0 && data.params.length === 0 ?
-      <div className="tuning-empty-wrap">
+      <div className="panel-empty">
         <EmptyState>
           No tunable TalonFX/TalonFXS motors or numeric subsystem parameters declared in {configBasename(data.config_path)}.
         </EmptyState>

@@ -9,24 +9,6 @@
   padding: 16px;
   overflow: auto;
 }
-.vision > .panel {
-  display: flex;
-  flex-direction: column;
-  border: 1px solid var(--border);
-  background: var(--surface);
-  border-radius: var(--radius-md);
-  overflow: hidden;
-}
-.vision > .panel > .panel-heading h2 {
-  font-size: 12px;
-  font-weight: 500;
-  margin: 0;
-}
-.vision > .panel > .panel-heading > span {
-  font-size: 8px;
-  letter-spacing: 1.2px;
-  color: #738a9e;
-}
 
 /* The camera table scrolls under its own sticky header. */
 .vision .table-scroll {

@@ -49,22 +49,9 @@ inline constexpr int kManifestTimeoutMs = 1500;
 // shedding load with HTTP 503.
 inline constexpr int kMaxInFlightManifests = 4;
 
-// Whether `content_type` has media type `application/json` (ignoring optional
-// `; charset=...` parameters and ASCII case).
-bool IsJsonContentType(std::string_view content_type);
-
 // Extracts the decoded `target` query parameter from `query`, or empty string
 // if absent.
 std::string ExtractManifestTargetQuery(std::string_view query);
-
-// Whether `host` (a request's Host header) names this loopback server:
-// 127.0.0.1, localhost, or [::1] with `port` (or bare name on port 80).
-bool AllowedHost(std::string_view host, std::uint16_t port);
-
-// Access-Control-Allow-Origin for a single loopback Origin header
-// (http://127.0.0.1:<port>, http://localhost:<port>, http://[::1]:<port>),
-// or empty string for any other origin.
-std::string AllowedOrigin(std::string_view origin);
 
 // Serves static files from `root` ("/" and "/auto" map to "/auto.html") using
 // studio::ReadStaticFile with lexical containment (follows Bazel runfiles

@@ -30,6 +30,8 @@ cc_library(
     srcs = [
         "auto_actions_py_scan.cc",
         "auto_actions_scan.cc",
+        "auto_actions_scan_common.cc",
+        "auto_actions_scan_common.h",
         "auto_api.cc",
         "auto_discovery.cc",
         "auto_discovery.h",
@@ -52,6 +54,7 @@ cc_library(
         "//studio/bridge:static_files",
         "//studio/http:files",
         "//studio/http:loopback",
+        "//studio/http:toml_text_util",
         "//talOS/configuration",
         "//talOS/launcher:file_digest",
         "@nlohmann_json//:json",

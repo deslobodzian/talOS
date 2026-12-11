@@ -339,31 +339,37 @@ HttpReply SendHttp(std::uint16_t port, const std::string& method,
 
 // REQ-SAFE-35
 TEST(AutoApiSecurityTest, AllowedHostOriginAndContentTypeGuardLoopback) {
-  EXPECT_TRUE(AllowedHost("127.0.0.1:5806", 5806));
-  EXPECT_TRUE(AllowedHost("localhost:5806", 5806));
-  EXPECT_TRUE(AllowedHost("[::1]:5806", 5806));
-  EXPECT_TRUE(AllowedHost("localhost", 80));
+  EXPECT_TRUE(studio::http::AllowedHost("127.0.0.1:5806", 5806));
+  EXPECT_TRUE(studio::http::AllowedHost("localhost:5806", 5806));
+  EXPECT_TRUE(studio::http::AllowedHost("[::1]:5806", 5806));
+  EXPECT_TRUE(studio::http::AllowedHost("localhost", 80));
 
-  EXPECT_FALSE(AllowedHost("127.0.0.1:5807", 5806));
-  EXPECT_FALSE(AllowedHost("attacker.example:5806", 5806));
-  EXPECT_FALSE(AllowedHost("127.0.0.1:05806", 5806));
-  EXPECT_FALSE(AllowedHost("", 5806));
+  EXPECT_FALSE(studio::http::AllowedHost("127.0.0.1:5807", 5806));
+  EXPECT_FALSE(studio::http::AllowedHost("attacker.example:5806", 5806));
+  EXPECT_FALSE(studio::http::AllowedHost("127.0.0.1:05806", 5806));
+  EXPECT_FALSE(studio::http::AllowedHost("", 5806));
 
-  EXPECT_EQ(AllowedOrigin("http://127.0.0.1:5174"), "http://127.0.0.1:5174");
-  EXPECT_EQ(AllowedOrigin("http://localhost:5800"), "http://localhost:5800");
-  EXPECT_EQ(AllowedOrigin("http://[::1]:5806"), "http://[::1]:5806");
-  EXPECT_TRUE(AllowedOrigin("https://127.0.0.1:5806").empty());
-  EXPECT_TRUE(AllowedOrigin("http://evil.example:5806").empty());
-  EXPECT_TRUE(AllowedOrigin("*").empty());
-  EXPECT_TRUE(AllowedOrigin("null").empty());
+  EXPECT_EQ(studio::http::AllowedOrigin("http://127.0.0.1:5174"),
+            "http://127.0.0.1:5174");
+  EXPECT_EQ(studio::http::AllowedOrigin("http://localhost:5800"),
+            "http://localhost:5800");
+  EXPECT_EQ(studio::http::AllowedOrigin("http://[::1]:5806"),
+            "http://[::1]:5806");
+  EXPECT_TRUE(studio::http::AllowedOrigin("https://127.0.0.1:5806").empty());
+  EXPECT_TRUE(studio::http::AllowedOrigin("http://evil.example:5806").empty());
+  EXPECT_TRUE(studio::http::AllowedOrigin("*").empty());
+  EXPECT_TRUE(studio::http::AllowedOrigin("null").empty());
 
-  EXPECT_TRUE(IsJsonContentType("application/json"));
-  EXPECT_TRUE(IsJsonContentType("APPLICATION/JSON; charset=utf-8"));
-  EXPECT_TRUE(IsJsonContentType(" application/json ; charset=utf-8 "));
-  EXPECT_FALSE(IsJsonContentType(""));
-  EXPECT_FALSE(IsJsonContentType("text/plain"));
-  EXPECT_FALSE(IsJsonContentType("application/x-www-form-urlencoded"));
-  EXPECT_FALSE(IsJsonContentType("application/json+extra"));
+  EXPECT_TRUE(studio::http::IsJsonContentType("application/json"));
+  EXPECT_TRUE(
+      studio::http::IsJsonContentType("APPLICATION/JSON; charset=utf-8"));
+  EXPECT_TRUE(
+      studio::http::IsJsonContentType(" application/json ; charset=utf-8 "));
+  EXPECT_FALSE(studio::http::IsJsonContentType(""));
+  EXPECT_FALSE(studio::http::IsJsonContentType("text/plain"));
+  EXPECT_FALSE(
+      studio::http::IsJsonContentType("application/x-www-form-urlencoded"));
+  EXPECT_FALSE(studio::http::IsJsonContentType("application/json+extra"));
 }
 
 TEST(AutoApiWorkspaceTest, ProjectEvaluateSaveAndValidateRoundTrip) {

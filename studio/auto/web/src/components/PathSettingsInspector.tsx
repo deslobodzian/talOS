@@ -12,6 +12,7 @@ import type {
   EvaluateSuccessResponse,
   SpatialPathSpec,
 } from '../types';
+import {NumberField, parseFiniteInput, TextField} from './FormFields';
 import {IconChevronDown} from './Icons';
 
 export interface PathSettingsInspectorProps {
@@ -36,11 +37,6 @@ const SPEED_CAP_PRESETS = [
 
 const PRESET_MATCH_EPS_MPS = 0.05;
 const CAP_EXCEEDED_EPS_MPS = 0.02;
-
-function parseFinite(raw: string): number | null {
-  const n = Number(raw);
-  return Number.isFinite(n) ? n : null;
-}
 
 export const PathSettingsInspector: React.FC<PathSettingsInspectorProps> = ({
   spec,
@@ -113,7 +109,7 @@ export const PathSettingsInspector: React.FC<PathSettingsInspectorProps> = ({
       onDynamicsOverrideChange(next);
       return;
     }
-    const v = parseFinite(raw);
+    const v = parseFiniteInput(raw);
     if (v !== null && v > 0) {
       (next as Record<string, number>)[key] = v;
       onDynamicsOverrideChange(next);
@@ -166,69 +162,44 @@ export const PathSettingsInspector: React.FC<PathSettingsInspectorProps> = ({
         <span className="item-meta">{spec.waypoints.length} wps</span>
       </div>
 
-      <div className="field-group">
-        <label className="field-label" htmlFor="path-name-input">
-          <span>Path name</span>
-        </label>
-        <input
-          id="path-name-input"
-          className="input mono"
-          type="text"
-          value={spec.name}
-          disabled={isViewerMode}
-          onChange={e => {
-            const nextName = e.target.value;
-            if (nextName.trim()) {
-              onMutateSpec(prev => ({...prev, name: nextName}));
-            }
-          }}
-          data-testid="path-name-input"
-        />
-      </div>
+      <TextField
+        id="path-name-input"
+        label="Path name"
+        value={spec.name}
+        disabled={isViewerMode}
+        onChange={nextName => {
+          if (nextName.trim()) {
+            onMutateSpec(prev => ({...prev, name: nextName}));
+          }
+        }}
+        testId="path-name-input"
+      />
 
       <div className="field-grid-2">
-        <div className="field-group">
-          <label className="field-label" htmlFor="path-max-speed">
-            <span>Max speed</span>
-            <span className="field-unit">m/s</span>
-          </label>
-          <input
-            id="path-max-speed"
-            className="input mono"
-            type="number"
-            step="0.1"
-            min="0.2"
-            value={spec.default_max_speed_mps}
-            disabled={isViewerMode}
-            onChange={e => {
-              const v = parseFinite(e.target.value);
-              if (v !== null && v > 0) {
-                onMutateSpec(prev => ({...prev, default_max_speed_mps: v}));
-              }
-            }}
-          />
-        </div>
-        <div className="field-group">
-          <label className="field-label" htmlFor="path-max-accel">
-            <span>Max accel</span>
-            <span className="field-unit">m/s²</span>
-          </label>
-          <input
-            id="path-max-accel"
-            className="input mono"
-            type="number"
-            step="0.2"
-            min="0.2"
-            value={spec.default_max_accel_mps2}
-            disabled={isViewerMode}
-            onChange={e => {
-              const v = parseFinite(e.target.value);
-              if (v !== null && v > 0) {
-                onMutateSpec(prev => ({...prev, default_max_accel_mps2: v}));
-              }
-            }}
-          />
-        </div>
+        <NumberField
+          id="path-max-speed"
+          label="Max speed"
+          unit="m/s"
+          step="0.1"
+          min="0.2"
+          value={spec.default_max_speed_mps}
+          disabled={isViewerMode}
+          onNumber={v => {
+            if (v > 0) onMutateSpec(prev => ({...prev, default_max_speed_mps: v}));
+          }}
+        />
+        <NumberField
+          id="path-max-accel"
+          label="Max accel"
+          unit="m/s²"
+          step="0.2"
+          min="0.2"
+          value={spec.default_max_accel_mps2}
+          disabled={isViewerMode}
+          onNumber={v => {
+            if (v > 0) onMutateSpec(prev => ({...prev, default_max_accel_mps2: v}));
+          }}
+        />
       </div>
 
       <div className="speed-cap-block" data-testid="hardware-speed-cap">
@@ -278,49 +249,33 @@ export const PathSettingsInspector: React.FC<PathSettingsInspectorProps> = ({
       </div>
 
       <div className="field-grid-2">
-        <div className="field-group">
-          <label className="field-label" htmlFor="path-default-corridor">
-            <span>Corridor</span>
-            <span className="field-unit">m</span>
-          </label>
-          <input
-            id="path-default-corridor"
-            className="input mono"
-            type="number"
-            step="0.05"
-            min="0.05"
-            value={spec.default_corridor_m}
-            disabled={isViewerMode}
-            onChange={e => {
-              const v = parseFinite(e.target.value);
-              if (v !== null && v > 0) {
-                onMutateSpec(prev => ({...prev, default_corridor_m: v}));
-              }
-            }}
-          />
-        </div>
-        <div className="field-group">
-          <label className="field-label" htmlFor="path-sample-spacing">
-            <span>Sample step</span>
-            <span className="field-unit">m</span>
-          </label>
-          <input
-            id="path-sample-spacing"
-            className="input mono"
-            type="number"
-            step="0.01"
-            min="0.01"
-            max="2"
-            value={spec.sample_spacing_m}
-            disabled={isViewerMode}
-            onChange={e => {
-              const v = parseFinite(e.target.value);
-              if (v !== null && v >= 0.01 && v <= 2.0) {
-                onMutateSpec(prev => ({...prev, sample_spacing_m: v}));
-              }
-            }}
-          />
-        </div>
+        <NumberField
+          id="path-default-corridor"
+          label="Corridor"
+          unit="m"
+          step="0.05"
+          min="0.05"
+          value={spec.default_corridor_m}
+          disabled={isViewerMode}
+          onNumber={v => {
+            if (v > 0) onMutateSpec(prev => ({...prev, default_corridor_m: v}));
+          }}
+        />
+        <NumberField
+          id="path-sample-spacing"
+          label="Sample step"
+          unit="m"
+          step="0.01"
+          min="0.01"
+          max="2"
+          value={spec.sample_spacing_m}
+          disabled={isViewerMode}
+          onNumber={v => {
+            if (v >= 0.01 && v <= 2.0) {
+              onMutateSpec(prev => ({...prev, sample_spacing_m: v}));
+            }
+          }}
+        />
       </div>
 
       <details
@@ -353,94 +308,62 @@ export const PathSettingsInspector: React.FC<PathSettingsInspectorProps> = ({
         </summary>
 
         <div className="collapsible-body">
-          <div className="field-group">
-            <label className="field-label" htmlFor="dyn-max-module-speed">
-              <span>Max module speed</span>
-              <span className="field-unit">m/s</span>
-            </label>
-            <input
-              id="dyn-max-module-speed"
-              className="input mono"
-              type="number"
-              step="0.1"
-              min="0.5"
-              placeholder={robotCapMps.toFixed(2)}
-              value={dynamicsOverride.max_module_speed_mps ?? ''}
-              onChange={e => setDynField('max_module_speed_mps', e.target.value)}
-              data-testid="dyn-max-module-speed"
+          <NumberField
+            id="dyn-max-module-speed"
+            label="Max module speed"
+            unit="m/s"
+            step="0.1"
+            min="0.5"
+            placeholder={robotCapMps.toFixed(2)}
+            value={dynamicsOverride.max_module_speed_mps ?? ''}
+            onRawChange={raw => setDynField('max_module_speed_mps', raw)}
+            testId="dyn-max-module-speed"
+          />
+
+          <div className="field-grid-2">
+            <NumberField
+              id="dyn-mass"
+              label="Mass"
+              unit="kg"
+              step="0.5"
+              min="1"
+              placeholder={baseDynamics.mass_kg.toFixed(1)}
+              value={dynamicsOverride.mass_kg ?? ''}
+              onRawChange={raw => setDynField('mass_kg', raw)}
+            />
+            <NumberField
+              id="dyn-mu"
+              label="Traction μ"
+              step="0.05"
+              min="0.2"
+              max="2.5"
+              placeholder={baseDynamics.traction_coefficient.toFixed(2)}
+              value={dynamicsOverride.traction_coefficient ?? ''}
+              onRawChange={raw => setDynField('traction_coefficient', raw)}
             />
           </div>
 
           <div className="field-grid-2">
-            <div className="field-group">
-              <label className="field-label" htmlFor="dyn-mass">
-                <span>Mass</span>
-                <span className="field-unit">kg</span>
-              </label>
-              <input
-                id="dyn-mass"
-                className="input mono"
-                type="number"
-                step="0.5"
-                min="1"
-                placeholder={baseDynamics.mass_kg.toFixed(1)}
-                value={dynamicsOverride.mass_kg ?? ''}
-                onChange={e => setDynField('mass_kg', e.target.value)}
-              />
-            </div>
-            <div className="field-group">
-              <label className="field-label" htmlFor="dyn-mu">
-                <span>Traction μ</span>
-              </label>
-              <input
-                id="dyn-mu"
-                className="input mono"
-                type="number"
-                step="0.05"
-                min="0.2"
-                max="2.5"
-                placeholder={baseDynamics.traction_coefficient.toFixed(2)}
-                value={dynamicsOverride.traction_coefficient ?? ''}
-                onChange={e =>
-                  setDynField('traction_coefficient', e.target.value)
-                }
-              />
-            </div>
-          </div>
-
-          <div className="field-grid-2">
-            <div className="field-group">
-              <label className="field-label" htmlFor="dyn-stator">
-                <span>Stator lim</span>
-                <span className="field-unit">A</span>
-              </label>
-              <input
-                id="dyn-stator"
-                className="input mono"
-                type="number"
-                step="5"
-                min="10"
-                placeholder={baseDynamics.stator_limit_a.toFixed(0)}
-                value={dynamicsOverride.stator_limit_a ?? ''}
-                onChange={e => setDynField('stator_limit_a', e.target.value)}
-              />
-            </div>
-            <div className="field-group">
-              <label className="field-label" htmlFor="dyn-supply">
-                <span>Supply lim</span>
-                <span className="field-unit">A</span>
-              </label>
-              <input
-                id="dyn-supply"
-                className="input mono"
-                type="number"
-                step="5"
-                min="10"
-                placeholder={baseDynamics.supply_limit_a.toFixed(0)}
-                value={dynamicsOverride.supply_limit_a ?? ''}
-                onChange={e => setDynField('supply_limit_a', e.target.value)}
-              />
-            </div>
+            <NumberField
+              id="dyn-stator"
+              label="Stator lim"
+              unit="A"
+              step="5"
+              min="10"
+              placeholder={baseDynamics.stator_limit_a.toFixed(0)}
+              value={dynamicsOverride.stator_limit_a ?? ''}
+              onRawChange={raw => setDynField('stator_limit_a', raw)}
+            />
+            <NumberField
+              id="dyn-supply"
+              label="Supply lim"
+              unit="A"
+              step="5"
+              min="10"
+              placeholder={baseDynamics.supply_limit_a.toFixed(0)}
+              value={dynamicsOverride.supply_limit_a ?? ''}
+              onRawChange={raw => setDynField('supply_limit_a', raw)}
+            />
           </div>
 
           {hasOverride && (

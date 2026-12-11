@@ -901,7 +901,7 @@ Response AutoApi::PostPathRename(std::string_view body) {
 }
 
 Response AutoApi::GetRobotManifest(std::string_view query) {
-  const auto target_opt = internal::QueryParam(query, "target");
+  const auto target_opt = studio::http::QueryParam(query, "target");
   if (!target_opt || target_opt->empty()) {
     return internal::JsonResponse(
         kHttpStatusBadRequest,
