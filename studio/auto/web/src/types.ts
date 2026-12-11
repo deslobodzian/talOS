@@ -1,5 +1,4 @@
-// Exact typed JSON API & `.path.json` v1 contract for `//studio/auto:auto_builder`
-// and the offline `DemoAutoClient` fallback.
+// Exact typed JSON API & `.path.json` v1 contract for `//studio/auto:auto_builder`.
 
 export type Alliance = 'blue' | 'red';
 export type AllianceFlip = 'rotate' | 'mirror';
@@ -274,7 +273,7 @@ export interface EvaluateSuccessResponse {
   requested_vs_actual: RequestedVsActualSummary;
   peak_module_speed_mps?: number;
   hardware_max_module_speed_mps?: number;
-  solver_source: 'cpp' | 'demo_preview';
+  solver_source: 'cpp';
 }
 
 export interface EvaluateErrorResponse {

@@ -239,19 +239,19 @@ export function normalizeManifestTarget(raw: string): string {
 }
 
 export function formatDemoBannerCopy(
-  solverSource: 'cpp' | 'demo_preview' | undefined,
+  solverSource: 'cpp' | undefined,
 ): {lead: string; detail: string} {
   if (solverSource === 'cpp') {
     return {
       lead: 'Demo mode (read-only)',
       detail:
-        '— local C++ physics solver active. Open a robot workspace to save paths and routines.',
+        '— local C++ physics solver active. Run auto_builder with --robot-dir to save paths and routines.',
     };
   }
   return {
-    lead: 'Demo mode — local C++ solver not attached.',
+    lead: 'Demo mode (read-only)',
     detail:
-      'Showing deterministic offline preview; use Export JSON to save files locally.',
+      '— connected to local C++ auto_builder (--demo). Run with --robot-dir to save files to disk.',
   };
 }
 

@@ -891,7 +891,7 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
               ? 'Stale (backend offline)'
               : evaluation?.solver_source === 'cpp'
                 ? 'C++ solver'
-                : 'Demo preview'}
+                : 'Awaiting solver'}
           </span>
         </div>
       </div>

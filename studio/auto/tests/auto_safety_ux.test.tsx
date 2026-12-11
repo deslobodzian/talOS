@@ -13,15 +13,9 @@ import {
   HeaderBar,
   type HeaderBarProps,
 } from '../web/src/components/HeaderBar';
-import {evaluateRoutineOffline} from '../web/src/demo_routine_eval';
-import {
-  createDemoProject,
-  DEMO_DYNAMICS,
-  DEMO_FIELD,
-  evaluatePathOffline,
-} from '../web/src/demo_solver';
 import {resolveAutonomousPeriodS} from '../web/src/path_helpers';
 import type {TelemetryConnectionState} from '../web/src/types';
+import {createMockProject} from './mock_auto_client';
 
 const noop = () => {};
 
@@ -101,83 +95,6 @@ test('HeaderBar displays configured 20.00 s budget and falls back to 15.00 s whe
   assert.ok(!htmlDemo.includes('data-testid="reload-button"'));
 });
 
-// REQ-DEV-14
-test('offline path and routine evaluators honor 20 s budget and fall back to 15 s', () => {
-  const proj20 = {...createDemoProject(), autonomous_period_s: 20.0};
-  const projDefault = {...createDemoProject(), autonomous_period_s: undefined};
-
-  const r18On20 = evaluateRoutineOffline(
-    proj20,
-    {steps: ['wait 18.0']},
-    evaluatePathOffline,
-  );
-  assert.equal(r18On20.ok, true);
-  if (r18On20.ok) {
-    assert.ok(!r18On20.warnings.some(w => w.kind === 'cycle_over_budget'));
-  }
-
-  const r21On20 = evaluateRoutineOffline(
-    proj20,
-    {steps: ['wait 21.0']},
-    evaluatePathOffline,
-  );
-  assert.equal(r21On20.ok, true);
-  if (r21On20.ok) {
-    const warn = r21On20.warnings.find(w => w.kind === 'cycle_over_budget');
-    assert.ok(warn);
-    assert.ok(warn.message.includes('20.00 s'), warn.message);
-  }
-
-  const r18OnDefault = evaluateRoutineOffline(
-    projDefault,
-    {steps: ['wait 18.0']},
-    evaluatePathOffline,
-  );
-  assert.equal(r18OnDefault.ok, true);
-  if (r18OnDefault.ok) {
-    const warn = r18OnDefault.warnings.find(w => w.kind === 'cycle_over_budget');
-    assert.ok(warn);
-    assert.ok(warn.message.includes('15.00 s'), warn.message);
-  }
-
-  const slowSpec = {
-    ...proj20.paths[0].spec,
-    waypoints: [
-      {x_m: 1.5, y_m: 2.0, heading_rad: 0, stop: true, stop_dwell_s: 16.5},
-      {x_m: 3.5, y_m: 2.0, heading_rad: 0, stop: true, stop_dwell_s: 0},
-    ],
-    zones: [],
-    obstacles: [],
-    events: [],
-  };
-  const pDefault = evaluatePathOffline(
-    slowSpec,
-    'blue',
-    DEMO_FIELD,
-    DEMO_DYNAMICS,
-  );
-  assert.equal(pDefault.ok, true);
-  if (pDefault.ok) {
-    const warn = pDefault.warnings.find(w => w.kind === 'cycle_over_budget');
-    assert.ok(warn);
-    assert.ok(warn.message.includes('15.00 s'), warn.message);
-  }
-
-  const p20 = evaluatePathOffline(
-    slowSpec,
-    'blue',
-    DEMO_FIELD,
-    DEMO_DYNAMICS,
-    undefined,
-    'rotate',
-    20.0,
-  );
-  assert.equal(p20.ok, true);
-  if (p20.ok) {
-    assert.ok(!p20.warnings.some(w => w.kind === 'cycle_over_budget'));
-  }
-});
-
 // REQ-SAFE-35, REQ-DEV-14
 test('HttpAutoClient parses 409 disk_conflict, forwards force:true, and posts /api/reload', async () => {
   const seen: {url: string; method?: string; body?: string; contentType?: string}[] = [];
@@ -190,7 +107,7 @@ test('HttpAutoClient parses 409 disk_conflict, forwards force:true, and posts /a
       contentType: headers['Content-Type'],
     });
     if (url.endsWith('/api/reload')) {
-      const proj = {...createDemoProject(), ok: true, autonomous_period_s: 20.0};
+      const proj = {...createMockProject(), ok: true, autonomous_period_s: 20.0};
       return {
         ok: true,
         status: 200,
@@ -234,7 +151,7 @@ test('HttpAutoClient parses 409 disk_conflict, forwards force:true, and posts /a
   };
 
   const client = new HttpAutoClient('http://127.0.0.1:5806', fakeFetch);
-  const spec = createDemoProject().paths[0].spec;
+  const spec = createMockProject().paths[0].spec;
 
   const conflictRes = await client.savePath({
     file_path: 'trajectories/center_cycle.path.json',

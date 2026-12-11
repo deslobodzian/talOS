@@ -1388,6 +1388,25 @@ button.warning-chip:hover {
   padding: var(--space-2) 0;
 }
 
+.offline-notice {
+  max-width: min(100%, 64ch);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.offline-notice-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.offline-notice-body {
+  margin: 0;
+  padding: 0;
+}
+
 .req-actual-summary {
   display: flex;
   flex-direction: column;

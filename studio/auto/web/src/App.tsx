@@ -1,9 +1,10 @@
 // Root application shell for the talOS Autonomous & Spatial Path Builder.
 //
 // Coordinates:
-//   - Initial project load (`HttpAutoClient` -> explicit `DemoAutoClient`
-//     fallback ONLY on static 404; explicit error banner + `reconnectAttempt`
-//     backoff watchdog on backend failure or sudden server restart).
+//   - Initial project load over `HttpAutoClient` against local C++
+//     `//studio/auto:auto_builder` (explicit offline/static-preview instructions
+//     on 404; explicit error banner + `reconnectAttempt` backoff watchdog on
+//     backend failure or sudden server restart).
 //   - Path & routine state via `usePathController` and `useRoutineController`.
 //   - Abortable path/routine evaluation & real-time playback via `useAutoEvaluators`.
 //   - Decoupled `PitTelemetryClient` lifecycle and `< 768px` Viewer mode.
@@ -13,9 +14,12 @@ import {buildActionCatalog} from './action_catalog';
 import {
   type AutoApiClient,
   BackendUnavailableError,
-  createDefaultClients,
+  HttpAutoClient,
 } from './api_client';
-import {DiskConflictBanner} from './components/ConflictBanner';
+import {
+  DiskConflictBanner,
+  OfflineBackendNotice,
+} from './components/ConflictBanner';
 import {
   ConfirmDialog,
   PitOverlayDialog,
@@ -91,17 +95,16 @@ export const App: React.FC<AppProps> = ({
   apiClient: injectedClient,
   telemetryClient: injectedTelemetry,
 }) => {
-  const defaultClients = useMemo(() => createDefaultClients(), []);
+  const defaultHttpClient = useMemo(() => new HttpAutoClient(), []);
+  const activeClient = injectedClient ?? defaultHttpClient;
   const telemetryClient = useMemo(
     () => injectedTelemetry ?? new PitTelemetryClient(),
     [injectedTelemetry],
   );
 
-  const [activeClient, setActiveClient] = useState<AutoApiClient>(
-    () => injectedClient ?? defaultClients.http,
-  );
   const [project, setProject] = useState<ProjectResponse | null>(null);
   const [backendError, setBackendError] = useState<string | null>(null);
+  const [isStaticPreview, setIsStaticPreview] = useState(false);
   const [reconnectAttempt, setReconnectAttempt] = useState(0);
   const [reconnectEpoch, setReconnectEpoch] = useState(0);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -293,6 +296,7 @@ export const App: React.FC<AppProps> = ({
       setSelection(null);
       resetScrubRef.current();
       setBackendError(null);
+      setIsStaticPreview(false);
       setDiskConflict(null);
       setSaveError(null);
       setReconnectAttempt(0);
@@ -373,39 +377,31 @@ export const App: React.FC<AppProps> = ({
   }, [diskConflict, pathCtrl, routineCtrl]);
 
   const loadProject = useCallback(
-    async (clientToUse: AutoApiClient, allowStaticDemoFallback: boolean) => {
+    async (clientToUse: AutoApiClient) => {
       try {
         const loaded = await clientToUse.getProject();
         if (!mountedRef.current) return;
-        setActiveClient(clientToUse);
         applyLoadedProject(loaded);
       } catch (err) {
         if (!mountedRef.current) return;
-        if (
-          allowStaticDemoFallback &&
-          err instanceof BackendUnavailableError &&
-          err.isStaticNotFound
-        ) {
-          const demoProject = await defaultClients.demo.getProject();
-          if (!mountedRef.current) return;
-          setActiveClient(defaultClients.demo);
-          applyLoadedProject(demoProject);
-          return;
-        }
+        const staticNotFound =
+          err instanceof BackendUnavailableError && err.isStaticNotFound;
+        setIsStaticPreview(staticNotFound);
         setBackendError(err instanceof Error ? err.message : String(err));
       }
     },
-    [applyLoadedProject, defaultClients.demo],
+    [applyLoadedProject],
   );
 
   useEffect(() => {
-    void loadProject(injectedClient ?? defaultClients.http, !injectedClient);
-  }, [defaultClients.http, injectedClient, loadProject]);
+    void loadProject(activeClient);
+  }, [activeClient, loadProject]);
 
   // Automatic backend reconnect watchdog driven by explicit `reconnectAttempt`
-  // counter (eliminating identical-string React state no-op).
+  // counter (eliminating identical-string React state no-op). Suppressed in
+  // static preview (HTTP 404) so DevTools is not spammed; Retry triggers load.
   useEffect(() => {
-    if (!backendError) return;
+    if (!backendError || isStaticPreview) return;
     if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
     const delayMs = Math.min(
       RECONNECT_MAX_DELAY_MS,
@@ -413,13 +409,12 @@ export const App: React.FC<AppProps> = ({
     );
     reconnectTimerRef.current = setTimeout(async () => {
       try {
-        const probeClient = injectedClient ?? defaultClients.http;
-        const loaded = await probeClient.getProject();
+        const loaded = await activeClient.getProject();
         if (!mountedRef.current) return;
         setBackendError(null);
+        setIsStaticPreview(false);
         setReconnectAttempt(0);
         if (!project) {
-          setActiveClient(probeClient);
           applyLoadedProject(loaded);
         }
       } catch {
@@ -433,10 +428,10 @@ export const App: React.FC<AppProps> = ({
       }
     };
   }, [
+    activeClient,
     applyLoadedProject,
     backendError,
-    defaultClients.http,
-    injectedClient,
+    isStaticPreview,
     project,
     reconnectAttempt,
   ]);
@@ -600,9 +595,7 @@ export const App: React.FC<AppProps> = ({
               <button
                 type="button"
                 className="btn"
-                onClick={() =>
-                  void loadProject(injectedClient ?? defaultClients.http, false)
-                }
+                onClick={() => void loadProject(activeClient)}
                 data-testid="retry-backend-button"
               >
                 Retry connection
@@ -690,11 +683,17 @@ export const App: React.FC<AppProps> = ({
 
       {!project ? (
         <main className="stage-main" style={{padding: 24}}>
-          <p className="inspector-empty" data-testid="loading-state">
-            {backendError
-              ? 'Waiting for local auto_builder backend to become reachable…'
-              : 'Loading autonomous workspace…'}
-          </p>
+          {backendError ? (
+            <OfflineBackendNotice
+              isStaticPreview={isStaticPreview}
+              error={backendError}
+              onRetry={() => void loadProject(activeClient)}
+            />
+          ) : (
+            <p className="inspector-empty" data-testid="loading-state">
+              Loading autonomous workspace…
+            </p>
+          )}
         </main>
       ) : !pathCtrl.activeSpec ? (
         <main className="stage-main" style={{padding: 24}}>

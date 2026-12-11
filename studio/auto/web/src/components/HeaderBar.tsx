@@ -35,7 +35,7 @@ export interface HeaderBarProps {
   pathName: string;
   filePath: string;
   mode: 'workspace' | 'demo';
-  solverSource?: 'cpp' | 'demo_preview';
+  solverSource?: 'cpp';
   hasProject: boolean;
   hasBackendError: boolean;
   isDirty: boolean;
@@ -218,7 +218,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   );
   const saveDisabled = isSaving || !hasProject || isDemo;
   const saveTitle = isDemo
-    ? 'Demo mode is read-only — attach local auto_builder to save to disk, or use Export JSON in Paths.'
+    ? 'Demo mode is read-only — run auto_builder with --robot-dir to save to disk, or use Export JSON in Paths.'
     : 'Save active path to disk (Ctrl+S)';
 
   return (

@@ -17,6 +17,7 @@ import {buildActionCatalog,
   generateCppActionSnippet,
 } from '../web/src/action_catalog';
 import {
+  AUTO_BUILDER_DEMO_COMMAND,
   BackendUnavailableError,
   HttpAutoClient,
   type FetchLike,
@@ -27,6 +28,7 @@ import {
   findInsertAfterIndex,
   hitTestFieldCanvas,
 } from '../web/src/components/canvas_hit';
+import {OfflineBackendNotice} from '../web/src/components/ConflictBanner';
 import {FieldCanvas} from '../web/src/components/FieldCanvas';
 import {
   HeaderBar,
@@ -48,20 +50,12 @@ import {
 import {TractionStrip} from '../web/src/components/TractionStrip';
 import {WarningsPanel} from '../web/src/components/WarningsPanel';
 import {
-  createDemoProject,
-  DemoAutoClient,
-  DEMO_DYNAMICS,
-  DEMO_FIELD,
-  evaluatePathOffline,
-} from '../web/src/demo_solver';
-import {
   canvasToField,
   computeFieldProjection,
   computeModuleKinematics,
   DEFAULT_ROBOT_FOOTPRINT,
   fieldToCanvas,
   reversePathSpec,
-  sampleAtArcLength,
   sampleAtTime,
   snapAngleRad,
   snapToGrid,
@@ -90,10 +84,8 @@ import {
   sha256Hex,
 } from '../web/src/path_schema';
 import {
-  buildUnifiedDiff,
+  formatRoutineTomlSnippet,
   parseRoutineStep,
-  patchAutonomousTomlPreservingComments,
-  validateAndDiffRoutine,
 } from '../web/src/routine_grammar';
 import {
   evaluateStampEligibility,
@@ -103,6 +95,7 @@ import {
   type WebSocketLike,
 } from '../web/src/telemetry_client';
 import type {
+  EvaluatedSample,
   ProjectResponse,
   SpatialPathSpec,
   TelemetryConnectionState,
@@ -113,6 +106,13 @@ import {
   renameUnsavedPathEntry,
 } from '../web/src/usePathController';
 import {mergeSavedRoutines} from '../web/src/useRoutineController';
+import {
+  createMockPathEvaluation,
+  createMockProject,
+  MOCK_DYNAMICS,
+  MOCK_FIELD,
+  MockAutoClient,
+} from './mock_auto_client';
 
 const noop = () => {};
 
@@ -291,8 +291,8 @@ test('alliance rotate & mirror transforms, snapping, path reversal, and projecti
   ];
   for (const flip of ['rotate', 'mirror'] as const) {
     for (const p of poses) {
-      const red = transformPoseForAlliance(p, 'red', DEMO_FIELD, flip);
-      const back = transformPoseForAlliance(red, 'red', DEMO_FIELD, flip);
+      const red = transformPoseForAlliance(p, 'red', MOCK_FIELD, flip);
+      const back = transformPoseForAlliance(red, 'red', MOCK_FIELD, flip);
       assert.ok(Math.abs(back.x_m - p.x_m) < 1e-9);
       assert.ok(Math.abs(back.y_m - p.y_m) < 1e-9);
       assert.ok(Math.abs(wrapAngleRad(back.yaw_rad - p.yaw_rad)) < 1e-9);
@@ -301,10 +301,10 @@ test('alliance rotate & mirror transforms, snapping, path reversal, and projecti
   const mirrored = transformPoseForAlliance(
     {x_m: 2.0, y_m: 6.0, yaw_rad: 0.4},
     'red',
-    DEMO_FIELD,
+    MOCK_FIELD,
     'mirror',
   );
-  assert.equal(mirrored.x_m, DEMO_FIELD.length_m - 2.0);
+  assert.equal(mirrored.x_m, MOCK_FIELD.length_m - 2.0);
   assert.equal(mirrored.y_m, 6.0);
   assert.ok(Math.abs(mirrored.yaw_rad - wrapAngleRad(Math.PI - 0.4)) < 1e-9);
 
@@ -321,7 +321,7 @@ test('alliance rotate & mirror transforms, snapping, path reversal, and projecti
   assert.equal(findInsertAfterIndex(spec.waypoints, {x_m: 3.2, y_m: 3.2}), 0);
   assert.equal(findInsertAfterIndex(spec.waypoints, {x_m: 6.1, y_m: 3.3}), 1);
 
-  const proj = computeFieldProjection(920, 500, DEMO_FIELD, 1.4, 24, -18);
+  const proj = computeFieldProjection(920, 500, MOCK_FIELD, 1.4, 24, -18);
   const px = fieldToCanvas(6.35, 3.85, proj);
   const fieldBack = canvasToField(px.x, px.y, proj);
   assert.ok(Math.abs(fieldBack.x_m - 6.35) < 1e-9);
@@ -330,234 +330,99 @@ test('alliance rotate & mirror transforms, snapping, path reversal, and projecti
 
 // REQ-DEV-13
 test('sampleAtTime interpolates monotonically and holds stationary during start & interior stop dwells', () => {
-  const dwellSpec: SpatialPathSpec = {
-    version: 1,
-    name: 'dwell_check',
-    sample_spacing_m: 0.2,
-    default_corridor_m: 0.4,
-    default_max_speed_mps: 3.0,
-    default_max_accel_mps2: 3.0,
-    waypoints: [
-      {x_m: 1.0, y_m: 2.0, heading_rad: 0, stop: true, stop_dwell_s: 0.5},
-      {x_m: 4.0, y_m: 2.0, heading_rad: 0, stop: true, stop_dwell_s: 0.6},
-      {x_m: 7.0, y_m: 2.0, heading_rad: 0, stop: true, stop_dwell_s: 0.4},
-    ],
-    zones: [],
-    obstacles: [],
-    events: [],
-  };
-  const res = evaluatePathOffline(dwellSpec, 'blue', DEMO_FIELD, DEMO_DYNAMICS);
-  assert.equal(res.ok, true);
-  if (!res.ok) return;
+  const mkSample = (s_m: number, t_s: number, x_m: number, speed_mps: number): EvaluatedSample => ({
+    s_m, t_s, x_m, y_m: 2.0, heading_rad: 0, curvature_radpm: 0,
+    speed_mps, speed_limit_mps: 3.0, accel_mps2: 0, omega_radps: 0,
+    wheel_grip: [0.2, 0.2, 0.2, 0.2], voltage_v: 12.0,
+  });
+  // Explicit start dwell [0..0.5 s] at x=1, interior stop dwell [1.5..2.1 s] at x=4,
+  // and final dwell [3.1..3.5 s] at x=7.
+  const samples: EvaluatedSample[] = [
+    mkSample(0, 0.0, 1.0, 0),
+    mkSample(0, 0.5, 1.0, 0),
+    mkSample(3, 1.5, 4.0, 0),
+    mkSample(3, 2.1, 4.0, 0),
+    mkSample(6, 3.1, 7.0, 0),
+    mkSample(6, 3.5, 7.0, 0),
+  ];
 
-  // During start dwell (t = 0.25 s < 0.5 s), robot remains at start waypoint with v = 0.
-  const atStartDwell = sampleAtTime(res.samples, 0.25);
+  const atStartDwell = sampleAtTime(samples, 0.25);
   assert.ok(atStartDwell !== null);
-  assert.ok(Math.abs(atStartDwell.x_m - 1.0) < 1e-3);
+  assert.ok(Math.abs(atStartDwell.x_m - 1.0) < 1e-9);
   assert.equal(atStartDwell.speed_mps, 0);
 
-  // Find interior stop sample around x = 4.0 m and confirm robot holds during its 0.6 s dwell.
-  const midStopIdx = res.samples.findIndex(
-    (s, i) => i > 0 && i < res.samples.length - 1 && s.speed_mps === 0,
-  );
-  assert.ok(midStopIdx > 0);
-  const stopSample = res.samples[midStopIdx];
-  const duringMidDwell = sampleAtTime(res.samples, stopSample.t_s - 0.15);
+  const duringMidDwell = sampleAtTime(samples, 1.85);
   assert.ok(duringMidDwell !== null);
-  assert.ok(Math.abs(duringMidDwell.x_m - stopSample.x_m) < 1e-3);
+  assert.ok(Math.abs(duringMidDwell.x_m - 4.0) < 1e-9);
   assert.equal(duringMidDwell.speed_mps, 0);
 
-  // Near end of path, t_s approaches duration_s monotonically.
-  const atEnd = sampleAtTime(res.samples, res.duration_s);
+  const midMotion = sampleAtTime(samples, 1.0);
+  assert.ok(midMotion !== null);
+  assert.ok(Math.abs(midMotion.x_m - 2.5) < 1e-9);
+
+  const atEnd = sampleAtTime(samples, 3.5);
   assert.ok(atEnd !== null);
-  assert.ok(Math.abs(atEnd.x_m - 7.0) < 1e-2);
+  assert.ok(Math.abs(atEnd.x_m - 7.0) < 1e-9);
 });
 
-// REQ-DEV-14, REQ-DEV-15
-test('DemoAutoClient supports Choreo .traj import, routine evaluation, and honest demo_readonly refusals', async () => {
-  const client = new DemoAutoClient();
-  const proj = await client.getProject();
-  assert.equal(proj.mode, 'demo');
-  assert.ok(proj.paths.length >= 2);
-  assert.ok(proj.robot_footprint.modules.length === 4);
-  assert.ok(proj.subsystems.includes('drivetrain'));
+// REQ-DEV-14
+test('OfflineBackendNotice instructs users to launch //studio/auto:auto_builder --demo on static 404 or offline backend', () => {
+  const staticHtml = renderToStaticMarkup(
+    React.createElement(OfflineBackendNotice, {
+      isStaticPreview: true,
+      error: `No local auto_builder API found at /api/project (HTTP 404). Start demo mode with: ${AUTO_BUILDER_DEMO_COMMAND}`,
+      onRetry: noop,
+    }),
+  );
+  assert.ok(staticHtml.includes('data-testid="offline-backend-notice"'), staticHtml);
+  assert.ok(staticHtml.includes('data-static-preview="true"'), staticHtml);
+  assert.ok(staticHtml.includes(AUTO_BUILDER_DEMO_COMMAND), staticHtml);
+  assert.ok(staticHtml.includes('data-testid="offline-retry-button"'), staticHtml);
+  assert.ok(staticHtml.includes('--robot-dir'), staticHtml);
 
-  // Demo default routine must validate with 0 errors.
-  const valRes = await client.validateRoutine({
-    name: proj.routines[0].name,
-    steps: proj.routines[0].steps,
-    start_pose: proj.routines[0].start_pose,
-    allow_unregistered_actions: true,
-  });
-  assert.equal(valRes.ok, true);
-  assert.equal(valRes.errors.length, 0);
-
-  // Routine evaluation computes total duration, segments, step timings, and discontinuities.
-  const rEval = await client.evaluateRoutine({
-    name: 'compound_demo',
-    steps: [
-      'parallel mpcc center_cycle & do launch_piece timeout 1.0',
-      'wait 0.25',
-      'mpcc side_sprint',
-    ],
-    start_pose: {x_m: 1.8, y_m: 4.1, yaw_rad: 0},
-    alliance: 'blue',
-    flip: 'rotate',
-  });
-  assert.equal(rEval.ok, true);
-  if (rEval.ok) {
-    assert.ok(rEval.total_duration_s > 0);
-    assert.equal(rEval.step_timings.length, 3);
-    assert.equal(rEval.step_timings[0].kind, 'parallel');
-    assert.equal(rEval.step_timings[0].branches?.length, 2);
-    assert.equal(rEval.segments.length, 2);
-    // center_cycle ends near (2.1, 2.2), side_sprint starts at (1.7, 6.6) -> discontinuity!
-    assert.ok(rEval.discontinuities.length >= 1);
-    assert.ok(rEval.discontinuities[0].gap_m > 0.25);
-  }
-
-  // Offline Choreo .traj import converts splits & events into editable SpatialPathSpec.
-  const choreoDoc = {
-    name: 'choreo_split_path',
-    version: 1,
-    trajectory: {
-      sampleType: 'Swerve',
-      samples: Array.from({length: 11}, (_, i) => ({
-        t: i * 0.2,
-        x: 1.5 + 0.5 * i,
-        y: 2.0 + 0.3 * Math.sin(0.5 * i),
-        heading: 0.1 * i,
-        vx: i === 0 || i === 5 || i === 10 ? 0 : 2.5,
-        vy: 0,
-        omega: 0,
-      })),
-      splits: [0, 5],
-    },
-    events: [
-      {name: 'intake_on', from: {targetTimestamp: 0.4, offset: {val: 0}}},
-      {name: 'launch_piece', from: {targetTimestamp: 1.6, offset: {val: 0}}},
-    ],
-  };
-  const choreoRes = await client.importChoreo({
-    choreo_json: JSON.stringify(choreoDoc),
-  });
-  assert.equal(choreoRes.ok, true);
-  if (choreoRes.ok) {
-    assert.equal(choreoRes.spec.name, 'choreo_split_path');
-    assert.ok(choreoRes.spec.waypoints.length >= 3);
-    assert.equal(choreoRes.event_count, 2);
-    assert.equal(choreoRes.split_count, 2);
-    assert.equal(choreoRes.source_duration_s, 2.0);
-  }
-
-  // Sharp high-speed hairpin forces dynamic speed clamping and collision detection.
-  const sharp: SpatialPathSpec = {
-    version: 1,
-    name: 'hairpin',
-    sample_spacing_m: 0.08,
-    default_corridor_m: 0.35,
-    default_max_speed_mps: 6.0,
-    default_max_accel_mps2: 8.0,
-    waypoints: [
-      {x_m: 2.0, y_m: 2.0, heading_rad: 0, tangent_rad: 0, tangent_strength: 1.2},
-      {x_m: 4.2, y_m: 2.4, heading_rad: 1.5, tangent_rad: 1.57, tangent_strength: 0.6},
-      {x_m: 2.2, y_m: 2.9, heading_rad: Math.PI, tangent_rad: Math.PI, tangent_strength: 1.2},
-    ],
-    zones: [],
-    obstacles: [{name: 'blocker', x_m: 4.2, y_m: 2.4, radius_m: 0.5}],
-    events: [{name: 'mid', s_m: 2.0, action: 'intake_on'}],
-  };
-  const evalRes = evaluatePathOffline(sharp, 'blue', DEMO_FIELD, DEMO_DYNAMICS);
-  assert.equal(evalRes.ok, true);
-  if (evalRes.ok) {
-    assert.equal(evalRes.solver_source, 'demo_preview');
-    assert.ok(evalRes.requested_vs_actual.clamped_samples > 0);
-    assert.equal(evalRes.obstacles[0].collided, true);
-    assert.ok(sampleAtArcLength(evalRes.samples, evalRes.total_length_m * 0.5) !== null);
-  }
-
-  // Every disk-mutating operation in Demo mode returns honest `demo_readonly`.
-  const saveRes = await client.savePath({
-    file_path: proj.paths[0].file_path,
-    spec: proj.paths[0].spec,
-  });
-  assert.equal(saveRes.ok, false);
-  if (!saveRes.ok) assert.equal(saveRes.code, 'demo_readonly');
-
-  const delRes = await client.deletePath({file_path: proj.paths[0].file_path});
-  assert.equal(delRes.ok, false);
-  if (!delRes.ok) assert.equal(delRes.code, 'demo_readonly');
-
-  const renRes = await client.renamePath({
-    from_file_path: proj.paths[0].file_path,
-    to_file_path: 'trajectories/renamed.path.json',
-  });
-  assert.equal(renRes.ok, false);
-  if (!renRes.ok) assert.equal(renRes.code, 'demo_readonly');
-
-  const saveRoutRes = await client.saveRoutine({
-    name: proj.routines[0].name,
-    steps: proj.routines[0].steps,
-    op: 'upsert',
-  });
-  assert.equal(saveRoutRes.ok, false);
-  if (!saveRoutRes.ok) assert.equal(saveRoutRes.code, 'demo_readonly');
+  const downHtml = renderToStaticMarkup(
+    React.createElement(OfflineBackendNotice, {
+      isStaticPreview: false,
+      error: 'Backend unreachable at /api/project: ECONNREFUSED',
+      onRetry: noop,
+    }),
+  );
+  assert.ok(downHtml.includes('data-static-preview="false"'), downHtml);
+  assert.ok(downHtml.includes('Waiting for local auto_builder backend'), downHtml);
+  assert.ok(downHtml.includes(AUTO_BUILDER_DEMO_COMMAND), downHtml);
 });
 
 // REQ-DEV-15, REQ-RT-06
-test('routine grammar supports do timeout, parallel/deadline/race, stop action|subsystem:source, and unbound warnings', () => {
-  const project = createDemoProject();
-  const ctx = {
-    knownPaths: new Set(project.paths.map(p => p.name)),
-    knownPoses: new Set(project.poses.map(p => p.name)),
-    knownActions: new Set(project.actions.map(a => a.name)),
-    knownSubsystems: new Set(project.subsystems),
-    allowUnregisteredActions: false,
-  };
-
-  const bad = validateAndDiffRoutine(
-    'center_two_cycle',
-    [
-      'mpcc nonexistent_path',
-      'wait 3601',
-      'wait +1.5',
-      'wait 0',
-      'wait -0',
-      'wait 1e-7',
-      'stop Arm-1:teleop',
-      'follow center_cycle split -1',
-      'fly_away now',
-      'parallel mpcc center_cycle',
-      'parallel mpcc center_cycle & drive_to start_center',
-      'deadline parallel do launch_piece & wait 0.5 & wait 1.0',
-      'do launch_piece timeout 0',
-    ],
-    undefined,
-    project.autonomous_toml_path,
-    project.autonomous_toml_text,
-    ctx,
-  );
-  assert.equal(bad.ok, false);
-  assert.equal(bad.errors.length, 13);
+test('routine grammar parser supports do timeout, parallel/deadline/race, stop action|subsystem:source, and rejects malformed steps', () => {
+  const malformedSteps = [
+    'wait 3601',
+    'wait +1.5',
+    'wait 0',
+    'wait -0',
+    'wait 1e-7',
+    'stop Arm-1:teleop',
+    'follow center_cycle split -1',
+    'fly_away now',
+    'parallel mpcc center_cycle',
+    'deadline parallel do launch_piece & wait 0.5 & wait 1.0',
+    'do launch_piece timeout 0',
+  ];
+  for (const step of malformedSteps) {
+    assert.equal(parseRoutineStep(step), null, `expected null for "${step}"`);
+  }
 
   // Valid compound & timeout grammar parity with C++ `routine_grammar.cc`.
-  const grammarParity = validateAndDiffRoutine(
-    'center_two_cycle',
-    [
-      'start intake_on',
-      'parallel mpcc center_cycle & do arm_ready timeout 0.8',
-      'deadline follow side_sprint split 0 & start intake_on',
-      'race do launch_piece timeout 1.5 & wait 2.0',
-      'stop intake_on',
-      'stop drivetrain:auto',
-    ],
-    {x_m: 1.8, y_m: 4.1, yaw_rad: 0},
-    project.autonomous_toml_path,
-    project.autonomous_toml_text,
-    ctx,
-  );
-  assert.equal(grammarParity.ok, true);
-  assert.equal(grammarParity.errors.length, 0);
+  const validSteps = [
+    'start intake_on',
+    'parallel mpcc center_cycle & do arm_ready timeout 0.8',
+    'deadline follow side_sprint split 0 & start intake_on',
+    'race do launch_piece timeout 1.5 & wait 2.0',
+    'stop intake_on',
+    'stop drivetrain:auto',
+  ];
+  for (const step of validSteps) {
+    assert.ok(parseRoutineStep(step) !== null, `expected parsed step for "${step}"`);
+  }
 
   const parsedDo = parseRoutineStep('do launch_piece timeout 1.5');
   assert.equal(parsedDo?.verb, 'do');
@@ -568,27 +433,19 @@ test('routine grammar supports do timeout, parallel/deadline/race, stop action|s
   assert.equal(parsedPar?.verb, 'parallel');
   assert.equal(parsedPar?.branches?.length, 2);
 
-  // allowUnregisteredActions turns unknown actions into warnings rather than errors.
-  const unboundRes = validateAndDiffRoutine(
-    'center_two_cycle',
-    ['do custom_student_action timeout 0.75', 'stop custom_student_action'],
-    undefined,
-    project.autonomous_toml_path,
-    project.autonomous_toml_text,
-    {...ctx, allowUnregisteredActions: true},
-  );
-  assert.equal(unboundRes.ok, true);
-  assert.equal(unboundRes.warnings.length, 2);
-  assert.equal(unboundRes.warnings[0].kind, 'unregistered_action');
+  const parsedStop = parseRoutineStep('stop drivetrain:auto');
+  assert.equal(parsedStop?.verb, 'stop');
+  assert.equal(parsedStop?.target, 'drivetrain');
+  assert.equal(parsedStop?.source, 'auto');
 
-  const patched = patchAutonomousTomlPreservingComments(
-    project.autonomous_toml_text,
-    'center_two_cycle',
-    grammarParity.toml_snippet,
-  );
-  assert.ok(patched.includes('# Comments are preserved verbatim'));
-  const unchangedDiff = buildUnifiedDiff('autonomous.toml', patched, patched);
-  assert.ok(unchangedDiff.includes('no changes against disk'));
+  const snippet = formatRoutineTomlSnippet('center_two_cycle', validSteps, {
+    x_m: 1.8,
+    y_m: 4.1,
+    yaw_rad: 0,
+  });
+  assert.ok(snippet.includes('[subsystem.routine.center_two_cycle]'));
+  assert.ok(snippet.includes('start_x_m = 1.800'));
+  assert.ok(snippet.includes('"stop drivetrain:auto"'));
 });
 
 test('HttpAutoClient routes all endpoints and distinguishes static 404 from 503', async () => {
@@ -603,7 +460,9 @@ test('HttpAutoClient routes all endpoints and distinguishes static 404 from 503'
   await assert.rejects(
     () => c404.getProject(),
     (err: unknown) =>
-      err instanceof BackendUnavailableError && err.isStaticNotFound === true,
+      err instanceof BackendUnavailableError &&
+      err.isStaticNotFound === true &&
+      err.message.includes(AUTO_BUILDER_DEMO_COMMAND),
   );
 
   const fetch503: FetchLike = async () => ({
@@ -706,7 +565,7 @@ test('PitTelemetryClient enforces 500 ms freshness threshold and bounded ring bu
 
 // REQ-DEV-15
 test('action catalog discovers C++/TOML/unbound actions and renders ActionRegistry C++ snippet', () => {
-  const project = createDemoProject();
+  const project = createMockProject();
   project.routines[0].steps.push('parallel do student_score_high & wait 0.2');
   project.paths[0].spec.events.push({
     name: 'pre_spin',
@@ -747,7 +606,7 @@ test('action catalog discovers C++/TOML/unbound actions and renders ActionRegist
 
 // REQ-SAFE-35
 test('SSR renders HeaderBar, WarningsPanel, TractionStrip, LeftRail, RightInspector, and full App', async () => {
-  const project = createDemoProject();
+  const project = createMockProject();
   const spec = structuredClone(project.paths[0].spec);
   spec.waypoints[0].corridor_m = 0.2;
   spec.waypoints[0].provenance = {
@@ -755,11 +614,9 @@ test('SSR renders HeaderBar, WarningsPanel, TractionStrip, LeftRail, RightInspec
     timestamp_iso: '2026-04-01T15:30:00Z',
     pose_std_m: 0.014,
   };
-  const evaluation = evaluatePathOffline(spec, 'blue', DEMO_FIELD, DEMO_DYNAMICS);
-  assert.equal(evaluation.ok, true);
-  if (!evaluation.ok) return;
+  const evaluation = createMockPathEvaluation(spec);
 
-  const client = new DemoAutoClient(project);
+  const client = new MockAutoClient(project);
   const rEval = await client.evaluateRoutine({
     name: project.routines[0].name,
     steps: project.routines[0].steps,
@@ -991,19 +848,7 @@ test('bare TOML routine naming, lowercase path stems, and clearing stop_dwell_s 
   assert.equal(sanitizeIdentifier('...', 'fallback'), 'fallback');
   assert.equal(parseRoutineStep('wait\n1.0'), null);
 
-  const project = createDemoProject();
-  const dottedVal = validateAndDiffRoutine(
-    'evil.dotted', ['wait 0.5'], undefined,
-    project.autonomous_toml_path, project.autonomous_toml_text,
-    {
-      knownPaths: new Set(project.paths.map(p => p.name)),
-      knownPoses: new Set(project.poses.map(p => p.name)),
-      knownActions: new Set(project.actions.map(a => a.name)),
-      knownSubsystems: new Set(project.subsystems),
-    },
-  );
-  assert.equal(dottedVal.ok, false);
-  assert.ok(dottedVal.errors.some(e => e.step_index === -1));
+  const project = createMockProject();
 
   assert.equal(sanitizePathStem('Score-Left.2.path.json'), 'score_left_2');
   assert.equal(sanitizePathStem('123__Bad__'), 'bad');
@@ -1042,9 +887,7 @@ test('event markers remain stably sorted and hit-test to exact spec.events indic
     {name: 'trigger_score', s_m: 3.5, action: 'launch_piece'},
     {name: 'early_intake', s_m: 0.0, action: 'intake_on'},
   ];
-  const evaluation = evaluatePathOffline(spec, 'blue', DEMO_FIELD, DEMO_DYNAMICS);
-  assert.equal(evaluation.ok, true);
-  if (!evaluation.ok) return;
+  const evaluation = createMockPathEvaluation(spec);
   assert.equal(evaluation.markers[0].name, 'early_intake');
   assert.equal(evaluation.markers[1].name, 'trigger_score');
 
@@ -1054,7 +897,7 @@ test('event markers remain stably sorted and hit-test to exact spec.events indic
   assert.equal(resolved[1].specIndex, 1);
   assert.equal(resolved[1].name, 'early_intake');
 
-  const proj = computeFieldProjection(920, 500, DEMO_FIELD);
+  const proj = computeFieldProjection(920, 500, MOCK_FIELD);
   const earlyPx = fieldToCanvas(resolved[1].x_m, resolved[1].y_m, proj);
   // Move W1 slightly away from s=0 so waypoint hit doesn't shadow event hit.
   const hitSpec: SpatialPathSpec = {
@@ -1067,7 +910,7 @@ test('event markers remain stably sorted and hit-test to exact spec.events indic
     px: earlyPx.x, py: earlyPx.y,
     displayPt: {x_m: resolved[1].x_m, y_m: resolved[1].y_m},
     proj, spec: hitSpec, evaluation, alliance: 'blue', flip: 'rotate',
-    field: DEMO_FIELD, selection: null, isViewerMode: false,
+    field: MOCK_FIELD, selection: null, isViewerMode: false,
   });
   assert.equal(hit.kind, 'event');
   if (hit.kind === 'event') assert.equal(hit.index, 1);
@@ -1104,7 +947,7 @@ test('routine save preserves other unsaved routines and path rename never silent
   assert.deepEqual(renamed.routines[1].steps, rBEdited.steps);
 
   // Unsaved path renames purely in-memory with lowercase stem and rejects collisions.
-  const project = createDemoProject();
+  const project = createMockProject();
   const unsavedSpec = validSpec();
   const paths = [
     ...project.paths,
@@ -1153,11 +996,9 @@ test('routine save preserves other unsaved routines and path rename never silent
 
 // REQ-SAFE-35, REQ-DEV-14 — Bugs #6 & #8: stale visual indicators on backend loss & honest Demo banner.
 test('stale evaluation indicators appear when backend is offline and Demo banner reflects solver_source', () => {
-  const project = createDemoProject();
+  const project = createMockProject();
   const spec = project.paths[0].spec;
-  const evaluation = evaluatePathOffline(spec, 'blue', DEMO_FIELD, DEMO_DYNAMICS);
-  assert.equal(evaluation.ok, true);
-  if (!evaluation.ok) return;
+  const evaluation = createMockPathEvaluation(spec);
 
   const staleHeader = renderToStaticMarkup(
     React.createElement(
@@ -1187,13 +1028,15 @@ test('stale evaluation indicators appear when backend is offline and Demo banner
   assert.ok(cppDemo.detail.includes('local C++ physics solver active'));
   assert.ok(!cppDemo.detail.includes('offline preview'));
 
-  const previewDemo = formatDemoBannerCopy('demo_preview');
-  assert.ok(previewDemo.lead.includes('local C++ solver not attached'));
+  const pendingDemo = formatDemoBannerCopy(undefined);
+  assert.ok(pendingDemo.lead.includes('Demo mode (read-only)'));
+  assert.ok(pendingDemo.detail.includes('auto_builder (--demo)'));
+  assert.ok(!pendingDemo.detail.includes('offline preview'));
 });
 
 // REQ-DEV-15 — Bug #7: StepInspector never unmounts #step-target, swaps defaults on verb change, supports compound timeout/split.
 test('StepInspector keeps #step-target mounted when cleared, switches defaults cleanly, and edits compound timeout/split', () => {
-  const project = createDemoProject();
+  const project = createMockProject();
   const ctx = {
     paths: project.paths,
     poses: project.poses,
@@ -1254,7 +1097,7 @@ test('StepInspector keeps #step-target mounted when cleared, switches defaults c
 
 // REQ-DEV-15 — Bug #9: actionless markers, step-syntax event parsing, subsystem exclusion, clean C++ snippets.
 test('event markers handle empty informational action, step syntax, and stop subsystem without false Unbound', () => {
-  const project = createDemoProject();
+  const project = createMockProject();
   assert.equal(extractActionFromEvent('', project.subsystems), null);
   assert.equal(extractActionFromEvent('start intake_on', project.subsystems), 'intake_on');
   assert.equal(
@@ -1315,7 +1158,7 @@ test('manifest normalization, path validation signature, Header Save TOML disabl
   assert.equal(normalizeManifestTarget('https://[::1]:5800/telemetry'), '[::1]:5800');
   assert.equal(normalizeManifestTarget('10.0.0.2:5800'), '10.0.0.2:5800');
 
-  const project = createDemoProject();
+  const project = createMockProject();
   const sig1 = computePathsValidationSignature(project.paths);
   const sig2 = computePathsValidationSignature([
     ...project.paths,
@@ -1354,7 +1197,7 @@ test('manifest normalization, path validation signature, Header Save TOML disabl
 
   const viewerCanvasHtml = renderToStaticMarkup(
     React.createElement(FieldCanvas, {
-      field: DEMO_FIELD, spec: project.paths[0].spec, evaluation: null,
+      field: MOCK_FIELD, spec: project.paths[0].spec, evaluation: null,
       routineEval: null, robotFootprint: DEFAULT_ROBOT_FOOTPRINT, apriltags: [],
       alliance: 'blue', flip: 'rotate', theme: 'light', tool: 'select',
       selection: null, scrubS: 0, isPlaying: false, playbackSpeed: 1,
@@ -1392,24 +1235,21 @@ test('swerve module kinematics and FRC year field presets align accurately', () 
   assert.ok(Math.abs(spin.angles_rad[1] - Math.PI / 4) < 1e-6);
   assert.ok(Math.abs(spin.angles_rad[2] + (3 * Math.PI) / 4) < 1e-6);
   assert.ok(Math.abs(spin.angles_rad[3] + Math.PI / 4) < 1e-6);
-  // Offline demo solver populates module_angles_rad & TractionStrip displays them.
-  const proj = createDemoProject();
-  const ev = evaluatePathOffline(proj.paths[0].spec, 'blue', DEMO_FIELD, DEMO_DYNAMICS);
-  assert.equal(ev.ok, true);
-  if (ev.ok) {
-    assert.ok(ev.samples[0].module_angles_rad?.length === 4);
-    const stripHtml = renderToStaticMarkup(
-      React.createElement(TractionStrip, {
-        evaluation: ev,
-        events: proj.paths[0].spec.events,
-        scrubS: ev.total_length_m * 0.5,
-        scrubT: ev.duration_s * 0.5,
-        theme: 'light',
-        onScrubSChange: () => {},
-      }),
-    );
-    assert.ok(stripHtml.includes('data-testid="strip-module-angles"'));
-  }
+  // TractionStrip renders module_angles_rad when populated by solver.
+  const proj = createMockProject();
+  const ev = createMockPathEvaluation(proj.paths[0].spec);
+  assert.ok(ev.samples[0].module_angles_rad?.length === 4);
+  const stripHtml = renderToStaticMarkup(
+    React.createElement(TractionStrip, {
+      evaluation: ev,
+      events: proj.paths[0].spec.events,
+      scrubS: ev.total_length_m * 0.5,
+      scrubT: ev.duration_s * 0.5,
+      theme: 'light',
+      onScrubSChange: () => {},
+    }),
+  );
+  assert.ok(stripHtml.includes('data-testid="strip-module-angles"'));
   // FRC year presets cover 2022-2026 and match field dimensions cleanly.
   assert.deepEqual(
     FRC_FIELD_PRESETS.map(p => p.year),
@@ -1423,23 +1263,16 @@ test('swerve module kinematics and FRC year field presets align accurately', () 
 
 // REQ-DEV-13, REQ-DEV-14: hardware module speed limits, collapsible override, centered header & decluttered rails.
 test('hardware speed limits, dynamics override parity, header 3-col layout, and collapsed inspector defaults', () => {
-  assert.equal(DEMO_DYNAMICS.motor_type, 'kraken_x60');
-  assert.equal(DEMO_DYNAMICS.max_wheel_rps, 0);
-  assert.ok((DEMO_DYNAMICS.max_module_speed_mps ?? 0) > 4.0);
+  assert.equal(MOCK_DYNAMICS.motor_type, 'kraken_x60');
+  assert.equal(MOCK_DYNAMICS.max_wheel_rps, 0);
+  assert.ok((MOCK_DYNAMICS.max_module_speed_mps ?? 0) > 4.0);
 
-  const proj = createDemoProject();
-  const baseEv = evaluatePathOffline(proj.paths[0].spec, 'blue', DEMO_FIELD, DEMO_DYNAMICS);
-  assert.equal(baseEv.ok, true);
-  if (!baseEv.ok) return;
+  const proj = createMockProject();
+  const baseEv = createMockPathEvaluation(proj.paths[0].spec);
   assert.ok((baseEv.peak_module_speed_mps ?? 0) > 0);
   assert.ok((baseEv.hardware_max_module_speed_mps ?? 0) > 4.0);
 
-  const cappedEv = evaluatePathOffline(
-    proj.paths[0].spec, 'blue', DEMO_FIELD, DEMO_DYNAMICS,
-    {max_module_speed_mps: 2.2},
-  );
-  assert.equal(cappedEv.ok, true);
-  if (!cappedEv.ok) return;
+  const cappedEv = createMockPathEvaluation(proj.paths[0].spec, 2.2);
   assert.equal(cappedEv.hardware_max_module_speed_mps, 2.2);
   assert.ok(cappedEv.requested_vs_actual.max_actual_speed_mps <= 2.201);
 
@@ -1464,7 +1297,7 @@ test('hardware speed limits, dynamics override parity, header 3-col layout, and 
       RightInspector,
       makeInspectorProps(proj, proj.paths[0].spec, {
         evaluation: baseEv,
-        baseDynamics: {...DEMO_DYNAMICS, auto_max_linear_mps: 3.8},
+        baseDynamics: {...MOCK_DYNAMICS, auto_max_linear_mps: 3.8},
         dynamicsOverride: {},
       }),
     ),

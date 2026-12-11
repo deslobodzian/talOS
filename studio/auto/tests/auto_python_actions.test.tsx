@@ -16,15 +16,16 @@ import {
 } from '../web/src/action_catalog';
 import {ActionsTab, filterActionCatalog} from '../web/src/components/ActionsTab';
 import {RightInspector} from '../web/src/components/RightInspector';
+import {RoutineTab} from '../web/src/components/RoutineTab';
 import {StepInspector} from '../web/src/components/StepInspector';
-import {createDemoProject, DemoAutoClient} from '../web/src/demo_solver';
-import type {ActionSummary} from '../web/src/types';
+import type {ActionSummary, RoutineValidateResponse} from '../web/src/types';
+import {createMockProject} from './mock_auto_client';
 
 const noop = () => {};
 
 // REQ-OPS-51
 test('Python ActionKind badges, requirements tags, and kind filtering render cleanly in ActionsTab', () => {
-  const project = createDemoProject();
+  const project = createMockProject();
   const pyAction: ActionSummary = {
     name: 'py_intake_run',
     kind: 'python',
@@ -130,7 +131,7 @@ test('generatePythonActionSnippet emits valid escaped talos.DynamicActionSpec co
 
 // REQ-OPS-51
 test('RightInspector and StepInspector surface Python badges, requirements tags, and Python snippet option', () => {
-  const project = createDemoProject();
+  const project = createMockProject();
   const pyAction: ActionSummary = {
     name: 'py_elevator_up',
     kind: 'python',
@@ -227,9 +228,10 @@ test('RightInspector and StepInspector surface Python badges, requirements tags,
 });
 
 // REQ-OPS-51
-test('DemoAutoClient.validateRoutine detects compound requirement conflicts and passes disjoint branches', async () => {
-  const project = createDemoProject();
-  project.actions.push(
+test('StepInspector and RoutineTab surface server requirement_conflict errors and block TOML save', () => {
+  const project = createMockProject();
+  const actions: ActionSummary[] = [
+    ...project.actions,
     {
       name: 'py_arm_score',
       kind: 'python',
@@ -246,38 +248,79 @@ test('DemoAutoClient.validateRoutine detects compound requirement conflicts and 
       summary: 'Stow elevator',
       requirements: ['elevator', 'superstructure'],
     },
-    {
-      name: 'py_drive_lock',
-      kind: 'python',
-      subsystem: 'drivetrain',
-      source: 'auto',
-      summary: 'Lock wheels',
-      requirements: ['drivetrain'],
-    },
+  ];
+  const validation: RoutineValidateResponse = {
+    ok: false,
+    errors: [
+      {
+        step_index: 0,
+        kind: 'requirement_conflict',
+        subsystem: 'superstructure',
+        actions: ['py_arm_score', 'py_elev_stow'],
+        message:
+          'parallel step 1: actions "py_arm_score" and "py_elev_stow" conflict on required subsystem "superstructure"',
+      },
+    ],
+    warnings: [],
+    toml_snippet: '',
+    unified_diff: '',
+  };
+
+  const stepHtml = renderToStaticMarkup(
+    React.createElement(StepInspector, {
+      stepIndex: 0,
+      rawStep: 'parallel do py_arm_score & do py_elev_stow',
+      routineValidation: validation,
+      routineEval: null,
+      paths: project.paths,
+      poses: project.poses,
+      actions,
+      subsystems: project.subsystems,
+      onUpdateStep: noop,
+    }),
   );
-  const client = new DemoAutoClient(project);
+  assert.ok(stepHtml.includes('role="alert"'), stepHtml);
+  assert.ok(stepHtml.includes('superstructure'), stepHtml);
 
-  const conflictRes = await client.validateRoutine({
-    name: 'center_two_cycle',
-    steps: [
-      'parallel do py_arm_score & do py_elev_stow',
-      'race do intake_on & do intake_off',
-      'deadline mpcc center_cycle & do py_drive_lock',
-    ],
-  });
-  assert.equal(conflictRes.ok, false);
-  assert.equal(conflictRes.errors.length, 3);
-  assert.equal(conflictRes.errors[0].subsystem, 'superstructure');
-  assert.equal(conflictRes.errors[1].subsystem, 'intake');
-  assert.equal(conflictRes.errors[2].subsystem, 'drivetrain');
-
-  const disjointRes = await client.validateRoutine({
-    name: 'center_two_cycle',
-    steps: [
-      'parallel mpcc center_cycle & do py_arm_score & do intake_on',
-      'deadline do py_elev_stow & do launch_piece',
-    ],
-  });
-  assert.equal(disjointRes.ok, true);
-  assert.equal(disjointRes.errors.length, 0);
+  const routineHtml = renderToStaticMarkup(
+    React.createElement(RoutineTab, {
+      routines: [
+        {
+          name: 'conflict_auto',
+          steps: ['parallel do py_arm_score & do py_elev_stow'],
+        },
+      ],
+      activeRoutineIndex: 0,
+      isRoutineDirty: true,
+      isDemo: false,
+      routineValidation: validation,
+      routineEval: null,
+      paths: project.paths,
+      activePathIndex: 0,
+      poses: project.poses,
+      actions,
+      subsystems: project.subsystems,
+      selection: {kind: 'step', index: 0},
+      onSelectRoutine: noop,
+      onCreateRoutine: noop,
+      onDuplicateRoutine: noop,
+      onRenameRoutine: noop,
+      onDeleteRoutine: noop,
+      onSaveRoutine: noop,
+      onUpdateStartPose: noop,
+      onMatchFirstPathStart: noop,
+      onSelectStep: noop,
+      onReorderStep: noop,
+      onAddStep: noop,
+      onRequestDeleteStep: noop,
+    }),
+  );
+  assert.ok(routineHtml.includes('1 err'), routineHtml);
+  assert.ok(routineHtml.includes('superstructure'), routineHtml);
+  assert.ok(
+    /disabled=""[^>]*data-testid="save-routine-button"|data-testid="save-routine-button"[^>]*disabled/.test(
+      routineHtml,
+    ),
+    routineHtml,
+  );
 });

@@ -3,6 +3,7 @@
 // reload authoritative state from disk, or explicitly overwrite disk with force.
 
 import React from 'react';
+import {AUTO_BUILDER_DEMO_COMMAND} from '../api_client';
 import type {DiskConflictDetail} from '../types';
 import {IconAlert} from './Icons';
 
@@ -76,3 +77,50 @@ export const DiskConflictBanner: React.FC<DiskConflictBannerProps> = ({
     </div>
   );
 };
+
+export interface OfflineBackendNoticeProps {
+  isStaticPreview: boolean;
+  error: string;
+  onRetry: () => void;
+}
+
+export const OfflineBackendNotice: React.FC<OfflineBackendNoticeProps> = ({
+  isStaticPreview,
+  error,
+  onRetry,
+}) => (
+  <section
+    className="offline-notice"
+    role="status"
+    data-testid="offline-backend-notice"
+    data-static-preview={isStaticPreview ? 'true' : 'false'}
+  >
+    <h2 className="offline-notice-title">
+      {isStaticPreview
+        ? 'Auto Builder backend not attached (static preview)'
+        : 'Waiting for local auto_builder backend'}
+    </h2>
+    <p className="inspector-empty offline-notice-body" data-testid="loading-state">
+      {isStaticPreview
+        ? 'Physics solving, Choreo import, and routine validation run in the local C++ auto_builder server. Start demo mode locally:'
+        : 'Waiting for local auto_builder backend to become reachable… Start demo mode or a robot workspace locally:'}
+    </p>
+    <pre className="code-block" data-testid="demo-server-command">
+      {AUTO_BUILDER_DEMO_COMMAND}
+    </pre>
+    <p className="inspector-hint">
+      For an editable robot workspace, pass <code>--robot-dir &lt;path&gt;</code>{' '}
+      instead of <code>--demo</code>. {error}
+    </p>
+    <div className="btn-row">
+      <button
+        type="button"
+        className="btn btn-primary"
+        onClick={onRetry}
+        data-testid="offline-retry-button"
+      >
+        Retry connection
+      </button>
+    </div>
+  </section>
+);

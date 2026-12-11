@@ -1,8 +1,7 @@
 // Decoupled HTTP transport for `//studio/auto:auto_builder` with clean abort
 // handling, structured error classification, and explicit distinction between
-// "no backend mounted (static preview -> Demo mode)" vs "backend unreachable".
+// "no backend mounted (static preview)" vs "backend unreachable".
 
-import {DemoAutoClient} from './demo_solver';
 import type {
   EvaluateRequest,
   EvaluateResponse,
@@ -59,6 +58,9 @@ export interface AutoApiClient {
     signal?: AbortSignal,
   ): Promise<RobotManifestResponse>;
 }
+
+export const AUTO_BUILDER_DEMO_COMMAND =
+  'bazel run //studio/auto:auto_builder -- --demo';
 
 export class BackendUnavailableError extends Error {
   readonly status: number | null;
@@ -134,7 +136,7 @@ export class HttpAutoClient implements AutoApiClient {
     if (res.status === 404 && !isJson) {
       throw new BackendUnavailableError(
         endpoint,
-        `No local auto_builder API found at ${endpoint} (HTTP 404)`,
+        `No local auto_builder API found at ${endpoint} (HTTP 404). Start demo mode with: ${AUTO_BUILDER_DEMO_COMMAND}`,
         404,
         true,
       );
@@ -150,20 +152,28 @@ export class HttpAutoClient implements AutoApiClient {
       } catch {
         // ignore read error
       }
+      const isStatic404 = res.status === 404;
+      const hint = isStatic404
+        ? `. Start demo mode with: ${AUTO_BUILDER_DEMO_COMMAND}`
+        : '';
       throw new BackendUnavailableError(
         endpoint,
-        `Backend returned HTTP ${res.status} for ${endpoint}${bodyMsg ? `: ${bodyMsg}` : ''}`,
+        `Backend returned HTTP ${res.status} for ${endpoint}${bodyMsg ? `: ${bodyMsg}` : ''}${hint}`,
         res.status,
-        res.status === 404,
+        isStatic404,
       );
     }
 
     if (!isJson) {
+      const isStaticHtml = res.status === 200 || res.status === 404;
+      const hint = isStaticHtml
+        ? `. Start demo mode with: ${AUTO_BUILDER_DEMO_COMMAND}`
+        : '';
       throw new BackendUnavailableError(
         endpoint,
-        `Unexpected non-JSON response (${res.status}) from ${endpoint}`,
+        `Unexpected non-JSON response (${res.status}) from ${endpoint}${hint}`,
         res.status,
-        res.status === 200 || res.status === 404,
+        isStaticHtml,
       );
     }
 
@@ -282,14 +292,4 @@ export class HttpAutoClient implements AutoApiClient {
       {method: 'GET', signal},
     );
   }
-}
-
-export function createDefaultClients(baseUrl = ''): {
-  http: HttpAutoClient;
-  demo: DemoAutoClient;
-} {
-  return {
-    http: new HttpAutoClient(baseUrl),
-    demo: new DemoAutoClient(),
-  };
 }
