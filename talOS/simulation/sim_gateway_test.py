@@ -1277,6 +1277,104 @@ class SimGatewayStartup(unittest.TestCase):
                 self.assertTrue(any(r != 0.0 for r in gyro_rates),
                                 f"expected nonzero gyro noise: {gyro_rates[:10]}")
 
+    # REQ-DEV-05
+    def test_resting_supply_voltage_ideal_and_physics_fault_recovery(self):
+        """Both default ideal `SimBackend` and `PhysicsSimBackend` emit a
+        healthy resting supply voltage >= 12 V with brownout false, and
+        `PhysicsSimBackend` drops to the exact `supply_voltage` fault voltage
+        during an active fault interval and recovers >= 12 V afterward."""
+        nominal_floor_v = 12.0
+        fault_voltage_v = 6.0
+        state_type = 20
+        health_fmt = "<?d?"
+
+        def sample_health(config, extra_args, env, *, max_packets):
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+                receiver.bind(("127.0.0.1", 0))
+                receiver.settimeout(0.1)
+                gateway_port, _ = udp_ports()
+                with subprocess.Popen(
+                        [str(binary()), "--config", str(config),
+                         "--port", str(gateway_port),
+                         "--remote-port", str(receiver.getsockname()[1]),
+                         *extra_args],
+                        env=env,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        text=True) as proc:
+                    samples = []
+                    try:
+                        for _ in range(max_packets):
+                            try:
+                                packet = receiver.recv(4096)
+                            except socket.timeout:
+                                if proc.poll() is not None:
+                                    break
+                                continue
+                            if struct.unpack_from("<H", packet, 12)[0] != state_type:
+                                continue
+                            motors, sensors = struct.unpack_from(
+                                "<BB", packet, STATE_COUNTS_OFFSET)
+                            self.assertEqual((motors, sensors), (1, 0))
+                            health_off = (FRAME_HEADER_BYTES + STATE_BASE_BYTES
+                                          + MOTOR_SAMPLE_BYTES * motors
+                                          + SENSOR_SAMPLE_BYTES * sensors)
+                            samples.append(
+                                struct.unpack_from(health_fmt, packet, health_off))
+                        stdout, stderr = proc.communicate(timeout=5)
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.communicate()
+                    self.assertEqual(proc.returncode, 0, stdout + stderr)
+                    return samples
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "robot.toml"
+            config.write_text(
+                '[robot]\nname = "resting_supply_test"\nperiod_us = 5000\n'
+                'command_timeout_us = 100000\n'
+                'controller_address = "127.0.0.1"\n'
+                '[subsystems.test.motors.drive]\ncan_id = 1\n',
+                encoding="utf-8")
+            env = _isolated_env(self, tmp)
+
+            # 1. Default ideal SimBackend emits valid, non-brownout resting >= 12 V.
+            ideal = sample_health(
+                config, ["--duration-s", "0.25"], env, max_packets=150)
+            self.assertGreaterEqual(len(ideal), 5)
+            for valid, battery_v, brownout in ideal:
+                self.assertTrue(valid)
+                self.assertGreaterEqual(battery_v, nominal_floor_v)
+                self.assertFalse(brownout)
+
+            # 2. PhysicsSimBackend rests >= 12 V, drops to 6 V during fault,
+            #    and recovers >= 12 V once the fault interval ends.
+            physics = sample_health(
+                config,
+                ["--physics", "--fault-schedule",
+                 f"0.08:0.22:supply_voltage:all:{fault_voltage_v}",
+                 "--duration-s", "0.45"],
+                env,
+                max_packets=400)
+            self.assertGreaterEqual(len(physics), 20)
+            before = None
+            during = None
+            after = None
+            for valid, battery_v, brownout in physics:
+                self.assertTrue(valid)
+                if before is None:
+                    before = battery_v
+                    self.assertGreaterEqual(before, nominal_floor_v)
+                    self.assertFalse(brownout)
+                elif during is None and abs(battery_v - fault_voltage_v) < 1e-6:
+                    during = battery_v
+                elif during is not None and battery_v >= nominal_floor_v:
+                    after = battery_v
+                    self.assertFalse(brownout)
+            self.assertIsNotNone(before, "never observed initial resting supply")
+            self.assertEqual(during, fault_voltage_v)
+            self.assertIsNotNone(after, "supply never recovered after fault ended")
+
 
 if __name__ == "__main__":
     unittest.main()

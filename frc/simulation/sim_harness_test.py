@@ -723,5 +723,161 @@ class ShmAndWorkspaceTest(unittest.TestCase):
                 sim_harness.assert_realtime(self, "all ok", no_bridge)
 
 
+# REQ-DEV-05
+class SimSessionTest(unittest.TestCase):
+
+    def test_sim_session_lifecycle_poll_dump_and_success_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "robot.toml"
+            config.write_text("[robot]\n", encoding="utf-8")
+            out_root = root / "out"
+            out_root.mkdir()
+
+            now = [0.0]
+
+            def fake_clock() -> float:
+                return now[0]
+
+            class FakeProc:
+                pid = 424242
+
+                def __init__(self, cmd, cwd, env, stdout, stderr, start_new_session, text):
+                    self.cmd = cmd
+                    self.cwd = Path(cwd)
+                    self.env = env
+                    self.start_new_session = start_new_session
+                    self.returncode = None
+                    self._polls = 0
+                    stdout.write("launcher started\n")
+                    stdout.flush()
+
+                def poll(self):
+                    return self.returncode
+
+                def send_signal(self, sig):
+                    self.last_signal = sig
+
+                def wait(self, timeout=None):
+                    self.returncode = 0
+                    return 0
+
+            created_proc: list[FakeProc] = []
+
+            def fake_popen(cmd, **kwargs):
+                proc = FakeProc(cmd, **kwargs)
+                created_proc.append(proc)
+                return proc
+
+            def fake_sleep(dt: float) -> None:
+                now[0] += dt
+                # Materialize manifest on the first sleep tick.
+                session_dir = created_proc[0].cwd / "sessions" / "sess-001"
+                session_dir.mkdir(parents=True, exist_ok=True)
+                (session_dir / "manifest.json").write_text(
+                    json.dumps(
+                        {
+                            "nodes": [
+                                {"name": "sim_gateway", "pid": 999},
+                                {"name": "drivetrain", "pid": 1000},
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+            dump_result = mock.Mock(
+                stdout='{"topic": "/hw/request/drivetrain", "now_ms": 12.5}\n',
+                returncode=0,
+            )
+
+            with mock.patch.object(
+                sim_harness.subprocess, "Popen", side_effect=fake_popen
+            ), mock.patch.object(
+                sim_harness.subprocess, "run", return_value=dump_result
+            ) as mock_run, mock.patch.object(
+                sim_harness, "remove_autonomous_progress"
+            ) as mock_rm_prog:
+                with sim_harness.SimSession(
+                    config,
+                    duration_s=5.0,
+                    gateway_args=("--physics",),
+                    launcher_binary=root / "launcher",
+                    log_dump_binary=root / "log_dump",
+                    output_root=out_root,
+                    stage_bazel_bin=False,
+                    ports=(15000, 15001),
+                    clock=fake_clock,
+                    sleep=fake_sleep,
+                ) as session:
+                    tmp_dir = session.tmp_dir
+                    self.assertIsNotNone(tmp_dir)
+                    manifest_path, manifest = session.wait_for_manifest(timeout_s=5.0)
+                    self.assertEqual(manifest_path.name, "manifest.json")
+                    self.assertIn("sim_gateway", session.read_nodes())
+                    self.assertEqual(len(manifest["nodes"]), 2)
+                    self.assertEqual(session.stop(timeout_s=5.0), 0)
+                    rows = session.dump_jsonl(
+                        nodes=("drivetrain",),
+                        topics=("/hw/request/drivetrain",),
+                        save_to=tmp_dir / "out.jsonl",
+                    )
+                    self.assertEqual(len(rows), 1)
+                    self.assertEqual(rows[0]["topic"], "/hw/request/drivetrain")
+                    session.mark_success()
+
+                self.assertFalse(tmp_dir.exists())
+                mock_rm_prog.assert_called_once_with(session.shm_namespace)
+                self.assertIn("--sim-gateway-arg", created_proc[0].cmd)
+                self.assertIn("--physics", created_proc[0].cmd)
+                self.assertTrue(created_proc[0].start_new_session)
+                mock_run.assert_called_once()
+
+    def test_sim_session_kills_process_group_and_retains_artifacts_on_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "robot.toml"
+            config.write_text("[robot]\n", encoding="utf-8")
+            out_root = root / "out"
+            out_root.mkdir()
+
+            class HangingProc:
+                pid = 515151
+                returncode = None
+
+                def poll(self):
+                    return self.returncode
+
+                def wait(self, timeout=None):
+                    self.returncode = -9
+                    return -9
+
+            hanging = HangingProc()
+            retained_dir: Path | None = None
+            with mock.patch.object(
+                sim_harness.subprocess, "Popen", return_value=hanging
+            ), mock.patch.object(
+                sim_harness.os, "killpg"
+            ) as mock_killpg, mock.patch.object(
+                sim_harness, "remove_autonomous_progress"
+            ) as mock_rm_prog:
+                with self.assertRaisesRegex(RuntimeError, "boom"):
+                    with sim_harness.SimSession(
+                        config,
+                        duration_s=5.0,
+                        launcher_binary=root / "launcher",
+                        output_root=out_root,
+                        stage_bazel_bin=False,
+                        ports=(15002, 15003),
+                    ) as session:
+                        retained_dir = session.tmp_dir
+                        raise RuntimeError("boom")
+
+                mock_killpg.assert_called_once_with(515151, sim_harness.signal.SIGKILL)
+                mock_rm_prog.assert_called_once()
+                self.assertIsNotNone(retained_dir)
+                self.assertTrue(retained_dir.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

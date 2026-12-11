@@ -335,3 +335,25 @@ cc_test(
         "@googletest//:gtest_main",
     ],
 )
+
+cc_test(
+    name = "auto_coordinator_lifecycle_test",
+    size = "small",
+    srcs = ["auto_coordinator_lifecycle_test.cc"],
+    deps = [
+        ":action",
+        ":auto_coordinator",
+        ":autonomous_test_support",
+        ":messages",
+        ":progress",
+        "//talOS/devices",
+        "//talOS/devices:testing",
+        "//talOS/driver_station",
+        "//talOS/msgs:geometry",
+        "//talOS/node",
+        "//talOS/node:testing",
+        "//talOS/process:test_support",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
