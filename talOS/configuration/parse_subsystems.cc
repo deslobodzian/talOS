@@ -516,7 +516,8 @@ void ParseStudioSection(const toml::table& root, RobotConfig& result) {
   for (auto&& [k, v] : *studio) {
     if (k.str() != "bridge" && k.str() != "webroot" && k.str() != "http_port" &&
         k.str() != "topic" && k.str() != "pose_topic" &&
-        k.str() != "max_clients" && k.str() != "dashboard") {
+        k.str() != "max_clients" && k.str() != "dashboard" &&
+        k.str() != "allow_disabled_writes") {
       throw std::invalid_argument("[studio] unknown key '" +
                                   std::string(k.str()) + "'");
     }
@@ -542,6 +543,14 @@ void ParseStudioSection(const toml::table& root, RobotConfig& result) {
   if (studio->contains("dashboard")) {
     s.dashboard = ReadNonEmpty(*studio, "dashboard", "", "[studio]");
     RequireStudioDashboard("config", s.dashboard);
+  }
+  if (studio->contains("allow_disabled_writes")) {
+    const auto allow = (*studio)["allow_disabled_writes"].value_exact<bool>();
+    if (!allow) {
+      throw std::invalid_argument(
+          "[studio] field 'allow_disabled_writes' must be a boolean");
+    }
+    s.allow_disabled_writes = *allow;
   }
 }
 

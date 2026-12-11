@@ -7,6 +7,7 @@
 import {channelDisplay, type Snapshot} from '../core';
 import {alertLevelName, type ActiveAlert, type LatchedAlert} from '../data/alerts';
 import {type PointM, PX_PER_M, wholeFieldViewport} from '../panels/field/geometry';
+import {type AutoSelectorViewState, isInteractiveAutoState, renderAutoSelectorControls} from './auto_selector';
 import {type DriveModel, type DriveSummary, type Link, STALE_MS, STATE_AGE_CHANNEL, type SummaryNode} from './feed';
 import type {Cell, CheckItem, Layout, Widget} from './layout';
 
@@ -62,9 +63,10 @@ function heading(w: Widget): string {
 // (main.ts, outOfView below) with how many rows are out of view.
 const LISTS = new Set(['subsystems', 'checks', 'alerts']);
 
-function shell(w: Widget, stale: boolean, body: string, extra = ''): string {
+function shell(w: Widget, stale: boolean, body: string, extra = '',
+               extraClass = ''): string {
   const {column, row, width, height} = w.at;
-  return `<section class="w w-${esc(w.kind)}${stale ? ' stale' : ''}" ` +
+  return `<section class="w w-${esc(w.kind)}${extraClass ? ` ${extraClass}` : ''}${stale ? ' stale' : ''}" ` +
       `style="grid-column:${column + 1} / span ${width};grid-row:${row + 1} / span ${height}">` +
       `<header><h2>${esc(heading(w))}</h2>${extra}` +
       (LISTS.has(w.kind) ? '<span class="out-of-view"></span>' : '') +
@@ -122,15 +124,33 @@ function powerWidget(s: Snapshot|null, w: Widget&{kind: 'power'}): string {
 }
 
 // The routine's name from the dictionary's labels for its index (REQ-OPS-38),
-// its number when the index is out of range.
-function routineWidget(s: Snapshot|null, c: Readonly<Record<string, string>>): string {
+// its number when the index is out of range. When opt-in disabled writes are
+// enabled (`autoState` interactive), renders touch-friendly selector controls
+// below the active readout; when read-only, markup is byte-for-byte unchanged.
+function routineWidget(s: Snapshot|null, c: Readonly<Record<string, string>>,
+                       autoState: AutoSelectorViewState|null = null,
+                       now = 0): string {
   const index = read(s, c.channel);
-  const name = index === null ? ABSENT :
-      index.labelled          ? esc(index.text) :
-                                `routine #${esc(index.text)}`;
+  const interactive = isInteractiveAutoState(autoState);
+  let name = index === null ? ABSENT :
+      index.labelled        ? esc(index.text) :
+                              `routine #${esc(index.text)}`;
+  if (interactive && index === null && autoState?.response?.active_fresh) {
+    const activeIdx = autoState.response.active_index;
+    const match = autoState.response.routines.find(r => r.index === activeIdx);
+    name = match ? esc(match.name) : `routine #${activeIdx}`;
+  }
   const phase = c.phase ? read(s, c.phase) : null;
+  if (!interactive) {
+    return `<div class="big routine">${name}</div>` +
+        (c.phase ? `<div class="row small">phase ${phase ? esc(phase.text) : ABSENT}</div>` : '');
+  }
+  const phaseText = phase ? esc(phase.text) :
+      (autoState?.response?.phase ? esc(autoState.response.phase) : ABSENT);
+  const snapshotIndex = index !== null && Number.isInteger(index.value) ? index.value : null;
   return `<div class="big routine">${name}</div>` +
-      (c.phase ? `<div class="row small">phase ${phase ? esc(phase.text) : ABSENT}</div>` : '');
+      (c.phase ? `<div class="row small auto-phase">phase ${phaseText}</div>` : '') +
+      renderAutoSelectorControls(autoState, snapshotIndex, now);
 }
 
 function alertItem(a: ActiveAlert, meta: string): string {
@@ -403,13 +423,18 @@ function checksWidget(s: Snapshot|null, w: Widget&{kind: 'checks'}): string {
 }
 
 // One widget's markup: a <section> in its cell of the grid.
-export function renderWidget(w: Widget, model: DriveModel, now: number): string {
+export function renderWidget(w: Widget, model: DriveModel, now: number,
+                             autoState: AutoSelectorViewState|null = null): string {
   const s = model.latest;
   const stale = !model.fresh(now);
   switch (w.kind) {
     case 'match': return shell(w, stale, matchWidget(s, w.channels));
     case 'power': return shell(w, stale, powerWidget(s, w));
-    case 'routine': return shell(w, stale, routineWidget(s, w.channels));
+    case 'routine': {
+      const interactive = isInteractiveAutoState(autoState);
+      return shell(w, stale, routineWidget(s, w.channels, autoState, now), '',
+                   interactive ? 'has-selector' : '');
+    }
     case 'alerts': return shell(w, stale, alertsWidget(model));
     case 'subsystems': {
       const summary = model.summary;
@@ -483,9 +508,10 @@ function renderRefusalBanner(reason: string): string {
 // Each grid cell's markup, in order, for Painter (main.ts) and renderWidgets.
 // When the layout has no widgets (the minimal layout served in refusal mode),
 // draws a full-grid LAUNCH REFUSED banner while refused.
-export function renderGridWidgets(layout: Layout, model: DriveModel, now: number): string[] {
+export function renderGridWidgets(layout: Layout, model: DriveModel, now: number,
+                                  autoState: AutoSelectorViewState|null = null): string[] {
   if (layout.widgets.length > 0)
-    return layout.widgets.map(w => renderWidget(w, model, now));
+    return layout.widgets.map(w => renderWidget(w, model, now, autoState));
   const status = model.status(now);
   if (status.link === 'refused') return [renderRefusalBanner(status.text)];
   return ['<section class="w" style="grid-column:1 / -1;grid-row:1 / -1">' +
@@ -494,8 +520,9 @@ export function renderGridWidgets(layout: Layout, model: DriveModel, now: number
 }
 
 // The widgets, for the grid element (gridStyle sizes it).
-export function renderWidgets(layout: Layout, model: DriveModel, now: number): string {
-  return renderGridWidgets(layout, model, now).join('');
+export function renderWidgets(layout: Layout, model: DriveModel, now: number,
+                              autoState: AutoSelectorViewState|null = null): string {
+  return renderGridWidgets(layout, model, now, autoState).join('');
 }
 
 export function gridStyle(layout: Layout): string {
@@ -511,6 +538,9 @@ export interface Surface<E> {
   // clear), so a widget drawing fault never hides the link status line.
   drawError(html: string): void;
   create(html: string): E;
+  // Optional in-place patch hook (e.g. interactive Auto Selector) so widgets
+  // with focused inputs update without destroying DOM nodes on 100 ms paints.
+  patch?(previous: E, nextHtml: string): boolean;
   // Puts `next` at `index` of the grid, in place of `previous` if any.
   put(index: number, next: E, previous: E|undefined): void;
   // Removes a trailing or replaced layout's element from the grid.
@@ -596,6 +626,10 @@ export class Painter<E> {
       nextWidgets.forEach((html, i) => {
         if (html === this.markup[i]) return;
         const previous = this.elements[i];
+        if (previous !== undefined && this.surface.patch?.(previous, html)) {
+          this.markup[i] = html;
+          return;
+        }
         const top = previous === undefined ? 0 : this.surface.scrollTop(previous);
         const element = this.surface.create(html);
         this.surface.put(i, element, previous);
@@ -786,7 +820,8 @@ export function renderShell(layout: Layout, status = '', grid = ''): string {
 }
 
 // The whole page as one frame draws it.
-export function renderDashboard(layout: Layout, model: DriveModel, now: number): string {
+export function renderDashboard(layout: Layout, model: DriveModel, now: number,
+                                autoState: AutoSelectorViewState|null = null): string {
   return renderShell(layout, renderStatus(model, now, layout.skipped),
-                     renderWidgets(layout, model, now));
+                     renderWidgets(layout, model, now, autoState));
 }

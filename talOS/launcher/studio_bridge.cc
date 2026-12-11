@@ -8,6 +8,7 @@
 #include <charconv>
 #include <csignal>
 #include <cstddef>
+#include <filesystem>
 #include <iostream>
 #include <optional>
 #include <string_view>
@@ -99,6 +100,31 @@ StudioBridge::StudioBridge(std::size_t index, const NodeSpec& spec,
     if (!options.output_dir.empty()) {
       args_.push_back("--sim-scene");
       args_.push_back(options.output_dir + "/" + std::string{kSimSceneFile});
+    }
+  }
+  if (robot_config.studio.allow_disabled_writes) {
+    args_.push_back("--allow-disabled-writes");
+    if (options.bundle_dir.empty() && !options.config_path.empty()) {
+      const std::filesystem::path config_path{options.config_path};
+      const std::filesystem::path parent = config_path.has_parent_path()
+                                               ? config_path.parent_path()
+                                               : std::filesystem::path{"."};
+      std::error_code ec;
+      const auto abs_parent =
+          std::filesystem::absolute(parent, ec).lexically_normal();
+      const bool has_bundle_manifest =
+          !ec && (std::filesystem::exists(abs_parent / kBundleManifest, ec) ||
+                  std::filesystem::exists(
+                      abs_parent.parent_path() / kBundleManifest, ec));
+      ec.clear();
+      if (!has_bundle_manifest &&
+          std::filesystem::is_regular_file(config_path, ec) && !ec &&
+          !std::filesystem::is_symlink(config_path, ec) && !ec &&
+          ::access(config_path.c_str(), W_OK) == 0 &&
+          ::access(abs_parent.c_str(), W_OK) == 0) {
+        args_.push_back("--config-write-root");
+        args_.push_back(abs_parent.string());
+      }
     }
   }
   proc.log_path.clear();

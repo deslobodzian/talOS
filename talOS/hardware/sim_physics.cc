@@ -50,6 +50,11 @@ PhysicsSimBackend::PhysicsSimBackend(PhysicsOptions options)
   sensor_driver_.fill(-1);
 }
 
+bool PhysicsSimBackend::ApplyMotorTuning(const MotorTuningRequest& request,
+                                         MotorTuningAck& out_ack) {
+  return ApplyTuningToConfig(config_, request, out_ack);
+}
+
 void PhysicsSimBackend::SetLocalMotorTypes(const Config& local) {
   local_motor_types_.clear();
   for (const auto& m : local.motors) {

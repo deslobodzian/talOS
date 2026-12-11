@@ -24,6 +24,7 @@
 #include "frc/trajectory/spatial_path.h"
 #include "frc/trajectory/swerve_dynamics.h"
 #include "nlohmann/json.hpp"
+#include "studio/auto/auto_actions_py_scan.h"
 #include "studio/auto/auto_actions_scan.h"
 #include "studio/auto/auto_api.h"
 #include "studio/auto/auto_http_util.h"
@@ -632,35 +633,43 @@ void InitDemoWorkspace(WorkspaceState& state) {
   };
   state.actions = {
       {"intake_on",
-       "toml",
+       ActionKind::kToml,
        "intake",
        "auto",
        "Run intake roller at capture speed",
        std::nullopt,
        {},
+       false,
+       {},
        0},
       {"intake_off",
-       "toml",
+       ActionKind::kToml,
        "intake",
        "auto",
        "Coast intake roller to neutral",
        std::nullopt,
        {},
+       false,
+       {},
        0},
       {"arm_ready",
-       "toml",
+       ActionKind::kToml,
        "arm",
        "auto",
        "Move arm to launch elevation",
        kDemoArmTimeout_s,
        {},
+       false,
+       {},
        0},
       {"launch_piece",
-       "cpp",
+       ActionKind::kCpp,
        "launcher",
        "auto",
        "Spin flywheel and feed piece",
        kDemoLaunchTimeout_s,
+       {},
+       false,
        {},
        0},
   };
@@ -791,6 +800,19 @@ void LoadDiskWorkspace(WorkspaceState& state) {
     }
   }
   DiscoverCppActions(action_scan_root, state.actions, state.load_warnings);
+  std::vector<std::string> py_node_targets;
+  if (const auto* subs_tbl = cfg.toml_data["subsystems"].as_table()) {
+    for (const auto& [_, sval] : *subs_tbl) {
+      if (const auto* stbl = sval.as_table()) {
+        if (const auto node = (*stbl)["node"].value<std::string>();
+            node && !node->empty()) {
+          py_node_targets.push_back(*node);
+        }
+      }
+    }
+  }
+  DiscoverPythonActions(action_scan_root, py_node_targets, state.actions,
+                        state.load_warnings);
 
   if (const auto layout_path =
           FindVisionLayoutPath(cfg, state.config_dir, subsystem_files)) {

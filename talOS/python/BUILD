@@ -295,6 +295,22 @@ py_test(
 )
 
 py_test(
+    name = "tuning_test",
+    size = "small",
+    srcs = ["tuning_test.py"],
+    legacy_create_init = False,
+    # ctypes cannot initialize sanitizer runtimes inside the Python host.
+    tags = [
+        "no_asan",
+        "no_tsan",
+    ],
+    deps = [
+        ":testing",
+        "//talOS/msgs:tuning_py",
+    ],
+)
+
+py_test(
     name = "fms_and_stubs_test",
     size = "small",
     srcs = ["fms_and_stubs_test.py"],

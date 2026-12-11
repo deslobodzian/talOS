@@ -931,5 +931,141 @@ TEST(LauncherEdgeTest,
   }
 }
 
+// REQ-SAFE-35, REQ-SAFE-49: StudioBridge passes --allow-disabled-writes ONLY
+// when [studio].allow_disabled_writes = true, and passes --config-write-root
+// ONLY for a writable regular non-symlink config outside a bundle.
+TEST(LauncherEdgeTest, StudioBridgeDisabledWritesFlagsRespectConfigAndBundles) {
+  namespace fs = std::filesystem;
+  const fs::path root{TempPath("studio_disabled_writes_flags")};
+  fs::remove_all(root);
+  fs::create_directories(root / "normal");
+  fs::create_directories(root / "bundle");
+  fs::create_directories(root / "out");
+
+  const auto run_and_capture_args = [&](const std::string& tag,
+                                        bool allow_writes,
+                                        const fs::path& cfg_path,
+                                        const std::string& bundle_dir) {
+    const fs::path args_file = root / ("args_" + tag + ".txt");
+    const fs::path done_fifo = root / ("done_" + tag + ".fifo");
+    ::unlink(done_fifo.c_str());
+    EXPECT_EQ(::mkfifo(done_fifo.c_str(), 0600), 0);
+
+    const std::string bin = WriteDescribingStub(
+        "studio_dw_args_" + tag, "studio_bridge",
+        "//studio/bridge:studio_bridge", {},
+        "printf '%s\\n' \"$@\" > \"" + args_file.string() +
+            "\"\nprintf 'done\\n' > \"" + done_fifo.string() + "\"\nexit 0\n");
+
+    config::RobotConfig robot_config =
+        config::ParseRobotConfig(WriteFixtureToml("studio_dw_" + tag));
+    robot_config.studio.allow_disabled_writes = allow_writes;
+
+    LauncherOptions options;
+    options.session_id = GenerateSessionId();
+    options.output_dir = (root / "out").string();
+    options.config_path = cfg_path.string();
+    options.bundle_dir = bundle_dir;
+    options.studio_http_port = 0;
+
+    NodeSpec spec;
+    spec.name = std::string{kStudioBridgeName};
+    spec.target = "//studio/bridge:studio_bridge";
+    spec.binary_path = bin;
+    spec.critical = false;
+    spec.studio_bridge = true;
+
+    NodeProcessInfo proc;
+    proc.name = spec.name;
+    proc.target = spec.target;
+    proc.critical = false;
+    proc.studio_bridge = true;
+    proc.binary_path = spec.binary_path;
+
+    NodeDescription desc;
+    desc.roster_name = spec.name;
+    desc.target = spec.target;
+    desc.answered = true;
+
+    testing::SteppedClock clock;
+    clock.Freeze();
+    ChildOutput output;
+    StudioBridge bridge{0,       spec,
+                        proc,    robot_config,
+                        options, RestartLimits{0, 60000ms},
+                        {desc},  (root / "out" / "graph.json").string(),
+                        output};
+    bridge.Start(proc, clock.clock());
+    EXPECT_GT(proc.pid, 0);
+
+    std::string line;
+    EXPECT_TRUE(ReadLineFromFifo(done_fifo.string(), line, kHangMs));
+    bridge.Finish(proc, /*stop_requested=*/true);
+    output.Stop();
+    ::unlink(done_fifo.c_str());
+
+    std::vector<std::string> captured;
+    std::ifstream in(args_file);
+    std::string arg;
+    while (std::getline(in, arg)) captured.push_back(arg);
+    return captured;
+  };
+
+  const fs::path normal_cfg = root / "normal" / "robot.toml";
+  {
+    std::ofstream out(normal_cfg);
+    out << "[robot]\nperiod_us = 10000\n";
+  }
+  const fs::path symlink_cfg = root / "normal" / "link_robot.toml";
+  fs::create_symlink(normal_cfg, symlink_cfg);
+
+  const fs::path bundle_cfg = root / "bundle" / "robot.toml";
+  {
+    std::ofstream out(bundle_cfg);
+    out << "[robot]\nperiod_us = 10000\n";
+    std::ofstream manifest(root / "bundle" / kBundleManifest);
+    manifest << "version = 1\n";
+  }
+
+  const auto has_arg = [](const std::vector<std::string>& args,
+                          std::string_view flag) {
+    return std::find(args.begin(), args.end(), flag) != args.end();
+  };
+
+  // Default read-only: omits both flags.
+  const auto ro_args = run_and_capture_args("ro", false, normal_cfg, "");
+  EXPECT_FALSE(has_arg(ro_args, "--allow-disabled-writes"));
+  EXPECT_FALSE(has_arg(ro_args, "--config-write-root"));
+
+  // Opt-in writable regular file outside bundle: passes both flags.
+  const auto rw_args = run_and_capture_args("rw", true, normal_cfg, "");
+  EXPECT_TRUE(has_arg(rw_args, "--allow-disabled-writes"));
+  const auto root_it =
+      std::find(rw_args.begin(), rw_args.end(), "--config-write-root");
+  ASSERT_NE(root_it, rw_args.end());
+  ASSERT_NE(root_it + 1, rw_args.end());
+  EXPECT_EQ(fs::path{*(root_it + 1)},
+            fs::absolute(normal_cfg.parent_path()).lexically_normal());
+
+  // Opt-in with explicit --bundle: passes --allow-disabled-writes, omits root.
+  const auto bundle_dir_args =
+      run_and_capture_args("bundle_dir", true, normal_cfg, root.string());
+  EXPECT_TRUE(has_arg(bundle_dir_args, "--allow-disabled-writes"));
+  EXPECT_FALSE(has_arg(bundle_dir_args, "--config-write-root"));
+
+  // Opt-in with bundle_manifest.toml beside config: omits root.
+  const auto manifest_args =
+      run_and_capture_args("bundle_manifest", true, bundle_cfg, "");
+  EXPECT_TRUE(has_arg(manifest_args, "--allow-disabled-writes"));
+  EXPECT_FALSE(has_arg(manifest_args, "--config-write-root"));
+
+  // Opt-in with symlink config: omits root.
+  const auto sym_args = run_and_capture_args("symlink", true, symlink_cfg, "");
+  EXPECT_TRUE(has_arg(sym_args, "--allow-disabled-writes"));
+  EXPECT_FALSE(has_arg(sym_args, "--config-write-root"));
+
+  fs::remove_all(root);
+}
+
 }  // namespace
 }  // namespace talos::launcher

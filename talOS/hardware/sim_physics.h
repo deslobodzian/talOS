@@ -80,9 +80,9 @@ class PhysicsSimBackend final : public SimBackendBase {
   bool Configure(const Config& config) override;
   bool Apply(std::span<const MotorRequest> commands) override;
   bool Read(State& state) override;
-  // Safe-state policy: neutralizes outputs without zeroing rotor momentum
-  // (decays per brake/coast). Use RestartController to zero motion state.
   void Neutral() override;
+  bool ApplyMotorTuning(const MotorTuningRequest& request,
+                        MotorTuningAck& out_ack) override;
 
   // Deterministic stepping without a Gateway: advances models by dt_s under
   // the currently applied commands (or AdvancePlantTime with a plant).

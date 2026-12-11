@@ -191,6 +191,19 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "tuning_api_test",
+    size = "small",
+    srcs = ["tuning_api_test.cc"],
+    deps = [
+        ":node_api_testing",
+        "//talOS/devices",
+        "//talOS/msgs:tuning",
+        "//talOS/node:allocation_probe",
+        "@googletest//:gtest_main",
+    ],
+)
+
 # A C ABI node's steady-state update() allocates nothing (RULES.md 3).
 cc_test(
     name = "allocation_test",

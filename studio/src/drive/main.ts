@@ -7,6 +7,7 @@
 
 import './drive.css';
 
+import {AUTO_POLL_INTERVAL_MS, AutoSelectorController, patchRoutineElement, selectedAutoRoutine} from './auto_selector';
 import {DriveModel, type DriveSocket, RECONNECT_MS, RENDER_MS} from './feed';
 import {type Layout, parseLayout, trackedChannels} from './layout';
 import {fetchAndParseLayout, LayoutReloader, loadField} from './reload';
@@ -68,6 +69,7 @@ async function run() {
       template.innerHTML = html;
       return template.content.firstElementChild!;
     },
+    patch: patchRoutineElement,
     put: (_index, next, previous) => {
       if (previous) grid.replaceChild(next, previous);
       else grid.appendChild(next);
@@ -110,6 +112,10 @@ async function run() {
   // marks the grid until a good draw. A failed /drive/layout.json reload
   // similarly keeps the status line live, shows LAYOUT ERROR, and marks the
   // grid until a reload succeeds.
+  const hasRoutineWidget = (l: Layout) => l.widgets.some(w => w.kind === 'routine');
+  let schedule: DrawSchedule;
+  const autoSelector = new AutoSelectorController(
+      (url, init) => fetch(url, init), now, () => schedule.frame());
   const painter = new Painter(surface);
   const reloader = new LayoutReloader(
       layout,
@@ -129,6 +135,7 @@ async function run() {
             titleEl.textContent = next.title;
             grid.setAttribute('style', gridStyle(next));
             painter.clearWidgets();
+            if (hasRoutineWidget(next)) autoSelector.resetForReconnect();
           }
           schedule.frame();
         },
@@ -140,17 +147,20 @@ async function run() {
   // read again with its layout.
   model.onLayoutCheck = reason => {
     reloader.trigger(reason);
-    if (reason !== 'dictionary') void loadField(model).then(() => schedule.frame());
+    if (reason !== 'dictionary') {
+      void loadField(model).then(() => schedule.frame());
+      if (hasRoutineWidget(layout)) autoSelector.resetForReconnect();
+    }
   };
   model.onDisconnect = () => reloader.cancelPending();
 
-  const schedule = new DrawSchedule(model, t => {
+  schedule = new DrawSchedule(model, t => {
     painter.paint(
         () => {
           model.tick(t);
           return renderStatus(model, t, layout.skipped);
         },
-        () => renderGridWidgets(layout, model, t),
+        () => renderGridWidgets(layout, model, t, autoSelector.snapshot),
         reloader.error);
     countOutOfView();
   }, {
@@ -160,19 +170,50 @@ async function run() {
     clearTimeout: handle => window.clearTimeout(handle)
   });
   root.addEventListener('click', event => {
-    if (event.target instanceof Element &&
-        event.target.closest('[data-action="reconnect"]')) {
+    if (!(event.target instanceof Element)) return;
+    if (event.target.closest('[data-action="reconnect"]')) {
       model.reconnect(now());
       schedule.frame();
+      return;
     }
+    const autoBtn = event.target.closest<HTMLElement>('[data-auto-action]');
+    const action = autoBtn?.getAttribute('data-auto-action');
+    if (action === 'prev') void autoSelector.step(-1);
+    else if (action === 'next') void autoSelector.step(1);
+    else if (action === 'seed') void autoSelector.seedCurrentPose();
+  });
+  root.addEventListener('change', event => {
+    if (!(event.target instanceof HTMLSelectElement)) return;
+    if (event.target.getAttribute('data-auto-action') !== 'select') return;
+    const selectEl = event.target;
+    const routineIndex = Number.parseInt(selectEl.value, 10);
+    if (!Number.isInteger(routineIndex)) return;
+    void autoSelector.select(routineIndex, false).then(ok => {
+      if (!ok) {
+        const current = selectedAutoRoutine(autoSelector.snapshot);
+        if (current !== null) selectEl.value = String(current.index);
+      }
+    });
   });
   // A background tab's timers run at most once a second: on its return the
   // page draws at once rather than show a frame up to 1 s old as current.
-  document.addEventListener('visibilitychange', () => schedule.frame());
+  document.addEventListener('visibilitychange', () => {
+    schedule.frame();
+    if (document.visibilityState === 'visible' && hasRoutineWidget(layout) &&
+        autoSelector.shouldPoll) {
+      void autoSelector.refresh();
+    }
+  });
   model.start(now());
   schedule.frame();
   void loadField(model).then(() => schedule.frame());
+  if (hasRoutineWidget(layout)) void autoSelector.refresh();
   setInterval(() => schedule.frame(), RENDER_MS);
+  setInterval(() => {
+    if (hasRoutineWidget(layout) && document.visibilityState !== 'hidden') {
+      autoSelector.pollTick();
+    }
+  }, AUTO_POLL_INTERVAL_MS);
 }
 
 void run();

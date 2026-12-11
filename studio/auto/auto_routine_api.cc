@@ -2,11 +2,14 @@
 
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <filesystem>
+#include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -36,10 +39,116 @@ using nlohmann::json;
 constexpr int kHttpStatusOk = 200;
 constexpr int kHttpStatusBadRequest = 400;
 constexpr int kHttpStatusForbidden = 403;
+constexpr std::string_view kDrivetrainSubsystem = "drivetrain";
 
 bool IsMotionStepKind(RoutineStepKind kind) noexcept {
   return kind == RoutineStepKind::kMpcc || kind == RoutineStepKind::kFollow ||
          kind == RoutineStepKind::kDriveTo;
+}
+
+std::string_view CompoundKindLabel(RoutineStepKind kind) noexcept {
+  if (kind == RoutineStepKind::kParallel) return "parallel";
+  if (kind == RoutineStepKind::kDeadline) return "deadline";
+  if (kind == RoutineStepKind::kRace) return "race";
+  return "compound";
+}
+
+bool HasRequirement(const std::vector<std::string>& reqs,
+                    std::string_view subsystem) noexcept {
+  return std::find(reqs.begin(), reqs.end(), subsystem) != reqs.end();
+}
+
+std::optional<std::string_view> FindSharedRequirement(
+    const std::vector<std::string>& a,
+    const std::vector<std::string>& b) noexcept {
+  for (const std::string& req_a : a) {
+    if (HasRequirement(b, req_a)) return req_a;
+  }
+  return std::nullopt;
+}
+
+// Validates compound (`parallel`, `deadline`, `race`) branches against
+// `frc::autonomous::RoutineRunner::Compile` exclusivity rules: at most one
+// motion branch, no action requiring `"drivetrain"` alongside motion, no
+// duplicate actions, and no overlapping subsystem `requirements`.
+void ValidateCompoundBranchConflicts(
+    const RoutineStep& step, std::size_t step_index,
+    const std::map<std::string_view, std::vector<std::string>>& action_reqs,
+    json& jerrors) {
+  const std::string_view verb = CompoundKindLabel(step.kind);
+  const std::string step_label =
+      std::string(verb) + " step " + std::to_string(step_index + 1);
+
+  std::vector<std::string> motion_labels;
+  for (const RoutineStep& br : step.branches) {
+    if (IsMotionStepKind(br.kind)) {
+      motion_labels.push_back(FormatRoutineStep(br));
+    }
+  }
+  if (motion_labels.size() > 1) {
+    jerrors.push_back({
+        {"step_index", step_index},
+        {"kind", "requirement_conflict"},
+        {"subsystem", kDrivetrainSubsystem},
+        {"actions", motion_labels},
+        {"message",
+         step_label + ": compound step cannot run multiple motion branches "
+                      "simultaneously (conflicting subsystem \"drivetrain\")"},
+    });
+  }
+
+  const bool has_motion = !motion_labels.empty();
+  for (std::size_t i = 0; i < step.branches.size(); ++i) {
+    const RoutineStep& a = step.branches[i];
+    if (a.kind != RoutineStepKind::kDo && a.kind != RoutineStepKind::kStart) {
+      continue;
+    }
+    const auto it_a = action_reqs.find(a.target);
+    if (has_motion && it_a != action_reqs.end() &&
+        HasRequirement(it_a->second, kDrivetrainSubsystem)) {
+      jerrors.push_back({
+          {"step_index", step_index},
+          {"kind", "requirement_conflict"},
+          {"subsystem", kDrivetrainSubsystem},
+          {"actions", json::array({motion_labels.front(), a.target})},
+          {"message", step_label + ": motion branch \"" +
+                          motion_labels.front() + "\" and action \"" +
+                          a.target +
+                          "\" conflict on required subsystem \"drivetrain\""},
+      });
+    }
+    for (std::size_t j = i + 1; j < step.branches.size(); ++j) {
+      const RoutineStep& b = step.branches[j];
+      if (b.kind != RoutineStepKind::kDo && b.kind != RoutineStepKind::kStart) {
+        continue;
+      }
+      if (a.target == b.target) {
+        jerrors.push_back({
+            {"step_index", step_index},
+            {"kind", "duplicate_action"},
+            {"actions", json::array({a.target, b.target})},
+            {"message", step_label + ": duplicate action \"" + a.target +
+                            "\" in " + std::string(verb) + " step"},
+        });
+        continue;
+      }
+      if (it_a == action_reqs.end()) continue;
+      const auto it_b = action_reqs.find(b.target);
+      if (it_b == action_reqs.end()) continue;
+      if (const auto shared = FindSharedRequirement(it_a->second, it_b->second);
+          shared.has_value()) {
+        jerrors.push_back({
+            {"step_index", step_index},
+            {"kind", "requirement_conflict"},
+            {"subsystem", *shared},
+            {"actions", json::array({a.target, b.target})},
+            {"message", step_label + ": actions \"" + a.target + "\" and \"" +
+                            b.target + "\" conflict on required subsystem \"" +
+                            std::string(*shared) + "\""},
+        });
+      }
+    }
+  }
 }
 
 void CollectMpccTargets(const RoutineStep& step,
@@ -353,9 +462,11 @@ Response AutoApi::PostRoutineValidate(std::string_view body) {
   std::set<std::string> known_actions;
   std::set<std::string> known_subsystems(state_->subsystems.begin(),
                                          state_->subsystems.end());
+  std::map<std::string_view, std::vector<std::string>> action_reqs;
   for (const internal::LoadedAction& a : state_->actions) {
     known_actions.insert(a.name);
     if (!a.subsystem.empty()) known_subsystems.insert(a.subsystem);
+    action_reqs[a.name] = internal::EffectiveActionRequirements(a);
   }
 
   json jerrors = json::array();
@@ -376,19 +487,12 @@ Response AutoApi::PostRoutineValidate(std::string_view body) {
     if (st.kind == RoutineStepKind::kParallel ||
         st.kind == RoutineStepKind::kDeadline ||
         st.kind == RoutineStepKind::kRace) {
-      std::size_t motion_branches = 0;
       for (const RoutineStep& br : st.branches) {
-        if (IsMotionStepKind(br.kind)) ++motion_branches;
         ValidateLeafStepSemantics(
             br, i, state_->known_trajectories, known_poses, known_actions,
             known_subsystems, allow_unregistered_actions, jerrors, jwarnings);
       }
-      if (motion_branches > 1) {
-        jerrors.push_back({{"step_index", i},
-                           {"message",
-                            "compound step cannot run multiple motion branches "
-                            "simultaneously"}});
-      }
+      ValidateCompoundBranchConflicts(st, i, action_reqs, jerrors);
     } else {
       ValidateLeafStepSemantics(st, i, state_->known_trajectories, known_poses,
                                 known_actions, known_subsystems,

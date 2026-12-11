@@ -129,6 +129,7 @@ cc_library(
         "config_wire.cc",
         "gateway.cc",
         "messages.cc",
+        "tuning.cc",
     ],
     hdrs = [
         "config.h",
@@ -144,6 +145,7 @@ cc_library(
         "gateway.h",
         "messages.h",
         "packet.h",
+        "tuning.h",
     ],
     visibility = [
         "//studio:__subpackages__",
@@ -350,6 +352,16 @@ cc_test(
     name = "phoenix6_wave2_test",
     size = "small",
     srcs = ["phoenix6_wave2_test.cc"],
+    deps = [
+        ":hardware",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "tuning_test",
+    size = "small",
+    srcs = ["tuning_test.cc"],
     deps = [
         ":hardware",
         "@googletest//:gtest_main",

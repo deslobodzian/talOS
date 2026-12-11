@@ -42,6 +42,7 @@ cc_library(
         "dynamic_action.cc",
         "handles.cc",
         "target.cc",
+        "tuning.cc",
     ],
     hdrs = [
         "devices.h",
@@ -49,6 +50,7 @@ cc_library(
         "dynamic_action.h",
         "handles.h",
         "target.h",
+        "tuning.h",
     ],
     implementation_deps = [
         ":access_hdr",
@@ -60,6 +62,7 @@ cc_library(
         "//talOS/hardware:merge",
         "//talOS/introspection:describe",
         "//talOS/introspection:names",
+        "//talOS/msgs:tuning",
         "//talOS/node:access",
         "//talOS/schema:field_path",
         "//talOS/schema:schema_hash",
@@ -252,6 +255,20 @@ cc_test(
         "//talOS/node:allocation_probe",
         "//talOS/node:testing",
         "//talOS/schema:test_messages",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "tuning_test",
+    size = "small",
+    srcs = ["tuning_test.cc"],
+    deps = [
+        ":devices",
+        ":testing",
+        "//talOS/msgs:tuning",
+        "//talOS/node:allocation_probe",
+        "//talOS/node:testing",
         "@googletest//:gtest_main",
     ],
 )

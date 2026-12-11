@@ -35,6 +35,7 @@ from talos.devices import (
     PwmOutput as PwmOutput,
     Target as Target,
     TargetLane as TargetLane,
+    TunableFloat as TunableFloat,
     allow_untargeted_outputs as allow_untargeted_outputs,
     hardware_sample_time_ns as hardware_sample_time_ns,
     robot_enabled as robot_enabled,

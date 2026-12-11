@@ -88,6 +88,10 @@ void PrintUsage() {
          "interface)\n"
          "       [--sim]               simulation mode (timeshare unless "
          "TALOS_REALTIME=1)\n"
+         "       [--allow-disabled-writes] opt-in disabled-only auto/tuning "
+         "writes (REQ-SAFE-49)\n"
+         "       [--config-write-root DIR] writable config root for TOML "
+         "save-back\n"
          "       [--describe]          print the --describe envelope and "
          "exit\n";
 }
@@ -110,10 +114,13 @@ std::optional<int> MaybeHandleDescribe(int argc, char** argv) {
   if (!has_describe) return std::nullopt;
 
   std::string config_path;
+  bool allow_disabled_writes = false;
   for (int j = 1; j < argc; ++j) {
     const std::string_view argument = argv[j];
     static constexpr std::string_view kConfig = "--config";
-    if (argument == kConfig) {
+    if (argument == "--allow-disabled-writes") {
+      allow_disabled_writes = true;
+    } else if (argument == kConfig) {
       if (j + 1 >= argc || std::string_view(argv[j + 1]).empty()) {
         std::cerr << "studio_bridge --describe: --config requires a path\n";
         return 2;
@@ -176,6 +183,12 @@ std::optional<int> MaybeHandleDescribe(int argc, char** argv) {
   pieces.slots = static_cast<std::uint32_t>(talos::hardware::sim::kPiecesSlots);
   description.sources.push_back(std::move(pieces));
 
+  if (allow_disabled_writes) {
+    for (auto& extra : DisabledWritesManager::DescribedSources()) {
+      description.sources.push_back(std::move(extra));
+    }
+  }
+
   std::cout << talos::introspect::DescribeToJson(description);
   return 0;
 }
@@ -237,6 +250,15 @@ std::optional<BridgeCliOptions> ParseBridgeCli(int argc, char** argv) {
     const std::string_view argument = argv[i];
     if (argument == "--sim") {
       options.simulation = true;
+      continue;
+    }
+    if (argument == "--allow-disabled-writes") {
+      options.allow_disabled_writes = true;
+      continue;
+    }
+    if (match_value_option(i, "--config-write-root", [&](std::string_view val) {
+          parse_nonempty(val, options.config_write_root);
+        })) {
       continue;
     }
     if (match_value_option(i, "--host", [&](std::string_view value) {
@@ -365,9 +387,11 @@ void ConfigureBridge(Bridge& bridge, const BridgeCliOptions& options) {
                 << "); reading the topic every 1 ms\n";
     }
   }
+  std::optional<talos::config::RobotConfig> parsed_robot;
   if (!options.config_path.empty()) {
     try {
-      const auto robot = talos::config::ParseRobotConfig(options.config_path);
+      parsed_robot = talos::config::ParseRobotConfig(options.config_path);
+      const auto& robot = *parsed_robot;
       bridge.max_clients = robot.studio.max_clients;
       // A layout that does not parse disables only the driver dashboard
       // (/drive answers 404, nothing is reserved): Studio stays up, and the
@@ -423,6 +447,15 @@ void ConfigureBridge(Bridge& bridge, const BridgeCliOptions& options) {
     bridge.layout_json = std::string{kRefusalDriveLayoutJson};
     bridge.drive_clients = DriveSlots<Socket*>(drive_slot_count);
   }
+  bridge.disabled_writes.Configure(
+      DisabledWritesOptions{
+          .writes_enabled =
+              !bridge.refusal_mode && options.allow_disabled_writes,
+          .config_path = options.config_path,
+          .config_write_root = options.config_write_root,
+          .open_rtms = !bridge.refusal_mode,
+      },
+      parsed_robot ? &*parsed_robot : nullptr);
 }
 
 void ClaimRegistration(Bridge& bridge, bool simulation) {
@@ -456,9 +489,11 @@ void ClaimRegistration(Bridge& bridge, bool simulation) {
         static_cast<std::uint32_t>(sizeof(::sim::GamePieces));
     pieces.alignment = static_cast<std::uint32_t>(alignof(::sim::GamePieces));
     pieces.schema = talos::schema::Of<::sim::GamePieces>();
-    registration.publish(talos::event::Manifest{source, pieces},
-                         std::vector<talos::introspect::EndpointAttribute>{
-                             {::sim::topics::kPieces, PiecesTopic::kFlags}});
+    talos::event::Manifest manifest{source, pieces};
+    std::vector<talos::introspect::EndpointAttribute> attrs{
+        {::sim::topics::kPieces, PiecesTopic::kFlags}};
+    bridge.disabled_writes.AppendRegistration(manifest, attrs, 2);
+    registration.publish(manifest, attrs);
   } catch (const std::exception& e) {
     throw std::runtime_error(
         std::string{"studio_bridge: cannot claim node registry row: "} +

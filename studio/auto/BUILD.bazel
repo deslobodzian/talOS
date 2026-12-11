@@ -28,8 +28,8 @@ copy_to_bin(
 cc_library(
     name = "auto_api",
     srcs = [
+        "auto_actions_py_scan.cc",
         "auto_actions_scan.cc",
-        "auto_actions_scan.h",
         "auto_api.cc",
         "auto_discovery.cc",
         "auto_discovery.h",
@@ -40,9 +40,13 @@ cc_library(
         "auto_routine_api.cc",
         "auto_routine_eval.cc",
         "auto_toml.cc",
+    ],
+    hdrs = [
+        "auto_actions_py_scan.h",
+        "auto_actions_scan.h",
+        "auto_api.h",
         "auto_toml.h",
     ],
-    hdrs = ["auto_api.h"],
     deps = [
         "//frc/trajectory",
         "//studio/bridge:static_files",
@@ -120,6 +124,21 @@ cc_test(
     deps = [
         ":auto_api",
         "//studio/http:loopback_test_util",
+        "@googletest//:gtest_main",
+        "@nlohmann_json//:json",
+    ],
+)
+
+# Unit + AutoApi integration tests for Python action scanning, C++ constexpr /
+# SetRequirements scanning, TOML/manifest requirements round-trip, and
+# PostRoutineValidate compound requirement conflict detection (REQ-OPS-51).
+cc_test(
+    name = "auto_actions_scan_test",
+    size = "small",
+    srcs = ["auto_actions_scan_test.cc"],
+    visibility = ["//studio:__pkg__"],
+    deps = [
+        ":auto_api",
         "@googletest//:gtest_main",
         "@nlohmann_json//:json",
     ],

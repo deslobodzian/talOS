@@ -23,13 +23,14 @@
 
 #include "talOS/hardware/config_wire.h"
 #include "talOS/hardware/messages.h"
+#include "talOS/hardware/tuning.h"
 #include "talOS/protocol/types.h"
 
 namespace talos::hardware {
 namespace {
 
 // The encodings this file pins and the protocol version they belong to.
-constexpr std::uint16_t kGoldenVersion = 13;
+constexpr std::uint16_t kGoldenVersion = 14;
 constexpr std::size_t kStateBytes = 1427;
 constexpr std::uint64_t kStateHash = 0x2c1becc42372bd69;
 constexpr std::size_t kCommandBytes = 528;
@@ -38,6 +39,10 @@ constexpr std::size_t kConfigBytes = 13411;
 constexpr std::uint64_t kConfigHash = 0x563ea6fb7871367d;
 constexpr std::size_t kConfigAckBytes = 73;
 constexpr std::uint64_t kConfigAckHash = 0x5bb2a6a1ba54817a;
+constexpr std::size_t kTuningRequestBytes = 120;
+constexpr std::uint64_t kTuningRequestHash = 0x95259ed57b1d7626;
+constexpr std::size_t kTuningAckBytes = 121;
+constexpr std::uint64_t kTuningAckHash = 0x45f3594ee597e5b8;
 
 std::uint64_t Fnv1a64(std::span<const std::uint8_t> bytes) {
   std::uint64_t hash = 0xcbf29ce484222325ull;
@@ -364,6 +369,54 @@ TEST(WireGolden, ConfigAckBytesBelongToTheirProtocolVersion) {
       << "the ConfigAck encoding changed: bump kProtocolVersion and regenerate "
          "this constant (now "
       << size << " bytes, hash " << Hex(hash) << ")";
+}
+
+// Guards: the MotorTuningRequest and MotorTuningAck bytes of protocol
+// kGoldenVersion (FrameType::kHardwareTuning / kHardwareTuningAck).
+// REQ-OPS-51, REQ-SAFE-49
+TEST(WireGolden, TuningBytesBelongToTheirProtocolVersion) {
+  ASSERT_EQ(protocol::kProtocolVersion, kGoldenVersion);
+  MotorTuningRequest req{};
+  req.config_id = 0x0102030405060708ull;
+  req.boot_id = 0x1112131415161718ull;
+  req.sequence = 42;
+  req.motor_id = 7;
+  req.slot = 1;
+  req.gains = {12.5,   0.25,    0.5,  0.125,
+               0.0625, 0.03125, 0.75, GravityType::kArmCosine};
+  req.cruise_velocity_rps = 40.0;
+  req.acceleration_rps2 = 80.0;
+  req.jerk_rps3 = 200.0;
+  req.motion_magic_expo_kv = 0.125;
+  req.motion_magic_expo_ka = 0.0625;
+  std::array<std::uint8_t, kMotorTuningRequestSize> req_bytes{};
+  const std::size_t req_size = Encode(req, req_bytes);
+  const std::uint64_t req_hash = Fnv1a64(std::span{req_bytes}.first(req_size));
+  EXPECT_TRUE(req_size == kTuningRequestBytes && req_hash == kTuningRequestHash)
+      << "the MotorTuningRequest encoding changed: bump kProtocolVersion and "
+         "regenerate this constant (now "
+      << req_size << " bytes, hash " << Hex(req_hash) << ")";
+
+  MotorTuningAck ack{};
+  ack.config_id = req.config_id;
+  ack.boot_id = req.boot_id;
+  ack.sequence = req.sequence;
+  ack.motor_id = req.motor_id;
+  ack.slot = req.slot;
+  ack.status = TuningAckStatus::kOk;
+  ack.gains = req.gains;
+  ack.cruise_velocity_rps = req.cruise_velocity_rps;
+  ack.acceleration_rps2 = req.acceleration_rps2;
+  ack.jerk_rps3 = req.jerk_rps3;
+  ack.motion_magic_expo_kv = req.motion_magic_expo_kv;
+  ack.motion_magic_expo_ka = req.motion_magic_expo_ka;
+  std::array<std::uint8_t, kMotorTuningAckSize> ack_bytes{};
+  const std::size_t ack_size = Encode(ack, ack_bytes);
+  const std::uint64_t ack_hash = Fnv1a64(std::span{ack_bytes}.first(ack_size));
+  EXPECT_TRUE(ack_size == kTuningAckBytes && ack_hash == kTuningAckHash)
+      << "the MotorTuningAck encoding changed: bump kProtocolVersion and "
+         "regenerate this constant (now "
+      << ack_size << " bytes, hash " << Hex(ack_hash) << ")";
 }
 
 }  // namespace

@@ -8,12 +8,15 @@
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <nlohmann/json.hpp>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 #include "studio/bridge/bridge_internal.h"
+#include "studio/bridge/disabled_writes.h"
 #include "studio/bridge/drive.h"
 #include "studio/bridge/origin.h"
 #include "studio/bridge/pieces.h"
@@ -30,6 +33,40 @@ namespace fs = std::filesystem;
 
 constexpr unsigned int kMaxWsPayloadBytes = 1024;
 constexpr unsigned int kMaxWsBackpressureBytes = 512 * 1024;
+constexpr int kHttpStatusMethodNotAllowed = 405;
+constexpr int kHttpStatusContentTooLarge = 413;
+constexpr int kHttpStatusNotImplemented = 501;
+
+const char* ApiStatusLine(int status) {
+  if (status == kHttpStatusNotImplemented) return "501 Not Implemented";
+  return studio::http::StatusLine(status);
+}
+
+std::vector<std::pair<std::string_view, std::string_view>>
+CollectSecurityHeaders(uWS::HttpRequest* req) {
+  std::vector<std::pair<std::string_view, std::string_view>> headers;
+  for (const auto& [key, value] : *req) {
+    if (key == "host" || key == "origin" || key == "content-type") {
+      headers.emplace_back(key, value);
+    }
+  }
+  return headers;
+}
+
+void SendApiJson(uWS::HttpResponse<false>* res, int status,
+                 std::string_view body, std::string_view allowed_origin = {},
+                 std::string_view allow_header = {}) {
+  res->writeStatus(ApiStatusLine(status));
+  if (!allow_header.empty()) res->writeHeader("Allow", allow_header);
+  if (!allowed_origin.empty()) {
+    res->writeHeader("Access-Control-Allow-Origin", allowed_origin);
+    res->writeHeader("Vary", "Origin");
+  }
+  res->writeHeader("Content-Type", "application/json; charset=utf-8")
+      ->writeHeader("X-Content-Type-Options", "nosniff")
+      ->writeHeader("Cache-Control", kLiveCacheControl)
+      ->end(body);
+}
 
 // Browser Origin check on WebSocket upgrades: non-browser clients (CLI,
 // studio/agent) omit Origin and stay allowed; when an Origin header is
@@ -280,6 +317,138 @@ void RegisterRoutes(uWS::App& app, Bridge& bridge,
         ->writeHeader("Cache-Control", kLiveCacheControl)
         ->end(read.body);
   });
+
+  // Disabled-only Auto Selector and Tuning API (REQ-SAFE-35, REQ-SAFE-49).
+  app.get("/api/capabilities", [&bridge](auto* res, auto* req) {
+    const std::int64_t now_ns = RtmsMonotonicNowNs();
+    bridge.disabled_writes.CheckSegments(bridge.wake);
+    bridge.disabled_writes.Poll(now_ns);
+    const auto headers = CollectSecurityHeaders(req);
+    const ApiResponse reply =
+        bridge.disabled_writes.HandleGetCapabilities(now_ns);
+    SendApiJson(res, reply.status, reply.body,
+                AllowedCorsOriginForHeaders(headers));
+  });
+  app.get("/api/auto", [&bridge](auto* res, auto* req) {
+    const std::int64_t now_ns = RtmsMonotonicNowNs();
+    bridge.disabled_writes.CheckSegments(bridge.wake);
+    bridge.disabled_writes.Poll(now_ns);
+    const auto headers = CollectSecurityHeaders(req);
+    const ApiResponse reply = bridge.disabled_writes.HandleGetAuto(now_ns);
+    SendApiJson(res, reply.status, reply.body,
+                AllowedCorsOriginForHeaders(headers));
+  });
+  app.get("/api/tuning", [&bridge](auto* res, auto* req) {
+    const std::int64_t now_ns = RtmsMonotonicNowNs();
+    bridge.disabled_writes.CheckSegments(bridge.wake);
+    bridge.disabled_writes.Poll(now_ns);
+    const auto headers = CollectSecurityHeaders(req);
+    const ApiResponse reply = bridge.disabled_writes.HandleGetTuning(now_ns);
+    SendApiJson(res, reply.status, reply.body,
+                AllowedCorsOriginForHeaders(headers));
+  });
+
+  const auto register_write_post = [&app, &bridge](const char* route,
+                                                   auto&& dispatch) {
+    app.post(route, [&bridge, dispatch = std::forward<decltype(dispatch)>(
+                                  dispatch)](auto* res, auto* req) {
+      if (!bridge.disabled_writes.writes_enabled()) {
+        SendApiJson(res, kHttpStatusMethodNotAllowed,
+                    "{\"ok\":false,\"error\":\"disabled writes are not "
+                    "enabled\"}",
+                    {}, "GET");
+        return;
+      }
+      const auto headers = CollectSecurityHeaders(req);
+      const WriteSecurityResult sec = CheckWriteRequestHeaders(
+          headers, bridge.bound_port, bridge.loopback_listen,
+          /*require_json_content_type=*/true);
+      if (!sec.ok) {
+        SendApiJson(res, sec.status,
+                    nlohmann::json{{"ok", false}, {"error", sec.error}}.dump());
+        return;
+      }
+      struct BodyState {
+        std::string body;
+        bool aborted{false};
+      };
+      auto state = std::make_shared<BodyState>();
+      const std::string allowed_origin = sec.allowed_origin;
+      res->onAborted([state]() { state->aborted = true; });
+      res->onData([res, &bridge, dispatch, allowed_origin, state](
+                      std::string_view chunk, bool is_last) {
+        if (state->aborted) return;
+        if (state->body.size() + chunk.size() > kMaxWriteRequestBodyBytes) {
+          state->aborted = true;
+          SendApiJson(res, kHttpStatusContentTooLarge,
+                      "{\"ok\":false,\"error\":\"request body exceeds 16 KiB "
+                      "limit\"}",
+                      allowed_origin);
+          return;
+        }
+        state->body.append(chunk.data(), chunk.size());
+        if (!is_last) return;
+        const std::int64_t now_ns = RtmsMonotonicNowNs();
+        bridge.disabled_writes.CheckSegments(bridge.wake);
+        bridge.disabled_writes.Poll(now_ns);
+        const ApiResponse reply = dispatch(state->body, now_ns);
+        SendApiJson(res, reply.status, reply.body, allowed_origin);
+      });
+    });
+  };
+
+  register_write_post("/api/auto/select", [&bridge](std::string_view body,
+                                                    std::int64_t now_ns) {
+    return bridge.disabled_writes.HandlePostAutoSelect(body, now_ns);
+  });
+  register_write_post("/api/tuning/apply", [&bridge](std::string_view body,
+                                                     std::int64_t now_ns) {
+    return bridge.disabled_writes.HandlePostTuningApply(body, now_ns);
+  });
+  register_write_post("/api/tuning/reset", [&bridge](std::string_view body,
+                                                     std::int64_t now_ns) {
+    return bridge.disabled_writes.HandlePostTuningReset(body, now_ns);
+  });
+  register_write_post(
+      "/api/tuning/patch", [&bridge](std::string_view body, std::int64_t) {
+        return bridge.disabled_writes.HandlePostTuningPatch(body);
+      });
+  register_write_post("/api/tuning/save", [&bridge](std::string_view body,
+                                                    std::int64_t now_ns) {
+    return bridge.disabled_writes.HandlePostTuningSave(body, now_ns);
+  });
+
+  app.options("/api/*", [&bridge](auto* res, auto* req) {
+    if (!bridge.disabled_writes.writes_enabled()) {
+      res->writeStatus("405 Method Not Allowed")
+          ->writeHeader("Allow", "GET")
+          ->writeHeader("Content-Type", "text/plain; charset=utf-8")
+          ->writeHeader("X-Content-Type-Options", "nosniff")
+          ->writeHeader("Cache-Control", kLiveCacheControl)
+          ->end("method not allowed\n");
+      return;
+    }
+    const auto headers = CollectSecurityHeaders(req);
+    const WriteSecurityResult sec = CheckWriteRequestHeaders(
+        headers, bridge.bound_port, bridge.loopback_listen,
+        /*require_json_content_type=*/false);
+    if (!sec.ok) {
+      SendApiJson(res, sec.status,
+                  nlohmann::json{{"ok", false}, {"error", sec.error}}.dump());
+      return;
+    }
+    res->writeStatus("204 No Content");
+    if (!sec.allowed_origin.empty()) {
+      res->writeHeader("Access-Control-Allow-Origin", sec.allowed_origin);
+      res->writeHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+      res->writeHeader("Access-Control-Allow-Headers", "Content-Type");
+      res->writeHeader("Vary", "Origin");
+    }
+    res->writeHeader("X-Content-Type-Options", "nosniff")
+        ->writeHeader("Cache-Control", kLiveCacheControl)
+        ->end();
+  });
+
   app.get("/*", [&options](auto* res, auto* req) {
     const std::string_view url = req->getUrl();
     // `/` is Studio and `/drive` the driver dashboard's page (a WebSocket

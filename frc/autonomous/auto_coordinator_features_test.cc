@@ -964,5 +964,64 @@ TEST(
   EXPECT_EQ(t2.active_background_actions, 1u);
 }
 
+// REQ-SAFE-49: AutoCoordinator exposes start_pose(index), supports
+// disabled-only SelectRoutine(index, ds) (refusing disconnected, out-of-range,
+// and enabled), and accepts kind = "python" actions in TOML.
+TEST(AutoCoordinatorSelectTest, DisabledSelectStartPoseAndPythonActionKind) {
+  ScopedShmObject shm;
+  auto sim = talos::testing::Sim::FromToml(R"(
+[robot]
+period_us = 5000
+command_timeout_us = 100000
+[subsystems.mechanism.motors.actuator]
+can_id = 1
+[subsystems.autonomous]
+period_us = 20000
+routines = ["first", "second"]
+[subsystems.autonomous.action.py_action]
+kind = "python"
+summary = "Python Action"
+[subsystems.autonomous.routine.first]
+steps = ["wait 0.1"]
+[subsystems.autonomous.routine.second]
+steps = ["wait 0.1"]
+start_x_m = 2.0
+start_y_m = 3.5
+start_yaw_rad = 1.57
+)");
+  ScopedPhaseTestNodeConfig guard{PhaseTestNodeConfig{
+      .progress_object = shm.name(),
+  }};
+  auto& node = sim.add<CoordinatorFeatureNode>("autonomous");
+  talos::testing::SimHardware hw{sim};
+  sim.step(kTickPeriod);
+
+  // Disconnected Driver Station refuses selection.
+  EXPECT_FALSE(node.coordinator.SelectRoutine(1u, node.ds));
+  EXPECT_EQ(node.coordinator.selected_routine(), 0u);
+
+  hw.set_driver_station(talos::testing::DsPacket(0));
+  sim.step(kTickPeriod);
+
+  EXPECT_FALSE(node.coordinator.start_pose(0).has_value());
+  const auto pose1 = node.coordinator.start_pose(1);
+  ASSERT_TRUE(pose1.has_value());
+  EXPECT_DOUBLE_EQ(pose1->x_m, 2.0);
+  EXPECT_DOUBLE_EQ(pose1->y_m, 3.5);
+  EXPECT_FALSE(node.coordinator.start_pose(99).has_value());
+
+  EXPECT_EQ(node.coordinator.selected_routine(), 0u);
+  EXPECT_TRUE(node.coordinator.SelectRoutine(1u, node.ds));
+  EXPECT_EQ(node.coordinator.selected_routine(), 1u);
+  EXPECT_FALSE(node.coordinator.SelectRoutine(2u, node.ds));
+
+  // Once enabled, SelectRoutine is refused.
+  hw.set_driver_station(
+      talos::testing::DsPacket(ds::kEnabled | ds::kAutonomous));
+  sim.step(kTickPeriod);
+  EXPECT_FALSE(node.coordinator.SelectRoutine(0u, node.ds));
+  EXPECT_EQ(node.coordinator.selected_routine(), 1u);
+}
+
 }  // namespace
 }  // namespace frc::autonomous

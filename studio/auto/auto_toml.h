@@ -31,16 +31,34 @@ struct LoadedPose {
   double yaw_rad = 0.0;
 };
 
+enum class ActionKind {
+  kToml,
+  kCpp,
+  kPython,
+  kManifest,
+};
+
+std::string_view ActionKindToString(ActionKind kind) noexcept;
+ActionKind ParseActionKind(std::string_view raw,
+                           ActionKind fallback = ActionKind::kToml) noexcept;
+
 struct LoadedAction {
   std::string name;
-  std::string kind;  // "cpp" | "toml" | "manifest"
+  ActionKind kind = ActionKind::kToml;
   std::string subsystem;
   std::string source;
   std::string summary;
   std::optional<double> default_timeout_s;
-  std::string file_path;  // repo-relative POSIX path when discovered in C++
-  int line = 0;           // 1-based line number when discovered in C++
+  std::vector<std::string> requirements;
+  bool has_explicit_requirements = false;
+  std::string file_path;  // repo-relative POSIX path when discovered in source
+  int line = 0;           // 1-based line number when discovered in source
 };
+
+// Returns effective subsystem requirements matching ActionRegistry semantics:
+// explicit `requirements` when set, otherwise `{subsystem}` if non-empty.
+std::vector<std::string> EffectiveActionRequirements(
+    const LoadedAction& action);
 
 enum class RoutineTomlOp {
   kUpsert,

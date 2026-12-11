@@ -107,3 +107,13 @@ cc_test(
         "@googletest//:gtest_main",
     ],
 )
+
+cc_test(
+    name = "studio_config_test",
+    size = "small",
+    srcs = ["studio_config_test.cc"],
+    deps = [
+        ":configuration",
+        "@googletest//:gtest_main",
+    ],
+)

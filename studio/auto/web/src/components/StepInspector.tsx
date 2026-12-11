@@ -6,6 +6,11 @@
 
 import React, {useEffect, useRef, useState} from 'react';
 import {
+  actionKindLabel,
+  actionKindTone,
+  effectiveActionRequirements,
+} from '../action_catalog';
+import {
   isCompoundVerb,
   LEAF_ROUTINE_VERBS,
   MAX_COMPOUND_BRANCHES,
@@ -268,6 +273,36 @@ export const StepInspector: React.FC<StepInspectorProps> = ({
     return undefined;
   };
 
+  const renderActionRequirements = (verb: LeafRoutineVerb, target: string) => {
+    if (verb !== 'do' && verb !== 'start') return null;
+    const matched = actions.find(a => a.name === target.trim());
+    if (!matched) return null;
+    const reqs = effectiveActionRequirements(matched);
+    return (
+      <div
+        className="action-req-row"
+        data-testid={`step-action-reqs-${matched.name}`}
+      >
+        <span
+          className="status-tag"
+          data-tone={actionKindTone(matched.kind)}
+        >
+          {actionKindLabel(matched.kind)}
+        </span>
+        {reqs.length > 0 && (
+          <>
+            <span className="action-req-label">Requires</span>
+            {reqs.map(req => (
+              <span key={req} className="req-tag mono">
+                {req}
+              </span>
+            ))}
+          </>
+        )}
+      </div>
+    );
+  };
+
   const updateBranch = (
     branchIdx: number,
     updater: (cur: LeafBranchDraft) => LeafBranchDraft,
@@ -449,6 +484,7 @@ export const StepInspector: React.FC<StepInspectorProps> = ({
                   />
                 </div>
               )}
+              {renderActionRequirements(br.verb, br.target)}
             </div>
           ))}
           {draft.branches.length < MAX_COMPOUND_BRANCHES && (
@@ -491,6 +527,7 @@ export const StepInspector: React.FC<StepInspectorProps> = ({
               value={draft.target}
               onChange={e => commitDraft({...draft, target: e.target.value})}
             />
+            {renderActionRequirements(draft.verb, draft.target)}
           </div>
 
           {draft.verb === 'do' && (

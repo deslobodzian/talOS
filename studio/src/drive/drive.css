@@ -348,3 +348,153 @@ ul { list-style: none; margin: 0; padding: 0; }
   margin: 0;
   color: var(--muted);
 }
+
+/* Interactive /drive Auto Selector (opt-in disabled-only writes, REQ-SAFE-49).
+ * Touch targets >= 44px, text >= --drive-min-font (12px), tabular numerals,
+ * zero external fonts or images. */
+.w-routine.has-selector .body {
+  overflow-y: auto;
+  gap: 6px;
+}
+
+.auto-selector {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  min-width: 0;
+}
+
+.auto-status-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.auto-gate-detail {
+  font-size: max(var(--drive-min-font), 13px);
+  color: var(--muted);
+}
+
+.auto-controls {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  min-width: 0;
+}
+
+.auto-btn,
+.auto-select {
+  min-height: 44px;
+  font: 600 max(var(--drive-min-font), 14px)/1.2 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  border: 1.5px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  padding: 6px 12px;
+}
+
+.auto-btn {
+  min-width: 44px;
+  flex: none;
+  cursor: pointer;
+}
+
+.auto-btn:hover:not(:disabled),
+.auto-select:hover:not(:disabled) {
+  border-color: var(--info);
+}
+
+.auto-btn:active:not(:disabled) {
+  background: var(--surface);
+}
+
+.auto-btn:focus-visible,
+.auto-select:focus-visible {
+  outline: 2px solid var(--info);
+  outline-offset: 2px;
+}
+
+.auto-btn:disabled,
+.auto-select:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.auto-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.auto-seed-slot {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.auto-seed-slot:empty {
+  display: none;
+}
+
+.auto-seed {
+  border-color: var(--info);
+  color: var(--info);
+}
+
+.auto-pose-hint {
+  font: 500 max(var(--drive-min-font), 13px)/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+.auto-empty {
+  font-size: max(var(--drive-min-font), 13px);
+  color: var(--muted);
+}
+
+.auto-feedback {
+  font-size: max(var(--drive-min-font), 13px);
+  font-variant-numeric: tabular-nums;
+  min-height: 0;
+}
+
+.auto-feedback:empty {
+  display: none;
+}
+
+.auto-feedback-error {
+  color: var(--bad);
+  font-weight: 600;
+}
+
+.auto-feedback-note {
+  color: var(--good);
+  font-weight: 600;
+}
+
+@media (max-width: 640px) {
+  .auto-controls {
+    flex-wrap: wrap;
+  }
+  .auto-select {
+    flex: 1 1 100%;
+    order: -1;
+  }
+  .auto-prev,
+  .auto-next {
+    flex: 1 1 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .auto-btn,
+  .auto-select {
+    transition: none;
+  }
+}

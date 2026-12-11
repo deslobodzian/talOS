@@ -21,7 +21,7 @@
 extern "C" {
 #endif
 
-#define TALOS_NODE_ABI_VERSION 46u
+#define TALOS_NODE_ABI_VERSION 47u
 
 enum {
   TALOS_OK = 0,
@@ -234,9 +234,8 @@ int32_t talos_gyro_zeroed(TalosNode* node, int64_t index);
 int32_t talos_digital_output_set(TalosNode* node, int64_t index, int32_t value);
 int32_t talos_pwm_set(TalosNode* node, int64_t index, double output);
 int32_t talos_pwm_stop(TalosNode* node, int64_t index);
-// CANdle LED status and commands (set_* inside update() only; start_index and
-// count are in 0..65535; count == 0 targets the full strip; invalid strip
-// bounds or non-positive/non-finite animation rate_hz fail closed to OFF).
+// CANdle LED status/commands (update() only; start_index/count 0..65535;
+// count == 0 targets full strip; invalid bounds/rate_hz fail closed to OFF).
 int32_t talos_candle_valid(TalosNode* node, int64_t index);
 int32_t talos_candle_set_off(TalosNode* node, int64_t index);
 int32_t talos_candle_set_solid(TalosNode* node, int64_t index, uint8_t r,
@@ -283,6 +282,15 @@ int32_t talos_digital_input_sample(TalosNode* node, int64_t index,
 int32_t talos_analog_input_sample(TalosNode* node, int64_t index,
                                   TalosSample* out);
 int32_t talos_encoder_sample(TalosNode* node, int64_t index, TalosSample* out);
+// Disabled-only live-tunable scalar parameter (talos::TunableDouble,
+// REQ-SAFE-49). Returns handle index (>= 0) or -1 on error.
+int64_t talos_tunable_double_open(TalosNode* node, const char* key,
+                                  int32_t has_fallback, double fallback,
+                                  double min_value, double max_value);
+int32_t talos_tunable_double_get(const TalosNode* node, int64_t index,
+                                 double* out);
+int32_t talos_tunable_double_saved(const TalosNode* node, int64_t index,
+                                   double* out);
 
 // --- Driver Station --------------------------------------------------------
 
@@ -399,13 +407,9 @@ enum {  // talos::ArmingInputKind
   TALOS_ARMING_INPUT_POV = 3,
   TALOS_ARMING_INPUT_OTHER = 4,
 };
-// talos::OperatorArming: opens one (call while the factory runs) and returns
-// its index. evaluate returns 1 when the producer may publish active targets
-// on this reading of its inputs (`neutral` nonzero: every input at rest), 0
-// otherwise; evaluate_blocker also records the blocking input (`kind`,
-// `port`, `index`) while disarmed and writes 1 or 0 to `*out_armed` (when
-// non-NULL), returning TALOS_OK; blocker writes the recorded blocker into any
-// non-NULL out pointers and returns TALOS_OK; armed returns 1 or 0 without
+// talos::OperatorArming: factory-only open; evaluate returns 1 when armed and
+// arms on neutral DS input; evaluate_blocker also records (kind, port, index)
+// while disarmed into *out_armed; blocker reads it; armed queries without
 // evaluating. All return TALOS_ERR on error.
 int64_t talos_operator_arming_open(TalosNode* node);
 int32_t talos_operator_arming_evaluate(TalosNode* node, int64_t arming,
@@ -434,13 +438,9 @@ enum {  // talos::DynamicCompareOp
   TALOS_DYNAMIC_COMPARE_AT_MOST = 3,
 };
 
-// Opens a DynamicActions set on `node` from a JSON array of action specs:
-// [{"name", "subsystem", "source"?, "target": {...}, "defaults"?: {...},
-//   "until"?: {"topic"?, "field", "op"?, "value"}}].
-// Duplicate keys in any JSON object are refused. Validation errors before
-// endpoint registration leave the node usable; a failure after registration
-// has already added endpoints fails the node's start, naming DynamicActions.
-// Returns its handle index (>= 0), or -1 on error (with talos_last_error()).
+// Opens DynamicActions on `node` from JSON specs [{"name", "subsystem",
+// "source"?, "target": {...}, "defaults"?: {...}, "until"?: {...}}]. Refuses
+// duplicate keys. Returns handle index (>= 0) or -1 on error.
 int64_t talos_dynamic_actions_open(TalosNode* node, const char* specs_json);
 // 1 once bound against a non-null DeclaredGraph, 0 in Pass 1 or empty,
 // TALOS_ERR on error.

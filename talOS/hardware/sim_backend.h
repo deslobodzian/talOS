@@ -260,6 +260,10 @@ class SimBackend final : public SimBackendBase {
     pwm_outputs_ = {};
     leds_ = {};
   }
+  bool ApplyMotorTuning(const MotorTuningRequest& request,
+                        MotorTuningAck& out_ack) override {
+    return ApplyTuningToConfig(config_, request, out_ack);
+  }
 
   // Reset handling (SimulateDeviceReset): the gateway restores
   // configuration and drops obsolete demand. Restore clears latched commands

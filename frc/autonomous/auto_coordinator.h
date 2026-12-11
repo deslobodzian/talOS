@@ -148,6 +148,10 @@ class AutoCoordinator {
   }
   std::size_t routine_count() const noexcept { return routines_.size(); }
   std::string_view routine_name(std::size_t index) const noexcept;
+  std::optional<StartPose> start_pose(std::size_t index) const noexcept;
+  // Disabled-only routine selection (REQ-SAFE-49). Returns true iff updated.
+  bool SelectRoutine(std::uint8_t index,
+                     const talos::DriverStation& ds) noexcept;
   ::autonomous::Phase phase() const noexcept { return phase_; }
   std::uint8_t selected_routine() const noexcept {
     return session_.selected_routine();

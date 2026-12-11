@@ -52,6 +52,7 @@ cc_library(
         "//talOS/hardware:codecs",
         "//talOS/introspection:describe",
         "//talOS/ipc",
+        "//talOS/msgs:tuning",
         "//talOS/protocol:frame",
         "//talOS/rtms:wake",
     ],
@@ -133,6 +134,23 @@ cc_test(
         "//talOS/hardware:merge",
         "//talOS/ipc",
         "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "tuning_bridge_test",
+    size = "small",
+    srcs = ["tuning_bridge_test.cc"],
+    deps = [
+        ":in_process_gateway",
+        ":node_lib",
+        ":trust_test_support",
+        "//talOS/configuration",
+        "//talOS/hardware",
+        "//talOS/ipc",
+        "//talOS/msgs:tuning",
+        "//talOS/protocol",
         "@googletest//:gtest_main",
     ],
 )

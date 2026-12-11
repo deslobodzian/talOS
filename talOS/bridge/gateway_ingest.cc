@@ -486,6 +486,127 @@ void HardwareNode::HandleGatewayFrame(const protocol::DecodedFrame& frame,
     std::memcpy(pkt.data.data(), frame.payload, n);
     if (s.ds_pub_) s.ds_pub_->write(pkt);
     ++s.driver_station_packets_received_;
+    return;
+  }
+
+  if (frame.header.type == protocol::FrameType::kHardwareTuningAck &&
+      s.robot_config_.studio.allow_disabled_writes) {
+    MotorTuningAck ack{};
+    if (!Decode({frame.payload, frame.payload_size}, ack) ||
+        ack.config_id != s.config_id_ || s.last_boot_id_ == 0 ||
+        ack.boot_id != s.last_boot_id_) {
+      return;
+    }
+    s.PublishTuningStatus(ack, now_us);
+  }
+}
+
+void HardwareNode::Impl::PublishTuningStatus(const MotorTuningAck& ack,
+                                             uint64_t now_us) {
+  if (!tuning_status_pub_) return;
+  const ::tuning::MotorTuningStatus msg{
+      ack.sequence,
+      ack.motor_id,
+      ack.slot,
+      static_cast<::tuning::TuningStatus>(static_cast<uint8_t>(ack.status)),
+      ack.gains.gravity_type == GravityType::kArmCosine
+          ? ::tuning::GravityKind::ARM_COSINE
+          : ::tuning::GravityKind::ELEVATOR_STATIC,
+      ack.gains.p,
+      ack.gains.i,
+      ack.gains.d,
+      ack.gains.s,
+      ack.gains.v,
+      ack.gains.a,
+      ack.gains.g,
+      ack.cruise_velocity_rps,
+      ack.acceleration_rps2,
+      ack.jerk_rps3,
+      ack.motion_magic_expo_kv,
+      ack.motion_magic_expo_ka};
+  Publish(*tuning_status_pub_,
+          static_cast<uint16_t>(tuning_status_source_index_), msg, now_us);
+  ++tuning_statuses_published_;
+}
+
+void HardwareNode::Impl::DrainTuningCommands(uint64_t now_us) {
+  if (!tuning_sub_) return;
+  constexpr int kMaxTuningPerTick = 8;
+  for (int n = 0; n < kMaxTuningPerTick; ++n) {
+    const auto received = tuning_sub_->read();
+    if (!received.has_value()) break;
+    ++tuning_commands_received_;
+    const auto& cmd = *received;
+    MotorTuningRequest req{};
+    req.config_id = config_id_;
+    req.boot_id = last_boot_id_;
+    req.sequence = cmd.request_id();
+    req.motor_id = cmd.motor_id();
+    req.slot = cmd.slot_index();
+    req.gains = Gains{cmd.kp_ratio(),
+                      cmd.ki_ratio(),
+                      cmd.kd_ratio(),
+                      cmd.ks_ratio(),
+                      cmd.kv_ratio(),
+                      cmd.ka_ratio(),
+                      cmd.kg_ratio(),
+                      cmd.gravity_type() == ::tuning::GravityKind::ARM_COSINE
+                          ? GravityType::kArmCosine
+                          : GravityType::kElevatorStatic};
+    req.cruise_velocity_rps = cmd.cruise_velocity_rps();
+    req.acceleration_rps2 = cmd.acceleration_rps2();
+    req.jerk_rps3 = cmd.jerk_ratio();
+    req.motion_magic_expo_kv = cmd.expo_kv_ratio();
+    req.motion_magic_expo_ka = cmd.expo_ka_ratio();
+
+    if (!link_ready_ || !StateFresh(now_us) || !is_configured_ ||
+        last_boot_id_ == 0) {
+      MotorTuningAck refused{};
+      refused.config_id = config_id_;
+      refused.boot_id = last_boot_id_;
+      refused.sequence = req.sequence;
+      refused.motor_id = req.motor_id;
+      refused.slot = req.slot;
+      refused.status = TuningAckStatus::kRefusedIdentity;
+      PublishTuningStatus(refused, now_us);
+      continue;
+    }
+    if ((last_state_flags_ & kEnabled) != 0) {
+      MotorTuningAck refused{};
+      refused.config_id = config_id_;
+      refused.boot_id = last_boot_id_;
+      refused.sequence = req.sequence;
+      refused.motor_id = req.motor_id;
+      refused.slot = req.slot;
+      refused.status = TuningAckStatus::kRefusedEnabled;
+      PublishTuningStatus(refused, now_us);
+      continue;
+    }
+    std::array<uint8_t, kMotorTuningRequestSize> wire{};
+    const std::size_t size = Encode(req, wire);
+    if (size == 0) {
+      MotorTuningAck refused{};
+      refused.config_id = config_id_;
+      refused.boot_id = last_boot_id_;
+      refused.sequence = req.sequence;
+      refused.motor_id = req.motor_id;
+      refused.slot = req.slot;
+      refused.status = TuningAckStatus::kInvalidValue;
+      PublishTuningStatus(refused, now_us);
+      continue;
+    }
+    const auto status = SendToGateway(protocol::FrameType::kHardwareTuning,
+                                      now_us, wire.data(), size);
+    if (status != protocol::UdpStatus::kOk) {
+      MotorTuningAck failed{};
+      failed.config_id = config_id_;
+      failed.boot_id = last_boot_id_;
+      failed.sequence = req.sequence;
+      failed.motor_id = req.motor_id;
+      failed.slot = req.slot;
+      failed.status = TuningAckStatus::kBackendFailed;
+      PublishTuningStatus(failed, now_us);
+    }
   }
 }
 

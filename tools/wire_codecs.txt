@@ -18,6 +18,8 @@ codec talOS/hardware/messages.h
 codec talOS/hardware/messages.cc
 codec talOS/hardware/config_wire.h
 codec talOS/hardware/config_wire.cc
+codec talOS/hardware/tuning.h
+codec talOS/hardware/tuning.cc
 
 # The caller's payload, already encoded, moved behind the header.
 exempt talOS/protocol/frame.cc 1 std::memmove(out + kFrameHeaderSize, payload, payload_size);

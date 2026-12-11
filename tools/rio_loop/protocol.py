@@ -13,10 +13,11 @@ import struct
 # and talOS/protocol/frame.h encode it at protocol version 13. A frame of
 # another version fails the run rather than being misread: a layout change
 # updates this decoder (RULES.md 9).
-PROTOCOL_VERSION = 13
+PROTOCOL_VERSION = 14
 FRAME_MAGIC = 0x4F4952534F4C4154
 FRAME_HEADER = struct.Struct("<QHHHHQQII")
 STATE_FRAME, COMMAND_FRAME, DRIVER_STATION_FRAME = 20, 21, 24
+TUNING_FRAME, TUNING_ACK_FRAME = 26, 27
 # config, boot, epoch, sample time, last command sequence, clock probe, tick
 # sequence, build revision; build program and dirty; flags; eight u8 counts.
 STATE_BASE = struct.Struct("<8QBBI8B")

@@ -1,7 +1,7 @@
-// Student Actions catalog & C++ ActionRegistry snippet builder.
-// Merges discovered C++/TOML/manifest actions with any unbound action names
-// referenced across spatial path events and routine steps (including inside
-// parallel / deadline / race branches).
+// Student Actions catalog & C++ / Python action snippet builders.
+// Merges discovered Python/C++/TOML/manifest actions with any unbound action
+// names referenced across spatial path events and routine steps (including
+// inside parallel / deadline / race branches).
 
 import {parseRoutineStep} from './routine_grammar';
 import type {
@@ -12,6 +12,22 @@ import type {
 } from './types';
 
 export type CatalogActionKind = ActionKind | 'unbound';
+export type ActionBadgeTone = 'ok' | 'accent' | 'warn' | 'neutral';
+
+export function actionKindLabel(kind: CatalogActionKind): string {
+  if (kind === 'python') return 'Python';
+  if (kind === 'cpp') return 'C++';
+  if (kind === 'toml') return 'TOML';
+  if (kind === 'manifest') return 'Manifest';
+  return 'Unbound';
+}
+
+export function actionKindTone(kind: CatalogActionKind): ActionBadgeTone {
+  if (kind === 'unbound') return 'warn';
+  if (kind === 'python') return 'accent';
+  if (kind === 'cpp') return 'ok';
+  return 'neutral';
+}
 
 export interface ActionCatalogEntry {
   name: string;
@@ -21,10 +37,21 @@ export interface ActionCatalogEntry {
   source: string;
   summary: string;
   default_timeout_s?: number;
+  requirements: string[];
   file_path?: string;
   line?: number;
   pathUsages: string[];
   routineUsages: string[];
+}
+
+export function effectiveActionRequirements(act: {
+  requirements?: readonly string[];
+  subsystem?: string;
+}): string[] {
+  if (act.requirements !== undefined) {
+    return act.requirements.filter(r => r.length > 0);
+  }
+  return act.subsystem ? [act.subsystem] : [];
 }
 
 function collectActionRefsFromStep(
@@ -102,6 +129,7 @@ export function buildActionCatalog(
       source: act.source,
       summary: act.summary,
       default_timeout_s: act.default_timeout_s,
+      requirements: effectiveActionRequirements(act),
       file_path: act.file_path,
       line: act.line,
       pathUsages: [],
@@ -118,7 +146,9 @@ export function buildActionCatalog(
         unbound: true,
         subsystem: '',
         source: 'unbound',
-        summary: 'Referenced in a path or routine, not yet registered in C++ or TOML.',
+        summary:
+          'Referenced in a path or routine, not yet registered in C++, Python, or TOML.',
+        requirements: [],
         pathUsages: [],
         routineUsages: [],
       };
@@ -147,12 +177,13 @@ export function buildActionCatalog(
     }
   }
 
-  // Sort: unbound first (needs student attention), then C++, then TOML/manifest, alpha within group.
+  // Sort: unbound first (needs student attention), then Python, C++, manifest, TOML; alpha within group.
   const rank = (k: CatalogActionKind): number => {
     if (k === 'unbound') return 0;
-    if (k === 'cpp') return 1;
-    if (k === 'manifest') return 2;
-    return 3;
+    if (k === 'python') return 1;
+    if (k === 'cpp') return 2;
+    if (k === 'manifest') return 3;
+    return 4;
   };
   return Array.from(byName.values()).sort(
     (a, b) => rank(a.kind) - rank(b.kind) || a.name.localeCompare(b.name),
@@ -198,4 +229,43 @@ export function generateCppActionSnippet(
     '    },',
     `    "${safeSub}", ${timeoutLiteral});`,
   ].join('\n');
+}
+
+function escapePythonString(s: string): string {
+  return s
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n');
+}
+
+// Generates a `talos.DynamicActionSpec` snippet matching
+// `talOS/python/talos/_dynamic_actions.py` AND the offline Python scanner in
+// `studio/auto/auto_actions_py_scan.cc`.
+export function generatePythonActionSnippet(
+  name: string,
+  subsystem = 'mechanism',
+  summary = 'Custom autonomous action',
+  source = 'auto',
+): string {
+  const safeName = escapePythonString(name.trim() || 'my_action');
+  const safeSub = escapePythonString(subsystem.trim() || 'mechanism');
+  const safeSource = escapePythonString(source.trim() || 'auto');
+  const safeSummary = summary.replace(/[\r\n]+/g, ' ').trim();
+  const lines = [
+    '# Paste into your Python autonomous node (talos.DynamicActionSpec):',
+    'from talos import DynamicActionSpec, DynamicActions',
+    '',
+  ];
+  if (safeSummary) lines.push(`# ${safeSummary}`);
+  lines.push(
+    'spec = DynamicActionSpec(',
+    `    name="${safeName}",`,
+    `    subsystem="${safeSub}",`,
+    '    target={"setpoint": 1.0},',
+    `    source="${safeSource}",`,
+    ')',
+    'actions = DynamicActions(node, [spec])',
+  );
+  return lines.join('\n');
 }

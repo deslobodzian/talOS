@@ -211,6 +211,21 @@ class Endpoint {
         continue;
       }
 
+      if (frame.header.type == protocol::FrameType::kHardwareTuning) {
+        MotorTuningRequest req{};
+        if (Decode({frame.payload, frame.payload_size}, req)) {
+          const MotorTuningAck ack = gateway_.ApplyTuning(req);
+          std::array<uint8_t, kMotorTuningAckSize> ack_buf{};
+          const auto ack_len = Encode(ack, ack_buf);
+          if (ack_len > 0 && !ack_needs_new_socket()) {
+            ack_status =
+                Worse(ack_status, Send(protocol::FrameType::kHardwareTuningAck,
+                                       now_us, ack_buf.data(), ack_len));
+          }
+        }
+        continue;
+      }
+
       if (frame.header.type != protocol::FrameType::kHardwareCommand) continue;
       const uint64_t sequence = frame.header.sequence;
       Command command;

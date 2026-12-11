@@ -31,10 +31,13 @@
 #include "talOS/hardware/merge.h"
 #include "talOS/hardware/messages.h"
 #include "talOS/hardware/packet.h"
+#include "talOS/hardware/tuning.h"
 #include "talOS/introspection/registry.h"
 #include "talOS/ipc/publisher.h"
 #include "talOS/ipc/subscriber.h"
 #include "talOS/protocol/udp.h"
+#include "tuning/topics.h"
+#include "tuning/tuning_generated.h"
 
 namespace talos::hardware {
 
@@ -141,7 +144,7 @@ struct HardwareNode::Impl {
   static constexpr uint64_t kUnansweredBootLogPeriodUs = 10'000'000;
 
   // Lifecycle & introspection (node.cc).
-  static const std::vector<introspect::EndpointAttribute>& EndpointAttributes();
+  std::vector<introspect::EndpointAttribute> EndpointAttributes() const;
   void IndexActuators();
   void BuildIntrospectionManifest();
   std::uint64_t DispatchCount() const;
@@ -170,6 +173,8 @@ struct HardwareNode::Impl {
   void InvalidateRequests(uint64_t now_us);
   uint64_t CommandDueUs(uint64_t now_us) const;
   void MergeAndPublishCommands(uint64_t now_us);
+  void DrainTuningCommands(uint64_t now_us);
+  void PublishTuningStatus(const MotorTuningAck& ack, uint64_t now_us);
 
   // Link/clock/watchdog health & logged publishing (link_health.cc).
   bool AnswersRecentProbe(uint64_t echo_us, uint64_t now_us) const;
@@ -212,6 +217,13 @@ struct HardwareNode::Impl {
   std::unique_ptr<ipc::Publisher<talos::hardware::Packet>> cmd_pub_;
   std::unique_ptr<ipc::Publisher<talos::hardware::Packet>> ds_pub_;
   std::unique_ptr<ipc::Publisher<bridge::BridgeStatus>> status_pub_;
+  std::unique_ptr<ipc::Subscriber<::tuning::MotorTuningCommand>> tuning_sub_;
+  std::unique_ptr<ipc::Publisher<::tuning::MotorTuningStatus>>
+      tuning_status_pub_;
+  std::size_t tuning_cmd_source_index_{0};
+  std::size_t tuning_status_source_index_{0};
+  uint64_t tuning_commands_received_{0};
+  uint64_t tuning_statuses_published_{0};
 
   std::map<std::string, SubsystemTracker> subsystems_;
   Command full_cmd_{};

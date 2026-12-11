@@ -26,7 +26,17 @@ import type {
   SystemState
 } from './types';
 import type {WorkerMessage, WorkerPort} from './worker-client';
+import {bridgeHttpUrl} from './http';
 import {STALE_AFTER_NS} from './freshness';
+
+// Derives the bridge's HTTP(S) base origin from its WebSocket URL
+// (`ws://` -> `http://`, `wss://` -> `https://`, stripping `/telemetry` and any
+// trailing slash, query, or hash). Returns null for absent or non-WebSocket URLs.
+export function bridgeHttpBaseUrl(wsUrl: string|null|undefined): string|null {
+  if (!wsUrl) return null;
+  const root = bridgeHttpUrl(wsUrl, '/');
+  return root ? root.replace(/\/$/, '') : null;
+}
 
 export type Studio = {
   store: TelemetryStore;
@@ -41,6 +51,10 @@ export type Studio = {
   // null without any; never part of a recording.
   pieces: PiecesSnapshot|null;
   actions: StudioActions;
+  // Active live bridge WebSocket URL (null when idle, demo, or replay) and its
+  // derived HTTP(S) base origin for REST queries (REQ-SAFE-49).
+  readonly bridgeUrl: string|null;
+  bridgeHttpBaseUrl(): string|null;
   // The source panels read: `recorded` while one is open, else live.
   readonly source: DataSource;
   readonly recorded: RecordedSource|null;
@@ -111,6 +125,7 @@ class StudioImpl implements Studio {
   simScene: SimSceneState;
   pieces: PiecesSnapshot|null = null;
   actions: StudioActions;
+  bridgeUrl: string|null = null;
   recorded: RecordedSource|null = null;
   private readonly live: LiveSource;
   private unsubscribeRecorded: (() => void)|null = null;
@@ -122,7 +137,8 @@ class StudioImpl implements Studio {
               scheduler: (cb: () => void) => void, playback: PlaybackState,
               system: SystemState, manifest: SessionManifest|null = null,
               manifestError = '',
-              simScene: SimSceneState = EMPTY_SIM_SCENE_STATE) {
+              simScene: SimSceneState = EMPTY_SIM_SCENE_STATE,
+              bridgeUrl: string|null = null) {
     this.store = store;
     this.actions = actions;
     this.scheduler = scheduler;
@@ -131,8 +147,11 @@ class StudioImpl implements Studio {
     this.manifest = manifest;
     this.manifestError = manifestError;
     this.simScene = simScene;
+    this.bridgeUrl = bridgeUrl;
     this.live = new LiveSource(store, () => this.playback);
   }
+
+  bridgeHttpBaseUrl = (): string|null => bridgeHttpBaseUrl(this.bridgeUrl);
 
   get source(): DataSource {
     return this.recorded ?? this.live;
@@ -214,12 +233,16 @@ export function createWorkerStudio(
 
   studio.actions = {
     connect(url: string) {
+      studio.bridgeUrl = url;
       client.restart();
       post({type: 'connect', url});
+      studio.notify();
     },
     demo() {
+      studio.bridgeUrl = null;
       client.restart();
       post({type: 'demo'});
+      studio.notify();
     },
     setMode(mode: Mode) {
       post({type: 'mode', mode});
@@ -235,8 +258,10 @@ export function createWorkerStudio(
     },
     async importLog(file: File) {
       const buffer = await file.arrayBuffer();
+      studio.bridgeUrl = null;
       client.restart();
       post({type: 'import', buffer}, [buffer]);
+      studio.notify();
     },
     exportLog() {
       post({type: 'export'});
@@ -317,6 +342,7 @@ export function createStaticStudio(input: {
   manifest?: SessionManifest|null;
   manifestError?: string;
   simScene?: SimSceneState;
+  bridgeUrl?: string|null;
 } = {}): Studio {
   const scheduler = (cb: () => void) => queueMicrotask(cb);
   const store = new TelemetryStore(scheduler);
@@ -365,7 +391,8 @@ export function createStaticStudio(input: {
 
   return new StudioImpl(store, actions, scheduler, playback, system,
                         input.manifest ?? null, input.manifestError ?? '',
-                        input.simScene ?? EMPTY_SIM_SCENE_STATE);
+                        input.simScene ?? EMPTY_SIM_SCENE_STATE,
+                        input.bridgeUrl ?? null);
 }
 
 const StudioContext = createContext<Studio|null>(null);

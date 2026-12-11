@@ -161,6 +161,11 @@ class MatchSession {
   void AdoptFmsMatchIfMissing(const talos::DriverStation& ds,
                               bool armed) noexcept;
   void UpdateSelection(const talos::DriverStation& ds) noexcept;
+  // Selects a routine directly while disabled and unarmed (e.g., from
+  // /autonomous/command/select). Fails closed while enabled, armed, or out of
+  // range (REQ-SAFE-49).
+  bool SelectRoutine(std::uint8_t index, const talos::DriverStation& ds,
+                     bool armed) noexcept;
   bool IsNewMatch(const talos::DriverStation& ds,
                   talos::Time now) const noexcept;
 

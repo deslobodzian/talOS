@@ -25,7 +25,7 @@ talOS/hardware/gateway_test.cc 6582
 talOS/hardware/sim_physics_test.cc 5233
 talOS/introspection/names_test.cc 2556
 talOS/launcher/closed_output_test.cc 1563
-talOS/launcher/launcher_test.cc 7085
+talOS/launcher/launcher_test.cc 7082
 talOS/launcher/session_report_test.py 1729
 talOS/launcher/supervision_test.cc 8692
 talOS/mechanisms/position_mechanism_test.cc 3242

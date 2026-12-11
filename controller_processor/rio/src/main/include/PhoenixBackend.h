@@ -73,6 +73,8 @@ class PhoenixBackend final : public talos::hardware::Backend {
       std::span<const talos::hardware::PwmRequest> pwm_outputs,
       std::span<const talos::hardware::LedRequest> leds) override;
   void Neutral() override;
+  bool ApplyMotorTuning(const talos::hardware::MotorTuningRequest& request,
+                        talos::hardware::MotorTuningAck& out_ack) override;
   // The loop watchdog's thread (LoopWatchdog.h), while the loop thread is
   // stalled: PWM outputs disabled, DIO outputs false, then NeutralOut to every
   // motor. It touches only the device handles, never the loop thread's

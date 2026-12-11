@@ -613,6 +613,37 @@ void ParseAutonomousPoses(const toml::table& auto_tbl,
   }
 }
 
+std::string_view ActionKindToString(ActionKind kind) noexcept {
+  switch (kind) {
+    case ActionKind::kToml:
+      return "toml";
+    case ActionKind::kCpp:
+      return "cpp";
+    case ActionKind::kPython:
+      return "python";
+    case ActionKind::kManifest:
+      return "manifest";
+  }
+  return "toml";
+}
+
+ActionKind ParseActionKind(std::string_view raw, ActionKind fallback) noexcept {
+  if (raw == "cpp" || raw == "code") return ActionKind::kCpp;
+  if (raw == "python" || raw == "py") return ActionKind::kPython;
+  if (raw == "toml") return ActionKind::kToml;
+  if (raw == "manifest") return ActionKind::kManifest;
+  return fallback;
+}
+
+std::vector<std::string> EffectiveActionRequirements(
+    const LoadedAction& action) {
+  if (action.has_explicit_requirements || !action.requirements.empty()) {
+    return action.requirements;
+  }
+  if (!action.subsystem.empty()) return {action.subsystem};
+  return {};
+}
+
 void ParseAutonomousActions(const toml::table& auto_tbl,
                             std::vector<LoadedAction>& out_actions) {
   const auto* act_tbl = auto_tbl["action"].as_table();
@@ -625,7 +656,7 @@ void ParseAutonomousActions(const toml::table& auto_tbl,
     act.subsystem = (*at)["subsystem"].value_or(std::string{});
     act.source = (*at)["source"].value_or(std::string{"auto"});
     const std::string raw_kind = (*at)["kind"].value_or(std::string{});
-    act.kind = (raw_kind == "cpp" || raw_kind == "code") ? "cpp" : "toml";
+    act.kind = ParseActionKind(raw_kind, ActionKind::kToml);
     if (const auto summary = (*at)["summary"].value<std::string>();
         summary && !summary->empty()) {
       act.summary = *summary;
@@ -637,6 +668,17 @@ void ParseAutonomousActions(const toml::table& auto_tbl,
     if (const auto timeout = (*at)["default_timeout_s"].value<double>();
         timeout && std::isfinite(*timeout) && *timeout >= 0.0) {
       act.default_timeout_s = timeout;
+    }
+    if (const auto* reqs = (*at)["requirements"].as_array()) {
+      for (const auto& elem : *reqs) {
+        if (auto s = elem.value<std::string>();
+            s && !s->empty() &&
+            std::find(act.requirements.begin(), act.requirements.end(), *s) ==
+                act.requirements.end()) {
+          act.requirements.push_back(std::move(*s));
+        }
+      }
+      if (!act.requirements.empty()) act.has_explicit_requirements = true;
     }
     out_actions.push_back(std::move(act));
   }

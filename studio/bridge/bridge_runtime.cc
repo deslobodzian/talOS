@@ -185,7 +185,10 @@ void PiecesTopic::read() {
   }
 }
 
-Bridge::~Bridge() { detach(); }
+Bridge::~Bridge() {
+  disabled_writes.Detach();
+  detach();
+}
 
 void Bridge::report_registration() {
   if (!registration) return;
@@ -198,6 +201,7 @@ void Bridge::report_registration() {
   registration->set_source(1, pieces.events, pieces.dropped,
                            pieces.queue ? pieces.queue->writer_sequence() : 0,
                            0, 0, 0);
+  disabled_writes.ReportRegistration(*registration, 2);
   registration->end_sample();
 }
 
@@ -255,6 +259,7 @@ void Bridge::watch(std::int64_t now_ns) {
   if (now_ns < schedule.check_due_ns) return;
   check_segment();
   pieces.check(wake);
+  disabled_writes.CheckSegments(wake);
   schedule.check_due_ns = now_ns + (queue ? kAttachedCheckNs : kWaitingCheckNs);
 }
 
@@ -521,6 +526,7 @@ talos::introspect::NodeSnapshot Bridge::self() const {
   read_pieces.dropped = pieces.dropped;
   read_pieces.sequence = pieces.queue ? pieces.queue->writer_sequence() : 0;
   node.sources.push_back(std::move(read_pieces));
+  disabled_writes.AppendSelfSources(node, 2);
   return node;
 }
 
@@ -603,6 +609,10 @@ void Bridge::service(std::int64_t now_ns) {
       pieces.read();
     }
   }
+  // Opt-in disabled-only write observers (/hw/state, /hw/state/driver_station,
+  // /talos/status/tuning, /autonomous/state); no-op when writes are disabled.
+  disabled_writes.Poll(RtmsMonotonicNowNs());
+  disabled_writes.ArmWakes(wake, backlog);
   // Every pass, not only on a new tick: a pass woken by the budget's refill
   // or a client's heartbeat (next_wake_ns) sends what is due.
   pass_clients();

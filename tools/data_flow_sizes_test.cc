@@ -20,6 +20,7 @@
 #include "talOS/hardware/messages.h"
 #include "talOS/hardware/packet.h"
 #include "talOS/hardware/sim_rings.h"
+#include "talOS/hardware/tuning.h"
 #include "talOS/introspection/registry.h"
 #include "talOS/protocol/frame.h"
 #include "talOS/protocol/types.h"
@@ -57,14 +58,16 @@ void ExpectRtmsSlot() {
 
 // REQ-DEV-35
 TEST(DataFlowSizesTest, UdpFrameAndHardwareWireBudgets) {
-  static_assert(kProtocolVersion == 13);
+  static_assert(kProtocolVersion == 14);
   static_assert(kFrameHeaderSize == 40);
   static_assert(kMaxPayloadSize == 1432);
   static_assert(kMaxFrameSize == kFrameHeaderSize + kMaxPayloadSize);
   static_assert(kMaxFrameSize == 1472);
   static_assert(kMaxFrameSize <= kUdpEthernetMtuPayloadBytes);
+  static_assert(hw::kMotorTuningRequestSize == 120);
+  static_assert(hw::kMotorTuningAckSize == 121);
 
-  EXPECT_EQ(kProtocolVersion, std::uint16_t{13});
+  EXPECT_EQ(kProtocolVersion, std::uint16_t{14});
   EXPECT_EQ(kFrameHeaderSize, std::size_t{40});
   EXPECT_EQ(kMaxPayloadSize, std::size_t{1432});
   EXPECT_EQ(kMaxFrameSize, std::size_t{1472});

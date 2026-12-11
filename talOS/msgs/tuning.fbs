@@ -1,0 +1,76 @@
+namespace tuning;
+
+// Status of a disabled-only motor PID/MotionMagic tuning transaction
+// (mirrors talos::hardware::TuningAckStatus; append-only wire values).
+enum TuningStatus : ubyte {
+  OK = 0,
+  REFUSED_ENABLED = 1,
+  REFUSED_IDENTITY = 2,
+  UNKNOWN_MOTOR = 3,
+  INVALID_VALUE = 4,
+  BACKEND_FAILED = 5,
+  BUSY_CONFIGURING = 6,
+}
+
+// Feedforward gravity model (mirrors talos::hardware::GravityType).
+enum GravityKind : ubyte {
+  ELEVATOR_STATIC = 0,
+  ARM_COSINE = 1,
+}
+
+// Disabled-only motor PID/FF/MotionMagic gain update request, published on
+// /talos/command/tuning by studio_bridge when --allow-disabled-writes is active
+// and consumed optionally by hardware_node.
+// Gain fields carry `_ratio` because their engineering units depend on motor
+// control mode (Voltage vs TorqueCurrentFOC); jerk_ratio is in rot/s^3.
+struct MotorTuningCommand {
+  request_id:uint32;
+  motor_id:uint16;
+  slot_index:ubyte;
+  gravity_type:GravityKind;
+  kp_ratio:double;
+  ki_ratio:double;
+  kd_ratio:double;
+  ks_ratio:double;
+  kv_ratio:double;
+  ka_ratio:double;
+  kg_ratio:double;
+  cruise_velocity_rps:double;
+  acceleration_rps2:double;
+  jerk_ratio:double;
+  expo_kv_ratio:double;
+  expo_ka_ratio:double;
+}
+
+// Authoritative hardware readback of a motor tuning transaction, published on
+// /talos/status/tuning by hardware_node after the gateway replies (or rejects).
+struct MotorTuningStatus {
+  request_id:uint32;
+  motor_id:uint16;
+  slot_index:ubyte;
+  status:TuningStatus;
+  gravity_type:GravityKind;
+  kp_ratio:double;
+  ki_ratio:double;
+  kd_ratio:double;
+  ks_ratio:double;
+  kv_ratio:double;
+  ka_ratio:double;
+  kg_ratio:double;
+  cruise_velocity_rps:double;
+  acceleration_rps2:double;
+  jerk_ratio:double;
+  expo_kv_ratio:double;
+  expo_ka_ratio:double;
+}
+
+// Disabled-only scalar parameter update request for talos::TunableDouble /
+// talos.TunableFloat, published on /talos/command/param.
+// key_id is FNV-1a 64-bit of "<subsystem>.<key>"; value_ratio carries the
+// scalar in the parameter's own TOML units.
+struct ParamTuningCommand {
+  request_id:uint32;
+  key_id:uint64;
+  value_ratio:double;
+  reset_to_saved:bool;
+}

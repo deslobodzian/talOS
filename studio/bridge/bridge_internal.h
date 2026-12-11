@@ -21,6 +21,7 @@
 
 #include "sim/sim_generated.h"
 #include "sim/topics.h"
+#include "studio/bridge/disabled_writes.h"
 #include "studio/bridge/drive.h"
 #include "studio/bridge/pieces.h"
 #include "studio/bridge/system.h"
@@ -87,6 +88,8 @@ struct BridgeCliOptions {
   std::uint64_t session_id = 0;
   unsigned idle_timeout_s = kIdleTimeoutS;
   bool simulation = false;
+  bool allow_disabled_writes = false;
+  std::string config_write_root;
 };
 
 // The MuJoCo gateway's game pieces (README.md "Game pieces"): an optional
@@ -139,6 +142,9 @@ struct Bridge {
   bool backlog = false;
   WakeSchedule schedule;
   PiecesTopic pieces;
+  DisabledWritesManager disabled_writes;
+  std::uint16_t bound_port = 0;
+  bool loopback_listen = false;
   std::string attach_error;
   ClientRotation<Socket*> clients;
   SharedReservation<Socket*> shared_reservation;

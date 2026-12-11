@@ -202,6 +202,16 @@ js_test(
     patch_node_fs = False,
 )
 
+js_test(
+    name = "auto_python_actions_test",
+    size = "small",
+    chdir = "studio",
+    data = [":auto_sources"],
+    entry_point = "//studio/auto:test_runner",
+    fixed_args = ["auto_python_actions.test.tsx"],
+    patch_node_fs = False,
+)
+
 vite_bin.vite_binary(
     name = "dev",
     chdir = "studio",
@@ -237,6 +247,7 @@ STUDIO_TESTS = {
     "core_test": "core.test.ts",
     "declared_test": "declared.test.ts",
     "discovery_test": "discovery.test.ts",
+    "drive_auto_selector_test": "drive_auto_selector.test.ts",
     "drive_test": "drive.test.ts",
     "events_panel_test": "events_panel.test.tsx",
     "events_test": "events.test.ts",
@@ -264,6 +275,7 @@ STUDIO_TESTS = {
     "subsystems_test": "subsystems.test.tsx",
     "system_test": "system.test.ts",
     "telemetry_golden_test": "telemetry_golden.test.ts",
+    "tuning_test": "tuning.test.tsx",
     "view_test": "view.test.tsx",
     "vision_test": "vision.test.tsx",
     "worker_test": "worker.test.ts",
@@ -442,13 +454,17 @@ py_test(
 test_suite(
     name = "tests",
     tests = [":" + name for name in STUDIO_TESTS] + [
+        ":auto_python_actions_test",
         ":auto_safety_ux_test",
         ":auto_typecheck",
         ":auto_ui_test",
         ":typecheck",
+        "//studio/auto:auto_actions_scan_test",
         "//studio/auto:auto_api_extended_test",
         "//studio/auto:auto_api_test",
         "//studio/bridge:describe_test",
+        "//studio/bridge:disabled_writes_integration_test",
+        "//studio/bridge:disabled_writes_test",
         "//studio/bridge:fast_slots_test",
         "//studio/bridge:integration_test",
         "//studio/bridge:missing_pages_test",

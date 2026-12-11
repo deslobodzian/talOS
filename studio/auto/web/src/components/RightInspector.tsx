@@ -5,8 +5,12 @@
 
 import React, {useState} from 'react';
 import {
+  actionKindLabel,
+  actionKindTone,
+  effectiveActionRequirements,
   extractActionFromEvent,
   generateCppActionSnippet,
+  generatePythonActionSnippet,
 } from '../action_catalog';
 import {DEG_TO_RAD, RAD_TO_DEG, wrapAngleRad} from '../field_math';
 import {
@@ -88,6 +92,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onRequestDeleteSelection,
 }) => {
   const [copiedEventCpp, setCopiedEventCpp] = useState(false);
+  const [copiedEventPy, setCopiedEventPy] = useState(false);
 
   const reqVsActual = evaluation?.requested_vs_actual;
   const hasClamping =
@@ -697,9 +702,15 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               ev.action,
               subsystemSet,
             );
+            const matchedAction =
+              extractedAction !== null
+                ? actions.find(a => a.name === extractedAction)
+                : undefined;
+            const matchedReqs = matchedAction
+              ? effectiveActionRequirements(matchedAction)
+              : [];
             const isRegistered =
-              extractedAction === null ||
-              actions.some(a => a.name === extractedAction);
+              extractedAction === null || matchedAction !== undefined;
             const updateEv = (patch: Partial<typeof ev>) => {
               const {index: nextIdx} = updateEventSorted(
                 spec.events,
@@ -721,7 +732,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     <option
                       key={a.name}
                       value={a.name}
-                      label={`${a.kind.toUpperCase()} · ${a.summary}`}
+                      label={`${actionKindLabel(a.kind)} · ${a.summary}`}
                     />
                   ))}
                 </datalist>
@@ -783,6 +794,41 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     Informational marker (no action triggered at this arc length).
                   </div>
                 )}
+                {matchedAction && (
+                  <div
+                    className="event-action-info"
+                    data-testid="event-action-info"
+                  >
+                    <div className="action-card-head">
+                      <span className="mono action-name">
+                        {matchedAction.name}
+                      </span>
+                      <span
+                        className="status-tag"
+                        data-tone={actionKindTone(matchedAction.kind)}
+                        data-testid="event-action-kind"
+                      >
+                        {actionKindLabel(matchedAction.kind)}
+                      </span>
+                    </div>
+                    {matchedAction.summary && (
+                      <p className="action-summary">{matchedAction.summary}</p>
+                    )}
+                    {matchedReqs.length > 0 && (
+                      <div
+                        className="action-req-row"
+                        data-testid="event-action-requirements"
+                      >
+                        <span className="action-req-label">Requires</span>
+                        {matchedReqs.map(req => (
+                          <span key={req} className="req-tag mono">
+                            {req}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
                 {!isRegistered && extractedAction !== null && (
                   <div
                     className="notice-box"
@@ -791,8 +837,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   >
                     <strong>Unbound action:</strong>{' '}
                     <span className="mono">{extractedAction}</span> is not yet
-                    registered in C++ or TOML.
-                    <div style={{marginTop: 8}}>
+                    registered in Python, C++, or TOML.
+                    <div className="event-snippet-btns">
                       <button
                         type="button"
                         className="btn btn-compact"
@@ -811,6 +857,29 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                         <IconCopy size={14} />
                         <span>
                           {copiedEventCpp ? 'Copied C++' : 'Copy C++ snippet'}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-compact"
+                        data-testid="event-copy-python"
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(
+                              generatePythonActionSnippet(extractedAction),
+                            );
+                            setCopiedEventPy(true);
+                            setTimeout(() => setCopiedEventPy(false), 1500);
+                          } catch {
+                            // clipboard unavailable
+                          }
+                        }}
+                      >
+                        <IconCopy size={14} />
+                        <span>
+                          {copiedEventPy
+                            ? 'Copied Python'
+                            : 'Copy Python snippet'}
                         </span>
                       </button>
                     </div>

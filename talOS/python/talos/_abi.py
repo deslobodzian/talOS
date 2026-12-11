@@ -9,7 +9,7 @@ import math
 import os
 import threading
 
-_EXPECTED_ABI_VERSION = 46
+_EXPECTED_ABI_VERSION = 47
 _LIBRARIES = ("libtalos_node_testing.so", "libtalos_node.so")
 
 c_int8, c_uint8, c_int16 = (ctypes.c_int8, ctypes.c_uint8, ctypes.c_int16)
@@ -305,6 +305,10 @@ _SIGNATURES = {
     "talos_digital_input_sample": (c_int32, [c_void_p, c_int64, _P(Sample)]),
     "talos_analog_input_sample": (c_int32, [c_void_p, c_int64, _P(Sample)]),
     "talos_encoder_sample": (c_int32, [c_void_p, c_int64, _P(Sample)]),
+    "talos_tunable_double_open": (c_int64, [c_void_p, c_char_p, c_int32,
+                                            c_double, c_double, c_double]),
+    "talos_tunable_double_get": (c_int32, [c_void_p, c_int64, _P(c_double)]),
+    "talos_tunable_double_saved": (c_int32, [c_void_p, c_int64, _P(c_double)]),
     "talos_driver_station": (c_int32, [c_void_p, CALLBACK, c_void_p]),
     "talos_driver_station_read": (c_int32, [c_void_p, _P(DriverStation)]),
     "talos_driver_station_fms": (c_int32, [c_void_p, _P(FmsData)]),

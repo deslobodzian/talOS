@@ -1302,29 +1302,26 @@ TEST(LauncherTest, ExpectedLogRateCountsWhatEachLogStoresAtItsRate) {
        packet(SourceKind::FETCHER, hardware::RequestTopic("beta"))}};
   const TopicLoads loads = DeclaredTopicLoads({alpha, beta, bridge}, robot);
 
-  // Two motors: 84 + 2 x 45 + 47 encoded bytes after the Packet's size word.
+  // Two motors after the Packet's 4-byte size word.
+  const double state_b =
+      4 + hardware::kStateBaseSize + 2 * hardware::kMotorSampleSize;
+  const double cmd_b =
+      4 + hardware::kCommandBaseSize + hardware::kMotorRequestSize;
   const TopicLoad state = loads.at(hardware::kStateTopic);
   EXPECT_DOUBLE_EQ(state.per_second, 200);
-  EXPECT_DOUBLE_EQ(state.stored_bytes, 4 + 84 + 2 * 45 + 47);
-  // A request carries its owner's one motor: 38 + 20.
+  EXPECT_DOUBLE_EQ(state.stored_bytes, state_b);
   EXPECT_DOUBLE_EQ(loads.at(hardware::RequestTopic("beta")).stored_bytes,
-                   4 + 38 + 20);
-  // At most one command per owner request: here only beta's (alpha's
-  // describe sends none).
+                   cmd_b);
   const TopicLoad command = loads.at(hardware::kCommandTopic);
   EXPECT_DOUBLE_EQ(command.per_second, 100);
-  EXPECT_DOUBLE_EQ(command.stored_bytes, 4 + 38 + 20);
+  EXPECT_DOUBLE_EQ(command.stored_bytes, cmd_b);
 
-  // beta at 100 Hz: every State (200/s), the newest /alpha/state per tick
-  // (100 of 200/s), and its request per tick.
-  EXPECT_DOUBLE_EQ(
-      ExpectedLogRate(beta.declared, 10000, false, loads),
-      200 * (64 + state.stored_bytes) + 100 * (64 + 48) + 100 * (64 + 62));
-  // The bridge: the States it publishes, the commands it sends and its
-  // statuses, nothing for the Driver Station packets or the requests it only
-  // relays.
+  // beta at 100 Hz: every State (200/s), newest /alpha/state, and its request.
+  EXPECT_DOUBLE_EQ(ExpectedLogRate(beta.declared, 10000, false, loads),
+                   200 * (64 + state_b) + 100 * (64 + 48) + 100 * (64 + cmd_b));
+  // The bridge logs /hw/state, /hw/command, and /hw/status.
   EXPECT_DOUBLE_EQ(ExpectedLogRate(bridge.declared, 5000, true, loads),
-                   200 * (64 + state.stored_bytes) + 100 * (64 + 62) +
+                   200 * (64 + state_b) + 100 * (64 + cmd_b) +
                        50 * (64 + sizeof(::bridge::BridgeStatus)));
 }
 

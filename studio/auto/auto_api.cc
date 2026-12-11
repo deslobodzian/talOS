@@ -329,9 +329,12 @@ Response AutoApi::GetProject() {
   json jactions = json::array();
   for (const internal::LoadedAction& a : state_->actions) {
     json ja = {
-        {"name", a.name},           {"kind", a.kind.empty() ? "toml" : a.kind},
-        {"subsystem", a.subsystem}, {"source", a.source},
+        {"name", a.name},
+        {"kind", internal::ActionKindToString(a.kind)},
+        {"subsystem", a.subsystem},
+        {"source", a.source},
         {"summary", a.summary},
+        {"requirements", internal::EffectiveActionRequirements(a)},
     };
     if (a.default_timeout_s.has_value() && *a.default_timeout_s > 0.0) {
       ja["default_timeout_s"] = *a.default_timeout_s;

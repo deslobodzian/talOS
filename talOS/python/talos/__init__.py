@@ -56,7 +56,7 @@ from talos.devices import (Alliance, AnalogInput, ArmingBlocker,
                            DynamicUntilSpec, Encoder, Gyro, HardwareLink,
                            Joystick, LedMode, MatchType, Mode, Motor,
                            OperatorArming, PwmOutput, Target, TargetLane,
-                           _INT64_MAX, _OnNode, _max_age_ns,
+                           TunableFloat, _INT64_MAX, _OnNode, _max_age_ns,
                            allow_untargeted_outputs, hardware_sample_time_ns,
                            robot_enabled)
 
@@ -68,8 +68,8 @@ __all__ = [
     "HardwareLink",
     "Joystick", "LedMode", "MatchType", "Message", "Mode", "Motor", "Node",
     "OperatorArming", "Publisher", "PwmOutput", "StateMachine",
-    "Subscription", "TalosError", "Target", "TargetLane", "Wake",
-    "allow_untargeted_outputs", "cpp_node",
+    "Subscription", "TalosError", "Target", "TargetLane", "TunableFloat",
+    "Wake", "allow_untargeted_outputs", "cpp_node",
     "load", "hardware_sample_time_ns", "robot_enabled", "run",
 ]
 

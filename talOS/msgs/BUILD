@@ -18,6 +18,17 @@ talos_messages(
     include_prefix = "control",
 )
 
+talos_messages(
+    name = "tuning",
+    srcs = ["tuning.fbs"],
+    include_prefix = "tuning",
+    topics = {
+        "motor_command": "/talos/command/tuning",
+        "motor_status": "/talos/status/tuning",
+        "param_command": "/talos/command/param",
+    },
+)
+
 # Compile-time checks: building and running this test verifies every shared
 # message's sizeof/alignof and talos::Message contract (layout_asserts.cc).
 cc_test(
@@ -27,6 +38,7 @@ cc_test(
     deps = [
         ":control",
         ":geometry",
+        ":tuning",
         "//talOS/node",
     ],
 )

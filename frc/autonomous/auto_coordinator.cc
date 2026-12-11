@@ -120,10 +120,12 @@ std::vector<ParsedDynamicAction> ParseDynamicActionsFromConfig(
     }
 
     const std::string kind = node.param<std::string>(prefix + ".kind", "toml");
-    if (kind != "toml" && kind != "cpp" && kind != "code") {
-      BadParameter(node, prefix + ".kind", "must be 'toml', 'cpp', or 'code'");
+    if (kind != "toml" && kind != "cpp" && kind != "code" && kind != "python" &&
+        kind != "py") {
+      BadParameter(node, prefix + ".kind",
+                   "must be 'toml', 'cpp', 'code', 'python', or 'py'");
     }
-    if (kind == "cpp" || kind == "code") {
+    if (kind == "cpp" || kind == "code" || kind == "python" || kind == "py") {
       if (at->contains("target") || at->contains("defaults") ||
           at->contains("until")) {
         BadParameter(node, prefix,
@@ -569,6 +571,17 @@ std::string_view AutoCoordinator::routine_name(
     std::size_t index) const noexcept {
   if (index >= routines_.size()) return {};
   return routines_[index].name;
+}
+
+std::optional<StartPose> AutoCoordinator::start_pose(
+    std::size_t index) const noexcept {
+  if (index >= routines_.size()) return std::nullopt;
+  return routines_[index].start_pose_check.pose;
+}
+
+bool AutoCoordinator::SelectRoutine(std::uint8_t index,
+                                    const talos::DriverStation& ds) noexcept {
+  return session_.SelectRoutine(index, ds, Armed());
 }
 
 ::autonomous::Phase AutoCoordinator::PhaseFromTag(

@@ -305,6 +305,15 @@ void HardwareNode::OpenTopics() {
             RequestTopic(name),
             RTMSOptions{OverflowPolicy::OVERWRITE_OLDEST, ReadMode::LATEST});
   }
+  if (s.robot_config_.studio.allow_disabled_writes) {
+    s.tuning_sub_ =
+        std::make_unique<ipc::Subscriber<::tuning::MotorTuningCommand>>(
+            ::tuning::topics::kMotorCommand,
+            RTMSOptions{OverflowPolicy::OVERWRITE_OLDEST, ReadMode::SEQUENCE});
+    s.tuning_status_pub_ =
+        std::make_unique<ipc::Publisher<::tuning::MotorTuningStatus>>(
+            ::tuning::topics::kMotorStatus);
+  }
 
   s.BuildIntrospectionManifest();
   if (!s.log_path_.empty()) {
@@ -327,7 +336,7 @@ void HardwareNode::OpenTopics() {
             .session_id = s.session_id_,
             .flags = s.simulation_ ? introspect::kFlagSimulation : 0u,
         });
-    registration.publish(s.introspection_manifest_, Impl::EndpointAttributes());
+    registration.publish(s.introspection_manifest_, s.EndpointAttributes());
   } catch (const std::exception& e) {
     std::fprintf(stderr, "hardware_node: node registry unavailable: %s\n",
                  e.what());
@@ -346,23 +355,27 @@ void HardwareNode::OpenTopics() {
   }
 }
 
-const std::vector<introspect::EndpointAttribute>&
-HardwareNode::Impl::EndpointAttributes() {
-  static const std::vector<introspect::EndpointAttribute> kAttributes = {
+std::vector<introspect::EndpointAttribute>
+HardwareNode::Impl::EndpointAttributes() const {
+  std::vector<introspect::EndpointAttribute> attributes = {
       // The command's consumer is the RoboRIO, across UDP. The shared-memory
       // copy exists so a viewer or a log can see what was sent; it is not how
       // the command is delivered, and nothing in shared memory ever subscribes
       // to it.
       {kCommandTopic, introspect::naming::kSourceFlagExternal},
   };
-  return kAttributes;
+  if (robot_config_.studio.allow_disabled_writes) {
+    attributes.push_back({::tuning::topics::kMotorCommand,
+                          introspect::naming::kSourceFlagOptional});
+  }
+  return attributes;
 }
 
 introspect::Description HardwareNode::Describe() {
   impl_->BuildIntrospectionManifest();
   return introspect::DescribeManifest(kNodeName, kNodeTarget,
                                       impl_->introspection_manifest_, MAX_SLOTS,
-                                      Impl::EndpointAttributes());
+                                      impl_->EndpointAttributes());
 }
 
 void HardwareNode::Impl::BuildIntrospectionManifest() {
@@ -398,6 +411,16 @@ void HardwareNode::Impl::BuildIntrospectionManifest() {
     tracker.source_index =
         add_packet(event::SourceKind::FETCHER, RequestTopic(name));
   }
+  if (robot_config_.studio.allow_disabled_writes) {
+    tuning_cmd_source_index_ =
+        add.template operator()<::tuning::MotorTuningCommand>(
+            event::SourceKind::WATCHER,
+            std::string{::tuning::topics::kMotorCommand});
+    tuning_status_source_index_ =
+        add.template operator()<::tuning::MotorTuningStatus>(
+            event::SourceKind::SENDER,
+            std::string{::tuning::topics::kMotorStatus});
+  }
 }
 
 std::uint64_t HardwareNode::Impl::DispatchCount() const {
@@ -406,7 +429,8 @@ std::uint64_t HardwareNode::Impl::DispatchCount() const {
   // /hw/req/drive traffic go uncounted for as long as it did.
   std::uint64_t dispatches = states_received_ + commands_sent_ +
                              driver_station_packets_received_ +
-                             statuses_published_;
+                             statuses_published_ + tuning_commands_received_ +
+                             tuning_statuses_published_;
   for (const auto& [name, tracker] : subsystems_) {
     dispatches += tracker.requests;
   }
@@ -450,6 +474,10 @@ void HardwareNode::PublishIntrospection() {
   set(kStatusSourceId, s.statuses_published_);
   for (const auto& [name, tracker] : s.subsystems_) {
     set(tracker.source_index, tracker.requests, tracker.requests_skipped);
+  }
+  if (s.robot_config_.studio.allow_disabled_writes) {
+    set(s.tuning_cmd_source_index_, s.tuning_commands_received_);
+    set(s.tuning_status_source_index_, s.tuning_statuses_published_);
   }
 
   // The bridge's loop composes WakeChannelWait for its request-subscriber

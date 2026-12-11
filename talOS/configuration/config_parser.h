@@ -157,6 +157,10 @@ struct RobotConfig {
     // from a string, the working directory); empty when unset. Config load
     // refused a file that does not exist.
     std::string dashboard;
+    // Opt-in disabled-only write endpoints on studio_bridge (/drive Auto
+    // Selector and live PID/param tuning; REQ-SAFE-35, REQ-SAFE-49). Default
+    // false keeps studio_bridge strictly read-only.
+    bool allow_disabled_writes{false};
   };
   StudioConfig studio;
   SimulationConfig simulation;

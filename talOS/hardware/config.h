@@ -105,6 +105,9 @@ struct LocalMotorType {
   bool operator==(const LocalMotorType&) const { return true; }
 };
 
+inline constexpr double kDefaultMotionMagicExpoKv = 0.12;
+inline constexpr double kDefaultMotionMagicExpoKa = 0.1;
+
 struct MotorConfig {
   uint16_t id{};  // Logical ID, independent of CAN address and array index.
   ConfigString name;
@@ -128,8 +131,8 @@ struct MotorConfig {
   double cruise_velocity_rps{20}, acceleration_rps2{40}, jerk_rps3{0};
   // Motion Magic Expo profile constants (Phoenix 6 defaults: 0.12 V/rps,
   // 0.1 V/rps^2). On the config wire and in ConfigurationId.
-  double motion_magic_expo_kv{0.12};
-  double motion_magic_expo_ka{0.1};
+  double motion_magic_expo_kv{kDefaultMotionMagicExpoKv};
+  double motion_magic_expo_ka{kDefaultMotionMagicExpoKa};
   std::array<Gains, 3> slots{};
   uint16_t master_id{0};  // Zero denotes an independent motor.
   bool oppose_master{false};

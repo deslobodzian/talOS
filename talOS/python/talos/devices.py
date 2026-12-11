@@ -876,3 +876,55 @@ class TargetLane(_OnNode):
     def release(self):
         return _abi.boolean(lib.talos_target_lane_release(
             self._node, self._index))
+
+
+def _check_float(value, what):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{what} must be a number, got {type(value).__name__}")
+    return float(value)
+
+
+class TunableFloat(_OnNode):
+    """Disabled-only live-tunable scalar parameter backed by TOML (REQ-SAFE-49).
+
+    Reads its initial value from this subsystem's TOML table at construction,
+    accepts finite in-range updates on /talos/command/param only while
+    HardwareLink reports fresh & disabled, and does zero heap allocation on
+    the C++ path during update().
+    """
+
+    def __init__(self, node, key, min_value, max_value, *, default=None):
+        super().__init__(node)
+        lo = _check_float(min_value, "min_value")
+        hi = _check_float(max_value, "max_value")
+        has_fallback = default is not None
+        fb = _check_float(default, "default") if has_fallback else 0.0
+        self._index = _abi.index(lib.talos_tunable_double_open(
+            self._node, _abi.encode(key), 1 if has_fallback else 0, fb, lo, hi))
+        self._min_value = lo
+        self._max_value = hi
+        self._out = _abi.c_double(0.0)
+
+    @property
+    def value(self) -> float:
+        _abi.ok(lib.talos_tunable_double_get(
+            self._node, self._index, ctypes.byref(self._out)))
+        return self._out.value
+
+    @property
+    def saved_value(self) -> float:
+        _abi.ok(lib.talos_tunable_double_saved(
+            self._node, self._index, ctypes.byref(self._out)))
+        return self._out.value
+
+    @property
+    def min_value(self) -> float:
+        return self._min_value
+
+    @property
+    def max_value(self) -> float:
+        return self._max_value
+
+    @property
+    def modified(self) -> bool:
+        return self.value != self.saved_value

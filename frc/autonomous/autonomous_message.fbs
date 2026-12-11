@@ -35,3 +35,16 @@ struct AutonomousStatus {
   // matched those tolerances.
   alert_warning_start_pose_mismatch:bool;
 }
+
+// Disabled-only routine selection request published on
+// /autonomous/command/select by studio_bridge (--allow-disabled-writes) or a
+// pit selector and consumed optionally by the autonomous node (REQ-SAFE-49).
+struct AutonomousSelect {
+  // Index into autonomous.toml's routines list.
+  routine_index:ubyte;
+  // Monotonic request sequence for Requested-vs-Actual confirmation.
+  request_id:uint32;
+  // When true and the routine defines a start pose, the autonomous node may
+  // emit a disabled PoseSeed onto /pose_estimator/command/seed.
+  seed_pose:bool;
+}

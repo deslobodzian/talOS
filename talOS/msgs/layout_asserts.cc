@@ -4,6 +4,7 @@
 #include "control/control_generated.h"
 #include "geometry/geometry_generated.h"
 #include "talOS/node/node.h"
+#include "tuning/tuning_generated.h"
 
 namespace talos::msgs {
 
@@ -40,6 +41,12 @@ static_assert(sizeof(control::PositionTarget) == 16);
 static_assert(alignof(control::PositionTarget) == 8);
 static_assert(sizeof(control::PositionState) == 32);
 static_assert(alignof(control::PositionState) == 8);
+static_assert(sizeof(tuning::MotorTuningCommand) == 104);
+static_assert(alignof(tuning::MotorTuningCommand) == 8);
+static_assert(sizeof(tuning::MotorTuningStatus) == 112);
+static_assert(alignof(tuning::MotorTuningStatus) == 8);
+static_assert(sizeof(tuning::ParamTuningCommand) == 32);
+static_assert(alignof(tuning::ParamTuningCommand) == 8);
 
 // Every shared message can cross a topic (talos::Message).
 static_assert(Message<geometry::Translation2d>);
@@ -54,6 +61,9 @@ static_assert(Message<control::VelocityTarget>);
 static_assert(Message<control::VelocityState>);
 static_assert(Message<control::PositionTarget>);
 static_assert(Message<control::PositionState>);
+static_assert(Message<tuning::MotorTuningCommand>);
+static_assert(Message<tuning::MotorTuningStatus>);
+static_assert(Message<tuning::ParamTuningCommand>);
 
 }  // namespace talos::msgs
 

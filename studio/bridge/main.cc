@@ -156,6 +156,11 @@ int main(int argc, char** argv) try {
                              std::to_string(http_port) +
                              " (another process holds it?)");
   }
+  bridge.bound_port = static_cast<std::uint16_t>(
+      us_socket_local_port(0, reinterpret_cast<us_socket_t*>(bridge.listener)));
+  bridge.loopback_listen = options.listen_host == "127.0.0.1" ||
+                           options.listen_host == "::1" ||
+                           options.listen_host == "localhost";
 
   ClaimRegistration(bridge, options.simulation);
 

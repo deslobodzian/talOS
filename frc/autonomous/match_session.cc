@@ -214,6 +214,17 @@ void MatchSession::UpdateSelection(const talos::DriverStation& ds) noexcept {
   selection_seeded_ = true;
 }
 
+bool MatchSession::SelectRoutine(std::uint8_t index,
+                                 const talos::DriverStation& ds,
+                                 bool armed) noexcept {
+  if (!ds.connected() || armed || ds.enabled() ||
+      index >= config_.routine_count) {
+    return false;
+  }
+  selection_.set(index);
+  return true;
+}
+
 bool MatchSession::IsNewMatch(const talos::DriverStation& ds,
                               talos::Time now) const noexcept {
   return IsNewMatchFor(ds, now, armed_at_, match_);

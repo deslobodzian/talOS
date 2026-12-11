@@ -9,6 +9,7 @@
 #include "config.h"
 #include "config_error.h"
 #include "messages.h"
+#include "tuning.h"
 
 namespace talos::hardware {
 // Leaves no non-finite value in `state`'s configured samples, the gateway's
@@ -91,6 +92,11 @@ class Backend {
   // Called every Tick while no accepted command is active (and on every
   // safe-state transition); a dropped neutral is retried on the next Tick.
   virtual void Neutral() = 0;
+  // Disabled-only ephemeral PID/MotionMagic update for one motor (REQ-SAFE-49).
+  virtual bool ApplyMotorTuning(const MotorTuningRequest& /*request*/,
+                                MotorTuningAck& /*out_ack*/) {
+    return false;
+  }
   // Precise failure behind the last false Configure(). Absent when
   // the backend cannot say more than "it failed".
   virtual std::optional<ConfigError> last_config_error() const {
@@ -188,6 +194,7 @@ class Gateway {
   // an invalid configuration without a fault; a configure that fails raises
   // Reconfigure's configuration fault.
   bool BeginReconfigure(const Config& config);
+  MotorTuningAck ApplyTuning(const MotorTuningRequest& request);
   bool configuring() const { return configuring_; }
   void Tick(uint64_t now_us, bool driver_station_enabled);
   // Structural errors reject all outputs; range errors or invalid motor/remote

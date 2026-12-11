@@ -7,9 +7,9 @@ namespace talos::protocol {
 // Bumped by any change to a payload codec's bytes or to what it accepts,
 // even one that keeps every length: recorded sessions are decoded only under
 // the version they were recorded with (docs/DATA_FLOW.md#protocol-version).
-constexpr uint16_t kProtocolVersion = 13;
+constexpr uint16_t kProtocolVersion = 14;
 static_assert(
-    kProtocolVersion == 13,
+    kProtocolVersion == 14,
     "Update tools/data_flow_sizes_test.cc, tools/rio_loop/protocol.py, "
     "and regenerate the wire_golden_test constants in talOS/hardware "
     "and talOS/driver_station");
@@ -23,6 +23,10 @@ enum class FrameType : uint16_t {
   kDriverStation = 24,
   // Empty probe; header monotonic_time_us is echoed by a later State.
   kClockProbe = 25,
+  // Disabled-only ephemeral motor PID/MotionMagic tuning request & ACK
+  // (REQ-SAFE-21, REQ-SAFE-49). Never alters config_id or flash persistence.
+  kHardwareTuning = 26,
+  kHardwareTuningAck = 27,
 };
 
 // No header flag has defined semantics yet: every sender writes kFlagNone.

@@ -311,6 +311,7 @@ export function createDemoProject(): ProjectResponse {
         subsystem: 'intake',
         source: 'auto',
         summary: 'Run intake roller at capture speed',
+        requirements: ['intake'],
       },
       {
         name: 'intake_off',
@@ -318,6 +319,7 @@ export function createDemoProject(): ProjectResponse {
         subsystem: 'intake',
         source: 'auto',
         summary: 'Coast intake roller to neutral',
+        requirements: ['intake'],
       },
       {
         name: 'arm_ready',
@@ -326,6 +328,7 @@ export function createDemoProject(): ProjectResponse {
         source: 'auto',
         summary: 'Move arm to launch elevation',
         default_timeout_s: 0.6,
+        requirements: ['arm'],
       },
       {
         name: 'launch_piece',
@@ -334,6 +337,7 @@ export function createDemoProject(): ProjectResponse {
         source: 'auto',
         summary: 'Spin flywheel and feed piece',
         default_timeout_s: 1.2,
+        requirements: ['launcher'],
       },
     ],
     autonomous_toml_path: 'subsystems/autonomous.toml',
@@ -841,11 +845,23 @@ export class DemoAutoClient implements AutoApiClient {
   async validateRoutine(
     req: RoutineValidateRequest,
   ): Promise<RoutineValidateResponse> {
+    const actionRequirements = new Map<string, readonly string[]>();
+    for (const a of this.project.actions) {
+      actionRequirements.set(
+        a.name,
+        a.requirements !== undefined
+          ? a.requirements
+          : a.subsystem
+            ? [a.subsystem]
+            : [],
+      );
+    }
     const ctx = {
       knownPaths: new Set(this.project.paths.map(p => p.name)),
       knownPoses: new Set(this.project.poses.map(p => p.name)),
       knownActions: new Set(this.project.actions.map(a => a.name)),
       knownSubsystems: new Set(this.project.subsystems),
+      actionRequirements,
       allowUnregisteredActions: req.allow_unregistered_actions,
     };
     return validateAndDiffRoutine(

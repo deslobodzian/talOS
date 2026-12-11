@@ -332,6 +332,7 @@ export interface RoutineValidationContext {
   knownPoses: ReadonlySet<string>;
   knownActions: ReadonlySet<string>;
   knownSubsystems?: ReadonlySet<string>;
+  actionRequirements?: ReadonlyMap<string, readonly string[]>;
   allowUnregisteredActions?: boolean;
 }
 
@@ -426,17 +427,59 @@ export function validateRoutineStepsWithWarnings(
     }
     const st = res.step;
     if (st.branches && st.branches.length > 0) {
-      let motionCount = 0;
+      const motionLabels: string[] = [];
       for (const br of st.branches) {
-        if (isMotionVerb(br.verb)) motionCount++;
+        if (isMotionVerb(br.verb)) motionLabels.push(`${br.verb} ${br.arg}`);
         validateLeafSemantics(br, index, ctx, errors, warnings);
       }
-      if (motionCount > 1) {
+      if (motionLabels.length > 1) {
         errors.push({
           step_index: index,
-          message:
-            'Compound step cannot run multiple motion branches simultaneously',
+          kind: 'requirement_conflict',
+          subsystem: 'drivetrain',
+          actions: motionLabels,
+          message: `${st.verb} step ${index + 1}: Compound step cannot run multiple motion branches simultaneously (conflicting subsystem "drivetrain")`,
         });
+      }
+      const reqMap = ctx.actionRequirements;
+      for (let i = 0; i < st.branches.length; i++) {
+        const a = st.branches[i];
+        if (a.verb !== 'do' && a.verb !== 'start') continue;
+        const reqsA = reqMap?.get(a.target);
+        if (motionLabels.length > 0 && reqsA?.includes('drivetrain')) {
+          errors.push({
+            step_index: index,
+            kind: 'requirement_conflict',
+            subsystem: 'drivetrain',
+            actions: [motionLabels[0], a.target],
+            message: `${st.verb} step ${index + 1}: motion branch "${motionLabels[0]}" and action "${a.target}" conflict on required subsystem "drivetrain"`,
+          });
+        }
+        for (let j = i + 1; j < st.branches.length; j++) {
+          const b = st.branches[j];
+          if (b.verb !== 'do' && b.verb !== 'start') continue;
+          if (a.target === b.target) {
+            errors.push({
+              step_index: index,
+              kind: 'duplicate_action',
+              actions: [a.target, b.target],
+              message: `${st.verb} step ${index + 1}: duplicate action "${a.target}" in ${st.verb} step`,
+            });
+            continue;
+          }
+          const reqsB = reqMap?.get(b.target);
+          if (!reqsA || !reqsB) continue;
+          const shared = reqsA.find(r => reqsB.includes(r));
+          if (shared) {
+            errors.push({
+              step_index: index,
+              kind: 'requirement_conflict',
+              subsystem: shared,
+              actions: [a.target, b.target],
+              message: `${st.verb} step ${index + 1}: actions "${a.target}" and "${b.target}" conflict on required subsystem "${shared}"`,
+            });
+          }
+        }
       }
     } else {
       validateLeafSemantics(st, index, ctx, errors, warnings);

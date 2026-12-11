@@ -256,5 +256,8 @@ template void HardwareNode::Impl::Publish<Packet>(ipc::Publisher<Packet>&,
 template void HardwareNode::Impl::Publish<bridge::BridgeStatus>(
     ipc::Publisher<bridge::BridgeStatus>&, uint16_t,
     const bridge::BridgeStatus&, uint64_t);
+template void HardwareNode::Impl::Publish<::tuning::MotorTuningStatus>(
+    ipc::Publisher<::tuning::MotorTuningStatus>&, uint16_t,
+    const ::tuning::MotorTuningStatus&, uint64_t);
 
 }  // namespace talos::hardware

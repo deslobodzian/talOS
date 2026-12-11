@@ -8,9 +8,11 @@
 #include <stdexcept>
 #include <string>
 #include <typeinfo>
+#include <vector>
 
 #include "talOS/devices/access.h"
 #include "talOS/devices/devices.h"
+#include "talOS/devices/tuning.h"
 #include "talOS/hardware/messages.h"
 #include "talOS/node/access.h"
 #include "talOS/node/node.h"
@@ -72,6 +74,23 @@ TalosSample* Out(TalosSample* out) {
   if (out == nullptr) throw std::invalid_argument("null TalosSample");
   *out = TalosSample{};
   return out;
+}
+
+struct TunableDoubleStore {
+  explicit TunableDoubleStore(talos::Node& /*node*/) {}
+  std::vector<talos::TunableDouble> params;
+};
+
+const talos::TunableDouble& FindTunable(const TalosNode* node,
+                                        std::int64_t index) {
+  auto* store = static_cast<const TunableDoubleStore*>(
+      NodeAccess::find_extension(AsNode(node), typeid(TunableDoubleStore)));
+  if (store == nullptr || index < 0 ||
+      static_cast<std::size_t>(index) >= store->params.size()) {
+    throw std::out_of_range("no tunable double at index " +
+                            std::to_string(index));
+  }
+  return store->params[static_cast<std::size_t>(index)];
 }
 
 }  // namespace
@@ -402,6 +421,40 @@ int32_t talos_encoder_sample(TalosNode* node, int64_t index, TalosSample* out) {
     o.valid = s.valid;
     o.position = s.position_rot;
     o.velocity = s.velocity_rps;
+    return TALOS_OK;
+  });
+}
+
+int64_t talos_tunable_double_open(TalosNode* node, const char* key,
+                                  int32_t has_fallback, double fallback,
+                                  double min_value, double max_value) {
+  return Guard<int64_t>(-1, [&] {
+    talos::Node& n = AsNode(node);
+    const char* name = NonNull(key, "key");
+    talos::TunableDouble param =
+        has_fallback != 0
+            ? talos::TunableDouble(n, name, fallback, min_value, max_value)
+            : talos::TunableDouble(n, name, min_value, max_value);
+    auto& store = n.extension<TunableDoubleStore>();
+    store.params.push_back(param);
+    return static_cast<int64_t>(store.params.size() - 1);
+  });
+}
+
+int32_t talos_tunable_double_get(const TalosNode* node, int64_t index,
+                                 double* out) {
+  return Guard<int32_t>(TALOS_ERR, [&] {
+    if (out == nullptr) throw std::invalid_argument("null out");
+    *out = FindTunable(node, index).value();
+    return TALOS_OK;
+  });
+}
+
+int32_t talos_tunable_double_saved(const TalosNode* node, int64_t index,
+                                   double* out) {
+  return Guard<int32_t>(TALOS_ERR, [&] {
+    if (out == nullptr) throw std::invalid_argument("null out");
+    *out = FindTunable(node, index).saved_value();
     return TALOS_OK;
   });
 }

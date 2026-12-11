@@ -1,0 +1,989 @@
+// Unit tests for studio_bridge opt-in disabled-only writes:
+// DisabledGateTracker, WriteSecurity checks, DisabledWritesManager REST API
+// handlers, and comment-preserving surgical TOML patching.
+
+#include "studio/bridge/disabled_writes.h"
+
+#include <gtest/gtest.h>
+
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <nlohmann/json.hpp>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "studio/bridge/toml_patch.h"
+#include "talOS/configuration/config_parser.h"
+
+namespace studio {
+namespace {
+
+namespace fs = std::filesystem;
+using nlohmann::json;
+
+constexpr std::uint32_t kTestTimeoutUs = 100'000;
+constexpr std::int64_t kTestTimeoutNs =
+    static_cast<std::int64_t>(kTestTimeoutUs) * 1000;
+constexpr std::int64_t kBaseTimeNs = 5'000'000'000LL;
+constexpr std::uint16_t kTestPort = 5800;
+
+struct TempDir {
+  fs::path path;
+
+  explicit TempDir(std::string_view suffix) {
+    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
+    const char* tmpdir = std::getenv("TEST_TMPDIR");
+    fs::path base = tmpdir != nullptr && *tmpdir != '\0'
+                        ? fs::path{tmpdir}
+                        : fs::temp_directory_path();
+    path = base / (std::string{"disabled_writes_test_"} +
+                   (info != nullptr ? info->name() : "case") + "_" +
+                   std::string{suffix});
+    std::error_code ec;
+    fs::remove_all(path, ec);
+    fs::create_directories(path);
+  }
+
+  ~TempDir() {
+    std::error_code ec;
+    fs::remove_all(path, ec);
+  }
+};
+
+void WriteTextFile(const fs::path& path, std::string_view text) {
+  fs::create_directories(path.parent_path());
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  ASSERT_TRUE(out.is_open()) << path;
+  out.write(text.data(), static_cast<std::streamsize>(text.size()));
+  ASSERT_TRUE(out.good()) << path;
+}
+
+std::string ReadTextFile(const fs::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  EXPECT_TRUE(in.is_open()) << path;
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  return ss.str();
+}
+
+talos::hardware::State MakeHwState(bool configured, bool enabled) {
+  talos::hardware::State state{};
+  if (configured) state.flags |= talos::hardware::kConfigured;
+  if (enabled) state.flags |= talos::hardware::kEnabled;
+  return state;
+}
+
+talos::driver_station::DriverStationData MakeDsState(bool connected,
+                                                     bool enabled) {
+  talos::driver_station::DriverStationData ds{};
+  if (connected) ds.fms.flags |= talos::driver_station::kDsAttached;
+  if (enabled) ds.fms.flags |= talos::driver_station::kEnabled;
+  return ds;
+}
+
+std::string MakeSingleFileRobotToml() {
+  return R"toml(# Top-level robot comment must survive tuning saves
+[robot]
+name = "test_bot"
+period_us = 10000
+command_timeout_us = 100000
+commissioned = false # safety flag must never change
+
+[studio]
+allow_disabled_writes = true
+
+[subsystems.autonomous]
+node = "//frc/autonomous:node"
+routines = ["DoNothing", "TwoPieceCenter"]
+default_routine = "TwoPieceCenter"
+
+[subsystems.autonomous.routine.TwoPieceCenter]
+start_x_m = 1.5
+start_y_m = 2.25
+start_yaw_rad = 0.5
+
+[subsystems.arm]
+node = "//example/arm:node"
+period_us = 10000
+setpoint_rad = 0.75 # keep setpoint comment
+
+[subsystems.arm.limits]
+max_speed_rps = 25.0 # nested param comment
+
+[subsystems.arm.motors.shoulder]
+type = "TalonFX"
+bus = "rio"
+can_id = 11 # hardware CAN ID must never change
+max_velocity_rps = 80.0
+slot0 = { p = 1.5, i = 0.0, d = 0.1, s = 0.2, v = 0.12, a = 0.01, g = 0.35, gravity_type = "ElevatorStatic" } # inline slot0 comment
+cruise_velocity_rps = 40.0 # cruise comment
+acceleration_rps2 = 80.0
+
+[subsystems.arm.motors.shoulder_follower]
+type = "TalonFX"
+bus = "rio"
+can_id = 12
+follow = "shoulder"
+max_velocity_rps = 80.0
+
+[subsystems.arm.motors.wrist]
+type = "TalonFXS"
+motor_arrangement = "minion_jst"
+bus = "rio"
+can_id = 13
+max_velocity_rps = 60.0
+
+[subsystems.arm.motors.wrist.slot0]
+p = 2.0 # wrist p comment
+d = 0.05
+gravity_type = "ArmCosine"
+)toml";
+}
+
+// REQ-SAFE-35, REQ-SAFE-49: DisabledGateTracker fails closed on every unsafe
+// condition and opens only when writes_enabled, fresh, configured, connected,
+// and disabled on BOTH hardware and driver station.
+TEST(DisabledGateTest, TransitionsAndExactTimeoutBoundary) {
+  DisabledGateTracker gate(/*writes_enabled=*/false, kTestTimeoutUs);
+  {
+    const DisabledGate g = gate.Evaluate(kBaseTimeNs);
+    EXPECT_FALSE(g.allowed);
+    EXPECT_EQ(g.reason, "writes disabled");
+    EXPECT_FALSE(g.hw_fresh);
+    EXPECT_FALSE(g.ds_fresh);
+  }
+
+  gate.Configure(/*writes_enabled=*/true, kTestTimeoutUs);
+  {
+    const DisabledGate g = gate.Evaluate(kBaseTimeNs);
+    EXPECT_FALSE(g.allowed);
+    EXPECT_EQ(g.reason, "hw state stale");
+    EXPECT_FALSE(g.hw_fresh);
+    EXPECT_FALSE(g.ds_fresh);
+  }
+
+  gate.ObserveHardwareState(MakeHwState(/*configured=*/true, /*enabled=*/false),
+                            kBaseTimeNs);
+  {
+    const DisabledGate g = gate.Evaluate(kBaseTimeNs + 1000);
+    EXPECT_FALSE(g.allowed);
+    EXPECT_EQ(g.reason, "ds state stale");
+    EXPECT_TRUE(g.hw_fresh);
+    EXPECT_FALSE(g.ds_fresh);
+  }
+
+  // Unconfigured hardware must fail closed even when DS is connected+disabled.
+  gate.ObserveHardwareState(
+      MakeHwState(/*configured=*/false, /*enabled=*/false), kBaseTimeNs);
+  gate.ObserveDriverStation(MakeDsState(/*connected=*/true, /*enabled=*/false),
+                            kBaseTimeNs);
+  {
+    const DisabledGate g = gate.Evaluate(kBaseTimeNs + 1000);
+    EXPECT_FALSE(g.allowed);
+    EXPECT_EQ(g.reason, "hw not configured");
+    EXPECT_TRUE(g.hw_fresh);
+    EXPECT_TRUE(g.ds_fresh);
+    EXPECT_TRUE(g.ds_connected);
+  }
+
+  // Disconnected DS must fail closed even when HW is configured+disabled.
+  gate.ObserveHardwareState(MakeHwState(/*configured=*/true, /*enabled=*/false),
+                            kBaseTimeNs);
+  gate.ObserveDriverStation(MakeDsState(/*connected=*/false, /*enabled=*/false),
+                            kBaseTimeNs);
+  {
+    const DisabledGate g = gate.Evaluate(kBaseTimeNs + 1000);
+    EXPECT_FALSE(g.allowed);
+    EXPECT_EQ(g.reason, "ds disconnected");
+    EXPECT_FALSE(g.ds_connected);
+  }
+
+  // Enabled on hardware alone -> refused.
+  gate.ObserveHardwareState(MakeHwState(/*configured=*/true, /*enabled=*/true),
+                            kBaseTimeNs);
+  gate.ObserveDriverStation(MakeDsState(/*connected=*/true, /*enabled=*/false),
+                            kBaseTimeNs);
+  {
+    const DisabledGate g = gate.Evaluate(kBaseTimeNs + 1000);
+    EXPECT_FALSE(g.allowed);
+    EXPECT_EQ(g.reason, "robot enabled");
+    EXPECT_TRUE(g.hw_enabled);
+    EXPECT_FALSE(g.ds_enabled);
+  }
+
+  // Enabled on DS alone -> refused.
+  gate.ObserveHardwareState(MakeHwState(/*configured=*/true, /*enabled=*/false),
+                            kBaseTimeNs);
+  gate.ObserveDriverStation(MakeDsState(/*connected=*/true, /*enabled=*/true),
+                            kBaseTimeNs);
+  {
+    const DisabledGate g = gate.Evaluate(kBaseTimeNs + 1000);
+    EXPECT_FALSE(g.allowed);
+    EXPECT_EQ(g.reason, "robot enabled");
+    EXPECT_FALSE(g.hw_enabled);
+    EXPECT_TRUE(g.ds_enabled);
+  }
+
+  // Fresh + configured + connected + disabled on both -> allowed.
+  gate.ObserveHardwareState(MakeHwState(/*configured=*/true, /*enabled=*/false),
+                            kBaseTimeNs);
+  gate.ObserveDriverStation(MakeDsState(/*connected=*/true, /*enabled=*/false),
+                            kBaseTimeNs);
+  {
+    const DisabledGate g = gate.Evaluate(kBaseTimeNs + kTestTimeoutNs - 1);
+    EXPECT_TRUE(g.allowed);
+    EXPECT_EQ(g.reason, "");
+    EXPECT_TRUE(g.hw_fresh);
+    EXPECT_TRUE(g.ds_fresh);
+    EXPECT_TRUE(g.ds_connected);
+    EXPECT_FALSE(g.hw_enabled);
+    EXPECT_FALSE(g.ds_enabled);
+  }
+
+  // Exact timeout boundary: age == timeout_ns is stale.
+  {
+    const DisabledGate g = gate.Evaluate(kBaseTimeNs + kTestTimeoutNs);
+    EXPECT_FALSE(g.allowed);
+    EXPECT_EQ(g.reason, "hw state stale");
+    EXPECT_FALSE(g.hw_fresh);
+    EXPECT_FALSE(g.ds_fresh);
+  }
+
+  // Hardware fresh while DS stale -> ds state stale.
+  gate.ObserveHardwareState(MakeHwState(/*configured=*/true, /*enabled=*/false),
+                            kBaseTimeNs + kTestTimeoutNs);
+  {
+    const DisabledGate g = gate.Evaluate(kBaseTimeNs + kTestTimeoutNs + 1);
+    EXPECT_FALSE(g.allowed);
+    EXPECT_EQ(g.reason, "ds state stale");
+    EXPECT_TRUE(g.hw_fresh);
+    EXPECT_FALSE(g.ds_fresh);
+  }
+}
+
+// REQ-SAFE-49: FNV-1a 64-bit parameter key hash matches "<subsystem>.<key>".
+TEST(WriteSecurityTest, TuningParamKeyIdMatchesFnv1a64) {
+  auto reference_fnv1a = [](std::string_view full) -> std::uint64_t {
+    std::uint64_t h = 0xcbf29ce484222325ull;
+    for (unsigned char c : full) {
+      h ^= c;
+      h *= 0x100000001b3ull;
+    }
+    return h;
+  };
+  EXPECT_EQ(TuningParamKeyId("arm", "setpoint_rad"),
+            reference_fnv1a("arm.setpoint_rad"));
+  EXPECT_EQ(TuningParamKeyId("arm", "limits.max_speed_rps"),
+            reference_fnv1a("arm.limits.max_speed_rps"));
+  EXPECT_NE(TuningParamKeyId("arm", "x"), TuningParamKeyId("arm_x", ""));
+}
+
+// REQ-SAFE-35, REQ-SAFE-49: HTTP write security guards validate Host, Origin,
+// and Content-Type strictly.
+TEST(WriteSecurityTest, ValidatesHostOriginAndContentType) {
+  using H = std::pair<std::string_view, std::string_view>;
+
+  // Valid loopback browser request.
+  {
+    const std::vector<H> headers{
+        {"host", "127.0.0.1:5800"},
+        {"origin", "http://127.0.0.1:5173"},
+        {"content-type", "application/json; charset=utf-8"},
+    };
+    const auto res =
+        CheckWriteRequestHeaders(headers, kTestPort, /*loopback_only=*/true,
+                                 /*require_json_content_type=*/true);
+    EXPECT_TRUE(res.ok) << res.error;
+    EXPECT_EQ(res.allowed_origin, "http://127.0.0.1:5173");
+  }
+
+  // Non-browser client without Origin on matching Host is allowed.
+  {
+    const std::vector<H> headers{
+        {"host", "localhost:5800"},
+        {"content-type", "Application/JSON"},
+    };
+    const auto res =
+        CheckWriteRequestHeaders(headers, kTestPort, /*loopback_only=*/true,
+                                 /*require_json_content_type=*/true);
+    EXPECT_TRUE(res.ok) << res.error;
+    EXPECT_EQ(res.allowed_origin, "");
+  }
+
+  // Missing Host -> 403.
+  {
+    const std::vector<H> headers{{"content-type", "application/json"}};
+    const auto res = CheckWriteRequestHeaders(headers, kTestPort, true, true);
+    EXPECT_FALSE(res.ok);
+    EXPECT_EQ(res.status, 403);
+  }
+
+  // Duplicate Host -> 403.
+  {
+    const std::vector<H> headers{
+        {"host", "127.0.0.1:5800"},
+        {"host", "127.0.0.1:5800"},
+        {"content-type", "application/json"},
+    };
+    const auto res = CheckWriteRequestHeaders(headers, kTestPort, true, true);
+    EXPECT_FALSE(res.ok);
+    EXPECT_EQ(res.status, 403);
+  }
+
+  // Wrong port -> 403.
+  {
+    const std::vector<H> headers{
+        {"host", "127.0.0.1:9999"},
+        {"content-type", "application/json"},
+    };
+    const auto res = CheckWriteRequestHeaders(headers, kTestPort, true, true);
+    EXPECT_FALSE(res.ok);
+    EXPECT_EQ(res.status, 403);
+  }
+
+  // Non-loopback Host rejected when loopback_only=true, accepted when false.
+  {
+    const std::vector<H> headers{
+        {"host", "10.0.0.2:5800"},
+        {"origin", "http://10.0.0.2:5800"},
+        {"content-type", "application/json"},
+    };
+    EXPECT_FALSE(CheckWriteRequestHeaders(headers, kTestPort, true, true).ok);
+    EXPECT_EQ(CheckWriteRequestHeaders(headers, kTestPort, true, true).status,
+              403);
+    const auto non_loopback =
+        CheckWriteRequestHeaders(headers, kTestPort, false, true);
+    EXPECT_TRUE(non_loopback.ok) << non_loopback.error;
+    EXPECT_EQ(non_loopback.allowed_origin, "http://10.0.0.2:5800");
+  }
+
+  // Cross-origin browser request -> 403.
+  {
+    const std::vector<H> headers{
+        {"host", "127.0.0.1:5800"},
+        {"origin", "https://evil.example"},
+        {"content-type", "application/json"},
+    };
+    const auto res = CheckWriteRequestHeaders(headers, kTestPort, true, true);
+    EXPECT_FALSE(res.ok);
+    EXPECT_EQ(res.status, 403);
+    EXPECT_EQ(AllowedCorsOriginForHeaders(headers), "");
+  }
+
+  // Duplicate Origin -> 403.
+  {
+    const std::vector<H> headers{
+        {"host", "127.0.0.1:5800"},
+        {"origin", "http://127.0.0.1:5173"},
+        {"origin", "http://localhost:5173"},
+        {"content-type", "application/json"},
+    };
+    const auto res = CheckWriteRequestHeaders(headers, kTestPort, true, true);
+    EXPECT_FALSE(res.ok);
+    EXPECT_EQ(res.status, 403);
+  }
+
+  // Wrong Content-Type -> 415 when required, allowed for OPTIONS.
+  {
+    const std::vector<H> headers{
+        {"host", "127.0.0.1:5800"},
+        {"origin", "http://127.0.0.1:5173"},
+        {"content-type", "text/plain"},
+    };
+    const auto post_res =
+        CheckWriteRequestHeaders(headers, kTestPort, true, true);
+    EXPECT_FALSE(post_res.ok);
+    EXPECT_EQ(post_res.status, 415);
+    const auto opt_res =
+        CheckWriteRequestHeaders(headers, kTestPort, true, false);
+    EXPECT_TRUE(opt_res.ok);
+  }
+}
+
+// REQ-SAFE-35, REQ-SAFE-49: DisabledWritesManager in default read-only mode
+// returns 405 on all write endpoints and exposes read-only metadata on GET.
+TEST(DisabledWritesManagerTest, ReadOnlyDefaultModeRefusesAllWrites) {
+  TempDir dir("readonly");
+  const fs::path cfg_path = dir.path / "robot.toml";
+  WriteTextFile(cfg_path, MakeSingleFileRobotToml());
+  const auto robot_cfg = talos::config::ParseRobotConfig(cfg_path.string());
+
+  DisabledWritesManager mgr;
+  mgr.Configure({.writes_enabled = false,
+                 .config_path = cfg_path.string(),
+                 .config_write_root = "",
+                 .open_rtms = false},
+                &robot_cfg);
+
+  const auto caps = mgr.HandleGetCapabilities(kBaseTimeNs);
+  ASSERT_EQ(caps.status, 200);
+  const json caps_doc = json::parse(caps.body);
+  EXPECT_FALSE(caps_doc["writes_enabled"].get<bool>());
+  EXPECT_FALSE(caps_doc["auto_selector_available"].get<bool>());
+  EXPECT_FALSE(caps_doc["tuning_available"].get<bool>());
+  EXPECT_FALSE(caps_doc["save_toml_supported"].get<bool>());
+  EXPECT_FALSE(caps_doc["disabled_gate"]["allowed"].get<bool>());
+  EXPECT_EQ(caps_doc["disabled_gate"]["reason"], "writes disabled");
+
+  EXPECT_EQ(
+      mgr.HandlePostAutoSelect(R"({"routine_index":0})", kBaseTimeNs).status,
+      405);
+  EXPECT_EQ(
+      mgr.HandlePostTuningApply(
+             R"({"kind":"param","subsystem":"arm","key":"setpoint_rad","value":1.0})",
+             kBaseTimeNs)
+          .status,
+      405);
+  EXPECT_EQ(mgr.HandlePostTuningReset(
+                   R"({"kind":"param","subsystem":"arm","key":"setpoint_rad"})",
+                   kBaseTimeNs)
+                .status,
+            405);
+  EXPECT_EQ(mgr.HandlePostTuningPatch(
+                   R"({"kind":"param","subsystem":"arm","key":"setpoint_rad"})")
+                .status,
+            405);
+  EXPECT_EQ(mgr.HandlePostTuningSave(
+                   R"({"kind":"param","subsystem":"arm","key":"setpoint_rad"})",
+                   kBaseTimeNs)
+                .status,
+            405);
+}
+
+// REQ-SAFE-49: Opt-in manager validates motors/params/auto, tracks
+// requested/actual/dirty, supports patch without save_toml_supported, and
+// refuses save with 501 unless --config-write-root is configured.
+TEST(DisabledWritesManagerTest, OptInValidationStatusPatchAndSaveLifecycle) {
+  TempDir dir("optin");
+  const fs::path cfg_path = dir.path / "robot.toml";
+  WriteTextFile(cfg_path, MakeSingleFileRobotToml());
+  const auto robot_cfg = talos::config::ParseRobotConfig(cfg_path.string());
+
+  // First configure without --config-write-root (bundle / read-only checkout).
+  DisabledWritesManager ro_save_mgr;
+  ro_save_mgr.Configure({.writes_enabled = true,
+                         .config_path = cfg_path.string(),
+                         .config_write_root = "",
+                         .open_rtms = false},
+                        &robot_cfg);
+  ro_save_mgr.ObserveHardwareState(MakeHwState(true, false), kBaseTimeNs);
+  ro_save_mgr.ObserveDriverStation(MakeDsState(true, false), kBaseTimeNs);
+
+  const json ro_caps =
+      json::parse(ro_save_mgr.HandleGetCapabilities(kBaseTimeNs + 1000).body);
+  EXPECT_TRUE(ro_caps["writes_enabled"].get<bool>());
+  EXPECT_TRUE(ro_caps["auto_selector_available"].get<bool>());
+  EXPECT_TRUE(ro_caps["tuning_available"].get<bool>());
+  EXPECT_FALSE(ro_caps["save_toml_supported"].get<bool>());
+  EXPECT_TRUE(ro_caps["disabled_gate"]["allowed"].get<bool>());
+
+  // Patch preview still succeeds (200) even when save_toml_supported == false.
+  const auto patch_res = ro_save_mgr.HandlePostTuningPatch(
+      R"({"kind":"param","subsystem":"arm","key":"setpoint_rad"})");
+  ASSERT_EQ(patch_res.status, 200) << patch_res.body;
+  const json patch_doc = json::parse(patch_res.body);
+  EXPECT_TRUE(patch_doc["ok"].get<bool>());
+  EXPECT_NE(patch_doc["toml_patch"].get<std::string>().find("setpoint_rad"),
+            std::string::npos);
+
+  // Save returns 501 when save_toml_supported == false.
+  const auto save_501 = ro_save_mgr.HandlePostTuningSave(
+      R"({"kind":"param","subsystem":"arm","key":"setpoint_rad"})",
+      kBaseTimeNs + 1000);
+  EXPECT_EQ(save_501.status, 501) << save_501.body;
+
+  // Protected keys always return 403 even on patch/save.
+  EXPECT_EQ(
+      ro_save_mgr
+          .HandlePostTuningPatch(
+              R"({"kind":"param","subsystem":"arm","key":"commissioned"})")
+          .status,
+      403);
+  EXPECT_EQ(ro_save_mgr
+                .HandlePostTuningSave(
+                    R"({"kind":"param","subsystem":"arm","key":"can_id"})",
+                    kBaseTimeNs + 1000)
+                .status,
+            403);
+
+  // Now configure with writable --config-write-root.
+  DisabledWritesManager mgr;
+  mgr.Configure({.writes_enabled = true,
+                 .config_path = cfg_path.string(),
+                 .config_write_root = dir.path.string(),
+                 .open_rtms = false},
+                &robot_cfg);
+
+  // Before observing HW/DS -> 409 stale.
+  EXPECT_EQ(
+      mgr.HandlePostAutoSelect(R"({"routine_index":1})", kBaseTimeNs).status,
+      409);
+
+  // Feed fresh configured disabled HW + connected disabled DS + Auto state.
+  mgr.ObserveHardwareState(MakeHwState(true, false), kBaseTimeNs);
+  mgr.ObserveDriverStation(MakeDsState(true, false), kBaseTimeNs);
+  ::autonomous::AutonomousState auto_state(::autonomous::Phase::IDLE, 1);
+  mgr.ObserveAutonomousState(auto_state, kBaseTimeNs);
+
+  const json auto_doc = json::parse(mgr.HandleGetAuto(kBaseTimeNs + 1000).body);
+  EXPECT_EQ(auto_doc["default_index"], 1);
+  EXPECT_EQ(auto_doc["active_index"], 1);
+  EXPECT_TRUE(auto_doc["active_fresh"].get<bool>());
+  EXPECT_EQ(auto_doc["phase"], "IDLE");
+  ASSERT_EQ(auto_doc["routines"].size(), 2u);
+  EXPECT_TRUE(auto_doc["routines"][0]["start_pose"].is_null());
+  EXPECT_DOUBLE_EQ(auto_doc["routines"][1]["start_pose"]["x_m"], 1.5);
+  EXPECT_DOUBLE_EQ(auto_doc["routines"][1]["start_pose"]["y_m"], 2.25);
+  EXPECT_DOUBLE_EQ(auto_doc["routines"][1]["start_pose"]["yaw_rad"], 0.5);
+
+  // Out-of-range auto routine -> 400.
+  EXPECT_EQ(
+      mgr.HandlePostAutoSelect(R"({"routine_index":99})", kBaseTimeNs + 1000)
+          .status,
+      400);
+  EXPECT_EQ(
+      mgr.HandlePostAutoSelect(R"({"routine_index":1.5})", kBaseTimeNs + 1000)
+          .status,
+      400);
+
+  // Valid auto select with seed_pose.
+  const auto sel_res = mgr.HandlePostAutoSelect(
+      R"({"routine_index":0,"seed_pose":true})", kBaseTimeNs + 1000);
+  ASSERT_EQ(sel_res.status, 200) << sel_res.body;
+  const json sel_doc = json::parse(sel_res.body);
+  EXPECT_TRUE(sel_doc["ok"].get<bool>());
+  EXPECT_EQ(sel_doc["requested_index"], 0);
+  EXPECT_TRUE(sel_doc["seed_pose"].get<bool>());
+  EXPECT_GT(sel_doc["request_id"].get<int>(), 0);
+  // GET /api/auto must serialize requested_index as a JSON integer scalar
+  // (never a 1-element array from nlohmann::json{scalar}).
+  const json auto_after_sel =
+      json::parse(mgr.HandleGetAuto(kBaseTimeNs + 1000).body);
+  ASSERT_TRUE(auto_after_sel["requested_index"].is_number_integer())
+      << auto_after_sel.dump();
+  EXPECT_EQ(auto_after_sel["requested_index"].get<int>(), 0);
+
+  // Resolve assigned motor IDs for shoulder and shoulder_follower.
+  const json initial_tuning =
+      json::parse(mgr.HandleGetTuning(kBaseTimeNs + 1000).body);
+  std::uint16_t shoulder_id = 0;
+  std::uint16_t follower_id = 0;
+  for (const auto& m : initial_tuning["motors"]) {
+    if (m["motor_name"] == "shoulder")
+      shoulder_id = m["id"].get<std::uint16_t>();
+    if (m["motor_name"] == "shoulder_follower") {
+      follower_id = m["id"].get<std::uint16_t>();
+      EXPECT_TRUE(m["is_follower"].get<bool>());
+    }
+  }
+  ASSERT_GT(shoulder_id, 0u);
+  ASSERT_GT(follower_id, 0u);
+
+  // Motor validation refusals: follower motor, negative p,
+  // cruise_velocity > max_velocity_rps (80.0), unknown motor.
+  EXPECT_EQ(mgr.HandlePostTuningApply(json{{"kind", "motor"},
+                                           {"motor_id", follower_id},
+                                           {"slot", 0},
+                                           {"gains", {{"p", 1.0}}}}
+                                          .dump(),
+                                      kBaseTimeNs + 1000)
+                .status,
+            400);
+  EXPECT_EQ(mgr.HandlePostTuningApply(json{{"kind", "motor"},
+                                           {"motor_id", shoulder_id},
+                                           {"slot", 0},
+                                           {"gains", {{"p", -1.0}}}}
+                                          .dump(),
+                                      kBaseTimeNs + 1000)
+                .status,
+            400);
+  EXPECT_EQ(mgr.HandlePostTuningApply(json{{"kind", "motor"},
+                                           {"motor_id", shoulder_id},
+                                           {"slot", 0},
+                                           {"cruise_velocity_rps", 999.0}}
+                                          .dump(),
+                                      kBaseTimeNs + 1000)
+                .status,
+            400);
+  EXPECT_EQ(
+      mgr.HandlePostTuningApply(
+             R"({"kind":"motor","motor_id":999,"slot":0,"gains":{"p":1.0}})",
+             kBaseTimeNs + 1000)
+          .status,
+      400);
+
+  // Valid motor apply on shoulder.
+  const auto apply_motor =
+      mgr.HandlePostTuningApply(json{{"kind", "motor"},
+                                     {"motor_id", shoulder_id},
+                                     {"slot", 0},
+                                     {"gains",
+                                      {{"p", 3.25},
+                                       {"i", 0.01},
+                                       {"d", 0.2},
+                                       {"s", 0.25},
+                                       {"v", 0.14},
+                                       {"a", 0.02},
+                                       {"g", 0.4},
+                                       {"gravity_type", "arm_cosine"}}},
+                                     {"cruise_velocity_rps", 50.0},
+                                     {"acceleration_rps2", 100.0},
+                                     {"jerk_rps3", 200.0},
+                                     {"motion_magic_expo_kv", 0.15},
+                                     {"motion_magic_expo_ka", 0.05}}
+                                    .dump(),
+                                kBaseTimeNs + 1000);
+  ASSERT_EQ(apply_motor.status, 200) << apply_motor.body;
+  const std::uint32_t motor_req_id =
+      json::parse(apply_motor.body)["request_id"].get<std::uint32_t>();
+
+  // Observe OK MotorTuningStatus -> populates actual.
+  const ::tuning::MotorTuningStatus ok_status(
+      motor_req_id, shoulder_id, 0, ::tuning::TuningStatus::OK,
+      ::tuning::GravityKind::ARM_COSINE, 3.25, 0.01, 0.2, 0.25, 0.14, 0.02, 0.4,
+      50.0, 100.0, 200.0, 0.15, 0.05);
+  mgr.ObserveTuningStatus(ok_status);
+
+  // Subsequent REFUSED_ENABLED status updates last_status without clobbering
+  // the previously applied actual gains with zeros.
+  const ::tuning::MotorTuningStatus refused_status(
+      motor_req_id + 1, shoulder_id, 0, ::tuning::TuningStatus::REFUSED_ENABLED,
+      ::tuning::GravityKind::ELEVATOR_STATIC, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+      0.0, 0.0, 0.0, 0.0, 0.0);
+  mgr.ObserveTuningStatus(refused_status);
+
+  const json tuning_doc =
+      json::parse(mgr.HandleGetTuning(kBaseTimeNs + 1000).body);
+  const std::string initial_sha = tuning_doc["config_sha256"];
+  ASSERT_FALSE(initial_sha.empty());
+  bool found_shoulder = false;
+  for (const auto& m : tuning_doc["motors"]) {
+    if (m["id"] == shoulder_id) {
+      found_shoulder = true;
+      EXPECT_TRUE(m["dirty"].get<bool>());
+      EXPECT_EQ(m["last_status"], "REFUSED_ENABLED");
+      EXPECT_EQ(m["last_request_id"], motor_req_id + 1);
+      EXPECT_DOUBLE_EQ(m["actual"]["slots"][0]["p"], 3.25);
+      EXPECT_EQ(m["actual"]["slots"][0]["gravity_type"], "arm_cosine");
+      EXPECT_DOUBLE_EQ(m["requested"]["slots"][0]["p"], 3.25);
+    }
+  }
+  EXPECT_TRUE(found_shoulder);
+
+  // Stale expected_sha256 -> 409 conflict.
+  const auto conflict_res =
+      mgr.HandlePostTuningSave(json{{"kind", "motor"},
+                                    {"motor_id", shoulder_id},
+                                    {"slot", 0},
+                                    {"expected_sha256", "0000"}}
+                                   .dump(),
+                               kBaseTimeNs + 1000);
+  ASSERT_EQ(conflict_res.status, 409) << conflict_res.body;
+  EXPECT_EQ(json::parse(conflict_res.body)["code"], "disk_conflict");
+
+  // Save with matching expected_sha256 -> 200, clears dirty, preserves
+  // comments.
+  const auto save_res =
+      mgr.HandlePostTuningSave(json{{"kind", "motor"},
+                                    {"motor_id", shoulder_id},
+                                    {"slot", 0},
+                                    {"expected_sha256", initial_sha}}
+                                   .dump(),
+                               kBaseTimeNs + 1000);
+  ASSERT_EQ(save_res.status, 200) << save_res.body;
+  const json save_doc = json::parse(save_res.body);
+  EXPECT_TRUE(save_doc["ok"].get<bool>());
+  EXPECT_NE(save_doc["sha256"].get<std::string>(), initial_sha);
+
+  const std::string updated_toml = ReadTextFile(cfg_path);
+  EXPECT_NE(updated_toml.find("# Top-level robot comment must survive"),
+            std::string::npos);
+  EXPECT_NE(updated_toml.find("# inline slot0 comment"), std::string::npos);
+  EXPECT_NE(updated_toml.find("commissioned = false"), std::string::npos);
+  EXPECT_NE(updated_toml.find("can_id = 11"), std::string::npos);
+
+  // Round-trip parse through authoritative ParseRobotConfig.
+  const auto reparsed = talos::config::ParseRobotConfig(cfg_path.string());
+  bool found_reparsed = false;
+  for (const auto& m : reparsed.hardware.motors) {
+    if (m.id == shoulder_id) {
+      found_reparsed = true;
+      EXPECT_DOUBLE_EQ(m.slots[0].p, 3.25);
+      EXPECT_EQ(m.slots[0].gravity_type,
+                talos::hardware::GravityType::kArmCosine);
+      EXPECT_DOUBLE_EQ(m.cruise_velocity_rps, 50.0);
+      EXPECT_DOUBLE_EQ(m.acceleration_rps2, 100.0);
+      EXPECT_DOUBLE_EQ(m.jerk_rps3, 200.0);
+      EXPECT_DOUBLE_EQ(m.motion_magic_expo_kv, 0.15);
+      EXPECT_DOUBLE_EQ(m.motion_magic_expo_ka, 0.05);
+    }
+  }
+  EXPECT_TRUE(found_reparsed);
+
+  // Param apply + reset clears dirty.
+  const auto apply_param = mgr.HandlePostTuningApply(
+      R"({"kind":"param","subsystem":"arm","key":"limits.max_speed_rps","value":32.5})",
+      kBaseTimeNs + 1000);
+  ASSERT_EQ(apply_param.status, 200) << apply_param.body;
+  // GET /api/tuning must serialize requested_value as a JSON number scalar
+  // (never a 1-element array from nlohmann::json{scalar}).
+  const json after_param =
+      json::parse(mgr.HandleGetTuning(kBaseTimeNs + 1000).body);
+  for (const auto& p : after_param["params"]) {
+    if (p["subsystem"] == "arm" && p["key"] == "limits.max_speed_rps") {
+      ASSERT_TRUE(p["requested_value"].is_number()) << p.dump();
+      EXPECT_DOUBLE_EQ(p["requested_value"].get<double>(), 32.5);
+      EXPECT_TRUE(p["dirty"].get<bool>());
+    }
+  }
+  const auto reset_param = mgr.HandlePostTuningReset(
+      R"({"kind":"param","subsystem":"arm","key":"limits.max_speed_rps"})",
+      kBaseTimeNs + 1000);
+  ASSERT_EQ(reset_param.status, 200) << reset_param.body;
+  const json after_reset =
+      json::parse(mgr.HandleGetTuning(kBaseTimeNs + 1000).body);
+  for (const auto& p : after_reset["params"]) {
+    if (p["subsystem"] == "arm" && p["key"] == "limits.max_speed_rps") {
+      EXPECT_FALSE(p["dirty"].get<bool>());
+      EXPECT_TRUE(p["requested_value"].is_null());
+    }
+  }
+
+  // Robot enabled -> 409 on apply/reset/save.
+  mgr.ObserveHardwareState(MakeHwState(true, true), kBaseTimeNs + 2000);
+  EXPECT_EQ(
+      mgr.HandlePostTuningApply(
+             R"({"kind":"param","subsystem":"arm","key":"setpoint_rad","value":1.2})",
+             kBaseTimeNs + 2500)
+          .status,
+      409);
+  EXPECT_EQ(
+      mgr.HandlePostTuningReset(
+             json{{"kind", "motor"}, {"motor_id", shoulder_id}, {"slot", 0}}
+                 .dump(),
+             kBaseTimeNs + 2500)
+          .status,
+      409);
+  EXPECT_EQ(mgr.HandlePostTuningSave(
+                   R"({"kind":"param","subsystem":"arm","key":"setpoint_rad"})",
+                   kBaseTimeNs + 2500)
+                .status,
+            409);
+}
+
+// REQ-SAFE-49: Surgical TOML patch preserves comments for subtable slots,
+// creates missing slot subtables, and handles multi-file [[subsystems]]
+// layouts.
+TEST(TomlPatchTest, SubtableAndMultiFileCommentPreservingPatch) {
+  TempDir dir("multifile");
+  const fs::path root_toml = dir.path / "robot.toml";
+  const fs::path arm_toml = dir.path / "subsystems" / "arm.toml";
+
+  WriteTextFile(root_toml, R"toml(# Multi-file root
+[robot]
+name = "multi_bot"
+period_us = 10000
+command_timeout_us = 100000
+commissioned = false
+
+[[subsystems]]
+name = "arm"
+path = "subsystems/arm.toml"
+)toml");
+
+  WriteTextFile(arm_toml, R"toml(# Arm subsystem comment
+[subsystem]
+name = "arm"
+node = "//example/arm:node"
+period_us = 10000
+hold_rad = 0.5 # keep hold comment
+
+[limits]
+max_speed_rps = 12.0 # nested comment
+
+[motors.wrist]
+type = "TalonFXS"
+motor_arrangement = "minion_jst"
+bus = "rio"
+can_id = 21 # keep can_id comment
+max_velocity_rps = 50.0
+
+[motors.wrist.slot0]
+p = 1.0 # keep wrist p
+d = 0.1
+gravity_type = "ElevatorStatic"
+)toml");
+
+  const auto cfg = talos::config::ParseRobotConfig(root_toml.string());
+  ASSERT_EQ(cfg.hardware.motors.size(), 1u);
+  const auto& wrist = cfg.hardware.motors[0];
+  MotorTuningSnapshot saved;
+  saved.slots = wrist.slots;
+  saved.cruise_velocity_rps = wrist.cruise_velocity_rps;
+  saved.acceleration_rps2 = wrist.acceleration_rps2;
+  saved.jerk_rps3 = wrist.jerk_rps3;
+  saved.motion_magic_expo_kv = wrist.motion_magic_expo_kv;
+  saved.motion_magic_expo_ka = wrist.motion_magic_expo_ka;
+
+  // Patch slot 0 inside subtable + MotionMagic fields.
+  MotorTuningSnapshot desired = saved;
+  desired.slots[0].p = 4.5;
+  desired.slots[0].g = 0.6;
+  desired.slots[0].gravity_type = talos::hardware::GravityType::kArmCosine;
+  desired.cruise_velocity_rps = 20.0;
+  desired.acceleration_rps2 = 40.0;
+
+  const std::string initial_sha = ComputeConfigSha256(root_toml.string());
+  ASSERT_FALSE(initial_sha.empty());
+
+  const TomlPatchResult motor_save =
+      SaveMotorTomlPatch(root_toml.string(), dir.path, "arm", "wrist", 0,
+                         desired, saved, initial_sha);
+  ASSERT_TRUE(motor_save.ok) << motor_save.error;
+  EXPECT_EQ(fs::weakly_canonical(motor_save.target_file),
+            fs::weakly_canonical(arm_toml));
+
+  // Patch nested parameter [subsystem.limits] max_speed_rps.
+  const TomlPatchResult param_save =
+      SaveParamTomlPatch(root_toml.string(), dir.path, "arm",
+                         "limits.max_speed_rps", 18.5, motor_save.sha256);
+  ASSERT_TRUE(param_save.ok) << param_save.error;
+
+  const std::string arm_text = ReadTextFile(arm_toml);
+  EXPECT_NE(arm_text.find("# Arm subsystem comment"), std::string::npos);
+  EXPECT_NE(arm_text.find("# keep hold comment"), std::string::npos);
+  EXPECT_NE(arm_text.find("# nested comment"), std::string::npos);
+  EXPECT_NE(arm_text.find("# keep can_id comment"), std::string::npos);
+  EXPECT_NE(arm_text.find("# keep wrist p"), std::string::npos);
+  EXPECT_NE(arm_text.find("can_id = 21"), std::string::npos);
+
+  // Patch slot 1 (newly created subtable) on top of the updated file.
+  MotorTuningSnapshot desired_slot1 = desired;
+  desired_slot1.slots[1].p = 0.8;
+  desired_slot1.slots[1].v = 0.11;
+  const TomlPatchResult slot1_save =
+      SaveMotorTomlPatch(root_toml.string(), dir.path, "arm", "wrist", 1,
+                         desired_slot1, desired, param_save.sha256);
+  ASSERT_TRUE(slot1_save.ok) << slot1_save.error;
+
+  const auto reparsed = talos::config::ParseRobotConfig(root_toml.string());
+  ASSERT_EQ(reparsed.hardware.motors.size(), 1u);
+  EXPECT_DOUBLE_EQ(reparsed.hardware.motors[0].slots[0].p, 4.5);
+  EXPECT_DOUBLE_EQ(reparsed.hardware.motors[0].slots[0].g, 0.6);
+  EXPECT_EQ(reparsed.hardware.motors[0].slots[0].gravity_type,
+            talos::hardware::GravityType::kArmCosine);
+  EXPECT_DOUBLE_EQ(reparsed.hardware.motors[0].slots[1].p, 0.8);
+  EXPECT_DOUBLE_EQ(reparsed.hardware.motors[0].slots[1].v, 0.11);
+  EXPECT_DOUBLE_EQ(reparsed.hardware.motors[0].cruise_velocity_rps, 20.0);
+  EXPECT_DOUBLE_EQ(
+      reparsed.toml_data["subsystems"]["arm"]["limits"]["max_speed_rps"]
+          .value_or(0.0),
+      18.5);
+}
+
+// REQ-SAFE-49: Disk modification between read and save triggers 409
+// disk_conflict without touching disk; protected keys, symlinks, and path
+// escapes outside --config-write-root are refused with 403.
+TEST(TomlPatchTest, RefusesConflictsProtectedKeysSymlinksAndPathEscape) {
+  TempDir dir("security");
+  const fs::path write_root = dir.path / "root";
+  const fs::path outside_dir = dir.path / "outside";
+  fs::create_directories(write_root);
+  fs::create_directories(outside_dir);
+
+  const fs::path cfg_path = write_root / "robot.toml";
+  WriteTextFile(cfg_path, MakeSingleFileRobotToml());
+
+  const std::string sha1 = ComputeConfigSha256(cfg_path.string());
+  ASSERT_FALSE(sha1.empty());
+
+  // Protected key refusal (403).
+  EXPECT_TRUE(IsForbiddenTuningParamKey("commissioned"));
+  EXPECT_TRUE(IsForbiddenTuningParamKey("can_id"));
+  EXPECT_TRUE(IsForbiddenTuningParamKey("nested.can_id"));
+  EXPECT_TRUE(IsForbiddenTuningParamKey("period_us"));
+  {
+    const auto res = SaveParamTomlPatch(cfg_path.string(), write_root, "arm",
+                                        "commissioned", 1.0, sha1);
+    EXPECT_FALSE(res.ok);
+    EXPECT_EQ(res.status, 403);
+  }
+
+  // Concurrent disk edit triggers 409 disk_conflict and preserves external
+  // edit.
+  {
+    const std::string edited =
+        ReadTextFile(cfg_path) + "\n# external user edit\n";
+    WriteTextFile(cfg_path, edited);
+    const auto res = SaveParamTomlPatch(cfg_path.string(), write_root, "arm",
+                                        "setpoint_rad", 1.25, sha1);
+    EXPECT_FALSE(res.ok);
+    EXPECT_EQ(res.status, 409);
+    EXPECT_EQ(res.error_code, "disk_conflict");
+    EXPECT_EQ(res.expected_sha256, sha1);
+    EXPECT_FALSE(res.sha256.empty());
+    EXPECT_NE(res.sha256, sha1);
+    EXPECT_NE(ReadTextFile(cfg_path).find("# external user edit"),
+              std::string::npos);
+  }
+
+  // Path escape via ../outside.toml in [[subsystems]] -> 403.
+  {
+    const fs::path outside_sub = outside_dir / "escape.toml";
+    WriteTextFile(outside_sub, R"toml([subsystem]
+name = "escape"
+node = "//example/escape:node"
+gain_ratio = 1.0
+)toml");
+    const fs::path escape_root_cfg = write_root / "escape_robot.toml";
+    WriteTextFile(escape_root_cfg, R"toml([robot]
+name = "escape_bot"
+period_us = 10000
+command_timeout_us = 100000
+[[subsystems]]
+name = "escape"
+path = "../outside/escape.toml"
+)toml");
+    const auto res = SaveParamTomlPatch(escape_root_cfg.string(), write_root,
+                                        "escape", "gain_ratio", 2.0, "");
+    EXPECT_FALSE(res.ok);
+    EXPECT_EQ(res.status, 403) << res.error;
+    EXPECT_NE(ReadTextFile(outside_sub).find("gain_ratio = 1.0"),
+              std::string::npos);
+  }
+
+  // Symlink leaf inside write_root pointing to another file -> 403.
+  {
+    const fs::path real_target = outside_dir / "real_sub.toml";
+    WriteTextFile(real_target, R"toml([subsystem]
+name = "linked"
+node = "//example/linked:node"
+gain_ratio = 1.0
+)toml");
+    const fs::path symlink_sub = write_root / "linked.toml";
+    fs::create_symlink(real_target, symlink_sub);
+    const fs::path sym_root_cfg = write_root / "sym_robot.toml";
+    WriteTextFile(sym_root_cfg, R"toml([robot]
+name = "sym_bot"
+period_us = 10000
+command_timeout_us = 100000
+[[subsystems]]
+name = "linked"
+path = "linked.toml"
+)toml");
+    const auto res = SaveParamTomlPatch(sym_root_cfg.string(), write_root,
+                                        "linked", "gain_ratio", 2.0, "");
+    EXPECT_FALSE(res.ok);
+    EXPECT_EQ(res.status, 403) << res.error;
+    EXPECT_NE(ReadTextFile(real_target).find("gain_ratio = 1.0"),
+              std::string::npos);
+  }
+}
+
+}  // namespace
+}  // namespace studio

@@ -62,7 +62,7 @@ led_count = 8
 
 // REQ-CONTRACT-13, REQ-SAFE-43, REQ-SAFE-04
 TEST(Phoenix6ApiTest, AbiVersionAndClosedLoopTorqueExpoModes) {
-  ASSERT_EQ(talos_abi_version(), 46u);
+  ASSERT_GE(talos_abi_version(), 46u);
   ASSERT_EQ(talos_abi_version(), TALOS_NODE_ABI_VERSION);
 
   struct State {

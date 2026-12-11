@@ -6,6 +6,7 @@ talos_messages(
     name = "messages",
     srcs = ["autonomous_message.fbs"],
     topics = {
+        "select": "/autonomous/command/select",
         "state": "/autonomous/state",
         "status": "/autonomous/status",
     },

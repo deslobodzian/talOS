@@ -1316,17 +1316,17 @@ test('bucketSeries attributes target-lane breaks to the source writer, not the s
                    [10, undefined, 20, null, 30]);
 });
 
-// REQ-OPS-41: the panel registry exposes 12 recorded-capable panels and 3
-// live-only panels (system, timing, agent), and WorkspaceArea explains why
-// each live-only panel is unavailable for recordings.
-test('panel registry splits into 12 recorded panels and 3 live-only panels with reasons', () => {
+// REQ-OPS-41: the panel registry exposes 12 recorded-capable panels and 4
+// live-only panels (system, timing, tuning, agent), and WorkspaceArea explains
+// why each live-only panel is unavailable for recordings.
+test('panel registry splits into 12 recorded panels and 4 live-only panels with reasons', () => {
   const recordedIds = PANELS.filter(p => p.recorded === true).map(p => p.id).sort();
   const liveOnlyIds = PANELS.filter(p => !p.recorded).map(p => p.id).sort();
   assert.deepEqual(recordedIds, [
     'events', 'field', 'frames', 'hardware', 'health', 'inspector',
     'plot', 'pose3d', 'robot', 'session', 'subsystems', 'vision'
   ]);
-  assert.deepEqual(liveOnlyIds, ['agent', 'system', 'timing']);
+  assert.deepEqual(liveOnlyIds, ['agent', 'system', 'timing', 'tuning']);
 
   const server = fakeServer(echoSnapshot);
   const rec = source(server);

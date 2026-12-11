@@ -70,6 +70,7 @@
 #include "talOS/devices/dynamic_action.h"
 #include "talOS/devices/handles.h"
 #include "talOS/devices/target.h"
+#include "talOS/devices/tuning.h"
 #include "talOS/node/node.h"
 
 namespace talos {

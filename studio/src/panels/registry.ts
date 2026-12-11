@@ -18,6 +18,7 @@ import {sessionPanel} from './session';
 import {subsystemsPanel} from './subsystems';
 import {systemPanel} from './system';
 import {timingPanel} from './timing';
+import {tuningPanel} from './tuning';
 import {visionPanel} from './vision';
 
 // Order within a category is the picker's order: the most useful first.
@@ -35,6 +36,7 @@ export const PANELS: AnyPanelDefinition[] = [
   sessionPanel,
   systemPanel,
   timingPanel,
+  tuningPanel,
   agentPanel,
   framesPanel
 ];

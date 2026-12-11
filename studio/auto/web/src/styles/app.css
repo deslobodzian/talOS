@@ -376,6 +376,12 @@ select.header-flip-select {
   border-color: var(--ok-border);
 }
 
+.status-tag[data-tone='accent'] {
+  color: var(--accent);
+  background: var(--accent-subtle);
+  border-color: var(--accent);
+}
+
 .status-tag[data-tone='warn'] {
   color: var(--warn);
   background: var(--warn-bg);
@@ -849,6 +855,44 @@ button.warning-chip:hover {
   gap: var(--space-2);
 }
 
+.action-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.action-filter-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 44px;
+  padding: 0 9px;
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.action-filter-btn:hover {
+  background: var(--surface-hover);
+}
+
+.action-filter-btn[data-active='true'] {
+  background: var(--accent-subtle);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.action-filter-count {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.85;
+}
+
 .action-card {
   display: flex;
   flex-direction: column;
@@ -861,8 +905,51 @@ button.warning-chip:hover {
 
 .action-card-btns {
   display: grid;
-  grid-template-columns: 1.15fr 0.95fr 0.9fr;
+  grid-template-columns: repeat(2, minmax(44px, 1fr));
   gap: 4px;
+}
+
+.action-req-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.action-req-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.req-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.event-action-info {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+}
+
+.event-snippet-btns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
 }
 
 .action-card[data-unbound='true'] {

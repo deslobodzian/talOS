@@ -28,7 +28,7 @@ export type ToolMode =
   | 'add_obstacle'
   | 'add_event';
 export type LeftRailTab = 'routine' | 'paths' | 'actions' | 'diff';
-export type ActionKind = 'cpp' | 'toml' | 'manifest';
+export type ActionKind = 'cpp' | 'python' | 'toml' | 'manifest';
 
 export interface FieldDimensions {
   length_m: number;
@@ -162,6 +162,7 @@ export interface ActionSummary {
   source: string;
   summary: string;
   default_timeout_s?: number;
+  requirements?: string[];
   file_path?: string;
   line?: number;
 }
@@ -398,6 +399,9 @@ export interface RoutineValidateRequest {
 export interface RoutineStepError {
   step_index: number;
   message: string;
+  kind?: string;
+  subsystem?: string;
+  actions?: string[];
 }
 
 export interface RoutineValidationWarning {

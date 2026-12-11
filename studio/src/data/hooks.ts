@@ -62,6 +62,14 @@ export function useSystem(): SystemState {
   return useSyncExternalStore(studio.subscribe, () => studio.system, () => studio.system);
 }
 
+// HTTP(S) base origin of the connected live bridge (`http://host:port`), or
+// null when disconnected, in demo/replay mode, or while viewing a recording.
+export function useBridgeHttpUrl(): string|null {
+  const studio = useStudio();
+  const get = () => studio.recorded ? null : studio.bridgeHttpBaseUrl();
+  return useSyncExternalStore(studio.subscribe, get, get);
+}
+
 // The game pieces at the playhead, the latest while live (data/pieces.ts);
 // null while a recorded session is shown, which carries none.
 export function usePieces(): PiecesSnapshot|null {

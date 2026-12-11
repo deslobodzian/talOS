@@ -34,6 +34,7 @@ void HardwareNode::Impl::TickWithBudget(HardwareNode& node, uint64_t now_us,
   // 2 & 3. Read subsystem requests, neutralize timed-out owners, and publish
   // the unified command when changed or due for heartbeat.
   MergeAndPublishCommands(now_us);
+  DrainTuningCommands(now_us);
 
   // 4. Expire stale clock exchanges and publish /hw/status when due.
   PublishStatusIfDue(node, now_us);
