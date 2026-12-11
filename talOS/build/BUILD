@@ -33,6 +33,28 @@ py_library(
     visibility = ["//visibility:public"],
 )
 
+# Reusable smoke-test library for installed talos_bundle targets: deploy.sh
+# install, enable-boot --dry-run, graph.json/config_sha256, lazy native wheel
+# imports, single Python interpreter dedup, and Studio /drive loopback check.
+py_library(
+    name = "bundle_smoke_test",
+    srcs = ["bundle_smoke_test.py"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":udp_ports",
+        "//talOS/memory:shm_name",
+        "@rules_python//python/runfiles",
+    ],
+)
+
+py_test(
+    name = "bundle_smoke_test_test",
+    size = "small",
+    srcs = ["bundle_smoke_test_test.py"],
+    legacy_create_init = False,
+    deps = [":bundle_smoke_test"],
+)
+
 # unit: UDP port helpers pick two distinct free
 # 0.0.0.0 ports below the OS ephemeral range and reject ports held on
 # non-loopback addresses.

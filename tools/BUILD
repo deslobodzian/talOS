@@ -11,6 +11,8 @@ exports_files([
     "deploy.sh",
     "remote_agent.py",
     "robot.py",
+    "robot_prepush.sh",
+    "robot_source_lints.sh",
     "sync_manifest.bzl",
     "sync_manifest.py",
     "trace.py",
@@ -1535,4 +1537,21 @@ py_test(
     data = glob(["*.sh"]) + ["//:sim.sh"],
     legacy_create_init = False,
     deps = ["@rules_python//python/runfiles"],
+)
+
+# Reusable MODULE.bazel, .bazelrc/.bazelversion, and submodule gitlink pin
+# checks for robot repositories depending on @talos (REQ-DEV-30).
+py_library(
+    name = "robot_pin_lib",
+    srcs = ["robot_pin_lib.py"],
+    visibility = ["//visibility:public"],
+    deps = ["@rules_python//python/runfiles"],
+)
+
+py_test(
+    name = "robot_pin_lib_test",
+    size = "small",
+    srcs = ["robot_pin_lib_test.py"],
+    legacy_create_init = False,
+    deps = [":robot_pin_lib"],
 )
