@@ -22,6 +22,8 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <ostream>
+#include <ranges>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -39,6 +41,7 @@
 #include "talOS/events/log/log_writer.h"
 #include "talOS/process/durable_sync.h"
 #include "talOS/process/process.h"
+#include "talOS/process/test_support.h"
 
 namespace talos::event::log {
 namespace {
@@ -55,12 +58,40 @@ using log_test::OpenAtExit;
 using log_test::ReadAll;
 using log_test::ReadBack;
 using log_test::RecordsOffset;
-using log_test::TempPath;
 using log_test::WriteGate;
+using ::talos::testing::ScopedTempDir;
+using ::talos::testing::ThrowsContaining;
 #if defined(__linux__)
 using log_test::NewThread;
 using log_test::ThreadIds;
 #endif
+
+constexpr std::uint64_t kFixtureSession = 0x123456789ABCDEF0ULL;
+constexpr std::int64_t kSecondNs = 1'000'000'000;
+constexpr std::size_t kGatedPerChunk = 4096 / (sizeof(RecordHeader) + 64);
+
+// Base fixture owning a self-cleaning ScopedTempDir for every log test.
+class LogTest : public ::testing::Test {
+ protected:
+  std::string Path(std::string_view name) const {
+    return dir_.file(std::string{name} + ".tlog").string();
+  }
+  ScopedTempDir dir_;
+};
+
+using LogWriterTest = LogTest;
+using LogRoundTrip = LogTest;
+using LogPadding = LogTest;
+using LogCorruption = LogTest;
+using LogTruncation = LogTest;
+using LogFormatErrors = LogTest;
+using WindowedLogReaderLimits = LogTest;
+using LogGapTest = LogTest;
+using LogBackgroundWriter = LogTest;
+using LogDurability = LogTest;
+using LogSummaryTest = LogTest;
+using LogResume = LogTest;
+using LogCapture = LogTest;
 
 // What the writer stores of a payload: everything up to its last non-zero byte.
 std::size_t StoredSize(const std::vector<std::byte>& payload) {
@@ -98,51 +129,38 @@ void ExpectRecordEquals(const ExpectedRecord& expected,
   }
 }
 
-// EXIT describes loop completion, not process teardown. Consumers must not
-// infer that IPC writer claims or other process resources have been released.
-TEST(LogWriter, ExitIsReadableBeforeWriterDestruction) {
-  const std::string path = TempPath("live_exit");
-  {
-    LogWriter writer{path, "live_exit"};
-    writer.start(MakeManifest(), MonotonicTime::from_nanos(0));
-    Context context{};
-    writer.finish(context);
-    writer.flush();
-    ASSERT_FALSE(writer.failed()) << writer.error();
-
-    LogReader reader{path};
-    LogReader::Record record;
+void ExpectAllRecordsMatch(LogReader& reader,
+                           const std::vector<ExpectedRecord>& expected) {
+  LogReader::Record record;
+  for (std::size_t i = 0; i < expected.size(); ++i) {
+    SCOPED_TRACE(i);
     ASSERT_TRUE(reader.next(record));
-    EXPECT_EQ(record.header.kind, static_cast<std::uint16_t>(EventKind::EXIT));
-    EXPECT_FALSE(reader.next(record));
-    // Still alive, with shutdown/close work outstanding despite readable EXIT.
-    writer.flush();
-    EXPECT_FALSE(writer.failed()) << writer.error();
+    ExpectRecordEquals(expected[i], record);
   }
-  std::remove(path.c_str());
+  EXPECT_FALSE(reader.next(record));
 }
 
-// Session id the round-trip fixture is written with.
-constexpr std::uint64_t kFixtureSession = 0x123456789ABCDEF0ULL;
+void DispatchSimple(LogWriter& writer, std::uint64_t dispatch_index,
+                    std::size_t payload_bytes, int seed,
+                    std::uint16_t source_id = 0,
+                    EventKind kind = EventKind::TIMER) {
+  Context context{};
+  context.kind = kind;
+  context.source_id = source_id;
+  context.dispatch_index = dispatch_index;
+  writer.dispatch(context, MakePayload(payload_bytes, seed));
+}
 
-// Writes the round-trip fixture used by several tests: a manifest, ~50
-// TIMER/MESSAGE/SEND records with varying payload sizes (including
-// zero-length ones), and a final EXIT. Returns the expected records in
-// on-disk order so callers can verify the reader against them.
 std::vector<ExpectedRecord> WriteFixtureWithOptions(
     const std::string& path, LogWriter::Options options) {
   LogWriter writer{path, "talos_log_test", std::move(options), kFixtureSession};
-  const Manifest manifest = MakeManifest();
-  const MonotonicTime start_time = MonotonicTime::from_nanos(42);
-  writer.start(manifest, start_time);
-
+  writer.start(MakeManifest(), MonotonicTime::from_nanos(42));
   std::vector<ExpectedRecord> expected;
 
   for (int i = 0; i < 50; ++i) {
-    const std::uint16_t source_id = static_cast<std::uint16_t>(i % 3);
-    const std::size_t payload_size = static_cast<std::size_t>((i * 7) % 37);
-    const std::vector<std::byte> payload = MakePayload(payload_size, i);
-
+    const auto source_id = static_cast<std::uint16_t>(i % 3);
+    const std::vector<std::byte> payload =
+        MakePayload(static_cast<std::size_t>((i * 7) % 37), i);
     Context context;
     context.kind = (i % 2 == 0) ? EventKind::TIMER : EventKind::MESSAGE;
     context.source_id = source_id;
@@ -155,7 +173,6 @@ std::vector<ExpectedRecord> WriteFixtureWithOptions(
                                : MonotonicTime{};
     context.sequence = static_cast<std::uint64_t>(i);
     context.dropped = static_cast<std::uint64_t>(i % 3);
-
     writer.dispatch(context, payload);
     expected.push_back({static_cast<std::uint16_t>(context.kind), source_id,
                         context.dispatch_index, context.event_time.nanos(),
@@ -164,11 +181,9 @@ std::vector<ExpectedRecord> WriteFixtureWithOptions(
                         context.publish_time.nanos()});
 
     if (i % 5 == 2) {
-      const std::size_t send_payload_size =
-          static_cast<std::size_t>((i * 11) % 41);
       const std::vector<std::byte> send_payload =
-          MakePayload(send_payload_size, i + 2);
-      const std::uint32_t status = static_cast<std::uint32_t>(i);
+          MakePayload(static_cast<std::size_t>((i * 11) % 41), i + 2);
+      const auto status = static_cast<std::uint32_t>(i);
       writer.send(context, source_id, send_payload, status,
                   /*sequence=*/3000 + i);
       expected.push_back({static_cast<std::uint16_t>(EventKind::SEND),
@@ -179,116 +194,33 @@ std::vector<ExpectedRecord> WriteFixtureWithOptions(
     }
   }
 
-  Context exit_context;
+  Context exit_context{};
   exit_context.kind = EventKind::EXIT;
-  exit_context.source_id = 0;
   exit_context.dispatch_index = 50;
   exit_context.event_time = MonotonicTime::from_nanos(50'000);
   exit_context.now = MonotonicTime::from_nanos(50'010);
   exit_context.sequence = 50;
-  exit_context.dropped = 0;
   writer.finish(exit_context);
   expected.push_back({static_cast<std::uint16_t>(EventKind::EXIT),
-                      exit_context.source_id,
-                      exit_context.dispatch_index,
-                      exit_context.event_time.nanos(),
-                      exit_context.now.nanos(),
-                      exit_context.sequence,
-                      static_cast<std::uint32_t>(exit_context.dropped),
+                      0,
+                      50,
+                      50'000,
+                      50'010,
+                      50,
+                      0,
                       {}});
-
   writer.flush();
   EXPECT_FALSE(writer.failed()) << writer.error();
   return expected;
 }
 
-// The original synchronous fixture: one buffer, written inline.
-std::vector<ExpectedRecord> WriteFixture(const std::string& path,
-                                         std::size_t buffer_bytes) {
+std::vector<ExpectedRecord> WriteFixture(
+    const std::string& path,
+    std::size_t buffer_bytes = LogWriter::kDefaultBufferBytes) {
   return WriteFixtureWithOptions(
       path, LogWriter::Options{buffer_bytes, 1, /*background=*/false});
 }
 
-TEST(LogRoundTrip, AllFieldsAndManifestMatch) {
-  const std::string path = TempPath("roundtrip");
-  const std::vector<ExpectedRecord> expected =
-      WriteFixture(path, LogWriter::kDefaultBufferBytes);
-
-  LogReader reader{path};
-  const Manifest manifest = MakeManifest();
-  ASSERT_EQ(reader.manifest().size(), manifest.size());
-  for (std::size_t i = 0; i < manifest.size(); ++i) {
-    EXPECT_EQ(reader.manifest()[i], manifest[i]);
-    EXPECT_EQ(reader.manifest()[i].schema.bfbs, manifest[i].schema.bfbs);
-  }
-  EXPECT_EQ(reader.process_name(), "talos_log_test");
-  EXPECT_EQ(reader.start_time(), MonotonicTime::from_nanos(42));
-  EXPECT_GT(reader.start_wall_ns(), 0);
-
-  LogReader::Record record;
-  std::size_t index = 0;
-  while (reader.next(record)) {
-    ASSERT_LT(index, expected.size());
-    ExpectRecordEquals(expected[index], record);
-    ++index;
-  }
-  EXPECT_EQ(index, expected.size());
-  EXPECT_EQ(reader.record_count(), expected.size());
-  EXPECT_FALSE(reader.truncated());
-  EXPECT_EQ(reader.format_version(), 8u);
-  EXPECT_EQ(reader.session_id(), kFixtureSession);
-
-  ::unlink(path.c_str());
-}
-
-TEST(LogRoundTrip, ManifestPreallocatesLargeMessages) {
-  const std::string path = TempPath("smallbuffer");
-  // 512 bytes is smaller than the manifest block plus several records, and
-  // one payload below is chosen to exceed it outright.
-  LogWriter writer{path, "small_buffer_writer", 512};
-  Manifest manifest = MakeManifest();
-  manifest[0].message_bytes = 1000;
-  writer.start(manifest, MonotonicTime::from_nanos(7));
-
-  std::vector<ExpectedRecord> expected;
-  for (int i = 0; i < 10; ++i) {
-    Context context;
-    context.kind = EventKind::TIMER;
-    context.source_id = 0;
-    context.dispatch_index = static_cast<std::uint64_t>(i);
-    context.event_time =
-        MonotonicTime::from_nanos(static_cast<std::int64_t>(i) * 100);
-    context.now = MonotonicTime::from_nanos(i * 100 + 5);
-    context.sequence = static_cast<std::uint64_t>(i);
-    context.dropped = 0;
-
-    // One record (i == 3) is bigger than the entire 512-byte buffer.
-    const std::size_t payload_size = (i == 3) ? 1000 : 20;
-    const std::vector<std::byte> payload = MakePayload(payload_size, i);
-    writer.dispatch(context, payload);
-    expected.push_back({static_cast<std::uint16_t>(context.kind), 0,
-                        context.dispatch_index, context.event_time.nanos(),
-                        context.now.nanos(), context.sequence, 0, payload});
-  }
-  writer.flush();
-  ASSERT_FALSE(writer.failed()) << writer.error();
-
-  LogReader reader{path};
-  LogReader::Record record;
-  std::size_t index = 0;
-  while (reader.next(record)) {
-    ASSERT_LT(index, expected.size());
-    ExpectRecordEquals(expected[index], record);
-    ++index;
-  }
-  EXPECT_EQ(index, expected.size());
-  EXPECT_FALSE(reader.truncated());
-
-  ::unlink(path.c_str());
-}
-
-// Flips one byte and returns the old value, so callers can distinguish "no
-// such offset" bugs in the test itself from genuine corruption behaviour.
 void FlipByte(const std::string& path, std::size_t offset) {
   std::fstream file{path, std::ios::in | std::ios::out | std::ios::binary};
   ASSERT_TRUE(file.is_open());
@@ -301,18 +233,197 @@ void FlipByte(const std::string& path, std::size_t offset) {
 }
 
 std::size_t FileSize(const std::string& path) {
-  std::ifstream file{path, std::ios::binary | std::ios::ate};
-  return static_cast<std::size_t>(file.tellg());
+  return static_cast<std::size_t>(std::filesystem::file_size(path));
 }
 
-// A fixed-size message is mostly trailing zero padding. The file stores each
-// payload only up to its last non-zero byte, and the reader hands back the
-// full recorded size, so nothing downstream can tell.
-TEST(LogPadding, TrailingZerosAreNotStoredButReadBack) {
-  const std::string path = TempPath("padding");
-  constexpr std::size_t kBytes = 128;  // the watcher's message size
+std::vector<char> FileBytes(const std::string& path) {
+  std::ifstream in{path, std::ios::binary};
+  return {std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+}
 
-  std::vector<std::byte> sparse(kBytes);  // an interior zero, then padding
+std::vector<char> RecordBytes(const std::string& path) {
+  std::vector<char> bytes = FileBytes(path);
+  bytes.erase(bytes.begin(),
+              bytes.begin() + static_cast<std::ptrdiff_t>(
+                                  std::min(bytes.size(), sizeof(FileHeader))));
+  return bytes;
+}
+
+void SpliceForeignRecord(const std::string& path, const std::string& source,
+                         std::size_t at, std::size_t foreign_offset,
+                         std::size_t foreign_bytes, std::size_t garbage_bytes) {
+  const std::vector<char> log = FileBytes(path);
+  const std::vector<char> foreign = FileBytes(source);
+  const std::vector<char> garbage(garbage_bytes, '\xff');
+  std::ofstream out{path, std::ios::binary | std::ios::trunc};
+  out.write(log.data(), static_cast<std::streamsize>(at));
+  out.write(garbage.data(), static_cast<std::streamsize>(garbage.size()));
+  out.write(foreign.data() + foreign_offset,
+            static_cast<std::streamsize>(foreign_bytes));
+  out.write(log.data() + at, static_cast<std::streamsize>(log.size() - at));
+}
+
+std::size_t FixtureRecordOffset(const std::vector<ExpectedRecord>& expected,
+                                std::size_t index) {
+  std::size_t offset = RecordsOffset();
+  for (std::size_t i = 0; i < index; ++i) {
+    offset += sizeof(RecordHeader) + StoredSize(expected[i].payload);
+  }
+  return offset;
+}
+
+std::size_t FixtureIndex(const std::vector<ExpectedRecord>& expected,
+                         std::uint64_t dispatch, EventKind kind) {
+  for (std::size_t i = 0; i < expected.size(); ++i) {
+    if (expected[i].dispatch_index == dispatch &&
+        expected[i].kind == static_cast<std::uint16_t>(kind)) {
+      return i;
+    }
+  }
+  ADD_FAILURE() << "no " << to_string(kind) << " in dispatch " << dispatch;
+  return 0;
+}
+
+std::uint64_t FixtureBytes(const std::vector<ExpectedRecord>& expected,
+                           std::size_t first, std::size_t end) {
+  std::uint64_t bytes = 0;
+  for (std::size_t i = first; i < end; ++i) {
+    bytes += sizeof(RecordHeader) + expected[i].payload.size();
+  }
+  return bytes;
+}
+
+void SetVersion(const std::string& path, std::uint32_t version) {
+  std::fstream file{path, std::ios::in | std::ios::out | std::ios::binary};
+  ASSERT_TRUE(file.is_open());
+  file.seekp(static_cast<std::streamoff>(offsetof(FileHeader, version)));
+  file.write(reinterpret_cast<const char*>(&version), sizeof(version));
+}
+
+void WriteGatedReference(const std::string& path, std::uint64_t last) {
+  LogWriter writer{path, "gated", LogWriter::Options{4096, 1, false}};
+  writer.start({}, {});
+  for (std::uint64_t d = 1; d <= last; ++d) GatedDispatch(writer, d);
+  GatedExit(writer, last + 1);
+  writer.flush();
+}
+
+// Tracks fd -> path across LogFileSinkOps open/close/rename so durability
+// tests can inspect or fault operations by target path.
+struct TrackedSinkOps {
+  std::mutex mutex;
+  std::map<int, std::string> fd_paths;
+  LogFileSinkOps ops;
+
+  TrackedSinkOps() {
+    ops.open = [this](const char* target, int flags, mode_t mode) {
+      const int fd = (flags & O_CREAT) != 0 ? ::open(target, flags, mode)
+                                            : ::open(target, flags);
+      if (fd >= 0) {
+        std::lock_guard lock{mutex};
+        fd_paths[fd] = target;
+      }
+      return fd;
+    };
+    ops.close = [this](int fd) {
+      {
+        std::lock_guard lock{mutex};
+        fd_paths.erase(fd);
+      }
+      return ::close(fd);
+    };
+    ops.rename = [this](const char* from, const char* to) {
+      {
+        std::lock_guard lock{mutex};
+        for (auto& [open_fd, mapped] : fd_paths) {
+          if (mapped == from) mapped = to;
+        }
+      }
+      return ::rename(from, to);
+    };
+  }
+
+  std::string PathOf(int fd) {
+    std::lock_guard lock{mutex};
+    const auto it = fd_paths.find(fd);
+    return it != fd_paths.end() ? it->second : "<unknown>";
+  }
+};
+
+// EXIT describes loop completion, not process teardown.
+TEST_F(LogWriterTest, ExitIsReadableBeforeWriterDestruction) {
+  const std::string path = Path("live_exit");
+  LogWriter writer{path, "live_exit"};
+  writer.start(MakeManifest(), MonotonicTime::from_nanos(0));
+  writer.finish(Context{});
+  writer.flush();
+  ASSERT_FALSE(writer.failed()) << writer.error();
+
+  LogReader reader{path};
+  LogReader::Record record;
+  ASSERT_TRUE(reader.next(record));
+  EXPECT_EQ(record.header.kind, static_cast<std::uint16_t>(EventKind::EXIT));
+  EXPECT_FALSE(reader.next(record));
+  writer.flush();
+  EXPECT_FALSE(writer.failed()) << writer.error();
+}
+
+TEST_F(LogRoundTrip, AllFieldsAndManifestMatch) {
+  const std::string path = Path("roundtrip");
+  const std::vector<ExpectedRecord> expected = WriteFixture(path);
+
+  LogReader reader{path};
+  const Manifest manifest = MakeManifest();
+  ASSERT_EQ(reader.manifest().size(), manifest.size());
+  for (std::size_t i = 0; i < manifest.size(); ++i) {
+    EXPECT_EQ(reader.manifest()[i], manifest[i]);
+    EXPECT_EQ(reader.manifest()[i].schema.bfbs, manifest[i].schema.bfbs);
+  }
+  EXPECT_EQ(reader.process_name(), "talos_log_test");
+  EXPECT_EQ(reader.start_time(), MonotonicTime::from_nanos(42));
+  EXPECT_GT(reader.start_wall_ns(), 0);
+
+  ExpectAllRecordsMatch(reader, expected);
+  EXPECT_EQ(reader.record_count(), expected.size());
+  EXPECT_FALSE(reader.truncated());
+  EXPECT_EQ(reader.format_version(), 8u);
+  EXPECT_EQ(reader.session_id(), kFixtureSession);
+}
+
+TEST_F(LogRoundTrip, ManifestPreallocatesLargeMessages) {
+  const std::string path = Path("smallbuffer");
+  LogWriter writer{path, "small_buffer_writer", 512};
+  Manifest manifest = MakeManifest();
+  manifest[0].message_bytes = 1000;
+  writer.start(manifest, MonotonicTime::from_nanos(7));
+
+  std::vector<ExpectedRecord> expected;
+  for (int i = 0; i < 10; ++i) {
+    Context context{};
+    context.kind = EventKind::TIMER;
+    context.dispatch_index = static_cast<std::uint64_t>(i);
+    context.event_time =
+        MonotonicTime::from_nanos(static_cast<std::int64_t>(i) * 100);
+    context.now = MonotonicTime::from_nanos(i * 100 + 5);
+    context.sequence = static_cast<std::uint64_t>(i);
+    const std::vector<std::byte> payload = MakePayload(i == 3 ? 1000 : 20, i);
+    writer.dispatch(context, payload);
+    expected.push_back({static_cast<std::uint16_t>(context.kind), 0,
+                        context.dispatch_index, context.event_time.nanos(),
+                        context.now.nanos(), context.sequence, 0, payload});
+  }
+  writer.flush();
+  ASSERT_FALSE(writer.failed()) << writer.error();
+
+  LogReader reader{path};
+  ExpectAllRecordsMatch(reader, expected);
+  EXPECT_FALSE(reader.truncated());
+}
+
+TEST_F(LogPadding, TrailingZerosAreNotStoredButReadBack) {
+  const std::string path = Path("padding");
+  constexpr std::size_t kBytes = 128;
+  std::vector<std::byte> sparse(kBytes);
   sparse[0] = std::byte{1};
   sparse[2] = std::byte{3};
   const std::vector<std::byte> empty(kBytes);
@@ -324,7 +435,7 @@ TEST(LogPadding, TrailingZerosAreNotStoredButReadBack) {
     LogWriter writer{path, "padding", LogWriter::kDefaultBufferBytes};
     writer.start(MakeManifest(), MonotonicTime::from_nanos(1));
     for (std::size_t i = 0; i < payloads.size(); ++i) {
-      Context context;
+      Context context{};
       context.kind = EventKind::MESSAGE;
       context.source_id = 1;
       context.dispatch_index = i + 1;
@@ -345,28 +456,19 @@ TEST(LogPadding, TrailingZerosAreNotStoredButReadBack) {
     EXPECT_EQ(record.header.payload_bytes, kBytes);
     EXPECT_EQ(record.header.stored_bytes, stored[i]);
     ASSERT_EQ(record.payload.size(), kBytes);
-    EXPECT_TRUE(std::equal(record.payload.begin(), record.payload.end(),
-                           payloads[i].begin()))
+    EXPECT_TRUE(std::ranges::equal(record.payload, payloads[i]))
         << "record " << i;
   }
   EXPECT_FALSE(reader.next(record));
   EXPECT_FALSE(reader.truncated());
-
-  ::unlink(path.c_str());
 }
 
-// A header whose checksum is right but which claims to store more bytes than
-// its payload holds came from a broken writer; the reader must not guess.
-TEST(LogPadding, StoredBytesBeyondThePayloadIsNotARecord) {
-  const std::string path = TempPath("overstored");
+TEST_F(LogPadding, StoredBytesBeyondThePayloadIsNotARecord) {
+  const std::string path = Path("overstored");
   {
     LogWriter writer{path, "overstored", LogWriter::kDefaultBufferBytes};
     writer.start(MakeManifest(), MonotonicTime::from_nanos(1));
-    Context context;
-    context.kind = EventKind::MESSAGE;
-    context.source_id = 1;
-    context.dispatch_index = 1;
-    writer.dispatch(context, MakePayload(8, 1));
+    DispatchSimple(writer, 1, 8, 1, /*source_id=*/1, EventKind::MESSAGE);
     writer.flush();
     ASSERT_FALSE(writer.failed()) << writer.error();
   }
@@ -384,9 +486,10 @@ TEST(LogPadding, StoredBytesBeyondThePayloadIsNotARecord) {
 
   header.payload_bytes = 4;
   header.crc32 = 0;
-  const std::span<const std::byte> header_bytes{
-      reinterpret_cast<const std::byte*>(&header), sizeof(header)};
-  header.crc32 = crc32(stored, crc32(header_bytes));
+  header.crc32 =
+      crc32(stored,
+            crc32(std::span<const std::byte>{
+                reinterpret_cast<const std::byte*>(&header), sizeof(header)}));
   file.seekp(static_cast<std::streamoff>(offset));
   file.write(reinterpret_cast<const char*>(&header), sizeof(header));
   file.close();
@@ -395,32 +498,16 @@ TEST(LogPadding, StoredBytesBeyondThePayloadIsNotARecord) {
   LogReader::Record record;
   EXPECT_FALSE(reader.next(record));
   EXPECT_EQ(reader.damage().tail_bytes, sizeof(RecordHeader) + 8);
-
-  ::unlink(path.c_str());
 }
 
-// Where record `index` of the round-trip fixture begins.
-std::size_t FixtureRecordOffset(const std::vector<ExpectedRecord>& expected,
-                                std::size_t index) {
-  std::size_t offset = RecordsOffset();
-  for (std::size_t i = 0; i < index; ++i) {
-    offset += sizeof(RecordHeader) + StoredSize(expected[i].payload);
-  }
-  return offset;
-}
-
-// One damaged record mid-log costs only itself: the reader resynchronises at
-// the next intact record and counts the bytes it skipped.
 // REQ-CONTRACT-20: a damaged record is skipped and its bytes counted
-TEST(LogCorruption, DamagedRecordIsSkippedAndCounted) {
-  const std::string path = TempPath("payload_corrupt");
-  const std::vector<ExpectedRecord> expected =
-      WriteFixture(path, LogWriter::kDefaultBufferBytes);
-
+TEST_F(LogCorruption, DamagedRecordIsSkippedAndCounted) {
+  const std::string path = Path("payload_corrupt");
+  const std::vector<ExpectedRecord> expected = WriteFixture(path);
   std::size_t target = expected.size() / 2;
   while (StoredSize(expected[target].payload) == 0) ++target;
   const std::size_t offset = FixtureRecordOffset(expected, target);
-  FlipByte(path, offset + sizeof(RecordHeader));  // its first stored byte
+  FlipByte(path, offset + sizeof(RecordHeader));
 
   LogReader reader{path};
   LogReader::Record record;
@@ -436,18 +523,13 @@ TEST(LogCorruption, DamagedRecordIsSkippedAndCounted) {
   EXPECT_EQ(reader.damage().first_offset, offset);
   EXPECT_EQ(reader.damage().skipped_bytes,
             sizeof(RecordHeader) + StoredSize(expected[target].payload));
-
-  ::unlink(path.c_str());
 }
 
-// A power loss can leave the file longer than what reached the disk: a
-// zero-filled or garbage tail. It ends the log after every intact record.
-TEST(LogCorruption, DamagedTailEndsTheLogAfterEveryIntactRecord) {
-  const std::string path = TempPath("damaged_tail");
+TEST_F(LogCorruption, DamagedTailEndsTheLogAfterEveryIntactRecord) {
+  const std::string path = Path("damaged_tail");
   for (const bool zeros : {true, false}) {
     SCOPED_TRACE(zeros);
-    const std::vector<ExpectedRecord> expected =
-        WriteFixture(path, LogWriter::kDefaultBufferBytes);
+    const std::vector<ExpectedRecord> expected = WriteFixture(path);
     const std::size_t intact = FileSize(path);
     std::vector<std::byte> tail = MakePayload(4096, 7);
     if (zeros) std::fill(tail.begin(), tail.end(), std::byte{0});
@@ -458,25 +540,16 @@ TEST(LogCorruption, DamagedTailEndsTheLogAfterEveryIntactRecord) {
     }
 
     LogReader reader{path};
-    LogReader::Record record;
-    for (const ExpectedRecord& want : expected) {
-      ASSERT_TRUE(reader.next(record));
-      ExpectRecordEquals(want, record);
-    }
-    EXPECT_FALSE(reader.next(record));
+    ExpectAllRecordsMatch(reader, expected);
     EXPECT_TRUE(reader.truncated());
     EXPECT_EQ(reader.damage().spans, 0u);
     EXPECT_EQ(reader.damage().tail_offset, intact);
     EXPECT_EQ(reader.damage().tail_bytes, tail.size());
   }
-  ::unlink(path.c_str());
 }
 
-// Record magic inside a payload, with a plausible header after it, is not a
-// record unless its checksum says so: a scan that starts inside a damaged
-// record must not resume at it.
-TEST(LogCorruption, FalseMagicInsideAPayloadIsNotARecord) {
-  const std::string path = TempPath("false_magic");
+TEST_F(LogCorruption, FalseMagicInsideAPayloadIsNotARecord) {
+  const std::string path = Path("false_magic");
   RecordHeader fake{};
   fake.magic = RECORD_MAGIC;
   fake.kind = static_cast<std::uint16_t>(EventKind::MESSAGE);
@@ -484,14 +557,14 @@ TEST(LogCorruption, FalseMagicInsideAPayloadIsNotARecord) {
   fake.dispatch_index = 99;
   fake.payload_bytes = 8;
   fake.stored_bytes = 8;
-  fake.crc32 = 0x12345678;  // not the checksum of this header and its bytes
+  fake.crc32 = 0x12345678;
   std::vector<std::byte> carrier = MakePayload(128, 3);
   std::memcpy(carrier.data() + 16, &fake, sizeof(fake));
   {
     LogWriter writer{path, "false_magic", LogWriter::kDefaultBufferBytes};
     writer.start(MakeManifest(), MonotonicTime::from_nanos(1));
     for (std::uint64_t i = 1; i <= 3; ++i) {
-      Context context;
+      Context context{};
       context.kind = EventKind::MESSAGE;
       context.source_id = 1;
       context.dispatch_index = i;
@@ -500,7 +573,6 @@ TEST(LogCorruption, FalseMagicInsideAPayloadIsNotARecord) {
     writer.flush();
     ASSERT_FALSE(writer.failed()) << writer.error();
   }
-  // Damage the carrier's header, so the scan starts inside it.
   const std::size_t carrier_offset =
       RecordsOffset() + sizeof(RecordHeader) + StoredSize(MakePayload(128, 1));
   FlipByte(path, carrier_offset + offsetof(RecordHeader, dispatch_index));
@@ -516,18 +588,12 @@ TEST(LogCorruption, FalseMagicInsideAPayloadIsNotARecord) {
   EXPECT_EQ(reader.damage().skipped_bytes,
             sizeof(RecordHeader) + StoredSize(carrier));
   EXPECT_FALSE(reader.truncated());
-
-  ::unlink(path.c_str());
 }
 
-// A log cut inside its last record ends after every record before it; what
-// is left of the cut record is the tail.
 // REQ-CONTRACT-20
-TEST(LogTruncation, IncompleteTrailingRecordIsNotAnError) {
-  const std::string path = TempPath("truncated");
-  const std::vector<ExpectedRecord> expected =
-      WriteFixture(path, LogWriter::kDefaultBufferBytes);
-
+TEST_F(LogTruncation, IncompleteTrailingRecordIsNotAnError) {
+  const std::string path = Path("truncated");
+  const std::vector<ExpectedRecord> expected = WriteFixture(path);
   const std::size_t full_size = FileSize(path);
   const std::size_t last = FixtureRecordOffset(expected, expected.size() - 1);
   constexpr std::size_t kCut = 20;
@@ -535,115 +601,66 @@ TEST(LogTruncation, IncompleteTrailingRecordIsNotAnError) {
   ASSERT_EQ(0, ::truncate(path.c_str(), static_cast<off_t>(full_size - kCut)));
 
   LogReader reader{path};
-  LogReader::Record record;
-  std::size_t index = 0;
-  while (reader.next(record)) {
-    ASSERT_LT(index, expected.size());
-    ExpectRecordEquals(expected[index], record);
-    ++index;
-  }
-  EXPECT_EQ(index, expected.size() - 1);
+  std::vector<ExpectedRecord> prefix(expected.begin(), expected.end() - 1);
+  ExpectAllRecordsMatch(reader, prefix);
   EXPECT_TRUE(reader.truncated());
   EXPECT_EQ(reader.damage().spans, 0u);
   EXPECT_EQ(reader.damage().tail_offset, last);
   EXPECT_EQ(reader.damage().tail_bytes, full_size - kCut - last);
-
-  ::unlink(path.c_str());
 }
 
-// A damaged file magic, manifest entry or schema block (both blocks are
-// covered by the header's checksum, so a flipped schema name byte cannot
-// decode the log as the wrong type) is refused before any record is read.
-// The header's other fields carry no checksum: its version and sizes are
-// checked only against what a reader supports, and a flipped session id,
-// start time or process name opens without error.
 // REQ-CONTRACT-20
-TEST(LogCorruption, DamagedHeaderOrManifestThrowsOnOpen) {
-  const std::string path = TempPath("header_corrupt");
-  const std::size_t magic = 0;
-  const std::size_t manifest_entry = sizeof(FileHeader) + 10;
-  const std::size_t schema_block =
-      sizeof(FileHeader) + 3 * sizeof(ManifestEntry) + 2;
-  for (const std::size_t offset : {magic, manifest_entry, schema_block}) {
+TEST_F(LogCorruption, DamagedHeaderOrManifestThrowsOnOpen) {
+  const std::string path = Path("header_corrupt");
+  const std::size_t offsets[] = {
+      0, sizeof(FileHeader) + 10,
+      sizeof(FileHeader) + 3 * sizeof(ManifestEntry) + 2};
+  for (const std::size_t offset : offsets) {
     SCOPED_TRACE(offset);
-    WriteFixture(path, LogWriter::kDefaultBufferBytes);
+    WriteFixture(path);
     FlipByte(path, offset);
     EXPECT_THROW(LogReader{path}, std::runtime_error);
   }
-  ::unlink(path.c_str());
 }
 
-// Overwrites the log's format version (the header checksum covers only the
-// manifest and schema blocks).
-void SetVersion(const std::string& path, std::uint32_t version) {
-  std::fstream file{path, std::ios::in | std::ios::out | std::ios::binary};
-  ASSERT_TRUE(file.is_open());
-  file.seekp(static_cast<std::streamoff>(offsetof(FileHeader, version)));
-  file.write(reinterpret_cast<const char*>(&version), sizeof(version));
-}
-
-// Version 7 (no GAP records) reads exactly as version 8 does, through both
-// readers; legacy and future versions are refused before any record, naming
-// the version read and those supported.
 // REQ-CONTRACT-20
-TEST(LogFormatErrors, ReadsVersionsSevenAndEightAndRejectsOthers) {
-  const std::string path = TempPath("versions");
+TEST_F(LogFormatErrors, ReadsVersionsSevenAndEightAndRejectsOthers) {
+  const std::string path = Path("versions");
   for (const std::uint32_t version : {7u, 8u}) {
     SCOPED_TRACE(version);
-    const std::vector<ExpectedRecord> expected =
-        WriteFixture(path, LogWriter::kDefaultBufferBytes);
+    const std::vector<ExpectedRecord> expected = WriteFixture(path);
     SetVersion(path, version);
     LogReader reader{path};
     EXPECT_EQ(reader.format_version(), version);
-    LogReader::Record record;
-    for (const ExpectedRecord& want : expected) {
-      ASSERT_TRUE(reader.next(record));
-      ExpectRecordEquals(want, record);
-    }
-    EXPECT_FALSE(reader.next(record));
+    ExpectAllRecordsMatch(reader, expected);
     EXPECT_TRUE(reader.damage().clean());
   }
   for (const std::uint32_t version : {4u, 6u, 9u}) {
     SCOPED_TRACE(version);
-    WriteFixture(path, LogWriter::kDefaultBufferBytes);
+    WriteFixture(path);
     SetVersion(path, version);
     if (version == 4) {
-      // An empty v4 file is shorter than the current FileHeader.
       ASSERT_EQ(0, ::truncate(path.c_str(), 112));
     }
-    try {
-      LogReader reader{path};
-      ADD_FAILURE() << "version " << version << " was read";
-    } catch (const std::runtime_error& error) {
-      const std::string what = error.what();
-      EXPECT_NE(what.find("version " + std::to_string(version)),
-                std::string::npos)
-          << what;
-      EXPECT_NE(what.find("7 to 8"), std::string::npos) << what;
-    }
+    EXPECT_TRUE(ThrowsContaining<std::runtime_error>(
+        [&] { LogReader reader{path}; },
+        {"version " + std::to_string(version), "7 to 8"}));
   }
-  ::unlink(path.c_str());
 }
 
-// A session merge (log_dump, session_report, Studio's review) holds a
-// WindowedLogReader per log at once: readers of more logs than the
-// descriptor limit all open and read, interleaved, exactly what each log
-// holds, since a reader holds a descriptor only while it reads.
 // REQ-OPS-15
-TEST(WindowedLogReaderLimits, MoreReadersThanTheDescriptorLimit) {
-  const std::string source = TempPath("fd_limit_source");
-  const std::vector<ExpectedRecord> expected =
-      WriteFixture(source, LogWriter::kDefaultBufferBytes);
+TEST_F(WindowedLogReaderLimits, MoreReadersThanTheDescriptorLimit) {
+  const std::string source = Path("fd_limit_source");
+  const std::vector<ExpectedRecord> expected = WriteFixture(source);
   constexpr std::size_t kSpare = 4;
   constexpr std::size_t kLogs = 4 * kSpare;
   std::vector<std::string> paths;
   for (std::size_t i = 0; i < kLogs; ++i) {
-    paths.push_back(TempPath("fd_limit_" + std::to_string(i)));
+    paths.push_back(Path("fd_limit_" + std::to_string(i)));
     std::filesystem::copy_file(
         source, paths.back(),
         std::filesystem::copy_options::overwrite_existing);
   }
-  // At most kSpare descriptors are free below the lowered limit.
   std::size_t open_now = 0;
   for (const auto& entry : std::filesystem::directory_iterator{"/dev/fd"}) {
     (void)entry;
@@ -682,18 +699,13 @@ TEST(WindowedLogReaderLimits, MoreReadersThanTheDescriptorLimit) {
     for (std::size_t r = 0; r < expected.size(); ++r) {
       ExpectRecordEquals(expected[r], got[i][r].view());
     }
-    ::unlink(paths[i].c_str());
   }
-  ::unlink(source.c_str());
 }
 
-// Guards LogReader::start_wall_ns() and start_time(): callers mapping
-// monotonic log times to wall clock (studio_review) read both without
-// re-opening raw FileHeaders.
 // REQ-OPS-41
-TEST(WindowedLogReaderLimits, StartWallNsMatchesLogReader) {
-  const std::string path = TempPath("start_wall_ns");
-  WriteFixture(path, LogWriter::kDefaultBufferBytes);
+TEST_F(WindowedLogReaderLimits, StartWallNsMatchesLogReader) {
+  const std::string path = Path("start_wall_ns");
+  WriteFixture(path);
   constexpr std::int64_t kPinnedWallNs = 1'767'225'600'123'456'789LL;
   {
     std::fstream file{path, std::ios::in | std::ios::out | std::ios::binary};
@@ -706,43 +718,13 @@ TEST(WindowedLogReaderLimits, StartWallNsMatchesLogReader) {
   const LogReader reader{path};
   EXPECT_EQ(reader.start_wall_ns(), kPinnedWallNs);
   EXPECT_GT(reader.start_time().nanos(), 0);
-  ::unlink(path.c_str());
 }
 
-// Where the fixture's record of `kind` in dispatch `dispatch` is.
-std::size_t FixtureIndex(const std::vector<ExpectedRecord>& expected,
-                         std::uint64_t dispatch, EventKind kind) {
-  for (std::size_t i = 0; i < expected.size(); ++i) {
-    if (expected[i].dispatch_index == dispatch &&
-        expected[i].kind == static_cast<std::uint16_t>(kind)) {
-      return i;
-    }
-  }
-  ADD_FAILURE() << "no " << to_string(kind) << " in dispatch " << dispatch;
-  return 0;
-}
-
-// The header and payload size of each of records [first, end).
-std::uint64_t FixtureBytes(const std::vector<ExpectedRecord>& expected,
-                           std::size_t first, std::size_t end) {
-  std::uint64_t bytes = 0;
-  for (std::size_t i = first; i < end; ++i) {
-    bytes += sizeof(RecordHeader) + expected[i].payload.size();
-  }
-  return bytes;
-}
-
-// A GAP record reads back through both readers as a record of kind GAP, in
-// place of the records it stands for, counted in gaps() and the summary, its
-// payload decoding to the stretch dropped; damage to it, or next to it, and a
-// cut through or after it, are handled as for any record.
 // REQ-CONTRACT-20
-TEST(LogGap, ReadersReturnAGapAndCountIt) {
-  const std::string path = TempPath("gap_source");
-  const std::string gapped = TempPath("gapped");
-  const std::vector<ExpectedRecord> expected =
-      WriteFixture(path, LogWriter::kDefaultBufferBytes);
-  // Dropped: dispatch 12's SEND (its TIMER was recorded) to dispatch 19.
+TEST_F(LogGapTest, ReadersReturnAGapAndCountIt) {
+  const std::string path = Path("gap_source");
+  const std::string gapped = Path("gapped");
+  const std::vector<ExpectedRecord> expected = WriteFixture(path);
   const std::size_t first = FixtureIndex(expected, 12, EventKind::SEND);
   const std::size_t end = FixtureIndex(expected, 20, EventKind::TIMER);
   ASSERT_EQ(end - first, 9u);
@@ -759,8 +741,6 @@ TEST(LogGap, ReadersReturnAGapAndCountIt) {
     EXPECT_EQ(gap.header.kind, static_cast<std::uint16_t>(EventKind::GAP));
     EXPECT_EQ(gap.header.source_id, GAP_SOURCE_ID);
     EXPECT_EQ(gap.header.dispatch_index, 12u);
-    // Dispatch 12's SEND is the earliest: dispatched at 12 us, sent at
-    // 12.02 us. Capture resumed with dispatch 20, at 20 us.
     EXPECT_EQ(gap.header.event_time_ns, 12'000);
     EXPECT_EQ(gap.header.now_ns, 20'000);
     EXPECT_EQ(gap.header.publish_time_ns, 0);
@@ -777,15 +757,14 @@ TEST(LogGap, ReadersReturnAGapAndCountIt) {
     EXPECT_EQ(detail.cause, static_cast<std::uint16_t>(GapCause::POOL_FULL));
     EXPECT_EQ(detail.flags, GAP_SPLITS_DISPATCH);
     EXPECT_EQ(detail.reserved, 0u);
-    EXPECT_EQ(detail.first_lost_ns, 12'020);  // the SEND's now
+    EXPECT_EQ(detail.first_lost_ns, 12'020);
     EXPECT_EQ(detail.last_lost_ns, 19'040);
     EXPECT_EQ(detail.last_dispatch_index, 19u);
     EXPECT_EQ(detail.records, 9u);
     EXPECT_EQ(detail.bytes, FixtureBytes(expected, first, end));
-    EXPECT_EQ(detail.dispatches, 7u);  // 13 to 19
-    EXPECT_EQ(detail.sends, 2u);       // dispatches 12 and 17
+    EXPECT_EQ(detail.dispatches, 7u);
+    EXPECT_EQ(detail.sends, 2u);
     EXPECT_EQ(0, std::memcmp(&detail, &made.detail, sizeof(GapRecord)));
-    // Decoded from the stored bytes alone (trailing zeros trimmed) too.
     const std::optional<LogGap> from_stored = GapOf(
         gap.header,
         std::span<const std::byte>{gap.payload}.first(gap.header.stored_bytes));
@@ -815,12 +794,10 @@ TEST(LogGap, ReadersReturnAGapAndCountIt) {
     EXPECT_EQ(reader.gaps(), 0u);
   }
 
-  // A damaged GAP is skipped and counted as damage; the record after it
-  // still reads.
   const std::size_t gap_bytes =
       sizeof(RecordHeader) +
       ReadAll(gapped, false).records[first].header.stored_bytes;
-  FlipByte(gapped, gap_offset + sizeof(RecordHeader));  // its cause
+  FlipByte(gapped, gap_offset + sizeof(RecordHeader));
   {
     const ReadBack back = ReadAll(gapped, false);
     EXPECT_EQ(back.gaps, 0u);
@@ -832,7 +809,6 @@ TEST(LogGap, ReadersReturnAGapAndCountIt) {
     ExpectRecordEquals(expected[end], back.records[first].view());
   }
 
-  // Damage to the record before it: the scan resumes at the GAP.
   CopyWithGap(path, gapped, first, end);
   ASSERT_NE(StoredSize(expected[first - 1].payload), 0u);
   FlipByte(gapped,
@@ -846,8 +822,6 @@ TEST(LogGap, ReadersReturnAGapAndCountIt) {
               static_cast<std::uint16_t>(EventKind::GAP));
   }
 
-  // A cut through the GAP leaves the records before it; a cut after it
-  // keeps it.
   for (const std::size_t cut : {gap_offset + 20, gap_offset + gap_bytes + 20}) {
     SCOPED_TRACE(cut);
     CopyWithGap(path, gapped, first, end);
@@ -858,19 +832,12 @@ TEST(LogGap, ReadersReturnAGapAndCountIt) {
     EXPECT_EQ(back.gaps, kept ? 1u : 0u);
     EXPECT_EQ(back.damage.tail_bytes, 20u);
   }
-  ::unlink(path.c_str());
-  ::unlink(gapped.c_str());
 }
 
-// CopyWithGap marks what the writer would: a gap reaching the end of the log
-// is closed at the stop, the EXIT the writer holds follows it and gives it
-// its time, and a range whose next record continues a dropped dispatch is
-// refused, since capture never resumes there.
-TEST(LogGap, CopyWithGapClosesAtTheStopAndKeepsTheExit) {
-  const std::string path = TempPath("gap_end_source");
-  const std::string gapped = TempPath("gap_end");
-  const std::vector<ExpectedRecord> expected =
-      WriteFixture(path, LogWriter::kDefaultBufferBytes);
+TEST_F(LogGapTest, CopyWithGapClosesAtTheStopAndKeepsTheExit) {
+  const std::string path = Path("gap_end_source");
+  const std::string gapped = Path("gap_end");
+  const std::vector<ExpectedRecord> expected = WriteFixture(path);
   const std::size_t first = FixtureIndex(expected, 40, EventKind::TIMER);
   CopyWithGap(path, gapped, first, expected.size());
 
@@ -878,7 +845,7 @@ TEST(LogGap, CopyWithGapClosesAtTheStopAndKeepsTheExit) {
   ASSERT_EQ(back.records.size(), first + 2);
   const ReadBack::Read& gap = back.records[first];
   ASSERT_EQ(gap.header.kind, static_cast<std::uint16_t>(EventKind::GAP));
-  EXPECT_EQ(gap.header.now_ns, expected.back().now_ns);  // the held EXIT's
+  EXPECT_EQ(gap.header.now_ns, expected.back().now_ns);
   const std::optional<LogGap> decoded = GapOf(gap.header, gap.payload);
   ASSERT_TRUE(decoded.has_value());
   EXPECT_EQ(decoded->detail.flags, GAP_CLOSED_AT_FLUSH);
@@ -890,144 +857,109 @@ TEST(LogGap, CopyWithGapClosesAtTheStopAndKeepsTheExit) {
   EXPECT_THROW(CopyWithGap(path, gapped, send - 1, send),
                std::invalid_argument);
   EXPECT_THROW(CopyWithGap(path, gapped, first, first), std::invalid_argument);
-  ::unlink(path.c_str());
-  ::unlink(gapped.c_str());
 }
 
-// Writes must be identical whether they went to disk on the loop thread or
-// were handed to the writer thread, and small chunks force many handoffs.
-TEST(LogBackgroundWriter, RoundTripsThroughTheWriterThread) {
-  const std::string path = TempPath("background_round_trip");
+TEST_F(LogBackgroundWriter, RoundTripsThroughTheWriterThread) {
+  const std::string path = Path("background_round_trip");
   const std::vector<ExpectedRecord> expected = WriteFixtureWithOptions(
       path, LogWriter::Options{256, 64, /*background=*/true});
-
   LogReader reader{path};
-  LogReader::Record record;
-
-  for (const ExpectedRecord& want : expected) {
-    ASSERT_TRUE(reader.next(record));
-    ExpectRecordEquals(want, record);
-  }
-
-  EXPECT_FALSE(reader.next(record));
+  ExpectAllRecordsMatch(reader, expected);
   EXPECT_FALSE(reader.truncated());
   EXPECT_EQ(reader.record_count(), expected.size());
-
-  std::remove(path.c_str());
 }
 
 // REQ-RT-11 REQ-OPS-44
-TEST(LogDurability, FlushReportsFsyncFailure) {
-  const auto path = TempPath("flush_sync_closed");
+TEST_F(LogDurability, FlushReportsFsyncFailure) {
+  const std::string path = Path("flush_sync_closed");
   for (const bool background : {false, true}) {
     LogWriter writer{path, "sync_failure",
                      LogWriter::Options{4096, 2, background}};
     writer.start({}, {});
-    writer.flush();  // A background writer's thread creates the file.
+    writer.flush();
     ASSERT_TRUE(CloseLogDescriptor(path));
     EXPECT_FALSE(writer.failed());
     writer.flush();
     EXPECT_TRUE(writer.failed());
-    EXPECT_TRUE(writer.incomplete());  // what the node's exit status says
+    EXPECT_TRUE(writer.incomplete());
     writer.flush();
     EXPECT_TRUE(writer.failed());
   }
-  // Neither writer buffers records, so EBADF must originate in fsync.
-  ::unlink(path.c_str());
 }
 
-// REQ-OPS-12: flush() durable-syncs the file once; destroying LogWriter with
-// no further writes skips a redundant DurableSync, while additional writes
-// after flush() or a failed flush() still durable-sync on destruction.
-TEST(LogDurability, DestructionSkipsRedundantDurableSyncAfterFlush) {
-  const auto path = TempPath("skip_redundant_durable_sync");
+// REQ-OPS-12: flush() durable-syncs once; destroying with no further writes
+// skips redundant DurableSync, while post-flush writes or a failed flush still
+// durable-sync on destruction.
+TEST_F(LogDurability, DestructionSkipsRedundantDurableSyncAfterFlush) {
+  const std::string path = Path("skip_redundant_durable_sync");
   for (const bool background : {false, true}) {
     SCOPED_TRACE(background ? "background" : "synchronous");
-
-    // Case 1: write, flush(), destroy with no further writes -> 1 durable sync.
-    {
-      std::atomic<int> durable_syncs{0};
+    const auto make_opts = [&](std::atomic<int>& syncs, bool fail_first) {
       LogWriter::Options options{4096, 2, background};
       options.sync_interval = std::chrono::hours{1};
-      options.sink_ops.durable_sync = [&](int fd) {
-        durable_syncs.fetch_add(1);
-        return process::DurableSync(fd);
-      };
-      {
-        LogWriter writer{path, "no_double_sync", std::move(options)};
-        writer.start({}, {});
-        Context ctx{};
-        ctx.dispatch_index = 1;
-        writer.dispatch(ctx, MakePayload(16, 1));
-        ctx.kind = EventKind::EXIT;
-        ctx.dispatch_index = 2;
-        writer.finish(ctx);
-        writer.flush();
-        ASSERT_FALSE(writer.failed()) << writer.error();
-        EXPECT_EQ(durable_syncs.load(), 1);
-      }
-      EXPECT_EQ(durable_syncs.load(), 1)
-          << "destructor ran a redundant DurableSync after flush()";
-    }
-
-    // Case 2: write after flush() -> destructor durable-syncs the new bytes.
-    {
-      std::atomic<int> durable_syncs{0};
-      LogWriter::Options options{4096, 2, background};
-      options.sync_interval = std::chrono::hours{1};
-      options.sink_ops.durable_sync = [&](int fd) {
-        durable_syncs.fetch_add(1);
-        return process::DurableSync(fd);
-      };
-      {
-        LogWriter writer{path, "dirty_after_flush", std::move(options)};
-        writer.start({}, {});
-        Context ctx{};
-        ctx.dispatch_index = 1;
-        writer.dispatch(ctx, MakePayload(16, 1));
-        writer.flush();
-        ASSERT_EQ(durable_syncs.load(), 1);
-        ctx.dispatch_index = 2;
-        writer.dispatch(ctx, MakePayload(16, 2));
-      }
-      EXPECT_EQ(durable_syncs.load(), 2)
-          << "destructor skipped DurableSync after post-flush writes";
-    }
-
-    // Case 3: failed durable_sync during flush() leaves needs_durable_sync set.
-    {
-      std::atomic<int> durable_syncs{0};
-      LogWriter::Options options{4096, 2, background};
-      options.sync_interval = std::chrono::hours{1};
-      options.sink_ops.durable_sync = [&](int fd) {
-        if (durable_syncs.fetch_add(1) == 0) {
+      options.sink_ops.durable_sync = [&, fail_first](int fd) {
+        if (syncs.fetch_add(1) == 0 && fail_first) {
           errno = EIO;
           return -1;
         }
         return process::DurableSync(fd);
       };
+      return options;
+    };
+
+    // Case 1: write, flush(), destroy with no further writes -> 1 durable sync.
+    {
+      std::atomic<int> syncs{0};
       {
-        LogWriter writer{path, "failed_flush_sync", std::move(options)};
+        LogWriter writer{path, "no_double_sync", make_opts(syncs, false)};
         writer.start({}, {});
-        Context ctx{};
-        ctx.dispatch_index = 1;
-        writer.dispatch(ctx, MakePayload(16, 1));
+        DispatchSimple(writer, 1, 16, 1);
+        Context exit_ctx{};
+        exit_ctx.kind = EventKind::EXIT;
+        exit_ctx.dispatch_index = 2;
+        writer.finish(exit_ctx);
+        writer.flush();
+        ASSERT_FALSE(writer.failed()) << writer.error();
+        EXPECT_EQ(syncs.load(), 1);
+      }
+      EXPECT_EQ(syncs.load(), 1)
+          << "destructor ran a redundant DurableSync after flush()";
+    }
+    // Case 2: write after flush() -> destructor durable-syncs the new bytes.
+    {
+      std::atomic<int> syncs{0};
+      {
+        LogWriter writer{path, "dirty_after_flush", make_opts(syncs, false)};
+        writer.start({}, {});
+        DispatchSimple(writer, 1, 16, 1);
+        writer.flush();
+        ASSERT_EQ(syncs.load(), 1);
+        DispatchSimple(writer, 2, 16, 2);
+      }
+      EXPECT_EQ(syncs.load(), 2)
+          << "destructor skipped DurableSync after post-flush writes";
+    }
+    // Case 3: failed durable_sync during flush() leaves needs_durable_sync set.
+    {
+      std::atomic<int> syncs{0};
+      {
+        LogWriter writer{path, "failed_flush_sync", make_opts(syncs, true)};
+        writer.start({}, {});
+        DispatchSimple(writer, 1, 16, 1);
         writer.flush();
         EXPECT_TRUE(writer.failed());
-        ASSERT_EQ(durable_syncs.load(), 1);
+        ASSERT_EQ(syncs.load(), 1);
       }
-      EXPECT_EQ(durable_syncs.load(), 2)
+      EXPECT_EQ(syncs.load(), 2)
           << "failed durable sync must not clear needs_durable_sync";
     }
   }
-  ::unlink(path.c_str());
 }
 
 // REQ-OPS-12: when flush() coincides with a due periodic sync, the background
-// writer skips periodic sync(false) so flush() does not stack periodic fsync
-// and DurableSync back-to-back.
-TEST(LogDurability, FlushSkipsCoincidingPeriodicSync) {
-  const auto path = TempPath("flush_skips_periodic_sync");
+// writer skips periodic sync(false) so flush() does not stack fsyncs.
+TEST_F(LogDurability, FlushSkipsCoincidingPeriodicSync) {
+  const std::string path = Path("flush_skips_periodic_sync");
   std::mutex gate_mutex;
   std::condition_variable gate_cv;
   bool open_released = false;
@@ -1043,7 +975,6 @@ TEST(LogDurability, FlushSkipsCoincidingPeriodicSync) {
   {
     LogWriter::Options options{4096, 2, /*background=*/true};
     options.write_interval = std::chrono::hours{1};
-    // Always elapsed so sync_due would fire on every pass unless suppressed.
     options.sync_interval = std::chrono::nanoseconds{0};
     options.sink_ops.open = [&](const char* target, int flags, mode_t mode) {
       {
@@ -1055,7 +986,7 @@ TEST(LogDurability, FlushSkipsCoincidingPeriodicSync) {
       return (flags & O_CREAT) != 0 ? ::open(target, flags, mode)
                                     : ::open(target, flags);
     };
-    options.sink_ops.periodic_sync = [&](int /*fd*/) {
+    options.sink_ops.periodic_sync = [&](int) {
       periodic_syncs.fetch_add(1);
       return 0;
     };
@@ -1097,17 +1028,13 @@ TEST(LogDurability, FlushSkipsCoincidingPeriodicSync) {
         cv.notify_all();
       }
     } release_gates{gate_mutex, gate_cv, open_released, write_released};
-    // Each hook notifies on entry; the deadlines only bound a hang
-    // (docs/TESTING.md §6.3).
     const auto entered = [&](const auto& done) {
       std::unique_lock lock{gate_mutex};
       return gate_cv.wait_for(lock, std::chrono::seconds{10}, done);
     };
     writer.start({}, {});
     ASSERT_TRUE(entered([&] { return open_entered.load(); }));
-    Context ctx{};
-    ctx.dispatch_index = 1;
-    writer.dispatch(ctx, MakePayload(16, 1));
+    DispatchSimple(writer, 1, 16, 1);
     {
       std::lock_guard lock{gate_mutex};
       open_released = true;
@@ -1116,8 +1043,6 @@ TEST(LogDurability, FlushSkipsCoincidingPeriodicSync) {
     ASSERT_TRUE(entered([&] { return write_entries.load() == 1; }));
     ASSERT_EQ(periodic_syncs.load(), 0);
 
-    // flush() sets flushing, releases before_write via before_flush_wait,
-    // drains the submitted chunk, and calls DurableSync.
     writer.flush();
     ASSERT_FALSE(writer.failed()) << writer.error();
     EXPECT_EQ(periodic_at_durable, 0)
@@ -1127,81 +1052,42 @@ TEST(LogDurability, FlushSkipsCoincidingPeriodicSync) {
     EXPECT_EQ(durable_syncs.load(), 1);
   }
   EXPECT_EQ(durable_syncs.load(), 1);
-  ::unlink(path.c_str());
 }
 
 // REQ-OPS-12: when a non-rotating byte cap trips after flush() cleared
-// needs_durable_sync_ with zero new bytes written, destruction must still
-// create and durable-sync `<path>.capped` without re-syncing the log file;
-// LogFileSink::sync() with no open descriptor (fd_ < 0) must not create
-// `<path>.capped`.
-TEST(LogDurability, DestructionMarksCappedWhenByteCapTripsAfterFlush) {
-  const auto path = TempPath("byte_cap_after_flush");
-  const auto marker = CappedMarkerPath(path);
-
-  // Unopened sink (fd_ < 0): sync() does not create `<path>.capped`.
+// needs_durable_sync_, destruction still creates and durable-syncs `.capped`
+// without re-syncing the log; an unopened sink never creates `.capped`.
+TEST_F(LogDurability, DestructionMarksCappedWhenByteCapTripsAfterFlush) {
   {
-    ::unlink(path.c_str());
-    ::unlink(marker.c_str());
-    LogFileSink sink{path};
+    const std::string unopened = Path("unopened_sink");
+    LogFileSink sink{unopened};
     sink.sync(/*durable=*/true, /*capture_stopped=*/true);
-    EXPECT_FALSE(std::filesystem::exists(marker));
+    EXPECT_FALSE(std::filesystem::exists(CappedMarkerPath(unopened)));
   }
 
   for (const bool background : {false, true}) {
     SCOPED_TRACE(background ? "background" : "synchronous");
-    ::unlink(path.c_str());
-    ::unlink(marker.c_str());
-
-    std::mutex fd_mutex;
-    std::map<int, std::string> fd_paths;
+    const std::string path = Path(background ? "byte_cap_bg" : "byte_cap_sync");
+    const std::string marker = CappedMarkerPath(path);
+    TrackedSinkOps tracked;
     std::atomic<int> log_durable_syncs{0};
     std::atomic<int> marker_durable_syncs{0};
 
     LogWriter::Options options{4096, 2, background};
     options.sync_interval = std::chrono::hours{1};
-    // Fits FileHeader + one 16-byte record exactly (and < 2 * (prefix + GAP),
-    // so segment_bytes == 0 and the second record trips BYTE_CAP with 0 bytes
-    // written after flush()).
     options.max_bytes = sizeof(FileHeader) + sizeof(RecordHeader) + 16;
-    options.sink_ops.open = [&](const char* target, int flags, mode_t mode) {
-      const int fd = (flags & O_CREAT) != 0 ? ::open(target, flags, mode)
-                                            : ::open(target, flags);
-      if (fd >= 0) {
-        std::lock_guard lock{fd_mutex};
-        fd_paths[fd] = target;
-      }
-      return fd;
-    };
-    options.sink_ops.close = [&](int fd) {
-      {
-        std::lock_guard lock{fd_mutex};
-        fd_paths.erase(fd);
-      }
-      return ::close(fd);
-    };
+    options.sink_ops = tracked.ops;
     options.sink_ops.durable_sync = [&](int fd) {
-      std::string target;
-      {
-        std::lock_guard lock{fd_mutex};
-        if (const auto it = fd_paths.find(fd); it != fd_paths.end()) {
-          target = it->second;
-        }
-      }
-      if (target == path) {
-        log_durable_syncs.fetch_add(1);
-      } else if (target == marker) {
-        marker_durable_syncs.fetch_add(1);
-      }
+      const std::string target = tracked.PathOf(fd);
+      if (target == path) log_durable_syncs.fetch_add(1);
+      if (target == marker) marker_durable_syncs.fetch_add(1);
       return process::DurableSync(fd);
     };
 
     {
       LogWriter writer{path, "cap_after_flush", std::move(options)};
       writer.start({}, {});
-      Context ctx{};
-      ctx.dispatch_index = 1;
-      writer.dispatch(ctx, MakePayload(16, 1));
+      DispatchSimple(writer, 1, 16, 1);
       writer.flush();
       ASSERT_FALSE(writer.failed()) << writer.error();
       ASSERT_FALSE(writer.capture_stopped());
@@ -1209,174 +1095,124 @@ TEST(LogDurability, DestructionMarksCappedWhenByteCapTripsAfterFlush) {
       ASSERT_EQ(log_durable_syncs.load(), 1);
       ASSERT_EQ(marker_durable_syncs.load(), 0);
 
-      // Second record crosses max_bytes -> BYTE_CAP with zero bytes written.
-      ctx.dispatch_index = 2;
-      writer.dispatch(ctx, MakePayload(16, 2));
+      DispatchSimple(writer, 2, 16, 2);
       ASSERT_TRUE(writer.capture_stopped());
       ASSERT_TRUE(writer.capped());
     }
-
-    EXPECT_TRUE(std::filesystem::exists(marker))
-        << "destructor failed to create `<path>.capped` when BYTE_CAP tripped "
-           "after flush()";
-    EXPECT_EQ(log_durable_syncs.load(), 1)
-        << "destructor redundantly synced the log file after flush()";
-    EXPECT_EQ(marker_durable_syncs.load(), 1)
-        << "destructor must durable-sync `<path>.capped` once";
+    EXPECT_TRUE(std::filesystem::exists(marker));
+    EXPECT_EQ(log_durable_syncs.load(), 1);
+    EXPECT_EQ(marker_durable_syncs.load(), 1);
   }
-
-  ::unlink(path.c_str());
-  ::unlink(marker.c_str());
 }
 
-// Segment rotation must leave whole segments across any power cut: durable-sync
-// the finished segment, write and durable-sync `.next` before renaming it into
-// place, durable-sync `.capped` and the parent directory before unlinking the
-// oldest segment once the cap is crossed, and durable-sync the parent directory
-// last.
+struct SinkEvent {
+  std::string op;
+  std::string detail;
+  std::optional<off_t> size;
+  bool operator==(const SinkEvent& o) const {
+    return op == o.op && detail == o.detail &&
+           (!size.has_value() || !o.size.has_value() || *size == *o.size);
+  }
+};
+
+std::ostream& operator<<(std::ostream& os, const SinkEvent& e) {
+  os << e.op << "(" << e.detail;
+  if (e.size) os << ", size=" << *e.size;
+  return os << ")";
+}
+
 // REQ-OPS-12
-TEST(LogDurability, RotateToDurableSyncsSegmentsMarkerAndDirectoryInOrder) {
-  const std::string dir = ::testing::TempDir() + "/talos_log_rotate_ops12_" +
-                          std::to_string(::getpid());
-  std::filesystem::remove_all(dir);
+TEST_F(LogDurability, RotateToDurableSyncsSegmentsMarkerAndDirectoryInOrder) {
+  const std::string dir = dir_.file("rotate_ops12").string();
   ASSERT_TRUE(std::filesystem::create_directories(dir));
   const std::string path = dir + "/node.tlog";
   const std::string staged = path + ".next";
   const std::string marker = CappedMarkerPath(path);
 
-  struct Event {
-    std::string op;
-    std::string detail;
-    off_t size{0};
-  };
-  std::map<int, std::string> fd_paths;
-  std::vector<Event> events;
-
-  LogFileSinkOps ops;
-  ops.open = [&](const char* target, int flags, mode_t mode) {
-    const int fd = (flags & O_CREAT) != 0 ? ::open(target, flags, mode)
-                                          : ::open(target, flags);
-    if (fd >= 0) fd_paths[fd] = target;
-    return fd;
-  };
-  ops.close = [&](int fd) {
-    fd_paths.erase(fd);
-    return ::close(fd);
-  };
-  ops.durable_sync = [&](int fd) {
+  TrackedSinkOps tracked;
+  std::vector<SinkEvent> events;
+  const auto base_rename = tracked.ops.rename;
+  tracked.ops.durable_sync = [&](int fd) {
     struct stat st {};
     const off_t size = ::fstat(fd, &st) == 0 ? st.st_size : -1;
-    const auto it = fd_paths.find(fd);
-    events.push_back({"durable_sync",
-                      it != fd_paths.end() ? it->second : "<unknown>", size});
+    events.push_back({"durable_sync", tracked.PathOf(fd), size});
     return process::DurableSync(fd);
   };
-  ops.rename = [&](const char* from, const char* to) {
+  tracked.ops.rename = [&](const char* from, const char* to) {
     events.push_back({"rename", std::string{from} + "->" + to, 0});
-    for (auto& [open_fd, mapped] : fd_paths) {
-      if (mapped == from) mapped = to;
-    }
-    return ::rename(from, to);
+    return base_rename(from, to);
   };
-  ops.unlink = [&](const char* target) {
+  tracked.ops.unlink = [&](const char* target) {
     events.push_back({"unlink", target, 0});
     return ::unlink(target);
   };
 
-  {
-    const std::vector<std::byte> prefix = MakePayload(128, 1);
-    const std::vector<std::byte> body0 = MakePayload(32, 2);
-    const std::vector<std::byte> body1 = MakePayload(48, 3);
+  const std::vector<std::byte> prefix = MakePayload(128, 1);
+  const std::vector<std::byte> body0 = MakePayload(32, 2);
+  const std::vector<std::byte> body1 = MakePayload(48, 3);
+  const auto prefix_sz = static_cast<off_t>(prefix.size());
 
-    LogFileSink sink{path, ops};
-    sink.open_sync();
-    sink.configure_segments(prefix, /*segment_count=*/2);
-    sink.write_prefix_sync();
-    ASSERT_EQ(sink.write_bytes(body0.data(), body0.size()), body0.size());
+  LogFileSink sink{path, tracked.ops};
+  sink.open_sync();
+  sink.configure_segments(prefix, /*segment_count=*/2);
+  sink.write_prefix_sync();
+  ASSERT_EQ(sink.write_bytes(body0.data(), body0.size()), body0.size());
 
-    // Segment 0 -> 1: under segment_count (2), so no segment is unlinked yet.
-    events.clear();
-    sink.rotate_to(1);
-    ASSERT_FALSE(sink.failed()) << sink.error();
-    EXPECT_FALSE(sink.head_dropped());
-    EXPECT_EQ(sink.file_segment(), 1u);
-    ASSERT_EQ(events.size(), 5u);
-    EXPECT_EQ(events[0].op, "durable_sync");
-    EXPECT_EQ(events[0].detail, path);
-    EXPECT_EQ(events[0].size, static_cast<off_t>(prefix.size() + body0.size()));
-    EXPECT_EQ(events[1].op, "durable_sync");
-    EXPECT_EQ(events[1].detail, staged);
-    EXPECT_EQ(events[1].size, static_cast<off_t>(prefix.size()));
-    EXPECT_EQ(events[2].op, "rename");
-    EXPECT_EQ(events[2].detail, path + "->" + LogSegmentPath(path, 0));
-    EXPECT_EQ(events[3].op, "rename");
-    EXPECT_EQ(events[3].detail, staged + "->" + path);
-    EXPECT_EQ(events[4].op, "durable_sync");
-    EXPECT_EQ(events[4].detail, dir);
+  // Segment 0 -> 1: under segment_count (2), no unlink yet.
+  events.clear();
+  sink.rotate_to(1);
+  ASSERT_FALSE(sink.failed()) << sink.error();
+  EXPECT_FALSE(sink.head_dropped());
+  EXPECT_EQ(sink.file_segment(), 1u);
+  EXPECT_EQ(
+      events,
+      (std::vector<SinkEvent>{
+          {"durable_sync", path, prefix_sz + static_cast<off_t>(body0.size())},
+          {"durable_sync", staged, prefix_sz},
+          {"rename", path + "->" + LogSegmentPath(path, 0), 0},
+          {"rename", staged + "->" + path, 0},
+          {"durable_sync", dir, std::nullopt},
+      }));
 
-    // Segment 1 -> 2: reaches segment_count (2), so `.capped` and its directory
-    // must be durable-synced before renaming and unlinking segment 0, followed
-    // by a final directory durable-sync.
-    ASSERT_EQ(sink.write_bytes(body1.data(), body1.size()), body1.size());
-    events.clear();
-    sink.rotate_to(2);
-    ASSERT_FALSE(sink.failed()) << sink.error();
-    EXPECT_TRUE(sink.head_dropped());
-    EXPECT_EQ(sink.file_segment(), 2u);
-    ASSERT_EQ(events.size(), 8u);
-    EXPECT_EQ(events[0].op, "durable_sync");
-    EXPECT_EQ(events[0].detail, path);
-    EXPECT_EQ(events[0].size, static_cast<off_t>(prefix.size() + body1.size()));
-    EXPECT_EQ(events[1].op, "durable_sync");
-    EXPECT_EQ(events[1].detail, staged);
-    EXPECT_EQ(events[1].size, static_cast<off_t>(prefix.size()));
-    EXPECT_EQ(events[2].op, "durable_sync");
-    EXPECT_EQ(events[2].detail, marker);
-    EXPECT_EQ(events[2].size, 0);
-    EXPECT_EQ(events[3].op, "durable_sync");
-    EXPECT_EQ(events[3].detail, dir);
-    EXPECT_EQ(events[4].op, "rename");
-    EXPECT_EQ(events[4].detail, path + "->" + LogSegmentPath(path, 1));
-    EXPECT_EQ(events[5].op, "rename");
-    EXPECT_EQ(events[5].detail, staged + "->" + path);
-    EXPECT_EQ(events[6].op, "unlink");
-    EXPECT_EQ(events[6].detail, LogSegmentPath(path, 0));
-    EXPECT_EQ(events[7].op, "durable_sync");
-    EXPECT_EQ(events[7].detail, dir);
+  // Segment 1 -> 2: reaches segment_count (2), `.capped` and dir sync first.
+  ASSERT_EQ(sink.write_bytes(body1.data(), body1.size()), body1.size());
+  events.clear();
+  sink.rotate_to(2);
+  ASSERT_FALSE(sink.failed()) << sink.error();
+  EXPECT_TRUE(sink.head_dropped());
+  EXPECT_EQ(sink.file_segment(), 2u);
+  EXPECT_EQ(
+      events,
+      (std::vector<SinkEvent>{
+          {"durable_sync", path, prefix_sz + static_cast<off_t>(body1.size())},
+          {"durable_sync", staged, prefix_sz},
+          {"durable_sync", marker, 0},
+          {"durable_sync", dir, std::nullopt},
+          {"rename", path + "->" + LogSegmentPath(path, 1), 0},
+          {"rename", staged + "->" + path, 0},
+          {"unlink", LogSegmentPath(path, 0), 0},
+          {"durable_sync", dir, std::nullopt},
+      }));
 
-    // Segment 2 -> 3: `.capped` is already durable on disk; rotation still
-    // durable-syncs finished segment, `.next` before rename, unlinks segment 1,
-    // and durable-syncs the directory last.
-    events.clear();
-    sink.rotate_to(3);
-    ASSERT_FALSE(sink.failed()) << sink.error();
-    EXPECT_EQ(sink.file_segment(), 3u);
-    ASSERT_EQ(events.size(), 6u);
-    EXPECT_EQ(events[0].op, "durable_sync");
-    EXPECT_EQ(events[0].detail, path);
-    EXPECT_EQ(events[1].op, "durable_sync");
-    EXPECT_EQ(events[1].detail, staged);
-    EXPECT_EQ(events[1].size, static_cast<off_t>(prefix.size()));
-    EXPECT_EQ(events[2].op, "rename");
-    EXPECT_EQ(events[2].detail, path + "->" + LogSegmentPath(path, 2));
-    EXPECT_EQ(events[3].op, "rename");
-    EXPECT_EQ(events[3].detail, staged + "->" + path);
-    EXPECT_EQ(events[4].op, "unlink");
-    EXPECT_EQ(events[4].detail, LogSegmentPath(path, 1));
-    EXPECT_EQ(events[5].op, "durable_sync");
-    EXPECT_EQ(events[5].detail, dir);
-  }
-  std::filesystem::remove_all(dir);
+  // Segment 2 -> 3: `.capped` already durable; unlinks segment 1.
+  events.clear();
+  sink.rotate_to(3);
+  ASSERT_FALSE(sink.failed()) << sink.error();
+  EXPECT_EQ(sink.file_segment(), 3u);
+  EXPECT_EQ(events, (std::vector<SinkEvent>{
+                        {"durable_sync", path, std::nullopt},
+                        {"durable_sync", staged, prefix_sz},
+                        {"rename", path + "->" + LogSegmentPath(path, 2), 0},
+                        {"rename", staged + "->" + path, 0},
+                        {"unlink", LogSegmentPath(path, 1), 0},
+                        {"durable_sync", dir, std::nullopt},
+                    }));
 }
 
-// If creating/syncing `<path>.capped`, syncing its directory, or renaming the
-// active segment fails during rotate_to(), rotation aborts before renaming or
-// unlinking the oldest segment, keeps head_dropped() false until the marker and
-// directory sync succeed, and unlinks the staged `.next` file.
 // REQ-OPS-09
 // REQ-OPS-14
-TEST(LogDurability,
-     RotateToAbortsWithoutUnlinkingOrLeakingStagedWhenMarkerOrDirSyncFails) {
+TEST_F(LogDurability,
+       RotateToAbortsWithoutUnlinkingOrLeakingStagedWhenMarkerOrDirSyncFails) {
   enum class Failure {
     kMarkerOpen,
     kMarkerSync,
@@ -1387,52 +1223,41 @@ TEST(LogDurability,
        {Failure::kMarkerOpen, Failure::kMarkerSync,
         Failure::kDirSyncAfterMarker, Failure::kRenameActive}) {
     SCOPED_TRACE(static_cast<int>(failure));
-    const std::string dir = ::testing::TempDir() + "/talos_log_rotate_fail_" +
-                            std::to_string(::getpid()) + "_" +
-                            std::to_string(static_cast<int>(failure));
-    std::filesystem::remove_all(dir);
+    const std::string dir =
+        dir_.file("rotate_fail_" + std::to_string(static_cast<int>(failure)))
+            .string();
     ASSERT_TRUE(std::filesystem::create_directories(dir));
     const std::string path = dir + "/node.tlog";
     const std::string staged = path + ".next";
     const std::string marker = CappedMarkerPath(path);
     const std::string seg0 = LogSegmentPath(path, 0);
 
-    std::map<int, std::string> fd_paths;
+    TrackedSinkOps tracked;
+    const auto base_open = tracked.ops.open;
+    const auto base_rename = tracked.ops.rename;
     bool arm_failure = false;
     int rename_calls = 0;
     int seg0_unlinks = 0;
 
-    LogFileSinkOps ops;
-    ops.open = [&](const char* target, int flags, mode_t mode) {
+    tracked.ops.open = [&](const char* target, int flags, mode_t mode) {
       if (arm_failure && failure == Failure::kMarkerOpen &&
           std::string_view{target} == marker) {
         errno = ENOSPC;
         return -1;
       }
-      const int fd = (flags & O_CREAT) != 0 ? ::open(target, flags, mode)
-                                            : ::open(target, flags);
-      if (fd >= 0) fd_paths[fd] = target;
-      return fd;
+      return base_open(target, flags, mode);
     };
-    ops.close = [&](int fd) {
-      fd_paths.erase(fd);
-      return ::close(fd);
-    };
-    ops.durable_sync = [&](int fd) {
-      const auto it = fd_paths.find(fd);
-      const std::string target = it != fd_paths.end() ? it->second : "";
-      if (arm_failure && failure == Failure::kMarkerSync && target == marker) {
-        errno = EIO;
-        return -1;
-      }
-      if (arm_failure && failure == Failure::kDirSyncAfterMarker &&
-          target == dir) {
+    tracked.ops.durable_sync = [&](int fd) {
+      const std::string target = tracked.PathOf(fd);
+      if (arm_failure &&
+          ((failure == Failure::kMarkerSync && target == marker) ||
+           (failure == Failure::kDirSyncAfterMarker && target == dir))) {
         errno = EIO;
         return -1;
       }
       return process::DurableSync(fd);
     };
-    ops.rename = [&](const char* from, const char* to) {
+    tracked.ops.rename = [&](const char* from, const char* to) {
       if (arm_failure) {
         ++rename_calls;
         if (failure == Failure::kRenameActive &&
@@ -1441,123 +1266,72 @@ TEST(LogDurability,
           return -1;
         }
       }
-      for (auto& [open_fd, mapped] : fd_paths) {
-        if (mapped == from) mapped = to;
-      }
-      return ::rename(from, to);
+      return base_rename(from, to);
     };
-    ops.unlink = [&](const char* target) {
-      if (arm_failure && std::string_view{target} == seg0) {
-        ++seg0_unlinks;
-      }
+    tracked.ops.unlink = [&](const char* target) {
+      if (arm_failure && std::string_view{target} == seg0) ++seg0_unlinks;
       return ::unlink(target);
     };
 
-    {
-      const std::vector<std::byte> prefix = MakePayload(128, 1);
-      const std::vector<std::byte> body0 = MakePayload(32, 2);
-      const std::vector<std::byte> body1 = MakePayload(48, 3);
-      LogFileSink sink{path, ops};
-      sink.open_sync();
-      sink.configure_segments(prefix, /*segment_count=*/2);
-      sink.write_prefix_sync();
-      ASSERT_EQ(sink.write_bytes(body0.data(), body0.size()), body0.size());
-      sink.rotate_to(1);
-      ASSERT_FALSE(sink.failed()) << sink.error();
-      ASSERT_TRUE(std::filesystem::exists(seg0));
-      ASSERT_EQ(sink.write_bytes(body1.data(), body1.size()), body1.size());
+    const std::vector<std::byte> prefix = MakePayload(128, 1);
+    const std::vector<std::byte> body0 = MakePayload(32, 2);
+    const std::vector<std::byte> body1 = MakePayload(48, 3);
+    LogFileSink sink{path, tracked.ops};
+    sink.open_sync();
+    sink.configure_segments(prefix, /*segment_count=*/2);
+    sink.write_prefix_sync();
+    ASSERT_EQ(sink.write_bytes(body0.data(), body0.size()), body0.size());
+    sink.rotate_to(1);
+    ASSERT_FALSE(sink.failed()) << sink.error();
+    ASSERT_TRUE(std::filesystem::exists(seg0));
+    ASSERT_EQ(sink.write_bytes(body1.data(), body1.size()), body1.size());
 
-      arm_failure = true;
-      sink.rotate_to(2);
-      EXPECT_TRUE(sink.failed());
-      EXPECT_EQ(sink.file_segment(), 1u);
-      EXPECT_EQ(seg0_unlinks, 0);
-      EXPECT_TRUE(std::filesystem::exists(seg0));
-      EXPECT_FALSE(std::filesystem::exists(staged))
-          << "staged .next file leaked after rotation failure";
-      if (failure != Failure::kRenameActive) {
-        EXPECT_FALSE(sink.head_dropped());
-        EXPECT_EQ(rename_calls, 0);
-      } else {
-        EXPECT_TRUE(sink.head_dropped());
-      }
+    arm_failure = true;
+    sink.rotate_to(2);
+    EXPECT_TRUE(sink.failed());
+    EXPECT_EQ(sink.file_segment(), 1u);
+    EXPECT_EQ(seg0_unlinks, 0);
+    EXPECT_TRUE(std::filesystem::exists(seg0));
+    EXPECT_FALSE(std::filesystem::exists(staged))
+        << "staged .next file leaked after rotation failure";
+    if (failure != Failure::kRenameActive) {
+      EXPECT_FALSE(sink.head_dropped());
+      EXPECT_EQ(rename_calls, 0);
+    } else {
+      EXPECT_TRUE(sink.head_dropped());
     }
-    std::filesystem::remove_all(dir);
   }
 }
 
-std::vector<char> FileBytes(const std::string& path) {
-  std::ifstream in{path, std::ios::binary};
-  return {std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
-}
-
-// The bytes after the file header of a log written with no manifest: its
-// records. The header's wall-clock start differs between two logs.
-std::vector<char> RecordBytes(const std::string& path) {
-  std::vector<char> bytes = FileBytes(path);
-  bytes.erase(bytes.begin(),
-              bytes.begin() + static_cast<std::ptrdiff_t>(
-                                  std::min(bytes.size(), sizeof(FileHeader))));
-  return bytes;
-}
-
-constexpr std::size_t kGatedPerChunk = 4096 / (sizeof(RecordHeader) + 64);
-
-// The log `GatedDispatch` 1 to `last` and `GatedExit(last + 1)` make with
-// every record kept, synchronously.
-void WriteGatedReference(const std::string& path, std::uint64_t last) {
-  LogWriter writer{path, "gated", LogWriter::Options{4096, 1, false}};
-  writer.start({}, {});
-  for (std::uint64_t d = 1; d <= last; ++d) GatedDispatch(writer, d);
-  GatedExit(writer, last + 1);
-  writer.flush();
-}
-
-// A disk that stops returning fills the pool and the loop never waits: once
-// every chunk is handed over, records are dropped and counted, however many,
-// as one gap. With one chunk written capture still does not resume; with two
-// (half the pool) it resumes, but only at a record that starts a dispatch:
-// the SEND of a dispatch whose TIMER was dropped is dropped too. Between that
-// GAP and the next one the loop hands over half the pool again, and the
-// second gap, which splits a dispatch, resumes at the next one once the disk
-// returns. The log is every record before each gap, its GAP record, and every
-// record after, byte for byte what CopyWithGap makes of a log that kept them
-// all.
 // REQ-RT-11
-TEST(LogBackgroundWriter, FullPoolOpensAGapAndHalfAFreePoolResumesIt) {
-  const std::string path = TempPath("full_pool_gap");
-  const std::string whole = TempPath("full_pool_whole");
-  const std::string copied = TempPath("full_pool_copied");
-  const std::string copy = TempPath("full_pool_copy");
+TEST_F(LogBackgroundWriter, FullPoolOpensAGapAndHalfAFreePoolResumesIt) {
+  const std::string path = Path("full_pool_gap");
+  const std::string whole = Path("full_pool_whole");
+  const std::string copied = Path("full_pool_copied");
+  const std::string copy = Path("full_pool_copy");
   WriteGate gate;
-  std::uint64_t second_gap = 0;  // the dispatch the second gap splits
+  std::uint64_t second_gap = 0;
   {
     LogWriter writer{path, "gated", GatedOptions(gate)};
     const OpenAtExit open_at_exit{gate};
     writer.start({}, {});
     GatedDispatch(writer, 1);
-    // Written: the writer has a write behind it, so from here on it writes
-    // only a chunk handed over.
     writer.flush();
     const std::uint64_t base = gate.entries();
     gate.close();
-    // Four chunks of 16 dispatches each, handed over and not written.
     for (std::uint64_t d = 2; d <= 65; ++d) GatedDispatch(writer, d);
     EXPECT_FALSE(writer.losing());
     EXPECT_EQ(writer.gaps(), 0u);
-    // Dispatch 66 finds every chunk handed over; 500 more follow it.
     for (std::uint64_t d = 66; d <= 565; ++d) GatedDispatch(writer, d);
     EXPECT_TRUE(writer.losing());
     EXPECT_EQ(writer.gaps(), 1u);
     EXPECT_EQ(writer.lost_records(), 2u * 500);
 
-    // One chunk written: three still handed over.
     ASSERT_TRUE(gate.await_entries(base + 1));
     gate.permit();
     ASSERT_TRUE(gate.await_entries(base + 2));
     GatedTimer(writer, 566);
     EXPECT_TRUE(writer.losing()) << "resumed with one chunk free";
-    // Two written: half the pool free, but dispatch 566 lost its TIMER.
     gate.permit();
     ASSERT_TRUE(gate.await_entries(base + 3));
     GatedSend(writer, 566);
@@ -1567,9 +1341,7 @@ TEST(LogBackgroundWriter, FullPoolOpensAGapAndHalfAFreePoolResumesIt) {
     EXPECT_EQ(writer.gaps(), 1u);
     EXPECT_EQ(writer.lost_records(), 2u * 501);
 
-    // Records taken until the pool is full again: two chunks, less the
-    // GAP record's room. It fills inside a dispatch, after its TIMER.
-    std::size_t taken = 1;  // dispatch 567's TIMER
+    std::size_t taken = 1;
     std::uint64_t d = 567;
     bool sent = false;
     for (std::size_t k = 0; !writer.losing() && k < 1000; ++k) {
@@ -1586,8 +1358,6 @@ TEST(LogBackgroundWriter, FullPoolOpensAGapAndHalfAFreePoolResumesIt) {
     second_gap = d;
     EXPECT_EQ(writer.gaps(), 2u);
 
-    // The disk returns: once every handed-over chunk is written, the next
-    // dispatch resumes capture.
     gate.open();
     ASSERT_TRUE(gate.await_entries(base + 6));
     GatedDispatch(writer, second_gap + 1);
@@ -1602,7 +1372,6 @@ TEST(LogBackgroundWriter, FullPoolOpensAGapAndHalfAFreePoolResumesIt) {
   const ReadBack back = ReadAll(path, false);
   EXPECT_EQ(back.gaps, 2u);
   EXPECT_TRUE(back.damage.clean());
-  // The first GAP, field by field: dispatches 66 to 566 dropped whole.
   const std::size_t first = std::size_t{2} * 65;
   ASSERT_GT(back.records.size(), first);
   const std::optional<LogGap> gap =
@@ -1621,64 +1390,49 @@ TEST(LogBackgroundWriter, FullPoolOpensAGapAndHalfAFreePoolResumesIt) {
   EXPECT_EQ(gap->detail.dispatches, 501u);
   EXPECT_EQ(gap->detail.sends, 501u);
 
-  // Byte for byte what CopyWithGap makes of the whole log: the later gap
-  // (the second dispatch's SEND) first, so the earlier indices hold.
-  const std::uint64_t last = second_gap + 1;
-  WriteGatedReference(whole, last);
+  WriteGatedReference(whole, second_gap + 1);
   const std::size_t split_send = 2 * (second_gap - 1) + 1;
   const LogGap second = CopyWithGap(whole, copied, split_send, split_send + 1);
   EXPECT_EQ(second.detail.flags, GAP_SPLITS_DISPATCH);
   CopyWithGap(copied, copy, first, std::size_t{2} * 566);
   EXPECT_EQ(RecordBytes(path), RecordBytes(copy));
-  for (const auto& file : {path, whole, copied, copy}) ::unlink(file.c_str());
 }
 
-// Half the pool is rounded up: a pool of three resumes with two chunks free,
-// not one, so between two GAP records the loop still hands over at least
-// half the pool.
 // REQ-RT-11
-TEST(LogBackgroundWriter, AnOddPoolResumesWithHalfOfItRoundedUpFree) {
-  const std::string path = TempPath("odd_pool");
+TEST_F(LogBackgroundWriter, AnOddPoolResumesWithHalfOfItRoundedUpFree) {
+  const std::string path = Path("odd_pool");
   WriteGate gate;
-  {
-    LogWriter writer{path, "gated", GatedOptions(gate, 3)};
-    const OpenAtExit open_at_exit{gate};
-    writer.start({}, {});
-    GatedDispatch(writer, 1);
-    writer.flush();
-    const std::uint64_t base = gate.entries();
-    gate.close();
-    // Three chunks of 16 dispatches handed over; dispatch 50 is dropped.
-    for (std::uint64_t d = 2; d <= 50; ++d) GatedDispatch(writer, d);
-    ASSERT_TRUE(writer.losing());
-    ASSERT_TRUE(gate.await_entries(base + 1));
-    gate.permit();
-    ASSERT_TRUE(gate.await_entries(base + 2));
-    GatedDispatch(writer, 51);
-    EXPECT_TRUE(writer.losing()) << "resumed with one chunk of three free";
-    gate.permit();
-    ASSERT_TRUE(gate.await_entries(base + 3));
-    GatedDispatch(writer, 52);
-    EXPECT_FALSE(writer.losing());
-    EXPECT_EQ(writer.gaps(), 1u);
-  }
-  ::unlink(path.c_str());
+  LogWriter writer{path, "gated", GatedOptions(gate, 3)};
+  const OpenAtExit open_at_exit{gate};
+  writer.start({}, {});
+  GatedDispatch(writer, 1);
+  writer.flush();
+  const std::uint64_t base = gate.entries();
+  gate.close();
+  for (std::uint64_t d = 2; d <= 50; ++d) GatedDispatch(writer, d);
+  ASSERT_TRUE(writer.losing());
+  ASSERT_TRUE(gate.await_entries(base + 1));
+  gate.permit();
+  ASSERT_TRUE(gate.await_entries(base + 2));
+  GatedDispatch(writer, 51);
+  EXPECT_TRUE(writer.losing()) << "resumed with one chunk of three free";
+  gate.permit();
+  ASSERT_TRUE(gate.await_entries(base + 3));
+  GatedDispatch(writer, 52);
+  EXPECT_FALSE(writer.losing());
+  EXPECT_EQ(writer.gaps(), 1u);
 }
 
-// A gap still open at the stop is closed there: flush() or destruction, once
-// the disk returns, writes its GAP record marked GAP_CLOSED_AT_FLUSH. When the
-// run called finish() during the gap, the held EXIT follows it and gives it its
-// time; when no finish() was called, the GAP takes the last dropped record's
-// time and ends the log with no trailing EXIT. A second flush() adds nothing.
 // REQ-OPS-44
-TEST(LogBackgroundWriter, FlushOrDestructionClosesAnOpenGapAndKeepsTheExit) {
+TEST_F(LogBackgroundWriter, FlushOrDestructionClosesAnOpenGapAndKeepsTheExit) {
   for (const bool with_exit : {true, false}) {
     for (const bool flush : {true, false}) {
-      SCOPED_TRACE(std::string{flush ? "flush" : "destruction"} +
-                   (with_exit ? "_with_exit" : "_without_exit"));
-      const std::string path = TempPath("closed_gap");
-      const std::string whole = TempPath("closed_gap_whole");
-      const std::string copy = TempPath("closed_gap_copy");
+      const std::string tag = std::string{flush ? "flush" : "destruction"} +
+                              (with_exit ? "_with_exit" : "_without_exit");
+      SCOPED_TRACE(tag);
+      const std::string path = Path("closed_gap_" + tag);
+      const std::string whole = Path("closed_gap_whole_" + tag);
+      const std::string copy = Path("closed_gap_copy_" + tag);
       WriteGate gate;
       {
         LogWriter writer{path, "gated", GatedOptions(gate)};
@@ -1694,9 +1448,9 @@ TEST(LogBackgroundWriter, FlushOrDestructionClosesAnOpenGapAndKeepsTheExit) {
         if (flush) {
           writer.flush();
           EXPECT_FALSE(writer.losing());
-          const auto size = std::filesystem::file_size(path);
+          const auto size = FileSize(path);
           writer.flush();
-          EXPECT_EQ(std::filesystem::file_size(path), size);
+          EXPECT_EQ(FileSize(path), size);
         }
       }
       const ReadBack back = ReadAll(path, false);
@@ -1709,44 +1463,29 @@ TEST(LogBackgroundWriter, FlushOrDestructionClosesAnOpenGapAndKeepsTheExit) {
       EXPECT_EQ(gap->detail.flags, GAP_CLOSED_AT_FLUSH);
       EXPECT_EQ(gap->detail.records, 2u * 5);
       if (with_exit) {
-        EXPECT_EQ(gap->resumed_ns, 71'010);  // the held EXIT's
+        EXPECT_EQ(gap->resumed_ns, 71'010);
         EXPECT_EQ(back.records.back().header.kind,
                   static_cast<std::uint16_t>(EventKind::EXIT));
-
         WriteGatedReference(whole, 70);
         CopyWithGap(whole, copy, std::size_t{2} * 65, std::size_t{2} * 70 + 1);
         EXPECT_EQ(RecordBytes(path), RecordBytes(copy));
       } else {
-        EXPECT_EQ(gap->resumed_ns, 70'010);  // last_lost_ns, no held EXIT
+        EXPECT_EQ(gap->resumed_ns, 70'010);
         EXPECT_EQ(gap->resumed_ns, gap->detail.last_lost_ns);
         EXPECT_EQ(back.records.back().header.kind,
                   static_cast<std::uint16_t>(EventKind::GAP));
       }
-      for (const auto& file : {path, whole, copy}) ::unlink(file.c_str());
     }
   }
 }
 
-// With chunk_count == 1 and a rotating max_bytes whose segment fits the closing
-// GAP but not GAP + EXIT, settle() must flush the closing GAP before taking the
-// held EXIT so segment rotation between them does not exhaust the 1-chunk pool
-// and silently drop EXIT.
 // REQ-RT-11 REQ-OPS-13 REQ-OPS-14
-TEST(LogBackgroundWriter,
-     SingleChunkPoolKeepsHeldExitAcrossStopSegmentRotation) {
+TEST_F(LogBackgroundWriter,
+       SingleChunkPoolKeepsHeldExitAcrossStopSegmentRotation) {
   for (const bool call_flush : {true, false}) {
     SCOPED_TRACE(call_flush ? "flush" : "destruction");
-    const std::string path = TempPath(call_flush ? "single_chunk_rot_exit_flush"
-                                                 : "single_chunk_rot_exit");
-    const std::string marker = CappedMarkerPath(path);
-    for (const auto& file : LogSegmentFiles(path)) ::unlink(file.c_str());
-    ::unlink(marker.c_str());
-
-    // Empty manifest -> prefix = FileHeader (120 B), largest_record = GAP
-    // (128 B), smallest segment = 248 B. max_bytes = 2 * (120 + 160) = 560 B
-    // gives 2 rotating segments of 280 B (160 B body): closing GAP (113 B) fits
-    // in segment 0, while GAP + EXIT (113 + 64 = 177 B > 160 B) rotates to
-    // segment 1.
+    const std::string path = Path(call_flush ? "single_chunk_rot_exit_flush"
+                                             : "single_chunk_rot_exit");
     const std::uint64_t cap = 2 * (sizeof(FileHeader) + 160);
     {
       LogWriter::Options options{512, /*chunk_count=*/1, /*background=*/true,
@@ -1802,20 +1541,12 @@ TEST(LogBackgroundWriter,
               static_cast<std::uint16_t>(EventKind::EXIT));
     EXPECT_EQ(all_records[1].header.dispatch_index, 2u);
     EXPECT_EQ(all_records[1].header.now_ns, 2010);
-
-    for (const auto& file : segments) ::unlink(file.c_str());
-    ::unlink(marker.c_str());
   }
 }
 
-// The loop thread never waits on its log file: constructing, starting and
-// recording into a background writer whose file cannot be opened yet (a FIFO
-// with no reader blocks open() the way a create can on a busy disk) all
-// return, and once the file opens it holds the header, then every record in
-// order.
 // REQ-RT-11 REQ-OPS-44
-TEST(LogBackgroundWriter, ProducerNeverWaitsForTheLogFile) {
-  const auto path = TempPath("unopened_fifo");
+TEST_F(LogBackgroundWriter, ProducerNeverWaitsForTheLogFile) {
+  const std::string path = Path("unopened_fifo");
   ASSERT_EQ(::mkfifo(path.c_str(), 0600), 0);
   std::optional<LogWriter> writer;
   std::promise<void> recorded;
@@ -1823,19 +1554,14 @@ TEST(LogBackgroundWriter, ProducerNeverWaitsForTheLogFile) {
     writer.emplace(path, "unopened", LogWriter::Options{4096, 2, true}, 9);
     writer->start(MakeManifest(), MonotonicTime::from_nanos(42));
     for (std::uint64_t i = 1; i <= 3; ++i) {
-      Context context{};
-      context.dispatch_index = i;
-      writer->dispatch(context, MakePayload(16, static_cast<int>(i)));
+      DispatchSimple(*writer, i, 16, static_cast<int>(i));
     }
     recorded.set_value();
   }};
-  // Nothing opens the FIFO's read end before this wait ends, so a producer
-  // that waits for the file never records; the deadline only bounds that
-  // failure (docs/TESTING.md §6.3).
   const bool waited =
       recorded.get_future().wait_for(std::chrono::seconds{10}) !=
       std::future_status::ready;
-  // The reader lets the open finish, whichever thread is blocked in it.
+
   std::vector<std::byte> bytes;
   int consumer_open_errno = 0;
   int consumer_read_errno = 0;
@@ -1853,10 +1579,6 @@ TEST(LogBackgroundWriter, ProducerNeverWaitsForTheLogFile) {
     } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
       consumer_open_errno = errno;
-      std::fprintf(stderr,
-                   "ProducerNeverWaitsForTheLogFile: consumer open: %s\n",
-                   std::strerror(consumer_open_errno));
-      std::fflush(stderr);
       return;
     }
     std::byte buffer[4096];
@@ -1874,32 +1596,23 @@ TEST(LogBackgroundWriter, ProducerNeverWaitsForTheLogFile) {
   }};
   producer.join();
   EXPECT_FALSE(waited) << "the producer blocked until the log file opened";
-  // No failed() check: Linux's fsync() refuses a FIFO (EINVAL), so the
-  // durable flush reports an error there. The bytes below are the invariant.
   writer->flush();
   const std::string writer_error = writer->error();
-  writer.reset();  // Closes the FIFO: the reader sees its end.
+  writer.reset();
   stop_consumer.store(true, std::memory_order_release);
   while (!consumer_done.load(std::memory_order_acquire)) {
-    // If open_file() failed without opening the FIFO, consumer may still be
-    // entering or blocked inside O_RDONLY open; open non-blockingly until
-    // consumer exits so consumer.join() cannot hang until test timeout.
     const int wake_fd = ::open(path.c_str(), O_WRONLY | O_NONBLOCK);
     if (wake_fd >= 0) ::close(wake_fd);
     std::this_thread::yield();
   }
   consumer.join();
-  ::unlink(path.c_str());
   EXPECT_EQ(consumer_open_errno, 0)
-      << "consumer open failed: " << std::strerror(consumer_open_errno)
-      << "; writer error: " << writer_error;
+      << std::strerror(consumer_open_errno) << "; writer: " << writer_error;
   EXPECT_EQ(consumer_read_errno, 0)
-      << "consumer read failed: " << std::strerror(consumer_read_errno)
-      << "; writer error: " << writer_error;
-  ASSERT_FALSE(bytes.empty())
-      << "no bytes read from FIFO; writer error: " << writer_error;
+      << std::strerror(consumer_read_errno) << "; writer: " << writer_error;
+  ASSERT_FALSE(bytes.empty()) << "no bytes read; writer: " << writer_error;
 
-  const auto copy = TempPath("unopened_copy");
+  const std::string copy = Path("unopened_copy");
   {
     std::ofstream out{copy, std::ios::binary};
     out.write(reinterpret_cast<const char*>(bytes.data()),
@@ -1916,15 +1629,11 @@ TEST(LogBackgroundWriter, ProducerNeverWaitsForTheLogFile) {
   }
   EXPECT_FALSE(reader.next(record));
   EXPECT_FALSE(reader.truncated());
-  ::unlink(copy.c_str());
 }
 
-// A signal arriving during open() must not fail the background writer's log:
-// LogFileSink::sys_open retries EINTR, just as write and fsync do.
 // REQ-RT-11 REQ-OPS-44
-TEST(LogBackgroundWriter, OpenRetriesEintr) {
-  const auto path = TempPath("open_retries_eintr");
-  ::unlink(path.c_str());
+TEST_F(LogBackgroundWriter, OpenRetriesEintr) {
+  const std::string path = Path("open_retries_eintr");
   std::atomic<int> open_calls{0};
   {
     LogWriter::Options options{4096, 2, /*background=*/true};
@@ -1937,9 +1646,7 @@ TEST(LogBackgroundWriter, OpenRetriesEintr) {
     };
     LogWriter writer{path, "open_eintr", std::move(options), 11};
     writer.start(MakeManifest(), MonotonicTime::from_nanos(77));
-    Context context{};
-    context.dispatch_index = 1;
-    writer.dispatch(context, MakePayload(16, 1));
+    DispatchSimple(writer, 1, 16, 1);
     writer.flush();
     EXPECT_FALSE(writer.failed()) << writer.error();
   }
@@ -1950,19 +1657,14 @@ TEST(LogBackgroundWriter, OpenRetriesEintr) {
   ASSERT_TRUE(reader.next(record));
   EXPECT_EQ(record.header.dispatch_index, 1u);
   EXPECT_FALSE(reader.next(record));
-  ::unlink(path.c_str());
 }
 
-// One record of a gap test: its kind, dispatch and payload size.
 struct Step {
   EventKind kind;
   std::uint64_t dispatch;
   std::size_t bytes;
 };
 
-// Records step `k` of a sequence: dispatched at 1000 ns per dispatch index,
-// made (its now) 10 ns per step later, a MESSAGE published 500 ns before its
-// dispatch.
 void RecordStep(LogWriter& writer, const Step& step, std::size_t k) {
   const auto at = static_cast<std::int64_t>(step.dispatch) * 1000;
   Context context{};
@@ -1991,8 +1693,6 @@ void RecordStep(LogWriter& writer, const Step& step, std::size_t k) {
   }
 }
 
-// The record at `offset` of `path` replaced by the GAP `gap` with cause
-// `cause`, sealed as the writer seals it.
 void RewriteGapCause(const std::string& path, std::uint64_t offset,
                      const LogGap& gap, GapCause cause) {
   RecordHeader header{};
@@ -2013,31 +1713,21 @@ void RewriteGapCause(const std::string& path, std::uint64_t offset,
              static_cast<std::streamsize>(stored.size()));
 }
 
-// A record larger than the writer's buffers is dropped whole, without
-// stopping capture: the synchronous writer opens a gap there, drops the rest
-// of that dispatch, and resumes at the next record that starts one (or that
-// belongs to none, as every record of the hardware bridge). The GAP record
-// it writes before that record names what was dropped, field by field, and
-// the log is byte for byte what CopyWithGap makes of one that kept every
-// record, cause aside. Rows: the gap starts a dispatch; it splits a dispatch
-// whose first records were taken; records of no dispatch.
 // REQ-RT-11
-TEST(LogGap, OversizedRecordOpensAGapTheNextDispatchCloses) {
+TEST_F(LogGapTest, OversizedRecordOpensAGapTheNextDispatchCloses) {
   constexpr std::size_t kBuffer = 512;
   constexpr std::size_t kOversized = 1024;
   struct Row {
     const char* name;
     std::vector<Step> steps;
-    std::size_t first;  // the oversized record, the first dropped
-    std::size_t end;    // the record capture resumes with
+    std::size_t first;
+    std::size_t end;
     std::uint16_t flags;
     std::uint64_t dispatches;
     std::uint64_t sends;
-    std::int64_t start_ns;  // the earliest time a dropped record names
+    std::int64_t start_ns;
   };
   const Row rows[] = {
-      // A dropped MESSAGE names its publication, 500 ns before its drain:
-      // the gap starts there, so nothing published inside it is fed past.
       {"starts_a_dispatch",
        {{EventKind::TIMER, 1, 20},
         {EventKind::SEND, 1, 20},
@@ -2080,16 +1770,14 @@ TEST(LogGap, OversizedRecordOpensAGapTheNextDispatchCloses) {
   };
   for (const Row& row : rows) {
     SCOPED_TRACE(row.name);
-    const std::string path = TempPath(std::string{"oversized_"} + row.name);
-    const std::string whole = TempPath(std::string{"whole_"} + row.name);
-    const std::string copy = TempPath(std::string{"copy_"} + row.name);
+    const std::string path = Path(std::string{"oversized_"} + row.name);
+    const std::string whole = Path(std::string{"whole_"} + row.name);
+    const std::string copy = Path(std::string{"copy_"} + row.name);
     {
       LogWriter writer{path, "oversized", kBuffer};
       writer.start({}, {});
       for (std::size_t k = 0; k < row.steps.size(); ++k) {
         RecordStep(writer, row.steps[k], k);
-        // Dropped from the oversized record until the one that resumes;
-        // the log is incomplete from the first drop on.
         EXPECT_EQ(writer.losing(), k >= row.first && k < row.end)
             << "after step " << k;
         EXPECT_EQ(writer.incomplete(), k >= row.first) << "after step " << k;
@@ -2106,8 +1794,7 @@ TEST(LogGap, OversizedRecordOpensAGapTheNextDispatchCloses) {
               row.steps.size() - (row.end - row.first) + 1);
     EXPECT_EQ(back.gaps, 1u);
     for (std::size_t i = 0; i < back.records.size(); ++i) {
-      if (i == row.first) continue;  // the GAP, below
-      // Before the gap, record i is step i; after it, the steps from `end`.
+      if (i == row.first) continue;
       const std::size_t step = i < row.first ? i : i - 1 + row.end - row.first;
       EXPECT_EQ(back.records[i].header.kind,
                 static_cast<std::uint16_t>(row.steps[step].kind))
@@ -2119,12 +1806,11 @@ TEST(LogGap, OversizedRecordOpensAGapTheNextDispatchCloses) {
     const std::optional<LogGap> gap = GapOf(read.header, read.payload);
     ASSERT_TRUE(gap.has_value());
     ASSERT_TRUE(gap->detailed);
-    const Step& lost = row.steps[row.first];
     const auto now_of = [&](std::size_t k) {
       return static_cast<std::int64_t>(row.steps[k].dispatch) * 1000 +
              10 * static_cast<std::int64_t>(k);
     };
-    EXPECT_EQ(gap->first_dispatch_index, lost.dispatch);
+    EXPECT_EQ(gap->first_dispatch_index, row.steps[row.first].dispatch);
     EXPECT_EQ(gap->start_ns, row.start_ns);
     EXPECT_EQ(gap->resumed_ns, now_of(row.end));
     const GapRecord& detail = gap->detail;
@@ -2143,7 +1829,6 @@ TEST(LogGap, OversizedRecordOpensAGapTheNextDispatchCloses) {
     EXPECT_EQ(detail.dispatches, row.dispatches);
     EXPECT_EQ(detail.sends, row.sends);
 
-    // The same records, every one kept, then marked by CopyWithGap.
     {
       LogWriter writer{whole, "oversized", 4 * kOversized};
       writer.start({}, {});
@@ -2165,20 +1850,11 @@ TEST(LogGap, OversizedRecordOpensAGapTheNextDispatchCloses) {
     const LogGap made = CopyWithGap(whole, copy, row.first, row.end);
     RewriteGapCause(copy, offset, made, GapCause::RECORD_TOO_LARGE);
     EXPECT_EQ(RecordBytes(path), RecordBytes(copy));
-    ::unlink(path.c_str());
-    ::unlink(whole.c_str());
-    ::unlink(copy.c_str());
   }
 }
 
-// The registry's log-gap flag (Options::gap_flags) is set by the record that
-// opens the gap, not by a later sample: a run killed right after that record
-// has no GAP record, and the flag is all that says its log lost records. The
-// word's other bits are kept. It is set only while the word is still the
-// writer's: a row the registry swept and gave another node (a new
-// generation) is left alone, so the new owner's run is not marked log_gap.
 // REQ-OPS-52
-TEST(LogGap, OpeningAGapSetsTheGapFlagAtOnceOnlyInItsOwnRow) {
+TEST_F(LogGapTest, OpeningAGapSetsTheGapFlagAtOnceOnlyInItsOwnRow) {
   constexpr std::uint32_t kOther = 1u << 3;
   constexpr std::uint32_t kGap = 1u << 14;
   constexpr std::uint64_t kClaimed = 5;
@@ -2187,15 +1863,11 @@ TEST(LogGap, OpeningAGapSetsTheGapFlagAtOnceOnlyInItsOwnRow) {
     std::uint64_t generation_at_gap;
     std::uint32_t flags_after;
   };
-  const Row rows[] = {
-      {"its own row", kClaimed, kOther | kGap},
-      {"claimed again", kClaimed + 1, kOther},
-  };
-  for (const Row& row : rows) {
+  for (const Row& row : {Row{"its own row", kClaimed, kOther | kGap},
+                         Row{"claimed again", kClaimed + 1, kOther}}) {
     SCOPED_TRACE(row.name);
     std::atomic<std::uint32_t> flags{kOther};
     std::atomic<std::uint64_t> generation{kClaimed};
-    const std::string path = TempPath("gap_flag");
     LogWriter::Options options;
     options.chunk_bytes = 512;
     options.chunk_count = 1;
@@ -2204,7 +1876,7 @@ TEST(LogGap, OpeningAGapSetsTheGapFlagAtOnceOnlyInItsOwnRow) {
                          .bit = kGap,
                          .owner = &generation,
                          .expected = kClaimed};
-    LogWriter writer{path, "gap_flag", options};
+    LogWriter writer{Path("gap_flag"), "gap_flag", options};
     writer.start({}, {});
     RecordStep(writer, {EventKind::TIMER, 1, 20}, 0);
     RecordStep(writer, {EventKind::SEND, 1, 20}, 1);
@@ -2214,22 +1886,21 @@ TEST(LogGap, OpeningAGapSetsTheGapFlagAtOnceOnlyInItsOwnRow) {
     ASSERT_TRUE(writer.losing());
     EXPECT_EQ(flags.load(), row.flags_after);
     writer.flush();
-    ::unlink(path.c_str());
   }
 }
 
-TEST(LogBackgroundWriter, RepeatedFlushReusesChunksInOrder) {
-  const auto path = TempPath("reuse_chunks");
-  LogWriter writer{path, "reuse", LogWriter::Options{256, 4, true}};
-  writer.start({}, {});
-  for (std::uint64_t batch = 0; batch < 20; ++batch) {
-    for (std::uint64_t i = 0; i < 8; ++i) {
-      Context context{};
-      context.dispatch_index = batch * 8 + i + 1;
-      writer.dispatch(context, MakePayload(16, static_cast<int>(i)));
+TEST_F(LogBackgroundWriter, RepeatedFlushReusesChunksInOrder) {
+  const std::string path = Path("reuse_chunks");
+  {
+    LogWriter writer{path, "reuse", LogWriter::Options{256, 4, true}};
+    writer.start({}, {});
+    for (std::uint64_t batch = 0; batch < 20; ++batch) {
+      for (std::uint64_t i = 0; i < 8; ++i) {
+        DispatchSimple(writer, batch * 8 + i + 1, 16, static_cast<int>(i));
+      }
+      writer.flush();
+      ASSERT_FALSE(writer.failed()) << writer.error();
     }
-    writer.flush();
-    ASSERT_FALSE(writer.failed()) << writer.error();
   }
   LogReader reader{path};
   LogReader::Record record{};
@@ -2239,77 +1910,38 @@ TEST(LogBackgroundWriter, RepeatedFlushReusesChunksInOrder) {
     EXPECT_EQ(record.payload.size(), 16);
   }
   EXPECT_FALSE(reader.next(record));
-  ::unlink(path.c_str());
 }
 
-// An intact record from another log -- old disk blocks a power loss exposed
-// -- is not where a scan resumes: its dispatch index and time go back.
-TEST(LogCorruption, ScanSkipsAnIntactRecordFromAnotherLog) {
-  const std::string path = TempPath("foreign_record");
-  const std::string other = TempPath("foreign_record_source");
-  const std::vector<ExpectedRecord> expected =
-      WriteFixture(path, LogWriter::kDefaultBufferBytes);
-  WriteFixture(other, LogWriter::kDefaultBufferBytes);
+TEST_F(LogCorruption, ScanSkipsAnIntactRecordFromAnotherLog) {
+  const std::string path = Path("foreign_record");
+  const std::string other = Path("foreign_record_source");
+  const std::vector<ExpectedRecord> expected = WriteFixture(path);
+  WriteFixture(other);
 
-  const auto read_bytes = [](const std::string& file) {
-    std::ifstream in{file, std::ios::binary};
-    return std::vector<char>{std::istreambuf_iterator<char>{in},
-                             std::istreambuf_iterator<char>{}};
-  };
-  const std::vector<char> log = read_bytes(path);
-  const std::vector<char> source = read_bytes(other);
-  // The other log's second record (dispatch 1), after garbage, inserted
-  // before this log's record `target`, a later dispatch.
   const std::size_t target = expected.size() / 2;
   ASSERT_GT(expected[target].dispatch_index, 1u);
   const std::size_t foreign_offset = FixtureRecordOffset(expected, 1);
   const std::size_t foreign_bytes =
       sizeof(RecordHeader) + StoredSize(expected[1].payload);
   const std::size_t at = FixtureRecordOffset(expected, target);
-  const std::vector<char> garbage(16, '\xff');
-  {
-    std::ofstream out{path, std::ios::binary | std::ios::trunc};
-    out.write(log.data(), static_cast<std::streamsize>(at));
-    out.write(garbage.data(), static_cast<std::streamsize>(garbage.size()));
-    out.write(source.data() + foreign_offset,
-              static_cast<std::streamsize>(foreign_bytes));
-    out.write(log.data() + at, static_cast<std::streamsize>(log.size() - at));
-  }
+  constexpr std::size_t kGarbageBytes = 16;
+  SpliceForeignRecord(path, other, at, foreign_offset, foreign_bytes,
+                      kGarbageBytes);
 
   LogReader reader{path};
-  LogReader::Record record;
-  for (std::size_t i = 0; i < expected.size(); ++i) {
-    SCOPED_TRACE(i);
-    ASSERT_TRUE(reader.next(record));
-    ExpectRecordEquals(expected[i], record);
-  }
-  EXPECT_FALSE(reader.next(record));
+  ExpectAllRecordsMatch(reader, expected);
   EXPECT_EQ(reader.damage().spans, 1u);
   EXPECT_EQ(reader.damage().first_offset, at);
-  EXPECT_EQ(reader.damage().skipped_bytes, garbage.size() + foreign_bytes);
-
-  ::unlink(path.c_str());
-  ::unlink(other.c_str());
+  EXPECT_EQ(reader.damage().skipped_bytes, kGarbageBytes + foreign_bytes);
 }
 
-// The bridge logs every record with dispatch index 0, so in its log time
-// and that index tell another log's record from its own: an intact record
-// of an earlier bridge log (an earlier now), or of an event loop's log (an
-// index above 0), is not where a scan resumes, for the whole-file and the
-// windowed reader alike.
 // REQ-OPS-12
-TEST(LogCorruption, ScanSkipsAnotherLogsRecordInADispatchZeroLog) {
+TEST_F(LogCorruption, ScanSkipsAnotherLogsRecordInADispatchZeroLog) {
   struct Row {
     const char* name;
     std::uint64_t foreign_dispatch;
     std::int64_t foreign_first_ns;
   };
-  const Row rows[] = {
-      {"an earlier bridge log", 0, 1'000'000},
-      {"a later event loop's log", 5, 9'000'000},
-  };
-  // SEND records only, at `dispatch`, `now` from `first_ns` in steps of
-  // 1000 ns: with dispatch 0, a bridge's log.
   const auto write = [](const std::string& file, std::uint64_t dispatch,
                         std::int64_t first_ns) {
     LogWriter::Options options;
@@ -2319,16 +1951,10 @@ TEST(LogCorruption, ScanSkipsAnotherLogsRecordInADispatchZeroLog) {
     for (std::uint64_t k = 0; k < 6; ++k) {
       const MonotonicTime at = MonotonicTime::from_nanos(
           first_ns + 1000 * static_cast<std::int64_t>(k));
-      const Context context{
-          .dispatch_index = dispatch, .event_time = at, .now = at};
-      writer.send(context, 0, MakePayload(16, static_cast<int>(k) + 1), 0, k);
+      writer.send({.dispatch_index = dispatch, .event_time = at, .now = at}, 0,
+                  MakePayload(16, static_cast<int>(k) + 1), 0, k);
     }
     writer.flush();
-  };
-  const auto read_bytes = [](const std::string& file) {
-    std::ifstream in{file, std::ios::binary};
-    return std::vector<char>{std::istreambuf_iterator<char>{in},
-                             std::istreambuf_iterator<char>{}};
   };
   const auto offsets = [](const std::string& file) {
     LogReader reader{file};
@@ -2337,54 +1963,38 @@ TEST(LogCorruption, ScanSkipsAnotherLogsRecordInADispatchZeroLog) {
     while (reader.next(record)) found.push_back(record.offset);
     return found;
   };
-  for (const Row& row : rows) {
+  for (const Row& row : {Row{"an earlier bridge log", 0, 1'000'000},
+                         Row{"a later event loop's log", 5, 9'000'000}}) {
     SCOPED_TRACE(row.name);
-    const std::string path = TempPath("foreign_bridge_record");
-    const std::string other = TempPath("foreign_bridge_record_source");
+    const std::string path = Path("foreign_bridge_record");
+    const std::string other = Path("foreign_bridge_record_source");
     write(other, row.foreign_dispatch, row.foreign_first_ns);
     write(path, 0, 2'000'000);
-    const std::vector<char> log = read_bytes(path);
-    const std::vector<char> source = read_bytes(other);
     const std::vector<std::size_t> own = offsets(path);
     const std::vector<std::size_t> foreign = offsets(other);
     ASSERT_EQ(own.size(), 6u);
     ASSERT_EQ(foreign.size(), 6u);
-    // The other log's last record, after garbage, inserted before this
-    // log's fourth.
     const std::size_t at = own[3];
-    const std::size_t foreign_bytes = source.size() - foreign.back();
-    const std::vector<char> garbage(16, '\xff');
-    {
-      std::ofstream out{path, std::ios::binary | std::ios::trunc};
-      out.write(log.data(), static_cast<std::streamsize>(at));
-      out.write(garbage.data(), static_cast<std::streamsize>(garbage.size()));
-      out.write(source.data() + foreign.back(),
-                static_cast<std::streamsize>(foreign_bytes));
-      out.write(log.data() + at, static_cast<std::streamsize>(log.size() - at));
-    }
+    const std::size_t foreign_bytes = FileSize(other) - foreign.back();
+    constexpr std::size_t kGarbageBytes = 16;
+    SpliceForeignRecord(path, other, at, foreign.back(), foreign_bytes,
+                        kGarbageBytes);
 
-    const auto expect_own = [&](auto& reader, LogReader::Record& record) {
-      for (std::int64_t k = 0; k < 6; ++k) {
-        SCOPED_TRACE(k);
-        ASSERT_TRUE(reader.next(record));
-        EXPECT_EQ(record.header.dispatch_index, 0u);
-        EXPECT_EQ(record.header.now_ns, 2'000'000 + 1000 * k);
-      }
-      EXPECT_FALSE(reader.next(record));
-      EXPECT_EQ(reader.damage().spans, 1u);
-      EXPECT_EQ(reader.damage().first_offset, at);
-      EXPECT_EQ(reader.damage().skipped_bytes, garbage.size() + foreign_bytes);
-    };
     LogReader reader{path};
     LogReader::Record record;
-    expect_own(reader, record);
-    ::unlink(path.c_str());
-    ::unlink(other.c_str());
+    for (std::int64_t k = 0; k < 6; ++k) {
+      SCOPED_TRACE(k);
+      ASSERT_TRUE(reader.next(record));
+      EXPECT_EQ(record.header.dispatch_index, 0u);
+      EXPECT_EQ(record.header.now_ns, 2'000'000 + 1000 * k);
+    }
+    EXPECT_FALSE(reader.next(record));
+    EXPECT_EQ(reader.damage().spans, 1u);
+    EXPECT_EQ(reader.damage().first_offset, at);
+    EXPECT_EQ(reader.damage().skipped_bytes, kGarbageBytes + foreign_bytes);
   }
 }
 
-// Appends a record whose header checksum is right, as anyone who crafts a
-// log (or a writer that went wrong) can compute it.
 void AppendRecord(const std::string& path, RecordHeader header,
                   std::span<const std::byte> stored) {
   header.magic = RECORD_MAGIC;
@@ -2400,17 +2010,12 @@ void AppendRecord(const std::string& path, RecordHeader header,
             static_cast<std::streamsize>(stored.size()));
 }
 
-// A log from a USB stick may be crafted. A record claiming 4 GiB of zero
-// padding (stored_bytes 0), with a checksum its author computed, is damage
-// whatever its source -- a topic, a timer or an id the manifest does not
-// list -- so no reader allocates what it claims.
 // REQ-OPS-41
-TEST(LogCorruption, RecordClaimingGigabytesIsDamage) {
-  const std::string path = TempPath("huge_claim");
+TEST_F(LogCorruption, RecordClaimingGigabytesIsDamage) {
+  const std::string path = Path("huge_claim");
   for (const std::uint16_t source_id : {1, 0, 7}) {
     SCOPED_TRACE(source_id);
-    const std::vector<ExpectedRecord> expected =
-        WriteFixture(path, LogWriter::kDefaultBufferBytes);
+    const std::vector<ExpectedRecord> expected = WriteFixture(path);
     const std::size_t intact = FileSize(path);
     RecordHeader huge{};
     huge.kind = static_cast<std::uint16_t>(EventKind::MESSAGE);
@@ -2432,21 +2037,16 @@ TEST(LogCorruption, RecordClaimingGigabytesIsDamage) {
     EXPECT_EQ(summary.record_count, expected.size());
     EXPECT_EQ(summary.damage.tail_bytes, sizeof(RecordHeader));
   }
-  ::unlink(path.c_str());
 }
 
-// A topic's records carry that topic's message: one claiming more than its
-// source declares is damage, skipped like any other, and the record after
-// it still reads.
 // REQ-OPS-41
-TEST(LogCorruption, RecordLargerThanItsSourceIsDamage) {
-  const std::string path = TempPath("oversized_for_source");
-  const std::vector<ExpectedRecord> expected =
-      WriteFixture(path, LogWriter::kDefaultBufferBytes);
+TEST_F(LogCorruption, RecordLargerThanItsSourceIsDamage) {
+  const std::string path = Path("oversized_for_source");
+  const std::vector<ExpectedRecord> expected = WriteFixture(path);
   const std::size_t bad_offset = FileSize(path);
   RecordHeader header{};
   header.kind = static_cast<std::uint16_t>(EventKind::SEND);
-  header.source_id = 2;  // the sender: 32-byte messages
+  header.source_id = 2;
   header.dispatch_index = 51;
   header.now_ns = 60'000;
   header.payload_bytes = 33;
@@ -2459,24 +2059,19 @@ TEST(LogCorruption, RecordLargerThanItsSourceIsDamage) {
   std::vector<std::uint64_t> dispatches;
   LogReader reader{path};
   LogReader::Record record;
-  while (reader.next(record)) {
+  while (reader.next(record))
     dispatches.push_back(record.header.dispatch_index);
-  }
   const LogDamage damage = reader.damage();
   ASSERT_EQ(dispatches.size(), expected.size() + 1);
   EXPECT_EQ(dispatches.back(), 52u);
   EXPECT_EQ(damage.spans, 1u);
   EXPECT_EQ(damage.first_offset, bad_offset);
   EXPECT_EQ(damage.skipped_bytes, sizeof(RecordHeader) + oversized.size());
-  ::unlink(path.c_str());
 }
 
-// SummarizeLog agrees with LogReader read to its end, on a whole log, a
-// truncated one, a damaged one, and the corruptions LogReader rejects.
-TEST(LogSummary, MatchesTheReaderAndRejectsTheSameCorruption) {
-  const std::string path = TempPath("summary");
-  const std::vector<ExpectedRecord> expected =
-      WriteFixture(path, LogWriter::kDefaultBufferBytes);
+TEST_F(LogSummaryTest, MatchesTheReaderAndRejectsTheSameCorruption) {
+  const std::string path = Path("summary");
+  const std::vector<ExpectedRecord> expected = WriteFixture(path);
   LogSummary summary = SummarizeLog(path);
   EXPECT_EQ(summary.record_count, expected.size());
   EXPECT_FALSE(summary.truncated);
@@ -2492,12 +2087,11 @@ TEST(LogSummary, MatchesTheReaderAndRejectsTheSameCorruption) {
   EXPECT_TRUE(summary.truncated);
   EXPECT_TRUE(reader.truncated());
 
-  WriteFixture(path, LogWriter::kDefaultBufferBytes);
-  FlipByte(path, sizeof(FileHeader) + 10);  // the manifest block
+  WriteFixture(path);
+  FlipByte(path, sizeof(FileHeader) + 10);
   EXPECT_THROW(SummarizeLog(path), std::runtime_error);
 
-  // A damaged record mid-log, then a zero-filled tail.
-  WriteFixture(path, LogWriter::kDefaultBufferBytes);
+  WriteFixture(path);
   FlipByte(path, FixtureRecordOffset(expected, expected.size() / 2) + 8);
   {
     const std::vector<char> zeros(1000);
@@ -2516,19 +2110,14 @@ TEST(LogSummary, MatchesTheReaderAndRejectsTheSameCorruption) {
   EXPECT_EQ(summary.damage.skipped_bytes, damaged.damage().skipped_bytes);
   EXPECT_EQ(summary.damage.tail_bytes, 1000u);
 
-  WriteFixture(path, LogWriter::kDefaultBufferBytes);
+  WriteFixture(path);
   FlipByte(path, 0);
   EXPECT_THROW(SummarizeLog(path), std::runtime_error);
-  ::unlink(path.c_str());
 }
 
-// VisitLog hands over exactly the records LogReader returns, payloads
-// zero-filled alike, past a damaged one; a manifest callback returning false
-// skips the records, and a record callback returning false stops the walk.
-TEST(LogSummary, VisitorSeesWhatTheReaderReturns) {
-  const std::string path = TempPath("visit");
-  const std::vector<ExpectedRecord> expected =
-      WriteFixture(path, LogWriter::kDefaultBufferBytes);
+TEST_F(LogSummaryTest, VisitorSeesWhatTheReaderReturns) {
+  const std::string path = Path("visit");
+  const std::vector<ExpectedRecord> expected = WriteFixture(path);
   FlipByte(path, FixtureRecordOffset(expected, expected.size() / 2) + 8);
 
   std::vector<std::pair<RecordHeader, std::vector<std::byte>>> visited;
@@ -2569,18 +2158,13 @@ TEST(LogSummary, VisitorSeesWhatTheReaderReturns) {
   summary = VisitLog(
       path, {.record = [](const LogReader::Record&) { return false; }});
   EXPECT_EQ(summary.record_count, 1u);
-  ::unlink(path.c_str());
 }
 
 // REQ-OPS-07: the session end's summary walks each log only to its size at
-// open, so a log still growing (a writer that escaped the process group)
-// cannot keep the walk, and its watchdog beats, going. The visitor appends
-// every record it is handed back onto the log it visits, as such a writer
-// would; it sees only the records there at open, and the walk ends.
-TEST(LogSummary, VisitorSeesOnlyTheRecordsPresentAtOpen) {
-  const std::string path = TempPath("visit_growing");
-  const std::vector<ExpectedRecord> expected =
-      WriteFixture(path, LogWriter::kDefaultBufferBytes);
+// open, so a log still growing cannot keep the walk going.
+TEST_F(LogSummaryTest, VisitorSeesOnlyTheRecordsPresentAtOpen) {
+  const std::string path = Path("visit_growing");
+  const std::vector<ExpectedRecord> expected = WriteFixture(path);
   std::vector<char> records(FileSize(path) - RecordsOffset());
   {
     std::ifstream in{path, std::ios::binary};
@@ -2589,8 +2173,6 @@ TEST(LogSummary, VisitorSeesOnlyTheRecordsPresentAtOpen) {
     ASSERT_TRUE(in);
   }
 
-  // A reader that followed the growth would never reach the end: the cap
-  // stops it, so a wrong reader fails on the count rather than hanging.
   const std::size_t cap = 2 * expected.size();
   std::size_t visited = 0;
   std::size_t appended = 0;
@@ -2611,17 +2193,13 @@ TEST(LogSummary, VisitorSeesOnlyTheRecordsPresentAtOpen) {
   EXPECT_FALSE(summary.truncated);
   EXPECT_EQ(summary.damage.spans, 0u);
 
-  // What was appended is whole records: a walk opened now reads them all.
   ASSERT_EQ(appended, visited);
   const LogSummary grown = SummarizeLog(path);
   EXPECT_EQ(grown.record_count, expected.size() * (1 + appended));
   EXPECT_FALSE(grown.truncated);
   EXPECT_EQ(grown.damage.spans, 0u);
-  ::unlink(path.c_str());
 }
 
-// What a walk of one log file hands its visitor: each record's offset,
-// header and payload, the manifest's size, and the summary.
 struct Walk {
   struct Visited {
     std::uint64_t offset{0};
@@ -2654,17 +2232,10 @@ Walk WalkLog(const std::string& path, std::uint64_t start_offset) {
   return walk;
 }
 
-// REQ-OPS-41: the session review server indexes a log by record offsets and
-// later reads from one instead of from the start.
-// Resuming at any offset a reader returned must hand over exactly the
-// records, payloads and damage a read from the start does from that record
-// on: in every segment of a rotated log, and before, at and after a damaged
-// record.
-TEST(LogResume, EveryReturnedOffsetResumesWhereAFullReadWas) {
-  const std::string path = TempPath("resume");
-  // Segments of ten 16-byte records (the cap's arithmetic is
-  // ByteCapKeepsTheNewestRecords'); 50 records fill fewer than kLogSegments
-  // segments, so none is deleted.
+// REQ-OPS-41: resuming at any returned record offset reproduces the exact
+// records, payloads, and damage from that point on across rotated segments.
+TEST_F(LogResume, EveryReturnedOffsetResumesWhereAFullReadWas) {
+  const std::string path = Path("resume");
   const std::uint64_t cap =
       kLogSegments * (RecordsOffset() + 10 * (sizeof(RecordHeader) + 16));
   {
@@ -2686,7 +2257,6 @@ TEST(LogResume, EveryReturnedOffsetResumesWhereAFullReadWas) {
   const std::vector<std::string> files = LogSegmentFiles(path);
   ASSERT_GE(files.size(), 4u);
 
-  // A record in the middle of a middle segment loses its first stored byte.
   const std::string& damaged_file = files[files.size() / 2];
   const Walk before_damage = WalkLog(damaged_file, 0);
   ASSERT_GE(before_damage.records.size(), 3u);
@@ -2699,7 +2269,6 @@ TEST(LogResume, EveryReturnedOffsetResumesWhereAFullReadWas) {
     const Walk full = WalkLog(file, 0);
     ASSERT_FALSE(full.records.empty());
     ASSERT_EQ(full.summary.damage.spans, file == damaged_file ? 1u : 0u);
-
     for (std::size_t i = 0; i < full.records.size(); ++i) {
       const std::uint64_t offset = full.records[i].offset;
       SCOPED_TRACE("resumed at record " + std::to_string(i) + ", byte " +
@@ -2724,17 +2293,10 @@ TEST(LogResume, EveryReturnedOffsetResumesWhereAFullReadWas) {
       EXPECT_EQ(resumed.summary.record_count, resumed.records.size());
     }
   }
-  for (const std::string& file : files) ::unlink(file.c_str());
-  ::unlink(CappedMarkerPath(path).c_str());
 }
 
-// An offset that is not where an intact record starts is refused, naming the
-// file, rather than read as a record or scanned past as damage: one byte
-// into a record, a damaged record, the end of the file, and an intact record
-// inside the schema block, which a reader never returns.
-TEST(LogResume, OffsetThatIsNotARecordIsRefused) {
-  const std::string path = TempPath("resume_refused");
-  // A schema whose reflection bytes happen to hold an intact empty record.
+TEST_F(LogResume, OffsetThatIsNotARecordIsRefused) {
+  const std::string path = Path("resume_refused");
   RecordHeader embedded{};
   embedded.magic = RECORD_MAGIC;
   embedded.crc32 = crc32(std::span<const std::byte>{
@@ -2746,20 +2308,17 @@ TEST(LogResume, OffsetThatIsNotARecordIsRefused) {
       sizeof(FileHeader) + manifest.size() * sizeof(ManifestEntry) +
       manifest[0].schema.name.size() + manifest[0].schema.bfbs.size() +
       manifest[1].schema.name.size();
-  std::vector<std::uint64_t> offsets;
   {
     LogWriter writer{path, "resume_refused", LogWriter::kDefaultBufferBytes};
     writer.start(manifest, {});
     for (std::uint64_t i = 1; i <= 3; ++i) {
-      Context context{};
-      context.kind = EventKind::MESSAGE;
-      context.source_id = 1;
-      context.dispatch_index = i;
-      writer.dispatch(context, MakePayload(16, static_cast<int>(i)));
+      DispatchSimple(writer, i, 16, static_cast<int>(i), /*source_id=*/1,
+                     EventKind::MESSAGE);
     }
     writer.flush();
     ASSERT_FALSE(writer.failed()) << writer.error();
   }
+  std::vector<std::uint64_t> offsets;
   for (const auto& visited : WalkLog(path, 0).records) {
     offsets.push_back(visited.offset);
   }
@@ -2778,39 +2337,30 @@ TEST(LogResume, OffsetThatIsNotARecordIsRefused) {
   for (const auto& bad : cases) {
     SCOPED_TRACE(bad.what);
     WindowedLogReader reader{path};
-    try {
-      reader.seek(bad.offset);
-      ADD_FAILURE() << "seek(" << bad.offset << ") was accepted";
-    } catch (const std::invalid_argument& error) {
-      EXPECT_NE(std::string_view{error.what()}.find(path),
-                std::string_view::npos)
-          << error.what();
-    }
+    EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+        [&] { reader.seek(bad.offset); }, {path}));
   }
-  // The records themselves still resume.
   WindowedLogReader reader{path};
   reader.seek(offsets[1]);
   LogReader::Record record;
   ASSERT_TRUE(reader.next(record));
   EXPECT_EQ(record.header.dispatch_index, 2u);
-  ::unlink(path.c_str());
 }
 
 long PeakRssKiB() {
   rusage usage{};
   ::getrusage(RUSAGE_SELF, &usage);
 #ifdef __APPLE__
-  return usage.ru_maxrss / 1024;  // macOS reports bytes.
+  return usage.ru_maxrss / 1024;
 #else
   return usage.ru_maxrss;
 #endif
 }
 
-// Counting a log streams it: peak memory does not grow by the log's size.
-TEST(LogSummary, PeakMemoryDoesNotScaleWithTheLog) {
-  const std::string path = TempPath("summary_large");
+TEST_F(LogSummaryTest, PeakMemoryDoesNotScaleWithTheLog) {
+  const std::string path = Path("summary_large");
   constexpr std::size_t kRecords = std::size_t{64} * 1024;
-  constexpr std::size_t kPayload = 1000;  // ~68 MB of records
+  constexpr std::size_t kPayload = 1000;
   {
     Manifest manifest = MakeManifest();
     manifest[1].message_bytes = kPayload;
@@ -2834,21 +2384,13 @@ TEST(LogSummary, PeakMemoryDoesNotScaleWithTheLog) {
   EXPECT_EQ(summary.record_count, kRecords);
   EXPECT_FALSE(summary.truncated);
   EXPECT_LT(grown, 8 * 1024) << "peak RSS grew by " << grown << " KiB";
-  ::unlink(path.c_str());
 }
 
-// A capped log keeps the session's tail: past its cap the oldest segment
-// goes, every kept file still reads in full, the kept records run without a
-// gap to the last one written, and `<path>.capped` marks the missing head.
 // REQ-OPS-09
-TEST(LogCapture, ByteCapKeepsTheNewestRecords) {
+TEST_F(LogCapture, ByteCapKeepsTheNewestRecords) {
   for (const bool background : {false, true}) {
     SCOPED_TRACE(background);
-    const auto path = TempPath(background ? "tail_bg" : "tail_sync");
-    const std::string marker = CappedMarkerPath(path);
-    ::unlink(marker.c_str());
-    // Four segments, each the prefix and two 16-byte records (the largest
-    // source, 128 bytes, sets the segment count).
+    const std::string path = Path(background ? "tail_bg" : "tail_sync");
     const std::uint64_t cap =
         4 * (RecordsOffset() + sizeof(RecordHeader) + 128);
     constexpr std::uint64_t kRecords = 40;
@@ -2857,9 +2399,7 @@ TEST(LogCapture, ByteCapKeepsTheNewestRecords) {
                        LogWriter::Options{256, 64, background, cap}};
       writer.start(MakeManifest(), {});
       for (std::uint64_t i = 1; i <= kRecords; ++i) {
-        Context context{};
-        context.dispatch_index = i;
-        writer.dispatch(context, MakePayload(16, static_cast<int>(i)));
+        DispatchSimple(writer, i, 16, static_cast<int>(i));
       }
       writer.flush();
       EXPECT_TRUE(writer.capped());
@@ -2883,21 +2423,14 @@ TEST(LogCapture, ByteCapKeepsTheNewestRecords) {
     for (std::size_t i = 0; i < kept.size(); ++i) {
       EXPECT_EQ(kept[i], kRecords - kept.size() + 1 + i);
     }
-    EXPECT_TRUE(std::ifstream{marker}.good());
-    for (const auto& file : files) ::unlink(file.c_str());
-    ::unlink(marker.c_str());
+    EXPECT_TRUE(std::filesystem::exists(CappedMarkerPath(path)));
   }
 }
 
-// A cap too small for two segments cannot rotate: the writer stops at it,
-// leaves a log that still reads in full, is not failed(), and marks the log
-// incomplete with `<path>.capped`.
-TEST(LogCapture, ByteCapStopsCaptureAndLeavesAValidMarkedLog) {
+TEST_F(LogCapture, ByteCapStopsCaptureAndLeavesAValidMarkedLog) {
   for (const bool background : {false, true}) {
     SCOPED_TRACE(background);
-    const auto path = TempPath(background ? "capped_bg" : "capped_sync");
-    const std::string marker = CappedMarkerPath(path);
-    ::unlink(marker.c_str());
+    const std::string path = Path(background ? "capped_bg" : "capped_sync");
     constexpr std::size_t kRecord = sizeof(RecordHeader) + 16;
     const std::uint64_t cap = RecordsOffset() + 3 * kRecord + kRecord / 2;
     {
@@ -2905,16 +2438,14 @@ TEST(LogCapture, ByteCapStopsCaptureAndLeavesAValidMarkedLog) {
                        LogWriter::Options{256, 4, background, cap}};
       writer.start(MakeManifest(), {});
       for (std::uint64_t i = 1; i <= 10; ++i) {
-        Context context{};
-        context.dispatch_index = i;
-        writer.dispatch(context, MakePayload(16, static_cast<int>(i)));
+        DispatchSimple(writer, i, 16, static_cast<int>(i));
       }
       EXPECT_TRUE(writer.capped());
       EXPECT_TRUE(writer.capture_stopped());
       EXPECT_FALSE(writer.failed()) << writer.error();
     }
     EXPECT_LE(FileSize(path), cap);
-    EXPECT_TRUE(std::ifstream{marker}.good());
+    EXPECT_TRUE(std::filesystem::exists(CappedMarkerPath(path)));
     LogReader reader{path};
     LogReader::Record record;
     while (reader.next(record)) {
@@ -2922,40 +2453,25 @@ TEST(LogCapture, ByteCapStopsCaptureAndLeavesAValidMarkedLog) {
     EXPECT_EQ(reader.record_count(), 3u);
     EXPECT_FALSE(reader.truncated());
     EXPECT_EQ(SummarizeLog(path).record_count, 3u);
-    ::unlink(path.c_str());
-    ::unlink(marker.c_str());
   }
 }
 
-// A gap whose GAP record would cross the cap of a log that cannot rotate
-// ends capture there: no gap is open any more (losing() false: nothing will
-// resume it), capture has stopped, and the gap is still counted, so
-// incomplete() reports the loss its missing GAP record cannot.
 // REQ-RT-11
-TEST(LogCapture, AGapWhoseResumeCrossesTheCapStopsCapture) {
+TEST_F(LogCapture, AGapWhoseResumeCrossesTheCapStopsCapture) {
   for (const bool background : {false, true}) {
     SCOPED_TRACE(background);
-    const auto path = TempPath(background ? "gap_cap_bg" : "gap_cap_sync");
-    const std::string marker = CappedMarkerPath(path);
-    ::unlink(marker.c_str());
+    const std::string path = Path(background ? "gap_cap_bg" : "gap_cap_sync");
     constexpr std::size_t kRecord = sizeof(RecordHeader) + 16;
-    // Room for one record and a GAP record's header, not its payload.
     const std::uint64_t cap = RecordsOffset() + kRecord + sizeof(RecordHeader);
     {
       LogWriter writer{path, "gap_cap",
                        LogWriter::Options{256, 4, background, cap}};
       writer.start(MakeManifest(), {});
-      Context context{};
-      context.dispatch_index = 1;
-      writer.dispatch(context, MakePayload(16, 1));
-      // Larger than any chunk: dropped, a gap opens.
-      context.dispatch_index = 2;
-      writer.dispatch(context, MakePayload(1024, 2));
+      DispatchSimple(writer, 1, 16, 1);
+      DispatchSimple(writer, 2, 1024, 2);
       ASSERT_TRUE(writer.losing());
       ASSERT_FALSE(writer.capture_stopped());
-      // A new dispatch resumes capture behind a GAP record the cap refuses.
-      context.dispatch_index = 3;
-      writer.dispatch(context, MakePayload(16, 3));
+      DispatchSimple(writer, 3, 16, 3);
       EXPECT_FALSE(writer.losing());
       EXPECT_TRUE(writer.capture_stopped());
       EXPECT_EQ(writer.gaps(), 1u);
@@ -2963,20 +2479,19 @@ TEST(LogCapture, AGapWhoseResumeCrossesTheCapStopsCapture) {
       EXPECT_FALSE(writer.failed()) << writer.error();
       writer.flush();
     }
-    EXPECT_TRUE(std::ifstream{marker}.good());
+    EXPECT_TRUE(std::filesystem::exists(CappedMarkerPath(path)));
     const ReadBack back = ReadAll(path, false);
     ASSERT_EQ(back.records.size(), 1u);
     EXPECT_EQ(back.records[0].header.dispatch_index, 1u);
     EXPECT_EQ(back.gaps, 0u);
-    ::unlink(path.c_str());
-    ::unlink(marker.c_str());
   }
 }
 
-TEST(LogCapture, BudgetTooSmallForHeaderDoesNotGrowOrStopTheNode) {
+TEST_F(LogCapture, BudgetTooSmallForHeaderDoesNotGrowOrStopTheNode) {
   for (const bool background : {false, true}) {
     SCOPED_TRACE(background);
-    const auto path = TempPath(background ? "no_header_bg" : "no_header_sync");
+    const std::string path =
+        Path(background ? "no_header_bg" : "no_header_sync");
     {
       LogWriter writer{path, "tiny", LogWriter::Options{256, 1, background, 1}};
       writer.start(MakeManifest(), {});
@@ -2985,19 +2500,15 @@ TEST(LogCapture, BudgetTooSmallForHeaderDoesNotGrowOrStopTheNode) {
       EXPECT_TRUE(writer.capped());
       EXPECT_FALSE(writer.failed()) << writer.error();
     }
-    EXPECT_FALSE(std::ifstream{path}.good());
-    EXPECT_TRUE(std::ifstream{CappedMarkerPath(path)}.good());
+    EXPECT_FALSE(std::filesystem::exists(path));
+    EXPECT_TRUE(std::filesystem::exists(CappedMarkerPath(path)));
     EXPECT_EQ(FileSize(CappedMarkerPath(path)), 0u);
-    ::unlink(CappedMarkerPath(path).c_str());
   }
 }
 
-// Sends buffered before start() (allowed during Node construction) must not
-// trip failed() (EBADF on fd_ == -1) when start() discovers prefix_bytes >
-// max_bytes.
 // REQ-RT-11
 // REQ-OPS-12
-TEST(LogCapture, PreStartSendsUnderTinyCapDoNotFailWriter) {
+TEST_F(LogCapture, PreStartSendsUnderTinyCapDoNotFailWriter) {
   constexpr std::size_t kRecord = sizeof(RecordHeader) + 16;
   const std::uint64_t tiny_cap = RecordsOffset() - 1;
   ASSERT_GT(tiny_cap, 2 * kRecord);
@@ -3007,21 +2518,14 @@ TEST(LogCapture, PreStartSendsUnderTinyCapDoNotFailWriter) {
          {std::size_t{256}, std::size_t{kRecord}}) {
       SCOPED_TRACE(::testing::Message() << "background=" << background
                                         << " chunk_bytes=" << chunk_bytes);
-      const auto path = TempPath(std::string{"prestart_tiny_"} +
-                                 (background ? "bg_" : "sync_") +
-                                 std::to_string(chunk_bytes));
+      const std::string path =
+          Path(std::string{"prestart_tiny_"} + (background ? "bg_" : "sync_") +
+               std::to_string(chunk_bytes));
       const std::string marker = CappedMarkerPath(path);
-      ::unlink(path.c_str());
-      ::unlink(marker.c_str());
       {
-        LogWriter::Options options{};
-        options.chunk_bytes = chunk_bytes;
-        options.chunk_count = 4;
-        options.background = background;
-        options.max_bytes = tiny_cap;
-        LogWriter writer{path, "prestart_tiny", options};
-        // Buffered before start(); with chunk_bytes == kRecord the second send
-        // also hands off a full chunk before start().
+        LogWriter writer{
+            path, "prestart_tiny",
+            LogWriter::Options{chunk_bytes, 4, background, tiny_cap}};
         writer.send({}, 2, MakePayload(16, 1), 0, 1);
         writer.send({}, 2, MakePayload(16, 2), 0, 2);
         writer.start(MakeManifest(), {});
@@ -3031,48 +2535,37 @@ TEST(LogCapture, PreStartSendsUnderTinyCapDoNotFailWriter) {
         EXPECT_TRUE(writer.capture_stopped());
         EXPECT_FALSE(writer.failed()) << writer.error();
       }
-      EXPECT_FALSE(std::ifstream{path}.good());
-      EXPECT_TRUE(std::ifstream{marker}.good());
+      EXPECT_FALSE(std::filesystem::exists(path));
+      EXPECT_TRUE(std::filesystem::exists(marker));
       EXPECT_EQ(FileSize(marker), 0u);
-      ::unlink(path.c_str());
-      ::unlink(marker.c_str());
     }
   }
 }
 
-// Synchronous (background = false) sends before start() that fill chunk_bytes
-// or see an elapsed sync_interval must not flush record bytes to offset 0
-// before start() writes FileHeader.
 // REQ-RT-11
 // REQ-OPS-12
-TEST(LogCapture, PreStartSynchronousSendsWaitForFileHeader) {
+TEST_F(LogCapture, PreStartSynchronousSendsWaitForFileHeader) {
   constexpr std::size_t kRecord = sizeof(RecordHeader) + 16;
   struct Case {
     const char* name;
     std::size_t chunk_bytes;
     std::chrono::nanoseconds sync_interval;
   };
-  const Case cases[] = {
-      {"chunk_full", kRecord, std::chrono::seconds{1}},
-      {"sync_due", 4096, std::chrono::nanoseconds{0}},
-  };
-  for (const Case& c : cases) {
+  for (const Case& c : {Case{"chunk_full", kRecord, std::chrono::seconds{1}},
+                        Case{"sync_due", 4096, std::chrono::nanoseconds{0}}}) {
     SCOPED_TRACE(c.name);
-    const auto path = TempPath(std::string{"prestart_sync_"} + c.name);
-    ::unlink(path.c_str());
+    const std::string path = Path(std::string{"prestart_sync_"} + c.name);
     {
-      LogWriter::Options options{};
-      options.chunk_bytes = c.chunk_bytes;
-      options.chunk_count = 1;
-      options.background = false;
+      LogWriter::Options options{c.chunk_bytes, 1, /*background=*/false};
       options.sync_interval = c.sync_interval;
       LogWriter writer{path, "prestart_sync", options};
-      writer.send({}, 2, MakePayload(16, 1), 0, 1);
-      writer.send({}, 2, MakePayload(16, 2), 0, 2);
-      writer.send({}, 2, MakePayload(16, 3), 0, 3);
+      for (int i = 1; i <= 3; ++i)
+        writer.send({}, 2, MakePayload(16, i), 0,
+                    static_cast<std::uint64_t>(i));
       writer.start(MakeManifest(), {});
-      writer.send({}, 2, MakePayload(16, 4), 0, 4);
-      writer.send({}, 2, MakePayload(16, 5), 0, 5);
+      for (int i = 4; i <= 5; ++i)
+        writer.send({}, 2, MakePayload(16, i), 0,
+                    static_cast<std::uint64_t>(i));
       writer.flush();
       EXPECT_FALSE(writer.failed()) << writer.error();
     }
@@ -3086,40 +2579,39 @@ TEST(LogCapture, PreStartSynchronousSendsWaitForFileHeader) {
       EXPECT_EQ(back.records[i].payload,
                 MakePayload(16, static_cast<int>(i + 1)));
     }
-    ::unlink(path.c_str());
   }
 }
 
-// Pre-start() buffered bytes count toward segment_used so a capped log never
-// overshoots max_bytes (non-rotating) or segment_bytes (rotating), even when
-// pre-start() sends alone plus the prefix exceed the cap.
 // REQ-RT-11
 // REQ-OPS-12
-TEST(LogCapture, PreStartSendsCountTowardByteCapAndSegmentBudget) {
+TEST_F(LogCapture, PreStartSendsCountTowardByteCapAndSegmentBudget) {
   constexpr std::size_t kRecord = sizeof(RecordHeader) + 16;
   for (const bool background : {false, true}) {
-    SCOPED_TRACE(background ? "background" : "sync");
     const std::string mode = background ? "bg" : "sync";
+    SCOPED_TRACE(mode);
 
-    // Non-rotating cap: prefix + 3 records. 2 pre-start + 5 post-start must
-    // keep exactly 3 records and stay <= cap.
-    {
-      const auto path = TempPath("prestart_cap_nonrot_" + mode);
-      const std::string marker = CappedMarkerPath(path);
-      ::unlink(path.c_str());
-      ::unlink(marker.c_str());
-      const std::uint64_t cap = RecordsOffset() + 3 * kRecord;
+    // Non-rotating cases: (1) 2 pre-start + 5 post-start under 3-record cap,
+    // (2) 4 pre-start + 0 post-start under 2-record cap.
+    struct NonRotCase {
+      const char* tag;
+      int pre;
+      int post;
+      std::size_t keep;
+    };
+    for (const NonRotCase& c :
+         {NonRotCase{"nonrot", 2, 5, 3}, NonRotCase{"over", 4, 0, 2}}) {
+      const std::string path =
+          Path(std::string{"prestart_"} + c.tag + "_" + mode);
+      const std::uint64_t cap = RecordsOffset() + c.keep * kRecord;
       {
-        LogWriter::Options options{};
-        options.chunk_bytes = 256;
-        options.chunk_count = 4;
-        options.background = background;
-        options.max_bytes = cap;
-        LogWriter writer{path, "cap_nonrot", options};
-        writer.send({}, 2, MakePayload(16, 1), 0, 1);
-        writer.send({}, 2, MakePayload(16, 2), 0, 2);
+        LogWriter writer{path, c.tag,
+                         LogWriter::Options{256, 4, background, cap}};
+        for (int i = 1; i <= c.pre; ++i) {
+          writer.send({}, 2, MakePayload(16, i), 0,
+                      static_cast<std::uint64_t>(i));
+        }
         writer.start(MakeManifest(), {});
-        for (int i = 3; i <= 7; ++i) {
+        for (int i = c.pre + 1; i <= c.pre + c.post; ++i) {
           writer.send({}, 2, MakePayload(16, i), 0,
                       static_cast<std::uint64_t>(i));
         }
@@ -3129,69 +2621,24 @@ TEST(LogCapture, PreStartSendsCountTowardByteCapAndSegmentBudget) {
         EXPECT_FALSE(writer.failed()) << writer.error();
       }
       EXPECT_LE(FileSize(path), cap);
-      EXPECT_TRUE(std::ifstream{marker}.good());
+      EXPECT_TRUE(std::filesystem::exists(CappedMarkerPath(path)));
       const ReadBack back = ReadAll(path, false);
       EXPECT_TRUE(back.damage.clean());
-      ASSERT_EQ(back.records.size(), 3u);
-      for (std::size_t i = 0; i < 3u; ++i) {
+      ASSERT_EQ(back.records.size(), c.keep);
+      for (std::size_t i = 0; i < c.keep; ++i) {
         EXPECT_EQ(back.records[i].header.sequence, i + 1);
       }
-      ::unlink(path.c_str());
-      ::unlink(marker.c_str());
     }
 
-    // Non-rotating cap where pre-start() sends alone + prefix exceed cap.
+    // Rotating cap: 4 segments; pre-start records count toward segment 0.
     {
-      const auto path = TempPath("prestart_cap_over_" + mode);
-      const std::string marker = CappedMarkerPath(path);
-      ::unlink(path.c_str());
-      ::unlink(marker.c_str());
-      const std::uint64_t cap = RecordsOffset() + 2 * kRecord;
-      {
-        LogWriter::Options options{};
-        options.chunk_bytes = 256;
-        options.chunk_count = 4;
-        options.background = background;
-        options.max_bytes = cap;
-        LogWriter writer{path, "cap_over", options};
-        for (int i = 1; i <= 4; ++i) {
-          writer.send({}, 2, MakePayload(16, i), 0,
-                      static_cast<std::uint64_t>(i));
-        }
-        writer.start(MakeManifest(), {});
-        writer.flush();
-        EXPECT_TRUE(writer.capped());
-        EXPECT_TRUE(writer.capture_stopped());
-        EXPECT_FALSE(writer.failed()) << writer.error();
-      }
-      EXPECT_LE(FileSize(path), cap);
-      EXPECT_TRUE(std::ifstream{marker}.good());
-      const ReadBack back = ReadAll(path, false);
-      EXPECT_TRUE(back.damage.clean());
-      ASSERT_EQ(back.records.size(), 2u);
-      EXPECT_EQ(back.records[0].header.sequence, 1u);
-      EXPECT_EQ(back.records[1].header.sequence, 2u);
-      ::unlink(path.c_str());
-      ::unlink(marker.c_str());
-    }
-
-    // Rotating cap: 4 segments of `segment_cap` bytes each. Pre-start records
-    // in segment 0 must be accounted so segment 0 never overshoots segment_cap.
-    {
-      const auto path = TempPath("prestart_cap_rot_" + mode);
-      const std::string marker = CappedMarkerPath(path);
-      for (const auto& file : LogSegmentFiles(path)) ::unlink(file.c_str());
-      ::unlink(marker.c_str());
+      const std::string path = Path("prestart_rot_" + mode);
       const std::uint64_t segment_cap =
           RecordsOffset() + sizeof(RecordHeader) + 128;
       const std::uint64_t cap = 4 * segment_cap;
       {
-        LogWriter::Options options{};
-        options.chunk_bytes = 256;
-        options.chunk_count = 16;
-        options.background = background;
-        options.max_bytes = cap;
-        LogWriter writer{path, "cap_rot", options};
+        LogWriter writer{path, "cap_rot",
+                         LogWriter::Options{256, 16, background, cap}};
         writer.send({}, 2, MakePayload(16, 1), 0, 1);
         writer.send({}, 2, MakePayload(16, 2), 0, 2);
         writer.start(MakeManifest(), {});
@@ -3216,14 +2663,10 @@ TEST(LogCapture, PreStartSendsCountTowardByteCapAndSegmentBudget) {
         EXPECT_FALSE(reader.truncated()) << file;
       }
       EXPECT_LE(total, cap);
-      for (const auto& file : files) ::unlink(file.c_str());
-      ::unlink(marker.c_str());
     }
   }
 }
 
-// A capped log written with `options`, one 16-byte record at each of
-// `times_ns` (its record time, Context::now). Returns the kept files.
 std::vector<std::string> WriteTimedLog(const std::string& path,
                                        const LogWriter::Options& options,
                                        const std::vector<std::int64_t>& times) {
@@ -3245,7 +2688,6 @@ std::vector<std::string> WriteTimedLog(const std::string& path,
   return LogSegmentFiles(path);
 }
 
-// Seconds from the first kept record to the last.
 double KeptSpanSeconds(const std::vector<std::string>& files) {
   std::int64_t first = 0;
   std::int64_t last = 0;
@@ -3271,37 +2713,26 @@ std::vector<std::int64_t> EveryPeriod(std::int64_t period_ns,
 }
 
 // REQ-OPS-32. With a window W, a capped log keeps between 7/8 of W and W of
-// its newest record time whatever its rate, while its bytes fit: a log at
-// 10 records/s and one at 1000/s, 10.5 s each, under a cap that holds 8 s of
-// the fast one, both keep 7 to 8 s of a W = 8 s window. Without the window
-// (or uncapped) the slow log keeps all of its 10.5 s, as before; a cap too
-// small for W / 8 of the fast log's records still ends its segments on
-// bytes, so it keeps less.
-TEST(LogCapture, WindowEndsSegmentsOnRecordTime) {
-  constexpr std::int64_t kSecond = 1'000'000'000;
+// its newest record time whatever its rate, while its bytes fit.
+TEST_F(LogCapture, WindowEndsSegmentsOnRecordTime) {
   constexpr std::int64_t kRecord = sizeof(RecordHeader) + 16;
-  const auto slow = EveryPeriod(kSecond / 10, 10 * kSecond + kSecond / 2);
-  const auto fast = EveryPeriod(kSecond / 1000, 10 * kSecond + kSecond / 2);
-  // Eight segments, each 1.25 s of the fast log's records.
+  const auto slow = EveryPeriod(kSecondNs / 10, 10 * kSecondNs + kSecondNs / 2);
+  const auto fast =
+      EveryPeriod(kSecondNs / 1000, 10 * kSecondNs + kSecondNs / 2);
   const std::uint64_t cap =
       8 * (RecordsOffset() + static_cast<std::uint64_t>(1250 * kRecord));
-  // Synchronous: the rule is the producer's, the same for a background
-  // writer, which here could run out of chunks with sixty rotations queued.
   LogWriter::Options options{64u << 10, 1, /*background=*/false, cap};
   options.window = std::chrono::seconds{8};
-  const auto path = TempPath("window");
+  const std::string path = Path("window");
   for (const auto* times : {&slow, &fast}) {
     const auto files = WriteTimedLog(path, options, *times);
     EXPECT_EQ(files.size(), kLogSegments);
-    // From the first record of the oldest kept segment, seven segments of
-    // 1 s at least, to the last record, 8 s at most.
     const double span = KeptSpanSeconds(files);
     EXPECT_GE(span, 7.0) << times->size() << " records";
     EXPECT_LE(span, 8.0) << times->size() << " records";
-    EXPECT_TRUE(std::ifstream{CappedMarkerPath(path)}.good());
+    EXPECT_TRUE(std::filesystem::exists(CappedMarkerPath(path)));
   }
 
-  // Bytes still bind: half the cap holds under 5 s of the fast log in all.
   LogWriter::Options small = options;
   small.max_bytes = cap / 2;
   std::uint64_t total = 0;
@@ -3310,7 +2741,6 @@ TEST(LogCapture, WindowEndsSegmentsOnRecordTime) {
   EXPECT_LE(total, small.max_bytes);
   EXPECT_LT(KeptSpanSeconds(bound), 5.0);
 
-  // No window, or no cap: the slow log is one file, all 10.5 s of it.
   LogWriter::Options bytes_only = options;
   bytes_only.window = {};
   LogWriter::Options uncapped = options;
@@ -3320,54 +2750,39 @@ TEST(LogCapture, WindowEndsSegmentsOnRecordTime) {
     EXPECT_EQ(files.size(), 1u);
     EXPECT_GT(KeptSpanSeconds(files), 10.0);
   }
-  for (const auto& file : LogSegmentFiles(path)) ::unlink(file.c_str());
-  ::unlink(CappedMarkerPath(path).c_str());
 }
 
-// The time rule compares each record with its segment's first, by record
-// time only: a clock that does not advance or a record older than the
-// segment's first never ends it; the first record a window / n past it does,
-// however long the gap.
-TEST(LogCapture, WindowIgnoresAClockThatDoesNotAdvance) {
-  constexpr std::int64_t kSecond = 1'000'000'000;
-  const auto path = TempPath("window_clock");
+TEST_F(LogCapture, WindowIgnoresAClockThatDoesNotAdvance) {
+  const std::string path = Path("window_clock");
   LogWriter::Options options{256, 1, /*background=*/false,
                              8 * (RecordsOffset() + 16384)};
   options.window = std::chrono::seconds{8};
-  // A frozen clock, then records older than the segment's first, then one a
-  // 30 s gap later, which starts the second segment.
-  std::vector<std::int64_t> times(100, 5 * kSecond);
-  times.insert(times.end(), {4 * kSecond, 0, 5 * kSecond + kSecond / 2,
-                             35 * kSecond, 35 * kSecond});
+  std::vector<std::int64_t> times(100, 5 * kSecondNs);
+  times.insert(times.end(), {4 * kSecondNs, 0, 5 * kSecondNs + kSecondNs / 2,
+                             35 * kSecondNs, 35 * kSecondNs});
   const auto files = WriteTimedLog(path, options, times);
   ASSERT_EQ(files.size(), 2u);
   LogReader reader{files.back()};
   LogReader::Record record;
   std::vector<std::int64_t> newest;
   while (reader.next(record)) newest.push_back(record.header.now_ns);
-  EXPECT_EQ(newest, (std::vector<std::int64_t>{35 * kSecond, 35 * kSecond}));
-  for (const auto& file : files) ::unlink(file.c_str());
+  EXPECT_EQ(newest,
+            (std::vector<std::int64_t>{35 * kSecondNs, 35 * kSecondNs}));
 }
 
-// REQ-OPS-32. Every rotation syncs durably on the writer thread and takes a
-// chunk from the pool, so a window too small for that (a 1 ns window, or a
-// budget whose window collapsed) once ended a segment at every record, and
-// a pool exhausted by rotations drops records. No window
-// ends a segment sooner than sync_interval of record time after its first
-// record: 10.5 s of records every 1 ms under a 1 ns window keeps eight
-// segments that each start at least sync_interval after the one before.
-TEST(LogCapture, WindowNeverEndsASegmentSoonerThanTheSyncInterval) {
-  constexpr std::int64_t kSecond = 1'000'000'000;
+// REQ-OPS-32. No window ends a segment sooner than sync_interval of record time
+// after its first record.
+TEST_F(LogCapture, WindowNeverEndsASegmentSoonerThanTheSyncInterval) {
   constexpr std::int64_t kRecord = sizeof(RecordHeader) + 16;
-  const auto path = TempPath("window_floor");
-  // Room for 2 s of records per segment: only time can end one sooner.
+  const std::string path = Path("window_floor");
   LogWriter::Options options{
       64u << 10, 1, /*background=*/false,
       8 * (RecordsOffset() + static_cast<std::uint64_t>(2000 * kRecord))};
   options.window = std::chrono::nanoseconds{1};
   options.sync_interval = std::chrono::milliseconds{500};
   const auto files = WriteTimedLog(
-      path, options, EveryPeriod(kSecond / 1000, 10 * kSecond + kSecond / 2));
+      path, options,
+      EveryPeriod(kSecondNs / 1000, 10 * kSecondNs + kSecondNs / 2));
   ASSERT_EQ(files.size(), kLogSegments);
   std::vector<std::int64_t> starts;
   for (const auto& file : files) {
@@ -3377,44 +2792,32 @@ TEST(LogCapture, WindowNeverEndsASegmentSoonerThanTheSyncInterval) {
     starts.push_back(record.header.now_ns);
   }
   for (std::size_t i = 1; i < starts.size(); ++i) {
-    EXPECT_EQ(starts[i] - starts[i - 1], kSecond / 2) << files[i];
+    EXPECT_EQ(starts[i] - starts[i - 1], kSecondNs / 2) << files[i];
   }
-  for (const auto& file : files) ::unlink(file.c_str());
-  ::unlink(CappedMarkerPath(path).c_str());
 }
 
-TEST(LogCapture, UncappedWriterLeavesNoMarker) {
-  const auto path = TempPath("uncapped");
-  WriteFixture(path, LogWriter::kDefaultBufferBytes);
-  EXPECT_FALSE(std::ifstream{CappedMarkerPath(path)}.good());
-  ::unlink(path.c_str());
+TEST_F(LogCapture, UncappedWriterLeavesNoMarker) {
+  const std::string path = Path("uncapped");
+  WriteFixture(path);
+  EXPECT_FALSE(std::filesystem::exists(CappedMarkerPath(path)));
 }
 
-// An owner stopped by destruction alone (no flush()) keeps every record it
-// committed, even when the stop lands between the writer's read of the
-// hand-off count and its stop check: ~State hands the last chunk over and
-// then stops, so the writer must not take the stop for "nothing left".
 // REQ-OPS-44
-TEST(LogBackgroundWriter, StopAfterTheWritersHandOffCheckKeepsTheLastChunk) {
-  const auto path = TempPath("stop_after_check");
+TEST_F(LogBackgroundWriter, StopAfterTheWritersHandOffCheckKeepsTheLastChunk) {
+  const std::string path = Path("stop_after_check");
   constexpr std::uint64_t kRecords = 5;
   const std::vector<std::byte> payload(16, std::byte{0x5a});
   std::atomic<bool> holding{false};
   {
     LogWriter::Options options{4096, 3, /*background=*/true};
-    // Never due: only the stop's hand-off can write these records.
     options.write_interval = std::chrono::hours{24 * 365 * 100};
     options.sync_interval = std::chrono::hours{1};
-    // Holds the writer past its hand-off check until the stop has begun.
     options.before_stop_check = [&](const std::atomic<bool>& stopping) {
       holding.store(true);
       while (!stopping.load()) std::this_thread::yield();
     };
     LogWriter writer{path, "stop_after_check", options};
     writer.start({}, {});
-    // The writer has found nothing handed over and waits at its stop check;
-    // records committed now are in the active chunk, which only the
-    // destructor hands over.
     while (!holding.load()) std::this_thread::yield();
     for (std::uint64_t i = 1; i <= kRecords; ++i) {
       Context context{};
@@ -3426,19 +2829,13 @@ TEST(LogBackgroundWriter, StopAfterTheWritersHandOffCheckKeepsTheLastChunk) {
   LogReader reader{path};
   LogReader::Record record{};
   std::uint64_t read = 0;
-  while (reader.next(record)) {
-    ASSERT_EQ(record.header.dispatch_index, ++read);
-  }
+  while (reader.next(record)) ASSERT_EQ(record.header.dispatch_index, ++read);
   EXPECT_EQ(read, kRecords);
-  ::unlink(path.c_str());
 }
 
-// The background writer thread configures itself via ConfigureBackgroundThread
-// (SCHED_OTHER + nice >= kBackgroundNice on Linux, QOS_CLASS_UTILITY on macOS)
-// so it runs below every loop thread, verifiable without realtime privilege.
 // REQ-RT-10
-TEST(LogBackgroundWriter, WriterThreadRunsAsBackground) {
-  const auto path = TempPath("writer_background");
+TEST_F(LogBackgroundWriter, WriterThreadRunsAsBackground) {
+  const std::string path = Path("writer_background");
   std::atomic<bool> observed{false};
   std::atomic<bool> is_background{false};
   {
@@ -3450,41 +2847,28 @@ TEST(LogBackgroundWriter, WriterThreadRunsAsBackground) {
     };
     LogWriter writer{path, "background_check", options};
     writer.start({}, {});
-    Context context{};
-    context.dispatch_index = 1;
-    writer.dispatch(context, MakePayload(16, 1));
+    DispatchSimple(writer, 1, 16, 1);
     writer.flush();
     ASSERT_FALSE(writer.failed()) << writer.error();
   }
   EXPECT_TRUE(observed.load(std::memory_order_acquire));
   EXPECT_TRUE(is_background.load(std::memory_order_relaxed));
-  ::unlink(path.c_str());
 }
 
 // REQ-OPS-14, REQ-OPS-15: FindLogFiles and LogSegmentFiles must not throw
 // std::filesystem::filesystem_error on unreadable directories, symlink loops,
-// or concurrent directory mutations, while preserving sorted discovery on valid
-// session directories.
-TEST(LogCapture, FindLogFilesAndLogSegmentFilesHandleDirectoryErrors) {
+// or concurrent directory mutations.
+TEST_F(LogCapture, FindLogFilesAndLogSegmentFilesHandleDirectoryErrors) {
   namespace fs = std::filesystem;
-  const fs::path root = fs::path{::testing::TempDir()} /
-                        ("talos_find_logs_err_" + std::to_string(::getpid()));
+  const fs::path root = dir_.path();
   std::error_code ec;
-  fs::remove_all(root, ec);
-  ASSERT_TRUE(fs::create_directories(root, ec)) << ec.message();
 
-  // Normal directory with base log, rotated segments, and non-.tlog files.
   const fs::path valid_dir = root / "valid";
-  ASSERT_TRUE(fs::create_directories(valid_dir, ec));
-  const fs::path base_log = valid_dir / "alpha.tlog";
-  const fs::path seg0 = valid_dir / "alpha.segment0.tlog";
-  const fs::path seg2 = valid_dir / "alpha.segment2.tlog";
-  const fs::path other_log = valid_dir / "beta.tlog";
-  const fs::path ignored = valid_dir / "notes.txt";
-  for (const fs::path& p : {base_log, seg0, seg2, other_log, ignored}) {
-    std::ofstream file{p};
-    ASSERT_TRUE(file.good());
-  }
+  const fs::path base_log = dir_.write("valid/alpha.tlog", "");
+  const fs::path seg0 = dir_.write("valid/alpha.segment0.tlog", "");
+  const fs::path seg2 = dir_.write("valid/alpha.segment2.tlog", "");
+  const fs::path other_log = dir_.write("valid/beta.tlog", "");
+  dir_.write("valid/notes.txt", "");
   EXPECT_EQ(FindLogFiles(valid_dir.string()),
             (std::vector<std::string>{seg0.string(), seg2.string(),
                                       base_log.string(), other_log.string()}));
@@ -3492,49 +2876,32 @@ TEST(LogCapture, FindLogFilesAndLogSegmentFilesHandleDirectoryErrors) {
             (std::vector<std::string>{seg0.string(), seg2.string(),
                                       base_log.string()}));
 
-  // Missing path and symlink loop never throw.
   const fs::path missing = root / "does_not_exist";
-  EXPECT_NO_THROW({
-    EXPECT_EQ(FindLogFiles(missing.string()),
-              (std::vector<std::string>{missing.string()}));
-  });
-  EXPECT_NO_THROW({
-    EXPECT_TRUE(LogSegmentFiles((missing / "alpha.tlog").string()).empty());
-  });
+  EXPECT_NO_THROW(EXPECT_EQ(FindLogFiles(missing.string()),
+                            (std::vector<std::string>{missing.string()})));
+  EXPECT_NO_THROW(
+      EXPECT_TRUE(LogSegmentFiles((missing / "alpha.tlog").string()).empty()));
 
   const fs::path loop_a = root / "loop_a";
   const fs::path loop_b = root / "loop_b";
   fs::create_symlink(loop_b, loop_a, ec);
   fs::create_symlink(loop_a, loop_b, ec);
   ASSERT_FALSE(ec) << ec.message();
-  EXPECT_NO_THROW({
-    EXPECT_EQ(FindLogFiles(loop_a.string()),
-              (std::vector<std::string>{loop_a.string()}));
-  });
-  EXPECT_NO_THROW({
-    EXPECT_TRUE(LogSegmentFiles((loop_a / "alpha.tlog").string()).empty());
-  });
+  EXPECT_NO_THROW(EXPECT_EQ(FindLogFiles(loop_a.string()),
+                            (std::vector<std::string>{loop_a.string()})));
+  EXPECT_NO_THROW(
+      EXPECT_TRUE(LogSegmentFiles((loop_a / "alpha.tlog").string()).empty()));
 
-  // Unreadable directory (mode 0000): is_directory is true, directory_iterator
-  // fails with EACCES; neither helper may throw.
   if (::geteuid() != 0) {
     const fs::path unreadable = root / "unreadable";
-    ASSERT_TRUE(fs::create_directories(unreadable, ec));
-    {
-      std::ofstream file{unreadable / "alpha.tlog"};
-      ASSERT_TRUE(file.good());
-    }
+    dir_.write("unreadable/alpha.tlog", "");
     ASSERT_EQ(::chmod(unreadable.c_str(), 0), 0);
-    EXPECT_NO_THROW(
-        { EXPECT_TRUE(FindLogFiles(unreadable.string()).empty()); });
-    EXPECT_NO_THROW({
-      EXPECT_TRUE(
-          LogSegmentFiles((unreadable / "alpha.tlog").string()).empty());
-    });
+    EXPECT_NO_THROW(EXPECT_TRUE(FindLogFiles(unreadable.string()).empty()));
+    EXPECT_NO_THROW(EXPECT_TRUE(
+        LogSegmentFiles((unreadable / "alpha.tlog").string()).empty()));
     ::chmod(unreadable.c_str(), 0700);
   }
 
-  // Concurrent entry churn during iteration must not throw.
   const fs::path churn_dir = root / "churn";
   ASSERT_TRUE(fs::create_directories(churn_dir, ec));
   std::atomic<bool> stop{false};
@@ -3552,23 +2919,16 @@ TEST(LogCapture, FindLogFilesAndLogSegmentFilesHandleDirectoryErrors) {
     }
   }};
   for (int i = 0; i < 50; ++i) {
-    EXPECT_NO_THROW({ (void)FindLogFiles(churn_dir.string()); });
-    EXPECT_NO_THROW(
-        { (void)LogSegmentFiles((churn_dir / "alpha.tlog").string()); });
+    EXPECT_NO_THROW((void)FindLogFiles(churn_dir.string()));
+    EXPECT_NO_THROW((void)LogSegmentFiles((churn_dir / "alpha.tlog").string()));
   }
   stop.store(true, std::memory_order_relaxed);
   mutator.join();
-
-  fs::remove_all(root, ec);
 }
 
 #if defined(__linux__)
-// Even when a creator thread holds a plain SCHED_FIFO policy (without
-// SCHED_RESET_ON_FORK), Linux threads inherit their creator's policy: the log
-// writer must still put itself back under SCHED_OTHER rather than compete with
-// control loops for the CPU.
-TEST(LogBackgroundWriter, WriterLeavesTheRealtimePolicyOfItsCreator) {
-  const auto path = TempPath("writer_policy");
+TEST_F(LogBackgroundWriter, WriterLeavesTheRealtimePolicyOfItsCreator) {
+  const std::string path = Path("writer_policy");
   bool realtime = false;
   int writer_policy = -1;
   std::thread creator{[&] {
@@ -3580,21 +2940,15 @@ TEST(LogBackgroundWriter, WriterLeavesTheRealtimePolicyOfItsCreator) {
     const std::set<pid_t> before = ThreadIds();
     LogWriter writer{path, "policy", LogWriter::Options{}};
     writer.start({}, {});
-    // The writer sets its policy before it handles anything, so once this
-    // record has been written the policy is final.
-    Context context{};
-    context.dispatch_index = 1;
-    writer.dispatch(context, MakePayload(16, 1));
+    DispatchSimple(writer, 1, 16, 1);
     writer.flush();
     const pid_t id = NewThread(before);
     if (id != 0) writer_policy = ::sched_getscheduler(id);
   }};
   creator.join();
-  ::unlink(path.c_str());
   if (!realtime) GTEST_SKIP() << "SCHED_FIFO refused; cannot test inheritance";
   EXPECT_EQ(writer_policy, SCHED_OTHER);
 }
-
 #endif
 
 }  // namespace

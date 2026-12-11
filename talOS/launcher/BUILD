@@ -1065,6 +1065,7 @@ cc_test(
         ":file_digest",
         ":first_exec",
         ":launcher_lib",
+        ":launcher_test_support",
         ":log_budget",
         ":log_merge",
         ":registry_cleanup",
@@ -1080,11 +1081,12 @@ cc_test(
         "//talOS/introspection:describe",
         "//talOS/introspection:lock_file",
         "//talOS/introspection:names",
+        "//talOS/process:runfile_test_support",
+        "//talOS/process:test_support",
         "//talOS/protocol",
         "//talOS/schema:identity",
         "//talOS/schema:test_messages",
         "@googletest//:gtest_main",
-        "@rules_cc//cc/runfiles",
     ],
 )
 
@@ -1307,6 +1309,7 @@ cc_test(
     deps = [
         ":first_exec",
         ":launcher_lib",
+        ":launcher_test_support",
         ":registry_cleanup",
         ":stop_signal_guard",
         ":supervision_events",
@@ -1314,6 +1317,8 @@ cc_test(
         "//talOS/bridge:messages",
         "//talOS/introspection:lock_file",
         "//talOS/introspection:registry",
+        "//talOS/process:runfile_test_support",
+        "//talOS/process:test_support",
         "//talOS/protocol",
         "//talOS/rtms",
         "//talOS/rtms:process_liveness",
@@ -1360,12 +1365,13 @@ cc_test(
     ],
     deps = [
         ":child_output",
-        ":first_exec",
         ":launcher_lib",
+        ":launcher_test_support",
         ":registry_cleanup",
         ":stop_signal_guard",
+        "//talOS/process:runfile_test_support",
+        "//talOS/process:test_support",
         "@googletest//:gtest_main",
-        "@rules_cc//cc/runfiles",
     ],
 )
 

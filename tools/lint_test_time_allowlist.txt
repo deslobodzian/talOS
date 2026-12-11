@@ -64,15 +64,15 @@ talOS/introspection/registry_real_clock_test.cc sleep 9 integration: each case r
 talOS/launcher/continuity_test.cc sleep 2 integration: spawned processes; polls a restarted node's log and its writer claim (no notification exists), ended by the session ending
 talOS/launcher/launcher_death_test.cc clock 6 integration: deadlines of waits on a spawned launcher's processes, and the measured kill latency
 talOS/launcher/launcher_edge_test.cc sleep 1 integration: spawned processes; PollUntil paces polls of the manifest, registry and files the children write 5 ms apart (no notification exists), for at least 10 s, a bound on a hang only
-talOS/launcher/launcher_test.cc clock 22 integration: spawned processes; elapsed bounds show a probe deadline or a stop fired far inside the wait it cuts short, and deadlines bound polls of files the children write
-talOS/launcher/launcher_test.cc sleep 6 integration: paces polls of files and the manifest that spawned children write (no notification exists)
+talOS/launcher/launcher_test.cc clock 14 integration: spawned processes; elapsed bounds show a probe deadline or a stop fired far inside the wait it cuts short, and deadlines bound polls of files the children write
+talOS/launcher/launcher_test.cc sleep 1 integration: paces polls of files and the manifest that spawned children write (no notification exists)
 talOS/launcher/log_budget_test.cc clock 4 integration: an in-test gateway stamps and paces State and Driver Station frames on the real clock; a 30 s deadline bounds the wait for every log to rotate
 talOS/launcher/log_budget_test.cc sleep 2 integration: the in-test gateway ticks every 5 ms as the RoboRIO does; polls for the rotated segments 20 ms apart (no notification exists)
 talOS/launcher/outputs_held_test.cc clock 4 integration: a gateway in the test process ticks a real bridge and node on the real clock; deadline of the registry poll
 talOS/launcher/outputs_held_test.cc sleep 2 integration: paces the in-process gateway's 5 ms tick and the registry poll
 talOS/launcher/session_report_live_test.py clock 3 perf: two node-clock reads around each 5 ms select measure the host's stalls beside the run (TESTING.md §6.7), and one writes --schedule-start-file's time zero on the node clock the real sim_gateway counts its schedules from
-talOS/launcher/supervision_test.cc clock 42 integration: one real spawn or kill per mechanism; deadlines (10-20 s) bound polls of the manifest, registry and pid files, and a measured supervision-pass window
-talOS/launcher/supervision_test.cc sleep 26 integration: paces polls of files the spawned processes write (no notification exists) and stub registry heartbeats every 5 ms for the launcher's real-time stall check
+talOS/launcher/supervision_test.cc clock 5 integration: one real spawn or kill per mechanism; deadlines (10-20 s) bound polls of the manifest, registry and pid files, and a measured supervision-pass window
+talOS/launcher/supervision_test.cc sleep 3 integration: paces polls of files the spawned processes write (no notification exists) and stub registry heartbeats every 5 ms for the launcher's real-time stall check
 talOS/launcher/testdata/supervision_events.h clock 1 integration helper: SteppedClock runs on the real clock when a test is not holding it (Release, Now), as the launcher under test does
 talOS/mechanisms/stall_homing_sim_test.py clock 1 e2e: writes --schedule-start-file's time zero, read on the node clock (Poller::now) the real sim_gateway counts its schedules from (talOS/simulation/README.md)
 talOS/node/node_binary_test.cc clock 4 integration: a 20 s deadline bounds the wait for a spawned node's registry row, and the stop latency shows SIGTERM did not wait out --duration-s
