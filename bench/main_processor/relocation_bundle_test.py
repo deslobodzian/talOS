@@ -15,7 +15,6 @@ and an entry `node`, and adds:
 import glob
 import json
 import os
-import signal
 import subprocess
 import sys
 import unittest
@@ -26,6 +25,7 @@ from bench.main_processor.bundle_test_support import (
     assert_installed_bundle_describes,
     assert_single_python_interpreter,
     python_venvs,
+    stop_and_drain,
 )
 
 BUNDLE = "bench/main_processor/relocation_bundle"
@@ -121,13 +121,7 @@ def mapped_library(argv, library, cwd):
                          if line.endswith(suffix)
                          and len(line.split(maxsplit=5)) == 6), None)
     finally:
-        if proc.poll() is None:
-            proc.send_signal(signal.SIGINT)
-        try:
-            _, err = proc.communicate(timeout=60)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            _, err = proc.communicate()
+        _, err = stop_and_drain(proc, timeout_s=60)
     assert path is not None, f"{argv[0]} exited {proc.returncode}: {err}"
     return os.path.realpath(path)
 

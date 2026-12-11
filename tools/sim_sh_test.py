@@ -6,20 +6,56 @@ wait on sim.sh's real-time stop are //tools:sim_sh_stop_test's.
 """
 
 import glob
-import json
 import os
 import shlex
 import shutil
 import signal
-import socket
 import subprocess
 import unittest
 
 from tools import sharded_test_loader
 from tools.sim_sh_test_support import CONFIG, ROBOT, SimShTestCase, put
+from tools.test_support import run_cli
+
+WPILIB_EFFECTIVE = {"robot": {}, "studio": {}}
+DEFAULT_TIMEOUT_S = 60
+FAST_TIMEOUT_S = 15
+SHORT_TIMEOUT_S = 8
 
 
 class SimShConfigTest(SimShTestCase):
+    def _run_sim_args(self, *args, log_name=None, timeout=DEFAULT_TIMEOUT_S,
+                      drop_log_dir=False):
+        env = self.sim_env(log_name)
+        if drop_log_dir:
+            env.pop("TALOS_SIM_LOG_DIR", None)
+        return run_cli(["bash", self.sim, *args], cwd=self.root, env=env,
+                       timeout=timeout)
+
+    def _lock_stub(self, message):
+        return (
+            "#!/bin/sh\n"
+            'if [ "$1" = "--check-session-lock" ]; then\n'
+            f'  echo {shlex.quote(message)} >&2\n'
+            "  exit 1\n"
+            "fi\n"
+            "exit 0\n"
+        )
+
+    def _build_writes_launcher_bazel(self, build_marker, launcher_script):
+        lp = shlex.quote(self.launcher_path)
+        return (
+            'if [ "$1" = build ]; then\n'
+            f'  echo build > {shlex.quote(build_marker)}\n'
+            f'  mkdir -p {shlex.quote(os.path.dirname(self.launcher_path))}\n'
+            f'  printf %s {shlex.quote(launcher_script)} > {lp}\n'
+            f'  chmod 755 {lp}\n'
+            "  exit 0\n"
+            "fi\n"
+            '[ "$1" = run ] && exit 0\n'
+            'echo "bazel stub: $*" >&2; exit 97\n'
+        )
+
     # REQ-DEV-23
     def test_a_config_path_names_one_file_in_the_repository(self):
         # Relative to the root or the caller's directory, or absolute: the
@@ -84,20 +120,7 @@ class SimShConfigTest(SimShTestCase):
         # A failing `bazel build` in sim.sh writes its full output to
         # $TALOS_SIM_LOG_DIR/<session_id>/sim/build.log, prints only the last
         # 60 lines to stderr, and names the log's path in the fatal error.
-        resolved = json.dumps({
-            "nodes": ["//bot:node"],
-            "effective": {
-                "robot": {"sim_gateway": "//talOS/simulation:sim_gateway"},
-                "studio": {},
-            },
-        })
-        put(os.path.join(self.root, "bazel-bin", "talOS", "configuration",
-                         "resolve"),
-            f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(resolved)}\n",
-            0o755)
-        bin_dir = os.path.join(self.tmp, "bin")
-        put(os.path.join(bin_dir, "bazel"),
-            "#!/bin/sh\n"
+        self._setup_fast_stubs(bazel_body=(
             'if [ "$1" = build ]; then\n'
             '  i=1\n'
             '  while [ "$i" -le 80 ]; do\n'
@@ -107,16 +130,11 @@ class SimShConfigTest(SimShTestCase):
             '  exit 1\n'
             'fi\n'
             '[ "$1" = run ] && exit 0\n'
-            'echo "bazel stub: $*" >&2; exit 97\n',
-            0o755)
-
+            'echo "bazel stub: $*" >&2; exit 97\n'
+        ))
         log_root = os.path.join(self.tmp, "sim_logs")
-        env = dict(self.env, PWD=self.root, TALOS_SIM_LOG_DIR=log_root)
-        proc = subprocess.run(
-            ["bash", self.sim, "--config", CONFIG, "--sim-gateway",
-             "--no-studio"],
-            cwd=self.root, env=env, capture_output=True, text=True,
-            timeout=60)
+        proc = self._run_sim_args("--config", CONFIG, "--sim-gateway",
+                                  "--no-studio", log_name="sim_logs")
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         logs = glob.glob(os.path.join(log_root, "*", "sim", "build.log"))
         self.assertEqual(len(logs), 1,
@@ -137,44 +155,24 @@ class SimShConfigTest(SimShTestCase):
         # In WPILib mode, sim.sh runs `launcher --check-session-lock`
         # before `bazel build` if the launcher binary already exists, and again
         # right before starting `./gradlew simulateNative` after the build.
-        resolved = json.dumps({
-            "nodes": ["//bot:node"],
-            "effective": {"robot": {}, "studio": {}},
-        })
-        put(os.path.join(self.root, "bazel-bin", "talOS", "configuration",
-                         "resolve"),
-            f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(resolved)}\n",
-            0o755)
-        launcher_path = os.path.join(self.root, "bazel-bin", "talOS",
-                                     "launcher", "launcher")
         build_marker = os.path.join(self.tmp, "bazel_build_called")
         gradle_marker = os.path.join(self.tmp, "gradlew_called")
-        put(os.path.join(self.root, "controller_processor", "rio", "gradlew"),
-            f"#!/bin/sh\necho called > {shlex.quote(gradle_marker)}\nexit 0\n",
-            0o755)
-        bin_dir = os.path.join(self.tmp, "bin")
+        self.write_gradlew(f"echo called > {shlex.quote(gradle_marker)}\nexit 0\n")
 
         # Case 1: launcher already exists and reports a held lock -> fails
         # before `bazel build` and before `gradlew`.
-        put(launcher_path,
-            '#!/bin/sh\n'
-            'if [ "$1" = "--check-session-lock" ]; then\n'
-            '  echo "launcher: another launcher (pid 4242) is running a session" >&2\n'
-            '  exit 1\n'
-            'fi\n'
-            'exit 0\n',
-            0o755)
-        put(os.path.join(bin_dir, "bazel"),
-            "#!/bin/sh\n"
-            f'if [ "$1" = build ]; then echo build > {shlex.quote(build_marker)}; exit 0; fi\n'
-            '[ "$1" = run ] && exit 0\n'
-            'echo "bazel stub: $*" >&2; exit 97\n',
-            0o755)
-        log_root = os.path.join(self.tmp, "sim_logs_lock1")
-        env = dict(self.env, PWD=self.root, TALOS_SIM_LOG_DIR=log_root)
-        proc = subprocess.run(
-            ["bash", self.sim, "--config", CONFIG, "--headless", "--no-studio"],
-            cwd=self.root, env=env, capture_output=True, text=True, timeout=60)
+        self.write_launcher(self._lock_stub(
+            "launcher: another launcher (pid 4242) is running a session"))
+        self._setup_fast_stubs(
+            effective=WPILIB_EFFECTIVE,
+            bazel_body=(
+                f'if [ "$1" = build ]; then echo build > {shlex.quote(build_marker)}; exit 0; fi\n'
+                '[ "$1" = run ] && exit 0\n'
+                'echo "bazel stub: $*" >&2; exit 97\n'
+            ),
+        )
+        proc = self._run_sim_args("--config", CONFIG, "--headless",
+                                  "--no-studio", log_name="sim_logs_lock1")
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertIn("pid 4242", proc.stderr)
         self.assertFalse(os.path.exists(build_marker),
@@ -184,32 +182,13 @@ class SimShConfigTest(SimShTestCase):
 
         # Case 2: launcher did not exist before build; build creates it and
         # post-build lock check fails before `gradlew simulateNative`.
-        os.remove(launcher_path)
-        launcher_script = (
-            "#!/bin/sh\n"
-            'if [ "$1" = "--check-session-lock" ]; then\n'
-            '  echo "launcher: another launcher (pid 5151) is running a session" >&2\n'
-            '  exit 1\n'
-            'fi\n'
-            'exit 0\n'
-        )
-        put(os.path.join(bin_dir, "bazel"),
-            "#!/bin/sh\n"
-            'if [ "$1" = build ]; then\n'
-            f'  echo build > {shlex.quote(build_marker)}\n'
-            f'  mkdir -p {shlex.quote(os.path.dirname(launcher_path))}\n'
-            f'  printf %s {shlex.quote(launcher_script)} > {shlex.quote(launcher_path)}\n'
-            f'  chmod 755 {shlex.quote(launcher_path)}\n'
-            '  exit 0\n'
-            'fi\n'
-            '[ "$1" = run ] && exit 0\n'
-            'echo "bazel stub: $*" >&2; exit 97\n',
-            0o755)
-        log_root2 = os.path.join(self.tmp, "sim_logs_lock2")
-        env2 = dict(self.env, PWD=self.root, TALOS_SIM_LOG_DIR=log_root2)
-        proc2 = subprocess.run(
-            ["bash", self.sim, "--config", CONFIG, "--headless", "--no-studio"],
-            cwd=self.root, env=env2, capture_output=True, text=True, timeout=60)
+        os.remove(self.launcher_path)
+        self.fake_bin.add("bazel", self._build_writes_launcher_bazel(
+            build_marker,
+            self._lock_stub(
+                "launcher: another launcher (pid 5151) is running a session")))
+        proc2 = self._run_sim_args("--config", CONFIG, "--headless",
+                                   "--no-studio", log_name="sim_logs_lock2")
         self.assertEqual(proc2.returncode, 1, proc2.stdout + proc2.stderr)
         self.assertTrue(os.path.exists(build_marker),
                         "bazel build should run when launcher is not yet built")
@@ -223,56 +202,26 @@ class SimShConfigTest(SimShTestCase):
         # fails for a non-holder reason) must fall through to `bazel build`
         # instead of aborting before rebuilding; the post-build check remains
         # strict and reports non-holder failures accurately.
-        resolved = json.dumps({
-            "nodes": ["//bot:node"],
-            "effective": {"robot": {}, "studio": {}},
-        })
-        put(os.path.join(self.root, "bazel-bin", "talOS", "configuration",
-                         "resolve"),
-            f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(resolved)}\n",
-            0o755)
-        launcher_path = os.path.join(self.root, "bazel-bin", "talOS",
-                                     "launcher", "launcher")
         build_marker = os.path.join(self.tmp, "bazel_build_stale")
         gradle_marker = os.path.join(self.tmp, "gradlew_stale")
-        put(os.path.join(self.root, "controller_processor", "rio", "gradlew"),
-            f"#!/bin/sh\necho called > {shlex.quote(gradle_marker)}\nexit 0\n",
-            0o755)
-        bin_dir = os.path.join(self.tmp, "bin")
+        self.write_gradlew(f"echo called > {shlex.quote(gradle_marker)}\nexit 0\n")
 
         # Stale pre-build launcher rejects --check-session-lock as unknown.
-        put(launcher_path,
-            '#!/bin/sh\n'
+        self.write_launcher(
             'echo "launcher error: unknown argument: --check-session-lock" >&2\n'
-            'exit 1\n',
-            0o755)
+            "exit 1\n"
+        )
         # Build replaces it with a current launcher that fails the post-build
         # check with a non-holder error (e.g. unwritable lock file).
-        rebuilt_launcher = (
-            "#!/bin/sh\n"
-            'if [ "$1" = "--check-session-lock" ]; then\n'
-            '  echo "launcher: cannot open the session lock /tmp/lock: Permission denied" >&2\n'
-            '  exit 1\n'
-            'fi\n'
-            'exit 0\n'
+        self._setup_fast_stubs(
+            effective=WPILIB_EFFECTIVE,
+            bazel_body=self._build_writes_launcher_bazel(
+                build_marker,
+                self._lock_stub(
+                    "launcher: cannot open the session lock /tmp/lock: Permission denied")),
         )
-        put(os.path.join(bin_dir, "bazel"),
-            "#!/bin/sh\n"
-            'if [ "$1" = build ]; then\n'
-            f'  echo build > {shlex.quote(build_marker)}\n'
-            f'  printf %s {shlex.quote(rebuilt_launcher)} > {shlex.quote(launcher_path)}\n'
-            f'  chmod 755 {shlex.quote(launcher_path)}\n'
-            '  exit 0\n'
-            'fi\n'
-            '[ "$1" = run ] && exit 0\n'
-            'echo "bazel stub: $*" >&2; exit 97\n',
-            0o755)
-
-        log_root = os.path.join(self.tmp, "sim_logs_stale")
-        env = dict(self.env, PWD=self.root, TALOS_SIM_LOG_DIR=log_root)
-        proc = subprocess.run(
-            ["bash", self.sim, "--config", CONFIG, "--headless", "--no-studio"],
-            cwd=self.root, env=env, capture_output=True, text=True, timeout=60)
+        proc = self._run_sim_args("--config", CONFIG, "--headless",
+                                  "--no-studio", log_name="sim_logs_stale")
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertTrue(os.path.exists(build_marker),
                         "stale pre-build launcher must fall through to bazel build")
@@ -286,72 +235,27 @@ class SimShConfigTest(SimShTestCase):
     def test_missing_value_for_duration_s_or_http_port_exits_2(self):
         for flag in ("--duration-s", "--http-port"):
             with self.subTest(flag=flag):
-                proc = subprocess.run(
-                    ["bash", self.sim, flag],
-                    cwd=self.root, env=dict(self.env, PWD=self.root),
-                    capture_output=True, text=True, timeout=15)
+                proc = self._run_sim_args(flag, timeout=FAST_TIMEOUT_S)
                 self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
                 self.assertIn(f"{flag} needs an argument", proc.stderr)
                 self.assertNotIn("unbound variable", proc.stderr)
 
     # REQ-DEV-05, REQ-DEV-23
     def test_defaults_http_port_from_resolved_studio_config(self):
-        sock_cfg = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock_cfg.bind(("127.0.0.1", 0))
-        sock_cfg.listen(4)
-        self.addCleanup(sock_cfg.close)
-        port_cfg = sock_cfg.getsockname()[1]
-
-        sock_cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock_cli.bind(("127.0.0.1", 0))
-        sock_cli.listen(4)
-        self.addCleanup(sock_cli.close)
-        port_cli = sock_cli.getsockname()[1]
-
-        resolved = json.dumps({
-            "nodes": ["//bot:node"],
-            "effective": {
-                "robot": {"sim_gateway": "//talOS/simulation:sim_gateway"},
-                "studio": {"http_port": port_cfg},
-            },
+        port_cfg = self.listening_port()
+        port_cli = self.listening_port()
+        self._setup_fast_stubs(effective={
+            "robot": {"sim_gateway": "//talOS/simulation:sim_gateway"},
+            "studio": {"http_port": port_cfg},
         })
-        put(os.path.join(self.root, "bazel-bin", "talOS", "configuration",
-                         "resolve"),
-            f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(resolved)}\n",
-            0o755)
-        bin_dir = os.path.join(self.tmp, "bin")
-        put(os.path.join(bin_dir, "bazel"),
-            '#!/bin/sh\n[ "$1" = run ] || [ "$1" = build ] && exit 0\n'
-            'echo "bazel stub: $*" >&2; exit 97\n',
-            0o755)
         launcher_args = os.path.join(self.tmp, "launcher_args")
-        put(os.path.join(self.root, "bazel-bin", "talOS", "launcher",
-                         "launcher"),
-            "#!/bin/sh\n"
-            f'printf "%s\\n" "$*" > {shlex.quote(launcher_args)}\n'
-            'out_dir=""\n'
-            'session_id=""\n'
-            'while [ $# -gt 0 ]; do\n'
-            '  case "$1" in\n'
-            '    --output-dir) out_dir="$2"; shift ;;\n'
-            '    --session-id) session_id="$2"; shift ;;\n'
-            '  esac\n'
-            '  shift\n'
-            'done\n'
-            'mkdir -p "$out_dir/$session_id"\n'
-            'printf "{}\\n" > "$out_dir/$session_id/graph.json"\n'
-            'exit 0\n',
-            0o755)
-
-        log_root = os.path.join(self.tmp, "sim_logs_studio_port")
-        env = dict(self.env, PWD=self.root, TALOS_SIM_LOG_DIR=log_root)
+        self.write_graph_launcher(argv_file=launcher_args, after_graph="exit 0\n")
 
         # Without --http-port: sim.sh must poll the config's [studio] http_port
         # (and not override it on the launcher command line).
-        proc = subprocess.run(
-            ["bash", self.sim, "--config", CONFIG, "--sim-gateway",
-             "--no-open"],
-            cwd=self.root, env=env, capture_output=True, text=True, timeout=8)
+        proc = self._run_sim_args("--config", CONFIG, "--sim-gateway",
+                                  "--no-open", log_name="sim_logs_studio_port",
+                                  timeout=SHORT_TIMEOUT_S)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn(f"Studio on http://localhost:{port_cfg}", proc.stdout)
         with open(launcher_args, encoding="utf-8") as f:
@@ -359,10 +263,10 @@ class SimShConfigTest(SimShTestCase):
         self.assertNotIn("--studio-http-port", args_default)
 
         # With explicit --http-port: sim.sh polls and forwards that port.
-        proc2 = subprocess.run(
-            ["bash", self.sim, "--config", CONFIG, "--sim-gateway",
-             "--no-open", "--http-port", str(port_cli)],
-            cwd=self.root, env=env, capture_output=True, text=True, timeout=8)
+        proc2 = self._run_sim_args("--config", CONFIG, "--sim-gateway",
+                                   "--no-open", "--http-port", str(port_cli),
+                                   log_name="sim_logs_studio_port",
+                                   timeout=SHORT_TIMEOUT_S)
         self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
         self.assertIn(f"Studio on http://localhost:{port_cli}", proc2.stdout)
         with open(launcher_args, encoding="utf-8") as f:
@@ -376,55 +280,23 @@ class SimShConfigTest(SimShTestCase):
         # and repeatable --gateway-arg (e.g. --fault-schedule) to the launcher
         # via --sim-gateway-arg, and defaults --output-dir to /tmp/talos_logs
         # when TALOS_SIM_LOG_DIR is unset.
-        resolved = json.dumps({
-            "nodes": ["//bot:node"],
-            "effective": {
-                "robot": {"sim_gateway": "//talOS/simulation:sim_gateway"},
-                "studio": {},
-            },
-        })
-        put(os.path.join(self.root, "bazel-bin", "talOS", "configuration",
-                         "resolve"),
-            f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(resolved)}\n",
-            0o755)
-        bin_dir = os.path.join(self.tmp, "bin")
-        put(os.path.join(bin_dir, "bazel"),
-            '#!/bin/sh\n[ "$1" = run ] || [ "$1" = build ] && exit 0\n'
-            'echo "bazel stub: $*" >&2; exit 97\n',
-            0o755)
+        self._setup_fast_stubs()
         launcher_args = os.path.join(self.tmp, "launcher_argv")
-        put(os.path.join(self.root, "bazel-bin", "talOS", "launcher",
-                         "launcher"),
-            "#!/bin/sh\n"
-            f'printf "%s\\n" "$@" > {shlex.quote(launcher_args)}\n'
-            'out_dir=""\n'
-            'session_id=""\n'
-            'while [ $# -gt 0 ]; do\n'
-            '  case "$1" in\n'
-            '    --output-dir) out_dir="$2"; shift ;;\n'
-            '    --session-id) session_id="$2"; shift ;;\n'
-            '  esac\n'
-            '  shift\n'
-            'done\n'
-            'mkdir -p "$out_dir/$session_id"\n'
-            'printf "{}\\n" > "$out_dir/$session_id/graph.json"\n'
-            'exit 0\n',
-            0o755)
+        self.write_graph_launcher(argv_file=launcher_args, argv_lines=True,
+                                  after_graph="exit 0\n")
 
         mode_schedule = "disabled:1,teleop:5"
         joystick_schedule = (
             "0:axes=0;buttons=0;pov=-1|2:axes=0;buttons=4;pov=-1")
         fault_schedule = "1.0:disconnect:arm_motor"
 
-        env = dict(self.env, PWD=self.root)
-        env.pop("TALOS_SIM_LOG_DIR", None)
-        proc = subprocess.run(
-            ["bash", self.sim, "--config", CONFIG, "--sim-gateway",
-             "--no-studio", "--mode-schedule", mode_schedule,
-             "--joystick-schedule", joystick_schedule,
-             "--gateway-arg", "--fault-schedule",
-             "--gateway-arg", fault_schedule],
-            cwd=self.root, env=env, capture_output=True, text=True, timeout=15)
+        proc = self._run_sim_args(
+            "--config", CONFIG, "--sim-gateway", "--no-studio",
+            "--mode-schedule", mode_schedule,
+            "--joystick-schedule", joystick_schedule,
+            "--gateway-arg", "--fault-schedule",
+            "--gateway-arg", fault_schedule,
+            timeout=FAST_TIMEOUT_S, drop_log_dir=True)
         if os.path.exists(launcher_args):
             with open(launcher_args, encoding="utf-8") as f:
                 argv = f.read().splitlines()
@@ -460,41 +332,22 @@ class SimShConfigTest(SimShTestCase):
                 self.assertEqual(gateway_args[idx + 1], value, gateway_args)
 
     def _assert_signal_during_wpilib_wait_exits(self, sig, expected_rc):
-        resolved = json.dumps({
-            "nodes": ["//bot:node"],
-            "effective": {"robot": {}, "studio": {}},
-        })
-        put(os.path.join(self.root, "bazel-bin", "talOS", "configuration",
-                         "resolve"),
-            f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(resolved)}\n",
-            0o755)
-        bin_dir = os.path.join(self.tmp, "bin")
-        put(os.path.join(bin_dir, "bazel"),
-            '#!/bin/sh\n[ "$1" = run ] || [ "$1" = build ] && exit 0\n'
-            'echo "bazel stub: $*" >&2; exit 97\n',
-            0o755)
+        self._setup_fast_stubs(effective=WPILIB_EFFECTIVE)
         launcher_marker = os.path.join(self.tmp, f"launcher_started_{sig.name}")
-        put(os.path.join(self.root, "bazel-bin", "talOS", "launcher",
-                         "launcher"),
-            "#!/bin/sh\n"
+        self.write_launcher(
             '[ "$1" = "--check-session-lock" ] && exit 0\n'
-            f'echo started > {shlex.quote(launcher_marker)}\n'
-            'exit 0\n',
-            0o755)
-        put(os.path.join(self.root, "controller_processor", "rio", "gradlew"),
-            "#!/bin/sh\nexec sleep 60\n",
-            0o755)
-
-        log_root = os.path.join(self.tmp, f"sim_logs_sig_{sig.name}")
-        env = dict(self.env, PWD=self.root, TALOS_SIM_LOG_DIR=log_root)
+            f"echo started > {shlex.quote(launcher_marker)}\n"
+            "exit 0\n"
+        )
+        self.write_gradlew("exec sleep 60\n")
 
         def preexec():
             signal.signal(signal.SIGINT, signal.SIG_DFL)
 
         proc = subprocess.Popen(
             ["bash", self.sim, "--config", CONFIG, "--headless", "--no-studio"],
-            cwd=self.root, env=env, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, text=True,
+            cwd=self.root, env=self.sim_env(f"sim_logs_sig_{sig.name}"),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             start_new_session=True, preexec_fn=preexec)
         seen = []
         try:
@@ -511,7 +364,7 @@ class SimShConfigTest(SimShTestCase):
                 os.killpg(proc.pid, sig)
             else:
                 os.kill(proc.pid, sig)
-            rest, _ = proc.communicate(timeout=8)
+            rest, _ = proc.communicate(timeout=SHORT_TIMEOUT_S)
             out = "".join(seen) + (rest or "")
         except subprocess.TimeoutExpired:
             try:
@@ -543,41 +396,23 @@ class SimShConfigTest(SimShTestCase):
 
     # REQ-DEV-05, REQ-OPS-08
     def test_clean_launcher_exit_skips_cleanup_sleep(self):
-        bin_dir = self._setup_fast_stubs()
+        self._setup_fast_stubs()
         real_sleep = shutil.which("sleep")
         self.assertIsNotNone(real_sleep)
         exited_marker = os.path.join(self.tmp, "launcher_exited")
         post_sleep_log = os.path.join(self.tmp, "post_exit_sleeps.log")
-        put(os.path.join(bin_dir, "sleep"),
-            "#!/bin/sh\n"
+        self.fake_bin.add(
+            "sleep",
             f'if [ -f {shlex.quote(exited_marker)} ] && [ "$1" != "0.5" ]; then\n'
             f'  printf "%s\\n" "$*" >> {shlex.quote(post_sleep_log)}\n'
             "fi\n"
             f'exec {shlex.quote(real_sleep)} "$@"\n',
-            0o755)
-        put(os.path.join(self.root, "bazel-bin", "talOS", "launcher",
-                         "launcher"),
-            "#!/bin/sh\n"
-            'out_dir=""\n'
-            'session_id=""\n'
-            'while [ $# -gt 0 ]; do\n'
-            '  case "$1" in\n'
-            '    --output-dir) out_dir="$2"; shift ;;\n'
-            '    --session-id) session_id="$2"; shift ;;\n'
-            '  esac\n'
-            '  shift\n'
-            'done\n'
-            'mkdir -p "$out_dir/$session_id"\n'
-            'printf "{}\\n" > "$out_dir/$session_id/graph.json"\n'
-            f'echo done > {shlex.quote(exited_marker)}\n'
-            'exit 0\n',
-            0o755)
-        log_root = os.path.join(self.tmp, "sim_logs_clean_exit")
-        env = dict(self.env, PWD=self.root, TALOS_SIM_LOG_DIR=log_root)
-        proc = subprocess.run(
-            ["bash", self.sim, "--config", CONFIG, "--sim-gateway",
-             "--no-studio"],
-            cwd=self.root, env=env, capture_output=True, text=True, timeout=10)
+        )
+        self.write_graph_launcher(
+            after_graph=f"echo done > {shlex.quote(exited_marker)}\nexit 0\n")
+        proc = self._run_sim_args("--config", CONFIG, "--sim-gateway",
+                                  "--no-studio", log_name="sim_logs_clean_exit",
+                                  timeout=10)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertFalse(
             os.path.exists(post_sleep_log),
@@ -586,34 +421,13 @@ class SimShConfigTest(SimShTestCase):
 
     # REQ-DEV-05, REQ-DEV-06
     def test_studio_wait_exits_promptly_when_launcher_exits_early(self):
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.bind(("127.0.0.1", 0))
-        unused_port = sock.getsockname()[1]
-        sock.close()
-
+        unused_port = self.unused_port()
         self._setup_fast_stubs()
-        put(os.path.join(self.root, "bazel-bin", "talOS", "launcher",
-                         "launcher"),
-            "#!/bin/sh\n"
-            'out_dir=""\n'
-            'session_id=""\n'
-            'while [ $# -gt 0 ]; do\n'
-            '  case "$1" in\n'
-            '    --output-dir) out_dir="$2"; shift ;;\n'
-            '    --session-id) session_id="$2"; shift ;;\n'
-            '  esac\n'
-            '  shift\n'
-            'done\n'
-            'mkdir -p "$out_dir/$session_id"\n'
-            'printf "{}\\n" > "$out_dir/$session_id/graph.json"\n'
-            'exit 1\n',
-            0o755)
-        log_root = os.path.join(self.tmp, "sim_logs_studio_early")
-        env = dict(self.env, PWD=self.root, TALOS_SIM_LOG_DIR=log_root)
-        proc = subprocess.run(
-            ["bash", self.sim, "--config", CONFIG, "--sim-gateway",
-             "--no-open", "--http-port", str(unused_port)],
-            cwd=self.root, env=env, capture_output=True, text=True, timeout=5)
+        self.write_graph_launcher(after_graph="exit 1\n")
+        proc = self._run_sim_args(
+            "--config", CONFIG, "--sim-gateway", "--no-open",
+            "--http-port", str(unused_port),
+            log_name="sim_logs_studio_early", timeout=5)
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
 
 

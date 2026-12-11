@@ -1,107 +1,81 @@
-"""Helpers for the bench's full-graph simulation tests (soak_test)."""
+"""Helpers for the bench's full-graph simulation tests (`cpp_full_graph_sim_test`,
+`soak_test`, and `soak_sigterm_test`).
 
-import os
+Re-exports shared simulation helpers from `frc.simulation.sim_harness` and adds
+bench-specific config-include resolution, truncated-log baseline lookup, and
+per-restart run-log discovery.
+"""
+
+import json
 from pathlib import Path
 import re
-import sys
+import subprocess
 import tomllib
 
-from talOS.build.udp_ports import udp_ports
+from frc.simulation.sim_harness import (  # noqa: F401
+    NEUTRAL,
+    NODE_CLOCK,
+    assert_realtime,
+    ds_snapshot,
+    hardware,
+    launcher_env,
+    motor_requests,
+    talos_binary,
+    workspace,
+)
+from talOS.build.udp_ports import udp_ports  # noqa: F401
 from talOS.launcher import host_stalls
-from talOS.launcher.tlog_read import node_clock_ns
+from talOS.launcher.tlog_read import node_clock_ns  # noqa: F401
 
-
-def workspace():
-    return Path(os.environ["TEST_SRCDIR"]) / os.environ.get(
-        "TEST_WORKSPACE", "_main")
-
-
-NEUTRAL = ("neutral", 0, 0.0, 0.0)
-
-
-def hardware(row):
-    """log_dump's decoded hardware packet (talOS/launcher/hardware_record.h)."""
-    decoded = row.get("hardware")
-    if decoded is None or "error" in decoded:
-        raise ValueError(f"undecoded hardware packet: {decoded}")
-    return decoded
-
-
-def motor_requests(row):
-    """Each requested motor's (mode, slot, demand, feedforward_v), by id."""
-    return {m["id"]: (m["mode"], m["slot"], m["demand"], m["feedforward_v"])
-            for m in hardware(row)["motors"]}
-
-
-def ds_snapshot(row):
-    """The Driver Station packet's flags (bit 2: enabled) and joystick 0's
-    axis 1; a packet without the scripted joystick is an error."""
-    data = hardware(row)
-    stick = next((j for j in data["joysticks"] if j["port"] == 0), None)
-    if stick is None:
-        raise ValueError("scripted joystick disconnected")
-    return data["flags"], stick["axes"][1]
+_DEVICE_KINDS = (
+    "motors",
+    "sensors",
+    "digital_inputs",
+    "digital_outputs",
+    "analog_inputs",
+    "encoders",
+    "pwm_outputs",
+)
+LOG_DUMP_TIMEOUT_S = 15
 
 
 def log_baseline_ns(logs):
-    """Find log_dump's exact origin without assuming a Python/C++ clock epoch.
-
-    `logs` is a session directory (every *.tlog in it) or the log files
-    log_dump is given; None when they hold no record (host_stalls.load_logs
-    and origin_ns say what they read and skip). A caller that reads the
-    logs again loads them once and asks host_stalls.origin_ns itself.
-    """
+    """Find log_dump's exact origin while tolerating SIGKILL-truncated `.tlog`
+    files; returns None when no intact record exists."""
     return host_stalls.origin_ns(host_stalls.load_logs(logs))
 
 
+def dump_jsonl(log_dump, session, topic, node=None, timeout_s=LOG_DUMP_TIMEOUT_S):
+    args = [str(log_dump), "--format", "jsonl"]
+    if node:
+        args += ["--node", node]
+    args += ["--topic", topic, str(session)]
+    proc = subprocess.run(
+        args, capture_output=True, text=True, timeout=timeout_s, check=True)
+    return [json.loads(line) for line in proc.stdout.splitlines()
+            if line.startswith("{")]
+
+
 def run_logs(session, node):
-    """[(k, [files])]: each run of a manifest node with the event logs that
-    run wrote, first run (k = 0) first. Restart k writes
-    `<name>.restart<k>.tlog` (the manifest's `log_paths`), and a log over its
-    byte share keeps older segments beside it as `<stem>.segment<j>.tlog`
-    (talOS/launcher/README.md)."""
+    """[(k, [files])]: each run of a manifest node with its event logs,
+    first run (k = 0) first."""
     runs = []
     for logged in node["log_paths"]:
         path = session / Path(logged).name
-        match = re.fullmatch(rf"{re.escape(node['name'])}(?:\.restart(\d+))?\.tlog",
-                             path.name)
+        match = re.fullmatch(
+            rf"{re.escape(node['name'])}(?:\.restart(\d+))?\.tlog", path.name)
         if match is None:
             raise ValueError(f"unexpected run log name: {path}")
-        segments = sorted(session.glob(f"{path.name[:-len('.tlog')]}.segment*.tlog"))
+        segments = sorted(
+            session.glob(f"{path.name[:-len('.tlog')]}.segment*.tlog"))
         runs.append((int(match.group(1) or 0), [path, *segments]))
     return sorted(runs, key=lambda run: run[0])
 
 
-def launcher_env(**extra):
-    """The launcher environment for a full-graph sim test.
-
-    On macOS the loop threads request realtime scheduling (the production
-    policy): at timeshare priority a saturated runner delayed 5 ms loops by
-    10-50 ms and broke the request-gap bounds. Linux passes without it, and
-    SCHED_FIFO there has no per-thread fail-safe.
-    """
-    env = dict(os.environ, **extra)
-    if sys.platform == "darwin":
-        env["TALOS_REALTIME"] = "1"
-    return env
-
-
-def assert_realtime(test, launcher_output):
-    """Fail a macOS run whose nodes silently fell back to timeshare."""
-    if sys.platform != "darwin":
-        return
-    test.assertNotIn("talos: realtime scheduling incomplete", launcher_output)
-
-
 def load_config(config):
-    """(robot table, {subsystem name: its file}) of a config with one include.
-
-    A config's [robot] keys override its include's, and its [[subsystems]]
-    entries replace the included entry of the same name (talOS/configuration).
-    """
+    """(robot table, {subsystem name: its file}) of a config with one include."""
     document = tomllib.loads(config.read_text())
-    robot = {}
-    files = {}
+    robot, files = {}, {}
     layers = [(config, document)]
     if "include" in document:
         included = config.parent / document["include"]
@@ -115,18 +89,13 @@ def load_config(config):
 
 
 def device_layout(config):
-    """Mirror the config's documented sorted logical-ID and motor-bit order.
-
-    Supports single-level `include` and `[[subsystems]]` path overrides via
-    `load_config()` (sufficient for `robot_soak.toml`; does not resolve
-    subsystem `defaults` chains or inline `[subsystems.<name>]` tables).
-    """
+    """Mirror the config's sorted logical-ID and motor-bit order, supporting
+    single-level `include` and `[[subsystems]]` path overrides."""
     _, subsystem_files = load_config(config)
     devices = []
     for sub_name, sub_path in subsystem_files.items():
         document = tomllib.loads(sub_path.read_text())
-        for kind in ("motors", "sensors", "digital_inputs", "digital_outputs",
-                     "analog_inputs", "encoders", "pwm_outputs"):
+        for kind in _DEVICE_KINDS:
             devices.extend((sub_name, name, kind)
                            for name in document.get(kind, {}))
     return [(i, *device) for i, device in enumerate(sorted(devices), 1)]

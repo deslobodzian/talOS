@@ -86,6 +86,7 @@ py_test(
         "no_macos_sanitizer",
     ],
     deps = [
+        "//frc/simulation:sim_harness",
         "//talOS/build:udp_ports",
         "//talOS/launcher:host_stalls",
         "//talOS/launcher:tlog_read",
@@ -145,6 +146,7 @@ py_test(
         "no_tsan",
     ],
     deps = [
+        "//frc/simulation:sim_harness",
         "//talOS/build:udp_ports",
         "//talOS/launcher:host_stalls",
         "//talOS/launcher:tlog_read",
@@ -166,6 +168,7 @@ py_test(
     main = "soak_sigterm_test.py",
     tags = ["integration"],
     deps = [
+        "//frc/simulation:sim_harness",
         "//talOS/build:udp_ports",
         "//talOS/launcher:host_stalls",
         "//talOS/launcher:tlog_read",
@@ -183,6 +186,7 @@ py_test(
     ],
     imports = ["."],
     deps = [
+        "//frc/simulation:sim_harness",
         "//talOS/build:udp_ports",
         "//talOS/launcher:host_stalls",
         "//talOS/launcher:tlog_read",

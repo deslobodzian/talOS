@@ -104,6 +104,7 @@ py_test(
     deps = [
         ":scaffold_lib",
         ":sync_manifest_lib",
+        ":test_support",
         "@rules_python//python/runfiles",
     ],
 )
@@ -199,6 +200,7 @@ py_test(
         ":node_matrix_lib",
         ":scaffold_lib",
         ":sync_manifest_lib",
+        ":test_support",
         ":test_time_lib",
         ":trace_lib",
         "//talOS/python:talos",
@@ -255,6 +257,7 @@ py_test(
         ":node_matrix_lib",
         ":scaffold_lib",
         ":sync_manifest_lib",
+        ":test_support",
         ":test_time_lib",
         ":trace_lib",
         "//talOS/memory:shm_name",
@@ -342,6 +345,7 @@ py_test(
     deps = [
         ":sharded_test_loader",
         ":sync_manifest_lib",
+        ":test_support",
         "@rules_python//python/runfiles",
     ],
 )
@@ -365,6 +369,7 @@ py_test(
     tags = ["integration"],
     deps = [
         ":sync_manifest_lib",
+        ":test_support",
         "@rules_python//python/runfiles",
     ],
 )
@@ -950,7 +955,10 @@ py_test(
     legacy_create_init = False,
     main = "check_commissioning_test.py",
     tags = ["integration"],
-    deps = [":commissioning_lib"],
+    deps = [
+        ":commissioning_lib",
+        ":test_support",
+    ],
 )
 
 # python3 tools/slow_tests.py [--threshold 5] [--check] (local profiling)
@@ -999,6 +1007,7 @@ py_test(
     tags = ["integration"],
     deps = [
         ":sharded_test_loader",
+        ":test_support",
         "@rules_python//python/runfiles",
     ],
 )
@@ -1419,6 +1428,7 @@ py_test(
     deps = [
         ":remote_agent_lib",
         ":sharded_test_loader",
+        ":test_support",
         "@rules_python//python/runfiles",
     ],
 )
@@ -1448,6 +1458,7 @@ py_test(
         ":remote_agent_lib",
         ":robot_cli_lib",
         ":sharded_test_loader",
+        ":test_support",
         "@rules_python//python/runfiles",
     ],
 )

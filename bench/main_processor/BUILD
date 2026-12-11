@@ -132,7 +132,6 @@ py_test(
     ],
     deps = [
         ":bundle_test_support",
-        ":deploy_test_support",
         "//talOS/build:udp_ports",
         "@rules_python//python/runfiles",
     ],
@@ -175,7 +174,7 @@ py_test(
         "no_tsan",
     ],
     deps = [
-        ":deploy_test_support",
+        ":bundle_test_support",
         "@rules_python//python/runfiles",
     ],
 )
@@ -196,7 +195,7 @@ py_test(
         "integration",
     ],
     deps = [
-        ":deploy_test_support",
+        ":bundle_test_support",
         "@rules_python//python/runfiles",
     ],
 )

@@ -36,9 +36,7 @@ from talOS.build import sim_check
 READY_TIMEOUT_S = 45
 STOP_WAIT_S = 15
 EXIT_WAIT_S = 5
-LOG_DUMP_TIMEOUT_S = 15
-NODE_CLOCK = (time.CLOCK_MONOTONIC_RAW if sys.platform == "darwin"
-              else time.CLOCK_MONOTONIC)
+NODE_CLOCK = support.NODE_CLOCK
 
 # Teleop rescales axis -0.6 through deadband_frac = 0.1 -> (0.6 - 0.1) / 0.9.
 TELEOP_DRIVE_RPS = (0.6 - 0.1) / (1.0 - 0.1) * 10.0  # ~5.56 rps
@@ -86,13 +84,6 @@ EXPECTED_MEMBERS = frozenset({
 })
 
 
-def rlocation(path):
-    found = runfiles.Create().Rlocation(path, source_repo="")
-    if not found or not os.path.exists(found):
-        raise FileNotFoundError(f"missing runfile: {path}")
-    return found
-
-
 def start_schedule(path):
     """Writes the schedule's time zero, now on the node clock, and returns
     it in nanoseconds."""
@@ -102,18 +93,6 @@ def start_schedule(path):
         f.write(str(start_ns))
     os.rename(pending, path)
     return start_ns
-
-
-def dump_jsonl(log_dump, session, topic, node=None):
-    args = [log_dump, "--format", "jsonl"]
-    if node:
-        args += ["--node", node]
-    args += ["--topic", topic, session]
-    proc = subprocess.run(
-        args, capture_output=True, text=True, timeout=LOG_DUMP_TIMEOUT_S,
-        check=True)
-    return [json.loads(line) for line in proc.stdout.splitlines()
-            if line.startswith("{")]
 
 
 def parse_decoded_fields(row):
@@ -165,12 +144,12 @@ class Session:
 class CppFullGraphSimTest(unittest.TestCase):
 
     def setUp(self):
-        self.launcher = rlocation(os.environ["LAUNCHER"])
-        self.log_dump = rlocation(os.environ["LOG_DUMP"])
-        self.registry_unlink = rlocation(os.environ["REGISTRY_UNLINK"])
-        self.report = sim_check.load_session_report(
-            rlocation("_main/talOS/launcher/session_report.py"))
-        self.config_path = Path(rlocation(os.environ["CONFIG"]))
+        self.launcher = str(support.talos_binary("LAUNCHER"))
+        self.log_dump = str(support.talos_binary("LOG_DUMP"))
+        self.registry_unlink = str(support.talos_binary("REGISTRY_UNLINK"))
+        report_path = runfiles.Create().Rlocation("_main/talOS/launcher/session_report.py")
+        self.report = sim_check.load_session_report(report_path)
+        self.config_path = support.talos_binary("CONFIG")
         self.root = Path(self.launcher).parents[2]
         layout = support.device_layout(self.config_path)
         drive_ids = [i for i, sub, name, kind in layout
@@ -294,8 +273,8 @@ class CppFullGraphSimTest(unittest.TestCase):
     def owner_requests(self, session, owner):
         """(now_ms, decoded request) of each request `owner` sent."""
         return [(r["now_ms"], support.hardware(r))
-                for r in dump_jsonl(self.log_dump, session,
-                                    f"/hw/request/{owner}", owner)
+                for r in support.dump_jsonl(self.log_dump, session,
+                                            f"/hw/request/{owner}", owner)
                 if r["kind"] == "SEND"]
 
     # REQ-OPS-30: full-graph C++ composition evidence under plain, ASan and
@@ -309,7 +288,7 @@ class CppFullGraphSimTest(unittest.TestCase):
             channels_doc, system_doc = run.live or (None, None)
 
             # Hardware link health at end of session.
-            status_rows = dump_jsonl(self.log_dump, session, "/hw/status")
+            status_rows = support.dump_jsonl(self.log_dump, session, "/hw/status")
             self.assertTrue(status_rows, f"no /hw/status:\n{diagnostics}")
             last_status = parse_decoded_fields(status_rows[-1])
             self.assertEqual(last_status["configured"], "true", last_status)
@@ -373,8 +352,8 @@ class CppFullGraphSimTest(unittest.TestCase):
             # Physics simulator applied the commands and returned nonzero
             # motor motion in /hw/state.
             state_rows = [
-                r for r in dump_jsonl(self.log_dump, session, "/hw/state",
-                                      "hardware_node")
+                r for r in support.dump_jsonl(self.log_dump, session, "/hw/state",
+                                              "hardware_node")
                 if r["kind"] == "SEND"
             ]
             self.assertTrue(state_rows, "no /hw/state records")
@@ -395,7 +374,7 @@ class CppFullGraphSimTest(unittest.TestCase):
             # Telemetry node received live subsystem states and published
             # its dictionary over /talos/telemetry to studio_bridge.
             telemetry_inputs = [
-                r for r in dump_jsonl(
+                r for r in support.dump_jsonl(
                     self.log_dump, session,
                     "/motor/state,/swerve_module/state", "telemetry")
                 if r["kind"] == "MESSAGE"
@@ -464,9 +443,9 @@ class CppFullGraphSimTest(unittest.TestCase):
         origin_ns = support.log_baseline_ns(Path(session))
         bridge = [(r["topic"], origin_ns + r["now_ms"] * 1e6,
                    support.hardware(r))
-                  for r in dump_jsonl(self.log_dump, session,
-                                      "/hw/state,/hw/command",
-                                      "hardware_node")
+                  for r in support.dump_jsonl(self.log_dump, session,
+                                              "/hw/state,/hw/command",
+                                              "hardware_node")
                   if r["kind"] == "SEND"]
         states = [s for topic, _, s in bridge if topic == "/hw/state"]
         state_rows = [i for i, (topic, _, _) in enumerate(bridge)
@@ -666,8 +645,8 @@ class CppFullGraphSimTest(unittest.TestCase):
         # a generation of its own, later than the one the stick was pushed
         # in, so no target of that one can be selected after it.
         packets = [support.hardware(r)
-                   for r in dump_jsonl(self.log_dump, session,
-                                       "/hw/state/driver_station", "teleop")
+                   for r in support.dump_jsonl(self.log_dump, session,
+                                               "/hw/state/driver_station", "teleop")
                    if r["kind"] == "MESSAGE"]
         first = {p["mode_since_us"] for p in packets
                  if p["enabled"] and at_s(p["sample_time_us"])

@@ -238,20 +238,20 @@ def joystick_schedule(teleop1_cycles, auto_cycles, teleop2_cycles):
     centered = "axes=0,0,0,0,0,0;buttons=0;pov=-1"
     driving = "axes=0,-0.6,0,0,0,-0.6;buttons=32;pov=-1"
     entries = []
-    for cycle in range(teleop1_cycles):
-        start = LEAD_S + cycle * CYCLE_S
-        entries.append(f"{start:.3f}:{centered}")
-        entries.append(f"{start + CENTER_S:.3f}:{driving}")
-    teleop1_end = LEAD_S + teleop1_cycles * CYCLE_S
-    entries.append(f"{teleop1_end:.3f}:{centered}")
+
+    def add_leg(leg_start, count):
+        for cycle in range(count):
+            start = leg_start + cycle * CYCLE_S
+            entries.extend((f"{start:.3f}:{centered}",
+                            f"{start + CENTER_S:.3f}:{driving}"))
+        end = leg_start + count * CYCLE_S
+        entries.append(f"{end:.3f}:{centered}")
+        return end
+
+    teleop1_end = add_leg(LEAD_S, teleop1_cycles)
     if teleop2_cycles > 0:
-        teleop2_start = teleop1_end + TRANSITION_S + auto_cycles * CYCLE_S + TRANSITION_S
-        for cycle in range(teleop2_cycles):
-            start = teleop2_start + cycle * CYCLE_S
-            entries.append(f"{start:.3f}:{centered}")
-            entries.append(f"{start + CENTER_S:.3f}:{driving}")
-        teleop2_end = teleop2_start + teleop2_cycles * CYCLE_S
-        entries.append(f"{teleop2_end:.3f}:{centered}")
+        add_leg(teleop1_end + TRANSITION_S + auto_cycles * CYCLE_S + TRANSITION_S,
+                teleop2_cycles)
     return f"0:{centered}|" + "|".join(entries)
 
 
@@ -685,22 +685,16 @@ class Soak(unittest.TestCase):
                 self.assertTrue(teleop1_ds, "no enabled teleop packets before autonomous")
                 self.assertTrue(teleop2_ds, "no enabled teleop packets after autonomous")
 
+                auto_motor = lambda req: req[0] == "velocity" and abs(req[2] - AUTO_MOTOR_RPS) < 0.1
+                teleop_motor = lambda req: req[0] == "voltage" and abs(req[2] - TELEOP_MOTOR_V) < 0.1
                 owner_check = {
                     DRIVE: (
                         drive_ids[0],
                         lambda req: req[0] == "velocity" and abs(abs(req[2]) - AUTO_DRIVE_RPS) < 0.1,
                         lambda req: req[0] == "velocity" and abs(abs(req[2]) - TELEOP_DRIVE_RPS) < 0.1,
                     ),
-                    "motor": (
-                        motor_ids["motor"][0],
-                        lambda req: req[0] == "velocity" and abs(req[2] - AUTO_MOTOR_RPS) < 0.1,
-                        lambda req: req[0] == "voltage" and abs(req[2] - TELEOP_MOTOR_V) < 0.1,
-                    ),
-                    PY_MOTOR: (
-                        motor_ids[PY_MOTOR][0],
-                        lambda req: req[0] == "velocity" and abs(req[2] - AUTO_MOTOR_RPS) < 0.1,
-                        lambda req: req[0] == "voltage" and abs(req[2] - TELEOP_MOTOR_V) < 0.1,
-                    ),
+                    "motor": (motor_ids["motor"][0], auto_motor, teleop_motor),
+                    PY_MOTOR: (motor_ids[PY_MOTOR][0], auto_motor, teleop_motor),
                 }
 
                 def min_active_hits(owner, span, driving_fraction, leg_producer):

@@ -1,41 +1,16 @@
 """Installed bench bundles describe their graph and keep their config identity.
 
-Each bundle is installed the way the robot gets it: tools/deploy.sh install
-into a fresh prefix, which copies it as real files (Bazel's sandbox hands
-the test a tree of links into the build tree, and install copies a link
-that leaves the bundle as the file it names) and runs every member once
-without a warning. Then --describe runs every node binary from there, so a
-C++ node that cannot load a shared library it links, or a Python node that
-cannot import its wheels or start its interpreter (as when Bazel restored the
-bundle from its cache with links copied), fails here. The subjects here are
-the bench robot's bundles: the deployable one, which carries Studio and which
-link and stop qualification install, and the Python bench robot's, with two
-Python nodes. The relocation fixture bundle (config `include`/`defaults`/
-`path`/`node` overrides, native Python wheels, and staged `lib/` shared
-libraries) is tested in `relocation_bundle_test`. A bundle that carries
-Studio is described by the command the boot service runs (deploy.sh
-enable-boot's systemd ExecStart and launchd ProgramArguments), which must run
-its bridge from the install, found through the manifest's [studio] table,
-beside the index page of the webroot that table names; one that does not is
-asked for Studio with --start-studio-bridge and must describe without a
-bridge rather than fail on its absence. Every Python node's venv runs its
-runtime's one interpreter, which its bundle holds once under
-python/<repository>/. The boot service stops the session through the launcher
-alone. Only the deployable bundle's manifest lacks `testonly = true`, which
-makes deploy.sh install refuse the others outside a Bazel test
-(bundle_builder_test proves the refusal), so they are installed inside
-TEST_TMPDIR. Install's refusal of a graph its launcher refuses is
-install_check_test's; install's warm-up is warm_up_test's."""
+Tests `:bench_bundle` (deployable, carries Studio) and `:bench_py_bundle`
+(Python nodes) through `tools/deploy.sh install`, `--describe-only`, Studio
+HTTP serving, and `enable-boot` stop timeout contracts."""
 
 import errno
 import glob
 import os
-import plistlib
 import random
 import re
 import select
 import shutil
-import signal
 import socket
 import subprocess
 import tempfile
@@ -53,16 +28,21 @@ from bench.main_processor.bundle_test_support import (
     assert_installed_bundle_describes,
     assert_single_python_interpreter,
     enable_boot,
+    parse_launchd_plist,
+    run_deploy,
+    stop_and_drain,
 )
-from bench.main_processor.deploy_test_support import deploy_script
 from talOS.build.udp_ports import udp_ports
 
 # Below Linux/macOS OS ephemeral port ranges (32768..65535) so transient
-# outbound connections or parallel tests on the host do not grab the probed
-# HTTP port while deploy.sh install and node startup run (mirrors
-# talOS/build/udp_ports.py).
+# outbound connections or parallel tests do not grab the probed HTTP port.
 _TCP_PORT_BASE = 20000
 _TCP_PORT_SPAN = 12000
+
+BUNDLES = (
+    "bench/main_processor/bench_bundle",
+    "bench/main_processor/bench_py_bundle",
+)
 
 
 def _free_wildcard_tcp_port():
@@ -77,16 +57,13 @@ def _free_wildcard_tcp_port():
                 s4.bind(("0.0.0.0", port))
                 if socket.has_ipv6:
                     try:
-                        with socket.socket(
-                                socket.AF_INET6, socket.SOCK_STREAM) as s6:
-                            s6.setsockopt(
-                                socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s6:
+                            s6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
                             s6.bind(("::", port))
                     except OSError as exc:
-                        if exc.errno not in (
-                                errno.EAFNOSUPPORT,
-                                errno.EPROTONOSUPPORT,
-                                errno.EADDRNOTAVAIL):
+                        if exc.errno not in (errno.EAFNOSUPPORT,
+                                             errno.EPROTONOSUPPORT,
+                                             errno.EADDRNOTAVAIL):
                             continue
                 return port
         except OSError:
@@ -105,11 +82,6 @@ def _studio_bridge_logs(log_dir):
             pass
     return "\n".join(parts)
 
-BUNDLES = (
-    "bench/main_processor/bench_bundle",
-    "bench/main_processor/bench_py_bundle",
-)
-
 
 class BundleTest(unittest.TestCase):
     # REQ-OPS-34, REQ-OPS-48, REQ-OPS-53: each installed bundle's boot
@@ -119,18 +91,11 @@ class BundleTest(unittest.TestCase):
         for name in BUNDLES:
             with self.subTest(name):
                 assert_installed_bundle_describes(
-                    self,
-                    name,
-                    expect_testonly=(
-                        name != "bench/main_processor/bench_bundle"),
-                )
+                    self, name,
+                    expect_testonly=(name != "bench/main_processor/bench_bundle"))
 
     # REQ-OPS-48
     def test_every_python_node_runs_its_runtimes_one_interpreter(self):
-        # The interpreter is most of a bundle's bytes, which a deploy copies
-        # to the robot: one copy per Python node, and per name rules_python
-        # gives it, made a 14-member robot bundle 749 MB. bench_py_bundle
-        # runs two Python nodes, so a second copy fails here.
         for name in BUNDLES:
             with self.subTest(name):
                 assert_single_python_interpreter(self, name)
@@ -142,8 +107,7 @@ class BundleTest(unittest.TestCase):
                 assert_bundle_holds_no_symlinks(self, name)
 
     # REQ-OPS-34: the HTTP port probe stays below the OS ephemeral range and
-    # skips ports held on non-loopback IPv4 (127.0.0.2 on Linux, fallback
-    # 127.0.0.1 on macOS) or IPv6 loopback ([::1] with IPV6_V6ONLY=1).
+    # skips ports held on IPv4 or IPv6 loopback.
     def test_free_wildcard_tcp_port_skips_held_and_stays_below_ephemeral(self):
         def bind_holder(family, addrs, *, v6only=False):
             for port in range(_TCP_PORT_BASE, _TCP_PORT_BASE + _TCP_PORT_SPAN):
@@ -152,19 +116,16 @@ class BundleTest(unittest.TestCase):
                     sock = None
                     try:
                         sock = socket.socket(family, socket.SOCK_STREAM)
-                        sock.setsockopt(
-                            socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                         if v6only:
-                            sock.setsockopt(
-                                socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
                         sock.bind((addr, port))
                         sock.listen(1)
                         return sock, port
                     except OSError as exc:
                         if sock is not None:
                             sock.close()
-                        if exc.errno in (
-                                errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT):
+                        if exc.errno in (errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT):
                             return None, None
                         if exc.errno == errno.EADDRNOTAVAIL:
                             continue
@@ -174,40 +135,30 @@ class BundleTest(unittest.TestCase):
                     return None, None
             return None, None
 
-        holder4, held4 = bind_holder(
-            socket.AF_INET, ("127.0.0.2", "127.0.0.1"))
-        self.assertIsNotNone(holder4, "could not bind IPv4 TCP holder")
-        with holder4:
-            with mock.patch("random.randrange",
-                            return_value=held4 - _TCP_PORT_BASE):
-                chosen4 = _free_wildcard_tcp_port()
-        self.assertNotEqual(chosen4, held4)
-        self.assertGreaterEqual(chosen4, _TCP_PORT_BASE)
-        self.assertLess(chosen4, _TCP_PORT_BASE + _TCP_PORT_SPAN)
-
-        if socket.has_ipv6:
-            holder6, held6 = bind_holder(
-                socket.AF_INET6, ("::1",), v6only=True)
-            if holder6 is not None:
-                with holder6:
-                    with mock.patch("random.randrange",
-                                    return_value=held6 - _TCP_PORT_BASE):
-                        chosen6 = _free_wildcard_tcp_port()
-                self.assertNotEqual(chosen6, held6)
-                self.assertGreaterEqual(chosen6, _TCP_PORT_BASE)
-                self.assertLess(chosen6, _TCP_PORT_BASE + _TCP_PORT_SPAN)
+        for family, addrs, v6only, required in (
+                (socket.AF_INET, ("127.0.0.2", "127.0.0.1"), False, True),
+                (socket.AF_INET6, ("::1",), True, False)):
+            if v6only and not socket.has_ipv6:
+                continue
+            holder, held = bind_holder(family, addrs, v6only=v6only)
+            if required:
+                self.assertIsNotNone(holder, "could not bind IPv4 TCP holder")
+            if holder is None:
+                continue
+            with holder, mock.patch("random.randrange", return_value=held - _TCP_PORT_BASE):
+                chosen = _free_wildcard_tcp_port()
+            self.assertNotEqual(chosen, held)
+            self.assertGreaterEqual(chosen, _TCP_PORT_BASE)
+            self.assertLess(chosen, _TCP_PORT_BASE + _TCP_PORT_SPAN)
 
     # REQ-OPS-34: an installed Studio bundle started via run.sh serves `/`
     # and `/drive` (200, no-cache, bundled HTML bodies) and content-hashed
-    # `/assets/*` (200, public, max-age=31536000, immutable) on the config's
-    # non-default `[studio] http_port`.
+    # `/assets/*` (200, public, max-age=31536000, immutable) on `[studio] http_port`.
     def test_installed_studio_bundle_serves_studio_and_drive_over_http(self):
-        src = runfiles.Create().Rlocation(
-            "_main/bench/main_processor/bench_bundle")
+        src = runfiles.Create().Rlocation("_main/bench/main_processor/bench_bundle")
         self.assertTrue(src and os.path.isdir(src), src)
         with tempfile.TemporaryDirectory(
-                dir=os.environ["TEST_TMPDIR"],
-                ignore_cleanup_errors=True) as tmp:
+                dir=os.environ["TEST_TMPDIR"], ignore_cleanup_errors=True) as tmp:
             copy = os.path.join(tmp, "bundle")
             shutil.copytree(src, copy)
             with open(os.path.join(copy, "bundle_manifest.toml"), "rb") as f:
@@ -220,37 +171,24 @@ class BundleTest(unittest.TestCase):
                 f.write(f"\n[studio]\nhttp_port = {http_port}\n")
 
             prefix = os.path.join(tmp, "prefix")
-            subprocess.run(
-                ["bash", deploy_script(), "install", copy, "--prefix", prefix,
-                 "--no-warm-up"],
-                env=CLEAN_ENV, check=True, capture_output=True, text=True,
-                timeout=120)
+            run_deploy("install", copy, "--no-warm-up", prefix=prefix,
+                       env=CLEAN_ENV, check=True)
             installed = os.path.realpath(os.path.join(prefix, "current"))
             webroot = os.path.join(installed, manifest["studio"]["webroot"])
-            with open(os.path.join(webroot, "index.html"), "rb") as f:
-                index_body = f.read()
-            with open(os.path.join(webroot, "drive.html"), "rb") as f:
-                drive_body = f.read()
+            index_body = open(os.path.join(webroot, "index.html"), "rb").read()
+            drive_body = open(os.path.join(webroot, "drive.html"), "rb").read()
             hashed_re = re.compile(r"^.+-([A-Za-z0-9_-]{8})\.[^.]+$")
             assets_dir = os.path.join(webroot, "assets")
             hashed_assets = sorted(
                 name for name in os.listdir(assets_dir)
-                if hashed_re.match(name)
-                and os.path.isfile(os.path.join(assets_dir, name)))
+                if hashed_re.match(name) and os.path.isfile(os.path.join(assets_dir, name)))
             self.assertTrue(hashed_assets, os.listdir(assets_dir))
             asset_name = hashed_assets[0]
-            with open(os.path.join(assets_dir, asset_name), "rb") as f:
-                asset_body = f.read()
+            asset_body = open(os.path.join(assets_dir, asset_name), "rb").read()
 
             log_dir = os.path.join(prefix, "logs")
-            env = dict(
-                CLEAN_ENV,
-                TALOS_LOG_DIR=log_dir,
-                # Not the process id: Bazel's sandbox gives each test its
-                # own process-id namespace, so two tests at once can both
-                # be pid 12, while /dev/shm is the host's.
-                TALOS_SHM_NAMESPACE=f"bundle_studio_{uuid.uuid4().hex}",
-            )
+            env = dict(CLEAN_ENV, TALOS_LOG_DIR=log_dir,
+                       TALOS_SHM_NAMESPACE=f"bundle_studio_{uuid.uuid4().hex}")
             proc = subprocess.Popen(
                 [os.path.join(installed, "run.sh"), "--sim",
                  "--remote", "127.0.0.1",
@@ -273,44 +211,30 @@ class BundleTest(unittest.TestCase):
                     output_chunks.append(chunk)
                     buf += chunk
                 if marker not in buf:
-                    bridge_logs = _studio_bridge_logs(log_dir)
                     self.fail(
                         f"studio_bridge did not announce http://localhost:{http_port}:\n"
-                        f"{buf.decode(errors='replace')}\n{bridge_logs}")
+                        f"{buf.decode(errors='replace')}\n{_studio_bridge_logs(log_dir)}")
 
                 for path, expected_cc, expected_body in (
                         ("/", "no-cache", index_body),
                         ("/drive", "no-cache", drive_body),
                         (f"/assets/{asset_name}",
-                         "public, max-age=31536000, immutable",
-                         asset_body)):
+                         "public, max-age=31536000, immutable", asset_body)):
                     with self.subTest(path=path):
                         with urllib.request.urlopen(
-                                f"http://127.0.0.1:{http_port}{path}",
-                                timeout=5) as resp:
+                                f"http://127.0.0.1:{http_port}{path}", timeout=5) as resp:
                             self.assertEqual(resp.status, 200)
-                            self.assertEqual(
-                                resp.headers.get("Cache-Control"), expected_cc)
+                            self.assertEqual(resp.headers.get("Cache-Control"), expected_cc)
                             self.assertEqual(resp.read(), expected_body)
             finally:
-                if proc.poll() is None:
-                    proc.send_signal(signal.SIGINT)
-                try:
-                    rest, _ = proc.communicate(timeout=30)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    rest, _ = proc.communicate()
+                rest, _ = stop_and_drain(proc, timeout_s=30)
                 output_chunks.append(rest or b"")
-            full_output = b"".join(output_chunks).decode(errors="replace")
-            self.assertEqual(proc.returncode, 0, full_output)
+            self.assertEqual(proc.returncode, 0,
+                             b"".join(output_chunks).decode(errors="replace"))
 
 
 def launcher_stop_timeout_s():
-    """The launcher's orderly stop: SIGINT to every member, SIGKILL to any
-    still alive kStopTimeout (talOS/launcher/launcher.h) later, then the
-    final manifest. Printed by a binary built from that constant."""
-    path = runfiles.Create().Rlocation(
-        "_main/bench/main_processor/bundle_test_stop_timeout")
+    path = runfiles.Create().Rlocation("_main/bench/main_processor/bundle_test_stop_timeout")
     return int(subprocess.run([path], check=True, capture_output=True,
                               text=True, timeout=60).stdout)
 
@@ -318,34 +242,23 @@ def launcher_stop_timeout_s():
 class BootServiceTest(unittest.TestCase):
     # REQ-OPS-06
     def test_systemd_stops_through_the_launcher_alone(self):
-        # Under systemd's default KillMode=control-group, `systemctl stop`
-        # SIGTERMs every member with the launcher: a member that does not
-        # declare holds_stop (hardware_node, the simulated gateway, the
-        # Studio bridge; a framework node holds it) dies of a signal the
-        # launcher did not send, the session exits 255 and the unit is recorded failed.
-        # Only the launcher may get the stop; systemd's
-        # SIGKILL must come after the launcher's own escalation.
         with tempfile.TemporaryDirectory() as tmp:
             out = enable_boot(os.path.join(tmp, "prefix"), "Linux")
         service = out[out.index("[Service]"):out.index("[Install]")]
-        unit = dict(line.split("=", 1) for line in service.splitlines()
-                    if "=" in line)
+        unit = dict(line.split("=", 1) for line in service.splitlines() if "=" in line)
         self.assertEqual(unit.get("KillMode"), "mixed", service)
         stop_s = unit.get("TimeoutStopSec", "")
         self.assertRegex(stop_s, r"^\d+s?$", service)
-        self.assertGreater(int(stop_s.rstrip("s")), launcher_stop_timeout_s(),
-                           service)
+        self.assertGreater(int(stop_s.rstrip("s")), launcher_stop_timeout_s(), service)
 
     # REQ-OPS-06
     def test_launchd_sets_exit_timeout_past_launcher_stop_timeout(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = enable_boot(os.path.join(tmp, "prefix"), "Darwin")
-        plist = plistlib.loads(
-            out[out.index("<?xml"):out.index("</plist>") + 8].encode())
+        plist = parse_launchd_plist(out)
         self.assertIn("ExitTimeOut", plist, plist)
         self.assertIsInstance(plist["ExitTimeOut"], int, plist)
-        self.assertGreater(plist["ExitTimeOut"], launcher_stop_timeout_s(),
-                           plist)
+        self.assertGreater(plist["ExitTimeOut"], launcher_stop_timeout_s(), plist)
 
 
 if __name__ == "__main__":
