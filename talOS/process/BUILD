@@ -52,6 +52,40 @@ cc_library(
     visibility = ["//visibility:public"],
 )
 
+# Scratch directories, whole-file text I/O, and the throw-with-text check
+# every C++ test shares; GoogleTest and the standard library only, so any
+# test target may link it.
+cc_library(
+    name = "test_support",
+    testonly = True,
+    hdrs = ["test_support.h"],
+    visibility = ["//visibility:public"],
+    deps = ["@googletest//:gtest"],
+)
+
+# Bazel runfile lookup that fails naming the missing file.
+cc_library(
+    name = "runfile_test_support",
+    testonly = True,
+    srcs = ["runfile_test_support.cc"],
+    hdrs = ["runfile_test_support.h"],
+    visibility = ["//visibility:public"],
+    implementation_deps = ["@rules_cc//cc/runfiles"],
+)
+
+cc_test(
+    name = "test_support_test",
+    size = "small",
+    srcs = ["test_support_test.cc"],
+    data = ["runfile_test_support.h"],
+    env = {"TALOS_RUNFILE_PROBE": "$(rlocationpath runfile_test_support.h)"},
+    deps = [
+        ":runfile_test_support",
+        ":test_support",
+        "@googletest//:gtest_main",
+    ],
+)
+
 cc_test(
     name = "process_test",
     size = "small",

@@ -959,6 +959,39 @@ cc_library(
     hdrs = ["testdata/first_exec.h"],
 )
 
+# The launcher process tests' shared fixture config, describing stubs,
+# endpoint shapes, and manifest.json read as JSON.
+cc_library(
+    name = "launcher_test_support",
+    testonly = True,
+    srcs = ["launcher_test_support.cc"],
+    hdrs = ["launcher_test_support.h"],
+    implementation_deps = [
+        ":first_exec",
+        "//talOS/events:session_manifest",
+    ],
+    deps = [
+        "//talOS/introspection:describe",
+        "//talOS/introspection:names",
+        "//talOS/process:test_support",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_test(
+    name = "launcher_test_support_test",
+    size = "small",
+    srcs = ["launcher_test_support_test.cc"],
+    deps = [
+        ":describe_graph",
+        ":launcher_test_support",
+        ":session",
+        "//talOS/introspection:describe",
+        "//talOS/process:test_support",
+        "@googletest//:gtest_main",
+    ],
+)
+
 # The gateway's and the bridge's UDP ports for a launcher process test's
 # controller link, below the OS ephemeral range (docs/TESTING.md §6.4).
 cc_library(
