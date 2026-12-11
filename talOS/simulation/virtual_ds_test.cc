@@ -242,29 +242,40 @@ TEST(VirtualDsTest, SequenceOrderingAndMalformedPacketRejection) {
                                     1'150'000 + kVirtualDsTimeoutUs + 10));
   EXPECT_EQ(receiver.last_sequence(), 1U);
 
+  // Sender restart while active before timeout rejects early lower sequences
+  // (seq 1, 2), then resyncs on the first packet after timeout even if its
+  // sequence has already advanced past 1 (e.g. studio_bridge heartbeat).
+  ASSERT_TRUE(receiver.IngestPacket(MakeTeleopPacket(50), 2'000'000));
+  EXPECT_FALSE(receiver.IngestPacket(MakeTeleopPacket(1), 2'100'000));
+  EXPECT_FALSE(receiver.IngestPacket(MakeTeleopPacket(2), 2'150'000));
+  EXPECT_EQ(receiver.last_sequence(), 50U);
+  EXPECT_TRUE(receiver.IngestPacket(MakeTeleopPacket(12),
+                                    2'000'000 + kVirtualDsTimeoutUs + 10));
+  EXPECT_EQ(receiver.last_sequence(), 12U);
+
   // Malformed alliance enum rejected.
-  ds::VirtualDsPacket bad_alliance = MakeTeleopPacket(2);
+  ds::VirtualDsPacket bad_alliance = MakeTeleopPacket(13);
   bad_alliance.data.fms.alliance = static_cast<ds::Alliance>(99);
-  EXPECT_FALSE(receiver.IngestPacket(bad_alliance, 2'000'000));
+  EXPECT_FALSE(receiver.IngestPacket(bad_alliance, 3'000'000));
 
   // Out-of-range axis (> 1.001) and NaN axis rejected.
-  ds::VirtualDsPacket bad_axis = MakeTeleopPacket(2);
+  ds::VirtualDsPacket bad_axis = MakeTeleopPacket(13);
   bad_axis.data.joysticks[0].axes[0] = 1.5F;
-  EXPECT_FALSE(receiver.IngestPacket(bad_axis, 2'000'000));
+  EXPECT_FALSE(receiver.IngestPacket(bad_axis, 3'000'000));
 
-  ds::VirtualDsPacket nan_axis = MakeTeleopPacket(2);
+  ds::VirtualDsPacket nan_axis = MakeTeleopPacket(13);
   nan_axis.data.joysticks[0].axes[0] = std::numeric_limits<float>::quiet_NaN();
-  EXPECT_FALSE(receiver.IngestPacket(nan_axis, 2'000'000));
+  EXPECT_FALSE(receiver.IngestPacket(nan_axis, 3'000'000));
 
   // Multiple simultaneous mode bits rejected.
-  ds::VirtualDsPacket bad_modes = MakeTeleopPacket(2);
+  ds::VirtualDsPacket bad_modes = MakeTeleopPacket(13);
   bad_modes.data.fms.flags =
       ds::kDsAttached | ds::kEnabled | ds::kTeleop | ds::kAutonomous;
-  EXPECT_FALSE(receiver.IngestPacket(bad_modes, 2'000'000));
+  EXPECT_FALSE(receiver.IngestPacket(bad_modes, 3'000'000));
 
   // Malformed raw datagram (bad magic) rejected.
   std::array<uint8_t, ds::kVirtualDsHeaderBytes + 8> junk{};
-  EXPECT_FALSE(receiver.IngestDatagram(junk, 2'000'000));
+  EXPECT_FALSE(receiver.IngestDatagram(junk, 3'000'000));
 }
 
 // REQ-DEV-05, REQ-SAFE-35: Loopback UDP Open(0, port_file) binds 127.0.0.1 on

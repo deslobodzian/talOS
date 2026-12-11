@@ -246,9 +246,12 @@ bool VirtualDsReceiver::IngestPacket(const ds::VirtualDsPacket& raw_packet,
 
   const bool timed_out = have_rx_ && now_us > last_rx_us_ &&
                          (now_us - last_rx_us_) > kVirtualDsTimeoutUs;
+  // Loopback UDP cannot deliver a > 500 ms stale datagram, so once timed out
+  // or released any new positive sequence starts a fresh sender epoch (e.g.,
+  // after studio_bridge restarts and its heartbeat advances past seq 1).
   const bool seq_ok = !have_sequence_ || packet.sequence == 0 ||
-                      packet.sequence >= last_sequence_ ||
-                      (packet.sequence == 1 && (timed_out || !active_));
+                      packet.sequence >= last_sequence_ || timed_out ||
+                      !active_;
   if (!seq_ok) return false;
 
   if (packet.sequence > 0) {

@@ -1811,7 +1811,7 @@ TEST(Endpoint, RefusalAcksCarryTransferConfigId) {
   {
     SCOPED_TRACE("kCeilingExceeded");
     auto ceiling = base;
-    ceiling.motors[0].stator_limit_a = 150.0;
+    ceiling.motors[0].stator_limit_a = kCeilingMaxStatorCurrentA + 10.0;
     const uint64_t ceiling_id = ConfigurationId(ceiling);
     const auto ack = send_and_await_ack(CreateConfigChunks(ceiling, 200));
     ASSERT_TRUE(ack.has_value());
