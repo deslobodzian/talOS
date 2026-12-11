@@ -33,9 +33,6 @@ examples/mujoco_rig/shot_test.py clock 1 e2e: writes --schedule-start-file's tim
 frc/drivetrain/monitor.cc io 14 operator CLI beside the node, prints live drivetrain status to stdout and errors to stderr; not node code
 frc/drivetrain/send_target.cc io 2 operator CLI beside the node, writes a temporary config file and prints errors to stderr in main(); not node code
 frc/pose_estimator/replay_session_tool.cc io 9 offline test-only CLI beside the node (//frc/pose_estimator:replay_session_tool), prints generated session paths, estimates, records, and errors to stdout/stderr; not node code
-frc/pose_estimator/update_benchmark.py clock 5 offline benchmark beside the node (//frc/pose_estimator:update_benchmark), times simulated update() and odometry callback ticks with time.perf_counter_ns (the benchmark's subject); not node code
-frc/pose_estimator/update_benchmark.py io 10 offline benchmark beside the node (//frc/pose_estimator:update_benchmark), writes temporary config, reads /proc/cpuinfo or sysctl via subprocess, and prints the benchmark table; not node code
-frc/pose_estimator/update_benchmark.py random 2 offline benchmark beside the node (//frc/pose_estimator:update_benchmark), uses deterministically seeded random.Random(SEED) to generate synthetic sensor noise; not node code
 studio/bridge/bandwidth_test.py clock 8 integration: bounds a fixed-length load window on a real bridge and reports its measured rate (--measure); frame ages are read against the bridge's own steady-clock stamp, and the served time against /system.json's wall_ns, a condition the 5 s deadline only bounds
 studio/bridge/client_timeout_test.py clock 8 integration: times a real bridge's idle-timeout close against its stated bound (main.cc kIdleTimeoutS)
 studio/bridge/integration_test.py clock 2 integration: divides a real bridge's own wake count by the run's duration (REQ-RT-21)

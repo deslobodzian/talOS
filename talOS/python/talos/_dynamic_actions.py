@@ -3,13 +3,20 @@
 Framework-internal module re-exported by talos.devices and talos.
 """
 
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
 import ctypes
 import dataclasses
 import enum
 import json
+from typing import TYPE_CHECKING, Any
 
 from talos import _abi
 from talos._abi import lib
+
+if TYPE_CHECKING:
+    from talos import Node
 
 
 class DynamicCompareOp(enum.IntEnum):
@@ -25,7 +32,7 @@ class DynamicUntilSpec:
     """Completion condition watched by a DynamicActions entry."""
     field: str
     value: object
-    op: object = DynamicCompareOp.EQUALS
+    op: DynamicCompareOp | str | int = DynamicCompareOp.EQUALS
     topic: str = ""
 
 
@@ -34,10 +41,10 @@ class DynamicActionSpec:
     """One declarative target-lane action for DynamicActions."""
     name: str
     subsystem: str
-    target: dict
+    target: Mapping[str, Any]
     source: str = "auto"
-    defaults: dict = dataclasses.field(default_factory=dict)
-    until: object = None
+    defaults: Mapping[str, Any] = dataclasses.field(default_factory=dict)
+    until: DynamicUntilSpec | Mapping[str, Any] | None = None
 
 
 def _normalize_dynamic_until(until):
@@ -99,7 +106,11 @@ class DynamicActions:
     payload encoding, lane opening, and subscription setup happen in __init__.
     """
 
-    def __init__(self, node, specs):
+    def __init__(
+        self,
+        node: Node,
+        specs: Sequence[DynamicActionSpec | Mapping[str, Any]],
+    ) -> None:
         self._owner = node
         specs_json = _serialize_dynamic_specs(specs)
         self._index = _abi.index(lib.talos_dynamic_actions_open(
@@ -133,13 +144,13 @@ class DynamicActions:
         return _abi.index(lib.talos_dynamic_actions_lane_of(
             self._node, self._index, idx))
 
-    def find_action(self, name: str):
+    def find_action(self, name: str) -> int | None:
         found = _abi.ok(lib.talos_dynamic_actions_find_action(
             self._node, self._index, _abi.encode(name),
             ctypes.byref(self._found_out)))
         return self._found_out.value if found else None
 
-    def find_lane(self, subsystem: str, source: str = "auto"):
+    def find_lane(self, subsystem: str, source: str = "auto") -> int | None:
         found = _abi.ok(lib.talos_dynamic_actions_find_lane(
             self._node, self._index, _abi.encode(subsystem),
             _abi.encode(source), ctypes.byref(self._found_out)))

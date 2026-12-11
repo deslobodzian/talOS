@@ -17,8 +17,7 @@ py_library(
         "talos/devices.py",
     ],
     data = [
-        "talos/__init__.pyi",
-        "talos/devices.pyi",
+        "talos/py.typed",
         "//talOS/node_api:libtalos_node.so",
     ],
     imports = ["."],
@@ -34,10 +33,7 @@ py_library(
     name = "testing",
     testonly = True,
     srcs = ["talos/testing.py"],
-    data = [
-        "talos/testing.pyi",
-        "//talOS/node_api:libtalos_node_testing.so",
-    ],
+    data = ["//talOS/node_api:libtalos_node_testing.so"],
     imports = ["."],
     visibility = ["//visibility:public"],
     deps = [":talos"],
@@ -84,7 +80,6 @@ py_library(
 py_library(
     name = "mechanisms",
     srcs = ["talos/mechanisms.py"],
-    data = ["talos/mechanisms.pyi"],
     imports = ["."],
     visibility = ["//visibility:public"],
     deps = [
@@ -314,27 +309,11 @@ py_test(
     name = "fms_and_stubs_test",
     size = "small",
     srcs = ["fms_and_stubs_test.py"],
-    data = [
-        "talos/__init__.pyi",
-        "talos/devices.pyi",
-        "talos/mechanisms.pyi",
-        "talos/testing.pyi",
-    ],
-    env = {
-        "TALOS_STUB_DEVICES": "$(rlocationpath talos/devices.pyi)",
-        "TALOS_STUB_INIT": "$(rlocationpath talos/__init__.pyi)",
-        "TALOS_STUB_MECHANISMS": "$(rlocationpath talos/mechanisms.pyi)",
-        "TALOS_STUB_TESTING": "$(rlocationpath talos/testing.pyi)",
-    },
     legacy_create_init = False,
     # ctypes cannot initialize sanitizer runtimes inside the Python host.
     tags = [
         "no_asan",
         "no_tsan",
     ],
-    deps = [
-        ":mechanisms",
-        ":testing",
-        "@rules_python//python/runfiles",
-    ],
+    deps = [":testing"],
 )

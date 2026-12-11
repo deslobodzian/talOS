@@ -946,20 +946,6 @@ cc_binary(
     ],
 )
 
-# Peak resident memory of log_dump on a generated 200 MB
-# session; run by hand (README.md, "Filtering and exporting logs").
-cc_binary(
-    name = "log_memory_bench",
-    srcs = ["log_memory_bench.cc"],
-    args = ["$(rlocationpath :log_dump)"],
-    data = [":log_dump"],
-    deps = [
-        "//talOS/events:events_core",
-        "//talOS/events:events_log",
-        "@rules_cc//cc/runfiles",
-    ],
-)
-
 # Stub scripts for the launcher's process tests, executed once when written
 # so the host's first-exec charge is not paid inside a probe deadline.
 cc_library(

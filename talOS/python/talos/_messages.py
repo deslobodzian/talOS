@@ -31,10 +31,13 @@ byte size to match; an incompatible message raises TypeError.
 """
 
 
+from __future__ import annotations
+
 import enum
 import functools
 import re
 import struct
+from typing import Any
 
 import talos_schema
 from reflection.BaseType import BaseType
@@ -294,7 +297,8 @@ class Message:
 
     __slots__ = ("_type", "_bytes", "_values")
 
-    def __init__(self, mtype, data):
+    def __init__(self, mtype: Any,
+                 data: bytes | bytearray | memoryview) -> None:
         raw = bytes(data)
         if len(raw) != mtype.size:
             raise ValueError(f"{mtype.cls.__name__}: expected {mtype.size} "
@@ -303,7 +307,7 @@ class Message:
         self._bytes = raw
         self._values = None
 
-    def __getattr__(self, name):
+    def __getattr__(self, name: str) -> Any:
         mtype = self._type
         index = mtype.index.get(name)
         if index is None:
@@ -315,11 +319,11 @@ class Message:
             values = self._values = mtype.unpack(self._bytes)
         return values[index]
 
-    def __eq__(self, other):
+    def __eq__(self, other: object) -> bool:
         return (isinstance(other, Message) and other._type is self._type
                 and other._bytes == self._bytes)
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         def named(names, value):
             return names[value] if value in names else repr(value)
 

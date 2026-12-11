@@ -21,17 +21,24 @@ limits; non-finite input neutralizes the motor. Feedback is in mechanism
 units and reads 0 (connected False) until the first state.
 """
 
+from __future__ import annotations
+
+from collections.abc import Callable
 import ctypes
 import dataclasses
+from datetime import timedelta
 import enum
 import math
-from datetime import timedelta
+from typing import TYPE_CHECKING, Any
 
 from talos import _abi
 from talos._abi import TalosError, lib
 from talos._dynamic_actions import (DynamicActionSpec, DynamicActions,
                                     DynamicCompareOp, DynamicUntilSpec)
 from talos._messages import message_type
+
+if TYPE_CHECKING:
+    from talos import Message, Node
 
 
 class Mode(enum.IntEnum):
@@ -61,12 +68,12 @@ class LedMode(enum.IntEnum):
     COLOR_FLOW = _abi.LED_MODE_COLOR_FLOW
 
 
-def robot_enabled(node):
+def robot_enabled(node: Node) -> bool:
     """Whether this node's outputs reach the hardware."""
     return _abi.boolean(lib.talos_robot_enabled(node._handle))
 
 
-def allow_untargeted_outputs(node):
+def allow_untargeted_outputs(node: Node) -> None:
     """Lifts the live-target half of the flush's gate for this node
     (talos::AllowUntargetedOutputs, RULES.md 1): its outputs are then sent
     as set whenever talos.robot_enabled(node), whether or not a talos.Target
@@ -77,7 +84,7 @@ def allow_untargeted_outputs(node):
     _abi.ok(lib.talos_allow_untargeted_outputs(node._handle))
 
 
-def hardware_sample_time_ns(node):
+def hardware_sample_time_ns(node: Node) -> int | None:
     """When the gateway sampled the latest accepted hardware state, as an
     int of nanoseconds on the node clock (the one node.now reads in
     seconds), or None: before any state, while it is stale, and until the
@@ -96,7 +103,7 @@ class _OnNode:
     so the native node lives as long as any wrapper that can reach it. Its
     handle reads raise TalosError once the node has been torn down."""
 
-    def __init__(self, node):
+    def __init__(self, node: Node) -> None:
         self._owner = node
 
     @property
@@ -136,7 +143,7 @@ def _max_age_ns(max_age):
 class HardwareLink(_OnNode):
     """Accepted hardware state; ages are seconds since publication."""
 
-    def __init__(self, node):
+    def __init__(self, node: Node) -> None:
         super().__init__(node)
         # Attach the C++ extension during construction, before the loop starts.
         _abi.ok(lib.talos_hardware_fresh(self._node, -1))
@@ -146,7 +153,7 @@ class HardwareLink(_OnNode):
         """Whether this node's outputs reach the hardware."""
         return robot_enabled(self._owner)
 
-    def fresh(self, max_age=None) -> bool:
+    def fresh(self, max_age: float | timedelta | None = None) -> bool:
         """Whether state is younger than max_age (default command timeout)."""
         node = self._node
         ns = _max_age_ns(max_age)
@@ -162,7 +169,7 @@ class HardwareLink(_OnNode):
         return ns.value / 1e9 if found else math.inf
 
     @property
-    def sample_time(self):
+    def sample_time(self) -> int | None:
         """Gateway sample time as integer node-clock nanoseconds, or None."""
         return hardware_sample_time_ns(self._owner)
 
@@ -182,7 +189,7 @@ class HardwareLink(_OnNode):
 class _Device(_OnNode):
     _KIND = None
 
-    def __init__(self, node, name):
+    def __init__(self, node: Node, name: str) -> None:
         super().__init__(node)
         self._index = _abi.index(
             lib.talos_device(self._node, self._KIND, _abi.encode(name)))
@@ -197,7 +204,7 @@ class _Input(_Device):
         return sample
 
     @property
-    def connected(self):
+    def connected(self) -> bool:
         return bool(self._sample().valid)
 
 
@@ -215,11 +222,11 @@ class _Rotations:
     """position and velocity of a rotational sensor's sample."""
 
     @property
-    def position(self):  # rotations
+    def position(self) -> float:  # rotations
         return self._sample().position
 
     @property
-    def velocity(self):  # rotations/s
+    def velocity(self) -> float:  # rotations/s
         return self._sample().velocity
 
 
@@ -233,24 +240,24 @@ class _PositionTimedInput(_Rotations, _TimedInput):
         return age.value if found else None
 
     @property
-    def position_time(self):
+    def position_time(self) -> int | None:
         """Acquisition time, integer node-clock ns, or None if unavailable."""
         return self._time(False)
 
     @property
-    def velocity_time(self):
+    def velocity_time(self) -> int | None:
         """Acquisition time, integer node-clock ns, or None if unavailable."""
         return self._time(True)
 
     @property
-    def position_age(self):
+    def position_age(self) -> int | None:
         """The position sample's age at the State it arrived in, integer ns:
         read from the State, so known without the clock mapping position_time
         needs. None unless connected, or when the age is unknown."""
         return self._age(False)
 
     @property
-    def velocity_age(self):
+    def velocity_age(self) -> int | None:
         """The velocity sample's age at its State, integer ns, or None, as
         position_age."""
         return self._age(True)
@@ -264,7 +271,7 @@ class _Rezeroable:
         _abi.ok(self._REZERO(self._node, self._index, offset_rot))
 
     @property
-    def zeroed(self):
+    def zeroed(self) -> bool:
         """Whether a rezero holds: False until one takes (a restarted node
         starts unzeroed), and again once one is dropped: on a gateway boot
         change, a reset that masks this device in the next gateway State, or
@@ -286,7 +293,7 @@ class Motor(_Rezeroable, _PositionTimedInput):
     _REZERO = lib.talos_motor_rezero
     _ZEROED = lib.talos_motor_zeroed
 
-    def rezero(self, position_rot=0):
+    def rezero(self, position_rot: float = 0) -> None:
         """Set the node-shared software position on connected finite feedback.
 
         Position goals use this frame; soft limits remain hardware coordinates.
@@ -297,7 +304,7 @@ class Motor(_Rezeroable, _PositionTimedInput):
         self._rezero(position_rot)
 
     @property
-    def clamped_count(self):
+    def clamped_count(self) -> int:
         """Number of setter calls clamped or neutralized for non-finite input."""
         count = _abi.c_uint64()
         _abi.ok(lib.talos_motor_clamped_count(
@@ -305,42 +312,58 @@ class Motor(_Rezeroable, _PositionTimedInput):
         return count.value
 
     @property
-    def hardware_index(self):
+    def hardware_index(self) -> int:
         """This motor's slot index in configured motor order (0..kMaxMotors-1,
         the bit position in /hw/status motor_fault_mask)."""
         return _abi.ok(lib.talos_motor_hardware_index(self._node, self._index))
 
-    def set_duty_cycle(self, fraction):  # [-1, 1]
+    def set_duty_cycle(self, fraction: float) -> None:  # [-1, 1]
         self._set(Mode.DUTY_CYCLE, fraction)
 
-    def set_voltage(self, volts):
+    def set_voltage(self, volts: float) -> None:
         self._set(Mode.VOLTAGE, volts)
 
-    def set_velocity(self, rps, ff_volts=0.0, slot=0):  # onboard PID
+    def set_velocity(
+        self, rps: float, ff_volts: float = 0.0, slot: int = 0
+    ) -> None:  # onboard PID
         self._set(Mode.VELOCITY, rps, ff_volts, slot)
 
-    def set_position(self, rot, ff_volts=0.0, slot=0):  # onboard PID
+    def set_position(
+        self, rot: float, ff_volts: float = 0.0, slot: int = 0
+    ) -> None:  # onboard PID
         self._set(Mode.POSITION, rot, ff_volts, slot)
 
-    def set_motion_magic(self, rot, ff_volts=0.0, slot=0):  # onboard profile
+    def set_motion_magic(
+        self, rot: float, ff_volts: float = 0.0, slot: int = 0
+    ) -> None:  # onboard profile
         self._set(Mode.MOTION_MAGIC, rot, ff_volts, slot)
 
-    def set_velocity_torque_current(self, rps, ff_amps=0.0, slot=0):
+    def set_velocity_torque_current(
+        self, rps: float, ff_amps: float = 0.0, slot: int = 0
+    ) -> None:
         self._set(Mode.VELOCITY_TORQUE_CURRENT, rps, ff_amps, slot)
 
-    def set_position_torque_current(self, rot, ff_amps=0.0, slot=0):
+    def set_position_torque_current(
+        self, rot: float, ff_amps: float = 0.0, slot: int = 0
+    ) -> None:
         self._set(Mode.POSITION_TORQUE_CURRENT, rot, ff_amps, slot)
 
-    def set_motion_magic_torque_current(self, rot, ff_amps=0.0, slot=0):
+    def set_motion_magic_torque_current(
+        self, rot: float, ff_amps: float = 0.0, slot: int = 0
+    ) -> None:
         self._set(Mode.MOTION_MAGIC_TORQUE_CURRENT, rot, ff_amps, slot)
 
-    def set_motion_magic_expo(self, rot, ff_volts=0.0, slot=0):
+    def set_motion_magic_expo(
+        self, rot: float, ff_volts: float = 0.0, slot: int = 0
+    ) -> None:
         self._set(Mode.MOTION_MAGIC_EXPO, rot, ff_volts, slot)
 
-    def set_motion_magic_expo_torque_current(self, rot, ff_amps=0.0, slot=0):
+    def set_motion_magic_expo_torque_current(
+        self, rot: float, ff_amps: float = 0.0, slot: int = 0
+    ) -> None:
         self._set(Mode.MOTION_MAGIC_EXPO_TORQUE_CURRENT, rot, ff_amps, slot)
 
-    def set_torque_current(self, amperes):
+    def set_torque_current(self, amperes: float) -> None:
         """Stator current, amperes, through Phoenix TorqueCurrentFOC
         (Motor::set_torque_current). Raises TalosError naming the motor and
         the key unless its config sets foc = true and
@@ -350,36 +373,36 @@ class Motor(_Rezeroable, _PositionTimedInput):
         exactly 0 A: talOS/hardware/README.md, Supported Hardware Requests."""
         self._set(Mode.TORQUE_CURRENT, amperes)
 
-    def stop(self):
+    def stop(self) -> None:
         self._set(Mode.NEUTRAL, 0.0)
 
     @property
-    def voltage(self):  # applied volts
+    def voltage(self) -> float:  # applied volts
         return self._sample().voltage
 
     @property
-    def current(self):  # stator amps
+    def current(self) -> float:  # stator amps
         return self._sample().current
 
     @property
-    def temperature_c(self):
+    def temperature_c(self) -> float:
         """Motor controller temperature in Celsius."""
         return self._sample().temperature_c
 
     @property
-    def supply_current_a(self):
+    def supply_current_a(self) -> float:
         """Supply current in amps, distinct from current (stator amps)."""
         return self._sample().supply_current_a
 
     @property
-    def forward_limit(self):
+    def forward_limit(self) -> bool:
         """Whether the TalonFX's forward hardware limit switch is asserted
         (Motor::forward_limit): False unless connected; otherwise read from a
         FaultField signal under 50 ms old (cleared once it is staler)."""
         return bool(self._sample().forward_limit)
 
     @property
-    def reverse_limit(self):
+    def reverse_limit(self) -> bool:
         """Whether the TalonFX's reverse hardware limit switch is asserted
         (Motor::reverse_limit): False unless connected; otherwise read from a
         FaultField signal under 50 ms old (cleared once it is staler)."""
@@ -407,33 +430,33 @@ class Gyro(_Rezeroable, _TimedInput):
     _ZEROED = lib.talos_gyro_zeroed
 
     @property
-    def yaw_time(self):
+    def yaw_time(self) -> int | None:
         """Acquisition time, integer node-clock ns, or None if unavailable."""
         return self._time(False)
 
     @property
-    def yaw_rate_time(self):
+    def yaw_rate_time(self) -> int | None:
         """Acquisition time, integer node-clock ns, or None if unavailable."""
         return self._time(True)
 
-    def rezero(self, yaw_rot=0):
+    def rezero(self, yaw_rot: float = 0) -> None:
         """Set node-shared software yaw on connected finite feedback/input."""
         self._rezero(yaw_rot)
 
     @property
-    def yaw(self):
+    def yaw(self) -> float:
         return self._sample().position
 
     @property
-    def yaw_rate(self):
+    def yaw_rate(self) -> float:
         return self._sample().velocity
 
     @property
-    def pitch(self):
+    def pitch(self) -> float:
         return self._sample().pitch_rot
 
     @property
-    def roll(self):
+    def roll(self) -> float:
         return self._sample().roll_rot
 
 
@@ -448,23 +471,23 @@ class CANrange(_Device):
         return sample
 
     @property
-    def valid(self):
+    def valid(self) -> bool:
         return bool(self._sample().valid)
 
     @property
-    def distance_m(self):
+    def distance_m(self) -> float:
         return self._sample().position
 
     @property
-    def detected(self):
+    def detected(self) -> bool:
         return bool(self._sample().detected)
 
     @property
-    def signal_strength(self):
+    def signal_strength(self) -> float:
         return self._sample().velocity
 
     @property
-    def distance_std_dev_m(self):
+    def distance_std_dev_m(self) -> float:
         return self._sample().pitch_rot
 
 
@@ -479,14 +502,15 @@ class CANdle(_Device):
     _KIND = _abi.DEVICE_CANDLE
 
     @property
-    def valid(self):
+    def valid(self) -> bool:
         return _abi.boolean(lib.talos_candle_valid(self._node, self._index))
 
-    def set_off(self):
+    def set_off(self) -> None:
         _abi.ok(lib.talos_candle_set_off(self._node, self._index))
 
-    def set_solid(self, r, g, b, w=0, start_index=0, count=0,
-                  brightness=_DEFAULT_LED_BRIGHTNESS):
+    def set_solid(self, r: int, g: int, b: int, w: int = 0,
+                  start_index: int = 0, count: int = 0,
+                  brightness: int = _DEFAULT_LED_BRIGHTNESS) -> None:
         r = _abi.check_int(r, 0, _UINT8_MAX, "r")
         g = _abi.check_int(g, 0, _UINT8_MAX, "g")
         b = _abi.check_int(b, 0, _UINT8_MAX, "b")
@@ -499,9 +523,11 @@ class CANdle(_Device):
             self._node, self._index, r, g, b, w, start_index, count,
             brightness))
 
-    def set_animation(self, mode, r=0, g=0, b=0, w=0,
-                      rate_hz=_DEFAULT_LED_RATE_HZ, start_index=0, count=0,
-                      brightness=_DEFAULT_LED_BRIGHTNESS):
+    def set_animation(self, mode: LedMode | int, r: int = 0, g: int = 0,
+                      b: int = 0, w: int = 0,
+                      rate_hz: float = _DEFAULT_LED_RATE_HZ,
+                      start_index: int = 0, count: int = 0,
+                      brightness: int = _DEFAULT_LED_BRIGHTNESS) -> None:
         mode = _abi.check_int(mode, _abi.INT32_MIN, _abi.INT32_MAX, "mode")
         r = _abi.check_int(r, 0, _UINT8_MAX, "r")
         g = _abi.check_int(g, 0, _UINT8_MAX, "g")
@@ -521,7 +547,7 @@ class DigitalInput(_Input):
     _SAMPLE = lib.talos_digital_input_sample
 
     @property
-    def value(self):
+    def value(self) -> bool:
         return bool(self._sample().value)
 
 
@@ -530,7 +556,7 @@ class AnalogInput(_Input):
     _SAMPLE = lib.talos_analog_input_sample
 
     @property
-    def voltage(self):
+    def voltage(self) -> float:
         return self._sample().voltage
 
 
@@ -542,7 +568,7 @@ class Encoder(_Rotations, _Input):
 class DigitalOutput(_Device):
     _KIND = _abi.DEVICE_DIGITAL_OUTPUT
 
-    def set(self, value):
+    def set(self, value: bool) -> None:
         _abi.ok(lib.talos_digital_output_set(self._node, self._index,
                                              int(bool(value))))
 
@@ -550,12 +576,12 @@ class DigitalOutput(_Device):
 class PwmOutput(_Device):
     _KIND = _abi.DEVICE_PWM
 
-    def set(self, output):
+    def set(self, output: float) -> None:
         """A pulse for `output`, clamped to [-1, 1]: 0 is the 1.5 ms centre
         pulse. A non-finite output sends no pulse."""
         _abi.ok(lib.talos_pwm_set(self._node, self._index, output))
 
-    def stop(self):
+    def stop(self) -> None:
         """No pulse in this tick's flush, the same as not calling set() in
         this update()."""
         _abi.ok(lib.talos_pwm_stop(self._node, self._index))
@@ -579,41 +605,41 @@ class MatchType(enum.IntEnum):
 class Joystick:
     """One Driver Station joystick as a DriverStation saw it; a snapshot."""
 
-    def __init__(self, data):
+    def __init__(self, data: Any) -> None:
         self._data = data  # an _abi.Joystick
 
     @property
-    def connected(self):
+    def connected(self) -> bool:
         return bool(self._data.connected)
 
     @property
-    def axis_count(self):
+    def axis_count(self) -> int:
         return self._data.axis_count
 
     @property
-    def button_count(self):
+    def button_count(self) -> int:
         return self._data.button_count
 
     @property
-    def pov_count(self):
+    def pov_count(self) -> int:
         return self._data.pov_count
 
     @property
-    def name(self):
+    def name(self) -> str:
         return self._data.name.decode(errors="replace")
 
-    def axis(self, index):
+    def axis(self, index: int) -> float:
         """[-1, 1], whatever the packet carried (Joystick::axis clamps it;
         non-finite reads 0); 0 past axis_count."""
         return self._data.axes[index] if 0 <= index < _abi.DS_MAX_AXES else 0.0
 
-    def button(self, number):
+    def button(self, number: int) -> bool:
         """1-based, as the Driver Station numbers them."""
         if not 1 <= number <= 32:
             return False
         return bool(self._data.buttons >> (number - 1) & 1)
 
-    def pov(self, index=0):
+    def pov(self, index: int = 0) -> int:
         """Degrees clockwise from up, in [0, 360); -1 centred, absent, or
         any other value the packet carried (Joystick::pov)."""
         return self._data.povs[index] if 0 <= index < _abi.DS_MAX_POVS else -1
@@ -632,7 +658,9 @@ class DriverStation(_OnNode):
     on_packet() runs as each packet arrives.
     """
 
-    def __init__(self, node, on_packet=None):
+    def __init__(
+        self, node: Node, on_packet: Callable[[], Any] | None = None
+    ) -> None:
         super().__init__(node)
         callback = _abi.CALLBACK()
         if on_packet is not None:
@@ -650,31 +678,47 @@ class DriverStation(_OnNode):
         _abi.ok(lib.talos_driver_station_fms(self._node, out))
         return out
 
-    connected = property(lambda self: bool(self._read().connected))
-    enabled = property(lambda self: bool(self._read().enabled))
-    autonomous = property(lambda self: bool(self._read().autonomous))
-    teleop = property(lambda self: bool(self._read().teleop))
-    test = property(lambda self: bool(self._read().test))
-    estop = property(lambda self: bool(self._read().estop))
-    fms_attached = property(lambda self: bool(self._read().fms_attached))
+    @property
+    def connected(self) -> bool: return bool(self._read().connected)
+    @property
+    def enabled(self) -> bool: return bool(self._read().enabled)
+    @property
+    def autonomous(self) -> bool: return bool(self._read().autonomous)
+    @property
+    def teleop(self) -> bool: return bool(self._read().teleop)
+    @property
+    def test(self) -> bool: return bool(self._read().test)
+    @property
+    def estop(self) -> bool: return bool(self._read().estop)
+    @property
+    def fms_attached(self) -> bool: return bool(self._read().fms_attached)
     # UNKNOWN for a byte outside the enum: talos::DriverStation::alliance
     # maps it before the C ABI copies it.
-    alliance = property(lambda self: Alliance(self._read().alliance))
+    @property
+    def alliance(self) -> Alliance: return Alliance(self._read().alliance)
     # 1-3; 0 unknown, and for a byte outside 1-3: talos::DriverStation::station
     # maps it before the C ABI copies it.
-    station = property(lambda self: self._read().station)
-    match_time = property(lambda self: self._read().match_time_s)  # seconds
-    match_time_s = property(lambda self: float(self._read_fms().match_time_s))
-    match_type = property(lambda self: MatchType(self._read_fms().match_type))
-    match_number = property(lambda self: int(self._read_fms().match_number))
-    replay_number = property(lambda self: int(self._read_fms().replay_number))
-    game_specific_message = property(
-        lambda self: self._read_fms().game_specific_message.decode(
-            errors="replace"))
-    event_name = property(
-        lambda self: self._read_fms().event_name.decode(errors="replace"))
+    @property
+    def station(self) -> int: return self._read().station
+    @property
+    def match_time(self) -> float: return self._read().match_time_s
+    @property
+    def match_time_s(self) -> float: return float(self._read_fms().match_time_s)
+    @property
+    def match_type(self) -> MatchType:
+        return MatchType(self._read_fms().match_type)
+    @property
+    def match_number(self) -> int: return int(self._read_fms().match_number)
+    @property
+    def replay_number(self) -> int: return int(self._read_fms().replay_number)
+    @property
+    def game_specific_message(self) -> str:
+        return self._read_fms().game_specific_message.decode(errors="replace")
+    @property
+    def event_name(self) -> str:
+        return self._read_fms().event_name.decode(errors="replace")
 
-    def joystick(self, port):
+    def joystick(self, port: int) -> Joystick:
         if not 0 <= port < _abi.DS_MAX_JOYSTICKS:
             raise IndexError(f"no Driver Station joystick port {port} "
                              f"(ports are 0-{_abi.DS_MAX_JOYSTICKS - 1})")
@@ -705,7 +749,7 @@ class Target(_OnNode):
     "Rezero and position frames"); until then it goes out neutral.
     """
 
-    def __init__(self, node, msg):
+    def __init__(self, node: Node, msg: type[Any]) -> None:
         super().__init__(node)
         self._type = message_type(msg)
         self._index = _abi.index(lib.talos_target_open(
@@ -714,14 +758,14 @@ class Target(_OnNode):
         self._buffer = ctypes.create_string_buffer(self._type.size)
         self._source = ctypes.c_int32(-1)
 
-    def get(self):
+    def get(self) -> Message | None:
         if not _abi.ok(lib.talos_target_get(self._node, self._index,
                                             self._buffer, self._source)):
             return None
         return self._type.decode(self._buffer.raw)
 
     @property
-    def source(self):
+    def source(self) -> str:
         if not _abi.ok(lib.talos_target_get(self._node, self._index, None,
                                             self._source)):
             return ""
@@ -748,7 +792,7 @@ class ArmingBlocker:
     port: int = -1
     index: int = -1
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if (isinstance(self.port, bool) or not isinstance(self.port, int) or
                 not -128 <= self.port <= 127):
             raise ValueError(
@@ -787,7 +831,7 @@ class OperatorArming(_OnNode):
     for command_timeout_us; and on disarm(). Evaluate on every reading.
     """
 
-    def __init__(self, node):
+    def __init__(self, node: Node) -> None:
         super().__init__(node)
         self._index = _abi.index(lib.talos_operator_arming_open(self._node))
         self._armed_out = ctypes.c_int32(0)
@@ -795,7 +839,9 @@ class OperatorArming(_OnNode):
         self._port_out = ctypes.c_int8(-1)
         self._index_out = ctypes.c_int16(-1)
 
-    def evaluate(self, neutral, blocker=None) -> bool:
+    def evaluate(
+        self, neutral: bool, blocker: ArmingBlocker | None = None
+    ) -> bool:
         if blocker is None:
             return _abi.boolean(lib.talos_operator_arming_evaluate(
                 self._node, self._index, 1 if neutral else 0))
@@ -826,7 +872,7 @@ class OperatorArming(_OnNode):
             self._port_out.value,
             self._index_out.value)
 
-    def disarm(self):
+    def disarm(self) -> None:
         _abi.ok(lib.talos_operator_arming_disarm(self._node, self._index))
 
 
@@ -849,7 +895,14 @@ class TargetLane(_OnNode):
     otherwise startup and LintGraph refuse it (REQ-SAFE-14).
     """
 
-    def __init__(self, node, msg, subsystem, source, arming=None):
+    def __init__(
+        self,
+        node: Node,
+        msg: type[Any],
+        subsystem: str,
+        source: str,
+        arming: OperatorArming | None = None,
+    ) -> None:
         super().__init__(node)
         self._type = message_type(msg)
         if arming is not None:
@@ -865,7 +918,9 @@ class TargetLane(_OnNode):
             self._type.size, self._type.alignment, _abi.schema_of(self._type),
             -1 if arming is None else arming._index))
 
-    def send(self, message=None, /, **fields):
+    def send(
+        self, message: Message | None = None, /, **fields: Any
+    ) -> bool:
         """send(field=value, ...) with the .fbs field names, or send(message)
         to forward a received one. False when the transport dropped it or the
         lane's arming held it to a release."""
@@ -873,7 +928,7 @@ class TargetLane(_OnNode):
         return _abi.boolean(lib.talos_target_lane_send(
             self._node, self._index, data, len(data)))
 
-    def release(self):
+    def release(self) -> bool:
         return _abi.boolean(lib.talos_target_lane_release(
             self._node, self._index))
 
@@ -893,7 +948,15 @@ class TunableFloat(_OnNode):
     the C++ path during update().
     """
 
-    def __init__(self, node, key, min_value, max_value, *, default=None):
+    def __init__(
+        self,
+        node: Node,
+        key: str,
+        min_value: float,
+        max_value: float,
+        *,
+        default: float | None = None,
+    ) -> None:
         super().__init__(node)
         lo = _check_float(min_value, "min_value")
         hi = _check_float(max_value, "max_value")

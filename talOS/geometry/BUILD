@@ -1,4 +1,3 @@
-load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 
@@ -38,11 +37,4 @@ cc_test(
         "@googletest//:gtest",
         "@googletest//:gtest_main",
     ],
-)
-
-# Microbenchmark: prints ns/op for compose/exp/log/act/Jacobian.
-cc_binary(
-    name = "geometry_bench",
-    srcs = ["geometry_bench.cc"],
-    deps = [":geometry"],
 )

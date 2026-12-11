@@ -35,8 +35,11 @@ matching C++ PositionMechanism::homed() even before update() on a post-reset
 tick.
 """
 
+from __future__ import annotations
+
 import ctypes
 import enum
+from typing import TYPE_CHECKING
 
 from control.PositionState import PositionState
 from control.VelocityState import VelocityState
@@ -44,6 +47,9 @@ from talos import _abi
 from talos._abi import lib
 from talos._messages import message_type
 from talos.devices import _OnNode
+
+if TYPE_CHECKING:
+    from talos import Message, Node
 
 
 class PositionPhase(enum.IntEnum):
@@ -95,7 +101,7 @@ class _Mechanism(_OnNode):
     _STATE = None    # its ctypes state struct
     _MESSAGE = None  # the MessageType of its C++ state(), if it has one
 
-    def __init__(self, node, name):
+    def __init__(self, node: Node, name: str) -> None:
         super().__init__(node)
         self._index = _abi.index(self._call("open", _abi.encode(name)))
         self._snapshot = self._STATE()
@@ -117,11 +123,11 @@ class _Mechanism(_OnNode):
             self._call("state", self._snapshot, self._message,
                        len(self._message))
 
-    def stop(self):
+    def stop(self) -> None:
         """This tick's request: drive nothing (neutral)."""
         self._call("stop")
 
-    def update(self):
+    def update(self) -> None:
         """Applies this tick's request; once per update()."""
         self._call("update")
         self._refresh()
@@ -132,7 +138,7 @@ class _Mechanism(_OnNode):
         return self._snapshot
 
     @property
-    def driving(self):
+    def driving(self) -> bool:
         return bool(self._live_snapshot.driving)
 
 
@@ -142,37 +148,69 @@ class PositionMechanism(_Mechanism):
     _STATE = _abi.PositionMechanismState
     _MESSAGE = message_type(PositionState)
 
-    def set_goal(self, position_rot, feedforward_v=0.0):
+    def set_goal(
+        self, position_rot: float, feedforward_v: float = 0.0
+    ) -> None:
         self._call("set_goal", position_rot, feedforward_v)
 
-    def set_goal_units(self, position_units, feedforward_v=0.0):
+    def set_goal_units(
+        self, position_units: float, feedforward_v: float = 0.0
+    ) -> None:
         self._call("set_goal_units", position_units, feedforward_v)
 
-    def hold(self, feedforward_v=0.0):
+    def hold(self, feedforward_v: float = 0.0) -> None:
         self._call("hold", feedforward_v)
 
-    def clear_fault(self):
+    def clear_fault(self) -> None:
         self._call("clear_fault")
         self._refresh()
 
-    phase = property(lambda self: PositionPhase(self._live_snapshot.phase))
-    fault = property(lambda self: PositionFault(self._live_snapshot.fault))
+    @property
+    def phase(self) -> PositionPhase:
+        return PositionPhase(self._live_snapshot.phase)
 
     @property
-    def homed(self):
+    def fault(self) -> PositionFault:
+        return PositionFault(self._live_snapshot.fault)
+
+    @property
+    def homed(self) -> bool:
         return _abi.boolean(
             lib.talos_position_mechanism_homed(self._node, self._index))
 
-    at_goal = property(lambda self: bool(self._live_snapshot.at_goal))
-    connected = property(lambda self: bool(self._live_snapshot.connected))
-    position_rot = property(lambda self: self._live_snapshot.position_rot)
-    position_units = property(lambda self: self._live_snapshot.position_units)
-    velocity_rps = property(lambda self: self._live_snapshot.velocity_rps)
-    goal_rot = property(lambda self: self._live_snapshot.goal_rot)
-    gravity_v = property(lambda self: self._live_snapshot.gravity_v)
-    tolerance_rot = property(lambda self: self._live_snapshot.tolerance_rot)
+    @property
+    def at_goal(self) -> bool:
+        return bool(self._live_snapshot.at_goal)
 
-    def state(self):
+    @property
+    def connected(self) -> bool:
+        return bool(self._live_snapshot.connected)
+
+    @property
+    def position_rot(self) -> float:
+        return self._live_snapshot.position_rot
+
+    @property
+    def position_units(self) -> float:
+        return self._live_snapshot.position_units
+
+    @property
+    def velocity_rps(self) -> float:
+        return self._live_snapshot.velocity_rps
+
+    @property
+    def goal_rot(self) -> float:
+        return self._live_snapshot.goal_rot
+
+    @property
+    def gravity_v(self) -> float:
+        return self._live_snapshot.gravity_v
+
+    @property
+    def tolerance_rot(self) -> float:
+        return self._live_snapshot.tolerance_rot
+
+    def state(self) -> Message:
         """control.PositionState, as the C++ state() returns it."""
         _ = self._node
         return self._MESSAGE.decode(self._message.raw)
@@ -184,17 +222,36 @@ class VelocityMechanism(_Mechanism):
     _STATE = _abi.VelocityMechanismState
     _MESSAGE = message_type(VelocityState)
 
-    def set_goal(self, velocity_rps, feedforward_v=0.0):
+    def set_goal(
+        self, velocity_rps: float, feedforward_v: float = 0.0
+    ) -> None:
         self._call("set_goal", velocity_rps, feedforward_v)
 
-    phase = property(lambda self: VelocityPhase(self._live_snapshot.phase))
-    at_speed = property(lambda self: bool(self._live_snapshot.at_speed))
-    connected = property(lambda self: bool(self._live_snapshot.connected))
-    velocity_rps = property(lambda self: self._live_snapshot.velocity_rps)
-    goal_rps = property(lambda self: self._live_snapshot.goal_rps)
-    commanded_rps = property(lambda self: self._live_snapshot.commanded_rps)
+    @property
+    def phase(self) -> VelocityPhase:
+        return VelocityPhase(self._live_snapshot.phase)
 
-    def state(self):
+    @property
+    def at_speed(self) -> bool:
+        return bool(self._live_snapshot.at_speed)
+
+    @property
+    def connected(self) -> bool:
+        return bool(self._live_snapshot.connected)
+
+    @property
+    def velocity_rps(self) -> float:
+        return self._live_snapshot.velocity_rps
+
+    @property
+    def goal_rps(self) -> float:
+        return self._live_snapshot.goal_rps
+
+    @property
+    def commanded_rps(self) -> float:
+        return self._live_snapshot.commanded_rps
+
+    def state(self) -> Message:
         """control.VelocityState, as the C++ state() returns it."""
         _ = self._node
         return self._MESSAGE.decode(self._message.raw)
@@ -205,12 +262,22 @@ class RollerWithSensor(_Mechanism):
     _PREFIX = "talos_roller_with_sensor_"
     _STATE = _abi.RollerWithSensorState
 
-    def set_goal(self, command):
+    def set_goal(self, command: RollerCommand | int) -> None:
         """This tick's request: a RollerCommand."""
         self._call("set_goal", int(RollerCommand(command)))
 
-    phase = property(lambda self: RollerPhase(self._live_snapshot.phase))
-    has_piece = property(lambda self: bool(self._live_snapshot.has_piece))
-    sensor_connected = property(
-        lambda self: bool(self._live_snapshot.sensor_connected))
-    output_v = property(lambda self: self._live_snapshot.output_v)
+    @property
+    def phase(self) -> RollerPhase:
+        return RollerPhase(self._live_snapshot.phase)
+
+    @property
+    def has_piece(self) -> bool:
+        return bool(self._live_snapshot.has_piece)
+
+    @property
+    def sensor_connected(self) -> bool:
+        return bool(self._live_snapshot.sensor_connected)
+
+    @property
+    def output_v(self) -> float:
+        return self._live_snapshot.output_v

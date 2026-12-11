@@ -35,8 +35,12 @@ ages (HardwareLink.age, Subscription.age) are intentional, documented
 exceptions retained for Python API stability.
 """
 
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
 import ctypes
 import dataclasses
+from datetime import timedelta
 import enum
 import gc
 import hashlib
@@ -44,7 +48,9 @@ import importlib.util
 import math
 import os
 import sys
+from types import ModuleType
 import typing
+from typing import Any, Generic, Protocol, TypeVar, overload
 
 from talos import _abi
 from talos._abi import TalosError, lib
@@ -89,6 +95,11 @@ _REQUIRED = object()
 _PATH_BYTES = 4096  # Linux PATH_MAX, NUL included
 _PARAM_KINDS = {bool: _abi.PARAM_BOOL, int: _abi.PARAM_INT,
                 float: _abi.PARAM_DOUBLE, str: _abi.PARAM_STRING}
+_StateT = TypeVar("_StateT")
+
+
+class _StrPathLike(Protocol):
+    def __fspath__(self) -> str: ...
 
 
 @dataclasses.dataclass(frozen=True)
@@ -155,7 +166,7 @@ class Node:
     anything that can reach it.
     """
 
-    def __init__(self, handle, owner=None):
+    def __init__(self, handle: Any, owner: Any = None) -> None:
         self._native = handle
         self._owner = owner
         self._callbacks = []  # C callbacks live as long as the node
@@ -168,48 +179,48 @@ class Node:
         return self._native
 
     @property
-    def name(self):
+    def name(self) -> str:
         return _abi.value(lib.talos_node_name(self._handle), b"").decode()
 
     @property
-    def simulation(self):
+    def simulation(self) -> bool:
         return _abi.boolean(lib.talos_node_simulation(self._handle))
 
     @property
-    def describing(self):
+    def describing(self) -> bool:
         """True only while the node is built to answer --describe: skip
         building heavy native backends, but validate every parameter and
         declare the same endpoints as in a run."""
         return _abi.boolean(lib.talos_node_describing(self._handle))
 
     @property
-    def now(self):
+    def now(self) -> float:
         """The node clock in float seconds. round(now * 1e9) recovers the
         integer clock only below 2**51 ns (26 days); a message time such as
         sample_time_ns takes now_ns."""
         return self.now_ns / _NS
 
     @property
-    def now_ns(self):
+    def now_ns(self) -> int:
         """The node clock in integer nanoseconds (C++ node.now().nanos())."""
         return _abi.value(lib.talos_node_now_ns(self._handle), 0)
 
     @property
-    def tick(self):  # update() calls so far, one that threw included
+    def tick(self) -> int:  # update() calls so far, one that threw included
         return _abi.value(lib.talos_node_tick(self._handle), 0)
 
     @property
-    def period(self):
+    def period(self) -> float:
         return _abi.value(lib.talos_node_period_ns(self._handle), 0) / _NS
 
     @property
-    def command_timeout(self):
+    def command_timeout(self) -> float:
         """[robot] command_timeout_us in float seconds (C++ node.command_timeout())."""
         return _abi.value(
             lib.talos_node_command_timeout_ns(self._handle), 0) / _NS
 
     @property
-    def field(self):
+    def field(self) -> FieldConfig | None:
         """Optional [field] floor dimensions as FieldConfig, or None when unset."""
         length_m = _abi.c_double(0.0)
         width_m = _abi.c_double(0.0)
@@ -220,18 +231,18 @@ class Node:
         return FieldConfig(length_m=length_m.value, width_m=width_m.value)
 
     @property
-    def config_path(self):
+    def config_path(self) -> str:
         return _abi.value(lib.talos_node_config_path(self._handle),
                           b"").decode()
 
     @property
-    def session_dir(self):
+    def session_dir(self) -> str | None:
         """The session output directory (parent of --log), or None without
         --log (tests) and in --describe, --replay and --replay-inputs."""
         path = _abi.value(lib.talos_node_session_dir(self._handle), None)
         return None if path is None else path.decode()
 
-    def trajectory_path(self, name):
+    def trajectory_path(self, name: str) -> str:
         """The absolute path (str) of this subsystem's [trajectories] entry
         `name`, resolved by the C++ config (Node::trajectory_path); raises
         TalosError naming the key when the config does not declare it."""
@@ -240,7 +251,24 @@ class Node:
             self._handle, _abi.encode(name), out, _PATH_BYTES))
         return out.value.decode()
 
-    def param(self, key, default=_REQUIRED):
+    @overload
+    def param(self, key: str) -> Any: ...
+    @overload
+    def param(self, key: str, default: bool) -> bool: ...
+    @overload
+    def param(self, key: str, default: int) -> int: ...
+    @overload
+    def param(self, key: str, default: float) -> float: ...
+    @overload
+    def param(self, key: str, default: str) -> str: ...
+    @overload
+    def param(self, key: str, default: list[str]) -> list[str]: ...
+    @overload
+    def param(self, key: str, default: list[float]) -> list[float]: ...
+    @overload
+    def param(self, key: str, default: Any) -> Any: ...
+
+    def param(self, key: str, default: Any = _REQUIRED) -> Any:
         """A key of this subsystem's config table, typed like `default`.
 
         Without a default the key must exist. Dotted keys reach nested tables
@@ -255,7 +283,32 @@ class Node:
             self._handle, _abi.encode(key), kind, default is _REQUIRED, out))
         return _param_value(out) if found else default
 
-    def optional_param(self, key, param_type=None):
+    @overload
+    def optional_param(
+        self, key: str, param_type: None = None
+    ) -> Any | None: ...
+    @overload
+    def optional_param(
+        self, key: str, param_type: type[bool]
+    ) -> bool | None: ...
+    @overload
+    def optional_param(
+        self, key: str, param_type: type[int]
+    ) -> int | None: ...
+    @overload
+    def optional_param(
+        self, key: str, param_type: type[float]
+    ) -> float | None: ...
+    @overload
+    def optional_param(
+        self, key: str, param_type: type[str]
+    ) -> str | None: ...
+    @overload
+    def optional_param(self, key: str, param_type: Any) -> Any | None: ...
+
+    def optional_param(
+        self, key: str, param_type: Any = None
+    ) -> Any | None:
         """A key of this subsystem's config table, or None when absent.
 
         When `param_type` is given (bool, int, float, str, list, list[str],
@@ -268,7 +321,30 @@ class Node:
             self._handle, _abi.encode(key), kind, False, out))
         return _param_value(out) if found else None
 
-    def param_of(self, subsystem, key, default=_REQUIRED):
+    @overload
+    def param_of(self, subsystem: str, key: str) -> Any: ...
+    @overload
+    def param_of(self, subsystem: str, key: str, default: bool) -> bool: ...
+    @overload
+    def param_of(self, subsystem: str, key: str, default: int) -> int: ...
+    @overload
+    def param_of(self, subsystem: str, key: str, default: float) -> float: ...
+    @overload
+    def param_of(self, subsystem: str, key: str, default: str) -> str: ...
+    @overload
+    def param_of(
+        self, subsystem: str, key: str, default: list[str]
+    ) -> list[str]: ...
+    @overload
+    def param_of(
+        self, subsystem: str, key: str, default: list[float]
+    ) -> list[float]: ...
+    @overload
+    def param_of(self, subsystem: str, key: str, default: Any) -> Any: ...
+
+    def param_of(
+        self, subsystem: str, key: str, default: Any = _REQUIRED
+    ) -> Any:
         """param() of another subsystem's table, [subsystems.<subsystem>].
 
         For a value that subsystem owns, so it is configured once. Read-only
@@ -282,8 +358,15 @@ class Node:
             default is _REQUIRED, out))
         return _param_value(out) if found else default
 
-    def subscribe(self, msg, topic, callback=None, optional=False, *,
-                  wake=Wake.ON_PUBLISH):
+    def subscribe(
+        self,
+        msg: type[Any],
+        topic: str,
+        callback: Callable[[Message], Any] | None = None,
+        optional: bool = False,
+        *,
+        wake: Wake = Wake.ON_PUBLISH,
+    ) -> Subscription:
         """The latest `msg` on `topic`; callback(message) on each arrival.
 
         optional: the graph lint tolerates no publisher. wake, with a
@@ -304,15 +387,22 @@ class Node:
             on_message, None))
         return Subscription(self, mtype, index)
 
-    def publish(self, msg, topic):
+    def publish(self, msg: type[Any], topic: str) -> Publisher:
         mtype = message_type(msg)
         index = _abi.index(lib.talos_node_publish(
             self._handle, _abi.encode(topic), mtype.size,
             _abi.schema_of(mtype)))
         return Publisher(self, mtype, index)
 
-    def publish_bytes(self, topic, max_bytes, *, slots=1024,
-                      drop_newest=False, external=False):
+    def publish_bytes(
+        self,
+        topic: str,
+        max_bytes: int,
+        *,
+        slots: int = 1024,
+        drop_newest: bool = False,
+        external: bool = False,
+    ) -> BytePublisher:
         """A topic of variable-length messages, each at most `max_bytes`."""
         max_bytes = _abi.check_int(max_bytes, 0, _abi.UINT32_MAX, "max_bytes")
         slots = _abi.check_int(slots, 0, _abi.UINT32_MAX, "slots")
@@ -321,7 +411,7 @@ class Node:
             slots, bool(drop_newest), bool(external)))
         return BytePublisher(self, index)
 
-    def every(self, period, fn):
+    def every(self, period: float, fn: Callable[[], Any]) -> None:
         """Calls fn() every `period` seconds, besides update()."""
         _abi.ok(lib.talos_node_every(
             self._handle, _abi.duration_ns(period, "period"),
@@ -339,12 +429,12 @@ class Subscription(_OnNode):
     the framework delivers in sequence, up to 64 messages per topic per drain.
     """
 
-    def __init__(self, node, mtype, index):
+    def __init__(self, node: Node, mtype: Any, index: int) -> None:
         super().__init__(node)
         self._type, self._index = mtype, index
 
     @property
-    def value(self):
+    def value(self) -> Message | None:
         """The latest message, or None before the first."""
         if not self.has_value:
             return None
@@ -354,11 +444,11 @@ class Subscription(_OnNode):
         return self._type.decode(ctypes.string_at(data, self._type.size))
 
     @property
-    def has_value(self):
+    def has_value(self) -> bool:
         return _abi.boolean(
             lib.talos_subscription_has_value(self._node, self._index))
 
-    def fresh(self, max_age=None):
+    def fresh(self, max_age: float | timedelta | None = None) -> bool:
         """has_value and age < max_age (default [robot] command_timeout)."""
         node = self._node
         max_age_ns = _max_age_ns(max_age)
@@ -369,7 +459,7 @@ class Subscription(_OnNode):
             node, self._index, max_age_ns))
 
     @property
-    def age(self):  # seconds since publication; inf before the first
+    def age(self) -> float:  # seconds since publication; inf before the first
         if not self.has_value:
             return math.inf
         return _abi.value(
@@ -377,17 +467,19 @@ class Subscription(_OnNode):
             _INT64_MAX) / _NS
 
     @property
-    def updated(self):  # a message arrived since the previous update() began
+    def updated(self) -> bool:  # a message arrived since the previous update() began
         return _abi.boolean(
             lib.talos_subscription_updated(self._node, self._index))
 
 
 class Publisher(_OnNode):
-    def __init__(self, node, mtype, index):
+    def __init__(self, node: Node, mtype: Any, index: int) -> None:
         super().__init__(node)
         self._type, self._index = mtype, index
 
-    def send(self, message=None, /, **fields):
+    def send(
+        self, message: Message | None = None, /, **fields: Any
+    ) -> bool:
         """send(field=value, ...) naming every .fbs field (an omitted one
         raises TypeError), or send(message) to re-send a received one."""
         data = self._type.payload("send", message, fields)
@@ -398,11 +490,11 @@ class Publisher(_OnNode):
 class BytePublisher(_OnNode):
     """A variable-length message topic; see Node.publish_bytes."""
 
-    def __init__(self, node, index):
+    def __init__(self, node: Node, index: int) -> None:
         super().__init__(node)
         self._index = index
 
-    def send(self, data):
+    def send(self, data: bytes | bytearray | memoryview) -> bool:
         """Publishes `data` (bytes, bytearray, or memoryview); False when
         dropped or longer than max_bytes."""
         if not isinstance(data, (bytes, bytearray, memoryview)):
@@ -415,7 +507,7 @@ class BytePublisher(_OnNode):
             self._node, self._index, raw, len(raw)))
 
 
-class StateMachine(_OnNode):
+class StateMachine(_OnNode, Generic[_StateT]):
     """A state plus when it was entered, ticking with the node.
 
     States are enum.Enum members, or the int values of a flatc enum class
@@ -427,7 +519,9 @@ class StateMachine(_OnNode):
     one of them.
     """
 
-    def __init__(self, node, initial, states=None):
+    def __init__(
+        self, node: Node, initial: _StateT, states: type[Any] | None = None
+    ) -> None:
         if states is None and isinstance(initial, enum.Enum):
             states = type(initial)
         self._states = states
@@ -446,25 +540,25 @@ class StateMachine(_OnNode):
         return self._enum_type(raw) if self._enum_type is not None else int(raw)
 
     @property
-    def state(self):
+    def state(self) -> _StateT:
         return self._from_int(_abi.value(
             lib.talos_state_machine_state(self._node, self._index), 0))
 
     @property
-    def previous(self):
+    def previous(self) -> _StateT:
         return self._from_int(_abi.value(
             lib.talos_state_machine_previous(self._node, self._index), 0))
 
-    def is_(self, state):
+    def is_(self, state: _StateT) -> bool:
         return self.state == state
 
-    def go(self, state):
+    def go(self, state: _StateT) -> None:
         """Switch to `state`; a no-op when already in it."""
         self._check(state)
         _abi.ok(lib.talos_state_machine_go(
             self._node, self._index, self._to_int(state)))
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return (f"StateMachine({self._name(self.state)}, "
                 f"previous={self._name(self.previous)}, "
                 f"time_in_state={self.time_in_state:g}s)")
@@ -481,7 +575,7 @@ class StateMachine(_OnNode):
                              f"{', '.join(self._names.values())}")
 
     @property
-    def time_in_state(self):
+    def time_in_state(self) -> float:
         """Seconds since go() entered the state: elapsed time, so it
         includes a stall the node did not observe (a state entered 30 ms
         before a 600 ms stall reads 0.63 s on the first tick back). Do not
@@ -491,7 +585,7 @@ class StateMachine(_OnNode):
             self._node, self._index), 0) / _NS
 
     @property
-    def just_entered(self):
+    def just_entered(self) -> bool:
         """True during the first update() tick that starts in this state."""
         return _abi.boolean(lib.talos_state_machine_just_entered(
             self._node, self._index))
@@ -530,7 +624,12 @@ def _freeze_construction():
     gc.freeze()
 
 
-def run(cls, node_name, node_target, argv=None):
+def run(
+    cls: type[Any],
+    node_name: str,
+    node_target: str,
+    argv: Sequence[str] | None = None,
+) -> int:
     """Runs cls as this process's node (what talos_py_node's main calls).
 
     Same flags as a C++ node: --sim --describe --log --session-id --config
@@ -556,7 +655,7 @@ def run(cls, node_name, node_target, argv=None):
     return code
 
 
-def load(path):
+def load(path: str | _StrPathLike) -> ModuleType:
     """The Python file at `path`, as a module.
 
     A node file is loaded by path, not imported by name: intake.py shares
@@ -609,7 +708,7 @@ def _resolve_library(library_path):
     raise TalosError(f"C++ node library not found: {library_path}")
 
 
-def cpp_node(library_path, name="main"):
+def cpp_node(library_path: str, name: str = "main") -> type[Any]:
     """Wraps a C++ node exported with TALOS_EXPORT_NODE(name, Class) as a
     Python node class.
 
