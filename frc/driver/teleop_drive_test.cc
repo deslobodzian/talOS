@@ -20,9 +20,12 @@
 #include "talOS/driver_station/driver_station.h"
 #include "talOS/node/allocation_probe.h"
 #include "talOS/node/testing.h"
+#include "talOS/process/test_support.h"
 
 namespace driver {
 namespace {
+
+using talos::testing::ThrowsContaining;
 
 // Minimal robot-node composition around TeleopDrive for unit tests.
 class Driver {
@@ -66,6 +69,21 @@ namespace ds = talos::driver_station;
 constexpr double kMaxLinear = 4.0;  // the compiled defaults
 constexpr double kMaxAngular = 6.0;
 constexpr double kQuarterTurnRad = std::numbers::pi / 2;
+constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+
+std::string DriverToml(std::string_view keys = "", int period_us = 20000,
+                       int command_timeout_us = 100000) {
+  return "[robot]\nperiod_us = 5000\ncommand_timeout_us = " +
+         std::to_string(command_timeout_us) +
+         "\n\n[subsystems.mechanism.motors.unused]\ncan_id = 1\n\n"
+         "[subsystems.driver]\nperiod_us = " +
+         std::to_string(period_us) + "\n" + std::string{keys} + "\n";
+}
+
+drivetrain::DrivetrainState HeadingState(double yaw_rad, bool yaw_valid = true,
+                                         double omega_radps = 0) {
+  return {0, true, true, yaw_valid, 0, 0, omega_radps, yaw_rad, {}, {}, {}, {}};
+}
 
 ds::JoystickData Stick(float axis0, float axis1, float axis2,
                        std::uint32_t buttons = 0, bool connected = true) {
@@ -83,9 +101,11 @@ ds::JoystickData Stick(float axis0, float axis1, float axis2,
 
 // The packet the bridge forwards on /hw/state/driver_station.
 ds::DriverStationData DsState(std::uint32_t flags,
-                              const ds::JoystickData& stick) {
+                              const ds::JoystickData& stick,
+                              ds::Alliance alliance = ds::Alliance::kBlue) {
   ds::DriverStationData data{};
   data.fms.flags = flags;
+  data.fms.alliance = alliance;
   data.joysticks[0] = stick;
   return data;
 }
@@ -99,28 +119,27 @@ class Harness {
  public:
   explicit Harness(std::string_view keys = "", bool prime = true,
                    int period_us = 20000)
-      : sim_{Sim::FromToml(std::string{R"(
-[robot]
-period_us = 5000
-command_timeout_us = 100000
-
-[subsystems.mechanism.motors.unused]
-can_id = 1
-
-[subsystems.driver]
-)"} + "period_us = " + std::to_string(period_us) +
-                           "\n" + std::string{keys})} {
-    if (prime) Push(DsState(kTeleopEnabled, Stick(0, 0, 0)));
+      : sim_{Sim::FromToml(DriverToml(keys, period_us))} {
+    if (prime) PushStick(0, 0, 0);
   }
 
   // SimHardware forwards this packet every robot period from now on.
-  void Push(const ds::DriverStationData& state) {
+  void Push(const ds::DriverStationData& state, talos::Duration step = 10ms) {
     hw_->set_driver_station(state);
-    sim_.step(10ms);
+    sim_.step(step);
+  }
+  void PushStick(float a0, float a1, float a2, std::uint32_t buttons = 0,
+                 ds::Alliance alliance = ds::Alliance::kBlue) {
+    Push(DsState(kTeleopEnabled, Stick(a0, a1, a2, buttons), alliance));
   }
   // The bridge goes silent: no more Driver Station packets.
   void Silence() { hw_.reset(); }
+  void StopDs() { hw_->stop_driver_station(); }
   void Reconnect() { hw_ = std::make_unique<SimHardware>(sim_); }
+  void RestartDriver() {
+    sim_.remove("driver");
+    sim_.add<Driver>("driver");
+  }
   // The next `count` gateway ticks reach nobody (5 ms each).
   void LoseStates(int count) { hw_->lose_states(count); }
   void Reboot() { hw_->reboot(); }
@@ -132,9 +151,8 @@ can_id = 1
   }
   // The same state, published now, without stepping.
   void PublishState(double yaw_rad, bool yaw_valid, double omega_radps = 0) {
-    const drivetrain::DrivetrainState state{
-        0, true, true, yaw_valid, 0, 0, omega_radps, yaw_rad, {}, {}, {}, {}};
-    sim_.publish(drivetrain::topics::kState, state);
+    sim_.publish(drivetrain::topics::kState,
+                 HeadingState(yaw_rad, yaw_valid, omega_radps));
   }
   void Advance(talos::Duration d) { sim_.step(d); }
   // Envelopes written on /drivetrain/target/teleop so far.
@@ -509,27 +527,13 @@ TEST(Driver, BadParameterFailsConstruction) {
   };
   for (const auto& row : rows) {
     SCOPED_TRACE(row.setting);
-    Sim sim = Sim::FromToml(std::string{R"(
-[robot]
-period_us = 5000
-command_timeout_us = 100000
-
-[subsystems.mechanism.motors.unused]
-can_id = 1
-
-[subsystems.driver]
-)"} + row.setting + "\n");
+    Sim sim = Sim::FromToml(DriverToml(row.setting));
     if (!row.refused) {
       EXPECT_NO_THROW(sim.add<Driver>("driver"));
       continue;
     }
-    try {
-      sim.add<Driver>("driver");
-      ADD_FAILURE() << "constructed";
-    } catch (const std::invalid_argument& error) {
-      EXPECT_NE(std::string{error.what()}.find(row.key), std::string::npos)
-          << error.what();
-    }
+    EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+        [&] { sim.add<Driver>("driver"); }, row.key));
   }
 }
 
@@ -540,27 +544,12 @@ can_id = 1
 TEST(Driver, HeadingTimeoutDefaultFollowsAShortCommandTimeout) {
   for (const char* setting : {"", "heading_timeout_s = 0.1"}) {
     SCOPED_TRACE(setting);
-    Sim sim = Sim::FromToml(std::string{R"(
-[robot]
-period_us = 5000
-command_timeout_us = 80000
-
-[subsystems.mechanism.motors.unused]
-can_id = 1
-
-[subsystems.driver]
-)"} + setting + "\n");
+    Sim sim = Sim::FromToml(DriverToml(setting, 20000, 80000));
     if (*setting == '\0') {
       EXPECT_NO_THROW(sim.add<Driver>("driver"));
     } else {
-      try {
-        sim.add<Driver>("driver");
-        ADD_FAILURE() << "constructed";
-      } catch (const std::invalid_argument& error) {
-        EXPECT_NE(std::string{error.what()}.find("heading_timeout_s"),
-                  std::string::npos)
-            << error.what();
-      }
+      EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+          [&] { sim.add<Driver>("driver"); }, "heading_timeout_s"));
     }
   }
 }
@@ -596,95 +585,37 @@ TEST(Driver, FreshHeadingCannotArmAStartupHeldFieldRelativeStick) {
 // REQ-SAFE-31
 // REQ-SAFE-14
 TEST(Driver, RestartWithHeldStickImmediatelyReleasesPreexistingLane) {
-  Sim sim = Sim::FromToml(R"(
-[robot]
-period_us = 5000
-command_timeout_us = 100000
-
-[subsystems.mechanism.motors.unused]
-can_id = 1
-
-[subsystems.driver]
-period_us = 20000
-deadband_frac = 0.05
-field_oriented = false
-)");
-  sim.add<Driver>("driver");
-  SimHardware hw{sim};
-  hw.set_driver_station(DsState(kTeleopEnabled, Stick(0, 0, 0)));
-  sim.step(10ms);
-  const auto held = DsState(kTeleopEnabled, Stick(0, -1, 0));
-  hw.set_driver_station(held);
-  sim.step(10ms);
-  auto lane =
-      LatestTarget<drivetrain::ChassisTarget>(sim, "drivetrain", "teleop");
-  ASSERT_TRUE(lane.has_value());
-  ASSERT_NE(lane->active, 0);
+  Harness harness{kRobotRelative};
+  harness.PushStick(0, -1, 0);
+  ASSERT_TRUE(harness.chassis_active());
 
   // Restart the driver while the stick is still held: the restarted node
   // releases the pre-existing active lane on its first disarmed tick, without
   // spamming subsequent ticks, and arms once the stick returns to neutral.
-  sim.remove("driver");
-  sim.add<Driver>("driver");
-  sim.step(20ms);
-  lane = LatestTarget<drivetrain::ChassisTarget>(sim, "drivetrain", "teleop");
-  ASSERT_TRUE(lane.has_value());
-  EXPECT_EQ(lane->active, 0);
-  const std::uint64_t after_release = talos::detail::SimAccess::message_count(
-      sim, "/drivetrain/target/teleop",
-      sizeof(talos::TargetEnvelope<drivetrain::ChassisTarget>));
-  sim.step(80ms);
-  EXPECT_EQ(talos::detail::SimAccess::message_count(
-                sim, "/drivetrain/target/teleop",
-                sizeof(talos::TargetEnvelope<drivetrain::ChassisTarget>)),
-            after_release);
+  harness.RestartDriver();
+  harness.Advance(20ms);
+  EXPECT_FALSE(harness.chassis_active());
+  const std::uint64_t after_release = harness.chassis_count();
+  harness.Advance(80ms);
+  EXPECT_EQ(harness.chassis_count(), after_release);
 
-  hw.set_driver_station(DsState(kTeleopEnabled, Stick(0, 0, 0)));
-  sim.step(10ms);
-  hw.set_driver_station(held);
-  sim.step(10ms);
-  lane = LatestTarget<drivetrain::ChassisTarget>(sim, "drivetrain", "teleop");
-  ASSERT_TRUE(lane.has_value());
-  EXPECT_NE(lane->active, 0);
-  EXPECT_DOUBLE_EQ(lane->message.vx_mps(), kMaxLinear);
+  harness.PushStick(0, 0, 0);
+  harness.PushStick(0, -1, 0);
+  EXPECT_DOUBLE_EQ(harness.chassis().vx_mps(), kMaxLinear);
 }
 
 TEST(Driver,
      StaleDrivetrainStateAtDrainDoesNotBounceRobotFallbackToWaitingForNeutral) {
-  Sim sim = Sim::FromToml(R"(
-[robot]
-period_us = 5000
-command_timeout_us = 100000
-
-[subsystems.mechanism.motors.unused]
-can_id = 1
-
-[subsystems.driver]
-period_us = 200000
-deadband_frac = 0.05
-field_oriented = true
-heading_timeout_s = 0.05
-)");
-  sim.add<Driver>("driver");
-  SimHardware hw{sim};
-  hw.set_driver_station(DsState(kTeleopEnabled, Stick(0, 0, 0)));
-  sim.step(10ms);  // armed at neutral, robot-relative (no heading yet)
-  hw.stop_driver_station();
+  Harness harness{std::string{kFieldOriented} + "heading_timeout_s = 0.05\n",
+                  true, 200000};
+  harness.StopDs();
   // Queued with Wake::kAtDrain; by the next DS packet its age (65 ms) exceeds
   // heading_timeout_s (50 ms) while arming remains within command_timeout_us.
-  sim.publish(
-      drivetrain::topics::kState,
-      drivetrain::DrivetrainState{
-          0, true, true, true, 0, 0, 0, kQuarterTurnRad, {}, {}, {}, {}});
-  sim.step(60ms);
-  hw.set_driver_station(DsState(kTeleopEnabled, Stick(0, -1, 0)));
-  sim.step(5ms);
-  const auto lane =
-      LatestTarget<drivetrain::ChassisTarget>(sim, "drivetrain", "teleop");
-  ASSERT_TRUE(lane.has_value());
-  EXPECT_NE(lane->active, 0);
-  EXPECT_DOUBLE_EQ(lane->message.vx_mps(), kMaxLinear);
-  EXPECT_DOUBLE_EQ(lane->message.vy_mps(), 0.0);
+  harness.PublishState(kQuarterTurnRad, true);
+  harness.Advance(60ms);
+  harness.Push(DsState(kTeleopEnabled, Stick(0, -1, 0)), 5ms);
+  EXPECT_DOUBLE_EQ(harness.chassis().vx_mps(), kMaxLinear);
+  EXPECT_DOUBLE_EQ(harness.chassis().vy_mps(), 0.0);
 }
 
 // REQ-SAFE-14
@@ -767,19 +698,7 @@ struct ProbedDriver {
 // driver period keeps the driver's own timer out of the window.
 // REQ-RT-19
 TEST(Driver, DrivetrainStateWakesNothingAndPacketsUseTheNewestHeading) {
-  Sim sim = Sim::FromToml(R"(
-[robot]
-period_us = 5000
-command_timeout_us = 100000
-
-[subsystems.mechanism.motors.unused]
-can_id = 1
-
-[subsystems.driver]
-period_us = 200000
-deadband_frac = 0.05
-field_oriented = true
-)");
+  Sim sim = Sim::FromToml(DriverToml(kFieldOriented, 200000));
   auto& probed = sim.add<ProbedDriver>("driver");
   SimHardware hw{sim};
   hw.set_driver_station(DsState(kTeleopEnabled, Stick(0, 0, 0)));
@@ -788,9 +707,7 @@ field_oriented = true
   sim.step(1ms);
   sim.publish("/test/probe", drivetrain::ChassisTarget{});
   for (const double yaw : {0.0, kQuarterTurnRad}) {
-    sim.publish(drivetrain::topics::kState,
-                drivetrain::DrivetrainState{
-                    0, true, true, true, 0, 0, 0, yaw, {}, {}, {}, {}});
+    sim.publish(drivetrain::topics::kState, HeadingState(yaw));
     sim.step(2ms);
   }
   EXPECT_FALSE(probed.probe.has_value())
@@ -801,8 +718,7 @@ field_oriented = true
   EXPECT_TRUE(probed.probe.has_value());
   const auto lane =
       LatestTarget<drivetrain::ChassisTarget>(sim, "drivetrain", "teleop");
-  ASSERT_TRUE(lane.has_value());
-  EXPECT_NE(lane->active, 0);
+  ASSERT_TRUE(lane.has_value() && lane->active != 0);
   EXPECT_NEAR(lane->message.vx_mps(), 0.0, 1e-9);
   EXPECT_NEAR(lane->message.vy_mps(), -kMaxLinear, 1e-9);
 }
@@ -829,58 +745,59 @@ TEST(Driver, UpdateDoesNotAllocate) {
   EXPECT_TRUE(harness.chassis_active());
 }
 
+// Shared configurable driver node for slow-mode, override, snap, and alliance
+// heading override tests.
+struct ConfigurableDriver {
+  explicit ConfigurableDriver(talos::Node& node, TeleopDriveOptions opts = {})
+      : drive_{node, opts},
+        chassis_{node, "drivetrain", "teleop", drive_.arming()},
+        ds_{node, [this] { OnDriver(); }} {}
+  void update() { drive_.OnTick(ds_.connected()).Apply(chassis_); }
+  void OnDriver() {
+    const talos::Joystick stick = ds_.joystick(0);
+    auto omega = omega_override;
+    if (snap_target_rad) {
+      omega = ComputeSnapOmegaRadps(*snap_target_rad, drive_.yaw_rad(), 4.0,
+                                    drive_.max_angular_radps(), 0.02);
+    }
+    drive_
+        .Step({
+            .ds_enabled = ds_.enabled(),
+            .ds_teleop = ds_.teleop(),
+            .stick_connected = stick.connected(),
+            .stick = {-stick.axis(1), -stick.axis(0), -stick.axis(2)},
+            .rezero_pressed = use_rezero && stick.button(1),
+            .linear_scale = linear_scale,
+            .field_oriented_override = field_override,
+            .omega_override_radps = omega,
+            .alliance_red =
+                use_alliance && ds_.alliance() == ds::Alliance::kRed,
+            .heading_override_rad = heading_override_rad,
+        })
+        .Apply(chassis_);
+  }
+  bool use_rezero = false;
+  bool use_alliance = false;
+  double linear_scale{1.0};
+  std::optional<bool> field_override;
+  std::optional<double> omega_override;
+  std::optional<double> heading_override_rad;
+  std::optional<double> snap_target_rad;
+  TeleopDrive drive_;
+  talos::TargetLane<drivetrain::ChassisTarget> chassis_;
+  talos::DriverStation ds_;
+};
+
 // Verifies per-packet slow-mode scaling, omega override, robot-relative
 // override, and fail-closed release on non-finite override.
 // REQ-SAFE-13
 TEST(Driver, TeleopDriveSupportsSlowModeAndOverrides) {
-  struct CustomDriver {
-    explicit CustomDriver(talos::Node& node)
-        : drive_{node, {.translation_exponent = 2.0}},
-          chassis_{node, "drivetrain", "teleop", drive_.arming()},
-          ds_{node, [this] { OnDriver(); }} {}
-    void update() { drive_.OnTick(ds_.connected()).Apply(chassis_); }
-    void OnDriver() {
-      const talos::Joystick stick = ds_.joystick(0);
-      drive_
-          .Step({
-              .ds_enabled = ds_.enabled(),
-              .ds_teleop = ds_.teleop(),
-              .stick_connected = stick.connected(),
-              .stick = {-stick.axis(1), -stick.axis(0), -stick.axis(2)},
-              .linear_scale = linear_scale,
-              .field_oriented_override = field_override,
-              .omega_override_radps = omega_override,
-          })
-          .Apply(chassis_);
-    }
-    double linear_scale{1.0};
-    std::optional<bool> field_override;
-    std::optional<double> omega_override;
-    TeleopDrive drive_;
-    talos::TargetLane<drivetrain::ChassisTarget> chassis_;
-    talos::DriverStation ds_;
-  };
-
-  Sim sim = Sim::FromToml(R"(
-[robot]
-period_us = 5000
-command_timeout_us = 100000
-
-[subsystems.mechanism.motors.unused]
-can_id = 1
-
-[subsystems.driver]
-period_us = 20000
-deadband_frac = 0.05
-field_oriented = true
-heading_hold_radps = 4.0
-)");
-  auto& custom = sim.add<CustomDriver>("driver");
+  Sim sim = Sim::FromToml(DriverToml(std::string{kFieldOriented} +
+                                     "heading_hold_radps = 4.0\n"
+                                     "translation_exponent = 2.0\n"));
+  auto& custom = sim.add<ConfigurableDriver>("driver");
   SimHardware hw{sim};
-  sim.publish(
-      drivetrain::topics::kState,
-      drivetrain::DrivetrainState{
-          0, true, true, true, 0, 0, 0, kQuarterTurnRad, {}, {}, {}, {}});
+  sim.publish(drivetrain::topics::kState, HeadingState(kQuarterTurnRad));
   hw.set_driver_station(DsState(kTeleopEnabled, Stick(0, 0, 0)));
   sim.step(20ms);
 
@@ -892,14 +809,13 @@ heading_hold_radps = 4.0
   sim.step(20ms);
   const auto lane =
       LatestTarget<drivetrain::ChassisTarget>(sim, "drivetrain", "teleop");
-  ASSERT_TRUE(lane.has_value());
-  EXPECT_NE(lane->active, 0);
+  ASSERT_TRUE(lane.has_value() && lane->active != 0);
   EXPECT_NEAR(lane->message.vx_mps(), 0.5 * kMaxLinear, 1e-9);
   EXPECT_NEAR(lane->message.vy_mps(), 0.0, 1e-9);
   EXPECT_NEAR(lane->message.omega_radps(), 2.5, 1e-9);
 
   // Non-finite omega override fails closed and releases the lane.
-  custom.omega_override = std::numeric_limits<double>::quiet_NaN();
+  custom.omega_override = kNaN;
   hw.set_driver_station(DsState(kTeleopEnabled, Stick(0, -1.0f, 0)));
   sim.step(20ms);
   const auto released =
@@ -921,16 +837,16 @@ turn_stopped_radps = 0.5
 )"};
   // Halfway past deadband: raw = 0.55 -> deadbanded = 0.5 ->
   // translation^2 = 0.25, rotation^3 = 0.125.
-  harness.Push(DsState(kTeleopEnabled, Stick(0.0f, -0.55f, -0.55f)));
+  harness.PushStick(0.0f, -0.55f, -0.55f);
   EXPECT_NEAR(harness.chassis().vx_mps(), 0.25 * kMaxLinear, 1e-6);
   EXPECT_NEAR(harness.chassis().omega_radps(), 0.125 * kMaxAngular, 1e-6);
 
   // Heading hold settles once measured omega drops below 0.5 rad/s (higher
   // than compiled default 0.1 rad/s).
   harness.PublishHeading(1.0, true, 0.4);
-  harness.Push(DsState(kTeleopEnabled, Stick(0.0f, 0.0f, 0.0f)));
+  harness.PushStick(0.0f, 0.0f, 0.0f);
   harness.PublishHeading(0.9, true, 0.0);
-  harness.Push(DsState(kTeleopEnabled, Stick(0.0f, 0.0f, 0.0f)));
+  harness.PushStick(0.0f, 0.0f, 0.0f);
   EXPECT_NEAR(harness.chassis().omega_radps(), 4.0 * 0.1, 1e-6);
 }
 
@@ -940,61 +856,20 @@ turn_stopped_radps = 0.5
 // fail-closed release on non-finite heading_override_rad.
 // REQ-SAFE-13, REQ-RT-06
 TEST(Driver, AllianceAwareHeadingOverrideSyncFieldFrameAndSnapToAngle) {
-  struct FieldDriver {
-    explicit FieldDriver(talos::Node& node)
-        : drive_{node},
-          chassis_{node, "drivetrain", "teleop", drive_.arming()},
-          ds_{node, [this] { OnDriver(); }} {}
-    void update() { drive_.OnTick(ds_.connected()).Apply(chassis_); }
-    void OnDriver() {
-      const talos::Joystick stick = ds_.joystick(0);
-      std::optional<double> omega_override;
-      if (snap_target_rad) {
-        omega_override =
-            ComputeSnapOmegaRadps(*snap_target_rad, drive_.yaw_rad(), 4.0,
-                                  drive_.max_angular_radps(), 0.02);
-      }
-      drive_
-          .Step({
-              .ds_enabled = ds_.enabled(),
-              .ds_teleop = ds_.teleop(),
-              .stick_connected = stick.connected(),
-              .stick = {-stick.axis(1), -stick.axis(0), -stick.axis(2)},
-              .rezero_pressed = stick.button(1),
-              .omega_override_radps = omega_override,
-              .alliance_red = ds_.alliance() == ds::Alliance::kRed,
-              .heading_override_rad = heading_override_rad,
-          })
-          .Apply(chassis_);
-    }
-    std::optional<double> heading_override_rad;
-    std::optional<double> snap_target_rad;
-    TeleopDrive drive_;
-    talos::TargetLane<drivetrain::ChassisTarget> chassis_;
-    talos::DriverStation ds_;
-  };
-
-  Sim sim = Sim::FromToml(R"(
-[robot]
-period_us = 5000
-command_timeout_us = 100000
-
-[subsystems.mechanism.motors.unused]
-can_id = 1
-
-[subsystems.driver]
-period_us = 20000
-deadband_frac = 0.05
-field_oriented = true
-)");
-  auto& drv = sim.add<FieldDriver>("driver");
+  Sim sim = Sim::FromToml(DriverToml(kFieldOriented));
+  auto& drv = sim.add<ConfigurableDriver>("driver");
+  drv.use_rezero = true;
+  drv.use_alliance = true;
   SimHardware hw{sim};
-
   auto push = [&](ds::Alliance alliance, const ds::JoystickData& stick) {
-    auto pkt = DsState(kTeleopEnabled, stick);
-    pkt.fms.alliance = alliance;
-    hw.set_driver_station(pkt);
+    hw.set_driver_station(DsState(kTeleopEnabled, stick, alliance));
     sim.step(20ms);
+    return LatestTarget<drivetrain::ChassisTarget>(sim, "drivetrain", "teleop");
+  };
+  auto expect_xy = [](const auto& lane, double vx, double vy) {
+    ASSERT_TRUE(lane.has_value() && lane->active != 0);
+    EXPECT_NEAR(lane->message.vx_mps(), vx, 1e-9);
+    EXPECT_NEAR(lane->message.vy_mps(), vy, 1e-9);
   };
 
   // Arm with Red alliance and Blue-origin heading_override_rad = pi (robot
@@ -1003,26 +878,14 @@ field_oriented = true
   push(ds::Alliance::kRed, Stick(0, 0, 0));
 
   // Push stick forward (away from Red wall) -> robot drives forward (+X).
-  push(ds::Alliance::kRed, Stick(0, -1.0f, 0));
-  auto lane =
-      LatestTarget<drivetrain::ChassisTarget>(sim, "drivetrain", "teleop");
-  ASSERT_TRUE(lane.has_value() && lane->active != 0);
-  EXPECT_NEAR(lane->message.vx_mps(), kMaxLinear, 1e-9);
-  EXPECT_NEAR(lane->message.vy_mps(), 0.0, 1e-9);
-
-  // Blue alliance with same robot yaw = pi: pushing forward (away from Blue
-  // wall = field +X) drives robot backward (-X).
-  push(ds::Alliance::kBlue, Stick(0, -1.0f, 0));
-  lane = LatestTarget<drivetrain::ChassisTarget>(sim, "drivetrain", "teleop");
-  ASSERT_TRUE(lane.has_value() && lane->active != 0);
-  EXPECT_NEAR(lane->message.vx_mps(), -kMaxLinear, 1e-9);
-  EXPECT_NEAR(lane->message.vy_mps(), 0.0, 1e-9);
+  expect_xy(push(ds::Alliance::kRed, Stick(0, -1.0f, 0)), kMaxLinear, 0.0);
+  // Blue alliance with same robot yaw = pi -> drives robot backward (-X).
+  expect_xy(push(ds::Alliance::kBlue, Stick(0, -1.0f, 0)), -kMaxLinear, 0.0);
 
   // SnapToAngle toward -pi/2 from yaw = pi -> shortest wrapped error = +pi/2
   // -> clamped to +max_angular_radps (4.0 * pi/2 = 6.28 > 6.0 -> 6.0).
   drv.snap_target_rad = -kQuarterTurnRad;
-  push(ds::Alliance::kRed, Stick(0, 0, 0));
-  lane = LatestTarget<drivetrain::ChassisTarget>(sim, "drivetrain", "teleop");
+  auto lane = push(ds::Alliance::kRed, Stick(0, 0, 0));
   ASSERT_TRUE(lane.has_value() && lane->active != 0);
   EXPECT_NEAR(lane->message.omega_radps(), kMaxAngular, 1e-9);
   drv.snap_target_rad.reset();
@@ -1030,32 +893,20 @@ field_oriented = true
   // Manual rezero at yaw = pi/2 on Red alliance makes robot's current heading
   // driver-forward (+X in robot frame).
   drv.heading_override_rad = kQuarterTurnRad;
-  push(ds::Alliance::kRed, Stick(0, -1.0f, 0, 1));
-  lane = LatestTarget<drivetrain::ChassisTarget>(sim, "drivetrain", "teleop");
-  ASSERT_TRUE(lane.has_value() && lane->active != 0);
-  EXPECT_NEAR(lane->message.vx_mps(), kMaxLinear, 1e-9);
-  EXPECT_NEAR(lane->message.vy_mps(), 0.0, 1e-9);
+  expect_xy(push(ds::Alliance::kRed, Stick(0, -1.0f, 0, 1)), kMaxLinear, 0.0);
 
   // Explicit SyncFieldFrame() re-enables Blue-origin alliance flip on gyro
   // heading even without heading_override_rad.
   push(ds::Alliance::kRed, Stick(0, 0, 0));
   drv.heading_override_rad.reset();
   drv.drive_.SyncFieldFrame();
-  sim.publish(
-      drivetrain::topics::kState,
-      drivetrain::DrivetrainState{
-          0, true, true, true, 0, 0, 0, std::numbers::pi, {}, {}, {}, {}});
+  sim.publish(drivetrain::topics::kState, HeadingState(std::numbers::pi));
   push(ds::Alliance::kRed, Stick(0, 0, 0));
-  push(ds::Alliance::kRed, Stick(0, -1.0f, 0));
-  lane = LatestTarget<drivetrain::ChassisTarget>(sim, "drivetrain", "teleop");
-  ASSERT_TRUE(lane.has_value() && lane->active != 0);
-  EXPECT_NEAR(lane->message.vx_mps(), kMaxLinear, 1e-9);
-  EXPECT_NEAR(lane->message.vy_mps(), 0.0, 1e-9);
+  expect_xy(push(ds::Alliance::kRed, Stick(0, -1.0f, 0)), kMaxLinear, 0.0);
 
   // Non-finite heading_override_rad fails closed and releases the lane.
-  drv.heading_override_rad = std::numeric_limits<double>::quiet_NaN();
-  push(ds::Alliance::kRed, Stick(0, -1.0f, 0));
-  lane = LatestTarget<drivetrain::ChassisTarget>(sim, "drivetrain", "teleop");
+  drv.heading_override_rad = kNaN;
+  lane = push(ds::Alliance::kRed, Stick(0, -1.0f, 0));
   ASSERT_TRUE(lane.has_value());
   EXPECT_EQ(lane->active, 0);
 }

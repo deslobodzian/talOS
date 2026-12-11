@@ -135,6 +135,7 @@ cc_test(
         "//talOS/launcher:hardware_record",
         "//talOS/launcher:session",
         "//talOS/launcher:session_retention",
+        "//talOS/process:test_support",
         "//talOS/protocol",
         "//talOS/telemetry:frames",
         "@flatbuffers//:runtime_cc",

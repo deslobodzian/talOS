@@ -36,7 +36,7 @@
 #include <vector>
 
 #include "PhoenixBackend.h"
-#include "RioLog.h"
+#include "PhoenixTestSupport.h"
 #include "hardware/config.h"
 #include "hardware/gateway.h"
 #include "hardware/messages.h"
@@ -47,75 +47,22 @@ using namespace units::literals;
 
 namespace {
 
+using talos::rio::testing::AwaitAnswer;
+using talos::rio::testing::CapturedConsole;
+using talos::rio::testing::EnabledDs;
+using talos::rio::testing::MakeFxsMotorConfig;
+using talos::rio::testing::MakeMotorConfig;
+
 constexpr double kDegreesPerRot = 360.0;
 constexpr int kMaxWaitIterations = 200;
 constexpr int kMaxRestorePolls = 1000;
 constexpr units::millisecond_t kSignalWaitStep = 20_ms;
 
-void EnsureHal() {
-  static const bool once = [] {
-    HAL_Initialize(500, 0);
-    return true;
-  }();
-  (void)once;
-}
-
-struct EnabledDs {
-  EnabledDs() {
-    EnsureHal();
-    frc::sim::DriverStationSim::SetEnabled(true);
-    frc::sim::DriverStationSim::NotifyNewData();
-  }
-  ~EnabledDs() {
-    frc::sim::DriverStationSim::SetEnabled(false);
-    frc::sim::DriverStationSim::NotifyNewData();
-  }
-};
-
-struct CapturedConsole {
-  talos::rio::RioLog log{
-      [this](std::string_view line) { lines.emplace_back(line); }};
-  std::vector<std::string> lines;
-
-  bool ContainsAll(std::initializer_list<std::string_view> needles) const {
-    return std::any_of(lines.begin(), lines.end(), [&](const std::string& l) {
-      return std::all_of(
-          needles.begin(), needles.end(),
-          [&](std::string_view n) { return l.find(n) != std::string::npos; });
-    });
-  }
-};
-
-bool IsTransportTimeout(int status) {
-  using ctre::phoenix::StatusCode;
-  return status == StatusCode::TxFailed || status == StatusCode::RxTimeout ||
-         status == StatusCode::TxTimeout;
-}
-
-template <typename Request>
-ctre::phoenix::StatusCode AwaitAnswer(Request request) {
-  auto status = request();
-  for (int i = 0; IsTransportTimeout(status) && i < kMaxWaitIterations; ++i) {
-    status = request();
-  }
-  return status;
-}
-
-hw::MotorConfig BaseMotor(uint16_t id, const char* name, int can_id) {
-  hw::MotorConfig m;
-  m.id = id;
-  m.name = name;
-  m.can_id = can_id;
-  return m;
-}
-
-hw::MotorConfig BaseFxsMotor(
-    uint16_t id, const char* name, int can_id,
-    hw::MotorArrangement arrangement = hw::MotorArrangement::kMinionJst) {
-  hw::MotorConfig m = BaseMotor(id, name, can_id);
-  m.controller = hw::ControllerKind::kTalonFXS;
-  m.motor_arrangement = arrangement;
-  return m;
+template <typename Device, typename Cfg>
+void RefreshDeviceConfig(int can_id, Cfg& out) {
+  Device obs(can_id, ph::CANBus{"rio"});
+  ASSERT_TRUE(
+      AwaitAnswer([&] { return obs.GetConfigurator().Refresh(out); }).IsOK());
 }
 
 std::string ExpectedEnableFoc(bool enabled) {
@@ -208,6 +155,12 @@ class PhoenixBackendWave2 : public ::testing::Test {
     return hw::Backend::RestoreStatus::kPending;
   }
 
+  static void ExpectLedOff(PhoenixBackend& backend, std::size_t i = 0) {
+    EXPECT_EQ(AppliedControlName(LedDevice(backend, i)), "SolidColor");
+    EXPECT_EQ(AppliedControlInfo(LedDevice(backend, i)).at("Color"),
+              "RGBW(0, 0, 0, 0)");
+  }
+
   // Configures and ensures every configured device is ready and publishing
   // fresh status frames.
   static void ConfigureReady(PhoenixBackend& backend, const hw::Config& c) {
@@ -256,7 +209,8 @@ class PhoenixBackendWave2 : public ::testing::Test {
 TEST_F(PhoenixBackendWave2, TalonFxsConfigControlAndFocTorqueRefusal) {
   EnabledDs ds;
   hw::Config c;
-  auto m0 = BaseFxsMotor(1, "minion", 43, hw::MotorArrangement::kMinionJst);
+  auto m0 =
+      MakeFxsMotorConfig(1, "minion", 43, hw::MotorArrangement::kMinionJst);
   m0.inverted = true;
   m0.brake = false;
   m0.supply_limit_a = 35.0;
@@ -278,30 +232,37 @@ TEST_F(PhoenixBackendWave2, TalonFxsConfigControlAndFocTorqueRefusal) {
   m0.motor_type.value = hw::MotorType::kMinion;
   c.motors.push_back(m0);
 
-  auto m1 = BaseFxsMotor(2, "neo", 44, hw::MotorArrangement::kNeoJst);
-  m1.motor_type.value = hw::MotorType::kNeo;
-  c.motors.push_back(m1);
-
-  auto m2 = BaseFxsMotor(3, "brushed", 45, hw::MotorArrangement::kBrushedDc);
-  c.motors.push_back(m2);
-
-  auto m3 = BaseFxsMotor(4, "neo550", 46, hw::MotorArrangement::kNeo550Jst);
-  m3.motor_type.value = hw::MotorType::kNeo550;
-  c.motors.push_back(m3);
-
-  auto m4 = BaseFxsMotor(5, "vortex", 47, hw::MotorArrangement::kVortexJst);
-  m4.motor_type.value = hw::MotorType::kVortex;
-  c.motors.push_back(m4);
+  struct FxsSpec {
+    uint16_t id;
+    const char* name;
+    int can_id;
+    hw::MotorArrangement arr;
+    std::optional<hw::MotorType> motor_type;
+    ph::signals::MotorArrangementValue expected_arr;
+  };
+  const std::array<FxsSpec, 4> other_fxs{{
+      {2, "neo", 44, hw::MotorArrangement::kNeoJst, hw::MotorType::kNeo,
+       ph::signals::MotorArrangementValue::NEO_JST},
+      {3, "brushed", 45, hw::MotorArrangement::kBrushedDc, std::nullopt,
+       ph::signals::MotorArrangementValue::Brushed_DC},
+      {4, "neo550", 46, hw::MotorArrangement::kNeo550Jst,
+       hw::MotorType::kNeo550, ph::signals::MotorArrangementValue::NEO550_JST},
+      {5, "vortex", 47, hw::MotorArrangement::kVortexJst,
+       hw::MotorType::kVortex, ph::signals::MotorArrangementValue::VORTEX_JST},
+  }};
+  for (const auto& s : other_fxs) {
+    auto m = MakeFxsMotorConfig(s.id, s.name, s.can_id, s.arr);
+    if (s.motor_type) m.motor_type.value = *s.motor_type;
+    c.motors.push_back(m);
+  }
 
   PhoenixBackend backend(true);
   ConfigureReady(backend, c);
 
   // Verify TalonFXS config fields via a second handle on the same CAN ID.
-  ph::hardware::TalonFXS obs0(43, ph::CANBus{"rio"});
   ph::configs::TalonFXSConfiguration applied0;
-  ASSERT_TRUE(AwaitAnswer([&] {
-                return obs0.GetConfigurator().Refresh(applied0);
-              }).IsOK());
+  ASSERT_NO_FATAL_FAILURE(
+      (RefreshDeviceConfig<ph::hardware::TalonFXS>(43, applied0)));
   EXPECT_EQ(applied0.Commutation.MotorArrangement,
             ph::signals::MotorArrangementValue::Minion_JST);
   EXPECT_EQ(applied0.ExternalFeedback.ExternalFeedbackSensorSource,
@@ -326,20 +287,11 @@ TEST_F(PhoenixBackendWave2, TalonFxsConfigControlAndFocTorqueRefusal) {
             ph::signals::GravityTypeValue::Arm_Cosine);
   EXPECT_FALSE(applied0.Audio.BeepOnConfig);
 
-  const std::array<std::pair<int, ph::signals::MotorArrangementValue>, 4>
-      other_arrangements{{
-          {44, ph::signals::MotorArrangementValue::NEO_JST},
-          {45, ph::signals::MotorArrangementValue::Brushed_DC},
-          {46, ph::signals::MotorArrangementValue::NEO550_JST},
-          {47, ph::signals::MotorArrangementValue::VORTEX_JST},
-      }};
-  for (const auto& [can_id, expected_arr] : other_arrangements) {
-    ph::hardware::TalonFXS obs(can_id, ph::CANBus{"rio"});
+  for (const auto& s : other_fxs) {
     ph::configs::TalonFXSConfiguration applied;
-    ASSERT_TRUE(AwaitAnswer([&] {
-                  return obs.GetConfigurator().Refresh(applied);
-                }).IsOK());
-    EXPECT_EQ(applied.Commutation.MotorArrangement, expected_arr);
+    ASSERT_NO_FATAL_FAILURE(
+        (RefreshDeviceConfig<ph::hardware::TalonFXS>(s.can_id, applied)));
+    EXPECT_EQ(applied.Commutation.MotorArrangement, s.expected_arr);
   }
 
   // Voltage-family controls on TalonFXS always carry EnableFOC = false.
@@ -351,22 +303,15 @@ TEST_F(PhoenixBackendWave2, TalonFxsConfigControlAndFocTorqueRefusal) {
       hw::MotorRequest{4, hw::Mode::kVelocity, 0, 10.0, 0.0},
       hw::MotorRequest{5, hw::Mode::kPosition, 0, 1.0, 0.0},
   };
+  constexpr std::array<const char*, 5> kExpectedDriveNames{
+      "VoltageOut", "MotionMagicExpoVoltage", "DutyCycleOut", "VelocityVoltage",
+      "PositionVoltage"};
   ASSERT_TRUE(backend.Apply(drive_reqs));
-  EXPECT_EQ(AppliedControlName(FxsMotor(backend, 0)), "VoltageOut");
-  EXPECT_EQ(AppliedControlInfo(FxsMotor(backend, 0)).at("EnableFOC"),
-            foc_false);
-  EXPECT_EQ(AppliedControlName(FxsMotor(backend, 1)), "MotionMagicExpoVoltage");
-  EXPECT_EQ(AppliedControlInfo(FxsMotor(backend, 1)).at("EnableFOC"),
-            foc_false);
-  EXPECT_EQ(AppliedControlName(FxsMotor(backend, 2)), "DutyCycleOut");
-  EXPECT_EQ(AppliedControlInfo(FxsMotor(backend, 2)).at("EnableFOC"),
-            foc_false);
-  EXPECT_EQ(AppliedControlName(FxsMotor(backend, 3)), "VelocityVoltage");
-  EXPECT_EQ(AppliedControlInfo(FxsMotor(backend, 3)).at("EnableFOC"),
-            foc_false);
-  EXPECT_EQ(AppliedControlName(FxsMotor(backend, 4)), "PositionVoltage");
-  EXPECT_EQ(AppliedControlInfo(FxsMotor(backend, 4)).at("EnableFOC"),
-            foc_false);
+  for (std::size_t i = 0; i < drive_reqs.size(); ++i) {
+    EXPECT_EQ(AppliedControlName(FxsMotor(backend, i)), kExpectedDriveNames[i]);
+    EXPECT_EQ(AppliedControlInfo(FxsMotor(backend, i)).at("EnableFOC"),
+              foc_false);
+  }
 
   // Defense-in-depth: forcing foc or max_torque_current_a on TalonFXS or
   // sending any IsTorqueCurrentMode fails closed to NeutralOut.
@@ -409,14 +354,15 @@ TEST_F(PhoenixBackendWave2, FusedAndSyncCANcoderConfigProCheckAndIsolation) {
     c.sensors.push_back(
         hw::SensorConfig{11, "enc_fxs", hw::SensorKind::kCANcoder, 51, "rio"});
 
-    auto fx = BaseMotor(1, "steer_fx", 54);
+    auto fx = MakeMotorConfig(1, "steer_fx", 54);
     fx.feedback = fb;
     fx.feedback_sensor_id = 10;
     fx.rotor_to_sensor_ratio = 12.8;
     fx.sensor_to_mechanism_ratio = 1.0;
     c.motors.push_back(fx);
 
-    auto fxs = BaseFxsMotor(2, "steer_fxs", 44, hw::MotorArrangement::kNeoJst);
+    auto fxs =
+        MakeFxsMotorConfig(2, "steer_fxs", 44, hw::MotorArrangement::kNeoJst);
     fxs.feedback = fb;
     fxs.feedback_sensor_id = 11;
     fxs.rotor_to_sensor_ratio = 10.0;
@@ -434,11 +380,9 @@ TEST_F(PhoenixBackendWave2, FusedAndSyncCANcoderConfigProCheckAndIsolation) {
       ConfigureReady(backend, c);
       EXPECT_EQ(checked_indices.size(), 2u);
 
-      ph::hardware::TalonFX obs_fx(54, ph::CANBus{"rio"});
       ph::configs::TalonFXConfiguration fx_cfg;
-      ASSERT_TRUE(AwaitAnswer([&] {
-                    return obs_fx.GetConfigurator().Refresh(fx_cfg);
-                  }).IsOK());
+      ASSERT_NO_FATAL_FAILURE(
+          (RefreshDeviceConfig<ph::hardware::TalonFX>(54, fx_cfg)));
       const auto expected_fx_src =
           fb == hw::Feedback::kFusedCANcoder
               ? ph::signals::FeedbackSensorSourceValue::FusedCANcoder
@@ -447,11 +391,9 @@ TEST_F(PhoenixBackendWave2, FusedAndSyncCANcoderConfigProCheckAndIsolation) {
       EXPECT_EQ(fx_cfg.Feedback.FeedbackRemoteSensorID, 50);
       EXPECT_NEAR(fx_cfg.Feedback.RotorToSensorRatio.value(), 12.8, 1e-3);
 
-      ph::hardware::TalonFXS obs_fxs(44, ph::CANBus{"rio"});
       ph::configs::TalonFXSConfiguration fxs_cfg;
-      ASSERT_TRUE(AwaitAnswer([&] {
-                    return obs_fxs.GetConfigurator().Refresh(fxs_cfg);
-                  }).IsOK());
+      ASSERT_NO_FATAL_FAILURE(
+          (RefreshDeviceConfig<ph::hardware::TalonFXS>(44, fxs_cfg)));
       const auto expected_fxs_src =
           fb == hw::Feedback::kFusedCANcoder
               ? ph::signals::ExternalFeedbackSensorSourceValue::FusedCANcoder
@@ -488,17 +430,16 @@ TEST_F(PhoenixBackendWave2, FusedAndSyncCANcoderConfigProCheckAndIsolation) {
     // in UnavailableDevices, logged as check_pro_license).
     {
       CapturedConsole console;
-      PhoenixBackend backend(false, &console.log);
+      PhoenixBackend backend(false, console.log());
       SetProLicensed(backend, [](std::size_t idx) -> std::optional<bool> {
         return idx != 0;  // motor 0 unlicensed, motor 1 licensed
       });
       ASSERT_TRUE(backend.Configure(c));
-      console.log.Flush(1'000'000);
       ASSERT_TRUE(backend.last_config_error().has_value());
       EXPECT_EQ(backend.last_config_error()->operation, "check_pro_license");
       EXPECT_EQ(backend.last_config_error()->device_name, "steer_fx");
-      EXPECT_TRUE(
-          console.ContainsAll({"check_pro_license", "'steer_fx'", "Pro"}));
+      EXPECT_FALSE(
+          console.Lines({"check_pro_license", "'steer_fx'", "Pro"}).empty());
       const auto unavailable = backend.UnavailableDevices();
       EXPECT_EQ(std::find(unavailable.begin(), unavailable.end(), 1),
                 unavailable.end());
@@ -520,7 +461,8 @@ TEST_F(PhoenixBackendWave2, FusedAndSyncCANcoderConfigProCheckAndIsolation) {
     hw::Config c;
     c.sensors.push_back(
         hw::SensorConfig{11, "enc_fxs", hw::SensorKind::kCANcoder, 51, "rio"});
-    auto fxs = BaseFxsMotor(2, "steer_fxs", 44, hw::MotorArrangement::kNeoJst);
+    auto fxs =
+        MakeFxsMotorConfig(2, "steer_fxs", 44, hw::MotorArrangement::kNeoJst);
     fxs.feedback = hw::Feedback::kRemoteCANcoder;
     fxs.feedback_sensor_id = 11;
     c.motors.push_back(fxs);
@@ -534,11 +476,9 @@ TEST_F(PhoenixBackendWave2, FusedAndSyncCANcoderConfigProCheckAndIsolation) {
     ConfigureReady(backend, c);
     EXPECT_EQ(licence_checks, 0);
 
-    ph::hardware::TalonFXS obs_fxs(44, ph::CANBus{"rio"});
     ph::configs::TalonFXSConfiguration fxs_cfg;
-    ASSERT_TRUE(AwaitAnswer([&] {
-                  return obs_fxs.GetConfigurator().Refresh(fxs_cfg);
-                }).IsOK());
+    ASSERT_NO_FATAL_FAILURE(
+        (RefreshDeviceConfig<ph::hardware::TalonFXS>(44, fxs_cfg)));
     EXPECT_EQ(fxs_cfg.ExternalFeedback.ExternalFeedbackSensorSource,
               ph::signals::ExternalFeedbackSensorSourceValue::RemoteCANcoder);
     EXPECT_EQ(fxs_cfg.ExternalFeedback.FeedbackRemoteSensorID, 51);
@@ -549,7 +489,7 @@ TEST_F(PhoenixBackendWave2, FusedAndSyncCANcoderConfigProCheckAndIsolation) {
 TEST_F(PhoenixBackendWave2, ClosedLoopTorqueCurrentAndExpoApplyAndRefusals) {
   EnabledDs ds;
   hw::Config c;
-  auto pro = BaseMotor(1, "pro_axis", 48);
+  auto pro = MakeMotorConfig(1, "pro_axis", 48);
   pro.foc = true;
   pro.max_torque_current_a = 40.0;
   pro.stator_limit_a = 80.0;
@@ -557,7 +497,7 @@ TEST_F(PhoenixBackendWave2, ClosedLoopTorqueCurrentAndExpoApplyAndRefusals) {
   pro.motion_magic_expo_ka = 0.09;
   c.motors.push_back(pro);
 
-  auto non_foc = BaseMotor(2, "plain_axis", 49);
+  auto non_foc = MakeMotorConfig(2, "plain_axis", 49);
   non_foc.foc = false;
   non_foc.max_torque_current_a = 0.0;
   c.motors.push_back(non_foc);
@@ -566,11 +506,9 @@ TEST_F(PhoenixBackendWave2, ClosedLoopTorqueCurrentAndExpoApplyAndRefusals) {
   ConfigureReady(backend, c);
 
   // Verify TalonFX MotionMagicExpo_kV / kA were written to the device.
-  ph::hardware::TalonFX obs(48, ph::CANBus{"rio"});
   ph::configs::TalonFXConfiguration applied;
-  ASSERT_TRUE(AwaitAnswer([&] {
-                return obs.GetConfigurator().Refresh(applied);
-              }).IsOK());
+  ASSERT_NO_FATAL_FAILURE(
+      (RefreshDeviceConfig<ph::hardware::TalonFX>(48, applied)));
   EXPECT_NEAR(applied.MotionMagic.MotionMagicExpo_kV.value(), 0.18, 1e-3);
   EXPECT_NEAR(applied.MotionMagic.MotionMagicExpo_kA.value(), 0.09, 1e-3);
 
@@ -655,7 +593,7 @@ TEST_F(PhoenixBackendWave2, ClosedLoopTorqueCurrentAndExpoApplyAndRefusals) {
   // TorqueCurrentFOC mode.
   {
     CapturedConsole console;
-    PhoenixBackend unlicensed_backend(false, &console.log);
+    PhoenixBackend unlicensed_backend(false, console.log());
     SetProLicensed(unlicensed_backend,
                    [](std::size_t) -> std::optional<bool> { return false; });
     ASSERT_TRUE(unlicensed_backend.Configure(c));
@@ -736,14 +674,13 @@ TEST_F(PhoenixBackendWave2, CanRangeConfigSimReadbackAndResetRecovery) {
   c.sensors.push_back(range);
 
   CapturedConsole console;
-  PhoenixBackend backend(true, &console.log);
+  PhoenixBackend backend(true, console.log());
   ConfigureReady(backend, c);
 
   ph::hardware::CANrange observer(53, ph::CANBus{"rio"});
   ph::configs::CANrangeConfiguration applied;
-  ASSERT_TRUE(AwaitAnswer([&] {
-                return observer.GetConfigurator().Refresh(applied);
-              }).IsOK());
+  ASSERT_NO_FATAL_FAILURE(
+      (RefreshDeviceConfig<ph::hardware::CANrange>(53, applied)));
   EXPECT_EQ(applied.ToFParams.UpdateMode,
             ph::signals::UpdateModeValue::ShortRange100Hz);
   EXPECT_NEAR(applied.ProximityParams.ProximityThreshold.value(), 0.45, 1e-3);
@@ -790,9 +727,9 @@ TEST_F(PhoenixBackendWave2, CanRangeConfigSimReadbackAndResetRecovery) {
   ASSERT_TRUE(backend.PollDeviceResets(reset_ids));
   ASSERT_EQ(reset_ids.size(), 1u);
   EXPECT_EQ(reset_ids[0], 20u);
-  console.log.Flush(1'000'000);
-  EXPECT_TRUE(console.ContainsAll(
-      {"[phoenix] device reset detected: sensor intake_range"}));
+  EXPECT_FALSE(
+      console.Lines({"[phoenix] device reset detected: sensor intake_range"})
+          .empty());
 
   // Mutate CANrange config on the simulated device, then verify restore
   // re-applies our configured ProximityThreshold.
@@ -821,15 +758,14 @@ TEST_F(PhoenixBackendWave2, CandleConfigApplyOutputsAtomicNeutralAndRecovery) {
                                  hw::LedStripType::kRgbw, 0.75, 24});
 
   CapturedConsole console;
-  PhoenixBackend backend(true, &console.log);
+  PhoenixBackend backend(true, console.log());
   ConfigureReady(backend, c);
 
   // Verify CANdle configuration via observer.
   ph::hardware::CANdle observer(55, ph::CANBus{"rio"});
   ph::configs::CANdleConfiguration applied;
-  ASSERT_TRUE(AwaitAnswer([&] {
-                return observer.GetConfigurator().Refresh(applied);
-              }).IsOK());
+  ASSERT_NO_FATAL_FAILURE(
+      (RefreshDeviceConfig<ph::hardware::CANdle>(55, applied)));
   EXPECT_EQ(applied.LED.StripType, ph::signals::StripTypeValue::RGBW);
   EXPECT_NEAR(applied.LED.BrightnessScalar.value(), 0.75, 1e-3);
   EXPECT_EQ(applied.LED.LossOfSignalBehavior,
@@ -842,8 +778,8 @@ TEST_F(PhoenixBackendWave2, CandleConfigApplyOutputsAtomicNeutralAndRecovery) {
   EXPECT_TRUE(state.leds[0].valid);
 
   // Exercise all 7 LedMode values.
-  const std::array<hw::DigitalOutputRequest, 1> dio_on{{1, true}};
-  const std::array<hw::PwmRequest, 1> pwm_on{{2, hw::PwmMode::kPulse, 0.5}};
+  const std::array<hw::DigitalOutputRequest, 1> dio_on{{{1, true}}};
+  const std::array<hw::PwmRequest, 1> pwm_on{{{2, hw::PwmMode::kPulse, 0.5}}};
   const auto apply_led = [&](const hw::LedRequest& req) {
     ASSERT_TRUE(backend.ApplyOutputs(dio_on, pwm_on, std::array{req}));
   };
@@ -861,53 +797,45 @@ TEST_F(PhoenixBackendWave2, CandleConfigApplyOutputsAtomicNeutralAndRecovery) {
   apply_led(solid_req);
   EXPECT_EQ(AppliedControlName(LedDevice(backend, 0)), "EmptyAnimation");
 
-  apply_led(
-      hw::LedRequest{30, hw::LedMode::kStrobe, 255, 0, 0, 0, 0, 0, 8.0f, 255});
-  EXPECT_EQ(AppliedControlName(LedDevice(backend, 0)), "StrobeAnimation");
-
-  apply_led(
-      hw::LedRequest{30, hw::LedMode::kRainbow, 0, 0, 0, 0, 0, 32, 60.0f, 200});
-  EXPECT_EQ(AppliedControlName(LedDevice(backend, 0)), "RainbowAnimation");
-
-  apply_led(hw::LedRequest{30, hw::LedMode::kSingleFade, 0, 255, 0, 0, 0, 8,
-                           50.0f, 255});
-  EXPECT_EQ(AppliedControlName(LedDevice(backend, 0)), "SingleFadeAnimation");
-
-  apply_led(hw::LedRequest{30, hw::LedMode::kLarson, 0, 0, 255, 0, 8, 24, 30.0f,
-                           255});
-  EXPECT_EQ(AppliedControlName(LedDevice(backend, 0)), "LarsonAnimation");
-
-  apply_led(hw::LedRequest{30, hw::LedMode::kColorFlow, 255, 255, 0, 0, 0, 0,
-                           20.0f, 128});
-  EXPECT_EQ(AppliedControlName(LedDevice(backend, 0)), "ColorFlowAnimation");
+  const std::array<std::pair<hw::LedRequest, const char*>, 5> anim_cases{{
+      {{30, hw::LedMode::kStrobe, 255, 0, 0, 0, 0, 0, 8.0f, 255},
+       "StrobeAnimation"},
+      {{30, hw::LedMode::kRainbow, 0, 0, 0, 0, 0, 32, 60.0f, 200},
+       "RainbowAnimation"},
+      {{30, hw::LedMode::kSingleFade, 0, 255, 0, 0, 0, 8, 50.0f, 255},
+       "SingleFadeAnimation"},
+      {{30, hw::LedMode::kLarson, 0, 0, 255, 0, 8, 24, 30.0f, 255},
+       "LarsonAnimation"},
+      {{30, hw::LedMode::kColorFlow, 255, 255, 0, 0, 0, 0, 20.0f, 128},
+       "ColorFlowAnimation"},
+  }};
+  for (const auto& [req, expected_name] : anim_cases) {
+    apply_led(req);
+    EXPECT_EQ(AppliedControlName(LedDevice(backend, 0)), expected_name);
+  }
 
   // Explicit kOff clears animation slot 0 and blanks the strip.
   apply_led(hw::LedRequest{30, hw::LedMode::kOff});
-  EXPECT_EQ(AppliedControlName(LedDevice(backend, 0)), "SolidColor");
-  EXPECT_EQ(AppliedControlInfo(LedDevice(backend, 0)).at("Color"),
-            "RGBW(0, 0, 0, 0)");
+  ExpectLedOff(backend);
 
   // Out-of-bounds strip range and non-finite rate fail closed to kOff.
-  apply_led(hw::LedRequest{30, hw::LedMode::kColorFlow, 255, 255, 0, 0, 0, 0,
-                           20.0f, 128});
+  const hw::LedRequest color_flow_req = anim_cases.back().first;
+  apply_led(color_flow_req);
   EXPECT_EQ(AppliedControlName(LedDevice(backend, 0)), "ColorFlowAnimation");
   apply_led(hw::LedRequest{30, hw::LedMode::kStrobe, 255, 0, 0, 0, 0, 0,
                            std::numeric_limits<float>::quiet_NaN(), 255});
-  EXPECT_EQ(AppliedControlName(LedDevice(backend, 0)), "SolidColor");
-  EXPECT_EQ(AppliedControlInfo(LedDevice(backend, 0)).at("Color"),
-            "RGBW(0, 0, 0, 0)");
+  ExpectLedOff(backend);
 
   // Restore ColorFlowAnimation before verifying atomic mismatch refusal.
-  apply_led(hw::LedRequest{30, hw::LedMode::kColorFlow, 255, 255, 0, 0, 0, 0,
-                           20.0f, 128});
+  apply_led(color_flow_req);
   EXPECT_EQ(AppliedControlName(LedDevice(backend, 0)), "ColorFlowAnimation");
 
   // Atomic mismatch refusal: mismatched leds span size must return false
   // BEFORE mutating DIO, PWM, or LED.
   hw::State before_mismatch{};
   ASSERT_TRUE(backend.Read(before_mismatch));
-  const std::array<hw::DigitalOutputRequest, 1> dio_off{{1, false}};
-  const std::array<hw::PwmRequest, 1> pwm_off{{2, hw::PwmMode::kOff, 0.0}};
+  const std::array<hw::DigitalOutputRequest, 1> dio_off{{{1, false}}};
+  const std::array<hw::PwmRequest, 1> pwm_off{{{2, hw::PwmMode::kOff, 0.0}}};
   const std::array<hw::LedRequest, 2> two_leds{hw::LedRequest{30},
                                                hw::LedRequest{31}};
   EXPECT_FALSE(backend.ApplyOutputs(dio_off, pwm_off, {}));
@@ -922,18 +850,14 @@ TEST_F(PhoenixBackendWave2, CandleConfigApplyOutputsAtomicNeutralAndRecovery) {
 
   // Neutral() turns CANdle off (SolidColor black after EmptyAnimation(0)).
   backend.Neutral();
-  EXPECT_EQ(AppliedControlName(LedDevice(backend, 0)), "SolidColor");
-  EXPECT_EQ(AppliedControlInfo(LedDevice(backend, 0)).at("Color"),
-            "RGBW(0, 0, 0, 0)");
+  ExpectLedOff(backend);
 
   // WatchdogNeutral() also turns CANdle off directly from an active animation.
   apply_led(
       hw::LedRequest{30, hw::LedMode::kRainbow, 0, 0, 0, 0, 0, 0, 100.0f, 255});
   EXPECT_EQ(AppliedControlName(LedDevice(backend, 0)), "RainbowAnimation");
   EXPECT_TRUE(backend.WatchdogNeutral());
-  EXPECT_EQ(AppliedControlName(LedDevice(backend, 0)), "SolidColor");
-  EXPECT_EQ(AppliedControlInfo(LedDevice(backend, 0)).at("Color"),
-            "RGBW(0, 0, 0, 0)");
+  ExpectLedOff(backend);
 
   // Reset detection + recovery clears applied_leds_ cache and re-applies
   // config.
@@ -952,9 +876,9 @@ TEST_F(PhoenixBackendWave2, CandleConfigApplyOutputsAtomicNeutralAndRecovery) {
   ASSERT_TRUE(backend.PollDeviceResets(reset_ids));
   ASSERT_EQ(reset_ids.size(), 1u);
   EXPECT_EQ(reset_ids[0], 30u);
-  console.log.Flush(1'000'000);
-  EXPECT_TRUE(
-      console.ContainsAll({"[phoenix] device reset detected: led status_led"}));
+  EXPECT_FALSE(
+      console.Lines({"[phoenix] device reset detected: led status_led"})
+          .empty());
 
   ph::configs::CANdleConfiguration altered;
   altered.LED.BrightnessScalar = 0.25;
@@ -973,9 +897,8 @@ TEST_F(PhoenixBackendWave2, CandleConfigApplyOutputsAtomicNeutralAndRecovery) {
   EXPECT_TRUE(after.leds[0].valid);
 
   ph::configs::CANdleConfiguration restored;
-  ASSERT_TRUE(AwaitAnswer([&] {
-                return observer.GetConfigurator().Refresh(restored);
-              }).IsOK());
+  ASSERT_NO_FATAL_FAILURE(
+      (RefreshDeviceConfig<ph::hardware::CANdle>(55, restored)));
   EXPECT_NEAR(restored.LED.BrightnessScalar.value(), 0.75, 1e-3);
 
   // Because BeginRestoreAfterReset cleared the applied_leds_ cache, re-sending
@@ -997,10 +920,10 @@ TEST_F(PhoenixBackendWave2, FullCapacityTwentyMotorsAndTwoLeds) {
     const std::string name = "m_" + std::to_string(i);
     const int can_id =
         (i < 16) ? static_cast<int>(14 + i) : static_cast<int>(43 + (i - 16));
-    hw::MotorConfig m = (i < 16)
-                            ? BaseMotor(id, name.c_str(), can_id)
-                            : BaseFxsMotor(id, name.c_str(), can_id,
-                                           hw::MotorArrangement::kMinionJst);
+    hw::MotorConfig m =
+        (i < 16) ? MakeMotorConfig(id, name, can_id)
+                 : MakeFxsMotorConfig(id, name, can_id,
+                                      hw::MotorArrangement::kMinionJst);
     m.supply_limit_a = hw::kCeilingMaxSupplyCurrentA;
     m.stator_limit_a = hw::kCeilingMaxStatorCurrentA;
     m.max_velocity_rps = hw::kCeilingMaxVelocityRps;
@@ -1069,8 +992,6 @@ TEST_F(PhoenixBackendWave2, FullCapacityTwentyMotorsAndTwoLeds) {
 
   backend.Neutral();
   for (std::size_t i = 0; i < hw::kMaxLeds; ++i) {
-    EXPECT_EQ(AppliedControlName(LedDevice(backend, i)), "SolidColor");
-    EXPECT_EQ(AppliedControlInfo(LedDevice(backend, i)).at("Color"),
-              "RGBW(0, 0, 0, 0)");
+    ExpectLedOff(backend, i);
   }
 }

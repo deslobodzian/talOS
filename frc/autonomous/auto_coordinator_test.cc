@@ -25,6 +25,7 @@
 #include "autonomous/autonomous_message_generated.h"
 #include "autonomous/topics.h"
 #include "frc/autonomous/action.h"
+#include "frc/autonomous/autonomous_test_support.h"
 #include "frc/autonomous/drive_controller.h"
 #include "frc/autonomous/field_mirror.h"
 #include "frc/autonomous/match_session.h"
@@ -40,70 +41,24 @@
 #include "talOS/node/allocation_probe.h"
 #include "talOS/node/node.h"
 #include "talOS/node/testing.h"
+#include "talOS/process/test_support.h"
 
 namespace frc::autonomous {
 namespace {
 
 using namespace std::chrono_literals;
 namespace ds = talos::driver_station;
+using namespace frc::autonomous::testing;
+using talos::testing::ScopedTempDir;
+using talos::testing::ThrowsContaining;
 
-constexpr double kFieldLengthM = 16.0;
-constexpr double kFieldWidthM = 8.0;
-constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
-constexpr double kInf = std::numeric_limits<double>::infinity();
-constexpr talos::Duration kTickPeriod = 20ms;
-constexpr talos::Duration kCommandTimeout = 100ms;
-constexpr talos::Duration kSampleFreshBound = 140ms;
 constexpr mode_t kTestShmMode = S_IRUSR | S_IWUSR;
 
-class ScopedSessionDir {
- public:
-  ScopedSessionDir() {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    const std::string leaf =
-        std::string{info->test_suite_name()} + "_" + info->name();
-    path_ = std::filesystem::path{::testing::TempDir()} / leaf;
-    std::filesystem::remove_all(path_);
-    std::filesystem::create_directories(path_);
-  }
-
-  ~ScopedSessionDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path_, ec);
-  }
-
-  ScopedSessionDir(const ScopedSessionDir&) = delete;
-  ScopedSessionDir& operator=(const ScopedSessionDir&) = delete;
-
-  std::filesystem::path sub(std::string_view name) const {
-    const auto p = path_ / std::string{name};
-    std::filesystem::create_directories(p);
-    return p;
-  }
-
- private:
-  std::filesystem::path path_;
-};
-
-class ScopedShmObject {
- public:
-  ScopedShmObject() {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    object_ = "/autonomous/" + std::string{info->test_suite_name()} + "/" +
-              info->name();
-    UnlinkProgressShm(object_);
-  }
-
-  ~ScopedShmObject() { UnlinkProgressShm(object_); }
-
-  ScopedShmObject(const ScopedShmObject&) = delete;
-  ScopedShmObject& operator=(const ScopedShmObject&) = delete;
-
-  const std::string& name() const { return object_; }
-
- private:
-  std::string object_;
-};
+std::filesystem::path SubDir(const ScopedTempDir& root, std::string_view name) {
+  const auto p = root.file(name);
+  std::filesystem::create_directories(p);
+  return p;
+}
 
 void DamageProgressObject(
     std::string_view object_name,
@@ -122,38 +77,6 @@ void DamageProgressObject(
   ASSERT_NE(mem, MAP_FAILED);
   mutate(*static_cast<ProgressFile<MatchProgress>*>(mem));
   ::munmap(mem, sizeof(ProgressFile<MatchProgress>));
-}
-
-std::string MakeBaseToml(std::string_view extra_auto_toml = "",
-                         std::string_view extra_root_toml = "") {
-  return std::string{R"(
-[robot]
-period_us = 5000
-command_timeout_us = 100000
-[subsystems.mechanism.motors.actuator]
-can_id = 1
-max_velocity_rps = 80.0
-)"} + std::string{extra_root_toml} +
-         "\n[subsystems.autonomous]\nperiod_us = 20000\n" +
-         std::string{extra_auto_toml} + "\n";
-}
-
-void PublishPose(talos::testing::Sim& sim, double x_m = 2.0, double y_m = 2.0,
-                 double yaw_rad = 0.0, bool valid = true, bool localized = true,
-                 double vx_mps = 0.0, double vy_mps = 0.0,
-                 double omega_radps = 0.0,
-                 std::optional<talos::Time> sample_time = std::nullopt) {
-  sim.publish(
-      "/pose_estimator/state",
-      geometry::PoseEstimate{
-          static_cast<std::uint64_t>(sample_time.value_or(sim.now()).nanos()),
-          geometry::Pose2d{x_m, y_m, yaw_rad},
-          geometry::Twist2d{vx_mps, vy_mps, omega_radps},
-          valid,
-          localized,
-          0,
-          0,
-      });
 }
 
 // ============================================================================
@@ -222,41 +145,24 @@ bad_coord = -16.1
 
   // Routine helpers validate both common and per-routine keys.
   EXPECT_DOUBLE_EQ(RoutineParam(node, "alpha", "rate", 10.0, true), 25.0);
-  try {
-    (void)RoutineParam(node, "alpha", "bad_rate", 10.0, false);
-    FAIL();
-  } catch (const std::invalid_argument& err) {
-    EXPECT_NE(std::string{err.what()}.find("routine.alpha.bad_rate"),
-              std::string::npos);
-  }
-  try {
-    (void)RoutineParam(node, "alpha", "zero_double", 10.0, true);
-    FAIL();
-  } catch (const std::invalid_argument& err) {
-    EXPECT_NE(std::string{err.what()}.find("'zero_double'"), std::string::npos);
-  }
-  try {
-    (void)RoutineParam(node, "alpha", "bad_pos", 10.0, true);
-    FAIL();
-  } catch (const std::invalid_argument& err) {
-    EXPECT_NE(std::string{err.what()}.find("routine.alpha.bad_pos"),
-              std::string::npos);
-  }
-  try {
-    (void)RoutinePositiveIntParam(node, "alpha", "bad_int", 10);
-    FAIL();
-  } catch (const std::invalid_argument& err) {
-    EXPECT_NE(std::string{err.what()}.find("routine.alpha.bad_int"),
-              std::string::npos);
-  }
-  try {
-    (void)RoutineUsableCoordinate(node, "alpha", "bad_coord", 0.0,
-                                  kFieldLengthM);
-    FAIL();
-  } catch (const std::invalid_argument& err) {
-    EXPECT_NE(std::string{err.what()}.find("routine.alpha.bad_coord"),
-              std::string::npos);
-  }
+  EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+      [&] { (void)RoutineParam(node, "alpha", "bad_rate", 10.0, false); },
+      "routine.alpha.bad_rate"));
+  EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+      [&] { (void)RoutineParam(node, "alpha", "zero_double", 10.0, true); },
+      "'zero_double'"));
+  EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+      [&] { (void)RoutineParam(node, "alpha", "bad_pos", 10.0, true); },
+      "routine.alpha.bad_pos"));
+  EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+      [&] { (void)RoutinePositiveIntParam(node, "alpha", "bad_int", 10); },
+      "routine.alpha.bad_int"));
+  EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+      [&] {
+        (void)RoutineUsableCoordinate(node, "alpha", "bad_coord", 0.0,
+                                      kFieldLengthM);
+      },
+      "routine.alpha.bad_coord"));
 
   // Exact BadParameter message contract.
   try {
@@ -281,55 +187,38 @@ routine_ok = 50.0
   const talos::Node& node = probe.node;
   const auto config = talos::config::ParseRobotConfig(node.config_path());
 
-  // Absent subsystem -> nullopt.
   EXPECT_EQ(FindSubsystemMotorMaxVelocityRps(config, "nonexistent", "actuator",
                                              node.name()),
             std::nullopt);
 
-  // Configured subsystem + matching motor -> max_velocity_rps.
   const auto max_rps = FindSubsystemMotorMaxVelocityRps(
       config, "mechanism", "actuator", node.name());
   ASSERT_TRUE(max_rps.has_value());
   EXPECT_DOUBLE_EQ(*max_rps, 80.0);
 
-  // Configured subsystem with missing/renamed motor -> fail closed.
-  try {
-    (void)FindSubsystemMotorMaxVelocityRps(config, "mechanism", "renamed_motor",
-                                           node.name());
-    FAIL();
-  } catch (const std::invalid_argument& err) {
-    const std::string what = err.what();
-    EXPECT_NE(what.find("mechanism"), std::string::npos);
-    EXPECT_NE(what.find("renamed_motor"), std::string::npos);
-  }
+  EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+      [&] {
+        (void)FindSubsystemMotorMaxVelocityRps(config, "mechanism",
+                                               "renamed_motor", node.name());
+      },
+      {"mechanism", "renamed_motor"}));
 
   constexpr std::string_view kLimitLabel =
       "[subsystems.mechanism.motors.actuator] max_velocity_rps";
 
-  // Explicit common over limit fails naming key, value, label, and limit.
-  try {
-    (void)LoadBoundedRoutineVelocity(node, config, "alpha", "explicit_over",
-                                     60.0, max_rps, kLimitLabel);
-    FAIL();
-  } catch (const std::invalid_argument& err) {
-    const std::string what = err.what();
-    EXPECT_NE(what.find("explicit_over"), std::string::npos);
-    EXPECT_NE(what.find("95"), std::string::npos);
-    EXPECT_NE(what.find("max_velocity_rps"), std::string::npos);
-    EXPECT_NE(what.find("80"), std::string::npos);
-  }
+  EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+      [&] {
+        (void)LoadBoundedRoutineVelocity(node, config, "alpha", "explicit_over",
+                                         60.0, max_rps, kLimitLabel);
+      },
+      {"explicit_over", "95", "max_velocity_rps", "80"}));
 
-  // Explicit per-routine over limit fails naming routine.<name>.<key>.
-  try {
-    (void)LoadBoundedRoutineVelocity(node, config, "alpha", "routine_over",
-                                     60.0, max_rps, kLimitLabel);
-    FAIL();
-  } catch (const std::invalid_argument& err) {
-    const std::string what = err.what();
-    EXPECT_NE(what.find("routine.alpha.routine_over"), std::string::npos);
-    EXPECT_NE(what.find("-85"), std::string::npos);
-    EXPECT_NE(what.find("80"), std::string::npos);
-  }
+  EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+      [&] {
+        (void)LoadBoundedRoutineVelocity(node, config, "alpha", "routine_over",
+                                         60.0, max_rps, kLimitLabel);
+      },
+      {"routine.alpha.routine_over", "-85", "80"}));
 
   // Implicit default above limit clamps and reports out_clamped_default = true.
   bool clamped = false;
@@ -815,13 +704,8 @@ TEST(AutoCoordinatorTest, BadConfigFailsConstructionNamingExactKey) {
   for (const auto& row : cases) {
     SCOPED_TRACE(row.auto_toml);
     auto sim = talos::testing::Sim::FromToml(MakeBaseToml(row.auto_toml));
-    try {
-      sim.add<TestAutoNode>("autonomous");
-      ADD_FAILURE() << "constructed";
-    } catch (const std::invalid_argument& err) {
-      EXPECT_NE(std::string{err.what()}.find(row.key), std::string::npos)
-          << err.what();
-    }
+    EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+        [&] { sim.add<TestAutoNode>("autonomous"); }, row.key));
   }
 }
 
@@ -1105,7 +989,7 @@ steps = []
 // REQ-SAFE-31
 TEST(AutoCoordinatorTest,
      WriteAheadPersistenceResumesMidActionAndCorruptOrMismatchHoldsForMatch) {
-  ScopedSessionDir sessions;
+  ScopedTempDir sessions;
   ScopedShmObject shm;
   const std::string toml = MakeBaseToml(R"(
 routines = ["timed_then_drive"]
@@ -1127,7 +1011,7 @@ steps = [
   // write-ahead = 140 ms persisted) and exits mid-step.
   {
     auto sim1 = talos::testing::Sim::FromToml(toml);
-    sim1.set_session_dir(sessions.sub("life1"));
+    sim1.set_session_dir(SubDir(sessions, "life1"));
     ScopedTestAutoConfig cfg_guard{
         TestAutoConfig{.progress_object = shm.name()}};
     auto& n1 = sim1.add<TestAutoNode>("autonomous");
@@ -1149,7 +1033,7 @@ steps = [
 
     // Verify write-ahead: SHM record is already persisted with armed == 1 and
     // user_elapsed_ns >= 140 ms before Life 1 shuts down.
-    ProgressStore<MatchProgress> reader{sessions.sub("reader"), shm.name()};
+    ProgressStore<MatchProgress> reader{SubDir(sessions, "reader"), shm.name()};
     const auto saved = reader.Load();
     ASSERT_TRUE(saved.has_value());
     EXPECT_EQ(saved->armed, 1u);
@@ -1162,7 +1046,7 @@ steps = [
   // persisted credit, so it finishes FEED in <= 9 ticks rather than 15.
   {
     auto sim2 = talos::testing::Sim::FromToml(toml);
-    sim2.set_session_dir(sessions.sub("life2"));
+    sim2.set_session_dir(SubDir(sessions, "life2"));
     ScopedTestAutoConfig cfg_guard{
         TestAutoConfig{.progress_object = shm.name()}};
     auto& n2 = sim2.add<TestAutoNode>("autonomous");
@@ -1202,7 +1086,7 @@ default_routine = "other_routine"
 steps = ["do wait_ready"]
 )");
     auto sim_sig = talos::testing::Sim::FromToml(changed_toml);
-    sim_sig.set_session_dir(sessions.sub("life_sig"));
+    sim_sig.set_session_dir(SubDir(sessions, "life_sig"));
     ScopedTestAutoConfig cfg_guard{
         TestAutoConfig{.progress_object = shm.name()}};
     auto& n_sig = sim_sig.add<TestAutoNode>("autonomous");
@@ -1222,7 +1106,7 @@ steps = ["do wait_ready"]
   });
   {
     auto sim3 = talos::testing::Sim::FromToml(toml);
-    sim3.set_session_dir(sessions.sub("life3"));
+    sim3.set_session_dir(SubDir(sessions, "life3"));
     ScopedTestAutoConfig cfg_guard{
         TestAutoConfig{.progress_object = shm.name()}};
     auto& n3 = sim3.add<TestAutoNode>("autonomous");
@@ -1256,7 +1140,7 @@ steps = ["do wait_ready"]
 // REQ-SAFE-31
 TEST(AutoCoordinatorTest,
      UnarmedAndStaleBootRecordsStayInhibitedUntilDisabled) {
-  ScopedSessionDir sessions;
+  ScopedTempDir sessions;
   ScopedShmObject shm;
   const std::string toml = MakeBaseToml(R"(
 routines = ["simple"]
@@ -1268,7 +1152,7 @@ steps = ["do wait_ready"]
   // Write an unarmed record (armed == 0) by running disabled.
   {
     auto sim1 = talos::testing::Sim::FromToml(toml);
-    sim1.set_session_dir(sessions.sub("unarmed1"));
+    sim1.set_session_dir(SubDir(sessions, "unarmed1"));
     ScopedTestAutoConfig cfg_guard{
         TestAutoConfig{.progress_object = shm.name()}};
     sim1.add<TestAutoNode>("autonomous");
@@ -1278,7 +1162,7 @@ steps = ["do wait_ready"]
   }
   {
     auto sim2 = talos::testing::Sim::FromToml(toml);
-    sim2.set_session_dir(sessions.sub("unarmed2"));
+    sim2.set_session_dir(SubDir(sessions, "unarmed2"));
     ScopedTestAutoConfig cfg_guard{
         TestAutoConfig{.progress_object = shm.name()}};
     auto& n2 = sim2.add<TestAutoNode>("autonomous");
@@ -1295,7 +1179,7 @@ steps = ["do wait_ready"]
   // Write an armed record, then rewrite boot_id to simulate a prior OS boot.
   {
     auto sim3 = talos::testing::Sim::FromToml(toml);
-    sim3.set_session_dir(sessions.sub("boot1"));
+    sim3.set_session_dir(SubDir(sessions, "boot1"));
     ScopedTestAutoConfig cfg_guard{
         TestAutoConfig{.progress_object = shm.name()}};
     sim3.add<TestAutoNode>("autonomous");
@@ -1316,7 +1200,7 @@ steps = ["do wait_ready"]
   });
   {
     auto sim4 = talos::testing::Sim::FromToml(toml);
-    sim4.set_session_dir(sessions.sub("boot2"));
+    sim4.set_session_dir(SubDir(sessions, "boot2"));
     ScopedTestAutoConfig cfg_guard{
         TestAutoConfig{.progress_object = shm.name()}};
     auto& n4 = sim4.add<TestAutoNode>("autonomous");

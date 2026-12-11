@@ -30,6 +30,55 @@ namespace {
 
 using testing::FixturePath;
 
+constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+constexpr std::string_view kTwoWps =
+    R"("waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}])";
+
+std::string DocWith(std::string_view extra = "") {
+  std::string out = R"({"version":1,)";
+  out += kTwoWps;
+  if (!extra.empty()) {
+    out += ',';
+    out += extra;
+  }
+  out += '}';
+  return out;
+}
+
+std::vector<SpatialWaypoint> TwoWaypoints(double x2 = 2.0) {
+  return {{.x_m = 0.0, .y_m = 0.0, .yaw_rad = 0.0},
+          {.x_m = x2, .y_m = 0.0, .yaw_rad = 0.0}};
+}
+
+SwerveDynamicModel MakeKrakenModel(double mass_kg, double moi, double cg_h) {
+  SwerveDynamicModel model;
+  model.mass_kg = mass_kg;
+  model.moment_of_inertia_kg_m2 = moi;
+  model.traction_coefficient = 1.1;
+  model.cg_height_m = cg_h;
+  model.drive_motor = DriveMotorSpec::KrakenX60(6.75, 80.0, 40.0, 12.0, 0.0);
+  model.battery = {12.6, 0.018, 4.0, 6.75, 0.0};
+  model.Validate();
+  return model;
+}
+
+void ExpectTracksTrajectory(const Trajectory& traj, const SpatialPath& path,
+                            double max_pos_err_m,
+                            double max_hdg_err_rad = -1.0) {
+  double s_hint = 0.0;
+  const double total_t = traj.total_time_s();
+  for (int i = 0; i <= 40; ++i) {
+    const TrajectorySample ts = traj.sample(total_t * i / 40.0);
+    s_hint = path.project(ts.x_m, ts.y_m, s_hint, 0.5, 2.0);
+    const SpatialSample ss = path.sample(s_hint);
+    EXPECT_LT(std::hypot(ss.x_m - ts.x_m, ss.y_m - ts.y_m), max_pos_err_m);
+    if (max_hdg_err_rad > 0.0) {
+      EXPECT_LT(std::abs(WrapAngle(ss.heading_rad - ts.heading_rad)),
+                max_hdg_err_rad);
+    }
+  }
+}
+
 // Guards: spline smoothness, exact arc-length parameterization (unit tangent
 // speed), explicit tangent_rad adherence, continuous heading unwrapping across
 // +-pi, zone corridor/speed tightening, and 1D forward-backward speed hints
@@ -118,8 +167,7 @@ TEST(SpatialPathTest, SplineSmoothnessArcLengthAndSpeedHints) {
   // Sample clamping on out-of-range and NaN inputs.
   EXPECT_DOUBLE_EQ(path.sample(-1.0).s_m, 0.0);
   EXPECT_DOUBLE_EQ(path.sample(total_len + 10.0).s_m, total_len);
-  EXPECT_DOUBLE_EQ(path.sample(std::numeric_limits<double>::quiet_NaN()).s_m,
-                   0.0);
+  EXPECT_DOUBLE_EQ(path.sample(kNaN).s_m, 0.0);
 }
 
 // Guards: FromTrajectory preserves Choreo path geometry, curvature, continuous
@@ -221,14 +269,11 @@ TEST(SpatialPathTest, JsonLoaderValidAndFailClosedErrors) {
   EXPECT_NEAR(ok.path.sample(2.0).corridor_m, 0.12, 1e-9);
 
   // Fail-closed error cases.
-  const std::vector<std::pair<std::string_view, std::string_view>> bad_cases{
+  const std::vector<std::pair<std::string_view, std::string>> bad_cases{
       {"bad json", "{not json"},
-      {"missing version",
-       R"({"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":1,"y_m":0,"yaw_rad":0}]})"},
-      {"wrong version 2",
-       R"({"version":2,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":1,"y_m":0,"yaw_rad":0}]})"},
-      {"fractional version",
-       R"({"version":1.5,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":1,"y_m":0,"yaw_rad":0}]})"},
+      {"missing version", "{" + std::string{kTwoWps} + "}"},
+      {"wrong version 2", R"({"version":2,)" + std::string{kTwoWps} + "}"},
+      {"fractional version", R"({"version":1.5,)" + std::string{kTwoWps} + "}"},
       {"one waypoint",
        R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0}]})"},
       {"coord out of range",
@@ -236,31 +281,28 @@ TEST(SpatialPathTest, JsonLoaderValidAndFailClosedErrors) {
       {"negative corridor",
        R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"corridor_m":-0.1},{"x_m":1,"y_m":0,"yaw_rad":0}]})"},
       {"multiple marker position keys",
-       R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"markers":[{"name":"dup","at_s_m":0.5,"at_frac":0.5}]})"},
-      {"no marker position key",
-       R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"markers":[{"name":"none"}]})"},
+       DocWith(R"("markers":[{"name":"dup","at_s_m":0.5,"at_frac":0.5}])")},
+      {"no marker position key", DocWith(R"("markers":[{"name":"none"}])")},
       {"duplicate zone start keys",
-       R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"zones":[{"s_start_m":0,"s_start_frac":0,"s_end_m":1}]})"},
+       DocWith(R"("zones":[{"s_start_m":0,"s_start_frac":0,"s_end_m":1}])")},
       {"unknown waypoint key",
        R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"bogus":1},{"x_m":2,"y_m":0,"yaw_rad":0}]})"},
       {"non-positive obstacle radius",
-       R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"obstacles":[{"x_m":1,"y_m":0,"radius_m":0}]})"},
-      {"duplicate top-level key",
-       R"({"version":1,"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}]})"},
+       DocWith(R"("obstacles":[{"x_m":1,"y_m":0,"radius_m":0}])")},
+      {"duplicate top-level key", DocWith(R"("version":1)")},
       {"duplicate nested waypoint key",
        R"({"version":1,"waypoints":[{"x_m":0,"x_m":1,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}]})"},
       {"corridor below minimum bound",
        R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"corridor_m":1e-6},{"x_m":2,"y_m":0,"yaw_rad":0}]})"},
-      {"speed above maximum bound",
-       R"({"version":1,"default_max_speed_mps":1e7,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}]})"},
+      {"speed above maximum bound", DocWith(R"("default_max_speed_mps":1e7)")},
       {"angle above maximum bound",
        R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":1e7},{"x_m":2,"y_m":0,"yaw_rad":0}]})"},
       {"radius below minimum bound",
-       R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"obstacles":[{"x_m":1,"y_m":0,"radius_m":1e-6}]})"},
+       DocWith(R"("obstacles":[{"x_m":1,"y_m":0,"radius_m":1e-6}])")},
       {"sample_spacing_m below 5 mm floor",
-       R"({"version":1,"sample_spacing_m":0.00002,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}]})"},
+       DocWith(R"("sample_spacing_m":0.00002)")},
       {"sample_spacing_m just below 5 mm floor",
-       R"({"version":1,"sample_spacing_m":0.0049,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}]})"},
+       DocWith(R"("sample_spacing_m":0.0049)")},
   };
   for (const auto& [label, doc] : bad_cases) {
     SCOPED_TRACE(label);
@@ -280,30 +322,23 @@ TEST(SpatialPathTest, JsonLoaderValidAndFailClosedErrors) {
   // Enforce kMinSampleSpacing_m (0.005 m) in FromWaypoints, FromSpec, and
   // ParseSpatialPathSpec so project()'s 2 m window stays bounded <= 400
   // segments (RULES.md 3).
-  const std::vector<SpatialWaypoint> two_wps{
-      {.x_m = 0.0, .y_m = 0.0, .yaw_rad = 0.0},
-      {.x_m = 2.0, .y_m = 0.0, .yaw_rad = 0.0},
-  };
-  EXPECT_THROW(
-      (void)SpatialPath::FromWaypoints(two_wps, {}, {}, {}, {}, 0.00002),
-      std::invalid_argument);
-  EXPECT_THROW(
-      (void)SpatialPath::FromWaypoints(two_wps, {}, {}, {}, {}, 0.0049),
-      std::invalid_argument);
+  const auto two_wps = TwoWaypoints();
+  for (const double bad_spacing : {0.00002, 0.0049}) {
+    EXPECT_THROW(
+        (void)SpatialPath::FromWaypoints(two_wps, {}, {}, {}, {}, bad_spacing),
+        std::invalid_argument);
+  }
   EXPECT_NO_THROW((void)SpatialPath::FromWaypoints(two_wps, {}, {}, {}, {},
                                                    kMinSampleSpacing_m));
   SpatialPathSpec fine_spec;
   fine_spec.sample_spacing_m = 0.00002;
-  fine_spec.waypoints = {
-      {.x_m = 0.0, .y_m = 0.0, .yaw_rad = 0.0},
-      {.x_m = 2.0, .y_m = 0.0, .yaw_rad = 0.0},
-  };
+  fine_spec.waypoints = {{.x_m = 0.0, .y_m = 0.0, .yaw_rad = 0.0},
+                         {.x_m = 2.0, .y_m = 0.0, .yaw_rad = 0.0}};
   EXPECT_THROW((void)SpatialPath::FromSpec(fine_spec), std::invalid_argument);
   fine_spec.sample_spacing_m = kMinSampleSpacing_m;
   EXPECT_NO_THROW((void)SpatialPath::FromSpec(fine_spec));
-  EXPECT_TRUE(ParseSpatialPathSpec(
-      R"({"version":1,"sample_spacing_m":0.005,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
-      "min_spacing.path.json"));
+  EXPECT_TRUE(ParseSpatialPathSpec(DocWith(R"("sample_spacing_m":0.005)"),
+                                   "min_spacing.path.json"));
 }
 
 // Guards: AllianceFlip::kRotate preserves curvature and double-flips to the
@@ -467,7 +502,7 @@ TEST(SpatialPathTest, EventCursorFiresStartMidAndEndExactlyOnce) {
   EXPECT_EQ(fired[2], "mid_a");
 
   // NaN does nothing; reaching s = L fires the end marker.
-  cursor.advance(std::numeric_limits<double>::quiet_NaN(), collect);
+  cursor.advance(kNaN, collect);
   EXPECT_EQ(fired.size(), 3U);
   cursor.advance(path.total_length_m(), collect);
   ASSERT_EQ(fired.size(), 4U);
@@ -656,14 +691,7 @@ TEST(SpatialPathTest, EvaluateSpatialPathComputesWheelGripVoltageAndClearance) {
                                   .max_linear_accel_mps2 = 9.0,
                                   .max_centripetal_accel_mps2 = 9.0});
 
-  SwerveDynamicModel model;
-  model.mass_kg = 60.0;
-  model.moment_of_inertia_kg_m2 = 6.0;
-  model.traction_coefficient = 1.1;
-  model.cg_height_m = 0.25;
-  model.drive_motor = DriveMotorSpec::KrakenX60(6.75, 80.0, 40.0, 12.0, 0.0);
-  model.battery = {12.6, 0.018, 4.0, 6.75, 0.0};
-  model.Validate();
+  const SwerveDynamicModel model = MakeKrakenModel(60.0, 6.0, 0.25);
 
   const SpatialPathEvaluation eval = EvaluateSpatialPath(path, model);
   EXPECT_GT(eval.duration_s, 1.0);
@@ -727,20 +755,15 @@ TEST(SpatialPathTest, MonotonicGenerationIdAcrossAllConstructors) {
   const SpatialPath empty;
   EXPECT_EQ(empty.id(), 0U);
 
-  const std::vector<SpatialWaypoint> wps{
-      {.x_m = 0.0, .y_m = 0.0, .yaw_rad = 0.0},
-      {.x_m = 2.0, .y_m = 0.0, .yaw_rad = 0.0},
-  };
+  const auto wps = TwoWaypoints();
   const SpatialPath p1 = SpatialPath::FromWaypoints(wps);
   const SpatialPath p2 = SpatialPath::FromWaypoints(wps);
   EXPECT_GT(p1.id(), 0U);
   EXPECT_GT(p2.id(), p1.id());
 
   SpatialPathSpec spec;
-  spec.waypoints = {
-      {.x_m = 0.0, .y_m = 0.0, .yaw_rad = 0.0},
-      {.x_m = 2.0, .y_m = 0.0, .yaw_rad = 0.0},
-  };
+  spec.waypoints = {{.x_m = 0.0, .y_m = 0.0, .yaw_rad = 0.0},
+                    {.x_m = 2.0, .y_m = 0.0, .yaw_rad = 0.0}};
   const SpatialPath p3 = SpatialPath::FromSpec(spec);
   EXPECT_GT(p3.id(), p2.id());
 
@@ -842,12 +865,13 @@ TEST(SpatialPathTest,
   // 2. Duplicate keys across all object levels (including Unicode-escaped
   // keys).
   const std::vector<std::string> duplicate_key_docs{
-      R"({"version":1,"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
-      R"({"version":1,"ver\u0073ion":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
+      DocWith(R"("version":1)"),
+      DocWith(R"("ver\u0073ion":1)"),
       R"({"version":1,"waypoints":[{"x_m":0,"x\u005fm":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
-      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"zones":[{"s_start_m":0,"s_start_m":0.1,"s_end_m":1}]})",
-      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"obstacles":[{"x_m":1,"y_m":0,"radius_m":0.3,"radius_m":0.4}]})",
-      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"events":[{"name":"a","name":"b","s_m":0.5}]})",
+      DocWith(R"("zones":[{"s_start_m":0,"s_start_m":0.1,"s_end_m":1}])"),
+      DocWith(
+          R"("obstacles":[{"x_m":1,"y_m":0,"radius_m":0.3,"radius_m":0.4}])"),
+      DocWith(R"("events":[{"name":"a","name":"b","s_m":0.5}])"),
       R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"provenance":{"source":"a","source":"b","timestamp_iso":"","pose_std_m":0}},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
   };
   for (const std::string& doc : duplicate_key_docs) {
@@ -882,40 +906,32 @@ TEST(SpatialPathTest,
       "{}",
   };
   for (const std::string& num : extreme_nums) {
-    check_input(
-        R"({"version":1,"default_max_speed_mps":)" + num +
-            R"(,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
-        /*must_reject=*/true, "extreme_speed_" + num);
-    check_input(
-        R"({"version":1,"waypoints":[{"x_m":)" + num +
-            R"(,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
-        // Note: 1e-324 and 9.99e-6 are valid coordinates near 0, so only
-        // require rejection when not one of those two tiny finite coordinates.
-        /*must_reject=*/(num != "1e-324" && num != "9.99e-6"),
-        "extreme_coord_" + num);
-    check_input(
-        R"({"version":)" + num +
-            R"(,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
-        /*must_reject=*/true, "extreme_version_" + num);
+    check_input(DocWith(R"("default_max_speed_mps":)" + num),
+                /*must_reject=*/true, "extreme_speed_" + num);
+    check_input(R"({"version":1,"waypoints":[{"x_m":)" + num +
+                    R"(,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
+                // Note: 1e-324 and 9.99e-6 are valid coordinates near 0.
+                /*must_reject=*/(num != "1e-324" && num != "9.99e-6"),
+                "extreme_coord_" + num);
+    check_input(R"({"version":)" + num + "," + std::string{kTwoWps} + "}",
+                /*must_reject=*/true, "extreme_version_" + num);
   }
 
   // 4. Unicode, control characters, NUL bytes, lone surrogates, and long keys.
   const std::string long_key(500U, 'k');
-  const std::string kTwoWpsTail =
-      R"(,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}]})";
   const std::vector<std::string> unicode_and_schema_docs{
       std::string("\0", 1),
       std::string("{\"version\":1,\0\"waypoints\":[]}", 29),
-      std::string("{\"version\":1,\"name\":\"\x01\x02\x1f\"") + kTwoWpsTail,
-      std::string("{\"version\":1,\"name\":\"\\uD800\"") + kTwoWpsTail,
-      std::string("{\"version\":1,\"name\":\"\xff\xfe\xfd\"") + kTwoWpsTail,
-      "{\"version\":1,\"" + long_key + "\":1" + kTwoWpsTail,
+      DocWith(std::string("\"name\":\"\x01\x02\x1f\"")),
+      DocWith(R"("name":"\uD800")"),
+      DocWith(std::string("\"name\":\"\xff\xfe\xfd\"")),
+      DocWith("\"" + long_key + "\":1"),
       R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":0,"y_m":0,"yaw_rad":0}]})",
-      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"markers":[],"events":[]})",
-      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"zones":[{"s_start_m":1.0,"s_end_m":1.0}]})",
-      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"zones":[{"s_start_m":0.5,"s_end_m":5.0}]})",
-      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"events":[{"name":"","s_m":0.5}]})",
-      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"events":[{"name":"bad","s_m":5.0}]})",
+      DocWith(R"("markers":[],"events":[])"),
+      DocWith(R"("zones":[{"s_start_m":1.0,"s_end_m":1.0}])"),
+      DocWith(R"("zones":[{"s_start_m":0.5,"s_end_m":5.0}])"),
+      DocWith(R"("events":[{"name":"","s_m":0.5}])"),
+      DocWith(R"("events":[{"name":"bad","s_m":5.0}])"),
       R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"stop":"true"},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
       R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"provenance":{"source":"","timestamp_iso":"t","pose_std_m":0}},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
       R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"provenance":{"source":"s","timestamp_iso":123,"pose_std_m":0}},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
@@ -1084,48 +1100,34 @@ TEST(SpatialPathTest, PreservesEventActionsAndStopDwellsAcrossFlipAndCursor) {
   }
 
   // Fail closed on stop_dwell_s > 0 without stop=true and on invalid actions.
-  const std::vector<std::string_view> bad_docs{
+  const std::vector<std::string> bad_docs{
       R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"stop_dwell_s":0.2},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
       R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"stop":false,"stop_dwell_s":0.1},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
-      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"events":[{"name":"e","s_m":0.5,"action":"mpcc other"}]})",
-      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"events":[{"name":"e","s_m":0.5,"action":"wait 0.5"}]})",
-      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"events":[{"name":"e","s_m":0.5,"action":"parallel do a & do b"}]})",
-      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"events":[{"name":"e","s_m":0.5,"action":"   "}]})",
-      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"events":[{"name":"e","s_m":0.5,"action":"-bad"}]})",
+      DocWith(R"("events":[{"name":"e","s_m":0.5,"action":"mpcc other"}])"),
+      DocWith(R"("events":[{"name":"e","s_m":0.5,"action":"wait 0.5"}])"),
+      DocWith(
+          R"("events":[{"name":"e","s_m":0.5,"action":"parallel do a & do b"}])"),
+      DocWith(R"("events":[{"name":"e","s_m":0.5,"action":"   "}])"),
+      DocWith(R"("events":[{"name":"e","s_m":0.5,"action":"-bad"}])"),
   };
-  for (const std::string_view bad : bad_docs) {
+  for (const std::string& bad : bad_docs) {
     EXPECT_FALSE(ParseSpatialPathSpec(bad, "bad.path.json")) << bad;
   }
 
   // Direct C++ FromWaypoints validation matches JSON validation.
-  const std::vector<SpatialWaypoint> dwell_without_stop{
-      {.x_m = 0.0,
-       .y_m = 0.0,
-       .yaw_rad = 0.0,
-       .stop = false,
-       .stop_dwell_s = 0.1},
-      {.x_m = 2.0, .y_m = 0.0, .yaw_rad = 0.0},
-  };
-  EXPECT_THROW((void)SpatialPath::FromWaypoints(dwell_without_stop),
+  auto bad_wps = TwoWaypoints();
+  bad_wps[0].stop = false;
+  bad_wps[0].stop_dwell_s = 0.1;
+  EXPECT_THROW((void)SpatialPath::FromWaypoints(bad_wps),
                std::invalid_argument);
-  const std::vector<SpatialWaypoint> neg_dwell{
-      {.x_m = 0.0,
-       .y_m = 0.0,
-       .yaw_rad = 0.0,
-       .stop = true,
-       .stop_dwell_s = -0.1},
-      {.x_m = 2.0, .y_m = 0.0, .yaw_rad = 0.0},
-  };
-  EXPECT_THROW((void)SpatialPath::FromWaypoints(neg_dwell),
+  bad_wps[0].stop = true;
+  bad_wps[0].stop_dwell_s = -0.1;
+  EXPECT_THROW((void)SpatialPath::FromWaypoints(bad_wps),
                std::invalid_argument);
-  const std::vector<SpatialWaypoint> good_wps{
-      {.x_m = 0.0, .y_m = 0.0, .yaw_rad = 0.0},
-      {.x_m = 2.0, .y_m = 0.0, .yaw_rad = 0.0},
-  };
-  const std::vector<SpatialEventMarker> bad_marker{
-      {.name = "bad", .s_m = 1.0, .action = "mpcc other"},
-  };
-  EXPECT_THROW((void)SpatialPath::FromWaypoints(good_wps, {}, {}, bad_marker),
+  EXPECT_THROW((void)SpatialPath::FromWaypoints(
+                   TwoWaypoints(), {}, {},
+                   std::vector<SpatialEventMarker>{
+                       {.name = "bad", .s_m = 1.0, .action = "mpcc other"}}),
                std::invalid_argument);
 }
 
@@ -1165,14 +1167,7 @@ TEST(SpatialPathTest, EvaluateSpatialPathTimeParameterizationDwellsAndMarkers) {
   const SpatialPath path_with_dwell =
       SpatialPath::FromWaypoints(wps_with_dwell, {}, {}, markers);
 
-  SwerveDynamicModel model;
-  model.mass_kg = 55.0;
-  model.moment_of_inertia_kg_m2 = 5.5;
-  model.traction_coefficient = 1.1;
-  model.cg_height_m = 0.22;
-  model.drive_motor = DriveMotorSpec::KrakenX60(6.75, 80.0, 40.0, 12.0, 0.0);
-  model.battery = {12.6, 0.018, 4.0, 6.75, 0.0};
-  model.Validate();
+  const SwerveDynamicModel model = MakeKrakenModel(55.0, 5.5, 0.22);
 
   const SpatialPathEvaluation eval_base =
       EvaluateSpatialPath(path_no_dwell, model);
@@ -1258,20 +1253,9 @@ TEST(SpatialPathTest, ConvertsChoreoTrajectoriesToEditableSpatialPathSpec) {
 
     const SpatialPath path = SpatialPath::FromSpec(spec);
     ASSERT_FALSE(path.empty());
-    const std::string json = SerializeSpatialPathSpec(spec);
-    ASSERT_TRUE(ParseSpatialPathSpec(json, "curve_edit.path.json"));
-
-    double s_hint = 0.0;
-    const double total_t = loaded.trajectory.total_time_s();
-    for (int i = 0; i <= 40; ++i) {
-      const double t = total_t * static_cast<double>(i) / 40.0;
-      const TrajectorySample ts = loaded.trajectory.sample(t);
-      const double s_proj = path.project(ts.x_m, ts.y_m, s_hint, 0.5, 2.0);
-      s_hint = s_proj;
-      const SpatialSample ss = path.sample(s_proj);
-      EXPECT_LT(std::hypot(ss.x_m - ts.x_m, ss.y_m - ts.y_m), 0.05);
-      EXPECT_LT(std::abs(WrapAngle(ss.heading_rad - ts.heading_rad)), 0.15);
-    }
+    ASSERT_TRUE(ParseSpatialPathSpec(SerializeSpatialPathSpec(spec),
+                                     "curve_edit.path.json"));
+    ExpectTracksTrajectory(loaded.trajectory, path, 0.05, 0.15);
   }
 
   // 2. Multi-split L-path with events: preserves split as stop=true, zero
@@ -1301,16 +1285,7 @@ TEST(SpatialPathTest, ConvertsChoreoTrajectoriesToEditableSpatialPathSpec) {
       EXPECT_LT(std::hypot(ss.x_m - ts.x_m, ss.y_m - ts.y_m), 0.03);
     }
 
-    double s_hint = 0.0;
-    const double total_t = loaded.trajectory.total_time_s();
-    for (int i = 0; i <= 40; ++i) {
-      const double t = total_t * static_cast<double>(i) / 40.0;
-      const TrajectorySample ts = loaded.trajectory.sample(t);
-      const double s_proj = path.project(ts.x_m, ts.y_m, s_hint, 0.5, 2.0);
-      s_hint = s_proj;
-      const SpatialSample ss = path.sample(s_proj);
-      EXPECT_LT(std::hypot(ss.x_m - ts.x_m, ss.y_m - ts.y_m), 0.02);
-    }
+    ExpectTracksTrajectory(loaded.trajectory, path, 0.02);
     ASSERT_TRUE(ParseSpatialPathSpec(SerializeSpatialPathSpec(spec),
                                      "splits_edit.path.json"));
   }
@@ -1384,8 +1359,7 @@ TEST(SpatialPathTest, ConvertsChoreoTrajectoriesToEditableSpatialPathSpec) {
   EXPECT_THROW((void)SpatialPathSpecFromTrajectory(short_line, "bad", 0.0),
                std::invalid_argument);
   EXPECT_THROW(
-      (void)SpatialPathSpecFromTrajectory(
-          short_line, "bad", 1.0, std::numeric_limits<double>::quiet_NaN()),
+      (void)SpatialPathSpecFromTrajectory(short_line, "bad", 1.0, kNaN),
       std::invalid_argument);
 }
 

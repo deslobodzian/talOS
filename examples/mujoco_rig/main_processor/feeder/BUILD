@@ -50,10 +50,7 @@ cc_test(
     },
     deps = [
         ":feeder",
-        "//talOS/devices:testing",
-        "//talOS/node:allocation_probe",
-        "//talOS/node:testing",
+        "//examples/mujoco_rig/main_processor:single_motor_matrix_fixture",
         "@googletest//:gtest_main",
-        "@rules_cc//cc/runfiles",
     ],
 )

@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bridge_client import assert_http_status, bound_port, http_open
+from bridge_client import assert_http_status, bound_port, bridge_binaries, http_open
 
 # Bounds only a hang: the bridge answers and stops in milliseconds.
 HANG_S = 20
@@ -26,12 +26,11 @@ class MissingPages(unittest.TestCase):
         `/drive` answer 503 naming `//studio:web_dist` and, for a robot whose
         installed bundle lost them, `tools/deploy.sh install`; it stops with 0.
         """
-        workspace = Path(os.environ["TEST_SRCDIR"]) / os.environ.get("TEST_WORKSPACE", "_main")
         with tempfile.TemporaryDirectory() as parent:
             webroot = Path(parent, "dist")  # never created
             # No publisher: the bridge serves HTTP and waits for the segment.
             bridge = subprocess.Popen(
-                [str(workspace / "studio/bridge/studio_bridge"),
+                [str(bridge_binaries() / "studio_bridge"),
                  f"/test/telemetry/p{os.getpid()}", "0", str(webroot),
                  "--host", "127.0.0.1"],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -82,7 +81,6 @@ class MissingPages(unittest.TestCase):
         pages "Studio's pages are not built", which sent the reader to build
         what was built. It now says the page links out, and still reads
         nothing outside the webroot."""
-        workspace = Path(os.environ["TEST_SRCDIR"]) / os.environ.get("TEST_WORKSPACE", "_main")
         with tempfile.TemporaryDirectory() as parent:
             webroot = Path(parent, "webroot")
             webroot.mkdir()
@@ -94,7 +92,7 @@ class MissingPages(unittest.TestCase):
             Path(webroot, "drive.html").symlink_to(Path(outside, "drive.html"))
             Path(webroot, "leak.txt").symlink_to(Path(outside, "secret.txt"))
             bridge = subprocess.Popen(
-                [str(workspace / "studio/bridge/studio_bridge"),
+                [str(bridge_binaries() / "studio_bridge"),
                  f"/test/telemetry/p{os.getpid()}", "0", str(webroot),
                  "--host", "127.0.0.1"],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)

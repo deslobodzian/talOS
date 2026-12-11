@@ -2,339 +2,45 @@
 
 #include "studio/auto/auto_api.h"
 
-#include <arpa/inet.h>
 #include <gtest/gtest.h>
-#include <netinet/in.h>
-#include <signal.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
-#include <atomic>
-#include <cerrno>
 #include <cmath>
-#include <condition_variable>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <filesystem>
-#include <fstream>
-#include <memory>
-#include <mutex>
 #include <numbers>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
 
 #include "nlohmann/json.hpp"
+#include "studio/auto/auto_test_util.h"
 #include "studio/http/loopback_test_util.h"
+#include "talOS/process/test_support.h"
 
 namespace studio::auto_builder {
 namespace {
 
 namespace fs = std::filesystem;
 using nlohmann::json;
+using studio::auto_builder::testing::CreateTempWorkspace;
+using studio::auto_builder::testing::LocalTcpServer;
+using studio::auto_builder::testing::SendHttp;
+using studio::auto_builder::testing::WorkspaceShape;
 using studio::http::testing::LoopbackHttpReply;
 using studio::http::testing::ResolveTestRunfile;
 using studio::http::testing::ScopedServerProcess;
 using studio::http::testing::SendLoopbackHttp;
 using studio::http::testing::TestRunfilesEnvVars;
-
-void WriteTextFile(const fs::path& path, std::string_view content) {
-  fs::create_directories(path.parent_path());
-  std::ofstream out(path, std::ios::binary | std::ios::trunc);
-  ASSERT_TRUE(out.good()) << path;
-  out.write(content.data(), static_cast<std::streamsize>(content.size()));
-  ASSERT_TRUE(out.good()) << path;
-}
-
-std::string ReadTextFile(const fs::path& path) {
-  std::ifstream in(path, std::ios::binary);
-  std::ostringstream ss;
-  ss << in.rdbuf();
-  return ss.str();
-}
-
-fs::path ResolveRunfile(const char* env_name) {
-  return ResolveTestRunfile(env_name);
-}
-
-fs::path CreateTempWorkspace(const std::string& suffix) {
-  const fs::path root =
-      fs::path(testing::TempDir()) /
-      ("auto_builder_test_" + suffix + "_" + std::to_string(::getpid()));
-  fs::remove_all(root);
-  const fs::path cfg = root / "main_processor" / "configuration";
-
-  WriteTextFile(cfg / "robot.toml",
-                "[robot]\n"
-                "name = \"test_swerve\"\n"
-                "period_us = 5000\n"
-                "command_timeout_us = 100000\n"
-                "commissioned = false\n"
-                "\n"
-                "[field]\n"
-                "length_m = 16.5\n"
-                "width_m = 8.2\n"
-                "\n"
-                "[simulation]\n"
-                "wheel_radius_m = 0.0508\n"
-                "[simulation.chassis]\n"
-                "mass_kg = 58.0\n"
-                "moment_of_inertia_kg_m2 = 6.0\n"
-                "traction_coefficient = 1.1\n"
-                "cg_height_m = 0.25\n"
-                "[simulation.battery]\n"
-                "nominal_voltage_v = 12.4\n"
-                "internal_resistance_ohm = 0.02\n"
-                "base_current_a = 12.0\n"
-                "brownout_voltage_v = 6.75\n"
-                "\n"
-                "[[subsystems]]\n"
-                "name = \"autonomous\"\n"
-                "path = \"subsystems/autonomous.toml\"\n"
-                "\n"
-                "[[subsystems]]\n"
-                "name = \"drivetrain\"\n"
-                "path = \"subsystems/drivetrain.toml\"\n");
-
-  WriteTextFile(cfg / "subsystems" / "drivetrain.toml",
-                "[subsystem]\n"
-                "name = \"drivetrain\"\n"
-                "node = \"//main_processor/drivetrain:node\"\n"
-                "period_us = 5000\n"
-                "max_steer_radps = 24.0\n"
-                "\n"
-                "[motors.front_left_drive]\n"
-                "type = \"TalonFX\"\n"
-                "bus = \"rio\"\n"
-                "can_id = 1\n"
-                "supply_limit_a = 45.0\n"
-                "stator_limit_a = 80.0\n"
-                "max_voltage = 12.0\n"
-                "sensor_to_mechanism_ratio = 6.75\n");
-
-  WriteTextFile(cfg / "subsystems" / "autonomous.toml",
-                "# Keep this top comment verbatim.\n"
-                "[subsystem]\n"
-                "name = \"autonomous\"\n"
-                "node = \"//main_processor/autonomous:node\"\n"
-                "period_us = 20000\n"
-                "routines = [\"center_auto\"]\n"
-                "poses = [\"score_pose\"]\n"
-                "actions = [\"intake_on\"]\n"
-                "\n"
-                "[trajectories]\n"
-                "sample_path = \"../trajectories/sample_path.path.json\"\n"
-                "\n"
-                "[subsystem.pose.score_pose]\n"
-                "x_m = 2.0\n"
-                "y_m = 4.0\n"
-                "yaw_rad = 0.0\n"
-                "\n"
-                "[subsystem.action.intake_on]\n"
-                "subsystem = \"intake\"\n"
-                "source = \"auto\"\n"
-                "\n"
-                "# Keep routine comment verbatim.\n"
-                "[subsystem.routine.center_auto]\n"
-                "start_x_m = 1.800\n"
-                "start_y_m = 4.100\n"
-                "start_yaw_rad = 0.0000\n"
-                "steps = [\n"
-                "  \"mpcc sample_path\",\n"
-                "  \"wait 0.25\",\n"
-                "]\n"
-                "# Keep trailing comment verbatim.\n");
-
-  WriteTextFile(
-      cfg / "trajectories" / "sample_path.path.json",
-      "{\n"
-      "  \"version\": 1,\n"
-      "  \"name\": \"sample_path\",\n"
-      "  \"sample_spacing_m\": 0.1,\n"
-      "  \"default_corridor_m\": 0.35,\n"
-      "  \"default_max_speed_mps\": 3.8,\n"
-      "  \"default_max_accel_mps2\": 4.0,\n"
-      "  \"waypoints\": [\n"
-      "    {\"x_m\": 1.8, \"y_m\": 4.1, \"yaw_rad\": 0, \"stop\": true},\n"
-      "    {\"x_m\": 5.2, \"y_m\": 5.4, \"yaw_rad\": 0.4},\n"
-      "    {\"x_m\": 7.6, \"y_m\": 3.2, \"yaw_rad\": 0, \"stop\": true}\n"
-      "  ],\n"
-      "  \"zones\": [\n"
-      "    {\"name\": \"slow_entry\", \"s_start_m\": 1.0, \"s_end_m\": 3.0, "
-      "\"max_linear_mps\": 2.2}\n"
-      "  ],\n"
-      "  \"obstacles\": [\n"
-      "    {\"name\": \"pillar\", \"x_m\": 5.0, \"y_m\": 3.5, \"radius_m\": "
-      "0.4}\n"
-      "  ],\n"
-      "  \"events\": [\n"
-      "    {\"name\": \"deploy\", \"s_m\": 1.5, \"action\": \"intake_on\"}\n"
-      "  ]\n"
-      "}\n");
-
-  return root;
-}
-
-// One-shot mock TCP HTTP server for testing FetchRobotManifestRaw / endpoint.
-class OneShotTcpServer {
- public:
-  explicit OneShotTcpServer(std::string raw_response)
-      : response_(std::move(raw_response)) {
-    listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
-    EXPECT_GE(listen_fd_, 0);
-    int yes = 1;
-    ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0;
-    EXPECT_EQ(
-        ::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)),
-        0);
-    socklen_t len = sizeof(addr);
-    EXPECT_EQ(
-        ::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&addr), &len), 0);
-    port_ = ntohs(addr.sin_port);
-    EXPECT_EQ(::listen(listen_fd_, 4), 0);
-    thread_ = std::thread([this]() { Serve(); });
-  }
-
-  ~OneShotTcpServer() {
-    if (listen_fd_ >= 0) {
-      ::shutdown(listen_fd_, SHUT_RDWR);
-      ::close(listen_fd_);
-    }
-    if (thread_.joinable()) thread_.join();
-  }
-
-  std::uint16_t port() const noexcept { return port_; }
-  std::string target() const { return "127.0.0.1:" + std::to_string(port_); }
-
- private:
-  void Serve() {
-    const int client = ::accept(listen_fd_, nullptr, nullptr);
-    if (client < 0) return;
-    char req_buf[2048];
-    (void)::recv(client, req_buf, sizeof(req_buf), 0);
-    std::size_t off = 0;
-    while (off < response_.size()) {
-      const ssize_t n =
-          ::send(client, response_.data() + off, response_.size() - off, 0);
-      if (n <= 0) break;
-      off += static_cast<std::size_t>(n);
-    }
-    ::close(client);
-  }
-
-  int listen_fd_ = -1;
-  std::uint16_t port_ = 0;
-  std::string response_;
-  std::thread thread_;
-};
-
-// Mock TCP server that accepts a single request, signals readiness, and holds
-// the response until Release() is called so tests can verify async handling
-// without relying on sleeps.
-class HoldableTcpServer {
- public:
-  explicit HoldableTcpServer(std::string raw_response)
-      : response_(std::move(raw_response)) {
-    listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
-    EXPECT_GE(listen_fd_, 0);
-    int yes = 1;
-    ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0;
-    EXPECT_EQ(
-        ::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)),
-        0);
-    socklen_t len = sizeof(addr);
-    EXPECT_EQ(
-        ::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&addr), &len), 0);
-    port_ = ntohs(addr.sin_port);
-    EXPECT_EQ(::listen(listen_fd_, 4), 0);
-    thread_ = std::thread([this]() { Serve(); });
-  }
-
-  ~HoldableTcpServer() {
-    Release();
-    if (listen_fd_ >= 0) {
-      ::shutdown(listen_fd_, SHUT_RDWR);
-      ::close(listen_fd_);
-    }
-    if (thread_.joinable()) thread_.join();
-  }
-
-  void WaitUntilAccepted() {
-    std::unique_lock<std::mutex> lock(mu_);
-    cv_.wait(lock, [this]() { return accepted_; });
-  }
-
-  void Release() {
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      released_ = true;
-    }
-    cv_.notify_all();
-  }
-
-  std::string target() const { return "127.0.0.1:" + std::to_string(port_); }
-
- private:
-  void Serve() {
-    const int client = ::accept(listen_fd_, nullptr, nullptr);
-    if (client < 0) return;
-    char req_buf[2048];
-    (void)::recv(client, req_buf, sizeof(req_buf), 0);
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      accepted_ = true;
-    }
-    cv_.notify_all();
-    {
-      std::unique_lock<std::mutex> lock(mu_);
-      cv_.wait(lock, [this]() { return released_; });
-    }
-    std::size_t off = 0;
-    while (off < response_.size()) {
-      const ssize_t n =
-          ::send(client, response_.data() + off, response_.size() - off, 0);
-      if (n <= 0) break;
-      off += static_cast<std::size_t>(n);
-    }
-    ::close(client);
-  }
-
-  int listen_fd_ = -1;
-  std::uint16_t port_ = 0;
-  std::string response_;
-  std::mutex mu_;
-  std::condition_variable cv_;
-  bool accepted_ = false;
-  bool released_ = false;
-  std::thread thread_;
-};
+using talos::testing::ReadTextFile;
+using talos::testing::ScopedTempDir;
+using talos::testing::WriteTextFile;
 
 using HttpReply = LoopbackHttpReply;
 
-HttpReply SendHttp(std::uint16_t port, const std::string& method,
-                   const std::string& target, const std::string& body = "",
-                   const std::string& host_override = "",
-                   const std::string& extra_headers = "",
-                   const std::string& content_type = "application/json") {
-  return SendLoopbackHttp(port, {.method = method,
-                                 .target = target,
-                                 .body = body,
-                                 .host = host_override,
-                                 .extra_headers = extra_headers,
-                                 .content_type = content_type});
+ScopedTempDir MakeWorkspace() {
+  return CreateTempWorkspace(WorkspaceShape::kOneDriveMotor);
 }
 
 // REQ-SAFE-35
@@ -373,10 +79,11 @@ TEST(AutoApiSecurityTest, AllowedHostOriginAndContentTypeGuardLoopback) {
 }
 
 TEST(AutoApiWorkspaceTest, ProjectEvaluateSaveAndValidateRoundTrip) {
-  const fs::path root = CreateTempWorkspace("roundtrip");
+  const ScopedTempDir ws = MakeWorkspace();
+  const fs::path& root = ws.path();
   Options opts;
   opts.robot_dir = root;
-  opts.bundle_builder_path = ResolveRunfile("TALOS_BUNDLE_BUILDER");
+  opts.bundle_builder_path = ResolveTestRunfile("TALOS_BUNDLE_BUILDER");
   AutoApi api(opts);
 
   // 1. GET /api/project
@@ -479,12 +186,11 @@ TEST(AutoApiWorkspaceTest, ProjectEvaluateSaveAndValidateRoundTrip) {
   const json bad_j = json::parse(bad_val.body);
   EXPECT_FALSE(bad_j["ok"].get<bool>());
   EXPECT_EQ(bad_j["errors"].size(), 2u);
-
-  fs::remove_all(root);
 }
 
 TEST(AutoApiWorkspaceTest, RelativeConfigPathResolvesAndHashesConfig) {
-  const fs::path root = CreateTempWorkspace("relative_cfg");
+  const ScopedTempDir ws = MakeWorkspace();
+  const fs::path& root = ws.path();
   const fs::path orig_cwd = fs::current_path();
   struct RestoreCwd {
     fs::path prev;
@@ -497,7 +203,7 @@ TEST(AutoApiWorkspaceTest, RelativeConfigPathResolvesAndHashesConfig) {
   fs::current_path(root / "main_processor" / "configuration");
   Options opts;
   opts.config_path = fs::path("robot.toml");
-  opts.bundle_builder_path = ResolveRunfile("TALOS_BUNDLE_BUILDER");
+  opts.bundle_builder_path = ResolveTestRunfile("TALOS_BUNDLE_BUILDER");
   AutoApi api(opts);
 
   const json proj = json::parse(api.GetProject().body);
@@ -506,7 +212,6 @@ TEST(AutoApiWorkspaceTest, RelativeConfigPathResolvesAndHashesConfig) {
   EXPECT_EQ(proj["config_sha256"].get<std::string>().size(), 64u);
 
   fs::current_path(orig_cwd);
-  fs::remove_all(root);
 }
 
 TEST(AutoApiSaveSafetyTest, RefusesDemoTraversalSymlinkAndPermissionDenied) {
@@ -525,7 +230,8 @@ TEST(AutoApiSaveSafetyTest, RefusesDemoTraversalSymlinkAndPermissionDenied) {
     EXPECT_EQ(j["code"], "demo_readonly");
   }
 
-  const fs::path root = CreateTempWorkspace("safety");
+  const ScopedTempDir ws = MakeWorkspace();
+  const fs::path& root = ws.path();
   Options opts;
   opts.robot_dir = root;
   AutoApi api(opts);
@@ -582,13 +288,12 @@ TEST(AutoApiSaveSafetyTest, RefusesDemoTraversalSymlinkAndPermissionDenied) {
     EXPECT_EQ(json::parse(r.body)["code"], "invalid_path");
     EXPECT_FALSE(fs::exists(outside / "redirected.path.json"));
   }
-
-  fs::remove_all(root);
 }
 
 // REQ-SAFE-35
 TEST(AutoApiSaveSafetyTest, RejectsEmptyStemDotfilesAndSubdirectories) {
-  const fs::path root = CreateTempWorkspace("stem_subdir_safety");
+  const ScopedTempDir ws = MakeWorkspace();
+  const fs::path& root = ws.path();
   Options opts;
   opts.robot_dir = root;
   AutoApi api(opts);
@@ -627,14 +332,13 @@ TEST(AutoApiSaveSafetyTest, RejectsEmptyStemDotfilesAndSubdirectories) {
   EXPECT_FALSE(fs::exists(api.trajectories_dir() / ".hidden.path.json"));
   EXPECT_FALSE(fs::exists(api.trajectories_dir() / "sub"));
   EXPECT_TRUE(fs::exists(api.trajectories_dir() / "sample_path.path.json"));
-
-  fs::remove_all(root);
 }
 
 // REQ-DEV-13
 TEST(AutoApiWorkspaceTest,
      InformationalEventMarkerKeepsEmptyActionOnRoundTrip) {
-  const fs::path root = CreateTempWorkspace("empty_event_action");
+  const ScopedTempDir ws = MakeWorkspace();
+  const fs::path& root = ws.path();
   const fs::path path_file = root / "main_processor" / "configuration" /
                              "trajectories" / "sample_path.path.json";
   WriteTextFile(
@@ -682,15 +386,14 @@ TEST(AutoApiWorkspaceTest,
   EXPECT_EQ(events2[0]["name"], "checkpoint_note");
   EXPECT_EQ(events2[0]["action"], "");
   EXPECT_EQ(events2[1]["action"], "intake_on");
-
-  fs::remove_all(root);
 }
 
 TEST(AutoApiManifestTest, ThreeStateComparisonRedirectRefusalAndOneMiBCap) {
-  const fs::path root = CreateTempWorkspace("manifest");
+  const ScopedTempDir ws = MakeWorkspace();
+  const fs::path& root = ws.path();
   Options opts;
   opts.robot_dir = root;
-  opts.bundle_builder_path = ResolveRunfile("TALOS_BUNDLE_BUILDER");
+  opts.bundle_builder_path = ResolveTestRunfile("TALOS_BUNDLE_BUILDER");
   AutoApi api(opts);
   const std::string local_sha = api.config_sha256();
   ASSERT_EQ(local_sha.size(), 64u);
@@ -701,7 +404,7 @@ TEST(AutoApiManifestTest, ThreeStateComparisonRedirectRefusalAndOneMiBCap) {
         json{{"config_sha256", local_sha},
              {"declared_subsystems", {"drivetrain", "autonomous"}}}
             .dump();
-    OneShotTcpServer srv(
+    LocalTcpServer srv(
         "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n"
         "Content-Length: " +
         std::to_string(body.size()) + "\r\n\r\n" + body);
@@ -717,7 +420,7 @@ TEST(AutoApiManifestTest, ThreeStateComparisonRedirectRefusalAndOneMiBCap) {
   {
     const std::string other_sha(64, 'f');
     const std::string body = json{{"config_sha256", other_sha}}.dump();
-    OneShotTcpServer srv(
+    LocalTcpServer srv(
         "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n"
         "Content-Length: " +
         std::to_string(body.size()) + "\r\n\r\n" + body);
@@ -730,7 +433,7 @@ TEST(AutoApiManifestTest, ThreeStateComparisonRedirectRefusalAndOneMiBCap) {
   // 3. Unknown (empty config_sha256 on //:sim / source launch)
   {
     const std::string body = json{{"config_sha256", ""}}.dump();
-    OneShotTcpServer srv(
+    LocalTcpServer srv(
         "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n"
         "Content-Length: " +
         std::to_string(body.size()) + "\r\n\r\n" + body);
@@ -742,7 +445,7 @@ TEST(AutoApiManifestTest, ThreeStateComparisonRedirectRefusalAndOneMiBCap) {
 
   // 4. Redirect refused (302)
   {
-    OneShotTcpServer srv(
+    LocalTcpServer srv(
         "HTTP/1.0 302 Found\r\nLocation: http://127.0.0.1:9/evil\r\n\r\n");
     const Response res = api.GetRobotManifest("target=" + srv.target());
     const json j = json::parse(res.body);
@@ -754,7 +457,7 @@ TEST(AutoApiManifestTest, ThreeStateComparisonRedirectRefusalAndOneMiBCap) {
   // 5. > 1 MiB cap rejected
   {
     const std::string huge(kMaxManifestResponseBytes + 4096, 'a');
-    OneShotTcpServer srv(
+    LocalTcpServer srv(
         "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n"
         "\r\n" +
         huge);
@@ -771,14 +474,13 @@ TEST(AutoApiManifestTest, ThreeStateComparisonRedirectRefusalAndOneMiBCap) {
     const json j = json::parse(res.body);
     EXPECT_FALSE(j["ok"].get<bool>());
   }
-
-  fs::remove_all(root);
 }
 
 // REQ-SAFE-35
 TEST(AutoBuilderLoopbackBinaryTest, ServesBuiltUiEnforcesCsrfAndAsyncManifest) {
-  const fs::path root = CreateTempWorkspace("binary");
-  const fs::path bin = ResolveRunfile("TALOS_AUTO_BUILDER");
+  const ScopedTempDir ws = MakeWorkspace();
+  const fs::path& root = ws.path();
+  const fs::path bin = ResolveTestRunfile("TALOS_AUTO_BUILDER");
   ASSERT_FALSE(bin.empty());
 
   ScopedServerProcess server;
@@ -801,30 +503,38 @@ TEST(AutoBuilderLoopbackBinaryTest, ServesBuiltUiEnforcesCsrfAndAsyncManifest) {
   EXPECT_EQ(alias.body, index.body);
 
   // DNS-rebinding Host check rejects non-loopback Host and duplicate Host.
-  const HttpReply bad_host = SendHttp(port, "GET", "/api/project", "",
-                                      "evil.example:" + std::to_string(port));
+  const HttpReply bad_host =
+      SendLoopbackHttp(port, {.method = "GET",
+                              .target = "/api/project",
+                              .host = "evil.example:" + std::to_string(port)});
   EXPECT_EQ(bad_host.status, 403);
 
-  const HttpReply dup_host =
-      SendHttp(port, "GET", "/api/project", "", "",
-               "Host: 127.0.0.1:" + std::to_string(port) + "\r\n");
+  const HttpReply dup_host = SendLoopbackHttp(
+      port,
+      {.method = "GET",
+       .target = "/api/project",
+       .extra_headers = "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"});
   EXPECT_EQ(dup_host.status, 400);
 
   // Cross-origin CSRF checks refuse non-loopback or duplicate Origin on
   // GET /api/project, POST /api/path/save, and GET /api/robot/manifest.
-  const HttpReply bad_origin_get = SendHttp(port, "GET", "/api/project", "", "",
-                                            "Origin: http://evil.example\r\n");
+  const HttpReply bad_origin_get = SendLoopbackHttp(
+      port, {.method = "GET",
+             .target = "/api/project",
+             .extra_headers = "Origin: http://evil.example\r\n"});
   EXPECT_EQ(bad_origin_get.status, 403);
 
-  const HttpReply dup_origin =
-      SendHttp(port, "GET", "/api/project", "", "",
-               "Origin: http://127.0.0.1:5174\r\nOrigin: "
-               "http://127.0.0.1:5174\r\n");
+  const HttpReply dup_origin = SendLoopbackHttp(
+      port, {.method = "GET",
+             .target = "/api/project",
+             .extra_headers = "Origin: http://127.0.0.1:5174\r\n"
+                              "Origin: http://127.0.0.1:5174\r\n"});
   EXPECT_EQ(dup_origin.status, 403);
 
-  const HttpReply bad_origin_manifest =
-      SendHttp(port, "GET", "/api/robot/manifest?target=127.0.0.1:1", "", "",
-               "Origin: http://evil.example\r\n");
+  const HttpReply bad_origin_manifest = SendLoopbackHttp(
+      port, {.method = "GET",
+             .target = "/api/robot/manifest?target=127.0.0.1:1",
+             .extra_headers = "Origin: http://evil.example\r\n"});
   EXPECT_EQ(bad_origin_manifest.status, 403);
 
   // Loopback /api/project + /api/evaluate round-trip over HTTP.
@@ -843,22 +553,30 @@ TEST(AutoBuilderLoopbackBinaryTest, ServesBuiltUiEnforcesCsrfAndAsyncManifest) {
                               "trajectories" / "csrf_probe.path.json";
 
   // Non-loopback Origin on POST /api/path/save -> 403, nothing written.
-  const HttpReply csrf_save =
-      SendHttp(port, "POST", "/api/path/save", save_payload, "",
-               "Origin: https://evil.example\r\n");
+  const HttpReply csrf_save = SendLoopbackHttp(
+      port, {.method = "POST",
+             .target = "/api/path/save",
+             .body = save_payload,
+             .extra_headers = "Origin: https://evil.example\r\n"});
   EXPECT_EQ(csrf_save.status, 403);
   EXPECT_FALSE(fs::exists(probe_path));
 
   // Simple-request Content-Type: text/plain on POST -> 415, nothing written.
-  const HttpReply text_save = SendHttp(port, "POST", "/api/path/save",
-                                       save_payload, "", "", "text/plain");
+  const HttpReply text_save =
+      SendLoopbackHttp(port, {.method = "POST",
+                              .target = "/api/path/save",
+                              .body = save_payload,
+                              .content_type = "text/plain"});
   EXPECT_EQ(text_save.status, 415);
   EXPECT_FALSE(fs::exists(probe_path));
 
   // Loopback Origin + application/json; charset=utf-8 -> 200 + CORS echo.
-  const HttpReply ok_save = SendHttp(
-      port, "POST", "/api/path/save", save_payload, "",
-      "Origin: http://127.0.0.1:5174\r\n", "application/json; charset=utf-8");
+  const HttpReply ok_save = SendLoopbackHttp(
+      port, {.method = "POST",
+             .target = "/api/path/save",
+             .body = save_payload,
+             .extra_headers = "Origin: http://127.0.0.1:5174\r\n",
+             .content_type = "application/json; charset=utf-8"});
   ASSERT_EQ(ok_save.status, 200) << ok_save.body;
   EXPECT_NE(ok_save.headers.find(
                 "Access-Control-Allow-Origin: http://127.0.0.1:5174"),
@@ -876,10 +594,11 @@ TEST(AutoBuilderLoopbackBinaryTest, ServesBuiltUiEnforcesCsrfAndAsyncManifest) {
   // waiting on a slow/hung target: hold the mock server open and prove
   // POST /api/evaluate answers 200 before the mock server releases.
   const std::string manifest_body = json{{"config_sha256", updated_sha}}.dump();
-  HoldableTcpServer hold_srv(
+  LocalTcpServer hold_srv(
       "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n"
       "Content-Length: " +
-      std::to_string(manifest_body.size()) + "\r\n\r\n" + manifest_body);
+          std::to_string(manifest_body.size()) + "\r\n\r\n" + manifest_body,
+      LocalTcpServer::Reply::kAfterRelease);
   HttpReply manifest_rep;
   std::thread manifest_client([&]() {
     manifest_rep = SendHttp(port, "GET",
@@ -907,7 +626,6 @@ TEST(AutoBuilderLoopbackBinaryTest, ServesBuiltUiEnforcesCsrfAndAsyncManifest) {
   EXPECT_EQ(del_rep.status, 405);
 
   (void)server.Stop();
-  fs::remove_all(root);
 }
 
 // Guards: Studio Auto discovers drive motor_type (kraken_x44 / falcon_500 /
@@ -924,7 +642,8 @@ TEST(AutoApiWorkspaceTest,
   constexpr double kGearRatio = 6.75;
 
   // 1. Default workspace (kraken_x60, uncapped max_wheel_rps, no auto caps).
-  const fs::path base_root = CreateTempWorkspace("dyn_default");
+  const ScopedTempDir base_ws = MakeWorkspace();
+  const fs::path& base_root = base_ws.path();
   {
     Options opts;
     opts.robot_dir = base_root;
@@ -938,11 +657,11 @@ TEST(AutoApiWorkspaceTest,
     EXPECT_FALSE(dyn.contains("auto_max_linear_mps"));
     EXPECT_FALSE(dyn.contains("auto_max_angular_radps"));
   }
-  fs::remove_all(base_root);
 
   // 2. Kraken X44 + tightest drive max_velocity_rps (ignoring steer 100 rps)
   //    + autonomous.toml max_linear_mps / max_angular_radps.
-  const fs::path x44_root = CreateTempWorkspace("dyn_x44_caps");
+  const ScopedTempDir x44_ws = MakeWorkspace();
+  const fs::path& x44_root = x44_ws.path();
   const fs::path cfg = x44_root / "main_processor" / "configuration";
   WriteTextFile(cfg / "subsystems" / "drivetrain.toml",
                 "[subsystem]\n"
@@ -1072,10 +791,10 @@ TEST(AutoApiWorkspaceTest,
       EXPECT_FALSE(bad_eval["ok"].get<bool>()) << bad_val.dump();
     }
   }
-  fs::remove_all(x44_root);
 
   // 3. Falcon 500 without max_velocity_rps exposes Falcon 500 free speed.
-  const fs::path f500_root = CreateTempWorkspace("dyn_falcon_500");
+  const ScopedTempDir f500_ws = MakeWorkspace();
+  const fs::path& f500_root = f500_ws.path();
   WriteTextFile(f500_root / "main_processor" / "configuration" / "subsystems" /
                     "drivetrain.toml",
                 "[subsystem]\n"
@@ -1104,7 +823,6 @@ TEST(AutoApiWorkspaceTest,
         kTau * kWheelRadiusM * ((6380.0 / 60.0) / kGearRatio);
     EXPECT_NEAR(dyn["max_module_speed_mps"].get<double>(), expected_f500, 1e-6);
   }
-  fs::remove_all(f500_root);
 }
 
 // Guards: PatchAutonomousToml patches existing `[subsystem.routine.<name>]`
@@ -1114,7 +832,8 @@ TEST(AutoApiWorkspaceTest,
 // REQ-DEV-14, REQ-SAFE-35
 TEST(AutoApiWorkspaceTest,
      RoutineUpsertRenameAndClearStartPosePreserveCustomKeysAndComments) {
-  const fs::path root = CreateTempWorkspace("lossless_routine_patch");
+  const ScopedTempDir ws = MakeWorkspace();
+  const fs::path& root = ws.path();
   const fs::path auto_toml = root / "main_processor" / "configuration" /
                              "subsystems" / "autonomous.toml";
 
@@ -1411,13 +1130,12 @@ TEST(AutoApiWorkspaceTest,
   EXPECT_EQ(proj["routines"][3]["name"], "empty_new");
   EXPECT_TRUE(proj["routines"][3]["steps"].empty());
   EXPECT_FALSE(proj["routines"][3].contains("start_pose"));
-
-  fs::remove_all(root);
 }
 
 // REQ-SAFE-35, REQ-DEV-14
 TEST(AutoApiTest, DiskConflictReloadAndForceOverwrite) {
-  const fs::path root = CreateTempWorkspace("disk_conflict");
+  const ScopedTempDir ws = MakeWorkspace();
+  const fs::path& root = ws.path();
   const fs::path cfg = root / "main_processor" / "configuration";
   const fs::path path_file = cfg / "trajectories" / "sample_path.path.json";
   const fs::path auto_toml = cfg / "subsystems" / "autonomous.toml";
@@ -1486,8 +1204,6 @@ TEST(AutoApiTest, DiskConflictReloadAndForceOverwrite) {
   EXPECT_NE(ReadTextFile(path_file).find("3.1"), std::string::npos);
   ASSERT_EQ(save_routine({"wait 1.25"}, true).status, 200);
   EXPECT_NE(ReadTextFile(auto_toml).find("wait 1.25"), std::string::npos);
-
-  fs::remove_all(root);
 }
 
 }  // namespace

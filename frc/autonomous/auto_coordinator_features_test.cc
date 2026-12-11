@@ -18,6 +18,7 @@
 #include "control/control_generated.h"
 #include "frc/autonomous/action.h"
 #include "frc/autonomous/auto_coordinator.h"
+#include "frc/autonomous/autonomous_test_support.h"
 #include "frc/autonomous/drive_controller.h"
 #include "frc/autonomous/progress.h"
 #include "frc/autonomous/routine_runner.h"
@@ -38,41 +39,7 @@ namespace {
 
 using namespace std::chrono_literals;
 namespace ds = talos::driver_station;
-
-constexpr talos::Duration kTickPeriod = 20ms;
-constexpr std::int64_t kTickNs = 20'000'000LL;
-constexpr double kNominalBatteryV = 12.6;
-constexpr double kLowBatteryV = 7.5;
-constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
-
-talos::Time TickTime(int tick) noexcept {
-  return talos::Time::from_nanos(static_cast<std::int64_t>(tick) * kTickNs);
-}
-
-talos::geometry::SE2<double> MakePose(double x_m, double y_m, double yaw_rad) {
-  return talos::geometry::SE2<double>{
-      yaw_rad, talos::geometry::SE2<double>::Vector2{x_m, y_m}};
-}
-
-class ScopedShmObject {
- public:
-  ScopedShmObject() {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    object_ = "/autonomous/" + std::string{info->test_suite_name()} + "/" +
-              info->name();
-    UnlinkProgressShm(object_);
-  }
-
-  ~ScopedShmObject() { UnlinkProgressShm(object_); }
-
-  ScopedShmObject(const ScopedShmObject&) = delete;
-  ScopedShmObject& operator=(const ScopedShmObject&) = delete;
-
-  const std::string& name() const { return object_; }
-
- private:
-  std::string object_;
-};
+using namespace frc::autonomous::testing;
 
 class CountingAction final : public AutoAction {
  public:
@@ -130,20 +97,6 @@ frc::trajectory::SpatialPath MakeStraightPath(
   };
   return frc::trajectory::SpatialPath::FromWaypoints(wps, {}, {}, markers,
                                                      limits, 0.05);
-}
-
-void PublishPose(talos::testing::Sim& sim, double x_m = 1.0, double y_m = 2.0,
-                 double yaw_rad = 0.0) {
-  sim.publish("/pose_estimator/state",
-              geometry::PoseEstimate{
-                  static_cast<std::uint64_t>(sim.now().nanos()),
-                  geometry::Pose2d{x_m, y_m, yaw_rad},
-                  geometry::Twist2d{0.0, 0.0, 0.0},
-                  /*valid=*/true,
-                  /*localized=*/true,
-                  0,
-                  0,
-              });
 }
 
 struct VelocitySubsystemNode {

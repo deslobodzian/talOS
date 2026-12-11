@@ -14,10 +14,10 @@ import tempfile
 import time
 import threading
 import unittest
-import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bridge_client import BINARY, TEXT, bound_port, receive
+from bridge_client import (BINARY, TEXT, bound_port, bridge_binaries,
+                           http_json, receive, stop as stop_processes, upgrade)
 
 
 def connect(port, stalled=False):
@@ -26,13 +26,7 @@ def connect(port, stalled=False):
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
     sock.settimeout(2)
     sock.connect(("127.0.0.1", port))
-    sock.sendall(b"GET /telemetry HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
-                 b"Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-                 b"Sec-WebSocket-Version: 13\r\n\r\n")
-    headers = b""
-    while not headers.endswith(b"\r\n\r\n"):
-        headers += receive(sock, 1)
-    return sock, headers
+    return sock, upgrade(sock)
 
 
 # Frames every reader receives before the probe ends. The non-reading client
@@ -288,8 +282,7 @@ def probe(binaries, clients, seconds=None, stalled=False, excess=False):
                 try:
                     while True:
                         wake.clear()
-                        with urllib.request.urlopen(f"http://127.0.0.1:{port}/system.json") as response:
-                            document = json.load(response)
+                        _, _, document = http_json(port, "GET", "/system.json")
                         stats = document["bridge"]
                         if filling.is_set() and not filled:
                             fill_window(sockets[0])
@@ -351,20 +344,16 @@ def probe(binaries, clients, seconds=None, stalled=False, excess=False):
         finally:
             for sock in sockets:
                 sock.close()
-            for process in reversed(processes):
-                if process.poll() is None:
-                    process.send_signal(signal.SIGTERM)
-                    process.wait(timeout=5)
-                for stream in (process.stdout, process.stderr):
-                    if stream:
-                        stream.close()
+            stop_processes(processes)
+            for process in processes:
+                if process.stderr:
+                    process.stderr.close()
 
 
 class BandwidthTest(unittest.TestCase):
     # REQ-OPS-23
     def test_limit_budget_and_stalled_isolation(self):
-        workspace = Path(os.environ["TEST_SRCDIR"]) / os.environ.get("TEST_WORKSPACE", "_main")
-        result = probe(workspace / "studio/bridge", 4, stalled=True, excess=True)
+        result = probe(bridge_binaries(), 4, stalled=True, excess=True)
         print(json.dumps(result), flush=True)
         self.assertTrue(result["excess_refused"])
         self.assertEqual(result["stats"]["clients"], 4)

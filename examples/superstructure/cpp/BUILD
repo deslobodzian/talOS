@@ -63,7 +63,8 @@ cc_test(
         "//talOS/devices:testing",
         "//talOS/node:allocation_probe",
         "//talOS/node:testing",
+        "//talOS/process:runfile_test_support",
+        "//talOS/process:test_support",
         "@googletest//:gtest_main",
-        "@rules_cc//cc/runfiles",
     ],
 )

@@ -82,6 +82,7 @@ cc_test(
         "//talOS/driver_station",
         "//talOS/node:allocation_probe",
         "//talOS/node:testing",
+        "//talOS/process:test_support",
         "@googletest//:gtest_main",
     ],
 )

@@ -5,7 +5,6 @@ from pathlib import Path
 import select
 import socket
 import struct
-import subprocess
 import sys
 import tempfile
 import threading
@@ -13,7 +12,7 @@ import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bridge_client import TEXT, bound_port, fast_slots, receive, stop, upgrade
+from bridge_client import (TEXT, fast_slots, receive, running_bridge, upgrade)
 
 # Control frames (RFC 6455 section 5.5).
 PING, PONG = 0x89, 0x8A
@@ -136,9 +135,7 @@ class ClientTimeout(unittest.TestCase):
         a client that only receives and answers pings must outlive it. The
         same holds for /drive clients, which take no telemetry slot.
         """
-        workspace = Path(os.environ["TEST_SRCDIR"]) / os.environ.get("TEST_WORKSPACE", "_main")
-        binaries = workspace / "studio/bridge"
-        processes, sockets = [], []
+        sockets = []
         healthy = drive = None
         with tempfile.TemporaryDirectory() as webroot, \
                 tempfile.TemporaryDirectory() as configs:
@@ -149,82 +146,78 @@ class ClientTimeout(unittest.TestCase):
                 "[dashboard]\ntitle = \"Pit\"\ndrive_clients = 2\n\n"
                 "[[widgets]]\nkind = \"number\"\nat = [0, 0, 2, 1]\n"
                 "channel = \"drive/velocity\"\n")
-            try:
-                # No publisher: the graph alone keeps the healthy client fed.
-                bridge = subprocess.Popen(
-                    [str(binaries / "studio_bridge"), f"/test/telemetry/i{os.getpid()}",
-                     "0", webroot, "--host", "127.0.0.1",
-                     "--config", str(Path(configs, "robot.toml"))],
-                    stdout=subprocess.PIPE, text=True)
-                processes.append(bridge)
-                port = bound_port(bridge)
-                opened = time.monotonic()
-                sock, headers = connect(port)
-                sockets.append(sock)
-                self.assertIn(b"101 ", headers)
-                healthy = Healthy(sock)
-                healthy.start()
-                # A /drive client that answers pings, outside the four slots.
-                sock, headers = connect(port, "/drive")
-                sockets.append(sock)
-                self.assertIn(b"101 ", headers)
-                drive = Healthy(sock)
-                drive.start()
-                # Three telemetry clients and one /drive client that send the
-                # upgrade and nothing more, and never read: the bridge's sends
-                # land in their receive buffers.
-                dead = []
-                for path in ("/telemetry",) * 3 + ("/drive",):
-                    last_data = time.monotonic()
-                    sock, headers = connect(port, path)
+            # No publisher: the graph alone keeps the healthy client fed.
+            with running_bridge(
+                f"/test/telemetry/i{os.getpid()}", webroot,
+                "--config", Path(configs, "robot.toml"),
+            ) as (bridge, port, _):
+                try:
+                    opened = time.monotonic()
+                    sock, headers = connect(port)
                     sockets.append(sock)
-                    dead.append(sock)
                     self.assertIn(b"101 ", headers)
-                self.assertTrue(healthy.wait_for(lambda count: count[1] == 4), healthy.error)
-                sock, headers = connect(port)
-                sock.close()
-                self.assertIn(b"503 ", headers, "four clients should fill the default limit")
-
-                # The bridge closes every dead client within the bound.
-                closed = closed_by_peer(dead, last_data + IDLE_TIMEOUT_S + LATE_S)
-                self.assertEqual(len(closed), len(dead),
-                                 f"{len(dead) - len(closed)} dead clients still open "
-                                 f"{time.monotonic() - last_data:.2f} s after their last "
-                                 f"data; bound {IDLE_TIMEOUT_S} s idle timeout + {LATE_S} s late")
-                self.assertGreaterEqual(
-                    min(closed.values()) - last_data, EARLIEST_CLOSE_S,
-                    "a dead client closed before the 16 s default idle timeout")
-                print(f"dead clients closed {max(closed.values()) - last_data:.2f} s after "
-                      f"their last data", flush=True)
-                sock, headers = connect(port)
-                sockets.append(sock)
-                self.assertIn(b"101 ", headers, "a fifth connection should take a freed slot")
-
-                # The healthy client, which sent nothing but pongs since its
-                # upgrade, is still sent graphs after the bound has passed.
-                self.assertTrue(healthy.wait_for(
-                    lambda count: count[0] > opened + IDLE_TIMEOUT_S + LATE_S),
-                    f"healthy client closed: {healthy.error}")
-                self.assertGreaterEqual(healthy.pings, 1, "the bridge never pinged")
-                self.assertIsNone(drive.error, f"/drive client closed: {drive.error}")
-                self.assertGreaterEqual(drive.pings, 1, "the bridge never pinged /drive")
-            finally:
-                # Shut down, join, then close: a shutdown wakes the healthy
-                # thread's recv at once, but on macOS closing the descriptor
-                # under it does not, and a close racing its wake left it
-                # waiting out the socket's HANG_S timeout.
-                for sock in sockets:
-                    try:
-                        sock.shutdown(socket.SHUT_RDWR)
-                    except OSError:
-                        pass
-                for reader in (healthy, drive):
-                    if reader:
-                        reader.join(HANG_S)
-                for sock in sockets:
+                    healthy = Healthy(sock)
+                    healthy.start()
+                    # A /drive client that answers pings, outside the four slots.
+                    sock, headers = connect(port, "/drive")
+                    sockets.append(sock)
+                    self.assertIn(b"101 ", headers)
+                    drive = Healthy(sock)
+                    drive.start()
+                    # Three telemetry clients and one /drive client that send the
+                    # upgrade and nothing more, and never read: the bridge's sends
+                    # land in their receive buffers.
+                    dead = []
+                    for path in ("/telemetry",) * 3 + ("/drive",):
+                        last_data = time.monotonic()
+                        sock, headers = connect(port, path)
+                        sockets.append(sock)
+                        dead.append(sock)
+                        self.assertIn(b"101 ", headers)
+                    self.assertTrue(healthy.wait_for(lambda count: count[1] == 4), healthy.error)
+                    sock, headers = connect(port)
                     sock.close()
-                stop(processes)
-                self.assertEqual(bridge.returncode, 0)
+                    self.assertIn(b"503 ", headers, "four clients should fill the default limit")
+
+                    # The bridge closes every dead client within the bound.
+                    closed = closed_by_peer(dead, last_data + IDLE_TIMEOUT_S + LATE_S)
+                    self.assertEqual(len(closed), len(dead),
+                                     f"{len(dead) - len(closed)} dead clients still open "
+                                     f"{time.monotonic() - last_data:.2f} s after their last "
+                                     f"data; bound {IDLE_TIMEOUT_S} s idle timeout + {LATE_S} s late")
+                    self.assertGreaterEqual(
+                        min(closed.values()) - last_data, EARLIEST_CLOSE_S,
+                        "a dead client closed before the 16 s default idle timeout")
+                    print(f"dead clients closed {max(closed.values()) - last_data:.2f} s after "
+                          f"their last data", flush=True)
+                    sock, headers = connect(port)
+                    sockets.append(sock)
+                    self.assertIn(b"101 ", headers, "a fifth connection should take a freed slot")
+
+                    # The healthy client, which sent nothing but pongs since its
+                    # upgrade, is still sent graphs after the bound has passed.
+                    self.assertTrue(healthy.wait_for(
+                        lambda count: count[0] > opened + IDLE_TIMEOUT_S + LATE_S),
+                        f"healthy client closed: {healthy.error}")
+                    self.assertGreaterEqual(healthy.pings, 1, "the bridge never pinged")
+                    self.assertIsNone(drive.error, f"/drive client closed: {drive.error}")
+                    self.assertGreaterEqual(drive.pings, 1, "the bridge never pinged /drive")
+                finally:
+                    # Shut down, join, then close: a shutdown wakes the healthy
+                    # thread's recv at once, but on macOS closing the descriptor
+                    # under it does not, and a close racing its wake left it
+                    # waiting out the socket's HANG_S timeout.
+                    for sock in sockets:
+                        try:
+                            sock.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                    for reader in (healthy, drive):
+                        if reader:
+                            reader.join(HANG_S)
+                    for sock in sockets:
+                        sock.close()
+            self.assertEqual(bridge.returncode, 0)
 
 
 if __name__ == "__main__":

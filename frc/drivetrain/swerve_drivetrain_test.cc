@@ -23,12 +23,13 @@
 #include <vector>
 
 #include "drivetrain/topics.h"
-#include "rules_cc/cc/runfiles/runfiles.h"
 #include "talOS/configuration/config_parser.h"
 #include "talOS/devices/testing.h"
 #include "talOS/introspection/describe.h"
 #include "talOS/node/allocation_probe.h"
 #include "talOS/node/testing.h"
+#include "talOS/process/runfile_test_support.h"
+#include "talOS/process/test_support.h"
 
 namespace drivetrain {
 namespace {
@@ -69,20 +70,9 @@ constexpr double kTau = 2 * std::numbers::pi;
 // flags, are valid.
 constexpr auto kConverged = std::chrono::milliseconds{60};
 
-std::string Runfile(const char* env) {
-  std::string error;
-  std::unique_ptr<rules_cc::cc::runfiles::Runfiles> runfiles(
-      rules_cc::cc::runfiles::Runfiles::CreateForTest(BAZEL_CURRENT_REPOSITORY,
-                                                      &error));
-  const char* location = std::getenv(env);
-  if (!runfiles || location == nullptr) {
-    throw std::runtime_error(std::string{"runfile unavailable: "} + env + " " +
-                             error);
-  }
-  return runfiles->Rlocation(location);
+std::string ConfigPath() {
+  return talos::testing::RunfileFromEnv("TALOS_TEST_CONFIG");
 }
-
-std::string ConfigPath() { return Runfile("TALOS_TEST_CONFIG"); }
 
 talos::config::RobotConfig Config() {
   return talos::config::ParseRobotConfig(ConfigPath());
@@ -98,8 +88,9 @@ struct Result {
 };
 
 Result RunNode(const std::string& args) {
-  const std::string command = "'" + Runfile("TALOS_TEST_NODE") + "' " + args +
-                              " --config '" + ConfigPath() + "' 2>&1";
+  const std::string command =
+      "'" + talos::testing::RunfileFromEnv("TALOS_TEST_NODE") + "' " + args +
+      " --config '" + ConfigPath() + "' 2>&1";
   FILE* pipe = ::popen(command.c_str(), "r");
   if (pipe == nullptr) throw std::runtime_error("popen failed");
   Result result{0, {}};
@@ -114,26 +105,31 @@ Result RunNode(const std::string& args) {
 
 // --- the node ------------------------------------------------------------
 
-// The test config with `extra` appended to the drivetrain's `table` header
-// ([subsystem] by default), written under TEST_TMPDIR.
-std::string ConfigWith(const std::string& extra,
-                       const std::string& table = "[subsystem]\n") {
+// The test config with the first `find` in drivetrain.toml replaced by
+// `replace`, written under TEST_TMPDIR.
+std::string ConfigEdited(const std::string& find, const std::string& replace) {
   const std::filesystem::path source = ConfigPath();
   const char* tmp = std::getenv("TEST_TMPDIR");
   const std::filesystem::path dir =
       std::filesystem::path{tmp != nullptr ? tmp : "/tmp"} /
       "drivetrain_config";
   std::filesystem::create_directories(dir);
-  // copy_file keeps the source's mode: a read-only checkout (CI) yields a
-  // read-only copy that overwrite_existing could not replace next time.
   std::filesystem::remove(dir / "robot.toml");
   std::filesystem::copy_file(source, dir / "robot.toml");
-  std::stringstream text;
-  text << std::ifstream{source.parent_path() / "drivetrain.toml"}.rdbuf();
-  std::string toml = text.str();
-  toml.insert(toml.find(table) + table.size(), extra + "\n");
-  std::ofstream{dir / "drivetrain.toml"} << toml;
+  std::string toml =
+      talos::testing::ReadTextFile(source.parent_path() / "drivetrain.toml");
+  const std::size_t at = toml.find(find);
+  if (at == std::string::npos) {
+    throw std::runtime_error("drivetrain.toml has no '" + find + "'");
+  }
+  toml.replace(at, find.size(), replace);
+  talos::testing::WriteTextFile(dir / "drivetrain.toml", toml);
   return (dir / "robot.toml").string();
+}
+
+std::string ConfigWith(const std::string& extra,
+                       const std::string& table = "[subsystem]\n") {
+  return ConfigEdited(table, table + extra + "\n");
 }
 
 class DrivetrainTest : public ::testing::Test {
@@ -1370,31 +1366,6 @@ TEST(DrivetrainBinary, LoggedSimRunReplaysWithoutDivergence) {
       << replay.output;
 }
 
-// The test config with the first `find` in drivetrain.toml replaced by
-// `replace`, written under TEST_TMPDIR.
-std::string ConfigEdited(const std::string& find, const std::string& replace) {
-  const std::filesystem::path source = ConfigPath();
-  const char* tmp = std::getenv("TEST_TMPDIR");
-  const std::filesystem::path dir =
-      std::filesystem::path{tmp != nullptr ? tmp : "/tmp"} /
-      "drivetrain_config";
-  std::filesystem::create_directories(dir);
-  // copy_file keeps the source's mode: a read-only checkout (CI) yields a
-  // read-only copy that overwrite_existing could not replace next time.
-  std::filesystem::remove(dir / "robot.toml");
-  std::filesystem::copy_file(source, dir / "robot.toml");
-  std::stringstream text;
-  text << std::ifstream{source.parent_path() / "drivetrain.toml"}.rdbuf();
-  std::string toml = text.str();
-  const std::size_t at = toml.find(find);
-  if (at == std::string::npos) {
-    throw std::runtime_error("drivetrain.toml has no '" + find + "'");
-  }
-  toml.replace(at, find.size(), replace);
-  std::ofstream{dir / "drivetrain.toml"} << toml;
-  return (dir / "robot.toml").string();
-}
-
 // Each bad drivetrain parameter throws at construction, naming the key.
 // REQ-CONTRACT-18
 TEST(DrivetrainParameters, BadParameterFailsConstruction) {
@@ -1422,13 +1393,8 @@ TEST(DrivetrainParameters, BadParameterFailsConstruction) {
        }) {
     SCOPED_TRACE(row.replace);
     Sim sim{ConfigEdited(row.find, row.replace)};
-    try {
-      sim.add<Drivetrain>("drivetrain");
-      ADD_FAILURE() << "accepted";
-    } catch (const std::invalid_argument& error) {
-      EXPECT_NE(std::string{error.what()}.find(row.key), std::string::npos)
-          << error.what();
-    }
+    EXPECT_TRUE(talos::testing::ThrowsContaining<std::invalid_argument>(
+        [&] { sim.add<Drivetrain>("drivetrain"); }, row.key));
   }
 }
 

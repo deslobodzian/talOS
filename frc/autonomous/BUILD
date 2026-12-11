@@ -182,6 +182,23 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "autonomous_test_support",
+    testonly = True,
+    hdrs = ["autonomous_test_support.h"],
+    deps = [
+        ":action",
+        ":progress",
+        ":routine_runner",
+        "//frc/trajectory",
+        "//talOS/geometry",
+        "//talOS/msgs:geometry",
+        "//talOS/node",
+        "//talOS/node:testing",
+        "@googletest//:gtest",
+    ],
+)
+
 cc_test(
     name = "routine_runner_test",
     size = "small",
@@ -189,6 +206,7 @@ cc_test(
     deps = [
         ":action",
         ":autonomous",
+        ":autonomous_test_support",
         ":field_mirror",
         ":routine_runner",
         "//frc/trajectory",
@@ -208,6 +226,7 @@ cc_test(
     deps = [
         ":action",
         ":autonomous",
+        ":autonomous_test_support",
         ":field_mirror",
         ":routine_runner",
         "//frc/trajectory",
@@ -266,6 +285,7 @@ cc_test(
         ":action",
         ":auto_coordinator",
         ":autonomous",
+        ":autonomous_test_support",
         ":drive_controller",
         ":field_mirror",
         ":match_session",
@@ -282,6 +302,7 @@ cc_test(
         "//talOS/node",
         "//talOS/node:allocation_probe",
         "//talOS/node:testing",
+        "//talOS/process:test_support",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
     ],
@@ -294,6 +315,7 @@ cc_test(
     deps = [
         ":action",
         ":auto_coordinator",
+        ":autonomous_test_support",
         ":drive_controller",
         ":messages",
         ":progress",

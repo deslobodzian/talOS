@@ -128,7 +128,9 @@ cc_test(
     visibility = ["//studio:__pkg__"],
     deps = [
         ":auto_api",
+        ":auto_test_util",
         "//studio/http:loopback_test_util",
+        "//talOS/process:test_support",
         "@googletest//:gtest_main",
         "@nlohmann_json//:json",
     ],
@@ -152,7 +154,9 @@ cc_test(
     visibility = ["//studio:__pkg__"],
     deps = [
         ":auto_api",
+        ":auto_test_util",
         "//studio/http:loopback_test_util",
+        "//talOS/process:test_support",
         "@googletest//:gtest_main",
         "@nlohmann_json//:json",
     ],

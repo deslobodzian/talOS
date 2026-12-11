@@ -8,89 +8,37 @@ import subprocess
 import sys
 import tempfile
 import unittest
-import urllib.error
-import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bridge_client import bound_port, stop
+from bridge_client import bridge_binaries, http_request, running_bridge
 
 
 MAX_SIM_SCENE_BYTES = 256 * 1024
 
 
-def bridge_binary() -> Path:
-    workspace = Path(os.environ["TEST_SRCDIR"]) / os.environ.get(
-        "TEST_WORKSPACE", "_main"
-    )
-    return workspace / "studio/bridge/studio_bridge"
-
-
-def http_request(port: int, path: str, method: str = "GET"):
-    """Returns (status, lowercased_headers, body) over loopback HTTP."""
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{port}{path}", method=method
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            headers = {k.lower(): v for k, v in resp.headers.items()}
-            return resp.status, headers, resp.read()
-    except urllib.error.HTTPError as err:
-        headers = {k.lower(): v for k, v in err.headers.items()}
-        body = err.read()
-        err.close()
-        return err.code, headers, body
-
-
 class SimSceneEndpointTest(unittest.TestCase):
     # REQ-DEV-56, REQ-SAFE-35
     def test_sim_scene_serves_200_404_413_no_store_and_rejects_non_get(self):
-        binary = str(bridge_binary())
         topic = f"/test/telemetry/sim_scene_{os.getpid()}"
-        processes = []
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             webroot = tmp_path / "webroot"
             webroot.mkdir()
             scene_path = tmp_path / "sim_scene.json"
 
-            try:
-                # 1. Without --sim-scene: GET /sim/scene.json -> 404 + no-store.
-                bare = subprocess.Popen(
-                    [binary, topic, "0", str(webroot), "--host", "127.0.0.1"],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                )
-                processes.append(bare)
-                bare_port = bound_port(bare)
-
-                status, headers, _ = http_request(bare_port, "/sim/scene.json")
+            # 1. Without --sim-scene: GET /sim/scene.json -> 404 + no-store.
+            with running_bridge(topic, webroot) as (bare, bare_port, _):
+                status, headers, _ = http_request(bare_port, "GET", "/sim/scene.json")
                 self.assertEqual(status, 404)
                 self.assertEqual(headers.get("cache-control"), "no-store")
-                self.assertEqual(
-                    headers.get("x-content-type-options"), "nosniff"
-                )
+                self.assertEqual(headers.get("x-content-type-options"), "nosniff")
+            self.assertEqual(bare.returncode, 0)
 
-                # 2. With --sim-scene pointing to a path not yet created: 404.
-                bridge = subprocess.Popen(
-                    [
-                        binary,
-                        topic,
-                        "0",
-                        str(webroot),
-                        "--host",
-                        "127.0.0.1",
-                        "--sim-scene",
-                        str(scene_path),
-                    ],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                )
-                processes.append(bridge)
-                port = bound_port(bridge)
-
-                status, headers, _ = http_request(port, "/sim/scene.json")
+            # 2. With --sim-scene pointing to a path not yet created: 404.
+            with running_bridge(topic, webroot, "--sim-scene", scene_path) as (
+                bridge, port, _
+            ):
+                status, headers, _ = http_request(port, "GET", "/sim/scene.json")
                 self.assertEqual(status, 404)
                 self.assertEqual(headers.get("cache-control"), "no-store")
 
@@ -114,16 +62,14 @@ class SimSceneEndpointTest(unittest.TestCase):
                 scene_bytes = json.dumps(scene_doc).encode("utf-8")
                 scene_path.write_bytes(scene_bytes)
 
-                status, headers, body = http_request(port, "/sim/scene.json")
+                status, headers, body = http_request(port, "GET", "/sim/scene.json")
                 self.assertEqual(status, 200)
                 self.assertEqual(
                     headers.get("content-type"),
                     "application/json; charset=utf-8",
                 )
                 self.assertEqual(headers.get("cache-control"), "no-store")
-                self.assertEqual(
-                    headers.get("x-content-type-options"), "nosniff"
-                )
+                self.assertEqual(headers.get("x-content-type-options"), "nosniff")
                 self.assertEqual(body, scene_bytes)
 
                 # 4. Exact 256 KiB boundary succeeds (200).
@@ -134,7 +80,7 @@ class SimSceneEndpointTest(unittest.TestCase):
                 self.assertEqual(len(exact_bytes), MAX_SIM_SCENE_BYTES)
                 scene_path.write_bytes(exact_bytes)
 
-                status, headers, body = http_request(port, "/sim/scene.json")
+                status, headers, body = http_request(port, "GET", "/sim/scene.json")
                 self.assertEqual(status, 200)
                 self.assertEqual(headers.get("cache-control"), "no-store")
                 self.assertEqual(body, exact_bytes)
@@ -144,13 +90,13 @@ class SimSceneEndpointTest(unittest.TestCase):
                 self.assertEqual(len(over_bytes), MAX_SIM_SCENE_BYTES + 1)
                 scene_path.write_bytes(over_bytes)
 
-                status, headers, _ = http_request(port, "/sim/scene.json")
+                status, headers, _ = http_request(port, "GET", "/sim/scene.json")
                 self.assertEqual(status, 413)
                 self.assertEqual(headers.get("cache-control"), "no-store")
 
                 # 5b. Empty 0-byte scene file is rejected with 404 (not empty 200 JSON).
                 scene_path.write_bytes(b"")
-                status, headers, _ = http_request(port, "/sim/scene.json")
+                status, headers, _ = http_request(port, "GET", "/sim/scene.json")
                 self.assertEqual(status, 404)
                 self.assertEqual(headers.get("cache-control"), "no-store")
 
@@ -159,7 +105,7 @@ class SimSceneEndpointTest(unittest.TestCase):
                 outside.write_bytes(scene_bytes)
                 scene_path.unlink()
                 scene_path.symlink_to(outside)
-                status, headers, _ = http_request(port, "/sim/scene.json")
+                status, headers, _ = http_request(port, "GET", "/sim/scene.json")
                 self.assertEqual(status, 404)
                 self.assertEqual(headers.get("cache-control"), "no-store")
                 scene_path.unlink()
@@ -178,35 +124,21 @@ class SimSceneEndpointTest(unittest.TestCase):
                     self.assertIn(b"405 Method Not Allowed", reply, method)
                     self.assertIn(b"Allow: GET", reply, method)
                     self.assertIn(b"Cache-Control: no-store", reply, method)
+            self.assertEqual(bridge.returncode, 0)
 
-                # 6. `--sim-scene=PATH` equals-form works identically.
-                eq_bridge = subprocess.Popen(
-                    [
-                        binary,
-                        topic,
-                        "0",
-                        str(webroot),
-                        "--host=127.0.0.1",
-                        f"--sim-scene={scene_path}",
-                    ],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                )
-                processes.append(eq_bridge)
-                eq_port = bound_port(eq_bridge)
-                status, headers, body = http_request(eq_port, "/sim/scene.json")
+            # 6. `--sim-scene=PATH` equals-form works identically.
+            with running_bridge(topic, webroot, f"--sim-scene={scene_path}") as (
+                eq_bridge, eq_port, _
+            ):
+                status, headers, body = http_request(eq_port, "GET", "/sim/scene.json")
                 self.assertEqual(status, 200)
                 self.assertEqual(headers.get("cache-control"), "no-store")
                 self.assertEqual(body, scene_bytes)
-            finally:
-                stop(processes)
-                for process in processes:
-                    self.assertEqual(process.returncode, 0)
+            self.assertEqual(eq_bridge.returncode, 0)
 
     # REQ-DEV-56, REQ-SAFE-35
     def test_sim_scene_option_validation_and_describe(self):
-        binary = str(bridge_binary())
+        binary = str(bridge_binaries() / "studio_bridge")
         for bad_args in (["--sim-scene"], ["--sim-scene="]):
             proc = subprocess.run(
                 [binary, *bad_args],

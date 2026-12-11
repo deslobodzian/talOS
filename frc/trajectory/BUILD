@@ -117,6 +117,7 @@ cc_test(
     deps = [
         ":test_fixtures",
         ":trajectory",
+        "//talOS/process:test_support",
         "@googletest//:gtest_main",
         "@rules_cc//cc/runfiles",
     ],
@@ -150,6 +151,7 @@ cc_test(
     srcs = ["mpcc_controller_test.cc"],
     deps = [
         ":trajectory",
+        "//talOS/process:test_support",
         "@googletest//:gtest_main",
     ],
 )

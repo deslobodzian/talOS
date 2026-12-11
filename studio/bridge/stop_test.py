@@ -10,7 +10,7 @@ import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bridge_client import bound_port, receive, upgrade
+from bridge_client import bound_port, bridge_binaries, receive, upgrade
 
 # The launcher SIGKILLs a member still alive kStopTimeout (2 s,
 # talOS/launcher/launcher.h; REQ-OPS-06) after its stop signal, kStopSignal
@@ -28,14 +28,13 @@ HANG_S = 20
 
 class BridgeStop(unittest.TestCase):
     def setUp(self):
-        workspace = Path(os.environ["TEST_SRCDIR"]) / os.environ.get("TEST_WORKSPACE", "_main")
         webroot = tempfile.TemporaryDirectory()
         self.addCleanup(webroot.cleanup)
         Path(webroot.name, "index.html").write_text("<!doctype html>\n")
         self.sockets = []
         # No publisher: the bridge serves HTTP and waits for the segment.
         self.bridge = subprocess.Popen(
-            [str(workspace / "studio/bridge/studio_bridge"),
+            [str(bridge_binaries() / "studio_bridge"),
              f"/test/telemetry/s{os.getpid()}", "0", webroot.name,
              "--host", "127.0.0.1"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)

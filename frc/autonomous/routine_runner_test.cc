@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "frc/autonomous/action.h"
+#include "frc/autonomous/autonomous_test_support.h"
 #include "frc/autonomous/field_mirror.h"
 #include "frc/trajectory/holonomic_follower.h"
 #include "frc/trajectory/mpcc_controller.h"
@@ -46,64 +47,7 @@ using frc::trajectory::TrajectorySample;
 using talos::config::FieldConfig;
 using talos::geometry::SE2;
 using talos::testing::AllocationProbe;
-
-constexpr double kFieldLengthM = 16.0;
-constexpr double kFieldWidthM = 8.0;
-constexpr double kCorridorM = 0.25;
-constexpr double kSampleStepM = 0.05;
-constexpr double kTickDtS = 0.02;
-constexpr std::int64_t kTickDtNs = 20'000'000LL;
-constexpr std::int64_t kStartTimeNs = 1'000'000'000LL;
-constexpr double kPosTolM = 0.12;
-constexpr double kYawTolRad = 0.08;
-constexpr double kExactEps = 1e-9;
-constexpr double kDwellSpeedEpsMps = 1e-6;
-constexpr int kMaxSimTicks = 600;
-constexpr double kHalfPiRad = 0.5 * std::numbers::pi;
-
-constexpr StraightLineLimits kTestStraightLineLimits{
-    .max_linear_mps = 3.0,
-    .max_linear_accel_mps2 = 4.0,
-    .max_angular_radps = 3.0,
-    .max_angular_accel_radps2 = 6.0,
-};
-
-SE2<double> MakePose(double x_m, double y_m, double yaw_rad) {
-  return SE2<double>(yaw_rad, SE2<double>::Vector2(x_m, y_m));
-}
-
-talos::Time TickTime(int tick) {
-  return talos::Time::from_nanos(kStartTimeNs +
-                                 static_cast<std::int64_t>(tick) * kTickDtNs);
-}
-
-// Integrates robot-frame DriveCommand forward one tick in the field frame.
-struct KinematicPlant {
-  SE2<double> pose = MakePose(0.0, 0.0, 0.0);
-  double vx_robot_mps = 0.0;
-  double vy_robot_mps = 0.0;
-  double omega_radps = 0.0;
-
-  void Apply(const DriveCommand& cmd, double dt_s) {
-    if (cmd.active) {
-      vx_robot_mps = cmd.vx_mps;
-      vy_robot_mps = cmd.vy_mps;
-      omega_radps = cmd.omega_radps;
-    } else {
-      vx_robot_mps = 0.0;
-      vy_robot_mps = 0.0;
-      omega_radps = 0.0;
-    }
-    const double yaw = pose.angle();
-    const double c = std::cos(yaw);
-    const double s = std::sin(yaw);
-    const double vx_field = c * vx_robot_mps - s * vy_robot_mps;
-    const double vy_field = s * vx_robot_mps + c * vy_robot_mps;
-    pose = MakePose(pose.translation().x() + vx_field * dt_s,
-                    pose.translation().y() + vy_field * dt_s,
-                    pose.angle() + omega_radps * dt_s);
-  }
-};
+using namespace frc::autonomous::testing;
 
 // Stateful test action counting starts, steps, cancels, and recording context.
 class RecordingAction final : public AutoAction {
@@ -151,21 +95,6 @@ class RecordingAction final : public AutoAction {
   ActionStatus terminal_;
 };
 
-// Simple straight spatial path along +X from (1, 2) to (3, 2).
-SpatialPath MakeSimpleSpatialPath(
-    std::vector<SpatialEventMarker> markers = {}) {
-  const std::vector<SpatialWaypoint> wps = {
-      {.x_m = 1.0, .y_m = 2.0, .yaw_rad = 0.0, .corridor_m = kCorridorM},
-      {.x_m = 3.0, .y_m = 2.0, .yaw_rad = 0.0, .corridor_m = kCorridorM},
-  };
-  const SpatialSpeedLimits limits{
-      .max_linear_mps = 2.5,
-      .max_linear_accel_mps2 = 3.5,
-      .max_centripetal_accel_mps2 = 3.5,
-  };
-  return SpatialPath::FromWaypoints(wps, {}, {}, markers, limits, kSampleStepM);
-}
-
 // Builds a 2-split timed trajectory with zero velocity at each split boundary:
 // split 0: t in [0, 0.5], x: 1.0 -> 2.0; split 1: t in [0.5, 1.0], x: 2.0
 // -> 3.0.
@@ -188,25 +117,6 @@ Trajectory MakeTwoSplitTrajectory(std::vector<EventMarker> events = {}) {
   };
   return Trajectory(std::move(samples), Interpolation::kHermite,
                     std::move(events), {0, 2});
-}
-
-RoutineMotionConfig MakeTestMotionConfig() {
-  RoutineMotionConfig cfg;
-  cfg.mpcc.dt_s = 0.05;
-  cfg.mpcc.max_linear_mps = 3.0;
-  cfg.mpcc.max_linear_accel_mps2 = 4.0;
-  cfg.mpcc.max_angular_radps = 3.0;
-  cfg.mpcc.max_angular_accel_radps2 = 6.0;
-  cfg.mpcc.position_tolerance_m = 0.10;
-  cfg.mpcc.yaw_tolerance_rad = 0.06;
-  cfg.mpcc.end_speed_tolerance_mps = 0.15;
-  cfg.mpcc.end_omega_tolerance_radps = 0.20;
-  cfg.follower.max_linear_mps = 3.5;
-  cfg.follower.max_angular_radps = 4.0;
-  cfg.follower.position_tolerance_m = 0.08;
-  cfg.follower.heading_tolerance_rad = 0.06;
-  cfg.straight_line = kTestStraightLineLimits;
-  return cfg;
 }
 
 // ---------------------------------------------------------------------------
@@ -738,21 +648,7 @@ TEST(RoutineRunnerMotionTest, DriveToReachesTargetPoseAndHandlesZeroMove) {
   KinematicPlant plant{.pose = MakePose(1.0, 1.0, 0.0)};
   runner->Start(0, TickTime(0), /*alliance_red=*/false);
 
-  RunnerOutput out{};
-  for (int tick = 0; tick < kMaxSimTicks; ++tick) {
-    out = runner->Step(RunnerInput{
-        .now = TickTime(tick),
-        .pose = plant.pose,
-        .vx_mps = plant.vx_robot_mps,
-        .vy_mps = plant.vy_robot_mps,
-        .omega_radps = plant.omega_radps,
-        .pose_valid = true,
-    });
-    plant.Apply(out.drive, kTickDtS);
-    if (out.phase != RunnerPhase::kRunning) {
-      break;
-    }
-  }
+  const RunnerOutput out = RunToFinish(*runner, plant, 0);
 
   EXPECT_EQ(out.phase, RunnerPhase::kFinished);
   EXPECT_NEAR(plant.pose.translation().x(), 2.5, kPosTolM);
@@ -1361,21 +1257,7 @@ TEST(RoutineRunnerAllocationTest, FullRoutineExecutionAllocatesNothing) {
   // 1. Full red-alliance routine run (0 allocs).
   KinematicPlant plant{.pose = *red_start};
   runner->Start(0, TickTime(0), /*alliance_red=*/true);
-  RunnerOutput out{};
-  for (int tick = 0; tick < kMaxSimTicks; ++tick) {
-    out = runner->Step(RunnerInput{
-        .now = TickTime(tick),
-        .pose = plant.pose,
-        .vx_mps = plant.vx_robot_mps,
-        .vy_mps = plant.vy_robot_mps,
-        .omega_radps = plant.omega_radps,
-        .pose_valid = true,
-    });
-    plant.Apply(out.drive, kTickDtS);
-    if (out.phase != RunnerPhase::kRunning) {
-      break;
-    }
-  }
+  const RunnerOutput out = RunToFinish(*runner, plant, 0);
 
   // 2. Restart on blue alliance, run a few ticks, then Cancel() and Reset().
   runner->Start(0, TickTime(0), /*alliance_red=*/false);

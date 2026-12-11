@@ -52,24 +52,176 @@
 #include "talOS/hardware/packet.h"
 #include "talOS/launcher/hardware_record.h"
 #include "talOS/launcher/session_retention.h"
+#include "talOS/process/test_support.h"
 #include "talOS/protocol/types.h"
 #include "talOS/telemetry/frames.h"
 
 namespace studio::review {
 namespace {
 
+namespace ds = talos::driver_station;
+namespace fs = std::filesystem;
+namespace hw = talos::hardware;
+namespace tlog = talos::event::log;
 using nlohmann::json;
+using talos::event::Context;
+using talos::event::EventKind;
+using talos::event::MonotonicTime;
+using talos::event::Registration;
+using talos::event::SourceKind;
+using talos::testing::ReadTextFile;
+using talos::testing::ScopedTempDir;
+using talos::testing::WriteTextFile;
 using testing::kStartNs;
 
 constexpr std::int64_t kMs = 1'000'000;
 constexpr std::int64_t kSecond = 1'000 * kMs;
+constexpr std::size_t kDefaultCacheBytes = 1u << 20;
 
-std::string Directory() {
-  return ::testing::TempDir() + "/review_" + std::to_string(getpid());
+// Builds a Registration for any FlatBuffers struct T (carrying its reflection
+// schema) or talos::hardware::Packet (schema name + hash only).
+template <typename T>
+Registration MakeReg(std::uint16_t id, std::string name,
+                     SourceKind kind = SourceKind::SENDER) {
+  using D = talos::Descriptor<T>;
+  Registration reg;
+  reg.id = id;
+  reg.kind = kind;
+  reg.name = std::move(name);
+  reg.message_bytes = sizeof(T);
+  if constexpr (std::is_same_v<T, hw::Packet>) {
+    reg.schema = {std::string{D::kName}, D::kHash, {}};
+  } else {
+    reg.schema = {std::string{D::kName}, D::kHash,
+                  std::string{reinterpret_cast<const char*>(D::kBfbs.data()),
+                              D::kBfbs.size()}};
+  }
+  return reg;
+}
+
+Registration MakeCustomReg(std::uint16_t id, std::string name,
+                           std::size_t message_bytes,
+                           talos::schema::Identity schema,
+                           SourceKind kind = SourceKind::SENDER) {
+  Registration reg;
+  reg.id = id;
+  reg.kind = kind;
+  reg.name = std::move(name);
+  reg.message_bytes = message_bytes;
+  reg.schema = std::move(schema);
+  return reg;
+}
+
+hw::Packet EncodeDs(std::uint32_t flags, float match_time_s = 0.0f) {
+  ds::DriverStationData data{};
+  data.fms.flags = flags;
+  data.fms.match_time_s = match_time_s;
+  hw::Packet pkt{};
+  pkt.size = static_cast<std::uint32_t>(ds::Encode(data, pkt.data));
+  EXPECT_GT(pkt.size, 0u);
+  return pkt;
+}
+
+hw::Packet EncodeHwState(const hw::State& s) {
+  hw::Packet pkt{};
+  pkt.size = static_cast<std::uint32_t>(hw::Encode(s, pkt.data));
+  EXPECT_GT(pkt.size, 0u);
+  return pkt;
+}
+
+// Concise builder around tlog::LogWriter for synthetic `.tlog` files in tests.
+class LogFixtureBuilder {
+ public:
+  LogFixtureBuilder(const std::string& path, const std::string& process,
+                    const std::vector<Registration>& regs,
+                    std::int64_t start_ns = kStartNs,
+                    std::size_t buf_bytes = 16384, std::size_t max_files = 1,
+                    std::uint64_t session_id = 1)
+      : writer_{path, process,
+                tlog::LogWriterOptions{buf_bytes, max_files, false},
+                session_id} {
+    writer_.start(regs, MonotonicTime::from_nanos(start_ns));
+  }
+
+  void SendBytes(std::uint16_t id, std::int64_t time_ns,
+                 std::span<const std::byte> bytes,
+                 std::int64_t publish_ns = -1) {
+    Context ctx{};
+    ctx.dispatch_index = ++seq_;
+    ctx.event_time = MonotonicTime::from_nanos(time_ns);
+    ctx.now =
+        MonotonicTime::from_nanos(publish_ns == -1 ? time_ns : publish_ns);
+    writer_.send(ctx, id, bytes, 0, seq_);
+  }
+
+  template <typename T>
+  void Send(std::uint16_t id, std::int64_t time_ns, const T& msg) {
+    SendBytes(id, time_ns, std::as_bytes(std::span{&msg, 1}));
+  }
+
+  template <typename T>
+  void SendAt(std::uint16_t id, std::int64_t event_ns, std::int64_t publish_ns,
+              const T& msg) {
+    Context ctx{};
+    ctx.dispatch_index = ++seq_;
+    ctx.event_time = MonotonicTime::from_nanos(event_ns);
+    ctx.now = MonotonicTime::from_nanos(publish_ns);
+    writer_.send(ctx, id, std::as_bytes(std::span{&msg, 1}), 0, seq_);
+  }
+
+  void DispatchBytes(std::uint16_t id, std::int64_t event_ns,
+                     std::int64_t publish_ns, std::span<const std::byte> bytes,
+                     EventKind kind = EventKind::MESSAGE) {
+    Context ctx{};
+    ctx.kind = kind;
+    ctx.source_id = id;
+    ctx.dispatch_index = ++seq_;
+    ctx.sequence = seq_;
+    ctx.event_time = ctx.now = MonotonicTime::from_nanos(event_ns);
+    ctx.publish_time = MonotonicTime::from_nanos(publish_ns);
+    writer_.dispatch(ctx, bytes);
+  }
+
+  template <typename T>
+  void Dispatch(std::uint16_t id, std::int64_t event_ns,
+                std::int64_t publish_ns, const T& msg) {
+    DispatchBytes(id, event_ns, publish_ns, std::as_bytes(std::span{&msg, 1}));
+  }
+
+  tlog::LogWriter& raw() { return writer_; }
+
+  void Finish() {
+    writer_.flush();
+    ASSERT_FALSE(writer_.failed()) << writer_.error();
+  }
+
+ private:
+  tlog::LogWriter writer_;
+  std::uint64_t seq_{0};
+};
+
+void PatchManifest(const std::string& dir, std::string_view insertion) {
+  std::string text = ReadTextFile(dir + "/manifest.json");
+  text.insert(1, insertion);
+  WriteTextFile(dir + "/manifest.json", text);
+}
+
+const Sample* FindSample(const std::vector<Sample>& snap, ChannelRef ref) {
+  const auto it = std::find_if(snap.begin(), snap.end(), [&](const Sample& s) {
+    return s.channel.topic == ref.topic && s.channel.channel == ref.channel;
+  });
+  return it == snap.end() ? nullptr : &*it;
+}
+
+bool HasChannel(const json& doc, std::string_view name) {
+  for (const auto& ch : doc["channels"]) {
+    if (ch["name"] == name) return true;
+  }
+  return false;
 }
 
 // `log_dump --format jsonl <dir>`, one object per record.
-std::vector<json> LogDump(const std::string& dir) {
+std::vector<json> LogDump(const std::string& dir, const fs::path& scratch_dir) {
   std::string error;
   std::unique_ptr<rules_cc::cc::runfiles::Runfiles> runfiles(
       rules_cc::cc::runfiles::Runfiles::CreateForTest(BAZEL_CURRENT_REPOSITORY,
@@ -78,7 +230,7 @@ std::vector<json> LogDump(const std::string& dir) {
   const char* location = std::getenv("TALOS_LOG_DUMP");
   if (location == nullptr) throw std::runtime_error("TALOS_LOG_DUMP unset");
   const std::string binary = runfiles->Rlocation(location);
-  const std::string output = Directory() + "/log_dump.jsonl";
+  const std::string output = (scratch_dir / "log_dump.jsonl").string();
   const pid_t child = fork();
   if (child == 0) {
     if (freopen(output.c_str(), "w", stdout) == nullptr) _exit(126);
@@ -144,16 +296,54 @@ std::vector<Expected> Values(
 
 class ReviewTest : public ::testing::Test {
  protected:
+  // RAII session directory inside Library(); removed on destruction even if an
+  // ASSERT returns early.
+  class ScopedSession {
+   public:
+    explicit ScopedSession(std::string id, bool with_fixture = false)
+        : id_{std::move(id)}, dir_{Library() + "/" + id_} {
+      if (with_fixture) {
+        testing::WriteFixtureSession(dir_);
+      } else {
+        fs::create_directories(dir_);
+      }
+    }
+    ~ScopedSession() {
+      std::error_code ec;
+      fs::remove_all(dir_, ec);
+    }
+    ScopedSession(const ScopedSession&) = delete;
+    ScopedSession& operator=(const ScopedSession&) = delete;
+    ScopedSession(ScopedSession&& other) noexcept
+        : id_{std::move(other.id_)}, dir_{std::exchange(other.dir_, {})} {}
+
+    const std::string& id() const { return id_; }
+    const std::string& dir() const { return dir_; }
+    std::string file(std::string_view rel) const {
+      return dir_ + "/" + std::string{rel};
+    }
+
+   private:
+    std::string id_;
+    std::string dir_;
+  };
+
   static void SetUpTestSuite() {
-    std::filesystem::remove_all(Directory());
-    testing::WriteFixtureSession(Directory() + "/library/s1");
-    records_ = new std::vector<json>(LogDump(Directory() + "/library/s1"));
+    root_ = new ScopedTempDir();
+    testing::WriteFixtureSession(Library() + "/s1");
+    records_ = new std::vector<json>(LogDump(Library() + "/s1", root_->path()));
   }
   static void TearDownTestSuite() {
     delete records_;
-    std::filesystem::remove_all(Directory());
+    records_ = nullptr;
+    delete root_;
+    root_ = nullptr;
   }
-  static std::string Library() { return Directory() + "/library"; }
+  static std::string Directory() { return root_->path().string(); }
+  static std::string Library() { return (root_->path() / "library").string(); }
+  static std::vector<json> RunLogDump(const std::string& dir) {
+    return LogDump(dir, root_->path());
+  }
 
   // Shot positions, Driver Station match times and request demands, as
   // log_dump decodes them from each channel's canonical records: the
@@ -182,9 +372,11 @@ class ReviewTest : public ::testing::Test {
                   });
   }
 
+  static ScopedTempDir* root_;
   static std::vector<json>* records_;
 };
 
+ScopedTempDir* ReviewTest::root_ = nullptr;
 std::vector<json>* ReviewTest::records_ = nullptr;
 
 // The value an expected series' bucket holds: count, min, max, last and the
@@ -537,14 +729,14 @@ TEST_F(ReviewTest, SeriesPastItsChannelCapIsRefused) {
 // kept its index for the server's life.
 // REQ-OPS-42
 TEST_F(ReviewTest, OpenSessionsStayWithinTheirCap) {
-  const std::filesystem::path library = Directory() + "/many";
-  std::filesystem::create_directories(library);
+  const ScopedTempDir tmp;
+  const fs::path library = tmp.path() / "many";
+  fs::create_directories(library);
   for (std::size_t i = 0; i <= kMaxOpenSessions; ++i) {
-    std::filesystem::copy(Library() + "/s1",
-                          library / ("s" + std::to_string(i)),
-                          std::filesystem::copy_options::recursive);
+    fs::copy(Library() + "/s1", library / ("s" + std::to_string(i)),
+             fs::copy_options::recursive);
   }
-  Review review{library, 1u << 20};
+  Review review{library, kDefaultCacheBytes};
   const Response first = review.Get("/review/s0/bounds.json", "");
   ASSERT_EQ(first.status, 200) << first.body;
   for (std::size_t i = 1; i <= kMaxOpenSessions; ++i) {
@@ -558,7 +750,6 @@ TEST_F(ReviewTest, OpenSessionsStayWithinTheirCap) {
   EXPECT_EQ(again.status, 200);
   EXPECT_EQ(again.body, first.body);
   EXPECT_EQ(review.open_sessions(), kMaxOpenSessions);
-  std::filesystem::remove_all(library);
 }
 
 // Guards that a request names only a session directory inside the library:
@@ -566,10 +757,10 @@ TEST_F(ReviewTest, OpenSessionsStayWithinTheirCap) {
 // refused, never opened.
 // REQ-OPS-41
 TEST_F(ReviewTest, SessionIdOutsideTheLibraryIsRefused) {
-  const std::string outside = Directory() + "/outside";
-  testing::WriteFixtureSession(outside);
-  std::filesystem::create_directory_symlink(outside, Library() + "/link");
-  Review review{Library(), 1u << 20};
+  const ScopedTempDir outside_tmp;
+  testing::WriteFixtureSession(outside_tmp.path().string());
+  fs::create_directory_symlink(outside_tmp.path(), Library() + "/link");
+  Review review{Library(), kDefaultCacheBytes};
   EXPECT_EQ(review.Get("/review/s1/bounds.json", "").status, 200);
   for (const std::string id :
        {"..", ".", "%2e%2e", ".hidden", "a\\b", "link", "missing"}) {
@@ -582,37 +773,32 @@ TEST_F(ReviewTest, SessionIdOutsideTheLibraryIsRefused) {
       json::parse(review.Get("/review/sessions.json", "").body);
   ASSERT_EQ(sessions.size(), 1u) << sessions.dump();
   EXPECT_EQ(sessions[0]["id"], "s1");
-  std::filesystem::remove(Library() + "/link");
-  std::filesystem::remove_all(outside);
+  fs::remove(Library() + "/link");
 }
 
 // Guards that a log of another format version is refused, naming the file
 // and both versions, rather than read as this version.
 // REQ-OPS-41
 TEST_F(ReviewTest, UnknownLogVersionIsRefusedNamingFileAndVersions) {
-  const std::string dir = Library() + "/old";
-  testing::WriteFixtureSession(dir);
-  const std::string path = dir + "/observer.tlog";
+  const ScopedSession sess("old", /*with_fixture=*/true);
+  const std::string path = sess.file("observer.tlog");
   {
     std::fstream file{path, std::ios::in | std::ios::out | std::ios::binary};
-    const std::uint32_t version =
-        talos::event::log::OLDEST_READABLE_VERSION - 1;
-    file.seekp(offsetof(talos::event::log::FileHeader, version));
+    const std::uint32_t version = tlog::OLDEST_READABLE_VERSION - 1;
+    file.seekp(offsetof(tlog::FileHeader, version));
     file.write(reinterpret_cast<const char*>(&version), sizeof version);
   }
-  Review review{Library(), 1u << 20};
+  Review review{Library(), kDefaultCacheBytes};
   const Response response = review.Get("/review/old/bounds.json", "");
   EXPECT_EQ(response.status, 422);
   EXPECT_NE(response.body.find(path), std::string::npos) << response.body;
   // The version read, then those this build reads.
   for (const std::string& version :
-       {"version " +
-            std::to_string(talos::event::log::OLDEST_READABLE_VERSION - 1),
-        std::to_string(talos::event::log::OLDEST_READABLE_VERSION) + " to " +
-            std::to_string(talos::event::log::FORMAT_VERSION)}) {
+       {"version " + std::to_string(tlog::OLDEST_READABLE_VERSION - 1),
+        std::to_string(tlog::OLDEST_READABLE_VERSION) + " to " +
+            std::to_string(tlog::FORMAT_VERSION)}) {
     EXPECT_NE(response.body.find(version), std::string::npos) << response.body;
   }
-  std::filesystem::remove_all(dir);
 }
 
 // Guards: a session recorded under another hardware protocol (its manifest
@@ -622,21 +808,13 @@ TEST_F(ReviewTest, UnknownLogVersionIsRefusedNamingFileAndVersions) {
 // fixture session, of this build's protocol, carries null.
 // REQ-OPS-51, REQ-OPS-41
 TEST_F(ReviewTest, SessionOfAnotherHardwareProtocolServesNoHardwareChannel) {
-  const std::string dir = Library() + "/older";
-  testing::WriteFixtureSession(dir);
+  const ScopedSession sess("older", /*with_fixture=*/true);
   const std::uint16_t other = talos::protocol::kProtocolVersion - 1;
-  {
-    std::ifstream in{dir + "/manifest.json"};
-    std::string text{std::istreambuf_iterator<char>{in}, {}};
-    text.insert(
-        1, "\n  \"hardware_protocol_version\": " + std::to_string(other) + ",");
-    std::ofstream{dir + "/manifest.json"} << text;
-  }
-  Review review{Library(), 1u << 20};
+  PatchManifest(sess.dir(), "\n  \"hardware_protocol_version\": " +
+                                std::to_string(other) + ",");
+  Review review{Library(), kDefaultCacheBytes};
   const Response channels = review.Get("/review/older/channels.json", "");
   ASSERT_EQ(channels.status, 200) << channels.body;
-  // Held in a local: a range-for over a member of the temporary would read
-  // the document after its destruction.
   const json listed = json::parse(channels.body);
   std::vector<std::string> names;
   for (const auto& channel : listed["channels"]) {
@@ -662,7 +840,6 @@ TEST_F(ReviewTest, SessionOfAnotherHardwareProtocolServesNoHardwareChannel) {
       json::parse(
           review.Get("/review/s1/bounds.json", "").body)["hardware_not_decoded"]
           .is_null());
-  std::filesystem::remove_all(dir);
 }
 
 // A reflection schema whose one struct, "t.Loop", holds a field of its own
@@ -689,40 +866,13 @@ std::string SelfContainingSchema() {
 // of recursing until the stack overflows. The server answers s1 throughout.
 // REQ-OPS-41
 TEST_F(ReviewTest, CraftedLogFailsOnlyItsSession) {
-  namespace tlog = talos::event::log;
-  using talos::event::Context;
-  using talos::event::EventKind;
-  using talos::event::MonotonicTime;
-  using talos::event::SourceKind;
-  const auto write = [](const std::string& dir,
-                        talos::event::Registration source,
-                        std::span<const std::byte> payload) {
-    std::filesystem::create_directories(dir);
-    source.id = 2;
-    source.kind = SourceKind::SENDER;
-    tlog::LogWriter writer{dir + "/crafted.tlog", "crafted",
-                           tlog::LogWriterOptions{8192, 1, false}, 1};
-    writer.start({source}, MonotonicTime::from_nanos(kStartNs));
-    if (!payload.empty()) {
-      Context tick{};
-      tick.dispatch_index = 1;
-      tick.event_time = tick.now = MonotonicTime::from_nanos(kStartNs);
-      writer.send(tick, 2, payload, 0, 1);
-    }
-    writer.flush();
-    ASSERT_FALSE(writer.failed()) << writer.error();
-  };
-
-  talos::event::Registration shot;
-  shot.name = "/huge/state";
-  shot.message_bytes = sizeof(review_test::Shot);
+  const ScopedSession huge_sess("huge");
   {
-    using D = talos::Descriptor<review_test::Shot>;
-    shot.schema = {std::string{D::kName}, D::kHash,
-                   std::string{reinterpret_cast<const char*>(D::kBfbs.data()),
-                               D::kBfbs.size()}};
+    LogFixtureBuilder log(huge_sess.file("crafted.tlog"), "crafted",
+                          {MakeReg<review_test::Shot>(2, "/huge/state")},
+                          kStartNs, 8192);
+    log.Finish();
   }
-  write(Library() + "/huge", shot, {});
   tlog::RecordHeader huge{};
   huge.magic = tlog::RECORD_MAGIC;
   huge.kind = static_cast<std::uint16_t>(EventKind::SEND);
@@ -732,18 +882,23 @@ TEST_F(ReviewTest, CraftedLogFailsOnlyItsSession) {
   huge.payload_bytes = 0xFFFF'FFFFu;
   huge.crc32 = tlog::crc32(std::span<const std::byte>{
       reinterpret_cast<const std::byte*>(&huge), sizeof huge});
-  std::ofstream{Library() + "/huge/crafted.tlog",
+  std::ofstream{huge_sess.file("crafted.tlog"),
                 std::ios::binary | std::ios::app}
       .write(reinterpret_cast<const char*>(&huge), sizeof huge);
 
-  talos::event::Registration loop;
-  loop.name = "/loop/state";
-  loop.message_bytes = 1;
-  loop.schema = {"t.Loop", 1, SelfContainingSchema()};
-  const std::byte one{1};
-  write(Library() + "/loop", loop, std::span{&one, 1});
+  const ScopedSession loop_sess("loop");
+  {
+    const std::byte one{1};
+    LogFixtureBuilder log(
+        loop_sess.file("crafted.tlog"), "crafted",
+        {MakeCustomReg(2, "/loop/state", 1,
+                       {"t.Loop", 1, SelfContainingSchema()})},
+        kStartNs, 8192);
+    log.SendBytes(2, kStartNs, std::span{&one, 1});
+    log.Finish();
+  }
 
-  Review review{Library(), 1u << 20};
+  Review review{Library(), kDefaultCacheBytes};
   EXPECT_EQ(review.Get("/review/huge/bounds.json", "").status, 422);
   const Response channels = review.Get("/review/loop/channels.json", "");
   ASSERT_EQ(channels.status, 200) << channels.body;
@@ -751,8 +906,6 @@ TEST_F(ReviewTest, CraftedLogFailsOnlyItsSession) {
       << channels.body;
   EXPECT_EQ(review.Get("/review/s1/bounds.json", "").status, 200);
   EXPECT_EQ(review.Get("/review/sessions.json", "").status, 200);
-  std::filesystem::remove_all(Library() + "/huge");
-  std::filesystem::remove_all(Library() + "/loop");
 }
 
 // Guards that a reviewed session's dictionary names each alert channel's
@@ -762,42 +915,17 @@ TEST_F(ReviewTest, CraftedLogFailsOnlyItsSession) {
 // page that lists alerts reads a recorded session like a live one.
 // REQ-OPS-37
 TEST_F(ReviewTest, ChannelsCarryEachAlertLevelAsTheBridgeDoes) {
-  namespace tlog = talos::event::log;
-  using talos::event::Context;
-  using talos::event::MonotonicTime;
-  using talos::event::SourceKind;
-  const std::string dir = Library() + "/alerts";
-  std::filesystem::create_directories(dir);
-  talos::event::Registration health;
-  health.id = 2;
-  health.kind = SourceKind::SENDER;
-  health.name = "/thing/status";
-  health.message_bytes = sizeof(review_test::Health);
+  const ScopedSession sess("alerts");
   {
-    using D = talos::Descriptor<review_test::Health>;
-    health.schema = {std::string{D::kName}, D::kHash,
-                     std::string{reinterpret_cast<const char*>(D::kBfbs.data()),
-                                 D::kBfbs.size()}};
-  }
-  {
-    tlog::LogWriter writer{dir + "/alerts.tlog", "thing",
-                           tlog::LogWriterOptions{8192, 1, false}, 1};
-    writer.start({health}, MonotonicTime::from_nanos(kStartNs));
-    const review_test::Health message{true, false};
-    Context tick{};
-    tick.dispatch_index = 1;
-    tick.event_time = tick.now = MonotonicTime::from_nanos(kStartNs);
-    writer.send(
-        tick, 2,
-        std::span{reinterpret_cast<const std::byte*>(&message), sizeof message},
-        0, 1);
-    writer.flush();
-    ASSERT_FALSE(writer.failed()) << writer.error();
+    LogFixtureBuilder log(sess.file("alerts.tlog"), "thing",
+                          {MakeReg<review_test::Health>(2, "/thing/status")},
+                          kStartNs, 8192);
+    log.Send(2, kStartNs, review_test::Health{true, false});
+    log.Finish();
   }
 
-  Review review{Library(), 1u << 20};
+  Review review{Library(), kDefaultCacheBytes};
   const Response channels = review.Get("/review/alerts/channels.json", "");
-  std::filesystem::remove_all(dir);
   ASSERT_EQ(channels.status, 200) << channels.body;
   EXPECT_NE(channels.body.find(
                 R"({"name":"thing/status/alert_error_link_lost","unit":"",)"
@@ -874,8 +1002,9 @@ std::string WriteGappedSession(const std::string& dir) {
 // The index keeps 48 B per gap beside its checkpoints.
 // REQ-OPS-41, REQ-OPS-42
 TEST_F(ReviewTest, BoundsListEveryGap) {
-  const std::string dir = WriteGappedSession(Library() + "/gapped");
-  Review review{Library(), 1u << 20};
+  const ScopedSession sess("gapped");
+  WriteGappedSession(sess.dir());
+  Review review{Library(), kDefaultCacheBytes};
   const Response response = review.Get("/review/gapped/bounds.json", "");
   ASSERT_EQ(response.status, 200) << response.body;
   const json bounds = json::parse(response.body);
@@ -913,10 +1042,9 @@ TEST_F(ReviewTest, BoundsListEveryGap) {
   EXPECT_EQ(position["sample_ns"],
             std::to_string(kStartNs + 489 * (20 * kMs) + kMs / 2));
 
-  const auto session = Session::Open(dir);
+  const auto session = Session::Open(sess.dir());
   EXPECT_EQ(session->index_bytes(),
             session->log_seconds() * sizeof(Checkpoint) + std::size_t{2} * 48);
-  std::filesystem::remove_all(dir);
 }
 
 // Guards that a damaged GAP record is damage, as log_dump reads it: skipped
@@ -924,20 +1052,17 @@ TEST_F(ReviewTest, BoundsListEveryGap) {
 // no GAP record either), and the rest of the session is served.
 // REQ-OPS-41
 TEST_F(ReviewTest, DamagedGapIsDamageNotAGap) {
-  namespace tlog = talos::event::log;
-  const std::string dir = Library() + "/damaged_gap";
-  testing::WriteFixtureSession(dir);
-  const std::string path = dir + "/shooter.restart1.tlog";
-  const std::string copy = dir + "/copy.tmp";
+  const ScopedSession sess("damaged_gap", /*with_fixture=*/true);
+  const std::string path = sess.file("shooter.restart1.tlog");
+  const std::string copy = sess.file("copy.tmp");
   tlog::CopyWithGap(path, copy, 30, 60);  // ticks 360..369
-  std::filesystem::rename(copy, path);
+  fs::rename(copy, path);
   std::uint64_t offset = 0;
   {
     tlog::WindowedLogReader reader{path};
     tlog::LogReader::Record record;
     while (reader.next(record)) {
-      if (record.header.kind ==
-          static_cast<std::uint16_t>(talos::event::EventKind::GAP)) {
+      if (record.header.kind == static_cast<std::uint16_t>(EventKind::GAP)) {
         offset = record.offset;
       }
     }
@@ -954,7 +1079,7 @@ TEST_F(ReviewTest, DamagedGapIsDamageNotAGap) {
     ASSERT_TRUE(file);
   }
 
-  Review review{Library(), 1u << 20};
+  Review review{Library(), kDefaultCacheBytes};
   ::testing::internal::CaptureStderr();
   const Response response = review.Get("/review/damaged_gap/bounds.json", "");
   const std::string stderr_text = ::testing::internal::GetCapturedStderr();
@@ -963,10 +1088,9 @@ TEST_F(ReviewTest, DamagedGapIsDamageNotAGap) {
   EXPECT_NE(stderr_text.find("warning: damaged log " + path + ": "),
             std::string::npos)
       << stderr_text;
-  for (const json& record : LogDump(dir)) {
+  for (const json& record : RunLogDump(sess.dir())) {
     EXPECT_NE(record["kind"], "GAP") << record.dump();
   }
-  std::filesystem::remove_all(dir);
 }
 
 // The golden responses (testdata/golden), by file name, and the request each
@@ -991,11 +1115,6 @@ GoldenRequests() {
             std::to_string(kStartNs + 9 * kSecond + 900 * kMs) + "&end_ns=" +
             std::to_string(kStartNs + 10 * kSecond + 100 * kMs) + "&points=4"}},
   };
-}
-
-std::string ReadFile(const std::filesystem::path& path) {
-  std::ifstream stream{path, std::ios::binary};
-  return {std::istreambuf_iterator<char>{stream}, {}};
 }
 
 // Guards the review API's shapes against the checked-in golden responses,
@@ -1029,22 +1148,20 @@ TEST_F(ReviewTest, ResponsesEqualTheGoldenFiles) {
     const Response response = review.Get(request.first, request.second);
     ASSERT_EQ(response.status, 200) << response.body;
     if (update != nullptr && std::string_view{update} == "1") {
-      std::ofstream{golden / file, std::ios::binary} << response.body;
+      WriteTextFile(golden / file, response.body);
       continue;
     }
-    EXPECT_EQ(response.body, ReadFile(golden / file))
+    EXPECT_EQ(response.body, ReadTextFile(golden / file))
         << "the response differs from " << (golden / file).string();
   }
 }
 
 // One file's name, size and modification time.
 using Listing =
-    std::map<std::string,
-             std::pair<std::uintmax_t, std::filesystem::file_time_type>>;
-Listing List(const std::filesystem::path& root) {
+    std::map<std::string, std::pair<std::uintmax_t, fs::file_time_type>>;
+Listing List(const fs::path& root) {
   Listing listing;
-  for (const auto& entry :
-       std::filesystem::recursive_directory_iterator{root}) {
+  for (const auto& entry : fs::recursive_directory_iterator{root}) {
     listing[entry.path().string()] = {
         entry.is_regular_file() ? entry.file_size() : 0,
         entry.last_write_time()};
@@ -1060,16 +1177,17 @@ Listing List(const std::filesystem::path& root) {
 // endpoint still answers.
 // REQ-OPS-41
 TEST_F(ReviewTest, LibraryIsNeverWritten) {
-  const std::filesystem::path library = Directory() + "/read_only";
+  const ScopedTempDir tmp;
+  const fs::path library = tmp.path() / "read_only";
   testing::WriteFixtureSession((library / "s1").string());
-  std::string manifest = ReadFile(library / "s1/manifest.json");
+  std::string manifest = ReadTextFile(library / "s1/manifest.json");
   const auto at = manifest.find("\"simulation\": true");
   ASSERT_NE(at, std::string::npos);
   manifest.replace(at, 18, "\"simulation\": false");
-  std::ofstream{library / "s1/manifest.json"} << manifest;
+  WriteTextFile(library / "s1/manifest.json", manifest);
 
   const auto every_endpoint = [&library] {
-    Review review{library, 1u << 20};
+    Review review{library, kDefaultCacheBytes};
     for (const auto& [file, request] : GoldenRequests()) {
       SCOPED_TRACE(file);
       const Response response = review.Get(request.first, request.second);
@@ -1083,22 +1201,19 @@ TEST_F(ReviewTest, LibraryIsNeverWritten) {
   const Listing before = List(library);
   every_endpoint();
   EXPECT_EQ(List(library), before);
-  EXPECT_FALSE(std::filesystem::exists(library / "s1/session_class"));
+  EXPECT_FALSE(fs::exists(library / "s1/session_class"));
 
-  using std::filesystem::perms;
+  using fs::perms;
   const auto read_only = [&library](perms dir, perms file) {
-    for (const auto& entry :
-         std::filesystem::recursive_directory_iterator{library}) {
-      std::filesystem::permissions(entry.path(),
-                                   entry.is_directory() ? dir : file);
+    for (const auto& entry : fs::recursive_directory_iterator{library}) {
+      fs::permissions(entry.path(), entry.is_directory() ? dir : file);
     }
-    std::filesystem::permissions(library, dir);
+    fs::permissions(library, dir);
   };
   read_only(perms::owner_read | perms::owner_exec, perms::owner_read);
   every_endpoint();
   read_only(perms::owner_all, perms::owner_read | perms::owner_write);
   EXPECT_EQ(List(library), before);
-  std::filesystem::remove_all(library);
 }
 
 // Guards that listing sessions reads no event log (README "Reviewing a
@@ -1108,16 +1223,16 @@ TEST_F(ReviewTest, LibraryIsNeverWritten) {
 // which has no FMS-attached packet, as "other" without a cache.
 // REQ-OPS-42
 TEST_F(ReviewTest, ListingClassifiesFromTheLauncherCacheOnly) {
-  const std::filesystem::path library = Directory() + "/classes";
+  const ScopedTempDir tmp;
+  const fs::path library = tmp.path() / "classes";
   testing::WriteFixtureSession((library / "s1").string());
-  std::string manifest = ReadFile(library / "s1/manifest.json");
+  std::string manifest = ReadTextFile(library / "s1/manifest.json");
   const auto at = manifest.find("\"simulation\": true");
   ASSERT_NE(at, std::string::npos);
   manifest.replace(at, 18, "\"simulation\": false");
-  std::ofstream{library / "s1/manifest.json"} << manifest;
+  WriteTextFile(library / "s1/manifest.json", manifest);
   std::uintmax_t log_bytes = 0;
-  for (const auto& entry :
-       std::filesystem::directory_iterator{library / "s1"}) {
+  for (const auto& entry : fs::directory_iterator{library / "s1"}) {
     if (entry.path().extension() == ".tlog") log_bytes += entry.file_size();
   }
   const struct {
@@ -1131,26 +1246,26 @@ TEST_F(ReviewTest, ListingClassifiesFromTheLauncherCacheOnly) {
     SCOPED_TRACE(c.cache == nullptr ? "no cache" : c.cache);
     const auto file = library / "s1/session_class";
     if (c.cache == nullptr) {
-      std::filesystem::remove(file);
+      fs::remove(file);
     } else if (std::string_view{c.cache} == "stale") {
-      std::ofstream{file} << "other " << log_bytes + 1 << '\n';
+      WriteTextFile(file, "other " + std::to_string(log_bytes + 1) + "\n");
     } else if (std::string_view{c.cache} == "stale_reader") {
-      std::ofstream{file} << "other " << log_bytes << " old.reader\n";
+      WriteTextFile(file,
+                    "other " + std::to_string(log_bytes) + " old.reader\n");
     } else if (std::string_view{c.cache} == "current") {
-      std::filesystem::remove(file);
+      fs::remove(file);
       ASSERT_EQ(talos::launcher::RecordedMatch(
                     library / "s1", talos::launcher::ClassCache::kReadWrite),
                 talos::launcher::MatchVerdict::kOther);
     } else {
-      std::ofstream{file} << c.cache;
+      WriteTextFile(file, c.cache);
     }
-    Review review{library, 1u << 20};
+    Review review{library, kDefaultCacheBytes};
     const json sessions =
         json::parse(review.Get("/review/sessions.json", "").body);
     ASSERT_EQ(sessions.size(), 1u);
     EXPECT_EQ(sessions[0]["class"], std::string{c.expected});
   }
-  std::filesystem::remove_all(library);
 }
 
 // Guards which reader a topic with no writer log is read from: the one whose
@@ -1159,50 +1274,29 @@ TEST_F(ReviewTest, ListingClassifiesFromTheLauncherCacheOnly) {
 // with another position; picking the first log in merge order shows 2.
 // REQ-OPS-41
 TEST(ReaderChoiceTest, TopicIsReadFromTheFirstReaderByLogPath) {
-  using talos::event::Context;
-  using talos::event::EventKind;
-  using talos::event::MonotonicTime;
-  using talos::event::SourceKind;
-  const std::string library = Directory() + "/readers";
-  std::filesystem::create_directories(library + "/s1");
+  const ScopedTempDir tmp;
+  const fs::path library = tmp.path() / "readers";
+  fs::create_directories(library / "s1");
   const auto write = [&library](const std::string& name, std::int64_t at_ns,
                                 double position) {
-    using D = talos::Descriptor<review_test::Shot>;
-    talos::event::Registration source;
-    source.id = 2;
-    source.kind = SourceKind::WATCHER;
-    source.name = "/x/state";
-    source.message_bytes = sizeof(review_test::Shot);
-    source.schema = {std::string{D::kName}, D::kHash,
-                     std::string{reinterpret_cast<const char*>(D::kBfbs.data()),
-                                 D::kBfbs.size()}};
-    talos::event::log::LogWriter writer{
-        library + "/s1/" + name + ".tlog", name,
-        talos::event::log::LogWriterOptions{8192, 1, false}, 1};
-    writer.start({source}, MonotonicTime::from_nanos(kStartNs));
-    const review_test::Shot value{position, 1, review_test::Mode::IDLE, false,
-                                  7};
-    Context context{};
-    context.kind = EventKind::MESSAGE;
-    context.source_id = 2;
-    context.dispatch_index = 1;
-    context.event_time = context.now = MonotonicTime::from_nanos(at_ns);
-    context.publish_time = MonotonicTime::from_nanos(kStartNs);
-    context.sequence = 1;
-    writer.dispatch(context, std::as_bytes(std::span{&value, 1}));
-    writer.flush();
-    ASSERT_FALSE(writer.failed()) << writer.error();
+    LogFixtureBuilder log(
+        (library / "s1" / (name + ".tlog")).string(), name,
+        {MakeReg<review_test::Shot>(2, "/x/state", SourceKind::WATCHER)},
+        kStartNs, 8192);
+    log.Dispatch(
+        2, at_ns, kStartNs,
+        review_test::Shot{position, 1, review_test::Mode::IDLE, false, 7});
+    log.Finish();
   };
   write("a_reader", kStartNs + 2 * kMs, 1.0);
   write("b_reader", kStartNs + kMs, 2.0);
-  Review review{library, 1u << 20};
+  Review review{library, kDefaultCacheBytes};
   const Response response = review.Get(
       "/review/s1/snapshot", "t_ns=" + std::to_string(kStartNs + kSecond));
   ASSERT_EQ(response.status, 200) << response.body;
   const json channels = json::parse(response.body)["channels"];
   ASSERT_TRUE(channels.contains("x/state/position_m")) << response.body;
   EXPECT_EQ(channels["x/state/position_m"]["value"], 1.0);
-  std::filesystem::remove_all(library);
 }
 
 // Guards the bound on a snapshot's reads (studio/README.md, "Reviewing a
@@ -1212,36 +1306,22 @@ TEST(ReaderChoiceTest, TopicIsReadFromTheFirstReaderByLogPath) {
 // second its reader touched it.
 // REQ-OPS-42
 TEST(SnapshotCostTest, TopicPublishedOnceIsReadFromItsOneSecond) {
-  using talos::event::Context;
-  using talos::event::EventKind;
-  using talos::event::MonotonicTime;
-  using talos::event::SourceKind;
-  const std::string library = Directory() + "/once";
-  std::filesystem::create_directories(library + "/s1");
-  const auto shot = [](std::uint16_t id, std::string name) {
-    using D = talos::Descriptor<review_test::Shot>;
-    talos::event::Registration source;
-    source.id = id;
-    source.kind = SourceKind::WATCHER;
-    source.name = std::move(name);
-    source.message_bytes = sizeof(review_test::Shot);
-    source.schema = {std::string{D::kName}, D::kHash,
-                     std::string{reinterpret_cast<const char*>(D::kBfbs.data()),
-                                 D::kBfbs.size()}};
-    return source;
-  };
+  const ScopedTempDir tmp;
+  const fs::path library = tmp.path() / "once";
+  fs::create_directories(library / "s1");
   constexpr int kSeconds = 60;
   constexpr int kTicksPerSecond = 50;
   {
-    talos::event::Registration tick;
+    Registration tick;
     tick.id = 1;
     tick.kind = SourceKind::TIMER;
     tick.name = "update";
-    talos::event::log::LogWriter writer{
-        library + "/s1/reader.tlog", "reader",
-        talos::event::log::LogWriterOptions{8192, 1, false}, 1};
-    writer.start({tick, shot(2, "/once/state"), shot(3, "/every/state")},
-                 MonotonicTime::from_nanos(kStartNs));
+    LogFixtureBuilder log(
+        (library / "s1/reader.tlog").string(), "reader",
+        {tick,
+         MakeReg<review_test::Shot>(2, "/once/state", SourceKind::WATCHER),
+         MakeReg<review_test::Shot>(3, "/every/state", SourceKind::WATCHER)},
+        kStartNs, 8192);
     const review_test::Shot value{1.5, 1, review_test::Mode::IDLE, false, 7};
     const auto bytes = std::as_bytes(std::span{&value, 1});
     std::uint64_t index = 0;
@@ -1254,17 +1334,16 @@ TEST(SnapshotCostTest, TopicPublishedOnceIsReadFromItsOneSecond) {
       context.sequence = static_cast<std::uint64_t>(k) + 1;
       context.kind = EventKind::MESSAGE;
       context.source_id = k == 0 ? 2 : 3;
-      writer.dispatch(context, bytes);
+      log.raw().dispatch(context, bytes);
       context.kind = EventKind::READ;
       context.source_id = 2;
       context.publish_time = MonotonicTime::from_nanos(kStartNs);
       context.sequence = 1;
-      writer.dispatch(context, {});
+      log.raw().dispatch(context, {});
     }
-    writer.flush();
-    ASSERT_FALSE(writer.failed()) << writer.error();
+    log.Finish();
   }
-  Review review{library, 1u << 20};
+  Review review{library, kDefaultCacheBytes};
   const Response response =
       review.Get("/review/s1/snapshot",
                  "t_ns=" + std::to_string(kStartNs + kSeconds * kSecond));
@@ -1277,10 +1356,9 @@ TEST(SnapshotCostTest, TopicPublishedOnceIsReadFromItsOneSecond) {
   // the every topic's last are read, one seek each.
   const std::uint64_t second_bytes =
       kTicksPerSecond *
-      (2 * sizeof(talos::event::log::RecordHeader) + sizeof(review_test::Shot));
+      (2 * sizeof(tlog::RecordHeader) + sizeof(review_test::Shot));
   EXPECT_EQ(review.last_read().seeks, 2u);
   EXPECT_LE(review.last_read().bytes, 2 * second_bytes);
-  std::filesystem::remove_all(library);
 }
 
 // Guards the static handler that serves the built Studio: "/" is
@@ -1288,12 +1366,11 @@ TEST(SnapshotCostTest, TopicPublishedOnceIsReadFromItsOneSecond) {
 // served, whether named by ".." or encoded.
 // REQ-OPS-41
 TEST(StaticFileTest, ServesOnlyFilesInsideTheRoot) {
-  namespace fs = std::filesystem;
-  const fs::path dir = Directory() + "/static";
-  fs::create_directories(dir / "root/assets");
-  std::ofstream{dir / "root/index.html"} << "<div id=\"root\"></div>";
-  std::ofstream{dir / "root/assets/app.js"} << "export {};";
-  std::ofstream{dir / "secret.txt"} << "secret";
+  const ScopedTempDir tmp;
+  const fs::path& dir = tmp.path();
+  tmp.write("root/index.html", "<div id=\"root\"></div>");
+  tmp.write("root/assets/app.js", "export {};");
+  tmp.write("secret.txt", "secret");
 
   const Response index = http::StaticFile(dir / "root", "/");
   EXPECT_EQ(index.status, 200);
@@ -1309,7 +1386,6 @@ TEST(StaticFileTest, ServesOnlyFilesInsideTheRoot) {
   }
   EXPECT_EQ(http::StaticFile(dir / "root", "/%2e%2e/secret.txt").status, 400);
   EXPECT_EQ(http::StaticFile({}, "/").status, 404);
-  fs::remove_all(dir);
 }
 
 // Off (no pulse) and a centre pulse both have an output of 0; review reads
@@ -1383,27 +1459,12 @@ TEST(HardwareChannelsTest, MotorModeReadsNeutralApartFromZeroVolts) {
 // never misread undecoded hardware packets as "disabled".
 // REQ-OPS-41, REQ-OPS-51
 TEST_F(ReviewTest, TimelineModesAndHardwareNotDecoded) {
-  namespace ds = talos::driver_station;
-  namespace tlog = talos::event::log;
-  using talos::event::Context;
-  using talos::event::EventKind;
-  using talos::event::MonotonicTime;
-  using talos::event::SourceKind;
-
   // All 5 modes + FMS transition in a small synthetic session.
-  const std::string dir = Library() + "/modes";
-  std::filesystem::create_directories(dir);
   {
-    using P = talos::Descriptor<talos::hardware::Packet>;
-    talos::event::Registration source;
-    source.id = 2;
-    source.kind = SourceKind::SENDER;
-    source.name = "/hw/state/driver_station";
-    source.message_bytes = sizeof(talos::hardware::Packet);
-    source.schema = {std::string{P::kName}, P::kHash, {}};
-    tlog::LogWriter writer{dir + "/bridge.tlog", "bridge",
-                           tlog::LogWriterOptions{8192, 1, false}, 1};
-    writer.start({source}, MonotonicTime::from_nanos(kStartNs));
+    const ScopedSession sess("modes");
+    LogFixtureBuilder log(sess.file("bridge.tlog"), "bridge",
+                          {MakeReg<hw::Packet>(2, "/hw/state/driver_station")},
+                          kStartNs, 8192);
     const struct {
       std::int64_t offset_ms;
       std::uint32_t flags;
@@ -1416,65 +1477,51 @@ TEST_F(ReviewTest, TimelineModesAndHardwareNotDecoded) {
         {4000, ds::kDsAttached | ds::kEnabled | ds::kTest},
         {5000, ds::kDsAttached | ds::kEStop},
     };
-    std::uint64_t seq = 0;
     for (const auto& p : packets) {
-      ds::DriverStationData data;
-      data.fms.flags = p.flags;
-      talos::hardware::Packet packet{};
-      packet.size = static_cast<std::uint32_t>(ds::Encode(data, packet.data));
-      Context ctx{};
-      ctx.dispatch_index = ++seq;
-      ctx.event_time = ctx.now =
-          MonotonicTime::from_nanos(kStartNs + p.offset_ms * kMs);
-      writer.send(ctx, 2, std::as_bytes(std::span{&packet, 1}), 0, seq);
+      log.Send(2, kStartNs + p.offset_ms * kMs, EncodeDs(p.flags));
     }
-    writer.flush();
-    ASSERT_FALSE(writer.failed()) << writer.error();
+    log.Finish();
+
+    Review review{Library(), kDefaultCacheBytes};
+    const Response modes_resp = review.Get("/review/modes/timeline.json", "");
+    ASSERT_EQ(modes_resp.status, 200) << modes_resp.body;
+    const json tl = json::parse(modes_resp.body);
+    EXPECT_EQ(tl["hardware_not_decoded"], false);
+    EXPECT_EQ(tl["modes_dropped"], 0);
+    ASSERT_EQ(tl["modes"].size(), 6u);
+    EXPECT_EQ(tl["modes"][0]["mode"], "disabled");
+    EXPECT_EQ(tl["modes"][0]["fms"], false);
+    EXPECT_EQ(tl["modes"][1]["mode"], "disabled");
+    EXPECT_EQ(tl["modes"][1]["fms"], true);
+    EXPECT_EQ(tl["modes"][2]["mode"], "auto");
+    EXPECT_EQ(tl["modes"][2]["fms"], true);
+    EXPECT_EQ(tl["modes"][3]["mode"], "teleop");
+    EXPECT_EQ(tl["modes"][3]["fms"], true);
+    EXPECT_EQ(tl["modes"][4]["mode"], "test");
+    EXPECT_EQ(tl["modes"][4]["fms"], false);
+    EXPECT_EQ(tl["modes"][5]["mode"], "estop");
+    EXPECT_EQ(tl["modes"][5]["start_ns"],
+              std::to_string(kStartNs + 5 * kSecond));
+    EXPECT_EQ(tl["modes"][5]["end_ns"], std::to_string(kStartNs + 5 * kSecond));
   }
-  Review review{Library(), 1u << 20};
-  const Response modes_resp = review.Get("/review/modes/timeline.json", "");
-  ASSERT_EQ(modes_resp.status, 200) << modes_resp.body;
-  const json tl = json::parse(modes_resp.body);
-  EXPECT_EQ(tl["hardware_not_decoded"], false);
-  EXPECT_EQ(tl["modes_dropped"], 0);
-  ASSERT_EQ(tl["modes"].size(), 6u);
-  EXPECT_EQ(tl["modes"][0]["mode"], "disabled");
-  EXPECT_EQ(tl["modes"][0]["fms"], false);
-  EXPECT_EQ(tl["modes"][1]["mode"], "disabled");
-  EXPECT_EQ(tl["modes"][1]["fms"], true);
-  EXPECT_EQ(tl["modes"][2]["mode"], "auto");
-  EXPECT_EQ(tl["modes"][2]["fms"], true);
-  EXPECT_EQ(tl["modes"][3]["mode"], "teleop");
-  EXPECT_EQ(tl["modes"][3]["fms"], true);
-  EXPECT_EQ(tl["modes"][4]["mode"], "test");
-  EXPECT_EQ(tl["modes"][4]["fms"], false);
-  EXPECT_EQ(tl["modes"][5]["mode"], "estop");
-  EXPECT_EQ(tl["modes"][5]["start_ns"], std::to_string(kStartNs + 5 * kSecond));
-  EXPECT_EQ(tl["modes"][5]["end_ns"], std::to_string(kStartNs + 5 * kSecond));
-  std::filesystem::remove_all(dir);
 
   // Hardware protocol mismatch: hardware_not_decoded is true and modes is [].
-  const std::string foreign = Library() + "/foreign_tl";
-  testing::WriteFixtureSession(foreign);
-  const std::uint16_t other = talos::protocol::kProtocolVersion - 1;
   {
-    std::ifstream in{foreign + "/manifest.json"};
-    std::string text{std::istreambuf_iterator<char>{in}, {}};
-    text.insert(
-        1, "\n  \"hardware_protocol_version\": " + std::to_string(other) + ",");
-    std::ofstream{foreign + "/manifest.json"} << text;
+    const ScopedSession foreign("foreign_tl", /*with_fixture=*/true);
+    const std::uint16_t other = talos::protocol::kProtocolVersion - 1;
+    PatchManifest(foreign.dir(), "\n  \"hardware_protocol_version\": " +
+                                     std::to_string(other) + ",");
+    Review review{Library(), kDefaultCacheBytes};
+    const Response foreign_resp =
+        review.Get("/review/foreign_tl/timeline.json", "");
+    ASSERT_EQ(foreign_resp.status, 200) << foreign_resp.body;
+    const json foreign_tl = json::parse(foreign_resp.body);
+    EXPECT_EQ(foreign_tl["hardware_not_decoded"], true);
+    EXPECT_TRUE(foreign_tl["modes"].empty());
+    EXPECT_EQ(foreign_tl["modes_dropped"], 0);
+    EXPECT_EQ(foreign_tl["alerts"].size(), 1u);
+    EXPECT_EQ(foreign_tl["runs"].size(), 3u);
   }
-  const Response foreign_resp =
-      review.Get("/review/foreign_tl/timeline.json", "");
-  ASSERT_EQ(foreign_resp.status, 200) << foreign_resp.body;
-  const json foreign_tl = json::parse(foreign_resp.body);
-  EXPECT_EQ(foreign_tl["hardware_not_decoded"], true);
-  EXPECT_TRUE(foreign_tl["modes"].empty());
-  EXPECT_EQ(foreign_tl["modes_dropped"], 0);
-  // Non-hardware alerts and manifest runs are still served.
-  EXPECT_EQ(foreign_tl["alerts"].size(), 1u);
-  EXPECT_EQ(foreign_tl["runs"].size(), 3u);
-  std::filesystem::remove_all(foreign);
 }
 
 // Guards alert intervals in timeline.json: an alert raised and cleared closes
@@ -1482,26 +1529,11 @@ TEST_F(ReviewTest, TimelineModesAndHardwareNotDecoded) {
 // at session end_ns.
 // REQ-OPS-37, REQ-OPS-41
 TEST_F(ReviewTest, TimelineAlertsCoverClearedAndActiveToEnd) {
-  namespace tlog = talos::event::log;
-  using talos::event::Context;
-  using talos::event::MonotonicTime;
-  using talos::event::SourceKind;
-
-  const std::string dir = Library() + "/alert_tl";
-  std::filesystem::create_directories(dir);
+  const ScopedSession sess("alert_tl");
   {
-    using D = talos::Descriptor<review_test::Health>;
-    talos::event::Registration health;
-    health.id = 2;
-    health.kind = SourceKind::SENDER;
-    health.name = "/thing/status";
-    health.message_bytes = sizeof(review_test::Health);
-    health.schema = {std::string{D::kName}, D::kHash,
-                     std::string{reinterpret_cast<const char*>(D::kBfbs.data()),
-                                 D::kBfbs.size()}};
-    tlog::LogWriter writer{dir + "/thing.tlog", "thing",
-                           tlog::LogWriterOptions{8192, 1, false}, 1};
-    writer.start({health}, MonotonicTime::from_nanos(kStartNs));
+    LogFixtureBuilder log(sess.file("thing.tlog"), "thing",
+                          {MakeReg<review_test::Health>(2, "/thing/status")},
+                          kStartNs, 8192);
     const struct {
       std::int64_t offset_ms;
       bool active;
@@ -1509,19 +1541,13 @@ TEST_F(ReviewTest, TimelineAlertsCoverClearedAndActiveToEnd) {
         {0, false},    {1000, true}, {2000, true},
         {3000, false}, {5000, true}, {8000, true},
     };
-    std::uint64_t seq = 0;
     for (const auto& s : samples) {
-      const review_test::Health msg{s.active, !s.active};
-      Context ctx{};
-      ctx.dispatch_index = ++seq;
-      ctx.event_time = ctx.now =
-          MonotonicTime::from_nanos(kStartNs + s.offset_ms * kMs);
-      writer.send(ctx, 2, std::as_bytes(std::span{&msg, 1}), 0, seq);
+      log.Send(2, kStartNs + s.offset_ms * kMs,
+               review_test::Health{s.active, !s.active});
     }
-    writer.flush();
-    ASSERT_FALSE(writer.failed()) << writer.error();
+    log.Finish();
   }
-  Review review{Library(), 1u << 20};
+  Review review{Library(), kDefaultCacheBytes};
   const Response resp = review.Get("/review/alert_tl/timeline.json", "");
   ASSERT_EQ(resp.status, 200) << resp.body;
   const json tl = json::parse(resp.body);
@@ -1534,7 +1560,6 @@ TEST_F(ReviewTest, TimelineAlertsCoverClearedAndActiveToEnd) {
   EXPECT_EQ(tl["alerts"][1]["start_ns"],
             std::to_string(kStartNs + 5 * kSecond));
   EXPECT_EQ(tl["alerts"][1]["end_ns"], std::to_string(kStartNs + 8 * kSecond));
-  std::filesystem::remove_all(dir);
 }
 
 // Guards manifest runs[] mapping via origin_wall_ns, end_wall_ns == 0 -> null,
@@ -1542,48 +1567,46 @@ TEST_F(ReviewTest, TimelineAlertsCoverClearedAndActiveToEnd) {
 // filenames when manifest.json has no runs.
 // REQ-OPS-41
 TEST_F(ReviewTest, TimelineRunsMapFromManifestAndHandleUnfinishedRuns) {
-  const std::string dir = Library() + "/runs_tl";
-  testing::WriteFixtureSession(dir);
-  // Overwrite manifest with an unfinished run (end_wall_ns == 0) and
-  // runs_dropped > 0.
-  std::ofstream{dir + "/manifest.json"}
-      << "{\n  \"session_id\": " << testing::kSessionId
-      << ",\n  \"simulation\": true,\n  \"start_wall_ns\": "
-      << testing::kStartWallNs << ",\n  \"end_wall_ns\": 0,\n  \"nodes\": [\n"
-      << "    {\"name\": \"shooter\", \"runs_dropped\": 3, \"runs\": [\n"
-      << "      {\"pid\": 1, \"start_wall_ns\": " << testing::kStartWallNs
-      << ", \"end_wall_ns\": " << (testing::kStartWallNs + 2 * kSecond)
-      << ", \"reason\": \"stalled\"},\n"
-      << "      {\"pid\": 2, \"start_wall_ns\": "
-      << (testing::kStartWallNs + 4 * kSecond)
-      << ", \"end_wall_ns\": 0, \"reason\": \"running\"}\n"
-      << "    ]}\n  ]\n}\n";
-  Review review{Library(), 1u << 20};
-  const Response resp = review.Get("/review/runs_tl/timeline.json", "");
-  ASSERT_EQ(resp.status, 200) << resp.body;
-  const json tl = json::parse(resp.body);
-  EXPECT_EQ(tl["runs_dropped"], 3);
-  ASSERT_EQ(tl["runs"].size(), 2u);
-  EXPECT_EQ(tl["runs"][0]["node"], "shooter");
-  EXPECT_EQ(tl["runs"][0]["start_ns"], std::to_string(kStartNs));
-  EXPECT_EQ(tl["runs"][0]["end_ns"], std::to_string(kStartNs + 2 * kSecond));
-  EXPECT_EQ(tl["runs"][0]["reason"], "stalled");
-  EXPECT_EQ(tl["runs"][1]["start_ns"], std::to_string(kStartNs + 4 * kSecond));
-  EXPECT_TRUE(tl["runs"][1]["end_ns"].is_null());
-  EXPECT_EQ(tl["runs"][1]["reason"], "running");
-  std::filesystem::remove_all(dir);
+  Review review{Library(), kDefaultCacheBytes};
+  {
+    const ScopedSession sess("runs_tl", /*with_fixture=*/true);
+    std::ofstream{sess.file("manifest.json")}
+        << "{\n  \"session_id\": " << testing::kSessionId
+        << ",\n  \"simulation\": true,\n  \"start_wall_ns\": "
+        << testing::kStartWallNs << ",\n  \"end_wall_ns\": 0,\n  \"nodes\": [\n"
+        << "    {\"name\": \"shooter\", \"runs_dropped\": 3, \"runs\": [\n"
+        << "      {\"pid\": 1, \"start_wall_ns\": " << testing::kStartWallNs
+        << ", \"end_wall_ns\": " << (testing::kStartWallNs + 2 * kSecond)
+        << ", \"reason\": \"stalled\"},\n"
+        << "      {\"pid\": 2, \"start_wall_ns\": "
+        << (testing::kStartWallNs + 4 * kSecond)
+        << ", \"end_wall_ns\": 0, \"reason\": \"running\"}\n"
+        << "    ]}\n  ]\n}\n";
+    const Response resp = review.Get("/review/runs_tl/timeline.json", "");
+    ASSERT_EQ(resp.status, 200) << resp.body;
+    const json tl = json::parse(resp.body);
+    EXPECT_EQ(tl["runs_dropped"], 3);
+    ASSERT_EQ(tl["runs"].size(), 2u);
+    EXPECT_EQ(tl["runs"][0]["node"], "shooter");
+    EXPECT_EQ(tl["runs"][0]["start_ns"], std::to_string(kStartNs));
+    EXPECT_EQ(tl["runs"][0]["end_ns"], std::to_string(kStartNs + 2 * kSecond));
+    EXPECT_EQ(tl["runs"][0]["reason"], "stalled");
+    EXPECT_EQ(tl["runs"][1]["start_ns"],
+              std::to_string(kStartNs + 4 * kSecond));
+    EXPECT_TRUE(tl["runs"][1]["end_ns"].is_null());
+    EXPECT_EQ(tl["runs"][1]["reason"], "running");
+  }
 
-  // Removing manifest.json leaves runs empty even though shooter.restart1.tlog
-  // is present: never guess restart reasons from filenames.
-  const std::string no_manifest = Library() + "/no_manifest_tl";
-  testing::WriteFixtureSession(no_manifest);
-  std::filesystem::remove(no_manifest + "/manifest.json");
-  const Response no_m = review.Get("/review/no_manifest_tl/timeline.json", "");
-  ASSERT_EQ(no_m.status, 200) << no_m.body;
-  const json no_m_tl = json::parse(no_m.body);
-  EXPECT_TRUE(no_m_tl["runs"].empty());
-  EXPECT_EQ(no_m_tl["runs_dropped"], 0);
-  std::filesystem::remove_all(no_manifest);
+  {
+    const ScopedSession no_manifest("no_manifest_tl", /*with_fixture=*/true);
+    fs::remove(no_manifest.file("manifest.json"));
+    const Response no_m =
+        review.Get("/review/no_manifest_tl/timeline.json", "");
+    ASSERT_EQ(no_m.status, 200) << no_m.body;
+    const json no_m_tl = json::parse(no_m.body);
+    EXPECT_TRUE(no_m_tl["runs"].empty());
+    EXPECT_EQ(no_m_tl["runs_dropped"], 0);
+  }
 }
 
 // Guards REQ-OPS-42 timeline heap caps: pathological flapping past
@@ -1592,79 +1615,43 @@ TEST_F(ReviewTest, TimelineRunsMapFromManifestAndHandleUnfinishedRuns) {
 // transition rather than falsely extending it to session end.
 // REQ-OPS-42
 TEST_F(ReviewTest, TimelineCapsFlappingModesAndAlerts) {
-  namespace ds = talos::driver_station;
-  namespace tlog = talos::event::log;
-  using talos::event::Context;
-  using talos::event::MonotonicTime;
-  using talos::event::SourceKind;
-
-  const std::string dir = Library() + "/flap";
-  std::filesystem::create_directories(dir);
+  const ScopedSession sess("flap");
   constexpr std::size_t kExtraModes = 5;
   constexpr std::size_t kExtraAlerts = 7;
   {
-    using P = talos::Descriptor<talos::hardware::Packet>;
-    using H = talos::Descriptor<review_test::Health>;
-    talos::event::Registration ds_src;
-    ds_src.id = 2;
-    ds_src.kind = SourceKind::SENDER;
-    ds_src.name = "/hw/state/driver_station";
-    ds_src.message_bytes = sizeof(talos::hardware::Packet);
-    ds_src.schema = {std::string{P::kName}, P::kHash, {}};
-    talos::event::Registration health_src;
-    health_src.id = 3;
-    health_src.kind = SourceKind::SENDER;
-    health_src.name = "/thing/status";
-    health_src.message_bytes = sizeof(review_test::Health);
-    health_src.schema = {
-        std::string{H::kName}, H::kHash,
-        std::string{reinterpret_cast<const char*>(H::kBfbs.data()),
-                    H::kBfbs.size()}};
-    tlog::LogWriter writer{dir + "/flap.tlog", "flap",
-                           tlog::LogWriterOptions{65536, 1, false}, 1};
-    writer.start({ds_src, health_src}, MonotonicTime::from_nanos(kStartNs));
-
-    std::uint64_t seq = 0;
+    LogFixtureBuilder log(sess.file("flap.tlog"), "flap",
+                          {MakeReg<hw::Packet>(2, "/hw/state/driver_station"),
+                           MakeReg<review_test::Health>(3, "/thing/status")},
+                          kStartNs, 65536);
     const std::size_t total_modes = kMaxTimelineModes + kExtraModes;
     const std::size_t total_alert_edges =
         (kMaxTimelineAlerts + kExtraAlerts) * 2;
     const std::size_t steps = std::max(total_modes, total_alert_edges);
     for (std::size_t i = 0; i < steps; ++i) {
-      Context ctx{};
-      ctx.dispatch_index = ++seq;
-      ctx.event_time = ctx.now = MonotonicTime::from_nanos(
-          kStartNs + static_cast<std::int64_t>(i) * kMs);
+      const std::int64_t t = kStartNs + static_cast<std::int64_t>(i) * kMs;
       if (i < total_modes) {
-        ds::DriverStationData data;
-        data.fms.flags =
-            ds::kDsAttached | ((i % 2 == 1) ? (ds::kEnabled | ds::kTeleop) : 0);
-        talos::hardware::Packet packet{};
-        packet.size = static_cast<std::uint32_t>(ds::Encode(data, packet.data));
-        writer.send(ctx, 2, std::as_bytes(std::span{&packet, 1}), 0, seq);
+        log.Send(2, t,
+                 EncodeDs(ds::kDsAttached |
+                          ((i % 2 == 1) ? (ds::kEnabled | ds::kTeleop) : 0)));
       }
       if (i < total_alert_edges) {
-        const review_test::Health msg{i % 2 == 0, i % 2 == 1};
-        writer.send(ctx, 3, std::as_bytes(std::span{&msg, 1}), 0, seq);
+        log.Send(3, t, review_test::Health{i % 2 == 0, i % 2 == 1});
       }
     }
-    writer.flush();
-    ASSERT_FALSE(writer.failed()) << writer.error();
+    log.Finish();
   }
 
-  Review review{Library(), 1u << 20};
+  Review review{Library(), kDefaultCacheBytes};
   const Response resp = review.Get("/review/flap/timeline.json", "");
   ASSERT_EQ(resp.status, 200) << resp.body;
   const json tl = json::parse(resp.body);
   EXPECT_EQ(tl["modes"].size(), kMaxTimelineModes);
   EXPECT_EQ(tl["modes_dropped"], kExtraModes);
-  // Last kept mode closed when the first dropped mode began (index
-  // kMaxTimelineModes), not stretched to the end of the session.
   EXPECT_EQ(tl["modes"].back()["end_ns"],
             std::to_string(kStartNs +
                            static_cast<std::int64_t>(kMaxTimelineModes) * kMs));
   EXPECT_EQ(tl["alerts"].size(), kMaxTimelineAlerts);
   EXPECT_EQ(tl["alerts_dropped"], kExtraAlerts);
-  std::filesystem::remove_all(dir);
 }
 
 // A reflection schema for one status struct with three alert bools (offsets
@@ -1674,14 +1661,10 @@ std::string MultiAlertSchema() {
   flatbuffers::FlatBufferBuilder fbb;
   const auto bool_type = reflection::CreateType(
       fbb, reflection::BaseType::Bool, reflection::BaseType::None, -1, 0, 1);
-  // Fields sorted by name (matching flatc reflection schemas) and id 0..2.
   std::vector<flatbuffers::Offset<reflection::Field>> fields{
-      reflection::CreateFieldDirect(fbb, "alert_error_held", bool_type,
-                                    /*id=*/0, /*offset=*/0),
-      reflection::CreateFieldDirect(fbb, "alert_error_late", bool_type,
-                                    /*id=*/1, /*offset=*/1),
-      reflection::CreateFieldDirect(fbb, "alert_warning_flap", bool_type,
-                                    /*id=*/2, /*offset=*/2),
+      reflection::CreateFieldDirect(fbb, "alert_error_held", bool_type, 0, 0),
+      reflection::CreateFieldDirect(fbb, "alert_error_late", bool_type, 1, 1),
+      reflection::CreateFieldDirect(fbb, "alert_warning_flap", bool_type, 2, 2),
   };
   std::vector<flatbuffers::Offset<reflection::Object>> objects{
       reflection::CreateObjectDirect(fbb, "review_test.MultiAlert", &fields,
@@ -1694,6 +1677,16 @@ std::string MultiAlertSchema() {
   return {reinterpret_cast<const char*>(fbb.GetBufferPointer()), fbb.GetSize()};
 }
 
+void SendMultiAlert(LogFixtureBuilder& log, std::int64_t offset_ms, bool held,
+                    bool late, bool flap) {
+  const std::array<std::byte, 3> payload{
+      static_cast<std::byte>(held ? 1 : 0),
+      static_cast<std::byte>(late ? 1 : 0),
+      static_cast<std::byte>(flap ? 1 : 0),
+  };
+  log.SendBytes(2, kStartNs + offset_ms * kMs, payload);
+}
+
 // Guards the per-channel alert cap on a multi-alert status topic: a peer
 // alert flapping past kMaxTimelineAlerts cannot starve an earlier long-lived
 // alert that closes after the flaps or stays active until session end, and
@@ -1701,65 +1694,33 @@ std::string MultiAlertSchema() {
 // truncation.
 // REQ-OPS-37, REQ-OPS-41, REQ-OPS-42
 TEST_F(ReviewTest, TimelineAlertCapPreservesEarlyAlertDespiteFlappingPeer) {
-  namespace tlog = talos::event::log;
-  using talos::event::Context;
-  using talos::event::MonotonicTime;
-  using talos::event::SourceKind;
-
-  const std::string dir = Library() + "/multi_alert_flap";
-  std::filesystem::create_directories(dir);
+  const ScopedSession sess("multi_alert_flap");
   constexpr std::size_t kExtraFlaps = 5;
   constexpr std::size_t kTotalFlaps = kMaxTimelineAlerts + kExtraFlaps;
   const std::int64_t last_ms = 2 + static_cast<std::int64_t>(kTotalFlaps) * 2;
   {
-    talos::event::Registration status_src;
-    status_src.id = 2;
-    status_src.kind = SourceKind::SENDER;
-    status_src.name = "/multi/status";
-    status_src.message_bytes = 3;
-    status_src.schema = {"review_test.MultiAlert", 2, MultiAlertSchema()};
-    tlog::LogWriter writer{dir + "/multi.tlog", "multi",
-                           tlog::LogWriterOptions{65536, 1, false}, 1};
-    writer.start({status_src}, MonotonicTime::from_nanos(kStartNs));
-
-    std::uint64_t seq = 0;
-    const auto send = [&](std::int64_t offset_ms, bool held, bool late,
-                          bool flap) {
-      const std::array<std::byte, 3> payload{
-          static_cast<std::byte>(held ? 1 : 0),
-          static_cast<std::byte>(late ? 1 : 0),
-          static_cast<std::byte>(flap ? 1 : 0),
-      };
-      Context ctx{};
-      ctx.dispatch_index = ++seq;
-      ctx.event_time = ctx.now =
-          MonotonicTime::from_nanos(kStartNs + offset_ms * kMs);
-      writer.send(ctx, 2, payload, 0, seq);
-    };
-
-    // alert_error_held opens at 0 ms and stays active through session end.
-    // alert_error_late opens at 1 ms and closes at last_ms after all flaps.
-    send(0, true, false, false);
-    send(1, true, true, false);
+    LogFixtureBuilder log(
+        sess.file("multi.tlog"), "multi",
+        {MakeCustomReg(2, "/multi/status", 3,
+                       {"review_test.MultiAlert", 2, MultiAlertSchema()})},
+        kStartNs, 65536);
+    SendMultiAlert(log, 0, true, false, false);
+    SendMultiAlert(log, 1, true, true, false);
     for (std::size_t i = 0; i < kTotalFlaps; ++i) {
       const std::int64_t base_ms = 2 + static_cast<std::int64_t>(i) * 2;
-      send(base_ms, true, true, true);
-      send(base_ms + 1, true, true, false);
+      SendMultiAlert(log, base_ms, true, true, true);
+      SendMultiAlert(log, base_ms + 1, true, true, false);
     }
-    send(last_ms, true, false, false);
-    writer.flush();
-    ASSERT_FALSE(writer.failed()) << writer.error();
+    SendMultiAlert(log, last_ms, true, false, false);
+    log.Finish();
   }
 
-  Review review{Library(), 1u << 20};
+  Review review{Library(), kDefaultCacheBytes};
   const Response resp =
       review.Get("/review/multi_alert_flap/timeline.json", "");
-  std::filesystem::remove_all(dir);
   ASSERT_EQ(resp.status, 200) << resp.body;
   const json tl = json::parse(resp.body);
   ASSERT_EQ(tl["alerts"].size(), kMaxTimelineAlerts);
-  // Total intervals = 1 (held) + 1 (late) + kTotalFlaps (flap).
-  // Kept = kMaxTimelineAlerts; dropped = kExtraFlaps + 2.
   EXPECT_EQ(tl["alerts_dropped"], kExtraFlaps + 2);
 
   EXPECT_EQ(tl["alerts"][0]["channel"], "multi/status/alert_error_held");
@@ -1792,37 +1753,32 @@ TEST_F(ReviewTest, TimelineAlertCapPreservesEarlyAlertDespiteFlappingPeer) {
 // present and 404 plain text when absent.
 // REQ-OPS-41, REQ-CONTRACT-29
 TEST_F(ReviewTest, DeclaredServesGraphJsonOr404WhenAbsent) {
-  Review review{Library(), 1u << 20};
+  Review review{Library(), kDefaultCacheBytes};
   const Response present = review.Get("/review/s1/declared.json", "");
   ASSERT_EQ(present.status, 200) << present.body;
   EXPECT_EQ(present.content_type, "application/json");
-  EXPECT_EQ(present.body, ReadFile(Library() + "/s1/graph.json"));
+  EXPECT_EQ(present.body, ReadTextFile(Library() + "/s1/graph.json"));
 
-  const std::string dir = Library() + "/no_graph";
-  testing::WriteFixtureSession(dir);
-  std::filesystem::remove(dir + "/graph.json");
+  const ScopedSession sess("no_graph", /*with_fixture=*/true);
+  fs::remove(sess.file("graph.json"));
   const Response absent = review.Get("/review/no_graph/declared.json", "");
   EXPECT_EQ(absent.status, 404);
   EXPECT_EQ(absent.content_type, "text/plain; charset=utf-8");
-  std::filesystem::remove_all(dir);
 }
 
 // Guards that GET /review/<id>/declared.json refuses a graph.json symlink
 // pointing outside the session library with 404 instead of reading it.
 // REQ-OPS-41
 TEST_F(ReviewTest, DeclaredRefusesSymlinkOutsideLibrary) {
-  const std::filesystem::path outside = Directory() + "/outside_graph.json";
-  std::ofstream{outside} << R"({"secret":true})";
-  const std::string dir = Library() + "/symlink_graph";
-  testing::WriteFixtureSession(dir);
-  std::filesystem::remove(dir + "/graph.json");
-  std::filesystem::create_symlink(outside, dir + "/graph.json");
+  const ScopedTempDir outside_tmp;
+  const fs::path outside =
+      outside_tmp.write("outside_graph.json", R"({"secret":true})");
+  const ScopedSession sess("symlink_graph", /*with_fixture=*/true);
+  fs::remove(sess.file("graph.json"));
+  fs::create_symlink(outside, sess.file("graph.json"));
 
-  Review review{Library(), 1u << 20};
+  Review review{Library(), kDefaultCacheBytes};
   const Response resp = review.Get("/review/symlink_graph/declared.json", "");
-  std::filesystem::remove_all(dir);
-  std::filesystem::remove(outside);
-
   EXPECT_EQ(resp.status, 404);
   EXPECT_EQ(resp.content_type, "text/plain; charset=utf-8");
   EXPECT_EQ(resp.body.find("secret"), std::string::npos) << resp.body;
@@ -1835,76 +1791,34 @@ TEST_F(ReviewTest, DeclaredRefusesSymlinkOutsideLibrary) {
 // process's restarted log files.
 // REQ-OPS-37, REQ-OPS-41, REQ-OPS-42
 TEST_F(ReviewTest, TimelineAlertsFollowCanonicalStreamAndSkipNonCanonical) {
-  namespace tlog = talos::event::log;
-  using talos::event::Context;
-  using talos::event::EventKind;
-  using talos::event::MonotonicTime;
-  using talos::event::SourceKind;
-
-  using D = talos::Descriptor<review_test::Health>;
-  const auto make_reg = [](SourceKind kind) {
-    talos::event::Registration reg;
-    reg.id = 2;
-    reg.kind = kind;
-    reg.name = "/thing/status";
-    reg.message_bytes = sizeof(review_test::Health);
-    reg.schema = {std::string{D::kName}, D::kHash,
-                  std::string{reinterpret_cast<const char*>(D::kBfbs.data()),
-                              D::kBfbs.size()}};
-    return reg;
-  };
   const auto write_messages =
-      [&](const std::string& path, const std::string& process,
-          const std::vector<std::pair<std::int64_t, bool>>& samples) {
-        tlog::LogWriter writer{path, process,
-                               tlog::LogWriterOptions{8192, 1, false}, 1};
-        writer.start({make_reg(SourceKind::WATCHER)},
-                     MonotonicTime::from_nanos(kStartNs));
-        std::uint64_t seq = 0;
+      [](const std::string& path, const std::string& process,
+         const std::vector<std::pair<std::int64_t, bool>>& samples) {
+        LogFixtureBuilder log(path, process,
+                              {MakeReg<review_test::Health>(
+                                  2, "/thing/status", SourceKind::WATCHER)},
+                              kStartNs, 8192);
         for (const auto& [offset_ms, active] : samples) {
-          const review_test::Health msg{active, !active};
-          Context ctx{};
-          ctx.kind = EventKind::MESSAGE;
-          ctx.source_id = 2;
-          ctx.dispatch_index = ++seq;
-          ctx.sequence = seq;
-          ctx.event_time = ctx.now = ctx.publish_time =
-              MonotonicTime::from_nanos(kStartNs + offset_ms * kMs);
-          writer.dispatch(ctx, std::as_bytes(std::span{&msg, 1}));
+          const std::int64_t t = kStartNs + offset_ms * kMs;
+          log.Dispatch(2, t, t, review_test::Health{active, !active});
         }
-        writer.flush();
-        ASSERT_FALSE(writer.failed()) << writer.error();
+        log.Finish();
       };
 
-  // Subcase 1: SEND beats MESSAGE even when receiver path sorts earlier and
-  // receives a record before the sender's first SEND.
   {
-    const std::string dir = Library() + "/canon_sender";
-    std::filesystem::create_directories(dir);
-    write_messages(dir + "/alpha.tlog", "alpha",
+    const ScopedSession sess("canon_sender");
+    write_messages(sess.file("alpha.tlog"), "alpha",
                    {{0, true}, {500, false}, {1500, true}, {2500, false}});
     {
-      tlog::LogWriter writer{dir + "/thing.tlog", "thing",
-                             tlog::LogWriterOptions{8192, 1, false}, 1};
-      writer.start({make_reg(SourceKind::SENDER)},
-                   MonotonicTime::from_nanos(kStartNs));
-      std::uint64_t seq = 0;
-      for (const auto& [offset_ms, active] :
-           std::vector<std::pair<std::int64_t, bool>>{{1000, true},
-                                                      {3000, false}}) {
-        const review_test::Health msg{active, !active};
-        Context ctx{};
-        ctx.dispatch_index = ++seq;
-        ctx.event_time = ctx.now =
-            MonotonicTime::from_nanos(kStartNs + offset_ms * kMs);
-        writer.send(ctx, 2, std::as_bytes(std::span{&msg, 1}), 0, seq);
-      }
-      writer.flush();
-      ASSERT_FALSE(writer.failed()) << writer.error();
+      LogFixtureBuilder log(sess.file("thing.tlog"), "thing",
+                            {MakeReg<review_test::Health>(2, "/thing/status")},
+                            kStartNs, 8192);
+      log.Send(2, kStartNs + 1000 * kMs, review_test::Health{true, false});
+      log.Send(2, kStartNs + 3000 * kMs, review_test::Health{false, true});
+      log.Finish();
     }
-    Review review{Library(), 1u << 20};
+    Review review{Library(), kDefaultCacheBytes};
     const Response resp = review.Get("/review/canon_sender/timeline.json", "");
-    std::filesystem::remove_all(dir);
     ASSERT_EQ(resp.status, 200) << resp.body;
     const json tl = json::parse(resp.body);
     EXPECT_EQ(tl["alerts_dropped"], 0);
@@ -1915,23 +1829,19 @@ TEST_F(ReviewTest, TimelineAlertsFollowCanonicalStreamAndSkipNonCanonical) {
               std::to_string(kStartNs + 3 * kSecond));
   }
 
-  // Subcase 2: Receiver-only topic picks lexicographically smallest log path
-  // (alpha) even when beta and gamma log earlier, and preserves alpha's prior
-  // intervals when alpha.restart1.tlog (even smaller path, same process) logs.
   {
-    const std::string dir = Library() + "/canon_receiver";
-    std::filesystem::create_directories(dir);
-    write_messages(dir + "/beta.tlog", "beta",
+    const ScopedSession sess("canon_receiver");
+    write_messages(sess.file("beta.tlog"), "beta",
                    {{0, true}, {1000, false}, {4000, true}, {4500, false}});
-    write_messages(dir + "/gamma.tlog", "gamma",
+    write_messages(sess.file("gamma.tlog"), "gamma",
                    {{500, true}, {1500, false}, {6500, true}, {7000, false}});
-    write_messages(dir + "/alpha.tlog", "alpha", {{2000, true}, {3000, false}});
-    write_messages(dir + "/alpha.restart1.tlog", "alpha",
+    write_messages(sess.file("alpha.tlog"), "alpha",
+                   {{2000, true}, {3000, false}});
+    write_messages(sess.file("alpha.restart1.tlog"), "alpha",
                    {{5000, true}, {6000, false}});
-    Review review{Library(), 1u << 20};
+    Review review{Library(), kDefaultCacheBytes};
     const Response resp =
         review.Get("/review/canon_receiver/timeline.json", "");
-    std::filesystem::remove_all(dir);
     ASSERT_EQ(resp.status, 200) << resp.body;
     const json tl = json::parse(resp.body);
     EXPECT_EQ(tl["alerts_dropped"], 0);
@@ -1977,6 +1887,30 @@ std::string ManyBoolsSchema(const std::string& struct_name,
   return {reinterpret_cast<const char*>(fbb.GetBufferPointer()), fbb.GetSize()};
 }
 
+void WriteManyBoolTopicsLog(
+    const std::string& tlog_path, const std::string& proc,
+    const std::string& schema_suffix, const std::string& topic_prefix,
+    const std::string& field_prefix, std::size_t topic_count,
+    std::uint16_t fields_per_topic, std::uint64_t hash_base) {
+  const std::string schema_name = "review_test." + schema_suffix;
+  const std::string bfbs =
+      ManyBoolsSchema(schema_name, field_prefix, fields_per_topic);
+  std::vector<Registration> regs;
+  regs.reserve(topic_count);
+  for (std::size_t t = 0; t < topic_count; ++t) {
+    regs.push_back(
+        MakeCustomReg(static_cast<std::uint16_t>(t + 1),
+                      "/" + topic_prefix + std::to_string(t) + "/state",
+                      fields_per_topic, {schema_name, hash_base + t, bfbs}));
+  }
+  LogFixtureBuilder log(tlog_path, proc, regs, kStartNs, 65536);
+  const std::vector<std::byte> payload(fields_per_topic, std::byte{1});
+  for (std::size_t t = 0; t < topic_count; ++t) {
+    log.SendBytes(static_cast<std::uint16_t>(t + 1), kStartNs, payload);
+  }
+  log.Finish();
+}
+
 // Guards REQ-OPS-42's snapshot ceiling: a session with more than
 // kMaxSnapshotChannels channels returns valid JSON capped at
 // kMaxSnapshotChannels, and one whose channel names would exceed
@@ -1984,67 +1918,25 @@ std::string ManyBoolsSchema(const std::string& struct_name,
 // valid JSON.
 // REQ-OPS-42
 TEST_F(ReviewTest, SnapshotStaysWithinChannelAndByteCaps) {
-  namespace tlog = talos::event::log;
-  using talos::event::Context;
-  using talos::event::MonotonicTime;
-  using talos::event::SourceKind;
-
-  const auto write_many = [&](const std::string& dir, const std::string& name,
-                              const std::string& prefix, std::size_t topics,
-                              std::uint16_t fields_per_topic) {
-    std::filesystem::create_directories(dir);
-    const std::string schema_name = "review_test." + name;
-    const std::string bfbs =
-        ManyBoolsSchema(schema_name, prefix, fields_per_topic);
-    std::vector<talos::event::Registration> sources;
-    sources.reserve(topics);
-    for (std::size_t t = 0; t < topics; ++t) {
-      talos::event::Registration reg;
-      reg.id = static_cast<std::uint16_t>(t + 1);
-      reg.kind = SourceKind::SENDER;
-      reg.name = "/t" + std::to_string(t) + "/state";
-      reg.message_bytes = fields_per_topic;
-      reg.schema = {schema_name, 100 + t, bfbs};
-      sources.push_back(std::move(reg));
-    }
-    tlog::LogWriter writer{dir + "/many.tlog", "many",
-                           tlog::LogWriterOptions{65536, 1, false}, 1};
-    writer.start(sources, MonotonicTime::from_nanos(kStartNs));
-    const std::vector<std::byte> payload(fields_per_topic, std::byte{1});
-    std::uint64_t seq = 0;
-    for (std::size_t t = 0; t < topics; ++t) {
-      Context ctx{};
-      ctx.dispatch_index = ++seq;
-      ctx.event_time = ctx.now = MonotonicTime::from_nanos(kStartNs);
-      writer.send(ctx, static_cast<std::uint16_t>(t + 1), payload, 0, seq);
-    }
-    writer.flush();
-    ASSERT_FALSE(writer.failed()) << writer.error();
-  };
-
-  // Subcase 1: 9,000 short-named channels hit kMaxSnapshotChannels (8,192).
   {
-    const std::string dir = Library() + "/snap_channels";
-    write_many(dir, "snap_channels", "f", 9, 1000);
-    Review review{Library(), 1u << 20};
+    const ScopedSession sess("snap_channels");
+    WriteManyBoolTopicsLog(sess.file("many.tlog"), "many", "snap_channels", "t",
+                           "f", 9, 1000, 100);
+    Review review{Library(), kDefaultCacheBytes};
     const Response resp = review.Get("/review/snap_channels/snapshot",
                                      "t_ns=" + std::to_string(kStartNs));
-    std::filesystem::remove_all(dir);
     ASSERT_EQ(resp.status, 200) << resp.body;
     EXPECT_LE(resp.body.size(), kMaxSnapshotBytes);
-    const json parsed = json::parse(resp.body);
-    EXPECT_EQ(parsed["channels"].size(), kMaxSnapshotChannels);
+    EXPECT_EQ(json::parse(resp.body)["channels"].size(), kMaxSnapshotChannels);
   }
 
-  // Subcase 2: 9,000 long-named channels (~300 B JSON each) hit
-  // kMaxSnapshotBytes (2 MiB) before kMaxSnapshotChannels and stay valid JSON.
   {
-    const std::string dir = Library() + "/snap_bytes";
-    write_many(dir, "snap_bytes", std::string(240, 'x') + "_", 9, 1000);
-    Review review{Library(), 1u << 20};
+    const ScopedSession sess("snap_bytes");
+    WriteManyBoolTopicsLog(sess.file("many.tlog"), "many", "snap_bytes", "t",
+                           std::string(240, 'x') + "_", 9, 1000, 100);
+    Review review{Library(), kDefaultCacheBytes};
     const Response resp = review.Get("/review/snap_bytes/snapshot",
                                      "t_ns=" + std::to_string(kStartNs));
-    std::filesystem::remove_all(dir);
     ASSERT_EQ(resp.status, 200) << resp.body;
     EXPECT_LE(resp.body.size(), kMaxSnapshotBytes);
     const json parsed = json::parse(resp.body);
@@ -2059,52 +1951,26 @@ TEST_F(ReviewTest, SnapshotStaysWithinChannelAndByteCaps) {
 // same end_ns == bounds.end_ns).
 // REQ-OPS-37, REQ-OPS-41
 TEST_F(ReviewTest, TimelineAlertsDistinguishClearedAtEndFromActiveAtEnd) {
-  namespace tlog = talos::event::log;
-  using talos::event::Context;
-  using talos::event::MonotonicTime;
-  using talos::event::SourceKind;
-
-  const std::string dir = Library() + "/alert_end_ambiguity";
-  std::filesystem::create_directories(dir);
+  const ScopedSession sess("alert_end_ambiguity");
   constexpr std::int64_t kEndMs = 4000;
   {
-    talos::event::Registration status_src;
-    status_src.id = 2;
-    status_src.kind = SourceKind::SENDER;
-    status_src.name = "/multi/status";
-    status_src.message_bytes = 3;
-    status_src.schema = {"review_test.MultiAlert", 2, MultiAlertSchema()};
-    tlog::LogWriter writer{dir + "/multi.tlog", "multi",
-                           tlog::LogWriterOptions{8192, 1, false}, 1};
-    writer.start({status_src}, MonotonicTime::from_nanos(kStartNs));
-    std::uint64_t seq = 0;
-    const auto send = [&](std::int64_t offset_ms, bool held, bool late,
-                          bool flap) {
-      const std::array<std::byte, 3> payload{
-          static_cast<std::byte>(held ? 1 : 0),
-          static_cast<std::byte>(late ? 1 : 0),
-          static_cast<std::byte>(flap ? 1 : 0),
-      };
-      Context ctx{};
-      ctx.dispatch_index = ++seq;
-      ctx.event_time = ctx.now =
-          MonotonicTime::from_nanos(kStartNs + offset_ms * kMs);
-      writer.send(ctx, 2, payload, 0, seq);
-    };
-    send(0, true, false, false);
-    send(1000, true, true, true);
-    send(2000, true, true, false);
-    send(kEndMs, true, false, false);  // late clears on exact bounds.end_ns
-    writer.flush();
-    ASSERT_FALSE(writer.failed()) << writer.error();
+    LogFixtureBuilder log(
+        sess.file("multi.tlog"), "multi",
+        {MakeCustomReg(2, "/multi/status", 3,
+                       {"review_test.MultiAlert", 2, MultiAlertSchema()})},
+        kStartNs, 8192);
+    SendMultiAlert(log, 0, true, false, false);
+    SendMultiAlert(log, 1000, true, true, true);
+    SendMultiAlert(log, 2000, true, true, false);
+    SendMultiAlert(log, kEndMs, true, false, false);
+    log.Finish();
   }
 
-  Review review{Library(), 1u << 20};
+  Review review{Library(), kDefaultCacheBytes};
   const Response bounds_resp =
       review.Get("/review/alert_end_ambiguity/bounds.json", "");
   const Response tl_resp =
       review.Get("/review/alert_end_ambiguity/timeline.json", "");
-  std::filesystem::remove_all(dir);
   ASSERT_EQ(bounds_resp.status, 200) << bounds_resp.body;
   ASSERT_EQ(tl_resp.status, 200) << tl_resp.body;
   const std::string end_ns = json::parse(bounds_resp.body)["end_ns"];
@@ -2112,19 +1978,16 @@ TEST_F(ReviewTest, TimelineAlertsDistinguishClearedAtEndFromActiveAtEnd) {
   const json alerts = json::parse(tl_resp.body)["alerts"];
   ASSERT_EQ(alerts.size(), 3u) << alerts.dump();
 
-  // alert_error_held: [0, 4s], still active at session end.
   EXPECT_EQ(alerts[0]["channel"], "multi/status/alert_error_held");
   EXPECT_EQ(alerts[0]["end_ns"], end_ns);
   ASSERT_TRUE(alerts[0].contains("active_at_end")) << alerts[0].dump();
   EXPECT_EQ(alerts[0]["active_at_end"], true);
 
-  // alert_warning_flap: [1s, 2s], cleared mid-session.
   EXPECT_EQ(alerts[1]["channel"], "multi/status/alert_warning_flap");
   EXPECT_EQ(alerts[1]["end_ns"], std::to_string(kStartNs + 2 * kSecond));
   ASSERT_TRUE(alerts[1].contains("active_at_end")) << alerts[1].dump();
   EXPECT_EQ(alerts[1]["active_at_end"], false);
 
-  // alert_error_late: [1s, 4s], cleared on exact bounds.end_ns.
   EXPECT_EQ(alerts[2]["channel"], "multi/status/alert_error_late");
   EXPECT_EQ(alerts[2]["end_ns"], end_ns);
   ASSERT_TRUE(alerts[2].contains("active_at_end")) << alerts[2].dump();
@@ -2136,19 +1999,14 @@ TEST_F(ReviewTest, TimelineAlertsDistinguishClearedAtEndFromActiveAtEnd) {
 // when absent or unreadable (e.g. a session copied from a robot).
 // REQ-OPS-41
 TEST_F(ReviewTest, BoundsExposeConfiguredStudioPoseTopic) {
-  const std::string dir = Library() + "/pose_cfg";
-  testing::WriteFixtureSession(dir);
-  const std::string config_path = dir + "/robot.toml";
-  std::ofstream{config_path}
-      << "[studio]\npose_topic = \"/alt_odom/state\"\n\n[subsystems]\n";
-  {
-    std::string manifest = ReadFile(dir + "/manifest.json");
-    manifest.insert(1, "\n  \"config_path\": \"" + config_path + "\",");
-    std::ofstream{dir + "/manifest.json"} << manifest;
-  }
+  const ScopedSession sess("pose_cfg", /*with_fixture=*/true);
+  const std::string config_path = sess.file("robot.toml");
+  WriteTextFile(config_path,
+                "[studio]\npose_topic = \"/alt_odom/state\"\n\n[subsystems]\n");
+  PatchManifest(sess.dir(), "\n  \"config_path\": \"" + config_path + "\",");
 
   {
-    Review review{Library(), 1u << 20};
+    Review review{Library(), kDefaultCacheBytes};
     const Response resp = review.Get("/review/pose_cfg/bounds.json", "");
     ASSERT_EQ(resp.status, 200) << resp.body;
     const json bounds = json::parse(resp.body);
@@ -2156,17 +2014,15 @@ TEST_F(ReviewTest, BoundsExposeConfiguredStudioPoseTopic) {
     EXPECT_EQ(bounds["pose_topic"], "/alt_odom/state");
   }
 
-  // Removing the config file falls back to null without breaking Session::Open.
-  std::filesystem::remove(config_path);
+  fs::remove(config_path);
   {
-    Review review{Library(), 1u << 20};
+    Review review{Library(), kDefaultCacheBytes};
     const Response resp = review.Get("/review/pose_cfg/bounds.json", "");
     ASSERT_EQ(resp.status, 200) << resp.body;
     const json bounds = json::parse(resp.body);
     ASSERT_TRUE(bounds.contains("pose_topic")) << resp.body;
     EXPECT_TRUE(bounds["pose_topic"].is_null());
   }
-  std::filesystem::remove_all(dir);
 }
 
 // Guards REQ-OPS-42 on manifest.json's config_path: Session::Open refuses
@@ -2175,55 +2031,42 @@ TEST_F(ReviewTest, BoundsExposeConfiguredStudioPoseTopic) {
 // still reading [studio] pose_topic through a single bounded include.
 // REQ-OPS-42, REQ-OPS-41
 TEST_F(ReviewTest, BoundedConfigReadRefusesOversizedAndNonRegularConfigPath) {
-  const auto write_manifest_config = [](const std::string& dir,
-                                        const std::string& cfg_path) {
-    testing::WriteFixtureSession(dir);
-    std::string manifest = ReadFile(dir + "/manifest.json");
-    manifest.insert(1, "\n  \"config_path\": \"" + cfg_path + "\",");
-    std::ofstream{dir + "/manifest.json"} << manifest;
-  };
-
-  // 1. Oversized (> 1 MiB) valid robot.toml yields pose_topic == null.
   {
-    const std::string dir = Library() + "/pose_huge";
-    const std::string cfg = dir + "/robot.toml";
-    write_manifest_config(dir, cfg);
+    const ScopedSession sess("pose_huge", /*with_fixture=*/true);
+    const std::string cfg = sess.file("robot.toml");
+    PatchManifest(sess.dir(), "\n  \"config_path\": \"" + cfg + "\",");
     {
       std::ofstream out{cfg, std::ios::binary};
       out << "[studio]\npose_topic = \"/huge/state\"\n\n[subsystems]\n";
       const std::string pad(1024, 'x');
       for (int i = 0; i < 1025; ++i) out << "# " << pad << '\n';
     }
-    Review review{Library(), 1u << 20};
+    Review review{Library(), kDefaultCacheBytes};
     const Response resp = review.Get("/review/pose_huge/bounds.json", "");
-    std::filesystem::remove_all(dir);
     ASSERT_EQ(resp.status, 200) << resp.body;
     const json bounds = json::parse(resp.body);
     ASSERT_TRUE(bounds.contains("pose_topic")) << resp.body;
     EXPECT_TRUE(bounds["pose_topic"].is_null()) << bounds["pose_topic"];
   }
 
-  // 2. Non-regular FIFO (no writer open), symlink to FIFO, and a valid config
-  //    whose `include` targets a FIFO all return pose_topic == null without
-  //    blocking.
   {
-    const std::string dir = Library() + "/pose_fifo";
-    const std::string fifo = dir + "/config.fifo";
-    const std::string link = dir + "/link.toml";
-    const std::string inc_cfg = dir + "/inc.toml";
-    write_manifest_config(dir, fifo);
+    const ScopedSession sess("pose_fifo", /*with_fixture=*/true);
+    const std::string fifo = sess.file("config.fifo");
+    const std::string link = sess.file("link.toml");
+    const std::string inc_cfg = sess.file("inc.toml");
+    PatchManifest(sess.dir(), "\n  \"config_path\": \"" + fifo + "\",");
     ASSERT_EQ(mkfifo(fifo.c_str(), 0600), 0);
-    std::filesystem::create_symlink(fifo, link);
-    std::ofstream{inc_cfg} << "include = \"config.fifo\"\n";
+    fs::create_symlink(fifo, link);
+    WriteTextFile(inc_cfg, "include = \"config.fifo\"\n");
 
     const auto check_null = [&](const std::string& path) {
-      std::string manifest = ReadFile(dir + "/manifest.json");
+      std::string manifest = ReadTextFile(sess.file("manifest.json"));
       const auto pos = manifest.find("\"config_path\"");
       ASSERT_NE(pos, std::string::npos);
       const auto end = manifest.find('\n', pos);
       manifest.replace(pos, end - pos, "\"config_path\": \"" + path + "\",");
-      std::ofstream{dir + "/manifest.json"} << manifest;
-      Review review{Library(), 1u << 20};
+      WriteTextFile(sess.file("manifest.json"), manifest);
+      Review review{Library(), kDefaultCacheBytes};
       const Response resp = review.Get("/review/pose_fifo/bounds.json", "");
       ASSERT_EQ(resp.status, 200) << resp.body;
       const json bounds = json::parse(resp.body);
@@ -2233,24 +2076,19 @@ TEST_F(ReviewTest, BoundedConfigReadRefusesOversizedAndNonRegularConfigPath) {
     check_null(fifo);
     check_null(link);
     check_null(inc_cfg);
-    std::filesystem::remove_all(dir);
   }
 
-  // 3. Single bounded `include` still resolves `[studio] pose_topic` from the
-  //    base file.
   {
-    const std::string dir = Library() + "/pose_inc";
-    const std::string cfg = dir + "/robot.toml";
-    write_manifest_config(dir, cfg);
-    std::ofstream{dir + "/base.toml"}
-        << "[studio]\npose_topic = \"/base_odom/state\"\n";
-    std::ofstream{cfg} << "include = \"base.toml\"\n";
-    Review review{Library(), 1u << 20};
+    const ScopedSession sess("pose_inc", /*with_fixture=*/true);
+    const std::string cfg = sess.file("robot.toml");
+    PatchManifest(sess.dir(), "\n  \"config_path\": \"" + cfg + "\",");
+    WriteTextFile(sess.file("base.toml"),
+                  "[studio]\npose_topic = \"/base_odom/state\"\n");
+    WriteTextFile(cfg, "include = \"base.toml\"\n");
+    Review review{Library(), kDefaultCacheBytes};
     const Response resp = review.Get("/review/pose_inc/bounds.json", "");
-    std::filesystem::remove_all(dir);
     ASSERT_EQ(resp.status, 200) << resp.body;
-    const json bounds = json::parse(resp.body);
-    EXPECT_EQ(bounds["pose_topic"], "/base_odom/state");
+    EXPECT_EQ(json::parse(resp.body)["pose_topic"], "/base_odom/state");
   }
 }
 
@@ -2260,126 +2098,68 @@ TEST_F(ReviewTest, BoundedConfigReadRefusesOversizedAndNonRegularConfigPath) {
 // the first (older-published) record it sees.
 // REQ-OPS-41, REQ-OPS-42
 TEST_F(ReviewTest, PublishReceiptSkewOverOneSecond) {
-  namespace tlog = talos::event::log;
-  using talos::event::Context;
-  using talos::event::EventKind;
-  using talos::event::MonotonicTime;
-  using talos::event::SourceKind;
-
-  using D = talos::Descriptor<review_test::Shot>;
-  const auto make_reg = [](std::uint16_t id, const char* name) {
-    talos::event::Registration reg;
-    reg.id = id;
-    reg.kind = SourceKind::WATCHER;
-    reg.name = name;
-    reg.message_bytes = sizeof(review_test::Shot);
-    reg.schema = {std::string{D::kName}, D::kHash,
-                  std::string{reinterpret_cast<const char*>(D::kBfbs.data()),
-                              D::kBfbs.size()}};
-    return reg;
-  };
-  const auto write_msg = [](tlog::LogWriter& writer, std::uint16_t id,
-                            std::uint64_t& seq, std::int64_t event_ns,
-                            std::int64_t publish_ns, double pos) {
-    review_test::Shot shot{pos, static_cast<std::uint32_t>(seq),
-                           review_test::Mode::IDLE, true, seq};
-    Context ctx{};
-    ctx.kind = EventKind::MESSAGE;
-    ctx.source_id = id;
-    ctx.dispatch_index = ++seq;
-    ctx.sequence = seq;
-    ctx.event_time = ctx.now = MonotonicTime::from_nanos(event_ns);
-    ctx.publish_time = MonotonicTime::from_nanos(publish_ns);
-    writer.dispatch(ctx, std::as_bytes(std::span{&shot, 1}));
+  const auto dispatch_shot = [](LogFixtureBuilder& log, std::int64_t event_ns,
+                                std::int64_t publish_ns, double pos) {
+    log.Dispatch(2, event_ns, publish_ns,
+                 review_test::Shot{pos, 1, review_test::Mode::IDLE, true, 1});
   };
 
-  // Subcase 1: Lead skew (received 5 s AFTER publication) + overlapping
-  // earlier-received record with a newer publication time.
   {
-    const std::string dir = Library() + "/skew_lead";
-    std::filesystem::create_directories(dir);
+    const ScopedSession sess("skew_lead");
     {
-      tlog::LogWriter writer{dir + "/obs.tlog", "obs",
-                             tlog::LogWriterOptions{8192, 1, false}, 1};
-      writer.start({make_reg(2, "/lead/state")},
-                   MonotonicTime::from_nanos(kStartNs));
-      std::uint64_t seq = 0;
-      // Received at 4 s, published at 4 s (pos = 40.0).
-      write_msg(writer, 2, seq, kStartNs + 4 * kSecond, kStartNs + 4 * kSecond,
-                40.0);
-      // Received at 7 s, published at 2 s (5 s lead skew, pos = 20.0).
-      write_msg(writer, 2, seq, kStartNs + 7 * kSecond, kStartNs + 2 * kSecond,
-                20.0);
-      writer.flush();
-      ASSERT_FALSE(writer.failed()) << writer.error();
+      LogFixtureBuilder log(
+          sess.file("obs.tlog"), "obs",
+          {MakeReg<review_test::Shot>(2, "/lead/state", SourceKind::WATCHER)},
+          kStartNs, 8192);
+      dispatch_shot(log, kStartNs + 4 * kSecond, kStartNs + 4 * kSecond, 40.0);
+      dispatch_shot(log, kStartNs + 7 * kSecond, kStartNs + 2 * kSecond, 20.0);
+      log.Finish();
     }
-    const auto session = Session::Open(dir);
+    const auto session = Session::Open(sess.dir());
     ASSERT_EQ(session->files().size(), 1u);
     EXPECT_EQ(session->files()[0].max_lead_s, 5);
     EXPECT_EQ(session->files()[0].max_lag_s, 0);
     const auto ref = session->Find("lead/state/position_m");
     ASSERT_TRUE(ref.has_value());
 
-    // ReadSeries over [1s, 3s) finds the record published at 2s (event at 7s).
     const auto series = session->ReadSeries(
         std::span{&*ref, 1}, kStartNs + 1 * kSecond, kStartNs + 3 * kSecond, 2);
     ASSERT_EQ(series.size(), 1u);
     EXPECT_EQ(series[0].count[1], 1u);
     EXPECT_EQ(series[0].last[1], 20.0);
 
-    // Snapshot at 3s finds the record published at 2s (event at 7s).
     const auto snap3 = session->Snapshot(kStartNs + 3 * kSecond);
-    const auto it3 =
-        std::find_if(snap3.begin(), snap3.end(), [&](const Sample& s) {
-          return s.channel.topic == ref->topic &&
-                 s.channel.channel == ref->channel;
-        });
-    ASSERT_NE(it3, snap3.end());
-    EXPECT_EQ(ValueOf(session->channel(*ref).kind, it3->raw), 20.0);
-    EXPECT_EQ(it3->sample_ns, kStartNs + 2 * kSecond);
+    const Sample* s3 = FindSample(snap3, *ref);
+    ASSERT_NE(s3, nullptr);
+    EXPECT_EQ(ValueOf(session->channel(*ref).kind, s3->raw), 20.0);
+    EXPECT_EQ(s3->sample_ns, kStartNs + 2 * kSecond);
 
-    // Snapshot at 7s must NOT stop at event second 7 (publish 2s): it checks
-    // earlier overlapping seconds and returns the newer publish at 4s (40.0).
     const auto snap7 = session->Snapshot(kStartNs + 7 * kSecond);
-    const auto it7 =
-        std::find_if(snap7.begin(), snap7.end(), [&](const Sample& s) {
-          return s.channel.topic == ref->topic &&
-                 s.channel.channel == ref->channel;
-        });
-    ASSERT_NE(it7, snap7.end());
-    EXPECT_EQ(ValueOf(session->channel(*ref).kind, it7->raw), 40.0);
-    EXPECT_EQ(it7->sample_ns, kStartNs + 4 * kSecond);
-    std::filesystem::remove_all(dir);
+    const Sample* s7 = FindSample(snap7, *ref);
+    ASSERT_NE(s7, nullptr);
+    EXPECT_EQ(ValueOf(session->channel(*ref).kind, s7->raw), 40.0);
+    EXPECT_EQ(s7->sample_ns, kStartNs + 4 * kSecond);
   }
 
-  // Subcase 2: Lag skew (published 5 s AFTER event time) + later event with
-  // an older publication time.
   {
-    const std::string dir = Library() + "/skew_lag";
-    std::filesystem::create_directories(dir);
+    const ScopedSession sess("skew_lag");
     {
-      tlog::LogWriter writer{dir + "/obs.tlog", "obs",
-                             tlog::LogWriterOptions{8192, 1, false}, 1};
-      writer.start({make_reg(2, "/lag/state")},
-                   MonotonicTime::from_nanos(kStartNs));
-      std::uint64_t seq = 0;
-      // Event at 7 s, published at 12 s (5 s lag skew, pos = 120.0).
-      write_msg(writer, 2, seq, kStartNs + 7 * kSecond, kStartNs + 12 * kSecond,
-                120.0);
-      // Event at 9 s, published at 9 s (pos = 90.0).
-      write_msg(writer, 2, seq, kStartNs + 9 * kSecond, kStartNs + 9 * kSecond,
-                90.0);
-      writer.flush();
-      ASSERT_FALSE(writer.failed()) << writer.error();
+      LogFixtureBuilder log(
+          sess.file("obs.tlog"), "obs",
+          {MakeReg<review_test::Shot>(2, "/lag/state", SourceKind::WATCHER)},
+          kStartNs, 8192);
+      dispatch_shot(log, kStartNs + 7 * kSecond, kStartNs + 12 * kSecond,
+                    120.0);
+      dispatch_shot(log, kStartNs + 9 * kSecond, kStartNs + 9 * kSecond, 90.0);
+      log.Finish();
     }
-    const auto session = Session::Open(dir);
+    const auto session = Session::Open(sess.dir());
     ASSERT_EQ(session->files().size(), 1u);
     EXPECT_EQ(session->files()[0].max_lead_s, 0);
     EXPECT_EQ(session->files()[0].max_lag_s, 5);
     const auto ref = session->Find("lag/state/position_m");
     ASSERT_TRUE(ref.has_value());
 
-    // ReadSeries over [11s, 13s) widens first_second by max_lag_s to find it.
     const auto series =
         session->ReadSeries(std::span{&*ref, 1}, kStartNs + 11 * kSecond,
                             kStartNs + 13 * kSecond, 2);
@@ -2387,18 +2167,11 @@ TEST_F(ReviewTest, PublishReceiptSkewOverOneSecond) {
     EXPECT_EQ(series[0].count[1], 1u);
     EXPECT_EQ(series[0].last[1], 120.0);
 
-    // Snapshot at 13s must NOT stop at event second 9 (publish 9s): it checks
-    // event second 7 (7 + max_lag_s >= 9) and returns publish 12s (120.0).
     const auto snap13 = session->Snapshot(kStartNs + 13 * kSecond);
-    const auto it13 =
-        std::find_if(snap13.begin(), snap13.end(), [&](const Sample& s) {
-          return s.channel.topic == ref->topic &&
-                 s.channel.channel == ref->channel;
-        });
-    ASSERT_NE(it13, snap13.end());
-    EXPECT_EQ(ValueOf(session->channel(*ref).kind, it13->raw), 120.0);
-    EXPECT_EQ(it13->sample_ns, kStartNs + 12 * kSecond);
-    std::filesystem::remove_all(dir);
+    const Sample* s13 = FindSample(snap13, *ref);
+    ASSERT_NE(s13, nullptr);
+    EXPECT_EQ(ValueOf(session->channel(*ref).kind, s13->raw), 120.0);
+    EXPECT_EQ(s13->sample_ns, kStartNs + 12 * kSecond);
   }
 }
 
@@ -2409,13 +2182,7 @@ TEST_F(ReviewTest, PublishReceiptSkewOverOneSecond) {
 // REQ-OPS-41, REQ-OPS-42
 TEST_F(ReviewTest, SourceIdsAtOrAbove63DoNotAlias) {
   static_assert(sizeof(Checkpoint) == 24);
-  namespace tlog = talos::event::log;
-  using talos::event::Context;
-  using talos::event::MonotonicTime;
-  using talos::event::SourceKind;
-  using D = talos::Descriptor<review_test::Shot>;
 
-  // Fixture session uses only source ids < 63 -> zero overflow allocation.
   {
     const auto fixture_session = Session::Open(Library() + "/s1");
     for (const LogFile& file : fixture_session->files()) {
@@ -2425,45 +2192,22 @@ TEST_F(ReviewTest, SourceIdsAtOrAbove63DoNotAlias) {
     }
   }
 
-  const std::string dir = Library() + "/high_sources";
-  std::filesystem::create_directories(dir);
-  const auto make_reg = [](std::uint16_t id, const std::string& name) {
-    talos::event::Registration reg;
-    reg.id = id;
-    reg.kind = SourceKind::SENDER;
-    reg.name = name;
-    reg.message_bytes = sizeof(review_test::Shot);
-    reg.schema = {std::string{D::kName}, D::kHash,
-                  std::string{reinterpret_cast<const char*>(D::kBfbs.data()),
-                              D::kBfbs.size()}};
-    return reg;
-  };
+  const ScopedSession sess("high_sources");
   {
-    std::vector<talos::event::Registration> regs;
-    regs.push_back(make_reg(64, "/src64/state"));
-    regs.push_back(make_reg(70, "/src70/state"));
-    // Add 65 extra overflow sources (ids 80..144) to cross a 64-bit overflow
-    // word boundary, verifying multi-word bitset growth too.
+    std::vector<Registration> regs;
+    regs.push_back(MakeReg<review_test::Shot>(64, "/src64/state"));
+    regs.push_back(MakeReg<review_test::Shot>(70, "/src70/state"));
     for (std::uint16_t id = 80; id <= 144; ++id) {
-      regs.push_back(make_reg(id, "/pad" + std::to_string(id) + "/state"));
+      regs.push_back(MakeReg<review_test::Shot>(
+          id, "/pad" + std::to_string(id) + "/state"));
     }
-    tlog::LogWriter writer{dir + "/high.tlog", "high",
-                           tlog::LogWriterOptions{65536, 1, false}, 1};
-    writer.start(regs, MonotonicTime::from_nanos(kStartNs));
-    std::uint64_t seq = 0;
+    LogFixtureBuilder log(sess.file("high.tlog"), "high", regs, kStartNs,
+                          65536);
     const auto send = [&](std::uint16_t id, std::int64_t offset_s, double pos) {
-      review_test::Shot shot{pos, static_cast<std::uint32_t>(seq),
-                             review_test::Mode::IDLE, true, seq};
-      Context ctx{};
-      ctx.dispatch_index = ++seq;
-      ctx.event_time = ctx.now =
-          MonotonicTime::from_nanos(kStartNs + offset_s * kSecond);
-      writer.send(ctx, id, std::as_bytes(std::span{&shot, 1}), 0, seq);
+      log.Send(id, kStartNs + offset_s * kSecond,
+               review_test::Shot{pos, 1, review_test::Mode::IDLE, true, 1});
     };
-    // Source 64 publishes ONLY at second 1.
     send(64, 1, 64.5);
-    // Source 70 publishes at every second 2..10; pad sources (ids 80..144,
-    // crossing a 64-bit overflow word boundary) publish at second 3 in order.
     for (std::int64_t s = 2; s <= 10; ++s) {
       send(70, s, 70.0 + static_cast<double>(s));
       if (s == 3) {
@@ -2472,11 +2216,10 @@ TEST_F(ReviewTest, SourceIdsAtOrAbove63DoNotAlias) {
         }
       }
     }
-    writer.flush();
-    ASSERT_FALSE(writer.failed()) << writer.error();
+    log.Finish();
   }
 
-  const auto session = Session::Open(dir);
+  const auto session = Session::Open(sess.dir());
   ASSERT_EQ(session->files().size(), 1u);
   EXPECT_GE(session->files()[0].overflow_words_per_cp, 2u);
 
@@ -2487,8 +2230,6 @@ TEST_F(ReviewTest, SourceIdsAtOrAbove63DoNotAlias) {
   ASSERT_TRUE(ref70.has_value());
   ASSERT_TRUE(ref144.has_value());
 
-  // ReadSeries for source 64 over [5s, 10s) must skip completely (0 seeks)
-  // even though source 70 (>= 63) is present in every second 5..10.
   {
     ReadStats stats{};
     const auto series =
@@ -2499,8 +2240,6 @@ TEST_F(ReviewTest, SourceIdsAtOrAbove63DoNotAlias) {
     for (const auto c : series[0].count) EXPECT_EQ(c, 0u);
   }
 
-  // ReadSeries for source 144 (in second overflow word) over [5s, 10s) skips
-  // too, and over [3s, 4s) finds its exact value.
   {
     ReadStats skip_stats{};
     (void)session->ReadSeries(std::span{&*ref144, 1}, kStartNs + 5 * kSecond,
@@ -2514,27 +2253,20 @@ TEST_F(ReviewTest, SourceIdsAtOrAbove63DoNotAlias) {
     EXPECT_EQ(hit[0].last[0], 144.0);
   }
 
-  // Snapshot at 10s jumps directly to each source's latest checkpoint:
-  // second 10 (src70), second 3 (pad80..144), second 1 (src64) = 3 seeks total
-  // instead of walking seconds 9, 8, 7, 6, 5, 4, 2!
   {
     ReadStats stats{};
     const auto snap = session->Snapshot(kStartNs + 10 * kSecond, &stats);
     EXPECT_EQ(stats.seeks, 3u);
     const auto get_val = [&](ChannelRef ref) -> std::optional<double> {
-      const auto it =
-          std::find_if(snap.begin(), snap.end(), [&](const Sample& s) {
-            return s.channel.topic == ref.topic &&
-                   s.channel.channel == ref.channel;
-          });
-      if (it == snap.end()) return std::nullopt;
-      return ValueOf(session->channel(ref).kind, it->raw);
+      const Sample* s = FindSample(snap, ref);
+      return s == nullptr ? std::nullopt
+                          : std::optional<double>{
+                                ValueOf(session->channel(ref).kind, s->raw)};
     };
     EXPECT_EQ(get_val(*ref64), 64.5);
     EXPECT_EQ(get_val(*ref70), 80.0);
     EXPECT_EQ(get_val(*ref144), 144.0);
   }
-  std::filesystem::remove_all(dir);
 }
 
 // Guards GET /review/<id>/manifest.json: serves manifest.json verbatim when
@@ -2542,59 +2274,48 @@ TEST_F(ReviewTest, SourceIdsAtOrAbove63DoNotAlias) {
 // 400 on path traversal.
 // REQ-OPS-41, REQ-OPS-42
 TEST_F(ReviewTest, ManifestServesManifestJsonOr404WhenAbsentOrUnsafe) {
-  Review review{Library(), 1u << 20};
+  Review review{Library(), kDefaultCacheBytes};
   const Response present = review.Get("/review/s1/manifest.json", "");
   ASSERT_EQ(present.status, 200) << present.body;
   EXPECT_EQ(present.content_type, "application/json");
-  EXPECT_EQ(present.body, ReadFile(Library() + "/s1/manifest.json"));
+  EXPECT_EQ(present.body, ReadTextFile(Library() + "/s1/manifest.json"));
 
-  // Missing manifest.json -> 404 plain text.
   {
-    const std::string dir = Library() + "/no_manifest";
-    testing::WriteFixtureSession(dir);
-    std::filesystem::remove(dir + "/manifest.json");
+    const ScopedSession sess("no_manifest", /*with_fixture=*/true);
+    fs::remove(sess.file("manifest.json"));
     const Response absent = review.Get("/review/no_manifest/manifest.json", "");
-    std::filesystem::remove_all(dir);
     EXPECT_EQ(absent.status, 404);
     EXPECT_EQ(absent.content_type, "text/plain; charset=utf-8");
   }
 
-  // Symlink pointing outside library -> 404 without leaking target contents.
   {
-    const std::filesystem::path outside =
-        Directory() + "/outside_manifest.json";
-    std::ofstream{outside} << R"({"secret":true})";
-    const std::string dir = Library() + "/symlink_manifest";
-    testing::WriteFixtureSession(dir);
-    std::filesystem::remove(dir + "/manifest.json");
-    std::filesystem::create_symlink(outside, dir + "/manifest.json");
+    const ScopedTempDir outside_tmp;
+    const fs::path outside =
+        outside_tmp.write("outside_manifest.json", R"({"secret":true})");
+    const ScopedSession sess("symlink_manifest", /*with_fixture=*/true);
+    fs::remove(sess.file("manifest.json"));
+    fs::create_symlink(outside, sess.file("manifest.json"));
     const Response sym =
         review.Get("/review/symlink_manifest/manifest.json", "");
-    std::filesystem::remove_all(dir);
-    std::filesystem::remove(outside);
     EXPECT_EQ(sym.status, 404);
     EXPECT_EQ(sym.content_type, "text/plain; charset=utf-8");
     EXPECT_EQ(sym.body.find("secret"), std::string::npos) << sym.body;
   }
 
-  // Oversized manifest.json (> kMaxManifestBytes) -> 404.
   {
-    const std::string dir = Library() + "/huge_manifest";
-    testing::WriteFixtureSession(dir);
+    const ScopedSession sess("huge_manifest", /*with_fixture=*/true);
     {
-      std::ofstream out{dir + "/manifest.json", std::ios::binary};
+      std::ofstream out{sess.file("manifest.json"), std::ios::binary};
       out << "{\"pad\":\"";
       const std::string chunk(65536, 'a');
       for (std::size_t i = 0; i < 65; ++i) out << chunk;
       out << "\"}";
     }
     const Response huge = review.Get("/review/huge_manifest/manifest.json", "");
-    std::filesystem::remove_all(dir);
     EXPECT_EQ(huge.status, 404);
     EXPECT_EQ(huge.content_type, "text/plain; charset=utf-8");
   }
 
-  // Path traversal session id -> 400.
   EXPECT_EQ(review.Get("/review/../manifest.json", "").status, 400);
 }
 
@@ -2603,78 +2324,62 @@ TEST_F(ReviewTest, ManifestServesManifestJsonOr404WhenAbsentOrUnsafe) {
 // limit, and 400 on path traversal.
 // REQ-DEV-56, REQ-SAFE-35
 TEST_F(ReviewTest, SimSceneServesSceneJsonOr404Or413) {
-  Review review{Library(), 1u << 20};
+  Review review{Library(), kDefaultCacheBytes};
 
-  // Absent sim_scene.json -> 404 plain text.
   {
     const Response absent = review.Get("/review/s1/sim/scene.json", "");
     EXPECT_EQ(absent.status, 404);
     EXPECT_EQ(absent.content_type, "text/plain; charset=utf-8");
   }
 
-  // Valid sim_scene.json -> 200 application/json; charset=utf-8 verbatim.
   {
-    const std::string dir = Library() + "/with_scene";
-    testing::WriteFixtureSession(dir);
+    const ScopedSession sess("with_scene", /*with_fixture=*/true);
     const std::string scene =
         R"({"version":1,"field":{"length_m":12.0,"width_m":6.0,"geoms":[]}})";
-    std::ofstream{dir + "/sim_scene.json", std::ios::binary} << scene;
+    WriteTextFile(sess.file("sim_scene.json"), scene);
     const Response ok = review.Get("/review/with_scene/sim/scene.json", "");
-    std::filesystem::remove_all(dir);
     ASSERT_EQ(ok.status, 200) << ok.body;
     EXPECT_EQ(ok.content_type, "application/json; charset=utf-8");
     EXPECT_EQ(ok.body, scene);
   }
 
-  // Exact kMaxSimSceneBytes boundary -> 200; +1 byte -> 413.
   {
-    const std::string dir = Library() + "/scene_cap";
-    testing::WriteFixtureSession(dir);
+    const ScopedSession sess("scene_cap", /*with_fixture=*/true);
     const std::string prefix = R"({"version":1,"pad":")";
     const std::string suffix = R"("})";
     const std::size_t pad = kMaxSimSceneBytes - prefix.size() - suffix.size();
     const std::string exact = prefix + std::string(pad, 'a') + suffix;
     ASSERT_EQ(exact.size(), kMaxSimSceneBytes);
-    std::ofstream{dir + "/sim_scene.json", std::ios::binary} << exact;
+    WriteTextFile(sess.file("sim_scene.json"), exact);
     const Response at_cap = review.Get("/review/scene_cap/sim/scene.json", "");
     ASSERT_EQ(at_cap.status, 200);
     EXPECT_EQ(at_cap.body, exact);
 
     const std::string over = prefix + std::string(pad + 1, 'a') + suffix;
     ASSERT_EQ(over.size(), kMaxSimSceneBytes + 1);
-    std::ofstream{dir + "/sim_scene.json", std::ios::binary} << over;
+    WriteTextFile(sess.file("sim_scene.json"), over);
     const Response too_large =
         review.Get("/review/scene_cap/sim/scene.json", "");
-    std::filesystem::remove_all(dir);
     EXPECT_EQ(too_large.status, 413);
     EXPECT_EQ(too_large.content_type, "text/plain; charset=utf-8");
   }
 
-  // Symlink pointing outside library -> 404 without leaking target contents.
   {
-    const std::filesystem::path outside = Directory() + "/outside_scene.json";
-    std::ofstream{outside} << R"({"secret":true})";
-    const std::string dir = Library() + "/symlink_scene";
-    testing::WriteFixtureSession(dir);
-    std::filesystem::create_symlink(outside, dir + "/sim_scene.json");
+    const ScopedTempDir outside_tmp;
+    const fs::path outside =
+        outside_tmp.write("outside_scene.json", R"({"secret":true})");
+    const ScopedSession sess("symlink_scene", /*with_fixture=*/true);
+    fs::create_symlink(outside, sess.file("sim_scene.json"));
     const Response sym = review.Get("/review/symlink_scene/sim/scene.json", "");
-    std::filesystem::remove_all(dir);
-    std::filesystem::remove(outside);
     EXPECT_EQ(sym.status, 404);
     EXPECT_EQ(sym.content_type, "text/plain; charset=utf-8");
     EXPECT_EQ(sym.body.find("secret"), std::string::npos) << sym.body;
   }
 
-  // Empty file -> 404; path traversal session id -> 400.
   {
-    const std::string dir = Library() + "/empty_scene";
-    testing::WriteFixtureSession(dir);
-    {
-      std::ofstream empty_file{dir + "/sim_scene.json", std::ios::binary};
-      empty_file.close();
-    }
+    const ScopedSession sess("empty_scene", /*with_fixture=*/true);
+    WriteTextFile(sess.file("sim_scene.json"), "");
     const Response empty = review.Get("/review/empty_scene/sim/scene.json", "");
-    std::filesystem::remove_all(dir);
     EXPECT_EQ(empty.status, 404);
   }
   EXPECT_EQ(review.Get("/review/../sim/scene.json", "").status, 400);
@@ -2686,23 +2391,22 @@ TEST_F(ReviewTest, SimSceneServesSceneJsonOr404Or413) {
 // the version-8 session.
 // REQ-OPS-41
 TEST_F(ReviewTest, Version7LogsOpenAndDecodeIdenticallyToVersion8) {
-  const std::string dir = Library() + "/v7";
-  testing::WriteFixtureSession(dir);
+  const ScopedSession sess("v7", /*with_fixture=*/true);
   std::size_t rewritten = 0;
-  for (const auto& entry : std::filesystem::directory_iterator{dir}) {
+  for (const auto& entry : fs::directory_iterator{sess.dir()}) {
     if (entry.path().extension() != ".tlog") continue;
     std::fstream file{entry.path(),
                       std::ios::in | std::ios::out | std::ios::binary};
     const std::uint32_t version = 7;
-    static_assert(talos::event::log::OLDEST_READABLE_VERSION == 7);
-    file.seekp(offsetof(talos::event::log::FileHeader, version));
+    static_assert(tlog::OLDEST_READABLE_VERSION == 7);
+    file.seekp(offsetof(tlog::FileHeader, version));
     file.write(reinterpret_cast<const char*>(&version), sizeof version);
     ASSERT_TRUE(file) << entry.path();
     ++rewritten;
   }
   ASSERT_GT(rewritten, 0u);
 
-  Review review{Library(), 1u << 20};
+  Review review{Library(), kDefaultCacheBytes};
   const std::string end = std::to_string(kStartNs + 10 * kSecond + 2 * kMs);
   const std::vector<std::pair<std::string, std::string>> endpoints{
       {"bounds.json", ""},
@@ -2722,7 +2426,6 @@ TEST_F(ReviewTest, Version7LogsOpenAndDecodeIdenticallyToVersion8) {
     ASSERT_EQ(v7.status, 200) << v7.body;
     EXPECT_EQ(v7.body, v8.body);
   }
-  std::filesystem::remove_all(dir);
 }
 
 // Reflection schema with `depth` levels of nested structs: t.D00 (root, depth
@@ -2769,45 +2472,30 @@ std::string NestedStructSchema(std::size_t depth) {
 // Throughout, the healthy sibling session `s1` still returns 200.
 // REQ-OPS-42
 TEST_F(ReviewTest, SchemaDepthChannelAndRecordPayloadCapsFailOnlyTheirSession) {
-  namespace tlog = talos::event::log;
-  using talos::event::Context;
-  using talos::event::EventKind;
-  using talos::event::MonotonicTime;
-  using talos::event::SourceKind;
-
-  const auto write_single = [](const std::string& dir,
-                               talos::event::Registration source,
+  const auto write_single = [](const ScopedSession& sess, Registration source,
                                std::span<const std::byte> payload) {
-    std::filesystem::create_directories(dir);
     source.id = 2;
     source.kind = SourceKind::SENDER;
-    tlog::LogWriter writer{dir + "/node.tlog", "node",
-                           tlog::LogWriterOptions{65536, 1, false}, 1};
-    writer.start({source}, MonotonicTime::from_nanos(kStartNs));
-    if (!payload.empty()) {
-      Context tick{};
-      tick.dispatch_index = 1;
-      tick.event_time = tick.now = MonotonicTime::from_nanos(kStartNs);
-      writer.send(tick, 2, payload, 0, 1);
-    }
-    writer.flush();
-    ASSERT_FALSE(writer.failed()) << writer.error();
+    LogFixtureBuilder log(sess.file("node.tlog"), "node", {std::move(source)},
+                          kStartNs, 65536);
+    if (!payload.empty()) log.SendBytes(2, kStartNs, payload);
+    log.Finish();
   };
+
+  const ScopedSession s_d16("depth16"), s_d17("depth17"), s_c2048("cap2048"),
+      s_c2049("cap2049"), s_over("over_msg");
 
   // 1. Nesting depth 16 (accepted) vs depth 17 (refused).
   {
     const std::byte one{1};
-    talos::event::Registration d16;
-    d16.name = "/depth16/state";
-    d16.message_bytes = 1;
-    d16.schema = {"t.D00", 2016, NestedStructSchema(16)};
-    write_single(Library() + "/depth16", d16, std::span{&one, 1});
-
-    talos::event::Registration d17;
-    d17.name = "/depth17/state";
-    d17.message_bytes = 1;
-    d17.schema = {"t.D00", 2017, NestedStructSchema(17)};
-    write_single(Library() + "/depth17", d17, std::span{&one, 1});
+    write_single(s_d16,
+                 MakeCustomReg(2, "/depth16/state", 1,
+                               {"t.D00", 2016, NestedStructSchema(16)}),
+                 std::span{&one, 1});
+    write_single(s_d17,
+                 MakeCustomReg(2, "/depth17/state", 1,
+                               {"t.D00", 2017, NestedStructSchema(17)}),
+                 std::span{&one, 1});
   }
 
   // 2. Topic channels: 2048 (kMaxTopicChannels, accepted) vs 2049 (refused).
@@ -2815,35 +2503,23 @@ TEST_F(ReviewTest, SchemaDepthChannelAndRecordPayloadCapsFailOnlyTheirSession) {
     constexpr std::uint16_t kCap =
         static_cast<std::uint16_t>(talos::telemetry::kMaxTopicChannels);
     static_assert(kCap == 2048);
-
-    talos::event::Registration at_cap;
-    at_cap.name = "/cap2048/state";
-    at_cap.message_bytes = kCap;
-    at_cap.schema = {"review_test.Cap2048", 2048,
-                     ManyBoolsSchema("review_test.Cap2048", "f", kCap)};
-    const std::vector<std::byte> payload2048(kCap, std::byte{1});
-    write_single(Library() + "/cap2048", at_cap, payload2048);
-
-    talos::event::Registration over_cap;
-    over_cap.name = "/cap2049/state";
-    over_cap.message_bytes = kCap + 1;
-    over_cap.schema = {"review_test.Cap2049", 2049,
-                       ManyBoolsSchema("review_test.Cap2049", "f", kCap + 1)};
-    const std::vector<std::byte> payload2049(kCap + 1, std::byte{1});
-    write_single(Library() + "/cap2049", over_cap, payload2049);
+    write_single(
+        s_c2048,
+        MakeCustomReg(2, "/cap2048/state", kCap,
+                      {"review_test.Cap2048", 2048,
+                       ManyBoolsSchema("review_test.Cap2048", "f", kCap)}),
+        std::vector<std::byte>(kCap, std::byte{1}));
+    write_single(
+        s_c2049,
+        MakeCustomReg(2, "/cap2049/state", kCap + 1,
+                      {"review_test.Cap2049", 2049,
+                       ManyBoolsSchema("review_test.Cap2049", "f", kCap + 1)}),
+        std::vector<std::byte>(kCap + 1, std::byte{1}));
   }
 
   // 3. Record claiming message_bytes + 1 with a valid CRC32.
   {
-    using D = talos::Descriptor<review_test::Shot>;
-    talos::event::Registration shot;
-    shot.name = "/over/state";
-    shot.message_bytes = sizeof(review_test::Shot);
-    shot.schema = {std::string{D::kName}, D::kHash,
-                   std::string{reinterpret_cast<const char*>(D::kBfbs.data()),
-                               D::kBfbs.size()}};
-    write_single(Library() + "/over_msg", shot, {});
-
+    write_single(s_over, MakeReg<review_test::Shot>(2, "/over/state"), {});
     std::vector<std::byte> oversized(sizeof(review_test::Shot) + 1,
                                      std::byte{0x2A});
     tlog::RecordHeader hdr{};
@@ -2854,7 +2530,7 @@ TEST_F(ReviewTest, SchemaDepthChannelAndRecordPayloadCapsFailOnlyTheirSession) {
     hdr.sequence = 1;
     const auto stored = tlog::SealRecord(hdr, oversized);
     ASSERT_EQ(hdr.payload_bytes, sizeof(review_test::Shot) + 1);
-    std::ofstream out{Library() + "/over_msg/node.tlog",
+    std::ofstream out{s_over.file("node.tlog"),
                       std::ios::binary | std::ios::app};
     out.write(reinterpret_cast<const char*>(&hdr), sizeof hdr);
     out.write(reinterpret_cast<const char*>(stored.data()),
@@ -2862,7 +2538,7 @@ TEST_F(ReviewTest, SchemaDepthChannelAndRecordPayloadCapsFailOnlyTheirSession) {
     ASSERT_TRUE(out);
   }
 
-  Review review{Library(), 1u << 20};
+  Review review{Library(), kDefaultCacheBytes};
 
   const Response ok_d16 = review.Get("/review/depth16/channels.json", "");
   ASSERT_EQ(ok_d16.status, 200) << ok_d16.body;
@@ -2891,15 +2567,8 @@ TEST_F(ReviewTest, SchemaDepthChannelAndRecordPayloadCapsFailOnlyTheirSession) {
   EXPECT_NE(cap_err.find("is not reviewed"), std::string::npos) << cap_err;
 
   EXPECT_EQ(review.Get("/review/over_msg/bounds.json", "").status, 422);
-
-  // Healthy sibling session stays 200 throughout.
   EXPECT_EQ(review.Get("/review/s1/bounds.json", "").status, 200);
   EXPECT_EQ(review.Get("/review/s1/channels.json", "").status, 200);
-
-  for (const char* name :
-       {"depth16", "depth17", "cap2048", "cap2049", "over_msg"}) {
-    std::filesystem::remove_all(Library() + "/" + name);
-  }
 }
 
 // Guards REQ-OPS-51 codec-rejection refusal when a session has no recorded
@@ -2911,14 +2580,6 @@ TEST_F(ReviewTest, SchemaDepthChannelAndRecordPayloadCapsFailOnlyTheirSession) {
 // refusal line on stderr), while still serving non-hardware channels.
 // REQ-OPS-51
 TEST_F(ReviewTest, CodecRejectedHardwarePacketRefusesAllHardwareChannels) {
-  namespace ds = talos::driver_station;
-  namespace tlog = talos::event::log;
-  using talos::event::Context;
-  using talos::event::MonotonicTime;
-  using talos::event::SourceKind;
-  using P = talos::Descriptor<talos::hardware::Packet>;
-  using S = talos::Descriptor<review_test::Shot>;
-
   const std::string build_ver =
       std::to_string(talos::protocol::kProtocolVersion);
 
@@ -2926,82 +2587,38 @@ TEST_F(ReviewTest, CodecRejectedHardwarePacketRefusesAllHardwareChannels) {
     const std::string id =
         with_matching_manifest ? "hw_reject_match" : "hw_reject_noversion";
     SCOPED_TRACE(id);
-    const std::string dir = Library() + "/" + id;
-    std::filesystem::create_directories(dir);
+    const ScopedSession sess(id);
     if (with_matching_manifest) {
-      std::ofstream{dir + "/manifest.json"}
-          << "{\n  \"session_id\": 1,\n  \"hardware_protocol_version\": "
-          << build_ver << ",\n  \"nodes\": []\n}\n";
+      WriteTextFile(sess.file("manifest.json"),
+                    "{\n  \"session_id\": 1,\n  "
+                    "\"hardware_protocol_version\": " +
+                        build_ver + ",\n  \"nodes\": []\n}\n");
     }
     {
-      talos::event::Registration ds_src;
-      ds_src.id = 2;
-      ds_src.kind = SourceKind::SENDER;
-      ds_src.name = "/hw/state/driver_station";
-      ds_src.message_bytes = sizeof(talos::hardware::Packet);
-      ds_src.schema = {std::string{P::kName}, P::kHash, {}};
-
-      talos::event::Registration hw_src;
-      hw_src.id = 3;
-      hw_src.kind = SourceKind::SENDER;
-      hw_src.name = "/hw/state";
-      hw_src.message_bytes = sizeof(talos::hardware::Packet);
-      hw_src.schema = {std::string{P::kName}, P::kHash, {}};
-
-      talos::event::Registration shot_src;
-      shot_src.id = 4;
-      shot_src.kind = SourceKind::SENDER;
-      shot_src.name = "/shooter/state";
-      shot_src.message_bytes = sizeof(review_test::Shot);
-      shot_src.schema = {
-          std::string{S::kName}, S::kHash,
-          std::string{reinterpret_cast<const char*>(S::kBfbs.data()),
-                      S::kBfbs.size()}};
-
-      tlog::LogWriter writer{dir + "/bridge.tlog", "bridge",
-                             tlog::LogWriterOptions{8192, 1, false}, 1};
-      writer.start({ds_src, hw_src, shot_src},
-                   MonotonicTime::from_nanos(kStartNs));
-
-      // Decodable Driver Station packet (enabled in teleop).
-      ds::DriverStationData ds_data{};
-      ds_data.fms.flags = ds::kDsAttached | ds::kEnabled | ds::kTeleop;
-      talos::hardware::Packet ds_pkt{};
-      ds_pkt.size =
-          static_cast<std::uint32_t>(ds::Encode(ds_data, ds_pkt.data));
-      ASSERT_GT(ds_pkt.size, 0u);
-
-      // Codec-rejected /hw/state packet (truncated / invalid payload).
-      talos::hardware::Packet bad_state{};
+      LogFixtureBuilder log(sess.file("bridge.tlog"), "bridge",
+                            {MakeReg<hw::Packet>(2, "/hw/state/driver_station"),
+                             MakeReg<hw::Packet>(3, "/hw/state"),
+                             MakeReg<review_test::Shot>(4, "/shooter/state")},
+                            kStartNs, 8192);
+      hw::Packet bad_state{};
       bad_state.size = 4;
       bad_state.data[0] = bad_state.data[1] = bad_state.data[2] =
           bad_state.data[3] = 0xFF;
-
-      // Healthy non-hardware topic.
-      const review_test::Shot shot{2.5, 1, review_test::Mode::IDLE, true, 1};
-
-      Context ctx{};
-      ctx.dispatch_index = 1;
-      ctx.event_time = ctx.now = MonotonicTime::from_nanos(kStartNs);
-      writer.send(ctx, 2, std::as_bytes(std::span{&ds_pkt, 1}), 0, 1);
-      ctx.dispatch_index = 2;
-      ctx.event_time = ctx.now = MonotonicTime::from_nanos(kStartNs + kMs);
-      writer.send(ctx, 3, std::as_bytes(std::span{&bad_state, 1}), 0, 1);
-      ctx.dispatch_index = 3;
-      ctx.event_time = ctx.now = MonotonicTime::from_nanos(kStartNs + 2 * kMs);
-      writer.send(ctx, 4, std::as_bytes(std::span{&shot, 1}), 0, 1);
-      writer.flush();
-      ASSERT_FALSE(writer.failed()) << writer.error();
+      log.Send(2, kStartNs,
+               EncodeDs(ds::kDsAttached | ds::kEnabled | ds::kTeleop));
+      log.Send(3, kStartNs + kMs, bad_state);
+      log.Send(4, kStartNs + 2 * kMs,
+               review_test::Shot{2.5, 1, review_test::Mode::IDLE, true, 1});
+      log.Finish();
     }
 
-    Review review{Library(), 1u << 20};
+    Review review{Library(), kDefaultCacheBytes};
     ::testing::internal::CaptureStderr();
     const Response channels =
         review.Get("/review/" + id + "/channels.json", "");
     const std::string stderr_text = ::testing::internal::GetCapturedStderr();
     ASSERT_EQ(channels.status, 200) << channels.body;
 
-    // Exactly one refusal line on stderr naming kProtocolVersion and /hw/state.
     EXPECT_EQ(std::count(stderr_text.begin(), stderr_text.end(), '\n'), 1)
         << stderr_text;
     EXPECT_NE(stderr_text.find("hardware packets not decoded:"),
@@ -3033,8 +2650,6 @@ TEST_F(ReviewTest, CodecRejectedHardwarePacketRefusesAllHardwareChannels) {
     const json tl = json::parse(tl_resp.body);
     EXPECT_EQ(tl["hardware_not_decoded"], true);
     EXPECT_TRUE(tl["modes"].empty()) << tl.dump();
-
-    std::filesystem::remove_all(dir);
   }
 }
 
@@ -3083,48 +2698,32 @@ std::string WideStructSchema(const std::string& struct_name) {
 // a fixed read window and never reads the file whole, so both the session's
 // index and the process's RSS delta stay far below the file size on disk.
 TEST_F(ReviewTest, MultiMiBLogStreamsWithoutReadingFileWhole) {
-  namespace tlog = talos::event::log;
-  using talos::event::Context;
-  using talos::event::MonotonicTime;
-  using talos::event::SourceKind;
-
-  const std::string dir = Library() + "/multi_mib";
-  std::filesystem::create_directories(dir);
+  const ScopedSession sess("multi_mib");
   constexpr std::size_t kPayloadBytes = 1024;
   constexpr std::uint64_t kRecords = 24'000;  // ~25.7 MiB on disk
-  const std::string log_path = dir + "/wide.tlog";
+  const std::string log_path = sess.file("wide.tlog");
   {
-    talos::event::Registration reg;
-    reg.id = 2;
-    reg.kind = SourceKind::SENDER;
-    reg.name = "/wide/state";
-    reg.message_bytes = kPayloadBytes;
-    reg.schema = {"review_test.Wide", 991024,
-                  WideStructSchema("review_test.Wide")};
-    tlog::LogWriter writer{log_path, "wide",
-                           tlog::LogWriterOptions{1u << 20, 4, false}, 1};
-    writer.start({reg}, MonotonicTime::from_nanos(kStartNs));
-    // Fill with non-zero bytes so trailing-zero stripping keeps all 1024 bytes.
+    LogFixtureBuilder log(
+        log_path, "wide",
+        {MakeCustomReg(2, "/wide/state", kPayloadBytes,
+                       {"review_test.Wide", 991024,
+                        WideStructSchema("review_test.Wide")})},
+        kStartNs, 1u << 20, 4);
     std::array<std::byte, kPayloadBytes> payload;
     payload.fill(std::byte{0x5A});
     for (std::uint64_t i = 0; i < kRecords; ++i) {
       const double pos = static_cast<double>(i) * 0.25;
       std::memcpy(payload.data(), &pos, sizeof pos);
-      Context ctx{};
-      ctx.dispatch_index = i + 1;
-      ctx.event_time = ctx.now = MonotonicTime::from_nanos(
-          kStartNs + static_cast<std::int64_t>(i) * kMs);
-      writer.send(ctx, 2, payload, 0, i + 1);
+      log.SendBytes(2, kStartNs + static_cast<std::int64_t>(i) * kMs, payload);
     }
-    writer.flush();
-    ASSERT_FALSE(writer.failed()) << writer.error();
+    log.Finish();
   }
 
-  const std::uint64_t file_bytes = std::filesystem::file_size(log_path);
+  const std::uint64_t file_bytes = fs::file_size(log_path);
   ASSERT_GE(file_bytes, std::uint64_t{24} << 20);
 
   const std::uint64_t rss_before = CurrentResidentBytes();
-  const auto session = Session::Open(dir);
+  const auto session = Session::Open(sess.dir());
   const auto ref = session->Find("wide/state/position_m");
   ASSERT_TRUE(ref.has_value());
   const auto series = session->ReadSeries(
@@ -3136,23 +2735,15 @@ TEST_F(ReviewTest, MultiMiBLogStreamsWithoutReadingFileWhole) {
   ASSERT_FALSE(snap.empty());
   const std::uint64_t rss_after = CurrentResidentBytes();
 
-  // The index holds 24 B per log-file second and nothing more (one source
-  // below id 63, no gaps): 24 seconds is past five doublings of a growing
-  // vector and short of a power of two, so a checkpoint vector left at its
-  // grown capacity holds 32 x 24 B. index_bytes() counts capacity.
   ASSERT_EQ(session->log_seconds(), 24u);
   EXPECT_EQ(session->files()[0].checkpoints.capacity(), 24u);
   EXPECT_EQ(session->index_bytes(), session->log_seconds() * 24u);
   EXPECT_LT(session->index_bytes(), file_bytes / 1000u);
   if (rss_before > 0 && rss_after > rss_before) {
-    // Reading the file whole would grow RSS by >= file_bytes (~25+ MiB);
-    // streaming stays far below a quarter of the file size.
     EXPECT_LT(rss_after - rss_before, file_bytes / 4u)
         << "rss_before=" << rss_before << " rss_after=" << rss_after
         << " file_bytes=" << file_bytes;
   }
-
-  std::filesystem::remove_all(dir);
 }
 
 // Reflection schema for `/hw/status` carrying a `protocol_version_id` ushort.
@@ -3181,13 +2772,6 @@ std::string BridgeStatusProtocolSchema() {
 // if the manifest matches this build).
 // REQ-OPS-51
 TEST_F(ReviewTest, BridgeVsManifestProtocolDisagreementWarnsAndUsesBridge) {
-  namespace ds = talos::driver_station;
-  namespace tlog = talos::event::log;
-  using talos::event::Context;
-  using talos::event::MonotonicTime;
-  using talos::event::SourceKind;
-  using P = talos::Descriptor<talos::hardware::Packet>;
-
   const std::uint16_t build = talos::protocol::kProtocolVersion;
   const std::uint16_t other = static_cast<std::uint16_t>(build - 1);
   const std::string status_bfbs = BridgeStatusProtocolSchema();
@@ -3203,60 +2787,32 @@ TEST_F(ReviewTest, BridgeVsManifestProtocolDisagreementWarnsAndUsesBridge) {
            Case{"disagree_bridge_foreign", other, build, false},
        }) {
     SCOPED_TRACE(c.id);
-    const std::string dir = Library() + "/" + c.id;
-    std::filesystem::create_directories(dir);
-    std::ofstream{dir + "/manifest.json"}
-        << "{\n  \"session_id\": 1,\n  \"hardware_protocol_version\": "
-        << c.manifest_ver << ",\n  \"nodes\": []\n}\n";
+    const ScopedSession sess(c.id);
+    WriteTextFile(sess.file("manifest.json"),
+                  "{\n  \"session_id\": 1,\n  "
+                  "\"hardware_protocol_version\": " +
+                      std::to_string(c.manifest_ver) +
+                      ",\n  \"nodes\": []\n}\n");
     {
-      talos::event::Registration status_src;
-      status_src.id = 2;
-      status_src.kind = SourceKind::SENDER;
-      status_src.name = "/hw/status";
-      status_src.message_bytes = sizeof(std::uint16_t);
-      status_src.schema = {"bridge.BridgeStatus", 77001, status_bfbs};
-
-      talos::event::Registration ds_src;
-      ds_src.id = 3;
-      ds_src.kind = SourceKind::SENDER;
-      ds_src.name = "/hw/state/driver_station";
-      ds_src.message_bytes = sizeof(talos::hardware::Packet);
-      ds_src.schema = {std::string{P::kName}, P::kHash, {}};
-
-      tlog::LogWriter writer{dir + "/hardware_node.tlog", "hardware_node",
-                             tlog::LogWriterOptions{8192, 1, false}, 1};
-      writer.start({status_src, ds_src}, MonotonicTime::from_nanos(kStartNs));
-
-      const std::uint16_t ver = c.bridge_ver;
-      Context ctx{};
-      ctx.dispatch_index = 1;
-      ctx.event_time = ctx.now = MonotonicTime::from_nanos(kStartNs);
-      writer.send(ctx, 2, std::as_bytes(std::span{&ver, 1}), 0, 1);
-
-      ds::DriverStationData ds_data{};
-      ds_data.fms.flags = ds::kDsAttached | ds::kEnabled | ds::kTeleop;
-      ds_data.fms.match_time_s = 42.0f;
-      talos::hardware::Packet ds_pkt{};
-      ds_pkt.size =
-          static_cast<std::uint32_t>(ds::Encode(ds_data, ds_pkt.data));
-      ASSERT_GT(ds_pkt.size, 0u);
-      ctx.dispatch_index = 2;
-      ctx.event_time = ctx.now = MonotonicTime::from_nanos(kStartNs + kMs);
-      writer.send(ctx, 3, std::as_bytes(std::span{&ds_pkt, 1}), 0, 1);
-
-      writer.flush();
-      ASSERT_FALSE(writer.failed()) << writer.error();
+      LogFixtureBuilder log(
+          sess.file("hardware_node.tlog"), "hardware_node",
+          {MakeCustomReg(2, "/hw/status", sizeof(std::uint16_t),
+                         {"bridge.BridgeStatus", 77001, status_bfbs}),
+           MakeReg<hw::Packet>(3, "/hw/state/driver_station")},
+          kStartNs, 8192);
+      log.Send(2, kStartNs, c.bridge_ver);
+      log.Send(3, kStartNs + kMs,
+               EncodeDs(ds::kDsAttached | ds::kEnabled | ds::kTeleop, 42.0f));
+      log.Finish();
     }
 
-    Review review{Library(), 1u << 20};
+    Review review{Library(), kDefaultCacheBytes};
     ::testing::internal::CaptureStderr();
     const Response channels =
         review.Get("/review/" + std::string{c.id} + "/channels.json", "");
     const std::string stderr_text = ::testing::internal::GetCapturedStderr();
     ASSERT_EQ(channels.status, 200) << channels.body;
 
-    // One disagreement warning line naming both versions and reading under the
-    // bridge's version.
     const std::string bridge_str = std::to_string(c.bridge_ver);
     const std::string manifest_str = std::to_string(c.manifest_ver);
     EXPECT_NE(
@@ -3278,12 +2834,8 @@ TEST_F(ReviewTest, BridgeVsManifestProtocolDisagreementWarnsAndUsesBridge) {
     bool has_status_channel = false;
     for (const auto& ch : listed["channels"]) {
       const std::string name = ch["name"];
-      if (name == "hw/state/driver_station/match_time_s") {
-        has_ds_channel = true;
-      }
-      if (name == "hw/status/protocol_version_id") {
-        has_status_channel = true;
-      }
+      if (name == "hw/state/driver_station/match_time_s") has_ds_channel = true;
+      if (name == "hw/status/protocol_version_id") has_status_channel = true;
       if (!c.expect_decoded) {
         EXPECT_FALSE(name.starts_with("hw/state/") ||
                      name.starts_with("hw/request/") ||
@@ -3305,7 +2857,6 @@ TEST_F(ReviewTest, BridgeVsManifestProtocolDisagreementWarnsAndUsesBridge) {
       EXPECT_NE(reason.find(std::to_string(build)), std::string::npos)
           << reason;
     }
-    std::filesystem::remove_all(dir);
   }
 }
 
@@ -3314,85 +2865,69 @@ TEST_F(ReviewTest, BridgeVsManifestProtocolDisagreementWarnsAndUsesBridge) {
 // ReadEntry reject symlinked manifest.json and .tlog entries.
 // REQ-OPS-42, REQ-SAFE-35
 TEST_F(ReviewTest, RejectsSymlinksAndOutsideConfigPathsInSessionAndManifest) {
-  const std::filesystem::path outside_toml =
-      Directory() + "/outside_robot.toml";
-  std::ofstream{outside_toml}
-      << "[studio]\npose_topic = \"/leaked/state\"\n\n[subsystems]\n";
+  const ScopedTempDir outside_tmp;
+  const fs::path outside_toml = outside_tmp.write(
+      "outside_robot.toml",
+      "[studio]\npose_topic = \"/leaked/state\"\n\n[subsystems]\n");
 
-  // 1. config_path pointing outside the session directory (absolute or ../)
-  //    or via a symlink is refused -> pose_topic == null.
   {
-    const std::string dir = Library() + "/pose_escape";
-    testing::WriteFixtureSession(dir);
-    std::filesystem::create_symlink(outside_toml, dir + "/link_out.toml");
-    std::ofstream{dir + "/real_in.toml"}
-        << "[studio]\npose_topic = \"/inside/state\"\n";
-    std::filesystem::create_symlink(dir + "/real_in.toml",
-                                    dir + "/link_in.toml");
-    std::ofstream{dir + "/inc_rel.toml"}
-        << "include = \"../../outside_robot.toml\"\n";
-    std::ofstream{dir + "/inc_abs.toml"} << "include = \""
-                                         << outside_toml.string() << "\"\n";
-    std::ofstream{dir + "/inc_sym.toml"} << "include = \"link_in.toml\"\n";
+    const ScopedSession sess("pose_escape", /*with_fixture=*/true);
+    fs::create_symlink(outside_toml, sess.file("link_out.toml"));
+    WriteTextFile(sess.file("real_in.toml"),
+                  "[studio]\npose_topic = \"/inside/state\"\n");
+    fs::create_symlink(sess.file("real_in.toml"), sess.file("link_in.toml"));
+    WriteTextFile(sess.file("inc_rel.toml"),
+                  "include = \"../../outside_robot.toml\"\n");
+    WriteTextFile(sess.file("inc_abs.toml"),
+                  "include = \"" + outside_toml.string() + "\"\n");
+    WriteTextFile(sess.file("inc_sym.toml"), "include = \"link_in.toml\"\n");
 
-    const std::string base_manifest = ReadFile(dir + "/manifest.json");
+    const std::string base_manifest = ReadTextFile(sess.file("manifest.json"));
     for (const std::string& cfg : {
              outside_toml.string(),
-             dir + "/../../outside_robot.toml",
-             dir + "/link_out.toml",
-             dir + "/link_in.toml",
-             dir + "/inc_rel.toml",
-             dir + "/inc_abs.toml",
-             dir + "/inc_sym.toml",
+             sess.dir() + "/../../outside_robot.toml",
+             sess.file("link_out.toml"),
+             sess.file("link_in.toml"),
+             sess.file("inc_rel.toml"),
+             sess.file("inc_abs.toml"),
+             sess.file("inc_sym.toml"),
          }) {
       SCOPED_TRACE(cfg);
       std::string manifest = base_manifest;
       manifest.insert(1, "\n  \"config_path\": \"" + cfg + "\",");
-      std::ofstream{dir + "/manifest.json"} << manifest;
-      Review review{Library(), 1u << 20};
+      WriteTextFile(sess.file("manifest.json"), manifest);
+      Review review{Library(), kDefaultCacheBytes};
       const Response resp = review.Get("/review/pose_escape/bounds.json", "");
       ASSERT_EQ(resp.status, 200) << resp.body;
       const json bounds = json::parse(resp.body);
       ASSERT_TRUE(bounds.contains("pose_topic")) << resp.body;
       EXPECT_TRUE(bounds["pose_topic"].is_null()) << cfg << ": " << bounds;
     }
-    std::filesystem::remove_all(dir);
   }
 
-  // 2. IsSession / ReadEntry reject symlinked manifest.json and symlinked
-  //    .tlog files: a directory with only symlinks is not a session, and a
-  //    real session ignores a symlinked manifest.json.
   {
-    const std::filesystem::path outside_manifest =
-        Directory() + "/outside_sess_manifest.json";
-    std::ofstream{outside_manifest}
-        << R"({"start_wall_ns": 123456789, "end_wall_ns": 223456789, "nodes": [{"name": "evil", "runs": [{"start_wall_ns": 123456789, "end_wall_ns": 223456789, "reason": "leaked"}]}]})";
-    const std::filesystem::path outside_tlog =
-        Directory() + "/outside_fake.tlog";
-    std::ofstream{outside_tlog} << "not a real log";
+    const fs::path outside_manifest = outside_tmp.write(
+        "outside_sess_manifest.json",
+        R"({"start_wall_ns": 123456789, "end_wall_ns": 223456789, "nodes": [{"name": "evil", "runs": [{"start_wall_ns": 123456789, "end_wall_ns": 223456789, "reason": "leaked"}]}]})");
+    const fs::path outside_tlog =
+        outside_tmp.write("outside_fake.tlog", "not a real log");
 
-    const std::string sym_manifest_only = Library() + "/sym_manifest_only";
-    std::filesystem::create_directories(sym_manifest_only);
-    std::filesystem::create_symlink(outside_manifest,
-                                    sym_manifest_only + "/manifest.json");
+    const ScopedSession sym_m("sym_manifest_only");
+    fs::create_symlink(outside_manifest, sym_m.file("manifest.json"));
 
-    const std::string sym_tlog_only = Library() + "/sym_tlog_only";
-    std::filesystem::create_directories(sym_tlog_only);
-    std::filesystem::create_symlink(outside_tlog, sym_tlog_only + "/fake.tlog");
+    const ScopedSession sym_t("sym_tlog_only");
+    fs::create_symlink(outside_tlog, sym_t.file("fake.tlog"));
 
-    const std::string real_with_sym_manifest =
-        Library() + "/real_with_sym_manifest";
-    testing::WriteFixtureSession(real_with_sym_manifest);
-    std::filesystem::remove(real_with_sym_manifest + "/manifest.json");
-    std::filesystem::create_symlink(outside_manifest,
-                                    real_with_sym_manifest + "/manifest.json");
+    const ScopedSession real_sym("real_with_sym_manifest",
+                                 /*with_fixture=*/true);
+    fs::remove(real_sym.file("manifest.json"));
+    fs::create_symlink(outside_manifest, real_sym.file("manifest.json"));
 
-    Review review{Library(), 1u << 20};
+    Review review{Library(), kDefaultCacheBytes};
     const Response list_resp = review.Get("/review/sessions.json", "");
     ASSERT_EQ(list_resp.status, 200) << list_resp.body;
-    const json sessions = json::parse(list_resp.body);
     bool found_real = false;
-    for (const auto& entry : sessions) {
+    for (const auto& entry : json::parse(list_resp.body)) {
       const std::string id = entry["id"];
       EXPECT_NE(id, "sym_manifest_only");
       EXPECT_NE(id, "sym_tlog_only");
@@ -3406,7 +2941,6 @@ TEST_F(ReviewTest, RejectsSymlinksAndOutsideConfigPathsInSessionAndManifest) {
       }
     }
     EXPECT_TRUE(found_real);
-
     EXPECT_EQ(review.Get("/review/sym_manifest_only/bounds.json", "").status,
               404);
     EXPECT_EQ(review.Get("/review/sym_tlog_only/bounds.json", "").status, 404);
@@ -3414,16 +2948,8 @@ TEST_F(ReviewTest, RejectsSymlinksAndOutsideConfigPathsInSessionAndManifest) {
     const Response tl_resp =
         review.Get("/review/real_with_sym_manifest/timeline.json", "");
     ASSERT_EQ(tl_resp.status, 200) << tl_resp.body;
-    const json tl = json::parse(tl_resp.body);
-    EXPECT_TRUE(tl["runs"].empty()) << tl.dump();
-
-    std::filesystem::remove_all(sym_manifest_only);
-    std::filesystem::remove_all(sym_tlog_only);
-    std::filesystem::remove_all(real_with_sym_manifest);
-    std::filesystem::remove(outside_manifest);
-    std::filesystem::remove(outside_tlog);
+    EXPECT_TRUE(json::parse(tl_resp.body)["runs"].empty()) << tl_resp.body;
   }
-  std::filesystem::remove(outside_toml);
 }
 
 // Guards REQ-OPS-42: undeclared source_ids >= 63 and declared unreviewed
@@ -3431,59 +2957,28 @@ TEST_F(ReviewTest, RejectsSymlinksAndOutsideConfigPathsInSessionAndManifest) {
 // overflow_bits during Session::Open().
 // REQ-OPS-42
 TEST_F(ReviewTest, UndeclaredAndUnreviewedHighSourceIdsDoNotAllocateOverflow) {
-  namespace tlog = talos::event::log;
-  using talos::event::Context;
-  using talos::event::MonotonicTime;
-  using talos::event::SourceKind;
-  using D = talos::Descriptor<review_test::Shot>;
-
-  const std::string dir = Library() + "/undeclared_high_sources";
-  std::filesystem::create_directories(dir);
+  const ScopedSession sess("undeclared_high_sources");
   {
-    talos::event::Registration reviewed;
-    reviewed.id = 0;
-    reviewed.kind = SourceKind::SENDER;
-    reviewed.name = "/reviewed/state";
-    reviewed.message_bytes = sizeof(review_test::Shot);
-    reviewed.schema = {
-        std::string{D::kName}, D::kHash,
-        std::string{reinterpret_cast<const char*>(D::kBfbs.data()),
-                    D::kBfbs.size()}};
-
-    talos::event::Registration raw_bytes;
-    raw_bytes.id = 200;
-    raw_bytes.kind = SourceKind::SENDER;
-    raw_bytes.name = "/raw/telemetry";
-    raw_bytes.message_bytes = 8;
-    raw_bytes.schema = talos::schema::Bytes();
-
-    tlog::LogWriter writer{dir + "/node.tlog", "node",
-                           tlog::LogWriterOptions{65536, 1, false}, 1};
-    writer.start({reviewed, raw_bytes}, MonotonicTime::from_nanos(kStartNs));
-
-    std::uint64_t seq = 0;
+    LogFixtureBuilder log(
+        sess.file("node.tlog"), "node",
+        {MakeReg<review_test::Shot>(0, "/reviewed/state"),
+         MakeCustomReg(200, "/raw/telemetry", 8, talos::schema::Bytes())},
+        kStartNs, 65536);
     const std::array<std::byte, 8> dummy{};
     for (std::int64_t s = 0; s < 10; ++s) {
-      review_test::Shot shot{static_cast<double>(s),
-                             static_cast<std::uint32_t>(s),
-                             review_test::Mode::IDLE, true, ++seq};
-      Context ctx{};
-      ctx.dispatch_index = seq;
-      ctx.event_time = ctx.now =
-          MonotonicTime::from_nanos(kStartNs + s * kSecond);
-      writer.send(ctx, 0, std::as_bytes(std::span{&shot, 1}), 0, seq);
-      // Unreviewed declared source_id >= 63.
-      writer.send(ctx, 200, dummy, 0, ++seq);
-      // Undeclared source_ids >= 63 (not in the registration manifest).
-      for (std::uint16_t id = 100; id < 180; ++id) {
-        writer.send(ctx, id, dummy, 0, ++seq);
-      }
+      const std::int64_t t = kStartNs + s * kSecond;
+      log.Send(0, t,
+               review_test::Shot{static_cast<double>(s),
+                                 static_cast<std::uint32_t>(s),
+                                 review_test::Mode::IDLE, true,
+                                 static_cast<std::uint64_t>(s + 1)});
+      log.SendBytes(200, t, dummy);
+      for (std::uint16_t id = 100; id < 180; ++id) log.SendBytes(id, t, dummy);
     }
-    writer.flush();
-    ASSERT_FALSE(writer.failed()) << writer.error();
+    log.Finish();
   }
 
-  const auto session = Session::Open(dir);
+  const auto session = Session::Open(sess.dir());
   ASSERT_EQ(session->files().size(), 1u);
   const LogFile& file = session->files()[0];
   EXPECT_TRUE(file.overflow_source_ids.empty());
@@ -3496,7 +2991,6 @@ TEST_F(ReviewTest, UndeclaredAndUnreviewedHighSourceIdsDoNotAllocateOverflow) {
                                           kStartNs + 10 * kSecond, 10);
   EXPECT_EQ(series[0].count[0], 1u);
   EXPECT_EQ(series[0].last[9], 9.0);
-  std::filesystem::remove_all(dir);
 }
 
 // Guards REQ-OPS-51: a foreign-protocol session refuses hardware and Driver
@@ -3504,85 +2998,41 @@ TEST_F(ReviewTest, UndeclaredAndUnreviewedHighSourceIdsDoNotAllocateOverflow) {
 // struct topics.
 // REQ-OPS-51
 TEST_F(ReviewTest, ForeignProtocolRefusesHardwareAndDriverStationTopics) {
-  namespace ds = talos::driver_station;
-  namespace tlog = talos::event::log;
-  using talos::event::Context;
-  using talos::event::MonotonicTime;
-  using talos::event::SourceKind;
-  using D = talos::Descriptor<review_test::Shot>;
-  using P = talos::Descriptor<talos::hardware::Packet>;
-
-  const std::uint16_t build = talos::protocol::kProtocolVersion;
-  const std::uint16_t foreign_ver = static_cast<std::uint16_t>(build - 1);
-  const std::string dir = Library() + "/foreign_hw_ds";
-  std::filesystem::create_directories(dir);
-  std::ofstream{dir + "/manifest.json"}
-      << "{\n  \"session_id\": 1,\n  \"hardware_protocol_version\": "
-      << foreign_ver << ",\n  \"nodes\": []\n}\n";
+  const std::uint16_t foreign_ver =
+      static_cast<std::uint16_t>(talos::protocol::kProtocolVersion - 1);
+  const ScopedSession sess("foreign_hw_ds");
+  WriteTextFile(sess.file("manifest.json"),
+                "{\n  \"session_id\": 1,\n  "
+                "\"hardware_protocol_version\": " +
+                    std::to_string(foreign_ver) + ",\n  \"nodes\": []\n}\n");
   {
-    talos::event::Registration hw_src;
-    hw_src.id = 0;
-    hw_src.kind = SourceKind::SENDER;
-    hw_src.name = "/hw/state";
-    hw_src.message_bytes = sizeof(talos::hardware::Packet);
-    hw_src.schema = {std::string{P::kName}, P::kHash, {}};
-
-    talos::event::Registration ds_src;
-    ds_src.id = 1;
-    ds_src.kind = SourceKind::SENDER;
-    ds_src.name = "/hw/state/driver_station";
-    ds_src.message_bytes = sizeof(talos::hardware::Packet);
-    ds_src.schema = {std::string{P::kName}, P::kHash, {}};
-
-    talos::event::Registration shot_src;
-    shot_src.id = 2;
-    shot_src.kind = SourceKind::SENDER;
-    shot_src.name = "/shooter/state";
-    shot_src.message_bytes = sizeof(review_test::Shot);
-    shot_src.schema = {
-        std::string{D::kName}, D::kHash,
-        std::string{reinterpret_cast<const char*>(D::kBfbs.data()),
-                    D::kBfbs.size()}};
-
-    tlog::LogWriter writer{dir + "/hardware_node.tlog", "hardware_node",
-                           tlog::LogWriterOptions{16384, 1, false}, 1};
-    writer.start({hw_src, ds_src, shot_src},
-                 MonotonicTime::from_nanos(kStartNs));
-
-    talos::hardware::Packet hw_pkt{};
+    LogFixtureBuilder log(sess.file("hardware_node.tlog"), "hardware_node",
+                          {MakeReg<hw::Packet>(0, "/hw/state"),
+                           MakeReg<hw::Packet>(1, "/hw/state/driver_station"),
+                           MakeReg<review_test::Shot>(2, "/shooter/state")});
+    hw::Packet hw_pkt{};
     hw_pkt.size = 16;
     std::memset(hw_pkt.data.data(), 0xA5, hw_pkt.size);
-
-    ds::DriverStationData ds_data{};
-    ds_data.fms.flags = ds::kDsAttached | ds::kEnabled | ds::kTeleop;
-    ds_data.fms.match_time_s = 12.0f;
-    talos::hardware::Packet ds_pkt{};
-    ds_pkt.size = static_cast<std::uint32_t>(ds::Encode(ds_data, ds_pkt.data));
-
-    review_test::Shot shot{3.5, 1, review_test::Mode::IDLE, true, 1};
-    Context ctx{};
-    ctx.dispatch_index = 1;
-    ctx.event_time = ctx.now = MonotonicTime::from_nanos(kStartNs);
-    writer.send(ctx, 0, std::as_bytes(std::span{&hw_pkt, 1}), 0, 1);
-    writer.send(ctx, 1, std::as_bytes(std::span{&ds_pkt, 1}), 0, 2);
-    writer.send(ctx, 2, std::as_bytes(std::span{&shot, 1}), 0, 3);
-    writer.flush();
-    ASSERT_FALSE(writer.failed()) << writer.error();
+    log.Send(0, kStartNs, hw_pkt);
+    log.Send(1, kStartNs,
+             EncodeDs(ds::kDsAttached | ds::kEnabled | ds::kTeleop, 12.0f));
+    log.Send(2, kStartNs,
+             review_test::Shot{3.5, 1, review_test::Mode::IDLE, true, 1});
+    log.Finish();
   }
 
-  Review review{Library(), 1u << 20};
+  Review review{Library(), kDefaultCacheBytes};
   const Response bounds_resp =
       review.Get("/review/foreign_hw_ds/bounds.json", "");
   ASSERT_EQ(bounds_resp.status, 200) << bounds_resp.body;
-  const json bounds = json::parse(bounds_resp.body);
-  ASSERT_TRUE(bounds["hardware_not_decoded"].is_string()) << bounds;
+  ASSERT_TRUE(json::parse(bounds_resp.body)["hardware_not_decoded"].is_string())
+      << bounds_resp.body;
 
   const Response channels_resp =
       review.Get("/review/foreign_hw_ds/channels.json", "");
   ASSERT_EQ(channels_resp.status, 200) << channels_resp.body;
-  const json channels = json::parse(channels_resp.body);
   bool found_shot = false;
-  for (const auto& ch : channels["channels"]) {
+  for (const auto& ch : json::parse(channels_resp.body)["channels"]) {
     const std::string name = ch["name"];
     EXPECT_FALSE(name.starts_with("hw/")) << name;
     if (name == "shooter/state/position_m") found_shot = true;
@@ -3596,7 +3046,6 @@ TEST_F(ReviewTest, ForeignProtocolRefusesHardwareAndDriverStationTopics) {
   EXPECT_EQ(tl["hardware_not_decoded"], true);
   EXPECT_TRUE(tl["modes"].empty());
   EXPECT_EQ(tl["modes_dropped"], 0);
-  std::filesystem::remove_all(dir);
 }
 
 // Guards REQ-OPS-41, REQ-OPS-42: LogFile's overflow bitset for source_id >= 63
@@ -3606,59 +3055,32 @@ TEST_F(ReviewTest, ForeignProtocolRefusesHardwareAndDriverStationTopics) {
 // exact while keeping heap bounded.
 // REQ-OPS-41, REQ-OPS-42
 TEST_F(ReviewTest, OverflowBitmapIsBoundedAndFallsBackToBit63) {
-  namespace tlog = talos::event::log;
-  using talos::event::Context;
-  using talos::event::MonotonicTime;
-  using talos::event::SourceKind;
-  using D = talos::Descriptor<review_test::Shot>;
-
   constexpr std::uint16_t kLowId = 1;
   constexpr std::uint16_t kFirstHighId = 64;
   constexpr std::uint16_t kHighCount = 512;
   constexpr std::int64_t kCheckpoints = 2000;
 
-  const std::string dir = Library() + "/overflow_cap";
-  std::filesystem::create_directories(dir);
-  const auto make_reg = [](std::uint16_t id, const std::string& name) {
-    talos::event::Registration reg;
-    reg.id = id;
-    reg.kind = SourceKind::SENDER;
-    reg.name = name;
-    reg.message_bytes = sizeof(review_test::Shot);
-    reg.schema = {std::string{D::kName}, D::kHash,
-                  std::string{reinterpret_cast<const char*>(D::kBfbs.data()),
-                              D::kBfbs.size()}};
-    return reg;
-  };
+  const ScopedSession sess("overflow_cap");
   {
-    std::vector<talos::event::Registration> regs;
+    std::vector<Registration> regs;
     regs.reserve(kHighCount + 1);
-    regs.push_back(make_reg(kLowId, "/low/state"));
+    regs.push_back(MakeReg<review_test::Shot>(kLowId, "/low/state"));
     for (std::uint16_t i = 0; i < kHighCount; ++i) {
       const std::uint16_t id = static_cast<std::uint16_t>(kFirstHighId + i);
-      regs.push_back(make_reg(id, "/ov" + std::to_string(id) + "/state"));
+      regs.push_back(MakeReg<review_test::Shot>(
+          id, "/ov" + std::to_string(id) + "/state"));
     }
-    tlog::LogWriter writer{dir + "/many_sources.tlog", "many_sources",
-                           tlog::LogWriterOptions{65536, 1, false}, 1};
-    writer.start(regs, MonotonicTime::from_nanos(kStartNs));
-
-    std::uint64_t seq = 0;
+    LogFixtureBuilder log(sess.file("many_sources.tlog"), "many_sources", regs,
+                          kStartNs, 65536);
     const auto send = [&](std::uint16_t id, std::int64_t s, double pos) {
-      review_test::Shot shot{pos, static_cast<std::uint32_t>(seq),
-                             review_test::Mode::IDLE, true, seq};
-      Context ctx{};
-      ctx.dispatch_index = ++seq;
-      ctx.event_time = ctx.now =
-          MonotonicTime::from_nanos(kStartNs + s * kSecond);
-      writer.send(ctx, id, std::as_bytes(std::span{&shot, 1}), 0, seq);
+      log.Send(id, kStartNs + s * kSecond,
+               review_test::Shot{pos, 1, review_test::Mode::IDLE, true, 1});
     };
-
     for (std::int64_t s = 0; s < kCheckpoints; ++s) {
       if (s < kHighCount) {
         const std::uint16_t id = static_cast<std::uint16_t>(kFirstHighId + s);
         send(id, s, static_cast<double>(id));
       } else {
-        // Low-id source keeps checkpoints advancing without setting bit 63.
         send(kLowId, s, static_cast<double>(s));
       }
       if (s == 10) send(kFirstHighId, s, 1001.5);
@@ -3668,11 +3090,10 @@ TEST_F(ReviewTest, OverflowBitmapIsBoundedAndFallsBackToBit63) {
              1950.25);
       }
     }
-    writer.flush();
-    ASSERT_FALSE(writer.failed()) << writer.error();
+    log.Finish();
   }
 
-  const auto session = Session::Open(dir);
+  const auto session = Session::Open(sess.dir());
   ASSERT_EQ(session->files().size(), 1u);
   ASSERT_EQ(session->log_seconds(), static_cast<std::size_t>(kCheckpoints));
   const LogFile& file = session->files()[0];
@@ -3699,7 +3120,6 @@ TEST_F(ReviewTest, OverflowBitmapIsBoundedAndFallsBackToBit63) {
   ASSERT_TRUE(ref_mid.has_value());
   ASSERT_TRUE(ref_last.has_value());
 
-  // Tracked overflow source inside and past the overflow byte cap.
   {
     const auto early =
         session->ReadSeries(std::span{&*ref_first, 1}, kStartNs + 10 * kSecond,
@@ -3714,7 +3134,6 @@ TEST_F(ReviewTest, OverflowBitmapIsBoundedAndFallsBackToBit63) {
     EXPECT_EQ(late[0].last[0], 1900.5);
   }
 
-  // Untracked overflow source (past the source cap) inside and past byte cap.
   {
     const auto early =
         session->ReadSeries(std::span{&*ref_last, 1}, kStartNs + 511 * kSecond,
@@ -3730,7 +3149,6 @@ TEST_F(ReviewTest, OverflowBitmapIsBoundedAndFallsBackToBit63) {
     EXPECT_EQ(late[0].last[0], 1950.25);
   }
 
-  // Window with only low-id records (bit 63 clear) still skips completely.
   {
     ReadStats stats{};
     const std::array<ChannelRef, 2> refs{*ref_first, *ref_last};
@@ -3742,24 +3160,19 @@ TEST_F(ReviewTest, OverflowBitmapIsBoundedAndFallsBackToBit63) {
     }
   }
 
-  // Snapshot returns exact latest values for tracked, untracked, and low ids.
   {
     const auto snap = session->Snapshot(kStartNs + 1960 * kSecond);
     const auto get_val = [&](ChannelRef ref) -> std::optional<double> {
-      const auto it =
-          std::find_if(snap.begin(), snap.end(), [&](const Sample& s) {
-            return s.channel.topic == ref.topic &&
-                   s.channel.channel == ref.channel;
-          });
-      if (it == snap.end()) return std::nullopt;
-      return ValueOf(session->channel(ref).kind, it->raw);
+      const Sample* s = FindSample(snap, ref);
+      return s == nullptr ? std::nullopt
+                          : std::optional<double>{
+                                ValueOf(session->channel(ref).kind, s->raw)};
     };
     EXPECT_EQ(get_val(*ref_low), 1960.0);
     EXPECT_EQ(get_val(*ref_first), 1900.5);
     EXPECT_EQ(get_val(*ref_mid), static_cast<double>(kFirstHighId + 255));
     EXPECT_EQ(get_val(*ref_last), 1950.25);
   }
-  std::filesystem::remove_all(dir);
 }
 
 // Guards REQ-OPS-42 session-wide channel cap and Snapshot early stopping:
@@ -3769,56 +3182,15 @@ TEST_F(ReviewTest, OverflowBitmapIsBoundedAndFallsBackToBit63) {
 //     earlier topics in output order have already filled max_channels.
 // REQ-OPS-42
 TEST_F(ReviewTest, SessionChannelCapFailsOnlyThatSessionAndSnapshotStopsAtCap) {
-  namespace tlog = talos::event::log;
-  using talos::event::Context;
-  using talos::event::MonotonicTime;
-  using talos::event::SourceKind;
-
-  const auto write_topics = [](const std::string& tlog_path,
-                               const std::string& proc,
-                               const std::string& topic_prefix,
-                               std::size_t topic_count,
-                               std::uint16_t fields_per_topic) {
-    const std::string schema_name = "review_test." + proc;
-    const std::string bfbs =
-        ManyBoolsSchema(schema_name, "f", fields_per_topic);
-    std::vector<talos::event::Registration> regs;
-    regs.reserve(topic_count);
-    for (std::size_t t = 0; t < topic_count; ++t) {
-      talos::event::Registration reg;
-      reg.id = static_cast<std::uint16_t>(t + 1);
-      reg.kind = SourceKind::SENDER;
-      reg.name = "/" + topic_prefix + std::to_string(t) + "/state";
-      reg.message_bytes = fields_per_topic;
-      reg.schema = {schema_name, 500 + t, bfbs};
-      regs.push_back(std::move(reg));
-    }
-    tlog::LogWriter writer{tlog_path, proc,
-                           tlog::LogWriterOptions{65536, 1, false}, 1};
-    writer.start(regs, MonotonicTime::from_nanos(kStartNs));
-    const std::vector<std::byte> payload(fields_per_topic, std::byte{1});
-    for (std::size_t t = 0; t < topic_count; ++t) {
-      Context ctx{};
-      ctx.dispatch_index = t + 1;
-      ctx.event_time = ctx.now = MonotonicTime::from_nanos(kStartNs);
-      writer.send(ctx, static_cast<std::uint16_t>(t + 1), payload, 0, t + 1);
-    }
-    writer.flush();
-    ASSERT_FALSE(writer.failed()) << writer.error();
-  };
-
-  // 1. 9 topics x 2,000 channels = 18,000 > kMaxSessionChannels (16,384) ->
-  //    422, while an 8 x 2,000 = 16,000 session and sibling s1 stay 200.
   {
-    const std::string over_dir = Library() + "/over_session_cap";
-    std::filesystem::create_directories(over_dir);
-    write_topics(over_dir + "/many.tlog", "many", "m", 9, 2000);
+    const ScopedSession over("over_session_cap");
+    WriteManyBoolTopicsLog(over.file("many.tlog"), "many", "many", "m", "f", 9,
+                           2000, 500);
+    const ScopedSession under("under_session_cap");
+    WriteManyBoolTopicsLog(under.file("ok.tlog"), "ok", "ok", "ok", "f", 8,
+                           2000, 500);
 
-    const std::string under_dir = Library() + "/under_session_cap";
-    std::filesystem::create_directories(under_dir);
-    write_topics(under_dir + "/ok.tlog", "ok", "ok", 8, 2000);
-
-    Review review{Library(), 1u << 20};
+    Review review{Library(), kDefaultCacheBytes};
     const Response bad_ch =
         review.Get("/review/over_session_cap/channels.json", "");
     EXPECT_EQ(bad_ch.status, 422) << "body bytes=" << bad_ch.body.size();
@@ -3826,31 +3198,24 @@ TEST_F(ReviewTest, SessionChannelCapFailsOnlyThatSessionAndSnapshotStopsAtCap) {
         review.Get("/review/over_session_cap/bounds.json", "");
     EXPECT_EQ(bad_bounds.status, 422) << bad_bounds.body;
 
-    // Session within kMaxSessionChannels and healthy sibling s1 remain 200.
     EXPECT_EQ(review.Get("/review/under_session_cap/bounds.json", "").status,
               200);
     EXPECT_EQ(review.Get("/review/s1/bounds.json", "").status, 200);
     EXPECT_EQ(review.Get("/review/s1/channels.json", "").status, 200);
-    std::filesystem::remove_all(over_dir);
-    std::filesystem::remove_all(under_dir);
   }
 
-  // 2. Snapshot stops before seeking files whose topics all sort past
-  //    max_channels once earlier topics have filled max_channels.
   {
-    const std::string early_dir = Library() + "/snap_early_stop";
-    std::filesystem::create_directories(early_dir);
-    // alpha.tlog has 9 x 1,000 = 9,000 channels (/a0../a8); zeta.tlog has
-    // 5 x 1,000 = 5,000 channels (/z0../z4); total 14,000 <= 16,384.
-    write_topics(early_dir + "/alpha.tlog", "alpha", "a", 9, 1000);
-    write_topics(early_dir + "/zeta.tlog", "zeta", "z", 5, 1000);
+    const ScopedSession early("snap_early_stop");
+    WriteManyBoolTopicsLog(early.file("alpha.tlog"), "alpha", "alpha", "a", "f",
+                           9, 1000, 500);
+    WriteManyBoolTopicsLog(early.file("zeta.tlog"), "zeta", "zeta", "z", "f", 5,
+                           1000, 500);
 
-    const auto session = Session::Open(early_dir);
+    const auto session = Session::Open(early.dir());
     ReadStats stats{};
     const auto snap = session->Snapshot(kStartNs, &stats, kMaxSnapshotChannels);
     EXPECT_EQ(snap.size(), kMaxSnapshotChannels);
     EXPECT_EQ(stats.seeks, 1u);
-    std::filesystem::remove_all(early_dir);
   }
 }
 
@@ -3863,70 +3228,59 @@ TEST_F(ReviewTest, DeclaredAndManifestServeWithoutOpeningOrEvictingSessions) {
   const std::string manifest_body =
       R"({"session_id":42,"start_wall_ns":100,"end_wall_ns":200,"nodes":[]})";
   const std::string graph_body = R"({"nodes":[],"topics":[]})";
+  const auto corrupt_tlogs = [](const std::string& dir) {
+    for (const auto& entry : fs::directory_iterator(dir)) {
+      if (entry.path().extension() != ".tlog") continue;
+      std::fstream f{entry.path(),
+                     std::ios::in | std::ios::out | std::ios::binary};
+      const std::uint32_t bad_ver = 99;
+      f.seekp(4);
+      f.write(reinterpret_cast<const char*>(&bad_ver), sizeof bad_ver);
+    }
+  };
 
-  // 1. Manifest-only session (no .tlog): manifest.json and declared.json return
-  //    200 without opening any session; bounds.json still returns 422.
-  const std::string manifest_only = Library() + "/manifest_only";
-  std::filesystem::create_directories(manifest_only);
-  std::ofstream{manifest_only + "/manifest.json"} << manifest_body;
-  std::ofstream{manifest_only + "/graph.json"} << graph_body;
+  const ScopedSession manifest_only("manifest_only");
+  WriteTextFile(manifest_only.file("manifest.json"), manifest_body);
+  WriteTextFile(manifest_only.file("graph.json"), graph_body);
 
-  // 2. Foreign-format-version session (v99 .tlog + manifest.json + graph.json).
-  const std::string foreign_fmt = Library() + "/foreign_fmt";
-  testing::WriteFixtureSession(foreign_fmt);
-  std::ofstream{foreign_fmt + "/manifest.json"} << manifest_body;
-  std::ofstream{foreign_fmt + "/graph.json"} << graph_body;
-  for (const auto& entry : std::filesystem::directory_iterator(foreign_fmt)) {
-    if (entry.path().extension() != ".tlog") continue;
-    std::fstream f{entry.path(),
-                   std::ios::in | std::ios::out | std::ios::binary};
-    std::uint32_t bad_ver = 99;
-    f.seekp(4);
-    f.write(reinterpret_cast<const char*>(&bad_ver), sizeof bad_ver);
-  }
+  const ScopedSession foreign_fmt("foreign_fmt", /*with_fixture=*/true);
+  WriteTextFile(foreign_fmt.file("manifest.json"), manifest_body);
+  WriteTextFile(foreign_fmt.file("graph.json"), graph_body);
+  corrupt_tlogs(foreign_fmt.dir());
 
-  // 3. Non-session directory (has graph.json only, neither manifest nor .tlog).
-  const std::string not_a_session = Library() + "/not_a_session";
-  std::filesystem::create_directories(not_a_session);
-  std::ofstream{not_a_session + "/graph.json"} << graph_body;
+  const ScopedSession not_a_session("not_a_session");
+  WriteTextFile(not_a_session.file("graph.json"), graph_body);
 
   {
-    Review review{Library(), 1u << 20};
-    const Response mo_m = review.Get("/review/manifest_only/manifest.json", "");
-    ASSERT_EQ(mo_m.status, 200) << mo_m.body;
-    EXPECT_EQ(mo_m.body, manifest_body);
-    const Response mo_d = review.Get("/review/manifest_only/declared.json", "");
-    ASSERT_EQ(mo_d.status, 200) << mo_d.body;
-    EXPECT_EQ(mo_d.body, graph_body);
-    EXPECT_EQ(review.open_sessions(), 0u);
-    EXPECT_EQ(review.Get("/review/manifest_only/bounds.json", "").status, 422);
-
-    const Response ff_m = review.Get("/review/foreign_fmt/manifest.json", "");
-    ASSERT_EQ(ff_m.status, 200) << ff_m.body;
-    EXPECT_EQ(ff_m.body, manifest_body);
-    const Response ff_d = review.Get("/review/foreign_fmt/declared.json", "");
-    ASSERT_EQ(ff_d.status, 200) << ff_d.body;
-    EXPECT_EQ(ff_d.body, graph_body);
-    EXPECT_EQ(review.open_sessions(), 0u);
-    EXPECT_EQ(review.Get("/review/foreign_fmt/bounds.json", "").status, 422);
-
+    Review review{Library(), kDefaultCacheBytes};
+    for (const char* id : {"manifest_only", "foreign_fmt"}) {
+      SCOPED_TRACE(id);
+      const Response m =
+          review.Get(std::string{"/review/"} + id + "/manifest.json", "");
+      ASSERT_EQ(m.status, 200) << m.body;
+      EXPECT_EQ(m.body, manifest_body);
+      const Response d =
+          review.Get(std::string{"/review/"} + id + "/declared.json", "");
+      ASSERT_EQ(d.status, 200) << d.body;
+      EXPECT_EQ(d.body, graph_body);
+      EXPECT_EQ(review.open_sessions(), 0u);
+      EXPECT_EQ(
+          review.Get(std::string{"/review/"} + id + "/bounds.json", "").status,
+          422);
+    }
     EXPECT_EQ(review.Get("/review/not_a_session/declared.json", "").status,
               404);
     EXPECT_EQ(review.Get("/review/missing_id/manifest.json", "").status, 404);
     EXPECT_EQ(review.Get("/review/../declared.json", "").status, 400);
   }
 
-  // 4. LRU preservation: fill all kMaxOpenSessions slots, corrupt slot 0's
-  //    .tlog version on disk, then fetch manifest.json/declared.json of a 5th
-  //    session (s1). Slot 0 must remain cached (still returns 200).
-  std::vector<std::string> lru_dirs;
+  std::vector<ScopedSession> lru_sessions;
+  lru_sessions.reserve(kMaxOpenSessions);
   for (std::size_t i = 0; i < kMaxOpenSessions; ++i) {
-    const std::string dir = Library() + "/lru" + std::to_string(i);
-    testing::WriteFixtureSession(dir);
-    lru_dirs.push_back(dir);
+    lru_sessions.emplace_back("lru" + std::to_string(i), /*with_fixture=*/true);
   }
   {
-    Review review{Library(), 1u << 20};
+    Review review{Library(), kDefaultCacheBytes};
     for (std::size_t i = 0; i < kMaxOpenSessions; ++i) {
       ASSERT_EQ(
           review.Get("/review/lru" + std::to_string(i) + "/bounds.json", "")
@@ -3934,28 +3288,13 @@ TEST_F(ReviewTest, DeclaredAndManifestServeWithoutOpeningOrEvictingSessions) {
           200);
     }
     ASSERT_EQ(review.open_sessions(), kMaxOpenSessions);
-
-    // Corrupt lru0's .tlog version so any eviction + re-open returns 422.
-    for (const auto& entry : std::filesystem::directory_iterator(lru_dirs[0])) {
-      if (entry.path().extension() != ".tlog") continue;
-      std::fstream f{entry.path(),
-                     std::ios::in | std::ios::out | std::ios::binary};
-      std::uint32_t bad_ver = 99;
-      f.seekp(4);
-      f.write(reinterpret_cast<const char*>(&bad_ver), sizeof bad_ver);
-    }
+    corrupt_tlogs(lru_sessions[0].dir());
 
     EXPECT_EQ(review.Get("/review/s1/manifest.json", "").status, 200);
     EXPECT_EQ(review.Get("/review/s1/declared.json", "").status, 200);
     EXPECT_EQ(review.open_sessions(), kMaxOpenSessions);
-    // lru0 was not evicted -> still served from cache without re-opening.
     EXPECT_EQ(review.Get("/review/lru0/bounds.json", "").status, 200);
   }
-
-  std::filesystem::remove_all(manifest_only);
-  std::filesystem::remove_all(foreign_fmt);
-  std::filesystem::remove_all(not_a_session);
-  for (const std::string& dir : lru_dirs) std::filesystem::remove_all(dir);
 }
 
 // Guards REQ-OPS-41, REQ-OPS-42 hardware channel discovery:
@@ -3971,54 +3310,18 @@ TEST_F(ReviewTest, DeclaredAndManifestServeWithoutOpeningOrEvictingSessions) {
 // REQ-OPS-41, REQ-OPS-42
 TEST_F(ReviewTest,
        HardwareChannelDiscoveryTracksLateDevicesCanonicalStreamAndCap) {
-  namespace hw = talos::hardware;
-  namespace tlog = talos::event::log;
-  using talos::event::Context;
-  using talos::event::EventKind;
-  using talos::event::MonotonicTime;
-  using talos::event::SourceKind;
-  using P = talos::Descriptor<hw::Packet>;
-
-  const auto make_hw_reg = [](SourceKind kind) {
-    talos::event::Registration reg;
-    reg.id = 1;
-    reg.kind = kind;
-    reg.name = "/hw/state";
-    reg.message_bytes = sizeof(hw::Packet);
-    reg.schema = {std::string{P::kName}, P::kHash, {}};
-    return reg;
-  };
-  const auto encode_state = [](const hw::State& s) {
-    hw::Packet pkt{};
-    pkt.size = static_cast<std::uint32_t>(hw::Encode(s, pkt.data));
-    EXPECT_GT(pkt.size, 0u);
-    return pkt;
-  };
-  const auto has_channel = [](const json& doc, std::string_view name) {
-    for (const auto& ch : doc["channels"]) {
-      if (ch["name"] == name) return true;
-    }
-    return false;
-  };
-
-  // (a) <1 s session adding motor 2 + PWM 41 + DO 3 at t=20 ms (revision == 0
-  //     so gateway_build_id prints null and must not pollute channels).
+  // (a) <1 s session adding motor 2 + PWM 41 + DO 3 at t=20 ms.
   {
-    const std::string dir = Library() + "/hw_late_devices";
-    std::filesystem::create_directories(dir);
+    const ScopedSession sess("hw_late_devices");
     {
-      tlog::LogWriter writer{dir + "/hardware_node.tlog", "hardware_node",
-                             tlog::LogWriterOptions{16384, 1, false}, 1};
-      writer.start({make_hw_reg(SourceKind::SENDER)},
-                   MonotonicTime::from_nanos(kStartNs));
-
+      LogFixtureBuilder log(sess.file("hardware_node.tlog"), "hardware_node",
+                            {MakeReg<hw::Packet>(1, "/hw/state")});
       hw::State s0{};
       s0.build.revision = 0;
       s0.motor_count = 1;
       s0.motors[0].id = 1;
       s0.motors[0].valid = true;
       s0.motors[0].velocity_rps = 1.5;
-      const hw::Packet p0 = encode_state(s0);
 
       hw::State s1 = s0;
       s1.motor_count = 2;
@@ -4029,35 +3332,27 @@ TEST_F(ReviewTest,
       s1.pwm_outputs[0] = {41, true, 0.75};
       s1.digital_output_count = 1;
       s1.digital_outputs[0] = {3, true, true};
-      const hw::Packet p1 = encode_state(s1);
 
-      Context ctx{};
-      ctx.dispatch_index = 1;
-      ctx.event_time = ctx.now = MonotonicTime::from_nanos(kStartNs);
-      writer.send(ctx, 1, std::as_bytes(std::span{&p0, 1}), 0, 1);
-
-      ctx.dispatch_index = 2;
-      ctx.event_time = ctx.now = MonotonicTime::from_nanos(kStartNs + 20 * kMs);
-      writer.send(ctx, 1, std::as_bytes(std::span{&p1, 1}), 0, 2);
-      writer.flush();
-      ASSERT_FALSE(writer.failed()) << writer.error();
+      log.Send(1, kStartNs, EncodeHwState(s0));
+      log.Send(1, kStartNs + 20 * kMs, EncodeHwState(s1));
+      log.Finish();
     }
 
-    const auto dumped = LogDump(dir);
+    const auto dumped = RunLogDump(sess.dir());
     ASSERT_EQ(dumped.size(), 2u);
     const double dumped_vel =
         dumped[1]["hardware"]["motors"][1]["velocity_rps"].get<double>();
 
-    Review review{Library(), 1u << 20};
+    Review review{Library(), kDefaultCacheBytes};
     const Response ch_resp =
         review.Get("/review/hw_late_devices/channels.json", "");
     ASSERT_EQ(ch_resp.status, 200) << ch_resp.body;
     const json ch_doc = json::parse(ch_resp.body);
-    EXPECT_TRUE(has_channel(ch_doc, "hw/state/motors/1/velocity_rps"));
-    EXPECT_TRUE(has_channel(ch_doc, "hw/state/motors/2/velocity_rps"));
-    EXPECT_TRUE(has_channel(ch_doc, "hw/state/pwm_outputs/41/output"));
-    EXPECT_TRUE(has_channel(ch_doc, "hw/state/digital_outputs/3/value"));
-    EXPECT_FALSE(has_channel(ch_doc, "hw/state/gateway_build_id"));
+    EXPECT_TRUE(HasChannel(ch_doc, "hw/state/motors/1/velocity_rps"));
+    EXPECT_TRUE(HasChannel(ch_doc, "hw/state/motors/2/velocity_rps"));
+    EXPECT_TRUE(HasChannel(ch_doc, "hw/state/pwm_outputs/41/output"));
+    EXPECT_TRUE(HasChannel(ch_doc, "hw/state/digital_outputs/3/value"));
+    EXPECT_FALSE(HasChannel(ch_doc, "hw/state/gateway_build_id"));
 
     const Response snap_resp =
         review.Get("/review/hw_late_devices/snapshot",
@@ -4071,19 +3366,14 @@ TEST_F(ReviewTest,
               0.75);
     EXPECT_EQ(snap["hw/state/digital_outputs/3/value"]["value"].get<double>(),
               1.0);
-    std::filesystem::remove_all(dir);
   }
 
   // (b) Mid-second transient motor 7 appearing only at t=0.5 s.
   {
-    const std::string dir = Library() + "/hw_transient_motor";
-    std::filesystem::create_directories(dir);
+    const ScopedSession sess("hw_transient_motor");
     {
-      tlog::LogWriter writer{dir + "/hardware_node.tlog", "hardware_node",
-                             tlog::LogWriterOptions{16384, 1, false}, 1};
-      writer.start({make_hw_reg(SourceKind::SENDER)},
-                   MonotonicTime::from_nanos(kStartNs));
-
+      LogFixtureBuilder log(sess.file("hardware_node.tlog"), "hardware_node",
+                            {MakeReg<hw::Packet>(1, "/hw/state")});
       hw::State base{};
       base.motor_count = 1;
       base.motors[0].id = 1;
@@ -4093,125 +3383,84 @@ TEST_F(ReviewTest,
       with_7.motors[1].id = 7;
       with_7.motors[1].valid = true;
       with_7.motors[1].velocity_rps = 12.5;
-      const hw::Packet p_base = encode_state(base);
-      const hw::Packet p_with_7 = encode_state(with_7);
-
-      Context ctx{};
-      ctx.dispatch_index = 1;
-      ctx.event_time = ctx.now = MonotonicTime::from_nanos(kStartNs);
-      writer.send(ctx, 1, std::as_bytes(std::span{&p_base, 1}), 0, 1);
-      ctx.dispatch_index = 2;
-      ctx.event_time = ctx.now =
-          MonotonicTime::from_nanos(kStartNs + 500 * kMs);
-      writer.send(ctx, 1, std::as_bytes(std::span{&p_with_7, 1}), 0, 2);
-      ctx.dispatch_index = 3;
-      ctx.event_time = ctx.now =
-          MonotonicTime::from_nanos(kStartNs + 600 * kMs);
-      writer.send(ctx, 1, std::as_bytes(std::span{&p_base, 1}), 0, 3);
-      writer.flush();
-      ASSERT_FALSE(writer.failed()) << writer.error();
+      const hw::Packet p_base = EncodeHwState(base);
+      const hw::Packet p_with_7 = EncodeHwState(with_7);
+      log.Send(1, kStartNs, p_base);
+      log.Send(1, kStartNs + 500 * kMs, p_with_7);
+      log.Send(1, kStartNs + 600 * kMs, p_base);
+      log.Finish();
     }
 
-    const auto session = Session::Open(dir);
+    const auto session = Session::Open(sess.dir());
     const auto ref = session->Find("hw/state/motors/7/velocity_rps");
     ASSERT_TRUE(ref.has_value());
     const auto series = session->ReadSeries(std::span{&*ref, 1}, kStartNs,
                                             kStartNs + kSecond, 1);
     EXPECT_EQ(series[0].count[0], 1u);
     EXPECT_EQ(series[0].last[0], 12.5);
-    std::filesystem::remove_all(dir);
   }
 
   // (c) Reader MESSAGE at t=0 (motor 1 + bogus 99) before writer SEND at
   //     t=10 ms (motors 1 & 2) -> motor 2 present, motor 99 absent.
   {
-    const std::string dir = Library() + "/hw_canon_reset";
-    std::filesystem::create_directories(dir);
+    const ScopedSession sess("hw_canon_reset");
     {
-      tlog::LogWriter reader{dir + "/alpha.tlog", "alpha",
-                             tlog::LogWriterOptions{16384, 1, false}, 1};
-      reader.start({make_hw_reg(SourceKind::WATCHER)},
-                   MonotonicTime::from_nanos(kStartNs));
+      LogFixtureBuilder reader(
+          sess.file("alpha.tlog"), "alpha",
+          {MakeReg<hw::Packet>(1, "/hw/state", SourceKind::WATCHER)});
       hw::State bogus{};
       bogus.motor_count = 2;
       bogus.motors[0].id = 1;
       bogus.motors[0].valid = true;
       bogus.motors[1].id = 99;
       bogus.motors[1].valid = true;
-      const hw::Packet p_bogus = encode_state(bogus);
-      Context ctx{};
-      ctx.kind = EventKind::MESSAGE;
-      ctx.source_id = 1;
-      ctx.dispatch_index = 1;
-      ctx.sequence = 1;
-      ctx.event_time = ctx.now = ctx.publish_time =
-          MonotonicTime::from_nanos(kStartNs);
-      reader.dispatch(ctx, std::as_bytes(std::span{&p_bogus, 1}));
-      reader.flush();
-      ASSERT_FALSE(reader.failed()) << reader.error();
+      reader.Dispatch(1, kStartNs, kStartNs, EncodeHwState(bogus));
+      reader.Finish();
     }
     {
-      tlog::LogWriter writer{dir + "/hardware_node.tlog", "hardware_node",
-                             tlog::LogWriterOptions{16384, 1, false}, 1};
-      writer.start({make_hw_reg(SourceKind::SENDER)},
-                   MonotonicTime::from_nanos(kStartNs));
+      LogFixtureBuilder writer(sess.file("hardware_node.tlog"), "hardware_node",
+                               {MakeReg<hw::Packet>(1, "/hw/state")});
       hw::State real{};
       real.motor_count = 2;
       real.motors[0].id = 1;
       real.motors[0].valid = true;
       real.motors[1].id = 2;
       real.motors[1].valid = true;
-      const hw::Packet p_real = encode_state(real);
-      Context ctx{};
-      ctx.dispatch_index = 1;
-      ctx.event_time = ctx.now = MonotonicTime::from_nanos(kStartNs + 10 * kMs);
-      writer.send(ctx, 1, std::as_bytes(std::span{&p_real, 1}), 0, 1);
-      writer.flush();
-      ASSERT_FALSE(writer.failed()) << writer.error();
+      writer.Send(1, kStartNs + 10 * kMs, EncodeHwState(real));
+      writer.Finish();
     }
 
-    Review review{Library(), 1u << 20};
+    Review review{Library(), kDefaultCacheBytes};
     const Response resp =
         review.Get("/review/hw_canon_reset/channels.json", "");
     ASSERT_EQ(resp.status, 200) << resp.body;
     const json ch_doc = json::parse(resp.body);
-    EXPECT_TRUE(has_channel(ch_doc, "hw/state/motors/1/velocity_rps"));
-    EXPECT_TRUE(has_channel(ch_doc, "hw/state/motors/2/velocity_rps"));
-    EXPECT_FALSE(has_channel(ch_doc, "hw/state/motors/99/velocity_rps"));
-    std::filesystem::remove_all(dir);
+    EXPECT_TRUE(HasChannel(ch_doc, "hw/state/motors/1/velocity_rps"));
+    EXPECT_TRUE(HasChannel(ch_doc, "hw/state/motors/2/velocity_rps"));
+    EXPECT_FALSE(HasChannel(ch_doc, "hw/state/motors/99/velocity_rps"));
   }
 
   // (d) /hw/state rotating > kMaxTopicChannels (2,048) across motor IDs -> 422
   //     while s1 stays 200.
   {
-    const std::string dir = Library() + "/hw_topic_cap";
-    std::filesystem::create_directories(dir);
+    const ScopedSession sess("hw_topic_cap");
     {
-      tlog::LogWriter writer{dir + "/hardware_node.tlog", "hardware_node",
-                             tlog::LogWriterOptions{65536, 1, false}, 1};
-      writer.start({make_hw_reg(SourceKind::SENDER)},
-                   MonotonicTime::from_nanos(kStartNs));
-      // Each motor adds 13 channels; 170 distinct motor IDs > 2,048 channels.
+      LogFixtureBuilder log(sess.file("hardware_node.tlog"), "hardware_node",
+                            {MakeReg<hw::Packet>(1, "/hw/state")}, kStartNs,
+                            65536);
       for (std::uint16_t id = 1; id <= 170; ++id) {
         hw::State s{};
         s.motor_count = 1;
         s.motors[0].id = id;
         s.motors[0].valid = true;
-        const hw::Packet pkt = encode_state(s);
-        Context ctx{};
-        ctx.dispatch_index = id;
-        ctx.event_time = ctx.now =
-            MonotonicTime::from_nanos(kStartNs + std::int64_t{id} * kMs);
-        writer.send(ctx, 1, std::as_bytes(std::span{&pkt, 1}), 0, id);
+        log.Send(1, kStartNs + std::int64_t{id} * kMs, EncodeHwState(s));
       }
-      writer.flush();
-      ASSERT_FALSE(writer.failed()) << writer.error();
+      log.Finish();
     }
 
-    Review review{Library(), 1u << 20};
+    Review review{Library(), kDefaultCacheBytes};
     EXPECT_EQ(review.Get("/review/hw_topic_cap/channels.json", "").status, 422);
     EXPECT_EQ(review.Get("/review/s1/bounds.json", "").status, 200);
-    std::filesystem::remove_all(dir);
   }
 }
 
@@ -4221,49 +3470,15 @@ TEST_F(ReviewTest,
 // REQ-OPS-42
 TEST_F(ReviewTest,
        SessionChannelByteCapRefusesOversizedMetadataAndPreservesSiblings) {
-  namespace tlog = talos::event::log;
-  using talos::event::Context;
-  using talos::event::MonotonicTime;
-  using talos::event::SourceKind;
-
-  const std::string dir = Library() + "/over_channel_bytes";
-  std::filesystem::create_directories(dir);
-  constexpr std::size_t kTopics = 9;
-  constexpr std::uint16_t kFields = 1000;
+  const ScopedSession sess("over_channel_bytes");
   // 9 x 1,000 x ~1,012 B = ~9.1 MiB > kMaxSessionChannelBytes (8 MiB).
-  const std::string bfbs = ManyBoolsSchema(
-      "review_test.WideNames", std::string(1000, 'a') + "_", kFields);
-  std::vector<talos::event::Registration> regs;
-  regs.reserve(kTopics);
-  for (std::size_t t = 0; t < kTopics; ++t) {
-    talos::event::Registration reg;
-    reg.id = static_cast<std::uint16_t>(t + 1);
-    reg.kind = SourceKind::SENDER;
-    reg.name = "/w" + std::to_string(t) + "/state";
-    reg.message_bytes = kFields;
-    reg.schema = {"review_test.WideNames", 900 + t, bfbs};
-    regs.push_back(std::move(reg));
-  }
-  {
-    tlog::LogWriter writer{dir + "/wide.tlog", "wide",
-                           tlog::LogWriterOptions{65536, 1, false}, 1};
-    writer.start(regs, MonotonicTime::from_nanos(kStartNs));
-    const std::vector<std::byte> payload(kFields, std::byte{1});
-    for (std::size_t t = 0; t < kTopics; ++t) {
-      Context ctx{};
-      ctx.dispatch_index = t + 1;
-      ctx.event_time = ctx.now = MonotonicTime::from_nanos(kStartNs);
-      writer.send(ctx, static_cast<std::uint16_t>(t + 1), payload, 0, t + 1);
-    }
-    writer.flush();
-    ASSERT_FALSE(writer.failed()) << writer.error();
-  }
+  WriteManyBoolTopicsLog(sess.file("wide.tlog"), "wide", "WideNames", "w",
+                         std::string(1000, 'a') + "_", 9, 1000, 900);
 
-  Review review{Library(), 1u << 20};
+  Review review{Library(), kDefaultCacheBytes};
   EXPECT_EQ(review.Get("/review/over_channel_bytes/channels.json", "").status,
             422);
   EXPECT_EQ(review.Get("/review/s1/bounds.json", "").status, 200);
-  std::filesystem::remove_all(dir);
 }
 
 // Guards REQ-OPS-42 on ReadManifestRuns: oversized node names/reasons are
@@ -4272,28 +3487,23 @@ TEST_F(ReviewTest,
 // timeline.json stays <= 2 MiB, and runs_dropped saturates at UINT64_MAX.
 // REQ-OPS-42
 TEST_F(ReviewTest, ManifestRunsBoundMemoryTruncateStringsAndSaturateDropped) {
-  const std::string dir = Library() + "/manifest_runs_cap";
-  testing::WriteFixtureSession(dir);
-  // 127 ASCII 'a' + 3-byte UTF-8 '€' ("\xE2\x82\xAC") + padding to 1 MiB.
-  // Truncating to kMaxRunStringBytes (128) must drop the split '€' -> 127 B.
+  const ScopedSession sess("manifest_runs_cap", /*with_fixture=*/true);
   std::string huge_name(kMaxRunStringBytes - 1, 'a');
   huge_name += "\xE2\x82\xAC";
   huge_name.append((std::size_t{1} << 20) - huge_name.size(), 'z');
 
   std::string long_reason(kMaxRunStringBytes - 2, 'r');
-  long_reason += "\xE2\x82\xAC";  // 3 bytes starting at 126 -> cut to 126
+  long_reason += "\xE2\x82\xAC";
   long_reason.append(64, 'x');
 
   const std::int64_t base_wall = testing::kStartWallNs;
   {
-    std::ofstream out{dir + "/manifest.json", std::ios::binary};
+    std::ofstream out{sess.file("manifest.json"), std::ios::binary};
     out << "{\n  \"session_id\": " << testing::kSessionId
         << ",\n  \"simulation\": true,\n  \"nodes\": [\n"
         << "    {\"name\": \"" << huge_name
         << "\", \"runs_dropped\": " << std::numeric_limits<std::int64_t>::max()
         << ", \"runs\": [\n";
-    // Emit 5,000 runs in descending start order so the heap must evict later
-    // runs and keep the earliest ones.
     constexpr int kRunCount = 5000;
     for (int i = kRunCount - 1; i >= 0; --i) {
       if (i != kRunCount - 1) out << ",\n";
@@ -4309,7 +3519,7 @@ TEST_F(ReviewTest, ManifestRunsBoundMemoryTruncateStringsAndSaturateDropped) {
         << ",\"reason\":\"stop\"}\n    ]}\n  ]\n}\n";
   }
 
-  Review review{Library(), 1u << 20};
+  Review review{Library(), kDefaultCacheBytes};
   const Response resp =
       review.Get("/review/manifest_runs_cap/timeline.json", "");
   ASSERT_EQ(resp.status, 200) << resp.body;
@@ -4318,7 +3528,6 @@ TEST_F(ReviewTest, ManifestRunsBoundMemoryTruncateStringsAndSaturateDropped) {
   ASSERT_EQ(tl["runs"].size(), kMaxTimelineRuns);
   EXPECT_EQ(tl["runs_dropped"].get<std::uint64_t>(),
             std::numeric_limits<std::uint64_t>::max());
-  // Earliest run is from early_node at +1 ms, second is huge_name at +10 ms.
   EXPECT_EQ(tl["runs"][0]["node"], "early_node");
   const std::string trunc_node = tl["runs"][1]["node"];
   const std::string trunc_reason = tl["runs"][1]["reason"];
@@ -4326,7 +3535,6 @@ TEST_F(ReviewTest, ManifestRunsBoundMemoryTruncateStringsAndSaturateDropped) {
   EXPECT_EQ(trunc_node, std::string(kMaxRunStringBytes - 1, 'a'));
   EXPECT_EQ(trunc_reason.size(), kMaxRunStringBytes - 2);
   EXPECT_EQ(trunc_reason, std::string(kMaxRunStringBytes - 2, 'r'));
-  std::filesystem::remove_all(dir);
 }
 
 // Guards REQ-OPS-41, REQ-OPS-42, REQ-SAFE-35 session directory confinement:
@@ -4340,131 +3548,83 @@ TEST_F(ReviewTest, ManifestRunsBoundMemoryTruncateStringsAndSaturateDropped) {
 // REQ-OPS-41, REQ-OPS-42, REQ-SAFE-35
 TEST_F(ReviewTest,
        SessionConfinementRejectsSymlinkAndFifoLogsManifestAndClass) {
-  namespace tlog = talos::event::log;
-  using talos::event::Context;
-  using talos::event::MonotonicTime;
-  using talos::event::SourceKind;
-  using D = talos::Descriptor<review_test::Shot>;
-
-  const std::string outside_dir = Directory() + "/outside_confinement";
-  std::filesystem::create_directories(outside_dir);
-  const std::string outside_tlog = outside_dir + "/leaked.tlog";
+  const ScopedTempDir outside_tmp;
+  const std::string outside_tlog = outside_tmp.file("leaked.tlog").string();
   {
-    talos::event::Registration reg;
-    reg.id = 1;
-    reg.kind = SourceKind::SENDER;
-    reg.name = "/leaked/state";
-    reg.message_bytes = sizeof(review_test::Shot);
-    reg.schema = {std::string{D::kName}, D::kHash,
-                  std::string{reinterpret_cast<const char*>(D::kBfbs.data()),
-                              D::kBfbs.size()}};
-    tlog::LogWriter writer{outside_tlog, "leaked",
-                           tlog::LogWriterOptions{8192, 1, false},
-                           testing::kSessionId};
-    writer.start({reg}, MonotonicTime::from_nanos(kStartNs));
-    const review_test::Shot shot{42.0, 1, review_test::Mode::IDLE, true, 1};
-    Context ctx{};
-    ctx.dispatch_index = 1;
-    ctx.event_time = ctx.now = MonotonicTime::from_nanos(kStartNs);
-    writer.send(ctx, 1, std::as_bytes(std::span{&shot, 1}), 0, 1);
-    writer.flush();
-    ASSERT_FALSE(writer.failed()) << writer.error();
+    LogFixtureBuilder log(outside_tlog, "leaked",
+                          {MakeReg<review_test::Shot>(1, "/leaked/state")},
+                          kStartNs, 8192, 1, testing::kSessionId);
+    log.Send(1, kStartNs,
+             review_test::Shot{42.0, 1, review_test::Mode::IDLE, true, 1});
+    log.Finish();
   }
-  const std::string outside_manifest = outside_dir + "/foreign_manifest.json";
-  std::ofstream{outside_manifest}
-      << "{\n  \"session_id\": " << testing::kSessionId
-      << ",\n  \"hardware_protocol_version\": 999,\n  \"nodes\": []\n}\n";
-  const std::string outside_class = outside_dir + "/outside_class";
-  std::ofstream{outside_class} << "match 0\n";
+  const fs::path outside_manifest = outside_tmp.write(
+      "foreign_manifest.json",
+      "{\n  \"session_id\": " + std::to_string(testing::kSessionId) +
+          ",\n  \"hardware_protocol_version\": 999,\n  \"nodes\": []\n}\n");
+  const fs::path outside_class =
+      outside_tmp.write("outside_class", "match 0\n");
 
-  // (a) Regular manifest.json + symlink .tlog -> 422.
-  const std::string sym_tlog_dir = Library() + "/confine_sym_tlog";
-  std::filesystem::create_directories(sym_tlog_dir);
-  std::ofstream{sym_tlog_dir + "/manifest.json"} << "{\"nodes\":[]}\n";
-  std::filesystem::create_symlink(outside_tlog, sym_tlog_dir + "/leaked.tlog");
+  const ScopedSession sym_tlog("confine_sym_tlog");
+  WriteTextFile(sym_tlog.file("manifest.json"), "{\"nodes\":[]}\n");
+  fs::create_symlink(outside_tlog, sym_tlog.file("leaked.tlog"));
 
-  // (b) Regular manifest.json + mkfifo .tlog -> 422 immediately.
-  const std::string fifo_tlog_dir = Library() + "/confine_fifo_tlog";
-  std::filesystem::create_directories(fifo_tlog_dir);
-  std::ofstream{fifo_tlog_dir + "/manifest.json"} << "{\"nodes\":[]}\n";
-  ASSERT_EQ(mkfifo((fifo_tlog_dir + "/hang.tlog").c_str(), 0600), 0);
+  const ScopedSession fifo_tlog("confine_fifo_tlog");
+  WriteTextFile(fifo_tlog.file("manifest.json"), "{\"nodes\":[]}\n");
+  ASSERT_EQ(mkfifo(fifo_tlog.file("hang.tlog").c_str(), 0600), 0);
 
-  // (c) Regular .tlog + symlink manifest.json (protocol 999) -> 200, decoded.
-  const std::string sym_manifest_dir = Library() + "/confine_sym_manifest";
-  testing::WriteFixtureSession(sym_manifest_dir);
-  std::filesystem::remove(sym_manifest_dir + "/manifest.json");
-  std::filesystem::create_symlink(outside_manifest,
-                                  sym_manifest_dir + "/manifest.json");
+  const ScopedSession sym_manifest("confine_sym_manifest",
+                                   /*with_fixture=*/true);
+  fs::remove(sym_manifest.file("manifest.json"));
+  fs::create_symlink(outside_manifest, sym_manifest.file("manifest.json"));
 
-  // (d) Regular .tlog + symlink extra.tlog -> 200 without /leaked/state.
-  const std::string extra_tlog_dir = Library() + "/confine_extra_tlog";
-  testing::WriteFixtureSession(extra_tlog_dir);
-  std::filesystem::create_symlink(outside_tlog, extra_tlog_dir + "/extra.tlog");
+  const ScopedSession extra_tlog("confine_extra_tlog", /*with_fixture=*/true);
+  fs::create_symlink(outside_tlog, extra_tlog.file("extra.tlog"));
 
-  // (e) Non-sim sessions with FIFO and symlink session_class -> "unknown".
-  const std::string fifo_class_dir = Library() + "/confine_fifo_class";
-  std::filesystem::create_directories(fifo_class_dir);
-  std::ofstream{fifo_class_dir + "/manifest.json"}
-      << "{\"session_id\":1,\"simulation\":false,\"nodes\":[]}\n";
-  ASSERT_EQ(mkfifo((fifo_class_dir + "/" +
-                    std::string{talos::launcher::kSessionClassFile})
-                       .c_str(),
-                   0600),
-            0);
+  const std::string class_file{talos::launcher::kSessionClassFile};
+  const ScopedSession fifo_class("confine_fifo_class");
+  WriteTextFile(fifo_class.file("manifest.json"),
+                "{\"session_id\":1,\"simulation\":false,\"nodes\":[]}\n");
+  ASSERT_EQ(mkfifo(fifo_class.file(class_file).c_str(), 0600), 0);
 
-  const std::string sym_class_dir = Library() + "/confine_sym_class";
-  std::filesystem::create_directories(sym_class_dir);
-  std::ofstream{sym_class_dir + "/manifest.json"}
-      << "{\"session_id\":2,\"simulation\":false,\"nodes\":[]}\n";
-  std::filesystem::create_symlink(
-      outside_class,
-      sym_class_dir + "/" + std::string{talos::launcher::kSessionClassFile});
+  const ScopedSession sym_class("confine_sym_class");
+  WriteTextFile(sym_class.file("manifest.json"),
+                "{\"session_id\":2,\"simulation\":false,\"nodes\":[]}\n");
+  fs::create_symlink(outside_class, sym_class.file(class_file));
 
-  {
-    Review review{Library(), 1u << 20};
-    EXPECT_EQ(review.Get("/review/confine_sym_tlog/bounds.json", "").status,
-              422);
-    EXPECT_EQ(review.Get("/review/confine_fifo_tlog/bounds.json", "").status,
-              422);
+  Review review{Library(), kDefaultCacheBytes};
+  EXPECT_EQ(review.Get("/review/confine_sym_tlog/bounds.json", "").status, 422);
+  EXPECT_EQ(review.Get("/review/confine_fifo_tlog/bounds.json", "").status,
+            422);
 
-    const Response sm_bounds =
-        review.Get("/review/confine_sym_manifest/bounds.json", "");
-    ASSERT_EQ(sm_bounds.status, 200) << sm_bounds.body;
-    EXPECT_TRUE(json::parse(sm_bounds.body)["hardware_not_decoded"].is_null());
+  const Response sm_bounds =
+      review.Get("/review/confine_sym_manifest/bounds.json", "");
+  ASSERT_EQ(sm_bounds.status, 200) << sm_bounds.body;
+  EXPECT_TRUE(json::parse(sm_bounds.body)["hardware_not_decoded"].is_null());
 
-    const Response ex_ch =
-        review.Get("/review/confine_extra_tlog/channels.json", "");
-    ASSERT_EQ(ex_ch.status, 200) << ex_ch.body;
-    const json ex_ch_json = json::parse(ex_ch.body);
-    for (const auto& ch : ex_ch_json["channels"]) {
-      const std::string name = ch["name"];
-      EXPECT_FALSE(name.starts_with("leaked/")) << name;
-    }
-
-    const Response list_resp = review.Get("/review/sessions.json", "");
-    ASSERT_EQ(list_resp.status, 200) << list_resp.body;
-    bool saw_fifo_class = false;
-    bool saw_sym_class = false;
-    for (const auto& entry : json::parse(list_resp.body)) {
-      if (entry["id"] == "confine_fifo_class") {
-        saw_fifo_class = true;
-        EXPECT_EQ(entry["class"], "unknown");
-      } else if (entry["id"] == "confine_sym_class") {
-        saw_sym_class = true;
-        EXPECT_EQ(entry["class"], "unknown");
-      }
-    }
-    EXPECT_TRUE(saw_fifo_class);
-    EXPECT_TRUE(saw_sym_class);
+  const Response ex_ch =
+      review.Get("/review/confine_extra_tlog/channels.json", "");
+  ASSERT_EQ(ex_ch.status, 200) << ex_ch.body;
+  for (const auto& ch : json::parse(ex_ch.body)["channels"]) {
+    const std::string name = ch["name"];
+    EXPECT_FALSE(name.starts_with("leaked/")) << name;
   }
 
-  std::filesystem::remove_all(sym_tlog_dir);
-  std::filesystem::remove_all(fifo_tlog_dir);
-  std::filesystem::remove_all(sym_manifest_dir);
-  std::filesystem::remove_all(extra_tlog_dir);
-  std::filesystem::remove_all(fifo_class_dir);
-  std::filesystem::remove_all(sym_class_dir);
-  std::filesystem::remove_all(outside_dir);
+  const Response list_resp = review.Get("/review/sessions.json", "");
+  ASSERT_EQ(list_resp.status, 200) << list_resp.body;
+  bool saw_fifo_class = false;
+  bool saw_sym_class = false;
+  for (const auto& entry : json::parse(list_resp.body)) {
+    if (entry["id"] == "confine_fifo_class") {
+      saw_fifo_class = true;
+      EXPECT_EQ(entry["class"], "unknown");
+    } else if (entry["id"] == "confine_sym_class") {
+      saw_sym_class = true;
+      EXPECT_EQ(entry["class"], "unknown");
+    }
+  }
+  EXPECT_TRUE(saw_fifo_class);
+  EXPECT_TRUE(saw_sym_class);
 }
 
 // Guards REQ-OPS-41, REQ-OPS-42 canonical stream selection for Driver Station
@@ -4473,83 +3633,39 @@ TEST_F(ReviewTest,
 // yields exact timeline.json modes and modes_dropped.
 // REQ-OPS-41, REQ-OPS-42
 TEST_F(ReviewTest, TimelineModesFollowCanonicalStreamAndSkipNonCanonical) {
-  namespace ds = talos::driver_station;
-  namespace tlog = talos::event::log;
-  using talos::event::Context;
-  using talos::event::EventKind;
-  using talos::event::MonotonicTime;
-  using talos::event::SourceKind;
-  using P = talos::Descriptor<talos::hardware::Packet>;
-
-  const auto make_ds_reg = [](SourceKind kind) {
-    talos::event::Registration reg;
-    reg.id = 2;
-    reg.kind = kind;
-    reg.name = "/hw/state/driver_station";
-    reg.message_bytes = sizeof(talos::hardware::Packet);
-    reg.schema = {std::string{P::kName}, P::kHash, {}};
-    return reg;
-  };
-  const auto encode_ds = [](std::uint32_t flags) {
-    ds::DriverStationData data{};
-    data.fms.flags = flags;
-    talos::hardware::Packet pkt{};
-    pkt.size = static_cast<std::uint32_t>(ds::Encode(data, pkt.data));
-    EXPECT_GT(pkt.size, 0u);
-    return pkt;
-  };
   const auto write_ds_messages =
-      [&](const std::string& path, const std::string& proc,
-          const std::vector<std::pair<std::int64_t, std::uint32_t>>& samples) {
-        tlog::LogWriter writer{path, proc,
-                               tlog::LogWriterOptions{16384, 1, false}, 1};
-        writer.start({make_ds_reg(SourceKind::WATCHER)},
-                     MonotonicTime::from_nanos(kStartNs));
-        std::uint64_t seq = 0;
+      [](const std::string& path, const std::string& proc,
+         const std::vector<std::pair<std::int64_t, std::uint32_t>>& samples) {
+        LogFixtureBuilder log(
+            path, proc,
+            {MakeReg<hw::Packet>(2, "/hw/state/driver_station",
+                                 SourceKind::WATCHER)});
         for (const auto& [offset_ms, flags] : samples) {
-          const talos::hardware::Packet pkt = encode_ds(flags);
-          Context ctx{};
-          ctx.kind = EventKind::MESSAGE;
-          ctx.source_id = 2;
-          ctx.dispatch_index = ++seq;
-          ctx.sequence = seq;
-          ctx.event_time = ctx.now = ctx.publish_time =
-              MonotonicTime::from_nanos(kStartNs + offset_ms * kMs);
-          writer.dispatch(ctx, std::as_bytes(std::span{&pkt, 1}));
+          const std::int64_t t = kStartNs + offset_ms * kMs;
+          log.Dispatch(2, t, t, EncodeDs(flags));
         }
-        writer.flush();
-        ASSERT_FALSE(writer.failed()) << writer.error();
+        log.Finish();
       };
 
-  // Subcase 1: SEND beats flapping MESSAGE receiver.
   {
-    const std::string dir = Library() + "/modes_canon_sender";
-    std::filesystem::create_directories(dir);
+    const ScopedSession sess("modes_canon_sender");
     write_ds_messages(
-        dir + "/alpha.tlog", "alpha",
+        sess.file("alpha.tlog"), "alpha",
         {{0, ds::kDsAttached | ds::kEnabled | ds::kAutonomous},
          {100, ds::kDsAttached | ds::kEnabled | ds::kTest},
          {200, ds::kDsAttached | ds::kEStop},
          {800, ds::kDsAttached | ds::kEnabled | ds::kAutonomous}});
     {
-      tlog::LogWriter writer{dir + "/hardware_node.tlog", "hardware_node",
-                             tlog::LogWriterOptions{16384, 1, false}, 1};
-      writer.start({make_ds_reg(SourceKind::SENDER)},
-                   MonotonicTime::from_nanos(kStartNs));
-      const talos::hardware::Packet pkt =
-          encode_ds(ds::kDsAttached | ds::kEnabled | ds::kTeleop);
-      Context ctx{};
-      ctx.dispatch_index = 1;
-      ctx.event_time = ctx.now =
-          MonotonicTime::from_nanos(kStartNs + 500 * kMs);
-      writer.send(ctx, 2, std::as_bytes(std::span{&pkt, 1}), 0, 1);
-      writer.flush();
-      ASSERT_FALSE(writer.failed()) << writer.error();
+      LogFixtureBuilder log(
+          sess.file("hardware_node.tlog"), "hardware_node",
+          {MakeReg<hw::Packet>(2, "/hw/state/driver_station")});
+      log.Send(2, kStartNs + 500 * kMs,
+               EncodeDs(ds::kDsAttached | ds::kEnabled | ds::kTeleop));
+      log.Finish();
     }
-    Review review{Library(), 1u << 20};
+    Review review{Library(), kDefaultCacheBytes};
     const Response resp =
         review.Get("/review/modes_canon_sender/timeline.json", "");
-    std::filesystem::remove_all(dir);
     ASSERT_EQ(resp.status, 200) << resp.body;
     const json tl = json::parse(resp.body);
     EXPECT_EQ(tl["modes_dropped"], 0);
@@ -4558,22 +3674,19 @@ TEST_F(ReviewTest, TimelineModesFollowCanonicalStreamAndSkipNonCanonical) {
     EXPECT_EQ(tl["modes"][0]["start_ns"], std::to_string(kStartNs + 500 * kMs));
   }
 
-  // Subcase 2: Receiver-only path tie-break preserves alpha across restart.
   {
-    const std::string dir = Library() + "/modes_canon_receiver";
-    std::filesystem::create_directories(dir);
-    write_ds_messages(dir + "/beta.tlog", "beta",
+    const ScopedSession sess("modes_canon_receiver");
+    write_ds_messages(sess.file("beta.tlog"), "beta",
                       {{0, ds::kDsAttached | ds::kEStop},
                        {400, ds::kDsAttached | ds::kEnabled | ds::kTest}});
     write_ds_messages(
-        dir + "/alpha.tlog", "alpha",
+        sess.file("alpha.tlog"), "alpha",
         {{200, ds::kDsAttached | ds::kEnabled | ds::kAutonomous}});
-    write_ds_messages(dir + "/alpha.restart1.tlog", "alpha",
+    write_ds_messages(sess.file("alpha.restart1.tlog"), "alpha",
                       {{800, ds::kDsAttached | ds::kEnabled | ds::kTeleop}});
-    Review review{Library(), 1u << 20};
+    Review review{Library(), kDefaultCacheBytes};
     const Response resp =
         review.Get("/review/modes_canon_receiver/timeline.json", "");
-    std::filesystem::remove_all(dir);
     ASSERT_EQ(resp.status, 200) << resp.body;
     const json tl = json::parse(resp.body);
     EXPECT_EQ(tl["modes_dropped"], 0);
@@ -4588,57 +3701,36 @@ TEST_F(ReviewTest, TimelineModesFollowCanonicalStreamAndSkipNonCanonical) {
 // sibling s1 stays 200).
 // REQ-OPS-42
 TEST_F(ReviewTest, OverflowBitmapGeometricGrowthCompactionAndSessionCap) {
-  namespace tlog = talos::event::log;
-  using talos::event::Context;
-  using talos::event::MonotonicTime;
-  using talos::event::SourceKind;
-
   const std::string bfbs = ManyBoolsSchema("review_test.OneBool", "b", 1);
-  const auto make_reg = [&](std::uint16_t id) {
-    talos::event::Registration reg;
-    reg.id = id;
-    reg.kind = SourceKind::SENDER;
-    reg.name = "/ov" + std::to_string(id) + "/state";
-    reg.message_bytes = 1;
-    reg.schema = {"review_test.OneBool", 777, bfbs};
-    return reg;
+  const auto make_regs = [&](std::uint16_t first_id, std::uint16_t count) {
+    std::vector<Registration> regs;
+    regs.reserve(count);
+    for (std::uint16_t i = 0; i < count; ++i) {
+      const std::uint16_t id = static_cast<std::uint16_t>(first_id + i);
+      regs.push_back(MakeCustomReg(id, "/ov" + std::to_string(id) + "/state", 1,
+                                   {"review_test.OneBool", 777, bfbs}));
+    }
+    return regs;
   };
+  const std::array<std::byte, 1> one{std::byte{1}};
 
-  // Subcase 1: 130 overflow sources grow 1 -> 2 -> 4 words/cp during Open()
-  // and compact post-merge to 3 words/cp with exact reads.
   {
-    const std::string dir = Library() + "/overflow_compact";
-    std::filesystem::create_directories(dir);
+    const ScopedSession sess("overflow_compact");
     constexpr std::uint16_t kFirstId = 64;
     constexpr std::uint16_t kCount = 130;
-    std::vector<talos::event::Registration> regs;
-    regs.reserve(kCount);
-    for (std::uint16_t i = 0; i < kCount; ++i) {
-      regs.push_back(make_reg(static_cast<std::uint16_t>(kFirstId + i)));
-    }
     {
-      tlog::LogWriter writer{dir + "/compact.tlog", "compact",
-                             tlog::LogWriterOptions{65536, 1, false}, 1};
-      writer.start(regs, MonotonicTime::from_nanos(kStartNs));
-      const std::array<std::byte, 1> one{std::byte{1}};
-      std::uint64_t seq = 0;
+      LogFixtureBuilder log(sess.file("compact.tlog"), "compact",
+                            make_regs(kFirstId, kCount), kStartNs, 65536);
       for (std::uint16_t i = 0; i < kCount; ++i) {
-        Context ctx{};
-        ctx.dispatch_index = ++seq;
-        ctx.event_time = ctx.now = MonotonicTime::from_nanos(
-            kStartNs + std::int64_t{i % 10} * kSecond);
-        writer.send(ctx, static_cast<std::uint16_t>(kFirstId + i), one, 0, seq);
+        log.SendBytes(static_cast<std::uint16_t>(kFirstId + i),
+                      kStartNs + std::int64_t{i % 10} * kSecond, one);
       }
-      writer.flush();
-      ASSERT_FALSE(writer.failed()) << writer.error();
+      log.Finish();
     }
-    const auto session = Session::Open(dir);
+    const auto session = Session::Open(sess.dir());
     ASSERT_EQ(session->files().size(), 1u);
     EXPECT_EQ(session->files()[0].overflow_source_ids.size(), kCount);
     EXPECT_EQ(session->files()[0].overflow_words_per_cp, 3u);
-    // The overflow term of REQ-OPS-42: 8 B a log-file second per 64 sources
-    // from id 63 up (130 of them: 3 words) and 2 B per such source, beside
-    // the 24 B Checkpoint.
     EXPECT_EQ(session->index_bytes(),
               session->log_seconds() *
                       (sizeof(Checkpoint) + 3 * sizeof(std::uint64_t)) +
@@ -4649,11 +3741,8 @@ TEST_F(ReviewTest, OverflowBitmapGeometricGrowthCompactionAndSessionCap) {
     const auto series = session->ReadSeries(std::span{&*last_ref, 1}, kStartNs,
                                             kStartNs + 10 * kSecond, 1);
     EXPECT_EQ(series[0].count[0], 1u);
-    std::filesystem::remove_all(dir);
   }
 
-  // Subcase 2: 257 files x 32 KiB overflow_bits (> kMaxSessionOverflowBytes =
-  // 8 MiB) fails with HTTP 422 while sibling s1 stays 200.
   struct rlimit rl {};
   bool raised_limit = false;
   struct rlimit old_rl {};
@@ -4665,50 +3754,33 @@ TEST_F(ReviewTest, OverflowBitmapGeometricGrowthCompactionAndSessionCap) {
     }
   }
   if (rl.rlim_cur >= 320) {
-    const std::string dir = Library() + "/overflow_session_cap";
-    std::filesystem::create_directories(dir);
+    const ScopedSession sess("overflow_session_cap");
     constexpr std::uint16_t kFirstId = 64;
-    constexpr std::uint16_t kSources = 129;  // 4 words/cp during Open()
+    constexpr std::uint16_t kSources = 129;
     constexpr std::size_t kFiles =
         (kMaxSessionOverflowBytes / kMaxOverflowBytesPerFile) + 1;
     constexpr std::int64_t kCheckpoints = static_cast<std::int64_t>(
         kMaxOverflowBytesPerFile / (kMaxOverflowWordsPerCheckpoint * 8));
-    std::vector<talos::event::Registration> regs;
-    regs.reserve(kSources);
-    for (std::uint16_t i = 0; i < kSources; ++i) {
-      regs.push_back(make_reg(static_cast<std::uint16_t>(kFirstId + i)));
-    }
-    const std::array<std::byte, 1> one{std::byte{1}};
+    const auto regs = make_regs(kFirstId, kSources);
     for (std::size_t f = 0; f < kFiles; ++f) {
       const std::string proc = "p" + std::to_string(f);
-      tlog::LogWriter writer{dir + "/" + proc + ".tlog", proc,
-                             tlog::LogWriterOptions{65536, 1, false}, 1};
-      writer.start(regs, MonotonicTime::from_nanos(kStartNs));
-      std::uint64_t seq = 0;
+      LogFixtureBuilder log(sess.file(proc + ".tlog"), proc, regs, kStartNs,
+                            65536);
       for (std::uint16_t i = 0; i < kSources; ++i) {
-        Context ctx{};
-        ctx.dispatch_index = ++seq;
-        ctx.event_time = ctx.now = MonotonicTime::from_nanos(kStartNs);
-        writer.send(ctx, static_cast<std::uint16_t>(kFirstId + i), one, 0, seq);
+        log.SendBytes(static_cast<std::uint16_t>(kFirstId + i), kStartNs, one);
       }
       for (std::int64_t s = 1; s < kCheckpoints; ++s) {
-        Context ctx{};
-        ctx.dispatch_index = ++seq;
-        ctx.event_time = ctx.now =
-            MonotonicTime::from_nanos(kStartNs + s * kSecond);
-        writer.send(ctx, kFirstId, one, 0, seq);
+        log.SendBytes(kFirstId, kStartNs + s * kSecond, one);
       }
-      writer.flush();
-      ASSERT_FALSE(writer.failed()) << writer.error();
+      log.Finish();
     }
 
-    Review review{Library(), 1u << 20};
+    Review review{Library(), kDefaultCacheBytes};
     const Response resp =
         review.Get("/review/overflow_session_cap/bounds.json", "");
     EXPECT_EQ(resp.status, 422) << resp.body;
     EXPECT_NE(resp.body.find("overflow"), std::string::npos) << resp.body;
     EXPECT_EQ(review.Get("/review/s1/bounds.json", "").status, 200);
-    std::filesystem::remove_all(dir);
   }
   if (raised_limit) {
     (void)::setrlimit(RLIMIT_NOFILE, &old_rl);
@@ -4724,62 +3796,30 @@ TEST_F(ReviewTest, OverflowBitmapGeometricGrowthCompactionAndSessionCap) {
 // REQ-OPS-41, REQ-OPS-42
 TEST_F(ReviewTest,
        SnapshotHandlesInt64MinAndTieBreakAndClampsExtremeTimestamps) {
-  namespace tlog = talos::event::log;
-  using talos::event::Context;
-  using talos::event::MonotonicTime;
-  using talos::event::SourceKind;
-  using D = talos::Descriptor<review_test::Shot>;
+  const auto shot_reg = MakeReg<review_test::Shot>(1, "/shooter/state");
 
-  const auto make_shot_reg = [] {
-    talos::event::Registration reg;
-    reg.id = 1;
-    reg.kind = SourceKind::SENDER;
-    reg.name = "/shooter/state";
-    reg.message_bytes = sizeof(review_test::Shot);
-    reg.schema = {std::string{D::kName}, D::kHash,
-                  std::string{reinterpret_cast<const char*>(D::kBfbs.data()),
-                              D::kBfbs.size()}};
-    return reg;
-  };
-
-  // Subcase 1: publish_time_ns == INT64_MIN returned by Snapshot(INT64_MIN).
   {
-    const std::string dir = Library() + "/snap_int64_min";
-    std::filesystem::create_directories(dir);
+    const ScopedSession sess("snap_int64_min");
     {
-      tlog::LogWriter writer{dir + "/shooter.tlog", "shooter",
-                             tlog::LogWriterOptions{8192, 1, false}, 1};
-      writer.start({make_shot_reg()}, MonotonicTime::from_nanos(kStartNs));
-      const review_test::Shot shot{3.25, 7, review_test::Mode::IDLE, true, 1};
-      Context ctx{};
-      ctx.dispatch_index = 1;
-      ctx.event_time = MonotonicTime::from_nanos(kStartNs);
-      ctx.now = MonotonicTime::min();
-      writer.send(ctx, 1, std::as_bytes(std::span{&shot, 1}), 0, 1);
-      writer.flush();
-      ASSERT_FALSE(writer.failed()) << writer.error();
+      LogFixtureBuilder log(sess.file("shooter.tlog"), "shooter", {shot_reg},
+                            kStartNs, 8192);
+      log.SendAt(1, kStartNs, std::numeric_limits<std::int64_t>::min(),
+                 review_test::Shot{3.25, 7, review_test::Mode::IDLE, true, 1});
+      log.Finish();
     }
-    const auto session = Session::Open(dir);
+    const auto session = Session::Open(sess.dir());
     const auto snap =
         session->Snapshot(std::numeric_limits<std::int64_t>::min());
     const auto ref = session->Find("shooter/state/position_m");
     ASSERT_TRUE(ref.has_value());
-    const auto it =
-        std::find_if(snap.begin(), snap.end(), [&](const Sample& s) {
-          return s.channel.topic == ref->topic &&
-                 s.channel.channel == ref->channel;
-        });
-    ASSERT_NE(it, snap.end());
-    EXPECT_EQ(it->sample_ns, std::numeric_limits<std::int64_t>::min());
-    EXPECT_EQ(ValueOf(session->channel(*ref).kind, it->raw), 3.25);
-    std::filesystem::remove_all(dir);
+    const Sample* s = FindSample(snap, *ref);
+    ASSERT_NE(s, nullptr);
+    EXPECT_EQ(s->sample_ns, std::numeric_limits<std::int64_t>::min());
+    EXPECT_EQ(ValueOf(session->channel(*ref).kind, s->raw), 3.25);
   }
 
-  // Subcase 2: Equal publish_ns across two files -> later file wins (matches
-  // ReadSeries).
   {
-    const std::string dir = Library() + "/snap_tie_break";
-    std::filesystem::create_directories(dir);
+    const ScopedSession sess("snap_tie_break");
     const std::int64_t pub_ns = kStartNs + 100 * kMs;
     struct FileCase {
       const char* name;
@@ -4790,55 +3830,37 @@ TEST_F(ReviewTest,
              FileCase{"shooter.tlog", 1.5, kStartNs},
              FileCase{"shooter.restart1.tlog", 2.5, kStartNs + kSecond},
          }) {
-      tlog::LogWriter writer{dir + "/" + fc.name, "shooter",
-                             tlog::LogWriterOptions{8192, 1, false}, 1};
-      writer.start({make_shot_reg()}, MonotonicTime::from_nanos(fc.ev_ns));
-      const review_test::Shot shot{fc.val, 1, review_test::Mode::IDLE, true, 1};
-      Context ctx{};
-      ctx.dispatch_index = 1;
-      ctx.event_time = MonotonicTime::from_nanos(fc.ev_ns);
-      ctx.now = MonotonicTime::from_nanos(pub_ns);
-      writer.send(ctx, 1, std::as_bytes(std::span{&shot, 1}), 0, 1);
-      writer.flush();
-      ASSERT_FALSE(writer.failed()) << writer.error();
+      LogFixtureBuilder log(sess.file(fc.name), "shooter", {shot_reg}, fc.ev_ns,
+                            8192);
+      log.SendAt(
+          1, fc.ev_ns, pub_ns,
+          review_test::Shot{fc.val, 1, review_test::Mode::IDLE, true, 1});
+      log.Finish();
     }
-    const auto session = Session::Open(dir);
+    const auto session = Session::Open(sess.dir());
     const auto ref = session->Find("shooter/state/position_m");
     ASSERT_TRUE(ref.has_value());
     const auto series =
         session->ReadSeries(std::span{&*ref, 1}, pub_ns, pub_ns + kMs, 1);
     ASSERT_EQ(series[0].count[0], 2u);
     const auto snap = session->Snapshot(pub_ns);
-    const auto it =
-        std::find_if(snap.begin(), snap.end(), [&](const Sample& s) {
-          return s.channel.topic == ref->topic &&
-                 s.channel.channel == ref->channel;
-        });
-    ASSERT_NE(it, snap.end());
-    EXPECT_EQ(ValueOf(session->channel(*ref).kind, it->raw), series[0].last[0]);
-    EXPECT_EQ(ValueOf(session->channel(*ref).kind, it->raw), 2.5);
-    std::filesystem::remove_all(dir);
+    const Sample* s = FindSample(snap, *ref);
+    ASSERT_NE(s, nullptr);
+    EXPECT_EQ(ValueOf(session->channel(*ref).kind, s->raw), series[0].last[0]);
+    EXPECT_EQ(ValueOf(session->channel(*ref).kind, s->raw), 2.5);
   }
 
-  // Subcase 3: Extreme FileHeader timestamps + UINT64_MAX manifest fields clamp
-  // cleanly without signed overflow UB or negative wrap.
   {
-    const std::string dir = Library() + "/extreme_timestamps";
-    std::filesystem::create_directories(dir);
+    const ScopedSession sess("extreme_timestamps");
     {
-      tlog::LogWriter writer{dir + "/shooter.tlog", "shooter",
-                             tlog::LogWriterOptions{8192, 1, false}, 1};
-      writer.start({make_shot_reg()}, MonotonicTime::from_nanos(-1000));
-      const review_test::Shot shot{1.0, 1, review_test::Mode::IDLE, true, 1};
-      Context ctx{};
-      ctx.dispatch_index = 1;
-      ctx.event_time = ctx.now = MonotonicTime::from_nanos(kStartNs);
-      writer.send(ctx, 1, std::as_bytes(std::span{&shot, 1}), 0, 1);
-      writer.flush();
-      ASSERT_FALSE(writer.failed()) << writer.error();
+      LogFixtureBuilder log(sess.file("shooter.tlog"), "shooter", {shot_reg},
+                            -1000, 8192);
+      log.Send(1, kStartNs,
+               review_test::Shot{1.0, 1, review_test::Mode::IDLE, true, 1});
+      log.Finish();
     }
     {
-      std::fstream f{dir + "/shooter.tlog",
+      std::fstream f{sess.file("shooter.tlog"),
                      std::ios::in | std::ios::out | std::ios::binary};
       const std::int64_t wall = std::numeric_limits<std::int64_t>::max();
       f.seekp(offsetof(tlog::FileHeader, start_wall_ns));
@@ -4847,7 +3869,7 @@ TEST_F(ReviewTest,
     }
     {
       const std::uint64_t umax = std::numeric_limits<std::uint64_t>::max();
-      std::ofstream{dir + "/manifest.json"}
+      std::ofstream{sess.file("manifest.json")}
           << "{\n  \"session_id\": 1,\n  \"simulation\": true,\n"
           << "  \"start_wall_ns\": " << umax << ",\n"
           << "  \"end_wall_ns\": " << umax << ",\n"
@@ -4856,7 +3878,7 @@ TEST_F(ReviewTest,
              "\"reason\": \"stop\"}]}]\n}\n";
     }
 
-    Review review{Library(), 1u << 20};
+    Review review{Library(), kDefaultCacheBytes};
     const Response list_resp = review.Get("/review/sessions.json", "");
     ASSERT_EQ(list_resp.status, 200) << list_resp.body;
     bool found = false;
@@ -4883,7 +3905,6 @@ TEST_F(ReviewTest,
     ASSERT_EQ(tl["runs"].size(), 1u);
     EXPECT_EQ(tl["runs"][0]["start_ns"], "0");
     EXPECT_EQ(tl["runs"][0]["end_ns"], "0");
-    std::filesystem::remove_all(dir);
   }
 }
 

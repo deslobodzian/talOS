@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include "PhoenixBackend.h"
+#include "PhoenixTestSupport.h"
 #include "hardware/config.h"
 #include "hardware/gateway.h"
 #include "hardware/tuning.h"
@@ -11,6 +12,8 @@
 namespace {
 
 namespace hw = talos::hardware;
+using talos::rio::testing::MakeFxsMotorConfig;
+using talos::rio::testing::MakeMotorConfig;
 
 hw::Config TuningTestConfig() {
   hw::Config cfg;
@@ -19,21 +22,13 @@ hw::Config TuningTestConfig() {
   cfg.command_timeout_us = 100000;
   cfg.status_hz = 200;
 
-  hw::MotorConfig fx{};
-  fx.id = 1;
-  fx.name = "arm_fx";
-  fx.can_id = 57;
-  fx.controller = hw::ControllerKind::kTalonFX;
+  auto fx = MakeMotorConfig(1, "arm_fx", 57);
   fx.max_velocity_rps = 80.0;
   fx.slots[0].p = 1.0;
   cfg.motors.push_back(fx);
 
-  hw::MotorConfig fxs{};
-  fxs.id = 2;
-  fxs.name = "wrist_fxs";
-  fxs.can_id = 58;
-  fxs.controller = hw::ControllerKind::kTalonFXS;
-  fxs.motor_arrangement = hw::MotorArrangement::kMinionJst;
+  auto fxs =
+      MakeFxsMotorConfig(2, "wrist_fxs", 58, hw::MotorArrangement::kMinionJst);
   fxs.max_velocity_rps = 60.0;
   fxs.slots[1].p = 0.5;
   cfg.motors.push_back(fxs);
@@ -44,7 +39,7 @@ hw::Config TuningTestConfig() {
 // REQ-SAFE-21, REQ-SAFE-49
 TEST(PhoenixBackendTuning, AppliesSlotAndMotionMagicOnlyWhileDisabled) {
   const hw::Config cfg = TuningTestConfig();
-  PhoenixBackend backend(/*simulation=*/true);
+  PhoenixBackend backend(/*is_simulation=*/true);
   hw::Gateway gateway{cfg, backend, /*boot_id=*/77};
   gateway.Tick(/*now_us=*/5000, /*driver_station_enabled=*/false);
   const uint64_t initial_config_id = gateway.snapshot().config_id;

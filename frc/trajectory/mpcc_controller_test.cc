@@ -26,9 +26,12 @@
 #include "frc/trajectory/swerve_dynamics.h"
 #include "frc/trajectory/trajectory.h"
 #include "talOS/geometry/se2.h"
+#include "talOS/process/test_support.h"
 
 namespace frc::trajectory {
 namespace {
+
+using talos::testing::ThrowsContaining;
 
 struct SimResult {
   bool finished = false;
@@ -225,113 +228,58 @@ SimResult SimulateClosedLoop(const SpatialPath& path, const MpccConfig& config,
 // the offending field.
 // REQ-DEV-15
 TEST(MpccControllerTest, ValidatesConfigFields) {
-  {
+  const auto expect_bad_cfg = [](auto mutate, std::string_view field) {
     MpccConfig cfg;
-    cfg.dt_s = 0.0;
-    EXPECT_THROW(
-        {
-          try {
-            MpccController ctrl(cfg);
-          } catch (const std::invalid_argument& e) {
-            EXPECT_NE(std::string(e.what()).find("dt_s"), std::string::npos);
-            throw;
-          }
-        },
-        std::invalid_argument);
+    mutate(cfg);
+    EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+        [&] { (void)MpccController{cfg}; }, field));
+  };
+  expect_bad_cfg([](MpccConfig& c) { c.dt_s = 0.0; }, "dt_s");
+  expect_bad_cfg([](MpccConfig& c) { c.admm_rho = -1.0; }, "admm_rho");
+  expect_bad_cfg([](MpccConfig& c) { c.max_iterations = 0; }, "max_iterations");
+  expect_bad_cfg(
+      [](MpccConfig& c) { c.max_iterations = kMaxMpccIterations + 1; },
+      "max_iterations");
+  {
+    MpccConfig ok_cfg;
+    ok_cfg.max_iterations = kMaxMpccIterations;
+    EXPECT_NO_THROW(MpccController{ok_cfg});
+  }
+  for (const double bad_step :
+       {0.0, -0.05, 1.01, std::numeric_limits<double>::quiet_NaN(),
+        std::numeric_limits<double>::infinity()}) {
+    expect_bad_cfg([bad_step](MpccConfig& c) { c.max_step_s = bad_step; },
+                   "max_step_s");
   }
   {
-    MpccConfig cfg;
-    cfg.admm_rho = -1.0;
-    EXPECT_THROW(
-        {
-          try {
-            MpccController ctrl(cfg);
-          } catch (const std::invalid_argument& e) {
-            EXPECT_NE(std::string(e.what()).find("admm_rho"),
-                      std::string::npos);
-            throw;
-          }
-        },
-        std::invalid_argument);
-  }
-  {
-    MpccConfig cfg;
-    cfg.max_iterations = 0;
-    EXPECT_THROW(
-        {
-          try {
-            MpccController ctrl(cfg);
-          } catch (const std::invalid_argument& e) {
-            EXPECT_NE(std::string(e.what()).find("max_iterations"),
-                      std::string::npos);
-            throw;
-          }
-        },
-        std::invalid_argument);
-    cfg.max_iterations = kMaxMpccIterations + 1;
-    EXPECT_THROW(
-        {
-          try {
-            MpccController ctrl(cfg);
-          } catch (const std::invalid_argument& e) {
-            EXPECT_NE(std::string(e.what()).find("max_iterations"),
-                      std::string::npos);
-            throw;
-          }
-        },
-        std::invalid_argument);
-    cfg.max_iterations = kMaxMpccIterations;
-    EXPECT_NO_THROW(MpccController{cfg});
-  }
-  {
-    for (const double bad_step :
-         {0.0, -0.05, 1.01, std::numeric_limits<double>::quiet_NaN(),
-          std::numeric_limits<double>::infinity()}) {
-      MpccConfig cfg;
-      cfg.max_step_s = bad_step;
-      EXPECT_THROW(
-          {
-            try {
-              MpccController ctrl(cfg);
-            } catch (const std::invalid_argument& e) {
-              EXPECT_NE(std::string(e.what()).find("max_step_s"),
-                        std::string::npos);
-              throw;
-            }
-          },
-          std::invalid_argument);
-    }
     MpccConfig ok_cfg;
     ok_cfg.max_step_s = 1.0;
     EXPECT_NO_THROW(MpccController{ok_cfg});
   }
-  {
+  for (const double bad_margin :
+       {0.0, 1.05, std::numeric_limits<double>::quiet_NaN()}) {
     MpccConfig cfg;
-    cfg.dynamics_margin = 0.0;
-    EXPECT_THROW(MpccController{cfg}, std::invalid_argument);
-    cfg.dynamics_margin = 1.05;
-    EXPECT_THROW(MpccController{cfg}, std::invalid_argument);
-    cfg.dynamics_margin = std::numeric_limits<double>::quiet_NaN();
+    cfg.dynamics_margin = bad_margin;
     EXPECT_THROW(MpccController{cfg}, std::invalid_argument);
   }
-  {
+  for (const double bad_w : {-0.1, std::numeric_limits<double>::quiet_NaN()}) {
     MpccConfig cfg;
-    cfg.wheel_force_balance_weight = -0.1;
-    EXPECT_THROW(MpccController{cfg}, std::invalid_argument);
-    cfg.wheel_force_balance_weight = std::numeric_limits<double>::quiet_NaN();
+    cfg.wheel_force_balance_weight = bad_w;
     EXPECT_THROW(MpccController{cfg}, std::invalid_argument);
   }
   {
     SwerveDynamicModel dyn;
-    dyn.cg_height_m = -0.05;
-    EXPECT_THROW(dyn.Validate(), std::invalid_argument);
-    dyn.cg_height_m = std::numeric_limits<double>::quiet_NaN();
-    EXPECT_THROW(dyn.Validate(), std::invalid_argument);
+    for (const double bad_cg :
+         {-0.05, std::numeric_limits<double>::quiet_NaN()}) {
+      dyn.cg_height_m = bad_cg;
+      EXPECT_THROW(dyn.Validate(), std::invalid_argument);
+    }
     dyn.cg_height_m = 0.25;
-    dyn.battery.non_drive_current_a = -1.0;
-    EXPECT_THROW(dyn.Validate(), std::invalid_argument);
-    dyn.battery.non_drive_current_a = std::numeric_limits<double>::quiet_NaN();
-    EXPECT_THROW(dyn.Validate(), std::invalid_argument);
+    for (const double bad_i :
+         {-1.0, std::numeric_limits<double>::quiet_NaN()}) {
+      dyn.battery.non_drive_current_a = bad_i;
+      EXPECT_THROW(dyn.Validate(), std::invalid_argument);
+    }
   }
 }
 

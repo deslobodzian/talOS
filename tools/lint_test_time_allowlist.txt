@@ -20,8 +20,8 @@
 # test's subject.
 
 controller_processor/rio/src/test/cpp/ConfigStore_test.cpp clock 6 gradle: the config saver's real thread; steady_clock deadlines only bound a hang (TESTING.md §6.3)
-controller_processor/rio/src/test/cpp/PhoenixBackend_test.cpp clock 33 gradle: CTRE's Phoenix 6 simulator advances on the real clock; reads poll its status frames until a 10 s deadline that bounds a hang
-controller_processor/rio/src/test/cpp/PhoenixBackend_test.cpp sleep 10 gradle: CTRE's Phoenix 6 simulator advances on the real clock; reads are paced 10 ms apart as PumpReads paces them
+controller_processor/rio/src/test/cpp/PhoenixBackend_test.cpp clock 17 gradle: CTRE's Phoenix 6 simulator advances on the real clock; reads poll its status frames until a 10 s deadline that bounds a hang
+controller_processor/rio/src/test/cpp/PhoenixBackend_test.cpp sleep 4 gradle: CTRE's Phoenix 6 simulator advances on the real clock; reads are paced 10 ms apart as PumpReads paces them
 controller_processor/rio/src/test/cpp/RioLog_test.cpp clock 2 gradle: the logger's real thread held in a blocked write; the elapsed bound shows a burst of posts did not wait for it
 bench/main_processor/simulation/cpp_full_graph_sim_test.py clock 1 e2e: writes --schedule-start-file's time zero, read on the node clock (Poller::now) the real sim_gateway counts its schedules from (talOS/simulation/README.md)
 bench/main_processor/simulation/soak_test.py clock 3 integration: //bench/main_processor/simulation:soak_sigterm_test runs the soak's start-up in a real child process under a fake launcher until a real SIGTERM; as //bench/main_processor/simulation:soak_test (soak) it injects kills and stalls on the real clock (TESTING.md §2); time.time_ns between two node-clock reads maps the manifest's wall times onto the node clock

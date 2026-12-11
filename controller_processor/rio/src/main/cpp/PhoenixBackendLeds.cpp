@@ -90,7 +90,7 @@ void PhoenixBackend::ApplyLedRequest(std::size_t index,
   const auto& cfg = config_.leds[index];
   const hw::LedRequest req =
       CanonicalizeLedRequest(cfg, raw_request, IsUnavailable(cfg.id));
-  if (applied_leds_[index].has_value() && *applied_leds_[index] == req) {
+  if (applied_leds_[index] == req) {
     return;
   }
   auto& led = *leds_[index];
@@ -154,7 +154,7 @@ void PhoenixBackend::NeutralLeds() {
        i < leds_.size() && i < config_.leds.size() && i < applied_leds_.size();
        ++i) {
     const hw::LedRequest off_req{config_.leds[i].id};
-    if (applied_leds_[i].has_value() && *applied_leds_[i] == off_req) continue;
+    if (applied_leds_[i] == off_req) continue;
     const int full_end = kCandleOnboardLedCount +
                          static_cast<int>(config_.leds[i].led_count) - 1;
     if (SendLedOff(*leds_[i], full_end)) {

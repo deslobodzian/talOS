@@ -24,6 +24,7 @@
 #include "frc/trajectory/test_fixtures.h"
 #include "frc/trajectory/trajectory.h"
 #include "talOS/geometry/se2.h"
+#include "talOS/process/test_support.h"
 
 namespace frc::trajectory {
 namespace {
@@ -900,38 +901,27 @@ TEST(HolonomicFollowerTest, DerivativeOverflowDoesNotLatchAcrossZeroDt) {
 
 // Guards: bad configuration is refused at construction, naming the field.
 TEST(HolonomicFollowerTest, RejectsBadConfig) {
+  using talos::testing::ThrowsContaining;
   FollowerConfig negative_gain;
   negative_gain.heading.kp = -1;
-  try {
-    HolonomicFollower follower(negative_gain);
-    ADD_FAILURE() << "accepted a negative gain";
-  } catch (const std::invalid_argument& e) {
-    EXPECT_NE(std::string(e.what()).find("heading.kp"), std::string::npos);
-  }
+  EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+      [&] { (void)HolonomicFollower{negative_gain}; }, "heading.kp"));
   FollowerConfig zero_speed;
   zero_speed.max_linear_mps = 0;
-  EXPECT_THROW(static_cast<void>(HolonomicFollower{zero_speed}),
-               std::invalid_argument);
+  EXPECT_THROW((void)HolonomicFollower{zero_speed}, std::invalid_argument);
   FollowerConfig nan_tolerance;
   nan_tolerance.position_tolerance_m = std::numeric_limits<double>::quiet_NaN();
-  EXPECT_THROW(static_cast<void>(HolonomicFollower{nan_tolerance}),
-               std::invalid_argument);
+  EXPECT_THROW((void)HolonomicFollower{nan_tolerance}, std::invalid_argument);
   // An integral or derivative needs the step it may span.
   for (const PidGains& stateful : {PidGains{.ki = 0.5}, PidGains{.kd = 0.1}}) {
     FollowerConfig no_max_step;
     no_max_step.heading = stateful;
-    try {
-      HolonomicFollower follower(no_max_step);
-      ADD_FAILURE() << "accepted ki " << stateful.ki << ", kd " << stateful.kd
-                    << " without max_step_s";
-    } catch (const std::invalid_argument& e) {
-      EXPECT_NE(std::string(e.what()).find("max_step_s"), std::string::npos);
-    }
+    EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+        [&] { (void)HolonomicFollower{no_max_step}; }, "max_step_s"));
   }
   FollowerConfig infinite_step;
   infinite_step.max_step_s = std::numeric_limits<double>::infinity();
-  EXPECT_THROW(static_cast<void>(HolonomicFollower{infinite_step}),
-               std::invalid_argument);
+  EXPECT_THROW((void)HolonomicFollower{infinite_step}, std::invalid_argument);
 }
 
 // Guards: reset() returns every axis's controller state (integral and

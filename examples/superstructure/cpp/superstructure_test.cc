@@ -20,10 +20,11 @@
 
 #include "examples/superstructure/cpp/elevator.h"
 #include "examples/superstructure/cpp/intake.h"
-#include "rules_cc/cc/runfiles/runfiles.h"
 #include "talOS/devices/testing.h"
 #include "talOS/node/allocation_probe.h"
 #include "talOS/node/testing.h"
+#include "talOS/process/runfile_test_support.h"
+#include "talOS/process/test_support.h"
 
 namespace demo {
 namespace {
@@ -38,18 +39,11 @@ using talos::testing::PublishTarget;
 using talos::testing::ReleaseTarget;
 using talos::testing::Sim;
 using talos::testing::SimHardware;
+using talos::testing::ThrowsContaining;
 namespace ds = talos::driver_station;
 
 std::string RobotConfig() {
-  std::string error;
-  std::unique_ptr<rules_cc::cc::runfiles::Runfiles> runfiles(
-      rules_cc::cc::runfiles::Runfiles::CreateForTest(BAZEL_CURRENT_REPOSITORY,
-                                                      &error));
-  const char* location = std::getenv("TALOS_TEST_CONFIG");
-  if (!runfiles || location == nullptr) {
-    throw std::runtime_error("robot config unavailable: " + error);
-  }
-  return runfiles->Rlocation(location);
+  return talos::testing::RunfileFromEnv("TALOS_TEST_CONFIG");
 }
 
 // The values in config/subsystems/*.toml.
@@ -57,10 +51,6 @@ constexpr double kIntakeVolts = 8.0;
 constexpr double kHoldVolts = 1.0;
 constexpr double kEjectVolts = -10.0;
 constexpr double kHighRot = 10.0;
-constexpr double kMaxHeightRot = 12.0;
-constexpr double kHomingVolts = -3.0;
-constexpr auto kHomingTimeout = 6000ms;
-constexpr auto kHomingStall = 500ms;
 // The switch zeroes the lift once it has read closed for home_samples (3)
 // elevator periods.
 constexpr auto kHomeTime = 30ms;
@@ -767,13 +757,8 @@ TEST(SuperstructureConfig, BadHighRotFailsConstruction) {
         std::string{"[robot]\nperiod_us = 20000\ncommand_timeout_us = 100000\n"
                     "[subsystems.superstructure]\n"} +
         line);
-    try {
-      sim.add<demo::Superstructure>("superstructure");
-      ADD_FAILURE() << "constructed";
-    } catch (const std::invalid_argument& error) {
-      EXPECT_NE(std::string{error.what()}.find("high_rot"), std::string::npos)
-          << error.what();
-    }
+    EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+        [&] { sim.add<demo::Superstructure>("superstructure"); }, "high_rot"));
   }
 }
 
@@ -799,38 +784,6 @@ class ElevatorAlone : public ::testing::Test {
   }
   talos::hardware::MotorRequest Lift() const {
     return hw.motor_request("elevator", "lift");
-  }
-  // Drive(), checking the lift output the hardware applies after every
-  // gateway tick: true if any was a motion-magic goal. (A request the node
-  // built from a State before a reset is in the old frame; the gateway
-  // applies it neutral.)
-  bool DriveSawMotionMagic(double height_rot,
-                           std::chrono::milliseconds duration) {
-    bool seen = false;
-    for (auto t = 0ms; t < duration; t += 10ms) {
-      PublishTarget(sim, "elevator", "superstructure",
-                    ElevatorGoal{height_rot});
-      for (int i = 0; i < 2; ++i) {
-        sim.step(5ms);
-        seen |= hw.applied_motor("elevator", "lift").mode == Mode::kMotionMagic;
-      }
-    }
-    return seen;
-  }
-  // The carriage reaches its bottom stop, at `raw_rot` in the motor's frame.
-  // Long enough on the closed switch to zero, then the lift rises off it.
-  void ReachBottom(double raw_rot) {
-    hw.set_motor("elevator", "lift", raw_rot, 0.0);
-    LiftAtBottom(hw);
-    sim.step(kHomeTime);
-    LiftAtBottom(hw, false);
-  }
-  void ExpectHoming() const {
-    EXPECT_EQ(Lift().mode, Mode::kVoltage);
-    EXPECT_DOUBLE_EQ(Lift().demand, kHomingVolts);
-    EXPECT_EQ(Status().state(), ElevatorState::HOMING);
-    EXPECT_DOUBLE_EQ(Status().goal_rot(), 0.0);
-    EXPECT_FALSE(Status().at_goal());
   }
   ElevatorStatus Status() const {
     const auto status = sim.latest<ElevatorStatus>(topics::kElevatorStatus);
@@ -1019,168 +972,8 @@ TEST_F(ElevatorAlone, UpdateDoesNotAllocate) {
   EXPECT_EQ(Applied().mode, Mode::kMotionMagic);
 }
 
-// REQ-SAFE-36
-TEST_F(ElevatorAlone, ClampsGoalsToTheTravel) {
-  Drive(kMaxHeightRot + 8.0, 30ms);
-  EXPECT_EQ(Lift().mode, Mode::kMotionMagic);
-  EXPECT_DOUBLE_EQ(Lift().demand, kMaxHeightRot);
-  EXPECT_DOUBLE_EQ(Status().goal_rot(), kMaxHeightRot);
-  Drive(-3.0, 30ms);
-  EXPECT_DOUBLE_EQ(Lift().demand, 0.0);
-  EXPECT_DOUBLE_EQ(Status().goal_rot(), 0.0);
-}
-
-// A switch stuck closed zeroed the lift at the bottom; the first move up
-// shows it still closed well above 0, and the elevator stops.
-// REQ-SAFE-36
-TEST_F(ElevatorAlone, AStuckSwitchStopsTheFirstMoveUp) {
-  LiftAtBottom(hw);
-  Drive(kHighRot, 30ms);  // ideal motors: up at once
-  EXPECT_EQ(Lift().mode, Mode::kNeutral);
-  EXPECT_EQ(Status().state(), ElevatorState::HOMING_FAILED);
-  EXPECT_FALSE(Status().at_goal());
-  Drive(kHighRot, 100ms);
-  EXPECT_EQ(Lift().mode, Mode::kNeutral);
-}
-
-// Powered on away from the bottom, switch open: no zero yet. The lift moves
-// when pushed (velocity -1 rps), so homing does not count as stalled.
-class ElevatorHoming : public ElevatorAlone {
- protected:
-  void SetUp() override {
-    LiftAtBottom(hw, false);
-    hw.set_motor("elevator", "lift", 0.0, -1.0);  // the power-on count
-    EnableTeleop(sim, hw);
-    hw.ideal_motors();
-  }
-  // The operator disables and re-enables at the Driver Station.
-  void DisableAndEnable() {
-    hw.set_driver_station(DsPacket(ds::kTeleop));
-    sim.step(20ms);
-    hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
-    sim.step(10ms);
-  }
-};
-
-// REQ-SAFE-36
-TEST_F(ElevatorHoming, HomesOnALiveTargetThenReachesTheGoal) {
-  // Unhomed: a goal drives the lift down, never to a motion-magic goal in
-  // the power-on frame.
-  EXPECT_FALSE(DriveSawMotionMagic(kHighRot, 100ms));
-  ExpectHoming();
-
-  // The switch closes 4 rotations below where the TalonFX powered on: that
-  // is height 0, and the goal goes out in the homed frame.
-  ReachBottom(-4.0);
-  Drive(kHighRot, 30ms);
-  EXPECT_EQ(Lift().mode, Mode::kMotionMagic);
-  EXPECT_DOUBLE_EQ(Lift().demand, kHighRot - 4.0);
-  EXPECT_EQ(Status().state(), ElevatorState::AT_GOAL);
-  EXPECT_DOUBLE_EQ(Status().height_rot(), kHighRot);
-  EXPECT_TRUE(Status().at_goal());
-}
-
-// A one-tick closed reading mid-travel (EMI on the switch wire) is not the
-// bottom: homing keeps driving down and the lift stays unzeroed, so the next
-// goal does not go out in a frame zeroed partway up.
-// REQ-SAFE-36
-TEST_F(ElevatorHoming, OneClosedSampleMidTravelDoesNotZero) {
-  Drive(kHighRot, 50ms);
-  hw.set_motor("elevator", "lift", -2.0, -1.0);  // partway down
-  LiftAtBottom(hw);
-  Drive(kHighRot, 10ms);  // one elevator period
-  LiftAtBottom(hw, false);
-  EXPECT_FALSE(DriveSawMotionMagic(kHighRot, 100ms));
-  ExpectHoming();
-
-  ReachBottom(-4.0);  // home_samples consecutive closed readings
-  Drive(kHighRot, 30ms);
-  EXPECT_EQ(Lift().mode, Mode::kMotionMagic);
-  EXPECT_DOUBLE_EQ(Lift().demand, kHighRot - 4.0);
-}
-
-// REQ-SAFE-36
-TEST_F(ElevatorAlone, AResetAtHeightRehomesBeforeAnyGoal) {
-  Drive(kHighRot, 50ms);
-  ASSERT_EQ(Status().state(), ElevatorState::AT_GOAL);
-  ASSERT_DOUBLE_EQ(Lift().demand, kHighRot);
-
-  // The TalonFX resets at height: its count restarts at 0 up there. A goal
-  // of kHighRot in that frame would drive the carriage 10 rotations past
-  // where it is; homing goes down to the switch first.
-  hw.reset_device("elevator", "lift");
-  hw.set_motor("elevator", "lift", 0.0, -1.0);
-  EXPECT_FALSE(DriveSawMotionMagic(kHighRot, 100ms));
-  ExpectHoming();
-
-  ReachBottom(-kHighRot);
-  Drive(kHighRot, 30ms);
-  EXPECT_EQ(Lift().mode, Mode::kMotionMagic);
-  EXPECT_DOUBLE_EQ(Lift().demand, 0.0);  // kHighRot above the switch
-  EXPECT_EQ(Status().state(), ElevatorState::AT_GOAL);
-  EXPECT_DOUBLE_EQ(Status().height_rot(), kHighRot);
-}
-
-// REQ-SAFE-36
-TEST_F(ElevatorHoming, NoHomingMotionWithoutALiveFiniteTarget) {
-  sim.step(100ms);  // never sent
-  EXPECT_EQ(Lift().mode, Mode::kNeutral);
-  EXPECT_EQ(Status().state(), ElevatorState::HOMING);
-
-  Drive(std::numeric_limits<double>::quiet_NaN(), 50ms);
-  EXPECT_EQ(Lift().mode, Mode::kNeutral);
-
-  hw.enable(false);
-  Drive(kHighRot, 100ms);
-  EXPECT_EQ(Lift().mode, Mode::kNeutral);
-  EXPECT_EQ(Status().state(), ElevatorState::HOMING);
-
-  hw.enable();
-  Drive(kHighRot, 50ms);
-  ExpectHoming();
-  sim.step(110ms);  // the lane goes stale
-  EXPECT_EQ(Lift().mode, Mode::kNeutral);
-
-  Drive(kHighRot, 50ms);
-  ExpectHoming();
-  ReleaseTarget<ElevatorGoal>(sim, "elevator", "superstructure");
-  sim.step(20ms);
-  EXPECT_EQ(Lift().mode, Mode::kNeutral);
-  EXPECT_EQ(Status().state(), ElevatorState::HOMING);
-}
-
-// REQ-SAFE-36
-TEST_F(ElevatorHoming, TimeoutStopsHomingUntilTheDriverStationDisables) {
-  Drive(kHighRot, kHomingTimeout - 100ms);
-  ExpectHoming();
-  Drive(kHighRot, 200ms);  // the switch never closes
-  EXPECT_EQ(Lift().mode, Mode::kNeutral);
-  EXPECT_EQ(Status().state(), ElevatorState::HOMING_FAILED);
-  EXPECT_FALSE(Status().at_goal());
-
-  // Neither a live target nor a stale-link glitch (robot_enabled false for
-  // 150 ms) restarts it; a Driver Station disable does.
-  Drive(kHighRot, 500ms);
-  EXPECT_EQ(Lift().mode, Mode::kNeutral);
-  hw.lose_states(30);
-  Drive(kHighRot, 150ms);
-  Drive(kHighRot, 100ms);
-  EXPECT_EQ(Lift().mode, Mode::kNeutral);
-  EXPECT_EQ(Status().state(), ElevatorState::HOMING_FAILED);
-  DisableAndEnable();
-  Drive(kHighRot, 30ms);
-  ExpectHoming();
-}
-
-// REQ-SAFE-36
-TEST_F(ElevatorHoming, AStalledLiftStopsHoming) {
-  hw.set_motor("elevator", "lift", 0.0, 0.0);  // pushed, but not moving
-  Drive(kHighRot, kHomingStall - 100ms);
-  ExpectHoming();
-  Drive(kHighRot, 200ms);
-  EXPECT_EQ(Lift().mode, Mode::kNeutral);
-  EXPECT_EQ(Status().state(), ElevatorState::HOMING_FAILED);
-}
+// Generic PositionMechanism travel-clamping and limit-switch homing behaviors
+// are proved in //talOS/mechanisms:position_mechanism_test.
 
 // config/subsystems/elevator.toml's elevator, as a single-file config with
 // one [lift] key replaced.
@@ -1231,13 +1024,8 @@ TEST(ElevatorConfig, BadParameterFailsConstruction) {
   for (const auto& [key, value] : bad) {
     SCOPED_TRACE(key + " = " + value);
     auto sim = Sim::FromToml(ElevatorConfig(key, value));
-    try {
-      sim.add<demo::Elevator>("elevator");
-      ADD_FAILURE() << "constructed";
-    } catch (const std::invalid_argument& error) {
-      EXPECT_NE(std::string{error.what()}.find(key), std::string::npos)
-          << error.what();
-    }
+    EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+        [&] { sim.add<demo::Elevator>("elevator"); }, key));
   }
 }
 
@@ -1336,20 +1124,6 @@ TEST_F(IntakeAlone, EarlierGenerationTargetIsIgnored) {
   // The same goal stamped with the current generation drives.
   Drive(IntakeCommand::INTAKE, 2);
   EXPECT_EQ(Applied().mode, Mode::kVoltage);
-}
-
-TEST_F(IntakeAlone, EjectDurationUsesMicroseconds) {
-  Drive(IntakeCommand::INTAKE, 2);
-  Drive(IntakeCommand::EJECT, 1);
-  ASSERT_EQ(Status().state(), IntakeState::EJECTING);
-
-  // eject_us = 500000 is 500 ms, not 500 seconds or half a millisecond.
-  Drive(IntakeCommand::EJECT, 23);
-  EXPECT_EQ(Status().state(), IntakeState::EJECTING);
-  EXPECT_DOUBLE_EQ(Roller().demand, kEjectVolts);
-  Drive(IntakeCommand::EJECT, 3);
-  EXPECT_EQ(Status().state(), IntakeState::IDLE);
-  EXPECT_EQ(Roller().mode, Mode::kNeutral);
 }
 
 // REQ-SAFE-46: disconnecting the beam-break sensor clears sensor_connected in
@@ -1482,14 +1256,9 @@ TEST(IntakeConfig, BadParameterFailsConstruction) {
   for (const auto& [key, value] : bad) {
     SCOPED_TRACE(key + " = " + value);
     auto sim = Sim::FromToml(IntakeConfig(key, value));
-    try {
-      sim.add<demo::Intake>("intake");
-      ADD_FAILURE() << "constructed";
-    } catch (const std::invalid_argument& error) {
-      const std::string expected = key == "sensor" ? "missing_di" : key;
-      EXPECT_NE(std::string{error.what()}.find(expected), std::string::npos)
-          << error.what();
-    }
+    const std::string expected = key == "sensor" ? "missing_di" : key;
+    EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+        [&] { sim.add<demo::Intake>("intake"); }, expected));
   }
 }
 

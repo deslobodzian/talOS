@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bridge_client import assert_http_status, bound_port, stop
+from bridge_client import assert_http_status, bridge_binaries, running_bridge
 
 # Bounds only a hang: a refused listen ends the bridge in milliseconds.
 HANG_S = 20
@@ -47,6 +47,22 @@ def held_loopback_port():
 
 
 class Listen(unittest.TestCase):
+    def assert_refuses_held_port(self, holder, port, topic_prefix, label):
+        with holder, tempfile.TemporaryDirectory() as webroot:
+            bridge = subprocess.Popen(
+                [str(bridge_binaries() / "studio_bridge"),
+                 f"/test/telemetry/{topic_prefix}{os.getpid()}", str(port), webroot],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                out, err = bridge.communicate(timeout=HANG_S)
+            except subprocess.TimeoutExpired:
+                bridge.kill()
+                out, err = bridge.communicate()
+                self.fail(f"bridge listened on {label} port {port}: {out!r}")
+            self.assertNotEqual(bridge.returncode, 0, out)
+            self.assertNotIn("listening", out)
+            self.assertIn(f"cannot listen on port {port}", err)
+
     # REQ-OPS-34
     def test_a_port_another_listener_holds_is_refused(self):
         """uSockets sets SO_REUSEPORT on a listener unless told
@@ -55,22 +71,8 @@ class Listen(unittest.TestCase):
         and the kernel split /drive connections between two sessions. The
         bridge now listens exclusively: its listen fails, it exits nonzero
         and names the port, and the launcher's restart bound ends it."""
-        workspace = Path(os.environ["TEST_SRCDIR"]) / os.environ.get("TEST_WORKSPACE", "_main")
         holder, port = held_port()
-        with holder, tempfile.TemporaryDirectory() as webroot:
-            bridge = subprocess.Popen(
-                [str(workspace / "studio/bridge/studio_bridge"),
-                 f"/test/telemetry/l{os.getpid()}", str(port), webroot],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            try:
-                out, err = bridge.communicate(timeout=HANG_S)
-            except subprocess.TimeoutExpired:
-                bridge.kill()
-                out, err = bridge.communicate()
-                self.fail(f"bridge listened on held port {port}: {out!r}")
-            self.assertNotEqual(bridge.returncode, 0, out)
-            self.assertNotIn("listening", out)
-            self.assertIn(f"cannot listen on port {port}", err)
+        self.assert_refuses_held_port(holder, port, "l", "held")
 
     # REQ-OPS-34
     def test_a_port_held_on_loopback_is_refused(self):
@@ -82,29 +84,14 @@ class Listen(unittest.TestCase):
         bridge. Refusing loopback-held ports enforces exclusive ownership on
         both Linux and macOS.
         """
-        workspace = Path(os.environ["TEST_SRCDIR"]) / os.environ.get("TEST_WORKSPACE", "_main")
         holder, port = held_loopback_port()
-        with holder, tempfile.TemporaryDirectory() as webroot:
-            bridge = subprocess.Popen(
-                [str(workspace / "studio/bridge/studio_bridge"),
-                 f"/test/telemetry/lb{os.getpid()}", str(port), webroot],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            try:
-                out, err = bridge.communicate(timeout=HANG_S)
-            except subprocess.TimeoutExpired:
-                bridge.kill()
-                out, err = bridge.communicate()
-                self.fail(f"bridge listened on loopback-held port {port}: {out!r}")
-            self.assertNotEqual(bridge.returncode, 0, out)
-            self.assertNotIn("listening", out)
-            self.assertIn(f"cannot listen on port {port}", err)
+        self.assert_refuses_held_port(holder, port, "lb", "loopback-held")
 
     # REQ-OPS-34
     def test_loopback_bound_bridge_blocks_reuseaddr_hijack(self):
         """With --host 127.0.0.1 on port 0, no competing 127.0.0.1 SO_REUSEADDR
         listener can bind the same port and hijack loopback requests."""
-        workspace = Path(os.environ["TEST_SRCDIR"]) / os.environ.get("TEST_WORKSPACE", "_main")
-        bridge_bin = str(workspace / "studio/bridge/studio_bridge")
+        bridge_bin = str(bridge_binaries() / "studio_bridge")
         topic = f"/test/telemetry/lh{os.getpid()}"
         with tempfile.TemporaryDirectory() as webroot:
             # Empty --host is rejected with exit status 2.
@@ -113,27 +100,15 @@ class Listen(unittest.TestCase):
                 capture_output=True, text=True, timeout=HANG_S)
             self.assertEqual(bad.returncode, 2, bad.stderr)
 
-            bridge = subprocess.Popen(
-                [bridge_bin, topic, "0", webroot, "--host", "127.0.0.1"],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            try:
-                port = bound_port(bridge)
-                hijacker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                try:
+            with running_bridge(topic, webroot) as (bridge, port, base_url):
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as hijacker:
                     hijacker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                     with self.assertRaises(OSError) as conflict:
                         hijacker.bind(("127.0.0.1", port))
                     self.assertEqual(conflict.exception.errno, errno.EADDRINUSE,
                                      conflict.exception)
-                finally:
-                    hijacker.close()
-                assert_http_status(
-                    self, f"http://127.0.0.1:{port}/drive/layout.json", 404, port)
-            finally:
-                stop([bridge])
-                if bridge.stderr:
-                    bridge.stderr.close()
-                self.assertEqual(bridge.returncode, 0)
+                assert_http_status(self, f"{base_url}/drive/layout.json", 404, port)
+            self.assertEqual(bridge.returncode, 0)
 
 
 if __name__ == "__main__":
