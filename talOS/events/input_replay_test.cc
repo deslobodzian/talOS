@@ -2210,7 +2210,7 @@ TEST(InputReplay, DamagedStretchClosesAcrossContiguousSegmentBoundary) {
                                 .sequence = 1},
                         {});
         for (int i = 3; i <= 4; ++i) {
-          WriteSensorReceipt(writer, static_cast<std::uint64_t>(i + 1),
+          WriteSensorReceipt(writer, static_cast<std::uint64_t>(i) + 1,
                              kDrain + std::chrono::microseconds{5 * i},
                              kOrigin + std::chrono::milliseconds{i},
                              static_cast<std::uint64_t>(i - 1), i);
@@ -2256,7 +2256,7 @@ TEST(InputReplay, DamagedStretchClosesAcrossContiguousSegmentBoundary) {
                               .sequence = 1},
                       {});
       for (int i = 3; i <= 4; ++i) {
-        WriteTickAndSend(writer, static_cast<std::uint64_t>(i + 1),
+        WriteTickAndSend(writer, static_cast<std::uint64_t>(i) + 1,
                          kOrigin + std::chrono::milliseconds{i},
                          static_cast<std::uint64_t>(i - 1), i);
       }
@@ -2484,7 +2484,7 @@ TEST(InputReplay, FailClosedOnConflictingOrNonMonotonicSequences) {
       writer.start(ManifestOf<SensorWriter>(s.dir + "/unused.tlog"), kOrigin);
       const std::uint64_t seqs[] = {0, 1, 0};
       for (int i = 0; i < 3; ++i) {
-        WriteTickAndSend(writer, static_cast<std::uint64_t>(i + 1),
+        WriteTickAndSend(writer, static_cast<std::uint64_t>(i) + 1,
                          kOrigin + std::chrono::milliseconds{i + 1}, seqs[i],
                          i + 1);
       }
@@ -2504,7 +2504,7 @@ TEST(InputReplay, FailClosedOnConflictingOrNonMonotonicSequences) {
       writer.start(ManifestOf<SensorWatcher>(s.dir + "/unused.tlog"), kOrigin);
       const std::uint64_t seqs[] = {0, 1, 0};
       for (int i = 0; i < 3; ++i) {
-        WriteSensorReceipt(writer, static_cast<std::uint64_t>(i + 1),
+        WriteSensorReceipt(writer, static_cast<std::uint64_t>(i) + 1,
                            kDrain + std::chrono::microseconds{5 * (i + 1)},
                            kOrigin + std::chrono::milliseconds{i + 1}, seqs[i],
                            i + 1);

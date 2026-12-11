@@ -22,6 +22,8 @@ exports_files([
     "config_directory_check.sh",
     # The runner talos_graph_test and talos_sim run.
     "launcher_runner.py",
+    # The wrapper talos_field_glb_parity_test runs.
+    "run_field_glb_parity_test.py",
     # The check talos_sim_test runs.
     "sim_check.py",
 ])

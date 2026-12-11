@@ -212,6 +212,7 @@ def _standalone_plugin_rule_sources():
         "robot_model_sync_test": ("@talos//talOS/build:robot_model.bzl",),
         "sh_binary": (None, "@rules_shell//shell:sh_binary.bzl"),
         "sh_test": (None, "@rules_shell//shell:sh_test.bzl"),
+        "talos_field_glb_parity_test": ("@talos//talOS/build:mujoco.bzl",),
         "talos_mujoco_gateway": ("@talos//talOS/build:mujoco.bzl",),
         "test_suite": (None,),
     }

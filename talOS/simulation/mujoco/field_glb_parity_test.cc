@@ -132,13 +132,19 @@ Affine NodeTransform(const nlohmann::json& node) {
 }
 
 std::string Runfile(const char* variable) {
+  const char* path = std::getenv(variable);
+  if (path == nullptr || path[0] == '\0') {
+    throw std::runtime_error(std::string{"runfiles: "} + variable + " unset");
+  }
+  if (path[0] == '/') {
+    return std::string{path};
+  }
   std::string error;
   std::unique_ptr<rules_cc::cc::runfiles::Runfiles> runfiles(
       rules_cc::cc::runfiles::Runfiles::CreateForTest(BAZEL_CURRENT_REPOSITORY,
                                                       &error));
-  const char* path = std::getenv(variable);
-  if (!runfiles || path == nullptr) {
-    throw std::runtime_error("runfiles: " + error + ", " + variable + " unset");
+  if (!runfiles) {
+    throw std::runtime_error("runfiles: " + error);
   }
   return runfiles->Rlocation(path);
 }

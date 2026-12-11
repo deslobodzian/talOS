@@ -4,11 +4,15 @@ See talOS/simulation/mujoco/README.md for the plugin contract.
 """
 
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("@rules_python//python:defs.bzl", "py_test")
 
 _GATEWAY_ENTRY = Label("//talOS/simulation/mujoco:gateway_entry.cc")
 _GATEWAY_RUNNER = Label("//talOS/simulation/mujoco:gateway_runner")
 _NO_GAME_RULES = Label("//talOS/simulation/mujoco:no_game_rules")
 _RUNFILES = Label("@rules_cc//cc/runfiles")
+_FIELD_GLB_PARITY_RUNNER = Label("//talOS/simulation/mujoco:field_glb_parity_test_runner")
+_FIELD_GLB_PARITY_SCRIPT = Label("//talOS/build:run_field_glb_parity_test.py")
+_PY_RUNFILES = Label("@rules_python//python/runfiles")
 
 def _unique_labels(items):
     seen = {}
@@ -91,5 +95,33 @@ def talos_mujoco_gateway(
         data = all_data,
         local_defines = local_defines,
         deps = deps,
+        **kwargs
+    )
+
+def talos_field_glb_parity_test(name, glb, xml, size = "small", **kwargs):
+    """Verifies a generated field GLB against its compiled MuJoCo field MJCF.
+
+    Args:
+      name: test target name.
+      glb: field glTF binary target (e.g. `:field.glb`).
+      xml: field MuJoCo XML target (e.g. `:field.xml`).
+      size: Bazel test size (default `"small"`).
+      **kwargs: forwarded to `py_test`.
+    """
+    env = dict(kwargs.pop("env", {}))
+    env.update({
+        "FIELD_GLB": "$(rlocationpath %s)" % glb,
+        "FIELD_XML": "$(rlocationpath %s)" % xml,
+        "PARITY_RUNNER": "$(rlocationpath %s)" % _FIELD_GLB_PARITY_RUNNER,
+    })
+    py_test(
+        name = name,
+        size = size,
+        srcs = [_FIELD_GLB_PARITY_SCRIPT],
+        main = _FIELD_GLB_PARITY_SCRIPT,
+        data = [glb, xml, _FIELD_GLB_PARITY_RUNNER],
+        env = env,
+        legacy_create_init = False,
+        deps = [_PY_RUNFILES],
         **kwargs
     )

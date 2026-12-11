@@ -1,3 +1,4 @@
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_python//python:defs.bzl", "py_test")
@@ -5,25 +6,20 @@ load("//talOS/build:mujoco.bzl", "talos_mujoco_gateway")
 
 # Compiled in the caller binary of talos_mujoco_gateway so that
 # BAZEL_CURRENT_REPOSITORY resolves the caller's Bzlmod repository.
-# field_glb_parity_test.cc is likewise compiled in each field package's cc_test
-# so BAZEL_CURRENT_REPOSITORY resolves that package's FIELD_GLB / FIELD_XML.
 exports_files(
-    [
-        "field_glb_parity_test.cc",
-        "gateway_entry.cc",
-    ],
+    ["gateway_entry.cc"],
     visibility = ["//visibility:public"],
 )
 
-# Keeps field_glb_parity_test.cc compiled and in compile_commands.json for
-# clang-tidy while remaining strictly confined to this package.
-cc_library(
-    name = "field_glb_parity_test_compile_check",
+# Standalone gtest runner invoked by `talos_field_glb_parity_test`
+# (//talOS/build:mujoco.bzl); keeps @mujoco strictly confined to this package.
+cc_binary(
+    name = "field_glb_parity_test_runner",
     testonly = True,
     srcs = ["field_glb_parity_test.cc"],
-    visibility = ["//visibility:private"],
+    visibility = ["//visibility:public"],
     deps = [
-        "@googletest//:gtest",
+        "@googletest//:gtest_main",
         "@mujoco",
         "@nlohmann_json//:json",
         "@rules_cc//cc/runfiles",

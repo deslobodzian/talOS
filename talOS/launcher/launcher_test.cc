@@ -261,11 +261,11 @@ struct SessionEnv {
 
 std::optional<SessionDirectoryLock> CreateDirLock(
     const std::filesystem::path& dir, std::error_code& error,
-    FlockFunction lock = nullptr) {
+    const FlockFunction& lock = nullptr) {
   const auto mkdir = [](const std::filesystem::path& p, std::error_code& ec) {
     std::filesystem::create_directories(p, ec);
   };
-  return lock ? SessionDirectoryLock::Create(dir, mkdir, error, std::move(lock))
+  return lock ? SessionDirectoryLock::Create(dir, mkdir, error, lock)
               : SessionDirectoryLock::Create(dir, mkdir, error);
 }
 
