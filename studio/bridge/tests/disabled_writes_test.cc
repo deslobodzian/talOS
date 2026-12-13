@@ -736,8 +736,8 @@ TEST(DisabledWritesManagerTest, OptInValidationStatusPatchAndSaveLifecycle) {
       .kind = talos::event::SourceKind::WATCHER,
       .name = std::string{::tuning::topics::kParamCommand},
   });
-  mgr.ObserveRegistryNodes(std::span<const talos::introspect::NodeSnapshot>{
-      &arm_node, 1});
+  const std::vector<talos::introspect::NodeSnapshot> arm_nodes{arm_node};
+  mgr.ObserveRegistryNodes(arm_nodes);
 
   // Param apply + reset clears dirty.
   const auto apply_param = mgr.HandlePostTuningApply(
@@ -1051,13 +1051,10 @@ wheelbase_m = 0.6
 
   // Without any observed listener, every param fails closed
   // (live_tunable=false) and /api/tuning/apply is refused with 400.
-  const auto phantom = mgr.HandlePostTuningApply(
-      json{{"kind", "param"},
-           {"subsystem", "drivetrain"},
-           {"key", "wheelbase_m"},
-           {"value", 0.7}}
-          .dump(),
-      kBaseTimeNs + 1000);
+  const std::string phantom_body =
+      R"({"kind":"param","subsystem":"drivetrain","key":"wheelbase_m","value":0.7})";
+  const auto phantom =
+      mgr.HandlePostTuningApply(phantom_body, kBaseTimeNs + 1000);
   EXPECT_EQ(phantom.status, 400) << phantom.body;
   EXPECT_NE(phantom.body.find("not live-tunable"), std::string::npos);
 
@@ -1130,33 +1127,22 @@ wheelbase_m = 0.6
 
   // Restart-required (TOML-only) param still supports patch + save with an
   // explicit finite value, and rejects non-numeric values.
-  EXPECT_EQ(mgr.HandlePostTuningPatch(json{{"kind", "param"},
-                                           {"subsystem", "drivetrain"},
-                                           {"key", "wheelbase_m"},
-                                           {"value", "bad"}}
-                                          .dump())
-                .status,
-            400);
-  const auto patch = mgr.HandlePostTuningPatch(json{{"kind", "param"},
-                                                    {"subsystem", "drivetrain"},
-                                                    {"key", "wheelbase_m"},
-                                                    {"value", 0.65}}
-                                                   .dump());
+  const std::string bad_patch_body =
+      R"({"kind":"param","subsystem":"drivetrain","key":"wheelbase_m","value":"bad"})";
+  EXPECT_EQ(mgr.HandlePostTuningPatch(bad_patch_body).status, 400);
+  const std::string ok_patch_body =
+      R"({"kind":"param","subsystem":"drivetrain","key":"wheelbase_m","value":0.65})";
+  const auto patch = mgr.HandlePostTuningPatch(ok_patch_body);
   ASSERT_EQ(patch.status, 200) << patch.body;
-  EXPECT_NE(json::parse(patch.body)["toml_patch"]
-                .get<std::string>()
-                .find("0.65"),
-            std::string::npos);
+  const std::string toml_patch = json::parse(patch.body)["toml_patch"];
+  EXPECT_NE(toml_patch.find("0.65"), std::string::npos);
 
   const std::string sha = tuning["config_sha256"];
-  const auto save = mgr.HandlePostTuningSave(
-      json{{"kind", "param"},
-           {"subsystem", "drivetrain"},
-           {"key", "wheelbase_m"},
-           {"value", 0.65},
-           {"expected_sha256", sha}}
-          .dump(),
-      kBaseTimeNs + 1000);
+  const std::string save_body =
+      std::string{
+          R"({"kind":"param","subsystem":"drivetrain","key":"wheelbase_m","value":0.65,"expected_sha256":")"} +
+      sha + R"("})";
+  const auto save = mgr.HandlePostTuningSave(save_body, kBaseTimeNs + 1000);
   ASSERT_EQ(save.status, 200) << save.body;
   EXPECT_NE(ReadTextFile(cfg_path).find("wheelbase_m = 0.65"),
             std::string::npos);

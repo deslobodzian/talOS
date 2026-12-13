@@ -590,8 +590,7 @@ void PositionMechanism::drive_goal(Request request, double request_rot,
 
   // A new goal (beyond tolerance of the last anchor) restarts the move
   // timer and the at-goal debounce.
-  if (!goal_anchor_rot_ ||
-      std::abs(goal - *goal_anchor_rot_) > tolerance_rot) {
+  if (!goal_anchor_rot_ || std::abs(goal - *goal_anchor_rot_) > tolerance_rot) {
     goal_anchor_rot_ = goal;
     goal_since_ = now;
     at_goal_debounce_state_.reset();

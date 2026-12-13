@@ -56,9 +56,8 @@ std::optional<StudioConfigWriteTarget> ResolveStudioConfigWriteTarget(
     return std::nullopt;
   }
   const fs::path config_path{options.config_path};
-  const fs::path parent = config_path.has_parent_path()
-                              ? config_path.parent_path()
-                              : fs::path{"."};
+  const fs::path parent =
+      config_path.has_parent_path() ? config_path.parent_path() : fs::path{"."};
   std::error_code ec;
   const fs::path abs_parent = fs::absolute(parent, ec).lexically_normal();
   if (ec) return std::nullopt;

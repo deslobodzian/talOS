@@ -1,6 +1,5 @@
 // Tests for disabled-only live tuning (TunableDouble) wired into
-// VelocityMechanism, PositionMechanism, and RollerWithSensor (REQ-SAFE-49,
-// REQ-RT-06).
+// VelocityMechanism, PositionMechanism, and RollerWithSensor.
 
 #include <gtest/gtest.h>
 
@@ -39,15 +38,13 @@ constexpr double kFlywheelGoalRps = 60.0;
 void PublishParamUpdate(Sim& sim, std::uint32_t request_id,
                         std::string_view subsystem, std::string_view key,
                         double value, bool reset_to_saved = false) {
-  sim.publish(::tuning::topics::kParamCommand,
-              ::tuning::ParamTuningCommand{
-                  request_id, TuningParamHash(subsystem, key), value,
-                  reset_to_saved});
+  const ::tuning::ParamTuningCommand cmd{
+      request_id, TuningParamHash(subsystem, key), value, reset_to_saved};
+  sim.publish(::tuning::topics::kParamCommand, cmd);
 }
 
 struct ShooterNode {
-  explicit ShooterNode(Node& node)
-      : flywheel{node, "flywheel"}, target{node} {}
+  explicit ShooterNode(Node& node) : flywheel{node, "flywheel"}, target{node} {}
 
   void update() {
     if (const control::VelocityTarget* t = target.get()) {

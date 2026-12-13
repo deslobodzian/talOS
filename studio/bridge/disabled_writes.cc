@@ -129,18 +129,39 @@ bool IsStaticMechanismParamKey(std::string_view key,
   const std::string_view field = key.substr(dot + 1);
   // Mechanism fields that enforce construction-time safety, homing, kinematic,
   // or integer timing invariants and are never wired to TunableDouble.
-  static constexpr auto kStaticFields = std::to_array<std::string_view>(
-      {"at_goal_debounce_us", "min_rot", "max_rot", "units_per_rot", "wrap_rot",
-       "gravity_v", "gravity_zero_rot", "slot", "homing_v", "home_rot",
-       "homing_timeout_us", "homing_stall_rps", "homing_stall_us",
-       "home_samples", "home_margin_rot", "homing_stall_current_a",
-       "homing_min_push_us", "homing_min_travel_rot",
-       "absolute_rot_per_sensor_rot", "absolute_offset_rot",
-       "absolute_margin_rot", "stall_velocity_rps", "stall_current_a",
-       "stall_time_us", "move_timeout_us", "at_speed_entry_tick_count",
-       "sensor_debounce_us", "eject_us", "feed_us"});
-  return std::find(kStaticFields.begin(), kStaticFields.end(), field) !=
-         kStaticFields.end();
+  static constexpr std::string_view kStaticFields[] = {
+      "at_goal_debounce_us",
+      "min_rot",
+      "max_rot",
+      "units_per_rot",
+      "wrap_rot",
+      "gravity_v",
+      "gravity_zero_rot",
+      "slot",
+      "homing_v",
+      "home_rot",
+      "homing_timeout_us",
+      "homing_stall_rps",
+      "homing_stall_us",
+      "home_samples",
+      "home_margin_rot",
+      "homing_stall_current_a",
+      "homing_min_push_us",
+      "homing_min_travel_rot",
+      "absolute_rot_per_sensor_rot",
+      "absolute_offset_rot",
+      "absolute_margin_rot",
+      "stall_velocity_rps",
+      "stall_current_a",
+      "stall_time_us",
+      "move_timeout_us",
+      "at_speed_entry_tick_count",
+      "sensor_debounce_us",
+      "eject_us",
+      "feed_us",
+  };
+  return std::find(std::begin(kStaticFields), std::end(kStaticFields), field) !=
+         std::end(kStaticFields);
 }
 
 void DiscoverNumericParams(const toml::table& tbl, const std::string& subsystem,
@@ -586,10 +607,9 @@ void DisabledWritesManager::LoadConfigMetadata(
       if (sub_tbl == nullptr) continue;
       const std::string sub_name{sub_key.str()};
       const auto it = subsystem_motors.find(sub_name);
-      DiscoverNumericParams(*sub_tbl, sub_name, "",
-                            it != subsystem_motors.end() ? it->second
-                                                         : kEmptyMotors,
-                            params_);
+      const auto& motors =
+          it != subsystem_motors.end() ? it->second : kEmptyMotors;
+      DiscoverNumericParams(*sub_tbl, sub_name, "", motors, params_);
     }
   }
   std::sort(params_.begin(), params_.end(),

@@ -146,14 +146,15 @@ struct LifecycleAutoNode {
     opts.subsystems = {"drivetrain", "mechanism"};
     if (config.extra_stage_timeout_s.has_value()) {
       const double timeout_s = *config.extra_stage_timeout_s;
-      opts.extra_deadline_expired =
-          [timeout_s](::autonomous::Phase phase, talos::Time now,
-                      talos::Time action_started, std::size_t /*routine_idx*/) {
-            return (phase == ::autonomous::Phase::SPINUP ||
-                    phase == ::autonomous::Phase::FEED) &&
-                   std::chrono::duration<double>(now - action_started)
-                           .count() >= timeout_s;
-          };
+      opts.extra_deadline_expired = [timeout_s](::autonomous::Phase phase,
+                                                talos::Time now,
+                                                talos::Time action_started,
+                                                std::size_t /*routine_idx*/) {
+        return (phase == ::autonomous::Phase::SPINUP ||
+                phase == ::autonomous::Phase::FEED) &&
+               std::chrono::duration<double>(now - action_started).count() >=
+                   timeout_s;
+      };
     }
     opts.register_actions = [this](ActionRegistry& reg) {
       const ActionId wait_ready = reg.RegisterFn(
