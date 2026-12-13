@@ -221,11 +221,51 @@ cc_library(
     deps = [":hardware"],
 )
 
+# Host-only gtest fixtures and builders shared across the split gateway tests
+# (kept separate from gateway_test_support so RoboRIO tests stay gtest-free).
+cc_library(
+    name = "gateway_test_helpers",
+    testonly = True,
+    hdrs = ["gateway_test_helpers.h"],
+    deps = [
+        ":gateway_test_support",
+        ":hardware",
+        "@googletest//:gtest",
+    ],
+)
+
 cc_test(
     name = "gateway_test",
     size = "small",
     srcs = ["gateway_test.cc"],
     deps = [
+        ":gateway_test_helpers",
+        ":gateway_test_support",
+        ":hardware",
+        "//talOS/process:test_support",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "gateway_messages_test",
+    size = "small",
+    srcs = ["gateway_messages_test.cc"],
+    deps = [
+        ":gateway_test_helpers",
+        ":gateway_test_support",
+        ":hardware",
+        "//talOS/protocol",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "gateway_config_wire_test",
+    size = "small",
+    srcs = ["gateway_config_wire_test.cc"],
+    deps = [
+        ":gateway_test_helpers",
         ":gateway_test_support",
         ":hardware",
         "//talOS/process:test_support",
@@ -234,14 +274,68 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "gateway_feedback_test",
+    size = "small",
+    srcs = ["gateway_feedback_test.cc"],
+    deps = [
+        ":gateway_test_helpers",
+        ":gateway_test_support",
+        ":hardware",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "gateway_apply_fault_test",
+    size = "small",
+    srcs = ["gateway_apply_fault_test.cc"],
+    deps = [
+        ":gateway_test_helpers",
+        ":gateway_test_support",
+        ":hardware",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "gateway_reset_restore_test",
+    size = "small",
+    srcs = ["gateway_reset_restore_test.cc"],
+    deps = [
+        ":gateway_test_helpers",
+        ":gateway_test_support",
+        ":hardware",
+        "@googletest//:gtest_main",
+    ],
+)
+
+# Loopback UDP companion and rig shared by gateway_endpoint_test's sources.
+cc_library(
+    name = "gateway_endpoint_test_support",
+    testonly = True,
+    srcs = ["gateway_endpoint_test_support.cc"],
+    hdrs = ["gateway_endpoint_test_support.h"],
+    deps = [
+        ":gateway_test_support",
+        ":hardware",
+        "//talOS/protocol",
+        "@googletest//:gtest",
+    ],
+)
+
 # The Endpoint over a loopback UDP socket: its waits poll the socket on the
 # real clock, so it runs in the integration lane, apart from gateway_test.
 cc_test(
     name = "gateway_endpoint_test",
     size = "small",
-    srcs = ["gateway_endpoint_test.cc"],
+    srcs = [
+        "gateway_endpoint_commands_test.cc",
+        "gateway_endpoint_test.cc",
+    ],
     tags = ["integration"],
     deps = [
+        ":gateway_endpoint_test_support",
         ":gateway_test_support",
         ":hardware",
         "//talOS/protocol",
@@ -271,12 +365,60 @@ cc_test(
     ],
 )
 
+# Shared fixtures and builders for the split physics simulator tests.
+cc_library(
+    name = "sim_physics_test_support",
+    testonly = True,
+    hdrs = ["sim_physics_test_support.h"],
+    deps = [
+        ":codecs",
+        ":config",
+        ":hardware",
+    ],
+)
+
 cc_test(
     name = "sim_physics_test",
     size = "small",
     srcs = ["sim_physics_test.cc"],
     deps = [
+        ":codecs",
         ":hardware",
+        ":sim_physics_test_support",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "sim_physics_believability_test",
+    size = "small",
+    srcs = ["sim_physics_believability_test.cc"],
+    deps = [
+        ":codecs",
+        ":hardware",
+        ":sim_physics_test_support",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "sim_physics_dynamics_test",
+    size = "small",
+    srcs = ["sim_physics_dynamics_test.cc"],
+    deps = [
+        ":hardware",
+        ":sim_physics_test_support",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "sim_physics_plant_test",
+    size = "small",
+    srcs = ["sim_physics_plant_test.cc"],
+    deps = [
+        ":hardware",
+        ":sim_physics_test_support",
         "@googletest//:gtest_main",
     ],
 )
