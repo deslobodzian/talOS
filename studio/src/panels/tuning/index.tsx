@@ -249,6 +249,14 @@ function TuningPanel() {
         await fetchTuning(true);
       }
     } else if (selectedParam) {
+      if (!selectedParam.live_tunable) {
+        setError({
+          kind: 'validation',
+          message: 'This parameter is TOML-only; save to TOML and restart to apply.',
+          needsReload: false
+        });
+        return;
+      }
       const validation = validateParamDraft(paramDraft);
       if (!validation.ok) {
         setError({kind: 'validation', message: validation.error, needsReload: false});
@@ -281,6 +289,13 @@ function TuningPanel() {
         await fetchTuning(true);
       }
     } else if (selectedParam) {
+      if (!selectedParam.live_tunable) {
+        localEditedRef.current = false;
+        setParamDraft(paramDraftFromEntry(selectedParam));
+        setError(null);
+        setNotice('');
+        return;
+      }
       const res = await postJson('/api/tuning/reset', {
         kind: 'param', subsystem: selectedParam.subsystem, key: selectedParam.key
       }, 'reset');
@@ -295,6 +310,19 @@ function TuningPanel() {
   const patchPayload = (): object|null => {
     if (selectedMotor) return {kind: 'motor', motor_id: selectedMotor.id, slot};
     if (selectedParam) {
+      if (!selectedParam.live_tunable) {
+        const validation = validateParamDraft(paramDraft);
+        if (!validation.ok) {
+          setError({kind: 'validation', message: validation.error, needsReload: false});
+          return null;
+        }
+        return {
+          kind: 'param',
+          subsystem: selectedParam.subsystem,
+          key: selectedParam.key,
+          value: validation.value
+        };
+      }
       return {kind: 'param', subsystem: selectedParam.subsystem, key: selectedParam.key};
     }
     return null;
@@ -319,21 +347,49 @@ function TuningPanel() {
 
   const handleConfirmSave = async () => {
     if (!saveDialog) return;
-    const payload = selectedMotor ?
-        {kind: 'motor', motor_id: selectedMotor.id, slot,
-         expected_sha256: saveDialog.expectedSha256} :
-        selectedParam ?
-        {kind: 'param', subsystem: selectedParam.subsystem, key: selectedParam.key,
-         expected_sha256: saveDialog.expectedSha256} :
-        null;
+    let payload: object|null = null;
+    if (selectedMotor) {
+      payload = {
+        kind: 'motor',
+        motor_id: selectedMotor.id,
+        slot,
+        expected_sha256: saveDialog.expectedSha256
+      };
+    } else if (selectedParam) {
+      if (!selectedParam.live_tunable) {
+        const validation = validateParamDraft(paramDraft);
+        if (!validation.ok) {
+          setSaveDialog(null);
+          setError({kind: 'validation', message: validation.error, needsReload: false});
+          return;
+        }
+        payload = {
+          kind: 'param',
+          subsystem: selectedParam.subsystem,
+          key: selectedParam.key,
+          value: validation.value,
+          expected_sha256: saveDialog.expectedSha256
+        };
+      } else {
+        payload = {
+          kind: 'param',
+          subsystem: selectedParam.subsystem,
+          key: selectedParam.key,
+          expected_sha256: saveDialog.expectedSha256
+        };
+      }
+    }
     if (!payload) return;
+    const restartRequired = selectedParam !== null && !selectedParam.live_tunable;
     const res = await postJson('/api/tuning/save', payload, 'save');
     setSaveDialog(null);
     if (res.ok) {
       const savedPath = typeof res.body.path === 'string' ?
           configBasename(res.body.path) : configBasename(data?.config_path ?? '');
       localEditedRef.current = false;
-      setNotice(`Saved changes to ${savedPath}`);
+      setNotice(restartRequired ?
+          `Saved changes to ${savedPath} (restart required to apply)` :
+          `Saved changes to ${savedPath}`);
       await fetchTuning(true);
     }
   };

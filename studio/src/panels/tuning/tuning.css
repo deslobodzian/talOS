@@ -173,6 +173,16 @@
   color: var(--error);
 }
 
+.tuning-mini-tag-live {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+
+.tuning-mini-tag-toml {
+  border-color: var(--border-2);
+  color: var(--muted);
+}
+
 .tuning-item-val {
   font: 11px var(--font-mono);
   font-variant-numeric: tabular-nums;

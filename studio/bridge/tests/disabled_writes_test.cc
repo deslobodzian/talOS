@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <nlohmann/json.hpp>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -726,6 +727,18 @@ TEST(DisabledWritesManagerTest, OptInValidationStatusPatchAndSaveLifecycle) {
   }
   EXPECT_TRUE(found_reparsed);
 
+  // Register arm as a live /talos/command/param listener so param apply +
+  // reset succeed and clear dirty.
+  talos::introspect::NodeSnapshot arm_node;
+  arm_node.name = "arm";
+  arm_node.alive = true;
+  arm_node.sources.push_back(talos::introspect::SourceSnapshot{
+      .kind = talos::event::SourceKind::WATCHER,
+      .name = std::string{::tuning::topics::kParamCommand},
+  });
+  mgr.ObserveRegistryNodes(std::span<const talos::introspect::NodeSnapshot>{
+      &arm_node, 1});
+
   // Param apply + reset clears dirty.
   const auto apply_param = mgr.HandlePostTuningApply(
       R"({"kind":"param","subsystem":"arm","key":"limits.max_speed_rps","value":32.5})",
@@ -740,6 +753,7 @@ TEST(DisabledWritesManagerTest, OptInValidationStatusPatchAndSaveLifecycle) {
       ASSERT_TRUE(p["requested_value"].is_number()) << p.dump();
       EXPECT_DOUBLE_EQ(p["requested_value"].get<double>(), 32.5);
       EXPECT_TRUE(p["dirty"].get<bool>());
+      EXPECT_TRUE(p["live_tunable"].get<bool>());
     }
   }
   const auto reset_param = mgr.HandlePostTuningReset(
@@ -984,6 +998,168 @@ path = "linked.toml"
     EXPECT_NE(ReadTextFile(real_target).find("gain_ratio = 1.0"),
               std::string::npos);
   }
+}
+
+// REQ-SAFE-49: Studio tuning never reports unregistered or static mechanism
+// parameters as live-tunable, refuses POST /api/tuning/apply on them, and
+// supports direct TOML patch/save with explicit values for restart-required
+// parameters.
+TEST(DisabledWritesManagerTest,
+     LiveTunableHonestyRefusesPhantomApplyAndSupportsTomlOnlySave) {
+  TempDir dir("live_tunable_honesty");
+  const fs::path cfg_path = dir.path / "robot.toml";
+  WriteTextFile(cfg_path, R"toml([robot]
+name = "honest_bot"
+period_us = 10000
+command_timeout_us = 100000
+commissioned = false
+
+[studio]
+allow_disabled_writes = true
+
+[subsystems.elevator]
+node = "//example/elevator:node"
+period_us = 10000
+
+[subsystems.elevator.lift]
+tolerance_rot = 0.1
+min_rot = 0.0
+max_rot = 12.0
+homing_v = -3.0
+
+[subsystems.elevator.motors.lift]
+type = "TalonFX"
+bus = "rio"
+can_id = 2
+max_velocity_rps = 11.0
+
+[subsystems.drivetrain]
+node = "//example/drivetrain:node"
+period_us = 10000
+wheelbase_m = 0.6
+)toml");
+
+  const auto robot_cfg = talos::config::ParseRobotConfig(cfg_path.string());
+  DisabledWritesManager mgr;
+  mgr.Configure({.writes_enabled = true,
+                 .config_path = cfg_path.string(),
+                 .config_write_root = dir.path.string(),
+                 .open_rtms = false},
+                &robot_cfg);
+  mgr.ObserveHardwareState(MakeHwState(true, false), kBaseTimeNs);
+  mgr.ObserveDriverStation(MakeDsState(true, false), kBaseTimeNs);
+
+  // Without any observed listener, every param fails closed
+  // (live_tunable=false) and /api/tuning/apply is refused with 400.
+  const auto phantom = mgr.HandlePostTuningApply(
+      json{{"kind", "param"},
+           {"subsystem", "drivetrain"},
+           {"key", "wheelbase_m"},
+           {"value", 0.7}}
+          .dump(),
+      kBaseTimeNs + 1000);
+  EXPECT_EQ(phantom.status, 400) << phantom.body;
+  EXPECT_NE(phantom.body.find("not live-tunable"), std::string::npos);
+
+  // Observe registry: elevator listens to /talos/command/param, drivetrain does
+  // not.
+  talos::introspect::NodeSnapshot elevator_node;
+  elevator_node.name = "elevator";
+  elevator_node.alive = true;
+  elevator_node.sources.push_back(talos::introspect::SourceSnapshot{
+      .kind = talos::event::SourceKind::WATCHER,
+      .name = std::string{::tuning::topics::kParamCommand},
+  });
+  talos::introspect::NodeSnapshot drive_node;
+  drive_node.name = "drivetrain";
+  drive_node.alive = true;
+  const std::vector<talos::introspect::NodeSnapshot> nodes{elevator_node,
+                                                           drive_node};
+  mgr.ObserveRegistryNodes(nodes);
+
+  const json tuning = json::parse(mgr.HandleGetTuning(kBaseTimeNs + 1000).body);
+  auto find_live = [&](std::string_view sub, std::string_view key) -> bool {
+    for (const auto& p : tuning["params"]) {
+      if (p["subsystem"] == sub && p["key"] == key) {
+        return p["live_tunable"].get<bool>();
+      }
+    }
+    ADD_FAILURE() << "missing param " << sub << "." << key;
+    return false;
+  };
+  EXPECT_TRUE(find_live("elevator", "lift.tolerance_rot"));
+  EXPECT_FALSE(find_live("elevator", "lift.min_rot"));
+  EXPECT_FALSE(find_live("elevator", "lift.max_rot"));
+  EXPECT_FALSE(find_live("elevator", "lift.homing_v"));
+  EXPECT_FALSE(find_live("drivetrain", "wheelbase_m"));
+
+  // Live-tunable mechanism param accepts apply & reset.
+  EXPECT_EQ(mgr.HandlePostTuningApply(json{{"kind", "param"},
+                                           {"subsystem", "elevator"},
+                                           {"key", "lift.tolerance_rot"},
+                                           {"value", 0.2}}
+                                          .dump(),
+                                      kBaseTimeNs + 1000)
+                .status,
+            200);
+  EXPECT_EQ(mgr.HandlePostTuningReset(json{{"kind", "param"},
+                                           {"subsystem", "elevator"},
+                                           {"key", "lift.tolerance_rot"}}
+                                          .dump(),
+                                      kBaseTimeNs + 1000)
+                .status,
+            200);
+
+  // Static mechanism param and non-listening subsystem param refuse apply &
+  // reset.
+  EXPECT_EQ(mgr.HandlePostTuningApply(json{{"kind", "param"},
+                                           {"subsystem", "elevator"},
+                                           {"key", "lift.max_rot"},
+                                           {"value", 15.0}}
+                                          .dump(),
+                                      kBaseTimeNs + 1000)
+                .status,
+            400);
+  EXPECT_EQ(mgr.HandlePostTuningReset(json{{"kind", "param"},
+                                           {"subsystem", "drivetrain"},
+                                           {"key", "wheelbase_m"}}
+                                          .dump(),
+                                      kBaseTimeNs + 1000)
+                .status,
+            400);
+
+  // Restart-required (TOML-only) param still supports patch + save with an
+  // explicit finite value, and rejects non-numeric values.
+  EXPECT_EQ(mgr.HandlePostTuningPatch(json{{"kind", "param"},
+                                           {"subsystem", "drivetrain"},
+                                           {"key", "wheelbase_m"},
+                                           {"value", "bad"}}
+                                          .dump())
+                .status,
+            400);
+  const auto patch = mgr.HandlePostTuningPatch(json{{"kind", "param"},
+                                                    {"subsystem", "drivetrain"},
+                                                    {"key", "wheelbase_m"},
+                                                    {"value", 0.65}}
+                                                   .dump());
+  ASSERT_EQ(patch.status, 200) << patch.body;
+  EXPECT_NE(json::parse(patch.body)["toml_patch"]
+                .get<std::string>()
+                .find("0.65"),
+            std::string::npos);
+
+  const std::string sha = tuning["config_sha256"];
+  const auto save = mgr.HandlePostTuningSave(
+      json{{"kind", "param"},
+           {"subsystem", "drivetrain"},
+           {"key", "wheelbase_m"},
+           {"value", 0.65},
+           {"expected_sha256", sha}}
+          .dump(),
+      kBaseTimeNs + 1000);
+  ASSERT_EQ(save.status, 200) << save.body;
+  EXPECT_NE(ReadTextFile(cfg_path).find("wheelbase_m = 0.65"),
+            std::string::npos);
 }
 
 }  // namespace

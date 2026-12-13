@@ -90,6 +90,24 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "mechanism_tuning_test",
+    size = "small",
+    srcs = ["mechanism_tuning_test.cc"],
+    deps = [
+        ":mechanisms",
+        "//talOS/devices",
+        "//talOS/devices:testing",
+        "//talOS/driver_station",
+        "//talOS/hardware",
+        "//talOS/msgs:control",
+        "//talOS/msgs:tuning",
+        "//talOS/node:allocation_probe",
+        "//talOS/node:testing",
+        "@googletest//:gtest_main",
+    ],
+)
+
 talos_cc_node(
     name = "lift",
     testonly = True,

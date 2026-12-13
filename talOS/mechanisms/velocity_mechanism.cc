@@ -3,10 +3,22 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <optional>
 #include <string>
 
 namespace talos::mechanisms {
+namespace {
+
+constexpr double kDefaultAtSpeedEntryRps = 2.0;
+constexpr double kDefaultAtSpeedExitFrac = 0.1;
+constexpr double kMaxAtSpeedExitFrac = 1.0;
+constexpr int kDefaultAtSpeedEntryTickCount = 3;
+constexpr double kMinPositiveParam = std::numeric_limits<double>::min();
+constexpr double kMaxFiniteParam = std::numeric_limits<double>::max();
+
+}  // namespace
+
 namespace detail {
 
 double StepSpinDown(double goal_rps, double previous_rps, double max_rps,
@@ -62,18 +74,29 @@ VelocityMechanism::VelocityMechanism(Node& node, std::string_view name)
       ramp_gap_{ObservationGap(node)},
       max_rps_{MotorConfigOf(node, name).max_velocity_rps} {
   const Params params{node, name};
-  entry_rps_ = params.positive("at_speed_entry_rps", 2.0);
-  exit_frac_ = params.positive("at_speed_exit_frac", 0.1);
-  if (exit_frac_ > 1) params.fail("at_speed_exit_frac", "must be in (0, 1]");
-  entry_tick_count_ = params.get<int>("at_speed_entry_tick_count", 3);
+  static_cast<void>(
+      params.positive("at_speed_entry_rps", kDefaultAtSpeedEntryRps));
+  entry_rps_ = TunableDouble{node, params.key("at_speed_entry_rps"),
+                             kDefaultAtSpeedEntryRps, kMinPositiveParam,
+                             kMaxFiniteParam};
+  const double initial_exit_frac =
+      params.positive("at_speed_exit_frac", kDefaultAtSpeedExitFrac);
+  if (initial_exit_frac > kMaxAtSpeedExitFrac) {
+    params.fail("at_speed_exit_frac", "must be in (0, 1]");
+  }
+  exit_frac_ = TunableDouble{node, params.key("at_speed_exit_frac"),
+                             kDefaultAtSpeedExitFrac, kMinPositiveParam,
+                             kMaxAtSpeedExitFrac};
+  entry_tick_count_ = params.get<int>("at_speed_entry_tick_count",
+                                      kDefaultAtSpeedEntryTickCount);
   if (entry_tick_count_ < 1) {
     params.fail("at_speed_entry_tick_count", "must be >= 1");
   }
-  spin_down_rps2_ = params.number("spin_down_rps2", 0.0);
-  if (spin_down_rps2_ < 0) params.fail("spin_down_rps2", "must be >= 0");
+  const double initial_spin_down_rps2 = params.number("spin_down_rps2", 0.0);
+  if (initial_spin_down_rps2 < 0) params.fail("spin_down_rps2", "must be >= 0");
   const Duration robot_period =
       std::chrono::microseconds{link_->config().hardware.period_us};
-  if (spin_down_rps2_ > 0 && robot_period >= velocity_age_bound_) {
+  if (initial_spin_down_rps2 > 0 && robot_period >= velocity_age_bound_) {
     params.fail("spin_down_rps2",
                 "requires [robot] period_us (" +
                     std::to_string(link_->config().hardware.period_us) +
@@ -84,6 +107,12 @@ VelocityMechanism::VelocityMechanism(Node& node, std::string_view name)
                             .count()) +
                     " us)");
   }
+  // Keep spin_down_rps2 locked at 0 when robot_period >= ReadinessAgeBound so
+  // live tuning cannot re-enable spin-down on a slow robot period.
+  const double max_spin_down_rps2 =
+      robot_period < velocity_age_bound_ ? kMaxFiniteParam : 0.0;
+  spin_down_rps2_ = TunableDouble{node, params.key("spin_down_rps2"), 0.0, 0.0,
+                                  max_spin_down_rps2};
   slot_ = params.get<int>("slot", 0);
   if (slot_ < 0 || slot_ > 2) params.fail("slot", "must be 0, 1 or 2");
 }
@@ -142,21 +171,22 @@ void VelocityMechanism::update() {
   const bool interrupted =
       last_drive_.has_value() && interruptions != last_drive_interruptions_;
   const bool restart = after_gap || interrupted;
+  const double spin_down_rps2 = spin_down_rps2_.value();
   std::optional<double> commanded;
   if (spin) {
     const double goal_rps = std::clamp(request_rps_, -max_rps_, max_rps_);
     if (last_drive_ && !restart) {
       commanded = detail::StepSpinDown(
-          goal_rps, last_commanded_rps_, max_rps_, spin_down_rps2_,
+          goal_rps, last_commanded_rps_, max_rps_, spin_down_rps2,
           std::chrono::duration<double>(now - *last_drive_).count());
-    } else if (!(spin_down_rps2_ > 0)) {
+    } else if (!(spin_down_rps2 > 0)) {
       commanded = goal_rps;
     } else if (const double measured_rps = motor_.velocity();
                velocity_recent() && std::isfinite(measured_rps)) {
       const double step_s =
           last_drive_ ? std::chrono::duration<double>(period_).count() : 0.0;
       commanded = detail::StepSpinDown(goal_rps, measured_rps, max_rps_,
-                                       spin_down_rps2_, step_s);
+                                       spin_down_rps2, step_s);
     }
     if (commanded) goal_rps_ = goal_rps;
   }
@@ -205,10 +235,11 @@ void VelocityMechanism::readiness(double requested_rps,
       entry_ticks_ = 0;
       readiness_goal_rps_ = requested_rps;
     }
+    const double entry_rps = entry_rps_.value();
     const double exit_rps =
-        std::max(entry_rps_, exit_frac_ * std::abs(goal_rps_));
+        std::max(entry_rps, exit_frac_.value() * std::abs(goal_rps_));
     at_speed = detail::StepVelocityReadiness(
-        at_speed, entry_ticks_, velocity_rps_, goal_rps_, entry_rps_, exit_rps,
+        at_speed, entry_ticks_, velocity_rps_, goal_rps_, entry_rps, exit_rps,
         entry_tick_count_, velocity_recent_);
   }
   phase_ = !driving_  ? VelocityPhase::kStopped

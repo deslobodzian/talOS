@@ -49,6 +49,7 @@
 
 #include "control/control_generated.h"
 #include "talOS/devices/devices.h"
+#include "talOS/devices/tuning.h"
 #include "talOS/mechanisms/params.h"
 #include "talOS/node/node.h"
 
@@ -142,7 +143,7 @@ class PositionMechanism {
   double goal_rot() const { return goal_rot_; }
   // The gravity feedforward added this tick (0 when not driving a goal).
   double gravity_v() const { return gravity_ff_v_; }
-  double tolerance_rot() const { return tolerance_rot_; }
+  double tolerance_rot() const { return tolerance_rot_.value(); }
 
   // For /<sub>/state: position, velocity, goal_rot(), enabled = driving(),
   // at_goal(), connected().
@@ -180,7 +181,7 @@ class PositionMechanism {
   std::optional<CANcoder> absolute_;
 
   // Parameters.
-  double tolerance_rot_{0};
+  TunableDouble tolerance_rot_;
   Duration at_goal_debounce_{};
   double min_rot_{0}, max_rot_{0};
   double units_per_rot_{1};

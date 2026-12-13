@@ -531,6 +531,9 @@ function parseParamEntry(raw: unknown): ParamTuningEntry|null {
       typeof raw.key_id !== 'string' || typeof raw.dirty !== 'boolean') {
     return null;
   }
+  if (raw.live_tunable !== undefined && typeof raw.live_tunable !== 'boolean') {
+    return null;
+  }
   const savedValue = parseFiniteField(raw, 'saved_value');
   if (savedValue === null) return null;
   let requestedValue: number|null = null;
@@ -544,7 +547,8 @@ function parseParamEntry(raw: unknown): ParamTuningEntry|null {
     key_id: raw.key_id,
     saved_value: savedValue,
     requested_value: requestedValue,
-    dirty: raw.dirty
+    dirty: raw.dirty,
+    live_tunable: raw.live_tunable === true
   };
 }
 

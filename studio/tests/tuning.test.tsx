@@ -126,6 +126,7 @@ function makeParam(overrides: Partial<ParamTuningEntry> = {}): ParamTuningEntry 
     saved_value: 55.0,
     requested_value: null,
     dirty: false,
+    live_tunable: true,
     ...overrides
   };
 }
@@ -471,4 +472,79 @@ test('TuningPanelView renders all gate states, Copy TOML Patch fallback, Save di
   assert.equal(classifyTuningHttpError(400, 'Negative kP', 'apply').kind, 'validation');
   assert.equal(classifyTuningHttpError(501, '', 'save').kind, 'unsupported');
   assert.equal(classifyTuningHttpError(0, '', 'load').kind, 'network');
+});
+
+// REQ-SAFE-49: Studio Tuning honestly distinguishes live-tunable parameters
+// from restart-required (TOML-only) parameters and fails closed when
+// live_tunable is omitted or malformed.
+test('TuningPanelView and parseTuningResponse distinguish live-tunable vs restart-required params (REQ-SAFE-49)', () => {
+  // Parser: fails closed to false when live_tunable is omitted; rejects non-boolean.
+  const base = makeTuningResponse();
+  const omittedRaw = {
+    ...base,
+    params: [{
+      subsystem: 'drivetrain',
+      key: 'wheelbase_m',
+      key_id: '42',
+      saved_value: 0.6,
+      requested_value: null,
+      dirty: false
+    }]
+  };
+  const parsedOmitted = parseTuningResponse(omittedRaw);
+  assert.ok(parsedOmitted !== null);
+  assert.equal(parsedOmitted.params[0].live_tunable, false);
+
+  const malformedRaw = {
+    ...base,
+    params: [{...omittedRaw.params[0], live_tunable: 'yes'}]
+  };
+  assert.equal(parseTuningResponse(malformedRaw), null);
+
+  // Live-tunable param renders LIVE tag, Live-tunable pill, and Apply button.
+  const mixedData = makeTuningResponse({
+    params: [
+      makeParam({subsystem: 'elevator', key: 'lift.tolerance_rot', saved_value: 0.1, live_tunable: true}),
+      makeParam({subsystem: 'elevator', key: 'lift.max_rot', saved_value: 12.0, live_tunable: false})
+    ]
+  });
+  const liveHtml = renderToStaticMarkup(
+      <TuningPanelView {...baseViewProps({
+        data: mixedData,
+        selection: {kind: 'param', subsystem: 'elevator', key: 'lift.tolerance_rot'},
+        paramDraft: '0.15'
+      })}/>);
+  assert.match(liveHtml, /Live-tunable/);
+  assert.match(liveHtml, /Apply \(Disabled Only\)/);
+  assert.match(liveHtml, />LIVE</);
+  assert.match(liveHtml, />TOML</);
+
+  // Restart-required (TOML-only) param renders Restart Required pill, info
+  // banner, Save to TOML (Restart Required), and ZERO Apply / Applied in RAM.
+  const tomlOnlyHtml = renderToStaticMarkup(
+      <TuningPanelView {...baseViewProps({
+        data: mixedData,
+        selection: {kind: 'param', subsystem: 'elevator', key: 'lift.max_rot'},
+        paramDraft: '12.5'
+      })}/>);
+  assert.match(tomlOnlyHtml, /Restart Required/);
+  assert.match(tomlOnlyHtml, /no running node registers live tuning/);
+  assert.match(tomlOnlyHtml, /Save to TOML \(Restart Required\)/);
+  assert.match(tomlOnlyHtml, /Revert Draft/);
+  assert.doesNotMatch(tomlOnlyHtml, /Apply \(Disabled Only\)/);
+  assert.doesNotMatch(tomlOnlyHtml, /Applied in RAM/);
+
+  // Read-only bundle with TOML-only param offers Copy TOML Patch instead of Save.
+  const bundleTomlHtml = renderToStaticMarkup(
+      <TuningPanelView {...baseViewProps({
+        data: makeTuningResponse({
+          save_toml_supported: false,
+          params: [makeParam({subsystem: 'elevator', key: 'lift.max_rot', saved_value: 12.0, live_tunable: false})]
+        }),
+        selection: {kind: 'param', subsystem: 'elevator', key: 'lift.max_rot'},
+        paramDraft: '12.5'
+      })}/>);
+  assert.match(bundleTomlHtml, /Copy TOML Patch/);
+  assert.doesNotMatch(bundleTomlHtml, /Save to TOML \(Restart Required\)/);
+  assert.doesNotMatch(bundleTomlHtml, /Apply \(Disabled Only\)/);
 });

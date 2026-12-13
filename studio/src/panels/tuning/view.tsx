@@ -413,11 +413,27 @@ function ParamEditor({
         </div>
       </div>
       <div className="tuning-detail-badges">
+        <span
+            className="pill"
+            data-tone={param.live_tunable ? 'good' : 'neutral'}
+            title={param.live_tunable ?
+              'Running node subscribes to live parameter updates while disabled' :
+              'No running node registers TunableDouble for this parameter'}>
+          {param.live_tunable ? 'Live-tunable' : 'Restart Required'}
+        </span>
         <span className="pill" data-tone={showUnsaved ? 'warn' : 'good'}>
           {showUnsaved ? 'Unsaved' : 'Saved (TOML)'}
         </span>
       </div>
     </div>
+
+    {!param.live_tunable &&
+      <div className="panel-banner" data-tone="info" role="note">
+        Restart required: no running node registers live tuning (<code>TunableDouble</code>) for this parameter.
+        {writesEnabled ?
+          ' Edit the value and save to TOML, then restart the robot to apply.' :
+          ' Edit in robot.toml and restart the robot to apply.'}
+      </div>}
 
     <div className="tuning-table-wrap">
       <table className="tuning-table">
@@ -425,7 +441,7 @@ function ParamEditor({
           <tr>
             <th>Parameter</th>
             <th className="num-col">Saved (TOML)</th>
-            <th className="num-col">Requested (Input)</th>
+            <th className="num-col">{param.live_tunable ? 'Requested (Input)' : 'New Value (TOML)'}</th>
           </tr>
         </thead>
         <tbody>
@@ -458,22 +474,59 @@ function ParamEditor({
       </table>
     </div>
 
-    <TuningActionBar
-        writesEnabled={writesEnabled}
-        canWrite={canWrite}
-        saveTomlSupported={saveTomlSupported}
-        busy={busy}
-        valid={validation.ok}
-        errorSummary={validation.ok ? undefined : validation.error}
-        dirty={param.dirty}
-        draftDiffersFromSaved={draftDiffersFromSaved}
-        hasUnappliedLocalEdits={hasUnappliedLocalEdits}
-        unappliedHint="Local edits not yet applied"
-        readonlyText="to tune parameters."
-        onApply={onApply}
-        onReset={onReset}
-        onRequestSaveDialog={onRequestSaveDialog}
-        onCopyPatch={onCopyPatch}/>
+    {param.live_tunable ?
+      <TuningActionBar
+          writesEnabled={writesEnabled}
+          canWrite={canWrite}
+          saveTomlSupported={saveTomlSupported}
+          busy={busy}
+          valid={validation.ok}
+          errorSummary={validation.ok ? undefined : validation.error}
+          dirty={param.dirty}
+          draftDiffersFromSaved={draftDiffersFromSaved}
+          hasUnappliedLocalEdits={hasUnappliedLocalEdits}
+          unappliedHint="Local edits not yet applied"
+          readonlyText="to tune parameters."
+          onApply={onApply}
+          onReset={onReset}
+          onRequestSaveDialog={onRequestSaveDialog}
+          onCopyPatch={onCopyPatch}/> :
+      !writesEnabled ?
+      <div className="panel-banner" data-tone="info" role="note">
+        Read-only mode: set <code>allow_disabled_writes = true</code> under <code>[studio]</code> in robot.toml to edit and save parameters.
+      </div> :
+      <div className="tuning-actions">
+        {saveTomlSupported ?
+          <button
+              type="button"
+              className="primary"
+              disabled={!canWrite || busy || !validation.ok || !draftDiffersFromSaved}
+              title={!validation.ok ? validation.error :
+                !draftDiffersFromSaved ? 'Edit the value to save a change to TOML' : undefined}
+              onClick={onRequestSaveDialog}>
+            Save to TOML (Restart Required)
+          </button> :
+          <button
+              type="button"
+              className="primary"
+              disabled={busy || !validation.ok}
+              title={!validation.ok ? validation.error : undefined}
+              onClick={onCopyPatch}>
+            Copy TOML Patch
+          </button>}
+        <button
+            type="button"
+            disabled={busy || !draftDiffersFromSaved}
+            onClick={onReset}>
+          Revert Draft
+        </button>
+        <span className="tuning-actions-hint">
+          {!validation.ok ? validation.error :
+            !saveTomlSupported ? 'Read-only bundle: copy TOML patch into your robot repo and restart' :
+            draftDiffersFromSaved ? 'Edited locally; save to TOML and restart to apply' :
+            'Matches saved TOML (restart required to change)'}
+        </span>
+      </div>}
   </>;
 }
 
@@ -632,6 +685,14 @@ export function TuningPanelView(props: TuningViewProps) {
                   {param.subsystem}.{param.key}
                 </span>
                 <span className="tuning-item-tags">
+                  <span
+                      className={'tuning-mini-tag ' +
+                          (param.live_tunable ? 'tuning-mini-tag-live' : 'tuning-mini-tag-toml')}
+                      title={param.live_tunable ?
+                        'Live-tunable while disabled' :
+                        'TOML-only (restart required)'}>
+                    {param.live_tunable ? 'LIVE' : 'TOML'}
+                  </span>
                   <span className="tuning-item-val">
                     {formatTuningNumber(param.requested_value ?? param.saved_value)}
                   </span>

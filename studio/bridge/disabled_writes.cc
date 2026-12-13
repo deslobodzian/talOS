@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cmath>
 #include <cstddef>
@@ -17,6 +18,7 @@
 #include <iostream>
 #include <map>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -35,6 +37,8 @@ namespace fs = std::filesystem;
 
 constexpr std::int64_t kNsPerUs = 1'000;
 constexpr std::int64_t kNsPerSecond = 1'000'000'000;
+constexpr std::int64_t kRegistrySyncIntervalNs = 200'000'000;
+constexpr std::uint64_t kReaderStateMask = 0x3ull;
 constexpr std::uint64_t kFnv1aOffsetBasis = 0xcbf29ce484222325ull;
 constexpr std::uint64_t kFnv1aPrime = 0x100000001b3ull;
 constexpr std::size_t kMaxMotorSlotIndex = 2;
@@ -57,24 +61,43 @@ int OpenShmRo(const std::string& segment) {
   return fd;
 }
 
-std::optional<std::uint64_t> ProbeSegmentId(const std::string& segment) {
+template <class Fn>
+void WithMappedRtmsHeader(const std::string& segment, Fn&& fn) {
   const studio::http::ScopedFd opened{OpenShmRo(segment)};
-  if (!opened.valid()) return std::nullopt;
-  std::optional<std::uint64_t> id;
+  if (!opened.valid()) return;
   struct stat status {};
-  if (::fstat(opened.get(), &status) == 0 &&
-      status.st_size >= static_cast<off_t>(sizeof(RTMSHeader))) {
-    void* mapped = ::mmap(nullptr, sizeof(RTMSHeader), PROT_READ, MAP_SHARED,
-                          opened.get(), 0);
-    if (mapped != MAP_FAILED) {
-      const auto* header = static_cast<const RTMSHeader*>(mapped);
-      if (header->magic.load(std::memory_order_acquire) == kRtmsMagic) {
-        id = header->segment_id;
-      }
-      ::munmap(mapped, sizeof(RTMSHeader));
-    }
+  if (::fstat(opened.get(), &status) != 0 ||
+      status.st_size < static_cast<off_t>(sizeof(RTMSHeader))) {
+    return;
   }
+  void* mapped = ::mmap(nullptr, sizeof(RTMSHeader), PROT_READ, MAP_SHARED,
+                        opened.get(), 0);
+  if (mapped == MAP_FAILED) return;
+  const auto* header = static_cast<const RTMSHeader*>(mapped);
+  if (header->magic.load(std::memory_order_acquire) == kRtmsMagic) fn(*header);
+  ::munmap(mapped, sizeof(RTMSHeader));
+}
+
+std::optional<std::uint64_t> ProbeSegmentId(const std::string& segment) {
+  std::optional<std::uint64_t> id;
+  WithMappedRtmsHeader(segment,
+                       [&](const RTMSHeader& h) { id = h.segment_id; });
   return id;
+}
+
+bool HasActiveRtmsReader(const std::string& segment) {
+  bool active = false;
+  WithMappedRtmsHeader(segment, [&](const RTMSHeader& h) {
+    const auto active_bits = static_cast<std::uint64_t>(ReaderState::ACTIVE);
+    for (const auto& reader : h.readers) {
+      if ((reader.state.load(std::memory_order_acquire) & kReaderStateMask) ==
+          active_bits) {
+        active = true;
+        return;
+      }
+    }
+  });
+  return active;
 }
 
 std::string_view TuningStatusName(::tuning::TuningStatus status) {
@@ -97,32 +120,32 @@ std::string_view TuningStatusName(::tuning::TuningStatus status) {
   return "BACKEND_FAILED";
 }
 
-std::string_view AutoPhaseName(::autonomous::Phase phase) {
-  switch (phase) {
-    case ::autonomous::Phase::IDLE:
-      return "IDLE";
-    case ::autonomous::Phase::SPINUP:
-      return "SPINUP";
-    case ::autonomous::Phase::FEED:
-      return "FEED";
-    case ::autonomous::Phase::DRIVE:
-      return "DRIVE";
-    case ::autonomous::Phase::HOLD:
-      return "HOLD";
-    case ::autonomous::Phase::ABORTED:
-      return "ABORTED";
-    case ::autonomous::Phase::INHIBITED:
-      return "INHIBITED";
-    case ::autonomous::Phase::RUNNING:
-      return "RUNNING";
-    case ::autonomous::Phase::WAIT:
-      return "WAIT";
-  }
-  return "UNKNOWN";
+bool IsStaticMechanismParamKey(std::string_view key,
+                               const std::set<std::string>& subsystem_motors) {
+  const std::size_t dot = key.find('.');
+  if (dot == std::string_view::npos) return false;
+  const std::string table{key.substr(0, dot)};
+  if (!subsystem_motors.contains(table)) return false;
+  const std::string_view field = key.substr(dot + 1);
+  // Mechanism fields that enforce construction-time safety, homing, kinematic,
+  // or integer timing invariants and are never wired to TunableDouble.
+  static constexpr auto kStaticFields = std::to_array<std::string_view>(
+      {"at_goal_debounce_us", "min_rot", "max_rot", "units_per_rot", "wrap_rot",
+       "gravity_v", "gravity_zero_rot", "slot", "homing_v", "home_rot",
+       "homing_timeout_us", "homing_stall_rps", "homing_stall_us",
+       "home_samples", "home_margin_rot", "homing_stall_current_a",
+       "homing_min_push_us", "homing_min_travel_rot",
+       "absolute_rot_per_sensor_rot", "absolute_offset_rot",
+       "absolute_margin_rot", "stall_velocity_rps", "stall_current_a",
+       "stall_time_us", "move_timeout_us", "at_speed_entry_tick_count",
+       "sensor_debounce_us", "eject_us", "feed_us"});
+  return std::find(kStaticFields.begin(), kStaticFields.end(), field) !=
+         kStaticFields.end();
 }
 
 void DiscoverNumericParams(const toml::table& tbl, const std::string& subsystem,
                            const std::string& prefix,
+                           const std::set<std::string>& subsystem_motors,
                            std::vector<ParamTuningEntry>& out) {
   for (const auto& [k, v] : tbl) {
     const std::string_view key = k.str();
@@ -136,7 +159,7 @@ void DiscoverNumericParams(const toml::table& tbl, const std::string& subsystem,
         prefix.empty() ? std::string{key} : (prefix + "." + std::string{key});
     if (IsForbiddenTuningParamKey(path)) continue;
     if (const auto* nested = v.as_table()) {
-      DiscoverNumericParams(*nested, subsystem, path, out);
+      DiscoverNumericParams(*nested, subsystem, path, subsystem_motors, out);
       continue;
     }
     if (!v.is_floating_point() && !v.is_integer()) continue;
@@ -148,6 +171,8 @@ void DiscoverNumericParams(const toml::table& tbl, const std::string& subsystem,
         .key_id = TuningParamKeyId(subsystem, path),
         .saved_value = *num,
         .requested_value = std::nullopt,
+        .mechanism_static = IsStaticMechanismParamKey(path, subsystem_motors),
+        .live_tunable = false,
     });
   }
 }
@@ -386,6 +411,11 @@ void DisabledWritesManager::Configure(
   last_auto_request_id_ = 0;
   motors_.clear();
   params_.clear();
+  last_registry_sync_ns_ = 0;
+  registry_refresh_due_ = true;
+  has_registry_observation_ = false;
+  param_topic_has_reader_ = false;
+  live_param_subsystems_.clear();
   command_timeout_us_ = robot_config != nullptr
                             ? robot_config->hardware.command_timeout_us
                             : kDefaultCommandTimeoutUs;
@@ -543,11 +573,23 @@ void DisabledWritesManager::LoadConfigMetadata(
               return a.id < b.id;
             });
 
+  std::map<std::string, std::set<std::string>> subsystem_motors;
+  for (const auto& m : motors_) {
+    if (!m.subsystem.empty() && !m.motor_name.empty()) {
+      subsystem_motors[m.subsystem].insert(m.motor_name);
+    }
+  }
+  static const std::set<std::string> kEmptyMotors;
   if (const auto* subs = robot.toml_data["subsystems"].as_table()) {
     for (const auto& [sub_key, sub_val] : *subs) {
       const auto* sub_tbl = sub_val.as_table();
       if (sub_tbl == nullptr) continue;
-      DiscoverNumericParams(*sub_tbl, std::string{sub_key.str()}, "", params_);
+      const std::string sub_name{sub_key.str()};
+      const auto it = subsystem_motors.find(sub_name);
+      DiscoverNumericParams(*sub_tbl, sub_name, "",
+                            it != subsystem_motors.end() ? it->second
+                                                         : kEmptyMotors,
+                            params_);
     }
   }
   std::sort(params_.begin(), params_.end(),
@@ -568,10 +610,16 @@ void DisabledWritesManager::CheckSegments(
   }
   static_cast<void>(tuning_status_sub_.Check(wake, /*register_wake=*/true));
   static_cast<void>(auto_state_sub_.Check(wake, /*register_wake=*/true));
+  registry_refresh_due_ = true;
 }
 
 void DisabledWritesManager::Poll(std::int64_t now_ns) {
   if (!writes_enabled_ || !open_rtms_) return;
+  if (registry_refresh_due_ || last_registry_sync_ns_ == 0 ||
+      now_ns < last_registry_sync_ns_ ||
+      (now_ns - last_registry_sync_ns_) >= kRegistrySyncIntervalNs) {
+    RefreshLiveTunability(now_ns);
+  }
   if (!hw_state_sub_.queue &&
       hw_state_sub_.Check(std::nullopt, /*register_wake=*/false)) {
     gate_.ResetHardware();
@@ -837,43 +885,19 @@ void DisabledWritesManager::ObserveTuningStatus(
   motor->actual->motion_magic_expo_ka = status.expo_ka_ratio();
 }
 
-void DisabledWritesManager::ObserveAutonomousState(
-    const ::autonomous::AutonomousState& state, std::int64_t now_ns) {
-  has_auto_state_ = true;
-  last_auto_state_ns_ = now_ns;
-  active_routine_index_ = static_cast<int>(state.routine_index());
-  auto_phase_ = std::string{AutoPhaseName(state.phase())};
-}
-
-MotorTuningEntry* DisabledWritesManager::FindMotor(std::uint16_t motor_id) {
-  for (auto& m : motors_) {
-    if (m.id == motor_id) return &m;
+void DisabledWritesManager::RefreshLiveTunability(std::int64_t now_ns) {
+  registry_refresh_due_ = false;
+  last_registry_sync_ns_ = now_ns;
+  if (auto reader = talos::introspect::RegistryReader::open()) {
+    const auto nodes = reader->nodes();
+    ObserveRegistryNodes(nodes);
+    return;
   }
-  return nullptr;
-}
-
-const MotorTuningEntry* DisabledWritesManager::FindMotor(
-    std::uint16_t motor_id) const {
-  for (const auto& m : motors_) {
-    if (m.id == motor_id) return &m;
-  }
-  return nullptr;
-}
-
-ParamTuningEntry* DisabledWritesManager::FindParam(std::string_view subsystem,
-                                                   std::string_view key) {
-  for (auto& p : params_) {
-    if (p.subsystem == subsystem && p.key == key) return &p;
-  }
-  return nullptr;
-}
-
-const ParamTuningEntry* DisabledWritesManager::FindParam(
-    std::string_view subsystem, std::string_view key) const {
-  for (const auto& p : params_) {
-    if (p.subsystem == subsystem && p.key == key) return &p;
-  }
-  return nullptr;
+  has_registry_observation_ = false;
+  live_param_subsystems_.clear();
+  param_topic_has_reader_ =
+      HasActiveRtmsReader(ShmObjectName(::tuning::topics::kParamCommand));
+  RecomputeParamLiveTunability();
 }
 
 template <typename T>

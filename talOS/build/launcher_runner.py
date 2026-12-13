@@ -116,6 +116,7 @@ def workspace(tmp, launcher, config_rlocation):
     env["RUNFILES_DIR"] = root
     env.pop("PYTHONPATH", None)
     env.pop("BUILD_WORKSPACE_DIRECTORY", None)
+    env.pop("TALOS_SIM_WORKSPACE_DIR", None)
     return work_dir, config, env
 
 
@@ -171,9 +172,45 @@ def from_invocation(args):
     return out
 
 
+def sim_workspace_dir(work_dir, config, workspace_dir=None):
+    """Returns canonical `workspace_dir` when the runfiles config resolves to a
+    regular non-bundle file strictly inside `workspace_dir`, else None.
+
+    `launcher` chdirs to `BUILD_WORKSPACE_DIRECTORY` when set, so `workspace()`
+    strips it to stay in the runfiles `work_dir`. For local `bazel run //:sim`
+    we pass the validated workspace root via `TALOS_SIM_WORKSPACE_DIR` so
+    `studio_bridge` can safely enable Save-to-TOML against the checkout
+    (REQ-SAFE-49).
+    """
+    ws = (os.environ.get("BUILD_WORKSPACE_DIRECTORY")
+          if workspace_dir is None else workspace_dir)
+    if not ws or not os.path.isdir(ws):
+        return None
+    ws_real = os.path.realpath(ws)
+    cfg_real = os.path.realpath(os.path.join(work_dir, config))
+    if not os.path.isfile(cfg_real) or os.path.islink(cfg_real):
+        return None
+    try:
+        common = os.path.commonpath([ws_real, cfg_real])
+    except ValueError:
+        return None
+    if common != ws_real or cfg_real == ws_real:
+        return None
+    parent = os.path.dirname(cfg_real)
+    grandparent = os.path.dirname(parent)
+    if (os.path.exists(os.path.join(parent, "bundle_manifest.toml"))
+            or os.path.exists(
+                os.path.join(grandparent, "bundle_manifest.toml"))):
+        return None
+    return ws_real
+
+
 def sim(launcher, config_rlocation, launcher_args):
     with tempfile.TemporaryDirectory() as tmp:
         work_dir, config, env = workspace(tmp, launcher, config_rlocation)
+        sim_ws = sim_workspace_dir(work_dir, config)
+        if sim_ws:
+            env["TALOS_SIM_WORKSPACE_DIR"] = sim_ws
         command = [launcher, "--config", config, "--sim",
                    "--start-sim-gateway", "--sim-gateway-arg", "--physics"]
         child = None

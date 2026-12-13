@@ -52,6 +52,7 @@
 #include <string_view>
 
 #include "talOS/devices/devices.h"
+#include "talOS/devices/tuning.h"
 #include "talOS/mechanisms/params.h"
 #include "talOS/node/node.h"
 
@@ -102,10 +103,10 @@ class RollerWithSensor {
   bool sensor_inverted_{false};
   bool idle_runs_{false};
   Debounce piece_debounce_;
-  double intake_v_{0};
-  std::optional<double> hold_v_;
-  double eject_v_{0};
-  double feed_v_{0};
+  TunableDouble intake_v_;
+  std::optional<TunableDouble> hold_v_;
+  TunableDouble eject_v_;
+  TunableDouble feed_v_;
   Duration eject_time_{};
   Duration feed_time_{};
 

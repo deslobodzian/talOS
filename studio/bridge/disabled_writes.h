@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -151,6 +152,8 @@ struct ParamTuningEntry {
   std::uint64_t key_id{0};
   double saved_value{0.0};
   std::optional<double> requested_value;
+  bool mechanism_static{false};
+  bool live_tunable{false};
 
   bool dirty() const {
     return requested_value.has_value() && *requested_value != saved_value;
@@ -215,6 +218,8 @@ class DisabledWritesManager {
   void ObserveTuningStatus(const ::tuning::MotorTuningStatus& status);
   void ObserveAutonomousState(const ::autonomous::AutonomousState& state,
                               std::int64_t now_ns);
+  void ObserveRegistryNodes(
+      std::span<const talos::introspect::NodeSnapshot> nodes);
 
   // REST JSON API handlers.
   ApiResponse HandleGetCapabilities(std::int64_t now_ns) const;
@@ -256,6 +261,8 @@ class DisabledWritesManager {
 
   void OpenWriters();
   void LoadConfigMetadata(const talos::config::RobotConfig& robot_config);
+  void RefreshLiveTunability(std::int64_t now_ns);
+  void RecomputeParamLiveTunability();
   MotorTuningEntry* FindMotor(std::uint16_t motor_id);
   const MotorTuningEntry* FindMotor(std::uint16_t motor_id) const;
   ParamTuningEntry* FindParam(std::string_view subsystem, std::string_view key);
@@ -285,6 +292,11 @@ class DisabledWritesManager {
 
   std::vector<MotorTuningEntry> motors_;
   std::vector<ParamTuningEntry> params_;
+  std::int64_t last_registry_sync_ns_{0};
+  bool registry_refresh_due_{true};
+  bool has_registry_observation_{false};
+  bool param_topic_has_reader_{false};
+  std::set<std::string> live_param_subsystems_;
   std::uint32_t next_request_id_{0};
 
   WriterSlot auto_select_pub_;

@@ -6,6 +6,7 @@
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -160,6 +161,30 @@ bool ParseGainsObject(const json& obj, talos::hardware::Gains& out,
   return true;
 }
 
+std::string_view AutoPhaseName(::autonomous::Phase phase) {
+  switch (phase) {
+    case ::autonomous::Phase::IDLE:
+      return "IDLE";
+    case ::autonomous::Phase::SPINUP:
+      return "SPINUP";
+    case ::autonomous::Phase::FEED:
+      return "FEED";
+    case ::autonomous::Phase::DRIVE:
+      return "DRIVE";
+    case ::autonomous::Phase::HOLD:
+      return "HOLD";
+    case ::autonomous::Phase::ABORTED:
+      return "ABORTED";
+    case ::autonomous::Phase::INHIBITED:
+      return "INHIBITED";
+    case ::autonomous::Phase::RUNNING:
+      return "RUNNING";
+    case ::autonomous::Phase::WAIT:
+      return "WAIT";
+  }
+  return "UNKNOWN";
+}
+
 }  // namespace
 
 WriteSecurityResult CheckWriteRequestHeaders(
@@ -254,6 +279,75 @@ std::string AllowedCorsOriginForHeaders(
     return std::string{origin};
   }
   return {};
+}
+
+void DisabledWritesManager::ObserveAutonomousState(
+    const ::autonomous::AutonomousState& state, std::int64_t now_ns) {
+  has_auto_state_ = true;
+  last_auto_state_ns_ = now_ns;
+  active_routine_index_ = static_cast<int>(state.routine_index());
+  auto_phase_ = std::string{AutoPhaseName(state.phase())};
+}
+
+MotorTuningEntry* DisabledWritesManager::FindMotor(std::uint16_t motor_id) {
+  for (auto& m : motors_) {
+    if (m.id == motor_id) return &m;
+  }
+  return nullptr;
+}
+
+const MotorTuningEntry* DisabledWritesManager::FindMotor(
+    std::uint16_t motor_id) const {
+  for (const auto& m : motors_) {
+    if (m.id == motor_id) return &m;
+  }
+  return nullptr;
+}
+
+ParamTuningEntry* DisabledWritesManager::FindParam(std::string_view subsystem,
+                                                   std::string_view key) {
+  for (auto& p : params_) {
+    if (p.subsystem == subsystem && p.key == key) return &p;
+  }
+  return nullptr;
+}
+
+const ParamTuningEntry* DisabledWritesManager::FindParam(
+    std::string_view subsystem, std::string_view key) const {
+  for (const auto& p : params_) {
+    if (p.subsystem == subsystem && p.key == key) return &p;
+  }
+  return nullptr;
+}
+
+void DisabledWritesManager::ObserveRegistryNodes(
+    std::span<const talos::introspect::NodeSnapshot> nodes) {
+  has_registry_observation_ = true;
+  live_param_subsystems_.clear();
+  for (const auto& node : nodes) {
+    if (!node.alive) continue;
+    for (const auto& src : node.sources) {
+      if ((src.kind == talos::event::SourceKind::WATCHER ||
+           src.kind == talos::event::SourceKind::FETCHER) &&
+          src.name == ::tuning::topics::kParamCommand) {
+        live_param_subsystems_.insert(node.name);
+        break;
+      }
+    }
+  }
+  RecomputeParamLiveTunability();
+}
+
+void DisabledWritesManager::RecomputeParamLiveTunability() {
+  for (auto& p : params_) {
+    if (p.mechanism_static) {
+      p.live_tunable = false;
+    } else if (has_registry_observation_) {
+      p.live_tunable = live_param_subsystems_.contains(p.subsystem);
+    } else {
+      p.live_tunable = param_topic_has_reader_;
+    }
+  }
 }
 
 ApiResponse DisabledWritesManager::HandleGetCapabilities(
@@ -395,6 +489,7 @@ ApiResponse DisabledWritesManager::HandleGetTuning(std::int64_t now_ns) const {
         {"requested_value",
          p.requested_value ? json(*p.requested_value) : json(nullptr)},
         {"dirty", p.dirty()},
+        {"live_tunable", p.live_tunable},
     });
   }
   json doc{
@@ -534,6 +629,12 @@ ApiResponse DisabledWritesManager::HandlePostTuningApply(std::string_view body,
       return JsonError(kHttpBadRequest,
                        "unknown parameter '" + subsystem + "." + key + "'");
     }
+    if (!param->live_tunable) {
+      return JsonError(
+          kHttpBadRequest,
+          "parameter '" + subsystem + "." + key +
+              "' is not live-tunable; save to TOML and restart instead");
+    }
     const std::uint32_t request_id = ++next_request_id_;
     const ::tuning::ParamTuningCommand cmd{request_id, param->key_id, value,
                                            false};
@@ -644,6 +745,12 @@ ApiResponse DisabledWritesManager::HandlePostTuningReset(std::string_view body,
       return JsonError(kHttpBadRequest,
                        "unknown parameter '" + subsystem + "." + key + "'");
     }
+    if (!param->live_tunable) {
+      return JsonError(
+          kHttpBadRequest,
+          "parameter '" + subsystem + "." + key +
+              "' is not live-tunable; save to TOML and restart instead");
+    }
     const std::uint32_t request_id = ++next_request_id_;
     const ::tuning::ParamTuningCommand cmd{request_id, param->key_id,
                                            param->saved_value, true};
@@ -722,8 +829,13 @@ ApiResponse DisabledWritesManager::HandlePostTuningPatch(
       return JsonError(kHttpBadRequest,
                        "unknown parameter '" + subsystem + "." + key + "'");
     }
-    const double value =
+    double value =
         param->requested_value ? *param->requested_value : param->saved_value;
+    if (req.contains("value") && !req["value"].is_null()) {
+      if (!ReadFiniteDoubleField(req, "value", value)) {
+        return JsonError(kHttpBadRequest, "value must be a finite number");
+      }
+    }
     const TomlPatchResult preview =
         BuildParamPatchPreview(config_path_, subsystem, key, value);
     if (!preview.ok) return JsonError(preview.status, preview.error);
@@ -840,8 +952,13 @@ ApiResponse DisabledWritesManager::HandlePostTuningSave(std::string_view body,
       return JsonError(kHttpBadRequest,
                        "unknown parameter '" + subsystem + "." + key + "'");
     }
-    const double value =
+    double value =
         param->requested_value ? *param->requested_value : param->saved_value;
+    if (req.contains("value") && !req["value"].is_null()) {
+      if (!ReadFiniteDoubleField(req, "value", value)) {
+        return JsonError(kHttpBadRequest, "value must be a finite number");
+      }
+    }
     const TomlPatchResult saved = SaveParamTomlPatch(
         config_path_, write_root_, subsystem, key, value, expected_sha256);
     if (!saved.ok) return format_save_error(saved);

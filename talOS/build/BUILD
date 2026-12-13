@@ -57,6 +57,17 @@ py_test(
     deps = [":bundle_smoke_test"],
 )
 
+# unit (REQ-SAFE-49): launcher_runner local-sim workspace resolution and
+# symlink confinement.
+py_test(
+    name = "launcher_runner_test",
+    size = "small",
+    srcs = ["launcher_runner_test.py"],
+    data = ["launcher_runner.py"],
+    legacy_create_init = False,
+    deps = ["@rules_python//python/runfiles"],
+)
+
 # unit: UDP port helpers pick two distinct free
 # 0.0.0.0 ports below the OS ephemeral range and reject ports held on
 # non-loopback addresses.

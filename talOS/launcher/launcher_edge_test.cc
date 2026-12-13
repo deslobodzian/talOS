@@ -37,6 +37,7 @@
 #include <functional>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -1064,6 +1065,194 @@ TEST(LauncherEdgeTest, StudioBridgeDisabledWritesFlagsRespectConfigAndBundles) {
   const auto sym_args = run_and_capture_args("symlink", true, symlink_cfg, "");
   EXPECT_TRUE(has_arg(sym_args, "--allow-disabled-writes"));
   EXPECT_FALSE(has_arg(sym_args, "--config-write-root"));
+
+  fs::remove_all(root);
+}
+
+// REQ-SAFE-49: In local --sim with TALOS_SIM_WORKSPACE_DIR or
+// BUILD_WORKSPACE_DIRECTORY set, StudioBridge resolves a Bazel runfiles symlink
+// strictly inside the workspace to its canonical --config and
+// --config-write-root, while refusing escapes outside the workspace, bundles,
+// and non-sim launches.
+TEST(LauncherEdgeTest,
+     StudioBridgeLocalSimResolvesWorkspaceSymlinkAndRefusesEscape) {
+  namespace fs = std::filesystem;
+  struct ScopedEnv {
+    const char* name;
+    std::optional<std::string> prev;
+    explicit ScopedEnv(const char* env_name, const char* value)
+        : name{env_name} {
+      if (const char* cur = std::getenv(name)) prev = cur;
+      if (value != nullptr) {
+        ::setenv(name, value, 1);
+      } else {
+        ::unsetenv(name);
+      }
+    }
+    ~ScopedEnv() {
+      if (prev) {
+        ::setenv(name, prev->c_str(), 1);
+      } else {
+        ::unsetenv(name);
+      }
+    }
+  };
+
+  const fs::path root{TempPath("studio_sim_ws_symlink")};
+  fs::remove_all(root);
+  const fs::path ws_dir = root / "workspace";
+  const fs::path outside_dir = root / "outside";
+  const fs::path runfiles_dir = root / "runfiles";
+  fs::create_directories(ws_dir / "config");
+  fs::create_directories(ws_dir / "bundle");
+  fs::create_directories(outside_dir);
+  fs::create_directories(runfiles_dir);
+  fs::create_directories(root / "out");
+
+  const fs::path real_ws_cfg = ws_dir / "config" / "robot.toml";
+  {
+    std::ofstream out(real_ws_cfg);
+    out << "[robot]\nperiod_us = 10000\n";
+  }
+  const fs::path ws_bundle_cfg = ws_dir / "bundle" / "robot.toml";
+  {
+    std::ofstream out(ws_bundle_cfg);
+    out << "[robot]\nperiod_us = 10000\n";
+    std::ofstream manifest(ws_dir / "bundle" / kBundleManifest);
+    manifest << "version = 1\n";
+  }
+  const fs::path outside_cfg = outside_dir / "robot.toml";
+  {
+    std::ofstream out(outside_cfg);
+    out << "[robot]\nperiod_us = 10000\n";
+  }
+
+  const fs::path sym_in_ws = runfiles_dir / "in_ws.toml";
+  fs::create_symlink(real_ws_cfg, sym_in_ws);
+  const fs::path sym_bundle = runfiles_dir / "bundle.toml";
+  fs::create_symlink(ws_bundle_cfg, sym_bundle);
+  const fs::path sym_escape = runfiles_dir / "escape.toml";
+  fs::create_symlink(outside_cfg, sym_escape);
+
+  const auto capture_args = [&](const std::string& tag, bool simulation,
+                                const fs::path& cfg_path,
+                                const std::string& bundle_dir) {
+    const fs::path args_file = root / ("args_" + tag + ".txt");
+    const fs::path done_fifo = root / ("done_" + tag + ".fifo");
+    ::unlink(done_fifo.c_str());
+    EXPECT_EQ(::mkfifo(done_fifo.c_str(), 0600), 0);
+
+    const std::string bin = WriteDescribingStub(
+        "studio_sim_ws_" + tag, "studio_bridge",
+        "//studio/bridge:studio_bridge", {},
+        "printf '%s\\n' \"$@\" > \"" + args_file.string() +
+            "\"\nprintf 'done\\n' > \"" + done_fifo.string() + "\"\nexit 0\n");
+
+    config::RobotConfig robot_config =
+        config::ParseRobotConfig(WriteFixtureToml("studio_sim_ws_" + tag));
+    robot_config.studio.allow_disabled_writes = true;
+
+    LauncherOptions options;
+    options.session_id = GenerateSessionId();
+    options.output_dir = (root / "out").string();
+    options.config_path = cfg_path.string();
+    options.bundle_dir = bundle_dir;
+    options.simulation = simulation;
+    options.studio_http_port = 0;
+
+    NodeSpec spec;
+    spec.name = std::string{kStudioBridgeName};
+    spec.target = "//studio/bridge:studio_bridge";
+    spec.binary_path = bin;
+    spec.critical = false;
+    spec.studio_bridge = true;
+
+    NodeProcessInfo proc;
+    proc.name = spec.name;
+    proc.target = spec.target;
+    proc.critical = false;
+    proc.studio_bridge = true;
+    proc.binary_path = spec.binary_path;
+
+    NodeDescription desc;
+    desc.roster_name = spec.name;
+    desc.target = spec.target;
+    desc.answered = true;
+
+    testing::SteppedClock clock;
+    clock.Freeze();
+    ChildOutput output;
+    StudioBridge bridge{0,       spec,
+                        proc,    robot_config,
+                        options, RestartLimits{0, 60000ms},
+                        {desc},  (root / "out" / "graph.json").string(),
+                        output};
+    bridge.Start(proc, clock.clock());
+    EXPECT_GT(proc.pid, 0);
+
+    std::string line;
+    EXPECT_TRUE(ReadLineFromFifo(done_fifo.string(), line, kHangMs));
+    bridge.Finish(proc, /*stop_requested=*/true);
+    output.Stop();
+    ::unlink(done_fifo.c_str());
+
+    std::vector<std::string> captured;
+    std::ifstream in(args_file);
+    for (std::string arg; std::getline(in, arg);) captured.push_back(arg);
+    return captured;
+  };
+
+  const auto flag_value =
+      [](const std::vector<std::string>& args,
+         std::string_view flag) -> std::optional<std::string> {
+    for (std::size_t i = 0; i + 1 < args.size(); ++i) {
+      if (args[i] == flag) return args[i + 1];
+    }
+    return std::nullopt;
+  };
+
+  const fs::path canonical_ws_cfg = fs::canonical(real_ws_cfg);
+  {
+    ScopedEnv sim_env{"TALOS_SIM_WORKSPACE_DIR", ws_dir.c_str()};
+    ScopedEnv bazel_env{"BUILD_WORKSPACE_DIRECTORY", nullptr};
+
+    // 1. Local sim + symlink strictly inside workspace -> resolves canonical
+    // --config and --config-write-root.
+    const auto ok_args = capture_args("ok_sim", true, sym_in_ws, "");
+    EXPECT_EQ(flag_value(ok_args, "--config"), canonical_ws_cfg.string());
+    EXPECT_EQ(flag_value(ok_args, "--config-write-root"),
+              canonical_ws_cfg.parent_path().string());
+
+    // 2. Symlink escaping outside workspace -> refused (no write root).
+    const auto esc_args = capture_args("escape_sim", true, sym_escape, "");
+    EXPECT_EQ(flag_value(esc_args, "--config"), sym_escape.string());
+    EXPECT_FALSE(flag_value(esc_args, "--config-write-root").has_value());
+
+    // 3. Symlink inside workspace pointing to a bundle -> refused.
+    const auto bnd_args = capture_args("bundle_sim", true, sym_bundle, "");
+    EXPECT_FALSE(flag_value(bnd_args, "--config-write-root").has_value());
+
+    // 4. Explicit --bundle -> refused even in --sim.
+    const auto bd_args =
+        capture_args("bundle_dir_sim", true, sym_in_ws, ws_dir.string());
+    EXPECT_FALSE(flag_value(bd_args, "--config-write-root").has_value());
+
+    // 5. Non-sim launch -> NEVER resolves symlinks even with workspace env set.
+    const auto prod_args = capture_args("non_sim", false, sym_in_ws, "");
+    EXPECT_EQ(flag_value(prod_args, "--config"), sym_in_ws.string());
+    EXPECT_FALSE(flag_value(prod_args, "--config-write-root").has_value());
+  }
+
+  // 6. Direct `bazel run //talOS/launcher -- --sim` sets
+  // BUILD_WORKSPACE_DIRECTORY instead of TALOS_SIM_WORKSPACE_DIR.
+  {
+    ScopedEnv sim_env{"TALOS_SIM_WORKSPACE_DIR", nullptr};
+    ScopedEnv bazel_env{"BUILD_WORKSPACE_DIRECTORY", ws_dir.c_str()};
+    const auto bazel_args = capture_args("bazel_env", true, sym_in_ws, "");
+    EXPECT_EQ(flag_value(bazel_args, "--config"), canonical_ws_cfg.string());
+    EXPECT_EQ(flag_value(bazel_args, "--config-write-root"),
+              canonical_ws_cfg.parent_path().string());
+  }
 
   fs::remove_all(root);
 }

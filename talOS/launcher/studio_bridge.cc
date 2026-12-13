@@ -8,6 +8,7 @@
 #include <charconv>
 #include <csignal>
 #include <cstddef>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <optional>
@@ -21,6 +22,81 @@ namespace talos::launcher {
 namespace {
 
 constexpr std::string_view kStudioListeningPrefix = "listening ";
+constexpr const char* kSimWorkspaceDirEnv = "TALOS_SIM_WORKSPACE_DIR";
+constexpr const char* kBazelWorkspaceDirEnv = "BUILD_WORKSPACE_DIRECTORY";
+
+bool HasBundleManifestNear(const std::filesystem::path& dir) {
+  std::error_code ec;
+  if (std::filesystem::exists(dir / kBundleManifest, ec) && !ec) return true;
+  ec.clear();
+  return std::filesystem::exists(dir.parent_path() / kBundleManifest, ec) &&
+         !ec;
+}
+
+bool IsStrictlyInsideDir(const std::filesystem::path& root,
+                         const std::filesystem::path& candidate) {
+  const std::filesystem::path rel = candidate.lexically_relative(root);
+  if (rel.empty() || rel == "." || rel.is_absolute()) return false;
+  const auto first = rel.begin();
+  return first != rel.end() && *first != "..";
+}
+
+struct StudioConfigWriteTarget {
+  std::string config_path;
+  std::string write_root;
+};
+
+// Resolves a writable --config-write-root (and canonical --config when local
+// `bazel run //:sim` passes a Bazel runfiles symlink into the developer's
+// checkout). Non-sim and bundle launches never follow symlinks (REQ-SAFE-49).
+std::optional<StudioConfigWriteTarget> ResolveStudioConfigWriteTarget(
+    const LauncherOptions& options) {
+  namespace fs = std::filesystem;
+  if (!options.bundle_dir.empty() || options.config_path.empty()) {
+    return std::nullopt;
+  }
+  const fs::path config_path{options.config_path};
+  const fs::path parent = config_path.has_parent_path()
+                              ? config_path.parent_path()
+                              : fs::path{"."};
+  std::error_code ec;
+  const fs::path abs_parent = fs::absolute(parent, ec).lexically_normal();
+  if (ec) return std::nullopt;
+
+  if (options.simulation) {
+    const char* ws_env = std::getenv(kSimWorkspaceDirEnv);
+    if (ws_env == nullptr || *ws_env == '\0') {
+      ws_env = std::getenv(kBazelWorkspaceDirEnv);
+    }
+    if (ws_env != nullptr && *ws_env != '\0') {
+      std::error_code ws_ec;
+      const fs::path canonical_ws = fs::canonical(fs::path{ws_env}, ws_ec);
+      const fs::path canonical_cfg = fs::canonical(config_path, ws_ec);
+      if (!ws_ec && fs::is_directory(canonical_ws, ws_ec) && !ws_ec &&
+          fs::is_regular_file(canonical_cfg, ws_ec) && !ws_ec &&
+          IsStrictlyInsideDir(canonical_ws, canonical_cfg)) {
+        const fs::path canonical_parent = canonical_cfg.parent_path();
+        if (!HasBundleManifestNear(canonical_parent) &&
+            ::access(canonical_cfg.c_str(), W_OK) == 0 &&
+            ::access(canonical_parent.c_str(), W_OK) == 0) {
+          return StudioConfigWriteTarget{canonical_cfg.string(),
+                                         canonical_parent.string()};
+        }
+      }
+      std::error_code sym_ec;
+      if (fs::is_symlink(config_path, sym_ec) || sym_ec) return std::nullopt;
+    }
+  }
+
+  if (HasBundleManifestNear(abs_parent)) return std::nullopt;
+  if (fs::is_regular_file(config_path, ec) && !ec &&
+      !fs::is_symlink(config_path, ec) && !ec &&
+      ::access(config_path.c_str(), W_OK) == 0 &&
+      ::access(abs_parent.c_str(), W_OK) == 0) {
+    return StudioConfigWriteTarget{options.config_path, abs_parent.string()};
+  }
+  return std::nullopt;
+}
 
 std::optional<uint16_t> ParseListeningPort(std::string_view line) {
   if (!line.starts_with(kStudioListeningPrefix)) return std::nullopt;
@@ -112,27 +188,17 @@ StudioBridge::StudioBridge(std::size_t index, const NodeSpec& spec,
   }
   if (robot_config.studio.allow_disabled_writes) {
     args_.push_back("--allow-disabled-writes");
-    if (options.bundle_dir.empty() && !options.config_path.empty()) {
-      const std::filesystem::path config_path{options.config_path};
-      const std::filesystem::path parent = config_path.has_parent_path()
-                                               ? config_path.parent_path()
-                                               : std::filesystem::path{"."};
-      std::error_code ec;
-      const auto abs_parent =
-          std::filesystem::absolute(parent, ec).lexically_normal();
-      const bool has_bundle_manifest =
-          !ec && (std::filesystem::exists(abs_parent / kBundleManifest, ec) ||
-                  std::filesystem::exists(
-                      abs_parent.parent_path() / kBundleManifest, ec));
-      ec.clear();
-      if (!has_bundle_manifest &&
-          std::filesystem::is_regular_file(config_path, ec) && !ec &&
-          !std::filesystem::is_symlink(config_path, ec) && !ec &&
-          ::access(config_path.c_str(), W_OK) == 0 &&
-          ::access(abs_parent.c_str(), W_OK) == 0) {
-        args_.push_back("--config-write-root");
-        args_.push_back(abs_parent.string());
+    if (const auto target = ResolveStudioConfigWriteTarget(options)) {
+      if (target->config_path != options.config_path) {
+        for (std::size_t i = 0; i + 1 < args_.size(); ++i) {
+          if (args_[i] == "--config") {
+            args_[i + 1] = target->config_path;
+            break;
+          }
+        }
       }
+      args_.push_back("--config-write-root");
+      args_.push_back(target->write_root);
     }
   }
   proc.log_path.clear();

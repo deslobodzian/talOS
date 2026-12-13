@@ -1,6 +1,8 @@
 #include "talOS/mechanisms/roller_with_sensor.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <string>
 
 namespace talos::mechanisms {
@@ -30,13 +32,31 @@ RollerWithSensor::RollerWithSensor(Node& node, std::string_view name)
   // scores on it), so the debounce counts observed time.
   piece_debounce_ =
       Debounce{params.micros("sensor_debounce_us", 0), ObservationGap(node)};
-  intake_v_ = params.number("intake_v");
-  hold_v_ = params.optional_number("hold_v");
-  eject_v_ = params.number("eject_v");
+  const double max_v = MotorConfigOf(node, name).max_voltage;
+  const auto voltage_bound = [max_v](double initial_v) {
+    return std::max(max_v, std::abs(initial_v));
+  };
+  const double initial_intake_v = params.number("intake_v");
+  const double intake_bound_v = voltage_bound(initial_intake_v);
+  intake_v_ = TunableDouble{node, params.key("intake_v"), -intake_bound_v,
+                            intake_bound_v};
+  if (const std::optional<double> initial_hold_v =
+          params.optional_number("hold_v");
+      initial_hold_v.has_value()) {
+    const double hold_bound_v = voltage_bound(*initial_hold_v);
+    hold_v_.emplace(node, params.key("hold_v"), -hold_bound_v, hold_bound_v);
+  }
+  const double initial_eject_v = params.number("eject_v");
+  const double eject_bound_v = voltage_bound(initial_eject_v);
+  eject_v_ =
+      TunableDouble{node, params.key("eject_v"), -eject_bound_v, eject_bound_v};
   eject_time_ = params.micros("eject_us");
   if (eject_time_ <= Duration::zero()) params.fail("eject_us", "must be > 0");
   idle_runs_ = params.get<bool>("idle_runs", false);
-  feed_v_ = params.number("feed_v", intake_v_);
+  const double initial_feed_v = params.number("feed_v", initial_intake_v);
+  const double feed_bound_v = voltage_bound(initial_feed_v);
+  feed_v_ = TunableDouble{node, params.key("feed_v"), initial_intake_v,
+                          -feed_bound_v, feed_bound_v};
   feed_time_ = params.micros(
       "feed_us",
       std::chrono::duration_cast<std::chrono::microseconds>(eject_time_)
@@ -147,16 +167,16 @@ void RollerWithSensor::update() {
       // cannot read: a piece may arrive during the gap. A held piece keeps
       // hold_v, and a timed eject or feed runs its clock, since neither
       // needs the sensor to stop.
-      if (sensor_connected_) volts = intake_v_;
+      if (sensor_connected_) volts = intake_v_.value();
       break;
     case RollerPhase::kHolding:
-      volts = hold_v_;
+      if (hold_v_.has_value()) volts = hold_v_->value();
       break;
     case RollerPhase::kEjecting:
-      volts = eject_v_;
+      volts = eject_v_.value();
       break;
     case RollerPhase::kFeeding:
-      volts = feed_v_;
+      volts = feed_v_.value();
       break;
   }
   // Only a live request drives; anything not set this tick is neutral.

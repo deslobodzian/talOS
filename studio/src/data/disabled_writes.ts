@@ -111,6 +111,7 @@ export interface ParamTuningEntry {
   saved_value: number;
   requested_value: number|null;
   dirty: boolean;
+  live_tunable: boolean;
 }
 
 export interface TuningResponse {

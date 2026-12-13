@@ -45,6 +45,7 @@
 
 #include "control/control_generated.h"
 #include "talOS/devices/devices.h"
+#include "talOS/devices/tuning.h"
 #include "talOS/mechanisms/params.h"
 #include "talOS/node/node.h"
 
@@ -118,10 +119,10 @@ class VelocityMechanism {
   Duration ramp_gap_;
 
   double max_rps_{0};
-  double entry_rps_{0};
-  double exit_frac_{0};
+  TunableDouble entry_rps_;
+  TunableDouble exit_frac_;
   int entry_tick_count_{1};
-  double spin_down_rps2_{0};
+  TunableDouble spin_down_rps2_;
   int slot_{0};
 
   bool requested_{false};

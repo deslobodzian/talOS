@@ -14,6 +14,9 @@
 namespace talos::mechanisms {
 namespace {
 
+constexpr double kMinPositiveToleranceRot = std::numeric_limits<double>::min();
+constexpr double kMaxFiniteToleranceRot = std::numeric_limits<double>::max();
+
 Homing ParseHoming(const Params& params) {
   const std::string value = params.get<std::string>("homing", "none");
   if (value == "none") return Homing::kNone;
@@ -59,7 +62,10 @@ PositionMechanism::PositionMechanism(Node& node, std::string_view name)
       motor_{node, name},
       ds_{node} {
   const Params params{node, name};
-  tolerance_rot_ = params.positive("tolerance_rot");
+  static_cast<void>(params.positive("tolerance_rot"));
+  tolerance_rot_ =
+      TunableDouble{node, params.key("tolerance_rot"), kMinPositiveToleranceRot,
+                    kMaxFiniteToleranceRot};
   at_goal_debounce_ = params.micros("at_goal_debounce_us", 0);
   min_rot_ = params.limit("min_rot", -kInfiniteRot);
   max_rot_ = params.limit("max_rot", kInfiniteRot);
@@ -537,6 +543,7 @@ void PositionMechanism::drive_goal(Request request, double request_rot,
     idle(PositionPhase::kReady);
     return;
   }
+  const double tolerance_rot = tolerance_rot_.value();
   double wrapped_goal = 0.0;
   if (request == Request::kHold) {
     // Hold the physical position latched when this hold began, clamped to the
@@ -556,7 +563,7 @@ void PositionMechanism::drive_goal(Request request, double request_rot,
         held_rot_.has_value() && interruptions != held_interruptions_;
     const double here_rot = std::clamp(position_rot_, min_rot_, max_rot_);
     if (!held_rot_ ||
-        (interrupted && std::abs(here_rot - *held_rot_) > tolerance_rot_)) {
+        (interrupted && std::abs(here_rot - *held_rot_) > tolerance_rot)) {
       held_rot_ = here_rot;
     }
     held_interruptions_ = interruptions;
@@ -584,13 +591,13 @@ void PositionMechanism::drive_goal(Request request, double request_rot,
   // A new goal (beyond tolerance of the last anchor) restarts the move
   // timer and the at-goal debounce.
   if (!goal_anchor_rot_ ||
-      std::abs(goal - *goal_anchor_rot_) > tolerance_rot_) {
+      std::abs(goal - *goal_anchor_rot_) > tolerance_rot) {
     goal_anchor_rot_ = goal;
     goal_since_ = now;
     at_goal_debounce_state_.reset();
     stall_debounce_.reset();
   }
-  const bool near = std::abs(position_rot_ - goal) <= tolerance_rot_;
+  const bool near = std::abs(position_rot_ - goal) <= tolerance_rot;
   const bool position_recent = SampleRecentAtTick(
       motor_.position_age(), link_->age(), readiness_age_bound_);
   phase_ = at_goal_debounce_state_.update(near && position_recent, now)
