@@ -119,13 +119,16 @@ class Chassis:
         self.velocity = (vx, vy, omega)
 
     def publish(self, *, sample_time_ns=None, modules_valid=True,
-                yaw_valid=True, distance_m=None):
+                yaw_valid=True, distance_m=None,
+                vx_mps=None, vy_mps=None, omega_radps=None):
         fields = dict(
             sample_time_ns=(self.sim.now_ns
                             if sample_time_ns is None else sample_time_ns),
             enabled=False, modules_valid=modules_valid, yaw_valid=yaw_valid,
-            vx_mps=self.velocity[0], vy_mps=self.velocity[1],
-            omega_radps=self.velocity[2], yaw_rad=self.yaw)
+            vx_mps=self.velocity[0] if vx_mps is None else vx_mps,
+            vy_mps=self.velocity[1] if vy_mps is None else vy_mps,
+            omega_radps=self.velocity[2] if omega_radps is None else omega_radps,
+            yaw_rad=self.yaw)
         for i in range(len(MODULES)):
             fields[f"module{i}_distance_m"] = (
                 self.distances[i] if distance_m is None else distance_m)

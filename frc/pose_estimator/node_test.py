@@ -7,6 +7,7 @@ Factor-graph-specific and binary/replay tests live in backend_test.py.
 """
 
 import math
+import types
 import unittest
 
 import talos
@@ -369,7 +370,7 @@ class EstimatorTest(EstimatorTestCase):
 
     def test_relocalization_requires_recent_distinct_consecutive_evidence(self):
         for backend in BACKENDS:
-            for interruption in ("timeout", "replay", "accepted", "rejected"):
+            for interruption in ("timeout", "replay", "accepted"):
                 with self.subTest(backend=backend, interruption=interruption):
                     chassis = self.start(backend, cameras=("front_camera",))
                     timestamp = self.estimate().sample_time_ns
@@ -380,18 +381,53 @@ class EstimatorTest(EstimatorTestCase):
                     elif interruption == "accepted":
                         self.observe()
                         chassis.hold(DT)
-                    elif interruption == "rejected":
-                        self.observe(std=(0.0, 0.05, 0.05))
-                        chassis.hold(DT)
                     for _ in range(2):
                         self.observe(x=4.0, time_ns=(
                             timestamp if interruption == "replay" else None))
                         chassis.hold(DT)
                     self.assertEqual(self.counts(),
                                      (1, 3) if interruption == "accepted"
-                                     else (0, 4) if interruption == "rejected"
                                      else (0, 3))
                     self.assertPoseHeld((0.0, 0.0, 0.0))
+
+    # REQ-CONTRACT-26
+    def test_rejected_frame_from_other_camera_does_not_wipe_relocalization(self):
+        """With 2+ cameras, a single rejected frame (stale, future, pre-odometry,
+        out-of-field, NaN, or tiny std) from camera B is counted as rejected
+        without wiping valid relocalization candidates from cameras A and C."""
+        bad_frames = (
+            ("stale", dict(age_s=0.55)),
+            ("future", dict(age_s=-0.1)),
+            ("pre_odometry", dict(time_ns=1)),
+            ("out_of_field", dict(x=FIELD_LENGTH_M + 1.0)),
+            ("nan", dict(x=math.nan)),
+            ("tiny_std", dict(std=(0.0, 0.05, 0.05))),
+        )
+        cameras = ("front_camera", "side_camera", "back_camera")
+        for backend in BACKENDS:
+            for name, bad_frame in bad_frames:
+                with self.subTest(backend=backend, bad_frame=name):
+                    chassis = self.start(backend, cameras=cameras)
+                    chassis.hold(0.6)
+                    self.observe("front_camera", x=4.0, std=(0.001, 0.001, 0.001))
+                    chassis.hold(DT)
+                    self.assertEqual(self.counts(), (0, 1))
+                    self.assertPoseHeld((0.0, 0.0, 0.0))
+
+                    self.observe("side_camera", **bad_frame)
+                    chassis.hold(DT)
+                    self.assertEqual(self.counts(), (0, 2))
+                    self.assertPoseHeld((0.0, 0.0, 0.0))
+
+                    self.observe("back_camera", x=4.0, std=(0.001, 0.001, 0.001))
+                    chassis.hold(DT)
+                    self.assertEqual(self.counts(), (0, 3))
+                    self.assertPoseHeld((0.0, 0.0, 0.0))
+
+                    self.observe("front_camera", x=4.0, std=(0.001, 0.001, 0.001))
+                    chassis.hold(DT)
+                    self.assertEqual(self.counts(), (1, 3))
+                    self.assertAlmostEqual(self.pose()[0], 4.0, delta=0.1)
 
     def test_relocalization_compensates_for_odometry_between_candidates(self):
         for backend in BACKENDS:
@@ -902,6 +938,68 @@ class EstimatorTest(EstimatorTestCase):
                     self.assertTrue(self.estimate().valid)
                     self.assertAlmostEqual(self.pose()[0], chassis.x,
                                            places=4)
+
+    # REQ-CONTRACT-26
+    def test_non_finite_drivetrain_velocities_are_never_republished(self):
+        """Drivetrain samples with NaN/Inf velocities are rejected by integrate()
+        (never integrated or held as velocity), sustained bad samples fail closed
+        to invalid with zero velocity, and update() itself fails closed to 0.0 if
+        drive_sample holds a non-finite velocity."""
+        cases = (
+            ("vx_nan", dict(vx_mps=math.nan)),
+            ("vy_inf", dict(vy_mps=math.inf)),
+            ("omega_ninf", dict(omega_radps=-math.inf)),
+        )
+        for backend in BACKENDS:
+            for name, bad_vel in cases:
+                with self.subTest(backend=backend, case=name):
+                    chassis = self.start(backend)
+                    chassis.drive(1.0, 0.0, 0.0, 0.2)
+                    held = self.pose()
+
+                    # Single bad sample is rejected by integrate(): pose and
+                    # finite velocity remain held.
+                    chassis.advance(1.0, 0.0, 0.0)
+                    chassis.publish(**bad_vel)
+                    self.sim.step(DT)
+                    e = self.estimate()
+                    self.assertTrue(all(map(math.isfinite, (
+                        e.velocity_vx_mps, e.velocity_vy_mps,
+                        e.velocity_omega_radps))))
+                    self.assertPoseHeld(held)
+
+                    # Sustained bad samples past drivetrain_timeout_us go invalid
+                    # and report zero velocity.
+                    chassis.drive(1.0, 0.0, 0.0, 0.16, **bad_vel)
+                    e = self.estimate()
+                    self.assertFalse(e.valid)
+                    self.assertPoseHeld(held)
+                    self.assertEqual(
+                        (e.velocity_vx_mps, e.velocity_vy_mps,
+                         e.velocity_omega_radps), (0.0, 0.0, 0.0))
+
+                    # Next finite sample restores validity and velocity.
+                    chassis.drive(1.0, 0.0, 0.0, DT)
+                    e = self.estimate()
+                    self.assertTrue(e.valid)
+                    self.assertEqual(
+                        (e.velocity_vx_mps, e.velocity_vy_mps,
+                         e.velocity_omega_radps), (1.0, 0.0, 0.0))
+                    self.assertAlmostEqual(self.pose()[0], chassis.x, places=4)
+
+                    # Defense-in-depth: update() itself fails closed to 0.0 if
+                    # drive_sample carries a non-finite velocity.
+                    self.node.drive_sample = types.SimpleNamespace(
+                        vx_mps=bad_vel.get("vx_mps", 1.0),
+                        vy_mps=bad_vel.get("vy_mps", 0.5),
+                        omega_radps=bad_vel.get("omega_radps", 0.2),
+                    )
+                    self.sim.step(DT)
+                    e = self.estimate()
+                    self.assertTrue(e.valid)
+                    self.assertEqual(
+                        (e.velocity_vx_mps, e.velocity_vy_mps,
+                         e.velocity_omega_radps), (0.0, 0.0, 0.0))
 
     # REQ-CONTRACT-26
     def test_a_gap_shorter_than_the_timeout_holds_the_last_sample(self):

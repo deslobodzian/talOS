@@ -241,6 +241,10 @@ def _odometry_at(samples, time_s):
                                       twist.dtheta * fraction))
 
 
+def _is_finite_pose(pose):
+    return all(map(math.isfinite, (pose.X(), pose.Y(), pose.rotation().radians())))
+
+
 class KalmanBackend:
     """wpimath.estimator.SwerveDrive4PoseEstimator."""
 
@@ -386,47 +390,49 @@ class FactorGraphBackend:
         # wpimath SwerveDriveOdometry's step: the wheels' twist, with the
         # gyro's heading change in place of the wheels'.
         wheels = self.kinematics.toTwist2d(self.positions, positions)
-        twist = Twist2d(wheels.dx, wheels.dy,
-                        (yaw - self.yaw).radians())
+        twist = Twist2d(wheels.dx, wheels.dy, (yaw - self.yaw).radians())
         previous = self.samples[-1]
         guess = self.estimate.exp(twist)
-        sample = self._append(time_s, previous.odometry.exp(twist))
-        graph = self.gtsam.NonlinearFactorGraph()
-        noise = self.gtsam.noiseModel.Diagonal.Sigmas(
-            self.odometry_std * math.sqrt(
-                max(time_s - previous.time_s, self.min_step_s)
-                / self.update_period_s))
-        graph.add(self.gtsam.BetweenFactorPose2(
-            previous.key, sample.key, self._pose2(Pose2d().exp(twist)),
-            noise))
-        values = self.gtsam.Values()
-        values.insert(sample.key, self._pose2(guess))
-        stamps = self.gtsam.FixedLagSmootherKeyTimestampMap()
-        stamps.insert((sample.key, time_s))
-        if not self._update(graph, values, stamps, "odometry"):
-            self._restart(guess)
+        odometry = previous.odometry.exp(twist)
+        finite_odometry = _is_finite_pose(odometry)
+        sample = self._append(time_s, odometry if finite_odometry else previous.odometry)
+        if not (finite_odometry and _is_finite_pose(guess)) or self.smoother is None:
+            self._restart(guess if finite_odometry else odometry, "odometry")
+        else:
+            g = self.gtsam
+            graph, values = g.NonlinearFactorGraph(), g.Values()
+            stamps = g.FixedLagSmootherKeyTimestampMap()
+            noise = g.noiseModel.Diagonal.Sigmas(self.odometry_std * math.sqrt(
+                max(time_s - previous.time_s, self.min_step_s) / self.update_period_s))
+            graph.add(g.BetweenFactorPose2(
+                previous.key, sample.key, self._pose2(Pose2d().exp(twist)), noise))
+            values.insert(sample.key, self._pose2(guess))
+            stamps.insert((sample.key, time_s))
+            if not self._update(graph, values, stamps, "odometry"):
+                self._restart(guess, "odometry")
         self.yaw, self.positions = yaw, positions
 
     def add_observation(self, time_s, pose, std_devs):
+        if self.smoother is None:
+            self._restart(self.estimate, "observation")
+            if self.smoother is None:
+                return False
         sample = self._attach(time_s)
-        # The observed pose moved by the odometry from time_s to the sample.
-        moved = pose.transformBy(
-            Transform2d(self._odometry_at(time_s), sample.odometry))
-        graph = self.gtsam.NonlinearFactorGraph()
-        graph.add(self.gtsam.PriorFactorPose2(
-            sample.key, self._pose2(moved),
-            self.gtsam.noiseModel.Diagonal.Sigmas(np.array(std_devs))))
-        if self._update(graph, self.gtsam.Values(),
-                        self.gtsam.FixedLagSmootherKeyTimestampMap(),
-                        "observation"):
+        moved = pose.transformBy(Transform2d(self._odometry_at(time_s), sample.odometry))
+        if not _is_finite_pose(moved):
+            self._count_failure("observation")
+            return False
+        g = self.gtsam
+        graph = g.NonlinearFactorGraph()
+        graph.add(g.PriorFactorPose2(
+            sample.key, self._pose2(moved), g.noiseModel.Diagonal.Sigmas(np.array(std_devs))))
+        if self._update(graph, g.Values(), g.FixedLagSmootherKeyTimestampMap(), "observation"):
             return True
-        self._restart(self.estimate)
+        self._restart(self.estimate, "observation")
         return False
 
     def reset(self, yaw, positions, pose=None):
-        """Adopts (yaw, positions) as the odometry baseline: each step's
-        factor is built from differences, so the graph needs nothing else.
-        With `pose`, the smoother restarts there."""
+        """Adopts (yaw, positions) as the odometry baseline; restarts at `pose` if given."""
         if pose is not None:
             self._restart(pose)
         self.yaw, self.positions = yaw, positions
@@ -451,22 +457,37 @@ class FactorGraphBackend:
             self.samples.popleft()
         return sample
 
-    def _restart(self, pose):
+    def _count_failure(self, kind):
+        if kind == "odometry":
+            self.odometry_failure_count += 1
+        else:
+            self.observation_failure_count += 1
+
+    def _restart(self, pose, kind="odometry"):
         """A new smoother holding only the newest sample, at `pose` under the
-        prior_std prior, as at startup. Every older key and observation
-        prior is gone; older samples keep only their odometry."""
+        prior_std prior; falls back to the last finite estimate (or origin)."""
         self.origin = self.samples[-1]
-        self.smoother = self.gtsam.IncrementalFixedLagSmoother(
-            self.lag_s, self.gtsam.ISAM2Params())
-        graph = self.gtsam.NonlinearFactorGraph()
-        graph.add(self.gtsam.PriorFactorPose2(
-            self.origin.key, self._pose2(pose), self.prior_noise))
-        values = self.gtsam.Values()
-        values.insert(self.origin.key, self._pose2(pose))
-        stamps = self.gtsam.FixedLagSmootherKeyTimestampMap()
-        stamps.insert((self.origin.key, self.origin.time_s))
-        self.smoother.update(graph, values, stamps)
-        self._read_estimate()
+        fallback = self.estimate if _is_finite_pose(self.estimate) else Pose2d()
+        failed = not _is_finite_pose(pose)
+        for candidate in ((fallback,) if failed else (pose, fallback)):
+            try:
+                g = self.gtsam
+                self.smoother = g.IncrementalFixedLagSmoother(self.lag_s, g.ISAM2Params())
+                pose2 = self._pose2(candidate)
+                graph, values = g.NonlinearFactorGraph(), g.Values()
+                stamps = g.FixedLagSmootherKeyTimestampMap()
+                graph.add(g.PriorFactorPose2(self.origin.key, pose2, self.prior_noise))
+                values.insert(self.origin.key, pose2)
+                stamps.insert((self.origin.key, self.origin.time_s))
+                self.smoother.update(graph, values, stamps)
+                self._read_estimate()
+                if failed:
+                    self._count_failure(kind)
+                return
+            except _GTSAM_ERRORS:
+                failed = True
+        self.estimate, self.smoother = fallback, None
+        self._count_failure(kind)
 
     def _update(self, graph, values, stamps, kind):
         """Folds the factors into the smoother and reads the new estimate;
@@ -475,10 +496,7 @@ class FactorGraphBackend:
             self.smoother.update(graph, values, stamps)
             self._read_estimate()
         except _GTSAM_ERRORS:
-            if kind == "odometry":
-                self.odometry_failure_count += 1
-            else:
-                self.observation_failure_count += 1
+            self._count_failure(kind)
             return False
         return True
 
@@ -712,13 +730,13 @@ class PoseEstimator:
         pose = self.backend.pose() if self.first_ns is not None else Pose2d()
         valid = drive is not None
         self.last_valid = valid
+        vel = (drive.vx_mps, drive.vy_mps, drive.omega_radps) if drive else ()
+        vx, vy, omega = vel if vel and all(map(math.isfinite, vel)) else (0.0, 0.0, 0.0)
         self.state.send(
             sample_time_ns=self.latest_ns,
             pose_x_m=pose.X(), pose_y_m=pose.Y(),
             pose_yaw_rad=pose.rotation().radians(),
-            velocity_vx_mps=drive.vx_mps if drive else 0.0,
-            velocity_vy_mps=drive.vy_mps if drive else 0.0,
-            velocity_omega_radps=drive.omega_radps if drive else 0.0,
+            velocity_vx_mps=vx, velocity_vy_mps=vy, velocity_omega_radps=omega,
             valid=valid,
             localized=self.localized,
             observation_accepted_count=self.accepted,
@@ -799,7 +817,8 @@ class PoseEstimator:
             return False  # age counts from this state's publication
         positions = module_positions(d)
         if not (d.modules_valid and d.yaw_valid and d.sample_time_ns > 0
-                and positions is not None and math.isfinite(d.yaw_rad)):
+                and positions is not None and math.isfinite(d.yaw_rad)
+                and all(map(math.isfinite, (d.vx_mps, d.vy_mps, d.omega_radps)))):
             return False
         if (d.sample_time_ns < self.checked_ns
                 or (d.sample_time_ns == self.checked_ns
@@ -898,27 +917,19 @@ class PoseEstimator:
             self.rejected += 1
 
     def acceptable(self, o, camera):
-        values = (o.pose_x_m, o.pose_y_m, o.pose_yaw_rad)
-        std_devs = (o.x_std_m, o.y_std_m, o.yaw_std_rad)
-        if not all(map(math.isfinite, values + std_devs)):
-            self.relocalization_candidates.clear()
-            return False
-        if (min(o.x_std_m, o.y_std_m) < MIN_OBSERVATION_STD_M
+        values = (o.pose_x_m, o.pose_y_m, o.pose_yaw_rad,
+                  o.x_std_m, o.y_std_m, o.yaw_std_rad)
+        if (not all(map(math.isfinite, values))
+                or min(o.x_std_m, o.y_std_m) < MIN_OBSERVATION_STD_M
                 or o.yaw_std_rad < MIN_OBSERVATION_STD_RAD
-                or self.first_ns is None):
-            self.relocalization_candidates.clear()
+                or self.first_ns is None
+                or not 0.0 <= o.pose_x_m <= self.field_length_m
+                or not 0.0 <= o.pose_y_m <= self.field_width_m
+                or o.sample_time_ns < self.first_ns):
             return False
-        if (not 0.0 <= o.pose_x_m <= self.field_length_m
-                or not 0.0 <= o.pose_y_m <= self.field_width_m):
-            self.relocalization_candidates.clear()
-            return False
-        if o.sample_time_ns < self.first_ns:
-            self.relocalization_candidates.clear()
-            return False  # nothing to attach it to
         latest_s, time_s = self.latest_ns / _NS, o.sample_time_ns / _NS
         if (time_s - latest_s > self.future_tolerance_s
                 or latest_s - time_s > self.max_age_s):
-            self.relocalization_candidates.clear()
             return False
         reference_time = min(time_s, latest_s)
         pose = Pose2d(o.pose_x_m, o.pose_y_m, Rotation2d(o.pose_yaw_rad))

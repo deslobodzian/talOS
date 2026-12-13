@@ -8,6 +8,7 @@ determinism. Observer node matrix cases live in node_test.py.
 # matrix: n/a 1, 3, 9 (factor-graph backend and binary/replay tests; observer matrix cases are in node_test.py)
 
 import json
+import math
 import os
 import subprocess
 import tempfile
@@ -21,6 +22,7 @@ from frc.pose_estimator.pose_estimator_test_support import (
     DT,
     EstimatorTestCase,
     RaisingSmoother,
+    estimator,
     robot_toml,
 )
 from pose_estimator import topics
@@ -145,6 +147,126 @@ class FactorGraphBackendTest(EstimatorTestCase):
             self.sim.step(DT)
         self.assertFalse(self.estimate().valid)
         self.assertPoseHeld(held)
+
+    # REQ-CONTRACT-26
+    def test_factor_graph_restart_handles_non_finite_guess_and_reset_pose(self):
+        """A non-finite odometry guess, corrupted estimate, or non-finite
+        reset() pose never escapes FactorGraphBackend._restart(); the smoother
+        falls back cleanly to the last finite estimate (or origin), counts the
+        failure, and resumes normal estimation on the next valid tick."""
+        class _NanTwistKinematics:
+            def toTwist2d(self, *_):
+                return estimator.Twist2d(math.nan, 0.0, 0.0)
+
+        chassis = self.start("factor_graph")
+        chassis.drive(1.0, 0.0, 0.0, 0.2)
+        backend = self.node.backend
+        before = self.pose()
+
+        # 1. Non-finite twist/guess in add_odometry() falls back to last finite estimate.
+        orig_kinematics = backend.kinematics
+        backend.kinematics = _NanTwistKinematics()
+        chassis.drive(1.0, 0.0, 0.0, DT)
+        backend.kinematics = orig_kinematics
+        self.assertTrue(self.estimate().valid)
+        self.assertPoseHeld(before)
+        status = self.status()
+        self.assertEqual(status.factor_graph_odometry_failure_count, 1)
+        self.assertTrue(status.alert_warning_factor_graph_failure)
+        # Next valid ticks work normally and clear the alert.
+        chassis.drive(1.0, 0.0, 0.0, 0.1)
+        self.assertAlmostEqual(self.pose()[0], before[0] + 0.1, places=3)
+        self.assertFalse(self.status().alert_warning_factor_graph_failure)
+
+        # 2. Both guess and estimate non-finite fall back to origin Pose2d().
+        backend.estimate = estimator.Pose2d(math.nan, 0.0, estimator.Rotation2d())
+        chassis.drive(1.0, 0.0, 0.0, DT)
+        self.assertTrue(self.estimate().valid)
+        self.assertPoseHeld((0.0, 0.0, 0.0))
+        status = self.status()
+        self.assertEqual(status.factor_graph_odometry_failure_count, 2)
+        self.assertTrue(status.alert_warning_factor_graph_failure)
+        chassis.drive(1.0, 0.0, 0.0, 0.1)
+        self.assertAlmostEqual(self.pose()[0], 0.1, places=3)
+        self.assertFalse(self.status().alert_warning_factor_graph_failure)
+
+        # 3. Non-finite reset() pose is contained and leaves the last good pose intact.
+        before_reset = self.pose()
+        backend.reset(backend.yaw, backend.positions,
+                      estimator.Pose2d(math.inf, 0.0, estimator.Rotation2d()))
+        chassis.hold(DT)
+        self.assertPoseHeld(before_reset)
+        status = self.status()
+        self.assertEqual(status.factor_graph_odometry_failure_count, 3)
+        self.assertTrue(status.alert_warning_factor_graph_failure)
+
+    # REQ-CONTRACT-26
+    def test_factor_graph_survives_raising_restart_and_recovers(self):
+        """Even when GTSAM raises inside _restart() itself (during add_odometry,
+        add_observation, or reset), no exception escapes, failure counters
+        increment, and the backend recovers cleanly on the next valid tick."""
+        class _FailingRestartGtsam:
+            def __init__(self, real_gtsam):
+                self.ISAM2Params = real_gtsam.ISAM2Params
+                self.NonlinearFactorGraph = real_gtsam.NonlinearFactorGraph
+                self.Values = real_gtsam.Values
+                self.FixedLagSmootherKeyTimestampMap = (
+                    real_gtsam.FixedLagSmootherKeyTimestampMap)
+                self.PriorFactorPose2 = real_gtsam.PriorFactorPose2
+                self.BetweenFactorPose2 = real_gtsam.BetweenFactorPose2
+                self.Pose2 = real_gtsam.Pose2
+                self.noiseModel = real_gtsam.noiseModel
+
+            def IncrementalFixedLagSmoother(self, *_):
+                return RaisingSmoother()
+
+        chassis = self.start("factor_graph")
+        chassis.drive(1.0, 0.0, 0.0, 0.2)
+        backend = self.node.backend
+        before = self.pose()
+        orig_gtsam = backend.gtsam
+
+        # Both _update() and _restart() raise on odometry.
+        backend.smoother = RaisingSmoother()
+        backend.gtsam = _FailingRestartGtsam(orig_gtsam)
+        chassis.drive(1.0, 0.0, 0.0, DT)
+        self.assertTrue(self.estimate().valid)
+        self.assertPoseHeld(before)
+        status = self.status()
+        self.assertGreaterEqual(status.factor_graph_odometry_failure_count, 2)
+        self.assertTrue(status.alert_warning_factor_graph_failure)
+
+        # Observation while smoother is down counts observation failure cleanly.
+        self.observe(x=chassis.x + 0.3)
+        self.sim.step(DT)
+        self.assertEqual(self.counts(), (0, 1))
+        self.assertPoseHeld(before)
+        status = self.status()
+        self.assertEqual(status.factor_graph_observation_failure_count, 1)
+        self.assertTrue(status.alert_warning_factor_graph_failure)
+
+        # reset() while smoother creation raises is also contained.
+        odom_before_reset = status.factor_graph_odometry_failure_count
+        backend.reset(backend.yaw, backend.positions,
+                      estimator.Pose2d(1.0, 1.0, estimator.Rotation2d()))
+        self.sim.step(DT)
+        self.assertPoseHeld(before)
+        status = self.status()
+        self.assertEqual(status.factor_graph_odometry_failure_count,
+                         odom_before_reset + 1)
+        self.assertTrue(status.alert_warning_factor_graph_failure)
+
+        # Restoring GTSAM lets the next valid tick rebuild and fuse normally.
+        backend.gtsam = orig_gtsam
+        chassis.drive(1.0, 0.0, 0.0, DT)
+        self.assertTrue(self.estimate().valid)
+        self.assertAlmostEqual(self.pose()[0], before[0] + DT, places=4)
+        self.assertFalse(self.status().alert_warning_factor_graph_failure)
+        chassis.drive(1.0, 0.0, 0.0, 0.1)
+        self.observe(x=self.pose()[0] + 0.3)
+        chassis.hold(DT)
+        self.assertEqual(self.counts(), (1, 1))
+        self.assertGreater(self.pose()[0], before[0] + DT + 0.2)
 
 
 class BinaryTest(unittest.TestCase):
