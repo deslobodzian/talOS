@@ -8,7 +8,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <charconv>
 #include <chrono>
 #include <csignal>
 #include <cstddef>
@@ -36,8 +35,6 @@
 
 namespace talos::launcher {
 namespace {
-
-constexpr int kMaxTcpPort = 65535;
 
 // Writes manifest.json atomically and tracks failure/recovery transitions so
 // repeated failures log once and recovery logs once. Safe from any thread via
@@ -422,7 +419,7 @@ int Launcher::RefuseLaunch(std::string_view reason,
   }
   if (stdout_fd >= 0) {
     refusal_output->Add(stdout_fd, "/dev/null", kStudioBridgeName, pid,
-                        /*echo=*/false, "listening ");
+                        /*echo=*/false, std::string{kStudioListeningPrefix});
   }
 
   ServiceNotifier notifier;
@@ -452,19 +449,11 @@ int Launcher::RefuseLaunch(std::string_view reason,
     if (port_announced) return;
     const auto matched = refusal_output->MatchedLine("/dev/null", pid);
     if (!matched) return;
-    constexpr std::string_view kPrefix = "listening ";
-    if (!matched->starts_with(kPrefix)) return;
-    const std::string_view value =
-        std::string_view{*matched}.substr(kPrefix.size());
-    int bound = 0;
-    const auto* end = value.data() + value.size();
-    const auto [ptr, ec] = std::from_chars(value.data(), end, bound);
-    if (!value.empty() && ec == std::errc{} && ptr == end && bound >= 1 &&
-        bound <= kMaxTcpPort) {
+    if (const auto bound = ParseStudioListeningPort(*matched)) {
       port_announced = true;
       ConsoleLine(std::cout) << "[launcher] Launch refused; serving refusal on "
                                 "http://localhost:"
-                             << bound << "/drive\n";
+                             << *bound << "/drive\n";
     }
   };
 
@@ -541,7 +530,7 @@ int Launcher::RefuseLaunch(std::string_view reason,
 
 int Launcher::FinalizeSession(SessionManifest& manifest,
                               std::vector<NodeProcessInfo>& procs,
-                              const std::optional<StudioBridge>& studio,
+                              const std::vector<internal::NodeLaunch>& launches,
                               bool file_thread_refused) {
   // Supervision returns once every run is reaped, after the two-phase stop
   // (bridge, then the rest): nothing below delays an actuator's stop.
@@ -615,7 +604,7 @@ int Launcher::FinalizeSession(SessionManifest& manifest,
   for (std::size_t i = 0; i < procs.size(); ++i) {
     const auto& runs = procs[i].runs;
     exit_not_counted.push_back(runs.empty() || runs.back().stopped_by_session ||
-                               (studio && i == studio->index()));
+                               !launches[i].traits.affects_exit_status);
   }
   int exit_status = SummarizeLogs(procs, exit_not_counted, trim_left, watchdog);
   if (endpoints_refused_ || file_thread_refused) exit_status = 1;

@@ -23,7 +23,8 @@ const event::Registration* MergedLog::source(std::uint16_t source_id) const {
 
 bool MergeLogs(const std::vector<std::string>& log_paths,
                const std::function<bool(const MergedRecord&)>& visit,
-               std::string& error, MergeWarnings warnings) {
+               std::string& error, MergeWarnings warnings,
+               std::vector<std::string>* damage_out) {
   error.clear();
   if (log_paths.empty()) {
     error = "no log files provided";
@@ -43,7 +44,7 @@ bool MergeLogs(const std::vector<std::string>& log_paths,
   // Reads the member's next intact record. A log the reader returned GAP
   // records from, or skipped damage in, still merges, and each is named
   // once, when it ends.
-  const auto advance = [warn](Member& member) {
+  const auto advance = [warn, damage_out](Member& member) {
     event::log::LogReader::Record record;
     if (!member.reader.next(record)) {
       if (const auto& gap = member.first_gap; warn && gap.has_value()) {
@@ -56,9 +57,11 @@ bool MergeLogs(const std::vector<std::string>& log_paths,
       }
       if (const std::string damage =
               event::log::DescribeDamage(member.reader.damage());
-          warn && !damage.empty()) {
-        std::cerr << "warning: damaged log " << member.current.log->path << ": "
-                  << damage << "\n";
+          !damage.empty()) {
+        const std::string detail =
+            "damaged log " + member.current.log->path + ": " + damage;
+        if (damage_out != nullptr) damage_out->push_back(detail);
+        if (warn) std::cerr << "warning: " << detail << "\n";
       }
       return false;
     }
@@ -84,9 +87,9 @@ bool MergeLogs(const std::vector<std::string>& log_paths,
       reader.emplace(path);
     } catch (const event::log::IncompleteLogHeader& e) {
       // A log cut while it was being created holds no records.
-      if (warn) {
-        std::cerr << "warning: skipping " << path << ": " << e.what() << "\n";
-      }
+      const std::string detail = "skipping " + path + ": " + e.what();
+      if (damage_out != nullptr) damage_out->push_back(detail);
+      if (warn) std::cerr << "warning: " << detail << "\n";
       continue;
     } catch (const std::exception& e) {
       error = "failed to open " + path + ": " + e.what();

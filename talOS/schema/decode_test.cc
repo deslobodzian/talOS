@@ -4,6 +4,8 @@
 
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <nlohmann/json.hpp>
 #include <span>
 #include <string>
 #include <vector>
@@ -514,7 +516,99 @@ TEST(Decode, BoundsTotalScalarElementsAgainstArrayAmplification) {
                    builder.GetSize());
     const std::vector<std::byte> payload(33, std::byte{0});
     EXPECT_EQ(DecodeToText(id, payload), "<invalid struct schema>");
+    EXPECT_EQ(DecodeToJson(id, payload),
+              nlohmann::ordered_json({{"error", "invalid struct schema"}}));
   }
+}
+
+// REQ-OPS-15, REQ-OPS-16: DecodeToJson preserves declaration field order,
+// nested structs, fixed arrays, enums, TargetEnvelope headers, exact 64-bit
+// integers, non-finite float tokens ("nan"/"inf"/"-inf"), byte-only hex, and
+// structured error objects.
+TEST(Decode, DecodeToJsonPreservesStructureTypesAndEdgeCases) {
+  // 1. Mixed struct: bool, double, enum, int, nested struct, float in order.
+  const schema_test::Mixed mixed{
+      true,
+      1.5,
+      schema_test::Level::TOP,
+      7,
+      schema_test::Inner{schema_test::Mode::LOW, 0.25f},
+      0.5f};
+  const nlohmann::ordered_json mixed_json =
+      DecodeToJson(Of<schema_test::Mixed>(), BytesOf(mixed));
+  EXPECT_EQ(mixed_json.dump(),
+            "{\"flag\":true,\"position_m\":1.5,\"level\":\"TOP\","
+            "\"sample_count\":7,\"inner\":{\"mode\":\"LOW\",\"offset_m\":0.25},"
+            "\"speed_frac\":0.5}");
+
+  // 2. Unnamed enum falls back to its numeric value.
+  // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
+  const schema_test::Inner unnamed{static_cast<schema_test::Mode>(9), 1.0f};
+  const nlohmann::ordered_json unnamed_json =
+      DecodeToJson(Of<schema_test::Inner>(), BytesOf(unnamed));
+  EXPECT_EQ(unnamed_json["mode"], 9);
+  EXPECT_EQ(unnamed_json["offset_m"], 1.0);
+
+  // 3. Fixed arrays.
+  std::vector<std::byte> arr_bytes(sizeof(schema_test::Arrays));
+  const double samples[3] = {1.0, 2.0, 3.0};
+  std::memcpy(arr_bytes.data(), samples, sizeof samples);
+  const nlohmann::ordered_json arr_json =
+      DecodeToJson(Of<schema_test::Arrays>(), arr_bytes);
+  EXPECT_EQ(arr_json["samples_m"], nlohmann::ordered_json({1.0, 2.0, 3.0}));
+  EXPECT_EQ(arr_json["modes"], nlohmann::ordered_json({"OFF", "OFF"}));
+  ASSERT_EQ(arr_json["inners"].size(), 2U);
+  EXPECT_EQ(arr_json["inners"][0]["mode"], "OFF");
+
+  // 4. Non-finite float and double values serialize as "nan"/"inf"/"-inf".
+  const schema_test::Mixed non_finite{
+      false,
+      std::numeric_limits<double>::quiet_NaN(),
+      schema_test::Level::BOTTOM,
+      0,
+      schema_test::Inner{schema_test::Mode::OFF,
+                         std::numeric_limits<float>::infinity()},
+      -std::numeric_limits<float>::infinity()};
+  const nlohmann::ordered_json nf_json =
+      DecodeToJson(Of<schema_test::Mixed>(), BytesOf(non_finite));
+  EXPECT_EQ(nf_json["position_m"], "nan");
+  EXPECT_EQ(nf_json["inner"]["offset_m"], "inf");
+  EXPECT_EQ(nf_json["speed_frac"], "-inf");
+
+  // 5. TargetEnvelope<M> with exact 64-bit unsigned mode_since_us (> 2^53).
+  const schema_test::Inner inner{schema_test::Mode::HIGH, 2.0f};
+  std::vector<std::byte> env_bytes(kEnvelopeHeaderBytes + sizeof inner);
+  constexpr std::uint64_t kLargeSinceUs = (std::uint64_t{1} << 60) + 77;
+  std::memcpy(env_bytes.data(), &kLargeSinceUs, sizeof kLargeSinceUs);
+  env_bytes[kEnvelopeActiveOffset] = std::byte{1};
+  std::memcpy(env_bytes.data() + kEnvelopeHeaderBytes, &inner, sizeof inner);
+  const nlohmann::ordered_json env_json =
+      DecodeToJson(Envelope(Of<schema_test::Inner>()), env_bytes);
+  EXPECT_EQ(env_json["mode_since_us"].get<std::uint64_t>(), kLargeSinceUs);
+  EXPECT_EQ(env_json["active"], true);
+  EXPECT_EQ(env_json["message"]["mode"], "HIGH");
+  EXPECT_EQ(env_json["message"]["offset_m"], 2.0);
+
+  // 6. Byte-only schema emits {"bytes": N, "hex": "..."} and truncation count.
+  std::vector<std::byte> raw(100);
+  raw[0] = std::byte{0xab};
+  raw[2] = std::byte{0x01};
+  EXPECT_EQ(DecodeToJson(Bytes(), raw),
+            nlohmann::ordered_json({{"bytes", 100}, {"hex", "ab0001"}}));
+  std::vector<std::byte> long_raw(kMaxHexBytes + 10, std::byte{0xff});
+  const nlohmann::ordered_json long_json = DecodeToJson(Bytes(), long_raw);
+  EXPECT_EQ(long_json["bytes"], kMaxHexBytes + 10);
+  EXPECT_EQ(long_json["hex"].get<std::string>().size(), kMaxHexBytes * 2);
+  EXPECT_EQ(long_json["truncated_bytes"], 10);
+
+  // 7. Wrong-size payload and short envelope emit structured error objects.
+  const std::vector<std::byte> short_bytes(3);
+  EXPECT_EQ(
+      DecodeToJson(Of<schema_test::Inner>(), short_bytes),
+      nlohmann::ordered_json({{"error", "3 bytes, schema_test.Inner is 8"}}));
+  EXPECT_EQ(DecodeToJson(Envelope(Of<schema_test::Inner>()), short_bytes),
+            nlohmann::ordered_json(
+                {{"error", "3 bytes, shorter than a target envelope header"}}));
 }
 
 }  // namespace

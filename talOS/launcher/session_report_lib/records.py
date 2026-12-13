@@ -44,65 +44,89 @@ def stats(values, unit="ms"):
             f"max_{unit}": values[-1]}
 
 
-_DECODED_ERROR = re.compile(r"<[^>]*>")
-_DECODED_KEY = re.compile(r"([A-Za-z_]\w*)\s*:")
-_DECODED_NON_FINITE = re.compile(r"(?<=[:\[,\s])-?(?:inf|nan)\b", re.IGNORECASE)
-_DECODED_ENUM = re.compile(
-    r"(?<=[:\[,\s])(?!(?:true|false|null)\b)([A-Za-z_]\w*)(?=\s*[,}\]])"
-)
-
-
 def _is_finite_scalar(value):
     return isinstance(value, bool) or (
         isinstance(value, (int, float)) and math.isfinite(value)
     )
 
 
-def _decode_struct(decoded):
-    if isinstance(decoded, dict):
-        return decoded
-    if not isinstance(decoded, str):
-        return {}
-    text = decoded.strip()
-    if not text.startswith("{"):
-        return {}
-    as_json = _DECODED_ERROR.sub("null", text)
-    as_json = _DECODED_KEY.sub(r'"\1":', as_json)
-    as_json = _DECODED_NON_FINITE.sub("null", as_json)
-    as_json = _DECODED_ENUM.sub(r'"\1"', as_json)
-    try:
-        parsed = json.loads(as_json, parse_constant=_reject_non_finite_json)
-    except (ValueError, RecursionError):
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
+def parse_structured_jsonl(lines):
+    """Parses `log_dump --format structured-jsonl` lines into `(records, meta)`.
+
+    The trailing `{"meta": {...}}` summary record carries `log_damage`,
+    `hardware_not_decoded`, and `hardware_protocol_disagreements`.
+    """
+    records = []
+    meta = {}
+    for line in lines:
+        if not line:
+            continue
+        item = json.loads(line, parse_constant=_reject_non_finite_json)
+        if isinstance(item, dict) and len(item) == 1 and "meta" in item:
+            raw_meta = item["meta"]
+            if isinstance(raw_meta, dict):
+                meta = raw_meta
+            continue
+        records.append(item)
+    return records, meta
+
+
+def envelope_header(decoded):
+    """Returns `(mode_since_us, active)` from a decoded TargetEnvelope dict, or None."""
+    if not isinstance(decoded, dict):
+        return None
+    mode_since_us = decoded.get("mode_since_us")
+    active = decoded.get("active")
+    if (isinstance(mode_since_us, int) and not isinstance(mode_since_us, bool)
+            and mode_since_us >= 0 and isinstance(active, bool)):
+        return (mode_since_us, active)
+    return None
+
+
+def format_decoded(value):
+    """Formats a structured `decoded` JSON value in concise human-readable text."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, dict):
+        inner = ", ".join(f"{k}: {format_decoded(v)}" for k, v in value.items())
+        return "{" + inner + "}"
+    if isinstance(value, list):
+        return "[" + ", ".join(format_decoded(v) for v in value) + "]"
+    if value is None:
+        return ""
+    return str(value)
 
 
 def scalars(decoded):
-    # DecodeToText uses descriptor field names and decimal scalar values. Only
-    # depth-1 top-level scalar fields are returned; nested structs and arrays
-    # never overwrite or leak into top-level keys.
-    parsed = _decode_struct(decoded)
+    """Top-level finite scalar fields from a structured `decoded` dict.
+
+    Only depth-1 scalar fields are returned; nested structs, arrays, strings
+    (including `"nan"`/`"inf"`/`"-inf"`), and non-dict inputs are ignored.
+    """
+    if not isinstance(decoded, dict):
+        return {}
     return {
         key: value
-        for key, value in parsed.items()
+        for key, value in decoded.items()
         if _is_finite_scalar(value)
     }
 
 
 def status_scalars(decoded):
-    # Top-level BridgeStatus scalars plus active can_buses[0..can_bus_count-1]
-    # slot scalars keyed as `can_buses[i].<field>`, so unused zeroed slots
-    # never overwrite active CAN buses (REQ-OPS-16, REQ-OPS-20).
-    parsed = _decode_struct(decoded)
+    """Top-level BridgeStatus scalars plus active `can_buses[0..can_bus_count-1]`
+    slot scalars keyed as `can_buses[i].<field>`, so unused zeroed slots
+    never overwrite active CAN buses (REQ-OPS-16, REQ-OPS-20)."""
+    if not isinstance(decoded, dict):
+        return {}
     found = {
         key: value
-        for key, value in parsed.items()
+        for key, value in decoded.items()
         if _is_finite_scalar(value)
     }
-    buses = parsed.get("can_buses")
+    buses = decoded.get("can_buses")
     if isinstance(buses, list):
         count = found.get("can_bus_count")
-        if "can_bus_count" not in parsed:
+        if "can_bus_count" not in decoded:
             limit = len(buses)
         elif isinstance(count, int) and not isinstance(count, bool) and count >= 0:
             limit = min(count, len(buses))
@@ -147,26 +171,7 @@ def is_target_lane(topic):
             and _TARGET_LANE.fullmatch(topic) is not None)
 
 
-# log_dump's text for a TargetEnvelope<M> starts with its header fields.
-ENVELOPE_HEADER = re.compile(r"\{mode_since_us: (\d+), active: (true|false)")
 TARGET_AGE_LIMIT_MS = 25
-
-
-# log_dump's stderr lines for a log whose reader skipped damaged records, a
-# damaged tail, or an incomplete header (LogReader, DescribeDamage, log_merge).
-# `warning: log gap in ...` is intentionally left unmatched (handled via GAP).
-DAMAGED_LOG = re.compile(r"^warning: ((?:damaged log|skipping) .*)$", re.MULTILINE)
-
-# log_dump's one stderr line for a session whose hardware packets it did
-# not decode: it records another hardware protocol, or this
-# build's codecs reject one of them (talOS/launcher/hardware_record.h).
-HARDWARE_NOT_DECODED = re.compile(
-    r"^log_dump: warning: (hardware packets not decoded: .*)$", re.MULTILINE)
-
-# log_dump's one stderr line for a session whose bridge and launcher
-# recorded different hardware protocols; it reads the bridge's.
-HARDWARE_PROTOCOL_DISAGREES = re.compile(
-    r"^log_dump: (warning: the session's bridge recorded .*)$", re.MULTILINE)
 
 
 # The loops on the actuation path (talOS/process LoopTier): a gap in one is a

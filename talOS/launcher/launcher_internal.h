@@ -6,6 +6,8 @@
 #include <sys/types.h>
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
@@ -13,6 +15,8 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "talOS/configuration/config_parser.h"
@@ -60,8 +64,85 @@ enum class Pruning {
   kUnlocked,  // The lock file is absent and has no room to be created.
 };
 
+// One supervision pass's read of a run's registry row: what RunLiveness
+// judges, the row's `flags`, and whatever else the caller read (`extra`).
+template <typename Extra>
+struct RunRow {
+  RowObservation observation;
+  uint32_t flags{0};
+  Extra extra;
+};
+
+// Reads the row of the run `pid` started in `session_id` at `spawned_ns`
+// (host monotonic): an ACTIVE row with that pid and session and a heartbeat
+// at or after the spawn. An earlier run's row whose pid this run reuses,
+// left active by its kill until the next claim frees it, beats before it.
+// Loads from the mapped segment only: no lock, no disk.
+template <typename Read>
+auto ReadRunRow(const introspect::RegistryMapping* registry, pid_t pid,
+                uint64_t session_id, int64_t spawned_ns, Read&& read)
+    -> std::optional<RunRow<
+        std::invoke_result_t<Read&, const introspect::NodeRecord&, uint32_t>>> {
+  constexpr auto kActive = static_cast<uint64_t>(introspect::SlotState::ACTIVE);
+  if (registry == nullptr) return std::nullopt;
+  for (const auto& record : registry->header()->nodes) {
+    const auto generation = record.generation.load(std::memory_order_acquire);
+    if (record.state.load(std::memory_order_acquire) != kActive) continue;
+    if (record.pid != static_cast<uint64_t>(pid) ||
+        record.session_id != session_id) {
+      continue;
+    }
+    const auto beat =
+        record.heartbeat_monotonic_ns.load(std::memory_order_relaxed);
+    if (beat < spawned_ns) continue;
+    const auto dispatch = record.dispatch_count.load(std::memory_order_relaxed);
+    const auto flags = record.flags.load(std::memory_order_acquire);
+    auto extra = read(record, flags);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (record.generation.load(std::memory_order_relaxed) != generation ||
+        record.state.load(std::memory_order_relaxed) != kActive) {
+      continue;
+    }
+    return RunRow<decltype(extra)>{
+        .observation = {.found = true,
+                        .constructing =
+                            (flags & introspect::kFlagConstructing) != 0,
+                        .heartbeat = beat,
+                        .dispatch = dispatch},
+        .flags = flags,
+        .extra = std::move(extra)};
+  }
+  return std::nullopt;
+}
+
+// Declarative supervision traits differentiating ordinary roster nodes from
+// observer members (such as Studio's bridge) within the single NodeLaunch
+// pipeline.
+struct MemberTraits {
+  // Observer member: excluded from peer continuity (RosterContinues) and
+  // sim_gateway schedule readiness, records realtime outcome silently without
+  // warnings, skips endpoint/delivery/recording checks, gives up rather than
+  // quarantining on restart exhaustion, and is marked failed if no run settled
+  // when the session ends without a stop request (REQ-OPS-30).
+  bool observer{false};
+  // Whether this member's final nonzero exit code sets Launcher::Run's status.
+  bool affects_exit_status{true};
+  // Whether child stdout/stderr are echoed to the launcher console.
+  bool echo_output{true};
+  // Whether a clean exit (status 0) while the session runs restarts on the
+  // non-critical schedule (true for a server such as studio_bridge).
+  bool restart_on_clean_exit{false};
+  // Duration a run must survive before counting as up/settled and holding the
+  // session open (0 for normal nodes; kStudioBridgeSettleInterval for Studio).
+  std::chrono::seconds settle_interval{0};
+  // Launcher-added Studio bridge: positional Studio args, `listening <port>`
+  // capture into proc.http_port & args[kStudioPortArgIndex], no .tlog.
+  bool studio_bridge{false};
+};
+
 // How one roster member is spawned, and its pending restart.
 struct NodeLaunch {
+  MemberTraits traits;
   std::vector<std::string> args;
   std::size_t log_arg{0};  // Index of the --log value in args; 0 for none.
   // Bytes all of this member's runs may log together (its share of the
@@ -112,6 +193,20 @@ struct NodeLaunch {
   // every row the run claims has a heartbeat at or after it
   // (FinalDeliveryCounts).
   int64_t spawned_monotonic_ns{0};
+  // Settle tracking for members with traits.settle_interval > 0.
+  SupervisionTime last_spawn{};
+  bool settled{true};
+  bool came_up{true};
+  // Studio bridge listening-port capture and URL announcement state.
+  uint16_t studio_http_port{0};
+  bool studio_port_observed{false};
+  bool studio_port_announced{false};
+
+  // True while a run with a nonzero settle_interval is live but not yet up.
+  bool IsSettling(const NodeProcessInfo& proc) const {
+    return traits.settle_interval > std::chrono::seconds{0} && proc.pid > 0 &&
+           !proc.exited && !settled;
+  }
 
   // Starts liveness tracking and clears per-run notes for a newly spawned run
   // (or at supervision start for every first run).

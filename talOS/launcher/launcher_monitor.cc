@@ -401,13 +401,12 @@ bool Launcher::CheckEndpoints(NodeProcessInfo& proc,
   return true;
 }
 
-// One supervision pass over a running member other than Studio's bridge:
-// finds its run's row in `registry` (null while unattached), records its
-// progress, recording and realtime flags, checks its live endpoints once,
-// and kills a run whose construction deadline passed or whose progress
-// stopped past the startup grace, judged at the times the supervision
-// clock reads around that row read (RunLiveness::Watch). Returns whether
-// `proc` changed.
+// One supervision pass over a running member: finds its run's row in
+// `registry` (null while unattached), records its progress, realtime (and, for
+// non-observers, recording, delivery-loss, and live-endpoint) state, captures
+// Studio bridge's `listening <port>` when applicable, and kills a run whose
+// construction deadline passed or whose progress stopped past the startup
+// grace. Returns whether `proc` changed.
 bool Launcher::WatchRun(std::size_t member, NodeProcessInfo& proc,
                         internal::NodeLaunch& launch,
                         const introspect::RegistryMapping* registry,
@@ -421,21 +420,24 @@ bool Launcher::WatchRun(std::size_t member, NodeProcessInfo& proc,
   std::optional<DeliveryCounts> delivery;
   struct RowReads {
     std::optional<std::vector<naming::SourceShape>> published;
-    DeliveryCounts loss;
+    std::optional<DeliveryCounts> loss;
   };
   const auto read_row = [&]() -> RowObservation {
     // FinalDeliveryCounts reads a reaped run's row by the same rule.
-    auto row = ReadRunRow(
+    auto row = internal::ReadRunRow(
         registry, proc.pid, options_.session_id, launch.spawned_monotonic_ns,
         [&](const introspect::NodeRecord& record, uint32_t flags) {
           RowReads reads;
-          // Once per run, from the pass that first sees its row active
-          // with its endpoints published (CheckEndpoints).
-          if (launch.compare_endpoints && !launch.endpoints_checked &&
-              (flags & introspect::kFlagConstructing) == 0) {
-            reads.published = PublishedEndpoints(record, flags, live_complete);
+          if (!launch.traits.observer) {
+            // Once per run, from the pass that first sees its row active
+            // with its endpoints published (CheckEndpoints).
+            if (launch.compare_endpoints && !launch.endpoints_checked &&
+                (flags & introspect::kFlagConstructing) == 0) {
+              reads.published =
+                  PublishedEndpoints(record, flags, live_complete);
+            }
+            reads.loss = DeliveryCountsOf(record);
           }
-          reads.loss = DeliveryCountsOf(record);
           return reads;
         });
     if (!row) return {};
@@ -453,16 +455,32 @@ bool Launcher::WatchRun(std::size_t member, NodeProcessInfo& proc,
   const LivenessCheck check = launch.liveness.Watch(options_.supervision_clock,
                                                     read_row, launch.limits);
   if (row_loop_started) launch.loop_started = true;
-  if (NoteRecording(member, proc, launch, recording)) changed = true;
-  if (NoteRealtime(proc, launch, recording)) changed = true;
-  // Kept every pass, posted only when a count first leaves 0: a later
-  // increase rides the next version the launcher posts anyway (at the
-  // latest the one the run's end posts), so a healthy session's counts add
-  // no manifest version.
-  if (delivery && proc.RecordDeliveryLoss(*delivery)) changed = true;
-  if (live) {
-    launch.endpoints_checked = true;
-    if (CheckEndpoints(proc, launch, *live, live_complete)) changed = true;
+  if (launch.traits.studio_bridge && output_) {
+    if (ObserveStudioListeningPort(
+            *output_, NodeOutputPath(options_.output_dir, proc.name), proc,
+            launch.args, launch.studio_http_port, launch.studio_port_observed,
+            launch.settled, launch.studio_port_announced)) {
+      changed = true;
+    }
+  }
+  if (launch.traits.observer) {
+    // Observers record realtime outcome silently without warning or event-log
+    // / delivery-loss / endpoint checks.
+    if (const auto outcome = introspect::RealtimeOf(recording)) {
+      if (proc.RecordRealtime(*outcome)) changed = true;
+    }
+  } else {
+    if (NoteRecording(member, proc, launch, recording)) changed = true;
+    if (NoteRealtime(proc, launch, recording)) changed = true;
+    // Kept every pass, posted only when a count first leaves 0: a later
+    // increase rides the next version the launcher posts anyway (at the
+    // latest the one the run's end posts), so a healthy session's counts add
+    // no manifest version.
+    if (delivery && proc.RecordDeliveryLoss(*delivery)) changed = true;
+    if (live) {
+      launch.endpoints_checked = true;
+      if (CheckEndpoints(proc, launch, *live, live_complete)) changed = true;
+    }
   }
   if (!check.kill.empty()) {
     const bool constructing = (recording & introspect::kFlagConstructing) != 0;

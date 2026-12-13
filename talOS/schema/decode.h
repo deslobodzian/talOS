@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <nlohmann/json.hpp>
 #include <span>
 #include <string>
 #include <string_view>
@@ -37,6 +38,14 @@ using FieldVisitor = std::function<void(const std::string& path, FieldKind kind,
 
 std::string DecodeToText(const Identity& schema,
                          std::span<const std::byte> payload);
+
+// Decodes one message payload into structured JSON preserving declaration field
+// order, exact 64-bit integer values, enum labels (or integer value when
+// unnamed), and non-finite floats as "nan"/"inf"/"-inf". Byte-only schemas
+// produce {"bytes": N, "hex": "..."}. Undecodable payloads or invalid schemas
+// produce {"error": "..."}. Never throws.
+nlohmann::ordered_json DecodeToJson(const Identity& schema,
+                                    std::span<const std::byte> payload);
 
 // Walks every scalar and enum leaf of a verified struct (or TargetEnvelope)
 // payload in declaration order, invoking `visit(path, kind, text)` with dotted

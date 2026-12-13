@@ -102,6 +102,8 @@ void NodeLaunch::NewRun(SupervisionTime spawned) {
   loop_started = false;
   protocol_checked = false;
   run_recorder_failed = false;
+  studio_port_observed = false;
+  studio_port_announced = false;
 }
 
 // Each logging member's share of the session's log budget, in proportion to
@@ -177,13 +179,33 @@ bool TrimRunLogs(const std::vector<std::string>& run_logs, uint64_t share,
 // `log_budget` and cut into segments of `log_window` / n of record time
 // (zero: bytes only; LogSplit), then the spec's extra_args, which carry
 // the hardware bridge's controller addresses (ControllerArgs).
-void Launcher::PrepareLaunch(const NodeSpec& spec,
-                             const NodeDescription& described,
-                             const NodeProcessInfo& proc,
-                             const config::RobotConfig& robot_config,
-                             uint64_t log_budget,
-                             std::chrono::microseconds log_window,
-                             internal::NodeLaunch& launch) const {
+void Launcher::PrepareLaunch(
+    const NodeSpec& spec, const NodeDescription& described,
+    const NodeProcessInfo& proc, const config::RobotConfig& robot_config,
+    uint64_t log_budget, std::chrono::microseconds log_window,
+    const std::string& graph_path, internal::NodeLaunch& launch) const {
+  if (spec.studio_bridge) {
+    launch.traits = {.observer = true,
+                     .affects_exit_status = false,
+                     .echo_output = false,
+                     .restart_on_clean_exit = true,
+                     .settle_interval = kStudioBridgeSettleInterval,
+                     .studio_bridge = true};
+    launch.restart = RestartSchedule{/*critical=*/false};
+    launch.compare_endpoints = false;
+    launch.holds_stop = false;
+    launch.settled = false;
+    launch.came_up = false;
+    launch.studio_http_port = EffectiveStudioHttpPort(robot_config, options_);
+    launch.limits = {
+        HeartbeatTimeout(std::chrono::microseconds{kStudioBridgePeriod}.count(),
+                         options_.heartbeat_periods),
+        std::chrono::milliseconds{options_.heartbeat_startup_grace_ms},
+        options_.construction_timeout};
+    launch.args = BuildStudioBridgeArgs(spec, described, robot_config, options_,
+                                        graph_path);
+    return;
+  }
   launch.restart = RestartSchedule{spec.critical};
   launch.compare_endpoints = described.answered;
   launch.declared = described.declared.sources;
@@ -270,10 +292,11 @@ void Launcher::PrepareLaunch(const NodeSpec& spec,
 void Launcher::SpawnRoster(const std::vector<NodeSpec>& node_specs,
                            const std::vector<NodeDescription>& described,
                            const config::RobotConfig& robot_config,
-                           const LogSplit& log_split, SessionManifest& manifest,
+                           const LogSplit& log_split,
+                           const std::string& graph_path,
+                           SessionManifest& manifest,
                            std::vector<NodeProcessInfo>& procs,
-                           std::vector<internal::NodeLaunch>& launches,
-                           std::optional<StudioBridge>& studio) {
+                           std::vector<internal::NodeLaunch>& launches) {
   const auto stop_skips_start = [&] {
     if (!process::stop_requested.load()) return false;
     manifest.stopped_before_start = true;
@@ -281,28 +304,46 @@ void Launcher::SpawnRoster(const std::vector<NodeSpec>& node_specs,
     return true;
   };
   for (std::size_t i = 0; i < procs.size(); ++i) {
-    if (studio && i == studio->index()) continue;
     if (stop_skips_start()) break;
     auto& proc = procs[i];
+    auto& launch = launches[i];
     PrepareLaunch(node_specs[i], described[i], proc, robot_config,
-                  log_split.shares[i], log_split.window, launches[i]);
+                  log_split.shares[i], log_split.window, graph_path, launch);
+
+    if (launch.traits.studio_bridge) {
+      const std::string& binary = launch.args.front();
+      if (binary.empty() || ::access(binary.c_str(), X_OK) != 0) {
+        ConsoleLine(std::cerr) << "[launcher] studio_bridge not executable at '"
+                               << (binary.empty() ? proc.target : binary)
+                               << "'; session runs without Studio\n";
+        proc.RecordSpawnFailure();
+        proc.failed = true;
+        continue;
+      }
+      ConsoleLine(std::cout) << "[launcher] Starting studio_bridge (target "
+                             << proc.target << ")...\n";
+    }
 
     std::string spawn_error;
-    launches[i].spawned_monotonic_ns = introspect::monotonic_now_ns();
-    const pid_t pid = SpawnNode(proc, launches[i], spawn_error);
+    launch.spawned_monotonic_ns = introspect::monotonic_now_ns();
+    const pid_t pid = SpawnNode(proc, launch, spawn_error);
+    const SupervisionTime now = options_.supervision_clock();
     if (pid < 0) {
-      SpawnFailed(proc, launches[i], options_.supervision_clock(), spawn_error);
+      SpawnFailed(proc, launch, now, spawn_error);
       continue;
     }
     proc.pid = pid;
     proc.BeginRun(pid);
-    PersistManifest(procs);
-    ConsoleLine(std::cout) << "[launcher] Started " << proc.name << " (pid "
-                           << pid << ", target " << proc.target << ")\n";
-    if (options_.member_spawned) options_.member_spawned(proc.name);
+    launch.last_spawn = now;
+    launch.settled = launch.traits.settle_interval <= std::chrono::seconds{0};
+    launch.came_up = launch.settled;
+    if (!launch.traits.observer) {
+      PersistManifest(procs);
+      ConsoleLine(std::cout) << "[launcher] Started " << proc.name << " (pid "
+                             << pid << ", target " << proc.target << ")\n";
+      if (options_.member_spawned) options_.member_spawned(proc.name);
+    }
   }
-  if (studio && !stop_skips_start())
-    studio->Start(procs[studio->index()], options_.supervision_clock);
 }
 
 // SpawnProcess for one run of a roster member: -1 with `error` naming the
@@ -325,7 +366,10 @@ pid_t Launcher::SpawnNode(const NodeProcessInfo& proc,
   }
   return SpawnDrained(launch.args, error, *output_,
                       NodeOutputPath(options_.output_dir, proc.name), proc.name,
-                      /*echo=*/true, launch.holds_stop);
+                      launch.traits.echo_output, launch.holds_stop,
+                      launch.traits.studio_bridge
+                          ? std::string{kStudioListeningPrefix}
+                          : std::string{});
 }
 
 // Schedules `proc`'s next start (RestartSchedule::Schedule) and shows it
@@ -338,18 +382,63 @@ std::chrono::milliseconds Launcher::ScheduleRestart(
   return delay;
 }
 
+// Bounded restart policy for an observer member (e.g. Studio bridge): restarts
+// on the non-critical schedule up to restart_limits_.max_restarts within the
+// rolling window, and gives up (`proc.failed = true`, no quarantine retry)
+// once the budget is exhausted or restarts are disabled (REQ-OPS-30).
+void Launcher::HandleObserverFailure(NodeProcessInfo& proc,
+                                     internal::NodeLaunch& launch,
+                                     std::string_view what,
+                                     SupervisionTime now) {
+  const std::string log_path = NodeOutputPath(options_.output_dir, proc.name);
+  if (!ShouldRestartNode(/*clean_exit=*/false, launch.restart.critical(),
+                         restart_limits_.max_restarts, /*stopping=*/false)) {
+    ConsoleLine(std::cerr)
+        << "[launcher] " << what
+        << "; restarts are disabled (--max-restarts 0): " << proc.name
+        << " will not be restarted again; session runs without Studio (see "
+        << log_path << ")\n";
+    proc.failed = true;
+    return;
+  }
+  launch.restart.RunEnded(/*clean=*/false);
+  const auto delay = launch.restart.Schedule(now, restart_limits_);
+  if (launch.restart.quarantined()) {
+    // Where a node would wait out the window, an observer is left.
+    launch.restart.Cancel();
+    ShowRestart(proc, launch.restart);
+    ConsoleLine(std::cerr)
+        << "[launcher] " << what << "; " << restart_limits_.max_restarts
+        << " restarts within " << restart_limits_.window.count()
+        << " ms: " << proc.name
+        << " will not be restarted again; session runs without Studio (see "
+        << log_path << ")\n";
+    proc.failed = true;
+    return;
+  }
+  ShowRestart(proc, launch.restart);
+  ConsoleLine(std::cout) << "[launcher] " << what << "; restart "
+                         << proc.restart_count + 1 << " in " << delay.count()
+                         << " ms\n";
+}
+
 // A run that cannot be spawned is rescheduled like a crash (Restarts in
 // supervision_policy.h); with restarts disabled it stays down, as a
 // crashed one does. `error` names the failed step and its errno
 // (SpawnProcess).
 void Launcher::SpawnFailed(NodeProcessInfo& proc, internal::NodeLaunch& launch,
                            SupervisionTime now, const std::string& error) {
-  proc.failed = true;
   proc.pid = -1;
   proc.exited = true;
   proc.exit_code = -1;
   proc.exit_signal = 0;
   proc.RecordSpawnFailure();
+  if (launch.traits.observer) {
+    HandleObserverFailure(
+        proc, launch, "cannot spawn " + proc.name + " (" + error + ")", now);
+    return;
+  }
+  proc.failed = true;
   ConsoleLine line{std::cerr};
   line << "[launcher] cannot spawn " << proc.name << " (" << error << "); ";
   // Never `stopping` here: Supervise cancels a pending restart once the
@@ -378,6 +467,28 @@ void Launcher::Restart(std::size_t member, NodeProcessInfo& proc,
   // The attempt counts against the rolling budget whether or not it spawns.
   launch.restart.Started(now);
   ShowRestart(proc, launch.restart);
+  if (launch.traits.observer) {
+    // For an observer, every retry counts in restart_count whether or not
+    // spawn succeeds so logs and manifest counts agree.
+    ++proc.restart_count;
+    std::string error;
+    launch.spawned_monotonic_ns = introspect::monotonic_now_ns();
+    const pid_t pid = SpawnNode(proc, launch, error);
+    if (pid < 0) {
+      SpawnFailed(proc, launch, now, error);
+      return;
+    }
+    const SupervisionTime spawned = options_.supervision_clock();
+    proc.pid = pid;
+    proc.exited = false;
+    proc.exit_code = -1;
+    proc.exit_signal = 0;
+    proc.BeginRun(pid);
+    launch.last_spawn = spawned;
+    launch.settled = launch.traits.settle_interval <= std::chrono::seconds{0};
+    launch.NewRun(spawned);
+    return;
+  }
   // Only a previously spawned run increments the restart number.
   const bool had_spawned =
       proc.pid > 0 || proc.restart_count > 0 ||

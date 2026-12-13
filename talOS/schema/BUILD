@@ -30,8 +30,8 @@ cc_library(
     deps = ["@flatbuffers//:runtime_cc"],
 )
 
-# talos::schema::DecodeToText: a payload as named fields from its Identity's
-# .bfbs (flatbuffers/reflection.h), for log_dump.
+# talos::schema::DecodeToText and DecodeToJson: a payload as text or structured
+# JSON from its Identity's .bfbs (flatbuffers/reflection.h), for log_dump.
 cc_library(
     name = "decode",
     srcs = ["decode.cc"],
@@ -41,6 +41,7 @@ cc_library(
         ":identity",
         ":verify",
         "@flatbuffers//:runtime_cc",
+        "@nlohmann_json//:json",
     ],
 )
 
@@ -53,6 +54,7 @@ cc_test(
         ":test_messages",
         "@flatbuffers//:runtime_cc",
         "@googletest//:gtest_main",
+        "@nlohmann_json//:json",
     ],
 )
 

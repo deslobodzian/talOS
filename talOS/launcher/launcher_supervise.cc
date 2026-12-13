@@ -28,16 +28,15 @@
 namespace talos::launcher {
 namespace {
 
-// Whether any member other than `self` (and the Studio bridge, a viewer)
-// is still live -- running or awaiting a restart -- without having exited
-// 0. A clean exit's restart that falls due when none is would only rerun
-// a roster whose every member has already completed, so it is dropped.
+// Whether any non-observer member other than `self` is still live -- running
+// or awaiting a restart -- without having exited 0. A clean exit's restart
+// that falls due when none is would only rerun a roster whose every member has
+// already completed, so it is dropped.
 bool RosterContinues(const std::vector<NodeProcessInfo>& procs,
                      const std::vector<internal::NodeLaunch>& launches,
-                     const std::optional<StudioBridge>& studio,
                      std::size_t self) {
   for (std::size_t j = 0; j < procs.size(); ++j) {
-    if (j == self || (studio && j == studio->index())) continue;
+    if (j == self || launches[j].traits.observer) continue;
     if (procs[j].pid > 0 && !procs[j].exited) return true;
     if (launches[j].restart.last_exit_clean()) continue;
     if (launches[j].restart.pending()) return true;
@@ -92,7 +91,7 @@ SupervisionTime NextSupervisionWake(const SupervisionWakeInputs& inputs) {
   for (const SupervisionTime due_at : inputs.pending_restarts) {
     due(due_at);
   }
-  if (inputs.studio_next_check) due(*inputs.studio_next_check);
+  if (inputs.settle_deadline) due(*inputs.settle_deadline);
   return wake;
 }
 
@@ -139,17 +138,15 @@ bool Launcher::ApplySessionFiles(SessionManifest& manifest,
 }
 
 // Waits until every node has exited, SIGINTing them all once on a signal or
-// at the deadline. A crashed node is restarted per supervision_policy.h
-// without blocking the loop; a pending restart holds the session open until
-// it fires or the session stops. The Studio bridge restarts on its own
-// schedule (StudioBridge); a run of it still settling and its pending
-// restart do not hold the session open. Between passes it sleeps until
+// at the deadline. Every member (observers included) runs through this single
+// supervision loop via MemberTraits: a crashed node restarts per
+// supervision_policy.h without blocking the loop; a settling observer and its
+// pending restart do not hold the session open. Between passes it sleeps until
 // the earliest deadline a pass decides on, woken at once by a child's exit
 // or a stop signal (SupervisionWakeup; README "Supervision passes").
 void Launcher::Supervise(SessionManifest& manifest,
                          std::vector<NodeProcessInfo>& procs,
                          std::vector<internal::NodeLaunch>& launches,
-                         std::optional<StudioBridge>& studio,
                          std::optional<std::size_t> sim_gateway_index,
                          internal::BridgeStatusObserver* status_observer,
                          std::chrono::steady_clock::time_point deadline) {
@@ -167,7 +164,6 @@ void Launcher::Supervise(SessionManifest& manifest,
   // Every first run's liveness counts from here, not its spawn.
   const auto started = options_.supervision_clock();
   for (auto& launch : launches) launch.NewRun(started);
-  if (studio) studio->BeginSupervision(started);
   ServiceNotifier notifier;
   const auto watchdog = notifier.watchdog_interval();
   // A pass starts as soon as a child exits or a stop signal arrives.
@@ -229,24 +225,19 @@ void Launcher::Supervise(SessionManifest& manifest,
       auto& proc = procs[i];
       auto& launch = launches[i];
       if (proc.pid <= 0 || proc.exited) continue;
-      // Every member is supervised by its registry row; Studio's bridge runs
-      // its own observer liveness and bounded restart policy (StudioBridge).
-      if (studio && i == studio->index()) {
-        if (studio->Watch(proc, registry ? &*registry : nullptr,
-                          options_.supervision_clock, stopping))
-          manifest_changed = true;
-      } else if (!stopping && !launch.heartbeat_killed) {
+      if (!stopping && !launch.heartbeat_killed) {
         if (WatchRun(i, proc, launch, registry ? &*registry : nullptr,
-                     status_observer))
+                     status_observer)) {
           manifest_changed = true;
+        }
       }
       int status = 0;
       if (::waitpid(proc.pid, &status, WNOHANG) != proc.pid) continue;
       FinishProcessGroup(proc.pid);
       CheckBridgeProtocol(proc, launch, status_observer);
-      // The run's counts as it ended, before EndRun closes the run. Studio's
-      // bridge reports no delivery-loss counts.
-      if (registry && !(studio && i == studio->index())) {
+      // The run's counts as it ended, before EndRun closes the run. Observers
+      // report no delivery-loss or event-log counts.
+      if (registry && !launch.traits.observer) {
         uint32_t flags = 0;
         if (const auto loss = internal::FinalDeliveryCounts(
                 *registry, proc.pid, options_.session_id,
@@ -268,16 +259,22 @@ void Launcher::Supervise(SessionManifest& manifest,
       // from the stop flag: a stop signal from elsewhere that ended the run
       // first is not the session's (EndedByOwnStopSignal). Recorded in the
       // run, which the exit status reads too (exit_not_counted).
-      const std::string_view kill_reason =
-          (studio && i == studio->index() && !studio->kill_reason().empty())
-              ? studio->kill_reason()
-              : launch.kill_reason;
-      proc.EndRun(RunEndReason(kill_reason, stop_arrived(), status),
-                  EndedByOwnStopSignal(kill_reason, status));
-      // An observer's restarts are its own, on a non-critical schedule that
-      // touches no other member (StudioBridge).
-      if (studio && i == studio->index()) {
-        studio->Exited(proc, status, now, stop_arrived());
+      proc.EndRun(RunEndReason(launch.kill_reason, stop_arrived(), status),
+                  EndedByOwnStopSignal(launch.kill_reason, status));
+      launch.settled = launch.traits.settle_interval <= std::chrono::seconds{0};
+      launch.studio_port_observed = false;
+      launch.studio_port_announced = false;
+      if (launch.traits.observer) {
+        const bool treat_clean = clean && !launch.traits.restart_on_clean_exit;
+        if (!stop_arrived() && !treat_clean) {
+          HandleObserverFailure(
+              proc, launch, proc.name + " exited (" + ExitReason(status) + ")",
+              now);
+          continue;
+        }
+        ConsoleLine(std::cout)
+            << "[launcher] Process " << proc.name << " (pid " << proc.pid
+            << ") exited (" << ExitReason(status) << ")\n";
         continue;
       }
       launch.restart.RunEnded(clean);
@@ -298,6 +295,15 @@ void Launcher::Supervise(SessionManifest& manifest,
     }
     for (std::size_t i = 0; i < procs.size(); ++i) {
       auto& launch = launches[i];
+      if (launch.IsSettling(procs[i]) &&
+          now - launch.last_spawn >= launch.traits.settle_interval) {
+        launch.settled = true;
+        launch.came_up = true;
+        if (launch.traits.studio_bridge) {
+          AnnounceStudioBridgeStarted(procs[i].pid, launch.studio_http_port,
+                                      launch.studio_port_announced);
+        }
+      }
       if (!launch.restart.pending()) continue;
       // A stopping session ends with the crash as the node's last word.
       if (stop_arrived()) {
@@ -306,7 +312,7 @@ void Launcher::Supervise(SessionManifest& manifest,
         manifest_changed = true;
       } else if (launch.restart.Due(now)) {
         if (launch.restart.last_exit_clean() &&
-            !RosterContinues(procs, launches, studio, i)) {
+            !RosterContinues(procs, launches, i)) {
           launch.restart.Cancel();
           ShowRestart(procs[i], launch.restart);
           ConsoleLine(std::cout)
@@ -333,7 +339,7 @@ void Launcher::Supervise(SessionManifest& manifest,
         bool roster_ready = gw_launch.loop_started;
         bool waiting_for_running_loop = !gw_launch.loop_started;
         for (std::size_t i = 0; i < procs.size(); ++i) {
-          if (studio && i == studio->index()) continue;
+          if (launches[i].traits.observer) continue;
           if (i == *sim_gateway_index) continue;
           const auto& proc = procs[i];
           const auto& launch = launches[i];
@@ -379,44 +385,44 @@ void Launcher::Supervise(SessionManifest& manifest,
         }
       }
     }
-    if (studio) {
-      const auto& bridge = procs[studio->index()];
-      // Every run it begins, spawned or not, dropped from the history or not.
-      const auto runs = [&bridge] {
-        return bridge.runs.size() + bridge.runs_dropped;
-      };
-      const uint64_t began = runs();
-      const int64_t retry_at = bridge.retry_at_monotonic_ns;
-      const bool failed = bridge.failed;
-      studio->Supervise(procs[studio->index()], now, options_.supervision_clock,
-                        stop_arrived());
-      if (began != runs() || retry_at != bridge.retry_at_monotonic_ns ||
-          failed != bridge.failed)
-        manifest_changed = true;
-    }
-    // Posted after the pass's restarts and the bridge's: the manifest
-    // writer's create in the session directory can stall a restart's fork
-    // for tens to hundreds of milliseconds while nodes write to the same
-    // disk, and the version posted here carries every change of the pass
-    // anyway.
+    // Posted after the pass's restarts: the manifest writer's create in the
+    // session directory can stall a restart's fork for tens to hundreds of
+    // milliseconds while nodes write to the same disk, and the version posted
+    // here carries every change of the pass anyway.
     if (manifest_changed) PersistManifest(procs);
 
     bool all_done = true;
     for (std::size_t i = 0; i < procs.size(); ++i) {
       const auto& proc = procs[i];
-      if (launches[i].restart.pending()) {
+      const auto& launch = launches[i];
+      if (launch.restart.pending() && !launch.traits.observer) {
         all_done = false;
         break;
       }
       if (proc.pid <= 0 || proc.exited) continue;
-      if (studio && studio->Starting(i)) continue;
+      if (launch.IsSettling(proc)) continue;
       all_done = false;
       break;
     }
 
     if (all_done) {
-      if (studio) {
-        studio->Finish(procs[studio->index()], process::stop_requested.load());
+      const bool stop_requested = process::stop_requested.load();
+      for (std::size_t i = 0; i < procs.size(); ++i) {
+        auto& launch = launches[i];
+        if (!launch.traits.observer) continue;
+        if (launch.restart.pending()) {
+          launch.restart.Cancel();
+          ShowRestart(procs[i], launch.restart);
+        }
+        if (launch.IsSettling(procs[i])) {
+          FinishSettlingProcess(procs[i]);
+        }
+        // A session that ended on its deadline or its roster's completion
+        // before any run came up never served Studio; a requested stop is no
+        // failure.
+        if (!stop_requested && !launch.came_up) {
+          procs[i].failed = true;
+        }
       }
       return;
     }
@@ -439,10 +445,10 @@ void Launcher::Supervise(SessionManifest& manifest,
     };
     const auto bridge_quiesced = [&](std::size_t idx) -> bool {
       if (!registry) return false;
-      const auto row =
-          ReadRunRow(&*registry, procs[idx].pid, options_.session_id,
-                     launches[idx].spawned_monotonic_ns,
-                     [](const introspect::NodeRecord&, uint32_t) { return 0; });
+      const auto row = internal::ReadRunRow(
+          &*registry, procs[idx].pid, options_.session_id,
+          launches[idx].spawned_monotonic_ns,
+          [](const introspect::NodeRecord&, uint32_t) { return 0; });
       return row.has_value() && (row->flags & introspect::kFlagQuiesced) != 0;
     };
     const auto signal_remaining = [&](std::optional<std::size_t> skip_idx) {
@@ -520,8 +526,7 @@ void Launcher::Supervise(SessionManifest& manifest,
     // Each run the next pass watches (WatchRun): its row's next look.
     member_next_looks.clear();
     for (std::size_t i = 0; i < procs.size(); ++i) {
-      if (procs[i].pid <= 0 || procs[i].exited ||
-          launches[i].heartbeat_killed || (studio && i == studio->index()))
+      if (procs[i].pid <= 0 || procs[i].exited || launches[i].heartbeat_killed)
         continue;
       member_next_looks.push_back(
           launches[i].liveness.NextLook(launches[i].limits));
@@ -534,9 +539,14 @@ void Launcher::Supervise(SessionManifest& manifest,
       }
     }
     wake_inputs.pending_restarts = pending_restarts;
-    if (studio) {
-      wake_inputs.studio_next_check =
-          studio->NextCheck(stop_phase != StopPhase::kNone);
+    for (std::size_t i = 0; i < procs.size(); ++i) {
+      if (!launches[i].IsSettling(procs[i])) continue;
+      const SupervisionTime due =
+          launches[i].last_spawn + launches[i].traits.settle_interval;
+      wake_inputs.settle_deadline =
+          wake_inputs.settle_deadline
+              ? std::min(*wake_inputs.settle_deadline, due)
+              : due;
     }
     const SupervisionTime wake = NextSupervisionWake(wake_inputs);
     wakeup.Wait(wake == SupervisionTime::max()

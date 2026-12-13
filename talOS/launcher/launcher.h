@@ -159,7 +159,7 @@ struct SupervisionWakeInputs {
   bool bridge_protocol_polling{false};
   std::span<const SupervisionTime> member_next_looks;
   std::span<const SupervisionTime> pending_restarts;
-  std::optional<SupervisionTime> studio_next_check;
+  std::optional<SupervisionTime> settle_deadline;
 };
 
 // Earliest time the supervision loop must wake without an external event
@@ -219,7 +219,7 @@ class Launcher {
                        bool durable = false);
   int FinalizeSession(SessionManifest& manifest,
                       std::vector<NodeProcessInfo>& procs,
-                      const std::optional<StudioBridge>& studio,
+                      const std::vector<internal::NodeLaunch>& launches,
                       bool file_thread_refused);
 
   // Log retention and session directory locking (launcher_retention.cc).
@@ -236,19 +236,23 @@ class Launcher {
                      const NodeProcessInfo& proc,
                      const config::RobotConfig& robot_config,
                      uint64_t log_budget, std::chrono::microseconds log_window,
+                     const std::string& graph_path,
                      internal::NodeLaunch& launch) const;
   void SpawnRoster(const std::vector<NodeSpec>& node_specs,
                    const std::vector<NodeDescription>& described,
                    const config::RobotConfig& robot_config,
-                   const LogSplit& log_split, SessionManifest& manifest,
+                   const LogSplit& log_split, const std::string& graph_path,
+                   SessionManifest& manifest,
                    std::vector<NodeProcessInfo>& procs,
-                   std::vector<internal::NodeLaunch>& launches,
-                   std::optional<StudioBridge>& studio);
+                   std::vector<internal::NodeLaunch>& launches);
   pid_t SpawnNode(const NodeProcessInfo& proc,
                   const internal::NodeLaunch& launch, std::string& error);
   std::chrono::milliseconds ScheduleRestart(NodeProcessInfo& proc,
                                             internal::NodeLaunch& launch,
                                             SupervisionTime now);
+  void HandleObserverFailure(NodeProcessInfo& proc,
+                             internal::NodeLaunch& launch,
+                             std::string_view what, SupervisionTime now);
   void SpawnFailed(NodeProcessInfo& proc, internal::NodeLaunch& launch,
                    SupervisionTime now, const std::string& error);
   void Restart(std::size_t member, NodeProcessInfo& proc,
@@ -280,7 +284,6 @@ class Launcher {
                          std::vector<NodeProcessInfo>& procs);
   void Supervise(SessionManifest& manifest, std::vector<NodeProcessInfo>& procs,
                  std::vector<internal::NodeLaunch>& launches,
-                 std::optional<StudioBridge>& studio,
                  std::optional<std::size_t> sim_gateway_index,
                  internal::BridgeStatusObserver* status_observer,
                  std::chrono::steady_clock::time_point deadline);

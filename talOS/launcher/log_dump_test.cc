@@ -12,6 +12,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <nlohmann/json.hpp>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -1295,6 +1296,104 @@ TEST_F(LogDumpTest, HandlesHostileTimestampsUnclosedBracesAndNonUtf8) {
   const RunResult summary =
       RunSplit({"--format", "summary", hostile_dir}, true, false);
   EXPECT_NE(summary.out.find("records proc"), std::string::npos) << summary.out;
+}
+
+// REQ-OPS-15, REQ-OPS-16, REQ-OPS-51: `--format structured-jsonl` emits
+// structured JSON `decoded` objects and a final `{"meta":{...}}` summary
+// carrying log_damage, hardware_not_decoded, and
+// hardware_protocol_disagreements while preserving REQ-OPS-51 stderr warnings.
+TEST_F(LogDumpTest, StructuredJsonlEmitsTypedDecodedObjectsAndMetaSummary) {
+  namespace hw = talos::hardware;
+  using D = talos::Descriptor<hw::Packet>;
+  const std::uint16_t kBuild = talos::protocol::kProtocolVersion;
+  const std::uint16_t kOther = static_cast<std::uint16_t>(kBuild - 1);
+
+  // 1. Typed decoded object + empty meta on a clean log.
+  const RunResult clean =
+      RunSplit({"--format", "structured-jsonl", "--node", "beta"});
+  const auto clean_lines = SplitLines(clean.out);
+  ASSERT_GE(clean_lines.size(), 2U) << clean.out;
+  const auto rec = nlohmann::json::parse(clean_lines.front());
+  ASSERT_TRUE(rec["decoded"].is_object()) << clean_lines.front();
+  EXPECT_EQ(rec["decoded"]["run_index"], 7);
+  EXPECT_EQ(rec["decoded"]["sequence_count"], 9);
+  const auto clean_meta = nlohmann::json::parse(clean_lines.back());
+  ASSERT_TRUE(clean_meta.contains("meta")) << clean_lines.back();
+  EXPECT_TRUE(clean_meta["meta"]["log_damage"].empty());
+  EXPECT_TRUE(clean_meta["meta"]["hardware_not_decoded"].is_null());
+  EXPECT_TRUE(clean_meta["meta"]["hardware_protocol_disagreements"].empty());
+
+  // 2. Damaged/skipped log + protocol mismatch/disagreement populate `meta`
+  // AND still emit the required REQ-OPS-51 stderr lines.
+  const std::string sub = directory_ + "/structured_meta";
+  std::filesystem::create_directories(sub);
+  std::ofstream{sub + "/manifest.json"}
+      << "{\n  \"session_id\": 42,\n  \"hardware_protocol_version\": " << kBuild
+      << ",\n  \"nodes\": []\n}\n";
+  {
+    // Truncated header file triggers `skipping <path>: ...`.
+    std::ofstream{sub + "/empty.tlog", std::ios::binary} << "TALO";
+  }
+  {
+    talos::event::Registration status_reg;
+    status_reg.id = 1;
+    status_reg.kind = talos::event::SourceKind::SENDER;
+    status_reg.name = "/hw/status";
+    status_reg.message_bytes = sizeof(std::uint16_t);
+    status_reg.schema = {
+        "bridge.BridgeStatus", 1,
+        std::string{reinterpret_cast<const char*>(kMinimalBridgeStatusBfbs),
+                    sizeof(kMinimalBridgeStatusBfbs)}};
+    talos::event::Registration state_reg;
+    state_reg.id = 2;
+    state_reg.kind = talos::event::SourceKind::SENDER;
+    state_reg.name = hw::kStateTopic;
+    state_reg.message_bytes = sizeof(hw::Packet);
+    state_reg.schema = {std::string{D::kName}, D::kHash, {}};
+
+    talos::event::log::LogWriter writer{
+        sub + "/hardware_node.tlog", "hardware_node",
+        talos::event::log::LogWriterOptions{1 << 14, 1, false}, 42};
+    writer.start({status_reg, state_reg},
+                 talos::event::MonotonicTime::from_nanos(1'000'000'000));
+    talos::event::Context ctx{};
+    ctx.kind = talos::event::EventKind::SEND;
+    ctx.event_time = talos::event::MonotonicTime::from_nanos(1'000'000'000);
+    ctx.now = ctx.event_time;
+    ctx.publish_time = ctx.event_time;
+    writer.send(ctx, 1, std::as_bytes(std::span{&kOther, 1}), 0, 1);
+    hw::Packet state{};
+    state.size =
+        static_cast<std::uint32_t>(hw::Encode(hw::State{}, state.data));
+    ctx.dispatch_index = 2;
+    writer.send(ctx, 2, std::as_bytes(std::span{&state, 1}), 0, 1);
+    writer.flush();
+    ASSERT_FALSE(writer.failed()) << writer.error();
+  }
+
+  const RunResult res =
+      RunSplit({"--format", "structured-jsonl", sub}, true, false);
+  const auto lines = SplitLines(res.out);
+  ASSERT_GE(lines.size(), 2U) << res.out;
+  const auto meta_doc = nlohmann::json::parse(lines.back());
+  ASSERT_TRUE(meta_doc.contains("meta")) << lines.back();
+  const auto& meta = meta_doc["meta"];
+  ASSERT_EQ(meta["log_damage"].size(), 1U) << meta.dump();
+  EXPECT_NE(meta["log_damage"][0].get<std::string>().find("skipping "),
+            std::string::npos);
+  ASSERT_TRUE(meta["hardware_not_decoded"].is_string()) << meta.dump();
+  EXPECT_NE(meta["hardware_not_decoded"].get<std::string>().find(
+                "hardware packets not decoded:"),
+            std::string::npos);
+  ASSERT_EQ(meta["hardware_protocol_disagreements"].size(), 1U) << meta.dump();
+  EXPECT_NE(meta["hardware_protocol_disagreements"][0].get<std::string>().find(
+                "read under the bridge's"),
+            std::string::npos);
+  // Diagnostic stderr lines remain intact.
+  EXPECT_NE(res.err.find("hardware packets not decoded"), std::string::npos)
+      << res.err;
+  EXPECT_NE(res.err.find("read under the bridge's"), std::string::npos)
+      << res.err;
 }
 
 }  // namespace

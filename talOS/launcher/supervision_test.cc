@@ -3482,7 +3482,7 @@ TEST(Supervision, NextSupervisionWakeSelectsEarliestActiveTerm) {
     inputs.watchdog = std::chrono::hours{12};
     inputs.next_lock_refresh = kFar;
     inputs.session_deadline = kFar;
-    inputs.studio_next_check = kFar;
+    inputs.settle_deadline = kFar;
     return inputs;
   };
 
@@ -3543,7 +3543,7 @@ TEST(Supervision, NextSupervisionWakeSelectsEarliestActiveTerm) {
   }
   {
     auto inputs = baseline();
-    inputs.studio_next_check = kT0 + kStudioBridgeSettleInterval;
+    inputs.settle_deadline = kT0 + kStudioBridgeSettleInterval;
     EXPECT_EQ(NextSupervisionWake(inputs), kT0 + kStudioBridgeSettleInterval);
   }
   {

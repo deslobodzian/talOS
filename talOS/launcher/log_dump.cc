@@ -98,8 +98,8 @@ bool ParseOptions(int argc, char** argv, Options& options, std::string& error) {
     } else if (arg == "--config") {
       options.config = value;
     } else if (arg == "--format") {
-      if (value != "text" && value != "jsonl" && value != "csv" &&
-          value != "summary") {
+      if (value != "text" && value != "jsonl" && value != "structured-jsonl" &&
+          value != "csv" && value != "summary") {
         error = "invalid --format: " + value;
         return false;
       }
@@ -269,16 +269,21 @@ std::string GapJson(const talos::event::log::LogGap& gap,
   return j.dump();
 }
 
+enum class ExportMode : std::uint8_t { kCsv, kJsonl, kStructuredJsonl };
+
 void ExportRecord(const talos::launcher::MergedRecord& r, std::int64_t base_ns,
-                  bool json, const HardwareDecoding& decoding) {
+                  ExportMode mode, const HardwareDecoding& decoding) {
+  const bool json = mode != ExportMode::kCsv;
   const std::string schema = r.source == nullptr ? "" : r.source->schema.name;
   const std::string hardware = HardwareJson(r, decoding);
   const auto gap = RecordGap(r);
   std::string decoded;
-  if (!schema.empty() && !r.payload.empty()) {
-    decoded = talos::schema::DecodeToText(r.source->schema, r.payload);
-  } else if (gap.has_value()) {
-    decoded = talos::event::log::DescribeGap(*gap);
+  if (mode != ExportMode::kStructuredJsonl) {
+    if (!schema.empty() && !r.payload.empty()) {
+      decoded = talos::schema::DecodeToText(r.source->schema, r.payload);
+    } else if (gap.has_value()) {
+      decoded = talos::event::log::DescribeGap(*gap);
+    }
   }
   const auto quote = json ? talos::introspect::QuoteJsonString : CsvString;
   std::cout << std::setprecision(std::numeric_limits<double>::max_digits10);
@@ -297,7 +302,20 @@ void ExportRecord(const talos::launcher::MergedRecord& r, std::int64_t base_ns,
               << ",\"payload_bytes\":" << r.header.payload_bytes
               << ",\"schema\":" << quote(schema) << ",\"payload_hex\":";
     ExportPayloadHex(r.payload);
-    std::cout << ",\"decoded\":" << quote(decoded);
+    if (mode == ExportMode::kStructuredJsonl) {
+      if (!schema.empty() && !r.payload.empty()) {
+        const nlohmann::ordered_json decoded_json =
+            talos::schema::DecodeToJson(r.source->schema, r.payload);
+        std::cout << ",\"decoded\":"
+                  << decoded_json.dump(
+                         -1, ' ', false,
+                         nlohmann::json::error_handler_t::replace);
+      } else {
+        std::cout << ",\"decoded\":null";
+      }
+    } else {
+      std::cout << ",\"decoded\":" << quote(decoded);
+    }
     if (const auto alerts = AlertsJson(
             r.source_name(), r.source != nullptr ? &r.source->schema : nullptr,
             r.payload);
@@ -568,7 +586,8 @@ int RunLogDump(int argc, char** argv) {
     std::fprintf(stderr,
                  "log_dump: %s\nusage: %s [--node name[,name...]] "
                  "[--topic pattern[,pattern...]] [--since-ms ms] "
-                 "[--until-ms ms] [--format text|jsonl|csv|summary] "
+                 "[--until-ms ms] "
+                 "[--format text|jsonl|structured-jsonl|csv|summary] "
                  "[--config robot.toml] "
                  "<log-file-or-dir> [more-log-files...]\n",
                  error.c_str(), argv[0]);
@@ -596,10 +615,12 @@ int RunLogDump(int argc, char** argv) {
   std::int64_t base_ns = 0;
   std::size_t total_count = 0;
   auto recorded = talos::launcher::RecordedProtocolVersion(options.paths);
-  if (const std::string line = recorded.Disagreement(); !line.empty()) {
-    std::fprintf(stderr, "log_dump: %s\n", line.c_str());
+  const std::string disagreement = recorded.Disagreement();
+  if (!disagreement.empty()) {
+    std::fprintf(stderr, "log_dump: %s\n", disagreement.c_str());
   }
   talos::launcher::HardwareProtocolCheck protocol{std::move(recorded)};
+  std::vector<std::string> log_damage;
   if (!talos::launcher::MergeLogs(
           log_files,
           [&](const MergedRecord& r) {
@@ -615,12 +636,14 @@ int RunLogDump(int argc, char** argv) {
             }
             return true;
           },
-          error)) {
+          error, talos::launcher::MergeWarnings::kPrint, &log_damage)) {
     std::fprintf(stderr, "log_dump error: %s\n", error.c_str());
     return 1;
   }
+  const std::string protocol_warning =
+      protocol.foreign() ? protocol.Warning() : std::string{};
   if (protocol.foreign()) {
-    std::fprintf(stderr, "log_dump: %s\n", protocol.Warning().c_str());
+    std::fprintf(stderr, "log_dump: %s\n", protocol_warning.c_str());
     decoding.decode = false;
   }
   const auto print = [&](const std::function<void(const MergedRecord&)>& each) {
@@ -672,17 +695,44 @@ int RunLogDump(int argc, char** argv) {
   }
 
   if (options.format != "text") {
-    if (options.format == "csv") {
+    const ExportMode mode = options.format == "structured-jsonl"
+                                ? ExportMode::kStructuredJsonl
+                            : options.format == "jsonl" ? ExportMode::kJsonl
+                                                        : ExportMode::kCsv;
+    if (mode == ExportMode::kCsv) {
       std::cout
           << "process,dispatch_index,kind,source_id,topic,event_ms,now_ms,"
              "publish_ms,sequence,aux,payload_bytes,schema,decoded,"
              "hardware\r\n";
     }
-    return print([&](const MergedRecord& r) {
-      ExportRecord(r, base_ns, options.format == "jsonl", decoding);
-    })
-               ? 0
-               : 1;
+    if (!print([&](const MergedRecord& r) {
+          ExportRecord(r, base_ns, mode, decoding);
+        })) {
+      return 1;
+    }
+    if (mode == ExportMode::kStructuredJsonl) {
+      nlohmann::ordered_json meta = {
+          {"log_damage", log_damage},
+          {"hardware_not_decoded", nullptr},
+          {"hardware_protocol_disagreements", nlohmann::ordered_json::array()},
+      };
+      if (!protocol_warning.empty()) {
+        constexpr std::string_view kWarnPrefix = "warning: ";
+        std::string_view detail{protocol_warning};
+        if (detail.starts_with(kWarnPrefix)) {
+          detail.remove_prefix(kWarnPrefix.size());
+        }
+        meta["hardware_not_decoded"] = std::string{detail};
+      }
+      if (!disagreement.empty()) {
+        meta["hardware_protocol_disagreements"].push_back(disagreement);
+      }
+      const nlohmann::ordered_json meta_line = {{"meta", std::move(meta)}};
+      std::cout << meta_line.dump(-1, ' ', false,
+                                  nlohmann::json::error_handler_t::replace)
+                << "\n";
+    }
+    return 0;
   }
 
   std::printf("merged log dump: %zu files, %zu total records\n",

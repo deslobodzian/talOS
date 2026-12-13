@@ -706,6 +706,7 @@ cc_test(
         "//talOS/protocol",
         "@flatbuffers//:runtime_cc",
         "@googletest//:gtest_main",
+        "@nlohmann_json//:json",
         "@rules_cc//cc/runfiles",
     ],
 )

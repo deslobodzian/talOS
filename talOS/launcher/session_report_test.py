@@ -326,7 +326,8 @@ class SessionReportTest(unittest.TestCase):
                 sr_analysis.analyze({"end_wall_ns": 1, "nodes": [], **BENCH_BOUNDS},
                                        records))
         lane = record("lift", "MESSAGE", "/lift/target/teleop", 50)
-        lane["decoded"] = "{mode_since_us: 1200, active: true, message: {position_rot: 0.5}}"
+        lane["decoded"] = {"mode_since_us": 1200, "active": True,
+                           "message": {"position_rot": 0.5}}
         passing = [record("hardware_node", "SEND", "/hw/state/driver_station", 0,
                           ds_enabled=True), lane,
                    record("lift", "READ", "/lift/target/teleop", 51, 1)]
@@ -722,9 +723,8 @@ class SessionReportTest(unittest.TestCase):
         def status(publish, boot, offset, valid=True):
             return dict(process="hardware_node", kind="SEND", topic="/hw/status",
                         now_ms=publish, event_ms=publish, publish_ms=publish,
-                        decoded=f"{{clock_boot_id: {boot}, clock_offset_us: {offset}, "
-                                f"clock_resets_count: {boot}, "
-                                f"clock_offset_valid: {'true' if valid else 'false'}}}")
+                        decoded={"clock_boot_id": boot, "clock_offset_us": offset,
+                                 "clock_resets_count": boot, "clock_offset_valid": valid})
         records = [status(t, 1, -3000 + t * 0.05) for t in range(0, 10_000, 1000)]
         records += [status(t, 2, 900_000 + t * 0.05) for t in range(10_000, 20_000, 1000)]
         records += [status(4500, 1, 77_777, valid=False)]
@@ -765,9 +765,9 @@ class SessionReportTest(unittest.TestCase):
         records = [record("bridge", "SEND", "/hw/state", t) for t in (0, 5, 10)]
         records += [record("consumer", "MESSAGE", "/hw/state", t) for t in (1, 6, 11)]
         records += [record("bridge", "SEND", "/hw/status", i, value) for i, value in enumerate((
-            "{identity_rejected_count: 7, clock_offset_valid: false, clock_offset_us: -30, clock_offset_spread_us: 10, clock_uncertainty_us: 9}",
-            "{identity_rejected_count: 9, clock_offset_valid: true, clock_offset_us: -20, clock_offset_spread_us: 20, clock_uncertainty_us: 4}",
-            "{identity_rejected_count: 1, clock_offset_valid: true, clock_offset_us: -10, clock_offset_spread_us: 30, clock_uncertainty_us: 2}"))]
+            {"identity_rejected_count": 7, "clock_offset_valid": False, "clock_offset_us": -30, "clock_offset_spread_us": 10, "clock_uncertainty_us": 9},
+            {"identity_rejected_count": 9, "clock_offset_valid": True, "clock_offset_us": -20, "clock_offset_spread_us": 20, "clock_uncertainty_us": 4},
+            {"identity_rejected_count": 1, "clock_offset_valid": True, "clock_offset_us": -10, "clock_offset_spread_us": 30, "clock_uncertainty_us": 2}))]
         report = sr_analysis.analyze({"nodes": []}, records)
         self.assertEqual(report["state_overall"]["count"], 2)
         self.assertIsNone(report["state_enabled"])
@@ -787,7 +787,7 @@ class SessionReportTest(unittest.TestCase):
                         publish_ms=publish, now_ms=publish + delay, event_ms=publish + delay,
                         # An `alert_` field naming no level: log_dump gives
                         # it no `alerts` entry, and the report reads none.
-                        decoded="{alert_critical_overheat: true}",
+                        decoded={"alert_critical_overheat": True},
                         alerts=[{"name": "alert_error_link_lost", "level": "error",
                                  "active": link_lost},
                                 {"name": "health.alert_warning_hot", "level": "warning",
@@ -828,10 +828,10 @@ class SessionReportTest(unittest.TestCase):
                         now_ms=publish + 1, event_ms=publish + 1, decoded=decoded)
         def status(publish, age_us, link_lost):
             return record("drivetrain", "MESSAGE", "/hw/status", publish,
-                          f"{{states_received_count: 0, state_age_us: {age_us}, "
-                          f"alert_error_link_lost: {link_lost}}}")
-        unheard = [status(t, 0, "true") for t in range(0, 8000, 20)]
-        heard_at_120 = [status(t, 0 if t < 120 else 3000, "true" if t < 120 else "false")
+                          {"states_received_count": 0, "state_age_us": age_us,
+                           "alert_error_link_lost": link_lost})
+        unheard = [status(t, 0, True) for t in range(0, 8000, 20)]
+        heard_at_120 = [status(t, 0 if t < 120 else 3000, t < 120)
                         for t in range(0, 8000, 20)]
         state = [record("hardware_node", "SEND", "/hw/state", t) for t in (118, 123)]
         for label, session, verdict, first in (
@@ -853,10 +853,10 @@ class SessionReportTest(unittest.TestCase):
         enabled = [record("SEND", "/hw/state/driver_station", 0, ds_enabled=True)]
         def lane(mode_since_us, active):
             message = record("MESSAGE", "/lift/target/teleop", 1)
-            message["decoded"] = (f"{{mode_since_us: {mode_since_us}, active: {active}, "
-                                  "message: {position_rot: 0.5}}")
+            message["decoded"] = {"mode_since_us": mode_since_us, "active": active,
+                                  "message": {"position_rot": 0.5}}
             return [message]
-        live = lane(1200, "true")
+        live = lane(1200, True)
         def read(age_ms):
             return record("READ", "/lift/target/teleop", 2, age_ms)
         for session, verdict in ((live + [read(0), read(25)], "PASS"),
@@ -866,8 +866,8 @@ class SessionReportTest(unittest.TestCase):
                                  (enabled + live, "FAIL"),
                                  # Released (neutral declarative teleop) or
                                  # unstamped: nothing a Target could select.
-                                 (enabled + lane(1200, "false"), "NOT MEASURED"),
-                                 (enabled + lane(0, "true"), "NOT MEASURED"),
+                                 (enabled + lane(1200, False), "NOT MEASURED"),
+                                 (enabled + lane(0, True), "NOT MEASURED"),
                                  # Nothing to select from.
                                  (enabled, "NOT MEASURED")):
             report = sr_analysis.analyze({"nodes": []}, session)
@@ -1153,14 +1153,10 @@ class SessionReportTest(unittest.TestCase):
     # are surfaced in both JSON (`bridge_socket_counters`) and markdown output.
     def test_bridge_socket_and_state_loss_counters(self):
         def status(t, send_fail, reopens, seq_gaps, decode_fail, would_block):
-            decoded = (
-                f"{{states_received_count: 10, "
-                f"socket_send_failures_count: {send_fail}, "
-                f"socket_reopens_count: {reopens}, "
-                f"state_sequence_gaps_count: {seq_gaps}, "
-                f"state_decode_failures_count: {decode_fail}, "
-                f"socket_send_would_block_count: {would_block}}}"
-            )
+            decoded = {"states_received_count": 10, "socket_send_failures_count": send_fail,
+                       "socket_reopens_count": reopens, "state_sequence_gaps_count": seq_gaps,
+                       "state_decode_failures_count": decode_fail,
+                       "socket_send_would_block_count": would_block}
             return dict(process="hardware_node", kind="SEND", topic="/hw/status",
                         now_ms=t, event_ms=t, publish_ms=t, decoded=decoded)
 
@@ -1197,7 +1193,7 @@ class SessionReportTest(unittest.TestCase):
         # Older logs without these fields report None and omit the summary line.
         legacy = [dict(process="hardware_node", kind="SEND", topic="/hw/status",
                        now_ms=0, event_ms=0, publish_ms=0,
-                       decoded="{states_received_count: 5}")]
+                       decoded={"states_received_count": 5})]
         legacy_report = sr_analysis.analyze({"nodes": []}, legacy)
         self.assertIsNone(legacy_report["bridge_socket_counters"])
         self.assertNotIn("Bridge UDP/State loss counters:",
@@ -1435,17 +1431,19 @@ class SessionReportTest(unittest.TestCase):
         # Valid strict JSON (no NaN/Infinity).
         json.dumps(report, allow_nan=False)
 
-        # Overflowing float literal (1e500 -> inf) in decoded /hw/status must
+        # Non-finite float representations ("inf"/"nan" strings from
+        # DecodeToJson or Python float('inf')) in decoded /hw/status must
         # never poison clock_drift_ppm or JSON serialization with NaN/Infinity.
         status_records = [
             dict(process="hardware_node", kind="SEND", topic="/hw/status",
                  now_ms=0.0, event_ms=0.0, publish_ms=0.0,
-                 decoded="{clock_offset_valid: true, clock_boot_id: 1, "
-                         "clock_resets_count: 0, clock_offset_us: 1e500}"),
+                 decoded={"clock_offset_valid": True, "clock_boot_id": 1,
+                          "clock_resets_count": 0, "clock_offset_us": "inf"}),
             dict(process="hardware_node", kind="SEND", topic="/hw/status",
                  now_ms=20.0, event_ms=20.0, publish_ms=20.0,
-                 decoded="{clock_offset_valid: true, clock_boot_id: 1, "
-                         "clock_resets_count: 0, clock_offset_us: 1e500}"),
+                 decoded={"clock_offset_valid": True, "clock_boot_id": 1,
+                          "clock_resets_count": 0,
+                          "clock_offset_us": float("inf")}),
         ]
         self.assertIsNone(sr_metrics.clock_drift_ppm(status_records, {}))
         overflow_report = sr_analysis.analyze(
@@ -1468,52 +1466,39 @@ class SessionReportTest(unittest.TestCase):
     # can_buses[0..can_bus_count-1] metrics rather than letting unused slot 3
     # zero out active bus 0 (rio).
     def test_scalars_respects_nesting_and_preserves_active_can_bus_metrics(self):
-        zero_bus = (
-            "{utilization_frac: 0, bus_off_count: 0, "
-            "transmit_buffer_full_count: 0, read_failure_count: 0, "
-            "receive_error_count: 0, transmit_error_count: 0, read_state: NONE}"
-        )
+        def bus(util, off, tx_full, read_fail, rx_err, tx_err, state="OK"):
+            return {"utilization_frac": util, "bus_off_count": off,
+                    "transmit_buffer_full_count": tx_full, "read_failure_count": read_fail,
+                    "receive_error_count": rx_err, "transmit_error_count": tx_err,
+                    "read_state": state}
 
+        zero_bus = bus(0, 0, 0, 0, 0, 0, "NONE")
         # Nested struct/array fields sharing names with top-level fields must
         # never overwrite top-level scalars or leak into top-level results.
-        nested_decoded = (
-            "{states_received_count: 10, can_bus_count: 1, "
-            "nested: {states_received_count: 0, inner_metric: 99}, "
-            "can_buses: [{utilization_frac: 0.42, bus_off_count: 5, "
-            "transmit_buffer_full_count: 2, read_failure_count: 1, "
-            "receive_error_count: 3, transmit_error_count: 4, read_state: OK}, "
-            f"{zero_bus}, {zero_bus}, {zero_bus}"
-            "], trailing_flag: true}"
-        )
+        nested_decoded = {
+            "states_received_count": 10, "can_bus_count": 1,
+            "nested": {"states_received_count": 0, "inner_metric": 99},
+            "can_buses": [bus(0.42, 5, 2, 1, 3, 4), zero_bus, zero_bus, zero_bus],
+            "trailing_flag": True,
+        }
         self.assertEqual(
             sr_records.scalars(nested_decoded),
             {"states_received_count": 10, "can_bus_count": 1, "trailing_flag": True},
         )
-        # Hostile deep nesting never raises RecursionError.
-        deep = "{a: " * 200 + "1" + "}" * 200
-        self.assertEqual(sr_records.scalars(deep), {})
+        # Non-dict inputs cleanly yield {}.
+        self.assertEqual(sr_records.scalars("not_a_dict"), {})
+        self.assertEqual(sr_records.scalars(None), {})
 
         # Single active bus (can_bus_count: 1, rio in slot 0) with unused
         # all-zero slots 1..3: slot 0 metrics are preserved across samples.
         def status_record(t, bus_count, buses):
-            decoded = (
-                f"{{states_received_count: {t + 1}, can_bus_count: {bus_count}, "
-                "gateway_program: ROBORIO, "
-                f"can_buses: [{', '.join(buses)}]}}"
-            )
+            decoded = {"states_received_count": t + 1, "can_bus_count": bus_count,
+                       "gateway_program": "ROBORIO", "can_buses": buses}
             return dict(process="hardware_node", kind="SEND", topic="/hw/status",
                         now_ms=t, event_ms=t, publish_ms=t, decoded=decoded)
 
-        bus0_s1 = (
-            "{utilization_frac: 0.42, bus_off_count: 5, "
-            "transmit_buffer_full_count: 2, read_failure_count: 1, "
-            "receive_error_count: 3, transmit_error_count: 4, read_state: OK}"
-        )
-        bus0_s2 = (
-            "{utilization_frac: 0.65, bus_off_count: 7, "
-            "transmit_buffer_full_count: 3, read_failure_count: 2, "
-            "receive_error_count: 1, transmit_error_count: 6, read_state: OK}"
-        )
+        bus0_s1 = bus(0.42, 5, 2, 1, 3, 4)
+        bus0_s2 = bus(0.65, 7, 3, 2, 1, 6)
         records = [
             status_record(0, 1, [bus0_s1, zero_bus, zero_bus, zero_bus]),
             status_record(20, 1, [bus0_s2, zero_bus, zero_bus, zero_bus]),
@@ -1547,11 +1532,7 @@ class SessionReportTest(unittest.TestCase):
 
         # Two active buses (rio + CANivore) with unused slots 2..3 preserve
         # both buses independently.
-        bus1 = (
-            "{utilization_frac: 0.18, bus_off_count: 1, "
-            "transmit_buffer_full_count: 0, read_failure_count: 0, "
-            "receive_error_count: 2, transmit_error_count: 0, read_state: OK}"
-        )
+        bus1 = bus(0.18, 1, 0, 0, 2, 0)
         two_bus_report = sr_analysis.analyze(
             {"nodes": []},
             [status_record(0, 2, [bus0_s1, bus1, zero_bus, zero_bus])],
@@ -1584,16 +1565,33 @@ class SessionReportTest(unittest.TestCase):
                 self.assertIn(f"session_report: strict: {skipped[0]}",
                               result.stderr.splitlines())
 
-        stderr_sample = (
-            "warning: log gap in /s/a.tlog: 4 records lost\n"
-            "warning: damaged log /s/b.tlog: 1 bad record\n"
-            "warning: skipping /s/c.tlog: truncated header\n"
-        )
+        structured_lines = [
+            "",
+            json.dumps({"process": "a", "kind": "SEND", "topic": "/x", "decoded": {"v": 1}}),
+            json.dumps({"meta": {
+                "log_damage": ["damaged log /s/b.tlog: 1 bad record",
+                               "skipping /s/c.tlog: truncated header"],
+                "hardware_not_decoded": "hardware packets not decoded: mismatch",
+                "hardware_protocol_disagreements": ["warning: bridge recorded protocol 1"],
+            }}),
+        ]
+        parsed_records, parsed_meta = sr_records.parse_structured_jsonl(structured_lines)
+        self.assertEqual(len(parsed_records), 1)
+        self.assertEqual(parsed_meta["log_damage"],
+                         ["damaged log /s/b.tlog: 1 bad record",
+                          "skipping /s/c.tlog: truncated header"])
+        self.assertEqual(parsed_meta["hardware_not_decoded"],
+                         "hardware packets not decoded: mismatch")
+        self.assertEqual(parsed_meta["hardware_protocol_disagreements"], ["warning: bridge recorded protocol 1"])
+        self.assertEqual(sr_records.envelope_header({"mode_since_us": 900, "active": False}),
+                         (900, False))
+        self.assertIsNone(sr_records.envelope_header({"mode_since_us": True, "active": True}))
         self.assertEqual(
-            sr_records.DAMAGED_LOG.findall(stderr_sample),
-            ["damaged log /s/b.tlog: 1 bad record",
-             "skipping /s/c.tlog: truncated header"],
+            sr_records.format_decoded({"mode_since_us": 900, "active": False,
+                                       "message": {"x": [1, 2]}}),
+            "{mode_since_us: 900, active: false, message: {x: [1, 2]}}",
         )
+        self.assertEqual(sr_records.format_decoded(None), "")
 
         # On an otherwise-passing synthetic session, a skipped-log entry fails
         # --strict by itself.
@@ -1601,7 +1599,8 @@ class SessionReportTest(unittest.TestCase):
             return dict(process=process, kind=kind, topic=topic, now_ms=now,
                         event_ms=now, publish_ms=now - age_ms, decoded="", **extra)
         lane = record("lift", "MESSAGE", "/lift/target/teleop", 50)
-        lane["decoded"] = "{mode_since_us: 1200, active: true, message: {position_rot: 0.5}}"
+        lane["decoded"] = {"mode_since_us": 1200, "active": True,
+                           "message": {"position_rot": 0.5}}
         passing = [
             record("hardware_node", "SEND", "/hw/state/driver_station", 0, ds_enabled=True),
             lane,
@@ -1684,7 +1683,8 @@ class SessionReportTest(unittest.TestCase):
             return dict(process=process, kind=kind, topic=topic, now_ms=now,
                         event_ms=now, publish_ms=now - age_ms, decoded="", **extra)
         lane = record("lift", "MESSAGE", "/lift/target/teleop", 50)
-        lane["decoded"] = "{mode_since_us: 1200, active: true, message: {position_rot: 0.5}}"
+        lane["decoded"] = {"mode_since_us": 1200, "active": True,
+                           "message": {"position_rot": 0.5}}
         passing = [
             record("hardware_node", "SEND", "/hw/state/driver_station", 0, ds_enabled=True),
             lane,

@@ -23,8 +23,9 @@ import sys
 
 from talOS.launcher.session_report import log_dump_path
 from talOS.launcher.session_report_lib.records import (
-    ENVELOPE_HEADER,
-    HARDWARE_NOT_DECODED,
+    envelope_header,
+    format_decoded,
+    parse_structured_jsonl,
     stream as select_stream,
 )
 
@@ -90,9 +91,11 @@ def trial_lines(records):
             key = (h["enabled"], h["estop"], h["mode"])
             text = f"enabled={h['enabled']} estop={h['estop']} mode={h['mode']}"
         else:
-            found = ENVELOPE_HEADER.match(r["decoded"])
-            key = found.groups() if found else (r["decoded"],)
-            text = r["decoded"]
+            decoded = r.get("decoded")
+            header = envelope_header(decoded)
+            key = (header if header is not None
+                   else (json.dumps(decoded, sort_keys=True),))
+            text = format_decoded(decoded)
         if topic in TICKED and stream in last_ms and ms - last_ms[stream] > PAUSE_MS:
             yield (f"{ms:12.3f} {r['process']:<14} {topic:<26} "
                    f"PAUSE {ms - last_ms[stream]:.1f} ms after {last_ms[stream]:.3f}")
@@ -112,18 +115,21 @@ def main():
                         help="robot config naming the devices, when the manifest's "
                              "config_path is not readable (a motor value reads None)")
     args = parser.parse_args()
-    command = [log_dump_path(), "--format", "jsonl", "--topic", ",".join(TOPICS)]
+    command = [log_dump_path(), "--format", "structured-jsonl",
+               "--topic", ",".join(TOPICS)]
     if args.config is not None:
         command += ["--config", str(args.config)]
+    meta = {}
     try:
         result = subprocess.run(command + [str(args.session)], capture_output=True,
                                 text=True, errors="replace", check=True)
-        lines = list(trial_lines(json.loads(text) for text in result.stdout.splitlines()))
+        records, meta = parse_structured_jsonl(result.stdout.splitlines())
+        lines = list(trial_lines(records))
     except NotDecoded as error:
         print(f"stop_paths: {error}", file=sys.stderr)
-        found = HARDWARE_NOT_DECODED.search(result.stderr)
-        if found:
-            print(f"stop_paths: {found[1]}", file=sys.stderr)
+        detail = meta.get("hardware_not_decoded")
+        if detail:
+            print(f"stop_paths: {detail}", file=sys.stderr)
         return 1
     except (OSError, ValueError, KeyError, TypeError, RecursionError,
             subprocess.CalledProcessError) as error:

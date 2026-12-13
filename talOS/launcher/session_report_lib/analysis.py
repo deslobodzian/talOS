@@ -17,11 +17,11 @@ from .metrics import (
 )
 from .records import (
     ACTUATION_TIERS,
-    ENVELOPE_HEADER,
     TARGET_AGE_LIMIT_MS,
     across_gap,
     delivery_issues,
     delivery_summary,
+    envelope_header,
     gap_issue,
     is_target_lane,
     log_gaps,
@@ -122,9 +122,8 @@ def analyze(manifest, records, log_damage=(), output_drops=None,
             # Only an active envelope stamped with a mode generation is one a
             # Target could select: declarative teleop releases its lane every
             # tick while the sticks are neutral.
-            header = ENVELOPE_HEADER.match(r["decoded"])
-            if (header and int(header[1]) != 0 and header[2] == "true"
-                    and enabled_at(r["now_ms"])):
+            header = envelope_header(r.get("decoded"))
+            if header and header[0] != 0 and header[1] and enabled_at(r["now_ms"]):
                 enabled_lane_processes.add(r["process"])
         # Target::get records a READ for the lane it selects inside update():
         # now is when the selection was judged, publish the producer's time.

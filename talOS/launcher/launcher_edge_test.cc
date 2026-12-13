@@ -659,7 +659,7 @@ TEST(LauncherEdgeTest,
   std::filesystem::remove_all(options.output_dir);
 }
 
-// REQ-OPS-08, REQ-OPS-30: StudioBridge::Finish must record proc.exit_code from
+// REQ-OPS-08, REQ-OPS-30: FinishSettlingProcess must record proc.exit_code from
 // WIFEXITED(status) when a settling bridge exited normally right before
 // SIGKILL, and -1 with exit_signal == SIGKILL when killed while running.
 TEST(LauncherEdgeTest,
@@ -667,11 +667,24 @@ TEST(LauncherEdgeTest,
   const std::string out_dir = TempPath("studio_finish");
   std::filesystem::remove_all(out_dir);
   std::filesystem::create_directories(out_dir);
-  const std::string config_path = WriteFixtureToml("studio_finish");
-  const config::RobotConfig robot_config =
-      config::ParseRobotConfig(config_path);
 
-  // Case 1: settling bridge exits with code 7 before Finish() runs.
+  const auto spawn_settling = [&](const std::string& bin, NodeProcessInfo& proc,
+                                  ChildOutput& output) {
+    proc.name = std::string{kStudioBridgeName};
+    proc.target = "//studio/bridge:studio_bridge";
+    proc.critical = false;
+    proc.studio_bridge = true;
+    proc.binary_path = bin;
+    std::string error;
+    const pid_t pid = SpawnDrained(
+        {bin}, error, output, NodeOutputPath(out_dir, kStudioBridgeName),
+        kStudioBridgeName, /*echo=*/false, /*hold_stop=*/false);
+    ASSERT_GT(pid, 0) << error;
+    proc.pid = pid;
+    proc.BeginRun(pid);
+  };
+
+  // Case 1: settling bridge exits with code 7 before FinishSettlingProcess.
   {
     const std::string ready_fifo = TempPath("studio_finish_exit7.fifo");
     ::unlink(ready_fifo.c_str());
@@ -681,46 +694,14 @@ TEST(LauncherEdgeTest,
         "studio_finish_exit7", "studio_bridge", "//studio/bridge:studio_bridge",
         {}, "printf 'bye\\n' > \"" + ready_fifo + "\"\nexit 7\n");
 
-    LauncherOptions options;
-    options.session_id = GenerateSessionId();
-    options.output_dir = out_dir;
-    options.config_path = config_path;
-    options.studio_http_port = 0;
-
-    NodeSpec spec;
-    spec.name = std::string{kStudioBridgeName};
-    spec.target = "//studio/bridge:studio_bridge";
-    spec.binary_path = bin;
-    spec.critical = false;
-    spec.studio_bridge = true;
-
     NodeProcessInfo proc;
-    proc.name = spec.name;
-    proc.target = spec.target;
-    proc.critical = false;
-    proc.studio_bridge = true;
-    proc.binary_path = spec.binary_path;
-
-    NodeDescription desc;
-    desc.roster_name = spec.name;
-    desc.target = spec.target;
-    desc.answered = true;
-
-    testing::SteppedClock clock;
-    clock.Freeze();
     ChildOutput output;
-    StudioBridge bridge{0,       spec,
-                        proc,    robot_config,
-                        options, RestartLimits{5, 60000ms},
-                        {desc},  out_dir + "/graph.json",
-                        output};
-    bridge.Start(proc, clock.clock());
-    ASSERT_GT(proc.pid, 0);
+    spawn_settling(bin, proc, output);
 
     std::string bye;
     ASSERT_TRUE(ReadLineFromFifo(ready_fifo, bye, kHangMs));
     // Wait until the child is a zombie without reaping it (WNOWAIT), so
-    // Finish() deterministically reaps the normal exit status (code 7).
+    // FinishSettlingProcess deterministically reaps the normal exit status (7).
     const bool exited_before_finish = PollUntil([&] {
       siginfo_t info{};
       return ::waitid(P_PID, static_cast<id_t>(proc.pid), &info,
@@ -729,7 +710,7 @@ TEST(LauncherEdgeTest,
     });
     ASSERT_TRUE(exited_before_finish);
 
-    bridge.Finish(proc, /*stop_requested=*/true);
+    FinishSettlingProcess(proc);
     output.Stop();
 
     EXPECT_TRUE(proc.exited);
@@ -741,7 +722,7 @@ TEST(LauncherEdgeTest,
     ::unlink(ready_fifo.c_str());
   }
 
-  // Case 2: settling bridge is still running -> Finish() sends SIGKILL.
+  // Case 2: settling bridge is still running -> FinishSettlingProcess SIGKILLs.
   {
     const std::string ready_fifo = TempPath("studio_finish_kill.fifo");
     ::unlink(ready_fifo.c_str());
@@ -751,46 +732,14 @@ TEST(LauncherEdgeTest,
         "studio_finish_kill", "studio_bridge", "//studio/bridge:studio_bridge",
         {}, "printf 'up\\n' > \"" + ready_fifo + "\"\nexec sleep 30\n");
 
-    LauncherOptions options;
-    options.session_id = GenerateSessionId();
-    options.output_dir = out_dir;
-    options.config_path = config_path;
-    options.studio_http_port = 0;
-
-    NodeSpec spec;
-    spec.name = std::string{kStudioBridgeName};
-    spec.target = "//studio/bridge:studio_bridge";
-    spec.binary_path = bin;
-    spec.critical = false;
-    spec.studio_bridge = true;
-
     NodeProcessInfo proc;
-    proc.name = spec.name;
-    proc.target = spec.target;
-    proc.critical = false;
-    proc.studio_bridge = true;
-    proc.binary_path = spec.binary_path;
-
-    NodeDescription desc;
-    desc.roster_name = spec.name;
-    desc.target = spec.target;
-    desc.answered = true;
-
-    testing::SteppedClock clock;
-    clock.Freeze();
     ChildOutput output;
-    StudioBridge bridge{0,       spec,
-                        proc,    robot_config,
-                        options, RestartLimits{5, 60000ms},
-                        {desc},  out_dir + "/graph.json",
-                        output};
-    bridge.Start(proc, clock.clock());
-    ASSERT_GT(proc.pid, 0);
+    spawn_settling(bin, proc, output);
 
     std::string up;
     ASSERT_TRUE(ReadLineFromFifo(ready_fifo, up, kHangMs));
 
-    bridge.Finish(proc, /*stop_requested=*/true);
+    FinishSettlingProcess(proc);
     output.Stop();
 
     EXPECT_TRUE(proc.exited);
@@ -944,74 +893,35 @@ TEST(LauncherEdgeTest, StudioBridgeDisabledWritesFlagsRespectConfigAndBundles) {
   fs::create_directories(root / "bundle");
   fs::create_directories(root / "out");
 
-  const auto run_and_capture_args = [&](const std::string& tag,
-                                        bool allow_writes,
-                                        const fs::path& cfg_path,
-                                        const std::string& bundle_dir) {
-    const fs::path args_file = root / ("args_" + tag + ".txt");
-    const fs::path done_fifo = root / ("done_" + tag + ".fifo");
-    ::unlink(done_fifo.c_str());
-    EXPECT_EQ(::mkfifo(done_fifo.c_str(), 0600), 0);
+  const auto run_and_capture_args =
+      [&](const std::string& tag, bool allow_writes, const fs::path& cfg_path,
+          const std::string& bundle_dir) {
+        config::RobotConfig robot_config =
+            config::ParseRobotConfig(WriteFixtureToml("studio_dw_" + tag));
+        robot_config.studio.allow_disabled_writes = allow_writes;
 
-    const std::string bin = WriteDescribingStub(
-        "studio_dw_args_" + tag, "studio_bridge",
-        "//studio/bridge:studio_bridge", {},
-        "printf '%s\\n' \"$@\" > \"" + args_file.string() +
-            "\"\nprintf 'done\\n' > \"" + done_fifo.string() + "\"\nexit 0\n");
+        LauncherOptions options;
+        options.session_id = GenerateSessionId();
+        options.output_dir = (root / "out").string();
+        options.config_path = cfg_path.string();
+        options.bundle_dir = bundle_dir;
+        options.studio_http_port = 0;
 
-    config::RobotConfig robot_config =
-        config::ParseRobotConfig(WriteFixtureToml("studio_dw_" + tag));
-    robot_config.studio.allow_disabled_writes = allow_writes;
+        NodeSpec spec;
+        spec.name = std::string{kStudioBridgeName};
+        spec.target = "//studio/bridge:studio_bridge";
+        spec.binary_path = (root / ("bridge_" + tag)).string();
+        spec.critical = false;
+        spec.studio_bridge = true;
 
-    LauncherOptions options;
-    options.session_id = GenerateSessionId();
-    options.output_dir = (root / "out").string();
-    options.config_path = cfg_path.string();
-    options.bundle_dir = bundle_dir;
-    options.studio_http_port = 0;
+        NodeDescription desc;
+        desc.roster_name = spec.name;
+        desc.target = spec.target;
+        desc.answered = true;
 
-    NodeSpec spec;
-    spec.name = std::string{kStudioBridgeName};
-    spec.target = "//studio/bridge:studio_bridge";
-    spec.binary_path = bin;
-    spec.critical = false;
-    spec.studio_bridge = true;
-
-    NodeProcessInfo proc;
-    proc.name = spec.name;
-    proc.target = spec.target;
-    proc.critical = false;
-    proc.studio_bridge = true;
-    proc.binary_path = spec.binary_path;
-
-    NodeDescription desc;
-    desc.roster_name = spec.name;
-    desc.target = spec.target;
-    desc.answered = true;
-
-    testing::SteppedClock clock;
-    clock.Freeze();
-    ChildOutput output;
-    StudioBridge bridge{0,       spec,
-                        proc,    robot_config,
-                        options, RestartLimits{0, 60000ms},
-                        {desc},  (root / "out" / "graph.json").string(),
-                        output};
-    bridge.Start(proc, clock.clock());
-    EXPECT_GT(proc.pid, 0);
-
-    std::string line;
-    EXPECT_TRUE(ReadLineFromFifo(done_fifo.string(), line, kHangMs));
-    bridge.Finish(proc, /*stop_requested=*/true);
-    output.Stop();
-    ::unlink(done_fifo.c_str());
-
-    std::vector<std::string> captured;
-    std::ifstream in(args_file);
-    std::string arg;
-    while (std::getline(in, arg)) captured.push_back(arg);
-    return captured;
-  };
+        return BuildStudioBridgeArgs(spec, desc, robot_config, options,
+                                     (root / "out" / "graph.json").string());
+      };
 
   const fs::path normal_cfg = root / "normal" / "robot.toml";
   {
@@ -1137,17 +1047,6 @@ TEST(LauncherEdgeTest,
   const auto capture_args = [&](const std::string& tag, bool simulation,
                                 const fs::path& cfg_path,
                                 const std::string& bundle_dir) {
-    const fs::path args_file = root / ("args_" + tag + ".txt");
-    const fs::path done_fifo = root / ("done_" + tag + ".fifo");
-    ::unlink(done_fifo.c_str());
-    EXPECT_EQ(::mkfifo(done_fifo.c_str(), 0600), 0);
-
-    const std::string bin = WriteDescribingStub(
-        "studio_sim_ws_" + tag, "studio_bridge",
-        "//studio/bridge:studio_bridge", {},
-        "printf '%s\\n' \"$@\" > \"" + args_file.string() +
-            "\"\nprintf 'done\\n' > \"" + done_fifo.string() + "\"\nexit 0\n");
-
     config::RobotConfig robot_config =
         config::ParseRobotConfig(WriteFixtureToml("studio_sim_ws_" + tag));
     robot_config.studio.allow_disabled_writes = true;
@@ -1163,43 +1062,17 @@ TEST(LauncherEdgeTest,
     NodeSpec spec;
     spec.name = std::string{kStudioBridgeName};
     spec.target = "//studio/bridge:studio_bridge";
-    spec.binary_path = bin;
+    spec.binary_path = (root / ("bridge_" + tag)).string();
     spec.critical = false;
     spec.studio_bridge = true;
-
-    NodeProcessInfo proc;
-    proc.name = spec.name;
-    proc.target = spec.target;
-    proc.critical = false;
-    proc.studio_bridge = true;
-    proc.binary_path = spec.binary_path;
 
     NodeDescription desc;
     desc.roster_name = spec.name;
     desc.target = spec.target;
     desc.answered = true;
 
-    testing::SteppedClock clock;
-    clock.Freeze();
-    ChildOutput output;
-    StudioBridge bridge{0,       spec,
-                        proc,    robot_config,
-                        options, RestartLimits{0, 60000ms},
-                        {desc},  (root / "out" / "graph.json").string(),
-                        output};
-    bridge.Start(proc, clock.clock());
-    EXPECT_GT(proc.pid, 0);
-
-    std::string line;
-    EXPECT_TRUE(ReadLineFromFifo(done_fifo.string(), line, kHangMs));
-    bridge.Finish(proc, /*stop_requested=*/true);
-    output.Stop();
-    ::unlink(done_fifo.c_str());
-
-    std::vector<std::string> captured;
-    std::ifstream in(args_file);
-    for (std::string arg; std::getline(in, arg);) captured.push_back(arg);
-    return captured;
+    return BuildStudioBridgeArgs(spec, desc, robot_config, options,
+                                 (root / "out" / "graph.json").string());
   };
 
   const auto flag_value =

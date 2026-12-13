@@ -30,14 +30,11 @@ if not __package__:
 from talOS.launcher.session_report_lib.analysis import analyze, strict_failures
 from talOS.launcher.session_report_lib.metrics import controller_link
 from talOS.launcher.session_report_lib.records import (
-    DAMAGED_LOG,
-    HARDWARE_NOT_DECODED,
-    HARDWARE_PROTOCOL_DISAGREES,
     TARGET_AGE_LIMIT_MS,
-    _reject_non_finite_json,
     launcher_drops,
     load_manifest,
     missing_logs,
+    parse_structured_jsonl,
     stream,
 )
 from talOS.launcher.session_report_lib.render import markdown
@@ -66,17 +63,16 @@ def main():
     args = parser.parse_args()
     try:
         manifest = load_manifest(args.session / "manifest.json")
-        result = subprocess.run([log_dump_path(), "--format", "jsonl", str(args.session)],
-                                capture_output=True, text=True, errors="replace", check=True)
-        not_decoded = HARDWARE_NOT_DECODED.search(result.stderr)
-        for disagreement in HARDWARE_PROTOCOL_DISAGREES.findall(result.stderr):
+        result = subprocess.run(
+            [log_dump_path(), "--format", "structured-jsonl", str(args.session)],
+            capture_output=True, text=True, errors="replace", check=True)
+        records, meta = parse_structured_jsonl(result.stdout.splitlines())
+        for disagreement in meta.get("hardware_protocol_disagreements", ()):
             print(f"session_report: {disagreement}", file=sys.stderr)
-        records = [json.loads(line, parse_constant=_reject_non_finite_json)
-                   for line in result.stdout.splitlines()]
         report = analyze(manifest, records,
-                         DAMAGED_LOG.findall(result.stderr),
+                         meta.get("log_damage", ()),
                          launcher_drops(args.session, manifest),
-                         not_decoded[1] if not_decoded else None,
+                         meta.get("hardware_not_decoded"),
                          missing_logs(args.session, manifest))
         print(json.dumps(report, indent=2, allow_nan=False) if args.json else markdown(report))
         if not args.strict:

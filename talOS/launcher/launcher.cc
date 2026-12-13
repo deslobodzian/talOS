@@ -719,7 +719,6 @@ int Launcher::RunSession(internal::StopSignals& stop_signals) {
 
   std::vector<NodeProcessInfo> procs;
   procs.reserve(node_specs.size());
-  std::optional<StudioBridge> studio;
   std::optional<std::size_t> sim_gateway_index;
   for (std::size_t i = 0; i < node_specs.size(); ++i) {
     const auto& spec = node_specs[i];
@@ -730,18 +729,14 @@ int Launcher::RunSession(internal::StopSignals& stop_signals) {
     proc.studio_bridge = spec.studio_bridge;
     proc.binary_path = spec.binary_path;
     proc.binary_sha256 = FileSha256(spec.binary_path);
-    // The launcher's gateway is started without --log, so it writes no
-    // event log.
-    if (!spec.sim_gateway) {
+    // The sim gateway and Studio bridge write no .tlog event log.
+    if (!spec.sim_gateway && !spec.studio_bridge) {
       proc.log_path = NodeLogPath(options_.output_dir, spec.name, 0);
-    } else if (!HasSimulatorScheduleStartArg(options_.sim_gateway_args)) {
+    } else if (spec.sim_gateway &&
+               !HasSimulatorScheduleStartArg(options_.sim_gateway_args)) {
       sim_gateway_index = i;
     }
     proc.described = described[i].answered;
-    if (spec.studio_bridge) {
-      studio.emplace(i, spec, proc, robot_config, options_, restart_limits_,
-                     described, graph_path, *output_);
-    }
     if (!proc.log_path.empty()) proc.log_paths.push_back(proc.log_path);
   }
   const LogSplit log_split =
@@ -840,17 +835,17 @@ int Launcher::RunSession(internal::StopSignals& stop_signals) {
                            << e.what() << "); nothing was started\n";
   }
   if (!file_thread_refused) {
-    SpawnRoster(node_specs, described, robot_config, log_split, manifest, procs,
-                launches, studio);
+    SpawnRoster(node_specs, described, robot_config, log_split, graph_path,
+                manifest, procs, launches);
   }
   PersistManifest(procs);
 
   // Nothing runs when the file thread was refused: nothing to supervise.
   if (!file_thread_refused) {
-    Supervise(manifest, procs, launches, studio, sim_gateway_index,
+    Supervise(manifest, procs, launches, sim_gateway_index,
               status_observer.get(), deadline);
   }
-  return FinalizeSession(manifest, procs, studio, file_thread_refused);
+  return FinalizeSession(manifest, procs, launches, file_thread_refused);
 }
 
 }  // namespace talos::launcher

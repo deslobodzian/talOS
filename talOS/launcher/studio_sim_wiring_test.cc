@@ -8,14 +8,11 @@
 // - studio_bridge receiving --field-glb and --robot-glb when
 //   [studio].field_glb / [studio].robot_glb are configured.
 
-#include <fcntl.h>
 #include <gtest/gtest.h>
-#include <poll.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
@@ -28,20 +25,13 @@
 
 #include "talOS/configuration/config_parser.h"
 #include "talOS/introspection/describe.h"
-#include "talOS/launcher/child_output.h"
 #include "talOS/launcher/launcher.h"
 #include "talOS/launcher/roster.h"
 #include "talOS/launcher/studio_bridge.h"
 #include "talOS/launcher/testdata/first_exec.h"
-#include "talOS/launcher/testdata/supervision_events.h"
 
 namespace talos::launcher {
 namespace {
-
-using namespace std::chrono_literals;
-
-constexpr int kHangMs = 10'000;
-constexpr int kPollStepMs = 50;
 
 std::filesystem::path TestRoot(std::string_view tag) {
   return std::filesystem::path{::testing::TempDir()} /
@@ -52,39 +42,6 @@ std::string ReadFile(const std::filesystem::path& path) {
   std::ifstream in{path};
   return std::string{(std::istreambuf_iterator<char>(in)),
                      std::istreambuf_iterator<char>()};
-}
-
-bool ReadLineFromFifo(const std::filesystem::path& fifo_path, std::string& line,
-                      int timeout_ms) {
-  // Open O_RDWR | O_NONBLOCK so macOS poll() waits for the child writer
-  // instead of returning immediate POLLHUP/EOF before the stub opens it.
-  const int fd = ::open(fifo_path.c_str(), O_RDWR | O_NONBLOCK);
-  if (fd < 0) return false;
-  std::string buf;
-  int remaining = timeout_ms;
-  while (remaining > 0) {
-    ::pollfd pfd{fd, POLLIN, 0};
-    const int step = std::min(remaining, kPollStepMs);
-    const int rc = ::poll(&pfd, 1, step);
-    if (rc > 0) {
-      char chunk[256];
-      const ssize_t n = ::read(fd, chunk, sizeof(chunk));
-      if (n > 0) {
-        buf.append(chunk, static_cast<std::size_t>(n));
-        const std::size_t nl = buf.find('\n');
-        if (nl != std::string::npos) {
-          line = buf.substr(0, nl);
-          ::close(fd);
-          return true;
-        }
-      } else if (n == 0) {
-        break;
-      }
-    }
-    remaining -= step;
-  }
-  ::close(fd);
-  return false;
 }
 
 std::string WriteDescribingStub(const std::filesystem::path& path,
@@ -158,9 +115,10 @@ TEST(StudioSimWiringTest, HasSimulatorSimDsArgDetectsAllForms) {
   EXPECT_TRUE(HasSimulatorSimDsArg({"--sim-ds-port-file=/tmp/sim_ds_port"}));
 }
 
-// REQ-DEV-05, REQ-DEV-56, REQ-SAFE-35: StudioBridge passes --sim-ds-port-file
-// ONLY when simulation && start_sim_gateway && !output_dir.empty(), and passes
-// --field-glb / --robot-glb whenever [studio].field_glb / robot_glb are set.
+// REQ-DEV-05, REQ-DEV-56, REQ-SAFE-35: BuildStudioBridgeArgs passes
+// --sim-ds-port-file ONLY when simulation && start_sim_gateway &&
+// !output_dir.empty(), and passes --field-glb / --robot-glb whenever
+// [studio].field_glb / robot_glb are set.
 TEST(StudioSimWiringTest, StudioBridgeArgsGateSimDsAndForwardFieldGlb) {
   namespace fs = std::filesystem;
   const fs::path root = TestRoot("bridge_args");
@@ -170,20 +128,9 @@ TEST(StudioSimWiringTest, StudioBridgeArgsGateSimDsAndForwardFieldGlb) {
   const auto capture = [&](const std::string& tag, bool simulation,
                            bool start_sim_gateway, std::string_view field_glb,
                            std::string_view robot_glb = {}) {
-    const fs::path args_file = root / ("args_" + tag + ".txt");
-    const fs::path done_fifo = root / ("done_" + tag + ".fifo");
-    ::unlink(done_fifo.c_str());
-    EXPECT_EQ(::mkfifo(done_fifo.c_str(), 0600), 0);
-
     const std::string cfg_path =
         WriteRobotToml(root / ("robot_" + tag + ".toml"), field_glb, robot_glb);
     const config::RobotConfig robot_config = config::ParseRobotConfig(cfg_path);
-
-    const std::string bin = WriteDescribingStub(
-        root / ("bridge_" + tag + ".sh"), kStudioBridgeName,
-        "//studio/bridge:studio_bridge", {},
-        "printf '%s\\n' \"$@\" > \"" + args_file.string() +
-            "\"\nprintf 'ok\\n' > \"" + done_fifo.string() + "\"\nexit 0\n");
 
     LauncherOptions options;
     options.session_id = GenerateSessionId();
@@ -196,43 +143,17 @@ TEST(StudioSimWiringTest, StudioBridgeArgsGateSimDsAndForwardFieldGlb) {
     NodeSpec spec;
     spec.name = std::string{kStudioBridgeName};
     spec.target = "//studio/bridge:studio_bridge";
-    spec.binary_path = bin;
+    spec.binary_path = (root / ("bridge_" + tag)).string();
     spec.critical = false;
     spec.studio_bridge = true;
-
-    NodeProcessInfo proc;
-    proc.name = spec.name;
-    proc.target = spec.target;
-    proc.critical = false;
-    proc.studio_bridge = true;
-    proc.binary_path = spec.binary_path;
 
     NodeDescription desc;
     desc.roster_name = spec.name;
     desc.target = spec.target;
     desc.answered = true;
 
-    testing::SteppedClock clock;
-    clock.Freeze();
-    ChildOutput output;
-    StudioBridge bridge{0,       spec,
-                        proc,    robot_config,
-                        options, RestartLimits{0, 60000ms},
-                        {desc},  (root / "out" / "graph.json").string(),
-                        output};
-    bridge.Start(proc, clock.clock());
-    EXPECT_GT(proc.pid, 0);
-
-    std::string line;
-    EXPECT_TRUE(ReadLineFromFifo(done_fifo, line, kHangMs));
-    bridge.Finish(proc, /*stop_requested=*/true);
-    output.Stop();
-    ::unlink(done_fifo.c_str());
-
-    std::vector<std::string> captured;
-    std::ifstream in{args_file};
-    for (std::string arg; std::getline(in, arg);) captured.push_back(arg);
-    return captured;
+    return BuildStudioBridgeArgs(spec, desc, robot_config, options,
+                                 (root / "out" / "graph.json").string());
   };
 
   const std::string expected_port_file =

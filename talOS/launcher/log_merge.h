@@ -62,12 +62,15 @@ enum class MergeWarnings { kPrint, kQuiet };
 // time, then now, then dispatch index, and on a tie by the order of
 // `log_paths` (each log's own records keep their order). Every log is
 // opened, and its session id checked against the first's, before the first
-// record is visited. False, with `error` set, on no paths, a log that cannot
-// be opened, or a session id mismatch; a visitor returning false stops the
-// merge, which then returns true.
+// record is visited. When `damage_out` is non-null, appends one entry per
+// skipped incomplete header or damaged log (excluding GAP records, which are
+// delivered to `visit`). False, with `error` set, on no paths, a log that
+// cannot be opened, or a session id mismatch; a visitor returning false stops
+// the merge, which then returns true.
 bool MergeLogs(const std::vector<std::string>& log_paths,
                const std::function<bool(const MergedRecord&)>& visit,
                std::string& error,
-               MergeWarnings warnings = MergeWarnings::kPrint);
+               MergeWarnings warnings = MergeWarnings::kPrint,
+               std::vector<std::string>* damage_out = nullptr);
 
 }  // namespace talos::launcher
