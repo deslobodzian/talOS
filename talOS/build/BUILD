@@ -15,8 +15,12 @@ load(":hosted_framework_test.bzl", "hosted_framework_test")
 load(":link_refusal_test.bzl", "link_refusal_test")
 
 exports_files([
+    "bundle.bzl",
     "contract.bzl",
+    "messages.bzl",
     "mujoco.bzl",
+    "node.bzl",
+    "sim.bzl",
     # The step talos_graph_test and talos_sim run on a generated directory
     # in their data.
     "config_directory_check.sh",
@@ -388,10 +392,14 @@ py_test(
     size = "small",
     srcs = ["descriptor_gen_lint_test.py"],
     data = [
+        "bundle.bzl",
         "contract.bzl",
         "lint_fixtures/bad.bfbs",
         "lint_fixtures/good.bfbs",
         "lint_fixtures/included.bfbs",
+        "messages.bzl",
+        "node.bzl",
+        "sim.bzl",
         "testdata/lint_test/bad.fbs",
         "testdata/lint_test/good.fbs",
         "testdata/lint_test/included.fbs",

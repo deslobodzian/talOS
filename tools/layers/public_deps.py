@@ -65,6 +65,14 @@ def _rules_cc(kind):
 
 _TALOS_CONTRACT = ("//talOS/build:contract.bzl",
                    "@talos//talOS/build:contract.bzl")
+_TALOS_MESSAGES = _TALOS_CONTRACT + ("//talOS/build:messages.bzl",
+                                     "@talos//talOS/build:messages.bzl")
+_TALOS_NODE = _TALOS_CONTRACT + ("//talOS/build:node.bzl",
+                                 "@talos//talOS/build:node.bzl")
+_TALOS_BUNDLE = _TALOS_CONTRACT + ("//talOS/build:bundle.bzl",
+                                   "@talos//talOS/build:bundle.bzl")
+_TALOS_SIM = _TALOS_CONTRACT + ("//talOS/build:sim.bzl",
+                                "@talos//talOS/build:sim.bzl")
 _TALOS_MUJOCO = ("//talOS/build:mujoco.bzl",
                  "@talos//talOS/build:mujoco.bzl")
 _RULES_PYTHON = (None, "@rules_python//python:defs.bzl")
@@ -88,15 +96,16 @@ RULE_SOURCES = {
     "py_library": _RULES_PYTHON,
     "py_test": _RULES_PYTHON,
     "robot_model_sync_test": ("//talOS/build:robot_model.bzl",),
-    "talos_bundle": _TALOS_CONTRACT,
-    "talos_cc_node": _TALOS_CONTRACT,
-    "talos_cc_shared_node": _TALOS_CONTRACT,
-    "talos_graph_test": _TALOS_CONTRACT,
-    "talos_messages": _TALOS_CONTRACT,
+    "talos_bundle": _TALOS_BUNDLE,
+    "talos_cc_node": _TALOS_NODE,
+    "talos_cc_shared_node": _TALOS_NODE,
+    "talos_graph_test": _TALOS_SIM,
+    "talos_messages": _TALOS_MESSAGES,
     "talos_mujoco_gateway": _TALOS_MUJOCO,
-    "talos_py_node": _TALOS_CONTRACT,
-    "talos_sim": _TALOS_CONTRACT,
-    "talos_sim_test": _TALOS_CONTRACT,
+    "talos_py_node": _TALOS_NODE,
+    "talos_robot": _TALOS_SIM,
+    "talos_sim": _TALOS_SIM,
+    "talos_sim_test": _TALOS_SIM,
     "test_suite": (None,),
 }
 HEADER_KINDS = {"alias": "actual", "cc_library": "deps",
@@ -113,8 +122,11 @@ FILE_ATTRS = {"cc_library": ("hdrs", "srcs", "textual_hdrs"),
 # The macros among HEADER_KINDS: the targets a call makes besides its own
 # name are named `<name>_<suffix>`, and the walk reads each as the call.
 MESSAGE_MACROS = ("flatbuffer_cc_library", "talos_messages")
-# Where talos_messages is defined: _talos_messages_model reads its body.
+# Where talos_messages is exported (contract.bzl) and implemented (messages.bzl):
+# _talos_messages_model follows a single re-export load from contract.bzl into
+# messages.bzl and reads def talos_messages from its body.
 TALOS_MESSAGES_BZL = "talOS/build/contract.bzl"
+TALOS_MESSAGES_IMPL_BZL = "talOS/build/messages.bzl"
 # A visibility a macro gives its targets when the call names none, in place
 # of the package default (talos_messages passes its own default on).
 MACRO_DEFAULT_VISIBILITY = {"talos_messages": ("//visibility:public",)}
@@ -234,23 +246,57 @@ def _macro_dep_parts(node):
     return None
 
 
+def _loads_talos_messages_from_impl(tree):
+    """True when `tree` loads `talos_messages` from `:messages.bzl`."""
+    for stmt in tree.body:
+        if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
+            continue
+        call = stmt.value
+        if not (isinstance(call.func, ast.Name) and call.func.id == "load" and
+                call.args and isinstance(call.args[0], ast.Constant) and
+                call.args[0].value in (":messages.bzl",
+                                       "//talOS/build:messages.bzl")):
+            continue
+        for arg in call.args[1:]:
+            if isinstance(arg, ast.Constant) and arg.value == "talos_messages":
+                return True
+        for kw in call.keywords:
+            if (isinstance(kw.value, ast.Constant) and
+                    kw.value.value == "talos_messages"):
+                return True
+    return False
+
+
 def _talos_messages_model(tracked, read):
     """The labels talos_messages adds to the `deps` of the libraries it
-    makes, read from its definition (TALOS_MESSAGES_BZL): (labels, None),
+    makes, read from its definition (TALOS_MESSAGES_BZL, or
+    TALOS_MESSAGES_IMPL_BZL when re-exported from it): (labels, None),
     or (None, why) when the body names a dependency any other way. Its
     libraries' other `deps` are the call's own `deps`, and the targets it
     makes itself, whose `deps` are among those read here."""
     if TALOS_MESSAGES_BZL not in tracked:
         return None, f"{TALOS_MESSAGES_BZL} is not tracked"
+    source_bzl = TALOS_MESSAGES_BZL
     try:
-        tree = ast.parse(read(TALOS_MESSAGES_BZL).removeprefix("\ufeff"),
-                         filename=TALOS_MESSAGES_BZL)
+        tree = ast.parse(read(source_bzl).removeprefix("\ufeff"),
+                         filename=source_bzl)
     except (OSError, UnicodeDecodeError, SyntaxError) as exc:
-        return None, f"{TALOS_MESSAGES_BZL}: cannot read or parse: {exc}"
+        return None, f"{source_bzl}: cannot read or parse: {exc}"
     defs = [node for node in tree.body if isinstance(node, ast.FunctionDef)
             and node.name == "talos_messages"]
+    if not defs and _loads_talos_messages_from_impl(tree):
+        if TALOS_MESSAGES_IMPL_BZL not in tracked:
+            return None, f"{TALOS_MESSAGES_IMPL_BZL} is not tracked"
+        source_bzl = TALOS_MESSAGES_IMPL_BZL
+        try:
+            tree = ast.parse(read(source_bzl).removeprefix("\ufeff"),
+                             filename=source_bzl)
+        except (OSError, UnicodeDecodeError, SyntaxError) as exc:
+            return None, f"{source_bzl}: cannot read or parse: {exc}"
+        defs = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                and node.name == "talos_messages"]
     if len(defs) != 1:
-        return None, (f"{TALOS_MESSAGES_BZL}: {len(defs)} definitions of "
+        return None, (f"{source_bzl}: {len(defs)} definitions of "
                       f"talos_messages, expected one")
     fixed = []
     for node in ast.walk(defs[0]):
@@ -266,13 +312,13 @@ def _talos_messages_model(tracked, read):
             continue
         for keyword in node.keywords:
             if keyword.arg is None:
-                return None, (f"{TALOS_MESSAGES_BZL}:{keyword.lineno}: "
+                return None, (f"{source_bzl}:{keyword.lineno}: "
                               f"talos_messages passes **kwargs to {callee}")
             if keyword.arg not in ("deps", "actual"):
                 continue
             parts = _macro_dep_parts(keyword.value)
             if parts is None:
-                return None, (f"{TALOS_MESSAGES_BZL}:{keyword.lineno}: "
+                return None, (f"{source_bzl}:{keyword.lineno}: "
                               f"talos_messages' {callee} {keyword.arg} "
                               f"`{ast.unparse(keyword.value)}` is not the "
                               f"caller's deps, a target it makes or a "

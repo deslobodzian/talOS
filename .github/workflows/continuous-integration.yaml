@@ -49,7 +49,8 @@ jobs:
       cpp: ${{ steps.classify.outputs.cpp }}
       sanitizers: ${{ steps.classify.outputs.sanitizers }}
     steps:
-    - name: Checkout Repository
+    - &checkout-full
+      name: Checkout Repository
       uses: actions/checkout@v7
       with:
         fetch-depth: 0
@@ -165,11 +166,7 @@ jobs:
       DIFF_SCOPE: branch
       USE_GCP: ${{ vars.GCP_PROJECT_ID != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     steps:
-    - name: Checkout Repository
-      uses: actions/checkout@v7
-      with:
-        # Full history is needed to diff against the PR base / push base.
-        fetch-depth: 0
+    - *checkout-full
 
     - *diff-base
 
@@ -187,7 +184,6 @@ jobs:
         base_sha: ${{ env.BASE }}
         cache_upload: ${{ github.ref == 'refs/heads/main' && 'true' || 'false' }}
         artifact_name: testlogs-linux
-        artifact_remote_dir: /tmp/ci-artifacts
         script: |
           set -o pipefail
           echo "==> Build"
@@ -231,17 +227,14 @@ jobs:
 
           if [ "$test_rc" -ne 0 ]; then
             cp "$RUNNER_TEMP/bazel-test.log" "$ARTIFACTS_DIR/" || true
-            { grep -oE '^//[^ ]+ +(FAILED|TIMEOUT|INCOMPLETE|NO STATUS)' \
-                "$RUNNER_TEMP/bazel-test.log" || true; } | awk '{ print $1 }' | sort -u \
-              | while read -r label; do
-                  rel="${label#//}"
-                  rel="${rel/://}"
-                  echo "$label -> $rel"
-                  if [ -d "bazel-testlogs/$rel" ]; then
-                    mkdir -p "$ARTIFACTS_DIR/$rel"
-                    cp -RL "bazel-testlogs/$rel/." "$ARTIFACTS_DIR/$rel/"
-                  fi
-                done
+            awk '/^\/\/[^ ]+ +(FAILED|TIMEOUT|INCOMPLETE|NO STATUS)/ { print $1 }' \
+              "$RUNNER_TEMP/bazel-test.log" | sort -u | while read -r label; do
+                rel="${label#//}"
+                rel="${rel/://}"
+                echo "$label -> $rel"
+                [ -d "bazel-testlogs/$rel" ] || continue
+                mkdir -p "$ARTIFACTS_DIR/$rel" && cp -RL "bazel-testlogs/$rel/." "$ARTIFACTS_DIR/$rel/"
+              done
           fi
 
           echo "==> Refresh compilation database & clang-tidy (pre-baked clang-tidy-18)"
@@ -256,7 +249,7 @@ jobs:
 
     - name: Require GCP Spot CI (no hosted compute fallback)
       if: ${{ env.USE_GCP != 'true' }}
-      run: |
+      run: &require-gcp-spot |
         echo "::error::GCP Spot CI is required (no GitHub-hosted compute fallback): verify vars.GCP_PROJECT_ID is set and the PR originates in this repository."
         exit 1
 
@@ -278,7 +271,8 @@ jobs:
       TESTLOGS: linux-${{ matrix.sanitizer }}
       USE_GCP: ${{ vars.GCP_PROJECT_ID != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     steps:
-    - name: Checkout Repository
+    - &checkout
+      name: Checkout Repository
       uses: actions/checkout@v7
     - name: Test instrumented suite on GCP Spot VM
       if: ${{ env.USE_GCP == 'true' }}
@@ -295,7 +289,6 @@ jobs:
         env_lines: |
           SANITIZER=${{ matrix.sanitizer }}
         artifact_name: testlogs-linux-${{ matrix.sanitizer }}
-        artifact_remote_dir: /tmp/ci-artifacts
         script: |
           set -o pipefail
           rc=0
@@ -303,23 +296,18 @@ jobs:
             | tee "$RUNNER_TEMP/bazel-test.log" || rc=$?
           if [ "$rc" -ne 0 ]; then
             cp "$RUNNER_TEMP/bazel-test.log" "$ARTIFACTS_DIR/" || true
-            { grep -oE '^//[^ ]+ +(FAILED|TIMEOUT|INCOMPLETE|NO STATUS)' \
-                "$RUNNER_TEMP/bazel-test.log" || true; } | awk '{ print $1 }' | sort -u \
-              | while read -r label; do
-                  rel="${label#//}"
-                  rel="${rel/://}"
-                  if [ -d "bazel-testlogs/$rel" ]; then
-                    mkdir -p "$ARTIFACTS_DIR/$rel"
-                    cp -RL "bazel-testlogs/$rel/." "$ARTIFACTS_DIR/$rel/"
-                  fi
-                done
+            awk '/^\/\/[^ ]+ +(FAILED|TIMEOUT|INCOMPLETE|NO STATUS)/ { print $1 }' \
+              "$RUNNER_TEMP/bazel-test.log" | sort -u | while read -r label; do
+                rel="${label#//}"
+                rel="${rel/://}"
+                [ -d "bazel-testlogs/$rel" ] || continue
+                mkdir -p "$ARTIFACTS_DIR/$rel" && cp -RL "bazel-testlogs/$rel/." "$ARTIFACTS_DIR/$rel/"
+              done
           fi
           exit "$rc"
     - name: Require GCP Spot CI (no hosted compute fallback)
       if: ${{ env.USE_GCP != 'true' }}
-      run: |
-        echo "::error::GCP Spot CI is required (no GitHub-hosted compute fallback): verify vars.GCP_PROJECT_ID is set and the PR originates in this repository."
-        exit 1
+      run: *require-gcp-spot
 
   robot-repo:
     name: Repositories depending on talOS (examples/robot_repo, wrist_repo)
@@ -337,8 +325,7 @@ jobs:
     env:
       USE_GCP: ${{ vars.GCP_PROJECT_ID != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     steps:
-    - name: Checkout Repository
-      uses: actions/checkout@v7
+    - *checkout
     - name: Build and test dependent repositories on GCP Spot VM
       if: ${{ env.USE_GCP == 'true' }}
       uses: ./.github/actions/gcp-spot-run
@@ -372,9 +359,7 @@ jobs:
           )
     - name: Require GCP Spot CI (no hosted compute fallback)
       if: ${{ env.USE_GCP != 'true' }}
-      run: |
-        echo "::error::GCP Spot CI is required (no GitHub-hosted compute fallback): verify vars.GCP_PROJECT_ID is set and the PR originates in this repository."
-        exit 1
+      run: *require-gcp-spot
 
   macos:
     name: macOS (build, test)
@@ -387,8 +372,7 @@ jobs:
     env:
       TESTLOGS: macos
     steps:
-    - name: Checkout Repository
-      uses: actions/checkout@v7
+    - *checkout
 
     - name: Setup bazel-action
       uses: bazel-contrib/setup-bazel@0.19.0
@@ -443,17 +427,14 @@ jobs:
         out="$RUNNER_TEMP/failed-tests"
         mkdir -p "$out"
         cp "$RUNNER_TEMP/bazel-test.log" "$out/" || true
-        { grep -oE '^//[^ ]+ +(FAILED|TIMEOUT|INCOMPLETE|NO STATUS)' \
-            "$RUNNER_TEMP/bazel-test.log" || true; } | awk '{ print $1 }' | sort -u \
-          | while read -r label; do
-              rel="${label#//}"
-              rel="${rel/://}"
-              echo "$label -> $rel"
-              if [ -d "bazel-testlogs/$rel" ]; then
-                mkdir -p "$out/$rel"
-                cp -R "bazel-testlogs/$rel/." "$out/$rel/"
-              fi
-            done
+        awk '/^\/\/[^ ]+ +(FAILED|TIMEOUT|INCOMPLETE|NO STATUS)/ { print $1 }' \
+          "$RUNNER_TEMP/bazel-test.log" | sort -u | while read -r label; do
+            rel="${label#//}"
+            rel="${rel/://}"
+            echo "$label -> $rel"
+            [ -d "bazel-testlogs/$rel" ] || continue
+            mkdir -p "$out/$rel" && cp -R "bazel-testlogs/$rel/." "$out/$rel/"
+          done
 
     - name: Keep the failed tests' logs and outputs
       if: ${{ failure() && steps.test.outcome == 'failure' }}
@@ -475,8 +456,7 @@ jobs:
     env:
       USE_GCP: ${{ vars.GCP_PROJECT_ID != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     steps:
-    - name: Checkout Repository
-      uses: actions/checkout@v7
+    - *checkout
 
     - name: Build, test, and clang-tidy RIO adapter on GCP Spot VM
       if: ${{ env.USE_GCP == 'true' }}
@@ -489,7 +469,6 @@ jobs:
         machine_type: ${{ vars.GCP_AUX_MACHINE_TYPE || 'c2d-standard-4' }}
         disk_gb: '50'
         max_minutes: '30'
-        cache_upload: 'false'
         script: |
           (
             cd controller_processor/rio
@@ -507,9 +486,7 @@ jobs:
 
     - name: Require GCP Spot CI (no hosted compute fallback)
       if: ${{ env.USE_GCP != 'true' }}
-      run: |
-        echo "::error::GCP Spot CI is required (no GitHub-hosted compute fallback): verify vars.GCP_PROJECT_ID is set and the PR originates in this repository."
-        exit 1
+      run: *require-gcp-spot
 
   rio-in-the-loop:
     name: RoboRIO program in the loop (WPILib sim)
@@ -523,8 +500,7 @@ jobs:
     env:
       USE_GCP: ${{ vars.GCP_PROJECT_ID != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     steps:
-    - name: Checkout Repository
-      uses: actions/checkout@v7
+    - *checkout
 
     - name: Run RoboRIO-in-the-loop on GCP Spot VM
       if: ${{ env.USE_GCP == 'true' }}
@@ -537,9 +513,7 @@ jobs:
         machine_type: ${{ vars.GCP_AUX_MACHINE_TYPE || 'c2d-standard-4' }}
         disk_gb: '50'
         max_minutes: '40'
-        cache_upload: 'false'
         artifact_name: rio-in-the-loop
-        artifact_remote_dir: /tmp/ci-artifacts
         script: |
           echo "==> Build the main-processor side"
           bazel build --noshow_progress \
@@ -559,9 +533,7 @@ jobs:
 
     - name: Require GCP Spot CI (no hosted compute fallback)
       if: ${{ env.USE_GCP != 'true' }}
-      run: |
-        echo "::error::GCP Spot CI is required (no GitHub-hosted compute fallback): verify vars.GCP_PROJECT_ID is set and the PR originates in this repository."
-        exit 1
+      run: *require-gcp-spot
 
   buildifier:
     name: Buildifier (changed Starlark files)
@@ -577,11 +549,7 @@ jobs:
       DIFF_SCOPE: branch
       USE_GCP: ${{ vars.GCP_PROJECT_ID != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     steps:
-    - name: Checkout Repository
-      uses: actions/checkout@v7
-      with:
-        # Full history is needed to diff against the PR base / push base.
-        fetch-depth: 0
+    - *checkout-full
 
     - *diff-base
 
@@ -597,7 +565,6 @@ jobs:
         disk_gb: '50'
         max_minutes: '15'
         base_sha: ${{ env.BASE }}
-        cache_upload: 'false'
         script: |
           buildifier --version
           # Check mode only: never rewrites files. Scoped to the files changed
@@ -609,9 +576,7 @@ jobs:
 
     - name: Require GCP Spot CI (no hosted compute fallback)
       if: ${{ env.USE_GCP != 'true' }}
-      run: |
-        echo "::error::GCP Spot CI is required (no GitHub-hosted compute fallback): verify vars.GCP_PROJECT_ID is set and the PR originates in this repository."
-        exit 1
+      run: *require-gcp-spot
 
   clang-format:
     name: clang-format (changed C++ files)
@@ -627,10 +592,7 @@ jobs:
       DIFF_SCOPE: branch
       USE_GCP: ${{ vars.GCP_PROJECT_ID != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     steps:
-    - name: Checkout Repository
-      uses: actions/checkout@v7
-      with:
-        fetch-depth: 0
+    - *checkout-full
 
     - *diff-base
 
@@ -646,7 +608,6 @@ jobs:
         disk_gb: '50'
         max_minutes: '15'
         base_sha: ${{ env.BASE }}
-        cache_upload: 'false'
         script: |
           clang-format-18 --version
           # --dry-run --Werror: check only, never reformats. .clang-format at
@@ -658,9 +619,7 @@ jobs:
 
     - name: Require GCP Spot CI (no hosted compute fallback)
       if: ${{ env.USE_GCP != 'true' }}
-      run: |
-        echo "::error::GCP Spot CI is required (no GitHub-hosted compute fallback): verify vars.GCP_PROJECT_ID is set and the PR originates in this repository."
-        exit 1
+      run: *require-gcp-spot
 
   lint:
     name: Source lints (no Bazel)
@@ -675,12 +634,7 @@ jobs:
       DIFF_SCOPE: branch
       USE_GCP: ${{ vars.GCP_PROJECT_ID != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     steps:
-    - name: Checkout Repository
-      uses: actions/checkout@v7
-      with:
-        # Full history: the commissioning lint reads each commit since
-        # $COMMISSIONING_BASE.
-        fetch-depth: 0
+    - *checkout-full
 
     - *diff-base
 
@@ -696,7 +650,6 @@ jobs:
         disk_gb: '50'
         max_minutes: '15'
         base_sha: ${{ env.COMMISSIONING_BASE }}
-        cache_upload: 'false'
         env_lines: |
           COMMISSIONING_BASE=${{ env.COMMISSIONING_BASE }}
           COMMISSIONING_GAP=${{ env.COMMISSIONING_GAP }}
@@ -711,9 +664,7 @@ jobs:
 
     - name: Require GCP Spot CI (no hosted compute fallback)
       if: ${{ env.USE_GCP != 'true' }}
-      run: |
-        echo "::error::GCP Spot CI is required (no GitHub-hosted compute fallback): verify vars.GCP_PROJECT_ID is set and the PR originates in this repository."
-        exit 1
+      run: *require-gcp-spot
 
   gate:
     # Name matched by tools/retry_unacquired.py (AGGREGATOR_JOB_NAMES) so an

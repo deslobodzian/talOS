@@ -61,10 +61,11 @@ class _ElemsToList(ast.NodeTransformer):
 
 
 def _load_contract_bzl():
-    """Evaluates talOS/build/contract.bzl (and real tools/sync_manifest.bzl)
-    with lightweight Starlark stubs so macros and rule implementations can be
-    executed directly."""
+    """Evaluates talOS/build/contract.bzl, its sibling .bzl modules, and real
+    tools/sync_manifest.bzl with lightweight Starlark stubs so macros and rule
+    implementations can be executed directly."""
     recorded = {}
+    loaded_modules = {}
 
     def make_recorder(kind):
         def _record(**kwargs):
@@ -137,60 +138,73 @@ def _load_contract_bzl():
         def genrule(self, **kwargs):
             recorded.setdefault("genrule", []).append(kwargs)
 
-    env = {
-        "DefaultInfo": lambda **kwargs: types.SimpleNamespace(**kwargs),
-        "Label": _parse_label,
-        "attr": _Attr(),
-        "depset": _make_depset,
-        "fail": lambda msg: (_ for _ in ()).throw(_StarlarkFail(msg)),
-        "json": types.SimpleNamespace(encode=json.dumps),
-        "native": _Native(),
-        "provider": lambda **_kw: (lambda **f: types.SimpleNamespace(**f)),
-        "rule": lambda implementation, attrs=None, **_kw: _Rule(
-            implementation, attrs or {}),
-        "select": lambda d: d,
-        "struct": lambda **kwargs: types.SimpleNamespace(**kwargs),
-    }
+    contract_path = _path("TALOS_CONTRACT_BZL")
+    build_dir = os.path.dirname(contract_path)
 
-    def _load(bzl, *symbols):
-        if bzl == "//tools:sync_manifest.bzl":
-            sync_bzl_path = _path("TALOS_SYNC_MANIFEST_BZL")
-            sync_env = {
-                "Label": env["Label"],
-                "depset": env["depset"],
-                "fail": env["fail"],
-                "native": env["native"],
-                "load": lambda _sub, *sub_syms: [
-                    sync_env.__setitem__(s, make_recorder(s)) for s in sub_syms
-                ],
-            }
-            with open(sync_bzl_path, "r", encoding="utf-8") as f:
-                sync_tree = ast.parse(f.read(), filename=sync_bzl_path)
-            sync_tree = _ElemsToList().visit(sync_tree)
-            ast.fix_missing_locations(sync_tree)
-            exec(compile(sync_tree, sync_bzl_path, "exec"), sync_env)  # noqa: S102
-            for sym in symbols:
-                env[sym] = sync_env[sym]
-            return
-        for sym in symbols:
-            if sym == "STAMP_ATTRS":
-                env[sym] = {}
-            elif sym == "DEFAULT_INCLUDE_PATHS":
-                env[sym] = []
-            elif sym in ("PyInfo", "maybe_stamp"):
-                env[sym] = lambda *a, **kw: None
-            else:
-                env[sym] = make_recorder(sym)
+    def _base_env():
+        return {
+            "DefaultInfo": lambda **kwargs: types.SimpleNamespace(**kwargs),
+            "Label": _parse_label,
+            "attr": _Attr(),
+            "depset": _make_depset,
+            "fail": lambda msg: (_ for _ in ()).throw(_StarlarkFail(msg)),
+            "json": types.SimpleNamespace(encode=json.dumps),
+            "native": _Native(),
+            "provider": lambda **_kw: (lambda **f: types.SimpleNamespace(**f)),
+            "rule": lambda implementation, attrs=None, **_kw: _Rule(
+                implementation, attrs or {}),
+            "select": lambda d: d,
+            "struct": lambda **kwargs: types.SimpleNamespace(**kwargs),
+        }
 
-    env["load"] = _load
+    def _exec_bzl(file_path, key):
+        if key in loaded_modules:
+            return loaded_modules[key]
+        mod_env = _base_env()
+        mod_env["load"] = _make_load(mod_env)
+        with open(file_path, "r", encoding="utf-8") as f:
+            tree = ast.parse(f.read(), filename=file_path)
+        tree = _ElemsToList().visit(tree)
+        ast.fix_missing_locations(tree)
+        exec(compile(tree, file_path, "exec"), mod_env)  # noqa: S102
+        loaded_modules[key] = mod_env
+        return mod_env
 
-    bzl_path = _path("TALOS_CONTRACT_BZL")
-    with open(bzl_path, "r", encoding="utf-8") as f:
-        tree = ast.parse(f.read(), filename=bzl_path)
-    tree = _ElemsToList().visit(tree)
-    ast.fix_missing_locations(tree)
-    exec(compile(tree, bzl_path, "exec"), env)  # noqa: S102
-    return env, recorded
+    def _bind(target_env, source_env, symbols, aliases, check_public=False):
+        pairs = [(sym, sym) for sym in symbols] + list(aliases.items())
+        for local_name, orig_name in pairs:
+            if check_public and orig_name.startswith("_"):
+                raise AssertionError(
+                    f"Starlark forbids loading private symbol {orig_name!r}"
+                )
+            target_env[local_name] = source_env[orig_name]
+
+    def _make_load(target_env):
+        def _load(bzl, *symbols, **aliases):
+            if bzl == "//tools:sync_manifest.bzl":
+                sync_env = _exec_bzl(_path("TALOS_SYNC_MANIFEST_BZL"), bzl)
+                _bind(target_env, sync_env, symbols, aliases, check_public=True)
+                return
+            if bzl.startswith(":") and bzl.endswith(".bzl"):
+                sibling_path = os.path.join(build_dir, bzl[1:])
+                sibling_env = _exec_bzl(sibling_path, bzl)
+                _bind(target_env, sibling_env, symbols, aliases, check_public=True)
+                return
+            pairs = [(sym, sym) for sym in symbols] + list(aliases.items())
+            for local_name, orig_name in pairs:
+                if orig_name == "STAMP_ATTRS":
+                    target_env[local_name] = {}
+                elif orig_name == "DEFAULT_INCLUDE_PATHS":
+                    target_env[local_name] = []
+                elif orig_name in ("PyInfo", "maybe_stamp"):
+                    target_env[local_name] = lambda *a, **kw: None
+                else:
+                    target_env[local_name] = make_recorder(orig_name)
+
+        return _load
+
+    env = _exec_bzl(contract_path, ":contract.bzl")
+    return env, recorded, loaded_modules
 
 
 def _lint_fbs(fbs_text, extra_files=None):
@@ -467,7 +481,7 @@ class FieldNameLintTest(unittest.TestCase):
 class TalosMessagesMacroContractTest(unittest.TestCase):
     # REQ-CONTRACT-08
     def test_talos_messages_enforces_check_topics_at_load(self):
-        env, recorded = _load_contract_bzl()
+        env, recorded, _ = _load_contract_bzl()
         talos_messages = env["talos_messages"]
 
         # Valid topics pass.
@@ -507,9 +521,10 @@ class TalosMessagesMacroContractTest(unittest.TestCase):
 
     # REQ-CONTRACT-08
     def test_talos_messages_wires_and_executes_descriptor_gen_lint(self):
-        env, recorded = _load_contract_bzl()
+        env, recorded, modules = _load_contract_bzl()
         talos_messages = env["talos_messages"]
-        talos_bfbs_rule = env["_talos_bfbs"]
+        messages_env = modules[":messages.bzl"]
+        talos_bfbs_rule = messages_env["_talos_bfbs"]
 
         # Verify talos_messages instantiates _talos_bfbs and wires its output
         # into both the C++ library (via _talos_cc_descriptors) and the Python
@@ -577,7 +592,7 @@ class TalosMessagesMacroContractTest(unittest.TestCase):
                 def run_shell(self, **kwargs):
                     actions.append(kwargs)
 
-            schemas_provider = env["_TalosMessagesInfo"]
+            schemas_provider = messages_env["_TalosMessagesInfo"]
             gen_exec = types.SimpleNamespace(path=_path("TALOS_DESCRIPTOR_GEN"))
             flatc_exec = types.SimpleNamespace(path=_path("TALOS_FLATC"))
             ctx = types.SimpleNamespace(
@@ -631,10 +646,11 @@ class TalosMessagesMacroContractTest(unittest.TestCase):
 class TalosBundleManifestGateContractTest(unittest.TestCase):
     # REQ-CONTRACT-19
     def test_talos_bundle_wires_and_executes_manifest_freshness_check(self):
-        env, recorded = _load_contract_bzl()
+        env, recorded, modules = _load_contract_bzl()
         talos_bundle = env["talos_bundle"]
-        bundle_rule = env["_talos_bundle"]
-        default_info = env["DefaultInfo"]
+        bundle_env = modules[":bundle.bzl"]
+        bundle_rule = bundle_env["_talos_bundle"]
+        default_info = bundle_env["DefaultInfo"]
 
         # talos_bundle derives the sibling `<stem>_manifest.bzl` label and
         # binds `_manifest_sync` to //tools:sync_manifest.
@@ -847,6 +863,70 @@ class TalosBundleManifestGateContractTest(unittest.TestCase):
             )
             self.assertEqual(fresh_res.returncode, 0, fresh_res.stderr)
             self.assertTrue(os.path.isfile(stamp_full))
+
+
+class TalosRobotMacroContractTest(unittest.TestCase):
+    def test_contract_facade_reexports_all_public_symbols(self):
+        env, _, _ = _load_contract_bzl()
+        expected = (
+            "TALOS_TOPIC_ABBREVIATIONS",
+            "TALOS_TOPIC_DIRECTION_SUFFIXES",
+            "TALOS_TOPIC_ROLES",
+            "TalosNodeInfo",
+            "talos_bundle",
+            "talos_cc_node",
+            "talos_cc_shared_node",
+            "talos_graph_test",
+            "talos_messages",
+            "talos_node",
+            "talos_py_node",
+            "talos_robot",
+            "talos_sim",
+            "talos_sim_test",
+            "talos_topic_problem",
+        )
+        for sym in expected:
+            self.assertIn(sym, env, f"missing re-export: {sym}")
+
+    def test_talos_robot_wires_bundle_graph_test_and_sim(self):
+        env, recorded, _ = _load_contract_bzl()
+        env["talos_robot"](
+            name="bot",
+            config="robot.toml",
+            nodes=["//bot/intake:node"],
+            config_files=["subsystems/intake.toml"],
+            sim_data=["//talOS/simulation:sim_gateway"],
+            studio_bridge="//studio/bridge:studio_bridge",
+            studio_webroot="//studio:web_dist",
+            graph_test_tags=["no_asan"],
+            testonly=True,
+        )
+        bundle_calls = recorded.get("_talos_bundle_impl", [])
+        self.assertEqual(len(bundle_calls), 1)
+        self.assertEqual(bundle_calls[0]["name"], "bot_bundle")
+        self.assertEqual(
+            [str(n) for n in bundle_calls[0]["nodes"]],
+            ["//talOS/bridge:hardware_node", "//bot/intake:node"],
+        )
+        self.assertEqual(bundle_calls[0]["config_files"], ["subsystems/intake.toml"])
+        self.assertEqual(bundle_calls[0]["studio_bridge"], "//studio/bridge:studio_bridge")
+        self.assertEqual(bundle_calls[0]["studio_webroot"], "//studio:web_dist")
+        self.assertTrue(bundle_calls[0]["testonly"])
+
+        py_tests = recorded.get("py_test", [])
+        self.assertEqual(len(py_tests), 1)
+        self.assertEqual(py_tests[0]["name"], "bot_graph_test")
+        self.assertEqual(py_tests[0]["tags"], ["no_asan"])
+        self.assertTrue(py_tests[0]["testonly"])
+
+        py_bins = recorded.get("py_binary", [])
+        self.assertEqual(len(py_bins), 1)
+        self.assertEqual(py_bins[0]["name"], "bot_sim")
+        self.assertTrue(py_bins[0]["testonly"])
+        sim_data_strs = [str(d) for d in py_bins[0]["data"]]
+        self.assertIn("//talOS/simulation:sim_gateway", sim_data_strs)
+        self.assertIn("//studio/bridge:studio_bridge", sim_data_strs)
+        self.assertIn("//studio:web_dist", sim_data_strs)
 
 
 if __name__ == "__main__":
