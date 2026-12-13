@@ -39,7 +39,6 @@
 #include "review_test/review_message_generated.h"
 #include "rules_cc/cc/runfiles/runfiles.h"
 #include "studio/review/hardware_channels.h"
-#include "studio/review/review.h"
 #include "studio/review/series_cache.h"
 #include "studio/review/testdata/fixture.h"
 #include "talOS/driver_station/driver_station.h"
@@ -3031,8 +3030,9 @@ TEST_F(ReviewTest, ForeignProtocolRefusesHardwareAndDriverStationTopics) {
   const Response channels_resp =
       review.Get("/review/foreign_hw_ds/channels.json", "");
   ASSERT_EQ(channels_resp.status, 200) << channels_resp.body;
+  const json channels = json::parse(channels_resp.body);
   bool found_shot = false;
-  for (const auto& ch : json::parse(channels_resp.body)["channels"]) {
+  for (const auto& ch : channels["channels"]) {
     const std::string name = ch["name"];
     EXPECT_FALSE(name.starts_with("hw/")) << name;
     if (name == "shooter/state/position_m") found_shot = true;
@@ -3601,11 +3601,11 @@ TEST_F(ReviewTest,
       review.Get("/review/confine_sym_manifest/bounds.json", "");
   ASSERT_EQ(sm_bounds.status, 200) << sm_bounds.body;
   EXPECT_TRUE(json::parse(sm_bounds.body)["hardware_not_decoded"].is_null());
-
   const Response ex_ch =
       review.Get("/review/confine_extra_tlog/channels.json", "");
   ASSERT_EQ(ex_ch.status, 200) << ex_ch.body;
-  for (const auto& ch : json::parse(ex_ch.body)["channels"]) {
+  const json ex_ch_json = json::parse(ex_ch.body);
+  for (const auto& ch : ex_ch_json["channels"]) {
     const std::string name = ch["name"];
     EXPECT_FALSE(name.starts_with("leaked/")) << name;
   }

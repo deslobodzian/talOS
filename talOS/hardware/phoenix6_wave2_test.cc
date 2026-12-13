@@ -168,7 +168,7 @@ TEST(Phoenix6Wave2, ClosedLoopTorqueCurrentAndExpoGatingAndPhysics) {
     t_us += 5000;
   }
   gw.Tick(t_us, true);
-  EXPECT_NEAR(gw.snapshot().motors[0].position_rot, 2.0, 0.05);
+  EXPECT_NEAR(gw.snapshot().motors[0].position_rot, 2.0, 0.02);
 
   // MotionMagicExpoTorqueCurrent (current slot 1) settles accurately onto 4.0.
   for (int step = 0; step < 250; ++step) {

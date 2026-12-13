@@ -719,17 +719,20 @@ class RemoteAgentTest(unittest.TestCase):
         owned_prefix = os.path.join(self.tmp, "owned_prefix")
         os.makedirs(os.path.join(owned_prefix, "bundles"))
         os.makedirs(os.path.join(owned_prefix, "logs"))
+        owned_st = os.stat(owned_prefix)
+        target_uid = owned_st.st_uid + 1
+        target_gid = owned_st.st_gid + 1
         fchown_calls = []
         with mock.patch.object(os, "geteuid", return_value=0), \
-             mock.patch.object(ra_host, "user_uid", return_value=501), \
-             mock.patch.object(ra_host, "user_gid", return_value=20), \
+             mock.patch.object(ra_host, "user_uid", return_value=target_uid), \
+             mock.patch.object(ra_host, "user_gid", return_value=target_gid), \
              mock.patch.object(os, "fchown", side_effect=lambda fd, u, g: fchown_calls.append((fd, u, g))):
             self.assertIsNone(ra_items._apply_storage({}, {"prefix": owned_prefix, "user": "robot"}))
             self.assertEqual(fchown_calls, [])
             fresh_prefix = os.path.join(self.tmp, "fresh_prefix")
             self.assertIsNone(ra_items._apply_storage({}, {"prefix": fresh_prefix, "user": "robot"}))
             self.assertEqual(len(fchown_calls), 3)
-            self.assertTrue(all(u == 501 and g == 20 for _, u, g in fchown_calls))
+            self.assertTrue(all(u == target_uid and g == target_gid for _, u, g in fchown_calls))
 
         # _apply_authorized_key refuses symlink ~/.ssh and symlink ~/.ssh/authorized_keys.
         home_sym_dir = os.path.join(self.tmp, "home_sym_dir")

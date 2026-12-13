@@ -213,9 +213,9 @@ double PhysicsSimBackend::AdvanceProfile(Profile& p, const MotorConfig& cfg,
   // until velocity reaches 0.
   if (vel < 0.0) {
     const double t_stop = -vel / accel;
-    if (rem_dt <= t_stop) {
+    if (rem_dt < t_stop) {
       pos += vel * rem_dt + 0.5 * accel * rem_dt * rem_dt;
-      vel += accel * rem_dt;
+      vel = std::min(0.0, vel + accel * rem_dt);
       p.profile_pos_rot = pos * direction;
       p.profile_vel_rps = vel * direction;
       return (p.profile_vel_rps - previous_vel) / dt;
@@ -230,9 +230,9 @@ double PhysicsSimBackend::AdvanceProfile(Profile& p, const MotorConfig& cfg,
   // decelerating to cruise never overshoots target.
   if (vel > cruise) {
     const double t_slow = (vel - cruise) / accel;
-    if (rem_dt <= t_slow) {
+    if (rem_dt < t_slow) {
       pos += vel * rem_dt - 0.5 * accel * rem_dt * rem_dt;
-      vel -= accel * rem_dt;
+      vel = std::max(cruise, vel - accel * rem_dt);
       p.profile_pos_rot = pos * direction;
       p.profile_vel_rps = vel * direction;
       return (p.profile_vel_rps - previous_vel) / dt;
@@ -309,35 +309,52 @@ double PhysicsSimBackend::AdvanceExpoProfile(Profile& p, const MotorConfig& cfg,
   double pos = p.profile_pos_rot * dir;
   double vel = p.profile_vel_rps * dir;
   const double target = goal * dir;
-  const double rem_dist = std::max(0.0, target - pos);
+  double rem_dt = dt;
+  // Moving away from target (including overshoot braking): brake at +a_brake
+  // and explicitly snap vel = 0 when braking completes so FMA/subnormal
+  // residuals cannot wedge vel < 0 across subsequent ticks.
   if (vel < 0.0) {
-    const double t_stop = std::min(dt, -vel / a_brake);
-    pos += vel * t_stop + 0.5 * a_brake * t_stop * t_stop;
-    vel += a_brake * t_stop;
-  } else if (rem_dist <= (vel * vel) / (2.0 * a_brake) + kZeroSpeedEpsRps) {
-    const double decel = rem_dist > kZeroSpeedEpsRps
-                             ? std::min(a_brake, (vel * vel) / (2.0 * rem_dist))
-                             : a_brake;
-    const double t_stop = decel > 0.0 ? std::min(dt, vel / decel) : dt;
-    pos += vel * t_stop - 0.5 * decel * t_stop * t_stop;
-    vel = std::max(0.0, vel - decel * t_stop);
-    if (t_stop < dt || pos >= target) {
-      pos = target;
-      vel = 0.0;
+    const double t_stop = -vel / a_brake;
+    if (rem_dt < t_stop) {
+      pos += vel * rem_dt + 0.5 * a_brake * rem_dt * rem_dt;
+      vel = std::min(0.0, vel + a_brake * rem_dt);
+      p.profile_pos_rot = pos * dir;
+      p.profile_vel_rps = vel * dir;
+      return (p.profile_vel_rps - previous_vel) / dt;
     }
-  } else {
-    // Exponential velocity step: dv/dt = (v_max_v - kv * v) / ka.
-    const double tau = ka / kv;
-    const double v_inf = v_max_v / kv;
-    const double decay = std::exp(-dt / tau);
-    double next_vel = std::min(v_cruise, v_inf - (v_inf - vel) * decay);
-    const double next_pos = pos + 0.5 * (vel + next_vel) * dt;
-    if (next_pos >= target) {
-      pos = target;
-      vel = 0.0;
+    pos += vel * t_stop + 0.5 * a_brake * t_stop * t_stop;
+    vel = 0.0;
+    rem_dt -= t_stop;
+  }
+  if (rem_dt > 0.0) {
+    const double rem_dist = std::max(0.0, target - pos);
+    if (rem_dist <= (vel * vel) / (2.0 * a_brake) + kZeroSpeedEpsRps) {
+      const double decel =
+          rem_dist > kZeroSpeedEpsRps
+              ? std::min(a_brake, (vel * vel) / (2.0 * rem_dist))
+              : a_brake;
+      const double t_stop =
+          decel > 0.0 ? std::min(rem_dt, vel / decel) : rem_dt;
+      pos += vel * t_stop - 0.5 * decel * t_stop * t_stop;
+      vel = std::max(0.0, vel - decel * t_stop);
+      if (t_stop < rem_dt || pos >= target) {
+        pos = target;
+        vel = 0.0;
+      }
     } else {
-      pos = next_pos;
-      vel = next_vel;
+      // Exponential velocity step: dv/dt = (v_max_v - kv * v) / ka.
+      const double tau = ka / kv;
+      const double v_inf = v_max_v / kv;
+      const double decay = std::exp(-rem_dt / tau);
+      const double next_vel = std::min(v_cruise, v_inf - (v_inf - vel) * decay);
+      const double next_pos = pos + 0.5 * (vel + next_vel) * rem_dt;
+      if (next_pos >= target) {
+        pos = target;
+        vel = 0.0;
+      } else {
+        pos = next_pos;
+        vel = next_vel;
+      }
     }
   }
   p.profile_pos_rot = pos * dir;

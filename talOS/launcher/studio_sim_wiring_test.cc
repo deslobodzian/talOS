@@ -55,7 +55,9 @@ std::string ReadFile(const std::filesystem::path& path) {
 
 bool ReadLineFromFifo(const std::filesystem::path& fifo_path, std::string& line,
                       int timeout_ms) {
-  const int fd = ::open(fifo_path.c_str(), O_RDONLY | O_NONBLOCK);
+  // Open O_RDWR | O_NONBLOCK so macOS poll() waits for the child writer
+  // instead of returning immediate POLLHUP/EOF before the stub opens it.
+  const int fd = ::open(fifo_path.c_str(), O_RDWR | O_NONBLOCK);
   if (fd < 0) return false;
   std::string buf;
   int remaining = timeout_ms;

@@ -69,8 +69,8 @@ cc_library(
     testonly = True,
     srcs = ["runfile_test_support.cc"],
     hdrs = ["runfile_test_support.h"],
-    visibility = ["//visibility:public"],
     implementation_deps = ["@rules_cc//cc/runfiles"],
+    visibility = ["//visibility:public"],
 )
 
 cc_test(

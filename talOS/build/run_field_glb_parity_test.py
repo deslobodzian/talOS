@@ -14,7 +14,7 @@ def _resolve(rf, var: str) -> str:
     if not resolved or not os.path.exists(resolved):
         raise SystemExit(
             f"run_field_glb_parity_test: cannot locate {var}={raw!r}")
-    return resolved
+    return os.path.abspath(resolved)
 
 
 def main() -> int:

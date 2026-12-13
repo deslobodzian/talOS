@@ -105,13 +105,27 @@ def assert_process_dead(test, pid, msg):
         os.kill(pid, 0)
     except ProcessLookupError:
         return
-    try:
-        with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
-            state = f.read().rsplit(")", 1)[1].split()[0]
-        if state == "Z":
+    if sys.platform.startswith("linux"):
+        try:
+            with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
+                state = f.read().rsplit(")", 1)[1].split()[0]
+            if state == "Z":
+                return
+        except OSError:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+    else:
+        ps = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        stat = ps.stdout.strip()
+        if ps.returncode != 0 or not stat or stat.startswith("Z"):
             return
-    except OSError:
-        return
     test.fail(f"{msg} (pid {pid} still alive)")
 
 

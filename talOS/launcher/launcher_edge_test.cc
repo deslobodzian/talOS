@@ -247,11 +247,12 @@ class NotifyCapture {
   int fd_{-1};
 };
 
-// Reads one line from `fifo_path` (opening O_RDONLY | O_NONBLOCK then polling)
-// within `timeout_ms`.
+// Reads one line from `fifo_path` (opening O_RDWR | O_NONBLOCK so macOS poll()
+// does not return immediate POLLHUP before a writer attaches) within
+// `timeout_ms`.
 bool ReadLineFromFifo(const std::string& fifo_path, std::string& line,
                       int timeout_ms) {
-  const int fd = ::open(fifo_path.c_str(), O_RDONLY | O_NONBLOCK);
+  const int fd = ::open(fifo_path.c_str(), O_RDWR | O_NONBLOCK);
   if (fd < 0) return false;
   std::string buf;
   int remaining = timeout_ms;

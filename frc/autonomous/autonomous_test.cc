@@ -43,7 +43,23 @@ constexpr std::size_t kSelectionRecordBytes = 16;
 constexpr std::size_t kSelectionIndexOffset = 8;
 constexpr std::size_t kSelectionInverseOffset = 9;
 constexpr std::size_t kHashedShmNameLen = 18;
+constexpr std::size_t kMultiPagePayloadPadBytes = 32768;
+constexpr off_t kUndersizedShmBytes = 8;
 constexpr mode_t kTestShmMode = S_IRUSR | S_IWUSR;
+
+// Exceeds host page sizes (4 KiB x86/Linux, 16 KiB Apple Silicon, 64 KiB
+// arm64 Linux) so a 1-page SHM object is strictly undersized even on macOS,
+// where ftruncate() rounds POSIX SHM lengths up to the host page size.
+struct MultiPagePayload {
+  std::uint64_t step = 0;
+  std::array<std::uint8_t, kMultiPagePayloadPadBytes> padding = {};
+
+  bool operator==(const MultiPagePayload&) const = default;
+};
+static_assert(sizeof(MultiPagePayload) ==
+                  sizeof(std::uint64_t) + kMultiPagePayloadPadBytes &&
+              std::is_trivially_copyable_v<MultiPagePayload> &&
+              std::has_unique_object_representations_v<MultiPagePayload>);
 
 struct CompactPayload {
   std::uint32_t step = 0;
@@ -434,22 +450,29 @@ TEST(ProgressStore, BothSlotsCorruptedReturnsNulloptAndCorruptStatus) {
 }
 
 TEST(ProgressStore, UndersizedShmObjectIsReplacedAndReportedCorrupt) {
+  const long raw_page_bytes = ::sysconf(_SC_PAGESIZE);
+  ASSERT_GT(raw_page_bytes, 0);
+  ASSERT_LT(static_cast<std::size_t>(raw_page_bytes),
+            sizeof(ProgressFile<MultiPagePayload>));
+
   ScopedSessionDir dir;
   ScopedShmObject shm;
   const std::string shm_name = ProgressShmName(shm.name());
   {
     const int fd = ::shm_open(shm_name.c_str(), O_RDWR | O_CREAT, kTestShmMode);
     ASSERT_GE(fd, 0);
-    ASSERT_EQ(::ftruncate(fd, 8), 0);
+    ASSERT_EQ(::ftruncate(fd, kUndersizedShmBytes), 0);
     ::close(fd);
   }
 
-  ProgressStore<RoutineProgress> store(dir.path(), shm.name());
+  ProgressStore<MultiPagePayload> store(dir.path(), shm.name());
   EXPECT_EQ(store.status(), ProgressLoadStatus::kCorrupt);
   EXPECT_FALSE(store.Load().has_value());
   EXPECT_EQ(store.status(), ProgressLoadStatus::kCorrupt);
 
-  const RoutineProgress fresh = MakeSampleProgress(4, 1);
+  MultiPagePayload fresh{};
+  fresh.step = 4;
+  fresh.padding.back() = 0x5A;
   store.Save(fresh);
   EXPECT_EQ(store.status(), ProgressLoadStatus::kValid);
   const auto loaded = store.Load();
