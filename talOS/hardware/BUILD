@@ -114,6 +114,7 @@ cc_library(
     srcs = ["config.cc"],
     hdrs = [
         "config.h",
+        "config_visit.h",
         "fixed_containers.h",
     ],
     visibility = ["//visibility:public"],

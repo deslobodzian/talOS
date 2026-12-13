@@ -19,6 +19,7 @@
 #include "../driver_station/little_endian.h"
 #include "../protocol/frame.h"
 #include "config.h"
+#include "config_visit.h"
 
 namespace talos::hardware {
 
@@ -138,17 +139,11 @@ static_assert(sizeof(ConfigAckPayload) == 73, "Update docs/DATA_FLOW.md");
 void EncodeConfigChunkHeader(const ConfigChunkHeader& header, uint8_t* out);
 ConfigChunkHeader DecodeConfigChunkHeader(const uint8_t* in);
 
-// Validate() limits device names and CAN bus names to 63 bytes. Text fields
-// also carry a two-byte length; the remaining sizes mirror SerializeConfig.
-inline constexpr std::size_t kMaxConfigTextBytes = 2 + 63;
+// Derived from VisitConfig (config_visit.h) so the wire bound cannot drift
+// from SerializeConfig / DeserializeConfig.
+inline constexpr std::size_t kMaxConfigTextBytes = detail::kMaxConfigTextBytes;
 inline constexpr std::size_t kMaxSerializedConfigSize =
-    17 + 8 * 2 + kMaxMotors * (304 + 2 * kMaxConfigTextBytes) +
-    kMaxSensors * (88 + 2 * kMaxConfigTextBytes) +
-    (kMaxDigitalInputs + kMaxDigitalOutputs + kMaxAnalogInputs +
-     kMaxPwmOutputs) *
-        (6 + kMaxConfigTextBytes) +
-    kMaxEncoders * (27 + kMaxConfigTextBytes) +
-    kMaxLeds * (17 + 2 * kMaxConfigTextBytes);
+    detail::ComputeMaxSerializedConfigSize();
 static_assert(
     kMaxSerializedConfigSize == 13411,
     "Serialized config maximum changed; update tools/data_flow_sizes_test.cc");

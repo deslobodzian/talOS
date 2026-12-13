@@ -20,28 +20,23 @@ constexpr double kMaxBatteryVoltageV = 16.0;
 constexpr double kDefaultBrownoutRecoveryMarginV = 0.75;
 
 SimulationBatteryConfig ParseSimulationBattery(const toml::table& tbl) {
-  constexpr std::string_view kCtx = "[simulation.battery]";
-  CheckAllowedKeys(
-      tbl, kCtx,
-      {"nominal_voltage_v", "internal_resistance_ohm", "base_current_a",
-       "brownout_voltage_v", "brownout_disables_outputs",
-       "brownout_recovery_voltage_v"});
+  TableReader r(tbl, "[simulation.battery]");
   SimulationBatteryConfig battery;
   battery.nominal_voltage_v =
-      ReadInRange(tbl, "nominal_voltage_v", 0.0, kMaxBatteryVoltageV, false,
-                  true, battery.nominal_voltage_v, kCtx, "(0, 16]");
-  battery.internal_resistance_ohm = ReadNonNegative(
-      tbl, "internal_resistance_ohm", battery.internal_resistance_ohm, kCtx);
+      r.InRange("nominal_voltage_v", 0.0, kMaxBatteryVoltageV, false, true,
+                battery.nominal_voltage_v, "(0, 16]");
+  battery.internal_resistance_ohm =
+      r.NonNegative("internal_resistance_ohm", battery.internal_resistance_ohm);
   battery.base_current_a =
-      ReadNonNegative(tbl, "base_current_a", battery.base_current_a, kCtx);
-  battery.brownout_voltage_v = ReadInRange(
-      tbl, "brownout_voltage_v", 0.0, battery.nominal_voltage_v, true, false,
-      battery.brownout_voltage_v, kCtx, "[0, nominal_voltage_v)");
-  battery.brownout_disables_outputs = Read<bool>(
-      tbl, "brownout_disables_outputs", battery.brownout_disables_outputs);
+      r.NonNegative("base_current_a", battery.base_current_a);
+  battery.brownout_voltage_v =
+      r.InRange("brownout_voltage_v", 0.0, battery.nominal_voltage_v, true,
+                false, battery.brownout_voltage_v, "[0, nominal_voltage_v)");
+  battery.brownout_disables_outputs = r.Opt<bool>(
+      "brownout_disables_outputs", battery.brownout_disables_outputs);
   battery.brownout_recovery_voltage_v =
-      tbl.contains("brownout_recovery_voltage_v")
-          ? Read<double>(tbl, "brownout_recovery_voltage_v", 0.0)
+      r.Has("brownout_recovery_voltage_v")
+          ? r.Opt<double>("brownout_recovery_voltage_v", 0.0)
           : battery.brownout_voltage_v + kDefaultBrownoutRecoveryMarginV;
   if (!std::isfinite(battery.brownout_recovery_voltage_v) ||
       !(battery.brownout_recovery_voltage_v > battery.brownout_voltage_v)) {
@@ -49,51 +44,43 @@ SimulationBatteryConfig ParseSimulationBattery(const toml::table& tbl) {
         "[simulation.battery] field 'brownout_recovery_voltage_v' must be "
         "finite and greater than brownout_voltage_v");
   }
+  r.Finish();
   return battery;
 }
 
 SimulationNoiseConfig ParseSimulationNoise(const toml::table& tbl) {
-  constexpr std::string_view kCtx = "[simulation.noise]";
-  CheckAllowedKeys(
-      tbl, kCtx,
-      {"seed", "can_status_jitter_us", "gyro_rate_noise_radps",
-       "gyro_bias_walk_radps_per_sqrt_s", "encoder_position_noise_rot",
-       "encoder_velocity_noise_rps"});
+  TableReader r(tbl, "[simulation.noise]");
   SimulationNoiseConfig noise;
-  if (const auto seed =
-          ReadNonNegativeSeed(tbl, "[simulation.noise] field 'seed'")) {
+  if (const auto seed = r.OptSeed("[simulation.noise] field 'seed'")) {
     noise.seed = *seed;
   }
-  if (tbl.contains("can_status_jitter_us")) {
-    noise.can_status_jitter_us = static_cast<std::uint32_t>(ReadBoundedInt(
-        tbl, "can_status_jitter_us", 0,
+  if (r.Has("can_status_jitter_us")) {
+    noise.can_status_jitter_us = static_cast<std::uint32_t>(r.BoundedInt(
+        "can_status_jitter_us", 0,
         static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max()),
         "[simulation.noise] field 'can_status_jitter_us'"));
   }
-  noise.gyro_rate_noise_radps =
-      ReadNonNegative(tbl, "gyro_rate_noise_radps", 0.0, kCtx);
+  noise.gyro_rate_noise_radps = r.NonNegative("gyro_rate_noise_radps", 0.0);
   noise.gyro_bias_walk_radps_per_sqrt_s =
-      ReadNonNegative(tbl, "gyro_bias_walk_radps_per_sqrt_s", 0.0, kCtx);
+      r.NonNegative("gyro_bias_walk_radps_per_sqrt_s", 0.0);
   noise.encoder_position_noise_rot =
-      ReadNonNegative(tbl, "encoder_position_noise_rot", 0.0, kCtx);
+      r.NonNegative("encoder_position_noise_rot", 0.0);
   noise.encoder_velocity_noise_rps =
-      ReadNonNegative(tbl, "encoder_velocity_noise_rps", 0.0, kCtx);
+      r.NonNegative("encoder_velocity_noise_rps", 0.0);
+  r.Finish();
   return noise;
 }
 
 SimulationChassisConfig ParseSimulationChassis(const toml::table& tbl) {
-  constexpr std::string_view kCtx = "[simulation.chassis]";
-  CheckAllowedKeys(tbl, kCtx,
-                   {"mass_kg", "moment_of_inertia_kg_m2",
-                    "traction_coefficient", "cg_height_m"});
-  return SimulationChassisConfig{
-      .mass_kg = ReadPositive(tbl, "mass_kg", kCtx),
-      .moment_of_inertia_kg_m2 =
-          ReadOptionalPositive(tbl, "moment_of_inertia_kg_m2", kCtx),
-      .traction_coefficient =
-          ReadOptionalPositive(tbl, "traction_coefficient", kCtx),
-      .cg_height_m = ReadNonNegative(tbl, "cg_height_m", 0.0, kCtx),
+  TableReader r(tbl, "[simulation.chassis]");
+  SimulationChassisConfig chassis{
+      .mass_kg = r.Positive("mass_kg"),
+      .moment_of_inertia_kg_m2 = r.OptPositive("moment_of_inertia_kg_m2"),
+      .traction_coefficient = r.OptPositive("traction_coefficient"),
+      .cg_height_m = r.NonNegative("cg_height_m", 0.0),
   };
+  r.Finish();
+  return chassis;
 }
 
 std::vector<SimulationSwerveModule> ParseSimulationSwerveModules(
@@ -108,13 +95,14 @@ std::vector<SimulationSwerveModule> ParseSimulationSwerveModules(
     if (entry == nullptr) {
       throw std::invalid_argument(where + " must be a table");
     }
-    CheckAllowedKeys(*entry, where, {"drive", "steer", "x_m", "y_m"});
+    TableReader r(*entry, where);
     SimulationSwerveModule mod{
-        .drive = ReadNonEmptyString(*entry, "drive", where),
-        .steer = ReadNonEmptyString(*entry, "steer", where),
-        .x_m = ReadFinite(*entry, "x_m", where),
-        .y_m = ReadFinite(*entry, "y_m", where),
+        .drive = r.ReqNonEmpty("drive"),
+        .steer = r.ReqNonEmpty("steer"),
+        .x_m = r.ReqFinite("x_m"),
+        .y_m = r.ReqFinite("y_m"),
     };
+    r.Finish();
     if (mod.x_m == 0.0 && mod.y_m == 0.0) {
       throw std::invalid_argument(where +
                                   ": module position (0, 0) must be nonzero");
@@ -145,12 +133,13 @@ std::vector<SimulationHardStop> ParseSimulationHardStops(
     if (entry == nullptr) {
       throw std::invalid_argument(where + " must be a table");
     }
-    CheckAllowedKeys(*entry, where, {"motor", "min_rot", "max_rot"});
+    TableReader r(*entry, where);
     SimulationHardStop stop{
-        .motor = ReadNonEmptyString(*entry, "motor", where),
-        .min_rot = ReadOptionalFinite(*entry, "min_rot", where),
-        .max_rot = ReadOptionalFinite(*entry, "max_rot", where),
+        .motor = r.ReqNonEmpty("motor"),
+        .min_rot = r.OptFinite("min_rot"),
+        .max_rot = r.OptFinite("max_rot"),
     };
+    r.Finish();
     if (!stop.min_rot && !stop.max_rot) {
       throw std::invalid_argument(
           where + ": must specify at least one of 'min_rot' or 'max_rot'");
@@ -178,15 +167,13 @@ std::vector<SimulationMechanismConfig> ParseSimulationMechanisms(
     if (entry == nullptr) {
       throw std::invalid_argument(where + " must be a table");
     }
-    CheckAllowedKeys(*entry, where,
-                     {"motor", "inertia_kg_m2", "load",
-                      "viscous_damping_nm_per_radps", "static_friction_nm"});
+    TableReader r(*entry, where);
     SimulationMechanismConfig mech{
-        .motor = ReadNonEmptyString(*entry, "motor", where),
-        .inertia_kg_m2 = ReadPositive(*entry, "inertia_kg_m2", where),
+        .motor = r.ReqNonEmpty("motor"),
+        .inertia_kg_m2 = r.Positive("inertia_kg_m2"),
     };
-    if (entry->contains("load")) {
-      const auto load = Read<std::string>(*entry, "load", "");
+    if (r.Has("load")) {
+      const auto load = r.Opt<std::string>("load", "");
       if (load == "roller") {
         mech.load = SimulationLoadKind::kRoller;
       } else if (load == "flywheel") {
@@ -198,9 +185,9 @@ std::vector<SimulationMechanismConfig> ParseSimulationMechanisms(
       }
     }
     mech.viscous_damping_nm_per_radps =
-        ReadNonNegative(*entry, "viscous_damping_nm_per_radps", 0.0, where);
-    mech.static_friction_nm =
-        ReadNonNegative(*entry, "static_friction_nm", 0.0, where);
+        r.NonNegative("viscous_damping_nm_per_radps", 0.0);
+    mech.static_friction_nm = r.NonNegative("static_friction_nm", 0.0);
+    r.Finish();
     ClaimSimMotor(motor_masters, seen_motors, mech.motor, "motor", "mechanism",
                   where);
     out.push_back(std::move(mech));
@@ -215,39 +202,37 @@ void ParseSimulationSection(const toml::table& root, bool paths_resolved,
                             SimulationConfig& out) {
   const auto* sim = OptionalTable(root, "simulation", "[simulation]");
   if (sim == nullptr) return;
-  CheckAllowedKeys(*sim, "[simulation]",
-                   {"wheel_radius_m", "swerve_modules", "hard_stops", "battery",
-                    "noise", "chassis", "mechanisms", "start_pose", "mujoco"});
-  if (const auto radius =
-          ReadOptionalPositive(*sim, "wheel_radius_m", "[simulation]")) {
+  TableReader r(*sim, "[simulation]");
+  if (const auto radius = r.OptPositive("wheel_radius_m")) {
     out.wheel_radius_m = *radius;
   }
-  if (const auto* modules = OptionalArray(
-          *sim, "swerve_modules",
+  if (const auto* modules = r.OptArray(
+          "swerve_modules",
           "[simulation] field 'swerve_modules' must be an array of tables")) {
     out.swerve_modules = ParseSimulationSwerveModules(*modules, motor_masters);
   }
-  if (const auto* stops = OptionalArray(
-          *sim, "hard_stops",
+  if (const auto* stops = r.OptArray(
+          "hard_stops",
           "[simulation] field 'hard_stops' must be an array of tables")) {
     out.hard_stops = ParseSimulationHardStops(*stops, motor_masters);
   }
-  if (const auto* battery =
-          OptionalTable(*sim, "battery", "[simulation.battery]")) {
+  if (const auto* battery = r.OptTable("battery", "[simulation.battery]")) {
     out.battery = ParseSimulationBattery(*battery);
   }
-  if (const auto* noise = OptionalTable(*sim, "noise", "[simulation.noise]")) {
+  if (const auto* noise = r.OptTable("noise", "[simulation.noise]")) {
     out.noise = ParseSimulationNoise(*noise);
   }
-  if (const auto* chassis =
-          OptionalTable(*sim, "chassis", "[simulation.chassis]")) {
+  if (const auto* chassis = r.OptTable("chassis", "[simulation.chassis]")) {
     out.chassis = ParseSimulationChassis(*chassis);
   }
-  if (const auto* mechanisms = OptionalArray(
-          *sim, "mechanisms",
+  if (const auto* mechanisms = r.OptArray(
+          "mechanisms",
           "[simulation] field 'mechanisms' must be an array of tables")) {
     out.mechanisms = ParseSimulationMechanisms(*mechanisms, motor_masters);
   }
+  r.MarkVisited("start_pose");
+  r.MarkVisited("mujoco");
+  r.Finish();
   out.start_pose = ParseSimulationStartPose(root);
   out.mujoco = ParseSimulationMujoco(*sim, paths_resolved);
 }

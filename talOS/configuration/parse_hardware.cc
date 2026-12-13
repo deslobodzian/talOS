@@ -59,20 +59,20 @@ E ParseNamedEnum(std::string_view value,
 
 // A switch on the TalonFX's own limit input; absent keeps Phoenix's default,
 // an enabled normally open switch.
-hardware::LimitSwitch ReadLimitSwitch(const toml::table& t, const char* key,
+hardware::LimitSwitch ReadLimitSwitch(TableReader& r, const char* key,
                                       const std::string& name) {
   return ParseNamedEnum<hardware::LimitSwitch>(
-      Read<std::string>(t, key, "NormallyOpen"),
+      r.Opt<std::string>(key, "NormallyOpen"),
       {{"NormallyOpen", hardware::LimitSwitch::kNormallyOpen},
        {"NormallyClosed", hardware::LimitSwitch::kNormallyClosed},
        {"Disabled", hardware::LimitSwitch::kDisabled}},
       std::string(key) + " for " + name);
 }
 
-hardware::MotorArrangement ReadMotorArrangement(const toml::table& t,
+hardware::MotorArrangement ReadMotorArrangement(TableReader& r,
                                                 const std::string& name) {
   return ParseNamedEnum<hardware::MotorArrangement>(
-      ReadRequired<std::string>(t, "motor_arrangement", name),
+      r.Req<std::string>("motor_arrangement"),
       {{"minion_jst", hardware::MotorArrangement::kMinionJst},
        {"brushed_dc", hardware::MotorArrangement::kBrushedDc},
        {"neo_jst", hardware::MotorArrangement::kNeoJst},
@@ -104,21 +104,21 @@ hardware::MotorType DefaultMotorTypeFor(
 
 // The motor the Talon drives (MotorConfig::motor_type); absent defaults to
 // Kraken X60 for TalonFX or matches motor_arrangement for TalonFXS.
-hardware::MotorType ReadMotorType(const toml::table& t, const std::string& name,
+hardware::MotorType ReadMotorType(TableReader& r, const std::string& name,
                                   hardware::ControllerKind controller,
                                   hardware::MotorArrangement arrangement) {
-  if (!t.contains("motor_type")) {
+  if (!r.Has("motor_type")) {
     return DefaultMotorTypeFor(controller, arrangement);
   }
   std::string suffix;
   // The key keeps its source through table copies; a value node does not.
-  for (auto&& [key, node] : t) {
+  for (auto&& [key, node] : r.table()) {
     if (key.str() == "motor_type" && key.source().path) {
       suffix += " in " + *key.source().path;
     }
   }
   return ParseNamedEnum<hardware::MotorType>(
-      Read<std::string>(t, "motor_type", ""),
+      r.Opt<std::string>("motor_type", ""),
       {{"kraken_x60", hardware::MotorType::kKrakenX60},
        {"kraken_x44", hardware::MotorType::kKrakenX44},
        {"falcon_500", hardware::MotorType::kFalcon500},
@@ -129,10 +129,10 @@ hardware::MotorType ReadMotorType(const toml::table& t, const std::string& name,
       "motor_type for " + name, suffix);
 }
 
-hardware::LedStripType ReadLedStripType(const toml::table& t,
+hardware::LedStripType ReadLedStripType(TableReader& r,
                                         const std::string& name) {
   return ParseNamedEnum<hardware::LedStripType>(
-      Read<std::string>(t, "strip_type", "GRB"),
+      r.Opt<std::string>("strip_type", "GRB"),
       {{"GRB", hardware::LedStripType::kGrb},
        {"RGB", hardware::LedStripType::kRgb},
        {"BRG", hardware::LedStripType::kBrg},
@@ -142,86 +142,37 @@ hardware::LedStripType ReadLedStripType(const toml::table& t,
       "strip_type for " + name);
 }
 
-void CheckDeviceKeys(const toml::table& t, const std::string& name,
-                     std::string_view kind,
-                     std::initializer_list<std::string_view> allowed) {
-  for (auto&& [key, value] : t) {
-    if (std::find(allowed.begin(), allowed.end(), key.str()) == allowed.end()) {
-      std::string message = "unknown " + std::string(kind) + " key '" +
-                            std::string(key.str()) + "' for " + name;
-      if (key.source().path) {
-        message += " in " + *key.source().path;
-      }
-      throw std::invalid_argument(message);
-    }
-  }
-}
-
 RawDevice ParseMotor(const toml::table& t, const std::string& name) {
-  CheckDeviceKeys(t, name, "motor",
-                  {"type",
-                   "motor_arrangement",
-                   "bus",
-                   "can_id",
-                   "inverted",
-                   "brake",
-                   "supply_limit_a",
-                   "stator_limit_a",
-                   "max_voltage",
-                   "rotor_to_sensor_ratio",
-                   "sensor_to_mechanism_ratio",
-                   "continuous_wrap",
-                   "soft_limits",
-                   "reverse_limit_rot",
-                   "forward_limit_rot",
-                   "max_velocity_rps",
-                   "cruise_velocity_rps",
-                   "acceleration_rps2",
-                   "jerk_rps3",
-                   "motion_magic_expo_kv",
-                   "motion_magic_expo_ka",
-                   "follow",
-                   "oppose_master",
-                   "feedback",
-                   "feedback_sensor",
-                   "slot0",
-                   "slot1",
-                   "slot2",
-                   "position_frame",
-                   "forward_limit_switch",
-                   "reverse_limit_switch",
-                   "motor_type",
-                   "foc",
-                   "max_torque_current_a"});
+  auto r = TableReader::ForDevice(t, "motor", name);
   hardware::MotorConfig m;
-  const std::string type = Read<std::string>(t, "type", "TalonFX");
+  const std::string type = r.Opt<std::string>("type", "TalonFX");
   if (type == "TalonFX") {
     m.controller = hardware::ControllerKind::kTalonFX;
-    if (t.contains("motor_arrangement")) {
+    if (r.Has("motor_arrangement")) {
       throw std::invalid_argument(
           "motor_arrangement applies to TalonFXS, not TalonFX for " + name);
     }
   } else if (type == "TalonFXS") {
     m.controller = hardware::ControllerKind::kTalonFXS;
-    m.motor_arrangement = ReadMotorArrangement(t, name);
+    m.motor_arrangement = ReadMotorArrangement(r, name);
   } else {
     throw std::invalid_argument("unknown motor type for " + name);
   }
-  m.bus = Read(t, "bus", m.bus.str());
-  m.can_id = ReadRequired<int>(t, "can_id", name);
-  m.inverted = Read(t, "inverted", m.inverted);
-  m.brake = Read(t, "brake", m.brake);
-  m.supply_limit_a = Read(t, "supply_limit_a", m.supply_limit_a);
-  m.stator_limit_a = Read(t, "stator_limit_a", m.stator_limit_a);
-  m.max_voltage = Read(t, "max_voltage", m.max_voltage);
+  m.bus = r.Opt("bus", m.bus.str());
+  m.can_id = r.Req<int>("can_id");
+  m.inverted = r.Opt("inverted", m.inverted);
+  m.brake = r.Opt("brake", m.brake);
+  m.supply_limit_a = r.Opt("supply_limit_a", m.supply_limit_a);
+  m.stator_limit_a = r.Opt("stator_limit_a", m.stator_limit_a);
+  m.max_voltage = r.Opt("max_voltage", m.max_voltage);
   m.rotor_to_sensor_ratio =
-      Read(t, "rotor_to_sensor_ratio", m.rotor_to_sensor_ratio);
+      r.Opt("rotor_to_sensor_ratio", m.rotor_to_sensor_ratio);
   m.sensor_to_mechanism_ratio =
-      Read(t, "sensor_to_mechanism_ratio", m.sensor_to_mechanism_ratio);
-  m.continuous_wrap = Read(t, "continuous_wrap", m.continuous_wrap);
-  m.soft_limits = Read(t, "soft_limits", m.soft_limits);
-  m.reverse_limit_rot = Read(t, "reverse_limit_rot", m.reverse_limit_rot);
-  m.forward_limit_rot = Read(t, "forward_limit_rot", m.forward_limit_rot);
+      r.Opt("sensor_to_mechanism_ratio", m.sensor_to_mechanism_ratio);
+  m.continuous_wrap = r.Opt("continuous_wrap", m.continuous_wrap);
+  m.soft_limits = r.Opt("soft_limits", m.soft_limits);
+  m.reverse_limit_rot = r.Opt("reverse_limit_rot", m.reverse_limit_rot);
+  m.forward_limit_rot = r.Opt("forward_limit_rot", m.forward_limit_rot);
   if (!(m.reverse_limit_rot < m.forward_limit_rot)) {
     throw std::invalid_argument(
         "reverse_limit_rot must be less than forward_limit_rot for " + name);
@@ -231,60 +182,61 @@ RawDevice ParseMotor(const toml::table& t, const std::string& name) {
         "soft_limits = true and continuous_wrap = true for " + name +
         " contradict each other: continuous wrap has no travel endpoints");
   }
-  m.forward_limit_switch = ReadLimitSwitch(t, "forward_limit_switch", name);
-  m.reverse_limit_switch = ReadLimitSwitch(t, "reverse_limit_switch", name);
-  m.max_velocity_rps = Read(t, "max_velocity_rps", m.max_velocity_rps);
+  m.forward_limit_switch = ReadLimitSwitch(r, "forward_limit_switch", name);
+  m.reverse_limit_switch = ReadLimitSwitch(r, "reverse_limit_switch", name);
+  m.max_velocity_rps = r.Opt("max_velocity_rps", m.max_velocity_rps);
   m.cruise_velocity_rps =
-      Read(t, "cruise_velocity_rps", std::min(20.0, m.max_velocity_rps));
-  m.acceleration_rps2 = Read(t, "acceleration_rps2", m.acceleration_rps2);
-  m.jerk_rps3 = Read(t, "jerk_rps3", m.jerk_rps3);
+      r.Opt("cruise_velocity_rps", std::min(20.0, m.max_velocity_rps));
+  m.acceleration_rps2 = r.Opt("acceleration_rps2", m.acceleration_rps2);
+  m.jerk_rps3 = r.Opt("jerk_rps3", m.jerk_rps3);
   m.motion_magic_expo_kv =
-      Read(t, "motion_magic_expo_kv", m.motion_magic_expo_kv);
+      r.Opt("motion_magic_expo_kv", m.motion_magic_expo_kv);
   m.motion_magic_expo_ka =
-      Read(t, "motion_magic_expo_ka", m.motion_magic_expo_ka);
+      r.Opt("motion_magic_expo_ka", m.motion_magic_expo_ka);
   m.motor_type.value =
-      ReadMotorType(t, name, m.controller, m.motor_arrangement);
+      ReadMotorType(r, name, m.controller, m.motor_arrangement);
   for (int s = 0; s < 3; ++s) {
     const auto slot_name = "slot" + std::to_string(s);
-    if (t.contains(slot_name) && !t[slot_name].is_table()) {
+    const auto* slot_node = r.Get(slot_name);
+    if (slot_node == nullptr) continue;
+    const auto* slot = slot_node->as_table();
+    if (slot == nullptr) {
       throw std::invalid_argument(slot_name + " must be a table for " + name);
     }
-    if (const auto* slot = t[slot_name].as_table()) {
-      CheckDeviceKeys(*slot, name, "motor slot",
-                      {"p", "i", "d", "s", "v", "a", "g", "gravity_type"});
-      auto& g = m.slots[s];
-      g.p = Read(*slot, "p", g.p);
-      g.i = Read(*slot, "i", g.i);
-      g.d = Read(*slot, "d", g.d);
-      g.s = Read(*slot, "s", g.s);
-      g.v = Read(*slot, "v", g.v);
-      g.a = Read(*slot, "a", g.a);
-      g.g = Read(*slot, "g", g.g);
-      const auto gravity = Read<std::string>(*slot, "gravity_type", "Elevator");
-      if (gravity == "Elevator" || gravity == "ElevatorStatic") {
-        g.gravity_type = hardware::GravityType::kElevatorStatic;
-      } else if (gravity == "Arm" || gravity == "ArmCosine") {
-        g.gravity_type = hardware::GravityType::kArmCosine;
-      } else {
-        throw std::invalid_argument("unknown gravity_type for motor " + name +
-                                    " " + slot_name);
-      }
+    auto sr = TableReader::ForDevice(*slot, "motor slot", name);
+    auto& g = m.slots[s];
+    g.p = sr.Opt("p", g.p);
+    g.i = sr.Opt("i", g.i);
+    g.d = sr.Opt("d", g.d);
+    g.s = sr.Opt("s", g.s);
+    g.v = sr.Opt("v", g.v);
+    g.a = sr.Opt("a", g.a);
+    g.g = sr.Opt("g", g.g);
+    const auto gravity = sr.Opt<std::string>("gravity_type", "Elevator");
+    if (gravity == "Elevator" || gravity == "ElevatorStatic") {
+      g.gravity_type = hardware::GravityType::kElevatorStatic;
+    } else if (gravity == "Arm" || gravity == "ArmCosine") {
+      g.gravity_type = hardware::GravityType::kArmCosine;
+    } else {
+      throw std::invalid_argument("unknown gravity_type for motor " + name +
+                                  " " + slot_name);
     }
+    sr.Finish();
   }
 
   // The sensor is resolved to a logical id after numbering, so Validate
   // never sees the name; the parser checks the pairing.
   RawDevice raw{.name = name};
-  if (t.contains("follow")) {
-    raw.follow_motor = ReadNonEmpty(t, "follow", "", "motor");
+  if (r.Has("follow")) {
+    raw.follow_motor = r.OptNonEmpty("follow", "", "motor");
   }
-  m.oppose_master = Read(t, "oppose_master", false);
-  if (t.contains("oppose_master") && raw.follow_motor.empty()) {
+  m.oppose_master = r.Opt("oppose_master", false);
+  if (r.Has("oppose_master") && raw.follow_motor.empty()) {
     throw std::invalid_argument("oppose_master requires follow for " + name);
   }
   // A follower copies its master's output, FOC commutation included
   // (MotorConfig::foc).
-  m.foc = Read(t, "foc", m.foc);
+  m.foc = r.Opt("foc", m.foc);
   if (m.foc && !raw.follow_motor.empty()) {
     throw std::invalid_argument("foc for " + name +
                                 ": a follower follows its master's output; "
@@ -293,10 +245,10 @@ RawDevice ParseMotor(const toml::table& t, const std::string& name) {
   }
   // Its range, foc and follower rules are hardware::Validate's.
   m.max_torque_current_a =
-      Read(t, "max_torque_current_a", m.max_torque_current_a);
-  const std::string feedback = Read<std::string>(t, "feedback", "Rotor");
-  if (t.contains("feedback_sensor")) {
-    raw.feedback_sensor = ReadNonEmpty(t, "feedback_sensor", "", "motor");
+      r.Opt("max_torque_current_a", m.max_torque_current_a);
+  const std::string feedback = r.Opt<std::string>("feedback", "Rotor");
+  if (r.Has("feedback_sensor")) {
+    raw.feedback_sensor = r.OptNonEmpty("feedback_sensor", "", "motor");
   }
   if (feedback == "RemoteCANcoder" || feedback == "FusedCANcoder" ||
       feedback == "SyncCANcoder") {
@@ -319,7 +271,7 @@ RawDevice ParseMotor(const toml::table& t, const std::string& name) {
   // A Talon reset restarts its rotor position, so only a CANcoder's frame can
   // be absolute (see MotorConfig::absolute_position_frame).
   m.absolute_position_frame.value = ParseNamedEnum<bool>(
-      Read<std::string>(t, "position_frame", "rezero"),
+      r.Opt<std::string>("position_frame", "rezero"),
       {{"rezero", false}, {"absolute", true}}, "position_frame for " + name);
   if (m.absolute_position_frame.value && !hardware::UsesCANcoder(m.feedback)) {
     throw std::invalid_argument(
@@ -372,6 +324,7 @@ RawDevice ParseMotor(const toml::table& t, const std::string& name) {
       throw std::invalid_argument(why.str());
     }
   }
+  r.Finish();
   raw.config = m;
   return raw;
 }
@@ -384,134 +337,119 @@ RawDevice ParseMotor(const toml::table& t, const std::string& name) {
 // is parsed; whether sim_sensor names a sensor of the model is not checked
 // here, since config load does not open the model.
 RawDevice ParseDigitalInput(const toml::table& t, const std::string& name) {
-  CheckDeviceKeys(t, name, "digital input",
-                  {"dio", "sim_motor", "sim_closed_at_rot", "sim_closed_above",
-                   "sim_closed_reads", "sim_sensor"});
-  hardware::DigitalInputConfig input{.dio = ReadRequired<int>(t, "dio", name)};
+  auto r = TableReader::ForDevice(t, "digital input", name);
+  hardware::DigitalInputConfig input{.dio = r.Req<int>("dio")};
   auto& sim = input.sim_home_switch;
-  if (t.contains("sim_sensor")) {
-    if (t.contains("sim_motor")) {
+  if (r.Has("sim_sensor")) {
+    if (r.Has("sim_motor")) {
       throw std::invalid_argument(
           "sim_sensor and sim_motor for digital input " + name +
           " exclude each other");
     }
     for (const char* key : {"sim_closed_at_rot", "sim_closed_above"}) {
-      if (t.contains(key)) {
+      if (r.Has(key)) {
         throw std::invalid_argument(std::string(key) + " for digital input " +
                                     name +
                                     " applies to sim_motor, not sim_sensor");
       }
     }
-    input.sim_sensor.sensor =
-        ReadNonEmpty(t, "sim_sensor", "", "digital input");
+    input.sim_sensor.sensor = r.OptNonEmpty("sim_sensor", "", "digital input");
     input.sim_sensor.closed_reads =
-        Read(t, "sim_closed_reads", input.sim_sensor.closed_reads);
-    return RawDevice{.config = input};
-  }
-  if (!t.contains("sim_motor")) {
+        r.Opt("sim_closed_reads", input.sim_sensor.closed_reads);
+  } else if (!r.Has("sim_motor")) {
     for (const char* key : {"sim_closed_at_rot", "sim_closed_above"}) {
-      if (t.contains(key)) {
+      if (r.Has(key)) {
         throw std::invalid_argument(std::string(key) + " for digital input " +
                                     name + " needs sim_motor");
       }
     }
-    if (t.contains("sim_closed_reads")) {
+    if (r.Has("sim_closed_reads")) {
       throw std::invalid_argument("sim_closed_reads for digital input " + name +
                                   " needs sim_motor or sim_sensor");
     }
-    return RawDevice{.config = input};
+  } else {
+    sim.motor = r.OptNonEmpty("sim_motor", "", "digital input");
+    sim.closed_at_rot = r.Req<double>("sim_closed_at_rot");
+    if (!std::isfinite(sim.closed_at_rot)) {
+      throw std::invalid_argument("sim_closed_at_rot for digital input " +
+                                  name + " must be finite");
+    }
+    sim.closed_above = r.Opt("sim_closed_above", sim.closed_above);
+    sim.closed_reads = r.Opt("sim_closed_reads", sim.closed_reads);
   }
-  sim.motor = ReadNonEmpty(t, "sim_motor", "", "digital input");
-  sim.closed_at_rot = ReadRequired<double>(t, "sim_closed_at_rot", name);
-  if (!std::isfinite(sim.closed_at_rot)) {
-    throw std::invalid_argument("sim_closed_at_rot for digital input " + name +
-                                " must be finite");
-  }
-  sim.closed_above = Read(t, "sim_closed_above", sim.closed_above);
-  sim.closed_reads = Read(t, "sim_closed_reads", sim.closed_reads);
+  r.Finish();
   return RawDevice{.config = input};
 }
 
 RawDevice ParseSensor(const toml::table& t, const std::string& name) {
+  auto r = TableReader::ForDevice(t, "sensor", name);
   hardware::SensorConfig s;
-  const std::string type = Read<std::string>(t, "type", "CANcoder");
+  const std::string type = r.Opt<std::string>("type", "CANcoder");
   if (type == "CANcoder") {
-    CheckDeviceKeys(t, name, "sensor",
-                    {"type", "bus", "can_id", "inverted", "offset_rot"});
     s.kind = hardware::SensorKind::kCANcoder;
-    s.inverted = Read(t, "inverted", s.inverted);
-    s.offset_rot = Read(t, "offset_rot", s.offset_rot);
+    s.inverted = r.Opt("inverted", s.inverted);
+    s.offset_rot = r.Opt("offset_rot", s.offset_rot);
   } else if (type == "Pigeon2") {
-    CheckDeviceKeys(t, name, "sensor",
-                    {"type", "bus", "can_id", "inverted", "offset_rot",
-                     "mount_pitch_rot", "mount_roll_rot"});
     s.kind = hardware::SensorKind::kPigeon2;
-    s.inverted = Read(t, "inverted", s.inverted);
-    s.offset_rot = Read(t, "offset_rot", s.offset_rot);
-    s.mount_pitch_rot = Read(t, "mount_pitch_rot", s.mount_pitch_rot);
-    s.mount_roll_rot = Read(t, "mount_roll_rot", s.mount_roll_rot);
+    s.inverted = r.Opt("inverted", s.inverted);
+    s.offset_rot = r.Opt("offset_rot", s.offset_rot);
+    s.mount_pitch_rot = r.Opt("mount_pitch_rot", s.mount_pitch_rot);
+    s.mount_roll_rot = r.Opt("mount_roll_rot", s.mount_roll_rot);
   } else if (type == "CANrange") {
-    CheckDeviceKeys(
-        t, name, "sensor",
-        {"type", "bus", "can_id", "proximity_threshold_m",
-         "proximity_hysteresis_m", "min_signal_strength", "fov_center_x_deg",
-         "fov_center_y_deg", "fov_range_x_deg", "fov_range_y_deg"});
     s.kind = hardware::SensorKind::kCANrange;
     s.proximity_threshold_m =
-        Read(t, "proximity_threshold_m", s.proximity_threshold_m);
+        r.Opt("proximity_threshold_m", s.proximity_threshold_m);
     s.proximity_hysteresis_m =
-        Read(t, "proximity_hysteresis_m", s.proximity_hysteresis_m);
-    s.min_signal_strength =
-        Read(t, "min_signal_strength", s.min_signal_strength);
-    s.fov_center_x_deg = Read(t, "fov_center_x_deg", s.fov_center_x_deg);
-    s.fov_center_y_deg = Read(t, "fov_center_y_deg", s.fov_center_y_deg);
-    s.fov_range_x_deg = Read(t, "fov_range_x_deg", s.fov_range_x_deg);
-    s.fov_range_y_deg = Read(t, "fov_range_y_deg", s.fov_range_y_deg);
+        r.Opt("proximity_hysteresis_m", s.proximity_hysteresis_m);
+    s.min_signal_strength = r.Opt("min_signal_strength", s.min_signal_strength);
+    s.fov_center_x_deg = r.Opt("fov_center_x_deg", s.fov_center_x_deg);
+    s.fov_center_y_deg = r.Opt("fov_center_y_deg", s.fov_center_y_deg);
+    s.fov_range_x_deg = r.Opt("fov_range_x_deg", s.fov_range_x_deg);
+    s.fov_range_y_deg = r.Opt("fov_range_y_deg", s.fov_range_y_deg);
   } else {
     throw std::invalid_argument("unknown sensor type '" + type + "' for " +
                                 name);
   }
-  s.bus = Read(t, "bus", s.bus.str());
-  s.can_id = ReadRequired<int>(t, "can_id", name);
+  s.bus = r.Opt("bus", s.bus.str());
+  s.can_id = r.Req<int>("can_id");
+  r.Finish();
   return {.name = name, .config = s};
 }
 
 RawDevice ParseLed(const toml::table& t, const std::string& name) {
-  CheckDeviceKeys(
-      t, name, "LED",
-      {"type", "bus", "can_id", "strip_type", "brightness", "led_count"});
-  const std::string type = Read<std::string>(t, "type", "CANdle");
+  auto r = TableReader::ForDevice(t, "LED", name);
+  const std::string type = r.Opt<std::string>("type", "CANdle");
   if (type != "CANdle") {
     throw std::invalid_argument("unknown LED type '" + type + "' for " + name);
   }
   hardware::LedConfig l;
-  l.bus = Read(t, "bus", l.bus.str());
-  l.can_id = ReadRequired<int>(t, "can_id", name);
-  l.strip_type = ReadLedStripType(t, name);
-  l.brightness = Read(t, "brightness", l.brightness);
-  l.led_count = Read(t, "led_count", l.led_count);
+  l.bus = r.Opt("bus", l.bus.str());
+  l.can_id = r.Req<int>("can_id");
+  l.strip_type = ReadLedStripType(r, name);
+  l.brightness = r.Opt("brightness", l.brightness);
+  l.led_count = r.Opt("led_count", l.led_count);
+  r.Finish();
   return {.name = name, .config = l};
 }
 
 RawDevice ParseEncoder(const toml::table& t, const std::string& name) {
+  auto r = TableReader::ForDevice(t, "encoder", name);
   hardware::EncoderConfig e;
-  const std::string type = Read<std::string>(t, "type", "QuadratureEncoder");
+  const std::string type = r.Opt<std::string>("type", "QuadratureEncoder");
   if (type == "QuadratureEncoder") {
-    CheckDeviceKeys(t, name, "encoder",
-                    {"type", "dio_a", "dio_b", "counts_per_rev"});
     e.kind = hardware::EncoderKind::kQuadrature;
-    e.dio_a = ReadRequired<int>(t, "dio_a", name);
-    e.dio_b = ReadRequired<int>(t, "dio_b", name);
-    e.counts_per_rev = Read(t, "counts_per_rev", e.counts_per_rev);
+    e.dio_a = r.Req<int>("dio_a");
+    e.dio_b = r.Req<int>("dio_b");
+    e.counts_per_rev = r.Opt("counts_per_rev", e.counts_per_rev);
   } else if (type == "DutyCycleEncoder") {
-    CheckDeviceKeys(t, name, "encoder", {"type", "dio", "offset_rot"});
     e.kind = hardware::EncoderKind::kDutyCycle;
-    e.dio_a = ReadRequired<int>(t, "dio", name);
-    e.offset_rot = Read(t, "offset_rot", e.offset_rot);
+    e.dio_a = r.Req<int>("dio");
+    e.offset_rot = r.Opt("offset_rot", e.offset_rot);
   } else {
     throw std::invalid_argument("unknown encoder type '" + type + "' for " +
                                 name);
   }
+  r.Finish();
   return {.name = name, .config = e};
 }
 
@@ -551,19 +489,22 @@ void CollectSubsystemDevices(const toml::table& sub_tbl,
   each("encoders", ParseEncoder);
   each("digital_inputs", ParseDigitalInput);
   each("digital_outputs", [](const toml::table& t, const std::string& n) {
-    CheckDeviceKeys(t, n, "digital output", {"dio"});
-    return RawDevice{.config = hardware::DigitalOutputConfig{
-                         .dio = ReadRequired<int>(t, "dio", n)}};
+    auto r = TableReader::ForDevice(t, "digital output", n);
+    hardware::DigitalOutputConfig out{.dio = r.Req<int>("dio")};
+    r.Finish();
+    return RawDevice{.config = out};
   });
   each("analog_inputs", [](const toml::table& t, const std::string& n) {
-    CheckDeviceKeys(t, n, "analog input", {"channel"});
-    return RawDevice{.config = hardware::AnalogInputConfig{
-                         .channel = ReadRequired<int>(t, "channel", n)}};
+    auto r = TableReader::ForDevice(t, "analog input", n);
+    hardware::AnalogInputConfig out{.channel = r.Req<int>("channel")};
+    r.Finish();
+    return RawDevice{.config = out};
   });
   each("pwm_outputs", [](const toml::table& t, const std::string& n) {
-    CheckDeviceKeys(t, n, "PWM output", {"channel"});
-    return RawDevice{.config = hardware::PwmConfig{
-                         .channel = ReadRequired<int>(t, "channel", n)}};
+    auto r = TableReader::ForDevice(t, "PWM output", n);
+    hardware::PwmConfig out{.channel = r.Req<int>("channel")};
+    r.Finish();
+    return RawDevice{.config = out};
   });
   each("leds", ParseLed);
 }

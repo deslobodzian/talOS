@@ -62,14 +62,20 @@ void CheckTopLevelKeys(const toml::table& tbl, const std::string& where = {}) {
 
 namespace internal {
 
-void CheckAllowedKeys(const toml::table& tbl, std::string_view context,
-                      std::initializer_list<std::string_view> allowed) {
-  for (auto&& [k, v] : tbl) {
-    const std::string_view key = k.str();
-    if (std::find(allowed.begin(), allowed.end(), key) == allowed.end()) {
-      throw std::invalid_argument(std::string(context) + " unknown key '" +
-                                  std::string(key) + "'");
+void TableReader::Finish() const {
+  for (auto&& [key, value] : tbl_) {
+    if (std::ranges::find(visited_, &value) != visited_.end()) continue;
+    if (!device_kind_.empty()) {
+      std::string message = "unknown " + std::string(device_kind_) + " key '" +
+                            std::string(key.str()) + "' for " +
+                            std::string(context_);
+      if (key.source().path) {
+        message += " in " + *key.source().path;
+      }
+      throw std::invalid_argument(message);
     }
+    throw std::invalid_argument(std::string(context_) + " unknown key '" +
+                                std::string(key.str()) + "'");
   }
 }
 

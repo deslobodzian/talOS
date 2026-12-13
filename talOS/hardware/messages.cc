@@ -66,24 +66,6 @@ struct Reader : driver_station::LittleEndianReader {
     return std::bit_cast<int16_t>(static_cast<uint16_t>(Int(2))) / 1000.0;
   }
 };
-// A State's digital input or output sample (DigitalInputSample and
-// DigitalOutputSample have the same fields): its id, then one flags byte
-// (bit 0 = valid, bit 1 = value; bits 2..7 must be 0).
-template <typename Sample>
-void WriteDigitalSample(Writer& w, const Sample& d) {
-  w.Int(d.id, 2);
-  w.Int((d.valid ? 1u : 0u) | (d.value ? 2u : 0u), 1);
-}
-// False, with the payload refused, on any reserved flag bit set (> 3).
-template <typename Sample>
-bool ReadDigitalSample(Reader& r, Sample& d) {
-  d.id = r.Int(2);
-  const auto flags = r.Int(1);
-  if (flags > 3) return false;
-  d.valid = (flags & 1u) != 0;
-  d.value = (flags & 2u) != 0;
-  return true;
-}
 // A PWM request off or a pulse, and off in its one encoding: mode 0 and
 // output +0.0 (all eight bytes zero), so off and a pulse of 0 never read as
 // each other. Decode admits only this; Encode writes off this way itself.
@@ -102,6 +84,284 @@ bool LedRequestCanonical(const LedRequest& l) {
     return std::bit_cast<uint32_t>(l.rate_hz) == 0;
   }
   return std::isfinite(l.rate_hz) && l.rate_hz >= 0.0f;
+}
+
+struct EncodeVisitor {
+  Writer& w;
+  bool Ok() const noexcept { return w.ok; }
+  void U8(uint8_t v) { w.Int(v, 1); }
+  void U8Max(uint8_t v, uint8_t /*max_val*/) { w.Int(v, 1); }
+  void U8Count(uint16_t v, std::size_t /*max_val*/) { w.Int(v, 1); }
+  void U16(uint16_t v) { w.Int(v, 2); }
+  void U16Count(uint16_t v, std::size_t /*max_val*/) { w.Int(v, 2); }
+  void U32(uint32_t v) { w.Int(v, 4); }
+  void U64(uint64_t v) { w.Int(v, 8); }
+  void Bool(bool v) { w.Int(v ? 1 : 0, 1); }
+  void Flags2(bool bit0, bool bit1) {
+    w.Int((bit0 ? 1u : 0u) | (bit1 ? 2u : 0u), 1);
+  }
+  template <typename E>
+  void Enum(E v, E /*max_val*/) {
+    w.Int(static_cast<uint8_t>(v), 1);
+  }
+  void Real(double v) { w.Real(v); }
+  void Float(float v) { w.Float(v); }
+  void RealFloat(double v) { w.RealFloat(v); }
+  void Millivolts(double v) { w.Millivolts(v); }
+  void Tenths(double v) { w.Tenths(v); }
+  void AgeUs(uint32_t v) { w.AgeUs(v); }
+  void Pwm(const PwmRequest& p) {
+    w.Int(p.id, 2);
+    w.Int(static_cast<uint8_t>(p.mode), 1);
+    if (p.mode == PwmMode::kOff) {
+      w.Int(0, 8);
+    } else {
+      w.Real(p.output);
+    }
+  }
+  void Led(const LedRequest& l) {
+    w.Int(l.id, 2);
+    w.Int(static_cast<uint8_t>(l.mode), 1);
+    if (l.mode == LedMode::kOff) {
+      w.Int(0, 8);
+      w.Int(0, 5);
+    } else {
+      w.Int(l.r, 1);
+      w.Int(l.g, 1);
+      w.Int(l.b, 1);
+      w.Int(l.w, 1);
+      w.Int(l.start_index, 2);
+      w.Int(l.count, 2);
+      if (l.mode == LedMode::kSolid) {
+        w.Int(0, 4);
+      } else {
+        w.Float(l.rate_hz == 0.0f ? 0.0f : l.rate_hz);
+      }
+      w.Int(l.brightness, 1);
+    }
+  }
+};
+
+struct DecodeVisitor {
+  Reader& r;
+  bool Ok() const noexcept { return r.ok; }
+  void U8(uint8_t& v) { v = static_cast<uint8_t>(r.Int(1)); }
+  void U8Max(uint8_t& v, uint8_t max_val) {
+    const auto raw = r.Int(1);
+    if (raw > max_val) {
+      r.ok = false;
+      return;
+    }
+    v = static_cast<uint8_t>(raw);
+  }
+  void U8Count(uint16_t& v, std::size_t max_val) {
+    const auto raw = r.Int(1);
+    if (raw > max_val) {
+      r.ok = false;
+      return;
+    }
+    v = static_cast<uint16_t>(raw);
+  }
+  void U16(uint16_t& v) { v = static_cast<uint16_t>(r.Int(2)); }
+  void U16Count(uint16_t& v, std::size_t max_val) {
+    const auto raw = r.Int(2);
+    if (raw > max_val) {
+      r.ok = false;
+      return;
+    }
+    v = static_cast<uint16_t>(raw);
+  }
+  void U32(uint32_t& v) { v = static_cast<uint32_t>(r.Int(4)); }
+  void U64(uint64_t& v) { v = r.Int(8); }
+  void Bool(bool& v) {
+    const auto raw = r.Int(1);
+    if (raw > 1) {
+      r.ok = false;
+      return;
+    }
+    v = (raw == 1);
+  }
+  void Flags2(bool& bit0, bool& bit1) {
+    const auto flags = r.Int(1);
+    if (flags > 3) {
+      r.ok = false;
+      return;
+    }
+    bit0 = (flags & 1u) != 0;
+    bit1 = (flags & 2u) != 0;
+  }
+  template <typename E>
+  void Enum(E& v, E max_val) {
+    const auto raw = r.Int(1);
+    if (raw > static_cast<uint8_t>(max_val)) {
+      r.ok = false;
+      return;
+    }
+    v = static_cast<E>(raw);
+  }
+  void Real(double& v) { v = r.Real(); }
+  void Float(float& v) { v = r.Float(); }
+  void RealFloat(double& v) { v = r.Float(); }
+  void Millivolts(double& v) { v = r.Millivolts(); }
+  void Tenths(double& v) { v = r.Tenths(); }
+  void AgeUs(uint32_t& v) { v = r.AgeUs(); }
+  void Pwm(PwmRequest& p) {
+    p.id = static_cast<uint16_t>(r.Int(2));
+    p.mode = static_cast<PwmMode>(r.Int(1));
+    p.output = r.Real();
+    if (!PwmRequestCanonical(p)) r.ok = false;
+  }
+  void Led(LedRequest& l) {
+    l.id = static_cast<uint16_t>(r.Int(2));
+    l.mode = static_cast<LedMode>(r.Int(1));
+    l.r = static_cast<uint8_t>(r.Int(1));
+    l.g = static_cast<uint8_t>(r.Int(1));
+    l.b = static_cast<uint8_t>(r.Int(1));
+    l.w = static_cast<uint8_t>(r.Int(1));
+    l.start_index = static_cast<uint16_t>(r.Int(2));
+    l.count = static_cast<uint16_t>(r.Int(2));
+    l.rate_hz = r.Float();
+    l.brightness = static_cast<uint8_t>(r.Int(1));
+    if (!LedRequestCanonical(l)) r.ok = false;
+  }
+};
+
+template <typename Visitor, typename CommandRef>
+void VisitCommand(Visitor& v, CommandRef& c) {
+  v.U64(c.config_id);
+  v.U64(c.boot_id);
+  v.U64(c.epoch);
+  v.U64(c.observed_time_us);
+  v.U16Count(c.count, kMaxMotors);
+  v.U16Count(c.digital_output_count, kMaxDigitalOutputs);
+  v.U16Count(c.pwm_output_count, kMaxPwmOutputs);
+  v.U16Count(c.led_count, kMaxLeds);
+  if (!v.Ok()) return;
+  for (std::size_t i = 0; i < c.count; ++i) {
+    auto& m = c.motors[i];
+    v.U16(m.id);
+    v.Enum(m.mode, kLastMode);
+    v.U8Max(m.slot, 2);
+    v.Real(m.demand);
+    v.Real(m.feedforward_v);
+  }
+  for (std::size_t i = 0; i < c.digital_output_count; ++i) {
+    auto& d = c.digital_outputs[i];
+    v.U16(d.id);
+    v.Bool(d.value);
+  }
+  for (std::size_t i = 0; i < c.pwm_output_count; ++i) {
+    v.Pwm(c.pwm_outputs[i]);
+  }
+  for (std::size_t i = 0; i < c.led_count; ++i) {
+    v.Led(c.leds[i]);
+  }
+}
+
+template <typename Visitor, typename StateRef>
+void VisitState(Visitor& v, StateRef& s) {
+  v.U64(s.config_id);
+  v.U64(s.boot_id);
+  v.U64(s.epoch);
+  v.U64(s.sample_time_us);
+  v.U64(s.last_command_sequence);
+  v.U64(s.clock_probe_time_us);
+  v.U64(s.sequence);
+  v.U64(s.build.revision);
+  v.Enum(s.build.program, kLastGatewayProgram);
+  v.Bool(s.build.dirty);
+  v.U32(s.flags);
+  v.U8Count(s.motor_count, kMaxMotors);
+  v.U8Count(s.sensor_count, kMaxSensors);
+  v.U8Count(s.digital_input_count, kMaxDigitalInputs);
+  v.U8Count(s.digital_output_count, kMaxDigitalOutputs);
+  v.U8Count(s.analog_input_count, kMaxAnalogInputs);
+  v.U8Count(s.encoder_count, kMaxEncoders);
+  v.U8Count(s.pwm_output_count, kMaxPwmOutputs);
+  v.U8Count(s.led_count, kMaxLeds);
+  if (!v.Ok()) return;
+  for (std::size_t i = 0; i < s.motor_count; ++i) {
+    auto& m = s.motors[i];
+    v.U16(m.id);
+    v.Bool(m.valid);
+    v.Real(m.position_rot);
+    v.Real(m.velocity_rps);
+    v.Millivolts(m.voltage);
+    v.Tenths(m.stator_current_a);
+    v.AgeUs(m.position_age_us);
+    v.AgeUs(m.velocity_age_us);
+    v.U32(m.fault_flags);
+    v.Tenths(m.temperature_c);
+    v.Tenths(m.supply_current_a);
+  }
+  for (std::size_t i = 0; i < s.sensor_count; ++i) {
+    auto& x = s.sensors[i];
+    v.U16(x.id);
+    v.Flags2(x.valid, x.detected);
+    v.Real(x.position_rot);
+    v.RealFloat(x.velocity_rps);
+    v.RealFloat(x.pitch_rot);
+    v.RealFloat(x.roll_rot);
+    v.AgeUs(x.position_age_us);
+    v.AgeUs(x.velocity_age_us);
+  }
+  for (std::size_t i = 0; i < s.digital_input_count; ++i) {
+    auto& d = s.digital_inputs[i];
+    v.U16(d.id);
+    v.Flags2(d.valid, d.value);
+  }
+  for (std::size_t i = 0; i < s.digital_output_count; ++i) {
+    auto& d = s.digital_outputs[i];
+    v.U16(d.id);
+    v.Flags2(d.valid, d.value);
+  }
+  for (std::size_t i = 0; i < s.analog_input_count; ++i) {
+    auto& a = s.analog_inputs[i];
+    v.U16(a.id);
+    v.Bool(a.valid);
+    v.Real(a.voltage);
+    v.AgeUs(a.age_us);
+  }
+  for (std::size_t i = 0; i < s.encoder_count; ++i) {
+    auto& e = s.encoders[i];
+    v.U16(e.id);
+    v.Bool(e.valid);
+    v.Real(e.position_rot);
+    v.Real(e.velocity_rps);
+    v.AgeUs(e.age_us);
+  }
+  for (std::size_t i = 0; i < s.pwm_output_count; ++i) {
+    auto& p = s.pwm_outputs[i];
+    v.U16(p.id);
+    v.Bool(p.valid);
+    v.RealFloat(p.output);
+  }
+  for (std::size_t i = 0; i < s.led_count; ++i) {
+    auto& l = s.leds[i];
+    v.U16(l.id);
+    v.Bool(l.valid);
+  }
+  v.Bool(s.health.valid);
+  v.Real(s.health.battery_v);
+  v.Bool(s.health.brownout);
+  v.U8Max(s.health.can_bus_count, static_cast<uint8_t>(kMaxCanBuses));
+  const uint8_t max_bus_index =
+      s.health.can_bus_count > 0
+          ? static_cast<uint8_t>(s.health.can_bus_count - 1)
+          : uint8_t{0};
+  v.U8Max(s.health.can_bus_index, max_bus_index);
+  auto& bus = s.health.can_bus;
+  v.Enum(bus.read_state, kLastCanBusReadState);
+  v.Float(bus.utilization_frac);
+  v.U32(bus.bus_off_count);
+  v.U32(bus.transmit_buffer_full_count);
+  v.U8(bus.receive_error_count);
+  v.U8(bus.transmit_error_count);
+  v.U32(bus.read_failure_count);
+  v.U32(s.counters.rejected_command_count);
+  v.U32(s.counters.neutralized_motor_count);
+  v.U32(s.counters.apply_failure_count);
+  v.U32(s.counters.device_reset_count);
 }
 }  // namespace
 std::size_t Encode(const Command& c, std::span<uint8_t> data) {
@@ -132,113 +392,15 @@ std::size_t Encode(const Command& c, std::span<uint8_t> data) {
     }
   }
   Writer w{{data}};
-  w.Int(c.config_id, 8);
-  w.Int(c.boot_id, 8);
-  w.Int(c.epoch, 8);
-  w.Int(c.observed_time_us, 8);
-  w.Int(c.count, 2);
-  w.Int(c.digital_output_count, 2);
-  w.Int(c.pwm_output_count, 2);
-  w.Int(c.led_count, 2);
-  for (std::size_t i = 0; i < c.count; ++i) {
-    const auto& m = c.motors[i];
-    w.Int(m.id, 2);
-    w.Int(static_cast<uint8_t>(m.mode), 1);
-    w.Int(m.slot, 1);
-    w.Real(m.demand);
-    w.Real(m.feedforward_v);
-  }
-  for (std::size_t i = 0; i < c.digital_output_count; ++i) {
-    const auto& d = c.digital_outputs[i];
-    w.Int(d.id, 2);
-    w.Int(d.value ? 1 : 0, 1);
-  }
-  for (std::size_t i = 0; i < c.pwm_output_count; ++i) {
-    const auto& p = c.pwm_outputs[i];
-    w.Int(p.id, 2);
-    w.Int(static_cast<uint8_t>(p.mode), 1);
-    if (p.mode == PwmMode::kOff) {
-      w.Int(0, 8);
-    } else {
-      w.Real(p.output);
-    }
-  }
-  for (std::size_t i = 0; i < c.led_count; ++i) {
-    const auto& l = c.leds[i];
-    w.Int(l.id, 2);
-    w.Int(static_cast<uint8_t>(l.mode), 1);
-    if (l.mode == LedMode::kOff) {
-      w.Int(0, 8);
-      w.Int(0, 5);
-    } else {
-      w.Int(l.r, 1);
-      w.Int(l.g, 1);
-      w.Int(l.b, 1);
-      w.Int(l.w, 1);
-      w.Int(l.start_index, 2);
-      w.Int(l.count, 2);
-      if (l.mode == LedMode::kSolid) {
-        w.Int(0, 4);
-      } else {
-        w.Float(l.rate_hz == 0.0f ? 0.0f : l.rate_hz);
-      }
-      w.Int(l.brightness, 1);
-    }
-  }
+  EncodeVisitor visitor{w};
+  VisitCommand(visitor, c);
   return w.ok ? w.pos : 0;
 }
 bool Decode(std::span<const uint8_t> data, Command& out) {
   Command c{};
   Reader r{{data}};
-  c.config_id = r.Int(8);
-  c.boot_id = r.Int(8);
-  c.epoch = r.Int(8);
-  c.observed_time_us = r.Int(8);
-  c.count = r.Int(2);
-  c.digital_output_count = r.Int(2);
-  c.pwm_output_count = r.Int(2);
-  c.led_count = r.Int(2);
-  if (c.count > kMaxMotors || c.digital_output_count > kMaxDigitalOutputs ||
-      c.pwm_output_count > kMaxPwmOutputs || c.led_count > kMaxLeds) {
-    return false;
-  }
-  for (std::size_t i = 0; i < c.count; ++i) {
-    auto& m = c.motors[i];
-    m.id = r.Int(2);
-    m.mode = static_cast<Mode>(r.Int(1));
-    m.slot = r.Int(1);
-    m.demand = r.Real();
-    m.feedforward_v = r.Real();
-    if (m.mode > kLastMode || m.slot > 2) return false;
-  }
-  for (std::size_t i = 0; i < c.digital_output_count; ++i) {
-    auto& d = c.digital_outputs[i];
-    d.id = r.Int(2);
-    auto val = r.Int(1);
-    if (val > 1) return false;
-    d.value = (val == 1);
-  }
-  for (std::size_t i = 0; i < c.pwm_output_count; ++i) {
-    auto& p = c.pwm_outputs[i];
-    p.id = r.Int(2);
-    p.mode = static_cast<PwmMode>(r.Int(1));
-    p.output = r.Real();
-    if (!PwmRequestCanonical(p)) return false;
-  }
-  for (std::size_t i = 0; i < c.led_count; ++i) {
-    auto& l = c.leds[i];
-    l.id = r.Int(2);
-    l.mode = static_cast<LedMode>(r.Int(1));
-    l.r = static_cast<uint8_t>(r.Int(1));
-    l.g = static_cast<uint8_t>(r.Int(1));
-    l.b = static_cast<uint8_t>(r.Int(1));
-    l.w = static_cast<uint8_t>(r.Int(1));
-    l.start_index = static_cast<uint16_t>(r.Int(2));
-    l.count = static_cast<uint16_t>(r.Int(2));
-    l.rate_hz = r.Float();
-    l.brightness = static_cast<uint8_t>(r.Int(1));
-    if (!LedRequestCanonical(l)) return false;
-  }
+  DecodeVisitor visitor{r};
+  VisitCommand(visitor, c);
   if (!r.Done()) return false;
   out = c;
   return true;
@@ -258,99 +420,8 @@ std::size_t EncodeUnsanitizedState(const State& s, std::span<uint8_t> data) {
     return 0;
   }
   Writer w{{data}};
-  w.Int(s.config_id, 8);
-  w.Int(s.boot_id, 8);
-  w.Int(s.epoch, 8);
-  w.Int(s.sample_time_us, 8);
-  w.Int(s.last_command_sequence, 8);
-  w.Int(s.clock_probe_time_us, 8);
-  w.Int(s.sequence, 8);
-  w.Int(s.build.revision, 8);
-  w.Int(static_cast<uint8_t>(s.build.program), 1);
-  w.Int(s.build.dirty ? 1 : 0, 1);
-  w.Int(s.flags, 4);
-  w.Int(s.motor_count, 1);
-  w.Int(s.sensor_count, 1);
-  w.Int(s.digital_input_count, 1);
-  w.Int(s.digital_output_count, 1);
-  w.Int(s.analog_input_count, 1);
-  w.Int(s.encoder_count, 1);
-  w.Int(s.pwm_output_count, 1);
-  w.Int(s.led_count, 1);
-  for (std::size_t i = 0; i < s.motor_count; ++i) {
-    const auto& m = s.motors[i];
-    w.Int(m.id, 2);
-    w.Int(m.valid ? 1 : 0, 1);
-    w.Real(m.position_rot);
-    w.Real(m.velocity_rps);
-    w.Millivolts(m.voltage);
-    w.Tenths(m.stator_current_a);
-    w.AgeUs(m.position_age_us);
-    w.AgeUs(m.velocity_age_us);
-    w.Int(m.fault_flags, 4);
-    w.Tenths(m.temperature_c);
-    w.Tenths(m.supply_current_a);
-  }
-  for (std::size_t i = 0; i < s.sensor_count; ++i) {
-    const auto& x = s.sensors[i];
-    w.Int(x.id, 2);
-    w.Int((x.valid ? 1u : 0u) | (x.detected ? 2u : 0u), 1);
-    w.Real(x.position_rot);
-    w.RealFloat(x.velocity_rps);
-    w.RealFloat(x.pitch_rot);
-    w.RealFloat(x.roll_rot);
-    w.AgeUs(x.position_age_us);
-    w.AgeUs(x.velocity_age_us);
-  }
-  for (std::size_t i = 0; i < s.digital_input_count; ++i) {
-    WriteDigitalSample(w, s.digital_inputs[i]);
-  }
-  for (std::size_t i = 0; i < s.digital_output_count; ++i) {
-    WriteDigitalSample(w, s.digital_outputs[i]);
-  }
-  for (std::size_t i = 0; i < s.analog_input_count; ++i) {
-    const auto& a = s.analog_inputs[i];
-    w.Int(a.id, 2);
-    w.Int(a.valid ? 1 : 0, 1);
-    w.Real(a.voltage);
-    w.AgeUs(a.age_us);
-  }
-  for (std::size_t i = 0; i < s.encoder_count; ++i) {
-    const auto& e = s.encoders[i];
-    w.Int(e.id, 2);
-    w.Int(e.valid ? 1 : 0, 1);
-    w.Real(e.position_rot);
-    w.Real(e.velocity_rps);
-    w.AgeUs(e.age_us);
-  }
-  for (std::size_t i = 0; i < s.pwm_output_count; ++i) {
-    const auto& p = s.pwm_outputs[i];
-    w.Int(p.id, 2);
-    w.Int(p.valid ? 1 : 0, 1);
-    w.RealFloat(p.output);
-  }
-  for (std::size_t i = 0; i < s.led_count; ++i) {
-    const auto& l = s.leds[i];
-    w.Int(l.id, 2);
-    w.Int(l.valid ? 1 : 0, 1);
-  }
-  w.Int(s.health.valid ? 1 : 0, 1);
-  w.Real(s.health.battery_v);
-  w.Int(s.health.brownout ? 1 : 0, 1);
-  w.Int(s.health.can_bus_count, 1);
-  w.Int(s.health.can_bus_index, 1);
-  const CanBusSample& bus = s.health.can_bus;
-  w.Int(static_cast<uint8_t>(bus.read_state), 1);
-  w.Float(bus.utilization_frac);
-  w.Int(bus.bus_off_count, 4);
-  w.Int(bus.transmit_buffer_full_count, 4);
-  w.Int(bus.receive_error_count, 1);
-  w.Int(bus.transmit_error_count, 1);
-  w.Int(bus.read_failure_count, 4);
-  w.Int(s.counters.rejected_command_count, 4);
-  w.Int(s.counters.neutralized_motor_count, 4);
-  w.Int(s.counters.apply_failure_count, 4);
-  w.Int(s.counters.device_reset_count, 4);
+  EncodeVisitor visitor{w};
+  VisitState(visitor, s);
   return w.ok ? w.pos : 0;
 }
 }  // namespace detail
@@ -362,135 +433,8 @@ std::size_t Encode(const State& s, std::span<uint8_t> data) {
 bool Decode(std::span<const uint8_t> data, State& out) {
   State s{};
   Reader r{{data}};
-  s.config_id = r.Int(8);
-  s.boot_id = r.Int(8);
-  s.epoch = r.Int(8);
-  s.sample_time_us = r.Int(8);
-  s.last_command_sequence = r.Int(8);
-  s.clock_probe_time_us = r.Int(8);
-  s.sequence = r.Int(8);
-  s.build.revision = r.Int(8);
-  const auto program = r.Int(1);
-  const auto dirty = r.Int(1);
-  if (program > static_cast<uint8_t>(kLastGatewayProgram) || dirty > 1) {
-    return false;
-  }
-  s.build.program = static_cast<GatewayProgram>(program);
-  s.build.dirty = dirty == 1;
-  s.flags = r.Int(4);
-  s.motor_count = r.Int(1);
-  s.sensor_count = r.Int(1);
-  s.digital_input_count = r.Int(1);
-  s.digital_output_count = r.Int(1);
-  s.analog_input_count = r.Int(1);
-  s.encoder_count = r.Int(1);
-  s.pwm_output_count = r.Int(1);
-  s.led_count = r.Int(1);
-  if (s.motor_count > kMaxMotors || s.sensor_count > kMaxSensors ||
-      s.digital_input_count > kMaxDigitalInputs ||
-      s.digital_output_count > kMaxDigitalOutputs ||
-      s.analog_input_count > kMaxAnalogInputs ||
-      s.encoder_count > kMaxEncoders || s.pwm_output_count > kMaxPwmOutputs ||
-      s.led_count > kMaxLeds) {
-    return false;
-  }
-  for (std::size_t i = 0; i < s.motor_count; ++i) {
-    auto& m = s.motors[i];
-    m.id = r.Int(2);
-    auto valid = r.Int(1);
-    if (valid > 1) return false;
-    m.valid = (valid == 1);
-    m.position_rot = r.Real();
-    m.velocity_rps = r.Real();
-    m.voltage = r.Millivolts();
-    m.stator_current_a = r.Tenths();
-    m.position_age_us = r.AgeUs();
-    m.velocity_age_us = r.AgeUs();
-    m.fault_flags = r.Int(4);
-    m.temperature_c = r.Tenths();
-    m.supply_current_a = r.Tenths();
-  }
-  for (std::size_t i = 0; i < s.sensor_count; ++i) {
-    auto& x = s.sensors[i];
-    x.id = r.Int(2);
-    auto flags = r.Int(1);
-    if (flags > 3) return false;
-    x.valid = (flags & 1u) != 0;
-    x.detected = (flags & 2u) != 0;
-    x.position_rot = r.Real();
-    x.velocity_rps = r.Float();
-    x.pitch_rot = r.Float();
-    x.roll_rot = r.Float();
-    x.position_age_us = r.AgeUs();
-    x.velocity_age_us = r.AgeUs();
-  }
-  for (std::size_t i = 0; i < s.digital_input_count; ++i) {
-    if (!ReadDigitalSample(r, s.digital_inputs[i])) return false;
-  }
-  for (std::size_t i = 0; i < s.digital_output_count; ++i) {
-    if (!ReadDigitalSample(r, s.digital_outputs[i])) return false;
-  }
-  for (std::size_t i = 0; i < s.analog_input_count; ++i) {
-    auto& a = s.analog_inputs[i];
-    a.id = r.Int(2);
-    auto valid = r.Int(1);
-    if (valid > 1) return false;
-    a.valid = (valid == 1);
-    a.voltage = r.Real();
-    a.age_us = r.AgeUs();
-  }
-  for (std::size_t i = 0; i < s.encoder_count; ++i) {
-    auto& e = s.encoders[i];
-    e.id = r.Int(2);
-    auto valid = r.Int(1);
-    if (valid > 1) return false;
-    e.valid = (valid == 1);
-    e.position_rot = r.Real();
-    e.velocity_rps = r.Real();
-    e.age_us = r.AgeUs();
-  }
-  for (std::size_t i = 0; i < s.pwm_output_count; ++i) {
-    auto& p = s.pwm_outputs[i];
-    p.id = r.Int(2);
-    auto valid = r.Int(1);
-    if (valid > 1) return false;
-    p.valid = (valid == 1);
-    p.output = r.Float();
-  }
-  for (std::size_t i = 0; i < s.led_count; ++i) {
-    auto& l = s.leds[i];
-    l.id = r.Int(2);
-    auto valid = r.Int(1);
-    if (valid > 1) return false;
-    l.valid = (valid == 1);
-  }
-  const auto health_valid = r.Int(1);
-  s.health.battery_v = r.Real();
-  const auto brownout = r.Int(1);
-  const auto bus_count = r.Int(1);
-  const auto bus_index = r.Int(1);
-  const auto read_state = r.Int(1);
-  CanBusSample& bus = s.health.can_bus;
-  bus.utilization_frac = r.Float();
-  bus.bus_off_count = r.Int(4);
-  bus.transmit_buffer_full_count = r.Int(4);
-  bus.receive_error_count = r.Int(1);
-  bus.transmit_error_count = r.Int(1);
-  bus.read_failure_count = r.Int(4);
-  if (health_valid > 1 || brownout > 1 || bus_count > kMaxCanBuses ||
-      bus_index >= std::max<uint64_t>(bus_count, 1) ||
-      read_state > static_cast<uint8_t>(kLastCanBusReadState)) {
-    return false;
-  }
-  s.health.valid = health_valid == 1;
-  s.health.brownout = brownout == 1;
-  s.health.can_bus_count = static_cast<uint8_t>(bus_count);
-  s.health.can_bus_index = static_cast<uint8_t>(bus_index);
-  bus.read_state = static_cast<CanBusReadState>(read_state);
-  s.counters.rejected_command_count = r.Int(4);
-  s.counters.neutralized_motor_count = r.Int(4);
-  s.counters.apply_failure_count = r.Int(4);
-  s.counters.device_reset_count = r.Int(4);
+  DecodeVisitor visitor{r};
+  VisitState(visitor, s);
   if (!r.Done()) return false;
   out = s;
   return true;

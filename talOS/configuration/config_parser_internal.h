@@ -95,8 +95,6 @@ T ReadRequired(const toml::table& tbl, const char* key,
 
 // Primitives, structural checks, and shared file validators
 // (parse_primitives.cc).
-void CheckAllowedKeys(const toml::table& tbl, std::string_view context,
-                      std::initializer_list<std::string_view> allowed);
 std::string ReadNonEmpty(const toml::table& tbl, const char* key,
                          std::string def, std::string_view table_name);
 std::string ReadNonEmptyString(const toml::table& tbl, const char* key,
@@ -130,6 +128,120 @@ const toml::table* OptionalTable(const toml::table& parent,
 const toml::array* OptionalArray(const toml::table& parent,
                                  std::string_view key,
                                  std::string_view error_message);
+
+// Reads keys from a TOML table while recording every accessed key so Finish()
+// rejects any unknown/unvisited key without hand-maintained allowlists.
+class TableReader {
+ public:
+  // Context-style error on Finish(): "<context> unknown key '<key>'".
+  TableReader(const toml::table& tbl, std::string_view context)
+      : tbl_(tbl), context_(context) {}
+
+  // Device-style error on Finish():
+  // "unknown <kind> key '<key>' for <name>[ in <source_path>]".
+  static TableReader ForDevice(const toml::table& tbl, std::string_view kind,
+                               std::string_view name) {
+    TableReader r(tbl, name);
+    r.device_kind_ = kind;
+    return r;
+  }
+
+  const toml::table& table() const noexcept { return tbl_; }
+
+  // Marks `key` as known without reading it (e.g. for deferred sub-tables).
+  void MarkVisited(std::string_view key) { (void)Get(key); }
+
+  const toml::node* Get(std::string_view key) {
+    const auto* node = tbl_.get(key);
+    if (node != nullptr) visited_.push_back(node);
+    return node;
+  }
+
+  bool Has(std::string_view key) { return Get(key) != nullptr; }
+
+  template <typename T>
+  T Opt(std::string_view key, T def) {
+    MarkVisited(key);
+    return Read<T>(tbl_, key, std::move(def));
+  }
+
+  template <typename T>
+  T Req(const char* key) {
+    MarkVisited(key);
+    return ReadRequired<T>(tbl_, key, std::string(context_));
+  }
+
+  std::string OptNonEmpty(const char* key, std::string def,
+                          std::string_view table_label = {}) {
+    MarkVisited(key);
+    return ReadNonEmpty(tbl_, key, std::move(def),
+                        table_label.empty() ? context_ : table_label);
+  }
+  std::string ReqNonEmpty(const char* key) {
+    MarkVisited(key);
+    return ReadNonEmptyString(tbl_, key, context_);
+  }
+  double ReqFinite(const char* key) {
+    MarkVisited(key);
+    return ReadFinite(tbl_, key, context_);
+  }
+  std::optional<double> OptFinite(const char* key) {
+    MarkVisited(key);
+    return ReadOptionalFinite(tbl_, key, context_);
+  }
+  double Positive(const char* key, std::optional<double> def = std::nullopt) {
+    MarkVisited(key);
+    return ReadPositive(tbl_, key, context_, def);
+  }
+  std::optional<double> OptPositive(const char* key) {
+    MarkVisited(key);
+    return ReadOptionalPositive(tbl_, key, context_);
+  }
+  double NonNegative(const char* key, double def) {
+    MarkVisited(key);
+    return ReadNonNegative(tbl_, key, def, context_);
+  }
+  double InRange(const char* key, double min_value, double max_value,
+                 bool min_inclusive, bool max_inclusive, double def,
+                 std::string_view range_desc) {
+    MarkVisited(key);
+    return ReadInRange(tbl_, key, min_value, max_value, min_inclusive,
+                       max_inclusive, def, context_, range_desc);
+  }
+  std::int64_t BoundedInt(const char* key, std::int64_t min_value,
+                          std::int64_t max_value,
+                          std::string_view field_label) {
+    MarkVisited(key);
+    return ReadBoundedInt(tbl_, key, min_value, max_value, field_label);
+  }
+  std::int64_t PositiveInt(const char* key, std::int64_t def) {
+    MarkVisited(key);
+    return ReadPositiveInt(tbl_, key, def, context_);
+  }
+  std::optional<std::uint64_t> OptSeed(std::string_view field_label) {
+    MarkVisited("seed");
+    return ReadNonNegativeSeed(tbl_, field_label);
+  }
+  const toml::table* OptTable(std::string_view key, std::string_view label) {
+    MarkVisited(key);
+    return OptionalTable(tbl_, key, label);
+  }
+  const toml::array* OptArray(std::string_view key,
+                              std::string_view error_message) {
+    MarkVisited(key);
+    return OptionalArray(tbl_, key, error_message);
+  }
+
+  // Rejects any key present in `tbl_` that was never accessed through this
+  // reader.
+  void Finish() const;
+
+ private:
+  const toml::table& tbl_;
+  std::string_view context_;
+  std::string_view device_kind_;
+  std::vector<const toml::node*> visited_;
+};
 void ClaimSimMotor(const MotorMasters& motor_masters,
                    std::unordered_set<std::string>& seen_motors,
                    const std::string& name, std::string_view role,

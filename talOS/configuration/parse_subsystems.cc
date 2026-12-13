@@ -27,10 +27,11 @@ constexpr int64_t kFullCircleDeg = 360;
 constexpr int64_t kCompassStepDeg = 45;
 constexpr std::size_t kDoubleBufferBytes = 32;
 
-uint16_t ReadPort(const toml::table& tbl, const char* key, uint16_t def,
+uint16_t ReadPort(TableReader& r, const char* key, uint16_t def,
                   std::string_view table_name) {
-  if (!tbl.contains(key)) return def;
-  const auto v = tbl[key].value_exact<int64_t>();
+  const auto* node = r.Get(key);
+  if (node == nullptr) return def;
+  const auto v = node->value_exact<int64_t>();
   if (!v || *v < 1 || *v > kMaxUdpPort) {
     throw std::invalid_argument(std::string(table_name) + " field '" + key +
                                 "' must be a port in [1, 65535]");
@@ -38,20 +39,21 @@ uint16_t ReadPort(const toml::table& tbl, const char* key, uint16_t def,
   return static_cast<uint16_t>(*v);
 }
 
-double ReadNumberField(const toml::table& tbl, const char* key,
+double ReadNumberField(TableReader& r, const char* key,
                        const std::string& field_label) {
-  const auto& node = tbl[key];
-  if (!node.is_floating_point() && !node.is_integer()) {
+  const auto* node = r.Get(key);
+  if (node == nullptr || (!node->is_floating_point() && !node->is_integer())) {
     throw std::invalid_argument(field_label + " must be a number");
   }
-  return node.is_floating_point()
-             ? node.as_floating_point()->get()
-             : static_cast<double>(node.as_integer()->get());
+  return node->is_floating_point()
+             ? node->as_floating_point()->get()
+             : static_cast<double>(node->as_integer()->get());
 }
 
-int ReadTeleopButton(const toml::table& tbl, const char* key,
+int ReadTeleopButton(TableReader& r, const char* key,
                      const std::string& field_label) {
-  if (const auto* text = tbl[key].as_string()) {
+  if (const auto* node = r.Get(key); node != nullptr && node->is_string()) {
+    const auto* text = node->as_string();
     if (const auto id = ParseXboxButtonName(text->get())) {
       return *id;
     }
@@ -60,12 +62,13 @@ int ReadTeleopButton(const toml::table& tbl, const char* key,
         "' (valid: " + std::string{kXboxButtonNamesList} + ")");
   }
   const auto max_btn = static_cast<int64_t>(driver_station::kMaxButtons);
-  return static_cast<int>(ReadBoundedInt(tbl, key, 1, max_btn, field_label));
+  return static_cast<int>(r.BoundedInt(key, 1, max_btn, field_label));
 }
 
-int ReadTeleopAxis(const toml::table& tbl, const char* key,
+int ReadTeleopAxis(TableReader& r, const char* key,
                    const std::string& field_label) {
-  if (const auto* text = tbl[key].as_string()) {
+  if (const auto* node = r.Get(key); node != nullptr && node->is_string()) {
+    const auto* text = node->as_string();
     if (const auto index = ParseXboxAxisName(text->get())) {
       return *index;
     }
@@ -74,7 +77,7 @@ int ReadTeleopAxis(const toml::table& tbl, const char* key,
         "' (valid: " + std::string{kXboxAxisNamesList} + ")");
   }
   const auto max_axis = static_cast<int64_t>(driver_station::kMaxAxes - 1);
-  return static_cast<int>(ReadBoundedInt(tbl, key, 0, max_axis, field_label));
+  return static_cast<int>(r.BoundedInt(key, 0, max_axis, field_label));
 }
 
 // Applies a [targets] table over `policy`: each listed mode is replaced. Keys
@@ -155,10 +158,12 @@ std::vector<TeleopBinding> ParseTeleop(const toml::table& sub_tbl,
   const std::string teleop_ctx = "[subsystems." + sub_name + ".teleop]";
   const auto* teleop_tbl = OptionalTable(sub_tbl, "teleop", teleop_ctx);
   if (teleop_tbl == nullptr) return result;
-  CheckAllowedKeys(*teleop_tbl, teleop_ctx, {"bindings", "defaults"});
-  const auto* bindings = OptionalArray(
-      *teleop_tbl, "bindings",
+  TableReader teleop_reader(*teleop_tbl, teleop_ctx);
+  teleop_reader.MarkVisited("defaults");
+  const auto* bindings = teleop_reader.OptArray(
+      "bindings",
       "[subsystems." + sub_name + ".teleop.bindings] must be an array");
+  teleop_reader.Finish();
   if (bindings == nullptr) return result;
 
   for (std::size_t i = 0; i < bindings->size(); ++i) {
@@ -169,14 +174,10 @@ std::vector<TeleopBinding> ParseTeleop(const toml::table& sub_tbl,
     if (entry == nullptr) {
       throw std::invalid_argument(entry_where + " must be a table");
     }
-    CheckAllowedKeys(
-        *entry, entry_where,
-        {"button", "axis", "port", "pov", "pov_index", "on_toggle",
-         "while_held", "on_press", "field", "scale", "deadband_frac",
-         "threshold", "radio_group", "modifier_button"});
-    const bool has_button = entry->contains("button");
-    const bool has_axis = entry->contains("axis");
-    const bool has_pov = entry->contains("pov");
+    TableReader br(*entry, entry_where);
+    const bool has_button = br.Has("button");
+    const bool has_axis = br.Has("axis");
+    const bool has_pov = br.Has("pov");
     if (static_cast<int>(has_button) + static_cast<int>(has_axis) +
             static_cast<int>(has_pov) !=
         1) {
@@ -185,23 +186,23 @@ std::vector<TeleopBinding> ParseTeleop(const toml::table& sub_tbl,
           ": binding must specify exactly one of button/axis/pov");
     }
     TeleopBinding b;
-    if (entry->contains("pov_index") && !has_pov) {
+    if (br.Has("pov_index") && !has_pov) {
       throw std::invalid_argument(entry_where + ".pov_index requires 'pov'");
     }
-    const bool has_threshold = entry->contains("threshold");
+    const bool has_threshold = br.Has("threshold");
     if (has_threshold && !has_axis) {
       throw std::invalid_argument(entry_where + ".threshold requires 'axis'");
     }
     if (has_pov) {
-      const auto angle = (*entry)["pov"].value_exact<int64_t>();
+      const auto angle = br.Get("pov")->value_exact<int64_t>();
       if (!angle || *angle < 0 || *angle >= kFullCircleDeg ||
           *angle % kCompassStepDeg != 0) {
         throw std::invalid_argument(entry_where +
                                     ".pov must be a compass angle");
       }
       b.pov = static_cast<int>(*angle);
-      if (entry->contains("pov_index")) {
-        const auto index = (*entry)["pov_index"].value_exact<int64_t>();
+      if (const auto* pov_idx = br.Get("pov_index")) {
+        const auto index = pov_idx->value_exact<int64_t>();
         if (!index || *index < 0 ||
             *index >= static_cast<int64_t>(driver_station::kMaxPovs)) {
           throw std::invalid_argument(entry_where + ".pov_index out of range");
@@ -209,17 +210,16 @@ std::vector<TeleopBinding> ParseTeleop(const toml::table& sub_tbl,
         b.pov_index = static_cast<int>(*index);
       }
     }
-    if (entry->contains("port")) {
-      b.port = static_cast<int>(ReadBoundedInt(
-          *entry, "port", 0,
-          static_cast<int64_t>(driver_station::kMaxJoysticks - 1),
+    if (br.Has("port")) {
+      b.port = static_cast<int>(br.BoundedInt(
+          "port", 0, static_cast<int64_t>(driver_station::kMaxJoysticks - 1),
           entry_where + ".port"));
     }
     if (has_axis) {
-      b.axis = ReadTeleopAxis(*entry, "axis", entry_where + ".axis");
+      b.axis = ReadTeleopAxis(br, "axis", entry_where + ".axis");
       if (has_threshold) {
         const double t =
-            ReadNumberField(*entry, "threshold", entry_where + ".threshold");
+            ReadNumberField(br, "threshold", entry_where + ".threshold");
         // Negated range check refuses NaN and +/-Inf as well.
         if (!(t >= -1.0 && t <= 1.0) || t == 0.0) {
           throw std::invalid_argument(
@@ -232,22 +232,22 @@ std::vector<TeleopBinding> ParseTeleop(const toml::table& sub_tbl,
     const bool is_digital = has_button || has_pov || has_threshold;
     if (is_digital) {
       for (const char* forbidden : {"field", "scale", "deadband_frac"}) {
-        if (entry->contains(forbidden)) {
+        if (br.Has(forbidden)) {
           throw std::invalid_argument(
               entry_where +
               " button/trigger binding cannot have proportional axis keys");
         }
       }
       if (has_button) {
-        b.button = ReadTeleopButton(*entry, "button", entry_where + ".button");
+        b.button = ReadTeleopButton(br, "button", entry_where + ".button");
       }
-      if (entry->contains("modifier_button")) {
-        b.modifier_button = ReadTeleopButton(*entry, "modifier_button",
+      if (br.Has("modifier_button")) {
+        b.modifier_button = ReadTeleopButton(br, "modifier_button",
                                              entry_where + ".modifier_button");
       }
-      const bool has_while_held = entry->contains("while_held");
-      const bool has_on_toggle = entry->contains("on_toggle");
-      const bool has_on_press = entry->contains("on_press");
+      const bool has_while_held = br.Has("while_held");
+      const bool has_on_toggle = br.Has("on_toggle");
+      const bool has_on_press = br.Has("on_press");
       if (static_cast<int>(has_while_held) + static_cast<int>(has_on_toggle) +
               static_cast<int>(has_on_press) !=
           1) {
@@ -255,12 +255,12 @@ std::vector<TeleopBinding> ParseTeleop(const toml::table& sub_tbl,
             entry_where +
             " requires exactly one of while_held/on_toggle/on_press");
       }
-      if (entry->contains("radio_group")) {
+      if (const auto* rg_node = br.Get("radio_group")) {
         if (!has_on_toggle) {
           throw std::invalid_argument(entry_where +
                                       ".radio_group requires 'on_toggle'");
         }
-        const auto rg = (*entry)["radio_group"].value_exact<std::string>();
+        const auto rg = rg_node->value_exact<std::string>();
         if (!rg) {
           throw std::invalid_argument(entry_where +
                                       ".radio_group must be a string");
@@ -278,7 +278,7 @@ std::vector<TeleopBinding> ParseTeleop(const toml::table& sub_tbl,
       auto& assignments = has_on_toggle  ? b.on_toggle
                           : has_on_press ? b.on_press
                                          : b.while_held;
-      const auto* wh = (*entry)[action].as_table();
+      const auto* wh = br.Get(action)->as_table();
       if (wh == nullptr || wh->empty()) {
         throw std::invalid_argument(entry_where + "." + action +
                                     " must be a non-empty table");
@@ -287,32 +287,33 @@ std::vector<TeleopBinding> ParseTeleop(const toml::table& sub_tbl,
     } else {
       for (const char* forbidden : {"while_held", "on_toggle", "on_press",
                                     "radio_group", "modifier_button"}) {
-        if (entry->contains(forbidden)) {
+        if (br.Has(forbidden)) {
           throw std::invalid_argument(
               entry_where +
               " proportional axis binding cannot have digital action keys");
         }
       }
-      if (!entry->contains("field")) {
+      const auto* field_node = br.Get("field");
+      if (field_node == nullptr) {
         throw std::invalid_argument(entry_where +
                                     " axis binding missing 'field'");
       }
-      const auto f = (*entry)["field"].value<std::string_view>();
+      const auto f = field_node->value<std::string_view>();
       if (!f || f->empty()) {
         throw std::invalid_argument(entry_where +
                                     ".field must be a non-empty string");
       }
       b.field = std::string(*f);
-      if (!entry->contains("scale")) {
+      if (!br.Has("scale")) {
         throw std::invalid_argument(entry_where +
                                     " axis binding missing 'scale'");
       }
-      b.scale = ReadNumberField(*entry, "scale", entry_where + ".scale");
+      b.scale = ReadNumberField(br, "scale", entry_where + ".scale");
       if (!std::isfinite(b.scale)) {
         throw std::invalid_argument(entry_where + ".scale must be finite");
       }
-      if (entry->contains("deadband_frac")) {
-        const double d = ReadNumberField(*entry, "deadband_frac",
+      if (br.Has("deadband_frac")) {
+        const double d = ReadNumberField(br, "deadband_frac",
                                          entry_where + ".deadband_frac");
         // Negated, so NaN is refused too.
         if (!(d >= kTeleopMinDeadbandFrac && d < 1.0)) {
@@ -334,6 +335,7 @@ std::vector<TeleopBinding> ParseTeleop(const toml::table& sub_tbl,
         b.deadband_frac = d;
       }
     }
+    br.Finish();
     result.push_back(std::move(b));
   }
   return result;
@@ -346,20 +348,14 @@ void ParseRobotSection(const toml::table& root, RobotConfig& result) {
   if (robot == nullptr) return;
 
   auto& hw = result.hardware;
-  CheckAllowedKeys(
-      *robot, "[robot]",
-      {"name", "period_us", "command_timeout_us", "status_hz", "commissioned",
-       "require_target_coverage", "simulation_only", "controller_address",
-       "local_address", "controller_port", "local_port", "log_keep_sessions",
-       "log_max_bytes", "max_restarts", "hardware_node", "sim_gateway",
-       "targets"});
+  TableReader r(*robot, "[robot]");
   for (const char* key : {"name", "hardware_node", "sim_gateway"}) {
-    if (robot->contains(key)) {
-      ReadNonEmpty(*robot, key, "", "[robot]");
+    if (r.Has(key)) {
+      r.OptNonEmpty(key, "");
     }
   }
-  if (robot->contains("max_restarts")) {
-    const auto max_restarts = (*robot)["max_restarts"].value_exact<int64_t>();
+  if (const auto* mr = r.Get("max_restarts")) {
+    const auto max_restarts = mr->value_exact<int64_t>();
     if (!max_restarts || *max_restarts < 1 ||
         *max_restarts > std::numeric_limits<int>::max()) {
       throw std::invalid_argument(
@@ -367,24 +363,23 @@ void ParseRobotSection(const toml::table& root, RobotConfig& result) {
           "0 disables restarts)");
     }
   }
-  hw.period_us = Read(*robot, "period_us", hw.period_us);
+  hw.period_us = r.Opt("period_us", hw.period_us);
   if (hw.period_us == 0) {
     throw std::invalid_argument(
         "[robot] field 'period_us' must be a positive integer");
   }
-  hw.command_timeout_us =
-      Read(*robot, "command_timeout_us", hw.command_timeout_us);
+  hw.command_timeout_us = r.Opt("command_timeout_us", hw.command_timeout_us);
   if (hw.command_timeout_us == 0) {
     throw std::invalid_argument(
         "[robot] field 'command_timeout_us' must be a positive integer");
   }
-  hw.status_hz = ReadPositive(*robot, "status_hz", "[robot]", hw.status_hz);
-  hw.commissioned = Read(*robot, "commissioned", hw.commissioned);
+  hw.status_hz = r.Positive("status_hz", hw.status_hz);
+  hw.commissioned = r.Opt("commissioned", hw.commissioned);
   // A commissioned robot drives hardware, so a mode its policy lists with
   // no producer would lose that mode on the field: it requires coverage,
   // and refuses a config that turns it off.
-  if (hw.commissioned && robot->contains("require_target_coverage") &&
-      !Read(*robot, "require_target_coverage", true)) {
+  if (hw.commissioned && r.Has("require_target_coverage") &&
+      !r.Opt("require_target_coverage", true)) {
     throw std::invalid_argument(
         "[robot] commissioned = true requires target coverage, but "
         "require_target_coverage = false; remove the key or set it to "
@@ -392,19 +387,18 @@ void ParseRobotSection(const toml::table& root, RobotConfig& result) {
         "in its [targets]");
   }
   result.require_target_coverage =
-      Read(*robot, "require_target_coverage", hw.commissioned);
-  result.simulation_only =
-      Read(*robot, "simulation_only", result.simulation_only);
-  result.controller_address = ReadNonEmpty(
-      *robot, "controller_address", result.controller_address, "[robot]");
+      r.Opt("require_target_coverage", hw.commissioned);
+  result.simulation_only = r.Opt("simulation_only", result.simulation_only);
+  result.controller_address =
+      r.OptNonEmpty("controller_address", result.controller_address);
   if (!IsIpv4Address(result.controller_address)) {
     throw std::invalid_argument(
         "[robot] field 'controller_address' must be an IPv4 address such "
         "as \"10.56.87.2\", not '" +
         result.controller_address + "': the bridge resolves no hostname");
   }
-  if (robot->contains("local_address")) {
-    result.local_address = ReadNonEmpty(*robot, "local_address", "", "[robot]");
+  if (r.Has("local_address")) {
+    result.local_address = r.OptNonEmpty("local_address", "");
     if (!IsIpv4Address(result.local_address)) {
       throw std::invalid_argument(
           "[robot] field 'local_address' must be an IPv4 address such as "
@@ -413,61 +407,56 @@ void ParseRobotSection(const toml::table& root, RobotConfig& result) {
     }
   }
   result.controller_port =
-      ReadPort(*robot, "controller_port", result.controller_port, "[robot]");
-  result.local_port =
-      ReadPort(*robot, "local_port", result.local_port, "[robot]");
-  result.log_keep_sessions = ReadPositiveInt(
-      *robot, "log_keep_sessions", result.log_keep_sessions, "[robot]");
-  result.log_max_bytes =
-      ReadPositiveInt(*robot, "log_max_bytes", result.log_max_bytes, "[robot]");
-  if (const auto* targets =
-          OptionalTable(*robot, "targets", "[robot.targets]")) {
+      ReadPort(r, "controller_port", result.controller_port, "[robot]");
+  result.local_port = ReadPort(r, "local_port", result.local_port, "[robot]");
+  result.log_keep_sessions =
+      r.PositiveInt("log_keep_sessions", result.log_keep_sessions);
+  result.log_max_bytes = r.PositiveInt("log_max_bytes", result.log_max_bytes);
+  if (const auto* targets = r.OptTable("targets", "[robot.targets]")) {
     ApplyTargetPolicy(*targets, result.targets, "[robot.targets]");
   }
+  r.Finish();
 }
 
 void ParseStudioSection(const toml::table& root, RobotConfig& result) {
   const auto* studio = OptionalTable(root, "studio", "[studio]");
   if (studio == nullptr) return;
-  CheckAllowedKeys(
-      *studio, "[studio]",
-      {"bridge", "webroot", "http_port", "topic", "pose_topic", "max_clients",
-       "dashboard", "field_glb", "robot_glb", "allow_disabled_writes"});
+  TableReader r(*studio, "[studio]");
   auto& s = result.studio;
-  s.bridge = ReadNonEmpty(*studio, "bridge", s.bridge, "[studio]");
-  s.webroot = ReadNonEmpty(*studio, "webroot", s.webroot, "[studio]");
-  s.http_port = ReadPort(*studio, "http_port", s.http_port, "[studio]");
-  if (studio->contains("max_clients")) {
-    s.max_clients = static_cast<uint16_t>(
-        ReadBoundedInt(*studio, "max_clients", 1, kMaxStudioClients,
-                       "[studio] field 'max_clients'"));
+  s.bridge = r.OptNonEmpty("bridge", s.bridge);
+  s.webroot = r.OptNonEmpty("webroot", s.webroot);
+  s.http_port = ReadPort(r, "http_port", s.http_port, "[studio]");
+  if (r.Has("max_clients")) {
+    s.max_clients = static_cast<uint16_t>(r.BoundedInt(
+        "max_clients", 1, kMaxStudioClients, "[studio] field 'max_clients'"));
   }
-  if (studio->contains("topic")) {
-    s.topic = ReadNonEmpty(*studio, "topic", "", "[studio]");
+  if (r.Has("topic")) {
+    s.topic = r.OptNonEmpty("topic", "");
   }
-  if (studio->contains("pose_topic")) {
-    s.pose_topic = ReadNonEmpty(*studio, "pose_topic", "", "[studio]");
+  if (r.Has("pose_topic")) {
+    s.pose_topic = r.OptNonEmpty("pose_topic", "");
   }
-  if (studio->contains("dashboard")) {
-    s.dashboard = ReadNonEmpty(*studio, "dashboard", "", "[studio]");
+  if (r.Has("dashboard")) {
+    s.dashboard = r.OptNonEmpty("dashboard", "");
     RequireStudioDashboard("config", s.dashboard);
   }
-  if (studio->contains("field_glb")) {
-    s.field_glb = ReadNonEmpty(*studio, "field_glb", "", "[studio]");
+  if (r.Has("field_glb")) {
+    s.field_glb = r.OptNonEmpty("field_glb", "");
     CheckNoNulByte(s.field_glb, "[studio] field 'field_glb'");
   }
-  if (studio->contains("robot_glb")) {
-    s.robot_glb = ReadNonEmpty(*studio, "robot_glb", "", "[studio]");
+  if (r.Has("robot_glb")) {
+    s.robot_glb = r.OptNonEmpty("robot_glb", "");
     CheckNoNulByte(s.robot_glb, "[studio] field 'robot_glb'");
   }
-  if (studio->contains("allow_disabled_writes")) {
-    const auto allow = (*studio)["allow_disabled_writes"].value_exact<bool>();
+  if (const auto* node = r.Get("allow_disabled_writes")) {
+    const auto allow = node->value_exact<bool>();
     if (!allow) {
       throw std::invalid_argument(
           "[studio] field 'allow_disabled_writes' must be a boolean");
     }
     s.allow_disabled_writes = *allow;
   }
+  r.Finish();
 }
 
 void ParseSubsystemsSection(const toml::table& subsystems_tbl,

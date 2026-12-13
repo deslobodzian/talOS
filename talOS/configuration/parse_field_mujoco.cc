@@ -32,10 +32,10 @@ constexpr std::array<std::string_view, 3> kStartPoseKeys = {"x_m", "y_m",
                                                             "yaw_rad"};
 
 void CheckModelFileArray(
-    const toml::table& mujoco, const char* key, const std::string& table,
+    TableReader& r, const char* key, const std::string& table,
     const std::function<void(const toml::node&, const std::string&)>& check) {
-  const auto* files = OptionalArray(
-      mujoco, key, table + key + " must be an array of string paths");
+  const auto* files =
+      r.OptArray(key, table + key + " must be an array of string paths");
   if (files == nullptr) return;
   for (std::size_t i = 0; i < files->size(); ++i) {
     check(*files->get(i), std::string(key) + "[" + std::to_string(i) + "]");
@@ -87,9 +87,7 @@ void CheckSimulationMujoco(const toml::table& mujoco, const std::string& where,
                            bool check_relative) {
   const std::string ctx = where + ": [simulation.mujoco]";
   const std::string table = ctx + " ";
-  CheckAllowedKeys(mujoco, ctx,
-                   {"robot_model", "robot_model_files", "field_model",
-                    "field_model_files", "seed", "sleeping", "vision"});
+  TableReader r(mujoco, ctx);
   const auto check_rel_path = [&](const std::string& path,
                                   const std::string& key,
                                   const std::string& prefix) {
@@ -116,11 +114,11 @@ void CheckSimulationMujoco(const toml::table& mujoco, const std::string& where,
     }
     check_rel_path(*path, key, table);
   };
-  if (const auto* model = mujoco.get("robot_model")) {
+  if (const auto* model = r.Get("robot_model")) {
     check_path(*model, "robot_model");
   }
-  CheckModelFileArray(mujoco, "robot_model_files", table, check_path);
-  if (const auto* field = mujoco.get("field_model")) {
+  CheckModelFileArray(r, "robot_model_files", table, check_path);
+  if (const auto* field = r.Get("field_model")) {
     const auto value = field->value_exact<std::string>();
     if (!value) {
       throw std::invalid_argument(table + "field_model must be a string path");
@@ -129,19 +127,19 @@ void CheckSimulationMujoco(const toml::table& mujoco, const std::string& where,
       check_rel_path(*value, "field_model", table);
     }
   }
-  CheckModelFileArray(mujoco, "field_model_files", table, check_path);
-  (void)ReadNonNegativeSeed(mujoco, table + "seed");
-  if (const auto* sleeping = mujoco.get("sleeping");
+  CheckModelFileArray(r, "field_model_files", table, check_path);
+  (void)r.OptSeed(table + "seed");
+  if (const auto* sleeping = r.Get("sleeping");
       sleeping != nullptr && !sleeping->is_boolean()) {
     throw std::invalid_argument(table + "sleeping must be true or false");
   }
   const std::string vision_ctx = where + ": [simulation.mujoco.vision]";
-  const auto* vision = OptionalTable(mujoco, "vision", vision_ctx);
+  const auto* vision = r.OptTable("vision", vision_ctx);
+  r.Finish();
   if (vision == nullptr) return;
   const std::string vision_table = vision_ctx + " ";
-  CheckAllowedKeys(*vision, vision_ctx,
-                   {"field_layout", "tag_size_m", "cameras"});
-  if (const auto* layout_node = vision->get("field_layout")) {
+  TableReader vr(*vision, vision_ctx);
+  if (const auto* layout_node = vr.Get("field_layout")) {
     const auto layout = layout_node->value_exact<std::string>();
     if (!layout || layout->empty()) {
       throw std::invalid_argument(
@@ -154,15 +152,15 @@ void CheckSimulationMujoco(const toml::table& mujoco, const std::string& where,
                                   *layout + "'");
     }
   }
-  if (const auto* tag_size = vision->get("tag_size_m")) {
+  if (const auto* tag_size = vr.Get("tag_size_m")) {
     const auto value = tag_size->value<double>();
     if (!value || !std::isfinite(*value) || !(*value > 0.0)) {
       throw std::invalid_argument(vision_table +
                                   "tag_size_m must be a finite number above 0");
     }
   }
-  if (const auto* cameras = OptionalArray(
-          *vision, "cameras",
+  if (const auto* cameras = vr.OptArray(
+          "cameras",
           vision_table + "cameras must be an array of subsystem names")) {
     std::unordered_set<std::string> seen;
     for (std::size_t i = 0; i < cameras->size(); ++i) {
@@ -182,6 +180,7 @@ void CheckSimulationMujoco(const toml::table& mujoco, const std::string& where,
       }
     }
   }
+  vr.Finish();
 }
 
 }  // namespace
@@ -196,17 +195,19 @@ bool CheckSimulationStartPose(const toml::table& document,
     throw std::invalid_argument(ctx +
                                 " must be a table of x_m, y_m and yaw_rad");
   }
-  CheckAllowedKeys(*pose, ctx, {"x_m", "y_m", "yaw_rad"});
+  TableReader r(*pose, ctx);
   for (const std::string_view key : kStartPoseKeys) {
-    const auto value = (*pose)[key].value<double>();
+    const auto* node = r.Get(key);
+    const auto value = node ? node->value<double>() : std::nullopt;
     if (!value || !std::isfinite(*value)) {
       throw std::invalid_argument(
           ctx + " " + std::string(key) + " must be a finite number" +
-          (pose->contains(key) ? std::string()
-                               : " (a file that sets the start pose "
-                                 "sets x_m, y_m and yaw_rad)"));
+          (node != nullptr ? std::string()
+                           : " (a file that sets the start pose "
+                             "sets x_m, y_m and yaw_rad)"));
     }
   }
+  r.Finish();
   return true;
 }
 
@@ -215,19 +216,22 @@ std::optional<FieldConfig> CheckField(const toml::table& document,
   const auto* field = document["field"].as_table();
   if (field == nullptr) return std::nullopt;
   const std::string ctx = where + ": [field]";
-  CheckAllowedKeys(*field, ctx, {"length_m", "width_m"});
+  TableReader r(*field, ctx);
   const auto read = [&](std::string_view key) {
-    const auto value = (*field)[key].value<double>();
+    const auto* node = r.Get(key);
+    const auto value = node ? node->value<double>() : std::nullopt;
     if (!value || !std::isfinite(*value) || !(*value > 0.0)) {
       throw std::invalid_argument(
           ctx + " " + std::string(key) + " must be a finite number above 0" +
-          (field->contains(key) ? std::string()
-                                : " (a file that sets [field] sets length_m "
-                                  "and width_m)"));
+          (node != nullptr ? std::string()
+                           : " (a file that sets [field] sets length_m "
+                             "and width_m)"));
     }
     return *value;
   };
-  return FieldConfig{.length_m = read("length_m"), .width_m = read("width_m")};
+  FieldConfig out{.length_m = read("length_m"), .width_m = read("width_m")};
+  r.Finish();
+  return out;
 }
 
 void CheckStartPoseOnFloor(const toml::table& tbl, const std::string& where) {

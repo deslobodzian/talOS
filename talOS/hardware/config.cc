@@ -15,6 +15,7 @@
 #include <utility>
 
 #include "../driver_station/driver_station.h"
+#include "config_visit.h"
 
 namespace talos::hardware {
 namespace {
@@ -84,18 +85,25 @@ using PinOwner = std::pair<std::string_view, std::string_view>;
   throw std::invalid_argument(why);
 }
 
-struct Hash {
-  uint64_t value{14695981039346656037ull};
-  void Add(uint64_t x) noexcept {
-    for (int i = 0; i < 8; ++i) {
-      value = (value ^ (x & 255)) * 1099511628211ull;
+constexpr uint64_t kFnv1aOffsetBasis = 0xcbf29ce484222325ull;
+constexpr uint64_t kFnv1aPrime = 0x100000001b3ull;
+
+// Streams the exact wire bytes produced by VisitConfig through FNV-1a-64 so
+// ConfigurationId covers every serialized field and cannot drift from
+// SerializeConfig/DeserializeConfig.
+struct HashSink {
+  uint64_t value{kFnv1aOffsetBasis};
+  void Byte(uint8_t b) noexcept { value = (value ^ b) * kFnv1aPrime; }
+  void Int(uint64_t x, int bytes) noexcept {
+    for (int i = 0; i < bytes; ++i) {
+      Byte(static_cast<uint8_t>(x & 0xFFu));
       x >>= 8;
     }
   }
-  void Number(double x) noexcept { Add(std::bit_cast<uint64_t>(x)); }
+  void Real(double x) noexcept { Int(std::bit_cast<uint64_t>(x), 8); }
   void Text(std::string_view s) noexcept {
-    Add(s.size());
-    for (unsigned char c : s) Add(c);
+    Int(s.size(), 2);
+    for (char c : s) Byte(static_cast<uint8_t>(c));
   }
 };
 
@@ -741,114 +749,10 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
 }
 
 uint64_t HashConfig(const Config& c) noexcept {
-  Hash h;
-  h.Add(1);
-  h.Add(c.period_us);
-  h.Add(c.command_timeout_us);
-  h.Number(c.status_hz);
-  h.Add(c.commissioned);
-  h.Add(c.motors.size());
-  h.Add(c.sensors.size());
-  h.Add(c.digital_inputs.size());
-  h.Add(c.digital_outputs.size());
-  h.Add(c.analog_inputs.size());
-  h.Add(c.encoders.size());
-  h.Add(c.pwm_outputs.size());
-  h.Add(c.leds.size());
-  for (const auto& m : c.motors) {
-    h.Add(m.id);
-    h.Text(m.name);
-    h.Add(static_cast<uint8_t>(m.controller));
-    h.Add(static_cast<uint8_t>(m.motor_arrangement));
-    h.Add(m.can_id);
-    h.Text(m.bus);
-    h.Add(m.inverted);
-    h.Add(m.brake);
-    h.Add(m.master_id);
-    h.Add(m.oppose_master);
-    h.Number(m.supply_limit_a);
-    h.Number(m.stator_limit_a);
-    h.Number(m.max_voltage);
-    h.Add(static_cast<uint8_t>(m.feedback));
-    h.Add(m.feedback_sensor_id);
-    h.Number(m.rotor_to_sensor_ratio);
-    h.Number(m.sensor_to_mechanism_ratio);
-    h.Add(m.continuous_wrap);
-    h.Add(m.soft_limits);
-    h.Number(m.reverse_limit_rot);
-    h.Number(m.forward_limit_rot);
-    h.Add(static_cast<uint8_t>(m.forward_limit_switch));
-    h.Add(static_cast<uint8_t>(m.reverse_limit_switch));
-    h.Number(m.max_velocity_rps);
-    h.Number(m.cruise_velocity_rps);
-    h.Number(m.acceleration_rps2);
-    h.Number(m.jerk_rps3);
-    h.Number(m.motion_magic_expo_kv);
-    h.Number(m.motion_magic_expo_ka);
-    for (const auto& g : m.slots) {
-      for (double x : {g.p, g.i, g.d, g.s, g.v, g.a, g.g}) h.Number(x);
-      h.Add(static_cast<uint8_t>(g.gravity_type));
-    }
-    h.Add(m.foc);
-    h.Number(m.max_torque_current_a);
-  }
-  for (const auto& s : c.sensors) {
-    h.Add(s.id);
-    h.Text(s.name);
-    h.Add(static_cast<uint8_t>(s.kind));
-    h.Add(s.can_id);
-    h.Text(s.bus);
-    h.Add(s.inverted);
-    h.Number(s.offset_rot);
-    h.Number(s.mount_pitch_rot);
-    h.Number(s.mount_roll_rot);
-    h.Number(s.proximity_threshold_m);
-    h.Number(s.proximity_hysteresis_m);
-    h.Number(s.min_signal_strength);
-    h.Number(s.fov_center_x_deg);
-    h.Number(s.fov_center_y_deg);
-    h.Number(s.fov_range_x_deg);
-    h.Number(s.fov_range_y_deg);
-  }
-  for (const auto& di : c.digital_inputs) {
-    h.Add(di.id);
-    h.Text(di.name);
-    h.Add(di.dio);
-  }
-  for (const auto& do_dev : c.digital_outputs) {
-    h.Add(do_dev.id);
-    h.Text(do_dev.name);
-    h.Add(do_dev.dio);
-  }
-  for (const auto& ai : c.analog_inputs) {
-    h.Add(ai.id);
-    h.Text(ai.name);
-    h.Add(ai.channel);
-  }
-  for (const auto& enc : c.encoders) {
-    h.Add(enc.id);
-    h.Text(enc.name);
-    h.Add(static_cast<uint8_t>(enc.kind));
-    h.Add(enc.dio_a);
-    h.Add(enc.dio_b);
-    h.Number(enc.counts_per_rev);
-    h.Number(enc.offset_rot);
-  }
-  for (const auto& pwm : c.pwm_outputs) {
-    h.Add(pwm.id);
-    h.Text(pwm.name);
-    h.Add(pwm.channel);
-  }
-  for (const auto& l : c.leds) {
-    h.Add(l.id);
-    h.Text(l.name);
-    h.Add(l.can_id);
-    h.Text(l.bus);
-    h.Add(static_cast<uint8_t>(l.strip_type));
-    h.Number(l.brightness);
-    h.Add(l.led_count);
-  }
-  return h.value;
+  HashSink sink{};
+  detail::ConfigWriteVisitor<HashSink, Config> visitor{sink, c};
+  detail::VisitConfig(visitor);
+  return sink.value;
 }
 }  // namespace
 
