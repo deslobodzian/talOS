@@ -1,7 +1,6 @@
 // Unit tests for Studio's 3D viewport robot GLB loader, disposal, bridge
-// auto-load, and `/api/capabilities` `robot_glb` parsing (REQ-DEV-42,
-// REQ-DEV-56). Uses Node's built-in test runner (`node:test`) matching the
-// rest of Studio's test suite.
+// auto-load, and `/api/capabilities` `robot_glb` parsing. Uses Node's built-in
+// test runner (`node:test`) matching the rest of Studio's test suite.
 
 import assert from 'node:assert/strict';
 import {test} from 'node:test';

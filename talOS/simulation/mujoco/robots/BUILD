@@ -135,9 +135,9 @@ cc_test(
     size = "small",
     srcs = ["robot_model_test.cc"],
     data = [
-        ":climber_robot_xml",
         "examples/shooter_rig.xml",
         "examples/swerve_robot.xml",
+        ":climber_robot_xml",
         "//talOS/simulation/mujoco/arena:arena.xml",
     ],
     env = {

@@ -886,8 +886,7 @@ TEST(RobotModelSwerveTest,
   ASSERT_TRUE(plant->Step(200, drives)) << plant->failure();
   std::cout << "stopped from " << from << " m/s: mean "
             << from / (static_cast<double>(speeds.size() - 1) * kStepS)
-            << " m/s^2, peak over "
-            << "25 ms " << peak << " m/s^2\n";
+            << " m/s^2, peak over " << "25 ms " << peak << " m/s^2\n";
   EXPECT_EQ(OutsideTheHopper(m, d, robot), "");
 }
 
