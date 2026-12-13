@@ -105,7 +105,7 @@ py_library(
     srcs = ["bundle_test_support.py"],
     deps = [
         ":deploy_test_support",
-        "@rules_python//python/runfiles",
+        "//talOS/build:bundle_smoke_test",
     ],
 )
 

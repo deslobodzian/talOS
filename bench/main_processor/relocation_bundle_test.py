@@ -92,8 +92,7 @@ def mapped_library(argv, library, cwd):
     or it exits, then is stopped. macOS: the node is described with dyld
     printing each image it loads, one line each: "dyld[PID]: <UUID> PATH",
     PATH absolute."""
-    env = {k: v for k, v in CLEAN_ENV.items()
-           if not k.startswith(("LD_", "DYLD_"))}
+    env = dict(CLEAN_ENV)
     suffix = os.sep + library
     if sys.platform == "darwin":
         proc = subprocess.run([argv[0], "--describe", *argv[1:]], cwd=cwd,

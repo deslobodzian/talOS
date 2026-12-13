@@ -45,16 +45,14 @@
 # host-includes, `bazel test --nocache_test_results //...`, tidy
 # (tools/tidy.sh with format's base, CI's clang-tidy selection; where it
 # exits 3, cannot run on this host, the line `prepush: tidy NOT RUN
-# (<its reason>)`, which does not fail the run), then, when the commits to push
-# (<upstream>...<ref>, else since the merge base with origin/main,
-# else every file when neither exists) touch what they read from talOS
-# (MODULE.bazel, BUILD.bazel, REPO.bazel, .bazelignore, .gitattributes,
-# talos.bazelrc, .bazelversion, third_party/, talOS/, studio/, tools/,
-# controller_processor/, docs/REQUIREMENTS.md) or the fixtures,
-# dependent-robot_repo and dependent-wrist_repo (`bazel test //...
-# @talos//talOS/configuration:config_fuzz_test` inside examples/robot_repo
-# and examples/wrist_repo, the repositories that depend on talOS) and
-# scaffold-robot_repo (tools/check_robot_repo_scaffold.sh: first its
+# (<its reason>)`, which does not fail the run), then, gated by
+# tools/ci_changes.py (CI's fail-closed path classifier) over the pushed
+# range (<upstream>...<ref>, else since the merge base with origin/main,
+# else fail-closed to run every optional step when neither exists):
+# when `robot_repo=true`, dependent-robot_repo and dependent-wrist_repo
+# (`bazel test //... @talos//talOS/configuration:config_fuzz_test` inside
+# examples/robot_repo and examples/wrist_repo, the repositories that depend
+# on talOS) and scaffold-robot_repo (tools/check_robot_repo_scaffold.sh: first its
 # examples phase, all that its --examples-only runs, which scaffolds
 # examples/robot_repo's roller and gate again in a copy of it and fails,
 # naming every drifting file, when a file new_subsystem writes for them
@@ -70,14 +68,11 @@
 # it; unset, one `skipped` line that does not fail the run; set, empty
 # included, to something that is not a directory, the step FAILED, since it
 # names no robot repository; tools/prepush_robot_repository.sh decides),
-# gradle (`phoenixTest buildRio -Pcompanion=10.0.0.2 -Pheadless --offline`, when the commits
-# touch controller_processor/ or talOS/, whose headers the RoboRIO
-# program's build.gradle exports), rio-in-the-loop (`<python>
+# gradle (`phoenixTest buildRio -Pcompanion=10.0.0.2 -Pheadless --offline`,
+# when `rio_adapter=true`), rio-in-the-loop (`<python>
 # tools/test_rio_in_the_loop.py --wpilib --output-dir <logs>/rio-in-the-loop`,
 # CI's job of that name, on the build step's bazel-bin; about 30 s with a
-# warm Gradle daemon; under --full, or when the commits touch
-# tools/test_rio_in_the_loop.py, bench/, controller_processor/, talOS/,
-# MODULE.bazel, third_party/, .bazelversion or talos.bazelrc), under
+# warm Gradle daemon; under --full, or when `rio_in_the_loop=true`), under
 # --full only tsan and asan (tools/sanitizer_lane.sh, CI's sanitizer
 # jobs; 5 to 10 minutes each cold) and soak (the bench
 # soak_test with seed 0 for TALOS_SOAK_SECONDS=48, the shortest run that
@@ -282,6 +277,35 @@ touches() {  # touches PATH...: the pushed range changes something under PATH.
   [ -n "$changed" ]
 }
 
+# Optional steps that mirror CI's path-gated jobs (`robot_repo`, `rio_adapter`,
+# `rio_in_the_loop`) delegate to tools/ci_changes.py so local prepush and
+# .github/workflows/continuous-integration.yaml share one fail-closed
+# classifier (REQ-DEV-52). Anything other than literal `false` runs the step.
+ci_robot_repo=true
+ci_rio_adapter=true
+ci_rio_in_the_loop=true
+if [ -n "$touches_base" ]; then
+  touches_merge_base="$(git -C "$repo" merge-base "$touches_base" "$commit" 2>/dev/null || true)"
+  if [ -n "$touches_merge_base" ] && [ -f "$tools/ci_changes.py" ]; then
+    ci_out="$logs/ci_changes.out"
+    if "$python" "$tools/ci_changes.py" \
+        --event pull_request \
+        --base-ref main \
+        --base-sha "$touches_merge_base" \
+        --head-ref "$commit" \
+        --repo "$repo" \
+        --github-output "$ci_out" >"$logs/ci_changes.log" 2>&1; then
+      while IFS='=' read -r ci_key ci_val; do
+        case "$ci_key" in
+          robot_repo) ci_robot_repo="$ci_val" ;;
+          rio_adapter) ci_rio_adapter="$ci_val" ;;
+          rio_in_the_loop) ci_rio_in_the_loop="$ci_val" ;;
+        esac
+      done < "$ci_out"
+    fi
+  fi
+fi
+
 # A long range carries more than the default steps catch (the sanitizer
 # lanes and the soak run only under --full). Without an upstream, the
 # commits to push are those on no branch of origin (whole path segments,
@@ -468,25 +492,9 @@ fi
 # The repositories that depend on talOS as @talos, each its own workspace,
 # as CI's robot-repo job runs them. They write only ignored files (their
 # bazel-* links and lockfiles), which checkout-unchanged then confirms.
-# What they read from talOS: its module file, the root BUILD.bazel that
-# exports it (@talos//:MODULE.bazel, read by robot_repo's talos_pin_test,
-# the RoboRIO stage and Studio's webroot rule), REPO.bazel and .bazelignore
-# (which apply to @talos as to any repository), the build files and patches
-# in third_party/, and packages under talOS/, studio/ (examples/robot_repo
-# depends on @talos//studio/bridge and @talos//studio:web_dist), tools/ and
-# controller_processor/ (its rio_gradlew_test runs
-# @talos//controller_processor/rio:gradlew); robot_repo's trace_test reads
-# talOS's docs/REQUIREMENTS.md (--talos-catalogue). Each fixture's .bazelrc
-# imports talOS's talos.bazelrc, and robot_repo's talos_pin_test compares its
-# .bazelversion with talOS's; scaffold-robot_repo's `git archive` of the
-# commit applies .gitattributes. Not read there: talOS's own .bazelrc and
-# MODULE.bazel.lock (the root module's only), bench/, the rest of docs/.
-dependent_paths=(MODULE.bazel BUILD.bazel REPO.bazel .bazelignore
-  .gitattributes talos.bazelrc .bazelversion third_party/ talOS/ studio/
-  tools/ controller_processor/ docs/REQUIREMENTS.md examples/robot_repo/
-  examples/wrist_repo/)
-if ! touches "${dependent_paths[@]}"; then
-  report "dependents not needed (nothing under ${dependent_paths[*]} since $touches_from)"
+# Path gating is decided above by tools/ci_changes.py (`robot_repo`).
+if [ "$ci_robot_repo" = false ]; then
+  report "dependents not needed (ci_changes robot_repo=false since $touches_from)"
 elif [ ! -d "$wt/examples/robot_repo" ] && [ ! -d "$wt/examples/wrist_repo" ]; then
   report "dependents not needed (this commit has no examples/robot_repo or examples/wrist_repo)"
 else
@@ -539,14 +547,14 @@ case $? in
 esac
 # build.gradle compiles sources from talOS/protocol, talOS/hardware and
 # talOS/driver_station and exports every header under talOS/.
+# Path gating is decided above by tools/ci_changes.py (`rio_adapter`).
 if [ -z "${JAVA_HOME:-}" ] && [ -d "$HOME/wpilib/2026/jdk" ]; then
   export JAVA_HOME="$HOME/wpilib/2026/jdk"
 fi
-rio_paths=(controller_processor/ talOS/)
 if [ "$skip_gradle" = 1 ]; then
   report "gradle skipped (--skip-gradle)"
-elif ! touches "${rio_paths[@]}"; then
-  report "gradle not needed (nothing under ${rio_paths[*]} since $touches_from)"
+elif [ "$ci_rio_adapter" = false ]; then
+  report "gradle not needed (ci_changes rio_adapter=false since $touches_from)"
 else
   run_step gradle sh -c \
     'CDPATH="" cd -- controller_processor/rio && ./gradlew phoenixTest buildRio -Pcompanion=10.0.0.2 -Pheadless --offline' ||
@@ -565,12 +573,11 @@ fi
 # saved talos_config.bin), which checkout-unchanged then confirms. Its
 # binaries are built from much of talOS/ (events, rtms, ipc, configuration,
 # schema, ...) and from the module's dependencies.
-rio_loop_paths=(tools/test_rio_in_the_loop.py bench/ controller_processor/
-  talOS/ MODULE.bazel third_party/ .bazelversion talos.bazelrc)
+# Path gating is decided above by tools/ci_changes.py (`rio_in_the_loop`).
 if [ "$skip_gradle" = 1 ]; then
   report "rio-in-the-loop skipped (--skip-gradle)"
-elif [ "$full" = 0 ] && ! touches "${rio_loop_paths[@]}"; then
-  report "rio-in-the-loop not needed (nothing under ${rio_loop_paths[*]} since $touches_from)"
+elif [ "$full" = 0 ] && [ "$ci_rio_in_the_loop" = false ]; then
+  report "rio-in-the-loop not needed (ci_changes rio_in_the_loop=false since $touches_from)"
 elif [ ! -f "$wt/tools/test_rio_in_the_loop.py" ]; then
   no_tool rio-in-the-loop tools/test_rio_in_the_loop.py
 elif [ "$built" = 0 ]; then

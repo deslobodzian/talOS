@@ -5,7 +5,6 @@ warm_up_test: `tools/deploy.sh` invocation, stub bundle/script writers,
 symlink & process-exit assertions, and installed-bundle describe verification.
 """
 
-import filecmp
 import json
 import os
 import plistlib
@@ -16,16 +15,12 @@ import sys
 import tempfile
 import tomllib
 
-from python.runfiles import runfiles
-
 from bench.main_processor.deploy_test_support import deploy_script
+from talOS.build import bundle_smoke_test as bst
 
 # What a Python node's interpreter must not inherit from the test: the
 # installed venv alone decides what it imports.
-CLEAN_ENV = {k: v for k, v in os.environ.items()
-             if k not in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV",
-                          "RUNFILES_DIR", "RUNFILES_MANIFEST_FILE",
-                          "PYTHON_RUNFILES", "TEST_SRCDIR")}
+CLEAN_ENV = bst.clean_env()
 
 DEFAULT_DEPLOY_TIMEOUT_S = 120
 SHORT_DEPLOY_TIMEOUT_S = 60
@@ -166,34 +161,15 @@ def boot_command(prefix, system):
     return shlex.split(line.removeprefix("ExecStart="))
 
 
-def python_venvs(bundle, node):
-    """The venv interpreters under a Python node's runfiles in `bundle`."""
-    return [os.path.join(parent, "python3")
-            for parent, _, files in os.walk(os.path.join(
-                bundle, node["binary"] + ".runfiles"))
-            if parent.endswith(".venv/bin") and "python3" in files]
+python_venvs = bst.python_venvs
 
 
-def describe(bundle, prefix, command, *args):
-    """Installs `bundle` under `prefix` with deploy.sh and runs `command`
-    with --describe-only and `args`."""
-    install = run_deploy("install", bundle, prefix=prefix, env=CLEAN_ENV,
-                         check=True)
-    where = os.path.join(prefix, "current")
-    log_dir = os.path.join(prefix, "logs")
-    env = dict(CLEAN_ENV, TALOS_LOG_DIR=log_dir)
-    proc = subprocess.run([*command, "--describe-only", *args], cwd=where,
-                          env=env, capture_output=True, text=True,
-                          timeout=DEFAULT_DEPLOY_TIMEOUT_S)
-    sessions = sorted(
-        (os.path.join(log_dir, name) for name in os.listdir(log_dir)
-         if os.path.isdir(os.path.join(log_dir, name))),
-        key=os.path.getmtime, reverse=True)
-    graph = os.path.join(sessions[0], "graph.json") if sessions else ""
-    if not os.path.isfile(graph):
-        return proc, None, where, install.stderr
-    with open(graph, encoding="utf-8") as f:
-        return proc, json.load(f), where, install.stderr
+def _bundle_tree_root(name):
+    """Real filesystem root of the `talos_bundle` tree artifact for `name`."""
+    src = bst.rlocation(f"_main/{name}")
+    manifest = os.path.join(src, "bundle_manifest.toml")
+    return (os.path.dirname(os.path.realpath(manifest))
+            if os.path.islink(manifest) else os.path.realpath(src))
 
 
 def assert_installed_bundle_describes(test, name, *, expect_testonly,
@@ -201,114 +177,116 @@ def assert_installed_bundle_describes(test, name, *, expect_testonly,
     """Install `name` into a fresh prefix under TEST_TMPDIR, describe it, and
     assert identity, warm-up cleanliness, Studio presence/absence, and zero
     installed symlinks."""
-    r = runfiles.Create()
     with tempfile.TemporaryDirectory(
             dir=os.environ["TEST_TMPDIR"],
             ignore_cleanup_errors=True) as tmp:
-        src = r.Rlocation(f"_main/{name}")
-        test.assertTrue(src and os.path.isdir(src), src)
-        with open(os.path.join(src, "bundle_manifest.toml"), "rb") as f:
-            manifest = tomllib.load(f)
-        test.assertEqual(manifest.get("testonly", False), expect_testonly, name)
-        studio = manifest.get("studio")
         prefix = os.path.join(tmp, "prefix")
-        if studio:
-            command = boot_command(prefix, "Linux")
-            test.assertEqual(command, boot_command(prefix, "Darwin"))
-            args = ()
-        else:
-            command = [os.path.join(prefix, "current", "run.sh")]
-            args = ("--start-studio-bridge",)
-        proc, graph, where, installed = describe(src, prefix, command, *args)
-        out = proc.stdout + "\n" + proc.stderr
-        test.assertNotIn("warning: warm-up", installed)
-        test.assertEqual(proc.returncode, 0, out)
-        test.assertIsNotNone(graph, out)
-        test.assertEqual(len(graph["nodes"]),
-                         len(manifest["nodes"]) + bool(studio), out)
-        if studio:
-            test.assertIn("studio_bridge",
-                          [node.get("name") for node in graph["nodes"]], out)
-            for page in ("index.html", "drive.html"):
-                test.assertTrue(
-                    os.path.isfile(os.path.join(where, studio["webroot"], page)),
-                    studio)
-        for node in graph["nodes"]:
-            test.assertTrue(
-                node.get("described"),
-                f"{node.get('name')}: {node.get('describe_error')}\n{out}")
-        test.assertTrue(manifest["config_sha256"])
-        test.assertEqual(graph["config_sha256"], manifest["config_sha256"])
-        installed_root = os.path.realpath(where)
-        installed_links = find_symlinks(installed_root)
-        test.assertEqual(installed_links, [], (name, installed_links[:10]))
-        if check_installed is not None:
-            check_installed(installed_root, manifest, tmp)
+        try:
+            install, installed_root, manifest, _ = bst.install_bundle(
+                f"_main/{name}",
+                prefix,
+                tmp_dir=tmp,
+                deploy_sh=deploy_script(),
+                dereference_symlinks=False,
+                env=CLEAN_ENV,
+                timeout_s=DEFAULT_DEPLOY_TIMEOUT_S,
+            )
+            bst.check_install_ok(test, install)
+            test.assertEqual(
+                manifest.get("testonly", False), expect_testonly, name)
+            studio = manifest.get("studio")
+            if studio:
+                command = boot_command(prefix, "Linux")
+                test.assertEqual(command, boot_command(prefix, "Darwin"))
+                bst.check_boot_command_describes_all_nodes(
+                    test,
+                    prefix,
+                    manifest,
+                    tmp,
+                    deploy_sh=deploy_script(),
+                    use_boot_command=True,
+                    install_output=install.stdout + install.stderr,
+                    timeout_s=DEFAULT_DEPLOY_TIMEOUT_S,
+                )
+                for page in ("index.html", "drive.html"):
+                    test.assertTrue(
+                        os.path.isfile(os.path.join(
+                            installed_root, studio["webroot"], page)),
+                        studio)
+            else:
+                # Non-studio bundles must still accept --start-studio-bridge
+                # cleanly and describe only their configured nodes.
+                log_dir = tempfile.mkdtemp(prefix="logs_", dir=tmp)
+                proc = subprocess.run(
+                    [os.path.join(prefix, "current", "run.sh"),
+                     "--describe-only", "--start-studio-bridge"],
+                    cwd=installed_root,
+                    env=dict(CLEAN_ENV, TALOS_LOG_DIR=log_dir),
+                    capture_output=True, text=True,
+                    timeout=DEFAULT_DEPLOY_TIMEOUT_S)
+                out = proc.stdout + "\n" + proc.stderr
+                test.assertEqual(proc.returncode, 0, out)
+                sessions = [os.path.join(log_dir, entry)
+                            for entry in os.listdir(log_dir)]
+                test.assertEqual(len(sessions), 1, out)
+                with open(os.path.join(sessions[0], "graph.json"),
+                          encoding="utf-8") as f:
+                    graph = json.load(f)
+                test.assertEqual(
+                    sorted(node["name"] for node in graph["nodes"]),
+                    sorted(node["name"] for node in manifest["nodes"]), out)
+                for node in graph["nodes"]:
+                    test.assertTrue(
+                        node.get("described"),
+                        f"{node.get('name')}: {node.get('describe_error')}\n{out}")
+                test.assertTrue(manifest["config_sha256"])
+                test.assertEqual(
+                    graph["config_sha256"], manifest["config_sha256"])
+            installed_links = find_symlinks(installed_root)
+            test.assertEqual(installed_links, [], (name, installed_links[:10]))
+            if check_installed is not None:
+                check_installed(installed_root, manifest, tmp)
+        finally:
+            bst.chmod_dirs_writable(tmp)
 
 
 def assert_single_python_interpreter(test, name):
     """Assert every Python node in `name` execs its runtime's one interpreter
     under `python/<repo>/`, with no duplicate binary or unused libpython.so."""
-    r = runfiles.Create()
-    env = {k: v for k, v in os.environ.items()
-           if k not in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV")}
-    src = r.Rlocation(f"_main/{name}")
-    with open(os.path.join(src, "bundle_manifest.toml"), "rb") as f:
+    root = _bundle_tree_root(name)
+    with open(os.path.join(root, "bundle_manifest.toml"), "rb") as f:
         manifest = tomllib.load(f)
-    ran = set()
+    bst.check_single_python_interpreter(
+        test, root, manifest, timeout_s=SHORT_DEPLOY_TIMEOUT_S)
     for node in manifest["nodes"]:
         if node["language"] != "python":
             continue
-        venvs = python_venvs(src, node)
-        test.assertTrue(venvs, node["name"])
-        for venv in venvs:
+        for venv in python_venvs(root, node):
             proc = subprocess.Popen(
-                [venv, "-I", "-S", "-c",
-                 "import os, sys; "
-                 "print(os.getpid(), os.path.normpath(sys.executable))"],
+                [venv, "-I", "-S", "-c", "import os; print(os.getpid())"],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, env=env)
+                text=True, env=CLEAN_ENV)
             out, err = proc.communicate(timeout=SHORT_DEPLOY_TIMEOUT_S)
             test.assertEqual(proc.returncode, 0, err)
-            pid_str, executable = out.strip().split(" ", 1)
-            test.assertEqual(int(pid_str), proc.pid,
-                             f"{venv} did not exec its interpreter")
-            ran.add(executable)
-    by_repo = {}
-    for interpreter in ran:
-        rel = os.path.relpath(interpreter, src)
-        parts = rel.split(os.sep)
-        test.assertEqual(parts[0], "python", rel)
-        by_repo.setdefault(parts[1], set()).add(interpreter)
-    for repo, interpreters in by_repo.items():
-        test.assertEqual(len(interpreters), 1, (repo, interpreters))
-        interpreter = interpreters.pop()
-        size = os.path.getsize(interpreter)
-        copies = [
-            os.path.relpath(path, src)
-            for parent, _, files in os.walk(src)
-            for path in (os.path.join(parent, f) for f in files)
-            if os.path.getsize(path) == size
-            and filecmp.cmp(path, interpreter, shallow=False)]
-        test.assertEqual(len(copies), 1, (repo, copies))
-        if sys.platform.startswith("linux"):
-            rt_lib = os.path.join(src, "python", repo, "lib")
-            if os.path.isdir(rt_lib):
-                leftovers = [
-                    f for f in os.listdir(rt_lib)
-                    if f.startswith("libpython3") and ".so" in f]
-                test.assertEqual(leftovers, [], (name, repo))
+            test.assertEqual(
+                int(out.strip()), proc.pid,
+                f"{venv} did not exec its interpreter")
+    if sys.platform.startswith("linux"):
+        python_dir = os.path.join(root, "python")
+        if os.path.isdir(python_dir):
+            for repo in os.listdir(python_dir):
+                rt_lib = os.path.join(python_dir, repo, "lib")
+                if os.path.isdir(rt_lib):
+                    leftovers = [
+                        f for f in os.listdir(rt_lib)
+                        if f.startswith("libpython3") and ".so" in f]
+                    test.assertEqual(leftovers, [], (name, repo))
 
 
 def assert_bundle_holds_no_symlinks(test, name):
     """Assert the real `talos_bundle` tree artifact for `name` holds zero
     symlinks."""
-    r = runfiles.Create()
-    src = r.Rlocation(f"_main/{name}")
-    test.assertTrue(src and os.path.isdir(src), src)
-    manifest = os.path.join(src, "bundle_manifest.toml")
-    root = (os.path.dirname(os.path.realpath(manifest))
-            if os.path.islink(manifest) else src)
+    root = _bundle_tree_root(name)
     test.assertTrue(os.path.isdir(root), root)
     links = find_symlinks(root)
     test.assertEqual(links, [], (name, links[:10]))

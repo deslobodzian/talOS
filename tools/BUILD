@@ -995,6 +995,7 @@ py_test(
         "check_copy_lock.sh",
         "check_host_includes.py",
         "check_robot_repository.sh",
+        "ci_changes.py",
         "commissioning/__init__.py",
         "commissioning/evaluator.py",
         "commissioning/git_stream.py",

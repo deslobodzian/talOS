@@ -8,11 +8,8 @@ with SIGINT as Ctrl-C does, and reads the session's manifest.
 import glob
 import json
 import os
-import random
 import re
-import shutil
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -21,8 +18,8 @@ import unittest
 import urllib.error
 import urllib.request
 
-from _posixshmem import shm_unlink
-from python.runfiles import runfiles
+from talOS.build import bundle_smoke_test as bst
+from talOS.build.udp_ports import udp_ports
 
 # Bounds only a hang, kept inside Bazel's 60 s timeout for a small test so
 # failure artifacts are always preserved: the launcher declares the bridge up
@@ -36,21 +33,12 @@ STOP_WAIT_S = 10
 REGISTRY_TOPIC = "/talos_registry.6"
 
 
-def _shm_name(topic, namespace):
-    """Matches talos::ShmObjectName (talOS/memory/shared_memory_ptr.h)."""
-    mapped = "/" + topic.lstrip("/").replace("/", ".")
-    value = 0xCBF29CE484222325
-    for byte in namespace.encode() + b"\0" + mapped.encode():
-        value = ((value ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
-    return f"/~{value:016x}"
-
-
 def _unlink_registry(namespace):
     """Best-effort unlink of the isolated test namespace's registry segment."""
     if not namespace:
         return
     try:
-        shm_unlink(_shm_name(REGISTRY_TOPIC, namespace))
+        bst.unlink_shm_objects(namespace, (REGISTRY_TOPIC,))
     except OSError:
         pass
 
@@ -71,108 +59,6 @@ def _read_member_logs(sessions_dir, filename):
     return "".join(chunks)
 
 
-def free_ports():
-    """Two distinct free UDP ports on 0.0.0.0 below the OS ephemeral range
-    (20000..31999) for the gateway and the hardware bridge, probed and released
-    before the launch, since the launcher still refuses port 0 for the gateway
-    link (talOS docs/TESTING.md §6.4). Studio uses `--studio-http-port 0` and
-    records its bound port in `manifest.json`."""
-    port_base, port_span = 20000, 12000
-    start = random.randrange(port_span)
-    held = []
-    ports = []
-    try:
-        for offset in range(port_span):
-            port = port_base + (start + offset) % port_span
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            try:
-                sock.bind(("0.0.0.0", port))
-            except OSError:
-                sock.close()
-                continue
-            held.append(sock)
-            ports.append(port)
-            if len(ports) == 2:
-                return ports[0], ports[1]
-    finally:
-        for sock in held:
-            sock.close()
-    raise RuntimeError(
-        f"fewer than 2 free UDP ports in "
-        f"{port_base}-{port_base + port_span - 1}")
-
-
-def _copy_tree_best_effort(src, dst):
-    if not os.path.isdir(src):
-        return
-    try:
-        os.makedirs(dst, exist_ok=True)
-    except OSError:
-        return
-    for root, dirs, files in os.walk(src):
-        rel = os.path.relpath(root, src)
-        target_root = dst if rel == "." else os.path.join(dst, rel)
-        for name in dirs:
-            try:
-                os.makedirs(os.path.join(target_root, name), exist_ok=True)
-            except OSError:
-                pass
-        for name in files:
-            src_path = os.path.join(root, name)
-            dst_path = os.path.join(target_root, name)
-            if os.path.islink(src_path) and not os.path.exists(src_path):
-                continue
-            try:
-                os.makedirs(os.path.dirname(dst_path), exist_ok=True)
-                shutil.copyfile(src_path, dst_path)
-            except OSError:
-                pass
-
-
-def preserve_failure_artifacts(launch_output, sessions_dir,
-                               subdir="studio_test_failure"):
-    """Best-effort copy of `launch.log` and `sessions_dir` into
-    `TEST_UNDECLARED_OUTPUTS_DIR` on failure (talOS docs/TESTING.md §8.2).
-    Never raises so copy errors cannot mask the test failure."""
-    outputs_dir = os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR")
-    if not outputs_dir:
-        return None
-    has_sessions = False
-    if sessions_dir and os.path.isdir(sessions_dir):
-        try:
-            has_sessions = bool(os.listdir(sessions_dir))
-        except OSError:
-            has_sessions = False
-    if not launch_output and not has_sessions:
-        return None
-    try:
-        os.makedirs(outputs_dir, exist_ok=True)
-        dest = None
-        for index in range(1, 1000):
-            name = subdir if index == 1 else f"{subdir}_{index}"
-            candidate = os.path.join(outputs_dir, name)
-            try:
-                os.makedirs(candidate, exist_ok=False)
-                dest = candidate
-                break
-            except FileExistsError:
-                continue
-        if dest is None:
-            dest = tempfile.mkdtemp(prefix=f"{subdir}_", dir=outputs_dir)
-    except OSError:
-        return None
-    if launch_output:
-        try:
-            with open(os.path.join(dest, "launch.log"), "w",
-                      encoding="utf-8", errors="replace") as f:
-                f.write(launch_output)
-        except OSError:
-            pass
-    if has_sessions:
-        _copy_tree_best_effort(sessions_dir, os.path.join(dest, "sessions"))
-    return dest
-
-
 class StudioBridgeInSession(unittest.TestCase):
     # REQ-DEV-30
     def test_the_bridge_serves_drive_and_exits_zero(self):
@@ -190,8 +76,13 @@ class StudioBridgeInSession(unittest.TestCase):
             try:
                 self.check_session(tmp, out, launch_output, ports_used)
             except BaseException as error:
-                kept = preserve_failure_artifacts(
-                    "".join(launch_output), out)
+                kept = None
+                if os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR"):
+                    kept = bst.preserve_failure_artifacts(
+                        out,
+                        extra_logs={"launch": "".join(launch_output)},
+                        subdir="studio_test_failure",
+                    )
                 if isinstance(error, AssertionError):
                     # The members' own output, which the launcher does not
                     # echo: a released UDP port another process took first
@@ -225,11 +116,10 @@ class StudioBridgeInSession(unittest.TestCase):
                 _unlink_registry(tmp)
 
     def check_session(self, namespace, out, output, ports_used):
-        rf = runfiles.Create()
-        sim = rf.Rlocation("_main/sim")
-        self.assertTrue(sim and os.path.isfile(sim),
+        sim = bst.rlocation("_main/sim")
+        self.assertTrue(os.path.isfile(sim),
                         f"_main/sim not found in runfiles ({sim!r})")
-        gateway, bridge = free_ports()
+        gateway, bridge = udp_ports()
         ports_used.append((gateway, bridge))
         # Isolate shared memory from any ambient TALOS_SHM_NAMESPACE or
         # missing TEST_TMPDIR so the session never touches production SHM.
@@ -302,9 +192,9 @@ class StudioBridgeInSession(unittest.TestCase):
             # fails here too) and the talOS checkout to build in; when
             # TALOS_REQUIRE_STUDIO_PAGES=1 is set (as in CI), unbuilt pages
             # fail the test instead.
-            webroot = rf.Rlocation("_main/studio_webroot")
+            webroot = bst.rlocation("_main/studio_webroot")
             self.assertTrue(
-                webroot and os.path.isdir(webroot),
+                os.path.isdir(webroot),
                 f"_main/studio_webroot not found in runfiles ({webroot!r})")
             built = not os.path.exists(os.path.join(webroot, "NOT_BUILT.txt"))
             require_pages = os.environ.get(

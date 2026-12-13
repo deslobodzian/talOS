@@ -578,47 +578,45 @@ class GitDiffAdversarialTest(unittest.TestCase):
 
 
 class ContractParityTest(unittest.TestCase):
-    def _parse_bash_array(self, script_text: str, name: str) -> list[str]:
-        m = re.search(rf"^{re.escape(name)}=\((.*?)\)", script_text, re.M | re.S)
-        self.assertIsNotNone(m, f"array {name} missing from tools/prepush.sh")
-        return m.group(1).split()
-
     # REQ-DEV-52
-    def test_prepush_path_lists_are_not_skipped_by_ci_changes(self) -> None:
+    def test_prepush_delegates_path_gating_to_ci_changes(self) -> None:
         with open(_runfile("tools/prepush.sh"), encoding="utf-8") as f:
             prepush = f.read()
-        mapping = {
-            "dependent_paths": "robot_repo",
-            "rio_paths": "rio_adapter",
-            "rio_loop_paths": "rio_in_the_loop",
+        self.assertIn("ci_changes.py", prepush)
+        for stale_array in ("dependent_paths=(", "rio_paths=(", "rio_loop_paths=("):
+            self.assertNotIn(
+                stale_array,
+                prepush,
+                f"tools/prepush.sh should delegate to ci_changes.py instead of {stale_array}",
+            )
+        for key in ("robot_repo", "rio_adapter", "rio_in_the_loop"):
+            self.assertIn(key, prepush)
+        samples_by_key = {
+            "robot_repo": (
+                "examples/robot_repo/BUILD.bazel",
+                "talOS/build/contract.bzl",
+                "tools/new_robot.py",
+            ),
+            "rio_adapter": (
+                "controller_processor/rio/src/main/cpp/Robot.cpp",
+                "talOS/hardware/gateway.cc",
+                "talOS/protocol/messages.h",
+            ),
+            "rio_in_the_loop": (
+                "controller_processor/rio/src/main/cpp/Robot.cpp",
+                "tools/test_rio_in_the_loop.py",
+                "talOS/bridge/hardware_node.cc",
+            ),
         }
-        for array_name, key in mapping.items():
+        for key, samples in samples_by_key.items():
             predicate = ci_changes.SKIP_PREDICATES[key]
-            for entry in self._parse_bash_array(prepush, array_name):
-                samples = (
-                    (
-                        f"{entry}README.md",
-                        f"{entry}sample.txt",
-                        f"{entry}sub/file.cc",
+            for sample in samples:
+                with self.subTest(key=key, sample=sample):
+                    self.assertFalse(predicate(sample))
+                    flags, _ = ci_changes.classify_changes(
+                        [sample], event="pull_request", base_ref="main"
                     )
-                    if entry.endswith("/")
-                    else (entry,)
-                )
-                for sample in samples:
-                    with self.subTest(array=array_name, key=key, sample=sample):
-                        self.assertFalse(
-                            predicate(sample),
-                            f"tools/prepush.sh {array_name} entry {entry!r} "
-                            f"({sample!r}) was skipped for {key}",
-                        )
-                        flags, _ = ci_changes.classify_changes(
-                            [sample], event="pull_request", base_ref="main"
-                        )
-                        self.assertTrue(
-                            flags[key],
-                            f"tools/prepush.sh {array_name} entry {entry!r} "
-                            f"({sample!r}) emitted {key}=false",
-                        )
+                    self.assertTrue(flags[key])
 
     def _split_workflow_jobs(self, wf: str) -> dict[str, str]:
         jobs_section = wf.split("\njobs:\n", 1)[1]

@@ -45,7 +45,7 @@ py_test(
         "@talos//:MODULE.bazel",
     ],
     tags = ["external"],
-    deps = ["@rules_python//python/runfiles"],
+    deps = ["@talos//tools:robot_pin_lib"],
 )
 
 # talOS's requirement trace (docs/TESTING.md §3) on this repository: every
@@ -111,7 +111,7 @@ py_test(
         "no_asan",
         "no_tsan",
     ],
-    deps = ["@rules_python//python/runfiles"],
+    deps = ["@talos//talOS/build:bundle_smoke_test"],
 )
 
 # `bazel run //:sim -- [launcher arguments]` runs the robot against the
@@ -169,5 +169,8 @@ py_test(
         "no_asan",
         "no_tsan",
     ],
-    deps = ["@rules_python//python/runfiles"],
+    deps = [
+        "@talos//talOS/build:bundle_smoke_test",
+        "@talos//talOS/build:udp_ports",
+    ],
 )

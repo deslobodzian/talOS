@@ -952,6 +952,24 @@ class PrepushTest(unittest.TestCase):
         self.assertIn("prepush: dependent-wrist_repo FAILED", out)
         self.assert_cleaned_up()
 
+    # REQ-DEV-25, REQ-DEV-52: prepush path gating delegates to ci_changes.py,
+    # so an unknown top-level file fails closed across dependents, gradle, and
+    # rio-in-the-loop rather than being skipped by a fixed allowlist.
+    def test_unknown_path_fails_closed_via_ci_changes(self):
+        self.add_gradlew()
+        self.commit("examples/robot_repo/MODULE.bazel", "robot_repo")
+        self.add_scaffold_check()
+        self.push_upstream("pushed")
+
+        self.commit("unexpected_top_level.bin", "unknown file")
+        status, out, _ = self.prepush("--skip-studio")
+        self.assertEqual(status, 0, out)
+        self.assertIn("prepush: dependent-robot_repo ok", out)
+        self.assertIn("prepush: scaffold-robot_repo ok", out)
+        self.assertTrue(self.gradle_ran(), out)
+        self.assertEqual([c[1] for c in self.full_calls()], ["rio"], out)
+        self.assert_cleaned_up()
+
     # REQ-DEV-25
     def test_full_is_refused_with_skip_gradle(self):
         status, out, calls = self.prepush("--full", "--skip-gradle")
