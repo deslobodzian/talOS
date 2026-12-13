@@ -106,9 +106,33 @@ copy_to_bin(
     visibility = ["//studio:__pkg__"],
 )
 
-# Values against log_dump --format jsonl, the golden responses, the index's
-# seeks and bytes, the cache's bound, the session id check, a read-only
-# library and the static files, with no socket.
+# Shared test fixture, log/schema builders and packet encoders for the
+# studio/review test targets.
+cc_library(
+    name = "review_test_support",
+    testonly = True,
+    srcs = ["tests/review_test_support.cc"],
+    hdrs = ["tests/review_test_support.h"],
+    implementation_deps = [
+        "//talOS/driver_station",
+        "@flatbuffers//:runtime_cc",
+    ],
+    deps = [
+        ":fixture",
+        ":review",
+        "//talOS/events:events_core",
+        "//talOS/events:events_log",
+        "//talOS/hardware",
+        "//talOS/process:test_support",
+        "//talOS/schema:identity",
+        "@googletest//:gtest",
+        "@nlohmann_json//:json",
+    ],
+)
+
+# Values against log_dump --format jsonl, the golden responses, gaps, log
+# format compatibility, read-only library handling and hardware protocol /
+# channel discovery, with no socket.
 cc_test(
     name = "review_test",
     size = "small",
@@ -118,31 +142,79 @@ cc_test(
         "TALOS_GOLDEN_BOUNDS": "$(rlocationpath testdata/golden/bounds.json)",
         "TALOS_LOG_DUMP": "$(rlocationpath //talOS/launcher:log_dump)",
     },
-    # Independent cases (each shard writes under its own TEST_TMPDIR). Under
-    # macOS TSan all 58 cases sequentially exceeded the 60 s small limit, and
-    # four shards collide the two heaviest overflow-bitmap cases (indices 41
-    # and 49) plus SessionChannelByteCap (index 45) onto shard 1; six shards
-    # place every multi-second case on a separate shard (~2 to 24 s each).
-    shard_count = 6,
+    # Independent cases (each shard writes under its own TEST_TMPDIR). Heavy
+    # overflow-bitmap / multi-MiB / channel-byte-cap cases live in
+    # :review_caps_test; three shards keep :review_test well under the 60 s
+    # small limit under macOS TSan.
+    shard_count = 3,
     deps = [
         ":fixture",
         ":review",
         ":review_test_message",
+        ":review_test_support",
         "//talOS/driver_station",
         "//talOS/events:events_core",
         "//talOS/events:events_log",
         "//talOS/events:gap_testing",
         "//talOS/hardware",
         "//talOS/launcher:hardware_record",
-        "//talOS/launcher:session",
-        "//talOS/launcher:session_retention",
         "//talOS/process:test_support",
         "//talOS/protocol",
         "//talOS/telemetry:frames",
-        "@flatbuffers//:runtime_cc",
         "@googletest//:gtest_main",
         "@nlohmann_json//:json",
         "@rules_cc//cc/runfiles",
+    ],
+)
+
+# Timeline modes/alerts/runs, Host/static-file/session-id confinement,
+# manifest/declared/sim-scene endpoints and launcher-cache listing.
+cc_test(
+    name = "review_endpoints_test",
+    size = "small",
+    srcs = ["tests/review_endpoints_test.cc"],
+    shard_count = 3,
+    deps = [
+        ":fixture",
+        ":review",
+        ":review_test_message",
+        ":review_test_support",
+        "//studio/http:loopback",
+        "//talOS/driver_station",
+        "//talOS/events:events_core",
+        "//talOS/hardware",
+        "//talOS/launcher:session_retention",
+        "//talOS/process:test_support",
+        "//talOS/protocol",
+        "@googletest//:gtest_main",
+        "@nlohmann_json//:json",
+    ],
+)
+
+# Series cache LRU, request/session/schema/channel/overflow caps, multi-MiB
+# streaming RSS, publish/receipt skew and extreme timestamp edge cases.
+cc_test(
+    name = "review_caps_test",
+    size = "small",
+    srcs = ["tests/review_caps_test.cc"],
+    # Independent cases (each shard writes under its own TEST_TMPDIR). Under
+    # macOS TSan the multi-second overflow-bitmap, multi-MiB streaming and
+    # SessionChannelByteCap cases exceed the 60 s small limit if colocated;
+    # six shards place every multi-second case on a separate shard.
+    shard_count = 6,
+    deps = [
+        ":fixture",
+        ":review",
+        ":review_test_message",
+        ":review_test_support",
+        "//talOS/events:events_core",
+        "//talOS/events:events_log",
+        "//talOS/process:test_support",
+        "//talOS/schema:identity",
+        "//talOS/telemetry:channels",
+        "//talOS/telemetry:frames",
+        "@googletest//:gtest_main",
+        "@nlohmann_json//:json",
     ],
 )
 

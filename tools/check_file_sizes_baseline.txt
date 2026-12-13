@@ -4,17 +4,14 @@
 # `python3 tools/check_file_sizes.py --update-baseline` after shrinking a file.
 controller_processor/rio/src/test/cpp/PhoenixBackend_test.cpp 2911
 studio/bridge/tests/telemetry_test.cc 2320
-studio/review/tests/review_test.cc 3912
 studio/src/data/recorded.ts 1249
 studio/tests/drive.test.ts 2427
 studio/tests/recorded.test.tsx 1758
 talOS/bridge/hardware_node_test.cc 3322
 talOS/bridge/trust_test.cc 3204
 talOS/build/bundle_builder_test.py 2181
-talOS/configuration/config_test.cc 3264
 talOS/devices/devices_test.cc 3062
 talOS/devices/dynamic_action_test.cc 1621
-talOS/devices/target_test.cc 3383
 talOS/devices/testing_test.cc 1970
 talOS/events/input_replay_test.cc 4005
 talOS/events/log/log_test.cc 2955

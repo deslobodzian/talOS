@@ -225,6 +225,22 @@ talos_messages(
     visibility = ["//visibility:private"],
 )
 
+cc_library(
+    name = "target_test_support",
+    testonly = True,
+    hdrs = ["target_test_support.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":devices",
+        ":target_test_message",
+        ":testing",
+        "//talOS/driver_station",
+        "//talOS/hardware",
+        "//talOS/node:testing",
+        "@googletest//:gtest",
+    ],
+)
+
 cc_test(
     name = "target_test",
     size = "small",
@@ -232,6 +248,40 @@ cc_test(
     deps = [
         ":devices",
         ":target_test_message",
+        ":target_test_support",
+        ":testing",
+        "//talOS/driver_station",
+        "//talOS/hardware",
+        "//talOS/node:access",
+        "//talOS/node:testing",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "target_spell_test",
+    size = "small",
+    srcs = ["target_spell_test.cc"],
+    deps = [
+        ":devices",
+        ":target_test_message",
+        ":target_test_support",
+        ":testing",
+        "//talOS/driver_station",
+        "//talOS/hardware",
+        "//talOS/node:testing",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "target_arming_and_gate_test",
+    size = "small",
+    srcs = ["target_arming_and_gate_test.cc"],
+    deps = [
+        ":devices",
+        ":target_test_message",
+        ":target_test_support",
         ":testing",
         "//talOS/driver_station",
         "//talOS/hardware",

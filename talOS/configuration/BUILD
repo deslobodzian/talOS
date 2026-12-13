@@ -69,16 +69,54 @@ filegroup(
     visibility = ["//tools:__pkg__"],
 )
 
+cc_library(
+    name = "config_test_support",
+    testonly = True,
+    hdrs = ["config_test_support.h"],
+    deps = [
+        ":configuration",
+        "//talOS/hardware:codecs",
+        "//talOS/process:test_support",
+        "@googletest//:gtest",
+    ],
+)
+
 cc_test(
     name = "test",
     size = "small",
     srcs = ["config_test.cc"],
     data = [":resolution_cases"],
     deps = [
+        ":config_test_support",
+        ":configuration",
+        "//talOS/hardware:config",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "config_manifest_test",
+    size = "small",
+    srcs = ["config_manifest_test.cc"],
+    deps = [
+        ":config_test_support",
+        ":configuration",
+        "//talOS/hardware:config",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "config_simulation_test",
+    size = "small",
+    srcs = ["config_simulation_test.cc"],
+    data = [":resolution_cases"],
+    deps = [
+        ":config_test_support",
         ":configuration",
         "//talOS/hardware:codecs",
-        "//talOS/hardware:config",
-        "//talOS/process:test_support",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
     ],
