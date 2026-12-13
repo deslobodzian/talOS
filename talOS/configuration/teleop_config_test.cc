@@ -270,18 +270,27 @@ TEST(TeleopConfigTest, AcceptsSymbolicXboxButtonsAndModifierButtons) {
     std::string_view symbol;
     int expected_id;
   } cases[] = {
-      {"A", 1},          {"a", 1},          {"B", 2},
-      {"X", 3},          {"y", 4},          {"LB", 5},
-      {"left_bumper", 5}, {"RB", 6},        {"Right_Bumper", 6},
-      {"BACK", 7},       {"start", 8},      {"LEFT_STICK", 9},
+      {"A", 1},
+      {"a", 1},
+      {"B", 2},
+      {"X", 3},
+      {"y", 4},
+      {"LB", 5},
+      {"left_bumper", 5},
+      {"RB", 6},
+      {"Right_Bumper", 6},
+      {"BACK", 7},
+      {"start", 8},
+      {"LEFT_STICK", 9},
       {"right_stick", 10},
   };
   for (const auto& c : cases) {
     SCOPED_TRACE(c.symbol);
+    const std::string sym{c.symbol};
     const RobotConfig cfg = Parse(
-        "[[subsystems.test.teleop.bindings]]\nbutton = \"" +
-        std::string{c.symbol} + "\"\nmodifier_button = \"" +
-        std::string{c.symbol} + "\"\nwhile_held = { velocity_rps = 10.0 }\n");
+        "[[subsystems.test.teleop.bindings]]\nbutton = \"" + sym +
+        "\"\nmodifier_button = \"" + sym +
+        "\"\nwhile_held = { velocity_rps = 10.0 }\n");
     ASSERT_EQ(cfg.teleop.at("test").size(), 1u);
     const auto& b = cfg.teleop.at("test")[0];
     ASSERT_TRUE(b.button.has_value());
@@ -298,18 +307,22 @@ TEST(TeleopConfigTest, AcceptsSymbolicXboxAxes) {
     std::string_view symbol;
     int expected_index;
   } cases[] = {
-      {"LEFT_X", 0},       {"left_y", 1},        {"Left_Trigger", 2},
-      {"RIGHT_TRIGGER", 3}, {"right_x", 4},      {"RIGHT_Y", 5},
+      {"LEFT_X", 0},
+      {"left_y", 1},
+      {"Left_Trigger", 2},
+      {"RIGHT_TRIGGER", 3},
+      {"right_x", 4},
+      {"RIGHT_Y", 5},
   };
   for (const auto& c : cases) {
     SCOPED_TRACE(c.symbol);
-    const RobotConfig cfg = Parse(
-        "[[subsystems.test.teleop.bindings]]\naxis = \"" +
-        std::string{c.symbol} +
+    const std::string sym{c.symbol};
+    const std::string toml =
+        "[[subsystems.test.teleop.bindings]]\naxis = \"" + sym +
         "\"\nfield = \"velocity_rps\"\nscale = 1.0\n\n"
         "[[subsystems.test.teleop.bindings]]\naxis = \"" +
-        std::string{c.symbol} +
-        "\"\nthreshold = 0.5\nwhile_held = { velocity_rps = 10.0 }\n");
+        sym + "\"\nthreshold = 0.5\nwhile_held = { velocity_rps = 10.0 }\n";
+    const RobotConfig cfg = Parse(toml);
     ASSERT_EQ(cfg.teleop.at("test").size(), 2u);
     ASSERT_TRUE(cfg.teleop.at("test")[0].axis.has_value());
     EXPECT_EQ(*cfg.teleop.at("test")[0].axis, c.expected_index);
@@ -323,34 +336,33 @@ TEST(TeleopConfigTest, AcceptsSymbolicXboxAxes) {
 // remain unchanged.
 TEST(TeleopConfigTest, RejectsUnknownSymbolicNamesAndOutOfBoundsInts) {
   for (const std::string_view bad : {"\"\"", "\"Z\"", "\" A \"", "\"5\""}) {
-    ExpectRejected(
-        "[[subsystems.test.teleop.bindings]]\nbutton = " + std::string{bad} +
-            "\nwhile_held = { velocity_rps = 1.0 }\n",
-        "LEFT_BUMPER");
+    const std::string val{bad};
+    ExpectRejected("[[subsystems.test.teleop.bindings]]\nbutton = " + val +
+                       "\nwhile_held = { velocity_rps = 1.0 }\n",
+                   "LEFT_BUMPER");
     ExpectRejected(
         "[[subsystems.test.teleop.bindings]]\nbutton = 1\nmodifier_button = " +
-            std::string{bad} + "\nwhile_held = { velocity_rps = 1.0 }\n",
+            val + "\nwhile_held = { velocity_rps = 1.0 }\n",
         "RIGHT_BUMPER");
   }
   for (const std::string_view bad :
        {"\"\"", "\"Z_AXIS\"", "\" LEFT_X \"", "\"0\""}) {
-    ExpectRejected(
-        "[[subsystems.test.teleop.bindings]]\naxis = " + std::string{bad} +
-            "\nfield = \"velocity_rps\"\nscale = 1.0\n",
-        "LEFT_TRIGGER");
+    const std::string val{bad};
+    ExpectRejected("[[subsystems.test.teleop.bindings]]\naxis = " + val +
+                       "\nfield = \"velocity_rps\"\nscale = 1.0\n",
+                   "LEFT_TRIGGER");
   }
   for (const std::string_view bad_btn : {"0", "-1", "33", "true", "1.5"}) {
-    ExpectRejected(
-        "[[subsystems.test.teleop.bindings]]\nbutton = " +
-            std::string{bad_btn} + "\nwhile_held = { velocity_rps = 1.0 }\n",
-        ".button");
+    const std::string val{bad_btn};
+    ExpectRejected("[[subsystems.test.teleop.bindings]]\nbutton = " + val +
+                       "\nwhile_held = { velocity_rps = 1.0 }\n",
+                   ".button");
   }
   for (const std::string_view bad_axis : {"-1", "12", "false", "2.5"}) {
-    ExpectRejected(
-        "[[subsystems.test.teleop.bindings]]\naxis = " +
-            std::string{bad_axis} +
-            "\nfield = \"velocity_rps\"\nscale = 1.0\n",
-        ".axis");
+    const std::string val{bad_axis};
+    ExpectRejected("[[subsystems.test.teleop.bindings]]\naxis = " + val +
+                       "\nfield = \"velocity_rps\"\nscale = 1.0\n",
+                   ".axis");
   }
 }
 

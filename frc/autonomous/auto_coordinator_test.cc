@@ -479,9 +479,10 @@ TEST(MatchSessionTest, LoadConfigAcceptsCompassDegreePovSelection) {
   }
 
   // Legacy *_direction_index parameters remain backwards-compatible.
-  auto legacy_sim = talos::testing::Sim::FromToml(MakeBaseToml(
-      "selection_next_direction_index = 0\n"
-      "selection_previous_direction_index = 4"));
+  const std::string legacy_toml =
+      MakeBaseToml("selection_next_direction_index = 0\n"
+                   "selection_previous_direction_index = 4");
+  auto legacy_sim = talos::testing::Sim::FromToml(legacy_toml);
   auto& legacy_probe = legacy_sim.add<ParamProbeNode>("autonomous");
   const MatchSessionConfig legacy_cfg =
       MatchSession::LoadConfig(legacy_probe.node, 1u, 3u, 0u, kCommandTimeout);
@@ -1307,8 +1308,7 @@ steps = []
 [subsystems.autonomous.routine.gamma]
 steps = []
 )"));
-  ScopedTestAutoConfig cfg_guard{
-      TestAutoConfig{.progress_object = shm.name()}};
+  ScopedTestAutoConfig cfg_guard{TestAutoConfig{.progress_object = shm.name()}};
   auto& node = sim.add<TestAutoNode>("autonomous");
   talos::testing::SimHardware hw{sim};
 

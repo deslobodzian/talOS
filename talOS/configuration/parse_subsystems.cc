@@ -59,10 +59,8 @@ int ReadTeleopButton(const toml::table& tbl, const char* key,
         field_label + ": unknown Xbox button '" + text->get() +
         "' (valid: " + std::string{kXboxButtonNamesList} + ")");
   }
-  return static_cast<int>(
-      ReadBoundedInt(tbl, key, 1,
-                     static_cast<int64_t>(driver_station::kMaxButtons),
-                     field_label));
+  const auto max_btn = static_cast<int64_t>(driver_station::kMaxButtons);
+  return static_cast<int>(ReadBoundedInt(tbl, key, 1, max_btn, field_label));
 }
 
 int ReadTeleopAxis(const toml::table& tbl, const char* key,
@@ -75,10 +73,8 @@ int ReadTeleopAxis(const toml::table& tbl, const char* key,
         field_label + ": unknown Xbox axis '" + text->get() +
         "' (valid: " + std::string{kXboxAxisNamesList} + ")");
   }
-  return static_cast<int>(
-      ReadBoundedInt(tbl, key, 0,
-                     static_cast<int64_t>(driver_station::kMaxAxes - 1),
-                     field_label));
+  const auto max_axis = static_cast<int64_t>(driver_station::kMaxAxes - 1);
+  return static_cast<int>(ReadBoundedInt(tbl, key, 0, max_axis, field_label));
 }
 
 // Applies a [targets] table over `policy`: each listed mode is replaced. Keys

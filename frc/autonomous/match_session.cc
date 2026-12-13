@@ -148,9 +148,9 @@ MatchSessionConfig MatchSession::LoadConfig(const talos::Node& node,
   cfg.selection_port =
       node.param("selection_port_index", kDefaultSelectionPort);
   cfg.selection_pov = node.param("selection_pov_index", kDefaultSelectionPov);
-  const ResolvedPovDirection next = LoadPovDirectionParam(
-      node, "selection_next_direction_index", "selection_next_deg",
-      kDefaultSelectionNextDir);
+  const ResolvedPovDirection next =
+      LoadPovDirectionParam(node, "selection_next_direction_index",
+                            "selection_next_deg", kDefaultSelectionNextDir);
   const ResolvedPovDirection previous = LoadPovDirectionParam(
       node, "selection_previous_direction_index", "selection_previous_deg",
       kDefaultSelectionPreviousDir);

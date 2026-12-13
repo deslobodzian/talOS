@@ -56,15 +56,15 @@ int ValidateJoystickButtonParam(const talos::Node& node, const char* key,
     return static_cast<int>(*int_value);
   }
   std::optional<std::string> symbol;
+  const std::string valid_buttons{talos::config::kXboxButtonNamesList};
   try {
     symbol = node.optional_param<std::string>(key);
   } catch (const std::invalid_argument&) {
     throw std::invalid_argument(
         name + ": parameter '" + key + "' must be an integer <= " +
         std::to_string(talos::driver_station::kMaxButtons) +
-        " or an Xbox button name (" +
-        std::string{talos::config::kXboxButtonNamesList} +
-        ") in [subsystems." + name + "]");
+        " or an Xbox button name (" + valid_buttons + ") in [subsystems." +
+        name + "]");
   }
   if (!symbol) return fallback;
   if (const auto id = talos::config::ParseXboxButtonName(*symbol)) {
@@ -72,8 +72,7 @@ int ValidateJoystickButtonParam(const talos::Node& node, const char* key,
   }
   throw std::invalid_argument(
       name + ": parameter '" + key + "' has unknown Xbox button '" + *symbol +
-      "' (valid: " + std::string{talos::config::kXboxButtonNamesList} +
-      ") in [subsystems." + name + "]");
+      "' (valid: " + valid_buttons + ") in [subsystems." + name + "]");
 }
 
 double TeleopDrive::PositiveParam(const talos::Node& node, const char* key,

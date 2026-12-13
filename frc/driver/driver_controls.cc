@@ -112,9 +112,8 @@ TeleopDriveInput BuildTeleopDriveInput(const talos::DriverStation& ds,
   input.ds_teleop = ds.teleop();
   input.omega_override_radps = overrides.omega_override_radps;
   input.heading_override_rad = overrides.heading_override_rad;
-  input.alliance_red =
-      overrides.alliance_flip &&
-      ds.alliance() == talos::driver_station::Alliance::kRed;
+  input.alliance_red = overrides.alliance_flip &&
+                       ds.alliance() == talos::driver_station::Alliance::kRed;
 
   if (controls.port < 0 ||
       controls.port >= static_cast<int>(talos::driver_station::kMaxJoysticks)) {
@@ -134,8 +133,8 @@ TeleopDriveInput BuildTeleopDriveInput(const talos::DriverStation& ds,
       .y_norm = controls.invert_strafe ? -raw_strafe : raw_strafe,
       .rotation_norm = controls.invert_turn ? -raw_turn : raw_turn,
   };
-  input.rezero_pressed = controls.rezero_button_id > 0 &&
-                         stick.button(controls.rezero_button_id);
+  input.rezero_pressed =
+      controls.rezero_button_id > 0 && stick.button(controls.rezero_button_id);
 
   const bool slow_mode = controls.slow_mode_button_id > 0 &&
                          stick.button(controls.slow_mode_button_id);

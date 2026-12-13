@@ -247,8 +247,8 @@ robot_relative_button_id = "RB"
   // robot -Y; full turn (rx=-1, inverted -> +1) commands +max angular.
   hw.set_driver_station(make_pkt(kTeleopEnabled, 0.0f, -1.0f, -1.0f));
   sim.step(20ms);
-  auto lane = LatestTarget<drivetrain::ChassisTarget>(sim, "drivetrain",
-                                                      "teleop");
+  auto lane =
+      LatestTarget<drivetrain::ChassisTarget>(sim, "drivetrain", "teleop");
   ASSERT_TRUE(lane.has_value() && lane->active != 0);
   EXPECT_NEAR(lane->message.vx_mps(), 0.0, 1e-9);
   EXPECT_NEAR(lane->message.vy_mps(), -kMaxLinearMps, 1e-9);
@@ -338,8 +338,8 @@ robot_relative_button_id = 0
   pkt.joysticks[0].axes[1] = -1.0f;
   hw.set_driver_station(pkt);
   sim.step(20ms);
-  auto lane = LatestTarget<drivetrain::ChassisTarget>(sim, "drivetrain",
-                                                      "teleop");
+  auto lane =
+      LatestTarget<drivetrain::ChassisTarget>(sim, "drivetrain", "teleop");
   ASSERT_TRUE(lane.has_value() && lane->active != 0);
   EXPECT_NEAR(lane->message.vx_mps(), kMaxLinearMps, 1e-9);
 

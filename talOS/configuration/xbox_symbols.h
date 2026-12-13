@@ -3,7 +3,6 @@
 // WPILib standard Xbox controller symbolic button (1-based) and axis (0-based)
 // names shared by teleop configuration parsing and driver controls.
 
-#include <array>
 #include <cstddef>
 #include <optional>
 #include <string_view>
@@ -53,30 +52,29 @@ constexpr bool AsciiEqualsIgnoreCase(std::string_view lhs,
   return true;
 }
 
-inline constexpr std::array<std::pair<std::string_view, int>, 12>
-    kXboxButtons{{
-        {"A", kXboxButtonA},
-        {"B", kXboxButtonB},
-        {"X", kXboxButtonX},
-        {"Y", kXboxButtonY},
-        {"LB", kXboxButtonLeftBumper},
-        {"LEFT_BUMPER", kXboxButtonLeftBumper},
-        {"RB", kXboxButtonRightBumper},
-        {"RIGHT_BUMPER", kXboxButtonRightBumper},
-        {"BACK", kXboxButtonBack},
-        {"START", kXboxButtonStart},
-        {"LEFT_STICK", kXboxButtonLeftStick},
-        {"RIGHT_STICK", kXboxButtonRightStick},
-    }};
+inline constexpr std::pair<std::string_view, int> kXboxButtons[] = {
+    {"A", kXboxButtonA},
+    {"B", kXboxButtonB},
+    {"X", kXboxButtonX},
+    {"Y", kXboxButtonY},
+    {"LB", kXboxButtonLeftBumper},
+    {"LEFT_BUMPER", kXboxButtonLeftBumper},
+    {"RB", kXboxButtonRightBumper},
+    {"RIGHT_BUMPER", kXboxButtonRightBumper},
+    {"BACK", kXboxButtonBack},
+    {"START", kXboxButtonStart},
+    {"LEFT_STICK", kXboxButtonLeftStick},
+    {"RIGHT_STICK", kXboxButtonRightStick},
+};
 
-inline constexpr std::array<std::pair<std::string_view, int>, 6> kXboxAxes{{
+inline constexpr std::pair<std::string_view, int> kXboxAxes[] = {
     {"LEFT_X", kXboxAxisLeftX},
     {"LEFT_Y", kXboxAxisLeftY},
     {"LEFT_TRIGGER", kXboxAxisLeftTrigger},
     {"RIGHT_TRIGGER", kXboxAxisRightTrigger},
     {"RIGHT_X", kXboxAxisRightX},
     {"RIGHT_Y", kXboxAxisRightY},
-}};
+};
 
 }  // namespace detail
 
