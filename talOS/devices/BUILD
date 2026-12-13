@@ -103,6 +103,7 @@ cc_library(
     testonly = True,
     srcs = [
         "testing.cc",
+        "testing_backend.cc",
         "testing_gateway.cc",
         "testing_internal.h",
     ],

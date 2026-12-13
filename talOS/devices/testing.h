@@ -62,12 +62,13 @@
 // As on the gateway, a tick that finds enable() changed since the last tick of
 // the boot starts a new epoch with every output neutral, so a request built
 // from a State before an enable or disable never drives after it.
-// Unlike the gateway, enable() is independent of the Driver Station packet
-// set_driver_station() forwards (a test sets both), that packet goes out
-// with every State rather than on the 20 ms cadence and at each new mode,
-// requests are not checked against the config id, motor limits or soft
-// limits. Three further differences from hardware::Gateway over
-// hardware::SimBackend are intentional and pinned in
+// Unlike the RoboRIO endpoint, enable() is independent of the Driver Station
+// packet set_driver_station() forwards (a test sets both), and that packet
+// goes out with every State rather than on the 20 ms cadence and at each new
+// mode. SimHardware runs an in-process hardware::Gateway over a scriptable
+// backend, so config-id, epoch, motor-limit, soft-limit, follower, reset, and
+// total-loss gates are the gateway's own. Three differences from
+// hardware::Gateway over hardware::SimBackend are intentional and pinned in
 // simhardware_differential_test.cc:
 // 1. Latency (1 State earlier): each tick collects the requests published
 //    before it and applies them in that tick's State, so a request built from
