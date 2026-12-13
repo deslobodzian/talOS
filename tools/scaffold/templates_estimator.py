@@ -4,6 +4,9 @@ from .templates_cpp import (
     CC_TEST_FIXTURE_END,
     CC_TEST_HEAD,
     CC_TEST_RUNFILE,
+    cc_header,
+    cc_impl,
+    cc_update_does_not_allocate_test,
 )
 from .templates_py import (
     PY_TEST_END,
@@ -46,19 +49,7 @@ valid while one arrived within observation_timeout_us; fuse odometry here
 talOS's Python requirements). It drives nothing, so it runs whether the
 robot is enabled or not."""
 
-CC_ESTIMATOR_HEADER = """\
-#pragma once
-
-#include <array>
-#include <cstddef>
-#include <cstdint>
-#include <optional>
-#include <vector>
-
-@INCLUDES@
-
-namespace @NAME@ {
-
+CC_ESTIMATOR_HEADER = cc_header("""\
 // A pose estimator.
 @DOC@
 class @PASCAL@ {
@@ -100,26 +91,9 @@ class @PASCAL@ {
   std::optional<talos::Time> last_accepted_;
   std::uint32_t accepted_{0};
   std::uint32_t rejected_{0};
-};
+};""", std_includes=("array", "cstddef", "cstdint", "optional", "vector"))
 
-}  // namespace @NAME@
-"""
-
-CC_ESTIMATOR_IMPL = """\
-#include "@NAME@/@NAME@.h"
-
-#include <chrono>
-#include <cmath>
-#include <cstddef>
-#include <cstdint>
-#include <optional>
-#include <stdexcept>
-#include <string>
-#include <vector>
-
-@INCLUDES@
-
-namespace @NAME@ {
+CC_ESTIMATOR_IMPL = cc_impl("""\
 namespace {
 
 constexpr std::int64_t kDefaultObservationTimeoutUs = 500'000;
@@ -195,10 +169,7 @@ void @PASCAL@::update() {
       last_accepted_.has_value() && node_.now() - *last_accepted_ <= timeout_;
   state_.send(State{sample_time_ns_, pose_, geometry::Twist2d{}, valid, false,
                     accepted_, rejected_});
-}
-
-}  // namespace @NAME@
-"""
+}""", std_includes=("chrono", "cmath", "cstddef", "cstdint", "optional", "stdexcept", "string", "vector"), leading_blank=False)
 
 CC_ESTIMATOR_TEST = CC_TEST_HEAD + """\
 using talos::testing::AllocationProbe;
@@ -353,21 +324,12 @@ TEST(@PASCAL@Parameters, BadParameterFailsConstruction) {
   }
 }
 
-// REQ-RT-06: a tick that drains a queued observation, picks it and publishes
-// the estimate allocates nothing.
-TEST_F(@PASCAL@Test, UpdateDoesNotAllocate) {
-  if (const auto why = AllocationProbe::Unsupported(); !why.empty()) {
-    GTEST_SKIP() << why;
-  }
-  sim.step(40ms);
-  Observe("@CAMERA_A@", 1.0, 2.0);
-  AllocationProbe probe;
-  probe.start();
-  sim.step(60ms);
-  EXPECT_EQ(probe.stop(), 0u) << probe.sites();
-  EXPECT_EQ(Latest().observation_accepted_count(), 1u);
-}
-
+""" + cc_update_does_not_allocate_test(
+    "// REQ-RT-06: a tick that drains a queued observation, picks it and publishes\n"
+    "// the estimate allocates nothing.",
+    '  sim.step(40ms);\n  Observe("@CAMERA_A@", 1.0, 2.0);\n',
+    "EXPECT_EQ(Latest().observation_accepted_count(), 1u);",
+) + """
 }  // namespace
 }  // namespace @NAME@
 """

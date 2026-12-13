@@ -63,6 +63,8 @@ from tools import new_subsystem
 from tools import sync_manifest
 from tools import trace
 from tools.new_subsystem import Refused, fill, rel, shown
+from tools.scaffold.common import write_file_tree, write_planned
+from tools.scaffold.workspace import generate_manifest
 from tools.scaffold.standalone_robot import (
     BAZELIGNORE,
     COPY,
@@ -378,23 +380,15 @@ def plan(root, name, mechanism, lang, kind="velocity", parent="."):
 
     with tempfile.TemporaryDirectory() as scratch:
         files = robot_files(robot, name)
-        for path, content in files.items():
-            full = os.path.join(scratch, path)
-            os.makedirs(os.path.dirname(full), exist_ok=True)
-            with open(full, "w", encoding="utf-8") as f:
-                f.write(content)
+        write_file_tree(scratch, files)
         if mechanism is None:
             # Nothing adds an entry, so generate both manifests here.
             can_id = None
             configuration = f"{robot}/main_processor/configuration"
             for config in (f"{configuration}/robot.toml",
                            f"{configuration}/{new_subsystem.SIM_CONFIGS[0]}"):
-                try:
-                    manifest = sync_manifest.generate(scratch, config)
-                except sync_manifest.ManifestError as err:
-                    raise Refused(f"cannot generate the manifest of "
-                                  f"{config}: {err}")
-                files[sync_manifest.manifest_path(config)] = manifest
+                files[sync_manifest.manifest_path(config)] = generate_manifest(
+                    scratch, config, verb="generate")
         else:
             # new_subsystem resolves the config with the real resolver, adds
             # the [[subsystems]] entry and generates robot_manifest.bzl.
@@ -572,11 +566,7 @@ def main(argv):
     if args.dry_run:
         new_subsystem.show(root, writes)
     else:
-        for path, _, content in writes:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "w", encoding="utf-8", newline="\n") as f:
-                f.write(content)
-            print(f"wrote {shown(root, path)}")
+        write_planned(root, writes)
     real_root = os.path.realpath(root)
     robot = rel(real_root, os.path.join(real_root, args.dir, args.name))
     if args.mechanism is not None:

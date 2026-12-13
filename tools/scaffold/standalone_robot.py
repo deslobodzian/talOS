@@ -15,7 +15,14 @@ import tempfile
 
 from tools import sync_manifest
 
-from .common import Refused, check_node_name, check_package_name, fill
+from .common import (
+    Refused,
+    check_node_name,
+    check_package_name,
+    fill,
+    validate_standalone_target,
+    write_file_tree,
+)
 
 # --standalone: the fixture a robot repository is copied from, relative to
 # the talOS checkout.
@@ -363,11 +370,7 @@ def check_manifest(files):
     known = {sync_manifest.label_path(lbl): lbl
              for lbl in sync_manifest.listed_labels(manifest)}
     with tempfile.TemporaryDirectory() as scratch:
-        for path, content in files.items():
-            full = os.path.join(scratch, path)
-            os.makedirs(os.path.dirname(full), exist_ok=True)
-            with open(full, "w", encoding="utf-8") as f:
-                f.write(content)
+        write_file_tree(scratch, files)
         try:
             nodes, read = sync_manifest.resolve(scratch, "robot.toml",
                                                 available=set(known))
@@ -405,20 +408,8 @@ def plan_repository(talos_root, target_dir, name, fixture=None):
     checkout at `talos_root`."""
     if problem := check_robot_name(name):
         raise Refused(problem)
-    typed = os.path.abspath(target_dir)
-    if os.path.islink(typed):
-        raise Refused(f"{target_dir} is a symbolic link")
-    talos_real = os.path.realpath(talos_root)
-    target = os.path.realpath(typed)
-    if target == talos_real or target.startswith(talos_real + os.sep):
-        raise Refused(f"{target_dir} is inside the talOS checkout "
-                      f"{talos_real}; a robot repository is a workspace "
-                      "of its own, outside it")
-    if os.path.lexists(typed):
-        if not os.path.isdir(typed):
-            raise Refused(f"{target_dir} already exists and is not a directory")
-        if os.listdir(typed):
-            raise Refused(f"{target_dir} already exists and is not empty")
+    typed, talos_real, target = validate_standalone_target(
+        target_dir, talos_root, "robot")
     fixture = fixture or os.path.join(talos_real, FIXTURE)
     talos, _ = talos_path(talos_real, target)
     files = {}

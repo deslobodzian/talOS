@@ -278,21 +278,26 @@ if __name__ == "__main__":
     unittest.main()
 '''
 
-_PY_VELOCITY_DRIVES_TEST = """\
+
+def _py_scalar_drives_test(motor_name, active_mode, state_field,
+                           state_expected, demand="30.0", pre_hold=""):
+    return f"""\
     # REQ-SAFE-07
     def test_drives_at_a_live_lane(self):
         self.teleop()
-        self.hold(30.0, 0.06)
-        request = self.hw.applied_motor("@NAME@", "@NAME@_motor")
-        self.assertEqual(request.mode, talos.Mode.VELOCITY)
-        self.assertEqual(request.demand, 30.0)
+{pre_hold}        self.hold({demand}, 0.06)
+        request = self.hw.applied_motor("@NAME@", "{motor_name}")
+        self.assertEqual(request.mode, {active_mode})
+        self.assertEqual(request.demand, {demand})
         state = self.state()
         self.assertTrue(state.enabled)
-        self.assertEqual(state.velocity_rps, 12.5)
+        self.assertEqual(state.{state_field}, {state_expected})
         self.assertTrue(state.connected)
 """
 
-_PY_VELOCITY_CASES_8_9 = """\
+
+def _py_scalar_cases_8_9(active_mode, state_field, case_9):
+    return f"""\
     # REQ-SAFE-04: NaN and either infinity, each sent while driving, go
     # neutral. The flush neutralizes a non-finite demand of any node, so
     # `enabled` false is what shows this node refused it (a check for NaN
@@ -303,18 +308,27 @@ _PY_VELOCITY_CASES_8_9 = """\
             with self.subTest(demand=bad):
                 self.hold(30.0, 0.04)
                 # Driving before the bad demand.
-                self.assertEqual(self.applied(), talos.Mode.VELOCITY)
+                self.assertEqual(self.applied(), {active_mode})
                 self.hold(bad, 0.04)
                 self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
                 self.assertEqual(self.applied(), talos.Mode.NEUTRAL)
                 state = self.state()
                 self.assertFalse(state.enabled)
-                self.assertTrue(math.isfinite(state.velocity_rps))
+                self.assertTrue(math.isfinite(state.{state_field}))
 
+{case_9}"""
+
+
+_PY_NO_PARAMS_CASE_9 = """\
     # matrix: n/a 9 (the @NAME@ reads no parameters)
     # Once this node calls node.param(...), replace the line above with a
     # test_bad_parameter_fails_construction test.
 """
+
+_PY_VELOCITY_DRIVES_TEST = _py_scalar_drives_test(
+    "@NAME@_motor", "talos.Mode.VELOCITY", "velocity_rps", "12.5")
+_PY_VELOCITY_CASES_8_9 = _py_scalar_cases_8_9(
+    "talos.Mode.VELOCITY", "velocity_rps", _PY_NO_PARAMS_CASE_9)
 
 _PY_DEFAULT_COMMENTS = {
     2: "    # REQ-CONTRACT-25: matrix case 2, `state` still published with\n"
@@ -351,6 +365,7 @@ def build_py_actuator_test(
     *,
     setup_head=None,
     setup_extra='self.hw.set_motor("@NAME@", "@NAME@_motor", 0.0, 12.5)',
+    teleop_step="        self.sim.step(0.01)\n",
     send_arg=("demand", "velocity_rps"),
     motor_name="@NAME@_motor",
     active_mode="talos.Mode.VELOCITY",
@@ -366,8 +381,10 @@ def build_py_actuator_test(
                           "        # so the node's own feedback gate is what stops it.\n",
     helper_extra="",
     feedback_pre_assert="",
+    other_mode_pre_hold="",
     verbose_notes=True,
     extra_tests="",
+    post_matrix_tests="",
 ):
     """Build the Python actuator node test matrix template (defaults to velocity)."""
     if setup_head is None:
@@ -394,6 +411,10 @@ def build_py_actuator_test(
         "        # The same target stamped with the current generation drives at once.\n"
         if verbose_notes else ""
     )
+    end = (
+        PY_TEST_END.replace("\n\nif __name__", post_matrix_tests + "\n\nif __name__")
+        if post_matrix_tests else PY_TEST_END
+    )
     return (
         '''\
 """Node tests: the class on talos.testing.Sim.
@@ -413,8 +434,7 @@ repository): the case names are the matrix's, which talos's
         teleop lane. Steps so the mode is current before any lane."""
         self.hw.enable(enabled)
         self.hw.set_driver_station(enabled=True, teleop=True)
-        self.sim.step(0.01)
-
+{teleop_step}
 {helper_extra}    def send(self, {send_param}, source="teleop", mode_since_us=None):
         """One target on a lane, stamped like a producer that has drained
         the newest Driver Station packet, or with `mode_since_us`."""
@@ -509,7 +529,7 @@ repository): the case names are the matrix's, which talos's
 {c[10]}
     def test_other_modes_lane_is_ignored(self):
         self.teleop()
-        self.hold({cmd}, 0.04, source="auto"){om_c1}
+{other_mode_pre_hold}        self.hold({cmd}, 0.04, source="auto"){om_c1}
         self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
         self.sim.release_target(@PASCAL@Target, "@NAME@", "auto")
         self.hold({cmd}, 0.04){om_c2}
@@ -542,7 +562,7 @@ repository): the case names are the matrix's, which talos's
         self.assertEqual(self.mode(), {active_mode})
 
 {extra_tests}'''
-        + PY_TEST_END
+        + end
     )
 
 
@@ -749,3 +769,46 @@ PY_POSITION_RAW_TESTS = '''
         self.assertEqual(self.state().homing, @PASCAL@Homing.HOMED)
         self.assertEqual(self.mode(), talos.Mode.MOTION_MAGIC)
 '''
+
+_PY_POSITION_SETUP_EXTRA = (
+    'self.hw.set_motor("@NAME@", "@NAME@", 0.0, 0.0)\n'
+    '        # Starts at rest on its home switch (closed reads\n'
+    '        # False, see set_home): zeroed without moving.\n'
+    '        self.hw.set_digital_input("@NAME@", "@NAME@_home", False)'
+)
+
+def _py_position_test(*, raw):
+    auto_val = "1.0" if raw else "20.0"
+    return build_py_actuator_test(
+        setup_extra=_PY_POSITION_SETUP_EXTRA,
+        teleop_step=(
+            "        self.sim.step(0.06)  # at rest on a switch: zeroed\n"
+            if raw else
+            "        self.sim.step(0.06)  # home_samples ticks on a switch\n"
+        ),
+        send_arg=("demand", "position_rot"),
+        motor_name="@NAME@",
+        active_mode="talos.Mode.MOTION_MAGIC",
+        auto_cmd=auto_val,
+        auto_demand=auto_val,
+        feedback_device="@NAME@",
+        drives_test=_py_scalar_drives_test(
+            "@NAME@", "talos.Mode.MOTION_MAGIC", "position_rot", "0.0",
+            demand="1.5" if raw else "30.0",
+            pre_hold=(
+                "        self.set_home(False)  # zeroed on the switch, it leaves it\n"
+                if raw else ""
+            )),
+        cases_8_9=_py_scalar_cases_8_9(
+            "talos.Mode.MOTION_MAGIC", "position_rot",
+            _PY_NO_PARAMS_CASE_9 if raw else PY_POSITION_PARAMETERS),
+        other_mode_pre_hold=(
+            "        self.set_home(False)  # until it opens, no farther than HOME_MARGIN_ROT\n"
+            if raw else ""
+        ),
+        post_matrix_tests=PY_POSITION_RAW_TESTS if raw else PY_POSITION_TESTS,
+    )
+
+
+PY_POSITION_TEST = _py_position_test(raw=False)
+PY_POSITION_RAW_TEST = _py_position_test(raw=True)

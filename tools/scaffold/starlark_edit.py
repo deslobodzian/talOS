@@ -1,6 +1,7 @@
 """Starlark tokenizer and AST helpers for editing robot BUILD files."""
 
 import ast
+import os
 import re
 import typing
 
@@ -250,6 +251,30 @@ def sim_test_loads(build, talos, manifest):
                       ("SIM_NODES", "NODES")])
 
 
+def str_const(node):
+    """Return the string value of an `ast.Constant`, else None."""
+    return (node.value if isinstance(node, ast.Constant)
+            and isinstance(node.value, str) else None)
+
+
+def find_calls(tree, func_name):
+    """Yield every `ast.Call` to bare identifier `func_name` in `tree`."""
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == func_name):
+            yield node
+
+
+def find_build_file(directory):
+    """Path to `BUILD.bazel` or `BUILD` in `directory`, or None."""
+    for name in ("BUILD.bazel", "BUILD"):
+        path = os.path.join(directory, name)
+        if os.path.isfile(path):
+            return path
+    return None
+
+
 def ast_span(text, node):
     """Character (start, end) of `node` in `text` (AST columns are UTF-8
     byte offsets)."""
@@ -300,14 +325,10 @@ def retarget_talos_sim(build, old_config, new_config, old_manifest):
     except SyntaxError:
         return build
     sims = []
-    for node in ast.walk(module):
-        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                and node.func.id == "talos_sim"):
-            keywords = {k.arg: k.value for k in node.keywords
-                        if k.arg is not None}
-            name = keywords.get("name")
-            if isinstance(name, ast.Constant) and name.value == "sim":
-                sims.append(node)
+    for node in find_calls(module, "talos_sim"):
+        keywords = {k.arg: k.value for k in node.keywords if k.arg is not None}
+        if str_const(keywords.get("name")) == "sim":
+            sims.append(node)
     if len(sims) != 1:
         return build
     call = sims[0]
@@ -320,11 +341,9 @@ def retarget_talos_sim(build, old_config, new_config, old_manifest):
     config_node = keywords.get("config")
     data_node = keywords.get("data")
     nodes_node = keywords.get("nodes")
-    if not (isinstance(config_node, ast.Constant)
-            and isinstance(config_node.value, str)
-            and data_node is not None and nodes_node is not None):
+    label = str_const(config_node)
+    if label is None or data_node is None or nodes_node is None:
         return build
-    label = config_node.value
     for prefix in ("//:", ":", ""):
         if label == prefix + old_config:
             break

@@ -35,13 +35,65 @@ cc_test(
 )
 """
 
-CC_HEADER = """\
-#pragma once
 
-@INCLUDES@
+def cc_header(body, std_includes=()):
+    """Wrap a C++ node header body with `#pragma once`, includes, and namespace."""
+    std_block = (
+        "".join(f"#include <{inc}>\n" for inc in std_includes) + "\n"
+        if std_includes else ""
+    )
+    return (
+        "#pragma once\n\n"
+        f"{std_block}@INCLUDES@\n\n"
+        "namespace @NAME@ {\n\n"
+        f"{body}\n\n"
+        "}  // namespace @NAME@\n"
+    )
 
-namespace @NAME@ {
 
+def cc_impl(body, std_includes=(), *, leading_blank=True):
+    """Wrap a C++ node implementation body with its header include and namespace."""
+    std_block = (
+        "\n" + "".join(f"#include <{inc}>\n" for inc in std_includes)
+        if std_includes else ""
+    )
+    gap = "\n" if leading_blank else ""
+    return (
+        '#include "@NAME@/@NAME@.h"\n'
+        f"{std_block}\n"
+        "@INCLUDES@\n\n"
+        f"namespace @NAME@ {{\n{gap}"
+        f"{body}\n\n"
+        "}  // namespace @NAME@\n"
+    )
+
+
+def cc_actuator_class(doc, *, extra_public="", private_body="",
+                      extra_private=""):
+    """Build a C++ actuator node header from its doc comment and members."""
+    return cc_header(
+        f"{doc}\n"
+        "class @PASCAL@ {\n"
+        " public:\n"
+        f"{extra_public}"
+        "  explicit @PASCAL@(talos::Node& node);\n\n"
+        "  void update();\n\n"
+        " private:\n"
+        f"{private_body}"
+        "  talos::Target<Target> target_;\n"
+        "  talos::Publisher<State> state_;\n"
+        f"{extra_private}"
+        "};"
+    )
+
+
+_CC_TARGET_STATE_USINGS = (
+    "  using Target = @PASCAL@Target;\n"
+    "  using State = @PASCAL@State;\n"
+)
+
+CC_HEADER = cc_actuator_class(
+    """\
 // Drives the motor at the velocity its target asks for and reports what it
 // did on /@NAME@/state. Gains live in the robot config, slot0 of
 // [motors.@NAME@_motor]; the motor controller closes the velocity loop
@@ -51,34 +103,12 @@ namespace @NAME@ {
 // Nothing asks yet. A teleop or autonomous producer writes its own lane,
 // /@NAME@/target/<source>, with talos::TargetLane; talos::Target
 // picks the live lane by the policy in [robot.targets] or the subsystem's
-// [targets].
-class @PASCAL@ {
- public:
-  using Target = @PASCAL@Target;
-  using State = @PASCAL@State;
+// [targets].""",
+    extra_public=_CC_TARGET_STATE_USINGS + "\n",
+    private_body="  talos::Motor motor_;\n",
+)
 
-  explicit @PASCAL@(talos::Node& node);
-
-  void update();
-
- private:
-  talos::Motor motor_;
-  talos::Target<Target> target_;
-  talos::Publisher<State> state_;
-};
-
-}  // namespace @NAME@
-"""
-
-CC_IMPL = """\
-#include "@NAME@/@NAME@.h"
-
-#include <cmath>
-
-@INCLUDES@
-
-namespace @NAME@ {
-
+CC_IMPL = cc_impl("""\
 @PASCAL@::@PASCAL@(talos::Node& node)
     : motor_{node, "@NAME@_motor"},
       target_{node},
@@ -91,10 +121,8 @@ void @PASCAL@::update() {
   // Otherwise nothing is set and the flush sends neutral.
   if (drive) motor_.set_velocity(t->velocity_rps());
   state_.send(State{drive, motor_.velocity(), motor_.connected()});
-}
+}""", std_includes=("cmath",))
 
-}  // namespace @NAME@
-"""
 # The first paragraph of a position node's class comment, both kinds.
 CC_POSITION_CLASS_DOC = """\
 // Drives the mechanism to the position its target asks for and reports
@@ -104,14 +132,8 @@ CC_POSITION_CLASS_DOC = """\
 //
 """
 
-CC_POSITION_HEADER = """\
-#pragma once
-
-@INCLUDES@
-
-namespace @NAME@ {
-
-""" + CC_POSITION_CLASS_DOC + """\
+CC_POSITION_HEADER = cc_actuator_class(
+    CC_POSITION_CLASS_DOC + """\
 // The control is a talos::mechanisms::PositionMechanism, configured by the
 // subsystem file: the motor [motors.@NAME@] and the
 // parameter table [@NAME@] (keys and units in the talos repository's
@@ -122,38 +144,18 @@ namespace @NAME@ {
 // RoboRIO reboot drops that zero, a live goal drives toward the switch at
 // homing_v instead. A homing timeout, a homing push that does not move, or
 // the switch reading closed well into the travel (stuck) latches FAILED,
-// neutral, until the Driver Station reports disabled.
-class @PASCAL@ {
- public:
-  using Target = @PASCAL@Target;
-  using State = @PASCAL@State;
-  using Homing = @PASCAL@Homing;
+// neutral, until the Driver Station reports disabled.""",
+    extra_public=_CC_TARGET_STATE_USINGS + "  using Homing = @PASCAL@Homing;\n\n",
+    private_body=(
+        "  Homing HomingState() const;\n\n"
+        "  // A helper, not a requirement: it homes, clamps goals to the travel and\n"
+        "  // latches faults. The node may drive its talos::Motor directly instead\n"
+        "  // (or scaffold with --type position --raw; see docs/BRINGUP.md).\n"
+        "  talos::mechanisms::PositionMechanism mechanism_;\n"
+    ),
+)
 
-  explicit @PASCAL@(talos::Node& node);
-
-  void update();
-
- private:
-  Homing HomingState() const;
-
-  // A helper, not a requirement: it homes, clamps goals to the travel and
-  // latches faults. The node may drive its talos::Motor directly instead
-  // (or scaffold with --type position --raw; see docs/BRINGUP.md).
-  talos::mechanisms::PositionMechanism mechanism_;
-  talos::Target<Target> target_;
-  talos::Publisher<State> state_;
-};
-
-}  // namespace @NAME@
-"""
-
-CC_POSITION_IMPL = """\
-#include "@NAME@/@NAME@.h"
-
-@INCLUDES@
-
-namespace @NAME@ {
-
+CC_POSITION_IMPL = cc_impl("""\
 @PASCAL@::@PASCAL@(talos::Node& node)
     : mechanism_{node, "@NAME@"},
       target_{node},
@@ -178,22 +180,13 @@ void @PASCAL@::update() {
   using Phase = talos::mechanisms::PositionPhase;
   if (mechanism_.phase() == Phase::kFaulted) return Homing::FAILED;
   return mechanism_.homed() ? Homing::HOMED : Homing::HOMING;
-}
-
-}  // namespace @NAME@
-"""
+}""")
 
 # --type position --raw: the same mechanism with every homing and limit rule
 # written out in the student's own file, no talOS/mechanisms. See
 # talOS/mechanisms/position_mechanism.h for the shared library rules.
-CC_POSITION_RAW_HEADER = """\
-#pragma once
-
-@INCLUDES@
-
-namespace @NAME@ {
-
-""" + CC_POSITION_CLASS_DOC + """\
+CC_POSITION_RAW_HEADER = cc_actuator_class(
+    CC_POSITION_CLASS_DOC + """\
 // Every line of the control is in @NAME@.cc: it homes on the switch
 // @NAME@_home, then runs Motion Magic inside a fixed travel.
 // Positions count from that switch, not from where the motor powered on.
@@ -202,11 +195,8 @@ namespace @NAME@ {
 // kHomingVolts instead. A push that runs past its bound, or the switch still
 // reading closed after the first move off it, latches FAILED, neutral, until
 // the Driver Station reports disabled. docs/BRINGUP.md in the talos
-// repository covers bring-up and safety checks for the mechanism.
-class @PASCAL@ {
- public:
-  using Target = @PASCAL@Target;
-  using State = @PASCAL@State;
+// repository covers bring-up and safety checks for the mechanism.""",
+    extra_public=_CC_TARGET_STATE_USINGS + """\
   using Homing = @PASCAL@Homing;
 
   // PLACEHOLDER values, sized for the simulation new_subsystem's `Next:`
@@ -232,34 +222,20 @@ class @PASCAL@ {
   // Slower than this the motor is at rest, and the switch may zero it.
   static constexpr double kRestRps = 0.05;
 
-  explicit @PASCAL@(talos::Node& node);
+""",
+    private_body=(
+        "  talos::Motor motor_;\n"
+        "  talos::DigitalInput home_;\n"
+        "  talos::DriverStation ds_;\n"
+    ),
+    extra_private=(
+        "  bool failed_ = false;\n"
+        "  bool left_switch_ = false;\n"
+        "  int push_ticks_ = 0;\n"
+    ),
+)
 
-  void update();
-
- private:
-  talos::Motor motor_;
-  talos::DigitalInput home_;
-  talos::DriverStation ds_;
-  talos::Target<Target> target_;
-  talos::Publisher<State> state_;
-  bool failed_ = false;
-  bool left_switch_ = false;
-  int push_ticks_ = 0;
-};
-
-}  // namespace @NAME@
-"""
-
-CC_POSITION_RAW_IMPL = """\
-#include "@NAME@/@NAME@.h"
-
-#include <algorithm>
-#include <cmath>
-
-@INCLUDES@
-
-namespace @NAME@ {
-
+CC_POSITION_RAW_IMPL = cc_impl("""\
 @PASCAL@::@PASCAL@(talos::Node& node)
     : motor_{node, "@NAME@"},
       home_{node, "@NAME@_home"},
@@ -325,11 +301,7 @@ void @PASCAL@::update() {
   if (failed_) homing = Homing::FAILED;
   state_.send(
       State{drove, motor_.position(), motor_.connected(), at_goal, homing});
-}
-
-}  // namespace @NAME@
-"""
-
+}""", std_includes=("algorithm", "cmath"))
 
 CC_MAIN = """\
 #include "@NAME@/@NAME@.h"
@@ -386,49 +358,81 @@ CC_TEST_FIXTURE_END = """\
 };
 """
 
-_CC_VELOCITY_DRIVES_TEST = """\
+
+def cc_update_does_not_allocate_test(comment, setup, post_assert):
+    """Build the matrix case 12 UpdateDoesNotAllocate test block."""
+    return (
+        f"{comment}\n"
+        "TEST_F(@PASCAL@Test, UpdateDoesNotAllocate) {\n"
+        "  if (const auto why = AllocationProbe::Unsupported(); !why.empty()) {\n"
+        "    GTEST_SKIP() << why;\n"
+        "  }\n"
+        f"{setup}"
+        "  AllocationProbe probe;\n"
+        "  probe.start();\n"
+        "  sim.step(60ms);\n"
+        "  EXPECT_EQ(probe.stop(), 0u) << probe.sites();\n"
+        f"  {post_assert}\n"
+        "}\n"
+    )
+
+
+def _cc_scalar_drives_test(motor_name, active_mode, state_field,
+                           demand="30.0", pre_hold=""):
+    return f"""\
 // REQ-SAFE-07
-TEST_F(@PASCAL@Test, DrivesAtALiveLane) {
+TEST_F(@PASCAL@Test, DrivesAtALiveLane) {{
   hw.ideal_motors();
   Teleop();
-  Hold(30.0, 60ms);
+{pre_hold}  Hold({demand}, 60ms);
 
-  const auto request = hw.applied_motor("@NAME@", "@NAME@_motor");
-  EXPECT_EQ(request.mode, Mode::kVelocity);
-  EXPECT_DOUBLE_EQ(request.demand, 30.0);
+  const auto request = hw.applied_motor("@NAME@", "{motor_name}");
+  EXPECT_EQ(request.mode, {active_mode});
+  EXPECT_DOUBLE_EQ(request.demand, {demand});
   const State state = Latest();
   EXPECT_TRUE(state.enabled());
-  EXPECT_DOUBLE_EQ(state.velocity_rps(), 30.0);
+  EXPECT_DOUBLE_EQ(state.{state_field}(), {demand});
   EXPECT_TRUE(state.connected());
-}
+}}
 """
 
-_CC_VELOCITY_CASES_8_9 = """\
+
+def _cc_scalar_cases_8_9(active_mode, state_field, case_9):
+    return f"""\
 // REQ-SAFE-04: NaN and either infinity, each sent while driving, go neutral.
 // The flush neutralizes a non-finite demand of any node, so `enabled` false
 // is what shows this node refused it (a check for NaN alone would not), and
 // the state it publishes stays finite.
-TEST_F(@PASCAL@Test, NonFiniteDemandGoesNeutral) {
+TEST_F(@PASCAL@Test, NonFiniteDemandGoesNeutral) {{
   Teleop();
-  for (const double bad : {std::numeric_limits<double>::quiet_NaN(),
+  for (const double bad : {{std::numeric_limits<double>::quiet_NaN(),
                            std::numeric_limits<double>::infinity(),
-                           -std::numeric_limits<double>::infinity()}) {
+                           -std::numeric_limits<double>::infinity()}}) {{
     SCOPED_TRACE(bad);
     Hold(30.0, 40ms);
-    ASSERT_EQ(Applied(), Mode::kVelocity);  // driving before the bad demand
+    ASSERT_EQ(Applied(), {active_mode});  // driving before the bad demand
     Hold(bad, 40ms);
     EXPECT_EQ(Request(), Mode::kNeutral);
     EXPECT_EQ(Applied(), Mode::kNeutral);
     const State state = Latest();
     EXPECT_FALSE(state.enabled());
-    EXPECT_TRUE(std::isfinite(state.velocity_rps()));
-  }
-}
+    EXPECT_TRUE(std::isfinite(state.{state_field}()));
+  }}
+}}
 
+{case_9}"""
+
+
+_CC_NO_PARAMS_CASE_9 = """\
 // matrix: n/a 9 (the @NAME@ reads no parameters)
 // Once this node calls node.param(...), replace the line above with a
 // BadParameterFailsConstruction test.
 """
+
+_CC_VELOCITY_DRIVES_TEST = _cc_scalar_drives_test(
+    "@NAME@_motor", "Mode::kVelocity", "velocity_rps")
+_CC_VELOCITY_CASES_8_9 = _cc_scalar_cases_8_9(
+    "Mode::kVelocity", "velocity_rps", _CC_NO_PARAMS_CASE_9)
 
 _CC_DEFAULT_COMMENTS = {
     2: "// REQ-CONTRACT-25: matrix case 2, `state` still published with\n"
@@ -465,6 +469,7 @@ def build_cc_actuator_test(
     *,
     head=None,
     fixture_aliases="  using Target = @PASCAL@::Target;\n  using State = @PASCAL@::State;\n",
+    teleop_step="    sim.step(10ms);  // the mode is current before any lane arrives\n",
     hold_param=("double", "demand"),
     motor_name="@NAME@_motor",
     active_mode="Mode::kVelocity",
@@ -479,7 +484,9 @@ def build_cc_actuator_test(
     feedback_gate_comment="  // The neighbor's motor keeps the robot enabled (testdata/robot.toml), so\n"
                           "  // the node's own feedback gate is what stops it.\n",
     fixture_extra="",
+    fixture_end=CC_TEST_FIXTURE_END,
     feedback_pre_assert="",
+    other_mode_pre_hold="",
     verbose_notes=True,
     extra_tests="",
 ):
@@ -501,6 +508,12 @@ def build_cc_actuator_test(
     current_note = (
         "  // The same target stamped with the current generation drives at once.\n"
         if verbose_notes else ""
+    )
+    alloc_test = cc_update_does_not_allocate_test(
+        c[12],
+        f"  Teleop();\n  Hold({cmd}, 40ms);\n"
+        f'  PublishTarget(sim, "@NAME@", "teleop", Target{{{cmd}}});\n',
+        f"EXPECT_EQ(Request(), {active_mode});",
     )
     return (
         head
@@ -527,8 +540,7 @@ class @PASCAL@Test : public ::testing::Test {{
   void Teleop() {{
     hw.enable();
     hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
-    sim.step(10ms);  // the mode is current before any lane arrives
-  }}
+{teleop_step}  }}
   // Holds a lane the way a producer does: republished every 20 ms.
   void Hold({hold_type} {hold_name}, std::chrono::milliseconds duration,
             const char* source = "teleop") {{
@@ -546,7 +558,7 @@ class @PASCAL@Test : public ::testing::Test {{
     return hw.applied_motor("@NAME@", "{motor_name}").mode;
   }}
 """
-        + CC_TEST_FIXTURE_END
+        + fixture_end
         + f"""
 {drives_test}
 {c[2]}
@@ -627,7 +639,7 @@ TEST_F(@PASCAL@Test, DisconnectedFeedbackGoesNeutral) {{
 {c[10]}
 TEST_F(@PASCAL@Test, OtherModesLaneIsIgnored) {{
   Teleop();
-  Hold({cmd}, 40ms, "auto");  // autonomous's lane, live, in teleop
+{other_mode_pre_hold}  Hold({cmd}, 40ms, "auto");  // autonomous's lane, live, in teleop
   EXPECT_EQ(Request(), Mode::kNeutral);
   ReleaseTarget<Target>(sim, "@NAME@", "auto");
   Hold({cmd}, 40ms);  // teleop's lane drives in teleop
@@ -664,21 +676,7 @@ TEST_F(@PASCAL@Test, EarlierGenerationTargetIsIgnored) {{
   EXPECT_EQ(Request(), {active_mode});
 }}
 
-{c[12]}
-TEST_F(@PASCAL@Test, UpdateDoesNotAllocate) {{
-  if (const auto why = AllocationProbe::Unsupported(); !why.empty()) {{
-    GTEST_SKIP() << why;
-  }}
-  Teleop();
-  Hold({cmd}, 40ms);
-  PublishTarget(sim, "@NAME@", "teleop", Target{{{cmd}}});
-  AllocationProbe probe;
-  probe.start();
-  sim.step(60ms);
-  EXPECT_EQ(probe.stop(), 0u) << probe.sites();
-  EXPECT_EQ(Request(), {active_mode});
-}}
-{extra_tests}
+{alloc_test}{extra_tests}
 }}  // namespace
 }}  // namespace @NAME@
 """
@@ -690,9 +688,6 @@ TEST_F(@PASCAL@Test, UpdateDoesNotAllocate) {{
 # line for a short name (examples/wrist_repo), so the file is formatted
 # whatever the name's length.
 CC_TEST = build_cc_actuator_test()
-
-# The end of a generated node_test.cc, before which the position tests go.
-NAMESPACE_END = "}}  // namespace\n}}  // namespace {name}\n"
 
 # Inserted into CC_TEST for a position mechanism: its fixture starts on the
 # home switch, and the homing tests start off it.
@@ -907,3 +902,43 @@ TEST_F(@PASCAL@Test, ZeroWaitsForRest) {
 }
 
 """
+
+def _cc_position_test(*, raw):
+    teleop_step = (
+        "    // The mode is current before any lane arrives, and a motor at rest on\n"
+        "    // its home switch has zeroed.\n"
+        "    sim.step(60ms);\n"
+        if raw else
+        "    // The mode is current before any lane arrives, and a motor on its home\n"
+        "    // switch has zeroed (home_samples ticks).\n"
+        "    sim.step(60ms);\n"
+    )
+    auto_val = "1.0" if raw else "20.0"
+    extra = CC_POSITION_RAW_TESTS if raw else CC_POSITION_TESTS
+    return build_cc_actuator_test(
+        teleop_step=teleop_step,
+        motor_name="@NAME@",
+        active_mode="Mode::kMotionMagic",
+        auto_cmd=auto_val,
+        auto_demand=auto_val,
+        feedback_device="@NAME@",
+        fixture_end=CC_TEST_FIXTURE_END.replace(
+            "  SimHardware hw{sim};\n};\n", CC_POSITION_FIXTURE),
+        drives_test=_cc_scalar_drives_test(
+            "@NAME@", "Mode::kMotionMagic", "position_rot",
+            demand="1.5" if raw else "30.0",
+            pre_hold="  SetHome(false);  // zeroed on the switch, it leaves it\n"),
+        cases_8_9=_cc_scalar_cases_8_9(
+            "Mode::kMotionMagic", "position_rot",
+            _CC_NO_PARAMS_CASE_9 if raw else CC_POSITION_PARAMETERS),
+        other_mode_pre_hold=(
+            "  // Until the switch opens, no farther than kHomeMarginRot.\n"
+            "  SetHome(false);\n"
+            if raw else ""
+        ),
+        extra_tests="\n" + extra.rstrip("\n") + "\n",
+    )
+
+
+CC_POSITION_TEST = _cc_position_test(raw=False)
+CC_POSITION_RAW_TEST = _cc_position_test(raw=True)

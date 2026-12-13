@@ -3,23 +3,24 @@
 from .templates_cpp import (
     CC_TEST_HEAD,
     build_cc_actuator_test,
+    cc_actuator_class,
+    cc_impl,
 )
 from .templates_py import (
     PY_TEST_SETUP,
     build_py_actuator_test,
 )
 from .templates_toml import (
-    CC_TESTDATA_SUBSYSTEM_TABLE,
     MOTOR_CAN_ID,
     MOTOR_LIMIT_CEILINGS,
-    PY_TESTDATA_NEIGHBOR,
-    STANDALONE_MOTOR_HEAD,
-    STANDALONE_SUBSYSTEM_TABLE,
+    SLOT0_ZERO,
     SUBSYSTEM_FILE_HEADER,
     SUBSYSTEM_TABLE,
     TARGETS_COMMENT,
     TELEOP_BINDING_COMMENT,
-    TESTDATA_NEIGHBOR_ROBOT,
+    build_cc_testdata_subsystem,
+    build_py_testdata_robot,
+    build_standalone_defaults,
 )
 
 ROLLER_FBS = """\
@@ -62,13 +63,8 @@ struct @PASCAL@State {
 }
 """
 
-CC_ROLLER_HEADER = """\
-#pragma once
-
-@INCLUDES@
-
-namespace @NAME@ {
-
+CC_ROLLER_HEADER = cc_actuator_class(
+    """\
 // Drives a roller with a piece sensor using talos::mechanisms::RollerWithSensor
 // and reports what it did on /@NAME@/state. Producers write lanes
 // /@NAME@/target/<source> with talos::TargetLane; the policy comes from
@@ -76,37 +72,21 @@ namespace @NAME@ {
 //
 // Configured by the subsystem file: the motor [motors.@NAME@], the piece
 // sensor [digital_inputs.@NAME@_sensor], and the parameter table
-// [@NAME@] (keys and units in talOS/mechanisms/roller_with_sensor.h).
-class @PASCAL@ {
- public:
-  using Command = @PASCAL@Command;
-  using Target = @PASCAL@Target;
-  using Phase = @PASCAL@Phase;
-  using State = @PASCAL@State;
+// [@NAME@] (keys and units in talOS/mechanisms/roller_with_sensor.h).""",
+    extra_public=(
+        "  using Command = @PASCAL@Command;\n"
+        "  using Target = @PASCAL@Target;\n"
+        "  using Phase = @PASCAL@Phase;\n"
+        "  using State = @PASCAL@State;\n\n"
+    ),
+    private_body=(
+        "  static talos::mechanisms::RollerCommand ToRollerCommand(Command command);\n"
+        "  static Phase ToPhase(talos::mechanisms::RollerPhase phase);\n\n"
+        "  talos::mechanisms::RollerWithSensor roller_;\n"
+    ),
+)
 
-  explicit @PASCAL@(talos::Node& node);
-
-  void update();
-
- private:
-  static talos::mechanisms::RollerCommand ToRollerCommand(Command command);
-  static Phase ToPhase(talos::mechanisms::RollerPhase phase);
-
-  talos::mechanisms::RollerWithSensor roller_;
-  talos::Target<Target> target_;
-  talos::Publisher<State> state_;
-};
-
-}  // namespace @NAME@
-"""
-
-CC_ROLLER_IMPL = """\
-#include "@NAME@/@NAME@.h"
-
-@INCLUDES@
-
-namespace @NAME@ {
-
+CC_ROLLER_IMPL = cc_impl("""\
 @PASCAL@::@PASCAL@(talos::Node& node)
     : roller_{node, "@NAME@"},
       target_{node},
@@ -157,10 +137,7 @@ talos::mechanisms::RollerCommand @PASCAL@::ToRollerCommand(Command command) {
       return Phase::FEEDING;
   }
   return Phase::IDLE;
-}
-
-}  // namespace @NAME@
-"""
+}""")
 
 CC_ROLLER_TEST = build_cc_actuator_test(
     head=CC_TEST_HEAD,
@@ -457,33 +434,12 @@ feed_us = 100000
 idle_runs = false
 """
 
-CC_ROLLER_TESTDATA_SUBSYSTEM = (
-    CC_TESTDATA_SUBSYSTEM_TABLE + "[@NAME@]\n" + TESTDATA_ROLLER_PARAMETERS
-    + """
-[motors.@NAME@]
-type = "TalonFX"
-bus = "rio"
-can_id = 1
-slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
+CC_ROLLER_TESTDATA_SUBSYSTEM = build_cc_testdata_subsystem(
+    "@NAME@", params=TESTDATA_ROLLER_PARAMETERS, digital_input="@NAME@_sensor")
 
-[digital_inputs.@NAME@_sensor]
-dio = 0
-""")
-
-PY_ROLLER_TESTDATA_ROBOT = """\
-# @PASCAL@ test robot: one roller motor, one piece sensor, and a neighbor.
-""" + TESTDATA_NEIGHBOR_ROBOT + "\n[subsystems.@NAME@.@NAME@]\n" + (
-    TESTDATA_ROLLER_PARAMETERS + """
-[subsystems.@NAME@.motors.@NAME@]
-type = "TalonFX"
-bus = "test"
-can_id = 1
-slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
-
-[subsystems.@NAME@.digital_inputs.@NAME@_sensor]
-dio = 0
-
-""" + PY_TESTDATA_NEIGHBOR)
+PY_ROLLER_TESTDATA_ROBOT = build_py_testdata_robot(
+    "one roller motor, one piece sensor, and a neighbor.", "@NAME@",
+    params=TESTDATA_ROLLER_PARAMETERS, digital_input="@NAME@_sensor")
 
 ROLLER_SUBSYSTEM_TOML = (SUBSYSTEM_FILE_HEADER + "\n" + SUBSYSTEM_TABLE + """
 # The @NAME@'s talos::mechanisms::RollerWithSensor parameters (keys and
@@ -525,8 +481,7 @@ max_voltage = 12.0
 sensor_to_mechanism_ratio = 1.0
 max_velocity_rps = 100.0
 # Unused by voltage control; kept zero until closed-loop control is added.
-slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
-
+""" + SLOT0_ZERO + """
 # Piece sensor (e.g. beam break or proximity switch). PLACEHOLDER: the lowest
 # DIO channel the robot config does not use yet, not the sensor's. Replace it
 # with the physical channel.
@@ -534,33 +489,28 @@ slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
 dio = @DIO@
 """)
 
-STANDALONE_ROLLER_DEFAULTS_TOML = """\
-# @PASCAL@ subsystem defaults, shipped by the @@NAME@ repository.
-# The robot's own subsystem file starts as a copy of this one, with the
-# motor's physical can_id and the piece sensor's dio added; inversions,
-# voltages (intake_v, hold_v, eject_v, feed_v), and sensor_inverted go there.
-# See talOS/mechanisms/roller_with_sensor.h in the talos repository for the
-# [@NAME@] keys.
-""" + STANDALONE_SUBSYSTEM_TABLE + """
-[@NAME@]
-sensor = "@NAME@_sensor"
-sensor_inverted = false
-sensor_debounce_us = 20000
-intake_v = 0.0
-eject_v = 0.0
-eject_us = 500000
-feed_v = 0.0
-feed_us = 500000
-idle_runs = false
-
-[motors.@NAME@]
-""" + STANDALONE_MOTOR_HEAD + """\
-stator_limit_a = 60.0
-max_voltage = 12.0
-sensor_to_mechanism_ratio = 1.0
-max_velocity_rps = 100.0
-slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
-
-# Piece sensor; the robot's file adds its dio.
-[digital_inputs.@NAME@_sensor]
-"""
+STANDALONE_ROLLER_DEFAULTS_TOML = build_standalone_defaults(
+    "# @PASCAL@ subsystem defaults, shipped by the @@NAME@ repository.\n"
+    "# The robot's own subsystem file starts as a copy of this one, with the\n"
+    "# motor's physical can_id and the piece sensor's dio added; inversions,\n"
+    "# voltages (intake_v, hold_v, eject_v, feed_v), and sensor_inverted go there.\n"
+    "# See talOS/mechanisms/roller_with_sensor.h in the talos repository for the\n"
+    "# [@NAME@] keys.\n",
+    "@NAME@",
+    "60.0",
+    params=(
+        'sensor = "@NAME@_sensor"\n'
+        "sensor_inverted = false\n"
+        "sensor_debounce_us = 20000\n"
+        "intake_v = 0.0\n"
+        "eject_v = 0.0\n"
+        "eject_us = 500000\n"
+        "feed_v = 0.0\n"
+        "feed_us = 500000\n"
+        "idle_runs = false\n"
+    ),
+    extra_tail=(
+        "\n# Piece sensor; the robot's file adds its dio.\n"
+        "[digital_inputs.@NAME@_sensor]\n"
+    ),
+)

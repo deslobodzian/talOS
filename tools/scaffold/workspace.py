@@ -19,15 +19,26 @@ from .common import (
     Refused,
     check_kind,
     check_name,
-    edited,
+    checkout_problem,
     fill,
+    in_contents_cache,
+    in_output_base,
     pascal,
     read,
     register_package_scope,
     rel,
+    talos_checkout,
+    validate_standalone_target,
 )
 from .packages import package_files
-from .starlark_edit import SIM_TESTS, retarget_talos_sim, sim_test_loads
+from .starlark_edit import (
+    SIM_TESTS,
+    find_build_file,
+    find_calls,
+    retarget_talos_sim,
+    sim_test_loads,
+    str_const,
+)
 from .templates_estimator import ESTIMATOR_SUBSYSTEM_TOML
 from .templates_roller import ROLLER_SUBSYSTEM_TOML
 from .templates_toml import (
@@ -36,46 +47,75 @@ from .templates_toml import (
     POSITION_SUBSYSTEM_TOML,
     SUBSYSTEM_TOML,
     simulation_block,
+    without_producer,
 )
+
+def _walk_dict_entries(value, match):
+    """Yield matched values from nested dicts/lists without recursing into matches."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if match(key, item):
+                yield item
+            else:
+                yield from _walk_dict_entries(item, match)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _walk_dict_entries(item, match)
+
 
 def int_values(tree, keys):
     """Every int under one of `keys` anywhere in `tree` (nested dicts and
     lists)."""
-    found = set()
-
-    def walk(value):
-        if isinstance(value, dict):
-            for key, item in value.items():
-                if key in keys and isinstance(item, int):
-                    found.add(item)
-                else:
-                    walk(item)
-        elif isinstance(value, list):
-            for item in value:
-                walk(item)
-
-    walk(tree)
-    return found
+    return set(_walk_dict_entries(
+        tree, lambda k, v: k in keys and isinstance(v, int)))
 
 
 def table_values(tree, key):
     """Every value under `key` anywhere in `tree` (nested dicts and
     lists)."""
-    found = []
+    return list(_walk_dict_entries(tree, lambda k, _: k == key))
 
-    def walk(value):
-        if isinstance(value, dict):
-            for name, item in value.items():
-                if name == key:
-                    found.append(item)
-                else:
-                    walk(item)
-        elif isinstance(value, list):
-            for item in value:
-                walk(item)
 
-    walk(tree)
-    return found
+def _effective(root, config, overrides=None, err_prefix="cannot read",
+               context=""):
+    """Call `sync_manifest.effective`, translating ManifestError to Refused."""
+    try:
+        return sync_manifest.effective(root, config, overrides=overrides)
+    except sync_manifest.ManifestError as err:
+        raise Refused(f"{err_prefix} {config}{context}: {err}")
+
+
+def generate_manifest(root, path, overrides=None, verb="regenerate"):
+    """Call `sync_manifest.generate`, translating ManifestError to Refused."""
+    try:
+        return sync_manifest.generate(root, path, overrides=overrides)
+    except sync_manifest.ManifestError as err:
+        raise Refused(f"cannot {verb} the manifest of {path}: {err}")
+
+
+def _load_toml_optional(path):
+    """Parse TOML at `path`, returning None if unreadable or invalid."""
+    try:
+        with open(path, "rb") as f:
+            return tomllib.load(f)
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+
+
+def _is_sim_only(doc):
+    return isinstance(doc, dict) and doc.get("robot", {}).get("simulation_only") is True
+
+
+def _toml_configs_in_dir(root, cfg_dir_rel):
+    """Sorted workspace-relative `*.toml` paths directly inside `cfg_dir_rel`."""
+    cfg_dir = os.path.join(root, cfg_dir_rel)
+    if not os.path.isdir(cfg_dir):
+        return []
+    return [
+        posixpath.normpath(posixpath.join(cfg_dir_rel, entry))
+        for entry in sorted(os.listdir(cfg_dir))
+        if entry.endswith(".toml") and os.path.isfile(os.path.join(cfg_dir, entry))
+    ]
 
 
 def used_can_ids(subsystems):
@@ -169,23 +209,16 @@ def _talos_repo_name_from_module(workspace_root):
             tree = ast.parse(f.read(), filename=module_path)
     except (OSError, SyntaxError):
         return None
-    for node in ast.walk(tree):
-        if (isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id == "bazel_dep"):
-            kwargs = {}
-            for kw in node.keywords:
-                if (kw.arg in ("name", "repo_name")
-                        and isinstance(kw.value, ast.Constant)
-                        and isinstance(kw.value.value, str)):
-                    kwargs[kw.arg] = kw.value.value
-            name = kwargs.get("name")
-            if (name is None and node.args
-                    and isinstance(node.args[0], ast.Constant)
-                    and isinstance(node.args[0].value, str)):
-                name = node.args[0].value
-            if name == "talos":
-                return kwargs.get("repo_name") or None
+    for node in find_calls(tree, "bazel_dep"):
+        kwargs = {
+            kw.arg: val for kw in node.keywords
+            if kw.arg in ("name", "repo_name")
+            and (val := str_const(kw.value)) is not None
+        }
+        name = kwargs.get("name") or (
+            str_const(node.args[0]) if node.args else None)
+        if name == "talos":
+            return kwargs.get("repo_name") or None
     return None
 
 
@@ -224,10 +257,7 @@ def dependent_layout(root, config=None, packages=None, talos="@talos"):
     if not os.path.isfile(os.path.join(root, config)):
         raise Refused(f"--config {config} not found")
     if packages is None:
-        try:
-            subsystems, _ = sync_manifest.effective(root, config)
-        except sync_manifest.ManifestError as err:
-            raise Refused(f"cannot read {config}: {err}")
+        subsystems, _ = _effective(root, config)
         packages = package_dir(subsystems, config)
     packages = in_repository(root, packages, "--package-dir")
     return Layout(config, packages, talos, "")
@@ -293,10 +323,7 @@ def teleop_button(root, robot):
         configs.append(sim)
     taken, files = set(), set()
     for config in configs:
-        try:
-            subsystems, read_files = sync_manifest.effective(root, config)
-        except sync_manifest.ManifestError as err:
-            raise Refused(f"cannot read {config}: {err}")
+        subsystems, read_files = _effective(root, config)
         files.update([config, *read_files])
         for table in subsystems.values():
             for binding in table.get("teleop", {}).get("bindings", []):
@@ -355,10 +382,7 @@ def plan(root, robot, name, lang, kind="velocity", raw=False, wire_sim=False):
         raise Refused(f"{rel(root, package)} already exists")
     if os.path.exists(subsystem_toml):
         raise Refused(f"{rel(root, subsystem_toml)} already exists")
-    try:
-        subsystems, _ = sync_manifest.effective(root, config)
-    except sync_manifest.ManifestError as err:
-        raise Refused(f"cannot read {config}: {err}")
+    subsystems, _ = _effective(root, config)
     if name in subsystems:
         raise Refused(f"{config} already has subsystem '{name}'")
 
@@ -419,12 +443,8 @@ def plan(root, robot, name, lang, kind="velocity", raw=False, wire_sim=False):
             new_sim = pending_sim[1].rstrip("\n") + "\n\n" + block
             _validate_wired_sim(root, sim_path, new_sim, overrides, name)
             manifest_rel = sync_manifest.manifest_path(sim_path)
-            try:
-                new_manifest = sync_manifest.generate(
-                    root, sim_path, overrides={**overrides, sim_path: new_sim})
-            except sync_manifest.ManifestError as err:
-                raise Refused(
-                    f"cannot regenerate the manifest of {sim_path}: {err}")
+            new_manifest = generate_manifest(
+                root, sim_path, overrides={**overrides, sim_path: new_sim})
             sim_writes = [
                 (full_sim, None, new_sim) if p == full_sim else
                 (p, old_c, new_manifest) if rel(root, p) == manifest_rel else
@@ -443,10 +463,7 @@ def plan(root, robot, name, lang, kind="velocity", raw=False, wire_sim=False):
     # other manifest in the robot whose config reads it (an `include` of
     # it), which the new entry changes too.
     for path in configs:
-        try:
-            manifest = sync_manifest.generate(root, path, overrides=overrides)
-        except sync_manifest.ManifestError as err:
-            raise Refused(f"cannot regenerate the manifest of {path}: {err}")
+        manifest = generate_manifest(root, path, overrides=overrides)
         manifest_file = os.path.join(root, sync_manifest.manifest_path(path))
         old = read(manifest_file) if os.path.isfile(manifest_file) else None
         writes.append((manifest_file, old, manifest))
@@ -548,15 +565,11 @@ def sim_target_config(root, overrides=None):
     # //:sim (or an only target) whose config cannot be read runs an
     # unknown config, never another target's.
     configs = []
-    for node in ast.walk(module):
-        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                and node.func.id == "talos_sim"):
-            keywords = {k.arg: k.value for k in node.keywords}
-            name, config = keywords.get("name"), keywords.get("config")
-            configs.append((
-                getattr(name, "value", None),
-                config.value if isinstance(config, ast.Constant)
-                and isinstance(config.value, str) else None))
+    for node in find_calls(module, "talos_sim"):
+        keywords = {k.arg: k.value for k in node.keywords}
+        configs.append((
+            getattr(keywords.get("name"), "value", None),
+            str_const(keywords.get("config"))))
     sims = [config for name, config in configs if name == "sim"]
     label = (sims[0] if len(sims) == 1 else None) if sims else (
         configs[0][1] if len(configs) == 1 else None)
@@ -568,47 +581,6 @@ def sim_target_config(root, overrides=None):
     return label.removeprefix(":")
 
 
-def without_producer(subsystem, name):
-    """`subsystem` (a filled subsystem file) for a robot that requires
-    target coverage: an explicit [targets] table with every mode empty. The
-    launcher's coverage lint judges only a mode whose policy lists a lane,
-    and with no lane talos::Target::get() is null, so the node stays
-    neutral until a person lists a lane together with its producer."""
-    return edited(subsystem, [
-        ("# binding goes in the simulation-only config new_subsystem's "
-         "`Next:` names.\n",
-         "# binding goes in the simulation-only config new_subsystem's "
-         "`Next:` names.\n"
-         '# Uncomment it together with teleop = ["teleop"] in [targets] '
-         "below.\n"),
-        (f"# Which /{name}/target/<source> lanes drive the {name} in each "
-         "Driver Station\n"
-         "# mode, highest priority first. Without this table [robot.targets] "
-         "applies\n"
-         '# (teleop = ["teleop"], autonomous = ["auto"]); listed modes '
-         "replace it.\n"
-         "# [targets]\n"
-         '# teleop = ["teleop"]\n'
-         '# autonomous = ["auto"]\n',
-         f"# Which /{name}/target/<source> lanes drive the {name} in each "
-         "Driver Station\n"
-         "# mode, highest priority first; listed modes replace "
-         "[robot.targets]. The\n"
-         f"# {name} has no producer yet, and this robot requires a writer for "
-         "every\n"
-         "# lane a mode lists ([robot] require_target_coverage), so every "
-         "mode is\n"
-         f"# empty and the {name} stays neutral. List a lane together with "
-         "its\n"
-         '# producer: "teleop" with the teleop binding above, "auto" once an\n'
-         f"# autonomous node writes /{name}/target/auto.\n"
-         "[targets]\n"
-         "teleop = []\n"
-         "autonomous = []\n"
-         "test = []\n"),
-    ])
-
-
 def robot_configs(root, directory):
     """Workspace-relative configs under `directory` that have a manifest,
     outside any repository nested in it (a robot repository's talOS
@@ -616,9 +588,7 @@ def robot_configs(root, directory):
     found = []
     top = os.path.join(root, directory)
     for current, dirs, files in os.walk(top):
-        if current != top and any(
-                f in files for f in ("MODULE.bazel", "WORKSPACE",
-                                     "WORKSPACE.bazel")):
+        if current != top and any(f in files for f in REPOSITORY_MARKERS):
             dirs[:] = []
             continue
         dirs[:] = sorted(d for d in dirs if not d.startswith((".", "bazel-")))
@@ -631,64 +601,6 @@ def robot_configs(root, directory):
     return found
 
 
-def in_output_base(path):
-    """Whether `path` is under a Bazel output base's external/ directory
-    (an `external` with an `execroot` beside it)."""
-    ancestor = path
-    while os.path.dirname(ancestor) != ancestor:
-        parent = os.path.dirname(ancestor)
-        if (os.path.basename(ancestor) == "external"
-                and os.path.isdir(os.path.join(parent, "execroot"))):
-            return True
-        ancestor = parent
-    return False
-
-
-def in_contents_cache(path):
-    """Whether `path` is in Bazel's repository contents cache: under a
-    `contents` directory holding the cache's `gc_lock` (by default
-    <output user root>/cache/repos/v1/contents/<hash>/<uuid>)."""
-    ancestor = path
-    while os.path.dirname(ancestor) != ancestor:
-        ancestor = os.path.dirname(ancestor)
-        if (os.path.basename(ancestor) == "contents"
-                and os.path.isfile(os.path.join(ancestor, "gc_lock"))):
-            return True
-    return False
-
-
-def checkout_problem(top):
-    """Why `top` is no talOS checkout a new repository may point at, or
-    None. It needs a MODULE.bazel naming the module talos, and its files
-    may not live in Bazel's own storage: its real path (symlinks
-    resolved) may be neither under an output base's external/ (a fetched
-    module) nor in the repository contents cache, which Bazel replaces
-    or removes. Reached through an external/ symlink that ends in a
-    checkout (a local_path_override), it is that checkout."""
-    try:
-        with open(os.path.join(top, "MODULE.bazel"), encoding="utf-8") as f:
-            module = f.read()
-    except OSError:
-        module = ""
-    if not re.search(r'name\s*=\s*"talos"', module):
-        return 'it has no MODULE.bazel with name = "talos"'
-    real = os.path.realpath(top)
-    if in_output_base(real):
-        return ("it is Bazel's copy of a fetched module, under an output "
-                "base's external/ directory")
-    if in_contents_cache(real):
-        return ("it is Bazel's copy of a fetched module, in its repository "
-                "contents cache")
-    return None
-
-
-def talos_checkout(script):
-    """The talOS checkout `script` (this file, through its runfiles symlink)
-    lives in, or None when checkout_problem refuses it."""
-    top = os.path.dirname(os.path.dirname(os.path.realpath(script)))
-    return None if checkout_problem(top) else top
-
-
 def plan_standalone(target_dir, name, lang, talos_root, kind="velocity",
                     raw=False):
     """[(path, None, content)] for a standalone Bzlmod subsystem repository
@@ -699,20 +611,8 @@ def plan_standalone(target_dir, name, lang, talos_root, kind="velocity",
     paths), matching `new_robot`'s accepted relative-path policy."""
     if problem := check_name(name) or check_kind(name, lang, kind, raw):
         raise Refused(problem)
-    typed = os.path.abspath(target_dir)
-    if os.path.islink(typed):
-        raise Refused(f"{target_dir} is a symbolic link")
-    talos_real = os.path.realpath(talos_root)
-    target_real = os.path.realpath(typed)
-    if target_real == talos_real or target_real.startswith(talos_real + os.sep):
-        raise Refused(f"{target_dir} is inside the talOS checkout "
-                      f"{talos_real}; a standalone repository is a workspace "
-                      "of its own, outside it")
-    if os.path.lexists(typed):
-        if not os.path.isdir(typed):
-            raise Refused(f"{target_dir} already exists and is not a directory")
-        if os.listdir(typed):
-            raise Refused(f"{target_dir} already exists and is not empty")
+    _, talos_real, target_real = validate_standalone_target(
+        target_dir, talos_root, "standalone")
     files = package_files(name, lang, standalone=True, kind=kind, raw=raw)
     # Real paths, so a symlinked directory (macOS /tmp) cannot skew it.
     talos_path = os.path.relpath(talos_real, target_real).replace(os.sep, "/")
@@ -777,56 +677,28 @@ def _config_includes(doc, config_path):
 def _sibling_sim_configs(root, layout):
     """Sorted workspace-relative `*.toml` beside `layout.config` that set
     `[robot] simulation_only = true` and include `layout.config`."""
-    cfg_dir = os.path.join(root, layout.configuration)
-    if not os.path.isdir(cfg_dir):
-        return []
     target_config = posixpath.normpath(layout.config)
-    found = []
-    for entry in sorted(os.listdir(cfg_dir)):
-        if not entry.endswith(".toml"):
-            continue
-        candidate = posixpath.normpath(
-            posixpath.join(layout.configuration, entry))
-        if candidate == target_config:
-            continue
-        full = os.path.join(root, candidate)
-        if not os.path.isfile(full):
-            continue
-        try:
-            with open(full, "rb") as f:
-                doc = tomllib.load(f)
-        except (OSError, tomllib.TOMLDecodeError):
-            continue
-        if (doc.get("robot", {}).get("simulation_only") is True
-                and target_config in _config_includes(doc, candidate)):
-            found.append(candidate)
-    return found
+    return [
+        candidate
+        for candidate in _toml_configs_in_dir(root, layout.configuration)
+        if candidate != target_config
+        and (doc := _load_toml_optional(os.path.join(root, candidate))) is not None
+        and _is_sim_only(doc)
+        and target_config in _config_includes(doc, candidate)
+    ]
 
 
 def _assert_not_included_by_real_config(root, layout, sim_path, configs):
     """Fail closed if `layout.config` or any non-simulation_only config
     includes `sim_path`."""
     target = posixpath.normpath(sim_path)
-    checked = set(configs)
-    cfg_dir = os.path.join(root, layout.configuration)
-    if os.path.isdir(cfg_dir):
-        for entry in sorted(os.listdir(cfg_dir)):
-            if entry.endswith(".toml"):
-                checked.add(posixpath.normpath(
-                    posixpath.join(layout.configuration, entry)))
+    checked = set(configs) | set(_toml_configs_in_dir(root, layout.configuration))
     for path in sorted(checked):
         norm = posixpath.normpath(path)
         if norm == target:
             continue
-        full = os.path.join(root, norm)
-        if not os.path.isfile(full):
-            continue
-        try:
-            with open(full, "rb") as f:
-                doc = tomllib.load(f)
-        except (OSError, tomllib.TOMLDecodeError):
-            continue
-        if doc.get("robot", {}).get("simulation_only") is True:
+        doc = _load_toml_optional(os.path.join(root, norm))
+        if doc is None or _is_sim_only(doc):
             continue
         if target in _config_includes(doc, norm):
             raise Refused(
@@ -842,11 +714,9 @@ def _validate_wired_sim(root, sim_path, new_sim, overrides, name):
     except tomllib.TOMLDecodeError as err:
         raise Refused(f"wired simulation block makes {sim_path} invalid "
                       f"TOML: {err}") from err
-    try:
-        subsystems, _ = sync_manifest.effective(
-            root, sim_path, overrides={**overrides, sim_path: new_sim})
-    except sync_manifest.ManifestError as err:
-        raise Refused(f"cannot resolve {sim_path} with --wire-sim: {err}")
+    subsystems, _ = _effective(
+        root, sim_path, overrides={**overrides, sim_path: new_sim},
+        err_prefix="cannot resolve", context=" with --wire-sim")
     if name not in subsystems:
         raise Refused(f"{sim_path} does not include subsystem '{name}' after "
                       "wiring; refusing --wire-sim")
@@ -873,7 +743,7 @@ def find_wire_sim_config(root, robot, configs=(), pending_sim=None):
                 doc = tomllib.load(f)
         except (OSError, tomllib.TOMLDecodeError) as err:
             raise Refused(f"cannot read {candidate} for --wire-sim: {err}")
-        if doc.get("robot", {}).get("simulation_only") is not True:
+        if not _is_sim_only(doc):
             raise Refused(
                 f"{candidate} does not set [robot] simulation_only = true; "
                 "refusing --wire-sim")
@@ -894,7 +764,7 @@ def find_wire_sim_config(root, robot, configs=(), pending_sim=None):
         elif pending_sim is not None:
             candidate, text = pending_sim
             doc = tomllib.loads(text)
-            if (doc.get("robot", {}).get("simulation_only") is True
+            if (_is_sim_only(doc)
                     and target_config in _config_includes(doc, candidate)):
                 sim_path = posixpath.normpath(candidate)
     if sim_path is None:
@@ -958,9 +828,7 @@ def robot_sim_files(root, layout, overrides):
         package = sync_manifest.package_of(root, sim_path)
     except sync_manifest.ManifestError:
         return []
-    build_file = next((os.path.join(root, package, name)
-                       for name in ("BUILD.bazel", "BUILD")
-                       if os.path.isfile(os.path.join(root, package, name))))
+    build_file = find_build_file(os.path.join(root, package))
     old_build = read(build_file)
     taken = ("sim_manifest_sync_test", "sim_graph_test", "SIM_CONFIG_FILES",
              "SIM_NODES")
@@ -970,11 +838,9 @@ def robot_sim_files(root, layout, overrides):
     manifest = sync_manifest.manifest_path(sim_path)
     manifest_in_package = posixpath.relpath(manifest, package or ".")
     text = sim_config_header(layout, sim_path)
-    try:
-        generated = sync_manifest.generate(
-            root, sim_path, overrides={**overrides, sim_path: text})
-    except sync_manifest.ManifestError as err:
-        raise Refused(f"cannot generate the manifest of {sim_path}: {err}")
+    generated = generate_manifest(
+        root, sim_path, overrides={**overrides, sim_path: text},
+        verb="generate")
     build = sim_test_loads(old_build, layout.talos, manifest_in_package)
     if build is None:
         return []

@@ -1,6 +1,9 @@
 """FlatBuffers schema, testdata, subsystem config, and standalone TOML templates."""
 
-from .common import TELEOP_BUTTONS
+from .common import TELEOP_BUTTONS, edited
+
+ZERO_SLOT0 = "p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0"
+SLOT0_ZERO = f"slot0 = {{ {ZERO_SLOT0} }}\n"
 
 FBS = """\
 namespace @NAME@;
@@ -72,7 +75,6 @@ talos_messages(
 )
 """
 
-
 # Fragments of the test robots below. Every one has this [robot] table.
 TESTDATA_ROBOT_TABLE = """\
 [robot]
@@ -137,50 +139,6 @@ period_us = @PERIOD@
 
 """
 
-# A position mechanism's motor and home switch in the C++ test robot.
-CC_TESTDATA_POSITION_DEVICES = """\
-[motors.@NAME@]
-type = "TalonFX"
-bus = "rio"
-can_id = 1
-position_frame = "rezero"
-slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
-
-[digital_inputs.@NAME@_home]
-dio = 0
-"""
-
-CC_TESTDATA_SUBSYSTEM = CC_TESTDATA_SUBSYSTEM_TABLE + """\
-[motors.@NAME@_motor]
-type = "TalonFX"
-bus = "rio"
-can_id = 1
-slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
-"""
-
-CC_POSITION_TESTDATA_SUBSYSTEM = (
-    CC_TESTDATA_SUBSYSTEM_TABLE + "[@NAME@]\n" + TESTDATA_POSITION_PARAMETERS
-    + "\n" + CC_TESTDATA_POSITION_DEVICES)
-
-CC_POSITION_RAW_TESTDATA_SUBSYSTEM = (CC_TESTDATA_SUBSYSTEM_TABLE
-                                      + CC_TESTDATA_POSITION_DEVICES)
-
-
-# The Python test robots, each in one file: a position mechanism's motor and
-# home switch, and the neighbor's motor every one ends with.
-PY_TESTDATA_POSITION_DEVICES = """\
-[subsystems.@NAME@.motors.@NAME@]
-type = "TalonFX"
-bus = "test"
-can_id = 1
-position_frame = "rezero"
-slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
-
-[subsystems.@NAME@.digital_inputs.@NAME@_home]
-dio = 0
-
-"""
-
 PY_TESTDATA_NEIGHBOR = """\
 [subsystems.@NEIGHBOR@.motors.wheel]
 type = "TalonFX"
@@ -188,27 +146,79 @@ bus = "test"
 can_id = 2
 """
 
-PY_POSITION_TESTDATA_ROBOT = """\
-# @PASCAL@ test robot: one motor homed on one switch, and a neighbor.
-""" + TESTDATA_NEIGHBOR_ROBOT + "\n[subsystems.@NAME@.@NAME@]\n" + (
-    TESTDATA_POSITION_PARAMETERS + "\n" + PY_TESTDATA_POSITION_DEVICES
-    + PY_TESTDATA_NEIGHBOR)
 
-PY_POSITION_RAW_TESTDATA_ROBOT = """\
-# @PASCAL@ test robot: one motor homed on one switch, and a neighbor.
-""" + TESTDATA_NEIGHBOR_ROBOT + "\n" + PY_TESTDATA_POSITION_DEVICES + (
-    PY_TESTDATA_NEIGHBOR)
+def build_testdata_devices(prefix, motor, bus, *, position_frame=False,
+                           digital_input=None):
+    """Build a testdata motor table plus optional digital_inputs table."""
+    frame = 'position_frame = "rezero"\n' if position_frame else ""
+    body = (
+        f"[{prefix}motors.{motor}]\n"
+        'type = "TalonFX"\n'
+        f'bus = "{bus}"\n'
+        "can_id = 1\n"
+        f"{frame}{SLOT0_ZERO}"
+    )
+    if digital_input is not None:
+        body += f"\n[{prefix}digital_inputs.{digital_input}]\ndio = 0\n"
+    return body
 
-PY_TESTDATA_ROBOT = """\
-# @PASCAL@ test robot: one motor, and a neighbor.
-""" + TESTDATA_NEIGHBOR_ROBOT + """
-[subsystems.@NAME@.motors.@NAME@_motor]
-type = "TalonFX"
-bus = "test"
-can_id = 1
-slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
 
-""" + PY_TESTDATA_NEIGHBOR
+def build_cc_testdata_subsystem(motor, *, params=None, position_frame=False,
+                                digital_input=None):
+    """Build a C++ testdata subsystem TOML with optional [@NAME@] parameters."""
+    params_block = f"[@NAME@]\n{params}\n" if params is not None else ""
+    return (
+        CC_TESTDATA_SUBSYSTEM_TABLE
+        + params_block
+        + build_testdata_devices("", motor, "rio",
+                                 position_frame=position_frame,
+                                 digital_input=digital_input)
+    )
+
+
+def build_py_testdata_robot(description, motor, *, params=None,
+                            position_frame=False, digital_input=None):
+    """Build a single-file Python testdata robot TOML."""
+    params_block = (
+        f"\n[subsystems.@NAME@.@NAME@]\n{params}" if params is not None else ""
+    )
+    devices = build_testdata_devices(
+        "subsystems.@NAME@.", motor, "test",
+        position_frame=position_frame, digital_input=digital_input)
+    return (
+        f"# @PASCAL@ test robot: {description}\n"
+        + TESTDATA_NEIGHBOR_ROBOT
+        + params_block
+        + "\n"
+        + devices
+        + "\n"
+        + PY_TESTDATA_NEIGHBOR
+    )
+
+
+CC_TESTDATA_POSITION_DEVICES = build_testdata_devices(
+    "", "@NAME@", "rio", position_frame=True, digital_input="@NAME@_home")
+CC_TESTDATA_SUBSYSTEM = build_cc_testdata_subsystem("@NAME@_motor")
+CC_POSITION_TESTDATA_SUBSYSTEM = build_cc_testdata_subsystem(
+    "@NAME@", params=TESTDATA_POSITION_PARAMETERS, position_frame=True,
+    digital_input="@NAME@_home")
+CC_POSITION_RAW_TESTDATA_SUBSYSTEM = build_cc_testdata_subsystem(
+    "@NAME@", position_frame=True, digital_input="@NAME@_home")
+
+PY_TESTDATA_POSITION_DEVICES = (
+    build_testdata_devices("subsystems.@NAME@.", "@NAME@", "test",
+                           position_frame=True, digital_input="@NAME@_home")
+    + "\n"
+)
+PY_POSITION_TESTDATA_ROBOT = build_py_testdata_robot(
+    "one motor homed on one switch, and a neighbor.", "@NAME@",
+    params=TESTDATA_POSITION_PARAMETERS, position_frame=True,
+    digital_input="@NAME@_home")
+PY_POSITION_RAW_TESTDATA_ROBOT = build_py_testdata_robot(
+    "one motor homed on one switch, and a neighbor.", "@NAME@",
+    position_frame=True, digital_input="@NAME@_home")
+PY_TESTDATA_ROBOT = build_py_testdata_robot(
+    "one motor, and a neighbor.", "@NAME@_motor")
 
 # Fragments of the subsystem files below, the same in each.
 # Its first lines; the raw position file continues the last one.
@@ -277,6 +287,33 @@ brake = true
 supply_limit_a = 40.0
 """
 
+_POSITION_PROFILE_TAIL = """\
+sensor_to_mechanism_ratio = 1.0
+max_velocity_rps = 100.0
+# The Motion Magic profile every move follows (cruise at most
+# max_velocity_rps); raise it once the mechanism is tuned.
+cruise_velocity_rps = 1.0
+acceleration_rps2 = 2.0
+"""
+
+_OVERTRAVEL_COMMENT = """\
+# Overtravel: that clamp is the only top-of-travel protection in software. At
+# the robot, wire a forward limit switch to the TalonFX's own limit input,
+# which stops forward output in every control mode whatever the frame, and
+# set forward_limit_switch = "NormallyOpen" (Phoenix's default) or
+# "NormallyClosed" to match it."""
+
+_POSITION_SLOT0_HEAD = """\
+# Position gains (slot 0). ALL ZERO means UNTUNED: the motor will not follow
+# its target. Tune g to hold the mechanism against gravity (add
+# gravity_type = "Arm" for a pivot), s to break static friction, v and a
+# until it tracks the profile, then p until it settles """
+
+_HOME_SWITCH_HEAD = """\
+# The home switch at the reverse end of travel (position 0): normally open,
+# between the DIO signal pin and ground, so the input's pull-up reads true off
+# the switch and false on it. A cut or unplugged wire reads "not home": """
+
 SUBSYSTEM_TOML = (SUBSYSTEM_FILE_HEADER + "\n" + SUBSYSTEM_TABLE + "\n"
                   + TELEOP_BINDING_COMMENT) + """\
 # while_held = { velocity_rps = 20.0 }
@@ -298,8 +335,7 @@ max_velocity_rps = 100.0
 # Velocity-loop gains (slot 0). ALL ZERO means UNTUNED: the motor will not
 # follow its demand. Tune v (volts per rps) until measured ~= requested, then
 # p until the step response stops lagging, then s to break static friction.
-slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
-"""
+""" + SLOT0_ZERO
 
 POSITION_SUBSYSTEM_TOML = (SUBSYSTEM_FILE_HEADER + "\n"
                            + SUBSYSTEM_TABLE) + """
@@ -343,12 +379,7 @@ stator_limit_a = 80.0
 max_voltage = 12.0
 # Sensor rotations per mechanism rotation: positions, the profile and the
 # travel above are in mechanism rotations.
-sensor_to_mechanism_ratio = 1.0
-max_velocity_rps = 100.0
-# The Motion Magic profile every move follows (cruise at most
-# max_velocity_rps); raise it once the mechanism is tuned.
-cruise_velocity_rps = 1.0
-acceleration_rps2 = 2.0
+""" + _POSITION_PROFILE_TAIL + """\
 # Positions count from the home switch, not from where the motor powered on:
 # Motion Magic goals go out neutral until the switch zeroes the motor and it
 # has come to rest, and again after a motor reset or RoboRIO reboot drops that zero. Only a remote
@@ -358,28 +389,18 @@ position_frame = "rezero"
 # in every control mode, so after a reset partway along the travel they sit
 # in the wrong place and can stop homing; config load refuses them unless
 # position_frame = "absolute". max_rot bounds targets.
-# Overtravel: that clamp is the only top-of-travel protection in software. At
-# the robot, wire a forward limit switch to the TalonFX's own limit input,
-# which stops forward output in every control mode whatever the frame, and
-# set forward_limit_switch = "NormallyOpen" (Phoenix's default) or
-# "NormallyClosed" to match it. talOS cannot move soft-limit thresholds after
+""" + _OVERTRAVEL_COMMENT + """ talOS cannot move soft-limit thresholds after
 # a rezero.
 soft_limits = false
-# Position gains (slot 0). ALL ZERO means UNTUNED: the motor will not follow
-# its target. Tune g to hold the mechanism against gravity (add
-# gravity_type = "Arm" for a pivot), s to break static friction, v and a
-# until it tracks the profile, then p until it settles within tolerance_rot.
-slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
-
-# The home switch at the reverse end of travel (position 0): normally open,
-# between the DIO signal pin and ground, so the input's pull-up reads true off
-# the switch and false on it. A cut or unplugged wire reads "not home": homing
+""" + _POSITION_SLOT0_HEAD + "within tolerance_rot.\n" + SLOT0_ZERO + "\n" + (
+    _HOME_SWITCH_HEAD + """\
+homing
 # then times out or stalls instead of zeroing mid-travel. PLACEHOLDER: the
 # lowest DIO channel the robot config does not use yet, not the switch's.
 # Replace it with the physical channel.
 [digital_inputs.@NAME@_home]
 dio = @DIO@
-"""
+""")
 
 # --type position --raw: the travel, push and margin are constants in the
 # node's own file, so the subsystem file has no [<name>] table.
@@ -398,12 +419,7 @@ stator_limit_a = 20.0
 max_voltage = 12.0
 # Sensor rotations per mechanism rotation: positions, the profile and the
 # node's travel are in mechanism rotations.
-sensor_to_mechanism_ratio = 1.0
-max_velocity_rps = 100.0
-# The Motion Magic profile every move follows (cruise at most
-# max_velocity_rps); raise it once the mechanism is tuned.
-cruise_velocity_rps = 1.0
-acceleration_rps2 = 2.0
+""" + _POSITION_PROFILE_TAIL + """\
 # Positions count from the home switch, not from where the motor powered on:
 # Motion Magic goals go out neutral until the node zeroes the motor on the
 # switch (Motor::rezero), and again after a motor reset or RoboRIO reboot
@@ -412,27 +428,17 @@ position_frame = "rezero"
 # No hardware soft limits: the TalonFX applies them to its power-on position
 # in every control mode, which a rezero does not move; config load refuses
 # them unless position_frame = "absolute". The node's kMaxRot bounds goals.
-# Overtravel: that clamp is the only top-of-travel protection in software. At
-# the robot, wire a forward limit switch to the TalonFX's own limit input,
-# which stops forward output in every control mode whatever the frame, and
-# set forward_limit_switch = "NormallyOpen" (Phoenix's default) or
-# "NormallyClosed" to match it.
+""" + _OVERTRAVEL_COMMENT + """
 soft_limits = false
-# Position gains (slot 0). ALL ZERO means UNTUNED: the motor will not follow
-# its target. Tune g to hold the mechanism against gravity (add
-# gravity_type = "Arm" for a pivot), s to break static friction, v and a
-# until it tracks the profile, then p until it settles at the goal.
-slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
-
-# The home switch at the reverse end of travel (position 0): normally open,
-# between the DIO signal pin and ground, so the input's pull-up reads true off
-# the switch and false on it. A cut or unplugged wire reads "not home": the
+""" + _POSITION_SLOT0_HEAD + "at the goal.\n" + SLOT0_ZERO + "\n" + (
+    _HOME_SWITCH_HEAD + """\
+the
 # homing push then fails at its bound instead of zeroing mid-travel.
 # PLACEHOLDER: the lowest DIO channel the robot config does not use yet, not
 # the switch's. Replace it with the physical channel.
 [digital_inputs.@NAME@_home]
 dio = @DIO@
-"""
+""")
 
 MANIFEST_ENTRY = """\
 
@@ -451,8 +457,7 @@ bazel_dep(name = "talos", version = "0.1.0")
 @EXTRA_DEPS@"""
 
 # Fragments of the defaults files below: SUBSYSTEM_TABLE naming the
-# repository's node, a motor's first keys, and a position motor's last keys
-# with its home switch.
+# repository's node, a motor's first keys, and motor tails.
 STANDALONE_SUBSYSTEM_TABLE = SUBSYSTEM_TABLE.replace('"//@PACKAGE@:node"',
                                                      '"@@NAME@//:node"')
 
@@ -464,7 +469,13 @@ brake = true
 supply_limit_a = 40.0
 """
 
-STANDALONE_POSITION_MOTOR_TAIL = """\
+STANDALONE_MOTOR_TAIL = f"""\
+max_voltage = 12.0
+sensor_to_mechanism_ratio = 1.0
+max_velocity_rps = 100.0
+{SLOT0_ZERO}"""
+
+STANDALONE_POSITION_MOTOR_TAIL = f"""\
 max_voltage = 12.0
 sensor_to_mechanism_ratio = 1.0
 max_velocity_rps = 100.0
@@ -472,67 +483,73 @@ cruise_velocity_rps = 1.0
 acceleration_rps2 = 2.0
 position_frame = "rezero"
 soft_limits = false
-slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
-
+{SLOT0_ZERO}
 # The home switch, normally open to ground; the robot's file adds its dio.
 [digital_inputs.@NAME@_home]
 """
 
-STANDALONE_DEFAULTS_TOML = """\
-# @PASCAL@ subsystem defaults, shipped by the @@NAME@ repository.
-# The robot's own subsystem file starts as a copy of this one, with the
-# motor's physical can_id added; inversions and tuned slot0 gains go there.
-""" + STANDALONE_SUBSYSTEM_TABLE + """
-[motors.@NAME@_motor]
-""" + STANDALONE_MOTOR_HEAD + """\
-stator_limit_a = 80.0
-max_voltage = 12.0
-sensor_to_mechanism_ratio = 1.0
-max_velocity_rps = 100.0
-slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
-"""
 
-STANDALONE_POSITION_DEFAULTS_TOML = """\
-# @PASCAL@ subsystem defaults, shipped by the @@NAME@ repository.
-# The robot's own subsystem file starts as a copy of this one, with the
-# motor's physical can_id and the home switch's dio added; inversions, the
-# measured travel (max_rot), the homing voltage and tuned slot0 gains go
-# there. Until then the travel confines every target to within 0.001
-# rotations of the home switch. The motor requires a zero from the home switch
-# (normally open, to ground) and has no hardware soft limits; see the node's
-# header comment and talOS/mechanisms/position_mechanism.h in the talos
-# repository for the [@NAME@] keys.
-""" + STANDALONE_SUBSYSTEM_TABLE + """
-[@NAME@]
-tolerance_rot = 0.05
-min_rot = 0.0
-max_rot = 0.001
-homing = "limit_switch"
-limit_switch = "@NAME@_home"
-homing_v = -0.5
-homing_timeout_us = 3000000
-homing_stall_rps = 0.05
-homing_stall_us = 500000
-home_margin_rot = 0.0005
-home_samples = 3
+def build_standalone_defaults(header_comment, motor, stator_limit_a, *,
+                              params=None, motor_tail=STANDALONE_MOTOR_TAIL,
+                              extra_tail=""):
+    """Build a standalone subsystem defaults.toml template."""
+    params_block = f"\n[@NAME@]\n{params}" if params is not None else ""
+    return (
+        f"{header_comment}{STANDALONE_SUBSYSTEM_TABLE}{params_block}\n"
+        f"[motors.{motor}]\n{STANDALONE_MOTOR_HEAD}"
+        f"stator_limit_a = {stator_limit_a}\n{motor_tail}{extra_tail}"
+    )
 
-[motors.@NAME@]
-""" + STANDALONE_MOTOR_HEAD + "stator_limit_a = 80.0\n" + (
-    STANDALONE_POSITION_MOTOR_TAIL)
 
-STANDALONE_POSITION_RAW_DEFAULTS_TOML = """\
-# @PASCAL@ subsystem defaults, shipped by the @@NAME@ repository.
-# The robot's own subsystem file starts as a copy of this one, with the
-# motor's physical can_id and the home switch's dio added; inversions, the
-# stator limit and tuned slot0 gains go there. The travel, homing push and
-# switch margin are constants in the node (@NAME@.h or @NAME@.py): set them
-# for the mechanism. The motor requires a zero from the home switch
-# (normally open, to ground) and has no hardware soft limits; see the node's
-# header comment.
-""" + STANDALONE_SUBSYSTEM_TABLE + """
-[motors.@NAME@]
-""" + STANDALONE_MOTOR_HEAD + "stator_limit_a = 20.0\n" + (
-    STANDALONE_POSITION_MOTOR_TAIL)
+STANDALONE_DEFAULTS_TOML = build_standalone_defaults(
+    "# @PASCAL@ subsystem defaults, shipped by the @@NAME@ repository.\n"
+    "# The robot's own subsystem file starts as a copy of this one, with the\n"
+    "# motor's physical can_id added; inversions and tuned slot0 gains go there.\n",
+    "@NAME@_motor",
+    "80.0",
+)
+
+STANDALONE_POSITION_DEFAULTS_TOML = build_standalone_defaults(
+    "# @PASCAL@ subsystem defaults, shipped by the @@NAME@ repository.\n"
+    "# The robot's own subsystem file starts as a copy of this one, with the\n"
+    "# motor's physical can_id and the home switch's dio added; inversions, the\n"
+    "# measured travel (max_rot), the homing voltage and tuned slot0 gains go\n"
+    "# there. Until then the travel confines every target to within 0.001\n"
+    "# rotations of the home switch. The motor requires a zero from the home switch\n"
+    "# (normally open, to ground) and has no hardware soft limits; see the node's\n"
+    "# header comment and talOS/mechanisms/position_mechanism.h in the talos\n"
+    "# repository for the [@NAME@] keys.\n",
+    "@NAME@",
+    "80.0",
+    params=(
+        "tolerance_rot = 0.05\n"
+        "min_rot = 0.0\n"
+        "max_rot = 0.001\n"
+        'homing = "limit_switch"\n'
+        'limit_switch = "@NAME@_home"\n'
+        "homing_v = -0.5\n"
+        "homing_timeout_us = 3000000\n"
+        "homing_stall_rps = 0.05\n"
+        "homing_stall_us = 500000\n"
+        "home_margin_rot = 0.0005\n"
+        "home_samples = 3\n"
+    ),
+    motor_tail=STANDALONE_POSITION_MOTOR_TAIL,
+)
+
+STANDALONE_POSITION_RAW_DEFAULTS_TOML = build_standalone_defaults(
+    "# @PASCAL@ subsystem defaults, shipped by the @@NAME@ repository.\n"
+    "# The robot's own subsystem file starts as a copy of this one, with the\n"
+    "# motor's physical can_id and the home switch's dio added; inversions, the\n"
+    "# stator limit and tuned slot0 gains go there. The travel, homing push and\n"
+    "# switch margin are constants in the node (@NAME@.h or @NAME@.py): set them\n"
+    "# for the mechanism. The motor requires a zero from the home switch\n"
+    "# (normally open, to ground) and has no hardware soft limits; see the node's\n"
+    "# header comment.\n",
+    "@NAME@",
+    "20.0",
+    motor_tail=STANDALONE_POSITION_MOTOR_TAIL,
+)
 
 
 def simulation_block(name, kind, button=TELEOP_BUTTONS[0], raw=False,
@@ -585,9 +602,8 @@ hold_v = 1.0
 eject_v = -8.0
 feed_v = 8.0
 """
-    zero = "p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0"
     if kind == "position":
-        gains = (zero.replace("p = 0.0", "p = 1.0")
+        gains = (ZERO_SLOT0.replace("p = 0.0", "p = 1.0")
                  .replace("d = 0.0", "d = 0.05").replace("v = 0.0", "v = 0.12"))
         travel = "" if raw else f"""\
 # The simulated travel.
@@ -610,5 +626,46 @@ slot0 = {{ {gains} }}
 # The simulated motor's feedforward (volts per rps), not the mechanism's:
 # with every gain zero the physics simulation stalls the motor.
 [{sub}.motors.{motor}]
-slot0 = {{ {zero.replace("v = 0.0", "v = 0.12")} }}
+slot0 = {{ {ZERO_SLOT0.replace("v = 0.0", "v = 0.12")} }}
 """
+
+
+def without_producer(subsystem, name):
+    """`subsystem` (a filled subsystem file) for a robot that requires
+    target coverage: an explicit [targets] table with every mode empty. The
+    launcher's coverage lint judges only a mode whose policy lists a lane,
+    and with no lane talos::Target::get() is null, so the node stays
+    neutral until a person lists a lane together with its producer."""
+    return edited(subsystem, [
+        ("# binding goes in the simulation-only config new_subsystem's "
+         "`Next:` names.\n",
+         "# binding goes in the simulation-only config new_subsystem's "
+         "`Next:` names.\n"
+         '# Uncomment it together with teleop = ["teleop"] in [targets] '
+         "below.\n"),
+        (f"# Which /{name}/target/<source> lanes drive the {name} in each "
+         "Driver Station\n"
+         "# mode, highest priority first. Without this table [robot.targets] "
+         "applies\n"
+         '# (teleop = ["teleop"], autonomous = ["auto"]); listed modes '
+         "replace it.\n"
+         "# [targets]\n"
+         '# teleop = ["teleop"]\n'
+         '# autonomous = ["auto"]\n',
+         f"# Which /{name}/target/<source> lanes drive the {name} in each "
+         "Driver Station\n"
+         "# mode, highest priority first; listed modes replace "
+         "[robot.targets]. The\n"
+         f"# {name} has no producer yet, and this robot requires a writer for "
+         "every\n"
+         "# lane a mode lists ([robot] require_target_coverage), so every "
+         "mode is\n"
+         f"# empty and the {name} stays neutral. List a lane together with "
+         "its\n"
+         '# producer: "teleop" with the teleop binding above, "auto" once an\n'
+         f"# autonomous node writes /{name}/target/auto.\n"
+         "[targets]\n"
+         "teleop = []\n"
+         "autonomous = []\n"
+         "test = []\n"),
+    ])

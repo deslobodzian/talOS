@@ -63,223 +63,73 @@ except ModuleNotFoundError as _err:
         sys.path.insert(0, _repo_root)
     from tools import sync_manifest
 
+from tools.scaffold import (
+    common as _common,
+    guidance as _guidance,
+    packages as _packages,
+    starlark_edit as _starlark_edit,
+    templates_cpp as _templates_cpp,
+    templates_estimator as _templates_estimator,
+    templates_py as _templates_py,
+    templates_roller as _templates_roller,
+    templates_toml as _templates_toml,
+    workspace as _workspace,
+)
 from tools.scaffold.common import (
-    ABBREVIATIONS,
-    CPP_KEYWORDS,
-    DIRECTION_SUFFIXES,
     KINDS,
-    LAUNCHER_MEMBERS,
-    LONGEST_LANE,
-    MAX_CAN_ID,
-    MAX_DIO,
-    MAX_SEGMENT_BYTES,
-    MAX_TOPIC_BYTES,
-    NEWLINES,
-    PACKAGE_TARGETS,
-    PERIOD_US,
-    POSITION_CONTROL,
-    RESERVED_OWNERS,
-    SUBSYSTEM_FILE_KEYS,
-    TAKEN_PACKAGES,
-    TELEOP_BUTTONS,
-    TELEOP_NODE,
     Refused,
-    bazel_list,
-    buildifier_sorted,
-    cc_test_deps,
-    check_kind,
-    check_name,
-    check_node_name,
-    check_package_name,
-    edited,
-    fill,
-    import_lines,
-    includes,
+    checkout_problem,
     kind_summary,
-    label_order,
     package_in_requirements_scope,
-    pascal,
     read,
-    register_package_scope,
-    rel,
     show,
     shown,
-    string_list,
+    talos_checkout,
+    write_planned,
 )
-from tools.scaffold.guidance import (
-    LAUNCHER_STARTUP_GRACE_S,
-    MODE_SCHEDULE,
-    SIM_DURATION_S,
-    SIM_SCHEDULE_S,
-    dependent_sim_run,
-    gateway_schedule_args,
-    joystick_schedule,
-    launcher_sim_run,
-    next_steps,
-    sim_run,
-    simulation_block,
-    standalone_next_steps,
-)
-from tools.scaffold.packages import (
-    estimator_files,
-    estimator_fixtures,
-    mechanism_files,
-    neighbor_of,
-    package_files,
-    roller_files,
-)
-from tools.scaffold.starlark_edit import (
-    SIM_TESTS,
-    STARLARK_TOKEN,
-    Load,
-    ast_span,
-    header_end,
-    list_name_refs,
-    load_item,
-    load_order,
-    load_statements,
-    read_load,
-    retarget_talos_sim,
-    sim_test_loads,
-    with_load,
-)
-from tools.scaffold.templates_cpp import (
-    CC_BUILD,
-    CC_HEADER,
-    CC_IMPL,
-    CC_MAIN,
-    CC_POSITION_CLASS_DOC,
-    CC_POSITION_FIXTURE,
-    CC_POSITION_HEADER,
-    CC_POSITION_IMPL,
-    CC_POSITION_PARAMETERS,
-    CC_POSITION_RAW_HEADER,
-    CC_POSITION_RAW_IMPL,
-    CC_POSITION_RAW_TESTS,
-    CC_POSITION_TESTS,
-    CC_TEST,
-    CC_TEST_FIXTURE_END,
-    CC_TEST_HEAD,
-    CC_TEST_RUNFILE,
-    NAMESPACE_END,
-)
-from tools.scaffold.templates_estimator import (
-    CC_ESTIMATOR_HEADER,
-    CC_ESTIMATOR_IMPL,
-    CC_ESTIMATOR_TEST,
-    ESTIMATOR_DOC,
-    ESTIMATOR_MESSAGES_BUILD,
-    ESTIMATOR_SUBSYSTEM_TOML,
-    ESTIMATOR_TESTDATA_ROBOT,
-    PY_ESTIMATOR_NODE,
-    PY_ESTIMATOR_TEST,
-    STANDALONE_ESTIMATOR_DEFAULTS_TOML,
-)
-from tools.scaffold.templates_py import (
-    PY_BUILD,
-    PY_NODE,
-    PY_POSITION_DOC,
-    PY_POSITION_NODE,
-    PY_POSITION_PARAMETERS,
-    PY_POSITION_RAW_NODE,
-    PY_POSITION_RAW_TESTS,
-    PY_POSITION_TESTS,
-    PY_TEST,
-    PY_TEST_END,
-    PY_TEST_SETUP,
-)
-from tools.scaffold.templates_roller import (
-    CC_ROLLER_HEADER,
-    CC_ROLLER_IMPL,
-    CC_ROLLER_TEST,
-    CC_ROLLER_TESTDATA_SUBSYSTEM,
-    PY_ROLLER_NODE,
-    PY_ROLLER_TEST,
-    PY_ROLLER_TESTDATA_ROBOT,
-    ROLLER_FBS,
-    ROLLER_SUBSYSTEM_TOML,
-    STANDALONE_ROLLER_DEFAULTS_TOML,
-    TESTDATA_ROLLER_PARAMETERS,
-)
-from tools.scaffold.templates_toml import (
-    CC_POSITION_RAW_TESTDATA_SUBSYSTEM,
-    CC_POSITION_TESTDATA_SUBSYSTEM,
-    CC_TESTDATA_NEIGHBOR,
-    CC_TESTDATA_POSITION_DEVICES,
-    CC_TESTDATA_ROBOT,
-    CC_TESTDATA_SUBSYSTEM,
-    CC_TESTDATA_SUBSYSTEM_TABLE,
-    FBS,
-    MANIFEST_ENTRY,
-    MESSAGES_BUILD,
-    MOTOR_CAN_ID,
-    MOTOR_LIMIT_CEILINGS,
-    POSITION_FBS,
-    POSITION_MOTOR_HEAD,
-    POSITION_RAW_FBS,
-    POSITION_RAW_SUBSYSTEM_TOML,
-    POSITION_SUBSYSTEM_TOML,
-    PY_POSITION_RAW_TESTDATA_ROBOT,
-    PY_POSITION_TESTDATA_ROBOT,
-    PY_TESTDATA_NEIGHBOR,
-    PY_TESTDATA_POSITION_DEVICES,
-    PY_TESTDATA_ROBOT,
-    STANDALONE_DEFAULTS_TOML,
-    STANDALONE_MODULE,
-    STANDALONE_MOTOR_HEAD,
-    STANDALONE_POSITION_DEFAULTS_TOML,
-    STANDALONE_POSITION_MOTOR_TAIL,
-    STANDALONE_POSITION_RAW_DEFAULTS_TOML,
-    STANDALONE_SUBSYSTEM_TABLE,
-    SUBSYSTEM_FILE_HEADER,
-    SUBSYSTEM_TABLE,
-    SUBSYSTEM_TOML,
-    TARGETS_COMMENT,
-    TELEOP_BINDING_COMMENT,
-    TESTDATA_NEIGHBOR_ROBOT,
-    TESTDATA_POSITION_PARAMETERS,
-    TESTDATA_ROBOT_TABLE,
-)
+from tools.scaffold.guidance import next_steps, standalone_next_steps
 from tools.scaffold.workspace import (
-    COMMENTED_BINDING,
-    DEFAULT_PROGRAMS,
     DEPENDENT_CONFIGS,
-    REPOSITORY_MARKERS,
-    SIM_CONFIG_HEADER,
-    SIM_CONFIGS,
-    Layout,
-    _talos_repo_name_from_module,
-    checkout_problem,
     coverage_required,
     dependent_layout,
-    find_wire_sim_config,
-    free_dio_channel,
-    in_contents_cache,
-    in_output_base,
-    in_repository,
     including_configs,
-    int_values,
     layout_of,
-    mxp_pwm_shared_dio,
-    package_dir,
     plan,
     plan_standalone,
-    robot_configs,
-    robot_sim_files,
-    robot_table,
     sim_config,
-    sim_config_header,
     sim_programs,
     sim_target_config,
-    table_values,
-    talos_checkout,
     talos_module,
     talos_robots,
     teleop_button,
-    used_can_ids,
-    used_dio_channels,
-    without_producer,
 )
+
+_SCAFFOLD_MODULES = (
+    _common,
+    _guidance,
+    _packages,
+    _starlark_edit,
+    _templates_cpp,
+    _templates_estimator,
+    _templates_py,
+    _templates_roller,
+    _templates_toml,
+    _workspace,
+)
+
+
+def __getattr__(name):
+    for mod in _SCAFFOLD_MODULES:
+        if hasattr(mod, name):
+            return getattr(mod, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__():
+    names = set(globals())
+    for mod in _SCAFFOLD_MODULES:
+        names.update(n for n in dir(mod) if not n.startswith("__"))
+    return sorted(names)
 
 
 def main(argv):
@@ -414,12 +264,7 @@ def main(argv):
     if args.dry_run:
         show(root, writes)
     else:
-        for path, _, content in writes:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "w", encoding="utf-8",
-                      newline=NEWLINES.get(path, "\n")) as f:
-                f.write(content)
-            print(f"wrote {shown(root, path)}")
+        write_planned(root, writes, preserve_newlines=True)
     print(kind_summary(args.kind, raw=args.raw))
     if args.standalone:
         print(standalone_next_steps(shown(root, target_dir), args.name,

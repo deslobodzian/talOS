@@ -306,6 +306,110 @@ def shown(base, path):
     return os.path.abspath(path) if relative.startswith("../") else relative
 
 
+def _has_ancestor(path, match):
+    """Whether any ancestor of `path` satisfies `match(child, parent)`."""
+    ancestor = path
+    while (parent := os.path.dirname(ancestor)) != ancestor:
+        if match(ancestor, parent):
+            return True
+        ancestor = parent
+    return False
+
+
+def in_output_base(path):
+    """Whether `path` is under a Bazel output base's external/ directory
+    (an `external` with an `execroot` beside it)."""
+    return _has_ancestor(
+        path,
+        lambda child, parent: (os.path.basename(child) == "external"
+                               and os.path.isdir(os.path.join(parent, "execroot"))),
+    )
+
+
+def in_contents_cache(path):
+    """Whether `path` is in Bazel's repository contents cache: under a
+    `contents` directory holding the cache's `gc_lock` (by default
+    <output user root>/cache/repos/v1/contents/<hash>/<uuid>)."""
+    return _has_ancestor(
+        path,
+        lambda _, parent: (os.path.basename(parent) == "contents"
+                           and os.path.isfile(os.path.join(parent, "gc_lock"))),
+    )
+
+
+def checkout_problem(top):
+    """Why `top` is no talOS checkout a new repository may point at, or
+    None. It needs a MODULE.bazel naming the module talos, and its files
+    may not live in Bazel's own storage: its real path (symlinks
+    resolved) may be neither under an output base's external/ (a fetched
+    module) nor in the repository contents cache, which Bazel replaces
+    or removes. Reached through an external/ symlink that ends in a
+    checkout (a local_path_override), it is that checkout."""
+    try:
+        with open(os.path.join(top, "MODULE.bazel"), encoding="utf-8") as f:
+            module = f.read()
+    except OSError:
+        module = ""
+    if not re.search(r'name\s*=\s*"talos"', module):
+        return 'it has no MODULE.bazel with name = "talos"'
+    real = os.path.realpath(top)
+    if in_output_base(real):
+        return ("it is Bazel's copy of a fetched module, under an output "
+                "base's external/ directory")
+    if in_contents_cache(real):
+        return ("it is Bazel's copy of a fetched module, in its repository "
+                "contents cache")
+    return None
+
+
+def talos_checkout(script):
+    """The talOS checkout `script` (this file, through its runfiles symlink)
+    lives in, or None when checkout_problem refuses it."""
+    top = os.path.dirname(os.path.dirname(os.path.realpath(script)))
+    return None if checkout_problem(top) else top
+
+
+def validate_standalone_target(target_dir, talos_root, repo_kind):
+    """Validate `target_dir` for a new standalone repository outside `talos_root`.
+
+    Returns `(typed_abs, talos_real, target_real)` or raises `Refused`.
+    """
+    typed = os.path.abspath(target_dir)
+    if os.path.islink(typed):
+        raise Refused(f"{target_dir} is a symbolic link")
+    talos_real = os.path.realpath(talos_root)
+    target_real = os.path.realpath(typed)
+    if target_real == talos_real or target_real.startswith(talos_real + os.sep):
+        raise Refused(f"{target_dir} is inside the talOS checkout "
+                      f"{talos_real}; a {repo_kind} repository is a workspace "
+                      "of its own, outside it")
+    if os.path.lexists(typed):
+        if not os.path.isdir(typed):
+            raise Refused(f"{target_dir} already exists and is not a directory")
+        if os.listdir(typed):
+            raise Refused(f"{target_dir} already exists and is not empty")
+    return typed, talos_real, target_real
+
+
+def write_file_tree(root, files):
+    """Write `{rel_path: content}` under `root`, creating parent directories."""
+    for path, content in files.items():
+        full = os.path.join(root, path)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w", encoding="utf-8") as f:
+            f.write(content)
+
+
+def write_planned(root, writes, *, preserve_newlines=False):
+    """Apply `[(path, old, content)]` writes and print each `wrote ...` line."""
+    for path, _, content in writes:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        newline = NEWLINES.get(path, "\n") if preserve_newlines else "\n"
+        with open(path, "w", encoding="utf-8", newline=newline) as f:
+            f.write(content)
+        print(f"wrote {shown(root, path)}")
+
+
 # --- docs/REQUIREMENTS.md Package scope auto-registration --------------------
 # Matches tools/trace_lib/catalogue.py's Markdown table and brace-expansion
 # rules without adding a cross-library dependency to scaffold_lib.
