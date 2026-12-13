@@ -34,6 +34,20 @@ cc_library(
     visibility = ["//studio:__subpackages__"],
 )
 
+# Comment-preserving line-level TOML section/key editor and optimistic SHA-256
+# conflict verification shared by studio/bridge and studio/auto
+# (REQ-SAFE-35, REQ-SAFE-49). Zero RTMS, IPC, or talOS dependencies.
+cc_library(
+    name = "toml_editor",
+    srcs = ["toml_editor.cc"],
+    hdrs = ["toml_editor.h"],
+    visibility = ["//studio:__subpackages__"],
+    deps = [
+        ":files",
+        ":toml_text_util",
+    ],
+)
+
 # Socket-free HTTP response, static-file adapter, loopback Host/Origin checks,
 # and strict fail-closed query parsing shared by studio/review and studio/auto.
 cc_library(
@@ -82,6 +96,7 @@ cc_test(
     deps = [
         ":files",
         ":loopback",
+        ":toml_editor",
         ":toml_text_util",
         ":uws_loopback",
         "@googletest//:gtest_main",

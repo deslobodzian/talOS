@@ -1,8 +1,6 @@
 #include "studio/bridge/toml_patch.h"
 
-#include <algorithm>
 #include <array>
-#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -12,11 +10,21 @@
 #include <utility>
 #include <vector>
 
+#include "studio/http/toml_editor.h"
 #include "studio/http/toml_text_util.h"
 #include "talOS/configuration/config_parser.h"
 
 namespace studio {
 namespace {
+
+using studio::http::FindTomlKeyInSection;
+using studio::http::FindTomlRootSection;
+using studio::http::FindTomlSection;
+using studio::http::FormatTomlTableHeader;
+using studio::http::ParseTomlAssignment;
+using studio::http::ParseTomlDottedPath;
+using studio::http::TomlSectionRange;
+using studio::http::UpsertTomlValueInSection;
 
 constexpr std::size_t kSlotCount = 3;
 constexpr int kHttpOk = 200;
@@ -48,177 +56,6 @@ constexpr std::array<std::string_view, 21> kForbiddenParamSegments = {
     "simulation_only",
 };
 
-std::string_view LeadingIndent(std::string_view line) {
-  std::size_t n = 0;
-  while (n < line.size() && (line[n] == ' ' || line[n] == '\t')) ++n;
-  return line.substr(0, n);
-}
-
-std::optional<std::vector<std::string>> ParseDottedPath(std::string_view text) {
-  std::vector<std::string> parts;
-  std::size_t pos = 0;
-  while (pos < text.size()) {
-    while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t')) ++pos;
-    if (pos >= text.size()) return std::nullopt;
-    std::string seg;
-    if (text[pos] == '"') {
-      ++pos;
-      bool escaped = false;
-      bool closed = false;
-      while (pos < text.size()) {
-        const char c = text[pos++];
-        if (escaped) {
-          seg.push_back(c);
-          escaped = false;
-        } else if (c == '\\') {
-          escaped = true;
-        } else if (c == '"') {
-          closed = true;
-          break;
-        } else {
-          seg.push_back(c);
-        }
-      }
-      if (!closed) return std::nullopt;
-    } else if (text[pos] == '\'') {
-      ++pos;
-      bool closed = false;
-      while (pos < text.size()) {
-        const char c = text[pos++];
-        if (c == '\'') {
-          closed = true;
-          break;
-        }
-        seg.push_back(c);
-      }
-      if (!closed) return std::nullopt;
-    } else {
-      const std::size_t start = pos;
-      while (pos < text.size() && text[pos] != '.' && text[pos] != ' ' &&
-             text[pos] != '\t') {
-        ++pos;
-      }
-      seg.assign(text.substr(start, pos - start));
-      if (seg.empty()) return std::nullopt;
-    }
-    parts.push_back(std::move(seg));
-    while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t')) ++pos;
-    if (pos == text.size()) break;
-    if (text[pos] != '.') return std::nullopt;
-    ++pos;
-  }
-  if (parts.empty()) return std::nullopt;
-  return parts;
-}
-
-std::optional<std::vector<std::string>> ParseStandardTableHeader(
-    std::string_view line) {
-  const std::string_view clean = studio::http::StripTomlLineComment(line);
-  if (clean.size() < 3 || clean.front() != '[' || clean.back() != ']') {
-    return std::nullopt;
-  }
-  if (clean.size() >= 4 && clean[1] == '[' && clean[clean.size() - 2] == ']') {
-    return std::nullopt;
-  }
-  return ParseDottedPath(clean.substr(1, clean.size() - 2));
-}
-
-struct AssignmentLine {
-  std::vector<std::string> key_path;
-  std::string_view lhs_raw;
-  std::string_view rhs_raw;
-};
-
-std::optional<AssignmentLine> ParseAssignmentLine(std::string_view line) {
-  const std::size_t eq = studio::http::FindUnquotedChar(line, '=');
-  if (eq == std::string_view::npos) return std::nullopt;
-  const std::string_view lhs = studio::http::TrimAsciiView(line.substr(0, eq));
-  if (lhs.empty()) return std::nullopt;
-  auto path = ParseDottedPath(lhs);
-  if (!path) return std::nullopt;
-  const std::size_t hash_pos = studio::http::FindUnquotedChar(line, '#');
-  const std::string_view after_eq =
-      hash_pos == std::string_view::npos || hash_pos < eq
-          ? line.substr(eq + 1)
-          : line.substr(eq + 1, hash_pos - eq - 1);
-  return AssignmentLine{.key_path = std::move(*path),
-                        .lhs_raw = lhs,
-                        .rhs_raw = studio::http::TrimAsciiView(after_eq)};
-}
-
-struct SectionRange {
-  bool found{false};
-  std::size_t body_start{0};
-  std::size_t insert_idx{0};
-  std::size_t next_section{0};
-};
-
-SectionRange FindSection(const std::vector<std::string>& lines,
-                         const std::vector<std::string>& want_header) {
-  SectionRange range;
-  for (std::size_t i = 0; i < lines.size(); ++i) {
-    const auto parsed = ParseStandardTableHeader(lines[i]);
-    if (parsed && *parsed == want_header) {
-      range.found = true;
-      range.body_start = i + 1;
-      break;
-    }
-  }
-  if (!range.found) return range;
-  range.next_section = lines.size();
-  for (std::size_t i = range.body_start; i < lines.size(); ++i) {
-    if (studio::http::IsTableHeaderLine(lines[i])) {
-      range.next_section = i;
-      break;
-    }
-  }
-  range.insert_idx = range.next_section;
-  while (range.insert_idx > range.body_start) {
-    const std::string_view prev =
-        studio::http::TrimAsciiView(lines[range.insert_idx - 1]);
-    if (prev.empty() || prev.front() == '#') {
-      --range.insert_idx;
-    } else {
-      break;
-    }
-  }
-  return range;
-}
-
-SectionRange RootSection(const std::vector<std::string>& lines) {
-  SectionRange range;
-  range.found = true;
-  range.body_start = 0;
-  range.next_section = lines.size();
-  for (std::size_t i = 0; i < lines.size(); ++i) {
-    if (studio::http::IsTableHeaderLine(lines[i])) {
-      range.next_section = i;
-      break;
-    }
-  }
-  range.insert_idx = range.next_section;
-  while (range.insert_idx > 0) {
-    const std::string_view prev =
-        studio::http::TrimAsciiView(lines[range.insert_idx - 1]);
-    if (prev.empty() || prev.front() == '#') {
-      --range.insert_idx;
-    } else {
-      break;
-    }
-  }
-  return range;
-}
-
-std::string FormatHeader(const std::vector<std::string>& segments) {
-  std::string out = "[";
-  for (std::size_t i = 0; i < segments.size(); ++i) {
-    if (i > 0) out.push_back('.');
-    out += segments[i];
-  }
-  out.push_back(']');
-  return out;
-}
-
 std::string_view TomlGravityTypeName(talos::hardware::GravityType kind) {
   return kind == talos::hardware::GravityType::kArmCosine ? "ArmCosine"
                                                           : "ElevatorStatic";
@@ -241,34 +78,6 @@ std::string FormatInlineSlotTable(const talos::hardware::Gains& gains,
   }
   out += " }";
   return out;
-}
-
-bool UpsertScalarInSection(std::vector<std::string>& lines,
-                           SectionRange& section,
-                           const std::vector<std::string>& key_path,
-                           std::string_view formatted_value,
-                           bool insert_if_missing) {
-  for (std::size_t i = section.body_start; i < section.next_section; ++i) {
-    const auto assigned = ParseAssignmentLine(lines[i]);
-    if (!assigned || assigned->key_path != key_path) continue;
-    const std::string_view indent = LeadingIndent(lines[i]);
-    const std::string comment =
-        studio::http::ExtractInlineCommentSuffix(lines[i]);
-    lines[i] = std::string{indent} + std::string{assigned->lhs_raw} + " = " +
-               std::string{formatted_value} + comment;
-    return true;
-  }
-  if (!insert_if_missing) return false;
-  std::string joined_key;
-  for (std::size_t i = 0; i < key_path.size(); ++i) {
-    if (i > 0) joined_key.push_back('.');
-    joined_key += key_path[i];
-  }
-  lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(section.insert_idx),
-               joined_key + " = " + std::string{formatted_value});
-  ++section.insert_idx;
-  ++section.next_section;
-  return true;
 }
 
 }  // namespace
@@ -296,19 +105,7 @@ bool IsForbiddenTuningParamKey(std::string_view key) noexcept {
 }
 
 std::string FormatTomlFloat(double value) {
-  if (!std::isfinite(value)) return "0.0";
-  if (value == 0.0) return "0.0";
-  std::array<char, 64> buf{};
-  const auto [end, ec] = std::to_chars(buf.data(), buf.data() + buf.size(),
-                                       value, std::chars_format::general);
-  if (ec != std::errc{}) return "0.0";
-  std::string out(buf.data(), static_cast<std::size_t>(end - buf.data()));
-  if (out.find('.') == std::string::npos &&
-      out.find('e') == std::string::npos &&
-      out.find('E') == std::string::npos) {
-    out += ".0";
-  }
-  return out;
+  return studio::http::FormatTomlFloat(value);
 }
 
 TomlPatchResult PatchMotorTomlText(
@@ -336,16 +133,16 @@ TomlPatchResult PatchMotorTomlText(
   std::vector<std::string> lines =
       studio::http::SplitLines(original_toml, &trailing_nl);
 
-  SectionRange motor_sec = FindSection(lines, motor_header);
+  TomlSectionRange motor_sec = FindTomlSection(lines, motor_header);
   if (!motor_sec.found) {
     result.status = kHttpNotFound;
-    result.error = "motor section " + FormatHeader(motor_header) +
+    result.error = "motor section " + FormatTomlTableHeader(motor_header) +
                    " not found in target TOML";
     return result;
   }
 
   const talos::hardware::Gains& gains = desired.slots[slot];
-  std::string snippet = FormatHeader(motor_header) + "\n";
+  std::string snippet = FormatTomlTableHeader(motor_header) + "\n";
 
   // 1. Update MotionMagic fields in [motors.<name>] when modified.
   struct MotionField {
@@ -366,13 +163,13 @@ TomlPatchResult PatchMotorTomlText(
   for (const auto& f : mm_fields) {
     if (f.desired_val == f.saved_val) continue;
     const std::string formatted = FormatTomlFloat(f.desired_val);
-    UpsertScalarInSection(lines, motor_sec, {std::string{f.key}}, formatted,
-                          /*insert_if_missing=*/true);
+    UpsertTomlValueInSection(lines, motor_sec, f.key, formatted,
+                             /*insert_if_missing=*/true);
     snippet += std::string{f.key} + " = " + formatted + "\n";
   }
 
   // 2. Patch slot<N>: dedicated subtable > inline table > insert inline table.
-  SectionRange slot_sec = FindSection(lines, slot_header);
+  TomlSectionRange slot_sec = FindTomlSection(lines, slot_header);
   if (slot_sec.found) {
     const talos::hardware::Gains& saved_gains = saved.slots[slot];
     struct GainField {
@@ -391,40 +188,30 @@ TomlPatchResult PatchMotorTomlText(
     }};
     for (const auto& f : gain_fields) {
       const bool insert = f.desired_val != 0.0 || f.desired_val != f.saved_val;
-      UpsertScalarInSection(lines, slot_sec, {std::string{f.key}},
-                            FormatTomlFloat(f.desired_val), insert);
+      UpsertTomlValueInSection(lines, slot_sec, f.key,
+                               FormatTomlFloat(f.desired_val), insert);
     }
-    const bool has_gravity_line = [&]() {
-      for (std::size_t i = slot_sec.body_start; i < slot_sec.next_section;
-           ++i) {
-        const auto a = ParseAssignmentLine(lines[i]);
-        if (a && a->key_path.size() == 1 && a->key_path[0] == "gravity_type") {
-          return true;
-        }
-      }
-      return false;
-    }();
+    const bool has_gravity_line =
+        FindTomlKeyInSection(lines, slot_sec, "gravity_type").has_value();
     if (has_gravity_line ||
         gains.gravity_type == talos::hardware::GravityType::kArmCosine) {
-      UpsertScalarInSection(
-          lines, slot_sec, {"gravity_type"},
+      UpsertTomlValueInSection(
+          lines, slot_sec, "gravity_type",
           "\"" + std::string{TomlGravityTypeName(gains.gravity_type)} + "\"",
           /*insert_if_missing=*/true);
     }
     snippet += slot_key + " = " + FormatInlineSlotTable(gains, false) + "\n";
   } else {
     bool had_gravity = false;
-    for (std::size_t i = motor_sec.body_start; i < motor_sec.next_section;
-         ++i) {
-      const auto a = ParseAssignmentLine(lines[i]);
-      if (a && a->key_path.size() == 1 && a->key_path[0] == slot_key) {
+    if (const auto slot_line =
+            FindTomlKeyInSection(lines, motor_sec, slot_key)) {
+      if (const auto a = ParseTomlAssignment(lines[*slot_line])) {
         had_gravity = a->rhs_raw.find("gravity_type") != std::string_view::npos;
-        break;
       }
     }
     const std::string inline_val = FormatInlineSlotTable(gains, had_gravity);
-    UpsertScalarInSection(lines, motor_sec, {slot_key}, inline_val,
-                          /*insert_if_missing=*/true);
+    UpsertTomlValueInSection(lines, motor_sec, slot_key, inline_val,
+                             /*insert_if_missing=*/true);
     snippet += slot_key + " = " + inline_val + "\n";
   }
 
@@ -450,7 +237,7 @@ TomlPatchResult PatchParamTomlText(std::string_view original_toml,
     result.error = "parameter value must be finite";
     return result;
   }
-  const auto key_parts = ParseDottedPath(key);
+  const auto key_parts = ParseTomlDottedPath(key);
   if (!key_parts || key_parts->empty()) {
     result.status = kHttpBadRequest;
     result.error = "invalid parameter key";
@@ -469,40 +256,41 @@ TomlPatchResult PatchParamTomlText(std::string_view original_toml,
   bool updated = false;
   if (subsystem_file) {
     if (prefix.empty()) {
-      SectionRange sub_sec = FindSection(lines, {"subsystem"});
+      TomlSectionRange sub_sec = FindTomlSection(lines, "[subsystem]");
       if (sub_sec.found &&
-          UpsertScalarInSection(lines, sub_sec, {leaf}, formatted, false)) {
+          UpsertTomlValueInSection(lines, sub_sec, leaf, formatted, false)) {
         target_header = {"subsystem"};
         updated = true;
       }
       if (!updated) {
-        SectionRange root_sec = RootSection(lines);
-        if (UpsertScalarInSection(lines, root_sec, {leaf}, formatted, false)) {
+        TomlSectionRange root_sec = FindTomlRootSection(lines);
+        if (UpsertTomlValueInSection(lines, root_sec, leaf, formatted, false)) {
           updated = true;
         }
       }
     } else {
-      SectionRange nested = FindSection(lines, prefix);
+      TomlSectionRange nested = FindTomlSection(lines, prefix);
       if (nested.found &&
-          UpsertScalarInSection(lines, nested, {leaf}, formatted, false)) {
+          UpsertTomlValueInSection(lines, nested, leaf, formatted, false)) {
         target_header = prefix;
         updated = true;
       }
       if (!updated) {
         std::vector<std::string> sub_nested = {"subsystem"};
         sub_nested.insert(sub_nested.end(), prefix.begin(), prefix.end());
-        SectionRange sub_nested_sec = FindSection(lines, sub_nested);
+        TomlSectionRange sub_nested_sec = FindTomlSection(lines, sub_nested);
         if (sub_nested_sec.found &&
-            UpsertScalarInSection(lines, sub_nested_sec, {leaf}, formatted,
-                                  false)) {
+            UpsertTomlValueInSection(lines, sub_nested_sec, leaf, formatted,
+                                     false)) {
           target_header = sub_nested;
           updated = true;
         }
       }
       if (!updated) {
-        SectionRange sub_sec = FindSection(lines, {"subsystem"});
-        if (sub_sec.found && UpsertScalarInSection(lines, sub_sec, *key_parts,
-                                                   formatted, false)) {
+        TomlSectionRange sub_sec = FindTomlSection(lines, "[subsystem]");
+        if (sub_sec.found &&
+            UpsertTomlValueInSection(lines, sub_sec, *key_parts, formatted,
+                                     false)) {
           target_header = {"subsystem"};
           updated = true;
         }
@@ -512,25 +300,26 @@ TomlPatchResult PatchParamTomlText(std::string_view original_toml,
     std::vector<std::string> base_header = {"subsystems",
                                             std::string{subsystem}};
     if (prefix.empty()) {
-      SectionRange sub_sec = FindSection(lines, base_header);
+      TomlSectionRange sub_sec = FindTomlSection(lines, base_header);
       if (sub_sec.found &&
-          UpsertScalarInSection(lines, sub_sec, {leaf}, formatted, false)) {
+          UpsertTomlValueInSection(lines, sub_sec, leaf, formatted, false)) {
         target_header = base_header;
         updated = true;
       }
     } else {
       std::vector<std::string> full_header = base_header;
       full_header.insert(full_header.end(), prefix.begin(), prefix.end());
-      SectionRange nested = FindSection(lines, full_header);
+      TomlSectionRange nested = FindTomlSection(lines, full_header);
       if (nested.found &&
-          UpsertScalarInSection(lines, nested, {leaf}, formatted, false)) {
+          UpsertTomlValueInSection(lines, nested, leaf, formatted, false)) {
         target_header = full_header;
         updated = true;
       }
       if (!updated) {
-        SectionRange sub_sec = FindSection(lines, base_header);
-        if (sub_sec.found && UpsertScalarInSection(lines, sub_sec, *key_parts,
-                                                   formatted, false)) {
+        TomlSectionRange sub_sec = FindTomlSection(lines, base_header);
+        if (sub_sec.found &&
+            UpsertTomlValueInSection(lines, sub_sec, *key_parts, formatted,
+                                     false)) {
           target_header = base_header;
           updated = true;
         }
@@ -546,7 +335,7 @@ TomlPatchResult PatchParamTomlText(std::string_view original_toml,
 
   std::string snippet;
   if (!target_header.empty()) {
-    snippet += FormatHeader(target_header) + "\n";
+    snippet += FormatTomlTableHeader(target_header) + "\n";
   }
   const std::string snippet_key =
       (target_header.size() == 1 && target_header[0] == "subsystem" &&
@@ -593,7 +382,7 @@ TomlPatchResult BuildMotorPatchPreview(const std::string& config_path,
           ? std::vector<std::string>{"motors", std::string{motor_name}}
           : std::vector<std::string>{"subsystems", std::string{subsystem},
                                      "motors", std::string{motor_name}};
-  std::string snippet = FormatHeader(motor_header) + "\n";
+  std::string snippet = FormatTomlTableHeader(motor_header) + "\n";
   if (desired.cruise_velocity_rps != saved.cruise_velocity_rps) {
     snippet += "cruise_velocity_rps = " +
                FormatTomlFloat(desired.cruise_velocity_rps) + "\n";
@@ -643,7 +432,7 @@ TomlPatchResult BuildParamPatchPreview(const std::string& config_path,
   const auto located = LocateParamTomlFile(config_path, subsystem, key);
   const bool subsystem_file = located ? located->subsystem_file : false;
   const std::string target_file = located ? located->path : config_path;
-  const auto parts = ParseDottedPath(key);
+  const auto parts = ParseTomlDottedPath(key);
   if (!parts || parts->empty()) {
     out.status = kHttpBadRequest;
     out.error = "invalid parameter key";
@@ -663,8 +452,8 @@ TomlPatchResult BuildParamPatchPreview(const std::string& config_path,
   out.ok = true;
   out.status = kHttpOk;
   out.target_file = target_file;
-  out.toml_patch = FormatHeader(header) + "\n" + parts->back() + " = " +
-                   FormatTomlFloat(value) + "\n";
+  out.toml_patch = FormatTomlTableHeader(header) + "\n" + parts->back() +
+                   " = " + FormatTomlFloat(value) + "\n";
   return out;
 }
 

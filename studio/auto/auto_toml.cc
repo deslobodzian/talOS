@@ -15,10 +15,23 @@
 
 #include "frc/trajectory/routine_grammar.h"
 #include "studio/auto/auto_http_util.h"
+#include "studio/http/toml_editor.h"
 #include "studio/http/toml_text_util.h"
 
 namespace studio::auto_builder::internal {
 namespace {
+
+using studio::http::AdvanceTomlValueEnd;
+using studio::http::AppendTomlSection;
+using studio::http::EraseTomlSection;
+using studio::http::ExtractInlineCommentSuffix;
+using studio::http::ExtractTomlSingleKey;
+using studio::http::FindTomlSection;
+using studio::http::LeadingIndent;
+using studio::http::PatchTomlSectionEntries;
+using studio::http::ReplaceTomlSectionBody;
+using studio::http::TomlSectionRange;
+using studio::http::UpsertTomlValueInSection;
 
 constexpr int kCoordPrecisionDigits = 3;
 constexpr int kAnglePrecisionDigits = 4;
@@ -33,121 +46,8 @@ bool IsBareRoutineKeyStart(char c) noexcept {
          (c >= '0' && c <= '9') || c == '_';
 }
 
-// Extracts the key name from a single-line TOML `key = value` assignment, or
-// std::nullopt if `line` is blank, a comment, or not a simple assignment.
-std::optional<std::string> ExtractTomlKeyFromAssignmentLine(
-    std::string_view line) {
-  const std::size_t eq_pos = studio::http::FindUnquotedChar(line, '=');
-  if (eq_pos == std::string_view::npos) return std::nullopt;
-  std::string key = TrimCopy(line.substr(0, eq_pos));
-  if (key.empty()) return std::nullopt;
-  if (key.size() >= 2 && key.front() == '\'' && key.back() == '\'') {
-    return key.substr(1, key.size() - 2);
-  }
-  if (key.size() >= 2 && key.front() == '"' && key.back() == '"') {
-    std::string unescaped;
-    unescaped.reserve(key.size() - 2);
-    for (std::size_t i = 1; i + 1 < key.size(); ++i) {
-      if (key[i] == '\\' && i + 2 < key.size()) {
-        ++i;
-      }
-      unescaped.push_back(key[i]);
-    }
-    return unescaped;
-  }
-  return key;
-}
-
-struct SectionRange {
-  bool found = false;
-  std::size_t start_idx = 0;
-  std::size_t block_end = 0;  // excludes trailing comments/blank lines of next
-  std::size_t next_section = 0;
-};
-
-SectionRange FindSectionRange(const std::vector<std::string>& lines,
-                              std::string_view header) {
-  SectionRange range;
-  for (std::size_t i = 0; i < lines.size(); ++i) {
-    if (studio::http::StripTomlLineComment(lines[i]) == header) {
-      range.found = true;
-      range.start_idx = i;
-      break;
-    }
-  }
-  if (!range.found) return range;
-
-  range.next_section = lines.size();
-  for (std::size_t i = range.start_idx + 1; i < lines.size(); ++i) {
-    if (studio::http::IsTableHeaderLine(lines[i])) {
-      range.next_section = i;
-      break;
-    }
-  }
-  // Keep trailing blank lines and comments attached to the following section.
-  range.block_end = range.next_section;
-  while (range.block_end > range.start_idx + 1) {
-    const std::string prev = TrimCopy(lines[range.block_end - 1]);
-    if (prev.empty() || prev.front() == '#') {
-      --range.block_end;
-    } else {
-      break;
-    }
-  }
-  return range;
-}
-
-bool LineStartsRoutinesKey(std::string_view line) {
-  const std::string trimmed = TrimCopy(line);
-  constexpr std::string_view kKey = "routines";
-  if (!trimmed.starts_with(kKey)) return false;
-  std::size_t pos = kKey.size();
-  while (pos < trimmed.size() &&
-         (trimmed[pos] == ' ' || trimmed[pos] == '\t')) {
-    ++pos;
-  }
-  return pos < trimmed.size() && trimmed[pos] == '=';
-}
-
-// Counts net `[` minus `]` outside quoted strings and `#` comments on one line.
-int BracketDelta(std::string_view line, bool& saw_open) {
-  bool in_double = false;
-  bool in_single = false;
-  bool escaped = false;
-  int delta = 0;
-  for (const char c : line) {
-    if (in_double) {
-      if (escaped) {
-        escaped = false;
-      } else if (c == '\\') {
-        escaped = true;
-      } else if (c == '"') {
-        in_double = false;
-      }
-      continue;
-    }
-    if (in_single) {
-      if (c == '\'') in_single = false;
-      continue;
-    }
-    if (c == '"') {
-      in_double = true;
-    } else if (c == '\'') {
-      in_single = true;
-    } else if (c == '#') {
-      break;
-    } else if (c == '[') {
-      saw_open = true;
-      ++delta;
-    } else if (c == ']') {
-      --delta;
-    }
-  }
-  return delta;
-}
-
-std::string FormatRoutinesAssignment(const std::vector<std::string>& names) {
-  std::string out = "routines = [";
+std::string FormatRoutinesArrayValue(const std::vector<std::string>& names) {
+  std::string out = "[";
   for (std::size_t i = 0; i < names.size(); ++i) {
     if (i > 0) out += ", ";
     out += "\"" + EscapeTomlString(names[i]) + "\"";
@@ -190,88 +90,12 @@ void UpdateRoutinesListInLines(std::vector<std::string>& lines,
                                const std::vector<std::string>& updated_names,
                                bool had_routines_key,
                                bool ensure_routines_key) {
-  const SectionRange sub_range = FindSectionRange(lines, "[subsystem]");
+  TomlSectionRange sub_range = FindTomlSection(lines, "[subsystem]");
   if (!sub_range.found) return;
-
-  for (std::size_t i = sub_range.start_idx + 1; i < sub_range.block_end; ++i) {
-    if (!LineStartsRoutinesKey(lines[i])) continue;
-    bool saw_open = false;
-    int depth = BracketDelta(lines[i], saw_open);
-    std::size_t end_i = i + 1;
-    while (end_i < sub_range.block_end && (!saw_open || depth > 0)) {
-      depth += BracketDelta(lines[end_i], saw_open);
-      ++end_i;
-    }
-    lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(i),
-                lines.begin() + static_cast<std::ptrdiff_t>(end_i));
-    lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(i),
-                 FormatRoutinesAssignment(updated_names));
-    return;
-  }
-
-  if (!had_routines_key && ensure_routines_key) {
-    lines.insert(
-        lines.begin() + static_cast<std::ptrdiff_t>(sub_range.block_end),
-        FormatRoutinesAssignment(updated_names));
-  }
-}
-
-// Returns the one-past-end line index for the TOML assignment starting at
-// `lines[start_idx]`, spanning multi-line `[...]` arrays and `"""..."""` /
-// `'''...'''` strings without crossing `end_limit`.
-std::size_t AdvanceTomlValueEnd(const std::vector<std::string>& lines,
-                                std::size_t start_idx, std::size_t end_limit) {
-  const std::string_view first = lines[start_idx];
-  const std::size_t eq_pos = studio::http::FindUnquotedChar(first, '=');
-  if (eq_pos == std::string_view::npos) return start_idx + 1;
-
-  std::size_t rhs_pos = eq_pos + 1;
-  while (rhs_pos < first.size() &&
-         (first[rhs_pos] == ' ' || first[rhs_pos] == '\t')) {
-    ++rhs_pos;
-  }
-  const std::string_view rhs = first.substr(rhs_pos);
-
-  if (rhs.starts_with("\"\"\"") || rhs.starts_with("'''")) {
-    const char quote = rhs[0];
-    const bool allow_escape = (quote == '"');
-    constexpr std::size_t kTripleQuoteLen = 3;
-    auto has_closing_delim = [&](std::string_view sv, std::size_t pos) -> bool {
-      bool esc = false;
-      for (std::size_t i = pos; i < sv.size(); ++i) {
-        if (allow_escape && esc) {
-          esc = false;
-          continue;
-        }
-        if (allow_escape && sv[i] == '\\') {
-          esc = true;
-          continue;
-        }
-        if (sv[i] == quote && i + 2 < sv.size() && sv[i + 1] == quote &&
-            sv[i + 2] == quote) {
-          return true;
-        }
-      }
-      return false;
-    };
-    if (has_closing_delim(rhs, kTripleQuoteLen)) return start_idx + 1;
-    std::size_t end_i = start_idx + 1;
-    while (end_i < end_limit) {
-      const bool closed = has_closing_delim(lines[end_i], 0);
-      ++end_i;
-      if (closed) break;
-    }
-    return end_i;
-  }
-
-  bool saw_open = false;
-  int depth = BracketDelta(rhs, saw_open);
-  std::size_t end_i = start_idx + 1;
-  while (end_i < end_limit && saw_open && depth > 0) {
-    depth += BracketDelta(lines[end_i], saw_open);
-    ++end_i;
-  }
-  return end_i;
+  UpsertTomlValueInSection(
+      lines, sub_range, "routines", FormatRoutinesArrayValue(updated_names),
+      /*insert_if_missing=*/!had_routines_key && ensure_routines_key,
+      /*preserve_inline_comment=*/false);
 }
 
 constexpr std::size_t kStartPoseKeyCount = 3;
@@ -294,7 +118,7 @@ StudioRoutineFields ExtractStudioRoutineFields(
     const std::vector<std::string>& snip_lines) {
   StudioRoutineFields fields;
   for (std::size_t i = 0; i < snip_lines.size();) {
-    const auto key_opt = ExtractTomlKeyFromAssignmentLine(snip_lines[i]);
+    const auto key_opt = ExtractTomlSingleKey(snip_lines[i]);
     if (!key_opt) {
       ++i;
       continue;
@@ -318,19 +142,15 @@ StudioRoutineFields ExtractStudioRoutineFields(
 // a renamed table header are updated while every non-Studio key, blank line,
 // and comment is preserved verbatim in its original order.
 void PatchRoutineSectionInPlace(std::vector<std::string>& lines,
-                                const SectionRange& range,
+                                const TomlSectionRange& range,
                                 std::string_view target_header, bool is_rename,
                                 const std::vector<std::string>& snip_lines) {
   const StudioRoutineFields fields = ExtractStudioRoutineFields(snip_lines);
 
-  std::string header_line = lines[range.start_idx];
+  std::string header_line = lines[range.header_idx];
   if (is_rename) {
-    const std::string suffix =
-        studio::http::ExtractInlineCommentSuffix(header_line);
-    const std::size_t first_non_ws = header_line.find_first_not_of(" \t");
-    const std::string lead = (first_non_ws == std::string::npos)
-                                 ? std::string{}
-                                 : header_line.substr(0, first_non_ws);
+    const std::string suffix = ExtractInlineCommentSuffix(header_line);
+    const std::string lead{LeadingIndent(header_line)};
     header_line = lead + std::string(target_header) + suffix;
   }
 
@@ -339,20 +159,19 @@ void PatchRoutineSectionInPlace(std::vector<std::string>& lines,
   bool emitted_steps = false;
   std::optional<std::size_t> last_start_pose_end;
 
-  for (std::size_t i = range.start_idx + 1; i < range.block_end;) {
-    const auto key_opt = ExtractTomlKeyFromAssignmentLine(lines[i]);
+  for (std::size_t i = range.body_start; i < range.body_end;) {
+    const auto key_opt = ExtractTomlSingleKey(lines[i]);
     if (!key_opt) {
       next_body.push_back(lines[i]);
       ++i;
       continue;
     }
 
-    const std::size_t end_i = AdvanceTomlValueEnd(lines, i, range.block_end);
+    const std::size_t end_i = AdvanceTomlValueEnd(lines, i, range.body_end);
     if (const auto idx = StartPoseKeyIndex(*key_opt)) {
       const std::optional<std::string>& start_line = fields.start_lines[*idx];
       if (start_line.has_value() && !emitted_start[*idx]) {
-        next_body.push_back(*start_line +
-                            studio::http::ExtractInlineCommentSuffix(lines[i]));
+        next_body.push_back(*start_line + ExtractInlineCommentSuffix(lines[i]));
         emitted_start[*idx] = true;
         last_start_pose_end = next_body.size();
       }
@@ -360,7 +179,7 @@ void PatchRoutineSectionInPlace(std::vector<std::string>& lines,
       if (fields.steps_lines && !emitted_steps) {
         std::vector<std::string> block = *fields.steps_lines;
         if (!block.empty()) {
-          block.front() += studio::http::ExtractInlineCommentSuffix(lines[i]);
+          block.front() += ExtractInlineCommentSuffix(lines[i]);
         }
         next_body.insert(next_body.end(), block.begin(), block.end());
         emitted_steps = true;
@@ -392,11 +211,8 @@ void PatchRoutineSectionInPlace(std::vector<std::string>& lines,
                      fields.steps_lines->end());
   }
 
-  lines[range.start_idx] = std::move(header_line);
-  lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(range.start_idx + 1),
-              lines.begin() + static_cast<std::ptrdiff_t>(range.block_end));
-  lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(range.start_idx + 1),
-               next_body.begin(), next_body.end());
+  lines[range.header_idx] = std::move(header_line);
+  ReplaceTomlSectionBody(lines, range, next_body);
 }
 
 }  // namespace
@@ -458,59 +274,32 @@ RoutineTomlPatchResult PatchTrajectoriesToml(std::string_view original_toml,
   }
 
   std::vector<std::string> lines = studio::http::SplitLines(original_toml);
-  const SectionRange traj_range = FindSectionRange(lines, "[trajectories]");
+  const TomlSectionRange traj_range = FindTomlSection(lines, "[trajectories]");
   if (traj_range.found) {
-    std::vector<std::string> next_body;
-    std::set<std::string> updated_keys;
-    for (std::size_t i = traj_range.start_idx + 1; i < traj_range.block_end;
-         ++i) {
-      if (const auto key_opt = ExtractTomlKeyFromAssignmentLine(lines[i])) {
-        if (const auto it = patch.set_entries.find(*key_opt);
-            it != patch.set_entries.end()) {
-          const std::string suffix =
-              studio::http::ExtractInlineCommentSuffix(lines[i]);
-          next_body.push_back(it->first + " = \"" +
-                              EscapeTomlString(it->second) + "\"" + suffix);
-          updated_keys.insert(it->first);
-          continue;
-        }
-        if (patch.remove_keys.contains(*key_opt)) {
-          continue;
-        }
-      }
-      next_body.push_back(lines[i]);
-    }
+    std::map<std::string, std::string> formatted_entries;
     for (const auto& [k, v] : patch.set_entries) {
-      if (!updated_keys.contains(k)) {
-        next_body.push_back(k + " = \"" + EscapeTomlString(v) + "\"");
-      }
+      formatted_entries.emplace(k, "\"" + EscapeTomlString(v) + "\"");
     }
-    lines.erase(
-        lines.begin() + static_cast<std::ptrdiff_t>(traj_range.start_idx + 1),
-        lines.begin() + static_cast<std::ptrdiff_t>(traj_range.block_end));
-    lines.insert(
-        lines.begin() + static_cast<std::ptrdiff_t>(traj_range.start_idx + 1),
-        next_body.begin(), next_body.end());
+    PatchTomlSectionEntries(lines, traj_range, formatted_entries,
+                            patch.remove_keys);
   } else if (patch.create_section_if_missing && !patch.set_entries.empty()) {
     std::vector<std::string> block;
-    block.emplace_back();
     block.emplace_back("[trajectories]");
     for (const auto& [k, v] : patch.set_entries) {
       block.push_back(k + " = \"" + EscapeTomlString(v) + "\"");
     }
-    const SectionRange sub_range = FindSectionRange(lines, "[subsystem]");
+    const TomlSectionRange sub_range = FindTomlSection(lines, "[subsystem]");
     if (sub_range.found) {
-      if (sub_range.block_end < lines.size() &&
-          !TrimCopy(lines[sub_range.block_end]).empty()) {
+      block.insert(block.begin(), std::string{});
+      if (sub_range.body_end < lines.size() &&
+          !TrimCopy(lines[sub_range.body_end]).empty()) {
         block.emplace_back();
       }
       lines.insert(
-          lines.begin() + static_cast<std::ptrdiff_t>(sub_range.block_end),
+          lines.begin() + static_cast<std::ptrdiff_t>(sub_range.body_end),
           block.begin(), block.end());
     } else {
-      while (!lines.empty() && lines.back().empty()) lines.pop_back();
-      if (lines.empty()) block.erase(block.begin());
-      lines.insert(lines.end(), block.begin(), block.end());
+      AppendTomlSection(lines, block);
     }
   } else {
     return {true, kHttpStatusOk, {}, {}, std::string(original_toml)};
@@ -727,7 +516,8 @@ RoutineTomlPatchResult PatchAutonomousToml(std::string_view original_toml,
                           !rename_from.empty() && rename_from != routine_name);
 
   const std::string target_header = "[subsystem.routine." + routine_name + "]";
-  const SectionRange existing_target = FindSectionRange(lines, target_header);
+  const TomlSectionRange existing_target =
+      FindTomlSection(lines, target_header);
   if (is_rename && existing_target.found) {
     return {false,
             kHttpStatusConflict,
@@ -785,20 +575,9 @@ RoutineTomlPatchResult PatchAutonomousToml(std::string_view original_toml,
   const std::string search_header =
       is_rename ? ("[subsystem.routine." + std::string(rename_from) + "]")
                 : target_header;
-  const SectionRange range = FindSectionRange(lines, search_header);
+  const TomlSectionRange range = FindTomlSection(lines, search_header);
   if (op == RoutineTomlOp::kDelete) {
-    if (range.found) {
-      std::size_t erase_start = range.start_idx;
-      // Remove a single blank separator immediately before the deleted block
-      // when it precedes trailing blank lines or EOF.
-      if (erase_start > 0 && TrimCopy(lines[erase_start - 1]).empty() &&
-          (range.block_end == lines.size() ||
-           TrimCopy(lines[range.block_end]).empty())) {
-        --erase_start;
-      }
-      lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(erase_start),
-                  lines.begin() + static_cast<std::ptrdiff_t>(range.block_end));
-    }
+    EraseTomlSection(lines, range);
   } else {
     const std::vector<std::string> snip_lines =
         studio::http::SplitLines(snippet);
@@ -806,9 +585,7 @@ RoutineTomlPatchResult PatchAutonomousToml(std::string_view original_toml,
       PatchRoutineSectionInPlace(lines, range, target_header, is_rename,
                                  snip_lines);
     } else {
-      while (!lines.empty() && lines.back().empty()) lines.pop_back();
-      if (!lines.empty()) lines.emplace_back();
-      lines.insert(lines.end(), snip_lines.begin(), snip_lines.end());
+      AppendTomlSection(lines, snip_lines);
     }
   }
 

@@ -14,8 +14,8 @@
 
 #include "studio/bridge/toml_patch.h"
 #include "studio/http/atomic_write.h"
-#include "studio/http/bounded_file.h"
 #include "studio/http/path_confinement.h"
+#include "studio/http/toml_editor.h"
 #include "studio/http/toml_text_util.h"
 #include "talOS/configuration/config_parser.h"
 #include "talOS/launcher/file_digest.h"
@@ -123,21 +123,6 @@ std::string Sha256OfString(std::string_view data) {
   return hash.HexDigest();
 }
 
-std::optional<std::string> ReadRegularTomlBounded(const fs::path& path,
-                                                  std::string& error) {
-  const auto res = studio::http::ReadBoundedFile(path, kMaxConfigTomlBytes,
-                                                 {.follow_symlinks = false});
-  if (res.status == studio::http::BoundedFileStatus::kTooLarge) {
-    error = "TOML file exceeds 1 MiB limit";
-    return std::nullopt;
-  }
-  if (res.status != studio::http::BoundedFileStatus::kOk) {
-    error = "cannot read regular TOML file (missing or symlink)";
-    return std::nullopt;
-  }
-  return res.body;
-}
-
 TomlPatchResult SavePatchedToml(const std::string& config_path,
                                 const fs::path& write_root,
                                 const TomlTargetFile& target,
@@ -163,34 +148,39 @@ TomlPatchResult SavePatchedToml(const std::string& config_path,
     return out;
   }
 
-  std::string read_err;
-  const auto original = ReadRegularTomlBounded(*confined, read_err);
-  if (!original) {
-    out.status = kHttpForbidden;
-    out.error = read_err;
-    return out;
-  }
-
   const std::string live_config_sha = ComputeConfigSha256(config_path);
-  const std::string live_file_sha = Sha256OfString(*original);
-  if (!expected_sha256.empty() && expected_sha256 != live_config_sha &&
-      expected_sha256 != live_file_sha) {
+  const studio::http::OptimisticReadResult read_res =
+      studio::http::ReadRegularFileWithSha256Check(
+          *confined, expected_sha256, Sha256OfString,
+          {.max_bytes = kMaxConfigTomlBytes,
+           .skip_conflict_check_when_expected_empty = true,
+           .alternate_live_sha256 = live_config_sha});
+  if (read_res.status == studio::http::OptimisticReadStatus::kConflictChanged) {
     out.status = kHttpConflict;
     out.error_code = "disk_conflict";
     out.error = "config file changed on disk; reload before saving";
     out.expected_sha256 = std::string{expected_sha256};
-    out.sha256 = live_config_sha.empty() ? live_file_sha : live_config_sha;
+    out.sha256 =
+        live_config_sha.empty() ? read_res.actual_sha256 : live_config_sha;
     return out;
   }
+  if (read_res.status != studio::http::OptimisticReadStatus::kOk) {
+    out.status = kHttpForbidden;
+    out.error = read_res.status == studio::http::OptimisticReadStatus::kTooLarge
+                    ? "TOML file exceeds 1 MiB limit"
+                    : "cannot read regular TOML file (missing or symlink)";
+    return out;
+  }
+  const std::string& original = read_res.body;
 
-  TomlPatchResult patched = apply_patch(*original);
+  TomlPatchResult patched = apply_patch(original);
   if (!patched.ok) {
     patched.target_file = confined->string();
     return patched;
   }
 
   std::string verify_err;
-  if (!VerifyProtectedAstUnchanged(*original, patched.patched_content,
+  if (!VerifyProtectedAstUnchanged(original, patched.patched_content,
                                    verify_err)) {
     out.status = kHttpForbidden;
     out.error = verify_err;

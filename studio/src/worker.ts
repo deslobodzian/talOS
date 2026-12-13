@@ -6,6 +6,7 @@ import {checkExportFormat, Coordinator, type Dictionary, dictionaryKey, exportPa
 import {AlertTracker} from './data/alerts';
 import {graphStale} from './data/freshness';
 import {fetchSimSceneFromUrl, isAbortError, PayloadTooLargeError, readBoundedText} from './data/http';
+import {DEFAULT_RECONNECT_MS, LiveSessionIngest} from './data/live_ingest';
 import {MAX_MANIFEST_BYTES, manifestUrl, parseManifest, type SessionManifest} from './data/manifest';
 import {isPiecesMessage, PiecesDecoder, PiecesHistory} from './data/pieces';
 import {
@@ -17,21 +18,12 @@ import {
 import {type Connection, type PlaybackState} from './data/types';
 import {WorkerUpdateStream} from './data/worker-stream';
 import {demoDeclaredGraph, demoPacket, demoSystemGraph} from './demo';
-import {type HistoryHooks, TelemetryHistory} from './history';
-import {type DeclaredGraph, declaredUrl, GraphVersionMismatch, MAX_DECLARED_BYTES, parseDeclaredGraph, RateWindow, type SystemGraph, SystemGraphStream} from './system';
 
 const ctx = self as unknown as DedicatedWorkerGlobalScope;
 const updates = new WorkerUpdateStream(message => ctx.postMessage(message));
 // When the newest timeline sample arrived, the anchor for live session time.
 // Null when its age is unknown: then no live reading is current.
 let sampleArrival: number|null = null;
-// Stream and sequence ids of snapshots whose age is unknown: the keyframe the
-// bridge sends on every open carries the latest tick it holds -- possibly from
-// long before this connection, if telemetry has stopped -- so its arrival time
-// says nothing about its values' age.
-const unknownAge = new Set<string>();
-const ageKey = (f: Snapshot) => `${f.stream_id}:${f.sequence_id}`;
-let firstUpdate = false;
 // Frames appended to the timeline since the previous `frames` post, in order.
 // `needsReset` is set whenever the timeline is replaced (connect, demo, a new
 // launcher session, import) so the next post carries `reset: true`.
@@ -44,17 +36,38 @@ const alertTracker = new AlertTracker();
 function postAlerts() {
   updates.push({type: 'alerts', latch: alertTracker.latch()});
 }
-const historyHooks: HistoryHooks = {
-  // An arrival of 0 is Timeline's "no known arrival", so the Agent tab's
-  // get_latest reports the join keyframe's age as null too.
-  arrival: f => unknownAge.delete(ageKey(f)) ? 0 : Date.now(),
+
+// Static 3D simulation scene, fetched over HTTP GET /sim/scene.json once per
+// connection open (0 B/s WebSocket traffic, REQ-DEV-56). Retried briefly when
+// absent (404) only if sim telemetry channels appear (startup race between
+// gateway configure and bridge connect).
+let simScene: SimSceneState = EMPTY_SIM_SCENE_STATE;
+let simSceneInFlight = false;
+let simSceneRetries = 0;
+let nextSimSceneRetry = 0;
+let sawSimTelemetry = false;
+
+// The session manifest, re-polled at 1 Hz while connected: the launcher
+// atomically replaces it throughout a session, so it is a live document rather
+// than a startup snapshot. Absent (404) is "not offered", not an error.
+let manifest: SessionManifest|null = null;
+let manifestError = '';
+let nextManifestPoll = 0;
+let manifestBase: string|null = null;
+let lastManifestRaw: string|null = null;
+let manifestInFlight = false;
+let fetchAbort: AbortController|null = null;
+
+// Shared live telemetry, system-graph, and declared-graph ingestion state
+// (data/live_ingest.ts); `coordinator` plays its timeline.
+const live = new LiveSessionIngest({
   appended(f, arrivalMs) {
     pendingFrames.push(f);
     sampleArrival = arrivalMs === 0 ? null : performance.now();
     if (alertTracker.push(f)) postAlerts();
   },
   replaced(kept) {
-    coordinator = new Coordinator(history.timeline);
+    coordinator = new Coordinator(live.history.timeline);
     pendingFrames = kept.slice();
     needsReset = true;
     alertTracker.reset();
@@ -64,13 +77,17 @@ const historyHooks: HistoryHooks = {
     // Posted now, the manifest follows the reset frames: a batch carries its
     // frames before its other messages (WorkerUpdateStream.flush).
     if (manifest) postManifest();
+  },
+  onFrame(frame, now) {
+    if (!sawSimTelemetry && hasSimTelemetry(frame)) {
+      sawSimTelemetry = true;
+      if (simScene.status === 'absent' && simSceneRetries < 3) {
+        nextSimSceneRetry = now + DEFAULT_RECONNECT_MS;
+      }
+    }
   }
-};
-// The retained timeline, its jitter buffer and dictionaries, shared with the
-// headless agent (history.ts); `coordinator` plays its timeline.
-let history = new TelemetryHistory(historyHooks);
-let coordinator = new Coordinator(history.timeline);
-let decoder = new TelemetryDecoder();
+});
+let coordinator = new Coordinator(live.history.timeline);
 // The MuJoCo gateway's game pieces (REQ-DEV-43), decoded, and kept over
 // the running session so they follow the playhead; never recorded.
 const pieces = new PiecesDecoder();
@@ -107,80 +124,30 @@ let connection: Connection = 'idle';
 let lastPlayback: PlaybackState|null = null;
 let lastPlaybackPost = 0;
 
-// The registry reports cumulative counters, not rates, so a rate needs an
-// older sample to measure against. `previousSystem` is the one immediately
-// before this graph, which the system view uses to show what changed;
-// `rateWindow` holds enough of them to measure a rate over a window wide
-// enough not to quantise it -- see RateWindow.
-let system: SystemGraph|null = null, previousSystem: SystemGraph|null = null;
-const rateWindow = new RateWindow();
-let systemError = '';
-// Set while the bridge sends a graph version this page cannot read, so the
-// Agent tab answers as the headless agent does (agent/rpc.ts, -32003).
-let systemMismatch: GraphVersionMismatch|null = null;
 let nextDemoSystem = 0;
-// The graph as the bridge's whole documents and updates build it, and the
-// monotonic receipt time of its last message (a graph, an update, or a notice
-// that one is deferred by the radio budget). The graph carries the
-// registry's wall clock, which is not this machine's, so its age is measured
-// from local arrival.
-const graphStream = new SystemGraphStream();
-let systemArrival: number|null = null;
 let postedSystemStale = true;
 // A held graph is only current while the source that sent it is.
 const graphConnected = () => connection === 'live' || connection === 'demo';
 function systemStale(now: number) {
   // REQ-OPS-23: a graph version mismatch names the bridge's version instead of
   // showing or marking the graph stale.
-  if (systemMismatch !== null) return false;
-  return graphStale(systemArrival, now, graphConnected());
+  if (live.systemMismatch !== null) return false;
+  return graphStale(live.systemArrivalMs, now, graphConnected());
 }
-
-// The declared graph, fetched over HTTP rather than pushed: the launcher writes
-// it once before it spawns anything, so it does not change while a session
-// runs, and asking for it once per connection costs less than carrying it on a
-// stream that refreshes four times a second.
-let declared: DeclaredGraph|null = null;
-let declaredError = '';
-
-// The session manifest, re-polled at 1 Hz while connected: the launcher
-// atomically replaces it throughout a session, so it is a live document rather
-// than a startup snapshot. Absent (404) is "not offered", not an error.
-let manifest: SessionManifest|null = null;
-let manifestError = '';
-let nextManifestPoll = 0;
-let manifestBase: string|null = null;
-let lastManifestRaw: string|null = null;
-let manifestInFlight = false;
-let fetchAbort: AbortController|null = null;
-
-// Static 3D simulation scene, fetched over HTTP GET /sim/scene.json once per
-// connection open (0 B/s WebSocket traffic, REQ-DEV-56). Retried briefly when
-// absent (404) only if sim telemetry channels appear (startup race between
-// gateway configure and bridge connect).
-let simScene: SimSceneState = EMPTY_SIM_SCENE_STATE;
-let simSceneInFlight = false;
-let simSceneRetries = 0;
-let nextSimSceneRetry = 0;
-let sawSimTelemetry = false;
 
 // Posted only when the graph changes or goes stale/fresh, not on every
 // telemetry tick: it is a few tens of kilobytes and structure changes at 4 Hz,
 // not at the 100 Hz frame rate.
 function postSystem() {
-  const rates: Record<string, number> = {};
-  for (const [key, value] of rateWindow.rates()) {
-    rates[key] = value;
-  }
   postedSystemStale = systemStale(performance.now());
   updates.push({
     type: 'system',
-    graph: system,
+    graph: live.system,
     stale: postedSystemStale,
-    rates,
-    error: systemError,
-    declared,
-    declaredError
+    rates: live.rateMap(),
+    error: live.systemError,
+    declared: live.declared,
+    declaredError: live.declaredError
   });
 }
 
@@ -222,7 +189,7 @@ function postPlayback(now: number) {
              (BigInt(snapshot.timestamp_ns) + BigInt(elapsedNs)).toString()) :
         coordinator.cursor.toString()) : null,
     bounds: coordinator.timeline.bounds(),
-    stats: {...history.jitter.stats},
+    stats: {...live.history.jitter.stats},
     status,
     connection
   };
@@ -236,59 +203,13 @@ function postPlayback(now: number) {
   }
 }
 
-// GET /declared.json from the same origin as the telemetry socket.
-//
-// A 404 is the ordinary answer: `--declared` is optional, and a bridge started
-// without it says so this way. That is not an error to report -- there is
-// nothing wrong and nothing for a person to do -- so it leaves the viewer
-// exactly as it was before there was a declared graph to ask for. A network
-// failure is equally quiet, because the connection status already says the
-// bridge is unreachable. A document that arrives and does not parse is the one
-// case worth a sentence on screen.
 async function fetchDeclared(url: string, openGen: number, signal?: AbortSignal) {
-  const target = declaredUrl(url);
-  if (!target) return;
-  let text: string;
-  try {
-    const response = await fetch(target, {cache: 'no-store', signal});
-    if (openGen !== openGeneration) {
-      void response.body?.cancel().catch(() => {});
-      return;
-    }
-    if (response.status === 404) {
-      void response.body?.cancel().catch(() => {});
-      return;
-    }
-    if (!response.ok) {
-      void response.body?.cancel().catch(() => {});
-      declaredError = `Declared graph unavailable: HTTP ${response.status}`;
-      postSystem();
-      return;
-    }
-    text = await readBoundedText(
-        response, MAX_DECLARED_BYTES, 'declared graph', {signal});
-  } catch (e) {
-    if (openGen === openGeneration && e instanceof PayloadTooLargeError) {
-      declaredError = e.message;
-      postSystem();
-    }
-    return;
-  }
-  if (openGen !== openGeneration) return;
-  ingestDeclared(text);
-  postSystem();
-}
-
-// One malformed document must not blank a working view, the same rule the live
-// graph follows: keep the last good declared graph and say why this one was
-// refused.
-function ingestDeclared(text: string) {
-  try {
-    declared = parseDeclaredGraph(text);
-    declaredError = '';
-  } catch (e) {
-    declaredError = String(e);
-  }
+  const outcome = await live.fetchDeclaredGraph(url, {
+    signal,
+    isStale: () => openGen !== openGeneration,
+    clearOnNotFound: false,
+  });
+  if (outcome === 'applied' || outcome === 'error') postSystem();
 }
 
 // GET /manifest.json, re-read on every request because the launcher replaces
@@ -379,57 +300,18 @@ async function fetchSimScene(url: string, openGen: number, signal?: AbortSignal)
 }
 
 function ingestSystem(text: string) {
-  try {
-    const graph = graphStream.ingest(text, performance.now());
-    if (graph) {
-      previousSystem = system;
-      system = graph;
-      rateWindow.push(graph);
-    }
-    systemError = '';
-    systemMismatch = null;
-    systemArrival = graphStream.arrival;
-    if (graph) history.observe(graph);
-  } catch (e) {
-    // One malformed document must not blank a working view. Keep the last good
-    // graph and say why the new one was refused. It is no evidence about what
-    // runs now, so the last good graph keeps ageing toward stale.
-    systemError = String(e);
-    // A bridge speaking another graph version is not a malformed document:
-    // nothing it sends can be read, so no graph is shown, and the view says
-    // why instead of showing nodes that age to stale while it is sending.
-    if (e instanceof GraphVersionMismatch) {
-      systemMismatch = e;
-      system = null;
-      previousSystem = null;
-      rateWindow.reset();
-      systemArrival = null;
-    }
-  }
+  live.ingestSystemGraph(text, performance.now());
   postSystem();
 }
 function reset() {
-  history = new TelemetryHistory(historyHooks);
-  coordinator = new Coordinator(history.timeline);
-  decoder = new TelemetryDecoder();
+  live.resetAll();
+  coordinator = new Coordinator(live.history.timeline);
   pieces.reset();
   piecesHistory.reset();
   needsReset = true;
   pendingFrames = [];
   alertTracker.reset();
-  unknownAge.clear();
   sampleArrival = null;
-  // Whatever is being connected to next is a different system, so the old
-  // topology is not evidence about it.
-  system = null;
-  previousSystem = null;
-  rateWindow.reset();
-  graphStream.reset();
-  systemArrival = null;
-  systemError = '';
-  systemMismatch = null;
-  declared = null;
-  declaredError = '';
   manifest = null;
   manifestError = '';
   manifestBase = null;
@@ -473,25 +355,11 @@ function ingest(bytes: Uint8Array, now: number) {
         piecesHistory.record(view, BigInt(view.sample_time_ns));
       }
     } catch {
-      history.jitter.stats.invalid++;
+      live.history.jitter.stats.invalid++;
     }
     return;
   }
-  try {
-    for (const frame of decoder.decodeAll(bytes)) {
-      if (!history.push(frame, decoder.currentDictionary(), now)) continue;
-      if (!sawSimTelemetry && hasSimTelemetry(frame)) {
-        sawSimTelemetry = true;
-        if (simScene.status === 'absent' && simSceneRetries < 3) {
-          nextSimSceneRetry = now + 1000;
-        }
-      }
-      if (firstUpdate) unknownAge.add(ageKey(frame));
-      firstUpdate = false;
-    }
-  } catch {
-    history.jitter.stats.invalid++;
-  }
+  live.ingestTelemetry(bytes, now);
 }
 function connect(url: string, gen: number) {
   try {
@@ -509,13 +377,9 @@ function connect(url: string, gen: number) {
       const openGen = ++openGeneration;
       status = 'WebSocket connected';
       connection = 'live';
-      decoder.reset();
+      live.onSocketOpen(true);
       pieces.reset();
       piecesHistory.reset();
-      // The bridge answers an open with its graph and then, when it has
-      // them, the dictionary and a keyframe: the first update on a socket.
-      firstUpdate = true;
-      unknownAge.clear();
       // Asked for on every open, not once per session: the bridge may have been
       // started after Studio was, and the first attempt would have found
       // nothing to answer it.
@@ -549,11 +413,10 @@ function connect(url: string, gen: number) {
       // on this socket; the next one starts over with a whole graph, as the
       // headless agent's close does (agent/server.ts). The last good graph
       // stays inspectable, and is stale while disconnected.
-      graphStream.reset();
-      if (systemMismatch) systemError = '';
-      systemMismatch = null;
+      live.onSocketClose({clearGraph: false});
       postSystem();
-      if (gen === generation) retry = setTimeout(() => connect(url, gen), 1000);
+      if (gen === generation)
+        retry = setTimeout(() => connect(url, gen), DEFAULT_RECONNECT_MS);
     };
     socket.onerror = () => {
       if (gen !== generation) return;
@@ -589,7 +452,7 @@ ctx.onmessage = ({data}) => {
         // The demo's declared graph names one node the live graph does not, so
         // the declared-against-actual views are explorable with no robot and no
         // launcher attached.
-        ingestDeclared(demoDeclaredGraph());
+        live.ingestDeclaredGraph(demoDeclaredGraph());
         ingestSystem(demoSystemGraph(sequence));
         simScene = {scene: null, status: 'absent', error: ''};
         postSimScene();
@@ -608,11 +471,7 @@ ctx.onmessage = ({data}) => {
         // agent would actually get back rather than a second implementation.
         let response: unknown;
         try {
-          response = handleRpc(
-              {timeline: coordinator.timeline, system, previousSystem, declared,
-               rateWindow, systemArrivalMs: systemArrival, systemMismatch,
-               connected: graphConnected()},
-              data.request);
+          response = handleRpc(live.rpcContext(graphConnected()), data.request);
         } catch (e) {
           response = {
             jsonrpc: '2.0',
@@ -639,7 +498,7 @@ ctx.onmessage = ({data}) => {
         // Each retained snapshot as a keyframe after its dictionary, so the
         // log decodes on its own however much history was trimmed.
         const out =
-            concatPages(exportPages(coordinator.timeline.frames, history.dictionaries));
+            concatPages(exportPages(coordinator.timeline.frames, live.history.dictionaries));
         ctx.postMessage({type: 'export', buffer: out.buffer}, [out.buffer]);
         break;
       }
@@ -662,8 +521,7 @@ ctx.onmessage = ({data}) => {
         // ignores arrival time.
         close();
         reset();
-        history = new TelemetryHistory(historyHooks, imported,
-                                       importedDictionaries);
+        live.replaceHistory(imported, importedDictionaries);
         coordinator = new Coordinator(imported);
         coordinator.seek(BigInt(imported.bounds()?.start ?? '0'));
         status = 'Replay log loaded';
@@ -694,7 +552,7 @@ setInterval(() => {
       nextDemoSystem = now + 250;
     }
   }
-  history.flush(now);
+  live.history.flush(now);
   // The pieces are kept as far back as the timeline is.
   const bounds = coordinator.timeline.bounds();
   if (bounds) piecesHistory.trim(BigInt(bounds.start));

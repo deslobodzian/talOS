@@ -25,6 +25,7 @@
 #include "studio/http/loopback.h"
 #include "studio/http/path_confinement.h"
 #include "studio/http/scoped_fd.h"
+#include "studio/http/toml_editor.h"
 #include "studio/http/toml_text_util.h"
 #include "studio/http/uws_loopback.h"
 
@@ -430,6 +431,90 @@ TEST(AtomicWriteTest, WritesAtomicallyRefusesSymlinksAndHonorsNoOverwrite) {
       {.require_existing_regular_file = true, .preserve_existing_mode = true});
   ASSERT_TRUE(updated.ok) << updated.error;
   EXPECT_EQ(ReadBoundedFile(target, 1024).body, "a = 3\n");
+}
+
+// REQ-SAFE-35, REQ-SAFE-49
+TEST(TomlEditorTest, SectionsUpsertsMultiLineValuesAndOptimisticSha256) {
+  EXPECT_EQ(LeadingIndent("  \tkey = 1"), "  \t");
+  EXPECT_EQ(FormatTomlFloat(-0.0), "0.0");
+  EXPECT_EQ(FormatTomlFloat(4.0), "4.0");
+  EXPECT_EQ(FormatTomlFloat(1.25), "1.25");
+  EXPECT_EQ(EscapeTomlString("a\"b\\c\n"), "a\\\"b\\\\c\\n");
+
+  const auto header = ParseTomlTableHeader("[subsystems.arm.\"slot0\"] # ok");
+  ASSERT_TRUE(header.has_value());
+  EXPECT_EQ(*header, (std::vector<std::string>{"subsystems", "arm", "slot0"}));
+  EXPECT_FALSE(ParseTomlTableHeader("[[subsystems]]").has_value());
+  EXPECT_EQ(ExtractTomlSingleKey("'steps' = [\"wait 0.1\"]"),
+            std::optional<std::string>{"steps"});
+
+  const std::string doc =
+      "# header\n"
+      "[subsystem]\n"
+      "name = \"auto\"\n"
+      "routines = [\n"
+      "  \"a\",\n"
+      "  \"b\",\n"
+      "]\n"
+      "notes = \"\"\"\n"
+      "p = 99.0\n"
+      "\"\"\"\n"
+      "p = 1.0 # keep\n"
+      "\n"
+      "# next banner\n"
+      "[trajectories]\n"
+      "old = \"a.json\"\n"
+      "keep = \"b.json\" # keep traj\n";
+  std::vector<std::string> lines = SplitLines(doc);
+
+  TomlSectionRange sub = FindTomlSection(lines, "[subsystem]");
+  ASSERT_TRUE(sub.found);
+  // Upsert skips the fake `p = 99.0` inside triple-quoted `notes`.
+  EXPECT_TRUE(UpsertTomlValueInSection(lines, sub, "p", "2.5", false));
+  EXPECT_TRUE(UpsertTomlValueInSection(lines, sub, "routines", "[\"c\"]", false,
+                                       /*preserve_inline_comment=*/false));
+  EXPECT_TRUE(UpsertTomlValueInSection(lines, sub, "added", "3.0", true));
+
+  const TomlSectionRange traj = FindTomlSection(lines, "[trajectories]");
+  ASSERT_TRUE(traj.found);
+  PatchTomlSectionEntries(lines, traj,
+                          {{"keep", "\"b2.json\""}, {"n", "\"c\""}}, {"old"});
+
+  const std::string out = JoinLines(lines, true);
+  EXPECT_NE(out.find("routines = [\"c\"]\nnotes = \"\"\"\np = 99.0\n\"\"\"\n"
+                     "p = 2.5 # keep\nadded = 3.0\n"),
+            std::string::npos)
+      << out;
+  EXPECT_EQ(out.find("old = "), std::string::npos);
+  EXPECT_NE(out.find("keep = \"b2.json\" # keep traj\nn = \"c\"\n"),
+            std::string::npos)
+      << out;
+
+  // Optimistic SHA-256 read & conflict detection.
+  ScopedTempDir tmp("studio_http_toml_sha");
+  const fs::path f = tmp.path / "robot.toml";
+  const auto fake_hash = [](std::string_view s) {
+    return "len:" + std::to_string(s.size());
+  };
+  EXPECT_EQ(ReadRegularFileWithSha256Check(
+                f, "", fake_hash, {.allow_missing_when_expected_empty = true})
+                .status,
+            OptimisticReadStatus::kMissingOk);
+  EXPECT_EQ(ReadRegularFileWithSha256Check(f, "len:5", fake_hash).status,
+            OptimisticReadStatus::kConflictMissing);
+
+  std::ofstream(f, std::ios::binary) << "k = 1\n";
+  const auto ok = ReadRegularFileWithSha256Check(f, "len:6", fake_hash);
+  EXPECT_EQ(ok.status, OptimisticReadStatus::kOk);
+  EXPECT_EQ(ok.body, "k = 1\n");
+
+  const auto conflict = ReadRegularFileWithSha256Check(f, "len:9", fake_hash);
+  EXPECT_EQ(conflict.status, OptimisticReadStatus::kConflictChanged);
+  EXPECT_EQ(conflict.actual_sha256, "len:6");
+
+  const auto alt_ok = ReadRegularFileWithSha256Check(
+      f, "composite", fake_hash, {.alternate_live_sha256 = "composite"});
+  EXPECT_EQ(alt_ok.status, OptimisticReadStatus::kOk);
 }
 
 }  // namespace

@@ -33,6 +33,7 @@
 #include "studio/http/bounded_file.h"
 #include "studio/http/loopback.h"
 #include "studio/http/path_confinement.h"
+#include "studio/http/toml_editor.h"
 #include "talOS/launcher/file_digest.h"
 
 namespace studio::auto_builder {
@@ -59,9 +60,6 @@ constexpr int kHttpStatusInternalError = 500;
 constexpr mode_t kRegularFileMode = 0644;
 constexpr std::size_t kHttpStatusCodeDigits = 3;
 constexpr std::size_t kHttpHeaderTerminatorBytes = 4;
-constexpr std::size_t kTomlEscapeReservePadBytes = 4;
-constexpr unsigned int kNibbleMask = 0xfU;
-constexpr int kNibbleBits = 4;
 
 int RemainingMs(std::chrono::steady_clock::time_point deadline) {
   const auto now = std::chrono::steady_clock::now();
@@ -126,30 +124,7 @@ std::string FormatFixed(double value, int precision) {
 }
 
 std::string EscapeTomlString(std::string_view text) {
-  static constexpr char kHexDigits[] = "0123456789abcdef";
-  std::string out;
-  out.reserve(text.size() + kTomlEscapeReservePadBytes);
-  for (const char c : text) {
-    const auto uc = static_cast<unsigned char>(c);
-    if (c == '\\') {
-      out += "\\\\";
-    } else if (c == '"') {
-      out += "\\\"";
-    } else if (c == '\n') {
-      out += "\\n";
-    } else if (c == '\r') {
-      out += "\\r";
-    } else if (c == '\t') {
-      out += "\\t";
-    } else if (uc < kMinPrintableAscii || uc == kDelAscii) {
-      out += "\\u00";
-      out.push_back(kHexDigits[(uc >> kNibbleBits) & kNibbleMask]);
-      out.push_back(kHexDigits[uc & kNibbleMask]);
-    } else {
-      out.push_back(c);
-    }
-  }
-  return out;
+  return studio::http::EscapeTomlString(text);
 }
 
 bool PathStaysInsideDir(const fs::path& canonical_root,
@@ -230,11 +205,15 @@ std::optional<Response> CheckExistingRegularPath(const fs::path& abs_path,
 std::optional<Response> CheckDiskSha256Conflict(
     const fs::path& abs_target, std::string_view display_path,
     std::string_view expected_sha256, std::size_t max_bytes) {
-  struct stat st {};
-  if (::lstat(abs_target.c_str(), &st) != 0) {
-    const int err = errno;
-    if (err == ENOENT) {
-      if (expected_sha256.empty()) return std::nullopt;
+  const studio::http::OptimisticReadResult res =
+      studio::http::ReadRegularFileWithSha256Check(
+          abs_target, expected_sha256, Sha256Hex,
+          {.max_bytes = max_bytes, .allow_missing_when_expected_empty = true});
+  switch (res.status) {
+    case studio::http::OptimisticReadStatus::kOk:
+    case studio::http::OptimisticReadStatus::kMissingOk:
+      return std::nullopt;
+    case studio::http::OptimisticReadStatus::kConflictMissing:
       return JsonResponse(
           kHttpStatusConflict,
           {{"ok", false},
@@ -244,47 +223,42 @@ std::optional<Response> CheckDiskSha256Conflict(
            {"path", std::string(display_path)},
            {"expected_sha256", std::string(expected_sha256)},
            {"actual_sha256", ""}});
+    case studio::http::OptimisticReadStatus::kConflictChanged: {
+      const std::string msg =
+          expected_sha256.empty()
+              ? (std::string(display_path) +
+                 " was created on disk since workspace was loaded")
+              : (std::string(display_path) +
+                 " changed on disk since it was loaded");
+      return JsonResponse(kHttpStatusConflict,
+                          {{"ok", false},
+                           {"code", "disk_conflict"},
+                           {"error", msg},
+                           {"path", std::string(display_path)},
+                           {"expected_sha256", std::string(expected_sha256)},
+                           {"actual_sha256", res.actual_sha256}});
     }
-    const bool perm = IsPermissionErrno(err);
-    return JsonResponse(
-        perm ? kHttpStatusForbidden : kHttpStatusInternalError,
-        {{"ok", false},
-         {"code", perm ? "permission_denied" : "invalid_path"},
-         {"error", "cannot inspect " + std::string(display_path) + ": " +
-                       std::strerror(err)}});
-  }
-  if (S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode)) {
-    return JsonResponse(
-        kHttpStatusBadRequest,
-        {{"ok", false},
-         {"code", "invalid_path"},
-         {"error", std::string(display_path) + " is not a regular file"}});
-  }
-  std::string read_err;
-  const auto disk_text =
-      ReadRegularFileBounded(abs_target, max_bytes, read_err);
-  if (!disk_text) {
-    return JsonResponse(kHttpStatusInternalError,
-                        {{"ok", false},
-                         {"code", "invalid_path"},
-                         {"error", "cannot read " + std::string(display_path) +
-                                       " to verify disk hash: " + read_err}});
-  }
-  const std::string actual_sha = Sha256Hex(*disk_text);
-  if (actual_sha != expected_sha256) {
-    const std::string msg =
-        expected_sha256.empty()
-            ? (std::string(display_path) +
-               " was created on disk since workspace was loaded")
-            : (std::string(display_path) +
-               " changed on disk since it was loaded");
-    return JsonResponse(kHttpStatusConflict,
-                        {{"ok", false},
-                         {"code", "disk_conflict"},
-                         {"error", msg},
-                         {"path", std::string(display_path)},
-                         {"expected_sha256", std::string(expected_sha256)},
-                         {"actual_sha256", actual_sha}});
+    case studio::http::OptimisticReadStatus::kPermissionDenied:
+      return JsonResponse(
+          kHttpStatusForbidden,
+          {{"ok", false},
+           {"code", "permission_denied"},
+           {"error",
+            "cannot inspect " + std::string(display_path) + ": " + res.error}});
+    case studio::http::OptimisticReadStatus::kNotRegularFile:
+      return JsonResponse(
+          kHttpStatusBadRequest,
+          {{"ok", false},
+           {"code", "invalid_path"},
+           {"error", std::string(display_path) + " is not a regular file"}});
+    case studio::http::OptimisticReadStatus::kTooLarge:
+    case studio::http::OptimisticReadStatus::kIoError:
+      return JsonResponse(
+          kHttpStatusInternalError,
+          {{"ok", false},
+           {"code", "invalid_path"},
+           {"error", "cannot read " + std::string(display_path) +
+                         " to verify disk hash: " + res.error}});
   }
   return std::nullopt;
 }

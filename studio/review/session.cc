@@ -43,6 +43,7 @@ enum class HardwareDeviceTag : std::uint8_t {
   kAnalogInput = 4,
   kEncoder = 5,
   kPwmOutput = 6,
+  kLed = 7,
 };
 
 constexpr std::uint32_t HardwareDeviceKey(HardwareDeviceTag tag,
@@ -89,7 +90,8 @@ bool HasUnseenHardwareDevice(HardwareRecord kind,
            AnyUnseenDevice(seen, HardwareDeviceTag::kEncoder, s.encoders,
                            s.encoder_count) ||
            AnyUnseenDevice(seen, HardwareDeviceTag::kPwmOutput, s.pwm_outputs,
-                           s.pwm_output_count);
+                           s.pwm_output_count) ||
+           AnyUnseenDevice(seen, HardwareDeviceTag::kLed, s.leds, s.led_count);
   }
   if (kind == HardwareRecord::kCommand) {
     const auto& c = packet.command;
@@ -98,7 +100,8 @@ bool HasUnseenHardwareDevice(HardwareRecord kind,
            AnyUnseenDevice(seen, HardwareDeviceTag::kDigitalOutput,
                            c.digital_outputs, c.digital_output_count) ||
            AnyUnseenDevice(seen, HardwareDeviceTag::kPwmOutput, c.pwm_outputs,
-                           c.pwm_output_count);
+                           c.pwm_output_count) ||
+           AnyUnseenDevice(seen, HardwareDeviceTag::kLed, c.leds, c.led_count);
   }
   return false;
 }
@@ -120,6 +123,7 @@ void RecordHardwareDevices(HardwareRecord kind,
                   s.encoder_count);
     RecordDevices(seen, HardwareDeviceTag::kPwmOutput, s.pwm_outputs,
                   s.pwm_output_count);
+    RecordDevices(seen, HardwareDeviceTag::kLed, s.leds, s.led_count);
   } else if (kind == HardwareRecord::kCommand) {
     const auto& c = packet.command;
     RecordDevices(seen, HardwareDeviceTag::kMotor, c.motors, c.count);
@@ -127,6 +131,7 @@ void RecordHardwareDevices(HardwareRecord kind,
                   c.digital_output_count);
     RecordDevices(seen, HardwareDeviceTag::kPwmOutput, c.pwm_outputs,
                   c.pwm_output_count);
+    RecordDevices(seen, HardwareDeviceTag::kLed, c.leds, c.led_count);
   }
 }
 
@@ -421,7 +426,11 @@ void IngestHardwareRecord(TopicBuild& topic, Indexer& indexer,
       HasUnseenHardwareDevice(topic.hardware, *decoded_hw,
                               topic.seen_hardware_devices);
   if (!needs_flatten) return;
-  FlattenHardware(topic.name, topic.hardware, payload, samples);
+  if (decoded_hw != nullptr) {
+    FlattenHardwarePacket(topic.name, topic.hardware, *decoded_hw, samples);
+  } else {
+    FlattenHardware(topic.name, topic.hardware, payload, samples);
+  }
   if (samples.empty()) return;
   topic.hardware_initialized = true;
   if (decoded_hw != nullptr) {

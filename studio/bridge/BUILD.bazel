@@ -116,6 +116,7 @@ cc_library(
     hdrs = ["toml_patch.h"],
     deps = [
         "//studio/http:files",
+        "//studio/http:toml_editor",
         "//studio/http:toml_text_util",
         "//talOS/configuration",
         "//talOS/hardware:config",

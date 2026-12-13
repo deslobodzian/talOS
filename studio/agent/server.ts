@@ -2,22 +2,9 @@ import {createServer} from 'node:http';
 import {pathToFileURL} from 'node:url';
 import {WebSocket, WebSocketServer} from 'ws';
 
-import {type Snapshot, TelemetryDecoder} from '../src/core';
-import {PayloadTooLargeError, readBoundedText} from '../src/data/http';
+import {DEFAULT_RECONNECT_MS, LiveSessionIngest} from '../src/data/live_ingest';
 import {isPiecesMessage} from '../src/data/pieces';
-import {TelemetryHistory} from '../src/history';
-import {
-  type DeclaredGraph,
-  declaredStatus,
-  declaredUrl,
-  GraphVersionMismatch,
-  MAX_DECLARED_BYTES,
-  MAX_SYSTEM_BYTES,
-  parseDeclaredGraph,
-  RateWindow,
-  type SystemGraph,
-  SystemGraphStream,
-} from '../src/system';
+import {declaredStatus, MAX_SYSTEM_BYTES} from '../src/system';
 
 import {handleRpc, type RpcContext} from './rpc';
 
@@ -38,154 +25,27 @@ export function startAgent(
   // Reject DNS rebinding to loopback as well as browser-originated requests.
   const allowedHost = (host: string|undefined) =>
       !!host && /^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host);
-  const decoder = new TelemetryDecoder();
-  // Stream and sequence ids whose age is unknown, as in the Studio worker: the
-  // keyframe the bridge sends on every open carries the latest tick it holds
-  // -- possibly long before this connection, if telemetry has stopped.
-  const unknownAge = new Set<string>();
-  const ageKey = (f: Snapshot) => `${f.stream_id}:${f.sequence_id}`;
-  // The same retained history as the Studio worker's (history.ts): a producer
-  // restart within a launcher session continues it, a new session replaces
-  // it. An arrival of 0 is Timeline's "no known arrival": get_latest then
-  // reports the age as null rather than as the age of the connection.
-  const history = new TelemetryHistory(
-      {arrival: f => unknownAge.delete(ageKey(f)) ? 0 : Date.now()});
-  let firstUpdate = false;
 
-  // `previousSystem` is the sample just before this one: what changed since
-  // the last refresh. Rates need a wider baseline than that -- one refresh
-  // apart quantises them into ~4 Hz steps -- so they come from the window.
-  let system: SystemGraph|null = null;
-  let previousSystem: SystemGraph|null = null;
-  const rateWindow = new RateWindow();
-  // Whole graphs and their change-only updates, applied in order.
-  const graphStream = new SystemGraphStream();
-  // Graphs received (whole or updated), deferral notices, and rejects.
-  const graphs = {received: 0, deferred: 0, invalid: 0};
-  // performance.now() when `system` arrived: a hung bridge sends nothing, and
-  // only the graph's age can say so.
-  let systemArrivalMs: number|null = null;
-  // Set while the bridge sends a graph version this agent cannot read.
-  let systemMismatch: GraphVersionMismatch|null = null;
-
-  // What the launcher declared before it spawned anything. Fetched over HTTP
-  // from the same origin as the telemetry socket rather than pushed: the
-  // launcher writes it once, before the session starts, so it does not change
-  // while one runs.
-  let declared: DeclaredGraph|null = null;
-  let declaredError = '';
-  let declaredFetch: AbortController|null = null;
+  const live = new LiveSessionIngest();
   let stopped = false;
 
-  const abortDeclaredFetch = () => {
-    declaredFetch?.abort();
-    declaredFetch = null;
-  };
+  const context = (): RpcContext =>
+      live.rpcContext(socket?.readyState === WebSocket.OPEN);
 
-  const context = (): RpcContext => ({
-    timeline: history.timeline,
-    system,
-    previousSystem,
-    rateWindow,
-    declared,
-    systemArrivalMs,
-    systemMismatch,
-    connected: socket?.readyState === WebSocket.OPEN
-  });
-
-  // A malformed document is reported and dropped, keeping the last good graph:
-  // the same rule the live graph follows, for the same reason.
   const ingestDeclaredGraph = (text: string) => {
-    try {
-      declared = parseDeclaredGraph(text);
-      declaredError = '';
-    } catch (e) {
-      declaredError = String(e);
-    }
+    live.ingestDeclaredGraph(text);
   };
 
-  // A 404 is the ordinary answer -- `--declared` is optional -- and so is a
-  // refused connection, which only repeats what the socket already reports.
-  // Neither is recorded as an error, so `get_declared_graph` keeps saying "no
-  // declared graph received yet" rather than inventing a reason.
   const fetchDeclaredGraph = async () => {
-    abortDeclaredFetch();
-    const target = declaredUrl(upstream);
-    if (!target || stopped) return;
-    const controller = new AbortController();
-    declaredFetch = controller;
-    const stale = () =>
-        stopped || controller.signal.aborted || declaredFetch !== controller;
-    const timer =
-        setTimeout(() => controller.abort(), DECLARED_FETCH_TIMEOUT_MS);
-    try {
-      const response =
-          await fetch(target, {cache: 'no-store', signal: controller.signal});
-      if (stale()) {
-        void response.body?.cancel().catch(() => {});
-        return;
-      }
-      if (response.status === 404) {
-        void response.body?.cancel().catch(() => {});
-        declared = null;
-        declaredError = '';
-        return;
-      }
-      if (!response.ok) {
-        void response.body?.cancel().catch(() => {});
-        declaredError = `Declared graph unavailable: HTTP ${response.status}`;
-        return;
-      }
-      const text = await readBoundedText(
-          response, MAX_DECLARED_BYTES, 'declared graph', {
-            signal: controller.signal,
-            onLimitExceeded: () => controller.abort(),
-          });
-      if (stale()) return;
-      ingestDeclaredGraph(text);
-    } catch (e) {
-      if (e instanceof PayloadTooLargeError && !stopped &&
-          declaredFetch === controller) {
-        declaredError = e.message;
-      }
-      // Unreachable bridge or aborted fetch; the upstream socket is the thing
-      // that reports connection loss.
-    } finally {
-      clearTimeout(timer);
-      if (declaredFetch === controller) declaredFetch = null;
-    }
+    await live.fetchDeclaredGraph(upstream, {
+      timeoutMs: DECLARED_FETCH_TIMEOUT_MS,
+      isStale: () => stopped,
+      clearOnNotFound: true,
+    });
   };
 
   const ingestSystemGraph = (text: string) => {
-    try {
-      const parsed = graphStream.ingest(text, performance.now());
-      systemArrivalMs = graphStream.arrival;
-      if (!parsed) {  // deferred by the budget, not lost
-        graphs.deferred++;
-        return;
-      }
-      graphs.received++;
-      previousSystem = system;
-      system = parsed;
-      rateWindow.push(parsed);
-      history.observe(parsed);
-      systemMismatch = null;
-    } catch (e) {
-      // A malformed document is counted and dropped. Blanking the last good
-      // graph would turn one bad frame into "nothing is running", which is a
-      // worse answer than a slightly stale one.
-      graphs.invalid++;
-      // A graph of another version is not one bad frame: nothing this bridge
-      // sends can be read, so no graph is kept, and get_system_graph names
-      // both versions rather than saying none arrived.
-      if (e instanceof GraphVersionMismatch) {
-        systemMismatch = e;
-        system = null;
-        previousSystem = null;
-        rateWindow.reset();
-        systemArrivalMs = null;
-      }
-    }
+    live.ingestSystemGraph(text, performance.now());
   };
 
   const parse = (text: string) => {
@@ -232,18 +92,20 @@ export function startAgent(
     }
     if (req.method === 'GET' && req.url === '/health') {
       res.setHeader('Content-Type', 'application/json');
+      const system = live.system;
+      const declared = live.declared;
       res.end(JSON.stringify({
         connected: socket?.readyState === WebSocket.OPEN,
-        frames: history.timeline.frames.length,
-        stats: history.jitter.stats,
+        frames: live.history.timeline.frames.length,
+        stats: live.history.jitter.stats,
         // Whether the shape of the system is known, separately from whether
         // telemetry is arriving: a node can be publishing frames while the
         // registry is unreadable, and the reverse.
         system: {
-          received: graphs.received > 0,
-          graphs: graphs.received,
-          deferred: graphs.deferred,
-          invalid: graphs.invalid,
+          received: live.graphs.received > 0,
+          graphs: live.graphs.received,
+          deferred: live.graphs.deferred,
+          invalid: live.graphs.invalid,
           nodes: system?.nodes.length ?? 0,
           nodes_alive: system?.nodes.filter(node => node.alive).length ?? 0,
           topics: system?.topics.length ?? 0,
@@ -259,7 +121,7 @@ export function startAgent(
           registered: declaredStatus(declared, system)?.registered ?? null,
           missing: declaredStatus(declared, system)?.missing.length ?? null
         } :
-                             {received: false, error: declaredError || null}
+                             {received: false, error: live.declaredError || null}
       }));
       return;
     }
@@ -332,30 +194,19 @@ export function startAgent(
         ingestSystemGraph(raw.toString());
         return;
       }
-      try {
-        const bytes = Array.isArray(raw) ? Buffer.concat(raw) :
-            raw instanceof ArrayBuffer   ? new Uint8Array(raw) :
-                                           raw;
-        // The game pieces (REQ-DEV-43) are for the 3D viewport; the agent
-        // answers from telemetry and the graph.
-        if (isPiecesMessage(bytes)) return;
-        for (const frame of decoder.decodeAll(bytes)) {
-          if (!history.push(frame, decoder.currentDictionary(),
-                            performance.now()))
-            continue;
-          if (firstUpdate) unknownAge.add(ageKey(frame));
-          firstUpdate = false;
-        }
-      } catch {
-        history.jitter.stats.invalid++;
-      }
+      const bytes = Array.isArray(raw) ? Buffer.concat(raw) :
+          raw instanceof ArrayBuffer   ? new Uint8Array(raw) :
+                                         raw;
+      // The game pieces (REQ-DEV-43) are for the 3D viewport; the agent
+      // answers from telemetry and the graph.
+      if (isPiecesMessage(bytes)) return;
+      live.ingestTelemetry(bytes, performance.now());
     });
     socket.on('open', () => {
       // The bridge answers an open with its graph and then, when it has
       // them, the dictionary and a keyframe of its latest tick, whose age is
       // unknown: the first update on a socket.
-      firstUpdate = true;
-      unknownAge.clear();
+      live.onSocketOpen(false);
       // Asked for on every open: the bridge may have started after this
       // process did, and the first attempt would have had nothing to answer it.
       void fetchDeclaredGraph();
@@ -364,19 +215,13 @@ export function startAgent(
     socket.on('close', () => {
       // A graph from a lost connection would keep reporting its nodes alive;
       // get_system_graph answers "no graph" until the bridge sends a new one.
-      abortDeclaredFetch();
-      system = null;
-      previousSystem = null;
-      systemArrivalMs = null;
-      systemMismatch = null;
-      graphStream.reset();
-      rateWindow.reset();
-      decoder.reset();
-      if (!stopped) retry = setTimeout(connect, 1000);
+      live.abortDeclaredFetch();
+      live.onSocketClose({clearGraph: true, resetDecoder: true});
+      if (!stopped) retry = setTimeout(connect, DEFAULT_RECONNECT_MS);
     });
   }
   const tick = setInterval(() => {
-    history.flush(performance.now());
+    live.history.flush(performance.now());
   }, 5);
   server.listen(
       port, '127.0.0.1',
@@ -385,7 +230,7 @@ export function startAgent(
   connect();
   const close = () => {
     stopped = true;
-    abortDeclaredFetch();
+    live.abortDeclaredFetch();
     clearInterval(tick);
     clearTimeout(retry);
     socket?.terminate();
@@ -397,10 +242,10 @@ export function startAgent(
   return {
     server,
     get timeline() {
-      return history.timeline;
+      return live.history.timeline;
     },
     close,
-    graphs,
+    graphs: live.graphs,
     // Exposed so a caller can inject a graph or read the current one without
     // standing up a bridge.
     context,
