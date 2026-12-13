@@ -21,17 +21,15 @@
 #include "examples/superstructure/cpp/elevator.h"
 #include "examples/superstructure/cpp/intake.h"
 #include "talOS/devices/testing.h"
-#include "talOS/node/allocation_probe.h"
-#include "talOS/node/testing.h"
+#include "talOS/node/contract_test_suite.h"
 #include "talOS/process/runfile_test_support.h"
-#include "talOS/process/test_support.h"
 
 namespace demo {
 namespace {
 
 using namespace std::chrono_literals;
 using talos::hardware::Mode;
-using talos::testing::AllocationProbe;
+using talos::testing::ActuatorNodeFixture;
 using talos::testing::DriverStationGeneration;
 using talos::testing::DsPacket;
 using talos::testing::LatestTarget;
@@ -39,7 +37,7 @@ using talos::testing::PublishTarget;
 using talos::testing::ReleaseTarget;
 using talos::testing::Sim;
 using talos::testing::SimHardware;
-using talos::testing::ThrowsContaining;
+namespace ct = talos::testing;
 namespace ds = talos::driver_station;
 
 std::string RobotConfig() {
@@ -316,9 +314,12 @@ TEST_F(SuperstructureTest,
 
 // The superstructure on its own, with the mechanism states published by hand
 // so either one can go quiet.
-class SuperstructureAlone : public ::testing::Test {
+class SuperstructureAlone : public ActuatorNodeFixture<demo::Superstructure> {
  protected:
-  void SetUp() override { EnableTeleop(sim, hw); }
+  SuperstructureAlone()
+      : ActuatorNodeFixture(RobotConfig(), "superstructure") {}
+
+  void SetUp() override { EnableWithDs(DsPacket(ds::kEnabled | ds::kTeleop)); }
 
   // One 20 ms period: the driver's command, plus whichever mechanism states
   // are still being reported.
@@ -340,6 +341,14 @@ class SuperstructureAlone : public ::testing::Test {
     EXPECT_TRUE(lane.has_value() && lane->active == 1);
     return lane.has_value() ? lane->message.height_rot() : -1.0;
   }
+  void ExpectIntakeTarget(IntakeCommand command,
+                          bool check_active = true) const {
+    const auto intake =
+        LatestTarget<IntakeGoal>(sim, "intake", "superstructure");
+    ASSERT_TRUE(intake.has_value());
+    if (check_active) EXPECT_EQ(intake->active, 1);
+    EXPECT_EQ(intake->message.command(), command);
+  }
   void ExpectLanesReleased() const {
     const auto intake =
         LatestTarget<IntakeGoal>(sim, "intake", "superstructure");
@@ -354,11 +363,6 @@ class SuperstructureAlone : public ::testing::Test {
   const IntakeStatus kHolding{IntakeState::HOLDING, true, true};
   const ElevatorStatus kDown{ElevatorState::STOWED, 0.0, 0.0, true};
   const ElevatorStatus kUp{ElevatorState::AT_GOAL, kHighRot, kHighRot, true};
-
-  Sim sim{RobotConfig()};
-  demo::Superstructure& superstructure =
-      sim.add<demo::Superstructure>("superstructure");
-  SimHardware hw{sim};
 };
 
 TEST_F(SuperstructureAlone, StowWinsWhenRaisingArrivesAtScoringHeight) {
@@ -368,9 +372,7 @@ TEST_F(SuperstructureAlone, StowWinsWhenRaisingArrivesAtScoringHeight) {
   Tick(SuperstructureCommand::STOW, kHolding, kUp);
   EXPECT_EQ(State(), SuperstructureState::HOLDING);
   EXPECT_DOUBLE_EQ(ElevatorGoalRot(), 0.0);
-  const auto intake = LatestTarget<IntakeGoal>(sim, "intake", "superstructure");
-  ASSERT_TRUE(intake.has_value());
-  EXPECT_EQ(intake->message.command(), IntakeCommand::IDLE);
+  ExpectIntakeTarget(IntakeCommand::IDLE, /*check_active=*/false);
 }
 
 TEST_F(SuperstructureAlone, ScoringStowsOnExplicitCommandOrTargetRelease) {
@@ -389,10 +391,7 @@ TEST_F(SuperstructureAlone, ScoringStowsOnExplicitCommandOrTargetRelease) {
     }
     EXPECT_EQ(State(), SuperstructureState::HOLDING);
     EXPECT_DOUBLE_EQ(ElevatorGoalRot(), 0.0);
-    const auto intake =
-        LatestTarget<IntakeGoal>(sim, "intake", "superstructure");
-    ASSERT_TRUE(intake.has_value());
-    EXPECT_EQ(intake->message.command(), IntakeCommand::IDLE);
+    ExpectIntakeTarget(IntakeCommand::IDLE, /*check_active=*/false);
   }
 }
 
@@ -448,10 +447,7 @@ TEST_F(SuperstructureAlone, PieceLostWhileRaisingDoesNotStartEject) {
        IntakeStatus{IntakeState::IDLE, false, true}, kUp);
   EXPECT_EQ(State(), SuperstructureState::STOWED);
   EXPECT_DOUBLE_EQ(ElevatorGoalRot(), 0.0);
-  const auto intake = LatestTarget<IntakeGoal>(sim, "intake", "superstructure");
-  ASSERT_TRUE(intake.has_value());
-  EXPECT_EQ(intake->active, 1);
-  EXPECT_EQ(intake->message.command(), IntakeCommand::IDLE);
+  ExpectIntakeTarget(IntakeCommand::IDLE);
 }
 
 TEST_F(SuperstructureAlone, StaleScoringReleasesEjectAndDoesNotReplayIt) {
@@ -475,11 +471,7 @@ TEST_F(SuperstructureAlone, StaleScoringReleasesEjectAndDoesNotReplayIt) {
       Tick(SuperstructureCommand::SCORE_HIGH, empty, kUp);
       EXPECT_EQ(State(), SuperstructureState::STOWED);
       EXPECT_DOUBLE_EQ(ElevatorGoalRot(), 0.0);
-      const auto intake =
-          LatestTarget<IntakeGoal>(sim, "intake", "superstructure");
-      ASSERT_TRUE(intake.has_value());
-      EXPECT_EQ(intake->active, 1);
-      EXPECT_EQ(intake->message.command(), IntakeCommand::IDLE);
+      ExpectIntakeTarget(IntakeCommand::IDLE);
     }
   }
 }
@@ -538,13 +530,7 @@ TEST_F(SuperstructureAlone, DirectNonStowCommandSwitchCancelsActiveStep) {
   Tick(SuperstructureCommand::SCORE_HIGH, empty, kDown);
   EXPECT_EQ(State(), SuperstructureState::STOWED);
   EXPECT_DOUBLE_EQ(ElevatorGoalRot(), 0.0);
-  {
-    const auto intake =
-        LatestTarget<IntakeGoal>(sim, "intake", "superstructure");
-    ASSERT_TRUE(intake.has_value());
-    EXPECT_EQ(intake->active, 1);
-    EXPECT_EQ(intake->message.command(), IntakeCommand::IDLE);
-  }
+  ExpectIntakeTarget(IntakeCommand::IDLE);
 
   // RAISING -> INTAKE (even as the lift arrives at high_rot_): cancels to
   // HOLDING and lowers the lift without ejecting.
@@ -554,13 +540,7 @@ TEST_F(SuperstructureAlone, DirectNonStowCommandSwitchCancelsActiveStep) {
   Tick(SuperstructureCommand::INTAKE, kHolding, kUp);
   EXPECT_EQ(State(), SuperstructureState::HOLDING);
   EXPECT_DOUBLE_EQ(ElevatorGoalRot(), 0.0);
-  {
-    const auto intake =
-        LatestTarget<IntakeGoal>(sim, "intake", "superstructure");
-    ASSERT_TRUE(intake.has_value());
-    EXPECT_EQ(intake->active, 1);
-    EXPECT_EQ(intake->message.command(), IntakeCommand::IDLE);
-  }
+  ExpectIntakeTarget(IntakeCommand::IDLE);
 
   // SCORING -> INTAKE: stops EJECT and returns to HOLDING with lift at 0.
   Tick(SuperstructureCommand::SCORE_HIGH, kHolding, kDown);
@@ -569,13 +549,7 @@ TEST_F(SuperstructureAlone, DirectNonStowCommandSwitchCancelsActiveStep) {
   Tick(SuperstructureCommand::INTAKE, kHolding, kUp);
   EXPECT_EQ(State(), SuperstructureState::HOLDING);
   EXPECT_DOUBLE_EQ(ElevatorGoalRot(), 0.0);
-  {
-    const auto intake =
-        LatestTarget<IntakeGoal>(sim, "intake", "superstructure");
-    ASSERT_TRUE(intake.has_value());
-    EXPECT_EQ(intake->active, 1);
-    EXPECT_EQ(intake->message.command(), IntakeCommand::IDLE);
-  }
+  ExpectIntakeTarget(IntakeCommand::IDLE);
 }
 
 // REQ-SAFE-36, REQ-CONTRACT-25: leaving the high goal while SCORING (re-homing,
@@ -596,13 +570,7 @@ TEST_F(SuperstructureAlone, ScoringStopsEjectWhenElevatorLeavesGoal) {
   Tick(SuperstructureCommand::SCORE_HIGH, kHolding, homing);
   EXPECT_EQ(State(), SuperstructureState::RAISING);
   EXPECT_DOUBLE_EQ(ElevatorGoalRot(), kHighRot);
-  {
-    const auto intake =
-        LatestTarget<IntakeGoal>(sim, "intake", "superstructure");
-    ASSERT_TRUE(intake.has_value());
-    EXPECT_EQ(intake->active, 1);
-    EXPECT_EQ(intake->message.command(), IntakeCommand::IDLE);
-  }
+  ExpectIntakeTarget(IntakeCommand::IDLE);
 
   // Elevator returns to high_rot_ -> resumes SCORING, then leaves tolerance.
   Tick(SuperstructureCommand::SCORE_HIGH, kHolding, kUp);
@@ -610,13 +578,7 @@ TEST_F(SuperstructureAlone, ScoringStopsEjectWhenElevatorLeavesGoal) {
   Tick(SuperstructureCommand::SCORE_HIGH, kHolding, moving);
   EXPECT_EQ(State(), SuperstructureState::RAISING);
   EXPECT_DOUBLE_EQ(ElevatorGoalRot(), kHighRot);
-  {
-    const auto intake =
-        LatestTarget<IntakeGoal>(sim, "intake", "superstructure");
-    ASSERT_TRUE(intake.has_value());
-    EXPECT_EQ(intake->active, 1);
-    EXPECT_EQ(intake->message.command(), IntakeCommand::IDLE);
-  }
+  ExpectIntakeTarget(IntakeCommand::IDLE);
 
   // Elevator returns to high_rot_, then fails homing: fall back to HOLDING.
   Tick(SuperstructureCommand::SCORE_HIGH, kHolding, kUp);
@@ -624,13 +586,7 @@ TEST_F(SuperstructureAlone, ScoringStopsEjectWhenElevatorLeavesGoal) {
   Tick(SuperstructureCommand::SCORE_HIGH, kHolding, homing_failed);
   EXPECT_EQ(State(), SuperstructureState::HOLDING);
   EXPECT_DOUBLE_EQ(ElevatorGoalRot(), 0.0);
-  {
-    const auto intake =
-        LatestTarget<IntakeGoal>(sim, "intake", "superstructure");
-    ASSERT_TRUE(intake.has_value());
-    EXPECT_EQ(intake->active, 1);
-    EXPECT_EQ(intake->message.command(), IntakeCommand::IDLE);
-  }
+  ExpectIntakeTarget(IntakeCommand::IDLE);
 }
 
 // REQ-SAFE-04: an out-of-range SuperstructureCommand enum byte cancels an
@@ -644,10 +600,7 @@ TEST_F(SuperstructureAlone, UnknownCommandCancelsToStow) {
   Tick(static_cast<SuperstructureCommand>(99), kHolding, kUp);
   EXPECT_EQ(State(), SuperstructureState::HOLDING);
   EXPECT_DOUBLE_EQ(ElevatorGoalRot(), 0.0);
-  const auto intake = LatestTarget<IntakeGoal>(sim, "intake", "superstructure");
-  ASSERT_TRUE(intake.has_value());
-  EXPECT_EQ(intake->active, 1);
-  EXPECT_EQ(intake->message.command(), IntakeCommand::IDLE);
+  ExpectIntakeTarget(IntakeCommand::IDLE);
 }
 
 // REQ-CONTRACT-25: matrix case 6 for Superstructure, losing the Driver Station
@@ -662,10 +615,7 @@ TEST_F(SuperstructureAlone, DriverStationLossCancelsToStow) {
   }
   EXPECT_EQ(State(), SuperstructureState::HOLDING);
   EXPECT_DOUBLE_EQ(ElevatorGoalRot(), 0.0);
-  const auto intake = LatestTarget<IntakeGoal>(sim, "intake", "superstructure");
-  ASSERT_TRUE(intake.has_value());
-  EXPECT_EQ(intake->active, 1);
-  EXPECT_EQ(intake->message.command(), IntakeCommand::IDLE);
+  ExpectIntakeTarget(IntakeCommand::IDLE);
 }
 
 // REQ-SAFE-07: matrix case 10 for Superstructure, its default [robot.targets]
@@ -706,43 +656,44 @@ TEST_F(SuperstructureAlone, OtherModesLaneIsIgnored) {
 // generation's goal drives.
 TEST_F(SuperstructureAlone, EarlierGenerationTargetIsIgnored) {
   const IntakeStatus empty{IntakeState::IDLE, false, true};
-  Tick(SuperstructureCommand::INTAKE, empty, kDown);
-  ASSERT_EQ(State(), SuperstructureState::INTAKING);
-  const std::uint64_t before = DriverStationGeneration(sim);
-  hw.set_driver_station(DsPacket(ds::kTeleop));  // disabled
-  sim.step(40ms);
-  hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
-  sim.step(20ms);
-  ASSERT_NE(DriverStationGeneration(sim), before);
-  PublishTarget(sim, "superstructure", "teleop",
-                SuperstructureGoal{SuperstructureCommand::INTAKE}, before);
-  sim.publish(topics::kIntakeStatus, empty);
-  sim.publish(topics::kElevatorStatus, kDown);
-  sim.step(20ms);
-  EXPECT_EQ(State(), SuperstructureState::STOWED);
-
-  Tick(SuperstructureCommand::INTAKE, empty, kDown);
-  EXPECT_EQ(State(), SuperstructureState::INTAKING);
+  ct::VerifyEarlierGenerationTargetIgnored(
+      sim, hw,
+      [&] {
+        Tick(SuperstructureCommand::INTAKE, empty, kDown);
+        ASSERT_EQ(State(), SuperstructureState::INTAKING);
+      },
+      [&] { return DriverStationGeneration(sim); }, DsPacket(ds::kTeleop),
+      DsPacket(ds::kEnabled | ds::kTeleop),
+      [&](std::uint64_t before) {
+        PublishTarget(sim, "superstructure", "teleop",
+                      SuperstructureGoal{SuperstructureCommand::INTAKE},
+                      before);
+        sim.publish(topics::kIntakeStatus, empty);
+        sim.publish(topics::kElevatorStatus, kDown);
+      },
+      [&] { EXPECT_EQ(State(), SuperstructureState::STOWED); },
+      [&] {
+        Tick(SuperstructureCommand::INTAKE, empty, kDown);
+        EXPECT_EQ(State(), SuperstructureState::INTAKING);
+      });
 }
 
 // REQ-RT-06: Superstructure's steady-state tick allocates nothing.
 TEST_F(SuperstructureAlone, UpdateDoesNotAllocate) {
-  if (const auto why = AllocationProbe::Unsupported(); !why.empty()) {
-    GTEST_SKIP() << why;
-  }
-  Tick(SuperstructureCommand::INTAKE, kHolding, kDown);
-  Tick(SuperstructureCommand::SCORE_HIGH, kHolding, kDown);
-  ASSERT_EQ(State(), SuperstructureState::RAISING);
-  PublishTarget(sim, "superstructure", "teleop",
-                SuperstructureGoal{SuperstructureCommand::SCORE_HIGH});
-  sim.publish(topics::kIntakeStatus, kHolding);
-  sim.publish(topics::kElevatorStatus, kDown);
-  AllocationProbe probe;
-  probe.start();
-  sim.step(60ms);
-  EXPECT_EQ(probe.stop(), 0u) << probe.sites();
-  EXPECT_EQ(State(), SuperstructureState::RAISING);
-  EXPECT_DOUBLE_EQ(ElevatorGoalRot(), kHighRot);
+  CheckUpdateDoesNotAllocate(
+      [&] {
+        Tick(SuperstructureCommand::INTAKE, kHolding, kDown);
+        Tick(SuperstructureCommand::SCORE_HIGH, kHolding, kDown);
+        ASSERT_EQ(State(), SuperstructureState::RAISING);
+        PublishTarget(sim, "superstructure", "teleop",
+                      SuperstructureGoal{SuperstructureCommand::SCORE_HIGH});
+        sim.publish(topics::kIntakeStatus, kHolding);
+        sim.publish(topics::kElevatorStatus, kDown);
+      },
+      [&] {
+        EXPECT_EQ(State(), SuperstructureState::RAISING);
+        EXPECT_DOUBLE_EQ(ElevatorGoalRot(), kHighRot);
+      });
 }
 
 // REQ-CONTRACT-18, REQ-SAFE-04: a missing, non-finite or non-positive high_rot
@@ -753,21 +704,25 @@ TEST(SuperstructureConfig, BadHighRotFailsConstruction) {
        {"", "high_rot = 0.0\n", "high_rot = -1.0\n", "high_rot = nan\n",
         "high_rot = inf\n", "high_rot = -inf\n", "high_rot = 'ten'\n"}) {
     SCOPED_TRACE(line);
-    auto sim = Sim::FromToml(
-        std::string{"[robot]\nperiod_us = 20000\ncommand_timeout_us = 100000\n"
-                    "[subsystems.superstructure]\n"} +
-        line);
-    EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
-        [&] { sim.add<demo::Superstructure>("superstructure"); }, "high_rot"));
+    const std::string toml =
+        std::string{
+            "[robot]\nperiod_us = 20000\ncommand_timeout_us = 100000\n"
+            "[subsystems.superstructure]\n"} +
+        line;
+    ct::VerifyBadParameterFailsConstruction(
+        toml, [](Sim& sim) { sim.add<demo::Superstructure>("superstructure"); },
+        "high_rot");
   }
 }
 
 // The elevator on its own, driven through its superstructure lane by hand,
 // homed at the bottom.
-class ElevatorAlone : public ::testing::Test {
+class ElevatorAlone : public ActuatorNodeFixture<demo::Elevator> {
  protected:
+  ElevatorAlone() : ActuatorNodeFixture(RobotConfig(), "elevator") {}
+
   void SetUp() override {
-    EnableTeleop(sim, hw);
+    EnableWithDs(DsPacket(ds::kEnabled | ds::kTeleop));
     hw.ideal_motors();
     LiftAtBottom(hw);
     sim.step(kHomeTime);
@@ -776,19 +731,20 @@ class ElevatorAlone : public ::testing::Test {
 
   // The superstructure's lane, republished every 10 ms.
   void Drive(double height_rot, std::chrono::milliseconds duration) {
-    for (auto t = 0ms; t < duration; t += 10ms) {
+    HoldLane(duration, 10ms, [&] {
       PublishTarget(sim, "elevator", "superstructure",
                     ElevatorGoal{height_rot});
-      sim.step(10ms);
-    }
+    });
+  }
+  void DriveHigh() {
+    Drive(kHighRot, 50ms);
+    ASSERT_EQ(Applied().mode, Mode::kMotionMagic);
   }
   talos::hardware::MotorRequest Lift() const {
     return hw.motor_request("elevator", "lift");
   }
   ElevatorStatus Status() const {
-    const auto status = sim.latest<ElevatorStatus>(topics::kElevatorStatus);
-    EXPECT_TRUE(status.has_value());
-    return status.value_or(ElevatorStatus{});
+    return LatestOrFail<ElevatorStatus>(topics::kElevatorStatus);
   }
   // What the gateway applies, after its enable and expiry gates.
   talos::hardware::MotorRequest Applied() const {
@@ -797,15 +753,10 @@ class ElevatorAlone : public ::testing::Test {
   // Neutral, requested and applied, and the status says it is driving
   // nothing.
   void ExpectNeutral() const {
-    EXPECT_EQ(Lift().mode, Mode::kNeutral);
-    EXPECT_EQ(Applied().mode, Mode::kNeutral);
+    ExpectMotorsNeutral({"lift"});
     EXPECT_DOUBLE_EQ(Status().goal_rot(), 0.0);
     EXPECT_FALSE(Status().at_goal());
   }
-
-  Sim sim{RobotConfig()};
-  demo::Elevator& elevator = sim.add<demo::Elevator>("elevator");
-  SimHardware hw{sim};
 };
 
 // The node test matrix (docs/TESTING.md §7) for the elevator, the package's
@@ -826,11 +777,9 @@ TEST_F(ElevatorAlone, DrivesAtALiveLane) {
 // disabled, holding no goal. The neutral request is the devices flush's
 // (REQ-SAFE-02, proved in talOS/devices), not this node's evidence.
 TEST_F(ElevatorAlone, DisabledRobotGoesNeutral) {
-  Drive(kHighRot, 50ms);
-  ASSERT_EQ(Applied().mode, Mode::kMotionMagic);
-  hw.enable(false);
-  Drive(kHighRot, 100ms);
-  ExpectNeutral();  // and the status is still published
+  CheckDisabledNeutrality(
+      [&] { DriveHigh(); }, [&] { Drive(kHighRot, 100ms); },
+      [&] { ExpectNeutral(); });  // and the status is still published
 }
 
 // REQ-CONTRACT-25: matrix case 3, the status holds no goal and reports MOVING,
@@ -838,25 +787,26 @@ TEST_F(ElevatorAlone, DisabledRobotGoesNeutral) {
 // flush's (Target::get returns no target: REQ-SAFE-41, proved in
 // talOS/devices), not this node's evidence.
 TEST_F(ElevatorAlone, StaleLaneGoesNeutral) {
-  Drive(kHighRot, 50ms);
-  ASSERT_EQ(Applied().mode, Mode::kMotionMagic);
   // Nothing more: it does not hold the old goal past command_timeout_us
   // (100 ms) plus one elevator period.
-  sim.step(110ms);
-  ExpectNeutral();
-  // Up at kHighRot with nothing driving it: MOVING, not AT_GOAL.
-  EXPECT_EQ(Status().state(), ElevatorState::MOVING);
+  CheckStaleTargetNeutrality([&] { DriveHigh(); }, 110ms,
+                             [&] {
+                               ExpectNeutral();
+                               // Up at kHighRot with nothing driving it:
+                               // MOVING, not AT_GOAL.
+                               EXPECT_EQ(Status().state(),
+                                         ElevatorState::MOVING);
+                             });
 }
 
 // REQ-CONTRACT-25: matrix case 4, the status holds no goal after a release. The
 // neutral request is the devices flush's (Target::get returns no
 // target: REQ-SAFE-41, proved in talOS/devices), not this node's evidence.
 TEST_F(ElevatorAlone, ReleasedLaneGoesNeutral) {
-  Drive(kHighRot, 50ms);
-  ASSERT_EQ(Applied().mode, Mode::kMotionMagic);
-  ReleaseTarget<ElevatorGoal>(sim, "elevator", "superstructure");
-  sim.step(20ms);
-  ExpectNeutral();
+  CheckReleasedLaneNeutrality(
+      [&] { DriveHigh(); },
+      [&] { ReleaseTarget<ElevatorGoal>(sim, "elevator", "superstructure"); },
+      20ms, [&] { ExpectNeutral(); });
 }
 
 // REQ-CONTRACT-25: matrix case 5, the status reports STOWED with no goal while
@@ -864,9 +814,11 @@ TEST_F(ElevatorAlone, ReleasedLaneGoesNeutral) {
 // (Target::get returns no target: REQ-SAFE-41, proved in talOS/devices), not
 // this node's evidence.
 TEST_F(ElevatorAlone, NeverSentGoesNeutral) {
-  sim.step(100ms);
-  ExpectNeutral();
-  EXPECT_EQ(Status().state(), ElevatorState::STOWED);
+  CheckNeverSentNeutrality([] {}, 100ms,
+                           [&] {
+                             ExpectNeutral();
+                             EXPECT_EQ(Status().state(), ElevatorState::STOWED);
+                           });
 }
 
 // REQ-CONTRACT-25: matrix case 6, the status holds no goal once the Driver
@@ -874,38 +826,36 @@ TEST_F(ElevatorAlone, NeverSentGoesNeutral) {
 // (Target::get returns no target: REQ-SAFE-41, proved in talOS/devices), not
 // this node's evidence.
 TEST_F(ElevatorAlone, DriverStationLossGoesNeutral) {
-  Drive(kHighRot, 50ms);
-  ASSERT_EQ(Applied().mode, Mode::kMotionMagic);
-  hw.stop_driver_station();
-  Drive(kHighRot, 150ms);  // the lane stays fresh; the DS does not
-  ExpectNeutral();
+  CheckDriverStationLossNeutrality(
+      [&] { DriveHigh(); },
+      [&] { Drive(kHighRot, 150ms); },  // the lane stays fresh; the DS does not
+      [&] { ExpectNeutral(); });
 }
 
 // REQ-CONTRACT-25
 TEST_F(ElevatorAlone, DisconnectedFeedbackGoesNeutral) {
-  Drive(kHighRot, 50ms);
-  ASSERT_EQ(Applied().mode, Mode::kMotionMagic);
-  hw.set_connected("elevator", "lift", false);
-  Drive(kHighRot, 50ms);
-  // The intake's roller stays connected, so the robot stays enabled: the
-  // elevator's own feedback gate is what stops it.
-  ASSERT_TRUE(talos::robot_enabled(sim.node("elevator")));
-  ExpectNeutral();
-  EXPECT_EQ(Status().state(), ElevatorState::MOVING);
+  CheckFaultNeutrality(
+      "lift", [&] { DriveHigh(); }, [&] { Drive(kHighRot, 50ms); },
+      [&] {
+        // The intake's roller stays connected, so the robot stays enabled: the
+        // elevator's own feedback gate is what stops it.
+        ASSERT_TRUE(talos::robot_enabled(sim.node("elevator")));
+        ExpectNeutral();
+        EXPECT_EQ(Status().state(), ElevatorState::MOVING);
+      });
 }
 
 // REQ-SAFE-04
 TEST_F(ElevatorAlone, NonFiniteDemandGoesNeutral) {
-  for (const double bad : {std::numeric_limits<double>::quiet_NaN(),
-                           std::numeric_limits<double>::infinity(),
-                           -std::numeric_limits<double>::infinity()}) {
-    SCOPED_TRACE(bad);
-    Drive(kHighRot, 50ms);
-    ASSERT_EQ(Applied().mode, Mode::kMotionMagic);
-    Drive(bad, 50ms);
-    ExpectNeutral();
-    EXPECT_DOUBLE_EQ(Status().height_rot(), kHighRot);  // never non-finite
-  }
+  ct::VerifyActuatorNonFiniteNeutrality(
+      {std::numeric_limits<double>::quiet_NaN(),
+       std::numeric_limits<double>::infinity(),
+       -std::numeric_limits<double>::infinity()},
+      [&] { DriveHigh(); }, [&](double bad) { Drive(bad, 50ms); },
+      [&] {
+        ExpectNeutral();
+        EXPECT_DOUBLE_EQ(Status().height_rot(), kHighRot);  // never non-finite
+      });
 }
 
 // REQ-SAFE-07: elevator.toml's [targets] replaces [robot.targets]: only the
@@ -916,11 +866,10 @@ TEST_F(ElevatorAlone, OtherModesLaneIsIgnored) {
     SCOPED_TRACE(mode == ds::kTeleop ? "teleop" : "autonomous");
     hw.set_driver_station(DsPacket(ds::kEnabled | mode));
     sim.step(20ms);
-    for (auto t = 0ms; t < 50ms; t += 10ms) {
+    HoldLane(50ms, 10ms, [&] {
       PublishTarget(sim, "elevator", "teleop", ElevatorGoal{kHighRot});
       PublishTarget(sim, "elevator", "auto", ElevatorGoal{kHighRot});
-      sim.step(10ms);
-    }
+    });
     ExpectNeutral();
     ReleaseTarget<ElevatorGoal>(sim, "elevator", "teleop");
     ReleaseTarget<ElevatorGoal>(sim, "elevator", "auto");
@@ -935,41 +884,32 @@ TEST_F(ElevatorAlone, OtherModesLaneIsIgnored) {
 // request is the devices flush's (Target::get returns no target: REQ-SAFE-41,
 // proved in talOS/devices), not this node's evidence.
 TEST_F(ElevatorAlone, EarlierGenerationTargetIsIgnored) {
-  Drive(kHighRot, 50ms);
-  ASSERT_EQ(Applied().mode, Mode::kMotionMagic);
-  const std::uint64_t before = DriverStationGeneration(sim);
-  hw.set_driver_station(DsPacket(ds::kTeleop));  // disabled
-  sim.step(40ms);
-  // Re-enabled. SimHardware publishes the packet at its next 20 ms hook,
-  // after the elevator's tick at that instant, so the packet waits for the
-  // elevator's next drain; a goal the superstructure queued under the
-  // earlier enable, published before that drain, arrives in the same one.
-  hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
-  sim.step(20ms);
-  ASSERT_NE(DriverStationGeneration(sim), before);
-  PublishTarget(sim, "elevator", "superstructure", ElevatorGoal{kHighRot},
-                before);
-  sim.step(20ms);
-  ExpectNeutral();
-  // The same goal stamped with the current generation drives at once.
-  Drive(kHighRot, 20ms);
-  EXPECT_EQ(Applied().mode, Mode::kMotionMagic);
+  ct::VerifyEarlierGenerationTargetIgnored(
+      sim, hw, [&] { DriveHigh(); },
+      [&] { return DriverStationGeneration(sim); }, DsPacket(ds::kTeleop),
+      DsPacket(ds::kEnabled | ds::kTeleop),
+      [&](std::uint64_t before) {
+        PublishTarget(sim, "elevator", "superstructure", ElevatorGoal{kHighRot},
+                      before);
+      },
+      [&] { ExpectNeutral(); },
+      [&] {
+        Drive(kHighRot, 20ms);
+        EXPECT_EQ(Applied().mode, Mode::kMotionMagic);
+      });
 }
 
 // REQ-RT-06: the steady-state tick (goal read, mechanism update, request,
 // flush, status publish) allocates nothing. The goal stays fresh through
 // the window (60 ms < command_timeout_us).
 TEST_F(ElevatorAlone, UpdateDoesNotAllocate) {
-  if (const auto why = AllocationProbe::Unsupported(); !why.empty()) {
-    GTEST_SKIP() << why;
-  }
-  Drive(kHighRot, 50ms);
-  PublishTarget(sim, "elevator", "superstructure", ElevatorGoal{kHighRot});
-  AllocationProbe probe;
-  probe.start();
-  sim.step(60ms);
-  EXPECT_EQ(probe.stop(), 0u) << probe.sites();
-  EXPECT_EQ(Applied().mode, Mode::kMotionMagic);
+  CheckUpdateDoesNotAllocate(
+      [&] {
+        Drive(kHighRot, 50ms);
+        PublishTarget(sim, "elevator", "superstructure",
+                      ElevatorGoal{kHighRot});
+      },
+      [&] { EXPECT_EQ(Applied().mode, Mode::kMotionMagic); });
 }
 
 // Generic PositionMechanism travel-clamping and limit-switch homing behaviors
@@ -1023,23 +963,28 @@ TEST(ElevatorConfig, BadParameterFailsConstruction) {
       {"home_samples", "0"}};
   for (const auto& [key, value] : bad) {
     SCOPED_TRACE(key + " = " + value);
-    auto sim = Sim::FromToml(ElevatorConfig(key, value));
-    EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
-        [&] { sim.add<demo::Elevator>("elevator"); }, key));
+    ct::VerifyBadParameterFailsConstruction(
+        ElevatorConfig(key, value),
+        [](Sim& sim) { sim.add<demo::Elevator>("elevator"); }, key);
   }
 }
 
 // The intake on its own, driven through its superstructure lane by hand.
-class IntakeAlone : public ::testing::Test {
+class IntakeAlone : public ActuatorNodeFixture<demo::Intake> {
  protected:
-  void SetUp() override { EnableTeleop(sim, hw); }
+  IntakeAlone() : ActuatorNodeFixture(RobotConfig(), "intake") {}
+
+  void SetUp() override { EnableWithDs(DsPacket(ds::kEnabled | ds::kTeleop)); }
 
   // The superstructure's lane, republished every intake period (20 ms).
   void Drive(IntakeCommand command, int ticks) {
-    for (int i = 0; i < ticks; ++i) {
+    HoldLane(ticks * 20ms, 20ms, [&] {
       PublishTarget(sim, "intake", "superstructure", IntakeGoal{command});
-      sim.step(20ms);
-    }
+    });
+  }
+  void DriveIntaking() {
+    Drive(IntakeCommand::INTAKE, 3);
+    ASSERT_EQ(Applied().mode, Mode::kVoltage);
   }
   talos::hardware::MotorRequest Roller() const {
     return hw.motor_request("intake", "roller");
@@ -1049,18 +994,9 @@ class IntakeAlone : public ::testing::Test {
     return hw.applied_motor("intake", "roller");
   }
   IntakeStatus Status() const {
-    const auto status = sim.latest<IntakeStatus>(topics::kIntakeStatus);
-    EXPECT_TRUE(status.has_value());
-    return status.value_or(IntakeStatus{});
+    return LatestOrFail<IntakeStatus>(topics::kIntakeStatus);
   }
-  void ExpectNeutral() const {
-    EXPECT_EQ(Roller().mode, Mode::kNeutral);
-    EXPECT_EQ(Applied().mode, Mode::kNeutral);
-  }
-
-  Sim sim{RobotConfig()};
-  demo::Intake& intake = sim.add<demo::Intake>("intake");
-  SimHardware hw{sim};
+  void ExpectNeutral() const { ExpectMotorsNeutral({"roller"}); }
 };
 
 // The intake's matrix cases that prove it uses its Target; the rest of the
@@ -1078,12 +1014,12 @@ TEST_F(IntakeAlone, DrivesAtALiveLane) {
 // disabled, back to IDLE. The neutral request is the devices flush's
 // (REQ-SAFE-02, proved in talOS/devices), not this node's evidence.
 TEST_F(IntakeAlone, DisabledRobotGoesNeutral) {
-  Drive(IntakeCommand::INTAKE, 3);
-  ASSERT_EQ(Applied().mode, Mode::kVoltage);
-  hw.enable(false);
-  Drive(IntakeCommand::INTAKE, 3);
-  ExpectNeutral();
-  EXPECT_EQ(Status().state(), IntakeState::IDLE);  // still published
+  CheckDisabledNeutrality(
+      [&] { DriveIntaking(); }, [&] { Drive(IntakeCommand::INTAKE, 3); },
+      [&] {
+        ExpectNeutral();
+        EXPECT_EQ(Status().state(), IntakeState::IDLE);  // still published
+      });
 }
 
 // REQ-CONTRACT-25: matrix case 3, the status keeps HOLDING its piece once its
@@ -1091,39 +1027,39 @@ TEST_F(IntakeAlone, DisabledRobotGoesNeutral) {
 // returns no target: REQ-SAFE-41, proved in talOS/devices), not this node's
 // evidence.
 TEST_F(IntakeAlone, StaleLaneGoesNeutral) {
-  Drive(IntakeCommand::INTAKE, 5);
-  hw.set_digital_input("intake", "beam_break", true);
-  Drive(IntakeCommand::INTAKE, 5);
-  ASSERT_EQ(Roller().mode, Mode::kVoltage);
-  ASSERT_DOUBLE_EQ(Roller().demand, kHoldVolts);
-
-  sim.step(140ms);  // past command_timeout_us (100 ms)
-  ExpectNeutral();
-  EXPECT_EQ(Status().state(), IntakeState::HOLDING);
-  EXPECT_TRUE(Status().has_piece());
+  CheckStaleTargetNeutrality(
+      [&] {
+        Drive(IntakeCommand::INTAKE, 5);
+        hw.set_digital_input("intake", "beam_break", true);
+        Drive(IntakeCommand::INTAKE, 5);
+        ASSERT_EQ(Roller().mode, Mode::kVoltage);
+        ASSERT_DOUBLE_EQ(Roller().demand, kHoldVolts);
+      },
+      140ms,  // past command_timeout_us (100 ms)
+      [&] {
+        ExpectNeutral();
+        EXPECT_EQ(Status().state(), IntakeState::HOLDING);
+        EXPECT_TRUE(Status().has_piece());
+      });
 }
 
 // Matrix case 11: the node drives again on a target of the current generation.
 // Refusing the earlier one is Target's and the flush's (REQ-SAFE-09 in
 // talOS/devices/target_test.cc, and REQ-SAFE-41).
 TEST_F(IntakeAlone, EarlierGenerationTargetIsIgnored) {
-  Drive(IntakeCommand::INTAKE, 3);
-  ASSERT_EQ(Applied().mode, Mode::kVoltage);
-  const std::uint64_t before = DriverStationGeneration(sim);
-  hw.set_driver_station(DsPacket(ds::kTeleop));  // disabled
-  sim.step(40ms);
-  // Re-enabled; the earlier enable's goal lands in the same drain as the
-  // re-enabling packet (see ElevatorAlone's case).
-  hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
-  sim.step(20ms);
-  ASSERT_NE(DriverStationGeneration(sim), before);
-  PublishTarget(sim, "intake", "superstructure",
-                IntakeGoal{IntakeCommand::INTAKE}, before);
-  sim.step(20ms);
-  ExpectNeutral();
-  // The same goal stamped with the current generation drives.
-  Drive(IntakeCommand::INTAKE, 2);
-  EXPECT_EQ(Applied().mode, Mode::kVoltage);
+  ct::VerifyEarlierGenerationTargetIgnored(
+      sim, hw, [&] { DriveIntaking(); },
+      [&] { return DriverStationGeneration(sim); }, DsPacket(ds::kTeleop),
+      DsPacket(ds::kEnabled | ds::kTeleop),
+      [&](std::uint64_t before) {
+        PublishTarget(sim, "intake", "superstructure",
+                      IntakeGoal{IntakeCommand::INTAKE}, before);
+      },
+      [&] { ExpectNeutral(); },
+      [&] {
+        Drive(IntakeCommand::INTAKE, 2);
+        EXPECT_EQ(Applied().mode, Mode::kVoltage);
+      });
 }
 
 // REQ-SAFE-46: disconnecting the beam-break sensor clears sensor_connected in
@@ -1131,18 +1067,21 @@ TEST_F(IntakeAlone, EarlierGenerationTargetIsIgnored) {
 // indefinitely for a piece that cannot be sensed); reconnecting restores
 // sensor_connected and resumes intaking.
 TEST_F(IntakeAlone, DisconnectedSensorClearsValidityAndLeavesRollerNeutral) {
-  Drive(IntakeCommand::INTAKE, 3);
-  ASSERT_EQ(Applied().mode, Mode::kVoltage);
-  ASSERT_DOUBLE_EQ(Applied().demand, kIntakeVolts);
-  ASSERT_TRUE(Status().sensor_connected());
+  CheckFaultNeutrality(
+      "beam_break",
+      [&] {
+        DriveIntaking();
+        ASSERT_DOUBLE_EQ(Applied().demand, kIntakeVolts);
+        ASSERT_TRUE(Status().sensor_connected());
+      },
+      [&] { Drive(IntakeCommand::INTAKE, 5); },
+      [&] {
+        ASSERT_TRUE(talos::robot_enabled(sim.node("intake")));
+        EXPECT_FALSE(Status().sensor_connected());
+        ExpectNeutral();
+      },
+      /*reconnect_after=*/true);
 
-  hw.set_connected("intake", "beam_break", false);
-  Drive(IntakeCommand::INTAKE, 5);
-  ASSERT_TRUE(talos::robot_enabled(sim.node("intake")));
-  EXPECT_FALSE(Status().sensor_connected());
-  ExpectNeutral();
-
-  hw.set_connected("intake", "beam_break", true);
   Drive(IntakeCommand::INTAKE, 3);
   EXPECT_TRUE(Status().sensor_connected());
   EXPECT_EQ(Applied().mode, Mode::kVoltage);
@@ -1152,31 +1091,37 @@ TEST_F(IntakeAlone, DisconnectedSensorClearsValidityAndLeavesRollerNeutral) {
 // REQ-CONTRACT-25: matrix case 4 for Intake, releasing its lane neutralizes
 // the roller and returns to IDLE.
 TEST_F(IntakeAlone, ReleasedLaneGoesNeutral) {
-  Drive(IntakeCommand::INTAKE, 3);
-  ASSERT_EQ(Applied().mode, Mode::kVoltage);
-  ReleaseTarget<IntakeGoal>(sim, "intake", "superstructure");
-  sim.step(40ms);
-  ExpectNeutral();
-  EXPECT_EQ(Status().state(), IntakeState::IDLE);
+  CheckReleasedLaneNeutrality(
+      [&] { DriveIntaking(); },
+      [&] { ReleaseTarget<IntakeGoal>(sim, "intake", "superstructure"); }, 40ms,
+      [&] {
+        ExpectNeutral();
+        EXPECT_EQ(Status().state(), IntakeState::IDLE);
+      });
 }
 
 // REQ-CONTRACT-25: matrix case 5 for Intake, never sending a target keeps the
 // roller neutral and IDLE.
 TEST_F(IntakeAlone, NeverSentGoesNeutral) {
-  sim.step(100ms);
-  ExpectNeutral();
-  EXPECT_EQ(Status().state(), IntakeState::IDLE);
+  CheckNeverSentNeutrality([] {}, 100ms,
+                           [&] {
+                             ExpectNeutral();
+                             EXPECT_EQ(Status().state(), IntakeState::IDLE);
+                           });
 }
 
 // REQ-CONTRACT-25: matrix case 6 for Intake, losing the Driver Station
 // neutralizes the roller once the DS view goes stale.
 TEST_F(IntakeAlone, DriverStationLossGoesNeutral) {
-  Drive(IntakeCommand::INTAKE, 3);
-  ASSERT_EQ(Applied().mode, Mode::kVoltage);
-  hw.stop_driver_station();
-  Drive(IntakeCommand::INTAKE, 8);  // 160 ms > command_timeout_us (100 ms)
-  ExpectNeutral();
-  EXPECT_EQ(Status().state(), IntakeState::IDLE);
+  CheckDriverStationLossNeutrality(
+      [&] { DriveIntaking(); },
+      [&] {
+        Drive(IntakeCommand::INTAKE, 8);  // 160 ms > command_timeout_us
+      },
+      [&] {
+        ExpectNeutral();
+        EXPECT_EQ(Status().state(), IntakeState::IDLE);
+      });
 }
 
 // REQ-SAFE-07: matrix case 10 for Intake, intake.toml's [targets] replaces
@@ -1187,11 +1132,10 @@ TEST_F(IntakeAlone, OtherModesLaneIsIgnored) {
     SCOPED_TRACE(mode == ds::kTeleop ? "teleop" : "autonomous");
     hw.set_driver_station(DsPacket(ds::kEnabled | mode));
     sim.step(20ms);
-    for (int i = 0; i < 3; ++i) {
+    HoldLane(60ms, 20ms, [&] {
       PublishTarget(sim, "intake", "teleop", IntakeGoal{IntakeCommand::INTAKE});
       PublishTarget(sim, "intake", "auto", IntakeGoal{IntakeCommand::INTAKE});
-      sim.step(20ms);
-    }
+    });
     ExpectNeutral();
     ReleaseTarget<IntakeGoal>(sim, "intake", "teleop");
     ReleaseTarget<IntakeGoal>(sim, "intake", "auto");
@@ -1203,17 +1147,13 @@ TEST_F(IntakeAlone, OtherModesLaneIsIgnored) {
 
 // REQ-RT-06: Intake's steady-state tick allocates nothing.
 TEST_F(IntakeAlone, UpdateDoesNotAllocate) {
-  if (const auto why = AllocationProbe::Unsupported(); !why.empty()) {
-    GTEST_SKIP() << why;
-  }
-  Drive(IntakeCommand::INTAKE, 3);
-  PublishTarget(sim, "intake", "superstructure",
-                IntakeGoal{IntakeCommand::INTAKE});
-  AllocationProbe probe;
-  probe.start();
-  sim.step(60ms);
-  EXPECT_EQ(probe.stop(), 0u) << probe.sites();
-  EXPECT_EQ(Applied().mode, Mode::kVoltage);
+  CheckUpdateDoesNotAllocate(
+      [&] {
+        Drive(IntakeCommand::INTAKE, 3);
+        PublishTarget(sim, "intake", "superstructure",
+                      IntakeGoal{IntakeCommand::INTAKE});
+      },
+      [&] { EXPECT_EQ(Applied().mode, Mode::kVoltage); });
 }
 
 // config/subsystems/intake.toml's intake, as a single-file config with one
@@ -1255,10 +1195,10 @@ TEST(IntakeConfig, BadParameterFailsConstruction) {
       {"sensor", "\"missing_di\""}};
   for (const auto& [key, value] : bad) {
     SCOPED_TRACE(key + " = " + value);
-    auto sim = Sim::FromToml(IntakeConfig(key, value));
     const std::string expected = key == "sensor" ? "missing_di" : key;
-    EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
-        [&] { sim.add<demo::Intake>("intake"); }, expected));
+    ct::VerifyBadParameterFailsConstruction(
+        IntakeConfig(key, value),
+        [](Sim& sim) { sim.add<demo::Intake>("intake"); }, expected);
   }
 }
 

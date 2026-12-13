@@ -11,19 +11,19 @@
 #include "motor/motor.h"
 #include "swerve_module/module_message_generated.h"
 #include "talOS/devices/testing.h"
-#include "talOS/node/allocation_probe.h"
-#include "talOS/node/testing.h"
+#include "talOS/node/contract_test_suite.h"
 #include "talOS/teleop/testing.h"
 
 namespace motor {
 namespace {
 using namespace std::chrono_literals;
 using talos::hardware::Mode;
-using talos::testing::AllocationProbe;
+using talos::testing::ActuatorNodeFixture;
 using talos::testing::DriverStationGeneration;
 using talos::testing::DsPacket;
 using talos::testing::PublishTarget;
 using talos::testing::ReleaseTarget;
+namespace ct = talos::testing;
 namespace ds = talos::driver_station;
 // The bench config plus a neighbor motor that stays connected, with torque
 // mode on (foc, max_torque_current_a 5 A, max_bench_torque_current_a 2 A)
@@ -45,13 +45,11 @@ MotorTarget Voltage(double volts) {
 // which //tools:check_node_matrix looks for. This node drives the bench
 // Kraken, so the safety cases assert what the gateway applies, after its
 // gates, besides what the node requested.
-class MotorTest : public ::testing::Test {
+class MotorTest : public ActuatorNodeFixture<BenchMotor> {
  protected:
-  void Enable() {
-    hw.enable();
-    hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
-    sim.step(50ms);
-  }
+  MotorTest() : ActuatorNodeFixture(kConfig, "motor") {}
+
+  void Enable() { EnableWithDs(DsPacket(ds::kEnabled | ds::kTeleop), 50ms); }
   void Send(MotorTarget target) {
     PublishTarget(sim, "motor", "teleop", target);
     sim.step(10ms);
@@ -59,24 +57,23 @@ class MotorTest : public ::testing::Test {
   // Holds a lane the way a producer does: republished every 10 ms.
   void Hold(MotorTarget target, std::chrono::milliseconds duration,
             const char* source = "teleop") {
-    for (auto t = 0ms; t < duration; t += 10ms) {
-      PublishTarget(sim, "motor", source, target);
-      sim.step(10ms);
-    }
+    HoldLane(duration, 10ms,
+             [&] { PublishTarget(sim, "motor", source, target); });
   }
-  MotorState State() { return sim.latest<MotorState>(topics::kState).value(); }
+  MotorState State() const { return LatestOrFail<MotorState>(topics::kState); }
   talos::hardware::MotorRequest Applied() const {
     return hw.applied_motor("motor", "kraken");
   }
-  void Neutral() {
-    EXPECT_EQ(hw.motor_request("motor", "kraken").mode, Mode::kNeutral);
-    EXPECT_EQ(Applied().mode, Mode::kNeutral);
+  void DriveVelocity() {
+    Enable();
+    Send(Velocity());
+    ASSERT_EQ(Applied().mode, Mode::kVelocity);
+  }
+  void Neutral() const {
+    ExpectMotorsNeutral({"kraken"});
     EXPECT_EQ(State().mode(), ControlMode::NEUTRAL);
     EXPECT_EQ(State().source(), TargetSource::NONE);
   }
-  talos::testing::Sim sim{kConfig};
-  BenchMotor& motor = sim.add<BenchMotor>("motor");
-  talos::testing::SimHardware hw{sim};
 };
 
 // A live target of each mode that drives, and what the gateway applies for
@@ -120,13 +117,12 @@ TEST_P(DrivingTest, DrivesAtALiveLane) {
 // devices flush's (REQ-SAFE-02, proved in talOS/devices), not this
 // node's evidence.
 TEST_F(MotorTest, DisabledRobotGoesNeutral) {
-  Enable();
-  Send(Velocity());
-  ASSERT_EQ(Applied().mode, Mode::kVelocity);
-  hw.enable(false);
-  Hold(Velocity(), 30ms);
-  Neutral();
-  EXPECT_FALSE(State().enabled());  // state keeps publishing
+  CheckDisabledNeutrality(
+      [&] { DriveVelocity(); }, [&] { Hold(Velocity(), 30ms); },
+      [&] {
+        Neutral();
+        EXPECT_FALSE(State().enabled());  // state keeps publishing
+      });
 }
 
 // REQ-CONTRACT-25: matrix case 3, the node's `state` reports no mode and no
@@ -134,14 +130,15 @@ TEST_F(MotorTest, DisabledRobotGoesNeutral) {
 // is the devices flush's (Target::get returns no target: REQ-SAFE-41, proved in
 // talOS/devices), not this node's evidence.
 TEST_F(MotorTest, StaleLaneGoesNeutral) {
-  Enable();
-  Send(Velocity());
-  ASSERT_EQ(Applied().mode, Mode::kVelocity);
   // The lane was published 10 ms ago; 95 ms on it is past
   // command_timeout_us (100 ms) by one period (5 ms).
-  sim.step(95ms);
-  Neutral();
-  EXPECT_TRUE(State().enabled());  // the robot is enabled; the lane is not
+  CheckStaleTargetNeutrality(
+      [&] { DriveVelocity(); }, 95ms,
+      [&] {
+        Neutral();
+        EXPECT_TRUE(
+            State().enabled());  // the robot is enabled; the lane is not
+      });
 }
 
 // REQ-CONTRACT-25: matrix case 4, the node's `state` reports no mode and no
@@ -149,12 +146,14 @@ TEST_F(MotorTest, StaleLaneGoesNeutral) {
 // (Target::get returns no target: REQ-SAFE-41, proved in talOS/devices), not
 // this node's evidence.
 TEST_F(MotorTest, ReleasedLaneGoesNeutral) {
-  Enable();
-  Send(Voltage(1.0));
-  ASSERT_EQ(Applied().mode, Mode::kVoltage);
-  ReleaseTarget<MotorTarget>(sim, "motor", "teleop");
-  sim.step(10ms);
-  Neutral();
+  CheckReleasedLaneNeutrality(
+      [&] {
+        Enable();
+        Send(Voltage(1.0));
+        ASSERT_EQ(Applied().mode, Mode::kVoltage);
+      },
+      [&] { ReleaseTarget<MotorTarget>(sim, "motor", "teleop"); }, 10ms,
+      [&] { Neutral(); });
 }
 
 // REQ-CONTRACT-25: matrix case 5, the node's `state` reports no mode and no
@@ -162,62 +161,57 @@ TEST_F(MotorTest, ReleasedLaneGoesNeutral) {
 // flush's (Target::get returns no target: REQ-SAFE-41, proved in
 // talOS/devices), not this node's evidence.
 TEST_F(MotorTest, NeverSentGoesNeutral) {
-  Enable();
-  sim.step(50ms);
-  Neutral();
-  EXPECT_TRUE(State().enabled());
+  CheckNeverSentNeutrality([&] { Enable(); }, 50ms,
+                           [&] {
+                             Neutral();
+                             EXPECT_TRUE(State().enabled());
+                           });
 }
 
 // Matrix case 6: the node keeps running once the Driver Station view is stale.
 // The neutral request is the devices flush's (Target::get returns no
 // target: REQ-SAFE-41, proved in talOS/devices), not this node's evidence.
 TEST_F(MotorTest, DriverStationLossGoesNeutral) {
-  Enable();
-  Send(Velocity());
-  ASSERT_EQ(Applied().mode, Mode::kVelocity);
-  hw.stop_driver_station();  // the bridge stops forwarding DS packets
-  Hold(Velocity(), 150ms);   // past command_timeout_us: the DS is stale
-  Neutral();
+  CheckDriverStationLossNeutrality(
+      [&] { DriveVelocity(); },
+      [&] { Hold(Velocity(), 150ms); },  // past command_timeout_us
+      [&] { Neutral(); });
 }
 
 // REQ-SAFE-45, REQ-CONTRACT-25
 TEST_F(MotorTest, DisconnectedFeedbackGoesNeutral) {
-  Enable();
-  Send(Velocity());
-  ASSERT_EQ(Applied().mode, Mode::kVelocity);
-  hw.set_connected("motor", "kraken", false);
-  Hold(Velocity(), 20ms);
-  Neutral();
-  // The neighbor keeps the robot enabled: the node's own gate decides.
-  EXPECT_TRUE(State().enabled());
-  EXPECT_FALSE(State().connected());
+  CheckFaultNeutrality(
+      "kraken", [&] { DriveVelocity(); }, [&] { Hold(Velocity(), 20ms); },
+      [&] {
+        Neutral();
+        // The neighbor keeps the robot enabled: the node's own gate decides.
+        EXPECT_TRUE(State().enabled());
+        EXPECT_FALSE(State().connected());
+      });
 }
 
 // REQ-SAFE-04. An infinite torque current would otherwise clamp to the
 // node's cap and drive.
 TEST_F(MotorTest, NonFiniteDemandGoesNeutral) {
   Enable();
-  for (const MotorTarget& target :
-       {MotorTarget{ControlMode::VOLTAGE, kNaN, 0.0, 0.0, 0.0},
-        MotorTarget{ControlMode::VOLTAGE, kInf, 0.0, 0.0, 0.0},
-        MotorTarget{ControlMode::VOLTAGE, 0.0, 0.0, kNaN, 0.0},
-        MotorTarget{ControlMode::VOLTAGE, 0.0, 0.0, kInf, 0.0},
-        MotorTarget{ControlMode::VELOCITY, 0.0, kNaN, 0.0, 0.0},
-        MotorTarget{ControlMode::VELOCITY, 0.0, kInf, 0.0, 0.0}, Torque(kNaN),
-        Torque(kInf), Torque(-kInf)}) {
-    SCOPED_TRACE(::testing::Message()
-                 << "mode " << static_cast<int>(target.mode()) << " voltage_v "
-                 << target.voltage_v() << " voltage_frac "
-                 << target.voltage_frac() << " velocity_rps "
-                 << target.velocity_rps() << " torque_current_a "
-                 << target.torque_current_a());
-    Send(Velocity());
-    ASSERT_EQ(Applied().mode, Mode::kVelocity);
-    Send(target);
-    Neutral();
-    EXPECT_TRUE(std::isfinite(State().applied_voltage_v()));
-    EXPECT_TRUE(std::isfinite(State().velocity_rps()));
-  }
+  ct::VerifyActuatorNonFiniteNeutrality(
+      {MotorTarget{ControlMode::VOLTAGE, kNaN, 0.0, 0.0, 0.0},
+       MotorTarget{ControlMode::VOLTAGE, kInf, 0.0, 0.0, 0.0},
+       MotorTarget{ControlMode::VOLTAGE, 0.0, 0.0, kNaN, 0.0},
+       MotorTarget{ControlMode::VOLTAGE, 0.0, 0.0, kInf, 0.0},
+       MotorTarget{ControlMode::VELOCITY, 0.0, kNaN, 0.0, 0.0},
+       MotorTarget{ControlMode::VELOCITY, 0.0, kInf, 0.0, 0.0}, Torque(kNaN),
+       Torque(kInf), Torque(-kInf)},
+      [&] {
+        Send(Velocity());
+        ASSERT_EQ(Applied().mode, Mode::kVelocity);
+      },
+      [&](const MotorTarget& target) { Send(target); },
+      [&] {
+        Neutral();
+        EXPECT_TRUE(std::isfinite(State().applied_voltage_v()));
+        EXPECT_TRUE(std::isfinite(State().velocity_rps()));
+      });
 }
 
 // REQ-CONTRACT-18. A positive torque cap is refused unless the motor
@@ -248,20 +242,16 @@ TEST(MotorParameters, BadParameterFailsConstruction) {
        }) {
     SCOPED_TRACE(::testing::Message()
                  << bad.key << " = " << bad.value << ", " << bad.kraken);
-    auto sim = talos::testing::Sim::FromToml(
-        std::string{"[robot]\nperiod_us = 5000\ncommand_timeout_us = 100000\n"
-                    "[subsystems.motor]\n"} +
+    const std::string toml =
+        std::string{
+            "[robot]\nperiod_us = 5000\ncommand_timeout_us = 100000\n"
+            "[subsystems.motor]\n"} +
         bad.key + " = " + bad.value +
         "\n[subsystems.motor.motors.kraken]\ntype = 'TalonFX'\ncan_id = 1\n" +
-        bad.kraken);
-    try {
-      sim.add<BenchMotor>("motor");
-      ADD_FAILURE() << "constructed";
-    } catch (const std::invalid_argument& error) {
-      const std::string what{error.what()};
-      EXPECT_NE(what.find(bad.key), std::string::npos) << what;
-      EXPECT_NE(what.find(bad.names), std::string::npos) << what;
-    }
+        bad.kraken;
+    ct::VerifyBadParameterFailsConstruction(
+        toml, [](ct::Sim& sim) { sim.add<BenchMotor>("motor"); },
+        {bad.key, bad.names});
   }
 }
 
@@ -272,17 +262,15 @@ TEST(MotorParameters, BadParameterFailsConstruction) {
 TEST_F(MotorTest, OtherModesLaneIsIgnored) {
   Enable();
   // The bench policy lists teleop's lane in teleop and none in autonomous.
-  // An autonomous lane, live, in teleop:
-  Hold(Velocity(), 30ms, "auto");
-  Neutral();
-  ReleaseTarget<MotorTarget>(sim, "motor", "auto");
-  // The teleop lane, driving in teleop, then live in autonomous:
-  Send(Velocity());
-  ASSERT_EQ(Applied().mode, Mode::kVelocity);
-  hw.set_driver_station(DsPacket(ds::kEnabled | ds::kAutonomous));
-  sim.step(20ms);
-  Hold(Velocity(), 30ms);
-  Neutral();
+  ct::VerifyOtherModesLaneIgnored(
+      sim, hw, DsPacket(ds::kEnabled | ds::kAutonomous), 20ms,
+      [&] { Hold(Velocity(), 30ms, "auto"); },
+      [&] { ReleaseTarget<MotorTarget>(sim, "motor", "auto"); },
+      [&] {
+        Send(Velocity());
+        ASSERT_EQ(Applied().mode, Mode::kVelocity);
+      },
+      [&] { Hold(Velocity(), 30ms); }, [&] { Neutral(); });
 }
 
 // REQ-CONTRACT-25: matrix case 11, the node's `state` reports no mode and no
@@ -290,42 +278,32 @@ TEST_F(MotorTest, OtherModesLaneIsIgnored) {
 // one. The neutral request is the devices flush's (Target::get returns no
 // target: REQ-SAFE-41, proved in talOS/devices), not this node's evidence.
 TEST_F(MotorTest, EarlierGenerationTargetIsIgnored) {
-  Enable();
-  Send(Velocity());
-  ASSERT_EQ(Applied().mode, Mode::kVelocity);
-  const std::uint64_t before = DriverStationGeneration(sim);
-  hw.set_driver_station(DsPacket(ds::kTeleop));  // disabled
-  sim.step(40ms);
-  // Re-enabled. SimHardware publishes the packet at its next 20 ms hook,
-  // after the node's tick at that instant, so the packet waits for the
-  // node's next drain; a target its producer queued under the earlier
-  // enable, published before that drain, arrives in the same one.
-  hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
-  sim.step(20ms);
-  ASSERT_NE(DriverStationGeneration(sim), before);
-  PublishTarget(sim, "motor", "teleop", Velocity(), before);
-  sim.step(10ms);
-  Neutral();
-  // The same target stamped with the current generation drives at once.
-  Send(Velocity());
-  EXPECT_EQ(Applied().mode, Mode::kVelocity);
+  ct::VerifyEarlierGenerationTargetIgnored(
+      sim, hw, [&] { DriveVelocity(); },
+      [&] { return DriverStationGeneration(sim); }, DsPacket(ds::kTeleop),
+      DsPacket(ds::kEnabled | ds::kTeleop),
+      [&](std::uint64_t before) {
+        PublishTarget(sim, "motor", "teleop", Velocity(), before);
+      },
+      [&] { Neutral(); },
+      [&] {
+        Send(Velocity());
+        EXPECT_EQ(Applied().mode, Mode::kVelocity);
+      },
+      40ms, 20ms, 10ms);
 }
 
 // REQ-RT-06: the steady-state tick (target read, request, flush, state
 // publish) allocates nothing. The target stays fresh through the window
 // (60 ms < command_timeout_us).
 TEST_P(DrivingTest, UpdateDoesNotAllocate) {
-  if (const auto why = AllocationProbe::Unsupported(); !why.empty()) {
-    GTEST_SKIP() << why;
-  }
-  Enable();
-  Hold(GetParam().target, 30ms);
-  PublishTarget(sim, "motor", "teleop", GetParam().target);
-  AllocationProbe probe;
-  probe.start();
-  sim.step(60ms);
-  EXPECT_EQ(probe.stop(), 0u) << probe.sites();
-  EXPECT_EQ(Applied().mode, GetParam().applied);
+  CheckUpdateDoesNotAllocate(
+      [&] {
+        Enable();
+        Hold(GetParam().target, 30ms);
+        PublishTarget(sim, "motor", "teleop", GetParam().target);
+      },
+      [&] { EXPECT_EQ(Applied().mode, GetParam().applied); });
 }
 
 // The node's own cap (max_bench_voltage_v, 2 V) holds below the test
@@ -464,18 +442,8 @@ TEST_F(MotorTest, ReportsLimitSwitchesAndClearsThemOnStaleState) {
 // UINT64_MAX (unknown) from the tick that state is command_timeout_us old.
 TEST_F(MotorTest, HardwareAgeIsMicrosecondsUntilStale) {
   Enable();
-  // SimHardware publishes /hw/state each [robot] period (5 ms) after the
-  // node's tick at that instant, so every tick sees one period's age.
-  EXPECT_EQ(State().hardware_age_us(), 5000U);
-  // The State of this instant still goes out; the next 19 go nowhere, so it
-  // ages by a period a tick to 95 ms, one period under command_timeout_us
-  // (100 ms), then to 100 ms, stale.
-  hw.lose_states(19);
-  sim.step(95ms);
-  EXPECT_EQ(State().hardware_age_us(), 95000U);
-  sim.step(5ms);
-  EXPECT_EQ(State().hardware_age_us(),
-            std::numeric_limits<std::uint64_t>::max());
+  ct::VerifyHardwareAgeUntilStale(
+      sim, hw, [&] { return State().hardware_age_us(); }, 5ms, 19);
 }
 
 // REQ-CONTRACT-25: if gateway-to-node clock mapping jitter places an

@@ -28,11 +28,14 @@ py_library(
     ],
 )
 
-# `talos.testing`: Sim and SimHardware.
+# `talos.testing`: Sim, SimHardware, and shared node-contract test helpers.
 py_library(
     name = "testing",
     testonly = True,
-    srcs = ["talos/testing.py"],
+    srcs = [
+        "talos/contract_suite.py",
+        "talos/testing.py",
+    ],
     data = ["//talOS/node_api:libtalos_node_testing.so"],
     imports = ["."],
     visibility = ["//visibility:public"],

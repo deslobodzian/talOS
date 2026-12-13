@@ -99,6 +99,7 @@ cc_library(
     testonly = True,
     srcs = ["testing.cc"],
     hdrs = [
+        "contract_test_suite.h",
         "sim_access.h",
         "testing.h",
     ],

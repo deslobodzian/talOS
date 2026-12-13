@@ -11,19 +11,19 @@
 #include "motor/motor_message_generated.h"
 #include "swerve_module/swerve_module.h"
 #include "talOS/devices/testing.h"
-#include "talOS/node/allocation_probe.h"
-#include "talOS/node/testing.h"
+#include "talOS/node/contract_test_suite.h"
 #include "talOS/teleop/testing.h"
 
 namespace swerve_module {
 namespace {
 using namespace std::chrono_literals;
 using talos::hardware::Mode;
-using talos::testing::AllocationProbe;
+using talos::testing::ActuatorNodeFixture;
 using talos::testing::DriverStationGeneration;
 using talos::testing::DsPacket;
 using talos::testing::PublishTarget;
 using talos::testing::ReleaseTarget;
+namespace ct = talos::testing;
 namespace ds = talos::driver_station;
 // The bench config: the module's drive, steer and encoder are three of its
 // devices, so losing one is not the gateway's total-loss fault.
@@ -42,13 +42,11 @@ ModuleTarget Drive(double velocity_rps, double steer_rot) {
 // which //tools:check_node_matrix looks for. This node drives the bench
 // swerve module, so the safety cases assert what the gateway applies, after
 // its gates, besides what the node requested, on both motors.
-class SwerveModuleTest : public ::testing::Test {
+class SwerveModuleTest : public ActuatorNodeFixture<BenchSwerveModule> {
  protected:
-  void Enable() {
-    hw.enable();
-    hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
-    sim.step(50ms);
-  }
+  SwerveModuleTest() : ActuatorNodeFixture(kConfig, kNode) {}
+
+  void Enable() { EnableWithDs(DsPacket(ds::kEnabled | ds::kTeleop), 50ms); }
   void Send(ModuleTarget target) {
     PublishTarget(sim, kNode, "teleop", target);
     sim.step(10ms);
@@ -56,37 +54,33 @@ class SwerveModuleTest : public ::testing::Test {
   // Holds a lane the way a producer does: republished every 10 ms.
   void Hold(ModuleTarget target, std::chrono::milliseconds duration,
             const char* source = "teleop") {
-    for (auto t = 0ms; t < duration; t += 10ms) {
-      PublishTarget(sim, kNode, source, target);
-      sim.step(10ms);
-    }
+    HoldLane(duration, 10ms,
+             [&] { PublishTarget(sim, kNode, source, target); });
   }
-  ModuleState State() {
-    return sim.latest<ModuleState>(topics::kState).value();
+  ModuleState State() const {
+    return LatestOrFail<ModuleState>(topics::kState);
   }
   talos::hardware::MotorRequest Applied(const char* motor) const {
     return hw.applied_motor(kNode, motor);
   }
   // Both motors driven: the drive in velocity, the steer in position.
-  void Driving() {
+  void Driving() const {
     ASSERT_EQ(Applied("drive").mode, Mode::kVelocity);
     ASSERT_EQ(Applied("steer").mode, Mode::kPosition);
   }
-  void Neutral() {
-    for (const char* motor : {"drive", "steer"}) {
-      SCOPED_TRACE(motor);
-      EXPECT_EQ(hw.motor_request(kNode, motor).mode, Mode::kNeutral);
-      EXPECT_EQ(Applied(motor).mode, Mode::kNeutral);
-    }
+  void DriveLive() {
+    Enable();
+    Send(Drive(5.0, 0.0));
+    Driving();
+  }
+  void Neutral() const {
+    ExpectMotorsNeutral({"drive", "steer"});
     EXPECT_EQ(State().mode(), ModuleMode::NEUTRAL);
     EXPECT_EQ(State().source(), TargetSource::NONE);
     EXPECT_EQ(State().commanded_drive_velocity_rps(), 0.0);
     EXPECT_EQ(State().commanded_steer_position_rot(), 0.0);
     EXPECT_FALSE(State().reversed());
   }
-  talos::testing::Sim sim{kConfig};
-  BenchSwerveModule& module = sim.add<BenchSwerveModule>(kNode);
-  talos::testing::SimHardware hw{sim};
 };
 
 // REQ-SAFE-07, REQ-DEV-26, REQ-CONTRACT-25: the steer motor (absolute frame, so
@@ -146,14 +140,13 @@ TEST_F(SwerveModuleTest, ReversesPastAQuarterTurn) {
 // devices flush's (REQ-SAFE-02, proved in talOS/devices), not this
 // node's evidence.
 TEST_F(SwerveModuleTest, DisabledRobotGoesNeutral) {
-  Enable();
-  Send(Drive(5.0, 0.0));
-  Driving();
-  hw.enable(false);
-  Hold(Drive(5.0, 0.0), 30ms);
-  Neutral();
-  EXPECT_FALSE(State().enabled());  // state keeps publishing
-  EXPECT_TRUE(State().drive_connected());
+  CheckDisabledNeutrality(
+      [&] { DriveLive(); }, [&] { Hold(Drive(5.0, 0.0), 30ms); },
+      [&] {
+        Neutral();
+        EXPECT_FALSE(State().enabled());  // state keeps publishing
+        EXPECT_TRUE(State().drive_connected());
+      });
 }
 
 // REQ-CONTRACT-25: matrix case 3, the node's `state` reports no mode and no
@@ -162,15 +155,16 @@ TEST_F(SwerveModuleTest, DisabledRobotGoesNeutral) {
 // talOS/devices), not this node's evidence.
 TEST_F(SwerveModuleTest, StaleLaneGoesNeutral) {
   hw.set_cancoder(kNode, "encoder", -0.2, 0.0);
-  Enable();
-  Send(Drive(5.0, 0.0));
-  Driving();
   // The lane was published 10 ms ago; 95 ms on it is past
   // command_timeout_us (100 ms) by one period (5 ms).
-  sim.step(95ms);
-  Neutral();
-  EXPECT_TRUE(State().enabled());  // the robot is enabled; the lane is not
-  EXPECT_DOUBLE_EQ(State().encoder_absolute_position_rot(), -0.2);
+  CheckStaleTargetNeutrality(
+      [&] { DriveLive(); }, 95ms,
+      [&] {
+        Neutral();
+        EXPECT_TRUE(
+            State().enabled());  // the robot is enabled; the lane is not
+        EXPECT_DOUBLE_EQ(State().encoder_absolute_position_rot(), -0.2);
+      });
 }
 
 // REQ-CONTRACT-25: matrix case 4, the node's `state` reports no mode and no
@@ -178,12 +172,10 @@ TEST_F(SwerveModuleTest, StaleLaneGoesNeutral) {
 // (Target::get returns no target: REQ-SAFE-41, proved in talOS/devices), not
 // this node's evidence.
 TEST_F(SwerveModuleTest, ReleasedLaneGoesNeutral) {
-  Enable();
-  Send(Drive(5.0, 0.0));
-  Driving();
-  ReleaseTarget<ModuleTarget>(sim, kNode, "teleop");
-  sim.step(10ms);
-  Neutral();
+  CheckReleasedLaneNeutrality(
+      [&] { DriveLive(); },
+      [&] { ReleaseTarget<ModuleTarget>(sim, kNode, "teleop"); }, 10ms,
+      [&] { Neutral(); });
 }
 
 // REQ-CONTRACT-25: matrix case 5, the node's `state` reports no mode and no
@@ -191,10 +183,11 @@ TEST_F(SwerveModuleTest, ReleasedLaneGoesNeutral) {
 // flush's (Target::get returns no target: REQ-SAFE-41, proved in
 // talOS/devices), not this node's evidence.
 TEST_F(SwerveModuleTest, NeverSentGoesNeutral) {
-  Enable();
-  sim.step(50ms);
-  Neutral();
-  EXPECT_TRUE(State().enabled());
+  CheckNeverSentNeutrality([&] { Enable(); }, 50ms,
+                           [&] {
+                             Neutral();
+                             EXPECT_TRUE(State().enabled());
+                           });
 }
 
 // REQ-CONTRACT-25: matrix case 6, the node's `state` reports no mode and no
@@ -202,12 +195,10 @@ TEST_F(SwerveModuleTest, NeverSentGoesNeutral) {
 // devices flush's (Target::get returns no target: REQ-SAFE-41, proved in
 // talOS/devices), not this node's evidence.
 TEST_F(SwerveModuleTest, DriverStationLossGoesNeutral) {
-  Enable();
-  Send(Drive(5.0, 0.0));
-  Driving();
-  hw.stop_driver_station();      // the bridge stops forwarding DS packets
-  Hold(Drive(5.0, 0.0), 150ms);  // past command_timeout_us: the DS is stale
-  Neutral();
+  CheckDriverStationLossNeutrality(
+      [&] { DriveLive(); },
+      [&] { Hold(Drive(5.0, 0.0), 150ms); },  // past command_timeout_us
+      [&] { Neutral(); });
 }
 
 // REQ-SAFE-45, REQ-CONTRACT-25: losing any one of the three devices stops both
@@ -225,32 +216,33 @@ TEST_F(SwerveModuleTest, DisconnectedFeedbackGoesNeutral) {
         Device{"drive", &ModuleState::drive_connected},
         Device{"steer", &ModuleState::steer_connected}}) {
     SCOPED_TRACE(device.name);
-    Send(Drive(5.0, 0.0));
-    Driving();
-    hw.set_connected(kNode, device.name, false);
-    Hold(Drive(5.0, 0.0), 20ms);
-    Neutral();
-    EXPECT_TRUE(State().enabled());
-    EXPECT_FALSE((State().*device.connected)());
-    hw.set_connected(kNode, device.name, true);
+    CheckFaultNeutrality(
+        device.name,
+        [&] {
+          Send(Drive(5.0, 0.0));
+          Driving();
+        },
+        [&] { Hold(Drive(5.0, 0.0), 20ms); },
+        [&] {
+          Neutral();
+          EXPECT_TRUE(State().enabled());
+          EXPECT_FALSE((State().*device.connected)());
+        },
+        /*reconnect_after=*/true);
   }
 }
 
 // REQ-SAFE-04
 TEST_F(SwerveModuleTest, NonFiniteDemandGoesNeutral) {
   Enable();
-  for (const ModuleTarget& target :
-       {Drive(kNaN, 0.0), Drive(std::numeric_limits<double>::infinity(), 0.0),
-        Drive(1.0, kNaN),
-        Drive(1.0, -std::numeric_limits<double>::infinity())}) {
-    SCOPED_TRACE(::testing::Message()
-                 << "drive_velocity_rps " << target.drive_velocity_rps()
-                 << " steer_angle_rot " << target.steer_angle_rot());
-    Send(Drive(5.0, 0.0));
-    Driving();
-    Send(target);
-    Neutral();
-  }
+  ct::VerifyActuatorNonFiniteNeutrality(
+      {Drive(kNaN, 0.0), Drive(std::numeric_limits<double>::infinity(), 0.0),
+       Drive(1.0, kNaN), Drive(1.0, -std::numeric_limits<double>::infinity())},
+      [&] {
+        Send(Drive(5.0, 0.0));
+        Driving();
+      },
+      [&](const ModuleTarget& target) { Send(target); }, [&] { Neutral(); });
 }
 
 // REQ-CONTRACT-25: `hardware_age_us` is how long before the tick the bridge
@@ -258,42 +250,28 @@ TEST_F(SwerveModuleTest, NonFiniteDemandGoesNeutral) {
 // UINT64_MAX (unknown) from the tick that state is command_timeout_us old.
 TEST_F(SwerveModuleTest, HardwareAgeIsMicrosecondsUntilStale) {
   Enable();
-  // SimHardware publishes /hw/state each [robot] period (5 ms) after the
-  // node's tick at that instant, so every tick sees one period's age.
-  EXPECT_EQ(State().hardware_age_us(), 5000U);
-  // The State of this instant still goes out; the next 19 go nowhere, so it
-  // ages by a period a tick to 95 ms, one period under command_timeout_us
-  // (100 ms), then to 100 ms, stale.
-  hw.lose_states(19);
-  sim.step(95ms);
-  EXPECT_EQ(State().hardware_age_us(), 95000U);
-  sim.step(5ms);
-  EXPECT_EQ(State().hardware_age_us(),
-            std::numeric_limits<std::uint64_t>::max());
+  ct::VerifyHardwareAgeUntilStale(
+      sim, hw, [&] { return State().hardware_age_us(); }, 5ms, 19);
 }
 
 // REQ-CONTRACT-18
 TEST(SwerveModuleParameters, BadParameterFailsConstruction) {
   for (const char* value : {"0.0", "-1.0", "nan", "inf", "'ten'"}) {
     SCOPED_TRACE(value);
-    auto sim = talos::testing::Sim::FromToml(
-        std::string{"[robot]\nperiod_us = 5000\ncommand_timeout_us = 100000\n"
-                    "[subsystems.swerve_module]\nmax_drive_velocity_rps = "} +
+    const std::string toml =
+        std::string{
+            "[robot]\nperiod_us = 5000\ncommand_timeout_us = 100000\n"
+            "[subsystems.swerve_module]\nmax_drive_velocity_rps = "} +
         value +
         "\n[subsystems.swerve_module.motors.drive]\ntype = 'TalonFX'\n"
         "can_id = 1\n"
         "[subsystems.swerve_module.motors.steer]\ntype = 'TalonFX'\n"
         "can_id = 2\n"
         "[subsystems.swerve_module.sensors.encoder]\ntype = 'CANcoder'\n"
-        "can_id = 3\n");
-    try {
-      sim.add<BenchSwerveModule>(kNode);
-      ADD_FAILURE() << "constructed";
-    } catch (const std::invalid_argument& error) {
-      EXPECT_NE(std::string{error.what()}.find("max_drive_velocity_rps"),
-                std::string::npos)
-          << error.what();
-    }
+        "can_id = 3\n";
+    ct::VerifyBadParameterFailsConstruction(
+        toml, [](ct::Sim& sim) { sim.add<BenchSwerveModule>(kNode); },
+        "max_drive_velocity_rps");
   }
 }
 
@@ -304,17 +282,15 @@ TEST(SwerveModuleParameters, BadParameterFailsConstruction) {
 TEST_F(SwerveModuleTest, OtherModesLaneIsIgnored) {
   Enable();
   // The bench policy lists teleop's lane in teleop and none in autonomous.
-  // An autonomous lane, live, in teleop:
-  Hold(Drive(5.0, 0.0), 30ms, "auto");
-  Neutral();
-  ReleaseTarget<ModuleTarget>(sim, kNode, "auto");
-  // The teleop lane, driving in teleop, then live in autonomous:
-  Send(Drive(5.0, 0.0));
-  Driving();
-  hw.set_driver_station(DsPacket(ds::kEnabled | ds::kAutonomous));
-  sim.step(20ms);
-  Hold(Drive(5.0, 0.0), 30ms);
-  Neutral();
+  ct::VerifyOtherModesLaneIgnored(
+      sim, hw, DsPacket(ds::kEnabled | ds::kAutonomous), 20ms,
+      [&] { Hold(Drive(5.0, 0.0), 30ms, "auto"); },
+      [&] { ReleaseTarget<ModuleTarget>(sim, kNode, "auto"); },
+      [&] {
+        Send(Drive(5.0, 0.0));
+        Driving();
+      },
+      [&] { Hold(Drive(5.0, 0.0), 30ms); }, [&] { Neutral(); });
 }
 
 // REQ-CONTRACT-25: matrix case 11, the node's `state` reports no mode and no
@@ -322,43 +298,33 @@ TEST_F(SwerveModuleTest, OtherModesLaneIsIgnored) {
 // one. The neutral request is the devices flush's (Target::get returns no
 // target: REQ-SAFE-41, proved in talOS/devices), not this node's evidence.
 TEST_F(SwerveModuleTest, EarlierGenerationTargetIsIgnored) {
-  Enable();
-  Send(Drive(5.0, 0.0));
-  Driving();
-  const std::uint64_t before = DriverStationGeneration(sim);
-  hw.set_driver_station(DsPacket(ds::kTeleop));  // disabled
-  sim.step(40ms);
-  // Re-enabled. SimHardware publishes the packet at its next 20 ms hook,
-  // after the node's tick at that instant, so the packet waits for the
-  // node's next drain; a target its producer queued under the earlier
-  // enable, published before that drain, arrives in the same one.
-  hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
-  sim.step(20ms);
-  ASSERT_NE(DriverStationGeneration(sim), before);
-  PublishTarget(sim, kNode, "teleop", Drive(5.0, 0.0), before);
-  sim.step(10ms);
-  Neutral();
-  // The same target stamped with the current generation drives at once.
-  Send(Drive(5.0, 0.0));
-  Driving();
+  ct::VerifyEarlierGenerationTargetIgnored(
+      sim, hw, [&] { DriveLive(); },
+      [&] { return DriverStationGeneration(sim); }, DsPacket(ds::kTeleop),
+      DsPacket(ds::kEnabled | ds::kTeleop),
+      [&](std::uint64_t before) {
+        PublishTarget(sim, kNode, "teleop", Drive(5.0, 0.0), before);
+      },
+      [&] { Neutral(); },
+      [&] {
+        Send(Drive(5.0, 0.0));
+        Driving();
+      },
+      40ms, 20ms, 10ms);
 }
 
 // REQ-RT-06: the steady-state tick (target read, setpoint, two requests,
 // flush, state publish) allocates nothing. The target stays fresh through
 // the window (60 ms < command_timeout_us).
 TEST_F(SwerveModuleTest, UpdateDoesNotAllocate) {
-  if (const auto why = AllocationProbe::Unsupported(); !why.empty()) {
-    GTEST_SKIP() << why;
-  }
-  hw.set_motor(kNode, "steer", 0.1, 0.0);
-  Enable();
-  Hold(Drive(5.0, 0.4), 30ms);
-  PublishTarget(sim, kNode, "teleop", Drive(5.0, 0.4));
-  AllocationProbe probe;
-  probe.start();
-  sim.step(60ms);
-  EXPECT_EQ(probe.stop(), 0u) << probe.sites();
-  Driving();
+  CheckUpdateDoesNotAllocate(
+      [&] {
+        hw.set_motor(kNode, "steer", 0.1, 0.0);
+        Enable();
+        Hold(Drive(5.0, 0.4), 30ms);
+        PublishTarget(sim, kNode, "teleop", Drive(5.0, 0.4));
+      },
+      [&] { Driving(); });
 }
 
 // The node's own cap (max_drive_velocity_rps, 10) holds below the drive
