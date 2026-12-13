@@ -503,6 +503,43 @@ std::string HexHash(std::uint64_t hash) {
   return out;
 }
 
+void AppendSourceShapeJson(std::string& out, const naming::SourceShape& source,
+                           bool include_bfbs) {
+  out += "{\"kind\": ";
+  AppendJsonString(out, event::to_string(source.kind));
+  out += ", \"name\": ";
+  AppendJsonString(out, source.name);
+  out += ", \"message_bytes\": " + std::to_string(source.message_bytes);
+  for (const auto& flag : kFlagFields) {
+    const bool set = (source.flags & flag.bit) != 0;
+    if (!flag.always_emit && !set) continue;
+    out += ", \"";
+    out += flag.key;
+    out += "\": ";
+    out += set ? "true" : "false";
+  }
+  if (source.kind != event::SourceKind::TIMER) {
+    // The hash as a hex string: a JSON number is a double.
+    out += ", \"schema\": ";
+    AppendJsonString(out, source.schema);
+    out += ", \"schema_hash\": \"" + HexHash(source.schema_hash) + "\"";
+    out += ", \"alignment\": " + std::to_string(source.alignment);
+    out += ", \"slots\": " + std::to_string(source.slots);
+    if (include_bfbs) {
+      // Last, so the short fields stay readable at the start of the line.
+      out += ", \"bfbs\": \"" + Base64(source.bfbs) + "\"";
+    }
+  }
+  out += "}";
+}
+
+std::string SourceShapeToJson(const naming::SourceShape& source,
+                              bool include_bfbs) {
+  std::string out;
+  AppendSourceShapeJson(out, source, include_bfbs);
+  return out;
+}
+
 std::string DescribeToJson(const Description& description) {
   std::string out;
   out += "{\n  \"describe_version\": " + std::to_string(kDescribeVersion) +
@@ -531,32 +568,8 @@ std::string DescribeToJson(const Description& description) {
   }
   out += ",\n  \"sources\": [";
   for (std::size_t i = 0; i < description.sources.size(); ++i) {
-    const auto& source = description.sources[i];
-    out += i ? ",\n    {" : "\n    {";
-    out += "\"kind\": ";
-    AppendJsonString(out, event::to_string(source.kind));
-    out += ", \"name\": ";
-    AppendJsonString(out, source.name);
-    out += ", \"message_bytes\": " + std::to_string(source.message_bytes);
-    for (const auto& flag : kFlagFields) {
-      const bool set = (source.flags & flag.bit) != 0;
-      if (!flag.always_emit && !set) continue;
-      out += ", \"";
-      out += flag.key;
-      out += "\": ";
-      out += set ? "true" : "false";
-    }
-    if (source.kind != event::SourceKind::TIMER) {
-      // The hash as a hex string: a JSON number is a double.
-      out += ", \"schema\": ";
-      AppendJsonString(out, source.schema);
-      out += ", \"schema_hash\": \"" + HexHash(source.schema_hash) + "\"";
-      out += ", \"alignment\": " + std::to_string(source.alignment);
-      out += ", \"slots\": " + std::to_string(source.slots);
-      // Last, so the short fields stay readable at the start of the line.
-      out += ", \"bfbs\": \"" + Base64(source.bfbs) + "\"";
-    }
-    out += "}";
+    out += i ? ",\n    " : "\n    ";
+    AppendSourceShapeJson(out, description.sources[i], /*include_bfbs=*/true);
   }
   out += description.sources.empty() ? "]\n}\n" : "\n  ]\n}\n";
   return out;

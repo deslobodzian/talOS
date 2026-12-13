@@ -253,8 +253,12 @@ const IGNORED: Record<Level, string[]> = {
   // A node that did not answer shows with no ends; the launcher's diagnostic
   // for it carries the same error.
   node: ['described', 'describe_error'],
-  // The ring's layout, which only the launcher's lint compares.
-  source: ['alignment', 'slots'],
+  // The ring's layout and launcher-enforced safety/delivery flags, which only
+  // the launcher's lint compares.
+  source: [
+    'alignment', 'slots', 'hardware_request', 'internal_driver_station',
+    'latest_only', 'operator_arming'
+  ],
   diagnostic: []
 };
 

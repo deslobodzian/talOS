@@ -11,7 +11,6 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
-#include <iostream>
 #include <nlohmann/json.hpp>
 #include <random>
 #include <string_view>
@@ -19,8 +18,6 @@
 
 #include "talOS/events/session_manifest.h"
 #include "talOS/introspection/describe.h"
-#include "talOS/launcher/console_line.h"
-#include "talOS/process/signals_blocked.h"
 
 namespace talos::launcher {
 
@@ -75,63 +72,6 @@ bool WriteFileAtomically(const std::string& path, std::string_view contents,
   ::close(directory);
   if (result != 0) return fail("sync directory", code);
   return true;
-}
-
-void ManifestWriter::Start() {
-  if (running()) return;
-  stopping_ = false;
-  const process::SignalsBlocked blocked;
-  worker_ = std::thread{[this] { Run(); }};
-}
-
-void ManifestWriter::Post(std::string contents) {
-  {
-    const std::lock_guard lock{mutex_};
-    pending_ = std::move(contents);
-  }
-  wake_.notify_one();
-}
-
-void ManifestWriter::Stop() {
-  if (!running()) return;
-  {
-    const std::lock_guard lock{mutex_};
-    stopping_ = true;
-  }
-  wake_.notify_one();
-  worker_.join();
-}
-
-void ManifestWriter::Run() {
-  std::unique_lock lock{mutex_};
-  for (;;) {
-    wake_.wait(lock, [this] { return pending_ || stopping_; });
-    if (!pending_) return;
-    const std::string contents = std::move(*pending_);
-    pending_.reset();
-    lock.unlock();
-    Persist(contents, sync_);
-    lock.lock();
-  }
-}
-
-void ManifestWriter::Persist(const std::string& contents,
-                             const SyncFunction& sync) {
-  std::string error;
-  if (!WriteFileAtomically(path_, contents, sync, error)) {
-    if (!failing_) {
-      ConsoleLine(std::cerr)
-          << "[launcher] cannot persist " << path_ << " (" << error
-          << "); supervision continues and retries at the next "
-             "change\n";
-    }
-    failing_ = true;
-    return;
-  }
-  if (failing_) {
-    ConsoleLine(std::cerr) << "[launcher] " << path_ << " persisted again\n";
-    failing_ = false;
-  }
 }
 
 int64_t WallClockNanos() {

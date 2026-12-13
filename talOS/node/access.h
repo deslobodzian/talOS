@@ -276,4 +276,12 @@ struct NodeAccess : NodeDetail {
   static void set_host_error_callback(HostErrorCallback callback) noexcept;
 };
 
+// Why `topic` is a teleop-policy target lane, or empty: it collides (by
+// ShmObjectName) with /<subsystem>/target/<source> for a source in that
+// subsystem's teleop policy, or with where any subsystem's Target reads a
+// teleop source (`target/<source>` resolved through that subsystem's remap).
+// Single authoritative REQ-SAFE-14 check shared by Node and DynamicActions.
+std::string TeleopLaneReason(const config::RobotConfig& config,
+                             std::string_view topic);
+
 }  // namespace talos::detail

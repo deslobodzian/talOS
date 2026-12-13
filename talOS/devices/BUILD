@@ -242,6 +242,19 @@ cc_test(
 )
 
 cc_test(
+    name = "dynamic_action_teleop_test",
+    size = "small",
+    srcs = ["dynamic_action_teleop_test.cc"],
+    deps = [
+        ":devices",
+        "//talOS/msgs:control",
+        "//talOS/node",
+        "//talOS/node:testing",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
     name = "dynamic_action_test",
     size = "small",
     srcs = ["dynamic_action_test.cc"],

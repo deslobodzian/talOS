@@ -272,6 +272,7 @@ cc_test(
         "//talOS/configuration",
         "//talOS/events",
         "//talOS/introspection:describe",
+        "//talOS/introspection:names",
         "@googletest//:gtest_main",
     ],
 )

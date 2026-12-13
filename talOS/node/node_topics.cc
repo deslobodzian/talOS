@@ -100,6 +100,64 @@ class SharedByteTopic final : public ByteTopic {
 };
 
 }  // namespace
+
+std::string TeleopLaneReason(const config::RobotConfig& config,
+                             std::string_view topic) {
+  if (const auto parts = introspect::naming::TargetLaneCollisionParts(topic)) {
+    const auto& teleop = config.TargetsFor(parts->subsystem).teleop;
+    if (std::find(teleop.begin(), teleop.end(), parts->source) !=
+        teleop.end()) {
+      return "is in " + std::string{parts->subsystem} +
+             "'s teleop target policy";
+    }
+  }
+  const std::string segment = ShmObjectName(topic, "");
+  const auto check_subsystem =
+      [&](std::string_view subsystem,
+          const config::TargetPolicy& policy) -> std::string {
+    for (const std::string& source : policy.teleop) {
+      const std::string lane =
+          config::ResolveNodeTopic(config, subsystem, "target/" + source);
+      if (ShmObjectName(lane, "") == segment) {
+        return "is where " + std::string{subsystem} +
+               "'s Target reads its teleop source '" + source +
+               "' ([subsystems." + std::string{subsystem} +
+               ".remap] moves it there)";
+      }
+    }
+    return {};
+  };
+  for (const auto& [subsystem, policy] : config.subsystem_targets) {
+    if (std::string reason = check_subsystem(subsystem, policy);
+        !reason.empty()) {
+      return reason;
+    }
+  }
+  for (const auto& [subsystem, _] : config.subsystems) {
+    if (config.subsystem_targets.contains(subsystem)) continue;
+    if (std::string reason =
+            check_subsystem(subsystem, config.TargetsFor(subsystem));
+        !reason.empty()) {
+      return reason;
+    }
+  }
+  if (const auto* subsystems_tbl = config.toml_data["subsystems"].as_table()) {
+    for (const auto& [key, _] : *subsystems_tbl) {
+      const std::string subsystem{key.str()};
+      if (config.subsystem_targets.contains(subsystem) ||
+          config.subsystems.contains(subsystem)) {
+        continue;
+      }
+      if (std::string reason =
+              check_subsystem(subsystem, config.TargetsFor(subsystem));
+          !reason.empty()) {
+        return reason;
+      }
+    }
+  }
+  return {};
+}
+
 }  // namespace detail
 
 std::string Node::Impl::ResolveTopic(std::string_view topic) const {
@@ -121,34 +179,10 @@ void Node::Impl::OnMessage(void* object, const event::Context& context,
   if (slot->on_message) slot->on_message(slot->data.get());
 }
 
-// Why `topic` is a teleop-policy target lane, or empty: it is named
-// /<subsystem>/target/<source> for a source in that subsystem's teleop
-// policy, or it is where a subsystem's Target reads a teleop source, its
-// `target/<source>` resolved through that subsystem's remap as the
-// subsystem's node opens it. Both by ShmObjectName, so a colliding spelling
-// is the lane it collides with.
+// Why `topic` is a teleop-policy target lane, or empty: delegates to the
+// authoritative REQ-SAFE-14 check shared with DynamicActions.
 std::string Node::Impl::TeleopLaneReason(std::string_view topic) const {
-  if (const auto parts = introspect::naming::TargetLaneCollisionParts(topic)) {
-    const auto& teleop = config->TargetsFor(parts->subsystem).teleop;
-    if (std::find(teleop.begin(), teleop.end(), parts->source) !=
-        teleop.end()) {
-      return "is in " + std::string{parts->subsystem} +
-             "'s teleop target policy";
-    }
-  }
-  const std::string segment = ShmObjectName(topic, "");
-  for (const auto& [subsystem, policy] : config->subsystem_targets) {
-    for (const auto& source : policy.teleop) {
-      const std::string lane =
-          config::ResolveNodeTopic(*config, subsystem, "target/" + source);
-      if (ShmObjectName(lane, "") == segment) {
-        return "is where " + subsystem + "'s Target reads its teleop " +
-               "source '" + source + "' ([subsystems." + subsystem +
-               ".remap] moves it there)";
-      }
-    }
-  }
-  return {};
+  return detail::TeleopLaneReason(*config, topic);
 }
 
 // REQ-SAFE-14: an explicit Driver Station reader writing any teleop-policy

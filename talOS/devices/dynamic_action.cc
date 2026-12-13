@@ -178,30 +178,10 @@ void RefuseIfTeleopLane(const config::RobotConfig& config,
   if (ContainsSource(policy.teleop, source)) {
     refuse("is in " + std::string{subsystem} + "'s teleop target policy");
   }
-  if (const auto parts =
-          introspect::naming::TargetLaneCollisionParts(resolved_lane_topic)) {
-    if (ContainsSource(config.TargetsFor(parts->subsystem).teleop,
-                       parts->source)) {
-      refuse("is in " + std::string{parts->subsystem} +
-             "'s teleop target policy");
-    }
-  }
-  const auto check_remapped_teleop = [&](std::string_view sub_name,
-                                         const config::TargetPolicy& sub_pol) {
-    for (const std::string& teleop_src : sub_pol.teleop) {
-      if (config::ResolveNodeTopic(config, sub_name, "target/" + teleop_src) ==
-          resolved_lane_topic) {
-        refuse("is where " + std::string{sub_name} +
-               "'s Target reads its teleop source '" + teleop_src + "'");
-      }
-    }
-  };
-  check_remapped_teleop(subsystem, policy);
-  for (const auto& [sub_name, sub_pol] : config.subsystem_targets) {
-    check_remapped_teleop(sub_name, sub_pol);
-  }
-  for (const auto& [sub_name, _] : config.subsystems) {
-    check_remapped_teleop(sub_name, config.TargetsFor(sub_name));
+  if (const std::string reason =
+          detail::TeleopLaneReason(config, resolved_lane_topic);
+      !reason.empty()) {
+    refuse(reason);
   }
 }
 

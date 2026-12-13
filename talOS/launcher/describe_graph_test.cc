@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -1012,6 +1013,92 @@ raw_ticks = 42
 kp_per_rad = 1.0
 )");
   EXPECT_TRUE(LintParameterUnits(raw).empty());
+}
+
+// REQ-CONTRACT-29: GraphToJson shares SourceShapeToJson with DescribeToJson so
+// all 8 SourceShape flags appear in graph.json (the 3 always-emitted flags and
+// the 5 safety/delivery flags when set, omitted when false) without bfbs.
+TEST(DescribeGraphTest, GraphToJsonEmitsAllEightSourceShapeFlags) {
+  constexpr std::uint64_t kSchemaHash = 0x0123456789abcdefULL;
+  constexpr std::uint32_t kMessageBytes = 64;
+  constexpr std::uint32_t kAlignment = 8;
+  constexpr std::uint32_t kSlots = 1024;
+
+  naming::SourceShape all_flags;
+  all_flags.kind = event::SourceKind::SENDER;
+  all_flags.name = "/hw/request/arm";
+  all_flags.message_bytes = kMessageBytes;
+  all_flags.flags =
+      naming::kSourceFlagExternal | naming::kSourceFlagOptional |
+      naming::kSourceFlagObserver | naming::kSourceFlagHardwareRequest |
+      naming::kSourceFlagUntargetedOutputs | naming::kSourceFlagOperatorArming |
+      naming::kSourceFlagInternalDriverStation | naming::kSourceFlagLatestOnly;
+  all_flags.schema = "talos.hardware.Packet";
+  all_flags.schema_hash = kSchemaHash;
+  all_flags.alignment = kAlignment;
+  all_flags.slots = kSlots;
+  all_flags.bfbs = "opaque-bfbs-payload";
+
+  naming::SourceShape plain;
+  plain.kind = event::SourceKind::WATCHER;
+  plain.name = "/arm/state";
+  plain.message_bytes = kMessageBytes;
+  plain.flags = 0;
+  plain.schema = "arm.ArmState";
+  plain.schema_hash = kSchemaHash;
+  plain.alignment = kAlignment;
+  plain.slots = kSlots;
+
+  NodeDescription node;
+  node.roster_name = "arm";
+  node.target = "//example/arm:node";
+  node.answered = true;
+  node.declared.name = "arm";
+  node.declared.target = "//example/arm:node";
+  node.declared.sources = {all_flags, plain};
+
+  const std::string json =
+      GraphToJson(1, "/robot/robot.toml", {node}, {}, "", {});
+
+  for (const std::string_view expected : {
+           "\"external\": true",
+           "\"optional\": true",
+           "\"observer\": true",
+           "\"hardware_request\": true",
+           "\"untargeted_outputs\": true",
+           "\"operator_arming\": true",
+           "\"internal_driver_station\": true",
+           "\"latest_only\": true",
+       }) {
+    EXPECT_NE(json.find(expected), std::string::npos)
+        << "missing " << expected << " in:\n"
+        << json;
+  }
+  EXPECT_EQ(json.find("\"bfbs\""), std::string::npos) << json;
+
+  // Verify false optional flags are omitted on plain sources (golden parity).
+  const std::string plain_json = GraphToJson(1, "/robot/robot.toml", {[&] {
+                                               NodeDescription d = node;
+                                               d.declared.sources = {plain};
+                                               return d;
+                                             }()},
+                                             {}, "", {});
+  EXPECT_NE(
+      plain_json.find(
+          "\"external\": false, \"optional\": false, \"observer\": false"),
+      std::string::npos)
+      << plain_json;
+  for (const std::string_view omitted : {
+           "\"hardware_request\"",
+           "\"untargeted_outputs\"",
+           "\"operator_arming\"",
+           "\"internal_driver_station\"",
+           "\"latest_only\"",
+       }) {
+    EXPECT_EQ(plain_json.find(omitted), std::string::npos)
+        << "unexpected " << omitted << " in:\n"
+        << plain_json;
+  }
 }
 
 }  // namespace

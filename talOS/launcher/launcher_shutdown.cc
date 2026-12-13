@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -37,6 +38,27 @@ namespace talos::launcher {
 namespace {
 
 constexpr int kMaxTcpPort = 65535;
+
+// Writes manifest.json atomically and tracks failure/recovery transitions so
+// repeated failures log once and recovery logs once. Safe from any thread via
+// `failing`.
+std::string WriteManifestFile(const std::string& path,
+                              std::string_view contents,
+                              const SyncFunction& sync,
+                              std::atomic<bool>& failing) {
+  std::string error;
+  if (!WriteFileAtomically(path, contents, sync, error)) {
+    if (!failing.exchange(true)) {
+      return "[launcher] cannot persist " + path + " (" + error +
+             "); supervision continues and retries at the next change\n";
+    }
+    return {};
+  }
+  if (failing.exchange(false)) {
+    return "[launcher] " + path + " persisted again\n";
+  }
+  return {};
+}
 
 void PrintManifest(const SessionManifest& manifest) {
   std::size_t described = 0;
@@ -255,16 +277,15 @@ LockRefresh RefreshSessionLocks(const SessionLock* session_lock,
 }  // namespace internal
 
 // Replaces manifest.json with the session's state and `procs`. Before the
-// first node starts, and at the session's end, it is written here and in
-// place when this returns; only a `durable` one is synced (the roster
-// before the first node starts, and the session end's two versions: its
-// end time before the log summary, then the final manifest). Once Run starts
-// the manifest writer, every version is synced, so a power loss mid-match
-// keeps the lifecycle it had reached, and none is written here: the
-// supervision loop restarts crashed nodes and feeds the service watchdog,
-// and a write or sync can take hundreds of milliseconds while other
-// processes write to the same disk (ManifestWriter). A reader (Studio, a
-// test) then sees a version shortly after, not before, what it records.
+// session file thread starts, and at the session's end, it is written here and
+// in place when this returns; only a `durable` one is synced (the roster before
+// the first node starts, and the session end's two versions: its end time
+// before the log summary, then the final manifest). While the session file
+// thread is running, non-durable callers post SessionFileJob::kManifestWrite so
+// every version is synced off the supervision loop and coalesced latest-wins
+// without delaying restarts or WATCHDOG=1, and shutdown drain is bounded by
+// kSessionFileDrain (REQ-OPS-07, REQ-OPS-08). A reader (Studio, a test) then
+// sees a version shortly after, not before, what it records.
 //
 // Never throws: a full disk (ENOSPC) or an unwritable session directory
 // must not end supervision of a running robot. The last complete manifest
@@ -273,18 +294,27 @@ LockRefresh RefreshSessionLocks(const SessionLock* session_lock,
 void Launcher::PersistManifest(const std::vector<NodeProcessInfo>& procs,
                                bool durable) {
   session_manifest_.nodes = procs;
-  if (!manifest_writer_) {
-    manifest_writer_ = std::make_unique<ManifestWriter>(
-        options_.output_dir + "/manifest.json", options_.sync_file);
-  }
+  std::string path = options_.output_dir + "/manifest.json";
   std::string json = session_manifest_.ToJson();
-  if (manifest_writer_->running() && !durable) {
-    manifest_writer_->Post(std::move(json));
+  if (session_files_ && session_files_->running() && !durable) {
+    PostSessionFile(SessionFileJob::kManifestWrite, 0,
+                    [path = std::move(path), json = std::move(json),
+                     sync = options_.sync_file, failing = manifest_failing_] {
+                      SessionFileResult result;
+                      result.warning =
+                          WriteManifestFile(path, json, sync, *failing);
+                      return result;
+                    });
     return;
   }
   // A durable version is the last word on every version posted before it.
-  manifest_writer_->Stop();
-  manifest_writer_->Write(json, durable);
+  if (session_files_ && session_files_->running()) {
+    session_files_->Stop([] {});
+  }
+  const std::string warning = WriteManifestFile(
+      path, json, durable ? options_.sync_file : SyncFunction{},
+      *manifest_failing_);
+  if (!warning.empty()) ConsoleLine(std::cerr) << warning;
 }
 
 // Records a phase-1 refusal atomically to `<log_root_>/last_refusal.json`
@@ -529,8 +559,8 @@ int Launcher::FinalizeSession(SessionManifest& manifest,
     ConsoleLine(std::cerr)
         << "[launcher] warning: " << session_files_->left()
         << " session file job(s) (a restart's log trim, a capped log's "
-           "line, the schedule start file or the lock refresh) did not "
-           "finish within "
+           "line, the schedule start file, the lock refresh or a manifest "
+           "write) did not finish within "
         << kSessionFileDrain.count()
         << " ms of the session's end; not waiting for them\n";
   }

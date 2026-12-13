@@ -9,6 +9,7 @@
 
 #include <sys/types.h>
 
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstddef>
@@ -306,12 +307,17 @@ class Launcher {
   // Drains every member's output for the session (Run), echoing through
   // launcher_output_; empty before it.
   std::optional<ChildOutput> output_;
-  // Declared after session_directory_ and launcher_output_ so its background
-  // thread stops and joins before either is destroyed on exception unwind.
-  std::unique_ptr<ManifestWriter> manifest_writer_;  // PersistManifest
+  // Tracks whether the last manifest write failed so PersistManifest logs
+  // failure and recovery once; shared with SessionFileWorker's kManifestWrite
+  // jobs so a job detached on shutdown timeout never races with teardown.
+  std::shared_ptr<std::atomic<bool>> manifest_failing_{
+      std::make_shared<std::atomic<bool>>(false)};
   // The session's file jobs, off the supervision thread (PostSessionFile):
-  // made for Supervise, drained at the session's end (kSessionFileDrain).
-  // Its jobs share what they touch, so one left in its call outlives it.
+  // trims, capped-log lines, schedule start, lock refresh, and manifest writes,
+  // drained at the session's end (kSessionFileDrain). Declared after
+  // session_directory_ and launcher_output_ so exception unwind drains it
+  // before either is destroyed. Its jobs share what they touch, so one left in
+  // its call outlives it.
   std::unique_ptr<SessionFileWorker> session_files_;
   // A critical member's first run's live endpoints differed from its probe
   // and --allow-graph-errors was not given (CheckEndpoints): Supervise stops

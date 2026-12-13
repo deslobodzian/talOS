@@ -752,20 +752,10 @@ int Launcher::RunSession(internal::StopSignals& stop_signals) {
                                        " us"
                                  : std::string{"none (segments end on bytes)"})
                          << "\n";
-  // Synced before any node starts; from here on every version is synced,
-  // off this thread (PersistManifest).
+  // Synced before any node starts; once the session file thread starts below,
+  // every supervision manifest version is synced off this thread via
+  // SessionFileJob::kManifestWrite (PersistManifest).
   PersistManifest(procs, /*durable=*/true);
-  manifest_writer_->Start();
-  struct StopManifestWriter {
-    explicit StopManifestWriter(std::unique_ptr<ManifestWriter>& writer_ref)
-        : writer{writer_ref} {}
-    ~StopManifestWriter() {
-      if (writer) writer->Stop();
-    }
-    StopManifestWriter(const StopManifestWriter&) = delete;
-    StopManifestWriter& operator=(const StopManifestWriter&) = delete;
-    std::unique_ptr<ManifestWriter>& writer;
-  } stop_manifest_writer{manifest_writer_};
 
   // Hold a macOS IOKit PreventSystemSleep assertion for the running session's
   // lifetime (no-op on Linux) as defense-in-depth independent of `pmset sleep
@@ -813,13 +803,33 @@ int Launcher::RunSession(internal::StopSignals& stop_signals) {
   // is never started, and has no run.
   std::vector<internal::NodeLaunch> launches(procs.size());
   // Supervision's file work (TrimRunLogs, a capped log's line, the schedule
-  // start file, the lock refresh) runs on this thread, never on its own.
-  // Started before any member: a host that refuses a thread (EAGAIN) then
-  // refuses the launch with nothing running, rather than ending RunSession
-  // by an exception with every member up, which no two-phase stop would end.
+  // start file, the lock refresh, and manifest.json writes) runs on this
+  // thread, never on its own. Started before any member: a host that refuses a
+  // thread (EAGAIN) then refuses the launch with nothing running, rather than
+  // ending RunSession by an exception with every member up, which no two-phase
+  // stop would end.
   session_files_ = std::make_unique<SessionFileWorker>(
       procs.size(), options_.session_file_job,
       [] { SupervisionWakeup::Wake(); });
+  // On exception unwind before FinalizeSession resets session_files_, drain
+  // within kSessionFileDrain and flush any pending notices/warnings while
+  // launcher_output_ and session_directory_ are still live.
+  struct DrainSessionFiles {
+    explicit DrainSessionFiles(std::unique_ptr<SessionFileWorker>& worker_ref)
+        : worker{worker_ref} {}
+    ~DrainSessionFiles() {
+      if (!worker) return;
+      worker->Stop([] {});
+      for (const SessionFileResult& result : worker->Take()) {
+        if (!result.notice.empty()) ConsoleLine(std::cout) << result.notice;
+        if (!result.warning.empty()) ConsoleLine(std::cerr) << result.warning;
+      }
+      worker.reset();
+    }
+    DrainSessionFiles(const DrainSessionFiles&) = delete;
+    DrainSessionFiles& operator=(const DrainSessionFiles&) = delete;
+    std::unique_ptr<SessionFileWorker>& worker;
+  } drain_session_files{session_files_};
   bool file_thread_refused = false;
   try {
     options_.start_session_file_thread(*session_files_);

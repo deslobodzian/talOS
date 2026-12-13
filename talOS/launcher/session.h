@@ -5,15 +5,12 @@
 
 #include <sys/types.h>
 
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -42,59 +39,6 @@ using SyncFunction = std::function<int(int fd)>;
 // errno.
 bool WriteFileAtomically(const std::string& path, std::string_view contents,
                          const SyncFunction& sync, std::string& error);
-
-// Keeps one session file (manifest.json) current and durable without making
-// its caller wait for the disk. While started, Post() hands over the newest
-// contents and returns; a worker thread writes each with WriteFileAtomically
-// and `sync`, so every version it writes survives a power loss, and skips a
-// version a newer one replaced while it was busy. Writes and syncs on a disk
-// under load take hundreds of milliseconds each, which the supervision loop,
-// restarting crashed nodes and feeding the service watchdog, cannot spend.
-//
-// Write() writes on the calling thread instead, for the versions before the
-// worker starts and after it stops. A failed write is reported once on
-// stderr, and so is the recovery; the last complete file stays in place and
-// the next version retries.
-class ManifestWriter {
- public:
-  ManifestWriter(std::string path, SyncFunction sync)
-      : path_{std::move(path)}, sync_{std::move(sync)} {}
-  ~ManifestWriter() { Stop(); }
-  ManifestWriter(const ManifestWriter&) = delete;
-  ManifestWriter& operator=(const ManifestWriter&) = delete;
-
-  bool running() const { return worker_.joinable(); }
-
-  // Only while the worker is not running.
-  void Write(const std::string& contents, bool durable) {
-    Persist(contents, durable ? sync_ : SyncFunction{});
-  }
-
-  // The worker starts with every signal blocked, so the launcher's stop
-  // signals are always handled by the supervision thread.
-  void Start();
-
-  // Never waits for the disk: the worker holds the mutex only to take the
-  // pending version, never across a write.
-  void Post(std::string contents);
-
-  // Writes the pending version, if any, then stops the worker. Waits for the
-  // disk.
-  void Stop();
-
- private:
-  void Run();
-  void Persist(const std::string& contents, const SyncFunction& sync);
-
-  const std::string path_;
-  const SyncFunction sync_;
-  std::mutex mutex_;
-  std::condition_variable wake_;
-  std::optional<std::string> pending_;  // Under mutex_.
-  bool stopping_{false};                // Under mutex_.
-  bool failing_{false};  // The worker's, or the caller's while it is stopped.
-  std::thread worker_;
-};
 
 // Why a run of a roster member ended (NodeRun::reason), as the supervisor
 // saw it. The first five are the launcher's own kills.

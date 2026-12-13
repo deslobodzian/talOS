@@ -2,9 +2,9 @@
 
 // The session files the supervision loop decides on but never writes itself:
 // a restart's log trim, a capped log's line, the simulator's schedule start
-// file and the hourly lock refresh (REQ-OPS-07). Each is a job on one thread
-// the loop never waits for, so a disk that stops answering delays no restart,
-// stall kill, stop or WATCHDOG=1.
+// file, the hourly lock refresh and manifest.json persistence (REQ-OPS-07,
+// REQ-OPS-08). Each is a job on one thread the loop never waits for, so a disk
+// that stops answering delays no restart, stall kill, stop or WATCHDOG=1.
 
 #include <chrono>
 #include <cstddef>
@@ -24,6 +24,7 @@ enum class SessionFileJob {
   kCappedLine,     // The line for a member's log that reached its share.
   kScheduleStart,  // sim_gateway's schedule start file.
   kLockRefresh,    // The hourly refresh of the session's locks.
+  kManifestWrite,  // Durable atomic write of the latest manifest.json.
 };
 
 // What a job found, for the supervision loop to record in the manifest and
@@ -58,10 +59,11 @@ inline constexpr std::chrono::milliseconds kSessionFileDrain{1000};
 // never waits for the thread or the disk: it holds the queue's mutex for a
 // constant number of steps (a slot's flag, a move, a ring index), allocates
 // nothing under it, and replaces the job still pending for the same kind and
-// member, so at most 2 * members + 2 jobs are ever pending and none is
+// member, so at most 2 * members + 3 jobs are ever pending and none is
 // dropped while the thread runs (a later trim of a member covers every run
-// an earlier one would have). A job's result comes back through Take(), and
-// `wake` (SupervisionWakeup::Wake in the launcher) tells the loop to look.
+// an earlier one would have, and a later manifest supersedes an earlier one).
+// A job's result comes back through Take(), and `wake`
+// (SupervisionWakeup::Wake in the launcher) tells the loop to look.
 //
 // A job owns everything it touches (by value, or through a shared_ptr), and
 // returns its lines instead of printing them, so one the session's end left
@@ -89,11 +91,14 @@ class SessionFileWorker {
   // the caller's signal mask as it was.
   void Start();
 
+  bool running() const { return thread_.joinable(); }
+
   // Queues `job` and returns: never waits for the thread or the disk. A job
   // still pending for the same `kind` and `member` (one each for
-  // kScheduleStart and kLockRefresh, whatever `member`) is replaced and
-  // keeps its place in the queue. After Stop, nothing posted runs. Throws
-  // std::out_of_range for a trim or line of a member outside the roster.
+  // kScheduleStart, kLockRefresh and kManifestWrite, whatever `member`) is
+  // replaced and keeps its place in the queue. After Stop, nothing posted
+  // runs. Throws std::out_of_range for a trim or line of a member outside the
+  // roster.
   void Post(SessionFileJob kind, std::size_t member, Job job);
 
   // The results the thread reported since the last call, oldest first.

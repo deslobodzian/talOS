@@ -82,6 +82,17 @@ std::string QuoteJsonString(std::string_view value);
 // "0x" and 16 lowercase hex digits: how describe writes a schema hash.
 std::string HexHash(std::uint64_t hash);
 
+// Appends one SourceShape as a single-line JSON object `{...}`, emitting all 8
+// source flags (always external/optional/observer, plus the 5 safety/delivery
+// flags when set), schema metadata for non-TIMER sources, and base64 `bfbs`
+// when `include_bfbs` is true. Shared by DescribeToJson and GraphToJson.
+void AppendSourceShapeJson(std::string& out, const naming::SourceShape& source,
+                           bool include_bfbs);
+
+// Returns one SourceShape as a single-line JSON object (AppendSourceShapeJson).
+std::string SourceShapeToJson(const naming::SourceShape& source,
+                              bool include_bfbs);
+
 std::string DescribeToJson(const Description& description);
 
 // The declared graph as the launcher hands it to a graph-reading node: a JSON

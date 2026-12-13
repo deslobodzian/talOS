@@ -15,6 +15,7 @@
 #include "talOS/configuration/config_parser.h"
 #include "talOS/events/simulated_event_loop.h"
 #include "talOS/introspection/describe.h"
+#include "talOS/introspection/names.h"
 #include "talOS/node/access.h"
 #include "talOS/node/allocation_probe.h"
 #include "talOS/node/internal.h"
@@ -263,6 +264,58 @@ TEST(NodeConfig, OptionalParamHandlesPresentAbsentAndTypeMismatch) {
   ExpectInvalidArgumentNaming(
       [&] { (void)node.optional_param<Doubles>("limits"); },
       {"planner", "'limits'", "[subsystems.planner]"});
+}
+
+// REQ-SAFE-14: an explicit Driver Station reader publishing on a remapped
+// subsystem's teleop target lane is refused even when that subsystem inherits
+// the default target policy from config.subsystems (absent from
+// config.subsystem_targets), including SHM-name-colliding spellings.
+TEST(NodeConfig, RemappedDefaultPolicySubsystemTeleopLaneRefused) {
+  config::RobotConfig cfg = config::ParseRobotConfigString(R"(
+[robot]
+period_us = 10000
+command_timeout_us = 100000
+
+[subsystems.lift.remap]
+"/lift/target/teleop" = "/custom/lift_drive"
+
+[subsystems.driver]
+)");
+  // Simulate a subsystem present in config.subsystems with default policy
+  // (inheriting config.targets) and no entry in config.subsystem_targets.
+  ASSERT_TRUE(cfg.subsystems.contains("lift"));
+  cfg.subsystem_targets.erase("lift");
+  ASSERT_FALSE(cfg.subsystem_targets.contains("lift"));
+
+  EXPECT_FALSE(detail::TeleopLaneReason(cfg, "/custom/lift_drive").empty());
+  EXPECT_FALSE(detail::TeleopLaneReason(cfg, "/custom.lift_drive").empty());
+  EXPECT_FALSE(detail::TeleopLaneReason(cfg, "//custom/lift_drive").empty());
+  EXPECT_TRUE(detail::TeleopLaneReason(cfg, "/lift/target/auto").empty());
+
+  const auto shared_cfg =
+      std::make_shared<const config::RobotConfig>(std::move(cfg));
+  for (const std::string_view topic :
+       {"/custom/lift_drive", "/custom.lift_drive", "//custom/lift_drive"}) {
+    SCOPED_TRACE(topic);
+    event::SimulationEnvironment env;
+    event::SimulatedEventLoop<> loop{env};
+    detail::LoopPortFor<event::SimulatedEventLoop<>> port{loop};
+    auto node = detail::NodeAccess::create(detail::NodeSetup{
+        .name = "driver",
+        .config_path = "inline.toml",
+        .config = shared_cfg,
+        .simulation = true,
+        .loop = &port,
+    });
+    const auto ds =
+        node->subscribe<Count>(introspect::naming::kDriverStationTopic);
+    const auto pub = node->publish<Count>(topic);
+    (void)ds;
+    (void)pub;
+    ExpectInvalidArgumentNaming(
+        [&] { detail::NodeAccess::start(*node); },
+        {"driver", "OperatorArming", "REQ-SAFE-14", "[subsystems.lift.remap]"});
+  }
 }
 
 }  // namespace

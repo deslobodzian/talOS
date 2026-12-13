@@ -691,23 +691,9 @@ std::string GraphToJson(uint64_t session_id, const std::string& config_path,
     const std::size_t source_count =
         node.answered ? node.declared.sources.size() : 0;
     for (std::size_t j = 0; j < source_count; ++j) {
-      const auto& source = node.declared.sources[j];
-      ss << (j ? ",\n        {" : "\n        {");
-      ss << "\"kind\": " << Quoted(event::to_string(source.kind));
-      ss << ", \"name\": " << Quoted(source.name);
-      ss << ", \"message_bytes\": " << source.message_bytes;
-      ss << ", \"external\": " << (source.external() ? "true" : "false");
-      ss << ", \"optional\": " << (source.optional() ? "true" : "false");
-      ss << ", \"observer\": " << (source.observer() ? "true" : "false");
-      if (source.kind != event::SourceKind::TIMER) {
-        // As describe writes them: the hash a hex string, not a double.
-        ss << ", \"schema\": " << Quoted(source.schema);
-        ss << ", \"schema_hash\": "
-           << Quoted(introspect::HexHash(source.schema_hash));
-        ss << ", \"alignment\": " << source.alignment;
-        ss << ", \"slots\": " << source.slots;
-      }
-      ss << "}";
+      ss << (j ? ",\n        " : "\n        ")
+         << introspect::SourceShapeToJson(node.declared.sources[j],
+                                          /*include_bfbs=*/false);
     }
     ss << (source_count == 0 ? "]\n" : "\n      ]\n");
     ss << "    }" << (i + 1 < described.size() ? "," : "") << "\n";

@@ -72,10 +72,8 @@ cc_library(
         "session_lock.h",
     ],
     implementation_deps = [
-        ":console_line",
         "//talOS/introspection:lock_file",
         "//talOS/memory:shared_memory",
-        "//talOS/process:signals_blocked",
         "@nlohmann_json//:json",
     ],
     visibility = ["//studio/review:__pkg__"],

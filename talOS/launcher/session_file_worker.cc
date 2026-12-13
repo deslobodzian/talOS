@@ -14,9 +14,15 @@
 
 namespace talos::launcher {
 
+namespace {
+// Session-wide coalescing slots beyond the per-member slots: kScheduleStart,
+// kLockRefresh, and kManifestWrite.
+constexpr std::size_t kSingletonSlots = 3;
+}  // namespace
+
 struct SessionFileWorker::State {
   // One slot per (kind, member): trims, then capped lines, then the
-  // schedule start, then the lock refresh.
+  // schedule start, the lock refresh, and the manifest write.
   struct Slot {
     Job job;
     SessionFileJob kind{SessionFileJob::kRestartTrim};
@@ -29,7 +35,7 @@ struct SessionFileWorker::State {
       : members{member_count},
         runner{std::move(job_runner)},
         wake{std::move(wake_loop)},
-        slots(2 * member_count + 2),
+        slots(2 * member_count + kSingletonSlots),
         ring(slots.size()) {}
 
   std::size_t SlotOf(SessionFileJob kind, std::size_t member) const {
@@ -45,6 +51,8 @@ struct SessionFileWorker::State {
         return 2 * members;
       case SessionFileJob::kLockRefresh:
         return 2 * members + 1;
+      case SessionFileJob::kManifestWrite:
+        return 2 * members + 2;
     }
     throw std::out_of_range{"unknown session file job"};
   }
