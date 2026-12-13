@@ -365,11 +365,11 @@ class ActuatorNodeFixture : public ::testing::Test {
   template <class DriveFn, class HoldFn, class NeutralFn>
   void CheckFaultNeutrality(std::string_view device, DriveFn&& drive,
                             HoldFn&& hold, NeutralFn&& neutral,
-                            bool reconnect = false) {
-    VerifyActuatorFaultNeutrality(hw, node_name, device,
-                                  std::forward<DriveFn>(drive),
-                                  std::forward<HoldFn>(hold),
-                                  std::forward<NeutralFn>(neutral), reconnect);
+                            bool reconnect_after = false) {
+    VerifyActuatorFaultNeutrality(
+        hw, node_name, device, std::forward<DriveFn>(drive),
+        std::forward<HoldFn>(hold), std::forward<NeutralFn>(neutral),
+        reconnect_after);
   }
   template <class WarmUpFn, class PostCheckFn>
   void CheckUpdateDoesNotAllocate(
