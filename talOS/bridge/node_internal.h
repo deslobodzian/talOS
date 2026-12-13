@@ -35,6 +35,7 @@
 #include "talOS/introspection/registry.h"
 #include "talOS/ipc/publisher.h"
 #include "talOS/ipc/subscriber.h"
+#include "talOS/protocol/socket_retry.h"
 #include "talOS/protocol/udp.h"
 #include "tuning/topics.h"
 #include "tuning/tuning_generated.h"
@@ -153,6 +154,14 @@ struct HardwareNode::Impl {
   void ReportLogFailure();
 
   // Gateway transport, clock probes & frame ingest (gateway_ingest.cc).
+  void SyncSocketCounters() {
+    socket_counters_.send_failures = socket_retry_.send_failures();
+    socket_counters_.last_send_error = socket_retry_.last_send_error();
+    socket_counters_.recv_failures = socket_retry_.recv_failures();
+    socket_counters_.last_recv_error = socket_retry_.last_recv_error();
+    socket_counters_.reopens = socket_retry_.reopens();
+    socket_counters_.reopen_attempts = socket_retry_.reopen_attempts();
+  }
   protocol::UdpStatus SendToGateway(protocol::FrameType type, uint64_t now_us,
                                     const void* payload,
                                     std::size_t payload_size);
@@ -257,15 +266,7 @@ struct HardwareNode::Impl {
   uint64_t max_wait_us_{kMaxWaitUs};
   Wakeups wakeups_{};
   SocketCounters socket_counters_{};
-
-  // Outage state: active from a permanent socket error (or unavailable pinned
-  // local_address at Open()) until an open socket both sends and receives a
-  // decodable gateway datagram.
-  bool socket_lost_{false};
-  bool outage_socket_sent_{false};
-  bool socket_never_opened_{false};
-  bool reopen_attempted_{false};
-  uint64_t last_reopen_us_{0};
+  protocol::SocketRetry socket_retry_;
 
   bool is_configured_{false};
   uint64_t last_boot_id_{0};

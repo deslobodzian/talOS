@@ -11,11 +11,11 @@
 // Off-loop diagnostics, phase timing, and REQ-RT-25 latency histograms for the
 // RoboRIO program (see README.md).
 //
-// The loop thread posts fixed-size LogEvents into a preallocated lock-free
-// queue (dropping when full, never blocking) and updates single-writer tick,
-// phase, and latency counters handed off lock-free via double-buffered
-// seqlocks/buffers. A nice-19 logger thread drains every 20 ms, coalescing to
-// <= 1 line/s per (kind, device) and emitting 1 s fault and 10 s phase/latency
+// The loop thread posts fixed-size LogEvents and periodic timing/phase/latency
+// window summaries into one preallocated lock-free MPMC queue (dropping events
+// when full, never blocking), accumulating tick stats in plain loop-thread
+// structs. A nice-19 logger thread drains every 20 ms, coalescing to <= 1
+// line/s per (kind, device) and emitting 1 s fault and 10 s phase/latency
 // summaries.
 namespace talos::rio {
 

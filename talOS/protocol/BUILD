@@ -17,7 +17,10 @@ cc_library(
 cc_library(
     name = "protocol",
     srcs = ["udp.cc"],
-    hdrs = ["udp.h"],
+    hdrs = [
+        "socket_retry.h",
+        "udp.h",
+    ],
     linkopts = select({
         "@platforms//os:windows": ["ws2_32.lib"],
         "//conditions:default": [],
@@ -41,6 +44,17 @@ cc_test(
     name = "udp_errors_test",
     size = "small",
     srcs = ["udp_errors_test.cc"],
+    deps = [
+        ":protocol",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "socket_retry_test",
+    size = "small",
+    srcs = ["socket_retry_test.cc"],
     deps = [
         ":protocol",
         "@googletest//:gtest",

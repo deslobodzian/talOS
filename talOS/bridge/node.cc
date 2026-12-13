@@ -62,6 +62,7 @@ bool copy_log_flags_for_test = true;
 // launcher lists it under.
 static_assert(std::string_view{kNodeName} ==
               introspect::naming::kHardwareBridgeNode);
+static_assert(HardwareNode::kReopenRetryUs == protocol::SocketRetry::kPeriodUs);
 
 HardwareNode::HardwareNode(config::RobotConfig robot_config,
                            std::string remote_ip, uint16_t remote_port,
@@ -253,9 +254,7 @@ bool HardwareNode::Open() {
     const bool address_absent = status == protocol::UdpStatus::kSocketError &&
                                 (err == EADDRNOTAVAIL || err == ENETUNREACH);
     if (local_pinned && address_absent) {
-      s.socket_lost_ = true;
-      s.socket_never_opened_ = true;
-      s.reopen_attempted_ = false;
+      s.socket_retry_.MarkDeferredOpen();
       std::fprintf(
           stderr,
           "hardware_node: local address %s:%u unavailable (%s, errno %d); "
@@ -282,7 +281,7 @@ bool HardwareNode::Open() {
     }
     return false;
   }
-  s.socket_never_opened_ = false;
+  s.socket_retry_.MarkOpen();
   OpenTopics();
   return true;
 }

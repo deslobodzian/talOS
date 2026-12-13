@@ -162,9 +162,15 @@ TEST(RioLog, LoopOverrunsAndLateTicksAreReportedOncePerSecond) {
   log.RecordTick(30'000, 1'000, 5'000);  // woke 25 ms late, 1 ms of work
   EXPECT_EQ(log.overrun_count(), 1u);
   EXPECT_EQ(log.late_tick_count(), 1u);
+  EXPECT_EQ(log.max_tick_us(), 12'000u);
+  EXPECT_EQ(log.max_interval_us(), 30'000u);
+  for (int i = 0; i < 90; ++i) log.RecordTick(5'000, 1'000, 5'000);
   log.Drain(500'000);
   EXPECT_TRUE(lines.empty()) << "a second summary within the same second";
+  for (int i = 0; i < 101; ++i) log.RecordTick(5'000, 1'000, 5'000);
   log.Drain(1'000'000);
+  EXPECT_EQ(log.max_tick_us(), 0u);
+  EXPECT_EQ(log.max_interval_us(), 0u);
   ASSERT_EQ(lines.size(), 1u);
   EXPECT_NE(lines[0].find("1 overruns"), std::string::npos) << lines[0];
   EXPECT_NE(lines[0].find("1 late ticks"), std::string::npos) << lines[0];
@@ -174,6 +180,7 @@ TEST(RioLog, LoopOverrunsAndLateTicksAreReportedOncePerSecond) {
 
   // The next window reports its own maxima, not the earlier ones.
   log.RecordTick(20'000, 6'000, 5'000);
+  for (int i = 0; i < 196; ++i) log.RecordTick(5'000, 1'000, 5'000);
   log.Drain(2'000'000);
   ASSERT_EQ(lines.size(), 2u);
   EXPECT_NE(lines[1].find("max work 6000 us, max interval 20000 us"),
@@ -187,29 +194,26 @@ TEST(RioLog, LoopOverrunsAndLateTicksAreReportedOncePerSecond) {
 // REQ-OPS-29
 TEST(RioLog, TickPhasesReportEachWindowsMeanAndMaxThenReset) {
   static_assert(RioLog::kPhaseWindowUs == 10'000'000);
+  constexpr uint64_t kHalfPhaseWindowUs = RioLog::kPhaseWindowUs / 2;
   using talos::rio::TickPhase;
   std::vector<std::string> lines;
   RioLog log{[&](std::string_view line) { lines.emplace_back(line); }};
-  log.Drain(0);  // starts the window clock
+  log.Drain(0);
 
   log.SetTickDevices(16, 4);
   log.AddPhase(TickPhase::kRefresh, 1'000);
   log.AddPhase(TickPhase::kControl, 3'000);
   log.AddPhase(TickPhase::kHealth, 500);
   log.AddPhase(TickPhase::kHealth, 500);  // phases add within a tick
-  log.RecordTick(0, 4'000, 5'000);
+  log.RecordTick(0, 4'000, kHalfPhaseWindowUs);
+  log.Drain(9'999'999);
+  EXPECT_TRUE(lines.empty());
+
   log.AddPhase(TickPhase::kRefresh, 2'000);
   log.AddPhase(TickPhase::kDevices, 7'000);
   log.AddPhase(TickPhase::kOther, 400);
-  log.RecordTick(5'000, 4'000, 5'000);
-
-  log.Drain(9'999'999);
-  log.Drain(RioLog::kPhaseWindowUs);  // asks the loop for the window
-  EXPECT_TRUE(lines.empty());
-  // The next tick hands it over and opens the next window.
-  log.AddPhase(TickPhase::kRefresh, 9'000);
-  log.RecordTick(5'000, 4'000, 5'000);
-  log.Drain(RioLog::kPhaseWindowUs + 20'000);
+  log.RecordTick(kHalfPhaseWindowUs, 4'000, kHalfPhaseWindowUs);
+  log.Drain(RioLog::kPhaseWindowUs);
   // The phase line, then the latency line beside it.
   ASSERT_EQ(lines.size(), 2u);
   for (const char* expected :
@@ -220,10 +224,10 @@ TEST(RioLog, TickPhasesReportEachWindowsMeanAndMaxThenReset) {
         << "expected \"" << expected << "\" in: " << lines[0];
   }
 
-  // The next window holds only the handover tick: nothing carried over.
-  log.Drain(2 * RioLog::kPhaseWindowUs + 20'000);
-  log.RecordTick(5'000, 4'000, 5'000);
-  log.Drain(2 * RioLog::kPhaseWindowUs + 40'000);
+  // The next window holds only its own tick: nothing carried over.
+  log.AddPhase(TickPhase::kRefresh, 9'000);
+  log.RecordTick(RioLog::kPhaseWindowUs, 4'000, RioLog::kPhaseWindowUs);
+  log.Drain(2 * RioLog::kPhaseWindowUs);
   ASSERT_EQ(lines.size(), 4u);
   for (const char* expected :
        {"refresh mean/max 9.0/9.0 us", "devices 0.0/0.0 us",
@@ -244,7 +248,7 @@ TEST(RioLog, TickPhasesSumToTheTicksWork) {
   using talos::rio::TickPhase;
   std::vector<std::string> lines;
   RioLog log{[&](std::string_view line) { lines.emplace_back(line); }};
-  log.Drain(0);  // starts the window clock
+  log.Drain(0);
 
   constexpr uint64_t kStartNs = 7'000'000'000;
   log.BeginTick(kStartNs);
@@ -256,10 +260,7 @@ TEST(RioLog, TickPhasesSumToTheTicksWork) {
   log.ClosePhase(TickPhase::kLoop, kStartNs + 9'700'000);
   log.RecordTick(0, 9'700, 5'000);
 
-  log.Drain(RioLog::kPhaseWindowUs);  // asks the loop for the window
-  log.BeginTick(kStartNs + 10'000'000);
-  log.RecordTick(10'000, 0, 5'000);  // hands it over
-  log.Drain(RioLog::kPhaseWindowUs + 20'000);
+  log.Flush(RioLog::kPhaseWindowUs);
   // Besides the loop timing line the overrun prints.
   const auto phases =
       std::find_if(lines.begin(), lines.end(), [](const std::string& line) {
@@ -305,25 +306,22 @@ std::vector<std::string> LatencyLines(const std::vector<std::string>& lines) {
 // Each 10 s window prints, per figure, the p50 and p99 of its samples to the
 // 100 us bucket (never above the max), the exact max and the count: here
 // accepted ages 99, 199, ..., 9999 us, one refused age past the 51.1 ms the
-// buckets cover, and a Driver Station age every fourth tick. A sample joins
-// the window of the tick that records it, as the tick's phases do, so the
-// handover tick's sample opens the next window, which holds nothing else.
+// buckets cover, and a Driver Station age every fourth tick. The next window
+// resets and holds only its own sample.
 // REQ-RT-25
 TEST(RioLog, LatencyReportsEachWindowsPercentilesMaxAndCountThenResets) {
   static_assert(RioLog::kPhaseWindowUs == 10'000'000);
+  constexpr uint64_t kTickUs = RioLog::kPhaseWindowUs / 100;
   std::vector<std::string> lines;
   RioLog log{[&](std::string_view line) { lines.emplace_back(line); }};
-  log.Drain(0);  // starts the window clock
+  log.Drain(0);
   for (uint64_t i = 1; i <= 100; ++i) {
     log.RecordCommandAge(i * 100 - 1, true);
     if (i % 4 == 0) log.RecordDriverStationAge(20'000 + i);
     if (i == 50) log.RecordCommandAge(60'123, false);
-    log.RecordTick(5'000, 1'000, 5'000);
+    log.RecordTick(kTickUs, 1'000, kTickUs);
   }
-  log.Drain(RioLog::kPhaseWindowUs);  // asks the loop for the window
-  log.RecordCommandAge(4'321, true);
-  log.RecordTick(5'000, 1'000, 5'000);  // hands it over
-  log.Drain(RioLog::kPhaseWindowUs + 20'000);
+  log.Drain(RioLog::kPhaseWindowUs);
   auto latency = LatencyLines(lines);
   ASSERT_EQ(latency.size(), 1u);
   EXPECT_EQ(latency[0],
@@ -331,9 +329,9 @@ TEST(RioLog, LatencyReportsEachWindowsPercentilesMaxAndCountThenResets) {
             "us over 100, refused 60123/60123/60123 us over 1; driver station "
             "refresh to send 20100/20100/20100 us over 25\n");
 
-  log.Drain(2 * RioLog::kPhaseWindowUs + 20'000);
-  log.RecordTick(5'000, 1'000, 5'000);
-  log.Drain(2 * RioLog::kPhaseWindowUs + 40'000);
+  log.RecordCommandAge(4'321, true);
+  log.RecordTick(RioLog::kPhaseWindowUs, 1'000, RioLog::kPhaseWindowUs);
+  log.Drain(2 * RioLog::kPhaseWindowUs);
   latency = LatencyLines(lines);
   ASSERT_EQ(latency.size(), 2u);
   EXPECT_EQ(latency[1],
@@ -355,10 +353,8 @@ TEST(RioLog, LatencyIgnoresAnAgeThatWrapped) {
   const uint64_t now_us = 1'000'000;
   log.RecordCommandAge(now_us - (now_us + 1), false);
   log.RecordDriverStationAge(now_us - (now_us + 5'000));
-  log.RecordTick(5'000, 1'000, 5'000);
+  log.RecordTick(RioLog::kPhaseWindowUs, 1'000, RioLog::kPhaseWindowUs);
   log.Drain(RioLog::kPhaseWindowUs);
-  log.RecordTick(5'000, 1'000, 5'000);
-  log.Drain(RioLog::kPhaseWindowUs + 20'000);
   const auto latency = LatencyLines(lines);
   ASSERT_EQ(latency.size(), 1u);
   EXPECT_NE(latency[0].find("refused -/-/- us over 0"), std::string::npos)
@@ -400,6 +396,7 @@ TEST(RioLog, LoopTimingCarriesWorstTicksOwnPhaseSplitAndResets) {
   log.AddPhase(TickPhase::kControl, 3'900'000);
   log.AddPhase(TickPhase::kLoop, 100'000);
   log.RecordTick(30'000, 4'000, 5'000);
+  for (int i = 0; i < 192; ++i) log.RecordTick(5'000, 1'000, 5'000);
 
   log.Drain(1'000'000);
   ASSERT_EQ(lines.size(), 1u);
@@ -418,6 +415,7 @@ TEST(RioLog, LoopTimingCarriesWorstTicksOwnPhaseSplitAndResets) {
   log.AddPhase(TickPhase::kControl, 5'500'000);
   log.AddPhase(TickPhase::kLoop, 400'000);
   log.RecordTick(5'000, 6'000, 5'000);
+  for (int i = 0; i < 199; ++i) log.RecordTick(5'000, 1'000, 5'000);
 
   log.Drain(2'000'000);
   ASSERT_EQ(lines.size(), 2u);

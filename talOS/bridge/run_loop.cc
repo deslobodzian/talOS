@@ -54,10 +54,9 @@ uint64_t HardwareNode::NextDutyUs(uint64_t now_us) const {
   // Clock probe: every kProbePeriodUs, replaced once more than ProbeRetryUs
   // goes unanswered. A closed socket's reopen stands in for it, and for the
   // command below: neither can go out before it.
-  const bool socket_closed = s.socket_lost_ && !s.peer_.IsOpen();
+  const bool socket_closed = s.socket_retry_.in_outage() && !s.peer_.IsOpen();
   if (socket_closed) {
-    due(s.reopen_attempted_ ? SaturatingAdd(s.last_reopen_us_, kReopenRetryUs)
-                            : now_us);
+    due(s.socket_retry_.NextAttemptUs(now_us));
   } else if (!s.probe_waiting_) {
     due(s.last_probe_send_us_ == 0
             ? now_us
@@ -175,7 +174,7 @@ bool HardwareNode::OpenWaits() {
     s.poller_.emplace();
     if (s.peer_.NativeFd() >= 0) {
       s.poller_->add_fd(s.peer_.NativeFd());
-    } else if (!s.socket_lost_) {
+    } else if (!s.socket_retry_.in_outage()) {
       throw std::runtime_error("the UDP socket has no fd");
     }
     if (!s.wake_wait_.open(*s.poller_, "hardware_node: cannot wait for input",

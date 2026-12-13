@@ -98,62 +98,57 @@ protocol::UdpStatus HardwareNode::Impl::SendToGateway(
   const protocol::UdpStatus status =
       error != 0 ? protocol::UdpStatus::kSocketError
                  : peer_.SendFrame(type, 0, now_us, payload, payload_size);
-  if (status == protocol::UdpStatus::kOk) {
-    // Half of what ends an outage; a datagram from the gateway is the other.
-    if (socket_lost_) outage_socket_sent_ = true;
-    return status;
+  if (status == protocol::UdpStatus::kSocketError && error == 0) {
+    error = peer_.stats().last_send_error;
   }
-  if (status != protocol::UdpStatus::kSocketError) return status;
-  if (error == 0) error = peer_.stats().last_send_error;
-  ++socket_counters_.send_failures;
-  socket_counters_.last_send_error = error;
-  if (!protocol::SendErrorNeedsNewSocket(error)) return status;
-  if (poller_) poller_->remove_fd(peer_.NativeFd());
-  peer_.Close();
-  if (!socket_lost_) {
-    socket_lost_ = true;
-    std::fprintf(stderr,
-                 "hardware_node: the UDP socket to the gateway cannot send "
-                 "(%s); replacing it, nothing is sent until then\n",
-                 std::strerror(error));
-  }
+  socket_retry_.ObserveSend(now_us, status, error, [&](bool first_loss) {
+    if (poller_ && peer_.NativeFd() >= 0) {
+      poller_->remove_fd(peer_.NativeFd());
+    }
+    peer_.Close();
+    if (first_loss) {
+      std::fprintf(stderr,
+                   "hardware_node: the UDP socket to the gateway cannot send "
+                   "(%s); replacing it, nothing is sent until then\n",
+                   std::strerror(error));
+    }
+  });
+  SyncSocketCounters();
   return status;
 }
 
 void HardwareNode::Impl::ReopenSocket(HardwareNode& node, uint64_t now_us) {
-  if (peer_.IsOpen() || !socket_lost_) return;
-  if (reopen_attempted_ && ElapsedUs(now_us, last_reopen_us_) < kReopenRetryUs)
-    return;
-  reopen_attempted_ = true;
-  last_reopen_us_ = now_us;
-  ++socket_counters_.reopen_attempts;
+  if (peer_.IsOpen() || !socket_retry_.in_outage()) return;
   const char* const bind_ip =
       local_ip_.empty() ? kDefaultBindIp.data() : local_ip_.c_str();
   // A failure (address still absent, port taken meanwhile, out of descriptors)
   // is retried kReopenRetryUs later.
-  const protocol::UdpStatus status =
-      socket_never_opened_
-          ? peer_.Open(bind_ip, local_port_, remote_ip_.c_str(), remote_port_)
-          : peer_.Reopen();
-  if (status != protocol::UdpStatus::kOk) return;
-  // The outage goes on until this socket has both sent and heard the gateway.
-  outage_socket_sent_ = false;
-  if (socket_never_opened_) {
-    socket_never_opened_ = false;
+  const auto event = socket_retry_.Poll(
+      now_us,
+      [&] {
+        const protocol::UdpStatus status =
+            socket_retry_.replacing()
+                ? peer_.Reopen()
+                : peer_.Open(bind_ip, local_port_, remote_ip_.c_str(),
+                             remote_port_);
+        return status == protocol::UdpStatus::kOk;
+      },
+      [&] {
+        if (!poller_) return;
+        try {
+          if (peer_.NativeFd() < 0) {
+            throw std::runtime_error("the UDP socket has no fd");
+          }
+          poller_->add_fd(peer_.NativeFd());
+        } catch (const std::exception& e) {
+          FallBackToPolling(node, e.what());
+        }
+      });
+  SyncSocketCounters();
+  if (event == protocol::SocketRetry::Event::kOpened) {
     std::fprintf(stderr, "hardware_node: UDP socket %s:%u -> %s:%u open\n",
                  bind_ip, static_cast<unsigned>(local_port_),
                  remote_ip_.c_str(), static_cast<unsigned>(remote_port_));
-  } else {
-    ++socket_counters_.reopens;
-  }
-  if (!poller_) return;
-  try {
-    if (peer_.NativeFd() < 0) {
-      throw std::runtime_error("the UDP socket has no fd");
-    }
-    poller_->add_fd(peer_.NativeFd());
-  } catch (const std::exception& e) {
-    FallBackToPolling(node, e.what());
   }
 }
 
@@ -215,21 +210,23 @@ void HardwareNode::Impl::ReceiveGatewayDatagrams(HardwareNode& node,
     }
     if (status == protocol::UdpStatus::kSocketError) {
       if (recv_error == 0) recv_error = peer_.stats().last_recv_error;
-      ++socket_counters_.recv_failures;
-      socket_counters_.last_recv_error = recv_error;
-      if (protocol::ReceiveErrorNeedsNewSocket(recv_error)) {
-        if (poller_ && peer_.NativeFd() >= 0) {
-          poller_->remove_fd(peer_.NativeFd());
-        }
-        peer_.Close();
-        if (!socket_lost_) {
-          socket_lost_ = true;
-          std::fprintf(stderr,
-                       "hardware_node: the UDP socket to the gateway cannot "
-                       "receive (%s); replacing it, nothing is sent until "
-                       "then\n",
-                       std::strerror(recv_error));
-        }
+      const bool lost =
+          socket_retry_.ReceiveFailed(now_us, recv_error, [&](bool first_loss) {
+            if (poller_ && peer_.NativeFd() >= 0) {
+              poller_->remove_fd(peer_.NativeFd());
+            }
+            peer_.Close();
+            if (first_loss) {
+              std::fprintf(
+                  stderr,
+                  "hardware_node: the UDP socket to the gateway cannot "
+                  "receive (%s); replacing it, nothing is sent until "
+                  "then\n",
+                  std::strerror(recv_error));
+            }
+          });
+      SyncSocketCounters();
+      if (lost) {
         hit_receive_cap = false;
         break;
       }
@@ -253,17 +250,15 @@ void HardwareNode::Impl::ReceiveGatewayDatagrams(HardwareNode& node,
       continue;
     }
     if (status != protocol::UdpStatus::kOk) continue;
-    if (socket_lost_ && outage_socket_sent_) {
+    if (socket_retry_.ReceiveSucceeded()) {
       // The socket has sent and heard the gateway: the outage ends, and the
       // next loss gets its first reopen attempt at once. Not on a send
       // alone: a route that fails each receive after a successful send
       // (ICMP net unreachable) would then be reopened on every send.
-      socket_lost_ = false;
-      reopen_attempted_ = false;
       std::fprintf(stderr,
                    "hardware_node: the UDP socket to the gateway works again "
                    "(%llu reopened so far)\n",
-                   static_cast<unsigned long long>(socket_counters_.reopens));
+                   static_cast<unsigned long long>(socket_retry_.reopens()));
     }
     version_mismatch_logged_ = false;
     last_version_mismatch_us_.reset();
