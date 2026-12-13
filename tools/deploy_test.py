@@ -10,6 +10,7 @@ manifest the bundle's launcher refuses, and its warm-up runs no member of it.
 
 import json
 import os
+import plistlib
 import shlex
 import shutil
 import stat
@@ -404,6 +405,34 @@ exit 1
         self.assertEqual(
             calls, ["bootout", "print", "print", "print", "bootstrap"]
         )
+
+    # REQ-OPS-06, REQ-OPS-56: macOS LaunchDaemon plist matches systemd restart
+    # interval (ThrottleInterval=2) and raises FD limits (NumberOfFiles=4096).
+    def test_macos_enable_boot_plist_throttle_interval_and_fd_limits(self):
+        prefix = os.path.join(self.tmp, "darwin_plist_prefix")
+        env, _, _ = self._make_enable_boot_env("Darwin_plist")
+        real_uname = shutil.which("uname")
+        put(
+            os.path.join(self.tmp, "stub_bin_Darwin_plist", "uname"),
+            '#!/bin/sh\nif [ "$1" = -s ]; then echo Darwin; exit 0; fi\n'
+            f'exec {shlex.quote(real_uname)} "$@"\n',
+            0o755,
+        )
+        proc = self.run_deploy(
+            "enable-boot", "--dry-run", "--prefix", prefix, "--user", "robot",
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        out = proc.stdout
+        plist = plistlib.loads(
+            out[out.index("<?xml"):out.index("</plist>") + len("</plist>")].encode("utf-8")
+        )
+        self.assertEqual(plist["Label"], "org.talos.robot")
+        self.assertEqual(plist["ThrottleInterval"], 2)
+        self.assertEqual(plist["ProcessType"], "Interactive")
+        self.assertEqual(plist["ExitTimeOut"], 90)
+        self.assertEqual(plist["SoftResourceLimits"]["NumberOfFiles"], 4096)
+        self.assertEqual(plist["HardResourceLimits"]["NumberOfFiles"], 4096)
 
     # REQ-OPS-50, REQ-OPS-47: a bundle whose manifest the launcher's --bundle
     # refuses (no manifest, no string config_path, a path that is absolute

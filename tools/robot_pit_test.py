@@ -14,16 +14,20 @@ Verifies:
 """
 
 import http.server
+import io
 import json
 import os
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 from python.runfiles import runfiles
+from tools import robot as robot_main
 from tools.robot_cli import diagnose as robot_diagnose
 from tools.sharded_test_loader import bazel_test_loader
 
@@ -442,6 +446,81 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
         ext_tool = os.path.join(repo_standalone, "bazel-bin", "external", "talos+", "talOS", "launcher", "log_dump")
         put(ext_tool, "#!/bin/sh\nexit 0\n", 0o755)
         self.assertEqual(robot_diagnose.resolve_launcher_tool("log_dump", repo_standalone, []), ext_tool)
+
+    # REQ-OPS-56: local `robot diagnose` with no explicit path falls back to the
+    # newest session under /tmp/talos_logs when ./latest and TALOS_LOG_DIR are
+    # absent, and resolve_launcher_tool locates bundled runfiles binaries.
+    def test_diagnose_local_tmp_talos_logs_fallback_and_runfiles_resolution(self):
+        sec = 1_000_000_000
+        repo = self._make_repo(in_talos=True)
+        empty_cwd = os.path.join(self.tmp, "diag_empty_cwd")
+        fake_tmp_logs = os.path.join(self.tmp, "fake_tmp_talos_logs")
+        os.makedirs(empty_cwd)
+        self._write_session(
+            fake_tmp_logs, "sim_old", 1_700_000_100 * sec,
+            nodes=[{"name": "drivetrain", "exit_code": 0, "restart_count": 0, "runs": [{"reason": "stop"}]}],
+        )
+        self._write_session(
+            fake_tmp_logs, "sim_newest", 1_700_000_500 * sec,
+            nodes=[{"name": "shooter", "exit_code": 1, "restart_count": 1, "runs": [{"reason": "crash"}]}],
+            files={"shooter.log": "crash in sim_newest\n"},
+        )
+
+        # Mock runfiles to verify Bzlmod canonical repository (`talos+`) lookup.
+        rf_tool_dir = os.path.join(self.tmp, "rf_tools")
+        rf_sr = os.path.join(rf_tool_dir, "session_report")
+        rf_ld = os.path.join(rf_tool_dir, "log_dump")
+        put(rf_sr, '#!/bin/sh\necho \'{"verdicts":[],"alerts":{}}\'\n', 0o755)
+        put(rf_ld, '#!/bin/sh\necho "/hw/state: 10 records"\n', 0o755)
+
+        class FakeRunfiles:
+            def CurrentRepository(self):
+                return "talos+"
+
+            def Rlocation(self, path, source_repo=""):
+                if path == "talos+/talOS/launcher/session_report":
+                    return rf_sr
+                if path == "talos+/talOS/launcher/log_dump":
+                    return rf_ld
+                return None
+
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("TALOS_LOG_DIR", "TALOS_SESSION_REPORT", "TALOS_LOG_DUMP")
+        }
+        clean_env["BUILD_WORKING_DIRECTORY"] = empty_cwd
+        clean_env["NO_COLOR"] = "1"
+
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, clean_env, clear=True), \
+             mock.patch.object(robot_diagnose, "DEFAULT_LOCAL_LOG_DIR", fake_tmp_logs), \
+             mock.patch.object(runfiles, "Create", return_value=FakeRunfiles()), \
+             mock.patch.object(sys, "stdout", buf):
+            self.assertEqual(
+                robot_diagnose.resolve_launcher_tool("session_report", repo, []),
+                rf_sr,
+            )
+            self.assertEqual(
+                robot_diagnose.resolve_launcher_tool("log_dump", repo, []),
+                rf_ld,
+            )
+            rc = robot_main.main(["--repo", repo, "diagnose"])
+        out = buf.getvalue()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("sim_newest", out)
+        self.assertIn("crash in sim_newest", out)
+        self.assertIn("/hw/state: 10 records", out)
+        self.assertNotIn("sim_old", out)
+
+        # When neither ./latest, TALOS_LOG_DIR, nor /tmp/talos_logs has sessions, fail closed.
+        missing_tmp_logs = os.path.join(self.tmp, "missing_talos_logs")
+        err_buf = io.StringIO()
+        with mock.patch.dict(os.environ, clean_env, clear=True), \
+             mock.patch.object(robot_diagnose, "DEFAULT_LOCAL_LOG_DIR", missing_tmp_logs), \
+             mock.patch.object(sys, "stderr", err_buf):
+            rc_missing = robot_main.main(["--repo", repo, "diagnose"])
+        self.assertEqual(rc_missing, 1)
+        self.assertIn("no session directory given", err_buf.getvalue())
 
     # REQ-OPS-56: deploy --rio enforces the enabled-robot safety gate and selects
     # //controller_processor/rio:gradlew inside talOS vs @talos//... in standalone repos.

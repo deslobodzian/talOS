@@ -14,7 +14,8 @@ Modules (acyclic bottom-up dependency order):
   hardening apply, offline `--nofetch` proof, transactional static Ethernet).
 - deploy: `deploy` verb (RoboRIO `--rio` and main-processor push/remote-build
   with pre-flight, post-build, and atomic in-sudo enabled-robot gates).
-- ops: `status`, `check`, `rollback`, `logs`, `fetch`, and `clean` verbs.
+- ops: `status`, `check`, `rollback`, `logs`, `fetch`, `clean`, `sim`, and
+  `review` verbs.
 - diagnose: `diagnose` verb (1-command pit triage over fetched or local sessions).
 
 Zero third-party dependencies (Python 3.9+ stdlib only, optional Bazel runfiles).

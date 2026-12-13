@@ -1,6 +1,7 @@
 """Loopback HTTP + real RTMS integration tests for studio_bridge disabled-only
 writes (REQ-SAFE-35, REQ-SAFE-49)."""
 
+from _posixshmem import shm_unlink
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,50 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bridge_client import bridge_binaries, http_json, http_request, running_bridge, stop
+
+REGISTRY_TOPIC = "/talos_registry.6"
+DISABLED_WRITES_TOPICS = (
+    "/hw/state",
+    "/hw/state/driver_station",
+    "/talos/status/tuning",
+    "/autonomous/state",
+    "/autonomous/command/select",
+    "/talos/command/tuning",
+    "/talos/command/param",
+)
+
+try:
+    from talOS.memory.shm_name import shm_name as _shm_name
+except ModuleNotFoundError:
+    def _shm_name(topic, namespace):
+        """Matches talos::ShmObjectName (talOS/memory/shared_memory_ptr.h)."""
+        if topic.startswith("/~"):
+            return topic
+        mapped = "/" + topic.lstrip("/").replace("/", ".")
+        if not namespace:
+            return mapped
+        value = 0xCBF29CE484222325
+        for byte in namespace.encode() + b"\0" + mapped.encode():
+            value = ((value ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+        return f"/~{value:016x}"
+
+
+def _unlink_shm(topic, namespace):
+    try:
+        shm_unlink(_shm_name(topic, namespace))
+    except FileNotFoundError:
+        pass
+
+
+def _isolated_env(test_case, prefix, topics):
+    run_id = secrets.token_hex(6)
+    namespace = f"{prefix}_{run_id}"
+    telemetry_topic = f"/test/{prefix}/tlm_{run_id}"
+    for topic in (telemetry_topic, REGISTRY_TOPIC, *topics):
+        test_case.addCleanup(_unlink_shm, topic, namespace)
+    env = dict(os.environ)
+    env["TALOS_SHM_NAMESPACE"] = namespace
+    return env, telemetry_topic
 
 ROBOT_TOML_TEMPLATE = """\
 # Integration test robot comment
@@ -164,11 +209,9 @@ class DisabledWritesIntegrationTest(unittest.TestCase):
             webroot.mkdir()
             cfg.write_text(ROBOT_TOML_TEMPLATE, encoding="utf-8")
 
-            env = dict(os.environ)
-            run_id = secrets.token_hex(6)
-            env["TALOS_SHM_NAMESPACE"] = f"ro_{run_id}"
+            env, telemetry_topic = _isolated_env(self, "ro", ())
             with running_bridge(
-                f"/test/ro/tlm_{run_id}", webroot, "--config", cfg, env=env
+                telemetry_topic, webroot, "--config", cfg, env=env
             ) as (_, port, _):
                 for path in ("/api/capabilities", "/api/auto", "/api/tuning"):
                     status, _, doc = http_json(port, "GET", path, timeout=10)
@@ -203,13 +246,11 @@ class DisabledWritesIntegrationTest(unittest.TestCase):
             webroot.mkdir()
             cfg.write_text(ROBOT_TOML_TEMPLATE, encoding="utf-8")
 
-            env = dict(os.environ)
-            run_id = secrets.token_hex(6)
-            env["TALOS_SHM_NAMESPACE"] = f"dw_{run_id}"
+            env, telemetry_topic = _isolated_env(self, "dw", DISABLED_WRITES_TOPICS)
             try:
                 peer = RtmsPeer(binaries / "disabled_writes_rtms_peer", env)
                 with running_bridge(
-                    f"/test/dw/tlm_{run_id}",
+                    telemetry_topic,
                     webroot,
                     "--config", cfg,
                     "--allow-disabled-writes",
@@ -460,13 +501,11 @@ class DisabledWritesIntegrationTest(unittest.TestCase):
             webroot.mkdir()
             cfg.write_text(ROBOT_TOML_TEMPLATE, encoding="utf-8")
 
-            env = dict(os.environ)
-            run_id = secrets.token_hex(6)
-            env["TALOS_SHM_NAMESPACE"] = f"dw501_{run_id}"
+            env, telemetry_topic = _isolated_env(self, "dw501", DISABLED_WRITES_TOPICS)
             try:
                 peer = RtmsPeer(binaries / "disabled_writes_rtms_peer", env)
                 with running_bridge(
-                    f"/test/dw501/tlm_{run_id}",
+                    telemetry_topic,
                     webroot,
                     "--config", cfg,
                     "--allow-disabled-writes",

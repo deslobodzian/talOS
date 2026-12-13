@@ -1402,6 +1402,8 @@ py_binary(
         "clang18.sh",
         "deploy.sh",
         "setup.sh",
+        "//talOS/launcher:log_dump",
+        "//talOS/launcher:session_report",
     ],
     visibility = ["//visibility:public"],
     deps = [

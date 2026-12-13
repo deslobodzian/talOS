@@ -1,10 +1,11 @@
-"""Operational verbs: `status`, `check`, `rollback`, `logs`, `fetch`, `clean`.
+"""Operational and local dev verbs: `status`, `check`, `rollback`, `logs`, `fetch`, `clean`, `sim`, `review`.
 
 Strictly Python 3.9+ stdlib syntax.
 """
 
 import argparse
 import os
+import subprocess
 import sys
 from typing import Any, Dict, List
 
@@ -17,6 +18,8 @@ LOGS_TIMEOUT_S = 60.0
 BYTES_PER_MIB = 1024.0 * 1024.0
 REV_DISPLAY_LEN = 12
 SHA_DISPLAY_LEN = 16
+DEFAULT_LOCAL_LOG_DIR = "/tmp/talos_logs"
+DEFAULT_REVIEW_PORT = 5805
 
 
 def cmd_status(args: argparse.Namespace, repo_dir: str) -> int:
@@ -390,3 +393,65 @@ def cmd_clean(args: argparse.Namespace, repo_dir: str) -> int:
             f"logs preserved at {res.get('logs_preserved')}"
         )
         return 0
+
+
+def cmd_sim(args: argparse.Namespace, repo_dir: str) -> int:
+    repo_abs = os.path.realpath(repo_dir)
+    siblings = workspace.discover_sibling_deps(repo_abs)
+    headless = bool(getattr(args, "headless", False))
+    no_studio = bool(getattr(args, "no_studio", False))
+    if not headless and not no_studio:
+        workspace._ensure_studio_web_built(repo_abs, siblings, no_studio=False)
+
+    extra = list(getattr(args, "extra_args", []) or [])
+    if extra and extra[0] == "--":
+        extra = extra[1:]
+
+    sim_args: List[str] = []
+    if not headless:
+        if "--start-studio-bridge" not in extra:
+            sim_args.append("--start-studio-bridge")
+        config.say(
+            f"Studio: http://localhost:{config.DEFAULT_STUDIO_PORT} "
+            f"(driver view: http://localhost:{config.DEFAULT_STUDIO_PORT}/drive)"
+        )
+    sim_args.extend(extra)
+
+    cmd = ["bazel", "run", "//:sim"]
+    if sim_args:
+        cmd.append("--")
+        cmd.extend(sim_args)
+    p = subprocess.run(cmd, cwd=repo_abs)
+    return p.returncode
+
+
+def cmd_review(args: argparse.Namespace, repo_dir: str) -> int:
+    port = getattr(args, "port", None)
+    if port is not None:
+        if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= config.MAX_TCP_PORT):
+            raise ValueError(f"invalid --port {port!r}: must be an integer in [1, {config.MAX_TCP_PORT}]")
+
+    repo_abs = os.path.realpath(repo_dir)
+    siblings = workspace.discover_sibling_deps(repo_abs)
+    talos_dir = workspace._find_talos_dir(repo_abs, siblings)
+    if not talos_dir:
+        raise RuntimeError(
+            "could not locate local talOS checkout containing //studio/review:studio_review"
+        )
+
+    base_cwd = os.environ.get("BUILD_WORKING_DIRECTORY") or os.getcwd()
+    raw_dir = getattr(args, "dir", None)
+    if raw_dir:
+        library_dir = raw_dir if os.path.isabs(raw_dir) else os.path.normpath(os.path.join(base_cwd, raw_dir))
+    else:
+        local_logs = os.path.normpath(os.path.join(base_cwd, "logs"))
+        library_dir = local_logs if os.path.isdir(local_logs) else DEFAULT_LOCAL_LOG_DIR
+    library_dir = os.path.abspath(library_dir)
+
+    cmd = ["bazel", "run", "//studio/review:studio_review", "--", "--library", library_dir]
+    if port is not None:
+        cmd.extend(["--port", str(port)])
+    display_port = port if port is not None else DEFAULT_REVIEW_PORT
+    config.say(f"Studio review: http://localhost:{display_port} (library: {library_dir})")
+    p = subprocess.run(cmd, cwd=talos_dir)
+    return p.returncode

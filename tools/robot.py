@@ -16,6 +16,8 @@ Verbs:
   fetch <dest> [h]   Fetch remote session directories (--latest, --last N)
   diagnose [dir]     One-command pit triage (nodes, alerts, gaps, crash logs)
   clean [host]       Show sizes and prune old bundles (via deploy.sh) & build caches
+  sim [args...]      Run //:sim locally (with Studio unless --headless)
+  review [dir]       Open Studio review over recorded sessions (./logs or /tmp/talos_logs)
 
 Implementation is organized into cohesive, acyclic modules under
 `tools/robot_cli/`:
@@ -24,7 +26,7 @@ Implementation is organized into cohesive, acyclic modules under
 - `workspace.py`: sibling deps, git clean check, Mach-O/ELF check, rsync, SSH config.
 - `provision.py`: `provision` verb.
 - `deploy.py`: `deploy` verb (`--rio` and main-processor push/remote-build).
-- `ops.py`: `status`, `check`, `rollback`, `logs`, `fetch`, and `clean` verbs.
+- `ops.py`: `status`, `check`, `rollback`, `logs`, `fetch`, `clean`, `sim`, and `review` verbs.
 - `diagnose.py`: `diagnose` verb.
 
 Zero third-party dependencies (stdlib only; hermetic Python 3.11 under Bazel,
@@ -54,7 +56,7 @@ from tools.robot_cli import (
 )
 
 
-# --- CLI parser (8 verbs, <= 6 primary override flags each) ------------------
+# --- CLI parser --------------------------------------------------------------
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="robot", description="Universal talOS provisioning and deployment front door")
@@ -153,12 +155,55 @@ def build_parser() -> argparse.ArgumentParser:
     p_clean.add_argument("--yes", action="store_true")
     p_clean.add_argument("--dry-run", action="store_true")
 
+    p_sim = sub.add_parser("sim", help="Run //:sim locally (builds Studio web_dist and starts bridge unless --headless)")
+    p_sim.add_argument("--headless", action="store_true", help="Omit --start-studio-bridge and skip Studio web build")
+    p_sim.add_argument("--no-studio", action="store_true", help="Skip rebuilding //studio:web_dist")
+    p_sim.add_argument("extra_args", nargs=argparse.REMAINDER, help="Extra arguments forwarded to //:sim")
+
+    p_rev = sub.add_parser("review", help="Open Studio review over recorded session logs")
+    p_rev.add_argument("dir", nargs="?", default=None, help="Session log library directory (default: ./logs or /tmp/talos_logs)")
+    p_rev.add_argument("--port", type=int, default=None, help="HTTP port for studio_review (default: 5805)")
+
     return p
+
+
+def _parse_args(parser: argparse.ArgumentParser, argv: Optional[List[str]]) -> argparse.Namespace:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    idx = 0
+    while idx < len(raw):
+        tok = raw[idx]
+        if tok == "--repo":
+            idx += 2
+            continue
+        if tok.startswith("--repo="):
+            idx += 1
+            continue
+        break
+    if idx < len(raw) and raw[idx] == "sim":
+        # Parse robot sim's own flags before `--`, preserving all forwarded
+        # //:sim arguments (including leading `--flags`) in exact order.
+        prefix = raw[:idx + 1]
+        sim_flags: List[str] = []
+        extra: List[str] = []
+        after_sep = False
+        for tok in raw[idx + 1:]:
+            if after_sep:
+                extra.append(tok)
+            elif tok == "--":
+                after_sep = True
+            elif tok in ("--headless", "--no-studio", "-h", "--help"):
+                sim_flags.append(tok)
+            else:
+                extra.append(tok)
+        args = parser.parse_args(prefix + sim_flags)
+        args.extra_args = extra
+        return args
+    return parser.parse_args(raw)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = _parse_args(parser, argv)
     repo_dir = args.repo or os.environ.get("BUILD_WORKSPACE_DIRECTORY") or os.getcwd()
     handlers = {
         "provision": _provision.cmd_provision,
@@ -170,6 +215,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         "fetch": _ops.cmd_fetch,
         "diagnose": _diagnose.cmd_diagnose,
         "clean": _ops.cmd_clean,
+        "sim": _ops.cmd_sim,
+        "review": _ops.cmd_review,
     }
     try:
         return handlers[args.verb](args, repo_dir)

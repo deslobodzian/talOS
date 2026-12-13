@@ -11,6 +11,7 @@ status protocol-mismatch reporting, logs, fetch, and clean.
 import ast
 import getpass
 import http.server
+import io
 import json
 import os
 import platform
@@ -25,9 +26,11 @@ import unittest
 from unittest import mock
 
 from python.runfiles import runfiles
+from tools import robot as robot_main
 from tools.remote_agent_lib import common as ra_common
 from tools.robot_cli import (
     config as robot_config,
+    ops as robot_ops,
     transport as robot_transport,
     workspace as robot_workspace,
 )
@@ -1062,6 +1065,130 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
         st = self.run_cli(h, repo, "status")
         self.assertEqual(st.returncode, 0, st.stdout + st.stderr)
         self.assertFalse(os.path.exists(marker), "rogue json.py/subprocess.py hijacked CLI remote python3")
+
+    # REQ-OPS-56: _ensure_studio_web_built always invokes bazel build //studio:web_dist
+    # even when index.html already exists (so a talos pin bump never ships stale pages).
+    def test_ensure_studio_web_built_rebuilds_even_when_index_html_exists(self):
+        repo, root = self._make_repo(layout="siblings")
+        talos_dir = os.path.realpath(os.path.join(root, "talos"))
+        stale_index = os.path.join(talos_dir, "bazel-bin", "studio", "dist", "index.html")
+        write_tree(os.path.dirname(stale_index), {"index.html": "<html>stale</html>\n"})
+        self.assertTrue(os.path.isfile(stale_index))
+
+        siblings = robot_workspace.discover_sibling_deps(os.path.realpath(repo))
+        calls = []
+
+        def fake_run(cmd, cwd=None, **_kwargs):
+            calls.append((cmd, os.path.realpath(cwd) if cwd else None))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch.object(robot_workspace.subprocess, "run", side_effect=fake_run):
+            robot_workspace._ensure_studio_web_built(os.path.realpath(repo), siblings, no_studio=False)
+            robot_workspace._ensure_studio_web_built(os.path.realpath(repo), siblings, no_studio=True)
+
+        self.assertEqual(calls, [(["bazel", "build", "//studio:web_dist"], talos_dir)])
+
+    # REQ-OPS-56: ./robot sim and ./robot review dispatch cleanly via mocked subprocess.run.
+    def test_sim_and_review_verbs(self):
+        repo, root = self._make_repo(layout="siblings")
+        repo_abs = os.path.realpath(repo)
+        talos_dir = os.path.realpath(os.path.join(root, "talos"))
+
+        # 1. Default `sim`: builds //studio:web_dist, runs //:sim -- --start-studio-bridge,
+        #    forwards extra args, and prints Studio URL hints.
+        calls = []
+
+        def fake_run(cmd, cwd=None, **_kwargs):
+            calls.append((list(cmd), os.path.realpath(cwd) if cwd else None))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        buf = io.StringIO()
+        with mock.patch.object(robot_workspace.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(robot_ops.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(sys, "stdout", buf):
+            rc = robot_main.main(["--repo", repo, "sim", "--duration-s", "10"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, [
+            (["bazel", "build", "//studio:web_dist"], talos_dir),
+            (["bazel", "run", "//:sim", "--", "--start-studio-bridge", "--duration-s", "10"], repo_abs),
+        ])
+        self.assertIn("http://localhost:5800", buf.getvalue())
+        self.assertIn("/drive", buf.getvalue())
+
+        # 2. `sim --no-studio`: skips //studio:web_dist but still starts studio bridge.
+        calls.clear()
+        with mock.patch.object(robot_workspace.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(robot_ops.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(sys, "stdout", io.StringIO()):
+            rc = robot_main.main(["--repo", repo, "sim", "--no-studio", "--", "--physics"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, [
+            (["bazel", "run", "//:sim", "--", "--start-studio-bridge", "--physics"], repo_abs),
+        ])
+
+        # 3. `sim --headless`: skips //studio:web_dist and omits --start-studio-bridge.
+        calls.clear()
+        buf_hd = io.StringIO()
+        with mock.patch.object(robot_workspace.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(robot_ops.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(sys, "stdout", buf_hd):
+            rc = robot_main.main(["--repo", repo, "sim", "--headless", "--duration-s", "5"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, [
+            (["bazel", "run", "//:sim", "--", "--duration-s", "5"], repo_abs),
+        ])
+        self.assertNotIn("http://localhost:5800", buf_hd.getvalue())
+
+        # 4. `review`: defaults to ./logs when present, else /tmp/talos_logs; supports explicit dir & --port.
+        cwd_with_logs = os.path.join(self.tmp, "rev_with_logs")
+        cwd_no_logs = os.path.join(self.tmp, "rev_no_logs")
+        os.makedirs(os.path.join(cwd_with_logs, "logs"))
+        os.makedirs(cwd_no_logs)
+
+        calls.clear()
+        with mock.patch.dict(os.environ, {"BUILD_WORKING_DIRECTORY": cwd_with_logs}, clear=False), \
+             mock.patch.object(robot_ops.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(sys, "stdout", io.StringIO()):
+            rc = robot_main.main(["--repo", repo, "review"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, [(
+            ["bazel", "run", "//studio/review:studio_review", "--",
+             "--library", os.path.abspath(os.path.join(cwd_with_logs, "logs"))],
+            talos_dir,
+        )])
+
+        calls.clear()
+        with mock.patch.dict(os.environ, {"BUILD_WORKING_DIRECTORY": cwd_no_logs}, clear=False), \
+             mock.patch.object(robot_ops.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(sys, "stdout", io.StringIO()):
+            rc = robot_main.main(["--repo", repo, "review", "--port", "5900"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, [(
+            ["bazel", "run", "//studio/review:studio_review", "--",
+             "--library", "/tmp/talos_logs", "--port", "5900"],
+            talos_dir,
+        )])
+
+        calls.clear()
+        explicit_dir = os.path.join(self.tmp, "custom_sessions")
+        with mock.patch.dict(os.environ, {"BUILD_WORKING_DIRECTORY": cwd_no_logs}, clear=False), \
+             mock.patch.object(robot_ops.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(sys, "stdout", io.StringIO()):
+            rc = robot_main.main(["--repo", repo, "review", explicit_dir])
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, [(
+            ["bazel", "run", "//studio/review:studio_review", "--",
+             "--library", os.path.abspath(explicit_dir)],
+            talos_dir,
+        )])
+
+        # Invalid --port fails closed without invoking bazel.
+        calls.clear()
+        with mock.patch.object(robot_ops.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(sys, "stderr", io.StringIO()):
+            rc = robot_main.main(["--repo", repo, "review", "--port", "0"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":

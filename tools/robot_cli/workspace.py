@@ -133,7 +133,7 @@ def _ensure_studio_web_built(repo_abs: str, siblings: List[str], no_studio: bool
     if no_studio:
         return
     studio_web = discover_studio_web_dir(repo_abs)
-    if not studio_web or os.path.isfile(os.path.join(studio_web, "index.html")):
+    if not studio_web:
         return
     talos_dir = _find_talos_dir(repo_abs, siblings)
     if not talos_dir:

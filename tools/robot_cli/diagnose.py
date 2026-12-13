@@ -31,6 +31,7 @@ REV_DISPLAY_LEN = 12
 ERROR_TAIL_LINES = 8
 MAX_FALLBACK_LOGS = 5
 NS_PER_S = 1e9
+DEFAULT_LOCAL_LOG_DIR = "/tmp/talos_logs"
 
 _NORMAL_RUN_REASONS = frozenset({"", "stop", "clean", "running"})
 
@@ -50,8 +51,17 @@ def resolve_launcher_tool(tool_name: str, repo_abs: str, siblings: List[str]) ->
         from python.runfiles import runfiles  # type: ignore[import-not-found]
         rf = runfiles.Create()
         if rf is not None:
-            for repo in ("_main", "talos"):
-                cand = rf.Rlocation(f"{repo}/talOS/launcher/{tool_name}")
+            cur_repo = rf.CurrentRepository() if hasattr(rf, "CurrentRepository") else ""
+            seen_repos: List[str] = []
+            for repo in (cur_repo, "_main", "talos"):
+                if repo and repo not in seen_repos:
+                    seen_repos.append(repo)
+            for repo in seen_repos:
+                rpath = f"{repo}/talOS/launcher/{tool_name}"
+                try:
+                    cand = rf.Rlocation(rpath, source_repo=cur_repo) if cur_repo else rf.Rlocation(rpath)
+                except TypeError:
+                    cand = rf.Rlocation(rpath)
                 if cand and _is_executable_file(cand):
                     return cand
     except Exception:
@@ -99,6 +109,22 @@ def _session_start_ns(path: str) -> int:
         except (OSError, ValueError):
             pass
     return os.lstat(path).st_mtime_ns
+
+
+def _has_local_sessions(path: str) -> bool:
+    if not path or not os.path.isdir(path):
+        return False
+    if os.path.isfile(os.path.join(path, "manifest.json")):
+        return True
+    try:
+        for entry in os.scandir(path):
+            if entry.is_dir(follow_symlinks=False):
+                return True
+            if entry.is_file(follow_symlinks=False) and entry.name.endswith((".tlog", ".log")):
+                return True
+    except OSError:
+        return False
+    return False
 
 
 def _resolve_local_session_dir(path: str) -> str:
@@ -470,11 +496,16 @@ def cmd_diagnose(args: argparse.Namespace, repo_dir: str) -> int:
                 use_remote = True
             else:
                 env_log_dir = os.environ.get("TALOS_LOG_DIR", "")
-                if env_log_dir and os.path.isdir(env_log_dir):
+                if os.path.isdir(latest_local):
+                    local_target = latest_local
+                elif env_log_dir and os.path.isdir(env_log_dir):
                     local_target = env_log_dir
+                elif _has_local_sessions(DEFAULT_LOCAL_LOG_DIR):
+                    local_target = DEFAULT_LOCAL_LOG_DIR
                 else:
                     raise ValueError(
-                        "no session directory given and no [main_processor].address in deploy.toml; "
+                        "no session directory given, no [main_processor].address in deploy.toml, "
+                        f"and no local sessions in ./latest, $TALOS_LOG_DIR, or {DEFAULT_LOCAL_LOG_DIR}; "
                         "pass a local session dir or `--remote --host <host>`"
                     )
 

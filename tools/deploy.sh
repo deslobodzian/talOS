@@ -1182,6 +1182,9 @@ WantedBy=multi-user.target
     # app. Left unset, launchd applies light limits that throttle the job's
     # CPU and I/O (launchd.plist(5)); Background throttles more and Adaptive
     # follows XPC activity the launcher has none of.
+    # ThrottleInterval 2 matches systemd RestartSec=2 (launchd defaults to 10s).
+    # Soft/HardResourceLimits NumberOfFiles 4096 raises launchd's 256 FD default
+    # so 13+ robot nodes, SHM mappings, and log files do not hit EMFILE.
     # stderr (launcher errors: a bad config or refused graph, before any
     # session manifest exists) goes to a file newsyslog bounds below; stdout
     # (progress lines and the echo of node output, which is uncapped and
@@ -1209,8 +1212,20 @@ WantedBy=multi-user.target
   <true/>
   <key>KeepAlive</key>
   <true/>
+  <key>ThrottleInterval</key>
+  <integer>2</integer>
   <key>ProcessType</key>
   <string>Interactive</string>
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>4096</integer>
+  </dict>
+  <key>HardResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>4096</integer>
+  </dict>
   <key>ExitTimeOut</key>
   <integer>90</integer>
   <key>StandardOutPath</key>
