@@ -71,8 +71,8 @@ Host attribution (docs/TESTING.md §6.7): a hosted VM can stop every process
 of the session at once for tens of milliseconds, after which the bridge
 rightly times the owners out. Each span bound above (a request gap, a
 resume, the restarted owner's output gap, the frozen target's age) is
-judged by host_stalls.HostFreezes: frozen time is where the harness's own
-probe (host_stalls.HostProbe: a 1 ms thread, in the time-constraint band on
+judged by soak_diagnostics.HostFreezes: frozen time is where the harness's own
+probe (soak_diagnostics.HostProbe: a 1 ms thread, in the time-constraint band on
 macOS)
 stalled AND no member's event log holds a record. A span over its limit is a
 product failure, every owner's gaps listed together, unless taking the
@@ -87,11 +87,12 @@ every run.
 Printed beside every request gap over its owner's limit, whatever its
 verdict, for telling a host's stall from the product's: each member's timers
 dispatched STALL_MS or more late and silences longer than STALL_MS past when
-it was due (host_stalls.stalls), any fault injected across the gap, the sim
+it was due (soak_diagnostics.stalls), any fault injected across the gap, the sim
 gateway's tick lateness over it from the States the bridge received, and each
 member's CPU time, page-ins and (Linux) run delay across it, which
-host_stalls.ProcessSampler records, asking for a sample every SAMPLE_PERIOD_S,
-into process_samples.csv among the retained artifacts. No check reads them.
+soak_diagnostics.ProcessSampler records, asking for a sample every
+SAMPLE_PERIOD_S, into process_samples.csv among the retained artifacts. No
+check reads them.
 """
 
 import bisect
@@ -107,8 +108,8 @@ import time
 import unittest
 import uuid
 
+from frc.simulation import soak_diagnostics
 import support
-from talOS.launcher import host_stalls
 
 CYCLE_S = 3.0
 CENTER_S = 0.5
@@ -138,13 +139,13 @@ REGIME_TICKS = 4
 # (telemetry 1.24 ms; docs/BENCH_RESULTS.md, RT-28), so 10 ms is no
 # scheduling jitter; a freeze shorter than it is never excused, which errs
 # towards failing the product.
-STALL_MS = 10.0
-PROBE_PERIOD_S = 0.001
+STALL_MS = soak_diagnostics.DEFAULT_STALL_MS
+PROBE_PERIOD_S = soak_diagnostics.DEFAULT_PROBE_PERIOD_S
 # The process sampler's period: 20 ms puts at least two samples inside a
 # stall that could take an owner past its 50 ms owner timeout. Each run
 # prints its measured interval and cost (talOS/launcher/README.md, "Host
 # stalls in a long test").
-SAMPLE_PERIOD_S = 0.02
+SAMPLE_PERIOD_S = soak_diagnostics.DEFAULT_SAMPLE_PERIOD_S
 # Enabled soak length cap: with startup, transitions, shutdown and log analysis
 # the run stays inside Bazel's "long" timeout (900 s).
 MAX_SOAK_S = 600
@@ -320,7 +321,7 @@ class Soak(unittest.TestCase):
     def neutral_by(self, rows, start, deadline, end, motor_ids, gap_ms, what, host):
         """rows: sorted (now_ms, motors). Neutral from some row <= deadline to
         end, no two outputs more than gap_ms apart (judged by `host`, a
-        host_stalls.HostFreezes)."""
+        soak_diagnostics.HostFreezes)."""
         window = [r[:2] for r in rows if start <= r[0] < end]
         times = [start] + [t for t, _ in window] + [end]
         failed = [g for a, b in zip(times, times[1:])
@@ -348,42 +349,13 @@ class Soak(unittest.TestCase):
 
     def print_stalls(self, root, session, logs, baseline, gateway_period_ms, over,
                      events, samples_path):
-        """Prints, for each (owner, start, end, excused) request gap, every
-        member's late timers and silences overlapping it (host_stalls.stalls
-        of `logs`, the session's loaded event logs),
-        the sim gateway's tick lateness over it from the States the bridge
-        received (it writes no event log), any fault injected across it, and
-        each member's CPU time, page-ins and run delay across it (the
-        process sampler). Records only: no check reads it."""
-        stalls = host_stalls.stalls(logs, baseline, STALL_MS)
-        states = [(r["now_ms"], r["hardware"]["sample_time_us"],
-                   r["hardware"]["sequence"])
-                  for r in self.dump(root, session, "hardware_node", "/hw/state")
-                  if r["kind"] == "SEND" and "sample_time_us" in r.get("hardware", {})]
-        ticks = host_stalls.gateway_ticks(states, gateway_period_ms)
-        samples = (host_stalls.read_process_samples(samples_path, baseline)
-                   if samples_path.is_file() else {})
-        for name, a, b, excused in over:
-            lines = [f"{name} request gap [{a:.1f}, {b:.1f}] {b - a:.1f} ms"
-                     f"{' (across a fault on it)' if excused else ''}:"]
-            lines += [f"  stall: {s.describe()}" for s in host_stalls.overlapping(stalls, a, b)]
-            lines += [f"  fault: {action} {n} [{s:.1f}, {e:.1f}]"
-                      for action, n, s, e in events if s < b and e > a]
-            late = [(t, ms) for t, ms in ticks if a <= t <= b + 2 * gateway_period_ms]
-            if late:
-                worst = max(late, key=lambda tick: tick[1])
-                lines.append(
-                    f"  sim_gateway: {len(late)} ticks received, latest "
-                    f"{worst[1]:.1f} ms late (State received at {worst[0]:.1f}); "
-                    "late over 1 ms: " + (", ".join(
-                        f"{ms:.1f} at {t:.1f}" for t, ms in late if ms > 1.0) or "none"))
-            for member, t0, t1, cpu, pageins, delay in host_stalls.process_deltas(
-                    samples, a, b):
-                lines.append(
-                    f"  process: {member} [{t0:.1f}, {t1:.1f}] cpu {cpu:.2f} ms, "
-                    f"page-ins {pageins}"
-                    + ("" if delay is None else f", run delay {delay:.2f} ms"))
-            print("\n".join(lines), flush=True)
+        """Prints each gap's overlapping stalls, faults, gateway lateness, and
+        process resource deltas via `soak_diagnostics.print_stalls`."""
+        states = soak_diagnostics.extract_gateway_states(
+            self.dump(root, session, "hardware_node", "/hw/state"))
+        soak_diagnostics.print_stalls(
+            logs, baseline, gateway_period_ms, over, events, samples_path,
+            states, stall_ms=STALL_MS)
 
     def driving(self, rows, start, end, drive_ids, what):
         window = [r[1] for r in rows if start <= r[0] < end]
@@ -435,8 +407,8 @@ class Soak(unittest.TestCase):
         stopped = None
         success = False
         # Runs from before the launch until it exits, so it spans every
-        # judged span (host_stalls.HostProbe; docs/TESTING.md §6.7).
-        probe = host_stalls.HostProbe(period_s=PROBE_PERIOD_S, stall_ms=STALL_MS)
+        # judged span (soak_diagnostics.HostProbe; docs/TESTING.md §6.7).
+        probe = soak_diagnostics.HostProbe(period_s=PROBE_PERIOD_S, stall_ms=STALL_MS)
         previous_sigterm = signal.signal(signal.SIGTERM, _sigterm_to_exit)
         try:
             (tmp / "bazel-bin").symlink_to(root, target_is_directory=True)
@@ -486,8 +458,8 @@ class Soak(unittest.TestCase):
                     self.fail("gateway schedule never started")
                 # Every member's CPU time and page-ins, read back only to
                 # print beside a failed request gap.
-                sampler = host_stalls.ProcessSampler(
-                    tmp / "process_samples.csv",
+                sampler = soak_diagnostics.ProcessSampler(
+                    tmp / soak_diagnostics.PROCESS_SAMPLES_FILENAME,
                     lambda: {n: node["pid"] for n, node in
                              self.read_nodes(manifest_path).items()},
                     SAMPLE_PERIOD_S)
@@ -575,9 +547,9 @@ class Soak(unittest.TestCase):
 
             # Every event log is read once, here (log_dump decodes payloads
             # below).
-            logs = host_stalls.load_logs(session)
+            logs = soak_diagnostics.load_logs(session)
             by_path = {log.path: log for log in logs}
-            baseline = host_stalls.origin_ns(logs)
+            baseline = soak_diagnostics.origin_ns(logs)
             self.assertIsNotNone(baseline, "no recorded events")
             events = [(a, n, (s - baseline) / 1e6, (e - baseline) / 1e6)
                       for a, n, s, e in events]
@@ -586,14 +558,10 @@ class Soak(unittest.TestCase):
             # the whole graph and the probe inside it and that frozen time
             # brings it back within the limit; then the run still fails, at
             # the end and distinctly, as [HOST_UNQUALIFIED].
-            silences = host_stalls.graph_silences(logs, baseline, STALL_MS)
-            host = host_stalls.HostFreezes(
-                [((a - baseline) / 1e6, (b - baseline) / 1e6) for a, b in probe.stalls],
-                silences, probe.qualified)
-            longest = max((b - a for a, b in host.frozen), default=0.0)
-            print(f"graph silences over {STALL_MS:g} ms: {len(silences)}; "
-                  f"frozen (probe stall and graph silence): {len(host.frozen)}, "
-                  f"longest {longest:.1f} ms", flush=True)
+            host, silences = soak_diagnostics.build_host_freezes(
+                logs, baseline, probe, stall_ms=STALL_MS)
+            print(soak_diagnostics.format_freeze_summary(
+                host, silences, stall_ms=STALL_MS), flush=True)
             # Each owner's records are read run by run, so every row carries
             # the restart number of the process that recorded it, and is
             # judged by that process's own inputs and crash.
@@ -606,7 +574,7 @@ class Soak(unittest.TestCase):
                 if name == DRIVE:
                     topics += ",/hw/state/driver_station"
                 for run, files in support.run_logs(session, final[name]):
-                    origin = host_stalls.origin_ns(
+                    origin = soak_diagnostics.origin_ns(
                         [by_path[f] for f in files if f in by_path])
                     if origin is None:
                         # Killed before it recorded anything.
@@ -646,7 +614,7 @@ class Soak(unittest.TestCase):
             if over:
                 self.print_stalls(root, session, logs, baseline,
                                   robot["period_us"] / 1000, over, events,
-                                  tmp / "process_samples.csv")
+                                  tmp / soak_diagnostics.PROCESS_SAMPLES_FILENAME)
             # Every owner's gaps are judged before any fails.
             for name, a, b, excused in over:
                 if not excused:

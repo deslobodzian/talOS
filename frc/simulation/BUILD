@@ -101,13 +101,25 @@ py_test(
     deps = [":accuracy"],
 )
 
+# Shared host-stall, freeze-attribution, and process-sampling diagnostics for
+# long simulation soaks (docs/TESTING.md §6.7, REQ-DEV-05, REQ-SAFE-31).
+py_library(
+    name = "soak_diagnostics",
+    testonly = True,
+    srcs = ["soak_diagnostics.py"],
+    visibility = ["//visibility:public"],
+    deps = ["//talOS/launcher:host_stalls"],
+)
+
 # Generic fault-injection soak harness (REQ-DEV-05, REQ-SAFE-31).
 py_library(
     name = "soak_runner",
+    testonly = True,
     srcs = ["soak_runner.py"],
     visibility = ["//visibility:public"],
     deps = [
         ":sim_harness",
+        ":soak_diagnostics",
         "//talOS/build:udp_ports",
     ],
 )
@@ -117,5 +129,9 @@ py_test(
     size = "small",
     srcs = ["soak_runner_test.py"],
     legacy_create_init = False,
-    deps = [":soak_runner"],
+    deps = [
+        ":soak_diagnostics",
+        ":soak_runner",
+        "//talOS/launcher:tlog_read",
+    ],
 )

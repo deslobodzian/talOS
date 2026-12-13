@@ -6,11 +6,15 @@ sub-stall `SIGSTOP`/`SIGCONT` faults. Verifies across the recorded session that
 every actuator owner's `/hw/request/<owner>` gaps stay within its bridge owner
 timeout outside its own injected faults, killed owners resume within
 `restart_limit_ms`, the launcher exits 0, no node is quarantined, and every
-node's `restart_count` equals its injected kill count. REQ-DEV-05, REQ-SAFE-31.
+node's `restart_count` equals its injected kill count. Uses shared host-stall
+diagnostics (`soak_diagnostics`) to run `HostProbe` and `ProcessSampler`, print
+per-gap stall breakdowns, retain `process_samples.csv` on failure, and report
+whole-graph host freezes distinctly as `[HOST_UNQUALIFIED]`. REQ-DEV-05,
+REQ-SAFE-31.
 """
 
 import bisect
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 import json
 import os
@@ -25,7 +29,7 @@ import tomllib
 from typing import Any
 import uuid
 
-from frc.simulation import sim_harness
+from frc.simulation import sim_harness, soak_diagnostics
 from talOS.build.udp_ports import udp_ports
 
 DEFAULT_CYCLE_S = 3.0
@@ -41,6 +45,9 @@ DEFAULT_STOP_TIMEOUT_S = 30.0
 DEFAULT_MIN_OWNER_REQUESTS = 100
 DEFAULT_DRIVE_AXES = "0,-0.6,0"
 DEFAULT_DRIVE_BUTTONS = 5
+DEFAULT_STALL_MS = soak_diagnostics.DEFAULT_STALL_MS
+DEFAULT_PROBE_PERIOD_S = soak_diagnostics.DEFAULT_PROBE_PERIOD_S
+DEFAULT_SAMPLE_PERIOD_S = soak_diagnostics.DEFAULT_SAMPLE_PERIOD_S
 
 _NS_PER_S = 1_000_000_000
 _NS_PER_MS = 1_000_000
@@ -77,6 +84,9 @@ class SoakConfig:
     start_studio_bridge: bool = True
     extra_gateway_args: tuple[str, ...] = ("--physics",)
     extra_launcher_args: tuple[str, ...] = ()
+    stall_ms: float = DEFAULT_STALL_MS
+    probe_period_s: float = DEFAULT_PROBE_PERIOD_S
+    sample_period_s: float = DEFAULT_SAMPLE_PERIOD_S
 
 
 def _node_clock_ns() -> int:
@@ -131,6 +141,43 @@ def build_fault_order(
     return order[:cycles]
 
 
+def _load_robot_toml(
+    config_path: Path | str,
+    *,
+    base_config_path: Path | str | None = None,
+) -> tuple[Path, dict[str, Any]]:
+    """Load effective robot TOML (resolving single-level `include`)."""
+    cfg_path = Path(config_path)
+    overlay = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+    if base_config_path is not None:
+        robot_path = Path(base_config_path)
+    else:
+        include = overlay.get("include")
+        robot_path = (
+            (cfg_path.parent / include)
+            if isinstance(include, str)
+            else cfg_path
+        )
+    if robot_path == cfg_path:
+        return robot_path, overlay
+    robot = tomllib.loads(robot_path.read_text(encoding="utf-8"))
+    if isinstance(overlay.get("robot"), dict):
+        merged_robot = dict(robot["robot"])
+        merged_robot.update(overlay["robot"])
+        robot = dict(robot, robot=merged_robot)
+    return robot_path, robot
+
+
+def read_gateway_period_ms(
+    config_path: Path | str,
+    *,
+    base_config_path: Path | str | None = None,
+) -> float:
+    """Return the robot's base loop / sim-gateway period (ms) from TOML."""
+    _, robot = _load_robot_toml(config_path, base_config_path=base_config_path)
+    return robot["robot"]["period_us"] / _US_PER_MS
+
+
 def compute_owner_timeouts(
     config_path: Path | str,
     owners: Sequence[str],
@@ -138,16 +185,9 @@ def compute_owner_timeouts(
     base_config_path: Path | str | None = None,
 ) -> dict[str, float]:
     """Compute each actuator owner's bridge timeout (ms) from robot TOML."""
-    cfg_path = Path(config_path)
-    if base_config_path is not None:
-        robot_path = Path(base_config_path)
-    else:
-        overlay = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
-        include = overlay.get("include")
-        robot_path = (
-            (cfg_path.parent / include) if isinstance(include, str) else cfg_path
-        )
-    robot = tomllib.loads(robot_path.read_text(encoding="utf-8"))
+    robot_path, robot = _load_robot_toml(
+        config_path, base_config_path=base_config_path
+    )
     timeout_ms = robot["robot"]["command_timeout_us"] / _US_PER_MS
     default_period_us = robot["robot"]["period_us"]
     subsystems = robot["subsystems"]
@@ -210,6 +250,71 @@ def _dump_jsonl(
     test.assertEqual(proc.returncode, 0, "log_dump failed")
 
 
+def evaluate_owner_gaps(
+    test: Any,
+    owners: Sequence[str],
+    requests: Mapping[str, Sequence[tuple[Any, ...]]],
+    events_ms: Sequence[tuple[str, str, float, float]],
+    owner_timeout: Mapping[str, float],
+    host: soak_diagnostics.HostFreezes,
+    *,
+    min_owner_requests: int = DEFAULT_MIN_OWNER_REQUESTS,
+    restart_limit_ms: float = DEFAULT_RESTART_LIMIT_MS,
+    on_over_gaps: Callable[[list[tuple[str, float, float, bool]]], None] | None = None,
+) -> None:
+    """Evaluate every owner's request gaps and post-fault resumes through `host`.
+
+    Collects over-limit gaps across all owners before judging so every owner's
+    gap appears together in failure output and stall diagnostics; invokes
+    `on_over_gaps(over)` before failing; fails distinctly with
+    `[HOST_UNQUALIFIED]` after all checks pass when any span was excused only
+    by a whole-graph host freeze.
+    """
+    over: list[tuple[str, float, float, bool]] = []
+    for name in owners:
+        rows_list = requests[name]
+        test.assertGreater(len(rows_list), min_owner_requests, name)
+        times = [r[0] for r in rows_list]
+        own = [(s, e) for _, n, s, e in events_ms if n == name]
+        over.extend(
+            (name, a, b, any(s <= b and e >= a for s, e in own))
+            for a, b in zip(times, times[1:])
+            if b - a > owner_timeout[name]
+        )
+        gaps = sorted(b - a for a, b in zip(times, times[1:]))
+        if gaps:
+            print(
+                f"{name}: {len(rows_list)} requests, gap p99 "
+                f"{gaps[int(_P99_QUANTILE * len(gaps))]:.1f} ms, "
+                f"max {gaps[-1]:.1f} ms",
+                flush=True,
+            )
+    if over and on_over_gaps is not None:
+        on_over_gaps(over)
+    for name, a, b, excused in over:
+        if not excused:
+            host.judge(f"{name} request gap", a, b, owner_timeout[name])
+    if host.product:
+        test.fail(host.product_failure(host.product))
+    for name in owners:
+        times = [r[0] for r in requests[name]]
+        for action, n, _s, e in events_ms:
+            if n == name:
+                index = bisect.bisect_right(times, e)
+                test.assertLess(index, len(times), f"{name} never resumed")
+                gap = host.judge(
+                    f"{name} resume after {action}",
+                    e,
+                    times[index],
+                    restart_limit_ms,
+                )
+                if gap and not gap.host_explained:
+                    test.fail(host.product_failure([gap]))
+    host_failure = host.host_failure()
+    if host_failure:
+        test.fail(host_failure)
+
+
 def run_soak(
     test: Any,
     config: SoakConfig,
@@ -240,6 +345,9 @@ def run_soak(
     owner_timeout = compute_owner_timeouts(
         config_path, config.owners, base_config_path=base_path
     )
+    gateway_period_ms = read_gateway_period_ms(
+        config_path, base_config_path=base_path
+    )
     cycles = int(effective_teleop_s // config.cycle_s)
     order = build_fault_order(config.faults, cycles, effective_seed)
 
@@ -251,6 +359,7 @@ def run_soak(
         )
     )
     output = tmp / "sessions"
+    samples_path = tmp / soak_diagnostics.PROCESS_SAMPLES_FILENAME
     env = sim_harness.launcher_env(
         TALOS_SHM_NAMESPACE=f"soak-{uuid.uuid4().hex}"
     )
@@ -260,8 +369,12 @@ def run_soak(
         flush=True,
     )
     launcher: subprocess.Popen[str] | None = None
+    sampler: soak_diagnostics.ProcessSampler | None = None
     stopped: int | None = None
     success = False
+    probe = soak_diagnostics.HostProbe(
+        period_s=config.probe_period_s, stall_ms=config.stall_ms
+    )
     previous_sigterm = signal.signal(signal.SIGTERM, _sigterm_to_exit)
     try:
         sim_harness.link_bazel_bin(tmp)
@@ -313,6 +426,7 @@ def run_soak(
         events: list[tuple[str, str, int, int]] = []
         kills: dict[str, int] = {}
         with (tmp / "launcher.txt").open("w+", encoding="utf-8") as log:
+            probe.start()
             launcher = subprocess.Popen(
                 args,
                 cwd=tmp,
@@ -349,6 +463,16 @@ def run_soak(
                 test.fail("gateway schedule never started")
 
             assert manifest_path is not None and schedule_start_ns is not None
+            sampler = soak_diagnostics.ProcessSampler(
+                samples_path,
+                lambda: {
+                    n: node["pid"]
+                    for n, node in _read_nodes(manifest_path).items()
+                },
+                config.sample_period_s,
+            )
+            sampler.start()
+
             for cycle, (action, name) in enumerate(order):
                 at_ns = schedule_start_ns + round(
                     (config.lead_s + cycle * config.cycle_s + config.fault_at_s)
@@ -396,6 +520,10 @@ def run_soak(
             )
             launcher.send_signal(signal.SIGINT)
             launcher.wait(timeout=config.stop_timeout_s)
+            sampler.stop()
+            print(sampler.summary(), flush=True)
+            probe.stop()
+            print(probe.summary(), flush=True)
             log.seek(0)
             diagnostics = log.read()
 
@@ -412,11 +540,29 @@ def run_soak(
             test.assertFalse(node["quarantined"], name)
             test.assertEqual(node["restart_count"], kills.get(name, 0), name)
 
-        baseline = sim_harness.log_baseline_ns(session)
+        logs = soak_diagnostics.load_logs(session)
+        baseline = soak_diagnostics.origin_ns(logs)
+        test.assertIsNotNone(baseline, "no recorded events")
+        assert baseline is not None
         events_ms = [
-            (action, node, (start - baseline) / _NS_PER_MS, (end - baseline) / _NS_PER_MS)
+            (
+                action,
+                node,
+                (start - baseline) / _NS_PER_MS,
+                (end - baseline) / _NS_PER_MS,
+            )
             for action, node, start, end in events
         ]
+        host, silences = soak_diagnostics.build_host_freezes(
+            logs, baseline, probe, stall_ms=config.stall_ms
+        )
+        print(
+            soak_diagnostics.format_freeze_summary(
+                host, silences, stall_ms=config.stall_ms
+            ),
+            flush=True,
+        )
+
         requests: dict[str, list[tuple[float, dict[int, Any], float]]] = {
             name: [] for name in config.owners
         }
@@ -431,39 +577,41 @@ def run_soak(
         for rows_list in requests.values():
             rows_list.sort(key=lambda r: r[0])
 
-        for name in config.owners:
-            rows_list = requests[name]
-            test.assertGreater(len(rows_list), config.min_owner_requests, name)
-            times = [r[0] for r in rows_list]
-            own = [(s, e) for _, n, s, e in events_ms if n == name]
-            for a, b in zip(times, times[1:]):
-                if any(s <= b and e >= a for s, e in own):
-                    continue
-                test.assertLessEqual(
-                    b - a,
-                    owner_timeout[name],
-                    f"{name} request gap at {a:.1f} ms",
-                )
-            gaps = sorted(b - a for a, b in zip(times, times[1:]))
-            print(
-                f"{name}: {len(rows_list)} requests, gap p99 "
-                f"{gaps[int(_P99_QUANTILE * len(gaps))]:.1f} ms, "
-                f"max {gaps[-1]:.1f} ms",
-                flush=True,
+        def dump_and_print_stalls(
+            over: list[tuple[str, float, float, bool]],
+        ) -> None:
+            states = soak_diagnostics.extract_gateway_states(
+                _dump_jsonl(test, session, "hardware_node", "/hw/state")
             )
-            for action, n, _s, e in events_ms:
-                if n == name:
-                    index = bisect.bisect_right(times, e)
-                    test.assertLess(index, len(times), f"{name} never resumed")
-                    test.assertLessEqual(
-                        times[index] - e,
-                        config.restart_limit_ms,
-                        f"{name} slow to resume after {action}",
-                    )
+            soak_diagnostics.print_stalls(
+                logs,
+                baseline,
+                gateway_period_ms,
+                over,
+                events_ms,
+                samples_path,
+                states,
+                stall_ms=config.stall_ms,
+            )
+
+        evaluate_owner_gaps(
+            test,
+            config.owners,
+            requests,
+            events_ms,
+            owner_timeout,
+            host,
+            min_owner_requests=config.min_owner_requests,
+            restart_limit_ms=config.restart_limit_ms,
+            on_over_gaps=dump_and_print_stalls,
+        )
         success = True
     finally:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         try:
+            probe.stop()
+            if sampler is not None:
+                sampler.stop()
             if stopped is not None:
                 try:
                     os.kill(stopped, signal.SIGCONT)

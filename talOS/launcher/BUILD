@@ -880,7 +880,10 @@ py_library(
     name = "host_stalls",
     testonly = True,
     srcs = ["host_stalls.py"],
-    visibility = ["//bench/main_processor/simulation:__pkg__"],
+    visibility = [
+        "//bench/main_processor/simulation:__pkg__",
+        "//frc/simulation:__pkg__",
+    ],
     deps = [":tlog_read"],
 )
 

@@ -87,8 +87,8 @@ py_test(
     ],
     deps = [
         "//frc/simulation:sim_harness",
+        "//frc/simulation:soak_diagnostics",
         "//talOS/build:udp_ports",
-        "//talOS/launcher:host_stalls",
         "//talOS/launcher:tlog_read",
         "@rules_python//python/runfiles",
     ],
@@ -147,8 +147,8 @@ py_test(
     ],
     deps = [
         "//frc/simulation:sim_harness",
+        "//frc/simulation:soak_diagnostics",
         "//talOS/build:udp_ports",
-        "//talOS/launcher:host_stalls",
         "//talOS/launcher:tlog_read",
     ],
 )
@@ -169,8 +169,8 @@ py_test(
     tags = ["integration"],
     deps = [
         "//frc/simulation:sim_harness",
+        "//frc/simulation:soak_diagnostics",
         "//talOS/build:udp_ports",
-        "//talOS/launcher:host_stalls",
         "//talOS/launcher:tlog_read",
     ],
 )
@@ -187,8 +187,8 @@ py_test(
     imports = ["."],
     deps = [
         "//frc/simulation:sim_harness",
+        "//frc/simulation:soak_diagnostics",
         "//talOS/build:udp_ports",
-        "//talOS/launcher:host_stalls",
         "//talOS/launcher:tlog_read",
     ],
 )

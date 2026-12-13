@@ -12,6 +12,7 @@ import re
 import subprocess
 import tomllib
 
+from frc.simulation import soak_diagnostics
 from frc.simulation.sim_harness import (  # noqa: F401
     NEUTRAL,
     NODE_CLOCK,
@@ -24,7 +25,6 @@ from frc.simulation.sim_harness import (  # noqa: F401
     workspace,
 )
 from talOS.build.udp_ports import udp_ports  # noqa: F401
-from talOS.launcher import host_stalls
 from talOS.launcher.tlog_read import node_clock_ns  # noqa: F401
 
 _DEVICE_KINDS = (
@@ -42,7 +42,7 @@ LOG_DUMP_TIMEOUT_S = 15
 def log_baseline_ns(logs):
     """Find log_dump's exact origin while tolerating SIGKILL-truncated `.tlog`
     files; returns None when no intact record exists."""
-    return host_stalls.origin_ns(host_stalls.load_logs(logs))
+    return soak_diagnostics.origin_ns(soak_diagnostics.load_logs(logs))
 
 
 def dump_jsonl(log_dump, session, topic, node=None, timeout_s=LOG_DUMP_TIMEOUT_S):
