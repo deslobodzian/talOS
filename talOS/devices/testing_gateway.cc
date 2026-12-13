@@ -320,13 +320,14 @@ void SimHardware::Impl::Collect() {
   const auto merged =
       merger.Finalize(Micros(sim.now()), boot_id, last_gateway_epoch,
                       latest_sample_us, any_merged);
-  if (merged && first_tick_done &&
+  if (merged && gateway && first_tick_done &&
       (enabled || hardware::CommandDrivesNothing(*merged))) {
     gateway->Accept(*merged, ++command_sequence, latest_sample_us);
   }
 }
 
 void SimHardware::Impl::Publish() {
+  if (!gateway) return;
   const bool enable_edge = first_tick_done && (enabled != last_ticked_enabled);
   if (!enable_edge) Collect();
   const std::uint64_t sample_time_us = GatewayUs(latency);
