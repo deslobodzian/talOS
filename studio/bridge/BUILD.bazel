@@ -96,10 +96,13 @@ cc_test(
 )
 
 # WebSocket Origin validation shared by studio_bridge's /telemetry and /drive
-# upgrade handlers. Header-only so edge cases are unit-tested without sockets.
+# upgrade handlers; delegates to //studio/http:loopback.
 cc_library(
     name = "origin",
     hdrs = ["origin.h"],
+    deps = [
+        "//studio/http:loopback",
+    ],
 )
 
 # Comment-preserving surgical TOML patching, target file resolution, SHA-256
@@ -132,7 +135,6 @@ cc_library(
     ],
     hdrs = ["disabled_writes.h"],
     implementation_deps = [
-        ":origin",
         "//studio/http:files",
         "//studio/http:loopback",
         "@nlohmann_json//:json",

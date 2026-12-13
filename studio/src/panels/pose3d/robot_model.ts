@@ -1,18 +1,23 @@
 // The 3D viewport's robot model: a self-contained glTF binary (Y-up, metres,
 // origin on carpet under frame center) turned into the robot's Z-up chassis
 // frame (+X forward, +Y left, +Z up) and mounted inside the live 6-DoF chassis
-// group (REQ-DEV-42, REQ-DEV-56).
+// group (REQ-DEV-42, REQ-DEV-56). Thin domain wrapper over `./glb_model`.
 
 import type * as THREE from 'three';
 
+import {DEFAULT_BRIDGE_ROBOT_GLB_PATH} from '../../data/disabled_writes';
 import {
+  autoLoadBridgeGlb,
   disposeGlbModel,
-  fetchBoundedGlbBuffer,
+  fetchBridgeGlb,
+  fetchBridgeGlbUrl,
+  fetchGlbSource,
   GLTF_Y_UP_TO_Z_UP_ROTATION_X,
   GlbModelLoader,
-  isSafeRelativeBridgePath,
   loadGlbScene,
   MAX_GLB_MODEL_BYTES,
+  parseGlbCapabilityPath,
+  type BridgeGlbSpec,
   type GlbFetchFn,
   type GlbModelCallbacks,
   type GlbModelSource
@@ -26,7 +31,14 @@ export const ROBOT_MODEL_ROTATION_X = GLTF_Y_UP_TO_Z_UP_ROTATION_X;
 export const MAX_ROBOT_MODEL_BYTES = MAX_GLB_MODEL_BYTES;
 
 // Default same-origin route served by studio_bridge when a robot GLB is configured.
-export const DEFAULT_BRIDGE_ROBOT_GLB_PATH = '/robot.glb';
+export {DEFAULT_BRIDGE_ROBOT_GLB_PATH};
+
+const ROBOT_GLB_SPEC: BridgeGlbSpec = {
+  capabilityKey: 'robot_glb',
+  defaultPath: DEFAULT_BRIDGE_ROBOT_GLB_PATH,
+  label: 'Robot model',
+  maxBytes: MAX_ROBOT_MODEL_BYTES
+};
 
 export type RobotGlbFetchFn = GlbFetchFn;
 export type RobotModelSource = GlbModelSource;
@@ -42,7 +54,7 @@ export async function loadRobotModel(glb: ArrayBuffer): Promise<THREE.Group> {
   return loadGlbScene(glb, {
     rotationX: ROBOT_MODEL_ROTATION_X,
     maxBytes: MAX_ROBOT_MODEL_BYTES,
-    label: 'Robot model'
+    label: ROBOT_GLB_SPEC.label
   });
 }
 
@@ -61,25 +73,15 @@ export function shouldRenderProceduralRobotBody(hasRobotGlbModel: boolean): bool
   return !hasRobotGlbModel;
 }
 
-// Parses `/api/capabilities` for `robot_glb`. Accepts either boolean `true`
-// (resolving to `/robot.glb`) or a same-origin relative path string (e.g.
-// `"/robot.glb"`). Rejects external/protocol-relative URLs (zero CDN) and
-// returns null when absent, false, or null.
 export function parseRobotGlbCapabilityPath(raw: unknown): string|null {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const value = (raw as Record<string, unknown>).robot_glb;
-  if (value === true) return DEFAULT_BRIDGE_ROBOT_GLB_PATH;
-  if (isSafeRelativeBridgePath(value)) return value;
-  return null;
+  return parseGlbCapabilityPath(
+      raw, ROBOT_GLB_SPEC.capabilityKey, ROBOT_GLB_SPEC.defaultPath);
 }
 
-// Boolean convenience check for whether `/api/capabilities` advertises a valid
-// same-origin robot GLB (defaults to false when absent on older bridges).
 export function hasRobotGlbCapability(raw: unknown): boolean {
   return parseRobotGlbCapabilityPath(raw) !== null;
 }
 
-// Fetches `/robot.glb` from studio_bridge with bounded size enforcement (64 MiB).
 export async function fetchBridgeRobotModel(
     signal?: AbortSignal,
     options?: {
@@ -87,78 +89,31 @@ export async function fetchBridgeRobotModel(
       path?: string;
       fetchFn?: RobotGlbFetchFn;
     }): Promise<ArrayBuffer> {
-  const path = options?.path ?? DEFAULT_BRIDGE_ROBOT_GLB_PATH;
-  if (!isSafeRelativeBridgePath(path)) {
-    throw Error('Robot model path must be same-origin relative');
-  }
-  const url = `${options?.bridgeHttpUrl ?? ''}${path}`;
-  return fetchBoundedGlbBuffer(url, {
-    fetchFn: options?.fetchFn,
-    signal,
-    maxBytes: MAX_ROBOT_MODEL_BYTES,
-    label: 'Robot model'
-  });
+  return fetchBridgeGlb(ROBOT_GLB_SPEC, signal, options);
 }
 
-// Queries `/api/capabilities` on the connected bridge and returns the
-// same-origin URL for the configured robot `.glb`, or null when unconfigured
-// (avoiding speculative `/robot.glb` fetches and zero 404 console errors).
 export async function fetchBridgeRobotGlbUrl(
     bridgeHttpUrl: string,
     options?: {fetchFn?: RobotGlbFetchFn; signal?: AbortSignal}):
     Promise<string|null> {
-  const fetchFn = options?.fetchFn ?? globalThis.fetch;
-  try {
-    const resp = await fetchFn(`${bridgeHttpUrl}/api/capabilities`, {
-      cache: 'no-store',
-      signal: options?.signal
-    });
-    if (!resp.ok) return null;
-    const raw: unknown = await resp.json();
-    const path = parseRobotGlbCapabilityPath(raw);
-    return path ? `${bridgeHttpUrl}${path}` : null;
-  } catch {
-    return null;
-  }
+  return fetchBridgeGlbUrl(bridgeHttpUrl, ROBOT_GLB_SPEC, options);
 }
 
-// Fetches a bridge-served robot `.glb` into a validated `RobotModelSource`
-// suitable for `RobotModelLoader.load()`.
 export async function fetchRobotGlbSource(
     url: string,
     options?: {fetchFn?: RobotGlbFetchFn; signal?: AbortSignal}):
     Promise<RobotModelSource|null> {
-  try {
-    const buf = await fetchBoundedGlbBuffer(url, {
-      fetchFn: options?.fetchFn,
-      signal: options?.signal,
-      maxBytes: MAX_ROBOT_MODEL_BYTES,
-      label: 'Robot model'
-    });
-    return {
-      size: buf.byteLength,
-      arrayBuffer: async () => buf
-    };
-  } catch {
-    return null;
-  }
+  return fetchGlbSource(url, {
+    ...options,
+    maxBytes: MAX_ROBOT_MODEL_BYTES,
+    label: ROBOT_GLB_SPEC.label
+  });
 }
 
-// Auto-loads a configured bridge robot `.glb` through `RobotModelLoader` when
-// advertised by `/api/capabilities`, skipping `/robot.glb` completely when absent.
 export async function autoLoadBridgeRobotGlb(
     bridgeHttpUrl: string,
     loader: Pick<GlbModelLoader, 'load'>,
     options?: {fetchFn?: RobotGlbFetchFn; signal?: AbortSignal}):
     Promise<{availableUrl: string|null; loaded: boolean}> {
-  const availableUrl = await fetchBridgeRobotGlbUrl(bridgeHttpUrl, options);
-  if (!availableUrl || options?.signal?.aborted) {
-    return {availableUrl: null, loaded: false};
-  }
-  const source = await fetchRobotGlbSource(availableUrl, options);
-  if (!source || options?.signal?.aborted) {
-    return {availableUrl, loaded: false};
-  }
-  await loader.load(source);
-  return {availableUrl, loaded: true};
+  return autoLoadBridgeGlb(bridgeHttpUrl, loader, ROBOT_GLB_SPEC, options);
 }

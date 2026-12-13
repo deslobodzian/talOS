@@ -24,7 +24,6 @@
 #include "frc/trajectory/spatial_path.h"
 #include "frc/trajectory/swerve_dynamics.h"
 #include "nlohmann/json.hpp"
-#include "studio/auto/auto_actions_py_scan.h"
 #include "studio/auto/auto_actions_scan.h"
 #include "studio/auto/auto_api.h"
 #include "studio/auto/auto_http_util.h"
@@ -789,30 +788,6 @@ void LoadDiskWorkspace(WorkspaceState& state) {
       DiscoverActionManifest(norm, state.actions, state.load_warnings);
     }
   }
-  fs::path action_scan_root = state.robot_dir;
-  if (state.options.robot_dir.empty() &&
-      state.config_dir.filename() == "configuration") {
-    const fs::path parent = state.config_dir.parent_path();
-    if (parent.filename() == "main_processor") {
-      action_scan_root = parent.parent_path();
-    } else {
-      action_scan_root = parent;
-    }
-  }
-  DiscoverCppActions(action_scan_root, state.actions, state.load_warnings);
-  std::vector<std::string> py_node_targets;
-  if (const auto* subs_tbl = cfg.toml_data["subsystems"].as_table()) {
-    for (const auto& [_, sval] : *subs_tbl) {
-      if (const auto* stbl = sval.as_table()) {
-        if (const auto node = (*stbl)["node"].value<std::string>();
-            node && !node->empty()) {
-          py_node_targets.push_back(*node);
-        }
-      }
-    }
-  }
-  DiscoverPythonActions(action_scan_root, py_node_targets, state.actions,
-                        state.load_warnings);
 
   if (const auto layout_path =
           FindVisionLayoutPath(cfg, state.config_dir, subsystem_files)) {

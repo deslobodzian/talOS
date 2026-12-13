@@ -294,38 +294,25 @@ TEST(AutoApiExtendedTest,
                 "  \"schema_version\": 1,\n"
                 "  \"actions\": [\n"
                 "    {\"name\": \"manifest_score\", \"summary\": \"Score from "
-                "manifest\", "
-                "\"kind\": \"cpp\", \"subsystem\": \"launcher\", "
-                "\"default_timeout_s\": 1.75}\n"
+                "manifest\", \"kind\": \"cpp\", \"subsystem\": \"launcher\", "
+                "\"default_timeout_s\": 1.75},\n"
+                "    {\"name\": \"score_high\", \"summary\": \"Move arm and "
+                "score\", \"kind\": \"cpp\", \"subsystem\": \"arm\", "
+                "\"default_timeout_s\": 2.5},\n"
+                "    {\"name\": \"drop_piece\", \"summary\": \"Release game "
+                "piece\", \"kind\": \"python\", \"subsystem\": \"intake\"},\n"
+                "    {\"name\": \"climb_seq\", \"summary\": \"Climb "
+                "sequence\", \"kind\": \"cpp\", \"subsystem\": \"climber\", "
+                "\"default_timeout_s\": 3.0}\n"
                 "  ]\n"
                 "}\n");
 
-  // Student C++ actions source (including comments, raw strings, and tests).
-  WriteTextFile(
-      root / "main_processor" / "autonomous" / "actions.cc",
-      "// registry.Register(\"commented_out\", \"ignore\", act);\n"
-      "/* actions->RegisterInstant(\"block_commented\", \"ignore\", fn); */\n"
-      "void SetupActions() {\n"
-      "  const char* s = \"reg.Register(\\\"string_fake\\\", \\\"no\\\", "
-      "x)\";\n"
-      "  registry.Register(\"score_high\", \"Move arm and score\",\n"
-      "                    std::make_unique<ScoreAction>(), \"arm\", 2.5);\n"
-      "  actions->RegisterInstant(\"drop_piece\", \"Release game piece\",\n"
-      "                           [&]() { intake.Drop(); }, \"intake\");\n"
-      "  reg.RegisterFn(\"climb_seq\", \"Climb sequence\",\n"
-      "                 on_start, on_step, on_cancel, \"climber\", 3.0);\n"
-      "}\n");
-  WriteTextFile(
-      root / "main_processor" / "autonomous" / "actions_test.cc",
-      "void TestOnly() { reg.Register(\"unit_test_fake\", \"skip\", act); }\n");
-
-  // Symlink inside main_processor/autonomous/ must be skipped safely.
-  const fs::path outside = root / "outside_actions.cc";
-  WriteTextFile(
-      outside,
-      "void Evil() { reg.Register(\"symlink_fake\", \"skip\", act); }\n");
-  fs::create_symlink(outside,
-                     root / "main_processor" / "autonomous" / "link.cc");
+  // Symlinked auto_actions.json at robot root must be refused safely.
+  const fs::path outside = root / "outside_actions.json";
+  WriteTextFile(outside,
+                "{\"schema_version\": 1, \"actions\": "
+                "[{\"name\": \"symlink_fake\", \"subsystem\": \"arm\"}]}\n");
+  fs::create_symlink(outside, root / "auto_actions.json");
 
   // Malformed .path.json must surface in load_warnings (not silently dropped).
   WriteTextFile(cfg / "trajectories" / "broken.path.json", "{not valid json");
@@ -362,7 +349,7 @@ TEST(AutoApiExtendedTest,
   }
   EXPECT_TRUE(saw_broken_warning) << proj["load_warnings"].dump();
 
-  // Actions discovered from TOML + manifest + C++ scan without false positives.
+  // Actions discovered from TOML + auto_actions.json without symlink escape.
   std::map<std::string, json> by_name;
   for (const auto& a : proj["actions"]) {
     by_name[a["name"].get<std::string>()] = a;
@@ -384,24 +371,17 @@ TEST(AutoApiExtendedTest,
   EXPECT_EQ(by_name["score_high"]["subsystem"], "arm");
   EXPECT_DOUBLE_EQ(by_name["score_high"]["default_timeout_s"].get<double>(),
                    2.5);
-  EXPECT_EQ(by_name["score_high"]["file_path"],
-            "main_processor/autonomous/actions.cc");
-  EXPECT_EQ(by_name["score_high"]["line"], 5);
 
   ASSERT_TRUE(by_name.contains("drop_piece"));
+  EXPECT_EQ(by_name["drop_piece"]["kind"], "python");
   EXPECT_EQ(by_name["drop_piece"]["subsystem"], "intake");
-  EXPECT_EQ(by_name["drop_piece"]["line"], 7);
 
   ASSERT_TRUE(by_name.contains("climb_seq"));
+  EXPECT_EQ(by_name["climb_seq"]["kind"], "cpp");
   EXPECT_EQ(by_name["climb_seq"]["subsystem"], "climber");
   EXPECT_DOUBLE_EQ(by_name["climb_seq"]["default_timeout_s"].get<double>(),
                    3.0);
-  EXPECT_EQ(by_name["climb_seq"]["line"], 9);
 
-  EXPECT_FALSE(by_name.contains("commented_out"));
-  EXPECT_FALSE(by_name.contains("block_commented"));
-  EXPECT_FALSE(by_name.contains("string_fake"));
-  EXPECT_FALSE(by_name.contains("unit_test_fake"));
   EXPECT_FALSE(by_name.contains("symlink_fake"));
 }
 

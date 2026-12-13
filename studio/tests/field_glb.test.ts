@@ -13,12 +13,16 @@ import * as THREE from 'three';
 import {createStaticStudio, StudioProvider} from '../src/data/studio';
 import {pose3dPanel} from '../src/panels/pose3d';
 import {
+  autoLoadBridgeFieldGlb,
+  DEFAULT_BRIDGE_FIELD_GLB_PATH,
   disposeFieldModel,
   FIELD_MODEL_ROTATION_X,
   FieldModelLoader,
+  hasFieldGlbCapability,
   isFinitePose,
   loadFieldModel,
-  MAX_FIELD_MODEL_BYTES
+  MAX_FIELD_MODEL_BYTES,
+  parseFieldGlbCapabilityPath
 } from '../src/panels/pose3d/field_model';
 
 const MM = 0.001;
@@ -561,4 +565,52 @@ test('isFinitePose and Pose3dPanel reject non-finite chassis poses', () => {
   const infStaleHtml = renderPose({...valid, yaw: Infinity}, '5000000000');
   assert.match(infStaleHtml, /Pose unavailable/);
   assert.doesNotMatch(infStaleHtml, /Pose STALE/);
+});
+
+// REQ-DEV-42, REQ-DEV-56
+test('/api/capabilities field_glb parsing accepts boolean true and safe relative paths identically to robot_glb', async () => {
+  assert.equal(DEFAULT_BRIDGE_FIELD_GLB_PATH, '/field.glb');
+  assert.equal(parseFieldGlbCapabilityPath({field_glb: true}), '/field.glb');
+  assert.equal(hasFieldGlbCapability({field_glb: true}), true);
+  assert.equal(parseFieldGlbCapabilityPath({field_glb: '/field.glb'}), '/field.glb');
+  assert.equal(hasFieldGlbCapability({field_glb: '/field.glb'}), true);
+  assert.equal(parseFieldGlbCapabilityPath({field_glb: false}), null);
+  assert.equal(hasFieldGlbCapability({field_glb: false}), false);
+  assert.equal(parseFieldGlbCapabilityPath({field_glb: null}), null);
+  assert.equal(hasFieldGlbCapability({}), false);
+  assert.equal(parseFieldGlbCapabilityPath({field_glb: 'https://cdn.example/field.glb'}), null);
+  assert.equal(parseFieldGlbCapabilityPath({field_glb: '//cdn.example/field.glb'}), null);
+
+  const glb = triangleGlb();
+  const fetchedUrls: string[] = [];
+  let loadedScene: THREE.Group|null = null;
+  const loader = new FieldModelLoader({
+    onLoad(scene) { loadedScene = scene; },
+    onError(msg) { assert.fail(`unexpected error: ${msg}`); }
+  });
+  const res = await autoLoadBridgeFieldGlb('http://127.0.0.1:5800', loader, {
+    fetchFn: async (url) => {
+      fetchedUrls.push(url);
+      if (url.endsWith('/api/capabilities')) {
+        return new Response(JSON.stringify({field_glb: true}), {status: 200});
+      }
+      if (url.endsWith('/field.glb')) {
+        return new Response(glb, {
+          status: 200,
+          headers: {'Content-Type': 'model/gltf-binary'}
+        });
+      }
+      return new Response('', {status: 404});
+    }
+  });
+  assert.deepEqual(fetchedUrls, [
+    'http://127.0.0.1:5800/api/capabilities',
+    'http://127.0.0.1:5800/field.glb'
+  ]);
+  assert.deepEqual(res, {
+    availableUrl: 'http://127.0.0.1:5800/field.glb',
+    loaded: true
+  });
+  assert.ok(loadedScene);
+  loader.destroy();
 });

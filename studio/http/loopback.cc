@@ -1,6 +1,5 @@
 #include "studio/http/loopback.h"
 
-#include <algorithm>
 #include <charconv>
 #include <cstddef>
 #include <utility>
@@ -12,8 +11,6 @@ namespace {
 
 namespace fs = std::filesystem;
 
-constexpr std::string_view kLoopbackNames[] = {"127.0.0.1", "localhost",
-                                               "[::1]"};
 constexpr int kMinTcpPort = 1;
 constexpr int kMaxTcpPort = 65535;
 constexpr std::uint16_t kHttpDefaultPort = 80;
@@ -21,8 +18,45 @@ constexpr int kHexDigitBase = 10;
 constexpr int kHexHighNibbleMultiplier = 16;
 constexpr int kHttpStatusOk = 200;
 constexpr int kHttpStatusBadRequest = 400;
+constexpr int kHttpStatusForbidden = 403;
 constexpr int kHttpStatusNotFound = 404;
 constexpr int kHttpStatusContentTooLarge = 413;
+constexpr int kHttpStatusUnsupportedMediaType = 415;
+constexpr std::string_view kSchemeSep = "://";
+
+char AsciiLower(char c) noexcept {
+  return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+bool EqualsIgnoreCase(std::string_view a, std::string_view b) noexcept {
+  if (a.size() != b.size()) return false;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (AsciiLower(a[i]) != AsciiLower(b[i])) return false;
+  }
+  return true;
+}
+
+bool IsHostChar(char c) noexcept {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+         (c >= '0' && c <= '9') || c == '-' || c == '.';
+}
+
+bool IsIpv6Char(char c) noexcept {
+  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+         (c >= 'A' && c <= 'F') || c == ':' || c == '.';
+}
+
+std::optional<std::uint16_t> ParseStrictPort(std::string_view digits) noexcept {
+  if (digits.empty() || digits.front() == '0') return std::nullopt;
+  int port = 0;
+  const auto [end, error] =
+      std::from_chars(digits.data(), digits.data() + digits.size(), port);
+  if (error != std::errc{} || end != digits.data() + digits.size() ||
+      port < kMinTcpPort || port > kMaxTcpPort) {
+    return std::nullopt;
+  }
+  return static_cast<std::uint16_t>(port);
+}
 
 int HexNibble(char c) {
   if (c >= '0' && c <= '9') return c - '0';
@@ -75,39 +109,197 @@ Response StaticFile(const fs::path& root, std::string_view url,
   }
 }
 
-int LoopbackPort(std::string_view text) {
-  for (const std::string_view name : kLoopbackNames) {
-    if (!text.starts_with(name) || text.size() <= name.size() + 1 ||
-        text[name.size()] != ':') {
-      continue;
+std::optional<ParsedAuthority> ParseAuthority(std::string_view authority) {
+  if (authority.empty()) return std::nullopt;
+  std::string_view host;
+  std::optional<std::uint16_t> port;
+  if (authority.front() == '[') {
+    const std::size_t close = authority.find(']');
+    if (close == std::string_view::npos || close <= 1) return std::nullopt;
+    const std::string_view inside = authority.substr(1, close - 1);
+    for (const char c : inside) {
+      if (!IsIpv6Char(c)) return std::nullopt;
     }
-    const std::string_view digits = text.substr(name.size() + 1);
-    int port = -1;
-    const auto [end, error] =
-        std::from_chars(digits.data(), digits.data() + digits.size(), port);
-    if (error != std::errc{} || end != digits.data() + digits.size() ||
-        digits.front() == '0' || port < kMinTcpPort || port > kMaxTcpPort) {
-      return -1;
+    const std::string_view rest = authority.substr(close + 1);
+    if (!rest.empty()) {
+      if (rest.front() != ':') return std::nullopt;
+      port = ParseStrictPort(rest.substr(1));
+      if (!port) return std::nullopt;
     }
-    return port;
+    host = authority.substr(0, close + 1);
+  } else {
+    const std::size_t colon = authority.find(':');
+    if (colon != std::string_view::npos) {
+      port = ParseStrictPort(authority.substr(colon + 1));
+      if (!port) return std::nullopt;
+      host = authority.substr(0, colon);
+    } else {
+      host = authority;
+    }
+    if (host.empty()) return std::nullopt;
+    for (const char c : host) {
+      if (!IsHostChar(c)) return std::nullopt;
+    }
   }
-  return -1;
+  std::string lower;
+  lower.reserve(host.size());
+  for (const char c : host) lower.push_back(AsciiLower(c));
+  return ParsedAuthority{.host = std::move(lower), .port = port};
+}
+
+std::optional<std::uint16_t> ExtractAuthorityPort(std::string_view authority) {
+  const auto parsed = ParseAuthority(authority);
+  return parsed ? parsed->port : std::nullopt;
+}
+
+bool IsLoopbackHost(std::string_view lower_host) noexcept {
+  return lower_host == "127.0.0.1" || lower_host == "localhost" ||
+         lower_host == "[::1]";
+}
+
+int LoopbackPort(std::string_view text) {
+  const auto parsed = ParseAuthority(text);
+  if (!parsed || !parsed->port || !IsLoopbackHost(parsed->host)) return -1;
+  return static_cast<int>(*parsed->port);
 }
 
 bool AllowedHost(std::string_view host, std::uint16_t port) {
-  if (port == kHttpDefaultPort &&
-      std::find(std::begin(kLoopbackNames), std::end(kLoopbackNames), host) !=
-          std::end(kLoopbackNames)) {
-    return true;
-  }
-  return LoopbackPort(host) == port;
+  const auto parsed = ParseAuthority(host);
+  if (!parsed || !IsLoopbackHost(parsed->host)) return false;
+  if (!parsed->port) return port == kHttpDefaultPort;
+  return *parsed->port == port;
 }
 
-std::string AllowedOrigin(std::string_view origin) {
-  constexpr std::string_view kScheme = "http://";
-  if (!origin.starts_with(kScheme)) return {};
-  return LoopbackPort(origin.substr(kScheme.size())) > 0 ? std::string{origin}
-                                                         : std::string{};
+bool IsAllowedLoopbackOrigin(std::string_view origin,
+                             const LoopbackOriginPolicy& policy) {
+  const std::size_t sep = origin.find(kSchemeSep);
+  if (sep == std::string_view::npos) return false;
+  const std::string_view scheme = origin.substr(0, sep);
+  const bool scheme_ok =
+      EqualsIgnoreCase(scheme, "http") ||
+      (policy.allow_https && EqualsIgnoreCase(scheme, "https"));
+  if (!scheme_ok) return false;
+
+  const auto origin_auth =
+      ParseAuthority(origin.substr(sep + kSchemeSep.size()));
+  if (!origin_auth) return false;
+  if (!policy.allow_default_port && !origin_auth->port) return false;
+
+  if (policy.matching_host.has_value()) {
+    const auto request_auth = ParseAuthority(*policy.matching_host);
+    if (!request_auth) return false;
+    return origin_auth->host == request_auth->host ||
+           IsLoopbackHost(origin_auth->host);
+  }
+  return IsLoopbackHost(origin_auth->host);
+}
+
+std::string AllowedOrigin(std::string_view origin,
+                          const LoopbackOriginPolicy& policy) {
+  return IsAllowedLoopbackOrigin(origin, policy) ? std::string{origin}
+                                                 : std::string{};
+}
+
+WriteOriginCheck CheckWriteOriginHeaders(
+    std::span<const std::pair<std::string_view, std::string_view>> headers,
+    const WriteOriginPolicy& policy) {
+  WriteOriginCheck out;
+  std::string_view host;
+  int host_count = 0;
+  std::string_view origin;
+  int origin_count = 0;
+  std::string_view content_type;
+  int content_type_count = 0;
+  for (const auto& [key, value] : headers) {
+    if (key == "host") {
+      ++host_count;
+      host = value;
+    } else if (key == "origin") {
+      ++origin_count;
+      origin = value;
+    } else if (key == "content-type") {
+      ++content_type_count;
+      content_type = value;
+    }
+  }
+  if (host_count != 1) {
+    out.status = kHttpStatusForbidden;
+    out.error = "missing or duplicate Host header";
+    return out;
+  }
+  const auto host_auth = ParseAuthority(host);
+  if (!host_auth) {
+    out.status = kHttpStatusForbidden;
+    out.error = "invalid Host header";
+    return out;
+  }
+  if (policy.loopback_only && !IsLoopbackHost(host_auth->host)) {
+    out.status = kHttpStatusForbidden;
+    out.error = "non-loopback Host header refused";
+    return out;
+  }
+  if (policy.bound_port != 0 && host_auth->port &&
+      *host_auth->port != policy.bound_port) {
+    out.status = kHttpStatusForbidden;
+    out.error = "Host header port does not match listener";
+    return out;
+  }
+  if (origin_count > 1) {
+    out.status = kHttpStatusForbidden;
+    out.error = "duplicate Origin header refused";
+    return out;
+  }
+  if (origin_count == 1) {
+    LoopbackOriginPolicy origin_policy{
+        .allow_https = policy.allow_https_origin,
+        .allow_default_port = policy.allow_default_origin_port,
+        .matching_host = policy.allow_matching_host_origin
+                             ? std::optional<std::string_view>{host}
+                             : std::nullopt,
+    };
+    if (!IsAllowedLoopbackOrigin(origin, origin_policy)) {
+      out.status = kHttpStatusForbidden;
+      out.error = "cross-origin write request refused";
+      return out;
+    }
+    out.allowed_origin = std::string{origin};
+  }
+  if (policy.require_json_content_type &&
+      (content_type_count != 1 || !IsJsonContentType(content_type))) {
+    out.status = kHttpStatusUnsupportedMediaType;
+    out.error = "Content-Type must be application/json";
+    return out;
+  }
+  out.ok = true;
+  out.status = kHttpStatusOk;
+  return out;
+}
+
+std::string AllowedCorsOriginForHeaders(
+    std::span<const std::pair<std::string_view, std::string_view>> headers,
+    bool allow_https, bool allow_default_port, bool allow_matching_host) {
+  std::string_view host;
+  int host_count = 0;
+  std::string_view origin;
+  int origin_count = 0;
+  for (const auto& [key, value] : headers) {
+    if (key == "host") {
+      ++host_count;
+      host = value;
+    } else if (key == "origin") {
+      ++origin_count;
+      origin = value;
+    }
+  }
+  if (origin_count != 1 || host_count != 1) return {};
+  const LoopbackOriginPolicy policy{
+      .allow_https = allow_https,
+      .allow_default_port = allow_default_port,
+      .matching_host = allow_matching_host
+                           ? std::optional<std::string_view>{host}
+                           : std::nullopt,
+  };
+  return AllowedOrigin(origin, policy);
 }
 
 bool IsJsonContentType(std::string_view content_type) noexcept {

@@ -1,18 +1,22 @@
 // The 3D viewport's field model: a self-contained glTF binary (Y-up, metres)
-// turned into the viewport's Z-up field frame. The panel and its test load
-// a GLB through this one function, so the test holds the panel's frame.
+// turned into the viewport's Z-up field frame. Thin domain wrapper over
+// `./glb_model` so field and robot GLB loading share one audited path.
 
 import type * as THREE from 'three';
 
 import type {Pose} from '../../core';
+import {DEFAULT_BRIDGE_FIELD_GLB_PATH} from '../../data/disabled_writes';
 import {
+  autoLoadBridgeGlb,
   disposeGlbModel,
-  fetchBoundedGlbBuffer,
+  fetchBridgeGlbUrl,
+  fetchGlbSource,
   GLTF_Y_UP_TO_Z_UP_ROTATION_X,
   GlbModelLoader,
-  isSafeRelativeBridgePath,
   loadGlbScene,
   MAX_GLB_MODEL_BYTES,
+  parseGlbCapabilityPath,
+  type BridgeGlbSpec,
   type GlbFetchFn,
   type GlbModelCallbacks,
   type GlbModelSource
@@ -23,10 +27,22 @@ import {
 // no turn.
 export const FIELD_MODEL_ROTATION_X = GLTF_Y_UP_TO_Z_UP_ROTATION_X;
 
-// Upper bound on a user-selected field GLB (64 MiB): far above any real
-// field model while preventing multi-gigabyte allocations from corrupt or
-// accidental picks.
+// Upper bound on a user-selected field GLB (64 MiB).
 export const MAX_FIELD_MODEL_BYTES = MAX_GLB_MODEL_BYTES;
+
+// Default same-origin route served by studio_bridge when a field GLB is configured.
+export {DEFAULT_BRIDGE_FIELD_GLB_PATH};
+
+const FIELD_GLB_SPEC: BridgeGlbSpec = {
+  capabilityKey: 'field_glb',
+  defaultPath: DEFAULT_BRIDGE_FIELD_GLB_PATH,
+  label: 'Field model',
+  maxBytes: MAX_FIELD_MODEL_BYTES
+};
+
+export type FieldModelSource = GlbModelSource;
+export type FieldModelCallbacks = GlbModelCallbacks;
+export type FieldGlbFetchFn = GlbFetchFn;
 
 export function isFinitePose(pose: Pose): boolean {
   return Number.isFinite(pose.x) && Number.isFinite(pose.y) &&
@@ -34,10 +50,6 @@ export function isFinitePose(pose: Pose): boolean {
       Number.isFinite(pose.pitch) && Number.isFinite(pose.yaw);
 }
 
-// Disposes every geometry, material, texture, skeleton and instanced-mesh
-// buffer reachable from `model`, each unique resource once. When `exclude`
-// is provided (e.g. a kept scene from a multi-scene GLB), resources shared
-// with `exclude` are left intact.
 export function disposeFieldModel(model: THREE.Object3D,
                                   exclude?: THREE.Object3D): void {
   disposeGlbModel(model, exclude);
@@ -47,12 +59,9 @@ export async function loadFieldModel(glb: ArrayBuffer): Promise<THREE.Group> {
   return loadGlbScene(glb, {
     rotationX: FIELD_MODEL_ROTATION_X,
     maxBytes: MAX_FIELD_MODEL_BYTES,
-    label: 'Field model'
+    label: FIELD_GLB_SPEC.label
   });
 }
-
-export type FieldModelSource = GlbModelSource;
-export type FieldModelCallbacks = GlbModelCallbacks;
 
 export class FieldModelLoader extends GlbModelLoader {
   constructor(
@@ -62,8 +71,6 @@ export class FieldModelLoader extends GlbModelLoader {
   }
 }
 
-export type FieldGlbFetchFn = GlbFetchFn;
-
 // Suppresses duplicate primitive static field geometry while a GLB field model
 // is loaded to avoid z-fighting; robot, wheels, cameras, AprilTags, and dynamic
 // game pieces stay visible.
@@ -72,68 +79,37 @@ export function shouldRenderSimFieldScene(
   return layerEnabled && hasSimScene && !hasGlbModel;
 }
 
-// Queries `/api/capabilities` on the connected bridge and returns the same-origin
-// URL for the configured field `.glb`, or null when unconfigured (avoiding any
-// speculative `/field.glb` fetch and zero 404 console errors).
-export async function fetchBridgeFieldGlbUrl(
-    bridgeHttpUrl: string,
-    options?: {fetchFn?: FieldGlbFetchFn; signal?: AbortSignal}): Promise<string|null> {
-  const fetchFn = options?.fetchFn ?? globalThis.fetch;
-  try {
-    const resp = await fetchFn(`${bridgeHttpUrl}/api/capabilities`, {
-      cache: 'no-store',
-      signal: options?.signal
-    });
-    if (!resp.ok) return null;
-    const raw: unknown = await resp.json();
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-    const fieldGlb = (raw as Record<string, unknown>).field_glb;
-    if (!isSafeRelativeBridgePath(fieldGlb)) {
-      return null;
-    }
-    return `${bridgeHttpUrl}${fieldGlb}`;
-  } catch {
-    return null;
-  }
+export function parseFieldGlbCapabilityPath(raw: unknown): string|null {
+  return parseGlbCapabilityPath(
+      raw, FIELD_GLB_SPEC.capabilityKey, FIELD_GLB_SPEC.defaultPath);
 }
 
-// Fetches a bridge-served field `.glb` into a validated `FieldModelSource`
-// suitable for `FieldModelLoader.load()`.
+export function hasFieldGlbCapability(raw: unknown): boolean {
+  return parseFieldGlbCapabilityPath(raw) !== null;
+}
+
+export async function fetchBridgeFieldGlbUrl(
+    bridgeHttpUrl: string,
+    options?: {fetchFn?: FieldGlbFetchFn; signal?: AbortSignal}):
+    Promise<string|null> {
+  return fetchBridgeGlbUrl(bridgeHttpUrl, FIELD_GLB_SPEC, options);
+}
+
 export async function fetchFieldGlbSource(
     url: string,
     options?: {fetchFn?: FieldGlbFetchFn; signal?: AbortSignal}):
     Promise<FieldModelSource|null> {
-  try {
-    const buf = await fetchBoundedGlbBuffer(url, {
-      fetchFn: options?.fetchFn,
-      signal: options?.signal,
-      maxBytes: MAX_FIELD_MODEL_BYTES,
-      label: 'Field model'
-    });
-    return {
-      size: buf.byteLength,
-      arrayBuffer: async () => buf
-    };
-  } catch {
-    return null;
-  }
+  return fetchGlbSource(url, {
+    ...options,
+    maxBytes: MAX_FIELD_MODEL_BYTES,
+    label: FIELD_GLB_SPEC.label
+  });
 }
 
-// Auto-loads a configured bridge field `.glb` through `FieldModelLoader` when
-// advertised by `/api/capabilities`, skipping `/field.glb` entirely when absent.
 export async function autoLoadBridgeFieldGlb(
     bridgeHttpUrl: string,
     loader: Pick<FieldModelLoader, 'load'>,
     options?: {fetchFn?: FieldGlbFetchFn; signal?: AbortSignal}):
     Promise<{availableUrl: string|null; loaded: boolean}> {
-  const availableUrl = await fetchBridgeFieldGlbUrl(bridgeHttpUrl, options);
-  if (!availableUrl || options?.signal?.aborted) {
-    return {availableUrl: null, loaded: false};
-  }
-  const source = await fetchFieldGlbSource(availableUrl, options);
-  if (!source || options?.signal?.aborted) {
-    return {availableUrl, loaded: false};
-  }
-  await loader.load(source);
-  return {availableUrl, loaded: true};
+  return autoLoadBridgeGlb(bridgeHttpUrl, loader, FIELD_GLB_SPEC, options);
 }

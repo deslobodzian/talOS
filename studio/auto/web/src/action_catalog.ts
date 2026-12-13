@@ -195,8 +195,7 @@ function escapeCppString(s: string): string {
 }
 
 // Generates a zero-allocation `frc::autonomous::ActionRegistry::RegisterFn`
-// snippet matching `frc/autonomous/action.h` AND the offline C++ scanner in
-// `studio/auto/auto_actions_scan.cc`.
+// snippet matching `frc/autonomous/action.h`.
 export function generateCppActionSnippet(
   name: string,
   summary = 'Describe what this action does',
@@ -240,8 +239,7 @@ function escapePythonString(s: string): string {
 }
 
 // Generates a `talos.DynamicActionSpec` snippet matching
-// `talOS/python/talos/_dynamic_actions.py` AND the offline Python scanner in
-// `studio/auto/auto_actions_py_scan.cc`.
+// `talOS/python/talos/_dynamic_actions.py`.
 export function generatePythonActionSnippet(
   name: string,
   subsystem = 'mechanism',

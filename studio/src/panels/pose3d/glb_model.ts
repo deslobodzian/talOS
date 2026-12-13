@@ -5,6 +5,13 @@
 import * as THREE from 'three';
 import {GLTFLoader} from 'three/examples/jsm/loaders/GLTFLoader.js';
 
+import {
+  isSafeRelativeBridgePath,
+  parseGlbCapabilityPath
+} from '../../data/disabled_writes';
+
+export {isSafeRelativeBridgePath, parseGlbCapabilityPath};
+
 // glTF's +Y up turned to talOS's Z-up frame (+X forward, +Y left, +Z up) about
 // +X: maps glTF (x, y, z) to Z-up (x, -z, y).
 export const GLTF_Y_UP_TO_Z_UP_ROTATION_X = Math.PI / 2;
@@ -247,11 +254,104 @@ export async function fetchBoundedGlbBuffer(
   return buf;
 }
 
-// Returns true for same-origin relative paths like `/field.glb` or `/robot.glb`,
-// rejecting protocol-relative (`//...`) and absolute URLs (zero CDN).
-export function isSafeRelativeBridgePath(value: unknown): value is string {
-  return typeof value === 'string' && value.startsWith('/') &&
-      !value.startsWith('//');
+export type BridgeGlbSpec = {
+  readonly capabilityKey: string;
+  readonly defaultPath: string;
+  readonly label: string;
+  readonly maxBytes?: number;
+};
+
+// Fetches a same-origin bridge GLB binary while enforcing path confinement
+// (relative `/...` only, zero CDN) and bounded byte size.
+export async function fetchBridgeGlb(
+    spec: Pick<BridgeGlbSpec, 'defaultPath'|'label'|'maxBytes'>,
+    signal?: AbortSignal,
+    options?: {
+      bridgeHttpUrl?: string;
+      path?: string;
+      fetchFn?: GlbFetchFn;
+    }): Promise<ArrayBuffer> {
+  const path = options?.path ?? spec.defaultPath;
+  if (!isSafeRelativeBridgePath(path)) {
+    throw Error(`${spec.label} path must be same-origin relative`);
+  }
+  const url = `${options?.bridgeHttpUrl ?? ''}${path}`;
+  return fetchBoundedGlbBuffer(url, {
+    fetchFn: options?.fetchFn,
+    signal,
+    maxBytes: spec.maxBytes ?? MAX_GLB_MODEL_BYTES,
+    label: spec.label
+  });
+}
+
+// Queries `/api/capabilities` on the connected bridge and returns the
+// same-origin URL for `spec.capabilityKey`, or null when unconfigured
+// (avoiding speculative fetches and 404 console errors).
+export async function fetchBridgeGlbUrl(
+    bridgeHttpUrl: string,
+    spec: Pick<BridgeGlbSpec, 'capabilityKey'|'defaultPath'>,
+    options?: {fetchFn?: GlbFetchFn; signal?: AbortSignal}):
+    Promise<string|null> {
+  const fetchFn = options?.fetchFn ?? globalThis.fetch;
+  try {
+    const resp = await fetchFn(`${bridgeHttpUrl}/api/capabilities`, {
+      cache: 'no-store',
+      signal: options?.signal
+    });
+    if (!resp.ok) return null;
+    const raw: unknown = await resp.json();
+    const path =
+        parseGlbCapabilityPath(raw, spec.capabilityKey, spec.defaultPath);
+    return path ? `${bridgeHttpUrl}${path}` : null;
+  } catch {
+    return null;
+  }
+}
+
+// Fetches a bridge-served GLB into a validated `GlbModelSource` suitable for
+// `GlbModelLoader.load()`, returning null on any fetch or size failure.
+export async function fetchGlbSource(
+    url: string,
+    options?: {
+      fetchFn?: GlbFetchFn;
+      signal?: AbortSignal;
+      maxBytes?: number;
+      label?: string;
+    }): Promise<GlbModelSource|null> {
+  try {
+    const buf = await fetchBoundedGlbBuffer(url, options);
+    return {
+      size: buf.byteLength,
+      arrayBuffer: async () => buf
+    };
+  } catch {
+    return null;
+  }
+}
+
+// Auto-loads a bridge-advertised GLB through `loader` when advertised by
+// `/api/capabilities`, skipping the asset fetch completely when absent.
+export async function autoLoadBridgeGlb(
+    bridgeHttpUrl: string,
+    loader: Pick<GlbModelLoader, 'load'>,
+    spec: BridgeGlbSpec,
+    options?: {fetchFn?: GlbFetchFn; signal?: AbortSignal}):
+    Promise<{availableUrl: string|null; loaded: boolean}> {
+  const availableUrl = await fetchBridgeGlbUrl(bridgeHttpUrl, spec, options);
+  if (!availableUrl || options?.signal?.aborted) {
+    return {availableUrl: null, loaded: false};
+  }
+  const source = await fetchGlbSource(availableUrl, {
+    fetchFn: options?.fetchFn,
+    signal: options?.signal,
+    maxBytes: spec.maxBytes ?? MAX_GLB_MODEL_BYTES,
+    label: spec.label
+  });
+  if (!source || options?.signal?.aborted) {
+    return {availableUrl, loaded: false};
+  }
+  await loader.load(source);
+  return {availableUrl, loaded: true};
 }
 
 // Coordinates asynchronous GLB model loads for the 3D viewport: rejects

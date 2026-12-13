@@ -13,6 +13,14 @@ export interface DisabledGate {
   ds_fresh: boolean;
 }
 
+// Capability wire value advertised by `/api/capabilities` for optional 3D GLB
+// models: either a same-origin relative path (`"/field.glb"`), boolean `true`
+// (resolving to the endpoint's default relative path), `false`, or `null`.
+export type GlbCapabilityValue = boolean|string|null;
+
+export const DEFAULT_BRIDGE_FIELD_GLB_PATH = '/field.glb';
+export const DEFAULT_BRIDGE_ROBOT_GLB_PATH = '/robot.glb';
+
 export interface CapabilitiesResponse {
   writes_enabled: boolean;
   auto_selector_available: boolean;
@@ -21,8 +29,8 @@ export interface CapabilitiesResponse {
   disabled_gate: DisabledGate;
   simulation?: boolean;
   sim_ds_enabled?: boolean;
-  field_glb?: string|null;
-  robot_glb?: boolean|string|null;
+  field_glb?: GlbCapabilityValue;
+  robot_glb?: GlbCapabilityValue;
 }
 
 export interface StartPose {
@@ -225,6 +233,26 @@ export function classifyDisabledGate(
 
 export function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+// Returns true for same-origin relative paths like `/field.glb` or `/robot.glb`,
+// rejecting protocol-relative (`//...`) and absolute URLs (zero CDN).
+export function isSafeRelativeBridgePath(value: unknown): value is string {
+  return typeof value === 'string' && value.startsWith('/') &&
+      !value.startsWith('//');
+}
+
+// Parses a GLB capability field (`field_glb` or `robot_glb`) from a raw
+// `/api/capabilities` payload. Accepts either boolean `true` (resolving to
+// `defaultPath`) or a safe same-origin relative path (`"/..."`), rejecting
+// external/protocol-relative URLs (zero CDN) and returning null otherwise.
+export function parseGlbCapabilityPath(
+    raw: unknown, key: string, defaultPath: string): string|null {
+  if (!isRecord(raw)) return null;
+  const value = raw[key];
+  if (value === true) return defaultPath;
+  if (isSafeRelativeBridgePath(value)) return value;
+  return null;
 }
 
 export function parseDisabledGate(raw: unknown): DisabledGate|null {

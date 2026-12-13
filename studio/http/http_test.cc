@@ -182,7 +182,78 @@ TEST(LoopbackTest, ValidatesHostOriginAndStrictQueryParsing) {
   EXPECT_EQ(AllowedOrigin("http://127.0.0.1:5174"), "http://127.0.0.1:5174");
   EXPECT_EQ(AllowedOrigin("http://[::1]:5800"), "http://[::1]:5800");
   EXPECT_TRUE(AllowedOrigin("https://127.0.0.1:5800").empty());
+  EXPECT_TRUE(AllowedOrigin("http://127.0.0.1").empty());
   EXPECT_TRUE(AllowedOrigin("http://evil.example:5800").empty());
+
+  // Unified LoopbackOriginPolicy: explicit opt-in for https, default ports,
+  // and matching request Host (used by studio_bridge).
+  const LoopbackOriginPolicy https_policy{.allow_https = true,
+                                          .allow_default_port = true};
+  EXPECT_TRUE(IsAllowedLoopbackOrigin("https://127.0.0.1:5800", https_policy));
+  EXPECT_TRUE(IsAllowedLoopbackOrigin("https://localhost", https_policy));
+  EXPECT_EQ(AllowedOrigin("https://[::1]:5800", https_policy),
+            "https://[::1]:5800");
+  EXPECT_FALSE(IsAllowedLoopbackOrigin("https://evil.example", https_policy));
+
+  const LoopbackOriginPolicy bridge_policy{
+      .allow_https = true,
+      .allow_default_port = true,
+      .matching_host = std::string_view{"10.0.0.2:5800"},
+  };
+  EXPECT_TRUE(IsAllowedLoopbackOrigin("http://10.0.0.2:5800", bridge_policy));
+  EXPECT_TRUE(IsAllowedLoopbackOrigin("https://10.0.0.2:5173", bridge_policy));
+  EXPECT_TRUE(IsAllowedLoopbackOrigin("http://localhost:5173", bridge_policy));
+  EXPECT_FALSE(
+      IsAllowedLoopbackOrigin("http://evil.example:5800", bridge_policy));
+  // Fail closed when matching_host is set but empty or malformed.
+  EXPECT_FALSE(IsAllowedLoopbackOrigin(
+      "http://localhost:5800",
+      {.allow_https = true, .allow_default_port = true, .matching_host = ""}));
+  EXPECT_FALSE(IsAllowedLoopbackOrigin("http://localhost:5800",
+                                       {.allow_https = true,
+                                        .allow_default_port = true,
+                                        .matching_host = "bad host:5800"}));
+
+  // Strict authority parsing & port extraction.
+  const auto v6 = ParseAuthority("[FE80::1]:5800");
+  ASSERT_TRUE(v6.has_value());
+  EXPECT_EQ(v6->host, "[fe80::1]");
+  EXPECT_EQ(v6->port, std::optional<std::uint16_t>{5800});
+  EXPECT_EQ(ExtractAuthorityPort("[::1]:5800"),
+            std::optional<std::uint16_t>{5800});
+  EXPECT_EQ(ExtractAuthorityPort("localhost"), std::nullopt);
+  EXPECT_EQ(ExtractAuthorityPort("localhost:05800"), std::nullopt);
+  EXPECT_FALSE(ParseAuthority("localhost:0").has_value());
+  EXPECT_FALSE(ParseAuthority("localhost@evil.example").has_value());
+  EXPECT_TRUE(IsLoopbackHost("127.0.0.1"));
+  EXPECT_TRUE(IsLoopbackHost("localhost"));
+  EXPECT_TRUE(IsLoopbackHost("[::1]"));
+  EXPECT_FALSE(IsLoopbackHost("10.0.0.2"));
+
+  // Unified CheckWriteOriginHeaders and AllowedCorsOriginForHeaders.
+  using H = std::pair<std::string_view, std::string_view>;
+  const std::vector<H> ok_write{
+      {"host", "127.0.0.1:5800"},
+      {"origin", "https://127.0.0.1:5173"},
+      {"content-type", "application/json; charset=utf-8"},
+  };
+  const auto write_https_ok =
+      CheckWriteOriginHeaders(ok_write, {.bound_port = 5800,
+                                         .loopback_only = true,
+                                         .require_json_content_type = true,
+                                         .allow_https_origin = true});
+  EXPECT_TRUE(write_https_ok.ok) << write_https_ok.error;
+  EXPECT_EQ(write_https_ok.allowed_origin, "https://127.0.0.1:5173");
+  EXPECT_EQ(AllowedCorsOriginForHeaders(ok_write), "https://127.0.0.1:5173");
+
+  const auto write_http_only_fail =
+      CheckWriteOriginHeaders(ok_write, {.bound_port = 5800,
+                                         .loopback_only = true,
+                                         .require_json_content_type = true,
+                                         .allow_https_origin = false});
+  EXPECT_FALSE(write_http_only_fail.ok);
+  EXPECT_EQ(write_http_only_fail.status, 403);
+  EXPECT_EQ(AllowedCorsOriginForHeaders(ok_write, /*allow_https=*/false), "");
 
   EXPECT_TRUE(IsJsonContentType("application/json"));
   EXPECT_TRUE(IsJsonContentType("APPLICATION/JSON; charset=utf-8"));

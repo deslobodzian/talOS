@@ -28,10 +28,7 @@ copy_to_bin(
 cc_library(
     name = "auto_api",
     srcs = [
-        "auto_actions_py_scan.cc",
         "auto_actions_scan.cc",
-        "auto_actions_scan_common.cc",
-        "auto_actions_scan_common.h",
         "auto_api.cc",
         "auto_discovery.cc",
         "auto_discovery.h",
@@ -44,7 +41,6 @@ cc_library(
         "auto_toml.cc",
     ],
     hdrs = [
-        "auto_actions_py_scan.h",
         "auto_actions_scan.h",
         "auto_api.h",
         "auto_toml.h",
@@ -137,7 +133,7 @@ cc_test(
 )
 
 # Extended tests for corridor_m/stop_dwell lossless round-trip, time-accurate
-# evaluation, C++/manifest/AprilTag/footprint discovery, path CRUD, Choreo
+# evaluation, manifest/AprilTag/footprint discovery, path CRUD, Choreo
 # import, routine evaluate/save, and security boundaries.
 cc_test(
     name = "auto_api_extended_test",
@@ -162,9 +158,10 @@ cc_test(
     ],
 )
 
-# Unit + AutoApi integration tests for Python action scanning, C++ constexpr /
-# SetRequirements scanning, TOML/manifest requirements round-trip, and
-# PostRoutineValidate compound requirement conflict detection (REQ-OPS-51).
+# Unit + AutoApi integration tests for auto_actions.json v1 manifest discovery,
+# duplicate/precedence handling, malformed/symlink rejection, TOML/manifest
+# requirements round-trip, and PostRoutineValidate compound requirement
+# conflict detection (REQ-OPS-51).
 cc_test(
     name = "auto_actions_scan_test",
     size = "small",

@@ -102,7 +102,7 @@ struct WriteSecurityResult {
   std::string allowed_origin;
 };
 
-// Validates Host, Origin (reusing studio/bridge/origin.h), and optional
+// Validates Host, Origin (via studio/http/loopback.h), and optional
 // application/json Content-Type on write requests.
 WriteSecurityResult CheckWriteRequestHeaders(
     std::span<const std::pair<std::string_view, std::string_view>> headers,

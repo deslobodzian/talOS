@@ -1,5 +1,4 @@
 #include <algorithm>
-#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -12,7 +11,6 @@
 #include <utility>
 
 #include "studio/bridge/disabled_writes.h"
-#include "studio/bridge/origin.h"
 #include "studio/http/loopback.h"
 #include "talOS/hardware/tuning.h"
 
@@ -32,34 +30,8 @@ constexpr int kHttpBadRequest = 400;
 constexpr int kHttpForbidden = 403;
 constexpr int kHttpMethodNotAllowed = 405;
 constexpr int kHttpConflict = 409;
-constexpr int kHttpUnsupportedMediaType = 415;
 constexpr int kHttpNotImplemented = 501;
 constexpr int kHttpServiceUnavailable = 503;
-
-std::optional<std::uint16_t> ExtractAuthorityPort(std::string_view authority) {
-  std::string_view port_str;
-  if (authority.empty()) return std::nullopt;
-  if (authority.front() == '[') {
-    const std::size_t close = authority.find(']');
-    if (close == std::string_view::npos || close + 1 >= authority.size()) {
-      return std::nullopt;
-    }
-    if (authority[close + 1] != ':') return std::nullopt;
-    port_str = authority.substr(close + 2);
-  } else {
-    const std::size_t colon = authority.find(':');
-    if (colon == std::string_view::npos) return std::nullopt;
-    port_str = authority.substr(colon + 1);
-  }
-  unsigned parsed = 0;
-  const auto [end, ec] = std::from_chars(
-      port_str.data(), port_str.data() + port_str.size(), parsed);
-  if (ec != std::errc{} || end != port_str.data() + port_str.size() ||
-      parsed == 0 || parsed > 65535u) {
-    return std::nullopt;
-  }
-  return static_cast<std::uint16_t>(parsed);
-}
 
 json GateToJson(const DisabledGate& gate) {
   return json{
@@ -191,94 +163,29 @@ WriteSecurityResult CheckWriteRequestHeaders(
     std::span<const std::pair<std::string_view, std::string_view>> headers,
     std::uint16_t bound_port, bool loopback_only,
     bool require_json_content_type) {
-  WriteSecurityResult out;
-  std::string_view host;
-  int host_count = 0;
-  std::string_view origin;
-  int origin_count = 0;
-  std::string_view content_type;
-  int content_type_count = 0;
-  for (const auto& [key, value] : headers) {
-    if (key == "host") {
-      ++host_count;
-      host = value;
-    } else if (key == "origin") {
-      ++origin_count;
-      origin = value;
-    } else if (key == "content-type") {
-      ++content_type_count;
-      content_type = value;
-    }
-  }
-  if (host_count != 1) {
-    out.status = kHttpForbidden;
-    out.error = "missing or duplicate Host header";
-    return out;
-  }
-  const auto host_name = detail::ExtractAuthorityHost(host);
-  if (!host_name) {
-    out.status = kHttpForbidden;
-    out.error = "invalid Host header";
-    return out;
-  }
-  if (loopback_only && !detail::IsLoopbackHost(*host_name)) {
-    out.status = kHttpForbidden;
-    out.error = "non-loopback Host header refused";
-    return out;
-  }
-  if (bound_port != 0) {
-    if (const auto host_port = ExtractAuthorityPort(host);
-        host_port && *host_port != bound_port) {
-      out.status = kHttpForbidden;
-      out.error = "Host header port does not match listener";
-      return out;
-    }
-  }
-  if (origin_count > 1) {
-    out.status = kHttpForbidden;
-    out.error = "duplicate Origin header refused";
-    return out;
-  }
-  if (origin_count == 1) {
-    if (!AllowedWebSocketOrigin(origin, host)) {
-      out.status = kHttpForbidden;
-      out.error = "cross-origin write request refused";
-      return out;
-    }
-    out.allowed_origin = std::string{origin};
-  }
-  if (require_json_content_type &&
-      (content_type_count != 1 ||
-       !studio::http::IsJsonContentType(content_type))) {
-    out.status = kHttpUnsupportedMediaType;
-    out.error = "Content-Type must be application/json";
-    return out;
-  }
-  out.ok = true;
-  out.status = kHttpOk;
-  return out;
+  const studio::http::WriteOriginCheck checked =
+      studio::http::CheckWriteOriginHeaders(
+          headers, studio::http::WriteOriginPolicy{
+                       .bound_port = bound_port,
+                       .loopback_only = loopback_only,
+                       .require_json_content_type = require_json_content_type,
+                       .allow_https_origin = true,
+                       .allow_default_origin_port = true,
+                       .allow_matching_host_origin = true,
+                   });
+  return WriteSecurityResult{
+      .ok = checked.ok,
+      .status = checked.status,
+      .error = checked.error,
+      .allowed_origin = checked.allowed_origin,
+  };
 }
 
 std::string AllowedCorsOriginForHeaders(
     std::span<const std::pair<std::string_view, std::string_view>> headers) {
-  std::string_view host;
-  int host_count = 0;
-  std::string_view origin;
-  int origin_count = 0;
-  for (const auto& [key, value] : headers) {
-    if (key == "host") {
-      ++host_count;
-      host = value;
-    } else if (key == "origin") {
-      ++origin_count;
-      origin = value;
-    }
-  }
-  if (origin_count == 1 && host_count == 1 &&
-      AllowedWebSocketOrigin(origin, host)) {
-    return std::string{origin};
-  }
-  return {};
+  return studio::http::AllowedCorsOriginForHeaders(
+      headers, /*allow_https=*/true, /*allow_default_port=*/true,
+      /*allow_matching_host=*/true);
 }
 
 void DisabledWritesManager::ObserveAutonomousState(

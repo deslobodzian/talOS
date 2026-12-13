@@ -2,7 +2,12 @@
 // Virtual Driver Station (`Sim DS` panel, POST/GET /api/sim/ds)
 // (REQ-DEV-05, REQ-SAFE-35). Zero DOM or React imports.
 
-import {isRecord} from './disabled_writes';
+import {
+  DEFAULT_BRIDGE_FIELD_GLB_PATH,
+  DEFAULT_BRIDGE_ROBOT_GLB_PATH,
+  isRecord,
+  parseGlbCapabilityPath
+} from './disabled_writes';
 import type {DriverStationMode} from './types';
 
 export const SIM_DS_HEARTBEAT_MS = 50;
@@ -267,20 +272,17 @@ export function parseSimCapabilities(raw: unknown): SimCapabilitiesSummary|null 
   const simulation = typeof raw.simulation === 'boolean' ? raw.simulation : false;
   const simDsEnabled =
       typeof raw.sim_ds_enabled === 'boolean' ? raw.sim_ds_enabled : false;
-  const fieldGlb = typeof raw.field_glb === 'string' &&
-          raw.field_glb.startsWith('/') && !raw.field_glb.startsWith('//') ?
-      raw.field_glb :
-      null;
+  const fieldGlb =
+      parseGlbCapabilityPath(raw, 'field_glb', DEFAULT_BRIDGE_FIELD_GLB_PATH);
   const summary: SimCapabilitiesSummary = {
     simulation,
     sim_ds_enabled: simDsEnabled,
     field_glb: fieldGlb
   };
   if ('robot_glb' in raw) {
-    const rawRobotGlb = raw.robot_glb;
-    summary.robot_glb = rawRobotGlb === true ||
-        (typeof rawRobotGlb === 'string' && rawRobotGlb.startsWith('/') &&
-         !rawRobotGlb.startsWith('//'));
+    summary.robot_glb = parseGlbCapabilityPath(
+                            raw, 'robot_glb', DEFAULT_BRIDGE_ROBOT_GLB_PATH) !==
+        null;
   }
   return summary;
 }

@@ -195,8 +195,14 @@ test('buildSimDsPayload enforces fail-closed enable, E-Stop, release, and saniti
   assert.deepEqual(
       parseSimCapabilities({simulation: true, sim_ds_enabled: true, field_glb: '/field.glb'}),
       {simulation: true, sim_ds_enabled: true, field_glb: '/field.glb'});
+  assert.deepEqual(
+      parseSimCapabilities({simulation: true, sim_ds_enabled: true, field_glb: true}),
+      {simulation: true, sim_ds_enabled: true, field_glb: '/field.glb'});
   assert.equal(
       parseSimCapabilities({simulation: false, sim_ds_enabled: false, field_glb: 'https://cdn.example/f.glb'})?.field_glb,
+      null);
+  assert.equal(
+      parseSimCapabilities({simulation: false, sim_ds_enabled: false, field_glb: '//cdn.example/f.glb'})?.field_glb,
       null);
 });
 
