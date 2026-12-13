@@ -287,10 +287,10 @@ TEST(TeleopConfigTest, AcceptsSymbolicXboxButtonsAndModifierButtons) {
   for (const auto& c : cases) {
     SCOPED_TRACE(c.symbol);
     const std::string sym{c.symbol};
-    const RobotConfig cfg = Parse(
-        "[[subsystems.test.teleop.bindings]]\nbutton = \"" + sym +
-        "\"\nmodifier_button = \"" + sym +
-        "\"\nwhile_held = { velocity_rps = 10.0 }\n");
+    const RobotConfig cfg =
+        Parse("[[subsystems.test.teleop.bindings]]\nbutton = \"" + sym +
+              "\"\nmodifier_button = \"" + sym +
+              "\"\nwhile_held = { velocity_rps = 10.0 }\n");
     ASSERT_EQ(cfg.teleop.at("test").size(), 1u);
     const auto& b = cfg.teleop.at("test")[0];
     ASSERT_TRUE(b.button.has_value());
@@ -307,12 +307,8 @@ TEST(TeleopConfigTest, AcceptsSymbolicXboxAxes) {
     std::string_view symbol;
     int expected_index;
   } cases[] = {
-      {"LEFT_X", 0},
-      {"left_y", 1},
-      {"Left_Trigger", 2},
-      {"RIGHT_TRIGGER", 3},
-      {"right_x", 4},
-      {"RIGHT_Y", 5},
+      {"LEFT_X", 0},        {"left_y", 1},  {"Left_Trigger", 2},
+      {"RIGHT_TRIGGER", 3}, {"right_x", 4}, {"RIGHT_Y", 5},
   };
   for (const auto& c : cases) {
     SCOPED_TRACE(c.symbol);
