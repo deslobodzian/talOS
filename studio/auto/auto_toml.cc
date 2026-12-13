@@ -215,6 +215,23 @@ void PatchRoutineSectionInPlace(std::vector<std::string>& lines,
   ReplaceTomlSectionBody(lines, range, next_body);
 }
 
+RoutineTomlPatchResult FinalizePatchedAutonomousToml(
+    const std::vector<std::string>& lines, std::string_view original_toml,
+    bool* changed_out) {
+  const std::string patched = studio::http::JoinLines(lines, true);
+  try {
+    (void)toml::parse(patched);
+  } catch (const std::exception& e) {
+    return {false,
+            kHttpStatusInternalError,
+            "toml_parse_error",
+            std::string("patched autonomous.toml is invalid: ") + e.what(),
+            {}};
+  }
+  if (changed_out != nullptr) *changed_out = (patched != original_toml);
+  return {true, kHttpStatusOk, {}, {}, patched};
+}
+
 }  // namespace
 
 bool IsValidRoutineName(std::string_view name) noexcept {
@@ -305,18 +322,7 @@ RoutineTomlPatchResult PatchTrajectoriesToml(std::string_view original_toml,
     return {true, kHttpStatusOk, {}, {}, std::string(original_toml)};
   }
 
-  const std::string patched = studio::http::JoinLines(lines, true);
-  try {
-    (void)toml::parse(patched);
-  } catch (const std::exception& e) {
-    return {false,
-            kHttpStatusInternalError,
-            "toml_parse_error",
-            std::string("patched autonomous.toml is invalid: ") + e.what(),
-            {}};
-  }
-  if (changed_out != nullptr) *changed_out = (patched != original_toml);
-  return {true, kHttpStatusOk, {}, {}, patched};
+  return FinalizePatchedAutonomousToml(lines, original_toml, changed_out);
 }
 
 void ParseAutonomousPoses(const toml::table& auto_tbl,
@@ -589,17 +595,7 @@ RoutineTomlPatchResult PatchAutonomousToml(std::string_view original_toml,
     }
   }
 
-  const std::string patched = studio::http::JoinLines(lines, true);
-  try {
-    (void)toml::parse(patched);
-  } catch (const std::exception& e) {
-    return {false,
-            kHttpStatusInternalError,
-            "toml_parse_error",
-            std::string("patched autonomous.toml is invalid: ") + e.what(),
-            {}};
-  }
-  return {true, kHttpStatusOk, {}, {}, patched};
+  return FinalizePatchedAutonomousToml(lines, original_toml, nullptr);
 }
 
 std::string BuildUnifiedDiff(const std::string& file_path,

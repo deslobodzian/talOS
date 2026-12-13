@@ -80,6 +80,57 @@ std::string FormatInlineSlotTable(const talos::hardware::Gains& gains,
   return out;
 }
 
+std::vector<std::string> MakeMotorHeader(bool subsystem_file,
+                                         std::string_view subsystem,
+                                         std::string_view motor_name) {
+  if (subsystem_file) {
+    return {"motors", std::string{motor_name}};
+  }
+  return {"subsystems", std::string{subsystem}, "motors",
+          std::string{motor_name}};
+}
+
+struct MotionField {
+  std::string_view key;
+  double desired_val;
+  double saved_val;
+};
+
+std::array<MotionField, 5> MotionMagicFields(const MotorTuningSnapshot& desired,
+                                             const MotorTuningSnapshot& saved) {
+  return {{
+      {"cruise_velocity_rps", desired.cruise_velocity_rps,
+       saved.cruise_velocity_rps},
+      {"acceleration_rps2", desired.acceleration_rps2, saved.acceleration_rps2},
+      {"jerk_rps3", desired.jerk_rps3, saved.jerk_rps3},
+      {"motion_magic_expo_kv", desired.motion_magic_expo_kv,
+       saved.motion_magic_expo_kv},
+      {"motion_magic_expo_ka", desired.motion_magic_expo_ka,
+       saved.motion_magic_expo_ka},
+  }};
+}
+
+std::optional<std::vector<std::string>> ValidateParamPatchInput(
+    std::string_view key, double value, TomlPatchResult& result) {
+  if (IsForbiddenTuningParamKey(key)) {
+    result.status = kHttpForbidden;
+    result.error = "refused to patch protected key '" + std::string{key} + "'";
+    return std::nullopt;
+  }
+  if (!std::isfinite(value)) {
+    result.status = kHttpBadRequest;
+    result.error = "parameter value must be finite";
+    return std::nullopt;
+  }
+  auto parts = ParseTomlDottedPath(key);
+  if (!parts || parts->empty()) {
+    result.status = kHttpBadRequest;
+    result.error = "invalid parameter key";
+    return std::nullopt;
+  }
+  return parts;
+}
+
 }  // namespace
 
 bool IsForbiddenTuningParamKey(std::string_view key) noexcept {
@@ -118,13 +169,8 @@ TomlPatchResult PatchMotorTomlText(
     result.error = "slot must be 0, 1, or 2";
     return result;
   }
-  std::vector<std::string> motor_header;
-  if (subsystem_file) {
-    motor_header = {"motors", std::string{motor_name}};
-  } else {
-    motor_header = {"subsystems", std::string{subsystem}, "motors",
-                    std::string{motor_name}};
-  }
+  const std::vector<std::string> motor_header =
+      MakeMotorHeader(subsystem_file, subsystem, motor_name);
   const std::string slot_key = "slot" + std::to_string(slot);
   std::vector<std::string> slot_header = motor_header;
   slot_header.push_back(slot_key);
@@ -145,22 +191,7 @@ TomlPatchResult PatchMotorTomlText(
   std::string snippet = FormatTomlTableHeader(motor_header) + "\n";
 
   // 1. Update MotionMagic fields in [motors.<name>] when modified.
-  struct MotionField {
-    std::string_view key;
-    double desired_val;
-    double saved_val;
-  };
-  const std::array<MotionField, 5> mm_fields{{
-      {"cruise_velocity_rps", desired.cruise_velocity_rps,
-       saved.cruise_velocity_rps},
-      {"acceleration_rps2", desired.acceleration_rps2, saved.acceleration_rps2},
-      {"jerk_rps3", desired.jerk_rps3, saved.jerk_rps3},
-      {"motion_magic_expo_kv", desired.motion_magic_expo_kv,
-       saved.motion_magic_expo_kv},
-      {"motion_magic_expo_ka", desired.motion_magic_expo_ka,
-       saved.motion_magic_expo_ka},
-  }};
-  for (const auto& f : mm_fields) {
+  for (const auto& f : MotionMagicFields(desired, saved)) {
     if (f.desired_val == f.saved_val) continue;
     const std::string formatted = FormatTomlFloat(f.desired_val);
     UpsertTomlValueInSection(lines, motor_sec, f.key, formatted,
@@ -227,22 +258,8 @@ TomlPatchResult PatchParamTomlText(std::string_view original_toml,
                                    std::string_view subsystem,
                                    std::string_view key, double value) {
   TomlPatchResult result;
-  if (IsForbiddenTuningParamKey(key)) {
-    result.status = kHttpForbidden;
-    result.error = "refused to patch protected key '" + std::string{key} + "'";
-    return result;
-  }
-  if (!std::isfinite(value)) {
-    result.status = kHttpBadRequest;
-    result.error = "parameter value must be finite";
-    return result;
-  }
-  const auto key_parts = ParseTomlDottedPath(key);
-  if (!key_parts || key_parts->empty()) {
-    result.status = kHttpBadRequest;
-    result.error = "invalid parameter key";
-    return result;
-  }
+  const auto key_parts = ValidateParamPatchInput(key, value, result);
+  if (!key_parts) return result;
 
   bool trailing_nl = true;
   std::vector<std::string> lines =
@@ -378,30 +395,12 @@ TomlPatchResult BuildMotorPatchPreview(const std::string& config_path,
   }
 
   const std::vector<std::string> motor_header =
-      subsystem_file
-          ? std::vector<std::string>{"motors", std::string{motor_name}}
-          : std::vector<std::string>{"subsystems", std::string{subsystem},
-                                     "motors", std::string{motor_name}};
+      MakeMotorHeader(subsystem_file, subsystem, motor_name);
   std::string snippet = FormatTomlTableHeader(motor_header) + "\n";
-  if (desired.cruise_velocity_rps != saved.cruise_velocity_rps) {
-    snippet += "cruise_velocity_rps = " +
-               FormatTomlFloat(desired.cruise_velocity_rps) + "\n";
-  }
-  if (desired.acceleration_rps2 != saved.acceleration_rps2) {
+  for (const auto& f : MotionMagicFields(desired, saved)) {
+    if (f.desired_val == f.saved_val) continue;
     snippet +=
-        "acceleration_rps2 = " + FormatTomlFloat(desired.acceleration_rps2) +
-        "\n";
-  }
-  if (desired.jerk_rps3 != saved.jerk_rps3) {
-    snippet += "jerk_rps3 = " + FormatTomlFloat(desired.jerk_rps3) + "\n";
-  }
-  if (desired.motion_magic_expo_kv != saved.motion_magic_expo_kv) {
-    snippet += "motion_magic_expo_kv = " +
-               FormatTomlFloat(desired.motion_magic_expo_kv) + "\n";
-  }
-  if (desired.motion_magic_expo_ka != saved.motion_magic_expo_ka) {
-    snippet += "motion_magic_expo_ka = " +
-               FormatTomlFloat(desired.motion_magic_expo_ka) + "\n";
+        std::string{f.key} + " = " + FormatTomlFloat(f.desired_val) + "\n";
   }
   for (const std::uint8_t s : slots) {
     snippet += "slot" + std::to_string(s) + " = " +
@@ -419,25 +418,11 @@ TomlPatchResult BuildParamPatchPreview(const std::string& config_path,
                                        std::string_view subsystem,
                                        std::string_view key, double value) {
   TomlPatchResult out;
-  if (IsForbiddenTuningParamKey(key)) {
-    out.status = kHttpForbidden;
-    out.error = "refused to patch protected key '" + std::string{key} + "'";
-    return out;
-  }
-  if (!std::isfinite(value)) {
-    out.status = kHttpBadRequest;
-    out.error = "parameter value must be finite";
-    return out;
-  }
+  const auto parts = ValidateParamPatchInput(key, value, out);
+  if (!parts) return out;
   const auto located = LocateParamTomlFile(config_path, subsystem, key);
   const bool subsystem_file = located ? located->subsystem_file : false;
   const std::string target_file = located ? located->path : config_path;
-  const auto parts = ParseTomlDottedPath(key);
-  if (!parts || parts->empty()) {
-    out.status = kHttpBadRequest;
-    out.error = "invalid parameter key";
-    return out;
-  }
   std::vector<std::string> header;
   if (subsystem_file) {
     if (parts->size() == 1) {

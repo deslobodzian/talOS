@@ -261,10 +261,11 @@ cc_test(
     ],
 )
 
-cc_test(
-    name = "telemetry_test",
-    size = "small",
-    srcs = ["tests/telemetry_test.cc"],
+cc_library(
+    name = "telemetry_test_support",
+    testonly = True,
+    hdrs = ["tests/telemetry_test_support.h"],
+    visibility = ["//visibility:private"],
     deps = [
         ":system",
         ":telemetry",
@@ -272,6 +273,48 @@ cc_test(
         "//talOS/telemetry:frames",
         "//talOS/telemetry:schema",
         "@flatbuffers",
+        "@googletest//:gtest",
+    ],
+)
+
+cc_test(
+    name = "telemetry_test",
+    size = "small",
+    srcs = ["tests/telemetry_test.cc"],
+    deps = [
+        ":telemetry",
+        ":telemetry_test_support",
+        "//talOS/telemetry:frames",
+        "//talOS/telemetry:schema",
+        "@flatbuffers",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "telemetry_feed_test",
+    size = "small",
+    srcs = ["tests/telemetry_feed_test.cc"],
+    deps = [
+        ":system",
+        ":telemetry",
+        ":telemetry_test_support",
+        "//talOS/telemetry:frames",
+        "//talOS/telemetry:schema",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "telemetry_schedule_test",
+    size = "small",
+    srcs = ["tests/telemetry_schedule_test.cc"],
+    deps = [
+        ":system",
+        ":telemetry",
+        ":telemetry_test_support",
+        "//talOS/telemetry:frames",
+        "//talOS/telemetry:schema",
         "@googletest//:gtest_main",
     ],
 )
