@@ -387,6 +387,7 @@ TEST(FieldGlbTest, ValidatesMagicFollowsSymlinksAndEnforcesSizeBounds) {
   WriteBinaryFile(over_cap, MakeMinimalGlbBytes(128));
 
   EXPECT_EQ(MimeType("assets/field.glb"), "model/gltf-binary");
+  EXPECT_EQ(MimeType("assets/robot.glb"), "model/gltf-binary");
 
   // Regular file and symlink both succeed.
   const auto reg = ReadFieldGlb(real_glb, 64);
@@ -421,24 +422,38 @@ TEST(FieldGlbTest, ValidatesMagicFollowsSymlinksAndEnforcesSizeBounds) {
   // Capabilities enrichment preserves base keys and serializes scalars cleanly.
   const std::string enriched_on = EnrichCapabilitiesJson(
       R"({"writes_enabled":false})", /*simulation=*/true,
-      /*sim_ds_enabled=*/true, /*field_glb_available=*/true);
+      /*sim_ds_enabled=*/true, /*field_glb_available=*/true,
+      /*robot_glb_available=*/true);
   const json on_doc = json::parse(enriched_on);
   ASSERT_TRUE(on_doc["writes_enabled"].is_boolean());
   ASSERT_TRUE(on_doc["simulation"].is_boolean());
   ASSERT_TRUE(on_doc["sim_ds_enabled"].is_boolean());
   ASSERT_TRUE(on_doc["field_glb"].is_string());
+  ASSERT_TRUE(on_doc["robot_glb"].is_string());
   EXPECT_FALSE(on_doc["writes_enabled"].get<bool>());
   EXPECT_TRUE(on_doc["simulation"].get<bool>());
   EXPECT_TRUE(on_doc["sim_ds_enabled"].get<bool>());
   EXPECT_EQ(on_doc["field_glb"].get<std::string>(), "/field.glb");
+  EXPECT_EQ(on_doc["robot_glb"].get<std::string>(), "/robot.glb");
+
+  const std::string enriched_robot_only = EnrichCapabilitiesJson(
+      R"({"writes_enabled":false})", /*simulation=*/true,
+      /*sim_ds_enabled=*/false, /*field_glb_available=*/false,
+      /*robot_glb_available=*/true);
+  const json robot_only_doc = json::parse(enriched_robot_only);
+  EXPECT_TRUE(robot_only_doc["field_glb"].is_null());
+  ASSERT_TRUE(robot_only_doc["robot_glb"].is_string());
+  EXPECT_EQ(robot_only_doc["robot_glb"].get<std::string>(), "/robot.glb");
 
   const std::string enriched_off = EnrichCapabilitiesJson(
       R"({"writes_enabled":false})", /*simulation=*/false,
-      /*sim_ds_enabled=*/false, /*field_glb_available=*/false);
+      /*sim_ds_enabled=*/false, /*field_glb_available=*/false,
+      /*robot_glb_available=*/false);
   const json off_doc = json::parse(enriched_off);
   EXPECT_FALSE(off_doc["simulation"].get<bool>());
   EXPECT_FALSE(off_doc["sim_ds_enabled"].get<bool>());
   EXPECT_TRUE(off_doc["field_glb"].is_null());
+  EXPECT_TRUE(off_doc["robot_glb"].is_null());
 }
 
 }  // namespace

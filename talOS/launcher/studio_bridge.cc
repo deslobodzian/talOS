@@ -185,6 +185,10 @@ StudioBridge::StudioBridge(std::size_t index, const NodeSpec& spec,
     args_.push_back("--field-glb");
     args_.push_back(robot_config.studio.field_glb);
   }
+  if (!robot_config.studio.robot_glb.empty()) {
+    args_.push_back("--robot-glb");
+    args_.push_back(robot_config.studio.robot_glb);
+  }
   if (robot_config.studio.allow_disabled_writes) {
     args_.push_back("--allow-disabled-writes");
     if (const auto target = ResolveStudioConfigWriteTarget(options)) {

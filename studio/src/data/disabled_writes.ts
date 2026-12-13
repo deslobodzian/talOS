@@ -22,6 +22,7 @@ export interface CapabilitiesResponse {
   simulation?: boolean;
   sim_ds_enabled?: boolean;
   field_glb?: string|null;
+  robot_glb?: boolean|string|null;
 }
 
 export interface StartPose {

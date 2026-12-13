@@ -79,6 +79,8 @@ void PrintUsage() {
          "/sim/scene.json\n"
          "       [--field-glb PATH]  configured field 3D GLB, served at "
          "/field.glb\n"
+         "       [--robot-glb PATH]  configured robot 3D GLB, served at "
+         "/robot.glb\n"
          "       [--config PATH]     reads [studio] max_clients and "
          "dashboard\n"
          "       [--refusal-file PATH]  serve a launcher phase-1 refusal on "
@@ -128,7 +130,7 @@ std::optional<int> MaybeHandleDescribe(int argc, char** argv) {
       allow_disabled_writes = true;
     } else if (argument == "--sim-ds-port" ||
                argument == "--sim-ds-port-file" || argument == "--field-glb" ||
-               argument == "--sim-scene") {
+               argument == "--robot-glb" || argument == "--sim-scene") {
       // Accepted and ignored by --describe (launcher probes all binaries with
       // the same session flags).
       if (j + 1 < argc) ++j;
@@ -324,6 +326,11 @@ std::optional<BridgeCliOptions> ParseBridgeCli(int argc, char** argv) {
     }
     if (match_value_option(i, "--field-glb", [&](std::string_view value) {
           parse_nonempty(value, options.field_glb_path);
+        })) {
+      continue;
+    }
+    if (match_value_option(i, "--robot-glb", [&](std::string_view value) {
+          parse_nonempty(value, options.robot_glb_path);
         })) {
       continue;
     }

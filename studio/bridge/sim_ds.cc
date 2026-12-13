@@ -293,7 +293,8 @@ bool FieldGlbAvailable(const std::filesystem::path& path,
 
 std::string EnrichCapabilitiesJson(std::string_view base_capabilities_json,
                                    bool simulation, bool sim_ds_enabled,
-                                   bool field_glb_available) {
+                                   bool field_glb_available,
+                                   bool robot_glb_available) {
   json doc = json::parse(base_capabilities_json, nullptr, false);
   if (doc.is_discarded() || !doc.is_object()) {
     doc = json::object();
@@ -301,6 +302,7 @@ std::string EnrichCapabilitiesJson(std::string_view base_capabilities_json,
   doc["simulation"] = json(simulation);
   doc["sim_ds_enabled"] = json(sim_ds_enabled);
   doc["field_glb"] = field_glb_available ? json("/field.glb") : json(nullptr);
+  doc["robot_glb"] = robot_glb_available ? json("/robot.glb") : json(nullptr);
   return doc.dump();
 }
 

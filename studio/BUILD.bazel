@@ -267,6 +267,7 @@ STUDIO_TESTS = {
     "pose3d_scene_test": "pose3d_scene.test.tsx",
     "recorded_test": "recorded.test.tsx",
     "review_golden_test": "review_golden.test.ts",
+    "robot_glb_test": "robot_glb.test.ts",
     "robot_panel_test": "robot_panel.test.tsx",
     "robot_test": "robot.test.ts",
     "session_test": "session.test.tsx",

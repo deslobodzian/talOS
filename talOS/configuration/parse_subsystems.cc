@@ -432,7 +432,7 @@ void ParseStudioSection(const toml::table& root, RobotConfig& result) {
   CheckAllowedKeys(
       *studio, "[studio]",
       {"bridge", "webroot", "http_port", "topic", "pose_topic", "max_clients",
-       "dashboard", "field_glb", "allow_disabled_writes"});
+       "dashboard", "field_glb", "robot_glb", "allow_disabled_writes"});
   auto& s = result.studio;
   s.bridge = ReadNonEmpty(*studio, "bridge", s.bridge, "[studio]");
   s.webroot = ReadNonEmpty(*studio, "webroot", s.webroot, "[studio]");
@@ -455,6 +455,10 @@ void ParseStudioSection(const toml::table& root, RobotConfig& result) {
   if (studio->contains("field_glb")) {
     s.field_glb = ReadNonEmpty(*studio, "field_glb", "", "[studio]");
     CheckNoNulByte(s.field_glb, "[studio] field 'field_glb'");
+  }
+  if (studio->contains("robot_glb")) {
+    s.robot_glb = ReadNonEmpty(*studio, "robot_glb", "", "[studio]");
+    CheckNoNulByte(s.robot_glb, "[studio] field 'robot_glb'");
   }
   if (studio->contains("allow_disabled_writes")) {
     const auto allow = (*studio)["allow_disabled_writes"].value_exact<bool>();

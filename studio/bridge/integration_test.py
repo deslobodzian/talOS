@@ -945,7 +945,8 @@ class BridgeIntegration(unittest.TestCase):
 
         desc = subprocess.run(
             [bridge_bin, "--describe", "--sim-ds-port", "12345",
-             "--sim-ds-port-file", "/nonexistent", "--field-glb", "/nonexistent.glb"],
+             "--sim-ds-port-file", "/nonexistent", "--field-glb",
+             "/nonexistent.glb", "--robot-glb", "/nonexistent_robot.glb"],
             capture_output=True, text=True, timeout=15,
         )
         self.assertEqual(desc.returncode, 0, desc.stderr)
@@ -957,6 +958,7 @@ class BridgeIntegration(unittest.TestCase):
             self.assertIs(caps["simulation"], False)
             self.assertIs(caps["sim_ds_enabled"], False)
             self.assertIsNone(caps["field_glb"])
+            self.assertIsNone(caps["robot_glb"])
 
             status, hdrs, _ = http_request(
                 port, "POST", "/api/sim/ds",
@@ -969,6 +971,9 @@ class BridgeIntegration(unittest.TestCase):
             glb_status, _, _ = http_request(port, "GET", "/field.glb")
             self.assertEqual(glb_status, 404)
 
+            robot_glb_status, _, _ = http_request(port, "GET", "/robot.glb")
+            self.assertEqual(robot_glb_status, 404)
+
             if sys.platform.startswith("linux"):
                 held = socket_inodes(bridge.pid)
                 datagram = held & table_inodes("udp", "udp6", "udplite", "udplite6")
@@ -978,9 +983,9 @@ class BridgeIntegration(unittest.TestCase):
                 self.assertEqual(written, [], f"non-sim bridge writes RTMS segments: {written}")
         self.assertEqual(bridge.returncode, 0)
 
-    # REQ-DEV-05, REQ-DEV-42, REQ-SAFE-35
+    # REQ-DEV-05, REQ-DEV-42, REQ-DEV-56, REQ-SAFE-35
     def test_sim_bridge_forwards_virtual_ds_udp_and_serves_field_glb(self):
-        """--sim bridge delivers valid TALOSVDS UDP datagrams and serves symlinked /field.glb."""
+        """--sim bridge delivers valid TALOSVDS UDP datagrams and serves symlinked /field.glb and /robot.glb."""
         topic = f"/test/telemetry/simds_{secrets.token_hex(6)}"
 
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_rx, \
@@ -998,21 +1003,36 @@ class BridgeIntegration(unittest.TestCase):
             symlink_glb = tmp_path / "field_link.glb"
             symlink_glb.symlink_to(real_glb)
 
+            real_robot_glb = tmp_path / "real_robot.glb"
+            robot_glb_bytes = b"glTF" + struct.pack("<II", 2, 24) + b"JSON\x04\x00\x00\x00{}  "
+            real_robot_glb.write_bytes(robot_glb_bytes)
+            symlink_robot_glb = tmp_path / "robot_link.glb"
+            symlink_robot_glb.symlink_to(real_robot_glb)
+
             with running_bridge(
                 topic, webroot, "--sim",
                 "--sim-ds-port", udp_port,
                 "--field-glb", symlink_glb,
+                "--robot-glb", symlink_robot_glb,
             ) as (bridge, port, _):
                 _, _, caps = http_json(port, "GET", "/api/capabilities")
                 self.assertIs(caps["simulation"], True)
                 self.assertIs(caps["sim_ds_enabled"], True)
                 self.assertEqual(caps["field_glb"], "/field.glb")
+                self.assertEqual(caps["robot_glb"], "/robot.glb")
 
                 _, glb_hdrs, glb_body = http_request(port, "GET", "/field.glb")
                 self.assertEqual(glb_hdrs.get("content-type"), "model/gltf-binary")
                 self.assertEqual(glb_hdrs.get("x-content-type-options"), "nosniff")
                 self.assertEqual(glb_hdrs.get("cache-control"), "no-cache")
                 self.assertEqual(glb_body, glb_bytes)
+
+                robot_status, robot_hdrs, robot_body = http_request(port, "GET", "/robot.glb")
+                self.assertEqual(robot_status, 200)
+                self.assertEqual(robot_hdrs.get("content-type"), "model/gltf-binary")
+                self.assertEqual(robot_hdrs.get("x-content-type-options"), "nosniff")
+                self.assertEqual(robot_hdrs.get("cache-control"), "no-cache")
+                self.assertEqual(robot_body, robot_glb_bytes)
 
                 opt_status, _, _ = http_request(
                     port, "OPTIONS", "/api/sim/ds",

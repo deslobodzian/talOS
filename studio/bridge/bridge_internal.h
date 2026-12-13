@@ -83,6 +83,7 @@ struct BridgeCliOptions {
   std::string manifest_path;
   std::string sim_scene_path;
   std::string field_glb_path;
+  std::string robot_glb_path;
   std::string config_path;
   std::string refusal_file;
   std::string refusal_reason;

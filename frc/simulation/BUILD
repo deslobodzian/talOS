@@ -1,5 +1,5 @@
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
-load("@rules_python//python:defs.bzl", "py_library", "py_test")
+load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 
 # 1:1 differential parity between SwerveDynamicModel and PhysicsSimBackend.
 cc_test(
@@ -30,6 +30,35 @@ py_test(
     srcs = ["field_glb_test.py"],
     legacy_create_init = False,
     deps = [":field_glb"],
+)
+
+# Deterministic robot MJCF XML -> glTF 2.0 binary (GLB) converter
+# (REQ-DEV-42, REQ-DEV-56). Pure Python stdlib with zero @mujoco dependency.
+py_library(
+    name = "robot_glb_lib",
+    srcs = ["robot_glb.py"],
+    visibility = ["//visibility:public"],
+    deps = [":field_glb"],
+)
+
+py_binary(
+    name = "robot_glb",
+    srcs = ["robot_glb.py"],
+    legacy_create_init = False,
+    main = "robot_glb.py",
+    visibility = ["//visibility:public"],
+    deps = [":robot_glb_lib"],
+)
+
+py_test(
+    name = "robot_glb_test",
+    size = "small",
+    srcs = ["robot_glb_test.py"],
+    legacy_create_init = False,
+    deps = [
+        ":field_glb",
+        ":robot_glb_lib",
+    ],
 )
 
 # Game-agnostic MJCF math, static item, AprilTag panel, and XML builders

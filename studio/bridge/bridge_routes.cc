@@ -92,6 +92,29 @@ void SendMethodNotAllowed(uWS::HttpResponse<false>* res) {
                "method not allowed\n", kLiveCacheControl, {}, "GET");
 }
 
+void ServeGlb(uWS::HttpResponse<false>* res, uWS::HttpRequest* req,
+              const std::string& glb_path, std::string_view label) {
+  // Configured 3D GLB model (REQ-DEV-42, REQ-DEV-56): bounded at 32 MiB,
+  // follows symlinks (Bazel runfiles), verifies S_ISREG and "glTF" magic.
+  const auto headers = CollectSecurityHeaders(req);
+  const std::string allowed_origin = AllowedCorsOriginForHeaders(headers);
+  const FieldGlbResult read = ReadFieldGlb(glb_path);
+  if (read.status == BoundedFileStatus::kNotFound) {
+    SendResponse(res, kHttpStatusNotFound, "text/plain; charset=utf-8",
+                 std::string{label} + " glb not found\n", kLiveCacheControl,
+                 allowed_origin);
+    return;
+  }
+  if (read.status == BoundedFileStatus::kTooLarge) {
+    SendResponse(res, kHttpStatusContentTooLarge, "text/plain; charset=utf-8",
+                 std::string{label} + " glb exceeds 32 MiB limit\n",
+                 kLiveCacheControl, allowed_origin);
+    return;
+  }
+  SendResponse(res, kHttpStatusOk, "model/gltf-binary", read.body,
+               kRevalidateCacheControl, allowed_origin);
+}
+
 // Browser Origin check on WebSocket upgrades: non-browser clients (CLI,
 // studio/agent) omit Origin and stay allowed; when an Origin header is
 // present, require a single valid http(s) Origin matching the request Host
@@ -312,28 +335,14 @@ void RegisterRoutes(uWS::App& app, Bridge& bridge,
     SendApiJson(res, kHttpStatusOk, read.body);
   });
   app.get("/field.glb", [&options](auto* res, auto* req) {
-    // Configured field 3D model (REQ-DEV-42): bounded at 32 MiB, follows
-    // symlinks (Bazel runfiles), verifies S_ISREG and "glTF" magic header.
-    const auto headers = CollectSecurityHeaders(req);
-    const std::string allowed_origin = AllowedCorsOriginForHeaders(headers);
-    const FieldGlbResult read = ReadFieldGlb(options.field_glb_path);
-    if (read.status == BoundedFileStatus::kNotFound) {
-      SendResponse(res, kHttpStatusNotFound, "text/plain; charset=utf-8",
-                   "field glb not found\n", kLiveCacheControl, allowed_origin);
-      return;
-    }
-    if (read.status == BoundedFileStatus::kTooLarge) {
-      SendResponse(res, kHttpStatusContentTooLarge, "text/plain; charset=utf-8",
-                   "field glb exceeds 32 MiB limit\n", kLiveCacheControl,
-                   allowed_origin);
-      return;
-    }
-    SendResponse(res, kHttpStatusOk, "model/gltf-binary", read.body,
-                 kRevalidateCacheControl, allowed_origin);
+    ServeGlb(res, req, options.field_glb_path, "field");
+  });
+  app.get("/robot.glb", [&options](auto* res, auto* req) {
+    ServeGlb(res, req, options.robot_glb_path, "robot");
   });
 
   // Disabled-only Auto Selector and Tuning API (REQ-SAFE-35, REQ-SAFE-49),
-  // plus simulation-only Virtual DS status and field GLB advertisement.
+  // plus simulation-only Virtual DS status and field/robot GLB advertisement.
   app.get("/api/capabilities", [&bridge, &options](auto* res, auto* req) {
     const std::int64_t now_ns = RtmsMonotonicNowNs();
     bridge.disabled_writes.CheckSegments(bridge.wake);
@@ -343,8 +352,10 @@ void RegisterRoutes(uWS::App& app, Bridge& bridge,
         bridge.disabled_writes.HandleGetCapabilities(now_ns);
     const bool sim_ds_enabled = bridge.simulation && bridge.sim_ds.configured();
     const bool field_glb_available = FieldGlbAvailable(options.field_glb_path);
-    const std::string enriched = EnrichCapabilitiesJson(
-        reply.body, bridge.simulation, sim_ds_enabled, field_glb_available);
+    const bool robot_glb_available = FieldGlbAvailable(options.robot_glb_path);
+    const std::string enriched =
+        EnrichCapabilitiesJson(reply.body, bridge.simulation, sim_ds_enabled,
+                               field_glb_available, robot_glb_available);
     SendApiJson(res, reply.status, enriched,
                 AllowedCorsOriginForHeaders(headers));
   });

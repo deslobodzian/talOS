@@ -53,6 +53,7 @@ export interface SimCapabilitiesSummary {
   simulation: boolean;
   sim_ds_enabled: boolean;
   field_glb: string|null;
+  robot_glb?: boolean;
 }
 
 export interface BrowserGamepadButtonLike {
@@ -270,7 +271,18 @@ export function parseSimCapabilities(raw: unknown): SimCapabilitiesSummary|null 
           raw.field_glb.startsWith('/') && !raw.field_glb.startsWith('//') ?
       raw.field_glb :
       null;
-  return {simulation, sim_ds_enabled: simDsEnabled, field_glb: fieldGlb};
+  const summary: SimCapabilitiesSummary = {
+    simulation,
+    sim_ds_enabled: simDsEnabled,
+    field_glb: fieldGlb
+  };
+  if ('robot_glb' in raw) {
+    const rawRobotGlb = raw.robot_glb;
+    summary.robot_glb = rawRobotGlb === true ||
+        (typeof rawRobotGlb === 'string' && rawRobotGlb.startsWith('/') &&
+         !rawRobotGlb.startsWith('//'));
+  }
+  return summary;
 }
 
 // Guard for global keyboard listeners: never intercept keys while typing in an

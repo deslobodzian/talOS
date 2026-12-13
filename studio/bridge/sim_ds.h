@@ -23,7 +23,7 @@
 
 namespace studio {
 
-// Maximum field GLB served over HTTP GET /field.glb (32 MiB).
+// Maximum GLB served over HTTP GET /field.glb and /robot.glb (32 MiB).
 inline constexpr std::uintmax_t kMaxFieldGlbBytes = std::uintmax_t{32} << 20;
 // Minimum valid binary glTF 2.0 header size ("glTF" + version + length).
 inline constexpr std::size_t kMinFieldGlbBytes = 12;
@@ -54,10 +54,11 @@ bool FieldGlbAvailable(const std::filesystem::path& path,
                        std::uintmax_t max_bytes = kMaxFieldGlbBytes);
 
 // Augments `DisabledWritesManager::HandleGetCapabilities` JSON with
-// `"simulation"`, `"sim_ds_enabled"`, and `"field_glb"`.
+// `"simulation"`, `"sim_ds_enabled"`, `"field_glb"`, and `"robot_glb"`.
 std::string EnrichCapabilitiesJson(std::string_view base_capabilities_json,
                                    bool simulation, bool sim_ds_enabled,
-                                   bool field_glb_available);
+                                   bool field_glb_available,
+                                   bool robot_glb_available = false);
 
 // Parses a non-zero TCP/UDP port (`1..65535`) from `text` (strict digits only).
 bool ParseNonZeroPort(std::string_view text, std::uint16_t& port_out) noexcept;

@@ -5,7 +5,8 @@
 // - studio_bridge receiving --sim-ds-port-file ONLY when simulation &&
 //   start_sim_gateway && !output_dir.empty() (never on real-robot or
 //   non-gateway sessions)
-// - studio_bridge receiving --field-glb when [studio].field_glb is configured.
+// - studio_bridge receiving --field-glb and --robot-glb when
+//   [studio].field_glb / [studio].robot_glb are configured.
 
 #include <fcntl.h>
 #include <gtest/gtest.h>
@@ -108,7 +109,8 @@ std::string WriteDescribingStub(const std::filesystem::path& path,
 }
 
 std::string WriteRobotToml(const std::filesystem::path& path,
-                           std::string_view field_glb) {
+                           std::string_view field_glb,
+                           std::string_view robot_glb = {}) {
   std::ofstream out{path};
   out << "[robot]\n"
       << "name = \"studio_sim_wiring\"\n"
@@ -120,9 +122,14 @@ std::string WriteRobotToml(const std::filesystem::path& path,
       << "period_us = 5000\n\n"
       << "[subsystems.alpha.motors.m1]\n"
       << "can_id = 1\n";
-  if (!field_glb.empty()) {
-    out << "\n[studio]\n"
-        << "field_glb = \"" << field_glb << "\"\n";
+  if (!field_glb.empty() || !robot_glb.empty()) {
+    out << "\n[studio]\n";
+    if (!field_glb.empty()) {
+      out << "field_glb = \"" << field_glb << "\"\n";
+    }
+    if (!robot_glb.empty()) {
+      out << "robot_glb = \"" << robot_glb << "\"\n";
+    }
   }
   return path.string();
 }
@@ -153,7 +160,7 @@ TEST(StudioSimWiringTest, HasSimulatorSimDsArgDetectsAllForms) {
 
 // REQ-DEV-05, REQ-DEV-56, REQ-SAFE-35: StudioBridge passes --sim-ds-port-file
 // ONLY when simulation && start_sim_gateway && !output_dir.empty(), and passes
-// --field-glb whenever [studio].field_glb is non-empty.
+// --field-glb / --robot-glb whenever [studio].field_glb / robot_glb are set.
 TEST(StudioSimWiringTest, StudioBridgeArgsGateSimDsAndForwardFieldGlb) {
   namespace fs = std::filesystem;
   const fs::path root = TestRoot("bridge_args");
@@ -161,14 +168,15 @@ TEST(StudioSimWiringTest, StudioBridgeArgsGateSimDsAndForwardFieldGlb) {
   fs::create_directories(root / "out");
 
   const auto capture = [&](const std::string& tag, bool simulation,
-                           bool start_sim_gateway, std::string_view field_glb) {
+                           bool start_sim_gateway, std::string_view field_glb,
+                           std::string_view robot_glb = {}) {
     const fs::path args_file = root / ("args_" + tag + ".txt");
     const fs::path done_fifo = root / ("done_" + tag + ".fifo");
     ::unlink(done_fifo.c_str());
     EXPECT_EQ(::mkfifo(done_fifo.c_str(), 0600), 0);
 
     const std::string cfg_path =
-        WriteRobotToml(root / ("robot_" + tag + ".toml"), field_glb);
+        WriteRobotToml(root / ("robot_" + tag + ".toml"), field_glb, robot_glb);
     const config::RobotConfig robot_config = config::ParseRobotConfig(cfg_path);
 
     const std::string bin = WriteDescribingStub(
@@ -230,25 +238,31 @@ TEST(StudioSimWiringTest, StudioBridgeArgsGateSimDsAndForwardFieldGlb) {
   const std::string expected_port_file =
       (root / "out" / std::string{kSimDsPortFile}).string();
 
-  // 1. Sim + sim_gateway + field_glb: passes both --sim-ds-port-file and
-  // --field-glb.
-  const auto sim_gw = capture("sim_gw", true, true, "assets/field.glb");
+  // 1. Sim + sim_gateway + field_glb + robot_glb: passes --sim-ds-port-file,
+  // --field-glb, and --robot-glb.
+  const auto sim_gw =
+      capture("sim_gw", true, true, "assets/field.glb", "assets/robot.glb");
   EXPECT_TRUE(HasFlag(sim_gw, "--sim"));
   EXPECT_TRUE(HasFlagValue(sim_gw, "--sim-ds-port-file", expected_port_file));
   EXPECT_TRUE(HasFlagValue(sim_gw, "--field-glb", "assets/field.glb"));
+  EXPECT_TRUE(HasFlagValue(sim_gw, "--robot-glb", "assets/robot.glb"));
 
-  // 2. Sim without sim_gateway (e.g. WPILib sim): omits --sim-ds-port-file.
+  // 2. Sim without sim_gateway (e.g. WPILib sim): omits --sim-ds-port-file and
+  // unset GLB flags.
   const auto sim_no_gw = capture("sim_no_gw", true, false, "");
   EXPECT_TRUE(HasFlag(sim_no_gw, "--sim"));
   EXPECT_FALSE(HasFlag(sim_no_gw, "--sim-ds-port-file"));
   EXPECT_FALSE(HasFlag(sim_no_gw, "--field-glb"));
+  EXPECT_FALSE(HasFlag(sim_no_gw, "--robot-glb"));
 
   // 3. Real robot (not simulation): omits --sim and --sim-ds-port-file, keeps
-  // --field-glb when configured.
-  const auto real_robot = capture("real_robot", false, false, "/srv/field.glb");
+  // --field-glb and --robot-glb when configured.
+  const auto real_robot =
+      capture("real_robot", false, false, "/srv/field.glb", "/srv/robot.glb");
   EXPECT_FALSE(HasFlag(real_robot, "--sim"));
   EXPECT_FALSE(HasFlag(real_robot, "--sim-ds-port-file"));
   EXPECT_TRUE(HasFlagValue(real_robot, "--field-glb", "/srv/field.glb"));
+  EXPECT_TRUE(HasFlagValue(real_robot, "--robot-glb", "/srv/robot.glb"));
 
   // 4. Even if start_sim_gateway were set without simulation, fail closed and
   // never pass --sim-ds-port-file.
@@ -270,7 +284,8 @@ TEST(StudioSimWiringTest, LauncherWiresSimDsPortFileAndRespectsOverride) {
 
   const auto run_case = [&](const std::string& tag,
                             std::vector<std::string> custom_gw_args,
-                            std::string_view field_glb) {
+                            std::string_view field_glb,
+                            std::string_view robot_glb = {}) {
     const fs::path case_dir = root / tag;
     fs::create_directories(case_dir);
     const fs::path invoked = case_dir / "invoked.txt";
@@ -278,7 +293,7 @@ TEST(StudioSimWiringTest, LauncherWiresSimDsPortFileAndRespectsOverride) {
     EXPECT_EQ(::mkfifo(done_fifo.c_str(), 0600), 0);
 
     const std::string cfg_path =
-        WriteRobotToml(case_dir / "robot.toml", field_glb);
+        WriteRobotToml(case_dir / "robot.toml", field_glb, robot_glb);
 
     LauncherOptions options;
     options.session_id = GenerateSessionId();
@@ -320,7 +335,8 @@ TEST(StudioSimWiringTest, LauncherWiresSimDsPortFileAndRespectsOverride) {
   // 1. Default wiring passes identical <session_dir>/sim_ds_port to both.
   {
     const auto [rc, session_dir, log] =
-        run_case("default", {}, "bazel-bin/robot/field.glb");
+        run_case("default", {}, "bazel-bin/robot/field.glb",
+                 "bazel-bin/robot/robot.glb");
     ASSERT_EQ(rc, 0) << log;
     const std::string expected =
         session_dir + "/" + std::string{kSimDsPortFile};
@@ -332,6 +348,9 @@ TEST(StudioSimWiringTest, LauncherWiresSimDsPortFileAndRespectsOverride) {
     ASSERT_NE(gw_line, std::string::npos) << log;
     ASSERT_NE(bridge_line, std::string::npos) << log;
     EXPECT_NE(log.find("--field-glb bazel-bin/robot/field.glb", bridge_line),
+              std::string::npos)
+        << log;
+    EXPECT_NE(log.find("--robot-glb bazel-bin/robot/robot.glb", bridge_line),
               std::string::npos)
         << log;
   }

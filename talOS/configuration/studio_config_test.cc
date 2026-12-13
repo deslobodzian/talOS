@@ -70,5 +70,37 @@ TEST(StudioConfigTest, FieldGlbDefaultsEmptyAndValidatesString) {
       std::invalid_argument);
 }
 
+// REQ-DEV-56: [studio] robot_glb defaults to empty, accepts non-empty paths
+// without requiring file existence at parse time, and rejects empty,
+// non-string, or NUL-containing values.
+TEST(StudioConfigTest, RobotGlbDefaultsEmptyAndValidatesString) {
+  const RobotConfig defaults = ParseRobotConfigString(kBaseToml);
+  EXPECT_TRUE(defaults.studio.robot_glb.empty());
+
+  const RobotConfig relative = ParseRobotConfigString(
+      std::string{kBaseToml} +
+      "\n[studio]\nrobot_glb = \"bazel-bin/robot/sim/robot.glb\"\n");
+  EXPECT_EQ(relative.studio.robot_glb, "bazel-bin/robot/sim/robot.glb");
+
+  const RobotConfig absolute = ParseRobotConfigString(
+      std::string{kBaseToml} +
+      "\n[studio]\nrobot_glb = \"/nonexistent/path/robot.glb\"\n");
+  EXPECT_EQ(absolute.studio.robot_glb, "/nonexistent/path/robot.glb");
+
+  EXPECT_THROW(ParseRobotConfigString(std::string{kBaseToml} +
+                                      "\n[studio]\nrobot_glb = \"\"\n"),
+               std::invalid_argument);
+  EXPECT_THROW(ParseRobotConfigString(std::string{kBaseToml} +
+                                      "\n[studio]\nrobot_glb = 42\n"),
+               std::invalid_argument);
+  EXPECT_THROW(ParseRobotConfigString(std::string{kBaseToml} +
+                                      "\n[studio]\nrobot_glb = true\n"),
+               std::invalid_argument);
+  EXPECT_THROW(
+      ParseRobotConfigString(std::string{kBaseToml} +
+                             "\n[studio]\nrobot_glb = \"bad\\u0000.glb\"\n"),
+      std::invalid_argument);
+}
+
 }  // namespace
 }  // namespace talos::config

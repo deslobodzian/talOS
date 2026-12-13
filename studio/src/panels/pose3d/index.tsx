@@ -48,10 +48,16 @@ import {
   autoLoadBridgeFieldGlb,
   disposeFieldModel,
   fetchFieldGlbSource,
-  FieldModelLoader,
+  loadFieldModel,
   shouldRenderSimFieldScene
 } from './field_model';
 import {floorOf} from './floor';
+import {
+  autoLoadBridgeRobotGlb,
+  fetchRobotGlbSource,
+  loadRobotModel,
+  shouldRenderProceduralRobotBody
+} from './robot_model';
 import {
   buildFieldSceneGroup,
   cameraPresetView,
@@ -65,6 +71,7 @@ import {
   resolveRobotGeometry,
   updateSwerveModulesGroup
 } from './swerve_robot';
+import {useGlbModel} from './use_glb_model';
 import {
   buildCamerasGroup,
   buildTagsGroup,
@@ -526,87 +533,28 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
     return Number.isFinite(minLoad) ? minLoad : null;
   }, [wheels]);
 
-  const [model, setModel] = useState<THREE.Group|null>(null);
-  const [modelOrigin, setModelOrigin] = useState<'none'|'bridge'|'file'>('none');
-  const [bridgeGlbUrl, setBridgeGlbUrl] = useState<string|null>(null);
-  const [glbError, setGlbError] = useState('');
   const [presetVersion, setPresetVersion] = useState(0);
   const isBrowser = typeof window !== 'undefined';
-  const loaderRef = useRef<FieldModelLoader|null>(null);
-  const pendingOriginRef = useRef<'bridge'|'file'>('file');
-  const modelOriginRef = useRef<'none'|'bridge'|'file'>('none');
-  modelOriginRef.current = modelOrigin;
 
-  useEffect(() => {
-    const loader = new FieldModelLoader({
-      onLoad(scene) {
-        setModel(scene);
-        setModelOrigin(pendingOriginRef.current);
-        setGlbError('');
-      },
-      onError(message) {
-        setGlbError(message);
-      }
-    });
-    loaderRef.current = loader;
-    return () => {
-      loaderRef.current = null;
-      loader.destroy();
-    };
-  }, []);
-
-  useEffect(() => {
-    loaderRef.current?.retain(model);
-  }, [model]);
-
-  // Auto-load bridge-configured field `.glb` once per live bridge URL when
-  // advertised by `/api/capabilities` (REQ-DEV-42).
-  useEffect(() => {
-    if (!isBrowser || !bridgeHttpUrl) {
-      setBridgeGlbUrl(null);
-      if (modelOriginRef.current === 'bridge') {
-        setModel(null);
-        setModelOrigin('none');
-      }
-      return;
-    }
-    const controller = new AbortController();
-    const loader = loaderRef.current;
-    if (!loader) return;
-    void (async () => {
-      const result = await autoLoadBridgeFieldGlb(bridgeHttpUrl, {
-        async load(source) {
-          if (controller.signal.aborted || modelOriginRef.current === 'file') return;
-          pendingOriginRef.current = 'bridge';
-          await loader.load(source);
-        }
-      }, {
-        signal: controller.signal
-      });
-      if (controller.signal.aborted) return;
-      setBridgeGlbUrl(result.availableUrl);
-    })();
-    return () => {
-      controller.abort();
-    };
-  }, [isBrowser, bridgeHttpUrl]);
-
-  const clearFieldModel = () => {
-    setModel(null);
-    setModelOrigin('none');
-    setGlbError('');
-  };
-
-  const reloadBridgeFieldModel = async () => {
-    if (!bridgeGlbUrl || !loaderRef.current) return;
-    const source = await fetchFieldGlbSource(bridgeGlbUrl);
-    if (!source) {
-      setGlbError('Could not load model');
-      return;
-    }
-    pendingOriginRef.current = 'bridge';
-    await loaderRef.current.load(source);
-  };
+  // Auto-load bridge-configured field and robot `.glb` models once per live
+  // bridge URL when advertised by `/api/capabilities` (REQ-DEV-42, REQ-DEV-56).
+  const fieldGlb = useGlbModel({
+    isBrowser,
+    bridgeHttpUrl,
+    parse: loadFieldModel,
+    autoLoad: autoLoadBridgeFieldGlb,
+    fetchSource: fetchFieldGlbSource,
+    errorMessage: 'Could not load model'
+  });
+  const robotGlb = useGlbModel({
+    isBrowser,
+    bridgeHttpUrl,
+    parse: loadRobotModel,
+    autoLoad: autoLoadBridgeRobotGlb,
+    fetchSource: fetchRobotGlbSource,
+    errorMessage: 'Could not load robot model'
+  });
+  const glbError = [fieldGlb.error, robotGlb.error].filter(Boolean).join(' · ');
 
   const setCameraPreset = (camera: CameraPreset) => {
     setConfig({...config, camera});
@@ -641,7 +589,8 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
     config.layers.ghost,
     config.layers.vision,
     simScene.status,
-    model ? 'glb' : 'noglb'
+    fieldGlb.model ? `field-glb:${fieldGlb.revision}` : 'no-field-glb',
+    robotGlb.model ? `robot-glb:${robotGlb.revision}` : 'no-robot-glb'
   ].join('|');
 
   return <section className="pose3d-root" aria-label="3D spatial viewport">
@@ -696,41 +645,80 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
         </button>
       </div>
 
-      {isBrowser && <div className="pose3d-group pose3d-glb-group" role="group" aria-label="Field 3D model">
-        {model && <span
-            className="pill"
-            data-tone="good"
-            title={modelOrigin === 'bridge' ? 'Auto-loaded bridge field model' : 'Local field GLB loaded'}>
-          GLB
-        </span>}
-        {model && <button
-            type="button"
-            className="pose3d-btn"
-            onClick={clearFieldModel}>
-          Clear
-        </button>}
-        {bridgeGlbUrl && (!model || modelOrigin === 'file') && <button
-            type="button"
-            className="pose3d-btn"
-            onClick={() => { void reloadBridgeFieldModel(); }}>
-          Reload
-        </button>}
-        <label className="pose3d-btn pose3d-file-btn">
-          Load GLB
-          <input
-              className="pose3d-sr-only"
-              aria-label="Load self-contained field model in meters, glTF Y-up"
-              type="file"
-              accept=".glb"
-              onChange={(e) => {
-                const f = e.currentTarget.files?.[0];
-                e.currentTarget.value = '';
-                if (f) {
-                  pendingOriginRef.current = 'file';
-                  void loaderRef.current?.load(f);
-                }
-              }}/>
-        </label>
+      {isBrowser && <div className="pose3d-group pose3d-glb-group">
+        <div className="pose3d-group" role="group" aria-label="Field 3D model">
+          {fieldGlb.model && <span
+              className="pill"
+              data-tone="good"
+              title={fieldGlb.origin === 'bridge' ?
+                  'Auto-loaded bridge field model' :
+                  'Local field GLB loaded'}>
+            Field GLB
+          </span>}
+          {fieldGlb.model && <button
+              type="button"
+              className="pose3d-btn"
+              onClick={fieldGlb.clear}>
+            Clear field
+          </button>}
+          {fieldGlb.bridgeUrl && (!fieldGlb.model || fieldGlb.origin === 'file') && <button
+              type="button"
+              className="pose3d-btn"
+              onClick={() => { void fieldGlb.reloadBridge(); }}>
+            Reload field
+          </button>}
+          <label className="pose3d-btn pose3d-file-btn">
+            Load field GLB
+            <input
+                className="pose3d-sr-only"
+                aria-label="Load self-contained field model in meters, glTF Y-up"
+                type="file"
+                accept=".glb"
+                onChange={(e) => {
+                  const f = e.currentTarget.files?.[0];
+                  e.currentTarget.value = '';
+                  if (f) void fieldGlb.loadFile(f);
+                }}/>
+          </label>
+        </div>
+
+        <span className="pose3d-divider" aria-hidden="true"/>
+
+        <div className="pose3d-group" role="group" aria-label="Robot 3D model">
+          {robotGlb.model && <span
+              className="pill"
+              data-tone="good"
+              title={robotGlb.origin === 'bridge' ?
+                  'Auto-loaded bridge robot model' :
+                  'Local robot GLB loaded'}>
+            Robot GLB
+          </span>}
+          {robotGlb.model && <button
+              type="button"
+              className="pose3d-btn"
+              onClick={robotGlb.clear}>
+            Clear robot
+          </button>}
+          {robotGlb.bridgeUrl && (!robotGlb.model || robotGlb.origin === 'file') && <button
+              type="button"
+              className="pose3d-btn"
+              onClick={() => { void robotGlb.reloadBridge(); }}>
+            Reload robot
+          </button>}
+          <label className="pose3d-btn pose3d-file-btn">
+            Load robot GLB
+            <input
+                className="pose3d-sr-only"
+                aria-label="Load self-contained robot model in meters, glTF Y-up"
+                type="file"
+                accept=".glb"
+                onChange={(e) => {
+                  const f = e.currentTarget.files?.[0];
+                  e.currentTarget.value = '';
+                  if (f) void robotGlb.loadFile(f);
+                }}/>
+          </label>
+        </div>
       </div>}
     </div>
 
@@ -756,12 +744,12 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
                          position={[centre[0], centre[1], 0.001]}/>
              {!slab && <axesHelper args={[1]}/>}
              {shouldRenderSimFieldScene(
-                  config.layers.scene, Boolean(simScene.scene), Boolean(model)) &&
+                  config.layers.scene, Boolean(simScene.scene), Boolean(fieldGlb.model)) &&
                  simScene.scene &&
                  <SimFieldSceneMesh field={simScene.scene.field}/>}
              {config.layers.vision && simScene.scene &&
                  <AprilTagsMesh tags={simScene.scene.tags} vision={vision}/>}
-             {model && <primitive object={model}/>}
+             {fieldGlb.model && <primitive object={fieldGlb.model}/>}
              <GamePieces/>
              {config.layers.ghost && poses.ghost && <group
                  position={[poses.ghost.pose.x, poses.ghost.pose.y, 0.002]}
@@ -772,7 +760,9 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
                  position={[validReading.pose.x, validReading.pose.y, validReading.pose.z]}
                  rotation={[validReading.pose.roll, validReading.pose.pitch,
                             validReading.pose.yaw, 'ZYX']}>
-               <RobotBodyMesh robot={robotGeom} stale={validReading.stale}/>
+               {robotGlb.model && <primitive object={robotGlb.model}/>}
+               {shouldRenderProceduralRobotBody(Boolean(robotGlb.model)) &&
+                   <RobotBodyMesh robot={robotGeom} stale={validReading.stale}/>}
                {config.layers.wheels && <SwerveModulesMesh
                    robot={robotGeom}
                    wheels={wheels}
