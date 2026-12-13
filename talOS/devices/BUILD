@@ -125,6 +125,19 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "testing_test_support",
+    testonly = True,
+    hdrs = ["testing_test_support.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":testing",
+        "//talOS/hardware",
+        "//talOS/node:testing",
+        "@googletest//:gtest",
+    ],
+)
+
 cc_test(
     name = "testing_test",
     size = "small",
@@ -134,10 +147,29 @@ cc_test(
         ":devices",
         ":target_test_message",
         ":testing",
+        ":testing_test_support",
         "//talOS/configuration",
         "//talOS/driver_station",
         "//talOS/hardware",
         "//talOS/hardware:bridge_messages",
+        "//talOS/node:testing",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "testing_faults_and_restart_test",
+    size = "small",
+    srcs = ["testing_faults_and_restart_test.cc"],
+    deps = [
+        ":access",
+        ":devices",
+        ":target_test_message",
+        ":testing",
+        ":testing_test_support",
+        "//talOS/configuration",
+        "//talOS/driver_station",
+        "//talOS/hardware",
         "//talOS/node:testing",
         "@googletest//:gtest_main",
     ],
@@ -175,17 +207,66 @@ cc_test(
     ],
 )
 
+cc_library(
+    name = "devices_test_support",
+    testonly = True,
+    hdrs = ["devices_test_support.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":devices",
+        ":testing",
+        "//talOS/driver_station",
+        "//talOS/hardware",
+        "//talOS/node:testing",
+        "//talOS/process:test_support",
+        "@googletest//:gtest",
+    ],
+)
+
 cc_test(
     name = "devices_test",
     size = "small",
     srcs = ["devices_test.cc"],
     deps = [
         ":devices",
+        ":devices_test_support",
+        ":testing",
+        "//talOS/configuration",
+        "//talOS/hardware",
+        "//talOS/node:testing",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "devices_motion_and_guards_test",
+    size = "small",
+    srcs = ["devices_motion_and_guards_test.cc"],
+    deps = [
+        ":devices",
+        ":devices_test_support",
+        ":testing",
+        "//talOS/configuration",
+        "//talOS/hardware",
+        "//talOS/hardware:bridge_messages",
+        "//talOS/node:testing",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "devices_link_and_ds_test",
+    size = "small",
+    srcs = ["devices_link_and_ds_test.cc"],
+    deps = [
+        ":devices",
+        ":devices_test_support",
         ":testing",
         "//talOS/configuration",
         "//talOS/driver_station",
         "//talOS/hardware",
         "//talOS/hardware:bridge_messages",
+        "//talOS/node",
         "//talOS/node:testing",
         "//talOS/process:test_support",
         "@googletest//:gtest_main",
@@ -305,20 +386,53 @@ cc_test(
     ],
 )
 
+cc_library(
+    name = "dynamic_action_test_support",
+    testonly = True,
+    hdrs = ["dynamic_action_test_support.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":devices",
+        "//talOS/driver_station",
+        "//talOS/node",
+    ],
+)
+
 cc_test(
     name = "dynamic_action_test",
     size = "small",
     srcs = ["dynamic_action_test.cc"],
     deps = [
         ":devices",
+        ":dynamic_action_test_support",
         ":testing",
         "//talOS/driver_station",
         "//talOS/introspection:describe",
         "//talOS/introspection:names",
         "//talOS/msgs:control",
         "//talOS/msgs:geometry",
+        "//talOS/node",
         "//talOS/node:access",
         "//talOS/node:allocation_probe",
+        "//talOS/node:testing",
+        "//talOS/schema:test_messages",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "dynamic_action_runtime_test",
+    size = "small",
+    srcs = ["dynamic_action_runtime_test.cc"],
+    deps = [
+        ":devices",
+        ":dynamic_action_test_support",
+        ":testing",
+        "//talOS/driver_station",
+        "//talOS/msgs:control",
+        "//talOS/msgs:geometry",
+        "//talOS/node",
+        "//talOS/node:access",
         "//talOS/node:testing",
         "//talOS/schema:test_messages",
         "@googletest//:gtest_main",

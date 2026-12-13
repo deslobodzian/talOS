@@ -116,6 +116,28 @@ cc_library(
     ],
 )
 
+# Shared in-process gateway fixture and helpers for the bridge trust tests
+# (trust_test, trust_cadence_test, trust_alerts_and_edge_test): no socket,
+# synthetic time only.
+cc_library(
+    name = "trust_test_fixture",
+    testonly = True,
+    hdrs = ["trust_test_fixture.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":in_process_gateway",
+        ":messages",
+        ":node_lib",
+        ":trust_test_support",
+        "//talOS/configuration",
+        "//talOS/driver_station",
+        "//talOS/hardware",
+        "//talOS/hardware:merge",
+        "//talOS/ipc",
+        "@googletest//:gtest",
+    ],
+)
+
 # The request trust rules on HardwareNode through the in-process gateway:
 # no socket, synthetic time, so the component tier and the fast lane
 # (docs/TESTING.md §2, §9).
@@ -127,11 +149,48 @@ cc_test(
         ":in_process_gateway",
         ":messages",
         ":node_lib",
+        ":trust_test_fixture",
+        ":trust_test_support",
+        "//talOS/driver_station",
+        "//talOS/hardware",
+        "//talOS/ipc",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "trust_cadence_test",
+    size = "small",
+    srcs = ["trust_cadence_test.cc"],
+    deps = [
+        ":in_process_gateway",
+        ":messages",
+        ":node_lib",
+        ":trust_test_fixture",
+        ":trust_test_support",
+        "//talOS/configuration",
+        "//talOS/hardware",
+        "//talOS/hardware:merge",
+        "//talOS/ipc",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "trust_alerts_and_edge_test",
+    size = "small",
+    srcs = ["trust_alerts_and_edge_test.cc"],
+    deps = [
+        ":in_process_gateway",
+        ":messages",
+        ":node_lib",
+        ":trust_test_fixture",
         ":trust_test_support",
         "//talOS/configuration",
         "//talOS/driver_station",
         "//talOS/hardware",
-        "//talOS/hardware:merge",
         "//talOS/ipc",
         "//talOS/process:test_support",
         "@googletest//:gtest",
@@ -156,8 +215,26 @@ cc_test(
     ],
 )
 
-# The UDP path: States, Driver Station packets and acknowledgements in, and
-# probes, configurations and commands out, through a loopback fake gateway.
+# Shared loopback-UDP helpers for HardwareNode integration tests.
+cc_library(
+    name = "hardware_node_test_helpers",
+    testonly = True,
+    hdrs = ["hardware_node_test_helpers.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":node_lib",
+        ":node_test_support",
+        "//talOS/hardware",
+        "//talOS/introspection:registry",
+        "//talOS/process",
+        "//talOS/protocol",
+        "//talOS/protocol:udp_test_helpers",
+        "@googletest//:gtest",
+    ],
+)
+
+# The UDP path: logging/replay, --sim enforcement, status, protocol logging,
+# clock probes, config retry, and NextDutyUs through a loopback fake gateway.
 cc_test(
     name = "node_test",
     size = "small",
@@ -166,6 +243,7 @@ cc_test(
     env = {"HARDWARE_NODE": "$(rlocationpath :hardware_node)"},
     tags = ["integration"],
     deps = [
+        ":hardware_node_test_helpers",
         ":messages",
         ":node_lib",
         ":node_test_support",
@@ -176,10 +254,7 @@ cc_test(
         "//talOS/events:input_replay",
         "//talOS/hardware",
         "//talOS/hardware:merge",
-        "//talOS/introspection:registry",
         "//talOS/ipc",
-        "//talOS/node:allocation_probe",
-        "//talOS/process",
         "//talOS/process:test_support",
         "//talOS/protocol:udp_test_helpers",
         "//talOS/rtms",
@@ -187,6 +262,61 @@ cc_test(
         "@googletest//:gtest",
         "@googletest//:gtest_main",
         "@rules_cc//cc/runfiles",
+    ],
+)
+
+# Pass budgets, wake/poll loop arming, socket send/receive reopen recovery,
+# registry liveness/log-gap reporting, and steady-state zero-allocation checks
+# over loopback UDP.
+cc_test(
+    name = "node_loop_and_socket_test",
+    size = "small",
+    srcs = ["hardware_node_loop_and_socket_test.cc"],
+    tags = ["integration"],
+    deps = [
+        ":hardware_node_test_helpers",
+        ":messages",
+        ":node_lib",
+        ":node_test_support",
+        "//talOS/driver_station",
+        "//talOS/events:events_core",
+        "//talOS/events:events_log",
+        "//talOS/hardware",
+        "//talOS/hardware:merge",
+        "//talOS/introspection:registry",
+        "//talOS/ipc",
+        "//talOS/node:allocation_probe",
+        "//talOS/process",
+        "//talOS/process:test_support",
+        "//talOS/protocol:udp_test_helpers",
+        "//talOS/rtms",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+# Driver Station validation, gateway health/fault/CAN-bus reporting, protocol
+# mismatch and exit-summary counters, 50 Hz status cadence, and state ordering
+# recovery over loopback UDP.
+cc_test(
+    name = "node_health_and_ordering_test",
+    size = "small",
+    srcs = ["hardware_node_health_and_ordering_test.cc"],
+    tags = ["integration"],
+    deps = [
+        ":hardware_node_test_helpers",
+        ":messages",
+        ":node_lib",
+        ":node_test_support",
+        "//talOS/driver_station",
+        "//talOS/hardware",
+        "//talOS/hardware:merge",
+        "//talOS/introspection:registry",
+        "//talOS/ipc",
+        "//talOS/protocol:udp_test_helpers",
+        "//talOS/rtms",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
     ],
 )
 

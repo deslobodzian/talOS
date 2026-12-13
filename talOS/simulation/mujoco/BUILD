@@ -173,16 +173,58 @@ cc_test(
     ],
 )
 
+cc_library(
+    name = "plant_test_support",
+    testonly = True,
+    hdrs = ["plant_test_support.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":plant",
+        "//talOS/hardware",
+        "//talOS/process:test_support",
+        "@googletest//:gtest",
+    ],
+)
+
 cc_test(
     name = "plant_test",
     size = "small",
     srcs = ["plant_test.cc"],
     deps = [
         ":plant",
+        ":plant_test_support",
         ":world_rules",
         "//talOS/hardware",
         "//talOS/node:allocation_probe",
         "//talOS/process:test_support",
+        "@googletest//:gtest_main",
+        "@mujoco",
+    ],
+)
+
+cc_test(
+    name = "plant_spec_test",
+    size = "small",
+    srcs = ["plant_spec_test.cc"],
+    deps = [
+        ":plant",
+        ":plant_test_support",
+        "//talOS/hardware",
+        "//talOS/process:test_support",
+        "@googletest//:gtest_main",
+        "@mujoco",
+    ],
+)
+
+cc_test(
+    name = "plant_queries_test",
+    size = "small",
+    srcs = ["plant_queries_test.cc"],
+    deps = [
+        ":plant",
+        ":plant_test_support",
+        "//talOS/hardware",
+        "//talOS/node:allocation_probe",
         "@googletest//:gtest_main",
         "@mujoco",
     ],
