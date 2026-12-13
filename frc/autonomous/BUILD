@@ -346,6 +346,7 @@ cc_test(
         ":autonomous_test_support",
         ":messages",
         ":progress",
+        "//talOS/configuration:field_config",
         "//talOS/devices",
         "//talOS/devices:testing",
         "//talOS/driver_station",

@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <numbers>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -24,6 +25,7 @@
 #include "frc/autonomous/autonomous_test_support.h"
 #include "frc/autonomous/progress.h"
 #include "geometry/geometry_generated.h"
+#include "talOS/configuration/field_config.h"
 #include "talOS/devices/devices.h"
 #include "talOS/devices/testing.h"
 #include "talOS/driver_station/driver_station.h"
@@ -111,6 +113,8 @@ void PublishPose(talos::testing::Sim& sim, double x_m = kStartXM,
 struct LifecycleNodeConfig {
   std::string progress_object;
   talos::Duration hold_duration = kHoldDuration;
+  std::optional<double> extra_stage_timeout_s;
+  std::optional<talos::config::FieldConfig> default_field;
 };
 
 LifecycleNodeConfig* g_pending_config = nullptr;
@@ -138,7 +142,19 @@ struct LifecycleAutoNode {
   AutoCoordinatorOptions BuildOptions() {
     AutoCoordinatorOptions opts{};
     opts.progress_object = config.progress_object;
+    opts.default_field = config.default_field;
     opts.subsystems = {"drivetrain", "mechanism"};
+    if (config.extra_stage_timeout_s.has_value()) {
+      const double timeout_s = *config.extra_stage_timeout_s;
+      opts.extra_deadline_expired =
+          [timeout_s](::autonomous::Phase phase, talos::Time now,
+                      talos::Time action_started, std::size_t /*routine_idx*/) {
+            return (phase == ::autonomous::Phase::SPINUP ||
+                    phase == ::autonomous::Phase::FEED) &&
+                   std::chrono::duration<double>(now - action_started)
+                           .count() >= timeout_s;
+          };
+    }
     opts.register_actions = [this](ActionRegistry& reg) {
       const ActionId wait_ready = reg.RegisterFn(
           "wait_ready", "Spin up until ready", nullptr,
@@ -814,6 +830,493 @@ TEST(AutoCoordinatorLifecycleTest,
       EXPECT_EQ(RunFeedTicks(sim2, n2, 30), kHoldDuration);
       EXPECT_EQ(n2.last_result.phase, ::autonomous::Phase::DRIVE);
     }
+  }
+}
+
+// REQ-SAFE-31: Advancing to a new routine step resets action_started_ so
+// per-step extra deadlines do not expire prematurely on later steps, while
+// restoring the same step preserves the persisted action_started_ deadline.
+TEST(AutoCoordinatorLifecycleTest,
+     StepTransitionResetsActionStartedAndPreservesRestoredDeadline) {
+  constexpr double kStageTimeoutS = 0.5;
+  constexpr talos::Duration kStepHold = 360ms;
+  constexpr int kPreAdvanceTicks = 17;
+  constexpr int kFeedStepTicks = 18;
+  constexpr int kPostAdvanceTicks = 18;
+  constexpr int kAbortTicks = 8;
+
+  {
+    ScopedShmObject shm;
+    auto sim = talos::testing::Sim::FromToml(MakeBaseToml(R"(
+routines = ["multi_shot"]
+default_routine = "multi_shot"
+[subsystems.autonomous.routine.multi_shot]
+steps = ["do wait_ready", "do timed_act", "do wait_ready"]
+)"));
+    ScopedLifecycleConfig guard{LifecycleNodeConfig{
+        .progress_object = shm.name(),
+        .hold_duration = kStepHold,
+        .extra_stage_timeout_s = kStageTimeoutS,
+    }};
+    auto& node = sim.add<LifecycleAutoNode>("autonomous");
+    talos::testing::SimHardware hw{sim};
+
+    hw.set_driver_station(talos::testing::DsPacket(0));
+    sim.step(kTickPeriod);
+    hw.set_driver_station(
+        talos::testing::DsPacket(ds::kEnabled | ds::kAutonomous));
+    sim.step(kTickPeriod);
+    ASSERT_EQ(node.last_result.phase, ::autonomous::Phase::SPINUP);
+
+    for (int i = 0; i < kPreAdvanceTicks; ++i) {
+      sim.step(kTickPeriod);
+      ASSERT_EQ(node.last_result.phase, ::autonomous::Phase::SPINUP);
+    }
+
+    // Complete step 0 at 360 ms -> enters step 1 (FEED) with a fresh deadline.
+    node.mechanism_ready = true;
+    sim.step(kTickPeriod);
+    ASSERT_EQ(node.last_result.phase, ::autonomous::Phase::FEED);
+    node.mechanism_ready = false;
+
+    // Step 1 runs all 360 ms (cumulative wall time 720 ms > 500 ms) without
+    // aborting, then enters step 2 (SPINUP) with another fresh 500 ms budget.
+    for (int i = 0; i < kFeedStepTicks - 1; ++i) {
+      sim.step(kTickPeriod);
+      EXPECT_EQ(node.last_result.phase, ::autonomous::Phase::FEED);
+      EXPECT_TRUE(node.last_result.active);
+    }
+    sim.step(kTickPeriod);
+    ASSERT_EQ(node.last_result.phase, ::autonomous::Phase::SPINUP);
+    ASSERT_TRUE(node.last_result.active);
+
+    // Step 2 stays active through 360 ms, then aborts once its own 500 ms
+    // deadline expires.
+    for (int i = 0; i < kPostAdvanceTicks; ++i) {
+      sim.step(kTickPeriod);
+      EXPECT_EQ(node.last_result.phase, ::autonomous::Phase::SPINUP);
+      EXPECT_TRUE(node.last_result.active);
+    }
+    for (int i = 0; i < kAbortTicks; ++i) {
+      sim.step(kTickPeriod);
+    }
+    EXPECT_EQ(node.last_result.phase, ::autonomous::Phase::ABORTED);
+    EXPECT_FALSE(node.last_result.active);
+  }
+
+  // Restore semantics: restarting on the same step preserves persisted
+  // action_started_ instead of resetting the deadline on resume.
+  ScopedTempDir sessions;
+  ScopedShmObject shm;
+  const std::string toml = MakeBaseToml(R"(
+routines = ["spin_only"]
+default_routine = "spin_only"
+[subsystems.autonomous.routine.spin_only]
+steps = ["do wait_ready"]
+)");
+  {
+    auto sim1 = talos::testing::Sim::FromToml(toml);
+    sim1.set_session_dir(SubDir(sessions, "spin1"));
+    ScopedLifecycleConfig guard{LifecycleNodeConfig{
+        .progress_object = shm.name(),
+        .extra_stage_timeout_s = kStageTimeoutS,
+    }};
+    auto& n1 = sim1.add<LifecycleAutoNode>("autonomous");
+    talos::testing::SimHardware hw1{sim1};
+    auto pkt = talos::testing::DsPacket(0);
+    pkt.fms.match_number = 7;
+    hw1.set_driver_station(pkt);
+    sim1.step(kTickPeriod);
+
+    pkt = talos::testing::DsPacket(ds::kEnabled | ds::kAutonomous);
+    pkt.fms.match_number = 7;
+    hw1.set_driver_station(pkt);
+    sim1.step(160ms);
+    ASSERT_EQ(n1.last_result.phase, ::autonomous::Phase::SPINUP);
+  }
+  {
+    auto sim2 = talos::testing::Sim::FromToml(toml);
+    sim2.set_session_dir(SubDir(sessions, "spin2"));
+    ScopedLifecycleConfig guard{LifecycleNodeConfig{
+        .progress_object = shm.name(),
+        .extra_stage_timeout_s = kStageTimeoutS,
+    }};
+    auto& n2 = sim2.add<LifecycleAutoNode>("autonomous");
+    talos::testing::SimHardware hw2{sim2};
+    sim2.step(380ms);
+
+    auto pkt = talos::testing::DsPacket(ds::kEnabled | ds::kAutonomous);
+    pkt.fms.match_number = 7;
+    hw2.set_driver_station(pkt);
+    sim2.step(kTickPeriod);
+    EXPECT_EQ(n2.last_result.phase, ::autonomous::Phase::SPINUP);
+    EXPECT_TRUE(n2.last_result.active);
+
+    // Only 160 ms more elapses after resume (total 520 ms since Life 1 armed),
+    // proving the persisted action_started_ was not clobbered.
+    sim2.step(160ms);
+    EXPECT_EQ(n2.last_result.phase, ::autonomous::Phase::ABORTED);
+    EXPECT_FALSE(n2.last_result.active);
+  }
+}
+
+// REQ-SAFE-31: Two consecutive drive_to steps each receive a fresh
+// drive_timeout_s budget, while restoring the same drive step preserves the
+// persisted drive_started_ timestamp.
+TEST(AutoCoordinatorLifecycleTest,
+     ConsecutiveDriveStepsGetFreshDriveTimeoutAndRestorePreservesIt) {
+  constexpr double kMidXM = 3.0;
+  constexpr double kMidYM = 2.0;
+  constexpr int kPreArrivalTicks = 17;
+  constexpr int kSecondLegStayTicks = 18;
+  constexpr int kSecondLegAbortTicks = 8;
+
+  {
+    ScopedTempDir sessions;
+    ScopedShmObject shm;
+    auto sim = talos::testing::Sim::FromToml(MakeBaseToml(R"(
+routines = ["two_legs"]
+default_routine = "two_legs"
+[subsystems.autonomous.pose.mid]
+x_m = 3.0
+y_m = 2.0
+yaw_rad = 0.0
+[subsystems.autonomous.pose.far]
+x_m = 12.0
+y_m = 2.0
+yaw_rad = 0.0
+[subsystems.autonomous.routine.two_legs]
+drive_timeout_s = 0.5
+steps = ["drive_to mid", "drive_to far"]
+)"));
+    sim.set_session_dir(SubDir(sessions, "legs"));
+    ScopedLifecycleConfig guard{
+        LifecycleNodeConfig{.progress_object = shm.name()}};
+    auto& node = sim.add<LifecycleAutoNode>("autonomous");
+    talos::testing::SimHardware hw{sim};
+
+    hw.set_driver_station(talos::testing::DsPacket(0));
+    sim.step(kTickPeriod);
+    hw.set_driver_station(
+        talos::testing::DsPacket(ds::kEnabled | ds::kAutonomous));
+    PublishPose(sim, kStartXM, kStartYM);
+    sim.step(kTickPeriod);
+    ASSERT_EQ(node.last_result.phase, ::autonomous::Phase::DRIVE);
+
+    for (int i = 0; i < kPreArrivalTicks; ++i) {
+      PublishPose(sim, kStartXM, kStartYM);
+      sim.step(kTickPeriod);
+      ASSERT_EQ(node.last_result.phase, ::autonomous::Phase::DRIVE);
+    }
+
+    // Arrive at `mid` after 360 ms -> advances directly from DRIVE step 0 to
+    // DRIVE step 1 (`drive_to far`), resetting drive_started_.
+    PublishPose(sim, kMidXM, kMidYM);
+    sim.step(kTickPeriod);
+    ASSERT_EQ(node.last_result.phase, ::autonomous::Phase::DRIVE);
+    ASSERT_TRUE(node.last_result.active);
+
+    ProgressStore<MatchProgress> reader{SubDir(sessions, "reader"), shm.name()};
+    const auto saved = reader.Load();
+    ASSERT_TRUE(saved.has_value());
+    EXPECT_EQ(saved->action, 1u);
+    EXPECT_GT(saved->drive_started_ns, saved->armed_at_ns);
+
+    // Step 1 survives 360 ms (cumulative drive time 720 ms > 500 ms), then
+    // aborts once its own 500 ms timeout elapses.
+    for (int i = 0; i < kSecondLegStayTicks; ++i) {
+      PublishPose(sim, kMidXM, kMidYM);
+      sim.step(kTickPeriod);
+      EXPECT_EQ(node.last_result.phase, ::autonomous::Phase::DRIVE);
+      EXPECT_TRUE(node.last_result.active);
+    }
+    for (int i = 0; i < kSecondLegAbortTicks; ++i) {
+      PublishPose(sim, kMidXM, kMidYM);
+      sim.step(kTickPeriod);
+    }
+    EXPECT_EQ(node.last_result.phase, ::autonomous::Phase::ABORTED);
+    EXPECT_FALSE(node.last_result.active);
+  }
+
+  // Restore semantics: restarting on the same drive step preserves persisted
+  // drive_started_.
+  ScopedTempDir sessions;
+  ScopedShmObject shm;
+  const std::string toml = MakeBaseToml(R"(
+routines = ["one_leg"]
+default_routine = "one_leg"
+[subsystems.autonomous.pose.far]
+x_m = 12.0
+y_m = 2.0
+yaw_rad = 0.0
+[subsystems.autonomous.routine.one_leg]
+drive_timeout_s = 0.5
+steps = ["drive_to far"]
+)");
+  {
+    auto sim1 = talos::testing::Sim::FromToml(toml);
+    sim1.set_session_dir(SubDir(sessions, "drive1"));
+    ScopedLifecycleConfig guard{
+        LifecycleNodeConfig{.progress_object = shm.name()}};
+    auto& n1 = sim1.add<LifecycleAutoNode>("autonomous");
+    talos::testing::SimHardware hw1{sim1};
+    auto pkt = talos::testing::DsPacket(0);
+    pkt.fms.match_number = 8;
+    hw1.set_driver_station(pkt);
+    sim1.step(kTickPeriod);
+
+    pkt = talos::testing::DsPacket(ds::kEnabled | ds::kAutonomous);
+    pkt.fms.match_number = 8;
+    hw1.set_driver_station(pkt);
+    for (int i = 0; i < 8; ++i) {
+      PublishPose(sim1, kStartXM, kStartYM);
+      sim1.step(kTickPeriod);
+    }
+    ASSERT_EQ(n1.last_result.phase, ::autonomous::Phase::DRIVE);
+  }
+  {
+    auto sim2 = talos::testing::Sim::FromToml(toml);
+    sim2.set_session_dir(SubDir(sessions, "drive2"));
+    ScopedLifecycleConfig guard{
+        LifecycleNodeConfig{.progress_object = shm.name()}};
+    auto& n2 = sim2.add<LifecycleAutoNode>("autonomous");
+    talos::testing::SimHardware hw2{sim2};
+    sim2.step(380ms);
+
+    auto pkt = talos::testing::DsPacket(ds::kEnabled | ds::kAutonomous);
+    pkt.fms.match_number = 8;
+    hw2.set_driver_station(pkt);
+    PublishPose(sim2, kStartXM, kStartYM);
+    sim2.step(kTickPeriod);
+    EXPECT_EQ(n2.last_result.phase, ::autonomous::Phase::DRIVE);
+    EXPECT_TRUE(n2.last_result.active);
+
+    for (int i = 0; i < 8; ++i) {
+      PublishPose(sim2, kStartXM, kStartYM);
+      sim2.step(kTickPeriod);
+    }
+    EXPECT_EQ(n2.last_result.phase, ::autonomous::Phase::ABORTED);
+    EXPECT_FALSE(n2.last_result.active);
+  }
+}
+
+// REQ-SAFE-31: Start-pose gating fails closed on Alliance::kUnknown instead of
+// assuming Blue, and same-match restore preserves a persisted Red alliance when
+// DS reconnects with Alliance::kUnknown (and holds on conflicting alliance).
+TEST(AutoCoordinatorLifecycleTest,
+     UnknownAllianceFailsClosedAtStartPoseAndRestorePreservesRedAlliance) {
+  constexpr double kRedStartXM = 14.0;
+  constexpr double kRedStartYM = 6.0;
+  constexpr double kMidfieldXM = 8.0;
+  constexpr double kMidfieldYM = 4.0;
+  constexpr std::uint16_t kMatchNumber = 15;
+
+  const std::string toml = MakeBaseToml(R"(
+routines = ["guarded"]
+default_routine = "guarded"
+[subsystems.autonomous.pose.goal]
+x_m = 6.0
+y_m = 4.0
+yaw_rad = 0.0
+[subsystems.autonomous.routine.guarded]
+start_x_m = 2.0
+start_y_m = 2.0
+start_yaw_rad = 0.0
+steps = ["drive_to goal"]
+)");
+
+  ScopedTempDir sessions;
+  ScopedShmObject shm;
+  {
+    auto sim = talos::testing::Sim::FromToml(toml);
+    sim.set_session_dir(SubDir(sessions, "red1"));
+    ScopedLifecycleConfig guard{
+        LifecycleNodeConfig{.progress_object = shm.name()}};
+    auto& node = sim.add<LifecycleAutoNode>("autonomous");
+    talos::testing::SimHardware hw{sim};
+
+    // Clear INHIBITED -> IDLE with unknown alliance.
+    auto pkt = talos::testing::DsPacket(ds::kAutonomous);
+    pkt.fms.match_number = kMatchNumber;
+    hw.set_driver_station(pkt);
+    PublishPose(sim, kStartXM, kStartYM, 0.0);
+    sim.step(kTickPeriod);
+    ASSERT_EQ(node.last_result.phase, ::autonomous::Phase::IDLE);
+
+    // Enabled auto with Alliance::kUnknown MUST refuse to arm even when the
+    // robot sits squarely on the Blue start pose.
+    pkt = talos::testing::DsPacket(ds::kEnabled | ds::kAutonomous);
+    pkt.fms.match_number = kMatchNumber;
+    hw.set_driver_station(pkt);
+    PublishPose(sim, kStartXM, kStartYM, 0.0);
+    sim.step(kTickPeriod);
+    EXPECT_EQ(node.last_result.phase, ::autonomous::Phase::IDLE);
+    EXPECT_TRUE(node.last_result.start_pose_mismatch);
+    EXPECT_FALSE(node.last_result.active);
+
+    // Once Red alliance is reported at the Red-rotated start pose (14, 6, pi),
+    // the routine arms and persists Alliance::kRed.
+    pkt.fms.alliance = ds::Alliance::kRed;
+    hw.set_driver_station(pkt);
+    PublishPose(sim, kRedStartXM, kRedStartYM, std::numbers::pi);
+    sim.step(kTickPeriod);
+    ASSERT_EQ(node.last_result.phase, ::autonomous::Phase::DRIVE);
+    ASSERT_TRUE(node.last_result.active);
+
+    ProgressStore<MatchProgress> reader{SubDir(sessions, "reader"), shm.name()};
+    const auto saved = reader.Load();
+    ASSERT_TRUE(saved.has_value());
+    EXPECT_EQ(saved->alliance, static_cast<std::uint8_t>(ds::Alliance::kRed));
+  }
+
+  // Restart in same match with DS reporting Alliance::kUnknown: restored Red
+  // alliance drives from midfield (8, 4) toward Red goal (10, 4) -> +X, not
+  // Blue goal (6, 4) -> -X.
+  {
+    auto sim2 = talos::testing::Sim::FromToml(toml);
+    sim2.set_session_dir(SubDir(sessions, "red2"));
+    ScopedLifecycleConfig guard{
+        LifecycleNodeConfig{.progress_object = shm.name()}};
+    auto& n2 = sim2.add<LifecycleAutoNode>("autonomous");
+    talos::testing::SimHardware hw2{sim2};
+    sim2.step(200ms);
+
+    auto pkt = talos::testing::DsPacket(ds::kEnabled | ds::kAutonomous);
+    pkt.fms.match_number = kMatchNumber;
+    pkt.fms.alliance = ds::Alliance::kUnknown;
+    hw2.set_driver_station(pkt);
+    PublishPose(sim2, kMidfieldXM, kMidfieldYM, 0.0);
+    sim2.step(kTickPeriod);  // Tick 0 replans from rest.
+    ASSERT_EQ(n2.last_result.phase, ::autonomous::Phase::DRIVE);
+    PublishPose(sim2, kMidfieldXM, kMidfieldYM, 0.0);
+    sim2.step(kTickPeriod);  // Tick 1 drives toward Red goal (+X).
+    EXPECT_EQ(n2.last_result.phase, ::autonomous::Phase::DRIVE);
+    EXPECT_TRUE(n2.last_result.drive.active);
+    EXPECT_GT(n2.last_result.drive.vx_mps, 0.0);
+  }
+
+  // Restart in same match with conflicting DS alliance (Blue vs persisted Red)
+  // fails closed to HOLD.
+  {
+    auto sim3 = talos::testing::Sim::FromToml(toml);
+    sim3.set_session_dir(SubDir(sessions, "red3"));
+    ScopedLifecycleConfig guard{
+        LifecycleNodeConfig{.progress_object = shm.name()}};
+    auto& n3 = sim3.add<LifecycleAutoNode>("autonomous");
+    talos::testing::SimHardware hw3{sim3};
+    sim3.step(400ms);
+
+    auto pkt = talos::testing::DsPacket(ds::kEnabled | ds::kAutonomous);
+    pkt.fms.match_number = kMatchNumber;
+    pkt.fms.alliance = ds::Alliance::kBlue;
+    hw3.set_driver_station(pkt);
+    PublishPose(sim3, kMidfieldXM, kMidfieldYM, 0.0);
+    sim3.step(kTickPeriod);
+    EXPECT_EQ(n3.last_result.phase, ::autonomous::Phase::HOLD);
+    EXPECT_FALSE(n3.last_result.active);
+  }
+}
+
+// REQ-CONTRACT-18: AutoCoordinator falls back to top-level [field] dimensions
+// when field_length_m / field_width_m are omitted from [subsystems.autonomous],
+// and respects explicit subsystem overrides.
+TEST(AutoCoordinatorLifecycleTest,
+     FieldSectionFallbackDrivesMirroringAndAllowsSubsystemOverride) {
+  constexpr double kFieldLengthM = 17.5;
+  constexpr double kFieldWidthM = 8.5;
+  constexpr double kFallbackLengthM = 12.0;
+  constexpr double kFallbackWidthM = 6.0;
+  constexpr double kOverrideLengthM = 15.0;
+  constexpr double kRedPoseXM = kFieldLengthM - kStartXM;
+  constexpr double kRedPoseYM = kFieldWidthM - kStartYM;
+  constexpr double kOldFieldRedXM = 14.0;
+  constexpr double kOldFieldRedYM = 6.0;
+
+  const std::string field_only_toml = R"(
+[robot]
+period_us = 5000
+command_timeout_us = 100000
+[field]
+length_m = 17.5
+width_m = 8.5
+[subsystems.autonomous]
+period_us = 20000
+routines = ["guarded"]
+default_routine = "guarded"
+[subsystems.autonomous.routine.guarded]
+start_x_m = 2.0
+start_y_m = 2.0
+start_yaw_rad = 0.0
+start_pose_tolerance_m = 0.2
+steps = ["do wait_ready"]
+)";
+  {
+    ScopedShmObject shm;
+    auto sim = talos::testing::Sim::FromToml(field_only_toml);
+    ScopedLifecycleConfig guard{LifecycleNodeConfig{
+        .progress_object = shm.name(),
+        .default_field =
+            talos::config::FieldConfig{
+                .length_m = kFallbackLengthM,
+                .width_m = kFallbackWidthM,
+            },
+    }};
+    auto& node = sim.add<LifecycleAutoNode>("autonomous");
+    talos::testing::SimHardware hw{sim};
+
+    EXPECT_DOUBLE_EQ(node.coordinator.drive_controller().field_length_m(),
+                     kFieldLengthM);
+    EXPECT_DOUBLE_EQ(node.coordinator.drive_controller().field_width_m(),
+                     kFieldWidthM);
+
+    // Clear INHIBITED -> IDLE.
+    auto pkt = talos::testing::DsPacket(ds::kAutonomous);
+    pkt.fms.alliance = ds::Alliance::kRed;
+    hw.set_driver_station(pkt);
+    sim.step(kTickPeriod);
+
+    // 16x8 Red pose (14.0, 6.0) is > 0.2 m away from 17.5x8.5 Red pose
+    // (15.5, 6.5), so arming is refused until positioned at (15.5, 6.5).
+    pkt = talos::testing::DsPacket(ds::kEnabled | ds::kAutonomous);
+    pkt.fms.alliance = ds::Alliance::kRed;
+    hw.set_driver_station(pkt);
+    PublishPose(sim, kOldFieldRedXM, kOldFieldRedYM, std::numbers::pi);
+    sim.step(kTickPeriod);
+    EXPECT_EQ(node.last_result.phase, ::autonomous::Phase::IDLE);
+    EXPECT_TRUE(node.last_result.start_pose_mismatch);
+
+    PublishPose(sim, kRedPoseXM, kRedPoseYM, std::numbers::pi);
+    sim.step(kTickPeriod);
+    EXPECT_EQ(node.last_result.phase, ::autonomous::Phase::SPINUP);
+    EXPECT_FALSE(node.last_result.start_pose_mismatch);
+  }
+
+  // Explicit subsystem field_length_m overrides [field], while omitted
+  // field_width_m still falls back to [field].
+  {
+    ScopedShmObject shm;
+    const std::string override_toml = R"(
+[robot]
+period_us = 5000
+command_timeout_us = 100000
+[field]
+length_m = 17.5
+width_m = 8.5
+[subsystems.autonomous]
+period_us = 20000
+field_length_m = 15.0
+routines = ["idle"]
+[subsystems.autonomous.routine.idle]
+steps = []
+)";
+    auto sim = talos::testing::Sim::FromToml(override_toml);
+    ScopedLifecycleConfig guard{
+        LifecycleNodeConfig{.progress_object = shm.name()}};
+    auto& node = sim.add<LifecycleAutoNode>("autonomous");
+    EXPECT_DOUBLE_EQ(node.coordinator.drive_controller().field_length_m(),
+                     kOverrideLengthM);
+    EXPECT_DOUBLE_EQ(node.coordinator.drive_controller().field_width_m(),
+                     kFieldWidthM);
   }
 }
 

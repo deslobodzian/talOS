@@ -183,7 +183,8 @@ class AutoCoordinator {
   void ResetRoutine();
   void Resume(const talos::DriverStation& ds) noexcept;
   void ApplyRoutine();
-  void EnterPhase(::autonomous::Phase next, talos::Time now) noexcept;
+  void EnterPhase(::autonomous::Phase next, talos::Time now,
+                  bool step_changed = false) noexcept;
   void CheckDeadline(talos::Time now);
   AutoStepResult StepRoutine(
       const talos::Subscription<geometry::PoseEstimate>& pose, talos::Time now,

@@ -776,10 +776,11 @@ void AutoCoordinator::ApplyRoutine() {
   }
 }
 
-void AutoCoordinator::EnterPhase(::autonomous::Phase next,
-                                 talos::Time now) noexcept {
-  const bool entering_drive = next == ::autonomous::Phase::DRIVE &&
-                              phase_ != ::autonomous::Phase::DRIVE;
+void AutoCoordinator::EnterPhase(::autonomous::Phase next, talos::Time now,
+                                 bool step_changed) noexcept {
+  const bool entering_drive =
+      next == ::autonomous::Phase::DRIVE &&
+      (phase_ != ::autonomous::Phase::DRIVE || step_changed);
   phase_ = next;
   if (entering_drive) {
     drive_started_ = now;
@@ -835,6 +836,7 @@ AutoStepResult AutoCoordinator::StepRoutine(
   if (on_before_step_runner_) {
     on_before_step_runner_();
   }
+  const std::size_t previous_action = action_;
   const RunnerOutput out = runner_->Step(in);
   action_ = out.step_index;
 
@@ -847,7 +849,11 @@ AutoStepResult AutoCoordinator::StepRoutine(
     return StopResult();
   }
 
-  EnterPhase(PhaseFromTag(out.phase_tag), now);
+  const bool step_changed = out.step_index != previous_action;
+  if (step_changed) {
+    action_started_ = now;
+  }
+  EnterPhase(PhaseFromTag(out.phase_tag), now, step_changed);
   if (phase_ == ::autonomous::Phase::ABORTED) {
     runner_->Cancel(now);
     return StopResult();

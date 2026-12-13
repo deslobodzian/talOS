@@ -113,6 +113,80 @@ TEST(SignalAnchor, ReanchorsOnResetGapOrRateJump) {
   EXPECT_NEAR(v, 5.09, 1e-12);
 }
 
+// REQ-SAFE-04: Non-finite inputs or overflowing offset arithmetic fail closed
+// without poisoning ContinuousAnchor state.
+TEST(SignalAnchor, ContinuousAnchorRejectsNonFiniteAndOverflowWithoutPoison) {
+  constexpr double kMaxRatePerS = 10.0;
+  constexpr double kMarginS = 0.005;
+  constexpr std::int64_t kSample0Ns = 10'000'000;
+  constexpr std::int64_t kSample1Ns = 15'000'000;
+  constexpr std::int64_t kSample2Ns = 20'000'000;
+  constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  constexpr double kHugeValue = 1e308;
+
+  ContinuousAnchor anchor{.max_rate = kMaxRatePerS};
+
+  // Non-finite samples before first valid reading return finite fallback and
+  // leave anchor unseen and unpoisoned.
+  EXPECT_DOUBLE_EQ(anchor.Publish(kNaN, 3.0, kSample0Ns, 0, kMarginS), 3.0);
+  EXPECT_FALSE(anchor.seen);
+  EXPECT_DOUBLE_EQ(anchor.offset, 0.0);
+  EXPECT_EQ(anchor.previous_ns, 0);
+
+  EXPECT_DOUBLE_EQ(anchor.Publish(kInf, kNaN, kSample0Ns, 0, kMarginS), 0.0);
+  EXPECT_DOUBLE_EQ(anchor.Publish(5.0, -kInf, kSample0Ns, 0, kMarginS), 0.0);
+  EXPECT_FALSE(anchor.seen);
+
+  // First valid sample anchors cleanly; subsequent non-finite samples hold last
+  // finite output without advancing state or reset count.
+  double v = anchor.Publish(5.0, 0.0, kSample0Ns, 0, kMarginS);
+  EXPECT_DOUBLE_EQ(v, 5.0);
+  EXPECT_TRUE(anchor.seen);
+  EXPECT_EQ(anchor.previous_ns, kSample0Ns);
+
+  EXPECT_DOUBLE_EQ(anchor.Publish(kNaN, v, kSample1Ns, 1, kMarginS), v);
+  EXPECT_DOUBLE_EQ(anchor.Publish(kInf, v, kSample1Ns, 1, kMarginS), v);
+  EXPECT_DOUBLE_EQ(anchor.Publish(-kInf, v, kSample1Ns, 1, kMarginS), v);
+  EXPECT_DOUBLE_EQ(anchor.Publish(5.05, kNaN, kSample1Ns, 1, kMarginS), 0.0);
+  EXPECT_DOUBLE_EQ(anchor.offset, 0.0);
+  EXPECT_EQ(anchor.previous_ns, kSample0Ns);
+  EXPECT_EQ(anchor.resets, 0u);
+
+  // Next valid reading continues smoothly from the unpoisoned state.
+  v = anchor.Publish(5.05, v, kSample1Ns, 0, kMarginS);
+  EXPECT_NEAR(v, 5.05, 1e-12);
+
+  // Overflow in raw + offset fails closed without poisoning state.
+  ContinuousAnchor unseen_overflow{
+      .max_rate = kMaxRatePerS,
+      .offset = kHugeValue,
+  };
+  EXPECT_DOUBLE_EQ(
+      unseen_overflow.Publish(kHugeValue, 2.0, kSample0Ns, 0, kMarginS), 2.0);
+  EXPECT_FALSE(unseen_overflow.seen);
+  EXPECT_DOUBLE_EQ(unseen_overflow.offset, kHugeValue);
+
+  // Overflow in re-anchor offset (last - raw) fails closed without poisoning.
+  ContinuousAnchor reanchor_overflow{
+      .max_rate = kMaxRatePerS,
+      .previous_ns = kSample0Ns,
+      .seen = true,
+  };
+  EXPECT_DOUBLE_EQ(reanchor_overflow.Publish(kHugeValue, -kHugeValue,
+                                             kSample1Ns, 0, kMarginS),
+                   -kHugeValue);
+  EXPECT_DOUBLE_EQ(reanchor_overflow.offset, 0.0);
+  EXPECT_EQ(reanchor_overflow.previous_ns, kSample0Ns);
+
+  // Wrapped anchor rejects non-finite samples without poisoning.
+  ContinuousAnchor wrapped{.max_rate = kMaxRatePerS, .wrapped = true};
+  const double yaw = wrapped.Publish(0.5, 0.0, kSample0Ns, 0, kMarginS);
+  EXPECT_DOUBLE_EQ(yaw, 0.5);
+  EXPECT_DOUBLE_EQ(wrapped.Publish(kNaN, yaw, kSample1Ns, 0, kMarginS), yaw);
+  EXPECT_NEAR(wrapped.Publish(0.52, yaw, kSample2Ns, 0, kMarginS), 0.52, 1e-12);
+}
+
 TEST(SignalAnchor, SteerTurnTrackerUnwrapsAcrossWrapBoundary) {
   SteerTurnTracker tracker;
   tracker.Observe(0.45);

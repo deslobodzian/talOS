@@ -69,19 +69,33 @@ struct MeasurementWindow {
 struct ContinuousAnchor {
   double Publish(double raw, double last, std::int64_t sample_ns,
                  std::uint32_t reset_count, double margin_s) {
-    double step = raw + offset - last;
-    if (wrapped) step = talos::geometry::WrapAngle(step);
+    const double fallback = std::isfinite(last) ? last : 0.0;
+    if (!std::isfinite(raw) || !std::isfinite(last) || !std::isfinite(offset) ||
+        !std::isfinite(margin_s) || !std::isfinite(max_rate)) {
+      return fallback;
+    }
+    double next_offset = offset;
+    double step = raw + next_offset - last;
+    if (wrapped && std::isfinite(step)) {
+      step = talos::geometry::WrapAngle(step);
+    }
     const std::int64_t gap_ns = sample_ns - previous_ns;
     const double gap_s =
         static_cast<double>(std::max<std::int64_t>(gap_ns, 0)) * kSecondsPerNs;
     if (seen && (reset_count != resets || gap_ns > max_bridged_gap_ns ||
+                 !std::isfinite(step) ||
                  std::abs(step) > max_rate * (gap_s + margin_s))) {
-      offset = last - raw;
+      next_offset = last - raw;
     }
+    const double published = raw + next_offset;
+    if (!std::isfinite(next_offset) || !std::isfinite(published)) {
+      return fallback;
+    }
+    offset = next_offset;
     seen = true;
     previous_ns = sample_ns;
     resets = reset_count;
-    return raw + offset;
+    return published;
   }
 
   double max_rate{0.0};  // count units per second

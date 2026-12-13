@@ -26,6 +26,17 @@ bool ValidPovDirection(int value) noexcept {
   return value >= 0 && value < kPovDirectionCount;
 }
 
+bool IsKnownAlliance(talos::driver_station::Alliance alliance) noexcept {
+  return alliance == talos::driver_station::Alliance::kBlue ||
+         alliance == talos::driver_station::Alliance::kRed;
+}
+
+bool IsValidAllianceValue(std::uint8_t raw) noexcept {
+  const auto alliance = static_cast<talos::driver_station::Alliance>(raw);
+  return alliance == talos::driver_station::Alliance::kUnknown ||
+         IsKnownAlliance(alliance);
+}
+
 }  // namespace
 
 void ActiveTimer::BeginTick(talos::Time now) noexcept {
@@ -160,7 +171,8 @@ RestoreDecision MatchSession::CheckRestore(
   const MatchProgress& p = *initial_progress_;
   if (p.signature != config_.routine_signature ||
       p.routine >= routine_step_counts.size() ||
-      p.action >= routine_step_counts[p.routine]) {
+      p.action >= routine_step_counts[p.routine] ||
+      !IsValidAllianceValue(p.alliance)) {
     HoldForMatch(ds, now);
     return RestoreDecision{.outcome = RestoreDecision::Outcome::kHoldForMatch};
   }
@@ -170,10 +182,23 @@ RestoreDecision MatchSession::CheckRestore(
       IsNewMatchFor(ds, now, candidate_armed, candidate_match)) {
     return {};
   }
+  const auto saved_alliance =
+      static_cast<talos::driver_station::Alliance>(p.alliance);
+  const auto ds_alliance = ds.alliance();
+  const bool saved_known = IsKnownAlliance(saved_alliance);
+  const bool ds_known = IsKnownAlliance(ds_alliance);
+  if (saved_known && ds_known && saved_alliance != ds_alliance) {
+    HoldForMatch(ds, now);
+    return RestoreDecision{.outcome = RestoreDecision::Outcome::kHoldForMatch};
+  }
   armed_at_ = candidate_armed;
   match_ = candidate_match;
   latched_routine_ = p.routine;
-  red_ = ds.alliance() == talos::driver_station::Alliance::kRed;
+  // Keep the persisted alliance when DS reconnects with kUnknown so a
+  // Red-alliance restart never silently resets to Blue.
+  alliance_ = saved_known ? saved_alliance
+              : ds_known  ? ds_alliance
+                          : talos::driver_station::Alliance::kUnknown;
   generation_ = 0;
   return RestoreDecision{
       .outcome = RestoreDecision::Outcome::kRestored,
@@ -276,10 +301,7 @@ bool MatchSession::ShouldWarnStartPoseMismatch(
     return false;
   }
   const auto alliance = ds.alliance();
-  const bool known_alliance =
-      alliance == talos::driver_station::Alliance::kBlue ||
-      alliance == talos::driver_station::Alliance::kRed;
-  if (!known_alliance) return false;
+  if (!IsKnownAlliance(alliance)) return false;
   return !PoseWithinStartTolerance(
       selected_check, alliance == talos::driver_station::Alliance::kRed, *pose);
 }
@@ -289,8 +311,10 @@ bool MatchSession::CanArmAtStartPose(
     bool has_usable_pose, const geometry::Pose2d* pose) const noexcept {
   if (!selected_check.pose) return true;
   if (!has_usable_pose || pose == nullptr) return false;
-  const bool red = ds.alliance() == talos::driver_station::Alliance::kRed;
-  return PoseWithinStartTolerance(selected_check, red, *pose);
+  const auto alliance = ds.alliance();
+  if (!IsKnownAlliance(alliance)) return false;
+  return PoseWithinStartTolerance(
+      selected_check, alliance == talos::driver_station::Alliance::kRed, *pose);
 }
 
 void MatchSession::Arm(const talos::DriverStation& ds,
@@ -298,7 +322,10 @@ void MatchSession::Arm(const talos::DriverStation& ds,
   generation_ = ds.data().mode_since_us;
   armed_at_ = now;
   match_ = MatchKey::Of(ds.data().fms);
-  red_ = ds.alliance() == talos::driver_station::Alliance::kRed;
+  const auto ds_alliance = ds.alliance();
+  alliance_ = IsKnownAlliance(ds_alliance)
+                  ? ds_alliance
+                  : talos::driver_station::Alliance::kUnknown;
   latched_routine_ = selection_.get();
 }
 
@@ -307,6 +334,7 @@ void MatchSession::HoldForMatch(const talos::DriverStation& ds,
   latched_routine_ = selection_.get();
   armed_at_ = now;
   match_ = MatchKey::Of(ds.data().fms);
+  alliance_ = talos::driver_station::Alliance::kUnknown;
   generation_ = 0;
 }
 
@@ -326,6 +354,7 @@ void MatchSession::Persist(bool inhibited, bool armed, bool aborted,
   if (armed) {
     p.armed = 1;
     p.aborted = aborted ? 1 : 0;
+    p.alliance = static_cast<std::uint8_t>(alliance_);
     p.signature = config_.routine_signature;
     p.armed_at_ns = armed_at_.nanos();
     p.action_started_ns = action_started.nanos();

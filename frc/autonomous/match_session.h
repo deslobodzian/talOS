@@ -36,7 +36,7 @@ inline constexpr int kDefaultSelectionNextDir = 2;
 inline constexpr int kDefaultSelectionPreviousDir = 6;
 inline constexpr double kDefaultStartPoseToleranceM = 0.5;
 inline constexpr double kDefaultStartHeadingToleranceRad = 0.35;
-inline constexpr std::size_t kMatchProgressReservedBytes = 5;
+inline constexpr std::size_t kMatchProgressReservedBytes = 4;
 inline constexpr std::size_t kMatchProgressBytes = 88;
 
 // Padding-free 88-byte payload stored in ProgressStore<MatchProgress> under
@@ -54,6 +54,7 @@ struct MatchProgress {
   std::uint8_t replay_number = 0;
   std::uint8_t armed = 0;
   std::uint8_t aborted = 0;
+  std::uint8_t alliance = 0;  // talos::driver_station::Alliance; 0 = kUnknown
   std::array<std::uint8_t, kMatchProgressReservedBytes> reserved{};
   std::array<char, talos::driver_station::kMaxEventNameLength> event_name{};
 
@@ -183,7 +184,10 @@ class MatchSession {
   void Arm(const talos::DriverStation& ds, talos::Time now) noexcept;
   void HoldForMatch(const talos::DriverStation& ds, talos::Time now) noexcept;
   void ResumeGeneration(const talos::DriverStation& ds) noexcept;
-  void Reset() noexcept { generation_ = 0; }
+  void Reset() noexcept {
+    generation_ = 0;
+    alliance_ = talos::driver_station::Alliance::kUnknown;
+  }
 
   bool HasGenerationChanged(const talos::DriverStation& ds) const noexcept {
     return generation_ != ds.data().mode_since_us;
@@ -199,7 +203,12 @@ class MatchSession {
   std::uint8_t reported_routine(bool armed) const noexcept {
     return armed ? latched_routine_ : selection_.get();
   }
-  bool red() const noexcept { return red_; }
+  bool red() const noexcept {
+    return alliance_ == talos::driver_station::Alliance::kRed;
+  }
+  talos::driver_station::Alliance alliance() const noexcept {
+    return alliance_;
+  }
 
  private:
   bool IsNewMatchFor(const talos::DriverStation& ds, talos::Time now,
@@ -220,7 +229,8 @@ class MatchSession {
   std::uint64_t generation_ = 0;
   talos::Time armed_at_{};
   MatchKey match_{};
-  bool red_ = false;
+  talos::driver_station::Alliance alliance_ =
+      talos::driver_station::Alliance::kUnknown;
 };
 
 }  // namespace frc::autonomous
