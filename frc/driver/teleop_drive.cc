@@ -3,12 +3,16 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <format>
+#include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
 #include "drivetrain/topics.h"
 #include "talOS/configuration/config_parser.h"
+#include "talOS/configuration/xbox_symbols.h"
 
 namespace driver {
 
@@ -31,15 +35,45 @@ constexpr double kMicrosecondsPerSecond = 1e6;
 
 int ValidateJoystickButtonParam(const talos::Node& node, const char* key,
                                 int fallback) {
-  const int value = node.param(key, fallback);
-  if (value > static_cast<int>(talos::driver_station::kMaxButtons)) {
-    const std::string name{node.name()};
-    throw std::invalid_argument(
-        name + ": parameter '" + key + "' must be at most " +
-        std::to_string(talos::driver_station::kMaxButtons) +
-        " (non-positive disables binding) in [subsystems." + name + "]");
+  const std::string name{node.name()};
+  std::optional<std::int64_t> int_value;
+  bool int_type_mismatch = false;
+  try {
+    int_value = node.optional_param<std::int64_t>(key);
+  } catch (const std::invalid_argument&) {
+    int_type_mismatch = true;
   }
-  return value;
+  if (!int_type_mismatch) {
+    if (!int_value) return fallback;
+    if (*int_value < std::numeric_limits<int>::min() ||
+        *int_value >
+            static_cast<std::int64_t>(talos::driver_station::kMaxButtons)) {
+      throw std::invalid_argument(
+          name + ": parameter '" + key + "' must be at most " +
+          std::to_string(talos::driver_station::kMaxButtons) +
+          " (non-positive disables binding) in [subsystems." + name + "]");
+    }
+    return static_cast<int>(*int_value);
+  }
+  std::optional<std::string> symbol;
+  try {
+    symbol = node.optional_param<std::string>(key);
+  } catch (const std::invalid_argument&) {
+    throw std::invalid_argument(
+        name + ": parameter '" + key + "' must be an integer <= " +
+        std::to_string(talos::driver_station::kMaxButtons) +
+        " or an Xbox button name (" +
+        std::string{talos::config::kXboxButtonNamesList} +
+        ") in [subsystems." + name + "]");
+  }
+  if (!symbol) return fallback;
+  if (const auto id = talos::config::ParseXboxButtonName(*symbol)) {
+    return *id;
+  }
+  throw std::invalid_argument(
+      name + ": parameter '" + key + "' has unknown Xbox button '" + *symbol +
+      "' (valid: " + std::string{talos::config::kXboxButtonNamesList} +
+      ") in [subsystems." + name + "]");
 }
 
 double TeleopDrive::PositiveParam(const talos::Node& node, const char* key,

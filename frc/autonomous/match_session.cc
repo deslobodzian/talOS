@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -19,11 +20,53 @@ constexpr int kMaxJoystickPortIndex = 5;
 constexpr int kMaxPovIndex = 3;
 constexpr int kPovDirectionCount = 8;
 constexpr int kDegreesPerPovStep = 45;
+constexpr int kFullCircleDeg = 360;
 constexpr std::uint64_t kFnv1a64Prime = 1099511628211ULL;
 constexpr std::uint64_t kRoutineSignatureSeparator = 0xffULL;
 
 bool ValidPovDirection(int value) noexcept {
   return value >= 0 && value < kPovDirectionCount;
+}
+
+bool ValidCompassAngleDeg(int value) noexcept {
+  return value >= 0 && value < kFullCircleDeg &&
+         value % kDegreesPerPovStep == 0;
+}
+
+struct ResolvedPovDirection {
+  int direction_index = 0;
+  std::string_view active_key;
+};
+
+ResolvedPovDirection LoadPovDirectionParam(const talos::Node& node,
+                                           std::string_view index_key,
+                                           std::string_view deg_key,
+                                           int default_direction) {
+  const std::optional<int> index_val = node.optional_param<int>(index_key);
+  const std::optional<int> deg_val = node.optional_param<int>(deg_key);
+  if (index_val.has_value() && deg_val.has_value()) {
+    BadParameter(node, deg_key,
+                 "cannot be set alongside " + std::string{index_key});
+  }
+  if (deg_val.has_value()) {
+    if (!ValidCompassAngleDeg(*deg_val)) {
+      BadParameter(node, deg_key,
+                   "must be a compass angle (0, 45, 90, 135, 180, 225, 270, "
+                   "315)");
+    }
+    return ResolvedPovDirection{
+        .direction_index = *deg_val / kDegreesPerPovStep,
+        .active_key = deg_key,
+    };
+  }
+  const int dir = index_val.value_or(default_direction);
+  if (!ValidPovDirection(dir)) {
+    BadParameter(node, index_key, "must be in [0, 7]");
+  }
+  return ResolvedPovDirection{
+      .direction_index = dir,
+      .active_key = index_key,
+  };
 }
 
 bool IsKnownAlliance(talos::driver_station::Alliance alliance) noexcept {
@@ -105,10 +148,14 @@ MatchSessionConfig MatchSession::LoadConfig(const talos::Node& node,
   cfg.selection_port =
       node.param("selection_port_index", kDefaultSelectionPort);
   cfg.selection_pov = node.param("selection_pov_index", kDefaultSelectionPov);
-  cfg.selection_next =
-      node.param("selection_next_direction_index", kDefaultSelectionNextDir);
-  cfg.selection_previous = node.param("selection_previous_direction_index",
-                                      kDefaultSelectionPreviousDir);
+  const ResolvedPovDirection next = LoadPovDirectionParam(
+      node, "selection_next_direction_index", "selection_next_deg",
+      kDefaultSelectionNextDir);
+  const ResolvedPovDirection previous = LoadPovDirectionParam(
+      node, "selection_previous_direction_index", "selection_previous_deg",
+      kDefaultSelectionPreviousDir);
+  cfg.selection_next = next.direction_index;
+  cfg.selection_previous = previous.direction_index;
   cfg.routine_signature = signature;
   cfg.routine_count = routine_count;
   cfg.default_routine = default_routine;
@@ -119,16 +166,9 @@ MatchSessionConfig MatchSession::LoadConfig(const talos::Node& node,
   if (cfg.selection_pov < 0 || cfg.selection_pov > kMaxPovIndex) {
     BadParameter(node, "selection_pov_index", "must be in [0, 3]");
   }
-  if (!ValidPovDirection(cfg.selection_next)) {
-    BadParameter(node, "selection_next_direction_index", "must be in [0, 7]");
-  }
-  if (!ValidPovDirection(cfg.selection_previous)) {
-    BadParameter(node, "selection_previous_direction_index",
-                 "must be in [0, 7]");
-  }
   if (cfg.selection_next == cfg.selection_previous) {
-    BadParameter(node, "selection_previous_direction_index",
-                 "must differ from selection_next_direction_index");
+    BadParameter(node, previous.active_key,
+                 "must differ from " + std::string{next.active_key});
   }
   return cfg;
 }

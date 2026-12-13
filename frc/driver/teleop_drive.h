@@ -27,8 +27,9 @@
 
 namespace driver {
 
-// Validates a 1-based Driver Station button ID param (<= kMaxButtons; <= 0
-// disables the binding). Throws std::invalid_argument naming the key.
+// Validates a 1-based Driver Station button ID param (integer <= kMaxButtons,
+// with <= 0 disabling the binding, or case-insensitive symbolic Xbox button
+// name). Throws std::invalid_argument naming the key.
 int ValidateJoystickButtonParam(const talos::Node& node, const char* key,
                                 int fallback = 1);
 

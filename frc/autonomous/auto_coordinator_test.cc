@@ -430,6 +430,19 @@ TEST(MatchSessionTest, LoadConfigRejectsInvalidParameters) {
       {"selection_next_direction_index", "selection_next_direction_index = 8"},
       {"selection_previous_direction_index",
        "selection_previous_direction_index = 2"},
+      {"selection_next_deg", "selection_next_deg = -45"},
+      {"selection_next_deg", "selection_next_deg = 30"},
+      {"selection_next_deg", "selection_next_deg = 360"},
+      {"selection_previous_deg", "selection_previous_deg = 405"},
+      {"selection_previous_deg", "selection_previous_deg = 1"},
+      {"selection_next_deg",
+       "selection_next_direction_index = 2\nselection_next_deg = 90"},
+      {"selection_previous_deg",
+       "selection_previous_direction_index = 6\nselection_previous_deg = 270"},
+      {"selection_previous_deg",
+       "selection_next_deg = 180\nselection_previous_deg = 180"},
+      {"selection_next_deg", "selection_next_deg = 270"},
+      {"selection_previous_deg", "selection_previous_deg = 90"},
   };
   for (const auto& row : bad_cases) {
     SCOPED_TRACE(row.setting);
@@ -443,6 +456,37 @@ TEST(MatchSessionTest, LoadConfigRejectsInvalidParameters) {
           << err.what();
     }
   }
+}
+
+// REQ-CONTRACT-18: selection_next_deg and selection_previous_deg accept all
+// 8 compass angles (0..315 in 45-deg steps) and keep legacy *_direction_index
+// parameters working identically.
+TEST(MatchSessionTest, LoadConfigAcceptsCompassDegreePovSelection) {
+  for (int dir = 0; dir < 8; ++dir) {
+    const int next_deg = dir * 45;
+    const int prev_dir = (dir + 4) % 8;
+    const int prev_deg = prev_dir * 45;
+    const std::string setting =
+        "selection_next_deg = " + std::to_string(next_deg) +
+        "\nselection_previous_deg = " + std::to_string(prev_deg);
+    SCOPED_TRACE(setting);
+    auto sim = talos::testing::Sim::FromToml(MakeBaseToml(setting));
+    auto& probe = sim.add<ParamProbeNode>("autonomous");
+    const MatchSessionConfig cfg =
+        MatchSession::LoadConfig(probe.node, 1u, 3u, 0u, kCommandTimeout);
+    EXPECT_EQ(cfg.selection_next, dir);
+    EXPECT_EQ(cfg.selection_previous, prev_dir);
+  }
+
+  // Legacy *_direction_index parameters remain backwards-compatible.
+  auto legacy_sim = talos::testing::Sim::FromToml(MakeBaseToml(
+      "selection_next_direction_index = 0\n"
+      "selection_previous_direction_index = 4"));
+  auto& legacy_probe = legacy_sim.add<ParamProbeNode>("autonomous");
+  const MatchSessionConfig legacy_cfg =
+      MatchSession::LoadConfig(legacy_probe.node, 1u, 3u, 0u, kCommandTimeout);
+  EXPECT_EQ(legacy_cfg.selection_next, 0);
+  EXPECT_EQ(legacy_cfg.selection_previous, 4);
 }
 
 TEST(MatchSessionTest, StartPoseToleranceHandlesBlueRedRotateMirrorAndPiWrap) {
@@ -1245,6 +1289,63 @@ goal_y_m = 2.0
   sim.step(kTickPeriod);
   EXPECT_TRUE(node.last_result.drive.active);
   EXPECT_GT(node.last_result.drive.vx_mps, 0.0);
+}
+
+// REQ-CONTRACT-18: compass-degree POV parameters cycle autonomous routines
+// while disabled on matching POV angles and ignore unconfigured angles.
+TEST(AutoCoordinatorTest, CompassDegreePovSelectsRoutines) {
+  ScopedShmObject shm;
+  auto sim = talos::testing::Sim::FromToml(MakeBaseToml(R"(
+routines = ["alpha", "beta", "gamma"]
+default_routine = "alpha"
+selection_next_deg = 0
+selection_previous_deg = 180
+[subsystems.autonomous.routine.alpha]
+steps = []
+[subsystems.autonomous.routine.beta]
+steps = []
+[subsystems.autonomous.routine.gamma]
+steps = []
+)"));
+  ScopedTestAutoConfig cfg_guard{
+      TestAutoConfig{.progress_object = shm.name()}};
+  auto& node = sim.add<TestAutoNode>("autonomous");
+  talos::testing::SimHardware hw{sim};
+
+  auto push_pov = [&](std::int16_t pov_deg) {
+    auto pkt = talos::testing::DsPacket(0);
+    pkt.joysticks[0].connected = true;
+    pkt.joysticks[0].pov_count = 1;
+    pkt.joysticks[0].povs[0] = pov_deg;
+    hw.set_driver_station(pkt);
+    sim.step(kTickPeriod);
+  };
+
+  push_pov(-1);  // Seed selection state while centered.
+  EXPECT_EQ(node.coordinator.selected_routine(), 0u);
+
+  // Old default 90 deg does not advance when overridden to 0 deg.
+  push_pov(90);
+  EXPECT_EQ(node.coordinator.selected_routine(), 0u);
+  push_pov(-1);
+
+  // 0 deg advances 0 -> 1 -> 2.
+  push_pov(0);
+  EXPECT_EQ(node.coordinator.selected_routine(), 1u);
+  push_pov(-1);
+  push_pov(0);
+  EXPECT_EQ(node.coordinator.selected_routine(), 2u);
+  push_pov(-1);
+
+  // 180 deg steps back 2 -> 1 -> 0 -> 2.
+  push_pov(180);
+  EXPECT_EQ(node.coordinator.selected_routine(), 1u);
+  push_pov(-1);
+  push_pov(180);
+  EXPECT_EQ(node.coordinator.selected_routine(), 0u);
+  push_pov(-1);
+  push_pov(180);
+  EXPECT_EQ(node.coordinator.selected_routine(), 2u);
 }
 
 }  // namespace

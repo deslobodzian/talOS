@@ -262,5 +262,97 @@ on_press = { velocity_rps = 1.0 }
                  "digital action keys");
 }
 
+// REQ-CONTRACT-17, REQ-CONTRACT-18: symbolic Xbox button names (including
+// case-insensitive aliases) are accepted for button and modifier_button, and
+// map to WPILib 1-based button IDs.
+TEST(TeleopConfigTest, AcceptsSymbolicXboxButtonsAndModifierButtons) {
+  const struct {
+    std::string_view symbol;
+    int expected_id;
+  } cases[] = {
+      {"A", 1},          {"a", 1},          {"B", 2},
+      {"X", 3},          {"y", 4},          {"LB", 5},
+      {"left_bumper", 5}, {"RB", 6},        {"Right_Bumper", 6},
+      {"BACK", 7},       {"start", 8},      {"LEFT_STICK", 9},
+      {"right_stick", 10},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.symbol);
+    const RobotConfig cfg = Parse(
+        "[[subsystems.test.teleop.bindings]]\nbutton = \"" +
+        std::string{c.symbol} + "\"\nmodifier_button = \"" +
+        std::string{c.symbol} + "\"\nwhile_held = { velocity_rps = 10.0 }\n");
+    ASSERT_EQ(cfg.teleop.at("test").size(), 1u);
+    const auto& b = cfg.teleop.at("test")[0];
+    ASSERT_TRUE(b.button.has_value());
+    EXPECT_EQ(*b.button, c.expected_id);
+    EXPECT_EQ(b.modifier_button, c.expected_id);
+  }
+}
+
+// REQ-CONTRACT-17, REQ-CONTRACT-18: symbolic Xbox axis names (case-insensitive)
+// are accepted for both proportional and thresholded axis bindings and map to
+// WPILib 0-based axis indices.
+TEST(TeleopConfigTest, AcceptsSymbolicXboxAxes) {
+  const struct {
+    std::string_view symbol;
+    int expected_index;
+  } cases[] = {
+      {"LEFT_X", 0},       {"left_y", 1},        {"Left_Trigger", 2},
+      {"RIGHT_TRIGGER", 3}, {"right_x", 4},      {"RIGHT_Y", 5},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.symbol);
+    const RobotConfig cfg = Parse(
+        "[[subsystems.test.teleop.bindings]]\naxis = \"" +
+        std::string{c.symbol} +
+        "\"\nfield = \"velocity_rps\"\nscale = 1.0\n\n"
+        "[[subsystems.test.teleop.bindings]]\naxis = \"" +
+        std::string{c.symbol} +
+        "\"\nthreshold = 0.5\nwhile_held = { velocity_rps = 10.0 }\n");
+    ASSERT_EQ(cfg.teleop.at("test").size(), 2u);
+    ASSERT_TRUE(cfg.teleop.at("test")[0].axis.has_value());
+    EXPECT_EQ(*cfg.teleop.at("test")[0].axis, c.expected_index);
+    ASSERT_TRUE(cfg.teleop.at("test")[1].axis.has_value());
+    EXPECT_EQ(*cfg.teleop.at("test")[1].axis, c.expected_index);
+  }
+}
+
+// REQ-CONTRACT-17, REQ-CONTRACT-18: unknown symbolic button/axis names are
+// refused with clear errors naming valid symbols, while integer bounds checks
+// remain unchanged.
+TEST(TeleopConfigTest, RejectsUnknownSymbolicNamesAndOutOfBoundsInts) {
+  for (const std::string_view bad : {"\"\"", "\"Z\"", "\" A \"", "\"5\""}) {
+    ExpectRejected(
+        "[[subsystems.test.teleop.bindings]]\nbutton = " + std::string{bad} +
+            "\nwhile_held = { velocity_rps = 1.0 }\n",
+        "LEFT_BUMPER");
+    ExpectRejected(
+        "[[subsystems.test.teleop.bindings]]\nbutton = 1\nmodifier_button = " +
+            std::string{bad} + "\nwhile_held = { velocity_rps = 1.0 }\n",
+        "RIGHT_BUMPER");
+  }
+  for (const std::string_view bad :
+       {"\"\"", "\"Z_AXIS\"", "\" LEFT_X \"", "\"0\""}) {
+    ExpectRejected(
+        "[[subsystems.test.teleop.bindings]]\naxis = " + std::string{bad} +
+            "\nfield = \"velocity_rps\"\nscale = 1.0\n",
+        "LEFT_TRIGGER");
+  }
+  for (const std::string_view bad_btn : {"0", "-1", "33", "true", "1.5"}) {
+    ExpectRejected(
+        "[[subsystems.test.teleop.bindings]]\nbutton = " +
+            std::string{bad_btn} + "\nwhile_held = { velocity_rps = 1.0 }\n",
+        ".button");
+  }
+  for (const std::string_view bad_axis : {"-1", "12", "false", "2.5"}) {
+    ExpectRejected(
+        "[[subsystems.test.teleop.bindings]]\naxis = " +
+            std::string{bad_axis} +
+            "\nfield = \"velocity_rps\"\nscale = 1.0\n",
+        ".axis");
+  }
+}
+
 }  // namespace
 }  // namespace talos::config

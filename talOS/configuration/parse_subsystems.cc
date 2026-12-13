@@ -13,6 +13,7 @@
 
 #include "talOS/configuration/config_parser.h"
 #include "talOS/configuration/config_parser_internal.h"
+#include "talOS/configuration/xbox_symbols.h"
 #include "talOS/driver_station/driver_station.h"
 #include "talOS/introspection/names.h"
 
@@ -46,6 +47,38 @@ double ReadNumberField(const toml::table& tbl, const char* key,
   return node.is_floating_point()
              ? node.as_floating_point()->get()
              : static_cast<double>(node.as_integer()->get());
+}
+
+int ReadTeleopButton(const toml::table& tbl, const char* key,
+                     const std::string& field_label) {
+  if (const auto* text = tbl[key].as_string()) {
+    if (const auto id = ParseXboxButtonName(text->get())) {
+      return *id;
+    }
+    throw std::invalid_argument(
+        field_label + ": unknown Xbox button '" + text->get() +
+        "' (valid: " + std::string{kXboxButtonNamesList} + ")");
+  }
+  return static_cast<int>(
+      ReadBoundedInt(tbl, key, 1,
+                     static_cast<int64_t>(driver_station::kMaxButtons),
+                     field_label));
+}
+
+int ReadTeleopAxis(const toml::table& tbl, const char* key,
+                   const std::string& field_label) {
+  if (const auto* text = tbl[key].as_string()) {
+    if (const auto index = ParseXboxAxisName(text->get())) {
+      return *index;
+    }
+    throw std::invalid_argument(
+        field_label + ": unknown Xbox axis '" + text->get() +
+        "' (valid: " + std::string{kXboxAxisNamesList} + ")");
+  }
+  return static_cast<int>(
+      ReadBoundedInt(tbl, key, 0,
+                     static_cast<int64_t>(driver_station::kMaxAxes - 1),
+                     field_label));
 }
 
 // Applies a [targets] table over `policy`: each listed mode is replaced. Keys
@@ -187,9 +220,7 @@ std::vector<TeleopBinding> ParseTeleop(const toml::table& sub_tbl,
           entry_where + ".port"));
     }
     if (has_axis) {
-      b.axis = static_cast<int>(ReadBoundedInt(
-          *entry, "axis", 0, static_cast<int64_t>(driver_station::kMaxAxes - 1),
-          entry_where + ".axis"));
+      b.axis = ReadTeleopAxis(*entry, "axis", entry_where + ".axis");
       if (has_threshold) {
         const double t =
             ReadNumberField(*entry, "threshold", entry_where + ".threshold");
@@ -212,16 +243,11 @@ std::vector<TeleopBinding> ParseTeleop(const toml::table& sub_tbl,
         }
       }
       if (has_button) {
-        b.button = static_cast<int>(
-            ReadBoundedInt(*entry, "button", 1,
-                           static_cast<int64_t>(driver_station::kMaxButtons),
-                           entry_where + ".button"));
+        b.button = ReadTeleopButton(*entry, "button", entry_where + ".button");
       }
       if (entry->contains("modifier_button")) {
-        b.modifier_button = static_cast<int>(
-            ReadBoundedInt(*entry, "modifier_button", 1,
-                           static_cast<int64_t>(driver_station::kMaxButtons),
-                           entry_where + ".modifier_button"));
+        b.modifier_button = ReadTeleopButton(*entry, "modifier_button",
+                                             entry_where + ".modifier_button");
       }
       const bool has_while_held = entry->contains("while_held");
       const bool has_on_toggle = entry->contains("on_toggle");

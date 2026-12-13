@@ -32,6 +32,9 @@ cc_library(
     name = "teleop_drive",
     srcs = ["teleop_drive.cc"],
     hdrs = ["teleop_drive.h"],
+    implementation_deps = [
+        "//talOS/configuration:xbox_symbols",
+    ],
     visibility = ["//visibility:public"],
     deps = [
         ":field_oriented",
@@ -45,11 +48,27 @@ cc_library(
     ],
 )
 
+# Config-driven joystick mapping and fail-closed TeleopDriveInput builder.
+cc_library(
+    name = "driver_controls",
+    srcs = ["driver_controls.cc"],
+    hdrs = ["driver_controls.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":teleop_drive",
+        "//talOS/configuration:xbox_symbols",
+        "//talOS/devices",
+        "//talOS/driver_station",
+        "//talOS/node",
+    ],
+)
+
 # Convenience umbrella exporting teleop_drive and all driver utilities.
 cc_library(
     name = "driver",
     visibility = ["//visibility:public"],
     deps = [
+        ":driver_controls",
         ":field_oriented",
         ":heading_hold",
         ":stick_shaper",
@@ -76,6 +95,23 @@ cc_test(
     size = "small",
     srcs = ["teleop_drive_test.cc"],
     deps = [
+        ":teleop_drive",
+        "//frc/drivetrain:messages",
+        "//talOS/devices:testing",
+        "//talOS/driver_station",
+        "//talOS/node:allocation_probe",
+        "//talOS/node:testing",
+        "//talOS/process:test_support",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "driver_controls_test",
+    size = "small",
+    srcs = ["driver_controls_test.cc"],
+    deps = [
+        ":driver_controls",
         ":teleop_drive",
         "//frc/drivetrain:messages",
         "//talOS/devices:testing",

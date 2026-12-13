@@ -18,6 +18,14 @@ cc_library(
     visibility = ["//visibility:public"],
 )
 
+# Zero-dependency Xbox symbolic button/axis lookup shared by config parsing
+# and frc/driver controls.
+cc_library(
+    name = "xbox_symbols",
+    hdrs = ["xbox_symbols.h"],
+    visibility = ["//visibility:public"],
+)
+
 cc_library(
     name = "configuration",
     srcs = [
@@ -40,6 +48,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":field_config",
+        ":xbox_symbols",
         "//talOS/hardware:config",
         "@tomlplusplus//:toml++",
     ],
