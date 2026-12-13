@@ -71,8 +71,10 @@ talOS/launcher/log_budget_test.cc sleep 2 integration: the in-test gateway ticks
 talOS/launcher/outputs_held_test.cc clock 4 integration: a gateway in the test process ticks a real bridge and node on the real clock; deadline of the registry poll
 talOS/launcher/outputs_held_test.cc sleep 2 integration: paces the in-process gateway's 5 ms tick and the registry poll
 talOS/launcher/session_report_live_test.py clock 3 perf: two node-clock reads around each 5 ms select measure the host's stalls beside the run (TESTING.md §6.7), and one writes --schedule-start-file's time zero on the node clock the real sim_gateway counts its schedules from
-talOS/launcher/supervision_test.cc clock 5 integration: one real spawn or kill per mechanism; deadlines (10-20 s) bound polls of the manifest, registry and pid files, and a measured supervision-pass window
-talOS/launcher/supervision_test.cc sleep 3 integration: paces polls of files the spawned processes write (no notification exists) and stub registry heartbeats every 5 ms for the launcher's real-time stall check
+talOS/launcher/supervision_test.cc clock 3 integration: one real spawn or kill per mechanism; deadlines (10-20 s) bound polls of the manifest, registry and pid files, and a measured supervision-pass window
+talOS/launcher/supervision_test.cc sleep 1 integration: paces stub registry heartbeats every 5 ms for the launcher's real-time stall check
+talOS/launcher/supervision_test_support.cc clock 2 integration: shared WaitFor deadline (10-20 s) bounding polls of files the spawned processes write
+talOS/launcher/supervision_test_support.cc sleep 2 integration: paces shared WaitFor and RunUntil polls of files the spawned processes write (no notification exists)
 talOS/launcher/testdata/supervision_events.h clock 1 integration helper: SteppedClock runs on the real clock when a test is not holding it (Release, Now), as the launcher under test does
 talOS/mechanisms/stall_homing_sim_test.py clock 1 e2e: writes --schedule-start-file's time zero, read on the node clock (Poller::now) the real sim_gateway counts its schedules from (talOS/simulation/README.md)
 talOS/node/node_binary_test.cc clock 4 integration: a 20 s deadline bounds the wait for a spawned node's registry row, and the stop latency shows SIGTERM did not wait out --duration-s

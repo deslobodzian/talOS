@@ -278,19 +278,92 @@ cc_library(
     visibility = ["//visibility:public"],
 )
 
+cc_library(
+    name = "input_replay_test_support",
+    testonly = True,
+    srcs = ["input_replay_test_support.cc"],
+    hdrs = ["input_replay_test_support.h"],
+    deps = [
+        ":events",
+        ":events_core",
+        ":events_log",
+        ":events_test_message",
+        ":gap_testing",
+        ":input_replay",
+        ":test_robot",
+        "//talOS/process:test_support",
+        "@googletest//:gtest",
+    ],
+)
+
 cc_test(
     name = "input_replay_test",
     size = "small",
     srcs = ["input_replay_test.cc"],
     deps = [
         ":events",
+        ":events_core",
         ":events_log",
         ":events_test_message",
         ":gap_testing",
         ":input_replay",
+        ":input_replay_test_support",
         ":session_manifest",
+        "//talOS/process:test_support",
+        "//talOS/schema:identity",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "input_replay_gaps_test",
+    size = "small",
+    srcs = ["input_replay_gaps_test.cc"],
+    deps = [
+        ":events",
+        ":events_core",
+        ":events_log",
+        ":events_test_message",
+        ":input_replay",
+        ":input_replay_test_support",
         ":test_robot",
         "//talOS/process:test_support",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "input_replay_rotation_test",
+    size = "small",
+    srcs = ["input_replay_rotation_test.cc"],
+    deps = [
+        ":events",
+        ":events_core",
+        ":events_log",
+        ":events_test_message",
+        ":gap_testing",
+        ":input_replay",
+        ":input_replay_test_support",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "input_replay_drain_test",
+    size = "small",
+    srcs = ["input_replay_drain_test.cc"],
+    deps = [
+        ":events",
+        ":events_core",
+        ":events_log",
+        ":events_test_message",
+        ":input_replay",
+        ":input_replay_test_support",
+        "//talOS/process:test_support",
+        "//talOS/schema:identity",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
     ],

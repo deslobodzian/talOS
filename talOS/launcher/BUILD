@@ -753,6 +753,13 @@ py_test(
     ],
 )
 
+py_test(
+    name = "session_report_analysis_test",
+    size = "small",
+    srcs = ["session_report_analysis_test.py"],
+    deps = [":session_report_lib"],
+)
+
 # Real launched --sim --start-sim-gateway session verified with session_report
 # --strict (REQ-RT-15). Split from session_report_test so the unit suite stays
 # enabled under macOS sanitizers.
@@ -1039,23 +1046,166 @@ cc_library(
     alwayslink = True,
 )
 
+# Shared process-test session harness, stub builders, synthetic log writers,
+# and graph-error helpers for the split launcher_*_test targets.
+cc_library(
+    name = "launcher_process_test_support",
+    testonly = True,
+    srcs = ["launcher_process_test_support.cc"],
+    hdrs = ["launcher_process_test_support.h"],
+    implementation_deps = [
+        "//talOS/events:events_log",
+        "//talOS/memory:shared_memory",
+        "@googletest//:gtest",
+        "@tomlplusplus//:toml++",
+    ],
+    deps = [
+        ":launcher_lib",
+        ":launcher_test_support",
+        "//talOS/introspection:describe",
+        "//talOS/introspection:names",
+        "//talOS/process:test_support",
+    ],
+)
+
 cc_test(
     name = "launcher_test",
     size = "small",
     srcs = ["launcher_test.cc"],
-    data = [
-        ":other_namespace_launch",
-        "//talOS/telemetry:node",
+    # Each spawn is two fork()s; under macOS ASan/TSan one fork costs about
+    # 30/375 ms (1.5 ms plain), so session timing windows cannot hold there.
+    # The Linux sanitizer legs still run this test.
+    tags = [
+        "integration",
+        "no_macos_sanitizer",
     ],
+    deps = [
+        ":first_exec",
+        ":launcher_lib",
+        ":launcher_process_test_support",
+        ":launcher_test_support",
+        ":log_budget",
+        ":log_merge",
+        ":registry_cleanup",
+        ":session",
+        ":stop_signal_guard",
+        ":supervision_events",
+        "//talOS/bridge:messages",
+        "//talOS/events:events_log",
+        "//talOS/events:input_replay",
+        "//talOS/hardware",
+        "//talOS/introspection:describe",
+        "//talOS/introspection:lock_file",
+        "//talOS/introspection:names",
+        "//talOS/process:test_support",
+        "@googletest//:gtest_main",
+        "@tomlplusplus//:toml++",
+    ],
+)
+
+cc_test(
+    name = "launcher_graph_test",
+    size = "small",
+    srcs = ["launcher_graph_test.cc"],
+    data = ["//talOS/telemetry:node"],
     env = {
-        "TALOS_OTHER_NAMESPACE_LAUNCH": "$(rlocationpath :other_namespace_launch)",
         "TALOS_TELEMETRY": "$(rlocationpath //talOS/telemetry:node)",
     },
-    # Independent cases (each writes its own files; a stub is written once
-    # per process). Unsharded, the Mac mini took 54 to 58 s of the 60 s
-    # small limit at ten parallel runs (docs/BENCH_RESULTS.md, 2026-11-13);
-    # four shards hold about a quarter each.
-    shard_count = 4,
+    # 34 probe/graph process-spawning cases; two shards hold wall time well
+    # inside the 60 s small limit under parallel runs.
+    shard_count = 2,
+    # Each spawn is two fork()s; under macOS ASan/TSan one fork costs about
+    # 30/375 ms (1.5 ms plain), so session timing windows cannot hold there.
+    # The Linux sanitizer legs still run this test.
+    tags = [
+        "integration",
+        "no_macos_sanitizer",
+    ],
+    deps = [
+        ":launcher_lib",
+        ":launcher_process_test_support",
+        ":launcher_test_support",
+        ":registry_cleanup",
+        ":stop_signal_guard",
+        "//talOS/introspection:describe",
+        "//talOS/introspection:names",
+        "//talOS/process:runfile_test_support",
+        "//talOS/process:test_support",
+        "//talOS/schema:identity",
+        "//talOS/schema:test_messages",
+        "@googletest//:gtest_main",
+        "@tomlplusplus//:toml++",
+    ],
+)
+
+cc_test(
+    name = "launcher_sessions_test",
+    size = "small",
+    srcs = ["launcher_sessions_test.cc"],
+    data = [":other_namespace_launch"],
+    env = {
+        "TALOS_OTHER_NAMESPACE_LAUNCH": "$(rlocationpath :other_namespace_launch)",
+    },
+    # 27 session/retention/lock cases; two shards hold wall time well inside
+    # the 60 s small limit under parallel runs.
+    shard_count = 2,
+    # Each spawn is two fork()s; under macOS ASan/TSan one fork costs about
+    # 30/375 ms (1.5 ms plain), so session timing windows cannot hold there.
+    # The Linux sanitizer legs still run this test.
+    tags = [
+        "integration",
+        "no_macos_sanitizer",
+    ],
+    deps = [
+        ":launcher_lib",
+        ":launcher_process_test_support",
+        ":launcher_test_support",
+        ":registry_cleanup",
+        ":session",
+        ":stop_signal_guard",
+        "//talOS/bridge:messages",
+        "//talOS/driver_station",
+        "//talOS/events:events_log",
+        "//talOS/events:session_manifest",
+        "//talOS/hardware",
+        "//talOS/introspection:lock_file",
+        "//talOS/process:runfile_test_support",
+        "//talOS/process:test_support",
+        "//talOS/protocol",
+        "//talOS/schema:identity",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "launcher_lifecycle_test",
+    size = "small",
+    srcs = ["launcher_lifecycle_test.cc"],
+    # Each spawn is two fork()s; under macOS ASan/TSan one fork costs about
+    # 30/375 ms (1.5 ms plain), so session timing windows cannot hold there.
+    # The Linux sanitizer legs still run this test.
+    tags = [
+        "integration",
+        "no_macos_sanitizer",
+    ],
+    deps = [
+        ":launcher_lib",
+        ":launcher_process_test_support",
+        ":launcher_test_support",
+        ":registry_cleanup",
+        ":session",
+        ":stop_signal_guard",
+        ":supervision_events",
+        "//talOS/process:test_support",
+        "//talOS/schema:identity",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "launcher_bundle_remote_test",
+    size = "small",
+    srcs = ["launcher_bundle_remote_test.cc"],
     # Each spawn is two fork()s; under macOS ASan/TSan one fork costs about
     # 30/375 ms (1.5 ms plain), so session timing windows cannot hold there.
     # The Linux sanitizer legs still run this test.
@@ -1065,29 +1215,12 @@ cc_test(
     ],
     deps = [
         ":file_digest",
-        ":first_exec",
         ":launcher_lib",
+        ":launcher_process_test_support",
         ":launcher_test_support",
-        ":log_budget",
-        ":log_merge",
         ":registry_cleanup",
-        ":session",
         ":stop_signal_guard",
-        ":supervision_events",
-        "//talOS/bridge:messages",
-        "//talOS/driver_station",
-        "//talOS/events:events_log",
-        "//talOS/events:input_replay",
-        "//talOS/events:session_manifest",
-        "//talOS/hardware",
-        "//talOS/introspection:describe",
-        "//talOS/introspection:lock_file",
-        "//talOS/introspection:names",
-        "//talOS/process:runfile_test_support",
         "//talOS/process:test_support",
-        "//talOS/protocol",
-        "//talOS/schema:identity",
-        "//talOS/schema:test_messages",
         "@googletest//:gtest_main",
     ],
 )
@@ -1271,18 +1404,66 @@ cc_binary(
     ],
 )
 
+# Shared harness, stub builders, manifest/registry readers, and waits for the
+# launcher supervision integration tests.
+cc_library(
+    name = "supervision_test_support",
+    testonly = True,
+    srcs = ["supervision_test_support.cc"],
+    hdrs = ["supervision_test_support.h"],
+    implementation_deps = [
+        ":launcher_test_support",
+        "//talOS/introspection:registry",
+        "//talOS/process:runfile_test_support",
+        "@tomlplusplus//:toml++",
+    ],
+    deps = [
+        ":launcher_lib",
+        ":supervision_events",
+        "//talOS/introspection:describe",
+        "//talOS/process:test_support",
+    ],
+)
+
 cc_test(
     name = "supervision_test",
-    size = "medium",
+    size = "small",
     srcs = ["supervision_test.cc"],
+    data = [":delivery_loss_node"],
+    env = {
+        "TALOS_DELIVERY_LOSS_NODE": "$(rlocationpath :delivery_loss_node)",
+    },
+    # Each spawn is two fork()s; under macOS ASan/TSan one fork costs about
+    # 30/375 ms (1.5 ms plain), so session timing windows cannot hold there.
+    # The Linux sanitizer legs still run this test.
+    tags = [
+        "integration",
+        "no_macos_sanitizer",
+    ],
+    deps = [
+        ":launcher_lib",
+        ":registry_cleanup",
+        ":stop_signal_guard",
+        ":supervision_events",
+        ":supervision_test_support",
+        "//talOS/introspection:lock_file",
+        "//talOS/introspection:registry",
+        "//talOS/memory:shared_memory",
+        "//talOS/process:test_support",
+        "//talOS/rtms:process_liveness",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "supervision_endpoints_test",
+    size = "small",
+    srcs = ["supervision_endpoints_test.cc"],
     data = [
         ":alpha",
         ":byte_wake_loss",
         ":delivery_loss_node",
         ":endpoint_drift",
-        ":hanging_bridge",
-        ":held_stop",
-        ":quiesce_bridge",
         ":session_report",
         "//talOS/bridge:hardware_node",
     ],
@@ -1292,15 +1473,11 @@ cc_test(
         "TALOS_CONSTRUCTION_NODE": "$(rlocationpath :alpha)",
         "TALOS_DELIVERY_LOSS_NODE": "$(rlocationpath :delivery_loss_node)",
         "TALOS_ENDPOINT_DRIFT_NODE": "$(rlocationpath :endpoint_drift)",
-        "TALOS_HANGING_BRIDGE": "$(rlocationpath :hanging_bridge)",
-        "TALOS_HELD_STOP_NODE": "$(rlocationpath :held_stop)",
-        "TALOS_QUIESCE_BRIDGE": "$(rlocationpath :quiesce_bridge)",
         "TALOS_SESSION_REPORT": "$(rlocationpath :session_report)",
     },
-    # Independent cases; HeartbeatingConstructorStillHasAFiniteDeadline alone
-    # waits out a real 3 s construction deadline (its 2 s grace covers a
-    # sanitizer build's registration), so shards cut the wall time.
-    shard_count = 3,
+    # HeartbeatingConstructorStillHasAFiniteDeadline waits out a real 3 s
+    # construction deadline; two shards keep wall time well inside small.
+    shard_count = 2,
     # Each spawn is two fork()s; under macOS ASan/TSan one fork costs about
     # 30/375 ms (1.5 ms plain), so session timing windows cannot hold there.
     # The Linux sanitizer legs still run this test.
@@ -1315,18 +1492,128 @@ cc_test(
         ":registry_cleanup",
         ":stop_signal_guard",
         ":supervision_events",
+        ":supervision_test_support",
         ":udp_ports_testing",
         "//talOS/bridge:messages",
-        "//talOS/introspection:lock_file",
+        "//talOS/introspection:describe",
         "//talOS/introspection:registry",
+        "//talOS/memory:shared_memory",
         "//talOS/process:runfile_test_support",
         "//talOS/process:test_support",
         "//talOS/protocol",
         "//talOS/rtms",
-        "//talOS/rtms:process_liveness",
         "//talOS/schema:identity",
         "@googletest//:gtest_main",
         "@rules_cc//cc/runfiles",
+        "@tomlplusplus//:toml++",
+    ],
+)
+
+cc_test(
+    name = "supervision_restarts_test",
+    size = "small",
+    srcs = ["supervision_restarts_test.cc"],
+    data = [
+        ":held_stop",
+        "//talOS/bridge:hardware_node",
+    ],
+    env = {
+        "TALOS_BRIDGE": "$(rlocationpath //talOS/bridge:hardware_node)",
+        "TALOS_HELD_STOP_NODE": "$(rlocationpath :held_stop)",
+    },
+    # 29 process-spawning cases; two shards keep wall time well inside small.
+    shard_count = 2,
+    # Each spawn is two fork()s; under macOS ASan/TSan one fork costs about
+    # 30/375 ms (1.5 ms plain), so session timing windows cannot hold there.
+    # The Linux sanitizer legs still run this test.
+    tags = [
+        "integration",
+        "no_macos_sanitizer",
+    ],
+    deps = [
+        ":launcher_lib",
+        ":launcher_test_support",
+        ":registry_cleanup",
+        ":stop_signal_guard",
+        ":supervision_events",
+        ":supervision_test_support",
+        ":udp_ports_testing",
+        "//talOS/introspection:lock_file",
+        "//talOS/introspection:registry",
+        "//talOS/memory:shared_memory",
+        "//talOS/process:runfile_test_support",
+        "//talOS/process:test_support",
+        "@googletest//:gtest_main",
+        "@tomlplusplus//:toml++",
+    ],
+)
+
+cc_test(
+    name = "supervision_bridge_wake_test",
+    size = "small",
+    srcs = ["supervision_bridge_wake_test.cc"],
+    data = [
+        ":delivery_loss_node",
+        ":hanging_bridge",
+    ],
+    env = {
+        "TALOS_DELIVERY_LOSS_NODE": "$(rlocationpath :delivery_loss_node)",
+        "TALOS_HANGING_BRIDGE": "$(rlocationpath :hanging_bridge)",
+    },
+    # Each spawn is two fork()s; under macOS ASan/TSan one fork costs about
+    # 30/375 ms (1.5 ms plain), so session timing windows cannot hold there.
+    # The Linux sanitizer legs still run this test.
+    tags = [
+        "integration",
+        "no_macos_sanitizer",
+    ],
+    deps = [
+        ":first_exec",
+        ":launcher_lib",
+        ":launcher_test_support",
+        ":registry_cleanup",
+        ":stop_signal_guard",
+        ":supervision_events",
+        ":supervision_test_support",
+        "//talOS/introspection:lock_file",
+        "//talOS/introspection:registry",
+        "//talOS/process:runfile_test_support",
+        "//talOS/process:test_support",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "supervision_shutdown_sim_test",
+    size = "small",
+    srcs = ["supervision_shutdown_sim_test.cc"],
+    data = [
+        ":alpha",
+        ":delivery_loss_node",
+        ":quiesce_bridge",
+    ],
+    env = {
+        "TALOS_CONSTRUCTION_NODE": "$(rlocationpath :alpha)",
+        "TALOS_DELIVERY_LOSS_NODE": "$(rlocationpath :delivery_loss_node)",
+        "TALOS_QUIESCE_BRIDGE": "$(rlocationpath :quiesce_bridge)",
+    },
+    # Each spawn is two fork()s; under macOS ASan/TSan one fork costs about
+    # 30/375 ms (1.5 ms plain), so session timing windows cannot hold there.
+    # The Linux sanitizer legs still run this test.
+    tags = [
+        "integration",
+        "no_macos_sanitizer",
+    ],
+    deps = [
+        ":launcher_lib",
+        ":registry_cleanup",
+        ":stop_signal_guard",
+        ":supervision_events",
+        ":supervision_test_support",
+        "//talOS/introspection:lock_file",
+        "//talOS/process:runfile_test_support",
+        "//talOS/process:test_support",
+        "@googletest//:gtest_main",
     ],
 )
 
