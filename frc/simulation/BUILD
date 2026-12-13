@@ -164,3 +164,22 @@ py_test(
         "//talOS/launcher:tlog_read",
     ],
 )
+
+# Generic recorded FRC match rehearsal runner (REQ-DEV-05, REQ-SAFE-31).
+py_library(
+    name = "match_rehearsal",
+    srcs = ["match_rehearsal.py"],
+    visibility = ["//visibility:public"],
+    deps = [":sim_harness"],
+)
+
+py_test(
+    name = "match_rehearsal_test",
+    size = "small",
+    srcs = ["match_rehearsal_test.py"],
+    legacy_create_init = False,
+    deps = [
+        ":match_rehearsal",
+        "//talOS/launcher:tlog_read",
+    ],
+)

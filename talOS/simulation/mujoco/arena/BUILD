@@ -15,6 +15,7 @@ cc_library(
     hdrs = ["rules.h"],
     visibility = ["//talOS/simulation/mujoco:__subpackages__"],
     deps = [
+        "//talOS/simulation/mujoco:frc_match_rules",
         "//talOS/simulation/mujoco:game",
         "@mujoco",
     ],

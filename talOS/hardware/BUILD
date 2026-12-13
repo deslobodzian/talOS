@@ -97,6 +97,14 @@ cc_library(
     visibility = ["//visibility:public"],
 )
 
+# Deterministic FNV-1a 32-bit camera ID contract shared between MuJoCo's
+# /sim/state/vision publisher and simulated vision camera nodes (REQ-DEV-54).
+cc_library(
+    name = "sim_vision_id",
+    hdrs = ["sim_vision_id.h"],
+    visibility = ["//visibility:public"],
+)
+
 # Compile-time checks of sim.fbs's shared-memory layout: building it is the
 # check (sim_layout_asserts.cc).
 cc_library(

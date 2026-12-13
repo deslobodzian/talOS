@@ -30,6 +30,7 @@
 #include "talOS/events/manifest.h"
 #include "talOS/hardware/sim_physics.h"
 #include "talOS/hardware/sim_plant.h"
+#include "talOS/hardware/sim_vision_id.h"
 #include "talOS/ipc/publisher.h"
 #include "talOS/simulation/gateway_main.h"
 #include "talOS/simulation/mujoco/game.h"
@@ -53,12 +54,7 @@ inline constexpr std::size_t kMaxSimSceneBytes = std::size_t{256} * 1024;
 // Deterministic FNV-1a 32-bit camera ID derived from a camera subsystem's
 // talOS node name (shared contract with simulated camera nodes; REQ-DEV-54).
 constexpr uint32_t VisionCameraId(std::string_view name) noexcept {
-  uint32_t hash = 2166136261u;
-  for (const unsigned char c : name) {
-    hash ^= c;
-    hash *= 16777619u;
-  }
-  return hash;
+  return hardware::sim::VisionCameraId(name);
 }
 
 // How many gateway ticks of `period_us` apart /sim/telemetry/pieces is

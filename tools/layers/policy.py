@@ -112,6 +112,7 @@ MUJOCO_CONFINED_KINDS = (
 MUJOCO_PUBLIC_PLUGIN_TARGETS = frozenset({
     "talOS/simulation/mujoco:world_rules",
     "talOS/simulation/mujoco:game",
+    "talOS/simulation/mujoco:frc_match_rules",
     "talOS/simulation/mujoco:no_game_rules",
     "talOS/simulation/mujoco:gateway_runner",
     "talOS/simulation/mujoco:plant_testing",
@@ -352,6 +353,7 @@ MUJOCO_STARLARK_GATEWAY_BINARIES_LOWER = frozenset({
     "talos/simulation/mujoco/arena:sim_gateway",
 })
 MUJOCO_PLUGIN_CPP_HEADERS_LOWER = frozenset({
+    "talos/simulation/mujoco/frc_match_rules.h",
     "talos/simulation/mujoco/game.h",
     "talos/simulation/mujoco/world_rules.h",
 })

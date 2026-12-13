@@ -82,6 +82,39 @@ cc_library(
     ],
 )
 
+# Reusable FRC match-period FSM, FrcMatchRulesBase, and MuJoCo piece helpers
+# shared by arena and season game-rules plugins (REQ-DEV-40, REQ-DEV-43).
+# @mujoco stays in implementation_deps so external rules headers see no MuJoCo.
+cc_library(
+    name = "frc_match_rules",
+    srcs = ["frc_match_rules.cc"],
+    hdrs = ["frc_match_rules.h"],
+    implementation_deps = ["@mujoco"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":game",
+        ":world_rules",
+        "//talOS/hardware:sim_messages",
+    ],
+)
+
+# REQ-DEV-40, REQ-DEV-43: FrcMatchClock transitions/hooks, FrcMatchRulesBase
+# MatchState/FmsReport population with zero allocations, and MuJoCo piece/site
+# helpers.
+cc_test(
+    name = "frc_match_rules_test",
+    size = "small",
+    srcs = ["frc_match_rules_test.cc"],
+    deps = [
+        ":frc_match_rules",
+        ":plant",
+        "//talOS/hardware:sim_messages",
+        "//talOS/node:allocation_probe",
+        "@googletest//:gtest_main",
+        "@mujoco",
+    ],
+)
+
 # Default MakeGatewayGameRules (returns nullptr) linked by talos_mujoco_gateway
 # when no custom `rules` library is supplied.
 cc_library(
@@ -207,6 +240,7 @@ cc_library(
         "//talOS/hardware",
         "//talOS/hardware:sim_messages",
         "//talOS/hardware:sim_rings",
+        "//talOS/hardware:sim_vision_id",
         "//talOS/ipc",
         "//talOS/simulation:gateway_main",
         "//talOS/simulation:plant_clock",
