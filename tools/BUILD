@@ -1379,6 +1379,7 @@ py_library(
     srcs = [
         "robot_cli/__init__.py",
         "robot_cli/config.py",
+        "robot_cli/controls.py",
         "robot_cli/deploy.py",
         "robot_cli/diagnose.py",
         "robot_cli/ops.py",

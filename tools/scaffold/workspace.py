@@ -23,6 +23,7 @@ from .common import (
     fill,
     pascal,
     read,
+    register_package_scope,
     rel,
 )
 from .packages import package_files
@@ -450,6 +451,13 @@ def plan(root, robot, name, lang, kind="velocity", raw=False, wire_sim=False):
         old = read(manifest_file) if os.path.isfile(manifest_file) else None
         writes.append((manifest_file, old, manifest))
     writes += sim_writes
+    if layout.talos:
+        req_path = os.path.join(root, "docs", "REQUIREMENTS.md")
+        if os.path.isfile(req_path):
+            old_req = read(req_path)
+            status, new_req = register_package_scope(old_req, layout.package(name))
+            if status == "inserted":
+                writes.append((req_path, old_req, new_req))
     return writes, can_id
 
 

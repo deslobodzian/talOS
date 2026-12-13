@@ -18,6 +18,7 @@ Verbs:
   clean [host]       Show sizes and prune old bundles (via deploy.sh) & build caches
   sim [args...]      Run //:sim locally (with Studio unless --headless)
   review [dir]       Open Studio review over recorded sessions (./logs or /tmp/talos_logs)
+  controls           Print operator controls map by joystick port and check for collisions
 
 Implementation is organized into cohesive, acyclic modules under
 `tools/robot_cli/`:
@@ -28,6 +29,7 @@ Implementation is organized into cohesive, acyclic modules under
 - `deploy.py`: `deploy` verb (`--rio` and main-processor push/remote-build).
 - `ops.py`: `status`, `check`, `rollback`, `logs`, `fetch`, `clean`, `sim`, and `review` verbs.
 - `diagnose.py`: `diagnose` verb.
+- `controls.py`: `controls` verb (operator controls map and collision detection).
 
 Zero third-party dependencies (stdlib only; hermetic Python 3.11 under Bazel,
 compatible with Python 3.9+ when invoked directly).
@@ -49,6 +51,7 @@ if not __package__:
 
 from tools.robot_cli import (
     config as _config,
+    controls as _controls,
     deploy as _deploy,
     diagnose as _diagnose,
     ops as _ops,
@@ -164,6 +167,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_rev.add_argument("dir", nargs="?", default=None, help="Session log library directory (default: ./logs or /tmp/talos_logs)")
     p_rev.add_argument("--port", type=int, default=None, help="HTTP port for studio_review (default: 5805)")
 
+    p_ctrl = sub.add_parser("controls", help="Print operator controls map grouped by joystick port and detect collisions")
+    p_ctrl.add_argument("--config", default=None, help="Path to robot.toml (defaults to deploy.toml bundle or workspace discovery)")
+
     return p
 
 
@@ -217,6 +223,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "clean": _ops.cmd_clean,
         "sim": _ops.cmd_sim,
         "review": _ops.cmd_review,
+        "controls": _controls.cmd_controls,
     }
     try:
         return handlers[args.verb](args, repo_dir)

@@ -69,7 +69,7 @@ def next_steps(robot, name, can_id, kind="velocity", lang="cpp",
                golden_test=False, sim=None, button=TELEOP_BUTTONS[0],
                raw=False, coverage=False, sim_target=None,
                programs=(), wire_sim=False, has_source_lints=False,
-               has_requirements=False):
+               has_requirements=False, requirements_registered=False):
     """What to do after scaffolding `name` into `robot`. `golden_test`: the
     robot has configuration/config_golden_test.cc. `sim`: sim_config's
     (path, exists) for the robot; default, a robot_sim.toml that exists.
@@ -87,7 +87,9 @@ def next_steps(robot, name, can_id, kind="velocity", lang="cpp",
     simulator the config names) are built. `wire_sim`: simulation_block was
     already appended to `sim_path` by `--wire-sim`. `has_source_lints`: the
     workspace contains `tools/source_lints.sh`. `has_requirements`: the
-    standalone robot repository contains `docs/REQUIREMENTS.md`."""
+    standalone robot repository contains `docs/REQUIREMENTS.md`.
+    `requirements_registered`: the new package is already covered by or was
+    auto-registered in `docs/REQUIREMENTS.md`'s Package scope table."""
     layout = layout_of(robot)
     package_path = layout.package(name)
     package = f"//{package_path}"
@@ -109,7 +111,7 @@ def next_steps(robot, name, can_id, kind="velocity", lang="cpp",
         f"parent directory is already listed)\n"
         f"    so `bazel test //:trace_test` and `tools/source_lints.sh` stay "
         f"green."
-        if (talos and has_requirements) else ""
+        if (talos and has_requirements and not requirements_registered) else ""
     )
     lint_step = "\n  bash tools/source_lints.sh" if has_source_lints else ""
     commit_step = (

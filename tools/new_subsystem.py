@@ -97,8 +97,10 @@ from tools.scaffold.common import (
     includes,
     kind_summary,
     label_order,
+    package_in_requirements_scope,
     pascal,
     read,
+    register_package_scope,
     rel,
     show,
     shown,
@@ -435,14 +437,22 @@ def main(argv):
             programs = sim_programs(root, layout.config, layout.talos)
         has_source_lints = os.path.isfile(
             os.path.join(root, "tools", "source_lints.sh"))
-        has_requirements = bool(layout.talos) and os.path.isfile(
-            os.path.join(root, "docs", "REQUIREMENTS.md"))
+        req_path = os.path.join(root, "docs", "REQUIREMENTS.md")
+        has_requirements = bool(layout.talos) and os.path.isfile(req_path)
+        requirements_registered = False
+        if has_requirements:
+            requirements_registered = (
+                any(path == req_path for path, _, _ in writes)
+                or package_in_requirements_scope(
+                    read(req_path), layout.package(args.name))
+            )
         print(next_steps(robot, args.name, can_id, args.kind, args.lang,
                          golden_test, sim, button,
                          args.raw, coverage, sim_target, programs or (),
                          wire_sim=args.wire_sim,
                          has_source_lints=has_source_lints,
-                         has_requirements=has_requirements))
+                         has_requirements=has_requirements,
+                         requirements_registered=requirements_registered))
     return 0
 
 

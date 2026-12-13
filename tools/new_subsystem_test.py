@@ -1237,6 +1237,121 @@ class NewSubsystemTest(unittest.TestCase):
                     for cam in cameras:
                         self.assertIn(f'"{cam}"', test_text)
 
+    # REQ-DEV-01, REQ-DEV-02: standalone robot repo scaffolding auto-registers
+    # new packages in docs/REQUIREMENTS.md's Package scope table in sorted order,
+    # skips duplicates when covered by exact or parent entry, and falls back to
+    # the manual guidance reminder when no table exists.
+    def test_requirements_package_scope_auto_registration(self):
+        base_req = (
+            "# Requirements\n\n"
+            "## Package scope\n\n"
+            "| Package | Serves |\n"
+            "|---|---|\n"
+            "| `arm` | REQ-BOT-01 |\n"
+            "| `shooter` | REQ-BOT-02 |\n"
+        )
+        # (a) Pure helper inserts in sorted order when absent.
+        status, updated = new_subsystem.register_package_scope(base_req, "intake")
+        self.assertEqual(status, "inserted")
+        rows = [ln for ln in updated.splitlines() if ln.startswith("| `")]
+        self.assertEqual(
+            [ln.split("|")[1].strip() for ln in rows],
+            ["`arm`", "`intake`", "`shooter`"],
+        )
+        self.assertTrue(new_subsystem.package_in_requirements_scope(updated, "intake"))
+
+        # (b) No duplicate when exact package, parent directory, or brace entry matches.
+        self.assertEqual(
+            new_subsystem.register_package_scope(updated, "intake"),
+            ("already_listed", updated),
+        )
+        parent_req = (
+            "# Requirements\n\n"
+            "## Package scope\n\n"
+            "| Package | Serves |\n"
+            "|---|---|\n"
+            "| `main_processor` | all robot nodes |\n"
+        )
+        self.assertEqual(
+            new_subsystem.register_package_scope(parent_req, "main_processor/intake"),
+            ("already_listed", parent_req),
+        )
+        brace_req = (
+            "# Requirements\n\n"
+            "## Package scope\n\n"
+            "| Package | Serves |\n"
+            "|---|---|\n"
+            "| `main_processor/{arm,intake}` | superstructure |\n"
+        )
+        self.assertEqual(
+            new_subsystem.register_package_scope(brace_req, "main_processor/intake"),
+            ("already_listed", brace_req),
+        )
+
+        # (c) Clean fallback when docs/REQUIREMENTS.md has no Package scope table.
+        no_table_req = "# Requirements\n\n## Package scope\n\nNo table yet.\n"
+        self.assertEqual(
+            new_subsystem.register_package_scope(no_table_req, "intake"),
+            ("no_table", no_table_req),
+        )
+        self.assertFalse(new_subsystem.package_in_requirements_scope(no_table_req, "intake"))
+
+        # End-to-end through new_subsystem.main in a standalone robot repo:
+        # Case A: auto-inserts row and omits manual reminder from Next:.
+        with tempfile.TemporaryDirectory() as root:
+            write_tree(root, {
+                "MODULE.bazel": 'module(name = "team_bot")\nbazel_dep(name = "talos", version = "0.1.0")\n',
+                "BUILD.bazel": 'exports_files(glob(["subsystems/*.toml"]))\n',
+                "robot.toml": STANDALONE_ROBOT_TOML,
+                "subsystems/teleop.toml": STANDALONE_TELEOP_TOML,
+                "docs/REQUIREMENTS.md": base_req,
+            })
+            code, out = self._run_main(root, ["intake", "--lang", "cpp"], repository="talos+")
+            self.assertEqual(code, 0, out)
+            self.assertNotIn("Register `intake`", out)
+            self.assertIn("wrote docs/REQUIREMENTS.md", out)
+            after = open(os.path.join(root, "docs", "REQUIREMENTS.md"), encoding="utf-8").read()
+            rows = [ln.split("|")[1].strip() for ln in after.splitlines() if ln.startswith("| `")]
+            self.assertEqual(rows, ["`arm`", "`intake`", "`shooter`"])
+
+        # Case B: parent directory already listed -> untouched & omits manual reminder.
+        with tempfile.TemporaryDirectory() as root:
+            write_tree(root, {
+                "MODULE.bazel": 'module(name = "team_bot")\nbazel_dep(name = "talos", version = "0.1.0")\n',
+                "BUILD.bazel": 'exports_files(glob(["subsystems/*.toml"]))\n',
+                "robot.toml": STANDALONE_ROBOT_TOML,
+                "subsystems/teleop.toml": STANDALONE_TELEOP_TOML,
+                "docs/REQUIREMENTS.md": parent_req,
+            })
+            code, out = self._run_main(
+                root, ["intake", "--lang", "cpp", "--package-dir", "main_processor"],
+                repository="talos+",
+            )
+            self.assertEqual(code, 0, out)
+            self.assertNotIn("Register `main_processor/intake`", out)
+            self.assertNotIn("wrote docs/REQUIREMENTS.md", out)
+            self.assertEqual(
+                open(os.path.join(root, "docs", "REQUIREMENTS.md"), encoding="utf-8").read(),
+                parent_req,
+            )
+
+        # Case C: no Package scope table -> untouched & prints fallback manual reminder.
+        with tempfile.TemporaryDirectory() as root:
+            write_tree(root, {
+                "MODULE.bazel": 'module(name = "team_bot")\nbazel_dep(name = "talos", version = "0.1.0")\n',
+                "BUILD.bazel": 'exports_files(glob(["subsystems/*.toml"]))\n',
+                "robot.toml": STANDALONE_ROBOT_TOML,
+                "subsystems/teleop.toml": STANDALONE_TELEOP_TOML,
+                "docs/REQUIREMENTS.md": no_table_req,
+            })
+            code, out = self._run_main(root, ["intake", "--lang", "cpp"], repository="talos+")
+            self.assertEqual(code, 0, out)
+            self.assertIn("Register `intake`", out)
+            self.assertEqual(
+                open(os.path.join(root, "docs", "REQUIREMENTS.md"), encoding="utf-8").read(),
+                no_table_req,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

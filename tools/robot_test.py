@@ -30,6 +30,7 @@ from tools import robot as robot_main
 from tools.remote_agent_lib import common as ra_common
 from tools.robot_cli import (
     config as robot_config,
+    controls as robot_controls,
     ops as robot_ops,
     transport as robot_transport,
     workspace as robot_workspace,
@@ -1189,6 +1190,180 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
             rc = robot_main.main(["--repo", repo, "review", "--port", "0"])
         self.assertEqual(rc, 1)
         self.assertEqual(calls, [])
+
+    # REQ-OPS-56: ./robot controls renders multi-subsystem controls grouped by port,
+    # resolves symbolic Xbox names, distinguishes modifier chords, and parses via
+    # the Python 3.9 TOML fallback identically to tomllib.
+    def test_controls_multi_subsystem_rendering_and_chords(self):
+        repo = tempfile.mkdtemp(dir=self.tmp, prefix="ctrl_ok_")
+        files = {
+            "deploy.toml": '[bundles]\ndefault = "//:robot_bundle"\n',
+            "BUILD.bazel": 'talos_bundle(name = "robot_bundle", config = "robot.toml")\n',
+            "robot.toml": (
+                '[robot]\nname = "ctrl_bot"\n\n'
+                '[[subsystems]]\nname = "driver"\npath = "subsystems/driver.toml"\n\n'
+                '[[subsystems]]\nname = "autonomous"\npath = "subsystems/autonomous.toml"\n\n'
+                '[[subsystems]]\nname = "intake"\npath = "subsystems/intake.toml"\n\n'
+                '[[subsystems]]\nname = "shooter"\npath = "subsystems/shooter.toml"\n'
+            ),
+            "subsystems/driver.toml": (
+                '[subsystem]\nname = "driver"\nport = 0\n'
+                'forward_axis_index = "LEFT_Y"\n'
+                'strafe_axis_index = 0\n'
+                'turn_axis_index = "RIGHT_X"\n'
+                'rezero_button_id = "Y"\n'
+                'slow_mode_button_id = "LEFT_BUMPER"\n'
+                'robot_relative_button_id = 0\n'
+            ),
+            "subsystems/autonomous.toml": (
+                '[subsystem]\nname = "autonomous"\n'
+                'selection_port = 0\n'
+                'selection_pov_index = 0\n'
+                'selection_next_direction_index = 2\n'
+                'selection_previous_deg = 270\n'
+            ),
+            "subsystems/intake.toml": (
+                '[subsystem]\nname = "intake"\n\n'
+                '[[teleop.bindings]]\nport = 0\nbutton = "A"\n'
+                'while_held = { velocity_rps = 30.0 }\n\n'
+                '[[teleop.bindings]]\nport = 0\nbutton = 4\n'
+                'modifier_button = "LEFT_BUMPER"\n'
+                'on_toggle = { preset = "high", active = true }\n'
+                'radio_group = "preset"\n'
+            ),
+            "subsystems/shooter.toml": (
+                '[subsystem]\nname = "shooter"\n\n'
+                '[[teleop.bindings]]\nport = 1\nbutton = "B"\n'
+                'on_press = { fire = true }\n\n'
+                '[[teleop.bindings]]\nport = 1\naxis = "RIGHT_TRIGGER"\n'
+                'field = "hood_rad"\nscale = 0.5\n'
+            ),
+        }
+        write_tree(repo, files)
+
+        # Python 3.9 TOML fallback agrees with stdlib tomllib on every file.
+        for rel_p, body in files.items():
+            if rel_p.endswith(".toml"):
+                self.assertEqual(
+                    robot_controls._parse_toml_fallback(body, source=rel_p),
+                    robot_controls.parse_toml(body, source=rel_p),
+                    rel_p,
+                )
+
+        out = io.StringIO()
+        err = io.StringIO()
+        with mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", err):
+            rc = robot_main.main(["--repo", repo, "controls"])
+        self.assertEqual(rc, 0, out.getvalue() + err.getvalue())
+        text = out.getvalue()
+        self.assertIn("Port 0:", text)
+        self.assertIn("Port 1:", text)
+        self.assertIn("Axis 0 (LEFT_X)", text)
+        self.assertIn("Axis 1 (LEFT_Y)", text)
+        self.assertIn("Axis 4 (RIGHT_X)", text)
+        self.assertIn("Axis 3 (RIGHT_TRIGGER)", text)
+        self.assertIn("Button 1 (A)", text)
+        self.assertIn("Button 4 (Y)", text)
+        self.assertIn("Button 5 (LEFT_BUMPER) + Button 4 (Y)", text)
+        self.assertIn("[radio: preset]", text)
+        self.assertIn("Button 2 (B)", text)
+        self.assertIn("POV 0 @ 90° (E)", text)
+        self.assertIn("POV 0 @ 270° (W)", text)
+        self.assertNotIn("robot-relative drive", text)
+        self.assertIn("No control collisions detected.", text)
+
+    # REQ-OPS-56: ./robot controls detects symbolic-vs-integer button collisions
+    # (plain and chorded) and exits 1 with clear collision diagnostics.
+    def test_controls_symbolic_vs_integer_button_collision_detection(self):
+        repo = tempfile.mkdtemp(dir=self.tmp, prefix="ctrl_btn_col_")
+        write_tree(repo, {
+            "robot.toml": (
+                '[robot]\nname = "col_bot"\n\n'
+                '[[subsystems]]\nname = "driver"\npath = "subsystems/driver.toml"\n\n'
+                '[[subsystems]]\nname = "intake"\npath = "subsystems/intake.toml"\n\n'
+                '[[subsystems]]\nname = "shooter"\npath = "subsystems/shooter.toml"\n'
+            ),
+            "subsystems/driver.toml": (
+                '[subsystem]\nname = "driver"\nport = 0\nrezero_button_id = "Y"\n'
+            ),
+            "subsystems/intake.toml": (
+                '[subsystem]\nname = "intake"\n\n'
+                '[[teleop.bindings]]\nport = 0\nbutton = 4\n'
+                'while_held = { velocity_rps = 20.0 }\n\n'
+                '[[teleop.bindings]]\nport = 0\nbutton = "RIGHT_STICK"\n'
+                'modifier_button = "LEFT_BUMPER"\n'
+                'on_press = { eject = true }\n'
+            ),
+            "subsystems/shooter.toml": (
+                '[subsystem]\nname = "shooter"\n\n'
+                '[[teleop.bindings]]\nport = 0\nbutton = 10\n'
+                'modifier_button = 5\n'
+                'on_press = { fire = true }\n'
+            ),
+        })
+
+        out = io.StringIO()
+        err = io.StringIO()
+        with mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", err):
+            rc = robot_main.main(["--repo", repo, "controls", "--config", os.path.join(repo, "robot.toml")])
+        self.assertEqual(rc, 1)
+        text = out.getvalue()
+        self.assertIn("Collisions (2):", text)
+        self.assertIn("COLLISION Port 0, Button 4 (Y):", text)
+        self.assertIn("driver: rezero heading", text)
+        self.assertIn("intake: while_held", text)
+        self.assertIn("COLLISION Port 0, Button 5 (LEFT_BUMPER) + Button 10 (RIGHT_STICK):", text)
+        self.assertIn("shooter: on_press", text)
+        self.assertIn("2 control collision(s) detected", err.getvalue())
+
+    # REQ-OPS-56: ./robot controls detects POV degree vs eighth-turn index collisions.
+    def test_controls_pov_degree_vs_eighth_turn_index_collision_detection(self):
+        repo = tempfile.mkdtemp(dir=self.tmp, prefix="ctrl_pov_col_")
+        write_tree(repo, {
+            "main_processor/configuration/robot.toml": (
+                '[robot]\nname = "pov_bot"\n\n'
+                '[[subsystems]]\nname = "autonomous"\npath = "subsystems/autonomous.toml"\n\n'
+                '[[subsystems]]\nname = "shooter"\npath = "subsystems/shooter.toml"\n'
+            ),
+            "main_processor/configuration/subsystems/autonomous.toml": (
+                '[subsystem]\nname = "autonomous"\n'
+                'selection_port = 0\n'
+                'selection_pov_index = 1\n'
+                'selection_next_direction_index = 2\n'
+                'selection_previous_direction_index = 6\n'
+            ),
+            "main_processor/configuration/subsystems/shooter.toml": (
+                '[subsystem]\nname = "shooter"\n\n'
+                '[[teleop.bindings]]\nport = 0\npov_index = 1\npov = 90\n'
+                'while_held = { velocity_rps = 50.0 }\n'
+            ),
+        })
+
+        out = io.StringIO()
+        err = io.StringIO()
+        with mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", err):
+            rc = robot_main.main(["--repo", repo, "controls"])
+        self.assertEqual(rc, 1)
+        text = out.getvalue()
+        self.assertIn("Collisions (1):", text)
+        self.assertIn("COLLISION Port 0, POV 1 @ 90° (E):", text)
+        self.assertIn("autonomous: select next auto routine", text)
+        self.assertIn("shooter: while_held", text)
+
+        # Moving shooter's POV to a different angle resolves the collision.
+        write_tree(repo, {
+            "main_processor/configuration/subsystems/shooter.toml": (
+                '[subsystem]\nname = "shooter"\n\n'
+                '[[teleop.bindings]]\nport = 0\npov_index = 1\npov = 180\n'
+                'while_held = { velocity_rps = 50.0 }\n'
+            ),
+        })
+        out_ok = io.StringIO()
+        err_ok = io.StringIO()
+        with mock.patch.object(sys, "stdout", out_ok), mock.patch.object(sys, "stderr", err_ok):
+            rc_ok = robot_main.main(["--repo", repo, "controls"])
+        self.assertEqual(rc_ok, 0, out_ok.getvalue() + err_ok.getvalue())
+        self.assertIn("No control collisions detected.", out_ok.getvalue())
 
 
 if __name__ == "__main__":

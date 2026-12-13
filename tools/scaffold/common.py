@@ -3,6 +3,7 @@
 import difflib
 import keyword
 import os
+import re
 import sys
 
 # check_node_name mirrors talOS/introspection/names.h (CheckSegment,
@@ -303,3 +304,149 @@ def shown(base, path):
     """`path` relative to `base` when inside it, else absolute."""
     relative = rel(base, path)
     return os.path.abspath(path) if relative.startswith("../") else relative
+
+
+# --- docs/REQUIREMENTS.md Package scope auto-registration --------------------
+# Matches tools/trace_lib/catalogue.py's Markdown table and brace-expansion
+# rules without adding a cross-library dependency to scaffold_lib.
+
+_REQ_CELL_BOUNDARY = re.compile(r"(?<!\\)\|")
+_REQ_OPEN_FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
+_REQ_CLOSE_FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})[ \t]*$")
+_REQ_SEP_CELL = re.compile(r"^:?-{2,}:?$")
+_REQ_PACKAGE_SCOPE_ROW = "| `{package}` | REQ-DEV-01: scaffolded by `new_subsystem` |"
+
+
+def _split_md_row(line):
+    cells = [cell.strip() for cell in _REQ_CELL_BOUNDARY.split(line.strip())]
+    if len(cells) > 1 and not cells[0]:
+        cells = cells[1:]
+    if len(cells) > 1 and not cells[-1]:
+        cells = cells[:-1]
+    return cells
+
+
+def _expand_scope_braces(token):
+    match = re.search(r"\{([^}]*)\}", token)
+    if not match:
+        return [token.rstrip("/")]
+    head, tail = token[:match.start()], token[match.end():]
+    return [
+        path for part in match.group(1).split(",")
+        for path in _expand_scope_braces(head + part.strip() + tail)
+    ]
+
+
+def _parse_package_scope_table(lines):
+    """Locate the `## Package scope` Markdown table in `lines` (with endings).
+
+    Returns `(sep_idx, num_cols, data_rows, scope_entries)` where `sep_idx` is
+    the separator row index (or None if no table was found), `num_cols` is the
+    table's column count, `data_rows` is `[(line_idx, sort_key), ...]`, and
+    `scope_entries` is the list of expanded package paths covered by the table.
+    """
+    section = None
+    fence_char, fence_len = None, 0
+    header_idx = None
+    header_cols = 0
+    sep_idx = None
+    num_cols = 0
+    data_rows = []
+    scope_entries = []
+
+    for idx, raw in enumerate(lines):
+        line = raw.rstrip("\r\n")
+        if fence_char is not None:
+            close = _REQ_CLOSE_FENCE.match(line)
+            if close and close.group(1)[0] == fence_char and len(close.group(1)) >= fence_len:
+                fence_char, fence_len = None, 0
+            continue
+        open_m = _REQ_OPEN_FENCE.match(line)
+        if open_m:
+            marker, info = open_m.group(1), open_m.group(2)
+            if not (marker[0] == "`" and "`" in info):
+                fence_char, fence_len = marker[0], len(marker)
+                continue
+        if line.startswith("## "):
+            if sep_idx is not None:
+                break
+            section = line[3:].strip()
+            header_idx = None
+            continue
+        if section != "Package scope":
+            continue
+        if not line.startswith("|"):
+            if sep_idx is not None:
+                break
+            header_idx = None
+            continue
+        cells = _split_md_row(line)
+        if sep_idx is None:
+            if header_idx is not None and len(cells) >= 2 and all(_REQ_SEP_CELL.fullmatch(c) for c in cells):
+                sep_idx = idx
+                num_cols = max(header_cols, len(cells))
+            elif len(cells) >= 2:
+                header_idx = idx
+                header_cols = len(cells)
+            else:
+                header_idx = None
+            continue
+        if len(cells) >= 2:
+            package_cell = re.sub(r"\([^)]*\)", "", cells[0])
+            tokens = re.findall(r"`([^`]+)`", package_cell)
+            expanded = [entry for tok in tokens for entry in _expand_scope_braces(tok)]
+            scope_entries.extend(expanded)
+            sort_key = expanded[0] if expanded else cells[0].strip().strip("`").rstrip("/")
+            data_rows.append((idx, sort_key))
+
+    return sep_idx, num_cols, data_rows, scope_entries
+
+
+def package_in_requirements_scope(text, package_path):
+    """Whether `package_path` (or a parent directory) is covered by `text`'s
+    `## Package scope` Markdown table."""
+    package_path = package_path.strip("/")
+    sep_idx, _, _, scope = _parse_package_scope_table(text.splitlines(keepends=True))
+    if sep_idx is None:
+        return False
+    return any(
+        package_path == entry or package_path.startswith(entry + "/")
+        for entry in scope
+    )
+
+
+def register_package_scope(text, package_path):
+    """Insert `package_path` into `docs/REQUIREMENTS.md`'s `## Package scope`
+    table in sorted order if not already covered.
+
+    Returns `(status, new_text)` where `status` is one of:
+    - `"inserted"`: a new row was inserted in sorted order.
+    - `"already_listed"`: `package_path` or a parent directory is already in scope.
+    - `"no_table"`: no `## Package scope` Markdown table was found.
+    """
+    package_path = package_path.strip("/")
+    lines = text.splitlines(keepends=True)
+    sep_idx, num_cols, data_rows, scope = _parse_package_scope_table(lines)
+    if sep_idx is None:
+        return "no_table", text
+    if any(package_path == entry or package_path.startswith(entry + "/")
+           for entry in scope):
+        return "already_listed", text
+
+    row = _REQ_PACKAGE_SCOPE_ROW.format(package=package_path)
+    if num_cols > 2:
+        row += " |" * (num_cols - 2)
+    row += "\n"
+
+    insert_at = None
+    for idx, sort_key in data_rows:
+        if sort_key > package_path:
+            insert_at = idx
+            break
+    if insert_at is None:
+        insert_at = (data_rows[-1][0] + 1) if data_rows else (sep_idx + 1)
+
+    if insert_at > 0 and not lines[insert_at - 1].endswith("\n"):
+        lines[insert_at - 1] += "\n"
+    lines.insert(insert_at, row)
+    return "inserted", "".join(lines)

@@ -17,6 +17,7 @@ Modules (acyclic bottom-up dependency order):
 - ops: `status`, `check`, `rollback`, `logs`, `fetch`, `clean`, `sim`, and
   `review` verbs.
 - diagnose: `diagnose` verb (1-command pit triage over fetched or local sessions).
+- controls: `controls` verb (operator controls map by port and collision check).
 
 Zero third-party dependencies (Python 3.9+ stdlib only, optional Bazel runfiles).
 """
