@@ -1098,6 +1098,151 @@ TEST_P(RobotModelTest, RestsStillOnTheCarpetOnItsWheels) {
   EXPECT_EQ(wheels, robot.free_root ? 4 : 0);
 }
 
+std::vector<PlantMotor> ClimberRobotMotors() {
+  constexpr double kDriveGear = 6.75;
+  constexpr double kSteerGear = 12.8;
+  constexpr double kClimberGear = 20.0;
+  return {
+      PlantMotor{"front_left_drive", kDriveGear, kKt, kKe, kR, kBm},
+      PlantMotor{"front_left_steer", kSteerGear, kKt, kKe, kR, kBm},
+      PlantMotor{"front_right_drive", kDriveGear, kKt, kKe, kR, kBm},
+      PlantMotor{"front_right_steer", kSteerGear, kKt, kKe, kR, kBm},
+      PlantMotor{"back_left_drive", kDriveGear, kKt, kKe, kR, kBm},
+      PlantMotor{"back_left_steer", kSteerGear, kKt, kKe, kR, kBm},
+      PlantMotor{"back_right_drive", kDriveGear, kKt, kKe, kR, kBm},
+      PlantMotor{"back_right_steer", kSteerGear, kKt, kKe, kR, kBm},
+      PlantMotor{"climber", kClimberGear, kKt, kKe, kR, kBm},
+  };
+}
+
+// REQ-DEV-41, REQ-DEV-53: a generated robot with [climber] compiles cleanly in
+// MujocoPlant, binds its winch actuator with the expected non-light reflected
+// inertia, telescopes up to its stroke range limit under positive voltage, and
+// retracts back down to its lower limit under negative voltage with finite
+// states and zero MuJoCo warnings.
+TEST(RobotModelClimberTest, TelescopesUpToStrokeLimitAndRetractsCleanly) {
+  constexpr double kClimberGear = 20.0;
+  constexpr double kSpoolRadiusM = 0.025;
+  constexpr double kCarriageMassKg = 2.0;
+  constexpr double kStrokeM = 0.85;
+  constexpr double kExtendVolts = 10.0;
+  constexpr double kStatorLimitA = 80.0;
+  constexpr int kSettleSteps = 40;
+  constexpr int kStrokeSteps = 400;  // 2.0 s at 5 ms/step
+  constexpr double kLimitTolM = 0.015;
+  constexpr double kFreeChassisFraction = 1e-2;
+  constexpr double kRotorRotTol = 1e-6;
+
+  InstallMujocoProcessHandlers();
+  const std::vector<PlantMotor> motors = ClimberRobotMotors();
+  const std::size_t climber_idx = motors.size() - 1;
+  PlantModel model;
+  model.robot_xml = Runfile("CLIMBER_ROBOT_XML");
+  std::unique_ptr<MujocoPlant> plant = MakePlant(model, motors);
+  ASSERT_NE(plant, nullptr);
+
+  std::unique_ptr<bool[]> owned(new bool[motors.size()]());
+  ConfigError error;
+  ASSERT_TRUE(plant->Bind(motors, {},
+                          std::span<bool>(owned.get(), motors.size()), error))
+      << FormatConfigError(error);
+  for (std::size_t i = 0; i < motors.size(); ++i) {
+    EXPECT_TRUE(owned[i]) << motors[i].name << " has no actuator";
+  }
+
+  // Drum-side reflected inertia: r_spool^2 * m_carriage + G^2 * J_rotor.
+  const double expected_j_act_kg_m2 =
+      kSpoolRadiusM * kSpoolRadiusM * kCarriageMassKg +
+      kClimberGear * kClimberGear * kRotorKgM2;
+  bool found_climber_binding = false;
+  for (const MujocoPlant::Binding& binding : plant->bindings()) {
+    EXPECT_FALSE(binding.light) << motors[binding.motor].name;
+    if (binding.motor == climber_idx) {
+      found_climber_binding = true;
+      EXPECT_LE(binding.inertia_kg_m2, expected_j_act_kg_m2 * (1.0 + 1e-6));
+      EXPECT_GE(binding.inertia_kg_m2,
+                expected_j_act_kg_m2 * (1.0 - kFreeChassisFraction));
+      EXPECT_NEAR(binding.rotor_inertia_kg_m2,
+                  binding.inertia_kg_m2 / (kClimberGear * kClimberGear),
+                  1e-12 * binding.inertia_kg_m2);
+    }
+  }
+  ASSERT_TRUE(found_climber_binding);
+
+  const mjModel* m = plant->model();
+  const mjData* d = plant->data();
+  const int joint = mj_name2id(m, mjOBJ_JOINT, "climber_joint");
+  const int carriage = mj_name2id(m, mjOBJ_BODY, "climber_carriage");
+  ASSERT_GE(joint, 0);
+  ASSERT_GE(carriage, 0);
+  const int qpos_adr = m->jnt_qposadr[joint];
+
+  std::vector<PlantDrive> drives(motors.size(), PlantDrive{0.0, true});
+  ASSERT_TRUE(plant->Step(kSettleSteps, drives)) << plant->failure();
+  const double start_q_m = d->qpos[qpos_adr];
+  const double start_z_m = At(d->xpos, 3, carriage)[2];
+  ASSERT_TRUE(std::isfinite(start_q_m));
+  ASSERT_TRUE(std::isfinite(start_z_m));
+  EXPECT_NEAR(start_q_m, 0.0, kLimitTolM);
+
+  const double stator_nm = kStatorLimitA * kKt;
+  drives[climber_idx] = PlantDrive{kExtendVolts, true, -stator_nm, stator_nm};
+  ASSERT_TRUE(plant->Step(kStrokeSteps, drives)) << plant->failure();
+  const double extended_q_m = d->qpos[qpos_adr];
+  const double extended_z_m = At(d->xpos, 3, carriage)[2];
+  EXPECT_TRUE(std::isfinite(extended_q_m));
+  EXPECT_TRUE(std::isfinite(extended_z_m));
+  EXPECT_NEAR(extended_q_m, kStrokeM, kLimitTolM);
+  EXPECT_NEAR(extended_z_m - start_z_m, kStrokeM, kLimitTolM);
+  const double expected_rot =
+      kClimberGear * (extended_q_m / kSpoolRadiusM) / (2.0 * std::numbers::pi);
+  EXPECT_NEAR(plant->rotor(climber_idx).position_rot, expected_rot,
+              kRotorRotTol * std::max(1.0, std::abs(expected_rot)));
+
+  drives[climber_idx] = PlantDrive{-kExtendVolts, true, -stator_nm, stator_nm};
+  ASSERT_TRUE(plant->Step(kStrokeSteps, drives)) << plant->failure();
+  const double retracted_q_m = d->qpos[qpos_adr];
+  const double retracted_z_m = At(d->xpos, 3, carriage)[2];
+  EXPECT_TRUE(std::isfinite(retracted_q_m));
+  EXPECT_TRUE(std::isfinite(retracted_z_m));
+  EXPECT_NEAR(retracted_q_m, 0.0, kLimitTolM);
+  EXPECT_NEAR(retracted_z_m, start_z_m, kLimitTolM);
+
+  for (int w = 0; w < mjNWARNING; ++w) {
+    EXPECT_EQ(d->warning[w].number, 0) << "MuJoCo warning " << w;
+  }
+}
+
+// REQ-DEV-41, REQ-DEV-54: IsRayClear with ignore_body_id = robot_root_body()
+// skips child mechanism bodies (such as climber_carriage) so a chassis camera
+// is not self-occluded by its own climber, while still reporting static field
+// obstacles behind that child body.
+TEST(RobotModelClimberTest, VisionRayIgnoresClimberChildBodyButSeesWallBehind) {
+  constexpr double kBackingClearanceM = 0.02;
+  InstallMujocoProcessHandlers();
+  const std::vector<PlantMotor> motors = ClimberRobotMotors();
+  const std::string field = TestField(
+      "climber_vision_ray",
+      "<geom name=\"rear_wall\" type=\"box\" pos=\"-2.5 0.0 0.35\" "
+      "size=\"0.1 0.5 0.5\" contype=\"1\" conaffinity=\"0\" group=\"0\"/>\n");
+  PlantModel model;
+  model.field_xml = field;
+  model.robot_xml = Runfile("CLIMBER_ROBOT_XML");
+  std::unique_ptr<MujocoPlant> plant = MakePlant(model, motors);
+  ASSERT_NE(plant, nullptr);
+  const int root = plant->robot_root_body();
+
+  // Origin at (-0.10, 0.0, 0.35) is clear of chassis geoms and directly in
+  // front of climber_mast at x = -0.25, looking rearward toward rear_wall at
+  // x in [-2.6, -2.4].
+  const double cam[3] = {-0.10, 0.0, 0.35};
+  const double before_wall[3] = {-1.50, 0.0, 0.35};
+  const double behind_wall[3] = {-3.50, 0.0, 0.35};
+  EXPECT_FALSE(plant->IsRayClear(cam, before_wall, kBackingClearanceM, -1));
+  EXPECT_TRUE(plant->IsRayClear(cam, before_wall, kBackingClearanceM, root));
+  EXPECT_FALSE(plant->IsRayClear(cam, behind_wall, kBackingClearanceM, root));
+}
+
 INSTANTIATE_TEST_SUITE_P(Examples, RobotModelTest,
                          ::testing::ValuesIn(Robots()),
                          [](const ::testing::TestParamInfo<Robot>& info) {

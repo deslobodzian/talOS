@@ -143,6 +143,19 @@ def _rotor_armature(motor_p, key):
     return armature
 
 
+def _slide_armature(motor_p, spool_radius_m, key):
+    """Reflected rotor inertia in linear joint space: (G / r_spool)^2 * J_r."""
+    try:
+        ratio = motor_p["gear"] / spool_radius_m
+        armature = ratio ** 2 * motor_p["rotor_inertia_kg_m2"]
+    except OverflowError as err:
+        raise ParameterError(key, "climber rotor armature overflows") from err
+    if not (math.isfinite(armature) and armature > 0.0):
+        raise ParameterError(
+            key, "climber rotor armature is not positive and finite")
+    return armature
+
+
 def _axis_sign(centre, contact, travel):
     """+1 or -1: the sign of a rotation about +y that moves a roller's
     surface at `contact` along `travel` (x-z pairs)."""
@@ -220,6 +233,19 @@ class _Builder:
             attributes["armature"] = _pos_num(armature, key)
         ET.SubElement(body, "joint", attributes)
 
+    def slide(self, body, name, key, axis, upper_m, armature=0.0):
+        self.claim("joint", name, key)
+        attributes = {
+            "name": name,
+            "type": "slide",
+            "axis": _nums(*axis, key=key),
+            "limited": "true",
+            "range": f"0 {_pos_num(upper_m, key)}",
+        }
+        if armature:
+            attributes["armature"] = _pos_num(armature, key)
+        ET.SubElement(body, "joint", attributes)
+
     def geom(self, body, name, key, kind, centre, size, rotation=_IDENTITY,
              body_pos=(0.0, 0.0, 0.0), part=None, **extra):
         """A collision geom at `centre` in `body`'s frame (`body_pos` in the
@@ -289,11 +315,15 @@ class _Builder:
         self._add_child_inertia(mass, pos, (roller_ixz, roller_iy, roller_ixz))
         return joint
 
-    def motor(self, name, joint=None, *, tendon=None):
+    def motor(self, name, joint=None, *, tendon=None, gear=None):
+        attributes = {"name": name}
         if tendon is not None:
-            ET.SubElement(self.actuators, "motor", name=name, tendon=tendon)
+            attributes["tendon"] = tendon
         else:
-            ET.SubElement(self.actuators, "motor", name=name, joint=joint)
+            attributes["joint"] = joint
+        if gear is not None:
+            attributes["gear"] = gear
+        ET.SubElement(self.actuators, "motor", attributes)
 
     # -- parts ----------------------------------------------------------------
 
@@ -318,6 +348,8 @@ class _Builder:
             self.flywheel()
         if "hopper" in p:
             self.hopper(a)
+        if "climber" in p:
+            self.climber()
         for beam in p["beam_breaks"]:
             self.beam(beam)
         self.check_overlaps()
@@ -662,6 +694,71 @@ class _Builder:
                               (gate_z, wall_top))
         self.hopper_floor = (gate_x, gate_z, tan_slope)
 
+    def climber(self):
+        cl = self.p["climber"]
+        motor = cl["motor"]
+        motor_p = self.p["motors"][motor]
+        x, y, z = cl["x_m"], cl["y_m"], cl["retracted_z_m"]
+        t, d, w = cl["hook_thickness_m"], cl["hook_depth_m"], cl["width_m"]
+        # Mast clears the 6 mm belly pan top so the carriage never drags on the
+        # carpet at rest.
+        mast_bottom_z = self.p["frame"]["belly_clearance_m"] + 0.01
+        mast_h = z - mast_bottom_z
+        if not (math.isfinite(mast_h) and mast_h > t):
+            raise ParameterError(
+                "climber.retracted_z_m",
+                "must sit above the belly pan by more than hook_thickness_m")
+        spool_r = cl["spool_radius_m"]
+        try:
+            actuator_gear = 1.0 / spool_r
+        except OverflowError as err:
+            raise ParameterError(
+                "climber.spool_radius_m",
+                "winch transmission gear overflows") from err
+        gear_s = _pos_num(actuator_gear, "climber.spool_radius_m")
+        armature = _slide_armature(motor_p, spool_r, f"motors.{motor}")
+
+        pos = (x, y, z)
+        body = self.body(self.chassis, "climber_carriage", "climber", pos)
+        joint = "climber_joint"
+        self.slide(body, joint, "climber.stroke_m", (0, 0, 1),
+                   cl["stroke_m"], armature)
+        self.actuated[motor] = joint
+
+        mass = cl["carriage_mass_kg"]
+        lx, ly, lz = t + d, w, mast_h + t
+        try:
+            diag = (mass * (ly ** 2 + lz ** 2) / 12.0,
+                    mass * (lx ** 2 + lz ** 2) / 12.0,
+                    mass * (lx ** 2 + ly ** 2) / 12.0)
+        except OverflowError as err:
+            raise ParameterError(
+                "climber.carriage_mass_kg",
+                "climber carriage inertia overflows") from err
+        ET.SubElement(
+            body, "inertial",
+            pos=_nums(0.0, 0.0, -mast_h / 2.0, key="climber.retracted_z_m"),
+            mass=_pos_num(mass, "climber.carriage_mass_kg"),
+            diaginertia=" ".join(
+                _pos_num(v, "climber.carriage_mass_kg") for v in diag))
+        self._add_child_inertia(mass, (x, y, z - mast_h / 2.0), diag)
+
+        dir_sign = 1.0 if cl["hook_direction"] == "front" else -1.0
+        self.geom(body, "climber_mast", "climber", "box",
+                  (0.0, 0.0, -mast_h / 2.0), (t / 2.0, w / 2.0, mast_h / 2.0),
+                  body_pos=pos, part="climber")
+        self.geom(body, "climber_hook_lip", "climber", "box",
+                  (dir_sign * d / 2.0, 0.0, t / 2.0),
+                  ((t + d) / 2.0, w / 2.0, t / 2.0),
+                  body_pos=pos, part="climber")
+        if d > t:
+            tip_h = min(t, mast_h / 2.0)
+            self.geom(body, "climber_hook_tip", "climber", "box",
+                      (dir_sign * d, 0.0, -tip_h / 2.0),
+                      (t / 2.0, w / 2.0, tip_h / 2.0),
+                      body_pos=pos, part="climber")
+        self.motor(motor, joint, gear=gear_s)
+
     def beam(self, beam):
         key = beam["key"]
         self.claim("site", beam["name"], key + ".name")
@@ -815,6 +912,19 @@ class _Builder:
                     gap = a.distance(b.centre) - b.size[0]
                 elif a.kind == "sphere":
                     gap = b.distance(a.centre) - a.size[0]
+                elif a.kind == "box" and b.kind == "box":
+                    gap = max(abs(a.centre[k] - b.centre[k]) -
+                              a.size[k] - b.size[k] for k in range(3))
+                elif a.kind == "box" or b.kind == "box":
+                    box, cyl = (a, b) if a.kind == "box" else (b, a)
+                    apart_y = (abs(box.centre[1] - cyl.centre[1]) -
+                               box.size[1] - cyl.size[1])
+                    dx = abs(cyl.centre[0] - box.centre[0]) - box.size[0]
+                    dz = abs(cyl.centre[2] - box.centre[2]) - box.size[2]
+                    xz_gap = (math.hypot(max(dx, 0.0), max(dz, 0.0))
+                              if dx > 0.0 or dz > 0.0 else max(dx, dz)) - (
+                                  cyl.size[0])
+                    gap = max(apart_y, xz_gap)
                 else:  # two cylinders along y
                     apart_y = (abs(a.centre[1] - b.centre[1]) -
                                a.size[1] - b.size[1])

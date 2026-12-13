@@ -1,0 +1,104 @@
+# Parametric swerve robot with a telescoping climber for robot_model_test
+# (REQ-DEV-41, REQ-DEV-53).
+
+[robot]
+name = "climber_robot"
+root = "free"
+mass_kg = 55.0
+
+[game_piece]
+radius_m = 0.075
+
+[frame]
+length_m = 0.6985
+width_m = 0.6985
+belly_clearance_m = 0.035
+rail_height_m = 0.0508
+rail_width_m = 0.0254
+
+[bumpers]
+bottom_m = 0.0635
+height_m = 0.127
+thickness_m = 0.085
+
+[motors.front_left_drive]
+gear = 6.75
+rotor_inertia_kg_m2 = 1.0e-4
+
+[motors.front_left_steer]
+gear = 12.8
+rotor_inertia_kg_m2 = 1.0e-4
+
+[motors.front_right_drive]
+gear = 6.75
+rotor_inertia_kg_m2 = 1.0e-4
+
+[motors.front_right_steer]
+gear = 12.8
+rotor_inertia_kg_m2 = 1.0e-4
+
+[motors.back_left_drive]
+gear = 6.75
+rotor_inertia_kg_m2 = 1.0e-4
+
+[motors.back_left_steer]
+gear = 12.8
+rotor_inertia_kg_m2 = 1.0e-4
+
+[motors.back_right_drive]
+gear = 6.75
+rotor_inertia_kg_m2 = 1.0e-4
+
+[motors.back_right_steer]
+gear = 12.8
+rotor_inertia_kg_m2 = 1.0e-4
+
+[motors.climber]
+gear = 20.0
+rotor_inertia_kg_m2 = 1.0e-4
+
+[swerve]
+wheel_radius_m = 0.0508
+wheel_mass_kg = 0.25
+module_mass_kg = 1.5
+
+[[swerve.modules]]
+name = "front_left"
+x_m = 0.30
+y_m = 0.30
+drive_motor = "front_left_drive"
+steer_motor = "front_left_steer"
+
+[[swerve.modules]]
+name = "front_right"
+x_m = 0.30
+y_m = -0.30
+drive_motor = "front_right_drive"
+steer_motor = "front_right_steer"
+
+[[swerve.modules]]
+name = "back_left"
+x_m = -0.30
+y_m = 0.30
+drive_motor = "back_left_drive"
+steer_motor = "back_left_steer"
+
+[[swerve.modules]]
+name = "back_right"
+x_m = -0.30
+y_m = -0.30
+drive_motor = "back_right_drive"
+steer_motor = "back_right_steer"
+
+[climber]
+motor = "climber"
+x_m = -0.25
+y_m = 0.0
+retracted_z_m = 0.45
+stroke_m = 0.85
+carriage_mass_kg = 2.0
+width_m = 0.20
+hook_depth_m = 0.08
+hook_thickness_m = 0.025
+spool_radius_m = 0.025
+hook_direction = "rear"

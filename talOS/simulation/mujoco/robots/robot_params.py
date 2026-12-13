@@ -2,9 +2,9 @@
 
 Validates a parsed `robot_params.toml` dictionary into normalized plain dicts
 keyed by robot part (frame, bumpers, motors, swerve, intake, hopper, feeder,
-flywheel, beam_breaks, preload) and enforces cross-part ownership and XML-safe
-device naming rules. Fails closed with `ParameterError(key, why)` on any
-missing, unknown, non-finite, or physically invalid parameter. Stdlib only.
+flywheel, climber, beam_breaks, preload) and enforces cross-part ownership and
+XML-safe device naming rules. Fails closed with `ParameterError(key, why)` on
+any missing, unknown, non-finite, or physically invalid parameter. Stdlib only.
 REQ-DEV-41, REQ-DEV-53.
 """
 
@@ -16,6 +16,12 @@ DEFAULT_WHEEL_TORSIONAL_FRICTION = 0.005
 DEFAULT_WHEEL_ROLLING_FRICTION = 0.0001
 DEFAULT_WHEEL_CONDIM = 3
 WHEEL_CONDIM_OPTIONS = (3, 4, 6)
+
+# Default climber hook settings (REQ-DEV-41, REQ-DEV-53).
+DEFAULT_CLIMBER_HOOK_DEPTH_M = 0.08
+DEFAULT_CLIMBER_HOOK_THICKNESS_M = 0.025
+DEFAULT_CLIMBER_HOOK_DIRECTION = "rear"
+CLIMBER_HOOK_DIRECTIONS = ("front", "rear")
 
 # Parameter limits shared with hardware/sim contracts.
 MAX_PRELOADS = 8
@@ -83,8 +89,10 @@ class _Table:
         value = self._get(name, False)
         return _check_name(value, self.key(name))
 
-    def choice(self, name, options):
-        value = self._get(name, False)
+    def choice(self, name, options, *, optional=False):
+        value = self._get(name, optional)
+        if value is None:
+            return None
         if value not in options:
             raise ParameterError(self.key(name),
                                  "must be one of " + ", ".join(options))
@@ -368,6 +376,31 @@ def read_parameters(data):
         }
         t.close()
 
+    t = top.table("climber", optional=True)
+    if t is not None:
+        hook_depth = t.number("hook_depth_m", above=0, optional=True)
+        hook_thickness = t.number("hook_thickness_m", above=0, optional=True)
+        hook_direction = t.choice("hook_direction", CLIMBER_HOOK_DIRECTIONS,
+                                  optional=True)
+        p["climber"] = {
+            "motor": t.name("motor"),
+            "x_m": t.number("x_m", minimum=-length / 2, maximum=length / 2),
+            "y_m": t.number("y_m", minimum=-width / 2, maximum=width / 2),
+            "retracted_z_m": t.number("retracted_z_m", above=0),
+            "stroke_m": t.number("stroke_m", above=0),
+            "carriage_mass_kg": t.number("carriage_mass_kg", above=0),
+            "width_m": t.number("width_m", above=0),
+            "hook_depth_m": (DEFAULT_CLIMBER_HOOK_DEPTH_M
+                             if hook_depth is None else hook_depth),
+            "hook_thickness_m": (DEFAULT_CLIMBER_HOOK_THICKNESS_M
+                                 if hook_thickness is None
+                                 else hook_thickness),
+            "spool_radius_m": t.number("spool_radius_m", above=0),
+            "hook_direction": (DEFAULT_CLIMBER_HOOK_DIRECTION
+                               if hook_direction is None else hook_direction),
+        }
+        t.close()
+
     beams = []
     for b in top.tables("beam_breaks", optional=True):
         direction = b.vector("direction")
@@ -436,7 +469,7 @@ def _check_parts(p):
                            module["key"] + ".drive_motor"))
         references.append((module["steer_motor"],
                            module["key"] + ".steer_motor"))
-    for part in ("intake", "feeder", "flywheel"):
+    for part in ("intake", "feeder", "flywheel", "climber"):
         if part in p:
             references.append((p[part]["motor"], part + ".motor"))
     owner = {}

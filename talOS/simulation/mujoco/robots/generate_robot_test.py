@@ -636,5 +636,243 @@ class PhysicsParametersTest(unittest.TestCase):
                     self.assertIsNone(motors[other].get("tendon"))
 
 
+def _with_climber(base_name="swerve_robot", **overrides):
+    """Returns a copy of `base_name` with a valid `[climber]` mechanism clear
+    of the drivetrain, hopper, flywheel, and preloads."""
+    params = copy.deepcopy(example(base_name))
+    params["motors"]["climber"] = {
+        "gear": 20.0,
+        "rotor_inertia_kg_m2": 1.0e-4,
+    }
+    climber = {
+        "motor": "climber",
+        "x_m": 0.0,
+        "y_m": 0.30,
+        "retracted_z_m": 0.45,
+        "stroke_m": 0.85,
+        "carriage_mass_kg": 2.0,
+        "width_m": 0.08,
+        "spool_radius_m": 0.025,
+    }
+    climber.update(overrides)
+    params["climber"] = climber
+    return params
+
+
+class ClimberTest(unittest.TestCase):
+
+    # REQ-DEV-41, REQ-DEV-53: omitting [climber] leaves every checked-in
+    # example model byte-for-byte identical.
+    def test_existing_examples_are_byte_identical_without_climber(self):
+        checked = [
+            (os.path.join(EXAMPLES, "swerve_robot.toml"),
+             os.path.join(EXAMPLES, "swerve_robot.xml")),
+            (os.path.join(EXAMPLES, "shooter_rig.toml"),
+             os.path.join(EXAMPLES, "shooter_rig.xml")),
+            (os.path.join(HERE, "testdata", "mujoco_rig", "robot_params.toml"),
+             os.path.join(HERE, "testdata", "mujoco_rig", "robot.xml")),
+        ]
+        for toml_path, xml_path in checked:
+            with self.subTest(os.path.basename(toml_path)):
+                with open(xml_path, encoding="utf-8", newline="") as f:
+                    expected = f.read()
+                self.assertEqual(generate_robot.generate_file(toml_path),
+                                 expected)
+
+    # REQ-DEV-41, REQ-DEV-53: valid [climber] emits a limited +Z slide joint
+    # with linear reflected rotor armature, winch gear=1/spool_radius_m motor
+    # actuator, mast/lip/tip geoms obeying the robot collision contract, and
+    # accurate composite CG/MOI accounting.
+    def test_valid_climber_emits_slide_joint_hook_and_composite_inertia(self):
+        for direction, sign in (("rear", -1.0), ("front", 1.0)):
+            with self.subTest(hook_direction=direction):
+                params = _with_climber(hook_direction=direction)
+                params["robot"].update({
+                    "cg_height_m": 0.25,
+                    "cg_offset_x_m": 0.02,
+                    "cg_offset_y_m": 0.01,
+                    "moment_of_inertia_kg_m2": 6.5,
+                })
+                xml_text = generate_robot.generate(params, "climber.toml")
+                self.assertEqual(
+                    xml_text, generate_robot.generate(params, "climber.toml"))
+                model = ET.fromstring(xml_text)
+
+                default_geom = model.find("./default/geom")
+                self.assertEqual(default_geom.get("contype"), "4")
+                self.assertEqual(default_geom.get("conaffinity"), "21")
+
+                excludes = {
+                    (e.get("body1"), e.get("body2"))
+                    for e in model.findall("./contact/exclude")
+                }
+                self.assertIn(("chassis", "climber_carriage"), excludes)
+
+                chassis = model.find("./worldbody/body[@name='chassis']")
+                carriage = chassis.find("./body[@name='climber_carriage']")
+                self.assertIsNotNone(carriage)
+                self.assertEqual(carriage.get("pos"), "0 0.3 0.45")
+
+                joint = carriage.find("./joint[@name='climber_joint']")
+                self.assertIsNotNone(joint)
+                self.assertEqual(joint.get("type"), "slide")
+                self.assertEqual(joint.get("axis"), "0 0 1")
+                self.assertEqual(joint.get("limited"), "true")
+                self.assertEqual(joint.get("range"), "0 0.85")
+                # (20 / 0.025)^2 * 1e-4 = 64 kg
+                self.assertAlmostEqual(
+                    float(joint.get("armature")), 64.0, places=6)
+
+                motors = {m.get("name"): m for m in model.iter("motor")}
+                climber_motor = motors["climber"]
+                self.assertEqual(climber_motor.get("joint"), "climber_joint")
+                # 1 / 0.025 = 40 rad/m
+                self.assertAlmostEqual(
+                    float(climber_motor.get("gear")), 40.0, places=6)
+
+                geoms = {g.get("name"): g for g in carriage.findall("geom")}
+                self.assertEqual(
+                    set(geoms.keys()),
+                    {"climber_mast", "climber_hook_lip", "climber_hook_tip"})
+                lip_x = float(geoms["climber_hook_lip"].get("pos").split()[0])
+                tip_x = float(geoms["climber_hook_tip"].get("pos").split()[0])
+                self.assertAlmostEqual(lip_x, sign * 0.04, places=6)
+                self.assertAlmostEqual(tip_x, sign * 0.08, places=6)
+
+                total_mass, cg, total_izz, _ = _xml_composite_properties(model)
+                self.assertAlmostEqual(total_mass, 60.0, places=5)
+                self.assertAlmostEqual(cg[0], 0.02, places=5)
+                self.assertAlmostEqual(cg[1], 0.01, places=5)
+                self.assertAlmostEqual(cg[2], 0.25, places=5)
+                self.assertAlmostEqual(total_izz, 6.5, places=4)
+
+        # Hook depth <= hook thickness omits the downward tip cleanly.
+        shallow = _with_climber(hook_depth_m=0.02, hook_thickness_m=0.025)
+        shallow_model = ET.fromstring(
+            generate_robot.generate(shallow, "shallow.toml"))
+        carriage = shallow_model.find(
+            "./worldbody/body[@name='chassis']/body[@name='climber_carriage']")
+        geoms = {g.get("name") for g in carriage.findall("geom")}
+        self.assertEqual(geoms, {"climber_mast", "climber_hook_lip"})
+
+    # REQ-DEV-41: climber XML output is byte-identical across hash seeds.
+    def test_climber_output_is_deterministic_across_hash_seeds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            toml_path = os.path.join(tmp, "climber.toml")
+            with open(os.path.join(EXAMPLES, "shooter_rig.toml"),
+                      encoding="utf-8") as f:
+                base_text = f.read()
+            with open(toml_path, "w", encoding="utf-8") as f:
+                f.write(base_text + """
+[motors.climber]
+gear = 20.0
+rotor_inertia_kg_m2 = 1.0e-4
+
+[climber]
+motor = "climber"
+x_m = 0.0
+y_m = 0.30
+retracted_z_m = 0.45
+stroke_m = 0.85
+carriage_mass_kg = 2.0
+width_m = 0.08
+spool_radius_m = 0.025
+""")
+            outputs = []
+            for seed in (1, 2):
+                out = os.path.join(tmp, f"out_{seed}.xml")
+                env = dict(os.environ, PYTHONHASHSEED=str(seed))
+                env.pop("BUILD_WORKSPACE_DIRECTORY", None)
+                subprocess.run(
+                    [sys.executable, os.path.join(HERE, "generate_robot.py"),
+                     "--parameters", toml_path, "--out", out],
+                    env=env, check=True, capture_output=True)
+                with open(out, "rb") as f:
+                    outputs.append(f.read())
+            self.assertEqual(outputs[0], outputs[1])
+
+    # REQ-DEV-41, REQ-DEV-53: invalid climber parameters, motor ownership
+    # conflicts, out-of-frame mounts, and moving-part overlaps fail closed
+    # naming the offending key.
+    def test_invalid_climber_parameters_and_conflicts_are_refused(self):
+        def share_motor(target):
+            def edit(p):
+                del p["motors"]["climber"]
+                p["climber"]["motor"] = target
+            return edit
+
+        cases = [
+            ("unknown climber key",
+             _set(["climber", "colour"], "blue"), "climber.colour"),
+            ("missing stroke_m",
+             _delete(["climber", "stroke_m"]), "climber.stroke_m"),
+            ("missing spool_radius_m",
+             _delete(["climber", "spool_radius_m"]), "climber.spool_radius_m"),
+            ("undeclared motor",
+             _set(["climber", "motor"], "winch"), "climber.motor"),
+            ("shares swerve drive motor",
+             share_motor("front_left_drive"), "climber.motor"),
+            ("shares intake motor",
+             share_motor("roller"), "climber.motor"),
+            ("shares feeder motor",
+             share_motor("feeder"), "climber.motor"),
+            ("shares flywheel motor",
+             share_motor("flywheel"), "climber.motor"),
+            ("x_m outside front of frame",
+             _set(["climber", "x_m"], 0.40), "climber.x_m"),
+            ("x_m outside rear of frame",
+             _set(["climber", "x_m"], -0.40), "climber.x_m"),
+            ("y_m outside left of frame",
+             _set(["climber", "y_m"], 0.40), "climber.y_m"),
+            ("y_m outside right of frame",
+             _set(["climber", "y_m"], -0.40), "climber.y_m"),
+            ("non-positive retracted_z_m",
+             _set(["climber", "retracted_z_m"], 0.0), "climber.retracted_z_m"),
+            ("retracted_z_m too close to belly",
+             _set(["climber", "retracted_z_m"], 0.06), "climber.retracted_z_m"),
+            ("zero stroke_m",
+             _set(["climber", "stroke_m"], 0.0), "climber.stroke_m"),
+            ("negative stroke_m",
+             _set(["climber", "stroke_m"], -0.5), "climber.stroke_m"),
+            ("nan stroke_m",
+             _set(["climber", "stroke_m"], math.nan), "climber.stroke_m"),
+            ("zero carriage_mass_kg",
+             _set(["climber", "carriage_mass_kg"], 0.0),
+             "climber.carriage_mass_kg"),
+            ("zero width_m",
+             _set(["climber", "width_m"], 0.0), "climber.width_m"),
+            ("zero hook_depth_m",
+             _set(["climber", "hook_depth_m"], 0.0), "climber.hook_depth_m"),
+            ("zero hook_thickness_m",
+             _set(["climber", "hook_thickness_m"], 0.0),
+             "climber.hook_thickness_m"),
+            ("zero spool_radius_m",
+             _set(["climber", "spool_radius_m"], 0.0),
+             "climber.spool_radius_m"),
+            ("invalid hook_direction",
+             _set(["climber", "hook_direction"], "left"),
+             "climber.hook_direction"),
+            ("non-string hook_direction",
+             _set(["climber", "hook_direction"], 1), "climber.hook_direction"),
+            ("climber armature overflow",
+             _set(["climber", "spool_radius_m"], 1e-200), "motors.climber"),
+            ("overlaps flywheel cylinder",
+             lambda p: p["climber"].update(x_m=-0.30, y_m=0.0, width_m=0.10),
+             "climber"),
+            ("overlaps swerve wheel sphere",
+             lambda p: p["climber"].update(x_m=-0.30, y_m=0.30, width_m=0.08),
+             "climber"),
+            ("carriage heavier than remaining robot mass",
+             _set(["climber", "carriage_mass_kg"], 60.0), "robot.mass_kg"),
+        ]
+        for what, edit, key in cases:
+            with self.subTest(what):
+                params = _with_climber()
+                edit(params)
+                with self.assertRaises(generate_robot.ParameterError) as err:
+                    generate_robot.generate(params, "climber.toml")
+                self.assertEqual(err.exception.key, key, str(err.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

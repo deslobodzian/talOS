@@ -169,9 +169,12 @@ class MujocoPlant final : public hardware::sim::ExternalPlant {
   std::size_t QueryWheelContacts(std::span<WheelContactSample> out) const;
   // Deterministic CPU ray occlusion query (REQ-DEV-54): casts a ray from
   // `origin` to `target` against geom groups {0, 1, 2} (excluding carpet_robot
-  // group 3 and visual sites group 4) with `flg_static = 1` and `bodyexclude =
-  // ignore_body_id`. Returns false on invalid input or when any geom is struck
-  // strictly nearer than `dist(origin, target) - backing_clearance_m`.
+  // group 3 and visual sites group 4) with `flg_static = 1`. When
+  // `ignore_body_id > 0` (e.g. `robot_root_body()`), geoms on that body and
+  // its kinematic descendants are ignored so robot mechanisms do not
+  // self-occlude cameras. Returns false on invalid input or when any
+  // non-ignored geom is struck strictly nearer than
+  // `dist(origin, target) - backing_clearance_m`.
   bool IsRayClear(const double origin[3], const double target[3],
                   double backing_clearance_m = 0.02,
                   int ignore_body_id = -1) const;

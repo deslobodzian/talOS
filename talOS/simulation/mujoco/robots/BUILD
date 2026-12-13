@@ -104,31 +104,44 @@ py_test(
         "examples/shooter_rig.xml",
         "examples/swerve_robot.toml",
         "examples/swerve_robot.xml",
+        "testdata/mujoco_rig/robot.xml",
+        "testdata/mujoco_rig/robot_params.toml",
     ],
     legacy_create_init = False,
     main = "generate_robot_test.py",
     deps = [":generate_robot_lib"],
 )
 
-# REQ-DEV-41: each example model assembles on the flat carpet and the test
-# arena, binds every motor its parameters name, gives each motor's joint the
-# inertia worked by hand from its parameters (its parts about the axis plus
-# gear² × rotor inertia), carries a scripted-shooter
-# contract the shooter accepts, launches clear of itself, steers a swerve
-# module counter-clockwise on a positive steer motor, closes each beam
-# on a piece in its path, and rests still with its beams open and only its
-# wheels on the carpet; both examples hold a piece in the pocket for 0.5 s
-# while the feeder spins and feed every preload to its inlet.
+genrule(
+    name = "climber_robot_xml",
+    srcs = ["testdata/climber_robot/robot_params.toml"],
+    outs = ["climber_robot.xml"],
+    cmd = "$(location :generate_robot) --parameters $(location testdata/climber_robot/robot_params.toml) --out $@",
+    tools = [":generate_robot"],
+)
+
+# REQ-DEV-41, REQ-DEV-53, REQ-DEV-54: each example model assembles on the flat
+# carpet and the test arena, binds every motor its parameters name, gives each
+# motor's joint the inertia worked by hand from its parameters (its parts about
+# the axis plus gear² × rotor inertia), carries a scripted-shooter contract the
+# shooter accepts, launches clear of itself, steers a swerve module
+# counter-clockwise on a positive steer motor, closes each beam on a piece in
+# its path, rests still with its beams open and only its wheels on the carpet,
+# holds a piece in the pocket for 0.5 s while the feeder spins, feeds every
+# preload to its inlet, telescopes a parametric [climber] slide joint up to its
+# stroke limit and back down, and ignores robot child bodies in vision rays.
 cc_test(
     name = "robot_model_test",
     size = "small",
     srcs = ["robot_model_test.cc"],
     data = [
+        ":climber_robot_xml",
         "examples/shooter_rig.xml",
         "examples/swerve_robot.xml",
         "//talOS/simulation/mujoco/arena:arena.xml",
     ],
     env = {
+        "CLIMBER_ROBOT_XML": "$(rlocationpath :climber_robot_xml)",
         "FIELD_XML": "$(rlocationpath //talOS/simulation/mujoco/arena:arena.xml)",
         "SHOOTER_RIG_XML": "$(rlocationpath examples/shooter_rig.xml)",
         "SWERVE_ROBOT_XML": "$(rlocationpath examples/swerve_robot.xml)",

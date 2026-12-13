@@ -29,6 +29,22 @@ void Cross3(const mjtNum* a, const mjtNum* b, mjtNum out[3]) {
   out[2] = a[0] * b[1] - a[1] * b[0];
 }
 
+// True when `body` equals `ancestor` or descends from `ancestor` (for a
+// non-world body > 0). Used so `ignore_body_id = robot_root_body()` skips the
+// whole robot subtree (chassis and child mechanism bodies) rather than only
+// geoms directly on the root body.
+bool IsBodyInSubtree(const mjModel* m, int body, int ancestor) {
+  if (ancestor <= 0 || ancestor >= m->nbody) return false;
+  int current = body;
+  while (current > 0 && current < m->nbody) {
+    if (current == ancestor) return true;
+    const int parent = m->body_parentid[current];
+    if (parent == current) break;
+    current = parent;
+  }
+  return false;
+}
+
 }  // namespace
 
 std::size_t MujocoPlant::QueryWheelContacts(
@@ -132,17 +148,40 @@ bool MujocoPlant::IsRayClear(const double origin[3], const double target[3],
   const double dz = target[2] - origin[2];
   const double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
   if (!std::isfinite(dist)) return false;
-  if (dist <= 1e-9 || dist <= backing_clearance_m) return true;
-  const std::array<mjtNum, 3> pnt = {origin[0], origin[1], origin[2]};
+  constexpr double kMinRayDistM = 1e-9;
+  if (dist <= kMinRayDistM || dist <= backing_clearance_m) return true;
+  const double max_hit_dist_m = dist - backing_clearance_m;
   const std::array<mjtNum, 3> unit_dir = {dx / dist, dy / dist, dz / dist};
   // Include groups 0..2 (field structures, pieces, robot); exclude group 3
   // (carpet_robot) and visual groups 4..5.
   constexpr std::array<mjtByte, mjNGROUP> kGeomGroup = {1, 1, 1, 0, 0, 0};
-  int geomid = -1;
-  const mjtNum hit = mj_ray(model_.get(), data_.get(), pnt.data(),
-                            unit_dir.data(), kGeomGroup.data(),
-                            /*flg_static=*/1, ignore_body_id, &geomid, nullptr);
-  return !(hit >= 0.0 && hit < dist - backing_clearance_m);
+  constexpr int kMaxIgnoredSubtreeHits = 32;
+  constexpr double kRayAdvanceEpsM = 1e-5;
+  const mjModel* m = model_.get();
+  const mjData* d = data_.get();
+  double traveled_m = 0.0;
+  for (int attempt = 0; attempt < kMaxIgnoredSubtreeHits; ++attempt) {
+    const std::array<mjtNum, 3> pnt = {
+        origin[0] + traveled_m * unit_dir[0],
+        origin[1] + traveled_m * unit_dir[1],
+        origin[2] + traveled_m * unit_dir[2],
+    };
+    int geomid = -1;
+    const mjtNum hit =
+        mj_ray(m, d, pnt.data(), unit_dir.data(), kGeomGroup.data(),
+               /*flg_static=*/1, ignore_body_id, &geomid, nullptr);
+    if (!(hit >= 0.0)) return true;
+    const double total_hit_m = traveled_m + hit;
+    if (!(total_hit_m < max_hit_dist_m)) return true;
+    if (geomid >= 0 && geomid < m->ngeom &&
+        IsBodyInSubtree(m, m->geom_bodyid[geomid], ignore_body_id)) {
+      traveled_m = total_hit_m + kRayAdvanceEpsM;
+      if (!(traveled_m < max_hit_dist_m)) return true;
+      continue;
+    }
+    return false;
+  }
+  return false;
 }
 
 StaticScene MujocoPlant::ExtractStaticScene() const {
