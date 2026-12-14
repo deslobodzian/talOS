@@ -31,10 +31,11 @@ cc_library(
     ],
 )
 
-cc_test(
-    name = "position_mechanism_test",
-    size = "small",
-    srcs = ["position_mechanism_test.cc"],
+cc_library(
+    name = "position_mechanism_test_support",
+    testonly = True,
+    hdrs = ["position_mechanism_test_support.h"],
+    visibility = ["//visibility:private"],
     deps = [
         ":mechanisms",
         "//talOS/devices",
@@ -42,9 +43,57 @@ cc_test(
         "//talOS/driver_station",
         "//talOS/hardware",
         "//talOS/msgs:control",
+        "//talOS/node:testing",
+        "@googletest//:gtest",
+    ],
+)
+
+cc_test(
+    name = "position_mechanism_test",
+    size = "small",
+    srcs = ["position_mechanism_test.cc"],
+    deps = [
+        ":mechanisms",
+        ":position_mechanism_test_support",
+        "//talOS/devices",
+        "//talOS/devices:testing",
+        "//talOS/hardware",
+        "//talOS/msgs:control",
         "//talOS/node:allocation_probe",
         "//talOS/node:testing",
         "//talOS/process:test_support",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "position_mechanism_homing_test",
+    size = "small",
+    srcs = ["position_mechanism_homing_test.cc"],
+    deps = [
+        ":mechanisms",
+        ":position_mechanism_test_support",
+        "//talOS/devices",
+        "//talOS/devices:testing",
+        "//talOS/driver_station",
+        "//talOS/hardware",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "position_mechanism_faults_and_hold_test",
+    size = "small",
+    srcs = ["position_mechanism_faults_and_hold_test.cc"],
+    deps = [
+        ":mechanisms",
+        ":position_mechanism_test_support",
+        "//talOS/devices",
+        "//talOS/devices:testing",
+        "//talOS/driver_station",
+        "//talOS/hardware",
+        "//talOS/msgs:control",
+        "//talOS/node:testing",
         "@googletest//:gtest_main",
     ],
 )

@@ -212,6 +212,23 @@ talos_cc_node(
     deps = ["//talOS/process"],
 )
 
+cc_library(
+    name = "node_binary_test_support",
+    testonly = True,
+    srcs = ["node_binary_test_support.cc"],
+    hdrs = ["node_binary_test_support.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":node",
+        "//talOS/introspection:lock_file",
+        "//talOS/introspection:registry",
+        "//talOS/process",
+        "//talOS/rtms",
+        "@googletest//:gtest",
+        "@rules_cc//cc/runfiles",
+    ],
+)
+
 # Integration tier (fork/exec, signals, a node run on the real clock, the live
 # registry): node binaries run as the launcher runs them, out of node_test's
 # component lane.
@@ -228,23 +245,21 @@ cc_test(
         ":test_node",
     ],
     env = {
-        "TALOS_TEST_NODE": "$(rlocationpath :test_node)",
         "TALOS_ACTUATOR_NODE": "$(rlocationpath :actuator_node)",
         "TALOS_BLOCKED_NODE": "$(rlocationpath :blocked_node)",
         "TALOS_DESCRIBING_NODE": "$(rlocationpath :describing_node)",
         "TALOS_GRAPH_NODE": "$(rlocationpath :graph_node)",
         "TALOS_TEST_CONFIG": "$(rlocationpath testdata/robot.toml)",
+        "TALOS_TEST_NODE": "$(rlocationpath :test_node)",
     },
     tags = ["integration"],
     deps = [
         ":access",
         ":node",
+        ":node_binary_test_support",
         ":test_messages",
         ":testing",
-        "//talOS/events",
-        "//talOS/events:events_log",
-        "//talOS/events:gap_testing",
-        "//talOS/events:input_replay",
+        "//talOS/events:events_core",
         "//talOS/introspection:describe",
         "//talOS/introspection:endpoint_key",
         "//talOS/introspection:lock_file",
@@ -253,9 +268,38 @@ cc_test(
         "//talOS/introspection:reporter",
         "//talOS/process",
         "//talOS/rtms",
-        "@googletest//:gtest",
+        "//talOS/schema:identity",
         "@googletest//:gtest_main",
-        "@rules_cc//cc/runfiles",
+    ],
+)
+
+cc_test(
+    name = "node_binary_replay_test",
+    size = "small",
+    srcs = ["node_binary_replay_test.cc"],
+    data = [
+        "testdata/robot.toml",
+        ":test_node",
+    ],
+    env = {
+        "TALOS_TEST_CONFIG": "$(rlocationpath testdata/robot.toml)",
+        "TALOS_TEST_NODE": "$(rlocationpath :test_node)",
+    },
+    tags = ["integration"],
+    deps = [
+        ":node",
+        ":node_binary_test_support",
+        ":test_messages",
+        "//talOS/events:events_core",
+        "//talOS/events:events_log",
+        "//talOS/events:gap_testing",
+        "//talOS/events:input_replay",
+        "//talOS/introspection:registry",
+        "//talOS/introspection:reporter",
+        "//talOS/process",
+        "//talOS/rtms",
+        "//talOS/schema:identity",
+        "@googletest//:gtest_main",
     ],
 )
 
@@ -278,6 +322,23 @@ cc_test(
     ],
 )
 
+cc_library(
+    name = "node_test_support",
+    testonly = True,
+    hdrs = ["node_test_support.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":access",
+        ":loop_port",
+        ":node",
+        ":test_messages",
+        ":testing",
+        "//talOS/configuration",
+        "//talOS/events",
+        "@googletest//:gtest",
+    ],
+)
+
 cc_test(
     name = "node_test",
     size = "small",
@@ -288,16 +349,57 @@ cc_test(
         ":access",
         ":loop_port",
         ":node",
+        ":node_test_support",
         ":test_messages",
         ":testing",
         "//talOS/configuration",
         "//talOS/events",
-        "//talOS/introspection:describe",
+        "//talOS/events:events_core",
         "//talOS/memory:shared_memory",
         "//talOS/process",
         "//talOS/rtms",
+        "//talOS/schema:identity",
         "@googletest//:gtest_main",
         "@rules_cc//cc/runfiles",
+    ],
+)
+
+cc_test(
+    name = "node_sim_test",
+    size = "small",
+    srcs = ["node_sim_test.cc"],
+    deps = [
+        ":access",
+        ":node",
+        ":node_test_support",
+        ":test_messages",
+        ":testing",
+        "//talOS/events:events_core",
+        "//talOS/schema:identity",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "node_lifecycle_test",
+    size = "small",
+    srcs = ["node_lifecycle_test.cc"],
+    deps = [
+        ":access",
+        ":loop_port",
+        ":node",
+        ":node_test_support",
+        ":test_messages",
+        ":testing",
+        "//talOS/configuration",
+        "//talOS/events",
+        "//talOS/events:events_core",
+        "//talOS/introspection:describe",
+        "//talOS/introspection:names",
+        "//talOS/process",
+        "//talOS/rtms",
+        "//talOS/schema:identity",
+        "@googletest//:gtest_main",
     ],
 )
 

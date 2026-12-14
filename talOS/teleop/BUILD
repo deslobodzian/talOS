@@ -98,22 +98,59 @@ cc_test(
     ],
 )
 
-cc_test(
-    name = "node_test",
-    size = "small",
-    srcs = ["node_test.cc"],
+cc_library(
+    name = "node_test_support",
+    testonly = True,
+    srcs = ["node_test_support.cc"],
+    hdrs = ["node_test_support.h"],
+    visibility = ["//visibility:private"],
     deps = [
         ":teleop",
         "//talOS/devices",
         "//talOS/devices:testing",
         "//talOS/driver_station",
-        "//talOS/hardware",
         "//talOS/msgs:control",
+        "//talOS/node",
+        "//talOS/node:testing",
+        "//talOS/teleop/messages",
+        "@googletest//:gtest",
+    ],
+)
+
+cc_test(
+    name = "node_test",
+    size = "small",
+    srcs = ["node_test.cc"],
+    deps = [
+        ":node_test_support",
+        ":teleop",
+        "//talOS/devices:testing",
+        "//talOS/driver_station",
+        "//talOS/msgs:control",
+        "//talOS/node",
         "//talOS/node:allocation_probe",
         "//talOS/node:testing",
         "//talOS/process:test_support",
         "//talOS/schema:field_path",
         "//talOS/schema:test_messages",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "node_arming_status_test",
+    size = "small",
+    srcs = ["node_arming_status_test.cc"],
+    deps = [
+        ":node_test_support",
+        ":teleop",
+        "//talOS/devices:testing",
+        "//talOS/driver_station",
+        "//talOS/hardware",
+        "//talOS/msgs:control",
+        "//talOS/node",
+        "//talOS/node:allocation_probe",
+        "//talOS/node:testing",
         "//talOS/teleop/messages",
         "@googletest//:gtest_main",
     ],
