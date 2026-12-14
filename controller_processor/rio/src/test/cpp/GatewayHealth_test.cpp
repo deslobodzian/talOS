@@ -1,6 +1,5 @@
 // Regression tests for RoboRIO GatewayHealth emission through
-// TickSocketLink() and PhoenixBackend::Health() (REQ-OPS-20, REQ-SAFE-07,
-// REQ-OPS-51).
+// TickSocketLink() and PhoenixBackend::Health().
 #include <gtest/gtest.h>
 
 #include <array>

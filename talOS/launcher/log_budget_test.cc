@@ -205,7 +205,7 @@ TEST(LogBudget, LauncherWindowEndsEveryMembersSegments) {
   std::ofstream{config} << R"([robot]
 name = "log_budget"
 period_us = 5000
-log_max_bytes = 3500000
+log_max_bytes = 4500000
 
 [subsystems.budget_fast]
 node = "//talOS/launcher:budget_fast"

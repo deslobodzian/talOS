@@ -170,7 +170,10 @@ void ExpectOneSegmentDelivering(const std::string& path, std::size_t slots,
   std::vector<std::size_t> reader_ids(queues.size());
   for (std::size_t i = 0; i < queues.size(); ++i) {
     const auto reg = queues[i]->register_reader();
-    ASSERT_TRUE(reg.has_value()) << "queue " << i;
+    if (!reg.has_value()) {
+      ADD_FAILURE() << "queue " << i << " failed to register reader";
+      return;
+    }
     reader_ids[i] = *reg;
   }
   RTMSQueue publisher = OpenPublisher(path, slots);
@@ -199,7 +202,10 @@ void ExpectNameHoldsSessionSegment(const std::string& path, std::size_t slots,
             0U)
       << "the name holds a standalone segment";
   const std::optional<std::size_t> reader = late.register_reader();
-  ASSERT_TRUE(reader.has_value());
+  if (!reader.has_value()) {
+    ADD_FAILURE() << "late subscriber failed to register reader";
+    return;
+  }
   ASSERT_NO_FATAL_FAILURE(WriteSequences(session, 0, 1));
   DropNewestPayload copy{};
   MessageInfo info{};

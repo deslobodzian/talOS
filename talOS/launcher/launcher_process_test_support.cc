@@ -22,6 +22,7 @@
 
 #include "talOS/events/log/log_writer.h"
 #include "talOS/memory/shm_name.h"
+#include "toml.hpp"
 
 namespace talos::launcher::testing {
 namespace {

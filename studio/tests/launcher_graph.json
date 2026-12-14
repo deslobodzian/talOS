@@ -13,7 +13,7 @@
         {"kind": "SENDER", "name": "/hw/state", "message_bytes": 1436, "external": false, "optional": false, "observer": false, "schema": "talos.hardware.Packet", "schema_hash": "0x33d751e0cdc32d34", "alignment": 4, "slots": 1024},
         {"kind": "SENDER", "name": "/hw/command", "message_bytes": 1436, "external": true, "optional": false, "observer": false, "schema": "talos.hardware.Packet", "schema_hash": "0x33d751e0cdc32d34", "alignment": 4, "slots": 1024},
         {"kind": "SENDER", "name": "/hw/state/driver_station", "message_bytes": 1436, "external": false, "optional": false, "observer": false, "schema": "talos.hardware.Packet", "schema_hash": "0x33d751e0cdc32d34", "alignment": 4, "slots": 1024},
-        {"kind": "SENDER", "name": "/hw/status", "message_bytes": 304, "external": false, "optional": false, "observer": false, "schema": "bridge.BridgeStatus", "schema_hash": "0xbfa0173d09fd5473", "alignment": 8, "slots": 1024},
+        {"kind": "SENDER", "name": "/hw/status", "message_bytes": 344, "external": false, "optional": false, "observer": false, "schema": "bridge.BridgeStatus", "schema_hash": "0x48552957b6e3a889", "alignment": 8, "slots": 1024},
         {"kind": "FETCHER", "name": "/hw/request/motor", "message_bytes": 1436, "external": false, "optional": false, "observer": false, "schema": "talos.hardware.Packet", "schema_hash": "0x33d751e0cdc32d34", "alignment": 4, "slots": 1024},
         {"kind": "FETCHER", "name": "/hw/request/swerve_module", "message_bytes": 1436, "external": false, "optional": false, "observer": false, "schema": "talos.hardware.Packet", "schema_hash": "0x33d751e0cdc32d34", "alignment": 4, "slots": 1024}
       ]
@@ -24,7 +24,7 @@
       "described": true,
       "sources": [
         {"kind": "WATCHER", "name": "/hw/state", "message_bytes": 1436, "external": false, "optional": false, "observer": false, "schema": "talos.hardware.Packet", "schema_hash": "0x33d751e0cdc32d34", "alignment": 4, "slots": 1024},
-        {"kind": "WATCHER", "name": "/hw/status", "message_bytes": 304, "external": false, "optional": false, "observer": false, "latest_only": true, "schema": "bridge.BridgeStatus", "schema_hash": "0xbfa0173d09fd5473", "alignment": 8, "slots": 1024},
+        {"kind": "WATCHER", "name": "/hw/status", "message_bytes": 344, "external": false, "optional": false, "observer": false, "latest_only": true, "schema": "bridge.BridgeStatus", "schema_hash": "0x48552957b6e3a889", "alignment": 8, "slots": 1024},
         {"kind": "SENDER", "name": "/gyro/state", "message_bytes": 48, "external": false, "optional": false, "observer": false, "schema": "gyro.GyroState", "schema_hash": "0xbd43b6d4d7fe8311", "alignment": 8, "slots": 1024},
         {"kind": "TIMER", "name": "gyro", "message_bytes": 0, "external": false, "optional": false, "observer": false}
       ]
@@ -35,12 +35,12 @@
       "described": true,
       "sources": [
         {"kind": "WATCHER", "name": "/hw/state", "message_bytes": 1436, "external": false, "optional": false, "observer": false, "schema": "talos.hardware.Packet", "schema_hash": "0x33d751e0cdc32d34", "alignment": 4, "slots": 1024},
-        {"kind": "WATCHER", "name": "/hw/status", "message_bytes": 304, "external": false, "optional": false, "observer": false, "latest_only": true, "schema": "bridge.BridgeStatus", "schema_hash": "0xbfa0173d09fd5473", "alignment": 8, "slots": 1024},
+        {"kind": "WATCHER", "name": "/hw/status", "message_bytes": 344, "external": false, "optional": false, "observer": false, "latest_only": true, "schema": "bridge.BridgeStatus", "schema_hash": "0x48552957b6e3a889", "alignment": 8, "slots": 1024},
         {"kind": "SENDER", "name": "/hw/request/motor", "message_bytes": 1436, "external": false, "optional": false, "observer": false, "hardware_request": true, "schema": "talos.hardware.Packet", "schema_hash": "0x33d751e0cdc32d34", "alignment": 4, "slots": 1024},
         {"kind": "WATCHER", "name": "/hw/state/driver_station", "message_bytes": 1436, "external": false, "optional": false, "observer": false, "internal_driver_station": true, "schema": "talos.hardware.Packet", "schema_hash": "0x33d751e0cdc32d34", "alignment": 4, "slots": 1024},
         {"kind": "WATCHER", "name": "/motor/target/teleop", "message_bytes": 56, "external": false, "optional": true, "observer": false, "latest_only": true, "schema": "talos.TargetEnvelope<motor.MotorTarget>", "schema_hash": "0xc994734e3cd3296c", "alignment": 8, "slots": 1024},
         {"kind": "SENDER", "name": "/motor/state", "message_bytes": 96, "external": false, "optional": false, "observer": false, "schema": "motor.MotorState", "schema_hash": "0xfbe2358641719119", "alignment": 8, "slots": 1024},
-        {"kind": "WATCHER", "name": "/hw/status", "message_bytes": 304, "external": false, "optional": false, "observer": false, "latest_only": true, "schema": "bridge.BridgeStatus", "schema_hash": "0xbfa0173d09fd5473", "alignment": 8, "slots": 1024},
+        {"kind": "WATCHER", "name": "/hw/status", "message_bytes": 344, "external": false, "optional": false, "observer": false, "latest_only": true, "schema": "bridge.BridgeStatus", "schema_hash": "0x48552957b6e3a889", "alignment": 8, "slots": 1024},
         {"kind": "TIMER", "name": "motor", "message_bytes": 0, "external": false, "optional": false, "observer": false}
       ]
     },
@@ -50,7 +50,7 @@
       "described": true,
       "sources": [
         {"kind": "WATCHER", "name": "/hw/state", "message_bytes": 1436, "external": false, "optional": false, "observer": false, "schema": "talos.hardware.Packet", "schema_hash": "0x33d751e0cdc32d34", "alignment": 4, "slots": 1024},
-        {"kind": "WATCHER", "name": "/hw/status", "message_bytes": 304, "external": false, "optional": false, "observer": false, "latest_only": true, "schema": "bridge.BridgeStatus", "schema_hash": "0xbfa0173d09fd5473", "alignment": 8, "slots": 1024},
+        {"kind": "WATCHER", "name": "/hw/status", "message_bytes": 344, "external": false, "optional": false, "observer": false, "latest_only": true, "schema": "bridge.BridgeStatus", "schema_hash": "0x48552957b6e3a889", "alignment": 8, "slots": 1024},
         {"kind": "SENDER", "name": "/hw/request/swerve_module", "message_bytes": 1436, "external": false, "optional": false, "observer": false, "hardware_request": true, "schema": "talos.hardware.Packet", "schema_hash": "0x33d751e0cdc32d34", "alignment": 4, "slots": 1024},
         {"kind": "WATCHER", "name": "/hw/state/driver_station", "message_bytes": 1436, "external": false, "optional": false, "observer": false, "internal_driver_station": true, "schema": "talos.hardware.Packet", "schema_hash": "0x33d751e0cdc32d34", "alignment": 4, "slots": 1024},
         {"kind": "WATCHER", "name": "/swerve_module/target/teleop", "message_bytes": 40, "external": false, "optional": true, "observer": false, "latest_only": true, "schema": "talos.TargetEnvelope<swerve_module.ModuleTarget>", "schema_hash": "0xb3eb5ebbb8f2961f", "alignment": 8, "slots": 1024},
@@ -64,7 +64,7 @@
       "described": true,
       "sources": [
         {"kind": "WATCHER", "name": "/hw/state/driver_station", "message_bytes": 1436, "external": false, "optional": false, "observer": true, "latest_only": true, "schema": "talos.hardware.Packet", "schema_hash": "0x33d751e0cdc32d34", "alignment": 4, "slots": 1024},
-        {"kind": "WATCHER", "name": "/hw/status", "message_bytes": 304, "external": false, "optional": false, "observer": true, "latest_only": true, "schema": "bridge.BridgeStatus", "schema_hash": "0xbfa0173d09fd5473", "alignment": 8, "slots": 1024},
+        {"kind": "WATCHER", "name": "/hw/status", "message_bytes": 344, "external": false, "optional": false, "observer": true, "latest_only": true, "schema": "bridge.BridgeStatus", "schema_hash": "0x48552957b6e3a889", "alignment": 8, "slots": 1024},
         {"kind": "WATCHER", "name": "/gyro/state", "message_bytes": 48, "external": false, "optional": false, "observer": true, "latest_only": true, "schema": "gyro.GyroState", "schema_hash": "0xbd43b6d4d7fe8311", "alignment": 8, "slots": 1024},
         {"kind": "WATCHER", "name": "/motor/state", "message_bytes": 96, "external": false, "optional": false, "observer": true, "latest_only": true, "schema": "motor.MotorState", "schema_hash": "0xfbe2358641719119", "alignment": 8, "slots": 1024},
         {"kind": "WATCHER", "name": "/swerve_module/state", "message_bytes": 120, "external": false, "optional": false, "observer": true, "latest_only": true, "schema": "swerve_module.ModuleState", "schema_hash": "0x3025a3485d3b5a4c", "alignment": 8, "slots": 1024},
