@@ -1078,5 +1078,49 @@ TEST(
   }
 }
 
+// REQ-OPS-20: probes discarded because round-trip time exceeds
+// kExchangeLifetimeUs (1 s) are counted cumulatively in rtt_rejected_count(),
+// while wrong-boot, zero-t1, non-causal, and boundary-RTT probes are not.
+TEST(ClockOffset, CountsProbesRejectedForExcessiveRoundTripTime) {
+  Estimator clock;
+  EXPECT_EQ(clock.rtt_rejected_count(), 0u);
+  ASSERT_TRUE(clock.Observe(3, kGatewayStartUs, kBridgeStartUs + 500,
+                            /*answers_probe=*/false));
+
+  // Wrong boot, zero t1, and non-causal (t4 < t1) return before RTT check.
+  clock.ObserveExchange(/*boot_id=*/99, kBridgeStartUs, kGatewayStartUs,
+                        kBridgeStartUs + Estimator::kExchangeLifetimeUs + 1);
+  clock.ObserveExchange(/*boot_id=*/3, /*t1=*/0, kGatewayStartUs,
+                        Estimator::kExchangeLifetimeUs + 5);
+  clock.ObserveExchange(/*boot_id=*/3, kBridgeStartUs + 1000, kGatewayStartUs,
+                        kBridgeStartUs + 999);
+  EXPECT_EQ(clock.rtt_rejected_count(), 0u);
+  EXPECT_FALSE(clock.accuracy_valid());
+
+  // Exact 1 s boundary RTT is accepted and not counted as rejected.
+  clock.ObserveExchange(/*boot_id=*/3, kBridgeStartUs, kGatewayStartUs,
+                        kBridgeStartUs + Estimator::kExchangeLifetimeUs);
+  EXPECT_EQ(clock.rtt_rejected_count(), 0u);
+  EXPECT_TRUE(clock.accuracy_valid());
+
+  // RTT > 1 s (by 1 us, and far over 1 s) is rejected and counted.
+  clock.ObserveExchange(/*boot_id=*/3, kBridgeStartUs, kGatewayStartUs,
+                        kBridgeStartUs + Estimator::kExchangeLifetimeUs + 1);
+  EXPECT_EQ(clock.rtt_rejected_count(), 1u);
+  clock.ObserveExchange(/*boot_id=*/3, kBridgeStartUs, kGatewayStartUs,
+                        kBridgeStartUs + 2 * Estimator::kExchangeLifetimeUs);
+  EXPECT_EQ(clock.rtt_rejected_count(), 2u);
+
+  // Counter persists cumulatively across a gateway boot reset.
+  ASSERT_TRUE(clock.Observe(4, kGatewayStartUs, kBridgeStartUs + 5'000'000,
+                            /*answers_probe=*/true));
+  EXPECT_EQ(clock.rtt_rejected_count(), 2u);
+  clock.ObserveExchange(
+      /*boot_id=*/4, kBridgeStartUs + 5'000'000, kGatewayStartUs,
+      kBridgeStartUs + 5'000'000 + Estimator::kExchangeLifetimeUs + 1);
+  EXPECT_EQ(clock.rtt_rejected_count(), 3u);
+  EXPECT_FALSE(clock.accuracy_valid());
+}
+
 }  // namespace
 }  // namespace talos::hardware

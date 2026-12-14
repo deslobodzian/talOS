@@ -38,6 +38,17 @@ inline constexpr std::size_t kMaxReferenceSamples = 64;
 // Sustained mutually consistent observations required for relocalization.
 inline constexpr std::size_t kRelocalizationCount = 3;
 inline constexpr double kRelocalizationWindowS = 0.5;
+// Vision-blind warning threshold and single-camera multi-tag relocalization
+// gates (breaks single-camera innovation-gate deadlock without permitting
+// single-tag relocalization).
+inline constexpr double kVisionBlindWarningS = 5.0;
+inline constexpr std::uint32_t kSingleCamRelocMinConsecutiveRejects = 15;
+inline constexpr std::size_t kSingleCamRelocCount = 5;
+inline constexpr std::uint32_t kSingleCamRelocMinTagCount = 2;
+inline constexpr double kSingleCamRelocWindowS = 1.0;
+inline constexpr double kSingleCamRelocMaxSpreadM = 0.25;
+inline constexpr double kSingleCamRelocMaxYawSpreadRad = 0.10;
+inline constexpr double kSingleCamRelocMinPosStdM = 0.5;
 // Minimum plausible camera standard deviations.
 inline constexpr double kMinObservationStdM = 1e-4;
 inline constexpr double kMinObservationStdRad = 1e-4;
@@ -64,6 +75,9 @@ class PoseEstimatorNode {
   }
   std::uint32_t observation_rejected_count() const noexcept {
     return rejected_count_;
+  }
+  std::uint32_t consecutive_vision_rejects() const noexcept {
+    return consecutive_vision_rejects_;
   }
 
  private:
@@ -143,6 +157,10 @@ class PoseEstimatorNode {
   bool PosesAgree(const SE2d& pose, const SE2d& reference) const noexcept;
   bool Relocalizes(std::uint64_t sample_ns, double time_s, const SE2d& pose,
                    std::size_t camera_index);
+  bool TrySingleCameraRelocalize(const geometry::PoseObservation& obs,
+                                 double time_s, const SE2d& pose,
+                                 std::size_t camera_index);
+  double VisionBlindS(std::int64_t now_ns) const noexcept;
 
   talos::Node& node_;
   Se2Ekf ekf_;
@@ -178,8 +196,12 @@ class PoseEstimatorNode {
   std::uint64_t checked_ns_{0};
   std::uint32_t accepted_count_{0};
   std::uint32_t rejected_count_{0};
+  std::uint32_t consecutive_vision_rejects_{0};
   std::uint64_t odometry_integrated_count_{0};
   std::uint64_t odometry_rejected_count_{0};
+  std::uint64_t last_reported_odometry_rejected_count_{0};
+  bool vision_clock_started_{false};
+  std::int64_t last_vision_ns_{0};
 
   std::optional<drivetrain::DrivetrainState> drive_sample_;
   bool last_valid_{false};
@@ -191,6 +213,10 @@ class PoseEstimatorNode {
 
   std::array<RelocalizationCandidate, kRelocalizationCount> reloc_{};
   std::size_t reloc_count_{0};
+
+  std::array<RelocalizationCandidate, kSingleCamRelocCount> single_cam_reloc_{};
+  std::size_t single_cam_reloc_count_{0};
+  std::size_t single_cam_reloc_camera_{0};
 
   bool localized_{false};
   bool vision_localized_{false};

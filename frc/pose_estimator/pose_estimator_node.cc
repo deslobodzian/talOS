@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <numbers>
 #include <stdexcept>
 #include <string>
@@ -35,6 +36,25 @@ constexpr double kDefaultOdomStdYawRad = 0.005;
 constexpr double kDefaultPriorStdXM = 1.0;
 constexpr double kDefaultPriorStdYM = 1.0;
 constexpr double kDefaultPriorStdYawRad = 0.5;
+constexpr double kHalfFactor = 0.5;
+
+// Major semi-axis (1-sigma) of the 2x2 planar position covariance block in
+// body-tangent coordinates (yaw, x, y). Rotation-invariant and zero-allocation.
+double MaxPositionStdM(const Eigen::Matrix3d& cov) noexcept {
+  const double a = cov(1, 1);
+  const double b = cov(1, 2);
+  const double c = cov(2, 2);
+  if (!std::isfinite(a) || !std::isfinite(b) || !std::isfinite(c)) {
+    return 0.0;
+  }
+  const double half_trace = kHalfFactor * (a + c);
+  const double half_diff = kHalfFactor * (a - c);
+  const double lambda_max = half_trace + std::hypot(half_diff, b);
+  if (!std::isfinite(lambda_max) || lambda_max <= 0.0) {
+    return 0.0;
+  }
+  return std::sqrt(lambda_max);
+}
 
 double PositiveParam(const talos::Node& node, std::string_view key,
                      double fallback) {
@@ -345,6 +365,11 @@ void PoseEstimatorNode::update() {
     localized_ = true;
   }
 
+  if (has_first_ && !vision_clock_started_) {
+    vision_clock_started_ = true;
+    last_vision_ns_ = now_ns;
+  }
+
   // Drain every camera queue into the pre-reserved batch buffer and sort
   // in-place (zero allocation; explicit monotonic `order` preserves stability).
   batch_.clear();
@@ -396,8 +421,25 @@ void PoseEstimatorNode::update() {
       geometry::Twist2d(vx_mps, vy_mps, omega_radps), valid, localized_,
       accepted_count_, rejected_count_));
 
+  const double vision_blind_s = VisionBlindS(now_ns);
+  const double max_pos_std_m =
+      has_first_ ? MaxPositionStdM(ekf_.covariance()) : 0.0;
+  const bool odometry_rejected_this_tick =
+      odometry_rejected_count_ > last_reported_odometry_rejected_count_;
+  last_reported_odometry_rejected_count_ = odometry_rejected_count_;
+  const bool alert_warning_vision_blind = !pending_.empty() &&
+                                          vision_clock_started_ &&
+                                          vision_blind_s > kVisionBlindWarningS;
+  const bool alert_warning_odometry_fault =
+      odometry_rejected_this_tick || (has_first_ && !valid);
+
   // The deterministic Joseph-form SE(2) EKF never throws or restarts.
-  status_pub_.send(::pose_estimator::PoseEstimatorStatus(0, 0, false));
+  status_pub_.send(::pose_estimator::PoseEstimatorStatus(
+      /*factor_graph_odometry_failure_count=*/0,
+      /*factor_graph_observation_failure_count=*/0,
+      /*alert_warning_factor_graph_failure=*/false, alert_warning_vision_blind,
+      alert_warning_odometry_fault, consecutive_vision_rejects_,
+      odometry_rejected_count_, vision_blind_s, max_pos_std_m));
 }
 
 void PoseEstimatorNode::ObserveDriverStation() {
@@ -442,6 +484,8 @@ void PoseEstimatorNode::ConsumePoseSeed() {
   }
   vision_localized_ = false;
   reloc_count_ = 0;
+  single_cam_reloc_count_ = 0;
+  consecutive_vision_rejects_ = 0;
 }
 
 void PoseEstimatorNode::ApplySeed() {
@@ -597,8 +641,15 @@ void PoseEstimatorNode::Observe(const geometry::PoseObservation& obs,
                {obs.pose().x_m(), obs.pose().y_m()}),
           obs.x_std_m(), obs.y_std_m(), obs.yaw_std_rad())) {
     ++accepted_count_;
+    consecutive_vision_rejects_ = 0;
+    vision_clock_started_ = true;
+    last_vision_ns_ = node_.now().nanos();
   } else {
     ++rejected_count_;
+    if (consecutive_vision_rejects_ <
+        std::numeric_limits<std::uint32_t>::max()) {
+      ++consecutive_vision_rejects_;
+    }
   }
 }
 
@@ -642,13 +693,20 @@ bool PoseEstimatorNode::Acceptable(const geometry::PoseObservation& obs,
   const SE2d reference = ekf_.PoseAt(reference_time_s);
   if (PosesAgree(pose, reference)) {
     reloc_count_ = 0;
+    single_cam_reloc_count_ = 0;
     return true;
   }
 
-  if (!Relocalizes(obs.sample_time_ns(), reference_time_s, pose,
-                   camera_index)) {
+  const bool multi_cam_reloc =
+      Relocalizes(obs.sample_time_ns(), reference_time_s, pose, camera_index);
+  const bool single_cam_reloc =
+      !multi_cam_reloc &&
+      TrySingleCameraRelocalize(obs, reference_time_s, pose, camera_index);
+  if (!multi_cam_reloc && !single_cam_reloc) {
     return false;
   }
+  reloc_count_ = 0;
+  single_cam_reloc_count_ = 0;
   vision_localized_ = true;
   // Confirmed new pose: reset backend there (moved by odometry since
   // reference_time_s to newest sample) so old evidence cannot outvote it.
@@ -727,6 +785,103 @@ bool PoseEstimatorNode::Relocalizes(std::uint64_t sample_ns, double time_s,
   if (distinct < relocalization_camera_count_) return false;
 
   reloc_count_ = 0;
+  return true;
+}
+
+double PoseEstimatorNode::VisionBlindS(std::int64_t now_ns) const noexcept {
+  if (pending_.empty() || !vision_clock_started_ || now_ns <= last_vision_ns_) {
+    return 0.0;
+  }
+  const double elapsed_s =
+      static_cast<double>(now_ns - last_vision_ns_) / kNsPerSecond;
+  return std::isfinite(elapsed_s) && elapsed_s > 0.0 ? elapsed_s : 0.0;
+}
+
+bool PoseEstimatorNode::TrySingleCameraRelocalize(
+    const geometry::PoseObservation& obs, double time_s, const SE2d& pose,
+    std::size_t camera_index) {
+  // Never permit single-camera relocalization on single-tag observations.
+  if (obs.tag_count() < kSingleCamRelocMinTagCount) {
+    return false;
+  }
+
+  const std::uint64_t sample_ns = obs.sample_time_ns();
+  const std::int64_t now_ns = node_.now().nanos();
+  const double now_s = static_cast<double>(now_ns) / kNsPerSecond;
+
+  if (single_cam_reloc_count_ > 0 && single_cam_reloc_camera_ != camera_index) {
+    single_cam_reloc_count_ = 0;
+  }
+  single_cam_reloc_camera_ = camera_index;
+
+  for (std::size_t i = 0; i < single_cam_reloc_count_; ++i) {
+    if (sample_ns <= single_cam_reloc_[i].sample_time_ns) {
+      return false;
+    }
+  }
+
+  // Drop candidates older than the sliding consistency window without clearing
+  // fresher candidates that still fall inside the window.
+  std::size_t expired = 0;
+  while (expired < single_cam_reloc_count_) {
+    const RelocalizationCandidate& cand = single_cam_reloc_[expired];
+    const double capture_span_s =
+        static_cast<double>(sample_ns - cand.sample_time_ns) / kNsPerSecond;
+    if (capture_span_s > kSingleCamRelocWindowS ||
+        now_s - cand.arrival_s > kSingleCamRelocWindowS) {
+      ++expired;
+    } else {
+      break;
+    }
+  }
+  if (expired > 0) {
+    for (std::size_t i = expired; i < single_cam_reloc_count_; ++i) {
+      single_cam_reloc_[i - expired] = single_cam_reloc_[i];
+    }
+    single_cam_reloc_count_ -= expired;
+  }
+
+  const SE2d odometry = ekf_.OdometryAt(time_s);
+  const double max_spread_m =
+      std::min(kSingleCamRelocMaxSpreadM, max_innovation_m_);
+  const double max_yaw_spread_rad =
+      std::min(kSingleCamRelocMaxYawSpreadRad, max_yaw_innovation_rad_);
+  for (std::size_t i = 0; i < single_cam_reloc_count_; ++i) {
+    const SE2d moved = single_cam_reloc_[i].pose *
+                       single_cam_reloc_[i].odometry.inverse() * odometry;
+    const double dist_m = (pose.translation() - moved.translation()).norm();
+    const double yaw_delta_rad =
+        std::abs(WrapAngleRad(pose.angle() - moved.angle()));
+    if (!std::isfinite(dist_m) || !std::isfinite(yaw_delta_rad) ||
+        dist_m > max_spread_m || yaw_delta_rad > max_yaw_spread_rad) {
+      single_cam_reloc_count_ = 0;
+      break;
+    }
+  }
+
+  if (single_cam_reloc_count_ == kSingleCamRelocCount) {
+    for (std::size_t i = 1; i < kSingleCamRelocCount; ++i) {
+      single_cam_reloc_[i - 1] = single_cam_reloc_[i];
+    }
+    --single_cam_reloc_count_;
+  }
+  single_cam_reloc_[single_cam_reloc_count_++] = {sample_ns, odometry, now_s,
+                                                  pose, camera_index};
+
+  if (single_cam_reloc_count_ < kSingleCamRelocCount) {
+    return false;
+  }
+  if (consecutive_vision_rejects_ < kSingleCamRelocMinConsecutiveRejects) {
+    return false;
+  }
+  const double pos_std_m = MaxPositionStdM(ekf_.covariance());
+  const double blind_s = VisionBlindS(now_ns);
+  if (pos_std_m <= kSingleCamRelocMinPosStdM &&
+      blind_s <= kVisionBlindWarningS) {
+    return false;
+  }
+
+  single_cam_reloc_count_ = 0;
   return true;
 }
 

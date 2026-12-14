@@ -6,6 +6,12 @@ struct PoseEstimatorStatus {
   factor_graph_odometry_failure_count:uint64;
   factor_graph_observation_failure_count:uint64;
   alert_warning_factor_graph_failure:bool;
+  alert_warning_vision_blind:bool;
+  alert_warning_odometry_fault:bool;
+  consecutive_vision_rejects:uint32;
+  odometry_rejected_count:uint64;
+  vision_blind_s:double;
+  max_pos_std_m:double;
 }
 
 // Published while disabled on /pose_estimator/command/seed to re-seed the

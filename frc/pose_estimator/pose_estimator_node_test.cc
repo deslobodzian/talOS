@@ -272,6 +272,7 @@ TEST_F(PoseEstimatorCcTest, InnovationGateAndTwoCameraRelocalization) {
   sim_.step(20ms);
   EXPECT_EQ(State().observation_accepted_count(), 0u);
   EXPECT_EQ(State().observation_rejected_count(), 3u);
+  EXPECT_EQ(Status().consecutive_vision_rejects(), 3u);
 
   // Large jump (to x=10, y=5) from one camera alone cannot relocalize even with
   // 3 frames because 2 cameras are configured.
@@ -282,6 +283,7 @@ TEST_F(PoseEstimatorCcTest, InnovationGateAndTwoCameraRelocalization) {
     sim_.step(20ms);
   }
   EXPECT_NEAR(State().pose().x_m(), kInitXM, 0.1);
+  EXPECT_EQ(Status().consecutive_vision_rejects(), 6u);
 
   // Second camera confirms -> relocalization triggers immediately on 3rd
   // sample.
@@ -291,6 +293,208 @@ TEST_F(PoseEstimatorCcTest, InnovationGateAndTwoCameraRelocalization) {
   sim_.step(20ms);
   EXPECT_NEAR(State().pose().x_m(), 10.0, kPoseTolM);
   EXPECT_NEAR(State().pose().y_m(), 5.0, kPoseTolM);
+  EXPECT_EQ(Status().consecutive_vision_rejects(), 0u);
+}
+
+// REQ-CONTRACT-26: /pose_estimator/status publishes live odometry rejection
+// counts, consecutive vision rejects, vision blindness duration, EKF position
+// standard deviation, and non-latching vision-blind / odometry-fault alerts.
+TEST_F(PoseEstimatorCcTest, StatusPublishesRealTelemetryAndAlerts) {
+  SetDs(/*enabled=*/false, Alliance::kBlue);
+  sim_.step(20ms);
+
+  // Before first drivetrain sample: no alerts, zero uncertainty/blind time.
+  const auto initial_status = Status();
+  EXPECT_EQ(initial_status.odometry_rejected_count(), 0u);
+  EXPECT_EQ(initial_status.consecutive_vision_rejects(), 0u);
+  EXPECT_DOUBLE_EQ(initial_status.vision_blind_s(), 0.0);
+  EXPECT_DOUBLE_EQ(initial_status.max_pos_std_m(), 0.0);
+  EXPECT_FALSE(initial_status.alert_warning_vision_blind());
+  EXPECT_FALSE(initial_status.alert_warning_odometry_fault());
+
+  // First valid drivetrain sample seeds EKF prior covariance (1.0 m std).
+  const std::uint64_t t0 = NowNs();
+  sim_.publish(drivetrain::topics::kState, MakeDriveState(t0, 0.0));
+  sim_.step(20ms);
+  const auto seeded_status = Status();
+  EXPECT_NEAR(seeded_status.max_pos_std_m(), 1.0, 1e-3);
+  EXPECT_FALSE(seeded_status.alert_warning_odometry_fault());
+  EXPECT_FALSE(seeded_status.alert_warning_vision_blind());
+
+  // Accepted vision observation collapses position std and resets blind clock.
+  const std::uint64_t t1 = NowNs();
+  sim_.publish(drivetrain::topics::kState, MakeDriveState(t1, 0.0));
+  sim_.publish("/front_camera/state",
+               MakeObs(t1, kInitXM, kInitYM, 0.0, 0.05, 0.05, 0.02));
+  sim_.step(20ms);
+  const auto fused_status = Status();
+  EXPECT_LT(fused_status.max_pos_std_m(), 0.1);
+  EXPECT_DOUBLE_EQ(fused_status.vision_blind_s(), 0.0);
+  EXPECT_EQ(fused_status.consecutive_vision_rejects(), 0u);
+  EXPECT_FALSE(fused_status.alert_warning_vision_blind());
+
+  // Implausible odometry jump increments odometry_rejected_count and raises
+  // alert_warning_odometry_fault for that tick; next valid sample clears it.
+  sim_.publish(drivetrain::topics::kState, MakeDriveState(NowNs(), 50.0));
+  sim_.step(20ms);
+  const auto odom_fault_status = Status();
+  EXPECT_EQ(odom_fault_status.odometry_rejected_count(), 1u);
+  EXPECT_TRUE(odom_fault_status.alert_warning_odometry_fault());
+
+  sim_.publish(drivetrain::topics::kState, MakeDriveState(NowNs(), 50.02));
+  sim_.step(20ms);
+  const auto odom_recovered_status = Status();
+  EXPECT_EQ(odom_recovered_status.odometry_rejected_count(), 1u);
+  EXPECT_FALSE(odom_recovered_status.alert_warning_odometry_fault());
+
+  // Drivetrain silence past drivetrain_timeout_us raises odometry fault; fresh
+  // state clears it.
+  sim_.step(120ms);
+  EXPECT_TRUE(Status().alert_warning_odometry_fault());
+  sim_.publish(drivetrain::topics::kState, MakeDriveState(NowNs(), 50.04));
+  sim_.step(20ms);
+  EXPECT_FALSE(Status().alert_warning_odometry_fault());
+
+  // Drive without vision past kVisionBlindWarningS (5.0 s) -> raises
+  // alert_warning_vision_blind and grows vision_blind_s.
+  double dist_m = 50.04;
+  for (int i = 0; i < 260; ++i) {
+    dist_m += 0.001;
+    sim_.publish(drivetrain::topics::kState, MakeDriveState(NowNs(), dist_m));
+    sim_.step(20ms);
+  }
+  const auto blind_status = Status();
+  EXPECT_GT(blind_status.vision_blind_s(), kVisionBlindWarningS);
+  EXPECT_TRUE(blind_status.alert_warning_vision_blind());
+
+  // Next accepted vision observation clears alert_warning_vision_blind
+  // immediately (never latched).
+  const std::uint64_t t_vis = NowNs();
+  sim_.publish(drivetrain::topics::kState, MakeDriveState(t_vis, dist_m));
+  sim_.publish("/front_camera/state",
+               MakeObs(t_vis, State().pose().x_m(), State().pose().y_m(), 0.0));
+  sim_.step(20ms);
+  const auto vis_recovered = Status();
+  EXPECT_DOUBLE_EQ(vis_recovered.vision_blind_s(), 0.0);
+  EXPECT_FALSE(vis_recovered.alert_warning_vision_blind());
+}
+
+// REQ-CONTRACT-26: single-camera multi-tag relocalization breaks the
+// innovation-gate deadlock only when consecutive_vision_rejects >= 15,
+// vision_blind_s > 5.0 s (or high EKF uncertainty), tag_count >= 2, and >= 5
+// tightly consistent observations arrive from one camera; single-tag or noisy
+// multi-tag frames never relocalize.
+TEST_F(PoseEstimatorCcTest, SingleCameraMultiTagRelocalizationWhenBlind) {
+  SetDs(/*enabled=*/false, Alliance::kBlue);
+  sim_.step(20ms);
+  const std::uint64_t t0 = NowNs();
+  sim_.publish(drivetrain::topics::kState, MakeDriveState(t0, 0.0));
+  // Fuse a tight observation at seed pose so EKF position std drops << 0.5 m.
+  sim_.publish("/front_camera/state",
+               MakeObs(t0, kInitXM, kInitYM, 0.0, 0.05, 0.05, 0.02, 2));
+  sim_.step(20ms);
+  ASSERT_TRUE(State().localized());
+  ASSERT_LT(Status().max_pos_std_m(), kSingleCamRelocMinPosStdM);
+
+  // While vision_blind_s <= 5.0 s and max_pos_std_m <= 0.5 m, even 20
+  // consistent single-camera multi-tag observations must NOT relocalize.
+  for (int i = 0; i < 20; ++i) {
+    const std::uint64_t t = NowNs();
+    sim_.publish(drivetrain::topics::kState, MakeDriveState(t, 0.0));
+    sim_.publish("/front_camera/state",
+                 MakeObs(t, 10.0, 5.0, 0.0, 0.05, 0.05, 0.02, 2));
+    sim_.step(20ms);
+  }
+  EXPECT_NEAR(State().pose().x_m(), kInitXM, 0.1);
+  EXPECT_EQ(Status().consecutive_vision_rejects(), 20u);
+
+  // Advance past kVisionBlindWarningS (5.0 s) with odometry only.
+  for (int i = 0; i < 250; ++i) {
+    sim_.publish(drivetrain::topics::kState, MakeDriveState(NowNs(), 0.0));
+    sim_.step(20ms);
+  }
+  ASSERT_GT(Status().vision_blind_s(), kVisionBlindWarningS);
+  ASSERT_TRUE(Status().alert_warning_vision_blind());
+
+  // Single-tag (tag_count == 1) consistent observations must NEVER relocalize.
+  for (int i = 0; i < 10; ++i) {
+    const std::uint64_t t = NowNs();
+    sim_.publish(drivetrain::topics::kState, MakeDriveState(t, 0.0));
+    sim_.publish("/front_camera/state",
+                 MakeObs(t, 10.0, 5.0, 0.0, 0.05, 0.05, 0.02, 1));
+    sim_.step(20ms);
+  }
+  EXPECT_NEAR(State().pose().x_m(), kInitXM, 0.1);
+  EXPECT_EQ(Status().consecutive_vision_rejects(), 30u);
+
+  // Noisy multi-tag observations (1.0 m spread > 0.25 m) must NOT relocalize.
+  for (int i = 0; i < 6; ++i) {
+    const std::uint64_t t = NowNs();
+    const double x_m = (i % 2 == 0) ? 10.0 : 11.0;
+    sim_.publish(drivetrain::topics::kState, MakeDriveState(t, 0.0));
+    sim_.publish("/front_camera/state",
+                 MakeObs(t, x_m, 5.0, 0.0, 0.05, 0.05, 0.02, 2));
+    sim_.step(20ms);
+  }
+  EXPECT_NEAR(State().pose().x_m(), kInitXM, 0.1);
+
+  // Four tightly consistent multi-tag observations: still short of 5.
+  for (int i = 0; i < 4; ++i) {
+    const std::uint64_t t = NowNs();
+    sim_.publish(drivetrain::topics::kState, MakeDriveState(t, 0.0));
+    sim_.publish("/front_camera/state",
+                 MakeObs(t, 10.0, 5.0, 0.0, 0.05, 0.05, 0.02, 2));
+    sim_.step(20ms);
+  }
+  EXPECT_NEAR(State().pose().x_m(), kInitXM, 0.1);
+
+  // Fifth tightly consistent multi-tag observation relocalizes safely!
+  const std::uint64_t t_reloc = NowNs();
+  sim_.publish(drivetrain::topics::kState, MakeDriveState(t_reloc, 0.0));
+  sim_.publish("/front_camera/state",
+               MakeObs(t_reloc, 10.0, 5.0, 0.0, 0.05, 0.05, 0.02, 2));
+  sim_.step(20ms);
+  EXPECT_NEAR(State().pose().x_m(), 10.0, kPoseTolM);
+  EXPECT_NEAR(State().pose().y_m(), 5.0, kPoseTolM);
+  EXPECT_EQ(Status().consecutive_vision_rejects(), 0u);
+  EXPECT_DOUBLE_EQ(Status().vision_blind_s(), 0.0);
+  EXPECT_FALSE(Status().alert_warning_vision_blind());
+}
+
+// REQ-CONTRACT-26: when EKF position uncertainty exceeds
+// kSingleCamRelocMinPosStdM (e.g., fresh 1.0 m startup prior), single-camera
+// multi-tag relocalization unlocks once consecutive_vision_rejects >= 15 and
+// >= 5 consistent multi-tag frames arrive without waiting 5 s.
+TEST_F(PoseEstimatorCcTest,
+       SingleCameraMultiTagRelocalizationWhenUncertaintyHigh) {
+  SetDs(/*enabled=*/false, Alliance::kBlue);
+  sim_.step(20ms);
+  sim_.publish(drivetrain::topics::kState, MakeDriveState(NowNs(), 0.0));
+  sim_.step(20ms);
+  ASSERT_TRUE(State().localized());
+  ASSERT_GT(Status().max_pos_std_m(), kSingleCamRelocMinPosStdM);
+
+  // First 15 frames build consecutive_vision_rejects to 15 (still rejected).
+  for (std::uint32_t i = 0; i < kSingleCamRelocMinConsecutiveRejects; ++i) {
+    const std::uint64_t t = NowNs();
+    sim_.publish(drivetrain::topics::kState, MakeDriveState(t, 0.0));
+    sim_.publish("/front_camera/state",
+                 MakeObs(t, 10.0, 5.0, 0.0, 0.05, 0.05, 0.02, 2));
+    sim_.step(20ms);
+  }
+  EXPECT_NEAR(State().pose().x_m(), kInitXM, 0.1);
+  EXPECT_EQ(Status().consecutive_vision_rejects(),
+            kSingleCamRelocMinConsecutiveRejects);
+
+  // Next tightly consistent multi-tag frame triggers single-camera reloc.
+  const std::uint64_t t_reloc = NowNs();
+  sim_.publish(drivetrain::topics::kState, MakeDriveState(t_reloc, 0.0));
+  sim_.publish("/front_camera/state",
+               MakeObs(t_reloc, 10.0, 5.0, 0.0, 0.05, 0.05, 0.02, 2));
+  sim_.step(20ms);
+  EXPECT_NEAR(State().pose().x_m(), 10.0, kPoseTolM);
+  EXPECT_NEAR(State().pose().y_m(), 5.0, kPoseTolM);
+  EXPECT_EQ(Status().consecutive_vision_rejects(), 0u);
 }
 
 // REQ-CONTRACT-18: bad backend or missing [field] throws at construction.

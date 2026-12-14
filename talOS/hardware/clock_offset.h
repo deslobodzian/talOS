@@ -159,6 +159,9 @@ class ClockOffsetEstimator {
   // boot, or from an unseen boot without `answers_probe` while one is
   // current.
   std::uint64_t ignored_count() const { return ignored_; }
+  // Two-way probe exchanges discarded because their round-trip time exceeded
+  // kExchangeLifetimeUs (1 s). Cumulative across boots.
+  std::uint64_t rtt_rejected_count() const { return rtt_rejected_; }
 
  private:
   struct Exchange {
@@ -201,6 +204,7 @@ class ClockOffsetEstimator {
   std::uint64_t spread_us_{0};
   std::uint64_t resets_{0};
   std::uint64_t ignored_{0};
+  std::uint64_t rtt_rejected_{0};
   bool exchange_valid_{false};
   std::int64_t bounded_offset_us_{};
   std::uint64_t uncertainty_us_{};

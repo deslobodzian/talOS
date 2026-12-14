@@ -67,7 +67,10 @@ std::chrono::milliseconds RestartSchedule::Schedule(
     starts_.pop_front();
   }
   const int recent = static_cast<int>(starts_.size());
-  quarantined_ = !critical_ && recent > 0 && recent >= limits.max_restarts;
+  const bool budget_exhausted =
+      limits.max_restarts > 0 && recent >= limits.max_restarts;
+  quarantined_ = !critical_ && budget_exhausted;
+  crash_loop_ = critical_ && budget_exhausted;
   pending_ = true;
   const SupervisionTime base =
       quarantined_ ? AddClamped(starts_.front(), limits.window) : now;
@@ -86,6 +89,7 @@ void RestartSchedule::Started(SupervisionTime now) {
 void RestartSchedule::Cancel() {
   pending_ = false;
   quarantined_ = false;
+  crash_loop_ = false;
 }
 
 void ShowRestart(NodeProcessInfo& proc, const RestartSchedule& restart) {
@@ -111,6 +115,12 @@ void RunLiveness::Begin(SupervisionTime spawned) {
   constructed_ = false;
   last_heartbeat_ = 0;
   last_dispatch_ = 0;
+}
+
+void RunLiveness::DeferLiveness(SupervisionTime now) {
+  progress_changed_at_ = std::max(progress_changed_at_, now);
+  heartbeat_changed_at_ = std::max(heartbeat_changed_at_, now);
+  looked_at_ = std::max(looked_at_, now);
 }
 
 SupervisionTime RunLiveness::NextLook(const LivenessLimits& limits) const {

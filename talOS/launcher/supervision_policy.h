@@ -93,6 +93,13 @@ class RestartSchedule {
                                      const RestartLimits& limits);
   bool pending() const { return pending_; }
   bool quarantined() const { return quarantined_; }
+  // True for a critical member whose rapid restarts within the rolling window
+  // reached limits.max_restarts: the member stays restartable (!quarantined())
+  // on capped backoff, while crash_loop() surfaces the condition for warnings
+  // and manifest/diagnostics. Cleared once starts age out of the window or on
+  // Cancel().
+  bool crash_loop() const { return crash_loop_; }
+  int recent_restarts() const { return static_cast<int>(starts_.size()); }
   SupervisionTime due_at() const { return at_; }
   bool Due(SupervisionTime now) const { return pending_ && now >= at_; }
   // The pending start is attempted at `now`: it counts against the window
@@ -106,6 +113,7 @@ class RestartSchedule {
   bool last_exit_clean_{false};
   bool pending_{false};
   bool quarantined_{false};
+  bool crash_loop_{false};
   SupervisionTime at_{};
   std::deque<SupervisionTime> starts_;
 };
@@ -183,6 +191,11 @@ class RunLiveness {
   // last seen, whichever is later), and, unless the last look found the row
   // done constructing, the construction deadline. A deadline the last look
   // was already judged at or after does not count: it was decided there.
+  // Holds liveness/stall deadlines at `now` when the launcher cannot attach to
+  // the node registry: prevents missing-registry passes from killing healthy
+  // runs as heartbeat_missing and gives runs a full heartbeat_timeout window
+  // once the registry attaches, while keeping NextLook() on its normal cadence.
+  void DeferLiveness(SupervisionTime now);
   SupervisionTime NextLook(const LivenessLimits& limits) const;
   SupervisionTime progress_changed_at() const { return progress_changed_at_; }
   SupervisionTime heartbeat_changed_at() const { return heartbeat_changed_at_; }

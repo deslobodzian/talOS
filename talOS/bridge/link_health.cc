@@ -28,7 +28,7 @@ constexpr uint32_t kLogSendFailed = 2;
 // 8-byte alignment (talos::kMessageAlignment). ipc::Publisher lays the slot out
 // at alignof(Message), so the two agree only while this holds.
 static_assert(alignof(bridge::BridgeStatus) == 8);
-static_assert(sizeof(bridge::BridgeStatus) == 304,
+static_assert(sizeof(bridge::BridgeStatus) == 312,
               "BridgeStatus size changed; update docs/DATA_FLOW.md");
 // Each actuator-owning subsystem owns at least one such device.
 static_assert(kMaxMotors + kMaxDigitalOutputs + kMaxPwmOutputs + kMaxLeds <=
@@ -151,6 +151,9 @@ bridge::BridgeStatus HardwareNode::Status(uint64_t now_us) const {
       now_us - *s.last_version_mismatch_us_ <= s.config_.command_timeout_us;
   const uint16_t mismatched_protocol_version =
       protocol_mismatch ? s.mismatched_protocol_version_ : uint16_t{0};
+  const bool clock_offset_valid =
+      s.clock_.converged() && s.clock_.accuracy_valid();
+  const bool clock_unsynced = state_fresh && !clock_offset_valid;
   const HealthSample& health = s.latest_state_.health;
   const protocol::UdpStats& udp = s.peer_.stats();
   bridge::BridgeStatus status{
@@ -177,7 +180,7 @@ bridge::BridgeStatus HardwareNode::Status(uint64_t now_us) const {
       s.clock_.resets_count(),
       s.clock_.ignored_count(),
       static_cast<uint32_t>(s.clock_.window_count()),
-      s.clock_.converged() && s.clock_.accuracy_valid(),
+      clock_offset_valid,
       health.valid,
       /*alert_error_hardware_fault=*/hardware_fault,
       /*alert_error_config_refused_enabled=*/config_refused_enabled,
@@ -205,6 +208,7 @@ bridge::BridgeStatus HardwareNode::Status(uint64_t now_us) const {
       udp.sequence_gaps,
       udp.decode_failures,
       udp.send_would_block,
+      /*alert_error_clock_unsynced=*/clock_unsynced,
   };
   s.can_buses_.Fill(status);
   return status;

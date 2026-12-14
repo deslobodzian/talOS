@@ -577,5 +577,105 @@ TEST(SupervisionPolicy, ExtremeTimeoutArgumentsDoNotOverflow) {
   EXPECT_GT(run.NextLook(extreme), late);
 }
 
+// REQ-SAFE-29: a critical member that rapidly restarts past max_restarts stays
+// restartable (!quarantined()) while exposing crash_loop() = true until starts
+// age out of the rolling window or Cancel() is called; non-critical members
+// enter quarantined() instead of crash_loop().
+TEST(SupervisionPolicy,
+     CriticalCrashLoopTracksExplicitStateWithoutQuarantining) {
+  const RestartLimits limits = SessionRestartLimits(kDefaultMaxRestarts);
+  RestartSchedule critical{/*critical=*/true};
+  SupervisionTime now = kT0;
+
+  EXPECT_FALSE(critical.crash_loop());
+  EXPECT_EQ(critical.recent_restarts(), 0);
+
+  // First kDefaultMaxRestarts restarts stay below the crash-loop threshold.
+  for (int i = 0; i < kDefaultMaxRestarts; ++i) {
+    critical.RunEnded(/*clean=*/false);
+    critical.Schedule(now, limits);
+    EXPECT_FALSE(critical.quarantined());
+    EXPECT_FALSE(critical.crash_loop());
+    now = critical.due_at();
+    critical.Started(now);
+  }
+  EXPECT_EQ(critical.recent_restarts(), kDefaultMaxRestarts);
+
+  // The next rapid crash reaches limits.max_restarts -> enters crash_loop(),
+  // stays restartable (!quarantined()), and keeps crash_loop() across Started.
+  critical.RunEnded(/*clean=*/false);
+  const milliseconds delay = critical.Schedule(now, limits);
+  EXPECT_FALSE(critical.quarantined());
+  EXPECT_TRUE(critical.crash_loop());
+  EXPECT_EQ(delay, kRestartMaxBackoff);
+  now = critical.due_at();
+  critical.Started(now);
+  EXPECT_TRUE(critical.crash_loop());
+
+  // Once the member survives past the rolling window, the next Schedule prunes
+  // expired starts and clears crash_loop().
+  critical.RunEnded(/*clean=*/false);
+  critical.Schedule(now + limits.window, limits);
+  EXPECT_FALSE(critical.quarantined());
+  EXPECT_FALSE(critical.crash_loop());
+  EXPECT_EQ(critical.recent_restarts(), 0);
+
+  // Cancel() clears crash_loop() as well.
+  RestartSchedule cancelling{/*critical=*/true};
+  const RestartLimits tight = SessionRestartLimits(1);
+  cancelling.RunEnded(/*clean=*/false);
+  cancelling.Schedule(kT0, tight);
+  cancelling.Started(cancelling.due_at());
+  cancelling.RunEnded(/*clean=*/false);
+  cancelling.Schedule(cancelling.due_at() + 10ms, tight);
+  ASSERT_TRUE(cancelling.crash_loop());
+  cancelling.Cancel();
+  EXPECT_FALSE(cancelling.crash_loop());
+  EXPECT_FALSE(cancelling.pending());
+
+  // Non-critical members quarantine rather than setting crash_loop().
+  RestartSchedule non_critical{/*critical=*/false};
+  non_critical.RunEnded(/*clean=*/false);
+  non_critical.Schedule(kT0, tight);
+  non_critical.Started(non_critical.due_at());
+  non_critical.RunEnded(/*clean=*/false);
+  non_critical.Schedule(non_critical.due_at() + 10ms, tight);
+  EXPECT_TRUE(non_critical.quarantined());
+  EXPECT_FALSE(non_critical.crash_loop());
+}
+
+// REQ-OPS-05: DeferLiveness holds stall/heartbeat-missing enforcement while the
+// launcher is unattached to the registry and gives runs a full
+// heartbeat_timeout window after reattach without spinning NextLook().
+TEST(SupervisionPolicy, DeferLivenessHoldsStallEnforcementAcrossOutage) {
+  const LivenessLimits limits = SessionLivenessLimits();
+  ASSERT_EQ(limits.startup_grace, 5s);
+  ASSERT_EQ(limits.heartbeat_timeout, 500ms);
+  const auto look = LivenessLookInterval(limits);
+
+  RunLiveness run;
+  run.Begin(kT0);
+  SupervisionTime now = kT0;
+  // Simulate 10 s (> startup_grace and > heartbeat_timeout) with no registry.
+  for (int step = 0; step < 80; ++step) {
+    now += look;
+    run.DeferLiveness(now);
+    const SupervisionTime next = run.NextLook(limits);
+    EXPECT_GT(next, now) << At(now);
+    EXPECT_LE(next - now, look) << At(now);
+  }
+  const SupervisionTime reattached_at = now;
+  ASSERT_GE(reattached_at - kT0, 10s);
+
+  // Immediately upon reattach, an unregistered or unchanged row must NOT be
+  // killed before a full heartbeat_timeout elapses after reattached_at.
+  const RowObservation none{};
+  EXPECT_EQ(run.Judge(none, reattached_at, limits), std::string_view{});
+  EXPECT_EQ(run.Judge(none, reattached_at + 500ms - 1ns, limits),
+            std::string_view{});
+  EXPECT_EQ(run.Judge(none, reattached_at + 500ms, limits),
+            kRunHeartbeatMissing);
+}
+
 }  // namespace
 }  // namespace talos::launcher

@@ -28,6 +28,10 @@
 namespace talos::launcher {
 namespace {
 
+// Minimum interval between repeated registry-attach error logs while the
+// launcher is waiting for the node registry to become attachable.
+constexpr std::chrono::seconds kRegistryErrorLogInterval{5};
+
 // Whether any non-observer member other than `self` is still live -- running
 // or awaiting a restart -- without having exited 0. A clean exit's restart
 // that falls due when none is would only rerun a roster whose every member has
@@ -157,6 +161,8 @@ void Launcher::Supervise(SessionManifest& manifest,
   auto bridge_stop_deadline = std::chrono::steady_clock::time_point::max();
   auto shutdown_deadline = std::chrono::steady_clock::time_point::max();
   std::optional<introspect::RegistryMapping> registry;
+  bool registry_attach_failed = false;
+  auto last_registry_error_log = SupervisionTime::min();
   std::vector<SupervisionTime> member_next_looks;
   std::vector<SupervisionTime> pending_restarts;
   member_next_looks.reserve(procs.size());
@@ -214,11 +220,35 @@ void Launcher::Supervise(SessionManifest& manifest,
     if (!registry) {
       try {
         registry.emplace(introspect::kRegistryPath, true);
-      } catch (const std::runtime_error&) {
+        if (registry_attach_failed) {
+          registry_attach_failed = false;
+          ConsoleLine(std::cerr)
+              << "[launcher] reattached to node registry; resuming liveness "
+                 "supervision\n";
+          const auto attached_at = options_.supervision_clock();
+          for (std::size_t i = 0; i < procs.size(); ++i) {
+            if (procs[i].pid > 0 && !procs[i].exited &&
+                !launches[i].heartbeat_killed) {
+              launches[i].liveness.DeferLiveness(attached_at);
+            }
+          }
+        }
+      } catch (const std::runtime_error& e) {
         // Run prepared it before any node started (PrepareRegistry); this
         // read-only attach never creates it. Left empty, the next pass
-        // retries the attach.
+        // retries the attach while stall-SIGKILL enforcement is held.
         registry.reset();
+        const bool first_failure = !registry_attach_failed;
+        registry_attach_failed = true;
+        if (first_failure ||
+            now - last_registry_error_log >= kRegistryErrorLogInterval) {
+          last_registry_error_log = now;
+          ConsoleLine(std::cerr)
+              << "[launcher] error: cannot attach to node registry ("
+              << e.what()
+              << "); holding stall-SIGKILL enforcement until registry "
+                 "attaches\n";
+        }
       }
     }
     for (std::size_t i = 0; i < procs.size(); ++i) {
@@ -226,9 +256,15 @@ void Launcher::Supervise(SessionManifest& manifest,
       auto& launch = launches[i];
       if (proc.pid <= 0 || proc.exited) continue;
       if (!stopping && !launch.heartbeat_killed) {
-        if (WatchRun(i, proc, launch, registry ? &*registry : nullptr,
-                     status_observer)) {
-          manifest_changed = true;
+        if (registry) {
+          if (WatchRun(i, proc, launch, &*registry, status_observer)) {
+            manifest_changed = true;
+          }
+        } else {
+          // Never SIGKILL supervised nodes as heartbeat_missing just because
+          // the launcher itself failed to attach to the registry.
+          CheckBridgeProtocol(proc, launch, status_observer);
+          launch.liveness.DeferLiveness(now);
         }
       }
       int status = 0;
@@ -281,10 +317,21 @@ void Launcher::Supervise(SessionManifest& manifest,
       if (!launch.endpoints_stopped &&
           ShouldRestartNode(clean, launch.restart.critical(),
                             restart_limits_.max_restarts, stop_arrived())) {
+        const bool was_crash_loop = launch.restart.crash_loop();
         const auto delay = ScheduleRestart(proc, launch, now);
+        if (launch.restart.crash_loop() && !was_crash_loop) {
+          ConsoleLine(std::cerr)
+              << "[launcher] warning: critical member " << proc.name
+              << " entered crash loop (" << launch.restart.recent_restarts()
+              << " restarts in window); keeping it restartable on backoff\n";
+        }
         ConsoleLine(std::cout)
             << "[launcher] " << proc.name << " exited (" << ExitReason(status)
-            << "); " << (proc.quarantined ? "quarantined; retry" : "restart")
+            << "); "
+            << (proc.quarantined
+                    ? "quarantined; retry"
+                    : (launch.restart.crash_loop() ? "crash_loop; restart"
+                                                   : "restart"))
             << " " << proc.restart_count + 1 << " in " << delay.count()
             << " ms\n";
         continue;

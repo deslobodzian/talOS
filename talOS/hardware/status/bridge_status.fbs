@@ -115,6 +115,10 @@ struct CanBusStatus {
 //   changed configuration pushed while the robot is enabled). Clears on a kOk
 //   acknowledgement, a new gateway boot, a different refusal reason, or a
 //   stale/lost link.
+// - alert_error_clock_unsynced: the link is fresh (StateFresh) and
+//   clock_offset_valid is false. False before the first accepted State and
+//   while alert_error_link_lost already covers disconnect. Clears as soon as
+//   clock_offset_valid becomes true or the link goes stale.
 // - alert_warning_owner_timed_out: timed_out_mask is nonzero, so it raises
 //   neither at a controller transition, which times every owner out in the
 //   merge until its next request, nor at the session's start, nor for an
@@ -245,4 +249,5 @@ struct BridgeStatus {
   state_decode_failures_count:uint64;
   socket_send_would_block_count:uint64;
   can_buses:[CanBusStatus:4];
+  alert_error_clock_unsynced:bool;
 }

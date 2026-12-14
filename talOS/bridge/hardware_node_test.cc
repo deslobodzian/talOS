@@ -752,6 +752,7 @@ TEST(HardwareNodeTest, ASilentLinksClockMappingExpiresAfterOneSecond) {
   EXPECT_EQ(expired->clock_offset_uncertainty_us(), 0u);
   EXPECT_EQ(expired->clock_min_round_trip_us(), 0u);
   EXPECT_TRUE(expired->alert_error_link_lost());
+  EXPECT_FALSE(expired->alert_error_clock_unsynced());
 }
 
 // REQ-CONTRACT-04
@@ -1095,6 +1096,94 @@ TEST(HardwareNodeTest, DriverStationLoggedStateCopiedAndOversizedDropped) {
   }
   EXPECT_EQ(logged_states, 1);
   EXPECT_EQ(logged_ds, 1);
+}
+
+// REQ-OPS-20: alert_error_clock_unsynced is false before the first State and
+// while alert_error_link_lost covers disconnect, true while fresh States arrive
+// without a valid converged two-way clock offset, and clears immediately once
+// clock_offset_valid becomes true (or when the link goes stale).
+TEST(HardwareNodeTest, ClockUnsyncedAlertFollowsClockSyncAndLinkFreshness) {
+  auto cfg = talos::config::ParseRobotConfigString(kTrustToml);
+  Link link;
+  ASSERT_TRUE(link.Open(cfg));
+  HardwareNode& node = link.node.value();
+  protocol::RuntimeUdpPeer& gateway = link.gateway;
+
+  // Before first State: link_lost covers disconnect; clock_unsynced is false.
+  node.Tick(2'000'000);
+  const auto before_first = node.Status(2'000'000);
+  EXPECT_TRUE(before_first.alert_error_link_lost());
+  EXPECT_FALSE(before_first.clock_offset_valid());
+  EXPECT_FALSE(before_first.alert_error_clock_unsynced());
+
+  const auto probe = NextProbeUs(gateway);
+  ASSERT_TRUE(probe.has_value());
+  auto state = TrustState(NodeConfigId(cfg), 11, 1, 1000);
+  state.flags = 0;
+  state.clock_probe_time_us = *probe;
+  ASSERT_TRUE(InjectState(node, gateway, state, 2'005'000));
+  // Fresh State arrived, but clock has not converged yet -> clock_unsynced.
+  const auto unconverged = node.Status(2'005'000);
+  EXPECT_FALSE(unconverged.alert_error_link_lost());
+  EXPECT_FALSE(unconverged.clock_offset_valid());
+  EXPECT_TRUE(unconverged.alert_error_clock_unsynced());
+
+  // Complete exchange and converge 8 States -> clock_unsynced clears.
+  node.Tick(2'006'000);
+  for (uint64_t i = 1; i < 8; ++i) {
+    state.sample_time_us = 1000 + i * 1000;
+    state.clock_probe_time_us = 0;
+    ASSERT_TRUE(InjectState(node, gateway, state, 2'006'000 + i * 1000));
+  }
+  const auto synced = node.Status(2'013'000);
+  EXPECT_FALSE(synced.alert_error_link_lost());
+  EXPECT_TRUE(synced.clock_offset_valid());
+  EXPECT_FALSE(synced.alert_error_clock_unsynced());
+
+  // Keep streaming fresh States past kExchangeLifetimeUs (1 s) without echoing
+  // probes: link stays fresh, exchange expires -> clock_unsynced raises.
+  uint64_t bridge_us = 2'013'000;
+  uint64_t sample_us = 8'000;
+  constexpr uint64_t kStepUs = 20'000;
+  while (bridge_us <= 2'006'000 + ClockOffsetEstimator::kExchangeLifetimeUs) {
+    bridge_us += kStepUs;
+    sample_us += kStepUs;
+    state.sample_time_us = sample_us;
+    state.clock_probe_time_us = 0;
+    ASSERT_TRUE(InjectState(node, gateway, state, bridge_us));
+    node.Tick(bridge_us);
+  }
+  const auto expired_fresh = node.Status(bridge_us);
+  EXPECT_FALSE(expired_fresh.alert_error_link_lost());
+  EXPECT_FALSE(expired_fresh.clock_offset_valid());
+  EXPECT_TRUE(expired_fresh.alert_error_clock_unsynced());
+
+  // Drain the latest probe and echo it -> clock_unsynced clears immediately.
+  std::optional<uint64_t> latest_probe;
+  while (const auto p = NextProbeUs(gateway)) {
+    latest_probe = p;
+  }
+  ASSERT_TRUE(latest_probe.has_value());
+  bridge_us += 5'000;
+  sample_us += 5'000;
+  state.sample_time_us = sample_us;
+  state.clock_probe_time_us = *latest_probe;
+  ASSERT_TRUE(InjectState(node, gateway, state, bridge_us));
+  bridge_us += 1'000;
+  node.Tick(bridge_us);
+  const auto resynced = node.Status(bridge_us);
+  EXPECT_TRUE(resynced.clock_offset_valid());
+  EXPECT_FALSE(resynced.alert_error_clock_unsynced());
+
+  // Link goes silent past command_timeout_us -> link_lost takes over,
+  // clock_unsynced stays false even once the exchange expires.
+  const uint64_t stale_us =
+      bridge_us + ClockOffsetEstimator::kExchangeLifetimeUs + kStepUs;
+  node.Tick(stale_us);
+  const auto stale = node.Status(stale_us);
+  EXPECT_TRUE(stale.alert_error_link_lost());
+  EXPECT_FALSE(stale.clock_offset_valid());
+  EXPECT_FALSE(stale.alert_error_clock_unsynced());
 }
 
 }  // namespace

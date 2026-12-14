@@ -106,6 +106,7 @@ DRIVETRAIN = "drivetrain"
 # Relocalization requires sustained evidence, independent of reported confidence.
 RELOCALIZATION_COUNT = 3
 RELOCALIZATION_WINDOW_S = 0.5
+VISION_BLIND_WARNING_S = 5.0
 # A smaller observation standard deviation is no camera's real precision; in
 # the factor graph it would only make the linear system ill-conditioned.
 MIN_OBSERVATION_STD_M = 1e-4
@@ -623,29 +624,16 @@ class PoseEstimator:
             PoseSeed, topics.SEED, optional=True,
             callback=self.on_pose_seed, wake=talos.Wake.AT_DRAIN)
         self.last_reported_factor_graph_failures = 0
-        self.first_ns = None  # first integrated sample; None before it
-        self.latest_ns = 0
-        self.accepted = 0
-        self.rejected = 0
-        self.odometry_rejected_count = 0
-        self.odometry_integrated_count = 0
-        # The newest drivetrain state integrate() found usable, held across
-        # unusable ones; None before the first and after a rejected one.
-        # update()'s validity and velocity come from it.
-        self.drive_sample = None
-        # Whether the last published estimate had valid=True, and whether a
-        # newly integrated sample since then jumped past drivetrain_timeout_ns
-        # (past signal_anchor.h's kDefaultMaxBridgedGapNs, where gap travel was dropped).
-        self.last_valid = False
-        self.gap_invalidated = False
-        self.checked_ns = 0
-        # Accepted drivetrain samples (sample_time_ns, yaw, positions) since
-        # the last start or reset, back to the newest one at least one
-        # update period older than the newest: what a new sample's
-        # plausibility is judged against.
+        self.last_reported_odometry_rejected_count = 0
+        self.first_ns, self.latest_ns, self.last_vision_s = None, 0, None
+        self.accepted, self.rejected, self.consecutive_vision_rejects = 0, 0, 0
+        self.odometry_rejected_count, self.odometry_integrated_count = 0, 0
+        # Held usable drivetrain state, validity, and gap-invalidation state.
+        self.drive_sample, self.last_valid = None, False
+        self.gap_invalidated, self.checked_ns = False, 0
+        # Accepted drivetrain samples over >= one update period for plausibility.
         self.update_period_ns = round(node.period * _NS)
-        self.reference = collections.deque()
-        self.relocalization_candidates = []
+        self.reference, self.relocalization_candidates = collections.deque(), []
         self.localized = False
         # The startup seed: open to the Driver Station until its first
         # enabled view; trusted for seed_alliance once a disabled view
@@ -697,9 +685,7 @@ class PoseEstimator:
         # nanoseconds: in float seconds a sample exactly the timeout old can
         # read a few ulps older.
         if self.gap_invalidated:
-            self.drive_sample = None
-            drive = None
-            self.gap_invalidated = False
+            self.drive_sample, drive, self.gap_invalidated = None, None, False
         elif (drive is not None
               and (not self.drive.fresh(self.drivetrain_timeout_s)
                    or self.node.now_ns - self.latest_ns
@@ -733,24 +719,35 @@ class PoseEstimator:
         vel = (drive.vx_mps, drive.vy_mps, drive.omega_radps) if drive else ()
         vx, vy, omega = vel if vel and all(map(math.isfinite, vel)) else (0.0, 0.0, 0.0)
         self.state.send(
-            sample_time_ns=self.latest_ns,
-            pose_x_m=pose.X(), pose_y_m=pose.Y(),
-            pose_yaw_rad=pose.rotation().radians(),
-            velocity_vx_mps=vx, velocity_vy_mps=vy, velocity_omega_radps=omega,
-            valid=valid,
-            localized=self.localized,
-            observation_accepted_count=self.accepted,
+            sample_time_ns=self.latest_ns, pose_x_m=pose.X(), pose_y_m=pose.Y(),
+            pose_yaw_rad=pose.rotation().radians(), velocity_vx_mps=vx,
+            velocity_vy_mps=vy, velocity_omega_radps=omega, valid=valid,
+            localized=self.localized, observation_accepted_count=self.accepted,
             observation_rejected_count=self.rejected)
+        if self.first_ns is not None and self.last_vision_s is None:
+            self.last_vision_s = self.node.now
         odom_failures = self.backend.odometry_failure_count
         obs_failures = self.backend.observation_failure_count
         total_failures = odom_failures + obs_failures
-        alert_failure = (
-            total_failures > self.last_reported_factor_graph_failures)
+        alert_failure = total_failures > self.last_reported_factor_graph_failures
         self.last_reported_factor_graph_failures = total_failures
+        odom_rejected_now = (
+            self.odometry_rejected_count > self.last_reported_odometry_rejected_count)
+        self.last_reported_odometry_rejected_count = self.odometry_rejected_count
+        vision_blind_s = (
+            max(0.0, self.node.now - self.last_vision_s)
+            if self.pending and self.last_vision_s is not None else 0.0)
         self.status.send(
             factor_graph_odometry_failure_count=odom_failures,
             factor_graph_observation_failure_count=obs_failures,
-            alert_warning_factor_graph_failure=alert_failure)
+            alert_warning_factor_graph_failure=alert_failure,
+            alert_warning_vision_blind=(
+                bool(self.pending) and vision_blind_s > VISION_BLIND_WARNING_S),
+            alert_warning_odometry_fault=(
+                odom_rejected_now or (self.first_ns is not None and not valid)),
+            consecutive_vision_rejects=self.consecutive_vision_rejects,
+            odometry_rejected_count=self.odometry_rejected_count,
+            vision_blind_s=vision_blind_s, max_pos_std_m=0.0)
 
     def observe_driver_station(self):
         """Decides the startup seed. Missing/stale/detached DS data reads
@@ -786,7 +783,7 @@ class PoseEstimator:
         self.seed_pose, self.seed_flip, self.seed_dirty = values, flip, True
         self.seed_anchor = (self.backend.samples[-1].odometry
                             if self.first_ns is not None else None)
-        self.vision_localized = False
+        self.vision_localized, self.consecutive_vision_rejects = False, 0
         self.relocalization_candidates.clear()
 
     def apply_seed(self):
@@ -913,8 +910,11 @@ class PoseEstimator:
                 Pose2d(o.pose_x_m, o.pose_y_m, Rotation2d(o.pose_yaw_rad)),
                 (o.x_std_m, o.y_std_m, o.yaw_std_rad)):
             self.accepted += 1
+            self.consecutive_vision_rejects = 0
+            self.last_vision_s = self.node.now
         else:
             self.rejected += 1
+            self.consecutive_vision_rejects += 1
 
     def acceptable(self, o, camera):
         values = (o.pose_x_m, o.pose_y_m, o.pose_yaw_rad,

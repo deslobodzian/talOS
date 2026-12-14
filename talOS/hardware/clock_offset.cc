@@ -152,7 +152,10 @@ void ClockOffsetEstimator::ObserveExchange(std::uint64_t boot_id,
                                            std::uint64_t t4) {
   if (!boots_.current(boot_id) || t1 == 0 || t4 < t1) return;
   const auto rtt = t4 - t1;
-  if (rtt > kExchangeLifetimeUs) return;
+  if (rtt > kExchangeLifetimeUs) {
+    ++rtt_rejected_;
+    return;
+  }
   exchanges_[next_exchange_] = {
       .offset_us = static_cast<std::int64_t>((t1 + rtt / 2) - t2),
       .round_trip_us = rtt,

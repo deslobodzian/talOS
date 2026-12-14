@@ -23,7 +23,7 @@
 
 namespace {
 
-static_assert(sizeof(pose_estimator::PoseEstimatorStatus) == 24,
+static_assert(sizeof(pose_estimator::PoseEstimatorStatus) == 48,
               "PoseEstimatorStatus wire layout changed");
 
 using namespace std::chrono_literals;
