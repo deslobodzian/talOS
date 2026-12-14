@@ -147,6 +147,12 @@ py_test(
     deps = [":testing"],
 )
 
+py_library(
+    name = "talos_test_support",
+    testonly = True,
+    srcs = ["talos_test_support.py"],
+)
+
 py_test(
     name = "talos_test",
     size = "small",
@@ -162,9 +168,44 @@ py_test(
         "no_tsan",
     ],
     deps = [
+        ":talos_test_support",
         ":test_messages_py",
         ":testing",
         "@rules_python//python/runfiles",
+    ],
+)
+
+py_test(
+    name = "talos_devices_test",
+    size = "small",
+    srcs = ["talos_devices_test.py"],
+    legacy_create_init = False,
+    # ctypes cannot initialize sanitizer runtimes inside the Python host.
+    tags = [
+        "no_asan",
+        "no_tsan",
+    ],
+    deps = [
+        ":talos_test_support",
+        ":test_messages_py",
+        ":testing",
+    ],
+)
+
+py_test(
+    name = "talos_targets_test",
+    size = "small",
+    srcs = ["talos_targets_test.py"],
+    legacy_create_init = False,
+    # ctypes cannot initialize sanitizer runtimes inside the Python host.
+    tags = [
+        "no_asan",
+        "no_tsan",
+    ],
+    deps = [
+        ":talos_test_support",
+        ":test_messages_py",
+        ":testing",
     ],
 )
 

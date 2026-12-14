@@ -244,8 +244,16 @@ py_binary(
     deps = [":bundle_elf"],
 )
 
-# Over 5 s on 4-vCPU CI (6.5 s), integration lane: executes bundle_builder.py,
-# workspace_status.sh, and real git subprocesses across temporary repositories.
+py_library(
+    name = "bundle_builder_test_support",
+    testonly = True,
+    srcs = ["bundle_builder_test_support.py"],
+    visibility = ["//visibility:private"],
+    deps = ["@rules_python//python/runfiles"],
+)
+
+# Integration lane: executes bundle_builder.py, workspace_status.sh,
+# deploy.sh, and real git subprocesses across temporary repositories.
 py_test(
     name = "bundle_builder_test",
     size = "small",
@@ -259,7 +267,44 @@ py_test(
     ],
     legacy_create_init = False,
     tags = ["integration"],
-    deps = ["@rules_python//python/runfiles"],
+    deps = [
+        ":bundle_builder_test_support",
+        "@rules_python//python/runfiles",
+    ],
+)
+
+# Integration lane: executes bundle_builder.py subprocesses across temporary
+# directories to verify Python runtime staging, wheel stripping, and ELF
+# libpython stripping.
+py_test(
+    name = "bundle_builder_python_runtime_test",
+    size = "small",
+    srcs = ["bundle_builder_python_runtime_test.py"],
+    data = [
+        "bundle_builder.py",
+        "bundle_elf.py",
+    ],
+    legacy_create_init = False,
+    tags = ["integration"],
+    deps = [
+        ":bundle_builder_test_support",
+        "@rules_python//python/runfiles",
+    ],
+)
+
+# Integration lane: executes tools/deploy.sh bash subprocesses across temporary
+# prefixes to verify install, run, boot-check, logs, fetch, rollback, and prune.
+py_test(
+    name = "deploy_test",
+    size = "small",
+    srcs = ["deploy_test.py"],
+    data = ["//tools:deploy.sh"],
+    legacy_create_init = False,
+    tags = ["integration"],
+    deps = [
+        ":bundle_builder_test_support",
+        "@rules_python//python/runfiles",
+    ],
 )
 
 # unit (REQ-DEV-33): talos_bundle, talos_graph_test and talos_sim refuse at

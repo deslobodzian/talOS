@@ -157,11 +157,44 @@ cc_test(
     ],
 )
 
+cc_library(
+    name = "node_api_test_support",
+    testonly = True,
+    hdrs = ["node_api_test_support.h"],
+    deps = [
+        ":node_api_testing",
+        "@googletest//:gtest",
+    ],
+)
+
 cc_test(
     name = "node_api_test",
     size = "small",
     srcs = ["node_api_test.cc"],
     deps = [
+        ":node_api_test_support",
+        ":node_api_testing",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "devices_api_test",
+    size = "small",
+    srcs = ["devices_api_test.cc"],
+    deps = [
+        ":node_api_test_support",
+        ":node_api_testing",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "mechanisms_and_actions_api_test",
+    size = "small",
+    srcs = ["mechanisms_and_actions_api_test.cc"],
+    deps = [
+        ":node_api_test_support",
         ":node_api_testing",
         "//talOS/msgs:control",
         "//talOS/schema:identity",
