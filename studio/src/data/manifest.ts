@@ -61,7 +61,9 @@ export type ManifestNode = {
   // The signal that ended the last run, else 0 (exit_code is -1 then).
   exit_signal: number;
   restart_count: number;
+  quarantined?: boolean;
   recorder_failed: boolean;
+  log_capped?: boolean;
   // The run's event log has a marked gap: it dropped records and capture
   // resumed (REQ-OPS-41); recorder_failed is set too. Absent in manifests
   // written before the launcher recorded it, which parse as false.
@@ -70,6 +72,9 @@ export type ManifestNode = {
   // A run's live endpoints differed from its --describe probe (the launcher
   // README's "Live endpoints").
   endpoint_mismatch: boolean;
+  loop_tier?: string;
+  realtime?: string;
+  realtime_refused?: string;
   // Absent when the launcher never saw a run's registry row (so nothing was
   // watched, which is not "nothing lost"), and in manifests written before
   // the launcher recorded it.
@@ -339,10 +344,16 @@ function parseNode(value: unknown, where: string): ManifestNode {
     // Absent in manifests written before the launcher recorded it.
     exit_signal: 'exit_signal' in source ? integer(source, 'exit_signal') : 0,
     restart_count: integer(source, 'restart_count'),
+    quarantined: flag(source, 'quarantined'),
     recorder_failed: flag(source, 'recorder_failed'),
+    log_capped: flag(source, 'log_capped'),
     log_gap: flag(source, 'log_gap'),
     described: flag(source, 'described'),
     endpoint_mismatch: flag(source, 'endpoint_mismatch'),
+    ...('loop_tier' in source ? {loop_tier: str(source, 'loop_tier')} : {}),
+    ...('realtime' in source ? {realtime: str(source, 'realtime')} : {}),
+    ...('realtime_refused' in source ?
+            {realtime_refused: str(source, 'realtime_refused')} : {}),
     ...(delivery ? {delivery} : {}),
     record_count: countString(source, 'record_count')
   };

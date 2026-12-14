@@ -105,6 +105,14 @@ export interface DriveSocket {
 }
 export type SocketFactory = (url: string) => DriveSocket;
 
+export const DRIVE_HEALTH_RECORDER_FAILED = 1 << 0;
+export const DRIVE_HEALTH_LOG_GAP = 1 << 1;
+export const DRIVE_HEALTH_LOG_CAPPED = 1 << 2;
+export const DRIVE_HEALTH_ENDPOINT_MISMATCH = 1 << 3;
+export const DRIVE_HEALTH_REALTIME_REFUSED = 1 << 4;
+export const DRIVE_HEALTH_DELIVERY_LOSS = 1 << 5;
+export const DRIVE_HEALTH_CRASH_LOOP = 1 << 6;
+
 export type SummaryNode = {
   name: string;
   alive: boolean;
@@ -113,6 +121,7 @@ export type SummaryNode = {
   quarantined: boolean;
   drives: string|null;
   outputs_held: boolean;
+  health_flags: number;
 };
 // talos.drive.summary (README): `registry` false means `alive` and `drives`
 // are unknown, `supervised` false that `restarts` and `quarantined` are.
@@ -149,6 +158,7 @@ export type Counters = {
 const seconds = (ms: number) => (ms / 1000).toFixed(1) + ' s';
 
 const MAX_SUMMARY_NODES = 256;
+const MAX_HEALTH_FLAGS = 0xFFFFFFFF;
 
 export function parseSummary(v: unknown): DriveSummary|null {
   if (typeof v !== 'object' || v === null) return null;
@@ -161,6 +171,10 @@ export function parseSummary(v: unknown): DriveSummary|null {
     if (typeof n !== 'object' || n === null) return null;
     const node = n as Record<string, unknown>;
     if (typeof node.name !== 'string') return null;
+    const rawFlags = node.health_flags;
+    const healthFlags = typeof rawFlags === 'number' &&
+        Number.isInteger(rawFlags) && rawFlags >= 0 &&
+        rawFlags <= MAX_HEALTH_FLAGS ? rawFlags : 0;
     nodes.push({
       name: node.name,
       alive: node.alive === true,
@@ -169,7 +183,8 @@ export function parseSummary(v: unknown): DriveSummary|null {
           node.restarts : 0,
       quarantined: node.quarantined === true,
       drives: typeof node.drives === 'string' ? node.drives : null,
-      outputs_held: node.outputs_held === true
+      outputs_held: node.outputs_held === true,
+      health_flags: healthFlags
     });
   }
   const summary: DriveSummary = {

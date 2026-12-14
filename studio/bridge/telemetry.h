@@ -134,6 +134,14 @@ class ClientFeed {
     min_update_interval_ns_ = interval_ns;
   }
 
+  // Refreshes present masked alert channels (ChannelInfo.alert != None) at
+  // least once per `interval_ns` even when unchanged; 0 disables periodic
+  // alert refreshes (change-only). Alert transitions still transmit
+  // immediately on the next allowed update.
+  void SetAlertRefreshInterval(std::int64_t interval_ns) {
+    alert_refresh_interval_ns_ = interval_ns;
+  }
+
   // `afford(framed_bytes)` says whether a batch may be sent now; `send(page)`
   // sends one page and returns false if it was not sent. `mask`, when given,
   // selects dictionary channels to send.
@@ -197,6 +205,10 @@ class ClientFeed {
   TelemetryPose chassis_{};
   std::int64_t last_send_ns_{0};
   std::int64_t min_update_interval_ns_{0};
+  std::int64_t alert_refresh_interval_ns_{0};
+  bool has_alert_refresh_{false};
+  std::int64_t last_alert_refresh_ns_{0};
+  bool has_masked_alerts_{false};
   bool updated_{false};
   std::int64_t last_update_ns_{0};
   bool held_{false};

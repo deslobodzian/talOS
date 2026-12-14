@@ -1064,5 +1064,181 @@ TEST(DriveFeed, CoalescedAlertActivationRespectsMaskUpdateRateAndBudget) {
   }
 }
 
+// REQ-OPS-35, REQ-OPS-37: /drive alert channels are change-driven (delivered
+// immediately on any transition once the update interval opens) plus refreshed
+// at 1 Hz steady-state, rather than sent unconditionally on every 20 Hz update.
+TEST(DriveFeed, AlertsDeliverTransitionsImmediatelyAndRefreshAtOneHz) {
+  auto tick_with_alerts = [](TelemetryState& state, std::uint64_t sequence,
+                             double velocity, std::uint64_t link_lost,
+                             std::uint64_t mismatch) {
+    std::vector<std::string> pages;
+    flatbuffers::FlatBufferBuilder builder;
+    const Talos::Telemetry::Pose chassis{1, 2, 0, 0, 0, 0.5};
+    const std::vector<std::uint32_t> channels{0, 1, 2, 3, 4, 5};
+    const std::vector<std::uint64_t> values{
+        RawFromDouble(velocity), 0, 1, 9, link_lost, mismatch};
+    ASSERT_TRUE(talos::telemetry::EncodeValuePages(
+        builder,
+        PageHeader{kStream, sequence, 1000 + sequence, kDictionaryId, 6},
+        chassis, true, channels, values, {},
+        [&](std::span<const std::uint8_t> page,
+            const talos::telemetry::PageSpan&) {
+          pages.emplace_back(reinterpret_cast<const char*>(page.data()),
+                             page.size());
+        }));
+    Ingest(state, pages);
+  };
+  auto carried_channels = [](const Talos::Telemetry::Frame* frame) {
+    std::set<std::uint32_t> out;
+    if (frame->channels() != nullptr) {
+      out.insert(frame->channels()->begin(), frame->channels()->end());
+    }
+    return out;
+  };
+
+  TelemetryState state = WithDictionary();
+  DriveMask mask({{"drive/velocity"}, true});
+  DriveFeed feed;
+  feed.Configure(20);
+  Received received;
+
+  // Tick 1 at t = 0: keyframe carries channel 0 plus both alert channels (4,5).
+  tick_with_alerts(state, 1, 1.0, 0, 0);
+  Pump(feed, state, mask.For(state), 0, received);
+  ASSERT_EQ(received.value_pages.size(), 1u);
+  EXPECT_EQ(carried_channels(received.value_pages[0]),
+            (std::set<std::uint32_t>{0, 4, 5}));
+
+  // At 20 Hz (50 ms..200 ms), velocity changes every tick while alerts stay 0:
+  // alerts are NOT re-sent on steady-state 20 Hz updates.
+  std::uint64_t seq = 1;
+  for (std::int64_t now = 50 * kMs; now <= 200 * kMs; now += 50 * kMs) {
+    ++seq;
+    tick_with_alerts(state, seq, 1.0 + static_cast<double>(seq), 0, 0);
+    Pump(feed, state, mask.For(state), now, received);
+    EXPECT_EQ(carried_channels(received.value_pages.back()),
+              (std::set<std::uint32_t>{0}))
+        << "unchanged alerts must not ride 20 Hz updates at " << now;
+  }
+
+  // At t = 260 ms (well before the 1 Hz refresh), alert 4 rises 0 -> 1 with
+  // unchanged velocity: delivered immediately with only channel 4.
+  const double steady_velocity = 1.0 + static_cast<double>(seq);
+  ++seq;
+  tick_with_alerts(state, seq, steady_velocity, 1, 0);
+  const std::size_t before_rise = received.value_pages.size();
+  Pump(feed, state, mask.For(state), 260 * kMs, received);
+  ASSERT_EQ(received.value_pages.size(), before_rise + 1);
+  EXPECT_EQ(carried_channels(received.value_pages.back()),
+            (std::set<std::uint32_t>{4}));
+  EXPECT_EQ(received.value_pages.back()->values()->Get(0), 1u);
+
+  // At t = 320 ms, alert 4 clears 1 -> 0: delivered immediately.
+  ++seq;
+  tick_with_alerts(state, seq, steady_velocity, 0, 0);
+  Pump(feed, state, mask.For(state), 320 * kMs, received);
+  ASSERT_EQ(received.value_pages.size(), before_rise + 2);
+  EXPECT_EQ(carried_channels(received.value_pages.back()),
+            (std::set<std::uint32_t>{4}));
+  EXPECT_EQ(received.value_pages.back()->values()->Get(0), 0u);
+
+  // Velocity keeps updating up to 950 ms; still no alert samples sent.
+  for (std::int64_t now = 400 * kMs; now <= 950 * kMs; now += 50 * kMs) {
+    ++seq;
+    tick_with_alerts(state, seq, 100.0 + static_cast<double>(seq), 0, 0);
+    Pump(feed, state, mask.For(state), now, received);
+    EXPECT_EQ(carried_channels(received.value_pages.back()),
+              (std::set<std::uint32_t>{0}));
+  }
+
+  // NextDueNs wakes at exact 1 s (1000 ms) for the 1 Hz alert refresh even
+  // though the last update was at 950 ms (heartbeat would be 1050 ms).
+  EXPECT_EQ(feed.NextDueNs(), talos::telemetry::kDriveAlertRefreshIntervalNs);
+  const std::size_t before_refresh = received.value_pages.size();
+  Pump(feed, state, mask.For(state),
+       talos::telemetry::kDriveAlertRefreshIntervalNs, received);
+  ASSERT_EQ(received.value_pages.size(), before_refresh + 1);
+  EXPECT_EQ(carried_channels(received.value_pages.back()),
+            (std::set<std::uint32_t>{4, 5}))
+      << "1 Hz heartbeat must refresh all present masked alerts";
+
+  // Between 1000 ms and 2000 ms, unchanged alerts stay quiet again, then
+  // refresh once more at 2000 ms.
+  tick_with_alerts(state, ++seq, 200.0, 0, 0);
+  Pump(feed, state, mask.For(state), 1500 * kMs, received);
+  EXPECT_EQ(carried_channels(received.value_pages.back()),
+            (std::set<std::uint32_t>{0}));
+  Pump(feed, state, mask.For(state),
+       2 * talos::telemetry::kDriveAlertRefreshIntervalNs, received);
+  EXPECT_EQ(carried_channels(received.value_pages.back()),
+            (std::set<std::uint32_t>{4, 5}));
+}
+
+// REQ-OPS-35: DriveSummaryNode::health_flags encodes all 7 per-node fault bits
+// from manifest.json and is omitted from DriveSummaryJson when 0 so healthy
+// nodes add 0 bytes against kDriveSummaryMaxBytes.
+TEST(DriveSummary, HealthFlagsBitmaskEncodesAllFaultsAndOmitsWhenZero) {
+  const std::string manifest = R"({
+    "session_id": 77,
+    "simulation": false,
+    "nodes": [
+      {"name": "healthy", "recorder_failed": false, "log_gap": false,
+       "log_capped": false, "endpoint_mismatch": false,
+       "realtime": "full", "realtime_refused": "",
+       "wake_failures": 0, "stalled_arms": 0, "wake_fallbacks": 0,
+       "requests_skipped": 0, "crash_loop": false},
+      {"name": "sim_ok", "realtime": "not_requested"},
+      {"name": "b0", "recorder_failed": true},
+      {"name": "b1", "log_gap": true},
+      {"name": "b2", "log_capped": true},
+      {"name": "b3", "endpoint_mismatch": true},
+      {"name": "b4a", "realtime": "refused"},
+      {"name": "b4b", "realtime": "partial"},
+      {"name": "b4c", "realtime_refused": "ring mlock"},
+      {"name": "b5a", "wake_failures": 1},
+      {"name": "b5b", "stalled_arms": 2},
+      {"name": "b5c", "wake_fallbacks": 1},
+      {"name": "b5d", "requests_skipped": 3},
+      {"name": "b6", "crash_loop": true},
+      {"name": "all", "recorder_failed": true, "log_gap": true,
+       "log_capped": true, "endpoint_mismatch": true,
+       "realtime": "refused", "wake_failures": 1, "crash_loop": true}
+    ]
+  })";
+  const std::vector<talos::introspect::NodeSnapshot> empty_registry;
+  const DriveSummary summary = BuildDriveSummary({}, &empty_registry, manifest);
+  ASSERT_EQ(summary.nodes.size(), 15u);
+  EXPECT_EQ(summary.nodes[0].health_flags, 0u);
+  EXPECT_EQ(summary.nodes[1].health_flags, 0u);
+  EXPECT_EQ(summary.nodes[2].health_flags, kDriveHealthRecorderFailed);
+  EXPECT_EQ(summary.nodes[3].health_flags, kDriveHealthLogGap);
+  EXPECT_EQ(summary.nodes[4].health_flags, kDriveHealthLogCapped);
+  EXPECT_EQ(summary.nodes[5].health_flags, kDriveHealthEndpointMismatch);
+  EXPECT_EQ(summary.nodes[6].health_flags, kDriveHealthRealtimeRefused);
+  EXPECT_EQ(summary.nodes[7].health_flags, kDriveHealthRealtimeRefused);
+  EXPECT_EQ(summary.nodes[8].health_flags, kDriveHealthRealtimeRefused);
+  EXPECT_EQ(summary.nodes[9].health_flags, kDriveHealthDeliveryLoss);
+  EXPECT_EQ(summary.nodes[10].health_flags, kDriveHealthDeliveryLoss);
+  EXPECT_EQ(summary.nodes[11].health_flags, kDriveHealthDeliveryLoss);
+  EXPECT_EQ(summary.nodes[12].health_flags, kDriveHealthDeliveryLoss);
+  EXPECT_EQ(summary.nodes[13].health_flags, kDriveHealthCrashLoop);
+  constexpr std::uint32_t kAllBits =
+      kDriveHealthRecorderFailed | kDriveHealthLogGap | kDriveHealthLogCapped |
+      kDriveHealthEndpointMismatch | kDriveHealthRealtimeRefused |
+      kDriveHealthDeliveryLoss | kDriveHealthCrashLoop;
+  EXPECT_EQ(kAllBits, 0x7Fu);
+  EXPECT_EQ(summary.nodes[14].health_flags, kAllBits);
+
+  const std::string wire = DriveSummaryJson(summary);
+  EXPECT_LE(wire.size(), talos::telemetry_wire::kDriveSummaryMaxBytes);
+  const nlohmann::json parsed = nlohmann::json::parse(wire);
+  ASSERT_EQ(parsed["nodes"].size(), 15u);
+  EXPECT_FALSE(parsed["nodes"][0].contains("health_flags"))
+      << "healthy node must omit health_flags for 0-byte overhead";
+  EXPECT_FALSE(parsed["nodes"][1].contains("health_flags"));
+  EXPECT_EQ(parsed["nodes"][2]["health_flags"], 1);
+  EXPECT_EQ(parsed["nodes"][14]["health_flags"], 127);
+}
+
 }  // namespace
 }  // namespace studio

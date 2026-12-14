@@ -413,3 +413,123 @@ test('fault and timeout mask detectors ignore non-finite readings without throwi
     }
   }
 });
+
+// REQ-OPS-20, REQ-OPS-23: clock offset loss warns, clock unsynced alert errors,
+// and recoveries emit info.
+test('clock offset valid and clock unsynced detectors report transitions', () => {
+  const engine = new EventEngine();
+  engine.pushFrame(frame(1, 1n, {
+    'hw/status/clock_offset_valid': 1,
+    'hw/status/alert_error_clock_unsynced': 0
+  }));
+  engine.pushFrame(frame(2, 2n, {
+    'hw/status/clock_offset_valid': 0,
+    'hw/status/alert_error_clock_unsynced': 1
+  }));
+  engine.pushFrame(frame(3, 3n, {
+    'hw/status/clock_offset_valid': 1,
+    'hw/status/alert_error_clock_unsynced': 0
+  }));
+  const valid = engine.events.filter(e => e.id.startsWith('hw-clock-offset-valid:'));
+  const unsynced = engine.events.filter(e => e.id.startsWith('hw-clock-unsynced:'));
+  assert.deepEqual(valid.map(e => e.severity), ['warn', 'info']);
+  assert.deepEqual(unsynced.map(e => e.severity), ['error', 'info']);
+});
+
+// REQ-OPS-20: UDP link loss, CAN bus-off/tx-full, and camera stall/control
+// failure counters emit run-based start/stop events.
+test('UDP, CAN, and camera error counters emit run start and stop events', () => {
+  const engine = new EventEngine();
+  const base = {
+    'hw/status/socket_send_failures_count': 0,
+    'hw/status/state_sequence_gaps_count': 0,
+    'hw/status/state_decode_failures_count': 0,
+    'hw/status/can_buses/0/bus_off_count': 0,
+    'hw/status/can_buses/0/transmit_buffer_full_count': 0,
+    'front_cam/status/stall_count': 0,
+    'front_cam/status/control_failure_count': 0
+  };
+  engine.pushFrame(frame(1, 0n, base));
+  engine.pushFrame(frame(2, 100_000_000n, {
+    'hw/status/socket_send_failures_count': 1,
+    'hw/status/state_sequence_gaps_count': 2,
+    'hw/status/state_decode_failures_count': 1,
+    'hw/status/can_buses/0/bus_off_count': 1,
+    'hw/status/can_buses/0/transmit_buffer_full_count': 3,
+    'front_cam/status/stall_count': 1,
+    'front_cam/status/control_failure_count': 2
+  }));
+  // Steady for > 1 s closes every run with an info stop event.
+  engine.pushFrame(frame(3, 1_200_000_000n, {
+    'hw/status/socket_send_failures_count': 1,
+    'hw/status/state_sequence_gaps_count': 2,
+    'hw/status/state_decode_failures_count': 1,
+    'hw/status/can_buses/0/bus_off_count': 1,
+    'hw/status/can_buses/0/transmit_buffer_full_count': 3,
+    'front_cam/status/stall_count': 1,
+    'front_cam/status/control_failure_count': 2
+  }));
+
+  const udp = engine.events.filter(e => e.id.startsWith('counter-udp-link:'));
+  assert.equal(udp.filter(e => e.severity === 'warn').length, 3);
+  assert.equal(udp.filter(e => e.severity === 'info').length, 3);
+
+  const busOff = engine.events.filter(e => e.id.startsWith('counter-can-bus-off:'));
+  assert.deepEqual(busOff.map(e => e.severity), ['error', 'info']);
+
+  const txFull = engine.events.filter(e => e.id.startsWith('counter-can-tx-full:'));
+  assert.deepEqual(txFull.map(e => e.severity), ['warn', 'info']);
+
+  const cam = engine.events.filter(e => e.id.startsWith('counter-camera:'));
+  assert.equal(cam.filter(e => e.severity === 'warn').length, 2);
+  assert.equal(cam.filter(e => e.severity === 'info').length, 2);
+  assert.ok(cam.every(e => e.category === 'vision'));
+});
+
+// REQ-OPS-23: pose_estimator observation_rejected_count ignores isolated
+// outliers and warns on sustained spikes stamped at run start.
+test('observation_rejected_count ignores brief outliers and warns on sustained spike', () => {
+  const ch = 'pose_estimator/state/observation_rejected_count';
+  const engine = new EventEngine();
+  // Isolated 2-frame bump then idle > 1 s: zero events.
+  engine.pushFrame(frame(0, 0n, {[ch]: 0}));
+  engine.pushFrame(frame(1, 100_000_000n, {[ch]: 1}));
+  engine.pushFrame(frame(2, 200_000_000n, {[ch]: 2}));
+  engine.pushFrame(frame(3, 1_300_000_000n, {[ch]: 2}));
+  assert.equal(engine.events.filter(e => e.id.startsWith('estimator-observation-rejected-spike:')).length, 0);
+
+  // Sustained spike: +1 every 100 ms for 600 ms -> warn stamped at run start,
+  // then info stop 1 s after settling.
+  for (let i = 1; i <= 6; i++) {
+    engine.pushFrame(frame(3 + i, 2_000_000_000n + BigInt(i) * 100_000_000n, {[ch]: 2 + i}));
+  }
+  const active = engine.events.filter(e => e.id.startsWith('estimator-observation-rejected-spike:'));
+  assert.equal(active.length, 1);
+  assert.equal(active[0].severity, 'warn');
+  assert.equal(active[0].category, 'estimator');
+  assert.equal(active[0].t_ns, '2100000000');
+
+  engine.pushFrame(frame(10, 3_700_000_000n, {[ch]: 8}));
+  const all = engine.events.filter(e => e.id.startsWith('estimator-observation-rejected-spike:'));
+  assert.deepEqual(all.map(e => e.severity), ['warn', 'info']);
+});
+
+// REQ-OPS-23: drivetrain modules_valid and yaw_valid warn when dropping false.
+test('drivetrain modules_valid and yaw_valid warn only on the false edge', () => {
+  const engine = new EventEngine();
+  engine.pushFrame(frame(1, 1n, {
+    'drivetrain/state/modules_valid': 1,
+    'drivetrain/state/yaw_valid': 1
+  }));
+  engine.pushFrame(frame(2, 2n, {
+    'drivetrain/state/modules_valid': 0,
+    'drivetrain/state/yaw_valid': 0
+  }));
+  engine.pushFrame(frame(3, 3n, {
+    'drivetrain/state/modules_valid': 1,
+    'drivetrain/state/yaw_valid': 1
+  }));
+  const edges = engine.events.filter(e => e.id.startsWith('drivetrain-valid-edge:'));
+  assert.equal(edges.length, 2);
+  assert.ok(edges.every(e => e.severity === 'warn' && e.category === 'mechanism'));
+});

@@ -1097,6 +1097,53 @@ class SessionReportAnalysisTest(unittest.TestCase):
         self.assertNotIn("can_buses[2].utilization_frac", st2)
         self.assertNotIn("can_buses[3].utilization_frac", st2)
 
+    # REQ-OPS-16, REQ-OPS-37: alert_failures() and strict_failures(..., fail_on_alerts=True)
+    # gate on error-level alerts only, and endpoint_mismatch/quarantined/log_capped
+    # fail --strict on recording nodes.
+    def test_alert_failures_and_endpoint_mismatch_strict_gating(self):
+        manifest = {
+            "end_wall_ns": 1,
+            "nodes": [
+                {"name": "drivetrain", "log_path": "/s/drivetrain.tlog",
+                 "quarantined": True, "log_capped": True, "endpoint_mismatch": True},
+                {"name": "studio_bridge", "log_path": "",
+                 "quarantined": True, "log_capped": True, "endpoint_mismatch": True},
+            ],
+            **BENCH_BOUNDS,
+        }
+        records = [
+            dict(process="hw", kind="SEND", topic="/hw/status",
+                 publish_ms=10.0, now_ms=10.0, event_ms=10.0, decoded={},
+                 alerts=[
+                     {"name": "alert_warning_warm", "level": "warning", "active": True},
+                     {"name": "alert_error_clock_unsynced", "level": "error", "active": True},
+                 ]),
+            dict(process="hw", kind="SEND", topic="/hw/status",
+                 publish_ms=20.0, now_ms=20.0, event_ms=20.0, decoded={},
+                 alerts=[
+                     {"name": "alert_warning_warm", "level": "warning", "active": False},
+                     {"name": "alert_error_clock_unsynced", "level": "error", "active": False},
+                 ]),
+        ]
+        report = sr_analysis.analyze(manifest, records)
+        for flag in ("quarantined", "log_capped", "endpoint_mismatch"):
+            self.assertIn(f"drivetrain: {flag}", report["session_issues"])
+            self.assertNotIn(f"studio_bridge: {flag}", report["session_issues"])
+
+        # Default strict_failures does not gate on alerts.
+        default_strict = sr_analysis.strict_failures(report)
+        self.assertFalse(any("alert_error_clock_unsynced" in f for f in default_strict))
+        for flag in ("quarantined", "log_capped", "endpoint_mismatch"):
+            self.assertIn(f"drivetrain: {flag}", default_strict)
+
+        # alert_failures and fail_on_alerts=True catch error-level alerts only.
+        alert_fails = sr_analysis.alert_failures(report)
+        self.assertEqual(len(alert_fails), 1)
+        self.assertIn("/hw/status/alert_error_clock_unsynced", alert_fails[0])
+        self.assertFalse(any("alert_warning_warm" in f for f in alert_fails))
+        strict_with_alerts = sr_analysis.strict_failures(report, fail_on_alerts=True)
+        self.assertEqual(strict_with_alerts, default_strict + alert_fails)
+
 
 if __name__ == "__main__":
     unittest.main()

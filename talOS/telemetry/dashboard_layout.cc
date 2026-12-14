@@ -785,35 +785,56 @@ DriveChannels DriveFeedChannels(const DashboardLayout& layout) {
   return channels;
 }
 
-std::uint64_t DashboardWorstCaseBytesPerSecond(std::uint32_t update_hz,
-                                               std::size_t channel_count) {
+std::uint64_t DashboardWorstCaseBytesPerSecond(
+    std::uint32_t update_hz, std::size_t channel_count,
+    std::size_t alert_channel_count) {
   using namespace telemetry_wire;
   constexpr std::uint64_t kFramedPage =
       kValuePageOverheadBound + kMaxWebSocketHeaderBytes;
-  const std::uint64_t pages = std::max<std::uint64_t>(
-      1, (channel_count + kMinSamplesPerPage - 1) / kMinSamplesPerPage);
+  const auto pages_for = [](std::size_t channels) -> std::uint64_t {
+    return std::max<std::uint64_t>(
+        1, (channels + kMinSamplesPerPage - 1) / kMinSamplesPerPage);
+  };
+  const std::uint64_t base_pages = pages_for(channel_count);
   const std::uint64_t keyframe =
-      channel_count * kSampleBytes + pages * kFramedPage;
+      channel_count * kSampleBytes + base_pages * kFramedPage;
+  // Alert channels on /drive are event-driven (immediate on transition, capped
+  // by update_hz) plus a 1 Hz periodic refresh, so budget them at
+  // kDriveAlertBudgetHz (1 Hz steady-state + 1 Hz burst margin, clamped to
+  // update_hz) plus any extra pages needed when alerts spill past a page.
+  std::uint64_t alert_bytes_per_s = 0;
+  if (alert_channel_count > 0) {
+    const std::uint64_t alert_hz =
+        std::min<std::uint64_t>(update_hz, kDriveAlertBudgetHz);
+    const std::uint64_t extra_pages =
+        pages_for(channel_count + alert_channel_count) - base_pages;
+    alert_bytes_per_s = alert_hz * (alert_channel_count * kSampleBytes +
+                                    extra_pages * kFramedPage);
+  }
   constexpr std::uint64_t kSecondNs = 1'000'000'000;
   constexpr std::uint64_t kSummaries = kSecondNs / kDriveSummaryIntervalNs;
   constexpr std::uint64_t kHeartbeats = kSecondNs / kHeartbeatIntervalNs;
-  return update_hz * keyframe +
+  return update_hz * keyframe + alert_bytes_per_s +
          kSummaries * (kDriveSummaryMaxBytes + kMaxWebSocketHeaderBytes) +
          kHeartbeats * kFramedPage;
 }
 
 void CheckDashboardBudget(const DashboardLayout& layout,
-                          std::size_t channel_count) {
-  const std::uint64_t worst =
-      DashboardWorstCaseBytesPerSecond(layout.update_hz, channel_count);
+                          std::size_t channel_count,
+                          std::size_t alert_channel_count) {
+  const std::uint64_t worst = DashboardWorstCaseBytesPerSecond(
+      layout.update_hz, channel_count, alert_channel_count);
   if (worst > layout.budget_bytes_per_s) {
+    std::string detail = std::to_string(layout.budget_bytes_per_s) +
+                         " B/s is below the worst case of " +
+                         std::to_string(channel_count) + " channels";
+    if (alert_channel_count > 0) {
+      detail += " + " + std::to_string(alert_channel_count) + " alert channels";
+    }
+    detail += " at update_hz " + std::to_string(layout.update_hz) + ", " +
+              std::to_string(worst) + " B/s";
     Scope(layout.file.string(), "[dashboard]")
-        .Fail("budget_bytes_per_s", std::to_string(layout.budget_bytes_per_s) +
-                                        " B/s is below the worst case of " +
-                                        std::to_string(channel_count) +
-                                        " channels at update_hz " +
-                                        std::to_string(layout.update_hz) +
-                                        ", " + std::to_string(worst) + " B/s");
+        .Fail("budget_bytes_per_s", detail);
   }
 }
 

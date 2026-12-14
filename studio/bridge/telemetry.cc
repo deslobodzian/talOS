@@ -369,13 +369,30 @@ void ClientFeed::PumpImpl(const TelemetryState& state, std::int64_t now_ns,
     ++dictionary_pages_sent_;
   }
   if (mask != nullptr && mask->size() != count) return;
+  has_masked_alerts_ = false;
+  if (alert_refresh_interval_ns_ > 0 && state.has_frame) {
+    for (const auto& alert : state.alerts) {
+      if (alert.channel < count && alert.channel < state.present.size() &&
+          state.present[alert.channel] != 0 &&
+          (mask == nullptr || (*mask)[alert.channel] != 0)) {
+        has_masked_alerts_ = true;
+        break;
+      }
+    }
+  }
   // At most two steps: an intermediate activation pulse for alert channels
   // that rose and cleared while updates were coalesced, then the latest tick
   // itself (which clears them and delivers all current changes).
   for (int step = 0; step < 2; ++step) {
-    // The client holds this tick: nothing to send until the heartbeat is due.
-    if (!state.has_frame || (has_values_ && sequence_id_ == state.sequence_id &&
-                             now_ns - last_send_ns_ < kHeartbeatNs)) {
+    const bool alert_refresh_due =
+        has_values_ && alert_refresh_interval_ns_ > 0 && has_masked_alerts_ &&
+        (!has_alert_refresh_ ||
+         now_ns - last_alert_refresh_ns_ >= alert_refresh_interval_ns_);
+    // The client holds this tick: nothing to send until the heartbeat or
+    // periodic alert refresh is due.
+    if (!state.has_frame ||
+        (has_values_ && sequence_id_ == state.sequence_id &&
+         now_ns - last_send_ns_ < kHeartbeatNs && !alert_refresh_due)) {
       return;
     }
 
@@ -391,8 +408,11 @@ void ClientFeed::PumpImpl(const TelemetryState& state, std::int64_t now_ns,
     if (!is_pulse) {
       for (std::size_t i = 0; i < count; ++i) {
         if (mask != nullptr && (*mask)[i] == 0) continue;
+        const bool is_alert =
+            state.dictionary[i].alert != Talos::Telemetry::AlertLevel_None;
         if (state.present[i] != 0) {
-          if (keyframe || present_[i] == 0 || values_[i] != state.values[i]) {
+          if (keyframe || present_[i] == 0 || values_[i] != state.values[i] ||
+              (alert_refresh_due && is_alert)) {
             channels_.push_back(static_cast<std::uint32_t>(i));
             raw_.push_back(state.values[i]);
           }
@@ -457,6 +477,10 @@ void ClientFeed::PumpImpl(const TelemetryState& state, std::int64_t now_ns,
     }
     last_send_ns_ = now_ns;
     if (limited) return;
+    if (keyframe || (!is_pulse && alert_refresh_due)) {
+      has_alert_refresh_ = true;
+      last_alert_refresh_ns_ = now_ns;
+    }
     sequence_id_ = send_sequence_id;
     timestamp_ns_ = send_timestamp_ns;
     if (!is_pulse) chassis_ = state.chassis;
@@ -476,9 +500,20 @@ void ClientFeed::PumpImpl(const TelemetryState& state, std::int64_t now_ns,
 
 std::int64_t ClientFeed::NextDueNs() const {
   if (!has_values_) return kNeverNs;
-  const std::int64_t heartbeat = last_send_ns_ + kHeartbeatNs;
-  return held_ ? std::min(heartbeat, last_update_ns_ + min_update_interval_ns_)
-               : heartbeat;
+  std::int64_t due = last_send_ns_ + kHeartbeatNs;
+  if (held_) {
+    due = std::min(due, last_update_ns_ + min_update_interval_ns_);
+  }
+  if (alert_refresh_interval_ns_ > 0 && has_masked_alerts_) {
+    const std::int64_t refresh =
+        has_alert_refresh_ ? last_alert_refresh_ns_ + alert_refresh_interval_ns_
+                           : last_send_ns_;
+    const std::int64_t earliest =
+        updated_ ? std::max(refresh, last_update_ns_ + min_update_interval_ns_)
+                 : refresh;
+    due = std::min(due, earliest);
+  }
+  return due;
 }
 
 bool ClientFeed::Settled(const TelemetryState& state) const {
@@ -566,6 +601,9 @@ bool ClientFeed::CollectAlertPulse(const TelemetryState& state,
 
 void ClientFeed::Resync(std::size_t count) {
   has_values_ = false;
+  has_alert_refresh_ = false;
+  last_alert_refresh_ns_ = 0;
+  has_masked_alerts_ = false;
   values_.assign(count, 0);
   present_.assign(count, 0);
 }

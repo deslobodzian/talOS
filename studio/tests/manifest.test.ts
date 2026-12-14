@@ -300,3 +300,90 @@ test('parseManifest ignores field names inside strings and handles keys after no
   assert.throws(() => parseManifest(raw.replace('1735689600000000456', '1.5')),
                 /decimal integer/);
 });
+
+// REQ-OPS-23, REQ-OPS-41, REQ-RT-09: parseManifest parses quarantined,
+// log_capped, loop_tier, realtime and realtime_refused cleanly, and
+// MANIFEST_DETECTORS report edges for quarantined, log_capped, log_gap,
+// endpoint_mismatch and realtime refusal (silent on first observation).
+test('parseManifest and manifest detectors cover quarantine, log caps/gaps, endpoint mismatch and realtime', () => {
+  const raw = JSON.stringify({
+    session_id: '9', config_path: '/robot.toml', config_sha256: 'abc',
+    output_dir: '/tmp', simulation: false, start_wall_ns: '1', end_wall_ns: '0',
+    nodes: [{
+      name: 'drivetrain', target: '//robot:drivetrain', binary_path: '/bin/d',
+      log_path: '/l', log_paths: ['/l'], pid: 1, exit_code: 0, restart_count: 0,
+      quarantined: true, recorder_failed: false, log_capped: true, log_gap: true,
+      described: true, endpoint_mismatch: true, loop_tier: 'control',
+      realtime: 'refused', realtime_refused: 'policy', record_count: 0
+    }]
+  });
+  const parsed = parseManifest(raw);
+  assert.equal(parsed.nodes[0].quarantined, true);
+  assert.equal(parsed.nodes[0].log_capped, true);
+  assert.equal(parsed.nodes[0].log_gap, true);
+  assert.equal(parsed.nodes[0].endpoint_mismatch, true);
+  assert.equal(parsed.nodes[0].loop_tier, 'control');
+  assert.equal(parsed.nodes[0].realtime, 'refused');
+  assert.equal(parsed.nodes[0].realtime_refused, 'policy');
+
+  const engine = new EventEngine();
+  engine.pushFrame(snap(100n));
+  // First observation establishes baseline: no events.
+  engine.pushManifest(manifest([
+    node({name: 'drivetrain', loop_tier: 'control', realtime: 'full'}),
+    node({name: 'telemetry', loop_tier: 'observer', realtime: ''})
+  ]));
+  assert.equal(engine.events.length, 0);
+
+  engine.pushManifest(manifest([
+    node({
+      name: 'drivetrain',
+      quarantined: true,
+      log_capped: true,
+      log_gap: true,
+      endpoint_mismatch: true,
+      loop_tier: 'control',
+      realtime: 'refused',
+      realtime_refused: 'policy'
+    }),
+    node({
+      name: 'telemetry',
+      loop_tier: 'observer',
+      realtime: 'partial',
+      realtime_refused: 'ring mlock'
+    })
+  ]));
+
+  const byPrefix = (prefix: string) => engine.events.filter(e => e.id.startsWith(prefix));
+  assert.deepEqual(byPrefix('manifest-quarantined:').map(e => e.severity), ['error']);
+  assert.deepEqual(byPrefix('manifest-log-capped:').map(e => e.severity), ['warn']);
+  assert.deepEqual(byPrefix('manifest-log-gap:').map(e => e.severity), ['warn']);
+  assert.deepEqual(byPrefix('manifest-endpoint-mismatch:').map(e => e.severity), ['error']);
+  const rt = byPrefix('manifest-realtime:');
+  assert.deepEqual(rt.map(e => [e.severity, e.detail]), [
+    ['error', 'policy'],
+    ['warn', 'ring mlock']
+  ]);
+
+  // Steady faulted manifest on the next poll emits no duplicate events.
+  const countBefore = engine.events.length;
+  engine.pushManifest(manifest([
+    node({
+      name: 'drivetrain',
+      quarantined: true,
+      log_capped: true,
+      log_gap: true,
+      endpoint_mismatch: true,
+      loop_tier: 'control',
+      realtime: 'refused',
+      realtime_refused: 'policy'
+    }),
+    node({
+      name: 'telemetry',
+      loop_tier: 'observer',
+      realtime: 'partial',
+      realtime_refused: 'ring mlock'
+    })
+  ]));
+  assert.equal(engine.events.length, countBefore);
+});

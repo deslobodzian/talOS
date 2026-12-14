@@ -551,5 +551,53 @@ TEST(DashboardLayoutTest, ParseDashboardLayoutRefusesDirectoryPath) {
   std::filesystem::remove_all(dir);
 }
 
+// REQ-OPS-35, REQ-OPS-37: Alert channels on /drive are change-driven plus 1 Hz
+// refresh, so they are budgeted at min(update_hz, kDriveAlertBudgetHz) rather
+// than unconditionally at update_hz, while still counting extra value pages
+// when combined channels cross kMinSamplesPerPage.
+TEST(DashboardLayoutTest,
+     AlertChannelsBudgetUsesEventDrivenRateAndBurstMargin) {
+  constexpr std::uint64_t kFixedBytesPerS = 8212 + 2100;
+  constexpr std::uint64_t kFramedPageBytes = 210;
+  constexpr std::uint64_t kSampleBytes = 12;
+
+  // At 20 Hz, 10 alert channels add kDriveAlertBudgetHz * 10 * 12 = 240 B/s
+  // instead of 20 * 10 * 12 = 2,400 B/s (90% budget reduction).
+  const std::uint64_t base_20hz = DashboardWorstCaseBytesPerSecond(20, 25, 0);
+  const std::uint64_t with_alerts =
+      DashboardWorstCaseBytesPerSecond(20, 25, 10);
+  EXPECT_EQ(with_alerts - base_20hz, kDriveAlertBudgetHz * 10 * kSampleBytes);
+
+  // Crossing kMinSamplesPerPage (83) with alert channels adds extra page
+  // framing at kDriveAlertBudgetHz.
+  const std::uint64_t base_80 = DashboardWorstCaseBytesPerSecond(20, 80, 0);
+  EXPECT_EQ(DashboardWorstCaseBytesPerSecond(20, 80, 3) - base_80,
+            kDriveAlertBudgetHz * 3 * kSampleBytes);
+  EXPECT_EQ(DashboardWorstCaseBytesPerSecond(20, 80, 4) - base_80,
+            kDriveAlertBudgetHz * (4 * kSampleBytes + kFramedPageBytes));
+
+  // At update_hz = 1, alert_hz is clamped to 1 (never exceeds update_hz).
+  EXPECT_EQ(DashboardWorstCaseBytesPerSecond(1, 0, 5),
+            kFramedPageBytes + 5 * kSampleBytes + kFixedBytesPerS);
+
+  // CheckDashboardBudget enforces the exact boundary and names alert channels.
+  const std::uint64_t exact = DashboardWorstCaseBytesPerSecond(20, 1, 5);
+  const auto fits =
+      Parse("[dashboard]\nupdate_hz = 20\nbudget_bytes_per_s = " +
+            std::to_string(exact) +
+            "\n[[widgets]]\nkind = \"number\"\nat = [0, 0, 1, 1]\n"
+            "channel = \"shooter/state/at_speed\"\n");
+  EXPECT_NO_THROW(CheckDashboardBudget(fits, 1, 5));
+  try {
+    CheckDashboardBudget(fits, 1, 6);
+    ADD_FAILURE() << "accepted 6 alert channels past budget";
+  } catch (const DashboardLayoutError& error) {
+    const std::string what = error.what();
+    EXPECT_NE(what.find("[dashboard].budget_bytes_per_s"), std::string::npos)
+        << what;
+    EXPECT_NE(what.find("+ 6 alert channels"), std::string::npos) << what;
+  }
+}
+
 }  // namespace
 }  // namespace talos::telemetry

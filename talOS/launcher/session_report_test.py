@@ -647,6 +647,72 @@ class SessionReportTest(unittest.TestCase):
                 report["session_issues"],
             )
 
+    # REQ-OPS-16, REQ-OPS-37: --strict clearly surfaces quarantined, log_capped,
+    # and endpoint_mismatch for recording nodes, and --fail-on-alerts exits 2
+    # on error-level alerts while ignoring warning/info alerts.
+    def test_strict_manifest_flags_and_fail_on_alerts_cli(self):
+        with tempfile.TemporaryDirectory() as directory:
+            shutil.copytree(self._default_fixture_dir, directory, dirs_exist_ok=True)
+            manifest_path = pathlib.Path(directory) / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["nodes"][0]["quarantined"] = True
+            manifest["nodes"][0]["log_capped"] = True
+            manifest["nodes"][0]["endpoint_mismatch"] = True
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+            result = self.run_in_process("--json", "--strict", directory)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            report = json.loads(result.stdout)
+            node_name = manifest["nodes"][0]["name"]
+            for flag in ("quarantined", "log_capped", "endpoint_mismatch"):
+                expected = f"{node_name}: {flag}"
+                self.assertIn(expected, report["session_issues"])
+                self.assertIn(f"session_report: strict: {expected}",
+                              result.stderr.splitlines())
+
+        # CLI --fail-on-alerts exits 2 on error-level alerts and 0 on
+        # warning/info-only alerts (independent of --strict).
+        with tempfile.TemporaryDirectory() as directory:
+            session = pathlib.Path(directory)
+            (session / "manifest.json").write_text(
+                json.dumps({"end_wall_ns": 1, "nodes": [], **BENCH_BOUNDS}),
+                encoding="utf-8",
+            )
+            warning_only_jsonl = json.dumps({
+                "process": "hw", "kind": "SEND", "topic": "/hw/status",
+                "now_ms": 10.0, "event_ms": 10.0, "publish_ms": 10.0,
+                "decoded": {},
+                "alerts": [
+                    {"name": "alert_warning_hot", "level": "warning", "active": True},
+                    {"name": "alert_info_ready", "level": "info", "active": True},
+                ],
+            }) + "\n"
+            with_error_jsonl = warning_only_jsonl + json.dumps({
+                "process": "hw", "kind": "SEND", "topic": "/hw/status",
+                "now_ms": 20.0, "event_ms": 20.0, "publish_ms": 20.0,
+                "decoded": {},
+                "alerts": [
+                    {"name": "alert_error_clock_unsynced", "level": "error", "active": True},
+                ],
+            }) + "\n"
+            fake_ok = lambda text: subprocess.CompletedProcess([], 0, text, "")
+            with unittest.mock.patch.object(session_report, "log_dump_path", return_value="log_dump"), \
+                    unittest.mock.patch.object(session_report.subprocess, "run",
+                                               return_value=fake_ok(warning_only_jsonl)):
+                warn_result = self.run_in_process("--json", "--fail-on-alerts", directory)
+            self.assertEqual(warn_result.returncode, 0, warn_result.stderr)
+
+            with unittest.mock.patch.object(session_report, "log_dump_path", return_value="log_dump"), \
+                    unittest.mock.patch.object(session_report.subprocess, "run",
+                                               return_value=fake_ok(with_error_jsonl)):
+                err_result = self.run_in_process("--json", "--fail-on-alerts", directory)
+            self.assertEqual(err_result.returncode, 2, err_result.stderr)
+            self.assertTrue(
+                any("alert_error_clock_unsynced" in line
+                    for line in err_result.stderr.splitlines()),
+                err_result.stderr,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

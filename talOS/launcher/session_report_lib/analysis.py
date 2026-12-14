@@ -280,7 +280,8 @@ def analyze(manifest, records, log_damage=(), output_drops=None,
     # Only recording nodes (non-empty log_path) are acceptance evidence. Host
     # processes without an event log (studio_bridge, sim_gateway) are not.
     issues += [f"{n.get('name')}: {flag}" for n in manifest_nodes if n.get("log_path")
-               for flag in ("quarantined", "recorder_failed", "log_capped", "log_gap")
+               for flag in ("quarantined", "recorder_failed", "log_capped", "log_gap",
+                            "endpoint_mismatch")
                if n.get(flag)]
     # A record the reader skipped is missing from every measurement above.
     issues += list(log_damage)
@@ -402,8 +403,30 @@ def analyze(manifest, records, log_damage=(), output_drops=None,
                if gap_list else {})}
 
 
-def strict_failures(report):
+def alert_failures(report):
+    """Error-level alert activations that fail `--fail-on-alerts`."""
+    failures = []
+    alerts = report.get("alerts")
+    if not isinstance(alerts, dict):
+        return failures
+    for name, alert in alerts.items():
+        if not isinstance(alert, dict) or alert.get("level") != "error":
+            continue
+        activations = alert.get("activations", 0)
+        first_ms = alert.get("first_active_ms")
+        first = (f", first at {first_ms:.6g} ms"
+                 if isinstance(first_ms, (int, float)) and not isinstance(first_ms, bool)
+                 and math.isfinite(first_ms) else "")
+        at_end = ", active at end" if alert.get("active_at_end") else ""
+        failures.append(f"error alert {name}: {activations} activations{first}{at_end}")
+    return failures
+
+
+def strict_failures(report, fail_on_alerts=False):
     """Reasons a --strict run rejects the session; empty means acceptance."""
-    return [f"{v['measurement']}: {v['verdict']}" for v in report["verdicts"]
-            if v["required"] and v["verdict"] != "PASS"] + report["session_issues"] \
+    failures = [f"{v['measurement']}: {v['verdict']}" for v in report["verdicts"]
+                if v["required"] and v["verdict"] != "PASS"] + report["session_issues"] \
         + report["realtime_issues"] + report["delivery_issues"]
+    if fail_on_alerts:
+        failures += alert_failures(report)
+    return failures

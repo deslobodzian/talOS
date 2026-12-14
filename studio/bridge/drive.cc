@@ -54,7 +54,45 @@ void AppendDriveNode(std::string& out, const DriveSummaryNode& node) {
   if (node.outputs_held) {
     out += ",\"outputs_held\":true";
   }
+  if (node.health_flags != 0) {
+    out += ",\"health_flags\":";
+    out += std::to_string(node.health_flags);
+  }
   out += '}';
+}
+
+std::uint32_t ExtractHealthFlags(const nlohmann::json& row) {
+  const auto flag_true = [&row](const char* key) -> bool {
+    return row.contains(key) && row[key].is_boolean() && row[key].get<bool>();
+  };
+  const auto positive_count = [&row](const char* key) -> bool {
+    if (!row.contains(key)) return false;
+    const auto& value = row[key];
+    if (value.is_number_unsigned()) return value.get<std::uint64_t>() > 0;
+    if (value.is_number_integer()) return value.get<std::int64_t>() > 0;
+    return false;
+  };
+  std::uint32_t flags = 0;
+  if (flag_true("recorder_failed")) flags |= kDriveHealthRecorderFailed;
+  if (flag_true("log_gap")) flags |= kDriveHealthLogGap;
+  if (flag_true("log_capped")) flags |= kDriveHealthLogCapped;
+  if (flag_true("endpoint_mismatch")) flags |= kDriveHealthEndpointMismatch;
+  if (row.contains("realtime") && row["realtime"].is_string()) {
+    const std::string& rt = row["realtime"].get_ref<const std::string&>();
+    if (rt == "refused" || rt == "partial") {
+      flags |= kDriveHealthRealtimeRefused;
+    }
+  }
+  if (row.contains("realtime_refused") && row["realtime_refused"].is_string() &&
+      !row["realtime_refused"].get_ref<const std::string&>().empty()) {
+    flags |= kDriveHealthRealtimeRefused;
+  }
+  if (positive_count("wake_failures") || positive_count("stalled_arms") ||
+      positive_count("wake_fallbacks") || positive_count("requests_skipped")) {
+    flags |= kDriveHealthDeliveryLoss;
+  }
+  if (flag_true("crash_loop")) flags |= kDriveHealthCrashLoop;
+  return flags;
 }
 
 }  // namespace
@@ -251,6 +289,7 @@ DriveSummary BuildDriveSummary(
       if (row.contains("quarantined") && row["quarantined"].is_boolean()) {
         node.quarantined = row["quarantined"].get<bool>();
       }
+      node.health_flags = ExtractHealthFlags(row);
       summary.nodes.push_back(std::move(node));
       studio_bridge_flags.push_back(is_studio_bridge);
     }
@@ -402,8 +441,15 @@ std::int64_t DriveSummaryFeed::NextDueNs() const {
   return pending_ && sent_ ? sent_ns_ + kIntervalNs : kNeverNs;
 }
 
+DriveFeed::DriveFeed() {
+  telemetry_.SetAlertRefreshInterval(
+      talos::telemetry::kDriveAlertRefreshIntervalNs);
+}
+
 void DriveFeed::Configure(std::uint32_t update_hz) {
   telemetry_.LimitUpdates(UpdateIntervalNs(update_hz));
+  telemetry_.SetAlertRefreshInterval(
+      talos::telemetry::kDriveAlertRefreshIntervalNs);
 }
 
 void DriveFeed::PumpImpl(std::string_view summary, const TelemetryState& state,

@@ -174,18 +174,31 @@ struct DriveChannels {
 };
 DriveChannels DriveFeedChannels(const DashboardLayout& layout);
 
+// Event-driven /drive alert refresh contract (REQ-OPS-35, REQ-OPS-37): alert
+// channels are sent immediately on any transition (bounded by update_hz) and
+// refreshed at 1 Hz steady-state so late/reconnecting viewers converge within
+// 1 s. Budgeted at 1 Hz steady-state + 1 Hz transition burst margin instead of
+// unconditionally at update_hz.
+inline constexpr std::int64_t kDriveAlertRefreshIntervalNs = 1'000'000'000;
+inline constexpr std::uint64_t kDriveAlertBudgetHz = 2;
+
 // The bytes one drive client can be sent in a second (README "Dashboard
-// layout", worst case): `update_hz` keyframes of `channel_count` channels,
-// framed, plus the drive summaries and heartbeats, framed, at their fastest.
-std::uint64_t DashboardWorstCaseBytesPerSecond(std::uint32_t update_hz,
-                                               std::size_t channel_count);
+// layout", worst case): `update_hz` keyframes of `channel_count` non-alert
+// channels, event-driven `alert_channel_count` alert channels at
+// min(update_hz, kDriveAlertBudgetHz), framed, plus the drive summaries and
+// heartbeats, framed, at their fastest.
+std::uint64_t DashboardWorstCaseBytesPerSecond(
+    std::uint32_t update_hz, std::size_t channel_count,
+    std::size_t alert_channel_count = 0);
 // Throws DashboardLayoutError naming the file and
 // `[dashboard].budget_bytes_per_s` when the worst case of a feed carrying
-// `channel_count` channels exceeds the layout's budget. Parsing runs it
-// with the named channels; a holder of the dictionary runs it again with
-// the count of its channels DriveFeedChannels carries.
+// `channel_count` non-alert channels and `alert_channel_count` alert channels
+// exceeds the layout's budget. Parsing runs it with the named channels; a
+// holder of the dictionary runs it again with the counts DriveFeedChannels
+// carries.
 void CheckDashboardBudget(const DashboardLayout& layout,
-                          std::size_t channel_count);
+                          std::size_t channel_count,
+                          std::size_t alert_channel_count = 0);
 
 // The JSON of /drive/layout.json (README "Dashboard layout"): every key
 // with its default filled in, every channel by its dictionary name.

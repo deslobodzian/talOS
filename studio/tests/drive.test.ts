@@ -10,7 +10,25 @@ import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
 
 import {AlertLevel, ChannelKind, type ChannelSpec, dictionaryId, encodeDictionaryPages, encodeValuePages, rawFromDouble} from '../src/encode';
-import {CONNECTING_GRACE_MS, DEAD_AFTER_MS, DECODE_RETRY_MS, type Link, RECONNECT_MS, RENDER_MS, REPLACED_CODE, SILENCE_MS, STALE_MS} from '../src/drive/feed';
+import {
+  CONNECTING_GRACE_MS,
+  DEAD_AFTER_MS,
+  DECODE_RETRY_MS,
+  DRIVE_HEALTH_CRASH_LOOP,
+  DRIVE_HEALTH_DELIVERY_LOSS,
+  DRIVE_HEALTH_ENDPOINT_MISMATCH,
+  DRIVE_HEALTH_LOG_CAPPED,
+  DRIVE_HEALTH_LOG_GAP,
+  DRIVE_HEALTH_REALTIME_REFUSED,
+  DRIVE_HEALTH_RECORDER_FAILED,
+  type Link,
+  parseSummary,
+  RECONNECT_MS,
+  RENDER_MS,
+  REPLACED_CODE,
+  SILENCE_MS,
+  STALE_MS
+} from '../src/drive/feed';
 import {parseLayout} from '../src/drive/layout';
 import {DrawSchedule, esc, GLYPH_PX, listColumns, listRowsFit, METRICS, nameCharsShown, NODE_STATE, renderDashboard, renderStatus, STALE_DRAW_LAG_MS} from '../src/drive/view';
 import {
@@ -1082,5 +1100,39 @@ test('list selectors keep the margin, padding, gap and height listRowsFit models
         assert.fail(`${selectors.join(', ')} sets ${property}: ${value}`);
     }
   }
+});
+
+// REQ-OPS-35: parseSummary parses DriveSummaryNode health_flags bitmask cleanly
+// and stays backwards-compatible (0) when omitted or malformed.
+test('parseSummary parses health_flags bitmask and defaults to 0 when absent or invalid', () => {
+  const allBits = DRIVE_HEALTH_RECORDER_FAILED | DRIVE_HEALTH_LOG_GAP |
+      DRIVE_HEALTH_LOG_CAPPED | DRIVE_HEALTH_ENDPOINT_MISMATCH |
+      DRIVE_HEALTH_REALTIME_REFUSED | DRIVE_HEALTH_DELIVERY_LOSS |
+      DRIVE_HEALTH_CRASH_LOOP;
+  assert.equal(allBits, 0x7F);
+
+  const summary = parseSummary({
+    kind: 'talos.drive.summary',
+    session: '42',
+    supervised: true,
+    registry: true,
+    omitted: 0,
+    nodes: [
+      {name: 'healthy', alive: true, critical: true, restarts: 0, quarantined: false, drives: null},
+      {name: 'faulted', alive: true, critical: true, restarts: 3, quarantined: false, drives: null,
+       health_flags: allBits},
+      {name: 'bad_neg', alive: true, health_flags: -1},
+      {name: 'bad_float', alive: true, health_flags: 1.5},
+      {name: 'bad_str', alive: true, health_flags: '3'},
+      {name: 'bad_overflow', alive: true, health_flags: 0x1_0000_0000}
+    ]
+  });
+  assert.ok(summary !== null);
+  assert.equal(summary.nodes[0].health_flags, 0);
+  assert.equal(summary.nodes[1].health_flags, allBits);
+  assert.equal(summary.nodes[2].health_flags, 0);
+  assert.equal(summary.nodes[3].health_flags, 0);
+  assert.equal(summary.nodes[4].health_flags, 0);
+  assert.equal(summary.nodes[5].health_flags, 0);
 });
 

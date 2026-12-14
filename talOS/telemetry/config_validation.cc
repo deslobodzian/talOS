@@ -342,12 +342,18 @@ void CheckDashboardAgainstDictionary(
     }
   }
   const DriveChannels feed = DriveFeedChannels(layout);
-  const auto carried = static_cast<std::size_t>(
-      std::ranges::count_if(dictionary, [&feed](const ChannelDef& def) {
-        return feed.Carries(def.name,
-                            def.alert != Talos::Telemetry::AlertLevel_None);
-      }));
-  CheckDashboardBudget(layout, carried);
+  std::size_t carried_channels = 0;
+  std::size_t carried_alerts = 0;
+  for (const ChannelDef& def : dictionary) {
+    const bool is_alert = def.alert != Talos::Telemetry::AlertLevel_None;
+    if (!feed.Carries(def.name, is_alert)) continue;
+    if (is_alert) {
+      ++carried_alerts;
+    } else {
+      ++carried_channels;
+    }
+  }
+  CheckDashboardBudget(layout, carried_channels, carried_alerts);
 }
 
 std::vector<std::string> ReadTelemetryGlobParam(

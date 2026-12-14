@@ -218,6 +218,16 @@ class DriveMask {
   std::vector<std::uint8_t> mask_;
 };
 
+// Compact per-node health fault bitmask carried on DriveSummaryNode (omitted
+// from JSON when 0 so healthy nodes add 0 bytes against kDriveSummaryMaxBytes).
+inline constexpr std::uint32_t kDriveHealthRecorderFailed = 1u << 0;
+inline constexpr std::uint32_t kDriveHealthLogGap = 1u << 1;
+inline constexpr std::uint32_t kDriveHealthLogCapped = 1u << 2;
+inline constexpr std::uint32_t kDriveHealthEndpointMismatch = 1u << 3;
+inline constexpr std::uint32_t kDriveHealthRealtimeRefused = 1u << 4;
+inline constexpr std::uint32_t kDriveHealthDeliveryLoss = 1u << 5;
+inline constexpr std::uint32_t kDriveHealthCrashLoop = 1u << 6;
+
 // One node of the drive summary.
 struct DriveSummaryNode {
   std::string name;
@@ -227,6 +237,7 @@ struct DriveSummaryNode {
   bool quarantined{false};
   std::optional<std::string> drives;
   bool outputs_held{false};
+  std::uint32_t health_flags{0};
 };
 
 struct DriveSummary {
@@ -325,6 +336,7 @@ class DriveFeed {
     return update_hz == 0 ? kSecondNs : (kSecondNs + update_hz - 1) / update_hz;
   }
 
+  DriveFeed();
   void Configure(std::uint32_t update_hz);
 
   template <class Afford, class SendText, class SendBinary>

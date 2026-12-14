@@ -27,7 +27,11 @@ if not __package__:
                 sys.path.insert(0, _root)
             break
 
-from talOS.launcher.session_report_lib.analysis import analyze, strict_failures
+from talOS.launcher.session_report_lib.analysis import (
+    alert_failures,
+    analyze,
+    strict_failures,
+)
 from talOS.launcher.session_report_lib.metrics import controller_link
 from talOS.launcher.session_report_lib.records import (
     TARGET_AGE_LIMIT_MS,
@@ -60,6 +64,8 @@ def main():
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--strict", action="store_true",
                         help="exit 2 unless every required verdict passes and the session is complete")
+    parser.add_argument("--fail-on-alerts", action="store_true",
+                        help="exit 2 when any error-level alert was active during the session")
     args = parser.parse_args()
     try:
         manifest = load_manifest(args.session / "manifest.json")
@@ -75,11 +81,15 @@ def main():
                          meta.get("hardware_not_decoded"),
                          missing_logs(args.session, manifest))
         print(json.dumps(report, indent=2, allow_nan=False) if args.json else markdown(report))
-        if not args.strict:
-            return 0
-        failures = strict_failures(report)
-        for failure in failures:
-            print(f"session_report: strict: {failure}", file=sys.stderr)
+        failures = []
+        if args.strict:
+            for failure in strict_failures(report):
+                print(f"session_report: strict: {failure}", file=sys.stderr)
+                failures.append(failure)
+        if args.fail_on_alerts:
+            for failure in alert_failures(report):
+                print(f"session_report: alert: {failure}", file=sys.stderr)
+                failures.append(failure)
         return 2 if failures else 0
     except (OSError, ValueError, KeyError, TypeError, RecursionError,
             subprocess.CalledProcessError) as error:

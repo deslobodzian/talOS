@@ -17,7 +17,7 @@ import type {
   Severity,
   SystemDetector
 } from './types';
-import type {SessionManifest} from './manifest';
+import type {ManifestNode, SessionManifest} from './manifest';
 import {driverStationMode} from './robot';
 
 const DS = 'hw/state/driver_station/';
@@ -104,6 +104,9 @@ function boolEdge(id: string, channel: string, category: EventCategory,
 // not flood the event log while a robot sits disabled refusing commands.
 const STOP_AFTER_NS = 1_000_000_000n;
 const CLASSIFY_AFTER_NS = 500_000_000n;
+const REJECT_SPIKE_MIN_DELTA = 5;
+const REJECT_SPIKE_WINDOW_NS = 500_000_000n;
+const REJECT_SPIKE_BURST_DELTA = 10;
 
 type Run = {
   severity: Severity;
@@ -140,6 +143,9 @@ type IncrementOptions = {
   // Decides the start event from the run observed so far. Returns a stamped
   // draft once the run is classifiable, or null to keep observing.
   classifyStart?: (name: string, run: Run, frame: Snapshot) => StampedDraft|null;
+  // When true, a deferred run that ends without ever being classified is
+  // silently dropped instead of emitting an informational fallback event.
+  suppressUnclassified?: boolean;
 };
 
 function incrementDetector(options: IncrementOptions): FrameDetector & {reset(): void} {
@@ -211,18 +217,20 @@ function incrementDetector(options: IncrementOptions): FrameDetector & {reset():
             run.pending = false;
             run.severity = classified.severity;
           } else if (!advanced && ts - run.lastAdvance_ns >= STOP_AFTER_NS) {
-            // A pending run never accumulated enough observed enabled time
-            // to justify a warning; unknown state is not evidence of a fault.
-            drafts.push({
-              severity: 'info',
-              category: options.category,
-              title: `${name} increasing`,
-              detail: run.sawKnownMode ? 'insufficient continuously enabled observations' :
-                  'the robot state was unknown throughout the run',
-              channel: name,
-              t0_ns: run.startTime_ns.toString()
-            });
-            drafts.push(stopDraft(name, run, ts));
+            if (!options.suppressUnclassified) {
+              // A pending run never accumulated enough observed enabled time
+              // to justify a warning; unknown state is not evidence of a fault.
+              drafts.push({
+                severity: 'info',
+                category: options.category,
+                title: `${name} increasing`,
+                detail: run.sawKnownMode ? 'insufficient continuously enabled observations' :
+                    'the robot state was unknown throughout the run',
+                channel: name,
+                t0_ns: run.startTime_ns.toString()
+              });
+              drafts.push(stopDraft(name, run, ts));
+            }
             runs.delete(name);
             continue;
           }
@@ -240,6 +248,10 @@ function incrementDetector(options: IncrementOptions): FrameDetector & {reset():
         run.stillIncreasing = false;
         if (ts - run.lastAdvance_ns < STOP_AFTER_NS) continue;
         if (run.pending) {
+          if (options.suppressUnclassified) {
+            runs.delete(name);
+            continue;
+          }
           drafts.push({
             severity: 'info',
             category: options.category,
@@ -297,6 +309,11 @@ export function createFrameDetectors(): FrameDetector[] {
   // The RoboRIO's acknowledgement of the configuration push lost/regained.
   boolEdge('link-configured', 'hw/status/configured', 'hardware',
            'Config acknowledged', 'Config not acknowledged', 'info', 'warn'),
+  // Bridge-to-RoboRIO clock synchronization lost/regained.
+  boolEdge('hw-clock-offset-valid', 'hw/status/clock_offset_valid', 'hardware',
+           'Clock offset valid', 'Clock offset invalid', 'info', 'warn'),
+  boolEdge('hw-clock-unsynced', 'hw/status/alert_error_clock_unsynced', 'hardware',
+           'Clock unsynced', 'Clock synced', 'error', 'info'),
   // Motor faults distinguish newly set bits from resolved bits.
   maskEdge('link-fault-mask', 'hw/status/motor_fault_mask',
            'Motor fault bits set', 'Motor fault bits resolved', ''),
@@ -374,6 +391,80 @@ export function createFrameDetectors(): FrameDetector[] {
     severity: 'info',
     category: 'hardware'
   }),
+  // Bridge UDP socket and incoming State loss counters, reported as runs.
+  incrementDetector({
+    id: 'counter-udp-link',
+    match: name => /^hw\/status\/(socket_send_failures_count|state_sequence_gaps_count|state_decode_failures_count)$/.test(name),
+    severity: 'warn',
+    category: 'hardware'
+  }),
+  // CAN bus-off (error) and TX buffer full (warn) counters, reported as runs.
+  incrementDetector({
+    id: 'counter-can-bus-off',
+    match: name => /(^|\/)bus_off_count$/.test(name),
+    severity: 'error',
+    category: 'hardware'
+  }),
+  incrementDetector({
+    id: 'counter-can-tx-full',
+    match: name => /(^|\/)transmit_buffer_full_count$/.test(name),
+    severity: 'warn',
+    category: 'hardware'
+  }),
+  // Estimator observation rejections: ignore isolated outliers and warn on
+  // sustained spikes (>= REJECT_SPIKE_MIN_DELTA over >= REJECT_SPIKE_WINDOW_NS,
+  // or a rapid burst >= REJECT_SPIKE_BURST_DELTA).
+  incrementDetector({
+    id: 'estimator-observation-rejected-spike',
+    match: name => /\/state\/observation_rejected_count$/.test(name),
+    severity: 'warn',
+    category: 'estimator',
+    defer: () => true,
+    suppressUnclassified: true,
+    classifyStart(name, run, frame) {
+      const delta = run.lastValue - run.startValue;
+      const elapsedNs = BigInt(frame.timestamp_ns) - run.startTime_ns;
+      if (delta >= REJECT_SPIKE_BURST_DELTA ||
+          (delta >= REJECT_SPIKE_MIN_DELTA && elapsedNs >= REJECT_SPIKE_WINDOW_NS)) {
+        return {
+          severity: 'warn',
+          category: 'estimator',
+          title: `${name} sustained spike`,
+          detail: `+${delta} rejections`,
+          channel: name,
+          t0_ns: run.startTime_ns.toString()
+        };
+      }
+      return null;
+    }
+  }),
+  // Camera capture stalls and V4L2/backend control failures, reported as runs.
+  incrementDetector({
+    id: 'counter-camera',
+    match: name => /\/(status|state)\/(stall_count|control_failure_count)$/.test(name),
+    severity: 'warn',
+    category: 'vision'
+  }),
+  // Drivetrain validity flags (`*/state/modules_valid`, `*/state/yaw_valid`):
+  // warn when either drops false.
+  {
+    id: 'drivetrain-valid-edge',
+    detect(prev, next) {
+      const drafts: EventDraft[] = [];
+      for (const name of Object.keys(next.channels)) {
+        if (!/\/state\/(modules_valid|yaw_valid)$/.test(name)) continue;
+        const a = val(prev, name), b = val(next, name);
+        if (a === undefined || b === undefined || a === b || b !== 0) continue;
+        drafts.push({
+          severity: 'warn',
+          category: 'mechanism',
+          title: `${name} invalid`,
+          channel: name
+        });
+      }
+      return drafts;
+    }
+  },
   // Any `*/status/healthy` edge: warn when it turns false.
   {
     id: 'health-edge',
@@ -517,8 +608,14 @@ export type ManifestDetector = {
   detect(prev: SessionManifest|null, next: SessionManifest): EventDraft[];
 };
 
+function isRealtimeRefused(node: ManifestNode): boolean {
+  return node.realtime === 'refused' || node.realtime === 'partial' ||
+      Boolean(node.realtime_refused);
+}
+
 // Detectors over session-manifest updates: the launcher restarts a node and
-// flips its failure flag, and the manifest is the only place either is visible.
+// flips its failure/supervision flags, and the manifest is the only place
+// they are visible.
 export const MANIFEST_DETECTORS: ManifestDetector[] = [
   {
     id: 'manifest-node',
@@ -541,6 +638,89 @@ export const MANIFEST_DETECTORS: ManifestDetector[] = [
             title: `${node.name} failed`
           });
         }
+      }
+      return drafts;
+    }
+  },
+  {
+    id: 'manifest-quarantined',
+    detect(prev, next) {
+      const drafts: EventDraft[] = [];
+      for (const node of next.nodes) {
+        const before = prev?.nodes.find(n => n.name === node.name);
+        if (!before || before.quarantined || !node.quarantined) continue;
+        drafts.push({
+          severity: 'error',
+          category: 'system',
+          title: `${node.name} quarantined`
+        });
+      }
+      return drafts;
+    }
+  },
+  {
+    id: 'manifest-log-capped',
+    detect(prev, next) {
+      const drafts: EventDraft[] = [];
+      for (const node of next.nodes) {
+        const before = prev?.nodes.find(n => n.name === node.name);
+        if (!before || before.log_capped || !node.log_capped) continue;
+        drafts.push({
+          severity: 'warn',
+          category: 'system',
+          title: `${node.name} event log capped`
+        });
+      }
+      return drafts;
+    }
+  },
+  {
+    id: 'manifest-log-gap',
+    detect(prev, next) {
+      const drafts: EventDraft[] = [];
+      for (const node of next.nodes) {
+        const before = prev?.nodes.find(n => n.name === node.name);
+        if (!before || before.log_gap || !node.log_gap) continue;
+        drafts.push({
+          severity: 'warn',
+          category: 'system',
+          title: `${node.name} event log gap`
+        });
+      }
+      return drafts;
+    }
+  },
+  {
+    id: 'manifest-endpoint-mismatch',
+    detect(prev, next) {
+      const drafts: EventDraft[] = [];
+      for (const node of next.nodes) {
+        const before = prev?.nodes.find(n => n.name === node.name);
+        if (!before || before.endpoint_mismatch || !node.endpoint_mismatch) continue;
+        drafts.push({
+          severity: 'error',
+          category: 'system',
+          title: `${node.name} endpoint mismatch`
+        });
+      }
+      return drafts;
+    }
+  },
+  {
+    id: 'manifest-realtime',
+    detect(prev, next) {
+      const drafts: EventDraft[] = [];
+      for (const node of next.nodes) {
+        const before = prev?.nodes.find(n => n.name === node.name);
+        if (!before || isRealtimeRefused(before) || !isRealtimeRefused(node)) continue;
+        const actuation = node.loop_tier === 'control' || node.loop_tier === 'bridge';
+        const draft: EventDraft = {
+          severity: actuation ? 'error' : 'warn',
+          category: 'system',
+          title: `${node.name} realtime ${node.realtime === 'partial' ? 'partial' : 'refused'}`
+        };
+        if (node.realtime_refused) draft.detail = node.realtime_refused;
+        drafts.push(draft);
       }
       return drafts;
     }
