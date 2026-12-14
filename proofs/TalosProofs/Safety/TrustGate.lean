@@ -7,7 +7,7 @@ Formal model and machine-checked safety proofs for:
   `HardwareNode::Impl::CommandDueUs`)
 - `talOS/bridge/node.h` (`HardwareNode::kCommandCoalesceWindowUs = 1500`)
 
-## Requirements Verified
+Requirements Verified:
 - `REQ-SAFE-02`: Disabled or uncommissioned robots never actuate outputs.
 - `REQ-SAFE-07`: Fail-closed hardware trust gating across identity, epoch,
   ownership, and owner-timeout boundaries.

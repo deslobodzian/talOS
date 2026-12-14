@@ -6,7 +6,7 @@ Formal model and machine-checked safety proofs for:
 - `frc/driver/heading_hold.h` (`driver::HeadingHold`)
 - `talOS/teleop/deadband.h` (`talos::teleop::Deadband`, `talos::teleop::ArmingNeutral`)
 
-## Requirements Verified
+Requirements Verified:
 - `REQ-SAFE-02`: Unarmed / waiting-for-neutral states never emit chassis motion.
 - `REQ-SAFE-13`: Invalid or unlocalized heading raises `alert_warning_heading_lockout`
   and disables heading-hold actuation, without silently reinterpreting held sticks.

@@ -7,7 +7,7 @@ Formal model and machine-checked safety proofs for:
 - `frc/autonomous/auto_coordinator.cc` (`Phase::SPINUP`, `Phase::FEED`, `Phase::DRIVE`,
   `Phase::ABORTED`, `Phase::IDLE`, shot-timer latching & shooter-gated feed)
 
-## Requirements Verified
+Requirements Verified:
 - `REQ-SAFE-02`: Disabled ticks never emit non-neutral actuator targets.
 - `REQ-SAFE-07`: Fail-closed autonomous target-lane gating — disabled, `Idle`, or
   `Aborted` phases release all actuator target lanes (`drive`, `shooter`, `intake`).

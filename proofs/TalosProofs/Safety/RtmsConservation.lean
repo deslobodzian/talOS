@@ -8,7 +8,7 @@ Formal model and machine-checked safety proofs for:
 - `talOS/events/realtime_event_loop.cc` (`RealtimeEventLoopCore::drain_messages`
   `OVERWRITE_OLDEST` & `ReadResult::TORN` drop accounting)
 
-## Requirements Verified
+Requirements Verified:
 - `REQ-RT-12`: Lock-free ring-buffer read validation never delivers a lapped /
   torn slot as `ReadResult::OK`, and reader cursors never overtake the writer.
 - `REQ-OPS-17`: Exact drop accounting across writes, overwrites, `OK` reads,

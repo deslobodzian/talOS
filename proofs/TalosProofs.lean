@@ -1,5 +1,15 @@
 -- Root module for talOS Lean 4 formal proofs.
--- Imports are wired by the swarm coordinator after wire-prover and safety-prover land.
+-- Importing every module here ensures `lake build` machine-checks the full
+-- Flight (wire codecs + voltage safety) and Breeze (safety state machines)
+-- verification suite in one command.
+import TalosProofs.ProtocolFrame
+import TalosProofs.GatewayHealth
+import TalosProofs.VoltageSafety
+import TalosProofs.Safety.TrustGate
+import TalosProofs.Safety.FieldOrientedArming
+import TalosProofs.Safety.RtmsConservation
+import TalosProofs.Safety.AutoInterlock
+
 namespace TalosProofs
 def version : Nat := 1
 end TalosProofs
