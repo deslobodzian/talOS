@@ -1,0 +1,10 @@
+name = "talos_proofs"
+version = "0.1.0"
+defaultTargets = ["TalosProofs", "diff_oracle"]
+
+[[lean_lib]]
+name = "TalosProofs"
+
+[[lean_exe]]
+name = "diff_oracle"
+root = "DiffOracle"
