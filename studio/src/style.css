@@ -22,68 +22,15 @@
  * with a teal accent. No web fonts: everything falls back to the system stack.
  */
 
+@import '@shared/tokens.css';
+
 /* --- 1. Tokens ------------------------------------------------------------ */
+/* Shared typography, spacing, radii, and control-room dark palette custom
+ * properties live in `studio/shared/tokens.css`. Keep only Studio's compact
+ * default radius override here. */
 
 :root {
-  /* surfaces */
-  --bg: #0b121c;
-  --surface: #111c29;
-  --surface-2: #182331;
-  --surface-3: #152130;
-  --surface-hover: #16222f;
-  --header-bg: #101925;
-  --nav-bg: #0e1723;
-
-  /* borders */
-  --border: #293747;
-  --border-2: #2a394a;
-  --border-soft: #223040;
-  --border-subtle: #1c2836;
-
-  /* text */
-  --text: #d9e3ee;
-  --text-2: #c5d3e2;
-  --text-3: #8497aa;
-  --muted: #7f95a9;
-  --faint: #5f7488;
-
-  /* accent (teal) */
-  --accent: #48e1cf;
-  --accent-soft: #4ae0cb;
-  --accent-ink: #082a26;
-
-  /* status */
-  --ok: #6fd8c9;
-  --warn: #ff9db0;
-  --error: #ff778b;
-  --info: #9dc2f5;
-
-  /* Driver Station modes */
-  --ds-disabled: #7c8896;
-  --ds-autonomous: #b59bff;
-  --ds-teleop: #48e1cf;
-  --ds-test: #ffbd69;
-  --ds-estop: #ff778b;
-  --ds-disconnected: #ff778b;
-
-  /* spacing */
-  --space-1: 4px;
-  --space-2: 8px;
-  --space-3: 12px;
-  --space-4: 16px;
-  --space-5: 24px;
-
-  /* radius */
-  --radius-sm: 4px;
   --radius: 5px;
-  --radius-md: 7px;
-  --radius-lg: 9px;
-
-  /* fonts */
-  --font-sans: system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial,
-      sans-serif;
-  --font-mono: ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas,
-      monospace;
 }
 
 /* --- 2. Reset and base ---------------------------------------------------- */

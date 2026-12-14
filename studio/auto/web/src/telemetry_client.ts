@@ -4,19 +4,36 @@
 // Design guarantees:
 //   - High-rate pose trail lives in a fixed-capacity ring buffer OUTSIDE React
 //     state so canvas frames animate at 60 Hz with zero GC/re-render churn.
-//   - Decodes both talOS `TLM3` FlatBuffers frames (via Studio's
+//   - Decodes both talOS `TLM3` FlatBuffers frames (via Studio's shared
 //     TelemetryDecoder) and JSON pose frames for lightweight testing/replay.
 //   - Enforces the strict 500 ms freshness threshold (`Connected` -> `Stale`),
-//     auto-reconnects with exponential backoff, and cleans up every timer and
-//     socket on disconnect/unmount.
+//     auto-reconnects with exponential backoff via `@shared/ws_client`, and
+//     cleans up every timer and socket on disconnect/unmount.
 
-import {poseValid, TelemetryDecoder} from '../../../src/core';
+import {poseValid, TelemetryDecoder} from '@shared/core';
+import {
+  DEFAULT_BACKOFF_FACTOR,
+  DEFAULT_INITIAL_BACKOFF_MS,
+  DEFAULT_MAX_BACKOFF_MS,
+  normalizeTelemetryWsUrl,
+  ReconnectingWsClient,
+  type WebSocketFactory,
+  type WebSocketLike,
+} from '@shared/ws_client';
 import type {LivePoseSample, TelemetryConnectionState} from './types';
+
+export {
+  normalizeTelemetryWsUrl,
+  type WebSocketFactory,
+  type WebSocketLike,
+};
 
 export const POSE_STALE_THRESHOLD_MS = 500;
 const TRAIL_CAPACITY = 600;
-const INITIAL_BACKOFF_MS = 500;
-const MAX_BACKOFF_MS = 5000;
+const STATE_EMIT_THROTTLE_MS = 120;
+const FRESHNESS_WATCHDOG_MS = 150;
+const REPLAY_TICK_MS = 50;
+const DEFAULT_POSE_STD_M = 0.02;
 
 export interface PoseTrailPoint {
   x_m: number;
@@ -128,34 +145,6 @@ export function evaluateStampEligibility(
 export type TelemetryStateListener = (state: TelemetryConnectionState) => void;
 export type TelemetryFrameListener = () => void;
 
-export interface WebSocketLike {
-  binaryType: string;
-  onopen: (() => void) | null;
-  onclose: ((ev: {code?: number; reason?: string}) => void) | null;
-  onerror: (() => void) | null;
-  onmessage: ((ev: {data: unknown}) => void) | null;
-  close(): void;
-}
-
-export type WebSocketFactory = (url: string) => WebSocketLike;
-
-export function normalizeTelemetryWsUrl(target: string): string {
-  const trimmed = target.trim();
-  if (trimmed.startsWith('ws://') || trimmed.startsWith('wss://')) {
-    return trimmed;
-  }
-  if (trimmed.startsWith('http://')) {
-    return `ws://${trimmed.slice(7).replace(/\/$/, '')}/telemetry`;
-  }
-  if (trimmed.startsWith('https://')) {
-    return `wss://${trimmed.slice(8).replace(/\/$/, '')}/telemetry`;
-  }
-  const cleanHost = trimmed.replace(/\/$/, '');
-  return cleanHost.includes('/telemetry')
-    ? `ws://${cleanHost}`
-    : `ws://${cleanHost}/telemetry`;
-}
-
 export class PitTelemetryClient {
   readonly trail = new PoseRingBuffer(TRAIL_CAPACITY);
   private state: TelemetryConnectionState = {
@@ -169,24 +158,19 @@ export class PitTelemetryClient {
   private readonly stateListeners = new Set<TelemetryStateListener>();
   private readonly frameListeners = new Set<TelemetryFrameListener>();
   private readonly decoder = new TelemetryDecoder();
-  private readonly wsFactory: WebSocketFactory;
+  private readonly wsFactory?: WebSocketFactory;
   private readonly nowFn: () => number;
 
-  private socket: WebSocketLike | null = null;
-  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private wsClient: ReconnectingWsClient | null = null;
   private freshnessTimer: ReturnType<typeof setInterval> | null = null;
   private replayTimer: ReturnType<typeof setInterval> | null = null;
-  private backoffMs = INITIAL_BACKOFF_MS;
-  private wantedOpen = false;
   private lastEmitMs = 0;
 
   constructor(
     wsFactory?: WebSocketFactory,
     nowFn: () => number = () => Date.now(),
   ) {
-    this.wsFactory =
-      wsFactory ??
-      (url => new WebSocket(url) as unknown as WebSocketLike);
+    this.wsFactory = wsFactory;
     this.nowFn = nowFn;
   }
 
@@ -207,7 +191,7 @@ export class PitTelemetryClient {
 
   private emitState(force = false): void {
     const now = this.nowFn();
-    if (!force && now - this.lastEmitMs < 120) return;
+    if (!force && now - this.lastEmitMs < STATE_EMIT_THROTTLE_MS) return;
     this.lastEmitMs = now;
     const snap = {...this.state};
     for (const cb of this.stateListeners) cb(snap);
@@ -226,8 +210,6 @@ export class PitTelemetryClient {
     this.stopTimersAndSocket();
     this.trail.clear();
     this.decoder.reset();
-    this.wantedOpen = true;
-    this.backoffMs = INITIAL_BACKOFF_MS;
     this.state = {
       status: 'connecting',
       target: cleaned,
@@ -237,7 +219,49 @@ export class PitTelemetryClient {
       mode: 'live',
     };
     this.emitState(true);
-    this.openSocket(cleaned);
+    const client = new ReconnectingWsClient({
+      wsFactory: this.wsFactory,
+      initialBackoffMs: DEFAULT_INITIAL_BACKOFF_MS,
+      maxBackoffMs: DEFAULT_MAX_BACKOFF_MS,
+      backoffFactor: DEFAULT_BACKOFF_FACTOR,
+      reconnectOnConstructError: true,
+      onOpen: () => {
+        this.state = {
+          ...this.state,
+          status: 'connected',
+          error: null,
+        };
+        this.emitState(true);
+      },
+      onText: text => this.handleTextFrame(text, cleaned),
+      onBinary: bytes => this.handleBinaryFrame(bytes, cleaned),
+      onError: () => {
+        this.state = {
+          ...this.state,
+          status: 'error',
+          error: `Telemetry link error on ${cleaned}`,
+        };
+        this.emitState(true);
+      },
+      onClose: () => {
+        this.state = {
+          ...this.state,
+          status: 'stale',
+          error: `Telemetry socket closed on ${cleaned}; reconnecting…`,
+        };
+        this.emitState(true);
+      },
+      onConstructError: err => {
+        this.state = {
+          ...this.state,
+          status: 'error',
+          error: err instanceof Error ? err.message : String(err),
+        };
+        this.emitState(true);
+      },
+    });
+    this.wsClient = client;
+    client.connect(normalizeTelemetryWsUrl(cleaned));
     this.startFreshnessWatchdog();
   }
 
@@ -248,7 +272,6 @@ export class PitTelemetryClient {
   ): void {
     this.stopTimersAndSocket();
     this.trail.clear();
-    this.wantedOpen = false;
     const startMs = this.nowFn();
     const pts =
       waypoints.length >= 2
@@ -293,11 +316,10 @@ export class PitTelemetryClient {
       });
     };
     tick();
-    this.replayTimer = setInterval(tick, 50);
+    this.replayTimer = setInterval(tick, REPLAY_TICK_MS);
   }
 
   disconnect(): void {
-    this.wantedOpen = false;
     this.stopTimersAndSocket();
     this.state = {
       status: 'offline',
@@ -347,133 +369,70 @@ export class PitTelemetryClient {
     this.emitState(changed || nextStatus === 'stale');
   }
 
-  private openSocket(target: string): void {
-    const url = normalizeTelemetryWsUrl(target);
-    let ws: WebSocketLike;
-    try {
-      ws = this.wsFactory(url);
-    } catch (err) {
-      this.state = {
-        ...this.state,
-        status: 'error',
-        error: err instanceof Error ? err.message : String(err),
-      };
-      this.emitState(true);
-      this.scheduleReconnect(target);
-      return;
-    }
-
-    this.socket = ws;
-    ws.binaryType = 'arraybuffer';
-    ws.onopen = () => {
-      if (this.socket !== ws) return;
-      this.backoffMs = INITIAL_BACKOFF_MS;
-      this.state = {
-        ...this.state,
-        status: 'connected',
-        error: null,
-      };
-      this.emitState(true);
-    };
-    ws.onmessage = ev => {
-      if (this.socket !== ws) return;
-      this.handleMessage(ev.data, target);
-    };
-    ws.onerror = () => {
-      if (this.socket !== ws) return;
-      this.state = {
-        ...this.state,
-        status: 'error',
-        error: `Telemetry link error on ${target}`,
-      };
-      this.emitState(true);
-    };
-    ws.onclose = () => {
-      if (this.socket !== ws) return;
-      this.socket = null;
-      if (!this.wantedOpen) return;
-      this.state = {
-        ...this.state,
-        status: 'stale',
-        error: `Telemetry socket closed on ${target}; reconnecting…`,
-      };
-      this.emitState(true);
-      this.scheduleReconnect(target);
-    };
-  }
-
-  private handleMessage(data: unknown, target: string): void {
+  private handleTextFrame(data: string, target: string): void {
     const now = this.nowFn();
-    if (typeof data === 'string') {
-      try {
-        const parsed = JSON.parse(data) as Record<string, unknown>;
-        if (
-          typeof parsed.x_m === 'number' &&
-          typeof parsed.y_m === 'number' &&
-          typeof parsed.yaw_rad === 'number'
-        ) {
-          this.ingestPose({
-            x_m: parsed.x_m,
-            y_m: parsed.y_m,
-            yaw_rad: parsed.yaw_rad,
-            valid: parsed.valid !== false,
-            pose_std_m: typeof parsed.pose_std_m === 'number' ? parsed.pose_std_m : 0.02,
-            received_at_ms:
-              typeof parsed.received_at_ms === 'number' ? parsed.received_at_ms : now,
-            source: target,
-          });
-        }
-      } catch {
-        // Ignore malformed text frames without crashing stream.
+    try {
+      const parsed = JSON.parse(data) as Record<string, unknown>;
+      if (
+        typeof parsed.x_m === 'number' &&
+        typeof parsed.y_m === 'number' &&
+        typeof parsed.yaw_rad === 'number'
+      ) {
+        this.ingestPose({
+          x_m: parsed.x_m,
+          y_m: parsed.y_m,
+          yaw_rad: parsed.yaw_rad,
+          valid: parsed.valid !== false,
+          pose_std_m:
+            typeof parsed.pose_std_m === 'number' &&
+            Number.isFinite(parsed.pose_std_m)
+              ? parsed.pose_std_m
+              : DEFAULT_POSE_STD_M,
+          received_at_ms:
+            typeof parsed.received_at_ms === 'number' &&
+            Number.isFinite(parsed.received_at_ms)
+              ? parsed.received_at_ms
+              : now,
+          source: target,
+        });
       }
-      return;
-    }
-
-    if (data instanceof ArrayBuffer || data instanceof Uint8Array) {
-      const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
-      try {
-        const snapshots = this.decoder.decodeAll(bytes);
-        const snap = snapshots.at(-1);
-        if (snap) {
-          const xStd = snap.channels['pose/x_std_m'] ?? 0.02;
-          const yStd = snap.channels['pose/y_std_m'] ?? 0.02;
-          this.ingestPose({
-            x_m: snap.chassis.x,
-            y_m: snap.chassis.y,
-            yaw_rad: snap.chassis.yaw,
-            valid: poseValid(snap),
-            pose_std_m: Math.hypot(xStd, yStd) / Math.SQRT2,
-            received_at_ms: now,
-            source: target,
-          });
-        }
-      } catch {
-        // Ignore malformed binary telemetry frames.
-      }
+    } catch {
+      // Ignore malformed text frames without crashing stream.
     }
   }
 
-  private scheduleReconnect(target: string): void {
-    if (!this.wantedOpen) return;
-    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-    const delay = this.backoffMs;
-    this.backoffMs = Math.min(MAX_BACKOFF_MS, Math.round(this.backoffMs * 1.8));
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null;
-      if (this.wantedOpen) this.openSocket(target);
-    }, delay);
+  private handleBinaryFrame(bytes: Uint8Array, target: string): void {
+    const now = this.nowFn();
+    try {
+      const snapshots = this.decoder.decodeAll(bytes);
+      const snap = snapshots.at(-1);
+      if (snap) {
+        const xStd = snap.channels['pose/x_std_m'] ?? DEFAULT_POSE_STD_M;
+        const yStd = snap.channels['pose/y_std_m'] ?? DEFAULT_POSE_STD_M;
+        this.ingestPose({
+          x_m: snap.chassis.x,
+          y_m: snap.chassis.y,
+          yaw_rad: snap.chassis.yaw,
+          valid: poseValid(snap),
+          pose_std_m: Math.hypot(xStd, yStd) / Math.SQRT2,
+          received_at_ms: now,
+          source: target,
+        });
+      }
+    } catch {
+      // Ignore malformed binary telemetry frames.
+    }
   }
 
   private startFreshnessWatchdog(): void {
     if (this.freshnessTimer) clearInterval(this.freshnessTimer);
-    this.freshnessTimer = setInterval(() => this.checkFreshness(), 150);
+    this.freshnessTimer = setInterval(
+      () => this.checkFreshness(),
+      FRESHNESS_WATCHDOG_MS,
+    );
   }
 
   private stopTimersAndSocket(): void {
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
     if (this.freshnessTimer) {
       clearInterval(this.freshnessTimer);
       this.freshnessTimer = null;
@@ -482,23 +441,13 @@ export class PitTelemetryClient {
       clearInterval(this.replayTimer);
       this.replayTimer = null;
     }
-    if (this.socket) {
-      const s = this.socket;
-      this.socket = null;
-      s.onopen = null;
-      s.onclose = null;
-      s.onerror = null;
-      s.onmessage = null;
-      try {
-        s.close();
-      } catch {
-        // ignore
-      }
+    if (this.wsClient) {
+      this.wsClient.close();
+      this.wsClient = null;
     }
   }
 
   dispose(): void {
-    this.wantedOpen = false;
     this.stopTimersAndSocket();
     this.stateListeners.clear();
     this.frameListeners.clear();

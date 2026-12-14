@@ -6,6 +6,10 @@
 // system-graph delta/rate pipeline, and bounded `/declared.json` fetch run in
 // both browser Web Workers and Node.js.
 
+import {
+  DEFAULT_RECONNECT_MS,
+  nextReconnectDelayMs,
+} from '../../shared/ws_client';
 import {type Dictionary, type Snapshot, TelemetryDecoder, type Timeline} from '../core';
 import {type HistoryHooks, TelemetryHistory} from '../history';
 import {
@@ -21,19 +25,13 @@ import {
 
 import {PayloadTooLargeError, readBoundedText} from './http';
 
-export const DEFAULT_RECONNECT_MS = 1000;
+export {DEFAULT_RECONNECT_MS, nextReconnectDelayMs};
 
 // Stream and sequence key used to identify snapshots whose arrival age is
 // unknown (the bridge's connect-time keyframe carries the latest tick it holds,
 // which may predate this connection if telemetry has stopped).
 export function ageKey(frame: Snapshot): string {
   return `${frame.stream_id}:${frame.sequence_id}`;
-}
-
-// Computes the next exponential reconnect backoff delay capped at `maxMs`.
-export function nextReconnectDelayMs(
-    currentMs: number, maxMs: number, factor = 1.8): number {
-  return Math.min(maxMs, Math.round(currentMs * factor));
 }
 
 export type GraphStats = {

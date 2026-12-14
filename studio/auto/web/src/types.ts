@@ -1,20 +1,17 @@
 // Exact typed JSON API & `.path.json` v1 contract for `//studio/auto:auto_builder`.
 
+import type {
+  AllianceFlip,
+  FieldDimensions,
+  FrcFieldPreset,
+} from '@shared/frc_fields';
+
+export type {AllianceFlip, FieldDimensions, FrcFieldPreset};
+
 export type Alliance = 'blue' | 'red';
-export type AllianceFlip = 'rotate' | 'mirror';
 export type ThemeMode = 'light' | 'dark';
 export type PlaybackSpeed = 0.25 | 0.5 | 1;
 export type GridSnapM = 0 | 0.1 | 0.25 | 0.5;
-
-export interface FrcFieldPreset {
-  year: number;
-  label: string;
-  url: string;
-  width_px: number;
-  height_px: number;
-  pixels_per_m: number;
-  margin_m: number;
-}
 
 export type FieldBackgroundChoice =
   | {kind: 'frc'; year: number}
@@ -28,11 +25,6 @@ export type ToolMode =
   | 'add_event';
 export type LeftRailTab = 'routine' | 'paths' | 'actions' | 'diff';
 export type ActionKind = 'cpp' | 'python' | 'toml' | 'manifest';
-
-export interface FieldDimensions {
-  length_m: number;
-  width_m: number;
-}
 
 export interface Pose2D {
   x_m: number;

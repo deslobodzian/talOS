@@ -86,11 +86,13 @@ def _watch_and_stamp_talos(rctx, talos_root, stamp_tool):
         fail("studio_web: failed to list Studio inputs under %s: %s" % (talos_root, listed.stderr))
 
     watched_dirs = {"studio/src": True}
+    if talos_root.get_child("studio/shared").exists:
+        watched_dirs["studio/shared"] = True
     for rel in listed.stdout.splitlines():
         if not rel:
             continue
         rctx.watch(talos_root.get_child(rel))
-        if rel.startswith("studio/src/"):
+        if rel.startswith("studio/src/") or rel.startswith("studio/shared/"):
             parts = rel.split("/")
             for i in range(2, len(parts)):
                 watched_dirs["/".join(parts[:i])] = True

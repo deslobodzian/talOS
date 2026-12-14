@@ -929,9 +929,8 @@ test('REQ-SAFE-35: no agent source or transitive local import can write or send'
            imported.push(`${rel}: ${specifier}`);
            assert.ok(!FORBIDDEN_MODULES.has(specifier.replace(/^node:/, '')),
                      `${rel} imports ${specifier}`);
-           if (specifier.startsWith('.')) {
-             queue.push(resolveLocalImport(file, specifier));
-           }
+           if (specifier.startsWith('.')) queue.push(resolveLocalImport(file, specifier));
+           else if (specifier.startsWith('@shared/')) queue.push(resolveLocalImport(path.join(STUDIO_ROOT, 'shared', '_'), './' + specifier.slice(8)));
          };
 
          // Static import / export ... from '...' and side-effect import '...'
@@ -961,9 +960,9 @@ test('REQ-SAFE-35: no agent source or transitive local import can write or send'
            [...visited].map(f => path.relative(STUDIO_ROOT, f).replaceAll('\\', '/')));
        assert.ok(imported.some(i => i.endsWith(': ws')), imported.join('\n'));
        for (const expected of [
-              'agent/server.ts', 'agent/rpc.ts', 'agent/run.mjs',
-              'src/core.ts', 'src/history.ts', 'src/system.ts',
-              'src/data/freshness.ts', 'src/data/validate.ts', 'src/encode.ts'
+              'agent/server.ts', 'agent/rpc.ts', 'agent/run.mjs', 'src/core.ts', 'src/history.ts',
+              'src/system.ts', 'src/data/freshness.ts', 'src/data/validate.ts',
+              'shared/core.ts', 'shared/encode.ts', 'shared/ws_client.ts'
             ]) {
          assert.ok(relVisited.has(expected),
                    `expected transitive scan to include ${expected}; saw ${[...relVisited].join(', ')}`);

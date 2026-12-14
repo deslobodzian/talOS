@@ -23,6 +23,7 @@ class WebrootStampTest(unittest.TestCase):
             self.put(rel, f"content of {rel}\n")
         self.put("studio/src/main.tsx", "export const v = 1;\n")
         self.put("studio/src/drive/main.ts", "export const d = 1;\n")
+        self.put("studio/shared/tokens.css", ":root { --space-1: 4px; }\n")
         self.put("studio/src/generated/talos/telemetry.ts", "// generated\n")
 
     def put(self, rel, text):
@@ -49,6 +50,7 @@ class WebrootStampTest(unittest.TestCase):
             "studio/pnpm-lock.yaml",
             "talOS/telemetry/telemetry.fbs",
             "studio/src/drive/main.ts",
+            "studio/shared/tokens.css",
         ):
             with self.subTest(changed=rel):
                 original = (self.root / rel).read_text(encoding="utf-8")
@@ -72,6 +74,7 @@ class WebrootStampTest(unittest.TestCase):
         self.assertIn("studio/agent/rpc.ts", lines)
         self.assertIn("studio/src/main.tsx", lines)
         self.assertIn("studio/src/drive/main.ts", lines)
+        self.assertIn("studio/shared/tokens.css", lines)
         self.assertFalse(
             any(p.startswith("studio/src/generated/") for p in lines), lines)
 

@@ -1,12 +1,18 @@
 /// <reference lib="webworker" />
 import {handleRpc} from '../agent/rpc';
+import {
+  assertWebSocketUrl,
+  DEFAULT_RECONNECT_MS,
+  ReconnectingWsClient,
+  type WebSocketLike,
+} from '../shared/ws_client';
 
 import {concatPages} from './encode';
 import {checkExportFormat, Coordinator, type Dictionary, dictionaryKey, exportPages, TelemetryDecoder, Timeline, type Snapshot} from './core';
 import {AlertTracker} from './data/alerts';
 import {graphStale} from './data/freshness';
 import {fetchSimSceneFromUrl, isAbortError, PayloadTooLargeError, readBoundedText} from './data/http';
-import {DEFAULT_RECONNECT_MS, LiveSessionIngest} from './data/live_ingest';
+import {LiveSessionIngest} from './data/live_ingest';
 import {MAX_MANIFEST_BYTES, manifestUrl, parseManifest, type SessionManifest} from './data/manifest';
 import {isPiecesMessage, PiecesDecoder, PiecesHistory} from './data/pieces';
 import {
@@ -114,10 +120,9 @@ function syncPieces() {
   updates.push(
       {type: 'pieces', pieces: time === null ? null : piecesHistory.at(time)});
 }
-let socket: WebSocket|null = null, demo = false, sequence = 0n,
+let wsClient: ReconnectingWsClient|null = null, demo = false, sequence = 0n,
             status = 'Disconnected';
 let nextDemo = 0, lastTick = performance.now();
-let retry: ReturnType<typeof setTimeout>|undefined;
 let generation = 0;
 let openGeneration = 0;
 let connection: Connection = 'idle';
@@ -330,19 +335,12 @@ function reset() {
 function close() {
   generation++;
   openGeneration++;
-  clearTimeout(retry);
   fetchAbort?.abort();
   fetchAbort = null;
   manifestInFlight = false;
   simSceneInFlight = false;
-  if (socket) {
-    socket.onopen = null;
-    socket.onmessage = null;
-    socket.onerror = null;
-    socket.onclose = null;
-    socket.close();
-    socket = null;
-  }
+  wsClient?.close();
+  wsClient = null;
   demo = false;
 }
 // One WebSocket message: a dictionary page or an update page, or the game
@@ -362,17 +360,28 @@ function ingest(bytes: Uint8Array, now: number) {
   live.ingestTelemetry(bytes, now);
 }
 function connect(url: string, gen: number) {
+  let parsedUrl: URL;
   try {
-    const u = new URL(url);
-    if (!['ws:', 'wss:'].includes(u.protocol))
-      throw Error('Use ws:// or wss://');
-    socket = new WebSocket(u);
-    socket.binaryType = 'arraybuffer';
-    status = 'Connecting';
-    connection = 'connecting';
-    manifestBase = url;
-    nextManifestPoll = performance.now();
-    socket.onopen = () => {
+    parsedUrl = assertWebSocketUrl(url);
+  } catch (e) {
+    status = String(e);
+    connection = 'error';
+    return;
+  }
+  const client = new ReconnectingWsClient({
+    wsFactory: () => new WebSocket(parsedUrl) as unknown as WebSocketLike,
+    initialBackoffMs: DEFAULT_RECONNECT_MS,
+    maxBackoffMs: DEFAULT_RECONNECT_MS,
+    backoffFactor: 1,
+    reconnectOnConstructError: false,
+    onConnecting: () => {
+      if (gen !== generation) return;
+      status = 'Connecting';
+      connection = 'connecting';
+      manifestBase = url;
+      nextManifestPoll = performance.now();
+    },
+    onOpen: () => {
       if (gen !== generation) return;
       const openGen = ++openGeneration;
       status = 'WebSocket connected';
@@ -390,22 +399,22 @@ function connect(url: string, gen: number) {
       simSceneRetries = 0;
       nextSimSceneRetry = 0;
       sawSimTelemetry = false;
-      nextManifestPoll = performance.now() + 1000;
+      nextManifestPoll = performance.now() + DEFAULT_RECONNECT_MS;
       void fetchDeclared(url, openGen, fetchAbort?.signal);
       void fetchManifest(url, openGen, fetchAbort?.signal);
       void fetchSimScene(url, openGen, fetchAbort?.signal);
-    };
-    socket.onmessage = e => {
+    },
+    onBinary: bytes => {
       if (gen !== generation) return;
       // Binary is telemetry or the game pieces (told apart by the pieces'
-      // magic, data/pieces.ts), text is the system graph. The bridge picks
-      // the frame type.
-      if (e.data instanceof ArrayBuffer) {
-        ingest(new Uint8Array(e.data), performance.now());
-      } else if (typeof e.data === 'string')
-        ingestSystem(e.data);
-    };
-    socket.onclose = () => {
+      // magic, data/pieces.ts); text is the system graph.
+      ingest(bytes, performance.now());
+    },
+    onText: text => {
+      if (gen !== generation) return;
+      ingestSystem(text);
+    },
+    onClose: () => {
       if (gen !== generation) return;
       status = 'Disconnected · retrying';
       connection = 'connecting';
@@ -415,18 +424,20 @@ function connect(url: string, gen: number) {
       // stays inspectable, and is stale while disconnected.
       live.onSocketClose({clearGraph: false});
       postSystem();
-      if (gen === generation)
-        retry = setTimeout(() => connect(url, gen), DEFAULT_RECONNECT_MS);
-    };
-    socket.onerror = () => {
+    },
+    onError: () => {
       if (gen !== generation) return;
       status = 'WebSocket connection failed';
       connection = 'error';
-    };
-  } catch (e) {
-    status = String(e);
-    connection = 'error';
-  }
+    },
+    onConstructError: e => {
+      if (gen !== generation) return;
+      status = String(e);
+      connection = 'error';
+    },
+  });
+  wsClient = client;
+  client.connect(url);
 }
 ctx.onmessage = ({data}) => {
   try {

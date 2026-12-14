@@ -37,6 +37,16 @@ genrule(
     tools = ["@flatbuffers//:flatc"],
 )
 
+# Shared TypeScript and CSS layer consumed by both Studio (`studio/src/`) and
+# Studio Auto (`studio/auto/web/src/`) via `@shared/*`.
+filegroup(
+    name = "shared_sources",
+    srcs = glob([
+        "shared/**/*.ts",
+        "shared/**/*.css",
+    ]),
+)
+
 js_library(
     name = "sources",
     srcs = glob([
@@ -55,7 +65,9 @@ js_library(
         "package.json",
         "tsconfig.json",
         "vite.config.mjs",
+        ":shared_sources",
         ":telemetry_ts",
+        "//frc/fields:images",
     ],
     deps = [":node_modules"],
 )
@@ -103,7 +115,7 @@ genrule(
     srcs = glob(
         ["src/**"],
         exclude = ["src/generated/**"],
-    ) + [
+    ) + glob(["shared/**"]) + [
         "agent/rpc.ts",
         "drive.html",
         "index.html",
@@ -141,12 +153,11 @@ js_library(
     name = "auto_sources",
     srcs = [
         "package.json",
-        "src/core.ts",
-        "src/encode.ts",
         "tests/css_hooks.mjs",
         "tests/css_loader.mjs",
         "vite.auto.config.mjs",
         ":auto_field_images",
+        ":shared_sources",
         ":telemetry_ts",
         "//frc/fields:images",
         "//studio/auto:web_sources",
@@ -273,6 +284,7 @@ STUDIO_TESTS = {
     "robot_panel_test": "robot_panel.test.tsx",
     "robot_test": "robot.test.ts",
     "session_test": "session.test.tsx",
+    "shared_ws_test": "shared_ws.test.ts",
     "sim_ds_test": "sim_ds.test.tsx",
     "status_tones_test": "status_tones.test.tsx",
     "store_test": "store.test.ts",

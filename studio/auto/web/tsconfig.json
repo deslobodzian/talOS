@@ -8,6 +8,12 @@
     ],
     "module": "ESNext",
     "moduleResolution": "Bundler",
+    "baseUrl": ".",
+    "paths": {
+      "@shared/*": [
+        "../../shared/*"
+      ]
+    },
     "jsx": "react-jsx",
     "strict": true,
     "noUnusedLocals": true,
@@ -20,6 +26,7 @@
   },
   "include": [
     "src",
-    "../tests"
+    "../tests",
+    "../../shared"
   ]
 }

@@ -8,6 +8,11 @@ import {resolve} from 'node:path';
 export default {
   root: resolve('auto/web'),
   base: './',
+  resolve: {
+    alias: {
+      '@shared': resolve('shared'),
+    },
+  },
   build: {
     outDir: resolve('auto/dist'),
     emptyOutDir: true,

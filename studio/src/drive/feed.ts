@@ -72,6 +72,7 @@
 //     never decodes does not spend the slot's byte budget on a dictionary
 //     every second.
 
+import {bytesFromWsData, detachWebSocket} from '../../shared/ws_client';
 import {type Snapshot, splitPages, TelemetryDecoder} from '../core';
 import {AlertTracker} from '../data/alerts';
 import type {FieldSize} from '../data/manifest';
@@ -200,13 +201,6 @@ export function parseSummary(v: unknown): DriveSummary|null {
     if (typeof s.refusal_reason === 'string') summary.refusal_reason = s.refusal_reason;
   }
   return summary;
-}
-
-function bytesOf(data: unknown): Uint8Array|null {
-  if (data instanceof ArrayBuffer) return new Uint8Array(data);
-  if (ArrayBuffer.isView(data))
-    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-  return null;
 }
 
 export class DriveModel {
@@ -491,7 +485,7 @@ export class DriveModel {
       this.onText(data, now);
       return;
     }
-    const bytes = bytesOf(data);
+    const bytes = bytesFromWsData(data);
     if (!bytes) {
       this.counters.malformed_binary++;
       return;
@@ -635,11 +629,6 @@ export class DriveModel {
     const socket = this.socket;
     if (!socket) return;
     this.socket = null;
-    socket.onopen = socket.onmessage = socket.onclose = socket.onerror = null;
-    try {
-      socket.close();
-    } catch {
-      // already closed
-    }
+    detachWebSocket(socket);
   }
 }

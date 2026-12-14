@@ -35,6 +35,7 @@ FIXED_INPUTS = (
     "talOS/telemetry/telemetry.fbs",
 )
 SRC_ROOT = "studio/src"
+SHARED_ROOT = "studio/shared"
 EXCLUDED_SRC_SUBDIRS = frozenset({"generated"})
 STAMP_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -68,6 +69,19 @@ def collect_inputs(root):
                 continue
             rel = file_path.relative_to(root_path).as_posix()
             paths.append(rel)
+
+    shared_dir = root_path / SHARED_ROOT
+    if shared_dir.is_dir():
+        for dirpath, dirnames, filenames in os.walk(
+            shared_dir, followlinks=False
+        ):
+            dirnames.sort()
+            for name in sorted(filenames):
+                file_path = Path(dirpath) / name
+                if not file_path.is_file():
+                    continue
+                rel = file_path.relative_to(root_path).as_posix()
+                paths.append(rel)
 
     return sorted(paths)
 

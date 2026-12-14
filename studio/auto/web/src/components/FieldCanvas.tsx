@@ -18,7 +18,7 @@ import {
   insertWaypointAfter,
   updateEventSorted,
 } from '../path_helpers';
-import {FRC_FIELD_PRESETS} from '../frc_fields';
+import {FRC_FIELD_PRESETS} from '@shared/frc_fields';
 import {useFieldBackground} from '../useFieldBackground';
 import {
   evaluateStampEligibility,

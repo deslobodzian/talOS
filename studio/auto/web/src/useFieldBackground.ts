@@ -7,7 +7,7 @@ import {
   FRC_FIELD_PRESETS,
   getFrcFieldPreset,
   selectMatchingFrcYear,
-} from './frc_fields';
+} from '@shared/frc_fields';
 import type {FieldBackgroundChoice, FieldDimensions} from './types';
 
 const STORAGE_KEY = 'talos-auto-field-bg-year';

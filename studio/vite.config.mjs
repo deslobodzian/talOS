@@ -10,6 +10,11 @@
 import {resolve} from 'node:path';
 
 export default {
+  resolve: {
+    alias: {
+      '@shared': resolve('shared'),
+    },
+  },
   build: {
     rollupOptions: {
       input: {
