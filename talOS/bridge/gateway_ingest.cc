@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -21,6 +22,8 @@ namespace talos::hardware {
 namespace {
 
 constexpr std::size_t kHex64BufferBytes = 17;  // 16 hex digits + NUL
+constexpr std::size_t kMaxPacketPayloadBytes =
+    std::tuple_size_v<decltype(talos::hardware::Packet::data)>;
 
 // Forward-jump upper bound for Driver Station timestamps (`sample_time_us` and
 // `mode_since_us`) within the current gateway boot, mirroring
@@ -324,7 +327,8 @@ void HardwareNode::HandleGatewayFrame(const protocol::DecodedFrame& frame,
 
   if (frame.header.type == protocol::FrameType::kHardwareState) {
     State state;
-    if (!Decode({frame.payload, frame.payload_size}, state) ||
+    if (frame.payload_size > kMaxPacketPayloadBytes ||
+        !Decode({frame.payload, frame.payload_size}, state) ||
         state.boot_id == 0) {
       // Once per stretch: a gateway sending malformed States (including a
       // zero boot_id, which no valid gateway issues and which would poison
@@ -449,8 +453,12 @@ void HardwareNode::HandleGatewayFrame(const protocol::DecodedFrame& frame,
     s.can_buses_.Observe(state);
     s.UpdateLinkReady(now_us);
 
+    // Decode() validated every field (including finite floats/doubles and exact
+    // length) and `state` is unmodified here, so frame.payload is already the
+    // canonical wire bytes without re-encoding.
     talos::hardware::Packet pkt{};
-    pkt.size = static_cast<uint32_t>(Encode(state, pkt.data));
+    pkt.size = static_cast<uint32_t>(frame.payload_size);
+    std::memcpy(pkt.data.data(), frame.payload, frame.payload_size);
     if (s.state_pub_) s.Publish(*s.state_pub_, kStateSourceId, pkt, now_us);
     return;
   }
@@ -461,7 +469,8 @@ void HardwareNode::HandleGatewayFrame(const protocol::DecodedFrame& frame,
   // bound so a corrupt far-future packet cannot lock out the rest of the boot.
   if (frame.header.type == protocol::FrameType::kDriverStation) {
     driver_station::DriverStationData data{};
-    if (!driver_station::Decode({frame.payload, frame.payload_size}, data) ||
+    if (frame.payload_size > kMaxPacketPayloadBytes ||
+        !driver_station::Decode({frame.payload, frame.payload_size}, data) ||
         s.last_boot_id_ == 0 || data.boot_id != s.last_boot_id_ ||
         (s.last_ds_sample_time_us_ &&
          data.sample_time_us <= *s.last_ds_sample_time_us_) ||
@@ -475,11 +484,11 @@ void HardwareNode::HandleGatewayFrame(const protocol::DecodedFrame& frame,
     }
     s.last_ds_sample_time_us_ = data.sample_time_us;
     talos::hardware::Packet pkt{};
-    const std::size_t n =
-        std::min<std::size_t>(frame.payload_size, pkt.data.size());
-    pkt.size = static_cast<uint32_t>(n);
-    std::memcpy(pkt.data.data(), frame.payload, n);
-    if (s.ds_pub_) s.ds_pub_->write(pkt);
+    pkt.size = static_cast<uint32_t>(frame.payload_size);
+    std::memcpy(pkt.data.data(), frame.payload, frame.payload_size);
+    if (s.ds_pub_) {
+      s.Publish(*s.ds_pub_, kDriverStationSourceId, pkt, now_us);
+    }
     ++s.driver_station_packets_received_;
     return;
   }

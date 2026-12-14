@@ -32,6 +32,7 @@ struct LogFileSinkOps {
   std::function<int(const char* from, const char* to)> rename;
   std::function<int(const char* path)> unlink;
   std::function<std::chrono::steady_clock::time_point()> now;
+  std::function<ssize_t(int fd, const void* data, std::size_t size)> write;
 };
 
 // Owns the on-disk log file descriptor, segment rotation, durable/periodic
@@ -104,6 +105,7 @@ class LogFileSink {
 
  private:
   int sys_open(const char* path, int flags, mode_t mode) const noexcept;
+  ssize_t sys_write(int fd, const void* data, std::size_t size) const noexcept;
   int sys_close(int fd) const noexcept;
   int sys_durable_sync(int fd) const noexcept;
   int sys_periodic_sync(int fd) const noexcept;

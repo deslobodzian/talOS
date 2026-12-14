@@ -212,18 +212,19 @@ bool Gateway::DeviceUnavailable(uint16_t id) const {
          unavailable_.end();
 }
 
-Gateway::RestoreTimer& Gateway::RestoreTimerOf(uint16_t id) {
+Gateway::RestoreTimer* Gateway::RestoreTimerOf(uint16_t id) {
   for (std::size_t i = 0; i < config_.motors.size(); ++i) {
-    if (config_.motors[i].id == id) return restore_timers_[i];
+    if (config_.motors[i].id == id) return &restore_timers_[i];
   }
   for (std::size_t i = 0; i < config_.sensors.size(); ++i) {
-    if (config_.sensors[i].id == id) return restore_timers_[kMaxMotors + i];
+    if (config_.sensors[i].id == id) return &restore_timers_[kMaxMotors + i];
   }
   for (std::size_t i = 0; i < config_.leds.size(); ++i) {
-    if (config_.leds[i].id == id)
-      return restore_timers_[kMaxMotors + kMaxSensors + i];
+    if (config_.leds[i].id == id) {
+      return &restore_timers_[kMaxMotors + kMaxSensors + i];
+    }
   }
-  return restore_timers_.back();
+  return nullptr;
 }
 
 bool Gateway::WithinRepeatRestoreWindow(const RestoreTimer& timer,
@@ -237,9 +238,10 @@ void Gateway::MarkUnavailable(uint16_t id, uint64_t retry_at_us) {
     if (unavailable_.size() == unavailable_.capacity()) return;
     unavailable_.push_back(id);
   }
-  auto& timer = RestoreTimerOf(id);
-  timer.retry_at_us = retry_at_us;
-  timer.backoff_us = kRestoreInitialBackoffUs;
+  if (RestoreTimer* timer = RestoreTimerOf(id); timer != nullptr) {
+    timer->retry_at_us = retry_at_us;
+    timer->backoff_us = kRestoreInitialBackoffUs;
+  }
 }
 
 void Gateway::MaskMotor(std::size_t i) {
@@ -333,8 +335,12 @@ bool Gateway::IsolateFailedMotors() {
     // Same quarantine as a device reset: masked, dependents neutral, restored
     // with backoff, and only a post-isolation observation re-authorizes it.
     restoring_ids_.erase_value(id);
-    auto& timer = RestoreTimerOf(id);
-    if (!WithinRepeatRestoreWindow(timer, now)) {
+    RestoreTimer* timer = RestoreTimerOf(id);
+    if (timer == nullptr) {
+      unmasked = true;
+      continue;
+    }
+    if (!WithinRepeatRestoreWindow(*timer, now)) {
       // A first failure (or outside the sustained-healthy window): restored
       // at once.
       MarkUnavailable(id, now);
@@ -343,8 +349,8 @@ bool Gateway::IsolateFailedMotors() {
       // (even if driving sends succeeded in between): retried as a failed
       // restore is, after its backoff, which doubles.
       unavailable_.push_back(id);
-      timer.retry_at_us = now + timer.backoff_us;
-      timer.backoff_us = std::min(timer.backoff_us * 2, kRestoreMaxBackoffUs);
+      timer->retry_at_us = now + timer->backoff_us;
+      timer->backoff_us = std::min(timer->backoff_us * 2, kRestoreMaxBackoffUs);
     }
     // Isolated means masked from now on: what NeutralUnavailable's passes
     // count as progress.
@@ -406,12 +412,14 @@ void Gateway::PollResets() {
       // it, and it doubles. A device reset or isolated during the restore left
       // restoring_ids_ and keeps the schedule that gave it.
       for (const auto id : restoring_ids_) {
-        auto& timer = RestoreTimerOf(id);
-        timer.restored_at_us = now;
-        timer.has_restored = true;
+        RestoreTimer* timer = RestoreTimerOf(id);
+        if (timer == nullptr) continue;
+        timer->restored_at_us = now;
+        timer->has_restored = true;
         if (!DeviceUnavailable(id)) continue;
-        timer.retry_at_us = now + timer.backoff_us;
-        timer.backoff_us = std::min(timer.backoff_us * 2, kRestoreMaxBackoffUs);
+        timer->retry_at_us = now + timer->backoff_us;
+        timer->backoff_us =
+            std::min(timer->backoff_us * 2, kRestoreMaxBackoffUs);
       }
     }
   }
@@ -419,6 +427,7 @@ void Gateway::PollResets() {
   std::vector<uint16_t> reset_ids;
   if (!backend_.PollDeviceResets(reset_ids)) reset_ids.clear();
   FindPositionJumps(reset_ids);
+  bool unknown_reset = false;
   if (!reset_ids.empty()) {
     const uint64_t now = state_.sample_time_us;
     state_.counters.device_reset_count += reset_ids.size();
@@ -428,20 +437,26 @@ void Gateway::PollResets() {
           restoring_ids_.end();
       if (was_restoring) restoring_ids_.erase_value(id);
       const bool already_unavailable = DeviceUnavailable(id);
-      auto& timer = RestoreTimerOf(id);
+      RestoreTimer* timer = RestoreTimerOf(id);
+      if (timer == nullptr) {
+        // Unknown device id has no restore slot: fail closed by neutralizing
+        // all outputs instead of aliasing another device's restore timer.
+        unknown_reset = true;
+        continue;
+      }
       if (already_unavailable && !was_restoring) {
         // Already masked and waiting out its scheduled restore: preserve the
         // schedule so flapping resets neither bypass backoff nor defer a due
         // retry forever.
         continue;
       }
-      if (!WithinRepeatRestoreWindow(timer, now)) {
+      if (!WithinRepeatRestoreWindow(*timer, now)) {
         // First reset (or outside kRepeatRestoreWindowUs): restore at once.
         // If it interrupted an in-flight restore, record this attempt so
         // further resets inside the window back off rather than spinning.
         if (was_restoring) {
-          timer.restored_at_us = now;
-          timer.has_restored = true;
+          timer->restored_at_us = now;
+          timer->has_restored = true;
         }
         MarkUnavailable(id, now);
       } else {
@@ -452,14 +467,16 @@ void Gateway::PollResets() {
           unavailable_.push_back(id);
         }
         if (was_restoring) {
-          timer.restored_at_us = now;
-          timer.has_restored = true;
+          timer->restored_at_us = now;
+          timer->has_restored = true;
         }
-        timer.retry_at_us = now + timer.backoff_us;
-        timer.backoff_us = std::min(timer.backoff_us * 2, kRestoreMaxBackoffUs);
+        timer->retry_at_us = now + timer->backoff_us;
+        timer->backoff_us =
+            std::min(timer->backoff_us * 2, kRestoreMaxBackoffUs);
       }
     }
   }
+  if (unknown_reset) Invalidate();
   MaskUnavailable();
   // A motor that cannot drive goes neutral in this tick, not at the next
   // command: between commands the backend keeps the last request it sent.
@@ -474,7 +491,8 @@ void Gateway::PollResets() {
   if (!restoring_) {
     restoring_ids_.clear();
     for (const auto id : unavailable_) {
-      if (state_.sample_time_us >= RestoreTimerOf(id).retry_at_us) {
+      const RestoreTimer* timer = RestoreTimerOf(id);
+      if (timer != nullptr && state_.sample_time_us >= timer->retry_at_us) {
         restoring_ids_.push_back(id);
       }
     }

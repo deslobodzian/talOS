@@ -156,6 +156,7 @@ class SocketRetry {
         return SendWouldBlock();
       case UdpStatus::kInvalidArgument:
       case UdpStatus::kDecodeError:
+        ++encode_or_arg_errors_;
         return SendEvent::kNone;
     }
     return SendEvent::kNone;
@@ -225,6 +226,7 @@ class SocketRetry {
   uint64_t first_failure_us() const { return first_failure_us_; }
   uint64_t lost_us() const { return lost_us_; }
   uint64_t send_failures() const { return send_failures_; }
+  uint64_t encode_or_arg_errors() const { return encode_or_arg_errors_; }
   uint64_t recv_failures() const { return recv_failures_; }
   uint64_t reopens() const { return reopens_; }
   uint64_t reopen_attempts() const { return reopen_attempts_; }
@@ -258,6 +260,7 @@ class SocketRetry {
   int last_send_error_{0};
   int last_recv_error_{0};
   uint64_t send_failures_{0};
+  uint64_t encode_or_arg_errors_{0};
   uint64_t recv_failures_{0};
   uint64_t reopens_{0};
   uint64_t reopen_attempts_{0};

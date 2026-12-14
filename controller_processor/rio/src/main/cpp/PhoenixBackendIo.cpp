@@ -33,6 +33,12 @@ namespace {
 constexpr double kUsPerS = 1e6;
 constexpr double kLateStatusPeriods = 4.0;
 constexpr double kMinValidBatteryV = 1.0;
+// 200 Hz RoboRIO loop period (5 ms/tick): debounce 5 consecutive invalid/low
+// battery reads (25 ms) before invalidating health and zeroing last_battery_v_.
+constexpr uint32_t kBatteryPollPeriodMs = 5;
+constexpr uint32_t kBatteryInvalidDebounceMs = 25;
+constexpr uint32_t kBatteryInvalidDebounceTicks =
+    kBatteryInvalidDebounceMs / kBatteryPollPeriodMs;
 constexpr double kDegreesPerRot = 360.0;
 constexpr units::millisecond_t kTempMaxAge = 500_ms;
 constexpr double kSimAmbientTempC = 25.0;
@@ -115,7 +121,7 @@ bool ValidMotionFeedback(const Position& position, const Velocity& velocity,
 // and TorqueCurrentFOC's MaxAbsDutyCycle, so neither mode applies more than
 // max_voltage. 0 (no output) while no valid battery reading has been taken.
 double VoltageDutyCap(double max_voltage, double battery_v) {
-  if (!(battery_v > 0)) return 0.0;
+  if (!std::isfinite(battery_v) || battery_v <= kMinValidBatteryV) return 0.0;
   return std::clamp(max_voltage / battery_v, 0.0, 1.0);
 }
 
@@ -186,13 +192,30 @@ bool PhoenixBackend::Read(hw::State& s) {
                                                  can_health_.bus(change.bus),
                                                  can_health_.StaleUs(), change);
                    });
-  s.health.valid = true;
-  s.health.battery_v = frc::RobotController::GetBatteryVoltage().value();
-  // The duty-cycle and torque-current duty cap's divisor (VoltageDutyCap): a
-  // lost reading keeps the last real one.
-  if (std::isfinite(s.health.battery_v) &&
-      s.health.battery_v > kMinValidBatteryV)
-    last_battery_v_ = s.health.battery_v;
+  const double battery_v = frc::RobotController::GetBatteryVoltage().value();
+  // Debounce invalid/low battery reads for kBatteryInvalidDebounceTicks
+  // (25 ms at 200 Hz) so a brief ADC glitch keeps last_battery_v_, while a
+  // sustained loss invalidates s.health.valid and zeros last_battery_v_ so
+  // VoltageDutyCap fails closed instead of freezing on a stale voltage.
+  if (std::isfinite(battery_v) && battery_v > kMinValidBatteryV) {
+    invalid_battery_ticks_ = 0;
+    last_battery_v_ = battery_v;
+    s.health.valid = true;
+    s.health.battery_v = battery_v;
+  } else {
+    if (invalid_battery_ticks_ < kBatteryInvalidDebounceTicks) {
+      ++invalid_battery_ticks_;
+    }
+    if (invalid_battery_ticks_ >= kBatteryInvalidDebounceTicks ||
+        !(last_battery_v_ > kMinValidBatteryV)) {
+      last_battery_v_ = 0.0;
+      s.health.valid = false;
+      s.health.battery_v = std::isfinite(battery_v) ? battery_v : 0.0;
+    } else {
+      s.health.valid = true;
+      s.health.battery_v = last_battery_v_;
+    }
+  }
   s.health.brownout = frc::RobotController::IsBrownedOut();
   s.health.can_bus = can_health_.Slot(s.health.can_bus_index);
   uint64_t refresh_start_ns = NowNs();

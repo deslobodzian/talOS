@@ -442,6 +442,69 @@ TEST(PhoenixBackendHealth, ReportsBatteryVoltage) {
   frc::sim::RoboRioSim::SetVInVoltage(units::volt_t{12.0});
 }
 
+// REQ-SAFE-02: Invalid/low (<= 1.0 V) battery readings do not silently freeze
+// health.valid = true or last_battery_v_ on a stale value: readings before any
+// valid sample are immediately invalid, and a sustained invalid spell
+// invalidates health after the 5-tick (25 ms) debounce window and recovers
+// cleanly once valid voltage returns.
+TEST(PhoenixBackendHealth, InvalidBatteryVoltageDebouncesBeforeInvalidating) {
+  EnsureHal();
+  const auto prev_v = frc::sim::RoboRioSim::GetVInVoltage();
+  struct RestoreBattery {
+    units::volt_t volts;
+    ~RestoreBattery() { frc::sim::RoboRioSim::SetVInVoltage(volts); }
+  } restore{prev_v};
+
+  PhoenixBackend backend(true);
+  hw::Config config;
+  config.motors.push_back(MakeMotorConfig(1, "health_debounce_motor", 1));
+  ASSERT_TRUE(backend.Configure(config));
+
+  // Before any valid sample, <= 1.0 V marks health invalid immediately.
+  frc::sim::RoboRioSim::SetVInVoltage(units::volt_t{0.0});
+  hw::State state;
+  backend.Read(state);
+  EXPECT_FALSE(state.health.valid);
+  EXPECT_DOUBLE_EQ(state.health.battery_v, 0.0);
+
+  // A valid reading establishes health.valid and last_battery_v_.
+  frc::sim::RoboRioSim::SetVInVoltage(units::volt_t{12.0});
+  backend.Read(state);
+  EXPECT_TRUE(state.health.valid);
+  EXPECT_DOUBLE_EQ(state.health.battery_v, 12.0);
+
+  // Up to 4 consecutive invalid/low ticks (< 5-tick / 25 ms debounce) hold the
+  // last valid voltage; a valid read resets the debounce counter.
+  frc::sim::RoboRioSim::SetVInVoltage(units::volt_t{0.5});
+  for (int tick = 0; tick < 4; ++tick) {
+    backend.Read(state);
+    EXPECT_TRUE(state.health.valid) << "tick " << tick;
+    EXPECT_DOUBLE_EQ(state.health.battery_v, 12.0) << "tick " << tick;
+  }
+  frc::sim::RoboRioSim::SetVInVoltage(units::volt_t{11.5});
+  backend.Read(state);
+  EXPECT_TRUE(state.health.valid);
+  EXPECT_DOUBLE_EQ(state.health.battery_v, 11.5);
+
+  // 5 consecutive low ticks reach the debounce threshold and invalidate health.
+  frc::sim::RoboRioSim::SetVInVoltage(units::volt_t{0.5});
+  for (int tick = 0; tick < 4; ++tick) {
+    backend.Read(state);
+    EXPECT_TRUE(state.health.valid) << "second spell tick " << tick;
+    EXPECT_DOUBLE_EQ(state.health.battery_v, 11.5)
+        << "second spell tick " << tick;
+  }
+  backend.Read(state);
+  EXPECT_FALSE(state.health.valid);
+  EXPECT_DOUBLE_EQ(state.health.battery_v, 0.5);
+
+  // Recovery on the next valid battery sample.
+  frc::sim::RoboRioSim::SetVInVoltage(units::volt_t{12.2});
+  backend.Read(state);
+  EXPECT_TRUE(state.health.valid);
+  EXPECT_DOUBLE_EQ(state.health.battery_v, 12.2);
+}
+
 // REQ-DEV-06
 TEST(PhoenixBackendHealth, SimulationRestsTheBatteryAtTheChargedSupply) {
   EnsureHal();

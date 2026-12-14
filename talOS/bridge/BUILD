@@ -244,6 +244,7 @@ cc_test(
     tags = ["integration"],
     deps = [
         ":hardware_node_test_helpers",
+        ":in_process_gateway",
         ":messages",
         ":node_lib",
         ":node_test_support",

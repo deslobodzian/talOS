@@ -243,6 +243,7 @@ cc_test(
     size = "small",
     srcs = ["devices_motion_and_guards_test.cc"],
     deps = [
+        ":access",
         ":devices",
         ":devices_test_support",
         ":testing",

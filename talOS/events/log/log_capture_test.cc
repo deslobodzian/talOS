@@ -2,6 +2,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -16,6 +17,8 @@
 #include <optional>
 #include <ostream>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -1010,6 +1013,125 @@ TEST_F(LogCapture, FindLogFilesAndLogSegmentFilesHandleDirectoryErrors) {
   }
   stop.store(true, std::memory_order_relaxed);
   mutator.join();
+}
+
+// REQ-OPS-12: A 0-byte write() return must fail immediately with an error
+// instead of spinning forever in write_all_to() or write_bytes(), and a failed
+// sink must refuse subsequent write_bytes() calls without issuing new writes.
+TEST_F(LogCapture, ZeroByteWriteFailsImmediatelyWithoutSpinning) {
+  constexpr std::size_t kPrefixBytes = 32;
+  constexpr std::size_t kBodyBytes = 16;
+  constexpr std::size_t kPartialBytes = 4;
+  const std::vector<std::byte> prefix(kPrefixBytes, std::byte{0x5a});
+  const std::vector<std::byte> body(kBodyBytes, std::byte{0x3c});
+
+  {
+    int write_calls = 0;
+    LogFileSinkOps ops;
+    ops.write = [&](int, const void*, std::size_t) -> ssize_t {
+      ++write_calls;
+      return 0;
+    };
+    LogFileSink sink{Path("zero_write_sync"), ops};
+    sink.open_sync();
+    sink.configure_segments(prefix, /*segment_count=*/2);
+    EXPECT_THROW(sink.write_prefix_sync(), std::system_error);
+    EXPECT_EQ(write_calls, 1);
+  }
+
+  {
+    int write_calls = 0;
+    LogFileSinkOps ops;
+    ops.write = [&](int, const void*, std::size_t) -> ssize_t {
+      ++write_calls;
+      return 0;
+    };
+    LogFileSink sink{Path("zero_write_open"), ops};
+    sink.configure_segments(prefix, /*segment_count=*/2);
+    sink.open_file();
+    EXPECT_EQ(write_calls, 1);
+    EXPECT_TRUE(sink.failed());
+    EXPECT_NE(sink.error().find("no progress"), std::string::npos)
+        << sink.error();
+    EXPECT_EQ(sink.write_bytes(body.data(), body.size()), 0u);
+    EXPECT_EQ(write_calls, 1);
+  }
+
+  {
+    int write_calls = 0;
+    LogFileSinkOps ops;
+    ops.write = [&](int fd, const void* data, std::size_t size) -> ssize_t {
+      ++write_calls;
+      if (write_calls == 1) {
+        return ::write(fd, data, size);  // prefix
+      }
+      if (write_calls == 2) {
+        return ::write(fd, data, std::min(size, kPartialBytes));
+      }
+      return 0;
+    };
+    LogFileSink sink{Path("zero_write_body"), ops};
+    sink.configure_segments(prefix, /*segment_count=*/2);
+    sink.open_file();
+    ASSERT_FALSE(sink.failed());
+    EXPECT_EQ(sink.write_bytes(body.data(), body.size()), kPartialBytes);
+    EXPECT_EQ(write_calls, 3);
+    EXPECT_TRUE(sink.failed());
+    EXPECT_NE(sink.error().find("no progress"), std::string::npos)
+        << sink.error();
+    EXPECT_TRUE(sink.needs_durable_sync());
+    EXPECT_EQ(sink.write_bytes(body.data(), body.size()), 0u);
+    EXPECT_EQ(write_calls, 3);
+  }
+}
+
+// REQ-OPS-12: rotate_to() must check sys_unlink() return values when deleting
+// expired segments (failing the sink on non-ENOENT errors, tolerating ENOENT).
+TEST_F(LogCapture, RotateToChecksUnlinkReturnOnExpiredSegments) {
+  constexpr std::size_t kPrefixBytes = 32;
+  const std::vector<std::byte> prefix(kPrefixBytes, std::byte{0x42});
+
+  {
+    const std::string path = Path("unlink_eacces");
+    const std::string seg0 = LogSegmentPath(path, 0);
+    LogFileSinkOps ops;
+    ops.durable_sync = [](int) { return 0; };
+    ops.unlink = [&](const char* target) {
+      if (std::string_view{target} == seg0) {
+        errno = EACCES;
+        return -1;
+      }
+      return ::unlink(target);
+    };
+    LogFileSink sink{path, ops};
+    sink.open_sync();
+    sink.configure_segments(prefix, /*segment_count=*/1);
+    sink.write_prefix_sync();
+    sink.rotate_to(1);
+    EXPECT_TRUE(sink.failed());
+    EXPECT_NE(sink.error().find("unlink"), std::string::npos) << sink.error();
+  }
+
+  {
+    const std::string path = Path("unlink_enoent");
+    const std::string seg0 = LogSegmentPath(path, 0);
+    LogFileSinkOps ops;
+    ops.durable_sync = [](int) { return 0; };
+    ops.unlink = [&](const char* target) {
+      if (std::string_view{target} == seg0) {
+        ::unlink(target);
+        errno = ENOENT;
+        return -1;
+      }
+      return ::unlink(target);
+    };
+    LogFileSink sink{path, ops};
+    sink.open_sync();
+    sink.configure_segments(prefix, /*segment_count=*/1);
+    sink.write_prefix_sync();
+    sink.rotate_to(1);
+    EXPECT_FALSE(sink.failed()) << sink.error();
+  }
 }
 
 }  // namespace

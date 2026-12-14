@@ -465,13 +465,42 @@ bool HardwareLink::Impl::AbsoluteFrame(const Device& device) {
 }
 
 bool HardwareLink::Impl::Valid(const hardware::State& in, Device& device) {
-  return device.kind == Kind::kMotor
-             ? FindSample(in.motors, in.motor_count, device.id,
-                          device.sample_index)
-                   .valid
-             : FindSample(in.sensors, in.sensor_count, device.id,
-                          device.sample_index)
-                   .valid;
+  switch (device.kind) {
+    case Kind::kMotor:
+      return FindSample(in.motors, in.motor_count, device.id,
+                        device.sample_index)
+          .valid;
+    case Kind::kCANcoder:
+    case Kind::kGyro:
+    case Kind::kCANrange:
+      return FindSample(in.sensors, in.sensor_count, device.id,
+                        device.sample_index)
+          .valid;
+    case Kind::kEncoder:
+      return FindSample(in.encoders, in.encoder_count, device.id,
+                        device.sample_index)
+          .valid;
+    case Kind::kDigitalInput:
+      return FindSample(in.digital_inputs, in.digital_input_count, device.id,
+                        device.sample_index)
+          .valid;
+    case Kind::kDigitalOutput:
+      return FindSample(in.digital_outputs, in.digital_output_count, device.id,
+                        device.sample_index)
+          .valid;
+    case Kind::kAnalogInput:
+      return FindSample(in.analog_inputs, in.analog_input_count, device.id,
+                        device.sample_index)
+          .valid;
+    case Kind::kPwm:
+      return FindSample(in.pwm_outputs, in.pwm_output_count, device.id,
+                        device.sample_index)
+          .valid;
+    case Kind::kCANdle:
+      return FindSample(in.leds, in.led_count, device.id, device.sample_index)
+          .valid;
+  }
+  return false;
 }
 
 // Records that the running update() commanded `device`.
@@ -631,6 +660,17 @@ std::uint64_t HardwareAccess::boot_id(const HardwareLink& link) {
 
 std::uint64_t HardwareAccess::spell_from_us(const HardwareLink& link) {
   return link.impl_->spell_from_us;
+}
+
+bool HardwareAccess::device_zeroed_for_test(const HardwareLink& link,
+                                            std::size_t index) {
+  return link.impl_->devices.at(index).zeroed;
+}
+
+void HardwareAccess::set_device_zeroed_for_test(HardwareLink& link,
+                                                std::size_t index,
+                                                bool zeroed) {
+  link.impl_->devices.at(index).zeroed = zeroed;
 }
 
 void RequireInUpdate(const Node& node, std::string_view what) {

@@ -238,8 +238,10 @@ class PhoenixBackend final : public talos::hardware::Backend {
   // Test hook (phoenixTest); empty reads IsProLicensed off sim, true in sim.
   std::function<std::optional<bool>(std::size_t motor_index)> pro_licensed_;
   // Last finite battery voltage > 1 V from Read; 0 before first valid reading
-  // forces duty/torque-current voltage caps to 0 (fail-closed).
+  // or after debounced invalid/low reads, forcing duty/torque-current voltage
+  // caps to 0 (fail-closed).
   double last_battery_v_{0};
+  uint32_t invalid_battery_ticks_{0};
 
   bool is_simulation_{false};
   // Desktop sim only: true while the motor is commanded neutral (NeutralOut),

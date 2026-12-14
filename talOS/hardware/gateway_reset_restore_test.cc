@@ -1037,5 +1037,45 @@ TEST_F(SwerveGatewayTest,
   EXPECT_FALSE(g.snapshot().flags & kHardwareFault);
 }
 
+// An unknown device id reported in PollDeviceResets or UnavailableDevices has
+// no restore timer slot: Gateway fails closed (neutralizes outputs and advances
+// epoch on an unknown reset), schedules no phantom restore for unknown ids, and
+// leaves configured devices' restore schedules untouched.
+// REQ-SAFE-24
+TEST_F(SwerveGatewayTest,
+       UnknownResetDeviceFailsClosedWithoutAliasingRestoreTimers) {
+  constexpr uint16_t kUnknownIdA = 998;
+  constexpr uint16_t kUnknownIdB = 999;
+  constexpr uint64_t kTickUs = 1000;
+
+  g.Tick(kTickUs, true);
+  ASSERT_TRUE(g.Accept(Request(g), 1, kTickUs));
+  const uint64_t epoch_before = g.snapshot().epoch;
+  const int neutral_before = backend.neutral;
+
+  backend.resets = {kUnknownIdA, kUnknownIdB};
+  g.Tick(2 * kTickUs, true);
+
+  EXPECT_GT(backend.neutral, neutral_before);
+  EXPECT_GT(g.snapshot().epoch, epoch_before);
+  EXPECT_FALSE(g.snapshot().flags & kCommandActive);
+  EXPECT_EQ(g.snapshot().counters.device_reset_count, 2u);
+  EXPECT_EQ(g.restore_attempt_count(), 0u);
+  EXPECT_TRUE(backend.restoring_ids.empty());
+
+  // Advance past the restore backoff window: no phantom restore runs for the
+  // unknown ids, and a subsequent reset of a configured motor restores at once
+  // with a clean backoff schedule.
+  const uint64_t later_us = 2 * kTickUs + Gateway::kRestoreMaxBackoffUs;
+  g.Tick(later_us, true);
+  EXPECT_EQ(g.restore_attempt_count(), 0u);
+
+  const uint16_t configured_id = config.motors.back().id;
+  backend.resets = {configured_id};
+  g.Tick(later_us + kTickUs, true);
+  EXPECT_EQ(g.restore_attempt_count(), 1u);
+  EXPECT_EQ(backend.restoring_ids, std::vector<uint16_t>{configured_id});
+}
+
 }  // namespace
 }  // namespace talos::hardware

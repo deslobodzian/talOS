@@ -17,6 +17,7 @@
 
 #include "bridge/bridge_status_generated.h"
 #include "talOS/configuration/config_parser.h"
+#include "talOS/devices/access.h"
 #include "talOS/devices/devices.h"
 #include "talOS/devices/devices_test_support.h"
 #include "talOS/devices/testing.h"
@@ -941,6 +942,79 @@ TEST(Devices, LateOutputDeviceFailsAtomicallyWithoutLeakingRequestTopic) {
     const std::string what{error.what()};
     EXPECT_EQ(what.find("already registered"), std::string::npos) << what;
   }
+}
+
+// REQ-SAFE-05
+// ForgetZeros must look up Kind::kEncoder in State::encoders rather than
+// State::sensors: a RIO encoder fault drops its zero even when a CAN sensor
+// sharing the same logical hardware id stays valid, and a CAN sensor fault
+// with that id does not drop a valid RIO encoder's zero.
+TEST(Devices, ForgetZerosChecksEncoderSamplesNotCanSensors) {
+  struct EncoderNode {
+    explicit EncoderNode(Node& n)
+        : link{n.extension<HardwareLink>()},
+          enc_index{detail::HardwareAccess::add_device(
+              link, detail::DeviceKind::kEncoder, "enc")},
+          enc_id{detail::HardwareAccess::device_id(
+              link.config(), "mech", detail::DeviceKind::kEncoder, "enc")} {}
+    HardwareLink& link;
+    std::size_t enc_index;
+    std::uint16_t enc_id;
+  };
+  auto sim = Sim::FromToml(kRobotToml);
+  auto& enc_node = sim.add<EncoderNode>("mech");
+  const std::uint64_t config_id =
+      hardware::ConfigurationId(enc_node.link.config().hardware);
+
+  constexpr std::uint64_t kBootId = 7;
+  constexpr std::uint64_t kStepUs = 5'000;
+
+  hardware::State state{};
+  state.config_id = config_id;
+  state.boot_id = kBootId;
+  state.epoch = 1;
+  state.sequence = 1;
+  state.sample_time_us = kStepUs;
+  state.flags = hardware::kConfigured;
+  state.sensor_count = 1;
+  state.sensors[0] =
+      hardware::SensorSample{.id = enc_node.enc_id, .valid = true};
+  state.encoder_count = 1;
+  state.encoders[0] =
+      hardware::EncoderSample{.id = enc_node.enc_id, .valid = true};
+  devices_test_support::PublishState(sim, state);
+  sim.step(5ms);
+
+  // Mark the RIO encoder zeroed, then simulate a consecutive reset where the
+  // RIO encoder is invalid while a CAN sensor sharing enc_id stays valid.
+  detail::HardwareAccess::set_device_zeroed_for_test(enc_node.link,
+                                                     enc_node.enc_index, true);
+  ASSERT_TRUE(detail::HardwareAccess::device_zeroed_for_test(
+      enc_node.link, enc_node.enc_index));
+
+  state.sequence = 2;
+  state.sample_time_us = 2 * kStepUs;
+  state.counters.device_reset_count = 1;
+  state.sensors[0].valid = true;
+  state.encoders[0].valid = false;
+  devices_test_support::PublishState(sim, state);
+  sim.step(5ms);
+  EXPECT_FALSE(detail::HardwareAccess::device_zeroed_for_test(
+      enc_node.link, enc_node.enc_index));
+
+  // Re-mark zeroed, then simulate a consecutive reset where the RIO encoder
+  // stays valid while the CAN sensor sharing enc_id is invalid: zero must hold.
+  detail::HardwareAccess::set_device_zeroed_for_test(enc_node.link,
+                                                     enc_node.enc_index, true);
+  state.sequence = 3;
+  state.sample_time_us = 3 * kStepUs;
+  state.counters.device_reset_count = 2;
+  state.sensors[0].valid = false;
+  state.encoders[0].valid = true;
+  devices_test_support::PublishState(sim, state);
+  sim.step(5ms);
+  EXPECT_TRUE(detail::HardwareAccess::device_zeroed_for_test(
+      enc_node.link, enc_node.enc_index));
 }
 
 }  // namespace

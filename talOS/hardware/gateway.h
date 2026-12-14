@@ -290,7 +290,7 @@ class Gateway {
   void FindPositionJumps(std::vector<uint16_t>& reset_ids);
   bool DeviceUnavailable(uint16_t id) const;
   struct RestoreTimer;
-  RestoreTimer& RestoreTimerOf(uint16_t id);
+  RestoreTimer* RestoreTimerOf(uint16_t id);
   static bool WithinRepeatRestoreWindow(const RestoreTimer& timer,
                                         uint64_t now_us);
   // Adds `id` to the unavailable set afresh: its restore may start at
@@ -345,8 +345,8 @@ class Gateway {
     uint64_t restored_at_us{};
     bool has_restored{false};
   };
-  // By configuration slot (motors, sensors, LEDs), plus one fallback slot.
-  std::array<RestoreTimer, kMaxMotors + kMaxSensors + kMaxLeds + 1>
+  // By configuration slot (motors, sensors, LEDs).
+  std::array<RestoreTimer, kMaxMotors + kMaxSensors + kMaxLeds>
       restore_timers_{};
   std::array<MotorRequest, kMaxMotors> last_requests_{};
   // Per motor, the earliest observation time a command may drive it on: one

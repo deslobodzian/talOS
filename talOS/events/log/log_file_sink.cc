@@ -45,6 +45,12 @@ int LogFileSink::sys_close(int fd) const noexcept {
   return ::close(fd);
 }
 
+ssize_t LogFileSink::sys_write(int fd, const void* data,
+                               std::size_t size) const noexcept {
+  if (ops_.write) return ops_.write(fd, data, size);
+  return ::write(fd, data, size);
+}
+
 int LogFileSink::sys_durable_sync(int fd) const noexcept {
   if (ops_.durable_sync) return ops_.durable_sync(fd);
   return process::DurableSync(fd);
@@ -92,11 +98,15 @@ void LogFileSink::write_all_to(int target_fd, const void* data,
   const auto* bytes = reinterpret_cast<const char*>(data);
   std::size_t written = 0;
   while (written < size) {
-    const ssize_t n = ::write(target_fd, bytes + written, size - written);
+    const ssize_t n = sys_write(target_fd, bytes + written, size - written);
     if (n < 0) {
       if (errno == EINTR) continue;
       throw std::system_error(errno, std::generic_category(),
                               "LogWriter: write failed");
+    }
+    if (n == 0) {
+      throw std::system_error(EIO, std::generic_category(),
+                              "LogWriter: write made no progress");
     }
     written += static_cast<std::size_t>(n);
   }
@@ -118,7 +128,10 @@ void LogFileSink::write_prefix_sync() {
 
 void LogFileSink::abort_for_tiny_cap_sync() noexcept {
   close();
-  sys_unlink(path_.c_str());
+  if (sys_unlink(path_.c_str()) != 0 && errno != ENOENT) {
+    set_error("LogWriter: cannot unlink " + path_ + ": " +
+              std::strerror(errno));
+  }
   mark_capped();
 }
 
@@ -145,15 +158,20 @@ void LogFileSink::open_file() noexcept {
 
 std::size_t LogFileSink::write_bytes(const void* data,
                                      std::size_t size) noexcept {
-  if (fd_ < 0) return 0;
+  if (fd_ < 0 || failed_.load()) return 0;
   const auto* bytes = reinterpret_cast<const std::byte*>(data);
   std::size_t total = 0;
   while (total < size) {
-    const ssize_t n = ::write(fd_, bytes + total, size - total);
+    const ssize_t n = sys_write(fd_, bytes + total, size - total);
     if (n < 0) {
       if (errno == EINTR) continue;
       set_error(std::string{"LogWriter: flush failed: "} +
                 std::strerror(errno));
+      if (total > 0) needs_durable_sync_ = true;
+      return total;
+    }
+    if (n == 0) {
+      set_error("LogWriter: flush failed: write made no progress");
       if (total > 0) needs_durable_sync_ = true;
       return total;
     }
@@ -203,10 +221,15 @@ void LogFileSink::rotate_to(std::uint64_t next) noexcept {
   } catch (const std::system_error& e) {
     set_error(e.what());
   }
+  const auto cleanup_staged = [&] {
+    sys_close(next_fd);
+    if (sys_unlink(staged.c_str()) != 0 && errno != ENOENT) {
+      fail("unlink", staged);
+    }
+  };
   if (failed_.load() || sys_durable_sync(next_fd) != 0) {
     if (!failed_.load()) fail("sync", staged);
-    sys_close(next_fd);
-    sys_unlink(staged.c_str());
+    cleanup_staged();
     return;
   }
 
@@ -218,8 +241,7 @@ void LogFileSink::rotate_to(std::uint64_t next) noexcept {
     mark_capped();
     if (failed_.load() || !capped_marked_ || sync_directory() != 0) {
       if (!failed_.load()) fail("sync the directory of", path_);
-      sys_close(next_fd);
-      sys_unlink(staged.c_str());
+      cleanup_staged();
       return;
     }
     head_dropped_.store(true);
@@ -227,25 +249,29 @@ void LogFileSink::rotate_to(std::uint64_t next) noexcept {
   if (sys_rename(path_.c_str(), LogSegmentPath(path_, file_segment_).c_str()) !=
       0) {
     fail("rename", path_);
-    sys_close(next_fd);
-    sys_unlink(staged.c_str());
+    cleanup_staged();
     return;
   }
   if (sys_rename(staged.c_str(), path_.c_str()) != 0) {
     fail("rename", staged);
-    sys_close(next_fd);
-    sys_unlink(staged.c_str());
+    cleanup_staged();
     return;
   }
   fd_ = next_fd;
   file_segment_ = next;
   needs_durable_sync_ = true;
   if (drop) {
-    for (std::uint64_t old = dropped_through_; old <= next - segment_count_;
-         ++old) {
-      sys_unlink(LogSegmentPath(path_, old).c_str());
+    const std::uint64_t drop_end = next - segment_count_;
+    std::uint64_t next_dropped = dropped_through_;
+    for (std::uint64_t old = dropped_through_; old <= drop_end; ++old) {
+      const std::string expired = LogSegmentPath(path_, old);
+      if (sys_unlink(expired.c_str()) != 0 && errno != ENOENT) {
+        fail("unlink", expired);
+        break;
+      }
+      next_dropped = old + 1;
     }
-    dropped_through_ = next - segment_count_ + 1;
+    dropped_through_ = next_dropped;
   }
   if (sync_directory() != 0) fail("sync the directory of", path_);
 }

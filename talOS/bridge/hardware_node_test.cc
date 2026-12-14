@@ -31,6 +31,7 @@
 #include "node.h"
 #include "rules_cc/cc/runfiles/runfiles.h"
 #include "talOS/bridge/hardware_node_test_helpers.h"
+#include "talOS/bridge/in_process_gateway.h"
 #include "talOS/bridge/node_test_support.h"
 #include "talOS/driver_station/driver_station.h"
 #include "talOS/events/context.h"
@@ -964,6 +965,136 @@ TEST(HardwareNodeTest, NextDutyUsIsWhenTickNextHasWork) {
   for (std::size_t i = 0; i < status_us.size(); ++i) {
     EXPECT_EQ(status_us[i], kStartUs + ((i + 1) * 20'000)) << i;
   }
+}
+
+// REQ-OPS-12, REQ-CONTRACT-03: Driver Station packets route through
+// HardwareNode::Impl::Publish so hardware_node.tlog records authoritative
+// /hw/state/driver_station SEND entries; /hw/state relays validated wire bytes
+// directly without re-encoding; and oversized payloads are dropped cleanly
+// instead of being truncated.
+TEST(HardwareNodeTest, DriverStationLoggedStateCopiedAndOversizedDropped) {
+  ScopedTempDir dir;
+  const std::string log_path =
+      (dir.path() / "bridge_ds_and_state.tlog").string();
+  auto cfg = config::ParseRobotConfigString(kTrustToml);
+  const uint64_t config_id = NodeConfigId(cfg);
+
+  constexpr uint64_t kBootId = 99;
+  constexpr uint64_t kStartUs = 100'000;
+  constexpr uint64_t kSessionId = 77;
+  constexpr uint64_t kStateSeq = 1;
+  constexpr double kBatteryV = 12.4;
+
+  State state{};
+  state.config_id = config_id;
+  state.boot_id = kBootId;
+  state.epoch = 1;
+  state.sequence = kStateSeq;
+  state.sample_time_us = kStartUs;
+  state.flags = kConfigured | kEnabled;
+  state.health.valid = true;
+  state.health.battery_v = kBatteryV;
+  Packet expected_state_pkt{};
+  expected_state_pkt.size =
+      static_cast<uint32_t>(Encode(state, expected_state_pkt.data));
+  ASSERT_GT(expected_state_pkt.size, 0u);
+
+  driver_station::DriverStationData expected_ds{};
+  expected_ds.sample_time_us = kStartUs;
+  expected_ds.mode_since_us = kStartUs;
+  expected_ds.boot_id = kBootId;
+  expected_ds.fms.flags = driver_station::kDsAttached |
+                          driver_station::kEnabled | driver_station::kTeleop;
+  expected_ds.fms.alliance = driver_station::Alliance::kBlue;
+  expected_ds.fms.station = 2;
+  Packet expected_ds_pkt{};
+  expected_ds_pkt.size = static_cast<uint32_t>(
+      driver_station::Encode(expected_ds, expected_ds_pkt.data));
+  ASSERT_GT(expected_ds_pkt.size, 0u);
+
+  {
+    HardwareNode node{cfg, "127.0.0.1", 0, 0, true, kSessionId, log_path};
+    InProcessGateway gw{node};
+    ipc::Subscriber<Packet> state_sub{kStateTopic};
+    ipc::Subscriber<Packet> ds_sub{kDriverStationTopic};
+    while (state_sub.read().has_value()) {
+    }
+    while (ds_sub.read().has_value()) {
+    }
+
+    gw.Receive(protocol::FrameType::kHardwareState, kStartUs,
+               expected_state_pkt.bytes());
+    ASSERT_EQ(node.states_received(), 1u);
+    const auto state_rx = state_sub.read();
+    ASSERT_TRUE(state_rx.has_value());
+    EXPECT_EQ(state_rx->size, expected_state_pkt.size);
+    EXPECT_EQ(std::memcmp(state_rx->data.data(), expected_state_pkt.data.data(),
+                          expected_state_pkt.size),
+              0);
+
+    gw.Receive(protocol::FrameType::kDriverStation, kStartUs,
+               expected_ds_pkt.bytes());
+    ASSERT_EQ(node.driver_station_packets_received(), 1u);
+    const auto ds_rx = ds_sub.read();
+    ASSERT_TRUE(ds_rx.has_value());
+    driver_station::DriverStationData decoded_ds{};
+    ASSERT_TRUE(driver_station::Decode(ds_rx->bytes(), decoded_ds));
+    EXPECT_EQ(decoded_ds, expected_ds);
+
+    // Oversized payloads (> Packet::data.size()) must be dropped cleanly
+    // rather than truncated and published.
+    const std::vector<uint8_t> oversized(Packet{}.data.size() + 1, 0xAB);
+    gw.Receive(protocol::FrameType::kHardwareState, kStartUs + 5'000,
+               oversized);
+    EXPECT_EQ(node.states_received(), 1u);
+    EXPECT_FALSE(state_sub.read().has_value());
+
+    gw.Receive(protocol::FrameType::kDriverStation, kStartUs + 5'000,
+               oversized);
+    EXPECT_EQ(node.driver_station_packets_received(), 1u);
+    EXPECT_FALSE(ds_sub.read().has_value());
+  }
+
+  event::log::LogReader reader{log_path};
+  std::optional<uint16_t> state_source_id;
+  std::optional<uint16_t> ds_source_id;
+  for (const auto& source : reader.manifest()) {
+    if (source.kind != event::SourceKind::SENDER) continue;
+    if (source.name == kStateTopic) state_source_id = source.id;
+    if (source.name == kDriverStationTopic) ds_source_id = source.id;
+  }
+  ASSERT_TRUE(state_source_id.has_value());
+  ASSERT_TRUE(ds_source_id.has_value());
+
+  int logged_states = 0;
+  int logged_ds = 0;
+  event::log::LogReader::Record record;
+  while (reader.next(record)) {
+    if (record.header.kind !=
+        static_cast<std::uint16_t>(event::EventKind::SEND)) {
+      continue;
+    }
+    if (record.header.source_id == *state_source_id) {
+      ASSERT_EQ(record.payload.size(), sizeof(Packet));
+      Packet logged{};
+      std::memcpy(&logged, record.payload.data(), sizeof(logged));
+      EXPECT_EQ(logged.size, expected_state_pkt.size);
+      EXPECT_EQ(std::memcmp(logged.data.data(), expected_state_pkt.data.data(),
+                            expected_state_pkt.size),
+                0);
+      ++logged_states;
+    } else if (record.header.source_id == *ds_source_id) {
+      ASSERT_EQ(record.payload.size(), sizeof(Packet));
+      Packet logged{};
+      std::memcpy(&logged, record.payload.data(), sizeof(logged));
+      driver_station::DriverStationData decoded{};
+      ASSERT_TRUE(driver_station::Decode(logged.bytes(), decoded));
+      EXPECT_EQ(decoded, expected_ds);
+      ++logged_ds;
+    }
+  }
+  EXPECT_EQ(logged_states, 1);
+  EXPECT_EQ(logged_ds, 1);
 }
 
 }  // namespace

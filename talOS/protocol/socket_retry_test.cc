@@ -117,5 +117,45 @@ TEST(SocketRetryTest,
   EXPECT_TRUE(retry.in_outage());
 }
 
+// REQ-OPS-28: ObserveSend counts kInvalidArgument and kDecodeError in
+// encode_or_arg_errors() instead of silently returning kNone without
+// observability, while keeping the socket open and leaving send_failures()
+// untouched.
+TEST(SocketRetryTest, ObserveSendCountsInvalidArgumentAndDecodeErrors) {
+  SocketRetry retry;
+  retry.MarkOpen();
+  EXPECT_EQ(retry.encode_or_arg_errors(), 0u);
+
+  int lost_calls = 0;
+  const auto on_lost = [&](bool) { ++lost_calls; };
+
+  EXPECT_EQ(
+      retry.ObserveSend(kStartUs, UdpStatus::kInvalidArgument, 0, on_lost),
+      SocketRetry::SendEvent::kNone);
+  EXPECT_EQ(retry.encode_or_arg_errors(), 1u);
+
+  EXPECT_EQ(
+      retry.ObserveSend(kStartUs + 1'000, UdpStatus::kDecodeError, 0, on_lost),
+      SocketRetry::SendEvent::kNone);
+  EXPECT_EQ(retry.encode_or_arg_errors(), 2u);
+
+  EXPECT_TRUE(retry.open());
+  EXPECT_FALSE(retry.in_outage());
+  EXPECT_EQ(lost_calls, 0);
+  EXPECT_EQ(retry.send_failures(), 0u);
+
+  // Normal outcomes and socket errors do not increment encode_or_arg_errors().
+  EXPECT_EQ(retry.ObserveSend(kStartUs + 2'000, UdpStatus::kOk, 0, on_lost),
+            SocketRetry::SendEvent::kNone);
+  EXPECT_EQ(
+      retry.ObserveSend(kStartUs + 3'000, UdpStatus::kWouldBlock, 0, on_lost),
+      SocketRetry::SendEvent::kWouldBlock);
+  EXPECT_EQ(retry.ObserveSend(kStartUs + 4'000, UdpStatus::kSocketError,
+                              ECONNREFUSED, on_lost),
+            SocketRetry::SendEvent::kFailing);
+  EXPECT_EQ(retry.encode_or_arg_errors(), 2u);
+  EXPECT_EQ(retry.send_failures(), 1u);
+}
+
 }  // namespace
 }  // namespace talos::protocol

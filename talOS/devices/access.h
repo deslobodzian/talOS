@@ -70,6 +70,12 @@ struct HardwareAccess {
   // any reset across a sequence gap).
   static bool motor_zeroed(const HardwareLink& link, std::size_t index);
   static bool gyro_zeroed(const HardwareLink& link, std::size_t index);
+  // Test seam (//talOS/devices): inspects/sets `zeroed` on any registered
+  // device handle to exercise ForgetZeros/Valid across device kinds.
+  static bool device_zeroed_for_test(const HardwareLink& link,
+                                     std::size_t index);
+  static void set_device_zeroed_for_test(HardwareLink& link, std::size_t index,
+                                         bool zeroed);
   static std::optional<event::MonotonicTime> motor_time(
       const HardwareLink& link, std::size_t index, bool velocity);
   static std::optional<event::MonotonicTime> sensor_time(
