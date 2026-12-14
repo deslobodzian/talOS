@@ -40,6 +40,8 @@ using telemetry_test::SmallState;
 using telemetry_test::SmallTick;
 using telemetry_test::TickPages;
 
+constexpr std::uint32_t kDefaultRawDictId = 777;
+
 TEST(TelemetryJson, SelfDescribesTheLatestTick) {
   const TelemetryState state = SmallState();
   ASSERT_TRUE(state.has_dictionary);
@@ -348,7 +350,6 @@ TEST(TelemetryJson, RejectsSameIdDictionaryMismatchWithoutMutatingState) {
 // bytes past the pending-dictionary cap, while still accepting a single-page
 // empty dictionary.
 TEST(TelemetryPages, RejectsEmptyMultiPageAndOversizedPendingDictionary) {
-  static constexpr std::uint32_t kDefaultRawDictId = 777;
   const auto raw_dict_page = [](std::uint16_t page, std::uint16_t page_count,
                                 std::uint32_t channel_count,
                                 std::uint32_t first_channel,
@@ -440,7 +441,6 @@ TEST(TelemetryPages, RejectsEmptyMultiPageAndOversizedPendingDictionary) {
 // pages, and a per-page text budget bounded by the page's wire size against
 // FlatBuffers shared-offset DAG decode bombs) without mutating cached state.
 TEST(TelemetryPages, RejectsDictionaryCapsAbsentAndSharedOffsetDagBomb) {
-  static constexpr std::uint32_t kDefaultRawDictId = 777;
   const auto raw_dict_page = [](std::span<const ChannelDef> entries,
                                 std::uint32_t dict_id = kDefaultRawDictId) {
     flatbuffers::FlatBufferBuilder builder;
