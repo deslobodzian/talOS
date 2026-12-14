@@ -380,7 +380,7 @@ cc_test(
         ":system",
         # The `/hw/*` topic names, so a test that asserts on them cannot drift
         # from the strings the hardware bridge actually opens.
-        "//talOS/hardware",
+        "//talOS/hardware:codecs",
         "//talOS/introspection:names",
         "//talOS/introspection:registry",
         "@googletest//:gtest_main",

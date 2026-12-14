@@ -234,6 +234,10 @@ class CheckLayersTest(unittest.TestCase):
                 ("//talOS/telemetry:channels", "//bench/main_processor/motor:__pkg__"),
                 ("//talOS/teleop:teleop", "//bench/main_processor/motor:__pkg__"),
                 ("//talOS/node_api:node_api", "//examples/superstructure/cpp:__pkg__"),
+                ("//talOS/hardware:codecs", "//bench/main_processor/motor:__pkg__"),
+                ("//talOS/hardware:endpoint", "//bench/main_processor/swerve_module:__pkg__"),
+                ("//talOS/hardware:sim_backend", "//bench/main_processor/swerve_module:__pkg__"),
+                ("//talOS/hardware:sim_physics", "//bench/main_processor/swerve_module:__pkg__"),
                 ("//talOS/hardware:hardware", "//bench/main_processor/motor:__pkg__"),
                 ("//talOS/ipc:ipc", "//examples/superstructure/cpp:__pkg__")):
             with self.subTest(label=label, pkg=pkg):
@@ -261,7 +265,10 @@ class CheckLayersTest(unittest.TestCase):
                 ("//studio/bridge:json_format", "//talOS/rtms:wake"),
                 ("//studio/bridge:json_format", "//talOS/ipc:ipc"),
                 ("//studio/bridge:json_format", "//talOS/protocol:protocol"),
+                ("//studio/bridge:json_format", "//talOS/hardware:endpoint"),
                 ("//studio/bridge:json_format", "//talOS/hardware:hardware"),
+                ("//studio/bridge:json_format", "//talOS/hardware:sim_backend"),
+                ("//studio/bridge:json_format", "//talOS/hardware:sim_physics"),
                 ("//studio/bridge:json_format", "//talOS/memory:shared_memory"),
                 ("//studio/bridge:json_format", "//talOS/bridge:node_lib"),
                 ("//studio/bridge:json_format", "//talOS/node:node"),
@@ -269,7 +276,9 @@ class CheckLayersTest(unittest.TestCase):
                 # Linking live :system or :hardware back into review fails via
                 # transitive shared_memory / hardware:hardware / protocol:protocol.
                 ("//studio/review:review", "//studio/bridge:system"),
+                ("//studio/review:review", "//talOS/hardware:endpoint"),
                 ("//studio/review:review", "//talOS/hardware:hardware"),
+                ("//studio/review:review", "//talOS/hardware:sim_physics"),
                 ("//talOS/launcher:session_retention",
                  "//talOS/memory:shared_memory"),
         ):
@@ -287,7 +296,9 @@ class CheckLayersTest(unittest.TestCase):
                 ("//studio/auto:auto_api", "//talOS/protocol:protocol"),
                 ("//studio/auto:auto_api", "//talOS/bridge:node_lib"),
                 ("//studio/auto:auto_builder", "//talOS/rtms:wake"),
+                ("//studio/auto:auto_builder", "//talOS/hardware:endpoint"),
                 ("//studio/auto:auto_builder", "//talOS/hardware:hardware"),
+                ("//studio/auto:auto_builder", "//talOS/hardware:sim_physics"),
                 ("//studio/auto:auto_builder", "//talOS/memory:shared_memory"),
                 ("//studio/auto:auto_builder", "//talOS/node:node"),
                 ("//studio/auto:auto_builder", "//talOS/devices:devices"),
@@ -386,11 +397,18 @@ class CheckLayersTest(unittest.TestCase):
             self.assertIn("//:__subpackages__", expr)
             self.assertIs(q.call_args.kwargs.get("allow_external_exit_3"), False)
 
-        # //talOS/hardware:codecs is restricted and forbidden as a node dep.
+        # //talOS/hardware:codecs is restricted as a wire target and forbidden
+        # as a node dep; :endpoint, :sim_backend, and :sim_physics are
+        # restricted internal targets and forbidden as node deps.
         self.assertIn("talOS/hardware:codecs",
-                      policy.RESTRICTED_INTERNAL_TARGETS)
+                      policy.RESTRICTED_WIRE_TARGETS)
         self.assertIn("talOS/hardware:codecs",
                       policy.FORBIDDEN_NODE_DEPS)
+        for target in ("talOS/hardware:endpoint",
+                       "talOS/hardware:sim_backend",
+                       "talOS/hardware:sim_physics"):
+            self.assertIn(target, policy.RESTRICTED_INTERNAL_TARGETS)
+            self.assertIn(target, policy.FORBIDDEN_NODE_DEPS)
         failures, out = run(with_edge(
             "//bench/main_processor/motor:motor", "//talOS/hardware:codecs"))
         self.assertGreaterEqual(failures, 1, out)

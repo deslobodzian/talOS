@@ -24,8 +24,10 @@ rio_stage_manifest(
     talos_deps = [
         "//talOS/driver_station",
         "//talOS/driver_station:schedule",
-        "//talOS/hardware",
+        "//talOS/hardware:codecs",
         "//talOS/hardware:config",
+        "//talOS/hardware:endpoint",
+        "//talOS/hardware:sim_backend",
         "//talOS/process:durable_sync",
         "//talOS/protocol",
     ],

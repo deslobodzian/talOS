@@ -180,7 +180,7 @@ cc_test(
         ":hardware_lint",
         ":names",
         ":names_test_support",
-        "//talOS/hardware",
+        "//talOS/hardware:codecs",
         "//talOS/rtms",
         "//talOS/schema:identity",
         "//talOS/schema:test_messages",

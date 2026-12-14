@@ -5,7 +5,7 @@ load("//talOS/build:contract.bzl", "talos_cc_shared_node")
 package(default_visibility = ["//talOS/build:__pkg__"])
 
 # A hosted library listing framework libraries libtalos_node.so links: two
-# of its roots (rtms, hardware) and four it links only through them and
+# of its roots (rtms, hardware:codecs) and four it links only through them and
 # exports through its exports_filter (configuration, events, ipc,
 # shared_memory).
 talos_cc_shared_node(
@@ -16,7 +16,7 @@ talos_cc_shared_node(
     deps = [
         "//talOS/configuration",
         "//talOS/events",
-        "//talOS/hardware",
+        "//talOS/hardware:codecs",
         "//talOS/ipc",
         "//talOS/memory:shared_memory",
         "//talOS/rtms",

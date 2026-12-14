@@ -75,9 +75,9 @@ cc_test(
     deps = [
         "//talOS/configuration",
         "//talOS/driver_station",
-        "//talOS/hardware",
         "//talOS/hardware:codecs",
         "//talOS/hardware:sim_messages",
+        "//talOS/hardware:sim_physics",
         "//talOS/simulation/mujoco:gateway_extension",
         "//talOS/simulation/mujoco:plant",
         "//talOS/simulation/mujoco/arena:rules",
@@ -148,7 +148,7 @@ cc_test(
     },
     shard_count = 4,
     deps = [
-        "//talOS/hardware",
+        "//talOS/hardware:sim_physics",
         "//talOS/simulation/mujoco:plant",
         "//talOS/simulation/mujoco:scripted_shooter",
         "//talOS/simulation/mujoco:world_rules",

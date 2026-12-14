@@ -112,7 +112,7 @@ cc_binary(
         ":driver_station",
         ":schedule",
         "//talOS/events:events_os",
-        "//talOS/hardware",
+        "//talOS/hardware:codecs",
         "//talOS/ipc",
         "//talOS/process",
     ],

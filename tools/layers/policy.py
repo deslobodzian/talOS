@@ -129,7 +129,9 @@ _PRIVILEGED_FRAMEWORK_LIBRARIES = (
     "talOS/events:events",
     "talOS/events:events_os",
     "talOS/events:input_replay",
-    "talOS/hardware:codecs",
+    "talOS/hardware:endpoint",
+    "talOS/hardware:sim_backend",
+    "talOS/hardware:sim_physics",
     "talOS/telemetry:telemetry",
     "talOS/telemetry:channels",
     "talOS/teleop:teleop",
@@ -150,6 +152,7 @@ FORBIDDEN_NODE_DEPS = (
     "talOS/rtms/...",
     "talOS/ipc/...",
     "talOS/memory/...",
+    "talOS/hardware:codecs",
     "talOS/hardware:hardware",
     "talOS/node:*",
     "talOS/devices:access",
@@ -178,6 +181,7 @@ RESTRICTED_INTERNAL_TARGETS = (
 # Hardware wire and raw IPC targets: never //visibility:public, and not visible
 # to any node package except WIRE_CLI_PACKAGES (which host standalone dev CLIs).
 RESTRICTED_WIRE_TARGETS = (
+    "talOS/hardware:codecs",
     "talOS/hardware:hardware",
     "talOS/ipc:ipc",
 )
@@ -210,7 +214,10 @@ REVIEW_FORBIDDEN_TRANSITIVE_DEPS = (
     "talOS/rtms:wake",
     "talOS/ipc/...",
     "talOS/protocol:protocol",
+    "talOS/hardware:endpoint",
     "talOS/hardware:hardware",
+    "talOS/hardware:sim_backend",
+    "talOS/hardware:sim_physics",
     "talOS/memory:shared_memory",
     "talOS/bridge:node_lib",
     "talOS/bridge:hardware_node",

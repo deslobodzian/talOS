@@ -146,7 +146,7 @@ cc_test(
         ":teleop",
         "//talOS/devices:testing",
         "//talOS/driver_station",
-        "//talOS/hardware",
+        "//talOS/hardware:codecs",
         "//talOS/msgs:control",
         "//talOS/node",
         "//talOS/node:allocation_probe",

@@ -40,7 +40,7 @@ cc_binary(
         ":messages",
         "//talOS/devices",
         "//talOS/driver_station",
-        "//talOS/hardware",
+        "//talOS/hardware:codecs",
         "//talOS/introspection:names",
         "//talOS/ipc",
     ],

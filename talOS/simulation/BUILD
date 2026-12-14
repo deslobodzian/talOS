@@ -37,8 +37,11 @@ cc_library(
         "//talOS/driver_station:schedule",
         "//talOS/events:events_core",
         "//talOS/events:events_os",
-        "//talOS/hardware",
+        "//talOS/hardware:codecs",
+        "//talOS/hardware:endpoint",
+        "//talOS/hardware:sim_backend",
         "//talOS/hardware:sim_messages",
+        "//talOS/hardware:sim_physics",
         "//talOS/introspection:describe",
         "//talOS/introspection:registry",
         "//talOS/ipc",
@@ -171,7 +174,7 @@ cc_test(
     srcs = ["plant_clock_test.cc"],
     deps = [
         ":plant_clock",
-        "//talOS/hardware",
+        "//talOS/hardware:sim_physics",
         "@googletest//:gtest_main",
     ],
 )
@@ -179,7 +182,7 @@ cc_test(
 # The simulator's fault schedule: parsed from --fault-schedule, resolved
 # against a config's devices and applied to the physics backend. Restricted
 # because schedules.h includes hardware/sim_physics.h and depends on
-# //talOS/hardware (RULES.md 2).
+# //talOS/hardware:sim_physics (RULES.md 2).
 cc_library(
     name = "schedules",
     hdrs = ["schedules.h"],
@@ -189,7 +192,7 @@ cc_library(
     ],
     deps = [
         "//talOS/driver_station:schedule",
-        "//talOS/hardware",
+        "//talOS/hardware:sim_physics",
     ],
 )
 
@@ -198,7 +201,7 @@ cc_test(
     srcs = ["schedules_test.cc"],
     deps = [
         ":schedules",
-        "//talOS/hardware",
+        "//talOS/hardware:codecs",
         "@googletest//:gtest_main",
     ],
 )

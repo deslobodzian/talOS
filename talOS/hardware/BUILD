@@ -50,7 +50,7 @@ cc_library(
     visibility = ["//talOS:__subpackages__"],
     deps = [
         ":bridge_messages",
-        ":hardware",
+        ":codecs",
     ],
 )
 
@@ -141,7 +141,6 @@ cc_library(
         "tuning.cc",
     ],
     hdrs = [
-        "config.h",
         "config_error.h",
         "config_wire.h",
         # Invalid samples and total feedback loss, shared with
@@ -157,6 +156,8 @@ cc_library(
         "tuning.h",
     ],
     visibility = [
+        "//bench/main_processor/swerve_module:__pkg__",
+        "//controller_processor/rio:__pkg__",
         "//studio:__subpackages__",
         "//talOS:__subpackages__",
         "//tools:__pkg__",
@@ -169,8 +170,36 @@ cc_library(
     ],
 )
 
+# UDP transport Endpoint wrapping Gateway over //talOS/protocol (sockets).
 cc_library(
-    name = "hardware",
+    name = "endpoint",
+    hdrs = ["endpoint.h"],
+    visibility = [
+        "//controller_processor/rio:__pkg__",
+        "//talOS:__subpackages__",
+    ],
+    deps = [
+        ":codecs",
+        "//talOS/protocol",
+    ],
+)
+
+# Deterministic ideal-actuator fake Backend (header-only, no physics model or
+# UDP transport), shared by gateway/bridge/devices tests and RoboRIO sim.
+cc_library(
+    name = "sim_backend",
+    hdrs = ["sim_backend.h"],
+    visibility = [
+        "//controller_processor/rio:__pkg__",
+        "//talOS:__subpackages__",
+    ],
+    deps = [":codecs"],
+)
+
+# Physics-backed simulated Backend (DC motor, swerve chassis, battery,
+# sensors, noise, external plant hook); kept out of non-sim builds.
+cc_library(
+    name = "sim_physics",
     srcs = [
         "sim_physics.cc",
         "sim_physics_dynamics.cc",
@@ -179,14 +208,25 @@ cc_library(
         "sim_physics_step.cc",
     ],
     hdrs = [
-        "endpoint.h",
-        "sim_backend.h",
         "sim_models.h",
         "sim_noise.h",
         "sim_physics.h",
         "sim_plant.h",
         "sim_world_state.h",
     ],
+    visibility = ["//talOS:__subpackages__"],
+    deps = [
+        ":codecs",
+        ":config",
+        ":sim_backend",
+        "//talOS/dynamics:dc_motor_model",
+    ],
+)
+
+# Thin compatibility aggregator for external callers; internal targets should
+# depend directly on :codecs, :endpoint, :sim_backend, or :sim_physics.
+cc_library(
+    name = "hardware",
     visibility = [
         "//bench/main_processor/swerve_module:__pkg__",
         "//controller_processor/rio:__pkg__",
@@ -197,7 +237,9 @@ cc_library(
     deps = [
         ":codecs",
         ":config",
-        "//talOS/dynamics:dc_motor_model",
+        ":endpoint",
+        ":sim_backend",
+        ":sim_physics",
         "//talOS/protocol",
         "//talOS/schema:identity",
     ],
@@ -209,7 +251,7 @@ cc_library(
     name = "sim_physics_testing",
     testonly = True,
     visibility = ["//frc/simulation:__pkg__"],
-    deps = [":hardware"],
+    deps = [":sim_physics"],
 )
 
 # The swerve configuration, recording backend and command builder the
@@ -218,7 +260,7 @@ cc_library(
     name = "gateway_test_support",
     testonly = True,
     hdrs = ["gateway_test_support.h"],
-    deps = [":hardware"],
+    deps = [":codecs"],
 )
 
 # Host-only gtest fixtures and builders shared across the split gateway tests
@@ -228,8 +270,8 @@ cc_library(
     testonly = True,
     hdrs = ["gateway_test_helpers.h"],
     deps = [
+        ":codecs",
         ":gateway_test_support",
-        ":hardware",
         "@googletest//:gtest",
     ],
 )
@@ -239,9 +281,11 @@ cc_test(
     size = "small",
     srcs = ["gateway_test.cc"],
     deps = [
+        ":codecs",
         ":gateway_test_helpers",
         ":gateway_test_support",
-        ":hardware",
+        ":sim_backend",
+        ":sim_physics",
         "//talOS/process:test_support",
         "@googletest//:gtest_main",
     ],
@@ -252,9 +296,10 @@ cc_test(
     size = "small",
     srcs = ["gateway_messages_test.cc"],
     deps = [
+        ":codecs",
+        ":endpoint",
         ":gateway_test_helpers",
         ":gateway_test_support",
-        ":hardware",
         "//talOS/protocol",
         "@googletest//:gtest_main",
     ],
@@ -265,9 +310,10 @@ cc_test(
     size = "small",
     srcs = ["gateway_config_wire_test.cc"],
     deps = [
+        ":codecs",
         ":gateway_test_helpers",
         ":gateway_test_support",
-        ":hardware",
+        ":sim_backend",
         "//talOS/process:test_support",
         "//talOS/protocol",
         "@googletest//:gtest_main",
@@ -279,9 +325,9 @@ cc_test(
     size = "small",
     srcs = ["gateway_feedback_test.cc"],
     deps = [
+        ":codecs",
         ":gateway_test_helpers",
         ":gateway_test_support",
-        ":hardware",
         "@googletest//:gtest_main",
     ],
 )
@@ -291,9 +337,9 @@ cc_test(
     size = "small",
     srcs = ["gateway_apply_fault_test.cc"],
     deps = [
+        ":codecs",
         ":gateway_test_helpers",
         ":gateway_test_support",
-        ":hardware",
         "@googletest//:gtest_main",
     ],
 )
@@ -303,9 +349,11 @@ cc_test(
     size = "small",
     srcs = ["gateway_reset_restore_test.cc"],
     deps = [
+        ":codecs",
         ":gateway_test_helpers",
         ":gateway_test_support",
-        ":hardware",
+        ":sim_backend",
+        ":sim_physics",
         "@googletest//:gtest_main",
     ],
 )
@@ -317,8 +365,9 @@ cc_library(
     srcs = ["gateway_endpoint_test_support.cc"],
     hdrs = ["gateway_endpoint_test_support.h"],
     deps = [
+        ":codecs",
+        ":endpoint",
         ":gateway_test_support",
-        ":hardware",
         "//talOS/protocol",
         "@googletest//:gtest",
     ],
@@ -335,9 +384,11 @@ cc_test(
     ],
     tags = ["integration"],
     deps = [
+        ":codecs",
+        ":endpoint",
         ":gateway_endpoint_test_support",
         ":gateway_test_support",
-        ":hardware",
+        ":sim_backend",
         "//talOS/protocol",
         "@googletest//:gtest_main",
     ],
@@ -348,7 +399,8 @@ cc_test(
     size = "small",
     srcs = ["gateway_scenario_test.cc"],
     deps = [
-        ":hardware",
+        ":codecs",
+        ":sim_backend",
         "@googletest//:gtest_main",
     ],
 )
@@ -360,7 +412,9 @@ cc_test(
     size = "small",
     srcs = ["follower_feedback_test.cc"],
     deps = [
-        ":hardware",
+        ":codecs",
+        ":sim_backend",
+        ":sim_physics",
         "@googletest//:gtest_main",
     ],
 )
@@ -373,7 +427,7 @@ cc_library(
     deps = [
         ":codecs",
         ":config",
-        ":hardware",
+        ":sim_physics",
     ],
 )
 
@@ -383,7 +437,8 @@ cc_test(
     srcs = ["sim_physics_test.cc"],
     deps = [
         ":codecs",
-        ":hardware",
+        ":sim_backend",
+        ":sim_physics",
         ":sim_physics_test_support",
         "@googletest//:gtest_main",
     ],
@@ -395,7 +450,8 @@ cc_test(
     srcs = ["sim_physics_believability_test.cc"],
     deps = [
         ":codecs",
-        ":hardware",
+        ":sim_backend",
+        ":sim_physics",
         ":sim_physics_test_support",
         "@googletest//:gtest_main",
     ],
@@ -406,7 +462,7 @@ cc_test(
     size = "small",
     srcs = ["sim_physics_dynamics_test.cc"],
     deps = [
-        ":hardware",
+        ":sim_physics",
         ":sim_physics_test_support",
         "@googletest//:gtest_main",
     ],
@@ -417,7 +473,7 @@ cc_test(
     size = "small",
     srcs = ["sim_physics_plant_test.cc"],
     deps = [
-        ":hardware",
+        ":sim_physics",
         ":sim_physics_test_support",
         "@googletest//:gtest_main",
     ],
@@ -430,7 +486,7 @@ cc_test(
     size = "small",
     srcs = ["wire_golden_test.cc"],
     deps = [
-        ":hardware",
+        ":codecs",
         "//talOS/protocol",
         "@googletest//:gtest_main",
     ],
@@ -441,7 +497,7 @@ cc_test(
     size = "small",
     srcs = ["gate_test.cc"],
     deps = [
-        ":hardware",
+        ":codecs",
         "@googletest//:gtest_main",
     ],
 )
@@ -452,7 +508,7 @@ cc_test(
     srcs = ["codec_fuzz_test.cc"],
     deps = [
         ":clock_offset",
-        ":hardware",
+        ":codecs",
         "//talOS/protocol:fuzz_corpus",
         "@googletest//:gtest_main",
     ],
@@ -463,7 +519,7 @@ cc_test(
     size = "small",
     srcs = ["config_validate_test.cc"],
     deps = [
-        ":hardware",
+        ":codecs",
         "@googletest//:gtest_main",
     ],
 )
@@ -485,7 +541,7 @@ cc_test(
     deps = [
         ":bridge_messages",
         ":can_buses",
-        ":hardware",
+        ":codecs",
         "@googletest//:gtest_main",
     ],
 )
@@ -505,7 +561,9 @@ cc_test(
     size = "small",
     srcs = ["phoenix6_wave2_test.cc"],
     deps = [
-        ":hardware",
+        ":codecs",
+        ":sim_backend",
+        ":sim_physics",
         "@googletest//:gtest_main",
     ],
 )
@@ -515,7 +573,8 @@ cc_test(
     size = "small",
     srcs = ["tuning_test.cc"],
     deps = [
-        ":hardware",
+        ":codecs",
+        ":sim_physics",
         "@googletest//:gtest_main",
     ],
 )
