@@ -1,0 +1,86 @@
+# Tiered Lean 4 formal proofs and differential C++20 conformance checks for
+# talOS safety-critical kernels (proofs/). Runs on free GitHub-hosted
+# `ubuntu-latest` runners with zero GCP Spot VM quota usage and zero Bazel drag.
+name: Code Proofs (Lean 4)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'proofs/**'
+      - 'talOS/protocol/**'
+      - 'talOS/hardware/gateway*'
+      - 'talOS/bridge/command_merge*'
+      - 'talOS/rtms/rtms.cc'
+      - 'frc/driver/field_oriented.h'
+      - 'frc/autonomous/match_session.h'
+      - 'controller_processor/rio/src/main/cpp/PhoenixBackendIo.cpp'
+      - '.github/workflows/code-proofs.yaml'
+  pull_request:
+    paths:
+      - 'proofs/**'
+      - 'talOS/protocol/**'
+      - 'talOS/hardware/gateway*'
+      - 'talOS/bridge/command_merge*'
+      - 'talOS/rtms/rtms.cc'
+      - 'frc/driver/field_oriented.h'
+      - 'frc/autonomous/match_session.h'
+      - 'controller_processor/rio/src/main/cpp/PhoenixBackendIo.cpp'
+      - '.github/workflows/code-proofs.yaml'
+  workflow_dispatch: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.ref == 'refs/heads/main' && format('-{0}', github.sha) || '' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  proofs:
+    name: Lean 4 proofs & C++20 differential check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Cache elan toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: ${{ runner.os }}-${{ runner.arch }}-elan-${{ hashFiles('proofs/lean-toolchain') }}
+
+      - name: Cache Lake build artifacts
+        uses: actions/cache@v4
+        with:
+          path: proofs/.lake
+          key: ${{ runner.os }}-${{ runner.arch }}-lake-${{ hashFiles('proofs/lean-toolchain', 'proofs/lakefile.toml', 'proofs/lake-manifest.json', 'proofs/**/*.lean') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-lake-${{ hashFiles('proofs/lean-toolchain', 'proofs/lakefile.toml', 'proofs/lake-manifest.json') }}-
+
+      - name: Install elan and pinned Lean toolchain
+        run: |
+          set -euo pipefail
+          if [[ ! -x "${HOME}/.elan/bin/elan" ]]; then
+            curl -fsSL --retry 3 https://elan.lean-lang.org/elan-init.sh \
+              | sh -s -- -y --default-toolchain none --no-modify-path
+          fi
+          echo "${HOME}/.elan/bin" >> "${GITHUB_PATH}"
+          export PATH="${HOME}/.elan/bin:${PATH}"
+          toolchain="$(tr -d '[:space:]' < proofs/lean-toolchain)"
+          elan toolchain install "${toolchain}"
+          (cd proofs && lean --version && lake --version)
+
+      - name: Ensure g++ is available for C++20 differential oracle
+        run: |
+          set -euo pipefail
+          if ! command -v g++ >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends g++
+          fi
+          g++ --version
+
+      - name: Verify Lean 4 proofs, REQ traceability, and C++20 conformance
+        run: bash proofs/check_proofs.sh
