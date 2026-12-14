@@ -23,12 +23,14 @@ from .templates_cpp import (
     CC_TEST,
 )
 from .templates_estimator import (
+    CC_ESTIMATOR_FUSION_HINT,
     CC_ESTIMATOR_HEADER,
     CC_ESTIMATOR_IMPL,
     CC_ESTIMATOR_TEST,
     ESTIMATOR_DOC,
     ESTIMATOR_MESSAGES_BUILD,
     ESTIMATOR_TESTDATA_ROBOT,
+    PY_ESTIMATOR_FUSION_HINT,
     PY_ESTIMATOR_NODE,
     PY_ESTIMATOR_TEST,
     STANDALONE_ESTIMATOR_DEFAULTS_TOML,
@@ -175,7 +177,11 @@ def estimator_files(name, lang, talos=""):
     """{relative path: content} of an estimator package."""
     values = dict(NAME=name, PASCAL=pascal(name), PERIOD=PERIOD_US,
                   TALOS=talos, **estimator_fixtures(name))
-    doc = fill(ESTIMATOR_DOC, **values)
+    fusion_hint = fill(
+        CC_ESTIMATOR_FUSION_HINT if lang == "cpp" else PY_ESTIMATOR_FUSION_HINT,
+        **values,
+    )
+    doc = fill(ESTIMATOR_DOC, FUSION_HINT=fusion_hint, **values)
     messages = fill(ESTIMATOR_MESSAGES_BUILD, **values)
     files = {"testdata/robot.toml": fill(ESTIMATOR_TESTDATA_ROBOT, **values)}
     if lang == "cpp":

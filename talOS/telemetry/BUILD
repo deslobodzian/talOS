@@ -173,6 +173,10 @@ cc_library(
     name = "config_validation",
     srcs = ["config_validation.cc"],
     hdrs = ["config_validation.h"],
+    implementation_deps = [
+        "//talOS/configuration",
+        "@tomlplusplus//:toml++",
+    ],
     visibility = _FRAMEWORK_VISIBILITY,
     deps = [
         ":channels",
@@ -180,10 +184,8 @@ cc_library(
         ":frames",
         ":schema",
         ":wire",
-        "//talOS/configuration",
         "//talOS/introspection:describe",
         "//talOS/introspection:names",
-        "@tomlplusplus//:toml++",
     ],
 )
 

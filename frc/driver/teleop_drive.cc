@@ -11,7 +11,7 @@
 #include <string>
 
 #include "drivetrain/topics.h"
-#include "talOS/configuration/config_parser.h"
+#include "talOS/configuration/target_policy.h"
 #include "talOS/configuration/xbox_symbols.h"
 
 namespace driver {

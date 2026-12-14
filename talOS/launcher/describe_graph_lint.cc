@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "talOS/configuration/config_parser.h"
 #include "talOS/hardware/config.h"
 #include "talOS/launcher/describe_graph.h"
 #include "talOS/schema/unit_suffix.h"

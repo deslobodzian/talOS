@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "talOS/configuration/config_parser.h"
 #include "talOS/introspection/lock_file.h"
 #include "talOS/launcher/child_output.h"
 #include "talOS/launcher/console_line.h"

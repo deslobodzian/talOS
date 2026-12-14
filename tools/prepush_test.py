@@ -70,8 +70,20 @@ class PrepushTest(unittest.TestCase):
             '[ "$1" = info ] && echo "$STUB_OUT_PATH"\n'
             '[ "$1" = build ] && mkdir -p "$STUB_OUT_PATH" &&'
             ' cp -R "$STUB_BUILT"/. "$STUB_OUT_PATH"/\n'
+            'if [ "$1" = build ] && [ -n "${STUB_STUDIO_GENERATED:-}" ]; then\n'
+            '  mkdir -p bazel-bin/studio/src/generated\n'
+            '  cp -R "$STUB_STUDIO_GENERATED"/. bazel-bin/studio/src/generated/\n'
+            "fi\n"
             '[ "$1" = "${STUB_FAIL:-}" ] && { echo "stub: $1 failed"; exit 1; }\n'
             "exit 0\n",
+        )
+        cls._bin.add(
+            "buildifier",
+            'if [ -w src/a.txt ]; then mode=writable; else mode=read-only; fi\n'
+            'echo "$PWD|$mode|$*" >> "$STUB_BUILDIFIER_LOG"\n'
+            'status="${STUB_BUILDIFIER:-0}"\n'
+            '[ "$status" = 0 ] || echo "stub: buildifier exited $status"\n'
+            'exit "$status"\n',
         )
         cls._bin.add(
             "python3",
@@ -131,6 +143,7 @@ class PrepushTest(unittest.TestCase):
         self.full_log = os.path.join(self.tmp, "full_calls")
         self.rio_ns_log = os.path.join(self.tmp, "rio_namespaces")
         self.clang_log = os.path.join(self.tmp, "clang_calls")
+        self.buildifier_log = os.path.join(self.tmp, "buildifier_calls")
         self.host_python_log = os.path.join(self.tmp, "host_python_calls")
 
         base_env = {k: v for k, v in self._scratch.env.items()
@@ -142,7 +155,9 @@ class PrepushTest(unittest.TestCase):
             GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com",
             STUB_BAZEL_LOG=self.log, STUB_OUT_PATH=self.out_path,
             STUB_BUILT=self.built, STUB_PNPM_LOG=self.pnpm_log,
-            STUB_CLANG_LOG=self.clang_log, STUB_FULL_LOG=self.full_log,
+            STUB_CLANG_LOG=self.clang_log,
+            STUB_BUILDIFIER_LOG=self.buildifier_log,
+            STUB_FULL_LOG=self.full_log,
             STUB_RIO_NS_LOG=self.rio_ns_log,
             STUB_HOST_PYTHON_LOG=self.host_python_log,
             # prepush's Python tools run under Bazel's interpreter.
@@ -279,6 +294,9 @@ class PrepushTest(unittest.TestCase):
 
     def clang_calls(self):
         return self._consume_log(self.clang_log, 2)
+
+    def buildifier_calls(self):
+        return self._consume_log(self.buildifier_log, 2)
 
     def pnpm_cmds(self):
         if not os.path.exists(self.pnpm_log):
@@ -1184,6 +1202,78 @@ class PrepushTest(unittest.TestCase):
             CDPATH=self.tmp,
         )
         self.assertEqual(status, 0, out)
+        self.assert_cleaned_up()
+
+    # REQ-DEV-25: buildifier checks changed Starlark files with CI's flags,
+    # fails on lint/format violations, reports NOT RUN when absent, and fails
+    # when absent under --require-buildifier.
+    def test_buildifier_checks_changed_starlark_and_handles_absence(self):
+        self.push_origin_main("HEAD")
+        self.commit("talOS/foo/BUILD", "# build\n")
+        status, out, _ = self.prepush()
+        self.assertEqual(status, 0, out)
+        self.assertIn("prepush: buildifier ok", out)
+        calls = self.buildifier_calls()
+        self.assertEqual(len(calls), 1, calls)
+        cwd, mode, args = calls[0]
+        self.assertTrue(cwd.startswith(self.tmpdir + os.sep), cwd)
+        self.assertEqual(mode, "read-only", out)
+        self.assertEqual(
+            args.split(), ["--mode=check", "--lint=warn", "talOS/foo/BUILD"])
+
+        status, out, _ = self.prepush(STUB_BUILDIFIER="4")
+        self.assertEqual(status, 1, out)
+        self.assertIn("prepush: buildifier FAILED", out)
+        self.assertIn("stub: buildifier exited 4", out)
+        self.assertIn("prepush: test ok", out)
+
+        # Remove buildifier from PATH by shadowing with a clean bin dir holding
+        # only the other stubs plus system utilities (excluding any buildifier).
+        no_buildifier = FakeBinDir()
+        self.addCleanup(no_buildifier.close)
+        for name in ("bazel", "python3", "unshare", "pnpm"):
+            os.symlink(os.path.join(str(self._bin.path), name),
+                       os.path.join(str(no_buildifier.path), name))
+        sys_dirs = [
+            d for d in os.environ.get("PATH", "").split(os.pathsep)
+            if d and not os.path.exists(os.path.join(d, "buildifier"))
+        ]
+        no_bf_path = os.pathsep.join([str(no_buildifier.path), *sys_dirs])
+
+        status, out, _ = self.prepush(PATH=no_bf_path)
+        self.assertEqual(status, 0, out)
+        self.assert_reported(out, "buildifier", "NOT RUN", "not in PATH")
+
+        status, out, _ = self.prepush(
+            "--skip-gradle", "--skip-studio", "--require-buildifier",
+            PATH=no_bf_path)
+        self.assertEqual(status, 1, out)
+        self.assert_reported(out, "buildifier", "SKIPPED",
+                             "--require-buildifier")
+        self.assert_cleaned_up()
+
+    # REQ-DEV-25: checked-in studio/src/generated bindings must match
+    # bazel-bin/studio/src/generated after build, matching CI's linux job.
+    def test_studio_generated_freshness_matches_ci_diff(self):
+        self.push_origin_main("HEAD")
+        self.commit("studio/src/generated/frame.ts", "export const v = 1;")
+        self.commit(".gitignore", "bazel-*\n")
+
+        fresh = os.path.join(self.tmp, "studio_gen_fresh")
+        write_tree(fresh, {"frame.ts": "export const v = 1;\n"})
+        status, out, _ = self.prepush(STUB_STUDIO_GENERATED=fresh)
+        self.assertEqual(status, 0, out)
+        self.assertIn("prepush: studio-generated ok", out)
+
+        stale = os.path.join(self.tmp, "studio_gen_stale")
+        write_tree(stale, {"frame.ts": "export const v = 2;\n"})
+        status, out, _ = self.prepush(STUB_STUDIO_GENERATED=stale)
+        self.assertEqual(status, 1, out)
+        self.assertIn("prepush: studio-generated FAILED", out)
+
+        status, out, _ = self.prepush(STUB_FAIL="build")
+        self.assertEqual(status, 1, out)
+        self.assert_reported(out, "studio-generated", "SKIPPED", "build failed")
         self.assert_cleaned_up()
 
 

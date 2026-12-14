@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "talOS/configuration/config_parser.h"
 #include "talOS/events/log/log_reader.h"
 #include "talOS/events/log/log_writer.h"
 #include "talOS/launcher/console_line.h"

@@ -9,6 +9,7 @@
 #include <string_view>
 #include <vector>
 
+#include "talOS/configuration/config_parser.h"
 #include "talOS/launcher/file_digest.h"
 #include "talOS/launcher/launcher.h"
 #include "talOS/launcher/launcher_process_test_support.h"

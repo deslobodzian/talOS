@@ -21,7 +21,6 @@
 #include <string_view>
 #include <vector>
 
-#include "talOS/configuration/config_parser.h"
 #include "talOS/introspection/describe.h"
 #include "talOS/introspection/names.h"
 #include "talOS/introspection/registry.h"
@@ -38,6 +37,10 @@
 #include "talOS/launcher/spawn.h"
 #include "talOS/launcher/studio_bridge.h"
 #include "talOS/launcher/supervision_policy.h"
+
+namespace talos::config {
+struct RobotConfig;
+}  // namespace talos::config
 
 namespace talos::launcher {
 

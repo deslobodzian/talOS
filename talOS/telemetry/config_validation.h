@@ -14,10 +14,13 @@
 #include <string_view>
 #include <vector>
 
-#include "talOS/configuration/config_parser.h"
 #include "talOS/introspection/describe.h"
 #include "talOS/telemetry/dashboard_layout.h"
 #include "talOS/telemetry/frames.h"
+
+namespace talos::config {
+struct RobotConfig;
+}  // namespace talos::config
 
 namespace talos::telemetry {
 

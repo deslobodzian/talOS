@@ -114,14 +114,16 @@ cc_library(
         "toml_patch_io.cc",
     ],
     hdrs = ["toml_patch.h"],
+    implementation_deps = [
+        "//talOS/configuration",
+        "@tomlplusplus//:toml++",
+    ],
     deps = [
         "//studio/http:files",
         "//studio/http:toml_editor",
         "//studio/http:toml_text_util",
-        "//talOS/configuration",
         "//talOS/hardware:config",
         "//talOS/launcher:file_digest",
-        "@tomlplusplus//:toml++",
     ],
 )
 
@@ -138,13 +140,13 @@ cc_library(
     implementation_deps = [
         "//studio/http:files",
         "//studio/http:loopback",
+        "//talOS/configuration",
         "@nlohmann_json//:json",
         "@tomlplusplus//:toml++",
     ],
     deps = [
         ":toml_patch",
         "//frc/autonomous:messages",
-        "//talOS/configuration",
         "//talOS/driver_station",
         "//talOS/hardware:codecs",
         "//talOS/hardware:config",

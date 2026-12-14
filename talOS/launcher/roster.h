@@ -13,7 +13,6 @@
 #include <system_error>
 #include <vector>
 
-#include "talOS/configuration/config_parser.h"
 #include "talOS/introspection/names.h"
 #include "talOS/introspection/registry.h"
 #include "talOS/launcher/session.h"
@@ -22,6 +21,10 @@
 #include "talOS/launcher/session_retention.h"
 #include "talOS/launcher/supervision_policy.h"
 #include "talOS/process/durable_sync.h"
+
+namespace talos::config {
+struct RobotConfig;
+}  // namespace talos::config
 
 namespace talos::launcher {
 

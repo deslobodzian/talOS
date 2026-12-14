@@ -15,11 +15,14 @@
 #include <string_view>
 #include <vector>
 
-#include "talOS/configuration/config_parser.h"
 #include "talOS/launcher/child_output.h"
 #include "talOS/launcher/describe_graph.h"
 #include "talOS/launcher/roster.h"
 #include "talOS/launcher/session.h"
+
+namespace talos::config {
+struct RobotConfig;
+}  // namespace talos::config
 
 namespace talos::launcher {
 

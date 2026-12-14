@@ -26,6 +26,29 @@ cc_library(
     visibility = ["//visibility:public"],
 )
 
+# Zero-dependency target-lane arbitration policy and teleop binding types.
+cc_library(
+    name = "target_policy",
+    srcs = ["target_policy.cc"],
+    hdrs = ["target_policy.h"],
+    visibility = ["//visibility:public"],
+)
+
+# Zero-dependency `[studio]` table config struct.
+cc_library(
+    name = "studio_config",
+    hdrs = ["studio_config.h"],
+    visibility = ["//visibility:public"],
+)
+
+# Zero-dependency strict numeric CLI flag parsers (ports, bounded ints, u64).
+cc_library(
+    name = "cli_flags",
+    srcs = ["cli_flags.cc"],
+    hdrs = ["cli_flags.h"],
+    visibility = ["//visibility:public"],
+)
+
 cc_library(
     name = "configuration",
     srcs = [
@@ -47,7 +70,10 @@ cc_library(
     ],
     visibility = ["//visibility:public"],
     deps = [
+        ":cli_flags",
         ":field_config",
+        ":studio_config",
+        ":target_policy",
         ":xbox_symbols",
         "//talOS/hardware:config",
         "@tomlplusplus//:toml++",
@@ -162,6 +188,18 @@ cc_test(
     srcs = ["studio_config_test.cc"],
     deps = [
         ":configuration",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "leaf_headers_test",
+    size = "small",
+    srcs = ["leaf_headers_test.cc"],
+    deps = [
+        ":cli_flags",
+        ":studio_config",
+        ":target_policy",
         "@googletest//:gtest_main",
     ],
 )

@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "schema_test/shapes_generated.h"
+#include "talOS/configuration/config_parser.h"
 #include "talOS/introspection/describe.h"
 #include "talOS/introspection/names.h"
 #include "talOS/launcher/launcher.h"

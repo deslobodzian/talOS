@@ -11,11 +11,14 @@
 #include <string>
 #include <vector>
 
-#include "talOS/configuration/config_parser.h"
 #include "talOS/introspection/describe.h"
 #include "talOS/introspection/names.h"
 #include "talOS/launcher/roster.h"
 #include "talOS/rtms/rtms.h"
+
+namespace talos::config {
+struct RobotConfig;
+}  // namespace talos::config
 
 namespace talos::launcher {
 

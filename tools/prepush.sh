@@ -7,16 +7,18 @@
 # include tree (tools/check_host_includes.py). docs/DEVELOPMENT.md §5 rung 3.
 #
 #   tools/prepush.sh [--ref <commit>] [--keep] [--full] [--skip-gradle]
-#                    [--skip-studio]
+#                    [--skip-studio] [--require-buildifier]
 #
-#   --ref          the commit to check (default HEAD)
-#   --keep         leave the worktree in place afterwards
-#   --full         also run CI's sanitizer lanes and one soak seed, and
-#                  rio-in-the-loop whatever the commits touch; required
-#                  for a push of more than 20 commits
-#   --skip-gradle  do not run the RoboRIO program's gradle checks or
-#                  rio-in-the-loop (refused with --full)
-#   --skip-studio  do not run Studio's pnpm checks
+#   --ref                 the commit to check (default HEAD)
+#   --keep                leave the worktree in place afterwards
+#   --full                also run CI's sanitizer lanes and one soak seed, and
+#                         rio-in-the-loop whatever the commits touch; required
+#                         for a push of more than 20 commits
+#   --skip-gradle         do not run the RoboRIO program's gradle checks or
+#                         rio-in-the-loop (refused with --full)
+#   --skip-studio         do not run Studio's pnpm checks
+#   --require-buildifier  fail when buildifier is absent from PATH (default:
+#                         report NOT RUN)
 #
 # The upstream below is <ref>@{upstream} only when it is a branch of the
 # remote `origin`: a peer's remote or a local branch has met no CI, so a
@@ -41,8 +43,14 @@
 # (tools/format.sh --check: clang-format 18 on the C/C++ files changed since
 # the merge base with origin/main, else with the upstream, else every file;
 # CI's clang-format job checks the same branch diff; FAILED also when
-# clang-format-18 cannot be installed or run), `bazel build //...`,
-# host-includes, `bazel test --nocache_test_results //...`, tidy
+# clang-format-18 cannot be installed or run), buildifier (`buildifier
+# --mode=check --lint=warn` on the Starlark files changed since format's base,
+# or every tracked Starlark file when format checks every file; reports
+# `buildifier NOT RUN` when buildifier is absent from PATH unless
+# --require-buildifier is passed), `bazel build //...`,
+# host-includes, studio-generated (`diff -ru bazel-bin/studio/src/generated
+# studio/src/generated` when `studio/src/generated` exists, CI's "Checked-in
+# Studio bindings" check), `bazel test --nocache_test_results //...`, tidy
 # (tools/tidy.sh with format's base, CI's clang-tidy selection; where it
 # exits 3, cannot run on this host, the line `prepush: tidy NOT RUN
 # (<its reason>)`, which does not fail the run), then, gated by
@@ -123,7 +131,7 @@
 #
 # Exit: 0 every step passed, 1 a step failed or was skipped unasked, 2 usage
 # or setup error.
-set -uo pipefail
+set -euo pipefail
 
 die() { echo "prepush: $*" >&2; exit 2; }
 # The interpreter choice tools/source_lints.sh makes.
@@ -134,6 +142,7 @@ keep=0
 full=0
 skip_gradle=0
 skip_studio=0
+require_buildifier=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --ref) [ $# -ge 2 ] || die "--ref needs a commit"; ref="$2"; shift ;;
@@ -141,6 +150,7 @@ while [ $# -gt 0 ]; do
     --full) full=1 ;;
     --skip-gradle) skip_gradle=1 ;;
     --skip-studio) skip_studio=1 ;;
+    --require-buildifier) require_buildifier=1 ;;
     -h|--help) sed -n '2,/^set /p' "$0" | sed '$d;s/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
@@ -175,14 +185,14 @@ dependents_started=""
 worktree_owned=0
 remove_worktree() {
   if [ -e "$wt" ]; then
-    chmod -R u+w "$wt" 2>/dev/null
+    chmod -R u+w "$wt" 2>/dev/null || true
     git -C "$repo" worktree remove --force "$wt" >/dev/null 2>&1 || rm -rf "$wt"
   fi
   # Still registered with its directory gone (deleted by hand, or by the
   # rm above): only `git worktree prune` drops that, and it prunes every
   # worktree whose directory is missing, so it runs only in this case.
   if git -C "$repo" worktree list --porcelain | grep -qxF "worktree $wt"; then
-    git -C "$repo" worktree prune
+    git -C "$repo" worktree prune || true
   fi
 }
 cleanup() {
@@ -191,17 +201,17 @@ cleanup() {
       echo "prepush: worktree kept at $wt (remove: chmod -R u+w $wt && git worktree remove --force $wt)"
     else
       if [ "$bazel_started" = 1 ] && [ -d "$wt" ]; then
-        (CDPATH='' cd -- "$wt" && bazel shutdown >/dev/null 2>&1)
+        (CDPATH='' cd -- "$wt" && bazel shutdown >/dev/null 2>&1) || true
       fi
       for dependent in $dependents_started; do
         if [ -d "$wt/examples/$dependent" ]; then
-          (CDPATH='' cd -- "$wt/examples/$dependent" && bazel shutdown >/dev/null 2>&1)
+          (CDPATH='' cd -- "$wt/examples/$dependent" && bazel shutdown >/dev/null 2>&1) || true
         fi
       done
       remove_worktree
     fi
   fi
-  _copy_lock_cleanup
+  _copy_lock_cleanup || true
 }
 
 # One run at a time owns the worktree path (and its Bazel output base).
@@ -257,8 +267,9 @@ upstream=""
 case "$upstream_ref" in
   refs/remotes/origin/?*) upstream="$any_upstream" ;;
   *)
-    [ -z "$any_upstream" ] ||
+    if [ -n "$any_upstream" ]; then
       report "upstream $any_upstream is not a branch of origin: checked as a branch with no upstream"
+    fi
     ;;
 esac
 touches_base=""
@@ -380,7 +391,9 @@ fi
 # which commits are new, and that step fails naming why.
 if [ -f "$wt/tools/source_lints.sh" ]; then
   lint_base=()
-  [ "${diff_base[0]}" = --base ] && lint_base=("${diff_base[@]}")
+  if [ "${diff_base[0]}" = --base ]; then
+    lint_base=("${diff_base[@]}")
+  fi
   # The `+` form: bash 3.2 (macOS) rejects an empty array under set -u.
   run_step source-lints bash tools/source_lints.sh \
     ${lint_base[@]+"${lint_base[@]}"} || true
@@ -399,6 +412,45 @@ if [ -f "$wt/tools/format.sh" ]; then
   run_step format bash tools/format.sh --check "${diff_base[@]}" || true
 else
   no_tool format tools/format.sh
+fi
+
+# CI's buildifier job: check-only Starlark formatting and lint warnings on the
+# files changed since diff_base (or all tracked Starlark files under --all).
+run_buildifier_check() {
+  local mode="$1"
+  local base_ref="${2:-}"
+  local pat=('BUILD' 'BUILD.bazel' '*/BUILD' '*/BUILD.bazel' '*.bzl'
+    'MODULE.bazel' '*/MODULE.bazel')
+  local list_file="$logs/buildifier.files"
+  if [ "$mode" = --base ]; then
+    local mb=""
+    if mb="$(git merge-base "$base_ref" HEAD 2>/dev/null)" && [ -n "$mb" ]; then
+      git diff --name-only --diff-filter=d -z "$mb" HEAD -- "${pat[@]}" >"$list_file"
+    else
+      git ls-files -z -- "${pat[@]}" >"$list_file"
+    fi
+  else
+    git ls-files -z -- "${pat[@]}" >"$list_file"
+  fi
+  local files=()
+  local f=""
+  while IFS= read -r -d '' f; do
+    if [ -f "$f" ]; then
+      files+=("$f")
+    fi
+  done <"$list_file"
+  if [ "${#files[@]}" -eq 0 ]; then
+    echo "buildifier: no Starlark files to check"
+    return 0
+  fi
+  buildifier --mode=check --lint=warn "${files[@]}"
+}
+if command -v buildifier >/dev/null 2>&1; then
+  run_step buildifier run_buildifier_check "${diff_base[@]}" || true
+elif [ "$require_buildifier" = 1 ]; then
+  skip buildifier "buildifier not found in PATH (--require-buildifier; install via tools/setup.sh)"
+else
+  report "buildifier NOT RUN (buildifier not in PATH; install via tools/setup.sh or pass --require-buildifier)"
 fi
 
 bazel_started=1
@@ -424,6 +476,10 @@ if run_step build sh -c \
   run_step host-includes sh -c \
     '"$0" "$1" "$(cat "$2")"' "$python" \
     "$tools/check_host_includes.py" "$logs/output_path" || true
+  if [ -d "$wt/studio/src/generated" ]; then
+    run_step studio-generated diff -ru \
+      bazel-bin/studio/src/generated studio/src/generated || true
+  fi
   # The same probe as the test's: a user and network namespace that can
   # create a tap device.
   netns=()
@@ -440,7 +496,9 @@ if run_step build sh -c \
   browser_path="${TALOS_BROWSER:-}"
   if [ -z "$browser_path" ]; then
     for name in chromium chromium-browser google-chrome google-chrome-stable; do
-      browser_path="$(PATH=/bin:/usr/bin:/usr/local/bin command -v "$name")" && break
+      if browser_path="$(PATH=/bin:/usr/bin:/usr/local/bin command -v "$name")"; then
+        break
+      fi
       browser_path=""
     done
   fi
@@ -449,7 +507,9 @@ if run_step build sh -c \
   fi
   if [ -n "$browser_path" ]; then
     browser=(--test_env=TALOS_REQUIRE_BROWSER=1)
-    [ -n "${TALOS_BROWSER:-}" ] && browser+=(--test_env=TALOS_BROWSER)
+    if [ -n "${TALOS_BROWSER:-}" ]; then
+      browser+=(--test_env=TALOS_BROWSER)
+    fi
     report "test requires a browser for drive_browser_test ($browser_path; TALOS_REQUIRE_BROWSER=1, as CI)"
   else
     report "test will skip drive_browser_test: no Chromium or Chrome on this host (CI requires one)"
@@ -486,6 +546,9 @@ if run_step build sh -c \
   fi
 else
   skip host-includes "the build failed"
+  if [ -d "$wt/studio/src/generated" ]; then
+    skip studio-generated "the build failed"
+  fi
   skip test "the build failed"
   skip tidy "the build failed"
 fi
@@ -527,8 +590,9 @@ fi
 # checkout), built and tested against this commit's talOS in a copy of its
 # committed tree; only read there. talOS CI itself does not build external
 # robot repositories, so this checks one locally before pushing a talOS change.
-robot_repository="$(robot_repository_decision)"
-case $? in
+robot_repo_rc=0
+robot_repository="$(robot_repository_decision)" || robot_repo_rc=$?
+case "$robot_repo_rc" in
   0)
     if [ ! -f "$wt/tools/check_robot_repository.sh" ]; then
       skip robot-repository "this commit has no tools/check_robot_repository.sh"
@@ -622,8 +686,9 @@ else
   if [ -d "$repo/studio/node_modules" ] &&
       [ -f "$repo/studio/node_modules/.pnpm/lock.yaml" ] &&
       cmp -s "$repo/studio/node_modules/.pnpm/lock.yaml" "$wt/studio/pnpm-lock.yaml"; then
-    ln -s "$repo/studio/node_modules" "$wt/studio/node_modules" &&
+    if ln -s "$repo/studio/node_modules" "$wt/studio/node_modules"; then
       studio_link=1
+    fi
   elif ! run_step studio-install sh -c \
       'CDPATH="" cd -- studio && pnpm install --frozen-lockfile --offline'; then
     studio_ready=0

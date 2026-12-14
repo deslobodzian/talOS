@@ -13,6 +13,7 @@
 #include <sstream>
 #include <utility>
 
+#include "talOS/configuration/config_parser.h"
 #include "toml.hpp"
 
 namespace talos::launcher {

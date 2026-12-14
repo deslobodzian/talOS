@@ -33,6 +33,7 @@ cc_library(
     srcs = ["teleop_drive.cc"],
     hdrs = ["teleop_drive.h"],
     implementation_deps = [
+        "//talOS/configuration:target_policy",
         "//talOS/configuration:xbox_symbols",
     ],
     visibility = ["//visibility:public"],
@@ -41,7 +42,6 @@ cc_library(
         ":heading_hold",
         ":stick_shaper",
         "//frc/drivetrain:messages",
-        "//talOS/configuration",
         "//talOS/devices",
         "//talOS/driver_station",
         "//talOS/node",

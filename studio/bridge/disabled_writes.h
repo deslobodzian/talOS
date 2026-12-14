@@ -25,7 +25,6 @@
 #include "autonomous/autonomous_message_generated.h"
 #include "autonomous/topics.h"
 #include "studio/bridge/toml_patch.h"
-#include "talOS/configuration/config_parser.h"
 #include "talOS/driver_station/driver_station.h"
 #include "talOS/hardware/config.h"
 #include "talOS/hardware/messages.h"
@@ -37,6 +36,10 @@
 #include "talOS/rtms/wake.h"
 #include "tuning/topics.h"
 #include "tuning/tuning_generated.h"
+
+namespace talos::config {
+struct RobotConfig;
+}  // namespace talos::config
 
 namespace studio {
 

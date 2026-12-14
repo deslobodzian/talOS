@@ -40,63 +40,15 @@
 #include <variant>
 #include <vector>
 
+#include "talOS/configuration/cli_flags.h"
 #include "talOS/configuration/field_config.h"
 #include "talOS/configuration/simulation_config.h"
+#include "talOS/configuration/studio_config.h"
+#include "talOS/configuration/target_policy.h"
 #include "talOS/hardware/config.h"
 #include "toml.hpp"
 
 namespace talos::config {
-
-// Which target lanes (/<sub>/target/<source>) drive a subsystem in each
-// Driver Station mode, highest priority first. [robot.targets] sets the
-// default for every subsystem; a subsystem's own [targets] table (in a
-// single-file config, [subsystems.<name>.targets]) replaces the modes it
-// lists.
-struct TargetPolicy {
-  std::vector<std::string> teleop{"teleop"};
-  std::vector<std::string> autonomous{"auto"};
-  std::vector<std::string> test{};  // pit tests opt in: test = ["test"]
-
-  // Every source named by any mode, once, in the order teleop, autonomous,
-  // test list them.
-  std::vector<std::string> Sources() const;
-
-  bool operator==(const TargetPolicy&) const = default;
-};
-using TeleopValue = std::variant<bool, int64_t, double, std::string>;
-
-// The narrowest teleop axis deadband config load accepts, and the default of
-// a binding that states none, as a fraction of full stick. A binding's one
-// deadband is both its output dead zone and the band it must return to
-// before teleop arms (talOS/teleop/deadband.h): a real stick rests a few
-// counts off zero, so a narrower band could keep teleop from ever arming.
-inline constexpr double kTeleopMinDeadbandFrac = 0.05;
-
-struct TeleopBinding {
-  int port{0};
-  std::optional<int> button;
-  std::optional<int> axis;
-  std::optional<int> pov;
-  int pov_index{0};
-  // Optional finite non-zero threshold in [-1.0, 1.0] turning an axis binding
-  // into a digital trigger (active when axis >= threshold for positive, or
-  // axis <= threshold for negative).
-  std::optional<double> threshold;
-  // Optional 1-based joystick button (1..kMaxButtons, 0 = none) that must be
-  // held on `port` for a button, POV, or thresholded-axis binding to activate.
-  int modifier_button{0};
-  // Optional mutually exclusive group name for `on_toggle` bindings within the
-  // same subsystem: toggling one ON clears all other bindings in the group.
-  std::string radio_group;
-  std::vector<std::pair<std::string, TeleopValue>> on_toggle;
-  std::vector<std::pair<std::string, TeleopValue>> while_held;
-  std::vector<std::pair<std::string, TeleopValue>> on_press;
-  std::string field;
-  double scale{1.0};
-  double deadband_frac{kTeleopMinDeadbandFrac};
-
-  bool operator==(const TeleopBinding&) const = default;
-};
 
 struct RobotConfig {
   hardware::Config hardware;
@@ -138,38 +90,8 @@ struct RobotConfig {
   // that one cannot set it back to false (ResolveRobotConfig refuses).
   bool simulation_only{false};
 
-  // Sim-session viewer. Studio's bridge is a host-side process, not a robot
-  // node, so it is not a subsystem; this table carries what the launcher
-  // needs to start and supervise it in sim sessions. `topic` is the topic it
-  // watches, the telemetry node's byte topic (/talos/telemetry).
-  struct StudioConfig {
-    std::string bridge{"//studio/bridge:studio_bridge"};
-    uint16_t http_port{5800};
-    uint16_t max_clients{4};
-    // Relative to the launcher's working directory; a bundle that carries
-    // Studio serves its own webroot unless this is absolute
-    // (EffectiveStudioWebroot in talOS/launcher/roster.h).
-    std::string webroot{"bazel-bin/studio/dist"};
-    std::string topic{"/talos/telemetry"};
-    std::string pose_topic;
-    // The driver dashboard's layout file (talOS/telemetry:dashboard_layout),
-    // resolved against the file that set `dashboard` (in a config parsed
-    // from a string, the working directory); empty when unset. Config load
-    // refused a file that does not exist.
-    std::string dashboard;
-    // Optional path to a field 3D model (.glb) served by studio_bridge at
-    // /field.glb for Studio's 3D viewport (REQ-DEV-56). Empty when unset;
-    // existence is checked when served rather than at config parse time.
-    std::string field_glb;
-    // Optional path to a robot 3D model (.glb) served by studio_bridge at
-    // /robot.glb for Studio's 3D viewport (REQ-DEV-56). Empty when unset;
-    // existence is checked when served rather than at config parse time.
-    std::string robot_glb;
-    // Opt-in disabled-only write endpoints on studio_bridge (/drive Auto
-    // Selector and live PID/param tuning; REQ-SAFE-35, REQ-SAFE-49). Default
-    // false keeps studio_bridge strictly read-only.
-    bool allow_disabled_writes{false};
-  };
+  // Alias preserved for callers naming `RobotConfig::StudioConfig`.
+  using StudioConfig = talos::config::StudioConfig;
   StudioConfig studio;
   SimulationConfig simulation;
   std::optional<FieldConfig> field;  // unset: no [field]
@@ -255,24 +177,6 @@ toml::table ParseTomlFile(const std::string& path);
 void IgnoreDataFile(const std::string& path, const std::string& label);
 
 }  // namespace detail
-
-// A port flag's value: a decimal integer in [1, 65535] (or [0, 65535] when
-// `allow_zero` is true, for `--studio-http-port 0`), else
-// std::invalid_argument naming `flag` (std::stoi would accept "5802x" and a
-// uint16_t cast would wrap 70000 to 4464).
-uint16_t ParsePortFlag(std::string_view flag, std::string_view value,
-                       bool allow_zero = false);
-
-// A decimal integer CLI flag value >= `min_value` (no leading whitespace or
-// '+', no negative sign when `min_value >= 0`, no trailing characters or
-// overflow), else std::invalid_argument naming `flag`.
-int ParseIntFlag(std::string_view flag, std::string_view value,
-                 int min_value = 0);
-
-// An unsigned 64-bit decimal integer CLI flag value (ASCII digits only, no
-// sign, whitespace, trailing characters, or overflow), else
-// std::invalid_argument naming `flag`.
-uint64_t ParseUint64Flag(std::string_view flag, std::string_view value);
 
 // Effective controller endpoint: an explicit CLI value wins, otherwise the
 // deployment configuration. A zero CLI port means "not given". A CLI address

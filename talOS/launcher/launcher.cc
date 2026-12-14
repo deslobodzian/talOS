@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "talOS/configuration/config_parser.h"
 #include "talOS/introspection/hardware_lint.h"
 #include "talOS/introspection/registry.h"
 #include "talOS/launcher/console_line.h"

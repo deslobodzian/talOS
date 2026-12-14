@@ -5,7 +5,7 @@
 #include <stdexcept>
 #include <string>
 
-#include "talOS/configuration/config_parser.h"
+#include "talOS/configuration/cli_flags.h"
 #include "talOS/launcher/launcher.h"
 
 namespace {

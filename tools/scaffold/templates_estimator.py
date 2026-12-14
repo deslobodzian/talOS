@@ -45,6 +45,13 @@ one. Only update() reads the queues, so the callback waits for the drain
 before it (at-drain) instead of waking the node for every frame. As
 generated it follows the most certain usable observation of the tick and is
 valid while one arrived within observation_timeout_us; fuse odometry here
+@FUSION_HINT@"""
+
+CC_ESTIMATOR_FUSION_HINT = """\
+(for example @TALOS@//frc/pose_estimator:se2_ekf or a custom EKF). It drives
+nothing, so it runs whether the robot is enabled or not."""
+
+PY_ESTIMATOR_FUSION_HINT = """\
 (for example wpimath's SwerveDrive4PoseEstimator or a GTSAM smoother, from
 talOS's Python requirements). It drives nothing, so it runs whether the
 robot is enabled or not."""

@@ -22,9 +22,8 @@ namespace localizer {
 // before it (at-drain) instead of waking the node for every frame. As
 // generated it follows the most certain usable observation of the tick and is
 // valid while one arrived within observation_timeout_us; fuse odometry here
-// (for example wpimath's SwerveDrive4PoseEstimator or a GTSAM smoother, from
-// talOS's Python requirements). It drives nothing, so it runs whether the
-// robot is enabled or not.
+// (for example //frc/pose_estimator:se2_ekf or a custom EKF). It drives
+// nothing, so it runs whether the robot is enabled or not.
 class Localizer {
  public:
   using State = geometry::PoseEstimate;

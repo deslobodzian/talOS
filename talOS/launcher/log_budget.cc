@@ -7,6 +7,7 @@
 #include <set>
 
 #include "bridge/topics.h"
+#include "talOS/configuration/config_parser.h"
 #include "talOS/driver_station/driver_station.h"
 #include "talOS/events/log/format.h"
 #include "talOS/events/log/log_writer.h"

@@ -25,6 +25,9 @@ studio_web(
     path = "../../bazel-bin/studio/dist",
 )
 
+# Pinned before rules_cc so Bzlmod registers the Apple CC toolchain ahead of
+# rules_cc's generic Unix CC toolchain under Bazel 8.6 / Xcode (matches talOS).
+bazel_dep(name = "apple_support", version = "2.0.0", repo_name = "build_bazel_apple_support")
 bazel_dep(name = "rules_cc", version = "0.2.22")
 bazel_dep(name = "rules_python", version = "2.0.1")
 bazel_dep(name = "googletest", version = "1.17.0.bcr.2")

@@ -16,6 +16,7 @@
 #include <system_error>
 #include <vector>
 
+#include "talOS/configuration/config_parser.h"
 #include "talOS/launcher/console_line.h"
 #include "talOS/launcher/spawn.h"
 

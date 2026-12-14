@@ -31,6 +31,7 @@
 #include "bridge/bridge_status_generated.h"
 #include "bridge/topics.h"
 #include "rules_cc/cc/runfiles/runfiles.h"
+#include "talOS/configuration/config_parser.h"
 #include "talOS/introspection/describe.h"
 #include "talOS/introspection/registry.h"
 #include "talOS/launcher/launcher.h"

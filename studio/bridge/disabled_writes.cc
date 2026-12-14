@@ -28,6 +28,7 @@
 
 #include "studio/http/path_confinement.h"
 #include "studio/http/scoped_fd.h"
+#include "talOS/configuration/config_parser.h"
 #include "toml.hpp"
 
 namespace studio {

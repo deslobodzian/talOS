@@ -27,6 +27,7 @@
 
 #include "bridge/bridge_status_generated.h"
 #include "bridge/topics.h"
+#include "talOS/configuration/config_parser.h"
 #include "talOS/events/input_replay.h"
 #include "talOS/events/log/log_writer.h"
 #include "talOS/hardware/packet.h"

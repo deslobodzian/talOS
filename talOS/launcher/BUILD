@@ -176,15 +176,17 @@ cc_library(
     name = "roster",
     srcs = ["roster.cc"],
     hdrs = ["roster.h"],
+    implementation_deps = [
+        "//talOS/configuration",
+        "@tomlplusplus//:toml++",
+    ],
     deps = [
         ":session",
         ":session_file_worker",
         ":supervision_policy",
-        "//talOS/configuration",
         "//talOS/introspection:names",
         "//talOS/introspection:registry",
         "//talOS/process:durable_sync",
-        "@tomlplusplus//:toml++",
     ],
 )
 
@@ -201,6 +203,7 @@ cc_library(
         ":session",
         ":spawn",
         "//talOS/bridge:messages",
+        "//talOS/configuration",
         "//talOS/events:events_core",
         "//talOS/hardware:config",
         "//talOS/introspection:endpoint_key",
@@ -212,7 +215,6 @@ cc_library(
     ],
     deps = [
         ":roster",
-        "//talOS/configuration",
         "//talOS/introspection:describe",
         "//talOS/introspection:names",
         "//talOS/rtms",
@@ -426,10 +428,12 @@ cc_library(
     name = "log_budget",
     srcs = ["log_budget.cc"],
     hdrs = ["log_budget.h"],
+    implementation_deps = [
+        "//talOS/configuration",
+    ],
     deps = [
         ":describe_graph",
         "//talOS/bridge:messages",
-        "//talOS/configuration",
         "//talOS/driver_station",
         "//talOS/events:events_core",
         "//talOS/events:events_log",
@@ -558,6 +562,7 @@ cc_library(
         ":log_budget",
         ":sleep_guard",
         "//talOS/bridge:messages",
+        "//talOS/configuration",
         "//talOS/events:events_core",
         "//talOS/events:events_log",
         "//talOS/events:events_os",
@@ -586,7 +591,6 @@ cc_library(
         ":session_retention",
         ":spawn",
         ":supervision_policy",
-        "//talOS/configuration",
         "//talOS/introspection:describe",
         "//talOS/introspection:names",
         "//talOS/introspection:registry",
@@ -597,7 +601,10 @@ cc_binary(
     name = "launcher",
     srcs = ["main.cc"],
     visibility = ["//visibility:public"],
-    deps = [":launcher_lib"],
+    deps = [
+        ":launcher_lib",
+        "//talOS/configuration:cli_flags",
+    ],
 )
 
 # The hardware packet topics decoded with their wire codecs, for log_dump
@@ -607,13 +614,13 @@ cc_library(
     srcs = ["hardware_record.cc"],
     hdrs = ["hardware_record.h"],
     implementation_deps = [
+        "//talOS/configuration",
         "//talOS/introspection:describe",
         "@nlohmann_json//:json",
     ],
     visibility = ["//studio/review:__pkg__"],
     deps = [
         "//talOS/bridge:messages",
-        "//talOS/configuration",
         "//talOS/driver_station",
         "//talOS/events:events_core",
         "//talOS/events:events_log",
@@ -1091,6 +1098,7 @@ cc_test(
         ":stop_signal_guard",
         ":supervision_events",
         "//talOS/bridge:messages",
+        "//talOS/configuration",
         "//talOS/events:events_log",
         "//talOS/events:input_replay",
         "//talOS/hardware:codecs",
@@ -1127,6 +1135,7 @@ cc_test(
         ":launcher_test_support",
         ":registry_cleanup",
         ":stop_signal_guard",
+        "//talOS/configuration",
         "//talOS/introspection:describe",
         "//talOS/introspection:names",
         "//talOS/process:runfile_test_support",
@@ -1164,6 +1173,7 @@ cc_test(
         ":session",
         ":stop_signal_guard",
         "//talOS/bridge:messages",
+        "//talOS/configuration",
         "//talOS/driver_station",
         "//talOS/events:events_log",
         "//talOS/events:session_manifest",
@@ -1220,6 +1230,7 @@ cc_test(
         ":launcher_test_support",
         ":registry_cleanup",
         ":stop_signal_guard",
+        "//talOS/configuration",
         "//talOS/process:test_support",
         "@googletest//:gtest_main",
     ],
@@ -1499,6 +1510,7 @@ cc_test(
         ":supervision_test_support",
         ":udp_ports_testing",
         "//talOS/bridge:messages",
+        "//talOS/configuration",
         "//talOS/introspection:describe",
         "//talOS/introspection:registry",
         "//talOS/memory:shared_memory",
