@@ -873,9 +873,11 @@ TEST(LauncherTest, ExpectedLogRateCountsWhatEachLogStoresAtItsRate) {
   EXPECT_DOUBLE_EQ(loads.at(hardware::kCommandTopic).stored_bytes, cmd_b);
   EXPECT_DOUBLE_EQ(ExpectedLogRate(beta.declared, 10000, false, loads),
                    200 * (64 + state_b) + 100 * (64 + 48) + 100 * (64 + cmd_b));
-  EXPECT_DOUBLE_EQ(ExpectedLogRate(bridge.declared, 5000, true, loads),
-                   200 * (64 + state_b) + 100 * (64 + cmd_b) +
-                       50 * (64 + sizeof(::bridge::BridgeStatus)));
+  const auto& ds_load = loads.at(hardware::kDriverStationTopic);
+  EXPECT_DOUBLE_EQ(
+      ExpectedLogRate(bridge.declared, 5000, true, loads),
+      200 * (64 + state_b) + ds_load.per_second * (64 + ds_load.stored_bytes) +
+          100 * (64 + cmd_b) + 50 * (64 + sizeof(::bridge::BridgeStatus)));
 }
 
 // REQ-RT-09

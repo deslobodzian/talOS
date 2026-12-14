@@ -144,9 +144,10 @@ std::vector<std::string> KeptFiles(const std::string& session,
 }
 
 // Every message and send record in a member's kept log is on a topic the
-// model counts for that member (the bridge: only /hw/state, /hw/command and
-// /hw/status) and stores no more bytes than the model gives it, so the
-// model never under-sizes this member's records.
+// model counts for that member (the bridge: only /hw/state,
+// /hw/state/driver_station, /hw/command and /hw/status) and stores no more
+// bytes than the model gives it, so the model never under-sizes this member's
+// records.
 void ExpectRecordsWithinModel(const std::string& session,
                               const std::string& member, bool bridge,
                               const TopicLoads& loads) {
@@ -169,6 +170,7 @@ void ExpectRecordsWithinModel(const std::string& session,
     for (const auto& [topic, bytes] : largest) {
       if (bridge) {
         EXPECT_TRUE(topic == hardware::kStateTopic ||
+                    topic == hardware::kDriverStationTopic ||
                     topic == hardware::kCommandTopic ||
                     topic == ::bridge::topics::kStatus)
             << "the bridge logs " << topic << ", which the model omits";

@@ -957,6 +957,7 @@ TEST_F(LogBackgroundWriter, DeferredSealingMatchesSyncAndDefaultPoolIsEight) {
         std::size_t{64}}) {
     for (const std::size_t non_zero :
          {std::size_t{0}, std::size_t{1}, len / 2, len}) {
+      if (non_zero > len) continue;
       std::vector<std::byte> payload(len, std::byte{0});
       for (std::size_t i = 0; i < non_zero; ++i) {
         payload[i] = static_cast<std::byte>((i % 251) + 1);
