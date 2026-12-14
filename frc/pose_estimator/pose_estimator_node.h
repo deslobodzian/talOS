@@ -1,0 +1,207 @@
+#pragma once
+
+// Native C++23 swerve pose estimator node
+// (//frc/pose_estimator:pose_estimator_cc).
+//
+// Fuses every DrivetrainState sample (at sample_time_ns) with latency-
+// compensated camera PoseObservation feeds through the deterministic,
+// zero-allocation SE(2) EKF (Se2Ekf), publishing geometry::PoseEstimate on
+// /pose_estimator/state and pose_estimator::PoseEstimatorStatus on
+// /pose_estimator/status every tick regardless of robot_enabled
+// (REQ-CONTRACT-26, REQ-RT-06).
+//
+// Wrap PoseEstimatorNode in a thin talos_cc_node inside your robot repository.
+
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "drivetrain/drive_message_generated.h"
+#include "frc/pose_estimator/se2_ekf.h"
+#include "geometry/geometry_generated.h"
+#include "pose_estimator/pose_estimator_message_generated.h"
+#include "talOS/devices/driver_station.h"
+#include "talOS/node/node.h"
+
+namespace frc::pose_estimator {
+
+// Maximum observation age supported (matches wpimath's 1.5 s pose buffer cap).
+inline constexpr double kMaxObservationAgeLimitUs = 1'500'000.0;
+// Observations queued per camera between two update() ticks.
+inline constexpr std::size_t kMaxPendingObservations = 64;
+// Accepted drivetrain samples retained to judge plausibility over one update.
+inline constexpr std::size_t kMaxReferenceSamples = 64;
+// Sustained mutually consistent observations required for relocalization.
+inline constexpr std::size_t kRelocalizationCount = 3;
+inline constexpr double kRelocalizationWindowS = 0.5;
+// Minimum plausible camera standard deviations.
+inline constexpr double kMinObservationStdM = 1e-4;
+inline constexpr double kMinObservationStdRad = 1e-4;
+
+enum class AllianceFlip : std::uint8_t {
+  kRotate,
+  kMirror,
+};
+
+class PoseEstimatorNode {
+ public:
+  explicit PoseEstimatorNode(talos::Node& node);
+
+  void update();
+
+  std::uint64_t odometry_integrated_count() const noexcept {
+    return odometry_integrated_count_;
+  }
+  std::uint64_t odometry_rejected_count() const noexcept {
+    return odometry_rejected_count_;
+  }
+  std::uint32_t observation_accepted_count() const noexcept {
+    return accepted_count_;
+  }
+  std::uint32_t observation_rejected_count() const noexcept {
+    return rejected_count_;
+  }
+
+ private:
+  struct ParsedConfig {
+    Se2EkfConfig ekf_cfg{};
+    double max_age_s{0.0};
+    double future_tolerance_s{0.0};
+    std::int64_t drivetrain_timeout_ns{0};
+    double max_odometry_speed_mps{0.0};
+    double max_odometry_yaw_rate_radps{0.0};
+    double field_length_m{0.0};
+    double field_width_m{0.0};
+    double max_innovation_m{0.0};
+    double max_yaw_innovation_rad{0.0};
+    AllianceFlip alliance_flip{AllianceFlip::kRotate};
+    std::int64_t update_period_ns{0};
+    std::vector<std::string> unique_cameras;
+  };
+
+  static ParsedConfig ParseConfig(talos::Node& node);
+  PoseEstimatorNode(talos::Node& node, ParsedConfig cfg);
+
+  struct PendingItem {
+    geometry::PoseObservation observation{};
+    bool deferred{false};
+  };
+
+  struct CameraQueue {
+    std::array<PendingItem, kMaxPendingObservations> items{};
+    std::size_t head{0};
+    std::size_t count{0};
+  };
+
+  struct BatchItem {
+    std::uint64_t sample_time_ns{0};
+    std::size_t order{0};
+    std::size_t camera_index{0};
+    geometry::PoseObservation observation{};
+    bool deferred{false};
+  };
+
+  struct ReferenceSample {
+    std::uint64_t sample_time_ns{0};
+    double yaw_rad{0.0};
+    ModulePositions positions{};
+  };
+
+  struct RelocalizationCandidate {
+    std::uint64_t sample_time_ns{0};
+    SE2d odometry{};
+    double arrival_s{0.0};
+    SE2d pose{};
+    std::size_t camera_index{0};
+  };
+
+  void OnDrivetrainState(const drivetrain::DrivetrainState& state);
+  void EnqueueObservation(std::size_t camera_index,
+                          const geometry::PoseObservation& observation);
+  void PushPending(std::size_t camera_index,
+                   const geometry::PoseObservation& observation, bool deferred);
+  void OnPoseSeed(const ::pose_estimator::PoseSeed& seed);
+
+  void ObserveDriverStation();
+  void ConsumePoseSeed();
+  void ApplySeed();
+
+  bool Integrate(const drivetrain::DrivetrainState& state);
+  bool IsPlausible(std::uint64_t time_ns, double yaw_rad,
+                   const ModulePositions& positions) const noexcept;
+  void RememberReference(std::uint64_t time_ns, double yaw_rad,
+                         const ModulePositions& positions) noexcept;
+
+  bool AwaitsOdometry(const geometry::PoseObservation& obs) const noexcept;
+  void Observe(const geometry::PoseObservation& obs, std::size_t camera_index);
+  bool Acceptable(const geometry::PoseObservation& obs,
+                  std::size_t camera_index);
+  bool PosesAgree(const SE2d& pose, const SE2d& reference) const noexcept;
+  bool Relocalizes(std::uint64_t sample_ns, double time_s, const SE2d& pose,
+                   std::size_t camera_index);
+
+  talos::Node& node_;
+  Se2Ekf ekf_;
+
+  double max_age_s_{0.0};
+  double future_tolerance_s_{0.0};
+  talos::Duration drivetrain_timeout_{0};
+  std::int64_t drivetrain_timeout_ns_{0};
+  double max_odometry_speed_mps_{0.0};
+  double max_odometry_yaw_rate_radps_{0.0};
+  double field_length_m_{0.0};
+  double field_width_m_{0.0};
+  double max_innovation_m_{0.0};
+  double max_yaw_innovation_rad_{0.0};
+  AllianceFlip alliance_flip_{AllianceFlip::kRotate};
+  std::size_t relocalization_camera_count_{0};
+  std::int64_t update_period_ns_{0};
+
+  talos::Subscription<drivetrain::DrivetrainState> drive_sub_;
+  std::vector<talos::Subscription<geometry::PoseObservation>> camera_subs_;
+  talos::Publisher<geometry::PoseEstimate> state_pub_;
+  talos::Publisher<::pose_estimator::PoseEstimatorStatus> status_pub_;
+  talos::Subscription<::pose_estimator::PoseSeed> seed_sub_;
+  talos::DriverStation ds_;
+
+  // Pre-allocated in constructor; never resized during update() or callbacks.
+  std::vector<CameraQueue> pending_;
+  std::vector<BatchItem> batch_;
+
+  bool has_first_{false};
+  std::uint64_t first_ns_{0};
+  std::uint64_t latest_ns_{0};
+  std::uint64_t checked_ns_{0};
+  std::uint32_t accepted_count_{0};
+  std::uint32_t rejected_count_{0};
+  std::uint64_t odometry_integrated_count_{0};
+  std::uint64_t odometry_rejected_count_{0};
+
+  std::optional<drivetrain::DrivetrainState> drive_sample_;
+  bool last_valid_{false};
+  bool gap_invalidated_{false};
+
+  std::array<ReferenceSample, kMaxReferenceSamples> reference_{};
+  std::size_t ref_head_{0};
+  std::size_t ref_count_{0};
+
+  std::array<RelocalizationCandidate, kRelocalizationCount> reloc_{};
+  std::size_t reloc_count_{0};
+
+  bool localized_{false};
+  bool vision_localized_{false};
+  bool seed_open_{true};
+  std::optional<talos::driver_station::Alliance> seed_alliance_;
+  std::optional<talos::driver_station::Alliance> seeded_alliance_;
+  SE2d seed_pose_{};
+  bool seed_flip_{true};
+  std::optional<SE2d> seed_anchor_;
+  bool seed_dirty_{false};
+  std::optional<::pose_estimator::PoseSeed> pending_seed_;
+};
+
+}  // namespace frc::pose_estimator

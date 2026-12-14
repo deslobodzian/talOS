@@ -1,4 +1,6 @@
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_python//python:defs.bzl", "py_library", "py_test")
 load("//talOS/build:contract.bzl", "talos_messages")
 
@@ -18,6 +20,63 @@ talos_messages(
         "seed": "/pose_estimator/command/seed",
     },
     deps = ["//talOS/msgs:geometry"],
+)
+
+# Deterministic, zero-allocation C++23 SE(2) EKF math backend.
+cc_library(
+    name = "se2_ekf",
+    srcs = ["se2_ekf.cc"],
+    hdrs = ["se2_ekf.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//talOS/geometry",
+        "@eigen3//:eigen",
+    ],
+)
+
+# Native C++23 swerve pose estimator node library (zero-alloc update(),
+# ASan/TSan-clean). Wrap PoseEstimatorNode in a thin talos_cc_node inside your
+# robot repository.
+cc_library(
+    name = "pose_estimator_cc",
+    srcs = ["pose_estimator_node.cc"],
+    hdrs = ["pose_estimator_node.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":messages",
+        ":se2_ekf",
+        "//frc/drivetrain:messages",
+        "//talOS/devices",
+        "//talOS/msgs:geometry",
+        "//talOS/node",
+    ],
+)
+
+cc_test(
+    name = "se2_ekf_test",
+    size = "small",
+    srcs = ["se2_ekf_test.cc"],
+    deps = [
+        ":se2_ekf",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "pose_estimator_node_test",
+    size = "small",
+    srcs = ["pose_estimator_node_test.cc"],
+    deps = [
+        ":messages",
+        ":pose_estimator_cc",
+        "//frc/drivetrain:messages",
+        "//talOS/devices:testing",
+        "//talOS/driver_station",
+        "//talOS/msgs:geometry",
+        "//talOS/node:allocation_probe",
+        "//talOS/node:testing",
+        "@googletest//:gtest_main",
+    ],
 )
 
 # Importable swerve pose estimator library (Kalman + GTSAM fixed-lag smoother).
