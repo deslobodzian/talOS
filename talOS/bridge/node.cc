@@ -134,8 +134,12 @@ HardwareNode::HardwareNode(config::RobotConfig robot_config,
     s.full_cmd_.leds[i] = LedRequest{.id = s.config_.leds[i].id};
   }
 
-  // Setup subsystem trackers. Input-only subsystems own no actuators, so they
-  // publish nothing under kRequestTopicPrefix and have nothing to neutralize.
+  // Setup subsystem trackers sorted alphabetically by name so timed_out_mask
+  // bit positions, exit summaries, and introspection stay deterministic without
+  // tree-node chasing on the hot path (REQ-RT-06). Input-only subsystems own no
+  // actuators, so they publish nothing under kRequestTopicPrefix and have
+  // nothing to neutralize.
+  s.subsystems_.reserve(s.robot_config_.subsystems.size());
   for (const auto& [name, devs] : s.robot_config_.subsystems) {
     if (!devs.owns_actuators()) continue;
     SubsystemTracker tracker;
@@ -148,8 +152,12 @@ HardwareNode::HardwareNode(config::RobotConfig robot_config,
     }
     tracker.merge.timeout_us =
         OwnerTimeoutUs(tracker.period_us, s.config_.command_timeout_us);
-    s.subsystems_[name] = std::move(tracker);
+    s.subsystems_.push_back(std::move(tracker));
   }
+  std::sort(s.subsystems_.begin(), s.subsystems_.end(),
+            [](const SubsystemTracker& a, const SubsystemTracker& b) {
+              return a.name < b.name;
+            });
   s.IndexActuators();
 }
 
@@ -179,14 +187,24 @@ uint64_t HardwareNode::driver_station_packets_received() const {
   return impl_->driver_station_packets_received_;
 }
 
+const SubsystemTracker* HardwareNode::Impl::FindSubsystem(
+    std::string_view name) const {
+  const auto it =
+      std::lower_bound(subsystems_.begin(), subsystems_.end(), name,
+                       [](const SubsystemTracker& tracker,
+                          std::string_view key) { return tracker.name < key; });
+  if (it != subsystems_.end() && it->name == name) return &*it;
+  return nullptr;
+}
+
 bool HardwareNode::is_subsystem_timed_out(const std::string& name) const {
-  auto it = impl_->subsystems_.find(name);
-  return it != impl_->subsystems_.end() && it->second.merge.timed_out;
+  const SubsystemTracker* tracker = impl_->FindSubsystem(name);
+  return tracker != nullptr && tracker->merge.timed_out;
 }
 
 uint64_t HardwareNode::owner_timeouts(const std::string& name) const {
-  auto it = impl_->subsystems_.find(name);
-  return it != impl_->subsystems_.end() ? it->second.timeouts : 0;
+  const SubsystemTracker* tracker = impl_->FindSubsystem(name);
+  return tracker != nullptr ? tracker->timeouts : 0;
 }
 
 const Command& HardwareNode::current_command() const {
@@ -212,10 +230,26 @@ uint64_t HardwareNode::last_probe_send_us() const {
 }
 
 void HardwareNode::Impl::IndexActuators() {
+  static_assert(kMaxMotors <= std::numeric_limits<int16_t>::max());
+  static_assert(kMaxDigitalOutputs <= std::numeric_limits<int16_t>::max());
+  static_assert(kMaxPwmOutputs <= std::numeric_limits<int16_t>::max());
+  static_assert(kMaxLeds <= std::numeric_limits<int16_t>::max());
+
   // First occurrence of an id wins, matching a front-to-back search.
-  const auto index = [](auto& table, const auto& entries, uint16_t count) {
+  const auto index = [](std::vector<int16_t>& table, const auto& entries,
+                        uint16_t count) {
     table.clear();
-    for (uint16_t j = 0; j < count; ++j) table.try_emplace(entries[j].id, j);
+    if (count == 0) return;
+    uint16_t max_id = 0;
+    for (uint16_t j = 0; j < count; ++j) {
+      max_id = std::max(max_id, entries[j].id);
+    }
+    table.assign(static_cast<std::size_t>(max_id) + 1, kAbsentSlot);
+    for (uint16_t j = 0; j < count; ++j) {
+      if (table[entries[j].id] == kAbsentSlot) {
+        table[entries[j].id] = static_cast<int16_t>(j);
+      }
+    }
   };
   index(motor_index_, full_cmd_.motors, full_cmd_.count);
   index(digital_output_index_, full_cmd_.digital_outputs,
@@ -223,16 +257,17 @@ void HardwareNode::Impl::IndexActuators() {
   index(pwm_output_index_, full_cmd_.pwm_outputs, full_cmd_.pwm_output_count);
   index(led_index_, full_cmd_.leds, full_cmd_.led_count);
 
-  const auto slots = [](std::vector<uint16_t>& out, const auto& table,
+  const auto slots = [](std::vector<uint16_t>& out,
+                        const std::vector<int16_t>& table,
                         const std::vector<uint16_t>& ids) {
     out.clear();
     for (auto id : ids) {
-      if (auto it = table.find(id); it != table.end()) {
-        out.push_back(it->second);
+      if (const auto slot = LookupActuatorSlot(table, id)) {
+        out.push_back(*slot);
       }
     }
   };
-  for (auto& [name, tracker] : subsystems_) {
+  for (auto& tracker : subsystems_) {
     slots(tracker.motor_slots, motor_index_, tracker.devices.motors);
     slots(tracker.digital_output_slots, digital_output_index_,
           tracker.devices.digital_outputs);
@@ -299,10 +334,10 @@ void HardwareNode::OpenTopics() {
   s.status_pub_ = std::make_unique<ipc::Publisher<bridge::BridgeStatus>>(
       bridge::topics::kStatus);
 
-  for (auto& [name, tracker] : s.subsystems_) {
+  for (auto& tracker : s.subsystems_) {
     tracker.subscriber =
         std::make_unique<ipc::Subscriber<talos::hardware::Packet>>(
-            RequestTopic(name),
+            RequestTopic(tracker.name),
             RTMSOptions{OverflowPolicy::OVERWRITE_OLDEST, ReadMode::LATEST});
   }
   if (s.robot_config_.studio.allow_disabled_writes) {
@@ -407,9 +442,9 @@ void HardwareNode::Impl::BuildIntrospectionManifest() {
   add.template operator()<bridge::BridgeStatus>(event::SourceKind::SENDER,
                                                 bridge::topics::kStatus);
 
-  for (auto& [name, tracker] : subsystems_) {
+  for (auto& tracker : subsystems_) {
     tracker.source_index =
-        add_packet(event::SourceKind::FETCHER, RequestTopic(name));
+        add_packet(event::SourceKind::FETCHER, RequestTopic(tracker.name));
   }
   if (robot_config_.studio.allow_disabled_writes) {
     tuning_cmd_source_index_ =
@@ -431,7 +466,7 @@ std::uint64_t HardwareNode::Impl::DispatchCount() const {
                              driver_station_packets_received_ +
                              statuses_published_ + tuning_commands_received_ +
                              tuning_statuses_published_;
-  for (const auto& [name, tracker] : subsystems_) {
+  for (const auto& tracker : subsystems_) {
     dispatches += tracker.requests;
   }
   return dispatches;
@@ -532,7 +567,7 @@ void HardwareNode::PublishIntrospection() {
   set(kStatusSourceId, s.statuses_published_, /*dropped=*/0, status_last_ns,
       /*last_latency_ns=*/0, /*max_latency_ns=*/0);
 
-  for (const auto& [name, tracker] : s.subsystems_) {
+  for (const auto& tracker : s.subsystems_) {
     std::int64_t req_last_ns = 0;
     std::int64_t req_latency_ns = 0;
     if (tracker.merge.last_seen_us > 0) {

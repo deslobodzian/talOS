@@ -364,6 +364,9 @@ void HardwareLink::Impl::OnState(const void* data) {
   HoldPositions();
   state_published = node.now() - detail::NodeAccess::subscription_age(
                                      node, state_subscription);
+  if (detail::NodeAccess::phase_lock_enabled(node)) {
+    detail::NodeAccess::trigger_phase_lock_tick(node);
+  }
 }
 
 // Where the enable spell `next` shows starts, as the earliest gateway-clock
@@ -640,8 +643,41 @@ const config::RobotConfig& HardwareLink::config() const {
   return impl_->config;
 }
 
+void HardwareLink::EnablePhaseLock(Duration fallback_period) {
+  detail::NodeAccess::require_loop_thread(impl_->node,
+                                          "HardwareLink::EnablePhaseLock");
+  detail::NodeAccess::enable_phase_lock(impl_->node, impl_->state_subscription,
+                                        fallback_period);
+}
+
+void HardwareLink::EnablePhaseLock() {
+  const Duration period = impl_->node.period();
+  if (period > Duration::max() - kDefaultPhaseLockFallbackMargin) {
+    throw std::invalid_argument(
+        std::string{impl_->node.name()} +
+        ": default phase-lock fallback period overflows Duration");
+  }
+  EnablePhaseLock(period + kDefaultPhaseLockFallbackMargin);
+}
+
+bool HardwareLink::phase_lock_enabled() const {
+  return detail::NodeAccess::phase_lock_enabled(impl_->node);
+}
+
+Duration HardwareLink::phase_lock_fallback() const {
+  return detail::NodeAccess::phase_lock_fallback(impl_->node);
+}
+
 bool robot_enabled(Node& node) {
   return node.extension<HardwareLink>().enabled();
+}
+
+void EnableHardwarePhaseLock(Node& node, Duration fallback_period) {
+  node.extension<HardwareLink>().EnablePhaseLock(fallback_period);
+}
+
+void EnableHardwarePhaseLock(Node& node) {
+  node.extension<HardwareLink>().EnablePhaseLock();
 }
 
 void AllowUntargetedOutputs(Node& node) {

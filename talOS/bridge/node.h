@@ -59,14 +59,16 @@ class HardwareNode {
   // Earliest bridge-clock instant after a Tick(now_us) at which Tick has
   // time-driven work: the next clock probe or its retry, the completion of an
   // echoed probe (now_us itself), /hw/status, each merged owner's timeout,
-  // and the command heartbeat while one would be sent. A duty already due at
-  // now_us that failed to send retries kRetryUs later; while the UDP socket
-  // is closed (SocketCounters), probe and command give way to its reopen.
+  // a pending multi-owner command coalescing flush, and the command heartbeat
+  // while one would be sent. A duty already due at now_us that failed to send
+  // retries kRetryUs later; while the UDP socket is closed (SocketCounters),
+  // probe and command give way to its reopen.
   uint64_t NextDutyUs(uint64_t now_us) const;
 
   // What Run() does after a Pass(): wait until `until_us` (bridge clock),
   // returning early on input unless `ignore_input`, when the CPU budget is
-  // spent and it sleeps through any input.
+  // spent and the throttle poller waits through input until `until_us` (or a
+  // stop signal).
   struct Wait {
     uint64_t until_us;
     bool ignore_input;
@@ -121,10 +123,16 @@ class HardwareNode {
 
   // Run()'s CPU budget. In each kCpuWindowUs window the loop makes at most
   // kPassBudget passes and receives at most kDatagramBudget datagrams before
-  // sleeping through input to the window's end (duties are never delayed).
+  // deferring input to the window's end via the stop-aware throttle poller
+  // (duties and shutdown are never delayed).
   static constexpr uint64_t kCpuWindowUs = 1'000;
   static constexpr uint64_t kPassBudget = 8;
   static constexpr uint64_t kDatagramBudget = 64;
+  // Bounded coalescing window for multi-owner command merges while the gateway
+  // is ready (REQ-RT-06, REQ-RT-20): staggered owner updates observing a new
+  // State merge into one UDP frame as soon as all active owners report or this
+  // window elapses.
+  static constexpr uint64_t kCommandCoalesceWindowUs = 1'500;
   // Datagrams one Tick receives at most, so a burst delays rather than
   // stalls the merge; Run() then ticks again within the CPU budget.
   static constexpr int kReceiveBudget = 32;

@@ -119,6 +119,17 @@ struct Node::Impl {
   std::atomic<bool> outputs_held{false};
   Duration period{};
   Duration timeout{};
+  // Opt-in phase-locked update() triggering (NodeAccess::enable_phase_lock,
+  // default OFF): when enabled, tick_timer_id runs at `phase_lock_fallback`
+  // as a fail-closed backstop and trigger_phase_lock_tick() re-arms it to
+  // fire immediately after the waking drain finishes (REQ-RT-06, REQ-SAFE-07).
+  bool phase_lock_enabled = false;
+  Duration phase_lock_fallback{};
+  bool has_tick_timer = false;
+  std::uint16_t tick_timer_id = 0;
+  bool phase_tick_pending = false;
+  bool have_ticked = false;
+  Time last_tick_at{};
 
   std::vector<std::unique_ptr<SubscriptionSlot>> subscriptions;
   std::deque<PublisherSlot> publishers;

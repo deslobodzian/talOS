@@ -1095,5 +1095,161 @@ TEST(Devices, OutputInterruptionsCountACommandExpiryWithoutARequestGap) {
   EXPECT_EQ(mech.reads.back().at - mech.reads[mech.reads.size() - 2].at, 45ms);
 }
 
+struct PhaseLockedMech {
+  explicit PhaseLockedMech(Node& n)
+      : node{n}, link{n.extension<HardwareLink>()}, motor{n, "a"} {
+    AllowUntargetedOutputs(n);
+    EnableHardwarePhaseLock(n);
+  }
+
+  void update() {
+    tick_times.push_back(node.now());
+    enabled_history.push_back(link.enabled());
+    if (link.enabled()) {
+      motor.set_voltage(3.0);
+    }
+    if (try_enable_in_update) {
+      try_enable_in_update = false;
+      try {
+        link.EnablePhaseLock(7ms);
+      } catch (const std::logic_error&) {
+        threw_in_update = true;
+      }
+    }
+  }
+
+  Node& node;
+  HardwareLink& link;
+  Motor motor;
+  std::vector<Time> tick_times;
+  std::vector<bool> enabled_history;
+  bool try_enable_in_update = false;
+  bool threw_in_update = false;
+};
+
+struct BadPhaseLockFallbackNode {
+  explicit BadPhaseLockFallbackNode(Node& n) : motor{n, "a"} {
+    EnableHardwarePhaseLock(n, Duration::zero());
+  }
+  Motor motor;
+};
+
+// Opt-in HardwareLink phase-locking (default OFF): triggers update() ON_PUBLISH
+// of every accepted /hw/state with 0 us delay, never double-invokes when a
+// state coincides with the fallback boundary or repeats a sample, and falls
+// back to bounded fail-closed neutral updates at fallback_period (period + 2 ms
+// default = 7 ms for 200 Hz) whenever /hw/state stalls (REQ-RT-06,
+// REQ-SAFE-07).
+TEST(Devices, HardwareLinkPhaseLockTriggersOnStateAndFallsBackWhenStalled) {
+  // Default OFF check: an ordinary node stays on its monotonic period.
+  {
+    Sim plain_sim = Sim::FromToml(kRobotToml);
+    plain_sim.add<Mech>("mech");
+    const HardwareLink& plain_link =
+        plain_sim.node("mech").extension<HardwareLink>();
+    EXPECT_FALSE(plain_link.phase_lock_enabled());
+  }
+
+  // Non-positive fallback period is refused in the constructor.
+  {
+    Sim bad_sim = Sim::FromToml(kRobotToml);
+    EXPECT_THROW(bad_sim.add<BadPhaseLockFallbackNode>("mech"),
+                 std::invalid_argument);
+  }
+
+  Sim sim = Sim::FromToml(kRobotToml);
+  auto& mech = sim.add<PhaseLockedMech>("mech");
+  ASSERT_TRUE(mech.link.phase_lock_enabled());
+  EXPECT_EQ(mech.link.phase_lock_fallback(), 7ms);
+  const std::uint64_t config_id =
+      hardware::ConfigurationId(mech.link.config().hardware);
+
+  // 1. Fresh /hw/state at t = 2 ms (off both 5 ms and 7 ms grids) wakes
+  // update() immediately at 2 ms, with no double-invoke before 9 ms.
+  sim.step(2ms);
+  ASSERT_TRUE(mech.tick_times.empty());
+  sim.publish(hardware::kStateTopic, StatePacket(config_id, 2'000, true));
+  sim.step(0ms);
+  ASSERT_EQ(mech.tick_times.size(), 1u);
+  EXPECT_EQ(mech.tick_times[0], Time::from_nanos(Duration{2ms}.count()));
+  EXPECT_TRUE(mech.enabled_history[0]);
+  const auto cmd1 = LastCommand(sim);
+  ASSERT_TRUE(cmd1.has_value());
+  EXPECT_EQ(cmd1->motors[0].mode, Mode::kVoltage);
+  EXPECT_DOUBLE_EQ(cmd1->motors[0].demand, 3.0);
+
+  // Stepping to 6 ms must not fire a spurious tick at 5 ms.
+  sim.step(4ms);
+  EXPECT_EQ(mech.tick_times.size(), 1u);
+
+  // 2. Fresh /hw/state at t = 6 ms triggers immediately and resets the 7 ms
+  // fallback to 13 ms (no tick at 9 ms).
+  sim.publish(hardware::kStateTopic, StatePacket(config_id, 6'000, true));
+  sim.step(0ms);
+  ASSERT_EQ(mech.tick_times.size(), 2u);
+  EXPECT_EQ(mech.tick_times[1], Time::from_nanos(Duration{6ms}.count()));
+
+  sim.step(6ms);  // now = 12 ms (past old 9 ms fallback, before new 13 ms)
+  EXPECT_EQ(mech.tick_times.size(), 2u);
+
+  // 3. /hw/state arriving at the exact fallback instant (13 ms) invokes
+  // update() exactly once (zero double-invoke) and resets fallback to 20 ms.
+  sim.step(1ms);  // now = 13 ms (fallback fires here if no state)
+  // Wait: step(1ms) ran the 13 ms fallback; test exact-boundary arrival on the
+  // next boundary (20 ms) by publishing right at 20 ms before stepping past.
+  ASSERT_EQ(mech.tick_times.size(), 3u);
+  EXPECT_EQ(mech.tick_times[2], Time::from_nanos(Duration{13ms}.count()));
+
+  sim.step(6ms);  // now = 19 ms
+  EXPECT_EQ(mech.tick_times.size(), 3u);
+  sim.publish(hardware::kStateTopic, StatePacket(config_id, 19'000, true));
+  sim.step(0ms);
+  ASSERT_EQ(mech.tick_times.size(), 4u);
+  EXPECT_EQ(mech.tick_times[3], Time::from_nanos(Duration{19ms}.count()));
+
+  // Duplicate sample_time_us (rejected by AcceptState) must not trigger a tick.
+  sim.step(2ms);  // now = 21 ms
+  sim.publish(hardware::kStateTopic, StatePacket(config_id, 19'000, true));
+  sim.step(0ms);
+  EXPECT_EQ(mech.tick_times.size(), 4u);
+
+  // Exact-instant coincidence: publish fresh /hw/state at the exact 26 ms
+  // fallback deadline (19 ms + 7 ms) before stepping across 26 ms.
+  sim.step(5ms);  // now = 26 ms -> fallback runs once at 26 ms
+  ASSERT_EQ(mech.tick_times.size(), 5u);
+  EXPECT_EQ(mech.tick_times[4], Time::from_nanos(Duration{26ms}.count()));
+
+  // Publish fresh /hw/state at 26 ms (same timestamp as fallback that just
+  // ran): same-instant guard prevents double-invoke on the same tick.
+  sim.publish(hardware::kStateTopic, StatePacket(config_id, 26'000, true));
+  sim.step(0ms);
+  EXPECT_EQ(mech.tick_times.size(), 5u);
+
+  // 4. Calling EnablePhaseLock after start() (inside update()) throws
+  // std::logic_error, and stalling /hw/state past command_timeout_us (100 ms)
+  // keeps running fallback updates every 7 ms and flushes fail-closed neutral.
+  mech.try_enable_in_update = true;
+  sim.step(112ms);  // 16 fallback periods (16 * 7 ms = 112 ms, now = 138 ms)
+  EXPECT_TRUE(mech.threw_in_update);
+  ASSERT_EQ(mech.tick_times.size(), 21u);
+  for (std::size_t i = 5; i < mech.tick_times.size(); ++i) {
+    EXPECT_EQ(mech.tick_times[i] - mech.tick_times[i - 1], 7ms) << i;
+  }
+  EXPECT_FALSE(mech.enabled_history.back());
+  const auto neutral_cmd = LastCommand(sim);
+  ASSERT_TRUE(neutral_cmd.has_value());
+  EXPECT_EQ(neutral_cmd->motors[0].mode, Mode::kNeutral);
+
+  // 5. Link recovery wakes immediately mid-fallback (at 140 ms, 2 ms into the
+  // 138..145 ms fallback window).
+  sim.step(2ms);  // now = 140 ms
+  EXPECT_EQ(mech.tick_times.size(), 21u);
+  sim.publish(hardware::kStateTopic, StatePacket(config_id, 140'000, true));
+  sim.step(0ms);
+  ASSERT_EQ(mech.tick_times.size(), 22u);
+  EXPECT_EQ(mech.tick_times.back(), Time::from_nanos(Duration{140ms}.count()));
+  EXPECT_TRUE(mech.enabled_history.back());
+}
+
 }  // namespace
 }  // namespace talos

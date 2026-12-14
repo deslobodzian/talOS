@@ -1,11 +1,14 @@
+#include <sys/select.h>
+
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <ctime>
 #include <exception>
 #include <limits>
 #include <stdexcept>
-#include <thread>
 
 #include "talOS/bridge/node.h"
 #include "talOS/bridge/node_internal.h"
@@ -72,7 +75,7 @@ uint64_t HardwareNode::NextDutyUs(uint64_t now_us) const {
   // Each merged owner's timeout. That some owner is merged is Tick's
   // any_subsystem_active, which with the boot gates every command.
   bool any_subsystem_active = false;
-  for (const auto& [name, tracker] : s.subsystems_) {
+  for (const auto& tracker : s.subsystems_) {
     if (const auto expires_us = tracker.merge.ExpiresAtUs()) {
       due(*expires_us);
       any_subsystem_active = true;
@@ -80,7 +83,7 @@ uint64_t HardwareNode::NextDutyUs(uint64_t now_us) const {
   }
   if (!socket_closed && s.last_boot_id_ != 0 &&
       (any_subsystem_active || s.last_sent_had_active_subsystem_)) {
-    // Tick's own send rule: a changed merge at once, else the heartbeat.
+    // Tick's own send rule: immediate, coalescing flush, or heartbeat.
     due(s.CommandDueUs(now_us));
   }
   // No config push: Tick pushes only on receiving a State, which wakes the
@@ -129,7 +132,7 @@ HardwareNode::Wait HardwareNode::Pass(uint64_t now_us) {
   // its own StallGuard through WakeChannelWait::arm_reader so steady UDP
   // traffic or another active subsystem cannot mask a stalled request arm.
   bool retry_immediately = s.tick_receive_capped_;
-  for (auto& [name, tracker] : s.subsystems_) {
+  for (auto& tracker : s.subsystems_) {
     // One without a slot cannot be armed; each Tick's read retries the
     // claim, and the longest wait bounds the time to the next Tick.
     auto* subscriber = tracker.subscriber.get();
@@ -186,11 +189,16 @@ bool HardwareNode::OpenWaits() {
       return false;
     }
     // A stop (SIGINT, SIGTERM, process::RequestStop) makes the stop pipe
-    // readable, which ends the wait at once.
+    // readable, which ends the wait at once. The throttle poller watches only
+    // the stop pipe so CPU-budget shedding (`ignore_input`) wakes immediately
+    // on shutdown or timed duties without spinning on flooded input fds
+    // (REQ-RT-20).
+    s.throttle_poller_.emplace();
     if (const int stop_fd = talos::process::StopFd(); stop_fd >= 0) {
       s.poller_->add_fd(stop_fd);
+      s.throttle_poller_->add_fd(stop_fd);
     }
-    for (auto& [name, tracker] : s.subsystems_) {
+    for (auto& tracker : s.subsystems_) {
       if (tracker.subscriber) {
         tracker.subscriber->set_wake_receiver(s.wake_wait_.id());
       }
@@ -216,10 +224,11 @@ void HardwareNode::Impl::FallBackToPolling(HardwareNode& node,
 
 void HardwareNode::CloseWaits() {
   Impl& s = *impl_;
-  for (auto& [name, tracker] : s.subsystems_) {
+  for (auto& tracker : s.subsystems_) {
     if (tracker.subscriber) tracker.subscriber->set_wake_receiver(0);
   }
   s.wake_wait_.close();
+  s.throttle_poller_.reset();
   s.poller_.reset();
 }
 
@@ -272,20 +281,65 @@ int HardwareNode::Run(int duration_s) {
     }
     const uint64_t until_us = std::min(wait.until_us, end_us);
     if (until_us <= now_us) continue;
+    const auto to_poller_deadline = [](uint64_t at_us) {
+      constexpr uint64_t kMaxPollerUs =
+          static_cast<uint64_t>(std::numeric_limits<std::int64_t>::max()) /
+          kNsPerUs;
+      return event::MonotonicTime::from_nanos(
+          static_cast<std::int64_t>(std::min(at_us, kMaxPollerUs) * kNsPerUs));
+    };
     if (wait.ignore_input || !s.poller_) {
-      // A sleep no datagram or request cuts short: the CPU budget is spent,
-      // or there is no poller to wait on.
-      std::this_thread::sleep_for(std::chrono::microseconds{until_us - now_us});
-      if (!wait.ignore_input) ++s.wakeups_.deadline;
+      // CPU budget spent (`ignore_input`) or polling fallback (`!poller_`):
+      // wait on the stop-only poller (or pselect on StopFd if no poller fd was
+      // available) so flooded UDP/request fds cannot spin the loop while
+      // shutdown and timed duties still wake cleanly without blind sleep_for
+      // (REQ-RT-20).
+      if (s.throttle_poller_) {
+        const auto reason =
+            s.throttle_poller_->wait_until(to_poller_deadline(until_us));
+        if (reason == event::Poller::WakeReason::DEADLINE) {
+          if (!wait.ignore_input) ++s.wakeups_.deadline;
+        } else if (s.throttle_poller_->reported_readable(
+                       talos::process::StopFd())) {
+          static_cast<void>(talos::process::ConsumeStopWake());
+        }
+      } else {
+        const int stop_fd = talos::process::StopFd();
+        bool stop_woke = false;
+        for (;;) {
+          if (talos::process::stop_requested.load()) {
+            stop_woke = true;
+            break;
+          }
+          const uint64_t cur_us = clock_us();
+          if (cur_us >= until_us) break;
+          const uint64_t rem_us = until_us - cur_us;
+          timespec ts{
+              .tv_sec = static_cast<time_t>(rem_us / kUsPerS),
+              .tv_nsec = static_cast<long>((rem_us % kUsPerS) * kNsPerUs),
+          };
+          fd_set read_fds;
+          FD_ZERO(&read_fds);
+          int nfds = 0;
+          if (stop_fd >= 0 && stop_fd < FD_SETSIZE) {
+            FD_SET(stop_fd, &read_fds);
+            nfds = stop_fd + 1;
+          }
+          const int rc = ::pselect(nfds, nfds > 0 ? &read_fds : nullptr,
+                                   nullptr, nullptr, &ts, nullptr);
+          if (rc > 0 && stop_fd >= 0 && FD_ISSET(stop_fd, &read_fds)) {
+            static_cast<void>(talos::process::ConsumeStopWake());
+            stop_woke = true;
+            break;
+          }
+          if (rc == 0 || (rc < 0 && errno != EINTR)) break;
+        }
+        if (!stop_woke && !wait.ignore_input) ++s.wakeups_.deadline;
+      }
       continue;
     }
     if (s.seams_.before_wait != nullptr) s.seams_.before_wait();
-    constexpr uint64_t kMaxPollerUs =
-        static_cast<uint64_t>(std::numeric_limits<std::int64_t>::max()) /
-        kNsPerUs;
-    const auto reason = s.poller_->wait_until(
-        event::MonotonicTime::from_nanos(static_cast<std::int64_t>(
-            std::min(until_us, kMaxPollerUs) * kNsPerUs)));
+    const auto reason = s.poller_->wait_until(to_poller_deadline(until_us));
     if (reason == event::Poller::WakeReason::DEADLINE) {
       ++s.wakeups_.deadline;
     } else {
@@ -315,10 +369,10 @@ int HardwareNode::Run(int duration_s) {
   // timed_out= is OwnerSilent at the last Tick, as /hw/status reported it,
   // not the merge's timed_out, which every controller transition and an
   // owner never heard hold true.
-  for (const auto& [name, tracker] : s.subsystems_) {
+  for (const auto& tracker : s.subsystems_) {
     std::printf(
         "hardware_node: sub=%s requests=%llu timeouts=%llu timed_out=%d\n",
-        name.c_str(), static_cast<unsigned long long>(tracker.requests),
+        tracker.name.c_str(), static_cast<unsigned long long>(tracker.requests),
         static_cast<unsigned long long>(tracker.timeouts),
         tracker.silent ? 1 : 0);
   }

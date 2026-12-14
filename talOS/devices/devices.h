@@ -61,6 +61,7 @@
 // The link also watches the bridge's /hw/status for the clock mapping
 // sample_time() uses.
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -84,6 +85,13 @@ struct HardwareAccess;
 namespace hardware {
 struct Config;  // talOS/hardware/config.h
 }  // namespace hardware
+
+// Default headroom added to node.period() for HardwareLink::EnablePhaseLock()
+// (e.g. 7 ms fallback at 200 Hz / 5 ms period) so normal gateway jitter never
+// triggers a spurious fallback tick while a stalled link still runs fail-closed
+// neutral updates promptly (REQ-RT-06, REQ-SAFE-07).
+inline constexpr Duration kDefaultPhaseLockFallbackMargin =
+    std::chrono::milliseconds{2};
 
 // One node's end of the hardware link, attached as node.extension<
 // HardwareLink>() by the first handle.
@@ -155,6 +163,17 @@ class HardwareLink {
   std::uint64_t output_interruptions() const;
   const config::RobotConfig& config() const;  // parsed node.config_path()
 
+  // Opt-in phase-locked control trigger (default OFF): marks /hw/state prompt
+  // (Delivery::ON_PUBLISH) and schedules update() immediately on every accepted
+  // state, while keeping a bounded fallback timer at `fallback_period` (or
+  // node.period() + kDefaultPhaseLockFallbackMargin) so a stalled/lost link
+  // still runs fail-closed updates at the fallback cadence (REQ-RT-06,
+  // REQ-SAFE-07). Constructor-only; throws std::logic_error after start().
+  void EnablePhaseLock(Duration fallback_period);
+  void EnablePhaseLock();
+  bool phase_lock_enabled() const;
+  Duration phase_lock_fallback() const;
+
  private:
   friend struct detail::HardwareAccess;  // the handles' side: access.h
   struct Impl;
@@ -165,6 +184,11 @@ class HardwareLink {
 // The first call attaches the link, so make it (or take a handle) in the
 // constructor.
 bool robot_enabled(Node& node);
+
+// Opts `node` into phase-locked hardware ticks via its HardwareLink extension
+// (default OFF). Call in the constructor; see HardwareLink::EnablePhaseLock.
+void EnableHardwarePhaseLock(Node& node, Duration fallback_period);
+void EnableHardwarePhaseLock(Node& node);
 
 // Lifts the live-target half of the flush's gate for this node (RULES.md 1):
 // its outputs are then sent as set whenever robot_enabled(node), whether or not

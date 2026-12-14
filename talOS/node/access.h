@@ -219,6 +219,18 @@ struct NodeAccess : NodeDetail {
   // std::logic_error naming the node.
   static void mark_untargeted_outputs(Node& node);
   static bool untargeted_outputs(const Node& node);
+  // Opts `node` into phase-locked update() triggering driven by `subscription`
+  // (marked prompt for Delivery::ON_PUBLISH) with `fallback_period` as the
+  // bounded timer fallback when publications stall (REQ-RT-06, REQ-SAFE-07).
+  // Constructor-only.
+  static void enable_phase_lock(Node& node, std::size_t subscription,
+                                Duration fallback_period);
+  // Schedules an immediate update() tick at node.now() when phase-locking is
+  // enabled, deduplicated per tick so neither multiple messages in one drain
+  // nor a coinciding fallback timer double-invokes update().
+  static void trigger_phase_lock_tick(Node& node);
+  static bool phase_lock_enabled(const Node& node);
+  static Duration phase_lock_fallback(const Node& node);
   // Whether the devices flush is holding back outputs this node set: its
   // last flush ran enabled, not opted out, with no Target returning a target
   // in that update(), and that update() set an output non-neutral

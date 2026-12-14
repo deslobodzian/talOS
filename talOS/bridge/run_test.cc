@@ -376,5 +376,56 @@ TEST(HardwareNodeTest,
   Release(gw_res);
 }
 
+std::atomic<bool> throttle_flood_active{false};
+const HardwareNode* throttle_node = nullptr;
+ipc::Publisher<Packet>* throttle_pub = nullptr;
+const config::RobotConfig* throttle_cfg = nullptr;
+
+bool FloodUntilThrottledThenStop(ipc::Subscriber<Packet>& subscriber) {
+  if (throttle_flood_active.load()) {
+    if (throttle_node->wakeups().throttled >= 1u) {
+      if (throttle_flood_active.exchange(false)) {
+        process::RequestStop();
+      }
+      return subscriber.arm_wake();
+    }
+    Command rejected{};
+    rejected.config_id = NodeConfigId(*throttle_cfg) + 1;
+    PublishCommand(*throttle_pub, rejected);
+  }
+  return subscriber.arm_wake();
+}
+
+// Under Run(), spending kPassBudget in a 1 ms CPU window increments
+// wakeups().throttled and enters the stop-aware throttle poller wait rather
+// than a blind sleep_for, so a stop request terminates Run() cleanly with zero
+// polling fallbacks while bounding passes per window (REQ-RT-20).
+TEST(HardwareNodeTest, RunThrottleWaitWakesOnStopAndBoundsPasses) {
+  auto cfg = config::ParseRobotConfigString(kTrustToml);
+  Link link;
+  ASSERT_TRUE(link.Open(cfg));
+  HardwareNode& node = link.node.value();
+  ipc::Publisher<Packet> drivetrain{RequestTopic("drivetrain")};
+  throttle_node = &node;
+  throttle_pub = &drivetrain;
+  throttle_cfg = &cfg;
+  throttle_flood_active.store(true);
+  node.set_seams({.arm_request = &FloodUntilThrottledThenStop});
+
+  int exit_code = -1;
+  std::thread runner{[&node, &exit_code] { exit_code = node.Run(); }};
+  const bool stopped = WaitFor([] { return !throttle_flood_active.load(); });
+  if (!stopped) process::RequestStop();
+  runner.join();
+  process::stop_requested.store(false);
+  static_cast<void>(process::ConsumeStopWake());
+
+  EXPECT_TRUE(stopped) << "flood did not trigger kPassBudget throttling";
+  EXPECT_EQ(exit_code, 0);
+  EXPECT_GE(node.wakeups().throttled, 1u);
+  EXPECT_EQ(node.wakeups().wait_fallbacks, 0u);
+  EXPECT_GT(node.identity_rejected(), 0u);
+}
+
 }  // namespace
 }  // namespace talos::hardware

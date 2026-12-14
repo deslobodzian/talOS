@@ -91,6 +91,21 @@ void Node::Impl::OnTimer(void* object, const event::Context&,
 void Node::Impl::OnTick(void* object, const event::Context&,
                         std::span<const std::byte>) {
   auto* impl = static_cast<Impl*>(object);
+  if (impl->phase_lock_enabled) {
+    const Time now = impl->loop->now();
+    impl->last_tick_at = now;
+    impl->have_ticked = true;
+    if (impl->phase_tick_pending) {
+      impl->phase_tick_pending = false;
+      const Time next_fallback =
+          (now.nanos() > 0 &&
+           impl->phase_lock_fallback > Duration::max() - Duration{now.nanos()})
+              ? Time::max()
+              : now + impl->phase_lock_fallback;
+      impl->loop->arm_timer(impl->tick_timer_id, next_fallback,
+                            impl->phase_lock_fallback);
+    }
+  }
   for (auto& slot : impl->subscriptions) {
     slot->updated = slot->pending;
     slot->pending = false;
@@ -265,9 +280,11 @@ void NodeAccess::start(Node& node) {
   }
   const bool has_tick =
       impl.update || !impl.hosted_updates.empty() || !impl.after_update.empty();
+  const Duration tick_period =
+      impl.phase_lock_enabled ? impl.phase_lock_fallback : impl.period;
   const Time current = node.now();
   if (has_tick && current.nanos() > 0 &&
-      impl.period > Duration::max() - Duration{current.nanos()}) {
+      tick_period > Duration::max() - Duration{current.nanos()}) {
     throw std::invalid_argument(impl.name + ": tick period overflows clock");
   }
   if (!impl.describing) {
@@ -290,7 +307,48 @@ void NodeAccess::start(Node& node) {
   if (!has_tick) return;
   const std::uint16_t id = impl.loop->register_timer(
       impl.name, event::Thunk{&impl, &Node::Impl::OnTick});
-  impl.loop->arm_timer(id, current + impl.period, impl.period);
+  impl.tick_timer_id = id;
+  impl.has_tick_timer = true;
+  impl.loop->arm_timer(id, current + tick_period, tick_period);
+}
+
+void NodeAccess::enable_phase_lock(Node& node, std::size_t subscription,
+                                   Duration fallback_period) {
+  Node::Impl& impl = *node.impl_;
+  impl.CheckOpen("enable_phase_lock");
+  if (fallback_period <= Duration::zero()) {
+    throw std::invalid_argument(
+        impl.name + ": phase-lock fallback period must be positive");
+  }
+  if (subscription >= impl.subscriptions.size()) {
+    throw std::out_of_range(impl.name + ": no subscription at index " +
+                            std::to_string(subscription));
+  }
+  impl.subscriptions[subscription]->prompt = true;
+  impl.phase_lock_enabled = true;
+  impl.phase_lock_fallback = fallback_period;
+}
+
+void NodeAccess::trigger_phase_lock_tick(Node& node) {
+  Node::Impl& impl = *node.impl_;
+  if (!impl.phase_lock_enabled || !impl.has_tick_timer ||
+      impl.phase_tick_pending) {
+    return;
+  }
+  const Time now = impl.loop->now();
+  if (impl.have_ticked && now <= impl.last_tick_at) {
+    return;
+  }
+  impl.phase_tick_pending = true;
+  impl.loop->arm_timer(impl.tick_timer_id, now, impl.phase_lock_fallback);
+}
+
+bool NodeAccess::phase_lock_enabled(const Node& node) {
+  return node.impl_->phase_lock_enabled;
+}
+
+Duration NodeAccess::phase_lock_fallback(const Node& node) {
+  return node.impl_->phase_lock_fallback;
 }
 
 void NodeAccess::require_loop_thread(const Node& node, std::string_view what) {

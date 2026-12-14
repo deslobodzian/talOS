@@ -8,12 +8,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_map>
+#include <tuple>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "bridge/bridge_status_generated.h"
@@ -64,6 +65,15 @@ inline constexpr uint32_t kMaxHeartbeatUs = 20'000;
 inline constexpr uint64_t kNsPerUs = 1'000;
 inline constexpr uint64_t kUsPerS = 1'000'000;
 inline constexpr std::size_t kStatusMaskBits = 32;
+inline constexpr int16_t kAbsentSlot = -1;
+
+inline std::optional<uint16_t> LookupActuatorSlot(
+    const std::vector<int16_t>& table, uint16_t id) {
+  if (id >= table.size()) return std::nullopt;
+  const int16_t slot = table[id];
+  if (slot < 0) return std::nullopt;
+  return static_cast<uint16_t>(slot);
+}
 
 inline uint64_t ElapsedUs(uint64_t now_us, uint64_t since_us) {
   return now_us > since_us ? now_us - since_us : 0;
@@ -111,6 +121,28 @@ struct SubsystemTracker {
   std::vector<uint16_t> digital_output_slots;
   std::vector<uint16_t> pwm_output_slots;
   std::vector<uint16_t> led_slots;
+
+  // Tuple-like structured binding (`auto& [name, tracker]`) preserves source
+  // compatibility with callers iterating sorted subsystems as name/tracker
+  // pairs while keeping flat contiguous vector storage (REQ-RT-06).
+  template <std::size_t I>
+  auto& get() noexcept {
+    if constexpr (I == 0) {
+      return name;
+    } else {
+      static_assert(I == 1);
+      return *this;
+    }
+  }
+  template <std::size_t I>
+  const auto& get() const noexcept {
+    if constexpr (I == 0) {
+      return name;
+    } else {
+      static_assert(I == 1);
+      return *this;
+    }
+  }
 };
 
 struct HardwareNode::Impl {
@@ -145,6 +177,7 @@ struct HardwareNode::Impl {
   static constexpr uint64_t kUnansweredBootLogPeriodUs = 10'000'000;
 
   // Lifecycle & introspection (node.cc).
+  const SubsystemTracker* FindSubsystem(std::string_view name) const;
   std::vector<introspect::EndpointAttribute> EndpointAttributes() const;
   void IndexActuators();
   void BuildIntrospectionManifest();
@@ -221,6 +254,11 @@ struct HardwareNode::Impl {
   // before the WakeReceiver closes and no publisher notifies a closed receiver.
   event::WakeChannelWait wake_wait_;
   std::optional<event::Poller> poller_;
+  // Watches only process::StopFd() so CPU-budget throttling (`ignore_input`)
+  // never sleeps blind with std::this_thread::sleep_for: flooded UDP / wake
+  // fds cannot spin the wait, yet shutdown and timed duties wake cleanly on
+  // the Poller's monotonic clock (REQ-RT-20).
+  std::optional<event::Poller> throttle_poller_;
   Seams seams_{};
   std::unique_ptr<ipc::Publisher<talos::hardware::Packet>> state_pub_;
   std::unique_ptr<ipc::Publisher<talos::hardware::Packet>> cmd_pub_;
@@ -234,12 +272,18 @@ struct HardwareNode::Impl {
   uint64_t tuning_commands_received_{0};
   uint64_t tuning_statuses_published_{0};
 
-  std::map<std::string, SubsystemTracker> subsystems_;
+  // Configure-time alphabetically sorted actuator-owning subsystems so
+  // timed_out_mask bit order, exit summaries, and introspection match exact
+  // name order without std::map node chasing on the merge hot path (REQ-RT-06).
+  std::vector<SubsystemTracker> subsystems_;
   Command full_cmd_{};
-  std::unordered_map<uint16_t, uint16_t> motor_index_;
-  std::unordered_map<uint16_t, uint16_t> digital_output_index_;
-  std::unordered_map<uint16_t, uint16_t> pwm_output_index_;
-  std::unordered_map<uint16_t, uint16_t> led_index_;
+  // Configure-time dense id -> full_cmd_ slot lookup tables (sized max_id + 1,
+  // kAbsentSlot for absent) for O(1) bounds-checked indexing with zero hashing
+  // on every request merge (REQ-RT-06).
+  std::vector<int16_t> motor_index_;
+  std::vector<int16_t> digital_output_index_;
+  std::vector<int16_t> pwm_output_index_;
+  std::vector<int16_t> led_index_;
 
   event::Manifest introspection_manifest_;
   // Declared before log_, so the registry row outlives LogWriter's thread
@@ -314,6 +358,30 @@ struct HardwareNode::Impl {
   uint64_t last_send_us_{0};
   bool have_last_sent_{false};
   bool last_sent_had_active_subsystem_{false};
+  // Multi-owner UDP TX coalescing state (command_merge.cc, REQ-RT-06):
+  // timestamp of the first deferred change waiting for sibling owners to
+  // observe the current State, and whether an active owner expired since the
+  // last sent command (requiring immediate neutralization send).
+  std::optional<uint64_t> coalesce_pending_since_us_;
+  bool owner_expired_since_send_{false};
 };
 
 }  // namespace talos::hardware
+
+namespace std {
+
+template <>
+struct tuple_size<talos::hardware::SubsystemTracker>
+    : std::integral_constant<std::size_t, 2> {};
+
+template <>
+struct tuple_element<0, talos::hardware::SubsystemTracker> {
+  using type = std::string;
+};
+
+template <>
+struct tuple_element<1, talos::hardware::SubsystemTracker> {
+  using type = talos::hardware::SubsystemTracker;
+};
+
+}  // namespace std

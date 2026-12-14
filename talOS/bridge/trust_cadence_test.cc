@@ -982,5 +982,310 @@ TEST_F(HardwareNodeTrustTest, AnOwnerWhoseEveryRequestIsRefusedIsReported) {
   }
 }
 
+// Configure-time sorted subsystem vectors and dense actuator id tables preserve
+// exact alphabetical timed_out_mask bit ordering, --describe source order,
+// sparse CAN/DIO/PWM slot indexing, and out-of-range id rejection (REQ-RT-06,
+// REQ-RT-20).
+TEST_F(HardwareNodeTrustTest, DenseLookupAndSubsystemOrderingParity) {
+  constexpr std::string_view kSparseToml = R"(
+[robot]
+name = "dense_robot"
+period_us = 5000
+
+[subsystems.zebra]
+period_us = 5000
+[subsystems.zebra.motors.tail]
+type = "TalonFX"
+bus = "rio"
+can_id = 42
+[subsystems.zebra.pwm_outputs.chute]
+channel = 5
+
+[subsystems.alpha]
+period_us = 5000
+[subsystems.alpha.motors.front]
+type = "TalonFX"
+bus = "rio"
+can_id = 7
+[subsystems.alpha.digital_outputs.lamp]
+dio = 9
+
+[subsystems.observer_only]
+period_us = 5000
+[subsystems.observer_only.digital_inputs.beam]
+dio = 2
+
+[subsystems.middle]
+period_us = 5000
+[subsystems.middle.motors.center]
+type = "TalonFX"
+bus = "rio"
+can_id = 19
+)";
+  const auto dense_cfg = config::ParseRobotConfigString(kSparseToml);
+  const uint64_t dense_config_id = NodeConfigId(dense_cfg);
+  const uint16_t alpha_motor = dense_cfg.subsystems.at("alpha").motors[0];
+  const uint16_t alpha_dio =
+      dense_cfg.subsystems.at("alpha").digital_outputs[0];
+  const uint16_t middle_motor = dense_cfg.subsystems.at("middle").motors[0];
+  const uint16_t zebra_motor = dense_cfg.subsystems.at("zebra").motors[0];
+  const uint16_t zebra_pwm = dense_cfg.subsystems.at("zebra").pwm_outputs[0];
+
+  Bridge rig{dense_cfg};
+  HardwareNode& node = rig.node;
+  const introspect::Description description = node.Describe();
+  std::vector<std::string> request_topics;
+  for (const auto& source : description.sources) {
+    if (source.kind == event::SourceKind::FETCHER) {
+      request_topics.push_back(source.name);
+    }
+  }
+  EXPECT_EQ(request_topics, (std::vector<std::string>{RequestTopic("alpha"),
+                                                      RequestTopic("middle"),
+                                                      RequestTopic("zebra")}));
+
+  constexpr uint64_t kStartUs = 1'000'000;
+  Acknowledge(rig, dense_config_id, kStartUs - 500);
+  ASSERT_TRUE(
+      rig.gateway.Deliver(TrustState(dense_config_id, 11, 1, 1'000), kStartUs));
+  EXPECT_EQ(node.Status(kStartUs).subsystem_count(), 3u);
+  EXPECT_FALSE(node.is_subsystem_timed_out("observer_only"));
+  EXPECT_EQ(node.owner_timeouts("observer_only"), 0u);
+
+  ipc::Publisher<Packet> alpha_pub{RequestTopic("alpha")};
+  ipc::Publisher<Packet> middle_pub{RequestTopic("middle")};
+  ipc::Publisher<Packet> zebra_pub{RequestTopic("zebra")};
+
+  Command alpha_cmd = MotorCmd(dense_config_id, 11, 1, 1'000,
+                               {alpha_motor, Mode::kVoltage, 0, 3.0, 0.0});
+  alpha_cmd.digital_output_count = 1;
+  alpha_cmd.digital_outputs[0] = {alpha_dio, true};
+  const Command middle_cmd =
+      MotorCmd(dense_config_id, 11, 1, 1'000,
+               {middle_motor, Mode::kVelocity, 0, 20.0, 0.0});
+  Command zebra_cmd = MotorCmd(dense_config_id, 11, 1, 1'000,
+                               {zebra_motor, Mode::kDutyCycle, 0, 0.5, 0.0});
+  zebra_cmd.pwm_output_count = 1;
+  zebra_cmd.pwm_outputs[0] = {zebra_pwm, PwmMode::kPulse, 0.25};
+
+  PublishCommand(alpha_pub, alpha_cmd);
+  PublishCommand(middle_pub, middle_cmd);
+  PublishCommand(zebra_pub, zebra_cmd);
+  node.Tick(kStartUs + 1'000);
+
+  EXPECT_DOUBLE_EQ(MotorOf(node.current_command(), alpha_motor).demand, 3.0);
+  EXPECT_DOUBLE_EQ(MotorOf(node.current_command(), middle_motor).demand, 20.0);
+  EXPECT_DOUBLE_EQ(MotorOf(node.current_command(), zebra_motor).demand, 0.5);
+  ASSERT_EQ(node.current_command().digital_output_count, 1u);
+  EXPECT_TRUE(node.current_command().digital_outputs[0].value);
+  ASSERT_EQ(node.current_command().pwm_output_count, 1u);
+  EXPECT_DOUBLE_EQ(node.current_command().pwm_outputs[0].output, 0.25);
+
+  // Out-of-range id above max configured CAN id is rejected by ownership gate
+  // without touching dense tables out of bounds.
+  const Command out_of_range = MotorCmd(
+      dense_config_id, 11, 1, 1'000,
+      {static_cast<uint16_t>(zebra_motor + 100), Mode::kVoltage, 0, 9.0, 0.0});
+  PublishCommand(alpha_pub, out_of_range);
+  node.Tick(kStartUs + 2'000);
+  EXPECT_EQ(node.ownership_rejected(), 1u);
+
+  // Keep only `middle` (bit 1) alive past owner timeout; `alpha` (bit 0) and
+  // `zebra` (bit 2) expire and set mask 0b101 while middle stays driven.
+  const uint64_t dense_owner_timeout_us =
+      OwnerTimeoutUs(5'000, dense_cfg.hardware.command_timeout_us);
+  for (uint64_t t = kStartUs + 6'000;
+       t <= kStartUs + 1'000 + dense_owner_timeout_us; t += 5'000) {
+    PublishCommand(middle_pub, middle_cmd);
+    node.Tick(t);
+  }
+  const uint64_t expire_us = kStartUs + 1'000 + dense_owner_timeout_us + 1;
+  PublishCommand(middle_pub, middle_cmd);
+  node.Tick(expire_us);
+
+  EXPECT_TRUE(node.is_subsystem_timed_out("alpha"));
+  EXPECT_FALSE(node.is_subsystem_timed_out("middle"));
+  EXPECT_TRUE(node.is_subsystem_timed_out("zebra"));
+  EXPECT_EQ(TimedOutMask(node, expire_us), 0b101u);
+  EXPECT_EQ(node.owner_timeouts("alpha"), 1u);
+  EXPECT_EQ(node.owner_timeouts("middle"), 0u);
+  EXPECT_EQ(node.owner_timeouts("zebra"), 1u);
+  EXPECT_EQ(MotorOf(node.current_command(), alpha_motor).mode, Mode::kNeutral);
+  EXPECT_DOUBLE_EQ(MotorOf(node.current_command(), middle_motor).demand, 20.0);
+  EXPECT_EQ(MotorOf(node.current_command(), zebra_motor).mode, Mode::kNeutral);
+  EXPECT_FALSE(node.current_command().digital_outputs[0].value);
+  EXPECT_EQ(node.current_command().pwm_outputs[0].mode, PwmMode::kOff);
+}
+
+// Multi-owner UDP TX coalescing (REQ-RT-06, REQ-RT-20): while the gateway is
+// ready and multiple owners are active, staggered requests observing a fresh
+// State coalesce into one UDP command as soon as all active owners report or
+// kCommandCoalesceWindowUs (1.5 ms) elapses. Single active owner, owner
+// expiry, and post-transition first sends still transmit immediately (0 us).
+TEST_F(HardwareNodeTrustTest,
+       MultiOwnerCoalescingBatchesStaggeredUpdatesAndFlushesAtDeadline) {
+  constexpr std::string_view kThreeOwnerToml = R"(
+[robot]
+name = "coalesce_robot"
+period_us = 5000
+
+[subsystems.alpha]
+period_us = 5000
+[subsystems.alpha.motors.m1]
+type = "TalonFX"
+bus = "rio"
+can_id = 1
+
+[subsystems.beta]
+period_us = 5000
+[subsystems.beta.motors.m2]
+type = "TalonFX"
+bus = "rio"
+can_id = 2
+
+[subsystems.gamma]
+period_us = 5000
+[subsystems.gamma.motors.m3]
+type = "TalonFX"
+bus = "rio"
+can_id = 3
+)";
+  const auto multi_cfg = config::ParseRobotConfigString(kThreeOwnerToml);
+  const uint64_t multi_config_id = NodeConfigId(multi_cfg);
+  const uint16_t m1 = multi_cfg.subsystems.at("alpha").motors[0];
+  const uint16_t m2 = multi_cfg.subsystems.at("beta").motors[0];
+  const uint16_t m3 = multi_cfg.subsystems.at("gamma").motors[0];
+  const uint64_t multi_owner_timeout_us =
+      OwnerTimeoutUs(5'000, multi_cfg.hardware.command_timeout_us);
+  constexpr uint64_t kCoalesceUs = HardwareNode::kCommandCoalesceWindowUs;
+  ASSERT_EQ(kCoalesceUs, 1'500u);
+
+  Bridge rig{multi_cfg};
+  HardwareNode& node = rig.node;
+  InProcessGateway& gateway = rig.gateway;
+  ipc::Publisher<Packet> alpha_pub{RequestTopic("alpha")};
+  ipc::Publisher<Packet> beta_pub{RequestTopic("beta")};
+  ipc::Publisher<Packet> gamma_pub{RequestTopic("gamma")};
+
+  constexpr uint64_t kStartUs = 1'000'000;
+  Acknowledge(rig, multi_config_id, kStartUs - 500);
+  ASSERT_TRUE(
+      gateway.Deliver(TrustState(multi_config_id, 11, 1, 1'000), kStartUs));
+
+  // Initial active baseline for all 3 owners: sends immediately.
+  PublishCommand(alpha_pub, MotorCmd(multi_config_id, 11, 1, 1'000,
+                                     {m1, Mode::kVoltage, 0, 1.0, 0.0}));
+  PublishCommand(beta_pub, MotorCmd(multi_config_id, 11, 1, 1'000,
+                                    {m2, Mode::kVoltage, 0, 2.0, 0.0}));
+  PublishCommand(gamma_pub, MotorCmd(multi_config_id, 11, 1, 1'000,
+                                     {m3, Mode::kVoltage, 0, 3.0, 0.0}));
+  node.Tick(kStartUs + 1'000);
+  ASSERT_EQ(Commands(gateway.TakeSent()).size(), 1u);
+
+  // 1. All 3 owners report staggered within 1.5 ms -> exactly 1 UDP packet
+  // sent immediately when the last active owner reports.
+  constexpr uint64_t kCycle2StateUs = kStartUs + 5'000;
+  ASSERT_TRUE(gateway.Deliver(TrustState(multi_config_id, 11, 1, 6'000),
+                              kCycle2StateUs));
+  gateway.TakeSent();
+
+  constexpr uint64_t kFirstPendingUs = kCycle2StateUs + 200;
+  PublishCommand(alpha_pub, MotorCmd(multi_config_id, 11, 1, 6'000,
+                                     {m1, Mode::kVoltage, 0, 11.0, 0.0}));
+  node.Tick(kFirstPendingUs);
+  EXPECT_TRUE(Commands(gateway.TakeSent()).empty());
+  EXPECT_EQ(node.NextDutyUs(kFirstPendingUs), kFirstPendingUs + kCoalesceUs);
+
+  PublishCommand(beta_pub, MotorCmd(multi_config_id, 11, 1, 6'000,
+                                    {m2, Mode::kVoltage, 0, 22.0, 0.0}));
+  node.Tick(kCycle2StateUs + 700);
+  EXPECT_TRUE(Commands(gateway.TakeSent()).empty());
+  // Coalescing deadline stays anchored to kFirstPendingUs (never slides).
+  EXPECT_EQ(node.NextDutyUs(kCycle2StateUs + 700),
+            kFirstPendingUs + kCoalesceUs);
+
+  PublishCommand(gamma_pub, MotorCmd(multi_config_id, 11, 1, 6'000,
+                                     {m3, Mode::kVoltage, 0, 33.0, 0.0}));
+  node.Tick(kCycle2StateUs + 1'100);
+  const auto coalesced = Commands(gateway.TakeSent());
+  ASSERT_EQ(coalesced.size(), 1u);
+  EXPECT_EQ(coalesced[0].observed_time_us, 6'000u);
+  EXPECT_DOUBLE_EQ(MotorOf(coalesced[0], m1).demand, 11.0);
+  EXPECT_DOUBLE_EQ(MotorOf(coalesced[0], m2).demand, 22.0);
+  EXPECT_DOUBLE_EQ(MotorOf(coalesced[0], m3).demand, 33.0);
+
+  // 2. Partial owner reporting flushes cleanly at the 1.5 ms deadline.
+  constexpr uint64_t kCycle3StateUs = kStartUs + 10'000;
+  ASSERT_TRUE(gateway.Deliver(TrustState(multi_config_id, 11, 1, 11'000),
+                              kCycle3StateUs));
+  gateway.TakeSent();
+
+  constexpr uint64_t kPartialStartUs = kCycle3StateUs + 300;
+  PublishCommand(alpha_pub, MotorCmd(multi_config_id, 11, 1, 11'000,
+                                     {m1, Mode::kVoltage, 0, 12.0, 0.0}));
+  node.Tick(kPartialStartUs);
+  EXPECT_TRUE(Commands(gateway.TakeSent()).empty());
+  EXPECT_EQ(node.NextDutyUs(kPartialStartUs), kPartialStartUs + kCoalesceUs);
+
+  node.Tick(kPartialStartUs + kCoalesceUs - 1);
+  EXPECT_TRUE(Commands(gateway.TakeSent()).empty());
+
+  node.Tick(kPartialStartUs + kCoalesceUs);
+  const auto flushed = Commands(gateway.TakeSent());
+  ASSERT_EQ(flushed.size(), 1u);
+  EXPECT_DOUBLE_EQ(MotorOf(flushed[0], m1).demand, 12.0);
+  EXPECT_EQ(flushed[0].observed_time_us, 6'000u);
+
+  // 3. Owner expiry neutralizes and transmits immediately (0 us wait).
+  // Keep alpha and beta alive while gamma goes quiet past owner timeout.
+  const uint64_t gamma_last_us = kCycle2StateUs + 1'100;
+  const uint64_t gamma_expire_us = gamma_last_us + multi_owner_timeout_us + 1;
+  uint64_t sample_us = 11'000;
+  for (uint64_t t = kCycle3StateUs + 5'000; t < gamma_expire_us; t += 5'000) {
+    sample_us += 5'000;
+    ASSERT_TRUE(
+        gateway.Deliver(TrustState(multi_config_id, 11, 1, sample_us), t));
+    PublishCommand(alpha_pub, MotorCmd(multi_config_id, 11, 1, sample_us,
+                                       {m1, Mode::kVoltage, 0, 12.0, 0.0}));
+    PublishCommand(beta_pub, MotorCmd(multi_config_id, 11, 1, sample_us,
+                                      {m2, Mode::kVoltage, 0, 22.0, 0.0}));
+    node.Tick(t + 100);
+  }
+  gateway.TakeSent();
+  node.Tick(gamma_expire_us);
+  const auto expired_cmds = Commands(gateway.TakeSent());
+  ASSERT_EQ(expired_cmds.size(), 1u);
+  EXPECT_EQ(MotorOf(expired_cmds[0], m3).mode, Mode::kNeutral);
+
+  // 4. Transition (epoch bump) clears coalescing and sends the first
+  // post-transition request immediately (0 us wait).
+  const uint64_t epoch2_us = gamma_expire_us + 5'000;
+  sample_us += 5'000;
+  ASSERT_TRUE(gateway.Deliver(TrustState(multi_config_id, 11, 2, sample_us),
+                              epoch2_us));
+  gateway.TakeSent();
+  PublishCommand(alpha_pub, MotorCmd(multi_config_id, 11, 2, sample_us,
+                                     {m1, Mode::kVoltage, 0, 5.0, 0.0}));
+  node.Tick(epoch2_us + 100);
+  const auto post_transition = Commands(gateway.TakeSent());
+  ASSERT_EQ(post_transition.size(), 1u);
+  EXPECT_EQ(post_transition[0].epoch, 2u);
+  EXPECT_DOUBLE_EQ(MotorOf(post_transition[0], m1).demand, 5.0);
+
+  // 5. Single active owner (`alpha` only) sends immediately on every new State
+  // with 0 us coalescing delay.
+  sample_us += 5'000;
+  ASSERT_TRUE(gateway.Deliver(TrustState(multi_config_id, 11, 2, sample_us),
+                              epoch2_us + 5'000));
+  gateway.TakeSent();
+  PublishCommand(alpha_pub, MotorCmd(multi_config_id, 11, 2, sample_us,
+                                     {m1, Mode::kVoltage, 0, 6.0, 0.0}));
+  node.Tick(epoch2_us + 5'100);
+  const auto single_owner = Commands(gateway.TakeSent());
+  ASSERT_EQ(single_owner.size(), 1u);
+  EXPECT_EQ(single_owner[0].observed_time_us, sample_us);
+  EXPECT_DOUBLE_EQ(MotorOf(single_owner[0], m1).demand, 6.0);
+}
+
 }  // namespace
 }  // namespace talos::hardware
