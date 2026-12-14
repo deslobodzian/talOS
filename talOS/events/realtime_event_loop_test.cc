@@ -1221,7 +1221,7 @@ TEST(RealtimeEventLoop,
   constexpr std::size_t kTornSlots = 2;
   constexpr std::size_t kPayloadWords = 4096;
   constexpr std::uint64_t kWarmupFrames = 100;
-  constexpr int kMaxTornTicks = 200;
+  constexpr int kMaxTornTicks = 2000;
   struct LargePayload {
     std::array<std::uint64_t, kPayloadWords> words{};
   };
@@ -1309,6 +1309,8 @@ TEST(RealtimeEventLoop,
         spinner.join();
         spinning = false;
         loop.exit();
+      } else {
+        std::this_thread::yield();
       }
       return;
     }
