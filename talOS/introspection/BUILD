@@ -161,6 +161,17 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "names_test_support",
+    testonly = True,
+    hdrs = ["names_test_support.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":names",
+        "//talOS/events:events_core",
+    ],
+)
+
 cc_test(
     name = "names_test",
     size = "small",
@@ -168,11 +179,37 @@ cc_test(
     deps = [
         ":hardware_lint",
         ":names",
+        ":names_test_support",
         "//talOS/hardware",
         "//talOS/rtms",
         "//talOS/schema:identity",
         "//talOS/schema:test_messages",
         "@flatbuffers//:runtime_cc",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "names_lint_test",
+    size = "small",
+    srcs = ["names_lint_test.cc"],
+    deps = [
+        ":names",
+        ":names_test_support",
+        "//talOS/events:events_core",
+        "//talOS/schema:identity",
+        "//talOS/schema:test_messages",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "names_policy_test",
+    size = "small",
+    srcs = ["names_policy_test.cc"],
+    deps = [
+        ":names",
+        ":names_test_support",
         "@googletest//:gtest_main",
     ],
 )

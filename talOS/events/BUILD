@@ -92,16 +92,61 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "log_fixture_test_support",
+    testonly = True,
+    srcs = ["log/log_fixture_test_support.cc"],
+    hdrs = ["log/log_fixture_test_support.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":events_core",
+        ":events_log",
+        ":log_test_support",
+        "//talOS/process:test_support",
+        "@googletest//:gtest",
+    ],
+)
+
 cc_test(
     name = "log_test",
     size = "small",
     srcs = ["log/log_test.cc"],
-    shard_count = 3,
     deps = [
+        ":events_core",
+        ":events_log",
+        ":log_fixture_test_support",
+        ":log_test_support",
+        "//talOS/process:test_support",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "log_writer_test",
+    size = "small",
+    srcs = ["log/log_writer_test.cc"],
+    deps = [
+        ":events_core",
         ":events_log",
         ":gap_testing",
+        ":log_fixture_test_support",
         ":log_test_support",
         "//talOS/process",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "log_capture_test",
+    size = "small",
+    srcs = ["log/log_capture_test.cc"],
+    deps = [
+        ":events_core",
+        ":events_log",
+        ":log_fixture_test_support",
+        ":log_test_support",
         "//talOS/process:durable_sync",
         "//talOS/process:test_support",
         "@googletest//:gtest",
@@ -408,6 +453,21 @@ cc_test(
     ],
 )
 
+cc_library(
+    name = "realtime_event_loop_test_support",
+    testonly = True,
+    hdrs = ["realtime_event_loop_test_support.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":events",
+        ":events_core",
+        ":events_test_message",
+        ":test_robot",
+        "//talOS/rtms",
+        "//talOS/schema:identity",
+    ],
+)
+
 # The realtime loop on the real clock, its threads and its wakes: the
 # integration tier (docs/TESTING.md §2).
 cc_test(
@@ -417,9 +477,32 @@ cc_test(
     tags = ["integration"],
     deps = [
         ":events",
+        ":events_log",
         ":events_test_message",
+        ":realtime_event_loop_test_support",
         ":test_robot",
         "//talOS/ipc",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+# Delivery policy (POLL, BEFORE_TIMERS, ON_PUBLISH), wake-channel, backstop,
+# and flood-draining behavior on the real clock: the integration tier
+# (docs/TESTING.md §2).
+cc_test(
+    name = "realtime_event_loop_delivery_test",
+    size = "small",
+    srcs = ["realtime_event_loop_delivery_test.cc"],
+    tags = ["integration"],
+    deps = [
+        ":events",
+        ":events_test_message",
+        ":realtime_event_loop_test_support",
+        ":test_robot",
+        "//talOS/ipc",
+        "//talOS/rtms",
+        "//talOS/rtms:wake",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
     ],

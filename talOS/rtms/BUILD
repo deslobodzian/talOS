@@ -172,18 +172,63 @@ cc_test(
     ],
 )
 
+cc_library(
+    name = "ring_registration_test_support",
+    testonly = True,
+    srcs = ["ring_registration_test_support.cc"],
+    hdrs = ["ring_registration_test_support.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":ring_test_payload",
+        ":rtms",
+        "//talOS/memory:shared_memory",
+        "//talOS/schema:identity",
+        "@googletest//:gtest",
+    ],
+)
+
 # Deterministic reader-registration boundary cases (<1 ms; fast lane).
 cc_test(
     name = "ring_registration_test",
     size = "small",
     srcs = ["ring_registration_test.cc"],
     deps = [
-        ":process_liveness",
+        ":ring_registration_test_support",
         ":ring_test_payload",
+        ":rtms",
+        "//talOS/memory:shared_memory",
+        "@googletest//:gtest_main",
+    ],
+)
+
+# Deterministic closing-segment reclamation and claimant handoff cases
+# (<1 ms; fast lane).
+cc_test(
+    name = "ring_registration_reclaim_test",
+    size = "small",
+    srcs = ["ring_registration_reclaim_test.cc"],
+    deps = [
+        ":process_liveness",
+        ":ring_registration_test_support",
+        ":ring_test_payload",
+        ":rtms",
+        "//talOS/memory:shared_memory",
+        "@googletest//:gtest_main",
+    ],
+)
+
+# Deterministic session-owner wait-bound, creation-lock, and outright-unlink
+# safety cases (<1 ms; fast lane).
+cc_test(
+    name = "ring_registration_session_test",
+    size = "small",
+    srcs = ["ring_registration_session_test.cc"],
+    deps = [
+        ":process_liveness",
+        ":ring_registration_test_support",
         ":rtms",
         "//talOS/memory:lock_file",
         "//talOS/memory:shared_memory",
-        "//talOS/schema:identity",
         "@googletest//:gtest_main",
     ],
 )
