@@ -81,8 +81,8 @@ py_test(
     # overruns the ready wait on 3-vCPU hosted runners (TODO.md CI-13). Both
     # Linux sanitizer lanes (tools/sanitizer_lane.sh asan|tsan) run this test.
     tags = [
+        "cpu:4",
         "e2e",
-        "exclusive",
         "no_macos_sanitizer",
     ],
     deps = [

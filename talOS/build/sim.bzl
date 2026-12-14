@@ -215,9 +215,11 @@ def talos_sim_test(name, sim, settle_s = 1, studio = False, **kwargs):
     `exit_signal == 0`), `restart_count == 0`, and `recorder_failed == False`.
     The check is talOS/build/sim_check.py.
 
-    Tagged `e2e` (it runs the whole config) and `exclusive` (it does, on as
-    many cores as the robot uses), as Bazel's `medium` size (its `moderate`
-    timeout) unless given.
+    Tagged `e2e` (it runs the whole config) and `cpu:4` (reserves four cores
+    for the multi-process session while allowing port- and namespace-isolated
+    tests to run in parallel; callers passing an explicit `cpu:*` or
+    `exclusive` tag override the `cpu:4` default), as Bazel's `medium` size
+    (its `moderate` timeout) unless given.
 
     Args:
       name: test target name.
@@ -231,7 +233,12 @@ def talos_sim_test(name, sim, settle_s = 1, studio = False, **kwargs):
       **kwargs: passed to py_test.
     """
     sim_label = native.package_relative_label(sim)
-    tags = kwargs.pop("tags", [])
+    tags = list(kwargs.pop("tags", []))
+    has_resource_tag = False
+    for tag in tags:
+        if tag == "exclusive" or tag.startswith("cpu:"):
+            has_resource_tag = True
+    default_tags = ["e2e"] if has_resource_tag else ["e2e", "cpu:4"]
     args = [
         "--sim",
         "$(rlocationpath %s)" % sim_label,
@@ -254,7 +261,7 @@ def talos_sim_test(name, sim, settle_s = 1, studio = False, **kwargs):
         args = args,
         data = [sim_label, _LOG_DUMP, _SESSION_REPORT, _REGISTRY_UNLINK],
         legacy_create_init = False,
-        tags = tags + [tag for tag in ["e2e", "exclusive"] if tag not in tags],
+        tags = tags + [tag for tag in default_tags if tag not in tags],
         deps = [Label("@rules_python//python/runfiles")],
         **kwargs
     )

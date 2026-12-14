@@ -249,8 +249,8 @@ py_test(
     # per member and overruns the 15 s ready wait (TODO.md CI-13). The Linux
     # sanitizer legs still run this test.
     tags = [
+        "cpu:4",
         "e2e",
-        "exclusive",
         "no_macos_sanitizer",
     ],
     deps = [

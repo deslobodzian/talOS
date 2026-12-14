@@ -163,8 +163,8 @@ py_test(
     # Launches the Python node //gate:node, which cannot load sanitizer
     # runtimes through ctypes.
     tags = [
+        "cpu:4",
         "e2e",
-        "exclusive",
         "no-sandbox",
         "no_asan",
         "no_tsan",

@@ -231,18 +231,24 @@ load("//talOS/build:contract.bzl", my_sim = "talos_sim_test")
 py_test(
     name = "direct_e2e_test",
     srcs = ["direct_e2e_test.py"],
-    tags = ["e2e", "exclusive"],
+    tags = ["cpu:4", "e2e"],
 )
 
 py_test(
     name = "delegated_e2e_test",
     srcs = ["delegated_e2e_test.py", "//talOS/build:sim_check.py"],
-    tags = ["e2e"],
+    tags = ["cpu:4", "e2e"],
 )
 
 my_sim(
     name = "smoke_test",
     sim = ":sim",
+)
+
+my_sim(
+    name = "smoke_override_test",
+    sim = ":sim",
+    tags = ["cpu:8"],
 )
 """,
             "pkg/direct_e2e_test.py": (
@@ -255,7 +261,7 @@ my_sim(
             ),
         })
         self.assertEqual(problems, [])
-        self.assertEqual(stats["e2e"], 3)
+        self.assertEqual(stats["e2e"], 4)
 
     def test_e2e_importing_sim_check_without_calling_preserve_fails(self):
         # Guards against the false-pass where sim_check.py is in srcs only for

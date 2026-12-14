@@ -52,8 +52,8 @@ py_test(
     legacy_create_init = False,
     main = "shot_test.py",
     tags = [
+        "cpu:4",
         "e2e",
-        "exclusive",
     ],
     deps = ["@rules_python//python/runfiles"],
 )

@@ -85,7 +85,7 @@
 # phase prints its time.
 #
 # Exit: 0 every variant passed, 1 a phase failed, 2 usage or setup error.
-set -uo pipefail
+set -euo pipefail
 
 die() { echo "scaffold-check: $*" >&2; exit 2; }
 examples_only=0
@@ -93,7 +93,7 @@ case "${1:-}" in
   -h|--help) sed -n '2,/^set /p' "$0" | sed '$d;s/^# \{0,1\}//'; exit 0 ;;
   --examples-only) examples_only=1; shift ;;
 esac
-bazel_flags=("$@")
+bazel_flags=(${1+"$@"})
 
 talos="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 fixture="$talos/examples/robot_repo"
@@ -103,6 +103,7 @@ tmp="$(cd "${TMPDIR:-/tmp}" 2>/dev/null && pwd -P)" ||
 copy="$tmp/talos-scaffold-check-$(id -u)"
 in_tree="$tmp/talos-scaffold-in-tree-$(id -u)"
 fresh="$tmp/talos-scaffold-new-$(id -u)"
+shim_dir="$fresh.bazel-shim"
 lock="$copy.lock"
 start=$SECONDS
 
@@ -111,24 +112,28 @@ start=$SECONDS
 . "$talos/tools/check_copy_lock.sh" || die "cannot read check_copy_lock.sh"
 take_copy_lock "$lock" "$copy"
 mount_flag="$(sandbox_mount_talos "$talos")"
-[ -n "$mount_flag" ] && bazel_flags+=("$mount_flag")
+if [ -n "$mount_flag" ]; then
+  bazel_flags+=("$mount_flag")
+fi
 
 bazel_started=0
 cleanup() {
   if [ "$bazel_started" = 1 ]; then
     local dir
     for dir in "$in_tree" "$copy"; do
-      [ -d "$dir" ] && (cd "$dir" && bazel shutdown >/dev/null 2>&1)
+      if [ -d "$dir" ]; then
+        (cd "$dir" && bazel shutdown >/dev/null 2>&1) || true
+      fi
     done
   fi
-  remove_copy
+  remove_copy || true
   if [ -e "$in_tree" ]; then
-    chmod -R u+w "$in_tree" 2>/dev/null
+    chmod -R u+w "$in_tree" 2>/dev/null || true
     rm -rf "$in_tree"
   fi
   rm -f "$in_tree.index" "$in_tree.index.lock"
-  rm -f "$copy".*.out
-  rm -rf "$fresh"
+  rm -f "$copy".*.out "$copy".*.bin
+  rm -rf "$fresh" "$fresh.origin.git" "$shim_dir"
   rm -rf "$lock"
 }
 trap 'exit 130' INT
@@ -176,11 +181,73 @@ reset_copy() {
   local rc="$copy/.bazelrc" status
   grep -qF -- '--workspace_status_command=../../tools/workspace_status.sh' "$rc" ||
     die "$fixture/.bazelrc no longer runs talOS's status script from ../..; update this script"
-  point_rc_at_talos "$rc" ../.. "$talos"
-  status=$?
-  [ "$status" = 2 ] && die "cannot rewrite $rc"
-  [ "$status" = 1 ] &&
+  status=0
+  point_rc_at_talos "$rc" ../.. "$talos" || status=$?
+  if [ "$status" = 2 ]; then
+    die "cannot rewrite $rc"
+  fi
+  if [ "$status" = 1 ]; then
     die "$fixture/.bazelrc no longer imports talOS from ../..; update this script"
+  fi
+}
+
+# build_tool LABEL: builds LABEL once in the current workspace with bazel_flags
+# and prints the absolute path to its built executable.
+build_tool() {
+  local label="$1"
+  local target_name="${label##*:}"
+  local cquery_out line cand resolved="" exec_root=""
+  bazel build ${bazel_flags[@]+"${bazel_flags[@]}"} "$label" >&2 || return 1
+  cquery_out="$(bazel cquery ${bazel_flags[@]+"${bazel_flags[@]}"} \
+    --ui_event_filters=-info --noshow_progress \
+    --output=files "$label")" || return 1
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    case "$line" in
+      /*) cand="$line" ;;
+      *)
+        if [ -e "$line" ]; then
+          cand="$PWD/$line"
+        else
+          if [ -z "$exec_root" ]; then
+            exec_root="$(bazel info ${bazel_flags[@]+"${bazel_flags[@]}"} execution_root)" || return 1
+          fi
+          cand="$exec_root/$line"
+        fi
+        ;;
+    esac
+    if [ -f "$cand" ] && [ -x "$cand" ]; then
+      if [ "$(basename -- "$cand")" = "$target_name" ]; then
+        resolved="$cand"
+        break
+      fi
+      if [ -z "$resolved" ]; then
+        resolved="$cand"
+      fi
+    fi
+  done <<< "$cquery_out"
+  if [ -z "$resolved" ] || [ ! -x "$resolved" ]; then
+    echo "scaffold-check: cannot locate built executable for $label (cquery output: $cquery_out)" >&2
+    return 1
+  fi
+  printf '%s\n' "$resolved"
+}
+
+# build_tool_to LABEL PATH: builds LABEL once and records its executable path
+# in PATH so subsequent phases (outside phase()'s subshell) can reuse it.
+build_tool_to() {
+  local bin
+  bin="$(build_tool "$1")" || return 1
+  printf '%s\n' "$bin" > "$2"
+}
+
+# run_built_tool BIN [ARG...]: invokes a Bazel-built executable directly
+# against the current workspace without spawning another `bazel run`.
+run_built_tool() {
+  local bin="$1"
+  shift
+  env -u RUNFILES_DIR -u RUNFILES_MANIFEST_FILE \
+    BUILD_WORKSPACE_DIRECTORY="$PWD" "$bin" ${1+"$@"}
 }
 
 # [robot] require_target_coverage = true, and the empty [targets] policy
@@ -211,9 +278,56 @@ new_robot() {
 # The generated repository's prepush.sh, git's pre-push hook there, runs
 # talOS's commissioning check (REQ-DEV-33, RULES.md 4) on its own history.
 # Git runs with no global or system config, so no hooksPath or identity of
-# the host's applies.
+# the host's applies. `@talos//tools:check_commissioning` is built once here and
+# invoked directly across all subcases via a local `bazel` shim on PATH so
+# `prepush.sh` runs unmodified without spawning ~9 redundant `bazel run`
+# invocations.
 commissioning_step() {
-  local origin="$fresh.origin.git" out status
+  local origin="$fresh.origin.git" out status check_bin real_bazel
+  check_bin="$(build_tool @talos//tools:check_commissioning)" || return 1
+  real_bazel="$(command -v bazel)" || return 1
+  rm -rf "$shim_dir" && mkdir -p "$shim_dir" || return 1
+  cat > "$shim_dir/bazel" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+orig_args=(${1+"$@"})
+if [ "${1:-}" = run ]; then
+  shift
+  target=""
+  saw_sep=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --)
+        shift
+        saw_sep=1
+        break
+        ;;
+      -*)
+        shift
+        ;;
+      *)
+        if [ -z "$target" ]; then
+          target="$1"
+          shift
+        else
+          target=""
+          break
+        fi
+        ;;
+    esac
+  done
+  if [ "$saw_sep" = 1 ] && [ "$target" = "@talos//tools:check_commissioning" ]; then
+    exec env -u RUNFILES_DIR -u RUNFILES_MANIFEST_FILE \
+      BUILD_WORKSPACE_DIRECTORY="$PWD" \
+      "$TALOS_SCAFFOLD_CHECK_COMMISSIONING_BIN" ${1+"$@"}
+  fi
+fi
+exec "$TALOS_SCAFFOLD_REAL_BAZEL" ${orig_args[@]+"${orig_args[@]}"}
+EOF
+  chmod +x "$shim_dir/bazel" || return 1
+  export TALOS_SCAFFOLD_CHECK_COMMISSIONING_BIN="$check_bin" \
+    TALOS_SCAFFOLD_REAL_BAZEL="$real_bazel" \
+    PATH="$shim_dir:$PATH"
   export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
     GIT_AUTHOR_NAME=scaffold GIT_AUTHOR_EMAIL=scaffold@example.com \
     GIT_COMMITTER_NAME=scaffold GIT_COMMITTER_EMAIL=scaffold@example.com
@@ -325,16 +439,16 @@ commissioning_step() {
     { echo "older hook refusal did not direct re-running --install: $out" >&2; return 1; }
   bash prepush.sh --install >/dev/null || return 1
   # `--hook` requires git's stdin pipe (refuses /dev/null).
-  bash prepush.sh --hook origin </dev/null >/dev/null 2>&1
-  status=$?
+  status=0
+  bash prepush.sh --hook origin </dev/null >/dev/null 2>&1 || status=$?
   [ "$status" = 2 ] ||
     { echo "prepush.sh --hook </dev/null exited $status, not 2" >&2; return 1; }
   git remote remove origin
-  bash prepush.sh </dev/null
-  status=$?
+  status=0
+  bash prepush.sh </dev/null || status=$?
   [ "$status" = 2 ] ||
     { echo "prepush.sh with no origin exited $status, not 2" >&2; return 1; }
-  git reset -q --hard HEAD~1 && rm -rf .git "$origin"
+  git reset -q --hard HEAD~1 && rm -rf .git "$origin" "$shim_dir"
 }
 
 # talOS held at talos/ as a submodule is, the overrides and .bazelrc's
@@ -359,7 +473,7 @@ as_submodule() {
 
 # scaffold NAME LANG: its output also kept in $copy.NAME.out for append_sim.
 scaffold() {
-  bazel run ${bazel_flags[@]+"${bazel_flags[@]}"} @talos//tools:new_subsystem -- "$1" --lang "$2" |
+  run_built_tool "$new_subsystem_bin" "$1" --lang "$2" |
     tee "$copy.$1.out"
 }
 
@@ -422,16 +536,16 @@ remove_examples() {
   done
 }
 
-# Scaffolds each example into the copy, as a robot repository's
-# `bazel run @talos//tools:new_subsystem -- NAME --lang LANG` does; the
-# paths each run wrote (its `wrote <path>` lines, relative to the
-# repository) are listed in $copy.examples.out.
+# Scaffolds each example into the copy, using the already-built
+# @talos//tools:new_subsystem binary; the paths each run wrote (its
+# `wrote <path>` lines, relative to the repository) are listed in
+# $copy.examples.out.
 scaffold_examples() {
   local entry out
   : > "$copy.examples.out" || return 1
   for entry in "${examples[@]}"; do
-    out="$(bazel run ${bazel_flags[@]+"${bazel_flags[@]}"} \
-      @talos//tools:new_subsystem -- "${entry%%:*}" --lang "${entry#*:}")" ||
+    out="$(run_built_tool "$new_subsystem_bin" \
+      "${entry%%:*}" --lang "${entry#*:}")" ||
       { printf '%s\n' "$out"; return 1; }
     sed -n 's|^wrote ||p' <<< "$out" >> "$copy.examples.out"
   done
@@ -451,7 +565,9 @@ examples_match() {
   wrote="$(sort -u "$copy.examples.out")"
   while IFS= read -r path; do
     for excluded in "${example_exclusions[@]}"; do
-      [ "$path" = "$excluded" ] && continue 2
+      if [ "$path" = "$excluded" ]; then
+        continue 2
+      fi
     done
     if [ ! -f "$fixture/$path" ]; then
       echo "examples/robot_repo/$path: new_subsystem writes it, the fixture lacks it"
@@ -462,18 +578,24 @@ examples_match() {
     fi
   done <<< "$wrote"
   for excluded in "${example_exclusions[@]}"; do
-    grep -qxF "$excluded" <<< "$wrote" && continue
+    if grep -qxF "$excluded" <<< "$wrote"; then
+      continue
+    fi
     echo "example_exclusions: new_subsystem no longer writes $excluded; drop it"
     drift+=("$excluded")
   done
   for entry in "${examples[@]}"; do
     while IFS= read -r path; do
-      grep -qxF "$path" <<< "$wrote" && continue
+      if grep -qxF "$path" <<< "$wrote"; then
+        continue
+      fi
       echo "examples/robot_repo/$path: new_subsystem no longer writes it"
       drift+=("$path")
     done < <(cd "$fixture" && find "${entry%%:*}" -type f | sort)
   done
-  [ "${#drift[@]}" = 0 ] && return 0
+  if [ "${#drift[@]}" = 0 ]; then
+    return 0
+  fi
   printf 'examples/robot_repo drifts from new_subsystem in %s:\n' \
     "${#drift[@]} file(s)" >&2
   printf '  examples/robot_repo/%s\n' "${drift[@]}" >&2
@@ -489,17 +611,17 @@ examples_match() {
 # tar or cp flag differs between GNU and BSD hosts, and the files are
 # writable whatever the checkout's modes (tools/prepush.sh's is read-only).
 copy_talos() {
-  local index="$in_tree.index" status
+  local index="$in_tree.index" status=0
   if [ -e "$in_tree" ]; then
-    chmod -R u+w "$in_tree" 2>/dev/null
+    chmod -R u+w "$in_tree" 2>/dev/null || true
     rm -rf "$in_tree" || return 1
   fi
   mkdir -p "$in_tree" &&
     cp "$(git -C "$talos" rev-parse --path-format=absolute --git-path index)" \
       "$index" || return 1
   (cd "$talos" && GIT_INDEX_FILE="$index" git add -u &&
-    GIT_INDEX_FILE="$index" git checkout-index -a --prefix="$in_tree/")
-  status=$?
+    GIT_INDEX_FILE="$index" git checkout-index -a --prefix="$in_tree/") ||
+    status=$?
   rm -f "$index"
   return "$status"
 }
@@ -507,6 +629,9 @@ copy_talos() {
 reset_copy
 phase "examples: remove roller and gate" remove_examples
 bazel_started=1
+phase "examples: build @talos//tools:new_subsystem once" \
+  build_tool_to "@talos//tools:new_subsystem" "$copy.new_subsystem.bin"
+new_subsystem_bin="$(cat "$copy.new_subsystem.bin")"
 phase "examples: scaffold roller (cpp) and gate (py)" scaffold_examples
 phase "examples: what new_subsystem wrote is the fixture's" examples_match
 if [ "$examples_only" = 1 ]; then
@@ -529,7 +654,7 @@ phase "in_tree: bazel test //$in_tree_robot/..." \
 # commit would hold it.
 phase "in_tree: tools/trace.py --check" sh -c \
   'git init -q && git add -A && "${TALOS_PYTHON:-python3}" tools/trace.py --check'
-(cd "$in_tree" && bazel shutdown >/dev/null 2>&1)
+(cd "$in_tree" && bazel shutdown >/dev/null 2>&1) || true
 here="$copy"
 
 for variant in plain coverage new_robot; do
