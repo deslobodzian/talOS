@@ -378,12 +378,12 @@ static_assert(kMaxStateSize == 1427, "Update tools/data_flow_sizes_test.cc");
 // assumptions cross the RoboRIO/companion boundary.
 std::size_t Encode(const Command&, std::span<uint8_t>);
 // Applies ReplaceNonFinite (gateway.h) to a copy of the State before encoding
-// for the wire so no non-finite value can reach the wire or fail tenths
-// encoding, even if a caller did not sanitize beforehand. Produces the exact
-// raw wire bytes for every finite State. Returns 0 only for structural errors
-// (out-of-range counts or enums, or a too-small buffer), never for a
-// non-finite measurement.
+// so no non-finite value can reach the wire. Returns 0 only for structural
+// errors (out-of-range counts/enums or too-small buffer).
 std::size_t Encode(const State&, std::span<uint8_t>);
+// Encodes an already-sanitized State (e.g. Gateway::snapshot()) without
+// copying or re-running ReplaceNonFinite; returns 0 if any float is non-finite.
+std::size_t EncodeSanitized(const State&, std::span<uint8_t>);
 bool Decode(std::span<const uint8_t>, Command&);
 bool Decode(std::span<const uint8_t>, State&);
 

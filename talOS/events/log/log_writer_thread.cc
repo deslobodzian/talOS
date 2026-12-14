@@ -114,6 +114,11 @@ void LogWriter::State::write_chunk(Chunk& chunk) noexcept {
     sink.rotate_to(chunk.segment);
     if (sink.failed()) return;
   }
+  if (chunk.sealed < size) {
+    SealChunkRecords(std::span<std::byte>{chunk.data.data() + chunk.sealed,
+                                          size - chunk.sealed});
+    chunk.sealed = size;
+  }
 
   chunk.written +=
       sink.write_bytes(chunk.data.data() + chunk.written, size - chunk.written);
@@ -199,13 +204,21 @@ void LogWriter::State::start_writer() {
 
         if (submitted) {
           chunk->committed.store(0, std::memory_order_relaxed);
+          chunk->sealed = 0;
           chunk->written = 0;
           raw->completed.store(next + 1, std::memory_order_release);
           raw->chunk_ready.notify_all();
         }
         if (sync_due && !raw->stopping.load(std::memory_order_acquire) &&
             !raw->flushing.load(std::memory_order_acquire)) {
+          // Release `mutex` across blocking fsync; `periodic_syncing` keeps
+          // drain()'s durable sync serialized with this call.
+          raw->periodic_syncing = true;
+          lock.unlock();
           raw->sync(/*durable=*/false);
+          lock.lock();
+          raw->periodic_syncing = false;
+          raw->chunk_ready.notify_all();
         }
         continue;
       }

@@ -279,12 +279,19 @@ class Endpoint {
     }
     auto state = gateway_.snapshot();
     state.clock_probe_time_us = clock_probe_time_us;
-    const auto size = Encode(state, buffer_);
+    // Gateway::snapshot() already ran ReplaceNonFinite; encode directly into
+    // the UDP peer's TX payload buffer to skip a second State copy/pass and
+    // payload memcpy.
+    uint8_t* payload = peer_.MutablePayloadBuffer(kMaxStateSize);
+    const auto size =
+        payload != nullptr
+            ? EncodeSanitized(state, std::span<uint8_t>{payload, kMaxStateSize})
+            : std::size_t{0};
     if (size == 0) {
       return Worse(ack_status, protocol::UdpStatus::kInvalidArgument);
     }
     return Worse(
-        Send(protocol::FrameType::kHardwareState, now_us, buffer_.data(), size),
+        SendBuffered(protocol::FrameType::kHardwareState, now_us, size),
         ack_status);
   }
   const PeerContact& peer_contact() const { return contact_; }
@@ -300,10 +307,9 @@ class Endpoint {
   }
 
  private:
-  // The UDP peer assigns outgoing sequences; ACK is a frame type, so every
-  // frame goes out with no header flags.
-  protocol::UdpStatus Send(protocol::FrameType type, uint64_t now_us,
-                           const void* payload, std::size_t payload_size) {
+  // Returns a short-circuit status when outbound sends are disabled or the
+  // test seam injects an error; nullopt when the send should proceed.
+  std::optional<protocol::UdpStatus> CheckSendGate(protocol::FrameType type) {
     if (!send_enabled_) return protocol::UdpStatus::kOk;
     if (send_error_seam_ != nullptr) {
       const int err = send_error_seam_(type);
@@ -315,12 +321,27 @@ class Endpoint {
         return protocol::UdpStatus::kSocketError;
       }
     }
-    const auto status = peer_.SendFrame(type, protocol::kFlagNone, now_us,
-                                        payload, payload_size);
+    return std::nullopt;
+  }
+  protocol::UdpStatus FinishSend(protocol::UdpStatus status) {
     if (status == protocol::UdpStatus::kSocketError) {
       last_send_error_ = peer_.stats().last_send_error;
     }
     return status;
+  }
+  // The UDP peer assigns outgoing sequences; ACK is a frame type, so every
+  // frame goes out with no header flags.
+  protocol::UdpStatus Send(protocol::FrameType type, uint64_t now_us,
+                           const void* payload, std::size_t payload_size) {
+    if (const auto gated = CheckSendGate(type)) return *gated;
+    return FinishSend(peer_.SendFrame(type, protocol::kFlagNone, now_us,
+                                      payload, payload_size));
+  }
+  protocol::UdpStatus SendBuffered(protocol::FrameType type, uint64_t now_us,
+                                   std::size_t payload_size) {
+    if (const auto gated = CheckSendGate(type)) return *gated;
+    return FinishSend(peer_.SendBufferedFrame(type, protocol::kFlagNone, now_us,
+                                              payload_size));
   }
   // `kSocketError` wins over any other status (so a broken socket is never
   // masked behind `kWouldBlock`); otherwise `first` unless it succeeded, then
@@ -368,6 +389,5 @@ class Endpoint {
   std::array<uint8_t, 128> ack_bytes_{};
   std::size_t ack_size_{0};
   std::function<void(const Config&)> on_configured_;
-  std::array<uint8_t, protocol::kMaxPayloadSize> buffer_{};
 };
 }  // namespace talos::hardware

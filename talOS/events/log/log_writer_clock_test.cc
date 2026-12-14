@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <future>
@@ -1001,6 +1002,116 @@ TEST(LogBackgroundWriter, DispatchNeverBlocksWhenWriteStallsPastWriteInterval) {
   const ReadBack back = ReadAll(path, false);
   EXPECT_EQ(back.gaps, 1u);
   EXPECT_TRUE(back.damage.clean());
+  ::unlink(path.c_str());
+}
+
+// REQ-RT-11, REQ-OPS-12: periodic sync(false) runs with mutex released so the
+// producer never blocks while fsync is in flight, yet drain()'s durable sync
+// waits for an in-flight periodic sync to finish rather than racing it.
+TEST(LogBackgroundWriter, PeriodicSyncReleasesMutexAndSerializesWithFlush) {
+  const std::string path = TempPath("periodic_sync_unlocked");
+  ManualLogClock clock;
+  std::mutex gate_mutex;
+  std::condition_variable gate_cv;
+  bool in_periodic_sync = false;
+  bool flush_entered = false;
+  bool release_periodic_sync = false;
+  std::atomic<bool> overlap_detected{false};
+  std::atomic<bool> periodic_active{false};
+  std::atomic<int> durable_calls{0};
+
+  {
+    LogWriter::Options options{4096, 4, /*background=*/true};
+    options.sync_interval = kSyncInterval;
+    options.write_interval = kWriteInterval;
+    options.clock = &clock;
+    options.before_flush_wait = [&] {
+      {
+        std::lock_guard lock{gate_mutex};
+        flush_entered = true;
+      }
+      gate_cv.notify_all();
+    };
+    options.sink_ops.periodic_sync = [&](int fd) {
+      periodic_active.store(true, std::memory_order_release);
+      {
+        std::unique_lock lock{gate_mutex};
+        in_periodic_sync = true;
+        gate_cv.notify_all();
+        gate_cv.wait(lock, [&] { return release_periodic_sync; });
+      }
+      const int rc = ::fsync(fd);
+      periodic_active.store(false, std::memory_order_release);
+      return rc;
+    };
+    options.sink_ops.durable_sync = [&](int fd) {
+      if (periodic_active.load(std::memory_order_acquire)) {
+        overlap_detected.store(true, std::memory_order_release);
+      }
+      durable_calls.fetch_add(1, std::memory_order_relaxed);
+      return ::fsync(fd);
+    };
+
+    LogWriter writer{path, "periodic_unlocked", std::move(options)};
+    struct ReleaseOnExit {
+      std::mutex& m;
+      std::condition_variable& cv;
+      bool& release;
+      ~ReleaseOnExit() {
+        {
+          std::lock_guard lock{m};
+          release = true;
+        }
+        cv.notify_all();
+      }
+    } release_guard{gate_mutex, gate_cv, release_periodic_sync};
+
+    writer.start({}, {});
+    ASSERT_TRUE(clock.await_asleep(0));
+
+    // Trigger periodic sync and wait until the writer thread is parked inside
+    // periodic_sync (outside LogWriter::State::mutex).
+    clock.advance(kSyncInterval);
+    {
+      std::unique_lock lock{gate_mutex};
+      ASSERT_TRUE(gate_cv.wait_for(lock, std::chrono::seconds{10},
+                                   [&] { return in_periodic_sync; }));
+    }
+
+    // Producer dispatch succeeds immediately while periodic_sync is blocked.
+    Context ctx{};
+    ctx.kind = EventKind::MESSAGE;
+    ctx.dispatch_index = 1;
+    ctx.now = MonotonicTime::from_nanos(1000);
+    writer.dispatch(ctx, MakePayload(32, 1));
+    EXPECT_FALSE(writer.losing());
+
+    // Start flush() on a helper thread while periodic_sync is still blocked;
+    // drain() must wait for periodic_sync to finish before durable_sync runs.
+    std::atomic<bool> flush_done{false};
+    std::thread flusher{[&] {
+      writer.flush();
+      flush_done.store(true, std::memory_order_release);
+    }};
+
+    {
+      std::unique_lock lock{gate_mutex};
+      ASSERT_TRUE(gate_cv.wait_for(lock, std::chrono::seconds{10},
+                                   [&] { return flush_entered; }));
+      release_periodic_sync = true;
+    }
+    gate_cv.notify_all();
+    flusher.join();
+    EXPECT_TRUE(flush_done.load(std::memory_order_acquire));
+    EXPECT_FALSE(overlap_detected.load(std::memory_order_acquire));
+    EXPECT_GE(durable_calls.load(std::memory_order_relaxed), 1);
+    EXPECT_FALSE(writer.failed()) << writer.error();
+  }
+
+  const ReadBack back = ReadAll(path, false);
+  EXPECT_TRUE(back.damage.clean());
+  ASSERT_EQ(back.records.size(), 1u);
+  EXPECT_EQ(back.records[0].header.dispatch_index, 1u);
   ::unlink(path.c_str());
 }
 

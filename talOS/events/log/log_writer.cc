@@ -115,6 +115,7 @@ void LogWriter::State::discard_buffered() noexcept {
   for (Chunk& chunk : pool) {
     chunk.used = 0;
     chunk.committed.store(0, std::memory_order_relaxed);
+    chunk.sealed = 0;
     chunk.written = 0;
     chunk.segment = 0;
   }
@@ -142,12 +143,14 @@ void LogWriter::State::submit_active() noexcept {
           pre_start_sync.end(), chunk->data.begin(),
           chunk->data.begin() + static_cast<std::ptrdiff_t>(chunk->used));
       chunk->used = 0;
+      chunk->sealed = 0;
       chunk->written = 0;
       active = chunk;
       return;
     }
     write_chunk(*chunk);
     chunk->used = 0;
+    chunk->sealed = 0;
     chunk->written = 0;
     active = chunk;
     return;
@@ -281,7 +284,7 @@ void LogWriter::State::append(RecordHeader header,
       gaps.lose(header, payload_bytes);
       return;
     }
-    payload = SealRecord(header, payload);
+    payload = PrepareRecord(header, payload);
     const std::size_t record_total = sizeof(RecordHeader) + payload.size();
     const std::size_t chunk_cap = pool.front().data.size();
     if (record_total > chunk_cap) {
@@ -372,7 +375,7 @@ void LogWriter::State::append(RecordHeader header,
     }
     gaps.close();
   } else {
-    payload = SealRecord(header, payload);
+    payload = PrepareRecord(header, payload);
   }
 
   const Take taken = take(header, payload);
@@ -411,7 +414,7 @@ bool LogWriter::State::close_at_stop() noexcept {
       wait_written();
       pending = false;
     }
-    if (open() && take(*exit, SealRecord(*exit, {})) == Take::kTaken) {
+    if (open() && take(*exit, PrepareRecord(*exit, {})) == Take::kTaken) {
       gaps.note_accepted(exit->dispatch_index);
       pending = true;
     }
@@ -467,9 +470,11 @@ void LogWriter::State::drain() noexcept {
   // Not started: nothing was handed over and no file exists.
   if (!writer.joinable()) return;
 
-  // All submitted chunks have reached the descriptor; serialize the sync with
-  // the worker's periodic one, which also runs under this mutex.
-  std::lock_guard lock{mutex};
+  // All submitted chunks have reached the descriptor; wait for any in-flight
+  // periodic sync (which runs with `mutex` released) to finish before running
+  // the durable sync.
+  std::unique_lock lock{mutex};
+  chunk_ready.wait(lock, [this] { return !periodic_syncing; });
   sync(/*durable=*/true);
 }
 
@@ -652,6 +657,7 @@ void LogWriter::start(const Manifest& manifest, MonotonicTime start_time) {
   state.sink.write_prefix_sync();
   state.started = true;
   if (!state.pre_start_sync.empty()) {
+    SealChunkRecords(state.pre_start_sync);
     state.sink.write_bytes(state.pre_start_sync.data(),
                            state.pre_start_sync.size());
     state.pre_start_sync.clear();

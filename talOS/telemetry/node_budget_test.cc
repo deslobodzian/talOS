@@ -781,5 +781,57 @@ TEST(TelemetryTest, EnvelopeChannelsEnforcesMaxTopicChannels) {
                std::invalid_argument);
 }
 
+// REQ-OPS-22, REQ-CONTRACT-28: cached dictionary page resends on ticks 100 and
+// 200 verify as valid TLM3 FlatBuffers and match a fresh EncodeDictionaryPages
+// call bit-for-bit (including stream_id, sequence_id, and timestamp_ns).
+TEST(TelemetryTest, CachedDictionaryResendsMatchFreshEncodeBitForBit) {
+  CollectingHarness<MultiPageSourceNode> harness{
+      TelemetryToml({.subsystems = {Sub("budget", "//budget:node")}}), "budget",
+      "//budget:node"};
+  const Telemetry& telemetry = *harness.telemetry;
+  const auto& collected = harness.collected;
+  const PageBudget budget = MeasurePages(telemetry.dictionary());
+  ASSERT_GE(budget.dictionary_pages, 2u);
+
+  for (const std::uint64_t target_tick :
+       {std::uint64_t{100}, std::uint64_t{200}}) {
+    SCOPED_TRACE("tick " + std::to_string(target_tick));
+    harness.run_until_ns(static_cast<std::int64_t>(target_tick * 10'000'000LL));
+    const std::size_t before = collected.size();
+    harness.run_until_ns(
+        static_cast<std::int64_t>((target_tick + 1) * 10'000'000LL));
+    ASSERT_EQ(collected.size() - before,
+              budget.dictionary_pages + budget.value_pages);
+
+    const Frame* first_frame = collected[before].get();
+    ASSERT_NE(first_frame, nullptr);
+    const PageHeader expected_header{
+        .stream_id = telemetry.stream_id(),
+        .sequence_id = target_tick,
+        .timestamp_ns = first_frame->timestamp_ns(),
+        .dictionary_id = telemetry.dictionary_id(),
+        .channel_count =
+            static_cast<std::uint32_t>(telemetry.dictionary().size())};
+    ASSERT_GT(expected_header.timestamp_ns, 0u);
+
+    std::vector<std::vector<std::byte>> fresh_pages;
+    flatbuffers::FlatBufferBuilder builder{4096};
+    EncodeDictionaryPages(builder, expected_header, telemetry.dictionary(),
+                          [&](std::span<const std::uint8_t> page) {
+                            const auto b = std::as_bytes(page);
+                            fresh_pages.emplace_back(b.begin(), b.end());
+                          });
+    ASSERT_EQ(fresh_pages.size(), budget.dictionary_pages);
+
+    for (std::size_t i = 0; i < budget.dictionary_pages; ++i) {
+      const auto& actual = collected[before + i].bytes;
+      flatbuffers::Verifier verifier{
+          reinterpret_cast<const std::uint8_t*>(actual.data()), actual.size()};
+      EXPECT_TRUE(Talos::Telemetry::VerifySizePrefixedFrameBuffer(verifier));
+      EXPECT_EQ(actual, fresh_pages[i]) << "page " << i;
+    }
+  }
+}
+
 }  // namespace
 }  // namespace talos::telemetry

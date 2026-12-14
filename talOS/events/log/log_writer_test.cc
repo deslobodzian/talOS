@@ -942,5 +942,104 @@ TEST_F(LogBackgroundWriter, WriterLeavesTheRealtimePolicyOfItsCreator) {
 }
 #endif
 
+// REQ-RT-11, REQ-CONTRACT-20: DEFAULT_CHUNK_COUNT is 8 (2 MiB pool), and
+// deferred background CRC-32 sealing (PrepareRecord + SealChunkRecords)
+// produces bit-identical on-disk bytes to synchronous SealRecord across
+// word-boundary trailing-zero payloads and pre-start records.
+TEST_F(LogBackgroundWriter, DeferredSealingMatchesSyncAndDefaultPoolIsEight) {
+  EXPECT_EQ(DEFAULT_CHUNK_COUNT, 8u);
+
+  // Verify word-wide TrimmedPayloadBytes + PrepareRecord + SealChunkRecords
+  // matches SealRecord across 0..64 B payloads with varied trailing zeros.
+  for (const std::size_t len :
+       {std::size_t{0}, std::size_t{1}, std::size_t{7}, std::size_t{8},
+        std::size_t{9}, std::size_t{15}, std::size_t{16}, std::size_t{17},
+        std::size_t{64}}) {
+    for (const std::size_t non_zero :
+         {std::size_t{0}, std::size_t{1}, len / 2, len}) {
+      std::vector<std::byte> payload(len, std::byte{0});
+      for (std::size_t i = 0; i < non_zero; ++i) {
+        payload[i] = static_cast<std::byte>((i % 251) + 1);
+      }
+      RecordHeader direct_hdr{};
+      direct_hdr.kind = static_cast<std::uint16_t>(EventKind::MESSAGE);
+      direct_hdr.dispatch_index = len * 100 + non_zero;
+      const auto direct_stored = SealRecord(direct_hdr, payload);
+
+      RecordHeader deferred_hdr{};
+      deferred_hdr.kind = static_cast<std::uint16_t>(EventKind::MESSAGE);
+      deferred_hdr.dispatch_index = len * 100 + non_zero;
+      const auto deferred_stored = PrepareRecord(deferred_hdr, payload);
+      ASSERT_EQ(deferred_stored.size(), direct_stored.size());
+      EXPECT_EQ(deferred_hdr.crc32, 0u);
+
+      std::vector<std::byte> chunk(sizeof(RecordHeader) +
+                                   deferred_stored.size());
+      std::memcpy(chunk.data(), &deferred_hdr, sizeof(RecordHeader));
+      if (!deferred_stored.empty()) {
+        std::memcpy(chunk.data() + sizeof(RecordHeader), deferred_stored.data(),
+                    deferred_stored.size());
+      }
+      SealChunkRecords(chunk);
+      RecordHeader sealed_hdr{};
+      std::memcpy(&sealed_hdr, chunk.data(), sizeof(RecordHeader));
+      EXPECT_EQ(sealed_hdr.magic, direct_hdr.magic);
+      EXPECT_EQ(sealed_hdr.payload_bytes, direct_hdr.payload_bytes);
+      EXPECT_EQ(sealed_hdr.stored_bytes, direct_hdr.stored_bytes);
+      EXPECT_EQ(sealed_hdr.crc32, direct_hdr.crc32);
+    }
+  }
+
+  // Background and synchronous writers produce bit-identical record bytes,
+  // including pre-start records and trailing-zero-trimmed payloads.
+  const std::string sync_path = Path("deferred_seal_sync");
+  const std::string bg_path = Path("deferred_seal_bg");
+  const auto write_run = [](const std::string& path, bool background) {
+    LogWriter writer{path, "seal_parity",
+                     LogWriter::Options{512, 64, background}};
+    // Pre-start record exercises pre_start_sync sealing in sync mode.
+    Context pre{};
+    pre.kind = EventKind::SEND;
+    pre.dispatch_index = 0;
+    pre.now = MonotonicTime::from_nanos(50);
+    std::vector<std::byte> pre_payload(48, std::byte{0});
+    pre_payload[0] = std::byte{0x42};
+    pre_payload[11] = std::byte{0x7E};
+    writer.send(pre, 1, pre_payload, 0, 1);
+
+    writer.start({}, MonotonicTime::from_nanos(100));
+    for (std::uint64_t i = 1; i <= 20; ++i) {
+      Context ctx{};
+      ctx.kind = EventKind::MESSAGE;
+      ctx.source_id = 1;
+      ctx.dispatch_index = i;
+      ctx.event_time =
+          MonotonicTime::from_nanos(static_cast<std::int64_t>(i) * 1000);
+      ctx.now =
+          MonotonicTime::from_nanos(static_cast<std::int64_t>(i) * 1000 + 5);
+      std::vector<std::byte> payload(64, std::byte{0});
+      if (i % 3 != 0) {
+        payload[0] = static_cast<std::byte>(i);
+        payload[i % 32] = static_cast<std::byte>(i + 1);
+      }
+      writer.dispatch(ctx, payload);
+    }
+    Context exit_ctx{};
+    exit_ctx.kind = EventKind::EXIT;
+    exit_ctx.dispatch_index = 21;
+    exit_ctx.now = MonotonicTime::from_nanos(25'000);
+    writer.finish(exit_ctx);
+    writer.flush();
+    EXPECT_EQ(writer.gaps(), 0u);
+    EXPECT_FALSE(writer.failed()) << writer.error();
+  };
+  write_run(sync_path, false);
+  write_run(bg_path, true);
+  EXPECT_EQ(RecordBytes(bg_path), RecordBytes(sync_path));
+  const ReadBack back = ReadAll(bg_path, false);
+  EXPECT_TRUE(back.damage.clean());
+  EXPECT_EQ(back.records.size(), 22u);
+}
+
 }  // namespace
 }  // namespace talos::event::log

@@ -52,6 +52,7 @@ struct LogWriter::Chunk {
   std::vector<std::byte> data;
   std::size_t used{0};
   std::atomic<std::size_t> committed{0};
+  std::size_t sealed{0};   // Consumer only: bytes whose CRC-32 is populated.
   std::size_t written{0};  // Consumer only.
   // The log segment its records belong to. Set by the producer when it takes
   // the chunk, before any record is committed to it.
@@ -68,8 +69,9 @@ struct LogWriter::State {
   enum class Take { kTaken, kPoolFull, kTooLarge, kStopped };
 
   void append(RecordHeader header, std::span<const std::byte> payload) noexcept;
-  // Copies a sealed record into the active chunk, rotating the segment or
-  // handing the chunk over as needed. kStopped: the byte cap ended capture.
+  // Copies a prepared or sealed record into the active chunk, rotating the
+  // segment or handing the chunk over as needed. kStopped: the byte cap ended
+  // capture.
   Take take(const RecordHeader& header,
             std::span<const std::byte> stored) noexcept;
   bool room_to_resume() const noexcept;
@@ -152,6 +154,10 @@ struct LogWriter::State {
   // Under `mutex`: the writer thread has finished open_file(), so drain()
   // syncs the file it made, not one still being created.
   bool file_ready{false};
+  // Under `mutex`: true while the writer thread is running periodic
+  // sync(/*durable=*/false) with `mutex` released; drain() waits on
+  // `chunk_ready` before calling sync(/*durable=*/true).
+  bool periodic_syncing{false};
   std::thread writer;
   std::atomic<bool> stopping{false};
   std::atomic<bool> flushing{false};

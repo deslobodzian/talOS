@@ -19,9 +19,26 @@ namespace {
 constexpr uint32_t kWireUnknownAgeUs = 0xFFFFFFu;
 constexpr uint32_t kWireMaxFiniteAgeUs = 0xFFFFFEu;
 
+template <bool CheckFinite>
 struct Writer : driver_station::LittleEndianWriter {
-  void Real(double x) { Int(std::bit_cast<uint64_t>(x), 8); }
-  void Float(float x) { Int(std::bit_cast<uint32_t>(x), 4); }
+  void Real(double x) {
+    if constexpr (CheckFinite) {
+      if (!std::isfinite(x)) {
+        ok = false;
+        return;
+      }
+    }
+    Int(std::bit_cast<uint64_t>(x), 8);
+  }
+  void Float(float x) {
+    if constexpr (CheckFinite) {
+      if (!std::isfinite(x)) {
+        ok = false;
+        return;
+      }
+    }
+    Int(std::bit_cast<uint32_t>(x), 4);
+  }
   void RealFloat(double x) { Float(static_cast<float>(x)); }
   void AgeUs(uint32_t age_us) {
     const uint32_t wire = age_us == std::numeric_limits<uint32_t>::max()
@@ -86,8 +103,9 @@ bool LedRequestCanonical(const LedRequest& l) {
   return std::isfinite(l.rate_hz) && l.rate_hz >= 0.0f;
 }
 
+template <typename WriterT>
 struct EncodeVisitor {
-  Writer& w;
+  WriterT& w;
   bool Ok() const noexcept { return w.ok; }
   void U8(uint8_t v) { w.Int(v, 1); }
   void U8Max(uint8_t v, uint8_t /*max_val*/) { w.Int(v, 1); }
@@ -363,6 +381,25 @@ void VisitState(Visitor& v, StateRef& s) {
   v.U32(s.counters.apply_failure_count);
   v.U32(s.counters.device_reset_count);
 }
+template <bool CheckFinite>
+std::size_t EncodeStateWith(const State& s, std::span<uint8_t> data) {
+  if (s.motor_count > kMaxMotors || s.sensor_count > kMaxSensors ||
+      s.digital_input_count > kMaxDigitalInputs ||
+      s.digital_output_count > kMaxDigitalOutputs ||
+      s.analog_input_count > kMaxAnalogInputs ||
+      s.encoder_count > kMaxEncoders || s.pwm_output_count > kMaxPwmOutputs ||
+      s.led_count > kMaxLeds || s.build.program > kLastGatewayProgram ||
+      s.health.can_bus_count > kMaxCanBuses ||
+      s.health.can_bus_index >=
+          std::max<std::size_t>(s.health.can_bus_count, 1) ||
+      s.health.can_bus.read_state > kLastCanBusReadState) {
+    return 0;
+  }
+  Writer<CheckFinite> w{{data}};
+  EncodeVisitor<Writer<CheckFinite>> visitor{w};
+  VisitState(visitor, s);
+  return w.ok ? w.pos : 0;
+}
 }  // namespace
 std::size_t Encode(const Command& c, std::span<uint8_t> data) {
   if (c.count > kMaxMotors || c.digital_output_count > kMaxDigitalOutputs ||
@@ -391,8 +428,8 @@ std::size_t Encode(const Command& c, std::span<uint8_t> data) {
       return 0;
     }
   }
-  Writer w{{data}};
-  EncodeVisitor visitor{w};
+  Writer<false> w{{data}};
+  EncodeVisitor<Writer<false>> visitor{w};
   VisitCommand(visitor, c);
   return w.ok ? w.pos : 0;
 }
@@ -407,28 +444,16 @@ bool Decode(std::span<const uint8_t> data, Command& out) {
 }
 namespace detail {
 std::size_t EncodeUnsanitizedState(const State& s, std::span<uint8_t> data) {
-  if (s.motor_count > kMaxMotors || s.sensor_count > kMaxSensors ||
-      s.digital_input_count > kMaxDigitalInputs ||
-      s.digital_output_count > kMaxDigitalOutputs ||
-      s.analog_input_count > kMaxAnalogInputs ||
-      s.encoder_count > kMaxEncoders || s.pwm_output_count > kMaxPwmOutputs ||
-      s.led_count > kMaxLeds || s.build.program > kLastGatewayProgram ||
-      s.health.can_bus_count > kMaxCanBuses ||
-      s.health.can_bus_index >=
-          std::max<std::size_t>(s.health.can_bus_count, 1) ||
-      s.health.can_bus.read_state > kLastCanBusReadState) {
-    return 0;
-  }
-  Writer w{{data}};
-  EncodeVisitor visitor{w};
-  VisitState(visitor, s);
-  return w.ok ? w.pos : 0;
+  return EncodeStateWith<false>(s, data);
 }
 }  // namespace detail
+std::size_t EncodeSanitized(const State& s, std::span<uint8_t> data) {
+  return EncodeStateWith<true>(s, data);
+}
 std::size_t Encode(const State& s, std::span<uint8_t> data) {
   State sanitized = s;
   ReplaceNonFinite(sanitized);
-  return detail::EncodeUnsanitizedState(sanitized, data);
+  return EncodeSanitized(sanitized, data);
 }
 bool Decode(std::span<const uint8_t> data, State& out) {
   State s{};

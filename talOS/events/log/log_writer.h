@@ -85,7 +85,7 @@ namespace talos::event::log {
 // EIO must not bring down a control loop that is otherwise healthy. Such
 // failures are sticky and surfaced through failed()/error() instead.
 inline constexpr std::size_t DEFAULT_CHUNK_BYTES = 256u << 10;
-inline constexpr std::size_t DEFAULT_CHUNK_COUNT = 4;
+inline constexpr std::size_t DEFAULT_CHUNK_COUNT = 8;
 
 // Tests only (LogWriterOptions::clock): the background writer's time and its
 // sleeps, driven by a test, so write_interval and sync_interval pass when the

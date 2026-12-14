@@ -9,6 +9,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -34,6 +35,58 @@ namespace {
 constexpr std::int64_t kDefaultStaleTimeoutUs = 100'000;
 constexpr std::size_t kInitialBuilderBytes = 2048;
 constexpr std::uint64_t kDictionaryResendIntervalTicks = 100;
+// Distinct non-zero sentinels ensure FlatBufferBuilder allocates table slots
+// for all three header scalars when building cached dictionary page templates
+// and verify each discovered byte offset matches its expected field.
+constexpr std::uint64_t kCacheStreamSentinel = 0x1122334455667788ull;
+constexpr std::uint64_t kCacheSequenceSentinel = 0x2233445566778899ull;
+constexpr std::uint64_t kCacheTimestampSentinel = 0x33445566778899AAull;
+
+std::optional<std::size_t> FindRootScalarU64Offset(
+    std::span<const std::uint8_t> buf, flatbuffers::voffset_t vtable_field,
+    std::uint64_t expected_sentinel) {
+  constexpr std::size_t kPrefixBytes = sizeof(flatbuffers::uoffset_t);
+  if (buf.size() < kPrefixBytes + sizeof(flatbuffers::uoffset_t)) {
+    return std::nullopt;
+  }
+  const auto root_rel = flatbuffers::ReadScalar<flatbuffers::uoffset_t>(
+      buf.data() + kPrefixBytes);
+  if (root_rel > buf.size() - kPrefixBytes) return std::nullopt;
+  const std::size_t table_pos = kPrefixBytes + root_rel;
+  if (sizeof(flatbuffers::soffset_t) > buf.size() - table_pos) {
+    return std::nullopt;
+  }
+  const auto vtable_rel =
+      flatbuffers::ReadScalar<flatbuffers::soffset_t>(buf.data() + table_pos);
+  const std::int64_t vtable_pos_signed =
+      static_cast<std::int64_t>(table_pos) - vtable_rel;
+  if (vtable_pos_signed < static_cast<std::int64_t>(kPrefixBytes)) {
+    return std::nullopt;
+  }
+  const auto vtable_pos = static_cast<std::size_t>(vtable_pos_signed);
+  if (vtable_pos > buf.size() ||
+      sizeof(flatbuffers::voffset_t) > buf.size() - vtable_pos) {
+    return std::nullopt;
+  }
+  const auto vtable_size =
+      flatbuffers::ReadScalar<flatbuffers::voffset_t>(buf.data() + vtable_pos);
+  if (vtable_field >= vtable_size ||
+      vtable_field > buf.size() - vtable_pos - sizeof(flatbuffers::voffset_t)) {
+    return std::nullopt;
+  }
+  const auto field_rel = flatbuffers::ReadScalar<flatbuffers::voffset_t>(
+      buf.data() + vtable_pos + vtable_field);
+  if (field_rel == 0 || field_rel > buf.size() - table_pos) {
+    return std::nullopt;
+  }
+  const std::size_t field_pos = table_pos + field_rel;
+  if (sizeof(std::uint64_t) > buf.size() - field_pos) return std::nullopt;
+  if (flatbuffers::ReadScalar<std::uint64_t>(buf.data() + field_pos) !=
+      expected_sentinel) {
+    return std::nullopt;
+  }
+  return field_pos;
+}
 
 // How long a topic whose writer stopped is still carried: at least 1 us,
 // since at zero or less no topic is ever fresh and the node publishes
@@ -418,6 +471,51 @@ struct Telemetry::Impl {
     observed_topics.push_back(std::move(topic));
   }
 
+  // Pre-encoded immutable dictionary page and byte offsets of the three
+  // per-tick header scalars patched in place on each resend.
+  struct CachedDictionaryPage {
+    std::vector<std::uint8_t> bytes;
+    std::size_t stream_id_offset{0};
+    std::size_t sequence_id_offset{0};
+    std::size_t timestamp_ns_offset{0};
+  };
+
+  void CacheDictionaryPages() {
+    cached_dictionary_pages.clear();
+    const PageHeader template_header{
+        .stream_id = kCacheStreamSentinel,
+        .sequence_id = kCacheSequenceSentinel,
+        .timestamp_ns = kCacheTimestampSentinel,
+        .dictionary_id = dictionary_id,
+        .channel_count = static_cast<std::uint32_t>(dictionary.size())};
+    bool ok = true;
+    EncodeDictionaryPages(
+        builder, dictionary_scratch, template_header, dictionary,
+        [&](std::span<const std::uint8_t> page) {
+          if (!ok) return;
+          const auto stream_off = FindRootScalarU64Offset(
+              page, Talos::Telemetry::Frame::VT_STREAM_ID,
+              kCacheStreamSentinel);
+          const auto seq_off = FindRootScalarU64Offset(
+              page, Talos::Telemetry::Frame::VT_SEQUENCE_ID,
+              kCacheSequenceSentinel);
+          const auto ts_off = FindRootScalarU64Offset(
+              page, Talos::Telemetry::Frame::VT_TIMESTAMP_NS,
+              kCacheTimestampSentinel);
+          if (!stream_off || !seq_off || !ts_off) {
+            ok = false;
+            return;
+          }
+          CachedDictionaryPage cached;
+          cached.bytes.assign(page.begin(), page.end());
+          cached.stream_id_offset = *stream_off;
+          cached.sequence_id_offset = *seq_off;
+          cached.timestamp_ns_offset = *ts_off;
+          cached_dictionary_pages.push_back(std::move(cached));
+        });
+    if (!ok) cached_dictionary_pages.clear();
+  }
+
   Node& node;
   Duration stale_after;
   std::vector<std::string> include_globs_;
@@ -427,6 +525,7 @@ struct Telemetry::Impl {
 
   std::vector<ChannelDef> dictionary;
   std::uint32_t dictionary_id{0};
+  std::vector<CachedDictionaryPage> cached_dictionary_pages;
   // This tick's carried channels and their raw samples, index-aligned.
   std::vector<std::uint32_t> tick_channels;
   std::vector<std::uint64_t> tick_values;
@@ -504,6 +603,7 @@ Telemetry::Telemetry(Node& node) {
   impl_->dictionary_scratch.labels.reserve(telemetry_wire::kMaxEnumLabels);
 
   ReportPages(FormatPageBudget(impl_->dictionary, graph != nullptr));
+  impl_->CacheDictionaryPages();
 }
 
 Telemetry::~Telemetry() = default;
@@ -613,9 +713,24 @@ void Telemetry::update() {
     s.studio.send(std::as_bytes(page));
   };
   // The dictionary on the first tick and every 100th, before its values.
+  // Tick 0 encodes directly so sequence_id == 0 matches the FlatBuffers
+  // default-omission layout checked by golden tests; resends (sequence > 0)
+  // patch the three header scalars in the cached immutable pages in place.
   if (s.sequence % kDictionaryResendIntervalTicks == 0) {
-    EncodeDictionaryPages(s.builder, s.dictionary_scratch, header, s.dictionary,
-                          send);
+    if (s.sequence > 0 && !s.cached_dictionary_pages.empty()) {
+      for (auto& page : s.cached_dictionary_pages) {
+        flatbuffers::WriteScalar<std::uint64_t>(
+            page.bytes.data() + page.stream_id_offset, header.stream_id);
+        flatbuffers::WriteScalar<std::uint64_t>(
+            page.bytes.data() + page.sequence_id_offset, header.sequence_id);
+        flatbuffers::WriteScalar<std::uint64_t>(
+            page.bytes.data() + page.timestamp_ns_offset, header.timestamp_ns);
+        send(page.bytes);
+      }
+    } else {
+      EncodeDictionaryPages(s.builder, s.dictionary_scratch, header,
+                            s.dictionary, send);
+    }
   }
   // A producer tick is a keyframe: a channel it does not carry is absent.
   // It cannot fail: every page is bounded (frames_test) and the dictionary

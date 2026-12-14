@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <limits>
@@ -404,6 +406,24 @@ Channel Unread(std::string name, ChannelKind kind, std::string unit = "",
   return channel;
 }
 
+std::uint16_t ReadU16Le(std::span<const std::uint8_t> bytes,
+                        std::size_t offset) noexcept {
+  constexpr unsigned kByteBits = 8;
+  return static_cast<std::uint16_t>(
+      static_cast<std::uint16_t>(bytes[offset]) |
+      (static_cast<std::uint16_t>(bytes[offset + 1]) << kByteBits));
+}
+
+std::uint32_t ReadU32Le(std::span<const std::uint8_t> bytes,
+                        std::size_t offset) noexcept {
+  constexpr unsigned kByteBits = 8;
+  std::uint32_t value = 0;
+  for (std::size_t i = 0; i < sizeof(std::uint32_t); ++i) {
+    value |= static_cast<std::uint32_t>(bytes[offset + i]) << (i * kByteBits);
+  }
+  return value;
+}
+
 }  // namespace
 
 AlertLevel AlertLevelOf(std::string_view field) {
@@ -586,11 +606,60 @@ bool ReadDriverStation(
   if (size > sizeof(hardware::Packet::data) || packet.size() - kData < size) {
     return false;
   }
+  // DriverStation wire layout (talOS/driver_station/driver_station.cc):
+  //   [0..23]  sample_time_us (u64), mode_since_us (u64), boot_id (u64)
+  //   [24..27] fms.flags (u32 LE)
+  //   [28]     fms.alliance (u8)
+  //   [29]     fms.station (u8)
+  //   [30]     fms.match_type (u8)
+  //   [31..32] fms.match_number (u16 LE)
+  //   [33]     fms.replay_number (u8)
+  //   [34..37] fms.match_time_s (f32 LE, finite)
+  //   [38..]   game_specific_message, event_name, 6 joysticks (skipped).
+  constexpr std::size_t kHeaderTimestampsBytes = 3 * sizeof(std::uint64_t);
+  constexpr std::size_t kFlagsOffsetBytes = kHeaderTimestampsBytes;
+  constexpr std::size_t kAllianceOffsetBytes =
+      kFlagsOffsetBytes + sizeof(std::uint32_t);
+  constexpr std::size_t kStationOffsetBytes = kAllianceOffsetBytes + 1;
+  constexpr std::size_t kMatchTypeOffsetBytes = kStationOffsetBytes + 1;
+  constexpr std::size_t kMatchNumberOffsetBytes = kMatchTypeOffsetBytes + 1;
+  constexpr std::size_t kReplayNumberOffsetBytes =
+      kMatchNumberOffsetBytes + sizeof(std::uint16_t);
+  constexpr std::size_t kMatchTimeOffsetBytes = kReplayNumberOffsetBytes + 1;
+  constexpr std::size_t kFmsStringsOffsetBytes =
+      kMatchTimeOffsetBytes + sizeof(float);
+  static_assert(kFmsStringsOffsetBytes + 2 == driver_station::kFixedEncodedSize,
+                "DriverStation FMS header offsets drifted from wire layout");
+  constexpr std::size_t kMinEncodedBytes =
+      driver_station::kFixedEncodedSize + driver_station::kMaxJoysticks;
+  if (size < kMinEncodedBytes || size > driver_station::kMaxEncodedSize) {
+    return false;
+  }
   const std::span<const std::uint8_t> bytes{
       reinterpret_cast<const std::uint8_t*>(packet.data() + kData), size};
-  driver_station::DriverStationData data;
-  if (!driver_station::Decode(bytes, data)) return false;
-  const std::uint32_t flags = data.fms.flags;
+  const float match_time_s =
+      std::bit_cast<float>(ReadU32Le(bytes, kMatchTimeOffsetBytes));
+  if (!std::isfinite(match_time_s)) return false;
+
+  // Validate the two FMS string length prefixes and ensure at least one byte
+  // per joystick remains without decoding any of the 6 joysticks.
+  std::size_t pos = kFmsStringsOffsetBytes;
+  const std::uint8_t game_msg_len = bytes[pos++];
+  if (game_msg_len >= driver_station::kMaxGameMessageLength ||
+      game_msg_len > size - pos) {
+    return false;
+  }
+  pos += game_msg_len;
+  if (pos >= size) return false;
+  const std::uint8_t event_name_len = bytes[pos++];
+  if (event_name_len >= driver_station::kMaxEventNameLength ||
+      event_name_len > size - pos) {
+    return false;
+  }
+  pos += event_name_len;
+  if (size - pos < driver_station::kMaxJoysticks) return false;
+
+  const std::uint32_t flags = ReadU32Le(bytes, kFlagsOffsetBytes);
   const auto flag = [flags](std::uint32_t bit) -> std::uint64_t {
     return (flags & bit) != 0 ? 1 : 0;
   };
@@ -602,11 +671,11 @@ bool ReadDriverStation(
       flag(driver_station::kTest),
       flag(driver_station::kEStop),
       flag(driver_station::kFmsAttached),
-      static_cast<std::uint8_t>(data.fms.alliance),
-      RawFromDouble(data.fms.match_time_s),
-      data.fms.match_number,
-      static_cast<std::uint8_t>(data.fms.match_type),
-      data.fms.station,
+      bytes[kAllianceOffsetBytes],
+      RawFromDouble(match_time_s),
+      ReadU16Le(bytes, kMatchNumberOffsetBytes),
+      bytes[kMatchTypeOffsetBytes],
+      bytes[kStationOffsetBytes],
   };
   return true;
 }

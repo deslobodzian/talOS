@@ -937,5 +937,92 @@ TEST(TelemetryChannels, SimChassisVisionAndWheelsFlattenWithPinnedOffsets) {
   }
 }
 
+// REQ-CONTRACT-03, REQ-OPS-22: ReadDriverStation parses the 12 FMS/DS header
+// channels directly without decoding the 6 joysticks, preserves exact field
+// values when all joysticks and FMS strings are populated, and rejects
+// truncated packets, non-finite match time, and malformed FMS string lengths.
+TEST(TelemetryChannels,
+     ReadDriverStationParsesFmsHeaderWithPopulatedJoysticksAndRejectsBad) {
+  driver_station::DriverStationData data{};
+  data.sample_time_us = 123'456'789;
+  data.mode_since_us = 12'345;
+  data.boot_id = 0xCAFEBABEull;
+  data.fms.flags = driver_station::kDsAttached | driver_station::kEnabled |
+                   driver_station::kTeleop | driver_station::kFmsAttached;
+  data.fms.alliance = driver_station::Alliance::kBlue;
+  data.fms.station = 3;
+  data.fms.match_type = driver_station::MatchType::kElimination;
+  data.fms.match_number = 42;
+  data.fms.replay_number = 1;
+  data.fms.match_time_s = 87.25f;
+  std::snprintf(data.fms.game_specific_message,
+                sizeof(data.fms.game_specific_message), "RLR");
+  std::snprintf(data.fms.event_name, sizeof(data.fms.event_name), "2026test");
+  for (std::size_t i = 0; i < driver_station::kMaxJoysticks; ++i) {
+    auto& stick = data.joysticks[i];
+    stick.connected = true;
+    stick.axis_count = static_cast<std::uint8_t>(driver_station::kMaxAxes);
+    stick.button_count = 32;
+    stick.pov_count = static_cast<std::uint8_t>(driver_station::kMaxPovs);
+    stick.buttons = 0xA5A50000u | static_cast<std::uint32_t>(i);
+    for (std::size_t a = 0; a < driver_station::kMaxAxes; ++a) {
+      stick.axes[a] = static_cast<float>(a) * 0.125f;
+    }
+    for (std::size_t p = 0; p < driver_station::kMaxPovs; ++p) {
+      stick.povs[p] = static_cast<std::int16_t>(p * 90);
+    }
+    std::snprintf(stick.name, sizeof(stick.name), "stick_%zu", i);
+  }
+
+  hardware::Packet packet{};
+  packet.size =
+      static_cast<std::uint32_t>(driver_station::Encode(data, packet.data));
+  ASSERT_GT(packet.size, 200u);
+  const std::span<const std::byte> packet_bytes =
+      std::as_bytes(std::span{&packet, 1});
+  std::array<std::uint64_t, kDriverStationChannelCount> raw{};
+  ASSERT_TRUE(ReadDriverStation(packet_bytes, raw));
+  EXPECT_EQ(raw[0], 1u);  // connected
+  EXPECT_EQ(raw[1], 1u);  // enabled
+  EXPECT_EQ(raw[2], 0u);  // autonomous
+  EXPECT_EQ(raw[3], 1u);  // teleop
+  EXPECT_EQ(raw[4], 0u);  // test
+  EXPECT_EQ(raw[5], 0u);  // estop
+  EXPECT_EQ(raw[6], 1u);  // fms_attached
+  EXPECT_EQ(raw[7],
+            static_cast<std::uint64_t>(driver_station::Alliance::kBlue));
+  EXPECT_DOUBLE_EQ(DoubleFromRaw(raw[8]), 87.25);
+  EXPECT_EQ(raw[9], 42u);  // match_number
+  EXPECT_EQ(raw[10], static_cast<std::uint64_t>(
+                         driver_station::MatchType::kElimination));
+  EXPECT_EQ(raw[11], 3u);  // station
+
+  // Non-finite match_time_s (NaN at wire offset 34..37) must be rejected.
+  {
+    hardware::Packet bad = packet;
+    constexpr std::size_t kMatchTimeOffset = 34;
+    bad.data[kMatchTimeOffset + 0] = 0x00;
+    bad.data[kMatchTimeOffset + 1] = 0x00;
+    bad.data[kMatchTimeOffset + 2] = 0xC0;
+    bad.data[kMatchTimeOffset + 3] = 0x7F;
+    EXPECT_FALSE(ReadDriverStation(std::as_bytes(std::span{&bad, 1}), raw));
+  }
+  // Out-of-range game_specific_message length (>= kMaxGameMessageLength).
+  {
+    hardware::Packet bad = packet;
+    constexpr std::size_t kGameMsgLenOffset = 38;
+    bad.data[kGameMsgLenOffset] =
+        static_cast<std::uint8_t>(driver_station::kMaxGameMessageLength);
+    EXPECT_FALSE(ReadDriverStation(std::as_bytes(std::span{&bad, 1}), raw));
+  }
+  // Payload size shorter than minimum valid encoded DriverStationData.
+  {
+    hardware::Packet bad = packet;
+    bad.size = static_cast<std::uint32_t>(driver_station::kFixedEncodedSize +
+                                          driver_station::kMaxJoysticks - 1);
+    EXPECT_FALSE(ReadDriverStation(std::as_bytes(std::span{&bad, 1}), raw));
+  }
+}
+
 }  // namespace
 }  // namespace talos::telemetry

@@ -1127,5 +1127,66 @@ TEST(Wire, ExplicitEncodingRoundTripsAndRejectsMalformedFrames) {
             ConfigAssembler::Status::kInvalidChunk);
 }
 
+// REQ-CONTRACT-02, REQ-CONTRACT-32, REQ-SAFE-22: EncodeSanitized emits
+// bit-identical bytes to Encode for every finite State without copying or
+// mutating it, and fails closed (returns 0) on non-finite floats or structural
+// errors.
+TEST(Messages, EncodeSanitizedMatchesEncodeAndRejectsNonFinite) {
+  FakeBackend backend;
+  Gateway g{SwerveConfig(true), backend, 99};
+  g.Tick(2000, true);
+  State state = g.snapshot();
+  state.clock_probe_time_us = 1500;
+  state.analog_input_count = 1;
+  state.analog_inputs[0] = {20, true, 3.25, 42};
+  state.encoder_count = 1;
+  state.encoders[0] = {30, true, -1.5, 2.25, 17};
+  state.pwm_output_count = 1;
+  state.pwm_outputs[0] = {40, true, -0.5};
+  state.health = {true, 12.6, false,
+                  1,    0,    {CanBusReadState::kOk, 0.42f, 1, 2, 3, 4, 5}};
+
+  std::array<uint8_t, kMaxStateSize> full_bytes{};
+  std::array<uint8_t, kMaxStateSize> fast_bytes{};
+  const std::size_t full_size = Encode(state, full_bytes);
+  const std::size_t fast_size = EncodeSanitized(state, fast_bytes);
+  ASSERT_GT(full_size, 0u);
+  EXPECT_EQ(fast_size, full_size);
+  EXPECT_EQ(fast_bytes, full_bytes);
+  EXPECT_EQ(EncodeSanitized(state, std::span{fast_bytes}.first(fast_size - 1)),
+            0u);
+
+  const double kNaN = std::numeric_limits<double>::quiet_NaN();
+  const double kInf = std::numeric_limits<double>::infinity();
+  const double kFloatOverflow = 1e40;
+  using Mutator = void (*)(State&, double);
+  const std::array<std::pair<const char*, Mutator>, 6> cases{{
+      {"motor.position_rot",
+       [](State& s, double v) { s.motors[0].position_rot = v; }},
+      {"motor.temperature_c",
+       [](State& s, double v) { s.motors[0].temperature_c = v; }},
+      {"sensor.velocity_rps",
+       [](State& s, double v) { s.sensors[0].velocity_rps = v; }},
+      {"pwm_outputs[0].output",
+       [](State& s, double v) { s.pwm_outputs[0].output = v; }},
+      {"health.battery_v", [](State& s, double v) { s.health.battery_v = v; }},
+      {"health.can_bus.utilization_frac",
+       [](State& s, double v) {
+         s.health.can_bus.utilization_frac = static_cast<float>(v);
+       }},
+  }};
+  for (const auto& [name, mutate] : cases) {
+    for (const double bad : {kNaN, kInf, -kInf}) {
+      SCOPED_TRACE(name);
+      State dirty = state;
+      mutate(dirty, bad);
+      EXPECT_EQ(EncodeSanitized(dirty, fast_bytes), 0u);
+    }
+  }
+  State f32_overflow = state;
+  f32_overflow.sensors[0].velocity_rps = kFloatOverflow;
+  EXPECT_EQ(EncodeSanitized(f32_overflow, fast_bytes), 0u);
+}
+
 }  // namespace
 }  // namespace talos::hardware

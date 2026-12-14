@@ -151,25 +151,73 @@ inline std::uint32_t crc32(std::span<const std::byte> bytes,
   return ~crc;
 }
 
+// Returns payload length minus its trailing zero bytes using word-wide scans.
+inline std::size_t TrimmedPayloadBytes(
+    std::span<const std::byte> payload) noexcept {
+  std::size_t stored = payload.size();
+  while (stored >= sizeof(std::uint64_t)) {
+    std::uint64_t word = 0;
+    std::memcpy(&word, payload.data() + stored - sizeof(std::uint64_t),
+                sizeof(word));
+    if (word != 0) break;
+    stored -= sizeof(std::uint64_t);
+  }
+  while (stored > 0 && payload[stored - 1] == std::byte{0}) --stored;
+  return stored;
+}
+
+// Sets header.magic, payload_bytes, stored_bytes (payload less its trailing
+// zero bytes) and clears crc32 without computing the checksum yet; returns the
+// stored bytes. Used on the realtime producer path so CRC-32 runs on the
+// background writer thread right before writing to disk.
+inline std::span<const std::byte> PrepareRecord(
+    RecordHeader& header, std::span<const std::byte> payload) noexcept {
+  const std::size_t stored = TrimmedPayloadBytes(payload);
+  header.magic = RECORD_MAGIC;
+  header.payload_bytes = static_cast<std::uint32_t>(payload.size());
+  header.stored_bytes = static_cast<std::uint32_t>(stored);
+  header.crc32 = 0;
+  return payload.first(stored);
+}
+
+// Computes the record CRC-32 over `header` (whose crc32 field must be 0)
+// followed by its stored payload bytes.
+inline std::uint32_t RecordCrc32(const RecordHeader& header,
+                                 std::span<const std::byte> stored) noexcept {
+  return crc32(stored, crc32(std::span<const std::byte>{
+                           reinterpret_cast<const std::byte*>(&header),
+                           sizeof(header)}));
+}
+
 // Sets header.magic, payload_bytes, stored_bytes (payload less its trailing
 // zero bytes) and crc32 (header with crc32 zeroed, then the stored bytes);
 // returns the stored bytes. The one record encoder.
 inline std::span<const std::byte> SealRecord(
     RecordHeader& header, std::span<const std::byte> payload) noexcept {
-  // Fixed-size messages are mostly trailing padding. Only the bytes up to the
-  // last non-zero one are stored; the reader restores the rest.
-  std::size_t stored = payload.size();
-  while (stored > 0 && payload[stored - 1] == std::byte{0}) --stored;
-  header.magic = RECORD_MAGIC;
-  header.payload_bytes = static_cast<std::uint32_t>(payload.size());
-  header.stored_bytes = static_cast<std::uint32_t>(stored);
-  header.crc32 = 0;
-  payload = payload.first(stored);
-  header.crc32 =
-      crc32(payload,
-            crc32(std::span<const std::byte>{
-                reinterpret_cast<const std::byte*>(&header), sizeof(header)}));
+  payload = PrepareRecord(header, payload);
+  header.crc32 = RecordCrc32(header, payload);
   return payload;
+}
+
+// Computes and writes header.crc32 in place for every prepared (crc32 == 0)
+// packed record in `bytes`. Runs on the writer thread (or synchronous flush)
+// right before writing to the sink, preserving bit-identical on-disk bytes.
+inline void SealChunkRecords(std::span<std::byte> bytes) noexcept {
+  std::size_t offset = 0;
+  while (offset + sizeof(RecordHeader) <= bytes.size()) {
+    RecordHeader header{};
+    std::memcpy(&header, bytes.data() + offset, sizeof(header));
+    const std::size_t total = sizeof(RecordHeader) + header.stored_bytes;
+    if (offset + total > bytes.size()) break;
+    if (header.crc32 == 0) {
+      const std::span<const std::byte> stored{
+          bytes.data() + offset + sizeof(RecordHeader), header.stored_bytes};
+      header.crc32 = RecordCrc32(header, stored);
+      std::memcpy(bytes.data() + offset + offsetof(RecordHeader, crc32),
+                  &header.crc32, sizeof(header.crc32));
+    }
+    offset += total;
+  }
 }
 
 // Copies a name into a fixed field, truncating at MAX_SOURCE_NAME and always
