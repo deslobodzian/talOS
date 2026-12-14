@@ -2,20 +2,4 @@
 # Caps: C++ headers (.h/.hpp) <= 400, production sources <= 1000, tests <= 1500.
 # Entries may only shrink or be removed; run
 # `python3 tools/check_file_sizes.py --update-baseline` after shrinking a file.
-controller_processor/rio/src/test/cpp/PhoenixBackend_test.cpp 2911
-talOS/build/bundle_builder_test.py 2181
-talOS/events/log/log_test.cc 2955
-talOS/events/realtime_event_loop_test.cc 2318
-talOS/introspection/names_test.cc 2556
-talOS/mechanisms/position_mechanism_test.cc 2946
-talOS/node/node_binary_test.cc 1994
-talOS/node/node_test.cc 2644
 talOS/node_api/node_api.h 770
-talOS/node_api/node_api_test.cc 2752
-talOS/python/talos_test.py 2049
-talOS/rtms/ring_registration_test.cc 2513
-talOS/telemetry/node_test.cc 2556
-talOS/teleop/node_test.cc 1775
-tools/check_layers_test.py 4936
-tools/lint_test_time_test.py 1557
-tools/trace_test.py 1541

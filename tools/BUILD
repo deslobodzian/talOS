@@ -536,12 +536,52 @@ py_binary(
     ],
 )
 
+py_library(
+    name = "check_layers_test_support",
+    testonly = True,
+    srcs = ["check_layers_test_support.py"],
+    deps = [":layers_lib"],
+)
+
 py_test(
     name = "check_layers_test",
     size = "small",
+    srcs = ["check_layers_test.py"],
+    legacy_create_init = False,
+    deps = [
+        ":check_layers_test_support",
+        ":layers_lib",
+    ],
+)
+
+py_test(
+    name = "check_layers_cpp_sources_test",
+    size = "small",
+    srcs = ["check_layers_cpp_sources_test.py"],
+    legacy_create_init = False,
+    deps = [
+        ":check_layers_test_support",
+        ":layers_lib",
+    ],
+)
+
+py_test(
+    name = "check_layers_starlark_test",
+    size = "small",
+    srcs = ["check_layers_starlark_test.py"],
+    legacy_create_init = False,
+    deps = [
+        ":check_layers_test_support",
+        ":layers_lib",
+    ],
+)
+
+py_test(
+    name = "check_layers_python_test",
+    size = "small",
     srcs = [
         "check_layers.py",
-        "check_layers_test.py",
+        "check_layers_python_test.py",
     ],
     data = [
         ":check_layers",
@@ -549,12 +589,39 @@ py_test(
         "//talOS/python:talos_py_sources",
     ],
     legacy_create_init = False,
-    main = "check_layers_test.py",
-    shard_count = 4,
+    main = "check_layers_python_test.py",
     deps = [
         ":bazel_query",
         ":layers_lib",
-        ":sharded_test_loader",
+        "@rules_python//python/runfiles",
+    ],
+)
+
+py_test(
+    name = "check_layers_public_deps_test",
+    size = "small",
+    srcs = ["check_layers_public_deps_test.py"],
+    legacy_create_init = False,
+    deps = [":layers_lib"],
+)
+
+py_test(
+    name = "check_layers_standalone_test",
+    size = "small",
+    srcs = [
+        "check_layers.py",
+        "check_layers_standalone_test.py",
+    ],
+    data = [
+        ":check_layers",
+        "//talOS/node_api:node_api.h",
+        "//talOS/python:talos_py_sources",
+    ],
+    legacy_create_init = False,
+    main = "check_layers_standalone_test.py",
+    deps = [
+        ":bazel_query",
+        ":layers_lib",
         "@rules_python//python/runfiles",
     ],
 )
@@ -606,6 +673,13 @@ py_binary(
     ],
 )
 
+py_library(
+    name = "lint_test_time_test_support",
+    testonly = True,
+    srcs = ["lint_test_time_test_support.py"],
+    deps = [":test_time_lib"],
+)
+
 py_test(
     name = "lint_test_time_test",
     size = "small",
@@ -617,6 +691,23 @@ py_test(
     main = "lint_test_time_test.py",
     deps = [
         ":git_workspace",
+        ":lint_test_time_test_support",
+        ":test_time_lib",
+    ],
+)
+
+py_test(
+    name = "lint_test_time_node_test",
+    size = "small",
+    srcs = [
+        "lint_test_time.py",
+        "lint_test_time_node_test.py",
+    ],
+    legacy_create_init = False,
+    main = "lint_test_time_node_test.py",
+    deps = [
+        ":git_workspace",
+        ":lint_test_time_test_support",
         ":test_time_lib",
     ],
 )
@@ -784,6 +875,14 @@ py_test(
     ],
     legacy_create_init = False,
     main = "trace_test.py",
+    deps = [":trace_lib"],
+)
+
+py_test(
+    name = "trace_attachment_test",
+    size = "small",
+    srcs = ["trace_attachment_test.py"],
+    legacy_create_init = False,
     deps = [":trace_lib"],
 )
 
