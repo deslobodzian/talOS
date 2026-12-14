@@ -26,12 +26,18 @@
 #include <vector>
 
 #include "studio/bridge/drive.h"
-#include "studio/bridge/static_files.h"
+#include "studio/http/static_files.h"
 
 namespace studio {
 namespace {
 
 namespace fs = std::filesystem;
+using studio::http::BoundedFileStatus;
+using studio::http::Containment;
+using studio::http::kImmutableCacheControl;
+using studio::http::LinkedOut;
+using studio::http::ReadBoundedRegularFileWithStatus;
+using studio::http::ReadStaticFile;
 
 struct Rng {
   std::uint64_t state;

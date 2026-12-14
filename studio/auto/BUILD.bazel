@@ -47,7 +47,6 @@ cc_library(
     ],
     deps = [
         "//frc/trajectory",
-        "//studio/bridge:static_files",
         "//studio/http:files",
         "//studio/http:loopback",
         "//studio/http:toml_editor",

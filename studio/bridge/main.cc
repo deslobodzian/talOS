@@ -14,9 +14,9 @@
 #include <system_error>
 
 #include "studio/bridge/bridge_internal.h"
-#include "studio/bridge/static_files.h"
 #include "studio/bridge/telemetry.h"
 #include "studio/http/bounded_file.h"
+#include "studio/http/static_files.h"
 #include "talOS/introspection/registry.h"
 #include "talOS/process/process.h"
 
@@ -30,7 +30,6 @@ extern "C" {
 namespace {
 
 namespace fs = std::filesystem;
-using studio::LinkedOut;
 using studio::bridge_internal::Bridge;
 using studio::bridge_internal::BridgeCliOptions;
 using studio::bridge_internal::ClaimRegistration;
@@ -43,6 +42,7 @@ using studio::bridge_internal::MissingPage;
 using studio::bridge_internal::ParseBridgeCli;
 using studio::bridge_internal::ParsePort;
 using studio::bridge_internal::RegisterRoutes;
+using studio::http::LinkedOut;
 
 // Puts `fd` in the uSockets loop as a callback poll that runs `on_ready`
 // while it is readable, leaving the descriptor for the caller to drain. The
@@ -233,6 +233,7 @@ int main(int argc, char** argv) try {
       // WebSocket message its frame length.
       stopping = true;
       app.close();
+      bridge.assets.Stop();
       us_timer_close(timer);
       for (us_poll_t* poll : {wake_poll, stop_poll}) {
         if (poll == nullptr) continue;

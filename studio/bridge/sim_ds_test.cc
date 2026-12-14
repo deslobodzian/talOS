@@ -21,8 +21,8 @@
 #include <string_view>
 #include <vector>
 
-#include "studio/bridge/static_files.h"
 #include "studio/http/scoped_fd.h"
+#include "studio/http/static_files.h"
 #include "talOS/driver_station/driver_station.h"
 #include "talOS/driver_station/virtual_ds_wire.h"
 
@@ -386,8 +386,8 @@ TEST(FieldGlbTest, ValidatesMagicFollowsSymlinksAndEnforcesSizeBounds) {
   WriteBinaryFile(too_short, "glTF123");
   WriteBinaryFile(over_cap, MakeMinimalGlbBytes(128));
 
-  EXPECT_EQ(MimeType("assets/field.glb"), "model/gltf-binary");
-  EXPECT_EQ(MimeType("assets/robot.glb"), "model/gltf-binary");
+  EXPECT_EQ(studio::http::MimeType("assets/field.glb"), "model/gltf-binary");
+  EXPECT_EQ(studio::http::MimeType("assets/robot.glb"), "model/gltf-binary");
 
   // Regular file and symlink both succeed.
   const auto reg = ReadFieldGlb(real_glb, 64);

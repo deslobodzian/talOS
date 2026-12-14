@@ -2,7 +2,7 @@
 
 // Socket-free loopback HTTP primitives shared by studio/bridge, studio/review,
 // and studio/auto (REQ-SAFE-35, REQ-OPS-41): Response value type, plain-text
-// helper, lexical StaticFile adapter over //studio/bridge:static_files,
+// helper, lexical StaticFile adapter over //studio/http:static_files,
 // unified authority/Host/Origin/CSRF checks, and strict fail-closed query
 // parsing.
 //

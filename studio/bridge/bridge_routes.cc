@@ -1,6 +1,7 @@
 #include <App.h>
 #include <sys/socket.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -15,15 +16,16 @@
 #include <utility>
 #include <vector>
 
+#include "studio/bridge/asset_cache.h"
 #include "studio/bridge/bridge_internal.h"
 #include "studio/bridge/disabled_writes.h"
 #include "studio/bridge/drive.h"
 #include "studio/bridge/origin.h"
 #include "studio/bridge/pieces.h"
 #include "studio/bridge/sim_ds.h"
-#include "studio/bridge/static_files.h"
 #include "studio/bridge/telemetry.h"
 #include "studio/http/bounded_file.h"
+#include "studio/http/static_files.h"
 #include "studio/http/uws_loopback.h"
 #include "talOS/introspection/registry.h"
 
@@ -59,11 +61,11 @@ CollectSecurityHeaders(uWS::HttpRequest* req) {
   return headers;
 }
 
-void SendResponse(uWS::HttpResponse<false>* res, int status,
-                  std::string_view content_type, std::string_view body,
-                  std::string_view cache_control = kLiveCacheControl,
-                  std::string_view allowed_origin = {},
-                  std::string_view allow_header = {}) {
+void SendResponse(
+    uWS::HttpResponse<false>* res, int status, std::string_view content_type,
+    std::string_view body,
+    std::string_view cache_control = studio::http::kLiveCacheControl,
+    std::string_view allowed_origin = {}, std::string_view allow_header = {}) {
   res->writeStatus(ApiStatusLine(status));
   if (!allow_header.empty()) res->writeHeader("Allow", allow_header);
   if (!allowed_origin.empty()) {
@@ -80,7 +82,7 @@ void SendApiJson(uWS::HttpResponse<false>* res, int status,
                  std::string_view body, std::string_view allowed_origin = {},
                  std::string_view allow_header = {}) {
   SendResponse(res, status, "application/json; charset=utf-8", body,
-               kLiveCacheControl, allowed_origin, allow_header);
+               studio::http::kLiveCacheControl, allowed_origin, allow_header);
 }
 
 void SendLiveJson(uWS::HttpResponse<false>* res, std::string_view body) {
@@ -89,30 +91,45 @@ void SendLiveJson(uWS::HttpResponse<false>* res, std::string_view body) {
 
 void SendMethodNotAllowed(uWS::HttpResponse<false>* res) {
   SendResponse(res, kHttpStatusMethodNotAllowed, "text/plain; charset=utf-8",
-               "method not allowed\n", kLiveCacheControl, {}, "GET");
+               "method not allowed\n", studio::http::kLiveCacheControl, {},
+               "GET");
 }
 
-void ServeGlb(uWS::HttpResponse<false>* res, uWS::HttpRequest* req,
-              const std::string& glb_path, std::string_view label) {
-  // Configured 3D GLB model (REQ-DEV-42, REQ-DEV-56): bounded at 32 MiB,
-  // follows symlinks (Bazel runfiles), verifies S_ISREG and "glTF" magic.
+void SendManifestSnapshot(uWS::HttpResponse<false>* res,
+                          const AssetSnapshot& snapshot) {
+  if (snapshot.status == studio::http::BoundedFileStatus::kNotFound) {
+    res->writeStatus(studio::http::StatusLine(kHttpStatusNotFound))->end();
+    return;
+  }
+  if (snapshot.status == studio::http::BoundedFileStatus::kTooLarge) {
+    res->writeStatus(studio::http::StatusLine(kHttpStatusContentTooLarge))
+        ->end();
+    return;
+  }
+  SendLiveJson(res, snapshot.view());
+}
+
+void ServeCachedGlb(uWS::HttpResponse<false>* res, uWS::HttpRequest* req,
+                    const AssetSnapshot& snapshot, std::string_view label) {
+  // Configured 3D GLB model (REQ-DEV-42, REQ-DEV-56): preloaded and refreshed
+  // off-loop by BridgeAssetCache (bounded at 32 MiB, follows symlinks,
+  // verifies S_ISREG and "glTF" magic).
   const auto headers = CollectSecurityHeaders(req);
   const std::string allowed_origin = AllowedCorsOriginForHeaders(headers);
-  const FieldGlbResult read = ReadFieldGlb(glb_path);
-  if (read.status == BoundedFileStatus::kNotFound) {
+  if (snapshot.status == studio::http::BoundedFileStatus::kNotFound) {
     SendResponse(res, kHttpStatusNotFound, "text/plain; charset=utf-8",
-                 std::string{label} + " glb not found\n", kLiveCacheControl,
-                 allowed_origin);
+                 std::string{label} + " glb not found\n",
+                 studio::http::kLiveCacheControl, allowed_origin);
     return;
   }
-  if (read.status == BoundedFileStatus::kTooLarge) {
+  if (snapshot.status == studio::http::BoundedFileStatus::kTooLarge) {
     SendResponse(res, kHttpStatusContentTooLarge, "text/plain; charset=utf-8",
                  std::string{label} + " glb exceeds 32 MiB limit\n",
-                 kLiveCacheControl, allowed_origin);
+                 studio::http::kLiveCacheControl, allowed_origin);
     return;
   }
-  SendResponse(res, kHttpStatusOk, "model/gltf-binary", read.body,
-               kRevalidateCacheControl, allowed_origin);
+  SendResponse(res, kHttpStatusOk, "model/gltf-binary", snapshot.view(),
+               studio::http::kRevalidateCacheControl, allowed_origin);
 }
 
 // Browser Origin check on WebSocket upgrades: non-browser clients (CLI,
@@ -294,56 +311,64 @@ void RegisterRoutes(uWS::App& app, Bridge& bridge,
     }
     SendLiveJson(res, declared_json);
   });
-  app.get("/manifest.json", [&options](auto* res, auto*) {
-    // Re-read on every request: the launcher atomically replaces the manifest
-    // as nodes start, restart, and exit, so /manifest.json is the live view of
-    // restart counts and exit status. 404 when no path was given or the file
-    // is unreadable, so "no manifest" is not confused with "an empty manifest".
-    const auto read =
-        studio::http::ReadBoundedFile(options.manifest_path, kMaxManifestBytes);
-    if (read.status == studio::http::BoundedFileStatus::kNotFound) {
+  app.get("/manifest.json", [&bridge](auto* res, auto*) {
+    // Offload the bounded manifest reload onto BridgeAssetCache's helper thread
+    // so /manifest.json stays live across launcher replacements without
+    // blocking RTMS telemetry polling on the uWS event loop.
+    if (!bridge.assets.HasManifestPath()) {
       res->writeStatus(studio::http::StatusLine(kHttpStatusNotFound))->end();
       return;
     }
-    if (read.status == studio::http::BoundedFileStatus::kTooLarge) {
-      res->writeStatus(studio::http::StatusLine(kHttpStatusContentTooLarge))
-          ->end();
-      return;
+    auto aborted = std::make_shared<std::atomic<bool>>(false);
+    res->onAborted(
+        [aborted]() { aborted->store(true, std::memory_order_release); });
+    uWS::Loop* loop = uWS::Loop::get();
+    const bool queued = bridge.assets.RequestManifestRefresh(
+        [loop, res, aborted](AssetSnapshot snapshot) {
+          loop->defer([res, aborted, snapshot = std::move(snapshot)]() {
+            if (aborted->load(std::memory_order_acquire)) return;
+            SendManifestSnapshot(res, snapshot);
+          });
+        });
+    if (!queued) {
+      SendManifestSnapshot(res, bridge.assets.ManifestSnapshot());
     }
-    SendLiveJson(res, read.body);
   });
   app.get("/sim/scene.json", [&options](auto* res, auto*) {
     // Read-only static 3D scene exported once by the simulator (REQ-DEV-56,
     // REQ-SAFE-35). Served over HTTP only (0 B/s WebSocket budget), capped at
     // 256 KiB via ReadBoundedRegularFileWithStatus (rejects symlinks and empty
     // files with 404), and never cached by browsers.
-    const BoundedFileResult read =
+    const studio::http::BoundedFileResult read =
         options.sim_scene_path.empty()
-            ? BoundedFileResult{BoundedFileStatus::kNotFound, {}, {}}
-            : ReadBoundedRegularFileWithStatus(options.sim_scene_path,
-                                               kMaxSimSceneBytes);
-    if (read.status == BoundedFileStatus::kNotFound) {
+            ? studio::http::
+                  BoundedFileResult{studio::http::BoundedFileStatus::kNotFound,
+                                    {},
+                                    {}}
+            : studio::http::ReadBoundedRegularFileWithStatus(
+                  options.sim_scene_path, kMaxSimSceneBytes);
+    if (read.status == studio::http::BoundedFileStatus::kNotFound) {
       SendResponse(res, kHttpStatusNotFound, "text/plain; charset=utf-8",
                    "sim scene not found\n");
       return;
     }
-    if (read.status == BoundedFileStatus::kTooLarge) {
+    if (read.status == studio::http::BoundedFileStatus::kTooLarge) {
       SendResponse(res, kHttpStatusContentTooLarge, "text/plain; charset=utf-8",
                    "sim scene exceeds 256 KiB limit\n");
       return;
     }
     SendApiJson(res, kHttpStatusOk, read.body);
   });
-  app.get("/field.glb", [&options](auto* res, auto* req) {
-    ServeGlb(res, req, options.field_glb_path, "field");
+  app.get("/field.glb", [&bridge](auto* res, auto* req) {
+    ServeCachedGlb(res, req, bridge.assets.FieldGlbSnapshot(), "field");
   });
-  app.get("/robot.glb", [&options](auto* res, auto* req) {
-    ServeGlb(res, req, options.robot_glb_path, "robot");
+  app.get("/robot.glb", [&bridge](auto* res, auto* req) {
+    ServeCachedGlb(res, req, bridge.assets.RobotGlbSnapshot(), "robot");
   });
 
   // Disabled-only Auto Selector and Tuning API (REQ-SAFE-35, REQ-SAFE-49),
   // plus simulation-only Virtual DS status and field/robot GLB advertisement.
-  app.get("/api/capabilities", [&bridge, &options](auto* res, auto* req) {
+  app.get("/api/capabilities", [&bridge](auto* res, auto* req) {
     const std::int64_t now_ns = RtmsMonotonicNowNs();
     bridge.disabled_writes.CheckSegments(bridge.wake);
     bridge.disabled_writes.Poll(now_ns);
@@ -351,8 +376,8 @@ void RegisterRoutes(uWS::App& app, Bridge& bridge,
     const ApiResponse reply =
         bridge.disabled_writes.HandleGetCapabilities(now_ns);
     const bool sim_ds_enabled = bridge.simulation && bridge.sim_ds.configured();
-    const bool field_glb_available = FieldGlbAvailable(options.field_glb_path);
-    const bool robot_glb_available = FieldGlbAvailable(options.robot_glb_path);
+    const bool field_glb_available = bridge.assets.FieldGlbAvailable();
+    const bool robot_glb_available = bridge.assets.RobotGlbAvailable();
     const std::string enriched =
         EnrichCapabilitiesJson(reply.body, bridge.simulation, sim_ds_enabled,
                                field_glb_available, robot_glb_available);
@@ -504,7 +529,7 @@ void RegisterRoutes(uWS::App& app, Bridge& bridge,
       res->writeHeader("Vary", "Origin");
     }
     res->writeHeader("X-Content-Type-Options", "nosniff")
-        ->writeHeader("Cache-Control", kLiveCacheControl)
+        ->writeHeader("Cache-Control", studio::http::kLiveCacheControl)
         ->end();
   });
 
@@ -515,7 +540,8 @@ void RegisterRoutes(uWS::App& app, Bridge& bridge,
     const std::string_view mapped = url == "/"        ? "/index.html"
                                     : url == "/drive" ? "/drive.html"
                                                       : url;
-    const StaticFileResult result = ReadStaticFile(options.webroot, mapped);
+    const studio::http::StaticFileResult result =
+        studio::http::ReadStaticFile(options.webroot, mapped);
     if (result.status == kHttpStatusOk) {
       SendResponse(res, kHttpStatusOk, result.content_type, result.body,
                    result.cache_control);
@@ -531,7 +557,7 @@ void RegisterRoutes(uWS::App& app, Bridge& bridge,
       const fs::path root = fs::weakly_canonical(options.webroot, error);
       res->writeStatus("503 Service Unavailable")
           ->writeHeader("Content-Type", "text/plain; charset=utf-8")
-          ->writeHeader("Cache-Control", kLiveCacheControl)
+          ->writeHeader("Cache-Control", studio::http::kLiveCacheControl)
           ->end(MissingPage(error ? options.webroot : root, mapped.substr(1)));
       return;
     }

@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <utility>
 
-#include "studio/bridge/static_files.h"
+#include "studio/http/static_files.h"
 
 namespace studio::http {
 namespace {
@@ -95,8 +95,8 @@ Response Plain(int status, std::string message) {
 Response StaticFile(const fs::path& root, std::string_view url,
                     std::string_view index_path) {
   const std::string_view mapped = url == "/" ? index_path : url;
-  const studio::StaticFileResult result = studio::ReadStaticFile(
-      root, mapped, {.containment = studio::Containment::kLexical});
+  const StaticFileResult result =
+      ReadStaticFile(root, mapped, {.containment = Containment::kLexical});
   switch (result.status) {
     case kHttpStatusOk:
       return {kHttpStatusOk, std::string{result.content_type}, result.body};

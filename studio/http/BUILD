@@ -48,6 +48,19 @@ cc_library(
     ],
 )
 
+# Static HTTP file serving shared by //studio/http:loopback, //studio/bridge,
+# //studio/review, and //studio/auto: MIME lookup, hashed-asset Cache-Control,
+# path containment, symlink-escape detection, and bounded file reading.
+cc_library(
+    name = "static_files",
+    srcs = ["static_files.cc"],
+    hdrs = ["static_files.h"],
+    visibility = ["//studio:__subpackages__"],
+    deps = [
+        ":files",
+    ],
+)
+
 # Socket-free HTTP response, static-file adapter, loopback Host/Origin checks,
 # and strict fail-closed query parsing shared by studio/review and studio/auto.
 cc_library(
@@ -56,7 +69,7 @@ cc_library(
     hdrs = ["loopback.h"],
     visibility = ["//studio:__subpackages__"],
     deps = [
-        "//studio/bridge:static_files",
+        ":static_files",
     ],
 )
 
@@ -96,6 +109,7 @@ cc_test(
     deps = [
         ":files",
         ":loopback",
+        ":static_files",
         ":toml_editor",
         ":toml_text_util",
         ":uws_loopback",

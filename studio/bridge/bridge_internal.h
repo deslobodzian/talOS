@@ -21,9 +21,11 @@
 
 #include "sim/sim_generated.h"
 #include "sim/topics.h"
+#include "studio/bridge/asset_cache.h"
 #include "studio/bridge/disabled_writes.h"
 #include "studio/bridge/drive.h"
 #include "studio/bridge/pieces.h"
+#include "studio/bridge/registry_sync.h"
 #include "studio/bridge/sim_ds.h"
 #include "studio/bridge/system.h"
 #include "studio/bridge/telemetry.h"
@@ -38,10 +40,10 @@
 
 namespace studio::bridge_internal {
 
-// The manifest is read synchronously on the loop thread that also polls RTMS,
-// so it is capped at Studio's own MAX_MANIFEST_BYTES
+// The manifest is capped at Studio's own MAX_MANIFEST_BYTES
 // (studio/src/data/manifest.ts), which rejects anything larger anyway.
-inline constexpr std::uintmax_t kMaxManifestBytes = std::uintmax_t{1024} * 1024;
+inline constexpr std::uintmax_t kMaxManifestBytes =
+    kDefaultCachedManifestMaxBytes;
 // Static 3D simulation scene JSON cap (REQ-DEV-56): 256 KiB.
 inline constexpr std::uintmax_t kMaxSimSceneBytes = std::uintmax_t{256} * 1024;
 
@@ -130,13 +132,6 @@ struct Bridge {
   static constexpr std::int64_t kWaitingCheckNs = 100'000'000;
   static constexpr std::int64_t kAttachedCheckNs = 1'000'000'000;
 
-  struct RegistryIdentity {
-    dev_t dev{0};
-    ino_t ino{0};
-    bool valid() const { return dev != 0 || ino != 0; }
-    bool operator==(const RegistryIdentity&) const = default;
-  };
-
   std::string topic;
   std::string segment;
   std::optional<RTMSQueue> queue;
@@ -168,7 +163,7 @@ struct Bridge {
   DriveMask drive_mask;
   DriveSlots<Socket*> drive_clients;
   std::vector<DriveRosterEntry> config_roster;
-  std::string manifest_path;
+  BridgeAssetCache assets;
   std::vector<talos::introspect::NodeSnapshot> registry_nodes;
   bool registry_read = false;
   bool refusal_mode = false;
@@ -183,7 +178,7 @@ struct Bridge {
   std::string registry_segment =
       ShmObjectName(talos::introspect::kRegistryPath);
   std::optional<talos::introspect::RegistryReader> registry;
-  std::optional<RegistryIdentity> registry_identity;
+  RegistrySyncState registry_sync;
   SystemGraphDocument system_graph;
   bool system_json_oversized = false;
   std::int64_t started_wall_ns = talos::introspect::wall_now_ns();

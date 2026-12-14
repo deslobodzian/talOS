@@ -193,7 +193,7 @@ cc_test(
     srcs = ["sim_ds_test.cc"],
     deps = [
         ":sim_ds",
-        ":static_files",
+        "//studio/http:static_files",
         "//talOS/driver_station",
         "//talOS/driver_station:virtual_ds_wire",
         "@googletest//:gtest_main",
@@ -211,16 +211,51 @@ cc_test(
     ],
 )
 
-# Static HTTP file serving shared by :studio_bridge and //studio/review:
-# MIME lookup, hashed-asset Cache-Control, path containment, symlink-escape
-# detection and bounded file reading.
+# Compatibility forwarding target for external packages (e.g. //studio/review)
+# that still depend on //studio/bridge:static_files. Canonical implementation
+# lives in //studio/http:static_files.
 cc_library(
     name = "static_files",
-    srcs = ["static_files.cc"],
     hdrs = ["static_files.h"],
     visibility = ["//studio:__subpackages__"],
     deps = [
+        "//studio/http:static_files",
+    ],
+)
+
+# Off-loop disk-asset cache for studio_bridge (/manifest.json, /field.glb,
+# /robot.glb): preloads immutable shared_ptr<const std::string> buffers and
+# refreshes them on a joined background helper thread only when stat()/lstat()
+# metadata changes or on demand (REQ-OPS-34, REQ-DEV-42, REQ-SAFE-35).
+cc_library(
+    name = "asset_cache",
+    srcs = ["asset_cache.cc"],
+    hdrs = ["asset_cache.h"],
+    implementation_deps = [
+        ":sim_ds",
+    ],
+    deps = [
         "//studio/http:files",
+    ],
+)
+
+# Pure registry-replacement decision helper for Bridge::sync_registry()
+# (REQ-OPS-30): avoids macOS 4 Hz zero-inode munmap/mmap churn while preserving
+# immediate session-switch and replacement detection.
+cc_library(
+    name = "registry_sync",
+    hdrs = ["registry_sync.h"],
+)
+
+cc_test(
+    name = "asset_cache_test",
+    size = "small",
+    srcs = ["tests/asset_cache_test.cc"],
+    deps = [
+        ":asset_cache",
+        ":registry_sync",
+        "//studio/http:files",
+        "@googletest//:gtest_main",
     ],
 )
 
@@ -407,16 +442,18 @@ cc_binary(
     # soak test launches it as a chaos target.
     visibility = ["//visibility:public"],
     deps = [
+        ":asset_cache",
         ":disabled_writes",
         ":drive",
         ":origin",
         ":pieces",
+        ":registry_sync",
         ":sim_ds",
-        ":static_files",
         ":system",
         ":telemetry",
         ":toml_patch",
         "//studio/http:files",
+        "//studio/http:static_files",
         "//studio/http:uws_loopback",
         "//talOS/configuration",
         "//talOS/hardware:sim_messages",
@@ -501,14 +538,15 @@ py_test(
     # constant per-process cost, and on the hosted macOS runner every case
     # stopped in 0.48 to 0.57 s. The bound holds plain and
     # under ASan, where these stops with open client connections still run.
-    # TSan has nothing to find on them: the bridge runs one loop thread and
-    # starts no other (no std::thread or pthread_create in studio/bridge or
-    # its deps; uSockets runs on the calling thread), so its only concurrency
-    # is the stop signal's handler, which talOS/process's tests cover.
+    # TSan has nothing to find on them: stop_test passes none of --manifest,
+    # --field-glb, or --robot-glb, so BridgeAssetCache starts no helper thread
+    # and the bridge runs strictly on its single loop thread (asset_cache_test
+    # covers the helper thread under TSan, and talOS/process covers the stop
+    # signal handler).
     tags = [
         "integration",
         "local",
-        "no_tsan",  # a wall-clock stop bound; the bridge has one thread
+        "no_tsan",  # a wall-clock stop bound; stop_test runs single-threaded
     ],
     deps = [":bridge_client"],
 )
@@ -664,7 +702,7 @@ cc_test(
     srcs = ["tests/static_files_fuzz_test.cc"],
     deps = [
         ":drive",
-        ":static_files",
+        "//studio/http:static_files",
         "//talOS/telemetry:wire",
         "@googletest//:gtest_main",
         "@nlohmann_json//:json",

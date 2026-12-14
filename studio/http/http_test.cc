@@ -25,6 +25,7 @@
 #include "studio/http/loopback.h"
 #include "studio/http/path_confinement.h"
 #include "studio/http/scoped_fd.h"
+#include "studio/http/static_files.h"
 #include "studio/http/toml_editor.h"
 #include "studio/http/toml_text_util.h"
 #include "studio/http/uws_loopback.h"
@@ -515,6 +516,43 @@ TEST(TomlEditorTest, SectionsUpsertsMultiLineValuesAndOptimisticSha256) {
   const auto alt_ok = ReadRegularFileWithSha256Check(
       f, "composite", fake_hash, {.alternate_live_sha256 = "composite"});
   EXPECT_EQ(alt_ok.status, OptimisticReadStatus::kOk);
+}
+
+// REQ-OPS-34, REQ-SAFE-35
+TEST(StaticFilesTest, MimeCacheControlCanonicalAndLexicalContainment) {
+  EXPECT_EQ(MimeType("index.html"), "text/html; charset=utf-8");
+  EXPECT_EQ(MimeType("app.js"), "text/javascript");
+  EXPECT_EQ(MimeType("field.glb"), "model/gltf-binary");
+  EXPECT_EQ(CacheControl("assets/app-Ab12_cd-.js"), kImmutableCacheControl);
+  EXPECT_EQ(CacheControl("index.html"), kRevalidateCacheControl);
+
+  ScopedTempDir tmp("studio_http_static_files");
+  const fs::path root = tmp.path / "webroot";
+  fs::create_directories(root / "assets");
+  std::ofstream(root / "index.html") << "hello";
+  std::ofstream(tmp.path / "outside.txt") << "secret";
+  fs::create_symlink(tmp.path / "outside.txt", root / "link.txt");
+
+  const StaticFileResult ok = ReadStaticFile(root, "/index.html");
+  EXPECT_EQ(ok.status, 200);
+  EXPECT_EQ(ok.content_type, "text/html; charset=utf-8");
+  EXPECT_EQ(ok.cache_control, kRevalidateCacheControl);
+  EXPECT_EQ(ok.body, "hello");
+
+  // Canonical containment rejects escaping symlinks; lexical allows Bazel
+  // runfiles symlinks while still blocking traversal and bad characters.
+  EXPECT_EQ(ReadStaticFile(root, "/link.txt").status, 404);
+  EXPECT_EQ(
+      ReadStaticFile(root, "/link.txt", {.containment = Containment::kLexical})
+          .status,
+      200);
+  EXPECT_EQ(ReadStaticFile(root, "/../outside.txt",
+                           {.containment = Containment::kLexical})
+                .status,
+            404);
+  EXPECT_EQ(ReadStaticFile(root, "/%2e%2e/outside.txt").status, 400);
+  EXPECT_FALSE(LinkedOut(root, "link.txt").empty());
+  EXPECT_TRUE(LinkedOut(root, "index.html").empty());
 }
 
 }  // namespace

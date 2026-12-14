@@ -26,9 +26,11 @@
 #include "sim/sim_descriptor.h"
 #include "sim/sim_generated.h"
 #include "sim/topics.h"
+#include "studio/bridge/asset_cache.h"
 #include "studio/bridge/bridge_internal.h"
 #include "studio/bridge/drive.h"
 #include "studio/bridge/pieces.h"
+#include "studio/bridge/registry_sync.h"
 #include "studio/bridge/system.h"
 #include "studio/bridge/telemetry.h"
 #include "studio/http/bounded_file.h"
@@ -186,6 +188,7 @@ void PiecesTopic::read() {
 }
 
 Bridge::~Bridge() {
+  assets.Stop();
   disabled_writes.Detach();
   detach();
 }
@@ -386,49 +389,66 @@ void Bridge::drained(Socket* client) {
 }
 
 void Bridge::refresh_drive_summary() {
+  const AssetSnapshot manifest = assets.ManifestSnapshot();
   drive_summary = DriveSummaryJson(BuildDriveSummary(
       config_roster, registry_read ? &registry_nodes : nullptr,
-      ReadManifest(manifest_path)));
+      manifest.ok() ? manifest.view() : std::string_view{}));
 }
 
 void Bridge::sync_registry() {
+  const std::int64_t now_ns = talos::introspect::monotonic_now_ns();
   const ScopedFd before{OpenShmReadOnly(registry_segment)};
   if (!before.valid()) {
     registry.reset();
-    registry_identity.reset();
+    registry_sync.Reset();
     return;
   }
   struct stat before_stat {};
-  if (::fstat(before.get(), &before_stat) != 0) {
+  if (::fstat(before.get(), &before_stat) != 0 ||
+      before_stat.st_size <
+          static_cast<off_t>(sizeof(talos::introspect::RegistryHeader))) {
     registry.reset();
-    registry_identity.reset();
+    registry_sync.Reset();
     return;
   }
   const RegistryIdentity current{before_stat.st_dev, before_stat.st_ino};
-  // On Linux (/dev/shm tmpfs), (st_dev, st_ino) uniquely identifies the live
-  // segment while our existing mapping pins its inode, so a match proves the
-  // path still points to the same segment with no remap. On macOS, fstat on a
-  // POSIX shm descriptor reports dev/ino 0, so reopen on refresh to pick up
-  // any unlink or replacement.
-  if (registry && current.valid() && registry_identity &&
-      *registry_identity == current) {
+  RegistrySyncProbe probe{
+      .has_mapping = registry.has_value(),
+      .observed_identity = current,
+      .observed_size_bytes = before_stat.st_size,
+      .now_ns = now_ns,
+  };
+  if (registry && !current.valid()) {
+    probe.mapped_layout_valid =
+        registry->node_capacity() > 0 && registry->source_capacity() > 0;
+    probe.mapped_has_live_nodes = !registry->held_rows().empty();
+  }
+  if (!ShouldReopenRegistry(registry_sync, probe)) {
+    if (!current.valid()) {
+      registry_sync.had_live_nodes = probe.mapped_has_live_nodes;
+    }
     return;
   }
 
   // Reopen while `before` pins the observed inode so an unlink+recreate
   // cannot recycle (st_dev, st_ino) underneath RegistryReader::open().
   registry.reset();
-  registry_identity.reset();
+  registry_sync.Reset();
   auto opened = talos::introspect::RegistryReader::open();
   if (!opened) return;
   registry = std::move(opened);
+  registry_sync.mapped_size_bytes = before_stat.st_size;
 
-  if (!current.valid()) return;
+  if (!current.valid()) {
+    registry_sync.had_live_nodes = !registry->held_rows().empty();
+    registry_sync.reprobe_due_ns = now_ns + kZeroInodeEmptyReprobeNs;
+    return;
+  }
   const ScopedFd after{OpenShmReadOnly(registry_segment)};
   struct stat after_stat {};
   if (after.valid() && ::fstat(after.get(), &after_stat) == 0 &&
       RegistryIdentity{after_stat.st_dev, after_stat.st_ino} == current) {
-    registry_identity = current;
+    registry_sync.identity = current;
   }
 }
 

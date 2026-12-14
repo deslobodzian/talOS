@@ -16,10 +16,12 @@
 #include "sim/sim_descriptor.h"
 #include "sim/sim_generated.h"
 #include "sim/topics.h"
+#include "studio/bridge/asset_cache.h"
 #include "studio/bridge/bridge_internal.h"
 #include "studio/bridge/drive.h"
-#include "studio/bridge/static_files.h"
+#include "studio/bridge/sim_ds.h"
 #include "studio/http/bounded_file.h"
+#include "studio/http/static_files.h"
 #include "studio/http/uws_loopback.h"
 #include "talOS/configuration/config_parser.h"
 #include "talOS/hardware/sim_rings.h"
@@ -384,7 +386,8 @@ std::uint16_t ParsePort(std::string_view text) {
 }
 
 std::string MissingPage(const fs::path& webroot, std::string_view page) {
-  if (const fs::path out = LinkedOut(webroot, page); !out.empty()) {
+  if (const fs::path out = studio::http::LinkedOut(webroot, page);
+      !out.empty()) {
     return "Studio's pages are not served: " + (webroot / page).string() +
            " links to " + out.string() +
            ", outside the webroot, and the bridge serves only files inside "
@@ -474,7 +477,13 @@ void ConfigureBridge(Bridge& bridge, const BridgeCliOptions& options) {
                 << options.config_path << " (" << e.what() << ")\n";
     }
   }
-  bridge.manifest_path = options.manifest_path;
+  bridge.assets.Start(AssetCacheConfig{
+      .manifest_path = options.manifest_path,
+      .field_glb_path = options.field_glb_path,
+      .robot_glb_path = options.robot_glb_path,
+      .max_manifest_bytes = kMaxManifestBytes,
+      .max_glb_bytes = kMaxFieldGlbBytes,
+  });
   if (bridge.refusal_mode) {
     bridge.drive_summary = DriveSummaryJson(BuildRefusalDriveSummary(
         ReadManifest(options.refusal_file), options.refusal_reason));

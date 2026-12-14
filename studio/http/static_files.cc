@@ -1,4 +1,4 @@
-#include "studio/bridge/static_files.h"
+#include "studio/http/static_files.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -7,12 +7,16 @@
 
 #include "studio/http/bounded_file.h"
 
-namespace studio {
+namespace studio::http {
 namespace {
 
 namespace fs = std::filesystem;
 
 constexpr std::size_t kAssetHashChars = 8;
+constexpr int kHttpStatusOk = 200;
+constexpr int kHttpStatusBadRequest = 400;
+constexpr int kHttpStatusNotFound = 404;
+constexpr int kHttpStatusContentTooLarge = 413;
 
 }  // namespace
 
@@ -73,18 +77,18 @@ StaticFileResult ReadStaticFile(const fs::path& root, std::string_view url,
   if (url.find('%') != std::string_view::npos ||
       url.find('\\') != std::string_view::npos ||
       url.find('\0') != std::string_view::npos) {
-    return {.status = 400};
+    return {.status = kHttpStatusBadRequest};
   }
   if (root.empty() || !url.starts_with('/')) {
-    return {.status = 404};
+    return {.status = kHttpStatusNotFound};
   }
   const std::string_view sub = url.substr(1);
   if (sub.empty()) {
-    return {.status = 404};
+    return {.status = kHttpStatusNotFound};
   }
   const fs::path sub_path{sub};
   if (sub_path.is_absolute()) {
-    return {.status = 404};
+    return {.status = kHttpStatusNotFound};
   }
 
   fs::path file;
@@ -92,34 +96,34 @@ StaticFileResult ReadStaticFile(const fs::path& root, std::string_view url,
   std::error_code error;
   if (options.containment == Containment::kCanonical) {
     const fs::path canonical_root = fs::weakly_canonical(root, error);
-    if (error) return {.status = 404};
+    if (error) return {.status = kHttpStatusNotFound};
     file = fs::weakly_canonical(canonical_root / sub_path, error);
-    if (error) return {.status = 404};
+    if (error) return {.status = kHttpStatusNotFound};
     relative = file.lexically_relative(canonical_root);
     if (relative.empty() || relative == "." || *relative.begin() == "..") {
-      return {.status = 404};
+      return {.status = kHttpStatusNotFound};
     }
   } else {
     relative = sub_path.lexically_normal();
     if (relative.empty() || relative == "." || relative.is_absolute() ||
         *relative.begin() == "..") {
-      return {.status = 404};
+      return {.status = kHttpStatusNotFound};
     }
     file = root / relative;
   }
 
-  studio::http::BoundedFileResult read = studio::http::ReadBoundedFile(
+  BoundedFileResult read = ReadBoundedFile(
       file, options.max_bytes,
       {.follow_symlinks = (options.containment == Containment::kLexical),
        .allow_empty = true});
   if (read.status == BoundedFileStatus::kTooLarge) {
-    return {.status = 413};
+    return {.status = kHttpStatusContentTooLarge};
   }
   if (read.status != BoundedFileStatus::kOk) {
-    return {.status = 404};
+    return {.status = kHttpStatusNotFound};
   }
   return {
-      .status = 200,
+      .status = kHttpStatusOk,
       .content_type = MimeType(file),
       .cache_control = CacheControl(relative),
       .body = std::move(read.body),
@@ -128,8 +132,8 @@ StaticFileResult ReadStaticFile(const fs::path& root, std::string_view url,
 
 BoundedFileResult ReadBoundedRegularFileWithStatus(const fs::path& path,
                                                    std::uintmax_t max_bytes) {
-  return studio::http::ReadBoundedFile(
-      path, max_bytes, {.follow_symlinks = false, .allow_empty = false});
+  return ReadBoundedFile(path, max_bytes,
+                         {.follow_symlinks = false, .allow_empty = false});
 }
 
 std::optional<std::string> ReadBoundedRegularFile(const fs::path& path,
@@ -139,4 +143,4 @@ std::optional<std::string> ReadBoundedRegularFile(const fs::path& path,
   return std::move(result.body);
 }
 
-}  // namespace studio
+}  // namespace studio::http
