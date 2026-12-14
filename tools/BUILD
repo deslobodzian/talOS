@@ -245,6 +245,9 @@ py_test(
     ],
     legacy_create_init = False,
     main = "scaffold_sim_test.py",
+    # Avoid PyCompile action-key collisions on shared tools/*.py srcs when
+    # resource tags (cpu:4) differ from other targets referencing them.
+    precompile = "disabled",
     # Launches six instrumented processes per session (two fork()s + exec per
     # spawn); under macOS TSan on a 3-vCPU hosted runner start-up takes ~1 s
     # per member and overruns the 15 s ready wait (TODO.md CI-13). The Linux

@@ -261,6 +261,9 @@ def talos_sim_test(name, sim, settle_s = 1, studio = False, **kwargs):
         args = args,
         data = [sim_label, _LOG_DUMP, _SESSION_REPORT, _REGISTRY_UNLINK],
         legacy_create_init = False,
+        # Avoid PyCompile action-key collisions on shared sim_check.py when
+        # resource tags (cpu:4) differ from other targets referencing it.
+        precompile = "disabled",
         tags = tags + [tag for tag in default_tags if tag not in tags],
         deps = [Label("@rules_python//python/runfiles")],
         **kwargs
