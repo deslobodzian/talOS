@@ -101,9 +101,16 @@ def _collect_talos_api_from_dir(base_dir, follow_symlinks=False):
                 continue
             if os.path.isfile(full):
                 found[f"{TALOS_PYTHON_PACKAGE}{name}"] = full
-    hdr = os.path.join(base_dir, NODE_API_HEADER)
-    if (follow_symlinks or not os.path.islink(hdr)) and os.path.isfile(hdr):
-        found[NODE_API_HEADER] = hdr
+    api_dir = os.path.join(base_dir, "talOS", "node_api")
+    if os.path.isdir(api_dir):
+        for name in sorted(os.listdir(api_dir)):
+            if not (name.startswith("node_api") and name.endswith(".h")):
+                continue
+            full = os.path.join(api_dir, name)
+            if not follow_symlinks and os.path.islink(full):
+                continue
+            if os.path.isfile(full):
+                found[f"talOS/node_api/{name}"] = full
     return found
 
 
@@ -157,10 +164,18 @@ def _load_standalone_talos_api(talos_root):
                 if not rpath.startswith(prefix):
                     continue
                 rel = rpath[len(prefix):]
-                if rel == NODE_API_HEADER or (
-                    rel.startswith(TALOS_PYTHON_PACKAGE)
-                    and rel.endswith(".py")
-                    and "/" not in rel[len(TALOS_PYTHON_PACKAGE):]
+                if (
+                    rel == NODE_API_HEADER
+                    or (
+                        rel.startswith("talOS/node_api/node_api")
+                        and rel.endswith(".h")
+                        and "/" not in rel[len("talOS/node_api/"):]
+                    )
+                    or (
+                        rel.startswith(TALOS_PYTHON_PACKAGE)
+                        and rel.endswith(".py")
+                        and "/" not in rel[len(TALOS_PYTHON_PACKAGE):]
+                    )
                 ):
                     if os.path.isfile(target):
                         rf_found[rel] = target

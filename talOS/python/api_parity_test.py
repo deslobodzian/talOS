@@ -427,12 +427,53 @@ def _check_python_abi_boundary(rel_path, source):
     return violations
 
 
+_LOCAL_ABI_INCLUDE_RE = re.compile(
+    r'^\s*#include\s+"talOS/node_api/([^"]+)"\s*$', re.MULTILINE
+)
+
+
+def _read_abi_header(path: Path) -> str:
+    """Read umbrella `node_api.h`, recursively expanding sibling C ABI headers
+    into a single `extern "C" { ... }` view for parity parsing."""
+    seen: set[Path] = set()
+    chunks: list[str] = []
+
+    def _visit(current: Path) -> None:
+        resolved = current.resolve()
+        if resolved in seen:
+            return
+        seen.add(resolved)
+        text = current.read_text()
+        for inc in _LOCAL_ABI_INCLUDE_RE.findall(text):
+            _visit(current.parent / inc)
+        # Strip #pragma/#include directives and per-header extern "C" guards so
+        # the flattened header keeps a single top-level extern "C" block.
+        inner = re.sub(r"^\s*#(?:pragma|include)\b[^\n]*$", "", text,
+                       flags=re.MULTILINE)
+        inner = re.sub(
+            r'#ifdef\s+__cplusplus\s*\n\s*extern\s+"C"\s*\{\s*\n\s*#endif',
+            "",
+            inner,
+        )
+        inner = re.sub(
+            r"#ifdef\s+__cplusplus\s*\n\s*\}[^\n]*\n\s*#endif",
+            "",
+            inner,
+        )
+        chunks.append(inner)
+
+    _visit(path)
+    return 'extern "C" {\n' + "\n".join(chunks) + "\n}\n"
+
+
 class ApiParityTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         files = runfiles.Create()
         read = lambda key: Path(files.Rlocation(os.environ[key])).read_text()
-        cls.raw_header = read("TALOS_ABI_HEADER")
+        cls.raw_header = _read_abi_header(
+            Path(files.Rlocation(os.environ["TALOS_ABI_HEADER"]))
+        )
         cls.abi_tree = ast.parse(read("TALOS_ABI_PYTHON"))
         cls.module_trees = {
             key: ast.parse(read(key))

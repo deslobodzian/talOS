@@ -241,6 +241,7 @@ py_test(
     size = "small",
     srcs = ["api_parity_test.py"],
     data = _TALOS_PY_SRCS + [
+        "//talOS/node_api:abi_headers",
         "//talOS/node_api:node_api.h",
     ],
     env = {

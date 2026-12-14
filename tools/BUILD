@@ -525,7 +525,7 @@ py_binary(
     name = "check_layers",
     srcs = ["check_layers.py"],
     data = [
-        "//talOS/node_api:node_api.h",
+        "//talOS/node_api:abi_headers",
         "//talOS/python:talos_py_sources",
     ],
     visibility = ["//visibility:public"],
@@ -585,7 +585,7 @@ py_test(
     ],
     data = [
         ":check_layers",
-        "//talOS/node_api:node_api.h",
+        "//talOS/node_api:abi_headers",
         "//talOS/python:talos_py_sources",
     ],
     legacy_create_init = False,
@@ -614,7 +614,7 @@ py_test(
     ],
     data = [
         ":check_layers",
-        "//talOS/node_api:node_api.h",
+        "//talOS/node_api:abi_headers",
         "//talOS/python:talos_py_sources",
     ],
     legacy_create_init = False,

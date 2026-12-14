@@ -27,6 +27,9 @@ from .python_objects import scan_python_objects
 # never names.
 TALOS_PYTHON_PACKAGE = "talOS/python/talos/"
 NODE_API_HEADER = "talOS/node_api/node_api.h"
+NODE_API_INCLUDE_RE = re.compile(
+    r'^\s*#include\s+"(talOS/node_api/[^"]+)"', re.MULTILINE
+)
 # A string naming a private module or name under `talos` (an
 # importlib.import_module / __import__ / sys.modules literal), and the C
 # ABI's library, which robot code would load only to bypass the wrapper.
@@ -89,14 +92,28 @@ def talos_python_api(files, read):
 
 
 def c_abi_symbols(files, read):
-    """The C ABI's entry point names (NODE_API_HEADER), or an empty set when
-    this repository holds none."""
+    """The C ABI's entry point names (NODE_API_HEADER and any split sibling
+    talOS/node_api/*.h headers it includes), or an empty set when this
+    repository holds none."""
     if NODE_API_HEADER not in files:
         return frozenset()
-    try:
-        return frozenset(C_ABI_SYMBOL_RE.findall(read(NODE_API_HEADER)))
-    except (OSError, UnicodeDecodeError):
-        return frozenset()
+    seen = set()
+    stack = [NODE_API_HEADER]
+    symbols = set()
+    while stack:
+        path = stack.pop()
+        if path in seen or path not in files:
+            continue
+        seen.add(path)
+        try:
+            text = read(path)
+        except (OSError, UnicodeDecodeError):
+            continue
+        symbols.update(C_ABI_SYMBOL_RE.findall(text))
+        for inc in NODE_API_INCLUDE_RE.findall(text):
+            if inc not in seen:
+                stack.append(inc)
+    return frozenset(symbols)
 
 
 def _literal_string_tuple_names(tree, parents, expr):

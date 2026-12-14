@@ -11,10 +11,27 @@ exports_files(
     visibility = ["//talOS/python:__pkg__"],
 )
 
+_NODE_API_HDRS = [
+    "node_api.h",
+    "node_api_core.h",
+    "node_api_devices.h",
+    "node_api_mechanisms.h",
+    "node_api_testing.h",
+]
+
 # Read by //talOS/python:api_parity_test and //tools:check_layers (standalone
 # robot C ABI symbol scan).
 exports_files(
-    ["node_api.h"],
+    _NODE_API_HDRS,
+    visibility = [
+        "//talOS/python:__pkg__",
+        "//tools:__pkg__",
+    ],
+)
+
+filegroup(
+    name = "abi_headers",
+    srcs = _NODE_API_HDRS,
     visibility = [
         "//talOS/python:__pkg__",
         "//tools:__pkg__",
@@ -34,7 +51,7 @@ cc_library(
 
 cc_library(
     name = "node_api_h",
-    hdrs = ["node_api.h"],
+    hdrs = _NODE_API_HDRS,
     visibility = ["//visibility:private"],
 )
 
@@ -50,7 +67,7 @@ cc_library(
         "node_api.cc",
         "target_api.cc",
     ],
-    hdrs = ["node_api.h"],
+    hdrs = _NODE_API_HDRS,
     visibility = ["//talOS:__subpackages__"],
     deps = [
         ":internal",
