@@ -58,7 +58,7 @@ void ExpectRtmsSlot() {
 
 // REQ-DEV-35
 TEST(DataFlowSizesTest, UdpFrameAndHardwareWireBudgets) {
-  static_assert(kProtocolVersion == 14);
+  static_assert(kProtocolVersion == 15);
   static_assert(kFrameHeaderSize == 40);
   static_assert(kMaxPayloadSize == 1432);
   static_assert(kMaxFrameSize == kFrameHeaderSize + kMaxPayloadSize);
@@ -66,12 +66,16 @@ TEST(DataFlowSizesTest, UdpFrameAndHardwareWireBudgets) {
   static_assert(kMaxFrameSize <= kUdpEthernetMtuPayloadBytes);
   static_assert(hw::kMotorTuningRequestSize == 120);
   static_assert(hw::kMotorTuningAckSize == 121);
+  static_assert(hw::kGatewayHealthSize == 60);
+  static_assert(kFrameHeaderSize + hw::kGatewayHealthSize == 100);
+  static_assert(hw::kGatewayHealthSize < kMaxPayloadSize);
 
-  EXPECT_EQ(kProtocolVersion, std::uint16_t{14});
+  EXPECT_EQ(kProtocolVersion, std::uint16_t{15});
   EXPECT_EQ(kFrameHeaderSize, std::size_t{40});
   EXPECT_EQ(kMaxPayloadSize, std::size_t{1432});
   EXPECT_EQ(kMaxFrameSize, std::size_t{1472});
   EXPECT_LE(kMaxFrameSize, kUdpEthernetMtuPayloadBytes);
+  EXPECT_EQ(hw::kGatewayHealthSize, std::size_t{60});
 
   // Device caps.
   static_assert(hw::kMaxMotors == 20);
@@ -239,7 +243,7 @@ TEST(DataFlowSizesTest, SharedMemorySlotsAndRegistryLayout) {
   static_assert(hw::kMaxCommandSize <= sizeof(hw::Packet::data));
   static_assert(ds::kMaxEncodedSize <= sizeof(hw::Packet::data));
 
-  ExpectRtmsSlot<bridge::BridgeStatus, 312, 320>();
+  ExpectRtmsSlot<bridge::BridgeStatus, 344, 352>();
   static_assert(sizeof(bridge::CanBusStatus) == 20);
   EXPECT_EQ(sizeof(bridge::CanBusStatus), std::size_t{20});
 

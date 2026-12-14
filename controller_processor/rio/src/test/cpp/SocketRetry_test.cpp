@@ -693,6 +693,10 @@ class FaultingEndpoint {
     if (auto injected = ConsumeInjected(injected_ds_send_)) return *injected;
     return inner_.SendFrame(type, now_us, payload, payload_size);
   }
+  protocol::UdpStatus SendGatewayHealthIfDue(
+      uint64_t now_us, const hw::GatewayLoopHealth& loop) {
+    return inner_.SendGatewayHealthIfDue(now_us, loop);
+  }
 
   struct InjectedSend {
     protocol::UdpStatus status;

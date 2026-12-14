@@ -82,6 +82,7 @@ class PhoenixBackend final : public talos::hardware::Backend {
   uint64_t neutral_send_failure_count() const {
     return neutral_send_failure_count_;
   }
+  talos::hardware::BackendHealth Health() const override;
   // Precise failure behind the last false Configure().
   std::optional<talos::hardware::ConfigError> last_config_error()
       const override;
@@ -181,6 +182,9 @@ class PhoenixBackend final : public talos::hardware::Backend {
   std::array<bool, talos::hardware::kMaxSensors> sensor_late_{};
   std::array<uint32_t, talos::hardware::kMaxSensors> sensor_peak_age_us_{};
   uint32_t last_motor_fault_mask_{0};
+  uint32_t last_sensor_fault_mask_{0};
+  uint32_t last_encoder_fault_mask_{0};
+  bool last_diagnostic_zeroed_{false};
   std::array<bool, talos::hardware::kMaxMotors> neutral_send_failing_{};
   uint64_t neutral_send_failure_count_{0};
   std::array<bool, talos::hardware::kMaxMotors> apply_failing_{};

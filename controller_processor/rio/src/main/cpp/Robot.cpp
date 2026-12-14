@@ -2,10 +2,12 @@
 
 #include <hal/DriverStation.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <limits>
 #include <optional>
 #include <random>
 #include <span>
@@ -431,6 +433,15 @@ void Robot::StartCompetition() {
     const uint64_t now_us = NowUs();
     const talos::driver_station::DriverStationData& driver_station_view =
         driver_station.Read(now_us, gateway_->config().command_timeout_us);
+    constexpr uint64_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+    const talos::hardware::GatewayLoopHealth loop_health{
+        .loop_overrun_count =
+            static_cast<uint32_t>(std::min(log_->overrun_count(), kMaxU32)),
+        .max_tick_us =
+            static_cast<uint32_t>(std::min(log_->max_tick_us(), kMaxU32)),
+        .watchdog_stall_count =
+            static_cast<uint32_t>(std::min(watchdog_->stall_count(), kMaxU32)),
+    };
     talos::rio::SocketLinkTickContext link_ctx{
         .now_us = now_us,
         .boot_id = boot_id,
@@ -443,6 +454,7 @@ void Robot::StartCompetition() {
         .loop_console = loop_console,
         .ds_buffer = ds_buffer,
         .ds_packet = ds_packet,
+        .gateway_health = &loop_health,
     };
     // The link, the console's gateway checks and the watchdog's beats: a
     // pre-arm before the endpoint's tick when one is due, and the post-tick

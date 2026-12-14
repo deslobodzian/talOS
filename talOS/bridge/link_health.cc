@@ -28,8 +28,9 @@ constexpr uint32_t kLogSendFailed = 2;
 // 8-byte alignment (talos::kMessageAlignment). ipc::Publisher lays the slot out
 // at alignof(Message), so the two agree only while this holds.
 static_assert(alignof(bridge::BridgeStatus) == 8);
-static_assert(sizeof(bridge::BridgeStatus) == 312,
-              "BridgeStatus size changed; update docs/DATA_FLOW.md");
+static_assert(
+    sizeof(bridge::BridgeStatus) == 344,
+    "BridgeStatus size changed; update tools/data_flow_sizes_test.cc");
 // Each actuator-owning subsystem owns at least one such device.
 static_assert(kMaxMotors + kMaxDigitalOutputs + kMaxPwmOutputs + kMaxLeds <=
                   kStatusMaskBits,
@@ -154,6 +155,32 @@ bridge::BridgeStatus HardwareNode::Status(uint64_t now_us) const {
   const bool clock_offset_valid =
       s.clock_.converged() && s.clock_.accuracy_valid();
   const bool clock_unsynced = state_fresh && !clock_offset_valid;
+  const bool gateway_health_valid = state_fresh && s.gateway_health_valid_;
+  const GatewayHealth& gw_health = s.latest_gateway_health_;
+  const uint32_t rio_overrun_count =
+      gateway_health_valid ? gw_health.loop_overrun_count : 0u;
+  const uint32_t rio_max_tick_us =
+      gateway_health_valid ? gw_health.max_tick_us : 0u;
+  const uint32_t rio_watchdog_stall_count =
+      gateway_health_valid ? gw_health.watchdog_stall_count : 0u;
+  const uint32_t rio_neutral_send_failure_count =
+      gateway_health_valid ? gw_health.neutral_send_failure_count : 0u;
+  const uint32_t rio_restore_attempt_count =
+      gateway_health_valid ? gw_health.restore_attempt_count : 0u;
+  const uint32_t sensor_fault_mask =
+      gateway_health_valid ? gw_health.sensor_fault_mask : 0u;
+  const uint32_t encoder_fault_mask =
+      gateway_health_valid ? gw_health.encoder_fault_mask : 0u;
+  const uint32_t motor_unlicensed_mask =
+      gateway_health_valid ? gw_health.motor_unlicensed_mask : 0u;
+  const bool alert_warning_sensor_fault =
+      gateway_health_valid &&
+      (sensor_fault_mask != 0 || encoder_fault_mask != 0);
+  const bool alert_warning_rio_overrun =
+      gateway_health_valid &&
+      (rio_overrun_count > 0 || rio_watchdog_stall_count > 0);
+  const bool alert_error_motor_unlicensed =
+      gateway_health_valid && motor_unlicensed_mask != 0;
   const HealthSample& health = s.latest_state_.health;
   const protocol::UdpStats& udp = s.peer_.stats();
   bridge::BridgeStatus status{
@@ -209,6 +236,18 @@ bridge::BridgeStatus HardwareNode::Status(uint64_t now_us) const {
       udp.decode_failures,
       udp.send_would_block,
       /*alert_error_clock_unsynced=*/clock_unsynced,
+      gateway_health_valid,
+      alert_warning_sensor_fault,
+      alert_warning_rio_overrun,
+      alert_error_motor_unlicensed,
+      rio_overrun_count,
+      rio_max_tick_us,
+      rio_watchdog_stall_count,
+      rio_neutral_send_failure_count,
+      rio_restore_attempt_count,
+      sensor_fault_mask,
+      encoder_fault_mask,
+      motor_unlicensed_mask,
   };
   s.can_buses_.Fill(status);
   return status;

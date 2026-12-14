@@ -319,6 +319,7 @@ FORBIDDEN_INCLUDE_EXACT = frozenset({
     "talOS/hardware/feedback.h",
     "talOS/hardware/gate.h",
     "talOS/hardware/gateway.h",
+    "talOS/hardware/gateway_health.h",
     "talOS/hardware/messages.h",
     "talOS/hardware/packet.h",
     "talOS/hardware/sim_backend.h",

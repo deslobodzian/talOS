@@ -6,6 +6,7 @@
 #include <span>
 
 #include "config.h"
+#include "gateway_health.h"
 
 namespace talos::hardware {
 enum class Mode : uint8_t {

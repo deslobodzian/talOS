@@ -1,23 +1,28 @@
 """RoboRIO UDP wire frame, State, Command, Driver Station, and boot-id decoders.
 
 Leaf module of `tools/rio_loop`: standard library only (`re`, `struct`).
-Decodes protocol version 13 frames matching `talOS/hardware/messages.cc`,
-`talOS/protocol/frame.h`, and `talOS/driver_station/driver_station.cc`, plus
-gateway boot-id agreement checks (REQ-SAFE-11).
+Decodes protocol version 15 frames matching `talOS/hardware/messages.cc`,
+`talOS/hardware/gateway_health.cc`, `talOS/protocol/frame.h`, and
+`talOS/driver_station/driver_station.cc`, plus gateway boot-id agreement checks
+(REQ-SAFE-11).
 """
 
 import re
 import struct
 
 # What the scenario decodes of the RoboRIO link, as talOS/hardware/messages.cc
-# and talOS/protocol/frame.h encode it at protocol version 13. A frame of
+# and talOS/protocol/frame.h encode it at protocol version 15. A frame of
 # another version fails the run rather than being misread: a layout change
 # updates this decoder (RULES.md 9).
-PROTOCOL_VERSION = 14
+PROTOCOL_VERSION = 15
 FRAME_MAGIC = 0x4F4952534F4C4154
 FRAME_HEADER = struct.Struct("<QHHHHQQII")
 STATE_FRAME, COMMAND_FRAME, DRIVER_STATION_FRAME = 20, 21, 24
-TUNING_FRAME, TUNING_ACK_FRAME = 26, 27
+TUNING_FRAME, TUNING_ACK_FRAME, GATEWAY_HEALTH_FRAME = 26, 27, 28
+# boot, config, sample_time_us; overrun, max_tick_us, watchdog_stall,
+# neutral_send_failure, restore_attempt, sensor_fault_mask, encoder_fault_mask,
+# motor_unlicensed_mask, flags.
+GATEWAY_HEALTH = struct.Struct("<3Q9I")
 # config, boot, epoch, sample time, last command sequence, clock probe, tick
 # sequence, build revision; build program and dirty; flags; eight u8 counts.
 STATE_BASE = struct.Struct("<8QBBI8B")
@@ -195,6 +200,28 @@ def state_ids(state):
             tuple(d[0] for d in state["digital_outputs"]),
             tuple(p[0] for p in state["pwm_outputs"]),
             tuple(l[0] for l in state.get("leds", ())))
+
+
+def decode_gateway_health(payload):
+    """The fields of a GatewayHealth frame (type 28), as a dict."""
+    if len(payload) != GATEWAY_HEALTH.size:
+        raise RuntimeError(
+            f"GatewayHealth of {len(payload)} bytes, expected "
+            f"{GATEWAY_HEALTH.size}: update this script's decoder")
+    (boot, config, sample_us, loop_overruns, max_tick_us, watchdog_stalls,
+     neutral_send_failures, restore_attempts, sensor_fault_mask,
+     encoder_fault_mask, motor_unlicensed_mask, flags) = (
+         GATEWAY_HEALTH.unpack_from(payload))
+    return {
+        "boot": boot, "config": config, "sample_us": sample_us,
+        "loop_overrun_count": loop_overruns, "max_tick_us": max_tick_us,
+        "watchdog_stall_count": watchdog_stalls,
+        "neutral_send_failure_count": neutral_send_failures,
+        "restore_attempt_count": restore_attempts,
+        "sensor_fault_mask": sensor_fault_mask,
+        "encoder_fault_mask": encoder_fault_mask,
+        "motor_unlicensed_mask": motor_unlicensed_mask, "flags": flags,
+    }
 
 
 def decode_driver_station(payload):

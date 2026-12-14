@@ -137,6 +137,7 @@ cc_library(
     srcs = [
         "config_wire.cc",
         "gateway.cc",
+        "gateway_health.cc",
         "messages.cc",
         "tuning.cc",
     ],
@@ -151,6 +152,7 @@ cc_library(
         # transport.
         "gate.h",
         "gateway.h",
+        "gateway_health.h",
         "messages.h",
         "packet.h",
         "tuning.h",
@@ -173,6 +175,7 @@ cc_library(
 # UDP transport Endpoint wrapping Gateway over //talOS/protocol (sockets).
 cc_library(
     name = "endpoint",
+    srcs = ["endpoint.cc"],
     hdrs = ["endpoint.h"],
     visibility = [
         "//controller_processor/rio:__pkg__",

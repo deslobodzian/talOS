@@ -284,6 +284,11 @@ void HardwareNode::HandleGatewayFrame(const protocol::DecodedFrame& frame,
       if (ack.config_id == s.config_id_) {
         if (ack.status == ConfigAckStatus::kOk) {
           s.is_configured_ = true;
+          if (s.gateway_health_valid_ &&
+              s.latest_gateway_health_.config_id != s.config_id_) {
+            s.gateway_health_valid_ = false;
+            s.latest_gateway_health_ = {};
+          }
           s.config_push_backoff_us_ = kInitialConfigPushBackoffUs;
           s.config_refusal_logged_ = false;
           s.last_config_refusal_status_ = ConfigAckStatus::kOk;
@@ -390,6 +395,8 @@ void HardwareNode::HandleGatewayFrame(const protocol::DecodedFrame& frame,
     // config refusal from before the outage until the fresh push is answered.
     if (s.state_accepted_ && !s.StateFresh(now_us)) {
       if (s.link_ready_) s.UpdateLinkReady(now_us);
+      s.gateway_health_valid_ = false;
+      s.latest_gateway_health_ = {};
       s.config_refusal_logged_ = false;
       s.last_config_refusal_status_ = ConfigAckStatus::kOk;
       s.last_config_refusal_reason_len_ = 0;
@@ -397,6 +404,8 @@ void HardwareNode::HandleGatewayFrame(const protocol::DecodedFrame& frame,
     s.last_state_receipt_us_ = now_us;
     s.state_accepted_ = true;
     if (state.boot_id != s.last_boot_id_) {
+      s.gateway_health_valid_ = false;
+      s.latest_gateway_health_ = {};
       s.config_push_backoff_us_ = kInitialConfigPushBackoffUs;
       s.config_refusal_logged_ = false;
       if (s.last_boot_id_ != 0) {
@@ -424,6 +433,11 @@ void HardwareNode::HandleGatewayFrame(const protocol::DecodedFrame& frame,
         s.last_boot_id_ != 0 && state.boot_id != s.last_boot_id_;
     if (boot_changed || state.config_id != s.config_id_) {
       s.is_configured_ = false;
+    }
+    if (s.gateway_health_valid_ &&
+        state.config_id != s.latest_state_.config_id) {
+      s.gateway_health_valid_ = false;
+      s.latest_gateway_health_ = {};
     }
     if (boot_changed || state.config_id != s.config_id_ || !s.is_configured_) {
       if (ElapsedUs(now_us, s.last_push_time_us_) >=
@@ -490,6 +504,27 @@ void HardwareNode::HandleGatewayFrame(const protocol::DecodedFrame& frame,
       s.Publish(*s.ds_pub_, kDriverStationSourceId, pkt, now_us);
     }
     ++s.driver_station_packets_received_;
+    return;
+  }
+
+  if (frame.header.type == protocol::FrameType::kGatewayHealth) {
+    GatewayHealth health{};
+    if (!Decode({frame.payload, frame.payload_size}, health) ||
+        s.last_boot_id_ == 0 || health.boot_id != s.last_boot_id_ ||
+        !s.StateFresh(now_us)) {
+      return;
+    }
+    if (s.is_configured_) {
+      if (health.config_id != s.config_id_) return;
+    } else if (health.config_id != 0 && health.config_id != s.config_id_) {
+      return;
+    }
+    if (s.gateway_health_valid_ &&
+        health.sample_time_us <= s.latest_gateway_health_.sample_time_us) {
+      return;
+    }
+    s.latest_gateway_health_ = health;
+    s.gateway_health_valid_ = true;
     return;
   }
 

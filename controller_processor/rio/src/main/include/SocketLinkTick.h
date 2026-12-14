@@ -12,6 +12,7 @@
 #include "SocketRetry.h"
 #include "driver_station/driver_station.h"
 #include "driver_station/sampler.h"
+#include "hardware/gateway_health.h"
 #include "protocol/udp.h"
 
 namespace talos::rio {
@@ -43,6 +44,8 @@ struct SocketLinkTickContext {
   LoopConsole& loop_console;
   std::array<uint8_t, protocol::kMaxPayloadSize>& ds_buffer;
   driver_station::DriverStationData& ds_packet;
+  // Optional outer loop stats for 10 Hz FrameType::kGatewayHealth emission.
+  const hardware::GatewayLoopHealth* gateway_health{nullptr};
 };
 
 template <typename EndpointLike, typename GatewayLike, typename OpenInitial,
@@ -239,6 +242,12 @@ void TickSocketLink(SocketLinkTickContext& ctx, EndpointLike& endpoint,
       } else {
         ctx.ds_sampler.RevertSample();
       }
+    }
+    if (ctx.gateway_health != nullptr && ctx.socket_retry.open()) {
+      const auto health_status =
+          endpoint.SendGatewayHealthIfDue(now_us, *ctx.gateway_health);
+      sent(health_status);
+      ctx.log.ClosePhase(TickPhase::kLink, now_ns());
     }
   } else {
     gateway.Tick(now_us, false);

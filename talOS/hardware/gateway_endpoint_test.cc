@@ -567,5 +567,90 @@ TEST(Endpoint, PendingDegradedConfigureDoesNotBlockTicksAndRecoversDevice) {
   EXPECT_EQ(rig.backend.last_requests[0].mode, Mode::kDutyCycle);
 }
 
+// REQ-OPS-20, REQ-OPS-51: SendGatewayHealthIfDue emits
+// FrameType::kGatewayHealth at 10 Hz (every kGatewayHealthPeriodUs = 100 ms)
+// without altering the 200 Hz State cadence, and retries on the next tick after
+// a transient send drop.
+TEST(Endpoint, SendGatewayHealthIfDueEmitsAt10HzWithoutAlteringStateCadence) {
+  const Config cfg = SwerveConfig(true);
+  EndpointRig rig{cfg, 3020};
+  rig.backend.health.neutral_send_failure_count = 2;
+  rig.backend.health.motor_unlicensed_mask = uint32_t{1} << 1;
+  rig.backend.health.diagnostic_zeroed = true;
+  ASSERT_TRUE(rig.ConnectSynchronous());
+
+  constexpr uint64_t kTickPeriodUs = 5'000;
+  constexpr std::size_t kTicks = 45;  // 225 ms -> 3 health frames at 10 Hz
+  const GatewayLoopHealth loop{
+      .loop_overrun_count = 3,
+      .max_tick_us = 6'100,
+      .watchdog_stall_count = 1,
+  };
+
+  uint64_t now_us = 10'000;
+  for (std::size_t i = 0; i < kTicks; ++i, now_us += kTickPeriodUs) {
+    ASSERT_EQ(rig.endpoint.Tick(now_us, false), protocol::UdpStatus::kOk);
+    ASSERT_EQ(rig.endpoint.SendGatewayHealthIfDue(now_us, loop),
+              protocol::UdpStatus::kOk);
+  }
+
+  std::size_t state_count = 0;
+  std::vector<GatewayHealth> health_frames;
+  protocol::DecodedFrame frame{};
+  while (rig.companion.TryReceive(&frame) == protocol::UdpStatus::kOk) {
+    if (frame.header.type == protocol::FrameType::kHardwareState) {
+      ++state_count;
+    } else if (frame.header.type == protocol::FrameType::kGatewayHealth) {
+      GatewayHealth health{};
+      ASSERT_TRUE(Decode({frame.payload, frame.payload_size}, health));
+      health_frames.push_back(health);
+    }
+  }
+  EXPECT_EQ(state_count, kTicks);
+  ASSERT_EQ(health_frames.size(), 3u);
+  EXPECT_EQ(health_frames[0].sample_time_us, 10'000u);
+  EXPECT_EQ(health_frames[1].sample_time_us, 110'000u);
+  EXPECT_EQ(health_frames[2].sample_time_us, 210'000u);
+  for (const auto& h : health_frames) {
+    EXPECT_EQ(h.boot_id, 3020u);
+    EXPECT_EQ(h.config_id, ConfigurationId(cfg));
+    EXPECT_EQ(h.loop_overrun_count, 3u);
+    EXPECT_EQ(h.max_tick_us, 6'100u);
+    EXPECT_EQ(h.watchdog_stall_count, 1u);
+    EXPECT_EQ(h.neutral_send_failure_count, 2u);
+    EXPECT_EQ(h.motor_unlicensed_mask, uint32_t{1} << 1);
+    EXPECT_EQ(h.flags, kGatewayHealthDiagnosticZeroed);
+  }
+
+  // A transient EAGAIN on a due health send leaves the cadence timestamp
+  // unchanged so the very next tick retries instead of waiting 100 ms.
+  static bool drop_once = true;
+  drop_once = true;
+  rig.endpoint.SetSendErrorSeam([](protocol::FrameType type) -> int {
+    if (type == protocol::FrameType::kGatewayHealth && drop_once) {
+      drop_once = false;
+      return EAGAIN;
+    }
+    return 0;
+  });
+  const uint64_t due_us = 310'000;
+  EXPECT_EQ(rig.endpoint.SendGatewayHealthIfDue(due_us, loop),
+            protocol::UdpStatus::kWouldBlock);
+  EXPECT_EQ(rig.endpoint.SendGatewayHealthIfDue(due_us + kTickPeriodUs, loop),
+            protocol::UdpStatus::kOk);
+  rig.endpoint.SetSendErrorSeam(nullptr);
+
+  bool got_retry = false;
+  while (rig.companion.TryReceive(&frame) == protocol::UdpStatus::kOk) {
+    if (frame.header.type == protocol::FrameType::kGatewayHealth) {
+      GatewayHealth health{};
+      ASSERT_TRUE(Decode({frame.payload, frame.payload_size}, health));
+      EXPECT_EQ(health.sample_time_us, due_us + kTickPeriodUs);
+      got_retry = true;
+    }
+  }
+  EXPECT_TRUE(got_retry);
+}
+
 }  // namespace
 }  // namespace talos::hardware

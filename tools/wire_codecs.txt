@@ -17,6 +17,8 @@ codec talOS/driver_station/driver_station.cc
 codec talOS/driver_station/virtual_ds_wire.h
 codec talOS/hardware/messages.h
 codec talOS/hardware/messages.cc
+codec talOS/hardware/gateway_health.h
+codec talOS/hardware/gateway_health.cc
 codec talOS/hardware/config_wire.h
 codec talOS/hardware/config_wire.cc
 codec talOS/hardware/tuning.h

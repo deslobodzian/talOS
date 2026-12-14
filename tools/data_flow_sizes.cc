@@ -117,6 +117,13 @@ int main() {
   Print("config_ack.headroom_bytes",
         kMaxPayloadSize - sizeof(hw::ConfigAckPayload));
 
+  // GatewayHealth, type 28.
+  Print("gateway_health.payload_bytes", hw::kGatewayHealthSize);
+  Print("gateway_health.frame_bytes",
+        kFrameHeaderSize + hw::kGatewayHealthSize);
+  Print("gateway_health.headroom_bytes",
+        kMaxPayloadSize - hw::kGatewayHealthSize);
+
   // DriverStation, type 24.
   Print("ds.max_payload_bytes", ds::kMaxEncodedSize);
   Print("ds.max_frame_bytes", kFrameHeaderSize + ds::kMaxEncodedSize);

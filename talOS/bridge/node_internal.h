@@ -297,6 +297,8 @@ struct HardwareNode::Impl {
   bool log_failure_reported_{false};
   bool log_gap_reported_{false};
   State latest_state_{};
+  GatewayHealth latest_gateway_health_{};
+  bool gateway_health_valid_{false};
   CanBusTable can_buses_{0};
 
   uint64_t next_introspection_us_{0};

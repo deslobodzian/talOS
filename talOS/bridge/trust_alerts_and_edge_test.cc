@@ -1012,5 +1012,173 @@ TEST_F(HardwareNodeTrustTest, CliRejectsMalformedAndNegativeNumericFlags) {
   }
 }
 
+// REQ-OPS-20, REQ-SAFE-07, REQ-OPS-51: FrameType::kGatewayHealth populates
+// BridgeStatus health counters/masks and alerts, rejects foreign boot, wrong
+// config, malformed/out-of-order frames, and clears on stale link, config
+// change, or gateway reboot.
+TEST_F(HardwareNodeTrustTest,
+       GatewayHealthIngestAlertsAndResetsOnBootConfigAndStaleLink) {
+  Bridge rig{cfg};
+  auto& node = rig.node;
+  auto& gateway = rig.gateway;
+
+  const auto send_health = [&](const GatewayHealth& h, uint64_t now_us) {
+    std::array<uint8_t, kGatewayHealthSize> wire{};
+    ASSERT_EQ(Encode(h, wire), kGatewayHealthSize);
+    gateway.Receive(protocol::FrameType::kGatewayHealth, now_us, wire);
+    node.Tick(now_us);
+  };
+
+  // Before any State: ignored.
+  GatewayHealth h{};
+  h.boot_id = 100;
+  h.config_id = config_id;
+  h.sample_time_us = 10'000;
+  h.loop_overrun_count = 2;
+  send_health(h, 10'000);
+  EXPECT_FALSE(node.Status(10'000).gateway_health_valid());
+  EXPECT_FALSE(node.Status(10'000).alert_warning_rio_overrun());
+
+  // Establish boot 100 and configure it.
+  uint64_t now = 20'000;
+  ASSERT_TRUE(gateway.Deliver(TrustState(config_id, 100, 1, now), now));
+  Acknowledge(rig, config_id, now);
+  (void)gateway.TakeSent();
+
+  // Foreign boot and wrong config (both 0 and mismatched id while configured)
+  // are rejected.
+  GatewayHealth foreign_boot = h;
+  foreign_boot.boot_id = 999;
+  foreign_boot.sample_time_us = now;
+  send_health(foreign_boot, now);
+  EXPECT_FALSE(node.Status(now).gateway_health_valid());
+
+  for (const uint64_t bad_cfg : {uint64_t{0}, config_id ^ 1u}) {
+    GatewayHealth wrong_cfg = h;
+    wrong_cfg.config_id = bad_cfg;
+    wrong_cfg.sample_time_us = now;
+    send_health(wrong_cfg, now);
+    EXPECT_FALSE(node.Status(now).gateway_health_valid());
+  }
+
+  // Truncated payload is rejected cleanly.
+  const std::array<uint8_t, kGatewayHealthSize - 1> truncated{};
+  gateway.Receive(protocol::FrameType::kGatewayHealth, now, truncated);
+  node.Tick(now);
+  EXPECT_FALSE(node.Status(now).gateway_health_valid());
+
+  // Valid health frame populates every field and raises matching alerts.
+  h.boot_id = 100;
+  h.config_id = config_id;
+  h.sample_time_us = now;
+  h.loop_overrun_count = 3;
+  h.max_tick_us = 6'500;
+  h.watchdog_stall_count = 1;
+  h.neutral_send_failure_count = 4;
+  h.restore_attempt_count = 2;
+  h.sensor_fault_mask = 0x1u;
+  h.encoder_fault_mask = 0x2u;
+  h.motor_unlicensed_mask = 0x4u;
+  h.flags = kGatewayHealthDiagnosticZeroed;
+  send_health(h, now);
+  {
+    const auto st = node.Status(now);
+    EXPECT_TRUE(st.gateway_health_valid());
+    EXPECT_EQ(st.rio_overrun_count(), 3u);
+    EXPECT_EQ(st.rio_max_tick_us(), 6'500u);
+    EXPECT_EQ(st.rio_watchdog_stall_count(), 1u);
+    EXPECT_EQ(st.rio_neutral_send_failure_count(), 4u);
+    EXPECT_EQ(st.rio_restore_attempt_count(), 2u);
+    EXPECT_EQ(st.sensor_fault_mask(), 0x1u);
+    EXPECT_EQ(st.encoder_fault_mask(), 0x2u);
+    EXPECT_EQ(st.motor_unlicensed_mask(), 0x4u);
+    EXPECT_TRUE(st.alert_warning_sensor_fault());
+    EXPECT_TRUE(st.alert_warning_rio_overrun());
+    EXPECT_TRUE(st.alert_error_motor_unlicensed());
+  }
+
+  // Out-of-order / duplicate sample_time_us does not overwrite newer health.
+  GatewayHealth stale_sample = h;
+  stale_sample.loop_overrun_count = 99;
+  send_health(stale_sample, now);
+  EXPECT_EQ(node.Status(now).rio_overrun_count(), 3u);
+
+  // Newer health clearing faults clears all three alerts while remaining valid.
+  now += 100'000;
+  ASSERT_TRUE(gateway.Deliver(TrustState(config_id, 100, 1, now), now));
+  GatewayHealth clean{};
+  clean.boot_id = 100;
+  clean.config_id = config_id;
+  clean.sample_time_us = now;
+  clean.max_tick_us = 1'200;
+  send_health(clean, now);
+  {
+    const auto st = node.Status(now);
+    EXPECT_TRUE(st.gateway_health_valid());
+    EXPECT_EQ(st.rio_max_tick_us(), 1'200u);
+    EXPECT_FALSE(st.alert_warning_sensor_fault());
+    EXPECT_FALSE(st.alert_warning_rio_overrun());
+    EXPECT_FALSE(st.alert_error_motor_unlicensed());
+  }
+
+  // Individual fault sources raise their alerts independently.
+  now += 100'000;
+  ASSERT_TRUE(gateway.Deliver(TrustState(config_id, 100, 1, now), now));
+  GatewayHealth enc_and_wd = clean;
+  enc_and_wd.sample_time_us = now;
+  enc_and_wd.encoder_fault_mask = 0x1u;
+  enc_and_wd.watchdog_stall_count = 1u;
+  send_health(enc_and_wd, now);
+  {
+    const auto st = node.Status(now);
+    EXPECT_TRUE(st.alert_warning_sensor_fault());
+    EXPECT_TRUE(st.alert_warning_rio_overrun());
+    EXPECT_FALSE(st.alert_error_motor_unlicensed());
+  }
+
+  // Stale link clears gateway_health_valid, zeroes fields, and clears alerts;
+  // recovering the link keeps it cleared until a fresh health frame arrives.
+  const uint64_t stale_us = now + timeout_us;
+  {
+    const auto st = node.Status(stale_us);
+    EXPECT_FALSE(st.gateway_health_valid());
+    EXPECT_EQ(st.rio_watchdog_stall_count(), 0u);
+    EXPECT_EQ(st.encoder_fault_mask(), 0u);
+    EXPECT_FALSE(st.alert_warning_sensor_fault());
+    EXPECT_FALSE(st.alert_warning_rio_overrun());
+    EXPECT_FALSE(st.alert_error_motor_unlicensed());
+  }
+  now = stale_us + 5'000;
+  ASSERT_TRUE(gateway.Deliver(TrustState(config_id, 100, 1, now), now));
+  EXPECT_FALSE(node.Status(now).gateway_health_valid());
+
+  // Re-establish health, then verify a config change clears it.
+  h.sample_time_us = now;
+  send_health(h, now);
+  ASSERT_TRUE(node.Status(now).gateway_health_valid());
+  now += 5'000;
+  ASSERT_TRUE(gateway.Deliver(TrustState(config_id ^ 0xFFu, 100, 1, now), now));
+  EXPECT_FALSE(node.Status(now).gateway_health_valid());
+
+  // Re-establish on matching config, then verify a new gateway boot clears it.
+  now += 5'000;
+  ASSERT_TRUE(gateway.Deliver(TrustState(config_id, 100, 1, now), now));
+  Acknowledge(rig, config_id, now);
+  h.sample_time_us = now;
+  send_health(h, now);
+  ASSERT_TRUE(node.Status(now).gateway_health_valid());
+
+  // Trigger a clock probe and enter boot 200 echoing that probe.
+  now += 50'000;
+  node.Tick(now);
+  const auto probes = ClockProbes(gateway.TakeSent());
+  ASSERT_FALSE(probes.empty());
+  State reboot_state = TrustState(config_id, 200, 1, 5'000);
+  reboot_state.clock_probe_time_us = probes.back();
+  ASSERT_TRUE(gateway.Deliver(reboot_state, now));
+  EXPECT_FALSE(node.Status(now).gateway_health_valid());
+  EXPECT_FALSE(node.Status(now).alert_error_motor_unlicensed());
+}
+
 }  // namespace
 }  // namespace talos::hardware

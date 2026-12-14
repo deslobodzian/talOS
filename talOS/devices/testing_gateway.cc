@@ -416,12 +416,24 @@ void SimHardware::Impl::Publish() {
       state.build.revision,
       0,
       0,
-      0,                                       // socket_send_failures_count
-      0,                                       // socket_reopens_count
-      0,                                       // state_sequence_gaps_count
-      0,                                       // state_decode_failures_count
-      0,                                       // socket_send_would_block_count
-      states_sent > 0 && !clock.converged()};  // alert_error_clock_unsynced
+      0,                                      // socket_send_failures_count
+      0,                                      // socket_reopens_count
+      0,                                      // state_sequence_gaps_count
+      0,                                      // state_decode_failures_count
+      0,                                      // socket_send_would_block_count
+      states_sent > 0 && !clock.converged(),  // alert_error_clock_unsynced
+      false,                                  // gateway_health_valid
+      false,                                  // alert_warning_sensor_fault
+      false,                                  // alert_warning_rio_overrun
+      false,                                  // alert_error_motor_unlicensed
+      0,                                      // rio_overrun_count
+      0,                                      // rio_max_tick_us
+      0,                                      // rio_watchdog_stall_count
+      0,                                      // rio_neutral_send_failure_count
+      0,                                      // rio_restore_attempt_count
+      0,                                      // sensor_fault_mask
+      0,                                      // encoder_fault_mask
+      0};                                     // motor_unlicensed_mask
   can_buses.Fill(status);
   sim.publish(::bridge::topics::kStatus, status);
 }

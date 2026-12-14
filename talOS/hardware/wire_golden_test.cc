@@ -30,7 +30,7 @@ namespace talos::hardware {
 namespace {
 
 // The encodings this file pins and the protocol version they belong to.
-constexpr std::uint16_t kGoldenVersion = 14;
+constexpr std::uint16_t kGoldenVersion = 15;
 constexpr std::size_t kStateBytes = 1427;
 constexpr std::uint64_t kStateHash = 0x2c1becc42372bd69;
 constexpr std::size_t kCommandBytes = 528;
@@ -43,6 +43,8 @@ constexpr std::size_t kTuningRequestBytes = 120;
 constexpr std::uint64_t kTuningRequestHash = 0x95259ed57b1d7626;
 constexpr std::size_t kTuningAckBytes = 121;
 constexpr std::uint64_t kTuningAckHash = 0x45f3594ee597e5b8;
+constexpr std::size_t kGatewayHealthBytes = 60;
+constexpr std::uint64_t kGatewayHealthHash = 0x5d312749b32b3dd4;
 
 std::uint64_t Fnv1a64(std::span<const std::uint8_t> bytes) {
   std::uint64_t hash = 0xcbf29ce484222325ull;
@@ -417,6 +419,36 @@ TEST(WireGolden, TuningBytesBelongToTheirProtocolVersion) {
       << "the MotorTuningAck encoding changed: bump kProtocolVersion and "
          "regenerate this constant (now "
       << ack_size << " bytes, hash " << Hex(ack_hash) << ")";
+}
+
+// Guards: the GatewayHealth bytes of protocol kGoldenVersion
+// (FrameType::kGatewayHealth).
+// REQ-OPS-51
+TEST(WireGolden, GatewayHealthBytesBelongToTheirProtocolVersion) {
+  ASSERT_EQ(protocol::kProtocolVersion, kGoldenVersion);
+  GatewayHealth health{};
+  health.boot_id = 0x1112131415161718ull;
+  health.config_id = 0x0102030405060708ull;
+  health.sample_time_us = 0x2122232425262728ull;
+  health.loop_overrun_count = 0x31323334u;
+  health.max_tick_us = 0x41424344u;
+  health.watchdog_stall_count = 0x51525354u;
+  health.neutral_send_failure_count = 0x61626364u;
+  health.restore_attempt_count = 0x71727374u;
+  health.sensor_fault_mask = 0x81828384u;
+  health.encoder_fault_mask = 0x91929394u;
+  health.motor_unlicensed_mask = 0xa1a2a3a4u;
+  health.flags = kGatewayHealthDiagnosticZeroed;
+  std::array<std::uint8_t, kGatewayHealthSize> bytes{};
+  const std::size_t size = Encode(health, bytes);
+  const std::uint64_t hash = Fnv1a64(std::span{bytes}.first(size));
+  EXPECT_TRUE(size == kGatewayHealthBytes && hash == kGatewayHealthHash)
+      << "the GatewayHealth encoding changed: bump kProtocolVersion and "
+         "regenerate this constant (now "
+      << size << " bytes, hash " << Hex(hash) << ")";
+  GatewayHealth decoded{};
+  ASSERT_TRUE(Decode(std::span{bytes}.first(size), decoded));
+  EXPECT_EQ(decoded, health);
 }
 
 }  // namespace

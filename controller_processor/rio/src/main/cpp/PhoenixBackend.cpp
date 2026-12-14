@@ -368,6 +368,9 @@ bool PhoenixBackend::Configure(const hw::Config& c) {
   sensor_late_.fill(false);
   sensor_peak_age_us_.fill(0);
   last_motor_fault_mask_ = 0;
+  last_sensor_fault_mask_ = 0;
+  last_encoder_fault_mask_ = 0;
+  last_diagnostic_zeroed_ = false;
   neutral_send_failing_.fill(false);
   apply_failing_.fill(false);
   apply_failed_.clear();

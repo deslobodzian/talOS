@@ -1188,5 +1188,119 @@ TEST(Messages, EncodeSanitizedMatchesEncodeAndRejectsNonFinite) {
   EXPECT_EQ(EncodeSanitized(f32_overflow, fast_bytes), 0u);
 }
 
+// REQ-OPS-51, REQ-SAFE-07: GatewayHealth encodes deterministically in
+// little-endian (kGatewayHealthSize == 60 B) and fails closed on truncated,
+// oversized, too-small-buffer, or unknown-flag payloads without mutating `out`.
+TEST(Messages, GatewayHealthRoundTripsAndFailsClosedOnInvalidWire) {
+  GatewayHealth h{};
+  h.boot_id = 0x1112131415161718ull;
+  h.config_id = 0x0102030405060708ull;
+  h.sample_time_us = 0x2122232425262728ull;
+  h.loop_overrun_count = 3;
+  h.max_tick_us = 6'400;
+  h.watchdog_stall_count = 1;
+  h.neutral_send_failure_count = 7;
+  h.restore_attempt_count = 2;
+  h.sensor_fault_mask = 0x00000005u;
+  h.encoder_fault_mask = 0x00000002u;
+  h.motor_unlicensed_mask = 0x00000010u;
+  h.flags = kGatewayHealthDiagnosticZeroed;
+
+  std::array<uint8_t, kGatewayHealthSize> wire{};
+  ASSERT_EQ(Encode(h, wire), kGatewayHealthSize);
+  // First 8 bytes are boot_id in little-endian.
+  EXPECT_EQ(wire[0], 0x18u);
+  EXPECT_EQ(wire[7], 0x11u);
+  // Last 4 bytes are flags in little-endian.
+  EXPECT_EQ(wire[56], 0x01u);
+  EXPECT_EQ(wire[57], 0x00u);
+  EXPECT_EQ(wire[58], 0x00u);
+  EXPECT_EQ(wire[59], 0x00u);
+
+  GatewayHealth decoded{};
+  ASSERT_TRUE(Decode(wire, decoded));
+  EXPECT_EQ(decoded, h);
+
+  // Buffer too small to encode.
+  EXPECT_EQ(Encode(h, std::span{wire}.first(kGatewayHealthSize - 1)), 0u);
+
+  // Unknown flag bit rejected on both Encode and Decode.
+  GatewayHealth unknown_flags = h;
+  unknown_flags.flags = uint32_t{1} << 1;
+  EXPECT_EQ(Encode(unknown_flags, wire), 0u);
+
+  GatewayHealth sentinel = h;
+  EXPECT_FALSE(Decode(std::span{wire}.first(kGatewayHealthSize - 1), sentinel));
+  EXPECT_EQ(sentinel, h);
+
+  std::array<uint8_t, kGatewayHealthSize + 1> oversized{};
+  std::copy(wire.begin(), wire.end(), oversized.begin());
+  EXPECT_FALSE(Decode(oversized, sentinel));
+  EXPECT_EQ(sentinel, h);
+
+  auto bad_flags = wire;
+  bad_flags[56] |= 0x02u;
+  EXPECT_FALSE(Decode(bad_flags, sentinel));
+  EXPECT_EQ(sentinel, h);
+}
+
+// REQ-OPS-20, REQ-SAFE-07: Gateway::BuildGatewayHealth populates loop stats,
+// backend health counters/masks, and gateway-side invalid sensor/encoder bits
+// when configured, while zeroing device masks and config_id before configure.
+TEST(Messages, GatewayBuildGatewayHealthFoldsBackendLoopAndDeviceMasks) {
+  FakeBackend backend;
+  backend.health.neutral_send_failure_count = 4;
+  backend.health.sensor_fault_mask = uint32_t{1} << 3;
+  backend.health.encoder_fault_mask = uint32_t{1} << 1;
+  backend.health.motor_unlicensed_mask = uint32_t{1} << 2;
+  backend.health.diagnostic_zeroed = true;
+
+  const GatewayLoopHealth loop{
+      .loop_overrun_count = 5,
+      .max_tick_us = 7'250,
+      .watchdog_stall_count = 1,
+  };
+
+  // Unconfigured gateway keeps boot/loop/neutral counters but zeroes
+  // config_id and device-indexed masks.
+  Gateway unconfigured{backend, 777};
+  unconfigured.Tick(10'000, false);
+  const GatewayHealth unconf_health =
+      unconfigured.BuildGatewayHealth(10'000, loop);
+  EXPECT_EQ(unconf_health.boot_id, 777u);
+  EXPECT_EQ(unconf_health.config_id, 0u);
+  EXPECT_EQ(unconf_health.sample_time_us, 10'000u);
+  EXPECT_EQ(unconf_health.loop_overrun_count, 5u);
+  EXPECT_EQ(unconf_health.max_tick_us, 7'250u);
+  EXPECT_EQ(unconf_health.watchdog_stall_count, 1u);
+  EXPECT_EQ(unconf_health.neutral_send_failure_count, 4u);
+  EXPECT_EQ(unconf_health.sensor_fault_mask, 0u);
+  EXPECT_EQ(unconf_health.encoder_fault_mask, 0u);
+  EXPECT_EQ(unconf_health.motor_unlicensed_mask, 0u);
+  EXPECT_EQ(unconf_health.flags, 0u);
+
+  // Configured gateway folds invalid sensor slot 0 with backend's bit 3.
+  const Config cfg = SwerveConfig(true);
+  ASSERT_FALSE(cfg.sensors.empty());
+  backend.invalid_sensor = cfg.sensors[0].id;
+  Gateway configured{cfg, backend, 888};
+  configured.Tick(20'000, false);
+  const GatewayHealth conf_health = configured.BuildGatewayHealth(20'000, loop);
+  EXPECT_EQ(conf_health.boot_id, 888u);
+  EXPECT_EQ(conf_health.config_id, ConfigurationId(cfg));
+  EXPECT_EQ(conf_health.sample_time_us, 20'000u);
+  EXPECT_EQ(conf_health.loop_overrun_count, 5u);
+  EXPECT_EQ(conf_health.max_tick_us, 7'250u);
+  EXPECT_EQ(conf_health.watchdog_stall_count, 1u);
+  EXPECT_EQ(conf_health.neutral_send_failure_count, 4u);
+  EXPECT_EQ(conf_health.restore_attempt_count,
+            configured.restore_attempt_count());
+  EXPECT_EQ(conf_health.sensor_fault_mask,
+            (uint32_t{1} << 0) | (uint32_t{1} << 3));
+  EXPECT_EQ(conf_health.encoder_fault_mask, uint32_t{1} << 1);
+  EXPECT_EQ(conf_health.motor_unlicensed_mask, uint32_t{1} << 2);
+  EXPECT_EQ(conf_health.flags, kGatewayHealthDiagnosticZeroed);
+}
+
 }  // namespace
 }  // namespace talos::hardware

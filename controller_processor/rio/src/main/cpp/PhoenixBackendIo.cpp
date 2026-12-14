@@ -43,6 +43,7 @@ constexpr double kDegreesPerRot = 360.0;
 constexpr units::millisecond_t kTempMaxAge = 500_ms;
 constexpr double kSimAmbientTempC = 25.0;
 constexpr uint8_t kMaxClosedLoopSlot = 2;
+constexpr std::size_t kHealthMaskBits = 32;
 #ifndef __FRC_ROBORIO__
 constexpr double kSimDefaultDtS = 0.005;
 constexpr double kSimMaxDtS = 0.05;
@@ -251,6 +252,7 @@ bool PhoenixBackend::Read(hw::State& s) {
       std::ceil((kLateStatusPeriods * kUsPerS) / config_.status_hz));
   const units::second_t diagnostic_max_age = units::microsecond_t{
       static_cast<double>(hw::DiagnosticMaxAgeUs(config_.status_hz))};
+  bool diagnostic_zeroed = false;
   for (std::size_t i = 0; i < motors_.size(); ++i) {
     auto& motor = *MotorTalon(i);
     auto& out = s.motors[i];
@@ -296,19 +298,15 @@ bool PhoenixBackend::Read(hw::State& s) {
     out.stator_current_a = effort_ok ? amps.GetValue().value() : 0.0;
     // Temperature can legitimately be 250 ms old at its requested 4 Hz.
     // Neither health signal participates in motion-feedback validity.
-    out.temperature_c = Fresh(temperature, kTempMaxAge) &&
-                                std::isfinite(temperature.GetValue().value())
-                            ? temperature.GetValue().value()
-                            : 0.0;
-    out.supply_current_a = Fresh(supply, diagnostic_max_age) &&
-                                   std::isfinite(supply.GetValue().value())
-                               ? supply.GetValue().value()
-                               : 0.0;
-    if (is_simulation_) {
-      // Phoenix models supply current from rotor physics, but provides no
-      // temperature input. Report ambient, not a fictitious thermal model.
-      out.temperature_c = kSimAmbientTempC;
-    }
+    const bool temp_ok =
+        is_simulation_ || (Fresh(temperature, kTempMaxAge) &&
+                           std::isfinite(temperature.GetValue().value()));
+    out.temperature_c = is_simulation_
+                            ? kSimAmbientTempC
+                            : (temp_ok ? temperature.GetValue().value() : 0.0);
+    const bool supply_ok = Fresh(supply, diagnostic_max_age) &&
+                           std::isfinite(supply.GetValue().value());
+    out.supply_current_a = supply_ok ? supply.GetValue().value() : 0.0;
     if (out.fault_flags != last_fault_flags_[i]) {
       // Current-limit bits toggle at the fault-field rate under hard
       // acceleration: post only, and let the logger coalesce them.
@@ -335,6 +333,9 @@ bool PhoenixBackend::Read(hw::State& s) {
                 std::isfinite(out.position_rot) &&
                 std::isfinite(out.velocity_rps) &&
                 !IsMotorBlocked(motor_config.id);
+    if (out.valid && (!effort_ok || !temp_ok || !supply_ok)) {
+      diagnostic_zeroed = true;
+    }
     if (out.valid != last_motor_valid_[i]) {
       LogFeedbackChange(*log_, talos::rio::LogKind::kMotorFeedback, i,
                         motor_config.name, motor_config.id, motor_config.bus,
@@ -356,6 +357,7 @@ bool PhoenixBackend::Read(hw::State& s) {
       out.supply_current_a = 0;
     }
   }
+  uint32_t sensor_fault_mask = 0;
   for (std::size_t i = 0; i < sensors_.size(); ++i) {
     auto& device = sensors_[i];
     auto& out = s.sensors[i];
@@ -434,6 +436,9 @@ bool PhoenixBackend::Read(hw::State& s) {
                  sensor_late_us, *position_signal, *velocity_signal,
                  sensor_late_[i], sensor_peak_age_us_[i]);
     healthy |= out.valid;
+    if (!out.valid || IsUnavailable(sensor.id)) {
+      if (i < kHealthMaskBits) sensor_fault_mask |= uint32_t{1} << i;
+    }
     if (!out.valid) hw::MarkInvalid(out);
   }
   const uint64_t devices_end_ns = NowNs();
@@ -455,6 +460,7 @@ bool PhoenixBackend::Read(hw::State& s) {
     out.valid = true;
     out.age_us = 0;
   }
+  uint32_t encoder_fault_mask = 0;
   for (std::size_t i = 0; i < rio_encoders_.size(); ++i) {
     auto& out = s.encoders[i];
     auto& dev = rio_encoders_[i];
@@ -493,6 +499,7 @@ bool PhoenixBackend::Read(hw::State& s) {
     // rotor/RemoteCANcoder), so an invalid encoder marks only its own sample:
     // mechanism scope, never a whole-robot stop.
     if (!out.valid) {
+      if (i < kHealthMaskBits) encoder_fault_mask |= uint32_t{1} << i;
       out.position_rot = 0;
       out.velocity_rps = 0;
     }
@@ -528,8 +535,30 @@ bool PhoenixBackend::Read(hw::State& s) {
     log_->Post(event);
     last_brownout_ = s.health.brownout;
   }
+  last_sensor_fault_mask_ = sensor_fault_mask;
+  last_encoder_fault_mask_ = encoder_fault_mask;
+  last_diagnostic_zeroed_ = diagnostic_zeroed;
   log_->AddPhase(TickPhase::kOther, NowNs() - devices_end_ns);
   return healthy;
+}
+
+hw::BackendHealth PhoenixBackend::Health() const {
+  hw::BackendHealth health{};
+  constexpr uint64_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+  health.neutral_send_failure_count =
+      static_cast<uint32_t>(std::min(neutral_send_failure_count_, kMaxU32));
+  health.sensor_fault_mask = last_sensor_fault_mask_;
+  health.encoder_fault_mask = last_encoder_fault_mask_;
+  uint32_t unlicensed_mask = 0;
+  for (std::size_t i = 0; i < config_.motors.size() && i < kHealthMaskBits;
+       ++i) {
+    if (IsUnlicensed(config_.motors[i].id)) {
+      unlicensed_mask |= uint32_t{1} << i;
+    }
+  }
+  health.motor_unlicensed_mask = unlicensed_mask;
+  health.diagnostic_zeroed = last_diagnostic_zeroed_;
+  return health;
 }
 
 bool PhoenixBackend::Apply(std::span<const hw::MotorRequest> commands) {

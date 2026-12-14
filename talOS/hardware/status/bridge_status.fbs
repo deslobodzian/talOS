@@ -128,6 +128,12 @@ struct CanBusStatus {
 // - alert_warning_brownout: health_valid and brownout.
 // - alert_warning_can_bus_unread: a slot below can_bus_count reads FAILED or
 //   STALE. Clears when every such slot's next report reads otherwise.
+// - alert_warning_sensor_fault: gateway_health_valid and either
+//   sensor_fault_mask or encoder_fault_mask is nonzero.
+// - alert_warning_rio_overrun: gateway_health_valid and either
+//   rio_overrun_count or rio_watchdog_stall_count is nonzero.
+// - alert_error_motor_unlicensed: gateway_health_valid and
+//   motor_unlicensed_mask is nonzero.
 // motor_fault, brownout and can_bus_unread describe the last accepted
 // States, as the fields they read do: while link_lost holds they are those
 // States'.
@@ -250,4 +256,18 @@ struct BridgeStatus {
   socket_send_would_block_count:uint64;
   can_buses:[CanBusStatus:4];
   alert_error_clock_unsynced:bool;
+  // Low-rate (10 Hz) gateway and RoboRIO loop health (FrameType::kGatewayHealth).
+  // Cleared on gateway boot change, config change, or stale link.
+  gateway_health_valid:bool;
+  alert_warning_sensor_fault:bool;
+  alert_warning_rio_overrun:bool;
+  alert_error_motor_unlicensed:bool;
+  rio_overrun_count:uint32;
+  rio_max_tick_us:uint32;
+  rio_watchdog_stall_count:uint32;
+  rio_neutral_send_failure_count:uint32;
+  rio_restore_attempt_count:uint32;
+  sensor_fault_mask:uint32;
+  encoder_fault_mask:uint32;
+  motor_unlicensed_mask:uint32;
 }

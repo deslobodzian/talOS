@@ -180,6 +180,7 @@ class FakeBackend : public Backend {
   std::optional<ConfigError> last_config_error() const override {
     return config_error;
   }
+  BackendHealth Health() const override { return health; }
   bool PollDeviceResets(std::vector<uint16_t>& ids) override {
     ids = resets;
     resets.clear();
@@ -228,6 +229,7 @@ class FakeBackend : public Backend {
   std::vector<uint16_t> restoring_ids;
   std::vector<uint16_t> unavailable;
   std::optional<ConfigError> config_error{};
+  BackendHealth health{};
   // Reported motor positions by id; others keep theirs. Every motor's and
   // sensor's ages are `age_us`, except a position or velocity age (motor or
   // sensor) named here. The fake never judges an age itself: the gateway

@@ -121,8 +121,8 @@ class Backend {
   virtual RestoreStatus PollRestore() { return RestoreStatus::kDone; }
   // Whether a valid motor position moves only as fast as the motor turns it,
   // so the gateway can read a larger step as a reset (Gateway::kMaxRotorRps).
-  // The ideal SimBackend, whose position demands apply instantly, says no.
   virtual bool PositionsArePhysical() const { return true; }
+  virtual BackendHealth Health() const { return {}; }
 
  private:
   bool configure_result_{false};
@@ -263,12 +263,13 @@ class Gateway {
   const EnabledRefusal& last_enabled_refusal() const {
     return last_enabled_refusal_;
   }
-  // Precise failure behind the last rejected configuration, if the
-  // backend could say more than "it failed".
+  // Precise failure behind the last rejected configuration, if available.
   const std::optional<ConfigError>& config_error() const {
     return config_error_;
   }
   uint32_t restore_attempt_count() const { return restore_attempt_count_; }
+  GatewayHealth BuildGatewayHealth(uint64_t now_us,
+                                   const GatewayLoopHealth& loop = {}) const;
 
  private:
   void Invalidate();

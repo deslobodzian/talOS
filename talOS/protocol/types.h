@@ -7,9 +7,9 @@ namespace talos::protocol {
 // Bumped by any change to a payload codec's bytes or to what it accepts,
 // even one that keeps every length: recorded sessions are decoded only under
 // the version they were recorded with (docs/DATA_FLOW.md#protocol-version).
-constexpr uint16_t kProtocolVersion = 14;
+constexpr uint16_t kProtocolVersion = 15;
 static_assert(
-    kProtocolVersion == 14,
+    kProtocolVersion == 15,
     "Update tools/data_flow_sizes_test.cc, tools/rio_loop/protocol.py, "
     "and regenerate the wire_golden_test constants in talOS/hardware "
     "and talOS/driver_station");
@@ -27,6 +27,9 @@ enum class FrameType : uint16_t {
   // (REQ-SAFE-21, REQ-SAFE-49). Never alters config_id or flash persistence.
   kHardwareTuning = 26,
   kHardwareTuningAck = 27,
+  // Low-rate (10 Hz) gateway and RoboRIO loop health diagnostics decoupled from
+  // the 200 Hz State frame so State stays inside the 1432 B UDP payload MTU.
+  kGatewayHealth = 28,
 };
 
 // No header flag has defined semantics yet: every sender writes kFlagNone.

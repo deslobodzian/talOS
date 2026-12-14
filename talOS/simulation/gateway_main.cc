@@ -589,6 +589,20 @@ int Run(int argc, char** argv,
           next_reopen_us = now;
         }
       }
+      if (socket_open) {
+        const auto health_status = endpoint.SendGatewayHealthIfDue(now);
+        if (health_status == talos::protocol::UdpStatus::kSocketError &&
+            talos::protocol::SendErrorNeedsNewSocket(
+                endpoint.udp_stats().last_send_error)) {
+          std::fprintf(stderr,
+                       "sim_gateway: simulation UDP socket broken on health "
+                       "send (%s); reopening\n",
+                       std::strerror(endpoint.udp_stats().last_send_error));
+          endpoint.Close();
+          socket_open = false;
+          next_reopen_us = now;
+        }
+      }
       if (extension != nullptr) extension->AfterTick(now);
       // A tick longer than the analytic backend's cap (a host stall) drops
       // the time past it: say so, at most once a second of the node clock.
