@@ -17,7 +17,7 @@ from talOS.memory.shm_name import shm_name
 
 SIM_STATE_TOPIC = "/sim/state"
 SIM_CHASSIS_TOPIC = "/sim/state/chassis"
-REGISTRY_TOPIC = "/talos_registry.6"
+REGISTRY_TOPIC = "/talos_registry.7"
 
 
 def binary():

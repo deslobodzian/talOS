@@ -28,10 +28,10 @@ from talOS.memory.shm_name import shm_name
 # talOS/hardware/messages.h GatewayProgram::kSimGateway.
 GATEWAY_PROGRAM_SIM_GATEWAY = 3
 
-# talOS/rtms/rtms.h shared-memory ring header layout (version 9).
+# talOS/rtms/rtms.h shared-memory ring header layout (version 10).
 RTMS_MAGIC = 0x32534D54534F4C41
-RTMS_VERSION = 9
-RTMS_HEADER_BYTES = 2368
+RTMS_VERSION = 10
+RTMS_HEADER_BYTES = 4608
 RTMS_WRITER_SEQ_OFFSET = 256
 
 # geometry::OdometrySample (talOS/msgs/geometry.fbs): u64 sample_time_ns,
@@ -47,7 +47,7 @@ CHASSIS_POSE_BYTES = struct.calcsize(CHASSIS_POSE_FORMAT)
 
 SIM_STATE_TOPIC = "/sim/state"
 SIM_CHASSIS_TOPIC = "/sim/state/chassis"
-REGISTRY_TOPIC = "/talos_registry.6"
+REGISTRY_TOPIC = "/talos_registry.7"
 
 
 def binary():

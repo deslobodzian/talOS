@@ -45,7 +45,7 @@ class LockFileTest(unittest.TestCase):
         )
         topics = (
             "/talos_session",
-            "/talos_registry.6",
+            "/talos_registry.7",
             "//talos_session",
             "/~0123456789abcdef",
         )

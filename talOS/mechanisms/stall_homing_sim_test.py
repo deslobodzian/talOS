@@ -22,7 +22,7 @@ from python.runfiles import runfiles
 from talOS.build import sim_check
 from talOS.memory.shm_name import shm_name
 
-REGISTRY = "/talos_registry.6"
+REGISTRY = "/talos_registry.7"
 READY_TIMEOUT_S = 15
 STOP_WAIT_S = 8
 EXIT_WAIT_S = 3

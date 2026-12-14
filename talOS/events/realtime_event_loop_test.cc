@@ -1392,7 +1392,7 @@ TEST(RealtimeEventLoop,
     ++step;
     fake_now += 1ms;
     if (step == 1) {
-      testing::internal::CaptureStderr();
+      ::testing::internal::CaptureStderr();
       // Mark the watcher's slot CLAIMING by this live process so holds_reader()
       // reports INACTIVE (ACTIVE != CLAIMING) while reclaim_dead_readers()
       // leaves it occupied, then fill every remaining slot via keeper.
@@ -1420,7 +1420,7 @@ TEST(RealtimeEventLoop,
     if (step == 4) {
       failures_while_full =
           loop.source_counters()[watcher_id].rejoin_failures.load();
-      captured_stderr = testing::internal::GetCapturedStderr();
+      captured_stderr = ::testing::internal::GetCapturedStderr();
       keeper.release_reader(held_slots.back());
       held_slots.pop_back();
       return;

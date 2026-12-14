@@ -433,13 +433,17 @@ void PoseEstimatorNode::update() {
   const bool alert_warning_odometry_fault =
       odometry_rejected_this_tick || (has_first_ && !valid);
 
+  const std::uint64_t vision_blind_us =
+      vision_blind_s > 0.0
+          ? static_cast<std::uint64_t>(vision_blind_s * 1'000'000.0)
+          : 0u;
   // The deterministic Joseph-form SE(2) EKF never throws or restarts.
   status_pub_.send(::pose_estimator::PoseEstimatorStatus(
       /*factor_graph_odometry_failure_count=*/0,
       /*factor_graph_observation_failure_count=*/0,
       /*alert_warning_factor_graph_failure=*/false, alert_warning_vision_blind,
       alert_warning_odometry_fault, consecutive_vision_rejects_,
-      odometry_rejected_count_, vision_blind_s, max_pos_std_m));
+      odometry_rejected_count_, vision_blind_us, max_pos_std_m));
 }
 
 void PoseEstimatorNode::ObserveDriverStation() {

@@ -41,7 +41,7 @@ _GATEWAY_SHM_TOPICS = (
     "/sim/state/wheels",
     "/sim/state/vision",
     "/sim/telemetry/pieces",
-    "/talos_registry.6",
+    "/talos_registry.7",
 )
 
 # Hang bounds only (docs/TESTING.md §6.3): 300 x 50 ms = 15 s without a UDP

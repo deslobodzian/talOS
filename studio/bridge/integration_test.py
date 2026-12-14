@@ -36,10 +36,10 @@ from talOS.memory.shm_name import shm_name
 # above that. A segment of another version is skipped: no process of this
 # build can hold it, and its reader table is not at these offsets.
 RTMS_MAGIC = 0x32534D54534F4C41
-RTMS_VERSION = 9
-RTMS_HEADER_BYTES = 2368
+RTMS_VERSION = 10
+RTMS_HEADER_BYTES = 4608
 RTMS_WRITER_OWNER = 264
-RTMS_READERS, RTMS_MAX_READERS = 320, 32
+RTMS_READERS, RTMS_MAX_READERS = 512, 32
 PID_MASK = (1 << 22) - 1
 PROCESS_WORD_MASK = (1 << 62) - 1
 PROCESS_START_SHIFT, PROCESS_NAMESPACE_SHIFT = 22, 42
@@ -48,12 +48,12 @@ INITIAL_PID_NAMESPACE_INODE = 0xEFFFFFFC
 
 
 def parse_rtms_header(header):
-    """(writer word or None, reader words) from an RTMS v9 header, or None."""
+    """(writer word or None, reader words) from an RTMS v10 header, or None."""
     if (len(header) < RTMS_HEADER_BYTES
             or struct.unpack_from("<QQ", header) != (RTMS_MAGIC, RTMS_VERSION)):
         return None
     owner = struct.unpack_from("<Q", header, RTMS_WRITER_OWNER)[0] & PROCESS_WORD_MASK
-    readers = {struct.unpack_from("<Q", header, RTMS_READERS + 64 * i + 8)[0] >> 2
+    readers = {struct.unpack_from("<Q", header, RTMS_READERS + 128 * i + 8)[0] >> 2
                for i in range(RTMS_MAX_READERS)}
     return (owner or None, readers - {0})
 

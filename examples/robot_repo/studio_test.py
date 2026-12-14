@@ -30,7 +30,7 @@ HTTP_TIMEOUT_S = 10
 STOP_WAIT_S = 10
 
 # talOS/introspection/registry.h kRegistryPath.
-REGISTRY_TOPIC = "/talos_registry.6"
+REGISTRY_TOPIC = "/talos_registry.7"
 
 
 def _unlink_registry(namespace):

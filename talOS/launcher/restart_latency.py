@@ -319,7 +319,7 @@ def evict_cache(binary):
     return True
 
 
-REGISTRY = "/talos_registry.6"  # talOS/introspection/registry.h kRegistryPath
+REGISTRY = "/talos_registry.7"  # talOS/introspection/registry.h kRegistryPath
 SESSION_LOCK = "/talos_session"  # talOS/launcher/session_lock.h kSessionLockName
 
 

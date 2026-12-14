@@ -45,7 +45,7 @@ class SessionReportLiveTest(unittest.TestCase):
 
         def unlink_registry(namespace):
             try:
-                shm_unlink(shm_name("/talos_registry.6", namespace))
+                shm_unlink(shm_name("/talos_registry.7", namespace))
             except FileNotFoundError:
                 pass
 

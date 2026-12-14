@@ -14,7 +14,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bridge_client import bridge_binaries, http_json, http_request, running_bridge, stop
 
-REGISTRY_TOPIC = "/talos_registry.6"
+REGISTRY_TOPIC = "/talos_registry.7"
 DISABLED_WRITES_TOPICS = (
     "/hw/state",
     "/hw/state/driver_station",

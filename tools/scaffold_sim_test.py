@@ -49,7 +49,7 @@ MECHANISMS = (("position_cpp", "position"), ("gripper", "velocity"))
 # removes the registry once its members are reaped (talOS/launcher/README.md
 # "One session per namespace"); one killed before then leaves it, so the
 # test unlinks the namespace's after the run.
-REGISTRY = "/talos_registry.6"
+REGISTRY = "/talos_registry.7"
 
 # Bounds on a hang, not on a run (which lasts SIM_SCHEDULE_S or
 # NO_MECHANISM_DURATION_S from the schedules' time zero), so that one hang

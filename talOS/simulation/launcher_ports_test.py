@@ -28,7 +28,7 @@ LOG_DUMP_TIMEOUT_S = 10
 FIRST_STATE_LINE = "hardware_node: gateway boot "
 # talOS/introspection/registry.h kRegistryPath. A launcher killed before it
 # reaps its members leaves the registry, so the test unlinks its own.
-REGISTRY = "/talos_registry.6"
+REGISTRY = "/talos_registry.7"
 
 
 def unlink_registry(namespace):

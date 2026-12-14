@@ -655,6 +655,8 @@ class SessionReportTest(unittest.TestCase):
             shutil.copytree(self._default_fixture_dir, directory, dirs_exist_ok=True)
             manifest_path = pathlib.Path(directory) / "manifest.json"
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["nodes"][0]["log_path"] = str(
+                pathlib.Path(directory) / "fixture.tlog")
             manifest["nodes"][0]["quarantined"] = True
             manifest["nodes"][0]["log_capped"] = True
             manifest["nodes"][0]["endpoint_mismatch"] = True

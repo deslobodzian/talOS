@@ -45,7 +45,7 @@ NODE_CLOCK = (
 PHYSICS_GATEWAY_SHM_TOPICS = (
     "/sim/state",
     "/sim/state/chassis",
-    "/talos_registry.6",
+    "/talos_registry.7",
 )
 
 DEFAULT_MAX_GAP_MS = 30

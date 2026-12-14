@@ -416,11 +416,12 @@ void SimHardware::Impl::Publish() {
       state.build.revision,
       0,
       0,
-      0,  // socket_send_failures_count
-      0,  // socket_reopens_count
-      0,  // state_sequence_gaps_count
-      0,  // state_decode_failures_count
-      0};
+      0,                                       // socket_send_failures_count
+      0,                                       // socket_reopens_count
+      0,                                       // state_sequence_gaps_count
+      0,                                       // state_decode_failures_count
+      0,                                       // socket_send_would_block_count
+      states_sent > 0 && !clock.converged()};  // alert_error_clock_unsynced
   can_buses.Fill(status);
   sim.publish(::bridge::topics::kStatus, status);
 }

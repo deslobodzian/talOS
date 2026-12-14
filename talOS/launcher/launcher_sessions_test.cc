@@ -635,7 +635,7 @@ TEST(LauncherSessions, DescribeOnlyLeavesSessionsAndSharedMemoryUntouched) {
   } scoped_ns{"talos_describe_only_" + env.dir.path().filename().string()};
 
   const std::vector<std::string> shm_topics{"/alpha/state",
-                                            "/talos_registry.6"};
+                                            "/talos_registry.7"};
   for (const std::string& topic : shm_topics) {
     const std::string shm = ShmObjectName(topic);
     ::shm_unlink(shm.c_str());

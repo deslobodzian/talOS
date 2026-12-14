@@ -745,9 +745,9 @@ class PoseEstimator:
                 bool(self.pending) and vision_blind_s > VISION_BLIND_WARNING_S),
             alert_warning_odometry_fault=(
                 odom_rejected_now or (self.first_ns is not None and not valid)),
-            consecutive_vision_rejects=self.consecutive_vision_rejects,
+            consecutive_vision_rejects_count=self.consecutive_vision_rejects,
             odometry_rejected_count=self.odometry_rejected_count,
-            vision_blind_s=vision_blind_s, max_pos_std_m=0.0)
+            vision_blind_us=int(vision_blind_s * 1_000_000), max_pos_std_m=0.0)
 
     def observe_driver_station(self):
         """Decides the startup seed. Missing/stale/detached DS data reads

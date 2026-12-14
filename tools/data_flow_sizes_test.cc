@@ -239,7 +239,7 @@ TEST(DataFlowSizesTest, SharedMemorySlotsAndRegistryLayout) {
   static_assert(hw::kMaxCommandSize <= sizeof(hw::Packet::data));
   static_assert(ds::kMaxEncodedSize <= sizeof(hw::Packet::data));
 
-  ExpectRtmsSlot<bridge::BridgeStatus, 304, 312>();
+  ExpectRtmsSlot<bridge::BridgeStatus, 312, 320>();
   static_assert(sizeof(bridge::CanBusStatus) == 20);
   EXPECT_EQ(sizeof(bridge::CanBusStatus), std::size_t{20});
 

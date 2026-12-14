@@ -659,17 +659,16 @@ struct HeldBridgeLog {
   std::atomic<bool> released{false};
 };
 
-// The /hw/status publications that fill a held HeldBridgeLog's pool and open
-// a gap, from the record sizes: each chunk is sized for the largest record
-// (LogWriter::start), a hardware packet's, and holds whole status records.
+// Upper bound on /hw/status publications to fill a HeldBridgeLog's pool and
+// open a gap: each chunk is sized for the largest record (hardware::Packet),
+// and trailing-zero trimming can shrink a status record down to RecordHeader.
 constexpr std::size_t kStatusesToOpenAGap = [] {
   const std::size_t chunk =
       std::max({sizeof(event::log::RecordHeader) + sizeof(Packet),
                 sizeof(event::log::RecordHeader) + sizeof(bridge::BridgeStatus),
                 event::log::GAP_RECORD_BYTES});
-  const std::size_t status =
-      sizeof(event::log::RecordHeader) + sizeof(bridge::BridgeStatus);
-  return HeldBridgeLog::kChunks * (chunk / status) + 1;
+  return HeldBridgeLog::kChunks * (chunk / sizeof(event::log::RecordHeader)) +
+         1;
 }();
 
 // Passes from `start_us` every 5 ms until the bridge's row shows a log gap,

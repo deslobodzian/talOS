@@ -8,9 +8,9 @@ struct PoseEstimatorStatus {
   alert_warning_factor_graph_failure:bool;
   alert_warning_vision_blind:bool;
   alert_warning_odometry_fault:bool;
-  consecutive_vision_rejects:uint32;
+  consecutive_vision_rejects_count:uint32;
   odometry_rejected_count:uint64;
-  vision_blind_s:double;
+  vision_blind_us:uint64;
   max_pos_std_m:double;
 }
 
