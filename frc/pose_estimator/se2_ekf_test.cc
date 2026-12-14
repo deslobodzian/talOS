@@ -23,7 +23,7 @@ constexpr double kPriorStdYawRad = 0.5;
 constexpr double kLooseTolM = 1e-3;
 constexpr double kTightTol = 1e-6;
 
-Se2EkfConfig MakeConfig(SE2d initial = SE2d::Identity()) {
+Se2EkfConfig MakeConfig(const SE2d& initial = SE2d::Identity()) {
   return Se2EkfConfig{
       .module_offsets = {{
           {-kModuleHalfTrackM, kModuleHalfTrackM},
