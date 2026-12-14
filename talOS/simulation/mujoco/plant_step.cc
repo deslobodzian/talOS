@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <optional>
@@ -12,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 #include "talOS/hardware/gateway.h"
 #include "talOS/simulation/mujoco/plant.h"
@@ -146,6 +148,14 @@ bool MujocoPlant::Step(int steps,
     range[1] = g * drive.max_torque_nm;
   }
 
+  static_assert(std::is_same_v<mjtNum, double>,
+                "qpos_snapshot_/qvel_snapshot_ must match mjtNum layout");
+  bool pos_kinematics_fresh = false;
+  bool vel_kinematics_fresh = false;
+  const std::size_t qpos_bytes =
+      m->nq > 0 ? static_cast<std::size_t>(m->nq) * sizeof(mjtNum) : 0;
+  const std::size_t qvel_bytes =
+      m->nv > 0 ? static_cast<std::size_t>(m->nv) * sizeof(mjtNum) : 0;
   for (int step = 0; step < steps; ++step) {
     mj_step(m, d);
     ++steps_;
@@ -162,6 +172,15 @@ bool MujocoPlant::Step(int steps,
     mj_kinematics(m, d);
     mj_comPos(m, d);
     mj_comVel(m, d);
+    const bool is_last_step = (step + 1 == steps);
+    if (is_last_step) {
+      if (qpos_bytes > 0) {
+        std::memcpy(qpos_snapshot_.data(), d->qpos, qpos_bytes);
+      }
+      if (qvel_bytes > 0) {
+        std::memcpy(qvel_snapshot_.data(), d->qvel, qvel_bytes);
+      }
+    }
     // A rule must not throw; one that does fails the plant like one that
     // returns false (no cost while none throws).
     try {
@@ -190,8 +209,18 @@ bool MujocoPlant::Step(int steps,
         return false;
       }
     }
+    if (is_last_step) {
+      const bool qpos_changed =
+          qpos_bytes > 0 &&
+          std::memcmp(qpos_snapshot_.data(), d->qpos, qpos_bytes) != 0;
+      const bool qvel_changed =
+          qvel_bytes > 0 &&
+          std::memcmp(qvel_snapshot_.data(), d->qvel, qvel_bytes) != 0;
+      pos_kinematics_fresh = !qpos_changed;
+      vel_kinematics_fresh = !qpos_changed && !qvel_changed;
+    }
   }
-  Refresh();
+  Refresh(pos_kinematics_fresh, vel_kinematics_fresh);
   for (const Bound& entry : bound_) {
     const hardware::sim::PlantRotor& r = rotors_[entry.motor];
     if (!std::isfinite(r.position_rot) || !std::isfinite(r.velocity_rps)) {
@@ -354,14 +383,18 @@ void MujocoPlant::SetMatchInput(const MatchInput& input) {
   }
 }
 
-void MujocoPlant::Refresh() {
+void MujocoPlant::Refresh(bool pos_kinematics_fresh,
+                          bool vel_kinematics_fresh) {
   const mjModel* m = model_.get();
   mjData* d = data_.get();
   // mj_step leaves the derived quantities at the start of its last step;
   // these recompute what the rotors and the chassis read from the new qpos
-  // and qvel. The next mj_step recomputes them all before it uses them.
-  mj_kinematics(m, d);
-  mj_comPos(m, d);
+  // and qvel. Skip mj_kinematics/mj_comPos/mj_comVel when the final substep
+  // already computed them for the exact current qpos and qvel.
+  if (!pos_kinematics_fresh) {
+    mj_kinematics(m, d);
+    mj_comPos(m, d);
+  }
   mj_tendon(m, d);
   mj_transmission(m, d);
 
@@ -380,7 +413,7 @@ void MujocoPlant::Refresh() {
     rotor.velocity_rps = entry.gear * velocity / kTwoPi;
   }
 
-  if (root_free_ || !wheels_.empty()) {
+  if ((root_free_ || !wheels_.empty()) && !vel_kinematics_fresh) {
     mj_comVel(m, d);
   }
   if (root_free_) {

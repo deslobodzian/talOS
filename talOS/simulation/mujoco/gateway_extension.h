@@ -57,6 +57,9 @@ constexpr uint32_t VisionCameraId(std::string_view name) noexcept {
   return hardware::sim::VisionCameraId(name);
 }
 
+// Target /sim/state/vision publish period (~60 Hz: every 3rd tick at 200 Hz).
+inline constexpr uint64_t kVisionPeriodUs = 16'667;
+
 // How many gateway ticks of `period_us` apart /sim/telemetry/pieces is
 // written: round(50 ms / period), at least 1, so 10 at a 5 ms tick (20 Hz)
 // and 16.7 to 23.3 Hz (period 14286 us, every 3rd tick) over the gateway's
@@ -65,6 +68,16 @@ constexpr uint32_t PiecesEveryTicks(uint32_t period_us) {
   if (period_us == 0) return 1;
   const uint64_t every =
       (uint64_t{50'000} + static_cast<uint64_t>(period_us) / 2) / period_us;
+  return every == 0 ? 1 : static_cast<uint32_t>(every);
+}
+
+// How many gateway ticks of `period_us` apart /sim/state/vision is written:
+// round(kVisionPeriodUs / period_us), at least 1, so 3 at a 5 ms tick
+// (~66.7 Hz), 2 at 10 ms (50 Hz), and 1 at >= 12 ms.
+constexpr uint32_t VisionEveryTicks(uint32_t period_us) {
+  if (period_us == 0) return 1;
+  const uint64_t every =
+      (kVisionPeriodUs + static_cast<uint64_t>(period_us) / 2) / period_us;
   return every == 0 ? 1 : static_cast<uint32_t>(every);
 }
 
@@ -89,6 +102,9 @@ class MujocoGatewayExtension final : public GatewayExtension {
     std::function<int64_t()> wall_clock_ns;
     std::ostream* log{nullptr};      // stderr
     std::ostream* summary{nullptr};  // stdout, after the gateway's summary
+    // Optional override for /sim/state/vision tick cadence (0 = automatic from
+    // VisionEveryTicks(period_us), defaulting to 3 ticks at 200 Hz).
+    uint32_t vision_every_ticks{0};
     // Tests only; a program never sets it. RTMS gives a topic one writer, so
     // a test holding several assemblies in one process lets all but one skip
     // writing /sim/state/match and /sim/telemetry/pieces; match_state() and
@@ -137,8 +153,10 @@ class MujocoGatewayExtension final : public GatewayExtension {
   // shooters' held launches (ScriptedShooters::ReportHolds). On the first
   // tick and every PiecesEveryTicks(period) after it, writes
   // /sim/telemetry/pieces (and /sim/state/wheels when the robot has swerve
-  // wheels). When [simulation.mujoco.vision] is configured, evaluates 5-ray
-  // CPU occlusion per tag and writes /sim/state/vision on every tick.
+  // wheels). When [simulation.mujoco.vision] is configured, on the first tick
+  // and every vision_every_ticks after it, applies analytical backface, range,
+  // and frustum culling, evaluates 5-ray CPU occlusion per surviving tag, and
+  // writes /sim/state/vision.
   void AfterTick(uint64_t now_us) override;
   // /sim/state/match, /sim/telemetry/pieces, /sim/state/wheels, and
   // /sim/state/vision, whatever the config, so --describe's probe and the run
@@ -163,6 +181,8 @@ class MujocoGatewayExtension final : public GatewayExtension {
   // The last /sim/state/vision message AfterTick built (valid when
   // [simulation.mujoco.vision] is configured).
   const ::sim::VisionVisibility& vision_visibility() const { return vision_; }
+  uint32_t vision_every_ticks() const { return vision_every_; }
+  uint64_t vision_rays_cast() const { return vision_rays_cast_; }
   uint64_t ticks() const { return ticks_; }
 
  private:
@@ -171,13 +191,23 @@ class MujocoGatewayExtension final : public GatewayExtension {
     uint32_t camera_id{0};
     std::array<double, 3> pos_m{};
     std::array<double, 3> rpy_rad{};
+    // Camera optical axes (+X forward, +Y left, +Z up) in robot frame,
+    // precomputed from intrinsic Z-Y'-X'' Euler angles rpy_rad.
+    std::array<double, 3> fwd_robot{1.0, 0.0, 0.0};
+    std::array<double, 3> left_robot{0.0, 1.0, 0.0};
+    std::array<double, 3> up_robot{0.0, 0.0, 1.0};
     double hfov_rad{0.0};
     double vfov_rad{0.0};
+    double sin_half_hfov{0.0};
+    double cos_half_hfov{1.0};
+    double sin_half_vfov{0.0};
+    double cos_half_vfov{1.0};
     double max_range_m{8.0};
   };
   struct VisionTag {
     int id{0};
     double size_m{0.1651};
+    double half_diagonal_m{0.0};
     std::array<double, 3> pos_m{};
     std::array<double, 4> quat_wxyz{1.0, 0.0, 0.0, 0.0};
     std::array<double, 3> normal{};
@@ -215,6 +245,8 @@ class MujocoGatewayExtension final : public GatewayExtension {
   ::sim::VisionVisibility vision_{};
   TopicCount vision_count_;
   uint32_t pieces_every_{1};
+  uint32_t vision_every_{1};
+  uint64_t vision_rays_cast_{0};
   uint64_t ticks_{0};
   const hardware::sim::PhysicsSimBackend* backend_{nullptr};
   uint64_t reported_dropped_us_{0};

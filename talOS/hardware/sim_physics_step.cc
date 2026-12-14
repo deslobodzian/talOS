@@ -24,9 +24,171 @@ constexpr double kMinTimeConstantS = 1e-4;
 constexpr double kStandstillSnapRps = 0.01;
 constexpr double kNonZeroDemandEpsRps = 1e-9;
 constexpr std::size_t kGainSlotCount = 3;
-// Bisection on [0, V_oc] converges deterministically in 28 steps with zero
-// oscillation even when equivalent load resistance < R_int.
-constexpr int kBatteryBisectionIterations = 28;
+// Warm-started bracketed secant / Illinois-regula-falsi solver constants for
+// battery bus voltage V + R_int * max(0, I_base + I_motor(V)) - V_oc = 0.
+// Periodic bisection fallback guarantees deterministic convergence even on
+// discontinuous load curves or when equivalent load resistance < R_int.
+constexpr int kBatterySolveMaxIterations = 64;
+constexpr int kBatteryBisectStride = 6;
+constexpr double kBatteryBracketEpsScale = 2.0;
+constexpr double kBatteryResidualEpsScale = 1.0;
+constexpr double kBatteryInteriorMarginFrac = 0.25;
+constexpr double kBatteryMinScaleV = 1.0;
+constexpr double kIllinoisDampingFactor = 0.5;
+
+template <typename EvalMotorCurrent>
+double SolveBatteryVoltageV(double v_oc_v, double r_int_ohm, double base_a,
+                            double warm_guess_v,
+                            EvalMotorCurrent&& eval_motor_a) {
+  if (!std::isfinite(v_oc_v) || !std::isfinite(r_int_ohm) ||
+      !std::isfinite(base_a) || !(v_oc_v > 0.0) || !(r_int_ohm > 0.0) ||
+      !(r_int_ohm * base_a < v_oc_v)) {
+    return 0.0;
+  }
+  const double eps = std::numeric_limits<double>::epsilon();
+  const double scale_v = std::max(kBatteryMinScaleV, v_oc_v);
+  const double bracket_tol_v = kBatteryBracketEpsScale * eps * scale_v;
+  const double residual_tol_v = kBatteryResidualEpsScale * eps * scale_v;
+  const double interior_margin_v = kBatteryInteriorMarginFrac * bracket_tol_v;
+
+  const auto eval_residual = [&](double v_v) {
+    const double motor_a = eval_motor_a(v_v);
+    const double i_total_a = std::max(0.0, base_a + motor_a);
+    return v_v + r_int_ohm * i_total_a - v_oc_v;
+  };
+
+  // At V = 0, both SupplyCurrentAt and PlantSupplyCurrent return 0 A, so
+  // f(0) = R_int * max(0, I_base) - V_oc < 0 without an evaluation.
+  double lo_v = 0.0;
+  double f_lo_v = r_int_ohm * std::max(0.0, base_a) - v_oc_v;
+  double hi_v = v_oc_v;
+  double f_hi_v = 0.0;
+  bool have_hi = false;
+
+  double x_prev_v = lo_v;
+  double f_prev_v = f_lo_v;
+  double x_curr_v = lo_v;
+  double f_curr_v = f_lo_v;
+  bool have_pair = false;
+
+  const auto record_probe = [&](double x_v, double f_v, bool push_pair) {
+    if (f_v < 0.0) {
+      lo_v = x_v;
+      f_lo_v = f_v;
+    } else {
+      hi_v = x_v;
+      f_hi_v = f_v;
+      have_hi = true;
+    }
+    if (push_pair) {
+      x_prev_v = x_curr_v;
+      f_prev_v = f_curr_v;
+      have_pair = true;
+    }
+    x_curr_v = x_v;
+    f_curr_v = f_v;
+  };
+
+  // Warm start from the previous tick's solved bus voltage when strictly
+  // inside (0, V_oc), then take one fixed-point probe v1 = v0 - f(v0) (exact
+  // when f'(V) == 1, and otherwise forms a tight local secant pair).
+  if (std::isfinite(warm_guess_v) && warm_guess_v > 0.0 &&
+      warm_guess_v < v_oc_v) {
+    const double f0_v = eval_residual(warm_guess_v);
+    if (std::isfinite(f0_v)) {
+      if (std::abs(f0_v) <= residual_tol_v) return warm_guess_v;
+      record_probe(warm_guess_v, f0_v, /*push_pair=*/false);
+      const double fp_cand_v = warm_guess_v - f0_v;
+      const double upper_v = have_hi ? hi_v : v_oc_v;
+      if (std::isfinite(fp_cand_v) && fp_cand_v > lo_v && fp_cand_v < upper_v) {
+        const double f1_v = eval_residual(fp_cand_v);
+        if (std::isfinite(f1_v)) {
+          if (std::abs(f1_v) <= residual_tol_v) return fp_cand_v;
+          record_probe(fp_cand_v, f1_v, /*push_pair=*/true);
+        }
+      }
+    }
+  }
+
+  if (!have_hi) {
+    const double motor_a_at_voc = eval_motor_a(v_oc_v);
+    if (!std::isfinite(motor_a_at_voc) || base_a + motor_a_at_voc <= 0.0) {
+      return v_oc_v;
+    }
+    hi_v = v_oc_v;
+    f_hi_v = r_int_ohm * (base_a + motor_a_at_voc);
+    if (!have_pair) {
+      x_prev_v = lo_v;
+      f_prev_v = f_lo_v;
+      x_curr_v = hi_v;
+      f_curr_v = f_hi_v;
+      have_pair = true;
+    }
+  }
+
+  double w_lo_v = f_lo_v;
+  double w_hi_v = f_hi_v;
+  int last_side = 0;  // -1 when lo moved, +1 when hi moved
+  for (int iter = 0; iter < kBatterySolveMaxIterations; ++iter) {
+    if (hi_v - lo_v <= bracket_tol_v) break;
+
+    double cand_v = 0.5 * (lo_v + hi_v);
+    bool picked = false;
+    const bool force_bisect =
+        iter > 0 && ((iter + 1) % kBatteryBisectStride == 0);
+    if (!force_bisect && have_pair) {
+      const double df_v = f_curr_v - f_prev_v;
+      if (std::isfinite(df_v) && std::abs(df_v) > 0.0) {
+        const double secant_v =
+            x_curr_v - f_curr_v * (x_curr_v - x_prev_v) / df_v;
+        if (std::isfinite(secant_v) && secant_v > lo_v + interior_margin_v &&
+            secant_v < hi_v - interior_margin_v) {
+          cand_v = secant_v;
+          picked = true;
+        }
+      }
+    }
+    if (!force_bisect && !picked) {
+      const double denom_v = w_hi_v - w_lo_v;
+      if (std::isfinite(denom_v) && std::abs(denom_v) > 0.0) {
+        const double regula_v = (lo_v * w_hi_v - hi_v * w_lo_v) / denom_v;
+        if (std::isfinite(regula_v) && regula_v > lo_v + interior_margin_v &&
+            regula_v < hi_v - interior_margin_v) {
+          cand_v = regula_v;
+        }
+      }
+    }
+
+    const double f_cand_v = eval_residual(cand_v);
+    if (!std::isfinite(f_cand_v)) {
+      hi_v = cand_v;
+      have_pair = false;
+      continue;
+    }
+    if (std::abs(f_cand_v) <= residual_tol_v) return cand_v;
+
+    x_prev_v = x_curr_v;
+    f_prev_v = f_curr_v;
+    x_curr_v = cand_v;
+    f_curr_v = f_cand_v;
+    have_pair = true;
+
+    if (f_cand_v < 0.0) {
+      lo_v = cand_v;
+      f_lo_v = f_cand_v;
+      w_lo_v = f_cand_v;
+      if (last_side == -1) w_hi_v *= kIllinoisDampingFactor;
+      last_side = -1;
+    } else {
+      hi_v = cand_v;
+      f_hi_v = f_cand_v;
+      w_hi_v = f_cand_v;
+      if (last_side == 1) w_lo_v *= kIllinoisDampingFactor;
+      last_side = 1;
+    }
+  }
+  return 0.5 * (lo_v + hi_v);
+}
 
 }  // namespace
 
@@ -697,6 +859,11 @@ void PhysicsSimBackend::StepModels(double dt_s, int plant_steps) {
       battery_model_.brownout_disables_outputs && brownout_latched_;
   brownout_neutral_tick_ = false;
   std::array<double, kMaxMotors> raw_volts{};
+  std::array<bool, kMaxMotors> cached_powered{};
+  std::array<double, kMaxMotors> cached_raw{};
+  std::array<double, kMaxMotors> cached_applied{};
+  bool has_cached_resolve = false;
+  double cached_resolve_v = 0.0;
   if (!supply_voltage_override_) {
     const double v_oc = battery_model_.nominal_voltage_v;
     const double r_int = battery_model_.internal_resistance_ohm;
@@ -707,34 +874,14 @@ void PhysicsSimBackend::StepModels(double dt_s, int plant_steps) {
       supply_v_ = std::clamp(v_oc - r_int * base_a, 0.0,
                              BatteryModel::kMaxSupplyVoltageV);
     } else if (r_int > 0.0) {
-      std::array<bool, kMaxMotors> tmp_powered{};
-      std::array<double, kMaxMotors> tmp_raw{};
-      std::array<double, kMaxMotors> tmp_applied{};
-      double v_solved = 0.0;
-      if (r_int * base_a < v_oc) {
-        const double motor_a_at_voc = ResolveCommandsAtSupply(
-            v_oc, profile_accel, profiled, tmp_powered, tmp_raw, tmp_applied);
-        if (base_a + motor_a_at_voc <= 0.0) {
-          v_solved = v_oc;
-        } else {
-          double lo = 0.0;
-          double hi = v_oc;
-          for (int iter = 0; iter < kBatteryBisectionIterations; ++iter) {
-            const double mid = 0.5 * (lo + hi);
-            const double motor_a =
-                ResolveCommandsAtSupply(mid, profile_accel, profiled,
-                                        tmp_powered, tmp_raw, tmp_applied);
-            const double i_total = std::max(0.0, base_a + motor_a);
-            const double residual = mid + r_int * i_total - v_oc;
-            if (residual < 0.0) {
-              lo = mid;
-            } else {
-              hi = mid;
-            }
-          }
-          v_solved = 0.5 * (lo + hi);
-        }
-      }
+      const double v_solved = SolveBatteryVoltageV(
+          v_oc, r_int, base_a, supply_v_, [&](double candidate_v) {
+            has_cached_resolve = true;
+            cached_resolve_v = candidate_v;
+            return ResolveCommandsAtSupply(candidate_v, profile_accel, profiled,
+                                           cached_powered, cached_raw,
+                                           cached_applied);
+          });
       supply_v_ = std::clamp(v_solved, 0.0, BatteryModel::kMaxSupplyVoltageV);
     } else {
       supply_v_ = v_oc;
@@ -748,6 +895,10 @@ void PhysicsSimBackend::StepModels(double dt_s, int plant_steps) {
     raw_volts.fill(0.0);
     applied_volts_.fill(0.0);
     profiles_.fill(Profile{});
+  } else if (has_cached_resolve && cached_resolve_v == supply_v_) {
+    powered_ = cached_powered;
+    raw_volts = cached_raw;
+    applied_volts_ = cached_applied;
   } else {
     ResolveCommandsAtSupply(supply_v_, profile_accel, profiled, powered_,
                             raw_volts, applied_volts_);

@@ -34,7 +34,13 @@ void Cross3(const mjtNum* a, const mjtNum* b, mjtNum out[3]) {
 // whole robot subtree (chassis and child mechanism bodies) rather than only
 // geoms directly on the root body.
 bool IsBodyInSubtree(const mjModel* m, int body, int ancestor) {
-  if (ancestor <= 0 || ancestor >= m->nbody) return false;
+  if (ancestor <= 0 || ancestor >= m->nbody || body <= 0 || body >= m->nbody) {
+    return false;
+  }
+  // Fast O(1) tree check using MuJoCo's precomputed kinematic root id; handles
+  // robot_root_body() (a top-level root) and cross-tree hits without walking.
+  if (m->body_rootid[body] != m->body_rootid[ancestor]) return false;
+  if (ancestor == m->body_rootid[ancestor]) return true;
   int current = body;
   while (current > 0 && current < m->nbody) {
     if (current == ancestor) return true;

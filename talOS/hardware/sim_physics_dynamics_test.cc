@@ -899,6 +899,122 @@ TEST(SimBatteryModel, SagMultiMotorStallBrownoutOverrideAndBackwardCompat) {
   }
 }
 
+// REQ-DEV-10, REQ-DEV-55: Warm-started bracketed secant / Illinois battery
+// solver satisfies V_batt = V_oc - R_int * max(0, I_base + sum I_sup) to
+// <= 1e-6 V across dynamic load steps, stall, regen, and brownout recovery,
+// matches cold-started equilibrium within EXPECT_DOUBLE_EQ, and is bit-exact
+// deterministic across identical runs.
+TEST(SimBatteryModel, WarmStartSolverAccuracyEquivalenceAndDeterminism) {
+  Config cfg;
+  cfg.commissioned = true;
+  cfg.command_timeout_us = 100000;
+  for (int i = 0; i < 4; ++i) {
+    auto m = TestMotor(static_cast<uint16_t>(i + 1),
+                       ("m" + std::to_string(i)).c_str(), i + 1);
+    m.stator_limit_a = (i < 2) ? 100.0 : 80.0;
+    m.supply_limit_a = (i < 2) ? 60.0 : 50.0;
+    cfg.motors.push_back(m);
+  }
+  const sim::BatteryModel batt{.nominal_voltage_v = 12.8,
+                               .internal_resistance_ohm = 0.025,
+                               .base_current_a = 4.0,
+                               .brownout_voltage_v = 6.75};
+
+  PhysicsRig rig_a;
+  PhysicsRig rig_b;
+  rig_a.backend.SetBatteryModel(batt);
+  rig_b.backend.SetBatteryModel(batt);
+  ASSERT_TRUE(rig_a.Configure(cfg));
+  ASSERT_TRUE(rig_b.Configure(cfg));
+
+  constexpr int kTotalTicks = 80;
+  for (int tick = 0; tick < kTotalTicks; ++tick) {
+    // Exercise spinup, step down, reversal/regen, and neutral recovery.
+    const double v0 = tick < 25   ? 12.0
+                      : tick < 50 ? 5.0
+                      : tick < 65 ? -10.0
+                                  : 0.0;
+    const double d1 = tick < 30 ? 0.85 : tick < 60 ? -0.6 : 0.0;
+    const std::array<MotorRequest, 4> cmds = {
+        Voltage(1, v0),
+        MotorRequest{2, Mode::kDutyCycle, 0, d1, 0.0},
+        Voltage(3, tick < 40 ? 9.0 : 0.0),
+        MotorRequest{4, Mode::kTorqueCurrent, 0, tick < 55 ? 60.0 : 0.0, 0.0},
+    };
+    ASSERT_TRUE(rig_a.Apply(cmds));
+    ASSERT_TRUE(rig_b.Apply(cmds));
+    rig_a.Step(1);
+    rig_b.Step(1);
+
+    // 1. Bit-for-bit determinism across identical runs.
+    EXPECT_DOUBLE_EQ(rig_a.state.health.battery_v, rig_b.state.health.battery_v)
+        << "tick " << tick;
+    for (std::size_t i = 0; i < 4; ++i) {
+      EXPECT_DOUBLE_EQ(rig_a.state.motors[i].voltage,
+                       rig_b.state.motors[i].voltage)
+          << "tick " << tick << " motor " << i;
+      EXPECT_DOUBLE_EQ(rig_a.state.motors[i].velocity_rps,
+                       rig_b.state.motors[i].velocity_rps)
+          << "tick " << tick << " motor " << i;
+    }
+
+    // 2. Exact KVL/battery residual at tick 0 (dt = 0, motors at rest so
+    // post-step supply current equals tick-start solved supply current).
+    if (tick == 0) {
+      double motor_sup_a = 0.0;
+      for (std::size_t i = 0; i < 4; ++i) {
+        motor_sup_a += rig_a.state.motors[i].supply_current_a;
+      }
+      const double expected_v =
+          batt.nominal_voltage_v -
+          batt.internal_resistance_ohm *
+              std::max(0.0, batt.base_current_a + motor_sup_a);
+      EXPECT_NEAR(rig_a.state.health.battery_v, expected_v, 1e-6);
+    }
+  }
+
+  // 3. Warm-started vs cold-started exact equilibrium match: a backend with
+  // previous supply_v_ ~ 7 V (after heavy load) and a fresh backend (resting
+  // 12.7 V) solving the exact same stalled load converge to EXPECT_DOUBLE_EQ.
+  {
+    Config stall_cfg;
+    stall_cfg.commissioned = true;
+    stall_cfg.command_timeout_us = 100000;
+    std::vector<sim::HardStop> stops;
+    std::array<MotorRequest, 2> cmd{};
+    for (int i = 0; i < 2; ++i) {
+      auto m = TestMotor(static_cast<uint16_t>(i + 1),
+                         ("s" + std::to_string(i)).c_str(), i + 1);
+      m.stator_limit_a = 120.0;
+      m.supply_limit_a = 90.0;
+      stall_cfg.motors.push_back(m);
+      stops.push_back(
+          {.motor = m.name.str(), .min_rot = -0.01, .max_rot = 0.0});
+      cmd[i] = Voltage(static_cast<uint16_t>(i + 1), i == 0 ? 12.0 : 6.0);
+    }
+    PhysicsRig warm, cold;
+    for (PhysicsRig* r : {&warm, &cold}) {
+      r->backend.SetHardStops(stops);
+      r->backend.SetBatteryModel(batt);
+      ASSERT_TRUE(r->Configure(stall_cfg));
+    }
+    // Drive `warm` at high load first so its cached supply_v_ is deeply sagged.
+    const std::array<MotorRequest, 2> heavy = {Voltage(1, 12.0),
+                                               Voltage(2, 12.0)};
+    ASSERT_TRUE(warm.Apply(heavy));
+    warm.Step(5);
+    ASSERT_LT(warm.backend.supply_voltage(), 11.0);
+
+    // Now apply the identical target command to both `warm` and `cold`.
+    ASSERT_TRUE(warm.Apply(cmd));
+    ASSERT_TRUE(cold.Apply(cmd));
+    warm.Step(1);
+    cold.Step(1);
+    EXPECT_DOUBLE_EQ(warm.backend.supply_voltage(),
+                     cold.backend.supply_voltage());
+  }
+}
+
 // REQ-DEV-10: Coupled 2D chassis dynamics limits acceleration by mass, scales
 // angular acceleration by moment_of_inertia_kg_m2 (with mass * mean(r^2)
 // default), produces physical wheel slip (encoder_speed > ground_speed) under

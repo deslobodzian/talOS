@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <limits>
@@ -901,6 +902,106 @@ TEST(MujocoPlant, TouchInputIgnoresNonFiniteSensorData) {
     ASSERT_TRUE(plant->Step(1, {}));
     EXPECT_FALSE(plant->input_closed(0));
   }
+}
+
+// REQ-DEV-37: skipping duplicate mj_kinematics/mj_comPos/mj_comVel in Refresh()
+// when rules are active and leave qpos/qvel untouched matches a rule-free plant
+// bit-for-bit, still refreshes immediately whenever a rule mutates qpos or qvel
+// on the final substep, and allocates zero bytes in Step().
+TEST(MujocoPlant,
+     FinalSubstepKinematicsReuseMatchesBitForBitAndRefreshesWrites) {
+  const std::string robot = R"(<mujoco><compiler angle="radian"/><worldbody>
+  <body name="chassis" pos="0 0 0.2"><freejoint name="root" align="false"/>
+    <geom type="box" size="0.3 0.3 0.05" contype="4" conaffinity="21" mass="20"/>
+    <body name="arm"><joint name="arm_joint" axis="0 1 0"/>
+      <geom type="capsule" fromto="0 0 0.1 0.3 0 0.1" size="0.02" contype="0" conaffinity="0" mass="1"/></body>
+  </body>
+</worldbody>
+<actuator><motor name="arm" joint="arm_joint"/></actuator></mujoco>)";
+  const std::vector<PlantMotor> motors = {Motor("arm", 5.0)};
+
+  // 1. Bit-for-bit identity between rule-free plant and plant with a no-op
+  // rule over multi-substep Step() calls.
+  auto baseline = Make("kin_base", robot, motors);
+  auto with_rule = Make("kin_rule", robot, motors);
+  Bind(*baseline, motors);
+  Bind(*with_rule, motors);
+  CallbackRule noop_rule;
+  with_rule->AddRules(noop_rule);
+
+  for (int tick = 0; tick < 20; ++tick) {
+    const PlantDrive drive{.volts = 4.0 * std::sin(tick * 0.2),
+                           .back_emf = true};
+    ASSERT_TRUE(baseline->Step(2, std::span(&drive, 1)));
+    ASSERT_TRUE(with_rule->Step(2, std::span(&drive, 1)));
+    EXPECT_DOUBLE_EQ(with_rule->rotor(0).position_rot,
+                     baseline->rotor(0).position_rot);
+    EXPECT_DOUBLE_EQ(with_rule->rotor(0).velocity_rps,
+                     baseline->rotor(0).velocity_rps);
+    ASSERT_TRUE(baseline->chassis().has_value());
+    ASSERT_TRUE(with_rule->chassis().has_value());
+    const auto cb = *baseline->chassis();
+    const auto cr = *with_rule->chassis();
+    EXPECT_DOUBLE_EQ(cr.x_m, cb.x_m);
+    EXPECT_DOUBLE_EQ(cr.y_m, cb.y_m);
+    EXPECT_DOUBLE_EQ(cr.z_m, cb.z_m);
+    EXPECT_DOUBLE_EQ(cr.yaw_rad, cb.yaw_rad);
+    EXPECT_DOUBLE_EQ(cr.vx_mps, cb.vx_mps);
+    EXPECT_DOUBLE_EQ(cr.vy_mps, cb.vy_mps);
+    EXPECT_DOUBLE_EQ(cr.vz_mps, cb.vz_mps);
+    EXPECT_DOUBLE_EQ(cr.omega_radps, cb.omega_radps);
+    const mjModel* m = baseline->model();
+    EXPECT_EQ(
+        std::memcmp(with_rule->data()->xpos, baseline->data()->xpos,
+                    static_cast<std::size_t>(m->nbody) * 3 * sizeof(mjtNum)),
+        0);
+    EXPECT_EQ(
+        std::memcmp(with_rule->data()->cvel, baseline->data()->cvel,
+                    static_cast<std::size_t>(m->nbody) * 6 * sizeof(mjtNum)),
+        0);
+  }
+
+  // Zero heap allocation in Step() with an active rule.
+  if (testing::AllocationProbe::Unsupported().empty()) {
+    const PlantDrive drive{.volts = 2.0, .back_emf = true};
+    testing::AllocationProbe probe;
+    probe.start();
+    for (int tick = 0; tick < 10; ++tick) {
+      ASSERT_TRUE(with_rule->Step(2, std::span(&drive, 1)));
+    }
+    EXPECT_EQ(probe.stop(), 0u) << probe.sites();
+  }
+
+  // 2. When a rule mutates qpos or qvel on the final substep, Refresh()
+  // recomputes kinematics so xpos/chassis immediately reflect the mutation.
+  auto mutated = Make("kin_mutated", robot, motors);
+  Bind(*mutated, motors);
+  int root_qpos = 0;
+  int root_dof = 0;
+  CallbackRule mutator;
+  mutator.on_attach = [&](const mjModel& m, mjData&) {
+    const int jnt = m.body_jntadr[mutated->robot_root_body()];
+    root_qpos = m.jnt_qposadr[jnt];
+    root_dof = m.jnt_dofadr[jnt];
+  };
+  mutator.on_after_step = [&](mjModel&, mjData& d, uint64_t step,
+                              const MatchInput&) {
+    if (step == 2) {
+      d.qpos[root_qpos] = 3.25;
+    } else if (step == 4) {
+      d.qvel[root_dof] = 1.75;
+    }
+    return true;
+  };
+  mutated->AddRules(mutator);
+  const PlantDrive zero_drive{};
+  ASSERT_TRUE(mutated->Step(2, std::span(&zero_drive, 1)));
+  ASSERT_TRUE(mutated->chassis().has_value());
+  EXPECT_DOUBLE_EQ(mutated->chassis()->x_m, 3.25);
+  EXPECT_DOUBLE_EQ(At(mutated->data()->xpos, 3, mutated->robot_root_body())[0],
+                   3.25);
+  ASSERT_TRUE(mutated->Step(2, std::span(&zero_drive, 1)));
+  EXPECT_NEAR(mutated->chassis()->vx_mps, 1.75, 1e-12);
 }
 
 }  // namespace

@@ -540,6 +540,7 @@ void MujocoGatewayExtension::Configure(
       VisionTag tag;
       tag.id = tag_id;
       tag.size_m = tag_size;
+      tag.half_diagonal_m = 0.5 * std::numbers::sqrt2 * tag_size;
       tag.pos_m = {tx, ty, tz};
       tag.quat_wxyz = {qw, qx, qy, qz};
       tag.normal = col_x;
@@ -645,6 +646,23 @@ void MujocoGatewayExtension::Configure(
       } else {
         cam.vfov_rad = kDefaultVfovRad;
       }
+      // Precompute camera-local axes (+X forward, +Y left, +Z up) in robot
+      // frame from intrinsic Z-Y'-X'' Euler angles, plus half-FOV trig for
+      // division-free frustum culling in PublishVision.
+      const double cr = std::cos(cam.rpy_rad[0]);
+      const double sr = std::sin(cam.rpy_rad[0]);
+      const double cp = std::cos(cam.rpy_rad[1]);
+      const double sp = std::sin(cam.rpy_rad[1]);
+      const double cy = std::cos(cam.rpy_rad[2]);
+      const double sy = std::sin(cam.rpy_rad[2]);
+      cam.fwd_robot = {cy * cp, sy * cp, -sp};
+      cam.left_robot = {cy * sp * sr - sy * cr, sy * sp * sr + cy * cr,
+                        cp * sr};
+      cam.up_robot = {cy * sp * cr + sy * sr, sy * sp * cr - cy * sr, cp * cr};
+      cam.sin_half_hfov = std::sin(0.5 * cam.hfov_rad);
+      cam.cos_half_hfov = std::cos(0.5 * cam.hfov_rad);
+      cam.sin_half_vfov = std::sin(0.5 * cam.vfov_rad);
+      cam.cos_half_vfov = std::cos(0.5 * cam.vfov_rad);
       new_vision_cameras.push_back(std::move(cam));
     }
     new_vision_enabled = true;
@@ -762,6 +780,10 @@ void MujocoGatewayExtension::Configure(
   }
 
   const uint32_t new_pieces_every = PiecesEveryTicks(config.hardware.period_us);
+  const uint32_t new_vision_every =
+      options_.vision_every_ticks > 0
+          ? options_.vision_every_ticks
+          : VisionEveryTicks(config.hardware.period_us);
   std::optional<ipc::Publisher<::sim::MatchState>> new_publisher;
   std::optional<ipc::Publisher<::sim::GamePieces>> new_pieces_publisher;
   std::optional<ipc::Publisher<::sim::WheelContacts>> new_wheels_publisher;
@@ -791,6 +813,8 @@ void MujocoGatewayExtension::Configure(
   piece_bodies_ = std::move(new_piece_bodies);
   pieces_ = new_pieces;
   pieces_every_ = new_pieces_every;
+  vision_every_ = new_vision_every;
+  vision_rays_cast_ = 0;
   publisher_ = std::move(new_publisher);
   pieces_publisher_ = std::move(new_pieces_publisher);
   wheels_publisher_ = std::move(new_wheels_publisher);

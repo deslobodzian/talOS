@@ -14,6 +14,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -683,11 +684,14 @@ cameras = ["front_left_camera", "side_camera"]
     backend.SetLocalMotorTypes(config.hardware);
     ext.Configure(config, options, backend);
     ext.AfterTick(5000);
-    // Warmed up: subsequent AfterTick does zero heap allocation.
+    // Warmed up: subsequent AfterTick calls (both skipped ticks and the
+    // decimated vision tick at tick 3) perform zero heap allocation.
     const bool can_probe = testing::AllocationProbe::Unsupported().empty();
     testing::AllocationProbe probe;
     if (can_probe) probe.start();
     ext.AfterTick(10000);
+    ext.AfterTick(15000);
+    ext.AfterTick(20000);
     if (can_probe) {
       EXPECT_EQ(probe.stop(), 0u) << probe.sites();
     }
@@ -920,6 +924,242 @@ cameras = ["front_cam"]
     EXPECT_EQ(big_doc.at("cameras").size(), 1u);
     EXPECT_EQ(big_doc.at("tags").size(), 1u);
   }
+}
+
+// REQ-DEV-54: VisionEveryTicks rounds ~60 Hz (kVisionPeriodUs) to the nearest
+// whole tick without overflow on boundary periods.
+TEST(MujocoGatewayExtension, VisionEveryTicksHandlesBoundariesWithoutOverflow) {
+  EXPECT_EQ(VisionEveryTicks(0), 1u);
+  EXPECT_EQ(VisionEveryTicks(1), static_cast<uint32_t>(kVisionPeriodUs));
+  EXPECT_EQ(VisionEveryTicks(5'000), 3u);
+  EXPECT_EQ(VisionEveryTicks(10'000), 2u);
+  EXPECT_EQ(VisionEveryTicks(20'000), 1u);
+  EXPECT_EQ(VisionEveryTicks(std::numeric_limits<uint32_t>::max()), 1u);
+}
+
+// REQ-DEV-54: PublishVision decimates deterministically to ~60 Hz (tick 0 and
+// tick % vision_every == 0), skips mj_ray calls for tags that are back-facing,
+// behind the camera, outside HFOV/VFOV, or beyond max_range_m, and matches
+// unculled 5-ray visibility bit-for-bit for every tag inside camera frustums.
+TEST(MujocoGatewayExtension, VisionDecimationAndFrustumCullingMatchUnculled) {
+  InstallMujocoProcessHandlers();
+  const std::string field_xml = R"(<mujoco model="cull_field">
+  <compiler angle="radian"/>
+  <worldbody>
+    <geom name="carpet_piece" type="plane" pos="8 4 0" size="11 7 0.1"
+          contype="8" conaffinity="0" group="0"/>
+    <geom name="carpet_robot" type="plane" pos="8 4 0" size="11 7 0.1"
+          contype="16" conaffinity="0" group="3"/>
+    <site name="field_centre" pos="8 4 0" size="0.05" group="4"/>
+    <geom name="blocker" type="box" pos="4.0 2.0 0.75" size="0.15 0.35 0.75"
+          contype="1" conaffinity="0"/>
+  </worldbody></mujoco>)";
+
+  // Robot at (2, 2, 0), front_cam at (2.25, 2.0, 0.75) looking +X with
+  // hfov = 1.2 rad (half=0.6, tan=0.684), vfov = 0.8 rad (half=0.4, tan=0.423),
+  // max_range = 6.0 m; angled_cam rotated +90 deg yaw (+Y) and pitched up -0.15
+  // rad with max_range = 6.0 m.
+  // Tag 1: (6.0, 2.0, 0.75), facing -X -> in front_cam frustum, occluded.
+  // Tag 2: (6.0, 3.5, 0.75), facing -X -> in front_cam frustum, clear.
+  // Tag 3: (6.0, 4.55, 0.75), facing -X -> near left HFOV edge of front_cam
+  //        (dx=3.75, dy=2.55, tan=0.680 < 0.684), clear.
+  // Tag 4: (6.0, 3.2, 2.30), facing -X -> near top VFOV edge of front_cam
+  //        (dx=3.75, dy=1.2, dz=1.55, tan_v=0.413 < 0.423), clear of blocker.
+  // Tag 5: (0.5, 2.0, 0.75), facing +X -> behind front_cam (culled).
+  // Tag 6: (10.5, 2.0, 0.75), facing -X -> beyond max_range 6.0 m (culled).
+  // Tag 7: (3.5, 6.0, 0.75), facing -X -> outside front_cam HFOV (culled),
+  //        facing -X so back/edge for angled_cam; add Tag 8 facing -Y for
+  //        angled_cam at (2.0, 5.5, 1.3).
+  // Tag 9: (4.0, 2.0, 4.5), facing -X -> outside front_cam VFOV (culled).
+  const std::string tags_json = R"({
+  "field": {"length": 16.0, "width": 8.0},
+  "tags": [
+    {"ID": 1, "pose": {"translation": {"x": 6.0, "y": 2.0, "z": 0.75},
+      "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}},
+    {"ID": 2, "pose": {"translation": {"x": 6.0, "y": 3.5, "z": 0.75},
+      "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}},
+    {"ID": 3, "pose": {"translation": {"x": 6.0, "y": 4.55, "z": 0.75},
+      "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}},
+    {"ID": 4, "pose": {"translation": {"x": 6.0, "y": 3.2, "z": 2.30},
+      "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}},
+    {"ID": 5, "pose": {"translation": {"x": 0.5, "y": 2.0, "z": 0.75},
+      "rotation": {"quaternion": {"W": 1.0, "X": 0.0, "Y": 0.0, "Z": 0.0}}}},
+    {"ID": 6, "pose": {"translation": {"x": 10.5, "y": 2.0, "z": 0.75},
+      "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}},
+    {"ID": 7, "pose": {"translation": {"x": 3.5, "y": 6.0, "z": 0.75},
+      "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}},
+    {"ID": 8, "pose": {"translation": {"x": 2.0, "y": 5.5, "z": 1.30},
+      "rotation": {"quaternion": {"W": 0.7071067811865476, "X": 0.0, "Y": 0.0, "Z": -0.7071067811865476}}}},
+    {"ID": 9, "pose": {"translation": {"x": 4.0, "y": 2.0, "z": 4.50},
+      "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}}
+  ]
+})";
+
+  const std::filesystem::path dir =
+      std::filesystem::path(::testing::TempDir()) / "ext_vision_cull";
+  std::filesystem::create_directories(dir);
+  std::ofstream(dir / "swerve.xml") << ExtSwerveRobotXml();
+  std::ofstream(dir / "field.xml") << field_xml;
+  std::ofstream(dir / "tags.json") << tags_json;
+  std::ofstream(dir / "robot.toml")
+      << "[robot]\nname = \"vision_cull\"\nperiod_us = 5000\n"
+         "command_timeout_us = 100000\n"
+      << SwerveMotorsToml() << R"(
+[subsystems.front_cam.camera]
+x_m = 0.25
+y_m = 0.0
+z_m = 0.75
+roll_rad = 0.0
+pitch_rad = 0.0
+yaw_rad = 0.0
+hfov_rad = 1.2
+vfov_rad = 0.8
+max_range_m = 6.0
+
+[subsystems.angled_cam.camera]
+x_m = 0.0
+y_m = 0.2
+z_m = 0.75
+roll_rad = 0.0
+pitch_rad = -0.15
+yaw_rad = 1.5707963267948966
+hfov_rad = 1.2
+vfov_rad = 0.8
+max_range_m = 6.0
+
+[simulation.mujoco]
+robot_model = "swerve.xml"
+field_model = "field.xml"
+
+[simulation.mujoco.vision]
+field_layout = "tags.json"
+tag_size_m = 0.1651
+cameras = ["front_cam", "angled_cam"]
+)";
+  const config::RobotConfig config =
+      config::ParseRobotConfig((dir / "robot.toml").string());
+
+  MujocoGatewayExtension ext({.tests_only_skip_writes = true});
+  hardware::sim::PhysicsOptions options;
+  options.start_x_m = 2.0;
+  options.start_y_m = 2.0;
+  hardware::sim::PhysicsSimBackend backend(options);
+  backend.SetLocalMotorTypes(config.hardware);
+  ext.Configure(config, options, backend);
+  EXPECT_EQ(ext.vision_every_ticks(), 3u);
+
+  // Verify deterministic 60 Hz decimation cadence: ticks 0, 3, 6, 9, 12.
+  uint64_t last_stamp_ns = 0;
+  uint64_t last_rays = 0;
+  int vision_updates = 0;
+  for (uint64_t tick = 0; tick <= 12; ++tick) {
+    const uint64_t now_us = (tick + 1) * 5000;
+    ext.AfterTick(now_us);
+    const uint64_t stamp_ns = ext.vision_visibility().sample_time_ns();
+    const uint64_t rays = ext.vision_rays_cast();
+    if (tick % 3 == 0) {
+      EXPECT_EQ(stamp_ns, now_us * 1000) << "tick " << tick;
+      EXPECT_GT(rays, last_rays) << "tick " << tick;
+      ++vision_updates;
+    } else {
+      EXPECT_EQ(stamp_ns, last_stamp_ns) << "unexpected vision tick " << tick;
+      EXPECT_EQ(rays, last_rays) << "unexpected rays on skipped tick " << tick;
+    }
+    last_stamp_ns = stamp_ns;
+    last_rays = rays;
+  }
+  EXPECT_EQ(vision_updates, 5);
+  // 5 publishes * (2 cams * 9 tags * 5 pts = 90 worst-case rays) = 450 rays;
+  // culling must eliminate the majority of out-of-frustum / out-of-range rays.
+  EXPECT_LT(ext.vision_rays_cast(), 200u);
+
+  // Verify exact visibility bits for front_cam and angled_cam against brute-
+  // force unculled 5-ray IsRayClear on every in-frustum, in-range, front-facing
+  // tag, and confirm out-of-frustum / out-of-range tags are culled.
+  const uint64_t front_mask =
+      ext.vision_visibility().visible_tag_mask()->Get(0);
+  const uint64_t angled_mask =
+      ext.vision_visibility().visible_tag_mask()->Get(1);
+  EXPECT_EQ(front_mask & (uint64_t{1} << 0), 0u) << "tag 1 occluded";
+  EXPECT_NE(front_mask & (uint64_t{1} << 1), 0u) << "tag 2 in frustum";
+  EXPECT_NE(front_mask & (uint64_t{1} << 2), 0u) << "tag 3 near HFOV edge";
+  EXPECT_NE(front_mask & (uint64_t{1} << 3), 0u) << "tag 4 near VFOV edge";
+  EXPECT_EQ(front_mask & (uint64_t{1} << 4), 0u) << "tag 5 behind camera";
+  EXPECT_EQ(front_mask & (uint64_t{1} << 5), 0u) << "tag 6 beyond max range";
+  EXPECT_EQ(front_mask & (uint64_t{1} << 6), 0u) << "tag 7 outside HFOV";
+  EXPECT_EQ(front_mask & (uint64_t{1} << 8), 0u) << "tag 9 outside VFOV";
+
+  // Angled camera (+Y, pitched up) sees tag 8 and culls all +X-only tags.
+  EXPECT_NE(angled_mask & (uint64_t{1} << 7), 0u)
+      << "tag 8 in angled_cam frustum";
+  EXPECT_EQ(angled_mask & (uint64_t{1} << 1), 0u)
+      << "tag 2 outside angled_cam frustum";
+
+  // Cross-check unculled 5-ray ground truth for all in-frustum front_cam tags
+  // (tags 1..4) directly against plant->IsRayClear.
+  const mjData& d = *ext.plant()->data();
+  const int root = ext.plant()->robot_root_body();
+  const mjtNum* rp = d.xpos + static_cast<std::ptrdiff_t>(3) * root;
+  const mjtNum* rm = d.xmat + static_cast<std::ptrdiff_t>(9) * root;
+  const std::array<double, 3> cam_pos = {
+      rp[0] + rm[0] * 0.25 + rm[2] * 0.75,
+      rp[1] + rm[3] * 0.25 + rm[5] * 0.75,
+      rp[2] + rm[6] * 0.25 + rm[8] * 0.75,
+  };
+  constexpr double kHalfTagM = 0.5 * 0.1651;
+  struct InFrustumTag {
+    int id;
+    std::array<double, 3> center;
+  };
+  const std::array<InFrustumTag, 4> in_frustum = {{
+      {1, {6.0, 2.0, 0.75}},
+      {2, {6.0, 3.5, 0.75}},
+      {3, {6.0, 4.55, 0.75}},
+      {4, {6.0, 3.2, 2.30}},
+  }};
+  for (const auto& t : in_frustum) {
+    bool unculled_clear = true;
+    const std::array<std::array<double, 3>, 5> pts = {{
+        t.center,
+        {t.center[0], t.center[1] - kHalfTagM, t.center[2] - kHalfTagM},
+        {t.center[0], t.center[1] + kHalfTagM, t.center[2] - kHalfTagM},
+        {t.center[0], t.center[1] + kHalfTagM, t.center[2] + kHalfTagM},
+        {t.center[0], t.center[1] - kHalfTagM, t.center[2] + kHalfTagM},
+    }};
+    for (const auto& pt : pts) {
+      if (!ext.plant()->IsRayClear(cam_pos.data(), pt.data(), 0.02, root)) {
+        unculled_clear = false;
+        break;
+      }
+    }
+    const bool culled_visible =
+        (front_mask & (uint64_t{1} << static_cast<unsigned>(t.id - 1))) != 0u;
+    EXPECT_EQ(culled_visible, unculled_clear) << "tag " << t.id;
+  }
+
+  // Purely out-of-frustum / out-of-range / behind-camera layout casts 0 rays.
+  const std::filesystem::path cull_only_json = dir / "cull_only_tags.json";
+  std::ofstream(cull_only_json) << R"({
+  "tags": [
+    {"ID": 1, "pose": {"translation": {"x": 0.5, "y": 2.0, "z": 0.75},
+      "rotation": {"quaternion": {"W": 1.0, "X": 0.0, "Y": 0.0, "Z": 0.0}}}},
+    {"ID": 2, "pose": {"translation": {"x": 10.5, "y": 2.0, "z": 0.75},
+      "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}},
+    {"ID": 3, "pose": {"translation": {"x": 4.0, "y": 2.0, "z": 4.50},
+      "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}}
+  ]
+})";
+  config::RobotConfig cull_only_cfg = config;
+  cull_only_cfg.simulation.mujoco->vision->field_layout =
+      cull_only_json.string();
+  cull_only_cfg.simulation.mujoco->vision->cameras = {"front_cam"};
+  MujocoGatewayExtension ext_zero({.tests_only_skip_writes = true});
+  hardware::sim::PhysicsSimBackend backend_zero(options);
+  backend_zero.SetLocalMotorTypes(cull_only_cfg.hardware);
+  ext_zero.Configure(cull_only_cfg, options, backend_zero);
+  ext_zero.AfterTick(5000);
+  EXPECT_EQ(ext_zero.vision_rays_cast(), 0u);
+  EXPECT_EQ(ext_zero.vision_visibility().visible_tag_mask()->Get(0), 0u);
 }
 
 }  // namespace

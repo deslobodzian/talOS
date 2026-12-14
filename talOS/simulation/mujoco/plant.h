@@ -249,9 +249,13 @@ class MujocoPlant final : public hardware::sim::ExternalPlant {
   };
 
   MujocoPlant() = default;
-  // Brings positions, tendons, transmissions and (for a free root) body
-  // velocities up to the current qpos and qvel, then the rotors and chassis.
-  void Refresh();
+  // Brings positions, tendons, transmissions and (for a free root or swerve
+  // wheels) body velocities up to the current qpos and qvel, then the rotors
+  // and chassis. Callers that already ran mj_kinematics/mj_comPos/mj_comVel
+  // for the exact current qpos/qvel pass the corresponding freshness flags to
+  // avoid redundant recomputation.
+  void Refresh(bool pos_kinematics_fresh = false,
+               bool vel_kinematics_fresh = false);
   void Fail(int warning, int info);
   // Fails the plant for good with `text`, at the current plant time.
   void Fail(std::string_view text);
@@ -274,6 +278,11 @@ class MujocoPlant final : public hardware::sim::ExternalPlant {
   double raw_yaw_rad_{};
   std::array<int, 7> warnings_{};  // d->warning[].number per mjtWarning
   std::vector<WorldRules*> rules_;
+  // Pre-allocated qpos/qvel snapshots taken around the final substep's
+  // WorldRules::AfterStep so Refresh() skips redundant mj_kinematics /
+  // mj_comPos / mj_comVel when rules did not mutate state.
+  std::vector<double> qpos_snapshot_;
+  std::vector<double> qvel_snapshot_;
   MatchInput match_input_{};
   uint64_t steps_{};  // MuJoCo steps taken, the rules' step count
   bool in_hook_{false};

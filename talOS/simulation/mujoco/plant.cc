@@ -15,6 +15,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -146,6 +147,10 @@ std::unique_ptr<MujocoPlant> MakePlant(const PlantModel& model,
     Refuse("compiling " + robot_file + ": mj_makeData failed (arena of " +
            std::to_string(kArenaBytes) + " bytes)");
   }
+  static_assert(std::is_same_v<mjtNum, double>,
+                "qpos_snapshot_/qvel_snapshot_ must match mjtNum layout");
+  if (m->nq > 0) plant->qpos_snapshot_.resize(static_cast<std::size_t>(m->nq));
+  if (m->nv > 0) plant->qvel_snapshot_.resize(static_cast<std::size_t>(m->nv));
   if (!std::isfinite(m->opt.timestep) || !(m->opt.timestep > 0.0)) {
     Refuse("compiling " + robot_file + ": compiled timestep is not positive");
   }

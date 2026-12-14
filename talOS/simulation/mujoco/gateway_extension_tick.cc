@@ -34,6 +34,31 @@ static_assert(std::tuple_size_v<decltype(FmsReport::game_specific_message)> ==
 
 constexpr int64_t kReportPeriodNs = 1'000'000'000;
 constexpr double kVisionBackingClearanceM = 0.02;
+constexpr double kVisionMinFacingM = 1e-6;
+// Generous multiplier on each tag's half-diagonal bounding radius
+// (sqrt(2)/2 * size_m) so grazing tags with any corner inside the camera
+// frustum or range never suffer false culls.
+constexpr double kVisionFrustumMarginScale = 1.5;
+
+std::array<double, 3> RotateByRowMajor(const mjtNum* mat,
+                                       const std::array<double, 3>& vec) {
+  return {
+      mat[0] * vec[0] + mat[1] * vec[1] + mat[2] * vec[2],
+      mat[3] * vec[0] + mat[4] * vec[1] + mat[5] * vec[2],
+      mat[6] * vec[0] + mat[7] * vec[1] + mat[8] * vec[2],
+  };
+}
+
+double Dot3(const std::array<double, 3>& a, const std::array<double, 3>& b) {
+  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+bool AllFinite(const mjtNum* values, std::size_t count) {
+  for (std::size_t i = 0; i < count; ++i) {
+    if (!std::isfinite(values[i])) return false;
+  }
+  return true;
+}
 
 // sim.GamePieces's three coordinate arrays and its in-play flags hold
 // kMaxGamePieces entries after its 16 B header.
@@ -167,7 +192,7 @@ void MujocoGatewayExtension::AfterTick(uint64_t now_us) {
     PublishPieces(now_us);
     if (plant_->wheel_count() > 0) PublishWheels(now_us);
   }
-  if (vision_enabled_) PublishVision(now_us);
+  if (vision_enabled_ && ticks_ % vision_every_ == 0) PublishVision(now_us);
   ++ticks_;
   const auto& time = backend_->plant_time();
   if (time.dropped_us > reported_dropped_us_) {
@@ -295,33 +320,70 @@ void MujocoGatewayExtension::PublishVision(uint64_t now_us) {
   vision_.mutate_tag_count(static_cast<uint32_t>(vision_tags_.size()));
   auto& ids = *vision_.mutable_camera_id();
   auto& masks = *vision_.mutable_visible_tag_mask();
+  const bool pose_finite = AllFinite(root_pos, 3) && AllFinite(root_mat, 9);
   for (std::size_t c = 0; c < cam_count; ++c) {
     const VisionCamera& cam = vision_cameras_[c];
-    const std::array<double, 3> cam_field = {
-        root_pos[0] + root_mat[0] * cam.pos_m[0] + root_mat[1] * cam.pos_m[1] +
-            root_mat[2] * cam.pos_m[2],
-        root_pos[1] + root_mat[3] * cam.pos_m[0] + root_mat[4] * cam.pos_m[1] +
-            root_mat[5] * cam.pos_m[2],
-        root_pos[2] + root_mat[6] * cam.pos_m[0] + root_mat[7] * cam.pos_m[1] +
-            root_mat[8] * cam.pos_m[2],
-    };
     uint64_t mask = 0;
-    for (const VisionTag& tag : vision_tags_) {
-      if (tag.id < 1 || tag.id > 64) continue;
-      const double facing = tag.normal[0] * (cam_field[0] - tag.pos_m[0]) +
-                            tag.normal[1] * (cam_field[1] - tag.pos_m[1]) +
-                            tag.normal[2] * (cam_field[2] - tag.pos_m[2]);
-      if (!(facing > 1e-6)) continue;
-      bool clear = true;
-      for (const auto& pt : tag.points) {
-        if (!plant_->IsRayClear(cam_field.data(), pt.data(),
-                                kVisionBackingClearanceM, root)) {
-          clear = false;
-          break;
+    if (pose_finite) {
+      const std::array<double, 3> cam_offset =
+          RotateByRowMajor(root_mat, cam.pos_m);
+      const std::array<double, 3> cam_field = {
+          root_pos[0] + cam_offset[0],
+          root_pos[1] + cam_offset[1],
+          root_pos[2] + cam_offset[2],
+      };
+      const std::array<double, 3> cam_fwd =
+          RotateByRowMajor(root_mat, cam.fwd_robot);
+      const std::array<double, 3> cam_left =
+          RotateByRowMajor(root_mat, cam.left_robot);
+      const std::array<double, 3> cam_up =
+          RotateByRowMajor(root_mat, cam.up_robot);
+      for (const VisionTag& tag : vision_tags_) {
+        if (tag.id < 1 || tag.id > 64) continue;
+        const std::array<double, 3> to_tag = {
+            tag.pos_m[0] - cam_field[0],
+            tag.pos_m[1] - cam_field[1],
+            tag.pos_m[2] - cam_field[2],
+        };
+        // Tag outward normal points away from the wall; front-facing requires
+        // dot(tag.normal, cam_field - tag.pos_m) > kVisionMinFacingM.
+        const double facing_m = -Dot3(tag.normal, to_tag);
+        if (!(facing_m > kVisionMinFacingM)) continue;
+
+        const double margin_m = kVisionFrustumMarginScale * tag.half_diagonal_m;
+        const double max_dist_m = cam.max_range_m + margin_m;
+        const double dist_sq_m2 = Dot3(to_tag, to_tag);
+        if (!(dist_sq_m2 <= max_dist_m * max_dist_m)) continue;
+
+        // Project tag center into camera frame (+X forward, +Y left, +Z up)
+        // and test sphere of radius `margin_m` against near and FOV planes.
+        const double cam_x_m = Dot3(cam_fwd, to_tag);
+        if (!(cam_x_m + margin_m > 0.0)) continue;
+        const double cam_y_m = Dot3(cam_left, to_tag);
+        if (!(std::fabs(cam_y_m) * cam.cos_half_hfov -
+                  cam_x_m * cam.sin_half_hfov <=
+              margin_m)) {
+          continue;
         }
-      }
-      if (clear) {
-        mask |= (uint64_t{1} << static_cast<unsigned>(tag.id - 1));
+        const double cam_z_m = Dot3(cam_up, to_tag);
+        if (!(std::fabs(cam_z_m) * cam.cos_half_vfov -
+                  cam_x_m * cam.sin_half_vfov <=
+              margin_m)) {
+          continue;
+        }
+
+        bool clear = true;
+        for (const auto& pt : tag.points) {
+          ++vision_rays_cast_;
+          if (!plant_->IsRayClear(cam_field.data(), pt.data(),
+                                  kVisionBackingClearanceM, root)) {
+            clear = false;
+            break;
+          }
+        }
+        if (clear) {
+          mask |= (uint64_t{1} << static_cast<unsigned>(tag.id - 1));
+        }
       }
     }
     const auto idx = static_cast<flatbuffers::uoffset_t>(c);
