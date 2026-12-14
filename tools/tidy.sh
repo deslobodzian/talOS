@@ -348,6 +348,7 @@ if [ "$refresh" = 1 ] || [ ! -f compile_commands.json ]; then
   fi
   disk_cache="${TALOS_BAZEL_DISK_CACHE:-$HOME/.cache/talos-bazel-disk}"
   bazel run --disk_cache="$disk_cache" --noshow_progress \
+    --experimental_inmemory_dotd_files=false '--remote_download_regex=.*\.d$' \
     @hedron_compile_commands//:refresh_all ||
     { echo "tidy: compilation database refresh failed (bazel run @hedron_compile_commands//:refresh_all)" >&2; exit 2; }
 fi

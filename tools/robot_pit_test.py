@@ -415,7 +415,13 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
         self.assertIn("RuntimeError: sensor NaN", out)
         self.assertNotIn("| boot ok", out)  # --tail 3 trimmed first line
 
-        # 2. Remote diagnose (--remote --dest) fetches only latest session and diagnoses it.
+        # 2. Remote diagnose (--remote --dest) fetches only triage files (excluding
+        #    heavy *.tlog and frames/) by default, and fetches everything with --full.
+        put(os.path.join(crashed_dir, "graph.json"), '{"nodes":[]}\n')
+        put(os.path.join(crashed_dir, "notes.txt"), "pit note\n")
+        put(os.path.join(crashed_dir, "hardware_node.0.tlog"), "heavy telemetry\n")
+        put(os.path.join(crashed_dir, "frames", "cam0.jpg"), "heavy frame\n")
+
         keep_dest = os.path.join(self.tmp, "diag_remote_keep")
         p_rem = self.run_cli(
             h, repo_standalone, "diagnose", "--remote", "--dest", keep_dest,
@@ -423,7 +429,23 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
         )
         self.assertEqual(p_rem.returncode, 0, p_rem.stdout + p_rem.stderr)
         self.assertEqual(os.listdir(keep_dest), ["match_crash"])
+        fetched_triage = sorted(os.listdir(os.path.join(keep_dest, "match_crash")))
+        self.assertEqual(
+            fetched_triage,
+            ["graph.json", "manifest.json", "notes.txt", "session_class", "shooter.log"],
+        )
         self.assertIn("RuntimeError: sensor NaN", p_rem.stdout)
+
+        keep_full = os.path.join(self.tmp, "diag_remote_full")
+        p_full = self.run_cli(
+            h, repo_standalone, "diagnose", "--remote", "--full", "--dest", keep_full,
+            extra_env={"TALOS_SESSION_REPORT": sr_bin, "TALOS_LOG_DUMP": ld_bin},
+        )
+        self.assertEqual(p_full.returncode, 0, p_full.stdout + p_full.stderr)
+        fetched_full = sorted(os.listdir(os.path.join(keep_full, "match_crash")))
+        self.assertIn("hardware_node.0.tlog", fetched_full)
+        self.assertIn("frames", fetched_full)
+        self.assertTrue(os.path.isfile(os.path.join(keep_full, "match_crash", "frames", "cam0.jpg")))
 
         # 3. Unbuilt binaries: still prints node statuses + crashed .log tail + repo-mode build hint.
         p_unbuilt_ext = self.run_cli(h, repo_standalone, "diagnose", crashed_dir)

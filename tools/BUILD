@@ -1555,6 +1555,7 @@ py_test(
         "remote_agent.py",
         "robot.py",
         "setup.sh",
+        "//studio/bridge:webroot_stamp.py",
     ],
     legacy_create_init = False,
     main = "robot_test.py",

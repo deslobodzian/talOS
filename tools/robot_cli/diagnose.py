@@ -33,6 +33,17 @@ MAX_FALLBACK_LOGS = 5
 NS_PER_S = 1e9
 DEFAULT_LOCAL_LOG_DIR = "/tmp/talos_logs"
 
+# Default pit-Wi-Fi rsync filter: pull lightweight triage metadata and node
+# logs only, excluding heavy *.tlog recordings and frames/ unless --full.
+RSYNC_TRIAGE_FILTERS: Tuple[str, ...] = (
+    "--include", "manifest.json",
+    "--include", "graph.json",
+    "--include", "session_class",
+    "--include", "*.log",
+    "--include", "*.txt",
+    "--exclude", "*",
+)
+
 _NORMAL_RUN_REASONS = frozenset({"", "stop", "clean", "running"})
 
 
@@ -528,8 +539,10 @@ def cmd_diagnose(args: argparse.Namespace, repo_dir: str) -> int:
             "--host", config.validate_host,
         )
     target = config._ssh_target(cfg)
+    full_fetch = bool(getattr(args, "full", False))
     if args.dry_run:
-        config.say(f"[dry-run] would fetch latest session from {target}:{cfg['prefix']}/logs/ and diagnose it")
+        scope = "full session (including *.tlog and frames/)" if full_fetch else "triage files (pass --full for *.tlog and frames/)"
+        config.say(f"[dry-run] would fetch latest session {scope} from {target}:{cfg['prefix']}/logs/ and diagnose it")
         return 0
 
     temp_holder: Optional[tempfile.TemporaryDirectory] = None
@@ -557,8 +570,13 @@ def cmd_diagnose(args: argparse.Namespace, repo_dir: str) -> int:
             sid = config.validate_session_id(str(sessions[-1].get("id") or ""))
             session_dir = os.path.join(dest_root, sid)
             os.makedirs(session_dir, exist_ok=True)
-            config.say(f"fetching latest session {sid} from {target}:{cfg['prefix']}/logs/{sid}/ -> {session_dir}")
-            ssh.rsync_cmd(["-a", "--", f"{target}:{cfg['prefix']}/logs/{sid}/", session_dir + "/"])
+            mode_note = "full session" if full_fetch else "triage files; pass --full for *.tlog and frames/"
+            config.say(f"fetching latest session {sid} ({mode_note}) from {target}:{cfg['prefix']}/logs/{sid}/ -> {session_dir}")
+            rsync_args = ["-a"]
+            if not full_fetch:
+                rsync_args.extend(RSYNC_TRIAGE_FILTERS)
+            rsync_args.extend(["--", f"{target}:{cfg['prefix']}/logs/{sid}/", session_dir + "/"])
+            ssh.rsync_cmd(rsync_args)
         return _print_triage_report(session_dir, repo_abs, siblings, tail_lines)
     finally:
         if temp_holder is not None:

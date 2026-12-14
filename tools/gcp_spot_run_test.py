@@ -171,7 +171,11 @@ class GcpSpotRunTest(unittest.TestCase):
                     fake_bin.mkdir(exist_ok=True)
                     sudo = fake_bin / "sudo"
                     if not sudo.exists():
-                        sudo.write_text("#!/usr/bin/env bash\\nexit 0\\n")
+                        sudo.write_text(
+                            "#!/usr/bin/env bash\\n"
+                            "if [ -n \\"${STUB_SUDO_LOG:-}\\" ]; then printf '%s\\\\n' \\"$*\\" >> \\"$STUB_SUDO_LOG\\"; fi\\n"
+                            "exit 0\\n"
+                        )
                         sudo.chmod(0o755)
                     env = dict(os.environ)
                     env["HOME"] = str(remote)
@@ -190,8 +194,14 @@ class GcpSpotRunTest(unittest.TestCase):
                 """
             ),
         )
-        # Stub `sleep` so retry loops complete instantaneously in unit tests.
-        _write_exec(self.stub_bin / "sleep", "#!/usr/bin/env bash\nexit 0\n")
+        # Stub `sleep` so retry loops complete instantaneously in unit tests,
+        # optionally recording arguments when STUB_SLEEP_LOG is set.
+        _write_exec(
+            self.stub_bin / "sleep",
+            "#!/usr/bin/env bash\n"
+            'if [ -n "${STUB_SLEEP_LOG:-}" ]; then printf \'%s\\n\' "$*" >> "$STUB_SLEEP_LOG"; fi\n'
+            "exit 0\n",
+        )
 
     def _run_spot(
         self,
@@ -425,15 +435,81 @@ class GcpSpotRunTest(unittest.TestCase):
             self.assertIn(expected, bad.stderr)
         self.assertEqual((self.remote_root / "create_count").read_text(), "1")
 
+    def test_quota_wait_jitter_and_gradle_cache_chown_gating(self) -> None:
+        repo = self.tmp / "repo_jitter"
+        _init_repo(repo)
+        sleep_log = self.tmp / "sleep.log"
+        sudo_log = self.tmp / "sudo.log"
+        fake_ci_root = self.tmp / "opt_talos_ci"
+        (fake_ci_root / "bazelisk").mkdir(parents=True)
+        (fake_ci_root / "gradle").mkdir(parents=True)
+
+        # Fake `stat` reports a different owner (0:0) so ownership mismatch is exercised.
+        _write_exec(self.stub_bin / "stat", "#!/usr/bin/env bash\necho '0:0'\n")
+
+        # 1. Bazel-only job: retries with jittered sleep in [20, 35] and skips chown on gradle/.
+        res_bazel = self._run_spot(
+            repo,
+            'echo "bazel test //..."\n',
+            extra_args=[
+                "--zones",
+                "us-east4-a",
+                "--env",
+                f"TALOS_CI_CACHE_DIR={fake_ci_root}",
+            ],
+            create_fails="QUOTA,QUOTA",
+            extra_env={
+                "STUB_SLEEP_LOG": str(sleep_log),
+                "STUB_SUDO_LOG": str(sudo_log),
+            },
+        )
+        self.assertEqual(res_bazel.returncode, 0, res_bazel.stdout + res_bazel.stderr)
+        sleeps = [int(x) for x in sleep_log.read_text(encoding="utf-8").splitlines() if x.strip()]
+        self.assertEqual(len(sleeps), 2, sleeps)
+        for s in sleeps:
+            self.assertGreaterEqual(s, 20)
+            self.assertLessEqual(s, 35)
+        sudo_lines = sudo_log.read_text(encoding="utf-8")
+        self.assertIn(str(fake_ci_root / "bazelisk"), sudo_lines)
+        self.assertNotIn(str(fake_ci_root / "gradle"), sudo_lines)
+
+        # 2. Gradle job: auto-detects `./gradlew` and chowns gradle/.
+        sudo_log.unlink()
+        (self.remote_root / "create_count").unlink(missing_ok=True)
+        res_gradle = self._run_spot(
+            repo,
+            'echo "./gradlew phoenixTest"\n',
+            extra_args=["--env", f"TALOS_CI_CACHE_DIR={fake_ci_root}"],
+            extra_env={"STUB_SUDO_LOG": str(sudo_log)},
+        )
+        self.assertEqual(res_gradle.returncode, 0, res_gradle.stdout + res_gradle.stderr)
+        self.assertIn(str(fake_ci_root / "gradle"), sudo_log.read_text(encoding="utf-8"))
+
+        # 3. Explicit TALOS_CI_NEEDS_GRADLE=0 overrides auto-detect.
+        sudo_log.unlink()
+        res_override = self._run_spot(
+            repo,
+            'echo "./gradlew phoenixTest"\n',
+            extra_args=[
+                "--env",
+                f"TALOS_CI_CACHE_DIR={fake_ci_root}",
+                "--env",
+                "TALOS_CI_NEEDS_GRADLE=0",
+            ],
+            extra_env={"STUB_SUDO_LOG": str(sudo_log)},
+        )
+        self.assertEqual(res_override.returncode, 0, res_override.stdout + res_override.stderr)
+        self.assertNotIn(str(fake_ci_root / "gradle"), sudo_log.read_text(encoding="utf-8"))
+
     def test_workflows_guard_external_fork_prs_from_gcp_access(self) -> None:
         ci = _repo_file(".github/workflows/continuous-integration.yaml").read_text(encoding="utf-8")
         ci_uncommented = "\n".join(line.split("#", 1)[0] for line in ci.splitlines())
         guard = "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
-        # Every Linux compute job in continuous-integration.yaml runs on GCP
+        # Every heavy Linux compute job in continuous-integration.yaml runs on GCP
         # Spot VMs and must carry the fork guard (never exposing WIF OIDC or
         # the shared bazel-remote cache to external fork PRs).
         gcp_uses = ci_uncommented.count("uses: ./.github/actions/gcp-spot-run")
-        self.assertEqual(gcp_uses, 8)
+        self.assertEqual(gcp_uses, 5)
         self.assertEqual(ci_uncommented.count(guard), gcp_uses)
         # No pull_request_target anywhere (would expose WIF OIDC to untrusted fork code),
         # and no workflow_call reusable workflow may declare id-token: write (GitHub Actions
@@ -486,8 +562,19 @@ class GcpSpotRunTest(unittest.TestCase):
         ci = _repo_file(".github/workflows/continuous-integration.yaml").read_text(encoding="utf-8")
         self.assertNotIn("apt-get install -y clang-format-18", ci)
         self.assertNotIn("apt-get install -y clang-tidy-18", ci)
-        self.assertNotIn("clang18_setup", ci)
-        self.assertNotIn("~/.cache/talos/clang-18", ci)
+        # GCP Spot jobs (linux, rio-adapter) still use pre-baked clang-tidy-18
+        # without installing clang18 via tools/clang18.sh; only hosted
+        # ubuntu-latest clang-format uses tools/clang18.sh.
+        jobs_section = ci.split("\njobs:\n", 1)[1]
+        linux_block = jobs_section.split("\n  sanitizers:\n", 1)[0]
+        self.assertNotIn("clang18_setup", linux_block)
+        self.assertNotIn("~/.cache/talos/clang-18", linux_block)
+        # Compilation database refresh in linux carries the same dotd flags as
+        # bazel build/test so Bazel preserves its analysis cache mid-job.
+        refresh_idx = linux_block.index("@hedron_compile_commands//:refresh_all")
+        refresh_snippet = linux_block[refresh_idx : refresh_idx + 200]
+        self.assertIn("--experimental_inmemory_dotd_files=false", refresh_snippet)
+        self.assertIn("--remote_download_regex=.*\\.d$", refresh_snippet)
 
     def test_ci_and_nightly_run_all_automated_compute_on_gcp_spot(self) -> None:
         def split_jobs(text: str) -> dict[str, str]:
@@ -545,19 +632,18 @@ class GcpSpotRunTest(unittest.TestCase):
         self.assertNotIn("bazel-contrib/setup-bazel", linux_soak)
         self.assertIn("Require GCP Spot CI", linux_soak)
 
-        # Every Linux CI compute job runs on GCP Spot with id-token: write and
+        # Heavy Linux CI compute jobs run on GCP Spot with id-token: write and
         # fail-closed refusal when USE_GCP != 'true' (no hosted fallback).
+        # Lightweight lint jobs (buildifier, clang-format, lint) run directly on
+        # ubuntu-latest so single-run GCP quota stays under 32 vCPU / 500 GB.
         gcp_jobs = {
             "linux",
             "sanitizers",
             "robot-repo",
             "rio-adapter",
             "rio-in-the-loop",
-            "buildifier",
-            "clang-format",
-            "lint",
         }
-        gh_jobs = {"changes", "macos", "gate"}
+        gh_jobs = {"changes", "macos", "buildifier", "clang-format", "lint", "gate"}
         self.assertEqual(set(jobs), gcp_jobs | gh_jobs)
         for name in gcp_jobs:
             body = uncommented(jobs[name])
@@ -574,8 +660,7 @@ class GcpSpotRunTest(unittest.TestCase):
         # All 6 heavy Spot jobs (linux, asan, tsan, robot-repo, rio-adapter,
         # rio-in-the-loop) plus the persistent 1-vCPU/60-GB cache VM must fit
         # simultaneously inside GCP's 32-vCPU global CPUS_ALL_REGIONS quota
-        # (with >=2 vCPUs left for lint/buildifier/clang-format) and 500-GB
-        # regional SSD_TOTAL_GB quota (with >=50 GB left for a lint VM).
+        # and 500-GB regional SSD_TOTAL_GB quota with headroom to spare.
         heavy_vcpu = 1  # bazel-remote-cache (e2-medium)
         heavy_disk = 60  # bazel-remote-cache pd-balanced
         for name, mult in (

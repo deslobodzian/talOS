@@ -145,6 +145,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_diag.add_argument("--host", default=None, help="Override main_processor.address when fetching remotely")
     p_diag.add_argument("--dest", default=None, help="Keep fetched remote session in this directory")
     p_diag.add_argument(
+        "--full",
+        action="store_true",
+        help="Also fetch *.tlog and frames/ when diagnosing remotely (slower over pit Wi-Fi)",
+    )
+    p_diag.add_argument(
         "--tail",
         type=int,
         default=_config.DEFAULT_DIAGNOSE_TAIL_LINES,

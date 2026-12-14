@@ -14,7 +14,7 @@
 #   ./tools/deploy.sh run [--prefix DIR] [--dry-run] [--] [run.sh arguments]
 #   ./tools/deploy.sh logs [--prefix DIR] [--session ID] [--node NAME] [--tail [N]] [LOG_ROOT]
 #   ./tools/deploy.sh fetch [--prefix DIR] [--latest | --last N] [--incremental] DEST
-#   ./tools/deploy.sh rollback [--prefix DIR] [--no-warm-up] [--dry-run]
+#   ./tools/deploy.sh rollback [--prefix DIR] [--no-warm-up] [--verify] [--dry-run]
 #   ./tools/deploy.sh prune [--prefix DIR] [--keep N]
 #
 # install and rollback select a bundle only once its own launcher accepts it
@@ -115,8 +115,10 @@ finally:
 # (root under sudo). Linux pays no such charge but runs the same path, without
 # the native pass.
 WARM_UP=1
+WARM_UP_OK=0
 warm_up() {
   local bundle="$1"
+  WARM_UP_OK=0
   if [ "$WARM_UP" != "1" ]; then
     # The graph check that follows (install's and rollback's) runs every
     # member and the launcher (all at once, inside the probes' deadline) but
@@ -169,7 +171,7 @@ if not bound > 0:
 def refuse(why):
     warn(f"bundle_manifest.toml {why}; nothing warmed, the graph check "
          "judges the bundle")
-    sys.exit(0)
+    sys.exit(42)
 
 
 def inside(field, raw):
@@ -426,14 +428,21 @@ summary += f" in {time.monotonic() - began:.1f} s"
 if missed:
     summary += "; not warmed: " + ", ".join(missed)
 print(summary, flush=True)
+sys.exit(42 if missed else 0)
 EOF
   STOP_CHILD=$!
   STOP_PREV_BG="$STOP_CHILD"
   local status=0
   wait "$STOP_CHILD" || status=$?
   STOP_CHILD=""
-  [ "$status" = "0" ] ||
+  if [ "$status" = "0" ]; then
+    WARM_UP_OK=1
+  elif [ "$status" = "42" ]; then
+    WARM_UP_OK=0
+  else
+    WARM_UP_OK=0
     printf 'deploy: warning: warm-up did not finish; the launch pays the rest\n' >&2
+  fi
 }
 
 # --- graph check ------------------------------------------------------------
@@ -899,13 +908,17 @@ cmd_install() {
       die "$bundle not installed; $(kept_selection)"
     fi
   fi
-  run chmod -R a-w "$dest" 2>/dev/null || true
   if [ "$DRY_RUN" != "1" ] && [ ! -x "$dest/run.sh" ]; then
     release_stops
     discard_copy "$dest"
     die "copy has no executable run.sh, removed: $dest; $(kept_selection)"
   fi
-  run sync
+  if [ "$DRY_RUN" != "1" ] && [ -e "$dest/.warmed" -o -L "$dest/.warmed" ]; then
+    # Never trust a .warmed marker copied from a source tree; only a fresh
+    # warm_up + check_graph in this install may write it.
+    chmod u+w "$dest" 2>/dev/null || true
+    rm -f "$dest/.warmed"
+  fi
   warm_up "$dest"
   if ! check_graph "$dest"; then
     release_stops
@@ -914,6 +927,12 @@ cmd_install() {
     # bundle given holds the same files at the same relative paths.
     die "$bundle not installed (the paths above were its removed copy, $dest); $(kept_selection)"
   fi
+  if [ "$DRY_RUN" != "1" ] && [ "$WARM_UP_OK" = "1" ]; then
+    chmod u+w "$dest" 2>/dev/null || true
+    printf 'warmed=1\n' > "$dest/.warmed"
+  fi
+  run chmod -R a-w "$dest" 2>/dev/null || true
+  run sync
   # Selected from here on: a stop must no longer remove the copy.
   release_stops
   if [ -L "$PREFIX/current" ]; then
@@ -1798,15 +1817,21 @@ EOF
 # --- rollback ---------------------------------------------------------------
 # Whole-bundle rollback with its matching configuration and runtime: swaps
 # `current` back to `previous`. Never mixes node versions across bundles, and
-# never selects a `previous` that no longer holds a bundle. Warms `previous`
-# first: one installed by a deploy.sh without the warm-up, and never
-# launched, has never run (an already-run one costs only each member's
-# --describe run).
-# Then runs install's graph check on it and refuses, changing neither link,
-# a bundle its launcher refuses, such as one installed by a deploy.sh
-# without the check. A stop selects nothing.
+# never selects a `previous` that no longer holds a bundle. Bundles installed
+# with warm-up + graph check carry an immutable `.warmed` marker, allowing
+# instant pit rollback without repeating warm-up/graph-check unless `--verify`
+# is explicitly passed. Bundles without `.warmed` (installed with --no-warm-up
+# or an older deploy.sh) still run warm-up and graph check before swapping.
+# A stop selects nothing.
 cmd_rollback() {
-  [ $# -eq 0 ] || die "usage: deploy.sh rollback [--prefix DIR] [--no-warm-up] [--dry-run]"
+  local synopsis="usage: deploy.sh rollback [--prefix DIR] [--no-warm-up] [--verify] [--dry-run]"
+  local verify=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --verify) verify=1; shift ;;
+      *) die "$synopsis" ;;
+    esac
+  done
   [ -L "$PREFIX/current" ] || die "no current bundle at $PREFIX/current"
   [ -L "$PREFIX/previous" ] ||
     die "no previous bundle to roll back to ($PREFIX/previous missing or not a bundle)"
@@ -1820,9 +1845,13 @@ cmd_rollback() {
   [ -x "$previous/run.sh" ] ||
     die "no previous bundle to roll back to ($PREFIX/previous missing or not a bundle)"
   previous="$(cd "$previous" && pwd -P)"
-  warm_up "$previous"
-  check_graph "$previous" ||
-    die "not rolled back: the launcher refuses $previous; $(kept_selection)"
+  if [ "$verify" = "0" ] && [ -f "$previous/.warmed" ] && [ ! -L "$previous/.warmed" ]; then
+    say "skipping warm-up and graph check ($previous/.warmed present; pass --verify to re-check)"
+  else
+    warm_up "$previous"
+    check_graph "$previous" ||
+      die "not rolled back: the launcher refuses $previous; $(kept_selection)"
+  fi
   release_stops
   select_bundle "$prev_target" "$PREFIX/current"
   select_bundle "$cur" "$PREFIX/previous"

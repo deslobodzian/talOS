@@ -250,8 +250,11 @@ class TidyFallbackTest(unittest.TestCase):
         os.remove(os.path.join(self.repo, "compile_commands.json"))
         database = json.dumps([{"directory": self.repo, "file": "foo.cc",
                                 "command": "g++ -std=c++23 -c foo.cc"}])
+        bazel_log = os.path.join(self.tmp, "bazel.log")
         put(os.path.join(self.bin_dir, "bazel"),
-            '#!/bin/sh\n[ "$STUB_BAZEL" = fail ] && exit 1\n'
+            '#!/bin/sh\n'
+            f'printf "%s\\n" "$*" >> "{bazel_log}"\n'
+            '[ "$STUB_BAZEL" = fail ] && exit 1\n'
             f"cat > compile_commands.json <<'EOF'\n{database}\nEOF\n", 0o755)
         for bazel, status in (("fail", 2), ("ok", 0)):
             with self.subTest(bazel=bazel):
@@ -259,6 +262,10 @@ class TidyFallbackTest(unittest.TestCase):
                 out = r.stdout + r.stderr
                 self.assertEqual(r.returncode, status, out)
                 self.assertNotIn("tidy: cannot run here:", out)
+        with open(bazel_log, encoding="utf-8") as f:
+            bazel_args = f.read()
+        self.assertIn("--experimental_inmemory_dotd_files=false", bazel_args)
+        self.assertIn("--remote_download_regex=.*\\.d$", bazel_args)
 
     # Offline Linux x86_64 host without cache exits 3 cleanly.
     def test_offline_fallback_exits_3_with_reason_and_no_partial_cache(self):

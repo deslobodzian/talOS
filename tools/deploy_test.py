@@ -712,6 +712,105 @@ exit 1
         p_both = self.run_deploy("fetch", "--prefix", prefix, "--latest", "--last", "2", dest_last2)
         self.assertNotEqual(p_both.returncode, 0)
 
+    # REQ-OPS-50, REQ-OPS-47: install writes an immutable .warmed marker only
+    # after warm_up + check_graph succeed; rollback skips redundant warm_up and
+    # check_graph when .warmed is a regular file unless --verify is passed.
+    def test_warmed_marker_and_fast_rollback_with_verify_override(self):
+        prefix = os.path.join(self.tmp, "warmed_prefix")
+        call_log = os.path.join(self.tmp, "calls.log")
+
+        def make_manifest_bundle(name):
+            bdir = os.path.join(self.tmp, name)
+            stub = (
+                "#!/usr/bin/env bash\n"
+                f'printf "%s %s\\n" "$(basename "$0")" "$*" >> {shlex.quote(call_log)}\n'
+                'exit "${STUB_FAIL_EXIT:-0}"\n'
+            )
+            put(os.path.join(bdir, "config", "robot.toml"), "[robot]\n")
+            for rel in ("run.sh", "launcher", "bin/alpha"):
+                put(os.path.join(bdir, rel), stub, 0o755)
+            put(
+                os.path.join(bdir, "bundle_manifest.toml"),
+                'bundle_version = 1\n'
+                'config_path = "config/robot.toml"\n'
+                '[[nodes]]\n'
+                'name = "alpha"\n'
+                'binary = "bin/alpha"\n',
+            )
+            return bdir
+
+        b1_src = make_manifest_bundle("b1_src")
+        b2_src = make_manifest_bundle("b2_src")
+
+        # 1. Standard install writes immutable .warmed after warm_up + check_graph.
+        p1 = self.run_deploy("install", b1_src, "--prefix", prefix)
+        self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
+        b1_installed = os.readlink(os.path.join(prefix, "current"))
+        warmed_path = os.path.join(b1_installed, ".warmed")
+        self.assertTrue(os.path.isfile(warmed_path))
+        self.assertFalse(os.path.islink(warmed_path))
+        self.assertEqual(stat.S_IMODE(os.stat(warmed_path).st_mode) & 0o222, 0)
+
+        # 2. Install with --no-warm-up does NOT write .warmed, even if source
+        #    carried a spoofed .warmed file.
+        put(os.path.join(b2_src, ".warmed"), "spoofed\n")
+        p2 = self.run_deploy("install", b2_src, "--prefix", prefix, "--no-warm-up")
+        self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+        b2_installed = os.readlink(os.path.join(prefix, "current"))
+        self.assertFalse(os.path.lexists(os.path.join(b2_installed, ".warmed")))
+        self.assertEqual(os.readlink(os.path.join(prefix, "previous")), b1_installed)
+
+        # 3. Rollback to b1 (which has .warmed) skips warm_up and check_graph.
+        os.remove(call_log)
+        rb_fast = self.run_deploy("rollback", "--prefix", prefix)
+        self.assertEqual(rb_fast.returncode, 0, rb_fast.stdout + rb_fast.stderr)
+        self.assertIn("skipping warm-up and graph check", rb_fast.stdout)
+        self.assertFalse(os.path.exists(call_log), "fast rollback must not invoke warm_up or check_graph")
+        self.assertEqual(os.readlink(os.path.join(prefix, "current")), b1_installed)
+        self.assertEqual(os.readlink(os.path.join(prefix, "previous")), b2_installed)
+
+        # 4. Rollback back to b2 (no .warmed) still runs warm_up + check_graph.
+        rb_unwarmed = self.run_deploy("rollback", "--prefix", prefix)
+        self.assertEqual(rb_unwarmed.returncode, 0, rb_unwarmed.stdout + rb_unwarmed.stderr)
+        with open(call_log, encoding="utf-8") as fh:
+            calls = fh.read()
+        self.assertIn("alpha --describe", calls)
+        self.assertIn("run.sh --describe-only", calls)
+
+        # 5. Rollback to b1 with --verify forces warm_up + check_graph even with .warmed.
+        os.remove(call_log)
+        rb_verify_fail = self.run_deploy(
+            "rollback", "--verify", "--prefix", prefix,
+            env=dict(os.environ, STUB_FAIL_EXIT="4"),
+        )
+        self.assertNotEqual(rb_verify_fail.returncode, 0, rb_verify_fail.stdout + rb_verify_fail.stderr)
+        self.assertEqual(os.readlink(os.path.join(prefix, "current")), b2_installed)
+        with open(call_log, encoding="utf-8") as fh:
+            vcalls = fh.read()
+        self.assertIn("run.sh --describe-only", vcalls)
+
+        os.remove(call_log)
+        rb_verify_ok = self.run_deploy("rollback", "--verify", "--prefix", prefix)
+        self.assertEqual(rb_verify_ok.returncode, 0, rb_verify_ok.stdout + rb_verify_ok.stderr)
+        self.assertEqual(os.readlink(os.path.join(prefix, "current")), b1_installed)
+        with open(call_log, encoding="utf-8") as fh:
+            vcalls_ok = fh.read()
+        self.assertIn("alpha --describe", vcalls_ok)
+        self.assertIn("run.sh --describe-only", vcalls_ok)
+
+        # 6. A symlinked .warmed marker is rejected (runs warm_up + check_graph).
+        decoy = os.path.join(self.tmp, "decoy_warmed")
+        put(decoy, "warmed=1\n")
+        os.chmod(b2_installed, 0o755)
+        os.symlink(decoy, os.path.join(b2_installed, ".warmed"))
+        os.chmod(b2_installed, 0o555)
+        os.remove(call_log)
+        rb_sym = self.run_deploy("rollback", "--prefix", prefix)
+        self.assertEqual(rb_sym.returncode, 0, rb_sym.stdout + rb_sym.stderr)
+        self.assertNotIn("skipping warm-up and graph check", rb_sym.stdout)
+        with open(call_log, encoding="utf-8") as fh:
+            self.assertIn("run.sh --describe-only", fh.read())
+
 
 if __name__ == "__main__":
     unittest.main()

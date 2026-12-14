@@ -1089,6 +1089,72 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
 
         self.assertEqual(calls, [(["bazel", "build", "//studio:web_dist"], talos_dir)])
 
+    # REQ-OPS-56: _ensure_studio_web_built short-circuits when STUDIO_STAMP.txt
+    # matches webroot_stamp.py over current Studio sources, and fails closed to
+    # building on any source edit, missing page, or corrupt stamp.
+    def test_ensure_studio_web_built_short_circuits_on_matching_stamp_only(self):
+        repo, root = self._make_repo(layout="siblings")
+        talos_dir = os.path.realpath(os.path.join(root, "talos"))
+        dist_dir = os.path.join(talos_dir, "bazel-bin", "studio", "dist")
+
+        # Copy real webroot_stamp.py and seed minimal Studio inputs under talos_dir.
+        rf = runfiles.Create()
+        stamp_src = rf.Rlocation("_main/studio/bridge/webroot_stamp.py") if rf else None
+        if not stamp_src or not os.path.isfile(stamp_src):
+            stamp_src = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                     "studio", "bridge", "webroot_stamp.py")
+        with open(stamp_src, encoding="utf-8") as fh:
+            stamp_py_text = fh.read()
+        write_tree(talos_dir, {
+            "studio/bridge/webroot_stamp.py": stamp_py_text,
+            "studio/agent/rpc.ts": "export const v = 1;\n",
+            "studio/drive.html": "<html>drive</html>\n",
+            "studio/index.html": "<html>studio</html>\n",
+            "studio/package.json": "{}\n",
+            "studio/pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
+            "studio/tsconfig.json": "{}\n",
+            "studio/vite.config.mjs": "export default {};\n",
+            "studio/src/app.ts": "export const app = 1;\n",
+            "talOS/telemetry/telemetry.fbs": "table Frame {}\n",
+        })
+        stamp_proc = subprocess.run(
+            [sys.executable, os.path.join(talos_dir, "studio", "bridge", "webroot_stamp.py"),
+             "--root", talos_dir, "--hash-only"],
+            capture_output=True, text=True, check=True,
+        )
+        good_stamp = stamp_proc.stdout.strip()
+        write_tree(dist_dir, {
+            "index.html": "<html>built</html>\n",
+            "drive.html": "<html>built-drive</html>\n",
+            "STUDIO_STAMP.txt": good_stamp + "\n",
+        })
+
+        siblings = robot_workspace.discover_sibling_deps(os.path.realpath(repo))
+        calls = []
+
+        def fake_run(cmd, cwd=None, **_kwargs):
+            calls.append((cmd, os.path.realpath(cwd) if cwd else None))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        # 1. Matching stamp + both pages present -> skips bazel build.
+        with mock.patch.object(robot_workspace.subprocess, "run", side_effect=fake_run):
+            robot_workspace._ensure_studio_web_built(os.path.realpath(repo), siblings, no_studio=False)
+        self.assertEqual(calls, [])
+
+        # 2. Corrupt stamp -> fails closed and rebuilds.
+        write_tree(dist_dir, {"STUDIO_STAMP.txt": "not-a-valid-sha256\n"})
+        with mock.patch.object(robot_workspace.subprocess, "run", side_effect=fake_run):
+            robot_workspace._ensure_studio_web_built(os.path.realpath(repo), siblings, no_studio=False)
+        self.assertEqual(len(calls), 1)
+
+        # 3. Restore valid stamp, then modify a Studio source file -> stamp mismatch -> rebuilds.
+        write_tree(dist_dir, {"STUDIO_STAMP.txt": good_stamp + "\n"})
+        write_tree(talos_dir, {"studio/src/app.ts": "export const app = 2;\n"})
+        calls.clear()
+        with mock.patch.object(robot_workspace.subprocess, "run", side_effect=fake_run):
+            robot_workspace._ensure_studio_web_built(os.path.realpath(repo), siblings, no_studio=False)
+        self.assertEqual(calls, [(["bazel", "build", "//studio:web_dist"], talos_dir)])
+
     # REQ-OPS-56: ./robot sim and ./robot review dispatch cleanly via mocked subprocess.run.
     def test_sim_and_review_verbs(self):
         repo, root = self._make_repo(layout="siblings")

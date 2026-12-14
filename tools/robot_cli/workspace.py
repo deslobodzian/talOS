@@ -4,6 +4,7 @@ Strictly Python 3.9+ stdlib syntax.
 """
 
 import ast
+import importlib.util
 import os
 import struct
 import subprocess
@@ -129,6 +130,40 @@ def talos_bazel_prefix(repo_abs: str) -> str:
     return "@talos"
 
 
+STUDIO_REQUIRED_FILES: Tuple[str, ...] = ("index.html", "drive.html", "STUDIO_STAMP.txt")
+
+
+def _studio_web_is_current(studio_web: str, talos_dir: str) -> bool:
+    """Return True iff built Studio pages exist and match talOS's source stamp.
+
+    Uses `studio/bridge/webroot_stamp.py` (the same SHA-256 stamp builder as
+    `//studio:web_dist` and `studio_web`) and fails closed (returns False so
+    the caller rebuilds) whenever any page, stamp, or source input is missing,
+    unreadable, malformed, or mismatched.
+    """
+    for fname in STUDIO_REQUIRED_FILES:
+        if not os.path.isfile(os.path.join(studio_web, fname)):
+            return False
+    stamp_tool = os.path.join(talos_dir, "studio", "bridge", "webroot_stamp.py")
+    if not os.path.isfile(stamp_tool):
+        return False
+    try:
+        with open(os.path.join(studio_web, "STUDIO_STAMP.txt"), encoding="utf-8") as fh:
+            stamp_text = fh.read()
+        spec = importlib.util.spec_from_file_location("_talos_webroot_stamp", stamp_tool)
+        if spec is None or spec.loader is None:
+            return False
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        actual = mod.parse_stamp(stamp_text)
+        if not actual:
+            return False
+        expected = mod.compute_stamp(talos_dir)
+        return bool(expected) and actual == expected
+    except Exception:
+        return False
+
+
 def _ensure_studio_web_built(repo_abs: str, siblings: List[str], no_studio: bool = False) -> None:
     if no_studio:
         return
@@ -137,6 +172,9 @@ def _ensure_studio_web_built(repo_abs: str, siblings: List[str], no_studio: bool
         return
     talos_dir = _find_talos_dir(repo_abs, siblings)
     if not talos_dir:
+        return
+    if _studio_web_is_current(studio_web, talos_dir):
+        config.say(f"Studio web pages already up to date ({studio_web})")
         return
     config.say(f"building //studio:web_dist in {talos_dir}")
     p = subprocess.run(["bazel", "build", "//studio:web_dist"], cwd=talos_dir)

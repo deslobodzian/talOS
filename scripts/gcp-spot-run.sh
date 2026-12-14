@@ -45,6 +45,8 @@ ARTIFACT_REMOTE_DIR=""
 ARTIFACT_LOCAL_DIR=""
 FETCH_ARTIFACTS_ALWAYS="false"
 QUOTA_WAIT_SECONDS="720"
+QUOTA_POLL_BASE_S=20
+QUOTA_POLL_JITTER_MAX_S=15
 SCP_MAX_ATTEMPTS="${SCP_MAX_ATTEMPTS:-5}"
 SCP_RETRY_SLEEP_S="${SCP_RETRY_SLEEP_S:-5}"
 STATE_FILE=""
@@ -301,7 +303,8 @@ while true; do
     echo "$last_err" >&2
     die "could not provision Spot VM $VM_NAME ($MACHINE_TYPE) within ${QUOTA_WAIT_SECONDS}s"
   fi
-  sleep_s=20
+  jitter_s=$((RANDOM % (QUOTA_POLL_JITTER_MAX_S + 1)))
+  sleep_s=$((QUOTA_POLL_BASE_S + jitter_s))
   rem=$((deadline_ts - now_ts))
   [ "$rem" -lt "$sleep_s" ] && sleep_s="$rem"
   echo "gcp-spot-run: waiting ${sleep_s}s for GCP quota/Spot capacity (${rem}s remaining)..."
@@ -357,12 +360,31 @@ rm -f ~/payload.tar
 . ~/ci-payload/env.sh
 
 # Claim pre-baked caches and short output base /b for this OS Login user.
+# /opt/talos-ci/gradle holds tens of thousands of GradleRIO/WPILib files, so
+# skip chowning it unless the job needs Gradle write access (explicit
+# TALOS_CI_NEEDS_GRADLE=1 or auto-detected gradle/gradlew in job.sh).
 sudo install -d -o "$(id -u)" -g "$(id -g)" /b
-if [ -d /opt/talos-ci ]; then
-  sudo chown -R "$(id -u):$(id -g)" /opt/talos-ci
+owner_of() {
+  stat -c '%u:%g' "$1" 2>/dev/null || stat -f '%u:%g' "$1" 2>/dev/null || echo ""
+}
+talos_ci_root="${TALOS_CI_CACHE_DIR:-/opt/talos-ci}"
+my_ug="$(id -u):$(id -g)"
+if [ -d "$talos_ci_root/bazelisk" ] && [ "$(owner_of "$talos_ci_root/bazelisk")" != "$my_ug" ]; then
+  sudo chown -R "$my_ug" "$talos_ci_root/bazelisk"
 fi
-export BAZELISK_HOME=/opt/talos-ci/bazelisk
-export GRADLE_USER_HOME=/opt/talos-ci/gradle
+needs_gradle="${TALOS_CI_NEEDS_GRADLE:-auto}"
+if [ "$needs_gradle" = "auto" ]; then
+  if grep -qE '(^|[^[:alnum:]_])(gradlew|gradle)([^[:alnum:]_]|$)' ~/ci-payload/job.sh; then
+    needs_gradle=1
+  else
+    needs_gradle=0
+  fi
+fi
+if [ "$needs_gradle" = "1" ] && [ -d "$talos_ci_root/gradle" ] && [ "$(owner_of "$talos_ci_root/gradle")" != "$my_ug" ]; then
+  sudo chown -R "$my_ug" "$talos_ci_root/gradle"
+fi
+export BAZELISK_HOME="$talos_ci_root/bazelisk"
+export GRADLE_USER_HOME="$talos_ci_root/gradle"
 export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
 export RUNNER_TEMP=/tmp/ci-temp
 export ARTIFACTS_DIR="${ARTIFACT_REMOTE_DIR:-/tmp/ci-artifacts}"

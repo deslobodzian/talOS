@@ -2,13 +2,15 @@
 # See also: https://github.com/marketplace/actions/bazel-action
 #
 # Pushes to main, pull requests (to main, hardening/**, or feature/**), and
-# manual dispatch. All Linux CI compute runs on ephemeral Google Cloud Spot VMs
-# (.github/actions/gcp-spot-run, pre-baked `talos-ci-linux` image, private
+# manual dispatch. Heavy Linux CI compute runs on ephemeral Google Cloud Spot
+# VMs (.github/actions/gcp-spot-run, pre-baked `talos-ci-linux` image, private
 # `bazel-remote` gRPC cache with `--disk_cache=`, uploading only on pushes to
-# `main`). Hosted macOS (`macos`) runs only on manual `workflow_dispatch`; its
-# sanitizer legs and soak live in nightly.yaml (likewise gated to
-# `workflow_dispatch`). `gate` needs every job here and is the one check to
-# require.
+# `main`); lightweight lint jobs (`buildifier`, `clang-format`, `lint`) run
+# directly on `ubuntu-latest` so peak single-run GCP quota stays under the
+# 32-vCPU / 500-GB cap. Hosted macOS (`macos`) runs only on manual
+# `workflow_dispatch`; its sanitizer legs and soak live in nightly.yaml
+# (likewise gated to `workflow_dispatch`). `gate` needs every job here and is
+# the one check to require.
 name: Continuous Integration
 on:
   push:
@@ -240,6 +242,7 @@ jobs:
           echo "==> Refresh compilation database & clang-tidy (pre-baked clang-tidy-18)"
           tidy_rc=0
           bazel run @hedron_compile_commands//:refresh_all --noshow_progress \
+            --experimental_inmemory_dotd_files=false '--remote_download_regex=.*\.d$' \
             && python3 tools/run_clang_tidy.py "$BASE" || tidy_rc=$?
 
           if [ "$test_rc" -ne 0 ] || [ "$status_rc" -ne 0 ] || [ "$tidy_rc" -ne 0 ]; then
@@ -540,131 +543,103 @@ jobs:
     needs: changes
     if: ${{ needs.changes.result == 'success' && (github.event_name != 'pull_request' || github.base_ref != 'main' || needs.changes.outputs.buildifier == 'true') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
     permissions:
       contents: read
-      id-token: write
     env:
       # The diff base step checks the whole branch on a manual dispatch on a topic branch.
       DIFF_SCOPE: branch
-      USE_GCP: ${{ vars.GCP_PROJECT_ID != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     steps:
     - *checkout-full
 
+    - name: Install buildifier
+      # Version and sha256 are pinned once, in tools/setup.sh.
+      run: |
+        eval "$(grep -E '^BUILDIFIER_(VERSION|SHA256_amd64)=' tools/setup.sh)"
+        curl -fsSL --retry 3 -o "$RUNNER_TEMP/buildifier" \
+          "https://github.com/bazelbuild/buildtools/releases/download/v${BUILDIFIER_VERSION:?}/buildifier-linux-amd64"
+        echo "${BUILDIFIER_SHA256_amd64:?}  $RUNNER_TEMP/buildifier" | sha256sum -c -
+        sudo install -m 0755 "$RUNNER_TEMP/buildifier" /usr/local/bin/buildifier
+        buildifier --version
+
     - *diff-base
 
-    - name: Check changed Starlark files on GCP Spot VM
-      if: ${{ env.USE_GCP == 'true' }}
-      uses: ./.github/actions/gcp-spot-run
-      with:
-        project_id: ${{ vars.GCP_PROJECT_ID }}
-        wif_provider: ${{ vars.GCP_WIF_PROVIDER }}
-        service_account: ${{ vars.GCP_CI_SERVICE_ACCOUNT }}
-        vm_name: talos-buildifier-${{ github.run_id }}-${{ github.run_attempt }}
-        machine_type: ${{ vars.GCP_LINT_MACHINE_TYPE || 'c2d-standard-2' }}
-        disk_gb: '50'
-        max_minutes: '15'
-        base_sha: ${{ env.BASE }}
-        script: |
-          buildifier --version
-          # Check mode only: never rewrites files. Scoped to the files changed
-          # since $BASE so pre-existing tree state stays untouched.
-          git diff --name-only --diff-filter=d -z "$BASE" HEAD -- \
-            'BUILD' 'BUILD.bazel' '*/BUILD' '*/BUILD.bazel' '*.bzl' \
-            'MODULE.bazel' '*/MODULE.bazel' \
-            | xargs -0 -r buildifier --mode=check --lint=warn
-
-    - name: Require GCP Spot CI (no hosted compute fallback)
-      if: ${{ env.USE_GCP != 'true' }}
-      run: *require-gcp-spot
+    - name: Check changed Starlark files
+      run: |
+        # Check mode only: never rewrites files. Scoped to the files changed
+        # since $BASE so pre-existing tree state stays untouched.
+        git diff --name-only --diff-filter=d -z "$BASE" HEAD -- \
+          'BUILD' 'BUILD.bazel' '*/BUILD' '*/BUILD.bazel' '*.bzl' \
+          'MODULE.bazel' '*/MODULE.bazel' \
+          | xargs -0 -r buildifier --mode=check --lint=warn
 
   clang-format:
     name: clang-format (changed C++ files)
     needs: changes
     if: ${{ needs.changes.result == 'success' && (github.event_name != 'pull_request' || github.base_ref != 'main' || needs.changes.outputs.cpp == 'true') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
     permissions:
       contents: read
-      id-token: write
     env:
       # The diff base step checks the whole branch on a manual dispatch on a topic branch.
       DIFF_SCOPE: branch
-      USE_GCP: ${{ vars.GCP_PROJECT_ID != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     steps:
     - *checkout-full
 
+    - name: Cache clang-18 (tools/clang18.sh)
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/talos/clang-18
+        key: clang18-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/clang18.sh') }}
+
+    - name: Install clang-format (tools/clang18.sh)
+      run: |
+        if ! "$HOME/.cache/talos/clang-18/shim/clang-format-18" --version >/dev/null 2>&1; then
+          rm -rf "$HOME/.cache/talos/clang-18"
+        fi
+        . tools/clang18.sh
+        clang18_setup
+        echo "$HOME/.cache/talos/clang-18/shim" >> "$GITHUB_PATH"
+        clang-format-18 --version
+
     - *diff-base
 
-    - name: Check changed C/C++ files on GCP Spot VM
-      if: ${{ env.USE_GCP == 'true' }}
-      uses: ./.github/actions/gcp-spot-run
-      with:
-        project_id: ${{ vars.GCP_PROJECT_ID }}
-        wif_provider: ${{ vars.GCP_WIF_PROVIDER }}
-        service_account: ${{ vars.GCP_CI_SERVICE_ACCOUNT }}
-        vm_name: talos-clangfmt-${{ github.run_id }}-${{ github.run_attempt }}
-        machine_type: ${{ vars.GCP_LINT_MACHINE_TYPE || 'c2d-standard-2' }}
-        disk_gb: '50'
-        max_minutes: '15'
-        base_sha: ${{ env.BASE }}
-        script: |
-          clang-format-18 --version
-          # --dry-run --Werror: check only, never reformats. .clang-format at
-          # the repo root is picked up automatically. third_party/ holds
-          # third-party build files and patches and is excluded from formatting.
-          git diff --name-only --diff-filter=d -z "$BASE" HEAD -- \
-            '*.c' '*.cc' '*.cpp' '*.h' '*.hpp' ':!third_party/' \
-            | xargs -0 -r clang-format-18 --dry-run --Werror
-
-    - name: Require GCP Spot CI (no hosted compute fallback)
-      if: ${{ env.USE_GCP != 'true' }}
-      run: *require-gcp-spot
+    - name: Check changed C/C++ files
+      run: |
+        # --dry-run --Werror: check only, never reformats. .clang-format at
+        # the repo root is picked up automatically. third_party/ holds
+        # third-party build files and patches and is excluded from formatting.
+        git diff --name-only --diff-filter=d -z "$BASE" HEAD -- \
+          '*.c' '*.cc' '*.cpp' '*.h' '*.hpp' ':!third_party/' \
+          | xargs -0 -r clang-format-18 --dry-run --Werror
 
   lint:
     name: Source lints (no Bazel)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 5
     permissions:
       contents: read
-      id-token: write
     env:
       # The diff base step checks the whole branch on a manual dispatch on a
       # topic branch, so the commissioning lint checks every commit the branch adds.
       DIFF_SCOPE: branch
-      USE_GCP: ${{ vars.GCP_PROJECT_ID != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     steps:
     - *checkout-full
 
     - *diff-base
 
-    - name: Run source lints on GCP Spot VM
-      if: ${{ env.USE_GCP == 'true' }}
-      uses: ./.github/actions/gcp-spot-run
-      with:
-        project_id: ${{ vars.GCP_PROJECT_ID }}
-        wif_provider: ${{ vars.GCP_WIF_PROVIDER }}
-        service_account: ${{ vars.GCP_CI_SERVICE_ACCOUNT }}
-        vm_name: talos-lint-${{ github.run_id }}-${{ github.run_attempt }}
-        machine_type: ${{ vars.GCP_LINT_MACHINE_TYPE || 'c2d-standard-2' }}
-        disk_gb: '50'
-        max_minutes: '15'
-        base_sha: ${{ env.COMMISSIONING_BASE }}
-        env_lines: |
-          COMMISSIONING_BASE=${{ env.COMMISSIONING_BASE }}
-          COMMISSIONING_GAP=${{ env.COMMISSIONING_GAP }}
-        script: |
-          status=0
-          bash tools/source_lints.sh --base "$COMMISSIONING_BASE" || status=1
-          if [ -n "${COMMISSIONING_GAP:-}" ]; then
-            echo "::error::commissioning: not every pushed commit was checked: $COMMISSIONING_GAP"
-            status=1
-          fi
-          exit "$status"
-
-    - name: Require GCP Spot CI (no hosted compute fallback)
-      if: ${{ env.USE_GCP != 'true' }}
-      run: *require-gcp-spot
+    - name: Test time, testing rules, links, TODO citations, requirement trace, node test matrix, deps, layers, wire byte order, year-agnostic, file sizes, commissioning
+      # tools/source_lints.sh, which tools/prepush.sh's source-lints step
+      # also runs, so the two cannot drift; its header lists each lint.
+      run: |
+        status=0
+        bash tools/source_lints.sh --base "$COMMISSIONING_BASE" || status=1
+        if [ -n "${COMMISSIONING_GAP:-}" ]; then
+          echo "::error::commissioning: not every pushed commit was checked: $COMMISSIONING_GAP"
+          status=1
+        fi
+        exit "$status"
 
   gate:
     # Name matched by tools/retry_unacquired.py (AGGREGATOR_JOB_NAMES) so an
