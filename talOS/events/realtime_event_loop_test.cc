@@ -1,8 +1,10 @@
 #include "talOS/events/realtime_event_loop.h"
 
 #include <gtest/gtest.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -1140,6 +1142,325 @@ TEST(RealtimeEventLoop, ConcurrentRunFromAnotherThreadThrowsWhileBlocked) {
 
   loop.exit();
   runner.join();
+}
+
+// REQ-RT-06, REQ-RT-03: SourceCounters are 128 B cache-line aligned, record
+// handler execution duration (last_exec_ns / max_exec_ns) using the loop clock,
+// and count timer overruns in timer_overrun_count separately from RTMS drops.
+TEST(RealtimeEventLoop,
+     SourceCountersAlignedAndTrackHandlerExecNsAndTimerOverruns) {
+  static_assert(alignof(SourceCounters) == kSourceCountersAlignBytes);
+  static_assert(sizeof(SourceCounters) == kSourceCountersAlignBytes);
+
+  static thread_local MonotonicTime fake_now{};
+  fake_now = MonotonicTime::from_nanos(1'000'000'000);
+
+  RealtimeEventLoop<>::Options options;
+  options.delivery = Delivery::BEFORE_TIMERS;
+  options.now = [] { return fake_now; };
+  RealtimeEventLoop<> loop{options};
+
+  constexpr Duration kPeriod = 5ms;
+  constexpr Duration kOverrunWork = 22ms;
+  constexpr Duration kFastWork = 400us;
+  constexpr Duration kProbeWork = 1200us;
+  std::size_t firings = 0;
+  std::uint64_t expected_overruns = 0;
+  auto on_probe = [&](const Context&) { fake_now += kProbeWork; };
+  auto on_timer = [&](const Context& context) {
+    if (context.sequence > 1) {
+      expected_overruns += context.sequence - 1;
+    }
+    ++firings;
+    if (firings == 1) {
+      fake_now += kOverrunWork;
+      return;
+    }
+    fake_now += kFastWork;
+    loop.exit();
+  };
+
+  const std::string topic = "/ev_exec_overrun";
+  ::shm_unlink(ShmObjectName(topic).c_str());
+  const std::uint16_t probe_id =
+      loop.register_timer("probe", make_thunk(&on_probe));
+  const std::uint16_t timer_id =
+      loop.register_timer("ctrl", make_thunk(&on_timer));
+  const std::uint16_t watcher_id = register_sensor_watcher(loop, topic);
+  const MonotonicTime origin = loop.monotonic_now();
+  loop.arm_timer(probe_id, origin, Duration::zero());
+  loop.arm_timer(timer_id, origin + 1ms, kPeriod);
+
+  loop.run_until(origin + 1s);
+
+  ASSERT_EQ(firings, 2u);
+  const SourceCounters* counters = loop.source_counters();
+  ASSERT_NE(counters, nullptr);
+  EXPECT_EQ(reinterpret_cast<std::uintptr_t>(&counters[timer_id]) -
+                reinterpret_cast<std::uintptr_t>(&counters[probe_id]),
+            kSourceCountersAlignBytes);
+  EXPECT_EQ(reinterpret_cast<std::uintptr_t>(&counters[watcher_id]) -
+                reinterpret_cast<std::uintptr_t>(&counters[timer_id]),
+            kSourceCountersAlignBytes);
+  EXPECT_EQ(counters[probe_id].last_exec_ns.load(), kProbeWork.count());
+  EXPECT_EQ(counters[probe_id].max_exec_ns.load(), kProbeWork.count());
+  EXPECT_EQ(counters[probe_id].timer_overrun_count.load(), 0u);
+  EXPECT_EQ(counters[timer_id].last_exec_ns.load(), kFastWork.count());
+  EXPECT_EQ(counters[timer_id].max_exec_ns.load(), kOverrunWork.count());
+  EXPECT_EQ(expected_overruns, 3u);
+  EXPECT_EQ(counters[timer_id].timer_overrun_count.load(), expected_overruns);
+  EXPECT_EQ(counters[timer_id].dropped.load(), expected_overruns);
+  EXPECT_EQ(counters[watcher_id].timer_overrun_count.load(), 0u);
+}
+
+// REQ-RT-12: ReadResult::TORN counts actual overwritten frames
+// (head - reader.sequence) instead of 1 and advances the reader cursor cleanly
+// so subsequent reads do not double-count those skipped frames.
+TEST(RealtimeEventLoop,
+     TornReadCountsActualOverwrittenFramesAndAdvancesCursor) {
+  constexpr std::size_t kTornSlots = 2;
+  constexpr std::size_t kPayloadWords = 4096;
+  constexpr std::uint64_t kWarmupFrames = 100;
+  constexpr int kMaxTornTicks = 200;
+  struct LargePayload {
+    std::array<std::uint64_t, kPayloadWords> words{};
+  };
+  const talos::schema::Identity kLargeSchema{"test.TornLargePayload",
+                                             0x544F524E0001ULL};
+  const std::string topic = "/ev_torn_drop";
+  ::shm_unlink(ShmObjectName(topic).c_str());
+
+  static thread_local MonotonicTime fake_now{};
+  fake_now = MonotonicTime::from_nanos(1'000'000'000);
+
+  RealtimeEventLoop<>::Options options;
+  options.slots = kTornSlots;
+  options.delivery = Delivery::BEFORE_TIMERS;
+  options.now = [] { return fake_now; };
+  RealtimeEventLoop<> loop{options};
+
+  std::vector<Context> delivered;
+  std::uint64_t delivered_dropped_sum = 0;
+  auto on_message = [&](const Context& context) {
+    delivered.push_back(context);
+    delivered_dropped_sum += context.dropped;
+  };
+  const std::uint16_t watcher_id =
+      loop.register_watcher(topic, sizeof(LargePayload), alignof(LargePayload),
+                            kLargeSchema, make_thunk(&on_message));
+
+  RTMSQueue publisher{
+      topic,
+      sizeof(LargePayload),
+      alignof(LargePayload),
+      kLargeSchema,
+      kTornSlots,
+      RTMSOptions{.overflow_policy = OverflowPolicy::OVERWRITE_OLDEST,
+                  .read_mode = ReadMode::SEQUENCE,
+                  .publisher = true},
+  };
+  SharedMemoryPtr mapping{topic, sizeof(RTMSHeader)};
+  auto* header = static_cast<RTMSHeader*>(mapping.ptr());
+  ASSERT_NE(header, nullptr);
+
+  std::atomic<bool> stop_spin{false};
+  std::thread spinner;
+  bool spinning = false;
+  bool clean_published = false;
+  int ticks = 0;
+  std::uint64_t torn_drops = 0;
+  std::uint64_t clean_sequence = 0;
+
+  auto on_tick = [&](const Context&) {
+    ++ticks;
+    fake_now += 1ms;
+    if (!spinning && !clean_published) {
+      spinning = true;
+      spinner = std::thread{[header, &stop_spin] {
+        while (!stop_spin.load(std::memory_order_relaxed)) {
+          header->writer.sequence.fetch_add(kTornSlots,
+                                            std::memory_order_release);
+        }
+      }};
+      ASSERT_TRUE(await([header] {
+        return header->writer.sequence.load(std::memory_order_acquire) >=
+               kWarmupFrames;
+      }));
+      return;
+    }
+    if (spinning) {
+      const std::uint64_t total_dropped =
+          loop.source_counters()[watcher_id].dropped.load();
+      if (total_dropped > delivered_dropped_sum) {
+        torn_drops = total_dropped - delivered_dropped_sum;
+        stop_spin.store(true, std::memory_order_relaxed);
+        spinner.join();
+        spinning = false;
+
+        LargePayload clean{};
+        clean.words[0] = 0xCAFEBABEULL;
+        const WriteStatus status =
+            publisher.write(std::as_bytes(std::span{&clean, 1}));
+        ASSERT_EQ(status.result, WriteResult::SUCCESS);
+        clean_sequence = status.sequence;
+        clean_published = true;
+      } else if (ticks >= kMaxTornTicks) {
+        stop_spin.store(true, std::memory_order_relaxed);
+        spinner.join();
+        spinning = false;
+        loop.exit();
+      }
+      return;
+    }
+    loop.exit();
+  };
+
+  const std::uint16_t tick_id =
+      loop.register_timer("tick", make_thunk(&on_tick));
+  const MonotonicTime origin = loop.monotonic_now();
+  loop.arm_timer(tick_id, origin, 1ms);
+  loop.run_until(origin + 1s);
+  if (spinner.joinable()) {
+    stop_spin.store(true, std::memory_order_relaxed);
+    spinner.join();
+  }
+
+  ASSERT_TRUE(clean_published) << "ReadResult::TORN never triggered";
+  EXPECT_GT(torn_drops, 1u)
+      << "TORN should count actual overwritten frames, not hardcoded 1";
+  ASSERT_FALSE(delivered.empty());
+  EXPECT_EQ(delivered.back().sequence, clean_sequence);
+  // Every sequence in [0, clean_sequence] is accounted for exactly once:
+  // no under-counting on TORN and no double-counting on the next OK read.
+  EXPECT_EQ(
+      loop.source_counters()[watcher_id].dropped.load() + delivered.size(),
+      clean_sequence + 1);
+}
+
+// REQ-RT-12, REQ-OPS-17: when rejoin() cannot claim a reader slot because all
+// MAX_READERS slots are occupied, the loop increments rejoin_failures and logs
+// a rate-limited stderr warning rather than silently skipping forever, then
+// recovers once a slot frees.
+TEST(RealtimeEventLoop,
+     RejoinFailureIncrementsCounterLogsRateLimitedWarningAndRecovers) {
+  const std::string topic = "/ev_rejoin_full";
+  ::shm_unlink(ShmObjectName(topic).c_str());
+
+  static thread_local MonotonicTime fake_now{};
+  fake_now = MonotonicTime::from_nanos(1'000'000'000);
+
+  RealtimeEventLoop<>::Options options;
+  options.delivery = Delivery::BEFORE_TIMERS;
+  options.now = [] { return fake_now; };
+  RealtimeEventLoop<> loop{options};
+
+  std::vector<Context> delivered;
+  auto on_message = [&](const Context& context) {
+    delivered.push_back(context);
+  };
+  const std::uint16_t watcher_id =
+      register_sensor_watcher(loop, topic, make_thunk(&on_message));
+
+  RTMSQueue keeper{
+      topic,
+      sizeof(EventsTest::SensorMessage),
+      alignof(EventsTest::SensorMessage),
+      talos::schema::Of<EventsTest::SensorMessage>(),
+      MAX_SLOTS,
+      RTMSOptions{.overflow_policy = OverflowPolicy::OVERWRITE_OLDEST,
+                  .read_mode = ReadMode::SEQUENCE,
+                  .publisher = true},
+  };
+  SharedMemoryPtr mapping{topic, sizeof(RTMSHeader)};
+  auto* header = static_cast<RTMSHeader*>(mapping.ptr());
+  ASSERT_NE(header, nullptr);
+
+  const auto publish = [&keeper](int value) {
+    const EventsTest::SensorMessage message{value, 0.0F, 0.0F};
+    return keeper.write(std::as_bytes(std::span{&message, 1})) ==
+           WriteResult::SUCCESS;
+  };
+  ASSERT_TRUE(publish(0));
+
+  std::vector<std::size_t> held_slots;
+  std::size_t displaced_slot = MAX_READERS;
+  int step = 0;
+  std::uint64_t failures_while_full = 0;
+  std::string captured_stderr;
+
+  auto on_tick = [&](const Context&) {
+    ++step;
+    fake_now += 1ms;
+    if (step == 1) {
+      testing::internal::CaptureStderr();
+      // Mark the watcher's slot CLAIMING by this live process so holds_reader()
+      // reports INACTIVE (ACTIVE != CLAIMING) while reclaim_dead_readers()
+      // leaves it occupied, then fill every remaining slot via keeper.
+      for (std::size_t i = 0; i < MAX_READERS; ++i) {
+        const std::uint64_t word =
+            header->readers[i].state.load(std::memory_order_acquire);
+        if (word != 0) {
+          displaced_slot = i;
+          const std::uint64_t claiming =
+              (word & ~std::uint64_t{3}) |
+              static_cast<std::uint64_t>(ReaderState::CLAIMING);
+          header->readers[i].state.store(claiming, std::memory_order_release);
+        }
+      }
+      ASSERT_LT(displaced_slot, MAX_READERS);
+      for (std::size_t i = 1; i < MAX_READERS; ++i) {
+        const auto slot = keeper.register_reader();
+        ASSERT_TRUE(slot.has_value());
+        held_slots.push_back(*slot);
+      }
+      ASSERT_TRUE(publish(1));
+      ASSERT_TRUE(publish(2));
+      return;
+    }
+    if (step == 4) {
+      failures_while_full =
+          loop.source_counters()[watcher_id].rejoin_failures.load();
+      captured_stderr = testing::internal::GetCapturedStderr();
+      keeper.release_reader(held_slots.back());
+      held_slots.pop_back();
+      return;
+    }
+    if (step == 5) {
+      ASSERT_TRUE(publish(3));
+      return;
+    }
+    if (step >= 6) {
+      loop.exit();
+    }
+  };
+
+  const std::uint16_t tick_id =
+      loop.register_timer("tick", make_thunk(&on_tick));
+  const MonotonicTime origin = loop.monotonic_now();
+  loop.arm_timer(tick_id, origin, 1ms);
+  loop.run_until(origin + 1s);
+
+  if (displaced_slot < MAX_READERS) {
+    header->readers[displaced_slot].state.store(0, std::memory_order_release);
+  }
+  for (const std::size_t slot : held_slots) {
+    keeper.release_reader(slot);
+  }
+
+  EXPECT_GE(failures_while_full, 3u);
+  const std::size_t first_warn = captured_stderr.find(topic);
+  EXPECT_NE(first_warn, std::string::npos) << captured_stderr;
+  // Rate-limited: only the first failure logs within the first few attempts.
+  if (first_warn != std::string::npos) {
+    EXPECT_EQ(captured_stderr.find(topic, first_warn + topic.size()),
+              std::string::npos)
+        << "rejoin warning was not rate-limited:\n"
+        << captured_stderr;
+  }
+  ASSERT_EQ(delivered.size(), 2u);
+  EXPECT_EQ(delivered[0].sequence, 0u);
+  EXPECT_EQ(delivered[1].sequence, 3u);
+  EXPECT_EQ(delivered[1].dropped, 2u);
 }
 
 }  // namespace

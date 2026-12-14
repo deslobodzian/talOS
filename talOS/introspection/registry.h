@@ -26,8 +26,8 @@
 namespace talos::introspect {
 
 // Bumped on any shared-memory layout change; encoded in kRegistryPath.
-inline constexpr std::uint32_t kRegistryVersion = 6;
-inline constexpr const char* kRegistryPath = "/talos_registry.6";
+inline constexpr std::uint32_t kRegistryVersion = 7;
+inline constexpr const char* kRegistryPath = "/talos_registry.7";
 inline constexpr mode_t kRegistryMode = 0666;
 inline constexpr std::uint64_t kMagic = 0x74616c4f53726567ull;  // "talOSreg"
 
@@ -76,6 +76,9 @@ struct SourceRecord {
   std::atomic<std::int64_t> last_monotonic_ns;
   std::atomic<std::int64_t> last_latency_ns;
   std::atomic<std::int64_t> max_latency_ns;
+  std::atomic<std::int64_t> last_exec_ns;
+  std::atomic<std::int64_t> max_exec_ns;
+  std::atomic<std::uint64_t> timer_overrun_count;
 };
 
 // One talos::Target's policy sources and last selected index (-1 for none).
@@ -141,8 +144,7 @@ struct RegistryTestHooks {
   void (*releasing)(NodeRecord*){nullptr};
 };
 
-// Serializes registry writers; readers never take it. Lock ordering: launcher
-// session locks may enclose RegistryLock, never the reverse.
+// Serializes registry writers (readers never lock; launcher locks enclose it).
 class RegistryLock {
  public:
   explicit RegistryLock(const std::string& mapped_path);
@@ -156,8 +158,6 @@ class RegistryLock {
  private:
   int fd_{-1};
 };
-
-// Maps the registry segment, creating and initializing it for writers.
 class RegistryMapping {
  public:
   explicit RegistryMapping(std::string_view path = kRegistryPath,
@@ -170,14 +170,12 @@ class RegistryMapping {
   RegistryMapping& operator=(const RegistryMapping&) = delete;
   RegistryMapping(RegistryMapping&& other) noexcept;
   RegistryMapping& operator=(RegistryMapping&& other) noexcept;
-
   RegistryHeader* header() const { return header_; }
   const std::string& path() const { return path_; }
   static void unlink(std::string_view path = kRegistryPath);
 
  private:
   void map(bool read_only, const RegistryTestHooks* test_hooks);
-
   std::string path_;
   RegistryHeader* header_{nullptr};
 };
@@ -259,7 +257,10 @@ class NodeRegistration {
   void set_source(std::uint32_t index, std::uint64_t events,
                   std::uint64_t dropped, std::uint64_t sequence,
                   std::int64_t last_monotonic_ns, std::int64_t last_latency_ns,
-                  std::int64_t max_latency_ns);
+                  std::int64_t max_latency_ns, std::int64_t last_exec_ns = 0,
+                  std::int64_t max_exec_ns = 0,
+                  std::uint64_t timer_overrun_count = 0);
+  std::int64_t source_max_latency_ns(std::uint32_t index) const;
   void set_selected(std::uint32_t index, std::int32_t selected);
   void set_wake_loss(std::uint64_t wake_failures, std::uint64_t stalled_arms,
                      std::uint64_t wake_fallbacks);
@@ -317,6 +318,9 @@ struct SourceSnapshot {
   std::int64_t last_monotonic_ns{0};
   std::int64_t last_latency_ns{0};
   std::int64_t max_latency_ns{0};
+  std::int64_t last_exec_ns{0};
+  std::int64_t max_exec_ns{0};
+  std::uint64_t timer_overrun_count{0};
 
   bool external() const { return (flags & naming::kSourceFlagExternal) != 0; }
   bool optional() const { return (flags & naming::kSourceFlagOptional) != 0; }

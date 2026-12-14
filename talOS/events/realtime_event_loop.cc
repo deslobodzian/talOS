@@ -5,14 +5,34 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace talos::event::detail {
+
+namespace {
+
+// Rate limit for stderr warnings when a watcher fails to reclaim an RTMS
+// reader slot (first failure, then every 1000 attempts ~= 1 s at 1 kHz poll).
+constexpr std::uint64_t kRejoinWarnInterval = 1000;
+
+void WarnRejoinFailure(std::string_view topic, std::uint64_t failures) {
+  if (failures == 1 || (failures % kRejoinWarnInterval) == 0) {
+    std::fprintf(stderr,
+                 "talos: event loop failed to rejoin RTMS topic %.*s "
+                 "(all %zu reader slots occupied; %llu attempts failed)\n",
+                 static_cast<int>(topic.size()), topic.data(), MAX_READERS,
+                 static_cast<unsigned long long>(failures));
+  }
+}
+
+}  // namespace
 
 RealtimeEventLoopCore::Transport::Transport(Transport&& other) noexcept
     : queue{std::move(other.queue)},
@@ -367,9 +387,10 @@ bool RealtimeEventLoopCore::drain_messages(MonotonicTime tick_deadline,
     RTMSQueue& queue = *transport.queue;
     if (!transport.reader_id) {
       rejoin(queue, transport);
-    }
-    if (!transport.reader_id) {
-      continue;
+      if (!transport.reader_id) {
+        WarnRejoinFailure(queue.path(), count_rejoin_failure(id));
+        continue;
+      }
     }
     const std::size_t reader_id = *transport.reader_id;
 
@@ -381,13 +402,18 @@ bool RealtimeEventLoopCore::drain_messages(MonotonicTime tick_deadline,
           queue.read_next(reader_id, srcs[id].buffer, info);
 
       if (result != ReadResult::OK) {
-        if (result == ReadResult::TORN || result == ReadResult::INACTIVE) {
+        if (result == ReadResult::TORN) {
+          const std::uint64_t skipped = queue.advance_reader_to_head(reader_id);
+          count_dropped(id, std::max<std::uint64_t>(skipped, 1));
+          transport.next_sequence = queue.reader_sequence(reader_id);
+        } else if (result == ReadResult::INACTIVE) {
           count_dropped(id, 1);
-        }
-        if (result == ReadResult::INACTIVE) {
           transport.stall_guard.reset();
           transport.reader_id.reset();
           rejoin(queue, transport);
+          if (!transport.reader_id) {
+            WarnRejoinFailure(queue.path(), count_rejoin_failure(id));
+          }
         }
         break;
       }

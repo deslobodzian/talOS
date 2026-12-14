@@ -254,7 +254,7 @@ TEST(RingRegistration, DestroyedQueueReleasesReaderSlotsAndWakeArms) {
       ASSERT_EQ(
           header->readers[slot_id].wake_id.load(std::memory_order_acquire),
           wake_id);
-      ASSERT_NE(header->writer.waiters.load(std::memory_order_acquire) &
+      ASSERT_NE(header->waiters.mask.load(std::memory_order_acquire) &
                     (std::uint64_t{1} << slot_id),
                 0U);
     }
@@ -264,7 +264,7 @@ TEST(RingRegistration, DestroyedQueueReleasesReaderSlotsAndWakeArms) {
     EXPECT_EQ(header->readers[slot_id].wake_id.load(std::memory_order_acquire),
               0U)
         << "leaked wake_id at cycle " << i;
-    EXPECT_EQ(header->writer.waiters.load(std::memory_order_acquire) &
+    EXPECT_EQ(header->waiters.mask.load(std::memory_order_acquire) &
                   (std::uint64_t{1} << slot_id),
               0U)
         << "leaked wake arm at cycle " << i;
@@ -350,7 +350,7 @@ TEST(RingRegistration, MoveAssignmentReleasesOverwrittenQueueReaderSlots) {
     EXPECT_EQ(header->readers[id_a].state.load(std::memory_order_acquire), 0U);
     EXPECT_EQ(header->readers[id_a].wake_id.load(std::memory_order_acquire),
               0U);
-    EXPECT_EQ(header->writer.waiters.load(std::memory_order_acquire) &
+    EXPECT_EQ(header->waiters.mask.load(std::memory_order_acquire) &
                   (std::uint64_t{1} << id_a),
               0U);
     EXPECT_NE(header->readers[id_b].state.load(std::memory_order_acquire), 0U);
@@ -407,7 +407,7 @@ TEST(RingRegistration, ForkedChildDestructionPreservesParentReaderSlot) {
   EXPECT_NE(header->readers[slot_id].state.load(std::memory_order_acquire), 0U);
   EXPECT_EQ(header->readers[slot_id].wake_id.load(std::memory_order_acquire),
             kWakeId);
-  EXPECT_NE(header->writer.waiters.load(std::memory_order_acquire) &
+  EXPECT_NE(header->waiters.mask.load(std::memory_order_acquire) &
                 (std::uint64_t{1} << slot_id),
             0U);
 
@@ -423,7 +423,7 @@ TEST(RingRegistration, ForkedChildDestructionPreservesParentReaderSlot) {
   EXPECT_EQ(header->readers[slot_id].state.load(std::memory_order_acquire), 0U);
   EXPECT_EQ(header->readers[slot_id].wake_id.load(std::memory_order_acquire),
             0U);
-  EXPECT_EQ(header->writer.waiters.load(std::memory_order_acquire) &
+  EXPECT_EQ(header->waiters.mask.load(std::memory_order_acquire) &
                 (std::uint64_t{1} << slot_id),
             0U);
 }

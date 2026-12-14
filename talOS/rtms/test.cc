@@ -137,7 +137,7 @@ TEST(LayoutValidation, SlotsIncludeAlignedPublicationTime) {
     RTMSQueue queue{path, layout.message_size, layout.alignment, kSchema, 2};
     SharedMemoryPtr mapping{path, sizeof(RTMSHeader)};
     const auto* header = static_cast<const RTMSHeader*>(mapping.ptr());
-    EXPECT_EQ(header->version, 9u);
+    EXPECT_EQ(header->version, kRtmsVersion);
     EXPECT_EQ(header->slot_stride, layout.stride);
     EXPECT_EQ(header->data_offset % rtms_slot_alignment(layout.alignment), 0u);
     EXPECT_EQ(rtms_publish_time_offset(layout.message_size),
@@ -147,6 +147,9 @@ TEST(LayoutValidation, SlotsIncludeAlignedPublicationTime) {
 }
 
 namespace {
+
+// Version 8 used 64 B cache lines before v10 moved to 128 B isolation.
+constexpr std::size_t kVersion8CacheLineBytes = 64;
 
 // The header of an RTMS segment of version 8, the format before the reader
 // table grew from eight slots to 32: the same fields as RTMSHeader up to the
@@ -164,8 +167,9 @@ struct Version8Header {
   std::uint64_t schema_hash;
   char schema_name[talos::schema::kMaxSchemaName + 1];
   std::uint64_t lifetime;
-  alignas(CACHE_LINE) std::array<std::uint64_t, 8> writer;
-  alignas(CACHE_LINE) std::array<std::array<std::uint64_t, 8>, 8> readers;
+  alignas(kVersion8CacheLineBytes) std::array<std::uint64_t, 8> writer;
+  alignas(kVersion8CacheLineBytes)
+      std::array<std::array<std::uint64_t, 8>, 8> readers;
 };
 static_assert(sizeof(Version8Header) == 832);
 
@@ -1393,12 +1397,12 @@ TEST(RTMSWake, UpdatingWakeReceiverOnArmedSlotReSyncsArm) {
   talos::WakeReceiver second;
   subscriber.set_reader_wake(reader, first.id());
   ASSERT_TRUE(subscriber.arm_wake(reader));
-  ASSERT_NE(header->writer.waiters.load(std::memory_order_acquire) &
+  ASSERT_NE(header->waiters.mask.load(std::memory_order_acquire) &
                 (std::uint64_t{1} << reader),
             0u);
 
   subscriber.set_reader_wake(reader, second.id());
-  EXPECT_EQ(header->writer.waiters.load(std::memory_order_acquire) &
+  EXPECT_EQ(header->waiters.mask.load(std::memory_order_acquire) &
                 (std::uint64_t{1} << reader),
             0u)
       << "stale arm bit remained set after switching wake receiver";
@@ -1471,7 +1475,7 @@ TEST(RTMSWake, AWriterTakingOverATopicWakesItsReaders) {
     ASSERT_NE(header, nullptr);
     header->writer.owner_pid.store(talos::OwnProcessWord() ^
                                    (1ULL << kProcessPidBits));
-    header->writer.waiters.exchange(0);
+    header->waiters.mask.exchange(0);
 
     RTMSQueue writer = WakeQueue(
         path, lazy ? overwrite_sequence_options() : publisher_options());

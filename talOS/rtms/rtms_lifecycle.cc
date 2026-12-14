@@ -594,7 +594,7 @@ void RTMSQueue::open(const talos::schema::Identity& schema) {
       header->writer.owner_pid.store(options_.publisher ? self : 0,
                                      std::memory_order_relaxed);
       header->writer.reliable_sequence.store(0, std::memory_order_relaxed);
-      header->writer.waiters.store(0, std::memory_order_relaxed);
+      header->waiters.mask.store(0, std::memory_order_relaxed);
       for (auto& reader : header->readers) {
         reader.sequence.store(0, std::memory_order_relaxed);
         reader.state.store(0, std::memory_order_relaxed);

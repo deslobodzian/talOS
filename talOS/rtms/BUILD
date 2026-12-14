@@ -75,6 +75,19 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "rtms_layout_test",
+    size = "small",
+    srcs = ["rtms_layout_test.cc"],
+    deps = [
+        ":rtms",
+        ":wake",
+        "//talOS/memory:shared_memory",
+        "//talOS/schema:identity",
+        "@googletest//:gtest_main",
+    ],
+)
+
 # The schema variants are //talOS/schema's same-size type change fixtures.
 _VARIANTS = [
     "float_level",

@@ -7,14 +7,17 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "talOS/schema/identity.h"
 
-inline constexpr std::size_t CACHE_LINE = 64;
+// 128 B eliminates false sharing on Apple Silicon (128 B cache lines) and x86
+// spatial-prefetcher adjacent-line bouncing.
+inline constexpr std::size_t CACHE_LINE = 128;
 inline constexpr std::size_t MAX_SLOTS = 1u << 10;  // 1024 slots maximum
 inline constexpr std::size_t MASK = MAX_SLOTS - 1;  // Mask for fixed size
 // Reader slots per topic, observers included; the graph lint refuses a
-// topic with more declared readers. At most 64: Writer::waiters holds one
+// topic with more declared readers. At most 64: Waiters::mask holds one
 // bit per slot.
 inline constexpr std::size_t MAX_READERS = 32;
 
@@ -138,7 +141,7 @@ struct RTMSOptions {
 // The segment format, checked before any other header field is trusted.
 inline constexpr std::uint64_t kRtmsMagic =
     0x32534D54534F4C41ULL;  // "ALOSTMS2"
-inline constexpr std::uint64_t kRtmsVersion = 9;
+inline constexpr std::uint64_t kRtmsVersion = 10;
 
 // RTMSHeader::lifetime, one of:
 //   - kLifetimeSessionOwned: a launcher session owns the segment;
@@ -167,13 +170,20 @@ struct alignas(CACHE_LINE) Writer {
   // Exact completed DROP_NEWEST publication, or 0 when overwriting may have
   // touched its oldest slot. Allows reliable readers to use the full ring.
   std::atomic<std::uint64_t> reliable_sequence{};
-  // Bit i set: reader slot i is asleep until the next publication and wants
-  // a wake (RTMSQueue::arm_wake). The writer takes the whole word with one
-  // exchange after publishing and notifies each set slot's wake_id.
-  std::atomic<std::uint64_t> waiters{};
 };
 
 static_assert(sizeof(Writer) == CACHE_LINE);
+
+// Isolated on its own cache line from Writer so reader arm_wake() fetch_or
+// never invalidates the producer's sequence/reliable_sequence cache line.
+struct alignas(CACHE_LINE) Waiters {
+  // Bit i set: reader slot i is asleep until the next publication and wants
+  // a wake (RTMSQueue::arm_wake). The writer takes the whole word with one
+  // exchange after publishing and notifies each set slot's wake_id.
+  std::atomic<std::uint64_t> mask{};
+};
+
+static_assert(sizeof(Waiters) == CACHE_LINE);
 
 struct alignas(CACHE_LINE) Reader {
   std::atomic<std::uint64_t> sequence{};
@@ -209,9 +219,14 @@ struct RTMSHeader {
   std::atomic<std::uint64_t> lifetime{0};
 
   Writer writer;
+  Waiters waiters;
   Reader readers[MAX_READERS];
 };
 
+static_assert(std::is_standard_layout_v<RTMSHeader>);
+static_assert(offsetof(RTMSHeader, writer) == 2 * CACHE_LINE);
+static_assert(offsetof(RTMSHeader, waiters) == 3 * CACHE_LINE);
+static_assert(offsetof(RTMSHeader, readers) == 4 * CACHE_LINE);
 // docs/DATA_FLOW.md "Main-processor shared-memory slots" states this size.
-static_assert(sizeof(RTMSHeader) == 2368);
-static_assert(MAX_READERS <= 64, "Writer::waiters has one bit per slot");
+static_assert(sizeof(RTMSHeader) == 4608);
+static_assert(MAX_READERS <= 64, "Waiters::mask has one bit per slot");

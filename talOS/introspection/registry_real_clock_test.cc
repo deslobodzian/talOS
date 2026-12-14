@@ -587,5 +587,58 @@ TEST_F(Registry, ReporterConstructionHeartbeatRunsAsBackground) {
 }
 #endif
 
+// REQ-RT-06, REQ-OPS-17: Reporter copies SourceCounters::last_exec_ns,
+// max_exec_ns, and timer_overrun_count from a running loop into the registry.
+TEST_F(Registry, ReporterPublishesExecNsAndTimerOverruns) {
+  static thread_local event::MonotonicTime fake_now{};
+  fake_now = event::MonotonicTime::from_nanos(1'000'000'000);
+
+  event::RealtimeEventLoop<>::Options options;
+  options.delivery = event::Delivery::BEFORE_TIMERS;
+  options.now = [] { return fake_now; };
+  event::RealtimeEventLoop<> loop{options};
+
+  Reporter reporter{
+      {.name = "exec_reporter", .period = 5ms, .registry_path = path_}};
+
+  constexpr event::Duration kPeriod = 5ms;
+  constexpr event::Duration kOverrunWork = 22ms;
+  constexpr event::Duration kFastWork = 400us;
+  int firings = 0;
+  auto on_tick = [&](const event::Context&) {
+    ++firings;
+    if (firings == 1) {
+      fake_now += kOverrunWork;  // 17 ms past next 5 ms deadline -> 3 overruns
+      return;
+    }
+    // Wait for Reporter::run() to observe loop.running() and publish the
+    // manifest before exiting, so its final sample captures both firings.
+    while (!reporter.published()) {
+      std::this_thread::yield();
+    }
+    fake_now += kFastWork;
+    loop.exit();
+  };
+  const std::uint16_t id =
+      loop.register_timer("exec_tick", event::make_thunk(&on_tick));
+  const event::MonotonicTime origin = loop.monotonic_now();
+  loop.arm_timer(id, origin, kPeriod);
+
+  reporter.start(loop);
+  loop.run_until(origin + 1s);
+  reporter.stop();
+
+  ASSERT_TRUE(reporter.published()) << reporter.error();
+  const RegistryReader reader{path_};
+  const auto nodes = reader.nodes();
+  ASSERT_EQ(nodes.size(), 1u);
+  ASSERT_EQ(nodes.front().sources.size(), 1u);
+  const SourceSnapshot& source = nodes.front().sources[0];
+  EXPECT_EQ(source.events, 2u);
+  EXPECT_EQ(source.last_exec_ns, kFastWork.count());
+  EXPECT_EQ(source.max_exec_ns, kOverrunWork.count());
+  EXPECT_EQ(source.timer_overrun_count, 3u);
+}
+
 }  // namespace
 }  // namespace talos::introspect

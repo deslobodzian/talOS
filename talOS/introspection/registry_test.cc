@@ -1176,5 +1176,43 @@ TEST_F(Registry, ActivatedRowAlwaysExposesPublishedSourcesAndSelections) {
   EXPECT_EQ(bad_selections.load(std::memory_order_relaxed), 0u);
 }
 
+// REQ-RT-06, REQ-OPS-17: SourceRecord / SourceSnapshot round-trip handler
+// execution duration (last_exec_ns, max_exec_ns), timer_overrun_count, and
+// source_max_latency_ns() across the shared-memory registry.
+TEST_F(Registry, SourceExecNsAndTimerOverrunRoundTrip) {
+  NodeRegistration registration{{.name = "exec_node"}, path_};
+  registration.publish(sample_manifest());
+  registration.activate();
+
+  EXPECT_EQ(registration.source_max_latency_ns(0), 0);
+  registration.begin_sample();
+  registration.set_source(/*index=*/0, /*events=*/10, /*dropped=*/3,
+                          /*sequence=*/4, /*last_monotonic_ns=*/100'000,
+                          /*last_latency_ns=*/5'000, /*max_latency_ns=*/12'000,
+                          /*last_exec_ns=*/45'000, /*max_exec_ns=*/180'000,
+                          /*timer_overrun_count=*/3);
+  registration.end_sample();
+
+  EXPECT_EQ(registration.source_max_latency_ns(0), 12'000);
+  EXPECT_EQ(registration.source_max_latency_ns(99), 0);
+
+  const RegistryReader reader{path_};
+  const auto nodes = reader.nodes();
+  ASSERT_EQ(nodes.size(), 1u);
+  ASSERT_GE(nodes.front().sources.size(), 2u);
+  const SourceSnapshot& timer = nodes.front().sources[0];
+  EXPECT_EQ(timer.last_monotonic_ns, 100'000);
+  EXPECT_EQ(timer.last_latency_ns, 5'000);
+  EXPECT_EQ(timer.max_latency_ns, 12'000);
+  EXPECT_EQ(timer.last_exec_ns, 45'000);
+  EXPECT_EQ(timer.max_exec_ns, 180'000);
+  EXPECT_EQ(timer.timer_overrun_count, 3u);
+  // Untouched sources stay zero-initialized by publish().
+  const SourceSnapshot& other = nodes.front().sources[1];
+  EXPECT_EQ(other.last_exec_ns, 0);
+  EXPECT_EQ(other.max_exec_ns, 0);
+  EXPECT_EQ(other.timer_overrun_count, 0u);
+}
+
 }  // namespace
 }  // namespace talos::introspect

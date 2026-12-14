@@ -9,6 +9,7 @@
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -459,24 +460,105 @@ void HardwareNode::PublishIntrospection() {
                                    s.log_->gaps() > 0);
   }
 
+  const auto us_to_ns = [](std::uint64_t us) -> std::int64_t {
+    constexpr std::uint64_t kMaxUs =
+        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) /
+        kNsPerUs;
+    return static_cast<std::int64_t>(std::min(us, kMaxUs) * kNsPerUs);
+  };
   const auto set = [&s](std::size_t index, std::uint64_t events,
-                        std::uint64_t dropped = 0) {
-    s.registration_->set_source(static_cast<std::uint32_t>(index), events,
-                                dropped, /*sequence=*/events,
-                                /*last_monotonic_ns=*/0, /*last_latency_ns=*/0,
-                                /*max_latency_ns=*/0);
+                        std::uint64_t dropped, std::int64_t last_monotonic_ns,
+                        std::int64_t last_latency_ns,
+                        std::int64_t max_latency_ns) {
+    const auto idx = static_cast<std::uint32_t>(index);
+    const std::int64_t clamped_last =
+        std::max<std::int64_t>(0, last_latency_ns);
+    const std::int64_t peak =
+        std::max({s.registration_->source_max_latency_ns(idx), clamped_last,
+                  max_latency_ns});
+    s.registration_->set_source(idx, events, dropped, /*sequence=*/events,
+                                last_monotonic_ns, clamped_last, peak);
   };
 
-  set(kStateSourceId, s.states_received_);
-  set(kCommandSourceId, s.commands_sent_);
-  set(kDriverStationSourceId, s.driver_station_packets_received_);
-  set(kStatusSourceId, s.statuses_published_);
+  const std::int64_t clock_offset_us = s.clock_.accuracy_valid()
+                                           ? s.clock_.bounded_offset_us()
+                                           : s.clock_.offset_us();
+
+  std::int64_t state_last_ns = 0;
+  std::int64_t state_last_latency_ns = 0;
+  std::int64_t state_max_latency_ns = 0;
+  if (s.state_accepted_) {
+    state_last_ns = us_to_ns(s.last_state_receipt_us_);
+    const std::int64_t delay_us =
+        static_cast<std::int64_t>(s.last_state_receipt_us_) -
+        static_cast<std::int64_t>(s.last_sample_time_us_);
+    const std::int64_t one_way_us =
+        std::max<std::int64_t>(0, delay_us - clock_offset_us);
+    state_last_latency_ns = us_to_ns(static_cast<std::uint64_t>(one_way_us));
+    state_max_latency_ns =
+        std::max(state_last_latency_ns, us_to_ns(s.clock_.spread_us()));
+  }
+  set(kStateSourceId, s.states_received_, /*dropped=*/0, state_last_ns,
+      state_last_latency_ns, state_max_latency_ns);
+
+  const std::int64_t cmd_last_ns =
+      s.commands_sent_ > 0 ? us_to_ns(s.last_send_us_) : 0;
+  const std::int64_t cmd_latency_ns =
+      (s.commands_sent_ > 0 && s.state_accepted_ &&
+       s.last_send_us_ >= s.last_state_receipt_us_)
+          ? us_to_ns(s.last_send_us_ - s.last_state_receipt_us_)
+          : 0;
+  set(kCommandSourceId, s.commands_sent_, /*dropped=*/0, cmd_last_ns,
+      cmd_latency_ns, cmd_latency_ns);
+
+  std::int64_t ds_last_ns = 0;
+  if (s.driver_station_packets_received_ > 0) {
+    if (s.last_ds_sample_time_us_.has_value()) {
+      const std::int64_t mapped_us =
+          static_cast<std::int64_t>(*s.last_ds_sample_time_us_) +
+          clock_offset_us;
+      ds_last_ns = mapped_us > 0
+                       ? us_to_ns(static_cast<std::uint64_t>(mapped_us))
+                       : state_last_ns;
+    } else {
+      ds_last_ns = state_last_ns;
+    }
+  }
+  set(kDriverStationSourceId, s.driver_station_packets_received_, /*dropped=*/0,
+      ds_last_ns, /*last_latency_ns=*/0, /*max_latency_ns=*/0);
+
+  const std::int64_t status_last_ns =
+      s.statuses_published_ > 0 ? us_to_ns(s.last_status_us_) : 0;
+  set(kStatusSourceId, s.statuses_published_, /*dropped=*/0, status_last_ns,
+      /*last_latency_ns=*/0, /*max_latency_ns=*/0);
+
   for (const auto& [name, tracker] : s.subsystems_) {
-    set(tracker.source_index, tracker.requests, tracker.requests_skipped);
+    std::int64_t req_last_ns = 0;
+    std::int64_t req_latency_ns = 0;
+    if (tracker.merge.last_seen_us > 0) {
+      req_last_ns = us_to_ns(tracker.merge.last_seen_us);
+      if (tracker.merge.seen && s.state_accepted_) {
+        const std::int64_t mapped_obs_us =
+            static_cast<std::int64_t>(tracker.merge.last_observed_time_us) +
+            clock_offset_us;
+        const std::int64_t age_us = std::max<std::int64_t>(
+            0, static_cast<std::int64_t>(tracker.merge.last_seen_us) -
+                   mapped_obs_us);
+        req_latency_ns = us_to_ns(static_cast<std::uint64_t>(age_us));
+      }
+    } else if (tracker.heard && tracker.silence_from_us.has_value()) {
+      req_last_ns = us_to_ns(*tracker.silence_from_us);
+    }
+    set(tracker.source_index, tracker.requests, tracker.requests_skipped,
+        req_last_ns, req_latency_ns, req_latency_ns);
   }
   if (s.robot_config_.studio.allow_disabled_writes) {
-    set(s.tuning_cmd_source_index_, s.tuning_commands_received_);
-    set(s.tuning_status_source_index_, s.tuning_statuses_published_);
+    set(s.tuning_cmd_source_index_, s.tuning_commands_received_, /*dropped=*/0,
+        s.tuning_commands_received_ > 0 ? state_last_ns : 0,
+        /*last_latency_ns=*/0, /*max_latency_ns=*/0);
+    set(s.tuning_status_source_index_, s.tuning_statuses_published_,
+        /*dropped=*/0, s.tuning_statuses_published_ > 0 ? status_last_ns : 0,
+        /*last_latency_ns=*/0, /*max_latency_ns=*/0);
   }
 
   // The bridge's loop composes WakeChannelWait for its request-subscriber

@@ -42,16 +42,26 @@ class RegistrationError : public std::logic_error {
   using std::logic_error::logic_error;
 };
 
-// Live activity for one event source (lock-free atomics; six relaxed stores
-// per dispatch so reporting threads can read mid-run without a data race).
-struct SourceCounters {
+inline constexpr std::size_t kSourceCountersAlignBytes = 128;
+
+// Live activity for one event source (lock-free atomics; relaxed stores per
+// dispatch so reporting threads can read mid-run without a data race, padded
+// to 128 B to eliminate adjacent-source false sharing on ARM64 and x86).
+struct alignas(kSourceCountersAlignBytes) SourceCounters {
   std::atomic<std::uint64_t> events{0};    // dispatches or accepted publishes
   std::atomic<std::uint64_t> dropped{0};   // laps, skips, failures, misses
   std::atomic<std::uint64_t> sequence{0};  // last transport sequence observed
   std::atomic<std::int64_t> last_now_ns{0};
   std::atomic<std::int64_t> last_latency_ns{0};
   std::atomic<std::int64_t> max_latency_ns{0};
+  std::atomic<std::int64_t> last_exec_ns{0};
+  std::atomic<std::int64_t> max_exec_ns{0};
+  std::atomic<std::uint64_t> timer_overrun_count{0};
+  std::atomic<std::uint64_t> rejoin_failures{0};
 };
+
+static_assert(alignof(SourceCounters) == kSourceCountersAlignBytes);
+static_assert(sizeof(SourceCounters) == kSourceCountersAlignBytes);
 
 namespace detail {
 
@@ -144,9 +154,13 @@ class EventLoopCore {
   const std::vector<Source>& sources() const { return sources_; }
   Source& source(std::uint16_t id) { return sources_[id]; }
 
-  void bind_recorder(void* ptr, const detail::RecorderOps* ops) noexcept {
-    recorder_ptr_ = ptr;
-    recorder_ops_ = ops;
+  void bind_hooks(void* recorder_ptr, const detail::RecorderOps* recorder_ops,
+                  const void* clock_ptr,
+                  MonotonicTime (*clock_now)(const void*)) noexcept {
+    recorder_ptr_ = recorder_ptr;
+    recorder_ops_ = recorder_ops;
+    clock_ptr_ = clock_ptr;
+    clock_now_ = clock_now;
   }
 
   // Default CRTP hooks overridden (hidden) by concrete loop cores as needed.
@@ -167,13 +181,11 @@ class EventLoopCore {
   bool registration_closed() const { return registration_closed_; }
   void mark_stopped() { running_ = false; }
 
-  // Marks the loop as being inside its run function, refusing re-entrant or
-  // concurrent runs and making cross-thread timer changes detectable.
+  // Refuses re-entrant or concurrent runs and flags cross-thread timer edits.
   class RunScope {
    public:
     explicit RunScope(EventLoopCore& loop);
     ~RunScope();
-
     RunScope(const RunScope&) = delete;
     RunScope& operator=(const RunScope&) = delete;
 
@@ -193,6 +205,8 @@ class EventLoopCore {
                         MonotonicTime publish_time);
 
   void count_dropped(std::uint16_t id, std::uint64_t count);
+  void count_timer_overrun(std::uint16_t id, std::uint64_t count);
+  std::uint64_t count_rejoin_failure(std::uint16_t id);
 
   bool finish_send(std::uint16_t id, std::span<const std::byte> bytes,
                    SendOutcome outcome);
@@ -216,6 +230,8 @@ class EventLoopCore {
   std::unique_ptr<SourceCounters[]> counters_;
   void* recorder_ptr_{nullptr};
   const detail::RecorderOps* recorder_ops_{nullptr};
+  const void* clock_ptr_{nullptr};
+  MonotonicTime (*clock_now_)(const void*){nullptr};
 
   Context context_{};
   // Written only by the loop thread; any thread may read it.
@@ -244,13 +260,13 @@ class EventLoopBase : public Core {
   EventLoopBase()
     requires std::same_as<Core, EventLoopCore>
   {
-    this->bind_recorder(&recorder_, detail::recorder_ops_for<Recorder>());
+    attach_hooks();
   }
 
   explicit EventLoopBase(Recorder recorder)
     requires std::same_as<Core, EventLoopCore>
       : recorder_{std::move(recorder)} {
-    this->bind_recorder(&recorder_, detail::recorder_ops_for<Recorder>());
+    attach_hooks();
   }
 
   EventLoopBase(const EventLoopBase&) = delete;
@@ -324,21 +340,30 @@ class EventLoopBase : public Core {
   template <typename... Args>
   explicit EventLoopBase(CoreArgsTag, Args&&... args)
       : Core(std::forward<Args>(args)...) {
-    this->bind_recorder(&recorder_, detail::recorder_ops_for<Recorder>());
+    attach_hooks();
   }
 
   template <typename... Args>
   EventLoopBase(WithRecorderTag, Recorder recorder, Args&&... args)
       : Core(std::forward<Args>(args)...), recorder_{std::move(recorder)} {
-    this->bind_recorder(&recorder_, detail::recorder_ops_for<Recorder>());
+    attach_hooks();
   }
 
-  ~EventLoopBase() { this->bind_recorder(nullptr, nullptr); }
+  ~EventLoopBase() { this->bind_hooks(nullptr, nullptr, nullptr, nullptr); }
 
   Derived& derived() { return static_cast<Derived&>(*this); }
   const Derived& derived() const { return static_cast<const Derived&>(*this); }
 
  private:
+  void attach_hooks() noexcept {
+    this->bind_hooks(&recorder_, detail::recorder_ops_for<Recorder>(), this,
+                     &ReadClock);
+  }
+
+  static MonotonicTime ReadClock(const void* instance) {
+    return static_cast<const Derived*>(instance)->now_impl();
+  }
+
   std::uint16_t add_source(SourceKind kind, std::string_view name,
                            std::uint32_t message_bytes, std::uint32_t alignment,
                            const schema::Identity& schema, Thunk callback,

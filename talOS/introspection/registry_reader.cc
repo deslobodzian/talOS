@@ -79,6 +79,10 @@ NodeSnapshot CopyNodeRecord(const NodeRecord& record, std::size_t slot) {
     out.last_latency_ns =
         source.last_latency_ns.load(std::memory_order_relaxed);
     out.max_latency_ns = source.max_latency_ns.load(std::memory_order_relaxed);
+    out.last_exec_ns = source.last_exec_ns.load(std::memory_order_relaxed);
+    out.max_exec_ns = source.max_exec_ns.load(std::memory_order_relaxed);
+    out.timer_overrun_count =
+        source.timer_overrun_count.load(std::memory_order_relaxed);
     node.sources.push_back(std::move(out));
   }
 

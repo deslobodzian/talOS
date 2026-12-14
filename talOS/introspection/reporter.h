@@ -183,7 +183,10 @@ class Reporter {
                     s.sequence.load(std::memory_order_relaxed),
                     s.last_now_ns.load(std::memory_order_relaxed),
                     s.last_latency_ns.load(std::memory_order_relaxed),
-                    s.max_latency_ns.load(std::memory_order_relaxed));
+                    s.max_latency_ns.load(std::memory_order_relaxed),
+                    s.last_exec_ns.load(std::memory_order_relaxed),
+                    s.max_exec_ns.load(std::memory_order_relaxed),
+                    s.timer_overrun_count.load(std::memory_order_relaxed));
               }
             },
         .recording = [](void* p) -> std::optional<RecordingState> {

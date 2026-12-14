@@ -874,7 +874,7 @@ TEST(RealtimeEventLoop, OnPublishWakesWhenAWriterTakesOverAPromptTopic) {
 
   std::thread taker{[&] {
     if (!await([&] {
-          return header->writer.waiters.load(std::memory_order_acquire) != 0;
+          return header->waiters.mask.load(std::memory_order_acquire) != 0;
         })) {
       return;
     }

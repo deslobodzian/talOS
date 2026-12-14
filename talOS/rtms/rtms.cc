@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -25,6 +26,10 @@ using talos::rtms_detail::ProcessAlive;
 using talos::rtms_detail::ReaderWord;
 
 constexpr int kRegisterPasses = 2;
+constexpr std::size_t kWaitersWordBits = 64;
+constexpr std::uint64_t kAllReadersMask =
+    MAX_READERS == kWaitersWordBits ? ~std::uint64_t{0}
+                                    : ((std::uint64_t{1} << MAX_READERS) - 1);
 
 }  // namespace
 
@@ -193,10 +198,10 @@ WriteStatus RTMSQueue::write(std::span<const std::byte> message,
   // each pair observes the other's store.
   header_->writer.sequence.store(next_position, std::memory_order_seq_cst);
   // No reader asleep: no exchange and no system call.
-  if (header_->writer.waiters.load(std::memory_order_seq_cst) != 0) {
+  if (header_->waiters.mask.load(std::memory_order_seq_cst) != 0) {
     // Exchange, then notify: each sleep of a reader costs at most one send.
     notify_readers(
-        header_->writer.waiters.exchange(0, std::memory_order_seq_cst));
+        header_->waiters.mask.exchange(0, std::memory_order_seq_cst));
   }
   return {WriteResult::SUCCESS, writer_position};
 }
@@ -321,6 +326,22 @@ ReadResult RTMSQueue::read_next(std::uint64_t reader_id,
   return ReadResult::TORN;
 }
 
+std::uint64_t RTMSQueue::advance_reader_to_head(std::uint64_t reader_id) {
+  if (header_ == nullptr || reader_id >= MAX_READERS ||
+      !holds_reader(reader_id)) {
+    return 0;
+  }
+  auto& reader = header_->readers[reader_id];
+  const std::uint64_t current = reader.sequence.load(std::memory_order_relaxed);
+  const std::uint64_t head =
+      header_->writer.sequence.load(std::memory_order_acquire);
+  if (head <= current) {
+    return 0;
+  }
+  reader.sequence.store(head, std::memory_order_release);
+  return head - current;
+}
+
 std::optional<std::uint64_t> RTMSQueue::claim_reader_slot(
     std::size_t reader_id) {
   auto& reader = header_->readers[reader_id];
@@ -336,8 +357,8 @@ std::optional<std::uint64_t> RTMSQueue::claim_reader_slot(
   }
 
   // A previous holder's receiver and arm do not carry over to this one.
-  header_->writer.waiters.fetch_and(~(std::uint64_t{1} << reader_id),
-                                    std::memory_order_acq_rel);
+  header_->waiters.mask.fetch_and(~(std::uint64_t{1} << reader_id),
+                                  std::memory_order_acq_rel);
   reader.wake_id.store(0, std::memory_order_release);
 
   const auto current = header_->writer.sequence.load(std::memory_order_acquire);
@@ -424,8 +445,8 @@ void RTMSQueue::release_reader(std::size_t id) noexcept {
   }
   // Disarmed before the slot is freed, so no writer notifies a receiver its
   // holder may close, nor the slot's next holder for this one's arm.
-  header_->writer.waiters.fetch_and(~(std::uint64_t{1} << id),
-                                    std::memory_order_acq_rel);
+  header_->waiters.mask.fetch_and(~(std::uint64_t{1} << id),
+                                  std::memory_order_acq_rel);
   reader.wake_id.store(0, std::memory_order_release);
   reader.state.compare_exchange_strong(releasing, 0, std::memory_order_acq_rel,
                                        std::memory_order_acquire);
@@ -439,14 +460,14 @@ void RTMSQueue::set_reader_wake(std::size_t reader_id, std::uint64_t wake_id) {
   const std::uint64_t clear_mask = ~(std::uint64_t{1} << reader_id);
   if (wake_id == 0) {
     header_->readers[reader_id].wake_id.store(0, std::memory_order_release);
-    header_->writer.waiters.fetch_and(clear_mask, std::memory_order_acq_rel);
+    header_->waiters.mask.fetch_and(clear_mask, std::memory_order_acq_rel);
     return;
   }
   // Disarm any stale waiters bit from an earlier receiver (or wake_id == 0)
   // before storing the new wake_id so the next arm_wake() must run its seq_cst
   // fetch_or after this release store, ordering wake_id before any writer
   // notification.
-  header_->writer.waiters.fetch_and(clear_mask, std::memory_order_acq_rel);
+  header_->waiters.mask.fetch_and(clear_mask, std::memory_order_acq_rel);
   header_->readers[reader_id].wake_id.store(wake_id, std::memory_order_release);
 }
 
@@ -460,8 +481,8 @@ bool RTMSQueue::arm_wake(std::size_t reader_id) {
   // sequentially consistent read-modify-write, which orders it before the
   // load below just as a new one would; a writer that has since taken it
   // has notified, and that notification is still pending.
-  if ((header_->writer.waiters.load(std::memory_order_relaxed) & bit) == 0) {
-    header_->writer.waiters.fetch_or(bit, std::memory_order_seq_cst);
+  if ((header_->waiters.mask.load(std::memory_order_relaxed) & bit) == 0) {
+    header_->waiters.mask.fetch_or(bit, std::memory_order_seq_cst);
   }
   // The same comparison select_sequence() makes to report EMPTY.
   const std::uint64_t reader_position =
@@ -472,8 +493,10 @@ bool RTMSQueue::arm_wake(std::size_t reader_id) {
 }
 
 void RTMSQueue::notify_readers(std::uint64_t mask) {
-  for (std::size_t i = 0; i < MAX_READERS; ++i) {
-    if ((mask & (std::uint64_t{1} << i)) == 0) continue;
+  mask &= kAllReadersMask;
+  while (mask != 0) {
+    const auto i = static_cast<std::uint32_t>(std::countr_zero(mask));
+    mask &= mask - 1;
     const std::uint64_t wake_id =
         header_->readers[i].wake_id.load(std::memory_order_acquire);
     if (wake_id == 0) continue;
@@ -498,6 +521,6 @@ void RTMSQueue::wake_all_readers() {
   // An exchange, not a store: reading the waiters word through the chain of
   // read-modify-writes on it (a reader's arm, a dead writer's exchange)
   // makes each armed reader's wake_id visible here.
-  header_->writer.waiters.exchange(0, std::memory_order_seq_cst);
-  notify_readers(~std::uint64_t{0});
+  header_->waiters.mask.exchange(0, std::memory_order_seq_cst);
+  notify_readers(kAllReadersMask);
 }

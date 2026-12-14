@@ -100,6 +100,11 @@ class RTMSQueue {
   ReadResult read_next(std::uint64_t reader_id,
                        std::span<std::byte> destination, MessageInfo& info);
 
+  // Advances a held reader slot's cursor to the current writer head and
+  // returns how many frames were skipped (0 if already caught up or not held).
+  // Used to recover cleanly after ReadResult::TORN without double-counting.
+  std::uint64_t advance_reader_to_head(std::uint64_t reader_id);
+
   std::uint64_t writer_sequence() const {
     return header_->writer.sequence.load(std::memory_order_acquire);
   }

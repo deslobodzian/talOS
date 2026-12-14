@@ -1,5 +1,6 @@
 #include "talOS/events/event_loop_base.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -166,7 +167,9 @@ void EventLoopCore::dispatch_timer(std::uint16_t id, MonotonicTime deadline,
 
   // Counters only: the log already holds `cycles` as the firing's sequence.
   if (cycles > 1) {
-    count_dropped(id, cycles - 1);
+    const std::uint64_t missed = cycles - 1;
+    count_dropped(id, missed);
+    count_timer_overrun(id, missed);
   }
   invoke(context, std::span<const std::byte>{});
 }
@@ -193,6 +196,20 @@ void EventLoopCore::count_dropped(std::uint16_t id, std::uint64_t count) {
   if (SourceCounters* counters = counter(id)) {
     counters->dropped.fetch_add(count, std::memory_order_relaxed);
   }
+}
+
+void EventLoopCore::count_timer_overrun(std::uint16_t id, std::uint64_t count) {
+  if (SourceCounters* counters = counter(id)) {
+    counters->timer_overrun_count.fetch_add(count, std::memory_order_relaxed);
+  }
+}
+
+std::uint64_t EventLoopCore::count_rejoin_failure(std::uint16_t id) {
+  if (SourceCounters* counters = counter(id)) {
+    return counters->rejoin_failures.fetch_add(1, std::memory_order_relaxed) +
+           1;
+  }
+  return 0;
 }
 
 bool EventLoopCore::finish_send(std::uint16_t id,
@@ -309,7 +326,8 @@ void EventLoopCore::invoke(const Context& context,
     recorder_ops_->dispatch(recorder_ptr_, context, payload);
   }
 
-  if (SourceCounters* counters = counter(context.source_id)) {
+  SourceCounters* const counters = counter(context.source_id);
+  if (counters != nullptr) {
     const std::int64_t latency = context.latency().count();
     counters->events.fetch_add(1, std::memory_order_relaxed);
     counters->sequence.store(context.sequence, std::memory_order_relaxed);
@@ -326,6 +344,14 @@ void EventLoopCore::invoke(const Context& context,
   const Thunk& callback = sources_[context.source_id].callback;
   if (callback.valid()) {
     callback(context, payload);
+    if (counters != nullptr && clock_now_ != nullptr) {
+      const std::int64_t exec_ns = std::max<std::int64_t>(
+          0, (clock_now_(clock_ptr_) - context.now).count());
+      counters->last_exec_ns.store(exec_ns, std::memory_order_relaxed);
+      if (exec_ns > counters->max_exec_ns.load(std::memory_order_relaxed)) {
+        counters->max_exec_ns.store(exec_ns, std::memory_order_relaxed);
+      }
+    }
   }
 
   context_ = Context{};

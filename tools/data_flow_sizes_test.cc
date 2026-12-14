@@ -216,17 +216,23 @@ TEST(DataFlowSizesTest, ConfigAndDriverStationWireBudgets) {
 
 // REQ-DEV-35
 TEST(DataFlowSizesTest, SharedMemorySlotsAndRegistryLayout) {
-  static_assert(kRtmsVersion == 9);
-  static_assert(sizeof(RTMSHeader) == 2368);
+  static_assert(kRtmsVersion == 10);
+  static_assert(sizeof(RTMSHeader) == 4608);
   static_assert(MAX_READERS == 32);
   static_assert(MAX_READERS <= 64);
-  static_assert(sizeof(Reader) == 64);
-  static_assert(sizeof(Writer) == 64);
+  static_assert(sizeof(Reader) == 128);
+  static_assert(sizeof(Writer) == 128);
+  static_assert(sizeof(Waiters) == 128);
+  static_assert(offsetof(RTMSHeader, writer) == 256);
+  static_assert(offsetof(RTMSHeader, waiters) == 384);
+  static_assert(offsetof(RTMSHeader, readers) == 512);
 
-  EXPECT_EQ(kRtmsVersion, std::uint64_t{9});
-  EXPECT_EQ(sizeof(RTMSHeader), std::size_t{2368});
+  EXPECT_EQ(kRtmsVersion, std::uint64_t{10});
+  EXPECT_EQ(sizeof(RTMSHeader), std::size_t{4608});
   EXPECT_EQ(MAX_READERS, std::size_t{32});
-  EXPECT_EQ(sizeof(Reader), std::size_t{64});
+  EXPECT_EQ(sizeof(Reader), std::size_t{128});
+  EXPECT_EQ(sizeof(Writer), std::size_t{128});
+  EXPECT_EQ(sizeof(Waiters), std::size_t{128});
 
   ExpectRtmsSlot<hw::Packet, 1436, 1448>();
   static_assert(hw::kMaxStateSize <= sizeof(hw::Packet::data));
@@ -269,25 +275,25 @@ TEST(DataFlowSizesTest, SharedMemorySlotsAndRegistryLayout) {
   // Live node registry.
   static_assert(offsetof(reg::RegistryHeader, nodes) == 64);
   static_assert(reg::kMaxNodes == 32);
-  static_assert(sizeof(reg::NodeRecord) == 11136);
+  static_assert(sizeof(reg::NodeRecord) == 12672);
   static_assert(alignof(reg::NodeRecord) == 64);
   static_assert(sizeof(reg::NodeRecord) % alignof(reg::NodeRecord) == 0);
-  static_assert(sizeof(reg::RegistryHeader) == 356416);
+  static_assert(sizeof(reg::RegistryHeader) == 405568);
   static_assert(sizeof(reg::RegistryHeader) ==
                 offsetof(reg::RegistryHeader, nodes) +
                     reg::kMaxNodes * sizeof(reg::NodeRecord));
   static_assert(reg::kMaxSourcesPerNode == 64);
-  static_assert(sizeof(reg::SourceRecord) == 136);
+  static_assert(sizeof(reg::SourceRecord) == 160);
   static_assert(reg::kMaxSelectionsPerNode == 4);
   static_assert(sizeof(reg::SelectionRecord) == 524);
 
   EXPECT_EQ(offsetof(reg::RegistryHeader, nodes), std::size_t{64});
   EXPECT_EQ(reg::kMaxNodes, std::size_t{32});
-  EXPECT_EQ(sizeof(reg::NodeRecord), std::size_t{11136});
+  EXPECT_EQ(sizeof(reg::NodeRecord), std::size_t{12672});
   EXPECT_EQ(alignof(reg::NodeRecord), std::size_t{64});
-  EXPECT_EQ(sizeof(reg::RegistryHeader), std::size_t{356416});
+  EXPECT_EQ(sizeof(reg::RegistryHeader), std::size_t{405568});
   EXPECT_EQ(reg::kMaxSourcesPerNode, std::size_t{64});
-  EXPECT_EQ(sizeof(reg::SourceRecord), std::size_t{136});
+  EXPECT_EQ(sizeof(reg::SourceRecord), std::size_t{160});
   EXPECT_EQ(reg::kMaxSelectionsPerNode, std::size_t{4});
   EXPECT_EQ(sizeof(reg::SelectionRecord), std::size_t{524});
 }

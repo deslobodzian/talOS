@@ -40,8 +40,8 @@ constexpr std::int64_t kLivenessTimeoutNs =
 constexpr useconds_t kLockRetryPollUs = 1000;
 constexpr mode_t kPermissionBitsMask = 07777;
 constexpr std::uint64_t kInitializing = 1;
-constexpr std::size_t kNodeRecordSizeBytes = 11136;
-constexpr std::size_t kRegistryHeaderSizeBytes = 356416;
+constexpr std::size_t kNodeRecordSizeBytes = 12672;
+constexpr std::size_t kRegistryHeaderSizeBytes = 405568;
 constexpr std::uint32_t kRealtimeTierMask = 0x3u;
 constexpr std::uint32_t kRealtimeRequestedShift = 2;
 constexpr std::uint32_t kRealtimeRequestedBit = 1u << kRealtimeRequestedShift;
@@ -127,6 +127,8 @@ void ShareRegistrySegment(int fd, const struct stat& status) {
 // - v4 -> v5: pid narrowed to kProcessPidBits with pid namespace in pid_start.
 // - v5 -> v6: added wake_failures/stalled_arms/wake_fallbacks in former tail
 //   padding (older writers did not zero tail padding on claim).
+// - v6 -> v7: SourceRecord added last_exec_ns, max_exec_ns,
+// timer_overrun_count.
 // - Reused zero-initialized reserved words / previously-clear flag bits did
 //   not bump the version: SourceRecord::flags (former reserved), sample_seq
 //   (former reserved), kFlagRecorderFailed/kFlagLogCapped/kFlagLogGap,
@@ -610,7 +612,10 @@ void NodeRegistration::set_source(std::uint32_t index, std::uint64_t events,
                                   std::uint64_t dropped, std::uint64_t sequence,
                                   std::int64_t last_monotonic_ns,
                                   std::int64_t last_latency_ns,
-                                  std::int64_t max_latency_ns) {
+                                  std::int64_t max_latency_ns,
+                                  std::int64_t last_exec_ns,
+                                  std::int64_t max_exec_ns,
+                                  std::uint64_t timer_overrun_count) {
   if (!owns_slot()) return;
   if (index >= record_->source_count.load(std::memory_order_relaxed)) return;
   SourceRecord& source = record_->sources[index];
@@ -620,6 +625,17 @@ void NodeRegistration::set_source(std::uint32_t index, std::uint64_t events,
   source.last_monotonic_ns.store(last_monotonic_ns, std::memory_order_relaxed);
   source.last_latency_ns.store(last_latency_ns, std::memory_order_relaxed);
   source.max_latency_ns.store(max_latency_ns, std::memory_order_relaxed);
+  source.last_exec_ns.store(last_exec_ns, std::memory_order_relaxed);
+  source.max_exec_ns.store(max_exec_ns, std::memory_order_relaxed);
+  source.timer_overrun_count.store(timer_overrun_count,
+                                   std::memory_order_relaxed);
+}
+
+std::int64_t NodeRegistration::source_max_latency_ns(
+    std::uint32_t index) const {
+  if (!owns_slot()) return 0;
+  if (index >= record_->source_count.load(std::memory_order_relaxed)) return 0;
+  return record_->sources[index].max_latency_ns.load(std::memory_order_relaxed);
 }
 
 void NodeRegistration::set_selected(std::uint32_t index,
@@ -741,6 +757,9 @@ void NodeRegistration::write_sources(
     source.last_monotonic_ns.store(0, std::memory_order_relaxed);
     source.last_latency_ns.store(0, std::memory_order_relaxed);
     source.max_latency_ns.store(0, std::memory_order_relaxed);
+    source.last_exec_ns.store(0, std::memory_order_relaxed);
+    source.max_exec_ns.store(0, std::memory_order_relaxed);
+    source.timer_overrun_count.store(0, std::memory_order_relaxed);
   }
 
   record_->declared_source_count.store(total, std::memory_order_relaxed);
