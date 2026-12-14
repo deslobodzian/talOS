@@ -45,6 +45,10 @@ py_library(
 py_library(
     name = "bundle_smoke_test",
     srcs = ["bundle_smoke_test.py"],
+    data = [
+        "//tools:deploy.sh",
+        "//tools:deploy_helper.py",
+    ],
     visibility = ["//visibility:public"],
     deps = [
         ":udp_ports",
@@ -263,6 +267,7 @@ py_test(
         "bundle_elf.py",
         "launcher_runner.py",
         "//tools:deploy.sh",
+        "//tools:deploy_helper.py",
         "//tools:workspace_status.sh",
     ],
     legacy_create_init = False,
@@ -298,7 +303,10 @@ py_test(
     name = "deploy_test",
     size = "small",
     srcs = ["deploy_test.py"],
-    data = ["//tools:deploy.sh"],
+    data = [
+        "//tools:deploy.sh",
+        "//tools:deploy_helper.py",
+    ],
     legacy_create_init = False,
     tags = ["integration"],
     deps = [

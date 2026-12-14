@@ -68,7 +68,8 @@ def run_stdin_framed(verb: str, req: Any, agent_source: str = "") -> int:
     """Execute one agent verb from an in-memory stdin-framed invocation.
 
     Materializes any inline helper script sources (`deploy_sh_source`,
-    `setup_sh_source`, `clang18_sh_source`) into private temporary directories
+    `deploy_helper_py_source`, `setup_sh_source`, `clang18_sh_source`) into
+    private temporary directories
     owned by the current process (root under sudo) and deletes them before
     returning, so root never executes user-owned files from `~/.cache/talos`.
     """
@@ -88,6 +89,7 @@ def run_stdin_framed(verb: str, req: Any, agent_source: str = "") -> int:
             eff_req = dict(req)
             root_tmp = "/tmp" if os.geteuid() == 0 else None
             deploy_src = eff_req.pop("deploy_sh_source", None)
+            deploy_helper_src = eff_req.pop("deploy_helper_py_source", None)
             if isinstance(deploy_src, str) and deploy_src:
                 td = tempfile.mkdtemp(prefix="talos-deploy-", dir=root_tmp)
                 os.chmod(td, 0o700)
@@ -96,6 +98,11 @@ def run_stdin_framed(verb: str, req: Any, agent_source: str = "") -> int:
                 with open(dp, "w", encoding="utf-8") as f:
                     f.write(deploy_src)
                 os.chmod(dp, 0o700)
+                if isinstance(deploy_helper_src, str) and deploy_helper_src:
+                    hp = os.path.join(td, "deploy_helper.py")
+                    with open(hp, "w", encoding="utf-8") as f:
+                        f.write(deploy_helper_src)
+                    os.chmod(hp, 0o600)
                 eff_req["deploy_sh"] = dp
             setup_src = eff_req.pop("setup_sh_source", None)
             clang18_src = eff_req.pop("clang18_sh_source", None)

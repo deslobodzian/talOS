@@ -103,6 +103,7 @@ py_test(
         "robot_manifest.bzl",
         ":robot_bundle",
         "@talos//tools:deploy.sh",
+        "@talos//tools:deploy_helper.py",
     ],
     # Launches a Python node, which cannot load the sanitizer runtimes
     # through ctypes.

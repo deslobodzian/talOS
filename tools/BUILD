@@ -9,6 +9,7 @@ load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 # (examples/robot_repo/BUILD.bazel).
 exports_files([
     "deploy.sh",
+    "deploy_helper.py",
     "remote_agent.py",
     "robot.py",
     "robot_prepush.sh",
@@ -1427,6 +1428,30 @@ py_test(
     main = "check_runfiles_collisions_test.py",
 )
 
+# Standalone Python 3.9 stdlib helper paired with tools/deploy.sh.
+py_library(
+    name = "deploy_helper_lib",
+    srcs = ["deploy_helper.py"],
+)
+
+# Direct unit tests for tools/deploy_helper.py subcommands and tools/deploy.sh
+# missing-helper fail-closed guard (REQ-OPS-47, REQ-OPS-48, REQ-OPS-50,
+# REQ-OPS-53, REQ-OPS-56).
+py_test(
+    name = "deploy_helper_test",
+    size = "small",
+    srcs = ["deploy_helper_test.py"],
+    data = [
+        "deploy.sh",
+        "deploy_helper.py",
+    ],
+    legacy_create_init = False,
+    deps = [
+        ":deploy_helper_lib",
+        "@rules_python//python/runfiles",
+    ],
+)
+
 # tools/deploy.sh argument validation, prefix checks, and rollback safety
 # (REQ-OPS-50, REQ-OPS-54) with stub bundles, and install's refusal of a
 # manifest the real launcher refuses (REQ-OPS-47, REQ-OPS-50).
@@ -1436,6 +1461,7 @@ py_test(
     srcs = ["deploy_test.py"],
     data = [
         "deploy.sh",
+        "deploy_helper.py",
         "//talOS/launcher",
     ],
     legacy_create_init = False,
@@ -1502,6 +1528,7 @@ py_binary(
     data = [
         "clang18.sh",
         "deploy.sh",
+        "deploy_helper.py",
         "setup.sh",
         "//talOS/launcher:log_dump",
         "//talOS/launcher:session_report",
@@ -1525,6 +1552,7 @@ py_test(
     srcs = ["remote_agent_test.py"],
     data = [
         "deploy.sh",
+        "deploy_helper.py",
         "remote_agent.py",
     ],
     legacy_create_init = False,
@@ -1552,6 +1580,7 @@ py_test(
     data = [
         "clang18.sh",
         "deploy.sh",
+        "deploy_helper.py",
         "remote_agent.py",
         "robot.py",
         "setup.sh",
@@ -1582,6 +1611,7 @@ py_test(
     data = [
         "clang18.sh",
         "deploy.sh",
+        "deploy_helper.py",
         "remote_agent.py",
         "robot.py",
         "setup.sh",

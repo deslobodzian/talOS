@@ -95,7 +95,10 @@ py_library(
     name = "deploy_test_support",
     testonly = True,
     srcs = ["deploy_test_support.py"],
-    data = ["//tools:deploy.sh"],
+    data = [
+        "//tools:deploy.sh",
+        "//tools:deploy_helper.py",
+    ],
     deps = ["@rules_python//python/runfiles"],
 )
 

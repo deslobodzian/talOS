@@ -34,10 +34,20 @@ set -euo pipefail
 
 PREFIX="/opt/talos"
 DRY_RUN=0
+SCRIPT_DIR="$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+DEPLOY_HELPER="$SCRIPT_DIR/deploy_helper.py"
 
 say() { printf 'deploy: %s\n' "$*"; }
 die() { printf 'deploy: error: %s\n' "$*" >&2; exit 1; }
 run() { if [ "$DRY_RUN" = "1" ]; then printf '+ %s\n' "$*"; else "$@"; fi; }
+require_deploy_helper() {
+  [ -f "$DEPLOY_HELPER" ] && [ -r "$DEPLOY_HELPER" ] ||
+    die "missing helper script beside deploy.sh: $DEPLOY_HELPER"
+}
+run_helper() {
+  require_deploy_helper
+  python3 -I "$DEPLOY_HELPER" "$@"
+}
 
 # Reject unsafe prefix paths before writing systemd units or launchd XML plists.
 validate_prefix() {
@@ -78,17 +88,8 @@ validate_user() {
 
 # Rename the link itself even when the destination names a directory.
 select_bundle() {
-  run python3 -I -c '
-import os, sys, uuid
-target, link = sys.argv[1:]
-temporary = link + ".tmp." + uuid.uuid4().hex
-try:
-    os.symlink(target, temporary)
-    os.replace(temporary, link)
-finally:
-    if os.path.lexists(temporary):
-        os.unlink(temporary)
-' "$1" "$2"
+  require_deploy_helper
+  run python3 -I "$DEPLOY_HELPER" select-bundle "$1" "$2"
 }
 
 # --- warm-up ----------------------------------------------------------------
@@ -134,302 +135,10 @@ warm_up() {
   # In the background so that a stop reaches the warm-up, which kills its
   # member before exiting: bash would otherwise die alone and leave the
   # member running.
+  require_deploy_helper
   hold_stops "the warm-up"
   save_bg
-  python3 -I - "$bundle" "${TALOS_DEPLOY_WARM_UP_TIMEOUT_S:-60}" <<'EOF' &
-import json
-import os
-import signal
-import subprocess
-import sys
-import tempfile
-import time
-
-bundle, bound_text = sys.argv[1:]
-
-
-def warn(message):
-    print(f"deploy: warning: warm-up: {message}", file=sys.stderr, flush=True)
-
-
-try:
-    bound = float(bound_text)
-except ValueError:
-    bound = 0.0
-if not bound > 0:
-    warn(f"bound {bound_text!r} is not a positive number of seconds; using 60")
-    bound = 60.0
-
-# bundle_manifest.toml as talOS/build/bundle_builder.py writes it: one
-# `key = <JSON literal>` per line. Read by line, since macOS's python3 (3.9)
-# has no tomllib. A manifest the launcher's --bundle refuses (talOS/launcher
-# roster.cc LoadBundle: none, not a regular file, no string config_path, a
-# config_path, node binary or [studio] bridge or webroot that is absolute or
-# leaves the bundle, a [studio] without both) runs no member: the graph
-# check that follows refuses the bundle with the launcher's own reason, and
-# nothing the launcher would not run, outside the bundle included, runs here.
-def refuse(why):
-    warn(f"bundle_manifest.toml {why}; nothing warmed, the graph check "
-         "judges the bundle")
-    sys.exit(42)
-
-
-def inside(field, raw):
-    """`raw` as a path inside the bundle, as the launcher resolves it."""
-    if not isinstance(raw, str) or not raw or os.path.isabs(raw):
-        refuse(f"{field} is not a relative path inside the bundle: {raw!r}")
-    norm = os.path.normpath(raw)
-    if norm == os.pardir or norm.startswith(os.pardir + os.sep):
-        refuse(f"{field} escapes the bundle: {raw!r}")
-    return norm
-
-
-manifest_path = os.path.join(bundle, "bundle_manifest.toml")
-if not os.path.isfile(manifest_path):
-    refuse("is missing or not a regular file")
-try:
-    with open(manifest_path, encoding="utf-8") as f:
-        manifest = f.read().splitlines()
-except (OSError, ValueError) as e:
-    refuse(f"cannot be read ({e})")
-config = None
-tables = []  # [[nodes]] and [studio]: (section, its keys), in order
-section = None
-for line in manifest:
-    line = line.strip()
-    if line.startswith("["):
-        section = line
-        if section in ("[[nodes]]", "[studio]"):
-            tables.append((section, {}))
-        continue
-    key, sep, value = line.partition(" = ")
-    if not sep:
-        continue
-    try:
-        value = json.loads(value)
-    except ValueError:
-        continue
-    if section is None:
-        if key == "config_path":
-            config = value
-    elif section in ("[[nodes]]", "[studio]"):
-        tables[-1][1][key] = value
-if not isinstance(config, str):
-    refuse("names no config_path")
-inside("config_path", config)
-members = []
-for section, table in tables:
-    if section == "[[nodes]]":
-        # As the launcher: an entry without a string name, or without a
-        # string binary, names no member.
-        if isinstance(table.get("name"), str) and \
-                isinstance(table.get("binary"), str):
-            members.append((table["name"],
-                            inside("nodes.binary", table["binary"])))
-        continue
-    if not isinstance(table.get("bridge"), str) or \
-            not isinstance(table.get("webroot"), str):
-        refuse("has a [studio] without both bridge and webroot")
-    inside("[studio].webroot", table["webroot"])
-    members.append(("studio_bridge",
-                    inside("[studio].bridge", table["bridge"])))
-members = [(label, binary, ["--describe", "--config", config])
-           for label, binary in members]
-members.append(("launcher", "launcher", ["--help"]))
-
-# macOS also charges the first load of each newly written native library (a
-# Python extension module, a dylib a node loads; docs/DEPLOYMENT.md "Warm-up"
-# has the numbers), and --describe imports no backend. The charge is paid by
-# dyld's first mapping of the file, even when the load then fails on an
-# unresolved symbol, and not by reading it or `codesign -v`; it belongs to the
-# file, so the installed copy pays again. So on macOS one more member loads
-# every .so and .dylib in the bundle once, in a process of its own, ignoring
-# each failure: their static initializers run there, nothing calls into them,
-# and it exits without running any destructor. Linux charges nothing, so it is
-# skipped there.
-# It writes a line to the descriptor it is given (argv[2]; not stdout,
-# which a loaded library may print to) as each load returns, unbuffered,
-# so a loader that dies part way says how many it loaded.
-NATIVE_LOADER = r"""
-import ctypes, os, sys
-for root, _, files in os.walk(sys.argv[1]):
-    for name in sorted(files):
-        path = os.path.join(root, name)
-        if name.endswith((".so", ".dylib")) and not os.path.islink(path):
-            try:
-                ctypes.CDLL(path, mode=os.RTLD_LAZY | os.RTLD_LOCAL)
-            except OSError:
-                pass
-            os.write(int(sys.argv[2]), b"loaded\n")
-os._exit(0)
-"""
-natives = 0
-if sys.platform == "darwin":
-    for root, _, files in os.walk(bundle):
-        natives += sum(1 for name in files
-                       if name.endswith((".so", ".dylib"))
-                       and not os.path.islink(os.path.join(root, name)))
-if natives:
-    members.append(("native libraries", sys.executable,
-                    ["-c", NATIVE_LOADER, bundle]))
-
-# As run.sh starts the launcher: from the bundle, its bin/ first on PATH,
-# nothing of a Bazel run or a Python environment inherited. No .pyc is
-# written: the bundle stays as installed even when deploy.sh runs as root.
-env = dict(os.environ)
-for var in ("BUILD_WORKSPACE_DIRECTORY", "RUNFILES_DIR",
-            "RUNFILES_MANIFEST_FILE", "JAVA_RUNFILES", "PYTHON_RUNFILES",
-            "PYTHONPATH", "VIRTUAL_ENV", "PYTHONHOME"):
-    env.pop(var, None)
-env["PATH"] = os.path.join(bundle, "bin") + os.pathsep + env.get("PATH", "")
-env["PYTHONDONTWRITEBYTECODE"] = "1"
-
-class Interrupted(Exception):
-    pass
-
-
-interrupted_by = None
-defer_interrupt = False
-
-
-def interrupted(signum, frame):
-    global interrupted_by, defer_interrupt
-    interrupted_by = signum
-    if not defer_interrupt:
-        # Once raising, keep deferring so a second signal cannot abort
-        # finally: kill_group(proc).
-        defer_interrupt = True
-        raise Interrupted(signum)
-
-
-# deploy.sh forwards SIGTERM on its own SIGTERM, SIGINT or SIGHUP; the member
-# is in its own session, so no terminal or service stop reaches it.
-for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-    signal.signal(number, interrupted)
-
-
-def kill_group(proc):
-    """Kills a member's whole process group while its leader is unreaped,
-    so the group id cannot have been reused, and reaps it."""
-    global defer_interrupt
-    was_deferred = defer_interrupt
-    defer_interrupt = True
-    try:
-        if proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        proc.wait()
-    finally:
-        defer_interrupt = was_deferred
-
-
-def ended(code):
-    if code < 0:
-        try:
-            return f"killed by {signal.Signals(-code).name}"
-        except ValueError:
-            return f"killed by signal {-code}"
-    return f"exited {code}"
-
-
-def warm(label, binary, args, err, marks=None):
-    """Runs one member; returns None when it exited 0, else how it ended.
-    With `marks`, a file, the member gets its descriptor as its last
-    argument."""
-    global defer_interrupt
-    if interrupted_by is not None:
-        raise Interrupted(interrupted_by)
-    proc = None
-    passed = (marks.fileno(),) if marks else ()
-    why = None
-    code = None
-    # Defer raising everywhere except inside proc.wait() (without masking
-    # signals, so children keep an unblocked mask): an interrupt during Popen,
-    # TimeoutExpired handling, or teardown always reaches kill_group(proc).
-    defer_interrupt = True
-    try:
-        try:
-            # Its own process group, so a hung member is killed whole.
-            proc = subprocess.Popen(
-                [os.path.join(bundle, binary)] + args
-                + [str(fd) for fd in passed], cwd=bundle, env=env,
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err,
-                pass_fds=passed, start_new_session=True)
-        except OSError as e:
-            warn(f"{label}: cannot run {binary}: {e}")
-            why = "could not run"
-        else:
-            try:
-                defer_interrupt = False
-                try:
-                    if interrupted_by is not None:
-                        raise Interrupted(interrupted_by)
-                    code = proc.wait(timeout=bound)
-                finally:
-                    defer_interrupt = True
-            except subprocess.TimeoutExpired:
-                warn(f"{label}: still running after {bound:g} s; killed")
-                why = f"killed at the {bound:g} s bound"
-    finally:
-        # Whatever ends the wait (the bound, an interrupt), the member and
-        # its group go with it.
-        if proc is not None:
-            kill_group(proc)
-        defer_interrupt = False
-    if interrupted_by is not None:
-        raise Interrupted(interrupted_by)
-    if why is not None:
-        return why
-    if code == 0:
-        return None
-    err.seek(0)
-    lines = err.read()[-4096:].decode(errors="replace").splitlines()
-    # Its last line naming an error, else its last line.
-    said = [line.strip() for line in lines if line.strip()]
-    cause = next((line for line in reversed(said)
-                  if "error" in line.lower()), said[-1] if said else "")
-    warn(f"{label}: {ended(code)}" + (f": {cause}" if cause else ""))
-    return ended(code)
-
-
-began = time.monotonic()
-finished = 0
-loaded = 0
-missed = []
-try:
-    for index, (label, binary, args) in enumerate(members):
-        native = natives and index == len(members) - 1
-        with tempfile.TemporaryFile() as marks, \
-                tempfile.TemporaryFile() as err:
-            why = warm(label, binary, args, err, marks if native else None)
-            if native:
-                marks.seek(0)
-                loaded = marks.read().count(b"\n")
-        if why is not None:
-            missed.append(f"{label} ({why})")
-        elif not native:
-            finished += 1
-except Interrupted:
-    print("deploy: warm-up interrupted; its member was killed",
-          file=sys.stderr, flush=True)
-    sys.exit(130)
-
-
-def of(done, total):
-    return f"{done}" if done == total else f"{done} of {total}"
-
-
-summary = f"deploy: warmed {of(finished, len(members) - bool(natives))} members"
-if natives:
-    summary += f" and {of(loaded, natives)} native libraries"
-summary += f" in {time.monotonic() - began:.1f} s"
-if missed:
-    summary += "; not warmed: " + ", ".join(missed)
-print(summary, flush=True)
-sys.exit(42 if missed else 0)
-EOF
+  python3 -I "$DEPLOY_HELPER" warm-up "$bundle" "${TALOS_DEPLOY_WARM_UP_TIMEOUT_S:-60}" &
   STOP_CHILD=$!
   STOP_PREV_BG="$STOP_CHILD"
   local status=0
@@ -607,155 +316,8 @@ check_interpreters() {
 # that $! is the copy's own process, which a stop signals; a subshell in
 # between would die of the signal alone and leave the copy running.
 copy_bundle() {
-  exec python3 -I - "$1" "$2" <<'EOF'
-import os
-import shutil
-import signal
-import stat
-import subprocess
-import sys
-
-bundle, dest = sys.argv[1:]
-
-
-class Stopped(Exception):
-    pass
-
-
-STOPS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
-
-
-def stopped(signum, frame):
-    # Once: Ctrl-C reaches this process and install's forwarded SIGTERM
-    # follows, which must not interrupt stopping `cp`.
-    for number in STOPS:
-        signal.signal(number, signal.SIG_IGN)
-    raise Stopped(signum)
-
-
-# install forwards its stop as SIGTERM; the copy stops where it is and
-# install removes what it wrote.
-for number in STOPS:
-    signal.signal(number, stopped)
-
-
-def contains(outer, path):
-    return os.path.commonpath([outer, path]) == outer
-
-
-# The install's real path: the copy must never follow a link into it.
-install = os.path.join(os.path.realpath(os.path.dirname(dest)),
-                       os.path.basename(dest))
-refusals = []
-
-
-def check_link(rel, path, holders, checked):
-    """Checks the link at `path` (`rel` in the bundle) as the copy follows
-    it: what it names, and, for a directory, everything in it. `holders`
-    are the real directories the copy is inside of when it reaches the
-    link; `checked` the directories already walked."""
-    target = os.readlink(path)
-    try:
-        mode = os.stat(path).st_mode
-    except OSError as e:
-        refusals.append(f"{rel} -> {target}: names nothing ({e.strerror})")
-        return
-    if stat.S_ISREG(mode):
-        return
-    if not stat.S_ISDIR(mode):
-        refusals.append(f"{rel} -> {target}: names neither a regular file "
-                        "nor a directory")
-        return
-    real = os.path.realpath(path)
-    if any(contains(real, d)
-           for d in [bundle, install, os.path.realpath(os.path.dirname(path))]
-           + holders):
-        refusals.append(f"{rel} -> {target}: names a directory holding the "
-                        "link, the bundle or the install")
-        return
-    if real not in checked:
-        checked.add(real)
-        check_directory(rel, real, holders + [real], checked)
-
-
-def check_directory(rel, real, holders, checked):
-    try:
-        entries = sorted(os.scandir(real), key=lambda e: e.name)
-    except OSError as e:
-        refusals.append(f"{rel}: cannot be read ({e.strerror})")
-        return
-    for entry in entries:
-        sub = os.path.join(rel, entry.name)
-        if entry.is_symlink():
-            check_link(sub, entry.path, holders, checked)
-        elif entry.is_dir(follow_symlinks=False):
-            check_directory(sub, entry.path, holders + [entry.path], checked)
-        elif not entry.is_file(follow_symlinks=False):
-            refusals.append(f"{sub}: is neither a regular file nor a "
-                            "directory")
-
-
-leaving = []
-checked = set()
-# Does not descend into a linked directory: the link is judged whole.
-for parent, dirs, files in os.walk(bundle):
-    for name in dirs + files:
-        path = os.path.join(parent, name)
-        if not os.path.islink(path):
-            continue
-        rel = os.path.relpath(path, bundle)
-        target = os.readlink(path)
-        if not os.path.exists(path):
-            refusals.append(f"{rel} -> {target}: names nothing")
-            continue
-        named = os.path.normpath(os.path.join(os.path.dirname(rel), target))
-        if (os.path.isabs(target) or named == os.pardir
-                or named.startswith(os.pardir + os.sep)
-                or not contains(bundle, os.path.realpath(path))):
-            before = len(refusals)
-            check_link(rel, path, [], checked)
-            if len(refusals) == before:
-                leaving.append(rel)
-for refusal in refusals:
-    print(f"deploy: error: {refusal}", file=sys.stderr)
-if refusals:
-    sys.exit(1)
-copier = None
-try:
-    # Held while `cp` starts, so a stop cannot fall between its start and
-    # `copier` naming it; `cp` inherits the mask, and is stopped with
-    # SIGKILL.
-    signal.pthread_sigmask(signal.SIG_BLOCK, STOPS)
-    try:
-        copier = subprocess.Popen(["cp", "-RP", bundle, dest])
-    finally:
-        signal.pthread_sigmask(signal.SIG_UNBLOCK, STOPS)
-    if copier.wait() != 0:
-        sys.exit(1)
-    for rel in leaving:
-        path = os.path.join(dest, rel)
-        # cp gives a copied directory its source's mode, read-only in a
-        # Bazel tree; install makes the whole copy read-only next.
-        parent = os.path.dirname(path)
-        os.chmod(parent, os.stat(parent).st_mode | stat.S_IWUSR)
-        os.unlink(path)
-        source = os.path.join(bundle, rel)
-        if os.path.isdir(source):
-            shutil.copytree(source, path, symlinks=False)
-        else:
-            shutil.copy2(source, path)
-except Stopped:
-    if copier is not None and copier.poll() is None:
-        copier.kill()
-        copier.wait()
-    sys.exit(1)
-except (OSError, shutil.Error) as e:
-    print(f"deploy: error: copying a link's target: {e}", file=sys.stderr)
-    sys.exit(1)
-if leaving:
-    print(f"deploy: copied {len(leaving)} links that leave the bundle as "
-          "the files they name", flush=True)
-EOF
+  require_deploy_helper
+  exec python3 -I "$DEPLOY_HELPER" copy-bundle "$1" "$2"
 }
 
 # Removes an install's copy, which install made read-only.
@@ -850,11 +412,8 @@ refuse_testonly() {
     1) return 0 ;;
     *) die "cannot read $manifest" ;;
   esac
-  if [ -n "${TEST_TMPDIR:-}" ] && [ -n "${TEST_TARGET:-}" ] && python3 -I -c '
-import os, sys
-test, prefix = map(os.path.realpath, sys.argv[1:])
-sys.exit(os.path.commonpath([test, prefix]) != test)
-' "$TEST_TMPDIR" "$PREFIX"; then
+  if [ -n "${TEST_TMPDIR:-}" ] && [ -n "${TEST_TARGET:-}" ] && \
+      run_helper path-contains "$TEST_TMPDIR" "$PREFIX"; then
     return 0
   fi
   die "$bundle is a test-only bundle (its bundle_manifest.toml says testonly = true: a testonly talos_bundle, which may carry test fixtures); install refuses it outside a Bazel test (TEST_TMPDIR and TEST_TARGET), so nothing was written to $PREFIX; install the robot's own bundle"
@@ -972,90 +531,28 @@ cmd_boot_check() {
   done
   local os_name
   os_name="$(uname -s)"
+  local json_flag=()
+  [ "$json_out" = "1" ] && json_flag=(--json)
   if [ "$os_name" != "Darwin" ]; then
-    if [ "$json_out" = "1" ]; then
-      python3 -I - "$os_name" <<'EOF'
-import json, sys
-print(json.dumps({
-    "platform": sys.argv[1],
-    "ok": True,
-    "checks": [],
-    "software_update": {},
-    "note": "boot-check covers macOS only; on Linux set the firmware to power on after AC loss",
-}))
-EOF
-    else
-      say "boot-check covers macOS only; on Linux set the firmware to power on after AC loss"
-    fi
+    run_helper boot-check ${json_flag[@]+"${json_flag[@]}"} --platform="$os_name"
     return 0
   fi
-  local failed=0 status settings key want have
+  local status settings prefs=/Library/Preferences/com.apple.SoftwareUpdate
   status="$(filevault_status)"
-  local fv_ok=0
-  if [ "$status" = "FileVault is Off." ]; then
-    fv_ok=1
-    [ "$json_out" = "1" ] || say "ok    FileVault is off"
-  else
-    [ "$json_out" = "1" ] || say "FAIL  ${status:-fdesetup status gave no answer}: the LaunchDaemon cannot start before a login; turn FileVault off"
-    failed=1
-  fi
   settings="$(pmset -g 2>&1 || true)"
-  local pm_ar="" pm_sleep=""
-  local i=0
-  while [ "$i" -lt "${#PMSET_BOOT[@]}" ]; do
-    key="${PMSET_BOOT[$i]}" want="${PMSET_BOOT[$((i + 1))]}"
-    i=$((i + 2))
-    have="$(printf '%s\n' "$settings" | awk -v k="$key" '$1 == k { print $2; exit }')"
-    [ "$key" = "autorestart" ] && pm_ar="$have"
-    [ "$key" = "sleep" ] && pm_sleep="$have"
-    if [ "$have" = "$want" ]; then
-      [ "$json_out" = "1" ] || say "ok    pmset $key $have"
-    else
-      [ "$json_out" = "1" ] || say "FAIL  pmset $key is ${have:-not reported}, want $want (deploy.sh enable-boot sets it with sudo pmset -a)"
-      failed=1
-    fi
-  done
-  local prefs=/Library/Preferences/com.apple.SoftwareUpdate
-  local su_check="" su_dl="" su_auto="" su_crit=""
-  for key in AutomaticCheckEnabled AutomaticDownload \
-      AutomaticallyInstallMacOSUpdates CriticalUpdateInstall; do
-    have="$(defaults read "$prefs" "$key" 2>/dev/null || echo "not set")"
-    case "$key" in
-      AutomaticCheckEnabled) su_check="$have" ;;
-      AutomaticDownload) su_dl="$have" ;;
-      AutomaticallyInstallMacOSUpdates) su_auto="$have" ;;
-      CriticalUpdateInstall) su_crit="$have" ;;
-    esac
-    if [ "$json_out" != "1" ]; then
-      say "info  automatic updates: $key = $have"
-      if [ "$key" = AutomaticallyInstallMacOSUpdates ] && [ "$have" = 1 ]; then
-        say "WARN  macOS updates install (and restart the Mini) on their own; turn off in System Settings > General > Software Update"
-      fi
-    fi
-  done
-  if [ "$json_out" = "1" ]; then
-    python3 -I - "$os_name" "$failed" "$fv_ok" "$status" "$pm_ar" "$pm_sleep" \
-      "$su_check" "$su_dl" "$su_auto" "$su_crit" <<'EOF'
-import json, sys
-os_name, failed, fv_ok, fv_status, pm_ar, pm_sleep, su_c, su_d, su_a, su_cr = sys.argv[1:11]
-print(json.dumps({
-    "platform": os_name,
-    "ok": failed == "0",
-    "checks": [
-        {"id": "filevault", "ok": fv_ok == "1", "actual": fv_status or "unknown", "expected": "FileVault is Off."},
-        {"id": "pmset.autorestart", "ok": pm_ar == "1", "actual": pm_ar or "not reported", "expected": "1"},
-        {"id": "pmset.sleep", "ok": pm_sleep == "0", "actual": pm_sleep or "not reported", "expected": "0"},
-    ],
-    "software_update": {
-        "AutomaticCheckEnabled": su_c,
-        "AutomaticDownload": su_d,
-        "AutomaticallyInstallMacOSUpdates": su_a,
-        "CriticalUpdateInstall": su_cr,
-    },
-}))
-EOF
-  fi
-  return "$failed"
+  local su_check su_dl su_auto su_crit
+  su_check="$(defaults read "$prefs" AutomaticCheckEnabled 2>/dev/null || echo "not set")"
+  su_dl="$(defaults read "$prefs" AutomaticDownload 2>/dev/null || echo "not set")"
+  su_auto="$(defaults read "$prefs" AutomaticallyInstallMacOSUpdates 2>/dev/null || echo "not set")"
+  su_crit="$(defaults read "$prefs" CriticalUpdateInstall 2>/dev/null || echo "not set")"
+  run_helper boot-check ${json_flag[@]+"${json_flag[@]}"} \
+    --platform="$os_name" \
+    --filevault="$status" \
+    --pmset="$settings" \
+    --su-check="$su_check" \
+    --su-download="$su_dl" \
+    --su-auto-install="$su_auto" \
+    --su-critical="$su_crit"
 }
 
 # --- enable-boot ------------------------------------------------------------
@@ -1115,53 +612,9 @@ for parent, dirs, files in os.walk(root, onerror=lambda e: sys.exit(str(e))):
 ' "$PREFIX/current"
   # Ensure $PREFIX/logs exists without following symlinks across $PREFIX or
   # running root chown over an already user-owned directory.
-  run sudo env -i PATH="$(service_path)" python3 -I -c '
-import os, pwd, stat, sys
-prefix, user = sys.argv[1].rstrip("/"), sys.argv[2]
-if not prefix.startswith("/") or not prefix or "//" in prefix:
-    sys.exit("deploy: error: invalid prefix " + sys.argv[1])
-parts = prefix.split("/")[1:]
-if not parts or any(s in ("", ".", "..") for s in parts):
-    sys.exit("deploy: error: invalid prefix " + sys.argv[1])
-is_root = (os.geteuid() == 0)
-uid = gid = 0
-if is_root:
-    pw = pwd.getpwnam(user)
-    uid, gid = pw.pw_uid, pw.pw_gid
-dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-cur = os.open("/", dflags)
-try:
-    for seg in parts:
-        try:
-            st = os.stat(seg, dir_fd=cur, follow_symlinks=False)
-        except FileNotFoundError:
-            sys.exit("deploy: error: prefix component missing: " + seg)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            sys.exit("deploy: error: refusing symlink or non-directory in prefix " + prefix)
-        nxt = os.open(seg, dflags, dir_fd=cur)
-        os.close(cur)
-        cur = nxt
-    created = False
-    try:
-        st = os.stat("logs", dir_fd=cur, follow_symlinks=False)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            sys.exit("deploy: error: refusing symlink or non-directory " + os.path.join(prefix, "logs"))
-    except FileNotFoundError:
-        os.mkdir("logs", 0o755, dir_fd=cur)
-        created = True
-    lfd = os.open("logs", dflags, dir_fd=cur)
-    try:
-        lst = os.fstat(lfd)
-        if not stat.S_ISDIR(lst.st_mode):
-            sys.exit("deploy: error: refusing non-directory " + os.path.join(prefix, "logs"))
-        os.fchmod(lfd, 0o755)
-        if is_root and (created or lst.st_uid == 0) and (lst.st_uid != uid or lst.st_gid != gid):
-            os.fchown(lfd, uid, gid)
-    finally:
-        os.close(lfd)
-finally:
-    os.close(cur)
-' "$PREFIX" "$user"
+  require_deploy_helper
+  run sudo env -i PATH="$(service_path)" python3 -I "$DEPLOY_HELPER" \
+    ensure-logs-dir "$PREFIX" "$user"
   run sudo -u "$user" test -w "$PREFIX/logs"
   # StartLimitIntervalSec=0: systemd's default start limit (5 starts in 10 s,
   # manual restarts included) would leave the unit failed and end
@@ -1441,228 +894,8 @@ cmd_logs() {
     esac
   fi
   dir="${dir:-$PREFIX/logs}"
-  python3 -I - "$dir" "${TALOS_LAUNCHD_STDERR:-$LAUNCHD_STDERR}" \
-    "$session_id" "$node_name" "$tail_lines" <<'EOF'
-import collections
-import datetime
-import json
-import os
-import re
-import sys
-
-root, launchd_log, session_id, node_name, tail_raw = sys.argv[1:6]
-SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
-DEFAULT_NODE_TAIL = 80
-DEFAULT_LAUNCHD_TAIL = 20
-
-
-def validate_id(value, flag):
-    if not SAFE_ID_RE.match(value) or ".." in value:
-        sys.exit(f"deploy: error: invalid {flag} {value!r}")
-
-
-if session_id:
-    validate_id(session_id, "--session")
-if node_name:
-    validate_id(node_name, "--node")
-tail_count = int(tail_raw) if tail_raw else None
-
-if not os.path.isdir(root):
-    if session_id or node_name:
-        sys.exit(f"deploy: error: no session directories at {root}")
-    print(f"deploy: no session directories at {root}")
-    sys.exit(0)
-
-
-def manifest_of(path):
-    try:
-        with open(os.path.join(path, "manifest.json"), encoding="utf-8") as f:
-            manifest = json.load(f)
-    except (OSError, ValueError):
-        return None
-    return manifest if isinstance(manifest, dict) else None
-
-
-def session_class(path):
-    """The launcher's cached verdict: match, other or unknown."""
-    try:
-        with open(os.path.join(path, "session_class"), encoding="utf-8") as f:
-            words = f.read().split()
-    except OSError:
-        words = []
-    return words[0] if words else "unclassified"
-
-
-def when(ns):
-    return datetime.datetime.fromtimestamp(ns / 1e9).strftime(
-        "%Y-%m-%d %H:%M:%S")
-
-
-def revision(m):
-    rev = str(m.get("git_revision") or "")[:12] or "unstamped"
-    text = rev + (" dirty" if m.get("git_dirty") else "")
-    talos = str(m.get("talos_git_revision") or "")[:12]
-    if talos:
-        text += (" talos " + talos
-                 + (" dirty" if m.get("talos_git_dirty") else ""))
-    return text
-
-
-def outcomes(m):
-    reasons = collections.Counter()
-    for n in m.get("nodes", []):
-        for run in n.get("runs", []):
-            reasons[str(run.get("reason"))] += 1
-    dropped = sum(int(n.get("runs_dropped") or 0) for n in m.get("nodes", []))
-    text = ", ".join(f"{count} {reason}"
-                     for reason, count in sorted(reasons.items()))
-    if dropped:
-        text += f", {dropped} not kept"
-    return text or "none recorded"
-
-
-def print_manifest_summary(start, path, m, label):
-    session_dir = path
-    print(f"deploy: {label}: {path}/manifest.json")
-    print(f"session {m.get('session_id')} started {when(start)} "
-          f"config {m.get('config_path')} "
-          f"sha {str(m.get('config_sha256') or '')[:16]} "
-          f"revision {revision(m)} class {session_class(path)}")
-    for n in m.get("nodes", []):
-        signal = n.get("exit_signal") or 0  # Absent before the launcher wrote it.
-        ended = f" (signal {signal})" if signal else ""
-        runs = n.get("runs") or [{}]
-        print(f"  {n.get('name')}: exit={n.get('exit_code')}{ended} "
-              f"last={runs[-1].get('reason')} "
-              f"restarts={n.get('restart_count')} "
-              f"failed={n.get('recorder_failed')} "
-              f"records={n.get('record_count')} "
-              f"{n.get('log_path')} "
-              f"output={os.path.join(session_dir, str(n.get('name')) + '.log')}")
-
-
-sessions = []
-for entry in os.scandir(root):
-    if not entry.is_dir(follow_symlinks=False):
-        continue
-    m = manifest_of(entry.path)
-    start = m.get("start_wall_ns") if m else None
-    from_manifest = isinstance(start, int) and not isinstance(start, bool) and start > 0
-    if not from_manifest:
-        start = entry.stat(follow_symlinks=False).st_mtime_ns
-    sessions.append((start, entry.path, m, from_manifest))
-sessions.sort(key=lambda s: (s[0], s[1]))
-with_manifest = [s for s in sessions if s[2] is not None]
-
-
-def resolve_selected_session():
-    if session_id:
-        candidate = os.path.join(root, session_id)
-        if os.path.islink(candidate):
-            sys.exit(f"deploy: error: refusing symlink session {candidate}")
-        for item in sessions:
-            if os.path.basename(item[1]) == session_id:
-                return item
-        avail = [os.path.basename(s[1]) for s in sessions]
-        sys.exit(
-            f"deploy: error: session {session_id!r} not found under {root} "
-            f"(available: {', '.join(avail) or 'none'})"
-        )
-    if not sessions:
-        sys.exit(f"deploy: error: no session directories at {root}")
-    if node_name:
-        newest_any = sessions[-1]
-        cand_any = os.path.join(newest_any[1], f"{node_name}.log")
-        if os.path.isfile(cand_any) and not os.path.islink(cand_any):
-            return newest_any
-        if with_manifest:
-            return with_manifest[-1]
-        return newest_any
-    return with_manifest[-1] if with_manifest else sessions[-1]
-
-
-if node_name:
-    _, target_path, _, _ = resolve_selected_session()
-    log_path = os.path.join(target_path, f"{node_name}.log")
-    if os.path.islink(log_path):
-        sys.exit(f"deploy: error: refusing symlink log {log_path}")
-    if not os.path.isfile(log_path):
-        avail = sorted(
-            e.name[:-4] for e in os.scandir(target_path)
-            if e.name.endswith(".log") and e.is_file(follow_symlinks=False)
-        )
-        sys.exit(
-            f"deploy: error: no log for node {node_name!r} in {target_path} "
-            f"(available: {', '.join(avail) or 'none'})"
-        )
-    limit = tail_count if tail_count is not None else DEFAULT_NODE_TAIL
-    total = 0
-    kept = collections.deque(maxlen=limit)
-    with open(log_path, encoding="utf-8", errors="replace") as f:
-        for line in f:
-            total += 1
-            kept.append(line)
-    if total == 0:
-        print(f"deploy: {log_path} (empty)")
-    elif total > len(kept):
-        print(f"deploy: {log_path} (last {len(kept)} of {total} lines):")
-    else:
-        print(f"deploy: {log_path} ({total} lines):")
-    if kept:
-        sys.stdout.writelines(kept)
-        if not kept[-1].endswith("\n"):
-            sys.stdout.write("\n")
-    sys.exit(0)
-
-if session_id:
-    start, target_path, m, _ = resolve_selected_session()
-    if m is None:
-        print(f"deploy: {target_path}  modified {when(start)}  no manifest")
-    else:
-        print_manifest_summary(start, target_path, m, "session manifest")
-    sys.exit(0)
-
-shown_sessions = sessions[-tail_count:] if tail_count is not None else sessions
-print(f"deploy: sessions under {root}, oldest first:")
-for start, path, m, from_manifest in shown_sessions:
-    if m is None:
-        print(f"  {path}  modified {when(start)}  no manifest")
-        continue
-    started = when(start) if from_manifest else f"{when(start)} (modified)"
-    print(f"  {path}  started {started}  {revision(m)}  "
-          f"{session_class(path)}  runs: {outcomes(m)}")
-
-newest = with_manifest[-1] if with_manifest else None
-if not sessions:
-    print("deploy: no sessions yet")
-elif sessions[-1][2] is None:
-    print("deploy: the newest launch left no manifest (a bad config, a "
-          "refused graph, or a launch still starting)")
-if sessions and newest is None:
-    print("deploy: no session manifest yet")
-elif newest is not None:
-    start, path, m, _ = newest
-    print_manifest_summary(start, path, m, "newest session manifest")
-
-# What a launch that died before its manifest said (macOS LaunchDaemon; on
-# Linux, journalctl -u talos). Shown when written after the newest session
-# started, as by a launch that failed before creating any directory.
-launchd_tail = tail_count if tail_count is not None else DEFAULT_LAUNCHD_TAIL
-if os.path.isfile(launchd_log):
-    modified = os.stat(launchd_log).st_mtime_ns
-    if newest is None or modified > newest[0]:
-        after = ("," if newest is None else
-                 " was written after the newest session started;")
-        print(f"deploy: {launchd_log}{after} its last lines:")
-        with open(launchd_log, encoding="utf-8", errors="replace") as f:
-            for line in collections.deque(f, maxlen=launchd_tail):
-                print(f"  | {line.rstrip()}")
-    else:
-        print(f"deploy: launcher stderr under launchd: {launchd_log}")
-elif not sessions or sessions[-1][2] is None:
-    print("deploy: launcher errors are in the boot service's log "
-          f"(macOS: {launchd_log}; Linux: journalctl -u talos)")
-EOF
+  run_helper logs "$dir" "${TALOS_LAUNCHD_STDERR:-$LAUNCHD_STDERR}" \
+    "$session_id" "$node_name" "$tail_lines"
 }
 
 # --- fetch ------------------------------------------------------------------
@@ -1702,116 +935,7 @@ cmd_fetch() {
   if [ "$latest" = "1" ]; then
     last_n=1
   fi
-  python3 -I - "$PREFIX/logs" "$dest" "$last_n" "$incremental" <<'EOF'
-import json
-import os
-import shutil
-import sys
-
-root, dest = map(os.path.realpath, sys.argv[1:3])
-last_raw, inc_raw = sys.argv[3:5]
-last_count = int(last_raw) if last_raw else None
-incremental = (inc_raw == "1")
-
-if not os.path.isdir(root):
-    sys.exit(f"deploy: error: no session directories at {root}")
-if os.path.commonpath([root, dest]) == root:
-    sys.exit("deploy: error: fetch destination must be outside the log root")
-
-
-def start_key(entry):
-    try:
-        with open(os.path.join(entry.path, "manifest.json"), encoding="utf-8") as f:
-            m = json.load(f)
-    except (OSError, ValueError):
-        m = None
-    start = m.get("start_wall_ns") if isinstance(m, dict) else None
-    if isinstance(start, int) and not isinstance(start, bool) and start > 0:
-        return (start, entry.name)
-    return (entry.stat(follow_symlinks=False).st_mtime_ns, entry.name)
-
-
-entries = [e for e in os.scandir(root) if e.is_dir(follow_symlinks=False)]
-if not entries:
-    sys.exit(f"deploy: error: no session directories at {root}")
-if last_count is not None:
-    entries.sort(key=start_key)
-    selected = [e.name for e in entries[-last_count:]]
-else:
-    selected = sorted(e.name for e in entries)
-
-if not incremental:
-    # Refuse collisions before copying anything: fetching must not mix sessions.
-    for name in selected:
-        if os.path.lexists(os.path.join(dest, name)):
-            sys.exit(f"deploy: error: destination session already exists: {name}")
-else:
-    for name in selected:
-        target = os.path.join(dest, name)
-        if os.path.lexists(target) and (os.path.islink(target) or not os.path.isdir(target)):
-            sys.exit(f"deploy: error: destination session path is not a directory: {name}")
-
-
-def sync_session_incremental(src_dir, dst_dir):
-    updated = 0
-    for cur_root, dirs, files in os.walk(src_dir, followlinks=False):
-        rel = os.path.relpath(cur_root, src_dir)
-        dst_cur = dst_dir if rel == "." else os.path.join(dst_dir, rel)
-        if os.path.lexists(dst_cur):
-            if os.path.islink(dst_cur) or not os.path.isdir(dst_cur):
-                sys.exit(f"deploy: error: refusing non-directory destination path: {dst_cur}")
-        else:
-            os.makedirs(dst_cur, exist_ok=True)
-        for d in list(dirs):
-            src_sub = os.path.join(cur_root, d)
-            dst_sub = os.path.join(dst_cur, d)
-            if os.path.islink(src_sub):
-                dirs.remove(d)
-                link_target = os.readlink(src_sub)
-                if os.path.islink(dst_sub) and os.readlink(dst_sub) == link_target:
-                    continue
-                if os.path.lexists(dst_sub):
-                    sys.exit(f"deploy: error: destination path conflicts with symlink: {dst_sub}")
-                os.symlink(link_target, dst_sub)
-                updated += 1
-        for fn in files:
-            src_f = os.path.join(cur_root, fn)
-            dst_f = os.path.join(dst_cur, fn)
-            if os.path.islink(src_f):
-                link_target = os.readlink(src_f)
-                if os.path.islink(dst_f) and os.readlink(dst_f) == link_target:
-                    continue
-                if os.path.lexists(dst_f):
-                    sys.exit(f"deploy: error: destination path conflicts with symlink: {dst_f}")
-                os.symlink(link_target, dst_f)
-                updated += 1
-                continue
-            if os.path.lexists(dst_f):
-                if os.path.islink(dst_f) or not os.path.isfile(dst_f):
-                    sys.exit(f"deploy: error: refusing non-file destination path: {dst_f}")
-                s_st = os.lstat(src_f)
-                d_st = os.lstat(dst_f)
-                if s_st.st_size == d_st.st_size and s_st.st_mtime_ns == d_st.st_mtime_ns:
-                    continue
-            shutil.copy2(src_f, dst_f)
-            updated += 1
-    return updated
-
-
-os.makedirs(dest, exist_ok=True)
-for name in selected:
-    src = os.path.join(root, name)
-    dst = os.path.join(dest, name)
-    if incremental and os.path.isdir(dst) and not os.path.islink(dst):
-        changed = sync_session_incremental(src, dst)
-        if changed:
-            print(f"deploy: updated {dst} ({changed} file(s))")
-        else:
-            print(f"deploy: skipped existing {dst}")
-    else:
-        shutil.copytree(src, dst, symlinks=True)
-        print(f"deploy: fetched {dst}")
-EOF
+  run_helper fetch "$PREFIX/logs" "$dest" "$last_n" "$incremental"
 }
 
 # --- rollback ---------------------------------------------------------------

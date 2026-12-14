@@ -35,6 +35,7 @@ py_test(
     data = [
         ":robot_bundle",
         "//tools:deploy.sh",
+        "//tools:deploy_helper.py",
     ],
     legacy_create_init = False,
     deps = ["@rules_python//python/runfiles"],
