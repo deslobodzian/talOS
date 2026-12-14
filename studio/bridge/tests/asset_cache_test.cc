@@ -95,7 +95,7 @@ TEST(BridgeAssetCacheTest, EmptyConfigStartsNoWorkerAndReportsNotFound) {
             studio::http::BoundedFileStatus::kNotFound);
   EXPECT_FALSE(cache.FieldGlbAvailable());
   EXPECT_FALSE(cache.RobotGlbAvailable());
-  EXPECT_FALSE(cache.RequestManifestRefresh([](AssetSnapshot) {}));
+  EXPECT_FALSE(cache.RequestManifestRefresh([](const AssetSnapshot&) {}));
   EXPECT_FALSE(cache.RequestFullRefresh([]() {}));
   cache.Stop();
 }
