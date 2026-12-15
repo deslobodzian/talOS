@@ -1,10 +1,49 @@
-/* Hardware panel (link / power / clock / counters). */
+/* Hardware panel (link / power / clock / counters).
+ *
+ * Cards use explicit max-content row tracks (`grid-auto-rows: max-content`) so
+ * `.panel-card { overflow: hidden }` never compresses auto grid rows to fit
+ * within the viewport height, and every stat list, chart frame, table, and card
+ * note keeps its dedicated space with zero overlap from 375px to 1440px+.
+ */
+
+.panel-card-grid.hardware {
+  grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
+  grid-auto-rows: max-content;
+  align-items: start;
+}
+
+.hardware > .freshness-notice {
+  grid-column: 1 / -1;
+}
+
+.hardware > .panel-card {
+  min-width: 0;
+}
 
 .hardware .stat-list {
-  padding: 10px 14px 4px;
+  flex-shrink: 0;
+  overflow: visible;
+  padding: 10px 14px 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.hardware .stat-list div {
+  min-width: 0;
+}
+
+.hardware .stat-list dt {
+  flex-shrink: 0;
+}
+
+.hardware .stat-list dd {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .hw-block {
+  flex-shrink: 0;
+  min-width: 0;
   padding: 12px 14px;
   border-top: 1px solid var(--border-soft);
 }
@@ -20,10 +59,59 @@
   color: var(--text-2);
 }
 
+/* Dedicated non-overlapping chart region for Power and Link sparklines. */
+.hw-chart-frame {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.hw-chart-frame .ts-chart {
+  width: 100%;
+  min-width: 0;
+}
+
+.hw-chart-frame svg {
+  display: block;
+  max-width: 100%;
+}
+
 .chart-note {
   margin: 6px 0 0;
-  font-size: 10px;
+  font-size: 11px;
+  line-height: 1.45;
   color: var(--muted);
+  white-space: normal;
+  overflow-wrap: break-word;
+}
+
+/* Padded explanatory note sitting directly inside a panel card (Clock, Limits). */
+.hw-card-note {
+  margin: 0;
+  padding: 10px 14px 12px;
+  border-top: 1px solid var(--border-soft);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted);
+  white-space: normal;
+  overflow-wrap: break-word;
+  flex-shrink: 0;
+}
+
+.hardware .table-scroll {
+  flex: 0 0 auto;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: visible;
+}
+
+.hardware table.grid {
+  font-variant-numeric: tabular-nums;
+}
+
+.hardware .empty-state {
+  margin: 16px auto;
 }
 
 .bit-list {
@@ -37,7 +125,8 @@
 
 .bit-list li {
   display: flex;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 6px 10px;
   align-items: baseline;
   border: 1px solid var(--border-soft);
   border-radius: var(--radius-sm);
@@ -81,6 +170,7 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-width: 0;
 }
 
 .counter-cell b {
@@ -90,8 +180,11 @@
 
 .counter-cell span {
   font-size: 10px;
+  line-height: 1.4;
   color: var(--muted);
   max-width: 60ch;
+  white-space: normal;
+  overflow-wrap: break-word;
 }
 
 /* A CAN bus whose last read failed or went stale: its state, in the warning

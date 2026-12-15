@@ -12,10 +12,12 @@ import {visionPanel} from '../src/panels/vision';
 import {
   acceptancePct,
   counterDelta,
+  discoverVisionTopology,
   fpsFromPeriod,
   fpsSeries,
   latestValidPose,
   observationErrors,
+  observedFps,
   validObservationRate
 } from '../src/panels/vision/logic';
 
@@ -191,4 +193,254 @@ test('vision renders non-finite camera health and estimator validity as unknown'
     assert.equal((html.match(/>unknown</g) ?? []).length, 2,
                  `expected two unknown badges for ${bad}: ${html}`);
   }
+});
+
+// REQ-OPS-23, REQ-OPS-36: consolidated multi-camera Theia vision node
+// (`/vision/state/<cam>` + `/vision/status`) must discover and populate every
+// camera with per-camera pose, tag count, std dev, disagreement, and node-level
+// status summary, alongside legacy per-camera `/<cam>/state` + `/<cam>/status`.
+test('vision discovers and populates consolidated 2026-robot vision/state/<cam> and vision/status', () => {
+  const mkChannels = (t_ns: number, validFl: number, xFl: number): Record<string, number> => ({
+    'vision/state/front_left/sample_time_ns': t_ns,
+    'vision/state/front_left/pose/x_m': validFl ? xFl : 0,
+    'vision/state/front_left/pose/y_m': validFl ? 3.5 : 0,
+    'vision/state/front_left/pose/yaw_rad': validFl ? 0.5 : 0,
+    'vision/state/front_left/x_std_m': validFl ? 0.04 : 0,
+    'vision/state/front_left/y_std_m': validFl ? 0.05 : 0,
+    'vision/state/front_left/yaw_std_rad': validFl ? 0.087 : 0,
+    'vision/state/front_left/tag_count': validFl ? 3 : 0,
+    'vision/state/front_left/valid': validFl,
+
+    'vision/state/front_right/sample_time_ns': t_ns,
+    'vision/state/front_right/pose/x_m': 0,
+    'vision/state/front_right/pose/y_m': 0,
+    'vision/state/front_right/pose/yaw_rad': 0,
+    'vision/state/front_right/x_std_m': 0,
+    'vision/state/front_right/y_std_m': 0,
+    'vision/state/front_right/yaw_std_rad': 0,
+    'vision/state/front_right/tag_count': 0,
+    'vision/state/front_right/valid': 0,
+
+    'vision/state/rear_left/sample_time_ns': t_ns,
+    'vision/state/rear_left/pose/x_m': 2.15,
+    'vision/state/rear_left/pose/y_m': 3.55,
+    'vision/state/rear_left/pose/yaw_rad': 0.48,
+    'vision/state/rear_left/x_std_m': 0.06,
+    'vision/state/rear_left/y_std_m': 0.06,
+    'vision/state/rear_left/yaw_std_rad': 0.1,
+    'vision/state/rear_left/tag_count': 2,
+    'vision/state/rear_left/valid': 1,
+
+    'vision/state/rear_right/sample_time_ns': t_ns,
+    'vision/state/rear_right/pose/x_m': 2.05,
+    'vision/state/rear_right/pose/y_m': 3.45,
+    'vision/state/rear_right/pose/yaw_rad': 0.51,
+    'vision/state/rear_right/x_std_m': 0.03,
+    'vision/state/rear_right/y_std_m': 0.04,
+    'vision/state/rear_right/yaw_std_rad': 0.05,
+    'vision/state/rear_right/tag_count': 4,
+    'vision/state/rear_right/valid': 1,
+
+    'vision/status/healthy': 1,
+    'vision/status/frame_period_us': 16667,
+    'vision/status/last_latency_us': 8500,
+    'vision/status/visible_tag_count': 9,
+    'vision/status/frames_dropped_count': 2,
+    'vision/status/frames_processed_count': 240,
+
+    'pose_estimator/state/pose/x_m': 2.0,
+    'pose_estimator/state/pose/y_m': 3.5,
+    'pose_estimator/state/valid': 1,
+    'pose_estimator/state/observation_accepted_count': 120,
+    'pose_estimator/state/observation_rejected_count': 4,
+  });
+
+  const c1 = mkChannels(1_000_000_000, 1, 2.1);
+  const c2 = mkChannels(1_020_000_000, 1, 2.1);
+  const units = Object.fromEntries(Object.keys(c1).map(k => [k, '']));
+  const studio = createStaticStudio({
+    frames: [
+      {
+        stream_id: '1', sequence_id: '0', timestamp_ns: '1000000000', dictionary_id: 0,
+        chassis: {x: 0, y: 0, z: 0, roll: 0, pitch: 0, yaw: 0},
+        channels: c1, units, labels: {}
+      },
+      {
+        stream_id: '1', sequence_id: '1', timestamp_ns: '1020000000', dictionary_id: 0,
+        chassis: {x: 0, y: 0, z: 0, roll: 0, pitch: 0, yaw: 0},
+        channels: c2, units, labels: {}
+      }
+    ],
+    playback: {mode: 'PAUSED', cursor_ns: '1020000000', clock_ns: '1020000000'}
+  });
+  const html = renderToStaticMarkup(
+      <StudioProvider studio={studio}>
+        <visionPanel.component config={visionPanel.defaultConfig}
+                               setConfig={() => {}} instanceId="test"/>
+      </StudioProvider>);
+
+  assert.doesNotMatch(html, /No cameras discovered/, html);
+  assert.ok(html.includes('4 CAMERAS'), html);
+  for (const cam of ['front_left', 'front_right', 'rear_left', 'rear_right']) {
+    assert.ok(html.includes(cam), `missing consolidated camera ${cam}`);
+  }
+  // Per-camera tag counts from vision/state/<cam>/tag_count (3, 0, 2, 4).
+  assert.match(html, />3</, 'expected front_left tag count 3');
+  assert.match(html, />4</, 'expected rear_right tag count 4');
+  // Valid camera pose shown; invalid camera (front_right, valid=0) does not show (0.00, 0.00).
+  assert.ok(html.includes('2.10, 3.50'), 'expected front_left pose reading');
+  assert.doesNotMatch(html, /0\.00, 0\.00/, 'invalid camera pose must not render zeros');
+  // Node-level aggregate Vision Server status rendered (60.0 FPS, 8.5 ms latency).
+  assert.ok(html.includes('60.0'), 'expected aggregate FPS from vision/status/frame_period_us');
+  assert.ok(html.includes('8.5'), 'expected aggregate latency from vision/status/last_latency_us');
+  // Per-camera disagreement for front_left (|2.1 - 2.0| = 0.100 m).
+  assert.ok(html.includes('0.100'), 'expected front_left disagreement 0.100 m');
+});
+
+// REQ-OPS-23: Vision supports both consolidated and legacy cameras simultaneously.
+test('vision renders both consolidated vision/state/<cam> and legacy <cam>/state cameras', () => {
+  const channels: Record<string, number> = {
+    'vision/state/front_left/sample_time_ns': 1_000_000_000,
+    'vision/state/front_left/pose/x_m': 1.5,
+    'vision/state/front_left/pose/y_m': 2.5,
+    'vision/state/front_left/x_std_m': 0.04,
+    'vision/state/front_left/tag_count': 2,
+    'vision/state/front_left/valid': 1,
+    'vision/status/healthy': 1,
+
+    'rear_camera/state/sample_time_ns': 1_000_000_000,
+    'rear_camera/state/pose/x_m': 1.6,
+    'rear_camera/state/pose/y_m': 2.4,
+    'rear_camera/state/x_std_m': 0.05,
+    'rear_camera/state/tag_count': 1,
+    'rear_camera/state/valid': 1,
+    'rear_camera/status/healthy': 1,
+    'rear_camera/status/frame_period_us': 20000,
+    'rear_camera/status/last_latency_us': 12300,
+    'rear_camera/status/visible_tag_count': 1,
+  };
+  const studio = createStaticStudio({
+    frames: [{
+      stream_id: '1', sequence_id: '0', timestamp_ns: '1000000000', dictionary_id: 0,
+      chassis: {x: 0, y: 0, z: 0, roll: 0, pitch: 0, yaw: 0},
+      channels,
+      units: Object.fromEntries(Object.keys(channels).map(k => [k, ''])),
+      labels: {}
+    }],
+    playback: {mode: 'PAUSED', cursor_ns: '1000000000', clock_ns: '1000000000'}
+  });
+  const html = renderToStaticMarkup(
+      <StudioProvider studio={studio}>
+        <visionPanel.component config={visionPanel.defaultConfig}
+                               setConfig={() => {}} instanceId="test"/>
+      </StudioProvider>);
+  assert.ok(html.includes('2 CAMERAS'), html);
+  assert.ok(html.includes('front_left'), html);
+  assert.ok(html.includes('rear_camera'), html);
+  assert.ok(html.includes('50.0'), 'expected legacy camera FPS 50.0');
+  assert.ok(html.includes('12.3'), 'expected legacy camera latency 12.3 ms');
+});
+
+// REQ-OPS-23, REQ-OPS-36: Vision distinguishes never-received (waiting), absent,
+// and expired/stale camera streams so frozen or missing cameras never look healthy.
+test('vision distinguishes never-received, absent, and stale camera telemetry', () => {
+  const baseChannels: Record<string, number> = {
+    'vision/state/front_left/sample_time_ns': 1_000_000_000,
+    'vision/state/front_left/pose/x_m': 1.0,
+    'vision/state/front_left/pose/y_m': 2.0,
+    'vision/state/front_left/x_std_m': 0.05,
+    'vision/state/front_left/tag_count': 2,
+    'vision/state/front_left/valid': 1,
+    'vision/status/healthy': 1,
+  };
+  const units = Object.fromEntries(Object.keys(baseChannels).map(k => [k, '']));
+
+  // 1) Stale stream: last sample at t=1s, live clock at t=3.5s (2.5s old >= 1s).
+  const staleStudio = createStaticStudio({
+    frames: [{
+      stream_id: '1', sequence_id: '0', timestamp_ns: '1000000000', dictionary_id: 0,
+      chassis: {x: 0, y: 0, z: 0, roll: 0, pitch: 0, yaw: 0},
+      channels: baseChannels, units, labels: {}
+    }],
+    playback: {mode: 'LIVE_STREAMING', cursor_ns: '1000000000', clock_ns: '3500000000'}
+  });
+  const staleHtml = renderToStaticMarkup(
+      <StudioProvider studio={staleStudio}>
+        <visionPanel.component config={visionPanel.defaultConfig}
+                               setConfig={() => {}} instanceId="test"/>
+      </StudioProvider>);
+  assert.match(staleHtml, /STALE/, 'stale camera must show STALE indicator');
+  assert.doesNotMatch(staleHtml, /class="ui-badge healthy">HEALTHY</,
+                      'stale camera must not render as fresh HEALTHY');
+
+  // 2) Never-received camera channels: declared in dictionary, cursor before any sample.
+  const waitingStudio = createStaticStudio({
+    frames: [{
+      stream_id: '1', sequence_id: '0', timestamp_ns: '5000000000', dictionary_id: 0,
+      chassis: {x: 0, y: 0, z: 0, roll: 0, pitch: 0, yaw: 0},
+      channels: baseChannels, units, labels: {}
+    }],
+    playback: {mode: 'PAUSED', cursor_ns: '1000000000', clock_ns: '1000000000'}
+  });
+  const waitingHtml = renderToStaticMarkup(
+      <StudioProvider studio={waitingStudio}>
+        <visionPanel.component config={visionPanel.defaultConfig}
+                               setConfig={() => {}} instanceId="test"/>
+      </StudioProvider>);
+  assert.match(waitingHtml, /waiting/i, 'never-received camera must show waiting');
+  assert.doesNotMatch(waitingHtml, /class="ui-badge healthy">HEALTHY</,
+                      'never-received camera must not show HEALTHY');
+  assert.doesNotMatch(waitingHtml, /STALE/,
+                      'never-received camera must not be mislabeled STALE');
+});
+
+test('discoverVisionTopology handles consolidated, legacy, per-camera status, duplicate names, and reserved owners', () => {
+  const info = (name: string) => ({name, unit: '', labels: []});
+  const topology = discoverVisionTopology([
+    // Reserved owner ignored
+    info('sim/state/front_left/pose/x_m'),
+    info('sim/state/front_left/x_std_m'),
+    info('sim/state/front_left/tag_count'),
+    // Consolidated vision node with aggregate status
+    info('vision/state/front_left/pose/x_m'),
+    info('vision/state/front_left/x_std_m'),
+    info('vision/state/front_left/tag_count'),
+    info('vision/state/rear_left/pose/x_m'),
+    info('vision/state/rear_left/x_std_m'),
+    info('vision/state/rear_left/tag_count'),
+    info('vision/status/healthy'),
+    info('vision/status/frame_period_us'),
+    info('vision/status/frames_processed_count'),
+    // Second multi-camera node colliding on `front_left` and providing per-camera status
+    info('aux_vision/state/front_left/pose/x_m'),
+    info('aux_vision/state/front_left/x_std_m'),
+    info('aux_vision/state/front_left/tag_count'),
+    info('aux_vision/status/front_left/healthy'),
+    // Legacy single-camera node
+    info('intake_camera/state/pose/x_m'),
+    info('intake_camera/state/x_std_m'),
+    info('intake_camera/state/tag_count'),
+    info('intake_camera/status/healthy'),
+  ]);
+
+  assert.deepEqual(
+      topology.cameras.map(c => ({id: c.id, name: c.name, scope: c.statusScope, status: c.statusPrefix})),
+      [
+        {id: 'aux_vision/front_left', name: 'aux_vision/front_left', scope: 'camera', status: 'aux_vision/status/front_left'},
+        {id: 'intake_camera', name: 'intake_camera', scope: 'camera', status: 'intake_camera/status'},
+        {id: 'vision/rear_left', name: 'rear_left', scope: 'node', status: 'vision/status'},
+        {id: 'vision/front_left', name: 'vision/front_left', scope: 'node', status: 'vision/status'},
+      ]);
+  assert.deepEqual(topology.nodes, [
+    {owner: 'vision', statusPrefix: 'vision/status', cameraCount: 2}
+  ]);
+});
+
+test('observedFps derives rate from monotonic sample_time_ns transitions and ignores duplicates', () => {
+  assert.equal(observedFps([]), null);
+  assert.equal(observedFps([1e9, 1e9, 1e9]), null);
+  // 2 transitions over 40 ms => 50 Hz
+  assert.equal(observedFps([1_000_000_000, 1_000_000_000, 1_020_000_000, 1_040_000_000]), 50);
+  // Non-finite values skipped cleanly
+  assert.equal(observedFps([NaN, 1_000_000_000, Infinity, 1_050_000_000]), 20);
 });

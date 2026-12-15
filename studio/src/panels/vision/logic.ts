@@ -4,11 +4,188 @@
 // that reset contributes no increment, never a negative delta.
 
 import {STALE_AFTER_NS} from '../../data/freshness';
+import type {ChannelInfo} from '../../data/types';
 
 export type Planar = {x: number; y: number};
 
 // One accepted camera observation compared against a reference pose.
 export type ErrorPoint = {t: number; x: number; y: number};
+
+export type VisionStatusScope = 'camera'|'node'|'none';
+
+// One discovered camera stream in the Vision panel: supports both consolidated
+// multi-camera nodes (`<owner>/state/<cam>/*` + aggregate `<owner>/status/*` or
+// per-camera `<owner>/status/<cam>/*`) and legacy per-camera nodes
+// (`<owner>/state/*` + `<owner>/status/*`).
+export type VisionCamera = {
+  id: string;
+  name: string;
+  owner: string;
+  statePrefix: string;
+  statusPrefix: string|null;
+  statusScope: VisionStatusScope;
+};
+
+// Aggregate VisionStatus published at `<owner>/status/*` by a multi-camera
+// vision node (e.g. Theia VisionServer on `/vision/status`).
+export type VisionNodeStatus = {
+  owner: string;
+  statusPrefix: string;
+  cameraCount: number;
+};
+
+export type VisionTopology = {
+  cameras: VisionCamera[];
+  nodes: VisionNodeStatus[];
+};
+
+const RESERVED_OWNERS =
+    new Set(['hw', 'sim', 'talos', 'pose', 'derived', 'test', 'replay']);
+
+// Discover cameras and aggregate vision-server status topics purely by channel
+// shape (PoseObservation and VisionStatus), staying robot-agnostic while
+// supporting both consolidated multi-camera and legacy per-camera layouts.
+export function discoverVisionTopology(
+    channels: readonly ChannelInfo[]): VisionTopology {
+  const names = new Set(channels.map(c => c.name));
+  const nodeStatusPrefixes = new Set<string>();
+  const camStatusPrefixes = new Set<string>();
+  for (const c of channels) {
+    const slash = c.name.indexOf('/');
+    if (slash <= 0) continue;
+    const owner = c.name.slice(0, slash);
+    if (RESERVED_OWNERS.has(owner)) continue;
+    const rest = c.name.slice(slash + 1);
+    if (!rest.startsWith('status/')) continue;
+    const sub = rest.slice('status/'.length);
+    const subSlash = sub.indexOf('/');
+    if (subSlash > 0) {
+      camStatusPrefixes.add(`${owner}/status/${sub.slice(0, subSlash)}`);
+    } else if (sub.length > 0) {
+      nodeStatusPrefixes.add(`${owner}/status`);
+    }
+  }
+
+  const rawCameras: Array<VisionCamera & {rawName: string}> = [];
+  const legacyCameraOwners = new Set<string>();
+  const consolidatedCountByOwner = new Map<string, number>();
+
+  for (const name of names) {
+    if (!name.endsWith('/pose/x_m')) continue;
+    const statePrefix = name.slice(0, -'/pose/x_m'.length);
+    if (!names.has(`${statePrefix}/x_std_m`) || !names.has(`${statePrefix}/tag_count`)) {
+      continue;
+    }
+    const parts = statePrefix.split('/');
+    if (parts.length === 2 && parts[1] === 'state') {
+      const owner = parts[0];
+      if (!owner || RESERVED_OWNERS.has(owner)) continue;
+      legacyCameraOwners.add(owner);
+      const statusPrefix = nodeStatusPrefixes.has(`${owner}/status`) ? `${owner}/status` : null;
+      rawCameras.push({
+        id: owner,
+        name: owner,
+        rawName: owner,
+        owner,
+        statePrefix,
+        statusPrefix,
+        statusScope: statusPrefix ? 'camera' : 'none'
+      });
+    } else if (parts.length === 3 && parts[1] === 'state') {
+      const owner = parts[0];
+      const cam = parts[2];
+      if (!owner || !cam || RESERVED_OWNERS.has(owner)) continue;
+      consolidatedCountByOwner.set(owner, (consolidatedCountByOwner.get(owner) ?? 0) + 1);
+      const perCamStatus = `${owner}/status/${cam}`;
+      const nodeStatus = `${owner}/status`;
+      let statusPrefix: string|null = null;
+      let statusScope: VisionStatusScope = 'none';
+      if (camStatusPrefixes.has(perCamStatus)) {
+        statusPrefix = perCamStatus;
+        statusScope = 'camera';
+      } else if (nodeStatusPrefixes.has(nodeStatus)) {
+        statusPrefix = nodeStatus;
+        statusScope = 'node';
+      }
+      rawCameras.push({
+        id: `${owner}/${cam}`,
+        name: cam,
+        rawName: cam,
+        owner,
+        statePrefix,
+        statusPrefix,
+        statusScope
+      });
+    }
+  }
+
+  // Disambiguate camera names only when two discovered cameras share a leaf name.
+  const nameCounts = new Map<string, number>();
+  for (const c of rawCameras) {
+    nameCounts.set(c.rawName, (nameCounts.get(c.rawName) ?? 0) + 1);
+  }
+  const cameras: VisionCamera[] = rawCameras
+      .map(({rawName, ...cam}) => ({
+        ...cam,
+        name: (nameCounts.get(rawName) ?? 0) > 1 ? cam.id : rawName
+      }))
+      .sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 :
+                      a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+
+  // Discover node-level aggregate VisionStatus blocks for consolidated vision
+  // nodes (and any standalone VisionStatus publisher with no cameras yet).
+  const nodes: VisionNodeStatus[] = [];
+  const addedNodes = new Set<string>();
+  for (const [owner, cameraCount] of consolidatedCountByOwner) {
+    const statusPrefix = `${owner}/status`;
+    if (nodeStatusPrefixes.has(statusPrefix)) {
+      nodes.push({owner, statusPrefix, cameraCount});
+      addedNodes.add(owner);
+    }
+  }
+  for (const prefix of nodeStatusPrefixes) {
+    const parts = prefix.split('/');
+    if (parts.length !== 2 || parts[1] !== 'status') continue;
+    const owner = parts[0];
+    if (addedNodes.has(owner) || legacyCameraOwners.has(owner)) continue;
+    if (names.has(`${prefix}/healthy`) &&
+        names.has(`${prefix}/frame_period_us`) &&
+        names.has(`${prefix}/frames_processed_count`)) {
+      nodes.push({owner, statusPrefix: prefix, cameraCount: 0});
+      addedNodes.add(owner);
+    }
+  }
+  nodes.sort((a, b) => a.owner < b.owner ? -1 : a.owner > b.owner ? 1 : 0);
+
+  return {cameras, nodes};
+}
+
+// Observed frame rate (Hz) from distinct monotonic `sample_time_ns` transitions
+// when per-camera `status/frame_period_us` is not published. Null with fewer
+// than two distinct timestamps or a non-positive span.
+export function observedFps(sampleTimeNs: ArrayLike<number>): number|null {
+  let first: number | undefined;
+  let last: number | undefined;
+  let transitions = 0;
+  for (let i = 0; i < sampleTimeNs.length; i++) {
+    const t = sampleTimeNs[i];
+    if (!finite(t)) continue;
+    if (first === undefined) {
+      first = t;
+      last = t;
+      continue;
+    }
+    if (t > last!) {
+      transitions++;
+      last = t;
+    }
+  }
+  if (transitions < 1 || first === undefined || last === undefined) return null;
+  const dt = (last - first) / 1e9;
+  if (!finite(dt) || dt <= 0) return null;
+  const fps = transitions / dt;
+  return finite(fps) && fps > 0 ? fps : null;
+}
 
 const finite = (n: number | null | undefined): n is number =>
     n != null && Number.isFinite(n);

@@ -1,7 +1,9 @@
 // Renders a workspace page's layout tree: splits become flex rows/columns with
-// resizable handles, panels become their chrome plus their component. Panels
-// are each wrapped in their own error boundary, so one crashing panel cannot
-// take down the rest of the page.
+// resizable handles, panels become their chrome plus their component. On narrow
+// screens (`narrow = true`), renders one selectable panel at a time without
+// modifying the saved split tree so widening or rotating restores original
+// splits intact (Ticket #5). Panels are each wrapped in their own error
+// boundary, so one crashing panel cannot take down the rest of the page.
 
 import {Fragment, useRef} from 'react';
 
@@ -23,6 +25,35 @@ export type WorkspaceCallbacks = {
   onMaximize: (instanceId: string|null) => void;
   onFocusPanel: (instanceId: string) => void;
 };
+
+// Returns every leaf panel in reading order without mutating the layout tree.
+export function collectPanels(node: LayoutNode): PanelNode[] {
+  if (node.type === 'panel') return [node];
+  const out: PanelNode[] = [];
+  for (const child of node.children) out.push(...collectPanels(child));
+  return out;
+}
+
+// Builds readable labels for narrow-screen panel selection, numbering duplicate
+// panel types (e.g. "Plot 1", "Plot 2") so every pane is distinguishable.
+export function narrowPanelLabels(panels: readonly PanelNode[]): {
+  node: PanelNode;
+  label: string;
+}[] {
+  const totals = new Map<string, number>();
+  for (const panel of panels) {
+    const title = panelById(panel.panelId)?.title ?? 'Unknown panel';
+    totals.set(title, (totals.get(title) ?? 0) + 1);
+  }
+  const seen = new Map<string, number>();
+  return panels.map(node => {
+    const title = panelById(node.panelId)?.title ?? 'Unknown panel';
+    if ((totals.get(title) ?? 0) <= 1) return {node, label: title};
+    const next = (seen.get(title) ?? 0) + 1;
+    seen.set(title, next);
+    return {node, label: `${title} ${next}`};
+  });
+}
 
 function SplitHandle({path, index, direction, sizes, onResize}: {
   path: number[];
@@ -128,7 +159,7 @@ function PanelBody({node, callbacks}: {
 }
 
 function renderPanel(node: PanelNode, callbacks: WorkspaceCallbacks,
-                     maximized: string|null) {
+                     maximized: string|null, narrow = false) {
   const def = panelById(node.panelId);
 
   return <PanelChrome key={node.instanceId}
@@ -141,7 +172,8 @@ function renderPanel(node: PanelNode, callbacks: WorkspaceCallbacks,
           maximized === node.instanceId ? null : node.instanceId)}
       onClose={() => callbacks.onClose(node.instanceId)}
       onInteract={() => callbacks.onFocusPanel(node.instanceId)}
-      maximized={maximized === node.instanceId}>
+      maximized={maximized === node.instanceId}
+      narrow={narrow}>
     <PanelErrorBoundary key={`${node.instanceId}:${node.panelId}`}>
       <PanelBody key={`${node.instanceId}:${node.panelId}`} node={node} callbacks={callbacks}/>
     </PanelErrorBoundary>
@@ -177,11 +209,42 @@ function SplitView({node, path, callbacks, maximized}: {
   </div>;
 }
 
-export function WorkspaceArea({root, maximized, callbacks}: {
+export function WorkspaceArea({root, maximized, callbacks, narrow = false, selectedPanelId = null, onSelectPanel}: {
   root: LayoutNode;
   maximized: string|null;
   callbacks: WorkspaceCallbacks;
+  narrow?: boolean;
+  selectedPanelId?: string|null;
+  onSelectPanel?: (instanceId: string) => void;
 }) {
+  if (narrow) {
+    const panels = collectPanels(root);
+    const items = narrowPanelLabels(panels);
+    const active = items.find(i => i.node.instanceId === selectedPanelId) ??
+        items.find(i => i.node.instanceId === maximized) ??
+        items[0];
+    if (!active) return <div className="workspace workspace-narrow"/>;
+    return <div className="workspace workspace-narrow">
+      {items.length > 1 && <div className="narrow-panel-bar" role="tablist"
+                                aria-label="Panels on this page">
+        {items.map(({node, label}) => {
+          const selected = node.instanceId === active.node.instanceId;
+          return <button key={node.instanceId} type="button" role="tab"
+                         aria-selected={selected}
+                         className={'narrow-panel-tab' + (selected ? ' active' : '')}
+                         onClick={() => {
+                           onSelectPanel?.(node.instanceId);
+                           callbacks.onFocusPanel(node.instanceId);
+                         }}>
+            {label}
+          </button>;
+        })}
+      </div>}
+      <div className="workspace-single-panel">
+        {renderPanel(active.node, callbacks, null, true)}
+      </div>
+    </div>;
+  }
   if (maximized) {
     const node = findPanel(root, maximized);
     if (node)

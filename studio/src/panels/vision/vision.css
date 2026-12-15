@@ -1,8 +1,9 @@
-/* Vision panel: the camera table and the estimator summary below it. */
+/* Vision panel: aggregate Vision Server card, camera table, and estimator summary. */
 
 .vision {
   flex: 1;
   min-height: 0;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -10,12 +11,97 @@
   overflow: auto;
 }
 
-/* The camera table scrolls under its own sticky header. */
+.vision > .panel-card {
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+/* Aggregate Vision Server summary for consolidated multi-camera nodes. */
+.vision-node-card .freshness-notice {
+  padding: 8px 14px 0;
+  font-size: 11px;
+}
+
+.vision-node-stats {
+  margin: 0;
+  padding: 12px 14px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(92px, 1fr));
+  gap: 10px 14px;
+  font: 11px var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.vision-node-stats > div {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.vision-node-stats dt {
+  font-family: var(--font-sans);
+  font-size: 9px;
+  letter-spacing: 0.7px;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.vision-node-stats dd {
+  margin: 0;
+  color: var(--text-2);
+  line-height: 1.6;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vision-node-stats .ui-badge {
+  display: inline-block;
+  line-height: 1.2;
+}
+
+.vision-node-alerts {
+  padding: 8px 14px 10px;
+  border-top: 1px solid var(--border-soft);
+  font-size: 11px;
+}
+
+/* The camera table scrolls horizontally on narrow viewports and vertically under its sticky header. */
 .vision .table-scroll {
-  flex: 1;
+  flex: 0 1 auto;
   min-height: 0;
   max-height: 55vh;
+  overflow: auto;
 }
+
+.vision-grid {
+  font-variant-numeric: tabular-nums;
+}
+
+.vision-grid th,
+.vision-grid td {
+  white-space: nowrap;
+  padding: 7px 9px;
+}
+
+.vision-cam-name {
+  font-weight: 500;
+  color: var(--text);
+}
+
+.vision-stale-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.vision-stale-age {
+  font-size: 10px;
+  color: var(--warn);
+}
+
 .vision-grid tbody tr.clickable {
   cursor: pointer;
 }
@@ -23,15 +109,27 @@
   background: var(--surface-hover);
 }
 .vision-grid tr.detail td {
-  padding: 0 12px 12px;
+  padding: 8px 12px 12px;
   border-bottom: 1px solid var(--border-subtle);
   background: #0f1926;
+  white-space: normal;
 }
+
+.vision-detail-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  align-items: baseline;
+  font-size: 10px;
+  color: var(--text-3);
+  margin-bottom: 4px;
+}
+
 .spark-row {
   display: flex;
   gap: 28px;
   flex-wrap: wrap;
-  padding: 10px 0 4px;
+  padding: 8px 0 4px;
 }
 .spark {
   display: flex;
@@ -56,14 +154,24 @@
   gap: 12px;
   padding: 4px 15px 12px;
 }
+
+.estimator .stat-list {
+  flex-shrink: 0;
+  overflow: visible;
+  font-variant-numeric: tabular-nums;
+}
+
 .vision-chart {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
 }
 .vision-chart-heading {
   display: flex;
   justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
   font-size: 9px;
   letter-spacing: 0.6px;
   color: var(--text-3);

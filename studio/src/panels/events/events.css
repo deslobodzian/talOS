@@ -1,4 +1,6 @@
-/* Events panel: newest-first timeline of robot events. */
+/* Events panel: newest-first timeline of robot events (Tickets #1, #8).
+ * Header + single-row search/filter toolbar keep chrome under ~66 px so the
+ * default desktop split fits >= 3 complete 30 px event rows without scrolling. */
 
 .events-panel {
   flex: 1;
@@ -6,23 +8,35 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  font-variant-numeric: tabular-nums;
 }
 
-/* --- Header (per-severity counts + follow) -------------------------------- */
+/* --- Header (per-severity counts + follow newest) ------------------------- */
 
 .events-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 8px 14px;
+  gap: 10px;
+  padding: 5px 10px;
   border-bottom: 1px solid var(--border-soft);
   flex-shrink: 0;
 }
 
+.events-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.events-source-note {
+  font-size: 10px;
+}
+
 .sev-counts {
   display: flex;
-  gap: 14px;
+  gap: 12px;
   align-items: center;
   flex-wrap: nowrap;
   min-width: 0;
@@ -32,7 +46,7 @@
 
 .sev-count {
   display: inline-flex;
-  gap: 6px;
+  gap: 5px;
   align-items: center;
   white-space: nowrap;
   flex-shrink: 0;
@@ -64,10 +78,9 @@
 }
 
 .follow {
-  font-size: 9px;
-  letter-spacing: .8px;
-  text-transform: uppercase;
-  padding: 5px 10px;
+  font-size: 10px;
+  letter-spacing: .4px;
+  padding: 3px 9px;
   flex-shrink: 0;
 }
 .follow.selected {
@@ -75,20 +88,76 @@
   color: var(--accent);
 }
 
-/* --- Filters (severity toggles, category chips, search) ------------------ */
+/* --- Single-row toolbar (search + compact filter summary + Clear all) ----- */
 
-.events-filters {
+.events-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border-soft);
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.events-toolbar .search {
+  flex: 1 1 120px;
+  min-width: 80px;
+  padding: 4px 8px;
+  font-size: 11px;
+}
+
+.events-filter-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  font-size: 11px;
+  max-width: 55%;
+  min-width: 0;
+  flex-shrink: 1;
+}
+.events-filter-toggle.active {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.events-filter-summary {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--accent);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.events-filter-caret {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.events-clear-btn {
+  padding: 4px 8px;
+  font-size: 10px;
+  color: var(--text-2);
+  flex-shrink: 0;
+}
+
+/* --- Expandable filter drawer --------------------------------------------- */
+
+.events-filter-drawer {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 10px 14px;
+  gap: 6px;
+  padding: 8px 10px;
   border-bottom: 1px solid var(--border-soft);
+  background: var(--surface-3);
   flex-shrink: 0;
 }
 
 .filter-group {
   display: flex;
-  gap: 6px;
+  gap: 5px;
   flex-wrap: wrap;
   align-items: center;
 }
@@ -98,15 +167,51 @@
   letter-spacing: 1.2px;
   text-transform: uppercase;
   color: var(--faint);
-  width: 64px;
+  width: 58px;
   flex-shrink: 0;
+}
+
+.filter-drawer-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.filter-match-count {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--muted);
 }
 
 .sev-toggle.sev-info.selected { color: var(--info); border-color: var(--info); }
 .sev-toggle.sev-warn.selected { color: var(--warn); border-color: var(--warn); }
 .sev-toggle.sev-error.selected { color: var(--error); border-color: var(--error); }
 
-/* --- Virtualized list ------------------------------------------------------ */
+/* --- Empty states --------------------------------------------------------- */
+
+.events-panel .empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 16px 12px;
+}
+
+.events-panel .empty-state strong {
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.events-empty-sub {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+/* --- Virtualized list ----------------------------------------------------- */
 
 .events-scroll {
   flex: 1;
@@ -131,7 +236,7 @@
   align-items: center;
   gap: 10px;
   height: 100%;
-  padding: 0 12px;
+  padding: 0 10px;
   border-bottom: 1px solid var(--border-subtle);
   cursor: pointer;
   font-size: 10.5px;
@@ -142,8 +247,8 @@
   background: var(--surface-hover);
 }
 .event-row:focus-visible {
-  outline: 1px solid var(--accent);
-  outline-offset: -1px;
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 /* Events later than the cursor (scrubbed back) are dimmed, not hidden. */
 .event-row.future {
@@ -223,4 +328,14 @@
 .plot-afford.plotted {
   color: var(--ok);
   border-color: var(--ok);
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .events-panel .follow,
+  .events-filter-toggle,
+  .events-clear-btn,
+  .events-filter-drawer .chip,
+  .events-toolbar .search {
+    min-height: 44px;
+  }
 }

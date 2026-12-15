@@ -1,16 +1,30 @@
-// The vision panel: one row per camera (health, frame rate, latency, tag
-// count, recent observation validity, dropped-frame delta, std devs and
-// disagreement with the estimator), and below it an estimator summary with a
-// small per-camera x/y observation-error chart against the estimator (or sim
-// ground truth when present). Everything is read through the data hooks and
-// discovered by shape, so the panel stays robot-agnostic.
+// The vision panel: optional node-level Vision Server summary for consolidated
+// multi-camera nodes (`/vision/status`), one row per discovered camera (health
+// & freshness, pose, tag count, frame rate, latency, recent observation
+// validity, dropped-frame delta, std devs and disagreement with the estimator),
+// and an estimator summary with a per-camera x/y observation-error chart
+// against the estimator (or sim ground truth when present). Everything is
+// discovered by channel shape, supporting both consolidated multi-camera
+// (`<owner>/state/<cam>/*` + `<owner>/status/*`) and legacy per-camera
+// (`<owner>/state/*` + `<owner>/status/*`) layouts.
 
 import {useMemo, useState} from 'react';
 import type {ReactNode} from 'react';
 
-import {useDictionary, useSeries, useSnapshot} from '../../data/hooks';
-import {discoverCameras, discoverEstimators} from '../../data/discovery';
+import {
+  channelFreshness,
+  useDictionary,
+  usePlayback,
+  useSeries,
+  useSnapshot,
+  useSource,
+  useSourceVersion,
+  type ChannelFreshnessState
+} from '../../data/hooks';
+import {discoverEstimators} from '../../data/discovery';
+import type {DataSource} from '../../data/source';
 import type {Series} from '../../data/types';
+import {formatFreshnessAge, FreshnessNotice} from '../../ui/FreshnessNotice';
 import {integer} from '../../ui/formatters';
 import {Badge, EmptyState} from '../../ui/primitives';
 import {Sparkline} from '../../ui/Sparkline';
@@ -19,12 +33,16 @@ import type {PanelDefinition} from '../types';
 import {
   acceptancePct,
   counterDelta,
+  discoverVisionTopology,
   fpsFromPeriod,
   fpsSeries,
   latestValidPose,
   observationErrors,
+  observedFps,
   validObservationRate,
-  type Planar
+  type Planar,
+  type VisionCamera,
+  type VisionNodeStatus
 } from './logic';
 import './vision.css';
 
@@ -36,8 +54,9 @@ const parseConfig = (_raw: unknown): VisionConfig => ({});
 const palette =
     ['#48e1cf', '#ffbd69', '#b59bff', '#ff778b', '#9dc2f5', '#ffd97a'];
 
-// Telemetry flattens a topic to `<owner>/<role>/<leaf...>`.
-const channel = (owner: string, suffix: string) => `${owner}/${suffix}`;
+// Join a topic prefix (`vision/state/front_left` or `pose_estimator/state`)
+// with a field leaf (`pose/x_m`).
+const joinChannel = (prefix: string, leaf: string) => `${prefix}/${leaf}`;
 
 // Map one series column through a transform, preserving NaN (no reading).
 function mapSeries(values: ArrayLike<number>, fn: (v: number) => number):
@@ -58,10 +77,60 @@ function mapSeries(values: ArrayLike<number>, fn: (v: number) => number):
 const col = (name: string) => (s: Series): Float64Array =>
     s.values[name] ?? new Float64Array(0);
 
+type StreamFreshness = {
+  state: ChannelFreshnessState;
+  age_ns: bigint|null;
+};
+
+// Summarize freshness across a set of channels that belong to one logical
+// stream (camera state or node status). Distinguishes:
+//   - absent:  none of the candidate channels are in the dictionary
+//   - waiting: declared in the dictionary, never received at/before cursor
+//   - stale:   at least one received channel is expired (retaining max age)
+//   - current: at least one channel is current and none are stale
+function summarizeFreshness(
+    source: DataSource,
+    present: ReadonlySet<string>,
+    candidates: readonly string[]): StreamFreshness {
+  const declared = candidates.filter(name => present.has(name));
+  if (!declared.length) return {state: 'absent', age_ns: null};
+
+  let anyCurrent = false;
+  let anyStale = false;
+  let maxStaleAge: bigint|null = null;
+  let hasUnknownStaleAge = false;
+
+  for (const name of declared) {
+    const f = channelFreshness(source, name);
+    if (f.state === 'stale') {
+      anyStale = true;
+      if (f.age_ns === null) {
+        hasUnknownStaleAge = true;
+      } else if (maxStaleAge === null || f.age_ns > maxStaleAge) {
+        maxStaleAge = f.age_ns;
+      }
+    } else if (f.state === 'current') {
+      anyCurrent = true;
+    }
+  }
+  if (anyStale) {
+    return {state: 'stale', age_ns: hasUnknownStaleAge && maxStaleAge === null ? null : maxStaleAge};
+  }
+  if (anyCurrent) return {state: 'current', age_ns: 0n};
+  return {state: 'waiting', age_ns: null};
+}
+
 type CameraRow = {
+  id: string;
   name: string;
+  statePrefix: string;
+  statusScope: VisionCamera['statusScope'];
+  freshness: StreamFreshness;
   healthy: boolean|null;
+  valid: boolean|null;
+  pose: {x: number; y: number; yawDeg: number|null}|null;
   fps: number|null;
+  fpsEstimated: boolean;
   latencyMs: number|null;
   visibleTags: number|null;
   validRate: number|null;
@@ -70,6 +139,20 @@ type CameraRow = {
   stdY: number|null;
   stdYawDeg: number|null;
   disagreement: number|null;
+};
+
+type NodeStatusSummary = {
+  owner: string;
+  statusPrefix: string;
+  cameraCount: number;
+  freshness: StreamFreshness;
+  healthy: boolean|null;
+  fps: number|null;
+  latencyMs: number|null;
+  visibleTags: number|null;
+  processed: number|null;
+  droppedDelta: number|null;
+  alerts: string[];
 };
 
 // Format a measured value with its unit suffix; null is an explicit "no
@@ -87,11 +170,34 @@ function Cell({value, children}: {value: unknown; children: ReactNode}) {
       <>{children}</>;
 }
 
+function HealthBadge(
+    {freshness, healthy}: {freshness: StreamFreshness; healthy: boolean|null}) {
+  if (freshness.state === 'waiting') {
+    return <Badge>WAITING</Badge>;
+  }
+  if (freshness.state === 'stale') {
+    return <span className="vision-stale-badge"
+                 title={`Stale · ${formatFreshnessAge(freshness.age_ns)}`}>
+      <Badge tone="unhealthy">STALE</Badge>
+      <span className="vision-stale-age">{formatFreshnessAge(freshness.age_ns)}</span>
+    </span>;
+  }
+  if (healthy === null) return <Badge>unknown</Badge>;
+  return healthy ?
+      <Badge tone="healthy">HEALTHY</Badge> :
+      <Badge tone="unhealthy">UNHEALTHY</Badge>;
+}
+
 function VisionPanel() {
+  const source = useSource();
+  const playback = usePlayback();
+  const version = useSourceVersion();
   const dictionary = useDictionary();
   const snapshot = useSnapshot();
   const present = useMemo(() => new Set(dictionary.map(c => c.name)), [dictionary]);
-  const cameras = useMemo(() => discoverCameras(dictionary), [dictionary]);
+  const topology = useMemo(() => discoverVisionTopology(dictionary), [dictionary]);
+  const cameras = topology.cameras;
+  const visionNodes = topology.nodes;
   const estimators = useMemo(() => discoverEstimators(dictionary), [dictionary]);
   const estimator = estimators[0] ?? null;
 
@@ -102,23 +208,38 @@ function VisionPanel() {
   const wants = useMemo(() => {
     const sample: string[] = [], valid: string[] = [], dropped: string[] = [];
     const detail: string[] = [];
-    const add = (list: string[], name: string) => {
-      if (present.has(name)) list.push(name);
+    const seen = {
+      sample: new Set<string>(),
+      valid: new Set<string>(),
+      dropped: new Set<string>(),
+      detail: new Set<string>()
+    };
+    const add = (bucket: keyof typeof seen, list: string[], name: string) => {
+      if (present.has(name) && !seen[bucket].has(name)) {
+        seen[bucket].add(name);
+        list.push(name);
+      }
     };
     for (const c of cameras) {
-      add(sample, channel(c.name, 'state/sample_time_ns'));
-      add(valid, channel(c.name, 'state/valid'));
-      add(dropped, channel(c.name, 'status/frames_dropped_count'));
-      for (const suffix of [
-        'state/pose/x_m', 'state/pose/y_m', 'state/valid',
-        'status/frame_period_us', 'status/last_latency_us',
-        'status/visible_tag_count'
-      ]) {
-        add(detail, channel(c.name, suffix));
+      add('sample', sample, joinChannel(c.statePrefix, 'sample_time_ns'));
+      add('valid', valid, joinChannel(c.statePrefix, 'valid'));
+      for (const suffix of ['pose/x_m', 'pose/y_m', 'valid', 'tag_count']) {
+        add('detail', detail, joinChannel(c.statePrefix, suffix));
+      }
+      if (c.statusPrefix && c.statusScope === 'camera') {
+        add('dropped', dropped, joinChannel(c.statusPrefix, 'frames_dropped_count'));
+        for (const suffix of [
+          'frame_period_us', 'last_latency_us', 'visible_tag_count'
+        ]) {
+          add('detail', detail, joinChannel(c.statusPrefix, suffix));
+        }
       }
     }
+    for (const n of visionNodes) {
+      add('dropped', dropped, joinChannel(n.statusPrefix, 'frames_dropped_count'));
+    }
     return {sample, valid, dropped, detail};
-  }, [cameras, present]);
+  }, [cameras, visionNodes, present]);
 
   const rate5Channels = useMemo(
       () => [...wants.sample, ...wants.valid], [wants]);
@@ -132,8 +253,8 @@ function VisionPanel() {
       Number.isFinite(snapshot?.channels['sim/state/pose/x_m']) &&
       Number.isFinite(snapshot?.channels['sim/state/pose/y_m']);
   const refOwner = simPresent ? 'sim' : estimator?.name ?? null;
-  const refX = refOwner ? channel(refOwner, 'state/pose/x_m') : null;
-  const refY = refOwner ? channel(refOwner, 'state/pose/y_m') : null;
+  const refX = refOwner ? `${refOwner}/state/pose/x_m` : null;
+  const refY = refOwner ? `${refOwner}/state/pose/y_m` : null;
   const refChannels = useMemo(
       () => (refX && refY ? [refX, refY].filter(name => present.has(name)) : []),
       [refX, refY, present]);
@@ -141,8 +262,8 @@ function VisionPanel() {
 
   const estChannels = useMemo(
       () => (estimator ? [
-        channel(estimator.name, 'state/observation_accepted_count'),
-        channel(estimator.name, 'state/observation_rejected_count')
+        `${estimator.name}/state/observation_accepted_count`,
+        `${estimator.name}/state/observation_rejected_count`
       ].filter(name => present.has(name)) : []),
       [estimator, present]);
   const est10 = useSeries(estChannels, {seconds: 10});
@@ -151,30 +272,125 @@ function VisionPanel() {
 
   const [open, setOpen] = useState<string|null>(null);
 
+  const readNum = (name: string): number|null => {
+    const v = ch[name];
+    return v === undefined || !Number.isFinite(v) ? null : v;
+  };
+  const readBool = (name: string): boolean|null => {
+    const v = ch[name];
+    return v === undefined || !Number.isFinite(v) ? null : v !== 0;
+  };
+
+  // Aggregate node-level VisionStatus summaries (consolidated multi-camera nodes).
+  const nodeSummaries: NodeStatusSummary[] = useMemo(() => {
+    return visionNodes.map((n: VisionNodeStatus) => {
+      const status = (leaf: string) => joinChannel(n.statusPrefix, leaf);
+      const freshness = summarizeFreshness(source, present, [
+        status('healthy'), status('frames_processed_count'), status('frame_period_us')
+      ]);
+      const periodUs = readNum(status('frame_period_us'));
+      const latencyUs = readNum(status('last_latency_us'));
+      const alerts: string[] = [];
+      if (readBool(status('alert_warning_stale_timestamps')) === true) {
+        alerts.push('stale timestamps');
+      }
+      if (readBool(status('alert_error_empty_device')) === true) {
+        alerts.push('empty camera device');
+      }
+      if (readBool(status('alert_error_worker_stalled')) === true) {
+        alerts.push('worker stalled');
+      }
+      return {
+        owner: n.owner,
+        statusPrefix: n.statusPrefix,
+        cameraCount: n.cameraCount,
+        freshness,
+        healthy: readBool(status('healthy')),
+        fps: fpsFromPeriod(periodUs),
+        latencyMs: latencyUs === null ? null : latencyUs / 1000,
+        visibleTags: readNum(status('visible_tag_count')),
+        processed: readNum(status('frames_processed_count')),
+        droppedDelta: counterDelta(col(status('frames_dropped_count'))(drop10)),
+        alerts
+      };
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visionNodes, source, present, ch, drop10, version, playback.cursor_ns, playback.clock_ns]);
+
   const rows: CameraRow[] = useMemo(() => {
     return cameras.map(c => {
-      const state = (n: string) => channel(c.name, `state/${n}`);
-      const status = (n: string) => channel(c.name, `status/${n}`);
+      const state = (leaf: string) => joinChannel(c.statePrefix, leaf);
+      const perCamStatus = (leaf: string) =>
+          c.statusPrefix && c.statusScope === 'camera' ?
+              joinChannel(c.statusPrefix, leaf) : null;
+      const anyStatus = (leaf: string) =>
+          c.statusPrefix ? joinChannel(c.statusPrefix, leaf) : null;
 
-      const read = (name: string): number|null => {
-        const v = ch[name];
-        return v === undefined || !Number.isFinite(v) ? null : v;
-      };
+      const stateFreshness = summarizeFreshness(source, present, [
+        state('sample_time_ns'), state('pose/x_m'), state('valid'), state('tag_count')
+      ]);
+      const statusFreshness = c.statusPrefix ?
+          summarizeFreshness(source, present, [
+            joinChannel(c.statusPrefix, 'healthy'),
+            joinChannel(c.statusPrefix, 'frame_period_us')
+          ]) :
+          {state: 'absent' as const, age_ns: null};
 
-      const periodUs = read(status('frame_period_us'));
-      const latencyUs = read(status('last_latency_us'));
-      const yawStdRad = read(state('yaw_std_rad'));
-      const healthyRaw = ch[status('healthy')];
+      // A camera is stale if either its own state stream or its status stream
+      // is stale. A per-camera status topic (`statusScope === 'camera'`) with
+      // fresh samples is current even before the first pose observation arrives,
+      // while a consolidated camera (`statusScope === 'node'`) still requires
+      // its own state stream before claiming healthy.
+      const freshness: StreamFreshness =
+          stateFreshness.state === 'stale' ? stateFreshness :
+          statusFreshness.state === 'stale' ? statusFreshness :
+          stateFreshness.state === 'current' ? stateFreshness :
+          c.statusScope === 'camera' && statusFreshness.state === 'current' ? statusFreshness :
+          stateFreshness;
 
-      const rate = validObservationRate(
-          col(state('sample_time_ns'))(rate5), col(state('valid'))(rate5));
-      const dropped = counterDelta(col(status('frames_dropped_count'))(drop10));
+      const periodCh = perCamStatus('frame_period_us');
+      const latencyCh = perCamStatus('last_latency_us');
+      const statusTagsCh = perCamStatus('visible_tag_count');
+      const droppedCh = perCamStatus('frames_dropped_count');
+      const healthyCh = anyStatus('healthy');
+
+      const periodUs = periodCh ? readNum(periodCh) : null;
+      const latencyUs = latencyCh ? readNum(latencyCh) : null;
+      const yawStdRad = readNum(state('yaw_std_rad'));
+      const healthy = healthyCh ? readBool(healthyCh) : null;
+      const valid = readBool(state('valid'));
+
+      const sampleCol = col(state('sample_time_ns'))(rate5);
+      const rate = validObservationRate(sampleCol, col(state('valid'))(rate5));
+      const periodFps = fpsFromPeriod(periodUs);
+      const estFps = periodFps === null ? observedFps(sampleCol) : null;
+      const fps = periodFps ?? estFps;
+      const dropped = droppedCh ? counterDelta(col(droppedCh)(drop10)) : null;
+
+      // Per-camera tags: prefer per-camera status/visible_tag_count when present,
+      // otherwise read per-camera PoseObservation state/tag_count.
+      const visibleTags =
+          (statusTagsCh && present.has(statusTagsCh) ? readNum(statusTagsCh) : null) ??
+          readNum(state('tag_count'));
+
+      // Only show pose when the observation is explicitly valid (valid === 1);
+      // invalid PoseObservations carry zeroed pose fields.
+      const poseX = readNum(state('pose/x_m'));
+      const poseY = readNum(state('pose/y_m'));
+      const poseYawRad = readNum(state('pose/yaw_rad'));
+      const pose = valid === true && poseX !== null && poseY !== null ?
+          {
+            x: poseX,
+            y: poseY,
+            yawDeg: poseYawRad === null ? null : poseYawRad * 180 / Math.PI
+          } :
+          null;
 
       // Disagreement: the camera's latest valid pose, if it is still current,
       // vs the estimator pose at the cursor.
       let disagreement: number|null = null;
-      const estX = estimator ? read(channel(estimator.name, 'state/pose/x_m')) : null;
-      const estY = estimator ? read(channel(estimator.name, 'state/pose/y_m')) : null;
+      const estX = estimator ? readNum(`${estimator.name}/state/pose/x_m`) : null;
+      const estY = estimator ? readNum(`${estimator.name}/state/pose/y_m`) : null;
       if (estX !== null && estY !== null) {
         const cam: Planar|null = latestValidPose(
             detail30.times,
@@ -187,33 +403,53 @@ function VisionPanel() {
         }
       }
 
+      const rawStdX = readNum(state('x_std_m'));
+      const rawStdY = readNum(state('y_std_m'));
+      const rawStdYawDeg = yawStdRad === null ? null : yawStdRad * 180 / Math.PI;
+      const zeroedInvalidStd =
+          valid === false &&
+          (rawStdX === null || rawStdX === 0) &&
+          (rawStdY === null || rawStdY === 0) &&
+          (rawStdYawDeg === null || rawStdYawDeg === 0);
+
       return {
+        id: c.id,
         name: c.name,
-        healthy: healthyRaw === undefined || !Number.isFinite(healthyRaw) ? null : healthyRaw !== 0,
-        fps: fpsFromPeriod(periodUs),
+        statePrefix: c.statePrefix,
+        statusScope: c.statusScope,
+        freshness,
+        healthy,
+        valid,
+        pose,
+        fps,
+        fpsEstimated: periodFps === null && estFps !== null,
         latencyMs: latencyUs === null ? null : latencyUs / 1000,
-        visibleTags: read(status('visible_tag_count')),
+        visibleTags,
         validRate: rate,
         droppedDelta: dropped,
-        stdX: read(state('x_std_m')),
-        stdY: read(state('y_std_m')),
-        stdYawDeg: yawStdRad === null ? null : yawStdRad * 180 / Math.PI,
+        stdX: zeroedInvalidStd ? null : rawStdX,
+        stdY: zeroedInvalidStd ? null : rawStdY,
+        stdYawDeg: zeroedInvalidStd ? null : rawStdYawDeg,
         disagreement
       };
     });
-  }, [cameras, ch, estimator, rate5, drop10, detail30]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cameras, source, present, ch, estimator, rate5, drop10, detail30, version, playback.cursor_ns, playback.clock_ns]);
 
   // Estimator summary: accepted/rejected deltas over the last 10 s.
   const estAccepted = estimator ?
-      counterDelta(col(channel(estimator.name, 'state/observation_accepted_count'))(est10)) :
+      counterDelta(col(`${estimator.name}/state/observation_accepted_count`)(est10)) :
       null;
   const estRejected = estimator ?
-      counterDelta(col(channel(estimator.name, 'state/observation_rejected_count'))(est10)) :
+      counterDelta(col(`${estimator.name}/state/observation_rejected_count`)(est10)) :
       null;
   const estPct = acceptancePct(estAccepted, estRejected);
-  const estValidRaw = estimator ? ch[channel(estimator.name, 'state/valid')] : undefined;
-  const estValid =
-      estValidRaw === undefined || !Number.isFinite(estValidRaw) ? null : estValidRaw !== 0;
+  const estValid = estimator ? readBool(`${estimator.name}/state/valid`) : null;
+  const estFreshness = estimator ?
+      summarizeFreshness(source, present, [
+        `${estimator.name}/state/valid`, `${estimator.name}/state/pose/x_m`
+      ]) :
+      {state: 'absent' as const, age_ns: null};
 
   // Chart lines: per camera, x/y observation error against the reference
   // (x solid, y dashed), sharing each camera's observation times.
@@ -226,9 +462,11 @@ function VisionPanel() {
       const d = detail30;
       const color = palette[i % palette.length];
       const points = observationErrors(
-          d.times, col(channel(c.name, 'state/pose/x_m'))(d),
-          col(channel(c.name, 'state/pose/y_m'))(d),
-          col(channel(c.name, 'state/valid'))(d), rX, rY, ref30.times);
+          d.times,
+          col(joinChannel(c.statePrefix, 'pose/x_m'))(d),
+          col(joinChannel(c.statePrefix, 'pose/y_m'))(d),
+          col(joinChannel(c.statePrefix, 'valid'))(d),
+          rX, rY, ref30.times);
       const times: number[] = [], xs: number[] = [], ys: number[] = [];
       for (const p of points) {
         times.push(p.t);
@@ -241,20 +479,34 @@ function VisionPanel() {
     return out;
   }, [cameras, refX, refY, ref30, detail30]);
 
-  // Detail sparklines for the open camera (fps, latency, visible tags).
-  const openCamera = open ? cameras.find(c => c.name === open) : undefined;
+  // Detail sparklines for the open camera (per-camera fps/latency when
+  // available, plus tags and valid observation history).
+  const openCamera = open ? cameras.find(c => c.id === open) : undefined;
   const openSpark = useMemo(() => {
     if (!openCamera) return null;
     const d = detail30;
-    const period = col(channel(openCamera.name, 'status/frame_period_us'))(d);
-    const latency = col(channel(openCamera.name, 'status/last_latency_us'))(d);
-    const tags = col(channel(openCamera.name, 'status/visible_tag_count'))(d);
+    const hasPerCamStatus =
+        openCamera.statusPrefix !== null && openCamera.statusScope === 'camera';
+    const period = hasPerCamStatus ?
+        col(joinChannel(openCamera.statusPrefix!, 'frame_period_us'))(d) :
+        new Float64Array(0);
+    const latency = hasPerCamStatus ?
+        col(joinChannel(openCamera.statusPrefix!, 'last_latency_us'))(d) :
+        new Float64Array(0);
+    const statusTagsName = hasPerCamStatus ?
+        joinChannel(openCamera.statusPrefix!, 'visible_tag_count') : null;
+    const tags = statusTagsName && present.has(statusTagsName) ?
+        col(statusTagsName)(d) :
+        col(joinChannel(openCamera.statePrefix, 'tag_count'))(d);
+    const valid = col(joinChannel(openCamera.statePrefix, 'valid'))(d);
     return {
+      hasPerCamStatus,
       fps: fpsSeries(period),
       latencyMs: mapSeries(latency, v => v / 1000),
-      tags
+      tags,
+      valid
     };
-  }, [openCamera, detail30]);
+  }, [openCamera, detail30, present]);
 
   const stdOf = (row: CameraRow): ReactNode => {
     if (row.stdX === null && row.stdY === null && row.stdYawDeg === null)
@@ -262,14 +514,69 @@ function VisionPanel() {
     return <>{fmt(row.stdX, 3)} / {fmt(row.stdY, 3)} m · {fmt(row.stdYawDeg, 1, '°')}</>;
   };
 
-  const healthOf = (row: CameraRow): ReactNode => {
-    if (row.healthy === null) return <Badge>unknown</Badge>;
-    return row.healthy ?
-        <Badge tone="healthy">HEALTHY</Badge> :
-        <Badge tone="unhealthy">UNHEALTHY</Badge>;
+  const estStateBadge = (): ReactNode => {
+    if (estFreshness.state === 'waiting') return <Badge>WAITING</Badge>;
+    if (estFreshness.state === 'stale') {
+      return <span className="vision-stale-badge"
+                   title={`Stale · ${formatFreshnessAge(estFreshness.age_ns)}`}>
+        <Badge tone="unhealthy">STALE</Badge>
+        <span className="vision-stale-age">{formatFreshnessAge(estFreshness.age_ns)}</span>
+      </span>;
+    }
+    if (estValid === null) return <Badge>unknown</Badge>;
+    return estValid ?
+        <Badge tone="healthy">VALID</Badge> :
+        <Badge tone="unhealthy">INVALID</Badge>;
   };
 
+  const showPerCamStatusCols = useMemo(
+      () => cameras.some(c => c.statusScope === 'camera'),
+      [cameras]);
+  const columnCount = showPerCamStatusCols ? 10 : 8;
+
   return <div className="vision">
+    {nodeSummaries.map(node =>
+      <section className="panel-card vision-node-card" key={node.owner}>
+        <div className="panel-heading">
+          <h2>Vision server</h2>
+          <span>{node.statusPrefix.toUpperCase()} · {node.cameraCount} {node.cameraCount === 1 ? 'CAMERA' : 'CAMERAS'}</span>
+        </div>
+        <FreshnessNotice prefix={`${node.statusPrefix}/`}/>
+        <dl className="vision-node-stats">
+          <div>
+            <dt>Health</dt>
+            <dd><HealthBadge freshness={node.freshness} healthy={node.healthy}/></dd>
+          </div>
+          <div>
+            <dt>FPS</dt>
+            <dd><Cell value={node.fps}>{fmt(node.fps, 1, ' Hz')}</Cell></dd>
+          </div>
+          <div>
+            <dt>Max latency</dt>
+            <dd><Cell value={node.latencyMs}>{fmt(node.latencyMs, 1, ' ms')}</Cell></dd>
+          </div>
+          <div>
+            <dt>Visible tags</dt>
+            <dd><Cell value={node.visibleTags}>{node.visibleTags === null ? null : integer(node.visibleTags)}</Cell></dd>
+          </div>
+          <div>
+            <dt>Dropped (10 s)</dt>
+            <dd className={node.droppedDelta !== null && node.droppedDelta > 0 ? 'text-warn' : undefined}>
+              <Cell value={node.droppedDelta}>{node.droppedDelta === null ? null : integer(node.droppedDelta)}</Cell>
+            </dd>
+          </div>
+          {node.processed !== null &&
+            <div>
+              <dt>Processed</dt>
+              <dd>{integer(node.processed)}</dd>
+            </div>}
+        </dl>
+        {node.alerts.length > 0 &&
+          <div className="vision-node-alerts text-warn" role="status">
+            Active alerts: {node.alerts.join(' · ')}
+          </div>}
+      </section>)}
+
     <section className="panel-card">
       <div className="panel-heading">
         <h2>Cameras</h2>
@@ -282,24 +589,27 @@ function VisionPanel() {
                  <tr>
                    <th>Camera</th>
                    <th>Health</th>
+                   <th className="right">Pose (m)</th>
                    <th className="right">FPS</th>
-                   <th className="right">Latency (ms)</th>
+                   {showPerCamStatusCols && <th className="right">Latency (ms)</th>}
                    <th className="right">Tags</th>
                    <th className="right">Valid (5 s)</th>
-                   <th className="right">Dropped (10 s)</th>
+                   {showPerCamStatusCols && <th className="right">Dropped (10 s)</th>}
                    <th className="right">Std dev</th>
                    <th className="right">Disagreement (m)</th>
                  </tr>
                </thead>
                <tbody>
-                 {rows.map(row => <VisionRow key={row.name} row={row}
-                                             open={open === row.name}
+                 {rows.map(row => <VisionRow key={row.id} row={row}
+                                             open={open === row.id}
                                              onToggle={() => setOpen(
-                                                 open === row.name ? null :
-                                                                    row.name)}
-                                             health={healthOf(row)}
+                                                 open === row.id ? null :
+                                                                   row.id)}
+                                             health={<HealthBadge freshness={row.freshness} healthy={row.healthy}/>}
                                              std={stdOf(row)}
-                                             spark={open === row.name ? openSpark : null}/>)}
+                                             showPerCamStatusCols={showPerCamStatusCols}
+                                             columnCount={columnCount}
+                                             spark={open === row.id ? openSpark : null}/>)}
                </tbody>
              </table>
            </div> :
@@ -319,11 +629,7 @@ function VisionPanel() {
              <dl className="stat-list">
                <div>
                  <dt>State</dt>
-                 <dd>{estValid === null ?
-                          <Badge>unknown</Badge> :
-                          estValid ?
-                          <Badge tone="healthy">VALID</Badge> :
-                          <Badge tone="unhealthy">INVALID</Badge>}</dd>
+                 <dd>{estStateBadge()}</dd>
                </div>
                <div>
                  <dt>Accepted (10 s)</dt>
@@ -364,41 +670,78 @@ function VisionPanel() {
 
 // One camera row plus, when open, an inline detail row of sparklines.
 function VisionRow(
-    {row, open, onToggle, health, std, spark}: {
+    {row, open, onToggle, health, std, showPerCamStatusCols, columnCount, spark}: {
       row: CameraRow;
       open: boolean;
       onToggle: () => void;
       health: ReactNode;
       std: ReactNode;
-      spark: {fps: Float64Array; latencyMs: Float64Array; tags: Float64Array}|null;
+      showPerCamStatusCols: boolean;
+      columnCount: number;
+      spark: {
+        hasPerCamStatus: boolean;
+        fps: Float64Array;
+        latencyMs: Float64Array;
+        tags: Float64Array;
+        valid: Float64Array;
+      }|null;
     }) {
+  const poseText = row.pose ?
+      `${row.pose.x.toFixed(2)}, ${row.pose.y.toFixed(2)}` : null;
+  const poseTitle = row.pose ?
+      `x=${row.pose.x.toFixed(3)} m, y=${row.pose.y.toFixed(3)} m` +
+          (row.pose.yawDeg === null ? '' : `, yaw=${row.pose.yawDeg.toFixed(1)}°`) :
+      undefined;
   return <>
     <tr className={'clickable' + (open ? ' open' : '')} onClick={onToggle}>
-      <td>{row.name}</td>
+      <td>
+        <span className="vision-cam-name">{row.name}</span>
+      </td>
       <td>{health}</td>
-      <td className="right"><Cell value={row.fps}>{fmt(row.fps, 1)}</Cell></td>
-      <td className="right"><Cell value={row.latencyMs}>{fmt(row.latencyMs, 1)}</Cell></td>
-      <td className="right"><Cell value={row.visibleTags}>{row.visibleTags}</Cell></td>
+      <td className="right" title={poseTitle}>
+        <Cell value={poseText}>{poseText}</Cell>
+      </td>
+      <td className="right" title={row.fpsEstimated ? 'Observed from sample_time_ns transitions' : undefined}>
+        <Cell value={row.fps}>{fmt(row.fps, 1)}</Cell>
+      </td>
+      {showPerCamStatusCols &&
+        <td className="right"><Cell value={row.latencyMs}>{fmt(row.latencyMs, 1)}</Cell></td>}
+      <td className="right"><Cell value={row.visibleTags}>{row.visibleTags === null ? null : integer(row.visibleTags)}</Cell></td>
       <td className="right"><Cell value={row.validRate}>{fmt(row.validRate === null ? null : row.validRate * 100, 0, '%')}</Cell></td>
-      <td className="right"><Cell value={row.droppedDelta}>{row.droppedDelta === null ? null : integer(row.droppedDelta)}</Cell></td>
+      {showPerCamStatusCols &&
+        <td className="right"><Cell value={row.droppedDelta}>{row.droppedDelta === null ? null : integer(row.droppedDelta)}</Cell></td>}
       <td className="right">{std}</td>
       <td className="right"><Cell value={row.disagreement}>{fmt(row.disagreement, 3)}</Cell></td>
     </tr>
     {open && spark &&
      <tr className="detail">
-       <td colSpan={9}>
+       <td colSpan={columnCount}>
+         <div className="vision-detail-meta">
+           <code>/{row.statePrefix}</code>
+           {row.pose &&
+             <span>
+               pose {row.pose.x.toFixed(3)}, {row.pose.y.toFixed(3)} m
+               {row.pose.yawDeg !== null ? ` · yaw ${row.pose.yawDeg.toFixed(1)}°` : ''}
+             </span>}
+         </div>
          <div className="spark-row">
-           <span className="spark">
-             <b>fps</b>
-             <Sparkline values={spark.fps} stroke="#48e1cf"/>
-           </span>
-           <span className="spark">
-             <b>latency (ms)</b>
-             <Sparkline values={spark.latencyMs} stroke="#ffbd69"/>
-           </span>
+           {spark.hasPerCamStatus && <>
+             <span className="spark">
+               <b>fps</b>
+               <Sparkline values={spark.fps} stroke="#48e1cf"/>
+             </span>
+             <span className="spark">
+               <b>latency (ms)</b>
+               <Sparkline values={spark.latencyMs} stroke="#ffbd69"/>
+             </span>
+           </>}
            <span className="spark">
              <b>visible tags</b>
              <Sparkline values={spark.tags} stroke="#b59bff"/>
+           </span>
+           <span className="spark">
+             <b>valid (0/1)</b>
+             <Sparkline values={spark.valid} stroke="#48e1cf"/>
            </span>
          </div>
        </td>

@@ -1,0 +1,90 @@
+/* Robot status strip additions (Tickets #1, #2, #7).
+ * Keeps src/style.css untouched while giving the status strip tabular numbers,
+ * a single calm waiting state on startup, condition-first hierarchy, and
+ * right-aligned diagnostics that only surface when degraded. */
+
+.status-strip {
+  font-variant-numeric: tabular-nums;
+}
+
+.status-strip .status-item b {
+  font-variant-numeric: tabular-nums;
+}
+
+.status-strip .status-waiting {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-3);
+  font-size: 11px;
+}
+
+.status-strip .status-waiting-tag {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.8px;
+  text-transform: uppercase;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-2);
+  color: var(--text-2);
+  background: var(--surface-2);
+}
+
+.status-strip .status-waiting-tag.tone-demo {
+  border-color: var(--info);
+  color: var(--info);
+}
+
+.status-strip .status-waiting-tag.tone-warn {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+.status-strip .status-waiting-tag.tone-error {
+  border-color: var(--error);
+  color: var(--error);
+}
+
+.status-strip .status-item.error b {
+  color: var(--error);
+}
+
+.status-strip .status-item.diag {
+  margin-left: auto;
+}
+
+.status-strip .status-diag-details {
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.status-strip .status-diag-details summary {
+  cursor: pointer;
+  list-style: none;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.6px;
+  text-transform: uppercase;
+  color: var(--muted);
+  padding: 2px 6px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+}
+
+.status-strip .status-diag-details summary::-webkit-details-marker {
+  display: none;
+}
+
+.status-strip .status-diag-details[open] {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.status-strip .status-diag-body {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-3);
+}

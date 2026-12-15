@@ -10,13 +10,13 @@
 import {useCallback, useMemo, useSyncExternalStore} from 'react';
 
 import type {Pose, Snapshot} from '../core';
-import type {AlertLatch} from './alerts';
+import {activeAlerts, type ActiveAlert, type AlertLatch} from './alerts';
 import type {RecordedSource} from './recorded';
 import type {DataSource, SourceKind} from './source';
 import {useStudio} from './studio';
 import type {RobotStatus} from './robot';
 import {robotStatus} from './robot';
-import {readingClock, sampleStale} from './freshness';
+import {readingClock, sampleStale, STALE_AFTER_NS} from './freshness';
 import type {SessionManifest} from './manifest';
 import type {PiecesSnapshot} from './pieces';
 import type {SimSceneState} from './sim_scene';
@@ -38,6 +38,152 @@ export function useSource(): DataSource {
 
 export function useSourceKind(): SourceKind {
   return useSource().kind;
+}
+
+// Shared source/connection/playback presentation contract (Ticket #1) so
+// Header, Shell, Timeline, RecordedTransport, StatusStrip, Robot, and Events
+// derive unambiguous source and transport capabilities from one source of truth.
+export type SourceBadgeKind =
+  | 'disconnected'  // connection === 'idle'
+  | 'connecting'    // connection === 'connecting' && !hasData
+  | 'error'         // connection === 'error' && !hasData && sourceKind === 'live'
+  | 'lost'          // (connection === 'connecting' | 'error') && hasData && sourceKind === 'live'
+  | 'demo'          // connection === 'demo'
+  | 'live'          // connection === 'live'
+  | 'replay'        // connection === 'replay' && sourceKind === 'live' (imported .tlog)
+  | 'recorded';     // sourceKind === 'recorded'
+
+export type SourceTone = 'idle' | 'live' | 'demo' | 'recorded' | 'warn' | 'error';
+
+export type SourceState = {
+  kind: SourceBadgeKind;
+  sourceLabel: string;
+  playbackLabel: string;
+  tone: SourceTone;
+  detail: string;           // playback.status
+  hasData: boolean;         // playback.bounds !== null
+  isLive: boolean;          // kind === 'live'
+  isLiveActive: boolean;    // kind === 'live' && hasData && playback.mode === 'LIVE_STREAMING'
+  isSimulated: boolean;     // kind === 'demo'
+  isDisconnected: boolean;  // kind === 'disconnected' || kind === 'connecting' || kind === 'error'
+  isLost: boolean;          // kind === 'lost'
+  isError: boolean;         // playback.connection === 'error'
+  isPlaying: boolean;       // hasData && (isLiveActive || playback.mode === 'REPLAY_PLAYING' || (kind === 'demo' && playback.mode === 'LIVE_STREAMING'))
+  canPlayPause: boolean;    // hasData
+  canStep: boolean;         // hasData
+  canSeek: boolean;         // hasData
+  canGoLive: boolean;       // kind === 'live'
+  canFollowDemo: boolean;   // kind === 'demo' && hasData && playback.mode !== 'LIVE_STREAMING'
+  canExport: boolean;       // hasData && sourceKind !== 'recorded'
+};
+
+export function deriveSourceState(
+    playback: PlaybackState, sourceKind: SourceKind): SourceState {
+  const hasData = playback.bounds !== null;
+  let kind: SourceBadgeKind;
+  let sourceLabel: string;
+  let playbackLabel: string;
+  let tone: SourceTone;
+
+  if (sourceKind === 'recorded') {
+    kind = 'recorded';
+    sourceLabel = 'Recorded';
+    tone = playback.connection === 'error' ? 'error' : 'recorded';
+    playbackLabel = !hasData ? 'Recorded · Empty' :
+        playback.mode === 'REPLAY_PLAYING' ? 'Recorded · Replaying' : 'Recorded · Paused';
+  } else if (playback.connection === 'idle') {
+    kind = 'disconnected';
+    sourceLabel = 'Disconnected';
+    tone = 'idle';
+    playbackLabel = 'Disconnected';
+  } else if (playback.connection === 'connecting') {
+    if (hasData) {
+      kind = 'lost';
+      sourceLabel = 'Lost connection';
+      tone = 'warn';
+      playbackLabel = playback.mode === 'REPLAY_PLAYING' ?
+          'Lost connection · Replaying' : 'Lost connection · Paused';
+    } else {
+      kind = 'connecting';
+      sourceLabel = 'Connecting';
+      tone = 'warn';
+      playbackLabel = 'Connecting';
+    }
+  } else if (playback.connection === 'error') {
+    if (hasData) {
+      kind = 'lost';
+      sourceLabel = 'Lost connection';
+      tone = 'error';
+      playbackLabel = playback.mode === 'REPLAY_PLAYING' ?
+          'Lost connection · Replaying' : 'Lost connection · Paused';
+    } else {
+      kind = 'error';
+      sourceLabel = 'Connection error';
+      tone = 'error';
+      playbackLabel = 'Connection error';
+    }
+  } else if (playback.connection === 'demo') {
+    kind = 'demo';
+    sourceLabel = 'Simulated demo';
+    tone = 'demo';
+    playbackLabel = !hasData ? 'Simulated demo · Starting' :
+        playback.mode === 'LIVE_STREAMING' ? 'Simulated demo' :
+        playback.mode === 'REPLAY_PLAYING' ? 'Simulated demo · Replaying' :
+        'Simulated demo · Paused';
+  } else if (playback.connection === 'replay') {
+    kind = 'replay';
+    sourceLabel = 'Imported log';
+    tone = 'recorded';
+    playbackLabel = !hasData ? 'Imported log · Empty' :
+        playback.mode === 'REPLAY_PLAYING' ? 'Replay · Replaying' : 'Replay · Paused';
+  } else {
+    kind = 'live';
+    sourceLabel = 'Live';
+    tone = 'live';
+    playbackLabel = !hasData ? 'Waiting for data' :
+        playback.mode === 'LIVE_STREAMING' ? 'Live' :
+        playback.mode === 'REPLAY_PLAYING' ? 'Replaying' : 'Paused';
+  }
+
+  const isLive = kind === 'live';
+  const isLiveActive = isLive && hasData && playback.mode === 'LIVE_STREAMING';
+  const isSimulated = kind === 'demo';
+  const isDisconnected =
+      kind === 'disconnected' || kind === 'connecting' || kind === 'error';
+  const isLost = kind === 'lost';
+  const isError = playback.connection === 'error';
+  const isPlaying = hasData && (
+      isLiveActive ||
+      playback.mode === 'REPLAY_PLAYING' ||
+      (isSimulated && playback.mode === 'LIVE_STREAMING'));
+
+  return {
+    kind,
+    sourceLabel,
+    playbackLabel,
+    tone,
+    detail: playback.status,
+    hasData,
+    isLive,
+    isLiveActive,
+    isSimulated,
+    isDisconnected,
+    isLost,
+    isError,
+    isPlaying,
+    canPlayPause: hasData,
+    canStep: hasData,
+    canSeek: hasData,
+    canGoLive: isLive,
+    canFollowDemo: isSimulated && hasData && playback.mode !== 'LIVE_STREAMING',
+    canExport: hasData && sourceKind !== 'recorded'
+  };
+}
+
+export function useSourceState(): SourceState {
+  const playback = usePlayback();
+  const sourceKind = useSourceKind();
+  return useMemo(() => deriveSourceState(playback, sourceKind), [playback, sourceKind]);
 }
 
 export function useRecorded(): RecordedSource|null {
@@ -115,14 +261,76 @@ export function useChannelValue(name: string): number|undefined {
       () => studio.source.channelValue(name));
 }
 
+// Four-state telemetry freshness model (REQ-OPS-23, Ticket #2):
+//   - waiting: never received (no dictionary yet, or declared in dictionary with no sample at/before cursor)
+//   - absent:  dictionary is present, channel is not declared in it, and no sample exists
+//   - current: sample exists and is younger than STALE_AFTER_NS against the session clock
+//   - stale:   sample exists and is at least STALE_AFTER_NS old, or session clock is unknown (fail-closed)
+export type ChannelFreshnessState = 'waiting' | 'absent' | 'current' | 'stale';
+
+export type ChannelFreshness = {
+  state: ChannelFreshnessState;
+  sample_ns: string | null;
+  // Age in nanoseconds when both sample_ns and readingClock are known; null when
+  // no sample exists or when the session clock is unknown (stale with unknown age).
+  age_ns: bigint | null;
+};
+
+export function channelFreshness(source: DataSource, name: string): ChannelFreshness {
+  const dict = source.dictionary();
+  if (!name) {
+    return {
+      state: dict.length === 0 ? 'waiting' : 'absent',
+      sample_ns: null,
+      age_ns: null
+    };
+  }
+  const sample = source.channelSample(name, source.playback.cursor_ns);
+  if (sample === null) {
+    if (dict.length === 0 || source.channelInfo(name) !== undefined) {
+      return {state: 'waiting', sample_ns: null, age_ns: null};
+    }
+    return {state: 'absent', sample_ns: null, age_ns: null};
+  }
+  const clock = readingClock(source.playback);
+  if (clock === null) {
+    return {state: 'stale', sample_ns: sample.timestamp_ns, age_ns: null};
+  }
+  const age = BigInt(clock) - BigInt(sample.timestamp_ns);
+  const clampedAge = age < 0n ? 0n : age;
+  return {
+    state: sampleStale(sample.timestamp_ns, clock) || age >= STALE_AFTER_NS ? 'stale' : 'current',
+    sample_ns: sample.timestamp_ns,
+    age_ns: clampedAge
+  };
+}
+
+export function useChannelFreshness(name: string): ChannelFreshness {
+  const studio = useStudio();
+  // Only include age_ns in the subscription key when stale so current channels
+  // do not re-render on every 30 Hz session-clock tick.
+  const readKey = () => {
+    const f = channelFreshness(studio.source, name);
+    if (f.state !== 'stale') return f.state;
+    return `stale|${f.sample_ns ?? ''}|${f.age_ns === null ? '' : f.age_ns.toString()}`;
+  };
+  const key = useSyncExternalStore(studio.subscribe, readKey, readKey);
+  return useMemo(() => {
+    if (!key.startsWith('stale|')) {
+      return {state: key as ChannelFreshnessState, sample_ns: null, age_ns: null};
+    }
+    const [, sample_ns, age] = key.split('|');
+    return {
+      state: 'stale',
+      sample_ns: sample_ns || null,
+      age_ns: age === '' ? null : BigInt(age)
+    };
+  }, [key]);
+}
+
 export function useChannelStale(name: string): boolean {
   const studio = useStudio();
-  const read = () => {
-    const source = studio.source;
-    return sampleStale(
-        source.channelSample(name, source.playback.cursor_ns)?.timestamp_ns ?? null,
-        readingClock(source.playback));
-  };
+  const read = () => channelFreshness(studio.source, name).state === 'stale';
   return useSyncExternalStore(studio.subscribe, read, read);
 }
 
@@ -158,6 +366,89 @@ export function useAlertLatch(): AlertLatch|null {
   return useSyncExternalStore(
       studio.subscribe, () => studio.source.alertLatch(),
       () => studio.source.alertLatch());
+}
+
+// Fail-closed alert availability derived from dictionary + per-channel
+// freshness (Ticket #2, REQ-OPS-23, REQ-OPS-37): never claim "0 active alerts"
+// when alert channels are absent from the dictionary, never received, or stale.
+export type AlertAvailability = 'waiting' | 'absent' | 'current' | 'stale';
+
+export type AlertSummary = {
+  availability: AlertAvailability;
+  active: ActiveAlert[];
+  declaredCount: number;
+  currentCount: number;
+  waitingCount: number;
+  staleCount: number;
+  maxStaleAge_ns: bigint | null;
+};
+
+export function deriveAlertStatus(
+    source: DataSource,
+    snapshot: Snapshot|null,
+    dictionary: readonly ChannelInfo[]): AlertSummary {
+  const names = new Set<string>();
+  for (const ch of dictionary) {
+    if (ch.alert) names.add(ch.name);
+  }
+  if (snapshot?.alerts) {
+    for (const [name, level] of Object.entries(snapshot.alerts)) {
+      if (level) names.add(name);
+    }
+  }
+  const active = activeAlerts(snapshot);
+  if (names.size === 0) {
+    return {
+      availability: dictionary.length === 0 && snapshot === null ? 'waiting' : 'absent',
+      active,
+      declaredCount: 0,
+      currentCount: 0,
+      waitingCount: 0,
+      staleCount: 0,
+      maxStaleAge_ns: null
+    };
+  }
+  let currentCount = 0;
+  let waitingCount = 0;
+  let staleCount = 0;
+  let maxStaleAge_ns: bigint | null = null;
+  for (const name of names) {
+    const f = channelFreshness(source, name);
+    if (f.state === 'current') {
+      currentCount++;
+    } else if (f.state === 'stale') {
+      staleCount++;
+      if (f.age_ns !== null && (maxStaleAge_ns === null || f.age_ns > maxStaleAge_ns)) {
+        maxStaleAge_ns = f.age_ns;
+      }
+    } else {
+      waitingCount++;
+    }
+  }
+  const availability: AlertAvailability =
+      staleCount > 0 ? 'stale' :
+      currentCount === 0 ? 'waiting' :
+      'current';
+  return {
+    availability,
+    active,
+    declaredCount: names.size,
+    currentCount,
+    waitingCount,
+    staleCount,
+    maxStaleAge_ns
+  };
+}
+
+export function useAlertStatus(): AlertSummary {
+  const source = useSource();
+  const snapshot = useSnapshot();
+  const dictionary = useDictionary();
+  const playback = usePlayback();
+  const version = useSourceVersion();
+  return useMemo(
+      () => deriveAlertStatus(source, snapshot, dictionary),
+      [source, snapshot, dictionary, playback.clock_ns, playback.cursor_ns, version]);
 }
 
 export function useManifest(): {manifest: SessionManifest|null; error: string} {

@@ -2,14 +2,24 @@
 // read off the data. Filterable by severity, category and text; pinned to the
 // newest event while `follow` is on; click a row to seek playback there.
 //
-// The list is virtualized (fixed row height, a window of rows around the
-// scroll position), so a retained history of thousands of events stays smooth.
-// All browser access -- scroll, resize -- happens in handlers and effects, so
-// react-dom/server renders the list in tests.
+// Compact chrome keeps search and active-filter summary in a single toolbar
+// row with detailed severity/category chips inside an expandable drawer, so
+// default desktop layouts fit >= 3 complete event rows without scrolling
+// (Tickets #1, #8). Automatic scrolling is labelled "Follow newest" rather
+// than claiming a live connection, and manual scroll positions are anchored
+// when new events arrive.
 
 import {useEffect, useMemo, useRef, useState} from 'react';
 
-import {useActions, useEvents, usePlayback, useSourceKind} from '../../data/hooks';
+import {
+  deriveSourceState,
+  useActions,
+  useEvents,
+  usePlayback,
+  useSourceKind,
+  useSourceState,
+  type SourceState
+} from '../../data/hooks';
 import type {
   EventCategory,
   PlaybackState,
@@ -21,7 +31,13 @@ import {type PlotChannelStatus, usePanelNavigation} from '../../layout/navigatio
 import {timestamp} from '../../ui/formatters';
 import {EmptyState} from '../../ui/primitives';
 import type {PanelDefinition, PanelProps} from '../types';
-import {CATEGORIES, SEVERITIES, filterEvents, formatRelative} from './filter';
+import {
+  CATEGORIES,
+  SEVERITIES,
+  filterEvents,
+  formatRelative,
+  summarizeEventFilters
+} from './filter';
 import './events.css';
 
 export type EventsConfig = {
@@ -126,6 +142,7 @@ export type EventsPanelViewProps = PanelProps<EventsConfig> & {
   playback: PlaybackState;
   actions: StudioActions;
   recorded: boolean;
+  sourceState?: SourceState;
   plottedChannels?: ReadonlySet<string>;
   onPlotChannel?: (channel: string) => PlotChannelStatus|void;
   hooks?: EventsPanelHooks;
@@ -134,10 +151,12 @@ export type EventsPanelViewProps = PanelProps<EventsConfig> & {
 export function EventsPanelView({
   config,
   setConfig,
+  instanceId,
   events,
   playback,
   actions,
   recorded,
+  sourceState,
   plottedChannels = EMPTY_PLOTTED,
   onPlotChannel,
   hooks = REACT_HOOKS
@@ -149,9 +168,17 @@ export function EventsPanelView({
     useMemo: useMemoHook
   } = hooks;
 
+  const resolvedSource = useMemoHook(
+      () => sourceState ?? deriveSourceState(playback, recorded ? 'recorded' : 'live'),
+      [sourceState, playback, recorded]);
+
   const filtered = useMemoHook(
       () => filterEvents(events, config),
       [events, config.severities, config.categories, config.text]);
+
+  const filterSummary = useMemoHook(
+      () => summarizeEventFilters(config),
+      [config.severities, config.categories, config.text]);
 
   const counts = useMemoHook(() => {
     const c: Record<Severity, number> = {info: 0, warn: 0, error: 0};
@@ -160,31 +187,50 @@ export function EventsPanelView({
   }, [events]);
 
   const scrollRef = useRefHook<HTMLDivElement>(null);
+  const prevNewestIdRef = useRefHook<string|null>(null);
+  const prevFilterKeyRef = useRefHook<string>('');
   const [start, setStart] = useStateHook(0);
   const [viewport, setViewport] = useStateHook(SSR_VIEWPORT);
   const [plottedFeedback, setPlottedFeedback] = useStateHook<string|null>(null);
+  const [filtersOpen, setFiltersOpen] = useStateHook(false);
 
   const hasList = events.length > 0 && filtered.length > 0;
   const newestId = filtered.length ? filtered[0].id : null;
   const filterKey =
       `${config.severities.join(',')}|${config.categories.join(',')}|${config.text}`;
+  const drawerId = `events-filters-${instanceId}`;
 
-  // Keep the list pinned to the newest row while following.
-  useEffectHook(() => {
-    if (!config.follow) return;
-    const el = scrollRef.current;
-    if (el) el.scrollTop = 0;
-    setStart(0);
-  }, [config.follow, newestId]);
-
-  // Reset the virtual window whenever the list unmounts or the filter criteria
-  // change, so remounting at scrollTop = 0 cannot leave `start` pointing past
-  // the visible viewport.
+  // Pin to the newest row when `follow` is on; when `follow` is off and new
+  // events prepend above the user's manual scroll position, offset scrollTop
+  // so the visible rows stay anchored without jumping.
   useEffectHook(() => {
     const el = scrollRef.current;
-    if (el) el.scrollTop = 0;
-    setStart(0);
-  }, [hasList, filterKey]);
+    const filterChanged = prevFilterKeyRef.current !== filterKey;
+    const prevNewestId = prevNewestIdRef.current;
+    prevNewestIdRef.current = newestId;
+    prevFilterKeyRef.current = filterKey;
+
+    if (!hasList || filterChanged) {
+      if (el) el.scrollTop = 0;
+      setStart(0);
+      return;
+    }
+
+    if (config.follow) {
+      if (el) el.scrollTop = 0;
+      setStart(0);
+      return;
+    }
+
+    if (el && el.scrollTop > 0 && prevNewestId !== null && prevNewestId !== newestId) {
+      const prepended = filtered.findIndex(e => e.id === prevNewestId);
+      if (prepended > 0) {
+        el.scrollTop += prepended * ROW_HEIGHT;
+        const nextStart = Math.max(0, Math.floor(el.scrollTop / ROW_HEIGHT) - OVERSCAN);
+        setStart(prev => (prev === nextStart ? prev : nextStart));
+      }
+    }
+  }, [hasList, filterKey, config.follow, newestId]);
 
   // Measure the scroll viewport whenever the list container mounts (fixed
   // height per row means the window size is all that is needed).
@@ -237,12 +283,27 @@ export function EventsPanelView({
         [...config.categories, category]
   });
 
+  const clearAllFilters = () => setConfig({
+    ...config,
+    severities: [...SEVERITIES],
+    categories: [...CATEGORIES],
+    text: ''
+  });
+
   const plotChannel = (channel: string) => {
     const status = onPlotChannel?.(channel);
     if (status !== 'already_plotted') {
       setPlottedFeedback(channel);
     }
   };
+
+  const noEventsDetail = recorded ?
+      'No events recorded in this session.' :
+      resolvedSource.isDisconnected ?
+          'Connect to a robot bridge, start simulated Demo data, or open a recording.' :
+      resolvedSource.isSimulated ?
+          'Waiting for simulated events.' :
+          'Waiting for incoming events.';
 
   return <div className="events-panel">
     <div className="events-header">
@@ -254,43 +315,86 @@ export function EventsPanelView({
           {severity} {counts[severity]}
         </span>)}
       </div>
-      {recorded ? <span className="text-muted">Recorded timeline</span> :
-        <button className={'follow' + (config.follow ? ' selected' : '')}
-                onClick={() => setConfig({...config, follow: !config.follow})}>
-          Follow live: {config.follow ? 'on' : 'off'}
+      <div className="events-header-actions">
+        {recorded ? <span className="text-muted events-source-note">Recorded timeline</span> :
+          <button type="button"
+                  className={'follow' + (config.follow && resolvedSource.hasData ? ' selected' : '')}
+                  aria-pressed={config.follow}
+                  onClick={() => setConfig({...config, follow: !config.follow})}>
+            Follow newest: {config.follow ? 'on' : 'off'}
+          </button>}
+      </div>
+    </div>
+
+    <div className="events-toolbar">
+      <input className="search" type="search" aria-label="Filter events"
+             placeholder="Search events…"
+             value={config.text}
+             onChange={e => setConfig({...config, text: e.target.value})}/>
+      <button type="button"
+              className={'events-filter-toggle' + (filterSummary.active ? ' active' : '')}
+              aria-expanded={filtersOpen}
+              aria-controls={drawerId}
+              onClick={() => setFiltersOpen(o => !o)}>
+        <span>Filters</span>
+        {filterSummary.active &&
+          <span className="events-filter-summary" title={filterSummary.label}>
+            {filterSummary.label}
+          </span>}
+        <span className="events-filter-caret" aria-hidden="true">
+          {filtersOpen ? '▴' : '▾'}
+        </span>
+      </button>
+      {filterSummary.active &&
+        <button type="button" className="events-clear-btn" onClick={clearAllFilters}>
+          Clear all
         </button>}
     </div>
 
-    <div className="events-filters">
+    {filtersOpen && <div id={drawerId} className="events-filter-drawer">
       <div className="filter-group" role="group" aria-label="Severities">
         <span className="filter-label">Severity</span>
-        {SEVERITIES.map(severity => <button key={severity}
+        {SEVERITIES.map(severity => <button key={severity} type="button"
             className={'chip sev-toggle sev-' + severity +
                 (config.severities.includes(severity) ? ' selected' : '')}
+            aria-pressed={config.severities.includes(severity)}
             onClick={() => toggleSeverity(severity)}>
           {severity}
         </button>)}
       </div>
       <div className="filter-group" role="group" aria-label="Categories">
         <span className="filter-label">Category</span>
-        {CATEGORIES.map(category => <button key={category}
+        {CATEGORIES.map(category => <button key={category} type="button"
             className={'chip' +
                 (config.categories.includes(category) ? ' selected' : '')}
+            aria-pressed={config.categories.includes(category)}
             onClick={() => toggleCategory(category)}>
           {category.replace('_', ' ')}
         </button>)}
       </div>
-      <input className="search" aria-label="Filter events" placeholder="Filter…"
-             value={config.text}
-             onChange={e => setConfig({...config, text: e.target.value})}/>
-    </div>
+      <div className="filter-drawer-footer">
+        <span className="filter-match-count">
+          Showing {filtered.length} of {events.length}
+        </span>
+        <button type="button" className="events-clear-btn"
+                disabled={!filterSummary.active}
+                onClick={clearAllFilters}>
+          Clear all
+        </button>
+      </div>
+    </div>}
 
     {events.length === 0 ? <EmptyState>
-      {recorded ?
-        'No events recorded in this session.' :
-        'No events yet. Connect to a robot bridge, or start demo data to watch the event timeline.'}
+      <strong>No events received</strong>
+      <span className="events-empty-sub">{noEventsDetail}</span>
     </EmptyState> : filtered.length === 0 ? <EmptyState>
-      No events match the current filters.
+      <strong>No matches</strong>
+      <span className="events-empty-sub">
+        None of the {events.length} events match the active filters ({filterSummary.label}).
+      </span>
+      <button type="button" className="events-clear-btn" onClick={clearAllFilters}>
+        Clear all
+      </button>
     </EmptyState> : <div className="events-scroll" ref={scrollRef}
           onScroll={onScroll}>
       <div className="events-spacer" style={{height: filtered.length * ROW_HEIGHT}}>
@@ -315,6 +419,7 @@ function EventsPanel(props: PanelProps<EventsConfig>) {
   const playback = usePlayback();
   const actions = useActions();
   const sourceKind = useSourceKind();
+  const sourceState = useSourceState();
   const navigation = usePanelNavigation();
   return EventsPanelView({
     ...props,
@@ -322,6 +427,7 @@ function EventsPanel(props: PanelProps<EventsConfig>) {
     playback,
     actions,
     recorded: sourceKind === 'recorded',
+    sourceState,
     plottedChannels: navigation.plottedChannels,
     onPlotChannel: navigation.plotChannel
   });

@@ -1,24 +1,25 @@
 // The robot panel: the at-a-glance answer to "what is the robot doing right
-// now". A dense grid of cards over Driver Station, routine and phase, power,
-// link, pose, alerts, the discovered subsystems and cameras, and the recent
-// event feed. It reads only through the data hooks and discovers
-// owners/channels by shape, so it stays robot-agnostic: no robot's node names are hard-coded here.
+// now". Leads with robot condition (Driver Station, Power, Link, Alerts) ahead
+// of secondary context (Routine, Pose, Recent events, Subsystems, Cameras),
+// uses compact rows for missing content, and never reports "0 active alerts"
+// without supporting alert channels (Tickets #2, #7; REQ-OPS-23, REQ-OPS-37).
 
 import {useMemo} from 'react';
 import type {ReactNode} from 'react';
 
 import {channelDisplay, poseError, simTruthPose} from '../../core';
-import {activeAlerts} from '../../data/alerts';
 import {canBusReading, canBusUnread, LINK_AGE_WARN_US} from '../../data/robot';
 import {
   useActions,
   useAlertLatch,
+  useAlertStatus,
   useDictionary,
   useEvents,
   useRecorded,
   useRobotStatus,
   useSeries,
   useSnapshot,
+  useSourceState,
   useSystem
 } from '../../data/hooks';
 import type {DriverStationMode, RobotEvent, Series} from '../../data/types';
@@ -36,7 +37,12 @@ import {EmptyState, StatList} from '../../ui/primitives';
 import {Sparkline} from '../../ui/Sparkline';
 import {ActiveAlertList, LatchedAlertList, latchSpan} from '../../ui/AlertList';
 import type {PanelDefinition} from '../types';
-import {ChannelReading, ChannelStat as Stat, FreshnessNotice} from '../../ui/FreshnessNotice';
+import {
+  ChannelReading,
+  ChannelStat as Stat,
+  formatFreshnessAge,
+  FreshnessNotice
+} from '../../ui/FreshnessNotice';
 import './robot.css';
 
 export type RobotConfig = Record<string, never>;
@@ -166,10 +172,16 @@ export function badgeFor(value: number|undefined, labels: string[]|undefined):
 
 // --- cards ------------------------------------------------------------------
 
-function Card({title, eyebrow, children}: {
-  title: string; eyebrow: string; children: ReactNode;
+function Card({title, eyebrow, compact, highlight, children}: {
+  title: string;
+  eyebrow: string;
+  compact?: boolean;
+  highlight?: 'warn'|'error';
+  children: ReactNode;
 }) {
-  return <section className="panel-card">
+  return <section className={'panel-card robot-card' +
+                             (compact ? ' compact' : '') +
+                             (highlight ? ` highlight-${highlight}` : '')}>
     <div className="panel-card-head"><h2>{title}</h2><span>{eyebrow}</span></div>
     <div className="robot-card-body">{children}</div>
   </section>;
@@ -239,6 +251,8 @@ function RobotPanel() {
   const system = useSystem();
   const recorded = useRecorded();
   const status = useRobotStatus();
+  const sourceState = useSourceState();
+  const alertSummary = useAlertStatus();
   const events = useEvents();
   const actions = useActions();
   const latch = useAlertLatch();
@@ -339,53 +353,77 @@ function RobotPanel() {
       null;
 
   const recent = useMemo(() => events.slice(-8), [events]);
-  const alerts = useMemo(() => activeAlerts(snapshot), [snapshot]);
-  const hasAlertChannels = useMemo(
-      () => dictionary.some(c => c.alert), [dictionary]);
+  const alerts = alertSummary.active;
+
+  // Startup / disconnected with no telemetry, no dictionary, no events, and no
+  // system graph: show one clean waiting message instead of repeated empty
+  // cards or a misleading "0 ACTIVE" alerts header (Ticket #2).
+  if (!sourceState.hasData && dictionary.length === 0 &&
+      events.length === 0 && graph === null) {
+    return <div className="robot-panel">
+      <div className="robot-waiting" role="status" data-freshness="waiting">
+        <span className={`robot-waiting-badge tone-${sourceState.tone}`}>
+          {sourceState.sourceLabel}
+        </span>
+        <h2>Waiting for robot telemetry</h2>
+        <p>
+          Connect to a robot bridge, start simulated Demo data, or open a recorded
+          session to inspect Driver Station state, power, link health, and alerts.
+        </p>
+      </div>
+    </div>;
+  }
+
+  const dsMissing = status.ds.mode === null;
+  const powerMissing = status.power.battery_v === null && status.power.canBuses.length === 0;
+  const linkMissing = status.link.stateAge_us === null && status.link.faultMask === null &&
+      gatewayDeltas.length === 0;
+  const routineMissing = !phaseChannel && !routineChannel;
+  const poseMissing = estimator === null && configuredPose === null;
+
+  // Alert card header and fail-closed state (Ticket #2, REQ-OPS-37).
+  const alertEyebrow =
+      alertSummary.availability === 'absent' ? 'NO ALERT CHANNELS' :
+      alertSummary.availability === 'waiting' ? 'WAITING' :
+      alertSummary.availability === 'stale' ?
+          (alerts.length > 0 ? `${alerts.length} ACTIVE · STALE` : 'STALE') :
+      `${alerts.length} ACTIVE`;
+  const alertHighlight: 'warn'|'error'|undefined =
+      alerts.length > 0 ? 'error' :
+      alertSummary.availability === 'stale' ? 'warn' : undefined;
+  const alertsCompact = alertSummary.availability === 'absent' ||
+      alertSummary.availability === 'waiting';
 
   return <div className="robot-panel">
     <FreshnessNotice/>
     <div className="robot-grid">
-      <Card title="Driver Station" eyebrow="DS">
-        {status.ds.mode === null ?
-             <EmptyState>no Driver Station data</EmptyState> :
+      {/* Condition-first cards (Ticket #7): DS, Power, Link, Alerts lead the panel */}
+      <Card title="Driver Station" eyebrow="DS" compact={dsMissing}>
+        {dsMissing ?
+             <EmptyState>No Driver Station channels in data</EmptyState> :
              <div className="ds-card">
                <ModeBadge mode={status.ds.mode}/>
                <StatList>
-                 <Stat label="Enabled" channel="hw/state/driver_station/enabled" tone={status.ds.enabled ? 'ok' : 'warn'}>
+                 <Stat label="Enabled" channel="hw/state/driver_station/enabled"
+                       tone={status.ds.enabled ? 'ok' : 'warn'}>
                    {status.ds.enabled === null ? '—' : status.ds.enabled ? 'yes' : 'no'}
                  </Stat>
-                 <Stat label="Match time" channel="hw/state/driver_station/match_time_s">{matchTime(status.ds.matchTime_s)}</Stat>
-                 <Stat label="Alliance" channel="hw/state/driver_station/alliance">{status.ds.alliance ?? '—'}</Stat>
-                 <Stat label="FMS" channel="hw/state/driver_station/fms_attached">{status.ds.fms === null ? '—' : status.ds.fms ? 'attached' : 'not attached'}</Stat>
+                 <Stat label="Match time" channel="hw/state/driver_station/match_time_s">
+                   {matchTime(status.ds.matchTime_s)}
+                 </Stat>
+                 <Stat label="Alliance" channel="hw/state/driver_station/alliance">
+                   {status.ds.alliance ?? '—'}
+                 </Stat>
+                 <Stat label="FMS" channel="hw/state/driver_station/fms_attached">
+                   {status.ds.fms === null ? '—' : status.ds.fms ? 'attached' : 'not attached'}
+                 </Stat>
                </StatList>
              </div>}
       </Card>
 
-      <Card title="Routine" eyebrow="PHASE">
-        {!phaseChannel && !routineChannel ?
-             <EmptyState>no routine or phase channel discovered</EmptyState> :
-             <div className="routine-card">
-               {routineChannel && <div className="routine-name">
-                 <ChannelReading channel={routineChannel.name}>{routine || '—'}</ChannelReading>
-                 <span className="routine-hint">selected while disabled, latched at autonomous start</span>
-               </div>}
-               {phaseChannel && <>
-                 <div className="phase-current"><ChannelReading channel={phaseChannel.name}>{phase.current ?? '—'}</ChannelReading></div>
-                 <StatList>
-                   <Stat label="In phase" channel={phaseChannel.name}>{phase.seconds == null || !Number.isFinite(phase.seconds) ? '—' :
-                       phase.seconds < 60 ? `${phase.seconds.toFixed(1)} s` :
-                       phase.seconds < 3600 ? `${(phase.seconds / 60).toFixed(1)} min` :
-                       `${(phase.seconds / 3600).toFixed(1)} h`}</Stat>
-                   <Stat label="Previous">{phase.previous ?? '—'}</Stat>
-                 </StatList>
-               </>}
-             </div>}
-      </Card>
-
-      <Card title="Power" eyebrow="HW/STATUS">
-        {status.power.battery_v === null && status.power.canBuses.length === 0 ?
-             <EmptyState>no power data</EmptyState> :
+      <Card title="Power" eyebrow="HW/STATUS" compact={powerMissing}>
+        {powerMissing ?
+             <EmptyState>No power channels in data</EmptyState> :
              <div className="power-card">
                <div className="battery-row">
                  <span className="battery-v">
@@ -395,7 +433,8 @@ function RobotPanel() {
                  <Sparkline values={batterySeries.values['hw/status/battery_v'] ?? []}/>
                </div>
                <StatList>
-                 <Stat label="Brownout" channel="hw/status/brownout" tone={status.power.brownout ? 'warn' : undefined}>
+                 <Stat label="Brownout" channel="hw/status/brownout"
+                       tone={status.power.brownout ? 'warn' : undefined}>
                    {status.power.brownout === null ? '—' : status.power.brownout ? 'yes' : 'no'}
                  </Stat>
                  {status.power.canBuses.map(bus => {
@@ -413,38 +452,88 @@ function RobotPanel() {
              </div>}
       </Card>
 
-      <Card title="Link" eyebrow="HW/STATUS">
-        {status.link.stateAge_us === null && status.link.faultMask === null ?
-             <EmptyState>no link data</EmptyState> :
-             <StatList>
-               <Stat label="State age" channel="hw/status/state_age_us" tone={
-                   status.link.stateAge_us !== null && status.link.stateAge_us > LINK_AGE_WARN_US ?
-                       'warn' : undefined}>
-                 {status.link.stateAge_us === null ? '—' :
-                     duration(status.link.stateAge_us * 1e3)}
-               </Stat>
-               <Stat label="Config acknowledged" channel="hw/status/configured" tone={status.link.configured === false ? 'warn' : undefined}>
-                 {status.link.configured === null ? '—' : status.link.configured ? 'yes' : 'no'}
-               </Stat>
-               <Stat label="Motor faults" channel="hw/status/motor_fault_mask" tone={status.link.faultMask ? 'warn' : undefined}>
-                 {maskBits(status.link.faultMask) ?? '—'}
-               </Stat>
-               <Stat label="Timed out" channel="hw/status/timed_out_mask" tone={status.link.timedOutMask ? 'warn' : undefined}>
-                 {maskBits(status.link.timedOutMask) ?? '—'}
-               </Stat>
-             </StatList>}
-        <div className="gateway">
-          {gatewayDeltas.map(g =>
-            <div key={g.name} className="gateway-row">
-              <span>{g.label}</span>
-              <code>{g.delta === null ? '—' : g.delta > 0 ? `+${g.delta}` : g.delta}</code>
-            </div>)}
-          {gatewayDeltas.length === 0 && <span className="text-muted">no gateway counters</span>}
-        </div>
+      <Card title="Link" eyebrow="HW/STATUS" compact={linkMissing}>
+        {linkMissing ?
+             <EmptyState>No link channels in data</EmptyState> :
+             <>
+               <StatList>
+                 <Stat label="State age" channel="hw/status/state_age_us" tone={
+                     status.link.stateAge_us !== null && status.link.stateAge_us > LINK_AGE_WARN_US ?
+                         'warn' : undefined}>
+                   {status.link.stateAge_us === null ? '—' :
+                       duration(status.link.stateAge_us * 1e3)}
+                 </Stat>
+                 <Stat label="Config acknowledged" channel="hw/status/configured"
+                       tone={status.link.configured === false ? 'warn' : undefined}>
+                   {status.link.configured === null ? '—' : status.link.configured ? 'yes' : 'no'}
+                 </Stat>
+                 <Stat label="Motor faults" channel="hw/status/motor_fault_mask"
+                       tone={status.link.faultMask ? 'warn' : undefined}>
+                   {maskBits(status.link.faultMask) ?? '—'}
+                 </Stat>
+                 <Stat label="Timed out" channel="hw/status/timed_out_mask"
+                       tone={status.link.timedOutMask ? 'warn' : undefined}>
+                   {maskBits(status.link.timedOutMask) ?? '—'}
+                 </Stat>
+               </StatList>
+               {gatewayDeltas.length > 0 && <div className="gateway">
+                 {gatewayDeltas.map(g =>
+                   <div key={g.name} className="gateway-row">
+                     <span>{g.label}</span>
+                     <code>{g.delta === null ? '—' : g.delta > 0 ? `+${g.delta}` : g.delta}</code>
+                   </div>)}
+               </div>}
+             </>}
       </Card>
 
-      <Card title="Pose" eyebrow="ESTIMATOR">
-        {estimator === null && configuredPose === null ?
+      <Card title="Alerts" eyebrow={alertEyebrow}
+            compact={alertsCompact} highlight={alertHighlight}>
+        {alertSummary.availability === 'absent' ?
+             <EmptyState>no alert channels in the dictionary</EmptyState> :
+         alertSummary.availability === 'waiting' ?
+             <EmptyState>waiting for alert telemetry</EmptyState> :
+             <div className="alerts-card">
+               {alertSummary.availability === 'stale' &&
+                 <p className="alerts-stale-warn text-warn" role="status">
+                   Alert telemetry stale ({formatFreshnessAge(alertSummary.maxStaleAge_ns)}) —
+                   {alerts.length > 0 ? ' showing last-known active alerts' : ' active fault status unknown'}
+                 </p>}
+               {(alertSummary.availability === 'current' || alerts.length > 0) &&
+                 <ActiveAlertList alerts={alerts} latch={latch}
+                                  now_ns={snapshot?.timestamp_ns ?? null}/>}
+               <div className="alerts-latched">
+                 <h3>Raised · {latchSpan(latch)}</h3>
+                 <LatchedAlertList latch={latch} now_ns={snapshot?.timestamp_ns ?? null}/>
+               </div>
+             </div>}
+      </Card>
+
+      {/* Secondary context cards below condition: Routine, Pose, Recent events */}
+      <Card title="Routine" eyebrow="PHASE" compact={routineMissing}>
+        {routineMissing ?
+             <EmptyState>no routine or phase channel discovered</EmptyState> :
+             <div className="routine-card">
+               {routineChannel && <div className="routine-name">
+                 <span className="routine-label" title={routine || undefined}>
+                   <ChannelReading channel={routineChannel.name}>{routine || '—'}</ChannelReading>
+                 </span>
+                 <span className="routine-hint">selected while disabled, latched at autonomous start</span>
+               </div>}
+               {phaseChannel && <>
+                 <div className="phase-current"><ChannelReading channel={phaseChannel.name}>{phase.current ?? '—'}</ChannelReading></div>
+                 <StatList>
+                   <Stat label="In phase" channel={phaseChannel.name}>{phase.seconds == null || !Number.isFinite(phase.seconds) ? '—' :
+                       phase.seconds < 60 ? `${phase.seconds.toFixed(1)} s` :
+                       phase.seconds < 3600 ? `${(phase.seconds / 60).toFixed(1)} min` :
+                       `${(phase.seconds / 3600).toFixed(1)} h`}</Stat>
+                   <Stat label="Previous">{phase.previous ?? '—'}</Stat>
+                 </StatList>
+               </>}
+             </div>}
+      </Card>
+
+      <Card title="Pose" eyebrow="ESTIMATOR" compact={poseMissing}>
+        {poseMissing ?
              <EmptyState>no estimator discovered</EmptyState> :
              <div className="pose-card">
                <StatList>
@@ -473,20 +562,7 @@ function RobotPanel() {
              </div>}
       </Card>
 
-      <Card title="Alerts" eyebrow={`${alerts.length} ACTIVE`}>
-        {!hasAlertChannels ?
-             <EmptyState>no alert channels in the dictionary</EmptyState> :
-             <div className="alerts-card">
-               <ActiveAlertList alerts={alerts} latch={latch}
-                                now_ns={snapshot?.timestamp_ns ?? null}/>
-               <div className="alerts-latched">
-                 <h3>Raised · {latchSpan(latch)}</h3>
-                 <LatchedAlertList latch={latch} now_ns={snapshot?.timestamp_ns ?? null}/>
-               </div>
-             </div>}
-      </Card>
-
-      <Card title="Recent events" eyebrow={`${events.length} TOTAL`}>
+      <Card title="Recent events" eyebrow={`${events.length} TOTAL`} compact={recent.length === 0}>
         {recent.length ?
              <ul className="events">
                {recent.map((event: RobotEvent) =>
@@ -501,7 +577,7 @@ function RobotPanel() {
       </Card>
     </div>
 
-    <section className="robot-strip">
+    <section className={'robot-strip' + (subsystems.length === 0 ? ' compact' : '')}>
       <div className="panel-card-head"><h2>Subsystems</h2><span>{subsystems.length} DRIVEN</span></div>
       {subsystems.length ?
            <div className="tiles">
@@ -511,7 +587,7 @@ function RobotPanel() {
            <EmptyState>no subsystems discovered</EmptyState>}
     </section>
 
-    <section className="robot-strip">
+    <section className={'robot-strip' + (cameras.length === 0 ? ' compact' : '')}>
       <div className="panel-card-head"><h2>Cameras</h2><span>{cameras.length} VISION</span></div>
       {cameras.length ?
            <div className="tiles">
@@ -526,7 +602,7 @@ export const robotPanel: PanelDefinition<RobotConfig> = {
   id: 'robot',
   title: 'Robot',
   category: 'Robot',
-  description: 'At a glance: Driver Station, routine, power, link, pose, alerts, subsystems, cameras and events.',
+  description: 'At a glance: Driver Station, power, link, alerts, routine, pose, subsystems, cameras and events.',
   defaultConfig,
   parseConfig,
   component: RobotPanel,

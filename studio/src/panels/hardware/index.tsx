@@ -338,11 +338,13 @@ function HardwarePanel() {
       </StatList>
       <div className="hw-block">
         <h3>Battery voltage · 2 min</h3>
-        <TimeSeriesChart
-            lines={[{name: 'battery_v', color: 'var(--accent)',
-                     times: power.times,
-                     values: power.values[`${HW}battery_v`] ?? EMPTY}]}
-            bands={brownoutBands} height={96} legend={false}/>
+        <div className="hw-chart-frame">
+          <TimeSeriesChart
+              lines={[{name: 'battery_v', color: 'var(--accent)',
+                       times: power.times,
+                       values: power.values[`${HW}battery_v`] ?? EMPTY}]}
+              bands={brownoutBands} height={96} legend={false}/>
+        </div>
         <p className="chart-note">Shaded spans are brownout ({
             brownout === undefined ? 'unknown' : brownout ? 'active' : 'clear'
           }).</p>
@@ -351,12 +353,14 @@ function HardwarePanel() {
       {busLines.length > 0 &&
         <div className="hw-block">
           <h3>CAN utilization · 2 min</h3>
-          <TimeSeriesChart
-              lines={busLines.map(line => ({
-                name: line.name,
-                color: BUS_COLORS[line.index % BUS_COLORS.length],
-                times: power.times, values: line.values}))}
-              height={72} legend={busLines.length > 1}/>
+          <div className="hw-chart-frame">
+            <TimeSeriesChart
+                lines={busLines.map(line => ({
+                  name: line.name,
+                  color: BUS_COLORS[line.index % BUS_COLORS.length],
+                  times: power.times, values: line.values}))}
+                height={72} legend={busLines.length > 1}/>
+          </div>
           <p className="chart-note">A bus's line breaks wherever its read was not current (failed, stale or not yet read); its row above says which.</p>
         </div>}
     </section>
@@ -387,11 +391,13 @@ function HardwarePanel() {
       </StatList>
       <div className="hw-block">
         <h3>State age · 2 min</h3>
-        <TimeSeriesChart
-            lines={[{name: 'state_age_us', color: 'var(--accent)',
-                     times: age.times,
-                     values: age.values[`${HW}state_age_us`] ?? EMPTY}]}
-            height={96} threshold={timeoutUs} legend={false}/>
+        <div className="hw-chart-frame">
+          <TimeSeriesChart
+              lines={[{name: 'state_age_us', color: 'var(--accent)',
+                       times: age.times,
+                       values: age.values[`${HW}state_age_us`] ?? EMPTY}]}
+              height={96} threshold={timeoutUs} legend={false}/>
+        </div>
         <p className="chart-note">
           {timeoutUs === undefined ?
               'Command timeout not reported by this bridge.' :
@@ -417,8 +423,8 @@ function HardwarePanel() {
         <Stat label="Window" channel={`${HW}clock_window_count`}>{count(num('clock_window_count'))}</Stat>
         <Stat label="Ignored" channel={`${HW}clock_ignored_count`}>{count(num('clock_ignored_count'))}</Stat>
       </StatList>
-      <p className="chart-note">
-        offset maps the gateway boot clock onto the node clock; spread is the
+      <p className="hw-card-note">
+        Offset maps the gateway boot clock onto the node clock; spread is the
         one-way-delay spread in the window, valid once the window is full.
       </p>
     </section>
@@ -449,7 +455,7 @@ function HardwarePanel() {
                bits={reverseLimitBits} prefix="motor"
                empty="No reverse limit switch is asserted."
                endSec={endSec}/>
-      <p className="chart-note">
+      <p className="hw-card-note">
         A switch asserted at the end of travel is normal; one that stays
         asserted away from it is a normally closed switch with a cut wire.
       </p>

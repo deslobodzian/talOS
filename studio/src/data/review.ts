@@ -17,8 +17,93 @@ import type {ChannelInfo} from './types';
 import {bool as checkBool, nonNegInt as checkNonNegInt, record as checkRecord} from './validate';
 
 export const DEFAULT_REVIEW_URL = 'http://127.0.0.1:5805';
+export const REVIEW_SERVER_STORAGE_KEY = 'talos-studio-review-server';
 
 export class ReviewError extends Error {}
+
+// Validates and normalizes a user-entered or configured studio_review base URL.
+// Strips trailing slashes and accidental `/review` or `/review/sessions.json`
+// suffixes. Never guesses the telemetry host (REQ-OPS-41).
+export function normalizeReviewServerUrl(input: string): string {
+  const trimmed = input.trim();
+  if (!trimmed)
+    throw new ReviewError('Enter a review server URL (for example http://127.0.0.1:5805).');
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new ReviewError(`Invalid review server URL: ${trimmed}`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+    throw new ReviewError('Review server URL must use http:// or https://.');
+  let pathname = parsed.pathname.replace(/\/+$/, '');
+  pathname = pathname.replace(/\/review(?:\/sessions\.json)?$/i, '');
+  return `${parsed.origin}${pathname}`;
+}
+
+export function isLoopbackUrl(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
+// Resolves initial review server selection: explicit query parameter (`?review=...`),
+// then remembered successful server in storage, else the local loopback default.
+// Never derives a review server from the telemetry host.
+export function resolveInitialReviewServer(options?: {
+  search?: string;
+  storage?: Pick<Storage, 'getItem'>|null;
+}): string {
+  const search = options?.search ?? (typeof location !== 'undefined' ? location.search : '');
+  if (search) {
+    try {
+      const param = new URLSearchParams(search).get('review');
+      if (param) return normalizeReviewServerUrl(param);
+    } catch {
+      // Ignore malformed query parameter and fall back to saved/default.
+    }
+  }
+  const storage = options && 'storage' in options ? options.storage :
+      (typeof localStorage !== 'undefined' ? localStorage : null);
+  try {
+    const saved = storage?.getItem(REVIEW_SERVER_STORAGE_KEY);
+    if (saved) return normalizeReviewServerUrl(saved);
+  } catch {
+    // Storage blocked or malformed value: fall back to default.
+  }
+  return DEFAULT_REVIEW_URL;
+}
+
+export function saveReviewServer(
+    server: string,
+    storage: Pick<Storage, 'setItem'>|null =
+        typeof localStorage !== 'undefined' ? localStorage : null): void {
+  try {
+    storage?.setItem(REVIEW_SERVER_STORAGE_KEY, normalizeReviewServerUrl(server));
+  } catch {
+    // Private window or invalid URL: keep working without throwing.
+  }
+}
+
+// Formats a user-actionable error when listing or opening from a review server,
+// explaining the loopback default when Studio is opened from a remote host.
+export function describeReviewError(
+    error: unknown, server: string,
+    pageOrigin: string = typeof location !== 'undefined' ? location.origin : ''): string {
+  const raw = errorMessage(error);
+  const looksUnreachable = /failed to fetch|networkerror|load failed|fetch failed|econnrefused/i.test(raw);
+  if (looksUnreachable) {
+    const remotePage = /^https?:\/\//.test(pageOrigin) && !isLoopbackUrl(pageOrigin);
+    if (isLoopbackUrl(server) && remotePage) {
+      return `Could not reach review server at ${server}. Loopback (${DEFAULT_REVIEW_URL}) points to this computer, not the remote Studio host — start studio_review locally or enter a reachable review server URL.`;
+    }
+    return `Could not reach review server at ${server}. Verify studio_review is running and reachable, or enter another review server URL.`;
+  }
+  return raw;
+}
 
 const fail = (what: string): never => {
   throw new ReviewError(what);

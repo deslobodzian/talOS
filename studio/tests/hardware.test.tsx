@@ -1,6 +1,8 @@
 // Hardware panel: pure derivations (counter rate, bitmask history, flag bands,
 // min/max decimation) and the panel's handling of undeclared counters.
 
+import fs from 'node:fs';
+import path from 'node:path';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 
@@ -454,4 +456,71 @@ test('the hardware panel treats non-finite readings as unknown, never true or Na
     assert.doesNotMatch(text, /(Brownout|Health valid|Config acknowledged|Valid)\|+yes/,
                         `non-finite rendered as yes for ${bad}`);
   }
+});
+
+// REQ-OPS-20, REQ-OPS-23: Power and Link charts sit inside dedicated chart frames
+// and Clock/limit notes use padded card-note containers; hardware.css prevents
+// CSS Grid auto-row squishing and narrow-viewport horizontal overflow.
+test('hardware panel uses dedicated chart frames, padded card notes, and non-collapsing grid CSS', () => {
+  const studio = createStaticStudio({
+    frames: [{
+      stream_id: 'a', sequence_id: '0', timestamp_ns: '1000000000', dictionary_id: 1,
+      chassis: {x: 0, y: 0, z: 0, roll: 0, pitch: 0, yaw: 0},
+      channels: {
+        'hw/status/battery_v': 12.2,
+        'hw/status/brownout': 0,
+        'hw/status/health_valid': 1,
+        'hw/status/configured': 1,
+        'hw/status/state_age_us': 2000,
+        'hw/status/clock_offset_us': 500000,
+        'hw/status/clock_offset_spread_us': 250,
+        'hw/status/clock_offset_valid': 1,
+      },
+      units: {}, labels: {}
+    }],
+    playback: {mode: 'PAUSED', cursor_ns: '1000000000', clock_ns: '1000000000'}
+  });
+  const html = renderToStaticMarkup(
+      <StudioProvider studio={studio}>
+        <hardwarePanel.component config={hardwarePanel.defaultConfig}
+                                 setConfig={() => {}} instanceId="test"/>
+      </StudioProvider>);
+  // Dedicated non-overlapping chart containers for Power and Link graphs.
+  assert.ok(html.includes('class="hw-chart-frame"'), 'expected dedicated .hw-chart-frame wrappers');
+  // Clock explanation note sits in a dedicated padded card-note container (never unpadded).
+  assert.ok(html.includes('class="hw-card-note"'), 'expected dedicated .hw-card-note container');
+  assert.ok(html.includes('maps the gateway boot clock onto the node clock'), html);
+
+  const css = fs.readFileSync(
+      path.resolve(import.meta.dirname, '../src/panels/hardware/hardware.css'), 'utf8');
+  assert.match(css, /grid-auto-rows:\s*max-content/,
+               'hardware grid must set grid-auto-rows: max-content so cards do not squish');
+  assert.match(css, /minmax\(\s*min\(/,
+               'hardware grid must clamp minmax column width to 100% for 375px viewports');
+  assert.match(css, /\.hardware\s+\.stat-list[\s\S]*flex-shrink:\s*0/,
+               'hardware stat-list must not shrink beneath its rows');
+});
+
+// REQ-OPS-20, REQ-OPS-23: stale /hw/status readings surface age warnings while
+// absent channels remain "—" without false STALE markers.
+test('hardware panel marks stale /hw/status telemetry with age and keeps absent channels clean', () => {
+  const studio = createStaticStudio({
+    frames: [{
+      stream_id: 'a', sequence_id: '0', timestamp_ns: '1000000000', dictionary_id: 1,
+      chassis: {x: 0, y: 0, z: 0, roll: 0, pitch: 0, yaw: 0},
+      channels: {'hw/status/battery_v': 11.8},
+      units: {'hw/status/battery_v': 'V'},
+      labels: {}
+    }],
+    playback: {mode: 'LIVE_STREAMING', cursor_ns: '1000000000', clock_ns: '4000000000'}
+  });
+  const html = renderToStaticMarkup(
+      <StudioProvider studio={studio}>
+        <hardwarePanel.component config={hardwarePanel.defaultConfig}
+                                 setConfig={() => {}} instanceId="test"/>
+      </StudioProvider>);
+  assert.match(html, /STALE · 1 channel/, 'expected FreshnessNotice for stale battery_v');
+  assert.match(html, /3\.00 s old|3 s old/, 'expected stale age in FreshnessNotice');
+  // Absent brownout channel must not be marked STALE.
+  assert.match(html, /<dt>Brownout<\/dt><dd>—<\/dd>/, html);
 });

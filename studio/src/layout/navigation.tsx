@@ -18,6 +18,8 @@ export type PanelNavigation = {
   plotChannel(channel: string): PlotChannelStatus;
   // Channels currently plotted on the active page, for live "In plot" states.
   plottedChannels: ReadonlySet<string>;
+  // Focus/select a specific panel instance (used on narrow screens and keyboard flows).
+  focusPanel?: (instanceId: string) => void;
 };
 
 const EMPTY_PLOTTED: ReadonlySet<string> = new Set<string>();
@@ -25,7 +27,8 @@ const EMPTY_PLOTTED: ReadonlySet<string> = new Set<string>();
 const PanelNavigationContext = createContext<PanelNavigation>({
   openPanel: () => {},
   plotChannel: () => 'added',
-  plottedChannels: EMPTY_PLOTTED
+  plottedChannels: EMPTY_PLOTTED,
+  focusPanel: () => {}
 });
 
 export const PanelNavigationProvider = PanelNavigationContext.Provider;

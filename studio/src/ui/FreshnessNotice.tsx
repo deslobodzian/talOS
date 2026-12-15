@@ -1,48 +1,91 @@
 import {useMemo, type ReactNode} from 'react';
 import {
-  useChannelStale,
+  channelFreshness,
+  useChannelFreshness,
   useDictionary,
   usePlayback,
   useSource,
   useSourceVersion,
   useSystem
 } from '../data/hooks';
-import {readingClock, sampleStale} from '../data/freshness';
+import {duration} from './formatters';
 import {Stat} from './primitives';
+
+export function formatFreshnessAge(age_ns: bigint|null): string {
+  return age_ns === null ? 'age unknown' : `${duration(Number(age_ns))} old`;
+}
 
 export function ChannelStat({channel, label, tone, children}: {
   channel?: string; label: string; tone?: string; children: ReactNode;
 }) {
-  const stale = useChannelStale(channel ?? '');
-  return <Stat label={label} tone={channel && stale ? 'warn' : tone}>
-    {children}{channel && stale && <em className="text-warn"> · STALE</em>}
+  const freshness = useChannelFreshness(channel ?? '');
+  const stale = Boolean(channel) && freshness.state === 'stale';
+  const staleTitle = stale ? `Stale · ${formatFreshnessAge(freshness.age_ns)}` : undefined;
+  return <Stat label={label} tone={stale ? 'warn' : tone}>
+    {children}{stale && <em className="text-warn" title={staleTitle}> · STALE</em>}
   </Stat>;
 }
 
 export function ChannelReading({channel, children}: {channel: string; children: ReactNode}) {
-  const stale = useChannelStale(channel);
-  return <span className={stale ? 'text-warn' : undefined}>
+  const freshness = useChannelFreshness(channel);
+  const stale = freshness.state === 'stale';
+  const staleTitle = stale ? `Stale · ${formatFreshnessAge(freshness.age_ns)}` : undefined;
+  return <span className={stale ? 'text-warn' : undefined}
+               data-freshness={freshness.state}
+               title={staleTitle}>
     {children}{stale && <em> · STALE</em>}
   </span>;
 }
 
+type StaleEntry = {
+  name: string;
+  value: string;
+  age_ns: bigint|null;
+  ageLabel: string;
+};
+
 // List the affected readings explicitly, rather than turning a live socket
-// into a green health claim. Each channel keeps its own last sample time.
+// into a green health claim. Each channel keeps its own last sample time, and
+// channels that were never received or are absent from the dictionary are
+// never reported as expired/stale (REQ-OPS-23).
 export function FreshnessNotice({prefix = ''}: {prefix?: string}) {
   const source = useSource();
   const dictionary = useDictionary();
   const playback = usePlayback();
   const version = useSourceVersion();
   const stale = useMemo(() => dictionary.filter(channel => channel.name.startsWith(prefix))
-      .flatMap(channel => {
+      .flatMap((channel): StaleEntry[] => {
+        const freshness = channelFreshness(source, channel.name);
+        if (freshness.state !== 'stale') return [];
         const sample = source.channelSample(channel.name, playback.cursor_ns);
-        return sampleStale(sample?.timestamp_ns ?? null, readingClock(playback)) ?
-            [`${channel.name}: ${sample?.value ?? '—'}`] : [];
+        return [{
+          name: channel.name,
+          value: sample === null ? '—' : String(sample.value),
+          age_ns: freshness.age_ns,
+          ageLabel: formatFreshnessAge(freshness.age_ns)
+        }];
       }), [dictionary, prefix, version, playback.clock_ns, playback.cursor_ns, source]);
   if (!stale.length) return null;
-  return <details className="text-warn" aria-label="Stale telemetry">
-    <summary>STALE · {stale.length} channels (not current)</summary>
-    {stale.map(value => <div key={value}><code>{value}</code> · stale</div>)}
+
+  let maxAge: bigint|null = null;
+  let hasUnknownAge = false;
+  for (const entry of stale) {
+    if (entry.age_ns === null) {
+      hasUnknownAge = true;
+    } else if (maxAge === null || entry.age_ns > maxAge) {
+      maxAge = entry.age_ns;
+    }
+  }
+  const ageSummary = maxAge !== null ?
+      (stale.length > 1 ? `up to ${formatFreshnessAge(maxAge)}` : formatFreshnessAge(maxAge)) :
+      hasUnknownAge ? 'age unknown' : 'not current';
+  const countLabel = stale.length === 1 ? '1 channel' : `${stale.length} channels`;
+
+  return <details className="freshness-notice text-warn" aria-label="Stale telemetry">
+    <summary>STALE · {countLabel} · {ageSummary}</summary>
+    {stale.map(entry => <div key={entry.name}>
+      <code>{entry.name}: {entry.value}</code> · stale ({entry.ageLabel})
+    </div>)}
   </details>;
 }
 

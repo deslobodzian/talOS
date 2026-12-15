@@ -8,7 +8,12 @@ import {test} from 'node:test';
 import {renderToStaticMarkup} from 'react-dom/server';
 
 import type {Snapshot} from '../src/core';
-import {usePieces} from '../src/data/hooks';
+import {
+  channelFreshness,
+  deriveSourceState,
+  usePieces
+} from '../src/data/hooks';
+import {AlertLevel} from '../src/data/alerts';
 import {RecordedSource} from '../src/data/recorded';
 import {createStaticStudio, createWorkerStudio, StudioProvider, WORKER_SILENT_MS} from '../src/data/studio';
 import type {PlaybackState} from '../src/data/types';
@@ -371,4 +376,223 @@ test('a studio_review session open over live pieces shows none, and closing it s
   assert.equal(render(), '<b>no pieces</b>');
   studio.closeRecorded();
   assert.equal(render(), '<b>pieces 1</b>');
+});
+
+// REQ-OPS-23 (Tickets #1, #2, #7): 4-state freshness (waiting / absent /
+// current / stale with age), single waiting message on startup, actual zero
+// values, stopped stream -> fresh recovery, restart, source switching, and
+// diagnostics tucked away in StatusStrip when healthy.
+test('channelFreshness distinguishes waiting, absent, current (including 0), and stale with age across stream lifecycle', () => {
+  // 1. Disconnected startup: waiting, never stale; StatusStrip shows one waiting message.
+  const idle = createStaticStudio({
+    playback: {mode: 'LIVE_STREAMING', connection: 'idle', status: 'Disconnected',
+               cursor_ns: null, bounds: null}
+  });
+  assert.equal(channelFreshness(idle.source, 'hw/status/battery_v').state, 'waiting');
+  const idleStrip = renderToStaticMarkup(<StudioProvider studio={idle}><StatusStrip/></StudioProvider>);
+  assert.match(idleStrip, /Waiting for telemetry/);
+  assert.doesNotMatch(idleStrip, /STALE/);
+
+  // 2. Demo source: channels missing from dictionary are 'absent', never 'stale';
+  // actual 0 value is 'current'.
+  const demo = createStaticStudio({
+    frames: [snap(1, '2000000000', {'hw/state/driver_station/enabled': 0})],
+    playback: {mode: 'LIVE_STREAMING', connection: 'demo', status: 'Simulated demo',
+               cursor_ns: '2000000000', clock_ns: '2000000000'}
+  });
+  assert.equal(channelFreshness(demo.source, 'hw/status/battery_v').state, 'absent');
+  assert.equal(channelFreshness(demo.source, 'hw/state/driver_station/enabled').state, 'current');
+  const demoStrip = renderToStaticMarkup(<StudioProvider studio={demo}><StatusStrip/></StudioProvider>);
+  assert.doesNotMatch(demoStrip, /STALE/);
+
+  // 3. Stopped stream warns with exact age and clears on fresh samples & producer restart.
+  const w = workerStudio();
+  w.deliver(
+      {type: 'frames', reset: true, frames: [
+        {...snap(1, '5000000000', {
+          'hw/status/battery_v': 0,
+          'hw/status/state_age_us': 0,
+          'hw/status/alert_error_link_lost': 0
+        }), alerts: {'hw/status/alert_error_link_lost': AlertLevel.Error}}
+      ]},
+      w.playback({cursor_ns: '5000000000', clock_ns: '5000000000'}));
+  assert.deepEqual(channelFreshness(w.studio.source, 'hw/status/battery_v'),
+                   {state: 'current', sample_ns: '5000000000', age_ns: 0n});
+  let notice = renderToStaticMarkup(
+      <StudioProvider studio={w.studio}><FreshnessNotice/></StudioProvider>);
+  assert.equal(notice, '');
+
+  // Stream stalls for 1.5 s: warning with age appears.
+  w.deliver(w.playback({cursor_ns: '5000000000', clock_ns: '6500000000'}));
+  const staleReading = channelFreshness(w.studio.source, 'hw/status/battery_v');
+  assert.equal(staleReading.state, 'stale');
+  assert.equal(staleReading.age_ns, 1_500_000_000n);
+  notice = renderToStaticMarkup(
+      <StudioProvider studio={w.studio}><FreshnessNotice/></StudioProvider>);
+  assert.match(notice, /STALE · 3 channels · up to 1\.50 s old/);
+  assert.match(notice, /1\.50 s old/);
+
+  // Producer restarts (new stream_id 'b') and sends fresh samples: warning clears.
+  w.deliver(
+      {type: 'frames', reset: false, frames: [{
+        ...snap(1, '6600000000', {
+          'hw/status/battery_v': 12.3,
+          'hw/status/state_age_us': 4000,
+          'hw/status/alert_error_link_lost': 0
+        }),
+        stream_id: 'b',
+        alerts: {'hw/status/alert_error_link_lost': AlertLevel.Error}
+      }]},
+      w.playback({cursor_ns: '6600000000', clock_ns: '6600000000'}));
+  assert.equal(channelFreshness(w.studio.source, 'hw/status/battery_v').state, 'current');
+  notice = renderToStaticMarkup(
+      <StudioProvider studio={w.studio}><FreshnessNotice/></StudioProvider>);
+  assert.equal(notice, '');
+
+  // Switching sources to a RecordedSource with a declared channel that has no
+  // sample yet reports 'waiting' (never 'stale') and 'absent' for undeclared channels.
+  const recorded = new RecordedSource(
+      'http://review.test', 's2',
+      [{name: 'hw/status/battery_v', unit: 'V', labels: []}],
+      {start_ns: '0', end_ns: '1000000000', origin_wall_ns: '0',
+       max_series_values: 1024, max_series_channels: 16, gaps: []},
+      async () => new Response('not found', {status: 404}),
+      {now: () => 0, every: () => () => {}});
+  w.studio.openRecorded(recorded);
+  assert.equal(channelFreshness(w.studio.source, 'hw/status/battery_v').state, 'waiting');
+  assert.equal(channelFreshness(w.studio.source, 'hw/status/brownout').state, 'absent');
+  w.studio.closeRecorded();
+  w.crash();
+});
+
+// REQ-OPS-23 (Tickets #1, #7): StatusStrip puts robot condition first, moves
+// healthy UI update counters into collapsed diagnostics, and surfaces drops.
+test('StatusStrip leads with robot condition and collapses healthy UI update counters', () => {
+  const baseFrame = snap(1, '5000000000', {
+    'hw/state/driver_station/connected': 1,
+    'hw/state/driver_station/enabled': 1,
+    'hw/state/driver_station/teleop': 1,
+    'hw/status/battery_v': 12.4,
+    'hw/status/state_age_us': 5000
+  });
+  const healthyStudio = createStaticStudio({
+    frames: [baseFrame],
+    playback: {
+      connection: 'live', mode: 'LIVE_STREAMING',
+      cursor_ns: '5000000000', clock_ns: '5000000000'
+    }
+  });
+  healthyStudio.playback = {...healthyStudio.playback, updates: {dropped: 0, coalesced: 0}};
+  const healthyStrip = renderToStaticMarkup(
+      <StudioProvider studio={healthyStudio}><StatusStrip/></StudioProvider>);
+  const dsPos = healthyStrip.indexOf('<small>DS</small>');
+  const enabledPos = healthyStrip.indexOf('<small>Enabled</small>');
+  const batteryPos = healthyStrip.indexOf('<small>Battery</small>');
+  const linkPos = healthyStrip.indexOf('<small>Link age</small>');
+  const alertsPos = healthyStrip.indexOf('<small>Alerts</small>');
+  const diagPos = healthyStrip.indexOf('Diagnostics');
+  assert.ok(dsPos >= 0 && dsPos < enabledPos && enabledPos < batteryPos &&
+            batteryPos < linkPos && linkPos < alertsPos && alertsPos < diagPos,
+            'condition items precede collapsed diagnostics');
+  assert.match(healthyStrip, /<details class="status-diag-details">/);
+
+  const degradedStudio = createStaticStudio({
+    frames: [baseFrame],
+    playback: {
+      connection: 'live', mode: 'LIVE_STREAMING',
+      cursor_ns: '5000000000', clock_ns: '5000000000'
+    }
+  });
+  degradedStudio.playback = {...degradedStudio.playback, updates: {dropped: 4, coalesced: 2}};
+  const degradedStrip = renderToStaticMarkup(
+      <StudioProvider studio={degradedStudio}><StatusStrip/></StudioProvider>);
+  assert.match(degradedStrip, /<small>UI updates<\/small><b>4 dropped · 2 coalesced<\/b>/);
+  assert.ok(degradedStrip.indexOf('<small>DS</small>') <
+            degradedStrip.indexOf('<small>UI updates</small>'));
+});
+
+// REQ-OPS-23 (Ticket #1): deriveSourceState separates disconnected, demo, live,
+// lost connection, imported log, and recorded states unambiguously.
+test('deriveSourceState never marks disconnected or demo as active live streaming', () => {
+  const base: PlaybackState = {
+    mode: 'LIVE_STREAMING', cursor_ns: null, bounds: null,
+    stats: {skipped: 0, late: 0, invalid: 0}, status: 'Disconnected', connection: 'idle'
+  };
+  const idle = deriveSourceState(base, 'live');
+  assert.equal(idle.kind, 'disconnected');
+  assert.equal(idle.isLiveActive, false);
+  assert.equal(idle.isPlaying, false);
+  assert.equal(idle.canPlayPause, false);
+  assert.equal(idle.canGoLive, false);
+
+  const demo = deriveSourceState({
+    ...base, connection: 'demo', status: 'Simulated demo',
+    cursor_ns: '100', bounds: {start: '0', end: '100'}
+  }, 'live');
+  assert.equal(demo.kind, 'demo');
+  assert.equal(demo.isSimulated, true);
+  assert.equal(demo.isLiveActive, false);
+  assert.equal(demo.canGoLive, false);
+  assert.equal(demo.isPlaying, true);
+
+  const live = deriveSourceState({
+    ...base, connection: 'live', status: 'Connected',
+    cursor_ns: '100', bounds: {start: '0', end: '100'}
+  }, 'live');
+  assert.equal(live.kind, 'live');
+  assert.equal(live.isLiveActive, true);
+  assert.equal(live.canGoLive, true);
+
+  const lost = deriveSourceState({
+    ...base, connection: 'connecting', status: 'Reconnecting',
+    cursor_ns: '100', bounds: {start: '0', end: '100'}
+  }, 'live');
+  assert.equal(lost.kind, 'lost');
+  assert.equal(lost.isLost, true);
+  assert.equal(lost.isLiveActive, false);
+  assert.equal(lost.isPlaying, false);
+  assert.equal(lost.canPlayPause, true);
+
+  const recorded = deriveSourceState({
+    ...base, mode: 'PAUSED', connection: 'replay', status: 'Recorded',
+    cursor_ns: '100', bounds: {start: '0', end: '100'}
+  }, 'recorded');
+  assert.equal(recorded.kind, 'recorded');
+  assert.equal(recorded.canExport, false);
+  assert.equal(recorded.isLiveActive, false);
+});
+
+// REQ-OPS-23, REQ-OPS-37 (Tickets #2, #7): against real decoded demoPacket
+// frames, absent hardware channels are never marked STALE, while supported
+// demo alert channels honestly report active and zero counts.
+test('decoded Demo stream produces zero STALE badges and honest alert counts in StatusStrip', async () => {
+  const {TelemetryDecoder} = await import('../src/core');
+  const {demoPacket} = await import('../src/demo');
+  const dec = new TelemetryDecoder();
+  const s0 = dec.decode(demoPacket(0n));
+  // Tick 300 is in autonomous with no active alerts (all 3 demo alerts = 0).
+  const s300 = dec.decode(demoPacket(300n));
+  assert.ok(s0 && s300);
+
+  const demo0 = createStaticStudio({
+    frames: [s0],
+    playback: {
+      connection: 'demo', mode: 'LIVE_STREAMING', status: 'Simulated demo',
+      cursor_ns: s0.timestamp_ns, clock_ns: s0.timestamp_ns
+    }
+  });
+  const html0 = renderToStaticMarkup(<StudioProvider studio={demo0}><StatusStrip/></StudioProvider>);
+  assert.doesNotMatch(html0, /STALE/);
+  assert.match(html0, /<small>Alerts<\/small><b>1 active<\/b>/);
+
+  const demo300 = createStaticStudio({
+    frames: [s0, s300],
+    playback: {
+      connection: 'demo', mode: 'LIVE_STREAMING', status: 'Simulated demo',
+      cursor_ns: s300.timestamp_ns, clock_ns: s300.timestamp_ns
+    }
+  });
+  const html300 = renderToStaticMarkup(<StudioProvider studio={demo300}><StatusStrip/></StudioProvider>);
+  assert.doesNotMatch(html300, /STALE/);
+  assert.match(html300, /<small>Alerts<\/small><b>0 active<\/b>/);
 });

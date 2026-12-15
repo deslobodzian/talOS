@@ -18,8 +18,10 @@ import {
 } from '../src/panels/events';
 import {
   CATEGORIES,
+  SEVERITIES,
   filterEvents,
-  formatRelative
+  formatRelative,
+  summarizeEventFilters
 } from '../src/panels/events/filter';
 
 const ev = (id: string, t_ns: string, severity: Severity,
@@ -582,4 +584,200 @@ test('clicking plot in Events panel routes the channel to PanelNavigation.plotCh
         </PanelNavigationProvider>
       </StudioProvider>);
   assert.ok(inPlotHtml.includes('>in plot<'), inPlotHtml);
+});
+
+// REQ-OPS-23 (Tickets #1, #8): Events labels automatic scrolling "Follow
+// newest" (never "Follow live"), collapses detailed filter chips behind a
+// single-row toolbar with an obvious active-filter summary, distinguishes
+// "No events received" from "No matches", and anchors manual scroll position
+// when incoming events arrive.
+test('EventsPanel uses Follow newest, collapsed filter summary, distinct empty states, and Clear all', () => {
+  // 1. Disconnected startup: "Follow newest", never "Follow live", and "No events received".
+  const idleStudio = createStaticStudio({
+    playback: {connection: 'idle', mode: 'LIVE_STREAMING', status: 'Disconnected',
+               cursor_ns: null, bounds: null}
+  });
+  const idleHtml = renderToStaticMarkup(
+      <StudioProvider studio={idleStudio}>
+        <EventsPanelView
+            config={eventsPanel.defaultConfig}
+            setConfig={() => {}}
+            instanceId="ev-idle"
+            events={[]}
+            playback={idleStudio.playback}
+            actions={idleStudio.actions}
+            recorded={false}/>
+      </StudioProvider>);
+  assert.match(idleHtml, /Follow newest: on/);
+  assert.doesNotMatch(idleHtml, /Follow live/i);
+  assert.match(idleHtml, /No events received/);
+  assert.doesNotMatch(idleHtml, /No matches/);
+  // Detailed filter drawer is collapsed by default so event rows get vertical priority.
+  assert.match(idleHtml, /aria-expanded="false"/);
+  assert.doesNotMatch(idleHtml, /events-filter-drawer/);
+
+  // 2. Demo mode with active filters collapsed: summary and Clear all stay visible,
+  // and 0 matching rows out of populated events says "No matches" (not "No events received").
+  const demoStudio = createStaticStudio({
+    playback: {connection: 'demo', mode: 'LIVE_STREAMING', status: 'Simulated demo',
+               cursor_ns: '2000000000', bounds: {start: '1000000000', end: '2000000000'}}
+  });
+  const demoEvents = [
+    ev('e:1', '1000000000', 'info', 'system', 'Node started'),
+    ev('e:2', '1500000000', 'warn', 'vision', 'Tag lost'),
+    ev('e:3', '2000000000', 'info', 'driver_station', 'Enabled')
+  ];
+  const narrowedConfig: EventsConfig = {
+    severities: ['error'],
+    categories: ['power', 'hardware', 'driver_station'],
+    text: '',
+    follow: true
+  };
+  const summary = summarizeEventFilters(narrowedConfig);
+  assert.equal(summary.active, true);
+  assert.equal(summary.label, 'error · 3/8 categories');
+
+  const noMatchHtml = renderToStaticMarkup(
+      <StudioProvider studio={demoStudio}>
+        <EventsPanelView
+            config={narrowedConfig}
+            setConfig={() => {}}
+            instanceId="ev-demo"
+            events={demoEvents}
+            playback={demoStudio.playback}
+            actions={demoStudio.actions}
+            recorded={false}/>
+      </StudioProvider>);
+  assert.match(noMatchHtml, /Follow newest: on/);
+  assert.doesNotMatch(noMatchHtml, /Follow live/i);
+  assert.match(noMatchHtml, /error · 3\/8 categories/);
+  assert.match(noMatchHtml, /Clear all/);
+  assert.match(noMatchHtml, /No matches/);
+  assert.doesNotMatch(noMatchHtml, /No events received/);
+});
+
+test('EventsPanel preserves manual scroll position when new events arrive', () => {
+  const ro = installFakeResizeObserver();
+  try {
+    const initial = makeEvents(40);
+    // Simulate a compact desktop Events split (~130 px list height after 66 px toolbar -> 4 complete 30 px rows).
+    const panel = mountEventsPanel({
+      events: initial,
+      config: {...eventsPanel.defaultConfig, follow: true},
+      clientHeight: 130
+    }, ro);
+    assert.equal(panel.scrollTop(), 0);
+    assert.ok(panel.rows().length >= 3, 'renders at least 3 rows in compact desktop viewport');
+    assert.deepEqual(panel.rows()[0], {id: 'e:39', top: 0});
+
+    // User manually scrolls down to inspect older events: unpins follow.
+    panel.scrollTo(600);
+    assert.equal(panel.scrollTop(), 600);
+    const beforeFirstVisible = panel.rows().find(r => r.top === 600);
+    assert.ok(beforeFirstVisible);
+
+    // 5 new events arrive at the top (e:40 .. e:44): manual scroll position is
+    // anchored by +5 * 30 = +150 px so the user stays on the exact same event.
+    panel.render({events: makeEvents(45)});
+    assert.equal(panel.scrollTop(), 750);
+    const afterAtScrollTop = panel.rows().find(r => r.top === 750);
+    assert.equal(afterAtScrollTop?.id, beforeFirstVisible.id);
+
+    panel.unmount();
+  } finally {
+    ro.restore();
+  }
+});
+
+// REQ-OPS-23 (Ticket #8): expandable filter drawer contains all 3 severities,
+// all 8 categories, and Clear all; toggling filters updates the collapsed
+// summary and Clear all resets every dimension.
+test('EventsPanel expandable filter drawer exposes severity, 8 categories, and Clear all', () => {
+  let currentConfig: EventsConfig = {
+    severities: ['warn', 'error'],
+    categories: ['power', 'hardware'],
+    text: 'fault',
+    follow: true
+  };
+  let filtersOpenState = false;
+  let clearFn: (() => void)|null = null;
+  let toggleDrawerFn: (() => void)|null = null;
+  const studio = createStaticStudio({
+    playback: {connection: 'demo', mode: 'LIVE_STREAMING', status: 'Simulated demo',
+               cursor_ns: '2000000000', bounds: {start: '1000000000', end: '2000000000'}}
+  });
+
+  const makeHooks = () => {
+    let stateIdx = 0;
+    const states: unknown[] = [0, 480, null, filtersOpenState];
+    return {
+      useState<S>(init?: S|(() => S)) {
+        const i = stateIdx++;
+        if (i === 3) {
+          return [filtersOpenState as unknown as S, (next: S|((p: S) => S)) => {
+            filtersOpenState = typeof next === 'function' ?
+                (next as (p: boolean) => boolean)(filtersOpenState) : Boolean(next);
+          }];
+        }
+        return [states[i] ?? (typeof init === 'function' ? (init as () => S)() : init), () => {}];
+      },
+      useRef: <T,>(init?: T) => ({current: init}),
+      useMemo: <T,>(fn: () => T) => fn(),
+      useEffect: () => {}
+    } as unknown as EventsPanelHooks;
+  };
+
+  function walk(node: unknown, out: {buttons: {cls: string; text: string; onClick?: () => void}[]}) {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { for (const item of node) walk(item, out); return; }
+    const el = node as React.ReactElement<Record<string, unknown>>;
+    if (el.type === 'button') {
+      const cls = String(el.props?.className ?? '');
+      const text = typeof el.props?.children === 'string' ? el.props.children : '';
+      out.buttons.push({cls, text, onClick: el.props?.onClick as (() => void)|undefined});
+    }
+    if (el.props?.children) walk(el.props.children, out);
+  }
+
+  // Collapsed: toggle button and Clear all are present, no category chips yet.
+  const collapsedTree = EventsPanelView({
+    config: currentConfig,
+    setConfig: next => { currentConfig = next; },
+    instanceId: 'ev-drawer',
+    events: makeEvents(5),
+    playback: studio.playback,
+    actions: studio.actions,
+    recorded: false,
+    hooks: makeHooks()
+  });
+  const collapsed = {buttons: [] as {cls: string; text: string; onClick?: () => void}[]};
+  walk(collapsedTree, collapsed);
+  toggleDrawerFn = collapsed.buttons.find(b => b.cls.includes('events-filter-toggle'))?.onClick ?? null;
+  clearFn = collapsed.buttons.find(b => b.cls.includes('events-clear-btn'))?.onClick ?? null;
+  assert.ok(toggleDrawerFn && clearFn);
+  assert.equal(collapsed.buttons.filter(b => b.cls.includes('chip')).length, 0);
+
+  // Open drawer: all 3 severities + 8 categories = 11 chips are rendered.
+  toggleDrawerFn();
+  assert.equal(filtersOpenState, true);
+  const openTree = EventsPanelView({
+    config: currentConfig,
+    setConfig: next => { currentConfig = next; },
+    instanceId: 'ev-drawer',
+    events: makeEvents(5),
+    playback: studio.playback,
+    actions: studio.actions,
+    recorded: false,
+    hooks: makeHooks()
+  });
+  const opened = {buttons: [] as {cls: string; text: string; onClick?: () => void}[]};
+  walk(openTree, opened);
+  assert.equal(opened.buttons.filter(b => b.cls.includes('chip')).length,
+               SEVERITIES.length + CATEGORIES.length);
+
+  // Clear all resets severities, categories, and search text.
+  clearFn();
+  assert.deepEqual(currentConfig.severities, [...SEVERITIES]);
+  assert.deepEqual(currentConfig.categories, [...CATEGORIES]);
+  assert.equal(currentConfig.text, '');
 });

@@ -175,7 +175,7 @@ test('the routine card shows the routine label, else its index', () => {
     })).replace(/<[^>]*>/g, '|');
   };
   const routine = (html: string) =>
-      html.slice(html.indexOf('Routine'), html.indexOf('Power')).match(/\|([^|]+)\|+selected while/)?.[1];
+      html.slice(html.indexOf('Routine'), html.indexOf('Pose')).match(/\|([^|]+)\|+selected while/)?.[1];
   assert.equal(routine(text(1, ['none', 'two_piece', 'four_piece_amp'])), 'two_piece');
   assert.equal(routine(text(3, ['none', 'two_piece', 'four_piece_amp'])), '3');
   assert.equal(routine(text(2, null)), '2');
@@ -261,4 +261,111 @@ test('the power card labels CAN buses from the declared graph and falls back whe
     }
   })).replace(/<[^>]*>/g, '|');
   assert.match(canPrefixed, /CAN CAN x\|+35%/);
+});
+
+// REQ-OPS-23, REQ-OPS-37 (Ticket #2): Robot panel shows one waiting state on
+// disconnected startup, never claims "0 ACTIVE" alerts when alert channels are
+// absent or stale, and does not mark absent Demo channels as stale.
+test('robot panel separates waiting, absent, current, and stale alert states fail-closed', () => {
+  // 1. Disconnected startup: single waiting message, no STALE, no "0 ACTIVE".
+  const idleHtml = renderPanel(createStaticStudio({
+    playback: {mode: 'LIVE_STREAMING', connection: 'idle', status: 'Disconnected',
+               cursor_ns: null, bounds: null}
+  }));
+  assert.match(idleHtml, /Waiting for robot telemetry/);
+  assert.doesNotMatch(idleHtml, /STALE/);
+  assert.doesNotMatch(idleHtml, /0 ACTIVE/);
+
+  // 2. Data present without alert channels in dictionary: NEVER "0 ACTIVE".
+  const noAlertHtml = renderPanel(createStaticStudio({
+    frames: [{
+      stream_id: 'a', sequence_id: '1', timestamp_ns: '1000000000', dictionary_id: 1,
+      chassis: {x: 0, y: 0, z: 0, roll: 0, pitch: 0, yaw: 0},
+      channels: {'hw/state/driver_station/connected': 1,
+                 'hw/state/driver_station/enabled': 0},
+      units: {}, labels: {}
+    }],
+    playback: {connection: 'demo', mode: 'LIVE_STREAMING',
+               cursor_ns: '1000000000', clock_ns: '1000000000'}
+  }));
+  assert.match(noAlertHtml, /NO ALERT CHANNELS/);
+  assert.doesNotMatch(noAlertHtml, /0 ACTIVE/);
+  // Absent channels (battery, link, match time, etc.) are not marked STALE.
+  assert.doesNotMatch(noAlertHtml, /STALE/);
+
+  // 3. Alert channel present and current with actual 0 value -> "0 ACTIVE".
+  const alertFrame = {
+    stream_id: 'a', sequence_id: '1', timestamp_ns: '1000000000', dictionary_id: 1,
+    chassis: {x: 0, y: 0, z: 0, roll: 0, pitch: 0, yaw: 0},
+    channels: {'hw/status/alert_error_link_lost': 0, 'hw/status/battery_v': 0,
+               'hw/status/state_age_us': 0},
+    units: {}, labels: {},
+    alerts: {'hw/status/alert_error_link_lost': AlertLevel.Error}
+  };
+  const currentZeroHtml = renderPanel(createStaticStudio({
+    frames: [alertFrame],
+    playback: {connection: 'live', mode: 'LIVE_STREAMING',
+               cursor_ns: '1000000000', clock_ns: '1000000000'}
+  }));
+  assert.match(currentZeroHtml, /0 ACTIVE/);
+  assert.match(currentZeroHtml, /0\.00 V/);
+  assert.match(currentZeroHtml, /0 µs/);
+  assert.doesNotMatch(currentZeroHtml, /STALE/);
+
+  // 4. Stream stops (1.5 s old): alert status fails closed as STALE with age
+  // instead of claiming "0 ACTIVE".
+  const staleZeroHtml = renderPanel(createStaticStudio({
+    frames: [alertFrame],
+    playback: {connection: 'live', mode: 'LIVE_STREAMING',
+               cursor_ns: '1000000000', clock_ns: '2500000000'}
+  }));
+  assert.doesNotMatch(staleZeroHtml, /0 ACTIVE/);
+  assert.match(staleZeroHtml, /Alert telemetry stale \(1\.50 s old\)/);
+  assert.match(staleZeroHtml, /active fault status unknown/);
+});
+
+// REQ-OPS-37, REQ-OPS-38 (Ticket #7): Robot panel puts robot condition
+// (Driver Station, Power, Link, Alerts) ahead of Routine and Pose, and clamps
+// long routine names cleanly so injected alerts stay above the fold.
+test('robot panel leads with DS, Power, Link, and Alerts ahead of long routine names', () => {
+  const longRoutine =
+      'four_piece_source_side_with_midline_sweep_and_fallback_amp_score_competition_verified_v42';
+  const html = renderPanel(createStaticStudio({
+    frames: [{
+      stream_id: 'a', sequence_id: '1', timestamp_ns: '2000000000', dictionary_id: 1,
+      chassis: {x: 0, y: 0, z: 0, roll: 0, pitch: 0, yaw: 0},
+      channels: {
+        'hw/state/driver_station/connected': 1,
+        'hw/state/driver_station/enabled': 1,
+        'hw/state/driver_station/autonomous': 1,
+        'hw/status/battery_v': 12.1,
+        'hw/status/state_age_us': 4000,
+        'hw/status/alert_error_link_lost': 1,
+        'autonomous/state/routine_index': 1,
+        'autonomous/state/phase': 1
+      },
+      units: {},
+      labels: {
+        'autonomous/state/routine_index': ['none', longRoutine],
+        'autonomous/state/phase': ['idle', 'running']
+      },
+      alerts: {'hw/status/alert_error_link_lost': AlertLevel.Error}
+    }],
+    playback: {connection: 'live', mode: 'LIVE_STREAMING',
+               cursor_ns: '2000000000', clock_ns: '2000000000'}
+  }));
+  const dsIdx = html.indexOf('<h2>Driver Station</h2>');
+  const powerIdx = html.indexOf('<h2>Power</h2>');
+  const linkIdx = html.indexOf('<h2>Link</h2>');
+  const alertsIdx = html.indexOf('<h2>Alerts</h2>');
+  const routineIdx = html.indexOf('<h2>Routine</h2>');
+  const poseIdx = html.indexOf('<h2>Pose</h2>');
+  assert.ok(dsIdx >= 0 && dsIdx < powerIdx, 'DS leads Power');
+  assert.ok(powerIdx < linkIdx, 'Power leads Link');
+  assert.ok(linkIdx < alertsIdx, 'Link leads Alerts');
+  assert.ok(alertsIdx < routineIdx, 'Alerts leads Routine');
+  assert.ok(routineIdx < poseIdx, 'Routine leads Pose');
+  assert.match(html, /1 ACTIVE/);
+  assert.match(html, /link lost/);
+  assert.match(html, new RegExp(`class="routine-label" title="${longRoutine}"`));
 });

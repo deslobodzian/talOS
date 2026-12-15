@@ -1,36 +1,105 @@
-/* Robot panel (at-a-glance card grid). */
+/* Robot panel: condition-first card grid (Tickets #2, #7).
+ * Sized so DS, Power, Link, and Alerts sit side by side in two compact columns
+ * at default 1280×800 desktop widths (~500 px pane width) without scrolling,
+ * collapsing to one column on narrow viewports with zero horizontal overflow. */
 
 .robot-panel {
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 10px;
   overflow: auto;
-  padding: 16px;
+  padding: 10px 12px;
+  font-variant-numeric: tabular-nums;
 }
 
-/* The card grid: three dense columns that collapse as the panel narrows. */
+/* Single calm waiting state on startup / disconnected with no data. */
+.robot-waiting {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+.robot-waiting h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+.robot-waiting p {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-3);
+  max-width: 60ch;
+}
+.robot-waiting-badge {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.8px;
+  text-transform: uppercase;
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-2);
+  background: var(--surface-2);
+  color: var(--text-2);
+}
+.robot-waiting-badge.tone-warn { border-color: var(--warn); color: var(--warn); }
+.robot-waiting-badge.tone-error { border-color: var(--error); color: var(--error); }
+.robot-waiting-badge.tone-demo { border-color: var(--info); color: var(--info); }
+
+/* Two compact columns in the ~500 px default Robot pane; 1 col on narrow screens. */
 .robot-grid {
   display: grid;
-  gap: 16px;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 10px;
+  grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
   align-content: start;
   flex-shrink: 0;
 }
 
+.robot-card {
+  min-width: 0;
+}
+.robot-card .panel-card-head {
+  padding: 6px 10px;
+}
+.robot-card.highlight-error {
+  border-color: var(--error);
+}
+.robot-card.highlight-warn {
+  border-color: var(--warn);
+}
+
 .robot-card-body {
   flex: 1;
-  padding: 12px 14px;
+  padding: 8px 10px;
   display: flex;
   flex-direction: column;
   min-height: 0;
+  min-width: 0;
+}
+.robot-card.compact .robot-card-body {
+  padding: 6px 10px;
+}
+.robot-card.compact .empty-state,
+.robot-strip.compact .empty-state {
+  padding: 4px 2px;
+  font-size: 11px;
+  text-align: left;
+}
+.robot-card-body .stat-list {
+  gap: 4px;
+}
+.robot-card-body .stat-list > div {
+  padding: 2px 0;
+  font-size: 11px;
 }
 
-/* Strips hold the per-owner tiles below the card grid. They must not shrink
- * when the panel column is shorter than the content (flex-shrink: 0), or a
- * short panel collapses the strips into empty bordered bars and hides the
- * tiles: the panel scrolls instead. */
+/* Strips hold the per-owner tiles below the card grid. */
 .robot-strip {
   border: 1px solid var(--border);
   background: var(--surface);
@@ -38,12 +107,18 @@
   overflow: hidden;
   flex-shrink: 0;
 }
+.robot-strip .panel-card-head {
+  padding: 6px 10px;
+}
 .robot-strip .tiles {
   display: flex;
   flex-wrap: wrap;
   align-items: flex-start;
   gap: 8px;
-  padding: 12px 14px;
+  padding: 8px 10px;
+}
+.robot-strip.compact .empty-state {
+  padding: 6px 10px;
 }
 
 /* --- Driver Station ------------------------------------------------------- */
@@ -51,7 +126,7 @@
 .ds-card {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 6px;
 }
 
 .mode-badge {
@@ -60,7 +135,7 @@
   font-weight: 600;
   font-size: 11px;
   letter-spacing: 1px;
-  padding: 3px 10px;
+  padding: 2px 9px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-2);
   color: var(--text-2);
@@ -79,21 +154,30 @@
 /* --- Routine -------------------------------------------------------------- */
 
 .phase-current {
-  font-size: 22px;
+  font-size: 17px;
   font-weight: 600;
   font-family: var(--font-mono);
   color: var(--accent);
-  margin-bottom: 6px;
+  margin-bottom: 4px;
 }
 
 .routine-name {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  margin-bottom: 8px;
-  font-size: 16px;
+  margin-bottom: 6px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--text);
+  min-width: 0;
+}
+.routine-label {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .routine-hint {
   font-size: 10px;
@@ -106,14 +190,20 @@
 .alerts-card {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 6px;
+  min-width: 0;
+}
+.alerts-stale-warn {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.35;
 }
 .alerts-latched {
   border-top: 1px solid var(--border-soft);
-  padding-top: 8px;
+  padding-top: 6px;
 }
 .alerts-latched h3 {
-  margin: 0 0 6px;
+  margin: 0 0 4px;
   font-size: 8px;
   font-weight: 500;
   letter-spacing: 1.2px;
@@ -126,12 +216,13 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 6px;
+  gap: 10px;
+  margin-bottom: 4px;
 }
 .battery-v {
   font-family: var(--font-mono);
-  font-size: 18px;
+  font-size: 17px;
+  font-weight: 600;
   color: var(--text);
   white-space: nowrap;
 }
@@ -139,12 +230,12 @@
 /* --- Link ----------------------------------------------------------------- */
 
 .gateway {
-  margin-top: 10px;
+  margin-top: 6px;
   border-top: 1px solid var(--border-soft);
-  padding-top: 8px;
+  padding-top: 6px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
 }
 .gateway-row {
   display: flex;
@@ -159,9 +250,9 @@
 /* --- Pose ----------------------------------------------------------------- */
 
 .pose-error {
-  margin-top: 10px;
+  margin-top: 6px;
   border-top: 1px solid var(--border-soft);
-  padding-top: 8px;
+  padding-top: 6px;
   font-size: 11px;
   font-family: var(--font-mono);
   color: var(--warn);
@@ -182,15 +273,16 @@
 }
 .events li {
   display: flex;
-  gap: 10px;
+  gap: 8px;
   align-items: baseline;
   justify-content: space-between;
   font-size: 11px;
-  padding: 5px 8px;
+  padding: 4px 8px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-soft);
   border-left: 2px solid var(--info);
   color: var(--text-2);
+  min-width: 0;
 }
 .events li.event-warn { border-left-color: var(--warn); }
 .events li.event-error { border-left-color: var(--error); color: #ffd4dc; }
@@ -210,12 +302,12 @@
 
 .subsystem-tile,
 .camera-tile {
-  flex: 1 1 200px;
+  flex: 1 1 190px;
   max-width: 260px;
   display: flex;
   flex-direction: column;
   gap: 3px;
-  padding: 8px 10px;
+  padding: 7px 9px;
   border: 1px solid var(--border-soft);
   border-radius: var(--radius-sm);
   background: var(--surface-2);
