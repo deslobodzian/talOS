@@ -162,7 +162,11 @@ cc_library(
 # relays the launcher's own stdout and stderr (and talos.log) off its threads.
 cc_library(
     name = "child_output",
-    srcs = ["child_output.cc"],
+    srcs = [
+        "child_output.cc",
+        "child_output_internal.h",
+        "launcher_output.cc",
+    ],
     hdrs = ["child_output.h"],
     implementation_deps = ["//talOS/process:signals_blocked"],
     deps = [
@@ -611,7 +615,11 @@ cc_binary(
 # and Studio's review.
 cc_library(
     name = "hardware_record",
-    srcs = ["hardware_record.cc"],
+    srcs = [
+        "hardware_record.cc",
+        "hardware_record_internal.h",
+        "hardware_record_version.cc",
+    ],
     hdrs = ["hardware_record.h"],
     implementation_deps = [
         "//talOS/configuration",

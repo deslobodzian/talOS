@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string>
@@ -11,11 +12,16 @@
 #include <vector>
 
 #include "talOS/events/input_replay.h"
+#include "talOS/events/log/log_reader.h"
 #include "talOS/events/session_manifest.h"
 #include "talOS/events/time.h"
 #include "talOS/schema/identity.h"
 
 namespace talos::event::detail {
+
+inline constexpr std::uint64_t kActiveFilePlace =
+    std::numeric_limits<std::uint64_t>::max();
+inline constexpr std::uint32_t kNoTopic = 0xFFFFFFFF;
 
 std::string Shape(const schema::Identity& schema, std::uint32_t bytes);
 
@@ -151,12 +157,67 @@ struct SessionBuildState {
   bool has_unconsumed_incomplete{false};
 };
 
-// Phase 1 (input_replay.cc): reads every `.tlog` file, verifies session/schema
-// and segment continuity, collects messages/dispatches/damage, and resolves
-// the replayed program's first-run start/end bounds.
+// Structural and record-level continuity across all files of one base log.
+struct LogContinuity {
+  std::string skipped_incomplete;
+  bool has_readable{false};
+  std::string prev_read;
+  std::uint64_t prev_place{0};
+  MonotonicTime prev_origin;
+  std::size_t prev_manifest_size{0};
+  bool prev_truncated{false};
+  std::optional<std::uint64_t> prev_last_dispatch;
+  std::vector<std::optional<std::uint64_t>> prev_last_sent_seq;
+};
+
+// Per-file state initialized by IngestSessionLogs and populated while
+// IngestLogFileRecords scans one opened `.tlog` file.
+struct FileIngestState {
+  std::string log_path;
+  std::string base_log;
+  std::uint64_t place{0};
+  bool own_log{false};
+  std::vector<OwnDispatch>* own_run{nullptr};
+  bool header_continues{false};
+  bool next_segment{false};
+  std::string segment_refusal;
+  bool head_missing_only{false};
+  std::vector<std::uint32_t> topic_of;
+  std::vector<std::uint16_t> watcher_of;
+  std::vector<std::optional<std::int64_t>> timer_offset;
+  std::vector<TimerState> timer_state;
+  bool timer_state_uncertain{false};
+  std::optional<MonotonicTime> run_start;
+  std::optional<MonotonicTime> first_dispatch;
+  std::optional<MonotonicTime> last_event;
+  std::optional<MonotonicTime> gap;
+  std::optional<MonotonicTime> gap_start;
+  std::optional<std::int64_t> last_now;
+  std::vector<std::optional<std::int64_t>> last_receipt;
+  std::vector<std::optional<std::uint64_t>> last_sequence;
+  std::vector<std::optional<std::uint64_t>> last_monotonic_seq;
+  std::vector<std::optional<OpenStretch>> open;
+  bool seen_loss_in_file{false};
+  bool seen_record_in_file{false};
+  std::optional<std::uint64_t> first_file_dispatch;
+  std::optional<std::uint64_t> last_dispatch;
+  std::vector<std::optional<std::uint64_t>> last_sent_seq;
+  ReadLog read;
+};
+
+// Phase 1a (input_replay_load.cc): discovers session files, opens each `.tlog`
+// file, verifies session/schema/segment continuity, delegates record scanning
+// to IngestLogFileRecords, and resolves the replayed program's first-run
+// start/end bounds.
 void IngestSessionLogs(const std::string& path, std::string_view replayed,
                        const std::vector<std::string>& log_paths,
                        SessionBuildState& state);
+
+// Phase 1b (input_replay.cc): scans every record in one opened `.tlog` file,
+// tracking damage stretches, GAP records, dispatch/sequence continuity, timer
+// state, and deduplicated message payloads.
+void IngestLogFileRecords(log::LogReader& reader, const LogContinuity& cont,
+                          FileIngestState& file, SessionBuildState& state);
 
 // Phase 2 (input_replay_analysis.cc): cross-checks `own` against `seen`,
 // validates cross-run sequence monotonicity, and synthesizes `drains` and

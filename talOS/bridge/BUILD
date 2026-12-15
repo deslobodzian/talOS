@@ -29,6 +29,7 @@ cc_library(
     ],
     hdrs = ["node.h"],
     implementation_deps = [
+        "//talOS/configuration",
         "//talOS/driver_station",
         "//talOS/events:events_log",
         "//talOS/events:events_os",
@@ -45,7 +46,6 @@ cc_library(
         "//tools:__pkg__",
     ],
     deps = [
-        "//talOS/configuration",
         "//talOS/events:events_core",
         "//talOS/hardware:bridge_messages",
         "//talOS/hardware:clock_offset",

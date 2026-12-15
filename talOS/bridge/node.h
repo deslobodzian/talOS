@@ -8,7 +8,6 @@
 #include <string>
 
 #include "bridge/bridge_status_generated.h"
-#include "talOS/configuration/config_parser.h"
 #include "talOS/events/stall_guard.h"
 #include "talOS/hardware/clock_offset.h"
 #include "talOS/hardware/messages.h"
@@ -17,6 +16,10 @@
 #include "talOS/ipc/subscriber.h"
 #include "talOS/protocol/frame.h"
 #include "talOS/rtms/wake.h"
+
+namespace talos::config {
+struct RobotConfig;
+}  // namespace talos::config
 
 namespace talos::hardware {
 

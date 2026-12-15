@@ -299,6 +299,7 @@ cc_library(
         "input_replay_analysis.cc",
         "input_replay_driver.cc",
         "input_replay_internal.h",
+        "input_replay_load.cc",
     ],
     hdrs = ["input_replay.h"],
     implementation_deps = [
