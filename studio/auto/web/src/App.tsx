@@ -1,49 +1,26 @@
 // Root application shell for the talOS Autonomous & Spatial Path Builder.
 //
 // Coordinates:
-//   - Initial project load over `HttpAutoClient` against local C++
-//     `//studio/auto:auto_builder` (explicit offline/static-preview instructions
-//     on 404; explicit error banner + `reconnectAttempt` backoff watchdog on
-//     backend failure or sudden server restart).
+//   - Project load, disk reload, conflict resolution, and reconnect watchdog
+//     via `useAutoProjectLifecycle`.
 //   - Path & routine state via `usePathController` and `useRoutineController`.
 //   - Abortable path/routine evaluation & real-time playback via `useAutoEvaluators`.
 //   - Decoupled `PitTelemetryClient` lifecycle and `< 768px` Viewer mode.
 
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {buildActionCatalog} from './action_catalog';
+import {type AutoApiClient, HttpAutoClient} from './api_client';
+import {AutoBannerStack} from './components/AutoBannerStack';
 import {
-  type AutoApiClient,
-  BackendUnavailableError,
-  HttpAutoClient,
-} from './api_client';
-import {
-  DiskConflictBanner,
-  OfflineBackendNotice,
-} from './components/ConflictBanner';
-import {
-  ConfirmDialog,
-  PitOverlayDialog,
-  PromptDialog,
-  RedStampDialog,
-  SaveRoutineDialog,
-} from './components/Dialogs';
-import {FieldCanvas} from './components/FieldCanvas';
+  AutoDialogs,
+  type ConfirmDialogState,
+  type PendingRedStampState,
+  type PromptDialogState,
+} from './components/AutoDialogs';
+import {AutoWorkspace} from './components/AutoWorkspace';
+import {OfflineBackendNotice} from './components/ConflictBanner';
 import {HeaderBar} from './components/HeaderBar';
-import {IconAlert} from './components/Icons';
-import {LeftRail} from './components/LeftRail';
-import {RightInspector} from './components/RightInspector';
-import {TractionStrip} from './components/TractionStrip';
-import {WarningsPanel} from './components/WarningsPanel';
-import {
-  DEFAULT_ROBOT_FOOTPRINT,
-  reversePathSpec,
-  transformPoseForAlliance,
-} from './field_math';
-import {
-  insertWaypointAfter,
-  normalizeManifestTarget,
-  resolveHardwareMaxModuleSpeedMps,
-} from './path_helpers';
+import {transformPoseForAlliance} from './field_math';
 import {
   evaluateStampEligibility,
   PitTelemetryClient,
@@ -57,13 +34,14 @@ import type {
   PlaybackSpeed,
   Pose2D,
   ProjectResponse,
-  RobotManifestResponse,
   Selection,
   TelemetryConnectionState,
   ThemeMode,
   ToolMode,
 } from './types';
 import {useAutoEvaluators} from './useAutoEvaluators';
+import {useAutoKeyboardShortcuts} from './useAutoKeyboardShortcuts';
+import {useAutoProjectLifecycle} from './useAutoProjectLifecycle';
 import {type PathDiskConflict, usePathController} from './usePathController';
 import {
   type RoutineDiskConflict,
@@ -76,8 +54,8 @@ export interface AppProps {
 }
 
 const VIEWER_BREAKPOINT_PX = 768;
-const RECONNECT_INITIAL_DELAY_MS = 1500;
-const RECONNECT_MAX_DELAY_MS = 6000;
+const STAMP_POSE_DECIMALS = 4;
+const STAMP_HEADING_DECIMALS = 5;
 
 function detectInitialTheme(): ThemeMode {
   if (typeof window === 'undefined' || !window.matchMedia) return 'light';
@@ -104,14 +82,10 @@ export const App: React.FC<AppProps> = ({
 
   const [project, setProject] = useState<ProjectResponse | null>(null);
   const [backendError, setBackendError] = useState<string | null>(null);
-  const [isStaticPreview, setIsStaticPreview] = useState(false);
-  const [reconnectAttempt, setReconnectAttempt] = useState(0);
-  const [reconnectEpoch, setReconnectEpoch] = useState(0);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [diskConflict, setDiskConflict] = useState<
     PathDiskConflict | RoutineDiskConflict | null
   >(null);
-  const [isReloading, setIsReloading] = useState(false);
 
   const [alliance, setAlliance] = useState<Alliance>('blue');
   const [flip, setFlip] = useState<AllianceFlip>('rotate');
@@ -134,52 +108,24 @@ export const App: React.FC<AppProps> = ({
   );
   const [showLiveTrail, setShowLiveTrail] = useState(true);
   const [pitDialogOpen, setPitDialogOpen] = useState(false);
-  const [manifestResult, setManifestResult] =
-    useState<RobotManifestResponse | null>(null);
-  const [manifestLoading, setManifestLoading] = useState(false);
 
-  const [confirmState, setConfirmState] = useState<{
-    title: string;
-    message: string;
-    confirmLabel: string;
-    onConfirm: () => void;
-  } | null>(null);
-  const [promptState, setPromptState] = useState<{
-    title: string;
-    label: string;
-    initialValue: string;
-    confirmLabel: string;
-    hint?: string;
-    onSubmit: (value: string) => void;
-  } | null>(null);
-  const [pendingRedStamp, setPendingRedStamp] = useState<{
-    redPose: Pose2D;
-    bluePose: Pose2D;
-    poseStdM: number;
-    source: string;
-  } | null>(null);
+  const [confirmState, setConfirmState] = useState<ConfirmDialogState | null>(
+    null,
+  );
+  const [promptState, setPromptState] = useState<PromptDialogState | null>(
+    null,
+  );
+  const [pendingRedStamp, setPendingRedStamp] =
+    useState<PendingRedStampState | null>(null);
 
-  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const prevBackendErrorRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
   const resetScrubRef = useRef<() => void>(() => {});
+  const resetScrubCallback = useCallback(() => resetScrubRef.current(), []);
 
   const dialogs = useMemo(
     () => ({
-      openConfirm: (cfg: {
-        title: string;
-        message: string;
-        confirmLabel: string;
-        onConfirm: () => void;
-      }) => setConfirmState(cfg),
-      openPrompt: (cfg: {
-        title: string;
-        label: string;
-        initialValue: string;
-        confirmLabel: string;
-        hint?: string;
-        onSubmit: (value: string) => void;
-      }) => setPromptState(cfg),
+      openConfirm: (cfg: ConfirmDialogState) => setConfirmState(cfg),
+      openPrompt: (cfg: PromptDialogState) => setPromptState(cfg),
     }),
     [],
   );
@@ -192,7 +138,7 @@ export const App: React.FC<AppProps> = ({
     mountedRef,
     dialogs,
     onSelect: setSelection,
-    onResetScrub: useCallback(() => resetScrubRef.current(), []),
+    onResetScrub: resetScrubCallback,
     onBackendError: setBackendError,
     onConfigShaUpdate: useCallback((sha: string) => {
       setProject(prev => (prev ? {...prev, config_sha256: sha} : prev));
@@ -226,6 +172,23 @@ export const App: React.FC<AppProps> = ({
     }, []),
   });
 
+  const lifecycle = useAutoProjectLifecycle({
+    activeClient,
+    project,
+    backendError,
+    diskConflict,
+    mountedRef,
+    dialogs,
+    pathCtrl,
+    routineCtrl,
+    onProjectChange: setProject,
+    onSelect: setSelection,
+    onResetScrub: resetScrubCallback,
+    onBackendError: setBackendError,
+    onSaveError: setSaveError,
+    onDiskConflict: setDiskConflict,
+  });
+
   const {
     evaluation,
     evalError,
@@ -245,25 +208,15 @@ export const App: React.FC<AppProps> = ({
     dynamicsOverride,
     isPlaying,
     playbackSpeed,
-    reconnectEpoch,
+    reconnectEpoch: lifecycle.reconnectEpoch,
     onBackendError: setBackendError,
   });
   resetScrubRef.current = resetScrub;
-
-  // Increment `reconnectEpoch` whenever `backendError` clears so evaluators
-  // immediately re-run with current alliance, flip, spec, and routine state.
-  useEffect(() => {
-    if (prevBackendErrorRef.current !== null && backendError === null) {
-      setReconnectEpoch(e => e + 1);
-    }
-    prevBackendErrorRef.current = backendError;
-  }, [backendError]);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
       if (!injectedTelemetry) telemetryClient.dispose();
     };
   }, [injectedTelemetry, telemetryClient]);
@@ -285,183 +238,18 @@ export const App: React.FC<AppProps> = ({
     });
   }, [telemetryClient]);
 
-  const applyLoadedProject = useCallback(
-    (
-      loaded: ProjectResponse,
-      preserve?: {filePath?: string; routineName?: string},
-    ) => {
-      setProject(loaded);
-      pathCtrl.initFromProject(loaded, preserve?.filePath);
-      routineCtrl.initFromProject(loaded, preserve?.routineName);
+  useAutoKeyboardShortcuts({
+    onSavePath: useCallback(() => {
+      void pathCtrl.handleSavePath();
+    }, [pathCtrl.handleSavePath]),
+    onUndo: pathCtrl.handleUndo,
+    onRedo: pathCtrl.handleRedo,
+    onEscape: useCallback(() => {
       setSelection(null);
-      resetScrubRef.current();
-      setBackendError(null);
-      setIsStaticPreview(false);
-      setDiskConflict(null);
-      setSaveError(null);
-      setReconnectAttempt(0);
-    },
-    [pathCtrl.initFromProject, routineCtrl.initFromProject],
-  );
-
-  const performReloadFromDisk = useCallback(async () => {
-    setIsReloading(true);
-    setSaveError(null);
-    try {
-      const res = await activeClient.reload();
-      if (!mountedRef.current) return;
-      if (!res.ok) {
-        setSaveError(res.error);
-        return;
-      }
-      applyLoadedProject(res, {
-        filePath: pathCtrl.activeEntry?.file_path,
-        routineName: routineCtrl.activeRoutine?.name,
-      });
-      setReconnectEpoch(e => e + 1);
-    } catch (err) {
-      if (!mountedRef.current) return;
-      const msg = err instanceof Error ? err.message : 'Reload failed';
-      setSaveError(msg);
-      setBackendError(msg);
-    } finally {
-      if (mountedRef.current) setIsReloading(false);
-    }
-  }, [
-    activeClient,
-    applyLoadedProject,
-    pathCtrl.activeEntry?.file_path,
-    routineCtrl.activeRoutine?.name,
-  ]);
-
-  const handleRequestHeaderReload = useCallback(() => {
-    const hasUnsaved =
-      pathCtrl.isActiveDirty ||
-      pathCtrl.dirtyPathIndices.size > 0 ||
-      routineCtrl.isRoutineDirty;
-    if (hasUnsaved) {
-      dialogs.openConfirm({
-        title: 'Reload workspace from disk?',
-        message:
-          'Reloading from disk will discard unsaved path and routine changes in the editor.',
-        confirmLabel: 'Reload from disk',
-        onConfirm: () => void performReloadFromDisk(),
-      });
-      return;
-    }
-    void performReloadFromDisk();
-  }, [
-    dialogs,
-    pathCtrl.dirtyPathIndices.size,
-    pathCtrl.isActiveDirty,
-    performReloadFromDisk,
-    routineCtrl.isRoutineDirty,
-  ]);
-
-  const handleOverwriteConflict = useCallback(() => {
-    if (!diskConflict) return;
-    if (diskConflict.kind === 'path') {
-      const currentEntry = pathCtrl.paths[diskConflict.pathIndex];
-      const latestSpec =
-        currentEntry && currentEntry.file_path === diskConflict.filePath
-          ? currentEntry.spec
-          : diskConflict.spec;
-      void pathCtrl.handleSavePath(true, {
-        filePath: diskConflict.filePath,
-        spec: latestSpec,
-        pathIndex: diskConflict.pathIndex,
-      });
-    } else {
-      void routineCtrl.retryRoutineSaveWithForce(diskConflict);
-    }
-  }, [diskConflict, pathCtrl, routineCtrl]);
-
-  const loadProject = useCallback(
-    async (clientToUse: AutoApiClient) => {
-      try {
-        const loaded = await clientToUse.getProject();
-        if (!mountedRef.current) return;
-        applyLoadedProject(loaded);
-      } catch (err) {
-        if (!mountedRef.current) return;
-        const staticNotFound =
-          err instanceof BackendUnavailableError && err.isStaticNotFound;
-        setIsStaticPreview(staticNotFound);
-        setBackendError(err instanceof Error ? err.message : String(err));
-      }
-    },
-    [applyLoadedProject],
-  );
-
-  useEffect(() => {
-    void loadProject(activeClient);
-  }, [activeClient, loadProject]);
-
-  // Automatic backend reconnect watchdog driven by explicit `reconnectAttempt`
-  // counter (eliminating identical-string React state no-op). Suppressed in
-  // static preview (HTTP 404) so DevTools is not spammed; Retry triggers load.
-  useEffect(() => {
-    if (!backendError || isStaticPreview) return;
-    if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
-    const delayMs = Math.min(
-      RECONNECT_MAX_DELAY_MS,
-      RECONNECT_INITIAL_DELAY_MS + reconnectAttempt * 1000,
-    );
-    reconnectTimerRef.current = setTimeout(async () => {
-      try {
-        const loaded = await activeClient.getProject();
-        if (!mountedRef.current) return;
-        setBackendError(null);
-        setIsStaticPreview(false);
-        setReconnectAttempt(0);
-        if (!project) {
-          applyLoadedProject(loaded);
-        }
-      } catch {
-        if (mountedRef.current) setReconnectAttempt(prev => prev + 1);
-      }
-    }, delayMs);
-    return () => {
-      if (reconnectTimerRef.current) {
-        clearTimeout(reconnectTimerRef.current);
-        reconnectTimerRef.current = null;
-      }
-    };
-  }, [
-    activeClient,
-    applyLoadedProject,
-    backendError,
-    isStaticPreview,
-    project,
-    reconnectAttempt,
-  ]);
-
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      const inInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
-        e.preventDefault();
-        void pathCtrl.handleSavePath();
-        return;
-      }
-      if (!inInput && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
-        e.preventDefault();
-        if (e.shiftKey) pathCtrl.handleRedo();
-        else pathCtrl.handleUndo();
-        return;
-      }
-      if (!inInput && e.key === 'Escape') {
-        setSelection(null);
-        setTool('select');
-      } else if (!inInput && e.key === ' ') {
-        e.preventDefault();
-        setIsPlaying(p => !p);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [pathCtrl.handleRedo, pathCtrl.handleSavePath, pathCtrl.handleUndo]);
+      setTool('select');
+    }, []),
+    onTogglePlay: useCallback(() => setIsPlaying(p => !p), []),
+  });
 
   const actionCatalog = useMemo(
     () =>
@@ -487,13 +275,13 @@ export const App: React.FC<AppProps> = ({
         waypoints: [
           ...prev.waypoints,
           {
-            x_m: Number(bluePose.x_m.toFixed(4)),
-            y_m: Number(bluePose.y_m.toFixed(4)),
-            heading_rad: Number(bluePose.yaw_rad.toFixed(5)),
+            x_m: Number(bluePose.x_m.toFixed(STAMP_POSE_DECIMALS)),
+            y_m: Number(bluePose.y_m.toFixed(STAMP_POSE_DECIMALS)),
+            heading_rad: Number(bluePose.yaw_rad.toFixed(STAMP_HEADING_DECIMALS)),
             provenance: {
               source,
               timestamp_iso: new Date().toISOString(),
-              pose_std_m: Number(poseStdM.toFixed(4)),
+              pose_std_m: Number(poseStdM.toFixed(STAMP_POSE_DECIMALS)),
             },
           },
         ],
@@ -527,24 +315,6 @@ export const App: React.FC<AppProps> = ({
     commitStampedWaypoint(bluePose, lp.pose_std_m, lp.source);
   }, [alliance, commitStampedWaypoint, flip, project, telemetry]);
 
-  const handleCheckManifest = async (target: string) => {
-    const normalized = normalizeManifestTarget(target);
-    setManifestLoading(true);
-    try {
-      const res = await activeClient.getRobotManifest(normalized);
-      if (mountedRef.current) setManifestResult(res);
-    } catch (err) {
-      if (mountedRef.current) {
-        setManifestResult({
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    } finally {
-      if (mountedRef.current) setManifestLoading(false);
-    }
-  };
-
   return (
     <div className="app-shell">
       <HeaderBar
@@ -559,135 +329,58 @@ export const App: React.FC<AppProps> = ({
         isRoutineDirty={routineCtrl.isRoutineDirty}
         hasRoutineErrors={Boolean(routineValidation && !routineValidation.ok)}
         isSaving={pathCtrl.isSaving}
-        isReloading={isReloading}
+        isReloading={lifecycle.isReloading}
         cycleDurationS={evaluation ? evaluation.duration_s : null}
         routineDurationS={routineEval ? routineEval.total_duration_s : null}
         routineEstimated={routineEstimated}
         autonomousPeriodS={project?.autonomous_period_s}
         telemetry={telemetry}
-        robotManifest={manifestResult}
+        robotManifest={lifecycle.manifestResult}
         localConfigSha256={project?.config_sha256 ?? ''}
         alliance={alliance}
         flip={flip}
         theme={theme}
         onSave={() => void pathCtrl.handleSavePath()}
         onSaveRoutine={() => routineCtrl.setSaveDialogOpen(true)}
-        onReload={handleRequestHeaderReload}
+        onReload={lifecycle.handleRequestHeaderReload}
         onAllianceChange={setAlliance}
         onFlipChange={setFlip}
         onThemeToggle={() => setTheme(t => (t === 'light' ? 'dark' : 'light'))}
         onOpenPitDialog={() => setPitDialogOpen(true)}
       />
 
-      <div className="banner-stack">
-        {backendError && (
-          <div
-            className="banner"
-            data-tone="error"
-            role="alert"
-            data-testid="backend-error-banner"
-          >
-            <div className="banner-copy">
-              <IconAlert />
-              <span>{backendError}</span>
-            </div>
-            <div className="banner-actions">
-              <button
-                type="button"
-                className="btn"
-                onClick={() => void loadProject(activeClient)}
-                data-testid="retry-backend-button"
-              >
-                Retry connection
-              </button>
-            </div>
-          </div>
-        )}
-
-        {diskConflict && (
-          <DiskConflictBanner
-            conflict={diskConflict}
-            isBusy={
-              isReloading || pathCtrl.isSaving || routineCtrl.isSavingRoutine
-            }
-            onReloadFromDisk={() => void performReloadFromDisk()}
-            onOverwriteDisk={handleOverwriteConflict}
-          />
-        )}
-
-        {saveError && (
-          <div
-            className="banner"
-            data-tone="error"
-            role="alert"
-            data-testid="save-error-banner"
-          >
-            <div className="banner-copy">
-              <IconAlert />
-              <span>Save failed (changes remain Unsaved): {saveError}</span>
-            </div>
-            <div className="banner-actions">
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setSaveError(null)}
-              >
-                Dismiss
-              </button>
-            </div>
-          </div>
-        )}
-
-        {evalError && (
-          <div
-            className="banner"
-            data-tone="error"
-            role="alert"
-            data-testid="eval-error-banner"
-          >
-            <div className="banner-copy">
-              <IconAlert />
-              <span>Solver error: {evalError}</span>
-            </div>
-          </div>
-        )}
-
-        {isViewerMode && (
-          <div
-            className="banner"
-            data-tone="warn"
-            data-testid="viewer-mode-banner"
-          >
-            <div className="banner-copy">
-              <span>
-                Geometry editing is disabled below 768px — switch to a wider
-                screen to drag waypoints.
-              </span>
-            </div>
-          </div>
-        )}
-
-        {project && (
-          <WarningsPanel
-            loadWarnings={project.load_warnings ?? []}
-            evaluation={evaluation}
-            routineEval={routineEval}
-            onScrubToS={setScrubByS}
-            onSelectStep={idx => {
-              setLeftTab('routine');
-              setSelection({kind: 'step', index: idx});
-            }}
-          />
-        )}
-      </div>
+      <AutoBannerStack
+        project={project}
+        backendError={backendError}
+        diskConflict={diskConflict}
+        saveError={saveError}
+        evalError={evalError}
+        isViewerMode={isViewerMode}
+        isConflictBusy={
+          lifecycle.isReloading ||
+          pathCtrl.isSaving ||
+          routineCtrl.isSavingRoutine
+        }
+        evaluation={evaluation}
+        routineEval={routineEval}
+        onRetryBackend={() => void lifecycle.loadProject(activeClient)}
+        onReloadFromDisk={() => void lifecycle.performReloadFromDisk()}
+        onOverwriteConflict={lifecycle.handleOverwriteConflict}
+        onDismissSaveError={() => setSaveError(null)}
+        onScrubToS={setScrubByS}
+        onSelectStep={idx => {
+          setLeftTab('routine');
+          setSelection({kind: 'step', index: idx});
+        }}
+      />
 
       {!project ? (
         <main className="stage-main" style={{padding: 24}}>
           {backendError ? (
             <OfflineBackendNotice
-              isStaticPreview={isStaticPreview}
+              isStaticPreview={lifecycle.isStaticPreview}
               error={backendError}
-              onRetry={() => void loadProject(activeClient)}
+              onRetry={() => void lifecycle.loadProject(activeClient)}
             />
           ) : (
             <p className="inspector-empty" data-testid="loading-state">
@@ -711,247 +404,80 @@ export const App: React.FC<AppProps> = ({
           </div>
         </main>
       ) : (
-        <div className="workspace">
-          <LeftRail
-            activeTab={leftTab}
-            routines={routineCtrl.routines}
-            activeRoutineIndex={routineCtrl.activeRoutineIndex}
-            isRoutineDirty={routineCtrl.isRoutineDirty}
-            isDemo={Boolean(isDemo)}
-            isViewerMode={isViewerMode}
-            routineValidation={routineValidation}
-            routineEval={routineEval}
-            paths={pathCtrl.paths}
-            activePathIndex={pathCtrl.activePathIndex}
-            dirtyPathIndices={pathCtrl.dirtyPathIndices}
-            zones={pathCtrl.activeSpec.zones}
-            poses={project.poses}
-            actions={project.actions}
-            actionCatalog={actionCatalog}
-            subsystems={project.subsystems ?? []}
-            autonomousTomlPath={project.autonomous_toml_path}
-            selection={selection}
-            importError={pathCtrl.importError}
-            onTabChange={setLeftTab}
-            onSelectRoutine={idx => {
-              routineCtrl.setActiveRoutineIndex(idx);
-              setSelection(null);
-            }}
-            onCreateRoutine={routineCtrl.handleCreateRoutine}
-            onDuplicateRoutine={routineCtrl.handleDuplicateRoutine}
-            onRenameRoutine={routineCtrl.handleRenameRoutine}
-            onDeleteRoutine={routineCtrl.handleDeleteRoutine}
-            onSaveRoutine={() => routineCtrl.setSaveDialogOpen(true)}
-            onUpdateStartPose={routineCtrl.handleUpdateStartPose}
-            onMatchFirstPathStart={routineCtrl.handleMatchFirstPathStart}
-            onSelectStep={idx => setSelection({kind: 'step', index: idx})}
-            onReorderStep={routineCtrl.handleReorderStep}
-            onAddStep={routineCtrl.handleAddStep}
-            onRequestDeleteStep={routineCtrl.requestDeleteStep}
-            onSelectPath={pathCtrl.selectPath}
-            onCreatePath={pathCtrl.handleCreatePath}
-            onDuplicatePath={pathCtrl.handleDuplicatePath}
-            onRenamePath={pathCtrl.handleRenamePath}
-            onDeletePath={pathCtrl.handleDeletePath}
-            onImportPathText={pathCtrl.handleImportPathText}
-            onImportChoreoText={(text, fname) =>
-              void pathCtrl.handleImportChoreoText(text, fname)
-            }
-            onExportActivePath={pathCtrl.handleExportActivePath}
-            onSelectZone={idx => setSelection({kind: 'zone', index: idx})}
-            onAddZone={() =>
-              pathCtrl.handleAddZone(evaluation?.total_length_m ?? 6)
-            }
-            onAppendPoseWaypoint={pathCtrl.handleAppendPoseWaypoint}
-            onAddActionToRoutine={actionName => {
-              routineCtrl.handleAddStep(`do ${actionName}`);
-              setLeftTab('routine');
-            }}
-            onPlaceActionOnPath={actionName =>
-              pathCtrl.handlePlaceActionOnPath(actionName, scrubS)
-            }
-          />
-
-          <main className="stage-main">
-            <FieldCanvas
-              field={project.field}
-              spec={pathCtrl.activeSpec}
-              evaluation={evaluation}
-              routineEval={routineEval}
-              routineStartPose={routineCtrl.activeRoutine?.start_pose}
-              robotFootprint={project.robot_footprint ?? DEFAULT_ROBOT_FOOTPRINT}
-              apriltags={project.apriltags ?? []}
-              alliance={alliance}
-              flip={flip}
-              theme={theme}
-              tool={tool}
-              selection={selection}
-              scrubS={scrubS}
-              isPlaying={isPlaying}
-              playbackSpeed={playbackSpeed}
-              gridSnapM={gridSnapM}
-              angleSnap={angleSnap}
-              showAprilTags={showAprilTags}
-              canUndo={pathCtrl.canUndo}
-              canRedo={pathCtrl.canRedo}
-              isViewerMode={isViewerMode}
-              isEvalStale={backendError !== null}
-              showLiveTrail={showLiveTrail}
-              telemetry={telemetry}
-              telemetryClient={telemetryClient}
-              defaultActionName={project.actions[0]?.name ?? 'intake_on'}
-              onToolChange={setTool}
-              onSelect={setSelection}
-              onScrubSChange={setScrubByS}
-              onTogglePlay={() => setIsPlaying(p => !p)}
-              onPlaybackSpeedChange={setPlaybackSpeed}
-              onGridSnapChange={setGridSnapM}
-              onToggleAngleSnap={() => setAngleSnap(a => !a)}
-              onToggleAprilTags={() => setShowAprilTags(s => !s)}
-              onReversePath={() => {
-                const len = evaluation?.total_length_m ?? 0;
-                pathCtrl.mutateActiveSpec(prev => reversePathSpec(prev, len));
-              }}
-              onUndo={pathCtrl.handleUndo}
-              onRedo={pathCtrl.handleRedo}
-              onMutateSpec={pathCtrl.mutateActiveSpec}
-              onRequestStampPose={handleRequestStampPose}
-            />
-
-            <TractionStrip
-              evaluation={evaluation}
-              events={pathCtrl.activeSpec.events}
-              hardwareCapMps={
-                resolveHardwareMaxModuleSpeedMps(
-                  project.dynamics,
-                  dynamicsOverride,
-                  evaluation,
-                ).effectiveCapMps
-              }
-              isStale={backendError !== null}
-              scrubS={scrubS}
-              scrubT={scrubT}
-              theme={theme}
-              onScrubSChange={setScrubByS}
-              onSelectEvent={idx => setSelection({kind: 'event', index: idx})}
-            />
-          </main>
-
-          <RightInspector
-            spec={pathCtrl.activeSpec}
-            evaluation={evaluation}
-            routine={routineCtrl.activeRoutine}
-            routineValidation={routineValidation}
-            routineEval={routineEval}
-            paths={pathCtrl.paths}
-            poses={project.poses}
-            actions={project.actions}
-            subsystems={project.subsystems ?? []}
-            baseDynamics={project.dynamics}
-            dynamicsOverride={dynamicsOverride}
-            autonomousPeriodS={project.autonomous_period_s}
-            alliance={alliance}
-            selection={selection}
-            isViewerMode={isViewerMode}
-            onSelect={setSelection}
-            onMutateSpec={pathCtrl.mutateActiveSpec}
-            onDynamicsOverrideChange={setDynamicsOverride}
-            onInsertWaypointAfter={idx => {
-              if (!pathCtrl.activeSpec) return;
-              const {nextSpec, insertedIndex} = insertWaypointAfter(
-                pathCtrl.activeSpec,
-                idx,
-              );
-              pathCtrl.mutateActiveSpec(() => nextSpec);
-              setSelection({kind: 'waypoint', index: insertedIndex});
-            }}
-            onUpdateStep={routineCtrl.handleUpdateStep}
-            onRequestDeleteSelection={() => {
-              if (!selection) return;
-              if (selection.kind === 'step') {
-                routineCtrl.requestDeleteStep(selection.index);
-              } else {
-                pathCtrl.requestDeletePathSelection(selection);
-              }
-            }}
-          />
-        </div>
+        <AutoWorkspace
+          project={project}
+          activeSpec={pathCtrl.activeSpec}
+          pathCtrl={pathCtrl}
+          routineCtrl={routineCtrl}
+          actionCatalog={actionCatalog}
+          evaluation={evaluation}
+          routineValidation={routineValidation}
+          routineEval={routineEval}
+          leftTab={leftTab}
+          alliance={alliance}
+          flip={flip}
+          theme={theme}
+          tool={tool}
+          selection={selection}
+          scrubS={scrubS}
+          scrubT={scrubT}
+          isPlaying={isPlaying}
+          playbackSpeed={playbackSpeed}
+          gridSnapM={gridSnapM}
+          angleSnap={angleSnap}
+          showAprilTags={showAprilTags}
+          dynamicsOverride={dynamicsOverride}
+          isDemo={Boolean(isDemo)}
+          isViewerMode={isViewerMode}
+          isEvalStale={backendError !== null}
+          showLiveTrail={showLiveTrail}
+          telemetry={telemetry}
+          telemetryClient={telemetryClient}
+          onLeftTabChange={setLeftTab}
+          onToolChange={setTool}
+          onSelect={setSelection}
+          onScrubSChange={setScrubByS}
+          onTogglePlay={() => setIsPlaying(p => !p)}
+          onPlaybackSpeedChange={setPlaybackSpeed}
+          onGridSnapChange={setGridSnapM}
+          onToggleAngleSnap={() => setAngleSnap(a => !a)}
+          onToggleAprilTags={() => setShowAprilTags(s => !s)}
+          onDynamicsOverrideChange={setDynamicsOverride}
+          onRequestStampPose={handleRequestStampPose}
+        />
       )}
 
-      <ConfirmDialog
-        open={confirmState !== null}
-        title={confirmState?.title ?? ''}
-        message={confirmState?.message ?? ''}
-        confirmLabel={confirmState?.confirmLabel ?? 'Confirm'}
-        onConfirm={() => {
-          const fn = confirmState?.onConfirm;
-          setConfirmState(null);
-          fn?.();
-        }}
-        onCancel={() => setConfirmState(null)}
-      />
-
-      <PromptDialog
-        open={promptState !== null}
-        title={promptState?.title ?? ''}
-        label={promptState?.label ?? ''}
-        initialValue={promptState?.initialValue ?? ''}
-        confirmLabel={promptState?.confirmLabel ?? 'Confirm'}
-        hint={promptState?.hint}
-        onSubmit={val => {
-          const fn = promptState?.onSubmit;
-          setPromptState(null);
-          fn?.(val);
-        }}
-        onCancel={() => setPromptState(null)}
-      />
-
-      <SaveRoutineDialog
-        open={routineCtrl.saveDialogOpen && routineCtrl.activeRoutine !== null}
-        routineName={routineCtrl.activeRoutine?.name ?? ''}
-        autonomousTomlPath={project?.autonomous_toml_path ?? 'autonomous.toml'}
-        unifiedDiff={routineValidation?.unified_diff ?? ''}
-        warnings={routineValidation?.warnings ?? []}
-        isSaving={routineCtrl.isSavingRoutine}
-        onConfirm={() => void routineCtrl.handleConfirmSaveRoutine()}
-        onCancel={() => routineCtrl.setSaveDialogOpen(false)}
-      />
-
-      <RedStampDialog
-        open={pendingRedStamp !== null}
-        redPose={pendingRedStamp?.redPose ?? null}
-        bluePose={pendingRedStamp?.bluePose ?? null}
+      <AutoDialogs
+        confirmState={confirmState}
+        promptState={promptState}
+        pendingRedStamp={pendingRedStamp}
         flip={flip}
-        poseStdM={pendingRedStamp?.poseStdM ?? 0}
-        source={pendingRedStamp?.source ?? ''}
-        onConfirm={() => {
-          if (pendingRedStamp) {
-            commitStampedWaypoint(
-              pendingRedStamp.bluePose,
-              pendingRedStamp.poseStdM,
-              pendingRedStamp.source,
-            );
-          }
-          setPendingRedStamp(null);
-        }}
-        onCancel={() => setPendingRedStamp(null)}
-      />
-
-      <PitOverlayDialog
-        open={pitDialogOpen}
+        saveRoutineDialogOpen={routineCtrl.saveDialogOpen}
+        activeRoutine={routineCtrl.activeRoutine}
+        autonomousTomlPath={project?.autonomous_toml_path ?? 'autonomous.toml'}
+        routineValidation={routineValidation}
+        isSavingRoutine={routineCtrl.isSavingRoutine}
+        pitDialogOpen={pitDialogOpen}
         telemetry={telemetry}
         showLiveTrail={showLiveTrail}
-        manifestResult={manifestResult}
+        manifestResult={lifecycle.manifestResult}
         localConfigSha256={project?.config_sha256 ?? ''}
-        manifestLoading={manifestLoading}
-        onConnect={target => telemetryClient.connect(target)}
-        onDisconnect={() => telemetryClient.disconnect()}
-        onStartReplay={() =>
-          telemetryClient.startReplay(pathCtrl.activeSpec?.waypoints ?? [])
+        manifestLoading={lifecycle.manifestLoading}
+        activeWaypoints={pathCtrl.activeSpec?.waypoints ?? []}
+        onCloseConfirm={() => setConfirmState(null)}
+        onClosePrompt={() => setPromptState(null)}
+        onConfirmSaveRoutine={() => void routineCtrl.handleConfirmSaveRoutine()}
+        onCancelSaveRoutine={() => routineCtrl.setSaveDialogOpen(false)}
+        onConfirmRedStamp={stamp =>
+          commitStampedWaypoint(stamp.bluePose, stamp.poseStdM, stamp.source)
         }
-        onCheckManifest={target => void handleCheckManifest(target)}
+        onCancelRedStamp={() => setPendingRedStamp(null)}
+        onConnectTelemetry={target => telemetryClient.connect(target)}
+        onDisconnectTelemetry={() => telemetryClient.disconnect()}
+        onStartReplay={waypoints => telemetryClient.startReplay(waypoints)}
+        onCheckManifest={target => void lifecycle.handleCheckManifest(target)}
         onToggleTrail={setShowLiveTrail}
-        onClose={() => setPitDialogOpen(false)}
+        onClosePitDialog={() => setPitDialogOpen(false)}
       />
     </div>
   );
