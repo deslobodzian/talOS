@@ -76,37 +76,45 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
   font: 10px var(--font-mono);
 }
-.channel-drawer-group h4 {
-  margin: 8px 0 3px;
+.channel-drawer-header {
+  display: flex;
+  align-items: center;
+  height: 22px;
+  margin: 0;
+  padding-top: 4px;
   font: 8px var(--font-sans);
   letter-spacing: 1.1px;
   text-transform: uppercase;
   color: var(--faint);
 }
-.channel-drawer-group label {
+.channel-drawer-row {
   display: flex;
   align-items: center;
+  height: 22px;
   gap: 8px;
-  padding: 2px 4px;
+  padding: 0 4px;
   border-radius: 3px;
   cursor: pointer;
   color: var(--text-3);
+  overflow: hidden;
+  white-space: nowrap;
 }
-.channel-drawer-group label:hover {
+.channel-drawer-row .channel-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.channel-drawer-row:hover {
   background: var(--surface-hover);
 }
-.channel-drawer-group label.selected {
+.channel-drawer-row.selected {
   color: var(--accent);
 }
-.channel-drawer-group label input {
+.channel-drawer-row input {
   accent-color: var(--accent);
 }
-.channel-drawer-group label em {
+.channel-drawer-row em {
   font-style: normal;
   color: #6e839a;
   margin-left: auto;

@@ -22,6 +22,7 @@ import type {LayoutNode} from '../src/layout/types';
 import {inspectorPanel, type InspectorConfig} from '../src/panels/inspector';
 import {channelAge} from '../src/panels/inspector/staleness';
 import type {PanelProps} from '../src/panels/types';
+import {Sparkline} from '../src/ui/Sparkline';
 
 function frame(t_ns: bigint, channels: Record<string, number>): Snapshot {
   return {
@@ -191,4 +192,18 @@ test('clicking + in Inspector adds the channel to Plot state without duplicating
     if (origClipboard) Object.defineProperty(globalThis, 'navigator', origClipboard);
     else delete (globalThis as {navigator?: unknown}).navigator;
   }
+});
+
+test('Sparkline decimates long live histories while preserving spikes and NaN gaps', () => {
+  const n = 3000;
+  const values = new Float64Array(n);
+  values[1234] = 100;  // single-sample spike must survive decimation
+  values[2000] = NaN;  // gap must split into two polylines
+  const html = renderToStaticMarkup(<Sparkline values={values} width={90} height={20}/>);
+  const matches = [...html.matchAll(/points="([^"]+)"/g)];
+  assert.equal(matches.length, 2, 'expected two polyline runs split by NaN gap');
+  const pts = matches.flatMap(m => m[1].trim().split(/\s+/));
+  assert.ok(pts.length <= 180, `expected <= 180 decimated vertices, got ${pts.length}`);
+  const ys = pts.map(p => Number(p.split(',')[1]));
+  assert.ok(Math.min(...ys) <= 2.1, 'expected 100-unit spike to reach top of sparkline (y≈2)');
 });

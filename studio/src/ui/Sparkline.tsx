@@ -33,6 +33,8 @@ export function Sparkline({values, width = 120, height = 28, stroke = '#48e1cf',
       return (v * 0.5 - min * 0.5) / halfSpan;
     };
     const pad = 2;
+    const innerW = Math.max(1, width - 2 * pad);
+    const innerH = Math.max(1, height - 2 * pad);
     const out: string[] = [];
     const runs: string[] = [];
     const endRun = () => {
@@ -43,17 +45,70 @@ export function Sparkline({values, width = 120, height = 28, stroke = '#48e1cf',
       }
       out.length = 0;
     };
-    for (let i = 0; i < n; i++) {
-      const v = values[i];
-      if (!Number.isFinite(v)) {
-        endRun();
-        continue;
-      }
-      const x = (n === 1 ? .5 : i / (n - 1)) * (width - 2 * pad) + pad;
-      const y = height - pad - norm(v) * (height - 2 * pad);
+    const buckets = Math.max(1, Math.floor(innerW));
+    const pushPoint = (x: number, v: number) => {
+      const y = height - pad - norm(v) * innerH;
       out.push(`${x.toFixed(1)},${y.toFixed(1)}`);
+    };
+
+    if (n <= buckets * 2) {
+      for (let i = 0; i < n; i++) {
+        const v = values[i];
+        if (!Number.isFinite(v)) {
+          endRun();
+          continue;
+        }
+        const x = (n === 1 ? .5 : i / (n - 1)) * innerW + pad;
+        pushPoint(x, v);
+      }
+      endRun();
+    } else {
+      // Min/max pixel-bucket decimation: keeps <= 2 vertices per horizontal
+      // pixel so 30 s @ 100 Hz (3,000 samples) renders ~170 SVG vertices
+      // instead of 3,000 while preserving every single-sample spike and NaN gap.
+      const invN = 1 / (n - 1);
+      let curBucket = -1;
+      let curMin = Infinity, curMax = -Infinity;
+      let minIdx = 0, maxIdx = 0;
+      const flushBucket = () => {
+        if (curBucket < 0) return;
+        const x = (buckets === 1 ? .5 : curBucket / (buckets - 1)) * innerW + pad;
+        if (curMin === curMax) {
+          pushPoint(x, curMin);
+        } else if (minIdx <= maxIdx) {
+          pushPoint(x, curMin);
+          pushPoint(x, curMax);
+        } else {
+          pushPoint(x, curMax);
+          pushPoint(x, curMin);
+        }
+        curBucket = -1;
+        curMin = Infinity;
+        curMax = -Infinity;
+      };
+      for (let i = 0; i < n; i++) {
+        const v = values[i];
+        if (!Number.isFinite(v)) {
+          flushBucket();
+          endRun();
+          continue;
+        }
+        const b = Math.min(buckets - 1, Math.floor(i * invN * buckets));
+        if (b !== curBucket) {
+          flushBucket();
+          curBucket = b;
+          curMin = v;
+          curMax = v;
+          minIdx = i;
+          maxIdx = i;
+        } else {
+          if (v < curMin) { curMin = v; minIdx = i; }
+          if (v > curMax) { curMax = v; maxIdx = i; }
+        }
+      }
+      flushBucket();
+      endRun();
     }
-    endRun();
     return runs;
   }, [values, width, height]);
 

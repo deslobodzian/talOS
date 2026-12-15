@@ -6,16 +6,10 @@
 // channels, a direct "add to plot" action wired to the Plot panel (opening one
 // if needed), and a secondary copy-name button.
 
-import {useEffect, useMemo, useState} from 'react';
+import {useEffect, useMemo, useRef, useState} from 'react';
 
-import {
-  useDictionary,
-  usePlayback,
-  useSeries,
-  useSnapshot,
-  useSource,
-  useSourceVersion
-} from '../../data/hooks';
+import {readingClock, sampleStale} from '../../data/freshness';
+import {useThrottledLiveTick} from '../../data/hooks';
 import type {ChannelInfo} from '../../data/types';
 import {usePanelNavigation} from '../../layout/navigation';
 import {channelDisplayName} from '../../ui/channel';
@@ -24,7 +18,7 @@ import {duration, integer} from '../../ui/formatters';
 import {EmptyState} from '../../ui/primitives';
 import {Sparkline} from '../../ui/Sparkline';
 import type {PanelDefinition} from '../types';
-import {channelAge} from './staleness';
+import {channelAge, type ChannelAge} from './staleness';
 import './inspector.css';
 
 export type InspectorConfig = Record<string, never>;
@@ -70,19 +64,23 @@ function groupKey(name: string): string {
 }
 
 const EMPTY = new Float64Array(0);
-// Cap per-render sparkline series fan-out on large recorded dictionaries so
-// opening the Inspector never floods the review server; collapsing groups or
-// filtering brings any group's sparklines into this budget.
+// Cap per-render sparkline series fan-out on large dictionaries so opening the
+// Inspector never floods the review server or slices hundreds of off-screen
+// live channels; scrolling or filtering brings visible rows into this budget.
 export const MAX_RECORDED_SPARKLINE_CHANNELS = 64;
 const SPARKLINE_WIDTH = 90;
 const FEEDBACK_DURATION_MS = 1500;
+const LIVE_UPDATE_INTERVAL_MS = 125;  // ~8 Hz live table/sparkline refresh
+const ROW_HEIGHT_PX = 30;
+const OVERSCAN_ROWS = 10;
+
+type FlatRow =
+    |{kind: 'group'; key: string; count: number; open: boolean}
+    |{kind: 'channel'; channel: ChannelInfo};
 
 function InspectorPanel() {
-  const source = useSource();
-  useSourceVersion();
-  const snapshot = useSnapshot();
-  const dictionary = useDictionary();
-  const playback = usePlayback();
+  const {source, version, playback, snapshot, dictionary} =
+      useThrottledLiveTick(LIVE_UPDATE_INTERVAL_MS);
   const navigation = usePanelNavigation();
   const [filter, setFilter] = useState('');
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
@@ -90,6 +88,8 @@ function InspectorPanel() {
     channel: string;
     kind: 'added'|'copied';
   }|null>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [viewport, setViewport] = useState({top: 0, height: 0});
   const needle = filter.trim().toLowerCase();
 
   useEffect(() => {
@@ -97,6 +97,22 @@ function InspectorPanel() {
     const id = setTimeout(() => setFeedback(null), FEEDBACK_DURATION_MS);
     return () => clearTimeout(id);
   }, [feedback]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const measure = () => {
+      setViewport(prev =>
+          prev.height === el.clientHeight && prev.top === el.scrollTop ?
+              prev :
+              {top: el.scrollTop, height: el.clientHeight});
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   const groups = useMemo(() => {
     const visible = needle ?
@@ -123,21 +139,54 @@ function InspectorPanel() {
         }));
   }, [dictionary, needle]);
 
-  const sparklineNames = useMemo(() => {
-    const names: string[] = [];
-    const cap = source.kind === 'recorded' ? MAX_RECORDED_SPARKLINE_CHANNELS : Infinity;
+  const rows = useMemo<FlatRow[]>(() => {
+    const list: FlatRow[] = [];
     for (const g of groups) {
-      if (collapsed.has(g.key)) continue;
-      for (const c of g.channels) {
-        if (c.labels.length > 0) continue;
-        if (names.length >= cap) return names;
-        names.push(c.name);
+      const open = !collapsed.has(g.key);
+      list.push({kind: 'group', key: g.key, count: g.channels.length, open});
+      if (open) {
+        for (const c of g.channels) list.push({kind: 'channel', channel: c});
       }
     }
-    return names;
-  }, [groups, collapsed, source.kind]);
+    return list;
+  }, [groups, collapsed]);
 
-  const series30 = useSeries(sparklineNames, {seconds: 30}, SPARKLINE_WIDTH);
+  // Virtualize when measured in the browser; on SSR (height === 0) render all
+  // rows so server-rendered tests see the full channel list.
+  const virtualized = viewport.height > 0;
+  const startIndex = virtualized ?
+      Math.max(0, Math.floor(viewport.top / ROW_HEIGHT_PX) - OVERSCAN_ROWS) :
+      0;
+  const endIndex = virtualized ?
+      Math.min(rows.length,
+               Math.ceil((viewport.top + viewport.height) / ROW_HEIGHT_PX) +
+                   OVERSCAN_ROWS) :
+      rows.length;
+  const visibleRows = useMemo(
+      () => rows.slice(startIndex, endIndex), [rows, startIndex, endIndex]);
+  const topPad = virtualized ? startIndex * ROW_HEIGHT_PX : 0;
+  const bottomPad = virtualized ? (rows.length - endIndex) * ROW_HEIGHT_PX : 0;
+
+  const sparklineNames = useMemo(() => {
+    const names: string[] = [];
+    const cap = source.kind === 'recorded' || virtualized ?
+        MAX_RECORDED_SPARKLINE_CHANNELS :
+        Infinity;
+    for (const row of visibleRows) {
+      if (row.kind !== 'channel') continue;
+      if (row.channel.labels.length > 0) continue;
+      if (names.length >= cap) return names;
+      names.push(row.channel.name);
+    }
+    return names;
+  }, [visibleRows, source.kind, virtualized]);
+
+  const sparklineKey = sparklineNames.join('\u0000');
+  const series30 = useMemo(
+      () => source.series(sparklineNames, {seconds: 30}, playback.cursor_ns,
+                          SPARKLINE_WIDTH),
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      [source, version, sparklineKey, playback.cursor_ns]);
 
   const toggleGroup = (key: string) => {
     setCollapsed(prev => {
@@ -164,6 +213,19 @@ function InspectorPanel() {
 
   const visibleCount = groups.reduce((n, g) => n + g.channels.length, 0);
 
+  // Precompute live snapshot age once per render so rows present in the
+  // current live snapshot skip per-channel BigInt binary searches.
+  const liveSnapshotAge = useMemo<ChannelAge|null>(() => {
+    if (source.kind !== 'live' || !snapshot) return null;
+    const clock = readingClock(playback);
+    if (clock === null) return {age_ns: null, stale: true};
+    const age = BigInt(clock) - BigInt(snapshot.timestamp_ns);
+    return {
+      age_ns: age > 0n ? age.toString() : '0',
+      stale: sampleStale(snapshot.timestamp_ns, clock)
+    };
+  }, [source.kind, snapshot, playback]);
+
   return <div className="inspector">
     <FreshnessNotice/>
     <div className="system-toolbar">
@@ -174,110 +236,134 @@ function InspectorPanel() {
         <span>{visibleCount} / {dictionary.length} channels</span>
       </div>
     </div>
-    <div className="inspector-groups">
-      {groups.map(g => {
-        const open = !collapsed.has(g.key);
-        return <section className="inspector-group" key={g.key}>
-          <button className="group-header" aria-expanded={open}
-                  onClick={() => toggleGroup(g.key)}>
-            <span className="chevron">{open ? '▾' : '▸'}</span>
-            <span className="group-name">{g.key}</span>
-            <span className="group-count">{g.channels.length}</span>
-          </button>
-          {open && <table className="grid">
-            <thead>
-              <tr>
-                <th>Channel</th>
-                <th>Value</th>
-                <th>Unit</th>
-                <th>Age</th>
-                <th className="right">30 s</th>
-                <th className="right"></th>
-              </tr>
-            </thead>
-            <tbody>
-              {g.channels.map(c => {
-                const value = snapshot?.channels[c.name];
-                const kind = kindOf(c, value);
-                const age = channelAge(source, c.name, playback);
-                const values = series30.values[c.name] ?? EMPTY;
-                return <tr key={c.name}>
-                  <td><code>{channelDisplayName(c.name)}</code></td>
-                  <td>{kind === 'boolean' ?
-                      <span className={'pill ' + (value === 1 ? 'on' : 'off')}>
-                        {value === undefined ? '—' : value === 1 ? 'on' : 'off'}
-                      </span> :
-                      <b>{value === undefined ? '—' :
-                          kind === 'enum' && Number.isInteger(value) &&
-                                  value >= 0 && value < c.labels.length ?
-                              c.labels[value] :
-                              formatValue(value, snapshot?.exact?.[c.name])}</b>}</td>
-                  <td>{c.unit || <span className="text-muted">—</span>}</td>
-                  <td>{age === null ?
-                      <span className="text-muted">—</span> :
-                      <span className={age.stale ? 'text-warn' : undefined}>
-                        {age.age_ns === null ? 'unknown' :
-                         age.age_ns === '0' ? <span className="age-fresh">now</span> :
-                         duration(age.age_ns)}
-                        {age.stale && <em> · STALE</em>}
-                      </span>}</td>
-                  <td className="right">
-                    {c.labels.length === 0 &&
-                        <Sparkline values={values} width={90} height={20}/>}
-                  </td>
-                  <td className="right">
-                    <span className="inspector-row-actions">
-                      {(() => {
-                        const justAdded = feedback?.channel === c.name &&
-                            feedback.kind === 'added';
-                        const inPlot = navigation.plottedChannels.has(c.name);
-                        const label = justAdded ? 'Added' :
-                                      inPlot ? 'In plot' : '+';
-                        const title = justAdded ?
-                            `Added ${c.name} to Plot` :
-                            inPlot ? `${c.name} is already in Plot` :
-                                     `Add ${c.name} to Plot`;
-                        return <button
-                            type="button"
-                            className={'add-plot' +
-                                (justAdded || inPlot ? ' in-plot' : '')}
-                            title={title}
-                            aria-label={inPlot && !justAdded ?
-                                `${c.name} is in plot` :
-                                `Add ${c.name} to plot`}
-                            onClick={() => addToPlot(c.name)}>
-                          {label}
-                        </button>;
-                      })()}
-                      <button
-                          type="button"
-                          className={'copy-channel' +
-                              (feedback?.channel === c.name &&
-                                       feedback.kind === 'copied' ?
-                                   ' copied' :
-                                   '')}
-                          title={`Copy "${c.name}"`}
-                          aria-label={`Copy ${c.name} channel name`}
-                          onClick={() => copyName(c.name)}>
-                        {feedback?.channel === c.name &&
-                                 feedback.kind === 'copied' ?
-                             'Copied' :
-                             <svg width="12" height="12" viewBox="0 0 16 16"
-                                  fill="none" stroke="currentColor"
-                                  strokeWidth="1.5" aria-hidden="true">
-                               <rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1"/>
-                               <path d="M10.5 5.5V3.5a1 1 0 0 0-1-1H3.5a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2"/>
-                             </svg>}
-                      </button>
-                    </span>
-                  </td>
-                </tr>;
-              })}
-            </tbody>
-          </table>}
-        </section>;
-      })}
-      {!groups.length && <EmptyState>
+    <div className="inspector-groups" ref={scrollRef}
+         onScroll={e => {
+           const el = e.currentTarget;
+           setViewport(prev =>
+               prev.top === el.scrollTop && prev.height === el.clientHeight ?
+                   prev :
+                   {top: el.scrollTop, height: el.clientHeight});
+         }}>
+      {rows.length > 0 ? <table className="grid inspector-grid">
+        <colgroup>
+          <col/>
+          <col style={{width: '96px'}}/>
+          <col style={{width: '62px'}}/>
+          <col style={{width: '84px'}}/>
+          <col style={{width: '104px'}}/>
+          <col style={{width: '86px'}}/>
+        </colgroup>
+        <thead>
+          <tr>
+            <th>Channel</th>
+            <th>Value</th>
+            <th>Unit</th>
+            <th>Age</th>
+            <th className="right">30 s</th>
+            <th className="right"></th>
+          </tr>
+        </thead>
+        <tbody>
+          {topPad > 0 && <tr className="virtual-spacer" aria-hidden="true">
+            <td colSpan={6} style={{height: topPad}}/>
+          </tr>}
+          {visibleRows.map(row => {
+            if (row.kind === 'group') {
+              return <tr className="inspector-group-row" key={`g:${row.key}`}>
+                <td colSpan={6}>
+                  <button className="group-header" aria-expanded={row.open}
+                          onClick={() => toggleGroup(row.key)}>
+                    <span className="chevron">{row.open ? '▾' : '▸'}</span>
+                    <span className="group-name">{row.key}</span>
+                    <span className="group-count">{row.count}</span>
+                  </button>
+                </td>
+              </tr>;
+            }
+            const c = row.channel;
+            const inSnapshot = snapshot !== null &&
+                Object.prototype.hasOwnProperty.call(snapshot.channels, c.name);
+            const value = inSnapshot ? snapshot.channels[c.name] : undefined;
+            const kind = kindOf(c, value);
+            const age = inSnapshot && liveSnapshotAge !== null ?
+                liveSnapshotAge :
+                channelAge(source, c.name, playback);
+            const values = series30.values[c.name] ?? EMPTY;
+            const justAdded = feedback?.channel === c.name &&
+                feedback.kind === 'added';
+            const inPlot = navigation.plottedChannels.has(c.name);
+            const label = justAdded ? 'Added' :
+                          inPlot ? 'In plot' : '+';
+            const title = justAdded ?
+                `Added ${c.name} to Plot` :
+                inPlot ? `${c.name} is already in Plot` :
+                         `Add ${c.name} to Plot`;
+            return <tr className="inspector-channel-row" key={c.name}>
+              <td title={c.name}><code>{channelDisplayName(c.name)}</code></td>
+              <td>{kind === 'boolean' ?
+                  <span className={'pill ' + (value === 1 ? 'on' : 'off')}>
+                    {value === undefined ? '—' : value === 1 ? 'on' : 'off'}
+                  </span> :
+                  <b>{value === undefined ? '—' :
+                      kind === 'enum' && Number.isInteger(value) &&
+                              value >= 0 && value < c.labels.length ?
+                          c.labels[value] :
+                          formatValue(value, snapshot?.exact?.[c.name])}</b>}</td>
+              <td>{c.unit || <span className="text-muted">—</span>}</td>
+              <td>{age === null ?
+                  <span className="text-muted">—</span> :
+                  <span className={age.stale ? 'text-warn' : undefined}>
+                    {age.age_ns === null ? 'unknown' :
+                     age.age_ns === '0' ? <span className="age-fresh">now</span> :
+                     duration(age.age_ns)}
+                    {age.stale && <em> · STALE</em>}
+                  </span>}</td>
+              <td className="right">
+                {c.labels.length === 0 &&
+                    <Sparkline values={values} width={90} height={20}/>}
+              </td>
+              <td className="right">
+                <span className="inspector-row-actions">
+                  <button
+                      type="button"
+                      className={'add-plot' +
+                          (justAdded || inPlot ? ' in-plot' : '')}
+                      title={title}
+                      aria-label={inPlot && !justAdded ?
+                          `${c.name} is in plot` :
+                          `Add ${c.name} to plot`}
+                      onClick={() => addToPlot(c.name)}>
+                    {label}
+                  </button>
+                  <button
+                      type="button"
+                      className={'copy-channel' +
+                          (feedback?.channel === c.name &&
+                                   feedback.kind === 'copied' ?
+                               ' copied' :
+                               '')}
+                      title={`Copy "${c.name}"`}
+                      aria-label={`Copy ${c.name} channel name`}
+                      onClick={() => copyName(c.name)}>
+                    {feedback?.channel === c.name &&
+                             feedback.kind === 'copied' ?
+                         'Copied' :
+                         <svg width="12" height="12" viewBox="0 0 16 16"
+                              fill="none" stroke="currentColor"
+                              strokeWidth="1.5" aria-hidden="true">
+                           <rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1"/>
+                           <path d="M10.5 5.5V3.5a1 1 0 0 0-1-1H3.5a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2"/>
+                         </svg>}
+                  </button>
+                </span>
+              </td>
+            </tr>;
+          })}
+          {bottomPad > 0 && <tr className="virtual-spacer" aria-hidden="true">
+            <td colSpan={6} style={{height: bottomPad}}/>
+          </tr>}
+        </tbody>
+      </table> : <EmptyState>
         {dictionary.length ? 'No channel matches that filter.' :
                              'No channels yet. Connect to a robot bridge, or start demo data.'}
       </EmptyState>}

@@ -296,3 +296,23 @@ test('shouldResetPlotScales handles uninitialized scales, replay, scrubs, and pa
     windowChanged: false, mode: 'PAUSED', times, xScale: {min: 0, max: 10}
   }), false);
 });
+
+test('plotData decimates long live series while preserving spikes, gaps, and order', () => {
+  const n = 10000;
+  const times = new Float64Array(n);
+  const vals = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    times[i] = i * 0.01;
+    vals[i] = Math.sin(i * 0.01);
+  }
+  vals[4321] = 42;
+  vals[7000] = NaN;
+  const [outT, outV] = plotData(
+      {t0_ns: '0', times, values: {a: vals}}, ['a'], 400);
+  assert.ok(outT.length <= 1205, `expected bounded decimated points, got ${outT.length}`);
+  assert.ok(outV.includes(42), 'expected single-sample spike to survive decimation');
+  assert.ok(outV.includes(null), 'expected NaN gap to survive as null');
+  for (let i = 1; i < outT.length; i++) {
+    assert.ok(outT[i] > outT[i - 1], 'expected strictly increasing timestamps');
+  }
+});

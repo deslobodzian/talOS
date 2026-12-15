@@ -16,15 +16,39 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 6px 14px 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+  padding: 0 14px 14px;
 }
 
-.inspector-group {
-  display: flex;
-  flex-direction: column;
+.inspector-grid {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+}
+.inspector-grid thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--surface-1, #0d141c);
+}
+.inspector-grid td {
+  vertical-align: middle;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.inspector-grid tr.inspector-channel-row {
+  height: 30px;
+}
+.inspector-grid tr.inspector-group-row {
+  height: 30px;
+}
+.inspector-grid tr.inspector-group-row td {
+  padding: 0;
+  border-bottom: 1px solid var(--border-soft);
+}
+.inspector-grid tr.virtual-spacer td {
+  padding: 0;
+  border: none;
 }
 
 .group-header {
@@ -32,10 +56,11 @@
   align-items: center;
   gap: 8px;
   width: 100%;
+  height: 30px;
   border: none;
   background: none;
   text-align: left;
-  padding: 6px 6px;
+  padding: 0 6px;
   font: 11px var(--font-mono);
   color: var(--text-2);
   cursor: pointer;
@@ -68,8 +93,8 @@
   justify-content: flex-end;
   gap: 4px;
 }
-.inspector-group .add-plot,
-.inspector-group .copy-channel {
+.inspector-grid .add-plot,
+.inspector-grid .copy-channel {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -85,19 +110,16 @@
   cursor: pointer;
   white-space: nowrap;
 }
-.inspector-group .add-plot:hover,
-.inspector-group .copy-channel:hover {
+.inspector-grid .add-plot:hover,
+.inspector-grid .copy-channel:hover {
   border-color: var(--accent);
   color: var(--accent);
 }
-.inspector-group .add-plot.in-plot,
-.inspector-group .copy-channel.copied {
+.inspector-grid .add-plot.in-plot,
+.inspector-grid .copy-channel.copied {
   border-color: var(--ok);
   color: var(--ok);
 }
-.inspector-group table.grid td {
-  vertical-align: middle;
-}
-.inspector-group .sparkline {
+.inspector-grid .sparkline {
   display: inline-block;
 }

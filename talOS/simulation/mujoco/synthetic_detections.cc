@@ -352,9 +352,35 @@ void GenerateCameraDetections(
       continue;
     }
 
+    scratch_candidates.push_back(DetectionCandidate{
+        .range_m = r_true_m,
+        .cam_x_m = cam_x_m,
+        .u_true_px = u_true_px,
+        .v_true_px = v_true_px,
+        .target_pos = {target_pos[0], target_pos[1], target_pos[2]},
+        .order = idx,
+    });
+  }
+
+  // Sort frustum-passing targets nearest-first BEFORE raycasting so dense
+  // piles only cast rays until kMaxDetectionsPerFrame visible targets are
+  // collected. Confidence decays monotonically with range_m, so (range_m,
+  // order) preserves the exact nearest/highest-confidence ranking.
+  std::sort(scratch_candidates.begin(), scratch_candidates.end(),
+            [](const DetectionCandidate& a, const DetectionCandidate& b) {
+              if (a.range_m != b.range_m) return a.range_m < b.range_m;
+              return a.order < b.order;
+            });
+
+  auto* out_dets = out_frame.mutable_detections();
+  std::size_t count = 0;
+  for (const DetectionCandidate& cand : scratch_candidates) {
+    if (count >= kMaxDetectionsPerFrame) break;
+    const SyntheticTarget& target = targets[cand.order];
+
     ++rays_cast;
-    if (!plant.IsRayClearIgnoringBody(cam_field.data(), target_pos, root,
-                                      target.target_ignore_body_id,
+    if (!plant.IsRayClearIgnoringBody(cam_field.data(), cand.target_pos.data(),
+                                      root, target.target_ignore_body_id,
                                       kBackingClearanceM)) {
       continue;
     }
@@ -365,13 +391,13 @@ void GenerateCameraDetections(
     }
 
     const double u_noisy_px =
-        u_true_px + cfg.pixel_noise_std_px * rng.NextNormal();
+        cand.u_true_px + cfg.pixel_noise_std_px * rng.NextNormal();
     const double v_noisy_px =
-        v_true_px + cfg.pixel_noise_std_px * rng.NextNormal();
-    const double bbox_w_px =
-        std::max(kMinBboxPx, (2.0 * target.radius_m * cam.fx_px) / cam_x_m);
-    const double bbox_h_px =
-        std::max(kMinBboxPx, (2.0 * target.radius_m * cam.fy_px) / cam_x_m);
+        cand.v_true_px + cfg.pixel_noise_std_px * rng.NextNormal();
+    const double bbox_w_px = std::max(
+        kMinBboxPx, (2.0 * target.radius_m * cam.fx_px) / cand.cam_x_m);
+    const double bbox_h_px = std::max(
+        kMinBboxPx, (2.0 * target.radius_m * cam.fy_px) / cand.cam_x_m);
     const double y_ray = (cam.cx_px - u_noisy_px) / cam.fx_px;
     const double z_ray = (cam.cy_px - v_noisy_px) / cam.fy_px;
     const double bearing_yaw_rad = std::atan2(y_ray, 1.0);
@@ -381,13 +407,13 @@ void GenerateCameraDetections(
     double depth_std_m = 0.0;
     if (cfg.simulate_monocular_depth) {
       const double sigma_m =
-          cfg.depth_noise_std_m * (1.0 + kDepthRangeSlope * r_true_m);
-      depth_m = std::max(kMinDepthM, r_true_m + sigma_m * rng.NextNormal());
+          cfg.depth_noise_std_m * (1.0 + kDepthRangeSlope * cand.range_m);
+      depth_m = std::max(kMinDepthM, cand.range_m + sigma_m * rng.NextNormal());
       depth_std_m = std::max(kMinDepthStdM, sigma_m);
     }
 
     const double confidence =
-        std::clamp(kBaseConfidence - kConfidenceRangeDecayPerM * r_true_m,
+        std::clamp(kBaseConfidence - kConfidenceRangeDecayPerM * cand.range_m,
                    kMinConfidence, kMaxConfidence);
 
     world::ObjectDetection det{};
@@ -406,32 +432,12 @@ void GenerateCameraDetections(
     det.mutate_has_bearing(true);
     det.mutate_valid(true);
 
-    scratch_candidates.push_back(DetectionCandidate{
-        .detection = det,
-        .range_m = r_true_m,
-        .order = idx,
-    });
+    out_dets->Mutate(static_cast<flatbuffers::uoffset_t>(count), det);
+    ++count;
   }
 
-  std::sort(
-      scratch_candidates.begin(), scratch_candidates.end(),
-      [](const DetectionCandidate& a, const DetectionCandidate& b) {
-        if (a.range_m != b.range_m) return a.range_m < b.range_m;
-        if (a.detection.confidence_frac() != b.detection.confidence_frac()) {
-          return a.detection.confidence_frac() > b.detection.confidence_frac();
-        }
-        return a.order < b.order;
-      });
-
-  const std::size_t count =
-      std::min(scratch_candidates.size(), kMaxDetectionsPerFrame);
   out_frame.mutate_detection_count(static_cast<uint32_t>(count));
   out_frame.mutate_valid(true);
-  auto* out_dets = out_frame.mutable_detections();
-  for (std::size_t i = 0; i < count; ++i) {
-    out_dets->Mutate(static_cast<flatbuffers::uoffset_t>(i),
-                     scratch_candidates[i].detection);
-  }
 }
 
 }  // namespace talos::simulation::mujoco

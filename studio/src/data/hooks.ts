@@ -7,7 +7,7 @@
 // react-dom/server in tests. Data hooks read `studio.source` (source.ts), so
 // the same panel renders a live stream or a recorded session.
 
-import {useMemo, useSyncExternalStore} from 'react';
+import {useCallback, useMemo, useSyncExternalStore} from 'react';
 
 import type {Pose, Snapshot} from '../core';
 import type {AlertLatch} from './alerts';
@@ -207,6 +207,75 @@ export function useSeries(channels: string[], window: SeriesWindow,
   return useMemo(
       () => source.series(channels, window, playback.cursor_ns, points),
       [source, version, key, playback.cursor_ns, points]);
+}
+
+// Live-throttled view of source/version/playback/snapshot: coalesces rapid
+// LIVE_STREAMING updates to at most once every `liveIntervalMs` while passing
+// through non-live modes (PAUSED, REPLAY_PLAYING, recorded), mode transitions,
+// dictionary changes, and first-frame arrival immediately.
+export function useThrottledLiveTick(liveIntervalMs: number): {
+  source: DataSource;
+  version: number;
+  playback: PlaybackState;
+  snapshot: Snapshot|null;
+  dictionary: ChannelInfo[];
+} {
+  const studio = useStudio();
+  const subscribe = useCallback((onStoreChange: () => void) => {
+    let timer: ReturnType<typeof setTimeout>|null = null;
+    let lastNotify = 0;
+    let lastSource = studio.source;
+    let lastMode = studio.source.playback.mode;
+    let lastDict = studio.source.dictionary();
+    let lastCursor = studio.source.playback.cursor_ns;
+    const fire = () => {
+      timer = null;
+      lastNotify = Date.now();
+      lastSource = studio.source;
+      lastMode = studio.source.playback.mode;
+      lastDict = studio.source.dictionary();
+      lastCursor = studio.source.playback.cursor_ns;
+      onStoreChange();
+    };
+    const unsub = studio.subscribe(() => {
+      const src = studio.source;
+      const mode = src.playback.mode;
+      const dict = src.dictionary();
+      if (src !== lastSource || src.kind !== 'live' ||
+          mode !== 'LIVE_STREAMING' || mode !== lastMode || dict !== lastDict ||
+          (lastCursor === null && src.playback.cursor_ns !== null)) {
+        if (timer !== null) { clearTimeout(timer); timer = null; }
+        fire();
+        return;
+      }
+      const elapsed = Date.now() - lastNotify;
+      if (elapsed >= liveIntervalMs) {
+        if (timer !== null) { clearTimeout(timer); timer = null; }
+        fire();
+      } else if (timer === null) {
+        timer = setTimeout(fire, liveIntervalMs - elapsed);
+      }
+    });
+    return () => {
+      if (timer !== null) clearTimeout(timer);
+      unsub();
+    };
+  }, [studio, liveIntervalMs]);
+
+  const readKey = () => {
+    const src = studio.source;
+    const p = src.playback;
+    return `${src.kind}|${src.version}|${p.mode}|${p.cursor_ns ?? ''}|${p.clock_ns ?? ''}|${src.dictionary().length}`;
+  };
+  useSyncExternalStore(subscribe, readKey, readKey);
+  const source = studio.source;
+  return {
+    source,
+    version: source.version,
+    playback: source.playback,
+    snapshot: source.snapshotAtCursor(),
+    dictionary: source.dictionary()
+  };
 }
 
 // The chassis pose at the cursor, and whether it is stale by the reading

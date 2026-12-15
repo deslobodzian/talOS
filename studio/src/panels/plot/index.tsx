@@ -15,11 +15,11 @@
 // each point is a bucket's last sample, and a bucket of more than one sample
 // also draws its min..max range as a vertical bar in the series colour.
 
-import {useEffect, useMemo, useRef, useState} from 'react';
+import {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import uPlot from 'uplot';
 import 'uplot/dist/uPlot.min.css';
 
-import {useActions, useDictionary, useEvents, usePlayback, useSeries} from '../../data/hooks';
+import {useActions, useEvents, useThrottledLiveTick} from '../../data/hooks';
 import type {ChannelInfo, Mode, RobotEvent, Series} from '../../data/types';
 import {channelDisplayName} from '../../ui/channel';
 import {number} from '../../ui/formatters';
@@ -122,16 +122,43 @@ function drawEnvelope(u: uPlot, series: Series, ordered: string[],
   ctx.restore();
 }
 
-function ChannelDrawer({channels, selected, onToggle}: {
+const DRAWER_ROW_HEIGHT_PX = 22;
+const DRAWER_OVERSCAN_ROWS = 12;
+const PLOT_LIVE_UPDATE_INTERVAL_MS = 50;  // ~20 Hz live chart updates
+
+type DrawerRow =
+    |{kind: 'header'; owner: string}
+    |{kind: 'channel'; channel: ChannelInfo};
+
+const ChannelDrawer = memo(function ChannelDrawer({channels, selected, onToggle}: {
   channels: ChannelInfo[];
   selected: string[];
   onToggle: (name: string) => void;
 }) {
   const [query, setQuery] = useState('');
+  const listRef = useRef<HTMLDivElement>(null);
+  const [viewport, setViewport] = useState({top: 0, height: 0});
   const needle = query.trim().toLowerCase();
 
-  const groups = useMemo(() => {
-    const sel = new Set(selected);
+  useEffect(() => {
+    const el = listRef.current;
+    if (!el) return;
+    const measure = () => {
+      setViewport(prev =>
+          prev.height === el.clientHeight && prev.top === el.scrollTop ?
+              prev :
+              {top: el.scrollTop, height: el.clientHeight});
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const selectedSet = useMemo(() => new Set(selected), [selected]);
+
+  const rows = useMemo<DrawerRow[]>(() => {
     const visible = needle ?
         channels.filter(
             c => c.name.toLowerCase().includes(needle) ||
@@ -144,7 +171,7 @@ function ChannelDrawer({channels, selected, onToggle}: {
       if (list) list.push(c);
       else byOwner.set(owner, [c]);
     }
-    return [...byOwner.entries()]
+    const groups = [...byOwner.entries()]
         .sort((a, b) => {
           const ra = a[0] === '(root)', rb = b[0] === '(root)';
           if (ra !== rb) return ra ? 1 : -1;
@@ -153,33 +180,67 @@ function ChannelDrawer({channels, selected, onToggle}: {
         .map(([owner, list]) => ({
           owner,
           channels: list.slice().sort(
-              (a, b) => Number(sel.has(b.name)) - Number(sel.has(a.name)) ||
+              (a, b) => Number(selectedSet.has(b.name)) - Number(selectedSet.has(a.name)) ||
                   a.name.localeCompare(b.name))
         }));
-  }, [channels, selected, needle]);
+    const flat: DrawerRow[] = [];
+    for (const g of groups) {
+      flat.push({kind: 'header', owner: g.owner});
+      for (const c of g.channels) flat.push({kind: 'channel', channel: c});
+    }
+    return flat;
+  }, [channels, selectedSet, needle]);
+
+  const virtualized = viewport.height > 0;
+  const startIdx = virtualized ?
+      Math.max(0, Math.floor(viewport.top / DRAWER_ROW_HEIGHT_PX) - DRAWER_OVERSCAN_ROWS) :
+      0;
+  const endIdx = virtualized ?
+      Math.min(rows.length,
+               Math.ceil((viewport.top + viewport.height) / DRAWER_ROW_HEIGHT_PX) +
+                   DRAWER_OVERSCAN_ROWS) :
+      rows.length;
+  const topPad = virtualized ? startIdx * DRAWER_ROW_HEIGHT_PX : 0;
+  const bottomPad = virtualized ? (rows.length - endIdx) * DRAWER_ROW_HEIGHT_PX : 0;
 
   return <aside className="channel-drawer">
     <input aria-label="Search channels" className="search"
            placeholder="Search channels…" value={query}
            onChange={e => setQuery(e.target.value)}/>
-    <div className="channel-drawer-list">
-      {groups.map(g => <section className="channel-drawer-group" key={g.owner}>
-        <h4>{g.owner}</h4>
-        {g.channels.map(c => <label key={c.name}
-            className={selected.includes(c.name) ? 'selected' : ''}
-            title={c.name}>
-          <input type="checkbox" checked={selected.includes(c.name)}
-                 onChange={() => onToggle(c.name)}/>
-          <span className="channel-name">{channelDisplayName(c.name)}</span>
-          {c.unit && <em>{c.unit}</em>}
-        </label>)}
-      </section>)}
-      {!groups.length && <span className="channel-drawer-empty">
+    <div className="channel-drawer-list" ref={listRef}
+         onScroll={e => {
+           const el = e.currentTarget;
+           setViewport(prev =>
+               prev.top === el.scrollTop && prev.height === el.clientHeight ?
+                   prev :
+                   {top: el.scrollTop, height: el.clientHeight});
+         }}>
+      {rows.length > 0 ? <>
+        {topPad > 0 && <div style={{height: topPad}} aria-hidden="true"/>}
+        {rows.slice(startIdx, endIdx).map(row => {
+          if (row.kind === 'header') {
+            return <h4 className="channel-drawer-header" key={`h:${row.owner}`}>
+              {row.owner}
+            </h4>;
+          }
+          const c = row.channel;
+          const isSelected = selectedSet.has(c.name);
+          return <label key={c.name}
+              className={'channel-drawer-row' + (isSelected ? ' selected' : '')}
+              title={c.name}>
+            <input type="checkbox" checked={isSelected}
+                   onChange={() => onToggle(c.name)}/>
+            <span className="channel-name">{channelDisplayName(c.name)}</span>
+            {c.unit && <em>{c.unit}</em>}
+          </label>;
+        })}
+        {bottomPad > 0 && <div style={{height: bottomPad}} aria-hidden="true"/>}
+      </> : <span className="channel-drawer-empty">
         {channels.length ? 'No channels match.' : 'No channels yet.'}
       </span>}
     </div>
   </aside>;
-}
+});
 
 // Convert a Float64Array y-series column for uPlot: uPlot 1.6 only breaks
 // lines on `null` and ignores nullish (`null`/`undefined`) in `getMinMax`,
@@ -205,8 +266,68 @@ export function plotColumn(
 
 export function plotData(
     series: Series,
-    ordered: string[]): [number[], ...(number | null | undefined)[][]] {
-  const times = Array.from(series.times);
+    ordered: string[],
+    maxPoints?: number): [number[], ...(number | null | undefined)[][]] {
+  const rawTimes = series.times;
+  const n = rawTimes.length;
+  // Decimate large live series to pixel resolution (preserving per-bucket
+  // min/max spikes and non-finite gaps for every plotted series) so "All
+  // history" (up to 30,000 samples) renders smoothly without copying 30k
+  // floats into JS arrays every frame. Recorded series are already bucketed.
+  if (!series.count && maxPoints !== undefined && maxPoints >= 100 &&
+      ordered.length > 0 && n > maxPoints * 2) {
+    const cols = ordered.map(name => series.values[name] ?? new Float64Array(0));
+    const buckets = Math.max(100, Math.floor(maxPoints / Math.max(1, ordered.length)));
+    const indices: number[] = [];
+    const picked = new Set<number>();
+    const bucketIndices: number[] = [];
+    for (let b = 0; b < buckets; b++) {
+      const start = Math.floor((b * n) / buckets);
+      const end = Math.floor(((b + 1) * n) / buckets);
+      if (start >= end) continue;
+      picked.clear();
+      bucketIndices.length = 0;
+      const addIdx = (idx: number) => {
+        if (!picked.has(idx)) {
+          picked.add(idx);
+          bucketIndices.push(idx);
+        }
+      };
+      if (b === 0) addIdx(start);
+      for (let s = 0; s < cols.length; s++) {
+        const col = cols[s];
+        let minV = Infinity, maxV = -Infinity;
+        let minI = -1, maxI = -1, gapI = -1;
+        for (let i = start; i < end; i++) {
+          const v = col[i];
+          if (!Number.isFinite(v)) {
+            if (gapI < 0) gapI = i;
+            continue;
+          }
+          if (v < minV) { minV = v; minI = i; }
+          if (v > maxV) { maxV = v; maxI = i; }
+        }
+        if (minI >= 0) addIdx(minI);
+        if (maxI >= 0) addIdx(maxI);
+        if (gapI >= 0) addIdx(gapI);
+      }
+      if (b === buckets - 1) addIdx(end - 1);
+      bucketIndices.sort((a, c) => a - c);
+      for (let j = 0; j < bucketIndices.length; j++) indices.push(bucketIndices[j]);
+    }
+    const times = new Array<number>(indices.length);
+    for (let i = 0; i < indices.length; i++) times[i] = rawTimes[indices[i]];
+    const values = cols.map(col => {
+      const out = new Array<number | null>(indices.length);
+      for (let i = 0; i < indices.length; i++) {
+        const v = col[indices[i]];
+        out[i] = Number.isFinite(v) ? v : null;
+      }
+      return out;
+    });
+    return [times, ...values];
+  }
+  const times = Array.from(rawTimes);
   const values = ordered.map(
       name => plotColumn(series.values[name] ?? new Float64Array(0),
                          series.count?.[name]));
@@ -250,16 +371,23 @@ export function shouldResetPlotScales(params: {
 }
 
 function PlotPanel({config, setConfig}: PanelProps<PlotConfig>) {
-  const dictionary = useDictionary();
-  const playback = usePlayback();
+  const {source, version, playback, dictionary} =
+      useThrottledLiveTick(PLOT_LIVE_UPDATE_INTERVAL_MS);
   const actions = useActions();
   const events = useEvents();
-  // The plot's width in CSS pixels: a recorded source's bucket count.
+  // The plot's width in CSS pixels: a recorded source's bucket count and the
+  // decimation target for long live histories.
   const [points, setPoints] = useState<number|undefined>(undefined);
-  const series = useSeries(
-      config.channels,
-      config.windowSeconds === null ? 'all' : {seconds: config.windowSeconds},
-      points);
+  const keys = config.channels;
+  const keySig = keys.join('\u0000');
+  const series = useMemo(
+      () => source.series(
+          keys,
+          config.windowSeconds === null ? 'all' : {seconds: config.windowSeconds},
+          playback.cursor_ns,
+          points),
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      [source, version, keySig, config.windowSeconds, playback.cursor_ns, points]);
   const seriesRef = useRef<Series>(series);
   seriesRef.current = series;
 
@@ -276,9 +404,6 @@ function PlotPanel({config, setConfig}: PanelProps<PlotConfig>) {
   const enabledRef = useRef(config.events);
   enabledRef.current = config.events;
   const [delta, setDelta] = useState<number|null>(null);
-
-  const keys = config.channels;
-  const keySig = keys.join('\u0000');
 
   const info = useMemo(() => {
     const m = new Map<string, ChannelInfo>();
@@ -317,12 +442,18 @@ function PlotPanel({config, setConfig}: PanelProps<PlotConfig>) {
   const orderedRef = useRef({ordered, scaleOf});
   orderedRef.current = {ordered, scaleOf};
 
-  const toggle = (name: string) => setConfig({
-    ...config,
-    channels: keys.includes(name) ?
-        keys.filter(k => k !== name) :
-        [...keys, name]
-  });
+  const configRef = useRef({config, setConfig});
+  configRef.current = {config, setConfig};
+  const toggle = useCallback((name: string) => {
+    const {config: cur, setConfig: update} = configRef.current;
+    const curKeys = cur.channels;
+    update({
+      ...cur,
+      channels: curKeys.includes(name) ?
+          curKeys.filter(k => k !== name) :
+          [...curKeys, name]
+    });
+  }, []);
 
   const setWindow = (value: number|null) =>
       setConfig({...config, windowSeconds: value});
@@ -462,7 +593,7 @@ function PlotPanel({config, setConfig}: PanelProps<PlotConfig>) {
       return;
     }
     originRef.current = BigInt(series.t0_ns);
-    const data = plotData(series, ordered);
+    const data = plotData(series, ordered, points);
     const times = data[0];
     const resetScales = shouldResetPlotScales({
       windowChanged,

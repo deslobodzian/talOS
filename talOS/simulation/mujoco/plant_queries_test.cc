@@ -430,6 +430,60 @@ TEST(MujocoPlant, IsRayClearDetectsObstaclesAndHonorsClearanceAndExclusions) {
   EXPECT_FALSE(plant->IsRayClear(cam, clear_side, -0.01, root));
 }
 
+TEST(MujocoPlant,
+     IsRayClearIgnoringBodyHandlesDynamicSpheresAndTargetExclusion) {
+  const std::string field_xml = FieldXml(
+      R"(<geom name="pillar" type="box" pos="4.0 3.0 0.5" size="0.15 0.15 0.5" contype="1" conaffinity="0"/>
+    <body name="ball_front" pos="3.5 2.0 0.5">
+      <freejoint name="bf_jnt"/><geom type="sphere" size="0.1" mass="0.2"/>
+    </body>
+    <body name="ball_back" pos="5.0 2.0 0.5">
+      <freejoint name="bb_jnt"/><geom type="sphere" size="0.1" mass="0.2"/>
+    </body>
+    <body name="opp_box" pos="3.5 1.0 0.5">
+      <freejoint name="ob_jnt"/><geom type="box" size="0.2 0.2 0.2" mass="5.0"/>
+    </body>)",
+      R"(<compiler angle="radian"/>)", /*dual_carpet=*/true);
+
+  const std::string robot_xml = RobotXml(
+      R"(<body name="chassis" pos="0 0 0.5">
+      <freejoint name="root_jnt" align="false"/>
+      <geom name="chassis_box" type="box" size="0.3 0.3 0.3" mass="10"/>
+      <body name="child_arm" pos="0.4 0 0">
+        <geom name="arm_box" type="box" size="0.1 0.1 0.1" mass="1"/>
+      </body>
+    </body>)",
+      "", R"(<default><geom contype="4" conaffinity="21"/></default>)");
+
+  PlantModel model{.start_x_m = 2.0, .start_y_m = 2.0};
+  auto plant = Make("ray_dyn_test", robot_xml, {}, model, field_xml);
+  const int root = plant->robot_root_body();
+  const int ball_front = mj_name2id(plant->model(), mjOBJ_BODY, "ball_front");
+  const int ball_back = mj_name2id(plant->model(), mjOBJ_BODY, "ball_back");
+  const int opp_box = mj_name2id(plant->model(), mjOBJ_BODY, "opp_box");
+  ASSERT_GT(ball_front, 0);
+  ASSERT_GT(ball_back, 0);
+  ASSERT_GT(opp_box, 0);
+
+  const double cam[3] = {2.0, 2.0, 0.5};
+  const double front_center[3] = {3.5, 2.0, 0.5};
+  const double back_center[3] = {5.0, 2.0, 0.5};
+  const double opp_center[3] = {3.5, 1.0, 0.5};
+  const double behind_opp[3] = {5.0, 0.0, 0.5};
+
+  // Ego subtree (chassis + child_arm) is ignored, and target ball_front is
+  // ignored so the ray to ball_front's center is clear.
+  EXPECT_TRUE(
+      plant->IsRayClearIgnoringBody(cam, front_center, root, ball_front, 0.02));
+  // Without ignoring ball_front, ball_front occludes ball_back.
+  EXPECT_FALSE(
+      plant->IsRayClearIgnoringBody(cam, back_center, root, ball_back, 0.02));
+  // Opponent dynamic box is clear when targeted, but occludes points behind it.
+  EXPECT_TRUE(
+      plant->IsRayClearIgnoringBody(cam, opp_center, root, opp_box, 0.02));
+  EXPECT_FALSE(plant->IsRayClearIgnoringBody(cam, behind_opp, root, -1, 0.02));
+}
+
 // REQ-DEV-56: ExtractStaticScene extracts static field structure primitives
 // (excluding planes, carpet, and robot geoms), field_centre dimensions, and
 // swerve robot frame/bumper/wheel/module anchors including scaled wheel radius.

@@ -290,6 +290,7 @@ std::unique_ptr<MujocoPlant> MakePlant(const PlantModel& model,
       }
     }
   }
+  plant->BuildRayIndex();
   // The heading starts at the start pose's turn, not at atan2's branch.
   plant->raw_yaw_rad_ = Yaw(At(d->xquat, 4, root));
   plant->chassis_.yaw_rad =

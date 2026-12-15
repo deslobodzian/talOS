@@ -254,7 +254,33 @@ class MujocoPlant final : public hardware::sim::ExternalPlant {
     std::array<double, 3> mount_pos_m{};  // wheel center in root_body_ frame
   };
 
+  // Compact precomputed ray-occlusion entries for IsRayClearIgnoringBody
+  // (groups 0..2, visible geoms only; built once at MakePlant).
+  struct RayStaticGeom {
+    int geom{-1};
+    int body{0};
+    int type{0};
+    bool has_finite_aabb{false};
+    std::array<double, 3> aabb_min{};
+    std::array<double, 3> aabb_max{};
+  };
+  struct RayDynamicSphere {
+    int geom{-1};
+    int body{0};
+    int root_id{0};
+    double radius{0.0};
+    double radius_sq{0.0};
+  };
+  struct RayDynamicGeom {
+    int geom{-1};
+    int body{0};
+    int root_id{0};
+    int type{0};
+    double rbound{0.0};
+  };
+
   MujocoPlant() = default;
+  void BuildRayIndex();
   // Brings positions, tendons, transmissions and (for a free root or swerve
   // wheels) body velocities up to the current qpos and qvel, then the rotors
   // and chassis. Callers that already ran mj_kinematics/mj_comPos/mj_comVel
@@ -275,6 +301,10 @@ class MujocoPlant final : public hardware::sim::ExternalPlant {
   std::vector<bool> overspeed_;                    // by entry of bound_
   std::vector<Input> inputs_;
   std::vector<SwerveWheel> wheels_;
+  std::vector<RayStaticGeom> ray_static_geoms_;
+  std::vector<RayDynamicSphere> ray_dynamic_spheres_;
+  std::vector<RayDynamicGeom> ray_dynamic_other_;
+  bool ray_use_fallback_{false};
   std::vector<Binding> bindings_;
   std::string binding_table_;
   uint64_t overspeed_excursions_{};

@@ -51,7 +51,169 @@ bool IsBodyInSubtree(const mjModel* m, int body, int ancestor) {
   return false;
 }
 
+constexpr double kRayAabbPadM = 1e-6;
+constexpr double kRayDirAxisEps = 1e-15;
+
+bool RaySegmentHitsAabb(const double origin[3], const double dir[3],
+                        const double inv_dir[3], const bool axis_parallel[3],
+                        double max_t, const std::array<double, 3>& bmin,
+                        const std::array<double, 3>& bmax) noexcept {
+  double tmin = 0.0;
+  double tmax = max_t;
+  for (int k = 0; k < 3; ++k) {
+    if (axis_parallel[k]) {
+      if (origin[k] < bmin[k] || origin[k] > bmax[k]) return false;
+      continue;
+    }
+    double t0 = (bmin[k] - origin[k]) * inv_dir[k];
+    double t1 = (bmax[k] - origin[k]) * inv_dir[k];
+    if (dir[k] < 0.0) std::swap(t0, t1);
+    if (t0 > tmin) tmin = t0;
+    if (t1 < tmax) tmax = t1;
+    if (tmax < tmin) return false;
+  }
+  return true;
+}
+
+// Exact match for MuJoCo's ray_sphere / ray_quad (engine_ray.c) for a unit ray
+// direction `unit_dir` (`a = 1`). Returns true iff an intersection exists in
+// `[0, max_t)`.
+bool UnitRayHitsSphereBefore(const double origin[3], const double unit_dir[3],
+                             const mjtNum center[3], double radius_sq,
+                             double max_t) noexcept {
+  const double ox = origin[0] - center[0];
+  const double oy = origin[1] - center[1];
+  const double oz = origin[2] - center[2];
+  const double b = unit_dir[0] * ox + unit_dir[1] * oy + unit_dir[2] * oz;
+  const double c = ox * ox + oy * oy + oz * oz - radius_sq;
+  const double det = b * b - c;
+  if (det < 0.0) return false;
+  const double s = std::sqrt(det);
+  const double x0 = -b - s;
+  if (x0 >= 0.0) return x0 < max_t;
+  const double x1 = -b + s;
+  return x1 >= 0.0 && x1 < max_t;
+}
+
+// Returns true iff the ray segment `[0, max_t]` intersects the solid ball
+// `|p - center| <= sqrt(radius_sq)` (conservative bounding-sphere pre-check).
+bool UnitRaySegmentIntersectsBall(const double origin[3],
+                                  const double unit_dir[3],
+                                  const mjtNum center[3], double radius_sq,
+                                  double max_t) noexcept {
+  const double ox = origin[0] - center[0];
+  const double oy = origin[1] - center[1];
+  const double oz = origin[2] - center[2];
+  const double c = ox * ox + oy * oy + oz * oz - radius_sq;
+  if (c <= 0.0) return true;  // origin inside bounding ball
+  const double b = unit_dir[0] * ox + unit_dir[1] * oy + unit_dir[2] * oz;
+  if (b > 0.0) return false;  // pointing away from ball
+  const double det = b * b - c;
+  if (det < 0.0) return false;
+  const double x0 = -b - std::sqrt(det);
+  return x0 < max_t;
+}
+
+mjtNum IntersectRayGeom(const mjModel* m, const mjData* d, int geom, int type,
+                        const mjtNum pnt[3], const mjtNum unit_dir[3]) {
+  if (type == mjGEOM_MESH) {
+    return mj_rayMesh(m, d, geom, pnt, unit_dir, nullptr);
+  }
+  if (type == mjGEOM_HFIELD) {
+    return mj_rayHfield(m, d, geom, pnt, unit_dir, nullptr);
+  }
+  return mju_rayGeom(At(d->geom_xpos, 3, geom), At(d->geom_xmat, 9, geom),
+                     At(m->geom_size, 3, geom), pnt, unit_dir, type, nullptr);
+}
+
 }  // namespace
+
+void MujocoPlant::BuildRayIndex() {
+  ray_static_geoms_.clear();
+  ray_dynamic_spheres_.clear();
+  ray_dynamic_other_.clear();
+  ray_use_fallback_ = false;
+  if (!model_ || !data_) return;
+  const mjModel* m = model_.get();
+  const mjData* d = data_.get();
+  // Match IsRayClearIgnoringBody's kGeomGroup = {1, 1, 1, 0, 0, 0} and
+  // MuJoCo's ray_eliminate visibility rules once at MakePlant.
+  for (int g = 0; g < m->ngeom; ++g) {
+    const int group = std::clamp(m->geom_group[g], 0, mjNGROUP - 1);
+    if (group > 2) continue;
+    const int matid = m->geom_matid[g];
+    if (matid < 0 && m->geom_rgba[4 * g + 3] == 0.0F) continue;
+    if (matid >= 0 && matid < m->nmat && m->mat_rgba[4 * matid + 3] == 0.0F) {
+      continue;
+    }
+    const int type = m->geom_type[g];
+    if (type == mjGEOM_SDF) {
+      ray_use_fallback_ = true;
+      return;
+    }
+    const int body = m->geom_bodyid[g];
+    const int root_id =
+        (body >= 0 && body < m->nbody) ? m->body_rootid[body] : 0;
+    const bool is_static =
+        (body >= 0 && body < m->nbody) && m->body_weldid[body] == 0;
+    if (is_static) {
+      RayStaticGeom entry;
+      entry.geom = g;
+      entry.body = body;
+      entry.type = type;
+      const mjtNum* pos = At(d->geom_xpos, 3, g);
+      const mjtNum* mat = At(d->geom_xmat, 9, g);
+      const mjtNum* size = At(m->geom_size, 3, g);
+      if (type == mjGEOM_PLANE) {
+        entry.has_finite_aabb = false;
+      } else if (type == mjGEOM_SPHERE && std::isfinite(size[0]) &&
+                 size[0] >= 0.0) {
+        const double r = size[0] + kRayAabbPadM;
+        entry.has_finite_aabb = true;
+        entry.aabb_min = {pos[0] - r, pos[1] - r, pos[2] - r};
+        entry.aabb_max = {pos[0] + r, pos[1] + r, pos[2] + r};
+      } else if (type == mjGEOM_BOX && std::isfinite(size[0]) &&
+                 std::isfinite(size[1]) && std::isfinite(size[2])) {
+        entry.has_finite_aabb = true;
+        for (int k = 0; k < 3; ++k) {
+          const double ext = std::fabs(mat[3 * k + 0]) * size[0] +
+                             std::fabs(mat[3 * k + 1]) * size[1] +
+                             std::fabs(mat[3 * k + 2]) * size[2] + kRayAabbPadM;
+          entry.aabb_min[k] = pos[k] - ext;
+          entry.aabb_max[k] = pos[k] + ext;
+        }
+      } else {
+        const double rb = m->geom_rbound[g];
+        if (std::isfinite(rb) && rb > 0.0) {
+          const double r = rb + kRayAabbPadM;
+          entry.has_finite_aabb = true;
+          entry.aabb_min = {pos[0] - r, pos[1] - r, pos[2] - r};
+          entry.aabb_max = {pos[0] + r, pos[1] + r, pos[2] + r};
+        }
+      }
+      ray_static_geoms_.push_back(entry);
+    } else if (type == mjGEOM_SPHERE) {
+      const double r = At(m->geom_size, 3, g)[0];
+      if (!std::isfinite(r) || !(r > 0.0)) continue;
+      ray_dynamic_spheres_.push_back(RayDynamicSphere{
+          .geom = g,
+          .body = body,
+          .root_id = root_id,
+          .radius = r,
+          .radius_sq = r * r,
+      });
+    } else {
+      const double rb = m->geom_rbound[g];
+      ray_dynamic_other_.push_back(RayDynamicGeom{
+          .geom = g,
+          .body = body,
+          .root_id = root_id,
+          .type = type,
+          .rbound = (std::isfinite(rb) && rb > 0.0) ? rb : 0.0,
+      });
+    }
+  }
+}
 
 std::size_t MujocoPlant::QueryWheelContacts(
     std::span<WheelContactSample> out) const {
@@ -168,44 +330,160 @@ bool MujocoPlant::IsRayClearIgnoringBody(const double origin[3],
   if (dist <= kMinRayDistM || dist <= backing_clearance_m) return true;
   const double max_hit_dist_m = dist - backing_clearance_m;
   const std::array<mjtNum, 3> unit_dir = {dx / dist, dy / dist, dz / dist};
-  // Include groups 0..2 (field structures, pieces, robot); exclude group 3
-  // (carpet_robot) and visual groups 4..5.
-  constexpr std::array<mjtByte, mjNGROUP> kGeomGroup = {1, 1, 1, 0, 0, 0};
-  constexpr int kMaxIgnoredSubtreeHits = 32;
-  constexpr double kRayAdvanceEpsM = 1e-5;
   const mjModel* m = model_.get();
   const mjData* d = data_.get();
-  // Guard > 0 so static worldbody (0) is never passed as mj_ray's bodyexclude.
-  const int mj_body_exclude = ego_ignore_body_id > 0 ? ego_ignore_body_id : -1;
-  double traveled_m = 0.0;
-  for (int attempt = 0; attempt < kMaxIgnoredSubtreeHits; ++attempt) {
-    const std::array<mjtNum, 3> pnt = {
-        origin[0] + traveled_m * unit_dir[0],
-        origin[1] + traveled_m * unit_dir[1],
-        origin[2] + traveled_m * unit_dir[2],
-    };
-    int geomid = -1;
-    const mjtNum hit =
-        mj_ray(m, d, pnt.data(), unit_dir.data(), kGeomGroup.data(),
-               /*flg_static=*/1, mj_body_exclude, &geomid, nullptr);
-    if (!(hit >= 0.0)) return true;
-    const double total_hit_m = traveled_m + hit;
-    if (!(total_hit_m < max_hit_dist_m)) return true;
-    const int hit_body =
-        (geomid >= 0 && geomid < m->ngeom) ? m->geom_bodyid[geomid] : -1;
-    const bool ignore_ego = ego_ignore_body_id > 0 &&
-                            IsBodyInSubtree(m, hit_body, ego_ignore_body_id);
-    const bool ignore_target =
-        target_ignore_body_id > 0 &&
-        IsBodyInSubtree(m, hit_body, target_ignore_body_id);
-    if (ignore_ego || ignore_target) {
-      traveled_m = total_hit_m + kRayAdvanceEpsM;
-      if (!(traveled_m < max_hit_dist_m)) return true;
-      continue;
+
+  if (ray_use_fallback_) {
+    // Fallback for SDF geoms (which use MuJoCo's internal ray_sdf).
+    constexpr std::array<mjtByte, mjNGROUP> kGeomGroup = {1, 1, 1, 0, 0, 0};
+    constexpr int kMaxIgnoredSubtreeHits = 32;
+    constexpr double kRayAdvanceEpsM = 1e-5;
+    const int mj_body_exclude =
+        ego_ignore_body_id > 0 ? ego_ignore_body_id : -1;
+    double traveled_m = 0.0;
+    for (int attempt = 0; attempt < kMaxIgnoredSubtreeHits; ++attempt) {
+      const std::array<mjtNum, 3> pnt = {
+          origin[0] + traveled_m * unit_dir[0],
+          origin[1] + traveled_m * unit_dir[1],
+          origin[2] + traveled_m * unit_dir[2],
+      };
+      int geomid = -1;
+      const mjtNum hit =
+          mj_ray(m, d, pnt.data(), unit_dir.data(), kGeomGroup.data(),
+                 /*flg_static=*/1, mj_body_exclude, &geomid, nullptr);
+      if (!(hit >= 0.0)) return true;
+      const double total_hit_m = traveled_m + hit;
+      if (!(total_hit_m < max_hit_dist_m)) return true;
+      const int hit_body =
+          (geomid >= 0 && geomid < m->ngeom) ? m->geom_bodyid[geomid] : -1;
+      const bool ignore_ego = ego_ignore_body_id > 0 &&
+                              IsBodyInSubtree(m, hit_body, ego_ignore_body_id);
+      const bool ignore_target =
+          target_ignore_body_id > 0 &&
+          IsBodyInSubtree(m, hit_body, target_ignore_body_id);
+      if (ignore_ego || ignore_target) {
+        traveled_m = total_hit_m + kRayAdvanceEpsM;
+        if (!(traveled_m < max_hit_dist_m)) return true;
+        continue;
+      }
+      return false;
     }
     return false;
   }
-  return false;
+
+  // Fast O(1) subtree skip parameters: top-level roots (e.g. robot_root_body_
+  // or free-joint game pieces) match directly on body_rootid without walking.
+  const bool has_ego = ego_ignore_body_id > 0 && ego_ignore_body_id < m->nbody;
+  const int ego_root = has_ego ? m->body_rootid[ego_ignore_body_id] : -1;
+  const bool ego_is_root = has_ego && ego_ignore_body_id == ego_root;
+  const bool has_target =
+      target_ignore_body_id > 0 && target_ignore_body_id < m->nbody;
+  const int target_root =
+      has_target ? m->body_rootid[target_ignore_body_id] : -1;
+  const bool target_is_root =
+      has_target && target_ignore_body_id == target_root;
+
+  const auto is_ignored = [&](int body, int root_id) noexcept -> bool {
+    if (body <= 0) return false;
+    if (has_ego) {
+      if (body == ego_ignore_body_id) return true;
+      if (root_id == ego_root &&
+          (ego_is_root || IsBodyInSubtree(m, body, ego_ignore_body_id))) {
+        return true;
+      }
+    }
+    if (has_target) {
+      if (body == target_ignore_body_id) return true;
+      if (root_id == target_root &&
+          (target_is_root || IsBodyInSubtree(m, body, target_ignore_body_id))) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  double inv_dir[3] = {0.0, 0.0, 0.0};
+  bool axis_parallel[3] = {false, false, false};
+  for (int k = 0; k < 3; ++k) {
+    if (std::fabs(unit_dir[k]) < kRayDirAxisEps) {
+      axis_parallel[k] = true;
+    } else {
+      inv_dir[k] = 1.0 / unit_dir[k];
+    }
+  }
+
+  // 1. Static field/worldbody geoms first: most occlusions hit walls/hubs, and
+  // precomputed world AABBs reject non-intersecting boxes in a few comparisons.
+  for (const RayStaticGeom& entry : ray_static_geoms_) {
+    if (entry.body > 0 && is_ignored(entry.body, m->body_rootid[entry.body])) {
+      continue;
+    }
+    if (entry.has_finite_aabb &&
+        !RaySegmentHitsAabb(origin, unit_dir.data(), inv_dir, axis_parallel,
+                            max_hit_dist_m, entry.aabb_min, entry.aabb_max)) {
+      continue;
+    }
+    const mjtNum hit =
+        IntersectRayGeom(m, d, entry.geom, entry.type, origin, unit_dir.data());
+    if (hit >= 0.0 && hit < max_hit_dist_m) return false;
+  }
+
+  // Ray-segment AABB for fast rejection of dynamic game-piece spheres.
+  const double seg_end[3] = {
+      origin[0] + max_hit_dist_m * unit_dir[0],
+      origin[1] + max_hit_dist_m * unit_dir[1],
+      origin[2] + max_hit_dist_m * unit_dir[2],
+  };
+  const double seg_min[3] = {
+      std::min(origin[0], seg_end[0]),
+      std::min(origin[1], seg_end[1]),
+      std::min(origin[2], seg_end[2]),
+  };
+  const double seg_max[3] = {
+      std::max(origin[0], seg_end[0]),
+      std::max(origin[1], seg_end[1]),
+      std::max(origin[2], seg_end[2]),
+  };
+
+  // 2. Dynamic sphere geoms (game pieces): segment AABB reject + inline
+  // exact ray-sphere intersection.
+  for (const RayDynamicSphere& entry : ray_dynamic_spheres_) {
+    if (is_ignored(entry.body, entry.root_id)) continue;
+    const mjtNum* c = At(d->geom_xpos, 3, entry.geom);
+    const double r = entry.radius;
+    if (c[0] + r < seg_min[0] || c[0] - r > seg_max[0] ||
+        c[1] + r < seg_min[1] || c[1] - r > seg_max[1] ||
+        c[2] + r < seg_min[2] || c[2] - r > seg_max[2]) {
+      continue;
+    }
+    if (UnitRayHitsSphereBefore(origin, unit_dir.data(), c, entry.radius_sq,
+                                max_hit_dist_m)) {
+      return false;
+    }
+  }
+
+  // 3. Other dynamic geoms (opponent robots, non-sphere mechanisms).
+  for (const RayDynamicGeom& entry : ray_dynamic_other_) {
+    if (is_ignored(entry.body, entry.root_id)) continue;
+    if (entry.rbound > 0.0) {
+      const mjtNum* c = At(d->geom_xpos, 3, entry.geom);
+      const double r = entry.rbound + kRayAabbPadM;
+      if (c[0] + r < seg_min[0] || c[0] - r > seg_max[0] ||
+          c[1] + r < seg_min[1] || c[1] - r > seg_max[1] ||
+          c[2] + r < seg_min[2] || c[2] - r > seg_max[2]) {
+        continue;
+      }
+      if (!UnitRaySegmentIntersectsBall(origin, unit_dir.data(), c, r * r,
+                                        max_hit_dist_m)) {
+        continue;
+      }
+    }
+    const mjtNum hit =
+        IntersectRayGeom(m, d, entry.geom, entry.type, origin, unit_dir.data());
+    if (hit >= 0.0 && hit < max_hit_dist_m) return false;
+  }
+
+  return true;
 }
 
 StaticScene MujocoPlant::ExtractStaticScene() const {

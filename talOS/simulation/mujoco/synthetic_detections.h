@@ -78,8 +78,11 @@ struct SyntheticDetectionConfig {
 };
 
 struct DetectionCandidate {
-  world::ObjectDetection detection{};
   double range_m{0.0};
+  double cam_x_m{0.0};
+  double u_true_px{0.0};
+  double v_true_px{0.0};
+  std::array<double, 3> target_pos{};
   std::size_t order{0};
 };
 

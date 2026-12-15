@@ -470,6 +470,13 @@ void MujocoPlant::Refresh(bool pos_kinematics_fresh,
     chassis_.wz_radps = velocity[2];
     chassis_.omega_radps = velocity[2];
   }
+  // Both position kinematics (mj_kinematics/mj_comPos) and velocity kinematics
+  // (mj_comVel) are now current for d->qpos/d->qvel when vel_kinematics_fresh
+  // held or this call refreshed mj_comVel. Recording that avoids repeating the
+  // full-world kinematics pass at the start of the next Step().
+  if (vel_kinematics_fresh || root_free_ || !wheels_.empty()) {
+    step_kinematics_fresh_ = true;
+  }
 }
 
 hardware::sim::PlantRotor MujocoPlant::rotor(std::size_t motor) const {
