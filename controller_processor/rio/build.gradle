@@ -650,8 +650,8 @@ model {
                     // builds with Bazel.
                     include '**/*.cpp', 'frame.cc', 'udp.cc', 'config.cc',
                             'config_wire.cc', 'messages.cc', 'gateway.cc',
-                            'gateway_health.cc', 'endpoint.cc', 'tuning.cc',
-                            'driver_station.cc'
+                            'gateway_health.cc', 'gateway_recovery.cc',
+                            'endpoint.cc', 'tuning.cc', 'driver_station.cc'
                 }
                 exportedHeaders {
                     srcDir 'src/main/include'

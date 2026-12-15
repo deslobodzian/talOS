@@ -250,14 +250,8 @@ class PhysicsSimBackend final : public SimBackendBase {
                       const std::array<bool, kMaxMotors>& powered,
                       double supply_v) const;
 
-  // Profile, battery/electrical limits, and tick orchestration
-  // (sim_physics_step.cc).
-  static double AdvanceProfile(Profile& p, const MotorConfig& cfg, double goal,
-                               double dt);
-  static double AdvanceExpoProfile(Profile& p, const MotorConfig& cfg,
-                                   double goal, double dt);
-  std::optional<double> TorqueCurrentDemandA(std::size_t i, bool profiled,
-                                             double profile_accel) const;
+  // Battery bus equilibrium, brownout, and electrical limits
+  // (sim_physics_battery.cc).
   void ApplyRestingBattery();
   void UpdateBrownout();
   bool OutputsNeutralizedByBrownout() const;
@@ -288,6 +282,18 @@ class PhysicsSimBackend final : public SimBackendBase {
       std::array<bool, kMaxMotors>& powered_out,
       std::array<double, kMaxMotors>& raw_volts_out,
       std::array<double, kMaxMotors>& applied_volts_out) const;
+  void SolveSupplyAndResolveCommands(
+      const std::array<double, kMaxMotors>& profile_accel,
+      const std::array<bool, kMaxMotors>& profiled,
+      std::array<double, kMaxMotors>& raw_volts_out);
+
+  // Profiles, command resolution, and tick orchestration (sim_physics_step.cc).
+  static double AdvanceProfile(Profile& p, const MotorConfig& cfg, double goal,
+                               double dt);
+  static double AdvanceExpoProfile(Profile& p, const MotorConfig& cfg,
+                                   double goal, double dt);
+  std::optional<double> TorqueCurrentDemandA(std::size_t i, bool profiled,
+                                             double profile_accel) const;
   void StepModels(double dt_s, int plant_steps = 0);
 
   // Rigid-body shaft and swerve chassis integrators (sim_physics_dynamics.cc).

@@ -138,6 +138,7 @@ cc_library(
         "config_wire.cc",
         "gateway.cc",
         "gateway_health.cc",
+        "gateway_recovery.cc",
         "messages.cc",
         "tuning.cc",
     ],
@@ -205,6 +206,7 @@ cc_library(
     name = "sim_physics",
     srcs = [
         "sim_physics.cc",
+        "sim_physics_battery.cc",
         "sim_physics_dynamics.cc",
         "sim_physics_feedback.cc",
         "sim_physics_plant.cc",

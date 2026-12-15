@@ -275,12 +275,10 @@ class Gateway {
   void Invalidate();
   void ExpireCommand(uint64_t at_us);
   void RecordEnabledRefusal(const Config& refused);
-  // This tick's CAN bus slot: index `sequence % count` of the applied
-  // configuration's buses (state_.health.can_bus_count, set only where a
-  // configuration is committed), cleared for Backend::Read to fill. Called
-  // once the tick knows its configuration: after a commit in the tick, or
-  // before returning while a configure is pending.
+  // Sets this tick's CAN bus slot (`sequence % count`) and clears it for Read.
   void PlaceCanBusSlot();
+  void PlaceConfiguredDevices();
+  static void MarkUnread(State& state);
   bool JudgeFeedbackAge();
   // Total loss on this tick's State after the gateway's masks
   // (AnyFeedbackValid): healthy_ false and, when `was_healthy` or a command

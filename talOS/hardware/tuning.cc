@@ -6,7 +6,6 @@
 
 #include "../driver_station/little_endian.h"
 #include "../protocol/frame.h"
-#include "gateway.h"
 
 namespace talos::hardware {
 namespace {
@@ -223,58 +222,5 @@ bool Decode(std::span<const uint8_t> data, MotorTuningAck& out) {
 
 static_assert(kMotorTuningRequestSize <= protocol::kMaxPayloadSize);
 static_assert(kMotorTuningAckSize <= protocol::kMaxPayloadSize);
-
-MotorTuningAck Gateway::ApplyTuning(const MotorTuningRequest& req) {
-  MotorTuningAck ack{};
-  ack.config_id = state_.config_id;
-  ack.boot_id = state_.boot_id;
-  ack.sequence = req.sequence;
-  ack.motor_id = req.motor_id;
-  ack.slot = req.slot;
-  if (configuring_ || restoring_) {
-    ack.status = TuningAckStatus::kBusyConfiguring;
-    return ack;
-  }
-  if (!configured_ || req.config_id != state_.config_id ||
-      req.boot_id != state_.boot_id) {
-    ack.status = TuningAckStatus::kRefusedIdentity;
-    return ack;
-  }
-  if (enabled_) {
-    ack.status = TuningAckStatus::kRefusedEnabled;
-    return ack;
-  }
-  const MotorConfig* found = nullptr;
-  for (const auto& motor : config_.motors) {
-    if (motor.id == req.motor_id) {
-      found = &motor;
-      break;
-    }
-  }
-  if (found == nullptr) {
-    ack.status = TuningAckStatus::kUnknownMotor;
-    return ack;
-  }
-  if (!ValidateMotorTuning(*found, req)) {
-    ack.status = TuningAckStatus::kInvalidValue;
-    return ack;
-  }
-  if (!backend_.ApplyMotorTuning(req, ack)) {
-    ack.config_id = state_.config_id;
-    ack.boot_id = state_.boot_id;
-    ack.sequence = req.sequence;
-    ack.motor_id = req.motor_id;
-    ack.slot = req.slot;
-    ack.status = TuningAckStatus::kBackendFailed;
-    return ack;
-  }
-  ack.config_id = state_.config_id;
-  ack.boot_id = state_.boot_id;
-  ack.sequence = req.sequence;
-  ack.motor_id = req.motor_id;
-  ack.slot = req.slot;
-  ack.status = TuningAckStatus::kOk;
-  return ack;
-}
 
 }  // namespace talos::hardware
