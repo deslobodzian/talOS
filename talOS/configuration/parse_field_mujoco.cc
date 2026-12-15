@@ -100,6 +100,197 @@ void CheckVisionObjectiveSites(TableReader& vr,
   }
 }
 
+SimulationManipulatorMode ParseManipulatorMode(std::string_view mode,
+                                               std::string_view ctx) {
+  if (mode == "hopper") return SimulationManipulatorMode::kHopper;
+  if (mode == "grasp") return SimulationManipulatorMode::kGrasp;
+  throw std::invalid_argument(std::string(ctx) +
+                              " mode must be 'hopper' or 'grasp', not '" +
+                              std::string(mode) + "'");
+}
+
+double ReadUnitSign(TableReader& r, const char* key, const std::string& ctx) {
+  const double value = r.ReqFinite(key);
+  if (value != 1.0 && value != -1.0) {
+    throw std::invalid_argument(ctx + " " + key + " must be 1.0 or -1.0");
+  }
+  return value;
+}
+
+std::string ReadOptNonEmptyNoNul(TableReader& r, const char* key,
+                                 const std::string& ctx) {
+  if (!r.Has(key)) return {};
+  const std::string value = r.ReqNonEmpty(key);
+  CheckNoNulByte(value, ctx + " " + key);
+  return value;
+}
+
+std::vector<SimulationManipulatorConfig> ParseManipulatorsArray(
+    const toml::array& manipulators, const std::string& table) {
+  std::vector<SimulationManipulatorConfig> out;
+  out.reserve(manipulators.size());
+  std::unordered_set<std::string> seen_names;
+  for (std::size_t i = 0; i < manipulators.size(); ++i) {
+    const std::string ctx = table + "manipulators[" + std::to_string(i) + "]";
+    const auto* tbl = manipulators.get(i)->as_table();
+    if (tbl == nullptr) {
+      throw std::invalid_argument(ctx + " must be a table");
+    }
+    TableReader mr(*tbl, ctx);
+    SimulationManipulatorConfig cfg;
+    cfg.name = mr.ReqNonEmpty("name");
+    CheckNoNulByte(cfg.name, ctx + " name");
+    if (!seen_names.insert(cfg.name).second) {
+      throw std::invalid_argument(ctx + ": duplicate manipulator name '" +
+                                  cfg.name + "'");
+    }
+    cfg.mode = ParseManipulatorMode(mr.ReqNonEmpty("mode"), ctx);
+    cfg.capture_site = mr.ReqNonEmpty("capture_site");
+    CheckNoNulByte(cfg.capture_site, ctx + " capture_site");
+
+    cfg.gate_joint = ReadOptNonEmptyNoNul(mr, "gate_joint", ctx);
+    cfg.min_gate_position = mr.OptFinite("min_gate_position");
+    cfg.max_gate_position = mr.OptFinite("max_gate_position");
+    if ((cfg.min_gate_position.has_value() ||
+         cfg.max_gate_position.has_value()) &&
+        cfg.gate_joint.empty()) {
+      throw std::invalid_argument(
+          ctx + ": min_gate_position/max_gate_position requires gate_joint");
+    }
+    if (cfg.min_gate_position.has_value() &&
+        cfg.max_gate_position.has_value() &&
+        !(*cfg.min_gate_position <= *cfg.max_gate_position)) {
+      throw std::invalid_argument(
+          ctx + ": min_gate_position must be <= max_gate_position");
+    }
+
+    cfg.roller_joint = ReadOptNonEmptyNoNul(mr, "roller_joint", ctx);
+    if (mr.Has("roller_sign")) {
+      if (cfg.roller_joint.empty()) {
+        throw std::invalid_argument(ctx +
+                                    ": roller_sign requires roller_joint");
+      }
+      cfg.roller_sign = ReadUnitSign(mr, "roller_sign", ctx);
+    }
+    if (mr.Has("min_roller_speed_radps")) {
+      if (cfg.roller_joint.empty()) {
+        throw std::invalid_argument(
+            ctx + ": min_roller_speed_radps requires roller_joint");
+      }
+      cfg.min_roller_speed_radps =
+          mr.NonNegative("min_roller_speed_radps", 0.0);
+    }
+    cfg.max_capture_speed_mps = mr.OptPositive("max_capture_speed_mps");
+    cfg.eject_speed_radps = mr.OptPositive("eject_speed_radps");
+    cfg.eject_site = ReadOptNonEmptyNoNul(mr, "eject_site", ctx);
+    const double default_eject_vel =
+        cfg.mode == SimulationManipulatorMode::kHopper
+            ? SimulationManipulatorConfig::kDefaultHopperEjectVelocityMps
+            : SimulationManipulatorConfig::kDefaultGraspEjectVelocityMps;
+    cfg.eject_velocity_mps =
+        mr.NonNegative("eject_velocity_mps", default_eject_vel);
+    cfg.recapture_cooldown_s =
+        mr.NonNegative("recapture_cooldown_s",
+                       SimulationManipulatorConfig::kDefaultRecaptureCooldownS);
+
+    if (cfg.mode == SimulationManipulatorMode::kHopper) {
+      const auto* slots = mr.OptArray(
+          "slot_sites",
+          ctx + " slot_sites must be a non-empty array of site names");
+      if (slots == nullptr || slots->empty()) {
+        throw std::invalid_argument(
+            ctx + ": hopper mode requires a non-empty slot_sites array");
+      }
+      cfg.slot_sites.reserve(slots->size());
+      std::unordered_set<std::string> seen_slots;
+      for (std::size_t s = 0; s < slots->size(); ++s) {
+        const auto slot = slots->get(s)->value_exact<std::string>();
+        if (!slot || slot->empty()) {
+          throw std::invalid_argument(ctx + " slot_sites[" + std::to_string(s) +
+                                      "] must be a non-empty site name");
+        }
+        CheckNoNulByte(*slot, ctx + " slot_sites[" + std::to_string(s) + "]");
+        if (!seen_slots.insert(*slot).second) {
+          throw std::invalid_argument(ctx + " slot_sites lists '" + *slot +
+                                      "' twice");
+        }
+        cfg.slot_sites.push_back(*slot);
+      }
+      if (mr.Has("capacity")) {
+        cfg.capacity = static_cast<std::uint32_t>(mr.BoundedInt(
+            "capacity", 1, static_cast<std::int64_t>(cfg.slot_sites.size()),
+            ctx + " capacity"));
+      } else {
+        cfg.capacity = static_cast<std::uint32_t>(cfg.slot_sites.size());
+      }
+      cfg.capture_preloaded_in_slots =
+          mr.Opt<bool>("capture_preloaded_in_slots", true);
+      cfg.feed_joint = ReadOptNonEmptyNoNul(mr, "feed_joint", ctx);
+      if (mr.Has("feed_sign")) {
+        if (cfg.feed_joint.empty()) {
+          throw std::invalid_argument(ctx + ": feed_sign requires feed_joint");
+        }
+        cfg.feed_sign = ReadUnitSign(mr, "feed_sign", ctx);
+      }
+      if (mr.Has("min_feed_speed_radps")) {
+        if (cfg.feed_joint.empty()) {
+          throw std::invalid_argument(
+              ctx + ": min_feed_speed_radps requires feed_joint");
+        }
+        cfg.min_feed_speed_radps = mr.NonNegative("min_feed_speed_radps", 0.0);
+      } else if (!cfg.feed_joint.empty()) {
+        cfg.min_feed_speed_radps =
+            SimulationManipulatorConfig::kDefaultMinFeedSpeedRadps;
+      }
+      cfg.feed_rate_hz = mr.Positive(
+          "feed_rate_hz", SimulationManipulatorConfig::kDefaultFeedRateHz);
+      cfg.release_site = ReadOptNonEmptyNoNul(mr, "release_site", ctx);
+      if (!cfg.release_site.empty() && cfg.feed_joint.empty()) {
+        throw std::invalid_argument(ctx + ": release_site requires feed_joint");
+      }
+      if (mr.Has("release_velocity_mps")) {
+        if (cfg.release_site.empty()) {
+          throw std::invalid_argument(
+              ctx + ": release_velocity_mps requires release_site");
+        }
+        cfg.release_velocity_mps = mr.NonNegative("release_velocity_mps", 0.0);
+      }
+      if (cfg.eject_speed_radps.has_value() && cfg.roller_joint.empty() &&
+          cfg.feed_joint.empty()) {
+        throw std::invalid_argument(
+            ctx + ": eject_speed_radps requires roller_joint or feed_joint");
+      }
+    } else {
+      cfg.hold_site = mr.ReqNonEmpty("hold_site");
+      CheckNoNulByte(cfg.hold_site, ctx + " hold_site");
+      cfg.grasp_stiffness_n_per_m =
+          mr.Positive("grasp_stiffness_n_per_m",
+                      SimulationManipulatorConfig::kDefaultGraspStiffnessNPerM);
+      cfg.grasp_damping_n_per_mps = mr.NonNegative(
+          "grasp_damping_n_per_mps",
+          SimulationManipulatorConfig::kDefaultGraspDampingNPerMps);
+      cfg.grasp_rot_stiffness_nm_per_rad = mr.NonNegative(
+          "grasp_rot_stiffness_nm_per_rad",
+          SimulationManipulatorConfig::kDefaultGraspRotStiffnessNmPerRad);
+      cfg.grasp_rot_damping_nm_per_radps = mr.NonNegative(
+          "grasp_rot_damping_nm_per_radps",
+          SimulationManipulatorConfig::kDefaultGraspRotDampingNmPerRadps);
+      cfg.breakaway_force_n =
+          mr.Positive("breakaway_force_n",
+                      SimulationManipulatorConfig::kDefaultBreakawayForceN);
+      cfg.breakaway_torque_nm = mr.OptPositive("breakaway_torque_nm");
+      cfg.release_on_gate_open = mr.Opt<bool>("release_on_gate_open", true);
+      if (cfg.eject_speed_radps.has_value() && cfg.roller_joint.empty()) {
+        throw std::invalid_argument(
+            ctx + ": eject_speed_radps requires roller_joint in grasp mode");
+      }
+    }
+    mr.Finish();
+    out.push_back(std::move(cfg));
+  }
+  return out;
+}
+
 void CheckModelFileArray(
     TableReader& r, const char* key, const std::string& table,
     const std::function<void(const toml::node&, const std::string&)>& check) {
@@ -206,6 +397,10 @@ void CheckSimulationMujoco(const toml::table& mujoco, const std::string& where,
     (void)r.BoundedInt("pieces_every_ticks", 0,
                        std::numeric_limits<std::uint32_t>::max(),
                        table + "pieces_every_ticks");
+  }
+  if (const auto* manipulators = r.OptArray(
+          "manipulators", table + "manipulators must be an array of tables")) {
+    (void)ParseManipulatorsArray(*manipulators, table);
   }
   const std::string vision_ctx = where + ": [simulation.mujoco.vision]";
   const auto* vision = r.OptTable("vision", vision_ctx);
@@ -482,6 +677,10 @@ std::optional<SimulationMujocoConfig> ParseSimulationMujoco(
                        m.field_model);
     CollectRequiredModelFiles(*mujoco, "field_model_files",
                               m.field_model_files);
+  }
+  if (const auto* manipulators = (*mujoco)["manipulators"].as_array()) {
+    m.manipulators =
+        ParseManipulatorsArray(*manipulators, "config: [simulation.mujoco] ");
   }
   if (const auto* vision = (*mujoco)["vision"].as_table()) {
     if (!vision->contains("field_layout")) {

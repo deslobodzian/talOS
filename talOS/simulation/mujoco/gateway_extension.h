@@ -34,6 +34,7 @@
 #include "talOS/ipc/publisher.h"
 #include "talOS/simulation/gateway_main.h"
 #include "talOS/simulation/mujoco/game.h"
+#include "talOS/simulation/mujoco/manipulator.h"
 #include "talOS/simulation/mujoco/plant.h"
 #include "talOS/simulation/mujoco/scripted_shooter.h"
 #include "talOS/simulation/mujoco/synthetic_detections.h"
@@ -176,6 +177,9 @@ class MujocoGatewayExtension final : public GatewayExtension {
 
   // After Configure; it outlives the backend's use of it.
   const MujocoPlant* plant() const { return plant_.get(); }
+  // Configured manipulator rules when [[simulation.mujoco.manipulators]] is
+  // non-empty, else nullptr.
+  const ManipulatorRules* manipulators() const { return manipulators_; }
   // The last /sim/state/match message AfterTick built.
   const ::sim::MatchState& match_state() const { return match_; }
   // The last /sim/telemetry/pieces message AfterTick built, and the AfterTick
@@ -226,7 +230,8 @@ class MujocoGatewayExtension final : public GatewayExtension {
   // The rules the plant runs, which outlive its steps.
   std::vector<std::unique_ptr<WorldRules>> rules_;
   std::unique_ptr<GameRules> game_;
-  ScriptedShooters* shooters_{nullptr};  // in rules_
+  ManipulatorRules* manipulators_{nullptr};  // in rules_
+  ScriptedShooters* shooters_{nullptr};      // in rules_
   std::unique_ptr<MujocoPlant> plant_;
   std::optional<ipc::Publisher<::sim::MatchState>> publisher_;
   ::sim::MatchState match_{};

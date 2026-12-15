@@ -1,0 +1,824 @@
+#include "talOS/simulation/mujoco/manipulator.h"
+
+#include <gtest/gtest.h>
+#include <mujoco/mujoco.h>
+
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "talOS/configuration/config_parser.h"
+#include "talOS/configuration/simulation_config.h"
+#include "talOS/hardware/sim_physics.h"
+#include "talOS/hardware/sim_plant.h"
+#include "talOS/node/allocation_probe.h"
+#include "talOS/process/test_support.h"
+#include "talOS/simulation/mujoco/gateway_extension.h"
+#include "talOS/simulation/mujoco/plant.h"
+#include "talOS/simulation/mujoco/plant_test_support.h"
+#include "talOS/simulation/mujoco/scripted_shooter.h"
+
+namespace talos::simulation::mujoco {
+namespace {
+
+using config::SimulationManipulatorConfig;
+using config::SimulationManipulatorMode;
+using hardware::sim::PlantDrive;
+using hardware::sim::PlantInput;
+using hardware::sim::PlantMotor;
+using plant_test::At;
+using plant_test::Bind;
+using plant_test::FieldXml;
+using plant_test::Make;
+using plant_test::Motor;
+using plant_test::RobotXml;
+using talos::testing::ScopedTempDir;
+using talos::testing::ThrowsContaining;
+
+constexpr double kPieceRadiusM = 0.075;
+
+std::string PieceBodyXml(const std::string& name, double x, double y, double z,
+                         double mass_kg = 0.215,
+                         double radius_m = kPieceRadiusM) {
+  return "<body name=\"" + name + "\" pos=\"" + std::to_string(x) + " " +
+         std::to_string(y) + " " + std::to_string(z) + "\"><freejoint name=\"" +
+         name + "_jnt\"/><geom name=\"" + name +
+         "_geom\" type=\"sphere\" size=\"" + std::to_string(radius_m) +
+         "\" mass=\"" + std::to_string(mass_kg) +
+         "\" contype=\"2\" conaffinity=\"15\" friction=\"0.7 0.005 0.0001\"/>"
+         "</body>";
+}
+
+// Free-chassis robot with a sliding intake deployer (-X), intake roller,
+// ordered hopper slots, rangefinder beam break across slot 0, feeder roller,
+// and a scripted shooter.
+std::string HopperRobotXml() {
+  return RobotXml(
+      R"(
+      <body name="chassis" pos="0 0 0.05">
+        <freejoint name="chassis_joint" align="false"/>
+        <inertial pos="0 0 0.15" mass="40" diaginertia="2.0 2.0 3.0"/>
+        <geom name="base" type="box" pos="0 0 0.05" size="0.35 0.35 0.05"
+              contype="4" conaffinity="21"/>
+        <body name="intake_deployer" pos="-0.35 0 0.10">
+          <joint name="deploy_joint" type="slide" axis="-1 0 0"
+                 limited="true" range="0 0.30" damping="1.0" armature="0.05"/>
+          <inertial pos="0 0 0" mass="2.0" diaginertia="0.02 0.02 0.02"/>
+          <body name="intake_roller" pos="-0.10 0 0.0">
+            <joint name="roller_joint" type="hinge" axis="0 1 0"
+                   armature="0.001"/>
+            <inertial pos="0 0 0" mass="0.3" diaginertia="0.002 0.002 0.002"/>
+          </body>
+          <site name="intake_capture" type="box" pos="-0.15 0 0.0"
+                size="0.14 0.30 0.14" xyaxes="-1 0 0 0 -1 0"/>
+          <site name="intake_eject" type="sphere" pos="-0.28 0 0.04"
+                size="0.02" xyaxes="-1 0 0 0 -1 0"/>
+        </body>
+        <body name="feeder_roller" pos="0.15 0 0.25">
+          <joint name="feeder_joint" type="hinge" axis="0 1 0"
+                 armature="0.001"/>
+          <inertial pos="0 0 0" mass="0.3" diaginertia="0.002 0.002 0.002"/>
+        </body>
+        <body name="flywheel_body" pos="0.25 0 0.40">
+          <joint name="flywheel_joint" type="hinge" axis="0 1 0"
+                 armature="0.005"/>
+          <inertial pos="0 0 0" mass="0.8" diaginertia="0.003 0.004 0.003"/>
+        </body>
+        <site name="hopper_slot_0" pos="0.05 0 0.28" size="0.02"/>
+        <site name="hopper_slot_1" pos="-0.10 0 0.28" size="0.02"/>
+        <site name="hopper_slot_2" pos="-0.25 0 0.28" size="0.02"/>
+        <site name="beam_break_site" pos="0.05 -0.25 0.28" zaxis="0 1 0"
+              size="0.01"/>
+        <site name="flywheel_inlet" type="box" pos="0.22 0 0.30"
+              size="0.09 0.20 0.09"/>
+        <site name="flywheel_exit" pos="0.35 0 0.52"
+              xyaxes="0.707107 0 0.707107 0 1 0" size="0.02"/>
+      </body>
+      )",
+      R"(
+      <actuator>
+        <motor name="deploy" joint="deploy_joint"/>
+        <motor name="roller" joint="roller_joint"/>
+        <motor name="feeder" joint="feeder_joint"/>
+        <motor name="flywheel" joint="flywheel_joint"/>
+      </actuator>
+      <sensor>
+        <rangefinder name="beam_break" site="beam_break_site" cutoff="0.50"/>
+      </sensor>
+      <custom>
+        <numeric name="flywheel_shooter" data="0.5 0.0508"/>
+      </custom>
+      )",
+      R"(<default><geom contype="4" conaffinity="21"/></default>)");
+}
+
+SimulationManipulatorConfig MakeHopperConfig() {
+  SimulationManipulatorConfig cfg;
+  cfg.name = "intake_hopper";
+  cfg.mode = SimulationManipulatorMode::kHopper;
+  cfg.capture_site = "intake_capture";
+  cfg.eject_site = "intake_eject";
+  cfg.gate_joint = "deploy_joint";
+  cfg.min_gate_position = 0.18;
+  cfg.roller_joint = "roller_joint";
+  cfg.roller_sign = 1.0;
+  cfg.min_roller_speed_radps = 5.0;
+  cfg.eject_speed_radps = 5.0;
+  cfg.eject_velocity_mps = 2.5;
+  cfg.recapture_cooldown_s = 0.4;
+  cfg.slot_sites = {"hopper_slot_0", "hopper_slot_1", "hopper_slot_2"};
+  cfg.capacity = 3;
+  cfg.capture_preloaded_in_slots = true;
+  cfg.feed_joint = "feeder_joint";
+  cfg.feed_sign = 1.0;
+  cfg.min_feed_speed_radps = 5.0;
+  cfg.feed_rate_hz = 10.0;
+  cfg.release_site = "flywheel_inlet";
+  cfg.release_velocity_mps = 0.0;
+  return cfg;
+}
+
+// Welded base with a 1-DoF pitching arm (hinge about +Y; +theta pitches down
+// in +X/-Z, -theta pitches up in +X/+Z) and a sliding claw gate + roller.
+std::string GraspArmRobotXml() {
+  return RobotXml(
+      R"(
+      <body name="base" pos="0 0 0.90">
+        <inertial pos="0 0 0" mass="30" diaginertia="1 1 1"/>
+        <geom name="post" type="box" pos="0 0 -0.40" size="0.10 0.10 0.40"
+              contype="4" conaffinity="21"/>
+        <body name="arm" pos="0 0 0">
+          <joint name="arm_joint" type="hinge" axis="0 1 0"
+                 limited="true" range="-0.5 0.5" damping="4.0" armature="0.08"/>
+          <inertial pos="0.30 0 0" mass="1.5" diaginertia="0.05 0.05 0.05"/>
+          <geom name="arm_bar" type="box" pos="0.25 0 0" size="0.25 0.03 0.03"
+                contype="4" conaffinity="21"/>
+          <body name="claw_finger" pos="0.55 0 0">
+            <joint name="claw_joint" type="slide" axis="0 1 0"
+                   limited="true" range="0 0.12" damping="0.5" armature="0.02"/>
+            <inertial pos="0 0 0" mass="0.2" diaginertia="0.002 0.002 0.002"/>
+            <geom name="finger_geom" type="box" pos="0 0.08 0"
+                  size="0.04 0.01 0.04" contype="4" conaffinity="21"/>
+          </body>
+          <body name="ee_roller" pos="0.55 0 0.08">
+            <joint name="ee_roller_joint" type="hinge" axis="0 1 0"
+                   armature="0.001"/>
+            <inertial pos="0 0 0" mass="0.1" diaginertia="0.001 0.001 0.001"/>
+          </body>
+          <site name="claw_capture" type="box" pos="0.60 0 0"
+                size="0.14 0.14 0.14"/>
+          <site name="claw_hold" pos="0.60 0 0" size="0.02"/>
+        </body>
+      </body>
+      )",
+      R"(
+      <contact>
+        <exclude body1="base" body2="arm"/>
+        <exclude body1="arm" body2="claw_finger"/>
+      </contact>
+      <actuator>
+        <motor name="arm" joint="arm_joint"/>
+        <motor name="claw" joint="claw_joint"/>
+        <motor name="ee_roller" joint="ee_roller_joint"/>
+      </actuator>
+      )",
+      R"(<default><geom contype="4" conaffinity="21"/></default>)");
+}
+
+SimulationManipulatorConfig MakeGraspConfig() {
+  SimulationManipulatorConfig cfg;
+  cfg.name = "arm_grasp";
+  cfg.mode = SimulationManipulatorMode::kGrasp;
+  cfg.capture_site = "claw_capture";
+  cfg.hold_site = "claw_hold";
+  cfg.gate_joint = "claw_joint";
+  cfg.min_gate_position = 0.06;
+  cfg.roller_joint = "ee_roller_joint";
+  cfg.roller_sign = 1.0;
+  cfg.min_roller_speed_radps = 0.0;
+  cfg.eject_speed_radps = 8.0;
+  cfg.eject_velocity_mps = 1.5;
+  cfg.recapture_cooldown_s = 0.5;
+  cfg.grasp_stiffness_n_per_m = 600.0;
+  cfg.grasp_damping_n_per_mps = 30.0;
+  cfg.grasp_rot_stiffness_nm_per_rad = 4.0;
+  cfg.grasp_rot_damping_nm_per_radps = 0.05;
+  cfg.breakaway_force_n = 60.0;
+  cfg.release_on_gate_open = true;
+  return cfg;
+}
+
+double Dist3(const mjtNum* a, const mjtNum* b) {
+  const double dx = a[0] - b[0];
+  const double dy = a[1] - b[1];
+  const double dz = a[2] - b[2];
+  return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+TEST(ManipulatorTest, HopperRefusesCaptureWhenStowedOrRollersOffOrReversed) {
+  const std::vector<PlantMotor> motors = {
+      Motor("deploy", 10.0),
+      Motor("roller", 2.0),
+      Motor("feeder", 2.0),
+      Motor("flywheel", 1.0),
+  };
+  // Robot at (2, 2, 0.05): stowed capture_site center is at x = 2 - 0.50
+  // = 1.50; deployed (ext=0.25..0.30) capture_site center is at x = 1.25..1.20.
+  const std::string field =
+      FieldXml(PieceBodyXml("ball_stowed", 1.50, 2.0, 0.10) +
+                   PieceBodyXml("ball_deployed", 1.22, 2.0, 0.10),
+               "", /*dual_carpet=*/true);
+  auto plant = Make("hopper_gates", HopperRobotXml(), motors,
+                    PlantModel{.start_x_m = 2.0, .start_y_m = 2.0}, field);
+  Bind(*plant, motors);
+
+  const SimulationManipulatorConfig cfg = MakeHopperConfig();
+  std::unique_ptr<WorldRules> rules = MakeManipulatorRules(
+      *plant->model(), plant->robot_root_body(), std::span(&cfg, 1));
+  auto* manip = dynamic_cast<ManipulatorRules*>(rules.get());
+  ASSERT_NE(manip, nullptr);
+  plant->AddRules(*rules);
+
+  // 1. Stowed gate + rollers spinning forward -> MUST refuse capture!
+  std::vector<PlantDrive> drives(motors.size());
+  for (PlantDrive& d : drives) d.back_emf = true;
+  drives[0].volts = -4.0;  // keep stowed at 0
+  drives[1].volts = 6.0;   // rollers forward
+  ASSERT_TRUE(plant->Step(30, drives));
+  EXPECT_EQ(manip->held_count(0), 0u);
+  EXPECT_EQ(manip->captures(0), 0u);
+
+  // Stop rollers with back-EMF braking while still stowed.
+  drives[1].volts = 0.0;
+  ASSERT_TRUE(plant->Step(40, drives));
+  EXPECT_EQ(manip->held_count(0), 0u);
+
+  // 2. Extend deployer past min_gate_position, rollers OFF -> MUST refuse!
+  drives[0].volts = 6.0;
+  drives[1].volts = 0.0;
+  ASSERT_TRUE(plant->Step(40, drives));
+  EXPECT_EQ(manip->held_count(0), 0u);
+
+  // 3. Deployed, rollers spinning in REVERSE -> MUST refuse!
+  drives[1].volts = -6.0;
+  ASSERT_TRUE(plant->Step(25, drives));
+  EXPECT_EQ(manip->held_count(0), 0u);
+
+  // 4. Deployed + rollers spinning FORWARD -> captures ball_deployed cleanly!
+  drives[1].volts = 6.0;
+  ASSERT_TRUE(plant->Step(25, drives));
+  EXPECT_GE(manip->held_count(0), 1u);
+  EXPECT_GE(manip->captures(0), 1u);
+}
+
+TEST(ManipulatorTest,
+     HopperHoldsWithoutSpillUnderHardDrivingAndSpinningAndTriggersBeamBreak) {
+  const std::vector<PlantMotor> motors = {
+      Motor("deploy", 10.0),
+      Motor("roller", 2.0),
+      Motor("feeder", 2.0),
+      Motor("flywheel", 1.0),
+  };
+  const std::vector<PlantInput> inputs = {
+      PlantInput{"beam_break", "beam_break"},
+  };
+  // Place two pieces directly at hopper_slot_0 and hopper_slot_1 (t=0 preloads)
+  // relative to chassis start pose (2.0, 2.0, 0.05).
+  const std::string field = FieldXml(
+      PieceBodyXml("p0", 2.05, 2.0, 0.33) + PieceBodyXml("p1", 1.90, 2.0, 0.33),
+      "", /*dual_carpet=*/true);
+  auto plant = Make("hopper_hold", HopperRobotXml(), motors,
+                    PlantModel{.start_x_m = 2.0, .start_y_m = 2.0}, field);
+  Bind(*plant, motors, inputs);
+
+  const SimulationManipulatorConfig cfg = MakeHopperConfig();
+  std::unique_ptr<WorldRules> rules = MakeManipulatorRules(
+      *plant->model(), plant->robot_root_body(), std::span(&cfg, 1));
+  auto* manip = dynamic_cast<ManipulatorRules*>(rules.get());
+  ASSERT_NE(manip, nullptr);
+  plant->AddRules(*rules);
+
+  std::vector<PlantDrive> drives(motors.size());
+  ASSERT_TRUE(plant->Step(5, drives));
+  EXPECT_EQ(manip->preloaded_count(0), 2u);
+  EXPECT_EQ(manip->held_count(0), 2u);
+  // Rangefinder aimed across hopper_slot_0 sees the held ball even though
+  // robot/piece collisions are disabled while held.
+  EXPECT_TRUE(plant->input_closed(0));
+
+  // Impart hard linear velocity + high yaw spin to chassis via a helper rule
+  // wouldn't even be needed if we read directly, wait: we can use a tiny rule
+  // to drive the free chassis fast and spin hard (4 m/s, 8 rad/s yaw)!
+  // Let's step with a chassis-velocity driver on a second plant or verify
+  // directly by re-running with a velocity-perturbing WorldRules.
+  class HardDriveRule final : public WorldRules {
+   public:
+    explicit HardDriveRule(int root) : root_(root) {}
+    void Attach(const mjModel& model, mjData&) override {
+      dof_ = model.jnt_dofadr[model.body_jntadr[root_]];
+    }
+    bool AfterStep(mjModel&, mjData& data, uint64_t step,
+                   const MatchInput&) override {
+      // Aggressive S-curve acceleration & hard yaw spin.
+      data.qvel[dof_ + 0] = 4.0 * std::cos(0.05 * static_cast<double>(step));
+      data.qvel[dof_ + 1] = 4.0 * std::sin(0.05 * static_cast<double>(step));
+      data.qvel[dof_ + 5] = 8.0;
+      return true;
+    }
+    std::string_view failure() const override { return {}; }
+
+   private:
+    int root_;
+    int dof_{-1};
+  };
+
+  auto plant2 = Make("hopper_spin", HopperRobotXml(), motors,
+                     PlantModel{.start_x_m = 4.0, .start_y_m = 4.0},
+                     FieldXml(PieceBodyXml("p0", 4.05, 4.0, 0.33) +
+                                  PieceBodyXml("p1", 3.90, 4.0, 0.33),
+                              "", /*dual_carpet=*/true));
+  Bind(*plant2, motors, inputs);
+  std::unique_ptr<WorldRules> rules2 = MakeManipulatorRules(
+      *plant2->model(), plant2->robot_root_body(), std::span(&cfg, 1));
+  auto* manip2 = dynamic_cast<ManipulatorRules*>(rules2.get());
+  HardDriveRule driver(plant2->robot_root_body());
+  plant2->AddRules(*rules2);
+  plant2->AddRules(driver);
+
+  const mjModel* m2 = plant2->model();
+  const int s0 = mj_name2id(m2, mjOBJ_SITE, "hopper_slot_0");
+  const int s1 = mj_name2id(m2, mjOBJ_SITE, "hopper_slot_1");
+  const int b0 = mj_name2id(m2, mjOBJ_BODY, "p0");
+  const int b1 = mj_name2id(m2, mjOBJ_BODY, "p1");
+  const int q0 = m2->jnt_qposadr[m2->body_jntadr[b0]];
+  const int q1 = m2->jnt_qposadr[m2->body_jntadr[b1]];
+
+  double max_err_m = 0.0;
+  for (int k = 0; k < 100; ++k) {
+    ASSERT_TRUE(plant2->Step(1, drives));
+    const mjData* d2 = plant2->data();
+    EXPECT_EQ(manip2->held_count(0), 2u);
+    max_err_m =
+        std::max(max_err_m, Dist3(d2->qpos + q0, At(d2->site_xpos, 3, s0)));
+    max_err_m =
+        std::max(max_err_m, Dist3(d2->qpos + q1, At(d2->site_xpos, 3, s1)));
+  }
+  EXPECT_LT(max_err_m, 0.01);
+  EXPECT_TRUE(plant2->input_closed(0));
+}
+
+TEST(ManipulatorTest, HopperFeedsToScriptedShooterAndReverseEjectsCleanly) {
+  const std::vector<PlantMotor> motors = {
+      Motor("deploy", 10.0),
+      Motor("roller", 2.0),
+      Motor("feeder", 2.0),
+      Motor("flywheel", 1.0),
+  };
+  const std::vector<PlantInput> inputs = {
+      PlantInput{"beam_break", "beam_break"},
+  };
+  const std::string field = FieldXml(PieceBodyXml("p0", 2.05, 2.0, 0.33) +
+                                         PieceBodyXml("p1", 1.90, 2.0, 0.33) +
+                                         PieceBodyXml("p2", 1.75, 2.0, 0.33),
+                                     "", /*dual_carpet=*/true);
+  auto plant = Make("hopper_shoot", HopperRobotXml(), motors,
+                    PlantModel{.start_x_m = 2.0, .start_y_m = 2.0}, field);
+  Bind(*plant, motors, inputs);
+
+  const SimulationManipulatorConfig cfg = MakeHopperConfig();
+  std::unique_ptr<WorldRules> manip_rules = MakeManipulatorRules(
+      *plant->model(), plant->robot_root_body(), std::span(&cfg, 1));
+  std::unique_ptr<WorldRules> shooter_rules =
+      MakeScriptedShooters(*plant->model(), motors);
+  auto* manip = dynamic_cast<ManipulatorRules*>(manip_rules.get());
+  auto* shooter = dynamic_cast<ScriptedShooters*>(shooter_rules.get());
+  ASSERT_NE(manip, nullptr);
+  ASSERT_NE(shooter, nullptr);
+  // ManipulatorRules MUST run before ScriptedShooters for same-step handoff!
+  plant->AddRules(*manip_rules);
+  plant->AddRules(*shooter_rules);
+
+  // Spin up flywheel first while feeder is off -> all 3 preloads stay held.
+  std::vector<PlantDrive> drives(motors.size());
+  drives[3].volts = 10.0;
+  ASSERT_TRUE(plant->Step(40, drives));
+  EXPECT_EQ(manip->preloaded_count(0), 3u);
+  EXPECT_EQ(manip->held_count(0), 3u);
+  EXPECT_EQ(shooter->shots(), 0u);
+  EXPECT_TRUE(plant->input_closed(0));
+
+  // Reverse rollers -> ejects 1 piece (slot 2, intake side) out intake_eject
+  // along robot -X (eject_site +X)!
+  drives[1].volts = -8.0;
+  ASSERT_TRUE(plant->Step(25, drives));
+  EXPECT_GE(manip->ejects(0), 1u);
+  const uint32_t held_after_eject = manip->held_count(0);
+  EXPECT_LT(held_after_eject, 3u);
+  EXPECT_GE(held_after_eject, 1u);
+  // Ejected piece p2 should have moved in -X away from robot and restored
+  // collision bits!
+  const mjModel* m = plant->model();
+  const int p2_body = mj_name2id(m, mjOBJ_BODY, "p2");
+  const int p2_geom = m->body_geomadr[p2_body];
+  EXPECT_EQ(m->geom_contype[p2_geom], 2);
+  EXPECT_EQ(m->geom_conaffinity[p2_geom], 15);
+  EXPECT_LT(At(plant->data()->xpos, 3, p2_body)[0], 1.50);
+
+  // Stop rollers, keep flywheel spinning, spin feeder forward -> remaining
+  // pieces advance into flywheel_inlet and launch via ScriptedShooters!
+  drives[1].volts = 0.0;
+  drives[2].volts = 8.0;
+  drives[3].volts = 10.0;
+  ASSERT_TRUE(plant->Step(100, drives));
+  EXPECT_EQ(manip->held_count(0), 0u);
+  EXPECT_EQ(manip->releases(0), held_after_eject);
+  EXPECT_EQ(shooter->shots(), held_after_eject);
+  EXPECT_FALSE(plant->input_closed(0));
+}
+
+TEST(ManipulatorTest, HopperEnforcesCapacityAndMaxCaptureSpeed) {
+  const std::vector<PlantMotor> motors = {
+      Motor("deploy", 10.0),
+      Motor("roller", 2.0),
+      Motor("feeder", 2.0),
+      Motor("flywheel", 1.0),
+  };
+  const std::string field = FieldXml(PieceBodyXml("c0", 1.22, 1.90, 0.10) +
+                                         PieceBodyXml("c1", 1.22, 2.00, 0.10) +
+                                         PieceBodyXml("c2", 1.22, 2.10, 0.10),
+                                     "", /*dual_carpet=*/true);
+  auto plant = Make("hopper_cap", HopperRobotXml(), motors,
+                    PlantModel{.start_x_m = 2.0, .start_y_m = 2.0}, field);
+  Bind(*plant, motors);
+
+  SimulationManipulatorConfig cfg = MakeHopperConfig();
+  cfg.capacity = 2;
+  cfg.max_capture_speed_mps = 3.0;
+  std::unique_ptr<WorldRules> rules = MakeManipulatorRules(
+      *plant->model(), plant->robot_root_body(), std::span(&cfg, 1));
+  auto* manip = dynamic_cast<ManipulatorRules*>(rules.get());
+  ASSERT_NE(manip, nullptr);
+  plant->AddRules(*rules);
+
+  std::vector<PlantDrive> drives(motors.size());
+  drives[0].volts = 6.0;
+  drives[1].volts = 8.0;
+  ASSERT_TRUE(plant->Step(60, drives));
+  EXPECT_EQ(manip->held_count(0), 2u);
+  EXPECT_EQ(manip->captures(0), 2u);
+}
+
+TEST(ManipulatorTest, GraspLoadsArmWithRealMassBreaksAwayAndDropsOntoShelf) {
+  const std::vector<PlantMotor> motors = {
+      Motor("arm", 25.0),
+      Motor("claw", 10.0),
+      Motor("ee_roller", 2.0),
+  };
+
+  // Helper to build a grasp arm world with optional heavy piece (1.5 kg) and
+  // an elevated shelf below the hold site (top at z = 0.25 m).
+  const auto make_world = [&](bool with_piece, bool with_wall) {
+    std::string extra =
+        R"(<geom name="shelf" type="box" pos="0.60 0 0.20" size="0.35 0.35 0.05"
+                 contype="1" conaffinity="0"/>)";
+    if (with_wall) {
+      // Rigid overhang at x in [0.58, 0.82], bottom z = 1.03 m so coral
+      // (x = 0.60, r = 0.06 m) hits it while arm_bar (x <= 0.50) swings past.
+      extra +=
+          R"(<geom name="crash_wall" type="box" pos="0.70 0 1.08"
+                   size="0.12 0.30 0.05" contype="1" conaffinity="0"/>)";
+    }
+    if (with_piece) {
+      // Piece starts at claw_hold (0.60, 0, 0.90), heavy 1.5 kg!
+      extra += PieceBodyXml("coral", 0.60, 0.0, 0.90, /*mass_kg=*/1.5,
+                            /*radius_m=*/0.06);
+    }
+    return Make(with_piece ? "grasp_loaded" : "grasp_empty", GraspArmRobotXml(),
+                motors, PlantModel{},
+                FieldXml(extra, "", /*dual_carpet=*/true));
+  };
+
+  // 1. Compare arm equilibrium sag angle under small holding voltage WITH vs
+  //    WITHOUT a 1.5 kg grasped piece -> real piece mass must deflect the arm!
+  auto empty_plant = make_world(/*with_piece=*/false, /*with_wall=*/false);
+  auto loaded_plant = make_world(/*with_piece=*/true, /*with_wall=*/false);
+  Bind(*empty_plant, motors);
+  Bind(*loaded_plant, motors);
+
+  const SimulationManipulatorConfig cfg = MakeGraspConfig();
+  std::unique_ptr<WorldRules> loaded_rules =
+      MakeManipulatorRules(*loaded_plant->model(),
+                           loaded_plant->robot_root_body(), std::span(&cfg, 1));
+  auto* loaded_manip = dynamic_cast<ManipulatorRules*>(loaded_rules.get());
+  ASSERT_NE(loaded_manip, nullptr);
+  loaded_plant->AddRules(*loaded_rules);
+
+  // First check gate refusal: with claw open (0 V, stays at 0 < 0.06), no
+  // capture occurs on step 1.
+  std::vector<PlantDrive> drives(motors.size());
+  for (PlantDrive& d : drives) d.back_emf = true;
+  drives[0].volts = -0.60;  // ~8.9 Nm upward (> 6.0 Nm empty, < 14.9 Nm loaded)
+  drives[1].volts = 0.0;    // claw open -> refuses capture
+  ASSERT_TRUE(loaded_plant->Step(1, drives));
+  EXPECT_EQ(loaded_manip->held_count(0), 0u);
+
+  // Now close claw rapidly (high voltage on claw) to capture before coral falls
+  // out of the 0.28 m tall capture_site box!
+  drives[1].volts = 8.0;
+  ASSERT_TRUE(empty_plant->Step(140, drives));
+  ASSERT_TRUE(loaded_plant->Step(140, drives));
+  ASSERT_EQ(loaded_manip->held_count(0), 1u);
+
+  const int empty_arm_qpos = empty_plant->model()->jnt_qposadr[mj_name2id(
+      empty_plant->model(), mjOBJ_JOINT, "arm_joint")];
+  const int loaded_arm_qpos = loaded_plant->model()->jnt_qposadr[mj_name2id(
+      loaded_plant->model(), mjOBJ_JOINT, "arm_joint")];
+  const double empty_angle_rad = empty_plant->data()->qpos[empty_arm_qpos];
+  const double loaded_angle_rad = loaded_plant->data()->qpos[loaded_arm_qpos];
+  // Positive hinge about +Y pitches the +X arm downward (-Z), so loaded arm
+  // MUST sag noticeably lower (larger angle) than empty arm!
+  EXPECT_GT(loaded_angle_rad - empty_angle_rad, 0.05)
+      << "empty=" << empty_angle_rad << " loaded=" << loaded_angle_rad;
+
+  // 2. Open claw (`release_on_gate_open = true`) -> piece drops under full
+  //    MuJoCo rigid-body physics and lands/rests on the shelf (top z = 0.25 m,
+  //    piece radius = 0.06 m -> expected resting center z ≈ 0.31 m)!
+  drives[1].volts = -8.0;  // open claw back toward 0
+  ASSERT_TRUE(loaded_plant->Step(240, drives));
+  EXPECT_EQ(loaded_manip->held_count(0), 0u);
+  EXPECT_EQ(loaded_manip->releases(0), 1u);
+  const int coral_body = mj_name2id(loaded_plant->model(), mjOBJ_BODY, "coral");
+  const double rest_z_m = At(loaded_plant->data()->xpos, 3, coral_body)[2];
+  EXPECT_NEAR(rest_z_m, 0.31, 0.025);
+  // Collisions fully restored after release.
+  const int coral_geom = loaded_plant->model()->body_geomadr[coral_body];
+  EXPECT_EQ(loaded_plant->model()->geom_conaffinity[coral_geom], 15);
+
+  // 3. Breakaway test: swing grasped piece hard upward into rigid crash_wall ->
+  //    contact blocks the piece while the arm keeps moving, spring force
+  //    exceeds breakaway_force_n (45 N) and snaps the grasp loose!
+  auto crash_plant = make_world(/*with_piece=*/true, /*with_wall=*/true);
+  Bind(*crash_plant, motors);
+  std::unique_ptr<WorldRules> crash_rules =
+      MakeManipulatorRules(*crash_plant->model(),
+                           crash_plant->robot_root_body(), std::span(&cfg, 1));
+  auto* crash_manip = dynamic_cast<ManipulatorRules*>(crash_rules.get());
+  ASSERT_NE(crash_manip, nullptr);
+  crash_plant->AddRules(*crash_rules);
+
+  // Capture & settle first.
+  drives[0].volts = -0.8;
+  drives[1].volts = 8.0;
+  ASSERT_TRUE(crash_plant->Step(45, drives));
+  ASSERT_EQ(crash_manip->held_count(0), 1u);
+
+  // Drive arm strongly upward (-12 V) into crash_wall at z=1.08 -> breakaway!
+  drives[0].volts = -12.0;
+  ASSERT_TRUE(crash_plant->Step(100, drives));
+  const int crash_arm_qpos = crash_plant->model()->jnt_qposadr[mj_name2id(
+      crash_plant->model(), mjOBJ_JOINT, "arm_joint")];
+  const int crash_coral_body =
+      mj_name2id(crash_plant->model(), mjOBJ_BODY, "coral");
+  const int crash_hold_site =
+      mj_name2id(crash_plant->model(), mjOBJ_SITE, "claw_hold");
+  EXPECT_EQ(crash_manip->breakaways(0), 1u)
+      << "arm=" << crash_plant->data()->qpos[crash_arm_qpos]
+      << " coral_z=" << At(crash_plant->data()->xpos, 3, crash_coral_body)[2]
+      << " hold_z="
+      << At(crash_plant->data()->site_xpos, 3, crash_hold_site)[2];
+  EXPECT_EQ(crash_manip->held_count(0), 0u);
+
+  // 4. Reverse-roller eject in grasp mode: spinning ee_roller in reverse
+  //    releases the piece with outward +X eject velocity and cooldown.
+  auto eject_plant = make_world(/*with_piece=*/true, /*with_wall=*/false);
+  Bind(*eject_plant, motors);
+  std::unique_ptr<WorldRules> eject_rules =
+      MakeManipulatorRules(*eject_plant->model(),
+                           eject_plant->robot_root_body(), std::span(&cfg, 1));
+  auto* eject_manip = dynamic_cast<ManipulatorRules*>(eject_rules.get());
+  ASSERT_NE(eject_manip, nullptr);
+  eject_plant->AddRules(*eject_rules);
+
+  drives[0].volts = -0.9;
+  drives[1].volts = 8.0;
+  drives[2].volts = 0.0;
+  ASSERT_TRUE(eject_plant->Step(40, drives));
+  ASSERT_EQ(eject_manip->held_count(0), 1u);
+
+  const int eject_coral = mj_name2id(eject_plant->model(), mjOBJ_BODY, "coral");
+  const double x_before = At(eject_plant->data()->xpos, 3, eject_coral)[0];
+  drives[2].volts = -8.0;  // reverse roller -> eject along +X
+  ASSERT_TRUE(eject_plant->Step(30, drives));
+  EXPECT_EQ(eject_manip->ejects(0), 1u);
+  EXPECT_EQ(eject_manip->held_count(0), 0u);
+  EXPECT_GT(At(eject_plant->data()->xpos, 3, eject_coral)[0], x_before + 0.15);
+}
+
+TEST(ManipulatorTest, ZeroHeapAllocationsAndBitIdenticalDeterminism) {
+  const std::vector<PlantMotor> hopper_motors = {
+      Motor("deploy", 10.0),
+      Motor("roller", 2.0),
+      Motor("feeder", 2.0),
+      Motor("flywheel", 1.0),
+  };
+  const std::string hopper_field = FieldXml(
+      PieceBodyXml("p0", 2.05, 2.0, 0.33) + PieceBodyXml("p1", 1.22, 2.0, 0.10),
+      "", /*dual_carpet=*/true);
+
+  const auto run_hopper = [&](bool check_alloc) {
+    auto plant =
+        Make("det_hopper", HopperRobotXml(), hopper_motors,
+             PlantModel{.start_x_m = 2.0, .start_y_m = 2.0}, hopper_field);
+    Bind(*plant, hopper_motors);
+    const SimulationManipulatorConfig cfg = MakeHopperConfig();
+    std::unique_ptr<WorldRules> manip = MakeManipulatorRules(
+        *plant->model(), plant->robot_root_body(), std::span(&cfg, 1));
+    std::unique_ptr<WorldRules> shooter =
+        MakeScriptedShooters(*plant->model(), hopper_motors);
+    plant->AddRules(*manip);
+    plant->AddRules(*shooter);
+
+    std::vector<PlantDrive> drives(hopper_motors.size());
+    drives[0].volts = 6.0;
+    drives[1].volts = 8.0;
+    drives[3].volts = 10.0;
+
+    if (check_alloc && talos::testing::AllocationProbe::Unsupported().empty()) {
+      talos::testing::AllocationProbe probe;
+      probe.start();
+      EXPECT_TRUE(plant->Step(40, drives));
+      drives[2].volts = 8.0;
+      EXPECT_TRUE(plant->Step(40, drives));
+      EXPECT_EQ(probe.stop(), 0u) << probe.sites();
+    } else {
+      EXPECT_TRUE(plant->Step(40, drives));
+      drives[2].volts = 8.0;
+      EXPECT_TRUE(plant->Step(40, drives));
+    }
+
+    std::vector<double> state;
+    state.insert(state.end(), plant->data()->qpos,
+                 plant->data()->qpos + plant->model()->nq);
+    state.insert(state.end(), plant->data()->qvel,
+                 plant->data()->qvel + plant->model()->nv);
+    return state;
+  };
+
+  const std::vector<double> run_a = run_hopper(/*check_alloc=*/true);
+  const std::vector<double> run_b = run_hopper(/*check_alloc=*/false);
+  ASSERT_EQ(run_a.size(), run_b.size());
+  EXPECT_EQ(
+      std::memcmp(run_a.data(), run_b.data(), run_a.size() * sizeof(double)),
+      0);
+
+  // Also verify zero heap allocations for grasp mode!
+  const std::vector<PlantMotor> grasp_motors = {
+      Motor("arm", 25.0),
+      Motor("claw", 10.0),
+      Motor("ee_roller", 2.0),
+  };
+  auto grasp_plant =
+      Make("alloc_grasp", GraspArmRobotXml(), grasp_motors, PlantModel{},
+           FieldXml(PieceBodyXml("c", 0.60, 0.0, 0.90, 1.0), "",
+                    /*dual_carpet=*/true));
+  Bind(*grasp_plant, grasp_motors);
+  const SimulationManipulatorConfig gcfg = MakeGraspConfig();
+  std::unique_ptr<WorldRules> grules =
+      MakeManipulatorRules(*grasp_plant->model(),
+                           grasp_plant->robot_root_body(), std::span(&gcfg, 1));
+  grasp_plant->AddRules(*grules);
+  std::vector<PlantDrive> gdrives(grasp_motors.size());
+  gdrives[0].volts = -2.0;
+  gdrives[1].volts = 8.0;
+  if (talos::testing::AllocationProbe::Unsupported().empty()) {
+    talos::testing::AllocationProbe probe;
+    probe.start();
+    ASSERT_TRUE(grasp_plant->Step(50, gdrives));
+    gdrives[1].volts = -8.0;
+    ASSERT_TRUE(grasp_plant->Step(30, gdrives));
+    EXPECT_EQ(probe.stop(), 0u) << probe.sites();
+  }
+}
+
+TEST(ManipulatorTest, RefusesMalformedContractsAndWiresViaGatewayExtension) {
+  const std::vector<PlantMotor> motors = {
+      Motor("deploy", 10.0),
+      Motor("roller", 2.0),
+      Motor("feeder", 2.0),
+      Motor("flywheel", 1.0),
+  };
+  auto plant = Make("contract", HopperRobotXml(), motors,
+                    PlantModel{.start_x_m = 2.0, .start_y_m = 2.0},
+                    FieldXml(R"(<site name="world_box" type="box" pos="0 0 0"
+                                      size="0.1 0.1 0.1"/>)",
+                             "", /*dual_carpet=*/true));
+
+  // Missing capture_site.
+  {
+    SimulationManipulatorConfig bad = MakeHopperConfig();
+    bad.capture_site = "no_such_site";
+    EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+        [&] {
+          static_cast<void>(MakeManipulatorRules(
+              *plant->model(), plant->robot_root_body(), std::span(&bad, 1)));
+        },
+        {"intake_hopper", "no_such_site"}));
+  }
+  // Non-box capture_site.
+  {
+    SimulationManipulatorConfig bad = MakeHopperConfig();
+    bad.capture_site = "hopper_slot_0";
+    EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+        [&] {
+          static_cast<void>(MakeManipulatorRules(
+              *plant->model(), plant->robot_root_body(), std::span(&bad, 1)));
+        },
+        {"intake_hopper", "box"}));
+  }
+  // Site off robot tree (on worldbody).
+  {
+    SimulationManipulatorConfig bad = MakeHopperConfig();
+    bad.capture_site = "world_box";
+    EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+        [&] {
+          static_cast<void>(MakeManipulatorRules(
+              *plant->model(), plant->robot_root_body(), std::span(&bad, 1)));
+        },
+        {"intake_hopper", "robot tree"}));
+  }
+  // Missing joint.
+  {
+    SimulationManipulatorConfig bad = MakeHopperConfig();
+    bad.gate_joint = "missing_joint";
+    EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+        [&] {
+          static_cast<void>(MakeManipulatorRules(
+              *plant->model(), plant->robot_root_body(), std::span(&bad, 1)));
+        },
+        {"intake_hopper", "missing_joint"}));
+  }
+  // Free joint (not 1-DoF hinge/slide).
+  {
+    SimulationManipulatorConfig bad = MakeHopperConfig();
+    bad.gate_joint = "chassis_joint";
+    EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+        [&] {
+          static_cast<void>(MakeManipulatorRules(
+              *plant->model(), plant->robot_root_body(), std::span(&bad, 1)));
+        },
+        {"intake_hopper", "1-DoF"}));
+  }
+
+  // End-to-end MujocoGatewayExtension::Configure wiring test.
+  ScopedTempDir tmp;
+  tmp.write("robot.xml", HopperRobotXml());
+  tmp.write("field.xml",
+            FieldXml(PieceBodyXml("p0", 2.05, 2.0, 0.33), "", true));
+  const auto toml_path = tmp.write("robot.toml", R"(
+[simulation.start_pose]
+x_m = 2.0
+y_m = 2.0
+yaw_rad = 0.0
+
+[simulation.mujoco]
+robot_model = "robot.xml"
+field_model = "field.xml"
+
+[[simulation.mujoco.manipulators]]
+name = "intake_hopper"
+mode = "hopper"
+capture_site = "intake_capture"
+gate_joint = "deploy_joint"
+min_gate_position = 0.18
+roller_joint = "roller_joint"
+min_roller_speed_radps = 5.0
+slot_sites = ["hopper_slot_0", "hopper_slot_1", "hopper_slot_2"]
+feed_joint = "feeder_joint"
+min_feed_speed_radps = 5.0
+release_site = "flywheel_inlet"
+
+[subsystems.mech.motors]
+deploy = { can_id = 1 }
+roller = { can_id = 2 }
+feeder = { can_id = 3 }
+flywheel = { can_id = 4 }
+)");
+
+  const config::RobotConfig cfg = config::ParseRobotConfig(toml_path.string());
+  hardware::sim::PhysicsOptions opts;
+  opts.start_x_m = 2.0;
+  opts.start_y_m = 2.0;
+  hardware::sim::PhysicsSimBackend backend(opts);
+  MujocoGatewayExtension ext(
+      MujocoGatewayExtension::Options{.tests_only_skip_writes = true});
+  ASSERT_NO_THROW(ext.Configure(cfg, opts, backend));
+  ASSERT_NE(ext.manipulators(), nullptr);
+  EXPECT_EQ(ext.manipulators()->manipulator_count(), 1u);
+}
+
+}  // namespace
+}  // namespace talos::simulation::mujoco

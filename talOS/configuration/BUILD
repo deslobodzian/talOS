@@ -149,6 +149,17 @@ cc_test(
 )
 
 cc_test(
+    name = "manipulator_config_test",
+    size = "small",
+    srcs = ["manipulator_config_test.cc"],
+    deps = [
+        ":config_test_support",
+        ":configuration",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
     name = "config_fuzz_test",
     size = "small",
     srcs = ["config_fuzz_test.cc"],

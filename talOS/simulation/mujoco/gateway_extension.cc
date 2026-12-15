@@ -222,6 +222,7 @@ void MujocoGatewayExtension::Configure(
   // references), and commit only once every check and publisher succeeds.
   std::vector<std::unique_ptr<WorldRules>> new_rules;
   std::unique_ptr<GameRules> new_game;
+  ManipulatorRules* new_manipulators = nullptr;
   ScriptedShooters* new_shooters = nullptr;
   std::unique_ptr<MujocoPlant> new_plant =
       MakePlant(PlantModel{.field_xml = field_xml,
@@ -368,10 +369,20 @@ void MujocoGatewayExtension::Configure(
                       .sensor = input.sim_sensor.sensor,
                       .closed_reads = input.sim_sensor.closed_reads});
   }
-  // World rules, before the plant's first step: the robot's scripted
-  // shooters, then the field's game, so a piece a shooter launches in a step
-  // is judged at its exit in that step. A bad contract throws
-  // std::invalid_argument naming the element: a config refusal.
+  // World rules, before the plant's first step: manipulators first (so a piece
+  // handed off to a shooter inlet is launched in the same step), then the
+  // robot's scripted shooters, then the field's game (so a launched piece is
+  // judged at its exit in that step, and preloads placed in GameRules::Attach
+  // are claimed by ManipulatorRules::BeforeStep before step 1 integrates). A
+  // bad contract throws std::invalid_argument naming the element.
+  std::unique_ptr<WorldRules> manipulators = MakeManipulatorRules(
+      *new_plant->model(), new_plant->robot_root_body(), model.manipulators);
+  if (manipulators != nullptr) {
+    auto* typed = dynamic_cast<ManipulatorRules*>(manipulators.get());
+    new_plant->AddRules(*manipulators);
+    new_rules.push_back(std::move(manipulators));
+    new_manipulators = typed;
+  }
   std::unique_ptr<WorldRules> shooters =
       MakeScriptedShooters(*new_plant->model(), motors);
   if (shooters != nullptr) {
@@ -766,6 +777,7 @@ void MujocoGatewayExtension::Configure(
   backend.SetWorldInputs(std::move(inputs));
   rules_ = std::move(new_rules);
   game_ = std::move(new_game);
+  manipulators_ = new_manipulators;
   shooters_ = new_shooters;
   plant_ = std::move(new_plant);
   piece_bodies_ = std::move(new_piece_bodies);

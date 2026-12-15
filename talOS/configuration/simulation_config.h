@@ -138,6 +138,69 @@ struct SimulationMujocoVisionConfig {
   bool operator==(const SimulationMujocoVisionConfig&) const = default;
 };
 
+enum class SimulationManipulatorMode : std::uint8_t {
+  kHopper = 0,
+  kGrasp = 1,
+};
+
+// Optional `[[simulation.mujoco.manipulators]]`: physics-gated game-piece
+// manipulation rule for bulk multi-piece hoppers (`mode = "hopper"`) and
+// compliant 6-DoF pick-and-place end-effectors (`mode = "grasp"`).
+struct SimulationManipulatorConfig {
+  static constexpr double kDefaultRollerSign = 1.0;
+  static constexpr double kDefaultFeedSign = 1.0;
+  static constexpr double kDefaultMinFeedSpeedRadps = 1.0;
+  static constexpr double kDefaultFeedRateHz = 4.0;
+  static constexpr double kDefaultHopperEjectVelocityMps = 2.0;
+  static constexpr double kDefaultGraspEjectVelocityMps = 0.0;
+  static constexpr double kDefaultRecaptureCooldownS = 0.35;
+  static constexpr double kDefaultGraspStiffnessNPerM = 400.0;
+  static constexpr double kDefaultGraspDampingNPerMps = 25.0;
+  static constexpr double kDefaultGraspRotStiffnessNmPerRad = 4.0;
+  static constexpr double kDefaultGraspRotDampingNmPerRadps = 0.05;
+  static constexpr double kDefaultBreakawayForceN = 80.0;
+
+  std::string name;
+  SimulationManipulatorMode mode{SimulationManipulatorMode::kHopper};
+  std::string capture_site;
+
+  // Optional physics gating (both modes).
+  std::string gate_joint;
+  std::optional<double> min_gate_position;
+  std::optional<double> max_gate_position;
+  std::string roller_joint;
+  double roller_sign{kDefaultRollerSign};
+  double min_roller_speed_radps{0.0};
+  std::optional<double> max_capture_speed_mps;
+  std::optional<double> eject_speed_radps;
+  std::string eject_site;
+  double eject_velocity_mps{kDefaultHopperEjectVelocityMps};
+  double recapture_cooldown_s{kDefaultRecaptureCooldownS};
+
+  // Hopper-mode settings (`mode == kHopper`).
+  std::vector<std::string> slot_sites;
+  std::uint32_t capacity{0};  // defaults to slot_sites.size() when parsed
+  bool capture_preloaded_in_slots{true};
+  std::string feed_joint;
+  double feed_sign{kDefaultFeedSign};
+  double min_feed_speed_radps{0.0};
+  double feed_rate_hz{kDefaultFeedRateHz};
+  std::string release_site;
+  double release_velocity_mps{0.0};
+
+  // Grasp-mode settings (`mode == kGrasp`).
+  std::string hold_site;
+  double grasp_stiffness_n_per_m{kDefaultGraspStiffnessNPerM};
+  double grasp_damping_n_per_mps{kDefaultGraspDampingNPerMps};
+  double grasp_rot_stiffness_nm_per_rad{kDefaultGraspRotStiffnessNmPerRad};
+  double grasp_rot_damping_nm_per_radps{kDefaultGraspRotDampingNmPerRadps};
+  double breakaway_force_n{kDefaultBreakawayForceN};
+  std::optional<double> breakaway_torque_nm;
+  bool release_on_gate_open{true};
+
+  bool operator==(const SimulationManipulatorConfig&) const = default;
+};
+
 // Optional `[simulation.mujoco]`: the MuJoCo model to simulate. A config file's
 // paths are relative to the file that sets them, never absolute
 // (ResolveRobotConfig refuses one), and resolved here; a config parsed from a
@@ -162,6 +225,7 @@ struct SimulationMujocoConfig {
   // defaulting to ~20 Hz).
   std::uint32_t pieces_every_ticks{0};
   std::optional<SimulationMujocoVisionConfig> vision;
+  std::vector<SimulationManipulatorConfig> manipulators;
   bool operator==(const SimulationMujocoConfig&) const = default;
 };
 

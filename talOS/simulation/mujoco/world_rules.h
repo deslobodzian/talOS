@@ -25,24 +25,24 @@ struct MatchInput {
   uint64_t schedule_us{0};   // since that time zero
 };
 
-// Runs inside MujocoPlant::Step after every MuJoCo step that raised no fatal
-// warning. May write qpos/qvel of free joints, qvel of joints it names, and
-// geom_contype/conaffinity of geoms its README names; nothing else, but for
-// a query that puts back bit for bit, before it returns, what it changed
-// (the scripted shooter's exit check). Reads the step's kinematics. No
-// clock, no allocation after Attach, no thread.
+// Runs inside MujocoPlant::Step before and after every MuJoCo step that raised
+// no fatal warning. BeforeStep may write data.xfrc_applied, qpos/qvel of free
+// joints, and geom_contype/conaffinity; AfterStep may write qpos/qvel of free
+// joints, qvel of joints it names, and geom_contype/conaffinity of geoms its
+// README names; nothing else, but for a query that puts back bit for bit,
+// before it returns, what it changed (the scripted shooter's exit check).
+// Reads the step's kinematics. No clock, no allocation after Attach, no thread.
 //
-// What is fresh when AfterStep runs: qpos, qvel and time after the step, and
+// What is fresh when BeforeStep and AfterStep run: qpos, qvel and time, and
 // the plant has brought the position and velocity kinematics up to them
 // (mj_kinematics, mj_comPos, mj_comVel): body, geom and site poses (xpos,
 // xquat, xmat, geom_xpos, site_xpos, site_xmat), subtree_com, cdof and cvel,
-// so mj_objectVelocity of a body or site is the velocity at the end of the
-// step. Everything else (contacts, sensors, forces, the mass matrix, tendon
-// lengths) is as of the step's start. Every rule of a step sees the same
-// kinematics: what a rule writes to qpos or qvel is not reflected in them
-// (read the written qpos or qvel itself), and the plant recomputes what it
-// reports after the step's last rule, as the next step does before it uses
-// anything.
+// so mj_objectVelocity of a body or site is current. Everything else
+// (contacts, sensors, forces, the mass matrix, tendon lengths) is as of the
+// step's start. Every rule of a step sees the same kinematics: what a rule
+// writes to qpos or qvel is not reflected in them (read the written qpos or
+// qvel itself), and the plant recomputes what it reports after the step's last
+// rule, as the next step does before it uses anything.
 class WorldRules {
  public:
   virtual ~WorldRules() = default;
@@ -55,9 +55,16 @@ class WorldRules {
   // reports that depends on the input alone (a match clock, its period)
   // follows it here, so it is current on a tick whose plant time rounds to
   // no step. It touches no model or data, and the steps then see the same
-  // input in AfterStep. No clock, no allocation. False, or a throw: the
-  // plant fails with failure().
+  // input in BeforeStep/AfterStep. No clock, no allocation. False, or a throw:
+  // the plant fails with failure().
   virtual bool ObserveMatch(const MatchInput& /*input*/) { return true; }
+  // Runs before each MuJoCo step (`step` counts plant steps from 1, matching
+  // AfterStep). No clock, no allocation. False, or a throw: the plant fails
+  // with failure().
+  virtual bool BeforeStep(mjModel_& /*model*/, mjData_& /*data*/,
+                          uint64_t /*step*/, const MatchInput& /*input*/) {
+    return true;
+  }
   // `step` counts plant steps from 1. False: the plant fails with failure().
   virtual bool AfterStep(mjModel_& model, mjData_& data, uint64_t step,
                          const MatchInput& input) = 0;

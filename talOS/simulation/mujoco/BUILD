@@ -155,6 +155,39 @@ cc_library(
     ],
 )
 
+# Reusable hybrid MuJoCo manipulation WorldRules (`mode = "hopper"` bulk
+# multi-piece hopper and `mode = "grasp"` compliant 6-DoF spring-damper grasp).
+cc_library(
+    name = "manipulator",
+    srcs = ["manipulator.cc"],
+    hdrs = ["manipulator.h"],
+    visibility = ["//talOS/simulation/mujoco:__subpackages__"],
+    deps = [
+        ":world_rules",
+        "//talOS/configuration",
+        "@mujoco",
+    ],
+)
+
+cc_test(
+    name = "manipulator_test",
+    size = "small",
+    srcs = ["manipulator_test.cc"],
+    deps = [
+        ":gateway_extension",
+        ":manipulator",
+        ":plant",
+        ":plant_test_support",
+        ":scripted_shooter",
+        ":world_rules",
+        "//talOS/configuration",
+        "//talOS/hardware:sim_physics",
+        "//talOS/node:allocation_probe",
+        "@googletest//:gtest_main",
+        "@mujoco",
+    ],
+)
+
 # REQ-DEV-39: launches from a stationary and from a moving, turning robot,
 # the flywheel's momentum debit, robot bodies never launched, one body at a
 # time, no launch into or through a world geom, each such hold reported once,
@@ -278,6 +311,7 @@ cc_library(
     visibility = ["//talOS/simulation/mujoco:__subpackages__"],
     deps = [
         ":game",
+        ":manipulator",
         ":plant",
         ":scripted_shooter",
         ":world_rules",

@@ -284,11 +284,12 @@ class MujocoPlant final : public hardware::sim::ExternalPlant {
   double raw_yaw_rad_{};
   std::array<int, 7> warnings_{};  // d->warning[].number per mjtWarning
   std::vector<WorldRules*> rules_;
-  // Pre-allocated qpos/qvel snapshots taken around the final substep's
-  // WorldRules::AfterStep so Refresh() skips redundant mj_kinematics /
-  // mj_comPos / mj_comVel when rules did not mutate state.
+  // Pre-allocated qpos/qvel snapshots taken around WorldRules::AfterStep so
+  // BeforeStep and Refresh() skip redundant mj_kinematics / mj_comPos /
+  // mj_comVel when rules did not mutate state.
   std::vector<double> qpos_snapshot_;
   std::vector<double> qvel_snapshot_;
+  bool step_kinematics_fresh_{false};
   MatchInput match_input_{};
   uint64_t steps_{};  // MuJoCo steps taken, the rules' step count
   bool in_hook_{false};

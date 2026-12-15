@@ -157,7 +157,39 @@ bool MujocoPlant::Step(int steps,
   const std::size_t qvel_bytes =
       m->nv > 0 ? static_cast<std::size_t>(m->nv) * sizeof(mjtNum) : 0;
   for (int step = 0; step < steps; ++step) {
+    if (!rules_.empty()) {
+      if (!step_kinematics_fresh_) {
+        mj_kinematics(m, d);
+        mj_comPos(m, d);
+        mj_comVel(m, d);
+      }
+      try {
+        ScopedHook guard(in_hook_);
+        for (WorldRules* rules : rules_) {
+          if (!rules->BeforeStep(*m, *d, steps_ + 1, match_input_)) {
+            Fail(rules->failure());
+            return false;
+          }
+          if (failed_) return false;
+        }
+      } catch (const std::exception& error) {
+        Fail(error.what());
+        return false;
+      } catch (...) {
+        Fail("a world rule threw something that is not a std::exception");
+        return false;
+      }
+      mj_checkPos(m, d);
+      mj_checkVel(m, d);
+      for (const int warning : kFatalWarnings) {
+        if (d->warning[warning].number != warnings_[warning]) {
+          Fail(warning, d->warning[warning].lastinfo);
+          return false;
+        }
+      }
+    }
     mj_step(m, d);
+    step_kinematics_fresh_ = false;
     ++steps_;
     for (const int warning : kFatalWarnings) {
       if (d->warning[warning].number != warnings_[warning]) {
@@ -173,13 +205,11 @@ bool MujocoPlant::Step(int steps,
     mj_comPos(m, d);
     mj_comVel(m, d);
     const bool is_last_step = (step + 1 == steps);
-    if (is_last_step) {
-      if (qpos_bytes > 0) {
-        std::memcpy(qpos_snapshot_.data(), d->qpos, qpos_bytes);
-      }
-      if (qvel_bytes > 0) {
-        std::memcpy(qvel_snapshot_.data(), d->qvel, qvel_bytes);
-      }
+    if (qpos_bytes > 0) {
+      std::memcpy(qpos_snapshot_.data(), d->qpos, qpos_bytes);
+    }
+    if (qvel_bytes > 0) {
+      std::memcpy(qvel_snapshot_.data(), d->qvel, qvel_bytes);
     }
     // A rule must not throw; one that does fails the plant like one that
     // returns false (no cost while none throws).
@@ -209,15 +239,16 @@ bool MujocoPlant::Step(int steps,
         return false;
       }
     }
+    const bool qpos_changed =
+        qpos_bytes > 0 &&
+        std::memcmp(qpos_snapshot_.data(), d->qpos, qpos_bytes) != 0;
+    const bool qvel_changed =
+        qvel_bytes > 0 &&
+        std::memcmp(qvel_snapshot_.data(), d->qvel, qvel_bytes) != 0;
+    step_kinematics_fresh_ = !qpos_changed && !qvel_changed;
     if (is_last_step) {
-      const bool qpos_changed =
-          qpos_bytes > 0 &&
-          std::memcmp(qpos_snapshot_.data(), d->qpos, qpos_bytes) != 0;
-      const bool qvel_changed =
-          qvel_bytes > 0 &&
-          std::memcmp(qvel_snapshot_.data(), d->qvel, qvel_bytes) != 0;
       pos_kinematics_fresh = !qpos_changed;
-      vel_kinematics_fresh = !qpos_changed && !qvel_changed;
+      vel_kinematics_fresh = step_kinematics_fresh_;
     }
   }
   Refresh(pos_kinematics_fresh, vel_kinematics_fresh);
@@ -352,6 +383,7 @@ void MujocoPlant::AddRules(WorldRules& rules) {
     }
   }
   Refresh();
+  step_kinematics_fresh_ = true;
   rules_.push_back(&rules);
 }
 
