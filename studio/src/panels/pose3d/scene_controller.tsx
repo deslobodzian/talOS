@@ -14,7 +14,7 @@ import {OrbitControls} from 'three/examples/jsm/controls/OrbitControls.js';
 
 import type {Pose, Snapshot} from '../../core';
 import {readingClock, sampleStale} from '../../data/freshness';
-import {pieceMatrices, type PiecesSnapshot} from '../../data/pieces';
+import type {PiecesSnapshot} from '../../data/pieces';
 import {
   readVisionVisibility,
   readWheelContacts,
@@ -27,14 +27,21 @@ import {useStudio, type Studio} from '../../data/studio';
 import type {ChannelInfo} from '../../data/types';
 import {readEgoPose3d, readWorldState} from '../../data/world_state';
 import {
-  updateRobotMechanisms,
+  Ghost2DInterpolator,
+  PiecesInterpolator,
+  Pose6DInterpolator,
+  SwerveSmoothState
+} from './live_interpolator';
+import {
+  setRobotMechanismTargets,
+  stepRobotMechanisms,
   type MechanismRig
 } from './robot_mechanisms';
-import {cameraPresetView, type CameraPreset} from './scene_geometry';
 import {
-  advanceWheelSpins,
-  updateSwerveModulesGroup
-} from './swerve_robot';
+  cameraPresetView,
+  writeChaseCameraTarget,
+  type CameraPreset
+} from './scene_geometry';
 import {updateCamerasVisibility, updateTagsVisibility} from './vision_overlay';
 import type {WorldObjectsPool} from './world_objects';
 
@@ -77,8 +84,8 @@ export const SCENE_REDRAW_INTERVAL_MS = 0;
 // Critically-damped exponential smoothing rates (1/s) for the Chase camera:
 // camera boom floats smoothly behind the chassis while the look-ahead target
 // tracks slightly faster so the robot stays framed during sharp turns.
-export const CHASE_POS_SMOOTHING = 10;
-export const CHASE_TARGET_SMOOTHING = 14;
+export const CHASE_POS_SMOOTHING = 12;
+export const CHASE_TARGET_SMOOTHING = 18;
 const CHASE_CONVERGE_EPSILON_SQ = 1e-6;
 const CHASE_MAX_DT_S = 0.05;
 
@@ -320,7 +327,7 @@ export function stepChaseCamera(
 }
 
 export type CameraRigHandle = {
-  chaseUpdate(pose: Pose|null): void;
+  chaseUpdate(pose: Pose|null, snap?: boolean): void;
 };
 
 // Orbit navigation with camera preset switching (`Iso`, `Top`, `Chase`).
@@ -368,17 +375,13 @@ export function CameraRig({
     controls.addEventListener('change', redraw);
     controlsRef.current = controls;
     rigRef.current = {
-      chaseUpdate(pose: Pose|null) {
+      chaseUpdate(pose: Pose|null, snap = false) {
         if (presetRef.current !== 'chase' || !pose) return;
-        const view = cameraPresetView(
-            'chase', centreRef.current, fieldSpanRef.current, pose);
-        chaseTargetPosRef.current.set(
-            view.position[0], view.position[1], view.position[2]);
-        chaseTargetLookRef.current.set(
-            view.target[0], view.target[1], view.target[2]);
-        if (!chaseHasTargetRef.current) {
-          // First robot pose after mounting Chase without telemetry: snap
-          // cleanly instead of swooping across the field from the Iso fallback.
+        writeChaseCameraTarget(
+            pose, chaseTargetPosRef.current, chaseTargetLookRef.current);
+        if (!chaseHasTargetRef.current || snap) {
+          // First robot pose after mounting Chase without telemetry, or
+          // deterministic snap in paused/replay mode.
           camera.position.copy(chaseTargetPosRef.current);
           controls.target.copy(chaseTargetLookRef.current);
           suppressChangeRef.current = true;
@@ -490,10 +493,21 @@ export function Pose3dSceneController({
   const {invalidate} = useThree();
   const invalidatorRef = useRef<CoalescedInvalidator|null>(null);
 
-  const spinStateRef = useRef<{lastTs: bigint|null; spins: number[]}>({
-    lastTs: null,
-    spins: []
-  });
+  const robotInterpRef = useRef<Pose6DInterpolator|null>(null);
+  const ghostInterpRef = useRef<Ghost2DInterpolator|null>(null);
+  const swerveSmoothRef = useRef<SwerveSmoothState|null>(null);
+  const piecesInterpRef = useRef<PiecesInterpolator|null>(null);
+  const renderedPoseRef = useRef<Pose>({x: 0, y: 0, z: 0, roll: 0, pitch: 0, yaw: 0});
+  const layersRef = useRef(layers);
+  layersRef.current = layers;
+  const mechanismRigRef = useRef(mechanismRig);
+  mechanismRigRef.current = mechanismRig;
+
+  const robotInterp = robotInterpRef.current ?? (robotInterpRef.current = new Pose6DInterpolator());
+  const ghostInterp = ghostInterpRef.current ?? (ghostInterpRef.current = new Ghost2DInterpolator());
+  const swerveSmooth = swerveSmoothRef.current ?? (swerveSmoothRef.current = new SwerveSmoothState());
+  const piecesInterp = piecesInterpRef.current ?? (piecesInterpRef.current = new PiecesInterpolator());
+
   const cacheRef = useRef({
     lastStructuralRevision: null as string|null,
     lastSnapshot: null as Snapshot|null,
@@ -502,14 +516,19 @@ export function Pose3dSceneController({
     lastSimChassisStale: false,
     lastEgoPoseStale: false,
     lastWorldChannelStale: false,
+    lastLiveSmooth: false,
+    lastRobotGroup: null as THREE.Group|null,
+    lastGhostGroup: null as THREE.Group|null,
     lastSnapshotWheelsTs: null as string|null,
     lastWheelsAvailable: false,
     lastWheelsGroup: null as THREE.Group|null,
     lastWheelsStale: false,
+    lastWheelsSmooth: false,
     lastMechChannels: null as Readonly<Record<string, number>>|null,
     lastMechTs: null as string|null,
     lastMechEnabled: true,
     lastMechRig: null as MechanismRig|null,
+    lastMechSmooth: false,
     lastVisionSig: '',
     lastCamGroup: null as THREE.Group|null,
     lastTagGroup: null as THREE.Group|null,
@@ -540,7 +559,13 @@ export function Pose3dSceneController({
 
   const applyUpdate = useCallback((immediate: boolean) => {
     const cache = cacheRef.current;
+    const nowSec = (typeof performance !== 'undefined' ? performance.now() : Date.now()) / 1000;
+    const isLiveSmooth = studio.playback.mode === 'LIVE_STREAMING' && !studio.recorded;
+    const smoothTransitionedOff = cache.lastLiveSmooth && !isLiveSmooth;
     const snapshot = studio.source.snapshotAtCursor();
+    const snapshotStale = snapshot ?
+        sampleStale(snapshot.timestamp_ns, readingClock(studio.source.playback)) :
+        true;
     const reading = readChassisFromStudio(studio);
     const simChassisStale = isChannelStaleInStudio(studio, 'sim/state/chassis/x_m');
     const egoPose = readEgoPose3d(snapshot, dictionary, poseTopic);
@@ -593,21 +618,29 @@ export function Pose3dSceneController({
             `${validReading.pose.roll}:${validReading.pose.pitch}:${validReading.pose.yaw}` :
         'none';
     const robotGroup = robotGroupRef.current;
-    if (robotGroup) {
-      if (robotGroup.visible !== nextRobotVisible) {
-        robotGroup.visible = nextRobotVisible;
+    if (robotGroup && robotGroup.visible !== nextRobotVisible) {
+      robotGroup.visible = nextRobotVisible;
+      dirty = true;
+    }
+    if (!validReading) {
+      robotInterp.reset();
+    } else {
+      const poseChanged = cache.robotPoseKey !== nextRobotKey ||
+          smoothTransitionedOff ||
+          (!isLiveSmooth && robotInterp.isActive());
+      if (poseChanged) {
+        const animating = robotInterp.setTarget(
+            validReading.pose, nowSec, isLiveSmooth, robotGroup, renderedPoseRef.current);
+        if (!animating) {
+          cameraRigRef.current?.chaseUpdate(renderedPoseRef.current, !isLiveSmooth);
+        }
         dirty = true;
-      }
-      if (validReading && cache.robotPoseKey !== nextRobotKey) {
-        robotGroup.position.set(
-            validReading.pose.x, validReading.pose.y, validReading.pose.z);
-        robotGroup.rotation.set(
-            validReading.pose.roll, validReading.pose.pitch,
-            validReading.pose.yaw, 'ZYX');
-        cameraRigRef.current?.chaseUpdate(validReading.pose);
+      } else if (robotGroup && robotGroup !== cache.lastRobotGroup) {
+        robotInterp.flush(robotGroup, renderedPoseRef.current);
         dirty = true;
       }
     }
+    cache.lastRobotGroup = robotGroup;
     if (cache.robotVisible !== nextRobotVisible || cache.robotStale !== nextRobotStale) {
       cache.robotVisible = nextRobotVisible;
       cache.robotStale = nextRobotStale;
@@ -623,17 +656,25 @@ export function Pose3dSceneController({
         `${poses.ghost.pose.x}:${poses.ghost.pose.y}:${poses.ghost.pose.yaw}:${poses.ghost.kind}` :
         'none';
     const ghostGroup = ghostGroupRef.current;
-    if (ghostGroup) {
-      if (ghostGroup.visible !== nextGhostVisible) {
-        ghostGroup.visible = nextGhostVisible;
+    if (ghostGroup && ghostGroup.visible !== nextGhostVisible) {
+      ghostGroup.visible = nextGhostVisible;
+      dirty = true;
+    }
+    if (!nextGhostVisible || !poses.ghost) {
+      ghostInterp.reset();
+    } else {
+      const ghostChanged = cache.ghostPoseKey !== nextGhostKey ||
+          smoothTransitionedOff ||
+          (!isLiveSmooth && ghostInterp.isActive());
+      if (ghostChanged) {
+        ghostInterp.setTarget(poses.ghost.pose, nowSec, isLiveSmooth, ghostGroup);
         dirty = true;
-      }
-      if (poses.ghost && cache.ghostPoseKey !== nextGhostKey) {
-        ghostGroup.position.set(poses.ghost.pose.x, poses.ghost.pose.y, 0.002);
-        ghostGroup.rotation.set(0, 0, poses.ghost.pose.yaw, 'ZYX');
+      } else if (ghostGroup && ghostGroup !== cache.lastGhostGroup) {
+        ghostInterp.flush(ghostGroup);
         dirty = true;
       }
     }
+    cache.lastGhostGroup = ghostGroup;
     if (cache.ghostKind !== nextGhostKind) {
       cache.ghostKind = nextGhostKind;
       callbacksRef.current.onGhostKindChange(nextGhostKind);
@@ -645,53 +686,46 @@ export function Pose3dSceneController({
     // 3. Robot GLB mechanism articulation.
     const channels = snapshot?.channels ?? null;
     const timestampNs = snapshot?.timestamp_ns ?? null;
+    const mechSmooth = isLiveSmooth && !snapshotStale;
     if (mechanismRig &&
         (mechanismRig !== cache.lastMechRig ||
          channels !== cache.lastMechChannels ||
          timestampNs !== cache.lastMechTs ||
-         layers.mechanisms !== cache.lastMechEnabled)) {
-      updateRobotMechanisms(mechanismRig, channels, timestampNs, layers.mechanisms);
+         layers.mechanisms !== cache.lastMechEnabled ||
+         mechSmooth !== cache.lastMechSmooth)) {
+      setRobotMechanismTargets(
+          mechanismRig, channels, timestampNs, layers.mechanisms, nowSec, mechSmooth);
       cache.lastMechRig = mechanismRig;
       cache.lastMechChannels = channels;
       cache.lastMechTs = timestampNs;
       cache.lastMechEnabled = layers.mechanisms;
+      cache.lastMechSmooth = mechSmooth;
       dirty = true;
     }
 
     // 4. Swerve modules steer/spin/load.
     const swerveGroup = swerveGroupRef.current;
     if (layers.wheels && swerveGroup) {
+      const swerveSmoothActive = isLiveSmooth && !nextRobotStale;
       const wheelChanged = swerveGroup !== cache.lastWheelsGroup ||
           snapshotChanged ||
           timestampNs !== cache.lastSnapshotWheelsTs ||
           nextRobotStale !== cache.lastWheelsStale ||
-          cache.wheels.available !== cache.lastWheelsAvailable;
+          cache.wheels.available !== cache.lastWheelsAvailable ||
+          swerveSmoothActive !== cache.lastWheelsSmooth;
       if (wheelChanged) {
-        let dtSec = 0;
-        if (timestampNs !== null && timestampNs !== cache.lastSnapshotWheelsTs) {
-          try {
-            const nextTs = BigInt(timestampNs);
-            if (spinStateRef.current.lastTs !== null) {
-              dtSec = Number(nextTs - spinStateRef.current.lastTs) / 1e9;
-            }
-            spinStateRef.current.lastTs = nextTs;
-          } catch {
-            dtSec = 0;
-          }
-        }
-        if (cache.wheels.available && timestampNs !== cache.lastSnapshotWheelsTs) {
-          spinStateRef.current.spins = advanceWheelSpins(
-              spinStateRef.current.spins, cache.wheels.wheels, dtSec);
-        }
-        updateSwerveModulesGroup(
-            swerveGroup, cache.wheels, spinStateRef.current.spins,
-            nextRobotStale, cache.wheels.available);
+        swerveSmooth.applyTelemetry(
+            swerveGroup, cache.wheels, timestampNs, nextRobotStale,
+            nowSec, swerveSmoothActive);
         cache.lastWheelsGroup = swerveGroup;
         cache.lastSnapshotWheelsTs = timestampNs;
         cache.lastWheelsStale = nextRobotStale;
         cache.lastWheelsAvailable = cache.wheels.available;
+        cache.lastWheelsSmooth = swerveSmoothActive;
         dirty = true;
       }
+    } else if (swerveSmooth.isActive()) {
+      swerveSmooth.stopLive();
     }
 
     // 5. Vision frustums and AprilTags.
@@ -729,15 +763,21 @@ export function Pose3dSceneController({
     const pieces = studio.recorded ? null : studio.pieces;
     const piecesMesh = piecesMeshRef.current;
     if (piecesMesh &&
-        (pieces !== cache.lastPieces || piecesMesh !== cache.lastPiecesMesh)) {
-      piecesMesh.count = pieces ?
-          pieceMatrices(pieces, piecesMesh.instanceMatrix.array as Float32Array) :
-          0;
-      piecesMesh.instanceMatrix.needsUpdate = true;
+        (pieces !== cache.lastPieces ||
+         piecesMesh !== cache.lastPiecesMesh ||
+         smoothTransitionedOff ||
+         (!isLiveSmooth && piecesInterp.isActive()))) {
+      if (piecesMesh !== cache.lastPiecesMesh && pieces === cache.lastPieces && pieces !== null) {
+        piecesInterp.flush(piecesMesh);
+      } else {
+        piecesInterp.setTarget(pieces, nowSec, isLiveSmooth, piecesMesh);
+      }
       cache.lastPieces = pieces;
       cache.lastPiecesMesh = piecesMesh;
       dirty = true;
     }
+
+    cache.lastLiveSmooth = isLiveSmooth;
 
     if (dirty && !structuralChanged) {
       if (immediate) invalidatorRef.current?.requestImmediate();
@@ -762,7 +802,11 @@ export function Pose3dSceneController({
     aprilTagsRef,
     worldPoolRef,
     piecesMeshRef,
-    cameraRigRef
+    cameraRigRef,
+    robotInterp,
+    ghostInterp,
+    swerveSmooth,
+    piecesInterp
   ]);
 
   useEffect(() => {
@@ -774,6 +818,54 @@ export function Pose3dSceneController({
       applyUpdate(false);
     });
   }, [studio, applyUpdate]);
+
+  // Zero-allocation 60/120+ FPS live interpolation step. Runs only while
+  // active targets or spinners are moving; stops calling `invalidate()` once
+  // everything converges so the demand-mode canvas sleeps at 0% GPU.
+  useFrame((_state, delta) => {
+    let needsMoreFrames = false;
+
+    const robotGroup = robotGroupRef.current;
+    if (robotGroup && robotGroup.visible) {
+      const wasActive = robotInterp.isActive();
+      if (robotInterp.step(delta, robotGroup, renderedPoseRef.current)) {
+        needsMoreFrames = true;
+      }
+      if (wasActive) {
+        cameraRigRef.current?.chaseUpdate(renderedPoseRef.current);
+      }
+    }
+
+    const ghostGroup = ghostGroupRef.current;
+    if (ghostGroup && ghostGroup.visible) {
+      if (ghostInterp.step(delta, ghostGroup)) {
+        needsMoreFrames = true;
+      }
+    }
+
+    const swerveGroup = swerveGroupRef.current;
+    if (layersRef.current.wheels && swerveGroup) {
+      if (swerveSmooth.step(delta, swerveGroup)) {
+        needsMoreFrames = true;
+      }
+    }
+
+    const rig = mechanismRigRef.current;
+    if (rig && layersRef.current.mechanisms) {
+      if (stepRobotMechanisms(rig, delta)) {
+        needsMoreFrames = true;
+      }
+    }
+
+    const piecesMesh = piecesMeshRef.current;
+    if (piecesMesh) {
+      if (piecesInterp.step(delta, piecesMesh)) {
+        needsMoreFrames = true;
+      }
+    }
+
+    if (needsMoreFrames) invalidate();
+  });
 
   return null;
 }

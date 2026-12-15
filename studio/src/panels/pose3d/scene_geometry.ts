@@ -89,6 +89,29 @@ export type CameraViewTarget = {
   target: Vec3;
 };
 
+const CHASE_BACK_DIST_M = 2.35;
+const CHASE_HEIGHT_M = 1.55;
+const CHASE_LOOK_AHEAD_M = 0.85;
+const CHASE_LOOK_Z_M = 0.22;
+
+// Writes Chase camera desired position and look-at target directly into
+// caller-owned scratch vectors with zero per-frame allocations.
+export function writeChaseCameraTarget(
+    pose: Pose,
+    outPos: THREE.Vector3,
+    outTarget: THREE.Vector3): void {
+  const cos = Math.cos(pose.yaw);
+  const sin = Math.sin(pose.yaw);
+  outPos.set(
+      pose.x - cos * CHASE_BACK_DIST_M,
+      pose.y - sin * CHASE_BACK_DIST_M,
+      pose.z + CHASE_HEIGHT_M);
+  outTarget.set(
+      pose.x + cos * CHASE_LOOK_AHEAD_M,
+      pose.y + sin * CHASE_LOOK_AHEAD_M,
+      pose.z + CHASE_LOOK_Z_M);
+}
+
 // Computes camera position and look-at target for each camera preset in Z-up
 // field coordinates.
 export function cameraPresetView(
@@ -98,21 +121,18 @@ export function cameraPresetView(
     robotPose: Pose|null): CameraViewTarget {
   const span = Math.max(6, fieldSpanM);
   if (preset === 'chase' && robotPose) {
-    const backDist = 2.35;
-    const height = 1.55;
-    const lookAhead = 0.85;
     const cos = Math.cos(robotPose.yaw);
     const sin = Math.sin(robotPose.yaw);
     return {
       position: [
-        robotPose.x - cos * backDist,
-        robotPose.y - sin * backDist,
-        robotPose.z + height
+        robotPose.x - cos * CHASE_BACK_DIST_M,
+        robotPose.y - sin * CHASE_BACK_DIST_M,
+        robotPose.z + CHASE_HEIGHT_M
       ],
       target: [
-        robotPose.x + cos * lookAhead,
-        robotPose.y + sin * lookAhead,
-        robotPose.z + 0.22
+        robotPose.x + cos * CHASE_LOOK_AHEAD_M,
+        robotPose.y + sin * CHASE_LOOK_AHEAD_M,
+        robotPose.z + CHASE_LOOK_Z_M
       ]
     };
   }

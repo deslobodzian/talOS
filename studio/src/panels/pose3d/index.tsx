@@ -265,13 +265,6 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
                camera={initialViewportCamera}
                dpr={CANVAS_DPR_RANGE}
                frameloop="demand">
-             <CameraRig
-                 preset={config.camera}
-                 presetVersion={presetVersion}
-                 centre={centre}
-                 fieldSpanM={gridM}
-                 getRobotPose={getRobotPose}
-                 rigRef={cameraRigRef}/>
              <ambientLight intensity={1.35}/>
              <directionalLight position={[6, -4, 14]} intensity={1.85}/>
              <directionalLight position={[-6, 10, 8]} intensity={0.65}/>
@@ -342,6 +335,13 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
                  syncTrigger={syncTrigger}
                  onRobotStateChange={handleRobotStateChange}
                  onGhostKindChange={handleGhostKindChange}/>
+             <CameraRig
+                 preset={config.camera}
+                 presetVersion={presetVersion}
+                 centre={centre}
+                 fieldSpanM={gridM}
+                 getRobotPose={getRobotPose}
+                 rigRef={cameraRigRef}/>
            </Canvas> :
            <div className="panel-empty spatial-ssr" role="status">
              3D viewport needs a browser.

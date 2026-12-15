@@ -1,0 +1,466 @@
+// Unit tests for zero-allocation real-time 3D live interpolation across
+// 10–25 Hz FRC radio cadences rendered at 60/120+ Hz (REQ-DEV-42, REQ-DEV-43,
+// REQ-DEV-56).
+
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import * as THREE from 'three';
+
+import type {Pose} from '../src/core';
+import {MAX_PIECES, type PiecesSnapshot} from '../src/data/pieces';
+import type {WheelContactsState} from '../src/data/sim_scene';
+import {
+  AdaptiveCadence,
+  Ghost2DInterpolator,
+  PiecesInterpolator,
+  Pose6DInterpolator,
+  shortestAngleDelta,
+  SwerveSmoothState
+} from '../src/panels/pose3d/live_interpolator';
+import {
+  bindRobotMechanisms,
+  setRobotMechanismTargets,
+  stepRobotMechanisms
+} from '../src/panels/pose3d/robot_mechanisms';
+import {writeChaseCameraTarget} from '../src/panels/pose3d/scene_geometry';
+import {
+  buildSwerveModulesGroup,
+  DEFAULT_ROBOT_GEOM
+} from '../src/panels/pose3d/swerve_robot';
+import {disposeFieldModel} from '../src/panels/pose3d/field_model';
+
+const FRAME_60HZ_S = 1 / 60;
+
+function near(actual: number, expected: number, tol: number, label: string): void {
+  assert.ok(
+      Math.abs(actual - expected) <= tol,
+      `${label}: got ${actual}, expected ${expected} (tol ${tol})`);
+}
+
+function makePose(x: number, y = 0, z = 0, roll = 0, pitch = 0, yaw = 0): Pose {
+  return {x, y, z, roll, pitch, yaw};
+}
+
+function makeWheels(
+    steerRad: number,
+    speedRps: number,
+    forceN = 150,
+    severity: 'neutral'|'warn'|'slip' = 'neutral'): WheelContactsState {
+  return {
+    available: true,
+    wheel_count: 4,
+    wheels: [0, 1, 2, 3].map(index => ({
+      index,
+      steer_rad: steerRad,
+      wheel_speed_rps: speedRps,
+      normal_force_n: forceN,
+      slip_mps: severity === 'slip' ? 1.0 : 0.05,
+      severity
+    }))
+  };
+}
+
+// REQ-DEV-56
+test('AdaptiveCadence tracks 10 Hz, 15 Hz, and 100 Hz links and clamps bounds', () => {
+  const cadence = new AdaptiveCadence();
+  assert.equal(cadence.intervalSec(), 0.04);
+
+  // 10 Hz link (100 ms packets) converges toward 0.10 s -> duration ~0.105 s.
+  let t = 1.0;
+  cadence.recordArrival(t);
+  for (let i = 0; i < 20; i++) {
+    t += 0.1;
+    cadence.recordArrival(t);
+  }
+  near(cadence.intervalSec(), 0.1, 0.002, '10 Hz EMA');
+  near(cadence.segmentDurationSec(), 0.105, 0.003, '10 Hz segment duration');
+
+  // 15 Hz link (66.7 ms packets) converges toward 0.0667 s -> duration ~0.070 s.
+  cadence.reset();
+  t = 10.0;
+  cadence.recordArrival(t);
+  for (let i = 0; i < 25; i++) {
+    t += 1 / 15;
+    cadence.recordArrival(t);
+  }
+  near(cadence.intervalSec(), 1 / 15, 0.002, '15 Hz EMA');
+  near(cadence.segmentDurationSec(), 1.05 / 15, 0.003, '15 Hz segment duration');
+
+  // 100 Hz link (10 ms packets) clamps segment duration floor to 16 ms.
+  cadence.reset();
+  t = 20.0;
+  cadence.recordArrival(t);
+  for (let i = 0; i < 25; i++) {
+    t += 0.01;
+    cadence.recordArrival(t);
+  }
+  near(cadence.intervalSec(), 0.01, 0.001, '100 Hz EMA');
+  assert.equal(cadence.segmentDurationSec(), 0.016);
+
+  // Huge 5 s stall clamps to 0.15 s max.
+  cadence.recordArrival(t + 5.0);
+  assert.ok(cadence.segmentDurationSec() <= 0.15);
+});
+
+// REQ-DEV-56
+test('Pose6DInterpolator glides smoothly at 60 Hz across 10 Hz and 15 Hz radio packets without teleporting', () => {
+  for (const packetHz of [10, 15]) {
+    const interp = new Pose6DInterpolator();
+    const group = new THREE.Group();
+    const rendered = makePose(0);
+    const speedMps = 2.0;
+    const packetDt = 1 / packetHz;
+
+    let simTime = 1.0;
+    // Seed initial pose (snaps).
+    assert.equal(interp.setTarget(makePose(0, 1, 0.05), simTime, true, group, rendered), false);
+    assert.equal(group.position.x, 0);
+
+    // Run 2.0 s of 60 Hz display frames while packets arrive at 10 Hz or 15 Hz.
+    let nextPacketTime = simTime + packetDt;
+    let packetIndex = 0;
+    const frameDeltas: number[] = [];
+
+    for (let frame = 0; frame < 120; frame++) {
+      simTime += FRAME_60HZ_S;
+      while (simTime >= nextPacketTime - 1e-9) {
+        packetIndex++;
+        const trueX = packetIndex * packetDt * speedMps;
+        interp.setTarget(makePose(trueX, 1, 0.05), nextPacketTime, true, group, rendered);
+        nextPacketTime += packetDt;
+      }
+      const prevX = group.position.x;
+      const active = interp.step(FRAME_60HZ_S, group, rendered);
+      const dx = group.position.x - prevX;
+      // Record steady-state frames (after 1.2 s EMA convergence): every 60 Hz
+      // frame stays continuously active and glides at constant velocity.
+      if (frame >= 72) {
+        assert.equal(active, true, `${packetHz} Hz steady-state must stay active every 60 Hz frame`);
+        frameDeltas.push(dx);
+      }
+      // Rendered pose passed to Chase camera matches Three.js group exactly.
+      near(rendered.x, group.position.x, 1e-9, 'rendered x lockstep');
+      near(rendered.y, group.position.y, 1e-9, 'rendered y lockstep');
+      near(rendered.z, group.position.z, 1e-9, 'rendered z lockstep');
+    }
+
+    const expectedPerFrame = speedMps * FRAME_60HZ_S;
+    for (const dx of frameDeltas) {
+      assert.ok(dx > expectedPerFrame * 0.85 && dx < expectedPerFrame * 1.15,
+                `${packetHz} Hz frame step ${dx} deviated from constant velocity ${expectedPerFrame}`);
+    }
+
+    // Once packets stop, interpolator lands at exact target and sleeps (returns false).
+    let settleFrames = 0;
+    while (interp.step(FRAME_60HZ_S, group, rendered) && settleFrames < 20) {
+      settleFrames++;
+    }
+    assert.ok(settleFrames > 0 && settleFrames < 15, `settled in ${settleFrames} frames`);
+    near(group.position.x, packetIndex * packetDt * speedMps, 1e-6, 'exact final x');
+    assert.equal(interp.isActive(), false);
+    assert.equal(interp.step(FRAME_60HZ_S, group, rendered), false);
+  }
+});
+
+// REQ-DEV-56
+test('Pose6DInterpolator takes shortest-arc yaw across +-180 deg, snaps teleports > 2.5 m, and snaps when paused', () => {
+  const interp = new Pose6DInterpolator();
+  const group = new THREE.Group();
+  const rendered = makePose(0);
+  const deg = Math.PI / 180;
+
+  // Shortest arc across +-180 deg: +170 deg -> -170 deg (+20 deg through +-180 deg).
+  interp.setTarget(makePose(1, 2, 0, 0, 0, 170 * deg), 0.0, true, group, rendered);
+  assert.equal(
+      interp.setTarget(makePose(1, 2, 0, 0, 0, -170 * deg), 0.1, true, group, rendered),
+      true);
+  // Step halfway through the segment (~28 ms of ~57.75 ms duration).
+  interp.step(0.028, group, rendered);
+  assert.ok(
+      Math.abs(rendered.yaw) > 170 * deg,
+      `expected shortest arc near +-180 deg, got ${(rendered.yaw / deg).toFixed(1)} deg`);
+
+  // Teleport > 2.5 m snaps immediately with zero interpolation.
+  assert.equal(
+      interp.setTarget(makePose(6.0, 2, 0, 0, 0, 0), 0.2, true, group, rendered),
+      false);
+  assert.equal(group.position.x, 6.0);
+  assert.equal(rendered.x, 6.0);
+  assert.equal(interp.isActive(), false);
+
+  // Mid-interpolation transition to paused/replay (`smooth = false`) snaps immediately.
+  assert.equal(
+      interp.setTarget(makePose(7.0, 2, 0, 0, 0, 0.5), 0.3, true, group, rendered),
+      true);
+  interp.step(0.01, group, rendered);
+  assert.ok(group.position.x > 6.0 && group.position.x < 7.0);
+  assert.equal(
+      interp.setTarget(makePose(7.0, 2, 0, 0, 0, 0.5), 0.31, false, group, rendered),
+      false);
+  assert.equal(group.position.x, 7.0);
+  near(rendered.yaw, 0.5, 1e-6, 'snapped yaw on pause');
+  assert.equal(interp.step(FRAME_60HZ_S, group, rendered), false);
+
+  // Zero-allocation Chase camera helper matches rendered pose.
+  const camPos = new THREE.Vector3();
+  const camTgt = new THREE.Vector3();
+  writeChaseCameraTarget(rendered, camPos, camTgt);
+  assert.ok(Number.isFinite(camPos.x) && camPos.z > 1.5);
+  assert.ok(camTgt.distanceTo(new THREE.Vector3(7.0, 2, 0.22)) > 0.5);
+});
+
+// REQ-DEV-56
+test('Ghost2DInterpolator wraps yaw across +-180 deg, snaps teleports and paused mode, and settles cleanly', () => {
+  const ghost = new Ghost2DInterpolator();
+  const group = new THREE.Group();
+  const deg = Math.PI / 180;
+
+  assert.equal(shortestAngleDelta(170 * deg, -170 * deg) > 0, true);
+  near(shortestAngleDelta(170 * deg, -170 * deg), 20 * deg, 1e-6, 'shortest wrap +20 deg');
+  near(shortestAngleDelta(-170 * deg, 170 * deg), -20 * deg, 1e-6, 'shortest wrap -20 deg');
+
+  assert.equal(ghost.setTarget({x: 2, y: 1, yaw: 170 * deg}, 0.0, true, group), false);
+  assert.equal(ghost.setTarget({x: 2.5, y: 1.5, yaw: -170 * deg}, 0.08, true, group), true);
+
+  assert.equal(ghost.step(0.025, group), true);
+  assert.ok(group.position.x > 2 && group.position.x < 2.5);
+  assert.ok(Math.abs(group.rotation.z) > 170 * deg);
+
+  let steps = 0;
+  while (ghost.step(FRAME_60HZ_S, group) && steps < 20) steps++;
+  assert.equal(ghost.isActive(), false);
+  near(group.position.x, 2.5, 1e-6, 'ghost final x');
+  near(group.rotation.z, -170 * deg, 1e-6, 'ghost final yaw');
+
+  // Teleport > 2.5 m snaps immediately.
+  assert.equal(ghost.setTarget({x: 8.0, y: 1.5, yaw: 0}, 0.16, true, group), false);
+  assert.equal(group.position.x, 8.0);
+
+  // Non-live snap (`smooth = false`).
+  assert.equal(ghost.setTarget({x: 8.5, y: 1.5, yaw: 1.0}, 0.24, false, group), false);
+  assert.equal(group.position.x, 8.5);
+  near(group.rotation.z, 1.0, 1e-6, 'paused ghost yaw');
+});
+
+// REQ-DEV-56
+test('SwerveSmoothState smoothly interpolates steer and continuously spins wheels in live mode, then sleeps when idle', () => {
+  const swerve = new SwerveSmoothState();
+  const group = buildSwerveModulesGroup(DEFAULT_ROBOT_GEOM);
+  const flSteer = group.getObjectByName('steer-fl')!;
+  const flWheel = group.getObjectByName('wheel-fl')!;
+
+  // Initial live sample snaps steer and starts continuous wheel spin at 2.0 rps.
+  assert.equal(
+      swerve.applyTelemetry(group, makeWheels(0.0, 2.0), '1000000000', false, 0.0, true),
+      true);
+  near(flSteer.rotation.z, 0.0, 1e-6, 'initial steer');
+
+  // Second sample at +0.08 s commands steer = 0.8 rad and slip severity = 'slip'.
+  // Load bars/slip color update immediately while steer smoothly starts from 0.0.
+  assert.equal(
+      swerve.applyTelemetry(group, makeWheels(0.8, 2.0, 260, 'slip'), '1080000000', false, 0.08, true),
+      true);
+  near(flSteer.rotation.z, 0.0, 1e-6, 'steer does not teleport on packet arrival');
+
+  // Step 60 Hz display frames: steer glides smoothly AND wheel spins continuously every frame.
+  let prevSpin = flWheel.rotation.y;
+  for (let i = 0; i < 6; i++) {
+    assert.equal(swerve.step(FRAME_60HZ_S, group), true);
+    const spinDiff = (flWheel.rotation.y - prevSpin + Math.PI * 2) % (Math.PI * 2);
+    near(spinDiff, 2.0 * Math.PI * 2 * FRAME_60HZ_S, 1e-4, `frame ${i} spin delta`);
+    prevSpin = flWheel.rotation.y;
+  }
+  near(flSteer.rotation.z, 0.8, 1e-5, 'steer converged smoothly');
+
+  // Once wheel speed drops <= 1e-3 rps and steer is settled, step() returns false (0% GPU idle).
+  assert.equal(
+      swerve.applyTelemetry(group, makeWheels(0.8, 0.0005), '1200000000', false, 0.2, true),
+      false);
+  assert.equal(swerve.step(FRAME_60HZ_S, group), false);
+
+  // Stale telemetry stops continuous spinning cleanly.
+  assert.equal(
+      swerve.applyTelemetry(group, makeWheels(0.8, 5.0), '1300000000', true, 0.3, true),
+      false);
+  assert.equal(swerve.step(FRAME_60HZ_S, group), false);
+
+  // Paused/replay mode (`smooth = false`) snaps steer immediately and integrates exact timestamp dt.
+  const spinBeforeReplay = flWheel.rotation.y;
+  assert.equal(
+      swerve.applyTelemetry(group, makeWheels(-0.6, 1.0), '1400000000', false, 0.4, false),
+      false);
+  near(flSteer.rotation.z, -0.6, 1e-6, 'replay steer snap');
+  const expectedReplaySpin = (spinBeforeReplay + 1.0 * Math.PI * 2 * 0.1) % (Math.PI * 2);
+  near(flWheel.rotation.y, expectedReplaySpin, 1e-4, 'replay deterministic spin');
+  assert.equal(swerve.step(FRAME_60HZ_S, group), false);
+
+  disposeFieldModel(group);
+});
+
+// REQ-DEV-43, REQ-DEV-56
+test('PiecesInterpolator glides moving pieces at 60 Hz, snaps respawns/jumps > 1.5 m/replay, and sleeps when converged', () => {
+  const interp = new PiecesInterpolator();
+  const mesh = new THREE.InstancedMesh(
+      new THREE.SphereGeometry(1, 8, 6),
+      new THREE.MeshBasicMaterial(),
+      MAX_PIECES);
+
+  const makeSnap = (
+      p0: [number, number, number], in0: number,
+      p1: [number, number, number], in1: number,
+      ts: string): PiecesSnapshot => ({
+    count: 2,
+    radius_m: 0.075,
+    sample_time_ns: ts,
+    positions: new Float32Array([...p0, ...p1]),
+    in_play: new Uint8Array([in0, in1])
+  });
+
+  const readX = (instanceIdx: number) => (mesh.instanceMatrix.array as Float32Array)[16 * instanceIdx + 12];
+
+  // First snapshot snaps immediately.
+  assert.equal(
+      interp.setTarget(makeSnap([1.0, 2.0, 0.075], 1, [4.0, 2.0, 0.075], 0, '1000'), 0.0, true, mesh),
+      false);
+  assert.equal(mesh.count, 1);
+  near(readX(0), 1.0, 1e-6, 'initial piece 0 x');
+
+  // Second snapshot: piece 0 moves +0.3 m (smoothly interpolated); piece 1 spawns (snaps immediately!).
+  assert.equal(
+      interp.setTarget(makeSnap([1.3, 2.0, 0.075], 1, [5.0, 2.0, 0.075], 1, '1067'), 0.067, true, mesh),
+      true);
+  assert.equal(mesh.count, 2);
+  near(readX(0), 1.0, 1e-6, 'moving piece 0 starts at previous x');
+  near(readX(1), 5.0, 1e-6, 'respawned piece 1 snaps immediately');
+
+  // Step 60 Hz frames until converged.
+  assert.equal(interp.step(FRAME_60HZ_S, mesh), true);
+  assert.ok(readX(0) > 1.0 && readX(0) < 1.3, `piece 0 interpolated smoothly: x=${readX(0)}`);
+  near(readX(1), 5.0, 1e-6, 'piece 1 stays put');
+
+  let steps = 0;
+  while (interp.step(FRAME_60HZ_S, mesh) && steps < 20) steps++;
+  assert.equal(interp.isActive(), false);
+  near(readX(0), 1.3, 1e-6, 'piece 0 converged');
+  assert.equal(interp.step(FRAME_60HZ_S, mesh), false);
+
+  // Piece jump > 1.5 m snaps immediately without streaking across the field.
+  assert.equal(
+      interp.setTarget(makeSnap([4.0, 2.0, 0.075], 1, [5.0, 2.0, 0.075], 1, '1134'), 0.134, true, mesh),
+      false);
+  near(readX(0), 4.0, 1e-6, 'teleported piece snaps');
+
+  // Replay/paused mode (`smooth = false`) snaps immediately.
+  assert.equal(
+      interp.setTarget(makeSnap([4.2, 2.0, 0.075], 1, [5.2, 2.0, 0.075], 1, '1200'), 0.2, false, mesh),
+      false);
+  near(readX(0), 4.2, 1e-6, 'paused piece 0 snap');
+  near(readX(1), 5.2, 1e-6, 'paused piece 1 snap');
+  assert.equal(interp.step(FRAME_60HZ_S, mesh), false);
+
+  mesh.geometry.dispose();
+  (mesh.material as THREE.Material).dispose();
+  mesh.dispose();
+});
+
+// REQ-DEV-42, REQ-DEV-56
+test('robot mechanisms interpolate position joints smoothly and spin velocity_rps continuously in live mode, stopping cleanly at <= 1e-3 rps', () => {
+  const root = new THREE.Group();
+
+  const slideNode = new THREE.Group();
+  slideNode.position.set(0.3, 0, 0.1);
+  slideNode.userData.talos_joint = {
+    name: 'deployer',
+    type: 'slide',
+    axis: [1, 0, 0],
+    channel: 'mech/deploy_m',
+    mode: 'position_m',
+    scale: 1,
+    range: [0, 0.30]
+  };
+  root.add(slideNode);
+
+  const hoodNode = new THREE.Group();
+  hoodNode.userData.talos_joint = {
+    name: 'hood',
+    type: 'hinge',
+    axis: [0, 1, 0],
+    channel: 'mech/hood_rad',
+    mode: 'position_rad',
+    scale: 1,
+    range: [0, 1.0]
+  };
+  root.add(hoodNode);
+
+  const flywheelNode = new THREE.Group();
+  flywheelNode.userData.talos_joint = {
+    name: 'flywheel',
+    type: 'hinge',
+    axis: [0, 1, 0],
+    channel: 'mech/flywheel_rps',
+    mode: 'velocity_rps',
+    scale: 1
+  };
+  root.add(flywheelNode);
+
+  const rig = bindRobotMechanisms(root);
+
+  // First live sample snaps position joints and starts flywheel spinning at 3.0 rps.
+  assert.equal(
+      setRobotMechanismTargets(
+          rig,
+          {'mech/deploy_m': 0.0, 'mech/hood_rad': 0.0, 'mech/flywheel_rps': 3.0},
+          '1000000000', true, 0.0, true),
+      true);
+  near(slideNode.position.x, 0.3, 1e-6, 'initial slide rest');
+
+  // Second live sample commands slide = 0.24 m, hood = 0.6 rad, flywheel = 3.0 rps.
+  assert.equal(
+      setRobotMechanismTargets(
+          rig,
+          {'mech/deploy_m': 0.24, 'mech/hood_rad': 0.6, 'mech/flywheel_rps': 3.0},
+          '1080000000', true, 0.08, true),
+      true);
+  near(slideNode.position.x, 0.3, 1e-6, 'slide starts smoothly from current pos');
+
+  // Step 1 frame (16.67 ms): slide & hood advance partially, flywheel spins continuously.
+  assert.equal(stepRobotMechanisms(rig, FRAME_60HZ_S), true);
+  assert.ok(slideNode.position.x > 0.3 && slideNode.position.x < 0.54);
+  near(rig.bindings[2].spinAngleRad, 3.0 * Math.PI * 2 * FRAME_60HZ_S, 1e-5, 'flywheel 1-frame spin');
+
+  // Step remaining frames so position joints finish while flywheel keeps spinning.
+  for (let i = 0; i < 6; i++) {
+    assert.equal(stepRobotMechanisms(rig, FRAME_60HZ_S), true);
+  }
+  near(slideNode.position.x, 0.54, 1e-5, 'slide converged');
+  near(rig.bindings[1].currentValue, 0.6, 1e-5, 'hood converged');
+
+  // Flywheel stops (<= 1e-3 rps) and position joints unchanged -> returns false (0% GPU idle).
+  assert.equal(
+      setRobotMechanismTargets(
+          rig,
+          {'mech/deploy_m': 0.24, 'mech/hood_rad': 0.6, 'mech/flywheel_rps': 1e-3},
+          '1200000000', true, 0.20, true),
+      false);
+  assert.equal(stepRobotMechanisms(rig, FRAME_60HZ_S), false);
+
+  // Replay/paused mode (`smooth = false`) snaps immediately.
+  assert.equal(
+      setRobotMechanismTargets(
+          rig,
+          {'mech/deploy_m': 0.10, 'mech/hood_rad': 0.2, 'mech/flywheel_rps': 5.0},
+          '1300000000', true, 0.30, false),
+      false);
+  near(slideNode.position.x, 0.40, 1e-6, 'paused slide exact snap');
+  assert.equal(stepRobotMechanisms(rig, FRAME_60HZ_S), false);
+
+  // Disabled layer resets to rest and sleeps.
+  assert.equal(
+      setRobotMechanismTargets(
+          rig,
+          {'mech/deploy_m': 0.20, 'mech/flywheel_rps': 10.0},
+          '1400000000', false, 0.40, true),
+      false);
+  near(slideNode.position.x, 0.30, 1e-6, 'disabled slide reset');
+  assert.equal(stepRobotMechanisms(rig, FRAME_60HZ_S), false);
+});

@@ -303,13 +303,16 @@ export function buildSwerveModulesGroup(robot: SimSceneRobot): THREE.Group {
 }
 
 // Updates steer angles, rolling wheel spin, slip color cues, and normal-force
-// bars in place with zero allocations.
+// bars in place with zero allocations. When `steersOverride` is provided (live
+// smooth interpolation), steer pivots keep their interpolated angles while slip
+// colors and normal-force bars update immediately.
 export function updateSwerveModulesGroup(
     root: THREE.Group,
     wheels: WheelContactsState,
-    spins: readonly number[],
+    spins: ArrayLike<number>,
     stale: boolean,
-    showForces: boolean): void {
+    showForces: boolean,
+    steersOverride?: ArrayLike<number>): void {
   const handles = root.userData.handles as SwerveModuleHandles[]|undefined;
   if (!handles) return;
   const opacity = stale ? 0.35 : 0.96;
@@ -317,8 +320,9 @@ export function updateSwerveModulesGroup(
     const h = handles[i];
     const sample = wheels.available ? wheels.wheels[i] : undefined;
     if (sample) {
-      h.steerPivot.rotation.z = sample.steer_rad;
-      h.wheelSpinGroup.rotation.y = spins[i] ?? 0;
+      h.steerPivot.rotation.z =
+          steersOverride && i < steersOverride.length ? steersOverride[i] : sample.steer_rad;
+      h.wheelSpinGroup.rotation.y = i < spins.length ? spins[i] : 0;
       h.tireMat.color.set(wheelSlipColor(sample.severity));
       h.tireMat.opacity = opacity;
       h.spokeMat.opacity = opacity;
@@ -347,5 +351,22 @@ export function updateSwerveModulesGroup(
       h.spokeMat.opacity = stale ? 0.35 : 0.72;
       h.forceBar.visible = false;
     }
+  }
+}
+
+// Fast zero-allocation per-frame update of only steer and wheel-spin angles
+// during live smooth 60/120+ FPS interpolation.
+export function updateSwerveModuleAngles(
+    root: THREE.Group,
+    steers: ArrayLike<number>,
+    spins: ArrayLike<number>,
+    count: number): void {
+  const handles = root.userData.handles as SwerveModuleHandles[]|undefined;
+  if (!handles) return;
+  const n = Math.min(handles.length, count);
+  for (let i = 0; i < n; i++) {
+    const h = handles[i];
+    h.steerPivot.rotation.z = steers[i];
+    h.wheelSpinGroup.rotation.y = spins[i];
   }
 }

@@ -276,6 +276,7 @@ STUDIO_TESTS = {
     "panels_test": "panels.test.tsx",
     "pieces_test": "pieces.test.ts",
     "plot_test": "plot.test.tsx",
+    "pose3d_live_interp_test": "pose3d_live_interp.test.ts",
     "pose3d_scene_test": "pose3d_scene.test.tsx",
     "pose3d_world_test": "pose3d_world.test.tsx",
     "recorded_test": "recorded.test.tsx",

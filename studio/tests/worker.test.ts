@@ -902,3 +902,46 @@ test('worker fetches /sim/scene.json, retries when sim telemetry arrives after 4
     globalThis.fetch = async () => new Response('', {status: 404});
   }
 });
+
+// REQ-DEV-56: live cursor_ns advances immediately on every new telemetry frame
+// (60–100 Hz) without being stalled by the 30 Hz (33 ms) idle heartbeat cap.
+test('live cursor_ns posts immediately at 100 Hz without a 33 ms stall', () => {
+  const socket = connect();
+  // Seed dictionary + initial frame and flush past the 10 ms jitter window.
+  const baseNs = 5_000_000_000n;
+  binary(socket, packet(88n, ['x'], 1n, baseNs, [0], true));
+  advance(20);
+  assert.equal(playback!.cursor_ns, String(baseNs));
+
+  // Stream 8 frames at 100 Hz (10 ms apart); record each distinct cursor_ns post.
+  const seen: Array<{cursor: string; atMs: number}> = [];
+  let lastCursor = playback!.cursor_ns;
+  const totalFrames = 8;
+  for (let i = 1; i <= totalFrames; i++) {
+    binary(socket, packet(88n, ['x'], BigInt(i + 1), baseNs + BigInt(i) * 10_000_000n, [i]));
+    // Advance 10 ms in 2 ms increments via 4 ms ticks (check after each tick).
+    for (let step = 0; step < 3; step++) {
+      now += step < 2 ? 4 : 2;
+      tick();
+      if (playback!.cursor_ns !== lastCursor) {
+        lastCursor = playback!.cursor_ns;
+        seen.push({cursor: lastCursor!, atMs: playbackAt});
+      }
+    }
+  }
+  // Flush the final frame out of the 10 ms jitter buffer.
+  for (let step = 0; step < 5; step++) {
+    now += 4;
+    tick();
+    if (playback!.cursor_ns !== lastCursor) {
+      lastCursor = playback!.cursor_ns;
+      seen.push({cursor: lastCursor!, atMs: playbackAt});
+    }
+  }
+
+  assert.equal(seen.length, totalFrames, 'every 100 Hz frame must advance cursor_ns');
+  for (let i = 1; i < seen.length; i++) {
+    const gapMs = seen[i].atMs - seen[i - 1].atMs;
+    assert.ok(gapMs <= 16, `expected <= 16 ms between 100 Hz cursor posts, got ${gapMs} ms`);
+  }
+});

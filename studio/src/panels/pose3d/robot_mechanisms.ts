@@ -8,6 +8,12 @@
 
 import * as THREE from 'three';
 
+import {
+  AdaptiveCadence,
+  CADENCE_DEFAULT_INTERVAL_S,
+  LIVE_MAX_FRAME_DT_S
+} from './live_interpolator';
+
 export type MechanismJointType = 'slide'|'hinge';
 export type MechanismJointMode =
     'position_m'|'position_rad'|'position_rot'|'velocity_rps';
@@ -29,11 +35,21 @@ export type MechanismBinding = {
   readonly restQuaternion: THREE.Quaternion;
   readonly axisVec: THREE.Vector3;
   spinAngleRad: number;
+  currentValue: number;
+  startValue: number;
+  targetValue: number;
+  velocityRps: number;
+  hasValue: boolean;
+  livePosActive: boolean;
 };
 
 export type MechanismRig = {
   readonly bindings: readonly MechanismBinding[];
   lastTimestampNs: bigint|null;
+  readonly liveCadence: AdaptiveCadence;
+  liveElapsedSec: number;
+  liveDurationSec: number;
+  liveActive: boolean;
 };
 
 export type MechanismUpdateSummary = {
@@ -45,11 +61,13 @@ export const TWO_PI_RAD = Math.PI * 2;
 export const NS_PER_SEC = 1e9;
 // Matches `advanceWheelSpins` so timeline seeks/jumps never spin uncontrollably.
 export const MAX_INTEGRATION_DT_S = 0.25;
+export const MECHANISM_SPIN_EPSILON_RPS = 1e-3;
 
 const MIN_AXIS_NORM = 1e-12;
 const DEFAULT_JOINT_SCALE = 1;
 const VEC3_COMPONENTS = 3;
 const RANGE_COMPONENTS = 2;
+const LIVE_POS_EPSILON = 1e-6;
 
 const _scratchDeltaQuat = new THREE.Quaternion();
 
@@ -155,23 +173,46 @@ export function bindRobotMechanisms(root: THREE.Object3D): MechanismRig {
       restPosition: obj.position.clone(),
       restQuaternion: obj.quaternion.clone(),
       axisVec: new THREE.Vector3(spec.axis[0], spec.axis[1], spec.axis[2]),
-      spinAngleRad: 0
+      spinAngleRad: 0,
+      currentValue: 0,
+      startValue: 0,
+      targetValue: 0,
+      velocityRps: 0,
+      hasValue: false,
+      livePosActive: false
     });
   });
-  return {bindings, lastTimestampNs: null};
+  return {
+    bindings,
+    lastTimestampNs: null,
+    liveCadence: new AdaptiveCadence(),
+    liveElapsedSec: 0,
+    liveDurationSec: CADENCE_DEFAULT_INTERVAL_S,
+    liveActive: false
+  };
 }
 
 function resetBinding(binding: MechanismBinding): void {
   binding.node.position.copy(binding.restPosition);
   binding.node.quaternion.copy(binding.restQuaternion);
   binding.spinAngleRad = 0;
+  binding.currentValue = 0;
+  binding.startValue = 0;
+  binding.targetValue = 0;
+  binding.velocityRps = 0;
+  binding.hasValue = false;
+  binding.livePosActive = false;
 }
 
 // Restores every bound joint node to its captured rest pose and clears
-// velocity-integration history.
+// velocity-integration and live interpolation history.
 export function resetRobotMechanisms(rig: MechanismRig): void {
   for (const binding of rig.bindings) resetBinding(binding);
   rig.lastTimestampNs = null;
+  rig.liveCadence.reset();
+  rig.liveElapsedSec = 0;
+  rig.liveDurationSec = CADENCE_DEFAULT_INTERVAL_S;
+  rig.liveActive = false;
 }
 
 // Pure count of bound joints currently backed by a finite telemetry channel,
@@ -217,8 +258,36 @@ export function formatMechanismTooltip(
       .join('\n');
 }
 
+function positionTargetScalar(spec: TalosJointSpec, value: number): number {
+  let out = spec.mode === 'position_rot' ? value * TWO_PI_RAD * spec.scale : value * spec.scale;
+  if (spec.range) out = clampRange(out, spec.range);
+  return out;
+}
+
+function applyBindingTransform(binding: MechanismBinding): void {
+  const {spec, node, restPosition, restQuaternion, axisVec} = binding;
+  if (spec.mode === 'position_m') {
+    node.position.copy(restPosition).addScaledVector(axisVec, binding.currentValue);
+    node.quaternion.copy(restQuaternion);
+  } else if (spec.mode === 'velocity_rps') {
+    _scratchDeltaQuat.setFromAxisAngle(axisVec, binding.spinAngleRad);
+    node.position.copy(restPosition);
+    node.quaternion.copy(restQuaternion).multiply(_scratchDeltaQuat);
+  } else {
+    _scratchDeltaQuat.setFromAxisAngle(axisVec, binding.currentValue);
+    node.position.copy(restPosition);
+    node.quaternion.copy(restQuaternion).multiply(_scratchDeltaQuat);
+  }
+}
+
+function isLiveVelocityActive(binding: MechanismBinding): boolean {
+  return Math.abs(binding.velocityRps) > MECHANISM_SPIN_EPSILON_RPS &&
+      Math.abs(binding.velocityRps * binding.spec.scale) > 1e-9;
+}
+
 // Updates every bound joint node's local position/quaternion in place from the
-// latest telemetry snapshot channels and nanosecond timestamp.
+// latest telemetry snapshot channels and nanosecond timestamp (exact snap for
+// replay, paused, and unit-test usage).
 export function updateRobotMechanisms(
     rig: MechanismRig,
     channels: Readonly<Record<string, number>>|null|undefined,
@@ -244,6 +313,7 @@ export function updateRobotMechanisms(
     }
   }
 
+  rig.liveActive = false;
   let active = 0;
   for (const binding of rig.bindings) {
     const value = ownFiniteNumber(channels, binding.spec.channel);
@@ -252,31 +322,124 @@ export function updateRobotMechanisms(
       continue;
     }
     active++;
-    const {spec, node, restPosition, restQuaternion, axisVec} = binding;
-    if (spec.mode === 'position_m') {
-      let dispM = value * spec.scale;
-      if (spec.range) dispM = clampRange(dispM, spec.range);
-      node.position.copy(restPosition).addScaledVector(axisVec, dispM);
-      node.quaternion.copy(restQuaternion);
-    } else if (spec.mode === 'position_rad') {
-      let angleRad = value * spec.scale;
-      if (spec.range) angleRad = clampRange(angleRad, spec.range);
-      _scratchDeltaQuat.setFromAxisAngle(axisVec, angleRad);
-      node.position.copy(restPosition);
-      node.quaternion.copy(restQuaternion).multiply(_scratchDeltaQuat);
-    } else if (spec.mode === 'position_rot') {
-      let angleRad = value * TWO_PI_RAD * spec.scale;
-      if (spec.range) angleRad = clampRange(angleRad, spec.range);
-      _scratchDeltaQuat.setFromAxisAngle(axisVec, angleRad);
-      node.position.copy(restPosition);
-      node.quaternion.copy(restQuaternion).multiply(_scratchDeltaQuat);
-    } else {
+    binding.hasValue = true;
+    binding.livePosActive = false;
+    if (binding.spec.mode === 'velocity_rps') {
+      binding.velocityRps = 0;
       binding.spinAngleRad = wrapAngleRad(
-          binding.spinAngleRad + value * TWO_PI_RAD * spec.scale * dtSec);
-      _scratchDeltaQuat.setFromAxisAngle(axisVec, binding.spinAngleRad);
-      node.position.copy(restPosition);
-      node.quaternion.copy(restQuaternion).multiply(_scratchDeltaQuat);
+          binding.spinAngleRad + value * TWO_PI_RAD * binding.spec.scale * dtSec);
+    } else {
+      const target = positionTargetScalar(binding.spec, value);
+      binding.startValue = target;
+      binding.targetValue = target;
+      binding.currentValue = target;
     }
+    applyBindingTransform(binding);
   }
   return {total, active};
+}
+
+// Sets live interpolation targets for position joints (`position_m`,
+// `position_rad`, `position_rot`) and live spin velocities for `velocity_rps`
+// joints. When `smooth` is false (paused/replay/recorded), snaps immediately
+// via `updateRobotMechanisms` and returns false.
+export function setRobotMechanismTargets(
+    rig: MechanismRig,
+    channels: Readonly<Record<string, number>>|null|undefined,
+    timestampNs: string|null|undefined,
+    enabled: boolean,
+    nowSec: number,
+    smooth: boolean): boolean {
+  if (!enabled || !channels) {
+    resetRobotMechanisms(rig);
+    return false;
+  }
+  if (!smooth) {
+    updateRobotMechanisms(rig, channels, timestampNs, enabled);
+    rig.liveCadence.reset();
+    return false;
+  }
+
+  if (timestampNs !== null && timestampNs !== undefined) {
+    try {
+      rig.lastTimestampNs = BigInt(timestampNs);
+    } catch {
+      // Ignore malformed timestamp strings.
+    }
+  }
+
+  rig.liveDurationSec = rig.liveCadence.recordArrival(nowSec);
+  rig.liveElapsedSec = 0;
+
+  let anyActive = false;
+  for (const binding of rig.bindings) {
+    const value = ownFiniteNumber(channels, binding.spec.channel);
+    if (value === null) {
+      resetBinding(binding);
+      continue;
+    }
+    if (binding.spec.mode === 'velocity_rps') {
+      binding.velocityRps = value;
+      binding.hasValue = true;
+      binding.livePosActive = false;
+      applyBindingTransform(binding);
+      if (isLiveVelocityActive(binding)) anyActive = true;
+    } else {
+      const target = positionTargetScalar(binding.spec, value);
+      if (!binding.hasValue || Math.abs(target - binding.currentValue) <= LIVE_POS_EPSILON) {
+        binding.startValue = target;
+        binding.targetValue = target;
+        binding.currentValue = target;
+        binding.hasValue = true;
+        binding.livePosActive = false;
+        applyBindingTransform(binding);
+      } else {
+        binding.startValue = binding.currentValue;
+        binding.targetValue = target;
+        binding.livePosActive = true;
+        anyActive = true;
+      }
+    }
+  }
+  rig.liveActive = anyActive;
+  return anyActive;
+}
+
+// Advances live position interpolation and continuous velocity_rps spin in
+// place with zero allocations per `useFrame` tick. Returns true while any
+// joint is still interpolating or spinning above MECHANISM_SPIN_EPSILON_RPS.
+export function stepRobotMechanisms(rig: MechanismRig, dtSec: number): boolean {
+  if (!rig.liveActive) return false;
+  const dt = Number.isFinite(dtSec) && dtSec > 0 ?
+      Math.min(dtSec, LIVE_MAX_FRAME_DT_S) :
+      0;
+  rig.liveElapsedSec += dt;
+  const alpha = rig.liveDurationSec > 0 ?
+      Math.min(1, rig.liveElapsedSec / rig.liveDurationSec) :
+      1;
+
+  let anyStillActive = false;
+  for (const binding of rig.bindings) {
+    if (!binding.hasValue) continue;
+    if (binding.spec.mode === 'velocity_rps') {
+      if (isLiveVelocityActive(binding)) {
+        binding.spinAngleRad = wrapAngleRad(
+            binding.spinAngleRad + binding.velocityRps * TWO_PI_RAD * binding.spec.scale * dt);
+        applyBindingTransform(binding);
+        anyStillActive = true;
+      }
+    } else if (binding.livePosActive) {
+      if (alpha >= 1) {
+        binding.currentValue = binding.targetValue;
+        binding.livePosActive = false;
+      } else {
+        binding.currentValue =
+            binding.startValue + (binding.targetValue - binding.startValue) * alpha;
+        anyStillActive = true;
+      }
+      applyBindingTransform(binding);
+    }
+  }
+  rig.liveActive = anyStillActive;
+  return anyStillActive;
 }
