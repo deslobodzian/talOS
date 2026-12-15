@@ -523,6 +523,48 @@ class CheckNodeSourcesTest(unittest.TestCase):
                 self.assertIn("bench/arm/arm.cc:1:", out)
 
     # REQ-SAFE-27, REQ-CONTRACT-16
+    def test_binary_media_assets_skipped_and_includes_refused(self):
+        media_assets = (
+            "docs/media/full_match_sim.mp4",
+            "docs/media/clip.webm",
+            "docs/media/robot.glb",
+        )
+
+        def read_with_binary_media(path):
+            if path in media_assets:
+                raise UnicodeDecodeError("utf-8", b"\xe8", 0, 1, "invalid")
+            if path == "bench/arm/BUILD":
+                return self.NODE_BUILD
+            if path == "bench/arm/arm.cc":
+                return "int ok = 1;\n"
+            raise KeyError(path)
+
+        out = io.StringIO()
+        failures = cpp_scan.run_source_checks(
+            sorted(["bench/arm/BUILD", "bench/arm/arm.cc", *media_assets]),
+            read_with_binary_media,
+            exempt_cli_files={},
+            out=out,
+        )
+        self.assertEqual(failures, 0, out.getvalue())
+
+        for name, body in (
+            ("mp4_quotes", '#include "docs/media/full_match_sim.mp4"\n'),
+            ("mp4_uppercase", '#include "DOCS/MEDIA/FULL_MATCH_SIM.MP4"\n'),
+            ("webm_quotes", '#include "docs/media/clip.webm"\n'),
+            ("glb_angles", "#include <docs/media/robot.glb>\n"),
+        ):
+            with self.subTest(name=name):
+                files = {
+                    "bench/arm/BUILD": self.NODE_BUILD,
+                    "bench/arm/arm.cc": body,
+                }
+                failures, out_str = run_sources(files)
+                self.assertGreaterEqual(failures, 1, f"{name}: {out_str}")
+                self.assertIn("bench/arm/arm.cc:1:", out_str)
+                self.assertIn("non-C++ filename", out_str)
+
+    # REQ-SAFE-27, REQ-CONTRACT-16
     def test_case_and_nested_talos_segment_include_bypasses_are_refused(self):
         cases = [
             ("nested_talos_exact",

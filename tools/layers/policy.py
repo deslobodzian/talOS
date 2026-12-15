@@ -301,6 +301,9 @@ NON_CPP_SUFFIXES = frozenset({
     ".ico",
     ".pdf",
     ".tlog",
+    ".mp4",
+    ".webm",
+    ".glb",
 })
 NON_CPP_BASENAMES_LOWER = frozenset(b.lower() for b in NON_CPP_BASENAMES)
 # Refused as `#include` targets even though `.txt` files under scanned roots
