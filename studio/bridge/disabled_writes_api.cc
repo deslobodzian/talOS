@@ -11,8 +11,8 @@
 #include <utility>
 
 #include "studio/bridge/disabled_writes.h"
+#include "studio/bridge/disabled_writes_internal.h"
 #include "studio/http/loopback.h"
-#include "talOS/hardware/tuning.h"
 
 namespace studio {
 namespace {
@@ -22,116 +22,6 @@ using json = nlohmann::json;
 constexpr std::int64_t kNsPerUs = 1'000;
 constexpr std::int64_t kMinAutoStateFreshNs = 1'000'000'000;
 constexpr int kAutoFreshTimeoutMultiplier = 5;
-constexpr std::size_t kMaxMotorSlotIndex = 2;
-constexpr std::size_t kMaxRoutineIndex = 255;
-
-constexpr int kHttpOk = 200;
-constexpr int kHttpBadRequest = 400;
-constexpr int kHttpForbidden = 403;
-constexpr int kHttpMethodNotAllowed = 405;
-constexpr int kHttpConflict = 409;
-constexpr int kHttpNotImplemented = 501;
-constexpr int kHttpServiceUnavailable = 503;
-
-json GateToJson(const DisabledGate& gate) {
-  return json{
-      {"allowed", gate.allowed},           {"reason", gate.reason},
-      {"ds_connected", gate.ds_connected}, {"ds_enabled", gate.ds_enabled},
-      {"hw_enabled", gate.hw_enabled},     {"hw_fresh", gate.hw_fresh},
-      {"ds_fresh", gate.ds_fresh},
-  };
-}
-
-ApiResponse JsonError(int status, std::string_view message,
-                      const DisabledGate* gate = nullptr) {
-  json doc{{"ok", false}, {"error", message}};
-  if (gate != nullptr) doc["disabled_gate"] = GateToJson(*gate);
-  return {status, doc.dump()};
-}
-
-std::string_view GravityToJsonName(talos::hardware::GravityType g) {
-  return g == talos::hardware::GravityType::kArmCosine ? "arm_cosine"
-                                                       : "elevator_static";
-}
-
-std::optional<talos::hardware::GravityType> ParseGravityJsonName(
-    std::string_view s) {
-  if (s == "elevator_static") {
-    return talos::hardware::GravityType::kElevatorStatic;
-  }
-  if (s == "arm_cosine") return talos::hardware::GravityType::kArmCosine;
-  return std::nullopt;
-}
-
-json GainsToJson(const talos::hardware::Gains& g) {
-  return json{
-      {"p", g.p}, {"i", g.i},
-      {"d", g.d}, {"s", g.s},
-      {"v", g.v}, {"a", g.a},
-      {"g", g.g}, {"gravity_type", GravityToJsonName(g.gravity_type)},
-  };
-}
-
-json SnapshotToJson(const MotorTuningSnapshot& snap) {
-  json slots = json::array();
-  for (const auto& g : snap.slots) slots.push_back(GainsToJson(g));
-  return json{
-      {"slots", std::move(slots)},
-      {"cruise_velocity_rps", snap.cruise_velocity_rps},
-      {"acceleration_rps2", snap.acceleration_rps2},
-      {"jerk_rps3", snap.jerk_rps3},
-      {"motion_magic_expo_kv", snap.motion_magic_expo_kv},
-      {"motion_magic_expo_ka", snap.motion_magic_expo_ka},
-  };
-}
-
-bool ReadFiniteDoubleField(const json& obj, const char* field, double& out) {
-  if (!obj.contains(field) || !obj[field].is_number()) return false;
-  const double v = obj[field].get<double>();
-  if (!std::isfinite(v)) return false;
-  out = v;
-  return true;
-}
-
-bool ReadStrictIntField(const json& obj, const char* field, int& out) {
-  if (!obj.contains(field) || !obj[field].is_number_integer()) return false;
-  const std::int64_t v = obj[field].get<std::int64_t>();
-  if (v < 0 || v > std::numeric_limits<int>::max()) return false;
-  out = static_cast<int>(v);
-  return true;
-}
-
-bool ParseGainsObject(const json& obj, talos::hardware::Gains& out,
-                      std::string& error) {
-  if (!obj.is_object()) {
-    error = "gains must be an object";
-    return false;
-  }
-  if (!ReadFiniteDoubleField(obj, "p", out.p) ||
-      !ReadFiniteDoubleField(obj, "i", out.i) ||
-      !ReadFiniteDoubleField(obj, "d", out.d) ||
-      !ReadFiniteDoubleField(obj, "s", out.s) ||
-      !ReadFiniteDoubleField(obj, "v", out.v) ||
-      !ReadFiniteDoubleField(obj, "a", out.a) ||
-      !ReadFiniteDoubleField(obj, "g", out.g)) {
-    error = "gains fields p, i, d, s, v, a, g must be finite numbers";
-    return false;
-  }
-  if (!obj.contains("gravity_type") || !obj["gravity_type"].is_string()) {
-    error = "gains.gravity_type must be 'elevator_static' or 'arm_cosine'";
-    return false;
-  }
-  const auto grav =
-      ParseGravityJsonName(obj["gravity_type"].get<std::string>());
-  if (!grav) {
-    error =
-        "unknown gains.gravity_type (expected 'elevator_static' or "
-        "'arm_cosine')";
-    return false;
-  }
-  out.gravity_type = *grav;
-  return true;
-}
 
 std::string_view AutoPhaseName(::autonomous::Phase phase) {
   switch (phase) {
@@ -158,6 +48,42 @@ std::string_view AutoPhaseName(::autonomous::Phase phase) {
 }
 
 }  // namespace
+
+namespace disabled_writes_internal {
+
+json GateToJson(const DisabledGate& gate) {
+  return json{
+      {"allowed", gate.allowed},           {"reason", gate.reason},
+      {"ds_connected", gate.ds_connected}, {"ds_enabled", gate.ds_enabled},
+      {"hw_enabled", gate.hw_enabled},     {"hw_fresh", gate.hw_fresh},
+      {"ds_fresh", gate.ds_fresh},
+  };
+}
+
+ApiResponse JsonError(int status, std::string_view message,
+                      const DisabledGate* gate) {
+  json doc{{"ok", false}, {"error", message}};
+  if (gate != nullptr) doc["disabled_gate"] = GateToJson(*gate);
+  return {status, doc.dump()};
+}
+
+bool ReadFiniteDoubleField(const json& obj, const char* field, double& out) {
+  if (!obj.contains(field) || !obj[field].is_number()) return false;
+  const double v = obj[field].get<double>();
+  if (!std::isfinite(v)) return false;
+  out = v;
+  return true;
+}
+
+bool ReadStrictIntField(const json& obj, const char* field, int& out) {
+  if (!obj.contains(field) || !obj[field].is_number_integer()) return false;
+  const std::int64_t v = obj[field].get<std::int64_t>();
+  if (v < 0 || v > std::numeric_limits<int>::max()) return false;
+  out = static_cast<int>(v);
+  return true;
+}
+
+}  // namespace disabled_writes_internal
 
 WriteSecurityResult CheckWriteRequestHeaders(
     std::span<const std::pair<std::string_view, std::string_view>> headers,
@@ -196,67 +122,6 @@ void DisabledWritesManager::ObserveAutonomousState(
   auto_phase_ = std::string{AutoPhaseName(state.phase())};
 }
 
-MotorTuningEntry* DisabledWritesManager::FindMotor(std::uint16_t motor_id) {
-  for (auto& m : motors_) {
-    if (m.id == motor_id) return &m;
-  }
-  return nullptr;
-}
-
-const MotorTuningEntry* DisabledWritesManager::FindMotor(
-    std::uint16_t motor_id) const {
-  for (const auto& m : motors_) {
-    if (m.id == motor_id) return &m;
-  }
-  return nullptr;
-}
-
-ParamTuningEntry* DisabledWritesManager::FindParam(std::string_view subsystem,
-                                                   std::string_view key) {
-  for (auto& p : params_) {
-    if (p.subsystem == subsystem && p.key == key) return &p;
-  }
-  return nullptr;
-}
-
-const ParamTuningEntry* DisabledWritesManager::FindParam(
-    std::string_view subsystem, std::string_view key) const {
-  for (const auto& p : params_) {
-    if (p.subsystem == subsystem && p.key == key) return &p;
-  }
-  return nullptr;
-}
-
-void DisabledWritesManager::ObserveRegistryNodes(
-    std::span<const talos::introspect::NodeSnapshot> nodes) {
-  has_registry_observation_ = true;
-  live_param_subsystems_.clear();
-  for (const auto& node : nodes) {
-    if (!node.alive) continue;
-    for (const auto& src : node.sources) {
-      if ((src.kind == talos::event::SourceKind::WATCHER ||
-           src.kind == talos::event::SourceKind::FETCHER) &&
-          src.name == ::tuning::topics::kParamCommand) {
-        live_param_subsystems_.insert(node.name);
-        break;
-      }
-    }
-  }
-  RecomputeParamLiveTunability();
-}
-
-void DisabledWritesManager::RecomputeParamLiveTunability() {
-  for (auto& p : params_) {
-    if (p.mechanism_static) {
-      p.live_tunable = false;
-    } else if (has_registry_observation_) {
-      p.live_tunable = live_param_subsystems_.contains(p.subsystem);
-    } else {
-      p.live_tunable = param_topic_has_reader_;
-    }
-  }
-}
-
 ApiResponse DisabledWritesManager::HandleGetCapabilities(
     std::int64_t now_ns) const {
   const DisabledGate gate = gate_.Evaluate(now_ns);
@@ -266,9 +131,9 @@ ApiResponse DisabledWritesManager::HandleGetCapabilities(
       {"tuning_available",
        writes_enabled_ && (!motors_.empty() || !params_.empty())},
       {"save_toml_supported", save_toml_supported_},
-      {"disabled_gate", GateToJson(gate)},
+      {"disabled_gate", disabled_writes_internal::GateToJson(gate)},
   };
-  return {kHttpOk, doc.dump()};
+  return {disabled_writes_internal::kHttpOk, doc.dump()};
 }
 
 ApiResponse DisabledWritesManager::HandleGetAuto(std::int64_t now_ns) const {
@@ -298,7 +163,7 @@ ApiResponse DisabledWritesManager::HandleGetAuto(std::int64_t now_ns) const {
   }
   json doc{
       {"writes_enabled", writes_enabled_},
-      {"disabled_gate", GateToJson(gate)},
+      {"disabled_gate", disabled_writes_internal::GateToJson(gate)},
       {"routines", std::move(routines_json)},
       {"default_index", default_routine_index_},
       {"active_index", active_routine_index_},
@@ -309,36 +174,40 @@ ApiResponse DisabledWritesManager::HandleGetAuto(std::int64_t now_ns) const {
       {"last_request_id", last_auto_request_id_},
       {"phase", auto_phase_},
   };
-  return {kHttpOk, doc.dump()};
+  return {disabled_writes_internal::kHttpOk, doc.dump()};
 }
 
 ApiResponse DisabledWritesManager::HandlePostAutoSelect(std::string_view body,
                                                         std::int64_t now_ns) {
+  namespace dwi = disabled_writes_internal;
   if (!writes_enabled_) {
-    return JsonError(kHttpMethodNotAllowed, "disabled writes are not enabled");
+    return dwi::JsonError(dwi::kHttpMethodNotAllowed,
+                          "disabled writes are not enabled");
   }
   const DisabledGate gate = gate_.Evaluate(now_ns);
   if (!gate.allowed) {
-    return JsonError(kHttpConflict, gate.reason, &gate);
+    return dwi::JsonError(dwi::kHttpConflict, gate.reason, &gate);
   }
   const json req = json::parse(body, nullptr, false);
   if (req.is_discarded() || !req.is_object()) {
-    return JsonError(kHttpBadRequest, "request body must be a JSON object");
+    return dwi::JsonError(dwi::kHttpBadRequest,
+                          "request body must be a JSON object");
   }
   int routine_index = -1;
-  if (!ReadStrictIntField(req, "routine_index", routine_index)) {
-    return JsonError(kHttpBadRequest,
-                     "routine_index must be a non-negative integer");
+  if (!dwi::ReadStrictIntField(req, "routine_index", routine_index)) {
+    return dwi::JsonError(dwi::kHttpBadRequest,
+                          "routine_index must be a non-negative integer");
   }
   if (routine_index < 0 ||
       static_cast<std::size_t>(routine_index) >= routines_.size() ||
-      static_cast<std::size_t>(routine_index) > kMaxRoutineIndex) {
-    return JsonError(kHttpBadRequest, "routine_index out of range");
+      static_cast<std::size_t>(routine_index) > dwi::kMaxRoutineIndex) {
+    return dwi::JsonError(dwi::kHttpBadRequest, "routine_index out of range");
   }
   bool seed_pose = false;
   if (req.contains("seed_pose")) {
     if (!req["seed_pose"].is_boolean()) {
-      return JsonError(kHttpBadRequest, "seed_pose must be a boolean");
+      return dwi::JsonError(dwi::kHttpBadRequest,
+                            "seed_pose must be a boolean");
     }
     seed_pose = req["seed_pose"].get<bool>();
   }
@@ -347,8 +216,8 @@ ApiResponse DisabledWritesManager::HandlePostAutoSelect(std::string_view body,
   const ::autonomous::AutonomousSelect cmd{
       static_cast<std::uint8_t>(routine_index), request_id, seed_pose};
   if (!PublishAutoSelect(cmd)) {
-    return JsonError(kHttpServiceUnavailable,
-                     "failed to publish /autonomous/command/select");
+    return dwi::JsonError(dwi::kHttpServiceUnavailable,
+                          "failed to publish /autonomous/command/select");
   }
   requested_routine_index_ = routine_index;
   last_auto_request_id_ = request_id;
@@ -357,423 +226,120 @@ ApiResponse DisabledWritesManager::HandlePostAutoSelect(std::string_view body,
       {"requested_index", routine_index},
       {"request_id", request_id},
       {"seed_pose", seed_pose},
-      {"disabled_gate", GateToJson(gate)},
+      {"disabled_gate", dwi::GateToJson(gate)},
   };
-  return {kHttpOk, doc.dump()};
-}
-
-ApiResponse DisabledWritesManager::HandleGetTuning(std::int64_t now_ns) const {
-  const DisabledGate gate = gate_.Evaluate(now_ns);
-  json motors_json = json::array();
-  for (const auto& m : motors_) {
-    motors_json.push_back(json{
-        {"id", m.id},
-        {"name", m.name},
-        {"motor_name", m.motor_name},
-        {"subsystem", m.subsystem},
-        {"controller",
-         m.config.controller == talos::hardware::ControllerKind::kTalonFXS
-             ? "TalonFXS"
-             : "TalonFX"},
-        {"is_follower", m.config.master_id != 0},
-        {"max_velocity_rps", m.config.max_velocity_rps},
-        {"saved", SnapshotToJson(m.saved)},
-        {"requested",
-         m.requested ? SnapshotToJson(*m.requested) : json(nullptr)},
-        {"actual", m.actual ? SnapshotToJson(*m.actual) : json(nullptr)},
-        {"last_status", m.last_status},
-        {"last_request_id", m.last_request_id},
-        {"dirty", m.dirty()},
-    });
-  }
-  json params_json = json::array();
-  for (const auto& p : params_) {
-    params_json.push_back(json{
-        {"subsystem", p.subsystem},
-        {"key", p.key},
-        {"key_id", std::to_string(p.key_id)},
-        {"saved_value", p.saved_value},
-        {"requested_value",
-         p.requested_value ? json(*p.requested_value) : json(nullptr)},
-        {"dirty", p.dirty()},
-        {"live_tunable", p.live_tunable},
-    });
-  }
-  json doc{
-      {"writes_enabled", writes_enabled_},
-      {"save_toml_supported", save_toml_supported_},
-      {"config_path", config_path_},
-      {"config_sha256", config_sha256_},
-      {"disabled_gate", GateToJson(gate)},
-      {"motors", std::move(motors_json)},
-      {"params", std::move(params_json)},
-  };
-  return {kHttpOk, doc.dump()};
-}
-
-ApiResponse DisabledWritesManager::HandlePostTuningApply(std::string_view body,
-                                                         std::int64_t now_ns) {
-  if (!writes_enabled_) {
-    return JsonError(kHttpMethodNotAllowed, "disabled writes are not enabled");
-  }
-  const DisabledGate gate = gate_.Evaluate(now_ns);
-  if (!gate.allowed) {
-    return JsonError(kHttpConflict, gate.reason, &gate);
-  }
-  const json req = json::parse(body, nullptr, false);
-  if (req.is_discarded() || !req.is_object() || !req.contains("kind") ||
-      !req["kind"].is_string()) {
-    return JsonError(kHttpBadRequest,
-                     "request must be a JSON object with 'kind'");
-  }
-  const std::string kind = req["kind"].get<std::string>();
-
-  if (kind == "motor") {
-    int motor_id_int = -1;
-    int slot_int = -1;
-    if (!ReadStrictIntField(req, "motor_id", motor_id_int) ||
-        motor_id_int > std::numeric_limits<std::uint16_t>::max()) {
-      return JsonError(kHttpBadRequest, "motor_id must be a valid uint16");
-    }
-    if (!ReadStrictIntField(req, "slot", slot_int) ||
-        static_cast<std::size_t>(slot_int) > kMaxMotorSlotIndex) {
-      return JsonError(kHttpBadRequest, "slot must be 0, 1, or 2");
-    }
-    MotorTuningEntry* motor =
-        FindMotor(static_cast<std::uint16_t>(motor_id_int));
-    if (motor == nullptr) {
-      return JsonError(kHttpBadRequest, "unknown motor_id");
-    }
-    if (motor->config.master_id != 0) {
-      return JsonError(kHttpBadRequest,
-                       "cannot tune follower motor directly; tune its leader");
-    }
-    if (!req.contains("gains")) {
-      return JsonError(kHttpBadRequest, "missing gains object");
-    }
-    talos::hardware::MotorTuningRequest hw_req{};
-    hw_req.motor_id = motor->id;
-    hw_req.slot = static_cast<std::uint8_t>(slot_int);
-    std::string parse_err;
-    if (!ParseGainsObject(req["gains"], hw_req.gains, parse_err)) {
-      return JsonError(kHttpBadRequest, parse_err);
-    }
-    if (!ReadFiniteDoubleField(req, "cruise_velocity_rps",
-                               hw_req.cruise_velocity_rps) ||
-        !ReadFiniteDoubleField(req, "acceleration_rps2",
-                               hw_req.acceleration_rps2) ||
-        !ReadFiniteDoubleField(req, "jerk_rps3", hw_req.jerk_rps3) ||
-        !ReadFiniteDoubleField(req, "motion_magic_expo_kv",
-                               hw_req.motion_magic_expo_kv) ||
-        !ReadFiniteDoubleField(req, "motion_magic_expo_ka",
-                               hw_req.motion_magic_expo_ka)) {
-      return JsonError(kHttpBadRequest,
-                       "MotionMagic fields must be finite numbers");
-    }
-    if (!talos::hardware::ValidateMotorTuning(motor->config, hw_req)) {
-      return JsonError(
-          kHttpBadRequest,
-          "motor tuning values failed safety bounds (non-negative gains, "
-          "cruise_velocity_rps <= max_velocity_rps)");
-    }
-
-    const std::uint32_t request_id = ++next_request_id_;
-    const ::tuning::MotorTuningCommand cmd{
-        request_id,
-        motor->id,
-        hw_req.slot,
-        hw_req.gains.gravity_type == talos::hardware::GravityType::kArmCosine
-            ? ::tuning::GravityKind::ARM_COSINE
-            : ::tuning::GravityKind::ELEVATOR_STATIC,
-        hw_req.gains.p,
-        hw_req.gains.i,
-        hw_req.gains.d,
-        hw_req.gains.s,
-        hw_req.gains.v,
-        hw_req.gains.a,
-        hw_req.gains.g,
-        hw_req.cruise_velocity_rps,
-        hw_req.acceleration_rps2,
-        hw_req.jerk_rps3,
-        hw_req.motion_magic_expo_kv,
-        hw_req.motion_magic_expo_ka};
-    if (!PublishMotorTuning(cmd)) {
-      return JsonError(kHttpServiceUnavailable,
-                       "failed to publish /talos/command/tuning");
-    }
-    if (!motor->requested) motor->requested = motor->saved;
-    motor->requested->slots[hw_req.slot] = hw_req.gains;
-    motor->requested->cruise_velocity_rps = hw_req.cruise_velocity_rps;
-    motor->requested->acceleration_rps2 = hw_req.acceleration_rps2;
-    motor->requested->jerk_rps3 = hw_req.jerk_rps3;
-    motor->requested->motion_magic_expo_kv = hw_req.motion_magic_expo_kv;
-    motor->requested->motion_magic_expo_ka = hw_req.motion_magic_expo_ka;
-    motor->last_status = "PENDING";
-    motor->last_request_id = request_id;
-    return {kHttpOk, json{{"ok", true},
-                          {"request_id", request_id},
-                          {"disabled_gate", GateToJson(gate)}}
-                         .dump()};
-  }
-
-  if (kind == "param") {
-    if (!req.contains("subsystem") || !req["subsystem"].is_string() ||
-        !req.contains("key") || !req["key"].is_string()) {
-      return JsonError(kHttpBadRequest, "subsystem and key must be strings");
-    }
-    const std::string subsystem = req["subsystem"].get<std::string>();
-    const std::string key = req["key"].get<std::string>();
-    if (IsForbiddenTuningParamKey(key)) {
-      return JsonError(kHttpForbidden,
-                       "refused to tune protected key '" + key + "'");
-    }
-    double value = 0.0;
-    if (!ReadFiniteDoubleField(req, "value", value)) {
-      return JsonError(kHttpBadRequest, "value must be a finite number");
-    }
-    ParamTuningEntry* param = FindParam(subsystem, key);
-    if (param == nullptr) {
-      return JsonError(kHttpBadRequest,
-                       "unknown parameter '" + subsystem + "." + key + "'");
-    }
-    if (!param->live_tunable) {
-      return JsonError(
-          kHttpBadRequest,
-          "parameter '" + subsystem + "." + key +
-              "' is not live-tunable; save to TOML and restart instead");
-    }
-    const std::uint32_t request_id = ++next_request_id_;
-    const ::tuning::ParamTuningCommand cmd{request_id, param->key_id, value,
-                                           false};
-    if (!PublishParamTuning(cmd)) {
-      return JsonError(kHttpServiceUnavailable,
-                       "failed to publish /talos/command/param");
-    }
-    param->requested_value = value;
-    return {kHttpOk, json{{"ok", true},
-                          {"request_id", request_id},
-                          {"disabled_gate", GateToJson(gate)}}
-                         .dump()};
-  }
-
-  return JsonError(kHttpBadRequest, "kind must be 'motor' or 'param'");
-}
-
-ApiResponse DisabledWritesManager::HandlePostTuningReset(std::string_view body,
-                                                         std::int64_t now_ns) {
-  if (!writes_enabled_) {
-    return JsonError(kHttpMethodNotAllowed, "disabled writes are not enabled");
-  }
-  const DisabledGate gate = gate_.Evaluate(now_ns);
-  if (!gate.allowed) {
-    return JsonError(kHttpConflict, gate.reason, &gate);
-  }
-  const json req = json::parse(body, nullptr, false);
-  if (req.is_discarded() || !req.is_object() || !req.contains("kind") ||
-      !req["kind"].is_string()) {
-    return JsonError(kHttpBadRequest,
-                     "request must be a JSON object with 'kind'");
-  }
-  const std::string kind = req["kind"].get<std::string>();
-
-  if (kind == "motor") {
-    int motor_id_int = -1;
-    int slot_int = -1;
-    if (!ReadStrictIntField(req, "motor_id", motor_id_int) ||
-        motor_id_int > std::numeric_limits<std::uint16_t>::max()) {
-      return JsonError(kHttpBadRequest, "motor_id must be a valid uint16");
-    }
-    if (!ReadStrictIntField(req, "slot", slot_int) ||
-        static_cast<std::size_t>(slot_int) > kMaxMotorSlotIndex) {
-      return JsonError(kHttpBadRequest, "slot must be 0, 1, or 2");
-    }
-    MotorTuningEntry* motor =
-        FindMotor(static_cast<std::uint16_t>(motor_id_int));
-    if (motor == nullptr) {
-      return JsonError(kHttpBadRequest, "unknown motor_id");
-    }
-    if (motor->config.master_id != 0) {
-      return JsonError(kHttpBadRequest, "cannot reset follower motor directly");
-    }
-    const auto slot = static_cast<std::uint8_t>(slot_int);
-    const talos::hardware::Gains& g = motor->saved.slots[slot];
-    const std::uint32_t request_id = ++next_request_id_;
-    const ::tuning::MotorTuningCommand cmd{
-        request_id,
-        motor->id,
-        slot,
-        g.gravity_type == talos::hardware::GravityType::kArmCosine
-            ? ::tuning::GravityKind::ARM_COSINE
-            : ::tuning::GravityKind::ELEVATOR_STATIC,
-        g.p,
-        g.i,
-        g.d,
-        g.s,
-        g.v,
-        g.a,
-        g.g,
-        motor->saved.cruise_velocity_rps,
-        motor->saved.acceleration_rps2,
-        motor->saved.jerk_rps3,
-        motor->saved.motion_magic_expo_kv,
-        motor->saved.motion_magic_expo_ka};
-    if (!PublishMotorTuning(cmd)) {
-      return JsonError(kHttpServiceUnavailable,
-                       "failed to publish /talos/command/tuning");
-    }
-    if (motor->requested) {
-      motor->requested->slots[slot] = motor->saved.slots[slot];
-      motor->requested->cruise_velocity_rps = motor->saved.cruise_velocity_rps;
-      motor->requested->acceleration_rps2 = motor->saved.acceleration_rps2;
-      motor->requested->jerk_rps3 = motor->saved.jerk_rps3;
-      motor->requested->motion_magic_expo_kv =
-          motor->saved.motion_magic_expo_kv;
-      motor->requested->motion_magic_expo_ka =
-          motor->saved.motion_magic_expo_ka;
-      if (*motor->requested == motor->saved) motor->requested.reset();
-    }
-    motor->last_status = "PENDING";
-    motor->last_request_id = request_id;
-    return {kHttpOk, json{{"ok", true},
-                          {"request_id", request_id},
-                          {"disabled_gate", GateToJson(gate)}}
-                         .dump()};
-  }
-
-  if (kind == "param") {
-    if (!req.contains("subsystem") || !req["subsystem"].is_string() ||
-        !req.contains("key") || !req["key"].is_string()) {
-      return JsonError(kHttpBadRequest, "subsystem and key must be strings");
-    }
-    const std::string subsystem = req["subsystem"].get<std::string>();
-    const std::string key = req["key"].get<std::string>();
-    ParamTuningEntry* param = FindParam(subsystem, key);
-    if (param == nullptr) {
-      return JsonError(kHttpBadRequest,
-                       "unknown parameter '" + subsystem + "." + key + "'");
-    }
-    if (!param->live_tunable) {
-      return JsonError(
-          kHttpBadRequest,
-          "parameter '" + subsystem + "." + key +
-              "' is not live-tunable; save to TOML and restart instead");
-    }
-    const std::uint32_t request_id = ++next_request_id_;
-    const ::tuning::ParamTuningCommand cmd{request_id, param->key_id,
-                                           param->saved_value, true};
-    if (!PublishParamTuning(cmd)) {
-      return JsonError(kHttpServiceUnavailable,
-                       "failed to publish /talos/command/param");
-    }
-    param->requested_value.reset();
-    return {kHttpOk, json{{"ok", true},
-                          {"request_id", request_id},
-                          {"disabled_gate", GateToJson(gate)}}
-                         .dump()};
-  }
-
-  return JsonError(kHttpBadRequest, "kind must be 'motor' or 'param'");
+  return {dwi::kHttpOk, doc.dump()};
 }
 
 ApiResponse DisabledWritesManager::HandlePostTuningPatch(
     std::string_view body) {
+  namespace dwi = disabled_writes_internal;
   if (!writes_enabled_) {
-    return JsonError(kHttpMethodNotAllowed, "disabled writes are not enabled");
+    return dwi::JsonError(dwi::kHttpMethodNotAllowed,
+                          "disabled writes are not enabled");
   }
   const json req = json::parse(body, nullptr, false);
   if (req.is_discarded() || !req.is_object() || !req.contains("kind") ||
       !req["kind"].is_string()) {
-    return JsonError(kHttpBadRequest,
-                     "request must be a JSON object with 'kind'");
+    return dwi::JsonError(dwi::kHttpBadRequest,
+                          "request must be a JSON object with 'kind'");
   }
   const std::string kind = req["kind"].get<std::string>();
 
   if (kind == "motor") {
     int motor_id_int = -1;
-    if (!ReadStrictIntField(req, "motor_id", motor_id_int) ||
+    if (!dwi::ReadStrictIntField(req, "motor_id", motor_id_int) ||
         motor_id_int > std::numeric_limits<std::uint16_t>::max()) {
-      return JsonError(kHttpBadRequest, "motor_id must be a valid uint16");
+      return dwi::JsonError(dwi::kHttpBadRequest,
+                            "motor_id must be a valid uint16");
     }
     std::optional<std::uint8_t> slot;
     if (req.contains("slot") && !req["slot"].is_null()) {
       int slot_int = -1;
-      if (!ReadStrictIntField(req, "slot", slot_int) ||
-          static_cast<std::size_t>(slot_int) > kMaxMotorSlotIndex) {
-        return JsonError(kHttpBadRequest, "slot must be 0, 1, or 2");
+      if (!dwi::ReadStrictIntField(req, "slot", slot_int) ||
+          static_cast<std::size_t>(slot_int) > dwi::kMaxMotorSlotIndex) {
+        return dwi::JsonError(dwi::kHttpBadRequest, "slot must be 0, 1, or 2");
       }
       slot = static_cast<std::uint8_t>(slot_int);
     }
     const MotorTuningEntry* motor =
         FindMotor(static_cast<std::uint16_t>(motor_id_int));
     if (motor == nullptr) {
-      return JsonError(kHttpBadRequest, "unknown motor_id");
+      return dwi::JsonError(dwi::kHttpBadRequest, "unknown motor_id");
     }
     const MotorTuningSnapshot& desired =
         motor->requested ? *motor->requested : motor->saved;
     const TomlPatchResult preview =
         BuildMotorPatchPreview(config_path_, motor->subsystem,
                                motor->motor_name, slot, desired, motor->saved);
-    if (!preview.ok) return JsonError(preview.status, preview.error);
-    return {kHttpOk, json{{"ok", true},
-                          {"target_file", preview.target_file},
-                          {"toml_patch", preview.toml_patch}}
-                         .dump()};
+    if (!preview.ok) return dwi::JsonError(preview.status, preview.error);
+    return {dwi::kHttpOk, json{{"ok", true},
+                               {"target_file", preview.target_file},
+                               {"toml_patch", preview.toml_patch}}
+                              .dump()};
   }
 
   if (kind == "param") {
     if (!req.contains("subsystem") || !req["subsystem"].is_string() ||
         !req.contains("key") || !req["key"].is_string()) {
-      return JsonError(kHttpBadRequest, "subsystem and key must be strings");
+      return dwi::JsonError(dwi::kHttpBadRequest,
+                            "subsystem and key must be strings");
     }
     const std::string subsystem = req["subsystem"].get<std::string>();
     const std::string key = req["key"].get<std::string>();
     if (IsForbiddenTuningParamKey(key)) {
-      return JsonError(kHttpForbidden,
-                       "refused to patch protected key '" + key + "'");
+      return dwi::JsonError(dwi::kHttpForbidden,
+                            "refused to patch protected key '" + key + "'");
     }
     const ParamTuningEntry* param = FindParam(subsystem, key);
     if (param == nullptr) {
-      return JsonError(kHttpBadRequest,
-                       "unknown parameter '" + subsystem + "." + key + "'");
+      return dwi::JsonError(
+          dwi::kHttpBadRequest,
+          "unknown parameter '" + subsystem + "." + key + "'");
     }
     double value =
         param->requested_value ? *param->requested_value : param->saved_value;
     if (req.contains("value") && !req["value"].is_null()) {
-      if (!ReadFiniteDoubleField(req, "value", value)) {
-        return JsonError(kHttpBadRequest, "value must be a finite number");
+      if (!dwi::ReadFiniteDoubleField(req, "value", value)) {
+        return dwi::JsonError(dwi::kHttpBadRequest,
+                              "value must be a finite number");
       }
     }
     const TomlPatchResult preview =
         BuildParamPatchPreview(config_path_, subsystem, key, value);
-    if (!preview.ok) return JsonError(preview.status, preview.error);
-    return {kHttpOk, json{{"ok", true},
-                          {"target_file", preview.target_file},
-                          {"toml_patch", preview.toml_patch}}
-                         .dump()};
+    if (!preview.ok) return dwi::JsonError(preview.status, preview.error);
+    return {dwi::kHttpOk, json{{"ok", true},
+                               {"target_file", preview.target_file},
+                               {"toml_patch", preview.toml_patch}}
+                              .dump()};
   }
 
-  return JsonError(kHttpBadRequest, "kind must be 'motor' or 'param'");
+  return dwi::JsonError(dwi::kHttpBadRequest,
+                        "kind must be 'motor' or 'param'");
 }
 
 ApiResponse DisabledWritesManager::HandlePostTuningSave(std::string_view body,
                                                         std::int64_t now_ns) {
+  namespace dwi = disabled_writes_internal;
   if (!writes_enabled_) {
-    return JsonError(kHttpMethodNotAllowed, "disabled writes are not enabled");
+    return dwi::JsonError(dwi::kHttpMethodNotAllowed,
+                          "disabled writes are not enabled");
   }
   const DisabledGate gate = gate_.Evaluate(now_ns);
   if (!gate.allowed) {
-    return JsonError(kHttpConflict, gate.reason, &gate);
+    return dwi::JsonError(dwi::kHttpConflict, gate.reason, &gate);
   }
   const json req = json::parse(body, nullptr, false);
   if (req.is_discarded() || !req.is_object() || !req.contains("kind") ||
       !req["kind"].is_string()) {
-    return JsonError(kHttpBadRequest,
-                     "request must be a JSON object with 'kind'");
+    return dwi::JsonError(dwi::kHttpBadRequest,
+                          "request must be a JSON object with 'kind'");
   }
   std::string expected_sha256;
   if (req.contains("expected_sha256") && !req["expected_sha256"].is_null()) {
     if (!req["expected_sha256"].is_string()) {
-      return JsonError(kHttpBadRequest, "expected_sha256 must be a string");
+      return dwi::JsonError(dwi::kHttpBadRequest,
+                            "expected_sha256 must be a string");
     }
     expected_sha256 = req["expected_sha256"].get<std::string>();
   }
@@ -791,27 +357,29 @@ ApiResponse DisabledWritesManager::HandlePostTuningSave(std::string_view body,
 
   if (kind == "motor") {
     if (!save_toml_supported_) {
-      return JsonError(
-          kHttpNotImplemented,
+      return dwi::JsonError(
+          dwi::kHttpNotImplemented,
           "TOML save is not enabled (no writable --config-write-root)");
     }
     int motor_id_int = -1;
     int slot_int = -1;
-    if (!ReadStrictIntField(req, "motor_id", motor_id_int) ||
+    if (!dwi::ReadStrictIntField(req, "motor_id", motor_id_int) ||
         motor_id_int > std::numeric_limits<std::uint16_t>::max()) {
-      return JsonError(kHttpBadRequest, "motor_id must be a valid uint16");
+      return dwi::JsonError(dwi::kHttpBadRequest,
+                            "motor_id must be a valid uint16");
     }
-    if (!ReadStrictIntField(req, "slot", slot_int) ||
-        static_cast<std::size_t>(slot_int) > kMaxMotorSlotIndex) {
-      return JsonError(kHttpBadRequest, "slot must be 0, 1, or 2");
+    if (!dwi::ReadStrictIntField(req, "slot", slot_int) ||
+        static_cast<std::size_t>(slot_int) > dwi::kMaxMotorSlotIndex) {
+      return dwi::JsonError(dwi::kHttpBadRequest, "slot must be 0, 1, or 2");
     }
     MotorTuningEntry* motor =
         FindMotor(static_cast<std::uint16_t>(motor_id_int));
     if (motor == nullptr) {
-      return JsonError(kHttpBadRequest, "unknown motor_id");
+      return dwi::JsonError(dwi::kHttpBadRequest, "unknown motor_id");
     }
     if (motor->config.master_id != 0) {
-      return JsonError(kHttpBadRequest, "cannot save follower motor directly");
+      return dwi::JsonError(dwi::kHttpBadRequest,
+                            "cannot save follower motor directly");
     }
     const auto slot = static_cast<std::uint8_t>(slot_int);
     const MotorTuningSnapshot desired =
@@ -831,39 +399,42 @@ ApiResponse DisabledWritesManager::HandlePostTuningSave(std::string_view body,
       motor->requested.reset();
     }
     config_sha256_ = saved.sha256;
-    return {kHttpOk, json{{"ok", true},
-                          {"path", saved.target_file},
-                          {"sha256", saved.sha256},
-                          {"toml_patch", saved.toml_patch}}
-                         .dump()};
+    return {dwi::kHttpOk, json{{"ok", true},
+                               {"path", saved.target_file},
+                               {"sha256", saved.sha256},
+                               {"toml_patch", saved.toml_patch}}
+                              .dump()};
   }
 
   if (kind == "param") {
     if (!req.contains("subsystem") || !req["subsystem"].is_string() ||
         !req.contains("key") || !req["key"].is_string()) {
-      return JsonError(kHttpBadRequest, "subsystem and key must be strings");
+      return dwi::JsonError(dwi::kHttpBadRequest,
+                            "subsystem and key must be strings");
     }
     const std::string subsystem = req["subsystem"].get<std::string>();
     const std::string key = req["key"].get<std::string>();
     if (IsForbiddenTuningParamKey(key)) {
-      return JsonError(kHttpForbidden,
-                       "refused to save protected key '" + key + "'");
+      return dwi::JsonError(dwi::kHttpForbidden,
+                            "refused to save protected key '" + key + "'");
     }
     if (!save_toml_supported_) {
-      return JsonError(
-          kHttpNotImplemented,
+      return dwi::JsonError(
+          dwi::kHttpNotImplemented,
           "TOML save is not enabled (no writable --config-write-root)");
     }
     ParamTuningEntry* param = FindParam(subsystem, key);
     if (param == nullptr) {
-      return JsonError(kHttpBadRequest,
-                       "unknown parameter '" + subsystem + "." + key + "'");
+      return dwi::JsonError(
+          dwi::kHttpBadRequest,
+          "unknown parameter '" + subsystem + "." + key + "'");
     }
     double value =
         param->requested_value ? *param->requested_value : param->saved_value;
     if (req.contains("value") && !req["value"].is_null()) {
-      if (!ReadFiniteDoubleField(req, "value", value)) {
-        return JsonError(kHttpBadRequest, "value must be a finite number");
+      if (!dwi::ReadFiniteDoubleField(req, "value", value)) {
+        return dwi::JsonError(dwi::kHttpBadRequest,
+                              "value must be a finite number");
       }
     }
     const TomlPatchResult saved = SaveParamTomlPatch(
@@ -873,14 +444,15 @@ ApiResponse DisabledWritesManager::HandlePostTuningSave(std::string_view body,
     param->saved_value = value;
     param->requested_value.reset();
     config_sha256_ = saved.sha256;
-    return {kHttpOk, json{{"ok", true},
-                          {"path", saved.target_file},
-                          {"sha256", saved.sha256},
-                          {"toml_patch", saved.toml_patch}}
-                         .dump()};
+    return {dwi::kHttpOk, json{{"ok", true},
+                               {"path", saved.target_file},
+                               {"sha256", saved.sha256},
+                               {"toml_patch", saved.toml_patch}}
+                              .dump()};
   }
 
-  return JsonError(kHttpBadRequest, "kind must be 'motor' or 'param'");
+  return dwi::JsonError(dwi::kHttpBadRequest,
+                        "kind must be 'motor' or 'param'");
 }
 
 }  // namespace studio

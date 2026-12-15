@@ -135,6 +135,9 @@ cc_library(
     srcs = [
         "disabled_writes.cc",
         "disabled_writes_api.cc",
+        "disabled_writes_discovery.cc",
+        "disabled_writes_internal.h",
+        "disabled_writes_tuning.cc",
     ],
     hdrs = ["disabled_writes.h"],
     implementation_deps = [
