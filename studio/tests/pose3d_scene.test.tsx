@@ -30,7 +30,15 @@ import {
 } from '../src/data/sim_scene';
 import {createStaticStudio, StudioProvider} from '../src/data/studio';
 import {ChannelKind} from '../src/generated/talos/telemetry/channel-kind';
-import {createCoalescedInvalidator, parsePose3dConfig, pose3dPanel} from '../src/panels/pose3d';
+import {
+  createCoalescedInvalidator,
+  parsePose3dConfig,
+  pose3dPanel,
+  structuralSceneRevision,
+  syncStructuralRedraw,
+  type Pose3dLayers,
+  type StructuralSceneInput
+} from '../src/panels/pose3d';
 import {
   autoLoadBridgeFieldGlb,
   disposeFieldModel,
@@ -753,4 +761,72 @@ test('createCoalescedInvalidator throttles bursts, delivers trailing redraws, an
   inv.dispose();
   await new Promise(resolve => setTimeout(resolve, 45));
   assert.equal(calls, 3);
+});
+
+// REQ-DEV-42, REQ-DEV-56
+test('toggling layers true -> false or clearing fieldGlb/robotGlb triggers demand-mode invalidate()', () => {
+  let invalidateCalls = 0;
+  const inv = createCoalescedInvalidator(() => { invalidateCalls++; }, 33, () => 0);
+
+  const base: StructuralSceneInput = {
+    layers: {...pose3dPanel.defaultConfig.layers},
+    simSceneStatus: 'ready',
+    hasSimScene: true,
+    fieldGlbRevision: 1,
+    robotGlbRevision: 1,
+    robotVisible: true,
+    robotStale: false,
+    ghostKind: 'estimate',
+    hasSlab: true,
+    slabLengthM: 16.54,
+    slabWidthM: 8.21,
+    gridM: 18,
+    centreX: 8.27,
+    centreY: 4.105
+  };
+
+  // Initial mount triggers one demand redraw.
+  let rev: string|null = null;
+  let res = syncStructuralRedraw(rev, structuralSceneRevision(base), inv);
+  rev = res.revision;
+  assert.equal(res.changed, true);
+  assert.equal(invalidateCalls, 1);
+
+  // Unchanged structural state (e.g. telemetry ticks while paused/live) does not redraw.
+  res = syncStructuralRedraw(rev, structuralSceneRevision({...base, layers: {...base.layers}}), inv);
+  assert.equal(res.changed, false);
+  assert.equal(invalidateCalls, 1);
+
+  // Toggling each layer true -> false triggers invalidate() immediately.
+  const layerKeys: Array<keyof Pose3dLayers> = [
+    'world', 'wheels', 'vision', 'scene', 'ghost', 'worldMeta', 'mechanisms'
+  ];
+  let expectedCalls = 1;
+  let current = base;
+  for (const key of layerKeys) {
+    current = {...current, layers: {...current.layers, [key]: false}};
+    res = syncStructuralRedraw(rev, structuralSceneRevision(current), inv);
+    rev = res.revision;
+    expectedCalls++;
+    assert.equal(res.changed, true, `layer ${key} true -> false must invalidate`);
+    assert.equal(invalidateCalls, expectedCalls);
+  }
+
+  // Clearing fieldGlb (fieldGlbRevision: 1 -> null) triggers invalidate() even with no simScene fallback.
+  current = {...current, hasSimScene: false, simSceneStatus: 'absent', fieldGlbRevision: null};
+  res = syncStructuralRedraw(rev, structuralSceneRevision(current), inv);
+  rev = res.revision;
+  expectedCalls++;
+  assert.equal(res.changed, true);
+  assert.equal(invalidateCalls, expectedCalls);
+
+  // Clearing robotGlb (robotGlbRevision: 1 -> null) triggers invalidate().
+  current = {...current, robotGlbRevision: null};
+  res = syncStructuralRedraw(rev, structuralSceneRevision(current), inv);
+  rev = res.revision;
+  expectedCalls++;
+  assert.equal(res.changed, true);
+  assert.equal(invalidateCalls, expectedCalls);
+
+  inv.dispose();
 });

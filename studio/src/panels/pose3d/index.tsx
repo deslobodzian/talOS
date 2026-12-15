@@ -180,6 +180,63 @@ export type CoalescedInvalidator = {
   dispose(): void;
 };
 
+export type StructuralSceneInput = {
+  layers: Pose3dLayers;
+  simSceneStatus: SimSceneState['status'];
+  hasSimScene: boolean;
+  fieldGlbRevision: number|null;
+  robotGlbRevision: number|null;
+  robotVisible: boolean;
+  robotStale: boolean;
+  ghostKind: GhostKind|null;
+  hasSlab: boolean;
+  slabLengthM?: number;
+  slabWidthM?: number;
+  gridM: number;
+  centreX: number;
+  centreY: number;
+};
+
+// Produces a compact revision key covering only structural scene visibility
+// and asset state (layer toggles, GLB mount/clear, simScene status, slab/grid,
+// robot/ghost presence) — excluding high-rate telemetry snapshot values.
+export function structuralSceneRevision(input: StructuralSceneInput): string {
+  return [
+    input.layers.scene ? 1 : 0,
+    input.layers.wheels ? 1 : 0,
+    input.layers.ghost ? 1 : 0,
+    input.layers.vision ? 1 : 0,
+    input.layers.world ? 1 : 0,
+    input.layers.worldMeta ? 1 : 0,
+    input.layers.mechanisms ? 1 : 0,
+    input.simSceneStatus,
+    input.hasSimScene ? 1 : 0,
+    input.fieldGlbRevision === null ? 'no-field-glb' : `field-glb:${input.fieldGlbRevision}`,
+    input.robotGlbRevision === null ? 'no-robot-glb' : `robot-glb:${input.robotGlbRevision}`,
+    input.robotVisible ? 1 : 0,
+    input.robotStale ? 1 : 0,
+    input.ghostKind ?? 'no-ghost',
+    input.hasSlab ? `${input.slabLengthM ?? 0}:${input.slabWidthM ?? 0}` : 'no-slab',
+    input.gridM,
+    input.centreX,
+    input.centreY
+  ].join('|');
+}
+
+export function syncStructuralRedraw(
+    previousRevision: string|null,
+    nextRevision: string,
+    invalidator: Pick<CoalescedInvalidator, 'requestImmediate'>): {
+  revision: string;
+  changed: boolean;
+} {
+  if (previousRevision === nextRevision) {
+    return {revision: nextRevision, changed: false};
+  }
+  invalidator.requestImmediate();
+  return {revision: nextRevision, changed: true};
+}
+
 // Coalesces high-frequency scene mutations into rAF-aligned `invalidate()`
 // calls bounded by `minIntervalMs` (default ~30 Hz), preserving a trailing
 // redraw so the final state never gets dropped.
@@ -368,6 +425,7 @@ function CameraRig({
 // reconciliation on telemetry ticks, and coalesces `invalidate()` at ~30 Hz.
 function Pose3dSceneController({
   layers,
+  structuralRevision,
   dictionary,
   poseTopic,
   mechanismRig,
@@ -384,6 +442,7 @@ function Pose3dSceneController({
   onGhostKindChange
 }: {
   layers: Pose3dLayers;
+  structuralRevision: string;
   dictionary: readonly ChannelInfo[];
   poseTopic: string|undefined;
   mechanismRig: MechanismRig|null;
@@ -408,6 +467,7 @@ function Pose3dSceneController({
     spins: []
   });
   const cacheRef = useRef({
+    lastStructuralRevision: null as string|null,
     lastSnapshot: null as Snapshot|null,
     lastDictionary: null as readonly ChannelInfo[]|null,
     lastPoseTopic: undefined as string|undefined,
@@ -486,6 +546,16 @@ function Pose3dSceneController({
     cache.lastWorldChannelStale = worldChannelStale;
 
     let dirty = false;
+    let structuralChanged = false;
+    if (invalidatorRef.current) {
+      const res = syncStructuralRedraw(
+          cache.lastStructuralRevision, structuralRevision, invalidatorRef.current);
+      cache.lastStructuralRevision = res.revision;
+      structuralChanged = res.changed;
+    } else if (structuralRevision !== cache.lastStructuralRevision) {
+      cache.lastStructuralRevision = structuralRevision;
+      structuralChanged = true;
+    }
 
     // 1. Primary 6-DoF chassis pose.
     const nextRobotVisible = validReading !== null;
@@ -641,7 +711,7 @@ function Pose3dSceneController({
       dirty = true;
     }
 
-    if (dirty) {
+    if (dirty && !structuralChanged) {
       if (immediate) invalidatorRef.current?.requestImmediate();
       else invalidatorRef.current?.request();
     }
@@ -653,6 +723,7 @@ function Pose3dSceneController({
     layers.vision,
     layers.world,
     layers.worldMeta,
+    structuralRevision,
     dictionary,
     poseTopic,
     mechanismRig,
@@ -1292,6 +1363,37 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
 
   const poseTopic = recorded?.bounds.pose_topic;
 
+  const structuralRevision = useMemo(() => structuralSceneRevision({
+    layers: config.layers,
+    simSceneStatus: simScene.status,
+    hasSimScene: Boolean(simScene.scene),
+    fieldGlbRevision: fieldGlb.model ? fieldGlb.revision : null,
+    robotGlbRevision: robotGlb.model ? robotGlb.revision : null,
+    robotVisible: robotState.visible,
+    robotStale: robotState.stale,
+    ghostKind,
+    hasSlab: Boolean(slab),
+    slabLengthM: slab?.length_m,
+    slabWidthM: slab?.width_m,
+    gridM,
+    centreX: centre[0],
+    centreY: centre[1]
+  }), [
+    config.layers,
+    simScene.status,
+    simScene.scene,
+    fieldGlb.model,
+    fieldGlb.revision,
+    robotGlb.model,
+    robotGlb.revision,
+    robotState.visible,
+    robotState.stale,
+    ghostKind,
+    slab,
+    gridM,
+    centre
+  ]);
+
   return <section className="pose3d-root" aria-label="3D spatial viewport">
     <Pose3dToolbar
         config={config}
@@ -1369,6 +1471,7 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
              </group>
              <Pose3dSceneController
                  layers={config.layers}
+                 structuralRevision={structuralRevision}
                  dictionary={dictionary}
                  poseTopic={poseTopic}
                  mechanismRig={mechanismRig}
