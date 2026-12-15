@@ -179,10 +179,10 @@ function postFrames() {
   }
 }
 
-// The playback cursor and stream status: posted immediately on a discrete
-// change (mode, status, connection, or a new cursor_ns frame) so live 50–100 Hz
-// telemetry reaches the main thread without a 33 ms stall, while idle
-// clock_ns-only heartbeats remain paced to at most 30 Hz. `connection` is
+// The playback cursor and stream status, at most every 33 ms and immediately
+// on a discrete change (mode, status, connection). Live 3D rendering advances
+// the main-thread store cursor directly on incoming `frames` batches so React
+// timeline/header subscribers stay lightly paced at 30 Hz. `connection` is
 // derived from the worker's own state rather than stored on the wire.
 function postPlayback(now: number) {
   const snapshot = coordinator.snapshot();
@@ -202,8 +202,7 @@ function postPlayback(now: number) {
   };
   const discrete = !lastPlayback || lastPlayback.mode !== state.mode ||
       lastPlayback.status !== state.status ||
-      lastPlayback.connection !== state.connection ||
-      lastPlayback.cursor_ns !== state.cursor_ns;
+      lastPlayback.connection !== state.connection;
   if (discrete || now - lastPlaybackPost >= 1000 / 30) {
     updates.push({type: 'playback', state});
     lastPlayback = state;

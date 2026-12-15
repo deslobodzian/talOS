@@ -279,9 +279,13 @@ export function createWorkerStudio(
       lastUpdate = now();
       try {
         for (const message of data.messages) receive(message);
-        studio.playback = {...studio.playback, updates: {
-          dropped: data.dropped, coalesced: data.coalesced
-        }};
+        const prevUpdates = studio.playback.updates;
+        if (!prevUpdates || prevUpdates.dropped !== data.dropped ||
+            prevUpdates.coalesced !== data.coalesced) {
+          studio.playback = {...studio.playback, updates: {
+            dropped: data.dropped, coalesced: data.coalesced
+          }};
+        }
         studio.notify();
       } finally {
         scheduleAck(client.acknowledger());
@@ -290,6 +294,13 @@ export function createWorkerStudio(
     }
     if (data.type === 'frames') {
       store.ingest(data.frames, data.reset);
+      // In LIVE_STREAMING mode, advance the store's cursor immediately on each
+      // incoming frame batch so imperative 60/120+ fps consumers (Pose3d) see
+      // native telemetry cadence without waiting for the 30 Hz playback tick
+      // or re-rendering React usePlayback() subscribers at 100 Hz.
+      if (studio.playback.mode === 'LIVE_STREAMING' && data.frames.length > 0) {
+        store.setCursor(data.frames[data.frames.length - 1].timestamp_ns);
+      }
       studio.notify();
     } else if (data.type === 'alerts') {
       store.setAlertLatch(data.latch);
