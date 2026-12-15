@@ -4,15 +4,11 @@ Strictly Python 3.9+ stdlib syntax.
 """
 
 import argparse
-import json
+import ipaddress
 import os
 import shutil
-import signal
-import socket
 import subprocess
 import sys
-import tempfile
-import time
 from typing import Any, Dict, List, Optional
 
 from . import config, transport, workspace
@@ -27,10 +23,7 @@ SHA_DISPLAY_LEN = 16
 DEFAULT_LOCAL_LOG_DIR = "/tmp/talos_logs"
 DEFAULT_REVIEW_PORT = 5805
 DEFAULT_THEIA_PORT = 5806
-DEFAULT_THEIA_NT4_PORT = 5810
-DEFAULT_THEIA_SIM_POSE_TOPIC = "/vision/sim/robot_pose"
-THEIA_START_TIMEOUT_S = 5.0
-THEIA_STOP_GRACE_S = 3.0
+TAILSCALE_IP_TIMEOUT_S = 1.0
 
 
 def cmd_status(args: argparse.Namespace, repo_dir: str) -> int:
@@ -406,48 +399,38 @@ def cmd_clean(args: argparse.Namespace, repo_dir: str) -> int:
         return 0
 
 
-def _discover_theia_sim(repo_abs: str) -> Optional[Dict[str, Any]]:
-    vision_server_build = os.path.join(repo_abs, "vision", "server", "BUILD.bazel")
-    bridge_build = os.path.join(repo_abs, "tools", "theia_sim", "BUILD")
-    if not (os.path.isfile(vision_server_build) and os.path.isfile(bridge_build)):
-        return None
-
-    cfg_path = os.path.join(repo_abs, "tools", "theia_sim", "sim_config.json")
-    config_path: Optional[str] = cfg_path if os.path.isfile(cfg_path) else None
-    demo_cameras = 4
-    if config_path is not None:
-        try:
-            with open(config_path, encoding="utf-8") as fh:
-                parsed = json.load(fh)
-            cams = parsed.get("cameras")
-            if isinstance(cams, list) and cams:
-                demo_cameras = max(1, min(4, len(cams)))
-        except (OSError, ValueError):
-            pass
-
-    layout_path: Optional[str] = None
-    mujoco_dir = os.path.join(repo_abs, "main_processor", "configuration", "mujoco")
-    if os.path.isdir(mujoco_dir):
-        candidates = sorted(
-            fn for fn in os.listdir(mujoco_dir) if fn.endswith("-welded.json")
+def _detect_tailscale_ipv4() -> Optional[str]:
+    try:
+        res = subprocess.run(
+            ["tailscale", "ip", "-4"],
+            capture_output=True,
+            text=True,
+            timeout=TAILSCALE_IP_TIMEOUT_S,
         )
-        if not candidates:
-            candidates = sorted(
-                fn for fn in os.listdir(mujoco_dir) if fn.endswith(".json")
-            )
-        if candidates:
-            layout_path = os.path.join(mujoco_dir, candidates[0])
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode != 0:
+        return None
+    for line in (res.stdout or "").splitlines():
+        cand = line.strip()
+        if not cand:
+            continue
+        try:
+            ipaddress.IPv4Address(cand)
+            return cand
+        except ValueError:
+            continue
+    return None
 
-    web_dir = os.path.join(repo_abs, "vision", "web")
-    vision_web_dir = (
-        web_dir if os.path.isfile(os.path.join(web_dir, "package.json")) else None
+
+def _has_theia_vision(repo_abs: str) -> bool:
+    return (
+        os.path.isfile(os.path.join(repo_abs, "vision", "web", "package.json"))
+        or os.path.isfile(
+            os.path.join(repo_abs, "main_processor", "configuration", "subsystems", "vision.toml")
+        )
+        or os.path.isfile(os.path.join(repo_abs, "subsystems", "vision.toml"))
     )
-    return {
-        "config_path": config_path,
-        "demo_cameras": demo_cameras,
-        "layout_path": layout_path,
-        "vision_web_dir": vision_web_dir,
-    }
 
 
 def _ensure_theia_web_built(vision_web_dir: str) -> None:
@@ -458,7 +441,7 @@ def _ensure_theia_web_built(vision_web_dir: str) -> None:
     if not pnpm:
         raise RuntimeError(
             "Theia web UI dist is missing and `pnpm` was not found on PATH "
-            "(install pnpm or run `./robot sim --no-vision`)"
+            "(install pnpm or run `./robot sim --headless`)"
         )
     config.say("building Theia vision UI (vision/web/dist)...")
     if not os.path.isdir(os.path.join(vision_web_dir, "node_modules")):
@@ -474,66 +457,17 @@ def _ensure_theia_web_built(vision_web_dir: str) -> None:
         )
 
 
-def _resolve_vision_server_bin(repo_abs: str) -> str:
-    for rel in (
-        os.path.join("bazel-bin", "external", "vision+", "server", "vision_server"),
-        os.path.join("bazel-bin", "external", "vision", "server", "vision_server"),
-    ):
-        cand = os.path.join(repo_abs, rel)
-        if os.path.isfile(cand):
-            return cand
-    raise FileNotFoundError(
-        "built Theia vision_server binary not found under bazel-bin/external/vision[+]/server/vision_server"
-    )
-
-
-def _wait_tcp_ready(
-    proc: Any, host: str, port: int, timeout_s: float, label: str
-) -> None:
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        rc = proc.poll()
-        if rc is not None:
-            raise RuntimeError(f"{label} exited early with status {rc}")
-        try:
-            with socket.create_connection((host, port), timeout=0.15):
-                return
-        except OSError:
-            time.sleep(0.05)
-    raise RuntimeError(f"timed out waiting for {label} on {host}:{port}")
-
-
-def _stop_proc(proc: Any) -> None:
-    if proc is None or proc.poll() is not None:
-        return
-    for sig, wait_s in (
-        (signal.SIGINT, THEIA_STOP_GRACE_S),
-        (signal.SIGTERM, 2.0),
-    ):
-        try:
-            proc.send_signal(sig)
-        except OSError:
-            return
-        try:
-            proc.wait(timeout=wait_s)
-            return
-        except subprocess.TimeoutExpired:
-            continue
-    try:
-        proc.kill()
-        proc.wait(timeout=2.0)
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-
-
 def cmd_sim(args: argparse.Namespace, repo_dir: str) -> int:
     repo_abs = os.path.realpath(repo_dir)
     siblings = workspace.discover_sibling_deps(repo_abs)
     headless = bool(getattr(args, "headless", False))
     no_studio = bool(getattr(args, "no_studio", False))
-    no_vision = bool(getattr(args, "no_vision", False))
     if not headless and not no_studio:
         workspace._ensure_studio_web_built(repo_abs, siblings, no_studio=False)
+
+    vision_web_dir = os.path.join(repo_abs, "vision", "web")
+    if not headless and os.path.isfile(os.path.join(vision_web_dir, "package.json")):
+        _ensure_theia_web_built(vision_web_dir)
 
     extra = list(getattr(args, "extra_args", []) or [])
     if extra and extra[0] == "--":
@@ -543,124 +477,33 @@ def cmd_sim(args: argparse.Namespace, repo_dir: str) -> int:
     if not headless:
         if "--start-studio-bridge" not in extra:
             sim_args.append("--start-studio-bridge")
-        config.say(
-            f"Studio: http://localhost:{config.DEFAULT_STUDIO_PORT} "
-            f"(driver view: http://localhost:{config.DEFAULT_STUDIO_PORT}/drive)"
-        )
+        ts_ip = _detect_tailscale_ipv4()
+        studio_port = config.DEFAULT_STUDIO_PORT
+        if ts_ip:
+            config.say(
+                f"Studio: http://localhost:{studio_port} | http://{ts_ip}:{studio_port} "
+                f"(driver view: http://localhost:{studio_port}/drive | http://{ts_ip}:{studio_port}/drive)"
+            )
+        else:
+            config.say(
+                f"Studio: http://localhost:{studio_port} "
+                f"(driver view: http://localhost:{studio_port}/drive)"
+            )
+        if _has_theia_vision(repo_abs):
+            if ts_ip:
+                config.say(
+                    f"Theia:  http://localhost:{DEFAULT_THEIA_PORT} | http://{ts_ip}:{DEFAULT_THEIA_PORT}"
+                )
+            else:
+                config.say(f"Theia:  http://localhost:{DEFAULT_THEIA_PORT}")
     sim_args.extend(extra)
 
-    theia = None if (headless or no_vision) else _discover_theia_sim(repo_abs)
-    if theia is None:
-        cmd = ["bazel", "run", "//:sim"]
-        if sim_args:
-            cmd.append("--")
-            cmd.extend(sim_args)
-        p = subprocess.run(cmd, cwd=repo_abs)
-        return p.returncode
-
-    if theia["vision_web_dir"]:
-        _ensure_theia_web_built(theia["vision_web_dir"])
-
-    build_cmd = [
-        "bazel",
-        "build",
-        "//:sim",
-        "@vision//server:vision_server",
-        "//tools/theia_sim:pose_bridge",
-    ]
-    bld = subprocess.run(build_cmd, cwd=repo_abs)
-    if bld.returncode != 0:
-        return bld.returncode
-
-    sim_bin = os.path.join(repo_abs, "bazel-bin", "sim")
-    bridge_bin = os.path.join(repo_abs, "bazel-bin", "tools", "theia_sim", "pose_bridge")
-    vision_bin = _resolve_vision_server_bin(repo_abs)
-
-    tmp_cfg_path: Optional[str] = None
-    bridge_proc: Any = None
-    vision_proc: Any = None
-    prev_sigterm = signal.getsignal(signal.SIGTERM)
-
-    def _handle_sigterm(_signum: int, _frame: Any) -> None:
-        raise SystemExit(143)
-
-    signal.signal(signal.SIGTERM, _handle_sigterm)
-    try:
-        if theia["config_path"]:
-            with tempfile.NamedTemporaryFile(
-                prefix="theia_sim_cfg_", suffix=".json", delete=False
-            ) as tf:
-                tmp_cfg_path = tf.name
-            shutil.copyfile(theia["config_path"], tmp_cfg_path)
-
-        bridge_cmd = [
-            bridge_bin,
-            "--nt-port",
-            str(DEFAULT_THEIA_NT4_PORT),
-            "--telemetry-port",
-            str(config.DEFAULT_STUDIO_PORT),
-            "--sim-pose-topic",
-            DEFAULT_THEIA_SIM_POSE_TOPIC,
-        ]
-        bridge_proc = subprocess.Popen(
-            bridge_cmd, cwd=repo_abs, start_new_session=True
-        )
-        _wait_tcp_ready(
-            bridge_proc, "127.0.0.1", DEFAULT_THEIA_NT4_PORT, THEIA_START_TIMEOUT_S,
-            "theia pose_bridge",
-        )
-
-        vision_cmd = [
-            vision_bin,
-            "--sim",
-            "--demo-cameras",
-            str(theia["demo_cameras"]),
-            "--port",
-            str(DEFAULT_THEIA_PORT),
-            "--nt-host",
-            "127.0.0.1",
-            "--nt-port",
-            str(DEFAULT_THEIA_NT4_PORT),
-            "--sim-pose-topic",
-            DEFAULT_THEIA_SIM_POSE_TOPIC,
-        ]
-        if theia["vision_web_dir"]:
-            vision_cmd.extend(["--web-dir", os.path.join(theia["vision_web_dir"], "dist")])
-        if theia["layout_path"]:
-            vision_cmd.extend(["--layout", theia["layout_path"]])
-        if tmp_cfg_path:
-            vision_cmd.extend(["--config", tmp_cfg_path])
-
-        vision_proc = subprocess.Popen(
-            vision_cmd, cwd=repo_abs, start_new_session=True
-        )
-        _wait_tcp_ready(
-            vision_proc, "127.0.0.1", DEFAULT_THEIA_PORT, THEIA_START_TIMEOUT_S,
-            "theia vision_server",
-        )
-        config.say(
-            f"Theia:  http://localhost:{DEFAULT_THEIA_PORT} "
-            f"(vision sim <- talOS pose via NT4 :{DEFAULT_THEIA_NT4_PORT})"
-        )
-
-        sim_env = dict(os.environ)
-        sim_env["BUILD_WORKSPACE_DIRECTORY"] = repo_abs
-        try:
-            p = subprocess.run([sim_bin] + sim_args, cwd=repo_abs, env=sim_env)
-            return p.returncode
-        except KeyboardInterrupt:
-            return 130
-        except SystemExit as exc:
-            return int(exc.code) if isinstance(exc.code, int) else 143
-    finally:
-        signal.signal(signal.SIGTERM, prev_sigterm)
-        _stop_proc(vision_proc)
-        _stop_proc(bridge_proc)
-        if tmp_cfg_path and os.path.exists(tmp_cfg_path):
-            try:
-                os.unlink(tmp_cfg_path)
-            except OSError:
-                pass
+    cmd = ["bazel", "run", "//:sim"]
+    if sim_args:
+        cmd.append("--")
+        cmd.extend(sim_args)
+    p = subprocess.run(cmd, cwd=repo_abs)
+    return p.returncode
 
 
 def cmd_review(args: argparse.Namespace, repo_dir: str) -> int:

@@ -499,8 +499,9 @@ TEST_F(PoseEstimatorCcTest,
   EXPECT_EQ(Status().consecutive_vision_rejects_count(), 0u);
 }
 
-// REQ-CONTRACT-18: bad backend or missing [field] throws at construction.
-TEST(PoseEstimatorCcConfigTest, RejectsUnknownBackendAndMissingField) {
+// REQ-CONTRACT-18: bad backend, missing [field], or malformed camera entries
+// throw at construction.
+TEST(PoseEstimatorCcConfigTest, RejectsUnknownBackendAndBadCameraTopics) {
   std::string bad_backend = kRobotToml;
   const std::size_t pos = bad_backend.find("backend = \"ekf\"");
   ASSERT_NE(pos, std::string::npos);
@@ -508,6 +509,85 @@ TEST(PoseEstimatorCcConfigTest, RejectsUnknownBackendAndMissingField) {
   Sim sim = Sim::FromToml(bad_backend);
   EXPECT_THROW(sim.add<PoseEstimatorNode>("pose_estimator"),
                std::invalid_argument);
+
+  const std::string needle = R"(cameras = ["front_camera", "back_camera"])";
+  for (const char* bad_entry : {
+           "",
+           "/",
+           "/vision/state/front_left/",
+           "/vision//state",
+           "/vision/bogus/front_left",
+           "/vision/state/FrontLeft",
+           "vision/state/front_left",
+           "/vision/state/camera_name_exceeding_31_bytes",
+       }) {
+    std::string cfg = kRobotToml;
+    const std::size_t cam_pos = cfg.find(needle);
+    ASSERT_NE(cam_pos, std::string::npos);
+    cfg.replace(cam_pos, needle.size(),
+                std::string("cameras = [\"") + bad_entry + "\"]");
+    Sim bad_sim = Sim::FromToml(cfg);
+    EXPECT_THROW(bad_sim.add<PoseEstimatorNode>("pose_estimator"),
+                 std::invalid_argument)
+        << "entry=" << bad_entry;
+  }
+}
+
+// REQ-CONTRACT-26: cameras accepts explicit absolute topics
+// (e.g. /vision/state/<cam>) alongside bare camera node names, and deduplicates
+// equivalent bare/absolute spellings.
+TEST(PoseEstimatorCcConfigTest,
+     SubscribesToExplicitAbsoluteCameraTopicsAndMixedBareNames) {
+  std::string cfg = kRobotToml;
+  const std::string needle = R"(cameras = ["front_camera", "back_camera"])";
+  const std::size_t cam_pos = cfg.find(needle);
+  ASSERT_NE(cam_pos, std::string::npos);
+  cfg.replace(
+      cam_pos, needle.size(),
+      R"(cameras = ["/vision/state/front_left", "/vision/state/front_right", "front_camera", "/front_camera/state"])");
+
+  Sim sim = Sim::FromToml(cfg);
+  SimHardware hw(sim);
+  PoseEstimatorNode& estimator = sim.add<PoseEstimatorNode>("pose_estimator");
+
+  talos::driver_station::DriverStationData ds{};
+  ds.fms.flags = talos::driver_station::kDsAttached;
+  ds.fms.alliance = Alliance::kBlue;
+  ds.fms.station = 1;
+  hw.enable(false);
+  hw.set_driver_station(ds);
+  sim.step(20ms);
+
+  const std::uint64_t t0 = static_cast<std::uint64_t>(sim.now().nanos());
+  sim.publish(drivetrain::topics::kState, MakeDriveState(t0, 0.0));
+  sim.step(20ms);
+
+  // Fuse one observation from /vision/state/front_left and one from bare
+  // front_camera (/front_camera/state).
+  const std::uint64_t t1 = static_cast<std::uint64_t>(sim.now().nanos());
+  sim.publish(drivetrain::topics::kState, MakeDriveState(t1, 0.0));
+  sim.publish("/vision/state/front_left", MakeObs(t1, 2.2, 2.0, 0.0));
+  sim.publish("/front_camera/state", MakeObs(t1, 2.2, 2.0, 0.0));
+  sim.step(20ms);
+  EXPECT_EQ(estimator.observation_accepted_count(), 2u);
+
+  // Relocalize across two explicit /vision/state/* topics.
+  for (int i = 0; i < 2; ++i) {
+    const std::uint64_t t = static_cast<std::uint64_t>(sim.now().nanos());
+    sim.publish(drivetrain::topics::kState, MakeDriveState(t, 0.0));
+    sim.publish("/vision/state/front_left", MakeObs(t, 10.0, 5.0, 0.0));
+    sim.step(20ms);
+  }
+  const std::uint64_t t_confirm = static_cast<std::uint64_t>(sim.now().nanos());
+  sim.publish(drivetrain::topics::kState, MakeDriveState(t_confirm, 0.0));
+  sim.publish("/vision/state/front_right", MakeObs(t_confirm, 10.0, 5.0, 0.0));
+  sim.step(20ms);
+
+  const auto est =
+      sim.latest<geometry::PoseEstimate>(::pose_estimator::topics::kState);
+  ASSERT_TRUE(est.has_value());
+  EXPECT_NEAR(est->pose().x_m(), 10.0, kPoseTolM);
+  EXPECT_NEAR(est->pose().y_m(), 5.0, kPoseTolM);
 }
 
 // REQ-RT-06: steady-state update() and callbacks perform zero heap allocations.

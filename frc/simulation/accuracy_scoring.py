@@ -180,6 +180,7 @@ def score_cameras(
     *,
     truth_topic: str = TRUTH_TOPIC,
     drivetrain_topic: str = DRIVETRAIN_TOPIC,
+    vision_node: str | None = None,
 ) -> dict[str, CameraMetrics]:
     """Score each valid camera sample once, against sample-time physical truth."""
     truth: dict[int, tuple[float, float, float]] = {}
@@ -187,7 +188,11 @@ def score_cameras(
     observations: dict[str, dict[int, tuple[float, dict[str, Any]]]] = {
         name: {} for name in cameras
     }
-    camera_topics = {f"/{name}/state": name for name in cameras}
+    camera_topics = (
+        {f"/{vision_node}/state/{name}": name for name in cameras}
+        if vision_node
+        else {f"/{name}/state": name for name in cameras}
+    )
     for row in records:
         topic = row["topic"]
         if topic == truth_topic and row["kind"] == "MESSAGE":
@@ -312,9 +317,34 @@ def camera_markdown(
 
 
 def camera_timing(
-    records: Sequence[Mapping[str, Any]], cameras: Sequence[str]
+    records: Sequence[Mapping[str, Any]],
+    cameras: Sequence[str],
+    *,
+    vision_node: str | None = None,
 ) -> dict[str, CameraTiming]:
     """Final per-camera cadence/loss counters, including disabled startup."""
+    if vision_node:
+        status_topic = f"/{vision_node}/status"
+        latest_shared: tuple[float, dict[str, Any]] | None = None
+        for record in records:
+            if record["topic"] != status_topic or record["kind"] != "SEND":
+                continue
+            if latest_shared is None or record["event_ms"] >= latest_shared[0]:
+                latest_shared = (
+                    record["event_ms"],
+                    decode_struct(record["decoded"]),
+                )
+        if latest_shared is None:
+            raise ValueError("missing camera status records")
+        message = latest_shared[1]
+        timing = CameraTiming(
+            int(message["frame_period_us"]),
+            int(message["frames_dropped_count"]),
+            int(message["frames_captured_count"]),
+            int(message["frames_processed_count"]),
+        )
+        return {name: timing for name in cameras}
+
     topics = {f"/{name}/status": name for name in cameras}
     latest: dict[str, tuple[float, dict[str, Any]]] = {}
     for record in records:

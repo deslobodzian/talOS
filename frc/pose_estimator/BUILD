@@ -41,6 +41,9 @@ cc_library(
     name = "pose_estimator_cc",
     srcs = ["pose_estimator_node.cc"],
     hdrs = ["pose_estimator_node.h"],
+    implementation_deps = [
+        "//talOS/introspection:names",
+    ],
     visibility = ["//visibility:public"],
     deps = [
         ":messages",

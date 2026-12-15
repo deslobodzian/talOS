@@ -546,3 +546,15 @@ cc_test(
         "@rules_cc//cc/runfiles",
     ],
 )
+
+cc_test(
+    name = "synthetic_detections_test",
+    size = "small",
+    srcs = ["synthetic_detections_test.cc"],
+    deps = [
+        ":gateway_extension",
+        "//talOS/configuration",
+        "//talOS/hardware:sim_vision_id",
+        "@googletest//:gtest_main",
+    ],
+)

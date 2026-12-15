@@ -10,6 +10,7 @@
 
 #include "drivetrain/topics.h"
 #include "pose_estimator/topics.h"
+#include "talOS/introspection/names.h"
 
 namespace frc::pose_estimator {
 namespace {
@@ -124,6 +125,27 @@ double ReadDrivetrainPeriodS(const talos::Node& node) {
   return period_us / kUsPerSecond;
 }
 
+std::string ResolveCameraTopic(std::string_view entry) {
+  if (entry.empty()) {
+    throw std::invalid_argument(
+        "pose_estimator: cameras must list non-empty camera node names or "
+        "absolute topics");
+  }
+  if (entry.front() == '/') {
+    if (const auto err = talos::introspect::naming::CheckTopicName(entry)) {
+      throw std::invalid_argument(
+          "pose_estimator: invalid camera topic in cameras: " + *err);
+    }
+    return std::string(entry);
+  }
+  if (entry.find('/') != std::string_view::npos) {
+    throw std::invalid_argument(
+        "pose_estimator: cameras entry '" + std::string(entry) +
+        "' must not contain '/'; prefix absolute topics with '/'");
+  }
+  return "/" + std::string(entry) + "/state";
+}
+
 }  // namespace
 
 PoseEstimatorNode::ParsedConfig PoseEstimatorNode::ParseConfig(
@@ -233,15 +255,12 @@ PoseEstimatorNode::ParsedConfig PoseEstimatorNode::ParseConfig(
 
   const std::vector<std::string> raw_cameras =
       node.param<std::vector<std::string>>("cameras");
-  out.unique_cameras.reserve(raw_cameras.size());
+  out.camera_topics.reserve(raw_cameras.size());
   for (const std::string& cam : raw_cameras) {
-    if (cam.empty()) {
-      throw std::invalid_argument(
-          "pose_estimator: cameras must list non-empty camera node names");
-    }
-    if (std::find(out.unique_cameras.begin(), out.unique_cameras.end(), cam) ==
-        out.unique_cameras.end()) {
-      out.unique_cameras.push_back(cam);
+    std::string topic = ResolveCameraTopic(cam);
+    if (std::find(out.camera_topics.begin(), out.camera_topics.end(), topic) ==
+        out.camera_topics.end()) {
+      out.camera_topics.push_back(std::move(topic));
     }
   }
   return out;
@@ -265,13 +284,13 @@ PoseEstimatorNode::PoseEstimatorNode(talos::Node& node, ParsedConfig cfg)
       max_yaw_innovation_rad_(cfg.max_yaw_innovation_rad),
       alliance_flip_(cfg.alliance_flip),
       relocalization_camera_count_(
-          std::min<std::size_t>(2, cfg.unique_cameras.size())),
+          std::min<std::size_t>(2, cfg.camera_topics.size())),
       update_period_ns_(cfg.update_period_ns),
       seed_pose_(cfg.ekf_cfg.initial_pose) {
   // Pre-allocate all per-camera queues and the update() sort scratch buffer so
   // steady-state update() and drain callbacks make zero heap allocations.
-  pending_.resize(cfg.unique_cameras.size());
-  batch_.reserve(cfg.unique_cameras.size() * kMaxPendingObservations);
+  pending_.resize(cfg.camera_topics.size());
+  batch_.reserve(cfg.camera_topics.size() * kMaxPendingObservations);
 
   drive_sub_ = node_.subscribe<drivetrain::DrivetrainState>(
       drivetrain::topics::kState,
@@ -280,10 +299,10 @@ PoseEstimatorNode::PoseEstimatorNode(talos::Node& node, ParsedConfig cfg)
       },
       talos::Wake::kAtDrain);
 
-  camera_subs_.reserve(cfg.unique_cameras.size());
-  for (std::size_t idx = 0; idx < cfg.unique_cameras.size(); ++idx) {
+  camera_subs_.reserve(cfg.camera_topics.size());
+  for (std::size_t idx = 0; idx < cfg.camera_topics.size(); ++idx) {
     camera_subs_.push_back(node_.subscribe<geometry::PoseObservation>(
-        "/" + cfg.unique_cameras[idx] + "/state",
+        cfg.camera_topics[idx],
         [this, idx](const geometry::PoseObservation& obs) {
           EnqueueObservation(idx, obs);
         },

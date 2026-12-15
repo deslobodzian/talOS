@@ -44,8 +44,22 @@ double FiniteParam(const talos::Node& node, std::string_view key,
 }
 
 std::optional<double> OptionalCamParam(const talos::Node& node,
+                                       std::string_view camera_subsystem,
                                        std::string_view cam,
                                        std::string_view leaf) {
+  if (!camera_subsystem.empty()) {
+    const std::string key =
+        "cameras." + std::string(cam) + "." + std::string(leaf);
+    const double val = node.param_of<double>(camera_subsystem, key, kNan);
+    if (!std::isnan(val)) {
+      if (!std::isfinite(val)) {
+        throw std::invalid_argument(std::string(camera_subsystem) + ": " + key +
+                                    " must be finite");
+      }
+      return val;
+    }
+    return std::nullopt;
+  }
   const std::string cam_key = "camera." + std::string(leaf);
   const std::string mount_key = "mount." + std::string(leaf);
   const double cam_val = node.param_of<double>(cam, cam_key, kNan);
@@ -67,10 +81,17 @@ std::optional<double> OptionalCamParam(const talos::Node& node,
   return std::nullopt;
 }
 
-double RequireCamParam(const talos::Node& node, std::string_view cam,
+double RequireCamParam(const talos::Node& node,
+                       std::string_view camera_subsystem, std::string_view cam,
                        std::string_view leaf) {
-  const std::optional<double> val = OptionalCamParam(node, cam, leaf);
+  const std::optional<double> val =
+      OptionalCamParam(node, camera_subsystem, cam, leaf);
   if (!val.has_value()) {
+    if (!camera_subsystem.empty()) {
+      throw std::invalid_argument(
+          "[subsystems." + std::string(camera_subsystem) + ".cameras." +
+          std::string(cam) + "] is missing " + std::string(leaf));
+    }
     throw std::invalid_argument("[subsystems." + std::string(cam) +
                                 "] is missing camera." + std::string(leaf) +
                                 " (or mount." + std::string(leaf) + ")");
@@ -78,29 +99,31 @@ double RequireCamParam(const talos::Node& node, std::string_view cam,
   return *val;
 }
 
-CameraSpec ReadCameraSpec(const talos::Node& node, std::string_view cam,
-                          std::uint32_t index) {
+CameraSpec ReadCameraSpec(const talos::Node& node,
+                          std::string_view camera_subsystem,
+                          std::string_view cam, std::uint32_t index) {
   CameraSpec spec;
   spec.name = std::string(cam);
   spec.camera_index = index;
-  spec.x_m = RequireCamParam(node, cam, "x_m");
-  spec.y_m = RequireCamParam(node, cam, "y_m");
-  spec.z_m = RequireCamParam(node, cam, "z_m");
-  spec.roll_rad = RequireCamParam(node, cam, "roll_rad");
-  spec.pitch_rad = RequireCamParam(node, cam, "pitch_rad");
-  spec.yaw_rad = RequireCamParam(node, cam, "yaw_rad");
-  spec.width_px = OptionalCamParam(node, cam, "width");
-  spec.height_px = OptionalCamParam(node, cam, "height");
-  spec.fx_px = OptionalCamParam(node, cam, "fx");
-  spec.fy_px = OptionalCamParam(node, cam, "fy");
-  spec.hfov_rad = OptionalCamParam(node, cam, "hfov_rad");
-  spec.vfov_rad = OptionalCamParam(node, cam, "vfov_rad");
-  spec.cx_px = OptionalCamParam(node, cam, "cx");
-  spec.cy_px = OptionalCamParam(node, cam, "cy");
+  spec.x_m = RequireCamParam(node, camera_subsystem, cam, "x_m");
+  spec.y_m = RequireCamParam(node, camera_subsystem, cam, "y_m");
+  spec.z_m = RequireCamParam(node, camera_subsystem, cam, "z_m");
+  spec.roll_rad = RequireCamParam(node, camera_subsystem, cam, "roll_rad");
+  spec.pitch_rad = RequireCamParam(node, camera_subsystem, cam, "pitch_rad");
+  spec.yaw_rad = RequireCamParam(node, camera_subsystem, cam, "yaw_rad");
+  spec.width_px = OptionalCamParam(node, camera_subsystem, cam, "width");
+  spec.height_px = OptionalCamParam(node, camera_subsystem, cam, "height");
+  spec.fx_px = OptionalCamParam(node, camera_subsystem, cam, "fx");
+  spec.fy_px = OptionalCamParam(node, camera_subsystem, cam, "fy");
+  spec.hfov_rad = OptionalCamParam(node, camera_subsystem, cam, "hfov_rad");
+  spec.vfov_rad = OptionalCamParam(node, camera_subsystem, cam, "vfov_rad");
+  spec.cx_px = OptionalCamParam(node, camera_subsystem, cam, "cx");
+  spec.cy_px = OptionalCamParam(node, camera_subsystem, cam, "cy");
   spec.max_range_m =
-      OptionalCamParam(node, cam, "max_range_m").value_or(kDefaultMaxRangeM);
+      OptionalCamParam(node, camera_subsystem, cam, "max_range_m")
+          .value_or(kDefaultMaxRangeM);
   spec.pixel_bearing_std_rad =
-      OptionalCamParam(node, cam, "pixel_bearing_std_rad")
+      OptionalCamParam(node, camera_subsystem, cam, "pixel_bearing_std_rad")
           .value_or(kDefaultPixelBearingStdRad);
   return spec;
 }
@@ -111,6 +134,8 @@ WorldTrackerNode::ParsedConfig WorldTrackerNode::ParseConfig(
     talos::Node& node) {
   ParsedConfig out{};
 
+  const std::string camera_subsystem =
+      node.param<std::string>("camera_subsystem", "");
   const std::vector<std::string> raw_cameras =
       node.param<std::vector<std::string>>("cameras");
   if (raw_cameras.empty() || raw_cameras.size() > kMaxTrackerCameras) {
@@ -120,16 +145,22 @@ WorldTrackerNode::ParsedConfig WorldTrackerNode::ParseConfig(
 
   out.tracker_cfg.cameras.reserve(raw_cameras.size());
   std::vector<std::string> default_topics;
-  default_topics.reserve(raw_cameras.size());
+  if (!camera_subsystem.empty()) {
+    default_topics.push_back("/" + camera_subsystem + "/event/detections");
+  } else {
+    default_topics.reserve(raw_cameras.size());
+  }
   for (std::size_t i = 0; i < raw_cameras.size(); ++i) {
     const std::string& cam = raw_cameras[i];
     if (cam.empty()) {
       throw std::invalid_argument(
           "world_tracker: cameras must list non-empty camera names");
     }
-    out.tracker_cfg.cameras.push_back(
-        ReadCameraSpec(node, cam, static_cast<std::uint32_t>(i)));
-    default_topics.push_back("/" + cam + "/event/detections");
+    out.tracker_cfg.cameras.push_back(ReadCameraSpec(
+        node, camera_subsystem, cam, static_cast<std::uint32_t>(i)));
+    if (camera_subsystem.empty()) {
+      default_topics.push_back("/" + cam + "/event/detections");
+    }
   }
 
   out.ego_pose_topic =

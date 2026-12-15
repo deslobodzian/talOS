@@ -5,6 +5,9 @@ import io
 import json
 import math
 import os
+from pathlib import Path
+import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -18,6 +21,8 @@ from frc.simulation.accuracy import (
     camera_health_issues,
     camera_timing,
     interpolate_truth,
+    replay_config,
+    scenario_config,
     score,
     score_cameras,
     summary_markdown,
@@ -299,6 +304,73 @@ class ScoringTest(unittest.TestCase):
             score([])
         with self.assertRaises(ValueError):
             summary_markdown([])
+
+    def test_single_vision_node_scoring_timing_and_overlays(self):
+        cams = ("front_left", "rear_right")
+        records = [
+            row("/sim/state", estimate(10, 1.0, 0.0)),
+            row("/sim/state", estimate(30, 3.0, 0.0)),
+            drivetrain(True, 10),
+            row(
+                "/vision/state/front_left",
+                {
+                    "sample_time_ns": 20,
+                    "pose": {"x_m": 2.1, "y_m": 0.0, "yaw_rad": 0.0},
+                    "x_std_m": 0.1,
+                    "y_std_m": 0.1,
+                    "yaw_std_rad": 0.05,
+                    "valid": True,
+                },
+                20,
+                "SEND",
+            ),
+            row(
+                "/vision/status",
+                {
+                    "frame_period_us": 20_000,
+                    "frames_dropped_count": 0,
+                    "frames_captured_count": 100,
+                    "frames_processed_count": 100,
+                },
+                25,
+                "SEND",
+            ),
+        ]
+        scored = score_cameras(records, cams, vision_node="vision")
+        self.assertIn("front_left", scored)
+        self.assertAlmostEqual(scored["front_left"].normalized_rms[0], 1.0)
+        timings = camera_timing(records, cams, vision_node="vision")
+        self.assertEqual(timings["front_left"], CameraTiming(20_000, 0, 100, 100))
+        self.assertEqual(timings["rear_right"], CameraTiming(20_000, 0, 100, 100))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "robot_physics_sim.toml"
+            base.write_text('include = "robot.toml"\n', encoding="utf-8")
+            rep = tomllib.loads(
+                replay_config(base, "ekf", cams, vision_node="vision")
+            )
+            self.assertEqual(
+                rep["subsystems"]["pose_estimator"]["remap"],
+                {
+                    "/vision/state/front_left": "/vision/state/front_left/none",
+                    "/vision/state/rear_right": "/vision/state/rear_right/none",
+                },
+            )
+            scen = tomllib.loads(
+                scenario_config(
+                    base,
+                    {"front_left": {"sim_mount_error_x_m": 0.01}},
+                    min_yaw_std_rad=0.04,
+                    timestamp_lag_us=40_000,
+                    latency_offset_us=40_000,
+                    vision_node="vision",
+                )
+            )
+            vis = scen["subsystems"]["vision"]
+            self.assertAlmostEqual(vis["min_yaw_std_rad"], 0.04)
+            self.assertEqual(vis["cameras"]["front_left"]["sim_mount_error_x_m"], 0.01)
+            self.assertEqual(vis["cameras"]["front_left"]["sim_timestamp_lag_us"], 40_000)
+            self.assertEqual(vis["cameras"]["front_left"]["latency_offset_us"], 40_000)
 
 
 if __name__ == "__main__":

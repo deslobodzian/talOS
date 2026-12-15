@@ -145,6 +145,7 @@ class AccuracyConfig:
     max_frame_period_us: int = DEFAULT_MAX_FRAME_PERIOD_US
     launcher_env_var: str = "LAUNCHER"
     log_dump_env_var: str = "LOG_DUMP"
+    vision_node: str | None = None
 
 
 def _run_launcher(
@@ -249,10 +250,15 @@ def _dump_records(
     truth_topic: str = TRUTH_TOPIC,
     drivetrain_topic: str = DRIVETRAIN_TOPIC,
     estimate_topic: str = ESTIMATE_TOPIC,
+    vision_node: str | None = None,
 ) -> list[dict[str, Any]]:
     topics = [truth_topic, drivetrain_topic, estimate_topic]
-    topics.extend(f"/{name}/state" for name in camera_names)
-    topics.extend(f"/{name}/status" for name in camera_names)
+    if vision_node:
+        topics.extend(f"/{vision_node}/state/{name}" for name in camera_names)
+        topics.append(f"/{vision_node}/status")
+    else:
+        topics.extend(f"/{name}/state" for name in camera_names)
+        topics.extend(f"/{name}/status" for name in camera_names)
     proc = subprocess.run(
         [
             str(binary),
@@ -300,13 +306,19 @@ def overlay_config(
                 sub_val.pop("digital_inputs", None)
                 if not sub_val:
                     subs_tbl.pop(sub, None)
+    def merge_nested(dst: dict[str, Any], src: Mapping[str, Any]) -> None:
+        for key, value in src.items():
+            if isinstance(value, dict) and isinstance(dst.get(key), dict):
+                merge_nested(dst[key], value)
+            elif isinstance(value, dict):
+                dst[key] = {}
+                merge_nested(dst[key], value)
+            else:
+                dst[key] = value
+
     for name, values in subsystem_overrides.items():
         target = overrides.setdefault("subsystems", {}).setdefault(name, {})
-        for key, value in values.items():
-            if isinstance(value, dict):
-                target.setdefault(key, {}).update(value)
-            else:
-                target[key] = value
+        merge_nested(target, values)
 
     def tables(
         values: Mapping[str, Any], path: tuple[str, ...] = ()
@@ -352,18 +364,27 @@ def configured_backend(physics_config: Path) -> str:
 
 
 def replay_config(
-    physics_config: Path, backend: str, cameras: Sequence[str]
+    physics_config: Path,
+    backend: str,
+    cameras: Sequence[str],
+    *,
+    vision_node: str | None = None,
 ) -> str:
     """Odometry-only replay config remapping camera topics to unrecorded ones."""
+    remap = (
+        {
+            f"/{vision_node}/state/{camera}": f"/{vision_node}/state/{camera}/none"
+            for camera in cameras
+        }
+        if vision_node
+        else {f"/{camera}/state": f"/{camera}/state/none" for camera in cameras}
+    )
     return overlay_config(
         physics_config,
         {
             "pose_estimator": {
                 "backend": backend,
-                "remap": {
-                    f"/{camera}/state": f"/{camera}/state/none"
-                    for camera in cameras
-                },
+                "remap": remap,
             }
         },
     )
@@ -376,21 +397,39 @@ def scenario_config(
     timestamp_lag_us: int = 0,
     latency_offset_us: int = 0,
     backend: str | None = None,
+    *,
+    vision_node: str | None = None,
 ) -> str:
     """Live camera overlays; `backend` also selects the estimator for replays."""
-    overrides: dict[str, dict[str, Any]] = {
-        name: {
-            "camera": dict(
-                error,
-                sim_timestamp_lag_us=timestamp_lag_us,
-                latency_offset_us=latency_offset_us,
-            )
+    overrides: dict[str, dict[str, Any]]
+    if vision_node:
+        vision_override: dict[str, Any] = {
+            "cameras": {
+                name: dict(
+                    error,
+                    sim_timestamp_lag_us=timestamp_lag_us,
+                    latency_offset_us=latency_offset_us,
+                )
+                for name, error in mount_error_preset.items()
+            }
         }
-        for name, error in mount_error_preset.items()
-    }
-    if min_yaw_std_rad is not None:
-        for values in overrides.values():
-            values["min_yaw_std_rad"] = min_yaw_std_rad
+        if min_yaw_std_rad is not None:
+            vision_override["min_yaw_std_rad"] = min_yaw_std_rad
+        overrides = {vision_node: vision_override}
+    else:
+        overrides = {
+            name: {
+                "camera": dict(
+                    error,
+                    sim_timestamp_lag_us=timestamp_lag_us,
+                    latency_offset_us=latency_offset_us,
+                )
+            }
+            for name, error in mount_error_preset.items()
+        }
+        if min_yaw_std_rad is not None:
+            for values in overrides.values():
+                values["min_yaw_std_rad"] = min_yaw_std_rad
     if backend is not None:
         overrides["pose_estimator"] = {"backend": backend}
     return overlay_config(physics_config, overrides)
@@ -496,6 +535,7 @@ def run_scenario(
                     min_yaw_std_rad,
                     lag_us,
                     offset_us,
+                    vision_node=config.vision_node,
                 ),
                 encoding="utf-8",
             )
@@ -544,9 +584,11 @@ def run_scenario(
             session = _session_directory(
                 destination / name, destination / f"{name}.txt", dumper, env
             )
-            camera_logs = [
-                session / f"{camera}.tlog" for camera in config.cameras
-            ]
+            camera_logs = (
+                [session / f"{config.vision_node}.tlog"]
+                if config.vision_node
+                else [session / f"{camera}.tlog" for camera in config.cameras]
+            )
             records = _dump_records(
                 dumper,
                 camera_logs,
@@ -557,9 +599,12 @@ def run_scenario(
                 truth_topic=config.truth_topic,
                 drivetrain_topic=config.drivetrain_topic,
                 estimate_topic=config.estimate_topic,
+                vision_node=config.vision_node,
             )
             live_name = "fused-live" if name == "fused" else name
-            results["timing"][live_name] = camera_timing(records, config.cameras)
+            results["timing"][live_name] = camera_timing(
+                records, config.cameras, vision_node=config.vision_node
+            )
             replays.extend(
                 (
                     name,
@@ -572,6 +617,7 @@ def run_scenario(
                         lag_us,
                         offset_us,
                         backend,
+                        vision_node=config.vision_node,
                     ),
                 )
                 for backend in selected_backends
@@ -588,13 +634,19 @@ def run_scenario(
                     config.cameras,
                     truth_topic=config.truth_topic,
                     drivetrain_topic=config.drivetrain_topic,
+                    vision_node=config.vision_node,
                 )
                 replays.extend(
                     (
                         "odometry-only",
                         backend,
                         session,
-                        replay_config(physics_config, backend, config.cameras),
+                        replay_config(
+                            physics_config,
+                            backend,
+                            config.cameras,
+                            vision_node=config.vision_node,
+                        ),
                     )
                     for backend in selected_backends
                 )
@@ -627,9 +679,14 @@ def run_scenario(
                 destination / f"{label}.txt",
                 _REPLAY_TIMEOUT_S,
             )
+            replay_camera_logs = (
+                [session / f"{config.vision_node}.tlog"]
+                if config.vision_node
+                else [session / f"{camera}.tlog" for camera in config.cameras]
+            )
             replayed = _dump_records(
                 dumper,
-                [session / f"{camera}.tlog" for camera in config.cameras],
+                replay_camera_logs,
                 config.cameras,
                 session / "drivetrain.tlog",
                 destination / label / session.name / "pose_estimator.tlog",
@@ -637,6 +694,7 @@ def run_scenario(
                 truth_topic=config.truth_topic,
                 drivetrain_topic=config.drivetrain_topic,
                 estimate_topic=config.estimate_topic,
+                vision_node=config.vision_node,
             )
             return (
                 (run, backend),

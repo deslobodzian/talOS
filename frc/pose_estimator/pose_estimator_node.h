@@ -94,7 +94,7 @@ class PoseEstimatorNode {
     double max_yaw_innovation_rad{0.0};
     AllianceFlip alliance_flip{AllianceFlip::kRotate};
     std::int64_t update_period_ns{0};
-    std::vector<std::string> unique_cameras;
+    std::vector<std::string> camera_topics;
   };
 
   static ParsedConfig ParseConfig(talos::Node& node);

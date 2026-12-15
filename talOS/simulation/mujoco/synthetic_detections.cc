@@ -70,29 +70,48 @@ std::optional<double> ReadOptionalTomlNumber(const toml::table* table,
 VisionCamera ParseVisionCameraConfig(const config::RobotConfig& config,
                                      const std::string& cam_name) {
   const toml::table* sub = config.GetSubsystemTable(cam_name);
-  if (sub == nullptr) {
-    throw std::invalid_argument("[simulation.mujoco.vision] cameras names '" +
-                                cam_name +
-                                "', which is not declared under [subsystems]");
+  const toml::table* cam_tbl = nullptr;
+  const toml::table* mount_tbl = nullptr;
+  std::string table_prefix;
+  std::string cam_section;
+  if (sub != nullptr) {
+    cam_tbl = (*sub)["camera"].as_table();
+    mount_tbl = (*sub)["mount"].as_table();
+    table_prefix = "[subsystems." + cam_name + "]";
+    cam_section = "[subsystems." + cam_name + ".camera] ";
+  } else {
+    const toml::table* vision_cams =
+        config.GetSubsystemTable("vision", "cameras");
+    const toml::table* entry =
+        vision_cams != nullptr ? (*vision_cams)[cam_name].as_table() : nullptr;
+    if (entry == nullptr) {
+      throw std::invalid_argument(
+          "[simulation.mujoco.vision] cameras names '" + cam_name +
+          "', which is not declared under [subsystems] or "
+          "[subsystems.vision.cameras]");
+    }
+    cam_tbl = entry;
+    table_prefix = "[subsystems.vision.cameras." + cam_name + "]";
+    cam_section = table_prefix + " ";
   }
-  const toml::table* cam_tbl = (*sub)["camera"].as_table();
-  const toml::table* mount_tbl = (*sub)["mount"].as_table();
   const auto require_mount = [&](const char* leaf) -> double {
-    const std::string cam_where =
-        "[subsystems." + cam_name + ".camera] " + leaf;
+    const std::string cam_where = cam_section + leaf;
     const std::string mount_where =
         "[subsystems." + cam_name + ".mount] " + leaf;
     const auto cam_val = ReadOptionalTomlNumber(cam_tbl, leaf, cam_where);
     const auto mount_val = ReadOptionalTomlNumber(mount_tbl, leaf, mount_where);
     if (cam_val.has_value()) return *cam_val;
     if (mount_val.has_value()) return *mount_val;
-    throw std::invalid_argument(
-        "[simulation.mujoco.vision] cameras: [subsystems." + cam_name +
-        "] is missing camera." + leaf + " (or mount." + leaf + ")");
+    if (sub != nullptr) {
+      throw std::invalid_argument(
+          "[simulation.mujoco.vision] cameras: [subsystems." + cam_name +
+          "] is missing camera." + leaf + " (or mount." + leaf + ")");
+    }
+    throw std::invalid_argument("[simulation.mujoco.vision] cameras: " +
+                                table_prefix + " is missing " + leaf);
   };
   const auto opt_param = [&](const char* leaf) -> std::optional<double> {
-    const std::string cam_where =
-        "[subsystems." + cam_name + ".camera] " + leaf;
+    const std::string cam_where = cam_section + leaf;
     const std::string mount_where =
         "[subsystems." + cam_name + ".mount] " + leaf;
     const auto cam_val = ReadOptionalTomlNumber(cam_tbl, leaf, cam_where);
@@ -110,33 +129,28 @@ VisionCamera ParseVisionCameraConfig(const config::RobotConfig& config,
 
   const auto max_range = opt_param("max_range_m");
   if (max_range.has_value() && !(*max_range > 0.0)) {
-    throw std::invalid_argument("[subsystems." + cam_name +
-                                "] max_range_m must be positive");
+    throw std::invalid_argument(table_prefix + " max_range_m must be positive");
   }
   cam.max_range_m = max_range.value_or(kDefaultCameraMaxRangeM);
 
   const auto width_opt = opt_param("width");
   if (width_opt.has_value() && !(*width_opt > 0.0)) {
-    throw std::invalid_argument("[subsystems." + cam_name +
-                                "] width must be positive");
+    throw std::invalid_argument(table_prefix + " width must be positive");
   }
   const auto height_opt = opt_param("height");
   if (height_opt.has_value() && !(*height_opt > 0.0)) {
-    throw std::invalid_argument("[subsystems." + cam_name +
-                                "] height must be positive");
+    throw std::invalid_argument(table_prefix + " height must be positive");
   }
   cam.width_px = width_opt.value_or(kDefaultCameraWidthPx);
   cam.height_px = height_opt.value_or(kDefaultCameraHeightPx);
 
   const auto cx_opt = opt_param("cx");
   if (cx_opt.has_value() && !(*cx_opt >= 0.0 && *cx_opt <= cam.width_px)) {
-    throw std::invalid_argument("[subsystems." + cam_name +
-                                "] cx must be in [0, width]");
+    throw std::invalid_argument(table_prefix + " cx must be in [0, width]");
   }
   const auto cy_opt = opt_param("cy");
   if (cy_opt.has_value() && !(*cy_opt >= 0.0 && *cy_opt <= cam.height_px)) {
-    throw std::invalid_argument("[subsystems." + cam_name +
-                                "] cy must be in [0, height]");
+    throw std::invalid_argument(table_prefix + " cy must be in [0, height]");
   }
   cam.cx_px = cx_opt.value_or(0.5 * cam.width_px);
   cam.cy_px = cy_opt.value_or(0.5 * cam.height_px);
@@ -146,18 +160,16 @@ VisionCamera ParseVisionCameraConfig(const config::RobotConfig& config,
   const auto fx_opt = opt_param("fx");
   const auto fy_opt = opt_param("fy");
   if (fx_opt.has_value() && !(*fx_opt > 0.0)) {
-    throw std::invalid_argument("[subsystems." + cam_name +
-                                "] fx must be positive");
+    throw std::invalid_argument(table_prefix + " fx must be positive");
   }
   if (fy_opt.has_value() && !(*fy_opt > 0.0)) {
-    throw std::invalid_argument("[subsystems." + cam_name +
-                                "] fy must be positive");
+    throw std::invalid_argument(table_prefix + " fy must be positive");
   }
   constexpr double kMinFovRad = 0.01;
   if (hfov_opt.has_value()) {
     if (!(*hfov_opt > 0.0 && *hfov_opt < std::numbers::pi)) {
-      throw std::invalid_argument("[subsystems." + cam_name +
-                                  "] hfov_rad must be in (0, pi)");
+      throw std::invalid_argument(table_prefix +
+                                  " hfov_rad must be in (0, pi)");
     }
     cam.hfov_rad = *hfov_opt;
   } else if (fx_opt.has_value()) {
@@ -168,8 +180,8 @@ VisionCamera ParseVisionCameraConfig(const config::RobotConfig& config,
   }
   if (vfov_opt.has_value()) {
     if (!(*vfov_opt > 0.0 && *vfov_opt < std::numbers::pi)) {
-      throw std::invalid_argument("[subsystems." + cam_name +
-                                  "] vfov_rad must be in (0, pi)");
+      throw std::invalid_argument(table_prefix +
+                                  " vfov_rad must be in (0, pi)");
     }
     cam.vfov_rad = *vfov_opt;
   } else if (fy_opt.has_value()) {

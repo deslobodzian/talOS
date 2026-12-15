@@ -165,6 +165,63 @@ TEST(WorldTrackerNodeConfigTest, RejectsMissingCameraSubsystem) {
   EXPECT_THROW(sim.add<WorldTrackerNode>("world"), std::invalid_argument);
 }
 
+// REQ-CONTRACT-25: camera_subsystem reads per-camera extrinsics from
+// [subsystems.<camera_subsystem>.cameras.<cam>] and defaults detection_topics
+// to /<camera_subsystem>/event/detections.
+TEST(WorldTrackerNodeConfigTest, ReadsConsolidatedVisionCameraSubsystem) {
+  constexpr const char* kConsolidatedToml = R"(
+[robot]
+name = "world_tracker_vision_test"
+period_us = 20000
+command_timeout_us = 100000
+
+[field]
+length_m = 16.0
+width_m = 8.0
+
+[subsystems.vision.cameras.front_left]
+x_m = 0.25
+y_m = 0.0
+z_m = 0.60
+roll_rad = 0.0
+pitch_rad = 0.20
+yaw_rad = 0.0
+hfov_rad = 1.2
+vfov_rad = 0.8
+max_range_m = 10.0
+
+[subsystems.world]
+period_us = 20000
+camera_subsystem = "vision"
+cameras = ["front_left"]
+confirm_hits = 2
+pose_timeout_us = 150000
+vision_timeout_us = 200000
+)";
+  Sim sim = Sim::FromToml(kConsolidatedToml);
+  (void)sim.add<WorldTrackerNode>("world");
+  sim.step(20ms);
+
+  const std::uint32_t cam_id = CameraIdFromName("front_left");
+  for (std::uint32_t i = 0; i < 2; ++i) {
+    const std::uint64_t t = static_cast<std::uint64_t>(sim.now().nanos());
+    sim.publish("/ego_pose3d/state",
+                world::Pose3d(t, 2.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                              0.0, 0.0, 0.0, true, true, true));
+    sim.publish("/vision/event/detections", MakeCenterPieceFrame(t, cam_id, i));
+    sim.step(20ms);
+  }
+
+  const auto state =
+      sim.latest<world::WorldState>(::world_tracker::topics::kState);
+  ASSERT_TRUE(state.has_value());
+  EXPECT_TRUE(state->valid());
+  ASSERT_EQ(state->object_count(), 1u);
+  const world::WorldObject& obj = *state->objects()->Get(0);
+  EXPECT_NEAR(obj.x_m(), 2.25 + (0.60 - 0.075) / std::tan(0.20), 0.1);
+  EXPECT_NEAR(obj.y_m(), 3.0, 0.05);
+}
+
 // REQ-RT-06: steady-state update() and callbacks perform zero heap allocations.
 TEST_F(WorldTrackerNodeTest, UpdateDoesNotAllocate) {
   if (const auto why = AllocationProbe::Unsupported(); !why.empty()) {

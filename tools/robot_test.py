@@ -1172,6 +1172,7 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
         buf = io.StringIO()
         with mock.patch.object(robot_workspace.subprocess, "run", side_effect=fake_run), \
              mock.patch.object(robot_ops.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(robot_ops, "_detect_tailscale_ipv4", return_value=None), \
              mock.patch.object(sys, "stdout", buf):
             rc = robot_main.main(["--repo", repo, "sim", "--duration-s", "10"])
         self.assertEqual(rc, 0)
@@ -1181,11 +1182,13 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
         ])
         self.assertIn("http://localhost:5800", buf.getvalue())
         self.assertIn("/drive", buf.getvalue())
+        self.assertNotIn("http://localhost:5806", buf.getvalue())
 
         # 2. `sim --no-studio`: skips //studio:web_dist but still starts studio bridge.
         calls.clear()
         with mock.patch.object(robot_workspace.subprocess, "run", side_effect=fake_run), \
              mock.patch.object(robot_ops.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(robot_ops, "_detect_tailscale_ipv4", return_value=None), \
              mock.patch.object(sys, "stdout", io.StringIO()):
             rc = robot_main.main(["--repo", repo, "sim", "--no-studio", "--", "--physics"])
         self.assertEqual(rc, 0)
@@ -1257,69 +1260,64 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
         self.assertEqual(rc, 1)
         self.assertEqual(calls, [])
 
-    # REQ-OPS-56: ./robot sim auto-launches companion Theia vision_server + pose_bridge
-    # when present, copies sim_config.json to a temp file, cleans up on exit, and honors --no-vision.
-    def test_sim_theia_companion_lifecycle_and_no_vision(self):
+    # REQ-OPS-56: ./robot sim builds vision/web/dist when present, prints localhost
+    # + Tailscale URLs for Studio and Theia, and fails soft when tailscale is unavailable.
+    def test_sim_theia_web_build_and_tailscale_urls(self):
         repo, _root = self._make_repo(layout="siblings")
         repo_abs = os.path.realpath(repo)
-        write_tree(repo_abs, {
-            "vision/server/BUILD.bazel": "# stub\n",
-            "vision/web/package.json": '{"name": "theia-web"}\n',
-            "vision/web/dist/index.html": "<html>theia</html>\n",
-            "tools/theia_sim/BUILD": "# stub\n",
-            "tools/theia_sim/sim_config.json": json.dumps({"cameras": [{"device_key": "u1"}, {"device_key": "u2"}]}),
-            "main_processor/configuration/mujoco/2026-rebuilt-welded.json": '{"tags": []}\n',
-            "bazel-bin/sim": "#!/bin/sh\nexit 0\n",
-            "bazel-bin/tools/theia_sim/pose_bridge": "#!/bin/sh\nexit 0\n",
-            "bazel-bin/external/vision+/server/vision_server": "#!/bin/sh\nexit 0\n",
-        })
-        run_calls, popen_cmds, stopped = [], [], []
+        web_dir = os.path.join(repo_abs, "vision", "web")
+        write_tree(repo_abs, {"vision/web/package.json": '{"name": "theia-web"}\n'})
+        run_calls = []
 
-        class FakeProc:
-            def __init__(self, cmd):
-                self.cmd, self._rc = list(cmd), None
-            def poll(self): return self._rc
-            def send_signal(self, sig):
-                stopped.append((self.cmd[0], sig))
-                self._rc = 0
-            def wait(self, timeout=None): return 0
-
-        fake_run = lambda cmd, cwd=None, env=None, **_kw: (
-            run_calls.append((list(cmd), os.path.realpath(cwd) if cwd else None, env)),
-            subprocess.CompletedProcess(cmd, 0),
-        )[1]
-        fake_popen = lambda cmd, cwd=None, **_kw: (popen_cmds.append(list(cmd)), FakeProc(cmd))[1]
+        def fake_run(cmd, cwd=None, **_kw):
+            run_calls.append((list(cmd), os.path.realpath(cwd) if cwd else None))
+            return subprocess.CompletedProcess(cmd, 0)
 
         buf = io.StringIO()
         with mock.patch.object(robot_ops.subprocess, "run", side_effect=fake_run), \
-             mock.patch.object(robot_ops.subprocess, "Popen", side_effect=fake_popen), \
-             mock.patch.object(robot_ops, "_wait_tcp_ready", return_value=None), \
+             mock.patch.object(robot_ops.shutil, "which", return_value="/usr/bin/pnpm"), \
+             mock.patch.object(robot_ops, "_detect_tailscale_ipv4", return_value="100.105.58.37"), \
              mock.patch.object(sys, "stdout", buf):
             rc = robot_main.main(["--repo", repo, "sim", "--no-studio", "--duration-s", "3"])
         self.assertEqual(rc, 0)
-        self.assertEqual(run_calls[0][:2], (
-            ["bazel", "build", "//:sim", "@vision//server:vision_server", "//tools/theia_sim:pose_bridge"], repo_abs))
-        self.assertEqual(run_calls[1][0], [os.path.join(repo_abs, "bazel-bin", "sim"), "--start-studio-bridge", "--duration-s", "3"])
-        self.assertEqual(run_calls[1][2]["BUILD_WORKSPACE_DIRECTORY"], repo_abs)
-        bridge_cmd, vision_cmd = popen_cmds
-        self.assertEqual(bridge_cmd[0], os.path.join(repo_abs, "bazel-bin", "tools", "theia_sim", "pose_bridge"))
-        self.assertEqual(vision_cmd[vision_cmd.index("--demo-cameras") + 1], "2")
-        self.assertEqual(vision_cmd[vision_cmd.index("--layout") + 1],
-                         os.path.join(repo_abs, "main_processor", "configuration", "mujoco", "2026-rebuilt-welded.json"))
-        cfg_passed = vision_cmd[vision_cmd.index("--config") + 1]
-        self.assertNotEqual(cfg_passed, os.path.join(repo_abs, "tools", "theia_sim", "sim_config.json"))
-        self.assertFalse(os.path.exists(cfg_passed))
-        self.assertEqual(len(stopped), 2)
-        self.assertIn("http://localhost:5806", buf.getvalue())
+        self.assertEqual(run_calls, [
+            (["/usr/bin/pnpm", "install", "--frozen-lockfile"], web_dir),
+            (["/usr/bin/pnpm", "build"], web_dir),
+            (["bazel", "run", "//:sim", "--", "--start-studio-bridge", "--duration-s", "3"], repo_abs),
+        ])
+        out = buf.getvalue()
+        for url in (
+            "http://localhost:5800",
+            "http://100.105.58.37:5800",
+            "http://100.105.58.37:5800/drive",
+            "http://localhost:5806",
+            "http://100.105.58.37:5806",
+        ):
+            self.assertIn(url, out)
 
-        run_calls.clear(); popen_cmds.clear()
+        # Headless skips vision/web build and prints no Studio/Theia URLs.
+        run_calls.clear()
+        buf_hd = io.StringIO()
         with mock.patch.object(robot_ops.subprocess, "run", side_effect=fake_run), \
-             mock.patch.object(robot_ops.subprocess, "Popen", side_effect=fake_popen), \
-             mock.patch.object(sys, "stdout", io.StringIO()):
-            rc_nv = robot_main.main(["--repo", repo, "sim", "--no-studio", "--no-vision", "--duration-s", "2"])
-        self.assertEqual(rc_nv, 0)
-        self.assertEqual(popen_cmds, [])
-        self.assertEqual([c[:2] for c in run_calls], [(["bazel", "run", "//:sim", "--", "--start-studio-bridge", "--duration-s", "2"], repo_abs)])
+             mock.patch.object(robot_ops, "_detect_tailscale_ipv4", return_value="100.105.58.37"), \
+             mock.patch.object(sys, "stdout", buf_hd):
+            rc_hd = robot_main.main(["--repo", repo, "sim", "--headless", "--duration-s", "2"])
+        self.assertEqual(rc_hd, 0)
+        self.assertEqual(run_calls, [(["bazel", "run", "//:sim", "--", "--duration-s", "2"], repo_abs)])
+        self.assertNotIn("5806", buf_hd.getvalue())
+
+        # _detect_tailscale_ipv4 parses valid IPv4 and fails soft on errors/timeouts/garbage.
+        with mock.patch.object(robot_ops.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="100.105.58.37\n")):
+            self.assertEqual(robot_ops._detect_tailscale_ipv4(), "100.105.58.37")
+        for exc_or_res in (
+            FileNotFoundError("no tailscale"),
+            subprocess.TimeoutExpired(["tailscale"], 1.0),
+            subprocess.CompletedProcess([], 1, stdout=""),
+            subprocess.CompletedProcess([], 0, stdout="not-an-ip\n"),
+        ):
+            kw = {"side_effect": exc_or_res} if isinstance(exc_or_res, BaseException) else {"return_value": exc_or_res}
+            with mock.patch.object(robot_ops.subprocess, "run", **kw):
+                self.assertIsNone(robot_ops._detect_tailscale_ipv4())
 
     # REQ-OPS-56: ./robot controls renders multi-subsystem controls grouped by port,
     # resolves symbolic Xbox names, distinguishes modifier chords, and parses via
