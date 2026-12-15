@@ -36,7 +36,9 @@
 #include "talOS/simulation/mujoco/game.h"
 #include "talOS/simulation/mujoco/plant.h"
 #include "talOS/simulation/mujoco/scripted_shooter.h"
+#include "talOS/simulation/mujoco/synthetic_detections.h"
 #include "talOS/simulation/mujoco/world_rules.h"
+#include "world/world_generated.h"
 
 namespace talos::simulation::mujoco {
 
@@ -158,9 +160,9 @@ class MujocoGatewayExtension final : public GatewayExtension {
   // and frustum culling, evaluates 5-ray CPU occlusion per surviving tag, and
   // writes /sim/state/vision.
   void AfterTick(uint64_t now_us) override;
-  // /sim/state/match, /sim/telemetry/pieces, /sim/state/wheels, and
-  // /sim/state/vision, whatever the config, so --describe's probe and the run
-  // declare the same endpoints.
+  // /sim/state/match, /sim/telemetry/pieces, /sim/state/wheels,
+  // /sim/state/vision, and /sim/event/detections, whatever the config, so
+  // --describe's probe and the run declare the same endpoints.
   event::Manifest Topics() const override;
   // /sim/telemetry/pieces's ring: hardware::sim::kPiecesSlots; all others 0
   // (MAX_SLOTS).
@@ -183,27 +185,19 @@ class MujocoGatewayExtension final : public GatewayExtension {
   const ::sim::VisionVisibility& vision_visibility() const { return vision_; }
   uint32_t vision_every_ticks() const { return vision_every_; }
   uint64_t vision_rays_cast() const { return vision_rays_cast_; }
+  bool detections_enabled() const { return detections_enabled_; }
+  uint32_t detections_every_ticks() const { return detections_every_; }
+  uint64_t detection_rays_cast() const { return detection_rays_cast_; }
+  std::size_t last_detection_frame_count() const {
+    return last_detection_frame_count_;
+  }
+  const world::ObjectDetectionFrame& last_detection_frame(
+      std::size_t index = 0) const {
+    return last_detection_frames_.at(index);
+  }
   uint64_t ticks() const { return ticks_; }
 
  private:
-  struct VisionCamera {
-    std::string name;
-    uint32_t camera_id{0};
-    std::array<double, 3> pos_m{};
-    std::array<double, 3> rpy_rad{};
-    // Camera optical axes (+X forward, +Y left, +Z up) in robot frame,
-    // precomputed from intrinsic Z-Y'-X'' Euler angles rpy_rad.
-    std::array<double, 3> fwd_robot{1.0, 0.0, 0.0};
-    std::array<double, 3> left_robot{0.0, 1.0, 0.0};
-    std::array<double, 3> up_robot{0.0, 0.0, 1.0};
-    double hfov_rad{0.0};
-    double vfov_rad{0.0};
-    double sin_half_hfov{0.0};
-    double cos_half_hfov{1.0};
-    double sin_half_vfov{0.0};
-    double cos_half_vfov{1.0};
-    double max_range_m{8.0};
-  };
   struct VisionTag {
     int id{0};
     double size_m{0.1651};
@@ -219,6 +213,7 @@ class MujocoGatewayExtension final : public GatewayExtension {
   void PublishPieces(uint64_t now_us);
   void PublishWheels(uint64_t now_us);
   void PublishVision(uint64_t now_us);
+  void PublishDetections(uint64_t now_us);
 
   Options options_;
   hardware::sim::PlantPerturbations perturbations_{};
@@ -244,6 +239,19 @@ class MujocoGatewayExtension final : public GatewayExtension {
   std::optional<ipc::Publisher<::sim::VisionVisibility>> vision_publisher_;
   ::sim::VisionVisibility vision_{};
   TopicCount vision_count_;
+  bool detections_enabled_{false};
+  uint32_t detections_every_{1};
+  uint64_t detection_rays_cast_{0};
+  SyntheticDetectionConfig detection_cfg_{};
+  std::vector<SyntheticTarget> detection_targets_;
+  std::vector<DetectionCandidate> detection_candidates_;
+  std::optional<ipc::Publisher<world::ObjectDetectionFrame>>
+      detections_publisher_;
+  std::array<world::ObjectDetectionFrame, kMaxVisionCameras>
+      last_detection_frames_{};
+  std::array<uint32_t, kMaxVisionCameras> detection_sequences_{};
+  std::size_t last_detection_frame_count_{0};
+  TopicCount detections_count_{};
   uint32_t pieces_every_{1};
   uint32_t vision_every_{1};
   uint64_t vision_rays_cast_{0};

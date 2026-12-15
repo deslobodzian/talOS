@@ -80,12 +80,60 @@ struct SimulationStartPose {
   bool operator==(const SimulationStartPose&) const = default;
 };
 
+// Semantic robot alliance class for synthetic vision targets in
+// `[simulation.mujoco.vision].robot_bodies`.
+enum class SimulationVisionRobotClass : std::uint8_t {
+  kBlue = 0,
+  kRed = 1,
+};
+
+// Optional simulated robot body tracked by the MuJoCo synthetic detector.
+struct SimulationVisionRobotBody {
+  static constexpr double kDefaultRadiusM = 0.45;
+  static constexpr std::uint32_t kDefaultId = 1;
+
+  std::string body;
+  SimulationVisionRobotClass object_class{SimulationVisionRobotClass::kBlue};
+  double radius_m{kDefaultRadiusM};
+  std::uint32_t id{kDefaultId};
+
+  bool operator==(const SimulationVisionRobotBody&) const = default;
+};
+
+// Optional static or articulated field objective site tracked by the MuJoCo
+// synthetic detector.
+struct SimulationVisionObjectiveSite {
+  static constexpr double kDefaultRadiusM = 0.45;
+  static constexpr std::uint32_t kDefaultId = 1;
+
+  std::string site;
+  double radius_m{kDefaultRadiusM};
+  std::uint32_t id{kDefaultId};
+
+  bool operator==(const SimulationVisionObjectiveSite&) const = default;
+};
+
 // Optional `[simulation.mujoco.vision]`: deterministic AprilTag visibility
-// evaluation against a field layout JSON file and configured camera subsystems.
+// evaluation against a field layout JSON file and configured camera subsystems,
+// plus opt-in synthetic 2D/monocular object detections on
+// `/sim/event/detections`.
 struct SimulationMujocoVisionConfig {
+  static constexpr double kDefaultTagSizeM = 0.1651;
+  static constexpr double kDefaultPixelNoiseStdPx = 1.5;
+  static constexpr double kDefaultDepthNoiseStdM = 0.05;
+  static constexpr double kDefaultDropoutProb = 0.02;
+
   std::string field_layout;  // resolved relative .json path
-  double tag_size_m{0.1651};
+  double tag_size_m{kDefaultTagSizeM};
   std::vector<std::string> cameras;  // subsystem names
+  bool publish_detections{false};
+  std::optional<double> detection_hz;
+  bool simulate_monocular_depth{false};
+  double pixel_noise_std_px{kDefaultPixelNoiseStdPx};
+  double depth_noise_std_m{kDefaultDepthNoiseStdM};
+  double dropout_prob{kDefaultDropoutProb};
+  std::vector<SimulationVisionRobotBody> robot_bodies;
+  std::vector<SimulationVisionObjectiveSite> objective_sites;
 
   bool operator==(const SimulationMujocoVisionConfig&) const = default;
 };

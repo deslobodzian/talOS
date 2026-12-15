@@ -1106,6 +1106,7 @@ tag_size_m = 0.2
            std::string("[simulation.mujoco.vision]\n") +
                "field_layout = \"vision/missing.json\"\n",
            valid_layout + "unknown = 1\n",
+           valid_layout + "detection_topic = \"/sim/event/other\"\n",
            valid_layout + "tag_size_m = 0.0\n",
            valid_layout + "tag_size_m = -0.1\n",
            valid_layout + "tag_size_m = nan\n",
@@ -1114,6 +1115,56 @@ tag_size_m = 0.2
            valid_layout + "cameras = [\"Bad-Camera\"]\n",
            valid_layout + "cameras = [\"sim\"]\n",
            valid_layout + "cameras = [\"front_camera\", \"front_camera\"]\n",
+           valid_layout + "publish_detections = \"true\"\n",
+           valid_layout + "simulate_monocular_depth = 1\n",
+           valid_layout + "detection_hz = 0.0\n",
+           valid_layout + "detection_hz = -10.0\n",
+           valid_layout + "detection_hz = nan\n",
+           valid_layout + "detection_hz = inf\n",
+           valid_layout + "pixel_noise_std_px = -0.1\n",
+           valid_layout + "pixel_noise_std_px = nan\n",
+           valid_layout + "depth_noise_std_m = -0.01\n",
+           valid_layout + "depth_noise_std_m = inf\n",
+           valid_layout + "dropout_prob = -0.01\n",
+           valid_layout + "dropout_prob = 1.0\n",
+           valid_layout + "dropout_prob = nan\n",
+           valid_layout + "robot_bodies = {}\n",
+           valid_layout + "robot_bodies = [1]\n",
+           valid_layout + "robot_bodies = [{ class = \"robot_red\" }]\n",
+           valid_layout +
+               "robot_bodies = [{ body = \"\", class = \"robot_red\" }]\n",
+           valid_layout + "robot_bodies = [{ body = \"opp\" }]\n",
+           valid_layout +
+               "robot_bodies = [{ body = \"opp\", class = \"green\" }]\n",
+           valid_layout +
+               "robot_bodies = [{ body = \"opp\", class = \"robot_red\", "
+               "radius_m = 0.0 }]\n",
+           valid_layout +
+               "robot_bodies = [{ body = \"opp\", class = \"robot_red\", "
+               "radius_m = nan }]\n",
+           valid_layout +
+               "robot_bodies = [{ body = \"opp\", class = \"robot_red\", "
+               "id = -1 }]\n",
+           valid_layout +
+               "robot_bodies = [{ body = \"opp\", class = \"robot_red\", "
+               "extra = 1 }]\n",
+           valid_layout +
+               "robot_bodies = [{ body = \"opp\", class = \"robot_blue\" }, "
+               "{ body = \"opp\", class = \"robot_red\" }]\n",
+           valid_layout + "objective_sites = {}\n",
+           valid_layout + "objective_sites = [\"goal\"]\n",
+           valid_layout + "objective_sites = [{ radius_m = 0.4 }]\n",
+           valid_layout + "objective_sites = [{ site = \"\" }]\n",
+           valid_layout +
+               "objective_sites = [{ site = \"goal\", radius_m = -0.2 }]\n",
+           valid_layout +
+               "objective_sites = [{ site = \"goal\", radius_m = inf }]\n",
+           valid_layout +
+               "objective_sites = [{ site = \"goal\", id = 4294967296 }]\n",
+           valid_layout +
+               "objective_sites = [{ site = \"goal\", extra = true }]\n",
+           valid_layout +
+               "objective_sites = [{ site = \"goal\" }, { site = \"goal\" }]\n",
        }) {
     SCOPED_TRACE(bad_vision);
     Write("bad.toml",
@@ -1122,6 +1173,108 @@ tag_size_m = 0.2
     EXPECT_THROW(static_cast<void>(ParseFile("bad.toml")),
                  std::invalid_argument);
   }
+}
+
+// REQ-DEV-54: [simulation.mujoco.vision] synthetic detection keys default
+// safely when omitted, parse robot_bodies and objective_sites with bounds
+// checks, merge across include overlays, and stay off the hardware wire.
+TEST_F(ManifestTest,
+       SimulationMujocoVisionSyntheticDetectionOptionsParseAndMerge) {
+  std::filesystem::create_directories(dir_ / "models");
+  std::filesystem::create_directories(dir_ / "vision");
+  Write("models/robot.xml", "<mujoco/>");
+  Write("vision/field_tags.json", "{\"tags\":[]}");
+
+  Write("plain.toml", R"(
+[simulation.mujoco]
+robot_model = "models/robot.xml"
+
+[simulation.mujoco.vision]
+field_layout = "vision/field_tags.json"
+
+[subsystems.arm.motors.m]
+can_id = 1
+)");
+  const RobotConfig plain = ParseFile("plain.toml");
+  ASSERT_TRUE(plain.simulation.mujoco.has_value());
+  ASSERT_TRUE(plain.simulation.mujoco->vision.has_value());
+  const auto& pv = *plain.simulation.mujoco->vision;
+  EXPECT_FALSE(pv.publish_detections);
+  EXPECT_EQ(pv.detection_hz, std::nullopt);
+  EXPECT_FALSE(pv.simulate_monocular_depth);
+  EXPECT_DOUBLE_EQ(pv.pixel_noise_std_px, 1.5);
+  EXPECT_DOUBLE_EQ(pv.depth_noise_std_m, 0.05);
+  EXPECT_DOUBLE_EQ(pv.dropout_prob, 0.02);
+  EXPECT_TRUE(pv.robot_bodies.empty());
+  EXPECT_TRUE(pv.objective_sites.empty());
+
+  Write("base.toml", R"(
+[simulation.mujoco]
+robot_model = "models/robot.xml"
+
+[simulation.mujoco.vision]
+field_layout = "vision/field_tags.json"
+cameras = ["front_camera"]
+publish_detections = true
+detection_hz = 30.0
+simulate_monocular_depth = true
+pixel_noise_std_px = 0.75
+depth_noise_std_m = 0.02
+dropout_prob = 0.0
+robot_bodies = [
+  { body = "ally_bot", class = "robot_blue", radius_m = 0.42, id = 2 },
+  { body = "opp_bot", class = "robot_red" }
+]
+objective_sites = [
+  { site = "blue_goal", radius_m = 0.5, id = 7 },
+  { site = "red_goal" }
+]
+
+[subsystems.arm.motors.m]
+can_id = 1
+)");
+  const RobotConfig base = ParseFile("base.toml");
+  ExpectOffWire(base, plain);
+  ASSERT_TRUE(base.simulation.mujoco.has_value());
+  ASSERT_TRUE(base.simulation.mujoco->vision.has_value());
+  const auto& bv = *base.simulation.mujoco->vision;
+  EXPECT_TRUE(bv.publish_detections);
+  ASSERT_TRUE(bv.detection_hz.has_value());
+  EXPECT_DOUBLE_EQ(*bv.detection_hz, 30.0);
+  EXPECT_TRUE(bv.simulate_monocular_depth);
+  EXPECT_DOUBLE_EQ(bv.pixel_noise_std_px, 0.75);
+  EXPECT_DOUBLE_EQ(bv.depth_noise_std_m, 0.02);
+  EXPECT_DOUBLE_EQ(bv.dropout_prob, 0.0);
+  ASSERT_EQ(bv.robot_bodies.size(), 2u);
+  EXPECT_EQ(bv.robot_bodies[0],
+            (SimulationVisionRobotBody{
+                "ally_bot", SimulationVisionRobotClass::kBlue, 0.42, 2u}));
+  EXPECT_EQ(bv.robot_bodies[1],
+            (SimulationVisionRobotBody{
+                "opp_bot", SimulationVisionRobotClass::kRed, 0.45, 1u}));
+  ASSERT_EQ(bv.objective_sites.size(), 2u);
+  EXPECT_EQ(bv.objective_sites[0],
+            (SimulationVisionObjectiveSite{"blue_goal", 0.5, 7u}));
+  EXPECT_EQ(bv.objective_sites[1],
+            (SimulationVisionObjectiveSite{"red_goal", 0.45, 1u}));
+
+  Write("child.toml", R"(
+include = "base.toml"
+
+[simulation.mujoco.vision]
+detection_hz = 25.0
+dropout_prob = 0.05
+)");
+  const RobotConfig child = ParseFile("child.toml");
+  ASSERT_TRUE(child.simulation.mujoco.has_value());
+  ASSERT_TRUE(child.simulation.mujoco->vision.has_value());
+  const auto& cv = *child.simulation.mujoco->vision;
+  EXPECT_TRUE(cv.publish_detections);
+  ASSERT_TRUE(cv.detection_hz.has_value());
+  EXPECT_DOUBLE_EQ(*cv.detection_hz, 25.0);
+  EXPECT_DOUBLE_EQ(cv.dropout_prob, 0.05);
+  EXPECT_EQ(cv.robot_bodies, bv.robot_bodies);
+  EXPECT_EQ(cv.objective_sites, bv.objective_sites);
 }
 
 }  // namespace

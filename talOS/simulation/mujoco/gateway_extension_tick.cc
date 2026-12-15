@@ -23,6 +23,7 @@
 #include "talOS/simulation/mujoco/plant_internal.h"
 #include "talOS/simulation/mujoco/scripted_shooter.h"
 #include "talOS/simulation/plant_clock.h"
+#include "world/world_descriptor.h"
 
 namespace talos::simulation::mujoco {
 
@@ -110,6 +111,13 @@ event::Manifest MujocoGatewayExtension::Topics() const {
           .alignment = alignof(::sim::VisionVisibility),
           .schema = schema::Of<::sim::VisionVisibility>(),
       },
+      {
+          .kind = event::SourceKind::SENDER,
+          .name = std::string(kSimDetectionsTopic),
+          .message_bytes = sizeof(world::ObjectDetectionFrame),
+          .alignment = alignof(world::ObjectDetectionFrame),
+          .schema = schema::Of<world::ObjectDetectionFrame>(),
+      },
   };
 }
 
@@ -122,6 +130,7 @@ void MujocoGatewayExtension::Counts(std::span<TopicCount> out) const {
   if (out.size() > 1) out[1] = pieces_count_;
   if (out.size() > 2) out[2] = wheels_count_;
   if (out.size() > 3) out[3] = vision_count_;
+  if (out.size() > 4) out[4] = detections_count_;
 }
 
 void MujocoGatewayExtension::BeforeTick(const TickInput& tick) {
@@ -193,6 +202,9 @@ void MujocoGatewayExtension::AfterTick(uint64_t now_us) {
     if (plant_->wheel_count() > 0) PublishWheels(now_us);
   }
   if (vision_enabled_ && ticks_ % vision_every_ == 0) PublishVision(now_us);
+  if (detections_enabled_ && ticks_ % detections_every_ == 0) {
+    PublishDetections(now_us);
+  }
   ++ticks_;
   const auto& time = backend_->plant_time();
   if (time.dropped_us > reported_dropped_us_) {
@@ -398,6 +410,30 @@ void MujocoGatewayExtension::PublishVision(uint64_t now_us) {
     vision_count_.last_ns = static_cast<int64_t>(sample_time_ns);
   } else {
     ++vision_count_.dropped;
+  }
+}
+
+void MujocoGatewayExtension::PublishDetections(uint64_t now_us) {
+  constexpr uint64_t kNsPerUs = 1000;
+  const uint64_t sample_time_ns = now_us * kNsPerUs;
+  const std::size_t cam_count =
+      std::min(vision_cameras_.size(), kMaxVisionCameras);
+  last_detection_frame_count_ = cam_count;
+  for (std::size_t c = 0; c < cam_count; ++c) {
+    const uint32_t seq = ++detection_sequences_[c];
+    GenerateCameraDetections(*plant_, vision_cameras_[c], c, ticks_,
+                             sample_time_ns, seq, detection_cfg_, game_.get(),
+                             detection_targets_, detection_candidates_,
+                             detection_rays_cast_, last_detection_frames_[c]);
+    if (!detections_publisher_) continue;
+    const auto status = detections_publisher_->write(last_detection_frames_[c]);
+    if (status == WriteResult::SUCCESS) {
+      ++detections_count_.samples;
+      detections_count_.sequence = status.sequence;
+      detections_count_.last_ns = static_cast<int64_t>(sample_time_ns);
+    } else {
+      ++detections_count_.dropped;
+    }
   }
 }
 

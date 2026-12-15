@@ -11,6 +11,7 @@ import {discoverEstimators, discoverPoseTopic} from './discovery';
 import {bridgeHttpUrl} from './http';
 import type {ChannelInfo} from './types';
 import {boundedString, fail, list, nonNegInt, parsing, record} from './validate';
+import {readEgoPose3d} from './world_state';
 
 // Matches studio/bridge/main.cc kMaxSimSceneBytes and
 // studio/review/review.h kMaxSimSceneBytes (256 KiB).
@@ -370,24 +371,33 @@ export type ViewportPoses = {
   delta: {position_m: number; heading_deg: number}|null;
 };
 
+const DISTINCT_POSE_EPS_M = 1e-6;
+const DISTINCT_POSE_EPS_RAD = 1e-6;
+
 function isFinitePoseValue(pose: Pose): boolean {
   return Number.isFinite(pose.x) && Number.isFinite(pose.y) &&
       Number.isFinite(pose.z) && Number.isFinite(pose.roll) &&
       Number.isFinite(pose.pitch) && Number.isFinite(pose.yaw);
 }
 
+function isDistinctPlanarPose(a: PlanarPose, b: PlanarPose): boolean {
+  return Math.hypot(a.x - b.x, a.y - b.y) > DISTINCT_POSE_EPS_M ||
+      Math.abs(a.yaw - b.yaw) > DISTINCT_POSE_EPS_RAD;
+}
+
 // Resolves the primary 6-DoF chassis, optional 2D comparison ghost, and pose
 // delta cleanly across all configurations:
-//   - pose_topic = /sim/state/chassis + /pose_estimator/state -> primary truth (6-DoF), ghost estimate
-//   - pose_topic = /pose_estimator/state + /sim/state/chassis -> primary truth (6-DoF), ghost estimate
+//   - /sim/state/chassis (6-DoF)                              -> primary truth (6-DoF), ghost estimate
+//   - /ego_pose3d/state (6-DoF Pose3d, live or .tlog replay)  -> primary 6-DoF chassis, optional distinct ghost
 //   - pose_topic = /pose_estimator/state + 2D /sim/state      -> primary chassis (estimate), ghost truth
-//   - real robot (no sim channels)                            -> primary chassis, no ghost
+//   - real robot (no sim or Pose3d channels)                  -> primary chassis, no ghost
 export function resolveViewportPoses(
     chassisReading: {pose: Pose; stale: boolean}|null,
     snapshot: Snapshot|null|undefined,
     dictionary: readonly ChannelInfo[] = [],
     poseTopic?: string,
-    truthStale?: boolean): ViewportPoses {
+    truthStale?: boolean,
+    egoPose3dStale?: boolean): ViewportPoses {
   const validChassis = chassisReading && isFinitePoseValue(chassisReading.pose) ?
       chassisReading : null;
   const truth = simChassisPose(snapshot);
@@ -405,14 +415,57 @@ export function resolveViewportPoses(
     // Avoid duplicating identical pose as a ghost if pose_topic was already
     // `/sim/state/chassis` and no separate estimator exists.
     const distinctEstimate = est && (estimate !== null ||
-        Math.hypot(est.x - truth.pose.x, est.y - truth.pose.y) > 1e-6 ||
-        Math.abs(est.yaw - truth.pose.yaw) > 1e-6);
+        isDistinctPlanarPose(est, truth.pose));
     const ghostPose = distinctEstimate ? est : null;
     const isTruthStale = truthStale ?? (validChassis ? validChassis.stale : false);
     return {
       primary: {pose: truth.pose, stale: isTruthStale, source: 'truth'},
       ghost: ghostPose ? {pose: ghostPose, kind: 'estimate'} : null,
       delta: ghostPose ? poseError(ghostPose, truth.pose) : null
+    };
+  }
+
+  // Case A2: Decoupled 6-DoF Pose3d (/ego_pose3d/state) is present -> render
+  // 3D roll/pitch/z ahead of 2D validChassis (and even when validChassis is
+  // null) so 2D [studio] pose_topic never masks real-robot 3D tilt.
+  const egoPose = readEgoPose3d(snapshot, dictionary, poseTopic);
+  if (egoPose) {
+    const primaryPose: Pose = {
+      x: egoPose.x_m,
+      y: egoPose.y_m,
+      z: egoPose.z_m,
+      roll: egoPose.roll_rad,
+      pitch: egoPose.pitch_rad,
+      yaw: egoPose.yaw_rad
+    };
+    const normalizedTopic = poseTopic ? poseTopic.replace(/^\/+/, '').replace(/\/+$/, '') : '';
+    const topicIsEgo = normalizedTopic === `${egoPose.owner}/state` ||
+        normalizedTopic === egoPose.owner;
+    const isEgoStale = egoPose3dStale ?? (topicIsEgo && validChassis ? validChassis.stale : false);
+    if (truth && isDistinctPlanarPose(primaryPose, truth.pose)) {
+      const truthPlanar: PlanarPose = {x: truth.pose.x, y: truth.pose.y, yaw: truth.pose.yaw};
+      return {
+        primary: {pose: primaryPose, stale: isEgoStale, source: 'chassis'},
+        ghost: {pose: truthPlanar, kind: 'truth'},
+        delta: poseError(primaryPose, truthPlanar)
+      };
+    }
+    const estFromChassis = validChassis && !topicIsEgo &&
+            !(poseTopic && poseTopic.replace(/^\/+/, '').startsWith('sim/')) ?
+        {x: validChassis.pose.x, y: validChassis.pose.y, yaw: validChassis.pose.yaw} :
+        null;
+    const est = estimate ?? estFromChassis;
+    if (est && isDistinctPlanarPose(est, primaryPose)) {
+      return {
+        primary: {pose: primaryPose, stale: isEgoStale, source: 'chassis'},
+        ghost: {pose: est, kind: 'estimate'},
+        delta: poseError(est, primaryPose)
+      };
+    }
+    return {
+      primary: {pose: primaryPose, stale: isEgoStale, source: 'chassis'},
+      ghost: null,
+      delta: null
     };
   }
 

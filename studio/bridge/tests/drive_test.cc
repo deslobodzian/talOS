@@ -1240,5 +1240,184 @@ TEST(DriveSummary, HealthFlagsBitmaskEncodesAllFaultsAndOmitsWhenZero) {
   EXPECT_EQ(parsed["nodes"][14]["health_flags"], 127);
 }
 
+// REQ-SAFE-35, REQ-OPS-35: DriveMask and /drive exclude /world/state
+// (objects/*), /ego_pose3d/state, /drivetrain/state/attitude,
+// /sim/event/detections, and /vision/event/detections from the FMS radio feed
+// (forwarding at most optional alert_warning_* bools when an alerts widget is
+// configured) and stay within the 28,000 B/s radio budget.
+TEST(DriveFeed, ExcludesWorldPerceptionTopicsFromFmsRadioBudget) {
+  constexpr std::uint32_t kRadioBudgetBytesPerS = 28000;
+  constexpr std::uint32_t kWorldSlotsToSample = 32;
+
+  std::vector<ChannelDef> dict = Dictionary();
+  const std::size_t base_count = dict.size();
+  std::set<std::uint32_t> excluded_indices;
+  auto add_excluded = [&](std::string name,
+                          Talos::Telemetry::ChannelKind kind) {
+    excluded_indices.insert(static_cast<std::uint32_t>(dict.size()));
+    dict.push_back({std::move(name), "", {}, kind});
+  };
+  add_excluded("world/state/sample_time_ns",
+               Talos::Telemetry::ChannelKind_UInt);
+  add_excluded("world/state/object_count", Talos::Telemetry::ChannelKind_UInt);
+  add_excluded("world/state/valid", Talos::Telemetry::ChannelKind_Bool);
+  for (std::uint32_t i = 0; i < kWorldSlotsToSample; ++i) {
+    const std::string prefix = "world/state/objects/" + std::to_string(i) + "/";
+    add_excluded(prefix + "track_id", Talos::Telemetry::ChannelKind_UInt);
+    add_excluded(prefix + "x_m", Talos::Telemetry::ChannelKind_Double);
+    add_excluded(prefix + "y_m", Talos::Telemetry::ChannelKind_Double);
+    add_excluded(prefix + "z_m", Talos::Telemetry::ChannelKind_Double);
+  }
+  add_excluded("ego_pose3d/state/x_m", Talos::Telemetry::ChannelKind_Double);
+  add_excluded("ego_pose3d/state/roll_rad",
+               Talos::Telemetry::ChannelKind_Double);
+  add_excluded("ego_pose3d/state/pitch_rad",
+               Talos::Telemetry::ChannelKind_Double);
+  add_excluded("ego_pose3d/state/valid", Talos::Telemetry::ChannelKind_Bool);
+  add_excluded("drivetrain/state/attitude/roll_rad",
+               Talos::Telemetry::ChannelKind_Double);
+  add_excluded("drivetrain/state/attitude/pitch_rad",
+               Talos::Telemetry::ChannelKind_Double);
+  add_excluded("drivetrain/state/attitude/valid",
+               Talos::Telemetry::ChannelKind_Bool);
+  add_excluded("sim/event/detections/detection_count",
+               Talos::Telemetry::ChannelKind_UInt);
+  add_excluded("sim/event/detections/detections/0/depth_m",
+               Talos::Telemetry::ChannelKind_Double);
+  add_excluded("vision/event/detections/detection_count",
+               Talos::Telemetry::ChannelKind_UInt);
+  add_excluded("vision/event/detections/detections/0/u_center_px",
+               Talos::Telemetry::ChannelKind_Double);
+
+  const std::uint32_t pose_stale_alert_idx =
+      static_cast<std::uint32_t>(dict.size());
+  dict.push_back({"world/status/alert_warning_pose_stale",
+                  "",
+                  {},
+                  Talos::Telemetry::ChannelKind_Bool,
+                  Talos::Telemetry::AlertLevel_Warning});
+  const std::uint32_t vision_stale_alert_idx =
+      static_cast<std::uint32_t>(dict.size());
+  dict.push_back({"world/status/alert_warning_vision_stale",
+                  "",
+                  {},
+                  Talos::Telemetry::ChannelKind_Bool,
+                  Talos::Telemetry::AlertLevel_Warning});
+
+  auto build_state = [&]() {
+    TelemetryState state;
+    std::vector<std::string> pages;
+    flatbuffers::FlatBufferBuilder builder;
+    talos::telemetry::EncodeDictionaryPages(
+        builder,
+        PageHeader{kStream, 0, 1, kDictionaryId,
+                   static_cast<std::uint32_t>(dict.size())},
+        dict, [&](std::span<const std::uint8_t> page) {
+          pages.emplace_back(reinterpret_cast<const char*>(page.data()),
+                             page.size());
+        });
+    Ingest(state, pages);
+    return state;
+  };
+
+  auto push_tick = [&](TelemetryState& state, std::uint64_t sequence,
+                       double delta) {
+    std::vector<std::uint32_t> channels;
+    std::vector<std::uint64_t> values;
+    channels.reserve(dict.size());
+    values.reserve(dict.size());
+    for (std::uint32_t idx = 0; idx < dict.size(); ++idx) {
+      channels.push_back(idx);
+      if (idx == 0) {
+        values.push_back(RawFromDouble(1.0 + delta));
+      } else if (idx < base_count) {
+        values.push_back(0);
+      } else if (idx == pose_stale_alert_idx || idx == vision_stale_alert_idx) {
+        values.push_back(0);
+      } else if (dict[idx].kind == Talos::Telemetry::ChannelKind_Double) {
+        values.push_back(RawFromDouble(delta + static_cast<double>(idx)));
+      } else if (dict[idx].kind == Talos::Telemetry::ChannelKind_Bool) {
+        values.push_back(sequence % 2);
+      } else {
+        values.push_back(sequence);
+      }
+    }
+    std::vector<std::string> pages;
+    flatbuffers::FlatBufferBuilder builder;
+    const Talos::Telemetry::Pose chassis{1, 2, 0, 0, 0, 0.5};
+    ASSERT_TRUE(talos::telemetry::EncodeValuePages(
+        builder,
+        PageHeader{kStream, sequence, 1000 + sequence, kDictionaryId,
+                   static_cast<std::uint32_t>(dict.size())},
+        chassis, true, channels, values, {},
+        [&](std::span<const std::uint8_t> page,
+            const talos::telemetry::PageSpan&) {
+          pages.emplace_back(reinterpret_cast<const char*>(page.data()),
+                             page.size());
+        }));
+    Ingest(state, pages);
+  };
+
+  for (const bool alerts_widget : {false, true}) {
+    SCOPED_TRACE(alerts_widget ? "with alerts widget" : "without alerts");
+    const std::string toml =
+        "[dashboard]\nbudget_bytes_per_s = 28000\n"
+        "[[widgets]]\nkind = \"number\"\nat = [0, 0, 1, 1]\n"
+        "channel = \"drive/velocity\"\n" +
+        std::string(alerts_widget
+                        ? "[[widgets]]\nkind = \"alerts\"\nat = [1, 0, 1, 1]\n"
+                        : "");
+    const auto layout =
+        talos::telemetry::ParseDashboardLayoutString(toml, "dashboard.toml");
+    TelemetryState state = build_state();
+    push_tick(state, 1, 0.1);
+
+    DriveMask mask(talos::telemetry::DriveFeedChannels(layout));
+    const std::vector<std::uint8_t>& bits = mask.For(state);
+    ASSERT_EQ(bits.size(), dict.size());
+    for (const std::uint32_t idx : excluded_indices) {
+      EXPECT_EQ(bits[idx], 0u)
+          << "excluded channel forwarded: " << dict[idx].name;
+    }
+    EXPECT_EQ(bits[pose_stale_alert_idx], alerts_widget ? 1u : 0u);
+    EXPECT_EQ(bits[vision_stale_alert_idx], alerts_widget ? 1u : 0u);
+
+    DriveFeed feed;
+    feed.Configure(layout.update_hz);
+    Received received;
+    Pump(feed, state, bits, 0, received);
+    push_tick(state, 2, 0.2);
+    Pump(feed, state, bits, 50 * kMs, received);
+
+    const std::set<std::uint32_t> forwarded = received.channels();
+    for (const std::uint32_t idx : excluded_indices) {
+      EXPECT_EQ(forwarded.count(idx), 0u)
+          << "DriveFeed emitted excluded channel: " << dict[idx].name;
+    }
+    const std::set<std::uint32_t> expected =
+        alerts_widget ? std::set<std::uint32_t>{0, 4, 5, pose_stale_alert_idx,
+                                                vision_stale_alert_idx}
+                      : std::set<std::uint32_t>{0, 4, 5};
+    EXPECT_EQ(forwarded, expected);
+
+    std::size_t non_alert_carried = 0;
+    std::size_t alert_carried = 0;
+    for (std::size_t i = 0; i < dict.size(); ++i) {
+      if (bits[i] == 0) continue;
+      if (dict[i].alert != Talos::Telemetry::AlertLevel_None) {
+        ++alert_carried;
+      } else {
+        ++non_alert_carried;
+      }
+    }
+    const std::uint64_t worst_bytes_per_s =
+        talos::telemetry::DashboardWorstCaseBytesPerSecond(
+            layout.update_hz, non_alert_carried, alert_carried);
+    EXPECT_LE(worst_bytes_per_s, kRadioBudgetBytesPerS);
+    EXPECT_NO_THROW(talos::telemetry::CheckDashboardBudget(
+        layout, non_alert_carried, alert_carried));
+  }
+}
+
 }  // namespace
 }  // namespace studio

@@ -1,4 +1,5 @@
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
+load("@rules_python//python:defs.bzl", "py_test")
 load("//talOS/build:contract.bzl", "talos_messages")
 
 package(default_visibility = ["//visibility:public"])
@@ -29,6 +30,12 @@ talos_messages(
     },
 )
 
+talos_messages(
+    name = "world",
+    srcs = ["world.fbs"],
+    include_prefix = "world",
+)
+
 # Compile-time checks: building and running this test verifies every shared
 # message's sizeof/alignof and talos::Message contract (layout_asserts.cc).
 cc_test(
@@ -39,6 +46,23 @@ cc_test(
         ":control",
         ":geometry",
         ":tuning",
+        ":world",
         "//talOS/node",
+    ],
+)
+
+py_test(
+    name = "world_python_test",
+    size = "small",
+    srcs = ["world_python_test.py"],
+    legacy_create_init = False,
+    # ctypes loads libtalos_node.so without sanitizer runtime instrumentation.
+    tags = [
+        "no_asan",
+        "no_tsan",
+    ],
+    deps = [
+        ":world_py",
+        "//talOS/python:testing",
     ],
 )

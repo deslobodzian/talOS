@@ -262,6 +262,17 @@
   color: var(--pose3d-error);
 }
 
+.pose3d-world-pill {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.pose3d-world-pill.stale {
+  color: var(--pose3d-amber);
+  border-color: var(--pose3d-amber);
+  opacity: 0.85;
+}
+
 .pose3d-retry-btn {
   display: inline-flex;
   align-items: center;

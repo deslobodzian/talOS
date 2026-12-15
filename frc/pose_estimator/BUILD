@@ -52,6 +52,22 @@ cc_library(
     ],
 )
 
+# Decoupled 3D ego pose node library (zero-alloc update(), fuses SE(2)
+# PoseEstimate with optional ChassisAttitude and ChassisAltitude into
+# world.Pose3d). Wrap EgoPose3dNode in a thin talos_cc_node in your robot repo.
+cc_library(
+    name = "ego_pose3d_cc",
+    srcs = ["ego_pose3d_node.cc"],
+    hdrs = ["ego_pose3d_node.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//talOS/geometry",
+        "//talOS/msgs:geometry",
+        "//talOS/msgs:world",
+        "//talOS/node",
+    ],
+)
+
 cc_test(
     name = "se2_ekf_test",
     size = "small",
@@ -73,6 +89,20 @@ cc_test(
         "//talOS/devices:testing",
         "//talOS/driver_station",
         "//talOS/msgs:geometry",
+        "//talOS/node:allocation_probe",
+        "//talOS/node:testing",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "ego_pose3d_node_test",
+    size = "small",
+    srcs = ["ego_pose3d_node_test.cc"],
+    deps = [
+        ":ego_pose3d_cc",
+        "//talOS/msgs:geometry",
+        "//talOS/msgs:world",
         "//talOS/node:allocation_probe",
         "//talOS/node:testing",
         "@googletest//:gtest_main",

@@ -43,6 +43,11 @@ import {
   type VisionVisibilityState,
   type WheelContactsState
 } from '../../data/sim_scene';
+import {
+  readEgoPose3d,
+  readWorldState,
+  type WorldStateView
+} from '../../data/world_state';
 import type {PanelDefinition, PanelProps} from '../types';
 import {
   autoLoadBridgeFieldGlb,
@@ -78,6 +83,11 @@ import {
   updateCamerasVisibility,
   updateTagsVisibility
 } from './vision_overlay';
+import {
+  buildWorldObjectsGroup,
+  disposeObject3D,
+  TrackBadgePool
+} from './world_objects';
 import './pose3d.css';
 
 export type Pose3dLayers = {
@@ -85,6 +95,8 @@ export type Pose3dLayers = {
   wheels: boolean;
   ghost: boolean;
   vision: boolean;
+  world: boolean;
+  worldMeta: boolean;
 };
 
 export type Pose3dConfig = {
@@ -98,7 +110,9 @@ const defaultConfig: Pose3dConfig = {
     scene: true,
     wheels: true,
     ghost: true,
-    vision: true
+    vision: true,
+    world: true,
+    worldMeta: true
   }
 };
 
@@ -124,7 +138,9 @@ export function parsePose3dConfig(raw: unknown): Pose3dConfig {
       scene: asBool(layersRaw.scene, defaultConfig.layers.scene),
       wheels: asBool(layersRaw.wheels, defaultConfig.layers.wheels),
       ghost: asBool(layersRaw.ghost, defaultConfig.layers.ghost),
-      vision: asBool(layersRaw.vision, defaultConfig.layers.vision)
+      vision: asBool(layersRaw.vision, defaultConfig.layers.vision),
+      world: asBool(layersRaw.world, defaultConfig.layers.world),
+      worldMeta: asBool(layersRaw.worldMeta, defaultConfig.layers.worldMeta)
     }
   };
 }
@@ -408,6 +424,45 @@ function AprilTagsMesh({
   return group ? <primitive object={group}/> : null;
 }
 
+// Tracked 3D `/world/state` objects, velocities, and Canvas2D Track ID badges.
+function WorldObjectsMesh({
+  world,
+  showMeta,
+  stale
+}: {
+  world: WorldStateView;
+  showMeta: boolean;
+  stale: boolean;
+}) {
+  const {invalidate} = useThree();
+  const [group, setGroup] = useState<THREE.Group|null>(null);
+  const poolRef = useRef<TrackBadgePool|null>(null);
+
+  useEffect(() => {
+    const pool = new TrackBadgePool();
+    poolRef.current = pool;
+    return () => {
+      poolRef.current = null;
+      pool.dispose();
+    };
+  }, []);
+
+  useEffect(() => {
+    const built = buildWorldObjectsGroup(world, {
+      showMeta,
+      stale,
+      badgePool: poolRef.current ?? undefined
+    });
+    setGroup(built);
+    invalidate();
+    return () => {
+      disposeObject3D(built);
+    };
+  }, [world, showMeta, stale, invalidate]);
+
+  return group ? <primitive object={group}/> : null;
+}
+
 // The game pieces in play, one instanced unit sphere scaled by their radius.
 function GamePieces() {
   const pieces = usePieces();
@@ -496,6 +551,17 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
   const {manifest} = useManifest();
   const simScene = useSimScene();
   const simChassisStale = useChannelStale('sim/state/chassis/x_m');
+  const worldState = useMemo(
+      () => readWorldState(snapshot, dictionary),
+      [snapshot, dictionary]);
+  const egoPose = useMemo(
+      () => readEgoPose3d(snapshot, dictionary, recorded?.bounds.pose_topic),
+      [snapshot, dictionary, recorded?.bounds.pose_topic]);
+  const worldChannelStale = useChannelStale(
+      worldState.owner ? `${worldState.owner}/state/object_count` : 'world/state/object_count');
+  const egoPoseStale = useChannelStale(
+      egoPose ? `${egoPose.owner}/state/x_m` : 'ego_pose3d/state/x_m');
+  const worldIsStale = worldState.available && (!worldState.valid || worldChannelStale);
 
   // REQ-DEV-51: floor slab comes strictly from [field] in robot.toml; with no
   // [field], show only the metric grid and origin axes (plus any scene geoms).
@@ -507,9 +573,9 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
   const poses = useMemo(
       () => resolveViewportPoses(
           reading, snapshot, dictionary, recorded?.bounds.pose_topic,
-          simChassisStale),
+          simChassisStale, egoPoseStale),
       [reading, snapshot, dictionary, recorded?.bounds.pose_topic,
-       simChassisStale]);
+       simChassisStale, egoPoseStale]);
   const validReading = poses.primary;
 
   const wheels = useMemo(() => readWheelContacts(snapshot), [snapshot]);
@@ -576,6 +642,18 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
   const slipSevere = !isStale && wheels.available && maxWheelSlip >= 0.75;
   const wheelLifted = !isStale && minWheelLoadN !== null && minWheelLoadN < 5;
 
+  const worldRevision = worldState.available ?
+      `${worldState.owner}:${worldState.valid}:${worldState.pose_valid}:${worldState.sample_time_ns}:${worldChannelStale}:` +
+          worldState.objects.map(o =>
+              `${o.track_id}:${o.object_class}:${o.tracking_state}:${o.x_m}:${o.y_m}:${o.z_m}:` +
+              `${o.vx_mps}:${o.vy_mps}:${o.vz_mps}:${o.yaw_rad}:${o.radius_m}`).join(',') :
+      'no-world';
+  const egoRevision = egoPose ?
+      `${egoPose.owner}:${egoPose.x_m}:${egoPose.y_m}:${egoPose.z_m}:` +
+          `${egoPose.roll_rad}:${egoPose.pitch_rad}:${egoPose.yaw_rad}:` +
+          `${egoPose.attitude_valid}:${egoPose.altitude_valid}:${egoPoseStale}` :
+      'no-ego-pose3d';
+
   const redrawRevision = [
     validReading ?
         `${validReading.pose.x}:${validReading.pose.y}:${validReading.pose.z}:` +
@@ -588,6 +666,10 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
     config.layers.wheels,
     config.layers.ghost,
     config.layers.vision,
+    config.layers.world,
+    config.layers.worldMeta,
+    worldRevision,
+    egoRevision,
     simScene.status,
     fieldGlb.model ? `field-glb:${fieldGlb.revision}` : 'no-field-glb',
     robotGlb.model ? `robot-glb:${robotGlb.revision}` : 'no-robot-glb'
@@ -642,6 +724,22 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
             onClick={() => toggleLayer('vision')}>
           <span className="pose3d-indicator" aria-hidden="true"/>
           FOV &amp; Tags
+        </button>
+        <button
+            type="button"
+            className={`pose3d-btn pose3d-toggle${config.layers.world ? ' active' : ''}`}
+            aria-pressed={config.layers.world}
+            onClick={() => toggleLayer('world')}>
+          <span className="pose3d-indicator" aria-hidden="true"/>
+          World
+        </button>
+        <button
+            type="button"
+            className={`pose3d-btn pose3d-toggle${config.layers.worldMeta ? ' active' : ''}`}
+            aria-pressed={config.layers.worldMeta}
+            onClick={() => toggleLayer('worldMeta')}>
+          <span className="pose3d-indicator" aria-hidden="true"/>
+          IDs &amp; Vel
         </button>
       </div>
 
@@ -751,6 +849,11 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
                  <AprilTagsMesh tags={simScene.scene.tags} vision={vision}/>}
              {fieldGlb.model && <primitive object={fieldGlb.model}/>}
              <GamePieces/>
+             {config.layers.world && worldState.available &&
+                 <WorldObjectsMesh
+                     world={worldState}
+                     showMeta={config.layers.worldMeta}
+                     stale={worldIsStale}/>}
              {config.layers.ghost && poses.ghost && <group
                  position={[poses.ghost.pose.x, poses.ghost.pose.y, 0.002]}
                  rotation={[0, 0, poses.ghost.pose.yaw, 'ZYX']}>
@@ -829,6 +932,13 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
                 `—/${simScene.scene.tags.length}`}
           </span>
         </span>}
+
+        {worldState.available && <span
+            className={`pill pose3d-world-pill${worldIsStale ? ' stale' : ''}`}
+            data-tone={worldIsStale ? 'warn' : 'good'}
+            role="status">
+          World: {worldState.objects.length} tracked{worldIsStale ? ' · stale' : ''}
+        </span>}
       </div>
 
       <div className="pose3d-meta">
@@ -855,7 +965,7 @@ export const pose3dPanel: PanelDefinition<Pose3dConfig> = {
   id: 'pose3d',
   title: '3D Viewport',
   category: 'Spatial',
-  description: '6-DoF chassis pose, articulated swerve modules, field scene geometry, camera FOV frustums, and AprilTag visibility.',
+  description: '6-DoF chassis pose, articulated swerve modules, field scene geometry, camera FOV frustums, AprilTag visibility, and tracked 3D world objects.',
   defaultConfig,
   parseConfig: parsePose3dConfig,
   component: Pose3dPanel,

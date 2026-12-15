@@ -140,6 +140,16 @@ std::size_t MujocoPlant::QueryWheelContacts(
 bool MujocoPlant::IsRayClear(const double origin[3], const double target[3],
                              double backing_clearance_m,
                              int ignore_body_id) const {
+  return IsRayClearIgnoringBody(origin, target, ignore_body_id,
+                                /*target_ignore_body_id=*/-1,
+                                backing_clearance_m);
+}
+
+bool MujocoPlant::IsRayClearIgnoringBody(const double origin[3],
+                                         const double target[3],
+                                         int ego_ignore_body_id,
+                                         int target_ignore_body_id,
+                                         double backing_clearance_m) const {
   if (!model_ || !data_ || failed_ || origin == nullptr || target == nullptr) {
     return false;
   }
@@ -165,6 +175,8 @@ bool MujocoPlant::IsRayClear(const double origin[3], const double target[3],
   constexpr double kRayAdvanceEpsM = 1e-5;
   const mjModel* m = model_.get();
   const mjData* d = data_.get();
+  // Guard > 0 so static worldbody (0) is never passed as mj_ray's bodyexclude.
+  const int mj_body_exclude = ego_ignore_body_id > 0 ? ego_ignore_body_id : -1;
   double traveled_m = 0.0;
   for (int attempt = 0; attempt < kMaxIgnoredSubtreeHits; ++attempt) {
     const std::array<mjtNum, 3> pnt = {
@@ -175,12 +187,18 @@ bool MujocoPlant::IsRayClear(const double origin[3], const double target[3],
     int geomid = -1;
     const mjtNum hit =
         mj_ray(m, d, pnt.data(), unit_dir.data(), kGeomGroup.data(),
-               /*flg_static=*/1, ignore_body_id, &geomid, nullptr);
+               /*flg_static=*/1, mj_body_exclude, &geomid, nullptr);
     if (!(hit >= 0.0)) return true;
     const double total_hit_m = traveled_m + hit;
     if (!(total_hit_m < max_hit_dist_m)) return true;
-    if (geomid >= 0 && geomid < m->ngeom &&
-        IsBodyInSubtree(m, m->geom_bodyid[geomid], ignore_body_id)) {
+    const int hit_body =
+        (geomid >= 0 && geomid < m->ngeom) ? m->geom_bodyid[geomid] : -1;
+    const bool ignore_ego = ego_ignore_body_id > 0 &&
+                            IsBodyInSubtree(m, hit_body, ego_ignore_body_id);
+    const bool ignore_target =
+        target_ignore_body_id > 0 &&
+        IsBodyInSubtree(m, hit_body, target_ignore_body_id);
+    if (ignore_ego || ignore_target) {
       traveled_m = total_hit_m + kRayAdvanceEpsM;
       if (!(traveled_m < max_hit_dist_m)) return true;
       continue;

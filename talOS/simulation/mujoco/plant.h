@@ -178,6 +178,12 @@ class MujocoPlant final : public hardware::sim::ExternalPlant {
   bool IsRayClear(const double origin[3], const double target[3],
                   double backing_clearance_m = 0.02,
                   int ignore_body_id = -1) const;
+  // Target-body-aware ray occlusion query: behaves like IsRayClear while
+  // ignoring both `ego_ignore_body_id` (> 0) and `target_ignore_body_id` (> 0)
+  // subtrees. Static `worldbody` (0) is never ignored.
+  bool IsRayClearIgnoringBody(const double origin[3], const double target[3],
+                              int ego_ignore_body_id, int target_ignore_body_id,
+                              double backing_clearance_m = 0.02) const;
   // Extracts static field obstacles (`contype & 1`, non-robot, non-plane
   // primitive geoms) and robot frame/bumper/wheel/module anchors from the
   // compiled model for sim_scene.json export (REQ-DEV-56).

@@ -40,6 +40,7 @@
 #include "talOS/node/allocation_probe.h"
 #include "talOS/simulation/gateway_main.h"
 #include "talOS/simulation/mujoco/plant.h"
+#include "world/world_generated.h"
 
 namespace talos::simulation::mujoco {
 namespace {
@@ -512,15 +513,18 @@ TEST(MujocoGatewayExtension, PublishesWheelContactsAt20HzWithPerturbations) {
 
   MujocoGatewayExtension extension({.tests_only_skip_writes = true});
   const event::Manifest topics = extension.Topics();
-  ASSERT_EQ(topics.size(), 4u);
+  ASSERT_EQ(topics.size(), 5u);
   EXPECT_EQ(topics[0].name, ::sim::topics::kMatchState);
   EXPECT_EQ(topics[1].name, ::sim::topics::kPieces);
   EXPECT_EQ(topics[2].name, ::sim::topics::kWheels);
   EXPECT_EQ(topics[3].name, ::sim::topics::kVision);
+  EXPECT_EQ(topics[4].name, kSimDetectionsTopic);
+  EXPECT_EQ(topics[4].message_bytes, sizeof(world::ObjectDetectionFrame));
   EXPECT_EQ(extension.TopicSlots(0), 0u);
   EXPECT_EQ(extension.TopicSlots(1), hardware::sim::kPiecesSlots);
   EXPECT_EQ(extension.TopicSlots(2), 0u);
   EXPECT_EQ(extension.TopicSlots(3), 0u);
+  EXPECT_EQ(extension.TopicSlots(4), 0u);
 
   extension.SetPerturbations(
       {.friction_scale = 0.6, .wheel_radius_scale = 1.15});
@@ -1160,6 +1164,296 @@ cameras = ["front_cam", "angled_cam"]
   ext_zero.AfterTick(5000);
   EXPECT_EQ(ext_zero.vision_rays_cast(), 0u);
   EXPECT_EQ(ext_zero.vision_visibility().visible_tag_mask()->Get(0), 0u);
+}
+
+// REQ-DEV-54: IsRayClearIgnoringBody ignores ego and target subtrees (> 0)
+// while never ignoring static worldbody (0) or unrelated occluding bodies.
+TEST(MujocoPlant, IsRayClearIgnoringBodyGuardsWorldbodyZero) {
+  InstallMujocoProcessHandlers();
+  const std::filesystem::path dir =
+      std::filesystem::path(::testing::TempDir()) / "ray_ignore_body";
+  std::filesystem::create_directories(dir);
+  std::ofstream(dir / "robot.xml") << R"(<mujoco model="ray_robot">
+  <compiler angle="radian"/>
+  <default><geom contype="4" conaffinity="21"/></default>
+  <worldbody>
+    <body name="chassis" pos="0 0 0.5">
+      <freejoint name="root_jnt" align="false"/>
+      <geom name="chassis_box" type="box" size="0.3 0.3 0.3" mass="10"/>
+    </body>
+  </worldbody>
+</mujoco>)";
+  std::ofstream(dir / "field.xml") << R"(<mujoco model="ray_ignore_field">
+  <compiler angle="radian"/>
+  <worldbody>
+    <geom name="carpet_piece" type="plane" pos="8 4 0" size="11 7 0.1"
+          contype="8" conaffinity="0" group="0"/>
+    <geom name="carpet_robot" type="plane" pos="8 4 0" size="11 7 0.1"
+          contype="16" conaffinity="0" group="3"/>
+    <geom name="wall" type="box" pos="4.0 4.0 0.5" size="0.1 0.5 0.5"
+          contype="1" conaffinity="0"/>
+    <body name="piece_clear" pos="5.0 2.0 0.075">
+      <freejoint name="pc_jnt"/><geom type="sphere" size="0.075" mass="0.2"/>
+    </body>
+    <body name="blocker_bot" pos="4.0 6.0 0.25">
+      <geom type="box" size="0.3 0.3 0.25" mass="10"/>
+    </body>
+    <body name="target_bot" pos="6.0 6.0 0.25">
+      <geom type="box" size="0.3 0.3 0.25" mass="10"/>
+    </body>
+  </worldbody></mujoco>)";
+
+  auto plant = MakePlant(PlantModel{.field_xml = (dir / "field.xml").string(),
+                                    .robot_xml = (dir / "robot.xml").string(),
+                                    .start_x_m = 2.0,
+                                    .start_y_m = 2.0},
+                         {});
+  const mjModel* m = plant->model();
+  const int root = plant->robot_root_body();
+  const int piece_id = mj_name2id(m, mjOBJ_BODY, "piece_clear");
+  const int target_bot_id = mj_name2id(m, mjOBJ_BODY, "target_bot");
+  ASSERT_GT(piece_id, 0);
+  ASSERT_GT(target_bot_id, 0);
+
+  // Target body itself does not self-occlude when target_ignore_body_id > 0.
+  const double origin_a[3] = {2.0, 2.0, 0.5};
+  const double target_piece[3] = {5.0, 2.0, 0.075};
+  EXPECT_FALSE(plant->IsRayClear(origin_a, target_piece, 0.02, root));
+  EXPECT_TRUE(
+      plant->IsRayClearIgnoringBody(origin_a, target_piece, root, piece_id));
+
+  // Passing target_ignore_body_id = 0 must NEVER ignore worldbody walls.
+  const double origin_b[3] = {2.0, 4.0, 0.5};
+  const double behind_wall[3] = {6.0, 4.0, 0.5};
+  EXPECT_FALSE(plant->IsRayClearIgnoringBody(origin_b, behind_wall, root, 0));
+
+  // Unrelated body between camera and target still occludes.
+  const double origin_c[3] = {2.0, 6.0, 0.25};
+  const double target_bot[3] = {6.0, 6.0, 0.25};
+  EXPECT_FALSE(
+      plant->IsRayClearIgnoringBody(origin_c, target_bot, root, target_bot_id));
+}
+
+// REQ-DEV-54, REQ-RT-06: Synthetic object detector projects pieces, robots,
+// and objective sites through camera frustums with 1280x720 default
+// intrinsics, 3D occlusion, deterministic SplitMix64 noise, and zero
+// AfterTick heap allocations.
+TEST(MujocoGatewayExtension,
+     SyntheticDetectionsProjectCullOccludeAndAreZeroAlloc) {
+  InstallMujocoProcessHandlers();
+  const std::string field_xml = R"(<mujoco model="det_field">
+  <compiler angle="radian"/>
+  <worldbody>
+    <geom name="carpet_piece" type="plane" pos="8 4 0" size="11 7 0.1"
+          contype="8" conaffinity="0" group="0"/>
+    <geom name="carpet_robot" type="plane" pos="8 4 0" size="11 7 0.1"
+          contype="16" conaffinity="0" group="3"/>
+    <site name="field_centre" pos="8 4 0" size="0.05" group="4"/>
+    <geom name="pillar" type="box" pos="4.0 2.0 0.5" size="0.15 0.35 0.5"
+          contype="1" conaffinity="0"/>
+    <site name="goal_clear" pos="5.0 3.0 0.8" size="0.1" group="4"/>
+    <site name="goal_occluded" pos="6.0 2.0 0.5" size="0.1" group="4"/>
+    <body name="piece_vis" pos="4.2 2.8 0.075">
+      <freejoint name="pv_jnt"/><geom type="sphere" size="0.075" mass="0.2"/>
+    </body>
+    <body name="piece_occ" pos="5.5 2.0 0.075">
+      <freejoint name="po_jnt"/><geom type="sphere" size="0.075" mass="0.2"/>
+    </body>
+    <body name="piece_behind" pos="0.5 2.0 0.075">
+      <freejoint name="pb_jnt"/><geom type="sphere" size="0.075" mass="0.2"/>
+    </body>
+    <body name="opp_red" pos="5.5 1.2 0.25">
+      <geom type="box" size="0.35 0.35 0.25" mass="20"/>
+    </body>
+    <body name="ally_blue" pos="4.8 3.4 0.25">
+      <freejoint name="ab_jnt"/>
+      <geom type="box" size="0.35 0.35 0.25" mass="20"/>
+    </body>
+  </worldbody></mujoco>)";
+
+  const std::filesystem::path dir =
+      std::filesystem::path(::testing::TempDir()) / "ext_synth_det";
+  std::filesystem::create_directories(dir);
+  std::ofstream(dir / "swerve.xml") << ExtSwerveRobotXml();
+  std::ofstream(dir / "field.xml") << field_xml;
+  std::ofstream(dir / "tags.json") << R"({
+    "tags": [{"ID": 1, "pose": {"translation": {"x": 6.0, "y": 3.0, "z": 0.75},
+      "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}}]
+  })";
+  const std::string base_toml =
+      "[robot]\nname = \"synth_det\"\nperiod_us = 5000\n"
+      "command_timeout_us = 100000\n" +
+      SwerveMotorsToml() + R"(
+[subsystems.front_cam.camera]
+x_m = 0.25
+y_m = 0.0
+z_m = 0.75
+roll_rad = 0.0
+pitch_rad = 0.0
+yaw_rad = 0.0
+
+[simulation.mujoco]
+robot_model = "swerve.xml"
+field_model = "field.xml"
+seed = 42
+
+[simulation.mujoco.vision]
+field_layout = "tags.json"
+cameras = ["front_cam"]
+robot_bodies = [
+  { body = "ally_blue", class = "robot_blue", radius_m = 0.40, id = 3 },
+  { body = "opp_red", class = "robot_red", radius_m = 0.45, id = 7 }
+]
+)";
+  // Default publish_detections = false leaves detection publishing off.
+  {
+    std::ofstream(dir / "off.toml") << base_toml;
+    const config::RobotConfig off_cfg =
+        config::ParseRobotConfig((dir / "off.toml").string());
+    MujocoGatewayExtension ext({.tests_only_skip_writes = true});
+    hardware::sim::PhysicsOptions options{.start_x_m = 2.0, .start_y_m = 2.0};
+    hardware::sim::PhysicsSimBackend backend(options);
+    backend.SetLocalMotorTypes(off_cfg.hardware);
+    ext.Configure(off_cfg, options, backend);
+    EXPECT_FALSE(ext.detections_enabled());
+    ext.AfterTick(5000);
+    EXPECT_EQ(ext.last_detection_frame_count(), 0u);
+    EXPECT_EQ(ext.detection_rays_cast(), 0u);
+  }
+
+  // Noiseless synthetic detections verify exact projection, 1280x720 defaults,
+  // monocular depth, occlusion of both piece_occ and worldbody goal_occluded,
+  // and zero heap allocation in AfterTick.
+  const std::string det_toml = base_toml + R"(
+publish_detections = true
+detection_hz = 25.0
+simulate_monocular_depth = true
+pixel_noise_std_px = 0.0
+depth_noise_std_m = 0.0
+dropout_prob = 0.0
+objective_sites = [
+  { site = "goal_clear", radius_m = 0.35, id = 11 },
+  { site = "goal_occluded", radius_m = 0.35, id = 12 }
+]
+)";
+  std::ofstream(dir / "det.toml") << det_toml;
+  const config::RobotConfig det_cfg =
+      config::ParseRobotConfig((dir / "det.toml").string());
+  MujocoGatewayExtension ext({.tests_only_skip_writes = true});
+  hardware::sim::PhysicsOptions options{.start_x_m = 2.0, .start_y_m = 2.0};
+  hardware::sim::PhysicsSimBackend backend(options);
+  backend.SetLocalMotorTypes(det_cfg.hardware);
+  ext.Configure(det_cfg, options, backend);
+  EXPECT_TRUE(ext.detections_enabled());
+  EXPECT_EQ(ext.detections_every_ticks(), 8u);
+  ext.AfterTick(5000);  // tick 0 warmup
+
+  const bool can_probe = testing::AllocationProbe::Unsupported().empty();
+  testing::AllocationProbe probe;
+  if (can_probe) probe.start();
+  for (uint64_t t = 1; t <= 8; ++t) ext.AfterTick((t + 1) * 5000);
+  if (can_probe) {
+    EXPECT_EQ(probe.stop(), 0u) << probe.sites();
+  }
+
+  ASSERT_EQ(ext.last_detection_frame_count(), 1u);
+  const world::ObjectDetectionFrame& frame = ext.last_detection_frame(0);
+  EXPECT_TRUE(frame.valid());
+  EXPECT_EQ(frame.camera_id(), VisionCameraId("front_cam"));
+  EXPECT_EQ(frame.sample_time_ns(), 45'000'000u);
+  // Expect 4 visible targets: piece_vis, ally_blue, goal_clear, opp_red.
+  // Dropped: piece_occ (pillar), goal_occluded (pillar), piece_behind (FOV).
+  ASSERT_EQ(frame.detection_count(), 4u);
+  bool saw_piece = false;
+  bool saw_blue = false;
+  bool saw_red = false;
+  bool saw_obj = false;
+  for (flatbuffers::uoffset_t i = 0; i < frame.detection_count(); ++i) {
+    const world::ObjectDetection* d = frame.detections()->Get(i);
+    EXPECT_TRUE(d->valid());
+    EXPECT_TRUE(d->has_depth());
+    EXPECT_TRUE(d->has_bearing());
+    EXPECT_GT(d->depth_m(), 0.0F);
+    EXPECT_GT(d->depth_std_m(), 0.0F);
+    EXPECT_GE(d->u_center_px(), 0.0F);
+    EXPECT_LE(d->u_center_px(), 1280.0F);
+    EXPECT_GE(d->v_center_px(), 0.0F);
+    EXPECT_LE(d->v_center_px(), 720.0F);
+    if (d->object_class() == world::ObjectClass::GamePiece) saw_piece = true;
+    if (d->object_class() == world::ObjectClass::RobotBlue &&
+        d->class_id() == 3u) {
+      saw_blue = true;
+    }
+    if (d->object_class() == world::ObjectClass::RobotRed &&
+        d->class_id() == 7u) {
+      saw_red = true;
+    }
+    if (d->object_class() == world::ObjectClass::FieldObjective) {
+      EXPECT_EQ(d->class_id(), 11u);
+      saw_obj = true;
+      // goal_clear at (5, 3, 0.8) from cam (2.25, 2.0, 0.75) -> left (+y) &
+      // slightly up (+z) => u < 640, v < 360.
+      EXPECT_LT(d->u_center_px(), 640.0F);
+      EXPECT_LT(d->v_center_px(), 360.0F);
+    }
+  }
+  EXPECT_TRUE(saw_piece);
+  EXPECT_TRUE(saw_blue);
+  EXPECT_TRUE(saw_red);
+  EXPECT_TRUE(saw_obj);
+
+  // Identical seed produces identical noisy detections; different seed differs.
+  std::ofstream(dir / "noisy.toml") << base_toml + R"(
+publish_detections = true
+simulate_monocular_depth = true
+pixel_noise_std_px = 2.0
+depth_noise_std_m = 0.08
+dropout_prob = 0.0
+objective_sites = [{ site = "goal_clear", radius_m = 0.35, id = 11 }]
+)";
+  const config::RobotConfig noisy_a =
+      config::ParseRobotConfig((dir / "noisy.toml").string());
+  config::RobotConfig noisy_b = noisy_a;
+  config::RobotConfig noisy_c = noisy_a;
+  noisy_c.simulation.mujoco->seed = 99;
+  const auto run_once = [&](const config::RobotConfig& c) {
+    MujocoGatewayExtension e({.tests_only_skip_writes = true});
+    hardware::sim::PhysicsSimBackend b(options);
+    b.SetLocalMotorTypes(c.hardware);
+    e.Configure(c, options, b);
+    e.AfterTick(5000);
+    return e.last_detection_frame(0);
+  };
+  const world::ObjectDetectionFrame fa = run_once(noisy_a);
+  const world::ObjectDetectionFrame fb = run_once(noisy_b);
+  const world::ObjectDetectionFrame fc = run_once(noisy_c);
+  ASSERT_EQ(fa.detection_count(), fb.detection_count());
+  ASSERT_GT(fa.detection_count(), 0u);
+  EXPECT_EQ(fa.detections()->Get(0)->u_center_px(),
+            fb.detections()->Get(0)->u_center_px());
+  EXPECT_EQ(fa.detections()->Get(0)->depth_m(),
+            fb.detections()->Get(0)->depth_m());
+  EXPECT_NE(fa.detections()->Get(0)->u_center_px(),
+            fc.detections()->Get(0)->u_center_px());
+
+  // Fail-closed Configure refusals for unknown body, ego body, unknown site.
+  config::RobotConfig bad_body = det_cfg;
+  bad_body.simulation.mujoco->vision->robot_bodies = {
+      {.body = "no_such_body",
+       .object_class = config::SimulationVisionRobotClass::kRed}};
+  MujocoGatewayExtension ext_bad({.tests_only_skip_writes = true});
+  EXPECT_THROW(ext_bad.Configure(bad_body, options, backend),
+               std::invalid_argument);
+  bad_body.simulation.mujoco->vision->robot_bodies = {
+      {.body = "chassis",
+       .object_class = config::SimulationVisionRobotClass::kBlue}};
+  EXPECT_THROW(ext_bad.Configure(bad_body, options, backend),
+               std::invalid_argument);
+  config::RobotConfig bad_site = det_cfg;
+  bad_site.simulation.mujoco->vision->objective_sites = {
+      {.site = "no_such_site"}};
+  EXPECT_THROW(ext_bad.Configure(bad_site, options, backend),
+               std::invalid_argument);
 }
 
 }  // namespace

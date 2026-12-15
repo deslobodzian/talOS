@@ -67,3 +67,29 @@ cc_test(
         "@rules_cc//cc/runfiles",
     ],
 )
+
+# Multi-node 3D world perception integration test under talos::Sim:
+# PoseEstimate + ChassisAttitude -> EgoPose3dNode -> WorldTrackerNode ->
+# /world/state + TLM3 telemetry flattening.
+cc_test(
+    name = "world_perception_test",
+    size = "small",
+    srcs = ["world_perception_test.cc"],
+    deps = [
+        "//frc/perception/world_tracker:camera_model",
+        "//frc/perception/world_tracker:topics",
+        "//frc/perception/world_tracker:world_tracker_node",
+        "//frc/pose_estimator:ego_pose3d_cc",
+        "//talOS/msgs:geometry",
+        "//talOS/msgs:world",
+        "//talOS/node",
+        "//talOS/node:allocation_probe",
+        "//talOS/node:testing",
+        "//talOS/telemetry:schema",
+        "//talOS/telemetry:testing",
+        "//talOS/telemetry:wire",
+        "@eigen3//:eigen",
+        "@flatbuffers//:runtime_cc",
+        "@googletest//:gtest_main",
+    ],
+)

@@ -1,0 +1,144 @@
+namespace world;
+
+// Semantic object classes shared across hardware vision, simulation, tracker,
+// and Studio.
+enum ObjectClass : ubyte {
+  Unknown = 0,
+  GamePiece = 1,
+  RobotBlue = 2,
+  RobotRed = 3,
+  FieldObjective = 4
+}
+
+// Multi-object track lifecycle state.
+enum TrackingState : ubyte {
+  Empty = 0,
+  Tentative = 1,
+  Confirmed = 2,
+  Coasted = 3
+}
+
+// Primary range/depth source that produced a fused 3D measurement.
+enum DepthSource : ubyte {
+  None = 0,
+  GeometryPrior = 1,
+  MonocularDepth = 2,
+  StereoOrLidar = 3,
+  MultiCameraTriangulation = 4
+}
+
+// Roll and pitch attitude published by the gyro owner (e.g. drivetrain)
+// without altering DrivetrainState (112 B) or duplicating CAN device
+// ownership.
+struct ChassisAttitude {
+  sample_time_ns:ulong;
+  roll_rad:double;
+  pitch_rad:double;
+  valid:bool;
+}
+
+// Optional vertical elevation source (e.g. climber/ramp height estimator).
+struct ChassisAltitude {
+  sample_time_ns:ulong;
+  z_m:double;
+  vz_mps:double;
+  valid:bool;
+}
+
+// Decoupled 3D ego pose and twist in the blue-origin field frame (+X downfield,
+// +Y left, +Z up; intrinsic Z-Y'-X'' yaw/pitch/roll in radians). Top-level
+// x_m/y_m/z_m/roll_rad/pitch_rad/yaw_rad/valid match SetupPoseExtraction so
+// [studio] pose_topic may also point at /ego_pose3d/state.
+struct Pose3d {
+  sample_time_ns:ulong;
+  x_m:double;
+  y_m:double;
+  z_m:double;
+  roll_rad:double;
+  pitch_rad:double;
+  yaw_rad:double;
+  vx_mps:double;
+  vy_mps:double;
+  vz_mps:double;
+  wx_radps:double;
+  wy_radps:double;
+  wz_radps:double;
+  valid:bool;
+  attitude_valid:bool;
+  altitude_valid:bool;
+}
+
+// Single camera detection (monocular 2D bbox/ray + optional monocular depth).
+// Optical camera frame: +X forward, +Y left, +Z up.
+// Image pixel coordinates: origin top-left, +u right, +v down.
+// depth_m (when has_depth) is Euclidean range in metres along the camera ray
+// from camera optical center to object center; must satisfy std::isfinite,
+// depth_m > 0, and depth_std_m > 0 when has_depth is true.
+struct ObjectDetection {
+  confidence_frac:float;
+  u_center_px:float;
+  v_center_px:float;
+  bbox_width_px:float;
+  bbox_height_px:float;
+  bearing_yaw_rad:float;
+  bearing_pitch_rad:float;
+  depth_m:float;
+  depth_std_m:float;
+  class_id:uint;
+  object_class:ObjectClass;
+  has_depth:bool;
+  has_bearing:bool;
+  valid:bool;
+}
+
+// Fixed-capacity batch of detections from one camera exposure (1432 B, align 8).
+// Capacity kMaxDetections = 32. Entries [detection_count .. 31] are
+// zero/invalid.
+struct ObjectDetectionFrame {
+  sample_time_ns:ulong;
+  camera_id:uint;
+  detection_count:uint;
+  sequence_count:uint;
+  detections:[ObjectDetection:32];
+  valid:bool;
+}
+
+// Single 3D tracked object in the blue-origin field frame (64 B, align 8).
+struct WorldObject {
+  last_seen_ns:ulong;
+  track_id:uint;
+  class_id:uint;
+  x_m:float;
+  y_m:float;
+  z_m:float;
+  vx_mps:float;
+  vy_mps:float;
+  vz_mps:float;
+  yaw_rad:float;
+  radius_m:float;
+  confidence_frac:float;
+  source_mask:uint;
+  object_class:ObjectClass;
+  tracking_state:TrackingState;
+  depth_source:DepthSource;
+}
+
+// Fixed-capacity world snapshot published by world_tracker (2072 B, align 8).
+// Capacity kMaxWorldObjects = 32. Entries [object_count .. 31] are Empty/zero.
+struct WorldState {
+  sample_time_ns:ulong;
+  object_count:uint;
+  sequence_count:uint;
+  objects:[WorldObject:32];
+  valid:bool;
+  pose_valid:bool;
+}
+
+// Health/status telemetry and alerts for world_tracker (role "status").
+struct WorldTrackerStatus {
+  active_track_count:uint;
+  accepted_detection_count:uint;
+  rejected_detection_count:uint;
+  alert_warning_pose_stale:bool;
+  alert_warning_vision_stale:bool;
+}

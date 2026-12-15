@@ -18,6 +18,7 @@
 #include "talOS/configuration/config_parser.h"
 #include "talOS/devices/testing.h"
 #include "talOS/node/testing.h"
+#include "world/world_generated.h"
 
 namespace drivetrain {
 namespace {
@@ -327,6 +328,109 @@ TEST(SwerveDrivetrainModes, SetModuleStatesCommandsDirectAndRejectsNonFinite) {
     EXPECT_EQ(hw.motor_request("drivetrain", geometry.modules[i].steer).mode,
               Mode::kNeutral);
   }
+}
+
+// --- SwerveDrivetrain::SampleAttitude ---------------------------------------
+
+class AttitudeTestDrivetrain {
+ public:
+  explicit AttitudeTestDrivetrain(talos::Node& node)
+      : node_{node},
+        swerve_{node},
+        attitude_pub_{node.publish<world::ChassisAttitude>(topics::kAttitude)} {
+  }
+
+  void update() {
+    swerve_.Sample();
+    last_attitude = swerve_.SampleAttitude();
+    last_now_ns = node_.now().nanos();
+    attitude_pub_.send(last_attitude);
+  }
+
+  talos::Node& node_;
+  SwerveDrivetrain swerve_;
+  talos::Publisher<world::ChassisAttitude> attitude_pub_;
+  world::ChassisAttitude last_attitude{};
+  std::int64_t last_now_ns{0};
+};
+
+// REQ-CONTRACT-25: SampleAttitude publishes Pigeon2 roll and pitch in radians
+// stamped with gyro acquisition time without altering DrivetrainState.
+TEST(SwerveDrivetrainAttitude, PublishesValidConnectedAttitude) {
+  constexpr auto kConverged = 60ms;
+  constexpr double kRollRot = 0.05;
+  constexpr double kPitchRot = -0.025;
+  // Hardware wire carries gyro attitude at float32 precision.
+  constexpr double kToleranceRad = 1e-6;
+
+  Sim sim{ConfigPath()};
+  auto& node = sim.add<AttitudeTestDrivetrain>("drivetrain");
+  SimHardware hw{sim};
+
+  EXPECT_STREQ(topics::kAttitude, "/drivetrain/state/attitude");
+  hw.set_gyro_attitude("drivetrain", "drivetrain_imu", kPitchRot, kRollRot);
+  sim.step(kConverged);
+
+  EXPECT_TRUE(node.last_attitude.valid());
+  EXPECT_NEAR(node.last_attitude.roll_rad(), ToRadians(kRollRot),
+              kToleranceRad);
+  EXPECT_NEAR(node.last_attitude.pitch_rad(), ToRadians(kPitchRot),
+              kToleranceRad);
+  EXPECT_GT(node.last_attitude.sample_time_ns(), 0u);
+  EXPECT_LE(static_cast<std::int64_t>(node.last_attitude.sample_time_ns()),
+            node.last_now_ns);
+
+  const auto published = sim.latest<world::ChassisAttitude>(topics::kAttitude);
+  ASSERT_TRUE(published.has_value());
+  EXPECT_TRUE(published->valid());
+  EXPECT_NEAR(published->roll_rad(), ToRadians(kRollRot), kToleranceRad);
+  EXPECT_NEAR(published->pitch_rad(), ToRadians(kPitchRot), kToleranceRad);
+}
+
+// REQ-CONTRACT-25: SampleAttitude fails closed to valid = false and zero
+// roll/pitch when the gyro disconnects or reports non-finite attitude values.
+TEST(SwerveDrivetrainAttitude, FailsClosedWhenDisconnectedOrNonFinite) {
+  constexpr auto kConverged = 60ms;
+  constexpr double kRollRot = 0.04;
+  constexpr double kPitchRot = -0.03;
+  constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+
+  Sim sim{ConfigPath()};
+  auto& node = sim.add<AttitudeTestDrivetrain>("drivetrain");
+  SimHardware hw{sim};
+
+  hw.set_gyro_attitude("drivetrain", "drivetrain_imu", kPitchRot, kRollRot);
+  sim.step(kConverged);
+  ASSERT_TRUE(node.last_attitude.valid());
+
+  // Disconnected gyro resets attitude to zero and marks valid = false while
+  // falling back to node_.now() for sample_time_ns.
+  hw.set_connected("drivetrain", "drivetrain_imu", false);
+  sim.step(20ms);
+  EXPECT_FALSE(node.last_attitude.valid());
+  EXPECT_DOUBLE_EQ(node.last_attitude.roll_rad(), 0.0);
+  EXPECT_DOUBLE_EQ(node.last_attitude.pitch_rad(), 0.0);
+  EXPECT_EQ(node.last_attitude.sample_time_ns(),
+            static_cast<std::uint64_t>(node.last_now_ns));
+
+  // Reconnected valid reading restores valid = true.
+  hw.set_connected("drivetrain", "drivetrain_imu", true);
+  sim.step(20ms);
+  EXPECT_TRUE(node.last_attitude.valid());
+
+  // Non-finite roll/pitch fails closed to valid = false and zero angles.
+  hw.set_gyro_attitude("drivetrain", "drivetrain_imu", kNaN, kRollRot);
+  sim.step(20ms);
+  EXPECT_FALSE(node.last_attitude.valid());
+  EXPECT_DOUBLE_EQ(node.last_attitude.roll_rad(), 0.0);
+  EXPECT_DOUBLE_EQ(node.last_attitude.pitch_rad(), 0.0);
+
+  hw.set_gyro_attitude("drivetrain", "drivetrain_imu", kPitchRot, kInf);
+  sim.step(20ms);
+  EXPECT_FALSE(node.last_attitude.valid());
+  EXPECT_DOUBLE_EQ(node.last_attitude.roll_rad(), 0.0);
+  EXPECT_DOUBLE_EQ(node.last_attitude.pitch_rad(), 0.0);
 }
 
 }  // namespace

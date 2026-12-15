@@ -13,8 +13,12 @@ talos_messages(
     srcs = ["drive_message.fbs"],
     topics = {
         "state": "/drivetrain/state",
+        "attitude": "/drivetrain/state/attitude",
     },
-    deps = ["//talOS/msgs:geometry"],
+    deps = [
+        "//talOS/msgs:geometry",
+        "//talOS/msgs:world",
+    ],
 )
 
 # Pure field-frame chassis acceleration slew limiter (no talOS/node dep).
@@ -49,6 +53,7 @@ cc_library(
         "//frc/kinematics:swerve",
         "//talOS/bridge:messages",
         "//talOS/devices",
+        "//talOS/msgs:world",
         "//talOS/node",
     ],
 )
@@ -111,6 +116,7 @@ cc_test(
         ":swerve_drivetrain",
         "//talOS/configuration",
         "//talOS/devices:testing",
+        "//talOS/msgs:world",
         "//talOS/node:testing",
         "@googletest//:gtest_main",
         "@rules_cc//cc/runfiles",

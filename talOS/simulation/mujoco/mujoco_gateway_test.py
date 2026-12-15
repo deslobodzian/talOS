@@ -35,6 +35,7 @@ _DEFAULT_SLOTS = 1024
 
 # Shared-memory segments //talOS/simulation/mujoco:sim_gateway can create.
 _GATEWAY_SHM_TOPICS = (
+    "/sim/event/detections",
     "/sim/state",
     "/sim/state/chassis",
     "/sim/state/match",
@@ -229,8 +230,9 @@ class MujocoGatewayTest(unittest.TestCase):
     # REQ-DEV-37, REQ-DEV-40, REQ-DEV-43, REQ-DEV-53, REQ-DEV-54: the same
     # roster member as sim_gateway --physics (name, /sim/state,
     # /sim/state/chassis, schemas) plus /sim/state/match,
-    # /sim/telemetry/pieces, /sim/state/wheels, and /sim/state/vision, so the
-    # launcher and the graph lint see all of the program's endpoints.
+    # /sim/telemetry/pieces, /sim/state/wheels, /sim/state/vision, and
+    # /sim/event/detections, so the launcher and the graph lint see all of the
+    # program's endpoints.
     def test_describes_as_sim_gateway_physics_with_the_match(self):
         mujoco = _run("--describe")
         self.assertEqual(mujoco.returncode, 0, mujoco.stderr)
@@ -248,6 +250,8 @@ class MujocoGatewayTest(unittest.TestCase):
             ("/sim/telemetry/pieces", "sim.GamePieces", _PIECES_SLOTS),
             ("/sim/state/wheels", "sim.WheelContacts", _DEFAULT_SLOTS),
             ("/sim/state/vision", "sim.VisionVisibility", _DEFAULT_SLOTS),
+            ("/sim/event/detections", "world.ObjectDetectionFrame",
+             _DEFAULT_SLOTS),
         )
         for topic_name, schema_name, slots in expected_extra:
             found = [source for source in mujoco_json["sources"]

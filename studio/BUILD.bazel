@@ -277,6 +277,7 @@ STUDIO_TESTS = {
     "pieces_test": "pieces.test.ts",
     "plot_test": "plot.test.tsx",
     "pose3d_scene_test": "pose3d_scene.test.tsx",
+    "pose3d_world_test": "pose3d_world.test.tsx",
     "recorded_test": "recorded.test.tsx",
     "recorded_timeline_test": "recorded_timeline.test.tsx",
     "review_golden_test": "review_golden.test.ts",
@@ -295,6 +296,8 @@ STUDIO_TESTS = {
     "view_test": "view.test.tsx",
     "vision_test": "vision.test.tsx",
     "worker_test": "worker.test.ts",
+    "world_replay_parity_test": "world_replay_parity.test.ts",
+    "world_state_test": "world_state.test.ts",
 }
 
 # A test's data beyond the sources. declared: the launcher's golden

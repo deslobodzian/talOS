@@ -183,6 +183,21 @@ const DrivetrainState& SwerveDrivetrain::Sample() {
   return state_;
 }
 
+world::ChassisAttitude SwerveDrivetrain::SampleAttitude() const noexcept {
+  const std::int64_t raw_ns = gyro_.yaw_time().value_or(node_.now()).nanos();
+  const std::uint64_t sample_ns =
+      raw_ns > 0 ? static_cast<std::uint64_t>(raw_ns) : 0;
+  if (!gyro_.connected()) {
+    return world::ChassisAttitude{sample_ns, 0.0, 0.0, false};
+  }
+  const double roll_rad = ToRadians(gyro_.roll());
+  const double pitch_rad = ToRadians(gyro_.pitch());
+  if (!std::isfinite(roll_rad) || !std::isfinite(pitch_rad)) {
+    return world::ChassisAttitude{sample_ns, 0.0, 0.0, false};
+  }
+  return world::ChassisAttitude{sample_ns, roll_rad, pitch_rad, true};
+}
+
 void SwerveDrivetrain::Drive(const ChassisTarget& target) {
   Drive(ChassisSpeeds{target.vx_mps(), target.vy_mps(), target.omega_radps()});
 }

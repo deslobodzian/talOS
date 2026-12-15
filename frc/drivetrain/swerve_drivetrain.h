@@ -52,6 +52,7 @@
 #include "geometry/geometry_generated.h"
 #include "talOS/devices/devices.h"
 #include "talOS/node/node.h"
+#include "world/world_generated.h"
 
 namespace drivetrain {
 
@@ -76,6 +77,12 @@ class SwerveDrivetrain {
   // coupling, updates heading, and builds the DrivetrainState snapshot for
   // this tick. Call once at the start of update().
   const DrivetrainState& Sample();
+
+  // Reads Pigeon2 roll/pitch attitude in radians without altering
+  // DrivetrainState (112 B) or duplicating CAN device ownership. Returns
+  // valid = false with 0.0 roll/pitch if the gyro is disconnected or any
+  // component is non-finite.
+  world::ChassisAttitude SampleAttitude() const noexcept;
 
   // Commands robot-relative chassis velocities through field-frame
   // acceleration slew limiting, SE(2) discretization, shortest-path steering

@@ -96,22 +96,6 @@ double RequireJsonFiniteNumber(const nlohmann::json& obj, const char* key,
   return d;
 }
 
-std::optional<double> ReadOptionalTomlNumber(const toml::table* table,
-                                             std::string_view key,
-                                             const std::string& where) {
-  if (table == nullptr) return std::nullopt;
-  const toml::node* node = table->get(key);
-  if (node == nullptr) return std::nullopt;
-  if (!node->is_number()) {
-    throw std::invalid_argument(where + " must be a finite number");
-  }
-  const auto value = node->value<double>();
-  if (!value || !std::isfinite(*value)) {
-    throw std::invalid_argument(where + " must be a finite number");
-  }
-  return value;
-}
-
 const char* SceneGeomKindName(SceneGeom::Kind kind) {
   switch (kind) {
     case SceneGeom::Kind::kBox:
@@ -298,12 +282,25 @@ void MujocoGatewayExtension::Configure(
     }
   }
 
-  // The game pieces: every free body but the robot's root (the robot's
-  // other bodies hang below it and have no free joint), in body order, at
-  // most kMaxGamePieces, all of one bounding radius.
+  // Resolve any configured simulated robot bodies before collecting free-body
+  // game pieces so a free-joint opponent robot is tracked as a robot target
+  // rather than mistaken for a game piece.
+  std::unordered_set<int> configured_robot_bodies;
+  std::vector<SyntheticTarget> new_detection_targets;
+  if (model.vision.has_value()) {
+    CollectConfiguredDetectionTargets(*model.vision, *new_plant,
+                                      configured_robot_bodies,
+                                      new_detection_targets);
+  }
+
+  // The game pieces: every free body but the robot's root (and configured
+  // simulated robot bodies), in body order, at most kMaxGamePieces, all of
+  // one bounding radius.
   std::vector<int> new_piece_bodies;
   for (int body = 1; body < compiled.nbody; ++body) {
     if (body == new_plant->robot_root_body() ||
+        configured_robot_bodies.contains(body) ||
+        configured_robot_bodies.contains(compiled.body_rootid[body]) ||
         compiled.body_jntnum[body] < 1) {
       continue;
     }
@@ -348,6 +345,20 @@ void MujocoGatewayExtension::Configure(
   new_pieces.mutate_pieces_count(
       static_cast<uint32_t>(new_piece_bodies.size()));
   new_pieces.mutate_radius_m(first_radius);
+  constexpr double kFallbackPieceRadiusM = 0.075;
+  const double piece_radius_m = first_radius > 0.0F
+                                    ? static_cast<double>(first_radius)
+                                    : kFallbackPieceRadiusM;
+  for (const int body : new_piece_bodies) {
+    new_detection_targets.push_back(SyntheticTarget{
+        .kind = SyntheticTarget::Kind::kPiece,
+        .body_id = body,
+        .target_ignore_body_id = body,
+        .object_class = world::ObjectClass::GamePiece,
+        .class_id = 0,
+        .radius_m = piece_radius_m,
+    });
+  }
 
   std::vector<hardware::sim::PhysicsSimBackend::WorldInput> inputs;
   for (const hardware::DigitalInputConfig& input :
@@ -379,6 +390,8 @@ void MujocoGatewayExtension::Configure(
   // layout JSON and camera mount extrinsics from each configured camera
   // subsystem (REQ-DEV-54).
   bool new_vision_enabled = false;
+  bool new_detections_enabled = false;
+  SyntheticDetectionConfig new_detection_cfg{.seed = model.seed};
   std::vector<VisionCamera> new_vision_cameras;
   std::vector<VisionTag> new_vision_tags;
   bool layout_has_dims = false;
@@ -399,6 +412,35 @@ void MujocoGatewayExtension::Configure(
       throw std::invalid_argument(std::string(kVisionLabel) +
                                   " tag_size_m must be finite and positive");
     }
+    if (vision_cfg.detection_hz.has_value() &&
+        (!std::isfinite(*vision_cfg.detection_hz) ||
+         !(*vision_cfg.detection_hz > 0.0))) {
+      throw std::invalid_argument(std::string(kVisionLabel) +
+                                  " detection_hz must be finite and positive");
+    }
+    if (!std::isfinite(vision_cfg.pixel_noise_std_px) ||
+        vision_cfg.pixel_noise_std_px < 0.0) {
+      throw std::invalid_argument(
+          std::string(kVisionLabel) +
+          " pixel_noise_std_px must be finite and non-negative");
+    }
+    if (!std::isfinite(vision_cfg.depth_noise_std_m) ||
+        vision_cfg.depth_noise_std_m < 0.0) {
+      throw std::invalid_argument(
+          std::string(kVisionLabel) +
+          " depth_noise_std_m must be finite and non-negative");
+    }
+    if (!std::isfinite(vision_cfg.dropout_prob) ||
+        vision_cfg.dropout_prob < 0.0 || vision_cfg.dropout_prob >= 1.0) {
+      throw std::invalid_argument(std::string(kVisionLabel) +
+                                  " dropout_prob must be finite in [0, 1)");
+    }
+    new_detections_enabled = vision_cfg.publish_detections;
+    new_detection_cfg.simulate_monocular_depth =
+        vision_cfg.simulate_monocular_depth;
+    new_detection_cfg.pixel_noise_std_px = vision_cfg.pixel_noise_std_px;
+    new_detection_cfg.depth_noise_std_m = vision_cfg.depth_noise_std_m;
+    new_detection_cfg.dropout_prob = vision_cfg.dropout_prob;
     if (vision_cfg.field_layout.empty()) {
       throw std::invalid_argument(std::string(kVisionLabel) +
                                   " field_layout must be a non-empty path");
@@ -556,113 +598,14 @@ void MujocoGatewayExtension::Configure(
 
     std::unordered_set<uint32_t> seen_camera_ids;
     new_vision_cameras.reserve(vision_cfg.cameras.size());
-    constexpr double kDefaultHfovRad = 1.2248;  // ~2*atan(1280/(2*910.5))
-    constexpr double kDefaultVfovRad = 0.7532;  // ~2*atan(720/(2*910.5))
     for (const std::string& cam_name : vision_cfg.cameras) {
-      const toml::table* sub = config.GetSubsystemTable(cam_name);
-      if (sub == nullptr) {
-        throw std::invalid_argument(
-            "[simulation.mujoco.vision] cameras names '" + cam_name +
-            "', which is not declared under [subsystems]");
-      }
-      const toml::table* cam_tbl = (*sub)["camera"].as_table();
-      const toml::table* mount_tbl = (*sub)["mount"].as_table();
-      const auto require_mount = [&](const char* leaf) -> double {
-        const std::string cam_where =
-            "[subsystems." + cam_name + ".camera] " + leaf;
-        const std::string mount_where =
-            "[subsystems." + cam_name + ".mount] " + leaf;
-        const auto cam_val = ReadOptionalTomlNumber(cam_tbl, leaf, cam_where);
-        const auto mount_val =
-            ReadOptionalTomlNumber(mount_tbl, leaf, mount_where);
-        if (cam_val.has_value()) return *cam_val;
-        if (mount_val.has_value()) return *mount_val;
-        throw std::invalid_argument(
-            "[simulation.mujoco.vision] cameras: [subsystems." + cam_name +
-            "] is missing camera." + leaf + " (or mount." + leaf + ")");
-      };
-      const auto opt_param = [&](const char* leaf) -> std::optional<double> {
-        const std::string cam_where =
-            "[subsystems." + cam_name + ".camera] " + leaf;
-        const std::string mount_where =
-            "[subsystems." + cam_name + ".mount] " + leaf;
-        const auto cam_val = ReadOptionalTomlNumber(cam_tbl, leaf, cam_where);
-        const auto mount_val =
-            ReadOptionalTomlNumber(mount_tbl, leaf, mount_where);
-        return cam_val.has_value() ? cam_val : mount_val;
-      };
-
-      VisionCamera cam;
-      cam.name = cam_name;
-      cam.camera_id = VisionCameraId(cam_name);
+      VisionCamera cam = ParseVisionCameraConfig(config, cam_name);
       if (!seen_camera_ids.insert(cam.camera_id).second) {
         throw std::invalid_argument(
             "[simulation.mujoco.vision] cameras: camera_id hash collision on "
             "'" +
             cam_name + "'");
       }
-      cam.pos_m = {require_mount("x_m"), require_mount("y_m"),
-                   require_mount("z_m")};
-      cam.rpy_rad = {require_mount("roll_rad"), require_mount("pitch_rad"),
-                     require_mount("yaw_rad")};
-
-      const auto max_range = opt_param("max_range_m");
-      if (max_range.has_value() && !(*max_range > 0.0)) {
-        throw std::invalid_argument("[subsystems." + cam_name +
-                                    "] max_range_m must be positive");
-      }
-      cam.max_range_m = max_range.value_or(8.0);
-
-      const auto hfov_opt = opt_param("hfov_rad");
-      const auto vfov_opt = opt_param("vfov_rad");
-      const auto fx_opt = opt_param("fx");
-      const auto fy_opt = opt_param("fy");
-      const auto width_opt = opt_param("width");
-      const auto height_opt = opt_param("height");
-      if (hfov_opt.has_value()) {
-        if (!(*hfov_opt > 0.0 && *hfov_opt < std::numbers::pi)) {
-          throw std::invalid_argument("[subsystems." + cam_name +
-                                      "] hfov_rad must be in (0, pi)");
-        }
-        cam.hfov_rad = *hfov_opt;
-      } else if (fx_opt.has_value() && width_opt.has_value() && *fx_opt > 0.0 &&
-                 *width_opt > 0.0) {
-        cam.hfov_rad = std::clamp(2.0 * std::atan(*width_opt / (2.0 * *fx_opt)),
-                                  0.01, std::numbers::pi - 0.01);
-      } else {
-        cam.hfov_rad = kDefaultHfovRad;
-      }
-      if (vfov_opt.has_value()) {
-        if (!(*vfov_opt > 0.0 && *vfov_opt < std::numbers::pi)) {
-          throw std::invalid_argument("[subsystems." + cam_name +
-                                      "] vfov_rad must be in (0, pi)");
-        }
-        cam.vfov_rad = *vfov_opt;
-      } else if (fy_opt.has_value() && height_opt.has_value() &&
-                 *fy_opt > 0.0 && *height_opt > 0.0) {
-        cam.vfov_rad =
-            std::clamp(2.0 * std::atan(*height_opt / (2.0 * *fy_opt)), 0.01,
-                       std::numbers::pi - 0.01);
-      } else {
-        cam.vfov_rad = kDefaultVfovRad;
-      }
-      // Precompute camera-local axes (+X forward, +Y left, +Z up) in robot
-      // frame from intrinsic Z-Y'-X'' Euler angles, plus half-FOV trig for
-      // division-free frustum culling in PublishVision.
-      const double cr = std::cos(cam.rpy_rad[0]);
-      const double sr = std::sin(cam.rpy_rad[0]);
-      const double cp = std::cos(cam.rpy_rad[1]);
-      const double sp = std::sin(cam.rpy_rad[1]);
-      const double cy = std::cos(cam.rpy_rad[2]);
-      const double sy = std::sin(cam.rpy_rad[2]);
-      cam.fwd_robot = {cy * cp, sy * cp, -sp};
-      cam.left_robot = {cy * sp * sr - sy * cr, sy * sp * sr + cy * cr,
-                        cp * sr};
-      cam.up_robot = {cy * sp * cr + sy * sr, sy * sp * cr - cy * sr, cp * cr};
-      cam.sin_half_hfov = std::sin(0.5 * cam.hfov_rad);
-      cam.cos_half_hfov = std::cos(0.5 * cam.hfov_rad);
-      cam.sin_half_vfov = std::sin(0.5 * cam.vfov_rad);
-      cam.cos_half_vfov = std::cos(0.5 * cam.vfov_rad);
       new_vision_cameras.push_back(std::move(cam));
     }
     new_vision_enabled = true;
@@ -784,10 +727,17 @@ void MujocoGatewayExtension::Configure(
       options_.vision_every_ticks > 0
           ? options_.vision_every_ticks
           : VisionEveryTicks(config.hardware.period_us);
+  const uint32_t new_detections_every = DetectionsEveryTicks(
+      config.hardware.period_us,
+      model.vision ? model.vision->detection_hz : std::nullopt);
+  std::vector<DetectionCandidate> new_detection_candidates;
+  new_detection_candidates.reserve(new_detection_targets.size());
   std::optional<ipc::Publisher<::sim::MatchState>> new_publisher;
   std::optional<ipc::Publisher<::sim::GamePieces>> new_pieces_publisher;
   std::optional<ipc::Publisher<::sim::WheelContacts>> new_wheels_publisher;
   std::optional<ipc::Publisher<::sim::VisionVisibility>> new_vision_publisher;
+  std::optional<ipc::Publisher<world::ObjectDetectionFrame>>
+      new_detections_publisher;
   if (!options_.tests_only_skip_writes) {
     new_publisher.emplace(::sim::topics::kMatchState);
     new_pieces_publisher.emplace(
@@ -800,6 +750,9 @@ void MujocoGatewayExtension::Configure(
     }
     if (new_vision_enabled) {
       new_vision_publisher.emplace(::sim::topics::kVision);
+    }
+    if (new_detections_enabled) {
+      new_detections_publisher.emplace(std::string(kSimDetectionsTopic));
     }
   }
 
@@ -822,6 +775,17 @@ void MujocoGatewayExtension::Configure(
   vision_cameras_ = std::move(new_vision_cameras);
   vision_tags_ = std::move(new_vision_tags);
   vision_publisher_ = std::move(new_vision_publisher);
+  detections_enabled_ = new_detections_enabled;
+  detections_every_ = new_detections_every;
+  detection_rays_cast_ = 0;
+  detection_cfg_ = new_detection_cfg;
+  detection_targets_ = std::move(new_detection_targets);
+  detection_candidates_ = std::move(new_detection_candidates);
+  detections_publisher_ = std::move(new_detections_publisher);
+  last_detection_frames_ = {};
+  detection_sequences_ = {};
+  last_detection_frame_count_ = 0;
+  detections_count_ = {};
   // The gateway's Reconfigure binds the plant next; a refusal there exits 1
   // naming the key and the motor or input.
   backend_ = &backend;

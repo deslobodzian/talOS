@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <limits>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -30,6 +32,73 @@ bool HasParentTraversal(const std::filesystem::path& path) {
 
 constexpr std::array<std::string_view, 3> kStartPoseKeys = {"x_m", "y_m",
                                                             "yaw_rad"};
+
+SimulationVisionRobotClass ParseVisionRobotClass(std::string_view cls,
+                                                 std::string_view ctx) {
+  if (cls == "robot_blue") return SimulationVisionRobotClass::kBlue;
+  if (cls == "robot_red") return SimulationVisionRobotClass::kRed;
+  throw std::invalid_argument(std::string(ctx) +
+                              " class must be 'robot_blue' or 'robot_red'");
+}
+
+void CheckVisionRobotBodies(TableReader& vr, const std::string& vision_table) {
+  const auto* bodies = vr.OptArray(
+      "robot_bodies", vision_table + "robot_bodies must be an array of tables");
+  if (bodies == nullptr) return;
+  std::unordered_set<std::string> seen;
+  for (std::size_t i = 0; i < bodies->size(); ++i) {
+    const std::string ctx =
+        vision_table + "robot_bodies[" + std::to_string(i) + "]";
+    const auto* tbl = bodies->get(i)->as_table();
+    if (tbl == nullptr) {
+      throw std::invalid_argument(ctx + " must be a table");
+    }
+    TableReader br(*tbl, ctx);
+    const std::string body = br.ReqNonEmpty("body");
+    CheckNoNulByte(body, ctx + " body");
+    if (!seen.insert(body).second) {
+      throw std::invalid_argument(ctx + ": duplicate body '" + body + "'");
+    }
+    const std::string cls = br.ReqNonEmpty("class");
+    (void)ParseVisionRobotClass(cls, ctx);
+    (void)br.Positive("radius_m", SimulationVisionRobotBody::kDefaultRadiusM);
+    if (br.Has("id")) {
+      (void)br.BoundedInt("id", 0, std::numeric_limits<std::uint32_t>::max(),
+                          ctx + " id");
+    }
+    br.Finish();
+  }
+}
+
+void CheckVisionObjectiveSites(TableReader& vr,
+                               const std::string& vision_table) {
+  const auto* sites =
+      vr.OptArray("objective_sites",
+                  vision_table + "objective_sites must be an array of tables");
+  if (sites == nullptr) return;
+  std::unordered_set<std::string> seen;
+  for (std::size_t i = 0; i < sites->size(); ++i) {
+    const std::string ctx =
+        vision_table + "objective_sites[" + std::to_string(i) + "]";
+    const auto* tbl = sites->get(i)->as_table();
+    if (tbl == nullptr) {
+      throw std::invalid_argument(ctx + " must be a table");
+    }
+    TableReader sr(*tbl, ctx);
+    const std::string site = sr.ReqNonEmpty("site");
+    CheckNoNulByte(site, ctx + " site");
+    if (!seen.insert(site).second) {
+      throw std::invalid_argument(ctx + ": duplicate site '" + site + "'");
+    }
+    (void)sr.Positive("radius_m",
+                      SimulationVisionObjectiveSite::kDefaultRadiusM);
+    if (sr.Has("id")) {
+      (void)sr.BoundedInt("id", 0, std::numeric_limits<std::uint32_t>::max(),
+                          ctx + " id");
+    }
+    sr.Finish();
+  }
+}
 
 void CheckModelFileArray(
     TableReader& r, const char* key, const std::string& table,
@@ -180,6 +249,26 @@ void CheckSimulationMujoco(const toml::table& mujoco, const std::string& where,
       }
     }
   }
+  if (const auto* publish = vr.Get("publish_detections");
+      publish != nullptr && !publish->is_boolean()) {
+    throw std::invalid_argument(vision_table +
+                                "publish_detections must be true or false");
+  }
+  (void)vr.OptPositive("detection_hz");
+  if (const auto* mono_depth = vr.Get("simulate_monocular_depth");
+      mono_depth != nullptr && !mono_depth->is_boolean()) {
+    throw std::invalid_argument(
+        vision_table + "simulate_monocular_depth must be true or false");
+  }
+  (void)vr.NonNegative("pixel_noise_std_px",
+                       SimulationMujocoVisionConfig::kDefaultPixelNoiseStdPx);
+  (void)vr.NonNegative("depth_noise_std_m",
+                       SimulationMujocoVisionConfig::kDefaultDepthNoiseStdM);
+  (void)vr.InRange("dropout_prob", 0.0, 1.0, /*min_inclusive=*/true,
+                   /*max_inclusive=*/false,
+                   SimulationMujocoVisionConfig::kDefaultDropoutProb, "[0, 1)");
+  CheckVisionRobotBodies(vr, vision_table);
+  CheckVisionObjectiveSites(vr, vision_table);
   vr.Finish();
 }
 
@@ -402,6 +491,52 @@ std::optional<SimulationMujocoConfig> ParseSimulationMujoco(
       for (std::size_t i = 0; i < cameras->size(); ++i) {
         v.cameras.push_back(
             cameras->get(i)->value_exact<std::string>().value_or(""));
+      }
+    }
+    v.publish_detections =
+        Read<bool>(*vision, "publish_detections", v.publish_detections);
+    v.detection_hz = ReadOptionalPositive(*vision, "detection_hz",
+                                          "config: [simulation.mujoco.vision]");
+    v.simulate_monocular_depth = Read<bool>(*vision, "simulate_monocular_depth",
+                                            v.simulate_monocular_depth);
+    v.pixel_noise_std_px =
+        Read<double>(*vision, "pixel_noise_std_px", v.pixel_noise_std_px);
+    v.depth_noise_std_m =
+        Read<double>(*vision, "depth_noise_std_m", v.depth_noise_std_m);
+    v.dropout_prob = Read<double>(*vision, "dropout_prob", v.dropout_prob);
+    if (const auto* bodies = (*vision)["robot_bodies"].as_array()) {
+      v.robot_bodies.reserve(bodies->size());
+      for (std::size_t i = 0; i < bodies->size(); ++i) {
+        const auto* tbl = bodies->get(i)->as_table();
+        if (tbl == nullptr) continue;
+        SimulationVisionRobotBody entry;
+        entry.body = Read<std::string>(*tbl, "body", "");
+        entry.object_class = ParseVisionRobotClass(
+            Read<std::string>(*tbl, "class", ""),
+            "config: [simulation.mujoco.vision] robot_bodies");
+        entry.radius_m = Read<double>(*tbl, "radius_m", entry.radius_m);
+        if (tbl->contains("id")) {
+          entry.id = static_cast<std::uint32_t>(
+              (*tbl)["id"].value_exact<std::int64_t>().value_or(
+                  SimulationVisionRobotBody::kDefaultId));
+        }
+        v.robot_bodies.push_back(std::move(entry));
+      }
+    }
+    if (const auto* sites = (*vision)["objective_sites"].as_array()) {
+      v.objective_sites.reserve(sites->size());
+      for (std::size_t i = 0; i < sites->size(); ++i) {
+        const auto* tbl = sites->get(i)->as_table();
+        if (tbl == nullptr) continue;
+        SimulationVisionObjectiveSite entry;
+        entry.site = Read<std::string>(*tbl, "site", "");
+        entry.radius_m = Read<double>(*tbl, "radius_m", entry.radius_m);
+        if (tbl->contains("id")) {
+          entry.id = static_cast<std::uint32_t>(
+              (*tbl)["id"].value_exact<std::int64_t>().value_or(
+                  SimulationVisionObjectiveSite::kDefaultId));
+        }
+        v.objective_sites.push_back(std::move(entry));
       }
     }
     m.vision = std::move(v);

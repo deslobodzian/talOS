@@ -77,6 +77,9 @@ py_test(
     imports = ["."],
     legacy_create_init = False,
     main = "cpp_full_graph_sim_test.py",
+    # Avoid PyCompile action-key collisions on shared support.py / sim_check.py
+    # when cpu:4 differs from non-cpu:4 targets in this package.
+    precompile = "disabled",
     # Launches eight instrumented C++ processes; macOS TSan fork/exec overhead
     # overruns the ready wait on 3-vCPU hosted runners (TODO.md CI-13). Both
     # Linux sanitizer lanes (tools/sanitizer_lane.sh asan|tsan) run this test.
