@@ -1419,5 +1419,45 @@ TEST(DriveFeed, ExcludesWorldPerceptionTopicsFromFmsRadioBudget) {
   }
 }
 
+// Local --sim mode uses kSimTotalBytesPerSecond while non-sim preserves the
+// exact 160,000 B/s FRC radio budget (REQ-OPS-35).
+TEST(BridgeEgress, SimModeUsesSimulationBudgetWhileRealModeKeepsRadioCap) {
+  constexpr std::size_t kMaxClients = 4;
+  constexpr std::uint32_t kDriveClients = 2;
+  constexpr std::uint32_t kDriveBudget = 24000;
+
+  const EgressPlan real_plan = EgressPlan::ForMode(
+      /*simulation=*/false, kMaxClients, kDriveClients, kDriveBudget);
+  EXPECT_EQ(EgressPlan::kTotalBytesPerSecond, 160000.0);
+  EXPECT_EQ(real_plan.programmer_bytes_per_s, 160000.0 - 48000.0);
+  EXPECT_EQ(
+      real_plan.programmer_client_bytes_per_s,
+      real_plan.programmer_bytes_per_s / static_cast<double>(kMaxClients));
+  EXPECT_EQ(real_plan.drive_client_bytes_per_s, kDriveBudget);
+  EXPECT_EQ(real_plan.drive_clients, kDriveClients);
+
+  const EgressPlan sim_plan = EgressPlan::ForMode(
+      /*simulation=*/true, kMaxClients, kDriveClients, kDriveBudget);
+  EXPECT_EQ(sim_plan.programmer_bytes_per_s,
+            EgressPlan::kSimTotalBytesPerSecond - 48000.0);
+  EXPECT_EQ(sim_plan.programmer_client_bytes_per_s,
+            sim_plan.programmer_bytes_per_s / static_cast<double>(kMaxClients));
+  EXPECT_EQ(sim_plan.drive_client_bytes_per_s, kDriveBudget);
+  EXPECT_EQ(sim_plan.drive_clients, kDriveClients);
+
+  // Programmer client sustains 100 Hz 8 KB updates (~800 KB/s) without skipping
+  // under --sim while the same stream is throttled under the 160 KB/s radio
+  // cap.
+  BridgeEgress sim_egress{sim_plan};
+  EgressBudget own;
+  std::int64_t wait_ns = 0;
+  for (int tick = 0; tick < 100; ++tick) {
+    const std::int64_t now_ns = static_cast<std::int64_t>(tick) * 10 * kMs;
+    ASSERT_TRUE(sim_egress.Affordable(own, false, 8000, now_ns, wait_ns))
+        << "sim tick " << tick << " deferred (" << wait_ns << " ns)";
+    sim_egress.Spend(own, false, 8000);
+  }
+}
+
 }  // namespace
 }  // namespace studio

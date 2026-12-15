@@ -119,10 +119,12 @@ std::int64_t SafeWaitNs(const EgressBudget& bucket, std::size_t bytes,
 }  // namespace detail
 
 EgressPlan EgressPlan::Of(std::size_t max_clients, std::uint32_t drive_clients,
-                          std::uint32_t drive_budget_bytes_per_s) {
+                          std::uint32_t drive_budget_bytes_per_s,
+                          double total_bytes_per_s) {
   const double reserved = static_cast<double>(drive_clients) *
                           static_cast<double>(drive_budget_bytes_per_s);
-  if (max_clients == 0 || reserved >= kTotalBytesPerSecond) {
+  if (max_clients == 0 || !std::isfinite(total_bytes_per_s) ||
+      total_bytes_per_s <= 0.0 || reserved >= total_bytes_per_s) {
     throw std::invalid_argument(
         "studio_bridge: drive reservation leaves programmer clients no "
         "budget");
@@ -132,12 +134,19 @@ EgressPlan EgressPlan::Of(std::size_t max_clients, std::uint32_t drive_clients,
         "studio_bridge: drive clients require a positive budget");
   }
   EgressPlan plan;
-  plan.programmer_bytes_per_s = kTotalBytesPerSecond - reserved;
+  plan.programmer_bytes_per_s = total_bytes_per_s - reserved;
   plan.programmer_client_bytes_per_s =
       plan.programmer_bytes_per_s / static_cast<double>(max_clients);
   plan.drive_client_bytes_per_s = drive_budget_bytes_per_s;
   plan.drive_clients = drive_clients;
   return plan;
+}
+
+EgressPlan EgressPlan::ForMode(bool simulation, std::size_t max_clients,
+                               std::uint32_t drive_clients,
+                               std::uint32_t drive_budget_bytes_per_s) {
+  return Of(max_clients, drive_clients, drive_budget_bytes_per_s,
+            simulation ? kSimTotalBytesPerSecond : kTotalBytesPerSecond);
 }
 
 bool BridgeEgress::Affordable(EgressBudget& own, bool drive,

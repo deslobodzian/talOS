@@ -34,6 +34,8 @@ import {
   createCoalescedInvalidator,
   parsePose3dConfig,
   pose3dPanel,
+  SCENE_REDRAW_INTERVAL_MS,
+  stepChaseCamera,
   structuralSceneRevision,
   syncStructuralRedraw,
   type Pose3dLayers,
@@ -829,4 +831,94 @@ test('toggling layers true -> false or clearing fieldGlb/robotGlb triggers deman
   assert.equal(invalidateCalls, expectedCalls);
 
   inv.dispose();
+});
+
+// REQ-DEV-56
+test('createCoalescedInvalidator defaults to uncapped direct invalidate (0 ms, no double-rAF hop) and supports explicit pacing', () => {
+  assert.equal(SCENE_REDRAW_INTERVAL_MS, 0);
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCancel = globalThis.cancelAnimationFrame;
+  const queued = new Map<number, FrameRequestCallback>();
+  let nextId = 1;
+  globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+    const id = nextId++;
+    queued.set(id, cb);
+    return id;
+  }) as typeof requestAnimationFrame;
+  globalThis.cancelAnimationFrame = ((id: number) => {
+    queued.delete(id);
+  }) as typeof cancelAnimationFrame;
+
+  try {
+    let calls = 0;
+    let clockMs = 100;
+    const inv = createCoalescedInvalidator(() => { calls++; }, undefined, () => clockMs);
+
+    // Default 0 ms forwards directly to R3F's invalidate() without adding an
+    // extra rAF hop (which would halve 60 Hz refresh to 30 Hz).
+    inv.request();
+    assert.equal(calls, 1);
+    assert.equal(queued.size, 0);
+
+    clockMs += 8;
+    inv.request();
+    assert.equal(calls, 2);
+
+    inv.dispose();
+    inv.request();
+    assert.equal(calls, 2);
+
+    // Explicit positive interval still coalesces bursts onto a single rAF.
+    let pacedCalls = 0;
+    const paced = createCoalescedInvalidator(() => { pacedCalls++; }, 16, () => clockMs);
+    paced.request();
+    paced.request();
+    assert.equal(queued.size, 1);
+    assert.equal(pacedCalls, 0);
+    const first = queued.entries().next();
+    assert.ok(!first.done);
+    queued.delete(first.value[0]);
+    first.value[1](clockMs);
+    assert.equal(pacedCalls, 1);
+    paced.dispose();
+  } finally {
+    globalThis.requestAnimationFrame = origRaf;
+    globalThis.cancelAnimationFrame = origCancel;
+  }
+});
+
+// REQ-DEV-56
+test('stepChaseCamera applies frame-rate-independent exponential damping and settles cleanly', () => {
+  const desiredPos = new THREE.Vector3(5, 2, 1.55);
+  const desiredTarget = new THREE.Vector3(8, 2, 0.22);
+
+  // Single 1/60 s step matches two 1/120 s steps (exponential smoothing invariant).
+  const pos60 = new THREE.Vector3(0, 0, 1.55);
+  const tgt60 = new THREE.Vector3(3, 0, 0.22);
+  assert.equal(stepChaseCamera(pos60, tgt60, desiredPos, desiredTarget, 1 / 60), true);
+
+  const pos120 = new THREE.Vector3(0, 0, 1.55);
+  const tgt120 = new THREE.Vector3(3, 0, 0.22);
+  assert.equal(stepChaseCamera(pos120, tgt120, desiredPos, desiredTarget, 1 / 120), true);
+  assert.equal(stepChaseCamera(pos120, tgt120, desiredPos, desiredTarget, 1 / 120), true);
+
+  assert.ok(pos60.distanceTo(pos120) < 1e-6);
+  assert.ok(tgt60.distanceTo(tgt120) < 1e-6);
+  assert.ok(pos60.x > 0 && pos60.x < desiredPos.x);
+
+  // Huge delta after idle pause is clamped rather than jumping straight to target.
+  const idlePos = new THREE.Vector3(0, 0, 1.55);
+  const idleTgt = new THREE.Vector3(3, 0, 0.22);
+  assert.equal(stepChaseCamera(idlePos, idleTgt, desiredPos, desiredTarget, 5.0), true);
+  assert.ok(idlePos.x < desiredPos.x * 0.5, `expected clamped step, got x=${idlePos.x}`);
+
+  // Repeated frames converge cleanly to exact target and stop returning true.
+  let steps = 0;
+  while (stepChaseCamera(pos60, tgt60, desiredPos, desiredTarget, 1 / 60) && steps < 200) {
+    steps++;
+  }
+  assert.ok(steps > 10 && steps < 120, `converged in ${steps} frames`);
+  assert.equal(pos60.distanceTo(desiredPos), 0);
+  assert.equal(tgt60.distanceTo(desiredTarget), 0);
+  assert.equal(stepChaseCamera(pos60, tgt60, desiredPos, desiredTarget, 1 / 60), false);
 });

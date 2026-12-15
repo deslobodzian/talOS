@@ -494,8 +494,8 @@ void ConfigureBridge(Bridge& bridge, const BridgeCliOptions& options) {
   const std::uint32_t drive_budget =
       bridge.layout ? bridge.layout->budget_bytes_per_s
                     : (bridge.refusal_mode ? kRefusalDriveBudgetBytesPerS : 0u);
-  bridge.egress = BridgeEgress(
-      EgressPlan::Of(bridge.max_clients, drive_slot_count, drive_budget));
+  bridge.egress = BridgeEgress(EgressPlan::ForMode(
+      options.simulation, bridge.max_clients, drive_slot_count, drive_budget));
   if (bridge.layout) {
     bridge.layout_json = talos::telemetry::DashboardLayoutJson(*bridge.layout);
     bridge.drive_mask =

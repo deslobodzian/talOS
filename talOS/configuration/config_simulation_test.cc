@@ -286,6 +286,25 @@ TEST_F(ManifestTest, SimulationMujocoRefusalsNameTheKeyAndFile) {
       {"include = \"base.toml\"\n",
        "[simulation.mujoco]\nrobot_model = \"robot.xml\"\nsleeping = 1\n",
        {"sleeping", "base.toml"}},
+      {m + "pieces_every_ticks = -1\n",
+       nullptr,
+       {"pieces_every_ticks", "robot.toml"}},
+      {m + "pieces_every_ticks = 3.0\n",
+       nullptr,
+       {"pieces_every_ticks", "robot.toml"}},
+      {m + "pieces_every_ticks = \"3\"\n",
+       nullptr,
+       {"pieces_every_ticks", "robot.toml"}},
+      {m + "pieces_every_ticks = true\n",
+       nullptr,
+       {"pieces_every_ticks", "robot.toml"}},
+      {m + "pieces_every_ticks = 4294967296\n",
+       nullptr,
+       {"pieces_every_ticks", "robot.toml"}},
+      {"include = \"base.toml\"\n",
+       "[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
+       "pieces_every_ticks = -1\n",
+       {"pieces_every_ticks", "base.toml"}},
       {"[simulation]\nmujoco = 1\n",
        nullptr,
        {"[simulation.mujoco]", "robot.toml"}},
@@ -307,6 +326,30 @@ TEST_F(ManifestTest, SimulationMujocoRefusalsNameTheKeyAndFile) {
        "field_model = \"field.xml\"\n",
        {"field_model_files", "robot.toml"}},
   });
+}
+
+// [simulation.mujoco] pieces_every_ticks defaults to 0 (automatic ~20 Hz) and
+// accepts uint32 overrides including overlay inheritance.
+TEST_F(ManifestTest, SimulationMujocoPiecesEveryTicksParsesAndInherits) {
+  Write("robot.xml", "<mujoco/>\n");
+  Write("robot.toml", "[simulation.mujoco]\nrobot_model = \"robot.xml\"\n" +
+                          std::string(kMotor));
+  EXPECT_EQ(ParseRobotConfig(Robot()).simulation.mujoco->pieces_every_ticks,
+            0u);
+
+  Write("base.toml",
+        "[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
+        "pieces_every_ticks = 3\n");
+  Write("robot.toml", "include = \"base.toml\"\n" + std::string(kMotor));
+  EXPECT_EQ(ParseRobotConfig(Robot()).simulation.mujoco->pieces_every_ticks,
+            3u);
+
+  Write("robot.toml",
+        "include = \"base.toml\"\n[simulation.mujoco]\n"
+        "pieces_every_ticks = 0\n" +
+            std::string(kMotor));
+  EXPECT_EQ(ParseRobotConfig(Robot()).simulation.mujoco->pieces_every_ticks,
+            0u);
 }
 
 struct StartPoseParseCase {

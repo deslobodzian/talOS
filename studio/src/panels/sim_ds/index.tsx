@@ -1,8 +1,9 @@
 // Simulation-only Virtual Driver Station (`Sim DS`) panel (REQ-DEV-05,
 // REQ-SAFE-35): polls bridge capabilities & status, streams POST /api/sim/ds
-// at 20 Hz while controlling with a single-in-flight guard, supports keyboard
-// drive (WASD/Arrows + Q/E + 1..8 + Space stop + blur safety zeroing) and
-// HTML5 Gamepad API (`navigator.getGamepads()`).
+// at ~60 Hz while controlling with a single-in-flight guard, supports smooth
+// keyboard drive (WASD/Arrows + Q/E + Shift precision + 1..8 + instant Space
+// E-stop & blur fail-closed zeroing) and HTML5 Gamepad API
+// (`navigator.getGamepads()`).
 
 import {useCallback, useEffect, useRef, useState} from 'react';
 
@@ -12,9 +13,11 @@ import {fetchJsonResult} from '../../data/http';
 import {
   type BrowserGamepadLike,
   buildSimDsPayload,
-  computeKeyboardJoystick,
+  createKeyboardDriveState,
   type GamepadAxisProfile,
+  isKeyboardDriveActive,
   isTextInputTarget,
+  type KeyboardDriveState,
   mapBrowserGamepad,
   parseSimCapabilities,
   parseSimDsStatus,
@@ -24,6 +27,8 @@ import {
   type SimDsMode,
   type SimDsRequestPayload,
   type SimDsStation,
+  stepKeyboardDrive,
+  zeroKeyboardDriveState,
 } from '../../data/sim_ds';
 import type {PanelDefinition} from '../types';
 import {SimDsPanelView, type SimDsViewProps} from './view';
@@ -36,11 +41,32 @@ export type SimDsConfig = Record<string, never>;
 const defaultConfig: SimDsConfig = {};
 const parseConfig = (_raw: unknown): SimDsConfig => ({});
 
-const DRIVE_KEY_CODES = new Set([
+const DRIVE_MOTION_KEY_CODES = new Set([
   'KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE',
   'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
+]);
+
+const DRIVE_KEY_CODES = new Set([
+  ...DRIVE_MOTION_KEY_CODES,
   'Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5', 'Digit6', 'Digit7', 'Digit8',
 ]);
+
+const SHIFT_KEY_CODES = new Set(['ShiftLeft', 'ShiftRight']);
+
+function hasDriveMotionKey(pressed: ReadonlySet<string>): boolean {
+  for (const code of DRIVE_MOTION_KEY_CODES) {
+    if (pressed.has(code)) return true;
+  }
+  return false;
+}
+
+function axesEqual(a: readonly number[], b: readonly number[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
 
 export type SimDsDispatchResult =
     {ok: true; sequence: number; port: number}|
@@ -127,6 +153,8 @@ function SimDsPanel() {
   const simDsEnabledRef = useRef(simDsEnabled);
   simDsEnabledRef.current = simDsEnabled;
   const pressedKeysRef = useRef<Set<string>>(new Set());
+  const kbdDriveRef = useRef<KeyboardDriveState>(createKeyboardDriveState());
+  const lastSampleMsRef = useRef<number|null>(null);
   const virtualButtonsRef = useRef(0);
   const inFlightRef = useRef(false);
   const mountedRef = useRef(true);
@@ -138,15 +166,34 @@ function SimDsPanel() {
     };
   }, []);
 
-  const sampleInput = useCallback((state: ControlState) => {
+  const resetKeyboardInput = useCallback(() => {
+    pressedKeysRef.current.clear();
+    zeroKeyboardDriveState(kbdDriveRef.current);
+    lastSampleMsRef.current = null;
+  }, []);
+
+  const sampleInput = useCallback((state: ControlState, opts?: {zero?: boolean}) => {
     const pad = readActiveBrowserGamepad();
     const virtualMask = virtualButtonsRef.current;
     const keys = pressedKeysRef.current;
-    const kbdSample = computeKeyboardJoystick(keys, state.axisProfile, virtualMask);
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    let dtSec = 0;
+    if (opts?.zero || !state.keyboardEnabled) {
+      zeroKeyboardDriveState(kbdDriveRef.current);
+      lastSampleMsRef.current = null;
+    } else {
+      dtSec = lastSampleMsRef.current === null ?
+          SIM_DS_HEARTBEAT_MS / 1000 :
+          Math.max(0, (nowMs - lastSampleMsRef.current) / 1000);
+      lastSampleMsRef.current = nowMs;
+    }
+    const kbdSample = stepKeyboardDrive(
+        kbdDriveRef.current, keys, dtSec, state.axisProfile, virtualMask);
 
     if (pad) {
       const gp = mapBrowserGamepad(pad, state.axisProfile, virtualMask);
-      const useKbdAxes = state.keyboardEnabled && keys.size > 0;
+      const useKbdAxes = state.keyboardEnabled &&
+          (hasDriveMotionKey(keys) || isKeyboardDriveActive(kbdDriveRef.current));
       return {
         gamepadName: pad.id || 'USB / Bluetooth Gamepad',
         overrideJoysticks: true,
@@ -167,13 +214,13 @@ function SimDsPanel() {
 
   const sendPayload = useCallback(async (
       nextState: ControlState,
-      extra?: {clearEstop?: boolean; release?: boolean; force?: boolean}) => {
+      extra?: {clearEstop?: boolean; release?: boolean; force?: boolean; zero?: boolean}) => {
     if (!bridgeHttpUrl || !simDsEnabledRef.current) return;
     if (inFlightRef.current && !extra?.force) return;
-    const input = sampleInput(nextState);
-    setGamepadName(input.gamepadName);
-    setDisplayAxes(input.axes);
-    setButtonsMask(input.buttons);
+    const input = sampleInput(nextState, {zero: extra?.zero});
+    setGamepadName(prev => prev === input.gamepadName ? prev : input.gamepadName);
+    setDisplayAxes(prev => axesEqual(prev, input.axes) ? prev : input.axes);
+    setButtonsMask(prev => prev === input.buttons ? prev : input.buttons);
 
     const payload = buildSimDsPayload({
       mode: nextState.mode,
@@ -227,7 +274,7 @@ function SimDsPanel() {
       setPortReady(false);
       setLastSequence(0);
       setError('');
-      pressedKeysRef.current.clear();
+      resetKeyboardInput();
       virtualButtonsRef.current = 0;
       setVirtualButtonsMask(0);
       setControl(prev => ({
@@ -296,7 +343,7 @@ function SimDsPanel() {
     };
   }, [bridgeHttpUrl]);
 
-  // 20 Hz heartbeat while controlling, plus live gamepad/axis UI preview.
+  // ~60 Hz heartbeat while controlling, plus live gamepad/axis UI preview.
   useEffect(() => {
     if (!simDsEnabled || !bridgeHttpUrl) return;
     const id = setInterval(() => {
@@ -305,15 +352,15 @@ function SimDsPanel() {
         void sendPayload(state);
       } else {
         const input = sampleInput(state);
-        setGamepadName(input.gamepadName);
-        setDisplayAxes(input.axes);
-        setButtonsMask(input.buttons);
+        setGamepadName(prev => prev === input.gamepadName ? prev : input.gamepadName);
+        setDisplayAxes(prev => axesEqual(prev, input.axes) ? prev : input.axes);
+        setButtonsMask(prev => prev === input.buttons ? prev : input.buttons);
       }
     }, SIM_DS_HEARTBEAT_MS);
     return () => clearInterval(id);
   }, [simDsEnabled, bridgeHttpUrl, sendPayload, sampleInput]);
 
-  // Keyboard drive + Space emergency stop + window blur fail-closed zeroing.
+  // Keyboard drive + instant Space emergency stop + instant window blur zeroing.
   useEffect(() => {
     if (!simDsEnabled || typeof window === 'undefined') return;
 
@@ -324,7 +371,7 @@ function SimDsPanel() {
       if (e.code === 'Space' && state.controlling &&
           (state.enabled || state.keyboardEnabled)) {
         e.preventDefault();
-        pressedKeysRef.current.clear();
+        resetKeyboardInput();
         const next: ControlState = {
           ...state,
           controlling: true,
@@ -333,18 +380,22 @@ function SimDsPanel() {
         };
         controlRef.current = next;
         setControl(next);
-        void sendPayload(next, {force: true});
+        void sendPayload(next, {force: true, zero: true});
         return;
       }
 
       if (!state.keyboardEnabled) return;
+      if (SHIFT_KEY_CODES.has(e.code)) {
+        pressedKeysRef.current.add(e.code);
+        return;
+      }
       if (DRIVE_KEY_CODES.has(e.code)) {
         e.preventDefault();
         if (!pressedKeysRef.current.has(e.code)) {
           pressedKeysRef.current.add(e.code);
           const input = sampleInput(state);
-          setDisplayAxes(input.axes);
-          setButtonsMask(input.buttons);
+          setDisplayAxes(prev => axesEqual(prev, input.axes) ? prev : input.axes);
+          setButtonsMask(prev => prev === input.buttons ? prev : input.buttons);
         }
       }
     };
@@ -352,28 +403,30 @@ function SimDsPanel() {
     const onKeyUp = (e: KeyboardEvent) => {
       if (pressedKeysRef.current.delete(e.code)) {
         const input = sampleInput(controlRef.current);
-        setDisplayAxes(input.axes);
-        setButtonsMask(input.buttons);
+        setDisplayAxes(prev => axesEqual(prev, input.axes) ? prev : input.axes);
+        setButtonsMask(prev => prev === input.buttons ? prev : input.buttons);
       }
     };
 
     const onBlur = () => {
-      const hadInput = pressedKeysRef.current.size > 0 || virtualButtonsRef.current !== 0;
-      pressedKeysRef.current.clear();
+      const hadInput = pressedKeysRef.current.size > 0 ||
+          isKeyboardDriveActive(kbdDriveRef.current) ||
+          virtualButtonsRef.current !== 0;
+      resetKeyboardInput();
       virtualButtonsRef.current = 0;
       setVirtualButtonsMask(0);
       const state = controlRef.current;
-      const input = sampleInput(state);
-      setDisplayAxes(input.axes);
-      setButtonsMask(input.buttons);
+      const input = sampleInput(state, {zero: true});
+      setDisplayAxes(prev => axesEqual(prev, input.axes) ? prev : input.axes);
+      setButtonsMask(prev => prev === input.buttons ? prev : input.buttons);
       if (hadInput && state.controlling) {
-        void sendPayload(state, {force: true});
+        void sendPayload(state, {force: true, zero: true});
       }
     };
 
     const onGamepadChange = () => {
       const input = sampleInput(controlRef.current);
-      setGamepadName(input.gamepadName);
+      setGamepadName(prev => prev === input.gamepadName ? prev : input.gamepadName);
     };
 
     window.addEventListener('keydown', onKeyDown);
@@ -388,11 +441,11 @@ function SimDsPanel() {
       window.removeEventListener('gamepadconnected', onGamepadChange);
       window.removeEventListener('gamepaddisconnected', onGamepadChange);
     };
-  }, [simDsEnabled, sendPayload, sampleInput]);
+  }, [simDsEnabled, sendPayload, sampleInput, resetKeyboardInput]);
 
   const updateAndSend = (
       updater: (prev: ControlState) => ControlState,
-      extra?: {clearEstop?: boolean; release?: boolean}) => {
+      extra?: {clearEstop?: boolean; release?: boolean; zero?: boolean}) => {
     const next = updater(controlRef.current);
     controlRef.current = next;
     setControl(next);
@@ -418,13 +471,15 @@ function SimDsPanel() {
   };
 
   const handleEStop = () => {
-    pressedKeysRef.current.clear();
-    updateAndSend(prev => ({
-      ...prev,
-      controlling: true,
-      enabled: false,
-      estop: true
-    }));
+    resetKeyboardInput();
+    updateAndSend(
+        prev => ({
+          ...prev,
+          controlling: true,
+          enabled: false,
+          estop: true
+        }),
+        {zero: true});
   };
 
   const handleClearEStop = () => {
@@ -434,7 +489,7 @@ function SimDsPanel() {
   };
 
   const handleRelease = () => {
-    pressedKeysRef.current.clear();
+    resetKeyboardInput();
     virtualButtonsRef.current = 0;
     setVirtualButtonsMask(0);
     updateAndSend(
@@ -444,7 +499,7 @@ function SimDsPanel() {
           enabled: false,
           keyboardEnabled: false
         }),
-        {release: true});
+        {release: true, zero: true});
   };
 
   const handleSelectAlliance = (alliance: SimDsAlliance) => {
@@ -456,12 +511,14 @@ function SimDsPanel() {
   };
 
   const handleToggleKeyboard = () => {
-    pressedKeysRef.current.clear();
-    updateAndSend(prev => ({
-      ...prev,
-      controlling: true,
-      keyboardEnabled: !prev.keyboardEnabled
-    }));
+    resetKeyboardInput();
+    updateAndSend(
+        prev => ({
+          ...prev,
+          controlling: true,
+          keyboardEnabled: !prev.keyboardEnabled
+        }),
+        {zero: true});
   };
 
   const handleSelectAxisProfile = (axisProfile: GamepadAxisProfile) => {

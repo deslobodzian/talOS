@@ -54,6 +54,8 @@ std::int64_t SafeWaitNs(const EgressBudget& bucket, std::size_t bytes,
 // total, as before the drive feed existed.
 struct EgressPlan {
   static constexpr double kTotalBytesPerSecond = EgressBudget::kBytesPerSecond;
+  // Local loopback simulation budget (--sim only; never used on a real robot).
+  static constexpr double kSimTotalBytesPerSecond = 4'000'000.0;
 
   double programmer_bytes_per_s{kTotalBytesPerSecond};  // the shared bucket
   double programmer_client_bytes_per_s{kTotalBytesPerSecond};
@@ -61,10 +63,14 @@ struct EgressPlan {
   std::size_t drive_clients{0};        // the drive slots; 0: no /drive
 
   // Reserves `drive_clients * drive_budget_bytes_per_s` for drive clients and
-  // divides the remainder among `max_clients` programmer clients. Throws
-  // std::invalid_argument on invalid counts or zero remaining budget.
+  // divides the remainder among `max_clients` programmer clients.
   static EgressPlan Of(std::size_t max_clients, std::uint32_t drive_clients,
-                       std::uint32_t drive_budget_bytes_per_s);
+                       std::uint32_t drive_budget_bytes_per_s,
+                       double total_bytes_per_s = kTotalBytesPerSecond);
+  // kSimTotalBytesPerSecond for --sim; 160,000 B/s FRC radio cap otherwise.
+  static EgressPlan ForMode(bool simulation, std::size_t max_clients,
+                            std::uint32_t drive_clients,
+                            std::uint32_t drive_budget_bytes_per_s);
 };
 
 // Every send's budget: a programmer client's is charged to its own bucket

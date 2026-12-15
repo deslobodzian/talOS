@@ -10,8 +10,15 @@ import {
 } from './disabled_writes';
 import type {DriverStationMode} from './types';
 
-export const SIM_DS_HEARTBEAT_MS = 50;
+export const SIM_DS_HEARTBEAT_MS = 16;
 export const SIM_DS_STATUS_POLL_MS = 1000;
+export const KEYBOARD_SLOW_SCALE = 0.4;
+export const KEYBOARD_TURN_SCALE = 0.65;
+export const KEYBOARD_ACCEL_RATE = 4.5;
+export const KEYBOARD_DECEL_RATE = 8.5;
+export const KEYBOARD_TURN_ACCEL_RATE = 4.0;
+export const KEYBOARD_TURN_DECEL_RATE = 7.5;
+const KEYBOARD_MAX_DT_S = 0.1;
 export const SIM_DS_DISPLAY_AXIS_COUNT = 6;
 export const SIM_DS_DISPLAY_BUTTON_COUNT = 8;
 export const SIM_DS_HOLD_BUTTON_COUNT = 6;
@@ -147,6 +154,78 @@ export function computeKeyboardJoystick(
   }
 
   return {axes, buttons, povs: [-1]};
+}
+
+export interface KeyboardDriveState {
+  strafe: number;
+  forward: number;
+  turn: number;
+}
+
+export function createKeyboardDriveState(): KeyboardDriveState {
+  return {strafe: 0, forward: 0, turn: 0};
+}
+
+// Instant fail-closed zeroing for Spacebar E-stop, window blur, and release
+// (never ramped).
+export function zeroKeyboardDriveState(state: KeyboardDriveState): void {
+  state.strafe = 0;
+  state.forward = 0;
+  state.turn = 0;
+}
+
+export function isKeyboardDriveActive(state: Readonly<KeyboardDriveState>): boolean {
+  return state.strafe !== 0 || state.forward !== 0 || state.turn !== 0;
+}
+
+function approachAxis(
+    current: number,
+    target: number,
+    accelRate: number,
+    decelRate: number,
+    dtSec: number): number {
+  if (dtSec <= 0 || current === target) return clampAxis(current);
+  const slowingOrReversing =
+      target === 0 ||
+      (current !== 0 && Math.sign(target) !== Math.sign(current)) ||
+      Math.abs(target) < Math.abs(current);
+  const step = (slowingOrReversing ? decelRate : accelRate) * dtSec;
+  const diff = target - current;
+  if (Math.abs(diff) <= step) return clampAxis(target);
+  return clampAxis(current + Math.sign(diff) * step);
+}
+
+// Steps smooth analog keyboard velocity ramping in place: ramps linear and
+// turn axes smoothly instead of bang-bang 0/±1, brakes crisply on release or
+// direction reversal, applies a controlled turn rate on Q/E, and scales to
+// `KEYBOARD_SLOW_SCALE` (~40%) while ShiftLeft/ShiftRight is held.
+export function stepKeyboardDrive(
+    state: KeyboardDriveState,
+    pressedKeys: ReadonlySet<string>,
+    dtSec: number,
+    profile: GamepadAxisProfile = 'sim_axis2',
+    extraButtonsMask = 0): SimDsJoystickSample {
+  const raw = computeKeyboardJoystick(pressedKeys, 'sim_axis2', extraButtonsMask);
+  const slow = hasAnyKey(pressedKeys, ['ShiftLeft', 'ShiftRight', 'Shift']);
+  const scale = slow ? KEYBOARD_SLOW_SCALE : 1;
+  const targetStrafe = raw.axes[0] * scale;
+  const targetForward = raw.axes[1] * scale;
+  const targetTurn = raw.axes[2] * KEYBOARD_TURN_SCALE * scale;
+
+  const dt = Number.isFinite(dtSec) && dtSec > 0 ?
+      Math.min(dtSec, KEYBOARD_MAX_DT_S) :
+      0;
+  state.strafe = approachAxis(
+      state.strafe, targetStrafe, KEYBOARD_ACCEL_RATE, KEYBOARD_DECEL_RATE, dt);
+  state.forward = approachAxis(
+      state.forward, targetForward, KEYBOARD_ACCEL_RATE, KEYBOARD_DECEL_RATE, dt);
+  state.turn = approachAxis(
+      state.turn, targetTurn, KEYBOARD_TURN_ACCEL_RATE, KEYBOARD_TURN_DECEL_RATE, dt);
+
+  const axes = profile === 'xbox_axis4' ?
+      [state.strafe, state.forward, 0, 0, state.turn, 0] :
+      [state.strafe, state.forward, state.turn, 0, 0, 0];
+  return {axes, buttons: raw.buttons, povs: raw.povs};
 }
 
 // Maps standard HTML5 D-pad buttons 12 (Up), 13 (Down), 14 (Left), 15 (Right)

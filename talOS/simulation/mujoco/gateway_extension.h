@@ -104,6 +104,10 @@ class MujocoGatewayExtension final : public GatewayExtension {
     std::function<int64_t()> wall_clock_ns;
     std::ostream* log{nullptr};      // stderr
     std::ostream* summary{nullptr};  // stdout, after the gateway's summary
+    // Optional override for /sim/telemetry/pieces and /sim/state/wheels tick
+    // cadence (0 = config's [simulation.mujoco] pieces_every_ticks, or
+    // automatic PiecesEveryTicks(period_us) when both are 0).
+    uint32_t pieces_every_ticks{0};
     // Optional override for /sim/state/vision tick cadence (0 = automatic from
     // VisionEveryTicks(period_us), defaulting to 3 ticks at 200 Hz).
     uint32_t vision_every_ticks{0};
@@ -183,6 +187,7 @@ class MujocoGatewayExtension final : public GatewayExtension {
   // The last /sim/state/vision message AfterTick built (valid when
   // [simulation.mujoco.vision] is configured).
   const ::sim::VisionVisibility& vision_visibility() const { return vision_; }
+  uint32_t pieces_every_ticks() const { return pieces_every_; }
   uint32_t vision_every_ticks() const { return vision_every_; }
   uint64_t vision_rays_cast() const { return vision_rays_cast_; }
   bool detections_enabled() const { return detections_enabled_; }

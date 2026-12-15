@@ -157,6 +157,10 @@ struct SimulationMujocoConfig {
   // Whether MuJoCo puts resting free bodies to sleep (the robot's never
   // sleep): on by default unless a file sets sleeping = false.
   bool sleeping{true};
+  // Optional override for /sim/telemetry/pieces and /sim/state/wheels publish
+  // cadence in gateway ticks (0 = automatic PiecesEveryTicks(period_us),
+  // defaulting to ~20 Hz).
+  std::uint32_t pieces_every_ticks{0};
   std::optional<SimulationMujocoVisionConfig> vision;
   bool operator==(const SimulationMujocoConfig&) const = default;
 };

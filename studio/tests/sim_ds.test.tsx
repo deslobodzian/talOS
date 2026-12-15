@@ -11,12 +11,19 @@ import {renderToStaticMarkup} from 'react-dom/server';
 import {
   buildSimDsPayload,
   computeKeyboardJoystick,
+  createKeyboardDriveState,
   describeRequestedVsActual,
+  isKeyboardDriveActive,
   isTextInputTarget,
+  KEYBOARD_SLOW_SCALE,
+  KEYBOARD_TURN_SCALE,
   mapBrowserGamepad,
   mapDpadToPov,
   parseSimCapabilities,
   parseSimDsStatus,
+  SIM_DS_HEARTBEAT_MS,
+  stepKeyboardDrive,
+  zeroKeyboardDriveState,
   type BrowserGamepadLike,
 } from '../src/data/sim_ds';
 import {createStaticStudio, StudioProvider} from '../src/data/studio';
@@ -92,6 +99,63 @@ test('computeKeyboardJoystick maps WASD/Arrows, Q/E turn profiles, and buttons 1
       new Set(['KeyW', 'KeyS', 'KeyA', 'KeyD', 'KeyQ', 'KeyE']), 'sim_axis2');
   assert.deepEqual(cancelled.axes, [0, 0, 0, 0, 0, 0]);
   for (const v of cancelled.axes) assert.ok(!Object.is(v, -0));
+});
+
+// REQ-DEV-05, REQ-SAFE-35
+test('stepKeyboardDrive runs at 60 Hz with smooth acceleration, crisp decel, controlled turn, Shift slow mode, and instant E-stop zeroing', () => {
+  assert.equal(SIM_DS_HEARTBEAT_MS, 16);
+  const dt = SIM_DS_HEARTBEAT_MS / 1000;
+  const state = createKeyboardDriveState();
+  assert.equal(isKeyboardDriveActive(state), false);
+
+  // First 16 ms tick ramps smoothly (never bang-bang ±1.0).
+  const first = stepKeyboardDrive(state, new Set(['KeyW', 'KeyE']), dt, 'sim_axis2');
+  assert.ok(first.axes[1] < 0 && first.axes[1] > -0.2, `expected gentle ramp, got ${first.axes[1]}`);
+  assert.ok(first.axes[2] > 0 && first.axes[2] < 0.2, `expected gentle turn ramp, got ${first.axes[2]}`);
+  assert.equal(isKeyboardDriveActive(state), true);
+
+  // Holding W + E reaches full forward (-1) and controlled turn (+KEYBOARD_TURN_SCALE).
+  let steady = first;
+  for (let i = 0; i < 20; i++) {
+    steady = stepKeyboardDrive(state, new Set(['KeyW', 'KeyE']), dt, 'sim_axis2');
+  }
+  assert.equal(steady.axes[1], -1);
+  assert.ok(Math.abs(steady.axes[2] - KEYBOARD_TURN_SCALE) < 1e-6);
+
+  // Releasing keys decelerates crisply to exact 0 faster than acceleration.
+  let decelTicks = 0;
+  let released = steady;
+  while (isKeyboardDriveActive(state) && decelTicks < 30) {
+    released = stepKeyboardDrive(state, new Set(), dt, 'sim_axis2');
+    decelTicks++;
+  }
+  assert.ok(decelTicks <= 10, `expected crisp stop <= 10 ticks, took ${decelTicks}`);
+  assert.deepEqual(released.axes, [0, 0, 0, 0, 0, 0]);
+  for (const v of released.axes) assert.ok(!Object.is(v, -0));
+
+  // ShiftLeft / ShiftRight precision slow mode caps linear & turn to ~40%.
+  for (const shiftCode of ['ShiftLeft', 'ShiftRight']) {
+    zeroKeyboardDriveState(state);
+    let slowSample = stepKeyboardDrive(
+        state, new Set(['KeyD', 'KeyQ', shiftCode]), dt, 'xbox_axis4');
+    for (let i = 0; i < 20; i++) {
+      slowSample = stepKeyboardDrive(
+          state, new Set(['KeyD', 'KeyQ', shiftCode]), dt, 'xbox_axis4');
+    }
+    assert.ok(Math.abs(slowSample.axes[0] - KEYBOARD_SLOW_SCALE) < 1e-6);
+    assert.ok(
+        Math.abs(slowSample.axes[4] - (-KEYBOARD_TURN_SCALE * KEYBOARD_SLOW_SCALE)) < 1e-6);
+  }
+
+  // Instant fail-closed zeroing (Spacebar E-stop / window blur) zeroes immediately, never ramped.
+  for (let i = 0; i < 20; i++) {
+    stepKeyboardDrive(state, new Set(['KeyW', 'KeyD', 'KeyE']), dt, 'sim_axis2');
+  }
+  assert.equal(isKeyboardDriveActive(state), true);
+  zeroKeyboardDriveState(state);
+  assert.equal(isKeyboardDriveActive(state), false);
+  const afterZero = stepKeyboardDrive(state, new Set(), dt, 'sim_axis2');
+  assert.deepEqual(afterZero.axes, [0, 0, 0, 0, 0, 0]);
 });
 
 // REQ-DEV-05

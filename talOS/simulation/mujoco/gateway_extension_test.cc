@@ -1456,5 +1456,44 @@ objective_sites = [{ site = "goal_clear", radius_m = 0.35, id = 11 }]
                std::invalid_argument);
 }
 
+// [simulation.mujoco] pieces_every_ticks: 0 keeps 20 Hz; 3 publishes every 3.
+TEST(MujocoGatewayExtension, PiecesEveryTicksOverride) {
+  InstallMujocoProcessHandlers();
+  const auto dir = std::filesystem::path(::testing::TempDir()) / "ext_pieces_n";
+  std::filesystem::create_directories(dir);
+  std::ofstream(dir / "swerve.xml") << ExtSwerveRobotXml();
+  std::ofstream(dir / "robot.toml")
+      << "[robot]\nperiod_us = 5000\ncommand_timeout_us = 100000\n"
+      << SwerveMotorsToml() << "\n[simulation.mujoco]\n"
+      << "robot_model = \"swerve.xml\"\npieces_every_ticks = 3\n";
+  auto cfg = config::ParseRobotConfig((dir / "robot.toml").string());
+  ASSERT_EQ(cfg.simulation.mujoco->pieces_every_ticks, 3u);
+  const hardware::sim::PhysicsOptions opts{.start_x_m = 2.0, .start_y_m = 2.0};
+  auto run = [&](uint32_t opt_every = 0) {
+    MujocoGatewayExtension e(
+        {.pieces_every_ticks = opt_every, .tests_only_skip_writes = true});
+    hardware::sim::PhysicsSimBackend b(opts);
+    b.SetLocalMotorTypes(cfg.hardware);
+    e.Configure(cfg, opts, b);
+    EXPECT_TRUE(b.Configure(cfg.hardware));
+    uint64_t expected_ts = 0;
+    int updates = 0;
+    for (uint64_t t = 0; t <= 9; ++t) {
+      e.AfterTick((t + 1) * 5000);
+      if (t % e.pieces_every_ticks() == 0) {
+        expected_ts = (t + 1) * 5000 * 1000;
+        ++updates;
+      }
+      EXPECT_EQ(e.game_pieces().sample_time_ns(), expected_ts);
+      EXPECT_EQ(e.wheel_contacts().sample_time_ns(), expected_ts);
+    }
+    return std::pair{e.pieces_every_ticks(), updates};
+  };
+  EXPECT_EQ(run(), (std::pair{3u, 4}));
+  EXPECT_EQ(run(/*opt_every=*/2), (std::pair{2u, 5}));
+  cfg.simulation.mujoco->pieces_every_ticks = 0;
+  EXPECT_EQ(run(), (std::pair{10u, 1}));
+}
+
 }  // namespace
 }  // namespace talos::simulation::mujoco

@@ -722,7 +722,12 @@ void MujocoGatewayExtension::Configure(
     WriteAtomicTextFile(sim_scene_out_, serialized);
   }
 
-  const uint32_t new_pieces_every = PiecesEveryTicks(config.hardware.period_us);
+  const uint32_t new_pieces_every =
+      options_.pieces_every_ticks > 0
+          ? options_.pieces_every_ticks
+          : (model.pieces_every_ticks > 0
+                 ? model.pieces_every_ticks
+                 : PiecesEveryTicks(config.hardware.period_us));
   const uint32_t new_vision_every =
       options_.vision_every_ticks > 0
           ? options_.vision_every_ticks

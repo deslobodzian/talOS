@@ -1,0 +1,779 @@
+// Imperative 3D scene controller, uncapped rAF invalidator, smooth Chase
+// camera rig, and Pose3d config parsing for Pose3dPanel (REQ-DEV-42,
+// REQ-DEV-43, REQ-DEV-51, REQ-DEV-56).
+
+import {
+  type MutableRefObject,
+  useCallback,
+  useEffect,
+  useRef
+} from 'react';
+import {useFrame, useThree} from '@react-three/fiber';
+import * as THREE from 'three';
+import {OrbitControls} from 'three/examples/jsm/controls/OrbitControls.js';
+
+import type {Pose, Snapshot} from '../../core';
+import {readingClock, sampleStale} from '../../data/freshness';
+import {pieceMatrices, type PiecesSnapshot} from '../../data/pieces';
+import {
+  readVisionVisibility,
+  readWheelContacts,
+  resolveViewportPoses,
+  type GhostKind,
+  type SimSceneState,
+  type VisionVisibilityState
+} from '../../data/sim_scene';
+import {useStudio, type Studio} from '../../data/studio';
+import type {ChannelInfo} from '../../data/types';
+import {readEgoPose3d, readWorldState} from '../../data/world_state';
+import {
+  updateRobotMechanisms,
+  type MechanismRig
+} from './robot_mechanisms';
+import {cameraPresetView, type CameraPreset} from './scene_geometry';
+import {
+  advanceWheelSpins,
+  updateSwerveModulesGroup
+} from './swerve_robot';
+import {updateCamerasVisibility, updateTagsVisibility} from './vision_overlay';
+import type {WorldObjectsPool} from './world_objects';
+
+export type Pose3dLayers = {
+  scene: boolean;
+  wheels: boolean;
+  ghost: boolean;
+  vision: boolean;
+  world: boolean;
+  worldMeta: boolean;
+  mechanisms: boolean;
+};
+
+export type Pose3dConfig = {
+  camera: CameraPreset;
+  layers: Pose3dLayers;
+};
+
+export const defaultPose3dConfig: Pose3dConfig = {
+  camera: 'iso',
+  layers: {
+    scene: true,
+    wheels: true,
+    ghost: true,
+    vision: true,
+    world: true,
+    worldMeta: true,
+    mechanisms: true
+  }
+};
+
+const asBool = (v: unknown, fallback: boolean) =>
+    typeof v === 'boolean' ? v : fallback;
+
+// Uncapped native requestAnimationFrame cadence (0 ms artificial sleep) so
+// WebGL renders at full monitor refresh (60/120+ FPS) while still coalescing
+// multiple telemetry pushes arriving within the same rAF frame.
+export const SCENE_REDRAW_INTERVAL_MS = 0;
+
+// Critically-damped exponential smoothing rates (1/s) for the Chase camera:
+// camera boom floats smoothly behind the chassis while the look-ahead target
+// tracks slightly faster so the robot stays framed during sharp turns.
+export const CHASE_POS_SMOOTHING = 10;
+export const CHASE_TARGET_SMOOTHING = 14;
+const CHASE_CONVERGE_EPSILON_SQ = 1e-6;
+const CHASE_MAX_DT_S = 0.05;
+
+export function parsePose3dConfig(raw: unknown): Pose3dConfig {
+  const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ?
+      raw as Record<string, unknown> :
+      {};
+  const layersRaw = obj.layers && typeof obj.layers === 'object' &&
+          !Array.isArray(obj.layers) ?
+      obj.layers as Record<string, unknown> :
+      {};
+  const camera: CameraPreset =
+      obj.camera === 'iso' || obj.camera === 'top' || obj.camera === 'chase' ?
+      obj.camera :
+      defaultPose3dConfig.camera;
+  return {
+    camera,
+    layers: {
+      scene: asBool(layersRaw.scene, defaultPose3dConfig.layers.scene),
+      wheels: asBool(layersRaw.wheels, defaultPose3dConfig.layers.wheels),
+      ghost: asBool(layersRaw.ghost, defaultPose3dConfig.layers.ghost),
+      vision: asBool(layersRaw.vision, defaultPose3dConfig.layers.vision),
+      world: asBool(layersRaw.world, defaultPose3dConfig.layers.world),
+      worldMeta: asBool(layersRaw.worldMeta, defaultPose3dConfig.layers.worldMeta),
+      mechanisms: asBool(layersRaw.mechanisms, defaultPose3dConfig.layers.mechanisms)
+    }
+  };
+}
+
+export type CoalescedInvalidator = {
+  request(): void;
+  requestImmediate(): void;
+  dispose(): void;
+};
+
+export type StructuralSceneInput = {
+  layers: Pose3dLayers;
+  simSceneStatus: SimSceneState['status'];
+  hasSimScene: boolean;
+  fieldGlbRevision: number|null;
+  robotGlbRevision: number|null;
+  robotVisible: boolean;
+  robotStale: boolean;
+  ghostKind: GhostKind|null;
+  hasSlab: boolean;
+  slabLengthM?: number;
+  slabWidthM?: number;
+  gridM: number;
+  centreX: number;
+  centreY: number;
+};
+
+// Produces a compact revision key covering only structural scene visibility
+// and asset state (layer toggles, GLB mount/clear, simScene status, slab/grid,
+// robot/ghost presence) — excluding high-rate telemetry snapshot values.
+export function structuralSceneRevision(input: StructuralSceneInput): string {
+  return [
+    input.layers.scene ? 1 : 0,
+    input.layers.wheels ? 1 : 0,
+    input.layers.ghost ? 1 : 0,
+    input.layers.vision ? 1 : 0,
+    input.layers.world ? 1 : 0,
+    input.layers.worldMeta ? 1 : 0,
+    input.layers.mechanisms ? 1 : 0,
+    input.simSceneStatus,
+    input.hasSimScene ? 1 : 0,
+    input.fieldGlbRevision === null ? 'no-field-glb' : `field-glb:${input.fieldGlbRevision}`,
+    input.robotGlbRevision === null ? 'no-robot-glb' : `robot-glb:${input.robotGlbRevision}`,
+    input.robotVisible ? 1 : 0,
+    input.robotStale ? 1 : 0,
+    input.ghostKind ?? 'no-ghost',
+    input.hasSlab ? `${input.slabLengthM ?? 0}:${input.slabWidthM ?? 0}` : 'no-slab',
+    input.gridM,
+    input.centreX,
+    input.centreY
+  ].join('|');
+}
+
+export function syncStructuralRedraw(
+    previousRevision: string|null,
+    nextRevision: string,
+    invalidator: Pick<CoalescedInvalidator, 'requestImmediate'>): {
+  revision: string;
+  changed: boolean;
+} {
+  if (previousRevision === nextRevision) {
+    return {revision: nextRevision, changed: false};
+  }
+  invalidator.requestImmediate();
+  return {revision: nextRevision, changed: true};
+}
+
+// Coalesces high-frequency scene mutations into `invalidate()` calls.
+// With the default `minIntervalMs = 0`, `request()` forwards directly to R3F's
+// `invalidate()` without an extra `requestAnimationFrame` hop (which would
+// otherwise halve a 60 Hz monitor to 30 Hz because R3F schedules its own rAF
+// inside `invalidate()`). An explicit positive `minIntervalMs` preserves
+// trailing-edge rAF pacing.
+export function createCoalescedInvalidator(
+    invalidate: () => void,
+    minIntervalMs = SCENE_REDRAW_INTERVAL_MS,
+    now: () => number = () =>
+        typeof performance !== 'undefined' ? performance.now() : Date.now()): CoalescedInvalidator {
+  let lastMs = -Infinity;
+  let pending = false;
+  let disposed = false;
+  let timerId: ReturnType<typeof setTimeout>|null = null;
+  let rafId: number|null = null;
+
+  const cancelScheduled = () => {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
+    if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+  };
+
+  const fire = () => {
+    if (disposed) return;
+    pending = false;
+    lastMs = now();
+    invalidate();
+  };
+
+  const scheduleRaf = () => {
+    if (disposed) return;
+    if (typeof requestAnimationFrame === 'function') {
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        fire();
+      });
+    } else {
+      timerId = setTimeout(() => {
+        timerId = null;
+        fire();
+      }, 0);
+    }
+  };
+
+  return {
+    request() {
+      if (disposed) return;
+      if (minIntervalMs <= 0) {
+        // R3F's invalidate() is already idempotent within a frame and schedules
+        // a single native rAF render pass; avoid an intermediate rAF hop.
+        lastMs = now();
+        invalidate();
+        return;
+      }
+      if (pending) return;
+      pending = true;
+      const elapsed = now() - lastMs;
+      if (elapsed >= minIntervalMs) {
+        scheduleRaf();
+      } else {
+        timerId = setTimeout(() => {
+          timerId = null;
+          scheduleRaf();
+        }, Math.max(0, minIntervalMs - elapsed));
+      }
+    },
+    requestImmediate() {
+      if (disposed) return;
+      cancelScheduled();
+      pending = false;
+      lastMs = now();
+      invalidate();
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      pending = false;
+      cancelScheduled();
+    }
+  };
+}
+
+export function readChassisFromStudio(studio: Studio): {pose: Pose; stale: boolean}|null {
+  const source = studio.source;
+  const reading = source.chassis();
+  return reading && {
+    pose: reading.pose,
+    stale: sampleStale(reading.sample_ns, readingClock(source.playback))
+  };
+}
+
+export function isChannelStaleInStudio(studio: Studio, name: string): boolean {
+  const source = studio.source;
+  return sampleStale(
+      source.channelSample(name, source.playback.cursor_ns)?.timestamp_ns ?? null,
+      readingClock(source.playback));
+}
+
+function visionSignature(v: VisionVisibilityState): string {
+  if (!v.available) return 'off';
+  let cams = '';
+  for (let i = 0; i < v.cameras.length; i++) {
+    cams += `${v.cameras[i].camera_id}:${v.cameras[i].visible_tag_mask.toString(16)},`;
+  }
+  return `${v.camera_count}:${v.tag_count}:${v.any_visible_mask.toString(16)}:${cams}`;
+}
+
+// Advances Chase camera position and look-at target in place via frame-rate
+// independent exponential smoothing (`1 - exp(-k * dt)`). Returns true while
+// still converging so the demand-mode render loop stays alive, and snaps to
+// the exact target returning false once within 1 mm.
+export function stepChaseCamera(
+    currentPos: THREE.Vector3,
+    currentTarget: THREE.Vector3,
+    desiredPos: THREE.Vector3,
+    desiredTarget: THREE.Vector3,
+    dtSec: number): boolean {
+  if (currentPos.distanceToSquared(desiredPos) <= CHASE_CONVERGE_EPSILON_SQ &&
+      currentTarget.distanceToSquared(desiredTarget) <= CHASE_CONVERGE_EPSILON_SQ) {
+    currentPos.copy(desiredPos);
+    currentTarget.copy(desiredTarget);
+    return false;
+  }
+  const dt = Number.isFinite(dtSec) && dtSec > 0 ?
+      Math.min(dtSec, CHASE_MAX_DT_S) :
+      0;
+  if (dt === 0) return true;
+
+  const alphaPos = 1 - Math.exp(-CHASE_POS_SMOOTHING * dt);
+  const alphaTarget = 1 - Math.exp(-CHASE_TARGET_SMOOTHING * dt);
+  currentPos.lerp(desiredPos, alphaPos);
+  currentTarget.lerp(desiredTarget, alphaTarget);
+
+  if (currentPos.distanceToSquared(desiredPos) <= CHASE_CONVERGE_EPSILON_SQ &&
+      currentTarget.distanceToSquared(desiredTarget) <= CHASE_CONVERGE_EPSILON_SQ) {
+    currentPos.copy(desiredPos);
+    currentTarget.copy(desiredTarget);
+    return false;
+  }
+  return true;
+}
+
+export type CameraRigHandle = {
+  chaseUpdate(pose: Pose|null): void;
+};
+
+// Orbit navigation with camera preset switching (`Iso`, `Top`, `Chase`).
+// `Chase` snaps immediately on mount/preset switch and smoothly converges via
+// exponential damping inside R3F `useFrame` during live driving.
+export function CameraRig({
+  preset,
+  presetVersion,
+  centre,
+  fieldSpanM,
+  getRobotPose,
+  rigRef
+}: {
+  preset: CameraPreset;
+  presetVersion: number;
+  centre: [number, number];
+  fieldSpanM: number;
+  getRobotPose: () => Pose|null;
+  rigRef: MutableRefObject<CameraRigHandle|null>;
+}) {
+  const {camera, gl, invalidate} = useThree();
+  const controlsRef = useRef<OrbitControls|null>(null);
+  const suppressChangeRef = useRef(false);
+  const presetRef = useRef(preset);
+  const centreRef = useRef(centre);
+  const fieldSpanRef = useRef(fieldSpanM);
+  const getRobotPoseRef = useRef(getRobotPose);
+  const chaseTargetPosRef = useRef(new THREE.Vector3());
+  const chaseTargetLookRef = useRef(new THREE.Vector3());
+  const chaseHasTargetRef = useRef(false);
+  const chaseActiveRef = useRef(false);
+  presetRef.current = preset;
+  centreRef.current = centre;
+  fieldSpanRef.current = fieldSpanM;
+  getRobotPoseRef.current = getRobotPose;
+
+  useEffect(() => {
+    const controls = new OrbitControls(camera, gl.domElement);
+    controls.maxPolarAngle = Math.PI / 2 - 0.01;
+    controls.minDistance = 1;
+    controls.maxDistance = 48;
+    const redraw = () => {
+      if (!suppressChangeRef.current) invalidate();
+    };
+    controls.addEventListener('change', redraw);
+    controlsRef.current = controls;
+    rigRef.current = {
+      chaseUpdate(pose: Pose|null) {
+        if (presetRef.current !== 'chase' || !pose) return;
+        const view = cameraPresetView(
+            'chase', centreRef.current, fieldSpanRef.current, pose);
+        chaseTargetPosRef.current.set(
+            view.position[0], view.position[1], view.position[2]);
+        chaseTargetLookRef.current.set(
+            view.target[0], view.target[1], view.target[2]);
+        if (!chaseHasTargetRef.current) {
+          // First robot pose after mounting Chase without telemetry: snap
+          // cleanly instead of swooping across the field from the Iso fallback.
+          camera.position.copy(chaseTargetPosRef.current);
+          controls.target.copy(chaseTargetLookRef.current);
+          suppressChangeRef.current = true;
+          controls.update();
+          suppressChangeRef.current = false;
+          chaseHasTargetRef.current = true;
+          chaseActiveRef.current = false;
+          return;
+        }
+        chaseActiveRef.current = true;
+      }
+    };
+    return () => {
+      rigRef.current = null;
+      controlsRef.current = null;
+      controls.removeEventListener('change', redraw);
+      controls.dispose();
+    };
+  }, [camera, gl, invalidate, rigRef]);
+
+  // Snap to selected preset on mount, preset click, or field-centre change.
+  useEffect(() => {
+    const controls = controlsRef.current;
+    if (!controls) return;
+    const robotPose = getRobotPoseRef.current();
+    const view = cameraPresetView(preset, centre, fieldSpanM, robotPose);
+    camera.position.set(view.position[0], view.position[1], view.position[2]);
+    controls.target.set(view.target[0], view.target[1], view.target[2]);
+    if (preset === 'chase' && robotPose) {
+      chaseTargetPosRef.current.set(
+          view.position[0], view.position[1], view.position[2]);
+      chaseTargetLookRef.current.set(
+          view.target[0], view.target[1], view.target[2]);
+      chaseHasTargetRef.current = true;
+    } else {
+      chaseHasTargetRef.current = false;
+    }
+    chaseActiveRef.current = false;
+    suppressChangeRef.current = true;
+    controls.update();
+    suppressChangeRef.current = false;
+    invalidate();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [preset, presetVersion, centre[0], centre[1], fieldSpanM, camera, invalidate]);
+
+  useFrame((_state, delta) => {
+    if (presetRef.current !== 'chase' || !chaseActiveRef.current ||
+        !chaseHasTargetRef.current) {
+      return;
+    }
+    const controls = controlsRef.current;
+    if (!controls) return;
+    const stillMoving = stepChaseCamera(
+        camera.position,
+        controls.target,
+        chaseTargetPosRef.current,
+        chaseTargetLookRef.current,
+        delta);
+    suppressChangeRef.current = true;
+    controls.update();
+    suppressChangeRef.current = false;
+    chaseActiveRef.current = stillMoving;
+    if (stillMoving) invalidate();
+  });
+
+  return null;
+}
+
+// Imperative bridge between the Studio telemetry store and Three.js scene
+// objects. Updates robot pose, joint articulation, swerve modules, vision
+// overlays, world objects, and game pieces directly in place with zero React
+// reconciliation on telemetry ticks, coalescing `invalidate()` onto native rAF.
+export function Pose3dSceneController({
+  layers,
+  structuralRevision,
+  dictionary,
+  poseTopic,
+  mechanismRig,
+  robotGroupRef,
+  ghostGroupRef,
+  swerveGroupRef,
+  cameraFrustumsRef,
+  aprilTagsRef,
+  worldPoolRef,
+  piecesMeshRef,
+  cameraRigRef,
+  syncTrigger,
+  onRobotStateChange,
+  onGhostKindChange
+}: {
+  layers: Pose3dLayers;
+  structuralRevision: string;
+  dictionary: readonly ChannelInfo[];
+  poseTopic: string|undefined;
+  mechanismRig: MechanismRig|null;
+  robotGroupRef: MutableRefObject<THREE.Group|null>;
+  ghostGroupRef: MutableRefObject<THREE.Group|null>;
+  swerveGroupRef: MutableRefObject<THREE.Group|null>;
+  cameraFrustumsRef: MutableRefObject<THREE.Group|null>;
+  aprilTagsRef: MutableRefObject<THREE.Group|null>;
+  worldPoolRef: MutableRefObject<WorldObjectsPool|null>;
+  piecesMeshRef: MutableRefObject<THREE.InstancedMesh|null>;
+  cameraRigRef: MutableRefObject<CameraRigHandle|null>;
+  syncTrigger: number;
+  onRobotStateChange: (visible: boolean, stale: boolean) => void;
+  onGhostKindChange: (kind: GhostKind|null) => void;
+}) {
+  const studio = useStudio();
+  const {invalidate} = useThree();
+  const invalidatorRef = useRef<CoalescedInvalidator|null>(null);
+
+  const spinStateRef = useRef<{lastTs: bigint|null; spins: number[]}>({
+    lastTs: null,
+    spins: []
+  });
+  const cacheRef = useRef({
+    lastStructuralRevision: null as string|null,
+    lastSnapshot: null as Snapshot|null,
+    lastDictionary: null as readonly ChannelInfo[]|null,
+    lastPoseTopic: undefined as string|undefined,
+    lastSimChassisStale: false,
+    lastEgoPoseStale: false,
+    lastWorldChannelStale: false,
+    lastSnapshotWheelsTs: null as string|null,
+    lastWheelsAvailable: false,
+    lastWheelsGroup: null as THREE.Group|null,
+    lastWheelsStale: false,
+    lastMechChannels: null as Readonly<Record<string, number>>|null,
+    lastMechTs: null as string|null,
+    lastMechEnabled: true,
+    lastMechRig: null as MechanismRig|null,
+    lastVisionSig: '',
+    lastCamGroup: null as THREE.Group|null,
+    lastTagGroup: null as THREE.Group|null,
+    lastPieces: null as PiecesSnapshot|null,
+    lastPiecesMesh: null as THREE.InstancedMesh|null,
+    robotVisible: false,
+    robotStale: false,
+    robotPoseKey: '',
+    ghostVisible: false,
+    ghostKind: null as GhostKind|null,
+    ghostPoseKey: '',
+    worldState: readWorldState(null, []),
+    wheels: readWheelContacts(null),
+    vision: readVisionVisibility(null)
+  });
+
+  const callbacksRef = useRef({onRobotStateChange, onGhostKindChange});
+  callbacksRef.current = {onRobotStateChange, onGhostKindChange};
+
+  useEffect(() => {
+    const inv = createCoalescedInvalidator(invalidate);
+    invalidatorRef.current = inv;
+    return () => {
+      invalidatorRef.current = null;
+      inv.dispose();
+    };
+  }, [invalidate]);
+
+  const applyUpdate = useCallback((immediate: boolean) => {
+    const cache = cacheRef.current;
+    const snapshot = studio.source.snapshotAtCursor();
+    const reading = readChassisFromStudio(studio);
+    const simChassisStale = isChannelStaleInStudio(studio, 'sim/state/chassis/x_m');
+    const egoPose = readEgoPose3d(snapshot, dictionary, poseTopic);
+    const egoPoseStale = isChannelStaleInStudio(
+        studio, egoPose ? `${egoPose.owner}/state/x_m` : 'ego_pose3d/state/x_m');
+
+    const snapshotChanged = snapshot !== cache.lastSnapshot ||
+        dictionary !== cache.lastDictionary ||
+        poseTopic !== cache.lastPoseTopic;
+    if (snapshotChanged) {
+      cache.worldState = readWorldState(snapshot, dictionary);
+      cache.wheels = readWheelContacts(snapshot);
+      cache.vision = readVisionVisibility(snapshot);
+    }
+
+    const worldChannelStale = isChannelStaleInStudio(
+        studio,
+        cache.worldState.owner ?
+            `${cache.worldState.owner}/state/object_count` :
+            'world/state/object_count');
+
+    const poses = resolveViewportPoses(
+        reading, snapshot, dictionary, poseTopic, simChassisStale, egoPoseStale);
+    const validReading = poses.primary;
+
+    cache.lastSnapshot = snapshot;
+    cache.lastDictionary = dictionary;
+    cache.lastPoseTopic = poseTopic;
+    cache.lastSimChassisStale = simChassisStale;
+    cache.lastEgoPoseStale = egoPoseStale;
+    cache.lastWorldChannelStale = worldChannelStale;
+
+    let dirty = false;
+    let structuralChanged = false;
+    if (invalidatorRef.current) {
+      const res = syncStructuralRedraw(
+          cache.lastStructuralRevision, structuralRevision, invalidatorRef.current);
+      cache.lastStructuralRevision = res.revision;
+      structuralChanged = res.changed;
+    } else if (structuralRevision !== cache.lastStructuralRevision) {
+      cache.lastStructuralRevision = structuralRevision;
+      structuralChanged = true;
+    }
+
+    // 1. Primary 6-DoF chassis pose.
+    const nextRobotVisible = validReading !== null;
+    const nextRobotStale = validReading?.stale === true;
+    const nextRobotKey = validReading ?
+        `${validReading.pose.x}:${validReading.pose.y}:${validReading.pose.z}:` +
+            `${validReading.pose.roll}:${validReading.pose.pitch}:${validReading.pose.yaw}` :
+        'none';
+    const robotGroup = robotGroupRef.current;
+    if (robotGroup) {
+      if (robotGroup.visible !== nextRobotVisible) {
+        robotGroup.visible = nextRobotVisible;
+        dirty = true;
+      }
+      if (validReading && cache.robotPoseKey !== nextRobotKey) {
+        robotGroup.position.set(
+            validReading.pose.x, validReading.pose.y, validReading.pose.z);
+        robotGroup.rotation.set(
+            validReading.pose.roll, validReading.pose.pitch,
+            validReading.pose.yaw, 'ZYX');
+        cameraRigRef.current?.chaseUpdate(validReading.pose);
+        dirty = true;
+      }
+    }
+    if (cache.robotVisible !== nextRobotVisible || cache.robotStale !== nextRobotStale) {
+      cache.robotVisible = nextRobotVisible;
+      cache.robotStale = nextRobotStale;
+      callbacksRef.current.onRobotStateChange(nextRobotVisible, nextRobotStale);
+      dirty = true;
+    }
+    cache.robotPoseKey = nextRobotKey;
+
+    // 2. Pose comparison ghost.
+    const nextGhostVisible = layers.ghost && poses.ghost !== null;
+    const nextGhostKind = poses.ghost?.kind ?? null;
+    const nextGhostKey = poses.ghost ?
+        `${poses.ghost.pose.x}:${poses.ghost.pose.y}:${poses.ghost.pose.yaw}:${poses.ghost.kind}` :
+        'none';
+    const ghostGroup = ghostGroupRef.current;
+    if (ghostGroup) {
+      if (ghostGroup.visible !== nextGhostVisible) {
+        ghostGroup.visible = nextGhostVisible;
+        dirty = true;
+      }
+      if (poses.ghost && cache.ghostPoseKey !== nextGhostKey) {
+        ghostGroup.position.set(poses.ghost.pose.x, poses.ghost.pose.y, 0.002);
+        ghostGroup.rotation.set(0, 0, poses.ghost.pose.yaw, 'ZYX');
+        dirty = true;
+      }
+    }
+    if (cache.ghostKind !== nextGhostKind) {
+      cache.ghostKind = nextGhostKind;
+      callbacksRef.current.onGhostKindChange(nextGhostKind);
+      dirty = true;
+    }
+    cache.ghostVisible = nextGhostVisible;
+    cache.ghostPoseKey = nextGhostKey;
+
+    // 3. Robot GLB mechanism articulation.
+    const channels = snapshot?.channels ?? null;
+    const timestampNs = snapshot?.timestamp_ns ?? null;
+    if (mechanismRig &&
+        (mechanismRig !== cache.lastMechRig ||
+         channels !== cache.lastMechChannels ||
+         timestampNs !== cache.lastMechTs ||
+         layers.mechanisms !== cache.lastMechEnabled)) {
+      updateRobotMechanisms(mechanismRig, channels, timestampNs, layers.mechanisms);
+      cache.lastMechRig = mechanismRig;
+      cache.lastMechChannels = channels;
+      cache.lastMechTs = timestampNs;
+      cache.lastMechEnabled = layers.mechanisms;
+      dirty = true;
+    }
+
+    // 4. Swerve modules steer/spin/load.
+    const swerveGroup = swerveGroupRef.current;
+    if (layers.wheels && swerveGroup) {
+      const wheelChanged = swerveGroup !== cache.lastWheelsGroup ||
+          snapshotChanged ||
+          timestampNs !== cache.lastSnapshotWheelsTs ||
+          nextRobotStale !== cache.lastWheelsStale ||
+          cache.wheels.available !== cache.lastWheelsAvailable;
+      if (wheelChanged) {
+        let dtSec = 0;
+        if (timestampNs !== null && timestampNs !== cache.lastSnapshotWheelsTs) {
+          try {
+            const nextTs = BigInt(timestampNs);
+            if (spinStateRef.current.lastTs !== null) {
+              dtSec = Number(nextTs - spinStateRef.current.lastTs) / 1e9;
+            }
+            spinStateRef.current.lastTs = nextTs;
+          } catch {
+            dtSec = 0;
+          }
+        }
+        if (cache.wheels.available && timestampNs !== cache.lastSnapshotWheelsTs) {
+          spinStateRef.current.spins = advanceWheelSpins(
+              spinStateRef.current.spins, cache.wheels.wheels, dtSec);
+        }
+        updateSwerveModulesGroup(
+            swerveGroup, cache.wheels, spinStateRef.current.spins,
+            nextRobotStale, cache.wheels.available);
+        cache.lastWheelsGroup = swerveGroup;
+        cache.lastSnapshotWheelsTs = timestampNs;
+        cache.lastWheelsStale = nextRobotStale;
+        cache.lastWheelsAvailable = cache.wheels.available;
+        dirty = true;
+      }
+    }
+
+    // 5. Vision frustums and AprilTags.
+    if (layers.vision) {
+      const sig = visionSignature(cache.vision);
+      const camGroup = cameraFrustumsRef.current;
+      const tagGroup = aprilTagsRef.current;
+      if (camGroup && (sig !== cache.lastVisionSig || camGroup !== cache.lastCamGroup)) {
+        updateCamerasVisibility(camGroup, cache.vision);
+        cache.lastCamGroup = camGroup;
+        dirty = true;
+      }
+      if (tagGroup && (sig !== cache.lastVisionSig || tagGroup !== cache.lastTagGroup)) {
+        updateTagsVisibility(tagGroup, cache.vision);
+        cache.lastTagGroup = tagGroup;
+        dirty = true;
+      }
+      cache.lastVisionSig = sig;
+    }
+
+    // 6. Tracked `/world/state` object pool.
+    const worldPool = worldPoolRef.current;
+    if (layers.world && worldPool) {
+      const worldIsStale = cache.worldState.available &&
+          (!cache.worldState.valid || worldChannelStale);
+      if (worldPool.update(cache.worldState, {
+            showMeta: layers.worldMeta,
+            stale: worldIsStale
+          })) {
+        dirty = true;
+      }
+    }
+
+    // 7. MuJoCo game pieces instanced mesh.
+    const pieces = studio.recorded ? null : studio.pieces;
+    const piecesMesh = piecesMeshRef.current;
+    if (piecesMesh &&
+        (pieces !== cache.lastPieces || piecesMesh !== cache.lastPiecesMesh)) {
+      piecesMesh.count = pieces ?
+          pieceMatrices(pieces, piecesMesh.instanceMatrix.array as Float32Array) :
+          0;
+      piecesMesh.instanceMatrix.needsUpdate = true;
+      cache.lastPieces = pieces;
+      cache.lastPiecesMesh = piecesMesh;
+      dirty = true;
+    }
+
+    if (dirty && !structuralChanged) {
+      if (immediate) invalidatorRef.current?.requestImmediate();
+      else invalidatorRef.current?.request();
+    }
+  }, [
+    studio,
+    layers.ghost,
+    layers.mechanisms,
+    layers.wheels,
+    layers.vision,
+    layers.world,
+    layers.worldMeta,
+    structuralRevision,
+    dictionary,
+    poseTopic,
+    mechanismRig,
+    robotGroupRef,
+    ghostGroupRef,
+    swerveGroupRef,
+    cameraFrustumsRef,
+    aprilTagsRef,
+    worldPoolRef,
+    piecesMeshRef,
+    cameraRigRef
+  ]);
+
+  useEffect(() => {
+    applyUpdate(true);
+  }, [applyUpdate, syncTrigger]);
+
+  useEffect(() => {
+    return studio.subscribe(() => {
+      applyUpdate(false);
+    });
+  }, [studio, applyUpdate]);
+
+  return null;
+}

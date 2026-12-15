@@ -202,6 +202,11 @@ void CheckSimulationMujoco(const toml::table& mujoco, const std::string& where,
       sleeping != nullptr && !sleeping->is_boolean()) {
     throw std::invalid_argument(table + "sleeping must be true or false");
   }
+  if (r.Has("pieces_every_ticks")) {
+    (void)r.BoundedInt("pieces_every_ticks", 0,
+                       std::numeric_limits<std::uint32_t>::max(),
+                       table + "pieces_every_ticks");
+  }
   const std::string vision_ctx = where + ": [simulation.mujoco.vision]";
   const auto* vision = r.OptTable("vision", vision_ctx);
   r.Finish();
@@ -468,6 +473,8 @@ std::optional<SimulationMujocoConfig> ParseSimulationMujoco(
     m.seed = *seed;
   }
   m.sleeping = Read<bool>(*mujoco, "sleeping", m.sleeping);
+  m.pieces_every_ticks =
+      Read<std::uint32_t>(*mujoco, "pieces_every_ticks", m.pieces_every_ticks);
   RequireRegularFile("config: [simulation.mujoco] robot_model", m.robot_model);
   CollectRequiredModelFiles(*mujoco, "robot_model_files", m.robot_model_files);
   if (!m.field_model.empty()) {

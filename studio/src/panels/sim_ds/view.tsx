@@ -287,6 +287,7 @@ export function SimDsPanelView(props: SimDsViewProps) {
             <div className="simds-legend" aria-label="Keyboard driving shortcuts">
               <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> drive</span>
               <span><kbd>Q</kbd>/<kbd>E</kbd> turn</span>
+              <span><kbd>Shift</kbd> slow</span>
               <span><kbd>1</kbd>–<kbd>8</kbd> buttons</span>
               <span><kbd>Space</kbd> stop</span>
             </div>
@@ -388,7 +389,7 @@ export function SimDsPanelView(props: SimDsViewProps) {
       <div className="simds-footer">
         <span>
           {props.simDsEnabled && props.controlling ?
-              `Heartbeat 20 Hz${props.overrideJoysticks ? ' · Sticks Live' : ''}` :
+              `Heartbeat 60 Hz${props.overrideJoysticks ? ' · Sticks Live' : ''}` :
               'Idle'}
         </span>
         <span>Seq #{props.lastSequence}</span>
