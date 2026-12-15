@@ -457,6 +457,230 @@ class RobotGlbTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     robot_glb.build_robot_glb_from_xml(xml)
 
+    def test_articulated_hierarchy_extras_and_rest_pose_equivalence(self):
+        # Robot with:
+        # - top-level sliding deployer (position_m + range)
+        #   carrying a nested spinning roller (velocity_rps, negative scale)
+        # - rotated body with non-zero hinge pivot (position_rad + degree range)
+        # - position_rot hinge joint
+        # - unrelated <custom><text> entry that must be ignored
+        body_xml = """\
+  <worldbody>
+    <body name="chassis" pos="2.0 -1.0 0.005">
+      <freejoint name="chassis_free" />
+      <geom name="base_frame" type="box" pos="0 0 0.05" size="0.3 0.3 0.02" />
+      <body name="deployer" pos="0.35 0 0.12">
+        <joint name="deploy_slide" type="slide" axis="1 0 0" range="0 0.25" />
+        <geom name="deployer_arm" type="box" pos="0.1 0 0" size="0.1 0.2 0.015" />
+        <body name="roller_mount" pos="0.22 0 0.08">
+          <joint name="roller_spin" type="hinge" axis="0 1 0" />
+          <geom name="roller_cyl" type="cylinder" size="0.025 0.2"
+                xyaxes="1 0 0 0 0 1" />
+        </body>
+      </body>
+      <body name="angled_pivot" pos="-0.20 0 0.40" euler="0 0 90">
+        <joint name="pivot_hinge" type="hinge" pos="0.05 0 -0.02"
+               axis="0 1 0" range="0 45" />
+        <geom name="pivot_plate" type="box" pos="0.15 0 0.06" size="0.05 0.1 0.01" />
+      </body>
+      <body name="spinner" pos="-0.3 0 0.3">
+        <joint name="spinner_rot" type="hinge" axis="0 -1 0" />
+        <geom name="spinner_wheel" type="cylinder" size="0.05 0.04" />
+      </body>
+    </body>
+  </worldbody>
+"""
+        custom_xml = """\
+  <custom>
+    <text name="other_meta" data="ignored payload" />
+    <text name="viz_joint:deploy_slide" data="mech/deploy_m position_m" />
+    <text name="viz_joint:roller_spin" data="mech/roller_rps velocity_rps -1.0" />
+    <text name="viz_joint:pivot_hinge" data="mech/pivot_rad position_rad 1.5" />
+    <text name="viz_joint:spinner_rot" data="mech/spinner_rot position_rot" />
+  </custom>
+"""
+        flat_xml = f'<mujoco model="mech_robot">\n{body_xml}</mujoco>'
+        art_xml = f'<mujoco model="mech_robot">\n{custom_xml}{body_xml}</mujoco>'
+
+        flat_doc, _ = _parse_glb(robot_glb.build_robot_glb_from_xml(flat_xml))
+        art_bytes = robot_glb.build_robot_glb_from_xml(art_xml)
+        self.assertEqual(art_bytes, robot_glb.build_robot_glb_from_xml(art_xml))
+        art_doc, _ = _parse_glb(art_bytes)
+
+        # Flat export has zero extras and every geom directly under root.
+        for node in flat_doc["nodes"]:
+            self.assertNotIn("extras", node)
+
+        nodes = art_doc["nodes"]
+        by_name = {n["name"]: (idx, n) for idx, n in enumerate(nodes)}
+        root_children = set(nodes[0]["children"])
+
+        # Static base geom and top-level bound joints are direct children of root.
+        self.assertIn(by_name["base_frame"][0], root_children)
+        self.assertIn(by_name["deploy_slide"][0], root_children)
+        self.assertIn(by_name["pivot_hinge"][0], root_children)
+        self.assertIn(by_name["spinner_rot"][0], root_children)
+
+        # Nested roller_spin joint and deployer_arm geom are children of deploy_slide.
+        deploy_idx, deploy_node = by_name["deploy_slide"]
+        roller_idx, roller_node = by_name["roller_spin"]
+        self.assertNotIn(roller_idx, root_children)
+        self.assertIn(by_name["deployer_arm"][0], deploy_node["children"])
+        self.assertIn(roller_idx, deploy_node["children"])
+        self.assertIn(by_name["roller_cyl"][0], roller_node["children"])
+
+        # Verify extras.talos_joint schema on each bound joint node.
+        deploy_meta = deploy_node["extras"]["talos_joint"]
+        self.assertEqual(
+            deploy_meta,
+            {
+                "name": "deploy_slide",
+                "type": "slide",
+                "axis": [1.0, 0.0, 0.0],
+                "channel": "mech/deploy_m",
+                "mode": "position_m",
+                "scale": 1.0,
+                "range": [0.0, 0.25],
+            },
+        )
+        self.assertEqual(deploy_node["translation"], [0.35, 0.0, 0.12])
+        self.assertEqual(deploy_node["rotation"], [0.0, 0.0, 0.0, 1.0])
+
+        roller_meta = roller_node["extras"]["talos_joint"]
+        self.assertEqual(
+            roller_meta,
+            {
+                "name": "roller_spin",
+                "type": "hinge",
+                "axis": [0.0, 1.0, 0.0],
+                "channel": "mech/roller_rps",
+                "mode": "velocity_rps",
+                "scale": -1.0,
+            },
+        )
+        self.assertNotIn("range", roller_meta)
+        self.assertEqual(roller_node["translation"], [0.22, 0.0, 0.08])
+
+        # angled_pivot has euler="0 0 90" (deg): body +X -> chassis +Y,
+        # body +Y -> chassis -X. Hinge pivot (0.05, 0, -0.02) in body frame ->
+        # (-0.20, 0.05, 0.38) in chassis frame, axis (0, 1, 0) -> (-1, 0, 0),
+        # and degree range [0, 45] converts to radians [0, pi/4].
+        _, pivot_node = by_name["pivot_hinge"]
+        pivot_meta = pivot_node["extras"]["talos_joint"]
+        self.assertEqual(pivot_meta["type"], "hinge")
+        self.assertEqual(pivot_meta["mode"], "position_rad")
+        self.assertEqual(pivot_meta["scale"], 1.5)
+        for actual, expected in zip(pivot_node["translation"], (-0.20, 0.05, 0.38)):
+            self.assertAlmostEqual(actual, expected, delta=_POSE_TOL)
+        for actual, expected in zip(pivot_meta["axis"], (-1.0, 0.0, 0.0)):
+            self.assertAlmostEqual(actual, expected, delta=_POSE_TOL)
+        self.assertAlmostEqual(pivot_meta["range"][0], 0.0, delta=_POSE_TOL)
+        self.assertAlmostEqual(pivot_meta["range"][1], math.pi / 4.0, delta=_POSE_TOL)
+
+        # spinner_rot uses position_rot without range.
+        _, spinner_node = by_name["spinner_rot"]
+        self.assertEqual(spinner_node["extras"]["talos_joint"]["mode"], "position_rot")
+        self.assertNotIn("range", spinner_node["extras"]["talos_joint"])
+
+        # Compose rest-pose chassis-frame transforms down the articulated tree
+        # and assert exact equivalence with the flat export for every mesh geom.
+        def resolve_world_meshes(doc):
+            out = {}
+            doc_nodes = doc["nodes"]
+
+            def walk(idx, parent_pos, parent_mat):
+                node = doc_nodes[idx]
+                t = node.get("translation", [0.0, 0.0, 0.0])
+                r = node.get("rotation", [0.0, 0.0, 0.0, 1.0])
+                step_pos = _mat3_vec(parent_mat, t)
+                pos = (
+                    parent_pos[0] + step_pos[0],
+                    parent_pos[1] + step_pos[1],
+                    parent_pos[2] + step_pos[2],
+                )
+                mat = _mat3_mul(parent_mat, _quat_to_mat3_xyzw(r))
+                if "mesh" in node:
+                    out[node["name"]] = (pos, mat)
+                for child_idx in node.get("children", []):
+                    walk(child_idx, pos, mat)
+
+            identity = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+            for child_idx in doc_nodes[0].get("children", []):
+                walk(child_idx, (0.0, 0.0, 0.0), identity)
+            return out
+
+        flat_meshes = resolve_world_meshes(flat_doc)
+        art_meshes = resolve_world_meshes(art_doc)
+        self.assertEqual(set(art_meshes.keys()), set(flat_meshes.keys()))
+        for name, (flat_pos, flat_mat) in flat_meshes.items():
+            art_pos, art_mat = art_meshes[name]
+            for a, b in zip(art_pos, flat_pos):
+                self.assertAlmostEqual(a, b, delta=_POSE_TOL, msg=f"{name} pos")
+            for i in range(_VEC3_WIDTH):
+                for j in range(_VEC3_WIDTH):
+                    self.assertAlmostEqual(
+                        art_mat[i][j], flat_mat[i][j], delta=_POSE_TOL, msg=f"{name} rot"
+                    )
+
+    def test_rejects_invalid_viz_joint_declarations(self):
+        base_body = """\
+  <worldbody>
+    <body name="chassis" pos="0 0 0">
+      <freejoint name="chassis_free" />
+      <body name="slide_b" pos="0.1 0 0">
+        <joint name="s_joint" type="slide" axis="1 0 0" range="0 0.2" />
+        <geom name="s_box" type="box" size="0.05 0.05 0.05" />
+      </body>
+      <body name="hinge_b" pos="0 0 0.2">
+        <joint name="h_joint" type="hinge" axis="0 1 0" />
+        <geom name="h_box" type="box" size="0.05 0.05 0.05" />
+      </body>
+      <body name="ball_b" pos="0 0 0.3">
+        <joint name="b_joint" type="ball" />
+        <geom name="b_box" type="box" size="0.05 0.05 0.05" />
+      </body>
+    </body>
+  </worldbody>
+"""
+        cases = [
+            ("empty_joint_name", '<text name="viz_joint:" data="ch position_m" />'),
+            (
+                "duplicate_binding",
+                '<text name="viz_joint:s_joint" data="a position_m" />'
+                '<text name="viz_joint:s_joint" data="b position_m" />',
+            ),
+            ("too_few_tokens", '<text name="viz_joint:s_joint" data="ch" />'),
+            ("too_many_tokens", '<text name="viz_joint:s_joint" data="ch position_m 1 2" />'),
+            ("bad_mode", '<text name="viz_joint:s_joint" data="ch position_deg" />'),
+            ("nan_scale", '<text name="viz_joint:s_joint" data="ch position_m nan" />'),
+            ("inf_scale", '<text name="viz_joint:s_joint" data="ch position_m inf" />'),
+            ("non_numeric_scale", '<text name="viz_joint:s_joint" data="ch position_m fast" />'),
+            ("unknown_joint", '<text name="viz_joint:missing" data="ch position_m" />'),
+            ("slide_with_hinge_mode", '<text name="viz_joint:s_joint" data="ch velocity_rps" />'),
+            ("hinge_with_slide_mode", '<text name="viz_joint:h_joint" data="ch position_m" />'),
+            ("ball_joint_unsupported", '<text name="viz_joint:b_joint" data="ch position_rad" />'),
+        ]
+        for label, custom_inner in cases:
+            xml = f"<mujoco><custom>{custom_inner}</custom>{base_body}</mujoco>"
+            with self.subTest(case=label):
+                with self.assertRaises(ValueError):
+                    robot_glb.build_robot_glb_from_xml(xml)
+
+        # Inverted joint range on a bound joint fails closed.
+        inverted_range_xml = """\
+<mujoco>
+  <custom><text name="viz_joint:bad_slide" data="ch position_m" /></custom>
+  <worldbody>
+    <body name="b" pos="0 0 0">
+      <joint name="bad_slide" type="slide" axis="1 0 0" range="0.5 0.1" />
+      <geom name="g" type="box" size="0.1 0.1 0.1" />
+    </body>
+  </worldbody>
+</mujoco>
+"""
+        with self.assertRaises(ValueError):
+            robot_glb.build_robot_glb_from_xml(inverted_range_xml)
+
 
 if __name__ == "__main__":
     unittest.main()

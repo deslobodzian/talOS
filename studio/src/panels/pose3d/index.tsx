@@ -11,7 +11,6 @@
 
 import {useEffect, useMemo, useRef, useState} from 'react';
 import {Canvas, useThree} from '@react-three/fiber';
-import * as THREE from 'three';
 import {OrbitControls} from 'three/examples/jsm/controls/OrbitControls.js';
 
 import type {Pose} from '../../core';
@@ -22,72 +21,53 @@ import {
   useChassis,
   useDictionary,
   useManifest,
-  usePieces,
   usePlayback,
   useRecorded,
   useSimScene,
   useSnapshot
 } from '../../data/hooks';
-import {MAX_PIECES, pieceMatrices} from '../../data/pieces';
 import {
   countVisibleTags,
   readVisionVisibility,
   readWheelContacts,
   resolveViewportPoses,
-  type GhostKind,
-  type SimSceneCamera,
-  type SimSceneField,
-  type SimSceneRobot,
-  type SimSceneState,
-  type SimSceneTag,
-  type VisionVisibilityState,
-  type WheelContactsState
+  type SimSceneState
 } from '../../data/sim_scene';
-import {
-  readEgoPose3d,
-  readWorldState,
-  type WorldStateView
-} from '../../data/world_state';
+import {readEgoPose3d, readWorldState} from '../../data/world_state';
 import type {PanelDefinition, PanelProps} from '../types';
 import {
   autoLoadBridgeFieldGlb,
-  disposeFieldModel,
   fetchFieldGlbSource,
   loadFieldModel,
   shouldRenderSimFieldScene
 } from './field_model';
 import {floorOf} from './floor';
 import {
+  bindRobotMechanisms,
+  countActiveMechanisms,
+  formatMechanismTooltip
+} from './robot_mechanisms';
+import {
   autoLoadBridgeRobotGlb,
   fetchRobotGlbSource,
   loadRobotModel,
   shouldRenderProceduralRobotBody
 } from './robot_model';
+import {cameraPresetView, type CameraPreset} from './scene_geometry';
 import {
-  buildFieldSceneGroup,
-  cameraPresetView,
-  type CameraPreset
-} from './scene_geometry';
-import {
-  advanceWheelSpins,
-  buildPoseGhostGroup,
-  buildRobotBodyGroup,
-  buildSwerveModulesGroup,
-  resolveRobotGeometry,
-  updateSwerveModulesGroup
-} from './swerve_robot';
+  AprilTagsMesh,
+  CameraFrustumsMesh,
+  DemandRedraw,
+  GamePieces,
+  PoseGhostMesh,
+  RobotBodyMesh,
+  RobotGlbMesh,
+  SimFieldSceneMesh,
+  SwerveModulesMesh,
+  WorldObjectsMesh
+} from './scene_meshes';
+import {resolveRobotGeometry} from './swerve_robot';
 import {useGlbModel} from './use_glb_model';
-import {
-  buildCamerasGroup,
-  buildTagsGroup,
-  updateCamerasVisibility,
-  updateTagsVisibility
-} from './vision_overlay';
-import {
-  buildWorldObjectsGroup,
-  disposeObject3D,
-  TrackBadgePool
-} from './world_objects';
 import './pose3d.css';
 
 export type Pose3dLayers = {
@@ -97,6 +77,7 @@ export type Pose3dLayers = {
   vision: boolean;
   world: boolean;
   worldMeta: boolean;
+  mechanisms: boolean;
 };
 
 export type Pose3dConfig = {
@@ -112,7 +93,8 @@ const defaultConfig: Pose3dConfig = {
     ghost: true,
     vision: true,
     world: true,
-    worldMeta: true
+    worldMeta: true,
+    mechanisms: true
   }
 };
 
@@ -140,7 +122,8 @@ export function parsePose3dConfig(raw: unknown): Pose3dConfig {
       ghost: asBool(layersRaw.ghost, defaultConfig.layers.ghost),
       vision: asBool(layersRaw.vision, defaultConfig.layers.vision),
       world: asBool(layersRaw.world, defaultConfig.layers.world),
-      worldMeta: asBool(layersRaw.worldMeta, defaultConfig.layers.worldMeta)
+      worldMeta: asBool(layersRaw.worldMeta, defaultConfig.layers.worldMeta),
+      mechanisms: asBool(layersRaw.mechanisms, defaultConfig.layers.mechanisms)
     }
   };
 }
@@ -233,261 +216,6 @@ function CameraRig({
   ]);
 
   return null;
-}
-
-// Forces a demand-mode redraw whenever reactive scene props change.
-function DemandRedraw({revision}: {revision: string}) {
-  const {invalidate} = useThree();
-  useEffect(() => {
-    invalidate();
-  }, [revision, invalidate]);
-  return null;
-}
-
-// Static MuJoCo field obstacles/walls from `/sim/scene.json`, built once per
-// scene document and disposed cleanly on swap or unmount.
-function SimFieldSceneMesh({field}: {field: SimSceneField}) {
-  const {invalidate} = useThree();
-  const [group, setGroup] = useState<THREE.Group|null>(null);
-
-  useEffect(() => {
-    const built = buildFieldSceneGroup(field);
-    setGroup(built);
-    invalidate();
-    return () => {
-      disposeFieldModel(built);
-    };
-  }, [field, invalidate]);
-
-  return group ? <primitive object={group}/> : null;
-}
-
-// Robot structural chassis body (frame + bumper + heading chevron), disposed
-// cleanly on geometry or staleness change.
-function RobotBodyMesh({robot, stale}: {robot: SimSceneRobot; stale: boolean}) {
-  const {invalidate} = useThree();
-  const [group, setGroup] = useState<THREE.Group|null>(null);
-
-  useEffect(() => {
-    const built = buildRobotBodyGroup(robot, stale);
-    setGroup(built);
-    invalidate();
-    return () => {
-      disposeFieldModel(built);
-    };
-  }, [robot, stale, invalidate]);
-
-  return group ? <primitive object={group}/> : null;
-}
-
-// Articulated swerve modules (steer pivot + rolling wheel + slip color +
-// upright normal-force load bar). Geometries allocate once per robot config;
-// per-frame updates mutate transforms/materials in place.
-function SwerveModulesMesh({
-  robot,
-  wheels,
-  timestampNs,
-  stale,
-  showForces
-}: {
-  robot: SimSceneRobot;
-  wheels: WheelContactsState;
-  timestampNs: string|null;
-  stale: boolean;
-  showForces: boolean;
-}) {
-  const {invalidate} = useThree();
-  const [group, setGroup] = useState<THREE.Group|null>(null);
-  const spinStateRef = useRef<{lastTs: bigint|null; spins: number[]}>({
-    lastTs: null,
-    spins: []
-  });
-
-  useEffect(() => {
-    const built = buildSwerveModulesGroup(robot);
-    setGroup(built);
-    invalidate();
-    return () => {
-      disposeFieldModel(built);
-    };
-  }, [robot, invalidate]);
-
-  useEffect(() => {
-    if (!group) return;
-    let dtSec = 0;
-    if (timestampNs !== null) {
-      try {
-        const nextTs = BigInt(timestampNs);
-        if (spinStateRef.current.lastTs !== null) {
-          dtSec = Number(nextTs - spinStateRef.current.lastTs) / 1e9;
-        }
-        spinStateRef.current.lastTs = nextTs;
-      } catch {
-        dtSec = 0;
-      }
-    }
-    const nextSpins = wheels.available ?
-        advanceWheelSpins(spinStateRef.current.spins, wheels.wheels, dtSec) :
-        spinStateRef.current.spins;
-    spinStateRef.current.spins = nextSpins;
-    updateSwerveModulesGroup(group, wheels, nextSpins, stale, showForces);
-    invalidate();
-  }, [group, wheels, timestampNs, stale, showForces, invalidate]);
-
-  return group ? <primitive object={group}/> : null;
-}
-
-// Translucent 2D pose comparison ghost (estimate vs truth).
-function PoseGhostMesh({robot, kind}: {robot: SimSceneRobot; kind: GhostKind}) {
-  const {invalidate} = useThree();
-  const [group, setGroup] = useState<THREE.Group|null>(null);
-
-  useEffect(() => {
-    const built = buildPoseGhostGroup(robot, kind);
-    setGroup(built);
-    invalidate();
-    return () => {
-      disposeFieldModel(built);
-    };
-  }, [robot, kind, invalidate]);
-
-  return group ? <primitive object={group}/> : null;
-}
-
-// Robot-mounted camera FOV frustum wireframes (chassis-local).
-function CameraFrustumsMesh({
-  cameras,
-  vision
-}: {
-  cameras: readonly SimSceneCamera[];
-  vision: VisionVisibilityState;
-}) {
-  const {invalidate} = useThree();
-  const [group, setGroup] = useState<THREE.Group|null>(null);
-
-  useEffect(() => {
-    if (cameras.length === 0) {
-      setGroup(null);
-      return;
-    }
-    const built = buildCamerasGroup(cameras, vision);
-    setGroup(built);
-    invalidate();
-    return () => {
-      disposeFieldModel(built);
-    };
-    // Rebuild geometry only when the static camera list changes.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cameras, invalidate]);
-
-  useEffect(() => {
-    if (!group) return;
-    updateCamerasVisibility(group, vision);
-    invalidate();
-  }, [group, vision, invalidate]);
-
-  return group ? <primitive object={group}/> : null;
-}
-
-// Field-frame AprilTag quads colored by live/recorded visibility bitmasks.
-function AprilTagsMesh({
-  tags,
-  vision
-}: {
-  tags: readonly SimSceneTag[];
-  vision: VisionVisibilityState;
-}) {
-  const {invalidate} = useThree();
-  const [group, setGroup] = useState<THREE.Group|null>(null);
-
-  useEffect(() => {
-    if (tags.length === 0) {
-      setGroup(null);
-      return;
-    }
-    const built = buildTagsGroup(tags, vision);
-    setGroup(built);
-    invalidate();
-    return () => {
-      disposeFieldModel(built);
-    };
-    // Rebuild geometry only when the static tag list changes.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tags, invalidate]);
-
-  useEffect(() => {
-    if (!group) return;
-    updateTagsVisibility(group, vision);
-    invalidate();
-  }, [group, vision, invalidate]);
-
-  return group ? <primitive object={group}/> : null;
-}
-
-// Tracked 3D `/world/state` objects, velocities, and Canvas2D Track ID badges.
-function WorldObjectsMesh({
-  world,
-  showMeta,
-  stale
-}: {
-  world: WorldStateView;
-  showMeta: boolean;
-  stale: boolean;
-}) {
-  const {invalidate} = useThree();
-  const [group, setGroup] = useState<THREE.Group|null>(null);
-  const poolRef = useRef<TrackBadgePool|null>(null);
-
-  useEffect(() => {
-    const pool = new TrackBadgePool();
-    poolRef.current = pool;
-    return () => {
-      poolRef.current = null;
-      pool.dispose();
-    };
-  }, []);
-
-  useEffect(() => {
-    const built = buildWorldObjectsGroup(world, {
-      showMeta,
-      stale,
-      badgePool: poolRef.current ?? undefined
-    });
-    setGroup(built);
-    invalidate();
-    return () => {
-      disposeObject3D(built);
-    };
-  }, [world, showMeta, stale, invalidate]);
-
-  return group ? <primitive object={group}/> : null;
-}
-
-// The game pieces in play, one instanced unit sphere scaled by their radius.
-function GamePieces() {
-  const pieces = usePieces();
-  const {invalidate} = useThree();
-  const [mesh, setMesh] = useState<THREE.InstancedMesh|null>(null);
-  useEffect(() => {
-    const instanced = new THREE.InstancedMesh(
-        new THREE.SphereGeometry(1, 16, 12),
-        new THREE.MeshStandardMaterial({color: '#f2c94c'}), MAX_PIECES);
-    instanced.count = 0;
-    instanced.frustumCulled = false;
-    setMesh(instanced);
-    return () => {
-      instanced.geometry.dispose();
-      (instanced.material as THREE.Material).dispose();
-      instanced.dispose();
-    };
-  }, []);
-  useEffect(() => {
-    if (!mesh) return;
-    mesh.count = pieces ? pieceMatrices(pieces, mesh.instanceMatrix.array as Float32Array) : 0;
-    mesh.instanceMatrix.needsUpdate = true;
-    invalidate();
-  }, [pieces, mesh, invalidate]);
-  return mesh ? <primitive object={mesh}/> : null;
 }
 
 function sceneStatusSummary(simScene: SimSceneState, connection: string): {
@@ -620,6 +348,16 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
     fetchSource: fetchRobotGlbSource,
     errorMessage: 'Could not load robot model'
   });
+  const mechanismRig = useMemo(
+      () => robotGlb.model ? bindRobotMechanisms(robotGlb.model) : null,
+      [robotGlb.model]);
+  const mechanismSummary = useMemo(
+      () => countActiveMechanisms(mechanismRig, snapshot?.channels ?? null),
+      [mechanismRig, snapshot]);
+  const mechanismTooltip = useMemo(
+      () => formatMechanismTooltip(
+          mechanismRig, snapshot?.channels ?? null, config.layers.mechanisms),
+      [mechanismRig, snapshot, config.layers.mechanisms]);
   const glbError = [fieldGlb.error, robotGlb.error].filter(Boolean).join(' · ');
 
   const setCameraPreset = (camera: CameraPreset) => {
@@ -670,6 +408,7 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
     config.layers.worldMeta,
     worldRevision,
     egoRevision,
+    config.layers.mechanisms,
     simScene.status,
     fieldGlb.model ? `field-glb:${fieldGlb.revision}` : 'no-field-glb',
     robotGlb.model ? `robot-glb:${robotGlb.revision}` : 'no-robot-glb'
@@ -740,6 +479,14 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
             onClick={() => toggleLayer('worldMeta')}>
           <span className="pose3d-indicator" aria-hidden="true"/>
           IDs &amp; Vel
+        </button>
+        <button
+            type="button"
+            className={`pose3d-btn pose3d-toggle${config.layers.mechanisms ? ' active' : ''}`}
+            aria-pressed={config.layers.mechanisms}
+            onClick={() => toggleLayer('mechanisms')}>
+          <span className="pose3d-indicator" aria-hidden="true"/>
+          Mechanisms
         </button>
       </div>
 
@@ -863,7 +610,12 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
                  position={[validReading.pose.x, validReading.pose.y, validReading.pose.z]}
                  rotation={[validReading.pose.roll, validReading.pose.pitch,
                             validReading.pose.yaw, 'ZYX']}>
-               {robotGlb.model && <primitive object={robotGlb.model}/>}
+               {robotGlb.model && mechanismRig && <RobotGlbMesh
+                   model={robotGlb.model}
+                   rig={mechanismRig}
+                   channels={snapshot?.channels ?? null}
+                   timestampNs={snapshot?.timestamp_ns ?? null}
+                   enabled={config.layers.mechanisms}/>}
                {shouldRenderProceduralRobotBody(Boolean(robotGlb.model)) &&
                    <RobotBodyMesh robot={robotGeom} stale={validReading.stale}/>}
                {config.layers.wheels && <SwerveModulesMesh
@@ -938,6 +690,17 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
             data-tone={worldIsStale ? 'warn' : 'good'}
             role="status">
           World: {worldState.objects.length} tracked{worldIsStale ? ' · stale' : ''}
+        </span>}
+
+        {mechanismSummary.total > 0 && <span
+            className={`pose3d-reading${isStale ? ' stale' : ''}`}
+            title={mechanismTooltip}>
+          <span className="pose3d-label">Mech</span>
+          <span className="pose3d-val">
+            {config.layers.mechanisms ?
+                `${mechanismSummary.active}/${mechanismSummary.total}` :
+                `OFF (${mechanismSummary.total})`}
+          </span>
         </span>}
       </div>
 

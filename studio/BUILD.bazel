@@ -282,6 +282,7 @@ STUDIO_TESTS = {
     "recorded_timeline_test": "recorded_timeline.test.tsx",
     "review_golden_test": "review_golden.test.ts",
     "robot_glb_test": "robot_glb.test.ts",
+    "robot_mechanisms_test": "robot_mechanisms.test.ts",
     "robot_panel_test": "robot_panel.test.tsx",
     "robot_test": "robot.test.ts",
     "session_test": "session.test.tsx",

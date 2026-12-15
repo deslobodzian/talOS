@@ -14,6 +14,12 @@ robot chassis origin `(0, 0, 0)` so world spawn offsets are not baked into the
 robot mesh. The glTF root node ("robot") carries `field_glb.GLTF_ROOT_ROTATION`
 (-90 deg about +x), mapping chassis (x, y, z) -> glTF (x, z, -y) so Studio's
 +90 deg about +x viewer rotation recovers robot coordinates 1:1.
+
+Articulation: optional `<custom><text name="viz_joint:<joint_name>"
+data="<channel> <mode> [scale]"/>` declarations promote matching `slide` or
+`hinge` joints into nested glTF child nodes (preserving parent-child body
+hierarchy and exact rest-pose transform equivalence) carrying
+`extras.talos_joint` metadata for live animation in Studio's 3D viewport.
 """
 
 from __future__ import annotations
@@ -29,31 +35,26 @@ import sys
 import xml.etree.ElementTree as ET
 
 from frc.simulation import field_glb
+from frc.simulation import robot_glb_geom as _geom
 
-# Primitive tessellation densities (kept compact so meshes stay far below the
-# glTF UNSIGNED_SHORT 65535-vertex limit).
-SPHERE_LAT_SEGMENTS = 16
-SPHERE_LON_SEGMENTS = 24
-CAPSULE_HEMI_LAT_SEGMENTS = 8
-CAPSULE_LON_SEGMENTS = 24
+SPHERE_LAT_SEGMENTS = _geom.SPHERE_LAT_SEGMENTS
+SPHERE_LON_SEGMENTS = _geom.SPHERE_LON_SEGMENTS
+CAPSULE_HEMI_LAT_SEGMENTS = _geom.CAPSULE_HEMI_LAT_SEGMENTS
+CAPSULE_LON_SEGMENTS = _geom.CAPSULE_LON_SEGMENTS
 
-_VEC3_COMPONENTS = 3
-_QUAT_COMPONENTS = 4
-_AXISANGLE_COMPONENTS = 4
-_XYAXES_COMPONENTS = 6
+_VEC3_COMPONENTS = _geom.VEC3_COMPONENTS
 _FROMTO_COMPONENTS = 6
+_RANGE_COMPONENTS = 2
 _CYLINDER_MIN_SIZE_COMPONENTS = 2
 _CAPSULE_MIN_SIZE_COMPONENTS = 2
-_QUAT_MIN_NORM = 1e-12
-_AXIS_MIN_NORM = 1e-12
 _FROMTO_MIN_LEN_M = 1e-9
 _CAPSULE_ASPECT_DECIMALS = 6
 _CAPSULE_KEY_PREFIX = "capsule:"
 _MESH_KEY_PREFIX = "mesh:"
-_IDENTITY_POS = (0.0, 0.0, 0.0)
-_IDENTITY_QUAT = (1.0, 0.0, 0.0, 0.0)
-_ANTIPARALLEL_Z_DOT_MAX = -1.0 + 1e-9
-_ANTIPARALLEL_Z_QUAT = (0.0, 1.0, 0.0, 0.0)
+_IDENTITY_POS = _geom.IDENTITY_POS
+_IDENTITY_QUAT = _geom.IDENTITY_QUAT
+_DEFAULT_JOINT_AXIS = (0.0, 0.0, 1.0)
+_GLTF_IDENTITY_ROTATION = (0.0, 0.0, 0.0, 1.0)
 
 _DEFAULT_METALLIC_FACTOR = 0.0
 _DEFAULT_ROUGHNESS_FACTOR = 0.85
@@ -69,8 +70,15 @@ _GLB_CHUNK_BIN = b"BIN\0"
 _GLTF_ASSET_VERSION = "2.0"
 
 _SUPPORTED_GEOM_KINDS = frozenset({"box", "cylinder", "sphere", "capsule", "mesh"})
-_ORIENTATION_ATTRS = ("quat", "xyaxes", "zaxis", "axisangle", "euler")
 _EULER_AXES = frozenset("xyzXYZ")
+_VIZ_JOINT_PREFIX = "viz_joint:"
+_VIZ_JOINT_MIN_TOKENS = 2
+_VIZ_JOINT_MAX_TOKENS = 3
+_DEFAULT_VIZ_JOINT_SCALE = 1.0
+_SUPPORTED_JOINT_TYPES = frozenset({"slide", "hinge"})
+_SLIDE_VIZ_MODES = frozenset({"position_m"})
+_HINGE_VIZ_MODES = frozenset({"position_rad", "position_rot", "velocity_rps"})
+_SUPPORTED_VIZ_MODES = _SLIDE_VIZ_MODES | _HINGE_VIZ_MODES
 
 # Deterministic sRGB ("r g b a") fallback colors for robot MJCF geoms that omit
 # `rgba`, ordered by specificity.
@@ -87,238 +95,62 @@ _DEFAULT_PART_PALETTE: tuple[tuple[tuple[str, ...], str], ...] = (
 )
 _FALLBACK_PART_RGBA = "0.48 0.52 0.58 1"
 
-_Vec3 = tuple[float, float, float]
-_Quat = tuple[float, float, float, float]
-_Geometry = tuple[list[_Vec3], list[_Vec3], list[int]]
+_Vec3 = _geom.Vec3
+_Quat = _geom.Quat
+_Geometry = _geom.Geometry
 
 
 @dataclass(frozen=True)
 class RobotGeom:
-    """One robot visual primitive resolved into the Z-up robot chassis frame."""
+    """One robot visual primitive resolved into its parent glTF node frame."""
 
     name: str
     kind: str  # "box", "cylinder", "sphere", "capsule", or "mesh"
-    pos: _Vec3  # (x, y, z) metres in the Z-up chassis frame
+    pos: _Vec3  # (x, y, z) metres in the parent node's Z-up frame
     quat: _Quat  # (w, x, y, z) scalar-first unit quaternion
     size: tuple[float, ...]  # half-extents / radii matching MJCF conventions
     rgba: str  # space-separated sRGB "r g b a" in [0, 1]
     mesh: str | None = None
 
 
-def _dot(a: _Vec3, b: _Vec3) -> float:
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+@dataclass(frozen=True)
+class _VizJointBinding:
+    joint_name: str
+    channel: str
+    mode: str
+    scale: float
 
 
-def _cross(a: _Vec3, b: _Vec3) -> _Vec3:
-    return (
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    )
+@dataclass(frozen=True)
+class JointSpec:
+    """Articulated joint metadata exported in glTF node `extras.talos_joint`."""
+
+    name: str
+    kind: str  # "slide" or "hinge"
+    axis: _Vec3  # unit axis in parent node's Z-up frame
+    channel: str
+    mode: str  # "position_m", "position_rad", "position_rot", or "velocity_rps"
+    scale: float = _DEFAULT_VIZ_JOINT_SCALE
+    range_limits: tuple[float, float] | None = None
 
 
-def _norm3(v: _Vec3) -> float:
-    return math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+@dataclass(frozen=True)
+class RobotJointNode:
+    """Nested articulated glTF node positioned at a bound joint's pivot."""
+
+    pos: _Vec3  # joint pivot (x, y, z) metres in parent node's Z-up frame
+    joint: JointSpec
+    geoms: tuple[RobotGeom, ...] = ()
+    children: tuple[RobotJointNode, ...] = ()
 
 
-def _unit3(v: _Vec3, label: str) -> _Vec3:
-    length = _norm3(v)
-    if not math.isfinite(length) or length <= _AXIS_MIN_NORM:
-        raise ValueError(f"{label} must have finite non-zero length: {v!r}")
-    return (v[0] / length, v[1] / length, v[2] / length)
+@dataclass(frozen=True)
+class RobotScene:
+    """Parsed robot MJCF scene: vertex meshes, root geoms, and joint tree."""
 
-
-def _canonical_quat(q: _Quat, label: str) -> _Quat:
-    w, x, y, z = (field_glb._finite_number(c, label) for c in q)
-    norm = math.sqrt(w * w + x * x + y * y + z * z)
-    if not math.isfinite(norm) or norm <= _QUAT_MIN_NORM:
-        raise ValueError(f"{label} has zero or non-finite norm: {q!r}")
-    w, x, y, z = w / norm, x / norm, y / norm, z / norm
-    # Canonical hemisphere sign so equivalent q and -q serialize identically.
-    for comp in (w, x, y, z):
-        if comp != 0.0:
-            if comp < 0.0:
-                w, x, y, z = -w, -x, -y, -z
-            break
-    return (
-        field_glb._canonical_zero(w),
-        field_glb._canonical_zero(x),
-        field_glb._canonical_zero(y),
-        field_glb._canonical_zero(z),
-    )
-
-
-def _quat_mul(a: _Quat, b: _Quat) -> _Quat:
-    aw, ax, ay, az = a
-    bw, bx, by, bz = b
-    return (
-        aw * bw - ax * bx - ay * by - az * bz,
-        aw * bx + ax * bw + ay * bz - az * by,
-        aw * by - ax * bz + ay * bw + az * bx,
-        aw * bz + ax * by - ay * bx + az * bw,
-    )
-
-
-def _quat_rotate_vec(q: _Quat, v: _Vec3) -> _Vec3:
-    w, qx, qy, qz = q
-    qv = (qx, qy, qz)
-    t = _cross(qv, v)
-    t2 = (2.0 * t[0], 2.0 * t[1], 2.0 * t[2])
-    c = _cross(qv, t2)
-    return (
-        v[0] + w * t2[0] + c[0],
-        v[1] + w * t2[1] + c[1],
-        v[2] + w * t2[2] + c[2],
-    )
-
-
-def _compose_pose(
-    parent_pos: _Vec3,
-    parent_quat: _Quat,
-    local_pos: _Vec3,
-    local_quat: _Quat,
-    label: str,
-) -> tuple[_Vec3, _Quat]:
-    rotated = _quat_rotate_vec(parent_quat, local_pos)
-    pos = (
-        field_glb._canonical_zero(parent_pos[0] + rotated[0]),
-        field_glb._canonical_zero(parent_pos[1] + rotated[1]),
-        field_glb._canonical_zero(parent_pos[2] + rotated[2]),
-    )
-    quat = _canonical_quat(_quat_mul(parent_quat, local_quat), label)
-    return pos, quat
-
-
-def _mat3_to_quat(c0: _Vec3, c1: _Vec3, c2: _Vec3, label: str) -> _Quat:
-    """Converts orthonormal columns [c0 | c1 | c2] to scalar-first quaternion."""
-    r00, r10, r20 = c0
-    r01, r11, r21 = c1
-    r02, r12, r22 = c2
-    trace = r00 + r11 + r22
-    if trace > 0.0:
-        s = 2.0 * math.sqrt(trace + 1.0)
-        raw = (0.25 * s, (r21 - r12) / s, (r02 - r20) / s, (r10 - r01) / s)
-    elif r00 > r11 and r00 > r22:
-        s = 2.0 * math.sqrt(1.0 + r00 - r11 - r22)
-        raw = ((r21 - r12) / s, 0.25 * s, (r01 + r10) / s, (r02 + r20) / s)
-    elif r11 > r22:
-        s = 2.0 * math.sqrt(1.0 + r11 - r00 - r22)
-        raw = ((r02 - r20) / s, (r01 + r10) / s, 0.25 * s, (r12 + r21) / s)
-    else:
-        s = 2.0 * math.sqrt(1.0 + r22 - r00 - r11)
-        raw = ((r10 - r01) / s, (r02 + r20) / s, (r12 + r21) / s, 0.25 * s)
-    return _canonical_quat(raw, label)
-
-
-def _quat_from_xyaxes(values: Sequence[float], label: str) -> _Quat:
-    x = _unit3((values[0], values[1], values[2]), f"{label} xyaxes x")
-    raw_y = (values[3], values[4], values[5])
-    proj = _dot(raw_y, x)
-    orth_y = (
-        raw_y[0] - proj * x[0],
-        raw_y[1] - proj * x[1],
-        raw_y[2] - proj * x[2],
-    )
-    y = _unit3(orth_y, f"{label} xyaxes y")
-    z = _unit3(_cross(x, y), f"{label} xyaxes z")
-    return _mat3_to_quat(x, y, z, f"{label} xyaxes")
-
-
-def _quat_from_zaxis(values: Sequence[float], label: str) -> _Quat:
-    z = _unit3((values[0], values[1], values[2]), f"{label} zaxis")
-    if z[2] <= _ANTIPARALLEL_Z_DOT_MAX:
-        return _ANTIPARALLEL_Z_QUAT
-    return _canonical_quat((1.0 + z[2], -z[1], z[0], 0.0), f"{label} zaxis")
-
-
-def _quat_from_axisangle(
-    values: Sequence[float], angle_scale_rad: float, label: str
-) -> _Quat:
-    axis = _unit3((values[0], values[1], values[2]), f"{label} axisangle")
-    half_rad = 0.5 * values[3] * angle_scale_rad
-    s = math.sin(half_rad)
-    return _canonical_quat(
-        (math.cos(half_rad), axis[0] * s, axis[1] * s, axis[2] * s),
-        f"{label} axisangle",
-    )
-
-
-def _axis_quat(axis_char: str, angle_rad: float) -> _Quat:
-    half = 0.5 * angle_rad
-    c, s = math.cos(half), math.sin(half)
-    lower = axis_char.lower()
-    if lower == "x":
-        return (c, s, 0.0, 0.0)
-    if lower == "y":
-        return (c, 0.0, s, 0.0)
-    return (c, 0.0, 0.0, s)
-
-
-def _quat_from_euler(
-    values: Sequence[float],
-    angle_scale_rad: float,
-    eulerseq: str,
-    label: str,
-) -> _Quat:
-    q = _IDENTITY_QUAT
-    for axis_char, angle in zip(eulerseq, values):
-        step = _axis_quat(axis_char, angle * angle_scale_rad)
-        # Lowercase: intrinsic (rotating body-fixed) axes; uppercase: extrinsic.
-        q = _quat_mul(q, step) if axis_char.islower() else _quat_mul(step, q)
-    return _canonical_quat(q, f"{label} euler")
-
-
-def _parse_floats(
-    text: str, expected_count: int | None, label: str
-) -> tuple[float, ...]:
-    parts = text.split()
-    if expected_count is not None and len(parts) != expected_count:
-        raise ValueError(
-            f"{label} expected {expected_count} numbers, got {len(parts)}: {text!r}"
-        )
-    if not parts:
-        raise ValueError(f"{label} must not be empty")
-    values: list[float] = []
-    for raw in parts:
-        try:
-            num = float(raw)
-        except ValueError as exc:
-            raise ValueError(f"{label} has non-numeric token {raw!r}") from exc
-        if not math.isfinite(num):
-            raise ValueError(f"{label} has non-finite value {raw!r}")
-        values.append(num)
-    return tuple(values)
-
-
-def _parse_orientation(
-    attrs: Mapping[str, str],
-    angle_scale_rad: float,
-    eulerseq: str,
-    label: str,
-) -> _Quat:
-    present = [key for key in _ORIENTATION_ATTRS if key in attrs]
-    if len(present) > 1:
-        raise ValueError(
-            f"{label} specifies multiple orientation attributes: {present!r}"
-        )
-    if not present:
-        return _IDENTITY_QUAT
-    key = present[0]
-    raw = attrs[key]
-    if key == "quat":
-        vals = _parse_floats(raw, _QUAT_COMPONENTS, f"{label} quat")
-        return _canonical_quat(vals, f"{label} quat")
-    if key == "xyaxes":
-        vals = _parse_floats(raw, _XYAXES_COMPONENTS, f"{label} xyaxes")
-        return _quat_from_xyaxes(vals, label)
-    if key == "zaxis":
-        vals = _parse_floats(raw, _VEC3_COMPONENTS, f"{label} zaxis")
-        return _quat_from_zaxis(vals, label)
-    if key == "axisangle":
-        vals = _parse_floats(raw, _AXISANGLE_COMPONENTS, f"{label} axisangle")
-        return _quat_from_axisangle(vals, angle_scale_rad, label)
-    vals = _parse_floats(raw, _VEC3_COMPONENTS, f"{label} euler")
-    return _quat_from_euler(vals, angle_scale_rad, eulerseq, label)
+    meshes: dict[str, list[_Vec3]]
+    geoms: list[RobotGeom]
+    joints: list[RobotJointNode]
 
 
 def _default_rgba_for_geom(geom_name: str, body_name: str) -> str:
@@ -329,24 +161,35 @@ def _default_rgba_for_geom(geom_name: str, body_name: str) -> str:
     return _FALLBACK_PART_RGBA
 
 
-def _parse_defaults(root: ET.Element) -> dict[str, dict[str, str]]:
-    """Collects inherited `<default>` `<geom>` attributes keyed by class name."""
+def _parse_defaults(
+    root: ET.Element,
+) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, str]]]:
+    """Collects inherited `<default>` `<geom>` and `<joint>` attributes."""
     geom_defaults: dict[str, dict[str, str]] = {"": {}}
+    joint_defaults: dict[str, dict[str, str]] = {"": {}}
 
-    def walk(elem: ET.Element, parent_attrs: dict[str, str]) -> None:
-        merged = dict(parent_attrs)
+    def walk(
+        elem: ET.Element,
+        parent_geom: dict[str, str],
+        parent_joint: dict[str, str],
+    ) -> None:
+        merged_geom = dict(parent_geom)
+        merged_joint = dict(parent_joint)
         for child in elem:
             if child.tag == "geom":
-                merged.update(child.attrib)
+                merged_geom.update(child.attrib)
+            elif child.tag == "joint":
+                merged_joint.update(child.attrib)
         class_name = elem.get("class", "")
-        geom_defaults[class_name] = merged
+        geom_defaults[class_name] = merged_geom
+        joint_defaults[class_name] = merged_joint
         for child in elem:
             if child.tag == "default":
-                walk(child, merged)
+                walk(child, merged_geom, merged_joint)
 
     for default_elem in root.findall("default"):
-        walk(default_elem, geom_defaults[""])
-    return geom_defaults
+        walk(default_elem, geom_defaults[""], joint_defaults[""])
+    return geom_defaults, joint_defaults
 
 
 def _parse_mesh_assets(root: ET.Element) -> dict[str, list[_Vec3]]:
@@ -358,7 +201,7 @@ def _parse_mesh_assets(root: ET.Element) -> dict[str, list[_Vec3]]:
             vertex_text = mesh_elem.get("vertex")
             if not name or not vertex_text:
                 continue
-            flat = _parse_floats(vertex_text, None, f"mesh {name!r} vertex")
+            flat = _geom.parse_floats(vertex_text, None, f"mesh {name!r} vertex")
             if len(flat) % _VEC3_COMPONENTS != 0:
                 raise ValueError(
                     f"mesh {name!r} vertex count must be a multiple of 3"
@@ -370,6 +213,50 @@ def _parse_mesh_assets(root: ET.Element) -> dict[str, list[_Vec3]]:
     return meshes
 
 
+def _parse_viz_joints(root: ET.Element) -> dict[str, _VizJointBinding]:
+    """Parses `<custom><text name="viz_joint:<joint>" data="<ch> <mode> [scale]"/>`."""
+    bindings: dict[str, _VizJointBinding] = {}
+    for custom_elem in root.findall("custom"):
+        for text_elem in custom_elem.findall("text"):
+            raw_name = text_elem.get("name", "")
+            if not raw_name.startswith(_VIZ_JOINT_PREFIX):
+                continue
+            joint_name = raw_name[len(_VIZ_JOINT_PREFIX):]
+            if not joint_name:
+                raise ValueError(
+                    "viz_joint declaration is missing joint name after 'viz_joint:'"
+                )
+            if joint_name in bindings:
+                raise ValueError(
+                    f"duplicate viz_joint declaration for joint {joint_name!r}"
+                )
+            raw_data = text_elem.get("data", "")
+            tokens = raw_data.split()
+            if not (_VIZ_JOINT_MIN_TOKENS <= len(tokens) <= _VIZ_JOINT_MAX_TOKENS):
+                raise ValueError(
+                    f"viz_joint:{joint_name} data must be '<channel> <mode> [scale]', "
+                    f"got {raw_data!r}"
+                )
+            channel, mode = tokens[0], tokens[1]
+            if mode not in _SUPPORTED_VIZ_MODES:
+                raise ValueError(
+                    f"viz_joint:{joint_name} has unsupported mode {mode!r}"
+                )
+            if len(tokens) == _VIZ_JOINT_MAX_TOKENS:
+                scale = _geom.parse_floats(
+                    tokens[2], 1, f"viz_joint:{joint_name} scale"
+                )[0]
+            else:
+                scale = _DEFAULT_VIZ_JOINT_SCALE
+            bindings[joint_name] = _VizJointBinding(
+                joint_name=joint_name,
+                channel=channel,
+                mode=mode,
+                scale=field_glb._canonical_zero(scale),
+            )
+    return bindings
+
+
 def _has_free_joint(body_elem: ET.Element) -> bool:
     for child in body_elem:
         if child.tag == "freejoint":
@@ -377,6 +264,102 @@ def _has_free_joint(body_elem: ET.Element) -> bool:
         if child.tag == "joint" and child.get("type") == "free":
             return True
     return False
+
+
+def _parse_bound_joint(
+    joint_elem: ET.Element,
+    binding: _VizJointBinding,
+    body_pos: _Vec3,
+    body_quat: _Quat,
+    inherited_class: str,
+    joint_defaults: Mapping[str, Mapping[str, str]],
+    angle_scale_rad: float,
+) -> tuple[_Vec3, JointSpec, _Vec3]:
+    """Resolves a bound MJCF `<joint>` into parent-frame pivot, spec, and new body offset."""
+    cls_name = joint_elem.get("class") or inherited_class
+    attrs: dict[str, str] = dict(joint_defaults.get("", {}))
+    if cls_name and cls_name in joint_defaults:
+        attrs.update(joint_defaults[cls_name])
+    attrs.update(joint_elem.attrib)
+
+    label = f"joint {binding.joint_name!r}"
+    kind = attrs.get("type", "hinge")
+    if kind not in _SUPPORTED_JOINT_TYPES:
+        raise ValueError(
+            f"viz_joint:{binding.joint_name} binds unsupported joint type {kind!r}"
+        )
+    if kind == "slide" and binding.mode not in _SLIDE_VIZ_MODES:
+        raise ValueError(
+            f"viz_joint:{binding.joint_name} slide joint cannot use mode {binding.mode!r}"
+        )
+    if kind == "hinge" and binding.mode not in _HINGE_VIZ_MODES:
+        raise ValueError(
+            f"viz_joint:{binding.joint_name} hinge joint cannot use mode {binding.mode!r}"
+        )
+
+    local_pos = (
+        _geom.parse_floats(attrs["pos"], _VEC3_COMPONENTS, f"{label} pos")
+        if "pos" in attrs
+        else _IDENTITY_POS
+    )
+    local_axis = _geom.unit3(
+        _geom.parse_floats(attrs["axis"], _VEC3_COMPONENTS, f"{label} axis")
+        if "axis" in attrs
+        else _DEFAULT_JOINT_AXIS,
+        f"{label} axis",
+    )
+
+    range_limits: tuple[float, float] | None = None
+    if "range" in attrs and attrs.get("limited", "").lower() != "false":
+        raw_range = _geom.parse_floats(
+            attrs["range"], _RANGE_COMPONENTS, f"{label} range"
+        )
+        r_min, r_max = raw_range[0], raw_range[1]
+        if r_min > r_max:
+            raise ValueError(
+                f"{label} range min ({r_min}) exceeds max ({r_max})"
+            )
+        if kind == "hinge":
+            r_min *= angle_scale_rad
+            r_max *= angle_scale_rad
+        range_limits = (
+            field_glb._canonical_zero(r_min),
+            field_glb._canonical_zero(r_max),
+        )
+
+    # Joint node sits at the pivot in the parent node's frame with identity rest
+    # orientation; rotating the joint's local axis into the parent frame keeps
+    # both linear slide (`restPos + axis * d`) and hinge rotation
+    # (`restQuat * quat(axis, angle)`) exact even on rotated bodies.
+    pivot_offset = _geom.quat_rotate_vec(body_quat, local_pos)
+    joint_pos: _Vec3 = (
+        field_glb._canonical_zero(body_pos[0] + pivot_offset[0]),
+        field_glb._canonical_zero(body_pos[1] + pivot_offset[1]),
+        field_glb._canonical_zero(body_pos[2] + pivot_offset[2]),
+    )
+    axis_in_parent = _geom.unit3(
+        _geom.quat_rotate_vec(body_quat, local_axis), f"{label} axis"
+    )
+    joint_axis: _Vec3 = (
+        field_glb._canonical_zero(axis_in_parent[0]),
+        field_glb._canonical_zero(axis_in_parent[1]),
+        field_glb._canonical_zero(axis_in_parent[2]),
+    )
+    body_offset_in_joint: _Vec3 = (
+        field_glb._canonical_zero(-pivot_offset[0]),
+        field_glb._canonical_zero(-pivot_offset[1]),
+        field_glb._canonical_zero(-pivot_offset[2]),
+    )
+    spec = JointSpec(
+        name=binding.joint_name,
+        kind=kind,
+        axis=joint_axis,
+        channel=binding.channel,
+        mode=binding.mode,
+        scale=binding.scale,
+        range_limits=range_limits,
+    )
+    return joint_pos, spec, body_offset_in_joint
 
 
 def _parse_geom_element(
@@ -415,15 +398,15 @@ def _parse_geom_element(
 
     if "fromto" in attrs:
         if "pos" in geom_elem.attrib or any(
-            k in geom_elem.attrib for k in _ORIENTATION_ATTRS
+            k in geom_elem.attrib for k in _geom.ORIENTATION_ATTRS
         ):
             raise ValueError(
                 f"{label} cannot combine fromto with pos or orientation attributes"
             )
-        ft = _parse_floats(attrs["fromto"], _FROMTO_COMPONENTS, f"{label} fromto")
+        ft = _geom.parse_floats(attrs["fromto"], _FROMTO_COMPONENTS, f"{label} fromto")
         p1, p2 = (ft[0], ft[1], ft[2]), (ft[3], ft[4], ft[5])
         diff = (p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2])
-        length = _norm3(diff)
+        length = _geom.norm3(diff)
         if not math.isfinite(length) or length <= _FROMTO_MIN_LEN_M:
             raise ValueError(f"{label} fromto endpoints coincide: {ft!r}")
         local_pos: _Vec3 = (
@@ -431,9 +414,9 @@ def _parse_geom_element(
             0.5 * (p1[1] + p2[1]),
             0.5 * (p1[2] + p2[2]),
         )
-        local_quat = _quat_from_zaxis(diff, label)
+        local_quat = _geom.quat_from_zaxis(diff, label)
         half_len = 0.5 * length
-        raw_size = _parse_floats(attrs.get("size", ""), None, f"{label} size")
+        raw_size = _geom.parse_floats(attrs.get("size", ""), None, f"{label} size")
         if kind in ("cylinder", "capsule"):
             size: tuple[float, ...] = (raw_size[0], half_len)
         elif kind == "box":
@@ -444,17 +427,17 @@ def _parse_geom_element(
             raise ValueError(f"{label} kind {kind!r} does not support fromto")
     else:
         local_pos = (
-            _parse_floats(attrs["pos"], _VEC3_COMPONENTS, f"{label} pos")
+            _geom.parse_floats(attrs["pos"], _VEC3_COMPONENTS, f"{label} pos")
             if "pos" in attrs
             else _IDENTITY_POS
         )
-        local_quat = _parse_orientation(attrs, angle_scale_rad, eulerseq, label)
+        local_quat = _geom.parse_orientation(attrs, angle_scale_rad, eulerseq, label)
         if kind == "mesh":
             size = ()
         else:
             if "size" not in attrs:
                 raise ValueError(f"{label} ({kind}) is missing required 'size'")
-            size = _parse_floats(attrs["size"], None, f"{label} size")
+            size = _geom.parse_floats(attrs["size"], None, f"{label} size")
 
     if kind == "box" and len(size) != _VEC3_COMPONENTS:
         raise ValueError(f"box {label} size must have 3 values, got {size!r}")
@@ -467,25 +450,23 @@ def _parse_geom_element(
     if kind != "mesh" and any(dim <= 0.0 for dim in size):
         raise ValueError(f"{label} size must be positive, got {size!r}")
 
-    world_pos, world_quat = _compose_pose(
+    node_pos, node_quat = _geom.compose_pose(
         body_pos, body_quat, local_pos, local_quat, label
     )
     rgba = attrs.get("rgba") or _default_rgba_for_geom(name, body_name)
     return RobotGeom(
         name=name,
         kind=kind,
-        pos=world_pos,
-        quat=world_quat,
+        pos=node_pos,
+        quat=node_quat,
         size=size,
         rgba=rgba,
         mesh=mesh_name if kind == "mesh" else None,
     )
 
 
-def parse_robot_mjcf(
-    xml_text: str,
-) -> tuple[dict[str, list[_Vec3]], list[RobotGeom]]:
-    """Parses a robot MJCF XML string into vertex meshes and chassis-frame geoms."""
+def parse_robot_mjcf_scene(xml_text: str) -> RobotScene:
+    """Parses a robot MJCF XML string into meshes, root geoms, and bound joint tree."""
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError as exc:
@@ -507,20 +488,31 @@ def parse_robot_mjcf(
         raise ValueError(f"unsupported <compiler eulerseq={eulerseq!r}>")
 
     meshes = _parse_mesh_assets(root)
-    geom_defaults = _parse_defaults(root)
+    geom_defaults, joint_defaults = _parse_defaults(root)
+    viz_joints = _parse_viz_joints(root)
+
     worldbody = root.find("worldbody")
     if worldbody is None:
-        return meshes, []
+        if viz_joints:
+            raise ValueError(
+                f"viz_joint references unknown joint(s): {sorted(viz_joints)!r}"
+            )
+        return RobotScene(meshes=meshes, geoms=[], joints=[])
 
-    geoms: list[RobotGeom] = []
+    root_geoms: list[RobotGeom] = []
+    root_joints: list[RobotJointNode] = []
+    bound_seen: set[str] = set()
 
     def walk_body(
         elem: ET.Element,
         parent_pos: _Vec3,
         parent_quat: _Quat,
         inherited_class: str,
+        target_geoms: list[RobotGeom],
+        target_joints: list[RobotJointNode],
         *,
         is_worldbody: bool = False,
+        at_worldbody_root: bool = False,
     ) -> None:
         geom_counter = 0
         body_name = "" if is_worldbody else elem.get("name", "")
@@ -528,7 +520,7 @@ def parse_robot_mjcf(
 
         if is_worldbody:
             cur_pos, cur_quat = parent_pos, parent_quat
-        elif parent_pos == _IDENTITY_POS and parent_quat == _IDENTITY_QUAT and _has_free_joint(elem):
+        elif at_worldbody_root and _has_free_joint(elem):
             # A top-level freejoint body is the mobile robot chassis root; keep
             # the GLB centered in the chassis's own frame rather than baking
             # its initial world spawn offset into every mesh node.
@@ -536,16 +528,43 @@ def parse_robot_mjcf(
         else:
             label = f"body {body_name or '<unnamed>'!r}"
             local_pos = (
-                _parse_floats(elem.attrib["pos"], _VEC3_COMPONENTS, f"{label} pos")
+                _geom.parse_floats(elem.attrib["pos"], _VEC3_COMPONENTS, f"{label} pos")
                 if "pos" in elem.attrib
                 else _IDENTITY_POS
             )
-            local_quat = _parse_orientation(
+            local_quat = _geom.parse_orientation(
                 elem.attrib, angle_scale_rad, eulerseq, label
             )
-            cur_pos, cur_quat = _compose_pose(
+            cur_pos, cur_quat = _geom.compose_pose(
                 parent_pos, parent_quat, local_pos, local_quat, label
             )
+
+        # Promote any bound slide/hinge joints on this body into chained child
+        # glTF nodes so body geoms and descendant bodies move with the joint.
+        joint_frames: list[tuple[_Vec3, JointSpec]] = []
+        if not is_worldbody and viz_joints:
+            for child in elem:
+                if child.tag != "joint":
+                    continue
+                j_name = child.get("name", "")
+                if j_name not in viz_joints:
+                    continue
+                if j_name in bound_seen:
+                    raise ValueError(f"duplicate bound joint {j_name!r} in MJCF")
+                bound_seen.add(j_name)
+                j_pos, j_spec, cur_pos = _parse_bound_joint(
+                    child,
+                    viz_joints[j_name],
+                    cur_pos,
+                    cur_quat,
+                    active_class,
+                    joint_defaults,
+                    angle_scale_rad,
+                )
+                joint_frames.append((j_pos, j_spec))
+
+        body_geoms = [] if joint_frames else target_geoms
+        body_joints = [] if joint_frames else target_joints
 
         for child in elem:
             if child.tag == "geom":
@@ -562,121 +581,61 @@ def parse_robot_mjcf(
                 )
                 geom_counter += 1
                 if parsed is not None:
-                    geoms.append(parsed)
+                    body_geoms.append(parsed)
             elif child.tag == "body":
-                walk_body(child, cur_pos, cur_quat, active_class)
+                walk_body(
+                    child,
+                    cur_pos,
+                    cur_quat,
+                    active_class,
+                    body_geoms,
+                    body_joints,
+                    at_worldbody_root=is_worldbody,
+                )
 
-    walk_body(worldbody, _IDENTITY_POS, _IDENTITY_QUAT, "", is_worldbody=True)
-    return meshes, geoms
+        if joint_frames:
+            # Wrap from innermost joint outward so multi-joint bodies compose in
+            # XML declaration order.
+            geoms_tuple = tuple(body_geoms)
+            children_tuple = tuple(body_joints)
+            node: RobotJointNode | None = None
+            for idx in range(len(joint_frames) - 1, -1, -1):
+                j_pos, j_spec = joint_frames[idx]
+                if node is None:
+                    node = RobotJointNode(
+                        pos=j_pos,
+                        joint=j_spec,
+                        geoms=geoms_tuple,
+                        children=children_tuple,
+                    )
+                else:
+                    node = RobotJointNode(pos=j_pos, joint=j_spec, children=(node,))
+            assert node is not None
+            target_joints.append(node)
 
+    walk_body(
+        worldbody,
+        _IDENTITY_POS,
+        _IDENTITY_QUAT,
+        "",
+        root_geoms,
+        root_joints,
+        is_worldbody=True,
+    )
 
-def _unit_sphere(
-    lat_segments: int = SPHERE_LAT_SEGMENTS,
-    lon_segments: int = SPHERE_LON_SEGMENTS,
-) -> _Geometry:
-    """Closed, outward-wound UV sphere of radius 1 with smooth unit normals."""
-    positions: list[_Vec3] = [(0.0, 0.0, -1.0)]
-    normals: list[_Vec3] = [(0.0, 0.0, -1.0)]
-    ring_starts: list[int] = []
+    missing = sorted(set(viz_joints) - bound_seen)
+    if missing:
+        raise ValueError(f"viz_joint references unknown joint(s): {missing!r}")
 
-    for lat in range(1, lat_segments):
-        phi = -0.5 * math.pi + math.pi * lat / lat_segments
-        z = math.sin(phi)
-        rho = math.cos(phi)
-        ring_starts.append(len(positions))
-        for lon in range(lon_segments):
-            theta = 2.0 * math.pi * lon / lon_segments
-            v = (rho * math.cos(theta), rho * math.sin(theta), z)
-            positions.append(v)
-            normals.append(v)
-
-    north_idx = len(positions)
-    positions.append((0.0, 0.0, 1.0))
-    normals.append((0.0, 0.0, 1.0))
-
-    indices: list[int] = []
-    first_ring = ring_starts[0]
-    for lon in range(lon_segments):
-        nxt = (lon + 1) % lon_segments
-        indices.extend((0, first_ring + nxt, first_ring + lon))
-
-    for r in range(len(ring_starts) - 1):
-        lo = ring_starts[r]
-        hi = ring_starts[r + 1]
-        for lon in range(lon_segments):
-            nxt = (lon + 1) % lon_segments
-            v00, v01 = lo + lon, lo + nxt
-            v10, v11 = hi + lon, hi + nxt
-            indices.extend((v00, v01, v11, v00, v11, v10))
-
-    last_ring = ring_starts[-1]
-    for lon in range(lon_segments):
-        nxt = (lon + 1) % lon_segments
-        indices.extend((north_idx, last_ring + lon, last_ring + nxt))
-
-    return positions, normals, indices
+    return RobotScene(meshes=meshes, geoms=root_geoms, joints=root_joints)
 
 
-def _unit_capsule(
-    half_length_over_radius: float,
-    hemi_lat_segments: int = CAPSULE_HEMI_LAT_SEGMENTS,
-    lon_segments: int = CAPSULE_LON_SEGMENTS,
-) -> _Geometry:
-    """Closed, outward-wound capsule of radius 1 and cylinder half-length `h`."""
-    h = half_length_over_radius
-    positions: list[_Vec3] = [(0.0, 0.0, -h - 1.0)]
-    normals: list[_Vec3] = [(0.0, 0.0, -1.0)]
-    ring_starts: list[int] = []
-
-    # South hemisphere: latitude from (-pi/2, 0] inclusive of the equator.
-    for lat in range(1, hemi_lat_segments + 1):
-        phi = -0.5 * math.pi + (0.5 * math.pi) * lat / hemi_lat_segments
-        nz = math.sin(phi)
-        rho = math.cos(phi)
-        ring_starts.append(len(positions))
-        for lon in range(lon_segments):
-            theta = 2.0 * math.pi * lon / lon_segments
-            nx, ny = rho * math.cos(theta), rho * math.sin(theta)
-            positions.append((nx, ny, -h + nz))
-            normals.append((nx, ny, nz))
-
-    # North hemisphere: latitude from [0, +pi/2) inclusive of the equator.
-    for lat in range(hemi_lat_segments):
-        phi = (0.5 * math.pi) * lat / hemi_lat_segments
-        nz = math.sin(phi)
-        rho = math.cos(phi)
-        ring_starts.append(len(positions))
-        for lon in range(lon_segments):
-            theta = 2.0 * math.pi * lon / lon_segments
-            nx, ny = rho * math.cos(theta), rho * math.sin(theta)
-            positions.append((nx, ny, h + nz))
-            normals.append((nx, ny, nz))
-
-    north_idx = len(positions)
-    positions.append((0.0, 0.0, h + 1.0))
-    normals.append((0.0, 0.0, 1.0))
-
-    indices: list[int] = []
-    first_ring = ring_starts[0]
-    for lon in range(lon_segments):
-        nxt = (lon + 1) % lon_segments
-        indices.extend((0, first_ring + nxt, first_ring + lon))
-
-    for r in range(len(ring_starts) - 1):
-        lo = ring_starts[r]
-        hi = ring_starts[r + 1]
-        for lon in range(lon_segments):
-            nxt = (lon + 1) % lon_segments
-            v00, v01 = lo + lon, lo + nxt
-            v10, v11 = hi + lon, hi + nxt
-            indices.extend((v00, v01, v11, v00, v11, v10))
-
-    last_ring = ring_starts[-1]
-    for lon in range(lon_segments):
-        nxt = (lon + 1) % lon_segments
-        indices.extend((north_idx, last_ring + lon, last_ring + nxt))
-
-    return positions, normals, indices
+def parse_robot_mjcf(
+    xml_text: str,
+) -> tuple[dict[str, list[_Vec3]], list[RobotGeom]]:
+    """Parses a robot MJCF XML string into vertex meshes and root-frame geoms."""
+    scene = parse_robot_mjcf_scene(xml_text)
+    return scene.meshes, scene.geoms
 
 
 def _geom_shape_and_scale(geom: RobotGeom) -> tuple[str, list[float]]:
@@ -710,28 +669,39 @@ def _geom_shape_and_scale(geom: RobotGeom) -> tuple[str, list[float]]:
     raise ValueError(f"geom {geom.name!r} has unsupported kind {geom.kind!r}")
 
 
+def _iter_all_geoms(
+    root_geoms: Sequence[RobotGeom],
+    joints: Sequence[RobotJointNode],
+) -> Iterable[RobotGeom]:
+    yield from root_geoms
+    for joint_node in joints:
+        yield from _iter_all_geoms(joint_node.geoms, joint_node.children)
+
+
 def build_robot_glb(
     meshes: Mapping[str, Sequence[Sequence[float]]],
     geoms: Iterable[RobotGeom],
     *,
+    joints: Iterable[RobotJointNode] = (),
     scene_name: str = "robot",
     generator: str = "robot_glb.py",
 ) -> bytes:
-    """Packs chassis-frame robot primitives into a deterministic glTF 2.0 GLB."""
+    """Packs chassis-frame robot primitives (and optional joint tree) into a GLB."""
     if not isinstance(scene_name, str) or not isinstance(generator, str):
         raise ValueError("scene_name and generator must be strings")
     geom_list = list(geoms)
+    joint_list = list(joints)
 
     # Determine which shapes are referenced so unused meshes/primitives stay out.
-    geom_keys_and_scales: list[tuple[str, list[float]]] = []
+    geom_shape_info: dict[int, tuple[str, list[float]]] = {}
     referenced_keys: set[str] = set()
-    for geom in geom_list:
+    for geom in _iter_all_geoms(geom_list, joint_list):
         key, scale_v = _geom_shape_and_scale(geom)
         if geom.kind == "mesh" and (not geom.mesh or geom.mesh not in meshes):
             raise ValueError(
                 f"geom {geom.name!r} references unknown mesh {geom.mesh!r}"
             )
-        geom_keys_and_scales.append((key, scale_v))
+        geom_shape_info[id(geom)] = (key, scale_v)
         referenced_keys.add(key)
 
     shapes: dict[str, _Geometry] = {}
@@ -741,10 +711,10 @@ def build_robot_glb(
         elif key == "cylinder":
             shapes[key] = field_glb._unit_cylinder()
         elif key == "sphere":
-            shapes[key] = _unit_sphere()
+            shapes[key] = _geom.unit_sphere()
         elif key.startswith(_CAPSULE_KEY_PREFIX):
             aspect = float(key[len(_CAPSULE_KEY_PREFIX):])
-            shapes[key] = _unit_capsule(aspect)
+            shapes[key] = _geom.unit_capsule(aspect)
         elif key.startswith(_MESH_KEY_PREFIX):
             mesh_name = key[len(_MESH_KEY_PREFIX):]
             shapes[key] = field_glb._hull(meshes[mesh_name])
@@ -765,11 +735,10 @@ def build_robot_glb(
         "name": "robot",
         "rotation": list(field_glb.GLTF_ROOT_ROTATION),
     }
-    if geom_list:
-        root_node["children"] = list(range(1, len(geom_list) + 1))
     nodes: list[dict] = [root_node]
 
-    for geom, (key, scale_v) in zip(geom_list, geom_keys_and_scales):
+    def emit_geom(geom: RobotGeom) -> int:
+        key, scale_v = geom_shape_info[id(geom)]
         if geom.rgba not in material_of:
             colour = field_glb._linear_rgba(geom.rgba, geom.name)
             material: dict = {
@@ -801,23 +770,77 @@ def build_robot_glb(
             )
             coloured[pair] = len(gltf_meshes) - 1
 
-        w, x, y, z = _canonical_quat(geom.quat, f"geom {geom.name!r} quat")
+        w, x, y, z = _geom.canonical_quat(geom.quat, f"geom {geom.name!r} quat")
         pos = [
             field_glb._canonical_zero(
                 field_glb._finite_number(c, f"geom {geom.name!r} pos")
             )
             for c in geom.pos
         ]
-        rot_xyzw = [x, y, z, w]
+        node_idx = len(nodes)
         nodes.append(
             {
                 "name": geom.name,
                 "mesh": coloured[pair],
                 "translation": pos,
-                "rotation": rot_xyzw,
+                "rotation": [x, y, z, w],
                 "scale": scale_v,
             }
         )
+        return node_idx
+
+    def emit_joint(joint_node: RobotJointNode) -> int:
+        spec = joint_node.joint
+        j_label = f"joint {spec.name!r}"
+        axis = _geom.unit3(
+            (
+                field_glb._finite_number(spec.axis[0], f"{j_label} axis"),
+                field_glb._finite_number(spec.axis[1], f"{j_label} axis"),
+                field_glb._finite_number(spec.axis[2], f"{j_label} axis"),
+            ),
+            f"{j_label} axis",
+        )
+        talos_joint: dict = {
+            "name": spec.name,
+            "type": spec.kind,
+            "axis": [field_glb._canonical_zero(c) for c in axis],
+            "channel": spec.channel,
+            "mode": spec.mode,
+            "scale": field_glb._canonical_zero(
+                field_glb._finite_number(spec.scale, f"{j_label} scale")
+            ),
+        }
+        if spec.range_limits is not None:
+            talos_joint["range"] = [
+                field_glb._canonical_zero(
+                    field_glb._finite_number(c, f"{j_label} range")
+                )
+                for c in spec.range_limits
+            ]
+        pos = [
+            field_glb._canonical_zero(
+                field_glb._finite_number(c, f"{j_label} pos")
+            )
+            for c in joint_node.pos
+        ]
+        node_idx = len(nodes)
+        node: dict = {
+            "name": spec.name,
+            "translation": pos,
+            "rotation": list(_GLTF_IDENTITY_ROTATION),
+            "extras": {"talos_joint": talos_joint},
+        }
+        nodes.append(node)
+        children: list[int] = [emit_geom(g) for g in joint_node.geoms]
+        children.extend(emit_joint(c) for c in joint_node.children)
+        if children:
+            node["children"] = children
+        return node_idx
+
+    root_children: list[int] = [emit_geom(g) for g in geom_list]
+    root_children.extend(emit_joint(j) for j in joint_list)
+    if root_children:
+        root_node["children"] = root_children
 
     binary.extend(b"\0" * (-len(binary) % _GLB_ALIGNMENT_BYTES))
     gltf = {
@@ -857,9 +880,13 @@ def build_robot_glb_from_xml(
     generator: str = "robot_glb.py",
 ) -> bytes:
     """Converts a robot MJCF XML string directly to glTF 2.0 binary bytes."""
-    meshes, geoms = parse_robot_mjcf(xml_text)
+    scene = parse_robot_mjcf_scene(xml_text)
     return build_robot_glb(
-        meshes, geoms, scene_name=scene_name, generator=generator
+        scene.meshes,
+        scene.geoms,
+        joints=scene.joints,
+        scene_name=scene_name,
+        generator=generator,
     )
 
 

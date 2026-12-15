@@ -36,7 +36,10 @@ py_test(
 # (REQ-DEV-42, REQ-DEV-56). Pure Python stdlib with zero @mujoco dependency.
 py_library(
     name = "robot_glb_lib",
-    srcs = ["robot_glb.py"],
+    srcs = [
+        "robot_glb.py",
+        "robot_glb_geom.py",
+    ],
     visibility = ["//visibility:public"],
     deps = [":field_glb"],
 )
