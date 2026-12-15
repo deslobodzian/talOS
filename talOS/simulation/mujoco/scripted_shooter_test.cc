@@ -65,8 +65,8 @@ constexpr double kBeta = 0.6;
 
 // A Kraken X60's winding with no no-load drag, so a flywheel nothing drives
 // keeps its speed exactly.
-PlantMotor Motor(std::string_view name) {
-  return PlantMotor{name, 1.0, 0.01937, 0.01899, 0.0328, 0.0};
+PlantMotor Motor(std::string_view name, bool inverted = false) {
+  return PlantMotor{name, 1.0, 0.01937, 0.01899, 0.0328, 0.0, inverted};
 }
 
 std::unique_ptr<MujocoPlant> Make(const std::string& name,
@@ -173,8 +173,10 @@ void ExpectNear(const Vec3& actual, const Vec3& expected, const char* what) {
 }
 
 ScriptedShooters& Attach(MujocoPlant& plant,
-                         std::unique_ptr<WorldRules>& rules) {
-  rules = MakeScriptedShooters(*plant.model());
+                         std::unique_ptr<WorldRules>& rules,
+                         std::span<const PlantMotor> motors = {}) {
+  rules = motors.empty() ? MakeScriptedShooters(*plant.model())
+                         : MakeScriptedShooters(*plant.model(), motors);
   if (!rules) throw std::logic_error("the model carries no scripted shooter");
   plant.AddRules(*rules);
   return static_cast<ScriptedShooters&>(*rules);
@@ -1090,6 +1092,9 @@ TEST(ScriptedShooter, ReAttachResetsStateAndValidatesShooterBounds) {
       with([nan](auto& s) { s.inertia_kg_m2 = nan; }),
       with([nan](auto& s) { s.efficiency = nan; }),
       with([inf](auto& s) { s.contact_radius_m = inf; }),
+      with([](auto& s) { s.direction = 0.0; }),
+      with([](auto& s) { s.direction = 2.0; }),
+      with([nan](auto& s) { s.direction = nan; }),
   };
   for (std::size_t idx = 0; idx < invalid.size(); ++idx) {
     SCOPED_TRACE(idx);
@@ -1128,6 +1133,81 @@ TEST(ScriptedShooter, SameBodyReenteringInletDoesNotBlockItself) {
   d->qvel[wheel] = 300.0;
   ASSERT_TRUE(plant->Step(1, {}));
   EXPECT_EQ(shooters.shots(), 2u);
+}
+
+// An inverted flywheel motor (`inverted = true`) drives its positive-gear
+// hinge in the negative joint direction (`qvel < 0`) for forward commands. It
+// launches along the exit's +x when `qvel < 0` and debits the flywheel toward
+// zero in the negative direction; at rest or turning `qvel > 0` (wrong
+// direction) it launches nothing.
+TEST(ScriptedShooter, InvertedMotorLaunchesOnNegativeSpinAndRejectsPositive) {
+  auto plant =
+      Make("inverted_motor", Robot(false),
+           Field(Ball("ball", {0.0, 0.0, 0.8}) +
+                 Ball("second", {0.0, 0.0, 0.84})));
+  const std::vector<PlantMotor> motors = {Motor("flywheel", true)};
+  std::unique_ptr<WorldRules> rules;
+  ScriptedShooters& shooters = Attach(*plant, rules, motors);
+  ASSERT_EQ(shooters.shooters().size(), 1u);
+  EXPECT_EQ(shooters.shooters()[0].direction, -1.0);
+
+  const mjModel* m = plant->model();
+  mjData* d = Writable(*plant);
+  const int wheel = Dof(m, "flywheel_joint");
+
+  // Rest and wrong-direction spin (qvel > 0) must NOT launch.
+  for (const double wrong_speed : {0.0, 50.0, 300.0}) {
+    d->qvel[wheel] = wrong_speed;
+    ASSERT_TRUE(plant->Step(1, {}));
+    EXPECT_EQ(shooters.shots(), 0u) << "at " << wrong_speed << " rad/s";
+  }
+  ExpectNear(StateOf(*plant, "ball").position, {0.0, 0.0, 0.8}, "ball");
+
+  // Commanded forward spin on an inverted motor drives qvel < 0: launches
+  // along the exit's +x and debits flywheel speed in the negative direction.
+  constexpr double kSpeedMag = 300.0;
+  d->qvel[wheel] = -kSpeedMag;
+  ASSERT_TRUE(plant->Step(1, {}));
+  ASSERT_EQ(shooters.shots(), 1u);
+
+  const double inertia = kWheel.total();
+  const double loss_per_mps =
+      (1.0 + kBeta) / 2.0 * kBallMass * kContactRadius / inertia;
+  const double launch = kEfficiency * kContactRadius * kSpeedMag /
+                        (1.0 + kEfficiency * kContactRadius * loss_per_mps);
+  const BodyState ball = StateOf(*plant, "ball");
+  ExpectNear(ball.position, {0.3, 0.0, 0.7}, "position");
+  ExpectNear(ball.velocity,
+             {launch * std::cos(kExitPitch), 0.0,
+              launch * std::sin(kExitPitch)},
+             "velocity");
+  ExpectNear(ball.spin, {0.0, launch / kBallRadius, 0.0}, "spin");
+
+  const double after = plant->data()->qvel[wheel];
+  EXPECT_LT(after, 0.0);
+  EXPECT_NEAR(after, -(kSpeedMag - loss_per_mps * launch), 1e-9);
+  EXPECT_NEAR(launch, kEfficiency * kContactRadius * (-after), 1e-9);
+}
+
+// Even when `inverted = true`, MJCF actuator gear <= 0 is still refused.
+TEST(ScriptedShooter, InvertedMotorStillRefusesNonPositiveGear) {
+  const std::string xml =
+      R"(<mujoco><compiler angle="radian"/><worldbody>
+  <body name="frame" pos="0 0 0.5">
+    <inertial pos="0 0 0" mass="10" diaginertia="1 1 2"/>
+    <site name="flywheel_inlet" type="box" size="0.1 0.1 0.1" pos="0 0 0.3"/>
+    <site name="flywheel_exit" pos="0.3 0 0.2"/>
+    <body name="wheel"><joint name="flywheel_joint" axis="0 0 1"/>
+      <inertial pos="0 0 0" mass="1" diaginertia="0.002 0.002 0.0025"/></body>
+  </body>
+</worldbody>
+<custom><numeric name="flywheel_shooter" data="0.5 0.0508"/></custom>
+<actuator><motor name="flywheel" joint="flywheel_joint" gear="-1"/></actuator>
+</mujoco>)";
+  auto plant = Make("inverted_bad_gear", xml, Field(""));
+  const std::vector<PlantMotor> motors = {Motor("flywheel", true)};
+  EXPECT_THROW(MakeScriptedShooters(*plant->model(), motors),
+               std::invalid_argument);
 }
 
 }  // namespace

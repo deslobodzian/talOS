@@ -30,7 +30,7 @@ import {
 } from '../src/data/sim_scene';
 import {createStaticStudio, StudioProvider} from '../src/data/studio';
 import {ChannelKind} from '../src/generated/talos/telemetry/channel-kind';
-import {parsePose3dConfig, pose3dPanel} from '../src/panels/pose3d';
+import {createCoalescedInvalidator, parsePose3dConfig, pose3dPanel} from '../src/panels/pose3d';
 import {
   autoLoadBridgeFieldGlb,
   disposeFieldModel,
@@ -714,4 +714,43 @@ test('autoLoadBridgeFieldGlb auto-loads /field.glb when advertised, skips when n
   assert.equal(shouldRenderSimFieldScene(true, true, true), false);
   assert.equal(shouldRenderSimFieldScene(false, true, false), false);
   assert.equal(shouldRenderSimFieldScene(true, false, false), false);
+});
+
+// REQ-DEV-56
+test('createCoalescedInvalidator throttles bursts, delivers trailing redraws, and cancels cleanly on dispose', async () => {
+  let calls = 0;
+  let clockMs = 100;
+  const inv = createCoalescedInvalidator(() => { calls++; }, 33, () => clockMs);
+
+  // First request fires asynchronously once; burst requests coalesce.
+  inv.request();
+  inv.request();
+  inv.request();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(calls, 1);
+
+  // Subsequent burst inside the 33 ms window coalesces into a single trailing redraw.
+  clockMs = 110;
+  inv.request();
+  inv.request();
+  await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(calls, 1);
+  clockMs = 140;
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(calls, 2);
+
+  // requestImmediate fires synchronously and cancels any queued request.
+  clockMs = 145;
+  inv.request();
+  inv.requestImmediate();
+  assert.equal(calls, 3);
+  await new Promise(resolve => setTimeout(resolve, 45));
+  assert.equal(calls, 3);
+
+  // dispose cancels pending requests without firing after unmount.
+  clockMs = 150;
+  inv.request();
+  inv.dispose();
+  await new Promise(resolve => setTimeout(resolve, 45));
+  assert.equal(calls, 3);
 });

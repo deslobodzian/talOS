@@ -1,6 +1,6 @@
 // React Three Fiber scene sub-meshes for the 3D spatial viewport.
 
-import {useEffect, useRef, useState} from 'react';
+import {type MutableRefObject, useEffect, useRef, useState} from 'react';
 import {useThree} from '@react-three/fiber';
 import * as THREE from 'three';
 
@@ -36,11 +36,15 @@ import {
   updateCamerasVisibility,
   updateTagsVisibility
 } from './vision_overlay';
-import {
-  buildWorldObjectsGroup,
-  disposeObject3D,
-  TrackBadgePool
-} from './world_objects';
+import {WorldObjectsPool} from './world_objects';
+
+const EMPTY_VISION: VisionVisibilityState = {
+  available: false,
+  camera_count: 0,
+  tag_count: 0,
+  cameras: [],
+  any_visible_mask: 0n
+};
 
 // Forces a demand-mode redraw whenever reactive scene props change.
 export function DemandRedraw({revision}: {revision: string}) {
@@ -74,21 +78,30 @@ export function SimFieldSceneMesh({field}: {field: SimSceneField}) {
 export function RobotGlbMesh({
   model,
   rig,
-  channels,
-  timestampNs,
-  enabled
+  channels = null,
+  timestampNs = null,
+  enabled,
+  managed = false
 }: {
   model: THREE.Group;
   rig: MechanismRig;
-  channels: Readonly<Record<string, number>>|null;
-  timestampNs: string|null;
+  channels?: Readonly<Record<string, number>>|null;
+  timestampNs?: string|null;
   enabled: boolean;
+  managed?: boolean;
 }) {
   const {invalidate} = useThree();
   useEffect(() => {
+    if (managed) {
+      if (!enabled) {
+        resetRobotMechanisms(rig);
+        invalidate();
+      }
+      return;
+    }
     updateRobotMechanisms(rig, channels, timestampNs, enabled);
     invalidate();
-  }, [rig, channels, timestampNs, enabled, invalidate]);
+  }, [rig, channels, timestampNs, enabled, managed, invalidate]);
   useEffect(() => () => {
     resetRobotMechanisms(rig);
   }, [rig]);
@@ -119,15 +132,21 @@ export function RobotBodyMesh({robot, stale}: {robot: SimSceneRobot; stale: bool
 export function SwerveModulesMesh({
   robot,
   wheels,
-  timestampNs,
-  stale,
-  showForces
+  timestampNs = null,
+  stale = false,
+  showForces = false,
+  groupRef,
+  onGroupChange,
+  managed = false
 }: {
   robot: SimSceneRobot;
-  wheels: WheelContactsState;
-  timestampNs: string|null;
-  stale: boolean;
-  showForces: boolean;
+  wheels?: WheelContactsState;
+  timestampNs?: string|null;
+  stale?: boolean;
+  showForces?: boolean;
+  groupRef?: MutableRefObject<THREE.Group|null>;
+  onGroupChange?: () => void;
+  managed?: boolean;
 }) {
   const {invalidate} = useThree();
   const [group, setGroup] = useState<THREE.Group|null>(null);
@@ -135,18 +154,23 @@ export function SwerveModulesMesh({
     lastTs: null,
     spins: []
   });
+  const onGroupChangeRef = useRef(onGroupChange);
+  onGroupChangeRef.current = onGroupChange;
 
   useEffect(() => {
     const built = buildSwerveModulesGroup(robot);
     setGroup(built);
-    invalidate();
+    if (groupRef) groupRef.current = built;
+    onGroupChangeRef.current?.();
+    if (!managed) invalidate();
     return () => {
+      if (groupRef && groupRef.current === built) groupRef.current = null;
       disposeFieldModel(built);
     };
-  }, [robot, invalidate]);
+  }, [robot, groupRef, managed, invalidate]);
 
   useEffect(() => {
-    if (!group) return;
+    if (managed || !group || !wheels) return;
     let dtSec = 0;
     if (timestampNs !== null) {
       try {
@@ -165,7 +189,7 @@ export function SwerveModulesMesh({
     spinStateRef.current.spins = nextSpins;
     updateSwerveModulesGroup(group, wheels, nextSpins, stale, showForces);
     invalidate();
-  }, [group, wheels, timestampNs, stale, showForces, invalidate]);
+  }, [managed, group, wheels, timestampNs, stale, showForces, invalidate]);
 
   return group ? <primitive object={group}/> : null;
 }
@@ -190,34 +214,46 @@ export function PoseGhostMesh({robot, kind}: {robot: SimSceneRobot; kind: GhostK
 // Robot-mounted camera FOV frustum wireframes (chassis-local).
 export function CameraFrustumsMesh({
   cameras,
-  vision
+  vision,
+  groupRef,
+  onGroupChange,
+  managed = false
 }: {
   cameras: readonly SimSceneCamera[];
-  vision: VisionVisibilityState;
+  vision?: VisionVisibilityState;
+  groupRef?: MutableRefObject<THREE.Group|null>;
+  onGroupChange?: () => void;
+  managed?: boolean;
 }) {
   const {invalidate} = useThree();
   const [group, setGroup] = useState<THREE.Group|null>(null);
+  const onGroupChangeRef = useRef(onGroupChange);
+  onGroupChangeRef.current = onGroupChange;
 
   useEffect(() => {
     if (cameras.length === 0) {
       setGroup(null);
+      if (groupRef) groupRef.current = null;
       return;
     }
-    const built = buildCamerasGroup(cameras, vision);
+    const built = buildCamerasGroup(cameras, vision ?? EMPTY_VISION);
     setGroup(built);
-    invalidate();
+    if (groupRef) groupRef.current = built;
+    onGroupChangeRef.current?.();
+    if (!managed) invalidate();
     return () => {
+      if (groupRef && groupRef.current === built) groupRef.current = null;
       disposeFieldModel(built);
     };
     // Rebuild geometry only when the static camera list changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cameras, invalidate]);
+  }, [cameras, groupRef, managed, invalidate]);
 
   useEffect(() => {
-    if (!group) return;
+    if (managed || !group || !vision) return;
     updateCamerasVisibility(group, vision);
     invalidate();
-  }, [group, vision, invalidate]);
+  }, [managed, group, vision, invalidate]);
 
   return group ? <primitive object={group}/> : null;
 }
@@ -225,82 +261,111 @@ export function CameraFrustumsMesh({
 // Field-frame AprilTag quads colored by live/recorded visibility bitmasks.
 export function AprilTagsMesh({
   tags,
-  vision
+  vision,
+  groupRef,
+  onGroupChange,
+  managed = false
 }: {
   tags: readonly SimSceneTag[];
-  vision: VisionVisibilityState;
+  vision?: VisionVisibilityState;
+  groupRef?: MutableRefObject<THREE.Group|null>;
+  onGroupChange?: () => void;
+  managed?: boolean;
 }) {
   const {invalidate} = useThree();
   const [group, setGroup] = useState<THREE.Group|null>(null);
+  const onGroupChangeRef = useRef(onGroupChange);
+  onGroupChangeRef.current = onGroupChange;
 
   useEffect(() => {
     if (tags.length === 0) {
       setGroup(null);
+      if (groupRef) groupRef.current = null;
       return;
     }
-    const built = buildTagsGroup(tags, vision);
+    const built = buildTagsGroup(tags, vision ?? EMPTY_VISION);
     setGroup(built);
-    invalidate();
+    if (groupRef) groupRef.current = built;
+    onGroupChangeRef.current?.();
+    if (!managed) invalidate();
     return () => {
+      if (groupRef && groupRef.current === built) groupRef.current = null;
       disposeFieldModel(built);
     };
     // Rebuild geometry only when the static tag list changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tags, invalidate]);
+  }, [tags, groupRef, managed, invalidate]);
 
   useEffect(() => {
-    if (!group) return;
+    if (managed || !group || !vision) return;
     updateTagsVisibility(group, vision);
     invalidate();
-  }, [group, vision, invalidate]);
+  }, [managed, group, vision, invalidate]);
 
   return group ? <primitive object={group}/> : null;
 }
 
-// Tracked 3D `/world/state` objects, velocities, and Canvas2D Track ID badges.
+// Tracked 3D `/world/state` objects, velocities, and Canvas2D Track ID badges
+// backed by a persistent `WorldObjectsPool` so steady ticks mutate transforms
+// and visibility in place with zero geometry/material/CanvasTexture teardown.
 export function WorldObjectsMesh({
   world,
   showMeta,
-  stale
+  stale = false,
+  poolRef,
+  onPoolChange,
+  managed = false
 }: {
-  world: WorldStateView;
+  world?: WorldStateView;
   showMeta: boolean;
-  stale: boolean;
+  stale?: boolean;
+  poolRef?: MutableRefObject<WorldObjectsPool|null>;
+  onPoolChange?: () => void;
+  managed?: boolean;
 }) {
   const {invalidate} = useThree();
   const [group, setGroup] = useState<THREE.Group|null>(null);
-  const poolRef = useRef<TrackBadgePool|null>(null);
+  const ownedPoolRef = useRef<WorldObjectsPool|null>(null);
+  const onPoolChangeRef = useRef(onPoolChange);
+  onPoolChangeRef.current = onPoolChange;
 
   useEffect(() => {
-    const pool = new TrackBadgePool();
-    poolRef.current = pool;
+    const pool = new WorldObjectsPool();
+    ownedPoolRef.current = pool;
+    if (poolRef) poolRef.current = pool;
+    setGroup(pool.group);
+    onPoolChangeRef.current?.();
     return () => {
-      poolRef.current = null;
+      ownedPoolRef.current = null;
+      if (poolRef && poolRef.current === pool) poolRef.current = null;
       pool.dispose();
     };
-  }, []);
+  }, [poolRef]);
 
   useEffect(() => {
-    const built = buildWorldObjectsGroup(world, {
-      showMeta,
-      stale,
-      badgePool: poolRef.current ?? undefined
-    });
-    setGroup(built);
-    invalidate();
-    return () => {
-      disposeObject3D(built);
-    };
-  }, [world, showMeta, stale, invalidate]);
+    if (managed || !world || !ownedPoolRef.current) return;
+    if (ownedPoolRef.current.update(world, {showMeta, stale})) {
+      invalidate();
+    }
+  }, [managed, world, showMeta, stale, invalidate]);
 
   return group ? <primitive object={group}/> : null;
 }
 
-// The game pieces in play, one instanced unit sphere scaled by their radius.
-export function GamePieces() {
-  const pieces = usePieces();
-  const {invalidate} = useThree();
+// Persistent instanced sphere mesh for MuJoCo game pieces, allocated once and
+// updated in place without subscribing to React state when `meshRef` is driven
+// by an imperative scene controller.
+export function GamePiecesMesh({
+  meshRef,
+  onMeshChange
+}: {
+  meshRef?: MutableRefObject<THREE.InstancedMesh|null>;
+  onMeshChange?: () => void;
+}) {
   const [mesh, setMesh] = useState<THREE.InstancedMesh|null>(null);
+  const onMeshChangeRef = useRef(onMeshChange);
+  onMeshChangeRef.current = onMeshChange;
+
   useEffect(() => {
     const instanced = new THREE.InstancedMesh(
         new THREE.SphereGeometry(1, 16, 12),
@@ -308,17 +373,32 @@ export function GamePieces() {
     instanced.count = 0;
     instanced.frustumCulled = false;
     setMesh(instanced);
+    if (meshRef) meshRef.current = instanced;
+    onMeshChangeRef.current?.();
     return () => {
+      if (meshRef && meshRef.current === instanced) meshRef.current = null;
       instanced.geometry.dispose();
       (instanced.material as THREE.Material).dispose();
       instanced.dispose();
     };
-  }, []);
+  }, [meshRef]);
+
+  return mesh ? <primitive object={mesh}/> : null;
+}
+
+// The game pieces in play, one instanced unit sphere scaled by their radius.
+export function GamePieces() {
+  const pieces = usePieces();
+  const {invalidate} = useThree();
+  const meshRef = useRef<THREE.InstancedMesh|null>(null);
+
   useEffect(() => {
+    const mesh = meshRef.current;
     if (!mesh) return;
     mesh.count = pieces ? pieceMatrices(pieces, mesh.instanceMatrix.array as Float32Array) : 0;
     mesh.instanceMatrix.needsUpdate = true;
     invalidate();
-  }, [pieces, mesh, invalidate]);
-  return mesh ? <primitive object={mesh}/> : null;
+  }, [pieces, invalidate]);
+
+  return <GamePiecesMesh meshRef={meshRef}/>;
 }

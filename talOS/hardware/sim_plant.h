@@ -31,6 +31,7 @@ struct PlantMotor {
   double back_emf_v_per_radps{};          // k_e
   double resistance_ohm{};                // R
   double no_load_damping_nm_per_radps{};  // b_m
+  bool inverted{false};                   // MotorConfig::inverted
 };
 struct PlantInput {
   std::string_view input;   // DigitalInputConfig::name

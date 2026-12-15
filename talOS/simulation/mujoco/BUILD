@@ -150,6 +150,7 @@ cc_library(
     visibility = ["//talOS/simulation/mujoco:__subpackages__"],
     deps = [
         ":world_rules",
+        "//talOS/hardware:sim_physics",
         "@mujoco",
     ],
 )

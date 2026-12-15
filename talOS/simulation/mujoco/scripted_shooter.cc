@@ -79,8 +79,9 @@ bool InsideBox(const mjModel& m, const mjData& d, int site,
 
 // The contract `motor` carries; inlet -1 when it carries none of it. Refuses
 // a partial or malformed one.
-ScriptedShooters::Shooter FindShooter(const mjModel& m, int actuator,
-                                      const std::string& motor) {
+ScriptedShooters::Shooter FindShooter(
+    const mjModel& m, int actuator, const std::string& motor,
+    std::span<const hardware::sim::PlantMotor> motors) {
   ScriptedShooters::Shooter shooter;
   const std::string inlet_name = motor + std::string(kInlet);
   const std::string exit_name = motor + std::string(kExit);
@@ -164,6 +165,13 @@ ScriptedShooters::Shooter FindShooter(const mjModel& m, int actuator,
              NameOf(m, mjOBJ_JOINT, joint) + "'");
     }
   }
+  double direction = 1.0;
+  for (const hardware::sim::PlantMotor& plant_motor : motors) {
+    if (plant_motor.name == motor) {
+      direction = plant_motor.inverted ? -1.0 : 1.0;
+      break;
+    }
+  }
   shooter.motor = motor;
   shooter.inlet = inlet;
   shooter.exit = exit;
@@ -172,6 +180,7 @@ ScriptedShooters::Shooter FindShooter(const mjModel& m, int actuator,
   shooter.efficiency = values[0];
   shooter.contact_radius_m = values[1];
   shooter.inertia_kg_m2 = inertia;
+  shooter.direction = direction;
   return shooter;
 }
 
@@ -457,6 +466,10 @@ void ScriptedShooters::Attach(const mjModel& model, mjData& data) {
       Refuse(where + "inertia " + std::to_string(shooter.inertia_kg_m2) +
              " kg*m^2 must be positive and finite");
     }
+    if (shooter.direction != 1.0 && shooter.direction != -1.0) {
+      Refuse(where + "direction " + std::to_string(shooter.direction) +
+             " must be +1 or -1");
+    }
     const mjtNum* exit_pos = At(data.site_xpos, 3, shooter.exit);
     if (!IsFinite(At(data.site_xpos, 3, shooter.inlet), 3) ||
         !IsFinite(exit_pos, 3)) {
@@ -619,11 +632,12 @@ void ScriptedShooters::ReportHolds(const mjModel& model, std::ostream& log) {
 bool ScriptedShooters::Launch(mjModel& model, mjData& data,
                               const Shooter& shooter, const Body& body,
                               int leader, int& blocked_geom) {
-  // A flywheel at rest or turning backward launches nothing: the body stays
-  // where the contacts hold it, and goes when the flywheel turns forward.
-  // Forward is the joint's positive direction, the motor's too: an actuator
-  // with a gear that is not positive is refused (MakeScriptedShooters).
-  const double speed_radps = data.qvel[shooter.dof];
+  // A flywheel at rest or turning opposite its commanded forward polarity
+  // launches nothing: the body stays where the contacts hold it, and goes when
+  // the flywheel turns forward (`shooter.direction * qvel > 0`, where
+  // `direction` is +1 normally and -1 when the bound PlantMotor is inverted).
+  // MJCF actuator gear remains positive (enforced in MakeScriptedShooters).
+  const double speed_radps = shooter.direction * data.qvel[shooter.dof];
   if (!(speed_radps > 0.0 && std::isfinite(speed_radps))) return false;
   const mjtNum* exit = At(data.site_xpos, 3, shooter.exit);
   const mjtNum* frame = At(data.site_xmat, 9, shooter.exit);
@@ -729,16 +743,17 @@ bool ScriptedShooters::Launch(mjModel& model, mjData& data,
   mju_negQuat(inverse.data(), position + 3);
   mju_rotVecQuat(velocity + 3, spin_world.data(), inverse.data());
 
-  data.qvel[shooter.dof] = speed_after;
+  data.qvel[shooter.dof] = shooter.direction * speed_after;
   return true;
 }
 
-std::unique_ptr<WorldRules> MakeScriptedShooters(const mjModel& model) {
+std::unique_ptr<WorldRules> MakeScriptedShooters(
+    const mjModel& model, std::span<const hardware::sim::PlantMotor> motors) {
   std::vector<ScriptedShooters::Shooter> shooters;
   for (int a = 0; a < model.nu; ++a) {
     const std::string motor = NameOf(model, mjOBJ_ACTUATOR, a);
     if (motor.empty()) continue;
-    ScriptedShooters::Shooter shooter = FindShooter(model, a, motor);
+    ScriptedShooters::Shooter shooter = FindShooter(model, a, motor, motors);
     if (shooter.inlet >= 0) shooters.push_back(std::move(shooter));
   }
   // An inlet or a numeric whose flywheel motor is no actuator.

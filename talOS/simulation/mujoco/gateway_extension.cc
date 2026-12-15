@@ -373,7 +373,7 @@ void MujocoGatewayExtension::Configure(
   // is judged at its exit in that step. A bad contract throws
   // std::invalid_argument naming the element: a config refusal.
   std::unique_ptr<WorldRules> shooters =
-      MakeScriptedShooters(*new_plant->model());
+      MakeScriptedShooters(*new_plant->model(), motors);
   if (shooters != nullptr) {
     auto* typed = dynamic_cast<ScriptedShooters*>(shooters.get());
     new_plant->AddRules(*shooters);

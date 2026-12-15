@@ -22,7 +22,8 @@ import {
   buildWorldObjectsGroup,
   disposeObject3D,
   TrackBadgePool,
-  WORLD_COLORS
+  WORLD_COLORS,
+  WorldObjectsPool
 } from '../src/panels/pose3d/world_objects';
 
 function makeWorldSnapshot(
@@ -286,4 +287,81 @@ test('Pose3dPanel renders World and IDs & Vel toggles, World tracked HUD pill, a
   const staleClockHtml = renderWithSnap(makeWorldSnapshot({}, 1), '6000000000');
   assert.match(staleClockHtml, /World: 4 tracked · stale/);
   assert.match(staleClockHtml, /data-tone="warn"/);
+});
+
+// REQ-DEV-56
+test('WorldObjectsPool reuses Three.js objects across ticks, skips unchanged updates, and disposes retired/unmounted entries', () => {
+  const pool = new WorldObjectsPool();
+  const snap1 = makeWorldSnapshot();
+  const world1 = readWorldState(snap1);
+
+  assert.equal(pool.update(world1, {showMeta: true, stale: false}), true);
+  assert.equal(pool.group.visible, true);
+
+  // Calling again with identical values is a zero-dirty no-op.
+  assert.equal(pool.update(readWorldState(snap1), {showMeta: true, stale: false}), false);
+
+  const blueRobot1 = pool.group.getObjectByName('world-robot-11') as THREE.Group;
+  const vel10_1 = pool.group.getObjectByName('world-velocity-10') as THREE.Group;
+  const sprite11_1 = pool.group.getObjectByName('track-id-11') as THREE.Sprite;
+  const pieces1 = pool.group.getObjectByName('world-game-pieces-confirmed') as THREE.InstancedMesh;
+  const tex11_1 = sprite11_1.material.map;
+  assert.ok(blueRobot1 && vel10_1 && sprite11_1 && pieces1 && tex11_1);
+
+  // Update positions, yaw, and velocity on tick 2: exact same Three.js objects & textures reused.
+  const snap2 = makeWorldSnapshot({
+    'world/state/objects/0/x_m': 4.1,
+    'world/state/objects/0/vx_mps': 2.0,
+    'world/state/objects/1/x_m': 5.5,
+    'world/state/objects/1/yaw_rad': 1.25
+  });
+  assert.equal(pool.update(readWorldState(snap2), {showMeta: true, stale: false}), true);
+  assert.equal(pool.group.getObjectByName('world-robot-11'), blueRobot1);
+  assert.equal(pool.group.getObjectByName('world-velocity-10'), vel10_1);
+  assert.equal(pool.group.getObjectByName('track-id-11'), sprite11_1);
+  assert.equal(pool.group.getObjectByName('world-game-pieces-confirmed'), pieces1);
+  assert.equal(sprite11_1.material.map, tex11_1);
+  assert.ok(Math.abs(blueRobot1.position.x - 5.5) < 1e-6);
+  assert.ok(Math.abs(blueRobot1.rotation.z - 1.25) < 1e-6);
+
+  // Toggling showMeta hides velocity arrows and badges without reallocating them.
+  assert.equal(pool.update(readWorldState(snap2), {showMeta: false, stale: false}), true);
+  assert.equal(vel10_1.visible, false);
+  assert.equal(sprite11_1.visible, false);
+  assert.equal(pool.update(readWorldState(snap2), {showMeta: true, stale: false}), true);
+  assert.equal(vel10_1.visible, true);
+  assert.equal(sprite11_1.visible, true);
+  assert.equal(pool.group.getObjectByName('track-id-11'), sprite11_1);
+
+  // Removing a track disposes its retired texture and velocity geometry immediately.
+  let retiredTexDisposed = 0;
+  const origTexDispose = tex11_1.dispose.bind(tex11_1);
+  tex11_1.dispose = () => { retiredTexDisposed++; origTexDispose(); };
+  const snapOnlyPiece = makeWorldSnapshot({'world/state/object_count': 1});
+  assert.equal(pool.update(readWorldState(snapOnlyPiece), {showMeta: true, stale: false}), true);
+  assert.equal(retiredTexDisposed, 1);
+  assert.equal(pool.group.getObjectByName('world-robot-11'), undefined);
+  assert.equal(pool.group.getObjectByName('track-id-11'), undefined);
+  assert.equal(pool.badgePool.size, 1);
+
+  // TrackBadgePool recreates texture only when label or color actually changes.
+  const t10Default = pool.badgePool.acquire(10);
+  const t10Same = pool.badgePool.acquire(10, '#10', '#48e1cf');
+  assert.equal(t10Same, t10Default);
+  let oldT10Disposed = 0;
+  const origT10Dispose = t10Default.dispose.bind(t10Default);
+  t10Default.dispose = () => { oldT10Disposed++; origT10Dispose(); };
+  const t10Renamed = pool.badgePool.acquire(10, '#10*', '#f59e0b');
+  assert.notEqual(t10Renamed, t10Default);
+  assert.equal(oldT10Disposed, 1);
+
+  // Unavailable world hides root group and clears active entries.
+  assert.equal(pool.update(readWorldState(null), {showMeta: true, stale: false}), true);
+  assert.equal(pool.group.visible, false);
+  assert.equal(pool.activeEntryCount, 0);
+  assert.equal(pool.badgePool.size, 0);
+
+  pool.dispose();
+  // Calling update after dispose is a safe no-op.
+  assert.equal(pool.update(world1, {showMeta: true, stale: false}), false);
 });

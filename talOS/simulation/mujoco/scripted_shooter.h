@@ -29,6 +29,7 @@
 #include <string_view>
 #include <vector>
 
+#include "talOS/hardware/sim_plant.h"
 #include "talOS/simulation/mujoco/world_rules.h"
 
 namespace talos::simulation::mujoco {
@@ -48,6 +49,9 @@ class ScriptedShooters final : public WorldRules {
     // (MuJoCo's dof_M0: its subtree about the axis, the joint's armature and
     // its actuator's armature times gear squared).
     double inertia_kg_m2{};
+    // Forward spin sign in the MuJoCo joint's coordinate (+1.0 normal, -1.0
+    // when the bound PlantMotor is inverted).
+    double direction{1.0};
   };
 
   explicit ScriptedShooters(std::vector<Shooter> shooters);
@@ -143,7 +147,9 @@ class ScriptedShooters final : public WorldRules {
 };
 
 // The scripted shooters of `model` in actuator order, or null when no
-// actuator carries any part of the contract. Throws std::invalid_argument,
+// actuator carries any part of the contract. `motors` supplies motor polarity
+// (`inverted = true` -> forward spin is negative in the joint's coordinate;
+// omitted or unmatched motors default to `+1.0`). Throws std::invalid_argument,
 // naming the motor and the element, for a partial or malformed contract: a
 // missing site or numeric, a numeric without two values, an efficiency
 // outside (0, 1] or a contact radius that is not positive and finite, an inlet
@@ -151,6 +157,8 @@ class ScriptedShooters final : public WorldRules {
 // whose inertia is not positive and finite, or whose actuator's gear is not
 // positive and finite, a site off the flywheel's robot tree, and a `*_inlet`
 // site or `*_shooter` numeric whose motor no actuator is.
-std::unique_ptr<WorldRules> MakeScriptedShooters(const mjModel_& model);
+std::unique_ptr<WorldRules> MakeScriptedShooters(
+    const mjModel_& model,
+    std::span<const hardware::sim::PlantMotor> motors = {});
 
 }  // namespace talos::simulation::mujoco

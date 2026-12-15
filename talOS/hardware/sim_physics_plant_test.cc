@@ -672,9 +672,10 @@ TEST(SimPlant, BoundMotorsSagTheBatteryAsAnalyticOnes) {
 
 // REQ-DEV-37: PlantMotors gives a program building a plant the motor list
 // Configure hands Bind: each motor's name, gear (rotor_to_sensor_ratio *
-// sensor_to_mechanism_ratio, a non-positive ratio taken as 1) and its motor
-// type's winding constants. The second motor's remote-CANcoder feedback,
-// inversion and CAN bus change none of them; the list still matches.
+// sensor_to_mechanism_ratio, a non-positive ratio taken as 1), its motor
+// type's winding constants, and inversion polarity. The second motor's
+// remote-CANcoder feedback and CAN bus change none of them; the list still
+// matches.
 TEST(SimPlant, PlantMotorsIsWhatBindReceives) {
   Config cfg = SingleMotorConfig();
   cfg.motors[0].rotor_to_sensor_ratio = 3.0;
@@ -702,6 +703,7 @@ TEST(SimPlant, PlantMotorsIsWhatBindReceives) {
   ASSERT_EQ(motors.size(), 2u);
   EXPECT_EQ(motors[0].name, "roller");
   EXPECT_EQ(motors[0].gear, 12.0);
+  EXPECT_FALSE(motors[0].inverted);
   EXPECT_EQ(motors[0].torque_constant_nm_per_a, x44.torque_constant_nm_per_a());
   EXPECT_EQ(motors[0].back_emf_v_per_radps, x44.back_emf_v_per_radps());
   EXPECT_EQ(motors[0].resistance_ohm, x44.resistance_ohm());
@@ -709,6 +711,7 @@ TEST(SimPlant, PlantMotorsIsWhatBindReceives) {
             x44.no_load_damping_nm_per_radps());
   EXPECT_EQ(motors[1].name, "arm");
   EXPECT_EQ(motors[1].gear, 50.0);
+  EXPECT_TRUE(motors[1].inverted);
   EXPECT_EQ(motors[1].torque_constant_nm_per_a, x60.torque_constant_nm_per_a());
 
   FakePlant plant;
@@ -721,6 +724,7 @@ TEST(SimPlant, PlantMotorsIsWhatBindReceives) {
     EXPECT_EQ(plant.bound_names[i], motors[i].name);
     const sim::PlantMotor& got = plant.bound_motors[i];
     EXPECT_EQ(got.gear, motors[i].gear);
+    EXPECT_EQ(got.inverted, motors[i].inverted);
     EXPECT_EQ(got.torque_constant_nm_per_a, motors[i].torque_constant_nm_per_a);
     EXPECT_EQ(got.back_emf_v_per_radps, motors[i].back_emf_v_per_radps);
     EXPECT_EQ(got.resistance_ohm, motors[i].resistance_ohm);

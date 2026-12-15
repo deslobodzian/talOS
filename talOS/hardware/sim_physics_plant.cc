@@ -41,7 +41,7 @@ std::vector<PlantMotor> PhysicsSimBackend::PlantMotors(const Config& config) {
     motors.push_back({m.name.view(), GearOf(m),
                       model.torque_constant_nm_per_a(),
                       model.back_emf_v_per_radps(), model.resistance_ohm(),
-                      model.no_load_damping_nm_per_radps()});
+                      model.no_load_damping_nm_per_radps(), m.inverted});
   }
   return motors;
 }
