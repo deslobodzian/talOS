@@ -1257,6 +1257,70 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
         self.assertEqual(rc, 1)
         self.assertEqual(calls, [])
 
+    # REQ-OPS-56: ./robot sim auto-launches companion Theia vision_server + pose_bridge
+    # when present, copies sim_config.json to a temp file, cleans up on exit, and honors --no-vision.
+    def test_sim_theia_companion_lifecycle_and_no_vision(self):
+        repo, _root = self._make_repo(layout="siblings")
+        repo_abs = os.path.realpath(repo)
+        write_tree(repo_abs, {
+            "vision/server/BUILD.bazel": "# stub\n",
+            "vision/web/package.json": '{"name": "theia-web"}\n',
+            "vision/web/dist/index.html": "<html>theia</html>\n",
+            "tools/theia_sim/BUILD": "# stub\n",
+            "tools/theia_sim/sim_config.json": json.dumps({"cameras": [{"device_key": "u1"}, {"device_key": "u2"}]}),
+            "main_processor/configuration/mujoco/2026-rebuilt-welded.json": '{"tags": []}\n',
+            "bazel-bin/sim": "#!/bin/sh\nexit 0\n",
+            "bazel-bin/tools/theia_sim/pose_bridge": "#!/bin/sh\nexit 0\n",
+            "bazel-bin/external/vision+/server/vision_server": "#!/bin/sh\nexit 0\n",
+        })
+        run_calls, popen_cmds, stopped = [], [], []
+
+        class FakeProc:
+            def __init__(self, cmd):
+                self.cmd, self._rc = list(cmd), None
+            def poll(self): return self._rc
+            def send_signal(self, sig):
+                stopped.append((self.cmd[0], sig))
+                self._rc = 0
+            def wait(self, timeout=None): return 0
+
+        fake_run = lambda cmd, cwd=None, env=None, **_kw: (
+            run_calls.append((list(cmd), os.path.realpath(cwd) if cwd else None, env)),
+            subprocess.CompletedProcess(cmd, 0),
+        )[1]
+        fake_popen = lambda cmd, cwd=None, **_kw: (popen_cmds.append(list(cmd)), FakeProc(cmd))[1]
+
+        buf = io.StringIO()
+        with mock.patch.object(robot_ops.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(robot_ops.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(robot_ops, "_wait_tcp_ready", return_value=None), \
+             mock.patch.object(sys, "stdout", buf):
+            rc = robot_main.main(["--repo", repo, "sim", "--no-studio", "--duration-s", "3"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(run_calls[0][:2], (
+            ["bazel", "build", "//:sim", "@vision//server:vision_server", "//tools/theia_sim:pose_bridge"], repo_abs))
+        self.assertEqual(run_calls[1][0], [os.path.join(repo_abs, "bazel-bin", "sim"), "--start-studio-bridge", "--duration-s", "3"])
+        self.assertEqual(run_calls[1][2]["BUILD_WORKSPACE_DIRECTORY"], repo_abs)
+        bridge_cmd, vision_cmd = popen_cmds
+        self.assertEqual(bridge_cmd[0], os.path.join(repo_abs, "bazel-bin", "tools", "theia_sim", "pose_bridge"))
+        self.assertEqual(vision_cmd[vision_cmd.index("--demo-cameras") + 1], "2")
+        self.assertEqual(vision_cmd[vision_cmd.index("--layout") + 1],
+                         os.path.join(repo_abs, "main_processor", "configuration", "mujoco", "2026-rebuilt-welded.json"))
+        cfg_passed = vision_cmd[vision_cmd.index("--config") + 1]
+        self.assertNotEqual(cfg_passed, os.path.join(repo_abs, "tools", "theia_sim", "sim_config.json"))
+        self.assertFalse(os.path.exists(cfg_passed))
+        self.assertEqual(len(stopped), 2)
+        self.assertIn("http://localhost:5806", buf.getvalue())
+
+        run_calls.clear(); popen_cmds.clear()
+        with mock.patch.object(robot_ops.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(robot_ops.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(sys, "stdout", io.StringIO()):
+            rc_nv = robot_main.main(["--repo", repo, "sim", "--no-studio", "--no-vision", "--duration-s", "2"])
+        self.assertEqual(rc_nv, 0)
+        self.assertEqual(popen_cmds, [])
+        self.assertEqual([c[:2] for c in run_calls], [(["bazel", "run", "//:sim", "--", "--start-studio-bridge", "--duration-s", "2"], repo_abs)])
+
     # REQ-OPS-56: ./robot controls renders multi-subsystem controls grouped by port,
     # resolves symbolic Xbox names, distinguishes modifier chords, and parses via
     # the Python 3.9 TOML fallback identically to tomllib.
