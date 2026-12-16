@@ -14,7 +14,7 @@ import {graphStale} from './data/freshness';
 import {fetchSimSceneFromUrl, isAbortError, PayloadTooLargeError, readBoundedText} from './data/http';
 import {LiveSessionIngest} from './data/live_ingest';
 import {MAX_MANIFEST_BYTES, manifestUrl, parseManifest, type SessionManifest} from './data/manifest';
-import {isPiecesMessage, PiecesDecoder, PiecesHistory} from './data/pieces';
+import {isPiecesMessage, PiecesDecoder, PiecesHistory, type PiecesSnapshot} from './data/pieces';
 import {
   EMPTY_SIM_SCENE_STATE,
   hasSimTelemetry,
@@ -98,18 +98,56 @@ let coordinator = new Coordinator(live.history.timeline);
 // the running session so they follow the playhead; never recorded.
 const pieces = new PiecesDecoder();
 const piecesHistory = new PiecesHistory();
+// Buffer incoming PCS1 messages by the same jitter window as TLM3 (10 ms) so
+// live game pieces stay time-aligned with the robot chassis instead of leading
+// by 10–20 ms while driving.
+type PendingPiece = {
+  view: PiecesSnapshot;
+  timeNs: bigint;
+  arrivalMs: number;
+};
+const PIECES_SYNC_MAX_WAIT_MS = 20;
+let pendingPieces: PendingPiece[] = [];
+let flushedPieces: PiecesSnapshot|null = null;
 // The history record the page's pieces were posted from (null: none), or
 // undefined before any post.
 let postedPieces: object|null|undefined = undefined;
+
+function flushPendingPieces(now: number) {
+  if (pendingPieces.length === 0) return;
+  const delayMs = live.history.jitter.delayMs;
+  const latestFrame = coordinator.timeline.latest();
+  const latestTs = latestFrame ? BigInt(latestFrame.timestamp_ns) : null;
+  let releaseCount = 0;
+  while (releaseCount < pendingPieces.length) {
+    const entry = pendingPieces[releaseCount];
+    const ageMs = now - entry.arrivalMs;
+    if (ageMs < delayMs) break;
+    if (coordinator.mode === 'LIVE_STREAMING' &&
+        latestTs !== null &&
+        entry.timeNs > latestTs &&
+        ageMs < delayMs + PIECES_SYNC_MAX_WAIT_MS) {
+      break;
+    }
+    releaseCount++;
+  }
+  for (let i = 0; i < releaseCount; i++) {
+    const entry = pendingPieces[i];
+    piecesHistory.record(entry.view, entry.timeNs);
+    flushedPieces = entry.view;
+  }
+  if (releaseCount > 0) pendingPieces.splice(0, releaseCount);
+}
+
 // Posts the pieces as of what the playhead shows, when that is another
-// record than the one last posted: live, the latest; otherwise those of
-// the last message at or before the shown frame's time.
+// record than the one last posted: live, the latest flushed snapshot;
+// otherwise those of the last message at or before the shown frame's time.
 function syncPieces() {
   if (coordinator.mode === 'LIVE_STREAMING') {
     const newest = piecesHistory.newest();
     if (newest === postedPieces) return;
     postedPieces = newest;
-    updates.push({type: 'pieces', pieces: pieces.snapshot()});
+    updates.push({type: 'pieces', pieces: newest ? flushedPieces : null});
     return;
   }
   const shown = coordinator.snapshot()?.timestamp_ns;
@@ -315,6 +353,8 @@ function reset() {
   coordinator = new Coordinator(live.history.timeline);
   pieces.reset();
   piecesHistory.reset();
+  pendingPieces = [];
+  flushedPieces = null;
   needsReset = true;
   pendingFrames = [];
   alertTracker.reset();
@@ -352,7 +392,11 @@ function ingest(bytes: Uint8Array, now: number) {
     try {
       if (pieces.apply(bytes)) {
         const view = pieces.snapshot()!;
-        piecesHistory.record(view, BigInt(view.sample_time_ns));
+        pendingPieces.push({
+          view,
+          timeNs: BigInt(view.sample_time_ns),
+          arrivalMs: now
+        });
       }
     } catch {
       live.history.jitter.stats.invalid++;
@@ -391,6 +435,8 @@ function connect(url: string, gen: number) {
       live.onSocketOpen(true);
       pieces.reset();
       piecesHistory.reset();
+      pendingPieces = [];
+      flushedPieces = null;
       // Asked for on every open, not once per session: the bridge may have been
       // started after Studio was, and the first attempt would have found
       // nothing to answer it.
@@ -566,6 +612,7 @@ setInterval(() => {
     }
   }
   live.history.flush(now);
+  flushPendingPieces(now);
   // The pieces are kept as far back as the timeline is.
   const bounds = coordinator.timeline.bounds();
   if (bounds) piecesHistory.trim(BigInt(bounds.start));

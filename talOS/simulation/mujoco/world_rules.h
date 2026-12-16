@@ -8,12 +8,35 @@
 
 #include <cstdint>
 #include <string_view>
+#include <utility>
+
+#define TALOS_WORLD_RULES_HAS_RESET 1
+#define TALOS_WORLD_RULES_HAS_CONTACT_FILTER 1
 
 // MuJoCo's model and data (mujoco.h typedefs them as mjModel and mjData).
 struct mjModel_;
 struct mjData_;
 
 namespace talos::simulation::mujoco {
+
+// Per-mjData contact filtering helpers (immutable mjModel): rules override
+// geom contact bitmasks or ignore specific body pairs strictly per mjData
+// without mutating mjModel. Zero heap allocations inside MujocoPlant.
+struct EffectiveGeomContact {
+  int contype{0};
+  int conaffinity{0};
+};
+
+void SetGeomContactOverride(const mjModel_& model, mjData_& data, int geom_id,
+                            int contype, int conaffinity) noexcept;
+void ClearGeomContactOverride(const mjModel_& model, mjData_& data,
+                              int geom_id) noexcept;
+void AddBodyPairContactIgnore(mjData_& data, int body1, int body2) noexcept;
+void RemoveBodyPairContactIgnore(mjData_& data, int body1, int body2) noexcept;
+EffectiveGeomContact GetEffectiveGeomContact(const mjModel_& model,
+                                             const mjData_& data,
+                                             int geom_id) noexcept;
+void ClearAllContactOverrides(const mjModel_& model, mjData_& data) noexcept;
 
 // The match as the gateway's Driver Station and schedule show it this tick.
 struct MatchInput {
@@ -26,12 +49,14 @@ struct MatchInput {
 };
 
 // Runs inside MujocoPlant::Step before and after every MuJoCo step that raised
-// no fatal warning. BeforeStep may write data.xfrc_applied, qpos/qvel of free
-// joints, and geom_contype/conaffinity; AfterStep may write qpos/qvel of free
-// joints, qvel of joints it names, and geom_contype/conaffinity of geoms its
-// README names; nothing else, but for a query that puts back bit for bit,
-// before it returns, what it changed (the scripted shooter's exit check).
-// Reads the step's kinematics. No clock, no allocation after Attach, no thread.
+// no fatal warning. mjModel is immutable at runtime: rules must not write to
+// mjModel (use SetGeomContactOverride / AddBodyPairContactIgnore for dynamic
+// contact filtering). BeforeStep may write data.xfrc_applied, qfrc_applied,
+// qpos/qvel of free joints, and per-data contact overrides; AfterStep may write
+// qpos/qvel of free joints, qvel of joints it names, and per-data contact
+// overrides; nothing else, except queries that restore data fields bit for bit
+// before returning. Reads the step's kinematics. No clock, no allocation after
+// Attach, no thread.
 //
 // What is fresh when BeforeStep and AfterStep run: qpos, qvel and time, and
 // the plant has brought the position and velocity kinematics up to them
@@ -68,6 +93,18 @@ class WorldRules {
   // `step` counts plant steps from 1. False: the plant fails with failure().
   virtual bool AfterStep(mjModel_& model, mjData_& data, uint64_t step,
                          const MatchInput& input) = 0;
+  // Resets rule state in place after MujocoPlant::Reset runs mj_resetData and
+  // mj_forward (zero XML re-parse, zero mj_compile, zero allocation). When
+  // `seed != 0`, stochastic rules re-seed from `seed`; when `seed == 0`, they
+  // restore their initial seed.
+  virtual void Reset(const mjModel_& /*model*/, mjData_& /*data*/,
+                     uint64_t /*seed*/ = 0) {}
+  // Returns true while this rule holds `body_id` inside or attached to the
+  // robot (e.g. hopper slot or held grasp piece), so camera detections and ego
+  // ray occlusion ignore carried pieces.
+  virtual bool IsBodyCarriedByRobot(int /*body_id*/) const noexcept {
+    return false;
+  }
   virtual std::string_view failure() const = 0;
 };
 

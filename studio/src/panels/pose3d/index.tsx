@@ -10,6 +10,7 @@
 // status placeholder while the toolbar and tabular HUD render normally.
 
 import {
+  memo,
   useCallback,
   useMemo,
   useRef,
@@ -37,14 +38,22 @@ import {
   loadFieldModel,
   shouldRenderSimFieldScene
 } from './field_model';
-import {floorOf} from './floor';
+import {
+  FLOOR_SLAB_CENTER_Z_M,
+  FLOOR_SLAB_HEIGHT_M,
+  floorOf
+} from './floor';
 import {type GlbControlSlice, Pose3dHud, Pose3dToolbar} from './hud';
-import {bindRobotMechanisms} from './robot_mechanisms';
+import {
+  bindRobotMechanisms,
+  hasArticulatedWheelBindings
+} from './robot_mechanisms';
 import {
   autoLoadBridgeRobotGlb,
   fetchRobotGlbSource,
   loadRobotModel,
-  shouldRenderProceduralRobotBody
+  shouldRenderProceduralRobotBody,
+  shouldRenderProceduralSwerveWheels
 } from './robot_model';
 import {
   CameraRig,
@@ -92,13 +101,20 @@ export {
 
 const CANVAS_DPR_RANGE: [number, number] = [1, 1.5];
 
+// Preserve the WebGL drawing buffer so any container resize (`gl.setSize`)
+// keeps the last rendered frame visible instead of flashing blank mid-stream.
+export const CANVAS_GL_OPTIONS = {
+  antialias: true,
+  preserveDrawingBuffer: true
+} as const;
+
 const initialViewportCamera = {
   position: [13, -12, 12] as [number, number, number],
   up: [0, 0, 1] as [number, number, number],
   fov: 48
 };
 
-function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
+const Pose3dPanel = memo(function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
   const config = useMemo(() => parsePose3dConfig(rawConfig), [rawConfig]);
   const studio = useStudio();
   const dictionary = useDictionary();
@@ -158,6 +174,8 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
   const mechanismRig = useMemo(
       () => robotGlb.model ? bindRobotMechanisms(robotGlb.model) : null,
       [robotGlb.model]);
+  const showProceduralWheels = shouldRenderProceduralSwerveWheels(
+      Boolean(robotGlb.model), hasArticulatedWheelBindings(mechanismRig));
   const glbError = [fieldGlb.error, robotGlb.error].filter(Boolean).join(' · ');
 
   const setCameraPreset = useCallback((camera: CameraPreset) => {
@@ -264,12 +282,13 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
            <Canvas
                camera={initialViewportCamera}
                dpr={CANVAS_DPR_RANGE}
+               gl={CANVAS_GL_OPTIONS}
                frameloop="demand">
              <ambientLight intensity={1.35}/>
              <directionalLight position={[6, -4, 14]} intensity={1.85}/>
              <directionalLight position={[-6, 10, 8]} intensity={0.65}/>
-             {slab && <mesh position={[centre[0], centre[1], -0.04]}>
-               <boxGeometry args={[slab.length_m, slab.width_m, 0.08]}/>
+             {slab && <mesh position={[centre[0], centre[1], FLOOR_SLAB_CENTER_Z_M]}>
+               <boxGeometry args={[slab.length_m, slab.width_m, FLOOR_SLAB_HEIGHT_M]}/>
                <meshStandardMaterial color="#152634" roughness={0.9}/>
              </mesh>}
              <gridHelper args={[gridM, gridM, '#466173', '#233644']}
@@ -308,6 +327,7 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
                    <RobotBodyMesh robot={robotGeom} stale={robotState.stale}/>}
                {config.layers.wheels && <SwerveModulesMesh
                    robot={robotGeom}
+                   showWheelMeshes={showProceduralWheels}
                    groupRef={swerveGroupRef}
                    onGroupChange={bumpSync}
                    managed/>}
@@ -359,7 +379,7 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
 
     {glbError && <div className="panel-banner" data-tone="error" role="alert">{glbError}</div>}
   </section>;
-}
+});
 
 export const pose3dPanel: PanelDefinition<Pose3dConfig> = {
   id: 'pose3d',

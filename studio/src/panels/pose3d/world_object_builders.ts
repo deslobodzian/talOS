@@ -42,6 +42,13 @@ export const ROBOT_BUMPER_OPACITY_TENTATIVE = 0.36;
 export const ROBOT_STALE_OPACITY = 0.28;
 export const PIECE_TENTATIVE_OPACITY = 0.55;
 export const PIECE_STALE_OPACITY = 0.32;
+// Translucent tracking halo rendered around live MuJoCo sim-truth FUEL spheres
+// (`r * 1.12`, `depthWrite: false`) to eliminate concentric Z-fighting.
+export const PIECE_HALO_RADIUS_SCALE = 1.12;
+export const PIECE_HALO_CONFIRMED_OPACITY = 0.36;
+export const PIECE_HALO_TENTATIVE_OPACITY = 0.22;
+export const PIECE_HALO_STALE_OPACITY = 0.16;
+export const PIECE_HALO_EMISSIVE = '#b45309';
 export const OBJECTIVE_CORE_OPACITY = 0.45;
 export const OBJECTIVE_STALE_OPACITY = 0.25;
 export const CHEVRON_RADIUS_RATIO = 0.22;
@@ -61,6 +68,10 @@ export type WorldObjectsOptions = {
   showMeta: boolean;
   stale?: boolean;
   badgePool?: TrackBadgePool;
+  // When true (live MuJoCo GamePiecesMesh active), render tracked game pieces
+  // as a translucent outer tracking halo (radius * 1.12, depthWrite: false) so
+  // they never Z-fight with the solid sim-truth spheres.
+  simPiecesActive?: boolean;
 };
 
 // Disposes every geometry, material, non-pooled texture, and InstancedMesh
@@ -376,18 +387,27 @@ export function buildWorldObjectsGroup(
     const quat = new THREE.Quaternion();
     const scale = new THREE.Vector3();
 
+    const halo = options.simPiecesActive === true;
+    const radiusScale = halo ? PIECE_HALO_RADIUS_SCALE : 1;
+
     const addPieceMesh = (
         name: string,
         items: readonly WorldObjectEntry[],
         color: string,
         transparent: boolean,
-        opacity: number) => {
+        depthWrite: boolean,
+        opacity: number,
+        emissive = '#000000',
+        emissiveIntensity = 0) => {
       if (items.length === 0) return;
       const mat = new THREE.MeshStandardMaterial({
         color,
+        emissive,
+        emissiveIntensity,
         roughness: 0.45,
         metalness: 0.1,
         transparent,
+        depthWrite,
         opacity
       });
       const mesh = new THREE.InstancedMesh(
@@ -396,7 +416,7 @@ export function buildWorldObjectsGroup(
       mesh.frustumCulled = false;
       for (let i = 0; i < items.length && i < MAX_WORLD_OBJECTS; i++) {
         const obj = items[i];
-        const r = effectiveRadius(obj, DEFAULT_PIECE_RADIUS_M);
+        const r = effectiveRadius(obj, DEFAULT_PIECE_RADIUS_M) * radiusScale;
         pos.set(obj.x_m, obj.y_m, obj.z_m);
         scale.set(r, r, r);
         dummy.compose(pos, quat, scale);
@@ -411,14 +431,20 @@ export function buildWorldObjectsGroup(
         'world-game-pieces-confirmed',
         confirmedPieces,
         WORLD_COLORS.pieceConfirmed,
-        stale,
-        stale ? PIECE_STALE_OPACITY : 1);
+        halo || stale,
+        !halo && !stale,
+        halo ? (stale ? PIECE_HALO_STALE_OPACITY : PIECE_HALO_CONFIRMED_OPACITY) :
+               (stale ? PIECE_STALE_OPACITY : 1),
+        halo && !stale ? PIECE_HALO_EMISSIVE : '#000000',
+        halo && !stale ? 0.35 : 0);
     addPieceMesh(
         'world-game-pieces-tentative',
         tentativePieces,
         WORLD_COLORS.pieceTentative,
         true,
-        stale ? PIECE_STALE_OPACITY : PIECE_TENTATIVE_OPACITY);
+        false,
+        halo ? (stale ? PIECE_HALO_STALE_OPACITY : PIECE_HALO_TENTATIVE_OPACITY) :
+               (stale ? PIECE_STALE_OPACITY : PIECE_TENTATIVE_OPACITY));
   }
 
   if (options.showMeta) {

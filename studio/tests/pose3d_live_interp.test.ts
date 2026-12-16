@@ -19,13 +19,16 @@ import {
 } from '../src/panels/pose3d/live_interpolator';
 import {
   bindRobotMechanisms,
+  MECHANISM_ABSENT_GRACE_SEC,
   setRobotMechanismTargets,
   stepRobotMechanisms
 } from '../src/panels/pose3d/robot_mechanisms';
 import {writeChaseCameraTarget} from '../src/panels/pose3d/scene_geometry';
 import {
   buildSwerveModulesGroup,
-  DEFAULT_ROBOT_GEOM
+  DEFAULT_ROBOT_GEOM,
+  SWERVE_ABSENT_GRACE_SEC,
+  updateSwerveModulesGroup
 } from '../src/panels/pose3d/swerve_robot';
 import {disposeFieldModel} from '../src/panels/pose3d/field_model';
 
@@ -86,7 +89,8 @@ test('AdaptiveCadence tracks 10 Hz, 15 Hz, and 100 Hz links and clamps bounds', 
   near(cadence.intervalSec(), 1 / 15, 0.002, '15 Hz EMA');
   near(cadence.segmentDurationSec(), 1.05 / 15, 0.003, '15 Hz segment duration');
 
-  // 100 Hz link (10 ms packets) clamps segment duration floor to 16 ms.
+  // 100 Hz link (10 ms packets) tracks ~10.5 ms segment duration crisply,
+  // while ultra-high-rate 200 Hz (5 ms) packets clamp to the 8 ms floor.
   cadence.reset();
   t = 20.0;
   cadence.recordArrival(t);
@@ -95,7 +99,16 @@ test('AdaptiveCadence tracks 10 Hz, 15 Hz, and 100 Hz links and clamps bounds', 
     cadence.recordArrival(t);
   }
   near(cadence.intervalSec(), 0.01, 0.001, '100 Hz EMA');
-  assert.equal(cadence.segmentDurationSec(), 0.016);
+  near(cadence.segmentDurationSec(), 0.0105, 0.001, '100 Hz segment duration');
+
+  cadence.reset();
+  t = 30.0;
+  cadence.recordArrival(t);
+  for (let i = 0; i < 30; i++) {
+    t += 0.005;
+    cadence.recordArrival(t);
+  }
+  assert.equal(cadence.segmentDurationSec(), 0.008);
 
   // Huge 5 s stall clamps to 0.15 s max.
   cadence.recordArrival(t + 5.0);
@@ -463,4 +476,108 @@ test('robot mechanisms interpolate position joints smoothly and spin velocity_rp
       false);
   near(slideNode.position.x, 0.30, 1e-6, 'disabled slide reset');
   assert.equal(stepRobotMechanisms(rig, FRAME_60HZ_S), false);
+});
+
+// REQ-DEV-42, REQ-DEV-56: Mechanisms and swerve modules hold last pose across
+// transient < 250 ms absent channels, reset after >= 250 ms or on explicit NaN,
+// and wrap unbounded `position_rad` joints across +-pi via shortest arc.
+test('mechanisms wrap position_rad shortest-arc and hold last pose across 250 ms absent grace along with swerve', () => {
+  assert.equal(MECHANISM_ABSENT_GRACE_SEC, 0.25);
+  assert.equal(SWERVE_ABSENT_GRACE_SEC, 0.25);
+
+  const root = new THREE.Group();
+  const steerNode = new THREE.Group();
+  steerNode.userData.talos_joint = {
+    name: 'front_left_steer_joint',
+    type: 'hinge',
+    axis: [0, 0, 1],
+    channel: 'drivetrain/state/module0/angle_rad',
+    mode: 'position_rad',
+    scale: 1
+  };
+  root.add(steerNode);
+
+  const slideNode = new THREE.Group();
+  slideNode.position.set(0.3, 0, 0.1);
+  slideNode.userData.talos_joint = {
+    name: 'intake_slide_joint',
+    type: 'slide',
+    axis: [1, 0, 0],
+    channel: 'intake_deployer/state/extension_m',
+    mode: 'position_m',
+    scale: 1,
+    range: [0, 0.3]
+  };
+  root.add(slideNode);
+
+  const rig = bindRobotMechanisms(root);
+  const deg = Math.PI / 180;
+
+  // Shortest-arc wrap across +-180 deg: +170 deg -> -170 deg goes through +-180 deg.
+  setRobotMechanismTargets(
+      rig,
+      {'drivetrain/state/module0/angle_rad': 170 * deg, 'intake_deployer/state/extension_m': 0.22},
+      '1000000000', true, 1.0, true);
+  assert.equal(
+      setRobotMechanismTargets(
+          rig,
+          {'drivetrain/state/module0/angle_rad': -170 * deg, 'intake_deployer/state/extension_m': 0.22},
+          '1040000000', true, 1.04, true),
+      true);
+  stepRobotMechanisms(rig, 0.021);
+  assert.ok(
+      Math.abs(rig.bindings[0].currentValue) > 170 * deg,
+      `expected shortest-arc across +-180 deg, got ${(rig.bindings[0].currentValue / deg).toFixed(1)} deg`);
+  // Converge to -170 deg.
+  stepRobotMechanisms(rig, 0.05);
+  near(rig.bindings[0].currentValue, -170 * deg, 1e-5, 'converged wrapped steer');
+  near(slideNode.position.x, 0.52, 1e-5, 'slide at 0.22 m');
+
+  // Transient 1-tick absent channel (< 250 ms) holds last slide & steer pose!
+  setRobotMechanismTargets(rig, {}, '1080000000', true, 1.08, true);
+  setRobotMechanismTargets(rig, {}, '1280000000', true, 1.28, true);
+  near(slideNode.position.x, 0.52, 1e-5, 'slide held during < 250 ms absence');
+  near(rig.bindings[0].currentValue, -170 * deg, 1e-5, 'steer held during < 250 ms absence');
+
+  // Sustained absence >= 250 ms (1.08 -> 1.34 s) resets cleanly to rest pose.
+  setRobotMechanismTargets(rig, {}, '1340000000', true, 1.34, true);
+  near(slideNode.position.x, 0.30, 1e-5, 'slide reset after >= 250 ms absence');
+  near(rig.bindings[0].currentValue, 0, 1e-5, 'steer reset after >= 250 ms absence');
+
+  // Explicit NaN resets immediately even inside grace window (fail-closed).
+  setRobotMechanismTargets(
+      rig, {'intake_deployer/state/extension_m': 0.2}, '1400000000', true, 1.40, true);
+  near(slideNode.position.x, 0.50, 1e-5, 'slide restored');
+  setRobotMechanismTargets(
+      rig, {'intake_deployer/state/extension_m': Number.NaN}, '1420000000', true, 1.42, true);
+  near(slideNode.position.x, 0.30, 1e-5, 'explicit NaN resets immediately');
+
+  // SwerveSmoothState & updateSwerveModulesGroup hold steer/force across < 250 ms absence.
+  const swerve = new SwerveSmoothState();
+  const swerveGroup = buildSwerveModulesGroup(DEFAULT_ROBOT_GEOM);
+  const flSteer = swerveGroup.getObjectByName('steer-fl')!;
+  const flForce = swerveGroup.getObjectByName('force-fl')!;
+  const emptyWheels: WheelContactsState = {available: false, wheel_count: 0, wheels: []};
+
+  swerve.applyTelemetry(swerveGroup, makeWheels(0.7, 1.5), '2000000000', false, 2.0, true);
+  near(flSteer.rotation.z, 0.7, 1e-6, 'swerve initial steer');
+  assert.equal(flForce.visible, true);
+
+  swerve.applyTelemetry(swerveGroup, emptyWheels, '2040000000', false, 2.04, true);
+  swerve.applyTelemetry(swerveGroup, emptyWheels, '2240000000', false, 2.24, true);
+  near(flSteer.rotation.z, 0.7, 1e-6, 'swerve held during < 250 ms absence');
+  assert.equal(flForce.visible, true, 'force bar held during < 250 ms absence');
+
+  swerve.applyTelemetry(swerveGroup, emptyWheels, '2300000000', false, 2.30, true);
+  near(flSteer.rotation.z, 0.0, 1e-6, 'swerve reset after >= 250 ms absence');
+  assert.equal(flForce.visible, false);
+
+  // Direct unmanaged updateSwerveModulesGroup also honors 250 ms grace when nowSec supplied.
+  updateSwerveModulesGroup(swerveGroup, makeWheels(-0.5, 0), [0, 0, 0, 0], false, true, undefined, 3.0);
+  updateSwerveModulesGroup(swerveGroup, emptyWheels, [0, 0, 0, 0], false, true, undefined, 3.10);
+  near(flSteer.rotation.z, -0.5, 1e-6, 'direct update holds steer < 250 ms');
+  updateSwerveModulesGroup(swerveGroup, emptyWheels, [0, 0, 0, 0], false, true, undefined, 3.36);
+  near(flSteer.rotation.z, 0.0, 1e-6, 'direct update resets steer >= 250 ms');
+
+  disposeFieldModel(swerveGroup);
 });

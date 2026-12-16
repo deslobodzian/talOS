@@ -30,8 +30,9 @@ import {
   useManifest,
   usePlayback,
   useRecorded,
-  useSeries,
-  useSnapshot
+  useSnapshot,
+  useSource,
+  useSourceVersion
 } from '../../data/hooks';
 import {number} from '../../ui/formatters';
 import {FreshnessNotice} from '../../ui/FreshnessNotice';
@@ -117,13 +118,31 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
   const snapshot = useSnapshot();
   const dictionary = useDictionary();
   const playback = usePlayback();
+  const source = useSource();
+  const sourceVersion = useSourceVersion();
   const actions = useActions();
   const recorded = useRecorded();
   const {manifest} = useManifest();
   const field = manifest?.field ?? null;
   const fieldSize = fieldPx(field);
   const toPy = (y: number) => toPyIn(y, field);
-  const cursorNs = playback.cursor_ns;
+  // In LIVE_STREAMING, store.cursor (reflected by snapshot.timestamp_ns)
+  // advances at telemetry rate ahead of the 30 Hz playback.cursor_ns.
+  // Align pose, trails, and camera observations to the same cursor so the
+  // robot marker never detaches ahead of its trail or snaps back at 30 Hz.
+  const cursorNs = useMemo(() => {
+    if (playback.mode === 'LIVE_STREAMING' && snapshot) {
+      if (!playback.cursor_ns) return snapshot.timestamp_ns;
+      try {
+        return BigInt(snapshot.timestamp_ns) >= BigInt(playback.cursor_ns) ?
+            snapshot.timestamp_ns :
+            playback.cursor_ns;
+      } catch {
+        return snapshot.timestamp_ns;
+      }
+    }
+    return playback.cursor_ns;
+  }, [playback.mode, playback.cursor_ns, snapshot]);
 
   const present = useMemo(() => new Set(dictionary.map(c => c.name)), [dictionary]);
   const poseTopic = recorded?.bounds.pose_topic;
@@ -136,13 +155,17 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
           [estimate.x, estimate.y, estimate.yaw].filter(name => present.has(name)) :
           [],
       [estimate, present]);
-  const trailSeries = useSeries(trailChannels, {seconds: config.trailSeconds});
+  const trailSeries = useMemo(
+      () => source.series(trailChannels, {seconds: config.trailSeconds}, cursorNs),
+      [source, sourceVersion, trailChannels, config.trailSeconds, cursorNs]);
 
   const truthChannels = useMemo(
       () => ['sim/state/pose/x_m', 'sim/state/pose/y_m', 'sim/state/pose/yaw_rad']
           .filter(name => present.has(name)),
       [present]);
-  const truthSeries = useSeries(truthChannels, {seconds: config.trailSeconds});
+  const truthSeries = useMemo(
+      () => source.series(truthChannels, {seconds: config.trailSeconds}, cursorNs),
+      [source, sourceVersion, truthChannels, config.trailSeconds, cursorNs]);
 
   const cameraChannels = useMemo(
       () => cameras.flatMap(cam => [
@@ -153,7 +176,9 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
       ]).filter(name => present.has(name)),
       [cameras, present]);
   const cameraWindow = Math.max(2, config.trailSeconds);
-  const cameraSeries = useSeries(cameraChannels, {seconds: cameraWindow});
+  const cameraSeries = useMemo(
+      () => source.series(cameraChannels, {seconds: cameraWindow}, cursorNs),
+      [source, sourceVersion, cameraChannels, cameraWindow, cursorNs]);
 
   const velocityVx = useChannelValue(estimate?.vx ?? '');
   const velocityVy = useChannelValue(estimate?.vy ?? '');
@@ -334,7 +359,6 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
   const viewBoxStr = `${viewBox.x} ${viewBox.y} ${viewBox.width} ${viewBox.height}`;
 
   return <>
-    {estimateOwner && <FreshnessNotice prefix={estimateOwner}/>}
     <div className="field-controls">
       {(['trail', 'truth', 'cameras', 'velocity'] as const).map(key => (
         <label key={key}>
@@ -355,7 +379,7 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
       </label>
       <button type="button" onClick={() => setManualView(null)}>Reset view</button>
     </div>
-    <div className="legend">
+    <div className="legend field-legend">
       {chassis && <span><i style={{background: colors.estimate}}/>Estimate</span>}
       {config.layers.trail && trailPoints.length > 1 && <span><i style={{
         width: 10, height: 2, borderRadius: 0, background: colors.estimate,
@@ -372,14 +396,19 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
         <span key={obs.name}><i style={{background: obs.color}}/>{obs.name}</span>
       ))}
     </div>
-    {snapshot && !reading &&
-     <div className="empty-state" role="status">
-       Awaiting pose — mechanism data only. The field view waits for a valid pose.
-     </div>}
-    <svg ref={svgRef} className="field" viewBox={viewBoxStr}
-         onPointerDown={onPointerDown} onPointerMove={onPointerMove}
-         onPointerUp={endDrag} onPointerLeave={endDrag}
-         aria-label="Field, blue alliance origin at bottom-left, X right and Y up">
+    <div className="field-stage">
+      {(estimateOwner || (snapshot && !reading)) &&
+       <div className="field-notice-overlay">
+         {estimateOwner && <FreshnessNotice prefix={estimateOwner}/>}
+         {snapshot && !reading &&
+          <div className="empty-state" role="status">
+            Awaiting pose — mechanism data only. The field view waits for a valid pose.
+          </div>}
+       </div>}
+      <svg ref={svgRef} className="field" viewBox={viewBoxStr}
+           onPointerDown={onPointerDown} onPointerMove={onPointerMove}
+           onPointerUp={endDrag} onPointerLeave={endDrag}
+           aria-label="Field, blue alliance origin at bottom-left, X right and Y up">
       <defs>
         <pattern id="grid" width="50" height="50" patternUnits="userSpaceOnUse">
           <path d="M 50 0 H 0 V 50" fill="none" stroke="#273444"
@@ -443,8 +472,9 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
         <text x="66" y="-2" fill="#c2d1df" fontSize="11">+X</text>
         <text x="1" y="-68" fill="#c2d1df" fontSize="11">+Y</text>
       </g>
-    </svg>
-    <div className="panel-footer">
+      </svg>
+    </div>
+    <div className="panel-footer field-footer">
       BLUE ORIGIN · WPILIB NWU
       {positionError !== undefined && headingError !== undefined && <span>
         Position error {number(positionError)} m · Heading error {

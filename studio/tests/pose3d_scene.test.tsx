@@ -18,12 +18,14 @@ import {
   MAX_SIM_SCENE_BYTES,
   normalForceHeightM,
   parseSimScene,
+  POSE_SOURCE_GRACE_SEC,
   readVisionVisibility,
   readWheelContacts,
   resolveViewportPoses,
   simChassisPose,
   simSceneUrl,
   tagVisibleCameraIds,
+  ViewportPoseStabilizer,
   wheelSlipColor,
   wheelSlipSeverity,
   type SimScene
@@ -31,6 +33,7 @@ import {
 import {createStaticStudio, StudioProvider} from '../src/data/studio';
 import {ChannelKind} from '../src/generated/talos/telemetry/channel-kind';
 import {
+  CANVAS_GL_OPTIONS,
   createCoalescedInvalidator,
   parsePose3dConfig,
   pose3dPanel,
@@ -41,6 +44,16 @@ import {
   type Pose3dLayers,
   type StructuralSceneInput
 } from '../src/panels/pose3d';
+import {
+  FLOOR_SLAB_CENTER_Z_M,
+  FLOOR_SLAB_HEIGHT_M,
+  FLOOR_SLAB_TOP_OFFSET_M
+} from '../src/panels/pose3d/floor';
+import {
+  bindRobotMechanisms,
+  hasArticulatedWheelBindings
+} from '../src/panels/pose3d/robot_mechanisms';
+import {shouldRenderProceduralSwerveWheels} from '../src/panels/pose3d/robot_model';
 import {
   autoLoadBridgeFieldGlb,
   disposeFieldModel,
@@ -60,12 +73,17 @@ import {
   buildRobotBodyGroup,
   buildSwerveModulesGroup,
   resolveRobotGeometry,
+  setSwerveWheelMeshesVisible,
+  updatePoseGhostKind,
+  updateRobotBodyStale,
   updateSwerveModulesGroup
 } from '../src/panels/pose3d/swerve_robot';
 import {
   buildCameraFrustumGeometry,
   buildCamerasGroup,
   buildTagsGroup,
+  TAG_PLATE_NORMAL_OFFSET_M,
+  TAG_PLATE_THICKNESS_M,
   TAG_TONE_COLORS,
   tagVisualTone,
   updateCamerasVisibility,
@@ -906,11 +924,12 @@ test('stepChaseCamera applies frame-rate-independent exponential damping and set
   assert.ok(tgt60.distanceTo(tgt120) < 1e-6);
   assert.ok(pos60.x > 0 && pos60.x < desiredPos.x);
 
-  // Huge delta after idle pause is clamped rather than jumping straight to target.
+  // Huge delta after idle pause is clamped (50 ms max dt -> ~66.7% at 22 /s)
+  // rather than jumping straight to target.
   const idlePos = new THREE.Vector3(0, 0, 1.55);
   const idleTgt = new THREE.Vector3(3, 0, 0.22);
   assert.equal(stepChaseCamera(idlePos, idleTgt, desiredPos, desiredTarget, 5.0), true);
-  assert.ok(idlePos.x < desiredPos.x * 0.5, `expected clamped step, got x=${idlePos.x}`);
+  assert.ok(idlePos.x < desiredPos.x * 0.75, `expected clamped step, got x=${idlePos.x}`);
 
   // Repeated frames converge cleanly to exact target and stop returning true.
   let steps = 0;
@@ -921,4 +940,117 @@ test('stepChaseCamera applies frame-rate-independent exponential damping and set
   assert.equal(pos60.distanceTo(desiredPos), 0);
   assert.equal(tgt60.distanceTo(desiredTarget), 0);
   assert.equal(stepChaseCamera(pos60, tgt60, desiredPos, desiredTarget, 1 / 60), false);
+});
+
+// REQ-DEV-56: Floor slab offset, thin polygonOffset AprilTags, GLB wheel
+// suppression, preserveDrawingBuffer, in-place material updates, and 250 ms
+// ViewportPoseStabilizer prevent Z-fighting, blank flashes, and pose teleports.
+test('Z-fighting offsets, GLB wheel suppression, preserveDrawingBuffer, and ViewportPoseStabilizer hold steady', () => {
+  // 1. Floor slab sits 2 mm below z = 0; WebGL canvas preserves drawing buffer.
+  assert.ok(Math.abs(FLOOR_SLAB_CENTER_Z_M - (-0.042)) < 1e-9);
+  assert.ok(Math.abs((FLOOR_SLAB_CENTER_Z_M + FLOOR_SLAB_HEIGHT_M / 2) - FLOOR_SLAB_TOP_OFFSET_M) < 1e-9);
+  assert.equal(CANVAS_GL_OPTIONS.antialias, true);
+  assert.equal(CANVAS_GL_OPTIONS.preserveDrawingBuffer, true);
+
+  // 2. AprilTags use a crisp 2 mm plate shifted +3 mm along +X with polygonOffset.
+  const scene = parseSimScene(SAMPLE_SCENE_JSON);
+  const tagGroup = buildTagsGroup(scene.tags, readVisionVisibility(null));
+  const tag1 = tagGroup.getObjectByName('tag-1')!;
+  const plate1 = tag1.children[0] as THREE.Mesh;
+  const plateMat = plate1.material as THREE.MeshStandardMaterial;
+  plate1.geometry.computeBoundingBox();
+  const plateSize = new THREE.Vector3();
+  plate1.geometry.boundingBox!.getSize(plateSize);
+  assert.ok(Math.abs(plateSize.x - TAG_PLATE_THICKNESS_M) < 1e-6);
+  assert.ok(Math.abs(plate1.position.x - TAG_PLATE_NORMAL_OFFSET_M) < 1e-6);
+  assert.equal(plateMat.polygonOffset, true);
+  disposeFieldModel(tagGroup);
+
+  // 3. Articulated swerve wheel bindings in robot GLB suppress procedural wheel
+  // tires/spokes while leaving non-wheel joints (flywheel) and force bars intact.
+  const flywheelOnly = new THREE.Group();
+  const fwNode = new THREE.Group();
+  fwNode.userData.talos_joint = {
+    name: 'flywheel_joint', type: 'hinge', axis: [0, 1, 0],
+    channel: 'shooter/state/flywheel_velocity_rps', mode: 'velocity_rps', scale: 1
+  };
+  flywheelOnly.add(fwNode);
+  assert.equal(hasArticulatedWheelBindings(bindRobotMechanisms(flywheelOnly)), false);
+  assert.equal(shouldRenderProceduralSwerveWheels(true, false), true);
+
+  const swerveGlb = new THREE.Group();
+  const steerNode = new THREE.Group();
+  steerNode.userData.talos_joint = {
+    name: 'front_right_steer_joint', type: 'hinge', axis: [0, 0, 1],
+    channel: 'drivetrain/state/module0/angle_rad', mode: 'position_rad', scale: 1
+  };
+  swerveGlb.add(steerNode);
+  assert.equal(hasArticulatedWheelBindings(bindRobotMechanisms(swerveGlb)), true);
+  assert.equal(shouldRenderProceduralSwerveWheels(true, true), false);
+  assert.equal(shouldRenderProceduralSwerveWheels(false, true), true);
+
+  const robotGeom = resolveRobotGeometry(scene.robot);
+  const modGroup = buildSwerveModulesGroup(robotGeom, {showWheelMeshes: false});
+  const flSteer = modGroup.getObjectByName('steer-fl')!;
+  const flForce = modGroup.getObjectByName('force-fl')!;
+  assert.equal(flSteer.visible, false);
+  updateSwerveModulesGroup(modGroup, {
+    available: true,
+    wheel_count: 4,
+    wheels: [0, 1, 2, 3].map(index => ({
+      index, steer_rad: 0.3, wheel_speed_rps: 1.0, normal_force_n: 150,
+      slip_mps: 0.1, severity: 'neutral'
+    }))
+  }, [0, 0, 0, 0], false, true);
+  assert.equal(flSteer.visible, false, 'procedural wheel stays hidden when GLB owns wheels');
+  assert.equal(flForce.visible, true, 'normal-force overlay stays visible');
+  assert.equal(setSwerveWheelMeshesVisible(modGroup, true), true);
+  assert.equal(flSteer.visible, true);
+  disposeFieldModel(modGroup);
+
+  // 4. RobotBodyGroup & PoseGhostGroup update materials in place without rebuild.
+  const body = buildRobotBodyGroup(robotGeom, false);
+  const frameMesh = body.getObjectByName('frame') as THREE.Mesh;
+  assert.equal(updateRobotBodyStale(body, true), true);
+  assert.equal(updateRobotBodyStale(body, true), false);
+  assert.equal((frameMesh.material as THREE.MeshStandardMaterial).opacity, 0.32);
+  disposeFieldModel(body);
+
+  const ghost = buildPoseGhostGroup(robotGeom, 'estimate');
+  assert.equal(updatePoseGhostKind(ghost, 'truth'), true);
+  assert.equal(ghost.name, 'pose-ghost-truth');
+  assert.equal(updatePoseGhostKind(ghost, 'truth'), false);
+  disposeFieldModel(ghost);
+
+  // 5. ViewportPoseStabilizer holds 6-DoF truth primary & estimate ghost across
+  // transient < 250 ms dropouts instead of teleporting truth -> estimate -> truth.
+  assert.equal(POSE_SOURCE_GRACE_SEC, 0.25);
+  const stab = new ViewportPoseStabilizer();
+  const truthSnap = makeSnapshot({
+    'sim/state/chassis/x_m': 5.0, 'sim/state/chassis/y_m': 3.0, 'sim/state/chassis/z_m': 0.18,
+    'sim/state/chassis/roll_rad': 0.05, 'sim/state/chassis/pitch_rad': -0.05, 'sim/state/chassis/yaw_rad': 0.4,
+    'pose_estimator/state/pose/x_m': 5.3, 'pose_estimator/state/pose/y_m': 3.4,
+    'pose_estimator/state/pose/yaw_rad': 0.45, 'pose_estimator/state/valid': 1
+  });
+  const estOnlySnap = makeSnapshot({
+    'pose_estimator/state/pose/x_m': 5.3, 'pose_estimator/state/pose/y_m': 3.4,
+    'pose_estimator/state/pose/yaw_rad': 0.45, 'pose_estimator/state/valid': 1
+  });
+  const estReading = {pose: {x: 5.3, y: 3.4, z: 0, roll: 0, pitch: 0, yaw: 0.45}, stale: false};
+
+  const p0 = stab.stabilize(resolveViewportPoses(estReading, truthSnap), 1.0, true);
+  assert.equal(p0.primary?.source, 'truth');
+  assert.equal(p0.primary?.pose.z, 0.18);
+  assert.equal(p0.ghost?.kind, 'estimate');
+
+  // 1-tick absence of /sim/state/chassis at +0.05 s (< 0.25 s): holds truth primary!
+  const p1 = stab.stabilize(resolveViewportPoses(estReading, estOnlySnap), 1.05, true);
+  assert.equal(p1.primary?.source, 'truth');
+  assert.equal(p1.primary?.pose.x, 5.0);
+  assert.equal(p1.ghost?.kind, 'estimate');
+
+  // Sustained absence >= 0.25 s falls back cleanly to chassis estimate.
+  const p2 = stab.stabilize(resolveViewportPoses(estReading, estOnlySnap), 1.30, true);
+  assert.equal(p2.primary?.source, 'chassis');
+  assert.equal(p2.primary?.pose.x, 5.3);
 });

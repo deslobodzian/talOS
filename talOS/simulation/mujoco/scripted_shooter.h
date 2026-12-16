@@ -20,6 +20,7 @@
 // exit, or on their first step from it, would overlap a geom it collides
 // with that is not the robot's.
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <iosfwd>
@@ -61,8 +62,11 @@ class ScriptedShooters final : public WorldRules {
   // indices, non-positive/non-finite parameters, or an exit inside its own
   // inlet at the current pose (every launch would launch again).
   void Attach(const mjModel_& model, mjData_& data) override;
+  bool BeforeStep(mjModel_& model, mjData_& data, uint64_t step,
+                  const MatchInput& input) override;
   bool AfterStep(mjModel_& model, mjData_& data, uint64_t step,
                  const MatchInput& input) override;
+  void Reset(const mjModel_& model, mjData_& data, uint64_t seed = 0) override;
   // Never fails.
   std::string_view failure() const override { return {}; }
 
@@ -134,14 +138,17 @@ class ScriptedShooters final : public WorldRules {
   // blocked_exits_; `blocked_geom` set to the
   // geom it would overlap, -1 for a pose that is not finite, else left
   // alone). True when it launched.
-  bool Launch(mjModel_& model, mjData_& data, const Shooter& shooter,
+  bool Launch(const mjModel_& model, mjData_& data, const Shooter& shooter,
               const Body& body, int leader, int& blocked_geom);
+  void ClearMagnusForces(mjData_& data) noexcept;
 
   std::vector<Shooter> shooters_;
   std::vector<Body> bodies_;
   std::vector<LaunchMark> launched_;  // by bodies_ entry
-  std::vector<Last> last_;            // by shooters_ entry
-  std::vector<Hold> holds_;           // by shooters_ entry
+  std::vector<uint8_t> magnus_active_;
+  std::vector<std::array<double, 3>> last_magnus_force_;
+  std::vector<Last> last_;   // by shooters_ entry
+  std::vector<Hold> holds_;  // by shooters_ entry
   uint64_t shots_{};
   uint64_t blocked_exits_{};
 };

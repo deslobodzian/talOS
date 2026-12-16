@@ -121,6 +121,9 @@ class FrcMatchRulesBase : public GameRules {
   void AdvanceClock(const MatchInput& input);
   void ResetMatchClock() noexcept { clock_.Reset(); }
   void ResetRandom() noexcept { random_ = SplitMix64(seed_); }
+  void ResetRandom(uint64_t seed) noexcept {
+    random_ = SplitMix64(seed == 0 ? seed_ : seed);
+  }
   void ResetMatchState() noexcept;
 
   MatchPhase phase() const noexcept { return clock_.phase(); }

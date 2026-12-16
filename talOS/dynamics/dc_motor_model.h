@@ -29,8 +29,12 @@ struct DcMotorSpec {
   // and ReCalc FRC motor database, 12.0 V nominal):
   //   Kraken X60 (CTRE/WCP, non-FOC): 6000 rpm free, 366 A stall, 2.0 A free,
   //     7.09 N*m stall (ReCalc / CTRE Kraken X60 datasheet).
+  //   Kraken X60 FOC (CTRE/WCP, Phoenix Pro FOC): 5800 rpm free, 483 A stall,
+  //     2.0 A free, 9.37 N*m stall (CTRE/WCP Kraken X60 FOC datasheet).
   //   Kraken X44 (CTRE/WCP, non-FOC): 7530 rpm free, 275 A stall, 2.0 A free,
   //     4.05 N*m stall (ReCalc / CTRE Kraken X44 datasheet).
+  //   Kraken X44 FOC (CTRE/WCP, Phoenix Pro FOC): 7368 rpm free, 329 A stall,
+  //     3.0 A free, 5.01 N*m stall (CTRE/WCP Kraken X44 FOC datasheet).
   //   Falcon 500 (CTRE/VEXpro, non-FOC): 6380 rpm free, 257 A stall, 1.5 A
   //     free, 4.69 N*m stall (ReCalc / CTRE Falcon 500 datasheet).
   //   Minion (CTRE/WCP, TalonFXS): 7200 rpm free, 200 A stall, 2.0 A free,
@@ -41,8 +45,14 @@ struct DcMotorSpec {
   static constexpr DcMotorSpec KrakenX60() noexcept {
     return {6000.0 / 60.0, 366.0, 2.0, 7.09};
   }
+  static constexpr DcMotorSpec KrakenX60Foc() noexcept {
+    return {5800.0 / 60.0, 483.0, 2.0, 9.37};
+  }
   static constexpr DcMotorSpec KrakenX44() noexcept {
     return {7530.0 / 60.0, 275.0, 2.0, 4.05};
+  }
+  static constexpr DcMotorSpec KrakenX44Foc() noexcept {
+    return {7368.0 / 60.0, 329.0, 3.0, 5.01};
   }
   static constexpr DcMotorSpec Falcon500() noexcept {
     return {6380.0 / 60.0, 257.0, 1.5, 4.69};

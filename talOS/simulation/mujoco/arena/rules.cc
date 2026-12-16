@@ -63,6 +63,7 @@ class ArenaRules final : public FrcMatchRulesBase {
   void Attach(const mjModel& model, mjData& data) override;
   bool AfterStep(mjModel& model, mjData& data, uint64_t step,
                  const MatchInput& input) override;
+  void Reset(const mjModel& model, mjData& data, uint64_t seed = 0) override;
   bool InPlay(int body) const override {
     if (body < 0 || static_cast<std::size_t>(body) >= piece_of_body_.size()) {
       return true;
@@ -185,6 +186,30 @@ void ArenaRules::Attach(const mjModel& model, mjData& data) {
   exit_heading_ = exit_heading;
   radius_m_ = resolved.radius_m;
   delay_steps_ = delay_steps;
+  in_play_ = static_cast<uint16_t>(
+      std::count(status_.begin(), status_.end(), Status::kInPlay));
+  SetPiecesInPlayCount(in_play_);
+  game_letter_ = '\0';
+}
+
+void ArenaRules::Reset(const mjModel& model, mjData& data, uint64_t seed) {
+  status_.fill(Status::kInPlay);
+  for (int k = kReserveFirst; k < kReserveFirst + kReserveCount; ++k) {
+    status_[static_cast<std::size_t>(k)] = Status::kReserve;
+  }
+  const std::size_t preloads_placed = PlacePreloads(
+      model, data,
+      std::span<const PieceBody>(pieces_).subspan(kReserveFirst, kReserveCount),
+      kMaxPreloads, "preload_", kArenaContext);
+  for (std::size_t placed = 0; placed < preloads_placed; ++placed) {
+    status_[static_cast<std::size_t>(kReserveFirst) + placed] = Status::kInPlay;
+  }
+  ResetRandom(seed);
+  ResetMatchState();
+  scored_step_.fill(0);
+  waiting_.fill(0);
+  waiting_head_ = 0;
+  waiting_size_ = 0;
   in_play_ = static_cast<uint16_t>(
       std::count(status_.begin(), status_.end(), Status::kInPlay));
   SetPiecesInPlayCount(in_play_);

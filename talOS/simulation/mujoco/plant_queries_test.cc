@@ -529,5 +529,49 @@ TEST(MujocoPlant, ExtractStaticSceneCapturesFieldGeomsAndRobotAnchors) {
   EXPECT_NEAR(scene.robot->modules[0].pos_m[2], 0.0508 * 1.2, 1e-6);
 }
 
+TEST(MujocoPlant, CarriedPiecesExcludedFromEgoRayOcclusion) {
+  const std::string field_xml = FieldXml(
+      R"(<body name="carried_ball" pos="2.0 2.0 0.50">
+           <freejoint name="cb_jnt"/>
+           <geom name="cb_geom" type="sphere" size="0.10" mass="0.2"
+                 contype="2" conaffinity="15"/>
+         </body>)",
+      R"(<compiler angle="radian"/>)", /*dual_carpet=*/true);
+  const std::vector<PlantMotor> motors = SwerveTestMotors();
+  auto plant = Make("carried_ray", SwerveTestRobotXml(), motors,
+                    PlantModel{.start_x_m = 2.0, .start_y_m = 2.0}, field_xml);
+  const int ball_body = mj_name2id(plant->model(), mjOBJ_BODY, "carried_ball");
+  ASSERT_GT(ball_body, 0);
+
+  class FakeCarryRule final : public WorldRules {
+   public:
+    explicit FakeCarryRule(int body) : body_(body) {}
+    void Attach(const mjModel&, mjData&) override {}
+    bool AfterStep(mjModel&, mjData&, uint64_t, const MatchInput&) override {
+      return true;
+    }
+    bool IsBodyCarriedByRobot(int body_id) const noexcept override {
+      return carried_ && body_id == body_;
+    }
+    std::string_view failure() const override { return {}; }
+    int body_;
+    bool carried_{false};
+  };
+  FakeCarryRule carry(ball_body);
+  plant->AddRules(carry);
+
+  const double origin[3] = {2.4, 2.0, 0.50};
+  const double target[3] = {1.0, 2.0, 0.50};
+  // When free, the ball sits directly across the ray and occludes it.
+  EXPECT_FALSE(
+      plant->IsRayClear(origin, target, 0.02, plant->robot_root_body()));
+  // When carried inside the robot's hopper, ego rays ignore it.
+  carry.carried_ = true;
+  EXPECT_TRUE(
+      plant->IsRayClear(origin, target, 0.02, plant->robot_root_body()));
+  // Non-ego rays (ignore_body_id = -1) still see the carried ball.
+  EXPECT_FALSE(plant->IsRayClear(origin, target, 0.02, -1));
+}
+
 }  // namespace
 }  // namespace talos::simulation::mujoco

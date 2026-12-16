@@ -53,7 +53,7 @@ import {ReviewPicker} from './ReviewPicker';
 import {ShortcutsOverlay, useEscape} from './Shortcuts';
 import {StatusStrip} from './StatusStrip';
 import {dispatchTransportShortcut, Timeline} from './Timeline';
-import {WorkspaceArea, type WorkspaceCallbacks} from './WorkspaceArea';
+import {MemoWorkspaceArea, type WorkspaceCallbacks} from './WorkspaceArea';
 
 export const NARROW_MEDIA_QUERY = '(max-width: 768px)';
 
@@ -461,7 +461,7 @@ export function Shell() {
 
   // --- panel/layout actions -------------------------------------------------
 
-  const callbacks: WorkspaceCallbacks = {
+  const callbacks = useMemo<WorkspaceCallbacks>(() => ({
     onSplit: (instanceId, direction) => {
       setMaximized(null);
       setWorkspace(w => withActiveRoot(w, root => {
@@ -498,7 +498,7 @@ export function Shell() {
         lastPlotPanelIdRef.current = instanceId;
       }
     }
-  };
+  }), []);
 
   const openPanel = useCallback((panelId: string) => {
     setMaximized(null);
@@ -764,11 +764,11 @@ export function Shell() {
                 onImportLogClick={onImportLogClick}
                 onViewWorkspace={() => setShowWorkspaceWhileDisconnected(true)}/> :
             activePage ?
-                 <WorkspaceArea key={activePage.id} root={activePage.root}
-                                maximized={maximized} callbacks={callbacks}
-                                narrow={narrow}
-                                selectedPanelId={narrowPanelId ?? focusedPanelId}
-                                onSelectPanel={setNarrowPanelId}/> :
+                 <MemoWorkspaceArea key={activePage.id} root={activePage.root}
+                                    maximized={maximized} callbacks={callbacks}
+                                    narrow={narrow}
+                                    selectedPanelId={narrowPanelId ?? focusedPanelId}
+                                    onSelectPanel={setNarrowPanelId}/> :
                  <div className="empty-state">No pages. Add a page to begin.</div>}
       </main>
       {recorded ?

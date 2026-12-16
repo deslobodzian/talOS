@@ -12,6 +12,7 @@ import type {Pose} from '../../core';
 import {MAX_PIECES, type PiecesSnapshot} from '../../data/pieces';
 import type {WheelContactsState} from '../../data/sim_scene';
 import {
+  SWERVE_ABSENT_GRACE_SEC,
   updateSwerveModuleAngles,
   updateSwerveModulesGroup
 } from './swerve_robot';
@@ -21,11 +22,11 @@ const GHOST_Z_M = 0.002;
 const MAX_SWERVE_MODULES = 8;
 
 export const CADENCE_DEFAULT_INTERVAL_S = 0.04;
-export const CADENCE_MIN_SAMPLE_DT_S = 0.01;
+export const CADENCE_MIN_SAMPLE_DT_S = 0.005;
 export const CADENCE_MAX_SAMPLE_DT_S = 0.15;
 export const CADENCE_EMA_ALPHA = 0.25;
 export const CADENCE_DURATION_MARGIN = 1.05;
-export const CADENCE_MIN_DURATION_S = 0.016;
+export const CADENCE_MIN_DURATION_S = 0.008;
 export const CADENCE_MAX_DURATION_S = 0.15;
 
 export const LIVE_MAX_FRAME_DT_S = 0.05;
@@ -395,6 +396,7 @@ export class SwerveSmoothState {
   private elapsedSec = 0;
   private durationSec = CADENCE_DEFAULT_INTERVAL_S;
   private lastTimestampNs: bigint|null = null;
+  private absentSinceSec: number|null = null;
 
   reset(): void {
     this.startSteer.fill(0);
@@ -410,12 +412,14 @@ export class SwerveSmoothState {
     this.elapsedSec = 0;
     this.durationSec = CADENCE_DEFAULT_INTERVAL_S;
     this.lastTimestampNs = null;
+    this.absentSinceSec = null;
     this.cadence.reset();
   }
 
   stopLive(): void {
     this.steerActive = false;
     this.liveSmooth = false;
+    this.absentSinceSec = null;
     this.wheelSpeedRps.fill(0);
   }
 
@@ -437,8 +441,16 @@ export class SwerveSmoothState {
       timestampNs: string|null,
       stale: boolean,
       nowSec: number,
-      smooth: boolean): boolean {
+      smooth: boolean,
+      absentGraceSec = SWERVE_ABSENT_GRACE_SEC): boolean {
     if (!wheels.available) {
+      if (smooth && this.initialized && Number.isFinite(nowSec) && absentGraceSec > 0) {
+        if (this.absentSinceSec === null) this.absentSinceSec = nowSec;
+        if (nowSec - this.absentSinceSec < absentGraceSec) {
+          return this.isActive();
+        }
+      }
+      this.absentSinceSec = null;
       this.steerActive = false;
       this.liveSmooth = false;
       this.initialized = false;
@@ -449,6 +461,7 @@ export class SwerveSmoothState {
       }
       return false;
     }
+    this.absentSinceSec = null;
 
     const n = Math.min(wheels.wheels.length, MAX_SWERVE_MODULES);
 

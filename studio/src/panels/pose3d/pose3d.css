@@ -173,13 +173,16 @@
 }
 
 .pose3d-hud {
-  flex-shrink: 0;
+  flex: 0 0 48px;
+  height: 48px;
+  min-height: 48px;
+  max-height: 48px;
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-2) var(--space-4);
-  padding: var(--space-2) var(--space-3);
+  gap: var(--space-4);
+  padding: 0 var(--space-3);
   border-top: 1px solid var(--border-soft);
   background: var(--surface-2);
   font-family: var(--font-mono);
@@ -187,15 +190,21 @@
   font-size: 12px;
   line-height: 1.4;
   min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  contain: layout style;
 }
 
 .pose3d-metrics,
 .pose3d-meta {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
   align-items: center;
-  gap: var(--space-2) var(--space-3);
+  gap: var(--space-3);
   min-width: 0;
+  white-space: nowrap;
 }
 
 .pose3d-reading {
@@ -203,7 +212,8 @@
   align-items: baseline;
   gap: 6px;
   color: var(--text);
-  min-width: 0;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .pose3d-reading.stale,
@@ -232,6 +242,35 @@
 .pose3d-val {
   color: var(--text);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.pose3d-val-xyz {
+  min-width: 21ch;
+}
+
+.pose3d-val-rpy {
+  min-width: 25ch;
+}
+
+.pose3d-val-delta {
+  min-width: 16ch;
+}
+
+.pose3d-val-slip {
+  min-width: 8ch;
+}
+
+.pose3d-val-load {
+  min-width: 5ch;
+}
+
+.pose3d-val-tags {
+  min-width: 5ch;
+}
+
+.pose3d-val-mech {
+  min-width: 6ch;
 }
 
 .pose3d-frame-tag {
@@ -239,6 +278,7 @@
   font-size: 11px;
   letter-spacing: 0.5px;
   color: var(--pose3d-muted);
+  white-space: nowrap;
 }
 
 .pose3d-status {
@@ -246,7 +286,7 @@
   font-size: 12px;
   font-weight: 500;
   color: var(--pose3d-muted);
-  overflow-wrap: anywhere;
+  white-space: nowrap;
 }
 
 .pose3d-status.ok {
@@ -265,6 +305,9 @@
 .pose3d-world-pill {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  flex-shrink: 0;
+  min-width: 17ch;
+  text-align: center;
 }
 
 .pose3d-world-pill.stale {

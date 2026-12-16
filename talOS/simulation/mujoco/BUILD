@@ -47,6 +47,7 @@ cc_library(
     visibility = ["//talOS/simulation/mujoco:__subpackages__"],
     deps = [
         ":world_rules",
+        ":world_rules_internal",
         "//talOS/hardware:codecs",
         "//talOS/hardware:sim_physics",
         "@mujoco",
@@ -64,10 +65,23 @@ cc_library(
 
 # What changes the MuJoCo world after a step besides physics (a scripted
 # shot, a game's referee): the interface MujocoPlant::Step runs.
+# @mujoco stays in implementation_deps so external rules headers see no MuJoCo.
 cc_library(
     name = "world_rules",
+    srcs = [
+        "world_rules.cc",
+        "world_rules_internal.h",
+    ],
     hdrs = ["world_rules.h"],
+    implementation_deps = ["@mujoco"],
     visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "world_rules_internal",
+    hdrs = ["world_rules_internal.h"],
+    visibility = ["//talOS/simulation/mujoco:__subpackages__"],
+    deps = [":world_rules"],
 )
 
 # A field's game (game.h): the GameRules a rules library implements for
@@ -145,7 +159,11 @@ cc_library(
 # REQ-DEV-39), a WorldRules.
 cc_library(
     name = "scripted_shooter",
-    srcs = ["scripted_shooter.cc"],
+    srcs = [
+        "scripted_shooter.cc",
+        "scripted_shooter_internal.h",
+        "scripted_shooter_overlap.cc",
+    ],
     hdrs = ["scripted_shooter.h"],
     visibility = ["//talOS/simulation/mujoco:__subpackages__"],
     deps = [
@@ -159,7 +177,12 @@ cc_library(
 # multi-piece hopper and `mode = "grasp"` compliant 6-DoF spring-damper grasp).
 cc_library(
     name = "manipulator",
-    srcs = ["manipulator.cc"],
+    srcs = [
+        "manipulator.cc",
+        "manipulator_grasp.cc",
+        "manipulator_hopper.cc",
+        "manipulator_internal.h",
+    ],
     hdrs = ["manipulator.h"],
     visibility = ["//talOS/simulation/mujoco:__subpackages__"],
     deps = [
@@ -553,8 +576,12 @@ cc_test(
     srcs = ["synthetic_detections_test.cc"],
     deps = [
         ":gateway_extension",
+        ":plant",
+        ":plant_test_support",
+        ":world_rules",
         "//talOS/configuration",
         "//talOS/hardware:sim_vision_id",
         "@googletest//:gtest_main",
+        "@mujoco",
     ],
 )

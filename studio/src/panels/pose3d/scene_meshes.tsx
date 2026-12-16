@@ -28,6 +28,9 @@ import {
   buildPoseGhostGroup,
   buildRobotBodyGroup,
   buildSwerveModulesGroup,
+  setSwerveWheelMeshesVisible,
+  updatePoseGhostKind,
+  updateRobotBodyStale,
   updateSwerveModulesGroup
 } from './swerve_robot';
 import {
@@ -108,20 +111,28 @@ export function RobotGlbMesh({
   return <primitive object={model}/>;
 }
 
-// Robot structural chassis body (frame + bumper + heading chevron), disposed
-// cleanly on geometry or staleness change.
+// Robot structural chassis body (frame + bumper + heading chevron): geometry
+// allocates once per robot config; staleness updates materials in place.
 export function RobotBodyMesh({robot, stale}: {robot: SimSceneRobot; stale: boolean}) {
   const {invalidate} = useThree();
   const [group, setGroup] = useState<THREE.Group|null>(null);
+  const staleRef = useRef(stale);
+  staleRef.current = stale;
 
   useEffect(() => {
-    const built = buildRobotBodyGroup(robot, stale);
+    const built = buildRobotBodyGroup(robot, staleRef.current);
     setGroup(built);
     invalidate();
     return () => {
       disposeFieldModel(built);
     };
-  }, [robot, stale, invalidate]);
+  }, [robot, invalidate]);
+
+  useEffect(() => {
+    if (group && updateRobotBodyStale(group, stale)) {
+      invalidate();
+    }
+  }, [group, stale, invalidate]);
 
   return group ? <primitive object={group}/> : null;
 }
@@ -135,6 +146,7 @@ export function SwerveModulesMesh({
   timestampNs = null,
   stale = false,
   showForces = false,
+  showWheelMeshes = true,
   groupRef,
   onGroupChange,
   managed = false
@@ -144,6 +156,7 @@ export function SwerveModulesMesh({
   timestampNs?: string|null;
   stale?: boolean;
   showForces?: boolean;
+  showWheelMeshes?: boolean;
   groupRef?: MutableRefObject<THREE.Group|null>;
   onGroupChange?: () => void;
   managed?: boolean;
@@ -156,9 +169,11 @@ export function SwerveModulesMesh({
   });
   const onGroupChangeRef = useRef(onGroupChange);
   onGroupChangeRef.current = onGroupChange;
+  const showWheelMeshesRef = useRef(showWheelMeshes);
+  showWheelMeshesRef.current = showWheelMeshes;
 
   useEffect(() => {
-    const built = buildSwerveModulesGroup(robot);
+    const built = buildSwerveModulesGroup(robot, {showWheelMeshes: showWheelMeshesRef.current});
     setGroup(built);
     if (groupRef) groupRef.current = built;
     onGroupChangeRef.current?.();
@@ -168,6 +183,12 @@ export function SwerveModulesMesh({
       disposeFieldModel(built);
     };
   }, [robot, groupRef, managed, invalidate]);
+
+  useEffect(() => {
+    if (group && setSwerveWheelMeshesVisible(group, showWheelMeshes)) {
+      invalidate();
+    }
+  }, [group, showWheelMeshes, invalidate]);
 
   useEffect(() => {
     if (managed || !group || !wheels) return;
@@ -194,19 +215,28 @@ export function SwerveModulesMesh({
   return group ? <primitive object={group}/> : null;
 }
 
-// Translucent 2D pose comparison ghost (estimate vs truth).
+// Translucent 2D pose comparison ghost (estimate vs truth): geometry allocates
+// once per robot config; kind switches update wireframe colors in place.
 export function PoseGhostMesh({robot, kind}: {robot: SimSceneRobot; kind: GhostKind}) {
   const {invalidate} = useThree();
   const [group, setGroup] = useState<THREE.Group|null>(null);
+  const kindRef = useRef(kind);
+  kindRef.current = kind;
 
   useEffect(() => {
-    const built = buildPoseGhostGroup(robot, kind);
+    const built = buildPoseGhostGroup(robot, kindRef.current);
     setGroup(built);
     invalidate();
     return () => {
       disposeFieldModel(built);
     };
-  }, [robot, kind, invalidate]);
+  }, [robot, invalidate]);
+
+  useEffect(() => {
+    if (group && updatePoseGhostKind(group, kind)) {
+      invalidate();
+    }
+  }, [group, kind, invalidate]);
 
   return group ? <primitive object={group}/> : null;
 }
@@ -312,6 +342,7 @@ export function WorldObjectsMesh({
   world,
   showMeta,
   stale = false,
+  simPiecesActive = false,
   poolRef,
   onPoolChange,
   managed = false
@@ -319,6 +350,7 @@ export function WorldObjectsMesh({
   world?: WorldStateView;
   showMeta: boolean;
   stale?: boolean;
+  simPiecesActive?: boolean;
   poolRef?: MutableRefObject<WorldObjectsPool|null>;
   onPoolChange?: () => void;
   managed?: boolean;
@@ -344,10 +376,10 @@ export function WorldObjectsMesh({
 
   useEffect(() => {
     if (managed || !world || !ownedPoolRef.current) return;
-    if (ownedPoolRef.current.update(world, {showMeta, stale})) {
+    if (ownedPoolRef.current.update(world, {showMeta, stale, simPiecesActive})) {
       invalidate();
     }
-  }, [managed, world, showMeta, stale, invalidate]);
+  }, [managed, world, showMeta, stale, simPiecesActive, invalidate]);
 
   return group ? <primitive object={group}/> : null;
 }

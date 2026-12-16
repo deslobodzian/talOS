@@ -14,6 +14,12 @@ import {quatFromWxyz} from './scene_geometry';
 
 export type TagVisualTone = 'visible'|'occluded'|'unknown';
 
+// Crisp 2 mm plate shifted +3 mm along the tag's outward +X normal (spanning
+// [+2 mm, +4 mm]) with polygonOffset so AprilTags sit cleanly in front of
+// field GLB tag faces and walls without Z-fighting.
+export const TAG_PLATE_THICKNESS_M = 0.002;
+export const TAG_PLATE_NORMAL_OFFSET_M = 0.003;
+
 // Colors for AprilTag visibility states:
 //   - visible:  clear emerald green (at least one camera sees this tag)
 //   - occluded: muted slate with amber trim (vision active, no camera sees tag)
@@ -174,26 +180,36 @@ export function buildTagsGroup(
     tagGroup.position.set(tag.pos_m[0], tag.pos_m[1], tag.pos_m[2]);
     tagGroup.quaternion.copy(quatFromWxyz(tag.quat_wxyz));
 
-    // Thin slab in the local YZ plane (outward normal along +X).
-    const plateGeo = new THREE.BoxGeometry(0.016, tag.size_m, tag.size_m);
+    // Thin plate shifted forward along the tag's outward +X normal so it never
+    // penetrates walls or Z-fights with field GLB tag faces at x = 0.
+    const plateGeo = new THREE.BoxGeometry(TAG_PLATE_THICKNESS_M, tag.size_m, tag.size_m);
     const plateMat = new THREE.MeshStandardMaterial({
       color: TAG_TONE_COLORS.unknown.face,
       emissive: '#000000',
       roughness: 0.55,
-      metalness: 0.05
+      metalness: 0.05,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1
     });
-    tagGroup.add(new THREE.Mesh(plateGeo, plateMat));
+    const plateMesh = new THREE.Mesh(plateGeo, plateMat);
+    plateMesh.position.set(TAG_PLATE_NORMAL_OFFSET_M, 0, 0);
+    tagGroup.add(plateMesh);
 
     const borderGeo = new THREE.EdgesGeometry(plateGeo);
     const borderMat = new THREE.LineBasicMaterial({color: TAG_TONE_COLORS.unknown.frame});
-    tagGroup.add(new THREE.LineSegments(borderGeo, borderMat));
+    const borderMesh = new THREE.LineSegments(borderGeo, borderMat);
+    borderMesh.position.set(TAG_PLATE_NORMAL_OFFSET_M, 0, 0);
+    tagGroup.add(borderMesh);
 
-    // Outward normal tick along +X so tag facing is clear from any orbit angle.
+    // Outward normal tick along +X starting from the plate's front face.
+    const normalStart = TAG_PLATE_NORMAL_OFFSET_M + TAG_PLATE_THICKNESS_M * 0.5;
     const normalLen = Math.max(0.08, tag.size_m * 0.6);
     const normalGeo = new THREE.BufferGeometry();
     normalGeo.setAttribute(
         'position',
-        new THREE.Float32BufferAttribute([0.008, 0, 0, 0.008 + normalLen, 0, 0], 3));
+        new THREE.Float32BufferAttribute(
+            [normalStart, 0, 0, normalStart + normalLen, 0, 0], 3));
     const normalMat = new THREE.LineBasicMaterial({color: TAG_TONE_COLORS.unknown.frame});
     tagGroup.add(new THREE.LineSegments(normalGeo, normalMat));
 

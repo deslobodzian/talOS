@@ -5,7 +5,7 @@
 // splits intact (Ticket #5). Panels are each wrapped in their own error
 // boundary, so one crashing panel cannot take down the rest of the page.
 
-import {Fragment, useRef} from 'react';
+import {Fragment, memo, useCallback, useMemo, useRef} from 'react';
 
 import {useSourceKind} from '../data/hooks';
 import {findPanel, MIN_PANEL_SIZE} from '../layout/tree';
@@ -140,23 +140,28 @@ function NotForRecorded({reason, children}: {
       <>{children}</>;
 }
 
-function PanelBody({node, callbacks}: {
+const PanelBody = memo(function PanelBody({node, callbacks}: {
   node: PanelNode;
   callbacks: WorkspaceCallbacks;
 }) {
   const def = panelById(node.panelId);
   const Component = def?.component;
-  const config = def ? def.parseConfig(node.config) : undefined;
+  const config = useMemo(
+      () => def ? def.parseConfig(node.config) : undefined,
+      [def, node.config]);
+  const setConfig = useCallback(
+      (c: unknown) => callbacks.onConfig(node.instanceId, c),
+      [callbacks, node.instanceId]);
 
   const panel = Component ?
       <Component key={`${node.instanceId}:${node.panelId}`}
                  config={config} instanceId={node.instanceId}
-                 setConfig={c => callbacks.onConfig(node.instanceId, c)}/> :
+                 setConfig={setConfig}/> :
       <UnknownPanel panelId={node.panelId} config={node.config}/>;
   return def?.recorded ? panel :
       <NotForRecorded key={`${node.instanceId}:${node.panelId}`}
                       reason={def?.liveOnlyReason}>{panel}</NotForRecorded>;
-}
+});
 
 function renderPanel(node: PanelNode, callbacks: WorkspaceCallbacks,
                      maximized: string|null, narrow = false) {
@@ -209,7 +214,14 @@ function SplitView({node, path, callbacks, maximized}: {
   </div>;
 }
 
-export function WorkspaceArea({root, maximized, callbacks, narrow = false, selectedPanelId = null, onSelectPanel}: {
+export function WorkspaceArea({
+  root,
+  maximized,
+  callbacks,
+  narrow = false,
+  selectedPanelId = null,
+  onSelectPanel
+}: {
   root: LayoutNode;
   maximized: string|null;
   callbacks: WorkspaceCallbacks;
@@ -254,3 +266,8 @@ export function WorkspaceArea({root, maximized, callbacks, narrow = false, selec
   }
   return <div className="workspace">{renderNode(root, [], callbacks, maximized)}</div>;
 }
+
+// Memoized workspace wrapper used by Shell so 30 Hz playback updates never
+// trigger redundant layout or R3F <Canvas> reconciliation while the layout
+// tree and memoized callbacks are unchanged.
+export const MemoWorkspaceArea = memo(WorkspaceArea);

@@ -5,6 +5,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -47,7 +48,25 @@ constexpr int kMinPovDeg = 0;
 constexpr int kMaxPovDeg = 359;
 constexpr std::int64_t kNsPerUs = 1'000;
 constexpr double kNsPerMs = 1'000'000.0;
+constexpr std::int64_t kNsPerS = 1'000'000'000LL;
+// Coarse filesystem mtime granularity on Linux (CONFIG_HZ=250 -> 4 ms) means
+// back-to-back in-place overwrites within one coarse tick can share identical
+// (dev, ino, size, mtime, ctime). Only serve the cached port once mtime is
+// older than this settle window so steady-state 60 Hz POSTs skip disk opens
+// while immediate same-tick overwrites always re-read cleanly.
+constexpr std::int64_t kPortFileMtimeSettleWindowNs = 50'000'000LL;
 constexpr std::string_view kVirtualJoystickName = "Studio Virtual DS";
+
+bool MtimeSettled(std::int64_t mtime_sec, std::int64_t mtime_nsec) noexcept {
+  struct timespec now {};
+  if (::clock_gettime(CLOCK_REALTIME, &now) != 0) return false;
+  const std::int64_t dsec = static_cast<std::int64_t>(now.tv_sec) - mtime_sec;
+  if (dsec > 1) return true;
+  if (dsec < 0) return false;
+  const std::int64_t delta_ns =
+      dsec * kNsPerS + (static_cast<std::int64_t>(now.tv_nsec) - mtime_nsec);
+  return delta_ns >= kPortFileMtimeSettleWindowNs;
+}
 
 ApiResponse JsonError(int status, std::string_view message) {
   json doc = json::object();
@@ -311,6 +330,8 @@ void SimDsClient::Configure(const SimDsOptions& options) {
   simulation_ = options.simulation;
   fixed_port_ = options.simulation ? options.port : 0;
   port_file_ = options.simulation ? options.port_file : std::string{};
+  port_cache_ = {};
+  port_file_reads_ = 0;
   configured_ = simulation_ && (fixed_port_ > 0 || !port_file_.empty());
   mode_tracker_ = ds::ModeTracker{};
   sequence_ = 0;
@@ -323,12 +344,60 @@ std::uint16_t SimDsClient::ResolvePort() const {
   if (!configured_) return 0;
   if (fixed_port_ > 0) return fixed_port_;
   if (port_file_.empty()) return 0;
+
+  // lstat() (no symlink follow) matches ReadBoundedFile's O_NOFOLLOW rule:
+  // missing files, symlinks, and non-regular files invalidate the cache and
+  // fail closed without opening the path.
+  struct stat st {};
+  if (::lstat(port_file_.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+    port_cache_ = {};
+    return 0;
+  }
+
+  PortFileCache stat_key{};
+  stat_key.dev = static_cast<std::uint64_t>(st.st_dev);
+  stat_key.ino = static_cast<std::uint64_t>(st.st_ino);
+  stat_key.size = static_cast<std::int64_t>(st.st_size);
+#if defined(__APPLE__)
+  stat_key.mtime_sec = static_cast<std::int64_t>(st.st_mtimespec.tv_sec);
+  stat_key.mtime_nsec = static_cast<std::int64_t>(st.st_mtimespec.tv_nsec);
+  stat_key.ctime_sec = static_cast<std::int64_t>(st.st_ctimespec.tv_sec);
+  stat_key.ctime_nsec = static_cast<std::int64_t>(st.st_ctimespec.tv_nsec);
+#else
+  stat_key.mtime_sec = static_cast<std::int64_t>(st.st_mtim.tv_sec);
+  stat_key.mtime_nsec = static_cast<std::int64_t>(st.st_mtim.tv_nsec);
+  stat_key.ctime_sec = static_cast<std::int64_t>(st.st_ctim.tv_sec);
+  stat_key.ctime_nsec = static_cast<std::int64_t>(st.st_ctim.tv_nsec);
+#endif
+  const bool metadata_matches = port_cache_.valid && port_cache_.port > 0 &&
+                                port_cache_.dev == stat_key.dev &&
+                                port_cache_.ino == stat_key.ino &&
+                                port_cache_.size == stat_key.size &&
+                                port_cache_.mtime_sec == stat_key.mtime_sec &&
+                                port_cache_.mtime_nsec == stat_key.mtime_nsec &&
+                                port_cache_.ctime_sec == stat_key.ctime_sec &&
+                                port_cache_.ctime_nsec == stat_key.ctime_nsec;
+  if (metadata_matches &&
+      MtimeSettled(stat_key.mtime_sec, stat_key.mtime_nsec)) {
+    return port_cache_.port;
+  }
+
+  ++port_file_reads_;
   const studio::http::BoundedFileResult read = studio::http::ReadBoundedFile(
       port_file_, kMaxSimDsPortFileBytes,
       {.follow_symlinks = false, .allow_empty = false});
-  if (read.status != studio::http::BoundedFileStatus::kOk) return 0;
+  if (read.status != studio::http::BoundedFileStatus::kOk) {
+    port_cache_ = {};
+    return 0;
+  }
   std::uint16_t parsed = 0;
-  if (!ParseNonZeroPort(TrimAsciiWhitespace(read.body), parsed)) return 0;
+  if (!ParseNonZeroPort(TrimAsciiWhitespace(read.body), parsed)) {
+    port_cache_ = {};
+    return 0;
+  }
+  port_cache_ = stat_key;
+  port_cache_.valid = true;
+  port_cache_.port = parsed;
   return parsed;
 }
 
@@ -493,7 +562,9 @@ ApiResponse SimDsClient::HandlePostSimDs(std::string_view body,
   std::uint16_t sent_port = port;
   bool sent_ok = SendDatagram(sent_port, encoded.data(), encoded_bytes);
   if (!sent_ok && fixed_port_ == 0 && !port_file_.empty()) {
-    // Re-resolve port file once on send error in case sim_gateway restarted.
+    // Invalidate cache and re-resolve port file once on send error in case
+    // sim_gateway restarted.
+    port_cache_ = {};
     const std::uint16_t retry_port = ResolvePort();
     if (retry_port != 0 && retry_port != sent_port) {
       sent_port = retry_port;

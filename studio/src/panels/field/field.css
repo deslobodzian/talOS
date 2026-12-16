@@ -29,23 +29,56 @@
   font: inherit;
 }
 
-.field .legend {
+.field-legend {
   display: flex;
   gap: 16px;
+  align-items: center;
   font-size: 9px;
-  padding: 8px 18px 2px;
+  padding: 4px 18px;
   color: #9badbd;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  flex: 0 0 24px;
+  height: 24px;
+  min-height: 24px;
+  white-space: nowrap;
+  scrollbar-width: none;
+  contain: layout style;
 }
-.field .legend span {
-  display: flex;
+.field-legend span {
+  display: inline-flex;
   align-items: center;
   gap: 5px;
+  flex-shrink: 0;
 }
-.field .legend i {
+.field-legend i {
   height: 5px;
   width: 5px;
   border-radius: 50%;
+  flex-shrink: 0;
+}
+.field-stage {
+  position: relative;
+  flex: 1;
+  min-height: 150px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.field-notice-overlay {
+  position: absolute;
+  top: 4px;
+  left: 16px;
+  right: 16px;
+  z-index: 2;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.field-notice-overlay > * {
+  pointer-events: auto;
 }
 .field {
   flex: 1;
@@ -61,4 +94,10 @@
 }
 .field-seek {
   cursor: pointer;
+}
+.field-footer {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow-x: auto;
+  flex-shrink: 0;
 }

@@ -12,7 +12,8 @@ namespace {
 // REQ-DEV-10
 TEST(DcMotorModel, MotorConstantsAndSteadyStateBalance) {
   for (const DcMotorSpec spec :
-       {DcMotorSpec::KrakenX60(), DcMotorSpec::KrakenX44(),
+       {DcMotorSpec::KrakenX60(), DcMotorSpec::KrakenX60Foc(),
+        DcMotorSpec::KrakenX44(), DcMotorSpec::KrakenX44Foc(),
         DcMotorSpec::Falcon500()}) {
     const double r = spec.resistance_ohm();
     const double ke = spec.back_emf_v_per_rps();
@@ -24,6 +25,30 @@ TEST(DcMotorModel, MotorConstantsAndSteadyStateBalance) {
     constexpr double kTau = 6.28318530717958647692;
     EXPECT_NEAR(kt * i_free, b * kTau * spec.free_speed_rps_at_12v, 1e-12);
   }
+}
+
+// REQ-DEV-10
+TEST(DcMotorModel, KrakenFocSpecsDeliverHigherStallTorqueAndLowerResistance) {
+  const auto x60 = DcMotorSpec::KrakenX60();
+  const auto x60_foc = DcMotorSpec::KrakenX60Foc();
+  EXPECT_NEAR(x60_foc.free_speed_rps_at_12v, 5800.0 / 60.0, 1e-12);
+  EXPECT_DOUBLE_EQ(x60_foc.stall_current_a_at_12v, 483.0);
+  EXPECT_DOUBLE_EQ(x60_foc.stall_torque_nm_at_12v, 9.37);
+  EXPECT_DOUBLE_EQ(x60_foc.free_current_a_at_12v, 2.0);
+  EXPECT_GT(x60_foc.stall_torque_nm_at_12v, x60.stall_torque_nm_at_12v);
+  EXPECT_GT(x60_foc.stall_current_a_at_12v, x60.stall_current_a_at_12v);
+  EXPECT_LT(x60_foc.resistance_ohm(), x60.resistance_ohm());
+  EXPECT_LT(x60_foc.free_speed_rps_at_12v, x60.free_speed_rps_at_12v);
+
+  const auto x44 = DcMotorSpec::KrakenX44();
+  const auto x44_foc = DcMotorSpec::KrakenX44Foc();
+  EXPECT_NEAR(x44_foc.free_speed_rps_at_12v, 7368.0 / 60.0, 1e-12);
+  EXPECT_DOUBLE_EQ(x44_foc.stall_current_a_at_12v, 329.0);
+  EXPECT_DOUBLE_EQ(x44_foc.stall_torque_nm_at_12v, 5.01);
+  EXPECT_GT(x44_foc.stall_torque_nm_at_12v, x44.stall_torque_nm_at_12v);
+  EXPECT_GT(x44_foc.stall_current_a_at_12v, x44.stall_current_a_at_12v);
+  EXPECT_LT(x44_foc.resistance_ohm(), x44.resistance_ohm());
+  EXPECT_LT(x44_foc.free_speed_rps_at_12v, x44.free_speed_rps_at_12v);
 }
 
 // REQ-DEV-10

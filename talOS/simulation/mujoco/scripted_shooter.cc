@@ -8,12 +8,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <numbers>
 #include <ostream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include "talOS/simulation/mujoco/scripted_shooter_internal.h"
 
 namespace talos::simulation::mujoco {
 
@@ -27,6 +30,12 @@ constexpr std::string_view kNumeric = "_shooter";
 // longest a launch waits after that body's.
 constexpr double kSpacingMarginM = 0.01;
 constexpr double kMaxSpacingWaitS = 0.5;
+// Magnus lift constants for spinning airborne projectiles when air density > 0.
+constexpr double kMagnusSlope = 0.20;
+constexpr double kMagnusMaxCl = 0.35;
+constexpr double kMagnusMinSpeedMps = 0.5;
+constexpr double kMagnusMinSpinRadps = 1.0;
+constexpr double kMinRecoilInertiaKgM2 = 0.05;
 
 // The `index`th group of `stride` entries of a MuJoCo array.
 template <typename T>
@@ -243,179 +252,9 @@ bool MeetsInFlight(const mjModel& m, const mjData& d, int leader_qpos,
   return std::isfinite(dist2) && dist2 < clearance * clearance;
 }
 
-constexpr int kNoOverlap = -2;
-constexpr int kNotFinite = -1;
-
-// Whether the segment from `from` to `from + along` enters geom `geom`, by
-// MuJoCo's ray casts (mj_rayMesh, mj_rayHfield, mju_rayGeom), whose
-// distance is in units of `along`. A plane (a half-space to the capsule
-// query) and an SDF (no public ray cast) are not cast.
-bool SegmentEnters(const mjModel& m, const mjData& d, int geom,
-                   const mjtNum* from, const mjtNum* along) {
-  mjtNum x = -1.0;
-  switch (m.geom_type[geom]) {
-    case mjGEOM_MESH:
-      x = mj_rayMesh(&m, &d, geom, from, along, nullptr);
-      break;
-    case mjGEOM_HFIELD:
-      x = mj_rayHfield(&m, &d, geom, from, along, nullptr);
-      break;
-    case mjGEOM_SPHERE:
-    case mjGEOM_CAPSULE:
-    case mjGEOM_ELLIPSOID:
-    case mjGEOM_CYLINDER:
-    case mjGEOM_BOX:
-      x = mju_rayGeom(At(d.geom_xpos, 3, geom), At(d.geom_xmat, 9, geom),
-                      At(m.geom_size, 3, geom), from, along, m.geom_type[geom],
-                      nullptr);
-      break;
-    default:
-      return false;
-  }
-  return x >= 0.0 && x <= 1.0;
-}
-
-// A segment from `from` to `from + along`; null `from`: none.
-struct Segment {
-  const mjtNum* from{nullptr};
-  const mjtNum* along{nullptr};
-};
-
-// The first geom, in id order, that geom `own` of `body`, posed where
-// d.geom_xpos and d.geom_xmat put it now with bounding radius `own_bound`
-// about `centre`, would overlap (a signed distance below zero,
-// mj_geomDistance), or that `path` would enter (SegmentEnters), among those
-// it collides with by MuJoCo's contype/conaffinity filter that are neither
-// the body's own nor on the robot whose root is `robot_root`; kNoOverlap
-// when none.
-int FirstOverlap(const mjModel& m, mjData& d, int own, int body, int robot_root,
-                 const std::array<mjtNum, 3>& centre, mjtNum own_bound,
-                 Segment path = {}) {
-  const int type = m.geom_contype[own];
-  const int affinity = m.geom_conaffinity[own];
-  for (int other = 0; other < m.ngeom; ++other) {
-    const int other_body = m.geom_bodyid[other];
-    if (other_body == body || m.body_rootid[other_body] == robot_root) {
-      continue;
-    }
-    if ((type & m.geom_conaffinity[other]) == 0 &&
-        (m.geom_contype[other] & affinity) == 0) {
-      continue;
-    }
-    // MuJoCo's own bounding-sphere filter; a plane's bound is 0 (infinite).
-    const mjtNum other_bound = m.geom_rbound[other];
-    if (own_bound > 0.0 && other_bound > 0.0) {
-      const mjtNum* at = At(d.geom_xpos, 3, other);
-      const mjtNum reach = own_bound + other_bound;
-      const mjtNum dx = at[0] - centre[0];
-      const mjtNum dy = at[1] - centre[1];
-      const mjtNum dz = at[2] - centre[2];
-      if (dx * dx + dy * dy + dz * dz > reach * reach) continue;
-    }
-    if (path.from != nullptr &&
-        SegmentEnters(m, d, other, path.from, path.along)) {
-      return other;
-    }
-    if (mj_geomDistance(&m, &d, own, other, 0.0, nullptr) < 0.0) return other;
-  }
-  return kNoOverlap;
-}
-
-// FirstOverlap of the volume geom `own`'s bounding sphere sweeps over
-// `travel` from where d.geom_xpos puts it now: a capsule of the bounding
-// radius whose axis is that path. Exact for a sphere geom, larger
-// than the swept geom for any other. The geom is made that capsule for the
-// queries, in the model (type, size, bounding radius) and the data (pose),
-// and put back bit for bit. The axis is also cast as a ray: MuJoCo's
-// capsule-box distance misses a thin box the axis pierces (deep inside the
-// capsule), and the ray finds every geom the axis enters. kNoOverlap when
-// the geom has no bounding radius or the travel is zero or not finite.
-int SweptOverlap(mjModel& m, mjData& d, int own, int body, int robot_root,
-                 const mjtNum* travel) {
-  const mjtNum radius = m.geom_rbound[own];
-  const mjtNum length = mju_norm3(travel);
-  if (!(radius > 0.0 && std::isfinite(radius)) ||
-      !(length > 0.0 && std::isfinite(length))) {
-    return kNoOverlap;
-  }
-  mjtNum* pose = At(d.geom_xpos, 3, own);
-  mjtNum* frame = At(d.geom_xmat, 9, own);
-  mjtNum* size = At(m.geom_size, 3, own);
-  const int saved_type = m.geom_type[own];
-  const mjtNum saved_bound = m.geom_rbound[own];
-  std::array<mjtNum, 3> saved_pose{};
-  std::array<mjtNum, 9> saved_frame{};
-  std::array<mjtNum, 3> saved_size{};
-  std::copy_n(pose, 3, saved_pose.begin());
-  std::copy_n(frame, 9, saved_frame.begin());
-  std::copy_n(size, 3, saved_size.begin());
-
-  std::array<mjtNum, 3> middle{};
-  for (int k = 0; k < 3; ++k) middle[k] = saved_pose[k] + travel[k] / 2.0;
-  if (!IsFinite(middle.data(), 3)) return kNotFinite;
-  std::array<mjtNum, 4> turn{};
-  mju_quatZ2Vec(turn.data(), travel);  // a capsule's axis is its local z
-  m.geom_type[own] = mjGEOM_CAPSULE;
-  size[0] = radius;
-  size[1] = length / 2.0;
-  m.geom_rbound[own] = radius + length / 2.0;
-  std::copy(middle.begin(), middle.end(), pose);
-  mju_quat2Mat(frame, turn.data());
-  const int overlaps =
-      FirstOverlap(m, d, own, body, robot_root, middle, m.geom_rbound[own],
-                   Segment{saved_pose.data(), travel});
-  m.geom_type[own] = saved_type;
-  m.geom_rbound[own] = saved_bound;
-  std::copy(saved_size.begin(), saved_size.end(), size);
-  std::copy(saved_pose.begin(), saved_pose.end(), pose);
-  std::copy(saved_frame.begin(), saved_frame.end(), frame);
-  return overlaps;
-}
-
-// Whether `body`, its frame's origin moved to `exit` with its orientation
-// kept (as a launch moves it), would overlap a geom it collides with by
-// MuJoCo's contype/conaffinity filter that is neither its own nor on the
-// robot whose root is `robot_root` (a field element, the floor, another
-// body), there or on its first step from there, `travel` (SweptOverlap: a
-// geom thinner than the step is crossed, not met at either end). The
-// robot's own geoms are the model's to keep clear of the exit (README.md
-// "Scripted shooter").
-//
-// mj_geomDistance reads poses from d.geom_xpos and d.geom_xmat, so each of
-// the body's geoms is moved there for its queries and put back bit for bit
-// before returning, as is what SweptOverlap changes; it uses only the
-// arena's stack besides. Nothing else of the world is written, and the next
-// step recomputes every geom's pose from qpos anyway. Called only when a
-// launch is otherwise due, not every step. Returns the geom it would
-// overlap, kNoOverlap when none, or kNotFinite when a pose is not finite.
-int ExitOverlapsWorld(mjModel& m, mjData& d, int robot_root, int body,
-                      const mjtNum* exit, const mjtNum* travel) {
-  if ((m.opt.disableflags & (mjDSBL_CONTACT | mjDSBL_CONSTRAINT)) != 0) {
-    return kNoOverlap;  // nothing would push the body out
-  }
-  const mjtNum* origin = At(d.xpos, 3, body);
-  if (!IsFinite(origin, 3) || !IsFinite(exit, 3)) return kNotFinite;
-  const int first = m.body_geomadr[body];
-  const int count = m.body_geomnum[body];
-  if (first < 0 || count <= 0) return kNoOverlap;
-  for (int own = first; own < first + count && own < m.ngeom; ++own) {
-    if (m.geom_contype[own] == 0 && m.geom_conaffinity[own] == 0) continue;
-    mjtNum* pose = At(d.geom_xpos, 3, own);
-    const std::array<mjtNum, 3> saved = {pose[0], pose[1], pose[2]};
-    std::array<mjtNum, 3> moved{};
-    for (int k = 0; k < 3; ++k) moved[k] = saved[k] + (exit[k] - origin[k]);
-    if (!IsFinite(moved.data(), 3)) return kNotFinite;
-    for (int k = 0; k < 3; ++k) pose[k] = moved[k];
-    int overlaps =
-        FirstOverlap(m, d, own, body, robot_root, moved, m.geom_rbound[own]);
-    if (overlaps == kNoOverlap) {
-      overlaps = SweptOverlap(m, d, own, body, robot_root, travel);
-    }
-    for (int k = 0; k < 3; ++k) pose[k] = saved[k];
-    if (overlaps != kNoOverlap) return overlaps;
-  }
-  return kNoOverlap;
-}
+using internal::ExitOverlapsWorld;
+using internal::kNoOverlap;
+using internal::kNotFinite;
 
 }  // namespace
 
@@ -524,16 +363,110 @@ void ScriptedShooters::Attach(const mjModel& model, mjData& data) {
   }
   bodies_ = std::move(bodies);
   launched_.assign(bodies_.size(), LaunchMark{});
+  magnus_active_.assign(bodies_.size(), 0);
+  last_magnus_force_.assign(bodies_.size(), {0.0, 0.0, 0.0});
   last_.assign(shooters_.size(), Last{});
   holds_.assign(shooters_.size(), Hold{});
   shots_ = 0;
   blocked_exits_ = 0;
 }
 
+void ScriptedShooters::ClearMagnusForces(mjData& data) noexcept {
+  for (std::size_t i = 0; i < bodies_.size(); ++i) {
+    const auto& f = last_magnus_force_[i];
+    if (f[0] == 0.0 && f[1] == 0.0 && f[2] == 0.0) continue;
+    mjtNum* xfrc = At(data.xfrc_applied, 6, bodies_[i].body);
+    xfrc[0] -= f[0];
+    xfrc[1] -= f[1];
+    xfrc[2] -= f[2];
+    last_magnus_force_[i] = {0.0, 0.0, 0.0};
+  }
+}
+
+void ScriptedShooters::Reset(const mjModel& /*model*/, mjData& data,
+                             uint64_t /*seed*/) {
+  ClearMagnusForces(data);
+  std::fill(launched_.begin(), launched_.end(), LaunchMark{});
+  std::fill(magnus_active_.begin(), magnus_active_.end(), 0);
+  std::fill(last_.begin(), last_.end(), Last{});
+  std::fill(holds_.begin(), holds_.end(), Hold{});
+  shots_ = 0;
+  blocked_exits_ = 0;
+}
+
+bool ScriptedShooters::BeforeStep(mjModel& model, mjData& data,
+                                  uint64_t /*step*/,
+                                  const MatchInput& /*input*/) {
+  const double rho = model.opt.density;
+  if (!(rho > 0.0 && std::isfinite(rho))) return true;
+  for (std::size_t i = 0; i < bodies_.size(); ++i) {
+    if (magnus_active_[i] == 0) continue;
+    const Body& body = bodies_[i];
+    if (!(body.radius_m > 0.0)) {
+      magnus_active_[i] = 0;
+      continue;
+    }
+    // If a manipulator overrode a colliding piece's contacts to (0, 0) (i.e.
+    // carried in a hopper), stop applying aerodynamic lift immediately.
+    if (model.body_geomnum[body.body] > 0) {
+      const int g0 = model.body_geomadr[body.body];
+      if (model.geom_contype[g0] != 0 || model.geom_conaffinity[g0] != 0) {
+        const EffectiveGeomContact c = GetEffectiveGeomContact(model, data, g0);
+        if (c.contype == 0 && c.conaffinity == 0) {
+          magnus_active_[i] = 0;
+          continue;
+        }
+      }
+    }
+    const mjtNum* v = data.qvel + body.dof;
+    const mjtNum* w_local = data.qvel + body.dof + 3;
+    const mjtNum* xmat = At(data.xmat, 9, body.body);
+    if (!IsFinite(v, 3) || !IsFinite(w_local, 3) || !IsFinite(xmat, 9)) {
+      magnus_active_[i] = 0;
+      continue;
+    }
+    const double v_norm = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    const std::array<double, 3> w = {
+        xmat[0] * w_local[0] + xmat[1] * w_local[1] + xmat[2] * w_local[2],
+        xmat[3] * w_local[0] + xmat[4] * w_local[1] + xmat[5] * w_local[2],
+        xmat[6] * w_local[0] + xmat[7] * w_local[1] + xmat[8] * w_local[2],
+    };
+    const double w_norm = std::sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
+    if (v_norm < kMagnusMinSpeedMps || w_norm < kMagnusMinSpinRadps) {
+      magnus_active_[i] = 0;
+      continue;
+    }
+    const std::array<double, 3> cross = {
+        w[1] * v[2] - w[2] * v[1],
+        w[2] * v[0] - w[0] * v[2],
+        w[0] * v[1] - w[1] * v[0],
+    };
+    const double cross_norm = std::sqrt(
+        cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]);
+    if (!(cross_norm > 1e-9)) continue;
+    const double spin_ratio = body.radius_m * w_norm / v_norm;
+    const double cl = std::min(kMagnusMaxCl, kMagnusSlope * spin_ratio);
+    const double area = std::numbers::pi * body.radius_m * body.radius_m;
+    const double mag = 0.5 * rho * area * cl * v_norm * v_norm;
+    const double scale = mag / cross_norm;
+    const std::array<double, 3> force = {cross[0] * scale, cross[1] * scale,
+                                         cross[2] * scale};
+    if (!IsFinite(force.data(), 3)) continue;
+    mjtNum* xfrc = At(data.xfrc_applied, 6, body.body);
+    xfrc[0] += force[0];
+    xfrc[1] += force[1];
+    xfrc[2] += force[2];
+    last_magnus_force_[i] = force;
+  }
+  return true;
+}
+
 bool ScriptedShooters::AfterStep(mjModel& model, mjData& data, uint64_t step,
                                  const MatchInput& /*input*/) {
+  ClearMagnusForces(data);
+  const mjModel& const_model = model;
   const bool valid_dt =
-      model.opt.timestep > 0.0 && std::isfinite(model.opt.timestep);
+      const_model.opt.timestep > 0.0 && std::isfinite(const_model.opt.timestep);
   for (std::size_t s = 0; s < shooters_.size(); ++s) {
     const Shooter& shooter = shooters_[s];
     int held_body = -1;
@@ -546,19 +479,20 @@ bool ScriptedShooters::AfterStep(mjModel& model, mjData& data, uint64_t step,
           (launched_[i].launched && launched_[i].step == step)) {
         continue;
       }
-      if (!InsideBox(model, data, shooter.inlet, data.qpos + body.qpos)) {
+      if (!InsideBox(const_model, data, shooter.inlet, data.qpos + body.qpos)) {
         continue;
       }
       int leader = -1;
       if (valid_dt && last_[s].body >= 0 &&
           last_[s].body != static_cast<int>(i) && step >= last_[s].step) {
-        const double since_s =
-            static_cast<double>(step - last_[s].step) * model.opt.timestep;
+        const double since_s = static_cast<double>(step - last_[s].step) *
+                               const_model.opt.timestep;
         if (since_s < kMaxSpacingWaitS) leader = last_[s].body;
       }
       int blocked_geom = kNoOverlap;
-      if (Launch(model, data, shooter, body, leader, blocked_geom)) {
+      if (Launch(const_model, data, shooter, body, leader, blocked_geom)) {
         launched_[i] = LaunchMark{true, step};
+        magnus_active_[i] = 1;
         last_[s] = Last{static_cast<int>(i), step};
         ++shots_;
         launched = true;
@@ -629,7 +563,7 @@ void ScriptedShooters::ReportHolds(const mjModel& model, std::ostream& log) {
   if (wrote) log << std::flush;
 }
 
-bool ScriptedShooters::Launch(mjModel& model, mjData& data,
+bool ScriptedShooters::Launch(const mjModel& model, mjData& data,
                               const Shooter& shooter, const Body& body,
                               int leader, int& blocked_geom) {
   // A flywheel at rest or turning opposite its commanded forward polarity
@@ -744,6 +678,68 @@ bool ScriptedShooters::Launch(mjModel& model, mjData& data,
   mju_rotVecQuat(velocity + 3, spin_world.data(), inverse.data());
 
   data.qvel[shooter.dof] = shooter.direction * speed_after;
+
+  // Newton's 3rd-law launch recoil on a free-root robot chassis: linear
+  // impulse -m * launch_mps * x_axis and angular impulse r x (-J) about the
+  // robot subtree center of mass.
+  const int root = shooter.robot_root;
+  if (root > 0 && root < model.nbody && body.mass_kg > 0.0 &&
+      model.body_jntnum[root] > 0) {
+    const int root_jnt = model.body_jntadr[root];
+    if (root_jnt >= 0 && root_jnt < model.njnt &&
+        model.jnt_type[root_jnt] == mjJNT_FREE) {
+      const int root_dof = model.jnt_dofadr[root_jnt];
+      const double robot_mass = model.body_subtreemass[root];
+      if (root_dof >= 0 && root_dof + 6 <= model.nv && robot_mass > 0.0 &&
+          std::isfinite(robot_mass)) {
+        const std::array<double, 3> impulse = {
+            -body.mass_kg * launch_mps * x_axis[0],
+            -body.mass_kg * launch_mps * x_axis[1],
+            -body.mass_kg * launch_mps * x_axis[2],
+        };
+        data.qvel[root_dof + 0] += impulse[0] / robot_mass;
+        data.qvel[root_dof + 1] += impulse[1] / robot_mass;
+        data.qvel[root_dof + 2] += impulse[2] / robot_mass;
+
+        const mjtNum* com = At(data.subtree_com, 3, root);
+        const mjtNum* xmat = At(data.xmat, 9, root);
+        const mjtNum* ximat = At(data.ximat, 9, root);
+        const mjtNum* inertia = At(model.body_inertia, 3, root);
+        if (IsFinite(com, 3) && IsFinite(xmat, 9) && IsFinite(ximat, 9) &&
+            IsFinite(inertia, 3)) {
+          const std::array<double, 3> r = {exit[0] - com[0], exit[1] - com[1],
+                                           exit[2] - com[2]};
+          const std::array<double, 3> ang_imp_world = {
+              r[1] * impulse[2] - r[2] * impulse[1],
+              r[2] * impulse[0] - r[0] * impulse[2],
+              r[0] * impulse[1] - r[1] * impulse[0],
+          };
+          std::array<double, 3> dw_inert{};
+          for (int k = 0; k < 3; ++k) {
+            const double comp = ximat[k] * ang_imp_world[0] +
+                                ximat[3 + k] * ang_imp_world[1] +
+                                ximat[6 + k] * ang_imp_world[2];
+            const double ik = std::max(static_cast<double>(inertia[k]),
+                                       kMinRecoilInertiaKgM2);
+            dw_inert[k] = comp / ik;
+          }
+          const std::array<double, 3> dw_world = {
+              ximat[0] * dw_inert[0] + ximat[1] * dw_inert[1] +
+                  ximat[2] * dw_inert[2],
+              ximat[3] * dw_inert[0] + ximat[4] * dw_inert[1] +
+                  ximat[5] * dw_inert[2],
+              ximat[6] * dw_inert[0] + ximat[7] * dw_inert[1] +
+                  ximat[8] * dw_inert[2],
+          };
+          for (int k = 0; k < 3; ++k) {
+            data.qvel[root_dof + 3 + k] += xmat[k] * dw_world[0] +
+                                           xmat[3 + k] * dw_world[1] +
+                                           xmat[6 + k] * dw_world[2];
+          }
+        }
+      }
+    }
+  }
   return true;
 }
 

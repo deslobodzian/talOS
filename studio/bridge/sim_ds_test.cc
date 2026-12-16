@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -312,6 +313,60 @@ TEST(SimDsClientTest, PortFileResolutionHandlesStartupAndRestart) {
   fs::remove(port_file);
   fs::create_symlink(real_file, port_file);
   EXPECT_EQ(client.ResolvePort(), 0u);
+}
+
+// REQ-DEV-05: Steady-state 60 Hz POSTs reuse the cached port from `port_file`
+// without re-opening the file on disk while mtime/metadata stay unchanged, and
+// immediately re-read when the file changes or fail closed if replaced by a
+// symlink.
+TEST(SimDsClientTest, PortFileCacheSkipsDiskReadsUntilMetadataChanges) {
+  TempDir dir("portfile_cache");
+  const fs::path port_file = dir.path / "sim_ds_port";
+
+  LoopbackUdpReceiver rx1;
+  LoopbackUdpReceiver rx2;
+  ASSERT_NO_FATAL_FAILURE(rx1.Open());
+  ASSERT_NO_FATAL_FAILURE(rx2.Open());
+
+  WriteBinaryFile(port_file, std::to_string(rx1.port) + "\n");
+  // Backdate mtime past the coarse-mtime settle window so caching engages.
+  fs::last_write_time(
+      port_file, fs::file_time_type::clock::now() - std::chrono::seconds{2});
+
+  SimDsClient client;
+  client.Configure(
+      {.simulation = true, .port = 0, .port_file = port_file.string()});
+  EXPECT_EQ(client.port_file_reads(), 0u);
+
+  for (int i = 0; i < 10; ++i) {
+    const ApiResponse res = client.HandlePostSimDs(
+        R"({"mode":"teleop","enabled":true})", kBaseTimeNs + i * kOneMsNs);
+    ASSERT_EQ(res.status, 200) << res.body;
+    ds::VirtualDsPacket pkt{};
+    ASSERT_TRUE(rx1.RecvPacket(pkt));
+    EXPECT_EQ(pkt.sequence, static_cast<std::uint64_t>(i + 1));
+  }
+  EXPECT_EQ(client.port_file_reads(), 1u);
+
+  // Overwriting port_file updates mtime -> cache invalidates and picks up rx2.
+  WriteBinaryFile(port_file, std::to_string(rx2.port) + "\n");
+  const ApiResponse res_restarted = client.HandlePostSimDs(
+      R"({"mode":"teleop","enabled":true})", kBaseTimeNs + 20 * kOneMsNs);
+  ASSERT_EQ(res_restarted.status, 200) << res_restarted.body;
+  EXPECT_EQ(json::parse(res_restarted.body)["port"].get<std::uint16_t>(),
+            rx2.port);
+  EXPECT_EQ(client.port_file_reads(), 2u);
+  ds::VirtualDsPacket pkt2{};
+  ASSERT_TRUE(rx2.RecvPacket(pkt2));
+  EXPECT_EQ(pkt2.sequence, 11u);
+
+  // Replacing with a symlink fails closed via lstat without reading the target.
+  const fs::path target = dir.path / "target_port";
+  WriteBinaryFile(target, std::to_string(rx1.port) + "\n");
+  fs::remove(port_file);
+  fs::create_symlink(target, port_file);
+  EXPECT_EQ(client.ResolvePort(), 0u);
+  EXPECT_EQ(client.port_file_reads(), 2u);
 }
 
 // REQ-DEV-05, REQ-SAFE-35: Malformed JSON, wrong types, out-of-range axes,

@@ -18,6 +18,7 @@
 #include "talOS/hardware/gateway.h"
 #include "talOS/simulation/mujoco/plant.h"
 #include "talOS/simulation/mujoco/plant_internal.h"
+#include "talOS/simulation/mujoco/world_rules_internal.h"
 
 namespace talos::simulation::mujoco {
 
@@ -79,10 +80,251 @@ const char* WarningName(int warning) {
   }
 }
 
+void LocalToGlobal(const mjData* d, int body, const mjtNum local_pos[3],
+                   const mjtNum local_quat[4], mjtByte sameframe,
+                   mjtNum global_pos[3], mjtNum global_mat[9]) {
+  const mjtNum* bpos = At(d->xpos, 3, body);
+  const mjtNum* bmat = At(d->xmat, 9, body);
+  if (sameframe == mjSAMEFRAME_BODY) {
+    mju_copy3(global_pos, bpos);
+    mju_copy(global_mat, bmat, 9);
+    return;
+  }
+  if (sameframe == mjSAMEFRAME_INERTIA) {
+    mju_copy3(global_pos, At(d->xipos, 3, body));
+    mju_copy(global_mat, At(d->ximat, 9, body), 9);
+    return;
+  }
+  if (sameframe == mjSAMEFRAME_BODYROT) {
+    mju_mulMatVec3(global_pos, bmat, local_pos);
+    mju_addTo3(global_pos, bpos);
+    mju_copy(global_mat, bmat, 9);
+    return;
+  }
+  if (sameframe == mjSAMEFRAME_INERTIAROT) {
+    mju_mulMatVec3(global_pos, bmat, local_pos);
+    mju_addTo3(global_pos, bpos);
+    mju_copy(global_mat, At(d->ximat, 9, body), 9);
+    return;
+  }
+  mju_mulMatVec3(global_pos, bmat, local_pos);
+  mju_addTo3(global_pos, bpos);
+  mjtNum q[4];
+  mju_mulQuat(q, At(d->xquat, 4, body), local_quat);
+  mju_quat2Mat(global_mat, q);
+}
+
+void SyncLeafFreeBodyKinematics(const mjModel* m, mjData* d, int body, int jnt,
+                                int qpos_adr, int dof_adr, int geom_start,
+                                int geom_num) {
+  mjtNum* xpos = At(d->xpos, 3, body);
+  mjtNum* xquat = At(d->xquat, 4, body);
+  mjtNum* xmat = At(d->xmat, 9, body);
+  mju_copy3(xpos, d->qpos + qpos_adr);
+  mju_copy4(xquat, d->qpos + qpos_adr + 3);
+  mju_normalize4(xquat);
+  mju_quat2Mat(xmat, xquat);
+  mju_copy3(At(d->xanchor, 3, jnt), xpos);
+  mju_copy3(At(d->xaxis, 3, jnt), At(m->jnt_axis, 3, jnt));
+
+  mjtNum* xipos = At(d->xipos, 3, body);
+  mjtNum* ximat = At(d->ximat, 9, body);
+  LocalToGlobal(d, body, At(m->body_ipos, 3, body), At(m->body_iquat, 4, body),
+                m->body_sameframe[body], xipos, ximat);
+  mju_copy3(At(d->subtree_com, 3, body), xipos);
+
+  for (int g = geom_start; g < geom_start + geom_num; ++g) {
+    LocalToGlobal(d, body, At(m->geom_pos, 3, g), At(m->geom_quat, 4, g),
+                  m->geom_sameframe[g], At(d->geom_xpos, 3, g),
+                  At(d->geom_xmat, 9, g));
+  }
+
+  mjtNum* cdof = At(d->cdof, 6, dof_adr);
+  mju_zero(cdof, 18);
+  cdof[3] = 1.0;
+  cdof[10] = 1.0;
+  cdof[17] = 1.0;
+  mjtNum offset[3];
+  mju_sub3(offset, xipos, xpos);
+  for (int k = 0; k < 3; ++k) {
+    mjtNum axis[3] = {xmat[k], xmat[3 + k], xmat[6 + k]};
+    mjtNum* row = cdof + 18 + 6 * k;
+    mju_copy3(row, axis);
+    mju_cross(row + 3, axis, offset);
+  }
+
+  const mjtNum* v_lin = d->qvel + dof_adr;
+  const mjtNum* w_body = d->qvel + dof_adr + 3;
+  mjtNum* cvel = At(d->cvel, 6, body);
+  mju_mulMatVec3(cvel, xmat, w_body);
+  mjtNum w_cross_off[3];
+  mju_cross(w_cross_off, cvel, offset);
+  mju_add3(cvel + 3, v_lin, w_cross_off);
+}
+
 }  // namespace
 
 static_assert(mjNWARNING == 7,
               "MujocoPlant::warnings_ holds one count per mjtWarning");
+
+bool MujocoPlant::IsBodyCarried(int body_id) const noexcept {
+  if (body_id <= 0) return false;
+  for (const WorldRules* rule : rules_) {
+    if (rule->IsBodyCarriedByRobot(body_id)) return true;
+  }
+  return false;
+}
+
+void MujocoPlant::ApplyMotorControls(
+    std::span<const hardware::sim::PlantDrive> drives,
+    bool pos_kinematics_fresh) {
+  const mjModel* m = model_.get();
+  mjData* d = data_.get();
+  if (has_tendon_actuator_) {
+    if (!pos_kinematics_fresh) {
+      mj_kinematics(m, d);
+      mj_comPos(m, d);
+    }
+    mj_tendon(m, d);
+    mj_transmission(m, d);
+  }
+  bemf_qfrc_deltas_.clear();
+  for (const Bound& entry : bound_) {
+    const hardware::sim::PlantDrive& drive = drives[entry.motor];
+    const Actuator& actuator = *entry.actuator;
+    double velocity = 0.0;
+    if (actuator.is_joint) {
+      velocity = actuator.joint_gear * d->qvel[actuator.joint_dof];
+    } else {
+      const int out = actuator.output;
+      const int start = d->moment_rowadr[out];
+      for (int k = 0; k < d->moment_rownnz[out]; ++k) {
+        velocity += d->actuator_moment[start + k] *
+                    d->qvel[d->moment_colind[start + k]];
+      }
+    }
+    const double g = entry.gear;
+    const double kt_over_r =
+        entry.torque_constant_nm_per_a / entry.resistance_ohm;
+    const double bemf_damping =
+        drive.back_emf ? g * g * kt_over_r * entry.back_emf_v_per_radps : 0.0;
+    const double raw_force =
+        g * kt_over_r * drive.volts - bemf_damping * velocity;
+    const double low = g * drive.min_torque_nm;
+    const double high = g * drive.max_torque_nm;
+    const bool clamped = (raw_force <= low) || (raw_force >= high);
+    const double applied_force = std::clamp(raw_force, low, high);
+
+    // Main actuator carries the exact clamped net force (so d->actuator_force
+    // reports the exact torque applied by the motor). When unclamped with
+    // back-EMF enabled, the unnamed companion affine actuator injects the
+    // implicit velocity derivative -bemf_damping into MuJoCo's qDeriv, while
+    // +bemf_damping * velocity is temporarily added to d->qfrc_applied to
+    // cancel the companion's static velocity term without touching mjModel.
+    d->ctrl[actuator.ctrl] = applied_force;
+    if (!clamped && bemf_damping > 0.0) {
+      d->ctrl[actuator.bemf_ctrl] = bemf_damping;
+      const double comp = bemf_damping * velocity;
+      if (comp != 0.0) {
+        if (actuator.is_joint) {
+          const double delta = comp * actuator.joint_gear;
+          d->qfrc_applied[actuator.joint_dof] += delta;
+          bemf_qfrc_deltas_.emplace_back(actuator.joint_dof, delta);
+        } else {
+          const int out = actuator.output;
+          const int start = d->moment_rowadr[out];
+          for (int k = 0; k < d->moment_rownnz[out]; ++k) {
+            const int dof = d->moment_colind[start + k];
+            const double delta = comp * d->actuator_moment[start + k];
+            d->qfrc_applied[dof] += delta;
+            bemf_qfrc_deltas_.emplace_back(dof, delta);
+          }
+        }
+      }
+    } else {
+      d->ctrl[actuator.bemf_ctrl] = 0.0;
+    }
+  }
+}
+
+void MujocoPlant::ClearMotorQfrcDeltas() {
+  mjData* d = data_.get();
+  for (const auto& [dof, delta] : bemf_qfrc_deltas_) {
+    d->qfrc_applied[dof] -= delta;
+  }
+  bemf_qfrc_deltas_.clear();
+}
+
+bool MujocoPlant::SyncChangedLeafFreeBodies(bool& non_leaf_qpos_changed,
+                                            bool& non_leaf_qvel_changed) {
+  const mjModel* m = model_.get();
+  mjData* d = data_.get();
+  non_leaf_qpos_changed = false;
+  non_leaf_qvel_changed = false;
+  const std::size_t qpos_bytes =
+      m->nq > 0 ? static_cast<std::size_t>(m->nq) * sizeof(mjtNum) : 0;
+  const std::size_t qvel_bytes =
+      m->nv > 0 ? static_cast<std::size_t>(m->nv) * sizeof(mjtNum) : 0;
+  const bool any_qpos = qpos_bytes > 0 && std::memcmp(qpos_snapshot_.data(),
+                                                      d->qpos, qpos_bytes) != 0;
+  const bool any_qvel = qvel_bytes > 0 && std::memcmp(qvel_snapshot_.data(),
+                                                      d->qvel, qvel_bytes) != 0;
+  if (!any_qpos && !any_qvel) return true;
+
+  const bool sleep_enabled = (m->opt.enableflags & mjENBL_SLEEP) != 0;
+  bool any_leaf_dirty = false;
+  if (any_qpos) {
+    for (int i = 0; i < m->nq; ++i) {
+      if (d->qpos[i] == qpos_snapshot_[static_cast<std::size_t>(i)]) continue;
+      const int leaf = qpos_to_leaf_[static_cast<std::size_t>(i)];
+      if (leaf < 0) {
+        non_leaf_qpos_changed = true;
+      } else {
+        const LeafFreeBody& fb =
+            leaf_free_bodies_[static_cast<std::size_t>(leaf)];
+        if (sleep_enabled && d->body_awake[fb.body] == mjS_ASLEEP) {
+          non_leaf_qpos_changed = true;
+        } else {
+          leaf_dirty_[static_cast<std::size_t>(leaf)] = 1;
+          any_leaf_dirty = true;
+        }
+      }
+    }
+  }
+  if (any_qvel) {
+    for (int i = 0; i < m->nv; ++i) {
+      if (d->qvel[i] == qvel_snapshot_[static_cast<std::size_t>(i)]) continue;
+      const int leaf = dof_to_leaf_[static_cast<std::size_t>(i)];
+      if (leaf < 0) {
+        non_leaf_qvel_changed = true;
+      } else {
+        const LeafFreeBody& fb =
+            leaf_free_bodies_[static_cast<std::size_t>(leaf)];
+        if (sleep_enabled && d->body_awake[fb.body] == mjS_ASLEEP) {
+          non_leaf_qpos_changed = true;
+          non_leaf_qvel_changed = true;
+        } else {
+          leaf_dirty_[static_cast<std::size_t>(leaf)] = 1;
+          any_leaf_dirty = true;
+        }
+      }
+    }
+  }
+  if (non_leaf_qpos_changed) {
+    if (any_leaf_dirty) std::fill(leaf_dirty_.begin(), leaf_dirty_.end(), 0);
+    return false;
+  }
+  if (any_leaf_dirty) {
+    for (std::size_t i = 0; i < leaf_free_bodies_.size(); ++i) {
+      if (leaf_dirty_[i] == 0) continue;
+      leaf_dirty_[i] = 0;
+      const LeafFreeBody& fb = leaf_free_bodies_[i];
+      SyncLeafFreeBodyKinematics(m, d, fb.body, fb.jnt, fb.qpos, fb.dof,
+                                 fb.geom_start, fb.geom_num);
+    }
+  }
+  return true;
+}
 
 bool MujocoPlant::Step(int steps,
                        std::span<const hardware::sim::PlantDrive> drives) {
@@ -101,7 +343,7 @@ bool MujocoPlant::Step(int steps,
     return false;
   }
 
-  // Validate every bound motor's drive before writing into mjModel/mjData.
+  // Validate every bound motor's drive before writing into mjData.
   // -inf/+inf are the open torque limits; NaN, inverted bounds, min = +inf,
   // max = -inf, and any non-finite voltage are refused.
   for (const Bound& entry : bound_) {
@@ -125,28 +367,7 @@ bool MujocoPlant::Step(int steps,
   }
   if (steps == 0) return true;
 
-  // A: the torque law of PlantDrive, in mechanism units (actuator length is
-  // mechanism radians, so rotor speed is G times its velocity):
-  //   force = G·k_t/R·volts − G²·k_t·k_e/R·v, clamped to G·[min, max],
-  // with the passive G²·b_m·v compiled into the actuator's damping.
-  for (const Bound& entry : bound_) {
-    const hardware::sim::PlantDrive& drive = drives[entry.motor];
-    const Actuator& actuator = *entry.actuator;
-    const double g = entry.gear;
-    const double kt_over_r =
-        entry.torque_constant_nm_per_a / entry.resistance_ohm;
-    d->ctrl[actuator.ctrl] = drive.volts;
-    mjtNum* gain = At(m->actuator_gainprm, mjNGAIN, actuator.id);
-    mjtNum* bias = At(m->actuator_biasprm, mjNBIAS, actuator.id);
-    gain[0] = g * kt_over_r;
-    bias[0] = 0.0;
-    bias[1] = 0.0;
-    bias[2] =
-        drive.back_emf ? -g * g * kt_over_r * entry.back_emf_v_per_radps : 0.0;
-    mjtNum* range = At(m->actuator_forcerange, 2, actuator.id);
-    range[0] = g * drive.min_torque_nm;
-    range[1] = g * drive.max_torque_nm;
-  }
+  internal::ScopedContactFilter filter_guard(contact_filter_.get(), d);
 
   static_assert(std::is_same_v<mjtNum, double>,
                 "qpos_snapshot_/qvel_snapshot_ must match mjtNum layout");
@@ -157,11 +378,16 @@ bool MujocoPlant::Step(int steps,
   const std::size_t qvel_bytes =
       m->nv > 0 ? static_cast<std::size_t>(m->nv) * sizeof(mjtNum) : 0;
   for (int step = 0; step < steps; ++step) {
+    bool before_mutated_qpos = false;
     if (!rules_.empty()) {
       if (!step_kinematics_fresh_) {
         mj_kinematics(m, d);
         mj_comPos(m, d);
         mj_comVel(m, d);
+        step_kinematics_fresh_ = true;
+      }
+      if (has_tendon_actuator_ && qpos_bytes > 0) {
+        std::memcpy(qpos_snapshot_.data(), d->qpos, qpos_bytes);
       }
       try {
         ScopedHook guard(in_hook_);
@@ -179,6 +405,10 @@ bool MujocoPlant::Step(int steps,
         Fail("a world rule threw something that is not a std::exception");
         return false;
       }
+      if (has_tendon_actuator_ && qpos_bytes > 0) {
+        before_mutated_qpos =
+            std::memcmp(qpos_snapshot_.data(), d->qpos, qpos_bytes) != 0;
+      }
       mj_checkPos(m, d);
       mj_checkVel(m, d);
       for (const int warning : kFatalWarnings) {
@@ -188,8 +418,19 @@ bool MujocoPlant::Step(int steps,
         }
       }
     }
-    mj_step(m, d);
+    ApplyMotorControls(drives, step_kinematics_fresh_ && !before_mutated_qpos);
+    std::array<char, 512> engine_err{};
+    const bool stepped_ok =
+        internal::RunGuardedMjStep(m, d, engine_err.data(), engine_err.size());
+    ClearMotorQfrcDeltas();
     step_kinematics_fresh_ = false;
+    if (!stepped_ok) {
+      std::snprintf(failure_.data(), failure_.size(),
+                    "mujoco plant: %s at plant time %.4f s", engine_err.data(),
+                    d->time);
+      failed_ = true;
+      return false;
+    }
     ++steps_;
     for (const int warning : kFatalWarnings) {
       if (d->warning[warning].number != warnings_[warning]) {
@@ -239,16 +480,35 @@ bool MujocoPlant::Step(int steps,
         return false;
       }
     }
-    const bool qpos_changed =
-        qpos_bytes > 0 &&
-        std::memcmp(qpos_snapshot_.data(), d->qpos, qpos_bytes) != 0;
-    const bool qvel_changed =
-        qvel_bytes > 0 &&
-        std::memcmp(qvel_snapshot_.data(), d->qvel, qvel_bytes) != 0;
-    step_kinematics_fresh_ = !qpos_changed && !qvel_changed;
-    if (is_last_step) {
-      pos_kinematics_fresh = !qpos_changed;
-      vel_kinematics_fresh = step_kinematics_fresh_;
+    // When rules only wrote leaf top-level free bodies (e.g. carried hopper
+    // pieces or launched/parked game pieces), update ONLY those bodies'
+    // kinematics in O(k) instead of re-running full-world mj_kinematics.
+    bool non_leaf_qpos = false;
+    bool non_leaf_qvel = false;
+    const bool pos_ok = SyncChangedLeafFreeBodies(non_leaf_qpos, non_leaf_qvel);
+    if (pos_ok && !non_leaf_qvel) {
+      step_kinematics_fresh_ = true;
+      if (is_last_step) {
+        pos_kinematics_fresh = true;
+        vel_kinematics_fresh = true;
+      }
+    } else if (pos_ok) {
+      // Only non-leaf qvel changed (e.g. flywheel debit): positions stay fresh
+      // and only mj_comVel is needed if another substep follows or on Refresh.
+      step_kinematics_fresh_ = false;
+      if (!is_last_step) {
+        mj_comVel(m, d);
+        step_kinematics_fresh_ = true;
+      } else {
+        pos_kinematics_fresh = true;
+        vel_kinematics_fresh = false;
+      }
+    } else {
+      step_kinematics_fresh_ = false;
+      if (is_last_step) {
+        pos_kinematics_fresh = false;
+        vel_kinematics_fresh = false;
+      }
     }
   }
   Refresh(pos_kinematics_fresh, vel_kinematics_fresh);
@@ -363,6 +623,7 @@ void MujocoPlant::AddRules(WorldRules& rules) {
   }
   mjModel* m = model_.get();
   mjData* d = data_.get();
+  internal::ScopedContactFilter filter_guard(contact_filter_.get(), d);
   {
     ScopedHook guard(in_hook_);
     rules.Attach(*m, *d);
@@ -370,7 +631,14 @@ void MujocoPlant::AddRules(WorldRules& rules) {
   // What Attach placed is the world every reader and the next Attach see,
   // checked as mj_step checks it, so a bad placement is refused here, naming
   // the warning, not blamed on the first Step.
-  mj_forward(m, d);
+  std::array<char, 512> engine_err{};
+  if (!internal::RunGuardedMjForward(m, d, engine_err.data(),
+                                     engine_err.size())) {
+    Fail(engine_err.data());
+    throw std::invalid_argument(
+        "a world rule's Attach caused a MuJoCo engine error: " +
+        std::string(failure()));
+  }
   mj_checkPos(m, d);
   mj_checkVel(m, d);
   mj_checkAcc(m, d);
@@ -385,6 +653,81 @@ void MujocoPlant::AddRules(WorldRules& rules) {
   Refresh();
   step_kinematics_fresh_ = true;
   rules_.push_back(&rules);
+}
+
+bool MujocoPlant::Reset(uint64_t seed) {
+  if (in_hook_) {
+    Fail("reentrant Reset from a world rule");
+    return false;
+  }
+  const mjModel* m = model_.get();
+  mjData* d = data_.get();
+  failed_ = false;
+  failure_[0] = '\0';
+  steps_ = 0;
+  overspeed_excursions_ = 0;
+  std::fill(overspeed_.begin(), overspeed_.end(), false);
+  step_kinematics_fresh_ = false;
+  match_input_ = MatchInput{};
+  bemf_qfrc_deltas_.clear();
+
+  contact_filter_->Reset(*m);
+  mj_resetData(m, d);
+
+  internal::ScopedContactFilter filter_guard(contact_filter_.get(), d);
+  std::array<char, 512> engine_err{};
+  if (!internal::RunGuardedMjForward(m, d, engine_err.data(),
+                                     engine_err.size())) {
+    std::snprintf(failure_.data(), failure_.size(),
+                  "mujoco plant: Reset mj_forward failed: %s",
+                  engine_err.data());
+    failed_ = true;
+    return false;
+  }
+  for (std::size_t w = 0; w < warnings_.size(); ++w) {
+    warnings_[w] = d->warning[w].number;
+  }
+  if (!rules_.empty()) {
+    try {
+      ScopedHook guard(in_hook_);
+      for (WorldRules* rule : rules_) {
+        rule->Reset(*m, *d, seed);
+      }
+    } catch (const std::exception& error) {
+      Fail(error.what());
+      return false;
+    } catch (...) {
+      Fail("a world rule's Reset threw something that is not a std::exception");
+      return false;
+    }
+    if (!internal::RunGuardedMjForward(m, d, engine_err.data(),
+                                       engine_err.size())) {
+      std::snprintf(failure_.data(), failure_.size(),
+                    "mujoco plant: Reset post-rule mj_forward failed: %s",
+                    engine_err.data());
+      failed_ = true;
+      return false;
+    }
+    mj_checkPos(m, d);
+    mj_checkVel(m, d);
+    mj_checkAcc(m, d);
+    for (const int warning : kFatalWarnings) {
+      if (d->warning[warning].number != warnings_[warning]) {
+        Fail(warning, d->warning[warning].lastinfo);
+        return false;
+      }
+    }
+  }
+  raw_yaw_rad_ = Yaw(At(d->xquat, 4, root_body_));
+  chassis_.yaw_rad =
+      start_yaw_rad_ + std::remainder(raw_yaw_rad_ - start_yaw_rad_, kTwoPi);
+  Refresh();
+  step_kinematics_fresh_ = true;
+  for (std::size_t b = 0; b < bound_.size(); ++b) {
+    overspeed_[b] = std::fabs(rotors_[bound_[b].motor].velocity_rps) >
+                    hardware::Gateway::kMaxRotorRps;
+  }
+  return true;
 }
 
 void MujocoPlant::SetMatchInput(const MatchInput& input) {

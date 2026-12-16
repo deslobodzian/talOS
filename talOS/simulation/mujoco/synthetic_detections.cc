@@ -326,9 +326,9 @@ void GenerateCameraDetections(
           d->site_xpos + static_cast<std::ptrdiff_t>(3) * target.site_id;
     } else {
       if (target.body_id <= 0 || target.body_id >= m->nbody) continue;
-      if (target.kind == SyntheticTarget::Kind::kPiece && game != nullptr &&
-          !game->InPlay(target.body_id)) {
-        continue;
+      if (target.kind == SyntheticTarget::Kind::kPiece) {
+        if (game != nullptr && !game->InPlay(target.body_id)) continue;
+        if (plant.IsBodyCarried(target.body_id)) continue;
       }
       target_pos = d->xpos + static_cast<std::ptrdiff_t>(3) * target.body_id;
     }

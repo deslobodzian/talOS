@@ -329,9 +329,10 @@ constexpr std::string_view kWelded = R"(<mujoco><worldbody>
     <geom type="box" size="0.1 0.1 0.5" contype="4" conaffinity="21"/>
   </body></worldbody></mujoco>)";
 
-// REQ-DEV-43: Configure refuses a field /sim/telemetry/pieces cannot carry,
-// naming the count, or the two bodies of different radii. 640 is accepted.
-TEST(MujocoGatewayPieces, RefusesMoreThan640OrTwoRadii) {
+// REQ-DEV-43: Configure refuses >640 pieces (the wire capacity), accepts 640,
+// and supports heterogeneous multi-piece fields (e.g. 2025 Reefscape Coral
+// cylinders + Algae spheres) with exact per-piece metadata.
+TEST(MujocoGatewayPieces, RefusesMoreThan640AndAcceptsHeterogeneousPieces) {
   try {
     Assembly a(WriteConfig("pieces_641", kWelded,
                            SphereField("balls_641", 641, 0.05), ""),
@@ -341,15 +342,32 @@ TEST(MujocoGatewayPieces, RefusesMoreThan640OrTwoRadii) {
     EXPECT_NE(std::string(e.what()).find("641 game pieces"), std::string::npos)
         << e.what();
   }
-  try {
-    Assembly a(WriteConfig("pieces_two_radii", kWelded,
-                           SphereField("balls_two_radii", 3, 0.06), ""),
-               &MakeArenaRules, {});
-    FAIL() << "two radii accepted";
-  } catch (const std::invalid_argument& e) {
-    EXPECT_NE(std::string(e.what()).find("ball_0 and ball_2"),
-              std::string::npos)
-        << e.what();
+  // Heterogeneous field: Coral cylinder (r=0.057, h=0.15) + Algae sphere
+  // (r=0.206) loads cleanly without throwing, recording distinct per-piece
+  // bounding radii and shape classes.
+  {
+    const std::filesystem::path hetero_path =
+        std::filesystem::path(::testing::TempDir()) / "reefscape_hetero.xml";
+    std::ofstream file(hetero_path);
+    file << R"(<mujoco><worldbody>
+      <body name="coral_0" pos="2 2 0.2"><freejoint/>
+        <geom type="cylinder" size="0.057 0.15" mass="0.3"/></body>
+      <body name="algae_0" pos="3 2 0.25"><freejoint/>
+        <geom type="sphere" size="0.206" mass="0.68"/></body>
+      <body name="coral_1" pos="4 2 0.2"><freejoint/>
+        <geom type="cylinder" size="0.057 0.15" mass="0.3"/></body>
+    </worldbody></mujoco>)";
+    file.close();
+    Assembly a(WriteConfig("pieces_hetero", kWelded, hetero_path.string(), ""),
+               {}, {.start_x_m = 0.0, .start_y_m = 0.0});
+    a.Tick(0, Assembly::kStartUs);
+    EXPECT_EQ(a.extension.game_pieces().pieces_count(), 3u);
+    const auto meta = a.extension.piece_metadata();
+    ASSERT_EQ(meta.size(), 3u);
+    EXPECT_NEAR(meta[0].radius_m, std::hypot(0.057, 0.15), 1e-3F);
+    EXPECT_NEAR(meta[1].radius_m, 0.206F, 1e-4F);
+    EXPECT_EQ(meta[0].class_id, meta[2].class_id);
+    EXPECT_NE(meta[0].class_id, meta[1].class_id);
   }
   // 640 pass the pieces' checks: what refuses them is ArenaRules, which this
   // model does not meet.

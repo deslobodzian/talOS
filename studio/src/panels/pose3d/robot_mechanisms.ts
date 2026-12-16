@@ -11,7 +11,8 @@ import * as THREE from 'three';
 import {
   AdaptiveCadence,
   CADENCE_DEFAULT_INTERVAL_S,
-  LIVE_MAX_FRAME_DT_S
+  LIVE_MAX_FRAME_DT_S,
+  shortestAngleDelta
 } from './live_interpolator';
 
 export type MechanismJointType = 'slide'|'hinge';
@@ -38,9 +39,11 @@ export type MechanismBinding = {
   currentValue: number;
   startValue: number;
   targetValue: number;
+  deltaValue: number;
   velocityRps: number;
   hasValue: boolean;
   livePosActive: boolean;
+  absentSinceSec: number|null;
 };
 
 export type MechanismRig = {
@@ -62,6 +65,35 @@ export const NS_PER_SEC = 1e9;
 // Matches `advanceWheelSpins` so timeline seeks/jumps never spin uncontrollably.
 export const MAX_INTEGRATION_DT_S = 0.25;
 export const MECHANISM_SPIN_EPSILON_RPS = 1e-3;
+// Hold-last-value grace window before resetting a joint to rest pose on a
+// transient absent channel during live streaming.
+export const MECHANISM_ABSENT_GRACE_SEC = 0.25;
+
+const SWERVE_WHEEL_CHANNEL_RE =
+    /(?:^|\/)(?:sim\/state\/wheels\/|(?:drivetrain\/.*)?module\d+\/(?:angle_rad|steer_rad|distance_m|velocity_mps|wheel_speed_rps))/i;
+const SWERVE_WHEEL_NAME_RE =
+    /(?:^|[_-])(?:steer|swerve)(?:$|[_-])|(?:front|back|rear|fl|fr|bl|br)[_-](?:left|right)?[_-]?(?:wheel|drive|steer)/i;
+
+// Returns true when a loaded robot GLB carries articulated swerve wheel/steer
+// joint bindings so Studio can suppress duplicate procedural tire/spoke meshes.
+export function hasArticulatedWheelBindings(rig: MechanismRig|null): boolean {
+  if (!rig) return false;
+  for (const {spec} of rig.bindings) {
+    if (SWERVE_WHEEL_CHANNEL_RE.test(spec.channel) ||
+        SWERVE_WHEEL_NAME_RE.test(spec.name)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Continuous/unbounded (or full-circle) `position_rad` hinge joints wrap across
+// +-pi and must interpolate along the shortest angular arc.
+function shouldWrapAngleInterpolation(spec: TalosJointSpec): boolean {
+  if (spec.mode !== 'position_rad') return false;
+  if (!spec.range) return true;
+  return (spec.range[1] - spec.range[0]) >= TWO_PI_RAD - 1e-3;
+}
 
 const MIN_AXIS_NORM = 1e-12;
 const DEFAULT_JOINT_SCALE = 1;
@@ -177,9 +209,11 @@ export function bindRobotMechanisms(root: THREE.Object3D): MechanismRig {
       currentValue: 0,
       startValue: 0,
       targetValue: 0,
+      deltaValue: 0,
       velocityRps: 0,
       hasValue: false,
-      livePosActive: false
+      livePosActive: false,
+      absentSinceSec: null
     });
   });
   return {
@@ -199,9 +233,11 @@ function resetBinding(binding: MechanismBinding): void {
   binding.currentValue = 0;
   binding.startValue = 0;
   binding.targetValue = 0;
+  binding.deltaValue = 0;
   binding.velocityRps = 0;
   binding.hasValue = false;
   binding.livePosActive = false;
+  binding.absentSinceSec = null;
 }
 
 // Restores every bound joint node to its captured rest pose and clears
@@ -324,6 +360,7 @@ export function updateRobotMechanisms(
     active++;
     binding.hasValue = true;
     binding.livePosActive = false;
+    binding.absentSinceSec = null;
     if (binding.spec.mode === 'velocity_rps') {
       binding.velocityRps = 0;
       binding.spinAngleRad = wrapAngleRad(
@@ -332,6 +369,7 @@ export function updateRobotMechanisms(
       const target = positionTargetScalar(binding.spec, value);
       binding.startValue = target;
       binding.targetValue = target;
+      binding.deltaValue = 0;
       binding.currentValue = target;
     }
     applyBindingTransform(binding);
@@ -342,15 +380,19 @@ export function updateRobotMechanisms(
 // Sets live interpolation targets for position joints (`position_m`,
 // `position_rad`, `position_rot`) and live spin velocities for `velocity_rps`
 // joints. When `smooth` is false (paused/replay/recorded), snaps immediately
-// via `updateRobotMechanisms` and returns false.
+// via `updateRobotMechanisms` and returns false. In live smooth mode, absent
+// channels hold their last pose for `absentGraceSec` (250 ms) instead of
+// snapping to zero on a single-tick dropout, and wrapping `position_rad`
+// joints interpolate along the shortest angular arc.
 export function setRobotMechanismTargets(
     rig: MechanismRig,
     channels: Readonly<Record<string, number>>|null|undefined,
     timestampNs: string|null|undefined,
     enabled: boolean,
     nowSec: number,
-    smooth: boolean): boolean {
-  if (!enabled || !channels) {
+    smooth: boolean,
+    absentGraceSec = MECHANISM_ABSENT_GRACE_SEC): boolean {
+  if (!enabled) {
     resetRobotMechanisms(rig);
     return false;
   }
@@ -373,11 +415,30 @@ export function setRobotMechanismTargets(
 
   let anyActive = false;
   for (const binding of rig.bindings) {
-    const value = ownFiniteNumber(channels, binding.spec.channel);
-    if (value === null) {
+    const hasChannel = Boolean(
+        channels && Object.prototype.hasOwnProperty.call(channels, binding.spec.channel));
+    if (!hasChannel) {
+      if (binding.hasValue && absentGraceSec > 0 && Number.isFinite(nowSec)) {
+        if (binding.absentSinceSec === null) binding.absentSinceSec = nowSec;
+        if (nowSec - binding.absentSinceSec < absentGraceSec) {
+          binding.livePosActive = false;
+          if (binding.spec.mode === 'velocity_rps' && isLiveVelocityActive(binding)) {
+            anyActive = true;
+          }
+          continue;
+        }
+      }
       resetBinding(binding);
       continue;
     }
+
+    const value = channels![binding.spec.channel];
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      resetBinding(binding);
+      continue;
+    }
+    binding.absentSinceSec = null;
+
     if (binding.spec.mode === 'velocity_rps') {
       binding.velocityRps = value;
       binding.hasValue = true;
@@ -385,10 +446,17 @@ export function setRobotMechanismTargets(
       applyBindingTransform(binding);
       if (isLiveVelocityActive(binding)) anyActive = true;
     } else {
-      const target = positionTargetScalar(binding.spec, value);
-      if (!binding.hasValue || Math.abs(target - binding.currentValue) <= LIVE_POS_EPSILON) {
+      const rawTarget = positionTargetScalar(binding.spec, value);
+      const wrap = shouldWrapAngleInterpolation(binding.spec);
+      const target = wrap ? wrapAngleRad(rawTarget) : rawTarget;
+      const delta = !binding.hasValue ?
+          0 :
+          (wrap ? shortestAngleDelta(binding.currentValue, target) :
+                  target - binding.currentValue);
+      if (!binding.hasValue || Math.abs(delta) <= LIVE_POS_EPSILON) {
         binding.startValue = target;
         binding.targetValue = target;
+        binding.deltaValue = 0;
         binding.currentValue = target;
         binding.hasValue = true;
         binding.livePosActive = false;
@@ -396,6 +464,7 @@ export function setRobotMechanismTargets(
       } else {
         binding.startValue = binding.currentValue;
         binding.targetValue = target;
+        binding.deltaValue = delta;
         binding.livePosActive = true;
         anyActive = true;
       }
@@ -433,8 +502,10 @@ export function stepRobotMechanisms(rig: MechanismRig, dtSec: number): boolean {
         binding.currentValue = binding.targetValue;
         binding.livePosActive = false;
       } else {
-        binding.currentValue =
-            binding.startValue + (binding.targetValue - binding.startValue) * alpha;
+        const nextVal = binding.startValue + binding.deltaValue * alpha;
+        binding.currentValue = shouldWrapAngleInterpolation(binding.spec) ?
+            wrapAngleRad(nextVal) :
+            nextVal;
         anyStillActive = true;
       }
       applyBindingTransform(binding);

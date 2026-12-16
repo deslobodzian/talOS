@@ -13,6 +13,10 @@ import {
   type WheelContactsState
 } from '../../data/sim_scene';
 
+// Hold-last-value grace window before snapping swerve modules to neutral on
+// transient absent `/sim/state/wheels` telemetry during live streaming.
+export const SWERVE_ABSENT_GRACE_SEC = 0.25;
+
 // Fallback swerve geometry when `/sim/scene.json` is absent or omits `robot`.
 export const DEFAULT_ROBOT_GEOM: SimSceneRobot = {
   frame_m: [0.6858, 0.6858, 0.12],
@@ -62,6 +66,30 @@ export function normalForceBarColor(forceN: number): string {
   if (!Number.isFinite(forceN) || forceN < 5) return '#ff778b';
   if (forceN > 240) return '#f2b84b';
   return '#48e1cf';
+}
+
+type RobotBodyMaterials = {
+  bumperMat: THREE.MeshStandardMaterial;
+  bumperEdgeMat: THREE.LineBasicMaterial;
+  frameMat: THREE.MeshStandardMaterial;
+  markerMat: THREE.MeshStandardMaterial;
+};
+
+// Updates procedural chassis body material colors/opacities in place when
+// staleness toggles, avoiding full geometry/material disposal and rebuilds.
+export function updateRobotBodyStale(root: THREE.Group, stale: boolean): boolean {
+  const mats = root.userData.bodyMats as RobotBodyMaterials|undefined;
+  if (!mats || root.userData.stale === stale) return false;
+  mats.bumperMat.color.set(stale ? '#5d7485' : '#1f5a6d');
+  mats.bumperMat.opacity = stale ? 0.30 : 0.78;
+  mats.bumperEdgeMat.color.set(stale ? '#8497aa' : '#48e1cf');
+  mats.bumperEdgeMat.opacity = stale ? 0.42 : 0.90;
+  mats.frameMat.color.set(stale ? '#6b7f8f' : '#26394a');
+  mats.frameMat.opacity = stale ? 0.32 : 0.82;
+  mats.markerMat.color.set(stale ? '#8fa3b5' : '#48e1cf');
+  mats.markerMat.opacity = stale ? 0.45 : 1;
+  root.userData.stale = stale;
+  return true;
 }
 
 // Builds the static structural body of the robot (open-corner perimeter bumper
@@ -146,7 +174,29 @@ export function buildRobotBodyGroup(robot: SimSceneRobot, stale: boolean): THREE
   marker.position.set(deckX * 0.25, 0, frameZ + deckZ * 0.5 + 0.04);
   root.add(marker);
 
+  root.userData.bodyMats = {bumperMat, bumperEdgeMat, frameMat, markerMat} satisfies RobotBodyMaterials;
+  root.userData.stale = stale;
   return root;
+}
+
+type PoseGhostMaterials = {
+  fillMat: THREE.MeshBasicMaterial;
+  wireMat: THREE.LineBasicMaterial;
+  arrowMat: THREE.LineBasicMaterial;
+};
+
+// Updates ghost wireframe color/name in place when switching between estimate
+// and truth without disposing and recreating geometry.
+export function updatePoseGhostKind(root: THREE.Group, kind: GhostKind): boolean {
+  const mats = root.userData.ghostMats as PoseGhostMaterials|undefined;
+  if (!mats || root.userData.kind === kind) return false;
+  const color = kind === 'estimate' ? '#7aa2ff' : '#ffbd69';
+  root.name = `pose-ghost-${kind}`;
+  mats.fillMat.color.set(color);
+  mats.wireMat.color.set(color);
+  mats.arrowMat.color.set(color);
+  root.userData.kind = kind;
+  return true;
 }
 
 // Builds a translucent wireframe ghost for comparing 2D estimated pose against
@@ -192,6 +242,8 @@ export function buildPoseGhostGroup(robot: SimSceneRobot, kind: GhostKind): THRE
   const arrowMat = new THREE.LineBasicMaterial({color, transparent: true, opacity: 0.9});
   root.add(new THREE.LineSegments(arrowGeo, arrowMat));
 
+  root.userData.ghostMats = {fillMat, wireMat, arrowMat} satisfies PoseGhostMaterials;
+  root.userData.kind = kind;
   return root;
 }
 
@@ -210,13 +262,23 @@ type SwerveModuleHandles = {
   barBaseZ: number;
 };
 
+export type SwerveModulesBuildOptions = {
+  // When false (a loaded robot GLB renders its own articulated swerve wheels),
+  // hide the procedural tire/spoke/hub meshes to prevent double-rendering and
+  // Z-fighting while keeping optional vertical normal-force bars intact.
+  showWheelMeshes?: boolean;
+};
+
 // Allocates the articulated swerve module pods (steer pivot + rolling wheel
 // cylinder + high-contrast spoke + upright normal-force load bar) ONCE per
 // robot geometry; call `updateSwerveModulesGroup` on telemetry updates for
 // zero per-frame allocation, and dispose via `disposeFieldModel`.
-export function buildSwerveModulesGroup(robot: SimSceneRobot): THREE.Group {
+export function buildSwerveModulesGroup(
+    robot: SimSceneRobot,
+    options?: SwerveModulesBuildOptions): THREE.Group {
   const root = new THREE.Group();
   root.name = 'swerve-modules';
+  const showWheelMeshes = options?.showWheelMeshes ?? true;
 
   const r = robot.wheel_radius_m;
   const w = robot.wheel_width_m;
@@ -240,6 +302,7 @@ export function buildSwerveModulesGroup(robot: SimSceneRobot): THREE.Group {
     // Steer pivot rotates around local +Z by steer_rad (CCW+).
     const steerPivot = new THREE.Group();
     steerPivot.name = `steer-${mod.name}`;
+    steerPivot.visible = showWheelMeshes;
 
     const hubMat = new THREE.MeshStandardMaterial({
       color: '#93aec2',
@@ -299,22 +362,64 @@ export function buildSwerveModulesGroup(robot: SimSceneRobot): THREE.Group {
     });
   }
   root.userData.handles = handles;
+  root.userData.showWheelMeshes = showWheelMeshes;
+  root.userData.hasValidWheels = false;
+  root.userData.absentSinceSec = null;
   return root;
+}
+
+// Toggles procedural swerve tire/spoke/hub visibility in place (leaving
+// normal-force load bars unaffected) without rebuilding module geometry.
+export function setSwerveWheelMeshesVisible(
+    root: THREE.Group,
+    visible: boolean): boolean {
+  const handles = root.userData.handles as SwerveModuleHandles[]|undefined;
+  if (!handles) return false;
+  let changed = false;
+  for (let i = 0; i < handles.length; i++) {
+    if (handles[i].steerPivot.visible !== visible) {
+      handles[i].steerPivot.visible = visible;
+      changed = true;
+    }
+  }
+  root.userData.showWheelMeshes = visible;
+  return changed;
 }
 
 // Updates steer angles, rolling wheel spin, slip color cues, and normal-force
 // bars in place with zero allocations. When `steersOverride` is provided (live
 // smooth interpolation), steer pivots keep their interpolated angles while slip
-// colors and normal-force bars update immediately.
+// colors and normal-force bars update immediately. When `nowSec` is supplied,
+// transient absent ticks hold last values for `absentGraceSec` (250 ms) before
+// snapping back to neutral.
 export function updateSwerveModulesGroup(
     root: THREE.Group,
     wheels: WheelContactsState,
     spins: ArrayLike<number>,
     stale: boolean,
     showForces: boolean,
-    steersOverride?: ArrayLike<number>): void {
+    steersOverride?: ArrayLike<number>,
+    nowSec?: number,
+    absentGraceSec = SWERVE_ABSENT_GRACE_SEC): void {
   const handles = root.userData.handles as SwerveModuleHandles[]|undefined;
   if (!handles) return;
+  if (wheels.available) {
+    root.userData.hasValidWheels = true;
+    root.userData.absentSinceSec = null;
+  } else if (root.userData.hasValidWheels === true &&
+      nowSec !== undefined && Number.isFinite(nowSec) && absentGraceSec > 0) {
+    if (root.userData.absentSinceSec === null || root.userData.absentSinceSec === undefined) {
+      root.userData.absentSinceSec = nowSec;
+    }
+    if (nowSec - (root.userData.absentSinceSec as number) < absentGraceSec) {
+      return;
+    }
+    root.userData.hasValidWheels = false;
+    root.userData.absentSinceSec = null;
+  } else {
+    root.userData.hasValidWheels = false;
+    root.userData.absentSinceSec = null;
+  }
   const opacity = stale ? 0.35 : 0.96;
   for (let i = 0; i < handles.length; i++) {
     const h = handles[i];

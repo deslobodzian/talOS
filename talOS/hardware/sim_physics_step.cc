@@ -28,14 +28,16 @@ constexpr std::size_t kGainSlotCount = 3;
 
 }  // namespace
 
-MotorModel MotorModelFor(MotorType type) {
+MotorModel MotorModelFor(MotorType type, bool foc) {
   dynamics::DcMotorSpec spec = dynamics::DcMotorSpec::KrakenX60();
   switch (type) {
     case MotorType::kKrakenX60:
-      spec = dynamics::DcMotorSpec::KrakenX60();
+      spec = foc ? dynamics::DcMotorSpec::KrakenX60Foc()
+                 : dynamics::DcMotorSpec::KrakenX60();
       break;
     case MotorType::kKrakenX44:
-      spec = dynamics::DcMotorSpec::KrakenX44();
+      spec = foc ? dynamics::DcMotorSpec::KrakenX44Foc()
+                 : dynamics::DcMotorSpec::KrakenX44();
       break;
     case MotorType::kFalcon500:
       spec = dynamics::DcMotorSpec::Falcon500();
@@ -478,7 +480,7 @@ void PhysicsSimBackend::StepModels(double dt_s, int plant_steps) {
   for (std::size_t i = 0; i < config_.motors.size(); ++i) {
     if (stepped[i]) continue;
     const auto& m = config_.motors[i];
-    const MotorModel motor = MotorModelFor(m.motor_type.value);
+    const MotorModel motor = MotorModelFor(m);
     MechanismModel mech;
     mech.gear_ratio = Gear(i);
     mech.brake = m.brake;

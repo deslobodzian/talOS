@@ -173,7 +173,7 @@ void PhysicsSimBackend::StepRigidBodyShaft(
       for (std::size_t idx = 0; idx < member_count; ++idx) {
         const auto [k, s_k] = members[idx];
         const auto& mk = config_.motors[k];
-        const MotorModel motor = MotorModelFor(mk.motor_type.value);
+        const MotorModel motor = MotorModelFor(mk);
         const double r_ohm = motor.resistance_ohm();
         const double ke_rad = motor.back_emf_v_per_radps();
         const double kt = motor.torque_constant_nm_per_a();
@@ -456,7 +456,7 @@ void PhysicsSimBackend::StepChassisDynamic(
       const auto& mod = modules_[idx];
       const std::size_t d = mod.drive;
       const auto& md = config_.motors[d];
-      const MotorModel motor = MotorModelFor(md.motor_type.value);
+      const MotorModel motor = MotorModelFor(md);
       const double r_ohm = motor.resistance_ohm();
       const double ke_rad = motor.back_emf_v_per_radps();
       const double kt = motor.torque_constant_nm_per_a();

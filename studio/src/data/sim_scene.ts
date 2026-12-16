@@ -502,6 +502,96 @@ export function resolveViewportPoses(
   };
 }
 
+// Grace window holding the active live pose source/ghost across transient
+// 1-tick channel absences so the viewport never teleports `truth -> estimate ->
+// truth` or unmounts/rebuilds the ghost mesh on a single dropped tick.
+export const POSE_SOURCE_GRACE_SEC = 0.25;
+
+export class ViewportPoseStabilizer {
+  private lastPrimary: ViewportPoses['primary'] = null;
+  private lastGhost: ViewportPoses['ghost'] = null;
+  private lastDelta: ViewportPoses['delta'] = null;
+  private lastTruthSec: number|null = null;
+  private lastPrimarySec: number|null = null;
+  private lastGhostSec: number|null = null;
+
+  reset(): void {
+    this.lastPrimary = null;
+    this.lastGhost = null;
+    this.lastDelta = null;
+    this.lastTruthSec = null;
+    this.lastPrimarySec = null;
+    this.lastGhostSec = null;
+  }
+
+  stabilize(
+      raw: ViewportPoses,
+      nowSec: number,
+      liveSmooth: boolean,
+      graceSec = POSE_SOURCE_GRACE_SEC): ViewportPoses {
+    if (!liveSmooth || !Number.isFinite(nowSec) || graceSec <= 0) {
+      this.reset();
+      return raw;
+    }
+
+    let primary = raw.primary;
+    let ghost = raw.ghost;
+    let delta = raw.delta;
+
+    // 1. Protect 6-DoF truth primary from falling back to 2D estimate or null
+    // on a transient < 250 ms absence of `/sim/state/chassis`.
+    if (primary?.source === 'truth') {
+      this.lastTruthSec = nowSec;
+      this.lastPrimary = primary;
+      this.lastPrimarySec = nowSec;
+    } else if (this.lastTruthSec !== null &&
+        this.lastPrimary?.source === 'truth' &&
+        nowSec - this.lastTruthSec < graceSec) {
+      // If fallback produced a chassis (estimate) pose, preserve it as the
+      // estimate ghost while holding the last 6-DoF truth primary.
+      if (ghost === null && primary !== null) {
+        const est = {x: primary.pose.x, y: primary.pose.y, yaw: primary.pose.yaw};
+        if (isDistinctPlanarPose(est, this.lastPrimary.pose)) {
+          ghost = {pose: est, kind: 'estimate'};
+          delta = poseError(est, this.lastPrimary.pose);
+        }
+      }
+      primary = this.lastPrimary;
+    } else if (primary !== null) {
+      this.lastTruthSec = null;
+      this.lastPrimary = primary;
+      this.lastPrimarySec = nowSec;
+    } else if (this.lastPrimary !== null &&
+        this.lastPrimarySec !== null &&
+        nowSec - this.lastPrimarySec < graceSec) {
+      primary = this.lastPrimary;
+    } else {
+      this.lastTruthSec = null;
+      this.lastPrimary = null;
+      this.lastPrimarySec = null;
+    }
+
+    // 2. Hold ghost across transient < 250 ms absences so PoseGhostMesh is not
+    // unmounted/disposed and recreated on a single missed estimator tick.
+    if (ghost !== null) {
+      this.lastGhost = ghost;
+      this.lastDelta = delta;
+      this.lastGhostSec = nowSec;
+    } else if (this.lastGhost !== null &&
+        this.lastGhostSec !== null &&
+        nowSec - this.lastGhostSec < graceSec) {
+      ghost = this.lastGhost;
+      delta = this.lastDelta;
+    } else {
+      this.lastGhost = null;
+      this.lastDelta = null;
+      this.lastGhostSec = null;
+    }
+
+    return {primary, ghost, delta};
+  }
+}
+
 // --- Swerve wheel contact telemetry (`/sim/state/wheels`) -------------------
 
 export type WheelSlipSeverity = 'neutral'|'warn'|'slip';

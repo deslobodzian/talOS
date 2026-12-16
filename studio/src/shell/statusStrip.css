@@ -5,11 +5,44 @@
 
 .status-strip {
   font-variant-numeric: tabular-nums;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  min-height: 44px;
+  height: 44px;
+  padding-top: 4px;
+  padding-bottom: 4px;
+  scrollbar-width: thin;
+  contain: layout style;
+}
+
+.status-strip:has(.freshness-notice[open]) {
+  height: auto;
+  overflow-y: visible;
+}
+
+.status-strip .status-item,
+.status-strip .status-diag-details,
+.status-strip .status-waiting,
+.status-strip .freshness-notice {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .status-strip .status-item b {
   font-variant-numeric: tabular-nums;
 }
+
+.status-strip .status-item.mode { min-width: 72px; }
+.status-strip .status-item.item-enabled { min-width: 44px; }
+.status-strip .status-item.item-battery { min-width: 58px; }
+.status-strip .status-item.item-link-age { min-width: 72px; }
+.status-strip .status-item.item-alerts { min-width: 66px; }
+.status-strip .status-item.item-brownout { min-width: 52px; }
+.status-strip .status-item.item-match { min-width: 48px; }
+.status-strip .status-item.item-alliance { min-width: 52px; }
+.status-strip .status-item.item-nodes { min-width: 46px; }
+.status-strip .status-item.item-estimator { min-width: 62px; }
 
 .status-strip .status-waiting {
   display: inline-flex;

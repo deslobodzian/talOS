@@ -172,8 +172,7 @@ void ExpectNear(const Vec3& actual, const Vec3& expected, const char* what) {
   }
 }
 
-ScriptedShooters& Attach(MujocoPlant& plant,
-                         std::unique_ptr<WorldRules>& rules,
+ScriptedShooters& Attach(MujocoPlant& plant, std::unique_ptr<WorldRules>& rules,
                          std::span<const PlantMotor> motors = {}) {
   rules = motors.empty() ? MakeScriptedShooters(*plant.model())
                          : MakeScriptedShooters(*plant.model(), motors);
@@ -1141,10 +1140,9 @@ TEST(ScriptedShooter, SameBodyReenteringInletDoesNotBlockItself) {
 // zero in the negative direction; at rest or turning `qvel > 0` (wrong
 // direction) it launches nothing.
 TEST(ScriptedShooter, InvertedMotorLaunchesOnNegativeSpinAndRejectsPositive) {
-  auto plant =
-      Make("inverted_motor", Robot(false),
-           Field(Ball("ball", {0.0, 0.0, 0.8}) +
-                 Ball("second", {0.0, 0.0, 0.84})));
+  auto plant = Make(
+      "inverted_motor", Robot(false),
+      Field(Ball("ball", {0.0, 0.0, 0.8}) + Ball("second", {0.0, 0.0, 0.84})));
   const std::vector<PlantMotor> motors = {Motor("flywheel", true)};
   std::unique_ptr<WorldRules> rules;
   ScriptedShooters& shooters = Attach(*plant, rules, motors);
@@ -1177,10 +1175,10 @@ TEST(ScriptedShooter, InvertedMotorLaunchesOnNegativeSpinAndRejectsPositive) {
                         (1.0 + kEfficiency * kContactRadius * loss_per_mps);
   const BodyState ball = StateOf(*plant, "ball");
   ExpectNear(ball.position, {0.3, 0.0, 0.7}, "position");
-  ExpectNear(ball.velocity,
-             {launch * std::cos(kExitPitch), 0.0,
-              launch * std::sin(kExitPitch)},
-             "velocity");
+  ExpectNear(
+      ball.velocity,
+      {launch * std::cos(kExitPitch), 0.0, launch * std::sin(kExitPitch)},
+      "velocity");
   ExpectNear(ball.spin, {0.0, launch / kBallRadius, 0.0}, "spin");
 
   const double after = plant->data()->qvel[wheel];
@@ -1208,6 +1206,100 @@ TEST(ScriptedShooter, InvertedMotorStillRefusesNonPositiveGear) {
   const std::vector<PlantMotor> motors = {Motor("flywheel", true)};
   EXPECT_THROW(MakeScriptedShooters(*plant->model(), motors),
                std::invalid_argument);
+}
+
+// Newton's 3rd-law launch recoil conserves linear momentum, Magnus lift curves
+// spinning trajectories upward in air (density > 0) vs vacuum (density = 0),
+// and mjModel bytes stay bit-identical across exit overlap checks and launches.
+TEST(ScriptedShooter, RecoilMagnusLiftAndImmutableModel) {
+  auto make_env = [](double density, double spin_y_sign) {
+    // Launch at 30 deg elevation; spin_y_sign = -1 gives backspin (+Z Magnus
+    // lift), +1 gives topspin (-Z Magnus dip).
+    const double c = std::cos(0.5);
+    const double s = std::sin(0.5);
+    const std::string robot =
+        std::string(R"(<mujoco><compiler angle="radian"/><worldbody>
+  <body name="frame" pos="0 0 0.5">
+    <freejoint name="root" align="false"/>
+    <inertial pos="0 0 0" mass="10" diaginertia="1 1 2"/>
+    <site name="flywheel_inlet" type="box" size="0.1 0.1 0.1" pos="0 0 0.3"/>
+    <site name="flywheel_exit" pos="0.3 0 0.2" xyaxes=")") +
+        std::to_string(c) + " 0 " + std::to_string(s) + " 0 " +
+        std::to_string(spin_y_sign) + R"( 0"/>
+    <body name="wheel" pos="0 0 0">
+      <joint name="flywheel_joint" type="hinge" axis="0 0 1" armature="0.002"/>
+      <inertial pos="0 0 0" mass="1" diaginertia="0.002 0.002 0.003"/>
+    </body>
+  </body>
+</worldbody>
+<custom><numeric name="flywheel_shooter" data="0.5 0.0508"/></custom>
+<actuator><motor name="flywheel" joint="flywheel_joint"/></actuator>
+</mujoco>)";
+    const std::string field =
+        "<mujoco><option gravity=\"0 0 -9.81\" density=\"" +
+        std::to_string(density) + "\" viscosity=\"0\"/><worldbody>" +
+        Ball("ball", {0.0, 0.0, 0.8}) + "</worldbody></mujoco>";
+    return Make(density > 0.0
+                    ? (spin_y_sign < 0.0 ? "magnus_back" : "magnus_top")
+                    : "magnus_vac",
+                robot, field);
+  };
+
+  auto vac = make_env(0.0, -1.0);
+  auto backspin_air = make_env(1.225, -1.0);
+  auto topspin_air = make_env(1.225, 1.0);
+  std::unique_ptr<WorldRules> vac_rules;
+  std::unique_ptr<WorldRules> back_rules;
+  std::unique_ptr<WorldRules> top_rules;
+  ScriptedShooters& vac_s = Attach(*vac, vac_rules);
+  ScriptedShooters& back_s = Attach(*backspin_air, back_rules);
+  ScriptedShooters& top_s = Attach(*topspin_air, top_rules);
+
+  const mjModel* m = backspin_air->model();
+  std::vector<uint8_t> model_before(static_cast<std::size_t>(m->nbuffer));
+  std::memcpy(model_before.data(), m->buffer, model_before.size());
+
+  const int vac_wheel = Dof(vac->model(), "flywheel_joint");
+  const int air_wheel = Dof(m, "flywheel_joint");
+  const int air_root_dof = Dof(m, "root");
+  Writable(*vac)->qvel[vac_wheel] = 400.0;
+  Writable(*backspin_air)->qvel[air_wheel] = 400.0;
+  Writable(*topspin_air)->qvel[Dof(topspin_air->model(), "flywheel_joint")] =
+      400.0;
+
+  ASSERT_TRUE(vac->Step(1, {}));
+  ASSERT_TRUE(backspin_air->Step(1, {}));
+  ASSERT_TRUE(topspin_air->Step(1, {}));
+  ASSERT_EQ(vac_s.shots(), 1u);
+  ASSERT_EQ(back_s.shots(), 1u);
+  ASSERT_EQ(top_s.shots(), 1u);
+
+  // Linear recoil impulse on free root matches -m_ball * dv_ball.
+  const double robot_mass =
+      m->body_subtreemass[backspin_air->robot_root_body()];
+  const BodyState launched = StateOf(*backspin_air, "ball");
+  const mjtNum* root_v = backspin_air->data()->qvel + air_root_dof;
+  EXPECT_NEAR(robot_mass * root_v[0] + kBallMass * launched.velocity[0], 0.0,
+              1e-6);
+  EXPECT_LT(root_v[0], -0.05);
+
+  // Step 40 steps (0.20 s): aerodynamic drag reduces range vs vacuum, and
+  // backspin Magnus lift curves higher in Z than topspin in the same air!
+  ASSERT_TRUE(vac->Step(40, {}));
+  ASSERT_TRUE(backspin_air->Step(40, {}));
+  ASSERT_TRUE(topspin_air->Step(40, {}));
+  EXPECT_LT(StateOf(*backspin_air, "ball").position[0],
+            StateOf(*vac, "ball").position[0] - 0.02);
+  EXPECT_GT(StateOf(*backspin_air, "ball").position[2],
+            StateOf(*topspin_air, "ball").position[2] + 0.02);
+
+  // mjModel buffer stayed strictly immutable.
+  EXPECT_EQ(std::memcmp(model_before.data(), m->buffer, model_before.size()),
+            0);
+
+  // Reset restores shots() == 0 cleanly.
+  ASSERT_TRUE(backspin_air->Reset());
+  EXPECT_EQ(back_s.shots(), 0u);
 }
 
 }  // namespace

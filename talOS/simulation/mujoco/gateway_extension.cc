@@ -295,8 +295,8 @@ void MujocoGatewayExtension::Configure(
   }
 
   // The game pieces: every free body but the robot's root (and configured
-  // simulated robot bodies), in body order, at most kMaxGamePieces, all of
-  // one bounding radius.
+  // simulated robot bodies), in body order, at most kMaxGamePieces. Supports
+  // heterogeneous piece shapes and bounding radii (e.g. Coral + Algae).
   std::vector<int> new_piece_bodies;
   for (int body = 1; body < compiled.nbody; ++body) {
     if (body == new_plant->robot_root_body() ||
@@ -319,45 +319,75 @@ void MujocoGatewayExtension::Configure(
         " game pieces (free bodies besides the robot), more than the " +
         std::to_string(kMaxGamePieces) + " /sim/telemetry/pieces carries");
   }
-  const auto radius_of = [&compiled](int body) {
-    if (compiled.body_geomnum[body] <= 0) return 0.0F;
-    const int geom = compiled.body_geomadr[body];
-    if (geom < 0 || geom >= compiled.ngeom) return 0.0F;
-    return static_cast<float>(compiled.geom_rbound[geom]);
+  const auto radius_and_type_of = [&compiled](int body) {
+    if (compiled.body_geomnum[body] <= 0) return std::pair{0.0F, -1};
+    const int first = compiled.body_geomadr[body];
+    const int count = compiled.body_geomnum[body];
+    float max_r = 0.0F;
+    int primary_type = -1;
+    for (int g = first; g >= 0 && g < first + count && g < compiled.ngeom;
+         ++g) {
+      if (primary_type < 0) primary_type = compiled.geom_type[g];
+      const float r = static_cast<float>(compiled.geom_rbound[g]);
+      if (!std::isfinite(r) || r < 0.0F) return std::pair{r, primary_type};
+      if (r > max_r) max_r = r;
+    }
+    return std::pair{max_r, primary_type};
   };
-  const float first_radius =
-      new_piece_bodies.empty() ? 0.0F : radius_of(new_piece_bodies.front());
+  struct PieceClassKey {
+    int geom_type{-1};
+    int radius_mm{0};
+  };
+  std::vector<PieceClassKey> seen_classes;
+  std::vector<PieceMetadata> new_piece_metadata;
+  new_piece_metadata.reserve(new_piece_bodies.size());
   for (const int body : new_piece_bodies) {
-    const float radius = radius_of(body);
+    const auto [radius, geom_type] = radius_and_type_of(body);
     if (!std::isfinite(radius) || radius < 0.0F) {
       throw std::invalid_argument(
           "[simulation.mujoco] field_model = '" + field_xml + "': game piece " +
           BodyName(compiled, body) + " has a non-finite or negative radius");
     }
-    if (radius != first_radius) {
-      throw std::invalid_argument(
-          "[simulation.mujoco] field_model = '" + field_xml +
-          "': game pieces " + BodyName(compiled, new_piece_bodies.front()) +
-          " and " + BodyName(compiled, body) +
-          " differ in radius; /sim/telemetry/pieces carries one");
+    const int radius_mm = static_cast<int>(std::lround(radius * 1000.0F));
+    uint8_t class_id = 0;
+    bool found = false;
+    for (std::size_t c = 0; c < seen_classes.size(); ++c) {
+      if (seen_classes[c].geom_type == geom_type &&
+          seen_classes[c].radius_mm == radius_mm) {
+        class_id = static_cast<uint8_t>(std::min<std::size_t>(c, 255));
+        found = true;
+        break;
+      }
     }
+    if (!found) {
+      class_id =
+          static_cast<uint8_t>(std::min<std::size_t>(seen_classes.size(), 255));
+      seen_classes.push_back(PieceClassKey{geom_type, radius_mm});
+    }
+    new_piece_metadata.push_back(PieceMetadata{
+        .body_id = body,
+        .radius_m = radius,
+        .class_id = class_id,
+    });
   }
+  const float representative_radius =
+      new_piece_metadata.empty() ? 0.0F : new_piece_metadata.front().radius_m;
   ::sim::GamePieces new_pieces{};
   new_pieces.mutate_pieces_count(
       static_cast<uint32_t>(new_piece_bodies.size()));
-  new_pieces.mutate_radius_m(first_radius);
+  new_pieces.mutate_radius_m(representative_radius);
   constexpr double kFallbackPieceRadiusM = 0.075;
-  const double piece_radius_m = first_radius > 0.0F
-                                    ? static_cast<double>(first_radius)
-                                    : kFallbackPieceRadiusM;
-  for (const int body : new_piece_bodies) {
+  for (const PieceMetadata& pm : new_piece_metadata) {
+    const double target_radius_m = pm.radius_m > 0.0F
+                                       ? static_cast<double>(pm.radius_m)
+                                       : kFallbackPieceRadiusM;
     new_detection_targets.push_back(SyntheticTarget{
         .kind = SyntheticTarget::Kind::kPiece,
-        .body_id = body,
-        .target_ignore_body_id = body,
+        .body_id = pm.body_id,
+        .target_ignore_body_id = pm.body_id,
         .object_class = world::ObjectClass::GamePiece,
-        .class_id = 0,
-        .radius_m = piece_radius_m,
+        .class_id = pm.class_id,
+        .radius_m = target_radius_m,
     });
   }
 
@@ -781,6 +811,7 @@ void MujocoGatewayExtension::Configure(
   shooters_ = new_shooters;
   plant_ = std::move(new_plant);
   piece_bodies_ = std::move(new_piece_bodies);
+  piece_metadata_ = std::move(new_piece_metadata);
   pieces_ = new_pieces;
   pieces_every_ = new_pieces_every;
   vision_every_ = new_vision_every;

@@ -26,8 +26,8 @@ using namespace sim_physics_test;  // NOLINT(google-build-using-namespace)
 // The torque the plant law (sim_plant.h) gives at rotor speed `rps`, less
 // the no-load drag both models add on their own.
 double DriveTorqueNm(const sim::PlantDrive& drive, double rps,
-                     MotorType type = MotorType::kKrakenX60) {
-  const sim::MotorModel motor = sim::MotorModelFor(type);
+                     MotorType type = MotorType::kKrakenX60, bool foc = false) {
+  const sim::MotorModel motor = sim::MotorModelFor(type, foc);
   const double emf =
       drive.back_emf ? motor.back_emf_v_per_radps() * rps * kTauRad : 0.0;
   return std::clamp(motor.torque_constant_nm_per_a() / motor.resistance_ohm() *
@@ -157,6 +157,10 @@ TEST(SimPlant, DriveTorqueIsTheWindingModelsInEveryMode) {
   const sim::MotorModel x60 = sim::MotorModelFor(MotorType::kKrakenX60);
   const double r_ohm = x60.resistance_ohm();
   const double kt = x60.torque_constant_nm_per_a();
+  const sim::MotorModel x60_foc =
+      sim::MotorModelFor(MotorType::kKrakenX60, /*foc=*/true);
+  const double r_foc = x60_foc.resistance_ohm();
+  const double kt_foc = x60_foc.torque_constant_nm_per_a();
   const double w = 30.0;  // rotor rps
   const double emf = x60.back_emf_v_per_rps() * w;
   const double bus = kSimRestingSupplyV;
@@ -166,6 +170,9 @@ TEST(SimPlant, DriveTorqueIsTheWindingModelsInEveryMode) {
       0.5 * (emf + std::sqrt(emf * emf + 4.0 * 30.0 * bus * r_ohm));
   const auto amps = [&](double rotor_volts, double rotor_rps) {
     return (rotor_volts - x60.back_emf_v_per_rps() * rotor_rps) / r_ohm;
+  };
+  const auto amps_foc = [&](double rotor_volts, double rotor_rps) {
+    return (rotor_volts - x60_foc.back_emf_v_per_rps() * rotor_rps) / r_foc;
   };
   struct Motor {
     double rps;
@@ -203,12 +210,14 @@ TEST(SimPlant, DriveTorqueIsTheWindingModelsInEveryMode) {
   };
   const double i6 = amps(6.0, w);
   // Supply-limited winding volts at rotor speed `rps` for supply_limit_a.
-  const auto supply_held = [&](double limit_a, double rps) {
-    const double e = x60.back_emf_v_per_rps() * rps;
-    return 0.5 * (e + std::sqrt(e * e + 4.0 * limit_a * bus * r_ohm));
+  const auto supply_held = [&](const sim::MotorModel& model, double limit_a,
+                               double rps) {
+    const double e = model.back_emf_v_per_rps() * rps;
+    return 0.5 * (e + std::sqrt(e * e +
+                                4.0 * limit_a * bus * model.resistance_ohm()));
   };
-  const double held_tc = supply_held(10.0, 80.0);
-  const double held_follower = supply_held(30.0, 10.0);
+  const double held_tc = supply_held(x60_foc, 10.0, 80.0);
+  const double held_follower = supply_held(x60, 30.0, 10.0);
   // The X60 master's stator-banded volts at 30 rps, which an X44 follower
   // holds; and its current through the X44's own winding.
   const sim::MotorModel x44 = sim::MotorModelFor(MotorType::kKrakenX44);
@@ -264,11 +273,14 @@ TEST(SimPlant, DriveTorqueIsTheWindingModelsInEveryMode) {
       {"torque current forward",
        tc,
        {torque_current(20.0)},
-       {{w, {12.0, true, -kt * 80.0, kt * 20.0}, kt * 20.0, 20.0}}},
+       {{w, {12.0, true, -kt_foc * 80.0, kt_foc * 20.0}, kt_foc * 20.0, 20.0}}},
       {"torque current reverse",
        tc,
        {torque_current(-20.0)},
-       {{w, {-12.0, true, -kt * 20.0, kt * 80.0}, -kt * 20.0, 20.0}}},
+       {{w,
+         {-12.0, true, -kt_foc * 20.0, kt_foc * 80.0},
+         -kt_foc * 20.0,
+         20.0}}},
       {"torque current, inverted",
        [](Config& c) {
          c.motors[0].foc = true;
@@ -276,11 +288,14 @@ TEST(SimPlant, DriveTorqueIsTheWindingModelsInEveryMode) {
          c.motors[0].inverted = true;
        },
        {torque_current(20.0)},
-       {{-w, {-12.0, true, -kt * 20.0, kt * 80.0}, -kt * 20.0, 20.0}}},
+       {{-w,
+         {-12.0, true, -kt_foc * 20.0, kt_foc * 80.0},
+         -kt_foc * 20.0,
+         20.0}}},
       {"torque current 0 A turning",
        tc,
        {torque_current(0.0)},
-       {{w, {12.0, true, -kt * 80.0, 0.0}, 0.0, 0.0}}},
+       {{w, {12.0, true, -kt_foc * 80.0, 0.0}, 0.0, 0.0}}},
       {"torque current, max_voltage below the supply",
        [](Config& c) {
          c.motors[0].foc = true;
@@ -288,8 +303,8 @@ TEST(SimPlant, DriveTorqueIsTheWindingModelsInEveryMode) {
          c.motors[0].max_voltage = 8.0;
        },
        {torque_current(20.0)},
-       {{w, {8.0, true, -kt * 80.0, kt * 20.0}, kt * 20.0, 20.0}}},
-      // Held 9.97 V passes 12.8 A at 80 rps; slowing within the tick must
+       {{w, {8.0, true, -kt_foc * 80.0, kt_foc * 20.0}, kt_foc * 20.0, 20.0}}},
+      // Held ~10.20 V passes ~12.5 A at 80 rps; slowing within the tick must
       // not take it past the 20 A demanded.
       {"torque current, supply limited",
        [](Config& c) {
@@ -300,13 +315,13 @@ TEST(SimPlant, DriveTorqueIsTheWindingModelsInEveryMode) {
        },
        {torque_current(20.0)},
        {{80.0,
-         {held_tc, true, -kt * 60.0, kt * 20.0},
-         kt * amps(held_tc, 80.0),
-         amps(held_tc, 80.0)}},
-       {{70.0, kt * 20.0}, {0.0, kt * 20.0}}},
+         {held_tc, true, -kt_foc * 60.0, kt_foc * 20.0},
+         kt_foc * amps_foc(held_tc, 80.0),
+         amps_foc(held_tc, 80.0)}},
+       {{70.0, kt_foc * 20.0}, {0.0, kt_foc * 20.0}}},
       // Back-driven past the opposite ceiling the controller saturates at
-      // -12 V and carries more than the demand (34.4 A), up to the stator
-      // limit; once the rotor slows out of it, the demand again.
+      // -12 V and carries more than the demand (~24.5 A at -102 rps), up to
+      // the stator limit; once the rotor slows out of it, the demand again.
       {"torque current, back-driven past the opposite ceiling",
        [](Config& c) {
          c.motors[0].foc = true;
@@ -314,11 +329,11 @@ TEST(SimPlant, DriveTorqueIsTheWindingModelsInEveryMode) {
          c.motors[0].stator_limit_a = 40.0;
        },
        {torque_current(10.0)},
-       {{-110.0,
-         {-12.0, true, kt * 10.0, kt * 40.0},
-         kt * amps(-12.0, -110.0),
-         amps(-12.0, -110.0)}},
-       {{-95.0, kt * 10.0}, {-140.0, kt * 40.0}}},
+       {{-102.0,
+         {-12.0, true, kt_foc * 10.0, kt_foc * 40.0},
+         kt_foc * amps_foc(-12.0, -102.0),
+         amps_foc(-12.0, -102.0)}},
+       {{-90.0, kt_foc * 10.0}, {-140.0, kt_foc * 40.0}}},
       {"torque current reverse, driven past the ceiling",
        [](Config& c) {
          c.motors[0].foc = true;
@@ -326,11 +341,11 @@ TEST(SimPlant, DriveTorqueIsTheWindingModelsInEveryMode) {
          c.motors[0].stator_limit_a = 40.0;
        },
        {torque_current(-10.0)},
-       {{110.0,
-         {12.0, true, -kt * 40.0, -kt * 10.0},
-         kt * amps(12.0, 110.0),
-         -amps(12.0, 110.0)}},
-       {{95.0, -kt * 10.0}, {140.0, -kt * 40.0}}},
+       {{102.0,
+         {12.0, true, -kt_foc * 40.0, -kt_foc * 10.0},
+         kt_foc * amps_foc(12.0, 102.0),
+         -amps_foc(12.0, 102.0)}},
+       {{90.0, -kt_foc * 10.0}, {140.0, -kt_foc * 40.0}}},
       // The same two, inverted: +10 A asks for physical -10 A.
       {"torque current, inverted, back-driven past the opposite ceiling",
        [](Config& c) {
@@ -340,11 +355,11 @@ TEST(SimPlant, DriveTorqueIsTheWindingModelsInEveryMode) {
          c.motors[0].inverted = true;
        },
        {torque_current(10.0)},
-       {{110.0,
-         {12.0, true, -kt * 40.0, -kt * 10.0},
-         kt * amps(12.0, 110.0),
-         -amps(12.0, 110.0)}},
-       {{95.0, -kt * 10.0}, {140.0, -kt * 40.0}}},
+       {{102.0,
+         {12.0, true, -kt_foc * 40.0, -kt_foc * 10.0},
+         kt_foc * amps_foc(12.0, 102.0),
+         -amps_foc(12.0, 102.0)}},
+       {{90.0, -kt_foc * 10.0}, {140.0, -kt_foc * 40.0}}},
       {"torque current reverse, inverted, driven past the ceiling",
        [](Config& c) {
          c.motors[0].foc = true;
@@ -353,11 +368,11 @@ TEST(SimPlant, DriveTorqueIsTheWindingModelsInEveryMode) {
          c.motors[0].inverted = true;
        },
        {torque_current(-10.0)},
-       {{-110.0,
-         {-12.0, true, kt * 10.0, kt * 40.0},
-         kt * amps(-12.0, -110.0),
-         amps(-12.0, -110.0)}},
-       {{-95.0, kt * 10.0}, {-140.0, kt * 40.0}}},
+       {{-102.0,
+         {-12.0, true, kt_foc * 10.0, kt_foc * 40.0},
+         kt_foc * amps_foc(-12.0, -102.0),
+         amps_foc(-12.0, -102.0)}},
+       {{-90.0, kt_foc * 10.0}, {-140.0, kt_foc * 40.0}}},
       {"torque current 0 A at rest",
        tc,
        {torque_current(0.0)},
@@ -504,14 +519,15 @@ TEST(SimPlant, DriveTorqueIsTheWindingModelsInEveryMode) {
       EXPECT_EQ(drive.back_emf, want.drive.back_emf);
       ExpectBound(drive.min_torque_nm, want.drive.min_torque_nm, "min");
       ExpectBound(drive.max_torque_nm, want.drive.max_torque_nm, "max");
-      EXPECT_NEAR(
-          DriveTorqueNm(drive, want.rps, cfg.motors[i].motor_type.value),
-          want.torque_nm, 1e-9);
+      EXPECT_NEAR(DriveTorqueNm(drive, want.rps, cfg.motors[i].motor_type.value,
+                                cfg.motors[i].foc),
+                  want.torque_nm, 1e-9);
       EXPECT_NEAR(state.motors[i].stator_current_a, want.stator_a, 1e-9);
     }
     for (const Probe& probe : c.probes) {
       EXPECT_NEAR(DriveTorqueNm(plant.last_drives[probe.motor], probe.rps,
-                                cfg.motors[probe.motor].motor_type.value),
+                                cfg.motors[probe.motor].motor_type.value,
+                                cfg.motors[probe.motor].foc),
                   probe.torque_nm, 1e-9)
           << "motor " << probe.motor << " at " << probe.rps << " rps";
     }
@@ -532,10 +548,12 @@ TEST(SimPlant, DriveTorqueIsTheWindingModelsInEveryMode) {
 // at the tick-start speed's banded voltage, and a voltage back-solved past
 // the ceiling (16.6 V).
 TEST(SimPlant, ReportsTheDriveAtThePostStepSpeed) {
-  const sim::MotorModel x60 = sim::MotorModelFor(MotorType::kKrakenX60);
+  const sim::MotorModel x60 =
+      sim::MotorModelFor(MotorType::kKrakenX60, /*foc=*/true);
   const double bus = kSimRestingSupplyV;
+  const double free_rps = x60.free_speed_rps_at_12v;
   const double free_a =
-      (12.0 - x60.back_emf_v_per_rps() * 100.0) / x60.resistance_ohm();
+      (12.0 - x60.back_emf_v_per_rps() * free_rps) / x60.resistance_ohm();
   struct Case {
     const char* name;
     MotorRequest command;
@@ -550,7 +568,7 @@ TEST(SimPlant, ReportsTheDriveAtThePostStepSpeed) {
       {"stator limit released",
        {1, Mode::kVoltage, 0, 12.0, 0.0},
        30.0,
-       100.0,
+       free_rps,
        12.0,
        free_a,
        12.0 * free_a / bus},

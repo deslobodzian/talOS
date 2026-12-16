@@ -231,7 +231,7 @@ double PhysicsSimBackend::LimitWindingVoltageAt(std::size_t i,
                                                 double rotor_velocity_rps,
                                                 bool* supply_limited) const {
   if (!std::isfinite(volts) || !std::isfinite(rotor_velocity_rps)) return 0.0;
-  const MotorModel motor = MotorModelFor(m.motor_type.value);
+  const MotorModel motor = MotorModelFor(m);
   const double dir = Direction(i);
   const double rotor_volts = dynamics::LimitWindingVoltage(
       motor.dc_spec(), dir * volts, supply_v, rotor_velocity_rps, m.max_voltage,
@@ -250,7 +250,7 @@ double PhysicsSimBackend::SignedStatorCurrentAt(
     std::size_t i, const MotorConfig& m, double applied_v, bool powered,
     double rotor_velocity_rps) const {
   if (!powered) return 0.0;
-  const MotorModel motor = MotorModelFor(m.motor_type.value);
+  const MotorModel motor = MotorModelFor(m);
   const double back_emf_v = motor.back_emf_v_per_rps() * rotor_velocity_rps;
   const double rotor_volts = Direction(i) * applied_v;
   return (rotor_volts - back_emf_v) / motor.resistance_ohm();
@@ -301,7 +301,7 @@ double PhysicsSimBackend::TorqueCurrentVoltsAt(
   if (!std::isfinite(amperes) || !std::isfinite(rotor_velocity_rps)) {
     return 0.0;
   }
-  const MotorModel motor = MotorModelFor(m.motor_type.value);
+  const MotorModel motor = MotorModelFor(m);
   const double peak_a = PeakTorqueCurrent(m);
   const double current_a = std::clamp(amperes, -peak_a, peak_a);
   const double back_emf_v = motor.back_emf_v_per_rps() * rotor_velocity_rps;

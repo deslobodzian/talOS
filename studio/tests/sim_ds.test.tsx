@@ -15,7 +15,11 @@ import {
   describeRequestedVsActual,
   isKeyboardDriveActive,
   isTextInputTarget,
+  KEYBOARD_ACCEL_RATE,
+  KEYBOARD_DECEL_RATE,
   KEYBOARD_SLOW_SCALE,
+  KEYBOARD_TURN_ACCEL_RATE,
+  KEYBOARD_TURN_DECEL_RATE,
   KEYBOARD_TURN_SCALE,
   mapBrowserGamepad,
   mapDpadToPov,
@@ -35,6 +39,7 @@ import {
 import {listPanelIds} from '../src/layout/tree';
 import {panelById} from '../src/panels/registry';
 import {
+  createSimDsFlushQueue,
   postSimDsPayload,
   simDsPanel,
   SimDsPanelView,
@@ -102,34 +107,40 @@ test('computeKeyboardJoystick maps WASD/Arrows, Q/E turn profiles, and buttons 1
 });
 
 // REQ-DEV-05, REQ-SAFE-35
-test('stepKeyboardDrive runs at 60 Hz with smooth acceleration, crisp decel, controlled turn, Shift slow mode, and instant E-stop zeroing', () => {
+test('stepKeyboardDrive runs at 60 Hz with snappy acceleration, crisp decel, controlled turn, Shift slow mode, and instant E-stop zeroing', () => {
   assert.equal(SIM_DS_HEARTBEAT_MS, 16);
+  assert.equal(KEYBOARD_ACCEL_RATE, 14.0);
+  assert.equal(KEYBOARD_DECEL_RATE, 22.0);
+  assert.equal(KEYBOARD_TURN_SCALE, 0.85);
+  assert.equal(KEYBOARD_TURN_ACCEL_RATE, 14.0);
+  assert.equal(KEYBOARD_TURN_DECEL_RATE, 22.0);
   const dt = SIM_DS_HEARTBEAT_MS / 1000;
   const state = createKeyboardDriveState();
   assert.equal(isKeyboardDriveActive(state), false);
 
-  // First 16 ms tick ramps smoothly (never bang-bang ±1.0).
+  // First 16 ms tick clears the 0.10 deadband smoothly (never bang-bang ±1.0).
   const first = stepKeyboardDrive(state, new Set(['KeyW', 'KeyE']), dt, 'sim_axis2');
-  assert.ok(first.axes[1] < 0 && first.axes[1] > -0.2, `expected gentle ramp, got ${first.axes[1]}`);
-  assert.ok(first.axes[2] > 0 && first.axes[2] < 0.2, `expected gentle turn ramp, got ${first.axes[2]}`);
+  assert.ok(first.axes[1] <= -0.1 && first.axes[1] > -0.5, `expected snappy non-bang-bang ramp, got ${first.axes[1]}`);
+  assert.ok(first.axes[2] >= 0.1 && first.axes[2] < 0.5, `expected snappy non-bang-bang turn ramp, got ${first.axes[2]}`);
   assert.equal(isKeyboardDriveActive(state), true);
 
-  // Holding W + E reaches full forward (-1) and controlled turn (+KEYBOARD_TURN_SCALE).
+  // Holding W + E reaches full forward (-1) and controlled turn (+KEYBOARD_TURN_SCALE)
+  // within ~5 ticks (~80 ms).
   let steady = first;
-  for (let i = 0; i < 20; i++) {
+  for (let i = 0; i < 6; i++) {
     steady = stepKeyboardDrive(state, new Set(['KeyW', 'KeyE']), dt, 'sim_axis2');
   }
   assert.equal(steady.axes[1], -1);
   assert.ok(Math.abs(steady.axes[2] - KEYBOARD_TURN_SCALE) < 1e-6);
 
-  // Releasing keys decelerates crisply to exact 0 faster than acceleration.
+  // Releasing keys decelerates crisply to exact 0 within ~3 ticks (~48 ms).
   let decelTicks = 0;
   let released = steady;
   while (isKeyboardDriveActive(state) && decelTicks < 30) {
     released = stepKeyboardDrive(state, new Set(), dt, 'sim_axis2');
     decelTicks++;
   }
-  assert.ok(decelTicks <= 10, `expected crisp stop <= 10 ticks, took ${decelTicks}`);
+  assert.ok(decelTicks <= 4, `expected crisp stop <= 4 ticks, took ${decelTicks}`);
   assert.deepEqual(released.axes, [0, 0, 0, 0, 0, 0]);
   for (const v of released.axes) assert.ok(!Object.is(v, -0));
 
@@ -138,7 +149,7 @@ test('stepKeyboardDrive runs at 60 Hz with smooth acceleration, crisp decel, con
     zeroKeyboardDriveState(state);
     let slowSample = stepKeyboardDrive(
         state, new Set(['KeyD', 'KeyQ', shiftCode]), dt, 'xbox_axis4');
-    for (let i = 0; i < 20; i++) {
+    for (let i = 0; i < 10; i++) {
       slowSample = stepKeyboardDrive(
           state, new Set(['KeyD', 'KeyQ', shiftCode]), dt, 'xbox_axis4');
     }
@@ -148,7 +159,7 @@ test('stepKeyboardDrive runs at 60 Hz with smooth acceleration, crisp decel, con
   }
 
   // Instant fail-closed zeroing (Spacebar E-stop / window blur) zeroes immediately, never ramped.
-  for (let i = 0; i < 20; i++) {
+  for (let i = 0; i < 10; i++) {
     stepKeyboardDrive(state, new Set(['KeyW', 'KeyD', 'KeyE']), dt, 'sim_axis2');
   }
   assert.equal(isKeyboardDriveActive(state), true);
@@ -156,6 +167,61 @@ test('stepKeyboardDrive runs at 60 Hz with smooth acceleration, crisp decel, con
   assert.equal(isKeyboardDriveActive(state), false);
   const afterZero = stepKeyboardDrive(state, new Set(), dt, 'sim_axis2');
   assert.deepEqual(afterZero.axes, [0, 0, 0, 0, 0, 0]);
+});
+
+// REQ-DEV-05: Key transitions while a POST is in flight coalesce into one
+// immediate latest-state flush on promise settle instead of silently dropping
+// the edge until the next heartbeat.
+test('createSimDsFlushQueue flushes latest dirty state immediately when in-flight request settles', async () => {
+  const dispatched: string[] = [];
+  const resolvers: Array<() => void> = [];
+  let latest = 'idle';
+
+  const queue = createSimDsFlushQueue<string>(
+      arg => new Promise<void>(resolve => {
+        dispatched.push(arg);
+        resolvers.push(resolve);
+      }),
+      () => latest);
+
+  // 1. First keydown dispatches immediately.
+  latest = 'w_down';
+  const firstPromise = queue.send('w_down');
+  assert.deepEqual(dispatched, ['w_down']);
+  assert.equal(queue.isInFlight(), true);
+  assert.equal(queue.isDirty(), false);
+
+  // 2. Rapid key transitions while in flight coalesce into one dirty pending flush.
+  latest = 'wd_down';
+  await queue.send('wd_down');
+  latest = 'released';
+  await queue.send('released');
+  assert.deepEqual(dispatched, ['w_down']);
+  assert.equal(queue.isDirty(), true);
+
+  // 3. Settling the first request immediately flushes the latest state ('released').
+  resolvers.shift()!();
+  await firstPromise;
+  assert.deepEqual(dispatched, ['w_down', 'released']);
+  assert.equal(queue.isInFlight(), true);
+  assert.equal(queue.isDirty(), false);
+
+  // 4. Settling the flushed request returns cleanly to idle with no extra loop.
+  resolvers.shift()!();
+  await Promise.resolve();
+  assert.equal(queue.isInFlight(), false);
+  assert.equal(queue.isDirty(), false);
+  assert.deepEqual(dispatched, ['w_down', 'released']);
+
+  // 5. Forced dispatch (e.g. Space E-stop) bypasses in-flight guard immediately.
+  latest = 'hold';
+  const normalPromise = queue.send('hold');
+  const estopPromise = queue.send('estop', {force: true});
+  assert.deepEqual(dispatched, ['w_down', 'released', 'hold', 'estop']);
+  resolvers.shift()!();
+  resolvers.shift()!();
+  await Promise.all([normalPromise, estopPromise]);
+  assert.equal(queue.isInFlight(), false);
 });
 
 // REQ-DEV-05

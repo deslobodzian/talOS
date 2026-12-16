@@ -358,10 +358,14 @@ bool MujocoPlant::IsRayClearIgnoringBody(const double origin[3],
           (geomid >= 0 && geomid < m->ngeom) ? m->geom_bodyid[geomid] : -1;
       const bool ignore_ego = ego_ignore_body_id > 0 &&
                               IsBodyInSubtree(m, hit_body, ego_ignore_body_id);
+      const bool ignore_carried =
+          ego_ignore_body_id > 0 &&
+          IsBodyInSubtree(m, ego_ignore_body_id, root_body_) &&
+          IsBodyCarried(hit_body);
       const bool ignore_target =
           target_ignore_body_id > 0 &&
           IsBodyInSubtree(m, hit_body, target_ignore_body_id);
-      if (ignore_ego || ignore_target) {
+      if (ignore_ego || ignore_carried || ignore_target) {
         traveled_m = total_hit_m + kRayAdvanceEpsM;
         if (!(traveled_m < max_hit_dist_m)) return true;
         continue;
@@ -376,6 +380,7 @@ bool MujocoPlant::IsRayClearIgnoringBody(const double origin[3],
   const bool has_ego = ego_ignore_body_id > 0 && ego_ignore_body_id < m->nbody;
   const int ego_root = has_ego ? m->body_rootid[ego_ignore_body_id] : -1;
   const bool ego_is_root = has_ego && ego_ignore_body_id == ego_root;
+  const bool ego_is_robot = has_ego && ego_root == root_body_;
   const bool has_target =
       target_ignore_body_id > 0 && target_ignore_body_id < m->nbody;
   const int target_root =
@@ -391,6 +396,7 @@ bool MujocoPlant::IsRayClearIgnoringBody(const double origin[3],
           (ego_is_root || IsBodyInSubtree(m, body, ego_ignore_body_id))) {
         return true;
       }
+      if (ego_is_robot && IsBodyCarried(body)) return true;
     }
     if (has_target) {
       if (body == target_ignore_body_id) return true;

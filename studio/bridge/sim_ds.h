@@ -79,9 +79,11 @@ class SimDsClient {
   bool configured() const noexcept { return configured_; }
   bool has_socket() const noexcept { return sock_.valid(); }
   std::uint64_t last_sequence() const noexcept { return last_sequence_; }
+  std::uint64_t port_file_reads() const noexcept { return port_file_reads_; }
 
-  // Resolves the current target loopback port (re-reading `port_file_` if
-  // configured) and returns `0` when unavailable.
+  // Resolves the current target loopback port (serving the cached port while
+  // `port_file_` metadata is unchanged, re-reading on first call, metadata
+  // change, or send error) and returns `0` when unavailable.
   std::uint16_t ResolvePort() const;
 
   // GET /api/sim/ds status response.
@@ -92,6 +94,18 @@ class SimDsClient {
   ApiResponse HandlePostSimDs(std::string_view body, std::int64_t now_ns);
 
  private:
+  struct PortFileCache {
+    bool valid{false};
+    std::uint16_t port{0};
+    std::uint64_t dev{0};
+    std::uint64_t ino{0};
+    std::int64_t size{0};
+    std::int64_t mtime_sec{0};
+    std::int64_t mtime_nsec{0};
+    std::int64_t ctime_sec{0};
+    std::int64_t ctime_nsec{0};
+  };
+
   bool EnsureSocket();
   bool SendDatagram(std::uint16_t port, const std::uint8_t* data,
                     std::size_t bytes);
@@ -100,6 +114,8 @@ class SimDsClient {
   bool configured_{false};
   std::uint16_t fixed_port_{0};
   std::string port_file_;
+  mutable PortFileCache port_cache_{};
+  mutable std::uint64_t port_file_reads_{0};
   studio::http::ScopedFd sock_;
   talos::driver_station::ModeTracker mode_tracker_;
   std::uint64_t sequence_{0};

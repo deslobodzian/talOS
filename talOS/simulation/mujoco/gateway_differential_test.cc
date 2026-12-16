@@ -151,8 +151,8 @@ Trace RunBoth(const Config& config, double rotor_inertia,
                                    .load = hardware::sim::LoadKind::kRoller}});
   analytic.Start(config);
   Rig plant;
-  const hardware::sim::MotorModel motor =
-      hardware::sim::MotorModelFor(config.motors[0].motor_type.value);
+  const hardware::sim::MotorModel motor = hardware::sim::MotorModelFor(
+      config.motors[0].motor_type.value, config.motors[0].foc);
   const hardware::sim::PlantMotor plant_motor{
       "m",
       gear,
@@ -341,7 +341,8 @@ TEST(MujocoGatewayDifferential, SupplyLimitedSpinUpMatchesTheAnalyticModel) {
 TEST(MujocoGatewayDifferential, TorqueCurrentNeverExceedsItsDemand) {
   constexpr double kDemandA = 20.0;
   const double kt =
-      hardware::sim::MotorModelFor(hardware::MotorType::kKrakenX60)
+      hardware::sim::MotorModelFor(hardware::MotorType::kKrakenX60,
+                                   /*foc=*/true)
           .torque_constant_nm_per_a();
   Config config = OneMotor(1.0, false);
   config.motors[0].foc = true;

@@ -11,7 +11,7 @@ import {AUTO_POLL_INTERVAL_MS, AutoSelectorController, patchRoutineElement, sele
 import {DriveModel, type DriveSocket, RECONNECT_MS, RENDER_MS} from './feed';
 import {type Layout, parseLayout, trackedChannels} from './layout';
 import {fetchAndParseLayout, LayoutReloader, loadField} from './reload';
-import {DrawSchedule, esc, gridStyle, METRICS, outOfView, outOfViewText, Painter, renderGridWidgets, renderShell, renderStatus, type Surface} from './view';
+import {DrawSchedule, esc, gridStyle, METRICS, outOfView, outOfViewText, Painter, patchFieldElement, renderGridWidgets, renderShell, renderStatus, type Surface} from './view';
 
 const root = document.getElementById('drive')!;
 const now = () => performance.now();
@@ -69,7 +69,8 @@ async function run() {
       template.innerHTML = html;
       return template.content.firstElementChild!;
     },
-    patch: patchRoutineElement,
+    patch: (previous, nextHtml) =>
+        patchRoutineElement(previous, nextHtml) || patchFieldElement(previous, nextHtml),
     put: (_index, next, previous) => {
       if (previous) grid.replaceChild(next, previous);
       else grid.appendChild(next);

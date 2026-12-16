@@ -434,8 +434,11 @@ TEST(SimMotorDiagnostics, TorqueCurrentAcceleratesToTheVoltageCeiling) {
     EXPECT_LT(rig.state.motors[0].velocity_rps, 30.0);
     EXPECT_GT(rig.state.motors[0].stator_current_a, 1.5);
     EXPECT_LE(rig.state.motors[0].stator_current_a, 2.0 + 1e-9);
-    rig.Step(800);  // 5 s: at the 4 V ceiling
-    const double ceiling_rps = 4.0 / 12.0 * 100.0;
+    rig.Step(800);  // 5 s: at the 4 V ceiling (Kraken X60 FOC free speed)
+    const double ceiling_rps =
+        4.0 / 12.0 *
+        sim::MotorModelFor(MotorType::kKrakenX60, /*foc=*/true)
+            .free_speed_rps_at_12v;
     const double vel_at_ceiling = rig.state.motors[0].velocity_rps;
     EXPECT_NEAR(vel_at_ceiling, ceiling_rps, 0.01 * ceiling_rps);
     EXPECT_NEAR(rig.state.motors[0].voltage, 4.0, 1e-9);
@@ -1127,6 +1130,62 @@ TEST(SimHardening, TorqueCurrentSoftLimitAndBackdrivenLimitSwitch) {
     ASSERT_TRUE(rig.Read(10000));
     EXPECT_DOUBLE_EQ(rig.backend.applied_voltage(0), 0.0);
   }
+}
+
+// REQ-DEV-10: Configuring foc = true on Kraken X60 or X44 selects the higher
+// stall-torque / lower-resistance FOC winding spec across MotorModelFor,
+// PlantMotors, stator-current diagnostics, and rigid-body acceleration.
+TEST(SimMotorDiagnostics, FocConfigSelectsHigherStallTorqueMotorModel) {
+  const sim::MotorModel x60_trap =
+      sim::MotorModelFor(MotorType::kKrakenX60, /*foc=*/false);
+  const sim::MotorModel x60_foc =
+      sim::MotorModelFor(MotorType::kKrakenX60, /*foc=*/true);
+  EXPECT_GT(x60_foc.stall_torque_nm_at_12v, x60_trap.stall_torque_nm_at_12v);
+  EXPECT_LT(x60_foc.resistance_ohm(), x60_trap.resistance_ohm());
+
+  const sim::MotorModel x44_trap =
+      sim::MotorModelFor(MotorType::kKrakenX44, /*foc=*/false);
+  const sim::MotorModel x44_foc =
+      sim::MotorModelFor(MotorType::kKrakenX44, /*foc=*/true);
+  EXPECT_GT(x44_foc.stall_torque_nm_at_12v, x44_trap.stall_torque_nm_at_12v);
+  EXPECT_LT(x44_foc.resistance_ohm(), x44_trap.resistance_ohm());
+
+  // PlantMotors (MuJoCo) also receives the FOC winding constants.
+  Config cfg_trap = SingleMotorConfig();
+  cfg_trap.motors[0].motor_type.value = MotorType::kKrakenX60;
+  cfg_trap.motors[0].foc = false;
+  Config cfg_foc = cfg_trap;
+  cfg_foc.motors[0].foc = true;
+  const auto plant_trap = sim::PhysicsSimBackend::PlantMotors(cfg_trap);
+  const auto plant_foc = sim::PhysicsSimBackend::PlantMotors(cfg_foc);
+  ASSERT_EQ(plant_trap.size(), 1u);
+  ASSERT_EQ(plant_foc.size(), 1u);
+  EXPECT_LT(plant_foc[0].resistance_ohm, plant_trap[0].resistance_ohm);
+  EXPECT_GT(
+      plant_foc[0].torque_constant_nm_per_a / plant_foc[0].resistance_ohm,
+      plant_trap[0].torque_constant_nm_per_a / plant_trap[0].resistance_ohm);
+
+  // At stall under 12 V without current limits, FOC delivers strictly more
+  // stator current and rigid-body launch acceleration than non-FOC.
+  const auto run_launch = [](bool foc) {
+    Config cfg = SingleMotorConfig();
+    cfg.motors[0].motor_type.value = MotorType::kKrakenX60;
+    cfg.motors[0].foc = foc;
+    cfg.motors[0].stator_limit_a = 0.0;
+    cfg.motors[0].supply_limit_a = 0.0;
+    PhysicsRig rig;
+    rig.backend.SetMechanisms({{.motor = "roller", .inertia_kg_m2 = 0.05}});
+    EXPECT_TRUE(rig.Configure(cfg));
+    EXPECT_TRUE(rig.Apply(Voltage(1, 12.0)));
+    // Step 1 initializes previous_time_; step 2 integrates 5 ms of launch.
+    rig.Step(2);
+    return rig.state.motors[0];
+  };
+  const MotorSample trap = run_launch(false);
+  const MotorSample foc = run_launch(true);
+  EXPECT_GT(foc.stator_current_a, trap.stator_current_a);
+  EXPECT_GT(foc.velocity_rps, trap.velocity_rps);
+  EXPECT_GT(trap.velocity_rps, 0.0);
 }
 
 }  // namespace

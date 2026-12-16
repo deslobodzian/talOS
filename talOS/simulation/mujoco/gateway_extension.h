@@ -136,12 +136,19 @@ class MujocoGatewayExtension final : public GatewayExtension {
   // once at Configure (REQ-DEV-56). Throws std::invalid_argument if empty or
   // containing NUL, std::logic_error if called after Configure.
   void SetSimSceneOut(std::string_view path) override;
+  // Per-piece metadata collected at Configure (supports heterogeneous multi-
+  // piece fields such as Reefscape Coral cylinders + Algae spheres).
+  struct PieceMetadata {
+    int body_id{-1};
+    float radius_m{0.0F};
+    uint8_t class_id{0};
+  };
+
   // Assembles the world (README.md "The MuJoCo gateway") and attaches it to
   // `backend`, which binds it at the gateway's Reconfigure. The game pieces
   // are the model's free bodies but the robot's root, in body order. Throws
   // std::invalid_argument naming the key, flag, file, element or actuator it
-  // refuses, and for a field of more than kMaxGamePieces pieces, or of pieces
-  // of different bounding radii, naming the count or the bodies.
+  // refuses, and for a field of more than kMaxGamePieces pieces.
   void Configure(const config::RobotConfig& config,
                  const hardware::sim::PhysicsOptions& options,
                  hardware::sim::PhysicsSimBackend& backend) override;
@@ -185,6 +192,10 @@ class MujocoGatewayExtension final : public GatewayExtension {
   // The last /sim/telemetry/pieces message AfterTick built, and the AfterTick
   // calls so far (the first is tick 0).
   const ::sim::GamePieces& game_pieces() const { return pieces_; }
+  // Per-piece bounding radius and shape-class metadata in piece order.
+  std::span<const PieceMetadata> piece_metadata() const {
+    return piece_metadata_;
+  }
   // The last /sim/state/wheels message AfterTick built (valid when the robot
   // has swerve wheels).
   const ::sim::WheelContacts& wheel_contacts() const { return wheels_; }
@@ -237,6 +248,7 @@ class MujocoGatewayExtension final : public GatewayExtension {
   ::sim::MatchState match_{};
   TopicCount match_count_;
   std::vector<int> piece_bodies_;  // the pieces' body ids, in piece order
+  std::vector<PieceMetadata> piece_metadata_;
   std::optional<ipc::Publisher<::sim::GamePieces>> pieces_publisher_;
   ::sim::GamePieces pieces_{};
   TopicCount pieces_count_;

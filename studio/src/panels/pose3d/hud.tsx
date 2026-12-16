@@ -2,7 +2,7 @@
 // DOM HUD updates are throttled (~20 Hz) so React reconciliation never
 // competes with uncapped 60/120+ FPS WebGL rendering.
 
-import {memo, useEffect, useState} from 'react';
+import {memo, useEffect, useRef, useState} from 'react';
 import type * as THREE from 'three';
 
 import {
@@ -10,6 +10,7 @@ import {
   readVisionVisibility,
   readWheelContacts,
   resolveViewportPoses,
+  ViewportPoseStabilizer,
   type SimSceneState
 } from '../../data/sim_scene';
 import {useStudio, type Studio} from '../../data/studio';
@@ -122,15 +123,21 @@ function readHudViewState(
     dictionary: readonly ChannelInfo[],
     poseTopic: string|undefined,
     mechanismRig: MechanismRig|null,
-    mechanismsEnabled: boolean): HudViewState {
+    mechanismsEnabled: boolean,
+    stabilizer?: ViewportPoseStabilizer|null,
+    nowSec?: number): HudViewState {
   const snapshot = studio.source.snapshotAtCursor();
   const reading = readChassisFromStudio(studio);
   const simChassisStale = isChannelStaleInStudio(studio, 'sim/state/chassis/x_m');
   const egoPose = readEgoPose3d(snapshot, dictionary, poseTopic);
   const egoPoseStale = isChannelStaleInStudio(
       studio, egoPose ? `${egoPose.owner}/state/x_m` : 'ego_pose3d/state/x_m');
-  const poses = resolveViewportPoses(
+  const rawPoses = resolveViewportPoses(
       reading, snapshot, dictionary, poseTopic, simChassisStale, egoPoseStale);
+  const isLiveSmooth = studio.playback.mode === 'LIVE_STREAMING' && !studio.recorded;
+  const poses = stabilizer && nowSec !== undefined ?
+      stabilizer.stabilize(rawPoses, nowSec, isLiveSmooth) :
+      rawPoses;
   const validReading = poses.primary;
   const isStale = validReading?.stale === true;
 
@@ -237,6 +244,9 @@ export const Pose3dHud = memo(function Pose3dHud({
 }) {
   const studio = useStudio();
   const isBrowser = typeof window !== 'undefined';
+  const stabilizerRef = useRef<ViewportPoseStabilizer|null>(null);
+  const stabilizer = stabilizerRef.current ??
+      (stabilizerRef.current = new ViewportPoseStabilizer());
   const [hudState, setHudState] = useState<HudViewState>(() =>
       readHudViewState(
           studio, simScene, dictionary, poseTopic, mechanismRig, mechanismsEnabled));
@@ -247,9 +257,11 @@ export const Pose3dHud = memo(function Pose3dHud({
     let timerId: ReturnType<typeof setTimeout>|null = null;
 
     const refresh = () => {
-      lastUpdateMs = performance.now();
+      const nowMs = performance.now();
+      lastUpdateMs = nowMs;
       const next = readHudViewState(
-          studio, simScene, dictionary, poseTopic, mechanismRig, mechanismsEnabled);
+          studio, simScene, dictionary, poseTopic, mechanismRig, mechanismsEnabled,
+          stabilizer, nowMs / 1000);
       setHudState(prev => hudViewEqual(prev, next) ? prev : next);
     };
 
@@ -275,7 +287,7 @@ export const Pose3dHud = memo(function Pose3dHud({
       unsub();
       if (timerId !== null) clearTimeout(timerId);
     };
-  }, [isBrowser, studio, simScene, dictionary, poseTopic, mechanismRig, mechanismsEnabled]);
+  }, [isBrowser, studio, simScene, dictionary, poseTopic, mechanismRig, mechanismsEnabled, stabilizer]);
 
   const hud = isBrowser ?
       hudState :
@@ -288,11 +300,11 @@ export const Pose3dHud = memo(function Pose3dHud({
       {hud.poseAvailable ? <>
         <span className={`pose3d-reading${hud.isStale ? ' stale' : ''}`}>
           <span className="pose3d-label">XYZ</span>
-          <span className="pose3d-val">{hud.xyzText}</span>
+          <span className="pose3d-val pose3d-val-xyz">{hud.xyzText}</span>
         </span>
         <span className={`pose3d-reading${hud.isStale ? ' stale' : ''}`}>
           <span className="pose3d-label">RPY</span>
-          <span className="pose3d-val">{hud.rpyText}</span>
+          <span className="pose3d-val pose3d-val-rpy">{hud.rpyText}</span>
         </span>
       </> : <span className="pose3d-status warn" role="status">Pose unavailable</span>}
 
@@ -302,7 +314,7 @@ export const Pose3dHud = memo(function Pose3dHud({
       {hud.deltaText !== null && <span
           className={`pose3d-reading${hud.isStale ? ' stale' : hud.deltaHigh ? ' warn' : ''}`}>
         <span className="pose3d-label">ΔEst</span>
-        <span className="pose3d-val">{hud.deltaText}</span>
+        <span className="pose3d-val pose3d-val-delta">{hud.deltaText}</span>
       </span>}
 
       {hud.slipText !== null && <span
@@ -310,19 +322,19 @@ export const Pose3dHud = memo(function Pose3dHud({
               hud.slipTone === 'error' ? ' error' :
               hud.slipTone === 'warn' ? ' warn' : ''}`}>
         <span className="pose3d-label">Slip</span>
-        <span className="pose3d-val">{hud.slipText}</span>
+        <span className="pose3d-val pose3d-val-slip">{hud.slipText}</span>
       </span>}
 
       {hud.minLoadText !== null && <span
           className={`pose3d-reading${hud.isStale ? ' stale' : hud.wheelLifted ? ' error' : ''}`}>
         <span className="pose3d-label">Min Load</span>
-        <span className="pose3d-val">{hud.minLoadText}</span>
+        <span className="pose3d-val pose3d-val-load">{hud.minLoadText}</span>
       </span>}
 
       {hud.tagsText !== null && <span
           className={`pose3d-reading${hud.isStale ? ' stale' : ''}`}>
         <span className="pose3d-label">Tags</span>
-        <span className="pose3d-val">{hud.tagsText}</span>
+        <span className="pose3d-val pose3d-val-tags">{hud.tagsText}</span>
       </span>}
 
       {hud.worldAvailable && <span
@@ -336,7 +348,7 @@ export const Pose3dHud = memo(function Pose3dHud({
           className={`pose3d-reading${hud.isStale ? ' stale' : ''}`}
           title={hud.mechanismTooltip}>
         <span className="pose3d-label">Mech</span>
-        <span className="pose3d-val">
+        <span className="pose3d-val pose3d-val-mech">
           {hud.mechEnabled ?
               `${hud.mechActive}/${hud.mechTotal}` :
               `OFF (${hud.mechTotal})`}

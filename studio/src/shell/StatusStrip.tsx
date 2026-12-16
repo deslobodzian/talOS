@@ -138,41 +138,41 @@ export function StatusStrip() {
       <small>DS</small>
       <b>{ds.mode ? MODE_LABEL[ds.mode] : '—'}{dsStale && <em className="text-warn"> · STALE</em>}</b>
     </span>
-    <Item label="Enabled" channel="hw/state/driver_station/enabled"
+    <Item label="Enabled" extraClass="item-enabled" channel="hw/state/driver_station/enabled"
           tone={ds.enabled === null ? undefined : ds.enabled ? 'ok' : 'warn'}
           unknown={ds.enabled === null}
           value={ds.enabled === null ? '—' : ds.enabled ? 'yes' : 'no'}/>
-    <Item label="Battery" channel="hw/status/battery_v"
+    <Item label="Battery" extraClass="item-battery" channel="hw/status/battery_v"
           tone={batteryV !== null && batteryV < 11.5 ? 'warn' : undefined}
           unknown={batteryV === null}
           value={batteryV === null ? '—' : number(batteryV, 1) + ' V'}/>
-    <Item label="Link age" channel="hw/status/state_age_us"
+    <Item label="Link age" extraClass="item-link-age" channel="hw/status/state_age_us"
           tone={stateAgeUs !== null && stateAgeUs > LINK_AGE_WARN_US ? 'warn' : undefined}
           unknown={stateAgeUs === null}
           value={stateAgeUs === null ? '—' : duration(stateAgeUs * 1e3)}/>
     <span data-freshness={alertSummary.availability}
-          className={'status-item' +
+          className={'status-item item-alerts' +
                      (alertsTone ? ' ' + alertsTone : '') +
                      (alertUnknown ? ' unknown' : '')}>
       <small>Alerts</small>
       <b>{alertsValue}</b>
     </span>
-    <Item label="Brownout" channel="hw/status/brownout"
+    <Item label="Brownout" extraClass="item-brownout" channel="hw/status/brownout"
           tone={power.brownout ? 'warn' : undefined}
           unknown={power.brownout === null}
           value={power.brownout === null ? '—' : power.brownout ? 'yes' : 'no'}/>
-    <Item label="Match" channel="hw/state/driver_station/match_time_s"
+    <Item label="Match" extraClass="item-match" channel="hw/state/driver_station/match_time_s"
           unknown={matchTimeS === null}
           value={matchTime(matchTimeS)}/>
-    <Item label="Alliance" channel="hw/state/driver_station/alliance"
+    <Item label="Alliance" extraClass="item-alliance" channel="hw/state/driver_station/alliance"
           unknown={ds.alliance === null}
           value={ds.alliance ?? '—'}/>
-    <Item label="Nodes" unknown={nodes === null}
+    <Item label="Nodes" extraClass="item-nodes" unknown={nodes === null}
           tone={nodes !== null && nodes.alive === null ? 'warn' : undefined}
           value={nodes === null ? '—' : nodes.alive === null ?
               <>?/{nodes.total}<em className="text-warn"> · STALE</em></> :
               `${nodes.alive}/${nodes.total}`}/>
-    <Item label="Estimator" channel={estimator?.channel}
+    <Item label="Estimator" extraClass="item-estimator" channel={estimator?.channel}
           tone={estimator?.valid === false ? 'warn' : undefined}
           unknown={estimator === null || estimator.valid === null}
           value={estimator === null || estimator.valid === null ? '—' :

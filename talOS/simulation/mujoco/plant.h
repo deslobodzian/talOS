@@ -19,6 +19,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "talOS/hardware/sim_plant.h"
@@ -30,6 +31,10 @@ struct mjData_;
 
 namespace talos::simulation::mujoco {
 
+namespace internal {
+struct ContactFilterState;
+}  // namespace internal
+
 // MuJoCo's log handling is process-wide (3.17.0 engine_util_errmem.c): by
 // default it appends every warning to MUJOCO_LOG.TXT in the working directory
 // and an engine error (an arena overflow inside mj_step, say) exits the
@@ -39,6 +44,9 @@ namespace talos::simulation::mujoco {
 // exits 1; and the warning every MakePlant raises by design ("Attaching a spec
 // with an empty prefix") is dropped, while every other warning still prints.
 void InstallMujocoProcessHandlers();
+
+enum class SolverType : uint8_t { kPgs, kCg, kNewton };
+enum class FrictionCone : uint8_t { kPyramidal, kElliptic };
 
 struct PlantModel {
   std::string field_xml;  // field MJCF path; empty: flat carpet built in code
@@ -53,6 +61,14 @@ struct PlantModel {
   // Deterministic pre-compile physical perturbation overrides applied to the
   // robot mjSpec before mj_compile (REQ-DEV-53). Default is identity.
   hardware::sim::PlantPerturbations perturbations{};
+  // Configurable solver arena and integrator options (defaults match
+  // REQ-DEV-37: 64 MiB arena, 5 ms timestep, CG solver, 20 iterations,
+  // elliptic cone).
+  std::size_t arena_bytes{std::size_t{64} << 20};
+  double timestep_s{0.005};
+  SolverType solver{SolverType::kCg};
+  int iterations{20};
+  FrictionCone cone{FrictionCone::kElliptic};
 };
 
 // Maximum swerve wheel modules reported per robot (matches sim.WheelContacts).
@@ -151,12 +167,17 @@ class MujocoPlant final : public hardware::sim::ExternalPlant {
   // How many times a bound rotor's speed rose above Gateway::kMaxRotorRps
   // (one per excursion, not per Step): logged by the caller, not fatal (Q9).
   uint64_t overspeed_excursions() const { return overspeed_excursions_; }
-  // The compiled world and its state, for a truth publisher; the plant owns
-  // both and changes them only in Bind, AddRules (a rule's Attach) and Step
-  // (Step rewrites the bound actuators' gain, bias and force range, and its
-  // rules write what world_rules.h allows).
+  // The compiled world and its state, for a truth publisher; mjModel is
+  // strictly immutable after compile and mjData changes only in Bind,
+  // AddRules, Step, and Reset.
   const mjModel_* model() const { return model_.get(); }
   const mjData_* data() const { return data_.get(); }
+  // Fast in-place reset (mj_resetData + rule Reset): zero XML re-parse, zero
+  // mj_compile, clears failed_, and resets all attached rules and contact
+  // overrides. When `seed != 0`, stochastic rules re-seed from `seed`.
+  bool Reset(uint64_t seed = 0);
+  // True iff any attached WorldRules reports `body_id` as carried by the robot.
+  bool IsBodyCarried(int body_id) const noexcept;
   // The robot model's root body in model(): every robot body is in its
   // subtree (body_rootid), and no other body is.
   int robot_root_body() const { return root_body_; }
@@ -220,8 +241,13 @@ class MujocoPlant final : public hardware::sim::ExternalPlant {
   struct Actuator {
     std::string motor;  // its name, the actuator's
     int id{-1};
-    int ctrl{-1};        // d->ctrl index
-    int output{-1};      // actuator_length / moment row
+    int ctrl{-1};       // d->ctrl index (net clamped torque)
+    int output{-1};     // actuator_length / moment row
+    int bemf_id{-1};    // unnamed companion affine back-EMF actuator
+    int bemf_ctrl{-1};  // d->ctrl index (implicit back-EMF damping)
+    bool is_joint{false};
+    int joint_dof{-1};
+    double joint_gear{1.0};
     std::string target;  // joint or tendon name, for the binding table
     // From MakePlant's motors: compiled into the actuator's damping, G²·b_m.
     double gear{1.0};
@@ -279,8 +305,23 @@ class MujocoPlant final : public hardware::sim::ExternalPlant {
     double rbound{0.0};
   };
 
-  MujocoPlant() = default;
+  struct LeafFreeBody {
+    int body{-1};
+    int jnt{-1};
+    int qpos{-1};
+    int dof{-1};
+    int geom_start{0};
+    int geom_num{0};
+  };
+
+  MujocoPlant();
   void BuildRayIndex();
+  void BuildLeafFreeBodyIndex();
+  bool SyncChangedLeafFreeBodies(bool& non_leaf_qpos_changed,
+                                 bool& non_leaf_qvel_changed);
+  void ApplyMotorControls(std::span<const hardware::sim::PlantDrive> drives,
+                          bool pos_kinematics_fresh);
+  void ClearMotorQfrcDeltas();
   // Brings positions, tendons, transmissions and (for a free root or swerve
   // wheels) body velocities up to the current qpos and qvel, then the rotors
   // and chassis. Callers that already ran mj_kinematics/mj_comPos/mj_comVel
@@ -294,9 +335,13 @@ class MujocoPlant final : public hardware::sim::ExternalPlant {
 
   std::unique_ptr<mjModel_, ModelDeleter> model_;
   std::unique_ptr<mjData_, DataDeleter> data_;
+  std::unique_ptr<internal::ContactFilterState> contact_filter_;
   uint32_t step_us_{};
+  double start_yaw_rad_{0.0};
+  bool has_tendon_actuator_{false};
   std::vector<Actuator> actuators_;
   std::vector<Bound> bound_;
+  std::vector<std::pair<int, double>> bemf_qfrc_deltas_;
   std::vector<hardware::sim::PlantRotor> rotors_;  // by motor of the last Bind
   std::vector<bool> overspeed_;                    // by entry of bound_
   std::vector<Input> inputs_;
@@ -305,6 +350,10 @@ class MujocoPlant final : public hardware::sim::ExternalPlant {
   std::vector<RayDynamicSphere> ray_dynamic_spheres_;
   std::vector<RayDynamicGeom> ray_dynamic_other_;
   bool ray_use_fallback_{false};
+  std::vector<LeafFreeBody> leaf_free_bodies_;
+  std::vector<int> qpos_to_leaf_;
+  std::vector<int> dof_to_leaf_;
+  std::vector<uint8_t> leaf_dirty_;
   std::vector<Binding> bindings_;
   std::string binding_table_;
   uint64_t overspeed_excursions_{};

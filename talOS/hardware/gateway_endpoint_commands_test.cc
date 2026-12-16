@@ -980,5 +980,55 @@ TEST(Endpoint,
   EXPECT_EQ(ack->config_id, ConfigurationId(cfg));
 }
 
+uint64_t g_advancing_endpoint_clock_us = 0;
+uint64_t AdvancingEndpointClock() {
+  g_advancing_endpoint_clock_us += 25;
+  return g_advancing_endpoint_clock_us;
+}
+
+// REQ-RT-25: While steadily enabled, Endpoint::Tick drains and accepts ready
+// UDP commands before Gateway::Tick steps/reads the backend so commands apply
+// on the current 5 ms tick (not one tick later), and stays active when a
+// real-time Gateway clock advances between Accept() and Tick().
+TEST(Endpoint, AppliesReadyCommandOnCurrentTickEvenWithAdvancingClock) {
+  EndpointRig<SimBackend> rig{3021};
+  ASSERT_TRUE(rig.gateway.Reconfigure(SwerveConfig(true)));
+  ASSERT_TRUE(rig.ConnectSynchronous());
+  g_advancing_endpoint_clock_us = 10'000;
+  rig.gateway.SetClock(&AdvancingEndpointClock);
+
+  const auto receive_state = [&]() -> std::optional<State> {
+    protocol::DecodedFrame frame{};
+    while (rig.companion.TryReceive(&frame) == protocol::UdpStatus::kOk) {
+      if (frame.header.type != protocol::FrameType::kHardwareState) continue;
+      State state{};
+      if (Decode({frame.payload, frame.payload_size}, state)) return state;
+    }
+    return std::nullopt;
+  };
+
+  ASSERT_EQ(rig.endpoint.Tick(10'000, /*enabled=*/true),
+            protocol::UdpStatus::kOk);
+  const auto initial = receive_state();
+  ASSERT_TRUE(initial.has_value());
+  ASSERT_TRUE(initial->flags & kEnabled);
+  ASSERT_DOUBLE_EQ(initial->motors[0].velocity_rps, 0.0);
+
+  Command cmd = Request(rig.gateway);
+  cmd.motors[0].demand = 7.5;
+  SendCommand(rig.companion, cmd, 15'000, protocol::kFlagNone, /*sequence=*/1);
+  g_advancing_endpoint_clock_us = 15'000;
+
+  ASSERT_EQ(rig.endpoint.Tick(15'000, /*enabled=*/true),
+            protocol::UdpStatus::kOk);
+  const auto stepped = receive_state();
+  ASSERT_TRUE(stepped.has_value());
+  EXPECT_TRUE(rig.endpoint.drained().accepted);
+  EXPECT_TRUE(stepped->flags & kCommandActive);
+  EXPECT_EQ(stepped->last_command_sequence, 1u);
+  EXPECT_DOUBLE_EQ(stepped->motors[0].velocity_rps, 7.5);
+  EXPECT_EQ(rig.gateway.last_command_expiry().count, 0u);
+}
+
 }  // namespace
 }  // namespace talos::hardware

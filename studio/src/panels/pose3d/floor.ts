@@ -11,6 +11,13 @@ import type {FieldSize} from '../../data/manifest';
 // side, one line a metre.
 export const NO_FIELD_GRID_M = 20;
 
+// Drop the floor slab's top face 2 mm below z = 0 so it never Z-fights with
+// coplanar field GLB carpet faces at z = 0.000.
+export const FLOOR_SLAB_HEIGHT_M = 0.08;
+export const FLOOR_SLAB_TOP_OFFSET_M = -0.002;
+export const FLOOR_SLAB_CENTER_Z_M =
+    FLOOR_SLAB_TOP_OFFSET_M - FLOOR_SLAB_HEIGHT_M / 2;
+
 export type Floor = {
   // The field's slab, x by y metres, centred at `centre`; null with no field.
   slab: {length_m: number; width_m: number}|null;

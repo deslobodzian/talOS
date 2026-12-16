@@ -21,7 +21,11 @@ import {parsePose3dConfig, pose3dPanel} from '../src/panels/pose3d';
 import {
   buildWorldObjectsGroup,
   disposeObject3D,
+  PIECE_HALO_CONFIRMED_OPACITY,
+  PIECE_HALO_RADIUS_SCALE,
   TrackBadgePool,
+  WORLD_ABSENT_GRACE_MS,
+  WORLD_COAST_HYSTERESIS_MS,
   WORLD_COLORS,
   WorldObjectsPool
 } from '../src/panels/pose3d/world_objects';
@@ -364,4 +368,99 @@ test('WorldObjectsPool reuses Three.js objects across ticks, skips unchanged upd
   pool.dispose();
   // Calling update after dispose is a safe no-op.
   assert.equal(pool.update(world1, {showMeta: true, stale: false}), false);
+});
+
+// REQ-DEV-56: When live MuJoCo GamePiecesMesh is active, WorldObjectsMesh
+// renders tracked FUEL as a translucent outer halo (radius * 1.12,
+// depthWrite: false) so perceived tracks never Z-fight with sim-truth balls.
+test('WorldObjectsPool and buildWorldObjectsGroup render translucent 1.12x halo when simPiecesActive is true', () => {
+  const world = readWorldState(makeWorldSnapshot());
+  const built = buildWorldObjectsGroup(world, {
+    showMeta: false,
+    stale: false,
+    simPiecesActive: true
+  });
+  const builtMesh = built.getObjectByName('world-game-pieces-confirmed') as THREE.InstancedMesh;
+  const builtMat = builtMesh.material as THREE.MeshStandardMaterial;
+  assert.equal(builtMat.transparent, true);
+  assert.equal(builtMat.depthWrite, false);
+  assert.equal(builtMat.opacity, PIECE_HALO_CONFIRMED_OPACITY);
+  const mat = new THREE.Matrix4();
+  const pos = new THREE.Vector3();
+  const quat = new THREE.Quaternion();
+  const scale = new THREE.Vector3();
+  builtMesh.getMatrixAt(0, mat);
+  mat.decompose(pos, quat, scale);
+  assert.ok(Math.abs(scale.x - 0.075 * PIECE_HALO_RADIUS_SCALE) < 1e-5);
+  disposeObject3D(built);
+
+  const pool = new WorldObjectsPool();
+  assert.equal(pool.update(world, {showMeta: false, stale: false, simPiecesActive: true}), true);
+  const poolMesh = pool.group.getObjectByName('world-game-pieces-confirmed') as THREE.InstancedMesh;
+  const poolMat = poolMesh.material as THREE.MeshStandardMaterial;
+  assert.equal(poolMat.transparent, true);
+  assert.equal(poolMat.depthWrite, false);
+  poolMesh.getMatrixAt(0, mat);
+  mat.decompose(pos, quat, scale);
+  assert.ok(Math.abs(scale.x - 0.075 * PIECE_HALO_RADIUS_SCALE) < 1e-5);
+  pool.dispose();
+});
+
+// REQ-DEV-56: WorldObjectsPool applies 250 ms Confirmed->Coasted hysteresis
+// (preventing opacity strobing) and 250 ms transient-absence grace (preventing
+// Canvas2D texture/pool teardown on a 1-tick absent channel).
+test('WorldObjectsPool applies 250 ms coasting hysteresis and absent-channel grace without disposing pools', () => {
+  assert.equal(WORLD_COAST_HYSTERESIS_MS, 250);
+  assert.equal(WORLD_ABSENT_GRACE_MS, 250);
+  const pool = new WorldObjectsPool();
+  const confirmedSnap = makeWorldSnapshot();
+  const coastedSnap = makeWorldSnapshot({
+    'world/state/objects/0/tracking_state': WORLD_TRACKING_STATE.Coasted
+  });
+
+  // t = 1000 ms: Confirmed piece #10 enters confirmed mesh.
+  assert.equal(pool.update(readWorldState(confirmedSnap), {showMeta: true, nowMs: 1000}), true);
+  const confirmedMesh = pool.group.getObjectByName('world-game-pieces-confirmed') as THREE.InstancedMesh;
+  const tentativeMesh = pool.group.getObjectByName('world-game-pieces-tentative') as THREE.InstancedMesh;
+  const robot11 = pool.group.getObjectByName('world-robot-11');
+  const sprite11 = pool.group.getObjectByName('track-id-11') as THREE.Sprite;
+  const tex11 = sprite11.material.map!;
+  assert.equal(confirmedMesh.count, 1);
+  assert.equal(tentativeMesh.count, 0);
+
+  // t = 1050 ms and t = 1200 ms (< 250 ms): Coasted piece stays confirmed (zero strobing).
+  pool.update(readWorldState(coastedSnap), {showMeta: true, nowMs: 1050});
+  assert.equal(confirmedMesh.count, 1);
+  assert.equal(tentativeMesh.count, 0);
+  pool.update(readWorldState(coastedSnap), {showMeta: true, nowMs: 1200});
+  assert.equal(confirmedMesh.count, 1);
+  assert.equal(tentativeMesh.count, 0);
+
+  // Brief recovery to Confirmed resets coast timer.
+  pool.update(readWorldState(confirmedSnap), {showMeta: true, nowMs: 1220});
+  pool.update(readWorldState(coastedSnap), {showMeta: true, nowMs: 1240});
+  pool.update(readWorldState(coastedSnap), {showMeta: true, nowMs: 1450});
+  assert.equal(confirmedMesh.count, 1, 'coasted < 250 ms after re-confirmation stays confirmed');
+
+  // Sustained Coasted >= 250 ms (1240 -> 1500 ms) transitions cleanly to tentative mesh.
+  pool.update(readWorldState(coastedSnap), {showMeta: true, nowMs: 1500});
+  assert.equal(confirmedMesh.count, 0);
+  assert.equal(tentativeMesh.count, 1);
+
+  // Transient absent `/world/state` (< 250 ms) holds pool & Canvas2D textures intact.
+  let texDisposed = 0;
+  const origDispose = tex11.dispose.bind(tex11);
+  tex11.dispose = () => { texDisposed++; origDispose(); };
+  assert.equal(pool.update(readWorldState(null), {showMeta: true, nowMs: 1520}), false);
+  assert.equal(pool.update(readWorldState(null), {showMeta: true, nowMs: 1720}), false);
+  assert.equal(pool.group.visible, true);
+  assert.equal(pool.group.getObjectByName('world-robot-11'), robot11);
+  assert.equal(texDisposed, 0);
+
+  // Sustained absence >= 250 ms (1520 -> 1780 ms) hides and prunes cleanly.
+  assert.equal(pool.update(readWorldState(null), {showMeta: true, nowMs: 1780}), true);
+  assert.equal(pool.group.visible, false);
+  assert.equal(pool.activeEntryCount, 0);
+  assert.equal(texDisposed, 1);
+  pool.dispose();
 });

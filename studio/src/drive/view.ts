@@ -819,6 +819,125 @@ export function renderShell(layout: Layout, status = '', grid = ''): string {
       '</div>';
 }
 
+// Updates an existing `.w-field` widget element in place so 10 Hz telemetry
+// paints mutate the `<svg class="field">` viewBox, trail points, robot
+// transform, and status notes without destroying and reparsing the SVG DOM.
+// Returns true when patched in place, or false to fall back to replacement.
+export function patchFieldElement(previous: Element, nextHtml: string): boolean {
+  if (!previous.classList.contains('w-field')) return false;
+  const doc = previous.ownerDocument;
+  if (!doc) return false;
+  const template = doc.createElement('template');
+  template.innerHTML = nextHtml;
+  const next = template.content.firstElementChild;
+  if (!next || !next.classList.contains('w-field')) return false;
+
+  const prevSvg = previous.querySelector('svg.field');
+  const nextSvg = next.querySelector('svg.field');
+  if (!prevSvg || !nextSvg) return false;
+
+  const syncAttr = (el: Element, name: string, value: string|null) => {
+    if (value === null) {
+      if (el.getAttribute(name) !== null) el.removeAttribute(name);
+    } else if (el.getAttribute(name) !== value) {
+      el.setAttribute(name, value);
+    }
+  };
+  const directChild = (parent: Element, predicate: (el: Element) => boolean): Element|null => {
+    for (let i = 0; i < parent.children.length; i++) {
+      const child = parent.children[i];
+      if (predicate(child)) return child;
+    }
+    return null;
+  };
+
+  if (previous.className !== next.className) previous.className = next.className;
+  syncAttr(previous, 'style', next.getAttribute('style'));
+
+  // Sync header title and STALE tag without recreating <header>.
+  const prevHeader = directChild(previous, el => el.tagName.toLowerCase() === 'header');
+  const nextHeader = directChild(next, el => el.tagName.toLowerCase() === 'header');
+  if (prevHeader && nextHeader) {
+    const prevH2 = prevHeader.querySelector('h2');
+    const nextH2 = nextHeader.querySelector('h2');
+    if (prevH2 && nextH2 && prevH2.textContent !== nextH2.textContent) {
+      prevH2.textContent = nextH2.textContent;
+    }
+    const prevStale = prevHeader.querySelector('.tag-stale');
+    const nextStale = nextHeader.querySelector('.tag-stale');
+    if (nextStale && !prevStale) prevHeader.appendChild(nextStale.cloneNode(true));
+    else if (!nextStale && prevStale) prevStale.remove();
+  }
+
+  // Sync SVG viewBox and floor primitives (carpet+mid or grid+axis) in place.
+  syncAttr(prevSvg, 'viewBox', nextSvg.getAttribute('viewBox'));
+  const prevCarpet = prevSvg.querySelector('.carpet');
+  const nextCarpet = nextSvg.querySelector('.carpet');
+  if (Boolean(prevCarpet) !== Boolean(nextCarpet)) {
+    for (const sel of ['.carpet', '.mid', '.grid', '.axis']) {
+      prevSvg.querySelector(sel)?.remove();
+    }
+    const anchor = prevSvg.querySelector('polyline.trail') ?? prevSvg.querySelector('g');
+    for (const sel of ['.carpet', '.mid', '.grid', '.axis']) {
+      const el = nextSvg.querySelector(sel);
+      if (el) prevSvg.insertBefore(el.cloneNode(true), anchor);
+    }
+  } else if (prevCarpet && nextCarpet) {
+    syncAttr(prevCarpet, 'width', nextCarpet.getAttribute('width'));
+    syncAttr(prevCarpet, 'height', nextCarpet.getAttribute('height'));
+    const prevMid = prevSvg.querySelector('.mid');
+    const nextMid = nextSvg.querySelector('.mid');
+    if (prevMid && nextMid) {
+      for (const attr of ['x1', 'y1', 'x2', 'y2']) {
+        syncAttr(prevMid, attr, nextMid.getAttribute(attr));
+      }
+    }
+  } else {
+    const prevGrid = prevSvg.querySelector('.grid');
+    const nextGrid = nextSvg.querySelector('.grid');
+    if (prevGrid && nextGrid) syncAttr(prevGrid, 'd', nextGrid.getAttribute('d'));
+  }
+
+  // Sync trail polyline in place.
+  const prevTrail = prevSvg.querySelector('polyline.trail');
+  const nextTrail = nextSvg.querySelector('polyline.trail');
+  const prevRobot = prevSvg.querySelector('g');
+  if (prevTrail && nextTrail) {
+    syncAttr(prevTrail, 'points', nextTrail.getAttribute('points'));
+  } else if (!prevTrail && nextTrail) {
+    prevSvg.insertBefore(nextTrail.cloneNode(true), prevRobot);
+  } else if (prevTrail && !nextTrail) {
+    prevTrail.remove();
+  }
+
+  // Sync robot <g> transform attribute in place without recreating the SVG group.
+  const nextRobot = nextSvg.querySelector('g');
+  if (prevRobot && nextRobot) {
+    syncAttr(prevRobot, 'transform', nextRobot.getAttribute('transform'));
+  } else if (!prevRobot && nextRobot) {
+    prevSvg.appendChild(nextRobot.cloneNode(true));
+  } else if (prevRobot && !nextRobot) {
+    prevRobot.remove();
+  }
+
+  // Sync optional status notes row below the SVG.
+  const prevBody = directChild(previous, el => el.classList.contains('body'));
+  const nextBody = directChild(next, el => el.classList.contains('body'));
+  if (prevBody && nextBody) {
+    const prevRow = directChild(prevBody, el => el.classList.contains('row'));
+    const nextRow = directChild(nextBody, el => el.classList.contains('row'));
+    if (prevRow && nextRow) {
+      if (prevRow.innerHTML !== nextRow.innerHTML) prevRow.innerHTML = nextRow.innerHTML;
+    } else if (!prevRow && nextRow) {
+      prevBody.appendChild(nextRow.cloneNode(true));
+    } else if (prevRow && !nextRow) {
+      prevRow.remove();
+    }
+  }
+
+  return true;
+}
+
 // The whole page as one frame draws it.
 export function renderDashboard(layout: Layout, model: DriveModel, now: number,
                                 autoState: AutoSelectorViewState|null = null): string {

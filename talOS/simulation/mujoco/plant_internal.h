@@ -75,6 +75,7 @@ struct CompiledActuatorSpec {
   std::string motor;
   double gear{1.0};
   double no_load_damping_nm_per_radps{0.0};
+  int bemf_id{-1};
 };
 
 // Result of MJCF spec validation, perturbation, attachment, option-table
@@ -87,5 +88,13 @@ struct CompiledWorld {
 
 CompiledWorld CompileWorld(const PlantModel& model,
                            std::span<const hardware::sim::PlantMotor> motors);
+
+// POD-only setjmp/longjmp wrappers around MuJoCo C entry points so an engine
+// mjLOG_ERROR inside mj_step/mj_forward fails only the active MujocoPlant
+// instead of calling std::exit(1) across a multi-env process.
+bool RunGuardedMjStep(const mjModel* m, mjData* d, char* err_buf,
+                      std::size_t err_cap) noexcept;
+bool RunGuardedMjForward(const mjModel* m, mjData* d, char* err_buf,
+                         std::size_t err_cap) noexcept;
 
 }  // namespace talos::simulation::mujoco::internal

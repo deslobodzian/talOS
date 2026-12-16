@@ -6,11 +6,13 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <csetjmp>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <sstream>
 #include <string>
@@ -21,6 +23,7 @@
 
 #include "talOS/hardware/gateway.h"
 #include "talOS/simulation/mujoco/plant_internal.h"
+#include "talOS/simulation/mujoco/world_rules_internal.h"
 
 namespace talos::simulation::mujoco {
 
@@ -30,7 +33,6 @@ using hardware::sim::PlantMotor;
 using internal::At;
 using internal::IsHorizontalAxis;
 using internal::IsUnitZAxis;
-using internal::kArenaBytes;
 using internal::kTwoPi;
 using internal::Refuse;
 using internal::Yaw;
@@ -54,18 +56,37 @@ std::string JointOrTendon(const mjModel* m, int actuator) {
 
 // MuJoCo's log handler before InstallMujocoProcessHandlers replaced it.
 std::atomic<mjfLogHandler> previous_log_handler{nullptr};
+std::mutex log_handler_install_mutex;
 
-// Errors end the process naming the plant (MuJoCo requires an error handler
-// not to return); the warning every MakePlant raises by design is dropped;
-// everything else goes to MuJoCo's own handler, set to the console only.
+// Thread-local error trap armed around mj_step / mj_forward so a MuJoCo engine
+// error fails only the active MujocoPlant instead of calling std::exit(1) in a
+// multi-env / RL process. Unarmed raw mju_error calls still print and exit 1
+// as MuJoCo requires (error handlers must not return).
+struct ErrorTrap {
+  bool active{false};
+  std::jmp_buf env{};
+  char* out{nullptr};
+  std::size_t cap{0};
+};
+thread_local ErrorTrap tls_error_trap{};
+
 void GatewayLogHandler(const mjLogMessage* message) {
   if (message == nullptr) return;
   if (message->level == mjLOG_ERROR) {
-    std::fprintf(stderr, "mujoco plant: MuJoCo error%s%s: %s\n",
-                 message->func != nullptr ? " in " : "",
-                 message->func != nullptr ? message->func : "",
-                 message->subject);
+    const char* func = message->func != nullptr ? message->func : "";
+    const char* in_prefix = message->func != nullptr ? " in " : "";
+    const char* subject = message->subject;
+    std::fprintf(stderr, "mujoco plant: MuJoCo error%s%s: %s\n", in_prefix,
+                 func, subject);
     std::fflush(stderr);
+    if (tls_error_trap.active) {
+      if (tls_error_trap.out != nullptr && tls_error_trap.cap > 0) {
+        std::snprintf(tls_error_trap.out, tls_error_trap.cap,
+                      "mujoco engine error%s%s: %s", in_prefix, func, subject);
+      }
+      tls_error_trap.active = false;
+      std::longjmp(tls_error_trap.env, 1);
+    }
     std::exit(1);
   }
   if (message->level == mjLOG_WARNING &&
@@ -82,7 +103,50 @@ void GatewayLogHandler(const mjLogMessage* message) {
 
 }  // namespace
 
+namespace internal {
+
+bool RunGuardedMjStep(const mjModel* m, mjData* d, char* err_buf,
+                      std::size_t err_cap) noexcept {
+  if (err_buf != nullptr && err_cap > 0) err_buf[0] = '\0';
+  tls_error_trap.out = err_buf;
+  tls_error_trap.cap = err_cap;
+  tls_error_trap.active = true;
+  if (setjmp(tls_error_trap.env) != 0) {
+    tls_error_trap.active = false;
+    tls_error_trap.out = nullptr;
+    tls_error_trap.cap = 0;
+    return false;
+  }
+  mj_step(m, d);
+  tls_error_trap.active = false;
+  tls_error_trap.out = nullptr;
+  tls_error_trap.cap = 0;
+  return true;
+}
+
+bool RunGuardedMjForward(const mjModel* m, mjData* d, char* err_buf,
+                         std::size_t err_cap) noexcept {
+  if (err_buf != nullptr && err_cap > 0) err_buf[0] = '\0';
+  tls_error_trap.out = err_buf;
+  tls_error_trap.cap = err_cap;
+  tls_error_trap.active = true;
+  if (setjmp(tls_error_trap.env) != 0) {
+    tls_error_trap.active = false;
+    tls_error_trap.out = nullptr;
+    tls_error_trap.cap = 0;
+    return false;
+  }
+  mj_forward(m, d);
+  tls_error_trap.active = false;
+  tls_error_trap.out = nullptr;
+  tls_error_trap.cap = 0;
+  return true;
+}
+
+}  // namespace internal
+
 void InstallMujocoProcessHandlers() {
+  std::lock_guard<std::mutex> lock(log_handler_install_mutex);
   mjLogConfig config = mju_getLogConfig();
   config.logto_console = 1;
   config.logto_file = 0;
@@ -100,16 +164,19 @@ void MujocoPlant::DataDeleter::operator()(mjData_* data) const {
   mj_deleteData(data);
 }
 
+MujocoPlant::MujocoPlant() = default;
 MujocoPlant::~MujocoPlant() = default;
 
 std::unique_ptr<MujocoPlant> MakePlant(const PlantModel& model,
                                        std::span<const PlantMotor> motors) {
+  InstallMujocoProcessHandlers();
   const std::string& robot_file = model.robot_xml;
   internal::CompiledWorld compiled = internal::CompileWorld(model, motors);
 
   std::unique_ptr<MujocoPlant> plant(new MujocoPlant());
   plant->model_ = std::move(compiled.model);
   plant->root_body_ = compiled.root_body;
+  plant->start_yaw_rad_ = model.start_yaw_rad;
   plant->actuators_.reserve(compiled.actuators.size());
   for (internal::CompiledActuatorSpec& spec_entry : compiled.actuators) {
     MujocoPlant::Actuator entry;
@@ -117,6 +184,7 @@ std::unique_ptr<MujocoPlant> MakePlant(const PlantModel& model,
     entry.gear = spec_entry.gear;
     entry.no_load_damping_nm_per_radps =
         spec_entry.no_load_damping_nm_per_radps;
+    entry.bemf_id = spec_entry.bemf_id;
     plant->actuators_.push_back(std::move(entry));
   }
   if (plant->root_body_ <= 0 || plant->root_body_ >= plant->model_->nbody) {
@@ -145,12 +213,18 @@ std::unique_ptr<MujocoPlant> MakePlant(const PlantModel& model,
   plant->data_.reset(mj_makeData(m));
   if (!plant->data_) {
     Refuse("compiling " + robot_file + ": mj_makeData failed (arena of " +
-           std::to_string(kArenaBytes) + " bytes)");
+           std::to_string(model.arena_bytes) + " bytes)");
   }
+  plant->contact_filter_ = std::make_unique<internal::ContactFilterState>();
+  plant->contact_filter_->Init(*m, plant->data_.get());
   static_assert(std::is_same_v<mjtNum, double>,
                 "qpos_snapshot_/qvel_snapshot_ must match mjtNum layout");
   if (m->nq > 0) plant->qpos_snapshot_.resize(static_cast<std::size_t>(m->nq));
-  if (m->nv > 0) plant->qvel_snapshot_.resize(static_cast<std::size_t>(m->nv));
+  if (m->nv > 0) {
+    plant->qvel_snapshot_.resize(static_cast<std::size_t>(m->nv));
+    plant->bemf_qfrc_deltas_.reserve(static_cast<std::size_t>(m->nv) +
+                                     plant->actuators_.size() * 2);
+  }
   if (!std::isfinite(m->opt.timestep) || !(m->opt.timestep > 0.0)) {
     Refuse("compiling " + robot_file + ": compiled timestep is not positive");
   }
@@ -169,12 +243,30 @@ std::unique_ptr<MujocoPlant> MakePlant(const PlantModel& model,
       Refuse(robot_file + ": compiled actuator '" + actuator.motor +
              "' is missing or out of range");
     }
+    if (actuator.bemf_id < 0 || actuator.bemf_id >= m->nactuator) {
+      Refuse(robot_file + ": compiled back-EMF companion for actuator '" +
+             actuator.motor + "' is missing or out of range");
+    }
     actuator.ctrl = m->actuator_ctrladr[actuator.id];
     actuator.output = m->actuator_outadr[actuator.id];
+    actuator.bemf_ctrl = m->actuator_ctrladr[actuator.bemf_id];
     if (actuator.ctrl < 0 || actuator.ctrl >= m->nu || actuator.output < 0 ||
-        actuator.output >= m->nout) {
+        actuator.output >= m->nout || actuator.bemf_ctrl < 0 ||
+        actuator.bemf_ctrl >= m->nu) {
       Refuse(robot_file + ": compiled actuator '" + actuator.motor +
              "' has an out-of-range control or output index");
+    }
+    actuator.is_joint = (m->actuator_trntype[actuator.id] == mjTRN_JOINT);
+    if (actuator.is_joint) {
+      const int jnt = *At(m->actuator_trnid, 2, actuator.id);
+      if (jnt < 0 || jnt >= m->njnt) {
+        Refuse(robot_file + ": compiled actuator '" + actuator.motor +
+               "' has an out-of-range target joint");
+      }
+      actuator.joint_dof = m->jnt_dofadr[jnt];
+      actuator.joint_gear = At(m->actuator_gear, 6, actuator.id)[0];
+    } else {
+      plant->has_tendon_actuator_ = true;
     }
     actuator.target = JointOrTendon(m, actuator.id);
   }
@@ -184,7 +276,14 @@ std::unique_ptr<MujocoPlant> MakePlant(const PlantModel& model,
                       root_jnt < m->njnt && m->jnt_type[root_jnt] == mjJNT_FREE;
 
   mjData* d = plant->data_.get();
-  mj_forward(m, d);
+  {
+    internal::ScopedContactFilter filter_guard(plant->contact_filter_.get(), d);
+    std::array<char, 512> err_buf{};
+    if (!internal::RunGuardedMjForward(m, d, err_buf.data(), err_buf.size())) {
+      Refuse("compiling " + robot_file +
+             ": initial mj_forward failed: " + std::string(err_buf.data()));
+    }
+  }
   // Each actuator's inertia in its own coordinate at the reference pose,
   // 1/(moment·M⁻¹·moment) (as MuJoCo's dampratio uses; actuator_acc0 is
   // |M⁻¹·moment|, not an inertia): mechanism kg·m², armature included.
@@ -291,6 +390,7 @@ std::unique_ptr<MujocoPlant> MakePlant(const PlantModel& model,
     }
   }
   plant->BuildRayIndex();
+  plant->BuildLeafFreeBodyIndex();
   // The heading starts at the start pose's turn, not at atan2's branch.
   plant->raw_yaw_rad_ = Yaw(At(d->xquat, 4, root));
   plant->chassis_.yaw_rad =
@@ -475,6 +575,77 @@ bool MujocoPlant::Bind(std::span<const hardware::sim::PlantMotor> motors,
                     hardware::Gateway::kMaxRotorRps;
   }
   return true;
+}
+
+void MujocoPlant::BuildLeafFreeBodyIndex() {
+  const mjModel* m = model_.get();
+  leaf_free_bodies_.clear();
+  qpos_to_leaf_.assign(m->nq > 0 ? static_cast<std::size_t>(m->nq) : 0, -1);
+  dof_to_leaf_.assign(m->nv > 0 ? static_cast<std::size_t>(m->nv) : 0, -1);
+  if (m->nbody <= 1) return;
+
+  std::vector<uint8_t> disqualified(static_cast<std::size_t>(m->nbody), 0);
+  disqualified[0] = 1;
+  // Disqualify any body that has child bodies, sites, cameras, or lights.
+  for (int b = 1; b < m->nbody; ++b) {
+    const int p = m->body_parentid[b];
+    if (p > 0 && p < m->nbody) disqualified[static_cast<std::size_t>(p)] = 1;
+  }
+  for (int s = 0; s < m->nsite; ++s) {
+    const int b = m->site_bodyid[s];
+    if (b > 0 && b < m->nbody) disqualified[static_cast<std::size_t>(b)] = 1;
+  }
+  for (int c = 0; c < m->ncam; ++c) {
+    const int b = m->cam_bodyid[c];
+    if (b > 0 && b < m->nbody) disqualified[static_cast<std::size_t>(b)] = 1;
+    const int tb = m->cam_targetbodyid[c];
+    if (tb > 0 && tb < m->nbody) disqualified[static_cast<std::size_t>(tb)] = 1;
+  }
+  for (int l = 0; l < m->nlight; ++l) {
+    const int b = m->light_bodyid[l];
+    if (b > 0 && b < m->nbody) disqualified[static_cast<std::size_t>(b)] = 1;
+    const int tb = m->light_targetbodyid[l];
+    if (tb > 0 && tb < m->nbody) disqualified[static_cast<std::size_t>(tb)] = 1;
+  }
+  for (int w = 0; w < m->nwrap; ++w) {
+    const int obj = m->wrap_objid[w];
+    if (m->wrap_type[w] == mjWRAP_JOINT && obj >= 0 && obj < m->njnt) {
+      const int b = m->jnt_bodyid[obj];
+      if (b > 0 && b < m->nbody) disqualified[static_cast<std::size_t>(b)] = 1;
+    } else if ((m->wrap_type[w] == mjWRAP_SPHERE ||
+                m->wrap_type[w] == mjWRAP_CYLINDER) &&
+               obj >= 0 && obj < m->ngeom) {
+      const int b = m->geom_bodyid[obj];
+      if (b > 0 && b < m->nbody) disqualified[static_cast<std::size_t>(b)] = 1;
+    }
+  }
+
+  for (int b = 1; b < m->nbody; ++b) {
+    if (disqualified[static_cast<std::size_t>(b)]) continue;
+    if (m->body_parentid[b] != 0 || m->body_rootid[b] != b) continue;
+    if (m->body_jntnum[b] != 1) continue;
+    const int jnt = m->body_jntadr[b];
+    if (jnt < 0 || jnt >= m->njnt || m->jnt_type[jnt] != mjJNT_FREE) continue;
+    const int qpos = m->jnt_qposadr[jnt];
+    const int dof = m->jnt_dofadr[jnt];
+    if (qpos < 0 || qpos + 7 > m->nq || dof < 0 || dof + 6 > m->nv) continue;
+    const int idx = static_cast<int>(leaf_free_bodies_.size());
+    leaf_free_bodies_.push_back(LeafFreeBody{
+        .body = b,
+        .jnt = jnt,
+        .qpos = qpos,
+        .dof = dof,
+        .geom_start = m->body_geomadr[b],
+        .geom_num = m->body_geomnum[b],
+    });
+    for (int k = 0; k < 7; ++k) {
+      qpos_to_leaf_[static_cast<std::size_t>(qpos + k)] = idx;
+    }
+    for (int k = 0; k < 6; ++k) {
+      dof_to_leaf_[static_cast<std::size_t>(dof + k)] = idx;
+    }
+  }
+  leaf_dirty_.assign(leaf_free_bodies_.size(), 0);
 }
 
 }  // namespace talos::simulation::mujoco

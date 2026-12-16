@@ -10,9 +10,12 @@ import {AlertLevel, ChannelKind, concatPages, dictionaryId, encodeDictionaryPage
 import type {AlertLatch} from '../src/data/alerts';
 import {GRAPH_STALE_AFTER_MS, readingClock, sampleStale} from '../src/data/freshness';
 import type {SessionManifest} from '../src/data/manifest';
+import {createWorkerStudio} from '../src/data/studio';
 import {TelemetryStore} from '../src/data/store';
 import type {PlaybackState, Snapshot, SystemState} from '../src/data/types';
-import {UPDATE_CAPACITY} from '../src/data/worker-stream';
+import {UPDATE_CAPACITY, WorkerUpdateStream} from '../src/data/worker-stream';
+import type {WorkerPort} from '../src/data/worker-client';
+import {isChannelStaleInStudio} from '../src/panels/pose3d/scene_controller';
 import type {PiecesSnapshot} from '../src/data/pieces';
 import type {SimSceneState} from '../src/data/sim_scene';
 import {graphVersionMismatch, SYSTEM_GRAPH_VERSION} from '../src/system';
@@ -952,4 +955,180 @@ test('live frames post immediately at 100 Hz while playback stays paced at 30 Hz
     assert.ok(gapMs <= 16, `expected <= 16 ms between 100 Hz frame posts, got ${gapMs} ms`);
   }
   assert.ok(playbackPosts <= 4, `expected playback paced (~30 Hz), got ${playbackPosts} posts in ~100 ms`);
+});
+
+// REQ-DEV-56: WorkerUpdateStream and createWorkerStudio never rewind
+// store.cursor backwards when mixed frames + throttled LIVE_STREAMING playback
+// flush together, and isChannelStaleInStudio tracks store.cursor consistently.
+test('mixed frames and throttled playback keep live cursor monotonic and channel staleness consistent', () => {
+  const makeSnap = (seq: number, tsNs: string, x: number): Snapshot => ({
+    stream_id: '7',
+    sequence_id: String(seq),
+    timestamp_ns: tsNs,
+    dictionary_id: 1,
+    chassis: {x, y: 0, z: 0, roll: 0, pitch: 0, yaw: 0},
+    channels: {'sim/state/chassis/x_m': x},
+    units: {'sim/state/chassis/x_m': 'm'},
+    labels: {}
+  });
+  const f1 = makeSnap(1, '1000000000', 1);
+  const f2 = makeSnap(2, '1010000000', 2);
+  const f3 = makeSnap(3, '1020000000', 3);
+
+  // 1. WorkerUpdateStream.flush advances a stale staged LIVE_STREAMING playback
+  // cursor to match the newest flushed frame, while preserving PAUSED seeks.
+  const batches: Array<{messages: Array<{type: string; state?: PlaybackState}>}> = [];
+  const stream = new WorkerUpdateStream(msg => {
+    batches.push(msg as typeof batches[number]);
+  });
+  stream.push({type: 'frames', reset: true, frames: [f1]});
+  stream.flush();  // now inFlight = true
+  stream.push({
+    type: 'playback',
+    state: {
+      mode: 'LIVE_STREAMING',
+      cursor_ns: f1.timestamp_ns,
+      clock_ns: f1.timestamp_ns,
+      bounds: {start: f1.timestamp_ns, end: f1.timestamp_ns},
+      stats: {skipped: 0, late: 0, invalid: 0},
+      status: 'WebSocket connected',
+      connection: 'live'
+    }
+  });
+  stream.push({type: 'frames', reset: false, frames: [f2, f3]});
+  stream.ack();
+  stream.flush();
+  const pbMsg = batches[1].messages.find(m => m.type === 'playback');
+  assert.equal(pbMsg?.state?.cursor_ns, f3.timestamp_ns);
+  assert.equal(pbMsg?.state?.bounds?.end, f3.timestamp_ns);
+
+  // PAUSED seek cursor is never overwritten by newer live frames.
+  stream.push({
+    type: 'playback',
+    state: {
+      mode: 'PAUSED',
+      cursor_ns: f1.timestamp_ns,
+      clock_ns: f1.timestamp_ns,
+      bounds: {start: f1.timestamp_ns, end: f3.timestamp_ns},
+      stats: {skipped: 0, late: 0, invalid: 0},
+      status: 'WebSocket connected',
+      connection: 'live'
+    }
+  });
+  stream.push({type: 'frames', reset: false, frames: [makeSnap(4, '1030000000', 4)]});
+  stream.ack();
+  stream.flush();
+  const pausedPb = batches[2].messages.find(m => m.type === 'playback');
+  assert.equal(pausedPb?.state?.cursor_ns, f1.timestamp_ns);
+
+  // 2. createWorkerStudio receive() never lets an older LIVE_STREAMING playback
+  // message rewind store.cursor behind already-ingested frames, and
+  // isChannelStaleInStudio reads at store.cursor even ahead of playback.
+  const ports: WorkerPort[] = [];
+  const studio = createWorkerStudio(() => {
+    const port: WorkerPort = {
+      onmessage: null,
+      onerror: null,
+      onmessageerror: null,
+      postMessage() {},
+      terminate() {}
+    };
+    ports.push(port);
+    return port;
+  }, {watch: () => {}});
+  const emit = (data: unknown) =>
+      ports[0].onmessage!.call(ports[0] as unknown as Worker, {data} as MessageEvent);
+
+  emit({
+    type: 'updates',
+    dropped: 0,
+    coalesced: 0,
+    messages: [
+      {type: 'frames', reset: true, frames: [f1, f2, f3]},
+      {
+        type: 'playback',
+        state: {
+          mode: 'LIVE_STREAMING',
+          cursor_ns: f1.timestamp_ns,
+          clock_ns: f1.timestamp_ns,
+          bounds: {start: f1.timestamp_ns, end: f1.timestamp_ns},
+          stats: {skipped: 0, late: 0, invalid: 0},
+          status: 'WebSocket connected',
+          connection: 'live'
+        }
+      }
+    ]
+  });
+  assert.equal(studio.store.snapshotAtCursor()?.timestamp_ns, f3.timestamp_ns);
+  assert.equal(studio.playback.cursor_ns, f3.timestamp_ns);
+
+  // New frame f4 arrives before the next 30 Hz playback tick, carrying a newly
+  // appearing channel: isChannelStaleInStudio sees it fresh at store.cursor.
+  const f4: Snapshot = {
+    ...makeSnap(4, '1040000000', 4),
+    channels: {'sim/state/chassis/x_m': 4, 'late/channel': 1}
+  };
+  emit({type: 'frames', reset: false, frames: [f4]});
+  assert.equal(studio.store.snapshotAtCursor()?.timestamp_ns, f4.timestamp_ns);
+  assert.equal(isChannelStaleInStudio(studio, 'late/channel'), false);
+
+  // A delayed playback tick from f2 must not rewind store.cursor from f4.
+  emit({
+    type: 'playback',
+    state: {
+      mode: 'LIVE_STREAMING',
+      cursor_ns: f2.timestamp_ns,
+      clock_ns: f2.timestamp_ns,
+      bounds: {start: f1.timestamp_ns, end: f2.timestamp_ns},
+      stats: {skipped: 0, late: 0, invalid: 0},
+      status: 'WebSocket connected',
+      connection: 'live'
+    }
+  });
+  assert.equal(studio.store.snapshotAtCursor()?.timestamp_ns, f4.timestamp_ns);
+  assert.equal(studio.playback.cursor_ns, f4.timestamp_ns);
+
+  // Switching to PAUSED explicitly allows seeking back to f1.
+  emit({
+    type: 'playback',
+    state: {
+      mode: 'PAUSED',
+      cursor_ns: f1.timestamp_ns,
+      clock_ns: f1.timestamp_ns,
+      bounds: {start: f1.timestamp_ns, end: f4.timestamp_ns},
+      stats: {skipped: 0, late: 0, invalid: 0},
+      status: 'WebSocket connected',
+      connection: 'live'
+    }
+  });
+  assert.equal(studio.store.snapshotAtCursor()?.timestamp_ns, f1.timestamp_ns);
+});
+
+// REQ-DEV-43, REQ-DEV-56: PCS1 game pieces wait for the same 10 ms jitter
+// window as TLM3 so balls stay locked inside the robot instead of leading.
+test('PCS1 game pieces buffer through the 10 ms jitter window in sync with TLM3', () => {
+  const socket = connect();
+  const t0 = 9_000_000_000n;
+  const t1 = t0 + 10_000_000n;
+  binary(socket, packet(44n, ['x'], 1n, t0, [0], true));
+  binary(socket, piecesMessage(true, 1, 0.075, t0, [
+    {index: 0, in_play: true, x_mm: 1000, y_mm: 0, z_mm: 75}
+  ]));
+  advance(20);
+  assert.equal(frames.at(-1)?.timestamp_ns, String(t0));
+  assert.equal(pieces?.sample_time_ns, String(t0));
+
+  // Send matching TLM3 and PCS1 for t1 simultaneously: neither releases inside
+  // the 10 ms jitter window; both release together once the window matures.
+  binary(socket, packet(44n, ['x'], 2n, t1, [1]));
+  binary(socket, piecesMessage(false, 1, 0.075, t1, [
+    {index: 0, in_play: true, x_mm: 1500, y_mm: 0, z_mm: 75}
+  ]));
+  advance(8);
+  assert.equal(frames.at(-1)?.timestamp_ns, String(t0), 'TLM3 held inside 10 ms jitter window');
+  assert.equal(pieces?.sample_time_ns, String(t0), 'PCS1 must not lead TLM3 inside 10 ms window');
+
+  advance(4);
+  assert.equal(frames.at(-1)?.timestamp_ns, String(t1), 'TLM3 released after 10 ms');
+  assert.equal(pieces?.sample_time_ns, String(t1), 'PCS1 released in lockstep with TLM3');
 });

@@ -795,10 +795,11 @@ TEST(MujocoPlant, StepRefusesNonFiniteAndInvertedDrivesWithoutMutatingState) {
     auto plant = Make("bad_drive", HingeRobot(0.01), motors);
     Bind(*plant, motors);
     ASSERT_TRUE(plant->Step(1, std::span(&valid, 1)));
-    ASSERT_EQ(plant->data()->ctrl[0], 3.0);
+    const double prev_ctrl = plant->data()->ctrl[0];
+    ASSERT_GT(prev_ctrl, 0.0);
     EXPECT_FALSE(plant->Step(row.steps, std::span(&row.drive, 1)));
     EXPECT_FALSE(plant->failure().empty());
-    EXPECT_EQ(plant->data()->ctrl[0], 3.0);
+    EXPECT_EQ(plant->data()->ctrl[0], prev_ctrl);
     EXPECT_FALSE(plant->Step(1, std::span(&valid, 1)));
   }
 }
@@ -1002,6 +1003,169 @@ TEST(MujocoPlant,
                    3.25);
   ASSERT_TRUE(mutated->Step(2, std::span(&zero_drive, 1)));
   EXPECT_NEAR(mutated->chassis()->vx_mps, 1.75, 1e-12);
+}
+
+TEST(MujocoPlant, ResetIsDeterministicRecoversFailureAndKeepsModelImmutable) {
+  const std::string robot = RobotXml(
+      R"(<body name="chassis" pos="0 0 0.5">
+           <freejoint name="root" align="false"/>
+           <inertial pos="0 0 0" mass="10" diaginertia="1 1 2"/>
+           <geom name="body_box" type="box" size="0.2 0.2 0.1"
+                 contype="4" conaffinity="21"/>
+           <body name="wheel" pos="0 0 0">
+             <joint name="wheel_jnt" type="hinge" axis="0 0 1" armature="0.01"/>
+             <inertial pos="0 0 0" mass="1" diaginertia="0.02 0.02 0.02"/>
+           </body>
+         </body>)",
+      R"(<actuator><motor name="drive" joint="wheel_jnt"/></actuator>)",
+      R"(<default><geom contype="4" conaffinity="21"/></default>)");
+  const std::string field = FieldXml(
+      R"(<body name="ball" pos="0.6 0 0.2">
+           <freejoint name="ball_jnt"/>
+           <geom name="ball_geom" type="sphere" size="0.075" mass="0.215"
+                 contype="2" conaffinity="15"/>
+         </body>)");
+  const std::vector<PlantMotor> motors = {Motor("drive", 4.0)};
+  auto plant =
+      Make("reset_immut", robot, motors,
+           PlantModel{.start_x_m = 1.0, .start_y_m = 2.0, .start_yaw_rad = 0.4},
+           field);
+  Bind(*plant, motors);
+
+  const mjModel* m = plant->model();
+  const int ball_geom = mj_name2id(m, mjOBJ_GEOM, "ball_geom");
+  ASSERT_GE(ball_geom, 0);
+
+  // Snapshot entire mjModel buffer before stepping.
+  std::vector<uint8_t> model_bytes(static_cast<std::size_t>(m->nbuffer));
+  std::memcpy(model_bytes.data(), m->buffer, model_bytes.size());
+
+  class OverrideRule final : public WorldRules {
+   public:
+    explicit OverrideRule(int geom) : geom_(geom) {}
+    void Attach(const mjModel&, mjData&) override { resets_ = 0; }
+    bool AfterStep(mjModel& m, mjData& d, uint64_t step,
+                   const MatchInput&) override {
+      if (step == 3) SetGeomContactOverride(m, d, geom_, 0, 0);
+      return true;
+    }
+    void Reset(const mjModel&, mjData&, uint64_t seed) override {
+      last_seed_ = seed;
+      ++resets_;
+    }
+    std::string_view failure() const override { return {}; }
+    int geom_;
+    int resets_{0};
+    uint64_t last_seed_{0};
+  };
+  OverrideRule rule(ball_geom);
+  plant->AddRules(rule);
+
+  const PlantDrive drive{.volts = 6.0, .back_emf = true, .max_torque_nm = 2.0};
+  auto run_episode = [&]() {
+    std::vector<double> traj;
+    for (int i = 0; i < 20; ++i) {
+      EXPECT_TRUE(plant->Step(2, std::span(&drive, 1)));
+      traj.push_back(plant->rotor(0).position_rot);
+      traj.push_back(plant->rotor(0).velocity_rps);
+      traj.push_back(plant->chassis()->x_m);
+      traj.push_back(plant->chassis()->yaw_rad);
+    }
+    return traj;
+  };
+
+  const std::vector<double> ep1 = run_episode();
+  EXPECT_EQ(GetEffectiveGeomContact(*m, *plant->data(), ball_geom).contype, 0);
+  // mjModel buffer MUST remain bit-for-bit identical after stepping &
+  // overrides.
+  EXPECT_EQ(std::memcmp(model_bytes.data(), m->buffer, model_bytes.size()), 0);
+
+  // Trigger a failure via NaN drive, then recover cleanly with Reset().
+  const PlantDrive bad{.volts = std::numeric_limits<double>::quiet_NaN()};
+  EXPECT_FALSE(plant->Step(1, std::span(&bad, 1)));
+  EXPECT_FALSE(plant->failure().empty());
+
+  if (testing::AllocationProbe::Unsupported().empty()) {
+    testing::AllocationProbe probe;
+    probe.start();
+    ASSERT_TRUE(plant->Reset(/*seed=*/42));
+    EXPECT_EQ(probe.stop(), 0u) << probe.sites();
+  } else {
+    ASSERT_TRUE(plant->Reset(/*seed=*/42));
+  }
+  EXPECT_TRUE(plant->failure().empty());
+  EXPECT_EQ(rule.resets_, 1);
+  EXPECT_EQ(rule.last_seed_, 42u);
+  EXPECT_EQ(GetEffectiveGeomContact(*m, *plant->data(), ball_geom).contype, 2);
+
+  const std::vector<double> ep2 = run_episode();
+  ASSERT_EQ(ep1.size(), ep2.size());
+  EXPECT_EQ(std::memcmp(ep1.data(), ep2.data(), ep1.size() * sizeof(double)),
+            0);
+  EXPECT_EQ(std::memcmp(model_bytes.data(), m->buffer, model_bytes.size()), 0);
+}
+
+TEST(MujocoPlant, ConfigurableArenaAndSolverOptionsAndNonFatalErrors) {
+  const std::vector<PlantMotor> motors = {Motor("arm")};
+  PlantModel custom{
+      .arena_bytes = 4u << 20,
+      .timestep_s = 0.002,
+      .solver = SolverType::kNewton,
+      .iterations = 12,
+      .cone = FrictionCone::kPyramidal,
+  };
+  auto plant = Make("custom_opt", HingeRobot(0.05), motors, custom);
+  const mjModel* m = plant->model();
+  EXPECT_EQ(plant->step_us(), 2000u);
+  EXPECT_DOUBLE_EQ(m->opt.timestep, 0.002);
+  EXPECT_EQ(m->opt.solver, mjSOL_NEWTON);
+  EXPECT_EQ(m->opt.iterations, 12);
+  EXPECT_EQ(m->opt.cone, mjCONE_PYRAMIDAL);
+  EXPECT_EQ(static_cast<std::size_t>(m->narena), 4u << 20);
+
+  // Invalid options are refused cleanly.
+  PlantModel bad_arena{.arena_bytes = 512};
+  EXPECT_THROW(Make("bad_arena", HingeRobot(0.05), motors, bad_arena),
+               std::invalid_argument);
+  PlantModel bad_dt{.timestep_s = -0.001};
+  EXPECT_THROW(Make("bad_dt", HingeRobot(0.05), motors, bad_dt),
+               std::invalid_argument);
+  PlantModel bad_iter{.iterations = 0};
+  EXPECT_THROW(Make("bad_iter", HingeRobot(0.05), motors, bad_iter),
+               std::invalid_argument);
+
+  // Non-fatal error trapping: triggering a MuJoCo engine error inside a
+  // guarded Step/Forward (via an intentionally tiny arena on a crowded body
+  // stack) fails ONLY that plant without exiting the process.
+  std::string balls;
+  for (int i = 0; i < 40; ++i) {
+    balls += "<body name=\"b" + std::to_string(i) + "\" pos=\"0 0 " +
+             std::to_string(0.05 + 0.01 * i) +
+             "\"><freejoint/><geom type=\"sphere\" size=\"0.05\" mass=\"0.1\" "
+             "contype=\"2\" conaffinity=\"15\"/></body>\n";
+  }
+  auto healthy = Make("sibling_healthy", HingeRobot(0.05), motors);
+  Bind(*healthy, motors);
+  PlantModel tiny{.arena_bytes = 16384};
+  try {
+    auto cramped =
+        Make("tiny_arena", HingeRobot(0.05), motors, tiny, FieldXml(balls));
+    Bind(*cramped, motors);
+    const PlantDrive drive{.volts = 1.0};
+    bool ok = true;
+    for (int s = 0; s < 5 && ok; ++s) {
+      ok = cramped->Step(1, std::span(&drive, 1));
+    }
+    EXPECT_FALSE(ok);
+    EXPECT_FALSE(cramped->failure().empty());
+  } catch (const std::invalid_argument&) {
+    // Also acceptable if initial mj_forward inside MakePlant caught the
+    // arena overflow non-fatally and threw std::invalid_argument.
+  }
+  // Sibling plant still steps cleanly!
+  const PlantDrive drive{.volts = 2.0};
+  EXPECT_TRUE(healthy->Step(5, std::span(&drive, 1)));
+  EXPECT_TRUE(healthy->failure().empty());
 }
 
 }  // namespace

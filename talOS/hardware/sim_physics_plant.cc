@@ -37,7 +37,7 @@ std::vector<PlantMotor> PhysicsSimBackend::PlantMotors(const Config& config) {
   std::vector<PlantMotor> motors;
   motors.reserve(config.motors.size());
   for (const MotorConfig& m : config.motors) {
-    const MotorModel model = MotorModelFor(m.motor_type.value);
+    const MotorModel model = MotorModelFor(m);
     motors.push_back({m.name.view(), GearOf(m),
                       model.torque_constant_nm_per_a(),
                       model.back_emf_v_per_radps(), model.resistance_ohm(),
@@ -288,7 +288,7 @@ bool PhysicsSimBackend::StepPlant(
 PhysicsSimBackend::PlantCurrent PhysicsSimBackend::PlantCurrentAt(
     std::size_t i, const PlantDrive& d, double rps, double supply_v) const {
   const auto& m = config_.motors[i];
-  const MotorModel motor = MotorModelFor(m.motor_type.value);
+  const MotorModel motor = MotorModelFor(m);
   const double r_ohm = motor.resistance_ohm();
   const double kt = motor.torque_constant_nm_per_a();
   const double ke_rad = motor.back_emf_v_per_radps();
@@ -327,7 +327,7 @@ PlantDrive PhysicsSimBackend::DriveFor(
   constexpr double kInf = std::numeric_limits<double>::infinity();
   const auto& m = config_.motors[i];
   if (!powered[i]) return {0.0, m.brake, -kInf, kInf};
-  const MotorModel motor = MotorModelFor(m.motor_type.value);
+  const MotorModel motor = MotorModelFor(m);
   const double kt = motor.torque_constant_nm_per_a();
   const double dir = Direction(i);
   const double rps = axes_[i].rotor_velocity_rps;

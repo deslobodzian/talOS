@@ -10,6 +10,7 @@ import {
   DEFAULT_ROBOT_RADIUS_M,
   MAX_WORLD_OBJECTS,
   WORLD_OBJECT_CLASS,
+  WORLD_TRACKING_STATE,
   type WorldObjectEntry,
   type WorldStateView
 } from '../../data/world_state';
@@ -21,11 +22,15 @@ import {
   CHEVRON_LENGTH_RATIO,
   CHEVRON_RADIUS_RATIO,
   effectiveRadius,
-  isConfirmed,
   MAX_VELOCITY_ARROW_M,
   MIN_VELOCITY_SPEED_MPS,
   OBJECTIVE_CORE_OPACITY,
   OBJECTIVE_STALE_OPACITY,
+  PIECE_HALO_CONFIRMED_OPACITY,
+  PIECE_HALO_EMISSIVE,
+  PIECE_HALO_RADIUS_SCALE,
+  PIECE_HALO_STALE_OPACITY,
+  PIECE_HALO_TENTATIVE_OPACITY,
   PIECE_STALE_OPACITY,
   PIECE_TENTATIVE_OPACITY,
   ROBOT_BUMPER_OPACITY_CONFIRMED,
@@ -48,11 +53,21 @@ export {
   disposeObject3D,
   MAX_VELOCITY_ARROW_M,
   MIN_VELOCITY_SPEED_MPS,
+  PIECE_HALO_CONFIRMED_OPACITY,
+  PIECE_HALO_RADIUS_SCALE,
+  PIECE_HALO_STALE_OPACITY,
+  PIECE_HALO_TENTATIVE_OPACITY,
   TrackBadgePool,
   VELOCITY_LOOKAHEAD_S,
   WORLD_COLORS,
   type WorldObjectsOptions
 } from './world_object_builders';
+
+// Hysteresis window preventing Confirmed <-> Coasted opacity strobing across
+// brief missed vision frames, plus hold-last-value grace preventing pool and
+// Canvas2D badge teardown on a transient absent `/world/state` tick.
+export const WORLD_COAST_HYSTERESIS_MS = 250;
+export const WORLD_ABSENT_GRACE_MS = 250;
 
 type RobotMaterialSet = {
   body: THREE.MeshStandardMaterial;
@@ -161,6 +176,10 @@ export class WorldObjectsPool {
   private readonly _confirmedPieces: WorldObjectEntry[] = [];
   private readonly _tentativePieces: WorldObjectEntry[] = [];
   private readonly _dirVec = new THREE.Vector3();
+  private readonly trackConfirmState =
+      new Map<number, {confirmed: boolean; coastedSinceMs: number|null}>();
+  private absentSinceMs: number|null = null;
+  private hasActiveWorld = false;
 
   private disposed = false;
 
@@ -201,6 +220,7 @@ export class WorldObjectsPool {
       roughness: 0.45,
       metalness: 0.1,
       transparent: true,
+      depthWrite: false,
       opacity: PIECE_TENTATIVE_OPACITY
     });
     this.tentativePiecesMesh = new THREE.InstancedMesh(
@@ -301,7 +321,11 @@ export class WorldObjectsPool {
       mat: THREE.MeshStandardMaterial,
       items: readonly WorldObjectEntry[],
       transparent: boolean,
-      opacity: number): boolean {
+      depthWrite: boolean,
+      opacity: number,
+      radiusScale: number,
+      emissiveHex = '#000000',
+      emissiveIntensity = 0): boolean {
     let dirty = false;
     const count = Math.min(MAX_WORLD_OBJECTS, items.length);
     const shouldBeVisible = count > 0;
@@ -313,13 +337,20 @@ export class WorldObjectsPool {
       mesh.count = count;
       dirty = true;
     }
-    if (mat.transparent !== transparent) {
+    if (mat.transparent !== transparent || mat.depthWrite !== depthWrite) {
       mat.transparent = transparent;
+      mat.depthWrite = depthWrite;
       mat.needsUpdate = true;
       dirty = true;
     }
     if (mat.opacity !== opacity) {
       mat.opacity = opacity;
+      dirty = true;
+    }
+    if (mat.emissiveIntensity !== emissiveIntensity ||
+        ('#' + mat.emissive.getHexString()) !== emissiveHex) {
+      mat.emissive.set(emissiveHex);
+      mat.emissiveIntensity = emissiveIntensity;
       dirty = true;
     }
     if (count === 0) return dirty;
@@ -328,7 +359,7 @@ export class WorldObjectsPool {
     let matrixChanged = false;
     for (let i = 0; i < count; i++) {
       const obj = items[i];
-      const r = Math.fround(effectiveRadius(obj, DEFAULT_PIECE_RADIUS_M));
+      const r = Math.fround(effectiveRadius(obj, DEFAULT_PIECE_RADIUS_M) * radiusScale);
       const px = Math.fround(obj.x_m);
       const py = Math.fround(obj.y_m);
       const pz = Math.fround(obj.z_m);
@@ -357,11 +388,33 @@ export class WorldObjectsPool {
     return dirty;
   }
 
+  private resolveConfirmed(
+      obj: WorldObjectEntry,
+      nowMs: number|undefined,
+      coastHysteresisMs: number): boolean {
+    if (obj.tracking_state === WORLD_TRACKING_STATE.Confirmed) {
+      this.trackConfirmState.set(obj.track_id, {confirmed: true, coastedSinceMs: null});
+      return true;
+    }
+    if (obj.tracking_state === WORLD_TRACKING_STATE.Coasted) {
+      const prev = this.trackConfirmState.get(obj.track_id);
+      if (prev && prev.confirmed && coastHysteresisMs > 0 &&
+          nowMs !== undefined && Number.isFinite(nowMs)) {
+        if (prev.coastedSinceMs === null) prev.coastedSinceMs = nowMs;
+        if (nowMs - prev.coastedSinceMs < coastHysteresisMs) return true;
+        prev.confirmed = false;
+      }
+      return false;
+    }
+    this.trackConfirmState.set(obj.track_id, {confirmed: false, coastedSinceMs: null});
+    return false;
+  }
+
   private updateRobotEntry(
       obj: WorldObjectEntry,
       colorHex: string,
+      confirmed: boolean,
       stale: boolean): boolean {
-    const confirmed = isConfirmed(obj);
     const {key: matKey, mats} = this.getRobotMaterials(colorHex, confirmed, stale);
     const radius = effectiveRadius(obj, DEFAULT_ROBOT_RADIUS_M);
     const side = Math.max(ROBOT_MIN_SIDE_M, radius * ROBOT_EXTENT_SCALE);
@@ -428,8 +481,10 @@ export class WorldObjectsPool {
     return dirty;
   }
 
-  private updateObjectiveEntry(obj: WorldObjectEntry, stale: boolean): boolean {
-    const confirmed = isConfirmed(obj);
+  private updateObjectiveEntry(
+      obj: WorldObjectEntry,
+      confirmed: boolean,
+      stale: boolean): boolean {
     const {key: matKey, mats} = this.getObjectiveMaterials(confirmed, stale);
     const radius = effectiveRadius(obj, DEFAULT_OBJECTIVE_RADIUS_M);
 
@@ -695,60 +750,96 @@ export class WorldObjectsPool {
     for (const id of this.badges.keys()) {
       if (!activeIds.has(id) && this.removeBadge(id)) dirty = true;
     }
+    for (const id of this.trackConfirmState.keys()) {
+      if (!activeIds.has(id)) this.trackConfirmState.delete(id);
+    }
     this.badgePool.prune(activeIds);
     return dirty;
   }
 
+  resetGrace(): void {
+    this.absentSinceMs = null;
+    this.trackConfirmState.clear();
+  }
+
   update(
       world: WorldStateView,
-      options: {showMeta: boolean; stale?: boolean}): boolean {
+      options: {
+        showMeta: boolean;
+        stale?: boolean;
+        simPiecesActive?: boolean;
+        nowMs?: number;
+        coastHysteresisMs?: number;
+        absentGraceMs?: number;
+      }): boolean {
     if (this.disposed) return false;
     let dirty = false;
+    const nowMs = options.nowMs;
+    const hasLiveClock = nowMs !== undefined && Number.isFinite(nowMs);
+    const coastHysteresisMs = options.coastHysteresisMs ??
+        (hasLiveClock ? WORLD_COAST_HYSTERESIS_MS : 0);
+    const absentGraceMs = options.absentGraceMs ??
+        (hasLiveClock ? WORLD_ABSENT_GRACE_MS : 0);
+
+    const transientAbsent = !world.available || (!world.valid && world.objects.length === 0);
+    if (transientAbsent && this.hasActiveWorld && hasLiveClock && absentGraceMs > 0) {
+      if (this.absentSinceMs === null) this.absentSinceMs = nowMs;
+      if (nowMs - this.absentSinceMs < absentGraceMs) {
+        return false;
+      }
+    }
 
     if (!world.available || world.objects.length === 0) {
+      this.hasActiveWorld = false;
+      this.absentSinceMs = null;
       if (this.group.visible) {
         this.group.visible = false;
         dirty = true;
       }
       if (this.updatePiecesMesh(
-              this.confirmedPiecesMesh, this.confirmedPieceMat, [], false, 1)) {
+              this.confirmedPiecesMesh, this.confirmedPieceMat, [], false, true, 1, 1)) {
         dirty = true;
       }
       if (this.updatePiecesMesh(
-              this.tentativePiecesMesh, this.tentativePieceMat, [], true,
-              PIECE_TENTATIVE_OPACITY)) {
+              this.tentativePiecesMesh, this.tentativePieceMat, [], true, false,
+              PIECE_TENTATIVE_OPACITY, 1)) {
         dirty = true;
       }
       if (this.pruneRetired(EMPTY_ID_SET)) dirty = true;
       return dirty;
     }
 
+    this.hasActiveWorld = true;
+    this.absentSinceMs = null;
     if (!this.group.visible) {
       this.group.visible = true;
       dirty = true;
     }
 
     const stale = options.stale === true || !world.valid;
+    const halo = options.simPiecesActive === true;
+    const radiusScale = halo ? PIECE_HALO_RADIUS_SCALE : 1;
     this._activeIds.clear();
     this._confirmedPieces.length = 0;
     this._tentativePieces.length = 0;
 
     for (const obj of world.objects) {
       this._activeIds.add(obj.track_id);
+      const confirmed = this.resolveConfirmed(obj, nowMs, coastHysteresisMs);
       if (obj.object_class === WORLD_OBJECT_CLASS.GamePiece) {
         if (this.removeRobot(obj.track_id)) dirty = true;
         if (this.removeObjective(obj.track_id)) dirty = true;
-        if (isConfirmed(obj)) this._confirmedPieces.push(obj);
+        if (confirmed) this._confirmedPieces.push(obj);
         else this._tentativePieces.push(obj);
       } else if (obj.object_class === WORLD_OBJECT_CLASS.RobotBlue) {
         if (this.removeObjective(obj.track_id)) dirty = true;
-        if (this.updateRobotEntry(obj, WORLD_COLORS.robotBlue, stale)) dirty = true;
+        if (this.updateRobotEntry(obj, WORLD_COLORS.robotBlue, confirmed, stale)) dirty = true;
       } else if (obj.object_class === WORLD_OBJECT_CLASS.RobotRed) {
         if (this.removeObjective(obj.track_id)) dirty = true;
-        if (this.updateRobotEntry(obj, WORLD_COLORS.robotRed, stale)) dirty = true;
+        if (this.updateRobotEntry(obj, WORLD_COLORS.robotRed, confirmed, stale)) dirty = true;
       } else if (obj.object_class === WORLD_OBJECT_CLASS.FieldObjective) {
         if (this.removeRobot(obj.track_id)) dirty = true;
-        if (this.updateObjectiveEntry(obj, stale)) dirty = true;
+        if (this.updateObjectiveEntry(obj, confirmed, stale)) dirty = true;
       } else {
         if (this.removeRobot(obj.track_id)) dirty = true;
         if (this.removeObjective(obj.track_id)) dirty = true;
@@ -760,13 +851,24 @@ export class WorldObjectsPool {
 
     if (this.updatePiecesMesh(
             this.confirmedPiecesMesh, this.confirmedPieceMat,
-            this._confirmedPieces, stale, stale ? PIECE_STALE_OPACITY : 1)) {
+            this._confirmedPieces,
+            halo || stale,
+            !halo && !stale,
+            halo ? (stale ? PIECE_HALO_STALE_OPACITY : PIECE_HALO_CONFIRMED_OPACITY) :
+                   (stale ? PIECE_STALE_OPACITY : 1),
+            radiusScale,
+            halo && !stale ? PIECE_HALO_EMISSIVE : '#000000',
+            halo && !stale ? 0.35 : 0)) {
       dirty = true;
     }
     if (this.updatePiecesMesh(
             this.tentativePiecesMesh, this.tentativePieceMat,
-            this._tentativePieces, true,
-            stale ? PIECE_STALE_OPACITY : PIECE_TENTATIVE_OPACITY)) {
+            this._tentativePieces,
+            true,
+            false,
+            halo ? (stale ? PIECE_HALO_STALE_OPACITY : PIECE_HALO_TENTATIVE_OPACITY) :
+                   (stale ? PIECE_STALE_OPACITY : PIECE_TENTATIVE_OPACITY),
+            radiusScale)) {
       dirty = true;
     }
 

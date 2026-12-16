@@ -594,3 +594,29 @@ test('RecordedSource.series guards huge and NaN window seconds against BigInt ov
     recorded.close();
   }
 });
+
+// REQ-DEV-56: FieldPanel aligns robot pose and trail to the same live
+// store.cursor even when 30 Hz playback.cursor_ns lags behind, and wraps the
+// legend/notice in non-reflowing containers so SVG height never bounces.
+test('FieldPanel aligns robot pose and trail to store.cursor in LIVE_STREAMING and reserves legend/stage structure', () => {
+  const f0 = frame(0);
+  const f1 = frame(1);
+  const f2 = frame(2);
+  // Simulate live mode where store.cursor has advanced to f2 while playback.cursor_ns
+  // is still at f0 (30 Hz playback throttle lag).
+  const studio = createStaticStudio({
+    frames: [f0, f1, f2],
+    playback: {mode: 'LIVE_STREAMING', cursor_ns: f0.timestamp_ns, clock_ns: f2.timestamp_ns, connection: 'live'},
+    manifest: sessionWith(FIELD)
+  });
+  studio.store.setCursor(f2.timestamp_ns);
+
+  const html = renderField(studio);
+  // Trail polyline must end at f2's coordinates (2.2 m, 3.1 m -> 110, 95 px),
+  // matching the drawn chassis pose rather than lagging behind at f0.
+  const endPx = `${f2.chassis.x * PX_PER_M},${FIELD_H_PX - f2.chassis.y * PX_PER_M}`;
+  assert.ok(html.includes(endPx), `expected trail to reach live cursor ${endPx}`);
+  assert.match(html, /class="legend field-legend"/);
+  assert.match(html, /class="field-stage"/);
+  assert.match(html, /class="panel-footer field-footer"/);
+});

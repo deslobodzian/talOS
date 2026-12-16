@@ -19,6 +19,7 @@ import {
   readVisionVisibility,
   readWheelContacts,
   resolveViewportPoses,
+  ViewportPoseStabilizer,
   type GhostKind,
   type SimSceneState,
   type VisionVisibilityState
@@ -82,10 +83,10 @@ const asBool = (v: unknown, fallback: boolean) =>
 export const SCENE_REDRAW_INTERVAL_MS = 0;
 
 // Critically-damped exponential smoothing rates (1/s) for the Chase camera:
-// camera boom floats smoothly behind the chassis while the look-ahead target
-// tracks slightly faster so the robot stays framed during sharp turns.
-export const CHASE_POS_SMOOTHING = 12;
-export const CHASE_TARGET_SMOOTHING = 18;
+// camera boom tracks crisply behind the chassis while the look-ahead target
+// leads slightly faster so the robot stays framed during sharp turns.
+export const CHASE_POS_SMOOTHING = 22;
+export const CHASE_TARGET_SMOOTHING = 26;
 const CHASE_CONVERGE_EPSILON_SQ = 1e-6;
 const CHASE_MAX_DT_S = 0.05;
 
@@ -278,7 +279,7 @@ export function readChassisFromStudio(studio: Studio): {pose: Pose; stale: boole
 export function isChannelStaleInStudio(studio: Studio, name: string): boolean {
   const source = studio.source;
   return sampleStale(
-      source.channelSample(name, source.playback.cursor_ns)?.timestamp_ns ?? null,
+      source.channelSample(name)?.timestamp_ns ?? null,
       readingClock(source.playback));
 }
 
@@ -497,6 +498,7 @@ export function Pose3dSceneController({
   const ghostInterpRef = useRef<Ghost2DInterpolator|null>(null);
   const swerveSmoothRef = useRef<SwerveSmoothState|null>(null);
   const piecesInterpRef = useRef<PiecesInterpolator|null>(null);
+  const poseStabilizerRef = useRef<ViewportPoseStabilizer|null>(null);
   const renderedPoseRef = useRef<Pose>({x: 0, y: 0, z: 0, roll: 0, pitch: 0, yaw: 0});
   const layersRef = useRef(layers);
   layersRef.current = layers;
@@ -507,6 +509,8 @@ export function Pose3dSceneController({
   const ghostInterp = ghostInterpRef.current ?? (ghostInterpRef.current = new Ghost2DInterpolator());
   const swerveSmooth = swerveSmoothRef.current ?? (swerveSmoothRef.current = new SwerveSmoothState());
   const piecesInterp = piecesInterpRef.current ?? (piecesInterpRef.current = new PiecesInterpolator());
+  const poseStabilizer = poseStabilizerRef.current ??
+      (poseStabilizerRef.current = new ViewportPoseStabilizer());
 
   const cacheRef = useRef({
     lastStructuralRevision: null as string|null,
@@ -587,8 +591,9 @@ export function Pose3dSceneController({
             `${cache.worldState.owner}/state/object_count` :
             'world/state/object_count');
 
-    const poses = resolveViewportPoses(
+    const rawPoses = resolveViewportPoses(
         reading, snapshot, dictionary, poseTopic, simChassisStale, egoPoseStale);
+    const poses = poseStabilizer.stabilize(rawPoses, nowSec, isLiveSmooth);
     const validReading = poses.primary;
 
     cache.lastSnapshot = snapshot;
@@ -747,20 +752,24 @@ export function Pose3dSceneController({
     }
 
     // 6. Tracked `/world/state` object pool.
+    const pieces = studio.recorded ? null : studio.pieces;
+    const simPiecesActive = Boolean(pieces && pieces.count > 0);
     const worldPool = worldPoolRef.current;
     if (layers.world && worldPool) {
+      if (smoothTransitionedOff) worldPool.resetGrace();
       const worldIsStale = cache.worldState.available &&
           (!cache.worldState.valid || worldChannelStale);
       if (worldPool.update(cache.worldState, {
             showMeta: layers.worldMeta,
-            stale: worldIsStale
+            stale: worldIsStale,
+            simPiecesActive,
+            nowMs: isLiveSmooth ? nowSec * 1000 : undefined
           })) {
         dirty = true;
       }
     }
 
     // 7. MuJoCo game pieces instanced mesh.
-    const pieces = studio.recorded ? null : studio.pieces;
     const piecesMesh = piecesMeshRef.current;
     if (piecesMesh &&
         (pieces !== cache.lastPieces ||
@@ -806,7 +815,8 @@ export function Pose3dSceneController({
     robotInterp,
     ghostInterp,
     swerveSmooth,
-    piecesInterp
+    piecesInterp,
+    poseStabilizer
   ]);
 
   useEffect(() => {

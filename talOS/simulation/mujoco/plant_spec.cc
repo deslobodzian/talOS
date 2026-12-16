@@ -23,10 +23,7 @@ namespace {
 
 using hardware::sim::PlantMotor;
 
-// Section E's option table: the only solver settings a MujocoPlant steps
-// with, whatever the field or robot MJCF says.
-constexpr double kTimestepS = 0.005;
-constexpr int kIterations = 20;
+// Section E's fixed solver tolerances.
 constexpr double kTolerance = 1e-8;
 // MuJoCo 3.17's own default (engine_init.c), written so a field's value does
 // not win; it matters only with sleeping on.
@@ -293,25 +290,43 @@ SpecPtr FlatCarpet() {
   return spec;
 }
 
-// Writes section E's table into the assembled spec, after attach (which has
-// already dropped the robot's <option> and <size>) and before compile, so
-// the field's solver settings give way too; its other options stay.
-void ApplyOptionTable(mjSpec* spec, bool sleeping) {
+// Writes the configured solver and arena options into the assembled spec,
+// after attach (which has already dropped the robot's <option> and <size>) and
+// before compile, so the field's solver settings give way too; its other
+// options (gravity, density, viscosity) stay.
+void ApplyOptionTable(mjSpec* spec, const PlantModel& model) {
   mjOption& option = spec->option;
-  option.timestep = kTimestepS;
-  option.solver = mjSOL_CG;
-  option.iterations = kIterations;
+  option.timestep = model.timestep_s;
+  switch (model.solver) {
+    case SolverType::kPgs:
+      option.solver = mjSOL_PGS;
+      break;
+    case SolverType::kCg:
+      option.solver = mjSOL_CG;
+      break;
+    case SolverType::kNewton:
+      option.solver = mjSOL_NEWTON;
+      break;
+  }
+  option.iterations = model.iterations;
   option.tolerance = kTolerance;
-  option.cone = mjCONE_ELLIPTIC;
+  switch (model.cone) {
+    case FrictionCone::kPyramidal:
+      option.cone = mjCONE_PYRAMIDAL;
+      break;
+    case FrictionCone::kElliptic:
+      option.cone = mjCONE_ELLIPTIC;
+      break;
+  }
   option.integrator = mjINT_IMPLICITFAST;
-  if (sleeping) {
+  if (model.sleeping) {
     option.enableflags |= static_cast<int>(mjENBL_SLEEP);
   } else {
     option.enableflags &= ~static_cast<int>(mjENBL_SLEEP);
   }
   option.sleep_tolerance = kSleepTolerance;
   option.disableflags |= static_cast<int>(mjDSBL_AUTORESET);
-  spec->memory = kArenaBytes;
+  spec->memory = static_cast<mjtSize>(model.arena_bytes);
 }
 
 const PlantMotor* FindMotor(std::span<const PlantMotor> motors,
@@ -545,6 +560,15 @@ CompiledWorld CompileWorld(const PlantModel& model,
       !std::isfinite(model.start_yaw_rad)) {
     Refuse(robot_file + ": start_pose coordinates and yaw must be finite");
   }
+  if (model.arena_bytes < 1024) {
+    Refuse(robot_file + ": arena_bytes must be at least 1024 bytes");
+  }
+  if (!std::isfinite(model.timestep_s) || !(model.timestep_s > 0.0)) {
+    Refuse(robot_file + ": timestep_s must be finite and positive");
+  }
+  if (model.iterations <= 0) {
+    Refuse(robot_file + ": solver iterations must be positive");
+  }
   hardware::sim::ValidatePlantPerturbations(model.perturbations, robot_file);
   SpecPtr world =
       model.field_xml.empty() ? FlatCarpet() : Parse(model.field_xml, "field");
@@ -628,13 +652,22 @@ CompiledWorld CompileWorld(const PlantModel& model,
   }
   robot.reset();
 
-  // H.5 and A: every actuator (all bind a motor) becomes gain·ctrl +
-  // bias₂·velocity, force-limited, with the motor's no-load drag G²·b_m as
-  // its own damping. The gain, bias and limits are written per Step; until
-  // the first, they are zero.
+  // H.5 and A (immutable mjModel): each user actuator has fixed gain = 1 and
+  // zero bias so d->ctrl carries the exact clamped net torque (and
+  // d->actuator_force reports it unchanged), while an unnamed companion
+  // actuator with affine velocity gain (-1) carries the implicit back-EMF
+  // damping G²·k_t·k_e/R through d->ctrl into MuJoCo's qDeriv without ever
+  // mutating mjModel at runtime. Passive no-load drag G²·b_m is compiled into
+  // the user actuator's damping.
   CompiledWorld compiled;
+  std::vector<mjsElement*> user_actuators;
   for (mjsElement* element = mjs_firstElement(world.get(), mjOBJ_ACTUATOR);
        element != nullptr; element = mjs_nextElement(world.get(), element)) {
+    user_actuators.push_back(element);
+  }
+  std::vector<mjsElement*> bemf_elements;
+  bemf_elements.reserve(user_actuators.size());
+  for (mjsElement* element : user_actuators) {
     mjsActuator* actuator = mjs_asActuator(element);
     const PlantMotor* motor = FindMotor(motors, NameOf(element));
     if (actuator == nullptr || motor == nullptr) {
@@ -643,15 +676,47 @@ CompiledWorld CompileWorld(const PlantModel& model,
     }
     const double gear = motor->gear;
     actuator->gaintype = mjGAIN_FIXED;
-    actuator->biastype = mjBIAS_AFFINE;
+    actuator->biastype = mjBIAS_NONE;
     actuator->dyntype = mjDYN_NONE;
     std::fill(std::begin(actuator->gainprm), std::end(actuator->gainprm), 0.0);
     std::fill(std::begin(actuator->biasprm), std::end(actuator->biasprm), 0.0);
+    actuator->gainprm[0] = 1.0;
     actuator->ctrllimited = mjLIMITED_FALSE;
-    actuator->forcelimited = mjLIMITED_TRUE;
-    actuator->forcerange[0] = -1.0;
-    actuator->forcerange[1] = 1.0;
+    actuator->forcelimited = mjLIMITED_FALSE;
+    actuator->forcerange[0] = 0.0;
+    actuator->forcerange[1] = 0.0;
     actuator->damping[0] += gear * gear * motor->no_load_damping_nm_per_radps;
+
+    mjsActuator* bemf = mjs_addActuator(world.get(), nullptr);
+    if (bemf == nullptr) {
+      Refuse(robot_file + ": could not add implicit back-EMF companion for " +
+             Describe(element, mjOBJ_ACTUATOR));
+    }
+    bemf->type = mjACTUATOR_GENERAL;
+    bemf->trntype = actuator->trntype;
+    mjs_setString(bemf->target, mjs_getString(actuator->target));
+    std::copy(std::begin(actuator->gear), std::end(actuator->gear),
+              std::begin(bemf->gear));
+    bemf->gaintype = mjGAIN_AFFINE;
+    bemf->biastype = mjBIAS_NONE;
+    bemf->dyntype = mjDYN_NONE;
+    std::fill(std::begin(bemf->gainprm), std::end(bemf->gainprm), 0.0);
+    std::fill(std::begin(bemf->biasprm), std::end(bemf->biasprm), 0.0);
+    bemf->gainprm[2] = -1.0;
+    bemf->ctrllimited = mjLIMITED_FALSE;
+    bemf->forcelimited = mjLIMITED_FALSE;
+    bemf->actlimited = mjLIMITED_FALSE;
+    bemf->forcerange[0] = 0.0;
+    bemf->forcerange[1] = 0.0;
+    bemf->ctrlrange[0] = 0.0;
+    bemf->ctrlrange[1] = 0.0;
+    bemf->armature = 0.0;
+    bemf->damping[0] = 0.0;
+    bemf->damping[1] = 0.0;
+    bemf->delay = 0.0;
+    bemf->nsample = 0;
+    bemf_elements.push_back(bemf->element);
+
     compiled.actuators.push_back(CompiledActuatorSpec{
         .motor = NameOf(element),
         .gear = gear,
@@ -659,11 +724,14 @@ CompiledWorld CompileWorld(const PlantModel& model,
     });
   }
 
-  ApplyOptionTable(world.get(), model.sleeping);
+  ApplyOptionTable(world.get(), model);
   compiled.model.reset(mj_compile(world.get(), nullptr));
   if (!compiled.model) {
     Refuse("compiling " + robot_file + " on " + field_file + ": " +
            mjs_getError(world.get()));
+  }
+  for (std::size_t i = 0; i < compiled.actuators.size(); ++i) {
+    compiled.actuators[i].bemf_id = mjs_getId(bemf_elements[i]);
   }
   compiled.root_body = mjs_getId(attached);
   return compiled;

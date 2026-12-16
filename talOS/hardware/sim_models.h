@@ -71,10 +71,15 @@ struct MotorModel {
 
 // The published 12 V free speed, stall current, free current, and stall torque
 // of each motor type (shared via talOS/dynamics/dc_motor_model.h):
-//   Kraken X60: 6000 rpm, 366 A stall, 2.0 A free, 7.09 N*m stall
-//   Kraken X44: 7530 rpm, 275 A stall, 2.0 A free, 4.05 N*m stall
-//   Falcon 500: 6380 rpm, 257 A stall, 1.5 A free, 4.69 N*m stall
-MotorModel MotorModelFor(MotorType type);
+//   Kraken X60:     6000 rpm, 366 A stall, 2.0 A free, 7.09 N*m stall
+//   Kraken X60 FOC: 5800 rpm, 483 A stall, 2.0 A free, 9.37 N*m stall
+//   Kraken X44:     7530 rpm, 275 A stall, 2.0 A free, 4.05 N*m stall
+//   Kraken X44 FOC: 7368 rpm, 329 A stall, 3.0 A free, 5.01 N*m stall
+//   Falcon 500:     6380 rpm, 257 A stall, 1.5 A free, 4.69 N*m stall
+MotorModel MotorModelFor(MotorType type, bool foc = false);
+inline MotorModel MotorModelFor(const MotorConfig& cfg) {
+  return MotorModelFor(cfg.motor_type.value, cfg.foc);
+}
 
 struct MechanismModel {
   static constexpr double kDefaultInertiaKgM2 = 0.005;

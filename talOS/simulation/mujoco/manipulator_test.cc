@@ -411,26 +411,40 @@ TEST(ManipulatorTest, HopperFeedsToScriptedShooterAndReverseEjectsCleanly) {
   EXPECT_EQ(shooter->shots(), 0u);
   EXPECT_TRUE(plant->input_closed(0));
 
-  // Reverse rollers -> ejects 1 piece (slot 2, intake side) out intake_eject
-  // along robot -X (eject_site +X)!
+  // Reversing rollers while STOWED must NOT eject!
+  drives[0].volts = -4.0;  // keep stowed at 0 (< min_gate_position 0.18)
   drives[1].volts = -8.0;
-  ASSERT_TRUE(plant->Step(25, drives));
+  ASSERT_TRUE(plant->Step(20, drives));
+  EXPECT_EQ(manip->ejects(0), 0u);
+  EXPECT_EQ(manip->held_count(0), 3u);
+
+  // Deploy intake + reverse rollers -> ejects at least 1 piece (slot 2, intake
+  // side) out intake_eject along robot -X (eject_site +X)!
+  for (PlantDrive& d : drives) d.back_emf = true;
+  drives[0].volts = 6.0;
+  drives[1].volts = -8.0;
+  ASSERT_TRUE(plant->Step(35, drives));
   EXPECT_GE(manip->ejects(0), 1u);
+  // Stow intake and brake intake rollers to a stop before feeding.
+  drives[0].volts = -6.0;
+  drives[1].volts = 0.0;
+  ASSERT_TRUE(plant->Step(25, drives));
   const uint32_t held_after_eject = manip->held_count(0);
   EXPECT_LT(held_after_eject, 3u);
   EXPECT_GE(held_after_eject, 1u);
   // Ejected piece p2 should have moved in -X away from robot and restored
-  // collision bits!
+  // effective collision bits without mutating mjModel!
   const mjModel* m = plant->model();
   const int p2_body = mj_name2id(m, mjOBJ_BODY, "p2");
   const int p2_geom = m->body_geomadr[p2_body];
-  EXPECT_EQ(m->geom_contype[p2_geom], 2);
-  EXPECT_EQ(m->geom_conaffinity[p2_geom], 15);
+  const EffectiveGeomContact p2_c =
+      GetEffectiveGeomContact(*m, *plant->data(), p2_geom);
+  EXPECT_EQ(p2_c.contype, 2);
+  EXPECT_EQ(p2_c.conaffinity, 15);
   EXPECT_LT(At(plant->data()->xpos, 3, p2_body)[0], 1.50);
 
-  // Stop rollers, keep flywheel spinning, spin feeder forward -> remaining
-  // pieces advance into flywheel_inlet and launch via ScriptedShooters!
-  drives[1].volts = 0.0;
+  // Keep flywheel spinning and spin feeder forward -> remaining pieces advance
+  // into flywheel_inlet and launch via ScriptedShooters!
   drives[2].volts = 8.0;
   drives[3].volts = 10.0;
   ASSERT_TRUE(plant->Step(100, drives));
@@ -818,6 +832,139 @@ flywheel = { can_id = 4 }
   ASSERT_NO_THROW(ext.Configure(cfg, opts, backend));
   ASSERT_NE(ext.manipulators(), nullptr);
   EXPECT_EQ(ext.manipulators()->manipulator_count(), 1u);
+}
+
+TEST(ManipulatorTest,
+     PiecePrefixChassisMassLoadHighAccelGraspAndImmutableModel) {
+  // 1. piece_prefix filtering + chassis weight coupling + mjModel immutability.
+  const std::vector<PlantMotor> motors = {
+      Motor("deploy", 10.0),
+      Motor("roller", 2.0),
+      Motor("feeder", 2.0),
+      Motor("flywheel", 1.0),
+  };
+  const std::string field =
+      FieldXml(PieceBodyXml("algae_0", 1.22, 1.95, 0.10, /*mass_kg=*/0.5) +
+                   PieceBodyXml("coral_0", 1.22, 2.05, 0.10, /*mass_kg=*/2.0),
+               "", /*dual_carpet=*/true);
+  auto plant = Make("prefix_load", HopperRobotXml(), motors,
+                    PlantModel{.start_x_m = 2.0, .start_y_m = 2.0}, field);
+  Bind(*plant, motors);
+
+  const mjModel* m = plant->model();
+  std::vector<uint8_t> model_before(static_cast<std::size_t>(m->nbuffer));
+  std::memcpy(model_before.data(), m->buffer, model_before.size());
+
+  const SimulationManipulatorConfig cfg = MakeHopperConfig();
+  auto rules_ptr =
+      MakeManipulatorRules(*m, plant->robot_root_body(), std::span(&cfg, 1));
+  // Build directly with piece_prefix = "coral_" to filter out algae_0.
+  ManipulatorRules::Spec spec;
+  spec.name = "coral_hopper";
+  spec.mode = SimulationManipulatorMode::kHopper;
+  spec.robot_root = plant->robot_root_body();
+  spec.capture_site = mj_name2id(m, mjOBJ_SITE, "intake_capture");
+  spec.eject_site = mj_name2id(m, mjOBJ_SITE, "intake_eject");
+  spec.piece_prefix = "coral_";
+  spec.gate_qpos = m->jnt_qposadr[mj_name2id(m, mjOBJ_JOINT, "deploy_joint")];
+  spec.min_gate_position = 0.18;
+  spec.roller_dof = m->jnt_dofadr[mj_name2id(m, mjOBJ_JOINT, "roller_joint")];
+  spec.roller_sign = 1.0;
+  spec.min_roller_speed_radps = 5.0;
+  spec.slot_sites = {mj_name2id(m, mjOBJ_SITE, "hopper_slot_0"),
+                     mj_name2id(m, mjOBJ_SITE, "hopper_slot_1"),
+                     mj_name2id(m, mjOBJ_SITE, "hopper_slot_2")};
+  spec.capacity = 3;
+  ManipulatorRules manip({spec});
+  plant->AddRules(manip);
+
+  std::vector<PlantDrive> drives(motors.size());
+  drives[0].volts = 6.0;
+  drives[1].volts = 8.0;
+  ASSERT_TRUE(plant->Step(60, drives));
+  EXPECT_EQ(manip.held_count(0), 1u);
+  const int coral_body = mj_name2id(m, mjOBJ_BODY, "coral_0");
+  const int algae_body = mj_name2id(m, mjOBJ_BODY, "algae_0");
+  EXPECT_TRUE(plant->IsBodyCarried(coral_body));
+  EXPECT_FALSE(plant->IsBodyCarried(algae_body));
+  // Carried 2 kg coral applies real -19.62 N Z gravitational load to chassis.
+  EXPECT_LT(At(plant->data()->xfrc_applied, 6, plant->robot_root_body())[2],
+            -15.0);
+  EXPECT_EQ(std::memcmp(model_before.data(), m->buffer, model_before.size()),
+            0);
+
+  // Reset clears carried state cleanly.
+  ASSERT_TRUE(plant->Reset());
+  EXPECT_EQ(manip.held_count(0), 0u);
+  EXPECT_FALSE(plant->IsBodyCarried(coral_body));
+
+  // 2. High-acceleration vertical elevator lift in grasp mode: acceleration
+  //    feedforward prevents spurious breakaways on a 1.5 kg piece!
+  const std::string elev_xml = RobotXml(
+      R"(
+      <body name="base" pos="0 0 0.50">
+        <inertial pos="0 0 0" mass="30" diaginertia="1 1 1"/>
+        <body name="carriage" pos="0 0 0">
+          <joint name="elev_joint" type="slide" axis="0 0 1"
+                 limited="true" range="0 1.5" damping="2.0" armature="0.02"/>
+          <inertial pos="0 0 0" mass="3.0" diaginertia="0.05 0.05 0.05"/>
+          <body name="finger" pos="0.20 0 0">
+            <joint name="claw_joint" type="slide" axis="0 1 0"
+                   limited="true" range="0 0.12" damping="0.5" armature="0.02"/>
+            <inertial pos="0 0 0" mass="0.2" diaginertia="0.002 0.002 0.002"/>
+            <geom name="finger_g" type="box" pos="0 0.05 0"
+                  size="0.04 0.01 0.04" contype="4" conaffinity="21"/>
+          </body>
+          <site name="claw_capture" type="box" pos="0.25 0 0"
+                size="0.12 0.12 0.12"/>
+          <site name="claw_hold" pos="0.25 0 0" size="0.02"/>
+        </body>
+      </body>
+      )",
+      R"(<actuator>
+           <motor name="elev" joint="elev_joint"/>
+           <motor name="claw" joint="claw_joint"/>
+         </actuator>)",
+      R"(<default><geom contype="4" conaffinity="21"/></default>)");
+  const std::vector<PlantMotor> elev_motors = {Motor("elev", 15.0),
+                                               Motor("claw", 10.0)};
+  auto elev_plant =
+      Make("grasp_elev", elev_xml, elev_motors, PlantModel{},
+           FieldXml(PieceBodyXml("algae", 0.25, 0.0, 0.50, /*mass_kg=*/1.5,
+                                 /*radius_m=*/0.08),
+                    "", /*dual_carpet=*/true));
+  Bind(*elev_plant, elev_motors);
+  SimulationManipulatorConfig gcfg;
+  gcfg.name = "elev_grasp";
+  gcfg.mode = SimulationManipulatorMode::kGrasp;
+  gcfg.capture_site = "claw_capture";
+  gcfg.hold_site = "claw_hold";
+  gcfg.gate_joint = "claw_joint";
+  gcfg.min_gate_position = 0.06;
+  gcfg.grasp_stiffness_n_per_m = 600.0;
+  gcfg.grasp_damping_n_per_mps = 30.0;
+  gcfg.breakaway_force_n = 55.0;
+  gcfg.release_on_gate_open = true;
+  auto grules = MakeManipulatorRules(
+      *elev_plant->model(), elev_plant->robot_root_body(), std::span(&gcfg, 1));
+  auto* gmanip = dynamic_cast<ManipulatorRules*>(grules.get());
+  ASSERT_NE(gmanip, nullptr);
+  elev_plant->AddRules(*grules);
+
+  std::vector<PlantDrive> edrives(2);
+  for (auto& d : edrives) d.back_emf = true;
+  edrives[1].volts = 8.0;  // close claw and settle
+  ASSERT_TRUE(elev_plant->Step(35, edrives));
+  ASSERT_EQ(gmanip->held_count(0), 1u);
+
+  // Rapid upward elevator punch (12 V): lifts carriage > 0.8 m with ZERO
+  // spurious breakaway!
+  edrives[0].volts = 12.0;
+  ASSERT_TRUE(elev_plant->Step(80, edrives));
+  EXPECT_EQ(gmanip->breakaways(0), 0u);
+  EXPECT_EQ(gmanip->held_count(0), 1u);
+  const int algae_id = mj_name2id(elev_plant->model(), mjOBJ_BODY, "algae");
+  EXPECT_GT(At(elev_plant->data()->xpos, 3, algae_id)[2], 1.20);
 }
 
 }  // namespace

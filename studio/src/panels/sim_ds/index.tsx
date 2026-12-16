@@ -72,6 +72,55 @@ export type SimDsDispatchResult =
     {ok: true; sequence: number; port: number}|
     {ok: false; status: number; error: string; portNotReady?: boolean};
 
+export interface SimDsFlushQueue<T> {
+  send: (arg: T, opts?: {force?: boolean}) => Promise<void>;
+  isInFlight: () => boolean;
+  isDirty: () => boolean;
+  reset: () => void;
+}
+
+// Single-in-flight async dispatcher with dirty-edge coalescing:
+// - Idle calls dispatch immediately (zero wait for the 60 Hz heartbeat).
+// - Busy non-forced calls mark dirty rather than dropping the key/state edge,
+//   then flush one latest-state dispatch as soon as in-flight work settles.
+// - Forced calls (Space E-stop, blur, mode/enable clicks) dispatch immediately.
+export function createSimDsFlushQueue<T>(
+    dispatch: (arg: T) => Promise<void>,
+    latestArg: () => T|null): SimDsFlushQueue<T> {
+  let inFlightCount = 0;
+  let dirty = false;
+
+  const send = async (arg: T, opts?: {force?: boolean}): Promise<void> => {
+    if (inFlightCount > 0 && !opts?.force) {
+      dirty = true;
+      return;
+    }
+    dirty = false;
+    inFlightCount++;
+    try {
+      await dispatch(arg);
+    } finally {
+      inFlightCount--;
+      if (inFlightCount === 0 && dirty) {
+        dirty = false;
+        const next = latestArg();
+        if (next !== null) {
+          void send(next);
+        }
+      }
+    }
+  };
+
+  return {
+    send,
+    isInFlight: () => inFlightCount > 0,
+    isDirty: () => dirty,
+    reset: () => {
+      dirty = false;
+    }
+  };
+}
+
 export async function postSimDsPayload(
     bridgeHttpUrl: string,
     payload: SimDsRequestPayload,
@@ -156,7 +205,6 @@ function SimDsPanel() {
   const kbdDriveRef = useRef<KeyboardDriveState>(createKeyboardDriveState());
   const lastSampleMsRef = useRef<number|null>(null);
   const virtualButtonsRef = useRef(0);
-  const inFlightRef = useRef(false);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -212,11 +260,13 @@ function SimDsPanel() {
     };
   }, []);
 
-  const sendPayload = useCallback(async (
-      nextState: ControlState,
-      extra?: {clearEstop?: boolean; release?: boolean; force?: boolean; zero?: boolean}) => {
+  type DispatchRequest = {
+    nextState: ControlState;
+    extra?: {clearEstop?: boolean; release?: boolean; force?: boolean; zero?: boolean};
+  };
+
+  const executePayload = useCallback(async ({nextState, extra}: DispatchRequest) => {
     if (!bridgeHttpUrl || !simDsEnabledRef.current) return;
-    if (inFlightRef.current && !extra?.force) return;
     const input = sampleInput(nextState, {zero: extra?.zero});
     setGamepadName(prev => prev === input.gamepadName ? prev : input.gamepadName);
     setDisplayAxes(prev => axesEqual(prev, input.axes) ? prev : input.axes);
@@ -242,27 +292,44 @@ function SimDsPanel() {
           []
     });
 
-    inFlightRef.current = true;
-    try {
-      const result = await postSimDsPayload(bridgeHttpUrl, payload);
-      if (!mountedRef.current) return;
-      if (result.ok) {
-        setOffline(false);
-        setPortReady(true);
-        setLastSequence(result.sequence);
-        setError('');
-      } else if (result.portNotReady) {
-        setOffline(false);
-        setPortReady(false);
-        setError('');
-      } else {
-        setOffline(result.status === 0);
-        setError(result.error);
-      }
-    } finally {
-      inFlightRef.current = false;
+    const result = await postSimDsPayload(bridgeHttpUrl, payload);
+    if (!mountedRef.current) return;
+    if (result.ok) {
+      setOffline(false);
+      setPortReady(true);
+      setLastSequence(result.sequence);
+      setError('');
+    } else if (result.portNotReady) {
+      setOffline(false);
+      setPortReady(false);
+      setError('');
+    } else {
+      setOffline(result.status === 0);
+      setError(result.error);
     }
   }, [bridgeHttpUrl, sampleInput]);
+
+  const executePayloadRef = useRef(executePayload);
+  executePayloadRef.current = executePayload;
+  const flushQueueRef = useRef<SimDsFlushQueue<DispatchRequest>|null>(null);
+  if (flushQueueRef.current === null) {
+    flushQueueRef.current = createSimDsFlushQueue<DispatchRequest>(
+        req => executePayloadRef.current(req),
+        () => {
+          if (!mountedRef.current || !simDsEnabledRef.current ||
+              !controlRef.current.controlling) {
+            return null;
+          }
+          return {nextState: controlRef.current};
+        });
+  }
+
+  const sendPayload = useCallback(async (
+      nextState: ControlState,
+      extra?: {clearEstop?: boolean; release?: boolean; force?: boolean; zero?: boolean}) => {
+    if (!bridgeHttpUrl || !simDsEnabledRef.current) return;
+    await flushQueueRef.current?.send({nextState, extra}, {force: extra?.force});
+  }, [bridgeHttpUrl]);
 
   // Poll capabilities & /api/sim/ds status while connected to a live bridge.
   useEffect(() => {
@@ -275,6 +342,7 @@ function SimDsPanel() {
       setLastSequence(0);
       setError('');
       resetKeyboardInput();
+      flushQueueRef.current?.reset();
       virtualButtonsRef.current = 0;
       setVirtualButtonsMask(0);
       setControl(prev => ({
@@ -386,25 +454,39 @@ function SimDsPanel() {
 
       if (!state.keyboardEnabled) return;
       if (SHIFT_KEY_CODES.has(e.code)) {
-        pressedKeysRef.current.add(e.code);
+        if (!pressedKeysRef.current.has(e.code)) {
+          pressedKeysRef.current.add(e.code);
+          if (state.controlling) {
+            void sendPayload(state);
+          }
+        }
         return;
       }
       if (DRIVE_KEY_CODES.has(e.code)) {
         e.preventDefault();
         if (!pressedKeysRef.current.has(e.code)) {
           pressedKeysRef.current.add(e.code);
-          const input = sampleInput(state);
-          setDisplayAxes(prev => axesEqual(prev, input.axes) ? prev : input.axes);
-          setButtonsMask(prev => prev === input.buttons ? prev : input.buttons);
+          if (state.controlling) {
+            void sendPayload(state);
+          } else {
+            const input = sampleInput(state);
+            setDisplayAxes(prev => axesEqual(prev, input.axes) ? prev : input.axes);
+            setButtonsMask(prev => prev === input.buttons ? prev : input.buttons);
+          }
         }
       }
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
       if (pressedKeysRef.current.delete(e.code)) {
-        const input = sampleInput(controlRef.current);
-        setDisplayAxes(prev => axesEqual(prev, input.axes) ? prev : input.axes);
-        setButtonsMask(prev => prev === input.buttons ? prev : input.buttons);
+        const state = controlRef.current;
+        if (state.controlling) {
+          void sendPayload(state);
+        } else {
+          const input = sampleInput(state);
+          setDisplayAxes(prev => axesEqual(prev, input.axes) ? prev : input.axes);
+          setButtonsMask(prev => prev === input.buttons ? prev : input.buttons);
+        }
       }
     };
 
@@ -413,6 +495,7 @@ function SimDsPanel() {
           isKeyboardDriveActive(kbdDriveRef.current) ||
           virtualButtonsRef.current !== 0;
       resetKeyboardInput();
+      flushQueueRef.current?.reset();
       virtualButtonsRef.current = 0;
       setVirtualButtonsMask(0);
       const state = controlRef.current;

@@ -274,6 +274,9 @@ export function createWorkerStudio(
     }
   };
 
+  let liveCursorNs: string|null = null;
+  let lastIngestedTs: string|null = null;
+
   const receive = (data: WorkerMessage) => {
     if (data.type === 'updates') {
       lastUpdate = now();
@@ -294,20 +297,76 @@ export function createWorkerStudio(
     }
     if (data.type === 'frames') {
       store.ingest(data.frames, data.reset);
+      if (data.reset) {
+        liveCursorNs = null;
+        lastIngestedTs = null;
+        if (data.frames.length === 0 && studio.playback.mode === 'LIVE_STREAMING') {
+          store.setCursor(null);
+        }
+      }
       // In LIVE_STREAMING mode, advance the store's cursor immediately on each
       // incoming frame batch so imperative 60/120+ fps consumers (Pose3d) see
       // native telemetry cadence without waiting for the 30 Hz playback tick
       // or re-rendering React usePlayback() subscribers at 100 Hz.
-      if (studio.playback.mode === 'LIVE_STREAMING' && data.frames.length > 0) {
-        store.setCursor(data.frames[data.frames.length - 1].timestamp_ns);
+      if (data.frames.length > 0) {
+        const latestTs = data.frames[data.frames.length - 1].timestamp_ns;
+        if (lastIngestedTs === null || BigInt(latestTs) > BigInt(lastIngestedTs)) {
+          lastIngestedTs = latestTs;
+        }
+        if (studio.playback.mode === 'LIVE_STREAMING' &&
+            (liveCursorNs === null || BigInt(latestTs) >= BigInt(liveCursorNs))) {
+          liveCursorNs = latestTs;
+          store.setCursor(latestTs);
+        }
       }
       studio.notify();
     } else if (data.type === 'alerts') {
       store.setAlertLatch(data.latch);
       studio.notify();
     } else if (data.type === 'playback') {
-      store.setCursor(data.state.cursor_ns);
-      studio.playback = data.state;
+      let nextPlayback = data.state;
+      if (nextPlayback.mode !== 'LIVE_STREAMING') {
+        liveCursorNs = null;
+        store.setCursor(nextPlayback.cursor_ns);
+      } else if (nextPlayback.bounds === null && lastIngestedTs === null) {
+        liveCursorNs = null;
+        store.setCursor(nextPlayback.cursor_ns);
+      } else {
+        // Never let a throttled LIVE_STREAMING playback tick rewind the cursor
+        // backwards behind already-ingested live frames.
+        let floorNs = liveCursorNs;
+        if (lastIngestedTs !== null &&
+            (floorNs === null || BigInt(lastIngestedTs) > BigInt(floorNs))) {
+          floorNs = lastIngestedTs;
+        }
+        const incoming = nextPlayback.cursor_ns;
+        if (floorNs !== null &&
+            (incoming === null || BigInt(incoming) < BigInt(floorNs))) {
+          const floorBig = BigInt(floorNs);
+          const nextBounds = nextPlayback.bounds ?
+              (BigInt(nextPlayback.bounds.end) < floorBig ?
+                  {...nextPlayback.bounds, end: floorNs} :
+                  nextPlayback.bounds) :
+              {start: floorNs, end: floorNs};
+          const clock = nextPlayback.clock_ns;
+          const nextClock = clock !== null && clock !== undefined &&
+                  BigInt(clock) < floorBig ?
+              floorNs :
+              clock;
+          nextPlayback = {
+            ...nextPlayback,
+            cursor_ns: floorNs,
+            ...(nextClock !== undefined ? {clock_ns: nextClock} : {}),
+            bounds: nextBounds
+          };
+          liveCursorNs = floorNs;
+          store.setCursor(floorNs);
+        } else {
+          liveCursorNs = incoming;
+          store.setCursor(incoming);
+        }
+      }
+      studio.playback = nextPlayback;
       studio.notify();
     } else if (data.type === 'system') {
       studio.system = {

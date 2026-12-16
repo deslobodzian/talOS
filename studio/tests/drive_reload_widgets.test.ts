@@ -10,7 +10,7 @@ import {dictionaryId, encodeDictionaryPages, encodeValuePages, rawFromDouble} fr
 import {CONNECTING_GRACE_MS, DECODE_RETRY_MS, DriveModel, RECONNECT_MS, RENDER_MS, REPLACED_CODE, STALE_MS} from '../src/drive/feed';
 import {type CheckItem, type Layout, layoutsEqual, parseLayout, trackedChannels} from '../src/drive/layout';
 import {fetchAndParseLayout, type LayoutFetchResult, LayoutReloader, loadField} from '../src/drive/reload';
-import {checkPasses, esc, gridStyle, METRICS, outOfView, outOfViewText, Painter, renderDashboard, renderGridWidgets, renderStatus, renderWidget, type Surface} from '../src/drive/view';
+import {checkPasses, esc, gridStyle, METRICS, outOfView, outOfViewText, Painter, patchFieldElement, renderDashboard, renderGridWidgets, renderStatus, renderWidget, type Surface} from '../src/drive/view';
 import {
   CHANNELS,
   DICTIONARY_ID,
@@ -1211,4 +1211,218 @@ test('the field widget outlines the session\'s field, or with none fits the grid
   for (const [px, py] of [[30, 12], [41, 3]])
     assert.ok(x <= px && px <= x + width && y <= py && py <= y + height,
               `the view ${bare.view} holds (${px}, ${py})`);
+});
+
+// Minimal HTML/SVG DOM node used to verify patchFieldElement updates `/drive`'s
+// `<svg class="field">` in place without destroying or recreating SVG nodes.
+class MiniNode {
+  readonly attrs = new Map<string, string>();
+  readonly children: MiniNode[] = [];
+  parent: MiniNode|null = null;
+  textContent = '';
+  private _innerHTML = '';
+
+  constructor(
+      readonly tagName: string,
+      readonly ownerDocument: MiniDocument) {}
+
+  get className(): string {
+    return this.attrs.get('class') ?? '';
+  }
+  set className(v: string) {
+    this.attrs.set('class', v);
+  }
+  get classList() {
+    return {
+      contains: (cls: string) => this.className.split(/\s+/).includes(cls)
+    };
+  }
+  get innerHTML(): string {
+    return this._innerHTML;
+  }
+  set innerHTML(v: string) {
+    this._innerHTML = v;
+  }
+  getAttribute(name: string): string|null {
+    return this.attrs.get(name) ?? null;
+  }
+  setAttribute(name: string, value: string): void {
+    this.attrs.set(name, value);
+  }
+  removeAttribute(name: string): void {
+    this.attrs.delete(name);
+  }
+  appendChild(child: MiniNode): MiniNode {
+    child.remove();
+    child.parent = this;
+    this.children.push(child);
+    return child;
+  }
+  insertBefore(child: MiniNode, ref: MiniNode|null): MiniNode {
+    child.remove();
+    child.parent = this;
+    const idx = ref ? this.children.indexOf(ref) : -1;
+    if (idx < 0) this.children.push(child);
+    else this.children.splice(idx, 0, child);
+    return child;
+  }
+  remove(): void {
+    if (!this.parent) return;
+    const idx = this.parent.children.indexOf(this);
+    if (idx >= 0) this.parent.children.splice(idx, 1);
+    this.parent = null;
+  }
+  cloneNode(deep = false): MiniNode {
+    const copy = new MiniNode(this.tagName, this.ownerDocument);
+    for (const [k, v] of this.attrs) copy.attrs.set(k, v);
+    copy.textContent = this.textContent;
+    copy._innerHTML = this._innerHTML;
+    if (deep) {
+      for (const c of this.children) copy.appendChild(c.cloneNode(true));
+    }
+    return copy;
+  }
+  private matches(selector: string): boolean {
+    const parts = selector.split('.');
+    const tag = parts[0];
+    const classes = parts.slice(1);
+    if (tag && this.tagName.toLowerCase() !== tag.toLowerCase()) return false;
+    return classes.every(c => this.classList.contains(c));
+  }
+  querySelector(selector: string): MiniNode|null {
+    for (const child of this.children) {
+      if (child.matches(selector)) return child;
+      const nested = child.querySelector(selector);
+      if (nested) return nested;
+    }
+    return null;
+  }
+}
+
+class MiniDocument {
+  parse(html: string): MiniNode|null {
+    const root = new MiniNode('root', this);
+    const stack: MiniNode[] = [root];
+    const tokenRe = /<(\/)?([a-zA-Z0-9]+)([^>]*?)(\/)?>|([^<]+)/g;
+    let m: RegExpExecArray|null;
+    while ((m = tokenRe.exec(html)) !== null) {
+      if (m[5] !== undefined) {
+        const top = stack[stack.length - 1];
+        top.textContent += m[5];
+        top.innerHTML += m[5];
+      } else if (m[1]) {
+        const closed = stack.pop();
+        if (closed && stack.length > 0) {
+          stack[stack.length - 1].innerHTML += `</${m[2]}>`;
+        }
+      } else {
+        const tag = m[2];
+        const attrStr = m[3];
+        const selfClose = Boolean(m[4]);
+        const node = new MiniNode(tag, this);
+        const attrRe = /([a-zA-Z0-9_-]+)="([^"]*)"/g;
+        let a: RegExpExecArray|null;
+        while ((a = attrRe.exec(attrStr)) !== null) {
+          node.setAttribute(a[1], a[2]);
+        }
+        const parent = stack[stack.length - 1];
+        parent.appendChild(node);
+        parent.innerHTML += m[0];
+        if (!selfClose) stack.push(node);
+      }
+    }
+    return root.children[0] ?? null;
+  }
+  createElement(tag: string) {
+    if (tag === 'template') {
+      const doc = this;
+      let parsed: MiniNode|null = null;
+      return {
+        set innerHTML(html: string) { parsed = doc.parse(html); },
+        get content() { return {firstElementChild: parsed}; }
+      };
+    }
+    return new MiniNode(tag, this);
+  }
+}
+
+// REQ-OPS-49, REQ-DEV-56: `/drive` updates the existing `<svg class="field">`
+// robot transform and trail polyline attributes in place across 10 Hz pose
+// updates instead of replacing the widget DOM via grid.replaceChild.
+test('patchFieldElement preserves /drive SVG and robot element identity across pose updates', () => {
+  const X = 'pose_estimator/state/pose/x_m';
+  const Y = 'pose_estimator/state/pose/y_m';
+  const YAW = 'pose_estimator/state/pose/yaw_rad';
+  const h = connectWith({[X]: 2.0, [Y]: 1.5, [YAW]: 0.0});
+  h.model.field = FIELD;
+  const fieldWidgetDef = widgetOf('field');
+
+  const doc = new MiniDocument();
+  let puts = 0;
+  let creates = 0;
+  const grid: MiniNode[] = [];
+  const surface: Surface<MiniNode> = {
+    status() {},
+    drawError() {},
+    create(html) {
+      creates++;
+      return doc.parse(html)!;
+    },
+    patch(prev, nextHtml) {
+      return patchFieldElement(prev as unknown as Element, nextHtml);
+    },
+    put(index, next) {
+      puts++;
+      grid[index] = next;
+    },
+    fit() {},
+    scrollTop: () => 0,
+    setScrollTop() {},
+    errored() {}
+  };
+  const painter = new Painter(surface);
+
+  const paintFrame = () => {
+    painter.paint(
+        () => 'ok',
+        () => [renderWidget(fieldWidgetDef, h.model, h.clock.now)]);
+  };
+
+  paintFrame();
+  const initialSection = grid[0];
+  const initialSvg = initialSection.querySelector('svg.field')!;
+  const initialRobot = initialSvg.querySelector('g')!;
+  assert.equal(creates, 1);
+  assert.equal(puts, 1);
+  assert.equal(initialRobot.getAttribute('transform'), 'translate(2.000 3.500) rotate(0.0)');
+
+  // Stream 10 consecutive 100 ms pose updates: SVG & robot <g> keep identity!
+  let initialTrail: MiniNode|null = null;
+  for (let i = 2; i <= 11; i++) {
+    h.at((i - 1) * 100);
+    const nx = 2.0 + (i - 1) * 0.25;
+    const ny = 1.5 + (i - 1) * 0.1;
+    const nyaw = (i - 1) * 0.1;
+    h.socket().send(...update(i, {[X]: nx, [Y]: ny, [YAW]: nyaw}, false));
+    paintFrame();
+    assert.equal(grid[0], initialSection, `frame ${i}: section element preserved`);
+    assert.equal(grid[0].querySelector('svg.field'), initialSvg, `frame ${i}: SVG identity preserved`);
+    assert.equal(initialSvg.querySelector('g'), initialRobot, `frame ${i}: robot <g> preserved`);
+    const trail = initialSvg.querySelector('polyline.trail');
+    assert.ok(trail, `frame ${i}: trail polyline present`);
+    if (initialTrail === null) initialTrail = trail;
+    else assert.equal(trail, initialTrail, `frame ${i}: trail polyline identity preserved`);
+  }
+  assert.equal(creates, 1, 'no widget re-creation across pose updates');
+  assert.equal(puts, 1, 'no grid.replaceChild across pose updates');
+  assert.match(initialRobot.getAttribute('transform') ?? '', /^translate\(4\.500 2\.500\) rotate\(/);
+
+  // Transitioning to STALE updates header badge in place without replacing SVG.
+  h.at(h.clock.now + STALE_MS + 50);
+  paintFrame();
+  assert.equal(grid[0], initialSection);
+  assert.equal(grid[0].querySelector('svg.field'), initialSvg);
+  assert.ok(initialSection.classList.contains('stale'));
+  assert.ok(initialSection.querySelector('.tag-stale'));
+  assert.equal(puts, 1);
 });

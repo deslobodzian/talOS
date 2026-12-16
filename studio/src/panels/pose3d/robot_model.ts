@@ -73,6 +73,15 @@ export function shouldRenderProceduralRobotBody(hasRobotGlbModel: boolean): bool
   return !hasRobotGlbModel;
 }
 
+// Suppresses duplicate procedural swerve tire/spoke/hub meshes while a loaded
+// robot GLB carries its own articulated swerve wheel bindings so wheels never
+// double-render or Z-fight (vertical normal-force load bars stay available).
+export function shouldRenderProceduralSwerveWheels(
+    hasRobotGlbModel: boolean,
+    hasArticulatedGlbWheels: boolean): boolean {
+  return !(hasRobotGlbModel && hasArticulatedGlbWheels);
+}
+
 export function parseRobotGlbCapabilityPath(raw: unknown): string|null {
   return parseGlbCapabilityPath(
       raw, ROBOT_GLB_SPEC.capabilityKey, ROBOT_GLB_SPEC.defaultPath);

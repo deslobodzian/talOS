@@ -1,4 +1,5 @@
 import type {Snapshot} from '../core';
+import type {PlaybackState} from './types';
 
 // One batch in flight; the render cache and this staging ring share the same
 // retention bound. History lost to a stalled UI is explicit, never queued forever.
@@ -37,9 +38,45 @@ export class WorkerUpdateStream {
     if (this.inFlight || (!this.reset && !this.frames.length && !this.latest.size)) return;
     const messages = [...this.latest.values()];
     this.latest.clear();
+    let flushedFrames: Snapshot[]|null = null;
     if (this.reset || this.frames.length) {
-      messages.unshift({type: 'frames', frames: this.frames.splice(0, 2000), reset: this.reset});
+      flushedFrames = this.frames.splice(0, 2000);
+      messages.unshift({type: 'frames', frames: flushedFrames, reset: this.reset});
       this.reset = false;
+    }
+    // Keep LIVE_STREAMING playback.cursor_ns monotonic with any newer frames
+    // flushed in the same batch so a throttled playback update staged while a
+    // prior batch was in flight never rewinds the main-thread store cursor.
+    if (flushedFrames && flushedFrames.length > 0) {
+      const newestTs = flushedFrames[flushedFrames.length - 1].timestamp_ns;
+      const newestBig = BigInt(newestTs);
+      for (let i = 1; i < messages.length; i++) {
+        const msg = messages[i] as {type?: string; state?: PlaybackState};
+        if (msg.type !== 'playback' || !msg.state || msg.state.mode !== 'LIVE_STREAMING') {
+          continue;
+        }
+        const cur = msg.state.cursor_ns;
+        if (cur === null || BigInt(cur) < newestBig) {
+          const bounds = msg.state.bounds;
+          const nextBounds = bounds ?
+              (BigInt(bounds.end) < newestBig ? {...bounds, end: newestTs} : bounds) :
+              {start: flushedFrames[0].timestamp_ns, end: newestTs};
+          const clock = msg.state.clock_ns;
+          const nextClock = clock !== null && clock !== undefined &&
+                  BigInt(clock) < newestBig ?
+              newestTs :
+              clock;
+          messages[i] = {
+            ...msg,
+            state: {
+              ...msg.state,
+              cursor_ns: newestTs,
+              ...(nextClock !== undefined ? {clock_ns: nextClock} : {}),
+              bounds: nextBounds
+            }
+          };
+        }
+      }
     }
     this.inFlight = true;
     try {
