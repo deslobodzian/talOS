@@ -40,7 +40,7 @@ using hardware::sim::PlantDrive;
 using hardware::sim::PlantMotor;
 using Vec3 = std::array<double, 3>;
 
-constexpr double kH = 0.005;  // the option table's step
+constexpr double kH = kDefaultTimestepS;  // the option table's step
 // The contract's numbers in the robot below.
 constexpr double kEfficiency = 0.5;
 constexpr double kContactRadius = 0.0508;
@@ -355,9 +355,12 @@ TEST(ScriptedShooter, LaunchesOneBodyAtATimeOnlyWhenTurningForward) {
   ASSERT_EQ(shooters.shots(), 1u);
   ExpectNear(StateOf(*plant, "second").position, {0.0, 0.0, 0.82},
              "second, while the first is at the exit");
-  // The first leaves at 7.17 m/s, 0.0359 m a step: 0.179 m, past the two
-  // radii and 1 cm, after five steps (0.143 m after four).
-  for (int step = 1; step <= 4; ++step) {
+  // The first leaves at 7.17 m/s: clears two radii + 1 cm (0.16 m) once
+  // step * 7.17 * kH > 0.16 m (step 9 at 2.5 ms, step 5 at 5 ms).
+  const int clear_steps =
+      static_cast<int>(std::ceil((2.0 * kBallRadius + 0.01) / (7.17 * kH)));
+  ASSERT_GE(clear_steps, 2);
+  for (int step = 1; step < clear_steps; ++step) {
     ASSERT_TRUE(plant->Step(1, {}));
     EXPECT_EQ(shooters.shots(), 1u) << "step " << step;
   }
@@ -408,8 +411,9 @@ TEST(ScriptedShooter, SecondLaunchDoesNotMeetTheFirstInFlight) {
   EXPECT_GT(closest, kClearance) << "the second launch, at step " << second_at
                                  << ", meets the first in flight";
   // Both leave at 7.6 m/s, 3.8 m/s across the ground: the spacing needs
-  // 0.16 / 3.8 = 42 ms, nine steps after the first's.
-  EXPECT_LE(second_at, 10) << "the second waits longer than the spacing needs";
+  // 0.16 / 3.8 = 42 ms (<= 50 ms at any plant timestep).
+  EXPECT_LE(second_at * kH, 0.050)
+      << "the second waits longer than the spacing needs";
 }
 
 // REQ-DEV-39: the spacing never stalls a shooter: a body waits at most
@@ -433,9 +437,11 @@ TEST(ScriptedShooter, WaitsAtMostHalfASecondForTheLastLaunch) {
   at[0] = 0.3 + 0.2 * std::cos(kExitPitch);
   at[2] = 0.7 + 0.2 * std::sin(kExitPitch);
   for (int k = 0; k < 6; ++k) d->qvel[m->jnt_dofadr[first] + k] = 0.0;
-  ASSERT_TRUE(plant->Step(90, {}));  // 0.45 s after the first's launch
+  const int before_half_s = static_cast<int>(std::llround(0.45 / kH));
+  const int past_half_s = static_cast<int>(std::llround(0.055 / kH));
+  ASSERT_TRUE(plant->Step(before_half_s, {}));  // 0.45 s after first's launch
   EXPECT_EQ(shooters.shots(), 1u) << "launched into the first";
-  ASSERT_TRUE(plant->Step(11, {}));  // 0.505 s
+  ASSERT_TRUE(plant->Step(past_half_s, {}));  // 0.505 s
   EXPECT_EQ(shooters.shots(), 2u) << "still waiting 0.5 s after the first";
 }
 
@@ -720,7 +726,7 @@ TEST(ScriptedShooter, WaitsWhileTheFirstStepWouldCrossAThinPlate) {
     const double k = (1.0 + kBeta) / 2.0 * kBallMass * kContactRadius / inertia;
     const double eta_r = kEfficiency * kContactRadius;
     travel = eta_r * kSpeed / (1.0 + eta_r * k) * kH;
-    ASSERT_GT(travel, 0.3);
+    ASSERT_GT(travel, 0.15);
   }
   struct Case {
     double near_m;
@@ -1283,11 +1289,13 @@ TEST(ScriptedShooter, RecoilMagnusLiftAndImmutableModel) {
               1e-6);
   EXPECT_LT(root_v[0], -0.05);
 
-  // Step 40 steps (0.20 s): aerodynamic drag reduces range vs vacuum, and
-  // backspin Magnus lift curves higher in Z than topspin in the same air!
-  ASSERT_TRUE(vac->Step(40, {}));
-  ASSERT_TRUE(backspin_air->Step(40, {}));
-  ASSERT_TRUE(topspin_air->Step(40, {}));
+  // Step 0.20 s: aerodynamic drag reduces range vs vacuum, and backspin Magnus
+  // lift curves higher in Z than topspin in the same air!
+  const int flight_steps =
+      std::max(1, static_cast<int>(std::llround(0.20 / kH)));
+  ASSERT_TRUE(vac->Step(flight_steps, {}));
+  ASSERT_TRUE(backspin_air->Step(flight_steps, {}));
+  ASSERT_TRUE(topspin_air->Step(flight_steps, {}));
   EXPECT_LT(StateOf(*backspin_air, "ball").position[0],
             StateOf(*vac, "ball").position[0] - 0.02);
   EXPECT_GT(StateOf(*backspin_air, "ball").position[2],
@@ -1300,6 +1308,35 @@ TEST(ScriptedShooter, RecoilMagnusLiftAndImmutableModel) {
   // Reset restores shots() == 0 cleanly.
   ASSERT_TRUE(backspin_air->Reset());
   EXPECT_EQ(back_s.shots(), 0u);
+}
+
+// REQ-DEV-39: multi-geom game piece uses max(geom_rbound) across all geoms on
+// the body (not just geom 0) for exit-clearance overlap checks.
+TEST(ScriptedShooter, MultiGeomPieceUsesMaxBoundingRadiusAcrossAllGeoms) {
+  // Piece has a tiny 0.02 m core as geom 0 and a 0.08 m outer shell as geom 1.
+  // Place a thin wall 0.05 m past the exit: clear of 0.02 m, blocked for 0.08
+  // m.
+  const std::string multi_piece =
+      R"(<body name="multi_ball" pos="0 0 0.8">
+    <freejoint/>
+    <geom name="core" type="sphere" size="0.02" mass="0.05"
+          contype="0" conaffinity="0"/>
+    <geom name="shell" type="sphere" size="0.08" mass="0.165"
+          contype="2" conaffinity="15"/>
+  </body>)";
+  const std::string wall =
+      R"(<geom name="blocker" type="box" pos="0.36 0 0.7" size="0.01 0.3 0.3"
+               contype="1" conaffinity="0"/>)";
+  auto plant = Make("multi_geom_piece", Robot(false, "0 0 0.3", kWheel, 0.0),
+                    Field(multi_piece + wall, true));
+  std::unique_ptr<WorldRules> rules;
+  ScriptedShooters& shooters = Attach(*plant, rules);
+  Writable(*plant)->qvel[Dof(plant->model(), "flywheel_joint")] = 200.0;
+  ASSERT_TRUE(plant->Step(1, {})) << plant->failure();
+  EXPECT_EQ(shooters.shots(), 0u) << "multi-geom piece outer radius (0.08 m) "
+                                     "must be held by blocker 0.05 m "
+                                     "past exit";
+  EXPECT_EQ(shooters.blocked_exits(), 1u);
 }
 
 }  // namespace

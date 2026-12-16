@@ -181,8 +181,11 @@ std::vector<std::vector<uint8_t>> RunSchedule(Assembly& a, int64_t shift_us) {
       // A sample time where the nearest whole step count is about to change
       // (1 us short of the half step), so 1 us more steps once more here
       // and once less at the next tick.
+      const int64_t step_us =
+          static_cast<int64_t>(a.extension.plant()->step_us());
       const int64_t lag = a.backend.plant_time().lag_us;
-      next = static_cast<uint64_t>(static_cast<int64_t>(now_us) + 7499 - lag);
+      next = static_cast<uint64_t>(static_cast<int64_t>(now_us) + 2 * step_us +
+                                   step_us / 2 - 1 - lag);
       probe_us = next;
       next = static_cast<uint64_t>(static_cast<int64_t>(next) + shift_us);
     }
@@ -405,8 +408,11 @@ std::vector<GameTick> RunGame(uint64_t seed, int64_t shift_us,
     uint64_t next =
         now_us + 5000 + static_cast<uint64_t>((i * 7919) % 401) - 200;
     if (i == kGameProbeTick) {
+      const int64_t step_us =
+          static_cast<int64_t>(a.extension.plant()->step_us());
       const int64_t lag = a.backend.plant_time().lag_us;
-      next = static_cast<uint64_t>(static_cast<int64_t>(now_us) + 7499 - lag);
+      next = static_cast<uint64_t>(static_cast<int64_t>(now_us) + 2 * step_us +
+                                   step_us / 2 - 1 - lag);
       probe_us = next;
       next = static_cast<uint64_t>(static_cast<int64_t>(next) + shift_us);
     }

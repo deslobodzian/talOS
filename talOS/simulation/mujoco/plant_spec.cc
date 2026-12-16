@@ -110,18 +110,29 @@ void ApplyPerturbations(mjSpec* robot, mjsBody* robot_root,
   const bool has_wheel_radius = p.wheel_radius_scale != 1.0;
   if (!has_cg && !has_mass && !has_friction && !has_wheel_radius) return;
 
-  // 1. Shift robot root inertial ipos by cg_offset (adopting the standalone
-  // compiled inertial first if the root inferred its inertial from geoms, so
-  // mj_compile does not overwrite ipos).
+  // 1. Shift robot root inertial ipos by (M_total / M_root) * cg_offset so the
+  // composite multi-body robot subtree_com shifts by the exact requested
+  // cg_offset in the robot root frame (adopting the standalone compiled
+  // inertial first if the root inferred its inertial from geoms, so mj_compile
+  // does not overwrite ipos).
   if (has_cg) {
+    if (alone_compiled == nullptr || alone_root_id <= 0 ||
+        alone_root_id >= alone_compiled->nbody) {
+      Refuse(file +
+             ": cannot apply cg_offset_m: robot root inertial unavailable");
+    }
+    const double root_mass_kg = alone_compiled->body_mass[alone_root_id];
+    const double total_mass_kg =
+        alone_compiled->body_subtreemass[alone_root_id];
+    if (!std::isfinite(root_mass_kg) || !(root_mass_kg > 0.0) ||
+        !std::isfinite(total_mass_kg) || !(total_mass_kg >= root_mass_kg)) {
+      Refuse(file +
+             ": cannot apply cg_offset_m: robot root body must have finite "
+             "positive mass");
+    }
     if (!std::isfinite(robot_root->ipos[0])) {
-      if (alone_compiled == nullptr || alone_root_id <= 0 ||
-          alone_root_id >= alone_compiled->nbody) {
-        Refuse(file +
-               ": cannot apply cg_offset_m: robot root inertial unavailable");
-      }
       robot_root->explicitinertial = 1;
-      robot_root->mass = alone_compiled->body_mass[alone_root_id];
+      robot_root->mass = root_mass_kg;
       const mjtNum* ipos = At(alone_compiled->body_ipos, 3, alone_root_id);
       const mjtNum* iquat = At(alone_compiled->body_iquat, 4, alone_root_id);
       const mjtNum* inertia =
@@ -137,9 +148,10 @@ void ApplyPerturbations(mjSpec* robot, mjsBody* robot_root,
         robot->compiler.inertiafromgeom = mjINERTIAFROMGEOM_AUTO;
       }
     }
-    robot_root->ipos[0] += p.cg_offset_x_m;
-    robot_root->ipos[1] += p.cg_offset_y_m;
-    robot_root->ipos[2] += p.cg_offset_z_m;
+    const double cg_scale = total_mass_kg / root_mass_kg;
+    robot_root->ipos[0] += cg_scale * p.cg_offset_x_m;
+    robot_root->ipos[1] += cg_scale * p.cg_offset_y_m;
+    robot_root->ipos[2] += cg_scale * p.cg_offset_z_m;
   }
 
   // 2. Scale robot subtree body masses and inertia tensors proportionally.
@@ -176,12 +188,15 @@ void ApplyPerturbations(mjSpec* robot, mjsBody* robot_root,
       (has_friction || has_wheel_radius) ? FindSpecSwerveWheels(robot_root)
                                          : std::vector<SpecSwerveWheel>{};
 
-  // 3. Scale sliding friction on high-priority wheel geoms (MuJoCo 3.17.0
-  // mj_contactParam takes friction exclusively from the higher-priority geom).
+  // 3. Scale sliding, torsional, and rolling friction proportionally on
+  // high-priority wheel geoms (MuJoCo 3.17.0 mj_contactParam takes friction
+  // exclusively from the higher-priority geom).
   if (has_friction) {
     if (!swerve_wheels.empty()) {
       for (const SpecSwerveWheel& wheel : swerve_wheels) {
-        wheel.wheel_geom->friction[0] *= p.friction_scale;
+        for (int k = 0; k < 3; ++k) {
+          wheel.wheel_geom->friction[k] *= p.friction_scale;
+        }
         if (wheel.wheel_geom->priority <= 0) {
           wheel.wheel_geom->priority = 1;
         }
@@ -193,7 +208,9 @@ void ApplyPerturbations(mjSpec* robot, mjsBody* robot_root,
         if (geom == nullptr || geom->contype == 0 || geom->priority <= 0) {
           continue;
         }
-        geom->friction[0] *= p.friction_scale;
+        for (int k = 0; k < 3; ++k) {
+          geom->friction[k] *= p.friction_scale;
+        }
       }
     }
   }
@@ -266,6 +283,11 @@ SpecPtr FlatCarpet() {
     std::array<double, 3> friction;
     int group;
   };
+  constexpr double kCarpetSolrefTimeconstS = 0.02;
+  constexpr double kCarpetSolrefDampratio = 1.0;
+  constexpr std::array<double, mjNIMP> kCarpetSolimp = {0.9, 0.95, 0.001, 0.5,
+                                                        2.0};
+  constexpr double kCarpetSolmix = 1.0;
   constexpr std::array<Carpet, 2> kCarpets = {{
       {"carpet_piece", 8, 6, {0.8, 0.001, 0.01}, 0},
       {"carpet_robot", 16, 3, {0.8, 0.005, 0.0001}, 3},
@@ -284,6 +306,12 @@ SpecPtr FlatCarpet() {
     geom->conaffinity = 0;
     geom->condim = carpet.condim;
     std::copy(carpet.friction.begin(), carpet.friction.end(), geom->friction);
+    geom->solref[0] = kCarpetSolrefTimeconstS;
+    geom->solref[1] = kCarpetSolrefDampratio;
+    std::copy(kCarpetSolimp.begin(), kCarpetSolimp.end(), geom->solimp);
+    geom->solmix = kCarpetSolmix;
+    geom->margin = 0.0;
+    geom->gap = 0.0;
     geom->group = carpet.group;
     mjs_setName(geom->element, carpet.name);
   }
@@ -297,6 +325,7 @@ SpecPtr FlatCarpet() {
 void ApplyOptionTable(mjSpec* spec, const PlantModel& model) {
   mjOption& option = spec->option;
   option.timestep = model.timestep_s;
+  option.impratio = model.impratio;
   switch (model.solver) {
     case SolverType::kPgs:
       option.solver = mjSOL_PGS;
@@ -309,6 +338,7 @@ void ApplyOptionTable(mjSpec* spec, const PlantModel& model) {
       break;
   }
   option.iterations = model.iterations;
+  option.noslip_iterations = model.noslip_iterations;
   option.tolerance = kTolerance;
   switch (model.cone) {
     case FrictionCone::kPyramidal:
@@ -323,6 +353,11 @@ void ApplyOptionTable(mjSpec* spec, const PlantModel& model) {
     option.enableflags |= static_cast<int>(mjENBL_SLEEP);
   } else {
     option.enableflags &= ~static_cast<int>(mjENBL_SLEEP);
+  }
+  if (model.enable_energy_diagnostics) {
+    option.enableflags |= static_cast<int>(mjENBL_ENERGY);
+  } else {
+    option.enableflags &= ~static_cast<int>(mjENBL_ENERGY);
   }
   option.sleep_tolerance = kSleepTolerance;
   option.disableflags |= static_cast<int>(mjDSBL_AUTORESET);
@@ -568,6 +603,12 @@ CompiledWorld CompileWorld(const PlantModel& model,
   }
   if (model.iterations <= 0) {
     Refuse(robot_file + ": solver iterations must be positive");
+  }
+  if (!std::isfinite(model.impratio) || !(model.impratio > 0.0)) {
+    Refuse(robot_file + ": impratio must be finite and positive");
+  }
+  if (model.noslip_iterations < 0) {
+    Refuse(robot_file + ": noslip_iterations must be non-negative");
   }
   hardware::sim::ValidatePlantPerturbations(model.perturbations, robot_file);
   SpecPtr world =

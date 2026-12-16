@@ -140,25 +140,40 @@ TEST(MujocoPlant, PreCompilePerturbationsModifyCompiledModelAndStayGrounded) {
                 At(mb->body_inertia, 3, rb)[k] * 1.5, 1e-9);
   }
 
-  // Root inertial ipos shifts by exact cg_offset; subtree_com shifts
-  // proportionally along (dx, dy, dz) relative to baseline.
+  // Root inertial ipos scales by (M_total / M_root) so composite multi-body
+  // subtree_com shifts by the exact requested cg_offset in robot frame.
+  const double cg_scale = mb->body_subtreemass[rb] / mb->body_mass[rb];
   const mjtNum* base_ipos = At(mb->body_ipos, 3, rb);
   const mjtNum* pert_ipos = At(mp->body_ipos, 3, rp);
-  EXPECT_NEAR(pert_ipos[0] - base_ipos[0], 0.04, 1e-9);
-  EXPECT_NEAR(pert_ipos[1] - base_ipos[1], -0.02, 1e-9);
-  EXPECT_NEAR(pert_ipos[2] - base_ipos[2], 0.03, 1e-9);
+  EXPECT_NEAR(pert_ipos[0] - base_ipos[0], cg_scale * 0.04, 1e-9);
+  EXPECT_NEAR(pert_ipos[1] - base_ipos[1], cg_scale * -0.02, 1e-9);
+  EXPECT_NEAR(pert_ipos[2] - base_ipos[2], cg_scale * 0.03, 1e-9);
 
-  const double root_frac = mb->body_mass[rb] / mb->body_subtreemass[rb];
   const mjtNum* base_com = At(db->subtree_com, 3, rb);
   const mjtNum* pert_com = At(dp->subtree_com, 3, rp);
-  EXPECT_NEAR(pert_com[0] - base_com[0], root_frac * 0.04, 1e-6);
-  EXPECT_NEAR(pert_com[1] - base_com[1], root_frac * -0.02, 1e-6);
+  EXPECT_NEAR(pert_com[0] - base_com[0], 0.04, 1e-9);
+  EXPECT_NEAR(pert_com[1] - base_com[1], -0.02, 1e-9);
   // Wheel radius scale also raises wheel bodies by +delta_r = 0.0127 m, so z
-  // COM shifts by root_frac*0.03 + wheel_frac*delta_r.
-  EXPECT_GT(pert_com[2] - base_com[2], root_frac * 0.03);
+  // COM shifts by 0.03 + wheel_frac*delta_r.
+  EXPECT_GT(pert_com[2] - base_com[2], 0.03);
 
-  // Every swerve wheel geom has scaled sliding friction (priority 1) and
-  // scaled radius with its bottom staying at the exact same grounded z.
+  // Pure multi-body cg_offset without wheel radius scaling shifts all 3 axes of
+  // composite subtree_com by exact (dx, dy, dz).
+  {
+    PlantModel cg_only = base_model;
+    cg_only.perturbations = {
+        .cg_offset_x_m = 0.04, .cg_offset_y_m = -0.02, .cg_offset_z_m = 0.03};
+    auto cg_plant = Make("perturb_cg_only", swerve_xml, motors, cg_only);
+    const mjtNum* cg_com =
+        At(cg_plant->data()->subtree_com, 3, cg_plant->robot_root_body());
+    EXPECT_NEAR(cg_com[0] - base_com[0], 0.04, 1e-9);
+    EXPECT_NEAR(cg_com[1] - base_com[1], -0.02, 1e-9);
+    EXPECT_NEAR(cg_com[2] - base_com[2], 0.03, 1e-9);
+  }
+
+  // Every swerve wheel geom has all 3 friction components (sliding, torsional,
+  // rolling) scaled proportionally (priority 1) and scaled radius with its
+  // bottom staying at the exact same grounded z.
   for (const char* geom_name :
        {"fl_wheel_geom", "fr_wheel_geom", "bl_wheel_geom", "br_wheel_geom"}) {
     const int gb = mj_name2id(mb, mjOBJ_GEOM, geom_name);
@@ -166,8 +181,10 @@ TEST(MujocoPlant, PreCompilePerturbationsModifyCompiledModelAndStayGrounded) {
     ASSERT_GE(gb, 0);
     ASSERT_GE(gp, 0);
     EXPECT_EQ(mp->geom_priority[gp], 1);
-    EXPECT_NEAR(At(mp->geom_friction, 3, gp)[0],
-                At(mb->geom_friction, 3, gb)[0] * 0.5, 1e-9);
+    for (int k = 0; k < 3; ++k) {
+      EXPECT_NEAR(At(mp->geom_friction, 3, gp)[k],
+                  At(mb->geom_friction, 3, gb)[k] * 0.5, 1e-12);
+    }
     const double r_base = At(mb->geom_size, 3, gb)[0];
     const double r_pert = At(mp->geom_size, 3, gp)[0];
     EXPECT_NEAR(r_pert, r_base * 1.25, 1e-9);
@@ -256,8 +273,10 @@ TEST(MujocoPlant, Chassis6DofTracksElevationPitchAndTwistOnRamp) {
       Make("ramp_6dof", SwerveTestRobotXml(0.35), motors, model, ramp_field);
   Bind(*plant, motors);
 
-  // Drive gently forward up the ramp.
-  ASSERT_TRUE(plant->Step(100, SwerveDriveVolts(4.0)));
+  // Drive gently forward up the ramp (0.50 s).
+  const int drive_steps = std::max(
+      1, static_cast<int>(std::llround(0.50 / plant->model()->opt.timestep)));
+  ASSERT_TRUE(plant->Step(drive_steps, SwerveDriveVolts(4.0)));
   ASSERT_TRUE(plant->chassis().has_value());
   const hardware::sim::PlantChassis c = *plant->chassis();
   // Nose pitched up around +Y -> negative pitch_rad in right-handed Z-up;
@@ -301,9 +320,13 @@ TEST(MujocoPlant, WheelContactsReportLoadTransferSlipAndAirborneZero) {
   Bind(*plant, motors);
   ASSERT_EQ(plant->wheel_count(), 4u);
 
-  // Settle at rest on flat carpet.
+  // Settle at rest on flat carpet (0.30 s).
+  const auto steps_for = [](const MujocoPlant& p, double s) {
+    return std::max(
+        1, static_cast<int>(std::llround(s / p.model()->opt.timestep)));
+  };
   const std::vector<PlantDrive> zero_drives(motors.size());
-  ASSERT_TRUE(plant->Step(60, zero_drives));
+  ASSERT_TRUE(plant->Step(steps_for(*plant, 0.30), zero_drives));
   std::array<WheelContactSample, 4> rest{};
   {
     const bool can_probe = testing::AllocationProbe::Unsupported().empty();
@@ -328,9 +351,9 @@ TEST(MujocoPlant, WheelContactsReportLoadTransferSlipAndAirborneZero) {
   }
   EXPECT_NEAR(rest_sum_n, expected_weight_n, expected_weight_n * 0.02);
 
-  // Forward acceleration shifts normal load from front (fl, fr) to rear
-  // (bl, br) due to elevated CG height (0.22 m) without lifting the chassis.
-  ASSERT_TRUE(plant->Step(20, SwerveDriveVolts(5.0, 1.5)));
+  // Forward acceleration for 0.10 s shifts normal load from front (fl, fr) to
+  // rear (bl, br) due to elevated CG height (0.22 m) without lifting chassis.
+  ASSERT_TRUE(plant->Step(steps_for(*plant, 0.10), SwerveDriveVolts(5.0, 1.5)));
   std::array<WheelContactSample, 4> accel{};
   ASSERT_EQ(plant->QueryWheelContacts(accel), 4u);
   const float front_load = accel[0].normal_force_n + accel[1].normal_force_n;
@@ -348,19 +371,47 @@ TEST(MujocoPlant, WheelContactsReportLoadTransferSlipAndAirborneZero) {
   }
 
   // Low friction under drive voltage induces measurable tangential slip while
-  // all 4 wheels remain loaded on the carpet.
+  // all 4 wheels remain loaded on the carpet. Measure across a steady-slip
+  // 0.05 s window so single-step high-slip elliptic-cone micro-chatter (<1 mm)
+  // does not alias the check while asserting strictly stronger per-wheel load,
+  // total mg conservation, groundedness, and slip bounds.
   PlantModel slick_model = model;
   slick_model.perturbations.friction_scale = 0.05;
   auto slick = Make("wheel_slick", swerve_xml, motors, slick_model);
   Bind(*slick, motors);
-  ASSERT_TRUE(slick->Step(60, zero_drives));
-  ASSERT_TRUE(slick->Step(30, SwerveDriveVolts(5.0, 0.6)));
-  std::array<WheelContactSample, 4> slick_contacts{};
-  ASSERT_EQ(slick->QueryWheelContacts(slick_contacts), 4u);
-  for (const auto& w : slick_contacts) {
-    EXPECT_GT(w.normal_force_n, 20.0F);
-    EXPECT_GT(w.slip_mps, 0.25F);
+  ASSERT_TRUE(slick->Step(steps_for(*slick, 0.30), zero_drives));
+  const std::vector<PlantDrive> slick_drives = SwerveDriveVolts(5.0, 0.6);
+  ASSERT_TRUE(slick->Step(steps_for(*slick, 0.10), slick_drives));
+  const int sample_steps = steps_for(*slick, 0.05);
+  std::array<double, 4> mean_fn{};
+  std::array<double, 4> grounded_slip_sum{};
+  std::array<int, 4> grounded_count{};
+  double max_z_m = -1.0;
+  for (int k = 0; k < sample_steps; ++k) {
+    ASSERT_TRUE(slick->Step(1, slick_drives));
+    max_z_m = std::max(max_z_m, slick->chassis()->z_m);
+    std::array<WheelContactSample, 4> step_contacts{};
+    ASSERT_EQ(slick->QueryWheelContacts(step_contacts), 4u);
+    for (std::size_t idx = 0; idx < step_contacts.size(); ++idx) {
+      mean_fn[idx] += step_contacts[idx].normal_force_n;
+      if (step_contacts[idx].normal_force_n > 20.0F) {
+        grounded_slip_sum[idx] += step_contacts[idx].slip_mps;
+        ++grounded_count[idx];
+      }
+    }
   }
+  EXPECT_LT(max_z_m, 0.002);
+  double total_mean_fn = 0.0;
+  for (std::size_t idx = 0; idx < 4u; ++idx) {
+    mean_fn[idx] /= static_cast<double>(sample_steps);
+    total_mean_fn += mean_fn[idx];
+    EXPECT_GT(mean_fn[idx], 80.0) << "wheel " << idx;
+    ASSERT_GT(grounded_count[idx], 0) << "wheel " << idx;
+    const double mean_slip =
+        grounded_slip_sum[idx] / static_cast<double>(grounded_count[idx]);
+    EXPECT_GT(mean_slip, 0.50) << "wheel " << idx;
+  }
+  EXPECT_NEAR(total_mean_fn, expected_weight_n, expected_weight_n * 0.10);
 
   // Airborne robot (dropped from z = 1.0 m) has zero normal force and zero
   // slip on all 4 wheels.
@@ -373,6 +424,138 @@ TEST(MujocoPlant, WheelContactsReportLoadTransferSlipAndAirborneZero) {
   for (const auto& w : air) {
     EXPECT_EQ(w.normal_force_n, 0.0F);
     EXPECT_EQ(w.slip_mps, 0.0F);
+  }
+}
+
+// REQ-DEV-53: QueryWheelContacts computes wheel contact-patch velocity from the
+// body-relative lever arm (con.pos - xpos[wheel_body]) rather than assuming the
+// wheel geom is centered at the wheel body origin.
+TEST(MujocoPlant, WheelContactsUseBodyRelativeContactLeverArm) {
+  constexpr double kWheelRadiusM = 0.0508;
+  constexpr double kGeomOffsetZM = -0.02;
+  // Build a swerve robot whose wheel body origins sit 20 mm above the sphere
+  // centers while the sphere bottoms still rest on z = 0.
+  std::string modules;
+  std::string excludes;
+  std::string actuators;
+  struct Corner {
+    const char* id;
+    const char* xy;
+  };
+  for (const Corner& c :
+       {Corner{"fl", "0.273 0.273"}, Corner{"fr", "0.273 -0.273"},
+        Corner{"bl", "-0.273 0.273"}, Corner{"br", "-0.273 -0.273"}}) {
+    const std::string p{c.id};
+    modules +=
+        "<body name=\"" + p + "_module\" pos=\"" + c.xy +
+        R"( 0.0708"><joint name=")" + p +
+        R"(_steer_joint" type="hinge" axis="0 0 1" armature="0.02"/>)"
+        R"(<inertial pos="0 0 0.05" mass="1.5" diaginertia="0.004 0.004 0.004"/>)"
+        R"(<body name=")" +
+        p + R"(_wheel" pos="0 0 0"><joint name=")" + p +
+        R"(_drive_joint" type="hinge" axis="0 1 0" armature="0.001"/>)"
+        R"(<geom name=")" +
+        p +
+        R"(_wheel_geom" type="sphere" pos="0 0 -0.02" size="0.0508" mass="0.5" )"
+        R"(friction="1.1 0.005 0.0001" condim="3" solref="0.02 1" )"
+        R"(solimp="0.9 0.95 0.001" priority="1"/></body></body>)";
+    excludes += "<exclude body1=\"chassis\" body2=\"" + p +
+                "_module\"/><exclude body1=\"chassis\" body2=\"" + p +
+                "_wheel\"/>";
+    actuators += "<motor name=\"" + p + "_drive\" joint=\"" + p +
+                 "_drive_joint\"/><motor name=\"" + p + "_steer\" joint=\"" +
+                 p + "_steer_joint\"/>";
+  }
+  const std::string offset_xml =
+      R"(<mujoco model="offset_wheel_swerve">
+  <compiler angle="radian" autolimits="true"/>
+  <default><geom contype="4" conaffinity="21" condim="3" friction="0.6 0.005 0.0001"/></default>
+  <worldbody><body name="chassis" pos="0 0 0.002">
+      <freejoint name="chassis_joint" align="false"/>
+      <inertial pos="0 0 0.22" mass="40" diaginertia="2.4 2.4 3.8"/>)" +
+      modules + "</body></worldbody><contact>" + excludes +
+      "</contact><actuator>" + actuators + "</actuator></mujoco>";
+
+  const std::vector<PlantMotor> motors = SwerveTestMotors();
+  PlantModel model{.start_x_m = 2.0, .start_y_m = 2.0};
+  model.perturbations.friction_scale = 0.05;
+  auto plant = Make("offset_wheel", offset_xml, motors, model);
+  Bind(*plant, motors);
+  const auto steps_for = [](const MujocoPlant& p, double s) {
+    return std::max(
+        1, static_cast<int>(std::llround(s / p.model()->opt.timestep)));
+  };
+  const std::vector<PlantDrive> zero_drives(motors.size());
+  ASSERT_TRUE(plant->Step(steps_for(*plant, 0.20), zero_drives));
+  // One short drive step spins the offset wheels while keeping |theta| tiny so
+  // all 4 wheels remain loaded and the effective lever arm is ~0.0708 m.
+  ASSERT_TRUE(plant->Step(2, SwerveDriveVolts(5.0, 0.6)));
+
+  std::array<WheelContactSample, 4> contacts{};
+  ASSERT_EQ(plant->QueryWheelContacts(contacts), 4u);
+  const mjModel* m = plant->model();
+  const mjData* d = plant->data();
+  ASSERT_EQ(d->ncon, 4);
+
+  const std::array<const char*, 4> wheel_names = {"fl_wheel", "fr_wheel",
+                                                  "bl_wheel", "br_wheel"};
+  const std::array<const char*, 4> geom_names = {
+      "fl_wheel_geom", "fr_wheel_geom", "bl_wheel_geom", "br_wheel_geom"};
+  for (std::size_t i = 0; i < 4u; ++i) {
+    ASSERT_GT(contacts[i].normal_force_n, 40.0F) << "wheel " << i;
+    const int body_id = mj_name2id(m, mjOBJ_BODY, wheel_names[i]);
+    const int geom_id = mj_name2id(m, mjOBJ_GEOM, geom_names[i]);
+    ASSERT_GE(body_id, 0);
+    ASSERT_GE(geom_id, 0);
+    // Find the contact for this wheel and compute exact world tangential speed.
+    int con_idx = -1;
+    for (int c = 0; c < d->ncon; ++c) {
+      if (d->contact[c].geom[0] == geom_id ||
+          d->contact[c].geom[1] == geom_id) {
+        con_idx = c;
+        break;
+      }
+    }
+    ASSERT_GE(con_idx, 0) << "wheel " << i;
+    const mjContact& con = d->contact[con_idx];
+    std::array<mjtNum, 6> vel{};
+    mj_objectVelocity(m, d, mjOBJ_XBODY, body_id, vel.data(), /*flg_local=*/0);
+    const mjtNum* xpos = At(d->xpos, 3, body_id);
+    const std::array<double, 3> r_exact = {
+        con.pos[0] - xpos[0], con.pos[1] - xpos[1], con.pos[2] - xpos[2]};
+    const double expected_lever_m = kWheelRadiusM - kGeomOffsetZM;
+    EXPECT_NEAR(std::abs(r_exact[2]), expected_lever_m, 0.005) << "wheel " << i;
+    const std::array<double, 3> v_exact = {
+        vel[3] + vel[1] * r_exact[2] - vel[2] * r_exact[1],
+        vel[4] + vel[2] * r_exact[0] - vel[0] * r_exact[2],
+        vel[5] + vel[0] * r_exact[1] - vel[1] * r_exact[0],
+    };
+    const double exact_vt1 = v_exact[0] * con.frame[3] +
+                             v_exact[1] * con.frame[4] +
+                             v_exact[2] * con.frame[5];
+    const double exact_vt2 = v_exact[0] * con.frame[6] +
+                             v_exact[1] * con.frame[7] +
+                             v_exact[2] * con.frame[8];
+    const double exact_slip = std::hypot(exact_vt1, exact_vt2);
+    // Naive geom-radius formula misses the 20 mm z offset.
+    const std::array<double, 3> r_naive = {0.0, 0.0, -kWheelRadiusM};
+    const std::array<double, 3> v_naive = {
+        vel[3] + vel[1] * r_naive[2] - vel[2] * r_naive[1],
+        vel[4] + vel[2] * r_naive[0] - vel[0] * r_naive[2],
+        vel[5] + vel[0] * r_naive[1] - vel[1] * r_naive[0],
+    };
+    const double naive_vt1 = v_naive[0] * con.frame[3] +
+                             v_naive[1] * con.frame[4] +
+                             v_naive[2] * con.frame[5];
+    const double naive_vt2 = v_naive[0] * con.frame[6] +
+                             v_naive[1] * con.frame[7] +
+                             v_naive[2] * con.frame[8];
+    const double naive_slip = std::hypot(naive_vt1, naive_vt2);
+
+    EXPECT_GT(exact_slip, 0.05) << "wheel " << i;
+    EXPECT_NEAR(contacts[i].slip_mps, exact_slip, 1e-4) << "wheel " << i;
+    EXPECT_GT(std::abs(contacts[i].slip_mps - naive_slip), 0.15 * exact_slip)
+        << "wheel " << i;
   }
 }
 

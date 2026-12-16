@@ -24,7 +24,7 @@ inline constexpr double kTwoPi = 2.0 * std::numbers::pi;
 
 // Solver arena budget written into the assembled spec's memory option and
 // reported when mj_makeData fails.
-inline constexpr mjtSize kArenaBytes = mjtSize{64} << 20;
+inline constexpr mjtSize kArenaBytes = static_cast<mjtSize>(kDefaultArenaBytes);
 
 inline constexpr double kAxisNormEpsilon = 1e-9;
 inline constexpr double kVerticalAxisCosMin = 0.9;
@@ -96,5 +96,10 @@ bool RunGuardedMjStep(const mjModel* m, mjData* d, char* err_buf,
                       std::size_t err_cap) noexcept;
 bool RunGuardedMjForward(const mjModel* m, mjData* d, char* err_buf,
                          std::size_t err_cap) noexcept;
+
+// Formats a MuJoCo warning with element/joint/actuator context for fail-closed
+// diagnostics in both MakePlant startup checks and Step runtime checks.
+std::string FormatWarningMessage(const mjModel* m, const mjData* d, int warning,
+                                 int info, bool include_time);
 
 }  // namespace talos::simulation::mujoco::internal

@@ -35,7 +35,6 @@ constexpr double kIntakeLoadTorqueNm = 0.35;
 constexpr double kFloorPerBallTorqueNm = 0.05;
 constexpr double kFeederLoadTorqueNm = 0.25;
 constexpr double kUpstreamBeamGapM = 0.055;
-constexpr uint64_t kLoadPulseSteps = 25;
 
 }  // namespace
 
@@ -348,7 +347,7 @@ void ManipulatorRules::StepHopperAfter(const mjModel& model, mjData& data,
           --st.held_count;
           ++st.ejects;
           st.next_eject_step = step + st.feed_interval_steps;
-          st.roller_load_until_step = step + kLoadPulseSteps;
+          st.roller_load_until_step = step + st.load_pulse_steps;
         }
       }
     }
@@ -416,7 +415,7 @@ void ManipulatorRules::StepHopperAfter(const mjModel& model, mjData& data,
           --st.held_count;
           ++st.releases;
           st.next_feed_step = step + st.feed_interval_steps;
-          st.feed_load_until_step = step + kLoadPulseSteps;
+          st.feed_load_until_step = step + st.load_pulse_steps;
 
           advance_lane(static_cast<std::uint32_t>(feed_slot));
           // If slot 0 (feeder mouth) is now empty because its lane drained,
@@ -530,7 +529,7 @@ void ManipulatorRules::StepHopperAfter(const mjModel& model, mjData& data,
     };
     ++st.held_count;
     ++st.captures;
-    st.roller_load_until_step = step + kLoadPulseSteps;
+    st.roller_load_until_step = step + st.load_pulse_steps;
   }
 }
 

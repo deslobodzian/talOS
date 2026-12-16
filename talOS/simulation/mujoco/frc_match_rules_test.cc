@@ -312,7 +312,9 @@ TEST(FrcMatchRulesTest, MujocoPieceAndSiteHelpersValidateAndOperate) {
             std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0);
   EXPECT_DOUBLE_EQ(d->qpos[pieces.pieces[0].qpos + 0], 0.5);
 
-  EXPECT_EQ(ComputeDelaySteps(*m, kTestDelayS), 50u);
+  const uint64_t expected_delay_steps =
+      static_cast<uint64_t>(std::llround(kTestDelayS / m->opt.timestep));
+  EXPECT_EQ(ComputeDelaySteps(*m, kTestDelayS), expected_delay_steps);
   EXPECT_THROW(ComputeDelaySteps(*m, 0.0), std::invalid_argument);
   EXPECT_THROW(ComputeDelaySteps(*m, std::numeric_limits<double>::infinity()),
                std::invalid_argument);

@@ -1,15 +1,9 @@
 #pragma once
 
-// MujocoPlant: a hardware::sim::ExternalPlant whose world is a MuJoCo model,
-// the robot MJCF attached to a field MJCF (or to a flat carpet), stepped at
-// the option table's 5 ms (REQ-DEV-37). PhysicsSimBackend stays the only
-// controller and electrical model: each Step writes, per bound motor, the
-// winding's torque law into its actuator, and MuJoCo applies it at every one
-// of its steps at that step's rotor speed.
-//
-// Its Bazel visibility keeps it inside this package tree, so MuJoCo stays
-// behind it; tools/check_layers.py --source-only refuses the @mujoco label
-// outside the tree.
+// MujocoPlant: a hardware::sim::ExternalPlant stepping a robot+field MuJoCo
+// world (default 2.5 ms, REQ-DEV-37). PhysicsSimBackend remains the electrical
+// and controller model; each Step writes winding torque laws to actuators.
+// Bazel visibility confines @mujoco to this package tree.
 
 #include <array>
 #include <cstddef>
@@ -35,40 +29,54 @@ namespace internal {
 struct ContactFilterState;
 }  // namespace internal
 
-// MuJoCo's log handling is process-wide (3.17.0 engine_util_errmem.c): by
-// default it appends every warning to MUJOCO_LOG.TXT in the working directory
-// and an engine error (an arena overflow inside mj_step, say) exits the
-// process without saying which program. A program that steps a MujocoPlant
-// calls this once, before MakePlant: MuJoCo's log goes to stderr only; an
-// engine error prints a line naming the MuJoCo plant and MuJoCo's message and
-// exits 1; and the warning every MakePlant raises by design ("Attaching a spec
-// with an empty prefix") is dropped, while every other warning still prints.
+// Installs process-wide MuJoCo handlers (stderr-only warnings, exits 1 on
+// engine error, suppresses empty-prefix attach warning). Call before MakePlant.
 void InstallMujocoProcessHandlers();
 
 enum class SolverType : uint8_t { kPgs, kCg, kNewton };
 enum class FrictionCone : uint8_t { kPyramidal, kElliptic };
 
+inline constexpr std::size_t kDefaultArenaBytes = std::size_t{64} << 20;
+inline constexpr double kDefaultTimestepS = 0.0025;
+inline constexpr int kDefaultSolverIterations = 50;
+inline constexpr double kDefaultImpratio = 10.0;
+inline constexpr int kDefaultNoslipIterations = 0;
+inline constexpr std::size_t kMujocoWarningCount = 7;
+
 struct PlantModel {
   std::string field_xml;  // field MJCF path; empty: flat carpet built in code
   std::string robot_xml;  // robot MJCF path
   double start_x_m{}, start_y_m{}, start_yaw_rad{};  // z from the model
-  // MuJoCo's sleeping (mjENBL_SLEEP, MuJoCo's default tolerance): a tree
-  // whose every velocity stays under it for 10 steps sleeps, and is not
-  // integrated or collided with other sleepers until a contact with an awake
-  // tree, an applied force or a written qpos or qvel wakes it. Never a
-  // robot tree: MakePlant sets each to mjSLEEP_NEVER.
+  // MuJoCo sleeping (mjENBL_SLEEP): inactive trees sleep after 10 steps; robot
+  // trees are pinned to mjSLEEP_NEVER.
   bool sleeping{false};
-  // Deterministic pre-compile physical perturbation overrides applied to the
-  // robot mjSpec before mj_compile (REQ-DEV-53). Default is identity.
+  // Pre-compile physical perturbations applied to robot mjSpec (REQ-DEV-53).
   hardware::sim::PlantPerturbations perturbations{};
-  // Configurable solver arena and integrator options (defaults match
-  // REQ-DEV-37: 64 MiB arena, 5 ms timestep, CG solver, 20 iterations,
-  // elliptic cone).
-  std::size_t arena_bytes{std::size_t{64} << 20};
-  double timestep_s{0.005};
-  SolverType solver{SolverType::kCg};
-  int iterations{20};
+  // Solver arena and integrator options (REQ-DEV-37, REQ-DEV-53): 64 MiB arena,
+  // 2.5 ms step (2 substeps/5 ms tick), Newton, 50 iters, elliptic,
+  // impratio=10.
+  std::size_t arena_bytes{kDefaultArenaBytes};
+  double timestep_s{kDefaultTimestepS};
+  SolverType solver{SolverType::kNewton};
+  int iterations{kDefaultSolverIterations};
   FrictionCone cone{FrictionCone::kElliptic};
+  double impratio{kDefaultImpratio};
+  int noslip_iterations{kDefaultNoslipIterations};
+  // Enables mjENBL_ENERGY to populate PlantHealthMetrics::total_energy_j.
+  bool enable_energy_diagnostics{false};
+};
+
+// Cumulative physics-health and solver diagnostics tracked per MujocoPlant
+// episode (reset by Reset()). Zero allocation in Step().
+struct PlantHealthMetrics {
+  int max_solver_niter{0};
+  uint64_t solver_saturation_steps{0};
+  double max_penetration_m{0.0};
+  int peak_ncon{0};
+  int peak_nefc{0};
+  double total_energy_j{0.0};
+  bool energy_valid{false};
+  std::array<int, kMujocoWarningCount> warning_counts{};
 };
 
 // Maximum swerve wheel modules reported per robot (matches sim.WheelContacts).
@@ -145,14 +153,9 @@ class MujocoPlant final : public hardware::sim::ExternalPlant {
   bool input_closed(std::size_t input) const override;
   std::string_view failure() const override;
 
-  // A bound motor of the last successful Bind, with its inertias at the
-  // model's reference pose: J_act = 1/(moment·M⁻¹·moment) in the actuator's
-  // coordinate (mechanism radians), armature included, and J_rotor =
-  // J_act/G². J_act is the free-flight value there, with no contacts, so a
-  // free chassis's own mobility lowers it for a mechanism mounted on it. Both
-  // are NaN, and `light` false, when the actuator has no moment at the
-  // reference pose. `light` when J_rotor < h·b_em/2: its transients are wrong
-  // until the actuator's `armature` carries G²·J_rotor of the real rotor.
+  // Bound motor inertias at reference pose: J_act = 1/(moment·M⁻¹·moment)
+  // (armature included), J_rotor = J_act/G². NaN if moment is zero; `light`
+  // when J_rotor < h·b_em/2 (needs armature = G²·J_rotor).
   struct Binding {
     std::size_t motor{};
     double inertia_kg_m2{};
@@ -167,6 +170,9 @@ class MujocoPlant final : public hardware::sim::ExternalPlant {
   // How many times a bound rotor's speed rose above Gateway::kMaxRotorRps
   // (one per excursion, not per Step): logged by the caller, not fatal (Q9).
   uint64_t overspeed_excursions() const { return overspeed_excursions_; }
+  // Cumulative solver, contact, energy, and warning health metrics since
+  // MakePlant or the most recent Reset().
+  const PlantHealthMetrics& health_metrics() const { return health_; }
   // The compiled world and its state, for a truth publisher; mjModel is
   // strictly immutable after compile and mjData changes only in Bind,
   // AddRules, Step, and Reset.
@@ -184,51 +190,33 @@ class MujocoPlant final : public hardware::sim::ExternalPlant {
   // Swerve wheel modules discovered on the robot in deterministic body order
   // (up to kMaxWheelModules; 0 for non-swerve models).
   std::size_t wheel_count() const { return wheels_.size(); }
-  // Fills `out` with per-wheel steer angle, wheel spin speed, contact normal
-  // force, and contact-plane tangential slip (0 when airborne) in module
-  // order. Zero allocation. Returns the number of entries written.
+  // Per-wheel steer, spin, normal force, and slip (0 airborne), zero alloc.
+  // Phase: contacts/forces come from the last mj_step; kinematics post-step.
   std::size_t QueryWheelContacts(std::span<WheelContactSample> out) const;
-  // Deterministic CPU ray occlusion query (REQ-DEV-54): casts a ray from
-  // `origin` to `target` against geom groups {0, 1, 2} (excluding carpet_robot
-  // group 3 and visual sites group 4) with `flg_static = 1`. When
-  // `ignore_body_id > 0` (e.g. `robot_root_body()`), geoms on that body and
-  // its kinematic descendants are ignored so robot mechanisms do not
-  // self-occlude cameras. Returns false on invalid input or when any
-  // non-ignored geom is struck strictly nearer than
+  // Deterministic CPU ray occlusion (REQ-DEV-54) against geom groups {0,1,2}
+  // (excluding carpet_robot group 3 and visuals group 4). Ignores descendants
+  // of `ignore_body_id` (> 0). False on invalid input or hit nearer than
   // `dist(origin, target) - backing_clearance_m`.
   bool IsRayClear(const double origin[3], const double target[3],
                   double backing_clearance_m = 0.02,
                   int ignore_body_id = -1) const;
-  // Target-body-aware ray occlusion query: behaves like IsRayClear while
-  // ignoring both `ego_ignore_body_id` (> 0) and `target_ignore_body_id` (> 0)
-  // subtrees. Static `worldbody` (0) is never ignored.
+  // Like IsRayClear, ignoring both ego and target subtrees (> 0; worldbody 0
+  // is never ignored).
   bool IsRayClearIgnoringBody(const double origin[3], const double target[3],
                               int ego_ignore_body_id, int target_ignore_body_id,
                               double backing_clearance_m = 0.02) const;
-  // Extracts static field obstacles (`contype & 1`, non-robot, non-plane
-  // primitive geoms) and robot frame/bumper/wheel/module anchors from the
-  // compiled model for sim_scene.json export (REQ-DEV-56).
+  // Static field obstacles (`contype & 1`) and robot anchors for sim_scene.json
+  // (REQ-DEV-56).
   StaticScene ExtractStaticScene() const;
 
-  // World rules (world_rules.h). Before the first Step; not owned; run in the
-  // order added. Calls Attach, then mj_forward and mj_step's position,
-  // velocity and acceleration checks, so the next rule's Attach and every
-  // reader see what it placed; a fatal warning there fails the plant and
-  // throws std::invalid_argument naming it. Throws std::invalid_argument for
-  // a rule already added, and std::logic_error after the first Step or on a
-  // failed plant. While rules are attached, each MuJoCo step that passes the
-  // fatal-warning check is followed by mj_kinematics, mj_comPos and
-  // mj_comVel, then every rule's AfterStep. AfterStep must not throw: a rule
-  // that returns false, or throws anyway, fails the plant for good with its
-  // failure() text (or the exception's), and no rule runs again. Such a rule
-  // may have written part of what it meant to (some bodies placed, others
-  // not); the failure is permanent, so nothing reads that world as valid.
+  // Attaches non-owned WorldRules before first Step (in order). Calls Attach
+  // then mj_forward/checks; throws std::invalid_argument on duplicate or fatal
+  // warning, std::logic_error after first Step or failure. After each Step,
+  // refreshes kinematics/COM velocity and runs AfterStep; any false return or
+  // exception permanently fails the plant.
   void AddRules(WorldRules& rules);
-  // The match input every rule sees in every Step until the next call. Each
-  // rule first observes it here (WorldRules::ObserveMatch), in the order
-  // added, whether or not a step follows; a rule that returns false or
-  // throws fails the plant for good, as in AfterStep. On a failed plant it
-  // only holds the input.
+  // Updates MatchInput for rules and calls WorldRules::ObserveMatch immediately
+  // (permanently fails the plant on false return or exception).
   void SetMatchInput(const MatchInput& input);
 
  private:
@@ -329,6 +317,7 @@ class MujocoPlant final : public hardware::sim::ExternalPlant {
   // avoid redundant recomputation.
   void Refresh(bool pos_kinematics_fresh = false,
                bool vel_kinematics_fresh = false);
+  void UpdateHealthMetrics(bool count_step_solver = false) noexcept;
   void Fail(int warning, int info);
   // Fails the plant for good with `text`, at the current plant time.
   void Fail(std::string_view text);
@@ -361,7 +350,8 @@ class MujocoPlant final : public hardware::sim::ExternalPlant {
   bool root_free_{false};
   hardware::sim::PlantChassis chassis_{};
   double raw_yaw_rad_{};
-  std::array<int, 7> warnings_{};  // d->warning[].number per mjtWarning
+  std::array<int, kMujocoWarningCount> warnings_{};  // per mjtWarning
+  PlantHealthMetrics health_{};
   std::vector<WorldRules*> rules_;
   // Pre-allocated qpos/qvel snapshots taken around WorldRules::AfterStep so
   // BeforeStep and Refresh() skip redundant mj_kinematics / mj_comPos /
@@ -376,17 +366,9 @@ class MujocoPlant final : public hardware::sim::ExternalPlant {
   std::array<char, 768> failure_{};
 };
 
-// Assembles (H), compiles and makes the data. A robot model is
-// self-contained: it compiles on its own and names no field element, so one
-// model runs on every field and on the flat carpet. The robot's whole
-// <option> and <size> are dropped when it is attached (the field's win:
-// MuJoCo warns for each field the robot authored, and drops its flags
-// silently); the option table then replaces the field's solver settings
-// (sleeping included: off unless `model.sleeping`), and the field's other
-// options (gravity, say) stay. `motors` are the local
-// config's, for the compile-time damping G²·b_m; Bind later refuses a pushed
-// config that changes a bound motor's gear or motor type. Throws
-// std::invalid_argument naming the file, element or rule.
+// Assembles robot+field mjSpecs, applies solver options and motor compile-time
+// damping (G²·b_m), compiles mjModel, and validates startup state fail-closed.
+// Throws std::invalid_argument naming the offending file, element, or rule.
 std::unique_ptr<MujocoPlant> MakePlant(
     const PlantModel& model, std::span<const hardware::sim::PlantMotor> motors);
 

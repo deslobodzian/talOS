@@ -64,18 +64,67 @@ std::array<StandaloneBodyPair, kMaxStandaloneBodyPairs> standalone_pairs{};
 std::size_t standalone_pair_count{0};
 
 // Registry mapping live MujocoPlant mjData* -> ContactFilterState* so queries
-// like GetEffectiveGeomContact work identically outside Step() too. Never
-// touched inside the hot tls_active_data == d fast path.
+// and mutations work identically outside Step() too. Never touched inside the
+// hot tls_active_data == d fast path.
 std::mutex plant_registry_mutex;
+std::atomic<int> plant_registry_count{0};
 std::vector<std::pair<const mjData*, internal::ContactFilterState*>>
     plant_filter_registry;
 
-internal::ContactFilterState* LookupRegisteredFilter(const mjData* d) noexcept {
-  std::lock_guard<std::mutex> lock(plant_registry_mutex);
+internal::ContactFilterState* FindRegisteredFilterLocked(
+    const mjData* d) noexcept {
   for (const auto& [key, state] : plant_filter_registry) {
     if (key == d) return state;
   }
   return nullptr;
+}
+
+bool ApplyGeomOverride(internal::ContactFilterState& s, int geom_id,
+                       int contype, int conaffinity) noexcept {
+  const std::size_t idx = static_cast<std::size_t>(geom_id);
+  if (idx >= s.contype.size()) return false;
+  s.contype[idx] = contype;
+  s.conaffinity[idx] = conaffinity;
+  if (s.overridden[idx] == 0) {
+    s.overridden[idx] = 1;
+    ++s.override_count;
+  }
+  return true;
+}
+
+void RemoveGeomOverride(const mjModel& model, internal::ContactFilterState& s,
+                        int geom_id) noexcept {
+  const std::size_t idx = static_cast<std::size_t>(geom_id);
+  if (idx >= s.contype.size()) return;
+  s.contype[idx] = model.geom_contype[geom_id];
+  s.conaffinity[idx] = model.geom_conaffinity[geom_id];
+  if (s.overridden[idx] != 0) {
+    s.overridden[idx] = 0;
+    if (s.override_count > 0) --s.override_count;
+  }
+}
+
+bool AddIgnoredPair(internal::ContactFilterState& s, BodyPair pair) noexcept {
+  for (std::size_t i = 0; i < s.ignored_pair_count; ++i) {
+    if (s.ignored_pairs[i].first == pair.a &&
+        s.ignored_pairs[i].second == pair.b) {
+      return true;
+    }
+  }
+  if (s.ignored_pair_count >= kMaxIgnoredBodyPairs) return false;
+  s.ignored_pairs[s.ignored_pair_count++] = {pair.a, pair.b};
+  return true;
+}
+
+void RemoveIgnoredPair(internal::ContactFilterState& s,
+                       BodyPair pair) noexcept {
+  for (std::size_t i = 0; i < s.ignored_pair_count; ++i) {
+    if (s.ignored_pairs[i].first == pair.a &&
+        s.ignored_pairs[i].second == pair.b) {
+      s.ignored_pairs[i] = s.ignored_pairs[--s.ignored_pair_count];
+      return;
+    }
+  }
 }
 
 int FilterWithState(const mjModel* m, const internal::ContactFilterState& s,
@@ -147,6 +196,16 @@ int ContactFilterCallback(const mjModel* m, mjData* d, int g1, int g2) {
     }
     return FilterWithState(m, s, g1, g2);
   }
+  if (plant_registry_count.load(std::memory_order_acquire) > 0) {
+    std::lock_guard<std::mutex> lock(plant_registry_mutex);
+    if (const internal::ContactFilterState* reg = FindRegisteredFilterLocked(d);
+        reg != nullptr) {
+      if (reg->override_count == 0 && reg->ignored_pair_count == 0) {
+        return DefaultBitmaskFilter(m, g1, g2);
+      }
+      return FilterWithState(m, *reg, g1, g2);
+    }
+  }
   if (standalone_active_count.load(std::memory_order_acquire) == 0) {
     return DefaultBitmaskFilter(m, g1, g2);
   }
@@ -169,6 +228,8 @@ ContactFilterState::~ContactFilterState() noexcept {
     if (plant_filter_registry[i].second == this) {
       plant_filter_registry[i] = plant_filter_registry.back();
       plant_filter_registry.pop_back();
+      plant_registry_count.store(static_cast<int>(plant_filter_registry.size()),
+                                 std::memory_order_release);
       break;
     }
   }
@@ -198,6 +259,8 @@ void ContactFilterState::Init(const mjModel_& model, const mjData_* data) {
       }
     }
     plant_filter_registry.emplace_back(data, this);
+    plant_registry_count.store(static_cast<int>(plant_filter_registry.size()),
+                               std::memory_order_release);
   }
 }
 
@@ -233,20 +296,18 @@ ScopedContactFilter::~ScopedContactFilter() noexcept {
 
 }  // namespace internal
 
-void SetGeomContactOverride(const mjModel_& model, mjData_& data, int geom_id,
+bool SetGeomContactOverride(const mjModel_& model, mjData_& data, int geom_id,
                             int contype, int conaffinity) noexcept {
-  if (geom_id < 0 || geom_id >= model.ngeom) return;
+  if (geom_id < 0 || geom_id >= model.ngeom) return false;
   if (tls_active_filter != nullptr && tls_active_data == &data) {
-    internal::ContactFilterState& s = *tls_active_filter;
-    const std::size_t idx = static_cast<std::size_t>(geom_id);
-    if (idx >= s.contype.size()) return;
-    s.contype[idx] = contype;
-    s.conaffinity[idx] = conaffinity;
-    if (s.overridden[idx] == 0) {
-      s.overridden[idx] = 1;
-      ++s.override_count;
+    return ApplyGeomOverride(*tls_active_filter, geom_id, contype, conaffinity);
+  }
+  if (plant_registry_count.load(std::memory_order_acquire) > 0) {
+    std::lock_guard<std::mutex> lock(plant_registry_mutex);
+    if (internal::ContactFilterState* reg = FindRegisteredFilterLocked(&data);
+        reg != nullptr) {
+      return ApplyGeomOverride(*reg, geom_id, contype, conaffinity);
     }
-    return;
   }
   EnsureContactFilterInstalled();
   std::lock_guard<std::mutex> lock(standalone_mutex);
@@ -255,30 +316,30 @@ void SetGeomContactOverride(const mjModel_& model, mjData_& data, int geom_id,
         standalone_geoms[i].geom == geom_id) {
       standalone_geoms[i].contype = contype;
       standalone_geoms[i].conaffinity = conaffinity;
-      return;
+      return true;
     }
   }
-  if (standalone_geom_count < standalone_geoms.size()) {
-    standalone_geoms[standalone_geom_count++] =
-        StandaloneGeomOverride{&data, geom_id, contype, conaffinity};
-    standalone_active_count.fetch_add(1, std::memory_order_release);
-  }
+  if (standalone_geom_count >= standalone_geoms.size()) return false;
+  standalone_geoms[standalone_geom_count++] =
+      StandaloneGeomOverride{&data, geom_id, contype, conaffinity};
+  standalone_active_count.fetch_add(1, std::memory_order_release);
+  return true;
 }
 
 void ClearGeomContactOverride(const mjModel_& model, mjData_& data,
                               int geom_id) noexcept {
   if (geom_id < 0 || geom_id >= model.ngeom) return;
   if (tls_active_filter != nullptr && tls_active_data == &data) {
-    internal::ContactFilterState& s = *tls_active_filter;
-    const std::size_t idx = static_cast<std::size_t>(geom_id);
-    if (idx >= s.contype.size()) return;
-    s.contype[idx] = model.geom_contype[geom_id];
-    s.conaffinity[idx] = model.geom_conaffinity[geom_id];
-    if (s.overridden[idx] != 0) {
-      s.overridden[idx] = 0;
-      if (s.override_count > 0) --s.override_count;
-    }
+    RemoveGeomOverride(model, *tls_active_filter, geom_id);
     return;
+  }
+  if (plant_registry_count.load(std::memory_order_acquire) > 0) {
+    std::lock_guard<std::mutex> lock(plant_registry_mutex);
+    if (internal::ContactFilterState* reg = FindRegisteredFilterLocked(&data);
+        reg != nullptr) {
+      RemoveGeomOverride(model, *reg, geom_id);
+      return;
+    }
   }
   if (standalone_active_count.load(std::memory_order_acquire) == 0) return;
   std::lock_guard<std::mutex> lock(standalone_mutex);
@@ -292,50 +353,48 @@ void ClearGeomContactOverride(const mjModel_& model, mjData_& data,
   }
 }
 
-void AddBodyPairContactIgnore(mjData_& data, int body1, int body2) noexcept {
-  if (body1 < 0 || body2 < 0 || body1 == body2) return;
+bool AddBodyPairContactIgnore(mjData_& data, int body1, int body2) noexcept {
+  if (body1 < 0 || body2 < 0 || body1 == body2) return false;
   const BodyPair pair = CanonicalPair(body1, body2);
   if (tls_active_filter != nullptr && tls_active_data == &data) {
-    internal::ContactFilterState& s = *tls_active_filter;
-    for (std::size_t i = 0; i < s.ignored_pair_count; ++i) {
-      if (s.ignored_pairs[i].first == pair.a &&
-          s.ignored_pairs[i].second == pair.b) {
-        return;
-      }
+    return AddIgnoredPair(*tls_active_filter, pair);
+  }
+  if (plant_registry_count.load(std::memory_order_acquire) > 0) {
+    std::lock_guard<std::mutex> lock(plant_registry_mutex);
+    if (internal::ContactFilterState* reg = FindRegisteredFilterLocked(&data);
+        reg != nullptr) {
+      return AddIgnoredPair(*reg, pair);
     }
-    if (s.ignored_pair_count < kMaxIgnoredBodyPairs) {
-      s.ignored_pairs[s.ignored_pair_count++] = {pair.a, pair.b};
-    }
-    return;
   }
   EnsureContactFilterInstalled();
   std::lock_guard<std::mutex> lock(standalone_mutex);
   for (std::size_t i = 0; i < standalone_pair_count; ++i) {
     if (standalone_pairs[i].data == &data && standalone_pairs[i].a == pair.a &&
         standalone_pairs[i].b == pair.b) {
-      return;
+      return true;
     }
   }
-  if (standalone_pair_count < standalone_pairs.size()) {
-    standalone_pairs[standalone_pair_count++] =
-        StandaloneBodyPair{&data, pair.a, pair.b};
-    standalone_active_count.fetch_add(1, std::memory_order_release);
-  }
+  if (standalone_pair_count >= standalone_pairs.size()) return false;
+  standalone_pairs[standalone_pair_count++] =
+      StandaloneBodyPair{&data, pair.a, pair.b};
+  standalone_active_count.fetch_add(1, std::memory_order_release);
+  return true;
 }
 
 void RemoveBodyPairContactIgnore(mjData_& data, int body1, int body2) noexcept {
   if (body1 < 0 || body2 < 0 || body1 == body2) return;
   const BodyPair pair = CanonicalPair(body1, body2);
   if (tls_active_filter != nullptr && tls_active_data == &data) {
-    internal::ContactFilterState& s = *tls_active_filter;
-    for (std::size_t i = 0; i < s.ignored_pair_count; ++i) {
-      if (s.ignored_pairs[i].first == pair.a &&
-          s.ignored_pairs[i].second == pair.b) {
-        s.ignored_pairs[i] = s.ignored_pairs[--s.ignored_pair_count];
-        return;
-      }
-    }
+    RemoveIgnoredPair(*tls_active_filter, pair);
     return;
+  }
+  if (plant_registry_count.load(std::memory_order_acquire) > 0) {
+    std::lock_guard<std::mutex> lock(plant_registry_mutex);
+    if (internal::ContactFilterState* reg = FindRegisteredFilterLocked(&data);
+        reg != nullptr) {
+      RemoveIgnoredPair(*reg, pair);
+      return;
+    }
   }
   if (standalone_active_count.load(std::memory_order_acquire) == 0) return;
   std::lock_guard<std::mutex> lock(standalone_mutex);
@@ -360,11 +419,15 @@ EffectiveGeomContact GetEffectiveGeomContact(const mjModel_& model,
       return {s.contype[idx], s.conaffinity[idx]};
     }
   }
-  if (const internal::ContactFilterState* reg = LookupRegisteredFilter(&data);
-      reg != nullptr) {
-    const std::size_t idx = static_cast<std::size_t>(geom_id);
-    if (idx < reg->contype.size()) {
-      return {reg->contype[idx], reg->conaffinity[idx]};
+  if (plant_registry_count.load(std::memory_order_acquire) > 0) {
+    std::lock_guard<std::mutex> lock(plant_registry_mutex);
+    if (const internal::ContactFilterState* reg =
+            FindRegisteredFilterLocked(&data);
+        reg != nullptr) {
+      const std::size_t idx = static_cast<std::size_t>(geom_id);
+      if (idx < reg->contype.size()) {
+        return {reg->contype[idx], reg->conaffinity[idx]};
+      }
     }
   }
   if (standalone_active_count.load(std::memory_order_acquire) > 0) {
@@ -383,6 +446,14 @@ void ClearAllContactOverrides(const mjModel_& model, mjData_& data) noexcept {
   if (tls_active_filter != nullptr && tls_active_data == &data) {
     tls_active_filter->Reset(model);
     return;
+  }
+  if (plant_registry_count.load(std::memory_order_acquire) > 0) {
+    std::lock_guard<std::mutex> lock(plant_registry_mutex);
+    if (internal::ContactFilterState* reg = FindRegisteredFilterLocked(&data);
+        reg != nullptr) {
+      reg->Reset(model);
+      return;
+    }
   }
   if (standalone_active_count.load(std::memory_order_acquire) == 0) return;
   std::lock_guard<std::mutex> lock(standalone_mutex);

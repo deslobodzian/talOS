@@ -291,6 +291,8 @@ void ManipulatorRules::Attach(const mjModel& model, mjData& data) {
         spec.recapture_cooldown_s > 0.0
             ? SecondsToSteps(spec.recapture_cooldown_s, dt, 1)
             : 0;
+    st.load_pulse_steps =
+        SecondsToSteps(manip_internal::kLoadPulseDurationS, dt, 1);
     st.next_feed_step = 0;
     st.next_eject_step = 0;
     st.roller_load_until_step = 0;
@@ -375,6 +377,8 @@ void ManipulatorRules::Attach(const mjModel& model, mjData& data) {
   dirty_xfrc_bodies_.clear();
   dirty_xfrc_bodies_.reserve(static_cast<std::size_t>(model.nbody));
   body_dirty_.assign(static_cast<std::size_t>(model.nbody), 0);
+  applied_xfrc_.assign(static_cast<std::size_t>(model.nbody),
+                       std::array<double, 6>{});
   dirty_qfrc_.clear();
   dirty_qfrc_.reserve(static_cast<std::size_t>(model.nv) + states_.size() * 4);
   preloads_scanned_ = false;
@@ -422,9 +426,14 @@ void ManipulatorRules::Reset(const mjModel& model, mjData& data,
 
 void ManipulatorRules::ClearDirtyForces(mjData& data) noexcept {
   for (const int body : dirty_xfrc_bodies_) {
+    const auto idx = static_cast<std::size_t>(body);
     mjtNum* xfrc = At(data.xfrc_applied, 6, body);
-    for (int k = 0; k < 6; ++k) xfrc[k] = 0.0;
-    body_dirty_[static_cast<std::size_t>(body)] = 0;
+    std::array<double, 6>& delta = applied_xfrc_[idx];
+    for (int k = 0; k < 6; ++k) {
+      xfrc[k] -= delta[k];
+      delta[k] = 0.0;
+    }
+    body_dirty_[idx] = 0;
   }
   dirty_xfrc_bodies_.clear();
   for (const auto& [dof, torque] : dirty_qfrc_) {
@@ -442,17 +451,19 @@ void ManipulatorRules::AddBodyXfrc(
       !std::isfinite(torque[1]) || !std::isfinite(torque[2])) {
     return;
   }
-  if (body_dirty_[static_cast<std::size_t>(body)] == 0) {
-    body_dirty_[static_cast<std::size_t>(body)] = 1;
+  const auto idx = static_cast<std::size_t>(body);
+  if (body_dirty_[idx] == 0) {
+    body_dirty_[idx] = 1;
     dirty_xfrc_bodies_.push_back(body);
   }
   mjtNum* xfrc = At(data.xfrc_applied, 6, body);
-  xfrc[0] += force[0];
-  xfrc[1] += force[1];
-  xfrc[2] += force[2];
-  xfrc[3] += torque[0];
-  xfrc[4] += torque[1];
-  xfrc[5] += torque[2];
+  std::array<double, 6>& delta = applied_xfrc_[idx];
+  for (int k = 0; k < 3; ++k) {
+    xfrc[k] += force[k];
+    delta[k] += force[k];
+    xfrc[3 + k] += torque[k];
+    delta[3 + k] += torque[k];
+  }
 }
 
 void ManipulatorRules::AddDofQfrc(mjData& data, int dof,

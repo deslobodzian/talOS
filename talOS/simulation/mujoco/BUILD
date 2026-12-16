@@ -507,7 +507,10 @@ cc_test(
 cc_test(
     name = "gateway_extension_test",
     size = "small",
-    srcs = ["gateway_extension_test.cc"],
+    srcs = [
+        "gateway_extension_test.cc",
+        "gateway_extension_vision_test.cc",
+    ],
     data = [
         "testdata/arm/arm.xml",
         "testdata/rover/rover.xml",
@@ -566,6 +569,50 @@ cc_test(
         "//talOS/ipc",
         "//talOS/protocol:frame",
         "@googletest//:gtest_main",
+        "@rules_cc//cc/runfiles",
+    ],
+)
+
+cc_library(
+    name = "model_audit",
+    srcs = [
+        "model_audit.cc",
+        "plant_internal.h",
+    ],
+    hdrs = ["model_audit.h"],
+    visibility = ["//talOS/simulation/mujoco:__subpackages__"],
+    deps = [
+        ":plant",
+        "@mujoco",
+    ],
+)
+
+# REQ-DEV-37, REQ-DEV-51, REQ-DEV-53: static compiled-model audit and dynamic
+# physics scenarios (S1 drop/settle, S2 dual-axis tilt sweep, S3 push & passive
+# energy monotonicity, S6 articulation sweep, S10 18 m/s thin-slab impact).
+cc_test(
+    name = "model_audit_test",
+    size = "small",
+    srcs = ["model_audit_test.cc"],
+    data = [
+        "testdata/arm/arm.xml",
+        "testdata/rover/rover.xml",
+        "//talOS/simulation/mujoco/arena:arena.xml",
+        "//talOS/simulation/mujoco/robots:testdata/mujoco_rig/robot.xml",
+    ],
+    env = {
+        "ARENA_XML": "$(rlocationpath //talOS/simulation/mujoco/arena:arena.xml)",
+        "ARM_XML": "$(rlocationpath testdata/arm/arm.xml)",
+        "RIG_XML": "$(rlocationpath //talOS/simulation/mujoco/robots:testdata/mujoco_rig/robot.xml)",
+        "ROVER_XML": "$(rlocationpath testdata/rover/rover.xml)",
+    },
+    deps = [
+        ":model_audit",
+        ":plant",
+        ":plant_test_support",
+        "//talOS/hardware:sim_physics",
+        "@googletest//:gtest_main",
+        "@mujoco",
         "@rules_cc//cc/runfiles",
     ],
 )

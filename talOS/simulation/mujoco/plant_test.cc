@@ -156,11 +156,15 @@ TEST(MujocoPlant, TorqueLimitsClampAtEveryStep) {
     std::vector<Phase> phases;
   };
   // Stall torque at 12 V is 7.1 N·m at the rotor.
+  const auto steps_for = [](double s) {
+    return std::max(1, static_cast<int>(std::llround(s / kStepS)));
+  };
   const std::vector<Case> cases = {
-      {"upper bound", {{{12.0, true, -kInf, 3.0}, 20}}},
-      {"lower bound", {{{-12.0, true, -3.0, kInf}, 20}}},
+      {"upper bound", {{{12.0, true, -kInf, 3.0}, steps_for(0.10)}}},
+      {"lower bound", {{{-12.0, true, -3.0, kInf}, steps_for(0.10)}}},
       {"0 A on a forward rotor",
-       {{{12.0, true, -kInf, kInf}, 10}, {{0.0, true, 0.0, kInf}, 10}}},
+       {{{12.0, true, -kInf, kInf}, steps_for(0.05)},
+        {{0.0, true, 0.0, kInf}, steps_for(0.05)}}},
   };
   const double gain = kGear * kTorqueConstantNmPerA / kWindingResistanceOhm;
   const double back_emf = kGear * kGear * kTorqueConstantNmPerA *
@@ -275,7 +279,9 @@ TEST(MujocoPlant, ChassisYawIsContinuousAcrossPi) {
       .volts = 12.0, .min_torque_nm = 0.5, .max_torque_nm = 0.5};
   ASSERT_TRUE(plant->chassis().has_value());
   double yaw = plant->chassis().value_or(hardware::sim::PlantChassis{}).yaw_rad;
-  for (int step = 1; step <= 160; ++step) {
+  const int total_steps =
+      std::max(1, static_cast<int>(std::llround(0.80 / kStepS)));
+  for (int step = 1; step <= total_steps; ++step) {
     ASSERT_TRUE(plant->Step(1, std::span(&drive, 1)));
     ASSERT_TRUE(plant->chassis().has_value());
     const hardware::sim::PlantChassis chassis =
@@ -447,7 +453,10 @@ TEST(MujocoPlant, OverspeedCountsExcursionsAndIsNotFatal) {
   auto plant = Make("overspeed", HingeRobot(1e-3), motors);
   Bind(*plant, motors);
   const PlantDrive drive{.volts = 12.0};  // no back EMF: it keeps speeding up
-  for (int step = 0; step < 80; ++step) {
+  constexpr double kOverspeedDurationS = 0.4;
+  const int steps =
+      std::max(1, static_cast<int>(std::ceil(kOverspeedDurationS / kStepS)));
+  for (int step = 0; step < steps; ++step) {
     ASSERT_TRUE(plant->Step(1, std::span(&drive, 1)));
   }
   ASSERT_GT(plant->rotor(0).velocity_rps, 300.0);
@@ -698,9 +707,10 @@ TEST(MujocoPlant, BindingReportsReflectedInertia) {
 
 // A bad position names the joint that holds it: MuJoCo reports a qpos
 // address, which a free joint ahead of it (7 positions, 6 dofs) sets apart
-// from a dof index.
+// from a dof index. Caught both fail-closed at MakePlant startup and on Step.
 TEST(MujocoPlant, BadPositionNamesItsJoint) {
-  const std::string robot = R"(<mujoco><compiler angle="radian"/><worldbody>
+  const std::string bad_startup_robot =
+      R"(<mujoco><compiler angle="radian"/><worldbody>
   <body name="chassis" pos="0 0 1"><freejoint/>
     <inertial pos="0 0 0" mass="1" diaginertia="0.1 0.1 0.1"/>
     <body name="arm"><joint name="first_hinge" axis="0 0 1"/>
@@ -709,8 +719,31 @@ TEST(MujocoPlant, BadPositionNamesItsJoint) {
       <inertial pos="0 0 0" mass="1" diaginertia="0.01 0.01 0.01"/></body>
   </body>
 </worldbody></mujoco>)";
-  auto plant = Make("bad_position", robot, {});
+  try {
+    (void)Make("bad_position_startup", bad_startup_robot, {});
+    FAIL() << "MakePlant should fail closed on startup BADQPOS";
+  } catch (const std::invalid_argument& err) {
+    const std::string msg = err.what();
+    EXPECT_NE(msg.find("BADQPOS"), std::string::npos) << msg;
+    EXPECT_NE(msg.find("bad_slide"), std::string::npos) << msg;
+  }
+
+  const std::string runtime_robot =
+      R"(<mujoco><compiler angle="radian"/><worldbody>
+  <body name="chassis" pos="0 0 1"><freejoint/>
+    <inertial pos="0 0 0" mass="1" diaginertia="0.1 0.1 0.1"/>
+    <body name="arm"><joint name="first_hinge" axis="0 0 1"/>
+      <inertial pos="0 0 0" mass="1" diaginertia="0.01 0.01 0.01"/></body>
+    <body name="carriage"><joint name="bad_slide" type="slide" axis="1 0 0"/>
+      <inertial pos="0 0 0" mass="1" diaginertia="0.01 0.01 0.01"/></body>
+  </body>
+</worldbody></mujoco>)";
+  auto plant = Make("bad_position_runtime", runtime_robot, {});
   Bind(*plant, {});
+  const int jnt = mj_name2id(plant->model(), mjOBJ_JOINT, "bad_slide");
+  ASSERT_GE(jnt, 0);
+  const_cast<mjData*>(plant->data())->qpos[plant->model()->jnt_qposadr[jnt]] =
+      2e10;
   EXPECT_FALSE(plant->Step(1, {}));
   EXPECT_NE(plant->failure().find("BADQPOS"), std::string_view::npos)
       << plant->failure();
@@ -1113,6 +1146,9 @@ TEST(MujocoPlant, ConfigurableArenaAndSolverOptionsAndNonFatalErrors) {
       .solver = SolverType::kNewton,
       .iterations = 12,
       .cone = FrictionCone::kPyramidal,
+      .impratio = 5.0,
+      .noslip_iterations = 2,
+      .enable_energy_diagnostics = true,
   };
   auto plant = Make("custom_opt", HingeRobot(0.05), motors, custom);
   const mjModel* m = plant->model();
@@ -1121,6 +1157,9 @@ TEST(MujocoPlant, ConfigurableArenaAndSolverOptionsAndNonFatalErrors) {
   EXPECT_EQ(m->opt.solver, mjSOL_NEWTON);
   EXPECT_EQ(m->opt.iterations, 12);
   EXPECT_EQ(m->opt.cone, mjCONE_PYRAMIDAL);
+  EXPECT_DOUBLE_EQ(m->opt.impratio, 5.0);
+  EXPECT_EQ(m->opt.noslip_iterations, 2);
+  EXPECT_NE(m->opt.enableflags & mjENBL_ENERGY, 0);
   EXPECT_EQ(static_cast<std::size_t>(m->narena), 4u << 20);
 
   // Invalid options are refused cleanly.
@@ -1132,6 +1171,12 @@ TEST(MujocoPlant, ConfigurableArenaAndSolverOptionsAndNonFatalErrors) {
                std::invalid_argument);
   PlantModel bad_iter{.iterations = 0};
   EXPECT_THROW(Make("bad_iter", HingeRobot(0.05), motors, bad_iter),
+               std::invalid_argument);
+  PlantModel bad_impratio{.impratio = 0.0};
+  EXPECT_THROW(Make("bad_impratio", HingeRobot(0.05), motors, bad_impratio),
+               std::invalid_argument);
+  PlantModel bad_noslip{.noslip_iterations = -1};
+  EXPECT_THROW(Make("bad_noslip", HingeRobot(0.05), motors, bad_noslip),
                std::invalid_argument);
 
   // Non-fatal error trapping: triggering a MuJoCo engine error inside a
@@ -1166,6 +1211,123 @@ TEST(MujocoPlant, ConfigurableArenaAndSolverOptionsAndNonFatalErrors) {
   const PlantDrive drive{.volts = 2.0};
   EXPECT_TRUE(healthy->Step(5, std::span(&drive, 1)));
   EXPECT_TRUE(healthy->failure().empty());
+}
+
+// REQ-DEV-37, REQ-DEV-53: PlantHealthMetrics tracks solver iterations,
+// saturation steps, penetration, contact/constraint peaks, mechanical energy
+// (when enabled), warning counts, and resets cleanly on Reset().
+TEST(MujocoPlant, HealthMetricsTrackSolverPenetrationEnergyAndReset) {
+  const std::string ball_robot = R"(<mujoco><compiler angle="radian"/>
+  <default><geom contype="4" conaffinity="21"/></default>
+  <worldbody>
+    <body name="ball" pos="0 0 0.15">
+      <freejoint name="ball_jnt" align="false"/>
+      <geom name="ball_geom" type="sphere" size="0.05" mass="1.0"
+            solref="0.02 1"/>
+    </body>
+  </worldbody></mujoco>)";
+
+  PlantModel opts{.enable_energy_diagnostics = true};
+  auto plant = Make("health_ok", ball_robot, {}, opts);
+  Bind(*plant, {});
+  EXPECT_TRUE(plant->health_metrics().energy_valid);
+  const double initial_energy_j = plant->health_metrics().total_energy_j;
+  EXPECT_GT(initial_energy_j, 0.0);
+
+  ASSERT_TRUE(plant->Step(120, {})) << plant->failure();
+  const PlantHealthMetrics& h = plant->health_metrics();
+  EXPECT_GT(h.peak_ncon, 0);
+  EXPECT_GT(h.peak_nefc, 0);
+  EXPECT_GT(h.max_solver_niter, 0);
+  EXPECT_EQ(h.solver_saturation_steps, 0u);
+  EXPECT_GT(h.max_penetration_m, 0.0);
+  EXPECT_LT(h.max_penetration_m, 0.01);
+  EXPECT_TRUE(h.energy_valid);
+  EXPECT_LT(h.total_energy_j, initial_energy_j);
+  for (int count : h.warning_counts) EXPECT_EQ(count, 0);
+
+  ASSERT_TRUE(plant->Reset());
+  EXPECT_EQ(plant->health_metrics().max_solver_niter, 0);
+  EXPECT_EQ(plant->health_metrics().solver_saturation_steps, 0u);
+  EXPECT_EQ(plant->health_metrics().peak_ncon, 0);
+
+  // An artificially starved 1-iteration CG solver saturates on contact steps.
+  PlantModel starved{
+      .solver = SolverType::kCg,
+      .iterations = 1,
+      .impratio = 10.0,
+  };
+  auto sat_plant = Make("health_sat", ball_robot, {}, starved);
+  Bind(*sat_plant, {});
+  ASSERT_TRUE(sat_plant->Step(120, {})) << sat_plant->failure();
+  EXPECT_GT(sat_plant->health_metrics().solver_saturation_steps, 0u);
+}
+
+// REQ-DEV-37, REQ-DEV-51: MakePlant refuses models that trigger startup
+// mjWARN_BADQACC instead of absorbing startup warnings into warnings_.
+TEST(MujocoPlant, MakePlantFailsClosedOnStartupWarnings) {
+  const std::string stiff_robot =
+      R"(<mujoco><compiler angle="radian"/><worldbody>
+  <body name="post" pos="0 0 0.5">
+    <inertial pos="0 0 0" mass="1" diaginertia="0.1 0.1 0.1"/>
+    <body name="flap">
+      <joint name="flap_joint" type="hinge" axis="0 0 1" stiffness="1e12"
+             springref="1"/>
+      <inertial pos="0 0 0" mass="1" diaginertia="1e-3 1e-3 1e-3"/>
+    </body>
+  </body>
+</worldbody></mujoco>)";
+  try {
+    (void)Make("startup_badqacc", stiff_robot, {});
+    FAIL() << "MakePlant must refuse startup mjWARN_BADQACC";
+  } catch (const std::invalid_argument& err) {
+    const std::string msg = err.what();
+    EXPECT_NE(msg.find("BADQACC"), std::string::npos) << msg;
+    EXPECT_NE(msg.find("flap_joint"), std::string::npos) << msg;
+  }
+}
+
+// REQ-DEV-37: world_rules contact overrides report capacity overflow cleanly
+// (no silent drops) and mutations applied outside Step() on a MujocoPlant's
+// mjData take effect during Step() and clear on Reset().
+TEST(MujocoPlant, ContactFilterDetectsOverflowAndHonorsExternalPlantOverrides) {
+  const std::string robot = R"(<mujoco><compiler angle="radian"/>
+  <default><geom contype="4" conaffinity="21"/></default>
+  <worldbody>
+    <body name="ball" pos="0 0 0.10">
+      <freejoint name="ball_jnt" align="false"/>
+      <geom name="ball_geom" type="sphere" size="0.05" mass="1.0"/>
+    </body>
+  </worldbody></mujoco>)";
+  auto plant = Make("contact_filter_ext", robot, {});
+  Bind(*plant, {});
+  const mjModel* m = plant->model();
+  auto* d = const_cast<mjData*>(plant->data());
+  const int geom = mj_name2id(m, mjOBJ_GEOM, "ball_geom");
+  ASSERT_GE(geom, 0);
+
+  // SetGeomContactOverride called OUTSIDE Step() must apply inside Step().
+  ASSERT_TRUE(SetGeomContactOverride(*m, *d, geom, 0, 0));
+  ASSERT_TRUE(plant->Step(80, {})) << plant->failure();
+  const int body = mj_name2id(m, mjOBJ_BODY, "ball");
+  EXPECT_LT(At(plant->data()->xpos, 3, body)[2], -0.05)
+      << "external override should disable carpet collision during Step()";
+
+  // Reset restores original contact bits so the ball lands on carpet.
+  ASSERT_TRUE(plant->Reset());
+  ASSERT_TRUE(plant->Step(80, {})) << plant->failure();
+  EXPECT_NEAR(At(plant->data()->xpos, 3, body)[2], 0.05, 0.005);
+
+  // Fixed-capacity body-pair ignore table returns false cleanly on overflow
+  // instead of silently dropping entries.
+  constexpr int kMaxIgnoredPairs = 64;
+  for (int i = 0; i < kMaxIgnoredPairs; ++i) {
+    EXPECT_TRUE(AddBodyPairContactIgnore(*d, 100 + i, 200 + i)) << "pair " << i;
+  }
+  EXPECT_FALSE(AddBodyPairContactIgnore(*d, 999, 1000));
+  ClearAllContactOverrides(*m, *d);
+  EXPECT_TRUE(AddBodyPairContactIgnore(*d, 999, 1000));
+  ClearAllContactOverrides(*m, *d);
 }
 
 }  // namespace

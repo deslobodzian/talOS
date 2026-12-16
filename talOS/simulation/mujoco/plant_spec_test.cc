@@ -226,6 +226,10 @@ TEST(MakePlant, SameNamedDefaultClassesStayApart) {
     EXPECT_EQ(m->geom_contype[geom], row.contype);
     EXPECT_EQ(m->geom_conaffinity[geom], row.conaffinity);
     EXPECT_EQ(At(m->geom_friction, 3, geom)[0], row.friction);
+    EXPECT_DOUBLE_EQ(At(m->geom_solref, mjNREF, geom)[0], 0.02);
+    EXPECT_DOUBLE_EQ(At(m->geom_solref, mjNREF, geom)[1], 1.0);
+    EXPECT_DOUBLE_EQ(m->geom_margin[geom], 0.0);
+    EXPECT_DOUBLE_EQ(m->geom_gap[geom], 0.0);
   }
 }
 
@@ -242,14 +246,17 @@ TEST(MakePlant, OptionTableWinsOverBothModels) {
   <flag sleep="enable" autoreset="enable"/></option><size memory="1M"/>)");
   auto plant = Make("options", robot, {}, {}, field);
   const mjOption& option = plant->model()->opt;
-  EXPECT_EQ(plant->step_us(), 5000u);
-  EXPECT_EQ(option.timestep, 0.005);
-  EXPECT_EQ(option.solver, mjSOL_CG);
-  EXPECT_EQ(option.iterations, 20);
+  EXPECT_EQ(plant->step_us(), 2500u);
+  EXPECT_DOUBLE_EQ(option.timestep, kDefaultTimestepS);
+  EXPECT_EQ(option.solver, mjSOL_NEWTON);
+  EXPECT_EQ(option.iterations, kDefaultSolverIterations);
+  EXPECT_DOUBLE_EQ(option.impratio, kDefaultImpratio);
+  EXPECT_EQ(option.noslip_iterations, kDefaultNoslipIterations);
   EXPECT_EQ(option.tolerance, 1e-8);
   EXPECT_EQ(option.cone, mjCONE_ELLIPTIC);
   EXPECT_EQ(option.integrator, mjINT_IMPLICITFAST);
   EXPECT_EQ(option.enableflags & mjENBL_SLEEP, 0);
+  EXPECT_EQ(option.enableflags & mjENBL_ENERGY, 0);
   EXPECT_NE(option.disableflags & mjDSBL_AUTORESET, 0);
   EXPECT_GE(plant->model()->narena, mjtSize{64} << 20);
 }

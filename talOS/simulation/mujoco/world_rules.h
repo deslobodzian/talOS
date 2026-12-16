@@ -22,16 +22,18 @@ namespace talos::simulation::mujoco {
 // Per-mjData contact filtering helpers (immutable mjModel): rules override
 // geom contact bitmasks or ignore specific body pairs strictly per mjData
 // without mutating mjModel. Zero heap allocations inside MujocoPlant.
+// SetGeomContactOverride and AddBodyPairContactIgnore return false if the
+// geom/body IDs are invalid or if the fixed-capacity override table is full.
 struct EffectiveGeomContact {
   int contype{0};
   int conaffinity{0};
 };
 
-void SetGeomContactOverride(const mjModel_& model, mjData_& data, int geom_id,
+bool SetGeomContactOverride(const mjModel_& model, mjData_& data, int geom_id,
                             int contype, int conaffinity) noexcept;
 void ClearGeomContactOverride(const mjModel_& model, mjData_& data,
                               int geom_id) noexcept;
-void AddBodyPairContactIgnore(mjData_& data, int body1, int body2) noexcept;
+bool AddBodyPairContactIgnore(mjData_& data, int body1, int body2) noexcept;
 void RemoveBodyPairContactIgnore(mjData_& data, int body1, int body2) noexcept;
 EffectiveGeomContact GetEffectiveGeomContact(const mjModel_& model,
                                              const mjData_& data,

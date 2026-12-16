@@ -248,14 +248,16 @@ std::size_t MujocoPlant::QueryWheelContacts(
                           /*flg_local=*/0);
         wheel_vel_loaded = true;
       }
-      // Contact normal points from geom[0] toward geom[1], so the lever arm
-      // from the sphere wheel center to the contact patch on the wheel surface
-      // is +R*n when wheel is geom[0] and -R*n when wheel is geom[1].
-      const double sign = is_g0 ? 1.0 : -1.0;
+      // Lever arm from the wheel body origin (where mjOBJ_XBODY evaluates
+      // wheel_vel) directly to the contact patch, handling arbitrary wheel
+      // geom offsets and contact penetration without assuming geom == xpos.
+      // Note: con.pos/force6 are from the most recent mj_step solve while
+      // d->xpos and wheel_vel are refreshed post-step (one-substep phase).
+      const mjtNum* wheel_pos = At(d->xpos, 3, wheel.wheel_body);
       const std::array<mjtNum, 3> r_wheel = {
-          sign * wheel.radius_m * con.frame[0],
-          sign * wheel.radius_m * con.frame[1],
-          sign * wheel.radius_m * con.frame[2],
+          con.pos[0] - wheel_pos[0],
+          con.pos[1] - wheel_pos[1],
+          con.pos[2] - wheel_pos[2],
       };
       std::array<mjtNum, 3> omega_x_r{};
       Cross3(wheel_vel.data(), r_wheel.data(), omega_x_r.data());

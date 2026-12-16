@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <numbers>
 #include <ostream>
 #include <span>
 #include <stdexcept>
@@ -34,8 +35,15 @@ static_assert(std::tuple_size_v<decltype(FmsReport::game_specific_message)> ==
               driver_station::kMaxGameMessageLength);
 
 constexpr int64_t kReportPeriodNs = 1'000'000'000;
+constexpr int kMaxVisionTagId = 64;
 constexpr double kVisionBackingClearanceM = 0.02;
 constexpr double kVisionMinFacingM = 1e-6;
+// Real AprilTag quad detectors drop detections at steep grazing incidence
+// (beyond ~75 deg off the tag surface normal).
+constexpr double kDegreesPerHalfTurn = 180.0;
+constexpr double kVisionMaxIncidenceDeg = 75.0;
+constexpr double kVisionMaxIncidenceRad =
+    kVisionMaxIncidenceDeg * std::numbers::pi / kDegreesPerHalfTurn;
 // Generous multiplier on each tag's half-diagonal bounding radius
 // (sqrt(2)/2 * size_m) so grazing tags with any corner inside the camera
 // frustum or range never suffer false culls.
@@ -350,22 +358,30 @@ void MujocoGatewayExtension::PublishVision(uint64_t now_us) {
           RotateByRowMajor(root_mat, cam.left_robot);
       const std::array<double, 3> cam_up =
           RotateByRowMajor(root_mat, cam.up_robot);
+      const double min_cos_incidence = std::cos(kVisionMaxIncidenceRad);
+      const double min_cos_incidence_sq = min_cos_incidence * min_cos_incidence;
       for (const VisionTag& tag : vision_tags_) {
-        if (tag.id < 1 || tag.id > 64) continue;
+        if (tag.id < 1 || tag.id > kMaxVisionTagId) continue;
         const std::array<double, 3> to_tag = {
             tag.pos_m[0] - cam_field[0],
             tag.pos_m[1] - cam_field[1],
             tag.pos_m[2] - cam_field[2],
         };
         // Tag outward normal points away from the wall; front-facing requires
-        // dot(tag.normal, cam_field - tag.pos_m) > kVisionMinFacingM.
+        // dot(tag.normal, cam_field - tag.pos_m) > kVisionMinFacingM and
+        // incidence angle <= kVisionMaxIncidenceDeg.
         const double facing_m = -Dot3(tag.normal, to_tag);
         if (!(facing_m > kVisionMinFacingM)) continue;
 
         const double margin_m = kVisionFrustumMarginScale * tag.half_diagonal_m;
         const double max_dist_m = cam.max_range_m + margin_m;
         const double dist_sq_m2 = Dot3(to_tag, to_tag);
-        if (!(dist_sq_m2 <= max_dist_m * max_dist_m)) continue;
+        if (!(dist_sq_m2 > 0.0) || !(dist_sq_m2 <= max_dist_m * max_dist_m)) {
+          continue;
+        }
+        if (!(facing_m * facing_m >= min_cos_incidence_sq * dist_sq_m2)) {
+          continue;
+        }
 
         // Project tag center into camera frame (+X forward, +Y left, +Z up)
         // and test sphere of radius `margin_m` against near and FOV planes.

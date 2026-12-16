@@ -222,8 +222,12 @@ TEST(ArenaRulesTest, ScoresDownwardCrossingParksAndReturnsWithoutAllocation) {
   EXPECT_FALSE(rules->InPlay(p0));
   EXPECT_LT(d->qpos[q0 + 1], -2.0);
 
-  // Still parked after 99 more steps; returned at step + 100 (0.5 s).
-  ASSERT_TRUE(plant->Step(99, {})) << plant->failure();
+  // Still parked one step before return delay (0.5 s); returned on the next.
+  constexpr double kReturnDelayS = 0.5;
+  const int delay_steps =
+      static_cast<int>(std::llround(kReturnDelayS / m->opt.timestep));
+  ASSERT_GT(delay_steps, 1);
+  ASSERT_TRUE(plant->Step(delay_steps - 1, {})) << plant->failure();
   EXPECT_FALSE(rules->InPlay(p0));
   ASSERT_TRUE(plant->Step(1, {})) << plant->failure();
   EXPECT_TRUE(rules->InPlay(p0));
@@ -232,6 +236,97 @@ TEST(ArenaRulesTest, ScoresDownwardCrossingParksAndReturnsWithoutAllocation) {
   EXPECT_NEAR(d->qpos[q0 + 0], 5.35, 1e-6);
   EXPECT_NEAR(d->qpos[q0 + 1], 4.0, 1e-6);
   EXPECT_GT(d->qvel[v0 + 0], 2.5);
+}
+
+// REQ-DEV-40, REQ-DEV-43, REQ-DEV-51: preflight negative and positive goal
+// controls ensure scoring predicates are neither vacuous nor overly strict.
+TEST(ArenaRulesTest, PreflightNegativeAndPositiveGoalControls) {
+  InstallMujocoProcessHandlers();
+  constexpr double kGoalCenterXM = 4.6;
+  constexpr double kGoalCenterYM = 4.0;
+  constexpr double kGoalCenterZM = 1.36;
+  constexpr double kGoalRadiusM = 0.45;
+  constexpr double kGoalHalfHeightM = 0.08;
+  constexpr double kDropSettleS = 0.40;
+  constexpr double kMaxGoalPenetrationM = 0.005;
+
+  auto plant = MakePlant(
+      {.field_xml = ArenaXml(), .robot_xml = WriteRobot("preflight_robot", 0)},
+      {});
+  auto rules = MakeArenaRules({.seed = 7});
+  plant->AddRules(*rules);
+  const mjModel* m = plant->model();
+  auto* d = const_cast<mjData*>(plant->data());
+  const int p0 = mj_name2id(m, mjOBJ_BODY, "piece_00");
+  ASSERT_GE(p0, 0);
+  const int j0 = m->body_jntadr[p0];
+  const int q0 = m->jnt_qposadr[j0];
+  const int v0 = m->jnt_dofadr[j0];
+
+  const auto enter_teleop = [&]() {
+    plant->SetMatchInput({.mode = MatchInput::Mode::kTeleop,
+                          .enabled = true,
+                          .scheduled = true,
+                          .schedule_us = kSecondUs});
+  };
+  const auto blue_points = [&]() {
+    ::sim::MatchState match{};
+    rules->Report(match);
+    return match.blue_points_count();
+  };
+
+  // Negative control 1: reset / idle arena never scores.
+  enter_teleop();
+  ASSERT_TRUE(plant->Step(20, {})) << plant->failure();
+  EXPECT_EQ(blue_points(), 0u);
+
+  // Negative control 2: piece falling far from blue_goal never scores.
+  ASSERT_TRUE(plant->Reset());
+  enter_teleop();
+  d->qpos[q0 + 0] = 2.0;
+  d->qpos[q0 + 1] = 2.0;
+  d->qpos[q0 + 2] = kGoalCenterZM;
+  d->qvel[v0 + 2] = -2.0;
+  ASSERT_TRUE(plant->Step(5, {})) << plant->failure();
+  EXPECT_EQ(blue_points(), 0u);
+
+  // Negative control 3: piece hovering above blue_goal top never scores.
+  ASSERT_TRUE(plant->Reset());
+  enter_teleop();
+  d->qpos[q0 + 0] = kGoalCenterXM;
+  d->qpos[q0 + 1] = kGoalCenterYM;
+  d->qpos[q0 + 2] = kGoalCenterZM + kGoalHalfHeightM + 0.20;
+  d->qvel[v0 + 2] = 0.0;
+  ASSERT_TRUE(plant->Step(10, {})) << plant->failure();
+  EXPECT_EQ(blue_points(), 0u);
+
+  // Negative control 4: piece falling just outside blue_goal radius never
+  // scores.
+  ASSERT_TRUE(plant->Reset());
+  enter_teleop();
+  d->qpos[q0 + 0] = kGoalCenterXM + kGoalRadiusM + 0.05;
+  d->qpos[q0 + 1] = kGoalCenterYM;
+  d->qpos[q0 + 2] = kGoalCenterZM + 0.01;
+  d->qvel[v0 + 2] = -2.0;
+  ASSERT_TRUE(plant->Step(5, {})) << plant->failure();
+  EXPECT_EQ(blue_points(), 0u);
+
+  // Positive control: piece dropped above blue_goal falls through under
+  // gravity, scores exactly 1 point, and keeps contact penetration bounded.
+  ASSERT_TRUE(plant->Reset());
+  enter_teleop();
+  d->qpos[q0 + 0] = kGoalCenterXM;
+  d->qpos[q0 + 1] = kGoalCenterYM;
+  d->qpos[q0 + 2] = kGoalCenterZM + kGoalHalfHeightM + 0.15;
+  d->qvel[v0 + 0] = 0.0;
+  d->qvel[v0 + 1] = 0.0;
+  d->qvel[v0 + 2] = 0.0;
+  const int drop_steps =
+      static_cast<int>(std::ceil(kDropSettleS / m->opt.timestep));
+  ASSERT_TRUE(plant->Step(drop_steps, {})) << plant->failure();
+  EXPECT_EQ(blue_points(), 1u);
+  EXPECT_FALSE(rules->InPlay(p0));
+  EXPECT_LE(plant->health_metrics().max_penetration_m, kMaxGoalPenetrationM);
 }
 
 // REQ-DEV-40: Attach refuses a field missing the arena contract.

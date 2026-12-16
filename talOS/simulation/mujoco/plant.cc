@@ -283,6 +283,22 @@ std::unique_ptr<MujocoPlant> MakePlant(const PlantModel& model,
       Refuse("compiling " + robot_file +
              ": initial mj_forward failed: " + std::string(err_buf.data()));
     }
+    mj_checkPos(m, d);
+    mj_checkVel(m, d);
+    mj_checkAcc(m, d);
+  }
+  // Fail closed on startup warnings instead of silently absorbing them into
+  // the baseline warning counts.
+  constexpr std::array<int, 7> kStartupFatalWarnings = {
+      mjWARN_INERTIA, mjWARN_CONTACTFULL, mjWARN_CNSTRFULL, mjWARN_BADQPOS,
+      mjWARN_BADQVEL, mjWARN_BADQACC,     mjWARN_BADCTRL,
+  };
+  for (const int warning : kStartupFatalWarnings) {
+    if (d->warning[warning].number > 0) {
+      Refuse("compiling " + robot_file + ": startup " +
+             internal::FormatWarningMessage(
+                 m, d, warning, d->warning[warning].lastinfo, false));
+    }
   }
   // Each actuator's inertia in its own coordinate at the reference pose,
   // 1/(moment·M⁻¹·moment) (as MuJoCo's dampratio uses; actuator_acc0 is
@@ -310,6 +326,7 @@ std::unique_ptr<MujocoPlant> MakePlant(const PlantModel& model,
   for (std::size_t w = 0; w < plant->warnings_.size(); ++w) {
     plant->warnings_[w] = d->warning[w].number;
   }
+  plant->UpdateHealthMetrics();
   // Discover swerve modules in deterministic body order (up to
   // kMaxWheelModules), recording their chassis-local wheel center at the
   // initial reference pose.

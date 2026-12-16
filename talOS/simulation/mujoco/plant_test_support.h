@@ -18,7 +18,7 @@
 
 namespace talos::simulation::mujoco::plant_test {
 
-inline constexpr double kStepS = 0.005;  // the option table's step
+inline constexpr double kStepS = kDefaultTimestepS;  // the option table's step
 // A Kraken X60's winding (the design note's numbers) and a nonzero no-load
 // drag, so the compiled damping G²·b_m is part of every closed form.
 inline constexpr double kWindingResistanceOhm = 0.0328;

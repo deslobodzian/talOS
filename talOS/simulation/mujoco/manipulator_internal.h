@@ -16,6 +16,7 @@
 namespace talos::simulation::mujoco::manip_internal {
 
 inline constexpr double kSlotTransitionS = 0.12;
+inline constexpr double kLoadPulseDurationS = 0.125;
 inline constexpr double kMinPreloadMatchRadiusM = 0.08;
 inline constexpr double kReleaseClearRadiusScale = 1.8;
 

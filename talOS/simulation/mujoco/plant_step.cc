@@ -432,6 +432,7 @@ bool MujocoPlant::Step(int steps,
       return false;
     }
     ++steps_;
+    UpdateHealthMetrics(/*count_step_solver=*/true);
     for (const int warning : kFatalWarnings) {
       if (d->warning[warning].number != warnings_[warning]) {
         Fail(warning, d->warning[warning].lastinfo);
@@ -546,50 +547,47 @@ bool MujocoPlant::Step(int steps,
   return true;
 }
 
-void MujocoPlant::Fail(int warning, int info) {
+void MujocoPlant::UpdateHealthMetrics(bool count_step_solver) noexcept {
   const mjModel* m = model_.get();
   const mjData* d = data_.get();
-  const char* element = nullptr;
-  const char* kind = "";
-  if (warning == mjWARN_BADQPOS) {
-    // Its info is a qpos address, which a free joint (7 of them for 6 dofs)
-    // sets apart from a dof.
-    if (const int joint = JointOfQpos(m, info); joint >= 0) {
-      element = mj_id2name(m, mjOBJ_JOINT, joint);
-      kind = "joint";
-    }
-  } else if (warning == mjWARN_BADQVEL || warning == mjWARN_BADQACC) {
-    if (info >= 0 && info < m->nv) {
-      const int joint = m->dof_jntid[info];
-      if (joint >= 0 && joint < m->njnt) {
-        element = mj_id2name(m, mjOBJ_JOINT, joint);
-        kind = "joint";
-      }
-    }
-  } else if (warning == mjWARN_BADCTRL) {
-    if (info >= 0 && info < m->nu) {
-      for (int a = 0; a < m->nactuator; ++a) {
-        const int start = m->actuator_ctrladr[a];
-        const int count = m->actuator_ctrlnum[a];
-        if (info >= start && info < start + count) {
-          element = mj_id2name(m, mjOBJ_ACTUATOR, a);
-          kind = "actuator";
-          break;
-        }
-      }
+  if (m == nullptr || d == nullptr) return;
+  health_.peak_ncon = std::max(health_.peak_ncon, d->ncon);
+  health_.peak_nefc = std::max(health_.peak_nefc, d->nefc);
+  for (int c = 0; c < d->ncon; ++c) {
+    const mjContact& con = d->contact[c];
+    if (con.exclude != 0) continue;
+    if (std::isfinite(con.dist) && con.dist < 0.0) {
+      health_.max_penetration_m =
+          std::max(health_.max_penetration_m, -con.dist);
     }
   }
-  const std::size_t text_info = info < 0 ? 0 : static_cast<std::size_t>(info);
-  if (element != nullptr) {
-    std::snprintf(failure_.data(), failure_.size(),
-                  "mujoco %s at plant time %.4f s (%s '%s'): %s",
-                  WarningName(warning), d->time, kind, element,
-                  mju_warningText(warning, text_info));
+  if (count_step_solver) {
+    int step_niter = 0;
+    for (int island = 0; island < mjNISLAND; ++island) {
+      step_niter = std::max(step_niter, d->solver_niter[island]);
+    }
+    health_.max_solver_niter = std::max(health_.max_solver_niter, step_niter);
+    const int cap = m->opt.iterations + m->opt.noslip_iterations;
+    if (d->nefc > 0 && cap > 0 && step_niter >= cap) {
+      ++health_.solver_saturation_steps;
+    }
+  }
+  if ((m->opt.enableflags & mjENBL_ENERGY) != 0 &&
+      std::isfinite(d->energy[0]) && std::isfinite(d->energy[1])) {
+    health_.total_energy_j = d->energy[0] + d->energy[1];
+    health_.energy_valid = true;
   } else {
-    std::snprintf(failure_.data(), failure_.size(),
-                  "mujoco %s at plant time %.4f s: %s", WarningName(warning),
-                  d->time, mju_warningText(warning, text_info));
+    health_.energy_valid = false;
   }
+  for (std::size_t w = 0; w < health_.warning_counts.size(); ++w) {
+    health_.warning_counts[w] = d->warning[w].number;
+  }
+}
+
+void MujocoPlant::Fail(int warning, int info) {
+  const std::string text = internal::FormatWarningMessage(
+      model_.get(), data_.get(), warning, info, /*include_time=*/true);
+  std::snprintf(failure_.data(), failure_.size(), "%s", text.c_str());
   failed_ = true;
 }
 
@@ -667,6 +665,7 @@ bool MujocoPlant::Reset(uint64_t seed) {
   steps_ = 0;
   overspeed_excursions_ = 0;
   std::fill(overspeed_.begin(), overspeed_.end(), false);
+  health_ = PlantHealthMetrics{};
   step_kinematics_fresh_ = false;
   match_input_ = MatchInput{};
   bemf_qfrc_deltas_.clear();
@@ -684,9 +683,23 @@ bool MujocoPlant::Reset(uint64_t seed) {
     failed_ = true;
     return false;
   }
+  mj_checkPos(m, d);
+  mj_checkVel(m, d);
+  mj_checkAcc(m, d);
+  constexpr std::array<int, 7> kResetFatalWarnings = {
+      mjWARN_INERTIA, mjWARN_CONTACTFULL, mjWARN_CNSTRFULL, mjWARN_BADQPOS,
+      mjWARN_BADQVEL, mjWARN_BADQACC,     mjWARN_BADCTRL,
+  };
+  for (const int warning : kResetFatalWarnings) {
+    if (d->warning[warning].number > 0) {
+      Fail(warning, d->warning[warning].lastinfo);
+      return false;
+    }
+  }
   for (std::size_t w = 0; w < warnings_.size(); ++w) {
     warnings_[w] = d->warning[w].number;
   }
+  UpdateHealthMetrics(/*count_step_solver=*/false);
   if (!rules_.empty()) {
     try {
       ScopedHook guard(in_hook_);
@@ -842,5 +855,69 @@ bool MujocoPlant::input_closed(std::size_t input) const {
 std::string_view MujocoPlant::failure() const {
   return failed_ ? std::string_view(failure_.data()) : std::string_view();
 }
+
+namespace internal {
+
+std::string FormatWarningMessage(const mjModel* m, const mjData* d, int warning,
+                                 int info, bool include_time) {
+  const char* element = nullptr;
+  const char* kind = "";
+  if (m != nullptr) {
+    if (warning == mjWARN_BADQPOS) {
+      // Its info is a qpos address, which a free joint (7 of them for 6 dofs)
+      // sets apart from a dof.
+      if (const int joint = JointOfQpos(m, info); joint >= 0) {
+        element = mj_id2name(m, mjOBJ_JOINT, joint);
+        kind = "joint";
+      }
+    } else if (warning == mjWARN_BADQVEL || warning == mjWARN_BADQACC ||
+               warning == mjWARN_INERTIA) {
+      if (info >= 0 && info < m->nv) {
+        const int joint = m->dof_jntid[info];
+        if (joint >= 0 && joint < m->njnt) {
+          element = mj_id2name(m, mjOBJ_JOINT, joint);
+          kind = "joint";
+        }
+      }
+    } else if (warning == mjWARN_BADCTRL) {
+      if (info >= 0 && info < m->nu) {
+        for (int a = 0; a < m->nactuator; ++a) {
+          const int start = m->actuator_ctrladr[a];
+          const int count = m->actuator_ctrlnum[a];
+          if (info >= start && info < start + count) {
+            element = mj_id2name(m, mjOBJ_ACTUATOR, a);
+            kind = "actuator";
+            break;
+          }
+        }
+      }
+    }
+  }
+  const std::size_t text_info = info < 0 ? 0 : static_cast<std::size_t>(info);
+  const char* detail = mju_warningText(warning, text_info);
+  std::array<char, 768> buf{};
+  if (include_time && d != nullptr) {
+    if (element != nullptr) {
+      std::snprintf(buf.data(), buf.size(),
+                    "mujoco %s at plant time %.4f s (%s '%s'): %s",
+                    WarningName(warning), d->time, kind, element, detail);
+    } else {
+      std::snprintf(buf.data(), buf.size(),
+                    "mujoco %s at plant time %.4f s: %s", WarningName(warning),
+                    d->time, detail);
+    }
+  } else {
+    if (element != nullptr) {
+      std::snprintf(buf.data(), buf.size(), "mujoco %s (%s '%s'): %s",
+                    WarningName(warning), kind, element, detail);
+    } else {
+      std::snprintf(buf.data(), buf.size(), "mujoco %s: %s",
+                    WarningName(warning), detail);
+    }
+  }
+  return std::string(buf.data());
+}
+
+}  // namespace internal
 
 }  // namespace talos::simulation::mujoco

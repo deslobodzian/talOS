@@ -403,9 +403,13 @@ TEST(ManipulatorTest, HopperFeedsToScriptedShooterAndReverseEjectsCleanly) {
   plant->AddRules(*shooter_rules);
 
   // Spin up flywheel first while feeder is off -> all 3 preloads stay held.
+  const auto steps_for = [](const MujocoPlant& p, double s) {
+    return std::max(
+        1, static_cast<int>(std::llround(s / p.model()->opt.timestep)));
+  };
   std::vector<PlantDrive> drives(motors.size());
   drives[3].volts = 10.0;
-  ASSERT_TRUE(plant->Step(40, drives));
+  ASSERT_TRUE(plant->Step(steps_for(*plant, 0.20), drives));
   EXPECT_EQ(manip->preloaded_count(0), 3u);
   EXPECT_EQ(manip->held_count(0), 3u);
   EXPECT_EQ(shooter->shots(), 0u);
@@ -414,7 +418,7 @@ TEST(ManipulatorTest, HopperFeedsToScriptedShooterAndReverseEjectsCleanly) {
   // Reversing rollers while STOWED must NOT eject!
   drives[0].volts = -4.0;  // keep stowed at 0 (< min_gate_position 0.18)
   drives[1].volts = -8.0;
-  ASSERT_TRUE(plant->Step(20, drives));
+  ASSERT_TRUE(plant->Step(steps_for(*plant, 0.10), drives));
   EXPECT_EQ(manip->ejects(0), 0u);
   EXPECT_EQ(manip->held_count(0), 3u);
 
@@ -423,12 +427,12 @@ TEST(ManipulatorTest, HopperFeedsToScriptedShooterAndReverseEjectsCleanly) {
   for (PlantDrive& d : drives) d.back_emf = true;
   drives[0].volts = 6.0;
   drives[1].volts = -8.0;
-  ASSERT_TRUE(plant->Step(35, drives));
+  ASSERT_TRUE(plant->Step(steps_for(*plant, 0.175), drives));
   EXPECT_GE(manip->ejects(0), 1u);
   // Stow intake and brake intake rollers to a stop before feeding.
   drives[0].volts = -6.0;
   drives[1].volts = 0.0;
-  ASSERT_TRUE(plant->Step(25, drives));
+  ASSERT_TRUE(plant->Step(steps_for(*plant, 0.125), drives));
   const uint32_t held_after_eject = manip->held_count(0);
   EXPECT_LT(held_after_eject, 3u);
   EXPECT_GE(held_after_eject, 1u);
@@ -447,7 +451,7 @@ TEST(ManipulatorTest, HopperFeedsToScriptedShooterAndReverseEjectsCleanly) {
   // into flywheel_inlet and launch via ScriptedShooters!
   drives[2].volts = 8.0;
   drives[3].volts = 10.0;
-  ASSERT_TRUE(plant->Step(100, drives));
+  ASSERT_TRUE(plant->Step(steps_for(*plant, 0.50), drives));
   EXPECT_EQ(manip->held_count(0), 0u);
   EXPECT_EQ(manip->releases(0), held_after_eject);
   EXPECT_EQ(shooter->shots(), held_after_eject);
@@ -481,7 +485,9 @@ TEST(ManipulatorTest, HopperEnforcesCapacityAndMaxCaptureSpeed) {
   std::vector<PlantDrive> drives(motors.size());
   drives[0].volts = 6.0;
   drives[1].volts = 8.0;
-  ASSERT_TRUE(plant->Step(60, drives));
+  const int capture_steps = std::max(
+      1, static_cast<int>(std::llround(0.30 / plant->model()->opt.timestep)));
+  ASSERT_TRUE(plant->Step(capture_steps, drives));
   EXPECT_EQ(manip->held_count(0), 2u);
   EXPECT_EQ(manip->captures(0), 2u);
 }
@@ -617,16 +623,20 @@ TEST(ManipulatorTest, GraspLoadsArmWithRealMassBreaksAwayAndDropsOntoShelf) {
   ASSERT_NE(eject_manip, nullptr);
   eject_plant->AddRules(*eject_rules);
 
+  const auto steps_for = [](const MujocoPlant& p, double s) {
+    return std::max(
+        1, static_cast<int>(std::llround(s / p.model()->opt.timestep)));
+  };
   drives[0].volts = -0.9;
   drives[1].volts = 8.0;
   drives[2].volts = 0.0;
-  ASSERT_TRUE(eject_plant->Step(40, drives));
+  ASSERT_TRUE(eject_plant->Step(steps_for(*eject_plant, 0.20), drives));
   ASSERT_EQ(eject_manip->held_count(0), 1u);
 
   const int eject_coral = mj_name2id(eject_plant->model(), mjOBJ_BODY, "coral");
   const double x_before = At(eject_plant->data()->xpos, 3, eject_coral)[0];
   drives[2].volts = -8.0;  // reverse roller -> eject along +X
-  ASSERT_TRUE(eject_plant->Step(30, drives));
+  ASSERT_TRUE(eject_plant->Step(steps_for(*eject_plant, 0.15), drives));
   EXPECT_EQ(eject_manip->ejects(0), 1u);
   EXPECT_EQ(eject_manip->held_count(0), 0u);
   EXPECT_GT(At(eject_plant->data()->xpos, 3, eject_coral)[0], x_before + 0.15);
@@ -878,10 +888,14 @@ TEST(ManipulatorTest,
   ManipulatorRules manip({spec});
   plant->AddRules(manip);
 
+  const auto steps_for = [](const MujocoPlant& p, double s) {
+    return std::max(
+        1, static_cast<int>(std::llround(s / p.model()->opt.timestep)));
+  };
   std::vector<PlantDrive> drives(motors.size());
   drives[0].volts = 6.0;
   drives[1].volts = 8.0;
-  ASSERT_TRUE(plant->Step(60, drives));
+  ASSERT_TRUE(plant->Step(steps_for(*plant, 0.30), drives));
   EXPECT_EQ(manip.held_count(0), 1u);
   const int coral_body = mj_name2id(m, mjOBJ_BODY, "coral_0");
   const int algae_body = mj_name2id(m, mjOBJ_BODY, "algae_0");
@@ -954,17 +968,102 @@ TEST(ManipulatorTest,
   std::vector<PlantDrive> edrives(2);
   for (auto& d : edrives) d.back_emf = true;
   edrives[1].volts = 8.0;  // close claw and settle
-  ASSERT_TRUE(elev_plant->Step(35, edrives));
+  ASSERT_TRUE(elev_plant->Step(steps_for(*elev_plant, 0.175), edrives));
   ASSERT_EQ(gmanip->held_count(0), 1u);
 
   // Rapid upward elevator punch (12 V): lifts carriage > 0.8 m with ZERO
   // spurious breakaway!
   edrives[0].volts = 12.0;
-  ASSERT_TRUE(elev_plant->Step(80, edrives));
+  ASSERT_TRUE(elev_plant->Step(steps_for(*elev_plant, 0.40), edrives));
   EXPECT_EQ(gmanip->breakaways(0), 0u);
   EXPECT_EQ(gmanip->held_count(0), 1u);
   const int algae_id = mj_name2id(elev_plant->model(), mjOBJ_BODY, "algae");
   EXPECT_GT(At(elev_plant->data()->xpos, 3, algae_id)[2], 1.20);
+}
+
+// REQ-DEV-37, REQ-DEV-53: ManipulatorRules preserves external xfrc_applied
+// wrenches on robot_root instead of wiping all 6 channels, and hopper load
+// pulse duration (0.125 s) is invariant to plant timestep.
+TEST(ManipulatorTest, PreservesExternalWrenchAndLoadPulseIsTimestepInvariant) {
+  const std::vector<PlantMotor> motors = {
+      Motor("deploy", 10.0),
+      Motor("roller", 2.0),
+      Motor("feeder", 2.0),
+      Motor("flywheel", 1.0),
+  };
+  const std::string field = FieldXml(PieceBodyXml("p0", 2.05, 2.00, 0.28), "",
+                                     /*dual_carpet=*/true);
+  auto plant = Make("xfrc_preserve", HopperRobotXml(), motors,
+                    PlantModel{.start_x_m = 2.0, .start_y_m = 2.0}, field);
+  Bind(*plant, motors);
+  SimulationManipulatorConfig cfg = MakeHopperConfig();
+  auto rules = MakeManipulatorRules(*plant->model(), plant->robot_root_body(),
+                                    std::span(&cfg, 1));
+  plant->AddRules(*rules);
+
+  const int root = plant->robot_root_body();
+  auto* d = const_cast<mjData*>(plant->data());
+  constexpr double kExternalForceXN = 12.5;
+  constexpr double kExternalTorqueZNm = -3.25;
+  d->xfrc_applied[6 * root + 0] = kExternalForceXN;
+  d->xfrc_applied[6 * root + 5] = kExternalTorqueZNm;
+
+  std::vector<PlantDrive> drives(motors.size());
+  ASSERT_TRUE(plant->Step(10, drives)) << plant->failure();
+  // Manipulator's hopper adds only a small inertial delta during the step and
+  // subtracts ONLY its own delta on ClearDirtyForces (never wiping external
+  // xfrc_applied). Calling Reset() invokes ClearDirtyForces, leaving the exact
+  // external wrench untouched? Wait: mj_resetData zeroes xfrc_applied, so call
+  // rules->Reset directly on a non-reset mjData to check ClearDirtyForces!
+  EXPECT_NEAR(d->xfrc_applied[6 * root + 0], kExternalForceXN, 0.5);
+  EXPECT_NEAR(d->xfrc_applied[6 * root + 5], kExternalTorqueZNm, 0.1);
+  rules->Reset(*plant->model(), *d, 0);
+  EXPECT_NEAR(d->xfrc_applied[6 * root + 0], kExternalForceXN, 1e-12);
+  EXPECT_NEAR(d->xfrc_applied[6 * root + 5], kExternalTorqueZNm, 1e-12);
+
+  // Verify load-pulse resistive torque is active at t = 0.08 s after capture
+  // and cleared by t = 0.16 s at both 5 ms and 2.5 ms timesteps.
+  for (const double dt_s : {0.005, 0.0025}) {
+    SCOPED_TRACE("dt_s = " + std::to_string(dt_s));
+    const std::string cap_field =
+        FieldXml(PieceBodyXml("c0", 1.22, 2.00, 0.10), "",
+                 /*dual_carpet=*/true);
+    auto p =
+        Make("pulse_dt", HopperRobotXml(), motors,
+             PlantModel{.start_x_m = 2.0, .start_y_m = 2.0, .timestep_s = dt_s},
+             cap_field);
+    Bind(*p, motors);
+    auto r = MakeManipulatorRules(*p->model(), p->robot_root_body(),
+                                  std::span(&cfg, 1));
+    auto* m_rules = dynamic_cast<ManipulatorRules*>(r.get());
+    ASSERT_NE(m_rules, nullptr);
+    p->AddRules(*r);
+    std::vector<PlantDrive> cap_drives(motors.size());
+    cap_drives[0].volts = 6.0;
+    cap_drives[1].volts = 8.0;
+    int cap_step = 0;
+    const int max_steps = static_cast<int>(std::ceil(0.40 / dt_s));
+    for (int s = 1; s <= max_steps; ++s) {
+      ASSERT_TRUE(p->Step(1, cap_drives)) << p->failure();
+      if (m_rules->captures(0) == 1u) {
+        cap_step = s;
+        break;
+      }
+    }
+    ASSERT_GT(cap_step, 0);
+    const int roller_jnt = mj_name2id(p->model(), mjOBJ_JOINT, "roller_joint");
+    ASSERT_GE(roller_jnt, 0);
+    const int roller_dof = p->model()->jnt_dofadr[roller_jnt];
+    // At +0.05 s (< 0.125 s), resistive roller drag torque is active
+    // (non-zero).
+    const int mid_steps = static_cast<int>(std::llround(0.05 / dt_s));
+    ASSERT_TRUE(p->Step(mid_steps, cap_drives));
+    EXPECT_LT(p->data()->qfrc_applied[roller_dof], -0.1);
+    // At +0.16 s (> 0.125 s), the load pulse has expired cleanly.
+    const int after_steps = static_cast<int>(std::llround(0.11 / dt_s));
+    ASSERT_TRUE(p->Step(after_steps, cap_drives));
+    EXPECT_DOUBLE_EQ(p->data()->qfrc_applied[roller_dof], 0.0);
+  }
 }
 
 }  // namespace

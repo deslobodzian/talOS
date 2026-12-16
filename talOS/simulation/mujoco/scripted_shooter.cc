@@ -344,10 +344,12 @@ void ScriptedShooters::Attach(const mjModel& model, mjData& data) {
     body.mass_kg = (mass > 0.0 && std::isfinite(mass)) ? mass : 0.0;
     double radius = 0.0;
     if (model.body_geomnum[b] > 0) {
-      const int geom = model.body_geomadr[b];
-      if (geom >= 0 && geom < model.ngeom) {
+      const int start = model.body_geomadr[b];
+      const int end = start + model.body_geomnum[b];
+      for (int geom = start; geom < end && geom < model.ngeom; ++geom) {
+        if (geom < 0) continue;
         const double r = model.geom_rbound[geom];
-        if (r > 0.0 && std::isfinite(r)) radius = r;
+        if (r > radius && std::isfinite(r)) radius = r;
       }
     }
     body.radius_m = radius;
@@ -406,16 +408,28 @@ bool ScriptedShooters::BeforeStep(mjModel& model, mjData& data,
       magnus_active_[i] = 0;
       continue;
     }
-    // If a manipulator overrode a colliding piece's contacts to (0, 0) (i.e.
-    // carried in a hopper), stop applying aerodynamic lift immediately.
+    // If a manipulator overrode all colliding geoms of this piece to (0, 0)
+    // (i.e. carried in a hopper), stop applying aerodynamic lift immediately.
     if (model.body_geomnum[body.body] > 0) {
-      const int g0 = model.body_geomadr[body.body];
-      if (model.geom_contype[g0] != 0 || model.geom_conaffinity[g0] != 0) {
-        const EffectiveGeomContact c = GetEffectiveGeomContact(model, data, g0);
-        if (c.contype == 0 && c.conaffinity == 0) {
-          magnus_active_[i] = 0;
-          continue;
+      const int start = model.body_geomadr[body.body];
+      const int end = start + model.body_geomnum[body.body];
+      bool had_colliding = false;
+      bool any_active_colliding = false;
+      for (int g = start; g < end && g < model.ngeom; ++g) {
+        if (g < 0) continue;
+        if (model.geom_contype[g] != 0 || model.geom_conaffinity[g] != 0) {
+          had_colliding = true;
+          const EffectiveGeomContact c =
+              GetEffectiveGeomContact(model, data, g);
+          if (c.contype != 0 || c.conaffinity != 0) {
+            any_active_colliding = true;
+            break;
+          }
         }
+      }
+      if (had_colliding && !any_active_colliding) {
+        magnus_active_[i] = 0;
+        continue;
       }
     }
     const mjtNum* v = data.qvel + body.dof;

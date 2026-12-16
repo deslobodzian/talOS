@@ -548,9 +548,13 @@ void MujocoGatewayExtension::Configure(
       if (!id_node.is_number_integer() || id_node.is_boolean()) {
         throw std::invalid_argument(where + ": 'ID' must be an integer");
       }
+      constexpr int64_t kMaxVisionTagId = 64;
       const int64_t raw_id = id_node.get<int64_t>();
-      if (raw_id < 1 || raw_id > std::numeric_limits<int>::max()) {
-        throw std::invalid_argument(where + ": 'ID' must be >= 1");
+      if (raw_id < 1 || raw_id > kMaxVisionTagId) {
+        throw std::invalid_argument(
+            where +
+            ": 'ID' must be in [1, 64] to fit sim.VisionVisibility's 64-bit "
+            "tag mask");
       }
       const int tag_id = static_cast<int>(raw_id);
       if (!seen_tag_ids.insert(tag_id).second) {

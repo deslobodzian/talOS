@@ -138,6 +138,7 @@ class ManipulatorRules final : public WorldRules {
     std::uint32_t held_count{0};
     uint64_t feed_interval_steps{1};
     uint64_t recapture_cooldown_steps{1};
+    uint64_t load_pulse_steps{1};
     uint64_t next_feed_step{0};
     uint64_t next_eject_step{0};
     uint64_t roller_load_until_step{0};
@@ -200,6 +201,7 @@ class ManipulatorRules final : public WorldRules {
   std::vector<uint64_t> body_cooldown_until_step_;
   std::vector<int> dirty_xfrc_bodies_;
   std::vector<std::uint8_t> body_dirty_;
+  std::vector<std::array<double, 6>> applied_xfrc_;
   std::vector<std::pair<int, double>> dirty_qfrc_;
   bool preloads_scanned_{false};
 };
