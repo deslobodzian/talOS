@@ -20,6 +20,7 @@ namespace {
 struct ParsedModuleSpec {
   double x_m = 0.0;
   double y_m = 0.0;
+  std::optional<double> wheel_radius_m;
   std::string drive_motor;
 };
 
@@ -36,7 +37,7 @@ const talos::hardware::MotorConfig* FindSubsystemMotor(
 }
 
 frc::trajectory::DriveMotorSpec MakeDriveMotorSpec(
-    talos::hardware::MotorType type) {
+    talos::hardware::MotorType type, bool foc) {
   const auto from_dc = [](talos::dynamics::DcMotorSpec dc) {
     frc::trajectory::DriveMotorSpec spec{};
     spec.free_speed_rps_at_12v = dc.free_speed_rps_at_12v;
@@ -47,9 +48,11 @@ frc::trajectory::DriveMotorSpec MakeDriveMotorSpec(
   };
   switch (type) {
     case talos::hardware::MotorType::kKrakenX60:
-      return frc::trajectory::DriveMotorSpec::KrakenX60();
+      return foc ? frc::trajectory::DriveMotorSpec::KrakenX60Foc()
+                 : frc::trajectory::DriveMotorSpec::KrakenX60();
     case talos::hardware::MotorType::kKrakenX44:
-      return frc::trajectory::DriveMotorSpec::KrakenX44();
+      return foc ? frc::trajectory::DriveMotorSpec::KrakenX44Foc()
+                 : frc::trajectory::DriveMotorSpec::KrakenX44();
     case talos::hardware::MotorType::kFalcon500:
       return frc::trajectory::DriveMotorSpec::Falcon500();
     case talos::hardware::MotorType::kMinion:
@@ -113,6 +116,17 @@ std::optional<frc::trajectory::SwerveDynamicModel> LoadSwerveDynamicsFromConfig(
               std::to_string(i) + "] must define finite x_m and y_m");
         }
         ParsedModuleSpec mod{.x_m = *x, .y_m = *y};
+        if (const toml::node* mwr = (*mt)["wheel_radius_m"].node()) {
+          const auto val = mwr->value<double>();
+          if (!val.has_value() || !std::isfinite(*val) || *val <= 0.0) {
+            throw std::invalid_argument(
+                "LoadSwerveDynamicsFromConfig: [subsystems.drivetrain.geometry]"
+                " modules[" +
+                std::to_string(i) +
+                "].wheel_radius_m must be finite and positive");
+          }
+          mod.wheel_radius_m = *val;
+        }
         if (const auto drv = (*mt)["drive"].value<std::string>()) {
           mod.drive_motor = *drv;
         }
@@ -193,13 +207,19 @@ std::optional<frc::trajectory::SwerveDynamicModel> LoadSwerveDynamicsFromConfig(
 
   model.module_count = modules.size();
   for (std::size_t i = 0; i < modules.size(); ++i) {
-    model.modules[i] = {modules[i].x_m, modules[i].y_m, wheel_radius_m};
+    model.modules[i] = {modules[i].x_m, modules[i].y_m,
+                        modules[i].wheel_radius_m.value_or(wheel_radius_m)};
   }
 
   const talos::hardware::MotorConfig* primary = drive_motors.front();
-  model.drive_motor = MakeDriveMotorSpec(primary->motor_type.value);
+  model.drive_motor =
+      MakeDriveMotorSpec(primary->motor_type.value, primary->foc);
+  // Phoenix 6 ignores RotorToSensorRatio when FeedbackSensorSource is
+  // RotorSensor (kRotor), matching PhoenixBackendSim::ConfigureSimulation.
   model.drive_motor.gear_ratio =
-      primary->rotor_to_sensor_ratio * primary->sensor_to_mechanism_ratio;
+      talos::hardware::UsesCANcoder(primary->feedback)
+          ? primary->rotor_to_sensor_ratio * primary->sensor_to_mechanism_ratio
+          : primary->sensor_to_mechanism_ratio;
   model.drive_motor.stator_limit_a = primary->stator_limit_a;
   model.drive_motor.supply_limit_a = primary->supply_limit_a;
   model.drive_motor.max_voltage_v = primary->max_voltage;

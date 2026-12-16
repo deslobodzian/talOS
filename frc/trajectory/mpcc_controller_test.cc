@@ -1301,5 +1301,192 @@ TEST(SwerveDynamicModelTest,
   EXPECT_FALSE(singular.DistributeWrenchBody(10.0, 0.0, 5.0, fx_u, fy_u));
 }
 
+// Guards: ProjectAccelerationField converges to the exact CG-load-transfer
+// fixed point for arbitrarily large infeasible requests (ax = 20, 100, 200
+// m/s^2), enforces exact Euclidean disk-strip projection at overspeed
+// (v_long > v_free), and enforces brownout_voltage_v consistently with
+// IsAccelerationFeasibleBody.
+// REQ-DEV-15, REQ-DEV-53
+TEST(SwerveDynamicModelTest,
+     ProjectAccelerationFieldCgConvergenceOverspeedAndBrownout) {
+  // 1. CG load-transfer convergence across huge infeasible requests.
+  {
+    SwerveDynamicModel tall;
+    tall.mass_kg = 60.0;
+    tall.moment_of_inertia_kg_m2 = 6.0;
+    tall.traction_coefficient = 1.1;
+    tall.cg_height_m = 0.25;
+    tall.drive_motor = DriveMotorSpec::KrakenX60(6.75, 55.0, 400.0, 12.0, 0.0);
+    tall.battery = {12.6, 0.0, 4.0, 6.75};
+    tall.Validate();
+
+    const ChassisAccel p20 =
+        tall.ProjectAccelerationField(0.0, 0.0, 0.0, 0.0, 20.0, 0.0, 0.0);
+    const ChassisAccel p100 =
+        tall.ProjectAccelerationField(0.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0);
+    const ChassisAccel p200 =
+        tall.ProjectAccelerationField(0.0, 0.0, 0.0, 0.0, 200.0, 0.0, 0.0);
+    EXPECT_NEAR(p20.ax_mps2, 6.94, 0.15);
+    EXPECT_NEAR(p100.ax_mps2, p20.ax_mps2, 1e-3);
+    EXPECT_NEAR(p200.ax_mps2, p20.ax_mps2, 1e-3);
+
+    // Below equal-effort front-slip onset (30 A stator), projected acceleration
+    // for huge requests must also pass IsAccelerationFeasibleBody.
+    SwerveDynamicModel moderate = tall;
+    moderate.drive_motor.stator_limit_a = 30.0;
+    moderate.Validate();
+    for (const double req_ax : {20.0, 100.0, 200.0}) {
+      const ChassisAccel p = moderate.ProjectAccelerationField(
+          0.0, 0.0, 0.0, 0.0, req_ax, 0.0, 0.0);
+      EXPECT_TRUE(moderate.IsAccelerationFeasibleBody(
+          0.0, 0.0, 0.0, p.ax_mps2, p.ay_mps2, p.alpha_radps2));
+    }
+  }
+
+  // 2. Overspeed strip bounds (v_long > v_free): ProjectDiskIntersectStrip must
+  // keep longitudinal braking inside [min_n, max_n] when disk and strip
+  // intersect (moderate overspeed), and project to (-mu*g, 0) when the strip
+  // lies completely beyond the friction disk (severe overspeed).
+  {
+    SwerveDynamicModel model;
+    model.mass_kg = 60.0;
+    model.moment_of_inertia_kg_m2 = 6.0;
+    model.traction_coefficient = 1.0;
+    model.drive_motor = DriveMotorSpec::KrakenX60(6.75, 80.0, 400.0, 12.0, 0.0);
+    model.battery = {12.6, 0.0, 4.0, 6.75};
+    model.Validate();
+    const double f_trac = model.max_tire_force_per_module_n();
+
+    // Moderate overspeed (v = 5.05 m/s): -f_trac < bounds.max_n < 0.
+    constexpr double kModerateOverspeedMps = 5.05;
+    double sagged_v = 0.0;
+    const ChassisAccel proj_mod = model.ProjectAccelerationField(
+        0.0, kModerateOverspeedMps, 0.0, 0.0, 0.0, 15.0, 0.0, 0.0, &sagged_v);
+    const WheelForceBounds bounds_mod =
+        model.WheelLongitudinalForceBounds(0, kModerateOverspeedMps, sagged_v);
+    ASSERT_LT(bounds_mod.max_n, -10.0);
+    ASSERT_GT(bounds_mod.max_n, -f_trac);
+    const double max_ax_mod = 4.0 * bounds_mod.max_n / model.mass_kg;
+    EXPECT_NEAR(proj_mod.ax_mps2, max_ax_mod, 1e-3);
+    EXPECT_LE(std::hypot(0.25 * model.mass_kg * proj_mod.ax_mps2,
+                         0.25 * model.mass_kg * proj_mod.ay_mps2),
+              f_trac + 1e-4);
+
+    // Severe overspeed (v = 6.0 m/s): bounds.max_n < -f_trac (empty disk cap
+    // strip -> closest point on disk is pure braking at -mu * g).
+    constexpr double kSevereOverspeedMps = 6.0;
+    const ChassisAccel proj_sev = model.ProjectAccelerationField(
+        0.0, kSevereOverspeedMps, 0.0, 0.0, 0.0, 15.0, 0.0, 0.0, &sagged_v);
+    EXPECT_NEAR(proj_sev.ax_mps2, -talos::dynamics::kGravityMps2, 1e-4);
+    EXPECT_NEAR(proj_sev.ay_mps2, 0.0, 1e-4);
+  }
+
+  // 3. Brownout consistency: ProjectAccelerationField must never return an
+  // acceleration whose sagged bus voltage drops below brownout_voltage_v, and
+  // its projected acceleration must satisfy IsAccelerationFeasibleBody.
+  {
+    SwerveDynamicModel weak_batt;
+    weak_batt.mass_kg = 60.0;
+    weak_batt.moment_of_inertia_kg_m2 = 6.0;
+    weak_batt.traction_coefficient = 1.5;
+    weak_batt.drive_motor =
+        DriveMotorSpec::KrakenX60(6.75, 120.0, 120.0, 12.0, 0.0);
+    // High internal resistance so full launch sags below 6.75 V brownout.
+    weak_batt.battery = {12.6, 0.08, 4.0, 6.75};
+    weak_batt.Validate();
+
+    double sagged_v = 0.0;
+    const ChassisAccel proj = weak_batt.ProjectAccelerationField(
+        0.0, 2.0, 0.0, 0.0, 12.0, 0.0, 0.0, 0.0, &sagged_v);
+    EXPECT_GE(sagged_v, weak_batt.battery.brownout_voltage_v - 1e-6);
+    EXPECT_GT(proj.ax_mps2, 0.0);
+    EXPECT_TRUE(weak_batt.IsAccelerationFeasibleBody(
+        2.0, 0.0, 0.0, proj.ax_mps2, proj.ay_mps2, proj.alpha_radps2));
+
+    // Already-browned-out measured supply fails closed to zero acceleration.
+    double low_v = 0.0;
+    const ChassisAccel zero = weak_batt.ProjectAccelerationField(
+        0.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 6.0, &low_v);
+    EXPECT_DOUBLE_EQ(zero.ax_mps2, 0.0);
+    EXPECT_DOUBLE_EQ(zero.ay_mps2, 0.0);
+    EXPECT_DOUBLE_EQ(zero.alpha_radps2, 0.0);
+  }
+}
+
+// Guards: optional horizontal CG offset (cg_offset_x_m, cg_offset_y_m) shifts
+// static/dynamic tire friction radii with exact weight conservation, and
+// optional drive_wheel_inertia_kg_m2 couples reflected wheel+rotor inertia
+// consistently between IsAccelerationFeasibleBody and ProjectAccelerationField.
+// REQ-DEV-15, REQ-DEV-53
+TEST(SwerveDynamicModelTest, CgOffsetAndDriveWheelInertiaCoupleAccurately) {
+  // 1. Horizontal CG offset validation and static normal-force distribution.
+  {
+    SwerveDynamicModel model;
+    model.mass_kg = 60.0;
+    model.traction_coefficient = 1.0;
+    model.cg_height_m = 0.0;
+    model.cg_offset_x_m = 0.10;
+    model.cg_offset_y_m = 0.0;
+    model.Validate();
+
+    const auto f_trac = model.max_tire_forces_n(0.0, 0.0);
+    const double mg = model.mass_kg * talos::dynamics::kGravityMps2;
+    EXPECT_NEAR(f_trac[0], mg / 3.0, 1e-6);
+    EXPECT_NEAR(f_trac[1], mg / 3.0, 1e-6);
+    EXPECT_NEAR(f_trac[2], mg / 6.0, 1e-6);
+    EXPECT_NEAR(f_trac[3], mg / 6.0, 1e-6);
+
+    SwerveDynamicModel bad = model;
+    bad.cg_offset_x_m = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_THROW(bad.Validate(), std::invalid_argument);
+    bad = model;
+    bad.drive_wheel_inertia_kg_m2 = -0.001;
+    EXPECT_THROW(bad.Validate(), std::invalid_argument);
+  }
+
+  // 2. Reflected drive-wheel inertia reduces motor-limited acceleration by the
+  // exact factor m / (m + 4 * J_w / r^2) and stays consistent between
+  // ProjectAccelerationField and IsAccelerationFeasibleBody.
+  {
+    constexpr double kWheelInertiaKgM2 = 0.015;
+    constexpr double kWheelRadiusM = 0.0508;
+    SwerveDynamicModel no_jw;
+    no_jw.mass_kg = 60.0;
+    no_jw.moment_of_inertia_kg_m2 = 6.0;
+    no_jw.traction_coefficient = 1.5;
+    no_jw.drive_motor =
+        DriveMotorSpec::KrakenX60Foc(6.75, 60.0, 400.0, 12.0, 0.0);
+    no_jw.battery = {12.6, 0.0, 4.0, 6.75};
+    no_jw.Validate();
+
+    SwerveDynamicModel with_jw = no_jw;
+    with_jw.drive_wheel_inertia_kg_m2 = kWheelInertiaKgM2;
+    with_jw.Validate();
+
+    const ChassisAccel a0 =
+        no_jw.ProjectAccelerationField(0.0, 0.0, 0.0, 0.0, 50.0, 0.0, 0.0);
+    const ChassisAccel a_jw =
+        with_jw.ProjectAccelerationField(0.0, 0.0, 0.0, 0.0, 50.0, 0.0, 0.0);
+    const double reflected_mass_kg =
+        4.0 * kWheelInertiaKgM2 / (kWheelRadiusM * kWheelRadiusM);
+    const double expected_ratio =
+        no_jw.mass_kg / (no_jw.mass_kg + reflected_mass_kg);
+    EXPECT_NEAR(a_jw.ax_mps2 / a0.ax_mps2, expected_ratio, 1e-6);
+
+    // Feasibility boundary matches ProjectAccelerationField to < 0.1%.
+    EXPECT_TRUE(with_jw.IsAccelerationFeasibleBody(
+        0.0, 0.0, 0.0, 0.999 * a_jw.ax_mps2, 0.0, 0.0));
+    EXPECT_FALSE(with_jw.IsAccelerationFeasibleBody(
+        0.0, 0.0, 0.0, 1.001 * a_jw.ax_mps2, 0.0, 0.0));
+
+    // Identity on feasible acceleration with wheel inertia enabled.
+    const ChassisAccel id =
+        with_jw.ProjectAccelerationField(0.3, 1.0, -0.5, 0.8, 1.5, -1.0, 0.6);
+    EXPECT_NEAR(id.ax_mps2, 1.5, 1e-6);
+    EXPECT_NEAR(id.ay_mps2, -1.0, 1e-6);
+    EXPECT_NEAR(id.alpha_radps2, 0.6, 1e-6);
+  }
+}
+
 }  // namespace
 }  // namespace frc::trajectory

@@ -588,6 +588,115 @@ can_id = 1
                std::invalid_argument);
 }
 
+// REQ-DEV-15, REQ-DEV-26, REQ-CONTRACT-18
+TEST(DriveControllerDynamicsTest,
+     LoadSwerveDynamicsHonorsFocPerModuleRadiusAndFeedbackRatio) {
+  auto parse_with_motor = [](std::string_view motor_type, bool foc,
+                             std::string_view extra_motor = "",
+                             std::string_view extra_sensors = "",
+                             std::string_view module0_extra = "") {
+    std::string toml = R"(
+[robot]
+period_us = 5000
+command_timeout_us = 100000
+[simulation]
+wheel_radius_m = 0.0508
+[simulation.chassis]
+mass_kg = 58.0
+[subsystems.drivetrain.geometry]
+wheel_radius_m = 0.0508
+modules = [
+  { x_m = 0.30, y_m = 0.30, drive = "fl_drive")" +
+                       std::string{module0_extra} + R"( },
+  { x_m = 0.30, y_m = -0.30, drive = "fr_drive" },
+  { x_m = -0.30, y_m = 0.30, drive = "rl_drive" },
+  { x_m = -0.30, y_m = -0.30, drive = "rr_drive", wheel_radius_m = 0.049 },
+]
+)" + std::string{extra_sensors};
+    const char* names[4] = {"fl_drive", "fr_drive", "rl_drive", "rr_drive"};
+    for (int i = 0; i < 4; ++i) {
+      toml += "[subsystems.drivetrain.motors.";
+      toml += names[i];
+      toml += "]\ncan_id = ";
+      toml += std::to_string(i + 1);
+      toml += "\nmotor_type = \"";
+      toml += motor_type;
+      toml += "\"\nfoc = ";
+      toml += (foc ? "true" : "false");
+      toml += "\nsensor_to_mechanism_ratio = 6.75\n";
+      if (i == 0) toml += extra_motor;
+    }
+    return talos::config::ParseRobotConfigString(toml);
+  };
+
+  // 1. Kraken X60 FOC matches DcMotorSpec::KrakenX60Foc().
+  {
+    const auto cfg = parse_with_motor("kraken_x60", /*foc=*/true, "", "",
+                                      ", wheel_radius_m = 0.052");
+    const auto loaded = LoadSwerveDynamicsFromConfig(cfg);
+    ASSERT_TRUE(loaded.has_value());
+    const auto expected = talos::dynamics::DcMotorSpec::KrakenX60Foc();
+    EXPECT_DOUBLE_EQ(loaded->drive_motor.free_speed_rps_at_12v,
+                     expected.free_speed_rps_at_12v);
+    EXPECT_DOUBLE_EQ(loaded->drive_motor.stall_current_a_at_12v,
+                     expected.stall_current_a_at_12v);
+    EXPECT_DOUBLE_EQ(loaded->drive_motor.stall_torque_nm_at_12v,
+                     expected.stall_torque_nm_at_12v);
+    EXPECT_DOUBLE_EQ(loaded->drive_motor.free_current_a_at_12v,
+                     expected.free_current_a_at_12v);
+    // Per-module wheel_radius_m overrides must not be clobbered by the scalar.
+    EXPECT_DOUBLE_EQ(loaded->modules[0].wheel_radius_m, 0.052);
+    EXPECT_DOUBLE_EQ(loaded->modules[1].wheel_radius_m, 0.0508);
+    EXPECT_DOUBLE_EQ(loaded->modules[2].wheel_radius_m, 0.0508);
+    EXPECT_DOUBLE_EQ(loaded->modules[3].wheel_radius_m, 0.049);
+  }
+
+  // 2. Kraken X44 FOC matches DcMotorSpec::KrakenX44Foc().
+  {
+    const auto cfg = parse_with_motor("kraken_x44", /*foc=*/true);
+    const auto loaded = LoadSwerveDynamicsFromConfig(cfg);
+    ASSERT_TRUE(loaded.has_value());
+    const auto expected = talos::dynamics::DcMotorSpec::KrakenX44Foc();
+    EXPECT_DOUBLE_EQ(loaded->drive_motor.free_speed_rps_at_12v,
+                     expected.free_speed_rps_at_12v);
+    EXPECT_DOUBLE_EQ(loaded->drive_motor.stall_current_a_at_12v,
+                     expected.stall_current_a_at_12v);
+    EXPECT_DOUBLE_EQ(loaded->drive_motor.stall_torque_nm_at_12v,
+                     expected.stall_torque_nm_at_12v);
+    EXPECT_DOUBLE_EQ(loaded->drive_motor.free_current_a_at_12v,
+                     expected.free_current_a_at_12v);
+  }
+
+  // 3. Feedback::kRotor uses sensor_to_mechanism_ratio alone (Phoenix 6 ignores
+  // RotorToSensorRatio for internal rotor feedback); fused CANcoder uses the
+  // product rotor_to_sensor_ratio * sensor_to_mechanism_ratio.
+  {
+    const auto rotor_cfg = parse_with_motor("kraken_x60", /*foc=*/false,
+                                            "rotor_to_sensor_ratio = 2.0\n");
+    const auto loaded_rotor = LoadSwerveDynamicsFromConfig(rotor_cfg);
+    ASSERT_TRUE(loaded_rotor.has_value());
+    EXPECT_DOUBLE_EQ(loaded_rotor->drive_motor.gear_ratio, 6.75);
+
+    const auto fused_cfg = parse_with_motor(
+        "kraken_x60", /*foc=*/false,
+        "feedback = \"FusedCANcoder\"\nfeedback_sensor = \"fl_enc\"\n"
+        "rotor_to_sensor_ratio = 2.0\n",
+        "[subsystems.drivetrain.sensors.fl_enc]\ntype = \"CANcoder\"\n"
+        "can_id = 11\n");
+    const auto loaded_fused = LoadSwerveDynamicsFromConfig(fused_cfg);
+    ASSERT_TRUE(loaded_fused.has_value());
+    EXPECT_DOUBLE_EQ(loaded_fused->drive_motor.gear_ratio, 13.5);
+  }
+
+  // 4. Invalid per-module wheel_radius_m fails closed.
+  {
+    const auto bad_mod_wr = parse_with_motor("kraken_x60", /*foc=*/false, "",
+                                             "", ", wheel_radius_m = -0.02");
+    EXPECT_THROW((void)LoadSwerveDynamicsFromConfig(bad_mod_wr),
+                 std::invalid_argument);
+  }
+}
+
 // REQ-CONTRACT-18
 // REQ-RT-06
 TEST(AutoCoordinatorDynamicActionsTest,

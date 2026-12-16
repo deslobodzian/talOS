@@ -1344,5 +1344,96 @@ TEST(SimPhysics, BrownoutDisablesOutputsWithRecoveryHysteresis) {
   }
 }
 
+// REQ-DEV-10, REQ-DEV-53: Free-glide spinning invariance under zero external
+// force (v_x ~ 4 m/s, omega ~ 10 rad/s over 2 s at dt = 5 ms and 20 ms) must
+// preserve straight-line inertial flight with zero phantom lateral drift from
+// SE(2) double rotation.
+TEST(SimChassisDynamics, FreeGlideSpinningHasZeroPhantomLateralDrift) {
+  constexpr double kGear = 2.0;
+  constexpr double kWheelRadiusM = sim::PhysicsOptions::kDefaultWheelRadiusM;
+  constexpr double kMassKg = 50.0;
+  constexpr double kMoiKgM2 = 5.0;
+  constexpr double kTargetVxMps = 4.0;
+  constexpr double kTargetOmegaRadS = 10.0;
+  constexpr double kGlideDurationS = 2.0;
+  constexpr double kIceMu = 1e-12;
+  constexpr double kMaxDriftM = 1e-6;
+  constexpr std::array<double, 4> kModX{0.3, 0.3, -0.3, -0.3};
+  constexpr std::array<double, 4> kModY{0.3, -0.3, 0.3, -0.3};
+
+  for (const uint64_t step_us : {uint64_t{5000}, uint64_t{20000}}) {
+    SCOPED_TRACE(step_us);
+    // Phase 1: Steer modules to the exact combined (vx = 4 m/s, omega = 10
+    // rad/s) kinematic tangent and accelerate cleanly using closed-loop wheel
+    // velocity control.
+    Config cfg = FourCornerSwerveConfig(kGear, 300.0, 400.0);
+    for (std::size_t i = 0; i < 4; ++i) {
+      cfg.motors[2 * i].brake = false;
+      cfg.motors[2 * i].slots[0].p = 2.0;
+      cfg.motors[2 * i].slots[0].v = 0.24;
+      cfg.motors[2 * i + 1].slots[0].p = 10.0;
+    }
+    PhysicsRig rig;
+    rig.backend.SetChassisDynamics(
+        {.mass_kg = 10.0, .moment_of_inertia_kg_m2 = 1.0});
+    ASSERT_TRUE(rig.Configure(cfg));
+
+    std::array<MotorRequest, kMaxMotors> cmd{};
+    for (std::size_t i = 0; i < 4; ++i) {
+      const double wx = kTargetVxMps - kTargetOmegaRadS * kModY[i];
+      const double wy = kTargetOmegaRadS * kModX[i];
+      cmd[2 * i + 1] = PositionReq(static_cast<uint16_t>(2 * i + 2),
+                                   std::atan2(wy, wx) / kTauRad);
+    }
+    ASSERT_TRUE(rig.Apply(cmd));
+    rig.Step(40);  // Settle steer azimuths at rest.
+    for (std::size_t i = 0; i < 4; ++i) {
+      const double wx = kTargetVxMps - kTargetOmegaRadS * kModY[i];
+      const double wy = kTargetOmegaRadS * kModX[i];
+      const double speed = std::hypot(wx, wy);
+      cmd[2 * i] = VelocityReq(static_cast<uint16_t>(2 * i + 1),
+                               speed / (kTauRad * kWheelRadiusM));
+    }
+    ASSERT_TRUE(rig.Apply(cmd));
+    rig.Step(100);  // Reach coupled (|v| ~ 4 m/s, omega ~ 10 rad/s).
+    ASSERT_GT(rig.backend.truth().omega_radps, 9.0);
+    ASSERT_GT(
+        std::hypot(rig.backend.truth().vx_mps, rig.backend.truth().vy_mps),
+        3.5);
+
+    // Phase 2: Frictionless free glide (F ~ 0, tau_z ~ 0) for 2.0 s.
+    rig.backend.SetChassisDynamics({.mass_kg = kMassKg,
+                                    .moment_of_inertia_kg_m2 = kMoiKgM2,
+                                    .traction_coefficient = kIceMu});
+    std::array<MotorRequest, kMaxMotors> neutral_cmd{};
+    for (std::size_t i = 0; i < 4; ++i) {
+      neutral_cmd[2 * i] = {static_cast<uint16_t>(2 * i + 1), Mode::kNeutral, 0,
+                            0.0, 0.0};
+      neutral_cmd[2 * i + 1] = {static_cast<uint16_t>(2 * i + 2),
+                                Mode::kNeutral, 0, 0.0, 0.0};
+    }
+    ASSERT_TRUE(rig.Apply(neutral_cmd));
+
+    const auto start = rig.backend.truth();
+    const int glide_steps = static_cast<int>(
+        std::llround(kGlideDurationS * 1e6 / static_cast<double>(step_us)));
+    rig.Step(glide_steps, step_us);
+    const auto& end = rig.backend.truth();
+
+    const double expected_x = start.x_m + start.vx_mps * kGlideDurationS;
+    const double expected_y = start.y_m + start.vy_mps * kGlideDurationS;
+    const double speed0 = std::hypot(start.vx_mps, start.vy_mps);
+    const double ux = start.vx_mps / speed0;
+    const double uy = start.vy_mps / speed0;
+    const double dx = end.x_m - start.x_m;
+    const double dy = end.y_m - start.y_m;
+    const double perp_drift_m = std::abs(-uy * dx + ux * dy);
+    EXPECT_LT(perp_drift_m, kMaxDriftM);
+    EXPECT_NEAR(end.x_m, expected_x, kMaxDriftM);
+    EXPECT_NEAR(end.y_m, expected_y, kMaxDriftM);
+    EXPECT_NEAR(end.omega_radps, start.omega_radps, 1e-6);
+  }
+}
+
 }  // namespace
 }  // namespace talos::hardware

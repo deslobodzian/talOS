@@ -181,6 +181,12 @@ TEST(NoAllocationTest, SpatialMpccAndDynamicModelDoNotAllocate) {
   dyn.drive_motor = DriveMotorSpec::KrakenX60(6.75, 80.0, 40.0, 12.0, 0.0);
   dyn.battery = {12.6, 0.018, 4.0, 6.75, 15.0};
   dyn.Validate();
+  SwerveDynamicModel dyn_coupled = dyn;
+  dyn_coupled.cg_offset_x_m = 0.08;
+  dyn_coupled.cg_offset_y_m = -0.04;
+  dyn_coupled.drive_wheel_inertia_kg_m2 = 0.01;
+  dyn_coupled.battery.internal_resistance_ohm = 0.08;
+  dyn_coupled.Validate();
   BatteryVoltageEstimator voltage_est(dyn.battery, 2.0);
 
   MpccConfig scalar_cfg;
@@ -239,6 +245,8 @@ TEST(NoAllocationTest, SpatialMpccAndDynamicModelDoNotAllocate) {
 
     const ChassisAccel proj =
         dyn.ProjectAccelerationField(yaw, vx, vy, omega, 6.0, 4.0, 2.0, 11.8);
+    const ChassisAccel proj_coupled = dyn_coupled.ProjectAccelerationField(
+        yaw, vx, vy, omega, 100.0, 20.0, 5.0, 0.0);
     const WheelForce2D wf =
         ProjectDiskIntersectStrip(180.0, 90.0, 0.8, 0.6, 150.0, -200.0, 110.0);
     const double v_oc = voltage_est.update(11.4, 75.0, 0.02);
@@ -248,11 +256,14 @@ TEST(NoAllocationTest, SpatialMpccAndDynamicModelDoNotAllocate) {
         dyn.DistributeWrenchBody(120.0, -60.0, 25.0, dist_fx, dist_fy);
     const auto horizon = dyn_ctrl.predicted_horizon();
     sink +=
-        proj.ax_mps2 + wf.fx_n + wf.fy_n + v_oc +
+        proj.ax_mps2 + proj_coupled.ax_mps2 + wf.fx_n + wf.fy_n + v_oc +
         (dist_ok ? dist_fx[0] + dist_fy[0] : 0.0) +
         (horizon.empty() ? 0.0 : horizon[0].wheel_forces[0].fx_n) +
         (dyn.IsAccelerationFeasibleBody(vx, vy, omega, 1.0, 0.5, 0.2) ? 1.0
-                                                                      : 0.0);
+                                                                      : 0.0) +
+        (dyn_coupled.IsAccelerationFeasibleBody(vx, vy, omega, 1.0, 0.5, 0.2)
+             ? 1.0
+             : 0.0);
 
     x += 0.5 * (vx + out_dyn.vx_mps) * 0.02;
     y += 0.5 * (vy + out_dyn.vy_mps) * 0.02;

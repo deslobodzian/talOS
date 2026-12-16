@@ -37,11 +37,21 @@ struct DriveMotorSpec {
                                   double supply_limit_a = 40.0,
                                   double max_voltage_v = 12.0,
                                   double max_wheel_rps = 0.0) noexcept;
+  static DriveMotorSpec KrakenX60Foc(double gear_ratio = 6.75,
+                                     double stator_limit_a = 80.0,
+                                     double supply_limit_a = 40.0,
+                                     double max_voltage_v = 12.0,
+                                     double max_wheel_rps = 0.0) noexcept;
   static DriveMotorSpec KrakenX44(double gear_ratio = 6.75,
                                   double stator_limit_a = 80.0,
                                   double supply_limit_a = 40.0,
                                   double max_voltage_v = 12.0,
                                   double max_wheel_rps = 0.0) noexcept;
+  static DriveMotorSpec KrakenX44Foc(double gear_ratio = 6.75,
+                                     double stator_limit_a = 80.0,
+                                     double supply_limit_a = 40.0,
+                                     double max_voltage_v = 12.0,
+                                     double max_wheel_rps = 0.0) noexcept;
   static DriveMotorSpec Falcon500(double gear_ratio = 6.75,
                                   double stator_limit_a = 80.0,
                                   double supply_limit_a = 40.0,
@@ -174,8 +184,18 @@ struct SwerveDynamicModel {
   // 1.0 for exact 1:1 sim parity).
   double traction_margin{1.0};
   // Center-of-gravity height above ground (m) for quasi-static load transfer.
-  // 0.0 reduces to uniform static load m*g/N.
+  // 0.0 with zero horizontal CG offset reduces to uniform static load m*g/N.
   double cg_height_m{0.0};
+  // Optional horizontal CG offset in robot body frame (+x forward, +y left, m)
+  // passed to QuasiStaticNormalForces. 0.0 centers the CG at the body origin.
+  double cg_offset_x_m{0.0};
+  double cg_offset_y_m{0.0};
+  // Optional reflected drive-wheel + rotor inertia at the wheel shaft (kg*m^2)
+  // per module (J_wheel + gear_ratio^2 * J_rotor). 0.0 disables reflected wheel
+  // rotational inertia coupling for backward compatibility.
+  double drive_wheel_inertia_kg_m2{0.0};
+  // Config-level azimuth steer rate limit (rad/s); preserved for TOML config
+  // compatibility (not applied in instantaneous planar force bounds).
   double max_steer_radps{20.0};
   std::size_t module_count{4};
   std::array<SwerveModuleLayout, kMaxModules> modules{{

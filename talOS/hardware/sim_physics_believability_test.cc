@@ -1257,5 +1257,121 @@ TEST(SimPhysics, NoiseModelDeterministicSeedGyroEncoderAndCanJitter) {
   }
 }
 
+// REQ-DEV-10, REQ-DEV-26, REQ-DEV-53: A 2 deg module steer misalignment at
+// driving speed must produce dt-independent acceleration across dt in
+// [1 ms, 20 ms] (< 2% divergence) without false wheel spinout from 1/h scrub
+// impulses.
+TEST(SimBelievability,
+     MisalignedSwerveModulesAreStepSizeInvariantWithoutFalseSpinout) {
+  constexpr double kGear = 6.75;
+  constexpr double kWheelRadiusM = sim::PhysicsOptions::kDefaultWheelRadiusM;
+  constexpr double kMassKg = 60.0;
+  constexpr double kMoiKgM2 = 6.0;
+  constexpr double kMu = 1.1;
+  constexpr double kStatorLimitA = 55.0;
+  constexpr double kSupplyLimitA = 400.0;
+  constexpr double kMisalignRot = 2.0 / 360.0;
+  constexpr double kWindowS = 0.04;
+
+  auto run_window = [&](uint64_t step_us) {
+    Config cfg;
+    cfg.commissioned = true;
+    cfg.command_timeout_us = kDefaultCommandTimeoutUs;
+    for (std::size_t i = 0; i < kSwerveCornerNames.size(); ++i) {
+      auto drive = TestMotor(static_cast<uint16_t>(2 * i + 1), "drive",
+                             static_cast<int>(2 * i + 1));
+      drive.name = std::string(kSwerveCornerNames[i]) + "_drive";
+      drive.sensor_to_mechanism_ratio = kGear;
+      drive.stator_limit_a = kStatorLimitA;
+      drive.supply_limit_a = kSupplyLimitA;
+      drive.max_voltage = 12.0;
+
+      auto steer = TestMotor(static_cast<uint16_t>(2 * i + 2), "steer",
+                             static_cast<int>(2 * i + 2));
+      steer.name = std::string(kSwerveCornerNames[i]) + "_steer";
+      steer.continuous_wrap = true;
+      steer.slots[0].p = 60.0;
+      steer.slots[0].d = 0.6;
+      steer.stator_limit_a = 80.0;
+      steer.supply_limit_a = 80.0;
+
+      cfg.motors.push_back(drive);
+      cfg.motors.push_back(steer);
+    }
+    cfg.sensors.push_back(PigeonSensor(20, "imu", 30));
+
+    PhysicsRig rig;
+    rig.backend.SetChassisDynamics({.mass_kg = kMassKg,
+                                    .moment_of_inertia_kg_m2 = kMoiKgM2,
+                                    .traction_coefficient = kMu});
+    EXPECT_TRUE(rig.Configure(cfg));
+
+    // Accelerate identically to ~3.0 m/s along +x with wheels aligned at 0 deg.
+    std::array<MotorRequest, kMaxMotors> cmd{};
+    for (std::size_t i = 0; i < 4; ++i) {
+      cmd[2 * i] = Voltage(static_cast<uint16_t>(2 * i + 1), 12.0);
+      cmd[2 * i + 1] = PositionReq(static_cast<uint16_t>(2 * i + 2), 0.0);
+    }
+    EXPECT_TRUE(rig.Apply(cmd));
+    rig.Step(1);
+    for (int step = 0; step < 120 && rig.backend.truth().vx_mps < 3.0; ++step) {
+      rig.Step(1);
+    }
+    EXPECT_GT(rig.backend.truth().vx_mps, 2.9);
+
+    // Introduce symmetric +-2 deg module misalignment (FL/RR +2 deg, FR/RL
+    // -2 deg) so the chassis sustains a genuine ~2 deg lateral slip angle on
+    // every wheel throughout the test window without steering into it, then
+    // hold the azimuths in brake neutral while comparing dt = 1, 5, 20 ms.
+    const std::array<double, 4> toe_rot{kMisalignRot, -kMisalignRot,
+                                        -kMisalignRot, kMisalignRot};
+    for (std::size_t i = 0; i < 4; ++i) {
+      cmd[2 * i + 1] =
+          PositionReq(static_cast<uint16_t>(2 * i + 2), toe_rot[i]);
+    }
+    EXPECT_TRUE(rig.Apply(cmd));
+    rig.Step(30, 1000);  // Identical 30 ms settle into +-2 deg azimuths.
+    for (std::size_t i = 0; i < 4; ++i) {
+      EXPECT_NEAR(rig.state.motors[2 * i + 1].position_rot, toe_rot[i], 3e-4);
+      cmd[2 * i + 1] = {static_cast<uint16_t>(2 * i + 2), Mode::kNeutral, 0,
+                        0.0, 0.0};
+    }
+    EXPECT_TRUE(rig.Apply(cmd));
+
+    const double start_angle_rad = rig.state.motors[1].position_rot * kTauRad;
+    const double start_v_lat =
+        std::abs(-rig.backend.truth().vx_mps * std::sin(start_angle_rad) +
+                 rig.backend.truth().vy_mps * std::cos(start_angle_rad));
+    EXPECT_GT(start_v_lat, 0.08);
+
+    const double vx0 = rig.backend.truth().vx_mps;
+    const int steps = static_cast<int>(
+        std::llround(kWindowS * 1e6 / static_cast<double>(step_us)));
+    rig.Step(steps, step_us);
+    const double ax_avg = (rig.backend.truth().vx_mps - vx0) / kWindowS;
+    const double angle_rad = rig.state.motors[1].position_rot * kTauRad;
+    const double v_long = rig.backend.truth().vx_mps * std::cos(angle_rad) +
+                          rig.backend.truth().vy_mps * std::sin(angle_rad);
+    const double enc_mps =
+        rig.state.motors[0].velocity_rps * kTauRad * kWheelRadiusM;
+    return std::pair{ax_avg, std::abs(enc_mps - v_long)};
+  };
+
+  const auto [ax_1ms, slip_1ms] = run_window(1000);
+  const auto [ax_5ms, slip_5ms] = run_window(5000);
+  const auto [ax_20ms, slip_20ms] = run_window(20000);
+  EXPECT_GT(ax_1ms, 3.0);
+  EXPECT_GT(ax_5ms, 3.0);
+  EXPECT_GT(ax_20ms, 3.0);
+  EXPECT_LT(std::abs(ax_5ms - ax_20ms) / std::max(std::abs(ax_5ms), 1e-6),
+            0.02);
+  EXPECT_LT(std::abs(ax_1ms - ax_20ms) / std::max(std::abs(ax_1ms), 1e-6),
+            0.02);
+  // No false wheel spinout at 2 deg misalignment under 55 A drive.
+  EXPECT_LT(slip_1ms, 1e-3);
+  EXPECT_LT(slip_5ms, 1e-3);
+  EXPECT_LT(slip_20ms, 1e-3);
+}
+
 }  // namespace
 }  // namespace talos::hardware

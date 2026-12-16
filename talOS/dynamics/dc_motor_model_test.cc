@@ -156,5 +156,58 @@ TEST(DcMotorModel,
               0.0, 1e-6);
 }
 
+// REQ-DEV-10, REQ-DEV-53
+TEST(DcMotorModel, QuasiStaticNormalForcesHandlesHorizontalCgOffsetAndLiftoff) {
+  constexpr double kMassKg = 60.0;
+  constexpr double kCgHeightM = 0.25;
+  const double mg = kMassKg * kGravityMps2;
+  const std::array<double, 4> xs{0.30, 0.30, -0.30, -0.30};
+  const std::array<double, 4> ys{0.30, -0.30, 0.30, -0.30};
+  std::array<double, 4> n{};
+
+  // 1. Forward horizontal CG offset (cg_x = +0.10 m) even with cg_height = 0:
+  // front axle carries 2/3 mg (1/3 mg per wheel), rear carries 1/3 mg (1/6 mg).
+  QuasiStaticNormalForces(kMassKg, 0.0, xs.data(), ys.data(), 4, 0.0, 0.0,
+                          n.data(), /*cg_offset_x_m=*/0.10,
+                          /*cg_offset_y_m=*/0.0);
+  EXPECT_NEAR(n[0], mg / 3.0, 1e-9);
+  EXPECT_NEAR(n[1], mg / 3.0, 1e-9);
+  EXPECT_NEAR(n[2], mg / 6.0, 1e-9);
+  EXPECT_NEAR(n[3], mg / 6.0, 1e-9);
+  EXPECT_NEAR(n[0] + n[1] + n[2] + n[3], mg, 1e-9);
+
+  // 2. Combined 2D CG offset + vertical load transfer satisfies exact moment
+  // equilibrium about the CG (cg_x, cg_y, cg_height).
+  constexpr double kCgX = 0.10;
+  constexpr double kCgY = -0.05;
+  constexpr double kAx = 4.0;
+  constexpr double kAy = -3.0;
+  QuasiStaticNormalForces(kMassKg, kCgHeightM, xs.data(), ys.data(), 4, kAx,
+                          kAy, n.data(), kCgX, kCgY);
+  double sum_n = 0.0;
+  double pitch_about_cg = 0.0;
+  double roll_about_cg = 0.0;
+  for (std::size_t i = 0; i < 4; ++i) {
+    EXPECT_GT(n[i], 0.0);
+    sum_n += n[i];
+    pitch_about_cg += (xs[i] - kCgX) * n[i];
+    roll_about_cg += (ys[i] - kCgY) * n[i];
+  }
+  EXPECT_NEAR(sum_n, mg, 1e-6);
+  EXPECT_NEAR(pitch_about_cg, -kMassKg * kCgHeightM * kAx, 1e-6);
+  EXPECT_NEAR(roll_about_cg, -kMassKg * kCgHeightM * kAy, 1e-6);
+
+  // 3. CG offset beyond front axle (+0.40 m > +0.30 m) pins rear wheels to 0
+  // and conserves exact weight mg across front wheels without phantom traction.
+  QuasiStaticNormalForces(kMassKg, 0.0, xs.data(), ys.data(), 4, 0.0, 0.0,
+                          n.data(), /*cg_offset_x_m=*/0.40,
+                          /*cg_offset_y_m=*/0.0);
+  EXPECT_NEAR(n[0], 0.5 * mg, 1e-6);
+  EXPECT_NEAR(n[1], 0.5 * mg, 1e-6);
+  EXPECT_DOUBLE_EQ(n[2], 0.0);
+  EXPECT_DOUBLE_EQ(n[3], 0.0);
+  EXPECT_NEAR(n[0] + n[1] + n[2] + n[3], mg, 1e-6);
+}
+
 }  // namespace
 }  // namespace talos::dynamics

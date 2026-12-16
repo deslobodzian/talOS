@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <numbers>
 #include <string>
+#include <vector>
 
 #include "frc/trajectory/swerve_dynamics.h"
 #include "talOS/hardware/config.h"
@@ -38,6 +39,8 @@ using talos::hardware::SensorKind;
 using talos::hardware::State;
 using talos::hardware::sim::BatteryModel;
 using talos::hardware::sim::ChassisDynamics;
+using talos::hardware::sim::MechanismSpec;
+using talos::hardware::sim::MotorModelFor;
 using talos::hardware::sim::PhysicsSimBackend;
 
 constexpr double kTau = 2.0 * std::numbers::pi;
@@ -483,6 +486,105 @@ TEST(SwerveDynamicsParityTest,
   const double enc_rl = s.motors[4].velocity_rps * kTau * kWheelRadiusM;
   EXPECT_GT(enc_fl, tall.truth().vx_mps * 1.3);
   EXPECT_NEAR(enc_rl, tall.truth().vx_mps, 1e-3);
+}
+
+// REQ-DEV-15, REQ-DEV-26, REQ-DEV-53: Kraken FOC motor constants and reflected
+// drive-wheel inertia (bound MechanismSpec in PhysicsSimBackend vs
+// drive_wheel_inertia_kg_m2 in SwerveDynamicModel) agree across simulation and
+// analytical model within 2%, with zero gripped wheel slip.
+TEST(SwerveDynamicsParity, ReflectedDriveWheelInertiaAndFocParity) {
+  // 1. Direct FOC factory parity with talOS/hardware/sim_models.h
+  // MotorModelFor.
+  {
+    const auto sim_x60 = MotorModelFor(MotorType::kKrakenX60, /*foc=*/true);
+    const auto dyn_x60 = DriveMotorSpec::KrakenX60Foc(kGearRatio);
+    EXPECT_DOUBLE_EQ(dyn_x60.free_speed_rps_at_12v,
+                     sim_x60.free_speed_rps_at_12v);
+    EXPECT_DOUBLE_EQ(dyn_x60.stall_current_a_at_12v,
+                     sim_x60.stall_current_a_at_12v);
+    EXPECT_DOUBLE_EQ(dyn_x60.stall_torque_nm_at_12v,
+                     sim_x60.stall_torque_nm_at_12v);
+    EXPECT_DOUBLE_EQ(dyn_x60.free_current_a_at_12v,
+                     sim_x60.free_current_a_at_12v);
+
+    const auto sim_x44 = MotorModelFor(MotorType::kKrakenX44, /*foc=*/true);
+    const auto dyn_x44 = DriveMotorSpec::KrakenX44Foc(kGearRatio);
+    EXPECT_DOUBLE_EQ(dyn_x44.free_speed_rps_at_12v,
+                     sim_x44.free_speed_rps_at_12v);
+    EXPECT_DOUBLE_EQ(dyn_x44.stall_current_a_at_12v,
+                     sim_x44.stall_current_a_at_12v);
+    EXPECT_DOUBLE_EQ(dyn_x44.stall_torque_nm_at_12v,
+                     sim_x44.stall_torque_nm_at_12v);
+    EXPECT_DOUBLE_EQ(dyn_x44.free_current_a_at_12v,
+                     sim_x44.free_current_a_at_12v);
+  }
+
+  // 2. Coupled reflected drive-wheel inertia parity during 60 A FOC launch.
+  constexpr double kWheelInertiaKgM2 = 0.015;
+  constexpr double kStatorLimitA = 60.0;
+  constexpr uint64_t kStepUs = 5000;
+  constexpr double kStepS = 0.005;
+  Config cfg = MakeParityHardwareConfig();
+  std::vector<MechanismSpec> drive_mechs;
+  for (std::size_t i = 0; i < 4; ++i) {
+    cfg.motors[2 * i].foc = true;
+    cfg.motors[2 * i].stator_limit_a = kStatorLimitA;
+    cfg.motors[2 * i].supply_limit_a = 400.0;
+    drive_mechs.push_back(MechanismSpec{
+        .motor = cfg.motors[2 * i].name.str(),
+        .inertia_kg_m2 = kWheelInertiaKgM2,
+    });
+  }
+
+  auto run_launch = [&](bool with_wheel_inertia) {
+    PhysicsSimBackend backend;
+    backend.SetChassisDynamics({.mass_kg = kMassKg,
+                                .moment_of_inertia_kg_m2 = kMoiKgM2,
+                                .traction_coefficient = 2.0});
+    backend.SetBatteryModel({.nominal_voltage_v = kNominalV,
+                             .internal_resistance_ohm = 0.0,
+                             .base_current_a = kBaseCurrentA,
+                             .brownout_voltage_v = kBrownoutV});
+    if (with_wheel_inertia) {
+      backend.SetMechanisms(drive_mechs);
+    }
+    EXPECT_TRUE(backend.Configure(cfg));
+    State s{};
+    uint64_t now_us = 0;
+    StepBackend(backend, s, now_us, kStepUs, 1);  // dt = 0
+    std::array<MotorRequest, 8> cmd{};
+    for (std::size_t i = 0; i < 4; ++i) {
+      cmd[2 * i] = {static_cast<uint16_t>(2 * i + 1), Mode::kVoltage, 0, 12.0,
+                    0.0};
+      cmd[2 * i + 1] = {static_cast<uint16_t>(2 * i + 2), Mode::kPosition, 0,
+                        0.0, 0.0};
+    }
+    EXPECT_TRUE(backend.Apply(cmd));
+    StepBackend(backend, s, now_us, kStepUs, 6);  // 30 ms launch
+    const double accel = backend.truth().vx_mps / (6.0 * kStepS);
+    const double enc_mps = s.motors[0].velocity_rps * kTau * kWheelRadiusM;
+    EXPECT_NEAR(enc_mps, backend.truth().vx_mps, 1e-4);
+    return accel;
+  };
+
+  const double sim_no_jw = run_launch(/*with_wheel_inertia=*/false);
+  const double sim_with_jw = run_launch(/*with_wheel_inertia=*/true);
+
+  SwerveDynamicModel model = MakeParityDynamicModel();
+  model.traction_coefficient = 2.0;
+  model.drive_motor =
+      DriveMotorSpec::KrakenX60Foc(kGearRatio, kStatorLimitA, 400.0, 12.0, 0.0);
+  model.battery.internal_resistance_ohm = 0.0;
+  model.drive_wheel_inertia_kg_m2 = kWheelInertiaKgM2;
+  model.Validate();
+
+  const ChassisAccel pred =
+      model.ProjectAccelerationField(0.0, 0.0, 0.0, 0.0, 30.0, 0.0, 0.0);
+  EXPECT_NEAR(sim_with_jw, pred.ax_mps2, 0.02 * pred.ax_mps2);
+  const double reflected_mass_kg =
+      4.0 * kWheelInertiaKgM2 / (kWheelRadiusM * kWheelRadiusM);
+  EXPECT_NEAR(sim_with_jw / sim_no_jw, kMassKg / (kMassKg + reflected_mass_kg),
+              0.02);
 }
 
 }  // namespace
