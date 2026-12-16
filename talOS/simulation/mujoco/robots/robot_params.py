@@ -11,11 +11,18 @@ REQ-DEV-41, REQ-DEV-53.
 import math
 
 # Default swerve wheel contact settings (README.md "Contact", REQ-DEV-53).
+# condim=4 enables calibrated torsional scrub on the contact patch so wheels
+# resist zero-cost free-spinning yaw scrub on carpet.
 DEFAULT_WHEEL_FRICTION = 1.1
-DEFAULT_WHEEL_TORSIONAL_FRICTION = 0.005
-DEFAULT_WHEEL_ROLLING_FRICTION = 0.0001
-DEFAULT_WHEEL_CONDIM = 3
+DEFAULT_WHEEL_TORSIONAL_FRICTION_M = 0.005
+DEFAULT_WHEEL_ROLLING_FRICTION_M = 0.0001
+DEFAULT_WHEEL_CONDIM = 4
 WHEEL_CONDIM_OPTIONS = (3, 4, 6)
+
+# Coaxial drive-steer couple ratio limit in CTRE rotor-space units
+# (drive-rotor rotations per module rotation with wheel held, signed),
+# matching frc/kinematics/geometry.h kMaxCoupleRatio.
+MAX_COUPLE_RATIO = 10.0
 
 # Default climber hook settings (REQ-DEV-41, REQ-DEV-53).
 DEFAULT_CLIMBER_HOOK_DEPTH_M = 0.08
@@ -284,16 +291,17 @@ def read_parameters(data):
         torsional = t.number("torsional_friction", minimum=0, optional=True)
         rolling = t.number("rolling_friction", minimum=0, optional=True)
         condim = t.choice_int("condim", WHEEL_CONDIM_OPTIONS, optional=True)
-        couple_ratio = t.number("couple_ratio", optional=True)
+        couple_ratio = t.number("couple_ratio", minimum=-MAX_COUPLE_RATIO,
+                                maximum=MAX_COUPLE_RATIO, optional=True)
         p["swerve"] = {
             "wheel_radius_m": t.number("wheel_radius_m", above=0),
             "wheel_mass_kg": t.number("wheel_mass_kg", above=0),
             "module_mass_kg": t.number("module_mass_kg", above=0),
             "friction": (DEFAULT_WHEEL_FRICTION if friction is None
                          else friction),
-            "torsional_friction": (DEFAULT_WHEEL_TORSIONAL_FRICTION
+            "torsional_friction": (DEFAULT_WHEEL_TORSIONAL_FRICTION_M
                                    if torsional is None else torsional),
-            "rolling_friction": (DEFAULT_WHEEL_ROLLING_FRICTION
+            "rolling_friction": (DEFAULT_WHEEL_ROLLING_FRICTION_M
                                  if rolling is None else rolling),
             "condim": (DEFAULT_WHEEL_CONDIM if condim is None else condim),
             "couple_ratio": 0.0 if couple_ratio is None else couple_ratio,

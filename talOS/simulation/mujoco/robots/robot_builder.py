@@ -9,19 +9,41 @@ import math
 import xml.etree.ElementTree as ET
 
 if __package__:
+    from . import robot_geometry as _geom
     from .robot_params import ParameterError, _comment_safe
 else:
+    import robot_geometry as _geom
     from robot_params import ParameterError, _comment_safe
+
+# Re-exported for generate_robot.py compatibility.
+_Solid = _geom._Solid
+_IDENTITY = _geom.IDENTITY
+_rx = _geom.rx
+_ry = _geom.ry
+_matmul = _geom.matmul
+_num = _geom.fmt_num
+_pos_num = _geom.fmt_pos_num
+_nonneg_num = _geom.fmt_nonneg_num
+_nonzero_num = _geom.fmt_nonzero_num
+_nums = _geom.fmt_nums
+_satisfies_triangle_inequality = _geom.satisfies_triangle_inequality
+_rotor_armature = _geom.rotor_armature
+_slide_armature = _geom.slide_armature
+_axis_sign = _geom.axis_sign
 
 # Contact settings, fixed for every generated model (README.md "Contact").
 # Default robot geom: the collision contract bits (../README.md).
+# Explicit margin="0" gap="0" ensures contacts occur on true geometric surfaces
+# with zero artificial force cushion; physical collision geoms remain in group 0
+# so rangefinder beam breaks and MujocoPlant::BuildRayIndex (groups 0..2) see
+# them, while sites live in group 4.
 _ROBOT_CONTYPE = "4"
 _ROBOT_CONAFFINITY = "21"
 _DEFAULT_FRICTION = "0.6 0.005 0.0001"
 _BUMPER_FRICTION = "0.8 0.005 0.0001"
 _WHEEL_CONTACT = {
     "friction": "1.1 0.005 0.0001",
-    "condim": "3",
+    "condim": "4",
     "solref": "0.02 1",
     "solimp": "0.9 0.95 0.001",
     "priority": "1",
@@ -35,133 +57,28 @@ _ROLLER_CONTACT = {
 }
 _BELT_SOLREF = "0.01 1"
 
-# Fixed shapes: plate thickness, the hood's segment count, how far the exit
-# check looks.
+# Belted passive roller joint regularization: physically realistic belt/pulley
+# reflected armature and bearing viscous damping integrated implicitly by
+# implicitfast, eliminating CG solver rest-velocity jitter on light followers.
+_BELTED_ROLLER_ARMATURE_KG_M2 = 1.0e-3
+_BELTED_ROLLER_DAMPING_NM_S_PER_RAD = 1.0e-3
+
+# Coaxial swerve module housing inertia model (solid cylinder above wheel axle).
+_STEER_MODULE_RADIUS_SCALE = 1.25
+_STEER_MODULE_HEIGHT_SCALE = 2.0
+_STEER_MODULE_COM_Z_SCALE = 1.0
+
+# Fixed shapes: plate thickness, default chassis box top height, the hood's
+# segment count, how far the exit check looks.
 _PLATE_M = 0.01
+_DEFAULT_CHASSIS_TOP_M = 0.30
 _FENCE_GAP_M = 0.03
 _HOOD_SEGMENTS = 8
 _EXIT_CHECK_M = 0.3
 _EXIT_CHECK_STEP_M = 0.005
-_TOLERANCE_M = 1e-6
-_ZERO_SNAP_THRESHOLD = 1e-12
-
-# -- geometry -----------------------------------------------------------------
-
-_IDENTITY = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
-
-
-def _rx(a):
-    c, s = math.cos(a), math.sin(a)
-    return ((1.0, 0.0, 0.0), (0.0, c, -s), (0.0, s, c))
-
-
-def _ry(a):
-    c, s = math.cos(a), math.sin(a)
-    return ((c, 0.0, s), (0.0, 1.0, 0.0), (-s, 0.0, c))
-
-
-def _matmul(a, b):
-    return tuple(tuple(sum(a[i][k] * b[k][j] for k in range(3))
-                       for j in range(3)) for i in range(3))
-
-
-class _Solid:
-    """A collision geom in the root body's frame at the reference pose."""
-
-    def __init__(self, name, kind, centre, rotation, size):
-        self.name = name
-        self.kind = kind
-        self.centre = centre
-        self.rotation = rotation
-        self.size = size
-
-    def distance(self, point):
-        """Signed distance from `point` to the surface; negative inside."""
-        d = [point[i] - self.centre[i] for i in range(3)]
-        r = self.rotation
-        q = [sum(r[k][i] * d[k] for k in range(3)) for i in range(3)]
-        if self.kind == "sphere":
-            return math.hypot(*q) - self.size[0]
-        if self.kind == "box":
-            gaps = [abs(q[i]) - self.size[i] for i in range(3)]
-        else:  # cylinder along its local z
-            gaps = [math.hypot(q[0], q[1]) - self.size[0],
-                    abs(q[2]) - self.size[1]]
-        outside = math.sqrt(sum(max(g, 0.0) ** 2 for g in gaps))
-        return outside + min(max(gaps), 0.0)
-
-
-def _num(x, key="model"):
-    if not math.isfinite(x):
-        raise ParameterError(key, "produces a non-finite number")
-    if abs(x) < _ZERO_SNAP_THRESHOLD:
-        x = 0.0
-    return "%.6g" % x
-
-
-def _pos_num(x, key):
-    """Formats a strictly positive finite value without snapping tiny
-    positives (< 1e-12) to zero."""
-    if not (math.isfinite(x) and x > 0.0):
-        raise ParameterError(key, "produces a non-positive or non-finite value")
-    return "%.6g" % x
-
-
-def _nonneg_num(x, key):
-    """Formats a non-negative finite value without snapping tiny positives
-    (< 1e-12) to zero, and formats -0.0 as 0."""
-    if not (math.isfinite(x) and x >= 0.0):
-        raise ParameterError(key, "produces a negative or non-finite value")
-    if x == 0.0:
-        return "0"
-    return "%.6g" % x
-
-
-def _satisfies_triangle_inequality(ix, iy, iz):
-    """Rigid-body principal inertia triangle inequalities."""
-    return ix + iy >= iz and iy + iz >= ix and iz + ix >= iy
-
-
-def _nonzero_num(x, key):
-    """Formats a non-zero finite value without snapping tiny values to zero."""
-    if not (math.isfinite(x) and x != 0.0):
-        raise ParameterError(key, "produces a zero or non-finite value")
-    return "%.6g" % x
-
-
-def _nums(*values, key="model"):
-    return " ".join(_num(v, key) for v in values)
-
-
-def _rotor_armature(motor_p, key):
-    try:
-        armature = motor_p["gear"] ** 2 * motor_p["rotor_inertia_kg_m2"]
-    except OverflowError as err:
-        raise ParameterError(key, "rotor armature overflows") from err
-    if not (math.isfinite(armature) and armature > 0.0):
-        raise ParameterError(key, "rotor armature is not positive and finite")
-    return armature
-
-
-def _slide_armature(motor_p, spool_radius_m, key):
-    """Reflected rotor inertia in linear joint space: (G / r_spool)^2 * J_r."""
-    try:
-        ratio = motor_p["gear"] / spool_radius_m
-        armature = ratio ** 2 * motor_p["rotor_inertia_kg_m2"]
-    except OverflowError as err:
-        raise ParameterError(key, "climber rotor armature overflows") from err
-    if not (math.isfinite(armature) and armature > 0.0):
-        raise ParameterError(
-            key, "climber rotor armature is not positive and finite")
-    return armature
-
-
-def _axis_sign(centre, contact, travel):
-    """+1 or -1: the sign of a rotation about +y that moves a roller's
-    surface at `contact` along `travel` (x-z pairs)."""
-    rx, rz = contact[0] - centre[0], contact[1] - centre[1]
-    # omega = (0, s, 0); v = omega x r = (s*rz, 0, -s*rx).
-    return 1 if rz * travel[0] - rx * travel[1] > 0 else -1
+_TOLERANCE_M = _geom.TOLERANCE_M
+_SITE_GROUP = "4"
+_VISUAL_GROUP = "2"
 
 
 # -- the model ----------------------------------------------------------------
@@ -176,7 +93,7 @@ class _Builder:
         self.diameter = 2 * self.radius
         self.names = {}
         self.solids = []
-        self.moving = []    # (solid, the part's key, body) of moving parts
+        self.moving = []    # (solid, part_key, body, motion) of moving parts
         self.hopper_volume = None
         self.hopper_floor = None  # (gate_x, gate_z, tan_slope)
         self.moving_mass = 0.0
@@ -191,7 +108,7 @@ class _Builder:
         default = ET.SubElement(self.root, "default")
         ET.SubElement(default, "geom", contype=_ROBOT_CONTYPE,
                       conaffinity=_ROBOT_CONAFFINITY, condim="3",
-                      friction=_DEFAULT_FRICTION)
+                      friction=_DEFAULT_FRICTION, margin="0", gap="0")
         self.world = ET.SubElement(self.root, "worldbody")
         self.contact = ET.SubElement(self.root, "contact")
         self.equality = ET.SubElement(self.root, "equality")
@@ -226,14 +143,16 @@ class _Builder:
             ET.SubElement(self.contact, "exclude", body1="chassis", body2=name)
         return ET.SubElement(parent, "body", name=name, pos=_nums(*pos, key=key))
 
-    def hinge(self, body, name, key, axis, armature=0.0):
+    def hinge(self, body, name, key, axis, armature=0.0, damping=0.0):
         self.claim("joint", name, key)
         attributes = {"name": name, "type": "hinge", "axis": _nums(*axis, key=key)}
         if armature:
             attributes["armature"] = _pos_num(armature, key)
+        if damping:
+            attributes["damping"] = _pos_num(damping, key)
         ET.SubElement(body, "joint", attributes)
 
-    def slide(self, body, name, key, axis, upper_m, armature=0.0):
+    def slide(self, body, name, key, axis, upper_m, armature=0.0, damping=0.0):
         self.claim("joint", name, key)
         attributes = {
             "name": name,
@@ -244,13 +163,16 @@ class _Builder:
         }
         if armature:
             attributes["armature"] = _pos_num(armature, key)
+        if damping:
+            attributes["damping"] = _pos_num(damping, key)
         ET.SubElement(body, "joint", attributes)
 
     def geom(self, body, name, key, kind, centre, size, rotation=_IDENTITY,
-             body_pos=(0.0, 0.0, 0.0), part=None, **extra):
-        """A collision geom at `centre` in `body`'s frame (`body_pos` in the
-        root's, bodies being unrotated at the reference pose). `part` names
-        the parameter of a moving part, for the overlap check."""
+             body_pos=(0.0, 0.0, 0.0), part=None, motion=None, **extra):
+        """A collision (or visual) geom at `centre` in `body`'s frame
+        (`body_pos` in the root's, bodies being unrotated at the reference
+        pose). `part` names the parameter of a moving part, for the swept-ROM
+        overlap check."""
         self.claim("geom", name, key)
         attributes = {"name": name, "type": kind}
         if any(centre):
@@ -260,13 +182,22 @@ class _Builder:
             attributes["xyaxes"] = _nums(
                 rotation[0][0], rotation[1][0], rotation[2][0],
                 rotation[0][1], rotation[1][1], rotation[2][1], key=key)
+        is_visual = (extra.get("contype") == "0" and
+                     extra.get("conaffinity") == "0")
+        if is_visual:
+            # Visual-only geoms must never contribute phantom mass via MuJoCo's
+            # default density=1000 kg/m^3.
+            extra.setdefault("density", "0")
+            extra.setdefault("mass", "0")
+            extra.setdefault("group", _VISUAL_GROUP)
         attributes.update(extra)
         ET.SubElement(body, "geom", attributes)
-        root_centre = tuple(body_pos[i] + centre[i] for i in range(3))
-        solid = _Solid(name, kind, root_centre, rotation, size)
-        self.solids.append(solid)
-        if part is not None:
-            self.moving.append((solid, part, body))
+        if not is_visual:
+            root_centre = tuple(body_pos[i] + centre[i] for i in range(3))
+            solid = _Solid(name, kind, root_centre, rotation, size)
+            self.solids.append(solid)
+            if part is not None:
+                self.moving.append((solid, part, body, motion))
 
     def box(self, name, key, centre, half, rotation=_IDENTITY, **extra):
         self.geom(self.chassis, name, key, "box", centre, half, rotation,
@@ -301,7 +232,9 @@ class _Builder:
             self.actuated[motor] = joint
         else:
             joint = name + "_joint"
-            self.hinge(body, joint, key, (0, sign, 0))
+            self.hinge(body, joint, key, (0, sign, 0),
+                       armature=_BELTED_ROLLER_ARMATURE_KG_M2,
+                       damping=_BELTED_ROLLER_DAMPING_NM_S_PER_RAD)
             ET.SubElement(self.equality, "joint", joint1=joint, joint2=driver,
                           polycoef=f"0 {_nonzero_num(ratio, key)} 0 0 0",
                           solref=_BELT_SOLREF)
@@ -409,10 +342,19 @@ class _Builder:
         self.hinge(steer, steer_joint, key + ".steer_motor",
                    (0, 0, 1),
                    _rotor_armature(steer_p, f"motors.{m['steer_motor']}"))
-        ET.SubElement(steer, "inertial", pos="0 0 0.05",
-                      mass=_pos_num(s["module_mass_kg"],
-                                    "swerve.module_mass_kg"),
-                      diaginertia="0.004 0.004 0.004")
+        mod_mass = s["module_mass_kg"]
+        mod_r = _STEER_MODULE_RADIUS_SCALE * r
+        mod_h = _STEER_MODULE_HEIGHT_SCALE * r
+        mod_z = _STEER_MODULE_COM_Z_SCALE * r
+        mod_ixy = mod_mass * (3.0 * mod_r ** 2 + mod_h ** 2) / 12.0
+        mod_izz = 0.5 * mod_mass * mod_r ** 2
+        mod_diag = (mod_ixy, mod_ixy, mod_izz)
+        ET.SubElement(
+            steer, "inertial",
+            pos=_nums(0.0, 0.0, mod_z, key="swerve.wheel_radius_m"),
+            mass=_pos_num(mod_mass, "swerve.module_mass_kg"),
+            diaginertia=" ".join(
+                _pos_num(v, "swerve.module_mass_kg") for v in mod_diag))
         wheel = self.body(steer, m["name"] + "_wheel", key + ".name",
                           (0.0, 0.0, 0.0))
         self.hinge(wheel, drive_joint, key + ".drive_motor",
@@ -427,18 +369,25 @@ class _Builder:
             "friction": wheel_friction,
             "condim": str(s["condim"]),
         }
+        steer_motion = ("steer_z", (m["x_m"], m["y_m"]))
         self.geom(wheel, m["name"] + "_wheel_geom", key + ".name", "sphere",
                   (0.0, 0.0, 0.0), (r,), body_pos=pos, part=key,
+                  motion=steer_motion,
                   mass=_pos_num(s["wheel_mass_kg"], "swerve.wheel_mass_kg"),
                   **wheel_contact)
         self._add_child_inertia(
-            s["module_mass_kg"], (m["x_m"], m["y_m"], r + 0.05),
-            (0.004, 0.004, 0.004))
+            mod_mass, (m["x_m"], m["y_m"], r + mod_z), mod_diag)
         wheel_inertia = 0.4 * s["wheel_mass_kg"] * r ** 2
         self._add_child_inertia(
             s["wheel_mass_kg"], pos,
             (wheel_inertia, wheel_inertia, wheel_inertia))
         if couple_ratio != 0.0:
+            # CTRE rotor-space couple_ratio (drive-rotor rotations per module
+            # rotation with wheel held, signed; frc/kinematics/geometry.h):
+            # mechanism tendon L = q_drive + (couple_ratio / G_drive) * q_steer
+            # so rotor = G_drive * q_drive + couple_ratio * q_steer and
+            # WheelFromDrive(drive, steer, couple_ratio / G_drive) == q_drive.
+            steer_coef = couple_ratio / drive_p["gear"]
             tendon_name = self.claim(
                 "tendon", m["name"] + "_drive_coupled", key + ".name")
             fixed = ET.SubElement(
@@ -448,7 +397,7 @@ class _Builder:
             ET.SubElement(fixed, "joint", joint=drive_joint, coef="1")
             ET.SubElement(
                 fixed, "joint", joint=steer_joint,
-                coef=_nonzero_num(-couple_ratio, "swerve.couple_ratio"))
+                coef=_nonzero_num(steer_coef, "swerve.couple_ratio"))
             self.motor(m["drive_motor"], tendon=tendon_name)
         else:
             self.motor(m["drive_motor"], drive_joint)
@@ -744,19 +693,20 @@ class _Builder:
         self._add_child_inertia(mass, (x, y, z - mast_h / 2.0), diag)
 
         dir_sign = 1.0 if cl["hook_direction"] == "front" else -1.0
+        climber_motion = ("slide", (0, 0, 1), cl["stroke_m"])
         self.geom(body, "climber_mast", "climber", "box",
                   (0.0, 0.0, -mast_h / 2.0), (t / 2.0, w / 2.0, mast_h / 2.0),
-                  body_pos=pos, part="climber")
+                  body_pos=pos, part="climber", motion=climber_motion)
         self.geom(body, "climber_hook_lip", "climber", "box",
                   (dir_sign * d / 2.0, 0.0, t / 2.0),
                   ((t + d) / 2.0, w / 2.0, t / 2.0),
-                  body_pos=pos, part="climber")
+                  body_pos=pos, part="climber", motion=climber_motion)
         if d > t:
             tip_h = min(t, mast_h / 2.0)
             self.geom(body, "climber_hook_tip", "climber", "box",
                       (dir_sign * d, 0.0, -tip_h / 2.0),
                       (t / 2.0, w / 2.0, tip_h / 2.0),
-                      body_pos=pos, part="climber")
+                      body_pos=pos, part="climber", motion=climber_motion)
         self.motor(motor, joint, gear=gear_s)
 
     def beam(self, beam):
@@ -770,10 +720,24 @@ class _Builder:
                       pos=_nums(*beam["position_m"], key=key + ".position_m"),
                       zaxis=_nums(*(v / norm for v in scaled),
                                   key=key + ".direction"),
-                      size="0.01", rgba="1 0 0 1")
+                      size="0.01", rgba="1 0 0 1", group=_SITE_GROUP)
         ET.SubElement(self.sensors, "rangefinder", name=beam["name"],
                       site=beam["name"],
                       cutoff=_pos_num(beam["cutoff_m"], key + ".cutoff_m"))
+
+    def _chassis_top_m(self):
+        """Top height of static chassis structure above the carpet."""
+        p = self.p
+        tops = [
+            _DEFAULT_CHASSIS_TOP_M,
+            p["frame"]["belly_clearance_m"] + p["frame"]["rail_height_m"],
+            p["bumpers"]["bottom_m"] + p["bumpers"]["height_m"],
+        ]
+        if "hopper" in p:
+            tops.append(p["hopper"]["wall_top_m"])
+        if self.intake_top is not None:
+            tops.append(self.intake_top[1])
+        return max(tops)
 
     def chassis_inertia(self, a, b):
         p = self.p
@@ -784,24 +748,31 @@ class _Builder:
             raise ParameterError(
                 "robot.mass_kg", f"is not above the parts' "
                 f"{self.moving_mass:g} kg; the chassis takes what they leave")
-        # A uniform box over the bumpers' outline, from the belly to 0.3 m.
+        # Reference uniform box over the bumpers' outline from the belly to the
+        # chassis superstructure top; default COM height stays at the nominal
+        # mid-height (belly_clearance_m + 0.30) / 2 when cg_height_m is omitted.
         t = p["bumpers"]["thickness_m"]
-        h0, h1 = p["frame"]["belly_clearance_m"], 0.30
+        h0 = p["frame"]["belly_clearance_m"]
+        h1 = self._chassis_top_m()
         lx, ly, lz = 2 * a + 2 * t, 2 * b + 2 * t, h1 - h0
         cg_h = robot["cg_height_m"]
         cg_x = robot["cg_offset_x_m"]
         cg_y = robot["cg_offset_y_m"]
         moi = robot["moment_of_inertia_kg_m2"]
         has_cg = cg_h is not None or cg_x is not None or cg_y is not None
-        default_cz = (h0 + h1) / 2
+        default_cz = (h0 + _DEFAULT_CHASSIS_TOP_M) / 2
 
         try:
-            ix = mass * (ly ** 2 + lz ** 2) / 12
-            iy = mass * (lx ** 2 + lz ** 2) / 12
-            iz = mass * (lx ** 2 + ly ** 2) / 12
+            mx0 = mass * lx ** 2 / 12.0
+            my0 = mass * ly ** 2 / 12.0
+            mz0 = mass * lz ** 2 / 12.0
+            ix0 = my0 + mz0
+            iy0 = mx0 + mz0
+            iz0 = mx0 + my0
         except OverflowError as err:
             raise ParameterError("robot.mass_kg",
                                  "chassis inertia overflows") from err
+        ix, iy, iz = ix0, iy0, iz0
 
         if not has_cg and moi is None:
             cx, cy, cz = 0.0, 0.0, default_cz
@@ -874,6 +845,18 @@ class _Builder:
                         moi_key, f"leaves non-positive residual chassis yaw "
                         f"inertia ({iz:g} kg*m^2; moving parts and CG offset "
                         f"contribute {other_iz:g} kg*m^2)")
+                # Validate against the reference chassis bounding envelope
+                # before scaling planar second moments so physically impossible
+                # yaw MOI values fail closed.
+                if not _satisfies_triangle_inequality(ix0, iy0, iz):
+                    raise ParameterError(
+                        moi_key,
+                        f"chassis diaginertia ({_pos_num(ix0, moi_key)}, "
+                        f"{_pos_num(iy0, moi_key)}, {_pos_num(iz, moi_key)}) "
+                        "violates the rigid-body triangle inequality")
+                scale_xy = iz / iz0
+                ix = scale_xy * my0 + mz0
+                iy = scale_xy * mx0 + mz0
             else:
                 moi_key = "robot.mass_kg"
 
@@ -901,39 +884,9 @@ class _Builder:
                    default=(math.inf, ""))
 
     def check_overlaps(self):
-        """Two moving parts on different bodies may not overlap: MuJoCo
-        would push them apart (or, excluded from each other, let them pass
-        through) from the first step."""
-        for i, (b, part_b, body_b) in enumerate(self.moving):
-            for a, part_a, body_a in self.moving[:i]:
-                if body_a is body_b:
-                    continue
-                if b.kind == "sphere":
-                    gap = a.distance(b.centre) - b.size[0]
-                elif a.kind == "sphere":
-                    gap = b.distance(a.centre) - a.size[0]
-                elif a.kind == "box" and b.kind == "box":
-                    gap = max(abs(a.centre[k] - b.centre[k]) -
-                              a.size[k] - b.size[k] for k in range(3))
-                elif a.kind == "box" or b.kind == "box":
-                    box, cyl = (a, b) if a.kind == "box" else (b, a)
-                    apart_y = (abs(box.centre[1] - cyl.centre[1]) -
-                               box.size[1] - cyl.size[1])
-                    dx = abs(cyl.centre[0] - box.centre[0]) - box.size[0]
-                    dz = abs(cyl.centre[2] - box.centre[2]) - box.size[2]
-                    xz_gap = (math.hypot(max(dx, 0.0), max(dz, 0.0))
-                              if dx > 0.0 or dz > 0.0 else max(dx, dz)) - (
-                                  cyl.size[0])
-                    gap = max(apart_y, xz_gap)
-                else:  # two cylinders along y
-                    apart_y = (abs(a.centre[1] - b.centre[1]) -
-                               a.size[1] - b.size[1])
-                    gap = max(math.hypot(a.centre[0] - b.centre[0],
-                                         a.centre[2] - b.centre[2]) -
-                              a.size[0] - b.size[0], apart_y)
-                if gap < -_TOLERANCE_M:
-                    raise ParameterError(part_b, f"geom '{b.name}' overlaps "
-                                         f"'{a.name}' of {part_a}")
+        """Two moving parts on different bodies may not overlap across their
+        full joint range of motion (360 deg steer, climber slide stroke)."""
+        _geom.check_moving_overlaps(self.moving)
 
     def check_exit(self):
         if "flywheel" not in self.p:

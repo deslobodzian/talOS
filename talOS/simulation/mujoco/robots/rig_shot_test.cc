@@ -284,34 +284,70 @@ TEST(RigShot, LaunchesAtTheShootersSpeedAndFliesUnderGravityAlone) {
     if (match.shots_count() > shots) {
       shots = match.shots_count();
       if (flights.size() < kChecked) {
-        // The launched piece: the free body whose centre is at the exit.
+        const double* exit_pos =
+            d->site_xpos + static_cast<std::ptrdiff_t>(3) * exit;
+        constexpr double kUsToS = 1e-6;
+        const int substeps_per_tick = std::max(
+            1, static_cast<int>(
+                   std::lround(static_cast<double>(kTickUs) * kUsToS / h)));
+        // The launched piece: a free body placed at `exit` on one of this
+        // tick's substeps (age r in [0, substeps_per_tick - 1] substeps ago).
+        // Inverting r steps of symplectic Euler under gravity -kGravityMPerS2:
+        //   v0 = v + (0, 0, r * g * h)
+        //   p0 = p - r * h * v - (0, 0, 0.5 * r * (r - 1) * g * h^2)
         Flight flight;
+        int launch_age = -1;
         for (int j = 0; j < m->njnt; ++j) {
+          if (m->jnt_type[j] != mjJNT_FREE) continue;
           const double* p = d->qpos + m->jnt_qposadr[j];
-          if (m->jnt_type[j] == mjJNT_FREE &&
-              mju_dist3(p, d->site_xpos +
-                               static_cast<std::ptrdiff_t>(3) * exit) < 1e-6) {
-            flight.joint = j;
-            flight.body = m->jnt_bodyid[j];
+          const double* v = d->qvel + m->jnt_dofadr[j];
+          for (int age = 0; age < substeps_per_tick; ++age) {
+            const double r = static_cast<double>(age);
+            const double back_p[3] = {
+                p[0] - r * h * v[0],
+                p[1] - r * h * v[1],
+                p[2] - r * h * v[2] -
+                    0.5 * r * (r - 1.0) * kGravityMPerS2 * h * h,
+            };
+            if (mju_dist3(back_p, exit_pos) < 1e-6) {
+              flight.joint = j;
+              flight.body = m->jnt_bodyid[j];
+              launch_age = age;
+              break;
+            }
           }
         }
         EXPECT_GE(flight.joint, 0) << "launch " << shots << " at tick " << i;
         if (flight.joint >= 0) {
-          const double* p = d->qpos + m->jnt_qposadr[flight.joint];
           const double* v = d->qvel + m->jnt_dofadr[flight.joint];
-          std::copy(p, p + 3, flight.p0.begin());
-          std::copy(v, v + 3, flight.v0.begin());
-          flight.launched_s = d->time;
+          const double r = static_cast<double>(launch_age);
+          std::copy(exit_pos, exit_pos + 3, flight.p0.begin());
+          flight.v0 = {v[0], v[1], v[2] + r * kGravityMPerS2 * h};
+          flight.launched_s = d->time - r * h;
           flight.flying = true;
           const double* axis =
               d->site_xmat + static_cast<std::ptrdiff_t>(9) * exit;
-          const double speed = mju_norm3(v);
+          const double speed = mju_norm3(flight.v0.data());
           const double w = d->qvel[flywheel_dof];
-          EXPECT_GT((v[0] * axis[0] + v[1] * axis[3] + v[2] * axis[6]) / speed,
+          EXPECT_GT((flight.v0[0] * axis[0] + flight.v0[1] * axis[3] +
+                     flight.v0[2] * axis[6]) /
+                        speed,
                     1 - 1e-9)
               << "launch " << shots << " leaves off the exit's axis";
-          EXPECT_NEAR(speed, kEfficiency * kContactRadiusM * w, 1e-9 * speed)
-              << "launch " << shots;
+          if (launch_age == 0) {
+            EXPECT_NEAR(speed, kEfficiency * kContactRadiusM * w, 1e-9 * speed)
+                << "launch " << shots;
+          } else {
+            // Launch occurred `launch_age` substeps earlier in this tick, so
+            // the flywheel velocity loop has begun recovering toward setpoint.
+            constexpr double kMinRecoveryRatio = 0.9;
+            constexpr double kUpperMargin = 1.0 + 1e-6;
+            EXPECT_LE(speed, kEfficiency * kContactRadiusM * w * kUpperMargin)
+                << "launch " << shots;
+            EXPECT_GT(speed,
+                      kMinRecoveryRatio * kEfficiency * kContactRadiusM * w)
+                << "launch " << shots;
+          }
           std::cout << "launch " << shots << ": " << speed << " m/s, flywheel "
                     << flywheel_before << " rad/s the tick before, " << w
                     << " after; speed / (r_c w before) "

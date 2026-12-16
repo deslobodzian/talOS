@@ -15,6 +15,7 @@ py_library(
     name = "generate_robot_lib",
     srcs = [
         "robot_builder.py",
+        "robot_geometry.py",
         "robot_params.py",
     ],
     visibility = ["//visibility:public"],
@@ -120,16 +121,30 @@ genrule(
     tools = [":generate_robot"],
 )
 
+genrule(
+    name = "coupled_swerve_robot_xml",
+    srcs = ["examples/swerve_robot.toml"],
+    outs = ["coupled_swerve_robot.xml"],
+    cmd = (
+        "sed 's/^module_mass_kg = 1.5.*/&\\ncouple_ratio = 3.571/' " +
+        "$(location examples/swerve_robot.toml) > $(RULEDIR)/coupled_swerve_robot.toml && " +
+        "$(location :generate_robot) --parameters $(RULEDIR)/coupled_swerve_robot.toml --out $@"
+    ),
+    tools = [":generate_robot"],
+)
+
 # REQ-DEV-41, REQ-DEV-53, REQ-DEV-54: each example model assembles on the flat
 # carpet and the test arena, binds every motor its parameters name, gives each
 # motor's joint the inertia worked by hand from its parameters (its parts about
 # the axis plus gear² × rotor inertia), carries a scripted-shooter contract the
 # shooter accepts, launches clear of itself, steers a swerve module
-# counter-clockwise on a positive steer motor, closes each beam on a piece in
-# its path, rests still with its beams open and only its wheels on the carpet,
-# holds a piece in the pocket for 0.5 s while the feeder spins, feeds every
-# preload to its inlet, telescopes a parametric [climber] slide joint up to its
-# stroke limit and back down, and ignores robot child bodies in vision rays.
+# counter-clockwise on a positive steer motor, matches CTRE coaxial
+# couple_ratio sign & units (WheelFromDrive wheel travel < 1 mm when steering
+# +0.25 rot on carpet), closes each beam on a piece in its path, rests still
+# with its beams open and only its wheels on the carpet, holds a piece in the
+# pocket for 0.5 s while the feeder spins, feeds every preload to its inlet,
+# telescopes a parametric [climber] slide joint up to its stroke limit and back
+# down, and ignores robot child bodies in vision rays.
 cc_test(
     name = "robot_model_test",
     size = "small",
@@ -138,10 +153,12 @@ cc_test(
         "examples/shooter_rig.xml",
         "examples/swerve_robot.xml",
         ":climber_robot_xml",
+        ":coupled_swerve_robot_xml",
         "//talOS/simulation/mujoco/arena:arena.xml",
     ],
     env = {
         "CLIMBER_ROBOT_XML": "$(rlocationpath :climber_robot_xml)",
+        "COUPLED_SWERVE_ROBOT_XML": "$(rlocationpath :coupled_swerve_robot_xml)",
         "FIELD_XML": "$(rlocationpath //talOS/simulation/mujoco/arena:arena.xml)",
         "SHOOTER_RIG_XML": "$(rlocationpath examples/shooter_rig.xml)",
         "SWERVE_ROBOT_XML": "$(rlocationpath examples/swerve_robot.xml)",

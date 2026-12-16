@@ -49,6 +49,7 @@ else:
             "talOS.simulation.mujoco",
             "talOS.simulation.mujoco.robots",
             "talOS.simulation.mujoco.robots.robot_builder",
+            "talOS.simulation.mujoco.robots.robot_geometry",
             "talOS.simulation.mujoco.robots.robot_params",
         ):
             raise

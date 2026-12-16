@@ -83,6 +83,22 @@ py_test(
     ],
 )
 
+# Deterministic FRC sim2real perturbation tiers and paired CRN exact McNemar
+# scorecard (REQ-DEV-53, REQ-SAFE-31). Pure Python stdlib, zero @mujoco dep.
+py_library(
+    name = "gauntlet",
+    srcs = ["gauntlet.py"],
+    visibility = ["//visibility:public"],
+)
+
+py_test(
+    name = "gauntlet_test",
+    size = "small",
+    srcs = ["gauntlet_test.py"],
+    legacy_create_init = False,
+    deps = [":gauntlet"],
+)
+
 # Generic Python simulation harness utilities (REQ-DEV-05, REQ-RT-07):
 # runfile/workspace resolution, bazel-bin staging, macOS realtime checks,
 # log_dump JSONL decoding, v7/v8 .tlog walking, POSIX SHM cleanup, dense

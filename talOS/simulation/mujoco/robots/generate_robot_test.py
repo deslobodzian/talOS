@@ -573,6 +573,10 @@ class PhysicsParametersTest(unittest.TestCase):
              "swerve.couple_ratio"),
             ("bool couple_ratio", _set(["swerve", "couple_ratio"], False),
              "swerve.couple_ratio"),
+            ("couple_ratio above +10",
+             _set(["swerve", "couple_ratio"], 10.1), "swerve.couple_ratio"),
+            ("couple_ratio below -10",
+             _set(["swerve", "couple_ratio"], -10.1), "swerve.couple_ratio"),
         ]
         for what, edit, key in cases:
             with self.subTest(what):
@@ -584,8 +588,9 @@ class PhysicsParametersTest(unittest.TestCase):
                 self.assertEqual(err.exception.key, key, str(err.exception))
 
     # REQ-DEV-53: couple_ratio == 0 keeps joint-backed XML byte-identical,
-    # while couple_ratio != 0 emits <tendon><fixed> coupling drive (+1) and
-    # steer (-couple_ratio) with tendon-backed drive actuators.
+    # while CTRE rotor-space couple_ratio != 0 emits <tendon><fixed> coupling
+    # drive (+1) and steer (+couple_ratio / drive_gear) with tendon-backed
+    # drive actuators.
     def test_swerve_couple_ratio_emits_tendon_and_preserves_zero_default(self):
         with open(os.path.join(EXAMPLES, "swerve_robot.xml"),
                   encoding="utf-8") as f:
@@ -597,7 +602,14 @@ class PhysicsParametersTest(unittest.TestCase):
                 text = generate_robot.generate(params, "swerve_robot.toml")
                 self.assertEqual(text, checked_in)
 
-        for ratio, exp_steer_coef in ((0.529, "-0.529"), (-0.529, "0.529")):
+        # swerve_robot drive gear = 6.75; CTRE MK4i couple_ratio = 3.571 gives
+        # steer tendon coefficient +3.571 / 6.75 = +0.529037 (matching
+        # frc/kinematics/geometry.h and WheelFromDrive).
+        for ratio, exp_steer_coef in (
+            (3.571, "0.529037"),
+            (-3.571, "-0.529037"),
+            (10.0, "1.48148"),
+        ):
             with self.subTest(couple_ratio=ratio):
                 params = copy.deepcopy(example("swerve_robot"))
                 params["swerve"]["couple_ratio"] = ratio
@@ -634,6 +646,103 @@ class PhysicsParametersTest(unittest.TestCase):
                 for other in ("roller", "feeder", "flywheel"):
                     self.assertIsNotNone(motors[other].get("joint"))
                     self.assertIsNone(motors[other].get("tendon"))
+
+    # REQ-DEV-41, REQ-DEV-53: asset hygiene checks for explicit margin/gap,
+    # calibrated condim=4 wheel scrub, derived steer housing inertia, belted
+    # secondary roller regularization, site group 4, scaled chassis ix/iy,
+    # visual mass-trap protection, and swept-ROM overlap checks.
+    def test_mjcf_hygiene_inertia_scaling_and_swept_rom_checks(self):
+        base_params = copy.deepcopy(example("swerve_robot"))
+        base_model = ET.fromstring(
+            generate_robot.generate(base_params, "swerve_robot.toml"))
+        default_geom = base_model.find("./default/geom")
+        self.assertEqual(default_geom.get("margin"), "0")
+        self.assertEqual(default_geom.get("gap"), "0")
+        for site in base_model.iter("site"):
+            self.assertEqual(site.get("group"), "4", site.get("name"))
+
+        geoms = {g.get("name"): g for g in base_model.iter("geom")
+                 if g.get("name")}
+        self.assertEqual(geoms["front_left_wheel_geom"].get("condim"), "4")
+
+        joints = {j.get("name"): j for j in base_model.iter("joint")}
+        for belted in ("intake_roller_1_joint", "intake_roller_2_joint"):
+            self.assertGreater(float(joints[belted].get("armature")), 0.0)
+            self.assertGreater(float(joints[belted].get("damping")), 0.0)
+        self.assertIsNone(joints["roller_joint"].get("damping"))
+
+        # Steer module inertia and COM z scale with module_mass_kg and
+        # wheel_radius_m rather than using hardcoded constants.
+        heavy = copy.deepcopy(example("swerve_robot"))
+        heavy["swerve"]["module_mass_kg"] = 3.0
+        heavy["swerve"]["wheel_radius_m"] = 0.06
+        heavy_model = ET.fromstring(
+            generate_robot.generate(heavy, "swerve_robot.toml"))
+        fl_base = base_model.find(".//body[@name='front_left_module']/inertial")
+        fl_heavy = heavy_model.find(".//body[@name='front_left_module']/inertial")
+        self.assertEqual(fl_base.get("pos"), "0 0 0.0508")
+        self.assertEqual(fl_heavy.get("pos"), "0 0 0.06")
+        base_diag = tuple(map(float, fl_base.get("diaginertia").split()))
+        heavy_diag = tuple(map(float, fl_heavy.get("diaginertia").split()))
+        self.assertGreater(heavy_diag[2], base_diag[2] * 2.5)
+
+        # Reducing moment_of_inertia_kg_m2 scales chassis ix/iy planar terms
+        # instead of leaving roll/pitch inertia frozen at unscaled box values.
+        tight_moi = copy.deepcopy(example("swerve_robot"))
+        tight_moi["robot"]["moment_of_inertia_kg_m2"] = 5.5
+        tight_model = ET.fromstring(
+            generate_robot.generate(tight_moi, "swerve_robot.toml"))
+        base_ci = tuple(map(
+            float,
+            base_model.find("./worldbody/body[@name='chassis']/inertial")
+            .get("diaginertia").split()))
+        tight_ci = tuple(map(
+            float,
+            tight_model.find("./worldbody/body[@name='chassis']/inertial")
+            .get("diaginertia").split()))
+        self.assertLess(tight_ci[0], base_ci[0])
+        self.assertLess(tight_ci[1], base_ci[1])
+        self.assertLess(tight_ci[2], base_ci[2])
+
+        # Visual-only geom helper enforces density="0" mass="0" group="2".
+        builder = generate_robot._Builder(
+            generate_robot.read_parameters(base_params), "vis.toml")
+        builder.chassis = builder.body(builder.world, "chassis", "robot", (0, 0, 0))
+        builder.geom(builder.chassis, "logo", "robot", "box", (0, 0, 0.2),
+                     (0.05, 0.05, 0.005), contype="0", conaffinity="0")
+        vis_geom = builder.chassis.find("./geom[@name='logo']")
+        self.assertEqual(vis_geom.get("density"), "0")
+        self.assertEqual(vis_geom.get("mass"), "0")
+        self.assertEqual(vis_geom.get("group"), "2")
+
+        # Swept climber stroke catches collision with flywheel even when
+        # retracted q=0 clears the flywheel cleanly.
+        swept_hit = _with_climber(
+            x_m=-0.30, y_m=0.0, retracted_z_m=0.22, stroke_m=0.50,
+            width_m=0.08, hook_depth_m=0.04, hook_thickness_m=0.02,
+            hook_direction="front")
+        with self.assertRaises(generate_robot.ParameterError) as err:
+            generate_robot.generate(swept_hit, "swept_climber.toml")
+        self.assertEqual(err.exception.key, "climber")
+        self.assertIn("range of motion", str(err.exception))
+
+        # Off-axis steer_z 360-degree swept check catches rotating collisions.
+        from talOS.simulation.mujoco.robots import robot_geometry
+        body_a, body_b = object(), object()
+        # Steer arm offset by 0.08 m in +X clears a box at y=+0.08 at theta=0,
+        # but sweeps through it when steered +90 deg.
+        arm = robot_geometry._Solid(
+            "steer_fork", "box", (0.08, 0.0, 0.10),
+            robot_geometry.IDENTITY, (0.02, 0.02, 0.02))
+        neighbor = robot_geometry._Solid(
+            "climber_mast", "box", (0.0, 0.08, 0.10),
+            robot_geometry.IDENTITY, (0.02, 0.02, 0.05))
+        with self.assertRaises(generate_robot.ParameterError) as err:
+            robot_geometry.check_moving_overlaps([
+                (arm, "swerve.modules[0]", body_a, ("steer_z", (0.0, 0.0))),
+                (neighbor, "climber", body_b, None),
+            ])
+        self.assertEqual(err.exception.key, "climber")
 
 
 def _with_climber(base_name="swerve_robot", **overrides):

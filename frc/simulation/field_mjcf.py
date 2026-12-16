@@ -24,8 +24,31 @@ _TAG_CODE_HALF_THICKNESS_M = 0.0005
 _TAG_CODE_OFFSET_M = 0.0015
 _TAG_PANEL_RGBA = "1 1 1 1"
 _TAG_CODE_RGBA = "0.05 0.05 0.05 1"
-_DEFAULT_TORSIONAL_FRICTION = 0.005
-_DEFAULT_ROLLING_FRICTION = 0.0001
+_DEFAULT_TORSIONAL_FRICTION_M = 0.005
+_DEFAULT_ROLLING_FRICTION_M = 0.0001
+
+# Physics stability & contact defaults (REQ-DEV-53).
+DEFAULT_TIMESTEP_S = 0.0025
+MIN_SOLREF_TIMESTEP_MULTIPLIER = 2.0
+DEFAULT_SOLREF_TIMECONST_S = 0.02
+DEFAULT_SOLREF_DAMPRATIO = 1.0
+DEFAULT_VISUAL_GROUP = 4
+MIN_MJCF_GROUP = 0
+MAX_MJCF_GROUP = 5
+VALID_CONDIMS = (1, 3, 4, 6)
+VALID_COMPILER_ANGLES = ("radian", "degree")
+
+# Calibrated condim=6 rolling-piece defaults so spherical and cylindrical game
+# pieces decelerate realistically on carpet instead of rolling indefinitely.
+DEFAULT_PIECE_CONDIM = 6
+DEFAULT_PIECE_SLIDING_FRICTION = 0.7
+DEFAULT_PIECE_TORSIONAL_FRICTION_M = 0.005
+DEFAULT_PIECE_ROLLING_FRICTION_M = 0.01
+_PIECE_GEOM_KINDS = ("sphere", "cylinder")
+_STRUCTURE_CONTYPE = 1
+_STRUCTURE_CONAFFINITY = 0
+_PIECE_CONTYPE = 2
+_PIECE_CONAFFINITY = 15
 
 Vec3 = tuple[float, float, float]
 Quat = tuple[float, float, float, float]
@@ -104,6 +127,12 @@ class Item:
         rgba: str | None = None,
         friction: float | None = None,
         extra: str = "",
+        *,
+        condim: int | None = None,
+        torsional_friction_m: float | None = None,
+        rolling_friction_m: float | None = None,
+        solref: tuple[float, float] | None = None,
+        timestep_s: float = DEFAULT_TIMESTEP_S,
     ) -> None:
         self.extra = extra  # further MJCF attributes, written as given
         self.tag = tag  # "geom" or "site"
@@ -116,6 +145,11 @@ class Item:
         self.cls = cls
         self.rgba = rgba
         self.friction = friction
+        self.condim = condim
+        self.torsional_friction_m = torsional_friction_m
+        self.rolling_friction_m = rolling_friction_m
+        self.solref = solref
+        self.timestep_s = timestep_s
 
 
 def box(
@@ -173,6 +207,11 @@ def rotate_item_180(
         rgba,
         item.friction,
         extra=item.extra,
+        condim=item.condim,
+        torsional_friction_m=item.torsional_friction_m,
+        rolling_friction_m=item.rolling_friction_m,
+        solref=item.solref,
+        timestep_s=item.timestep_s,
     )
 
 
@@ -309,6 +348,201 @@ def fmt(values: Iterable[float]) -> str:
     return " ".join(out)
 
 
+def validate_solref(
+    timeconst_s: float,
+    dampratio: float,
+    *,
+    timestep_s: float = DEFAULT_TIMESTEP_S,
+) -> tuple[float, float]:
+    """Validate MuJoCo `solref=(timeconst_s, dampratio)` against `2 * dt`.
+
+    Enforces `timeconst_s >= 2 * timestep_s` so MuJoCo's `refsafe` never
+    silently clamps contact stiffness across timestep changes.
+    """
+    tc = _finite_float(timeconst_s, "solref timeconst_s")
+    dr = _finite_float(dampratio, "solref dampratio")
+    dt = _finite_float(timestep_s, "timestep_s")
+    if dt <= 0.0:
+        raise ValueError(f"timestep_s must be positive: {dt!r}")
+    if tc <= 0.0:
+        raise ValueError(f"solref timeconst_s must be positive: {tc!r}")
+    if dr < 0.0:
+        raise ValueError(f"solref dampratio must be non-negative: {dr!r}")
+    min_tc = MIN_SOLREF_TIMESTEP_MULTIPLIER * dt
+    if tc < min_tc:
+        raise ValueError(
+            f"solref timeconst_s ({tc:g} s) must be >= 2 * timestep_s "
+            f"({min_tc:g} s)"
+        )
+    return (tc, dr)
+
+
+def format_solref(
+    timeconst_s: float,
+    dampratio: float = DEFAULT_SOLREF_DAMPRATIO,
+    *,
+    timestep_s: float = DEFAULT_TIMESTEP_S,
+) -> str:
+    """Validate and format a MuJoCo `solref` attribute value."""
+    return fmt(validate_solref(timeconst_s, dampratio, timestep_s=timestep_s))
+
+
+def format_compiler(
+    *,
+    angle: str = "radian",
+    autolimits: bool = True,
+    indent: str = "  ",
+) -> str:
+    """Format an explicit `<compiler angle="radian" autolimits="true"/>` tag."""
+    if angle not in VALID_COMPILER_ANGLES:
+        raise ValueError(
+            f"compiler angle must be one of {VALID_COMPILER_ANGLES}: {angle!r}"
+        )
+    if not isinstance(autolimits, bool):
+        raise ValueError(f"autolimits must be bool: {autolimits!r}")
+    auto_str = "true" if autolimits else "false"
+    return (
+        f"{indent}<compiler {xml_attr('angle', angle)} "
+        f"{xml_attr('autolimits', auto_str)}/>"
+    )
+
+
+def format_field_defaults(
+    *,
+    timestep_s: float = DEFAULT_TIMESTEP_S,
+    structure_solref_s: float = DEFAULT_SOLREF_TIMECONST_S,
+    structure_dampratio: float = DEFAULT_SOLREF_DAMPRATIO,
+    piece_solref_s: float = DEFAULT_SOLREF_TIMECONST_S,
+    piece_dampratio: float = DEFAULT_SOLREF_DAMPRATIO,
+    visual_group: int = DEFAULT_VISUAL_GROUP,
+    indent: str = "  ",
+) -> list[str]:
+    """Build standard `<default>` XML lines for structure, visual, and piece.
+
+    - `structure`: collision walls/obstacles with explicit `margin="0" gap="0"`
+      and validated `solref`.
+    - `visual`: zero-mass (`density="0" mass="0"`), zero-contact visual geoms
+      outside ray-occluding groups (`group="4"` by default).
+    - `piece`: `condim="6"` rolling friction defaults so spherical/cylindrical
+      game pieces decelerate naturally on carpet.
+    """
+    if isinstance(visual_group, bool) or not isinstance(visual_group, int):
+        raise ValueError(f"visual_group must be an int: {visual_group!r}")
+    if not MIN_MJCF_GROUP <= visual_group <= MAX_MJCF_GROUP:
+        raise ValueError(
+            f"visual_group must be in [{MIN_MJCF_GROUP}, {MAX_MJCF_GROUP}]: "
+            f"{visual_group}"
+        )
+    struct_sr = format_solref(
+        structure_solref_s, structure_dampratio, timestep_s=timestep_s
+    )
+    piece_sr = format_solref(
+        piece_solref_s, piece_dampratio, timestep_s=timestep_s
+    )
+    piece_fric = fmt(
+        (
+            DEFAULT_PIECE_SLIDING_FRICTION,
+            DEFAULT_PIECE_TORSIONAL_FRICTION_M,
+            DEFAULT_PIECE_ROLLING_FRICTION_M,
+        )
+    )
+    inner = indent + "  "
+    leaf = inner + "  "
+    return [
+        f"{indent}<default>",
+        f'{inner}<default class="structure">',
+        (
+            f'{leaf}<geom contype="{_STRUCTURE_CONTYPE}" '
+            f'conaffinity="{_STRUCTURE_CONAFFINITY}" condim="3" '
+            f'margin="0" gap="0" {xml_attr("solref", struct_sr)}/>'
+        ),
+        f"{inner}</default>",
+        f'{inner}<default class="visual">',
+        (
+            f'{leaf}<geom contype="0" conaffinity="0" density="0" mass="0" '
+            f'group="{visual_group}"/>'
+        ),
+        f"{inner}</default>",
+        f'{inner}<default class="piece">',
+        (
+            f'{leaf}<geom contype="{_PIECE_CONTYPE}" '
+            f'conaffinity="{_PIECE_CONAFFINITY}" '
+            f'condim="{DEFAULT_PIECE_CONDIM}" '
+            f'{xml_attr("friction", piece_fric)} margin="0" gap="0" '
+            f'{xml_attr("solref", piece_sr)}/>'
+        ),
+        f"{inner}</default>",
+        f"{indent}</default>",
+    ]
+
+
+def game_piece_geom(
+    name: str,
+    kind: str,
+    size: Sequence[float],
+    *,
+    mass_kg: float,
+    pos: Sequence[float] = (0.0, 0.0, 0.0),
+    quat: Sequence[float] = IDENTITY,
+    rgba: str | None = None,
+    sliding_friction: float = DEFAULT_PIECE_SLIDING_FRICTION,
+    torsional_friction_m: float = DEFAULT_PIECE_TORSIONAL_FRICTION_M,
+    rolling_friction_m: float = DEFAULT_PIECE_ROLLING_FRICTION_M,
+    condim: int = DEFAULT_PIECE_CONDIM,
+    solref_timeconst_s: float = DEFAULT_SOLREF_TIMECONST_S,
+    solref_dampratio: float = DEFAULT_SOLREF_DAMPRATIO,
+    timestep_s: float = DEFAULT_TIMESTEP_S,
+    cls: str | None = "piece",
+) -> Item:
+    """Build a rolling game-piece geom (`sphere` or `cylinder`) with `condim=6`
+    rolling resistance, validated `solref`, and explicit `margin="0" gap="0"`."""
+    if kind not in _PIECE_GEOM_KINDS:
+        raise ValueError(
+            f"game piece kind must be one of {_PIECE_GEOM_KINDS}: {kind!r}"
+        )
+    mass = _finite_float(mass_kg, "mass_kg")
+    if mass <= 0.0:
+        raise ValueError(f"mass_kg must be positive: {mass!r}")
+    if kind == "sphere" and len(size) != 1:
+        raise ValueError(f"sphere piece size needs 1 radius, got {size!r}")
+    if kind == "cylinder" and len(size) != 2:
+        raise ValueError(
+            f"cylinder piece size needs (radius, half_len), got {size!r}"
+        )
+    for dim in size:
+        if _finite_float(dim, "piece size") <= 0.0:
+            raise ValueError(f"piece size must be positive: {size!r}")
+    validate_solref(solref_timeconst_s, solref_dampratio, timestep_s=timestep_s)
+    return Item(
+        "geom",
+        name,
+        kind,
+        pos,
+        quat=quat,
+        size=size,
+        cls=cls,
+        rgba=rgba,
+        friction=_finite_float(sliding_friction, "sliding_friction"),
+        extra=f'{xml_attr("mass", fmt((mass,)))} margin="0" gap="0"',
+        condim=condim,
+        torsional_friction_m=_finite_float(
+            torsional_friction_m, "torsional_friction_m"
+        ),
+        rolling_friction_m=_finite_float(
+            rolling_friction_m, "rolling_friction_m"
+        ),
+        solref=(solref_timeconst_s, solref_dampratio),
+        timestep_s=timestep_s,
+    )
+
+
+def _is_visual_item(item: Item) -> bool:
+    return item.tag == "geom" and (
+        item.cls == "visual"
+        or ('contype="0"' in item.extra and 'conaffinity="0"' in item.extra)
+    )
+
+
 def format_item(item: Item, *, indent: str = "    ") -> str:
     """Format a static `Item` as a single MJCF `<geom .../>` or `<site .../>`."""
     if item.tag not in ("geom", "site"):
@@ -326,16 +560,51 @@ def format_item(item: Item, *, indent: str = "    ") -> str:
         attrs.append(xml_attr("size", fmt(item.size)))
     if item.cls:
         attrs.append(xml_attr("class", item.cls))
+    if _is_visual_item(item):
+        # Guard against the MuJoCo visual mass trap even when a caller omits
+        # density/mass on <default class="visual">.
+        if "density=" not in item.extra:
+            attrs.append('density="0"')
+        if "mass=" not in item.extra:
+            attrs.append('mass="0"')
     if item.extra:
         attrs.append(item.extra)
     if item.rgba:
         attrs.append(xml_attr("rgba", item.rgba))
+    if item.condim is not None:
+        if isinstance(item.condim, bool) or item.condim not in VALID_CONDIMS:
+            raise ValueError(
+                f"condim must be one of {VALID_CONDIMS}: {item.condim!r}"
+            )
+        attrs.append(xml_attr("condim", item.condim))
     if item.friction is not None:
+        sliding = _finite_float(item.friction, "friction")
+        if sliding <= 0.0:
+            raise ValueError(f"sliding friction must be positive: {sliding!r}")
+        torsional = (
+            _DEFAULT_TORSIONAL_FRICTION_M
+            if item.torsional_friction_m is None
+            else _finite_float(item.torsional_friction_m, "torsional_friction_m")
+        )
+        rolling = (
+            _DEFAULT_ROLLING_FRICTION_M
+            if item.rolling_friction_m is None
+            else _finite_float(item.rolling_friction_m, "rolling_friction_m")
+        )
+        if torsional < 0.0 or rolling < 0.0:
+            raise ValueError(
+                "torsional and rolling friction must be non-negative"
+            )
+        attrs.append(xml_attr("friction", fmt((sliding, torsional, rolling))))
+    if item.solref is not None:
         attrs.append(
             xml_attr(
-                "friction",
-                f"{item.friction} {_DEFAULT_TORSIONAL_FRICTION} "
-                f"{_DEFAULT_ROLLING_FRICTION}",
+                "solref",
+                format_solref(
+                    item.solref[0],
+                    item.solref[1],
+                    timestep_s=item.timestep_s,
+                ),
             )
         )
     return f"{indent}<{item.tag} {' '.join(attrs)}/>"

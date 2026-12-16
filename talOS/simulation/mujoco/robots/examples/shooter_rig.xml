@@ -2,11 +2,11 @@
 <mujoco model="shooter_rig">
   <compiler angle="radian" autolimits="true" />
   <default>
-    <geom contype="4" conaffinity="21" condim="3" friction="0.6 0.005 0.0001" />
+    <geom contype="4" conaffinity="21" condim="3" friction="0.6 0.005 0.0001" margin="0" gap="0" />
   </default>
   <worldbody>
     <body name="chassis" pos="0 0 0">
-      <inertial pos="0 0 0.1675" mass="38.9" diaginertia="2.67281 2.67281 4.89033" />
+      <inertial pos="0 0 0.1675" mass="38.9" diaginertia="3.87871 3.87871 4.89033" />
       <geom name="rail_front" type="box" pos="0.33655 0 0.0604" size="0.0127 0.34925 0.0254" />
       <geom name="rail_back" type="box" pos="-0.33655 0 0.0604" size="0.0127 0.34925 0.0254" />
       <geom name="rail_left" type="box" pos="0 0.33655 0.0604" size="0.34925 0.0127 0.0254" />
@@ -43,8 +43,8 @@
       <geom name="gate_wall" type="box" pos="-0.12 0 0.500154" size="0.005 0.28 0.199846" />
       <geom name="pocket_roof" type="box" pos="-0.2252 0 0.309509" size="0.1002 0.28 0.005" />
       <site name="flywheel_inlet" type="box" pos="-0.2177 0 0.179509" size="0.0977 0.28 0.075" rgba="0 0 1 0.3" group="4" />
-      <site name="intake_beam" pos="-0.06 -0.27 0.195" zaxis="0 1 0" size="0.01" rgba="1 0 0 1" />
-      <site name="beam_break" pos="-0.21776 -0.27 0.18" zaxis="0 1 0" size="0.01" rgba="1 0 0 1" />
+      <site name="intake_beam" pos="-0.06 -0.27 0.195" zaxis="0 1 0" size="0.01" rgba="1 0 0 1" group="4" />
+      <site name="beam_break" pos="-0.21776 -0.27 0.18" zaxis="0 1 0" size="0.01" rgba="1 0 0 1" group="4" />
       <site name="preload_0" type="sphere" pos="-0.015 -0.16 0.211" size="0.075" rgba="1 1 0 0.3" group="4" />
       <site name="preload_1" type="sphere" pos="-0.015 0 0.211" size="0.075" rgba="1 1 0 0.3" group="4" />
       <site name="preload_2" type="sphere" pos="-0.015 0.16 0.211" size="0.075" rgba="1 1 0 0.3" group="4" />

@@ -53,7 +53,14 @@ constexpr double kKe = 0.01899;
 constexpr double kBm = 2e-4;
 constexpr double kPieceRadiusM = 0.075;  // the parameter files' game piece
 constexpr double kExitCheckM = 0.3;
-constexpr double kStepS = 0.005;
+
+// Convert a physical duration to an exact integer step count from the compiled
+// model's timestep so tests stay invariant across timestep changes (5 ms / 2.5
+// ms).
+int StepsFor(const mjModel* m, double duration_s) {
+  return std::max(1,
+                  static_cast<int>(std::lround(duration_s / m->opt.timestep)));
+}
 
 // A [[beam_breaks]] entry of a parameter file.
 struct Beam {
@@ -79,15 +86,17 @@ struct Motor {
 constexpr double kRollerKgM2 = 0.5 * 0.3 * 0.0254 * 0.0254;  // 9.6774e-5
 // A swerve wheel: a solid sphere, 2/5 m r², m 0.25 kg, r 0.0508 m.
 constexpr double kWheelKgM2 = 0.4 * 0.25 * 0.0508 * 0.0508;  // 2.58064e-4
-// A swerve module's steering body, about every axis (README.md).
-constexpr double kModuleKgM2 = 0.004;
+// A swerve module's steering housing about z: solid cylinder 1/2 m (1.25 r)²,
+// m 1.5 kg, r 0.0508 m (robot_builder.py).
+constexpr double kModuleRadiusM = 1.25 * 0.0508;
+constexpr double kModuleKgM2 = 0.5 * 1.5 * kModuleRadiusM * kModuleRadiusM;
 // The flywheel: flywheel.inertia_kg_m2, about its spin axis.
 constexpr double kFlywheelSpinKgM2 = 0.0025;
 constexpr double kRotorKgM2 = 1e-4;
 // Drive (G 6.75): the wheel, 2.58064e-4 + 6.75² × 1e-4 = 4.814314e-3.
 constexpr double kDriveJointKgM2 = kWheelKgM2 + 6.75 * 6.75 * kRotorKgM2;
 // Steer (G 12.8) turns the module and its wheel about z:
-// 0.004 + 2.58064e-4 + 12.8² × 1e-4 = 2.0642064e-2.
+// kModuleKgM2 + kWheelKgM2 + 12.8² × 1e-4.
 constexpr double kSteerJointKgM2 =
     kModuleKgM2 + kWheelKgM2 + 12.8 * 12.8 * kRotorKgM2;
 // A roller (G 1): 9.6774e-5 + 1e-4 = 1.96774e-4.
@@ -552,7 +561,7 @@ TEST_P(RobotModelTest, HopperHoldsThenFeedsEveryPreloadToALaunch) {
     std::vector<PlantDrive> drives(motors.size());
     drives[robot.flywheel] =
         PlantDrive{kFlywheelVolts, true, -stator_nm, stator_nm};
-    ASSERT_TRUE(plant->Step(static_cast<int>((2.0 + kHoldS) / kStepS), drives))
+    ASSERT_TRUE(plant->Step(StepsFor(m, 2.0 + kHoldS), drives))
         << plant->failure();
     EXPECT_EQ(shooters.shots(), 0U) << "launched with the feeder stopped";
 
@@ -560,11 +569,12 @@ TEST_P(RobotModelTest, HopperHoldsThenFeedsEveryPreloadToALaunch) {
     std::vector<double> launched_s(bodies.size(), -1.0);
     std::vector<bool> flying(bodies.size(), false);
     double last_s = 0.0;
-    const int steps = static_cast<int>((kFeedS + kFlightS) / kStepS);
+    const double dt_s = m->opt.timestep;
+    const int steps = StepsFor(m, kFeedS + kFlightS);
     for (int step = 1; step <= steps; ++step) {
       const uint64_t before = shooters.shots();
       ASSERT_TRUE(plant->Step(1, drives)) << plant->failure();
-      const double t = step * kStepS;
+      const double t = step * dt_s;
       // Contacts come from inside the step, before the rule moved a piece
       // to the exit: a piece launched in this step is watched from the next.
       for (int c = 0; c < d->ncon; ++c) {
@@ -692,11 +702,11 @@ TEST_P(RobotModelTest, SingleLayerHopperFeedsEveryPiece) {
     drives[robot.flywheel] =
         PlantDrive{kFlywheelVolts, true, -stator_nm, stator_nm};
     // Settle on the sloped floor for 1 s with the feeder stopped.
-    ASSERT_TRUE(plant->Step(static_cast<int>(1.0 / kStepS), drives))
+    ASSERT_TRUE(plant->Step(StepsFor(plant->model(), 1.0), drives))
         << plant->failure();
     EXPECT_EQ(shooters.shots(), 0U);
     drives[robot.feeder] = PlantDrive{volts, true, -stator_nm, stator_nm};
-    ASSERT_TRUE(plant->Step(static_cast<int>(kFeedS / kStepS), drives))
+    ASSERT_TRUE(plant->Step(StepsFor(plant->model(), kFeedS), drives))
         << plant->failure();
     EXPECT_EQ(shooters.shots(), kFloorPieces);
   }
@@ -773,22 +783,23 @@ TEST_P(RobotModelTest, HeldPieceStaysInThePocketForHalfASecond) {
         PlantDrive{kFlywheelVolts, true, -stator_nm, stator_nm};
     drives[robot.feeder] = PlantDrive{volts, true, -stator_nm, stator_nm};
     double entered_s = -1.0;
-    const int enter_steps = static_cast<int>(kEnterTimeoutS / kStepS);
+    const double dt_s = m->opt.timestep;
+    const int enter_steps = StepsFor(m, kEnterTimeoutS);
     for (int step = 1; step <= enter_steps && entered_s < 0.0; ++step) {
       ASSERT_TRUE(plant->Step(1, drives)) << plant->failure();
       if (InsideSiteBox(m, d, inlet, At(d->xpos, 3, body))) {
-        entered_s = step * kStepS;
+        entered_s = step * dt_s;
       }
     }
     ASSERT_GE(entered_s, 0.0) << "piece did not enter the pocket";
     double max_z = At(d->xpos, 3, body)[2];
-    const int hold_steps = static_cast<int>(kHoldInPocketS / kStepS);
+    const int hold_steps = StepsFor(m, kHoldInPocketS);
     for (int step = 1; step <= hold_steps; ++step) {
       ASSERT_TRUE(plant->Step(1, drives)) << plant->failure();
       const mjtNum* pos = At(d->xpos, 3, body);
       max_z = std::max(max_z, pos[2]);
       const bool in_inlet = InsideSiteBox(m, d, inlet, pos);
-      EXPECT_TRUE(in_inlet) << "piece left the pocket after " << step * kStepS
+      EXPECT_TRUE(in_inlet) << "piece left the pocket after " << step * dt_s
                             << " s of hold at " << Xyz(pos);
       if (!in_inlet) break;
     }
@@ -849,9 +860,10 @@ TEST(RobotModelSwerveTest,
   BindAll(*plant, robot, motors);
   const mjModel* m = plant->model();
   const mjData* d = plant->data();
+  const double dt_s = m->opt.timestep;
   const int chassis = mj_name2id(m, mjOBJ_BODY, "chassis");
   std::vector<PlantDrive> drives(motors.size(), PlantDrive{0.0, true});
-  ASSERT_TRUE(plant->Step(400, drives)) << plant->failure();
+  ASSERT_TRUE(plant->Step(StepsFor(m, 2.0), drives)) << plant->failure();
   const double rotor_nm =
       kRobotMassKg * kDecelerationMPerS2 / 4 * kWheelRadiusM / kDriveGear;
   auto drive = [&](double volts) {
@@ -867,25 +879,28 @@ TEST(RobotModelSwerveTest,
     return velocity[3];
   };
   drive(12.0);
-  for (int step = 0; step < 1000 && speed() < kSpeedMPerS; ++step) {
+  const int max_phase_steps = StepsFor(m, 5.0);
+  for (int step = 0; step < max_phase_steps && speed() < kSpeedMPerS; ++step) {
     ASSERT_TRUE(plant->Step(1, drives)) << plant->failure();
   }
   ASSERT_GE(speed(), kSpeedMPerS);
   const double from = speed();
   drive(-12.0);
   std::vector<double> speeds = {from};
-  while (speeds.size() < 1000 && speed() > 0.0) {
+  while (static_cast<int>(speeds.size()) < max_phase_steps && speed() > 0.0) {
     ASSERT_TRUE(plant->Step(1, drives)) << plant->failure();
     speeds.push_back(speed());
   }
+  const std::size_t window = static_cast<std::size_t>(StepsFor(m, 0.025));
   double peak = 0.0;
-  for (std::size_t i = 5; i < speeds.size(); ++i) {
-    peak = std::max(peak, (speeds[i - 5] - speeds[i]) / (5 * kStepS));
+  for (std::size_t i = window; i < speeds.size(); ++i) {
+    peak = std::max(peak, (speeds[i - window] - speeds[i]) /
+                              (static_cast<double>(window) * dt_s));
   }
   drive(0.0);
-  ASSERT_TRUE(plant->Step(200, drives)) << plant->failure();
+  ASSERT_TRUE(plant->Step(StepsFor(m, 1.0), drives)) << plant->failure();
   std::cout << "stopped from " << from << " m/s: mean "
-            << from / (static_cast<double>(speeds.size() - 1) * kStepS)
+            << from / (static_cast<double>(speeds.size() - 1) * dt_s)
             << " m/s^2, peak over " << "25 ms " << peak << " m/s^2\n";
   EXPECT_EQ(OutsideTheHopper(m, d, robot), "");
 }
@@ -916,7 +931,8 @@ TEST(RobotModelSwerveTest, NoseDownTiltKeepsThePreloads) {
   const int dof =
       m->jnt_dofadr[m->body_jntadr[mj_name2id(m, mjOBJ_BODY, "chassis")]];
   const std::vector<PlantDrive> drives(motors.size(), PlantDrive{0.0, true});
-  for (int step = 0; step < 600; ++step) {
+  const int tilt_steps = StepsFor(m, 3.0);
+  for (int step = 0; step < tilt_steps; ++step) {
     ASSERT_TRUE(plant->Step(1, drives)) << plant->failure();
     mju_zero(At(d->qvel, 1, dof), 6);
   }
@@ -941,7 +957,7 @@ double Heading(const mjData* d, int body) {
 // chassis's by more than kTurnRad (measured: 0.72 rad).
 TEST(RobotModelSwerveTest, PositiveSteerTurnsTheModuleCounterClockwise) {
   constexpr double kSteerVolts = 2.0;
-  constexpr int kSteerSteps = 20;  // 0.1 s
+  constexpr double kSteerDurationS = 0.1;
   constexpr double kTurnRad = 0.1;
   const Robot& robot = Robots()[0];
   ASSERT_STREQ(robot.name, "swerve_robot");
@@ -950,6 +966,7 @@ TEST(RobotModelSwerveTest, PositiveSteerTurnsTheModuleCounterClockwise) {
   BindAll(*plant, robot, motors);
   const mjModel* m = plant->model();
   const mjData* d = plant->data();
+  const int steer_steps = StepsFor(m, kSteerDurationS);
   std::vector<PlantDrive> drives(motors.size(), PlantDrive{0.0, true});
   ASSERT_TRUE(plant->Step(1, drives)) << plant->failure();
   for (const std::string_view module : {"front_left", "back_right"}) {
@@ -970,13 +987,110 @@ TEST(RobotModelSwerveTest, PositiveSteerTurnsTheModuleCounterClockwise) {
     const double from_rad = relative();
     const double from_rot = plant->rotor(steer).position_rot;
     drives[steer] = PlantDrive{kSteerVolts, true};
-    ASSERT_TRUE(plant->Step(kSteerSteps, drives)) << plant->failure();
+    ASSERT_TRUE(plant->Step(steer_steps, drives)) << plant->failure();
     drives[steer] = PlantDrive{0.0, true};
     EXPECT_GT(plant->rotor(steer).position_rot, from_rot);
     const double turned_rad = relative() - from_rad;
     EXPECT_GT(turned_rad, kTurnRad);
     std::cout << module << " turned " << turned_rad << " rad in "
-              << kSteerSteps * kStepS << " s at " << kSteerVolts << " V\n";
+              << kSteerDurationS << " s at " << kSteerVolts << " V\n";
+  }
+}
+
+// REQ-DEV-53, REQ-CONTRACT-38: coaxial swerve bevel couple_ratio uses CTRE
+// rotor-space units (drive-rotor rotations per module rotation with wheel
+// held, signed; frc/kinematics/geometry.h). Steering a module +0.25 rot on
+// carpet with couple_ratio = 3.571 and G_drive = 6.75 moves the raw drive
+// reading positively by +(couple_ratio / G_drive) * steer_rot while
+// WheelFromDrive(drive_rot, steer_rot, couple_ratio / G_drive) wheel travel
+// stays below 1 mm.
+TEST(RobotModelSwerveTest, CoaxialCoupleRatioMatchesWheelFromDriveOnCarpet) {
+  constexpr double kDriveGear = 6.75;
+  constexpr double kSteerGear = 12.8;
+  constexpr double kCoupleRatio = 3.571;
+  constexpr double kWheelRadiusM = 0.0508;
+  constexpr double kTargetSteerRot = 0.25;
+  constexpr double kSteerVolts = 0.8;
+  constexpr double kMaxSteerTimeS = 1.5;
+  constexpr double kSettleTimeS = 0.1;
+  constexpr double kMaxWheelTravelM = 0.001;  // 1 mm ceiling
+  constexpr double kMinRawCoupledDriveRot = 0.10;
+  constexpr double kIdentityTolRot = 1e-6;
+  constexpr double kTwoPi = 2.0 * std::numbers::pi;
+
+  const Robot& robot = Robots()[0];
+  ASSERT_STREQ(robot.name, "swerve_robot");
+  const std::vector<PlantMotor> motors = Motors(robot);
+  InstallMujocoProcessHandlers();
+  PlantModel model;
+  model.robot_xml = Runfile("COUPLED_SWERVE_ROBOT_XML");
+  std::unique_ptr<MujocoPlant> plant = MakePlant(model, motors);
+  ASSERT_NE(plant, nullptr);
+  BindAll(*plant, robot, motors);
+
+  std::size_t fl_drive = motors.size();
+  std::size_t fl_steer = motors.size();
+  for (std::size_t i = 0; i < motors.size(); ++i) {
+    if (motors[i].name == "front_left_drive") fl_drive = i;
+    if (motors[i].name == "front_left_steer") fl_steer = i;
+  }
+  ASSERT_LT(fl_drive, motors.size());
+  ASSERT_LT(fl_steer, motors.size());
+
+  const mjModel* m = plant->model();
+  const mjData* d = plant->data();
+  const int drive_joint = mj_name2id(m, mjOBJ_JOINT, "front_left_drive_joint");
+  ASSERT_GE(drive_joint, 0);
+  const int drive_qpos_adr = m->jnt_qposadr[drive_joint];
+
+  // Rest on carpet with all other modules braked so the chassis is anchored;
+  // leave front_left_drive coasting (unpowered) so carpet holds the wheel
+  // while front_left_steer turns +0.25 rot.
+  std::vector<PlantDrive> drives(motors.size(), PlantDrive{0.0, true});
+  ASSERT_TRUE(plant->Step(StepsFor(m, kSettleTimeS), drives))
+      << plant->failure();
+
+  const double start_drive_mech_rot =
+      plant->rotor(fl_drive).position_rot / kDriveGear;
+  const double start_steer_mech_rot =
+      plant->rotor(fl_steer).position_rot / kSteerGear;
+  const double start_wheel_joint_rot = d->qpos[drive_qpos_adr] / kTwoPi;
+
+  drives[fl_drive] = PlantDrive{0.0, false};
+  drives[fl_steer] = PlantDrive{kSteerVolts, true};
+  const int max_steps = StepsFor(m, kMaxSteerTimeS);
+  for (int step = 0; step < max_steps; ++step) {
+    ASSERT_TRUE(plant->Step(1, drives)) << plant->failure();
+    const double steered_rot =
+        plant->rotor(fl_steer).position_rot / kSteerGear - start_steer_mech_rot;
+    if (steered_rot >= kTargetSteerRot) break;
+  }
+  drives[fl_steer] = PlantDrive{0.0, true};
+  ASSERT_TRUE(plant->Step(StepsFor(m, kSettleTimeS), drives))
+      << plant->failure();
+
+  const double drive_mech_rot =
+      plant->rotor(fl_drive).position_rot / kDriveGear - start_drive_mech_rot;
+  const double steer_mech_rot =
+      plant->rotor(fl_steer).position_rot / kSteerGear - start_steer_mech_rot;
+  const double wheel_joint_rot =
+      d->qpos[drive_qpos_adr] / kTwoPi - start_wheel_joint_rot;
+  const double drive_per_steer_rot = kCoupleRatio / kDriveGear;
+  // Exact frc/kinematics/swerve.h WheelFromDrive formula:
+  const double wheel_from_drive_rot =
+      drive_mech_rot - drive_per_steer_rot * steer_mech_rot;
+  const double wheel_travel_m = wheel_from_drive_rot * kTwoPi * kWheelRadiusM;
+
+  EXPECT_GE(steer_mech_rot, kTargetSteerRot);
+  EXPECT_GT(drive_mech_rot, kMinRawCoupledDriveRot)
+      << "raw drive reading must move positively with positive steer";
+  EXPECT_NEAR(wheel_from_drive_rot, wheel_joint_rot, kIdentityTolRot);
+  EXPECT_LT(std::abs(wheel_travel_m), kMaxWheelTravelM)
+      << "WheelFromDrive travel = " << wheel_travel_m
+      << " m (drive_mech_rot=" << drive_mech_rot
+      << ", steer_mech_rot=" << steer_mech_rot << ")";
+  for (int w = 0; w < mjNWARNING; ++w) {
+    EXPECT_EQ(d->warning[w].number, 0) << "MuJoCo warning " << w;
   }
 }
 
@@ -1006,8 +1120,9 @@ TEST(RobotModelFieldTest, SwerveRobotPassesUnderAnOverheadClearance) {
     }
   }
   double t = 0.0;
+  const double dt_s = m->opt.timestep;
   for (; t < kDriveS && At(d->xpos, 3, chassis)[0] - kBackBumperM <= kBarFarXM;
-       t += kStepS) {
+       t += dt_s) {
     ASSERT_TRUE(plant->Step(1, drives)) << plant->failure();
     for (int c = 0; c < d->ncon; ++c) {
       const int g1 = d->contact[c].geom[0];
@@ -1043,7 +1158,8 @@ TEST_P(RobotModelTest, RestsStillOnTheCarpetOnItsWheels) {
   std::unique_ptr<MujocoPlant> plant = Make(robot, "", motors);
   BindAll(*plant, robot, motors);
   const std::vector<PlantDrive> drives(motors.size());
-  ASSERT_TRUE(plant->Step(400, drives)) << plant->failure();
+  ASSERT_TRUE(plant->Step(StepsFor(plant->model(), 2.0), drives))
+      << plant->failure();
 
   const mjModel* m = plant->model();
   const mjData* d = plant->data();
@@ -1126,8 +1242,8 @@ TEST(RobotModelClimberTest, TelescopesUpToStrokeLimitAndRetractsCleanly) {
   constexpr double kStrokeM = 0.85;
   constexpr double kExtendVolts = 10.0;
   constexpr double kStatorLimitA = 80.0;
-  constexpr int kSettleSteps = 40;
-  constexpr int kStrokeSteps = 400;  // 2.0 s at 5 ms/step
+  constexpr double kSettleS = 0.2;
+  constexpr double kStrokeS = 2.0;
   constexpr double kLimitTolM = 0.015;
   constexpr double kFreeChassisFraction = 1e-2;
   constexpr double kRotorRotTol = 1e-6;
@@ -1177,7 +1293,7 @@ TEST(RobotModelClimberTest, TelescopesUpToStrokeLimitAndRetractsCleanly) {
   const int qpos_adr = m->jnt_qposadr[joint];
 
   std::vector<PlantDrive> drives(motors.size(), PlantDrive{0.0, true});
-  ASSERT_TRUE(plant->Step(kSettleSteps, drives)) << plant->failure();
+  ASSERT_TRUE(plant->Step(StepsFor(m, kSettleS), drives)) << plant->failure();
   const double start_q_m = d->qpos[qpos_adr];
   const double start_z_m = At(d->xpos, 3, carriage)[2];
   ASSERT_TRUE(std::isfinite(start_q_m));
@@ -1186,7 +1302,7 @@ TEST(RobotModelClimberTest, TelescopesUpToStrokeLimitAndRetractsCleanly) {
 
   const double stator_nm = kStatorLimitA * kKt;
   drives[climber_idx] = PlantDrive{kExtendVolts, true, -stator_nm, stator_nm};
-  ASSERT_TRUE(plant->Step(kStrokeSteps, drives)) << plant->failure();
+  ASSERT_TRUE(plant->Step(StepsFor(m, kStrokeS), drives)) << plant->failure();
   const double extended_q_m = d->qpos[qpos_adr];
   const double extended_z_m = At(d->xpos, 3, carriage)[2];
   EXPECT_TRUE(std::isfinite(extended_q_m));
@@ -1199,7 +1315,7 @@ TEST(RobotModelClimberTest, TelescopesUpToStrokeLimitAndRetractsCleanly) {
               kRotorRotTol * std::max(1.0, std::abs(expected_rot)));
 
   drives[climber_idx] = PlantDrive{-kExtendVolts, true, -stator_nm, stator_nm};
-  ASSERT_TRUE(plant->Step(kStrokeSteps, drives)) << plant->failure();
+  ASSERT_TRUE(plant->Step(StepsFor(m, kStrokeS), drives)) << plant->failure();
   const double retracted_q_m = d->qpos[qpos_adr];
   const double retracted_z_m = At(d->xpos, 3, carriage)[2];
   EXPECT_TRUE(std::isfinite(retracted_q_m));
