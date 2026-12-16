@@ -67,9 +67,10 @@ build:macos --macos_minimum_os=13.4 --host_macos_minimum_os=13.4
 build:asan --copt=-fsanitize=address,undefined --linkopt=-fsanitize=address,undefined
 build:asan --copt=-fno-omit-frame-pointer --copt=-fno-sanitize-recover=undefined
 build:asan --copt=-O1 --cxxopt=-O1
-# No dependency exemptions: MuJoCo's two uninitialised flags and its
-# zero-length memcpy are patched (third_party/mujoco_*.patch, listed in
-# docs/INSTALL.md; root-only, so a dependent builds MuJoCo unpatched).
+# No dependency exemptions: MuJoCo's two uninitialised flags, its zero-length
+# memcpy, and its non-atomic d->pstack read in mj_stackBytesAvailable are
+# patched (third_party/mujoco_*.patch, listed in docs/INSTALL.md; root-only, so
+# a dependent builds MuJoCo unpatched unless it mirrors the override).
 test:asan --test_tag_filters=-no_asan,-perf
 build:tsan --copt=-fsanitize=thread --linkopt=-fsanitize=thread
 build:tsan --copt=-fno-omit-frame-pointer --copt=-O1 --cxxopt=-O1

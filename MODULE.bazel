@@ -83,16 +83,18 @@ bazel_dep(name = "nlohmann_json", version = "3.12.0.bcr.1")
 # repository, and 4.0.0 has a sparse-solver bug.
 bazel_dep(name = "mujoco", version = "3.17.0")
 
-# Root-only: one patch per undefined behaviour MuJoCo
-# 3.17.0 (and upstream main) has that --config=asan's UBSan reports, none
+# Root-only: one patch per undefined behaviour / data race MuJoCo 3.17.0 (and
+# upstream main) has that --config=asan's UBSan or --config=tsan reports, none
 # changing what MuJoCo computes (docs/INSTALL.md lists them; TODO.md SIM-12):
 # `mjCMesh_::transformed_` and `mjCFlex_::interpolated` have no initializer
-# and are copied with every default class (parsing, `mjs_attach`), and
+# and are copied with every default class (parsing, `mjs_attach`),
 # `mju_copy`, `mju_zero`, `mju_copyInt` and `mju_zeroInt` pass the NULL, empty
-# arrays of a model with no degrees of freedom to `memcpy` and `memset`. A
-# repository depending on talOS builds MuJoCo as upstream ships it, and only
-# its own UBSan run reports these. Drop each patch on the MuJoCo release that
-# fixes its defect.
+# arrays of a model with no degrees of freedom to `memcpy` and `memset`, and
+# `mj_stackBytesAvailable` reads `d->pstack` non-atomically while worker
+# threads in `mju_dispatch` atomically increment `d->pstack` in `stackalloc`.
+# A repository depending on talOS builds MuJoCo as upstream ships it unless it
+# mirrors these overrides, and only its own sanitizer runs report them. Drop
+# each patch on the MuJoCo release that fixes its defect.
 single_version_override(
     module_name = "mujoco",
     patch_strip = 1,
@@ -100,6 +102,7 @@ single_version_override(
         "//third_party:mujoco_mesh_transformed_init.patch",
         "//third_party:mujoco_flex_interpolated_init.patch",
         "//third_party:mujoco_vector_copy_empty.patch",
+        "//third_party:mujoco_stack_bytes_available_atomic.patch",
     ],
 )
 

@@ -420,11 +420,14 @@ bool MujocoPlant::Step(int steps,
     }
     ApplyMotorControls(drives, step_kinematics_fresh_ && !before_mutated_qpos);
     std::array<char, 512> engine_err{};
-    const bool stepped_ok =
-        internal::RunGuardedMjStep(m, d, engine_err.data(), engine_err.size());
+    const internal::AdaptiveStepResult step_result =
+        internal::StepSubstepWithAdaptiveFallback(m, d, engine_err.data(),
+                                                  engine_err.size());
+    const bool used_cg_fallback = step_result.used_cg_fallback;
+    const int active_iterations = step_result.active_iterations;
     ClearMotorQfrcDeltas();
     step_kinematics_fresh_ = false;
-    if (!stepped_ok) {
+    if (!step_result.ok) {
       std::snprintf(failure_.data(), failure_.size(),
                     "mujoco plant: %s at plant time %.4f s", engine_err.data(),
                     d->time);
@@ -432,7 +435,8 @@ bool MujocoPlant::Step(int steps,
       return false;
     }
     ++steps_;
-    UpdateHealthMetrics(/*count_step_solver=*/true);
+    UpdateHealthMetrics(/*count_step_solver=*/true, active_iterations,
+                        used_cg_fallback);
     for (const int warning : kFatalWarnings) {
       if (d->warning[warning].number != warnings_[warning]) {
         Fail(warning, d->warning[warning].lastinfo);
@@ -547,7 +551,9 @@ bool MujocoPlant::Step(int steps,
   return true;
 }
 
-void MujocoPlant::UpdateHealthMetrics(bool count_step_solver) noexcept {
+void MujocoPlant::UpdateHealthMetrics(bool count_step_solver,
+                                      int active_iterations,
+                                      bool cg_fallback) noexcept {
   const mjModel* m = model_.get();
   const mjData* d = data_.get();
   if (m == nullptr || d == nullptr) return;
@@ -562,12 +568,17 @@ void MujocoPlant::UpdateHealthMetrics(bool count_step_solver) noexcept {
     }
   }
   if (count_step_solver) {
+    if (cg_fallback) {
+      ++health_.cg_fallback_steps;
+    }
     int step_niter = 0;
     for (int island = 0; island < mjNISLAND; ++island) {
       step_niter = std::max(step_niter, d->solver_niter[island]);
     }
     health_.max_solver_niter = std::max(health_.max_solver_niter, step_niter);
-    const int cap = m->opt.iterations + m->opt.noslip_iterations;
+    const int iters =
+        active_iterations >= 0 ? active_iterations : m->opt.iterations;
+    const int cap = iters + m->opt.noslip_iterations;
     if (d->nefc > 0 && cap > 0 && step_niter >= cap) {
       ++health_.solver_saturation_steps;
     }
@@ -671,7 +682,18 @@ bool MujocoPlant::Reset(uint64_t seed) {
   bemf_qfrc_deltas_.clear();
 
   contact_filter_->Reset(*m);
+  // Clear stack and thread-lock state in case a prior guarded step longjmp'd
+  // mid-call; mj_resetData preserves d->threadpool (zero heap allocations)
+  // while skipping pstack reset whenever d->threadpool is non-null.
+  d->threadlock = 0;
+  d->pstack = 0;
   mj_resetData(m, d);
+  // Re-attach the thread pool if a prior guarded longjmp during mju_dispatch
+  // tore it down to stop worker threads safely; normal Reset() leaves
+  // d->threadpool intact with zero heap allocations.
+  if (solver_worker_threads_ > 0 && d->threadpool == 0) {
+    mju_threadpool(d, solver_worker_threads_);
+  }
 
   internal::ScopedContactFilter filter_guard(contact_filter_.get(), d);
   std::array<char, 512> engine_err{};

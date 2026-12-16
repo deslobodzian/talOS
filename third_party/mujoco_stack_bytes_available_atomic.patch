@@ -1,0 +1,33 @@
+diff --git a/src/engine/engine_crossplatform.h b/src/engine/engine_crossplatform.h
+--- a/src/engine/engine_crossplatform.h
++++ b/src/engine/engine_crossplatform.h
+@@ -91,11 +91,15 @@
+ // Atomics helper for size_t.
+ #if defined(_MSC_VER) && !defined(__clang__)
+   #include <intrin.h>
+   #define mj_atomic_add_size_t(ptr, val) \
+       (size_t)_InterlockedExchangeAdd64((__int64 volatile*)(ptr), (__int64)(val))
++  #define mj_atomic_load_size_t(ptr) \
++      (size_t)_InterlockedCompareExchange64((__int64 volatile*)(ptr), 0, 0)
+ #else
+   #define mj_atomic_add_size_t(ptr, val) \
+       __atomic_fetch_add(ptr, val, __ATOMIC_RELAXED)
++  #define mj_atomic_load_size_t(ptr) \
++      __atomic_load_n(ptr, __ATOMIC_RELAXED)
+ #endif
+ 
+ // Atomics helpers for mjtBool (1-byte _Bool) with acquire/release semantics.
+diff --git a/src/engine/engine_memory.c b/src/engine/engine_memory.c
+--- a/src/engine/engine_memory.c
++++ b/src/engine/engine_memory.c
+@@ -369,7 +369,9 @@ int* mj_stackAllocInt(mjData* d, size_t size) {
+ 
+ // free bytes between the arena and the stack
+ size_t mj_stackBytesAvailable(const mjData* d) {
+-  return d->narena - d->pstack - d->parena;
++  size_t pstack = d->threadlock ? mj_atomic_load_size_t(&d->pstack) : d->pstack;
++  size_t used = pstack + d->parena;
++  return used < (size_t)d->narena ? (size_t)d->narena - used : 0;
+ }
+ 
+ 

@@ -96,6 +96,17 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "gateway_main_test",
+    size = "small",
+    srcs = ["gateway_main_test.cc"],
+    deps = [
+        ":gateway_main",
+        "//talOS/events:events_core",
+        "@googletest//:gtest_main",
+    ],
+)
+
 # The simulator's UDP ports: its flags, else the config's (REQ-DEV-31).
 cc_library(
     name = "ports",

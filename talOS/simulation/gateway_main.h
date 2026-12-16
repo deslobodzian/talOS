@@ -10,6 +10,7 @@
 #include "talOS/configuration/config_parser.h"
 #include "talOS/driver_station/driver_station.h"
 #include "talOS/events/manifest.h"
+#include "talOS/events/time.h"
 #include "talOS/hardware/sim_physics.h"
 
 // The lightweight simulator's program (README.md): flag parsing, --describe,
@@ -128,6 +129,28 @@ struct GatewayProgramInfo {
   bool physics_only{false};       // --physics implied and accepted
                                   // (an extension implies it too)
 };
+
+// Next loop deadline on the node clock after a tick starting at `tick_start`
+// finishes at `end`, with `deadline` the previous deadline and `period` the
+// configured tick period (REQ-RT-06, REQ-RT-07).
+// - While each tick finishes on time (`deadline + period > end`), advancing by
+//   `period` preserves exact periodic phase.
+// - After a host pause or tick overrun (`deadline + period <= end`), missed
+//   deadlines are dropped and the next tick schedules at
+//   `max(end, tick_start + period)`: a host pause with fast tick work still
+//   waits a full `period` from `tick_start` (preventing zero-sleep UDP
+//   catch-up bursts), whereas a slow tick whose work already exceeded `period`
+//   resumes immediately at `end` without forcing an extra idle `period` sleep
+//   or latching into a 2x-substep overrun spiral.
+constexpr event::MonotonicTime NextTickDeadline(event::MonotonicTime deadline,
+                                                event::MonotonicTime tick_start,
+                                                event::MonotonicTime end,
+                                                event::Duration period) {
+  const auto next = deadline + period;
+  if (next > end) return next;
+  const auto min_next = tick_start + period;
+  return end > min_next ? end : min_next;
+}
 
 // The gateway's whole program; returns main's exit code. `extension` may be
 // null. A hook's exception exits 1 with its message on stderr, as every other

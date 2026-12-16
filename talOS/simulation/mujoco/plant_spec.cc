@@ -610,6 +610,11 @@ CompiledWorld CompileWorld(const PlantModel& model,
   if (model.noslip_iterations < 0) {
     Refuse(robot_file + ": noslip_iterations must be non-negative");
   }
+  if (model.solver_threads < 0 ||
+      model.solver_threads > kMaxExplicitSolverThreads) {
+    Refuse(robot_file + ": solver_threads must be in [0, " +
+           std::to_string(kMaxExplicitSolverThreads) + "]");
+  }
   hardware::sim::ValidatePlantPerturbations(model.perturbations, robot_file);
   SpecPtr world =
       model.field_xml.empty() ? FlatCarpet() : Parse(model.field_xml, "field");

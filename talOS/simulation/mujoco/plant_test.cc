@@ -1240,6 +1240,7 @@ TEST(MujocoPlant, HealthMetricsTrackSolverPenetrationEnergyAndReset) {
   EXPECT_GT(h.peak_nefc, 0);
   EXPECT_GT(h.max_solver_niter, 0);
   EXPECT_EQ(h.solver_saturation_steps, 0u);
+  EXPECT_EQ(h.cg_fallback_steps, 0u);
   EXPECT_GT(h.max_penetration_m, 0.0);
   EXPECT_LT(h.max_penetration_m, 0.01);
   EXPECT_TRUE(h.energy_valid);

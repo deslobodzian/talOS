@@ -17,6 +17,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -65,6 +66,7 @@ std::mutex log_handler_install_mutex;
 struct ErrorTrap {
   bool active{false};
   std::jmp_buf env{};
+  mjData* data{nullptr};
   char* out{nullptr};
   std::size_t cap{0};
 };
@@ -84,7 +86,18 @@ void GatewayLogHandler(const mjLogMessage* message) {
         std::snprintf(tls_error_trap.out, tls_error_trap.cap,
                       "mujoco engine error%s%s: %s", in_prefix, func, subject);
       }
+      mjData* const trapped_data = tls_error_trap.data;
       tls_error_trap.active = false;
+      tls_error_trap.data = nullptr;
+      // If mju_error fired on the calling thread during mju_dispatch, stop and
+      // join all MuJoCo worker threads BEFORE longjmp unwinds dispatch's stack
+      // frame, ~ScopedSolverOverride() mutates m->opt, or Reset() clears
+      // mjData.
+      if (trapped_data != nullptr && trapped_data->threadlock != 0) {
+        mju_threadpool(trapped_data, 0);
+        trapped_data->threadlock = 0;
+        trapped_data->pstack = 0;
+      }
       std::longjmp(tls_error_trap.env, 1);
     }
     std::exit(1);
@@ -101,46 +114,103 @@ void GatewayLogHandler(const mjLogMessage* message) {
   }
 }
 
+bool RunGuardedMjCall(void (*fn)(const mjModel*, mjData*), const mjModel* m,
+                      mjData* d, char* err_buf, std::size_t err_cap) noexcept {
+  if (err_buf != nullptr && err_cap > 0) err_buf[0] = '\0';
+  tls_error_trap.data = d;
+  tls_error_trap.out = err_buf;
+  tls_error_trap.cap = err_cap;
+  tls_error_trap.active = true;
+  if (setjmp(tls_error_trap.env) != 0) {
+    tls_error_trap.active = false;
+    tls_error_trap.data = nullptr;
+    tls_error_trap.out = nullptr;
+    tls_error_trap.cap = 0;
+    return false;
+  }
+  fn(m, d);
+  tls_error_trap.active = false;
+  tls_error_trap.data = nullptr;
+  tls_error_trap.out = nullptr;
+  tls_error_trap.cap = 0;
+  return true;
+}
+
+// RAII guard temporarily overriding m->opt.solver and m->opt.iterations during
+// mj_step2 for adaptive large-island CG fallback. Only mutates the mjModel
+// option header (m->buffer stays untouched) and unconditionally restores both
+// fields on return, including after a guarded mj_step2 longjmp failure.
+struct ScopedSolverOverride {
+  mjModel* model;
+  int saved_solver;
+  int saved_iterations;
+  ScopedSolverOverride(mjModel* m, int solver, int iterations) noexcept
+      : model(m),
+        saved_solver(m->opt.solver),
+        saved_iterations(m->opt.iterations) {
+    m->opt.solver = solver;
+    m->opt.iterations = iterations;
+  }
+  ~ScopedSolverOverride() noexcept {
+    model->opt.solver = saved_solver;
+    model->opt.iterations = saved_iterations;
+  }
+  ScopedSolverOverride(const ScopedSolverOverride&) = delete;
+  ScopedSolverOverride& operator=(const ScopedSolverOverride&) = delete;
+};
+
 }  // namespace
 
 namespace internal {
 
 bool RunGuardedMjStep(const mjModel* m, mjData* d, char* err_buf,
                       std::size_t err_cap) noexcept {
-  if (err_buf != nullptr && err_cap > 0) err_buf[0] = '\0';
-  tls_error_trap.out = err_buf;
-  tls_error_trap.cap = err_cap;
-  tls_error_trap.active = true;
-  if (setjmp(tls_error_trap.env) != 0) {
-    tls_error_trap.active = false;
-    tls_error_trap.out = nullptr;
-    tls_error_trap.cap = 0;
-    return false;
+  return RunGuardedMjCall(mj_step, m, d, err_buf, err_cap);
+}
+
+AdaptiveStepResult StepSubstepWithAdaptiveFallback(
+    mjModel* m, mjData* d, char* err_buf, std::size_t err_cap) noexcept {
+  AdaptiveStepResult result{.ok = false,
+                            .active_iterations = m->opt.iterations,
+                            .used_cg_fallback = false};
+  if (m->opt.solver != mjSOL_NEWTON || m->opt.integrator == mjINT_RK4) {
+    result.ok = RunGuardedMjCall(mj_step, m, d, err_buf, err_cap);
+    return result;
   }
-  mj_step(m, d);
-  tls_error_trap.active = false;
-  tls_error_trap.out = nullptr;
-  tls_error_trap.cap = 0;
-  return true;
+  if (!RunGuardedMjCall(mj_step1, m, d, err_buf, err_cap)) {
+    return result;
+  }
+  int max_island_trees = 0;
+  int max_island_nefc = 0;
+  if (d->nisland > 0 && d->island_ntree != nullptr) {
+    for (int island = 0; island < d->nisland; ++island) {
+      max_island_trees = std::max(max_island_trees, d->island_ntree[island]);
+    }
+  }
+  if (d->nisland > 0 && d->island_nefc != nullptr) {
+    for (int island = 0; island < d->nisland; ++island) {
+      max_island_nefc = std::max(max_island_nefc, d->island_nefc[island]);
+    }
+  } else {
+    max_island_nefc = d->nefc;
+  }
+  result.used_cg_fallback = (max_island_trees > kAdaptiveCgMaxIslandTrees) ||
+                            (max_island_nefc > kAdaptiveCgMaxConstraints);
+  if (result.used_cg_fallback) {
+    const int cg_iterations =
+        std::min(m->opt.iterations, kAdaptiveCgIterations);
+    result.active_iterations = cg_iterations;
+    ScopedSolverOverride solver_guard(m, mjSOL_CG, cg_iterations);
+    result.ok = RunGuardedMjCall(mj_step2, m, d, err_buf, err_cap);
+    return result;
+  }
+  result.ok = RunGuardedMjCall(mj_step2, m, d, err_buf, err_cap);
+  return result;
 }
 
 bool RunGuardedMjForward(const mjModel* m, mjData* d, char* err_buf,
                          std::size_t err_cap) noexcept {
-  if (err_buf != nullptr && err_cap > 0) err_buf[0] = '\0';
-  tls_error_trap.out = err_buf;
-  tls_error_trap.cap = err_cap;
-  tls_error_trap.active = true;
-  if (setjmp(tls_error_trap.env) != 0) {
-    tls_error_trap.active = false;
-    tls_error_trap.out = nullptr;
-    tls_error_trap.cap = 0;
-    return false;
-  }
-  mj_forward(m, d);
-  tls_error_trap.active = false;
-  tls_error_trap.out = nullptr;
-  tls_error_trap.cap = 0;
-  return true;
+  return RunGuardedMjCall(mj_forward, m, d, err_buf, err_cap);
 }
 
 }  // namespace internal
@@ -165,7 +235,11 @@ void MujocoPlant::DataDeleter::operator()(mjData_* data) const {
 }
 
 MujocoPlant::MujocoPlant() = default;
-MujocoPlant::~MujocoPlant() = default;
+MujocoPlant::~MujocoPlant() {
+  if (data_ != nullptr && solver_worker_threads_ > 0) {
+    mju_threadpool(data_.get(), 0);
+  }
+}
 
 std::unique_ptr<MujocoPlant> MakePlant(const PlantModel& model,
                                        std::span<const PlantMotor> motors) {
@@ -214,6 +288,20 @@ std::unique_ptr<MujocoPlant> MakePlant(const PlantModel& model,
   if (!plant->data_) {
     Refuse("compiling " + robot_file + ": mj_makeData failed (arena of " +
            std::to_string(model.arena_bytes) + " bytes)");
+  }
+  {
+    int total_threads = 1;
+    if (model.solver_threads > 0) {
+      total_threads = model.solver_threads;
+    } else if (m->ntree > kThreadPoolMinTrees) {
+      const unsigned int hw = std::thread::hardware_concurrency();
+      total_threads = std::clamp(static_cast<int>(hw), 1, kMaxSolverThreads);
+    }
+    const int worker_threads = std::max(0, total_threads - 1);
+    if (worker_threads > 0) {
+      mju_threadpool(plant->data_.get(), worker_threads);
+      plant->solver_worker_threads_ = worker_threads;
+    }
   }
   plant->contact_filter_ = std::make_unique<internal::ContactFilterState>();
   plant->contact_filter_->Init(*m, plant->data_.get());

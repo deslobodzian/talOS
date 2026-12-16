@@ -89,11 +89,21 @@ struct CompiledWorld {
 CompiledWorld CompileWorld(const PlantModel& model,
                            std::span<const hardware::sim::PlantMotor> motors);
 
+struct AdaptiveStepResult {
+  bool ok{false};
+  int active_iterations{0};
+  bool used_cg_fallback{false};
+};
+
 // POD-only setjmp/longjmp wrappers around MuJoCo C entry points so an engine
-// mjLOG_ERROR inside mj_step/mj_forward fails only the active MujocoPlant
+// mjLOG_ERROR inside stepping or mj_forward fails only the active MujocoPlant
 // instead of calling std::exit(1) across a multi-env process.
+// StepSubstepWithAdaptiveFallback split-steps Newton models via mj_step1 ->
+// per-island threshold check -> RAII-guarded CG fallback during mj_step2.
 bool RunGuardedMjStep(const mjModel* m, mjData* d, char* err_buf,
                       std::size_t err_cap) noexcept;
+AdaptiveStepResult StepSubstepWithAdaptiveFallback(
+    mjModel* m, mjData* d, char* err_buf, std::size_t err_cap) noexcept;
 bool RunGuardedMjForward(const mjModel* m, mjData* d, char* err_buf,
                          std::size_t err_cap) noexcept;
 

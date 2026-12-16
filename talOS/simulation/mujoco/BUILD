@@ -260,6 +260,20 @@ cc_test(
 )
 
 cc_test(
+    name = "plant_adaptive_test",
+    size = "small",
+    srcs = ["plant_adaptive_test.cc"],
+    deps = [
+        ":plant",
+        ":plant_test_support",
+        "//talOS/node:allocation_probe",
+        "//talOS/process:test_support",
+        "@googletest//:gtest_main",
+        "@mujoco",
+    ],
+)
+
+cc_test(
     name = "plant_spec_test",
     size = "small",
     srcs = ["plant_spec_test.cc"],

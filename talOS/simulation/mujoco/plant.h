@@ -42,6 +42,14 @@ inline constexpr int kDefaultSolverIterations = 50;
 inline constexpr double kDefaultImpratio = 10.0;
 inline constexpr int kDefaultNoslipIterations = 0;
 inline constexpr std::size_t kMujocoWarningCount = 7;
+// Adaptive CG fallback & deterministic thread pool bounds (REQ-DEV-37,
+// REQ-RT-06).
+inline constexpr int kAdaptiveCgMaxIslandTrees = 20;
+inline constexpr int kAdaptiveCgMaxConstraints = 200;
+inline constexpr int kAdaptiveCgIterations = 35;
+inline constexpr int kThreadPoolMinTrees = 32;
+inline constexpr int kMaxSolverThreads = 4;
+inline constexpr int kMaxExplicitSolverThreads = 64;
 
 struct PlantModel {
   std::string field_xml;  // field MJCF path; empty: flat carpet built in code
@@ -62,6 +70,10 @@ struct PlantModel {
   FrictionCone cone{FrictionCone::kElliptic};
   double impratio{kDefaultImpratio};
   int noslip_iterations{kDefaultNoslipIterations};
+  // Total solver threads including the calling thread (0 = automatic: 1 thread
+  // for <= kThreadPoolMinTrees trees, else min(hardware_concurrency,
+  // kMaxSolverThreads); 1 = single-threaded; > 1 = explicit total threads).
+  int solver_threads{0};
   // Enables mjENBL_ENERGY to populate PlantHealthMetrics::total_energy_j.
   bool enable_energy_diagnostics{false};
 };
@@ -71,6 +83,7 @@ struct PlantModel {
 struct PlantHealthMetrics {
   int max_solver_niter{0};
   uint64_t solver_saturation_steps{0};
+  uint64_t cg_fallback_steps{0};
   double max_penetration_m{0.0};
   int peak_ncon{0};
   int peak_nefc{0};
@@ -317,13 +330,16 @@ class MujocoPlant final : public hardware::sim::ExternalPlant {
   // avoid redundant recomputation.
   void Refresh(bool pos_kinematics_fresh = false,
                bool vel_kinematics_fresh = false);
-  void UpdateHealthMetrics(bool count_step_solver = false) noexcept;
+  void UpdateHealthMetrics(bool count_step_solver = false,
+                           int active_iterations = -1,
+                           bool cg_fallback = false) noexcept;
   void Fail(int warning, int info);
   // Fails the plant for good with `text`, at the current plant time.
   void Fail(std::string_view text);
 
   std::unique_ptr<mjModel_, ModelDeleter> model_;
   std::unique_ptr<mjData_, DataDeleter> data_;
+  int solver_worker_threads_{0};
   std::unique_ptr<internal::ContactFilterState> contact_filter_;
   uint32_t step_us_{};
   double start_yaw_rad_{0.0};

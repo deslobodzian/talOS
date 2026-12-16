@@ -62,33 +62,24 @@ constexpr double kNsPerMs = 1e6;
 constexpr double kNsPerS = 1e9;
 constexpr uint32_t kDefaultTickPeriodUs = 5'000U;
 
-// Next loop deadline on the node clock after a tick finishes at `end`, with
-// `deadline` the previous deadline and `period` the configured tick period.
-// While each tick finishes on time, advancing by `period` keeps phase; after a
-// host pause or tick overrun (`deadline + period <= end`), missed deadlines are
-// dropped and the next tick aligns to `end + period` instead of firing a
-// zero-sleep UDP catch-up burst (matching LoopSchedule::NextWakeUs semantics).
-constexpr talos::event::MonotonicTime NextTickDeadline(
-    talos::event::MonotonicTime deadline, talos::event::MonotonicTime end,
-    talos::event::Duration period) {
-  const auto next = deadline + period;
-  return next > end ? next : end + period;
-}
-static_assert(
-    NextTickDeadline(talos::event::MonotonicTime::from_nanos(10'000'000),
-                     talos::event::MonotonicTime::from_nanos(10'500'000),
-                     std::chrono::milliseconds{5}) ==
-    talos::event::MonotonicTime::from_nanos(15'000'000));
-static_assert(
-    NextTickDeadline(talos::event::MonotonicTime::from_nanos(10'000'000),
-                     talos::event::MonotonicTime::from_nanos(15'000'000),
-                     std::chrono::milliseconds{5}) ==
-    talos::event::MonotonicTime::from_nanos(20'000'000));
-static_assert(
-    NextTickDeadline(talos::event::MonotonicTime::from_nanos(10'000'000),
-                     talos::event::MonotonicTime::from_nanos(200'000'000),
-                     std::chrono::milliseconds{5}) ==
-    talos::event::MonotonicTime::from_nanos(205'000'000));
+static_assert(talos::simulation::NextTickDeadline(
+                  talos::event::MonotonicTime::from_nanos(10'000'000),
+                  talos::event::MonotonicTime::from_nanos(10'000'000),
+                  talos::event::MonotonicTime::from_nanos(10'500'000),
+                  std::chrono::milliseconds{5}) ==
+              talos::event::MonotonicTime::from_nanos(15'000'000));
+static_assert(talos::simulation::NextTickDeadline(
+                  talos::event::MonotonicTime::from_nanos(10'000'000),
+                  talos::event::MonotonicTime::from_nanos(10'000'000),
+                  talos::event::MonotonicTime::from_nanos(16'000'000),
+                  std::chrono::milliseconds{5}) ==
+              talos::event::MonotonicTime::from_nanos(16'000'000));
+static_assert(talos::simulation::NextTickDeadline(
+                  talos::event::MonotonicTime::from_nanos(10'000'000),
+                  talos::event::MonotonicTime::from_nanos(200'000'000),
+                  talos::event::MonotonicTime::from_nanos(200'500'000),
+                  std::chrono::milliseconds{5}) ==
+              talos::event::MonotonicTime::from_nanos(205'000'000));
 
 // Reads `--schedule-start-file` atomically written by a harness (rename).
 // Returns nullopt while the file does not exist yet (ENOENT); throws on any
@@ -654,7 +645,8 @@ int Run(int argc, char** argv,
               : kDefaultTickPeriodUs;
       const auto period =
           talos::event::Duration{std::chrono::microseconds{tick_period_us}};
-      next = NextTickDeadline(next, talos::event::Poller::now(), period);
+      next = talos::simulation::NextTickDeadline(
+          next, tick_time, talos::event::Poller::now(), period);
       while (!talos::process::stop_requested.load()) {
         if (poller.wait_until(next) ==
             talos::event::Poller::WakeReason::DEADLINE) {
