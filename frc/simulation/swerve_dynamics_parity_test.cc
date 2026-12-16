@@ -587,5 +587,230 @@ TEST(SwerveDynamicsParity, ReflectedDriveWheelInertiaAndFocParity) {
               0.02);
 }
 
+// REQ-DEV-15, REQ-DEV-26, REQ-DEV-53:
+// Direct `SwerveDynamicModel` <-> `PhysicsSimBackend::StepChassisDynamic`
+// anchor on the exact `swerve_robot.xml` composite parameters tested in
+// `//talOS/simulation/mujoco:swerve_mujoco_parity_test` (60 kg, composite yaw
+// MOI 8.20308 kg*m^2, CG height 0.16339 m, FOC Kraken X60, reflected
+// drive-wheel inertia 4.814314e-3 kg*m^2) across all 5 regimes:
+//   1. Straight traction-limited launch from rest.
+//   2. High-speed motor-limited acceleration (~3.25 m/s) with FOC + reflected
+//      drive-wheel inertia + battery sag.
+//   3. Braking deceleration & longitudinal weight transfer.
+//   4. Pure yaw spin with reflected drive-wheel rotational inertia.
+//   5. Diagonal 45-deg strafe isotropy.
+TEST(SwerveDynamicsParityTest, SwerveRobotXmlParametersThreeWayAnchor) {
+  constexpr double kCompositeMoiKgM2 = 8.20308;
+  constexpr double kCompositeCgHeightM = 0.16339;
+  constexpr double kWheelMassKg = 0.25;
+  constexpr double kRotorInertiaKgM2 = 1.0e-4;
+  constexpr double kDriveWheelInertiaKgM2 =
+      0.4 * kWheelMassKg * kWheelRadiusM * kWheelRadiusM +
+      kGearRatio * kGearRatio * kRotorInertiaKgM2;
+  constexpr uint64_t kStepUs = 5000;
+  constexpr double kStepS = 0.005;
+  constexpr double kRelTol = 0.04;
+
+  auto make_model = [&](double stator_a, double supply_a, bool foc,
+                        double r_int_ohm) {
+    SwerveDynamicModel m = MakeParityDynamicModel();
+    m.moment_of_inertia_kg_m2 = kCompositeMoiKgM2;
+    m.cg_height_m = kCompositeCgHeightM;
+    m.drive_wheel_inertia_kg_m2 = kDriveWheelInertiaKgM2;
+    m.drive_motor = foc ? DriveMotorSpec::KrakenX60Foc(kGearRatio, stator_a,
+                                                       supply_a, 12.0, 0.0)
+                        : DriveMotorSpec::KrakenX60(kGearRatio, stator_a,
+                                                    supply_a, 12.0, 0.0);
+    m.battery.internal_resistance_ohm = r_int_ohm;
+    m.Validate();
+    return m;
+  };
+
+  auto init_sim = [&](PhysicsSimBackend& b, State& s, uint64_t& now_us,
+                      double stator_a, double supply_a, bool foc,
+                      double r_int_ohm) {
+    Config cfg = MakeParityHardwareConfig();
+    std::vector<MechanismSpec> drive_mechs;
+    for (std::size_t i = 0; i < 4; ++i) {
+      cfg.motors[2 * i].foc = foc;
+      cfg.motors[2 * i].stator_limit_a = stator_a;
+      cfg.motors[2 * i].supply_limit_a = supply_a;
+      cfg.motors[2 * i].max_torque_current_a = stator_a;
+      drive_mechs.push_back(MechanismSpec{
+          .motor = cfg.motors[2 * i].name.str(),
+          .inertia_kg_m2 = kDriveWheelInertiaKgM2,
+      });
+    }
+    b.SetChassisDynamics({.mass_kg = kMassKg,
+                          .moment_of_inertia_kg_m2 = kCompositeMoiKgM2,
+                          .traction_coefficient = kTractionMu,
+                          .cg_height_m = kCompositeCgHeightM});
+    b.SetBatteryModel({.nominal_voltage_v = kNominalV,
+                       .internal_resistance_ohm = r_int_ohm,
+                       .base_current_a = kBaseCurrentA,
+                       .brownout_voltage_v = kBrownoutV});
+    b.SetMechanisms(drive_mechs);
+    ASSERT_TRUE(b.Configure(cfg));
+    StepBackend(b, s, now_us, kStepUs, 1);
+  };
+
+  // 1. Straight traction-limited launch from rest (80 A FOC).
+  {
+    const SwerveDynamicModel model =
+        make_model(80.0, 80.0, /*foc=*/true, kInternalOhm);
+    PhysicsSimBackend b;
+    State s{};
+    uint64_t now_us = 0;
+    init_sim(b, s, now_us, 80.0, 80.0, /*foc=*/true, kInternalOhm);
+    std::array<MotorRequest, 8> cmd{};
+    for (std::size_t i = 0; i < 4; ++i) {
+      cmd[2 * i] = {static_cast<uint16_t>(2 * i + 1), Mode::kVoltage, 0, 12.0,
+                    0.0};
+      cmd[2 * i + 1] = {static_cast<uint16_t>(2 * i + 2), Mode::kPosition, 0,
+                        0.0, 0.0};
+    }
+    ASSERT_TRUE(b.Apply(cmd));
+    StepBackend(b, s, now_us, kStepUs, 4);
+    const double v0 = b.truth().vx_mps;
+    StepBackend(b, s, now_us, kStepUs, 40);
+    const double sim_ax = (b.truth().vx_mps - v0) / (40.0 * kStepS);
+    const double v_mid = 0.5 * (v0 + b.truth().vx_mps);
+    const ChassisAccel pred =
+        model.ProjectAccelerationField(0.0, v_mid, 0.0, 0.0, 20.0, 0.0, 0.0);
+    EXPECT_NEAR(sim_ax, pred.ax_mps2, kRelTol * pred.ax_mps2);
+  }
+
+  // 2. High-speed motor-limited acceleration (~3.25 m/s, 80 A stator / 40 A
+  // supply FOC + reflected wheel inertia + battery sag).
+  {
+    const SwerveDynamicModel model =
+        make_model(80.0, 40.0, /*foc=*/true, kInternalOhm);
+    PhysicsSimBackend b;
+    State s{};
+    uint64_t now_us = 0;
+    init_sim(b, s, now_us, 80.0, 40.0, /*foc=*/true, kInternalOhm);
+    std::array<MotorRequest, 8> cmd{};
+    for (std::size_t i = 0; i < 4; ++i) {
+      cmd[2 * i] = {static_cast<uint16_t>(2 * i + 1), Mode::kVoltage, 0, 12.0,
+                    0.0};
+      cmd[2 * i + 1] = {static_cast<uint16_t>(2 * i + 2), Mode::kPosition, 0,
+                        0.0, 0.0};
+    }
+    ASSERT_TRUE(b.Apply(cmd));
+    for (int t = 0; t < 300 && b.truth().vx_mps < 3.25; ++t) {
+      StepBackend(b, s, now_us, kStepUs, 1);
+    }
+    ASSERT_GE(b.truth().vx_mps, 3.25);
+    const double v0 = b.truth().vx_mps;
+    StepBackend(b, s, now_us, kStepUs, 6);
+    const double sim_ax = (b.truth().vx_mps - v0) / (6.0 * kStepS);
+    const double v_mid = 0.5 * (v0 + b.truth().vx_mps);
+    double pred_bus_v = 0.0;
+    const ChassisAccel pred = model.ProjectAccelerationField(
+        0.0, v_mid, 0.0, 0.0, 20.0, 0.0, 0.0, 0.0, &pred_bus_v);
+    EXPECT_NEAR(sim_ax, pred.ax_mps2, kRelTol * pred.ax_mps2);
+    EXPECT_NEAR(s.health.battery_v, pred_bus_v, 0.03 * pred_bus_v);
+  }
+
+  // 3. Braking & longitudinal weight transfer (55 A non-FOC, stiff battery).
+  {
+    const SwerveDynamicModel model =
+        make_model(55.0, 400.0, /*foc=*/false, 0.0);
+    PhysicsSimBackend b;
+    State s{};
+    uint64_t now_us = 0;
+    init_sim(b, s, now_us, 55.0, 400.0, /*foc=*/false, 0.0);
+    std::array<MotorRequest, 8> cmd{};
+    for (std::size_t i = 0; i < 4; ++i) {
+      cmd[2 * i] = {static_cast<uint16_t>(2 * i + 1), Mode::kVoltage, 0, 12.0,
+                    0.0};
+      cmd[2 * i + 1] = {static_cast<uint16_t>(2 * i + 2), Mode::kPosition, 0,
+                        0.0, 0.0};
+    }
+    ASSERT_TRUE(b.Apply(cmd));
+    for (int t = 0; t < 400 && b.truth().vx_mps < 3.0; ++t) {
+      StepBackend(b, s, now_us, kStepUs, 1);
+    }
+    ASSERT_GE(b.truth().vx_mps, 3.0);
+    for (std::size_t i = 0; i < 4; ++i) cmd[2 * i].demand = -12.0;
+    ASSERT_TRUE(b.Apply(cmd));
+    StepBackend(b, s, now_us, kStepUs, 6);
+    const double v0 = b.truth().vx_mps;
+    StepBackend(b, s, now_us, kStepUs, 8);
+    const double sim_ax = (b.truth().vx_mps - v0) / (8.0 * kStepS);
+    const double v_mid = 0.5 * (v0 + b.truth().vx_mps);
+    const ChassisAccel pred =
+        model.ProjectAccelerationField(0.0, v_mid, 0.0, 0.0, -20.0, 0.0, 0.0);
+    EXPECT_NEAR(sim_ax, pred.ax_mps2, kRelTol * std::abs(pred.ax_mps2));
+  }
+
+  // 4. Pure yaw spin (40 A sub-traction FOC + reflected rotational inertia).
+  {
+    const SwerveDynamicModel model = make_model(40.0, 120.0, /*foc=*/true, 0.0);
+    PhysicsSimBackend b;
+    State s{};
+    uint64_t now_us = 0;
+    init_sim(b, s, now_us, 40.0, 120.0, /*foc=*/true, 0.0);
+    const std::array<double, 4> spin_rot{0.375, 0.125, -0.375, -0.125};
+    std::array<MotorRequest, 8> cmd{};
+    for (std::size_t i = 0; i < 4; ++i) {
+      cmd[2 * i] = {static_cast<uint16_t>(2 * i + 1), Mode::kNeutral, 0, 0.0,
+                    0.0};
+      cmd[2 * i + 1] = {static_cast<uint16_t>(2 * i + 2), Mode::kPosition, 0,
+                        spin_rot[i], 0.0};
+    }
+    ASSERT_TRUE(b.Apply(cmd));
+    StepBackend(b, s, now_us, kStepUs, 100);
+    for (std::size_t i = 0; i < 4; ++i) {
+      cmd[2 * i] = {static_cast<uint16_t>(2 * i + 1), Mode::kTorqueCurrent, 0,
+                    40.0, 0.0};
+    }
+    ASSERT_TRUE(b.Apply(cmd));
+    const double om0 = b.truth().omega_radps;
+    StepBackend(b, s, now_us, kStepUs, 6);
+    const double sim_alpha = (b.truth().omega_radps - om0) / (6.0 * kStepS);
+    const ChassisAccel pred =
+        model.ProjectAccelerationField(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 100.0);
+    EXPECT_NEAR(sim_alpha, pred.alpha_radps2, kRelTol * pred.alpha_radps2);
+  }
+
+  // 5. Diagonal 45-deg traction-limited strafe isotropy (80 A FOC).
+  {
+    const SwerveDynamicModel model =
+        make_model(80.0, 80.0, /*foc=*/true, kInternalOhm);
+    PhysicsSimBackend b;
+    State s{};
+    uint64_t now_us = 0;
+    init_sim(b, s, now_us, 80.0, 80.0, /*foc=*/true, kInternalOhm);
+    std::array<MotorRequest, 8> cmd{};
+    for (std::size_t i = 0; i < 4; ++i) {
+      cmd[2 * i] = {static_cast<uint16_t>(2 * i + 1), Mode::kNeutral, 0, 0.0,
+                    0.0};
+      cmd[2 * i + 1] = {static_cast<uint16_t>(2 * i + 2), Mode::kPosition, 0,
+                        0.125, 0.0};
+    }
+    ASSERT_TRUE(b.Apply(cmd));
+    StepBackend(b, s, now_us, kStepUs, 100);
+    for (std::size_t i = 0; i < 4; ++i) {
+      cmd[2 * i] = {static_cast<uint16_t>(2 * i + 1), Mode::kVoltage, 0, 12.0,
+                    0.0};
+    }
+    ASSERT_TRUE(b.Apply(cmd));
+    StepBackend(b, s, now_us, kStepUs, 4);
+    const double vx0 = b.truth().vx_mps;
+    const double vy0 = b.truth().vy_mps;
+    StepBackend(b, s, now_us, kStepUs, 40);
+    const double sim_ax = (b.truth().vx_mps - vx0) / (40.0 * kStepS);
+    const double sim_ay = (b.truth().vy_mps - vy0) / (40.0 * kStepS);
+    const double sim_mag = std::hypot(sim_ax, sim_ay);
+    const ChassisAccel pred = model.ProjectAccelerationField(
+        0.0, 0.5 * (vx0 + b.truth().vx_mps), 0.5 * (vy0 + b.truth().vy_mps),
+        0.0, 15.0, 15.0, 0.0);
+    const double pred_mag = std::hypot(pred.ax_mps2, pred.ay_mps2);
+    EXPECT_NEAR(sim_mag, pred_mag, kRelTol * pred_mag);
+    EXPECT_NEAR(std::atan2(sim_ay, sim_ax), 0.25 * std::numbers::pi, 0.02);
+  }
+}
+
 }  // namespace
 }  // namespace frc::simulation

@@ -1,11 +1,10 @@
-// Component tests for static and dynamic MuJoCo asset auditing (REQ-DEV-37,
-// REQ-DEV-51, REQ-DEV-53): static checks (solref >= 2*dt, zero margin/gap,
-// override disabled, positive mass & inertia triangle inequality, zero startup
-// warnings, initial qpos0 penetration) and dynamic scenarios S1 (drop/settle),
-// S2 (dual-axis tilt sweep / elliptic cone isotropy), S3 (push, roll decay, and
-// passive mjENBL_ENERGY monotonicity), S6 (joint articulation sweep), and S10
-// (18 m/s thin-slab non-tunneling) on arena.xml, checked-in robot XMLs, and a
-// full 4-module swerve+climber robot.
+// Component tests for static and dynamic MuJoCo asset auditing: static checks
+// (solref >= 2*dt, zero margin/gap, override disabled, positive mass & inertia
+// triangle inequality, zero startup warnings, initial qpos0 penetration) and
+// dynamic scenarios S1 (drop/settle), S2 (dual-axis tilt sweep / elliptic cone
+// isotropy), S3 (push, roll decay, and passive mjENBL_ENERGY monotonicity), S6
+// (joint articulation sweep), and S10 (18 m/s thin-slab non-tunneling) on
+// arena.xml, checked-in robot XMLs, and a full 4-module swerve+climber robot.
 
 #include "talOS/simulation/mujoco/model_audit.h"
 
@@ -13,7 +12,6 @@
 #include <mujoco/mujoco.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
@@ -112,12 +110,59 @@ std::vector<hardware::sim::PlantMotor> RigMotors() {
   return {Motor("flywheel_motor", 1.0), Motor("feeder_motor", 3.0)};
 }
 
-// REQ-DEV-37, REQ-DEV-51, REQ-DEV-53: arena.xml + checked-in rig, rover, arm,
-// and swerve+climber robots pass the compiled-model static audit.
+std::vector<hardware::sim::PlantMotor> ExampleShooterRigMotors() {
+  return {Motor("roller", 1.0), Motor("flywheel", 1.0)};
+}
+
+std::vector<hardware::sim::PlantMotor> ExampleSwerveRobotMotors() {
+  return {
+      Motor("front_left_drive", 6.75),
+      Motor("front_left_steer", 12.8),
+      Motor("front_right_drive", 6.75),
+      Motor("front_right_steer", 12.8),
+      Motor("back_left_drive", 6.75),
+      Motor("back_left_steer", 12.8),
+      Motor("back_right_drive", 6.75),
+      Motor("back_right_steer", 12.8),
+      Motor("roller", 1.0),
+      Motor("feeder", 1.0),
+      Motor("flywheel", 1.0),
+  };
+}
+
+// REQ-DEV-37, REQ-DEV-51, REQ-DEV-53: arena.xml + checked-in rig, shooter_rig,
+// swerve_robot, rover, arm, and swerve+climber robots pass the compiled-model
+// static audit.
 TEST(ModelAuditTest, StaticAuditPassesOnArenaAndCheckedInRobots) {
   InstallMujocoProcessHandlers();
   const std::string arena = Runfile("ARENA_XML");
 
+  {
+    auto plant = MakePlant({.field_xml = arena,
+                            .robot_xml = Runfile("SWERVE_ROBOT_XML"),
+                            .start_x_m = 2.0,
+                            .start_y_m = 4.0},
+                           ExampleSwerveRobotMotors());
+    const StaticAuditReport report = AuditCompiledModel(*plant->model());
+    EXPECT_TRUE(report.ok()) << report.Summary();
+    EXPECT_LE(report.max_initial_penetration_m, 0.002);
+    const DropSettleReport s1 = RunDropSettleAudit(
+        *plant->model(), {.target_body = plant->robot_root_body(),
+                          .drop_height_m = 0.01,
+                          .duration_s = 1.0});
+    EXPECT_TRUE(s1.passed) << s1.failure;
+    EXPECT_LE(s1.settled_penetration_m, 0.003);
+  }
+  {
+    auto plant = MakePlant({.field_xml = arena,
+                            .robot_xml = Runfile("SHOOTER_RIG_XML"),
+                            .start_x_m = 2.0,
+                            .start_y_m = 4.0},
+                           ExampleShooterRigMotors());
+    const StaticAuditReport report = AuditCompiledModel(*plant->model());
+    EXPECT_TRUE(report.ok()) << report.Summary();
+    EXPECT_LE(report.max_initial_penetration_m, 0.002);
+  }
   {
     auto plant = MakePlant({.field_xml = arena,
                             .robot_xml = Runfile("RIG_XML"),
@@ -317,9 +362,9 @@ TEST(ModelAuditTest, DynamicS10HighSpeedThinSlabDoesNotTunnel) {
   EXPECT_LT(s10.max_x_m, s10.slab_x_m);
 }
 
-// Solver comparison & real-time budget check on 4-module swerve + arena.xml:
-// verifies both CG and Newton converge cleanly without solver saturation at
-// 2.5 ms timestep + impratio=10 and prints measured wall time per simulated s.
+// REQ-DEV-37, REQ-DEV-53: solver convergence check on 4-module swerve +
+// arena.xml verifying Newton converges cleanly without solver saturation,
+// excessive penetration, or MuJoCo warnings at 2.5 ms timestep + impratio=10.
 TEST(ModelAuditTest, SolverConvergenceAndSpeedOnArenaSwerve) {
   InstallMujocoProcessHandlers();
   const std::string arena = Runfile("ARENA_XML");
@@ -342,16 +387,11 @@ TEST(ModelAuditTest, SolverConvergenceAndSpeedOnArenaSwerve) {
         drives[i] = {.volts = 4.0, .back_emf = true};
       }
     }
-    const auto t0 = std::chrono::steady_clock::now();
     ASSERT_TRUE(plant->Step(kSimSteps, drives)) << plant->failure();
-    const auto t1 = std::chrono::steady_clock::now();
-    const double wall_ms =
-        std::chrono::duration<double, std::milli>(t1 - t0).count();
     const PlantHealthMetrics& h = plant->health_metrics();
     std::cout << (solver == SolverType::kCg ? "CG" : "Newton")
               << " (1.0 s sim = " << kSimSteps
-              << " steps @ 2.5 ms): wall=" << wall_ms
-              << " ms, max_niter=" << h.max_solver_niter
+              << " steps @ 2.5 ms): max_niter=" << h.max_solver_niter
               << ", sat_steps=" << h.solver_saturation_steps
               << ", max_pen_mm=" << (h.max_penetration_m * 1000.0)
               << ", peak_ncon=" << h.peak_ncon << "\n";

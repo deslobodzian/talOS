@@ -45,9 +45,13 @@ robot_model_sync_test(
     parameters = "examples/shooter_rig.toml",
 )
 
-# The MuJoCo rig example's model (examples/mujoco_rig), for rig_shot_test;
-# the example's model_twin_test holds its own copy to these bytes.
-exports_files(["testdata/mujoco_rig/robot.xml"])
+# The generated example models and MuJoCo rig model, exposed to sibling MuJoCo
+# package tests (model_audit_test, swerve_mujoco_parity_test, rig_shot_test).
+exports_files([
+    "examples/shooter_rig.xml",
+    "examples/swerve_robot.xml",
+    "testdata/mujoco_rig/robot.xml",
+])
 
 robot_model_sync_test(
     name = "mujoco_rig_sync_test",

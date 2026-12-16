@@ -648,9 +648,9 @@ class PhysicsParametersTest(unittest.TestCase):
                     self.assertIsNone(motors[other].get("tendon"))
 
     # REQ-DEV-41, REQ-DEV-53: asset hygiene checks for explicit margin/gap,
-    # calibrated condim=4 wheel scrub, derived steer housing inertia, belted
-    # secondary roller regularization, site group 4, scaled chassis ix/iy,
-    # visual mass-trap protection, and swept-ROM overlap checks.
+    # elliptic-safe condim=3 wheel default, derived steer housing inertia,
+    # belted secondary roller regularization, site group 4, scaled chassis
+    # ix/iy, visual mass-trap protection, and swept-ROM overlap checks.
     def test_mjcf_hygiene_inertia_scaling_and_swept_rom_checks(self):
         base_params = copy.deepcopy(example("swerve_robot"))
         base_model = ET.fromstring(
@@ -663,7 +663,7 @@ class PhysicsParametersTest(unittest.TestCase):
 
         geoms = {g.get("name"): g for g in base_model.iter("geom")
                  if g.get("name")}
-        self.assertEqual(geoms["front_left_wheel_geom"].get("condim"), "4")
+        self.assertEqual(geoms["front_left_wheel_geom"].get("condim"), "3")
 
         joints = {j.get("name"): j for j in base_model.iter("joint")}
         for belted in ("intake_roller_1_joint", "intake_roller_2_joint"):

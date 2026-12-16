@@ -22,7 +22,7 @@
         <inertial pos="0 0 0.0508" mass="1.5" diaginertia="0.00280241 0.00280241 0.00302419" />
         <body name="front_left_wheel" pos="0 0 0">
           <joint name="front_left_drive_joint" type="hinge" axis="0 1 0" armature="0.00455625" />
-          <geom name="front_left_wheel_geom" type="sphere" size="0.0508" mass="0.25" friction="1.1 0.005 0.0001" condim="4" solref="0.02 1" solimp="0.9 0.95 0.001" priority="1" />
+          <geom name="front_left_wheel_geom" type="sphere" size="0.0508" mass="0.25" friction="1.1 0.005 0.0001" condim="3" solref="0.02 1" solimp="0.9 0.95 0.001" priority="1" />
         </body>
       </body>
       <body name="front_right_module" pos="0.3 -0.3 0.0508">
@@ -30,7 +30,7 @@
         <inertial pos="0 0 0.0508" mass="1.5" diaginertia="0.00280241 0.00280241 0.00302419" />
         <body name="front_right_wheel" pos="0 0 0">
           <joint name="front_right_drive_joint" type="hinge" axis="0 1 0" armature="0.00455625" />
-          <geom name="front_right_wheel_geom" type="sphere" size="0.0508" mass="0.25" friction="1.1 0.005 0.0001" condim="4" solref="0.02 1" solimp="0.9 0.95 0.001" priority="1" />
+          <geom name="front_right_wheel_geom" type="sphere" size="0.0508" mass="0.25" friction="1.1 0.005 0.0001" condim="3" solref="0.02 1" solimp="0.9 0.95 0.001" priority="1" />
         </body>
       </body>
       <body name="back_left_module" pos="-0.3 0.3 0.0508">
@@ -38,7 +38,7 @@
         <inertial pos="0 0 0.0508" mass="1.5" diaginertia="0.00280241 0.00280241 0.00302419" />
         <body name="back_left_wheel" pos="0 0 0">
           <joint name="back_left_drive_joint" type="hinge" axis="0 1 0" armature="0.00455625" />
-          <geom name="back_left_wheel_geom" type="sphere" size="0.0508" mass="0.25" friction="1.1 0.005 0.0001" condim="4" solref="0.02 1" solimp="0.9 0.95 0.001" priority="1" />
+          <geom name="back_left_wheel_geom" type="sphere" size="0.0508" mass="0.25" friction="1.1 0.005 0.0001" condim="3" solref="0.02 1" solimp="0.9 0.95 0.001" priority="1" />
         </body>
       </body>
       <body name="back_right_module" pos="-0.3 -0.3 0.0508">
@@ -46,7 +46,7 @@
         <inertial pos="0 0 0.0508" mass="1.5" diaginertia="0.00280241 0.00280241 0.00302419" />
         <body name="back_right_wheel" pos="0 0 0">
           <joint name="back_right_drive_joint" type="hinge" axis="0 1 0" armature="0.00455625" />
-          <geom name="back_right_wheel_geom" type="sphere" size="0.0508" mass="0.25" friction="1.1 0.005 0.0001" condim="4" solref="0.02 1" solimp="0.9 0.95 0.001" priority="1" />
+          <geom name="back_right_wheel_geom" type="sphere" size="0.0508" mass="0.25" friction="1.1 0.005 0.0001" condim="3" solref="0.02 1" solimp="0.9 0.95 0.001" priority="1" />
         </body>
       </body>
       <geom name="intake_ramp" type="box" pos="0.539964 0 0.112714" size="0.147432 0.28 0.005" xyaxes="0.707107 0 -0.707107 0 1 0" />

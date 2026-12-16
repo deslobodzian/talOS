@@ -1146,12 +1146,10 @@ TEST(RobotModelFieldTest, SwerveRobotPassesUnderAnOverheadClearance) {
 // the chassis is still (below 1e-3 m/s and 1e-3 rad/s, within 1 mm of where
 // it started in x and y), MuJoCo warned nothing, its beam breaks read open,
 // and only its wheels touch anything, each of them the robot carpet. Every
-// mechanism joint stays below kResidualRadPerS: on a free chassis the CG
-// solver leaves the light belted intake rollers a residual that does not
-// decay, changing sign and disagreeing with their driver's (measured
-// 3.5e-4 rad/s at most with no contact but the wheels'; a welded rig's
-// joints are still to 1e-12), and the bound keeps a contact pushing a part
-// from hiding in it.
+// mechanism joint stays below kResidualRadPerS (Newton + belted secondary
+// roller armature/damping brings swerve_robot residual down to ~3.6e-7 rad/s
+// and shooter_rig to ~2.4e-13 rad/s, keeping any spurious contact force from
+// hiding inside the tolerance).
 TEST_P(RobotModelTest, RestsStillOnTheCarpetOnItsWheels) {
   const Robot& robot = GetParam();
   const std::vector<PlantMotor> motors = Motors(robot);
@@ -1173,7 +1171,7 @@ TEST_P(RobotModelTest, RestsStillOnTheCarpetOnItsWheels) {
   EXPECT_LT(mju_norm3(velocity.data()), 1e-3) << "rad/s";
   const mjtNum* position = At(d->xpos, 3, chassis);
   EXPECT_LT(std::hypot(position[0], position[1]), 1e-3);
-  constexpr double kResidualRadPerS = 5e-3;
+  constexpr double kResidualRadPerS = 1e-5;
   double residual = 0.0;
   for (int dof = robot.free_root ? 6 : 0; dof < m->nv; ++dof) {
     residual = std::max(residual, std::abs(d->qvel[dof]));

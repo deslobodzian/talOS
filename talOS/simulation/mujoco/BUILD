@@ -598,6 +598,8 @@ cc_test(
         "testdata/arm/arm.xml",
         "testdata/rover/rover.xml",
         "//talOS/simulation/mujoco/arena:arena.xml",
+        "//talOS/simulation/mujoco/robots:examples/shooter_rig.xml",
+        "//talOS/simulation/mujoco/robots:examples/swerve_robot.xml",
         "//talOS/simulation/mujoco/robots:testdata/mujoco_rig/robot.xml",
     ],
     env = {
@@ -605,11 +607,30 @@ cc_test(
         "ARM_XML": "$(rlocationpath testdata/arm/arm.xml)",
         "RIG_XML": "$(rlocationpath //talOS/simulation/mujoco/robots:testdata/mujoco_rig/robot.xml)",
         "ROVER_XML": "$(rlocationpath testdata/rover/rover.xml)",
+        "SHOOTER_RIG_XML": "$(rlocationpath //talOS/simulation/mujoco/robots:examples/shooter_rig.xml)",
+        "SWERVE_ROBOT_XML": "$(rlocationpath //talOS/simulation/mujoco/robots:examples/swerve_robot.xml)",
     },
     deps = [
         ":model_audit",
         ":plant",
         ":plant_test_support",
+        "//talOS/hardware:sim_physics",
+        "@googletest//:gtest_main",
+        "@mujoco",
+        "@rules_cc//cc/runfiles",
+    ],
+)
+
+cc_test(
+    name = "swerve_mujoco_parity_test",
+    size = "small",
+    srcs = ["swerve_mujoco_parity_test.cc"],
+    data = ["//talOS/simulation/mujoco/robots:examples/swerve_robot.xml"],
+    env = {"SWERVE_ROBOT_XML": "$(rlocationpath //talOS/simulation/mujoco/robots:examples/swerve_robot.xml)"},
+    deps = [
+        ":plant",
+        "//talOS/dynamics:dc_motor_model",
+        "//talOS/hardware:codecs",
         "//talOS/hardware:sim_physics",
         "@googletest//:gtest_main",
         "@mujoco",

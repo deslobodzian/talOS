@@ -43,7 +43,7 @@ _DEFAULT_FRICTION = "0.6 0.005 0.0001"
 _BUMPER_FRICTION = "0.8 0.005 0.0001"
 _WHEEL_CONTACT = {
     "friction": "1.1 0.005 0.0001",
-    "condim": "4",
+    "condim": "3",
     "solref": "0.02 1",
     "solimp": "0.9 0.95 0.001",
     "priority": "1",

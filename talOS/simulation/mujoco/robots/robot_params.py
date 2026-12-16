@@ -11,12 +11,15 @@ REQ-DEV-41, REQ-DEV-53.
 import math
 
 # Default swerve wheel contact settings (README.md "Contact", REQ-DEV-53).
-# condim=4 enables calibrated torsional scrub on the contact patch so wheels
-# resist zero-cost free-spinning yaw scrub on carpet.
+# condim=3 (isotropic sliding friction only) is required as the default under
+# cone="elliptic" + impratio=10: MuJoCo's elliptic cone sets R_tors / R_slide =
+# (mu_slide / mu_tors)^2 (~48,400 for 1.1 / 0.005), so condim=4 projects active
+# steering spin into severe normal-force conic dilatancy (+3.8x static load at
+# 6 V steer) and spurious wheel slip. condim=4/6 remain explicit opt-ins.
 DEFAULT_WHEEL_FRICTION = 1.1
 DEFAULT_WHEEL_TORSIONAL_FRICTION_M = 0.005
 DEFAULT_WHEEL_ROLLING_FRICTION_M = 0.0001
-DEFAULT_WHEEL_CONDIM = 4
+DEFAULT_WHEEL_CONDIM = 3
 WHEEL_CONDIM_OPTIONS = (3, 4, 6)
 
 # Coaxial drive-steer couple ratio limit in CTRE rotor-space units
