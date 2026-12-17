@@ -47,6 +47,10 @@ namespace talos::simulation::mujoco {
 // arrays); Configure refuses a field with more.
 inline constexpr uint32_t kMaxGamePieces = 640;
 
+// The most distinct visual game-piece classes /sim/telemetry/pieces carries
+// (sim.GamePieces::classes).
+inline constexpr uint8_t kMaxPieceClasses = 8;
+
 // The most cameras /sim/state/vision carries (sim.VisionVisibility's arrays).
 inline constexpr std::size_t kMaxVisionCameras = 8;
 
@@ -142,6 +146,10 @@ class MujocoGatewayExtension final : public GatewayExtension {
     int body_id{-1};
     float radius_m{0.0F};
     uint8_t class_id{0};
+    ::sim::PieceShape shape{::sim::PieceShape::Sphere};
+    float shape_radius_m{0.0F};
+    float half_length_m{0.0F};
+    uint32_t rgba_mask{0xF2C94CFFU};
   };
 
   // Assembles the world (README.md "The MuJoCo gateway") and attaches it to

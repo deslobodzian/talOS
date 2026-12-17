@@ -22,18 +22,36 @@ struct MatchState {
   period: MatchPeriod;
 }
 
-// Where a field's game pieces are, on /sim/telemetry/pieces (8336 B; layout
+// Shape primitive for a game-piece visual class in sim.GamePieces (REQ-DEV-43).
+enum PieceShape : ubyte { Sphere = 0, Cylinder = 1 }
+
+// Visual geometry and color descriptor for a game-piece class (16 B).
+struct PieceClass {
+  shape: PieceShape;
+  radius_m: float;
+  half_length_m: float;
+  rgba_mask: uint;  // packed 0xRRGGBBAA
+}
+
+// Where a field's game pieces are, on /sim/telemetry/pieces (14232 B; layout
 // pinned in sim_layout_asserts.cc and docs/DATA_FLOW.md), for Studio's 3D
 // viewport (REQ-DEV-43). Piece i is the field model's i-th free body in body
 // order (the robot's never); entries at and past pieces_count are zero.
 struct GamePieces {
   sample_time_ns: ulong;   // node clock, as /sim/state/match
   pieces_count: uint;      // at most 640
-  radius_m: float;         // the first piece's bounding radius; every piece's
+  radius_m: float;         // the first piece's bounding radius
   x_m: [float:640];        // field frame: the model's world, metres
   y_m: [float:640];
   z_m: [float:640];
   in_play: [bool:640];     // false: the game holds it out of play
+  classes_count: ubyte;    // at most 8 (0 = legacy uniform spheres)
+  classes: [PieceClass:8];
+  class_id: [ubyte:640];   // per-piece index into classes[]
+  qw_frac: [short:640];    // unit quaternion (w,x,y,z) quantized by 32767;
+  qx_frac: [short:640];    // (0,0,0,0) treated as identity (1,0,0,0)
+  qy_frac: [short:640];
+  qz_frac: [short:640];
 }
 
 // 6-DoF simulated robot chassis pose and twist in the field frame, on

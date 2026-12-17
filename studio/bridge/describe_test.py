@@ -51,7 +51,7 @@ class BridgeDescribe(unittest.TestCase):
         self.assertTrue(pieces["optional"])
         self.assertTrue(pieces["observer"])
         self.assertEqual(pieces["schema"], "sim.GamePieces")
-        self.assertEqual(pieces["message_bytes"], 8336)
+        self.assertEqual(pieces["message_bytes"], 14232)
         self.assertEqual(pieces["slots"], 8)
 
     # REQ-SAFE-35

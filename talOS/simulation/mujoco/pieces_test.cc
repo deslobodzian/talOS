@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <numbers>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -344,30 +345,54 @@ TEST(MujocoGatewayPieces, RefusesMoreThan640AndAcceptsHeterogeneousPieces) {
   }
   // Heterogeneous field: Coral cylinder (r=0.057, h=0.15) + Algae sphere
   // (r=0.206) loads cleanly without throwing, recording distinct per-piece
-  // bounding radii and shape classes.
+  // bounding radii, shape classes, RGBA colors, and quantized quaternions.
   {
     const std::filesystem::path hetero_path =
         std::filesystem::path(::testing::TempDir()) / "reefscape_hetero.xml";
     std::ofstream file(hetero_path);
-    file << R"(<mujoco><worldbody>
-      <body name="coral_0" pos="2 2 0.2"><freejoint/>
-        <geom type="cylinder" size="0.057 0.15" mass="0.3"/></body>
+    file << R"(<mujoco><compiler angle="radian"/><worldbody>
+      <body name="coral_0" pos="2 2 0.2" euler="1.5707963 0 0"><freejoint/>
+        <geom type="cylinder" size="0.057 0.15" mass="0.3" rgba="0.94 0.96 0.98 1"/></body>
       <body name="algae_0" pos="3 2 0.25"><freejoint/>
-        <geom type="sphere" size="0.206" mass="0.68"/></body>
+        <geom type="sphere" size="0.206" mass="0.68" rgba="0.08 0.72 0.65 1"/></body>
       <body name="coral_1" pos="4 2 0.2"><freejoint/>
-        <geom type="cylinder" size="0.057 0.15" mass="0.3"/></body>
+        <geom type="cylinder" size="0.057 0.15" mass="0.3" rgba="0.94 0.96 0.98 1"/></body>
     </worldbody></mujoco>)";
     file.close();
     Assembly a(WriteConfig("pieces_hetero", kWelded, hetero_path.string(), ""),
                {}, {.start_x_m = 0.0, .start_y_m = 0.0});
     a.Tick(0, Assembly::kStartUs);
-    EXPECT_EQ(a.extension.game_pieces().pieces_count(), 3u);
+    const ::sim::GamePieces& pieces = a.extension.game_pieces();
+    EXPECT_EQ(pieces.pieces_count(), 3u);
+    EXPECT_EQ(pieces.classes_count(), 2u);
+    EXPECT_EQ(pieces.classes()->Get(0)->shape(), ::sim::PieceShape::Cylinder);
+    EXPECT_NEAR(pieces.classes()->Get(0)->radius_m(), 0.057F, 1e-5F);
+    EXPECT_NEAR(pieces.classes()->Get(0)->half_length_m(), 0.15F, 1e-5F);
+    EXPECT_EQ(pieces.classes()->Get(0)->rgba_mask(), 0xF0F5FAFFU);
+    EXPECT_EQ(pieces.classes()->Get(1)->shape(), ::sim::PieceShape::Sphere);
+    EXPECT_NEAR(pieces.classes()->Get(1)->radius_m(), 0.206F, 1e-5F);
+    EXPECT_EQ(pieces.classes()->Get(1)->half_length_m(), 0.0F);
+    EXPECT_EQ(pieces.classes()->Get(1)->rgba_mask(), 0x14B8A6FFU);
+    EXPECT_EQ(pieces.class_id()->Get(0), 0u);
+    EXPECT_EQ(pieces.class_id()->Get(1), 1u);
+    EXPECT_EQ(pieces.class_id()->Get(2), 0u);
+    // coral_0 is rotated +90 deg about +X: (w, x, y, z) ~ (0.7071, 0.7071, 0,
+    // 0).
+    const double inv_sqrt2 = 0.5 * std::numbers::sqrt2;
+    EXPECT_NEAR(static_cast<double>(pieces.qw_frac()->Get(0)) / 32767.0,
+                inv_sqrt2, 1e-2);
+    EXPECT_NEAR(static_cast<double>(pieces.qx_frac()->Get(0)) / 32767.0,
+                inv_sqrt2, 1e-2);
+    EXPECT_NEAR(static_cast<double>(pieces.qw_frac()->Get(2)) / 32767.0, 1.0,
+                1e-2);
     const auto meta = a.extension.piece_metadata();
     ASSERT_EQ(meta.size(), 3u);
     EXPECT_NEAR(meta[0].radius_m, std::hypot(0.057, 0.15), 1e-3F);
     EXPECT_NEAR(meta[1].radius_m, 0.206F, 1e-4F);
     EXPECT_EQ(meta[0].class_id, meta[2].class_id);
     EXPECT_NE(meta[0].class_id, meta[1].class_id);
+    EXPECT_EQ(meta[0].shape, ::sim::PieceShape::Cylinder);
+    EXPECT_EQ(meta[1].shape, ::sim::PieceShape::Sphere);
   }
   // 640 pass the pieces' checks: what refuses them is ArenaRules, which this
   // model does not meet.

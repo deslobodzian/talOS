@@ -196,7 +196,7 @@ TEST(PiecesFeed, HeldBackClientGetsOneLaterDeltaNotABacklog) {
         });
   };
   ASSERT_TRUE(pump());
-  EXPECT_EQ(sent.back().size(), kMaxPiecesMessageBytes);
+  EXPECT_EQ(sent.back().size(), kMaxPiecesV1MessageBytes);
   EXPECT_EQ(EgressBudget::framed(sent.back().size()), 10274u);
 
   // Twenty messages while the budget refuses: pieces 0 to 19, one each,
@@ -786,9 +786,10 @@ TEST(PiecesFeed, NonPositiveNonFiniteAndTinyRatesNeverOverflowOrSpin) {
   ASSERT_TRUE(feed.Pump(state, 0, 28000.0, yes, count_send));
   EXPECT_EQ(sends, 1u);
 
-  // Deplete allowance (just spent 10,274 B) and request a tiny rate whose wait
-  // exceeds INT64_MAX ns.
-  Move(message, 0, 0.1F);
+  // Deplete remaining allowance (keyframe spent 10,274 B of the 15,522 B
+  // allowance; a 640-piece delta needs 10,274 B > 5,248 B remaining) and
+  // request a tiny rate whose wait exceeds INT64_MAX ns.
+  for (std::uint32_t i = 0; i < kMaxPieces; ++i) Move(message, i, 0.1F);
   ASSERT_TRUE(IngestPieces(state, message));
   EXPECT_FALSE(feed.Pump(state, 1'000, 1e-12, yes, count_send));
   EXPECT_EQ(feed.wait_ns(), kNeverNs);
@@ -801,7 +802,7 @@ TEST(PiecesFeed, NonPositiveNonFiniteAndTinyRatesNeverOverflowOrSpin) {
   ASSERT_TRUE(IngestPieces(near_state, near_msg));
   ASSERT_TRUE(
       feed_near_max.Pump(near_state, kNeverNs - 100, 28000.0, yes, count_send));
-  Move(near_msg, 0, 0.1F);
+  for (std::uint32_t i = 0; i < kMaxPieces; ++i) Move(near_msg, i, 0.1F);
   ASSERT_TRUE(IngestPieces(near_state, near_msg));
   EXPECT_FALSE(
       feed_near_max.Pump(near_state, kNeverNs - 50, 28000.0, yes, count_send));
@@ -873,6 +874,183 @@ TEST(AffordProgrammerSend, GuardsOverflowInvalidRatesAndDuplicateDriveSlots) {
   EXPECT_EQ(slots.Budget('a'), nullptr);
   EXPECT_FALSE(slots.Admit('d').evicted.has_value());
   EXPECT_EQ(slots.clients(), (std::vector<char>{'c', 'd'}));
+}
+
+struct DecodedV2 {
+  bool keyframe{false};
+  std::uint8_t classes_count{0};
+  std::uint32_t count{0};
+  float fallback_radius_m{0.0F};
+  std::uint64_t sample_time_ns{0};
+  std::vector<PieceClassState> classes;
+  struct Record {
+    bool in_play{false};
+    std::uint8_t class_id{0};
+    std::int32_t x_mm{0}, y_mm{0}, z_mm{0};
+    std::int16_t qw{0}, qx{0}, qy{0}, qz{0};
+    bool operator==(const Record&) const = default;
+  };
+  std::map<std::uint16_t, Record> records;
+};
+
+DecodedV2 DecodeV2(std::string_view bytes) {
+  DecodedV2 out;
+  EXPECT_EQ(bytes.substr(0, 4), "PCS2");
+  EXPECT_EQ(static_cast<unsigned char>(bytes[4]) & ~kPiecesKeyframe, 0u);
+  out.keyframe = (bytes[4] & 1) != 0;
+  out.classes_count = static_cast<std::uint8_t>(bytes[5]);
+  const auto records = Read<std::uint16_t>(bytes, 6);
+  out.count = Read<std::uint32_t>(bytes, 8);
+  out.fallback_radius_m = std::bit_cast<float>(Read<std::uint32_t>(bytes, 12));
+  out.sample_time_ns = Read<std::uint64_t>(bytes, 16);
+  const std::size_t class_table_bytes =
+      out.keyframe ? std::size_t{out.classes_count} * kPieceClassBytes : 0u;
+  EXPECT_EQ(bytes.size(), kPiecesHeaderBytes + class_table_bytes +
+                              std::size_t{records} * kPiece2RecordBytes);
+  std::size_t at = kPiecesHeaderBytes;
+  if (out.keyframe) {
+    for (std::uint8_t c = 0; c < out.classes_count; ++c) {
+      out.classes.push_back(PieceClassState{
+          .shape = static_cast<std::uint8_t>(bytes[at]),
+          .radius_m = std::bit_cast<float>(Read<std::uint32_t>(bytes, at + 4)),
+          .half_length_m =
+              std::bit_cast<float>(Read<std::uint32_t>(bytes, at + 8)),
+          .rgba_mask = Read<std::uint32_t>(bytes, at + 12),
+      });
+      at += kPieceClassBytes;
+    }
+  }
+  for (std::size_t r = 0; r < records; ++r) {
+    EXPECT_EQ(static_cast<unsigned char>(bytes[at + 2]) & ~kPieceInPlay, 0u);
+    out.records[Read<std::uint16_t>(bytes, at)] = {
+        .in_play = (bytes[at + 2] & 1) != 0,
+        .class_id = static_cast<std::uint8_t>(bytes[at + 3]),
+        .x_mm = static_cast<std::int32_t>(Read<std::uint32_t>(bytes, at + 4)),
+        .y_mm = static_cast<std::int32_t>(Read<std::uint32_t>(bytes, at + 8)),
+        .z_mm = static_cast<std::int32_t>(Read<std::uint32_t>(bytes, at + 12)),
+        .qw = static_cast<std::int16_t>(Read<std::uint16_t>(bytes, at + 16)),
+        .qx = static_cast<std::int16_t>(Read<std::uint16_t>(bytes, at + 18)),
+        .qy = static_cast<std::int16_t>(Read<std::uint16_t>(bytes, at + 20)),
+        .qz = static_cast<std::int16_t>(Read<std::uint16_t>(bytes, at + 22)),
+    };
+    at += kPiece2RecordBytes;
+  }
+  return out;
+}
+
+// REQ-DEV-43: uniform single-sphere classes still emit PCS1 for backward
+// compatibility, while heterogeneous or cylinder pieces emit PCS2 with class
+// descriptors and quaternion + class_id delta diffing.
+TEST(PiecesFeed, Pcs2HeterogeneousClassesAndQuaternionDeltas) {
+  // Single Sphere class -> PCS1.
+  {
+    PiecesState state;
+    ::sim::GamePieces sphere_msg = Message(2, 100);
+    sphere_msg.mutate_classes_count(1);
+    sphere_msg.mutable_classes()->Mutate(
+        0, ::sim::PieceClass{::sim::PieceShape::Sphere, 0.075F, 0.0F,
+                             0xF2C94CFFU});
+    ASSERT_TRUE(IngestPieces(state, sphere_msg));
+    PiecesFeed feed;
+    std::string sent;
+    ASSERT_TRUE(feed.Pump(
+        state, NextSecond(), kAmpleRate, [](std::size_t) { return true; },
+        [&](std::string_view bytes) {
+          sent.assign(bytes);
+          return true;
+        }));
+    EXPECT_EQ(sent.substr(0, 4), "PCS1");
+  }
+
+  // Heterogeneous Coral (cylinder) + Algae (sphere) -> PCS2.
+  PiecesState state;
+  ::sim::GamePieces msg = Message(2, 1000);
+  msg.mutate_classes_count(2);
+  msg.mutable_classes()->Mutate(
+      0, ::sim::PieceClass{::sim::PieceShape::Cylinder, 0.057F, 0.15F,
+                           0xF0F5FAFFU});
+  msg.mutable_classes()->Mutate(
+      1,
+      ::sim::PieceClass{::sim::PieceShape::Sphere, 0.206F, 0.0F, 0x14B8A6FFU});
+  msg.mutable_class_id()->Mutate(0, 0);
+  msg.mutable_class_id()->Mutate(1, 1);
+  msg.mutable_qw_frac()->Mutate(0, 23170);
+  msg.mutable_qx_frac()->Mutate(0, 23170);
+  // Piece 1 has (0,0,0,0) -> canonicalized to identity (32767, 0, 0, 0).
+  ASSERT_TRUE(IngestPieces(state, msg));
+
+  PiecesFeed feed;
+  std::vector<std::string> sent;
+  const auto pump = [&] {
+    return feed.Pump(
+        state, NextSecond(), kAmpleRate, [](std::size_t) { return true; },
+        [&](std::string_view bytes) {
+          sent.emplace_back(bytes);
+          return true;
+        });
+  };
+  ASSERT_TRUE(pump());
+  const DecodedV2 key = DecodeV2(sent.back());
+  EXPECT_TRUE(key.keyframe);
+  EXPECT_EQ(key.classes_count, 2u);
+  EXPECT_EQ(key.count, 2u);
+  ASSERT_EQ(key.classes.size(), 2u);
+  EXPECT_EQ(key.classes[0], (PieceClassState{1, 0.057F, 0.15F, 0xF0F5FAFFU}));
+  EXPECT_EQ(key.classes[1], (PieceClassState{0, 0.206F, 0.0F, 0x14B8A6FFU}));
+  EXPECT_EQ(key.records.at(0),
+            (DecodedV2::Record{true, 0, 0, 0, 75, 23170, 23170, 0, 0}));
+  EXPECT_EQ(key.records.at(1),
+            (DecodedV2::Record{true, 1, 1000, -2000, 75, 32767, 0, 0, 0}));
+
+  // Rotating piece 0 in place (no xyz change) emits a 1-record PCS2 delta.
+  msg.mutate_sample_time_ns(2000);
+  msg.mutable_qy_frac()->Mutate(0, 1000);
+  ASSERT_TRUE(IngestPieces(state, msg));
+  ASSERT_TRUE(pump());
+  const DecodedV2 rot_delta = DecodeV2(sent.back());
+  EXPECT_FALSE(rot_delta.keyframe);
+  EXPECT_EQ(rot_delta.records.size(), 1u);
+  EXPECT_EQ(rot_delta.records.at(0).qy, 1000);
+
+  // Changing piece 1's class_id emits a 1-record PCS2 delta.
+  msg.mutate_sample_time_ns(3000);
+  msg.mutable_class_id()->Mutate(1, 0);
+  ASSERT_TRUE(IngestPieces(state, msg));
+  ASSERT_TRUE(pump());
+  const DecodedV2 class_delta = DecodeV2(sent.back());
+  EXPECT_FALSE(class_delta.keyframe);
+  EXPECT_EQ(class_delta.records.size(), 1u);
+  EXPECT_EQ(class_delta.records.at(1).class_id, 0u);
+
+  // Invalid class_id or classes_count is refused without mutating state.
+  ::sim::GamePieces bad_cid = msg;
+  bad_cid.mutable_class_id()->Mutate(0, 2);
+  EXPECT_FALSE(IngestPieces(state, bad_cid));
+  ::sim::GamePieces bad_cc = msg;
+  bad_cc.mutate_classes_count(9);
+  EXPECT_FALSE(IngestPieces(state, bad_cc));
+  EXPECT_EQ(state.sample_time_ns, 3000u);
+
+  // Worst-case 640-piece 8-class PCS2 keyframe fits kMaxPiecesMessageBytes.
+  ::sim::GamePieces full = Message(kMaxPieces, 4000);
+  full.mutate_classes_count(kMaxPieceClasses);
+  for (std::uint8_t c = 0; c < kMaxPieceClasses; ++c) {
+    full.mutable_classes()->Mutate(
+        c, ::sim::PieceClass{::sim::PieceShape::Cylinder, 0.05F, 0.15F,
+                             0xFFFFFFFFU});
+  }
+  PiecesState full_state;
+  ASSERT_TRUE(IngestPieces(full_state, full));
+  PiecesFeed full_feed;
+  std::string full_sent;
+  ASSERT_TRUE(full_feed.Pump(
+      full_state, NextSecond(), kAmpleRate, [](std::size_t) { return true; },
+      [&](std::string_view bytes) {
+        full_sent.assign(bytes);
+        return true;
+      }));
+  EXPECT_EQ(full_sent.size(), kMaxPiecesMessageBytes);
+  EXPECT_EQ(full_sent.size(), 15512u);
 }
 
 }  // namespace

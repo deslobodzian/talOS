@@ -589,12 +589,13 @@ cc_test(
 
 cc_library(
     name = "model_audit",
+    testonly = True,
     srcs = [
         "model_audit.cc",
         "plant_internal.h",
     ],
     hdrs = ["model_audit.h"],
-    visibility = ["//talOS/simulation/mujoco:__subpackages__"],
+    visibility = ["//visibility:public"],
     deps = [
         ":plant",
         "@mujoco",

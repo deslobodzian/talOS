@@ -8,9 +8,20 @@ import {test} from 'node:test';
 
 import * as THREE from 'three';
 
-import {KEYFRAME_EVERY, MAX_HISTORY_BYTES, MAX_PIECES, PiecesDecoder, PiecesHistory, type PiecesSnapshot, pieceMatrices} from '../src/data/pieces';
+import {
+  DEFAULT_PIECE_RGBA,
+  isPiecesMessage,
+  KEYFRAME_EVERY,
+  MAX_HISTORY_BYTES,
+  MAX_PIECES,
+  PiecesDecoder,
+  PiecesHistory,
+  PieceShape,
+  type PiecesSnapshot,
+  pieceMatrices
+} from '../src/data/pieces';
 import {FIELD_MODEL_ROTATION_X} from '../src/panels/pose3d/field_model';
-import {type PieceRecord, piecesMessage} from './pieces_message';
+import {type PieceRecord, piecesMessage, piecesV2Message} from './pieces_message';
 
 // REQ-DEV-43
 test('a keyframe, then a delta, decode to the latest view', () => {
@@ -107,7 +118,7 @@ test('PiecesDecoder rejects non-finite or negative radii, excessive counts, dupl
 
   // Wrong magic, truncated header, and trailing garbage byte.
   const badMagic = piecesMessage(true, 0, 0.075, 16n, []);
-  badMagic[3] = 0x32;  // "PCS2"
+  badMagic[3] = 0x58;  // "PCSX"
   assert.throws(() => decoder.apply(badMagic));
   assert.throws(() => decoder.apply(piecesMessage(true, 0, 0.075, 16n, []).slice(0, 23)));
   const withTrailing = new Uint8Array(25);
@@ -385,4 +396,94 @@ test('the history drops its oldest records past its byte bound, and starts over 
                      [{index: 0, in_play: false, x_mm: 1, y_mm: 2, z_mm: 3}]));
   assert.equal(history.at(4n), null);
   sameView(history.at(BigInt(records)), decoder.snapshot(), 'after the restart');
+});
+
+// REQ-DEV-43: PCS2 decodes heterogeneous cylinder+sphere classes, quaternions,
+// rotation-in-place and class_id deltas, and replays them in PiecesHistory.
+test('PCS2 decodes heterogeneous classes, quaternions, and replays history deltas', () => {
+  const coralClass = {
+    shape: PieceShape.Cylinder,
+    radius_m: 0.05715,
+    half_length_m: 0.151,
+    rgba: 0xf0f5faff
+  };
+  const algaeClass = {
+    shape: PieceShape.Sphere,
+    radius_m: 0.206375,
+    half_length_m: 0,
+    rgba: 0x14b8a6ff
+  };
+  const classes = [coralClass, algaeClass];
+
+  const key = piecesV2Message(true, 2, 0.16, 100n, classes, [
+    {
+      index: 0, in_play: true, class_id: 0,
+      x_mm: 2000, y_mm: 3000, z_mm: 150,
+      qw: 23170, qx: 23170, qy: 0, qz: 0
+    },
+    {
+      index: 1, in_play: true, class_id: 1,
+      x_mm: 4000, y_mm: 2000, z_mm: 206,
+      qw: 0, qx: 0, qy: 0, qz: 0  // treated as identity (1, 0, 0, 0)
+    }
+  ]);
+  assert.ok(isPiecesMessage(key));
+
+  const decoder = new PiecesDecoder();
+  const history = new PiecesHistory();
+
+  // PCS1 snapshot carries default yellow sphere class.
+  assert.ok(decoder.apply(piecesMessage(true, 1, 0.075, 50n, [
+    {index: 0, in_play: true, x_mm: 0, y_mm: 0, z_mm: 75}])));
+  assert.equal(decoder.snapshot()!.classes![0].rgba, DEFAULT_PIECE_RGBA);
+
+  // Switch cleanly to PCS2 keyframe.
+  assert.ok(decoder.apply(key));
+  const snap0 = decoder.snapshot()!;
+  history.record(snap0, 100n);
+  assert.equal(snap0.classes!.length, 2);
+  assert.equal(snap0.classes![0].shape, PieceShape.Cylinder);
+  assert.ok(Math.abs(snap0.classes![0].half_length_m - 0.151) < 1e-6);
+  assert.equal(snap0.classes![1].rgba, 0x14b8a6ff);
+  assert.deepEqual([...snap0.class_ids!], [0, 1]);
+  assert.ok(Math.abs(snap0.quats![0] - Math.SQRT1_2) < 1e-4);
+  assert.ok(Math.abs(snap0.quats![1] - Math.SQRT1_2) < 1e-4);
+  assert.deepEqual([...snap0.quats!.slice(4, 8)], [1, 0, 0, 0]);
+
+  // Rotation-only + class_id delta on piece 0 and piece 1.
+  const delta = piecesV2Message(false, 2, 0.16, 200n, classes, [
+    {
+      index: 0, in_play: true, class_id: 0,
+      x_mm: 2000, y_mm: 3000, z_mm: 150,
+      qw: 0, qx: 0, qy: 32767, qz: 0
+    },
+    {
+      index: 1, in_play: true, class_id: 0,
+      x_mm: 4000, y_mm: 2000, z_mm: 206,
+      qw: 32767, qx: 0, qy: 0, qz: 0
+    }
+  ]);
+  assert.ok(decoder.apply(delta));
+  const snap1 = decoder.snapshot()!;
+  history.record(snap1, 200n);
+
+  // History materializes both t=100 and t=200 accurately.
+  const at100 = history.at(100n)!;
+  assert.deepEqual([...at100.class_ids!], [0, 1]);
+  assert.ok(Math.abs(at100.quats![0] - Math.SQRT1_2) < 1e-4);
+
+  const at200 = history.at(200n)!;
+  assert.deepEqual([...at200.class_ids!], [0, 0]);
+  assert.ok(Math.abs(at200.quats![2] - 1) < 1e-6);
+
+  // Invalid PCS2 messages (bad classesCount, bad shape, invalid class_id) throw
+  // without corrupting state.
+  assert.throws(() => decoder.apply(
+      piecesV2Message(true, 1, 0.16, 300n, [], [], 0)));
+  assert.throws(() => decoder.apply(
+      piecesV2Message(true, 1, 0.16, 300n, [{...coralClass, shape: 9}], [])));
+  assert.throws(() => decoder.apply(
+      piecesV2Message(false, 2, 0.16, 300n, classes, [
+        {index: 0, in_play: true, class_id: 2, x_mm: 0, y_mm: 0, z_mm: 0}])));
+  assert.equal(decoder.snapshot()!.sample_time_ns, '200');
 });

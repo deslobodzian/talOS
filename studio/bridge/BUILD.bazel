@@ -67,9 +67,9 @@ cc_library(
 # The MuJoCo gateway's game pieces for Studio's 3D viewport (REQ-DEV-43):
 # the latest /sim/telemetry/pieces quantised to millimetres, and each
 # programmer client's keyframe and change-only messages under its budget.
-# Header-only, like :telemetry.
 cc_library(
     name = "pieces",
+    srcs = ["pieces.cc"],
     hdrs = ["pieces.h"],
     deps = [
         ":telemetry",

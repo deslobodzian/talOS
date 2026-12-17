@@ -67,6 +67,7 @@ import {
   readChassisFromStudio,
   structuralSceneRevision
 } from './scene_controller';
+import type {PiecesMeshTargets} from './pieces_interpolator';
 import type {CameraPreset} from './scene_geometry';
 import {
   AprilTagsMesh,
@@ -150,7 +151,7 @@ const Pose3dPanel = memo(function Pose3dPanel({config: rawConfig, setConfig}: Pa
   const cameraFrustumsRef = useRef<THREE.Group|null>(null);
   const aprilTagsRef = useRef<THREE.Group|null>(null);
   const worldPoolRef = useRef<WorldObjectsPool|null>(null);
-  const piecesMeshRef = useRef<THREE.InstancedMesh|null>(null);
+  const piecesMeshRef = useRef<PiecesMeshTargets|null>(null);
   const cameraRigRef = useRef<CameraRigHandle|null>(null);
 
   // Auto-load bridge-configured field and robot `.glb` models once per live

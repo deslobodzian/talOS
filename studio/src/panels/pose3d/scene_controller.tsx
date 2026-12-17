@@ -29,10 +29,13 @@ import type {ChannelInfo} from '../../data/types';
 import {readEgoPose3d, readWorldState} from '../../data/world_state';
 import {
   Ghost2DInterpolator,
-  PiecesInterpolator,
   Pose6DInterpolator,
   SwerveSmoothState
 } from './live_interpolator';
+import {
+  PiecesInterpolator,
+  type PiecesMeshTargets
+} from './pieces_interpolator';
 import {
   setRobotMechanismTargets,
   stepRobotMechanisms,
@@ -484,7 +487,7 @@ export function Pose3dSceneController({
   cameraFrustumsRef: MutableRefObject<THREE.Group|null>;
   aprilTagsRef: MutableRefObject<THREE.Group|null>;
   worldPoolRef: MutableRefObject<WorldObjectsPool|null>;
-  piecesMeshRef: MutableRefObject<THREE.InstancedMesh|null>;
+  piecesMeshRef: MutableRefObject<PiecesMeshTargets|null>;
   cameraRigRef: MutableRefObject<CameraRigHandle|null>;
   syncTrigger: number;
   onRobotStateChange: (visible: boolean, stale: boolean) => void;
@@ -537,7 +540,7 @@ export function Pose3dSceneController({
     lastCamGroup: null as THREE.Group|null,
     lastTagGroup: null as THREE.Group|null,
     lastPieces: null as PiecesSnapshot|null,
-    lastPiecesMesh: null as THREE.InstancedMesh|null,
+    lastPiecesMesh: null as PiecesMeshTargets|null,
     robotVisible: false,
     robotStale: false,
     robotPoseKey: '',

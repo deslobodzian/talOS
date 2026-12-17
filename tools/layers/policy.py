@@ -116,10 +116,14 @@ MUJOCO_PUBLIC_PLUGIN_TARGETS = frozenset({
     "talOS/simulation/mujoco:no_game_rules",
     "talOS/simulation/mujoco:gateway_runner",
     "talOS/simulation/mujoco:plant_testing",
+    "talOS/simulation/mujoco:model_audit",
 })
 MUJOCO_PLUGIN_NON_TESTONLY_TARGETS = tuple(sorted(
     t for t in MUJOCO_PUBLIC_PLUGIN_TARGETS
-    if t != "talOS/simulation/mujoco:plant_testing"
+    if t not in (
+        "talOS/simulation/mujoco:plant_testing",
+        "talOS/simulation/mujoco:model_audit",
+    )
 ))
 
 # Privileged framework libraries outside the stack's transport layers: no
@@ -371,6 +375,7 @@ MUJOCO_PLUGIN_CPP_HEADERS_LOWER = frozenset({
 MUJOCO_PLUGIN_TEST_CPP_HEADERS_LOWER = (
     MUJOCO_PLUGIN_CPP_HEADERS_LOWER | frozenset({
         "talos/simulation/mujoco/plant.h",
+        "talos/simulation/mujoco/model_audit.h",
     }))
 NEVER_EXEMPT_INCLUDES = frozenset({
     "talOS/node/access.h",

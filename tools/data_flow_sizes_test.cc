@@ -251,7 +251,7 @@ TEST(DataFlowSizesTest, SharedMemorySlotsAndRegistryLayout) {
   ExpectRtmsSlot<geometry::PoseEstimate, 72, 80>();
   ExpectRtmsSlot<geometry::OdometrySample, 56, 64>();
   ExpectRtmsSlot<sim::MatchState, 40, 48>();
-  ExpectRtmsSlot<sim::GamePieces, 8336, 8344>();
+  ExpectRtmsSlot<sim::GamePieces, 14232, 14240>();
   ExpectRtmsSlot<sim::ChassisPose, 104, 112>();
   ExpectRtmsSlot<sim::VisionVisibility, 112, 120>();
   ExpectRtmsSlot<sim::WheelContacts, 144, 152>();
@@ -260,10 +260,10 @@ TEST(DataFlowSizesTest, SharedMemorySlotsAndRegistryLayout) {
       rtms_slot_stride(sizeof(sim::GamePieces), alignof(sim::GamePieces)) *
       hw::sim::kPiecesSlots;
   static_assert(hw::sim::kPiecesSlots == 8);
-  static_assert(kPiecesRingBytes == 66752);
+  static_assert(kPiecesRingBytes == 113920);
   EXPECT_TRUE(is_pow_2(hw::sim::kPiecesSlots));
   EXPECT_EQ(hw::sim::kPiecesSlots, std::size_t{8});
-  EXPECT_EQ(kPiecesRingBytes, std::size_t{66752});
+  EXPECT_EQ(kPiecesRingBytes, std::size_t{113920});
 
   constexpr std::size_t kTelemetrySlot =
       rtms_slot_stride(tw::slot_bytes, kByteTopicAlignment);

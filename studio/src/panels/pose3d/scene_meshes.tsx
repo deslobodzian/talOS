@@ -5,7 +5,8 @@ import {useThree} from '@react-three/fiber';
 import * as THREE from 'three';
 
 import {usePieces} from '../../data/hooks';
-import {MAX_PIECES, pieceMatrices} from '../../data/pieces';
+import {MAX_PIECES} from '../../data/pieces';
+import {PiecesInterpolator, type PiecesMeshTargets} from './pieces_interpolator';
 import type {
   GhostKind,
   SimSceneCamera,
@@ -384,53 +385,69 @@ export function WorldObjectsMesh({
   return group ? <primitive object={group}/> : null;
 }
 
-// Persistent instanced sphere mesh for MuJoCo game pieces, allocated once and
-// updated in place without subscribing to React state when `meshRef` is driven
-// by an imperative scene controller.
+// Persistent dual instanced meshes (spheres + cylinders) for MuJoCo game
+// pieces, allocated once and updated in place without subscribing to React
+// state when `meshRef` is driven by an imperative scene controller.
 export function GamePiecesMesh({
   meshRef,
   onMeshChange
 }: {
-  meshRef?: MutableRefObject<THREE.InstancedMesh|null>;
+  meshRef?: MutableRefObject<PiecesMeshTargets|null>;
   onMeshChange?: () => void;
 }) {
-  const [mesh, setMesh] = useState<THREE.InstancedMesh|null>(null);
+  const [group, setGroup] = useState<THREE.Group|null>(null);
   const onMeshChangeRef = useRef(onMeshChange);
   onMeshChangeRef.current = onMeshChange;
 
   useEffect(() => {
-    const instanced = new THREE.InstancedMesh(
-        new THREE.SphereGeometry(1, 16, 12),
-        new THREE.MeshStandardMaterial({color: '#f2c94c'}), MAX_PIECES);
-    instanced.count = 0;
-    instanced.frustumCulled = false;
-    setMesh(instanced);
-    if (meshRef) meshRef.current = instanced;
+    const makeInstanced = (geometry: THREE.BufferGeometry, name: string) => {
+      const material = new THREE.MeshStandardMaterial({color: '#ffffff'});
+      const instanced = new THREE.InstancedMesh(geometry, material, MAX_PIECES);
+      instanced.name = name;
+      instanced.count = 0;
+      instanced.frustumCulled = false;
+      instanced.instanceColor =
+          new THREE.InstancedBufferAttribute(new Float32Array(MAX_PIECES * 3).fill(1), 3);
+      return instanced;
+    };
+    const spheres = makeInstanced(new THREE.SphereGeometry(1, 16, 12), 'game-pieces-spheres');
+    const cylinders =
+        makeInstanced(new THREE.CylinderGeometry(1, 1, 1, 20), 'game-pieces-cylinders');
+    const root = new THREE.Group();
+    root.name = 'game-pieces';
+    root.add(spheres, cylinders);
+    const targets: PiecesMeshTargets = {spheres, cylinders};
+    setGroup(root);
+    if (meshRef) meshRef.current = targets;
     onMeshChangeRef.current?.();
     return () => {
-      if (meshRef && meshRef.current === instanced) meshRef.current = null;
-      instanced.geometry.dispose();
-      (instanced.material as THREE.Material).dispose();
-      instanced.dispose();
+      if (meshRef && meshRef.current === targets) meshRef.current = null;
+      spheres.geometry.dispose();
+      (spheres.material as THREE.Material).dispose();
+      spheres.dispose();
+      cylinders.geometry.dispose();
+      (cylinders.material as THREE.Material).dispose();
+      cylinders.dispose();
     };
   }, [meshRef]);
 
-  return mesh ? <primitive object={mesh}/> : null;
+  return group ? <primitive object={group}/> : null;
 }
 
-// The game pieces in play, one instanced unit sphere scaled by their radius.
+// The game pieces in play, instanced spheres and oriented cylinders.
 export function GamePieces() {
   const pieces = usePieces();
   const {invalidate} = useThree();
-  const meshRef = useRef<THREE.InstancedMesh|null>(null);
+  const meshRef = useRef<PiecesMeshTargets|null>(null);
+  const interpRef = useRef<PiecesInterpolator|null>(null);
+  const interp = interpRef.current ?? (interpRef.current = new PiecesInterpolator());
 
   useEffect(() => {
-    const mesh = meshRef.current;
-    if (!mesh) return;
-    mesh.count = pieces ? pieceMatrices(pieces, mesh.instanceMatrix.array as Float32Array) : 0;
-    mesh.instanceMatrix.needsUpdate = true;
+    const targets = meshRef.current;
+    if (!targets) return;
+    interp.setTarget(pieces, 0, false, targets);
     invalidate();
-  }, [pieces, invalidate]);
+  }, [pieces, interp, invalidate]);
 
   return <GamePiecesMesh meshRef={meshRef}/>;
 }

@@ -69,9 +69,7 @@ bool AllFinite(const mjtNum* values, std::size_t count) {
   return true;
 }
 
-// sim.GamePieces's three coordinate arrays and its in-play flags hold
-// kMaxGamePieces entries after its 16 B header.
-static_assert(sizeof(::sim::GamePieces) == 16 + kMaxGamePieces * 13);
+static_assert(sizeof(::sim::GamePieces) == 14232);
 static_assert(sizeof(::sim::WheelContacts) == 144);
 static_assert(sizeof(::sim::VisionVisibility) == 112);
 
@@ -269,6 +267,12 @@ void MujocoGatewayExtension::PublishMatch(uint64_t now_us) {
 }
 
 void MujocoGatewayExtension::PublishPieces(uint64_t now_us) {
+  constexpr double kQuatQuantizeScale = 32767.0;
+  constexpr double kMinQuatNorm = 1e-9;
+  const auto quantize_quat = [](double component) -> int16_t {
+    return static_cast<int16_t>(
+        std::lround(std::clamp(component, -1.0, 1.0) * kQuatQuantizeScale));
+  };
   const mjData& data = *plant_->data();
   const uint64_t sample_time_ns = now_us * 1000;
   pieces_.mutate_sample_time_ns(sample_time_ns);
@@ -276,14 +280,37 @@ void MujocoGatewayExtension::PublishPieces(uint64_t now_us) {
   auto& y = *pieces_.mutable_y_m();
   auto& z = *pieces_.mutable_z_m();
   auto& in_play = *pieces_.mutable_in_play();
+  auto& qw = *pieces_.mutable_qw_frac();
+  auto& qx = *pieces_.mutable_qx_frac();
+  auto& qy = *pieces_.mutable_qy_frac();
+  auto& qz = *pieces_.mutable_qz_frac();
   for (std::size_t i = 0; i < piece_bodies_.size(); ++i) {
     const int body = piece_bodies_[i];
     const mjtNum* at = data.xpos + static_cast<std::ptrdiff_t>(body) * 3;
+    const mjtNum* quat = data.xquat + static_cast<std::ptrdiff_t>(body) * 4;
     const auto index = static_cast<flatbuffers::uoffset_t>(i);
     x.Mutate(index, static_cast<float>(at[0]));
     y.Mutate(index, static_cast<float>(at[1]));
     z.Mutate(index, static_cast<float>(at[2]));
     in_play.Mutate(index, game_ == nullptr || game_->InPlay(body));
+    double qw_val = 1.0;
+    double qx_val = 0.0;
+    double qy_val = 0.0;
+    double qz_val = 0.0;
+    if (AllFinite(quat, 4)) {
+      const double norm = std::sqrt(quat[0] * quat[0] + quat[1] * quat[1] +
+                                    quat[2] * quat[2] + quat[3] * quat[3]);
+      if (std::isfinite(norm) && norm > kMinQuatNorm) {
+        qw_val = quat[0] / norm;
+        qx_val = quat[1] / norm;
+        qy_val = quat[2] / norm;
+        qz_val = quat[3] / norm;
+      }
+    }
+    qw.Mutate(index, quantize_quat(qw_val));
+    qx.Mutate(index, quantize_quat(qx_val));
+    qy.Mutate(index, quantize_quat(qy_val));
+    qz.Mutate(index, quantize_quat(qz_val));
   }
   if (!pieces_publisher_) return;
   const auto status = pieces_publisher_->write(pieces_);

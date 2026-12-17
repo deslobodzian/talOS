@@ -7,16 +7,16 @@ import {test} from 'node:test';
 import * as THREE from 'three';
 
 import type {Pose} from '../src/core';
-import {MAX_PIECES, type PiecesSnapshot} from '../src/data/pieces';
+import {MAX_PIECES, PieceShape, type PiecesSnapshot} from '../src/data/pieces';
 import type {WheelContactsState} from '../src/data/sim_scene';
 import {
   AdaptiveCadence,
   Ghost2DInterpolator,
-  PiecesInterpolator,
   Pose6DInterpolator,
   shortestAngleDelta,
   SwerveSmoothState
 } from '../src/panels/pose3d/live_interpolator';
+import {PiecesInterpolator} from '../src/panels/pose3d/pieces_interpolator';
 import {
   bindRobotMechanisms,
   MECHANISM_ABSENT_GRACE_SEC,
@@ -374,6 +374,65 @@ test('PiecesInterpolator glides moving pieces at 60 Hz, snaps respawns/jumps > 1
   mesh.geometry.dispose();
   (mesh.material as THREE.Material).dispose();
   mesh.dispose();
+});
+
+// REQ-DEV-43: dual sphere+cylinder instanced rendering, cylinder +X pi/2 axis
+// alignment with MuJoCo +Z, per-instance colors, and shortest-arc quat nlerp.
+test('PiecesInterpolator renders dual sphere/cylinder pools with orientation and color', () => {
+  const interp = new PiecesInterpolator();
+  const spheres = new THREE.InstancedMesh(
+      new THREE.SphereGeometry(1, 8, 6), new THREE.MeshBasicMaterial(), MAX_PIECES);
+  const cylinders = new THREE.InstancedMesh(
+      new THREE.CylinderGeometry(1, 1, 1, 12), new THREE.MeshBasicMaterial(), MAX_PIECES);
+  const targets = {spheres, cylinders};
+
+  const classes = [
+    {shape: PieceShape.Cylinder, radius_m: 0.057, half_length_m: 0.151, rgba: 0xf0f5faff},
+    {shape: PieceShape.Sphere, radius_m: 0.206, half_length_m: 0, rgba: 0x14b8a6ff}
+  ];
+  const makeDual = (q0: [number, number, number, number], ts: string): PiecesSnapshot => ({
+    count: 2,
+    radius_m: 0.16,
+    sample_time_ns: ts,
+    positions: new Float32Array([1, 2, 0.3, 4, 5, 0.206]),
+    in_play: new Uint8Array([1, 1]),
+    classes,
+    class_ids: new Uint8Array([0, 1]),
+    quats: new Float32Array([...q0, 1, 0, 0, 0])
+  });
+
+  // Identity cylinder has local +Y axis rotated +pi/2 around +X -> world +Z.
+  assert.equal(interp.setTarget(makeDual([1, 0, 0, 0], '1000'), 0.0, true, targets), false);
+  assert.equal(cylinders.count, 1);
+  assert.equal(spheres.count, 1);
+  const mat = new THREE.Matrix4().fromArray(cylinders.instanceMatrix.array as Float32Array, 0);
+  const tip = new THREE.Vector3(0, 0.5, 0).applyMatrix4(mat);  // top cap of unit CylinderGeometry
+  near(tip.x, 1.0, 1e-5, 'cylinder top x');
+  near(tip.y, 2.0, 1e-5, 'cylinder top y');
+  near(tip.z, 0.3 + 0.151, 1e-5, 'cylinder top z along MuJoCo +Z');
+
+  // Verify per-instance colors were populated.
+  const cColor = new THREE.Color();
+  const sColor = new THREE.Color();
+  cylinders.getColorAt(0, cColor);
+  spheres.getColorAt(0, sColor);
+  assert.ok(cColor.r > 0.8 && cColor.g > 0.8 && cColor.b > 0.8, 'white Coral');
+  assert.ok(sColor.g > sColor.r && sColor.b > sColor.r, 'teal Algae');
+
+  // Rotate cylinder 90 deg about +Z using antipodal sign (-w, -x, -y, -z) -> must nlerp smoothly!
+  const s = Math.SQRT1_2;
+  assert.equal(interp.setTarget(makeDual([-s, 0, 0, -s], '1040'), 0.04, true, targets), true);
+  assert.equal(interp.step(FRAME_60HZ_S, targets), true);
+  let steps = 0;
+  while (interp.step(FRAME_60HZ_S, targets) && steps < 20) steps++;
+  assert.equal(interp.isActive(), false);
+
+  spheres.geometry.dispose();
+  (spheres.material as THREE.Material).dispose();
+  spheres.dispose();
+  cylinders.geometry.dispose();
+  (cylinders.material as THREE.Material).dispose();
+  cylinders.dispose();
 });
 
 // REQ-DEV-42, REQ-DEV-56

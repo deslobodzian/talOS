@@ -319,55 +319,130 @@ void MujocoGatewayExtension::Configure(
         " game pieces (free bodies besides the robot), more than the " +
         std::to_string(kMaxGamePieces) + " /sim/telemetry/pieces carries");
   }
-  const auto radius_and_type_of = [&compiled](int body) {
-    if (compiled.body_geomnum[body] <= 0) return std::pair{0.0F, -1};
+  constexpr uint32_t kDefaultPieceRgbaMask = 0xF2C94CFFU;
+  const auto pack_rgba = [](const float* rgba) -> uint32_t {
+    const auto to_byte = [](float c) -> uint32_t {
+      if (!std::isfinite(c)) return 255U;
+      const double clamped = std::clamp(static_cast<double>(c), 0.0, 1.0);
+      return static_cast<uint32_t>(std::lround(clamped * 255.0));
+    };
+    return (to_byte(rgba[0]) << 24U) | (to_byte(rgba[1]) << 16U) |
+           (to_byte(rgba[2]) << 8U) | to_byte(rgba[3]);
+  };
+  struct PieceGeomInfo {
+    float rbound_m{0.0F};
+    ::sim::PieceShape shape{::sim::PieceShape::Sphere};
+    float shape_radius_m{0.0F};
+    float half_length_m{0.0F};
+    uint32_t rgba_mask{kDefaultPieceRgbaMask};
+  };
+  const auto piece_info_of = [&compiled,
+                              &pack_rgba](int body) -> PieceGeomInfo {
+    PieceGeomInfo info;
+    if (compiled.body_geomnum[body] <= 0) return info;
     const int first = compiled.body_geomadr[body];
     const int count = compiled.body_geomnum[body];
     float max_r = 0.0F;
-    int primary_type = -1;
+    int primary_geom = -1;
     for (int g = first; g >= 0 && g < first + count && g < compiled.ngeom;
          ++g) {
-      if (primary_type < 0) primary_type = compiled.geom_type[g];
+      if (primary_geom < 0) primary_geom = g;
       const float r = static_cast<float>(compiled.geom_rbound[g]);
-      if (!std::isfinite(r) || r < 0.0F) return std::pair{r, primary_type};
+      if (!std::isfinite(r) || r < 0.0F) {
+        info.rbound_m = r;
+        return info;
+      }
       if (r > max_r) max_r = r;
     }
-    return std::pair{max_r, primary_type};
+    info.rbound_m = max_r;
+    if (primary_geom >= 0) {
+      const int geom_type = compiled.geom_type[primary_geom];
+      const mjtNum* gsize =
+          compiled.geom_size + static_cast<std::ptrdiff_t>(primary_geom) * 3;
+      if (geom_type == mjGEOM_CYLINDER) {
+        info.shape = ::sim::PieceShape::Cylinder;
+        info.shape_radius_m = (std::isfinite(gsize[0]) && gsize[0] > 0.0)
+                                  ? static_cast<float>(gsize[0])
+                                  : max_r;
+        info.half_length_m = (std::isfinite(gsize[1]) && gsize[1] > 0.0)
+                                 ? static_cast<float>(gsize[1])
+                                 : 0.0F;
+      } else {
+        info.shape = ::sim::PieceShape::Sphere;
+        info.shape_radius_m = (geom_type == mjGEOM_SPHERE &&
+                               std::isfinite(gsize[0]) && gsize[0] > 0.0)
+                                  ? static_cast<float>(gsize[0])
+                                  : max_r;
+        info.half_length_m = 0.0F;
+      }
+      const int matid = compiled.geom_matid[primary_geom];
+      const float* raw_rgba =
+          (matid >= 0 && matid < compiled.nmat)
+              ? (compiled.mat_rgba + static_cast<std::ptrdiff_t>(matid) * 4)
+              : (compiled.geom_rgba +
+                 static_cast<std::ptrdiff_t>(primary_geom) * 4);
+      info.rgba_mask = pack_rgba(raw_rgba);
+    }
+    return info;
   };
   struct PieceClassKey {
-    int geom_type{-1};
+    ::sim::PieceShape shape{::sim::PieceShape::Sphere};
     int radius_mm{0};
+    int half_length_mm{0};
+    uint32_t rgba_mask{0};
+    ::sim::PieceClass descriptor{};
   };
   std::vector<PieceClassKey> seen_classes;
   std::vector<PieceMetadata> new_piece_metadata;
   new_piece_metadata.reserve(new_piece_bodies.size());
   for (const int body : new_piece_bodies) {
-    const auto [radius, geom_type] = radius_and_type_of(body);
-    if (!std::isfinite(radius) || radius < 0.0F) {
+    const PieceGeomInfo info = piece_info_of(body);
+    if (!std::isfinite(info.rbound_m) || info.rbound_m < 0.0F ||
+        !std::isfinite(info.shape_radius_m) || info.shape_radius_m < 0.0F ||
+        !std::isfinite(info.half_length_m) || info.half_length_m < 0.0F) {
       throw std::invalid_argument(
           "[simulation.mujoco] field_model = '" + field_xml + "': game piece " +
           BodyName(compiled, body) + " has a non-finite or negative radius");
     }
-    const int radius_mm = static_cast<int>(std::lround(radius * 1000.0F));
+    const int radius_mm =
+        static_cast<int>(std::lround(info.shape_radius_m * 1000.0F));
+    const int half_length_mm =
+        static_cast<int>(std::lround(info.half_length_m * 1000.0F));
     uint8_t class_id = 0;
     bool found = false;
     for (std::size_t c = 0; c < seen_classes.size(); ++c) {
-      if (seen_classes[c].geom_type == geom_type &&
-          seen_classes[c].radius_mm == radius_mm) {
-        class_id = static_cast<uint8_t>(std::min<std::size_t>(c, 255));
+      if (seen_classes[c].shape == info.shape &&
+          seen_classes[c].radius_mm == radius_mm &&
+          seen_classes[c].half_length_mm == half_length_mm &&
+          seen_classes[c].rgba_mask == info.rgba_mask) {
+        class_id = static_cast<uint8_t>(c);
         found = true;
         break;
       }
     }
     if (!found) {
-      class_id =
-          static_cast<uint8_t>(std::min<std::size_t>(seen_classes.size(), 255));
-      seen_classes.push_back(PieceClassKey{geom_type, radius_mm});
+      if (seen_classes.size() < kMaxPieceClasses) {
+        class_id = static_cast<uint8_t>(seen_classes.size());
+        seen_classes.push_back(PieceClassKey{
+            .shape = info.shape,
+            .radius_mm = radius_mm,
+            .half_length_mm = half_length_mm,
+            .rgba_mask = info.rgba_mask,
+            .descriptor = ::sim::PieceClass{info.shape, info.shape_radius_m,
+                                            info.half_length_m, info.rgba_mask},
+        });
+      } else {
+        class_id = static_cast<uint8_t>(kMaxPieceClasses - 1);
+      }
     }
     new_piece_metadata.push_back(PieceMetadata{
         .body_id = body,
-        .radius_m = radius,
+        .radius_m = info.rbound_m,
         .class_id = class_id,
+        .shape = info.shape,
+        .shape_radius_m = info.shape_radius_m,
+        .half_length_m = info.half_length_m,
+        .rgba_mask = info.rgba_mask,
     });
   }
   const float representative_radius =
@@ -376,6 +451,20 @@ void MujocoGatewayExtension::Configure(
   new_pieces.mutate_pieces_count(
       static_cast<uint32_t>(new_piece_bodies.size()));
   new_pieces.mutate_radius_m(representative_radius);
+  new_pieces.mutate_classes_count(static_cast<uint8_t>(seen_classes.size()));
+  auto& classes_arr = *new_pieces.mutable_classes();
+  for (std::size_t c = 0; c < seen_classes.size(); ++c) {
+    classes_arr.Mutate(static_cast<flatbuffers::uoffset_t>(c),
+                       seen_classes[c].descriptor);
+  }
+  auto& class_ids = *new_pieces.mutable_class_id();
+  auto& qw_init = *new_pieces.mutable_qw_frac();
+  constexpr int16_t kQuatIdentityW = 32767;
+  for (std::size_t i = 0; i < new_piece_metadata.size(); ++i) {
+    const auto idx = static_cast<flatbuffers::uoffset_t>(i);
+    class_ids.Mutate(idx, new_piece_metadata[i].class_id);
+    qw_init.Mutate(idx, kQuatIdentityW);
+  }
   constexpr double kFallbackPieceRadiusM = 0.075;
   for (const PieceMetadata& pm : new_piece_metadata) {
     const double target_radius_m = pm.radius_m > 0.0F
