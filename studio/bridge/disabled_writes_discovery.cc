@@ -18,6 +18,7 @@
 #include "studio/bridge/disabled_writes.h"
 #include "studio/bridge/disabled_writes_internal.h"
 #include "talOS/configuration/config_parser.h"
+#include "talOS/node/handles.h"
 #include "toml.hpp"
 
 namespace studio {
@@ -129,15 +130,15 @@ void DiscoverNumericParams(const toml::table& tbl, const std::string& subsystem,
 
 template <class M>
 talos::introspect::naming::SourceShape MakeSourceShape(
-    talos::event::SourceKind kind, std::string_view topic,
-    std::uint32_t flags) {
+    talos::event::SourceKind kind, std::string_view topic, std::uint32_t flags,
+    std::size_t alignment) {
   talos::introspect::naming::SourceShape shape{
       kind, std::string{topic}, static_cast<std::uint32_t>(sizeof(M)), flags};
   const talos::schema::Identity schema = talos::schema::Of<M>();
   shape.schema = schema.name;
   shape.schema_hash = schema.hash;
   shape.bfbs = schema.bfbs;
-  shape.alignment = static_cast<std::uint32_t>(alignof(M));
+  shape.alignment = static_cast<std::uint32_t>(alignment);
   shape.slots = static_cast<std::uint32_t>(MAX_SLOTS);
   return shape;
 }
@@ -145,13 +146,14 @@ talos::introspect::naming::SourceShape MakeSourceShape(
 template <class M>
 talos::event::Registration MakeRegistration(std::uint16_t id,
                                             talos::event::SourceKind kind,
-                                            std::string_view topic) {
+                                            std::string_view topic,
+                                            std::size_t alignment) {
   talos::event::Registration reg;
   reg.id = id;
   reg.kind = kind;
   reg.name = std::string{topic};
   reg.message_bytes = static_cast<std::uint32_t>(sizeof(M));
-  reg.alignment = static_cast<std::uint32_t>(alignof(M));
+  reg.alignment = static_cast<std::uint32_t>(alignment);
   reg.schema = talos::schema::Of<M>();
   return reg;
 }
@@ -159,14 +161,14 @@ talos::event::Registration MakeRegistration(std::uint16_t id,
 template <class M>
 talos::introspect::SourceSnapshot MakeSelfSnapshot(
     std::uint16_t id, talos::event::SourceKind kind, std::string_view topic,
-    std::uint32_t flags, std::uint64_t events, std::uint64_t dropped,
-    const std::optional<RTMSQueue>& queue) {
+    std::uint32_t flags, std::size_t alignment, std::uint64_t events,
+    std::uint64_t dropped, const std::optional<RTMSQueue>& queue) {
   talos::introspect::SourceSnapshot snap;
   snap.id = id;
   snap.kind = kind;
   snap.name = std::string{topic};
   snap.message_bytes = static_cast<std::uint32_t>(sizeof(M));
-  snap.alignment = static_cast<std::uint32_t>(alignof(M));
+  snap.alignment = static_cast<std::uint32_t>(alignment);
   snap.flags = flags;
   snap.events = events;
   snap.dropped = dropped;
@@ -277,25 +279,25 @@ DisabledWritesManager::DescribedSources() {
   return {
       MakeSourceShape<::autonomous::AutonomousSelect>(
           SourceKind::SENDER, ::autonomous::topics::kSelect,
-          kOptionalSenderFlags),
+          kOptionalSenderFlags, talos::kMessageAlignment),
       MakeSourceShape<::tuning::MotorTuningCommand>(
           SourceKind::SENDER, ::tuning::topics::kMotorCommand,
-          kOptionalSenderFlags),
+          kOptionalSenderFlags, alignof(::tuning::MotorTuningCommand)),
       MakeSourceShape<::tuning::ParamTuningCommand>(
           SourceKind::SENDER, ::tuning::topics::kParamCommand,
-          kOptionalSenderFlags),
-      MakeSourceShape<talos::hardware::Packet>(SourceKind::FETCHER,
-                                               talos::hardware::kStateTopic,
-                                               kObserverOptionalFlags),
+          kOptionalSenderFlags, talos::kMessageAlignment),
+      MakeSourceShape<talos::hardware::Packet>(
+          SourceKind::FETCHER, talos::hardware::kStateTopic,
+          kObserverOptionalFlags, alignof(talos::hardware::Packet)),
       MakeSourceShape<talos::hardware::Packet>(
           SourceKind::FETCHER, talos::hardware::kDriverStationTopic,
-          kObserverOptionalFlags),
+          kObserverOptionalFlags, alignof(talos::hardware::Packet)),
       MakeSourceShape<::tuning::MotorTuningStatus>(
           SourceKind::FETCHER, ::tuning::topics::kMotorStatus,
-          kObserverOptionalFlags),
+          kObserverOptionalFlags, alignof(::tuning::MotorTuningStatus)),
       MakeSourceShape<::autonomous::AutonomousState>(
           SourceKind::FETCHER, ::autonomous::topics::kState,
-          kObserverOptionalFlags),
+          kObserverOptionalFlags, talos::kMessageAlignment),
   };
 }
 
@@ -306,25 +308,26 @@ void DisabledWritesManager::AppendRegistration(
   if (!writes_enabled_) return;
   using talos::event::SourceKind;
   manifest.push_back(MakeRegistration<::autonomous::AutonomousSelect>(
-      first_id, SourceKind::SENDER, ::autonomous::topics::kSelect));
+      first_id, SourceKind::SENDER, ::autonomous::topics::kSelect,
+      talos::kMessageAlignment));
   manifest.push_back(MakeRegistration<::tuning::MotorTuningCommand>(
       static_cast<std::uint16_t>(first_id + 1), SourceKind::SENDER,
-      ::tuning::topics::kMotorCommand));
+      ::tuning::topics::kMotorCommand, alignof(::tuning::MotorTuningCommand)));
   manifest.push_back(MakeRegistration<::tuning::ParamTuningCommand>(
       static_cast<std::uint16_t>(first_id + 2), SourceKind::SENDER,
-      ::tuning::topics::kParamCommand));
+      ::tuning::topics::kParamCommand, talos::kMessageAlignment));
   manifest.push_back(MakeRegistration<talos::hardware::Packet>(
       static_cast<std::uint16_t>(first_id + 3), SourceKind::FETCHER,
-      talos::hardware::kStateTopic));
+      talos::hardware::kStateTopic, alignof(talos::hardware::Packet)));
   manifest.push_back(MakeRegistration<talos::hardware::Packet>(
       static_cast<std::uint16_t>(first_id + 4), SourceKind::FETCHER,
-      talos::hardware::kDriverStationTopic));
+      talos::hardware::kDriverStationTopic, alignof(talos::hardware::Packet)));
   manifest.push_back(MakeRegistration<::tuning::MotorTuningStatus>(
       static_cast<std::uint16_t>(first_id + 5), SourceKind::FETCHER,
-      ::tuning::topics::kMotorStatus));
+      ::tuning::topics::kMotorStatus, alignof(::tuning::MotorTuningStatus)));
   manifest.push_back(MakeRegistration<::autonomous::AutonomousState>(
       static_cast<std::uint16_t>(first_id + 6), SourceKind::FETCHER,
-      ::autonomous::topics::kState));
+      ::autonomous::topics::kState, talos::kMessageAlignment));
 
   attrs.push_back(
       {std::string{::autonomous::topics::kSelect}, kOptionalSenderFlags});
@@ -369,35 +372,38 @@ void DisabledWritesManager::AppendSelfSources(
   using talos::event::SourceKind;
   node.sources.push_back(MakeSelfSnapshot<::autonomous::AutonomousSelect>(
       first_id, SourceKind::SENDER, ::autonomous::topics::kSelect,
-      kOptionalSenderFlags, auto_select_pub_.events, auto_select_pub_.dropped,
-      auto_select_pub_.queue));
+      kOptionalSenderFlags, talos::kMessageAlignment, auto_select_pub_.events,
+      auto_select_pub_.dropped, auto_select_pub_.queue));
   node.sources.push_back(MakeSelfSnapshot<::tuning::MotorTuningCommand>(
       static_cast<std::uint16_t>(first_id + 1), SourceKind::SENDER,
       ::tuning::topics::kMotorCommand, kOptionalSenderFlags,
-      motor_tuning_pub_.events, motor_tuning_pub_.dropped,
-      motor_tuning_pub_.queue));
+      alignof(::tuning::MotorTuningCommand), motor_tuning_pub_.events,
+      motor_tuning_pub_.dropped, motor_tuning_pub_.queue));
   node.sources.push_back(MakeSelfSnapshot<::tuning::ParamTuningCommand>(
       static_cast<std::uint16_t>(first_id + 2), SourceKind::SENDER,
       ::tuning::topics::kParamCommand, kOptionalSenderFlags,
-      param_tuning_pub_.events, param_tuning_pub_.dropped,
-      param_tuning_pub_.queue));
+      talos::kMessageAlignment, param_tuning_pub_.events,
+      param_tuning_pub_.dropped, param_tuning_pub_.queue));
   node.sources.push_back(MakeSelfSnapshot<talos::hardware::Packet>(
       static_cast<std::uint16_t>(first_id + 3), SourceKind::FETCHER,
       talos::hardware::kStateTopic, kObserverOptionalFlags,
-      hw_state_sub_.events, hw_state_sub_.dropped, hw_state_sub_.queue));
+      alignof(talos::hardware::Packet), hw_state_sub_.events,
+      hw_state_sub_.dropped, hw_state_sub_.queue));
   node.sources.push_back(MakeSelfSnapshot<talos::hardware::Packet>(
       static_cast<std::uint16_t>(first_id + 4), SourceKind::FETCHER,
       talos::hardware::kDriverStationTopic, kObserverOptionalFlags,
-      ds_state_sub_.events, ds_state_sub_.dropped, ds_state_sub_.queue));
+      alignof(talos::hardware::Packet), ds_state_sub_.events,
+      ds_state_sub_.dropped, ds_state_sub_.queue));
   node.sources.push_back(MakeSelfSnapshot<::tuning::MotorTuningStatus>(
       static_cast<std::uint16_t>(first_id + 5), SourceKind::FETCHER,
       ::tuning::topics::kMotorStatus, kObserverOptionalFlags,
-      tuning_status_sub_.events, tuning_status_sub_.dropped,
-      tuning_status_sub_.queue));
+      alignof(::tuning::MotorTuningStatus), tuning_status_sub_.events,
+      tuning_status_sub_.dropped, tuning_status_sub_.queue));
   node.sources.push_back(MakeSelfSnapshot<::autonomous::AutonomousState>(
       static_cast<std::uint16_t>(first_id + 6), SourceKind::FETCHER,
       ::autonomous::topics::kState, kObserverOptionalFlags,
-      auto_state_sub_.events, auto_state_sub_.dropped, auto_state_sub_.queue));
+      talos::kMessageAlignment, auto_state_sub_.events, auto_state_sub_.dropped,
+      auto_state_sub_.queue));
   node.declared_source_count = static_cast<std::uint32_t>(node.sources.size());
 }
 

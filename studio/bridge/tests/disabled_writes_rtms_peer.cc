@@ -22,6 +22,7 @@
 #include "talOS/driver_station/driver_station.h"
 #include "talOS/hardware/messages.h"
 #include "talOS/hardware/packet.h"
+#include "talOS/node/handles.h"
 #include "talOS/rtms/rtms.h"
 #include "talOS/schema/identity.h"
 #include "tuning/topics.h"
@@ -32,14 +33,14 @@ namespace {
 using nlohmann::json;
 
 template <typename T>
-RTMSQueue OpenTopicWriter(const char* topic) {
+RTMSQueue OpenTopicWriter(const char* topic, std::size_t alignment) {
   const RTMSOptions opts{
       .overflow_policy = OverflowPolicy::OVERWRITE_OLDEST,
       .read_mode = ReadMode::SEQUENCE,
       .publisher = true,
       .session_owner = false,
   };
-  return RTMSQueue(topic, sizeof(T), alignof(T), talos::schema::Of<T>(),
+  return RTMSQueue(topic, sizeof(T), alignment, talos::schema::Of<T>(),
                    MAX_SLOTS, opts);
 }
 
@@ -49,14 +50,14 @@ struct TopicReader {
   std::size_t slot{0};
   std::vector<std::byte> buf;
 
-  void Attach(const char* topic) {
+  void Attach(const char* topic, std::size_t alignment) {
     const RTMSOptions opts{
         .overflow_policy = OverflowPolicy::OVERWRITE_OLDEST,
         .read_mode = ReadMode::SEQUENCE,
         .publisher = false,
         .session_owner = false,
     };
-    queue.emplace(topic, sizeof(T), alignof(T), talos::schema::Of<T>(),
+    queue.emplace(topic, sizeof(T), alignment, talos::schema::Of<T>(),
                   MAX_SLOTS, opts);
     const auto claimed = queue->register_reader();
     if (!claimed) throw std::runtime_error("failed to register RTMS reader");
@@ -92,14 +93,17 @@ bool WriteMsg(RTMSQueue& q, const T& msg) {
 
 int main() {
   try {
-    RTMSQueue hw_pub =
-        OpenTopicWriter<talos::hardware::Packet>(talos::hardware::kStateTopic);
+    // Match real process layouts: hardware_node opens /hw/* and
+    // /talos/{command,status}/tuning with alignof(T), while talos::Node opens
+    // /autonomous/* and /talos/command/param with talos::kMessageAlignment.
+    RTMSQueue hw_pub = OpenTopicWriter<talos::hardware::Packet>(
+        talos::hardware::kStateTopic, alignof(talos::hardware::Packet));
     RTMSQueue ds_pub = OpenTopicWriter<talos::hardware::Packet>(
-        talos::hardware::kDriverStationTopic);
+        talos::hardware::kDriverStationTopic, alignof(talos::hardware::Packet));
     RTMSQueue tuning_status_pub = OpenTopicWriter<::tuning::MotorTuningStatus>(
-        ::tuning::topics::kMotorStatus);
+        ::tuning::topics::kMotorStatus, alignof(::tuning::MotorTuningStatus));
     RTMSQueue auto_state_pub = OpenTopicWriter<::autonomous::AutonomousState>(
-        ::autonomous::topics::kState);
+        ::autonomous::topics::kState, talos::kMessageAlignment);
 
     TopicReader<::autonomous::AutonomousSelect> auto_select_sub;
     TopicReader<::tuning::MotorTuningCommand> motor_tuning_sub;
@@ -165,9 +169,12 @@ int main() {
         std::cout << (WriteMsg(tuning_status_pub, msg) ? "ok\n" : "err\n")
                   << std::flush;
       } else if (cmd == "attach_readers") {
-        auto_select_sub.Attach(::autonomous::topics::kSelect);
-        motor_tuning_sub.Attach(::tuning::topics::kMotorCommand);
-        param_tuning_sub.Attach(::tuning::topics::kParamCommand);
+        auto_select_sub.Attach(::autonomous::topics::kSelect,
+                               talos::kMessageAlignment);
+        motor_tuning_sub.Attach(::tuning::topics::kMotorCommand,
+                                alignof(::tuning::MotorTuningCommand));
+        param_tuning_sub.Attach(::tuning::topics::kParamCommand,
+                                talos::kMessageAlignment);
         std::cout << "ok\n" << std::flush;
       } else if (cmd == "read_auto_select") {
         if (const auto msg = auto_select_sub.ReadNext()) {

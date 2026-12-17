@@ -5,13 +5,17 @@
 #include "studio/bridge/disabled_writes.h"
 
 #include <gtest/gtest.h>
+#include <sys/mman.h>
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <span>
 #include <sstream>
 #include <string>
@@ -21,6 +25,7 @@
 
 #include "studio/bridge/toml_patch.h"
 #include "talOS/configuration/config_parser.h"
+#include "talOS/node/handles.h"
 
 namespace studio {
 namespace {
@@ -1146,6 +1151,251 @@ wheelbase_m = 0.6
   ASSERT_EQ(save.status, 200) << save.body;
   EXPECT_NE(ReadTextFile(cfg_path).find("wheelbase_m = 0.65"),
             std::string::npos);
+}
+
+// REQ-SAFE-49: DisabledWritesManager must use talos::kMessageAlignment (8 B)
+// for talos::Node-owned topics (/autonomous/state, /autonomous/command/select,
+// /talos/command/param) across RTMS opens and introspection metadata, while
+// keeping alignof(T) for hardware_node-owned ipc:: topics (/hw/* and
+// /talos/{command,status}/tuning).
+TEST(DisabledWritesManagerTest, AutonomousTopicsUseNodeMessageAlignment) {
+  struct ScopedRtmsUnlink {
+    std::vector<std::string> topics;
+    explicit ScopedRtmsUnlink(std::vector<std::string> t)
+        : topics(std::move(t)) {
+      UnlinkAll();
+    }
+    ~ScopedRtmsUnlink() { UnlinkAll(); }
+    void UnlinkAll() const {
+      for (const std::string& topic : topics) {
+        ::shm_unlink(ShmObjectName(topic).c_str());
+      }
+    }
+  };
+
+  // Verify described, registered, and self-reported endpoint alignments match
+  // each topic's authoritative owner.
+  const auto check_alignment = [](std::string_view topic,
+                                  std::uint32_t alignment) {
+    if (topic == ::autonomous::topics::kState ||
+        topic == ::autonomous::topics::kSelect ||
+        topic == ::tuning::topics::kParamCommand) {
+      EXPECT_EQ(alignment, static_cast<std::uint32_t>(talos::kMessageAlignment))
+          << topic;
+    } else if (topic == talos::hardware::kStateTopic ||
+               topic == talos::hardware::kDriverStationTopic) {
+      EXPECT_EQ(alignment,
+                static_cast<std::uint32_t>(alignof(talos::hardware::Packet)))
+          << topic;
+    } else if (topic == ::tuning::topics::kMotorCommand) {
+      EXPECT_EQ(alignment, static_cast<std::uint32_t>(
+                               alignof(::tuning::MotorTuningCommand)))
+          << topic;
+    } else if (topic == ::tuning::topics::kMotorStatus) {
+      EXPECT_EQ(alignment, static_cast<std::uint32_t>(
+                               alignof(::tuning::MotorTuningStatus)))
+          << topic;
+    }
+  };
+  for (const auto& src : DisabledWritesManager::DescribedSources()) {
+    check_alignment(src.name, src.alignment);
+  }
+
+  TempDir dir("auto_alignment");
+  const fs::path cfg_path = dir.path / "robot.toml";
+  WriteTextFile(cfg_path, R"toml([robot]
+name = "auto_align_bot"
+period_us = 10000
+command_timeout_us = 100000
+commissioned = false
+
+[studio]
+allow_disabled_writes = true
+
+[subsystems.autonomous]
+node = "//frc/autonomous:node"
+routines = ["DoNothing", "TwoPieceCenter"]
+default_routine = "DoNothing"
+)toml");
+  const auto robot_cfg = talos::config::ParseRobotConfig(cfg_path.string());
+
+  ScopedRtmsUnlink cleanup({
+      std::string{talos::hardware::kStateTopic},
+      std::string{talos::hardware::kDriverStationTopic},
+      std::string{::tuning::topics::kMotorStatus},
+      std::string{::tuning::topics::kMotorCommand},
+      std::string{::tuning::topics::kParamCommand},
+      std::string{::autonomous::topics::kState},
+      std::string{::autonomous::topics::kSelect},
+  });
+
+  const RTMSOptions pub_opts{
+      .overflow_policy = OverflowPolicy::OVERWRITE_OLDEST,
+      .read_mode = ReadMode::SEQUENCE,
+      .publisher = true,
+      .session_owner = false,
+  };
+  const RTMSOptions sub_opts{
+      .overflow_policy = OverflowPolicy::OVERWRITE_OLDEST,
+      .read_mode = ReadMode::SEQUENCE,
+      .publisher = false,
+      .session_owner = false,
+  };
+
+  {
+    // Create /autonomous/state and /autonomous/command/select using the exact
+    // talos::kMessageAlignment layout that talos::Node creates, and /hw/* using
+    // hardware_node's ipc::Publisher<Packet> layout (alignof(Packet)).
+    RTMSQueue hw_pub(
+        talos::hardware::kStateTopic, sizeof(talos::hardware::Packet),
+        alignof(talos::hardware::Packet),
+        talos::schema::Of<talos::hardware::Packet>(), MAX_SLOTS, pub_opts);
+    RTMSQueue ds_pub(
+        talos::hardware::kDriverStationTopic, sizeof(talos::hardware::Packet),
+        alignof(talos::hardware::Packet),
+        talos::schema::Of<talos::hardware::Packet>(), MAX_SLOTS, pub_opts);
+    RTMSQueue auto_state_pub(::autonomous::topics::kState,
+                             sizeof(::autonomous::AutonomousState),
+                             talos::kMessageAlignment,
+                             talos::schema::Of<::autonomous::AutonomousState>(),
+                             MAX_SLOTS, pub_opts);
+    RTMSQueue auto_select_sub(
+        ::autonomous::topics::kSelect, sizeof(::autonomous::AutonomousSelect),
+        talos::kMessageAlignment,
+        talos::schema::Of<::autonomous::AutonomousSelect>(), MAX_SLOTS,
+        sub_opts);
+    const auto auto_select_reader = auto_select_sub.register_reader();
+    ASSERT_TRUE(auto_select_reader.has_value());
+
+    RTMSQueue param_cmd_sub(
+        ::tuning::topics::kParamCommand, sizeof(::tuning::ParamTuningCommand),
+        talos::kMessageAlignment,
+        talos::schema::Of<::tuning::ParamTuningCommand>(), MAX_SLOTS, sub_opts);
+    const auto param_reader = param_cmd_sub.register_reader();
+    ASSERT_TRUE(param_reader.has_value());
+
+    DisabledWritesManager mgr;
+    ASSERT_NO_THROW(mgr.Configure({.writes_enabled = true,
+                                   .config_path = cfg_path.string(),
+                                   .config_write_root = "",
+                                   .open_rtms = true},
+                                  &robot_cfg));
+
+    talos::event::Manifest reg_manifest;
+    std::vector<talos::introspect::EndpointAttribute> reg_attrs;
+    mgr.AppendRegistration(reg_manifest, reg_attrs, /*first_id=*/0);
+    for (const auto& reg : reg_manifest) {
+      check_alignment(reg.name, reg.alignment);
+    }
+    talos::introspect::NodeSnapshot self_node;
+    mgr.AppendSelfSources(self_node, /*first_id=*/0);
+    for (const auto& src : self_node.sources) {
+      check_alignment(src.name, src.alignment);
+    }
+
+    ::testing::internal::CaptureStderr();
+    mgr.CheckSegments(std::nullopt);
+    const std::string attach_stderr = ::testing::internal::GetCapturedStderr();
+    EXPECT_EQ(attach_stderr.find("layout mismatch"), std::string::npos)
+        << attach_stderr;
+
+    // Publish configured+disabled HW state, connected+disabled DS state, and an
+    // AutonomousState distinct from default_routine (index 0) and IDLE.
+    talos::hardware::Packet hw_pkt{};
+    hw_pkt.size = static_cast<std::uint32_t>(talos::hardware::Encode(
+        MakeHwState(/*configured=*/true, /*enabled=*/false), hw_pkt.data));
+    ASSERT_EQ(hw_pub.write(std::as_bytes(std::span{&hw_pkt, 1}), kBaseTimeNs),
+              WriteResult::SUCCESS);
+
+    talos::hardware::Packet ds_pkt{};
+    ds_pkt.size = static_cast<std::uint32_t>(talos::driver_station::Encode(
+        MakeDsState(/*connected=*/true, /*enabled=*/false), ds_pkt.data));
+    ASSERT_EQ(ds_pub.write(std::as_bytes(std::span{&ds_pkt, 1}), kBaseTimeNs),
+              WriteResult::SUCCESS);
+
+    const ::autonomous::AutonomousState state(::autonomous::Phase::DRIVE,
+                                              /*_routine_index=*/1);
+    ASSERT_EQ(
+        auto_state_pub.write(std::as_bytes(std::span{&state, 1}), kBaseTimeNs),
+        WriteResult::SUCCESS);
+
+    constexpr std::int64_t kPollOffsetNs = 1'000;
+    const std::int64_t poll_ns = kBaseTimeNs + kPollOffsetNs;
+    mgr.Poll(poll_ns);
+
+    const auto auto_res = mgr.HandleGetAuto(poll_ns);
+    ASSERT_EQ(auto_res.status, 200) << auto_res.body;
+    const json auto_doc = json::parse(auto_res.body);
+    EXPECT_TRUE(auto_doc["active_fresh"].get<bool>()) << auto_res.body;
+    EXPECT_EQ(auto_doc["default_index"].get<int>(), 0);
+    EXPECT_EQ(auto_doc["active_index"].get<int>(), 1);
+    EXPECT_EQ(auto_doc["phase"], "DRIVE");
+    EXPECT_TRUE(auto_doc["disabled_gate"]["allowed"].get<bool>())
+        << auto_res.body;
+
+    // POST /api/auto/select writes a valid AutonomousSelect readable by the
+    // talos::kMessageAlignment reader.
+    const auto sel_res = mgr.HandlePostAutoSelect(
+        R"({"routine_index":1,"seed_pose":true})", poll_ns);
+    ASSERT_EQ(sel_res.status, 200) << sel_res.body;
+    const json sel_doc = json::parse(sel_res.body);
+    ASSERT_TRUE(sel_doc["ok"].get<bool>());
+    const std::uint32_t expected_req_id =
+        sel_doc["request_id"].get<std::uint32_t>();
+
+    std::vector<std::byte> rx_buf(sizeof(::autonomous::AutonomousSelect));
+    MessageInfo info{};
+    ASSERT_EQ(auto_select_sub.read_next(*auto_select_reader, rx_buf, info),
+              ReadResult::OK);
+    ::autonomous::AutonomousSelect rx_cmd{};
+    std::memcpy(&rx_cmd, rx_buf.data(), sizeof(rx_cmd));
+    EXPECT_EQ(rx_cmd.routine_index(), 1u);
+    EXPECT_EQ(rx_cmd.request_id(), expected_req_id);
+    EXPECT_TRUE(rx_cmd.seed_pose());
+
+    auto_select_sub.release_reader(*auto_select_reader);
+    param_cmd_sub.release_reader(*param_reader);
+    mgr.Detach();
+  }
+
+  // Also verify the reverse startup order: studio_bridge creates
+  // /autonomous/command/select first, and a talos::Node-layout reader attaches
+  // afterwards without layout mismatch.
+  {
+    DisabledWritesManager bridge_first;
+    ASSERT_NO_THROW(bridge_first.Configure({.writes_enabled = true,
+                                            .config_path = cfg_path.string(),
+                                            .config_write_root = "",
+                                            .open_rtms = true},
+                                           &robot_cfg));
+    bridge_first.ObserveHardwareState(MakeHwState(true, false), kBaseTimeNs);
+    bridge_first.ObserveDriverStation(MakeDsState(true, false), kBaseTimeNs);
+    std::optional<RTMSQueue> late_select_sub;
+    ASSERT_NO_THROW(late_select_sub.emplace(
+        ::autonomous::topics::kSelect, sizeof(::autonomous::AutonomousSelect),
+        talos::kMessageAlignment,
+        talos::schema::Of<::autonomous::AutonomousSelect>(), MAX_SLOTS,
+        sub_opts));
+    const auto late_reader = late_select_sub->register_reader();
+    ASSERT_TRUE(late_reader.has_value());
+    constexpr std::int64_t kPollOffsetNs = 1'000;
+    const auto late_sel = bridge_first.HandlePostAutoSelect(
+        R"({"routine_index":0,"seed_pose":false})",
+        kBaseTimeNs + kPollOffsetNs);
+    ASSERT_EQ(late_sel.status, 200) << late_sel.body;
+    std::vector<std::byte> rx_buf(sizeof(::autonomous::AutonomousSelect));
+    MessageInfo info{};
+    ASSERT_EQ(late_select_sub->read_next(*late_reader, rx_buf, info),
+              ReadResult::OK);
+    ::autonomous::AutonomousSelect rx_cmd{};
+    std::memcpy(&rx_cmd, rx_buf.data(), sizeof(rx_cmd));
+    EXPECT_EQ(rx_cmd.routine_index(), 0u);
+    EXPECT_EQ(rx_cmd.request_id(),
+              json::parse(late_sel.body)["request_id"].get<std::uint32_t>());
+    EXPECT_FALSE(rx_cmd.seed_pose());
+    late_select_sub->release_reader(*late_reader);
+    bridge_first.Detach();
+  }
 }
 
 }  // namespace

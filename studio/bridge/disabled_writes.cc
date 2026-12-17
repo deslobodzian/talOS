@@ -27,11 +27,16 @@
 #include "studio/http/path_confinement.h"
 #include "studio/http/scoped_fd.h"
 #include "talOS/configuration/config_parser.h"
+#include "talOS/node/handles.h"
 
 namespace studio {
 namespace {
 
 namespace fs = std::filesystem;
+
+static_assert(talos::Message<::autonomous::AutonomousState>);
+static_assert(talos::Message<::autonomous::AutonomousSelect>);
+static_assert(talos::Message<::tuning::ParamTuningCommand>);
 
 constexpr std::int64_t kNsPerUs = 1'000;
 constexpr std::int64_t kNsPerSecond = 1'000'000'000;
@@ -328,6 +333,9 @@ void DisabledWritesManager::Configure(
 
   if (!writes_enabled_ || !open_rtms_) return;
 
+  // /hw/* and /talos/{command,status}/tuning are owned by hardware_node via
+  // ipc::Publisher/Subscriber (alignof(T)), while /autonomous/* and
+  // /talos/command/param are talos::Node topics (talos::kMessageAlignment).
   hw_state_sub_ = ObserverSlot{
       .topic = talos::hardware::kStateTopic,
       .segment = ShmObjectName(talos::hardware::kStateTopic),
@@ -359,7 +367,7 @@ void DisabledWritesManager::Configure(
       .topic = std::string{::autonomous::topics::kState},
       .segment = ShmObjectName(::autonomous::topics::kState),
       .message_bytes = sizeof(::autonomous::AutonomousState),
-      .alignment = alignof(::autonomous::AutonomousState),
+      .alignment = talos::kMessageAlignment,
       .schema = talos::schema::Of<::autonomous::AutonomousState>(),
       .read_mode = ReadMode::LATEST,
       .frame = std::vector<std::byte>(sizeof(::autonomous::AutonomousState)),
@@ -377,7 +385,7 @@ void DisabledWritesManager::OpenWriters() {
   auto_select_pub_.topic = std::string{::autonomous::topics::kSelect};
   auto_select_pub_.queue.emplace(
       auto_select_pub_.topic, sizeof(::autonomous::AutonomousSelect),
-      alignof(::autonomous::AutonomousSelect),
+      talos::kMessageAlignment,
       talos::schema::Of<::autonomous::AutonomousSelect>(), MAX_SLOTS, pub_opts);
 
   motor_tuning_pub_.topic = std::string{::tuning::topics::kMotorCommand};
@@ -389,7 +397,7 @@ void DisabledWritesManager::OpenWriters() {
   param_tuning_pub_.topic = std::string{::tuning::topics::kParamCommand};
   param_tuning_pub_.queue.emplace(
       param_tuning_pub_.topic, sizeof(::tuning::ParamTuningCommand),
-      alignof(::tuning::ParamTuningCommand),
+      talos::kMessageAlignment,
       talos::schema::Of<::tuning::ParamTuningCommand>(), MAX_SLOTS, pub_opts);
 }
 

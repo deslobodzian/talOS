@@ -196,6 +196,21 @@ class DisabledWritesIntegrationTest(unittest.TestCase):
                 self.assertTrue(by_name[fetcher_topic]["observer"])
                 self.assertTrue(by_name[fetcher_topic]["optional"])
 
+            # talos::Node topics use talos::kMessageAlignment (8 B);
+            # hardware_node Packet topics use alignof(Packet) (4 B).
+            NODE_MESSAGE_ALIGNMENT_BYTES = 8
+            HARDWARE_PACKET_ALIGNMENT_BYTES = 4
+            for topic, expected_align in (
+                ("/autonomous/state", NODE_MESSAGE_ALIGNMENT_BYTES),
+                ("/autonomous/command/select", NODE_MESSAGE_ALIGNMENT_BYTES),
+                ("/talos/command/param", NODE_MESSAGE_ALIGNMENT_BYTES),
+                ("/talos/command/tuning", NODE_MESSAGE_ALIGNMENT_BYTES),
+                ("/talos/status/tuning", NODE_MESSAGE_ALIGNMENT_BYTES),
+                ("/hw/state", HARDWARE_PACKET_ALIGNMENT_BYTES),
+                ("/hw/state/driver_station", HARDWARE_PACKET_ALIGNMENT_BYTES),
+            ):
+                self.assertEqual(by_name[topic]["alignment"], expected_align, topic)
+
             # Never write /hw/request/* or /*/target/* from studio_bridge.
             for src in opt_in_sources:
                 self.assertFalse(src["name"].startswith("/hw/request/"), src)
