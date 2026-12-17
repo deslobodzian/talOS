@@ -17,7 +17,6 @@
 #include <sstream>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -289,19 +288,13 @@ std::unique_ptr<MujocoPlant> MakePlant(const PlantModel& model,
     Refuse("compiling " + robot_file + ": mj_makeData failed (arena of " +
            std::to_string(model.arena_bytes) + " bytes)");
   }
-  {
-    int total_threads = 1;
-    if (model.solver_threads > 0) {
-      total_threads = model.solver_threads;
-    } else if (m->ntree > kThreadPoolMinTrees) {
-      const unsigned int hw = std::thread::hardware_concurrency();
-      total_threads = std::clamp(static_cast<int>(hw), 1, kMaxSolverThreads);
-    }
-    const int worker_threads = std::max(0, total_threads - 1);
-    if (worker_threads > 0) {
-      mju_threadpool(plant->data_.get(), worker_threads);
-      plant->solver_worker_threads_ = worker_threads;
-    }
+  // Default (0 or 1) stays single-threaded to avoid MuJoCo's busy-spinning
+  // mju_dispatch barrier convoying under host CPU contention; explicit
+  // solver_threads > 1 attaches (solver_threads - 1) worker threads.
+  if (model.solver_threads > 1) {
+    const int worker_threads = model.solver_threads - 1;
+    mju_threadpool(plant->data_.get(), worker_threads);
+    plant->solver_worker_threads_ = worker_threads;
   }
   plant->contact_filter_ = std::make_unique<internal::ContactFilterState>();
   plant->contact_filter_->Init(*m, plant->data_.get());

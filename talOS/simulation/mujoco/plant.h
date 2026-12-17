@@ -47,8 +47,6 @@ inline constexpr std::size_t kMujocoWarningCount = 7;
 inline constexpr int kAdaptiveCgMaxIslandTrees = 20;
 inline constexpr int kAdaptiveCgMaxConstraints = 200;
 inline constexpr int kAdaptiveCgIterations = 35;
-inline constexpr int kThreadPoolMinTrees = 32;
-inline constexpr int kMaxSolverThreads = 4;
 inline constexpr int kMaxExplicitSolverThreads = 64;
 
 struct PlantModel {
@@ -70,9 +68,11 @@ struct PlantModel {
   FrictionCone cone{FrictionCone::kElliptic};
   double impratio{kDefaultImpratio};
   int noslip_iterations{kDefaultNoslipIterations};
-  // Total solver threads including the calling thread (0 = automatic: 1 thread
-  // for <= kThreadPoolMinTrees trees, else min(hardware_concurrency,
-  // kMaxSolverThreads); 1 = single-threaded; > 1 = explicit total threads).
+  // Total solver threads including the calling thread (0 or 1 = default
+  // single-threaded; > 1 = explicit opt-in MuJoCo thread pool up to
+  // kMaxExplicitSolverThreads). Real-time gateways stay single-threaded by
+  // default because MuJoCo's ThreadPoolContext::Dispatch busy-spins
+  // (_mm_pause) at per-step barriers and convoys under host CPU contention.
   int solver_threads{0};
   // Enables mjENBL_ENERGY to populate PlantHealthMetrics::total_energy_j.
   bool enable_energy_diagnostics{false};

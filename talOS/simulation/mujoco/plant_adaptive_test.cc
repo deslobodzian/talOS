@@ -86,13 +86,83 @@ void PackSpheresTouching(const mjModel* m, mjData* d) {
   }
 }
 
-// REQ-DEV-37, REQ-RT-06, REQ-RT-07: dense multi-body contact islands trigger
-// adaptive CG fallback during mj_step2, restore Newton once the pile sleeps,
-// keep m->opt and m->buffer immutable across Step()/Reset(), perform zero heap
-// allocations under the deterministic MuJoCo thread pool, and match
-// single-threaded stepping bit-for-bit.
+void VerifyCgFallbackSleepAndReset(MujocoPlant& plant, bool expect_threadpool) {
+  constexpr int kWarmSteps = 40;
+  const mjModel* m = plant.model();
+  ASSERT_GT(m->ntree, kAdaptiveCgMaxIslandTrees);
+  if (expect_threadpool) {
+    EXPECT_NE(plant.data()->threadpool, 0u);
+  } else {
+    EXPECT_EQ(plant.data()->threadpool, 0u);
+  }
+  EXPECT_EQ(m->opt.solver, mjSOL_NEWTON);
+  EXPECT_EQ(m->opt.iterations, kDefaultSolverIterations);
+  const std::vector<uint8_t> model_bytes = SnapshotModel(m);
+
+  if (testing::AllocationProbe::Unsupported().empty()) {
+    testing::AllocationProbe probe;
+    probe.start();
+    ASSERT_TRUE(plant.Step(kWarmSteps, {})) << plant.failure();
+    EXPECT_EQ(probe.stop(), 0u) << probe.sites();
+  } else {
+    ASSERT_TRUE(plant.Step(kWarmSteps, {})) << plant.failure();
+  }
+  EXPECT_GT(plant.health_metrics().cg_fallback_steps, 0u);
+  EXPECT_EQ(m->opt.solver, mjSOL_NEWTON);
+  EXPECT_EQ(m->opt.iterations, kDefaultSolverIterations);
+  EXPECT_DOUBLE_EQ(m->opt.impratio, kDefaultImpratio);
+  EXPECT_EQ(SnapshotModel(m), model_bytes);
+
+  // Let the pile settle and sleep; Newton resumes with zero extra CG fallbacks.
+  bool all_balls_asleep = false;
+  for (int chunk = 0; chunk < kWarmSteps; ++chunk) {
+    ASSERT_TRUE(plant.Step(kWarmSteps, {})) << plant.failure();
+    int awake_balls = 0;
+    for (int b = 1; b < m->nbody; ++b) {
+      if (m->body_rootid[b] != plant.robot_root_body() &&
+          plant.data()->body_awake[b] == mjS_AWAKE) {
+        ++awake_balls;
+      }
+    }
+    if (awake_balls == 0) {
+      all_balls_asleep = true;
+      break;
+    }
+  }
+  ASSERT_TRUE(all_balls_asleep) << "64-sphere pile did not sleep";
+  const uint64_t cg_before = plant.health_metrics().cg_fallback_steps;
+  ASSERT_TRUE(plant.Step(kWarmSteps, {})) << plant.failure();
+  EXPECT_EQ(plant.health_metrics().cg_fallback_steps, cg_before);
+  EXPECT_EQ(m->opt.solver, mjSOL_NEWTON);
+
+  // Reset() preserves thread-pool attachment without allocating and clears
+  // metrics.
+  if (testing::AllocationProbe::Unsupported().empty()) {
+    testing::AllocationProbe probe;
+    probe.start();
+    ASSERT_TRUE(plant.Reset());
+    EXPECT_EQ(probe.stop(), 0u) << probe.sites();
+  } else {
+    ASSERT_TRUE(plant.Reset());
+  }
+  if (expect_threadpool) {
+    EXPECT_NE(plant.data()->threadpool, 0u);
+  } else {
+    EXPECT_EQ(plant.data()->threadpool, 0u);
+  }
+  EXPECT_EQ(plant.health_metrics().cg_fallback_steps, 0u);
+  EXPECT_EQ(SnapshotModel(m), model_bytes);
+}
+
+// REQ-DEV-37, REQ-RT-06, REQ-RT-07: default solver_threads (0) stays
+// single-threaded even on large worlds (zero busy-spin thread pool), triggers
+// adaptive CG fallback on dense contact islands, restores Newton once the pile
+// sleeps, keeps m->opt and m->buffer immutable across Step()/Reset(), and
+// performs zero heap allocations. Explicit opt-in solver_threads > 1 attaches a
+// deterministic zero-alloc thread pool whose trajectory matches default 1t
+// bit-for-bit.
 TEST(MujocoPlantAdaptive,
-     CgFallbackAndThreadPoolAreDeterministicZeroAllocAndRestoreNewton) {
+     DefaultSingleThreadAndOptInThreadPoolAreDeterministicZeroAlloc) {
   const std::string field_xml =
       MakeSphereFieldXml(kTouchPitchM, kSphereRadiusM);
   const std::string robot_xml = MakeBoxRobotXml();
@@ -112,83 +182,42 @@ TEST(MujocoPlantAdaptive,
       "solver_threads"));
 
   constexpr int kMultiThreads = 4;
-  constexpr int kWarmSteps = 40;
-  PlantModel mt_opts{.start_x_m = 1.0,
-                     .start_y_m = 1.0,
-                     .sleeping = true,
-                     .solver = SolverType::kNewton,
-                     .iterations = kDefaultSolverIterations,
-                     .impratio = kDefaultImpratio,
-                     .solver_threads = kMultiThreads};
+  PlantModel default_opts{.start_x_m = 1.0,
+                          .start_y_m = 1.0,
+                          .sleeping = true,
+                          .solver = SolverType::kNewton,
+                          .iterations = kDefaultSolverIterations,
+                          .impratio = kDefaultImpratio};
+  auto plant_default =
+      Make("adaptive_default", robot_xml, {}, default_opts, field_xml);
+  Bind(*plant_default, {});
+  {
+    SCOPED_TRACE("default solver_threads = 0 (single-threaded)");
+    VerifyCgFallbackSleepAndReset(*plant_default, /*expect_threadpool=*/false);
+  }
+
+  PlantModel mt_opts = default_opts;
+  mt_opts.solver_threads = kMultiThreads;
   auto plant_mt = Make("adaptive_mt", robot_xml, {}, mt_opts, field_xml);
   Bind(*plant_mt, {});
-  const mjModel* m = plant_mt->model();
-  ASSERT_GT(m->ntree, kThreadPoolMinTrees);
-  EXPECT_NE(plant_mt->data()->threadpool, 0u);
-  EXPECT_EQ(m->opt.solver, mjSOL_NEWTON);
-  EXPECT_EQ(m->opt.iterations, kDefaultSolverIterations);
-
-  const std::vector<uint8_t> model_bytes = SnapshotModel(m);
-
-  if (testing::AllocationProbe::Unsupported().empty()) {
-    testing::AllocationProbe probe;
-    probe.start();
-    ASSERT_TRUE(plant_mt->Step(kWarmSteps, {})) << plant_mt->failure();
-    EXPECT_EQ(probe.stop(), 0u) << probe.sites();
-  } else {
-    ASSERT_TRUE(plant_mt->Step(kWarmSteps, {})) << plant_mt->failure();
+  {
+    SCOPED_TRACE("explicit opt-in solver_threads = 4");
+    VerifyCgFallbackSleepAndReset(*plant_mt, /*expect_threadpool=*/true);
   }
-  EXPECT_GT(plant_mt->health_metrics().cg_fallback_steps, 0u);
-  EXPECT_EQ(m->opt.solver, mjSOL_NEWTON);
-  EXPECT_EQ(m->opt.iterations, kDefaultSolverIterations);
-  EXPECT_DOUBLE_EQ(m->opt.impratio, kDefaultImpratio);
-  EXPECT_EQ(SnapshotModel(m), model_bytes);
 
-  // Let the pile settle and sleep; Newton resumes with zero extra CG fallbacks.
-  bool all_balls_asleep = false;
-  for (int chunk = 0; chunk < kWarmSteps; ++chunk) {
-    ASSERT_TRUE(plant_mt->Step(kWarmSteps, {})) << plant_mt->failure();
-    int awake_balls = 0;
-    for (int b = 1; b < m->nbody; ++b) {
-      if (m->body_rootid[b] != plant_mt->robot_root_body() &&
-          plant_mt->data()->body_awake[b] == mjS_AWAKE) {
-        ++awake_balls;
-      }
-    }
-    if (awake_balls == 0) {
-      all_balls_asleep = true;
-      break;
-    }
-  }
-  ASSERT_TRUE(all_balls_asleep) << "64-sphere pile did not sleep";
-  const uint64_t cg_before = plant_mt->health_metrics().cg_fallback_steps;
-  ASSERT_TRUE(plant_mt->Step(kWarmSteps, {})) << plant_mt->failure();
-  EXPECT_EQ(plant_mt->health_metrics().cg_fallback_steps, cg_before);
-  EXPECT_EQ(m->opt.solver, mjSOL_NEWTON);
-
-  // Reset() preserves the thread pool without allocating and clears metrics.
-  if (testing::AllocationProbe::Unsupported().empty()) {
-    testing::AllocationProbe probe;
-    probe.start();
-    ASSERT_TRUE(plant_mt->Reset());
-    EXPECT_EQ(probe.stop(), 0u) << probe.sites();
-  } else {
-    ASSERT_TRUE(plant_mt->Reset());
-  }
-  EXPECT_NE(plant_mt->data()->threadpool, 0u);
-  EXPECT_EQ(plant_mt->health_metrics().cg_fallback_steps, 0u);
-  EXPECT_EQ(SnapshotModel(m), model_bytes);
-
-  // Bit-for-bit identical across repeated multi-threaded runs and vs 1 thread.
+  // Bit-for-bit identical across default (0), explicit 1t, and explicit 4t.
   auto plant_mt2 = Make("adaptive_mt2", robot_xml, {}, mt_opts, field_xml);
   Bind(*plant_mt2, {});
-  PlantModel st_opts = mt_opts;
+  PlantModel st_opts = default_opts;
   st_opts.solver_threads = 1;
   auto plant_st = Make("adaptive_st", robot_xml, {}, st_opts, field_xml);
   Bind(*plant_st, {});
   EXPECT_EQ(plant_st->data()->threadpool, 0u);
 
+  const mjModel* m = plant_mt->model();
   constexpr int kDeterminismSteps = 80;
+  ASSERT_TRUE(plant_default->Step(kDeterminismSteps, {}))
+      << plant_default->failure();
   ASSERT_TRUE(plant_mt->Step(kDeterminismSteps, {})) << plant_mt->failure();
   ASSERT_TRUE(plant_mt2->Step(kDeterminismSteps, {})) << plant_mt2->failure();
   ASSERT_TRUE(plant_st->Step(kDeterminismSteps, {})) << plant_st->failure();
@@ -196,6 +225,12 @@ TEST(MujocoPlantAdaptive,
       static_cast<std::size_t>(m->nq) * sizeof(mjtNum);
   const std::size_t qvel_bytes =
       static_cast<std::size_t>(m->nv) * sizeof(mjtNum);
+  EXPECT_EQ(std::memcmp(plant_default->data()->qpos, plant_st->data()->qpos,
+                        qpos_bytes),
+            0);
+  EXPECT_EQ(std::memcmp(plant_default->data()->qvel, plant_st->data()->qvel,
+                        qvel_bytes),
+            0);
   EXPECT_EQ(
       std::memcmp(plant_mt->data()->qpos, plant_mt2->data()->qpos, qpos_bytes),
       0);
@@ -208,6 +243,8 @@ TEST(MujocoPlantAdaptive,
   EXPECT_EQ(
       std::memcmp(plant_mt->data()->qvel, plant_st->data()->qvel, qvel_bytes),
       0);
+  EXPECT_EQ(plant_default->health_metrics().cg_fallback_steps,
+            plant_st->health_metrics().cg_fallback_steps);
   EXPECT_EQ(plant_mt->health_metrics().cg_fallback_steps,
             plant_st->health_metrics().cg_fallback_steps);
 }
@@ -293,7 +330,8 @@ TEST(MujocoPlantAdaptive,
 
 // REQ-DEV-37, REQ-RT-06: many disjoint small islands whose global constraint
 // sum exceeds kAdaptiveCgMaxConstraints must stay on Newton (per-island
-// island_nefc and island_ntree govern solver complexity, not global d->nefc).
+// island_nefc and island_ntree govern solver complexity, not global d->nefc),
+// both in default single-threaded mode and with an explicit opt-in thread pool.
 TEST(MujocoPlantAdaptive, DisjointSmallIslandsStayOnNewton) {
   const std::string field_xml =
       MakeSphereFieldXml(kSeparatedPitchM, kSphereRadiusM);
@@ -308,12 +346,33 @@ TEST(MujocoPlantAdaptive, DisjointSmallIslandsStayOnNewton) {
   };
   auto plant = Make("disjoint_islands", robot_xml, {}, opts, field_xml);
   Bind(*plant, {});
+  EXPECT_EQ(plant->data()->threadpool, 0u);
   constexpr int kSteps = 10;
   ASSERT_TRUE(plant->Step(kSteps, {})) << plant->failure();
   EXPECT_GT(plant->health_metrics().peak_nefc, kAdaptiveCgMaxConstraints)
       << "64 resting spheres should exceed global constraint threshold";
   EXPECT_EQ(plant->health_metrics().cg_fallback_steps, 0u)
       << "disjoint 1-ball islands must not trigger adaptive CG fallback";
+
+  // Also exercise opt-in multi-threaded multi-island Newton stepping (TSan).
+  constexpr int kMultiThreads = 4;
+  PlantModel mt_opts = opts;
+  mt_opts.solver_threads = kMultiThreads;
+  auto plant_mt =
+      Make("disjoint_islands_mt", robot_xml, {}, mt_opts, field_xml);
+  Bind(*plant_mt, {});
+  EXPECT_NE(plant_mt->data()->threadpool, 0u);
+  ASSERT_TRUE(plant_mt->Step(kSteps, {})) << plant_mt->failure();
+  EXPECT_EQ(plant_mt->health_metrics().cg_fallback_steps, 0u);
+  const mjModel* m = plant->model();
+  const std::size_t qpos_bytes =
+      static_cast<std::size_t>(m->nq) * sizeof(mjtNum);
+  const std::size_t qvel_bytes =
+      static_cast<std::size_t>(m->nv) * sizeof(mjtNum);
+  EXPECT_EQ(
+      std::memcmp(plant->data()->qpos, plant_mt->data()->qpos, qpos_bytes), 0);
+  EXPECT_EQ(
+      std::memcmp(plant->data()->qvel, plant_mt->data()->qvel, qvel_bytes), 0);
 }
 
 }  // namespace
