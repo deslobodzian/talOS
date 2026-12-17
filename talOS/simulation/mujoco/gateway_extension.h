@@ -141,7 +141,7 @@ class MujocoGatewayExtension final : public GatewayExtension {
   // containing NUL, std::logic_error if called after Configure.
   void SetSimSceneOut(std::string_view path) override;
   // Per-piece metadata collected at Configure (supports heterogeneous multi-
-  // piece fields such as Reefscape Coral cylinders + Algae spheres).
+  // piece fields such as cylinder and sphere game pieces).
   struct PieceMetadata {
     int body_id{-1};
     float radius_m{0.0F};

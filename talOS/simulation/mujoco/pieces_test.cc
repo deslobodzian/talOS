@@ -331,8 +331,8 @@ constexpr std::string_view kWelded = R"(<mujoco><worldbody>
   </body></worldbody></mujoco>)";
 
 // REQ-DEV-43: Configure refuses >640 pieces (the wire capacity), accepts 640,
-// and supports heterogeneous multi-piece fields (e.g. 2025 Reefscape Coral
-// cylinders + Algae spheres) with exact per-piece metadata.
+// and supports heterogeneous multi-piece fields (e.g., cylinder + sphere
+// pieces) with exact per-piece metadata.
 TEST(MujocoGatewayPieces, RefusesMoreThan640AndAcceptsHeterogeneousPieces) {
   try {
     Assembly a(WriteConfig("pieces_641", kWelded,
@@ -343,19 +343,19 @@ TEST(MujocoGatewayPieces, RefusesMoreThan640AndAcceptsHeterogeneousPieces) {
     EXPECT_NE(std::string(e.what()).find("641 game pieces"), std::string::npos)
         << e.what();
   }
-  // Heterogeneous field: Coral cylinder (r=0.057, h=0.15) + Algae sphere
-  // (r=0.206) loads cleanly without throwing, recording distinct per-piece
-  // bounding radii, shape classes, RGBA colors, and quantized quaternions.
+  // Heterogeneous field: cylinder (r=0.057, h=0.15) + sphere (r=0.206) loads
+  // cleanly without throwing, recording distinct per-piece bounding radii,
+  // shape classes, RGBA colors, and quantized quaternions.
   {
     const std::filesystem::path hetero_path =
-        std::filesystem::path(::testing::TempDir()) / "reefscape_hetero.xml";
+        std::filesystem::path(::testing::TempDir()) / "hetero_pieces.xml";
     std::ofstream file(hetero_path);
     file << R"(<mujoco><compiler angle="radian"/><worldbody>
-      <body name="coral_0" pos="2 2 0.2" euler="1.5707963 0 0"><freejoint/>
+      <body name="cylinder_0" pos="2 2 0.2" euler="1.5707963 0 0"><freejoint/>
         <geom type="cylinder" size="0.057 0.15" mass="0.3" rgba="0.94 0.96 0.98 1"/></body>
-      <body name="algae_0" pos="3 2 0.25"><freejoint/>
+      <body name="sphere_0" pos="3 2 0.25"><freejoint/>
         <geom type="sphere" size="0.206" mass="0.68" rgba="0.08 0.72 0.65 1"/></body>
-      <body name="coral_1" pos="4 2 0.2"><freejoint/>
+      <body name="cylinder_1" pos="4 2 0.2"><freejoint/>
         <geom type="cylinder" size="0.057 0.15" mass="0.3" rgba="0.94 0.96 0.98 1"/></body>
     </worldbody></mujoco>)";
     file.close();
@@ -376,8 +376,8 @@ TEST(MujocoGatewayPieces, RefusesMoreThan640AndAcceptsHeterogeneousPieces) {
     EXPECT_EQ(pieces.class_id()->Get(0), 0u);
     EXPECT_EQ(pieces.class_id()->Get(1), 1u);
     EXPECT_EQ(pieces.class_id()->Get(2), 0u);
-    // coral_0 is rotated +90 deg about +X: (w, x, y, z) ~ (0.7071, 0.7071, 0,
-    // 0).
+    // cylinder_0 is rotated +90 deg about +X: (w, x, y, z) ~ (0.7071, 0.7071,
+    // 0, 0).
     const double inv_sqrt2 = 0.5 * std::numbers::sqrt2;
     EXPECT_NEAR(static_cast<double>(pieces.qw_frac()->Get(0)) / 32767.0,
                 inv_sqrt2, 1e-2);
