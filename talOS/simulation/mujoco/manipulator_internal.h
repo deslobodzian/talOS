@@ -127,6 +127,38 @@ inline std::array<double, 3> QuatErrorWorldAxisAngle(
   return {q_err[1] * scale, q_err[2] * scale, q_err[3] * scale};
 }
 
+// Computes the relative hold-to-piece quaternion upon grasp capture. When
+// `spec.align_hold` is true, aligns the piece's local +Z axis coaxially with
+// hold_site's local +Z axis while preserving which end entered first (180 deg
+// rotation about X when dot(piece_z, hold_z) < 0 so it never flips
+// end-for-end).
+inline std::array<double, 4> ComputeGraspRelQuat(
+    const ManipulatorRules::Spec& spec, const mjtNum* hold_mat,
+    const mjtNum* piece_quat) noexcept {
+  std::array<double, 4> q_piece = {piece_quat[0], piece_quat[1], piece_quat[2],
+                                   piece_quat[3]};
+  NormalizeQuat(q_piece);
+  if (spec.align_hold) {
+    constexpr std::array<mjtNum, 3> kUnitZ = {0.0, 0.0, 1.0};
+    std::array<mjtNum, 3> piece_z{};
+    mju_rotVecQuat(piece_z.data(), kUnitZ.data(), q_piece.data());
+    const double z_dot = piece_z[0] * hold_mat[2] + piece_z[1] * hold_mat[5] +
+                         piece_z[2] * hold_mat[8];
+    if (z_dot < 0.0) {
+      return {0.0, 1.0, 0.0, 0.0};
+    }
+    return {1.0, 0.0, 0.0, 0.0};
+  }
+  std::array<double, 4> q_hold{};
+  mju_mat2Quat(q_hold.data(), hold_mat);
+  std::array<double, 4> q_hold_inv{};
+  mju_negQuat(q_hold_inv.data(), q_hold.data());
+  std::array<double, 4> rel_quat{};
+  mju_mulQuat(rel_quat.data(), q_hold_inv.data(), q_piece.data());
+  NormalizeQuat(rel_quat);
+  return rel_quat;
+}
+
 inline bool GateSatisfied(const mjData& data,
                           const ManipulatorRules::Spec& spec) noexcept {
   if (spec.gate_qpos < 0) return true;

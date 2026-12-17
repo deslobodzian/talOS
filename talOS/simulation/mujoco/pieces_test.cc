@@ -409,5 +409,124 @@ TEST(MujocoGatewayPieces, RefusesMoreThan640AndAcceptsHeterogeneousPieces) {
   }
 }
 
+// REQ-DEV-43: a piece body with a visual-only cylinder geom (contype == 0 &&
+// conaffinity == 0) and at least 6 colliding geoms (hollow wall staves) is
+// classified as PieceShape::Tube using the visual cylinder's radius,
+// half-length, and RGBA color, regardless of geom order, while single
+// colliding cylinders and <6 stave bodies stay PieceShape::Cylinder.
+TEST(MujocoGatewayPieces,
+     ClassifiesHollowTubeBodiesSeparatelyFromSolidCylindersAndSpheres) {
+  constexpr double kOuterRadiusM = 0.05715;
+  constexpr double kInnerRadiusM = 0.05077;
+  constexpr double kMidRadiusM = 0.5 * (kOuterRadiusM + kInnerRadiusM);
+  constexpr double kHalfLengthM = 0.1508125;
+  constexpr double kRadialHalfThickM = 0.5 * (kOuterRadiusM - kInnerRadiusM);
+  constexpr double kTangHalfWidthM = 0.0138;
+  constexpr int kTubeStaveCount = 12;
+  constexpr int kFewStaveCount = 5;
+  constexpr int kMinTubeStaveCount = 6;
+  constexpr double kSphereRadiusM = 0.2032;
+
+  const auto stave_geoms = [&](int count, double mass_kg) {
+    std::ostringstream oss;
+    for (int k = 0; k < count; ++k) {
+      const double theta_rad =
+          (2.0 * std::numbers::pi * static_cast<double>(k)) /
+          static_cast<double>(count);
+      const double px = kMidRadiusM * std::cos(theta_rad);
+      const double py = kMidRadiusM * std::sin(theta_rad);
+      oss << "<geom type=\"box\" pos=\"" << px << ' ' << py
+          << " 0\" euler=\"0 0 " << theta_rad << "\" size=\""
+          << kRadialHalfThickM << ' ' << kTangHalfWidthM << ' ' << kHalfLengthM
+          << "\" mass=\"" << (mass_kg / static_cast<double>(count))
+          << "\" contype=\"2\" conaffinity=\"27\"/>\n";
+    }
+    return oss.str();
+  };
+
+  const std::filesystem::path field_path =
+      std::filesystem::path(::testing::TempDir()) / "hollow_tube_pieces.xml";
+  {
+    std::ofstream file(field_path);
+    file << "<mujoco><compiler angle=\"radian\"/><worldbody>\n";
+    // 0: Hollow tube with visual cylinder first + 12 colliding staves.
+    file << "<body name=\"tube_0\" pos=\"2 2 0.25\"><freejoint/>\n"
+         << "<geom type=\"cylinder\" size=\"" << kOuterRadiusM << ' '
+         << kHalfLengthM
+         << "\" contype=\"0\" conaffinity=\"0\" mass=\"0\" "
+            "rgba=\"0.94 0.96 0.98 1\"/>\n"
+         << stave_geoms(kTubeStaveCount, 0.65) << "</body>\n";
+    // 1: Solid single colliding cylinder -> PieceShape::Cylinder.
+    file << "<body name=\"solid_cyl_0\" pos=\"3 2 0.25\"><freejoint/>\n"
+         << "<geom type=\"cylinder\" size=\"" << kOuterRadiusM << ' '
+         << kHalfLengthM
+         << "\" contype=\"2\" conaffinity=\"27\" mass=\"0.65\" "
+            "rgba=\"0.94 0.96 0.98 1\"/>\n</body>\n";
+    // 2: Visual cylinder + only 5 colliding staves (< 6) -> Cylinder.
+    file << "<body name=\"few_staves_0\" pos=\"4 2 0.25\"><freejoint/>\n"
+         << "<geom type=\"cylinder\" size=\"" << kOuterRadiusM << ' '
+         << kHalfLengthM
+         << "\" contype=\"0\" conaffinity=\"0\" mass=\"0\" "
+            "rgba=\"0.94 0.96 0.98 1\"/>\n"
+         << stave_geoms(kFewStaveCount, 0.65) << "</body>\n";
+    // 3: Sphere -> PieceShape::Sphere.
+    file << "<body name=\"sphere_0\" pos=\"5 2 0.25\"><freejoint/>\n"
+         << "<geom type=\"sphere\" size=\"" << kSphereRadiusM
+         << "\" contype=\"2\" conaffinity=\"27\" mass=\"0.60\" "
+            "rgba=\"0.08 0.72 0.65 1\"/>\n</body>\n";
+    // 4: 6 colliding staves listed BEFORE visual cylinder -> still Tube and
+    // deduplicated into the same class as tube_0.
+    file << "<body name=\"tube_visual_last\" pos=\"6 2 0.25\"><freejoint/>\n"
+         << stave_geoms(kMinTubeStaveCount, 0.65)
+         << "<geom type=\"cylinder\" size=\"" << kOuterRadiusM << ' '
+         << kHalfLengthM
+         << "\" contype=\"0\" conaffinity=\"0\" mass=\"0\" "
+            "rgba=\"0.94 0.96 0.98 1\"/>\n</body>\n";
+    file << "</worldbody></mujoco>\n";
+  }
+
+  Assembly a(
+      WriteConfig("pieces_hollow_tube", kWelded, field_path.string(), ""), {},
+      {.start_x_m = 0.0, .start_y_m = 0.0});
+  a.Tick(0, Assembly::kStartUs);
+  const ::sim::GamePieces& pieces = a.extension.game_pieces();
+  ASSERT_EQ(pieces.pieces_count(), 5u);
+  ASSERT_EQ(pieces.classes_count(), 3u);
+
+  const uint8_t tube_cid = pieces.class_id()->Get(0);
+  const uint8_t cyl_cid = pieces.class_id()->Get(1);
+  const uint8_t sphere_cid = pieces.class_id()->Get(3);
+  EXPECT_NE(tube_cid, cyl_cid);
+  EXPECT_NE(tube_cid, sphere_cid);
+  EXPECT_EQ(pieces.class_id()->Get(2), cyl_cid);
+  EXPECT_EQ(pieces.class_id()->Get(4), tube_cid);
+
+  const ::sim::PieceClass* tube_cls = pieces.classes()->Get(tube_cid);
+  ASSERT_NE(tube_cls, nullptr);
+  EXPECT_EQ(tube_cls->shape(), ::sim::PieceShape::Tube);
+  EXPECT_NEAR(tube_cls->radius_m(), static_cast<float>(kOuterRadiusM), 1e-5F);
+  EXPECT_NEAR(tube_cls->half_length_m(), static_cast<float>(kHalfLengthM),
+              1e-5F);
+  EXPECT_EQ(tube_cls->rgba_mask(), 0xF0F5FAFFU);
+
+  const ::sim::PieceClass* cyl_cls = pieces.classes()->Get(cyl_cid);
+  ASSERT_NE(cyl_cls, nullptr);
+  EXPECT_EQ(cyl_cls->shape(), ::sim::PieceShape::Cylinder);
+
+  const ::sim::PieceClass* sphere_cls = pieces.classes()->Get(sphere_cid);
+  ASSERT_NE(sphere_cls, nullptr);
+  EXPECT_EQ(sphere_cls->shape(), ::sim::PieceShape::Sphere);
+  EXPECT_NEAR(sphere_cls->radius_m(), static_cast<float>(kSphereRadiusM),
+              1e-5F);
+
+  const auto meta = a.extension.piece_metadata();
+  ASSERT_EQ(meta.size(), 5u);
+  EXPECT_EQ(meta[0].shape, ::sim::PieceShape::Tube);
+  EXPECT_EQ(meta[1].shape, ::sim::PieceShape::Cylinder);
+  EXPECT_EQ(meta[2].shape, ::sim::PieceShape::Cylinder);
+  EXPECT_EQ(meta[3].shape, ::sim::PieceShape::Sphere);
+  EXPECT_EQ(meta[4].shape, ::sim::PieceShape::Tube);
+}
+
 }  // namespace
 }  // namespace talos::simulation::mujoco

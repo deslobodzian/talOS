@@ -130,6 +130,14 @@ void ParseAuxJointToken(const mjModel& model, int robot_root,
   out_min_speed = min_speed;
 }
 
+bool ParseAuxBoolToken(const std::string& value, const std::string& where,
+                       const char* role) {
+  if (value == "1" || value == "true") return true;
+  if (value == "0" || value == "false") return false;
+  Refuse(where + role + " directive '" + value +
+         "' must be '0', '1', 'false', or 'true'");
+}
+
 void ApplyOptionalAuxDirectives(const mjModel& model, int robot_root,
                                 const std::string& where,
                                 ManipulatorRules::Spec& spec) {
@@ -158,6 +166,10 @@ void ApplyOptionalAuxDirectives(const mjModel& model, int robot_root,
       ParseAuxJointToken(model, robot_root, val, where, "aux_feed",
                          spec.aux_feed_dof, spec.aux_feed_sign,
                          spec.aux_min_feed_speed_radps);
+    } else if (key == "align_hold") {
+      spec.align_hold = ParseAuxBoolToken(val, where, "align_hold");
+    } else if (key == "preload_capture") {
+      spec.preload_capture = ParseAuxBoolToken(val, where, "preload_capture");
     } else {
       Refuse(where + "unknown manipulator_aux key '" + key + "'");
     }
@@ -572,7 +584,7 @@ bool ManipulatorRules::BeforeStep(mjModel& model, mjData& data, uint64_t step,
   ClearDirtyForces(data);
   if (!preloads_scanned_) {
     preloads_scanned_ = true;
-    ClaimPreloadedPieces(const_model, data);
+    ClaimPreloadedPieces(const_model, data, step);
   }
   for (std::size_t i = 0; i < states_.size(); ++i) {
     if (states_[i].spec.mode == config::SimulationManipulatorMode::kHopper) {

@@ -1331,5 +1331,95 @@ TEST(MujocoPlant, ContactFilterDetectsOverflowAndHonorsExternalPlantOverrides) {
   ClearAllContactOverrides(*m, *d);
 }
 
+// REQ-DEV-37: BodyHasAnyContactIgnore reports per-mjData body-pair contact
+// ignores accurately across add, partial/full remove, clear, and the hot
+// in-Step TLS path with zero heap allocations.
+TEST(MujocoPlant, BodyHasAnyContactIgnoreTracksLifecycleAndAllocatesZero) {
+  const std::string robot = R"(<mujoco><compiler angle="radian"/>
+  <default><geom contype="4" conaffinity="21"/></default>
+  <worldbody>
+    <body name="base" pos="0 0 0.5">
+      <inertial pos="0 0 0" mass="5" diaginertia="0.5 0.5 0.5"/>
+      <geom name="base_box" type="box" size="0.1 0.1 0.1"/>
+    </body>
+  </worldbody></mujoco>)";
+  const std::string field = FieldXml(
+      R"(<body name="piece_a" pos="1 0 0.2"><freejoint/>
+           <geom type="sphere" size="0.05" mass="0.3" contype="2" conaffinity="15"/>
+         </body>
+         <body name="piece_b" pos="2 0 0.2"><freejoint/>
+           <geom type="sphere" size="0.05" mass="0.3" contype="2" conaffinity="15"/>
+         </body>)");
+  auto plant = Make("body_ignore_query", robot, {}, PlantModel{}, field);
+  Bind(*plant, {});
+  const mjModel* m = plant->model();
+  auto* d = const_cast<mjData*>(plant->data());
+  const int base_id = mj_name2id(m, mjOBJ_BODY, "base");
+  const int piece_a = mj_name2id(m, mjOBJ_BODY, "piece_a");
+  const int piece_b = mj_name2id(m, mjOBJ_BODY, "piece_b");
+  ASSERT_GT(base_id, 0);
+  ASSERT_GT(piece_a, 0);
+  ASSERT_GT(piece_b, 0);
+
+  // Initially false for all bodies and invalid negative IDs.
+  EXPECT_FALSE(BodyHasAnyContactIgnore(*d, -1));
+  EXPECT_FALSE(BodyHasAnyContactIgnore(*d, base_id));
+  EXPECT_FALSE(BodyHasAnyContactIgnore(*d, piece_a));
+  EXPECT_FALSE(BodyHasAnyContactIgnore(*d, piece_b));
+
+  // Add one pair -> true for both participants, false for unrelated body.
+  ASSERT_TRUE(AddBodyPairContactIgnore(*d, piece_a, base_id));
+  EXPECT_TRUE(BodyHasAnyContactIgnore(*d, piece_a));
+  EXPECT_TRUE(BodyHasAnyContactIgnore(*d, base_id));
+  EXPECT_FALSE(BodyHasAnyContactIgnore(*d, piece_b));
+
+  // Add second pair sharing piece_a -> removing first pair leaves piece_a true
+  // and base_id false; removing second pair clears piece_a and piece_b.
+  ASSERT_TRUE(AddBodyPairContactIgnore(*d, piece_a, piece_b));
+  RemoveBodyPairContactIgnore(*d, base_id, piece_a);
+  EXPECT_FALSE(BodyHasAnyContactIgnore(*d, base_id));
+  EXPECT_TRUE(BodyHasAnyContactIgnore(*d, piece_a));
+  EXPECT_TRUE(BodyHasAnyContactIgnore(*d, piece_b));
+  RemoveBodyPairContactIgnore(*d, piece_a, piece_b);
+  EXPECT_FALSE(BodyHasAnyContactIgnore(*d, piece_a));
+  EXPECT_FALSE(BodyHasAnyContactIgnore(*d, piece_b));
+
+  // ClearAllContactOverrides clears active body-pair ignores.
+  ASSERT_TRUE(AddBodyPairContactIgnore(*d, piece_a, base_id));
+  EXPECT_TRUE(BodyHasAnyContactIgnore(*d, piece_a));
+  ClearAllContactOverrides(*m, *d);
+  EXPECT_FALSE(BodyHasAnyContactIgnore(*d, piece_a));
+  EXPECT_FALSE(BodyHasAnyContactIgnore(*d, base_id));
+
+  // Verify hot in-Step TLS path inside WorldRules::AfterStep with zero allocs.
+  bool observed_before = true;
+  bool observed_during = false;
+  bool observed_after = true;
+  CallbackRule rule;
+  rule.on_after_step = [&](mjModel& /*model*/, mjData& data, uint64_t step,
+                           const MatchInput&) {
+    if (step == 1) {
+      observed_before = BodyHasAnyContactIgnore(data, piece_a);
+      EXPECT_TRUE(AddBodyPairContactIgnore(data, piece_a, base_id));
+      observed_during = BodyHasAnyContactIgnore(data, piece_a);
+      RemoveBodyPairContactIgnore(data, piece_a, base_id);
+      observed_after = BodyHasAnyContactIgnore(data, piece_a);
+    }
+    return true;
+  };
+  plant->AddRules(rule);
+  if (testing::AllocationProbe::Unsupported().empty()) {
+    testing::AllocationProbe probe;
+    probe.start();
+    ASSERT_TRUE(plant->Step(2, {})) << plant->failure();
+    EXPECT_EQ(probe.stop(), 0u) << probe.sites();
+  } else {
+    ASSERT_TRUE(plant->Step(2, {})) << plant->failure();
+  }
+  EXPECT_FALSE(observed_before);
+  EXPECT_TRUE(observed_during);
+  EXPECT_FALSE(observed_after);
+}
+
 }  // namespace
 }  // namespace talos::simulation::mujoco

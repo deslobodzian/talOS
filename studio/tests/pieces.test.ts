@@ -487,3 +487,64 @@ test('PCS2 decodes heterogeneous classes, quaternions, and replays history delta
         {index: 0, in_play: true, class_id: 2, x_mm: 0, y_mm: 0, z_mm: 0}])));
   assert.equal(decoder.snapshot()!.sample_time_ns, '200');
 });
+
+// REQ-DEV-43: PCS2 accepts PieceShape.Tube (2), replays history deltas for
+// hollow tube classes, and rejects unknown shape codes (>= 3).
+test('PCS2 decodes PieceShape.Tube (2), replays tube history, and rejects shape 3', () => {
+  const tubeClass = {
+    shape: PieceShape.Tube,
+    radius_m: 0.05715,
+    half_length_m: 0.1508125,
+    rgba: 0xf0f5faff
+  };
+  const sphereClass = {
+    shape: PieceShape.Sphere,
+    radius_m: 0.2032,
+    half_length_m: 0,
+    rgba: 0x14b8a6ff
+  };
+  const classes = [tubeClass, sphereClass];
+  const decoder = new PiecesDecoder();
+  const history = new PiecesHistory();
+
+  const key = piecesV2Message(true, 2, 0.16, 1000n, classes, [
+    {
+      index: 0, in_play: true, class_id: 0,
+      x_mm: 1219, y_mm: 2197, z_mm: 151,
+      qw: 32767, qx: 0, qy: 0, qz: 0
+    },
+    {
+      index: 1, in_play: true, class_id: 1,
+      x_mm: 1219, y_mm: 2197, z_mm: 498,
+      qw: 32767, qx: 0, qy: 0, qz: 0
+    }
+  ]);
+  assert.ok(decoder.apply(key));
+  const snap0 = decoder.snapshot()!;
+  history.record(snap0, 1000n);
+  assert.equal(snap0.classes![0].shape, PieceShape.Tube);
+  assert.equal(snap0.classes![0].shape, 2);
+  assert.ok(Math.abs(snap0.classes![0].radius_m - 0.05715) < 1e-6);
+  assert.ok(Math.abs(snap0.classes![0].half_length_m - 0.1508125) < 1e-6);
+  assert.equal(snap0.classes![1].shape, PieceShape.Sphere);
+
+  // Delta rotates the hollow tube without altering its class descriptor.
+  const delta = piecesV2Message(false, 2, 0.16, 2000n, classes, [
+    {
+      index: 0, in_play: true, class_id: 0,
+      x_mm: 1500, y_mm: 2197, z_mm: 200,
+      qw: 23170, qx: 0, qy: 23170, qz: 0
+    }
+  ]);
+  assert.ok(decoder.apply(delta));
+  history.record(decoder.snapshot()!, 2000n);
+  const at2000 = history.at(2000n)!;
+  assert.equal(at2000.classes![0].shape, PieceShape.Tube);
+  assert.ok(Math.abs(at2000.quats![0] - Math.SQRT1_2) < 1e-4);
+  assert.ok(Math.abs(at2000.quats![2] - Math.SQRT1_2) < 1e-4);
+
+  // Shape code 3 (first invalid value past Tube) throws without corrupting state.
+  assert.throws(() => decoder.apply(
+      piecesV2Message(true, 1, 0.16, 3000n, [{...tubeClass, shape: 3}], [])));
+  assert.equal(decoder.snapshot()!.sample_time_ns, '2000');
+});

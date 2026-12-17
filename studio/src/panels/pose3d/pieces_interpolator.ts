@@ -1,8 +1,9 @@
 // Zero-allocation instanced-mesh interpolator for up to MAX_PIECES (640)
-// MuJoCo game pieces (spheres and oriented cylinders with per-class RGBA
-// color). Snaps respawns, teleports (> 1.5 m), count/class changes, and
-// non-live modes immediately; smoothly glides moving/rotating pieces in live
-// streaming and stops cleanly at alpha = 1 (REQ-DEV-43, REQ-DEV-56).
+// MuJoCo game pieces (spheres, oriented cylinders, and hollow tubes with
+// per-class RGBA color). Snaps respawns, teleports (> 1.5 m), count/class
+// changes, and non-live modes immediately; smoothly glides moving/rotating
+// pieces in live streaming and stops cleanly at alpha = 1
+// (REQ-DEV-43, REQ-DEV-56).
 
 import * as THREE from 'three';
 
@@ -27,6 +28,7 @@ const QUAT_DOT_EPSILON = 1e-12;
 export type PiecesMeshTargets = {
   spheres: THREE.InstancedMesh|null;
   cylinders: THREE.InstancedMesh|null;
+  tubes: THREE.InstancedMesh|null;
 };
 
 type PiecesMeshInput = THREE.InstancedMesh|PiecesMeshTargets|null|undefined;
@@ -120,7 +122,10 @@ export class PiecesInterpolator {
     return this.active;
   }
 
-  private writePools(spheres: THREE.InstancedMesh|null, cylinders: THREE.InstancedMesh|null): void {
+  private writePools(
+      spheres: THREE.InstancedMesh|null,
+      cylinders: THREE.InstancedMesh|null,
+      tubes: THREE.InstancedMesh|null): void {
     const rFallback = this.radiusM;
     if (!Number.isFinite(rFallback) || rFallback < 0) {
       if (spheres) {
@@ -131,14 +136,21 @@ export class PiecesInterpolator {
         cylinders.count = 0;
         cylinders.instanceMatrix.needsUpdate = true;
       }
+      if (tubes) {
+        tubes.count = 0;
+        tubes.instanceMatrix.needsUpdate = true;
+      }
       return;
     }
     const sphereOut = spheres ? spheres.instanceMatrix.array as Float32Array : null;
     const sphereCap = sphereOut ? Math.floor(sphereOut.length / 16) : 0;
     const cylOut = cylinders ? cylinders.instanceMatrix.array as Float32Array : null;
     const cylCap = cylOut ? Math.floor(cylOut.length / 16) : 0;
+    const tubeOut = tubes ? tubes.instanceMatrix.array as Float32Array : null;
+    const tubeCap = tubeOut ? Math.floor(tubeOut.length / 16) : 0;
     let sphereN = 0;
     let cylN = 0;
+    let tubeN = 0;
 
     for (let i = 0; i < this.count; i++) {
       if (!this.inPlay[i]) continue;
@@ -172,7 +184,17 @@ export class PiecesInterpolator {
       const cb = ((rgba >>> 8) & 0xff) / 255;
       this.scratchColor.setRGB(cr, cg, cb, THREE.SRGBColorSpace);
 
-      if (shape === PieceShape.Cylinder) {
+      if (shape === PieceShape.Tube) {
+        if (!tubes || !tubeOut || tubeN >= tubeCap) continue;
+        this.scratchPos.set(x, y, z);
+        this.scratchQuat.set(qx, qy, qz, qw);
+        this.scratchQuat.multiply(CYLINDER_X_ROT);
+        this.scratchScale.set(radius, 2 * halfLength, radius);
+        this.scratchMat.compose(this.scratchPos, this.scratchQuat, this.scratchScale);
+        this.scratchMat.toArray(tubeOut, 16 * tubeN);
+        tubes.setColorAt(tubeN, this.scratchColor);
+        tubeN++;
+      } else if (shape === PieceShape.Cylinder) {
         if (!cylinders || !cylOut || cylN >= cylCap) continue;
         this.scratchPos.set(x, y, z);
         this.scratchQuat.set(qx, qy, qz, qw);
@@ -208,12 +230,18 @@ export class PiecesInterpolator {
       cylinders.instanceMatrix.needsUpdate = true;
       if (cylinders.instanceColor) cylinders.instanceColor.needsUpdate = true;
     }
+    if (tubes) {
+      tubes.count = tubeN;
+      tubes.instanceMatrix.needsUpdate = true;
+      if (tubes.instanceColor) tubes.instanceColor.needsUpdate = true;
+    }
   }
 
   flush(mesh: PiecesMeshInput): void {
     if (!mesh) return;
     const spheres = isPiecesMeshTargets(mesh) ? mesh.spheres : mesh;
     const cylinders = isPiecesMeshTargets(mesh) ? mesh.cylinders : null;
+    const tubes = isPiecesMeshTargets(mesh) ? mesh.tubes : null;
     if (!this.initialized) {
       if (spheres) {
         spheres.count = 0;
@@ -223,9 +251,13 @@ export class PiecesInterpolator {
         cylinders.count = 0;
         cylinders.instanceMatrix.needsUpdate = true;
       }
+      if (tubes) {
+        tubes.count = 0;
+        tubes.instanceMatrix.needsUpdate = true;
+      }
       return;
     }
-    this.writePools(spheres, cylinders);
+    this.writePools(spheres, cylinders, tubes);
   }
 
   setTarget(

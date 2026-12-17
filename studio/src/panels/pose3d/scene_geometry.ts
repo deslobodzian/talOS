@@ -49,6 +49,38 @@ export function buildGeomGeometry(geom: SimSceneGeom): THREE.BufferGeometry {
   }
 }
 
+export const HOLLOW_TUBE_OUTER_RADIUS = 1.0;
+// Schedule 40 4.0" ID / 4.5" OD hollow pipe bore ratio.
+export const HOLLOW_TUBE_INNER_RADIUS = 0.888;
+export const HOLLOW_TUBE_HALF_HEIGHT = 0.5;
+export const HOLLOW_TUBE_RADIAL_SEGMENTS = 24;
+
+// Builds a unit open-ended hollow pipe LatheGeometry aligned along +Y
+// (matching CylinderGeometry): outer radius 1.0, inner bore radius 0.888,
+// height 1.0 from y = -0.5 to +0.5, 24 radial segments. Corner vertices are
+// duplicated so outer wall, inner bore, and annular top/bottom end rings keep
+// crisp normals without blending across the 90-degree rims (REQ-DEV-43).
+export function buildHollowTubeGeometry(): THREE.LatheGeometry {
+  const profile = [
+    // Outer cylindrical wall (bottom -> top, outward +r normal)
+    new THREE.Vector2(HOLLOW_TUBE_OUTER_RADIUS, -HOLLOW_TUBE_HALF_HEIGHT),
+    new THREE.Vector2(HOLLOW_TUBE_OUTER_RADIUS, HOLLOW_TUBE_HALF_HEIGHT),
+    // Top annular end ring (outer -> inner, upward +Y normal)
+    new THREE.Vector2(HOLLOW_TUBE_OUTER_RADIUS, HOLLOW_TUBE_HALF_HEIGHT),
+    new THREE.Vector2(HOLLOW_TUBE_INNER_RADIUS, HOLLOW_TUBE_HALF_HEIGHT),
+    // Inner bore wall (top -> bottom, inward -r normal)
+    new THREE.Vector2(HOLLOW_TUBE_INNER_RADIUS, HOLLOW_TUBE_HALF_HEIGHT),
+    new THREE.Vector2(HOLLOW_TUBE_INNER_RADIUS, -HOLLOW_TUBE_HALF_HEIGHT),
+    // Bottom annular end ring (inner -> outer, downward -Y normal)
+    new THREE.Vector2(HOLLOW_TUBE_INNER_RADIUS, -HOLLOW_TUBE_HALF_HEIGHT),
+    new THREE.Vector2(HOLLOW_TUBE_OUTER_RADIUS, -HOLLOW_TUBE_HALF_HEIGHT)
+  ];
+  const geometry = new THREE.LatheGeometry(profile, HOLLOW_TUBE_RADIAL_SEGMENTS);
+  // Three.js LatheGeometry leaves the last profile vertex normal unnormalized.
+  geometry.normalizeNormals();
+  return geometry;
+}
+
 // Builds a disposable Three.js Group containing all static field obstacles/walls
 // from `/sim/scene.json`. Dispose the returned group with `disposeFieldModel`.
 export function buildFieldSceneGroup(field: SimSceneField): THREE.Group {

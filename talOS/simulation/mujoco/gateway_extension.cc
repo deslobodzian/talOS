@@ -336,6 +336,7 @@ void MujocoGatewayExtension::Configure(
     float half_length_m{0.0F};
     uint32_t rgba_mask{kDefaultPieceRgbaMask};
   };
+  constexpr int kMinTubeWallStaveCount = 6;
   const auto piece_info_of = [&compiled,
                               &pack_rgba](int body) -> PieceGeomInfo {
     PieceGeomInfo info;
@@ -344,6 +345,8 @@ void MujocoGatewayExtension::Configure(
     const int count = compiled.body_geomnum[body];
     float max_r = 0.0F;
     int primary_geom = -1;
+    int visual_cylinder_geom = -1;
+    int colliding_geom_count = 0;
     for (int g = first; g >= 0 && g < first + count && g < compiled.ngeom;
          ++g) {
       if (primary_geom < 0) primary_geom = g;
@@ -353,14 +356,31 @@ void MujocoGatewayExtension::Configure(
         return info;
       }
       if (r > max_r) max_r = r;
+      const int contype = compiled.geom_contype[g];
+      const int conaffinity = compiled.geom_conaffinity[g];
+      if (contype == 0 && conaffinity == 0 &&
+          compiled.geom_type[g] == mjGEOM_CYLINDER &&
+          visual_cylinder_geom < 0) {
+        visual_cylinder_geom = g;
+      }
+      if (contype != 0) {
+        ++colliding_geom_count;
+      }
     }
     info.rbound_m = max_r;
-    if (primary_geom >= 0) {
-      const int geom_type = compiled.geom_type[primary_geom];
+    // Detect hollow-walled tubular piece bodies (visual cylinder + wall staves)
+    // automatically so Studio renders an open-ended hollow pipe mesh.
+    const bool is_hollow_tube = visual_cylinder_geom >= 0 &&
+                                colliding_geom_count >= kMinTubeWallStaveCount;
+    const int descriptor_geom =
+        is_hollow_tube ? visual_cylinder_geom : primary_geom;
+    if (descriptor_geom >= 0) {
+      const int geom_type = compiled.geom_type[descriptor_geom];
       const mjtNum* gsize =
-          compiled.geom_size + static_cast<std::ptrdiff_t>(primary_geom) * 3;
-      if (geom_type == mjGEOM_CYLINDER) {
-        info.shape = ::sim::PieceShape::Cylinder;
+          compiled.geom_size + static_cast<std::ptrdiff_t>(descriptor_geom) * 3;
+      if (is_hollow_tube || geom_type == mjGEOM_CYLINDER) {
+        info.shape = is_hollow_tube ? ::sim::PieceShape::Tube
+                                    : ::sim::PieceShape::Cylinder;
         info.shape_radius_m = (std::isfinite(gsize[0]) && gsize[0] > 0.0)
                                   ? static_cast<float>(gsize[0])
                                   : max_r;
@@ -375,12 +395,12 @@ void MujocoGatewayExtension::Configure(
                                   : max_r;
         info.half_length_m = 0.0F;
       }
-      const int matid = compiled.geom_matid[primary_geom];
+      const int matid = compiled.geom_matid[descriptor_geom];
       const float* raw_rgba =
           (matid >= 0 && matid < compiled.nmat)
               ? (compiled.mat_rgba + static_cast<std::ptrdiff_t>(matid) * 4)
               : (compiled.geom_rgba +
-                 static_cast<std::ptrdiff_t>(primary_geom) * 4);
+                 static_cast<std::ptrdiff_t>(descriptor_geom) * 4);
       info.rgba_mask = pack_rgba(raw_rgba);
     }
     return info;

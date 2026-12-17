@@ -35,6 +35,7 @@ void ClearGeomContactOverride(const mjModel_& model, mjData_& data,
                               int geom_id) noexcept;
 bool AddBodyPairContactIgnore(mjData_& data, int body1, int body2) noexcept;
 void RemoveBodyPairContactIgnore(mjData_& data, int body1, int body2) noexcept;
+bool BodyHasAnyContactIgnore(const mjData_& data, int body_id) noexcept;
 EffectiveGeomContact GetEffectiveGeomContact(const mjModel_& model,
                                              const mjData_& data,
                                              int geom_id) noexcept;

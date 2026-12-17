@@ -19,9 +19,14 @@ export const DEFAULT_PIECE_RGBA = 0xf2c94cff;
 
 export const PieceShape = {
   Sphere: 0,
-  Cylinder: 1
+  Cylinder: 1,
+  Tube: 2
 } as const;
 export type PieceShape = (typeof PieceShape)[keyof typeof PieceShape];
+
+function isValidShape(raw: number): raw is PieceShape {
+  return raw === PieceShape.Sphere || raw === PieceShape.Cylinder || raw === PieceShape.Tube;
+}
 
 export type PieceClassInfo = {
   shape: PieceShape;
@@ -150,7 +155,7 @@ export class PiecesDecoder {
       for (let c = 0; c < classesCount; c++) {
         const at = HEADER_BYTES + c * CLASS_BYTES;
         const shapeRaw = view.getUint8(at);
-        if (shapeRaw !== PieceShape.Sphere && shapeRaw !== PieceShape.Cylinder)
+        if (!isValidShape(shapeRaw))
           throw Error('Malformed pieces class shape');
         const cr = view.getFloat32(at + 4, true);
         const ch = view.getFloat32(at + 8, true);

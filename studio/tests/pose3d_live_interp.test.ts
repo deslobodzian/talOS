@@ -23,7 +23,14 @@ import {
   setRobotMechanismTargets,
   stepRobotMechanisms
 } from '../src/panels/pose3d/robot_mechanisms';
-import {writeChaseCameraTarget} from '../src/panels/pose3d/scene_geometry';
+import {
+  buildHollowTubeGeometry,
+  HOLLOW_TUBE_HALF_HEIGHT,
+  HOLLOW_TUBE_INNER_RADIUS,
+  HOLLOW_TUBE_OUTER_RADIUS,
+  HOLLOW_TUBE_RADIAL_SEGMENTS,
+  writeChaseCameraTarget
+} from '../src/panels/pose3d/scene_geometry';
 import {
   buildSwerveModulesGroup,
   DEFAULT_ROBOT_GEOM,
@@ -384,7 +391,7 @@ test('PiecesInterpolator renders dual sphere/cylinder pools with orientation and
       new THREE.SphereGeometry(1, 8, 6), new THREE.MeshBasicMaterial(), MAX_PIECES);
   const cylinders = new THREE.InstancedMesh(
       new THREE.CylinderGeometry(1, 1, 1, 12), new THREE.MeshBasicMaterial(), MAX_PIECES);
-  const targets = {spheres, cylinders};
+  const targets = {spheres, cylinders, tubes: null};
 
   const classes = [
     {shape: PieceShape.Cylinder, radius_m: 0.057, half_length_m: 0.151, rgba: 0xf0f5faff},
@@ -433,6 +440,140 @@ test('PiecesInterpolator renders dual sphere/cylinder pools with orientation and
   cylinders.geometry.dispose();
   (cylinders.material as THREE.Material).dispose();
   cylinders.dispose();
+});
+
+// REQ-DEV-43: hollow tube pool renders PieceShape.Tube with open-ended PVC
+// LatheGeometry (outer radius 1.0, inner bore 0.888, height [-0.5, +0.5], 24
+// radial segments, crisp outward/inward/end-cap normals) and CYLINDER_X_ROT
+// orientation + (radius, 2 * halfLength, radius) scaling.
+test('PiecesInterpolator renders PieceShape.Tube pool with open-bore hollow LatheGeometry', () => {
+  const tubeGeom = buildHollowTubeGeometry();
+  assert.equal(tubeGeom.parameters.segments, HOLLOW_TUBE_RADIAL_SEGMENTS);
+  assert.equal(HOLLOW_TUBE_RADIAL_SEGMENTS, 24);
+  const posAttr = tubeGeom.getAttribute('position');
+  const normAttr = tubeGeom.getAttribute('normal');
+  assert.ok(posAttr.count > 0 && posAttr.count === normAttr.count);
+
+  let minR = Infinity;
+  let maxR = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let outerWallCount = 0;
+  let innerWallCount = 0;
+  let topRingCount = 0;
+  let bottomRingCount = 0;
+
+  // Profile has 8 vertices per radial column:
+  // [0..1] outer wall, [2..3] top ring, [4..5] inner bore, [6..7] bottom ring.
+  const PROFILE_LEN = 8;
+  assert.equal(posAttr.count % PROFILE_LEN, 0);
+  for (let i = 0; i < posAttr.count; i++) {
+    const x = posAttr.getX(i);
+    const y = posAttr.getY(i);
+    const z = posAttr.getZ(i);
+    const r = Math.hypot(x, z);
+    minR = Math.min(minR, r);
+    maxR = Math.max(maxR, r);
+    minY = Math.min(minY, y);
+    maxY = Math.max(maxY, y);
+
+    const nx = normAttr.getX(i);
+    const ny = normAttr.getY(i);
+    const nz = normAttr.getZ(i);
+    assert.ok(Number.isFinite(nx) && Number.isFinite(ny) && Number.isFinite(nz));
+    near(Math.hypot(nx, ny, nz), 1.0, 1e-4, `unit normal at v${i}`);
+
+    const slot = i % PROFILE_LEN;
+    const radDot = (nx * x + nz * z) / r;
+    if (slot === 0 || slot === 1) {
+      assert.ok(radDot > 0.99, `outer wall normal outward at v${i}: ${radDot}`);
+      assert.ok(Math.abs(ny) < 1e-4, `outer wall normal horizontal at v${i}`);
+      outerWallCount++;
+    } else if (slot === 2 || slot === 3) {
+      assert.ok(ny > 0.99, `top annular ring normal +Y at v${i}: ${ny}`);
+      topRingCount++;
+    } else if (slot === 4 || slot === 5) {
+      assert.ok(radDot < -0.99, `inner bore normal inward at v${i}: ${radDot}`);
+      assert.ok(Math.abs(ny) < 1e-4, `inner bore normal horizontal at v${i}`);
+      innerWallCount++;
+    } else {
+      assert.ok(ny < -0.99, `bottom annular ring normal -Y at v${i}: ${ny}`);
+      bottomRingCount++;
+    }
+  }
+  near(minR, HOLLOW_TUBE_INNER_RADIUS, 1e-5, 'inner bore radius');
+  near(maxR, HOLLOW_TUBE_OUTER_RADIUS, 1e-5, 'outer radius');
+  near(minY, -HOLLOW_TUBE_HALF_HEIGHT, 1e-5, 'bottom y');
+  near(maxY, HOLLOW_TUBE_HALF_HEIGHT, 1e-5, 'top y');
+  assert.ok(outerWallCount > 0 && innerWallCount > 0 && topRingCount > 0 && bottomRingCount > 0);
+
+  const interp = new PiecesInterpolator();
+  const spheres = new THREE.InstancedMesh(
+      new THREE.SphereGeometry(1, 8, 6), new THREE.MeshBasicMaterial(), MAX_PIECES);
+  const cylinders = new THREE.InstancedMesh(
+      new THREE.CylinderGeometry(1, 1, 1, 12), new THREE.MeshBasicMaterial(), MAX_PIECES);
+  const tubes = new THREE.InstancedMesh(tubeGeom, new THREE.MeshBasicMaterial(), MAX_PIECES);
+  const targets = {spheres, cylinders, tubes};
+
+  const classes = [
+    {shape: PieceShape.Tube, radius_m: 0.05715, half_length_m: 0.1508125, rgba: 0xf0f5faff},
+    {shape: PieceShape.Cylinder, radius_m: 0.04, half_length_m: 0.10, rgba: 0x336699ff},
+    {shape: PieceShape.Sphere, radius_m: 0.2032, half_length_m: 0, rgba: 0x14b8a6ff}
+  ];
+  const makeTriple = (qTube: [number, number, number, number], ts: string): PiecesSnapshot => ({
+    count: 3,
+    radius_m: 0.16,
+    sample_time_ns: ts,
+    positions: new Float32Array([2, 3, 0.2, 4, 3, 0.2, 6, 3, 0.2]),
+    in_play: new Uint8Array([1, 1, 1]),
+    classes,
+    class_ids: new Uint8Array([0, 1, 2]),
+    quats: new Float32Array([...qTube, 1, 0, 0, 0, 1, 0, 0, 0])
+  });
+
+  assert.equal(interp.setTarget(makeTriple([1, 0, 0, 0], '1000'), 0.0, true, targets), false);
+  assert.equal(tubes.count, 1);
+  assert.equal(cylinders.count, 1);
+  assert.equal(spheres.count, 1);
+
+  const tubeMat = new THREE.Matrix4().fromArray(tubes.instanceMatrix.array as Float32Array, 0);
+  const topRim = new THREE.Vector3(0, 0.5, 0).applyMatrix4(tubeMat);
+  near(topRim.x, 2.0, 1e-5, 'tube top x');
+  near(topRim.y, 3.0, 1e-5, 'tube top y');
+  near(topRim.z, 0.2 + 0.1508125, 1e-5, 'tube top z along MuJoCo +Z');
+  const outerWallPt = new THREE.Vector3(1, 0, 0).applyMatrix4(tubeMat);
+  near(outerWallPt.x, 2.0 + 0.05715, 1e-5, 'tube outer radius scale');
+
+  const tColor = new THREE.Color();
+  tubes.getColorAt(0, tColor);
+  assert.ok(tColor.r > 0.8 && tColor.g > 0.8 && tColor.b > 0.8, 'tube white RGBA color');
+
+  // Smooth rotation interpolation for PieceShape.Tube.
+  const s = Math.SQRT1_2;
+  assert.equal(interp.setTarget(makeTriple([s, 0, s, 0], '1040'), 0.04, true, targets), true);
+  let steps = 0;
+  while (interp.step(FRAME_60HZ_S, targets) && steps < 20) steps++;
+  assert.equal(interp.isActive(), false);
+  const tiltedMat = new THREE.Matrix4().fromArray(tubes.instanceMatrix.array as Float32Array, 0);
+  const tiltedTip = new THREE.Vector3(0, 0.5, 0).applyMatrix4(tiltedMat);
+  near(tiltedTip.x, 2.0 + 0.1508125, 1e-5, '90 deg Y-rotated tube top maps along +X');
+  near(tiltedTip.z, 0.2, 1e-5, '90 deg Y-rotated tube top z');
+
+  // Clearing snapshot resets tubes pool cleanly.
+  assert.equal(interp.setTarget(null, 0.1, false, targets), false);
+  assert.equal(tubes.count, 0);
+  assert.equal(cylinders.count, 0);
+  assert.equal(spheres.count, 0);
+
+  spheres.geometry.dispose();
+  (spheres.material as THREE.Material).dispose();
+  spheres.dispose();
+  cylinders.geometry.dispose();
+  (cylinders.material as THREE.Material).dispose();
+  cylinders.dispose();
+  tubes.geometry.dispose();
+  (tubes.material as THREE.Material).dispose();
+  tubes.dispose();
 });
 
 // REQ-DEV-42, REQ-DEV-56

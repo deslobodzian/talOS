@@ -1053,5 +1053,77 @@ TEST(PiecesFeed, Pcs2HeterogeneousClassesAndQuaternionDeltas) {
   EXPECT_EQ(full_sent.size(), 15512u);
 }
 
+// REQ-DEV-43: PieceShape::Tube (2) emits PCS2 both as a single class and in
+// heterogeneous fields, while unknown shape enum values (> Tube) are refused.
+TEST(PiecesFeed, Pcs2EncodesHollowTubeClassesAndRejectsUnknownShapes) {
+  // Single Tube class -> PCS2 (never PCS1).
+  {
+    PiecesState state;
+    ::sim::GamePieces tube_msg = Message(1, 500);
+    tube_msg.mutate_classes_count(1);
+    tube_msg.mutable_classes()->Mutate(
+        0, ::sim::PieceClass{::sim::PieceShape::Tube, 0.05715F, 0.1508125F,
+                             0xF0F5FAFFU});
+    ASSERT_TRUE(IngestPieces(state, tube_msg));
+    PiecesFeed feed;
+    std::string sent;
+    ASSERT_TRUE(feed.Pump(
+        state, NextSecond(), kAmpleRate, [](std::size_t) { return true; },
+        [&](std::string_view bytes) {
+          sent.assign(bytes);
+          return true;
+        }));
+    const DecodedV2 decoded = DecodeV2(sent);
+    EXPECT_TRUE(decoded.keyframe);
+    ASSERT_EQ(decoded.classes.size(), 1u);
+    EXPECT_EQ(decoded.classes[0],
+              (PieceClassState{2, 0.05715F, 0.1508125F, 0xF0F5FAFFU}));
+  }
+
+  // Heterogeneous Tube + Cylinder + Sphere -> PCS2 with 3 classes.
+  PiecesState state;
+  ::sim::GamePieces msg = Message(3, 1000);
+  msg.mutate_classes_count(3);
+  msg.mutable_classes()->Mutate(
+      0, ::sim::PieceClass{::sim::PieceShape::Tube, 0.05715F, 0.1508125F,
+                           0xF0F5FAFFU});
+  msg.mutable_classes()->Mutate(
+      1, ::sim::PieceClass{::sim::PieceShape::Cylinder, 0.05F, 0.12F,
+                           0xAABBCCFFU});
+  msg.mutable_classes()->Mutate(
+      2,
+      ::sim::PieceClass{::sim::PieceShape::Sphere, 0.2032F, 0.0F, 0x14B8A6FFU});
+  msg.mutable_class_id()->Mutate(0, 0);
+  msg.mutable_class_id()->Mutate(1, 1);
+  msg.mutable_class_id()->Mutate(2, 2);
+  ASSERT_TRUE(IngestPieces(state, msg));
+
+  PiecesFeed feed;
+  std::string sent;
+  ASSERT_TRUE(feed.Pump(
+      state, NextSecond(), kAmpleRate, [](std::size_t) { return true; },
+      [&](std::string_view bytes) {
+        sent.assign(bytes);
+        return true;
+      }));
+  const DecodedV2 key = DecodeV2(sent);
+  ASSERT_EQ(key.classes.size(), 3u);
+  EXPECT_EQ(key.classes[0].shape,
+            static_cast<std::uint8_t>(::sim::PieceShape::Tube));
+  EXPECT_EQ(key.classes[1].shape,
+            static_cast<std::uint8_t>(::sim::PieceShape::Cylinder));
+  EXPECT_EQ(key.classes[2].shape,
+            static_cast<std::uint8_t>(::sim::PieceShape::Sphere));
+
+  // Unknown shape value (3) is rejected without mutating state.
+  ::sim::GamePieces bad_shape = msg;
+  bad_shape.mutate_sample_time_ns(2000);
+  bad_shape.mutable_classes()->Mutate(
+      0, ::sim::PieceClass{static_cast<::sim::PieceShape>(3), 0.05F, 0.15F,
+                           0xFFFFFFFFU});
+  EXPECT_FALSE(IngestPieces(state, bad_shape));
+  EXPECT_EQ(state.sample_time_ns, 1000u);
+}
+
 }  // namespace
 }  // namespace studio

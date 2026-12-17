@@ -23,7 +23,7 @@ import {
   updateRobotMechanisms,
   type MechanismRig
 } from './robot_mechanisms';
-import {buildFieldSceneGroup} from './scene_geometry';
+import {buildFieldSceneGroup, buildHollowTubeGeometry} from './scene_geometry';
 import {
   advanceWheelSpins,
   buildPoseGhostGroup,
@@ -385,9 +385,9 @@ export function WorldObjectsMesh({
   return group ? <primitive object={group}/> : null;
 }
 
-// Persistent dual instanced meshes (spheres + cylinders) for MuJoCo game
-// pieces, allocated once and updated in place without subscribing to React
-// state when `meshRef` is driven by an imperative scene controller.
+// Persistent instanced meshes (spheres + solid cylinders + hollow tubes) for
+// MuJoCo game pieces, allocated once and updated in place without subscribing
+// to React state when `meshRef` is driven by an imperative scene controller.
 export function GamePiecesMesh({
   meshRef,
   onMeshChange
@@ -413,10 +413,11 @@ export function GamePiecesMesh({
     const spheres = makeInstanced(new THREE.SphereGeometry(1, 16, 12), 'game-pieces-spheres');
     const cylinders =
         makeInstanced(new THREE.CylinderGeometry(1, 1, 1, 20), 'game-pieces-cylinders');
+    const tubes = makeInstanced(buildHollowTubeGeometry(), 'game-pieces-tubes');
     const root = new THREE.Group();
     root.name = 'game-pieces';
-    root.add(spheres, cylinders);
-    const targets: PiecesMeshTargets = {spheres, cylinders};
+    root.add(spheres, cylinders, tubes);
+    const targets: PiecesMeshTargets = {spheres, cylinders, tubes};
     setGroup(root);
     if (meshRef) meshRef.current = targets;
     onMeshChangeRef.current?.();
@@ -428,13 +429,16 @@ export function GamePiecesMesh({
       cylinders.geometry.dispose();
       (cylinders.material as THREE.Material).dispose();
       cylinders.dispose();
+      tubes.geometry.dispose();
+      (tubes.material as THREE.Material).dispose();
+      tubes.dispose();
     };
   }, [meshRef]);
 
   return group ? <primitive object={group}/> : null;
 }
 
-// The game pieces in play, instanced spheres and oriented cylinders.
+// The game pieces in play, instanced spheres, cylinders, and hollow tubes.
 export function GamePieces() {
   const pieces = usePieces();
   const {invalidate} = useThree();

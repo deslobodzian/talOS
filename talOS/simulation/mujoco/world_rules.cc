@@ -127,6 +127,17 @@ void RemoveIgnoredPair(internal::ContactFilterState& s,
   }
 }
 
+bool StateHasIgnoredBody(const internal::ContactFilterState& s,
+                         int body_id) noexcept {
+  for (std::size_t i = 0; i < s.ignored_pair_count; ++i) {
+    if (s.ignored_pairs[i].first == body_id ||
+        s.ignored_pairs[i].second == body_id) {
+      return true;
+    }
+  }
+  return false;
+}
+
 int FilterWithState(const mjModel* m, const internal::ContactFilterState& s,
                     int g1, int g2) noexcept {
   if (s.ignored_pair_count > 0) {
@@ -406,6 +417,32 @@ void RemoveBodyPairContactIgnore(mjData_& data, int body1, int body2) noexcept {
       return;
     }
   }
+}
+
+bool BodyHasAnyContactIgnore(const mjData_& data, int body_id) noexcept {
+  if (body_id < 0) return false;
+  if (tls_active_filter != nullptr && tls_active_data == &data) {
+    return StateHasIgnoredBody(*tls_active_filter, body_id);
+  }
+  if (plant_registry_count.load(std::memory_order_acquire) > 0) {
+    std::lock_guard<std::mutex> lock(plant_registry_mutex);
+    if (const internal::ContactFilterState* reg =
+            FindRegisteredFilterLocked(&data);
+        reg != nullptr) {
+      return StateHasIgnoredBody(*reg, body_id);
+    }
+  }
+  if (standalone_active_count.load(std::memory_order_acquire) > 0) {
+    std::lock_guard<std::mutex> lock(standalone_mutex);
+    for (std::size_t i = 0; i < standalone_pair_count; ++i) {
+      if (standalone_pairs[i].data == &data &&
+          (standalone_pairs[i].a == body_id ||
+           standalone_pairs[i].b == body_id)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 EffectiveGeomContact GetEffectiveGeomContact(const mjModel_& model,

@@ -16,6 +16,7 @@ namespace {
 
 using manip_internal::At;
 using manip_internal::CaptureGatesSatisfied;
+using manip_internal::ComputeGraspRelQuat;
 using manip_internal::Cross3;
 using manip_internal::ForwardFeedActive;
 using manip_internal::GateSatisfied;
@@ -38,11 +39,50 @@ constexpr double kUpstreamBeamGapM = 0.055;
 
 }  // namespace
 
-void ManipulatorRules::ClaimPreloadedPieces(const mjModel& model,
-                                            mjData& data) noexcept {
+void ManipulatorRules::ClaimPreloadedPieces(const mjModel& model, mjData& data,
+                                            uint64_t step) noexcept {
   for (std::size_t m_idx = 0; m_idx < states_.size(); ++m_idx) {
     RuntimeState& st = states_[m_idx];
     const Spec& spec = st.spec;
+    if (spec.mode == config::SimulationManipulatorMode::kGrasp) {
+      if (!spec.preload_capture || st.grasped_body >= 0) continue;
+      if (spec.release_on_gate_open && !GateSatisfied(data, spec)) continue;
+      const mjtNum* hold_pos = At(data.site_xpos, 3, spec.hold_site);
+      const mjtNum* hold_mat = At(data.site_xmat, 9, spec.hold_site);
+      if (!IsFinite(hold_pos, 3) || !IsFinite(hold_mat, 9)) continue;
+
+      int best_idx = -1;
+      double best_dist_sq = std::numeric_limits<double>::infinity();
+      for (std::size_t i = 0; i < bodies_.size(); ++i) {
+        if (body_owner_[i] >= 0 || st.eligible_body[i] == 0) continue;
+        const FreeBody& fb = bodies_[i];
+        const mjtNum* pos = data.qpos + fb.qpos;
+        if (!InsideBox(model, data, spec.capture_site, pos)) continue;
+        const double dx = pos[0] - hold_pos[0];
+        const double dy = pos[1] - hold_pos[1];
+        const double dz = pos[2] - hold_pos[2];
+        const double d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 < best_dist_sq) {
+          best_dist_sq = d2;
+          best_idx = static_cast<int>(i);
+        }
+      }
+      if (best_idx < 0) continue;
+
+      const FreeBody& fb = bodies_[static_cast<std::size_t>(best_idx)];
+      const mjtNum* piece_quat = At(data.xquat, 4, fb.body);
+      if (!IsFinite(piece_quat, 4)) continue;
+
+      st.grasp_rel_quat = ComputeGraspRelQuat(spec, hold_mat, piece_quat);
+      body_owner_[static_cast<std::size_t>(best_idx)] = static_cast<int>(m_idx);
+      SetPieceGraspCollisions(model, data, st, best_idx);
+      st.grasped_body = best_idx;
+      st.grasp_start_step = step;
+      st.breakaway_armed = false;
+      st.prev_hold_vel_valid = false;
+      ++st.preloaded;
+      continue;
+    }
     if (spec.mode != config::SimulationManipulatorMode::kHopper ||
         !spec.capture_preloaded_in_slots) {
       continue;

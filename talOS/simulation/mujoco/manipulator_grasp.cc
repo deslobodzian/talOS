@@ -16,6 +16,7 @@ namespace {
 
 using manip_internal::At;
 using manip_internal::CaptureGatesSatisfied;
+using manip_internal::ComputeGraspRelQuat;
 using manip_internal::Cross3;
 using manip_internal::GateSatisfied;
 using manip_internal::InsideBox;
@@ -28,6 +29,7 @@ using manip_internal::ScaleToLimit;
 
 constexpr double kGraspSettleRadiusM = 0.025;
 constexpr double kGraspSettleSpeedMps = 0.25;
+constexpr double kGraspSettleAngleRad = 0.15;
 constexpr double kGraspSettleMaxS = 0.15;
 constexpr double kGraspSettleForceFrac = 0.85;
 constexpr double kMaxGraspFeedforwardAccelMps2 = 40.0;
@@ -179,13 +181,16 @@ void ManipulatorRules::StepGraspBefore(const mjModel& model, mjData& data,
 
   const double pos_err_mag = Norm3(pos_err);
   const double vel_err_mag = Norm3(vel_err);
+  const bool rot_settled =
+      !spec.align_hold || Norm3(rot_err) <= kGraspSettleAngleRad;
   const double held_s =
       step >= st.grasp_start_step
           ? static_cast<double>(step - st.grasp_start_step) * dt
           : 0.0;
-  if (!st.breakaway_armed && ((pos_err_mag <= kGraspSettleRadiusM &&
-                               vel_err_mag <= kGraspSettleSpeedMps) ||
-                              held_s >= kGraspSettleMaxS)) {
+  if (!st.breakaway_armed &&
+      ((pos_err_mag <= kGraspSettleRadiusM &&
+        vel_err_mag <= kGraspSettleSpeedMps && rot_settled) ||
+       held_s >= kGraspSettleMaxS)) {
     st.breakaway_armed = true;
   }
 
@@ -311,15 +316,7 @@ void ManipulatorRules::StepGraspAfter(const mjModel& model, mjData& data,
   const mjtNum* piece_quat = At(data.xquat, 4, fb.body);
   if (!IsFinite(piece_quat, 4)) return;
 
-  std::array<double, 4> q_hold{};
-  mju_mat2Quat(q_hold.data(), hold_mat);
-  std::array<double, 4> q_hold_inv{};
-  mju_negQuat(q_hold_inv.data(), q_hold.data());
-  std::array<double, 4> q_piece = {piece_quat[0], piece_quat[1], piece_quat[2],
-                                   piece_quat[3]};
-  NormalizeQuat(q_piece);
-  mju_mulQuat(st.grasp_rel_quat.data(), q_hold_inv.data(), q_piece.data());
-  NormalizeQuat(st.grasp_rel_quat);
+  st.grasp_rel_quat = ComputeGraspRelQuat(spec, hold_mat, piece_quat);
 
   body_owner_[static_cast<std::size_t>(best_idx)] = static_cast<int>(manip_idx);
   SetPieceGraspCollisions(model, data, st, best_idx);

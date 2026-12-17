@@ -23,7 +23,7 @@ struct MatchState {
 }
 
 // Shape primitive for a game-piece visual class in sim.GamePieces (REQ-DEV-43).
-enum PieceShape : ubyte { Sphere = 0, Cylinder = 1 }
+enum PieceShape : ubyte { Sphere = 0, Cylinder = 1, Tube = 2 }
 
 // Visual geometry and color descriptor for a game-piece class (16 B).
 struct PieceClass {

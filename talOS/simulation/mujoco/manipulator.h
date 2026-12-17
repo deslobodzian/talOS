@@ -5,7 +5,8 @@
 // Configured via `[[simulation.mujoco.manipulators]]` in robot TOML, with
 // optional per-manipulator MJCF `<custom><text name="manipulator_aux:<name>"/>`
 // directives (`piece_prefix=...`, `aux_roller=<joint>:<sign>:<min_radps>`,
-// `aux_feed=<joint>:<sign>:<min_radps>`).
+// `aux_feed=<joint>:<sign>:<min_radps>`, `align_hold=0|1`,
+// `preload_capture=0|1`).
 //
 // - `mode = "hopper"`: physics-gated capture from a moving box `<site>`,
 //   lane-preserving CAD-aligned hopper `<site>` slots (real chassis weight +
@@ -90,6 +91,8 @@ class ManipulatorRules final : public WorldRules {
     double breakaway_force_n{80.0};
     std::optional<double> breakaway_torque_nm;
     bool release_on_gate_open{true};
+    bool align_hold{false};
+    bool preload_capture{false};
   };
 
   explicit ManipulatorRules(std::vector<Spec> specs);
@@ -176,7 +179,8 @@ class ManipulatorRules final : public WorldRules {
                               int body_index) noexcept;
   void ClearGraspCollisionIgnores(mjData_& data, RuntimeState& st,
                                   int body_index) noexcept;
-  void ClaimPreloadedPieces(const mjModel_& model, mjData_& data) noexcept;
+  void ClaimPreloadedPieces(const mjModel_& model, mjData_& data,
+                            uint64_t step) noexcept;
   void StepHopperBefore(const mjModel_& model, mjData_& data,
                         std::size_t manip_idx, uint64_t step) noexcept;
   void StepHopperAfter(const mjModel_& model, mjData_& data,

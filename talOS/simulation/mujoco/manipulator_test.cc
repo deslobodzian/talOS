@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <numbers>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -1063,6 +1064,283 @@ TEST(ManipulatorTest, PreservesExternalWrenchAndLoadPulseIsTimestepInvariant) {
     const int after_steps = static_cast<int>(std::llround(0.11 / dt_s));
     ASSERT_TRUE(p->Step(after_steps, cap_drives));
     EXPECT_DOUBLE_EQ(p->data()->qfrc_applied[roller_dof], 0.0);
+  }
+}
+
+// REQ-DEV-37, REQ-DEV-53: opt-in `align_hold=1` pulls a tilted cylindrical
+// piece coaxially onto hold_site's +Z axis without flipping end-for-end when
+// dot(piece_z, hold_z) < 0, while default (`align_hold=0`) freezes the
+// captured tilt.
+TEST(ManipulatorTest, GraspAlignHoldCoaxiallyAlignsTiltedPieceWithoutEndFlip) {
+  const auto make_robot_xml = [](const std::string& aux_data) {
+    const std::string custom =
+        aux_data.empty()
+            ? ""
+            : "<custom><text name=\"manipulator_aux:roller_grasp\" data=\"" +
+                  aux_data + "\"/></custom>";
+    return RobotXml(
+        R"(
+        <body name="base" pos="0 0 0.80">
+          <inertial pos="0 0 0" mass="30" diaginertia="1 1 1"/>
+          <body name="ee_roller" pos="0.30 0 0.08">
+            <joint name="ee_roller_joint" type="hinge" axis="0 1 0"
+                   armature="0.001"/>
+            <inertial pos="0 0 0" mass="0.1" diaginertia="0.001 0.001 0.001"/>
+          </body>
+          <site name="tunnel_capture" type="box" pos="0.35 0 0"
+                size="0.18 0.18 0.18"/>
+          <site name="tunnel_hold" pos="0.35 0 0" zaxis="1 0 0" size="0.02"/>
+          <site name="tunnel_eject" pos="0.35 0 0" size="0.02"/>
+        </body>
+        )",
+        R"(<actuator><motor name="ee_roller" joint="ee_roller_joint"/></actuator>)" +
+            custom,
+        R"(<default><geom contype="4" conaffinity="21"/></default>)");
+  };
+
+  // Quaternion rotation about +Y by `pitch_rad` (unit-independent of MJCF
+  // compiler angle mode): maps local +Z to (+sin(pitch), 0, +cos(pitch)).
+  const auto make_cyl_piece = [](double pitch_rad) {
+    const double qw = std::cos(0.5 * pitch_rad);
+    const double qy = std::sin(0.5 * pitch_rad);
+    return "<body name=\"tube_0\" pos=\"0.35 0 0.80\" quat=\"" +
+           std::to_string(qw) + " 0 " + std::to_string(qy) +
+           " 0\"><freejoint name=\"tube_0_jnt\"/>"
+           "<geom name=\"tube_0_geom\" type=\"cylinder\" size=\"0.057 0.15\" "
+           "mass=\"0.65\" contype=\"2\" conaffinity=\"15\"/></body>";
+  };
+
+  const auto run_case = [&](const std::string& name,
+                            const std::string& aux_data,
+                            double init_pitch_rad) -> double {
+    const std::vector<PlantMotor> motors = {Motor("ee_roller", 2.0)};
+    auto plant = Make(name, make_robot_xml(aux_data), motors, PlantModel{},
+                      FieldXml(make_cyl_piece(init_pitch_rad), "",
+                               /*dual_carpet=*/true));
+    Bind(*plant, motors);
+
+    SimulationManipulatorConfig cfg;
+    cfg.name = "roller_grasp";
+    cfg.mode = SimulationManipulatorMode::kGrasp;
+    cfg.capture_site = "tunnel_capture";
+    cfg.hold_site = "tunnel_hold";
+    cfg.eject_site = "tunnel_eject";
+    cfg.roller_joint = "ee_roller_joint";
+    cfg.roller_sign = 1.0;
+    cfg.min_roller_speed_radps = 5.0;
+    cfg.eject_speed_radps = 8.0;
+    cfg.eject_velocity_mps = 2.0;
+    cfg.grasp_stiffness_n_per_m = 400.0;
+    cfg.grasp_damping_n_per_mps = 25.0;
+    cfg.grasp_rot_stiffness_nm_per_rad = 6.0;
+    cfg.grasp_rot_damping_nm_per_radps = 0.25;
+    cfg.breakaway_force_n = 80.0;
+    cfg.release_on_gate_open = false;
+
+    auto rules = MakeManipulatorRules(*plant->model(), plant->robot_root_body(),
+                                      std::span(&cfg, 1));
+    auto* manip = dynamic_cast<ManipulatorRules*>(rules.get());
+    EXPECT_NE(manip, nullptr);
+    plant->AddRules(*rules);
+
+    std::vector<PlantDrive> drives(1);
+    drives[0].volts = 8.0;
+    drives[0].back_emf = true;
+    const int settle_steps =
+        static_cast<int>(std::llround(0.45 / plant->model()->opt.timestep));
+    EXPECT_TRUE(plant->Step(settle_steps, drives)) << plant->failure();
+    EXPECT_EQ(manip->held_count(0), 1u);
+
+    const mjModel* m = plant->model();
+    const mjData* d = plant->data();
+    const int tube_body = mj_name2id(m, mjOBJ_BODY, "tube_0");
+    const int hold_site = mj_name2id(m, mjOBJ_SITE, "tunnel_hold");
+    const mjtNum* tube_mat = At(d->xmat, 9, tube_body);
+    const mjtNum* hold_mat = At(d->site_xmat, 9, hold_site);
+    return tube_mat[2] * hold_mat[2] + tube_mat[5] * hold_mat[5] +
+           tube_mat[8] * hold_mat[8];
+  };
+
+  // hold_site +Z is world +X. euler=(0, +pi/4, 0) maps piece +Z to
+  // (+sin(pi/4), 0, +cos(pi/4)), so dot(piece_z, hold_z) = +0.707 > 0.
+  const double dot_pos =
+      run_case("align_pos", "align_hold=1", 0.25 * std::numbers::pi);
+  EXPECT_GT(dot_pos, 0.99);
+
+  // euler=(0, -pi/4, 0) maps piece +Z to (-sin(pi/4), 0, +cos(pi/4)), so
+  // dot(piece_z, hold_z) = -0.707 < 0 -> aligns piece -Z with hold +Z without
+  // flipping end-for-end!
+  const double dot_neg =
+      run_case("align_neg", "align_hold=1", -0.25 * std::numbers::pi);
+  EXPECT_LT(dot_neg, -0.99);
+
+  // Default (align_hold omitted / false): preserves the ~45 deg captured tilt.
+  const double dot_default = run_case("align_off", "", 0.25 * std::numbers::pi);
+  EXPECT_NEAR(dot_default, std::cos(0.25 * std::numbers::pi), 0.12);
+}
+
+// REQ-DEV-37, REQ-DEV-53: opt-in `preload_capture=1` claims a free piece
+// sitting inside capture_site at step 1 in grasp mode even with rollers off,
+// applies `align_hold=1` when set, sets per-mjData body contact ignores,
+// re-claims deterministically on Reset(), and refuses malformed aux flags.
+TEST(ManipulatorTest,
+     GraspPreloadCaptureClaimsPieceAtStep1AndAppliesAlignHold) {
+  const auto make_robot_xml = [](const std::string& aux_data) {
+    const std::string custom =
+        aux_data.empty()
+            ? ""
+            : "<custom><text name=\"manipulator_aux:roller_grasp\" data=\"" +
+                  aux_data + "\"/></custom>";
+    return RobotXml(
+        R"(
+        <body name="base" pos="0 0 0.80">
+          <inertial pos="0 0 0" mass="30" diaginertia="1 1 1"/>
+          <body name="ee_roller" pos="0.30 0 0.08">
+            <joint name="ee_roller_joint" type="hinge" axis="0 1 0"
+                   armature="0.001"/>
+            <inertial pos="0 0 0" mass="0.1" diaginertia="0.001 0.001 0.001"/>
+          </body>
+          <site name="tunnel_capture" type="box" pos="0.35 0 0"
+                size="0.18 0.18 0.18"/>
+          <site name="tunnel_hold" pos="0.35 0 0" zaxis="1 0 0" size="0.02"/>
+          <site name="tunnel_eject" pos="0.35 0 0" size="0.02"/>
+        </body>
+        )",
+        R"(<actuator><motor name="ee_roller" joint="ee_roller_joint"/></actuator>)" +
+            custom,
+        R"(<default><geom contype="4" conaffinity="21"/></default>)");
+  };
+
+  // Tilted +45 deg cylinder starting right inside tunnel_capture at t = 0
+  // (quaternion about +Y so tilt is exact radians independent of MJCF angle).
+  const double preload_qw = std::cos(0.125 * std::numbers::pi);
+  const double preload_qy = std::sin(0.125 * std::numbers::pi);
+  const std::string piece_xml =
+      "<body name=\"tube_preload\" pos=\"0.35 0 0.80\" quat=\"" +
+      std::to_string(preload_qw) + " 0 " + std::to_string(preload_qy) +
+      " 0\"><freejoint name=\"tube_preload_jnt\"/>"
+      "<geom name=\"tube_preload_geom\" type=\"cylinder\" size=\"0.057 0.15\" "
+      "mass=\"0.65\" contype=\"2\" conaffinity=\"15\"/></body>";
+  const std::vector<PlantMotor> motors = {Motor("ee_roller", 2.0)};
+
+  auto make_cfg = []() {
+    SimulationManipulatorConfig cfg;
+    cfg.name = "roller_grasp";
+    cfg.mode = SimulationManipulatorMode::kGrasp;
+    cfg.capture_site = "tunnel_capture";
+    cfg.hold_site = "tunnel_hold";
+    cfg.eject_site = "tunnel_eject";
+    cfg.roller_joint = "ee_roller_joint";
+    cfg.roller_sign = 1.0;
+    cfg.min_roller_speed_radps = 5.0;
+    cfg.eject_speed_radps = 8.0;
+    cfg.eject_velocity_mps = 2.0;
+    cfg.grasp_stiffness_n_per_m = 400.0;
+    cfg.grasp_damping_n_per_mps = 25.0;
+    cfg.grasp_rot_stiffness_nm_per_rad = 6.0;
+    cfg.grasp_rot_damping_nm_per_radps = 0.25;
+    cfg.breakaway_force_n = 80.0;
+    cfg.release_on_gate_open = false;
+    return cfg;
+  };
+
+  // 1. With preload_capture=1 align_hold=1: claimed on step 1 with rollers off,
+  //    held against gravity, coaxially aligned, contact-ignored, ejectable, and
+  //    re-claimed on Reset().
+  {
+    auto plant = Make(
+        "grasp_preload_on", make_robot_xml("preload_capture=1 align_hold=1"),
+        motors, PlantModel{}, FieldXml(piece_xml, "", /*dual_carpet=*/true));
+    Bind(*plant, motors);
+    const SimulationManipulatorConfig cfg = make_cfg();
+    auto rules = MakeManipulatorRules(*plant->model(), plant->robot_root_body(),
+                                      std::span(&cfg, 1));
+    auto* manip = dynamic_cast<ManipulatorRules*>(rules.get());
+    ASSERT_NE(manip, nullptr);
+    plant->AddRules(*rules);
+
+    const mjModel* m = plant->model();
+    const int tube_body = mj_name2id(m, mjOBJ_BODY, "tube_preload");
+    const int hold_site = mj_name2id(m, mjOBJ_SITE, "tunnel_hold");
+    ASSERT_GT(tube_body, 0);
+    EXPECT_FALSE(BodyHasAnyContactIgnore(*plant->data(), tube_body));
+
+    // Step 1 with zero voltage (rollers stopped): preload_capture claims it!
+    std::vector<PlantDrive> drives(1);
+    drives[0].volts = 0.0;
+    drives[0].back_emf = true;
+    ASSERT_TRUE(plant->Step(1, drives)) << plant->failure();
+    EXPECT_EQ(manip->preloaded_count(0), 1u);
+    EXPECT_EQ(manip->held_count(0), 1u);
+    EXPECT_EQ(manip->captures(0), 0u);
+    EXPECT_TRUE(plant->IsBodyCarried(tube_body));
+    EXPECT_TRUE(BodyHasAnyContactIgnore(*plant->data(), tube_body));
+
+    // Hold for 0.45 s with rollers still off: stays at hold_site and aligns Z!
+    const int hold_steps =
+        static_cast<int>(std::llround(0.45 / m->opt.timestep));
+    ASSERT_TRUE(plant->Step(hold_steps, drives)) << plant->failure();
+    EXPECT_EQ(manip->held_count(0), 1u);
+    EXPECT_LT(Dist3(At(plant->data()->xpos, 3, tube_body),
+                    At(plant->data()->site_xpos, 3, hold_site)),
+              0.02);
+    const mjtNum* tube_mat = At(plant->data()->xmat, 9, tube_body);
+    const mjtNum* hold_mat = At(plant->data()->site_xmat, 9, hold_site);
+    const double z_dot = tube_mat[2] * hold_mat[2] + tube_mat[5] * hold_mat[5] +
+                         tube_mat[8] * hold_mat[8];
+    EXPECT_GT(z_dot, 0.99);
+
+    // Reverse roller eject releases piece and clears contact ignore.
+    drives[0].volts = -10.0;
+    const int eject_steps =
+        static_cast<int>(std::llround(0.15 / m->opt.timestep));
+    ASSERT_TRUE(plant->Step(eject_steps, drives)) << plant->failure();
+    EXPECT_EQ(manip->held_count(0), 0u);
+    EXPECT_EQ(manip->ejects(0), 1u);
+    EXPECT_FALSE(BodyHasAnyContactIgnore(*plant->data(), tube_body));
+
+    // Reset + 1 step re-claims preload cleanly.
+    ASSERT_TRUE(plant->Reset());
+    drives[0].volts = 0.0;
+    ASSERT_TRUE(plant->Step(1, drives)) << plant->failure();
+    EXPECT_EQ(manip->preloaded_count(0), 1u);
+    EXPECT_EQ(manip->held_count(0), 1u);
+    EXPECT_TRUE(BodyHasAnyContactIgnore(*plant->data(), tube_body));
+  }
+
+  // 2. Default (preload_capture omitted): NOT claimed at step 1 when rollers
+  //    are stopped.
+  {
+    auto plant =
+        Make("grasp_preload_off", make_robot_xml(""), motors, PlantModel{},
+             FieldXml(piece_xml, "", /*dual_carpet=*/true));
+    Bind(*plant, motors);
+    const SimulationManipulatorConfig cfg = make_cfg();
+    auto rules = MakeManipulatorRules(*plant->model(), plant->robot_root_body(),
+                                      std::span(&cfg, 1));
+    auto* manip = dynamic_cast<ManipulatorRules*>(rules.get());
+    ASSERT_NE(manip, nullptr);
+    plant->AddRules(*rules);
+
+    std::vector<PlantDrive> drives(1);
+    ASSERT_TRUE(plant->Step(1, drives)) << plant->failure();
+    EXPECT_EQ(manip->preloaded_count(0), 0u);
+    EXPECT_EQ(manip->held_count(0), 0u);
+  }
+
+  // 3. Invalid boolean value in manipulator_aux is refused fail-closed.
+  {
+    auto bad_plant =
+        Make("grasp_aux_bad", make_robot_xml("align_hold=maybe"), motors,
+             PlantModel{}, FieldXml(piece_xml, "", /*dual_carpet=*/true));
+    const SimulationManipulatorConfig cfg = make_cfg();
+    EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+        [&] {
+          static_cast<void>(MakeManipulatorRules(*bad_plant->model(),
+                                                 bad_plant->robot_root_body(),
+                                                 std::span(&cfg, 1)));
+        },
+        {"align_hold", "maybe"}));
   }
 }
 

@@ -52,7 +52,8 @@ bool IngestPieces(PiecesState& state, const ::sim::GamePieces& message) {
     if (cls == nullptr) return false;
     const ::sim::PieceShape shape = cls->shape();
     if (shape != ::sim::PieceShape::Sphere &&
-        shape != ::sim::PieceShape::Cylinder) {
+        shape != ::sim::PieceShape::Cylinder &&
+        shape != ::sim::PieceShape::Tube) {
       return false;
     }
     const float cr = cls->radius_m();
@@ -153,7 +154,7 @@ bool PiecesFeed::UsesV2(const PiecesState& state) {
 bool PiecesFeed::ClassesValid(const PiecesState& state) {
   for (std::uint8_t c = 0; c < state.classes_count; ++c) {
     const PieceClassState& cls = state.classes[c];
-    if (cls.shape > static_cast<std::uint8_t>(::sim::PieceShape::Cylinder) ||
+    if (cls.shape > static_cast<std::uint8_t>(::sim::PieceShape::Tube) ||
         !std::isfinite(cls.radius_m) || cls.radius_m < 0.0F ||
         !std::isfinite(cls.half_length_m) || cls.half_length_m < 0.0F) {
       return false;
