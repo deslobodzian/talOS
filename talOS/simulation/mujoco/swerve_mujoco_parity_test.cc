@@ -84,7 +84,6 @@ constexpr double kRadPerDeg = std::numbers::pi / 180.0;
 // `talOS/simulation/mujoco/robots/examples/swerve_robot.toml`.
 constexpr std::size_t kModuleCount = 4;
 constexpr std::size_t kTotalMotors = 11;
-constexpr double kRobotMassKg = 60.0;
 constexpr double kModuleHalfSpanM = 0.30;
 constexpr double kWheelRadiusM = 0.0508;
 constexpr double kWheelMassKg = 0.25;

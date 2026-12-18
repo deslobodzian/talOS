@@ -736,11 +736,11 @@ void MujocoPlant::BuildLeafFreeBodyIndex() {
         .geom_start = m->body_geomadr[b],
         .geom_num = m->body_geomnum[b],
     });
-    for (int k = 0; k < 7; ++k) {
-      qpos_to_leaf_[static_cast<std::size_t>(qpos + k)] = idx;
+    for (std::size_t k = 0; k < 7; ++k) {
+      qpos_to_leaf_[static_cast<std::size_t>(qpos) + k] = idx;
     }
-    for (int k = 0; k < 6; ++k) {
-      dof_to_leaf_[static_cast<std::size_t>(dof + k)] = idx;
+    for (std::size_t k = 0; k < 6; ++k) {
+      dof_to_leaf_[static_cast<std::size_t>(dof) + k] = idx;
     }
   }
   leaf_dirty_.assign(leaf_free_bodies_.size(), 0);

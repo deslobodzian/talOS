@@ -88,26 +88,24 @@ struct DetectionCandidate {
 
 // How many gateway ticks of `period_us` apart /sim/event/detections is
 // written: defaults to ~20 Hz (50 ms) when `detection_hz` is omitted.
-constexpr uint32_t DetectionsEveryTicks(uint32_t period_us,
-                                        std::optional<double> detection_hz) {
+inline uint32_t DetectionsEveryTicks(uint32_t period_us,
+                                     std::optional<double> detection_hz) {
   if (period_us == 0) return 1;
-  uint64_t target_period_us = kDefaultDetectionPeriodUs;
-  if (detection_hz.has_value()) {
-    if (!std::isfinite(*detection_hz) || !(*detection_hz > 0.0)) return 1;
-    const double raw_us = 1'000'000.0 / *detection_hz;
-    if (!std::isfinite(raw_us) ||
-        raw_us >= static_cast<double>(std::numeric_limits<uint64_t>::max())) {
-      return std::numeric_limits<uint32_t>::max();
-    }
-    target_period_us = raw_us <= 1.0 ? 1 : static_cast<uint64_t>(raw_us + 0.5);
+  if (!detection_hz.has_value()) {
+    const uint64_t every =
+        (kDefaultDetectionPeriodUs + static_cast<uint64_t>(period_us) / 2) /
+        period_us;
+    return every == 0 ? 1 : static_cast<uint32_t>(every);
   }
-  const uint64_t every =
-      (target_period_us + static_cast<uint64_t>(period_us) / 2) / period_us;
-  if (every == 0) return 1;
-  if (every > std::numeric_limits<uint32_t>::max()) {
+  if (!std::isfinite(*detection_hz) || !(*detection_hz > 0.0)) return 1;
+  const double raw_ticks =
+      (1'000'000.0 / *detection_hz) / static_cast<double>(period_us);
+  if (!std::isfinite(raw_ticks) ||
+      raw_ticks >= static_cast<double>(std::numeric_limits<uint32_t>::max())) {
     return std::numeric_limits<uint32_t>::max();
   }
-  return static_cast<uint32_t>(every);
+  const long long rounded = std::llround(raw_ticks);
+  return rounded <= 1 ? 1 : static_cast<uint32_t>(rounded);
 }
 
 // Parses camera mount extrinsics and pinhole intrinsics for `cam_name` from

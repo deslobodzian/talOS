@@ -101,7 +101,7 @@ class WorldRules {
   // `seed != 0`, stochastic rules re-seed from `seed`; when `seed == 0`, they
   // restore their initial seed.
   virtual void Reset(const mjModel_& /*model*/, mjData_& /*data*/,
-                     uint64_t /*seed*/ = 0) {}
+                     uint64_t /*seed*/) {}
   // Returns true while this rule holds `body_id` inside or attached to the
   // robot (e.g. hopper slot or held grasp piece), so camera detections and ego
   // ray occlusion ignore carried pieces.

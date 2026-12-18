@@ -439,8 +439,17 @@ TiltSweepReport RunTiltSweepAudit(const mjModel& model,
     const double start_x = data->qpos[qpos_adr + 0];
     const double start_y = data->qpos[qpos_adr + 1];
     double slipped_deg = options.max_tilt_deg;
-    for (double deg = options.step_tilt_deg; deg <= options.max_tilt_deg + 1e-9;
-         deg += options.step_tilt_deg) {
+    constexpr double kTiltStepEpsDeg = 1e-9;
+    const double raw_tilt_steps = std::floor(
+        (options.max_tilt_deg + kTiltStepEpsDeg) / options.step_tilt_deg);
+    if (!std::isfinite(raw_tilt_steps) || raw_tilt_steps < 0.0 ||
+        raw_tilt_steps > static_cast<double>(std::numeric_limits<int>::max())) {
+      report.failure = "invalid tilt sweep step count";
+      return report;
+    }
+    const int max_tilt_steps = static_cast<int>(raw_tilt_steps);
+    for (int step_idx = 1; step_idx <= max_tilt_steps; ++step_idx) {
+      const double deg = static_cast<double>(step_idx) * options.step_tilt_deg;
       const double rad = deg * std::numbers::pi / kDegreesPerHalfTurn;
       m->opt.gravity[0] = g_mag * std::sin(rad) * kDirs[axis][0];
       m->opt.gravity[1] = g_mag * std::sin(rad) * kDirs[axis][1];

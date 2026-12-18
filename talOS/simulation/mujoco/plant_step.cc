@@ -146,7 +146,7 @@ void SyncLeafFreeBodyKinematics(const mjModel* m, mjData* d, int body, int jnt,
   cdof[17] = 1.0;
   mjtNum offset[3];
   mju_sub3(offset, xipos, xpos);
-  for (int k = 0; k < 3; ++k) {
+  for (std::ptrdiff_t k = 0; k < 3; ++k) {
     mjtNum axis[3] = {xmat[k], xmat[3 + k], xmat[6 + k]};
     mjtNum* row = cdof + 18 + 6 * k;
     mju_copy3(row, axis);

@@ -102,7 +102,7 @@ class ManipulatorRules final : public WorldRules {
                   const MatchInput& input) override;
   bool AfterStep(mjModel_& model, mjData_& data, uint64_t step,
                  const MatchInput& input) override;
-  void Reset(const mjModel_& model, mjData_& data, uint64_t seed = 0) override;
+  void Reset(const mjModel_& model, mjData_& data, uint64_t seed) override;
   bool IsBodyCarriedByRobot(int body_id) const noexcept override;
   std::string_view failure() const override { return {}; }
 

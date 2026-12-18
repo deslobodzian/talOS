@@ -42,8 +42,9 @@ uint64_t SecondsToSteps(double seconds, double dt,
   if (!(raw >= static_cast<double>(min_steps)) || !std::isfinite(raw)) {
     return min_steps;
   }
-  if (raw >= static_cast<double>(std::numeric_limits<uint64_t>::max() / 2)) {
-    return std::numeric_limits<uint64_t>::max() / 2;
+  constexpr uint64_t kMaxStepCount = std::numeric_limits<uint64_t>::max() / 2;
+  if (raw >= static_cast<double>(kMaxStepCount)) {
+    return kMaxStepCount;
   }
   return static_cast<uint64_t>(raw);
 }

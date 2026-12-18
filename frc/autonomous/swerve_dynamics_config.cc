@@ -125,7 +125,7 @@ std::optional<frc::trajectory::SwerveDynamicModel> LoadSwerveDynamicsFromConfig(
                 std::to_string(i) +
                 "].wheel_radius_m must be finite and positive");
           }
-          mod.wheel_radius_m = *val;
+          mod.wheel_radius_m = val;
         }
         if (const auto drv = (*mt)["drive"].value<std::string>()) {
           mod.drive_motor = *drv;

@@ -1203,9 +1203,10 @@ TEST(MujocoPlant, ConfigurableArenaAndSolverOptionsAndNonFatalErrors) {
     }
     EXPECT_FALSE(ok);
     EXPECT_FALSE(cramped->failure().empty());
-  } catch (const std::invalid_argument&) {
+  } catch (const std::invalid_argument& e) {
     // Also acceptable if initial mj_forward inside MakePlant caught the
     // arena overflow non-fatally and threw std::invalid_argument.
+    EXPECT_FALSE(std::string_view(e.what()).empty());
   }
   // Sibling plant still steps cleanly!
   const PlantDrive drive{.volts = 2.0};

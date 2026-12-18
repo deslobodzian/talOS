@@ -63,7 +63,7 @@ class ArenaRules final : public FrcMatchRulesBase {
   void Attach(const mjModel& model, mjData& data) override;
   bool AfterStep(mjModel& model, mjData& data, uint64_t step,
                  const MatchInput& input) override;
-  void Reset(const mjModel& model, mjData& data, uint64_t seed = 0) override;
+  void Reset(const mjModel& model, mjData& data, uint64_t seed) override;
   bool InPlay(int body) const override {
     if (body < 0 || static_cast<std::size_t>(body) >= piece_of_body_.size()) {
       return true;

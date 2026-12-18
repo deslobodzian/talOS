@@ -41,8 +41,10 @@ std::string MakeSphereFieldXml(double pitch_m, double z_m) {
           contype="16" conaffinity="0" condim="3" friction="0.8 0.005 0.0001"
           solref="0.02 1" solmix="1" group="3"/>)";
   for (int i = 0; i < kSphereCount; ++i) {
-    const double x_m = kPileOriginM + (i % kGridSide) * pitch_m;
-    const double y_m = kPileOriginM + (i / kGridSide) * pitch_m;
+    const int col = i % kGridSide;
+    const int row = i / kGridSide;
+    const double x_m = kPileOriginM + static_cast<double>(col) * pitch_m;
+    const double y_m = kPileOriginM + static_cast<double>(row) * pitch_m;
     field_xml += "\n    <body name=\"ball_" + std::to_string(i) + "\" pos=\"" +
                  std::to_string(x_m) + " " + std::to_string(y_m) + " " +
                  std::to_string(z_m) + "\"><freejoint name=\"bj_" +
@@ -65,7 +67,7 @@ std::string MakeBoxRobotXml() {
 }
 
 std::vector<uint8_t> SnapshotModel(const mjModel* m) {
-  const int size = mj_sizeModel(m);
+  const mjtSize size = mj_sizeModel(m);
   std::vector<uint8_t> bytes(size > 0 ? static_cast<std::size_t>(size) : 0);
   if (size > 0) {
     mj_saveModel(m, nullptr, bytes.data(), size);
@@ -80,8 +82,10 @@ void PackSpheresTouching(const mjModel* m, mjData* d) {
     ASSERT_GE(body, 0);
     const int jnt = m->body_jntadr[body];
     const int qpos = m->jnt_qposadr[jnt];
-    d->qpos[qpos + 0] = kPileOriginM + (i % kGridSide) * kTouchPitchM;
-    d->qpos[qpos + 1] = kPileOriginM + (i / kGridSide) * kTouchPitchM;
+    const int col = i % kGridSide;
+    const int row = i / kGridSide;
+    d->qpos[qpos + 0] = kPileOriginM + static_cast<double>(col) * kTouchPitchM;
+    d->qpos[qpos + 1] = kPileOriginM + static_cast<double>(row) * kTouchPitchM;
     d->qpos[qpos + 2] = kSphereRadiusM;
   }
 }
