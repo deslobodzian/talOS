@@ -42,7 +42,7 @@ export const ROBOT_BUMPER_OPACITY_TENTATIVE = 0.36;
 export const ROBOT_STALE_OPACITY = 0.28;
 export const PIECE_TENTATIVE_OPACITY = 0.55;
 export const PIECE_STALE_OPACITY = 0.32;
-// Translucent tracking halo rendered around live MuJoCo sim-truth FUEL spheres
+// Translucent tracking halo rendered around live MuJoCo sim-truth game-piece spheres
 // (`r * 1.12`, `depthWrite: false`) to eliminate concentric Z-fighting.
 export const PIECE_HALO_RADIUS_SCALE = 1.12;
 export const PIECE_HALO_CONFIRMED_OPACITY = 0.36;

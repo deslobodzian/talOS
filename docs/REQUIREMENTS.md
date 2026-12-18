@@ -344,6 +344,7 @@ serves none is listed as such with the TODO.md item that settles it.
 | `frc/fields` | none in the catalogue: static FRC year field images (2022–2026) bundled offline for Studio Auto |
 | `frc/integration` | REQ-SAFE-14, REQ-RT-06 (multi-node teleop chain under `talos::Sim`) |
 | `frc/kinematics` | REQ-DEV-26, REQ-CONTRACT-38 (swerve module setpoint optimization and four-module kinematics) |
+| `frc/perception/world_tracker` | REQ-CONTRACT-18, REQ-CONTRACT-25, REQ-RT-06 (multi-camera 3D object tracking and fusion) |
 | `frc/pose_estimator` | REQ-CONTRACT-18, REQ-CONTRACT-26, REQ-CONTRACT-48, REQ-RT-06 |
 | `frc/simulation` | REQ-DEV-15 (swerve dynamics parity with `PhysicsSimBackend`), REQ-DEV-53 (`field_glb` exporter) |
 | `frc/trajectory` | REQ-DEV-13 to REQ-DEV-15, REQ-DEV-20; REQ-RT-06 for the calls an `update()` makes (`sample`, `EventCursor::advance`, `HolonomicFollower::step`, `assign` within `reserve`, `MakeStraightLine`, `SpatialPath::sample`/`project`, `SpatialEventCursor::advance`, `SwerveDynamicModel`, `BatteryVoltageEstimator::update`, `MpccController::step`/`reset`) |

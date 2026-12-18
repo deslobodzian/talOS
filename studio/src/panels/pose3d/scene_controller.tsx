@@ -188,20 +188,32 @@ export function syncStructuralRedraw(
 // otherwise halve a 60 Hz monitor to 30 Hz because R3F schedules its own rAF
 // inside `invalidate()`). An explicit positive `minIntervalMs` preserves
 // trailing-edge rAF pacing.
+export type InvalidatorTimerHandle = ReturnType<typeof setTimeout>;
+export type InvalidatorTimers = {
+  schedule: (fn: () => void, delayMs: number) => InvalidatorTimerHandle;
+  cancel: (handle: InvalidatorTimerHandle) => void;
+};
+
+const DEFAULT_INVALIDATOR_TIMERS: InvalidatorTimers = {
+  schedule: (fn, delayMs) => setTimeout(fn, delayMs),
+  cancel: handle => clearTimeout(handle)
+};
+
 export function createCoalescedInvalidator(
     invalidate: () => void,
     minIntervalMs = SCENE_REDRAW_INTERVAL_MS,
     now: () => number = () =>
-        typeof performance !== 'undefined' ? performance.now() : Date.now()): CoalescedInvalidator {
+        typeof performance !== 'undefined' ? performance.now() : Date.now(),
+    timers: InvalidatorTimers = DEFAULT_INVALIDATOR_TIMERS): CoalescedInvalidator {
   let lastMs = -Infinity;
   let pending = false;
   let disposed = false;
-  let timerId: ReturnType<typeof setTimeout>|null = null;
+  let timerId: InvalidatorTimerHandle|null = null;
   let rafId: number|null = null;
 
   const cancelScheduled = () => {
     if (timerId !== null) {
-      clearTimeout(timerId);
+      timers.cancel(timerId);
       timerId = null;
     }
     if (rafId !== null && typeof cancelAnimationFrame === 'function') {
@@ -225,7 +237,7 @@ export function createCoalescedInvalidator(
         fire();
       });
     } else {
-      timerId = setTimeout(() => {
+      timerId = timers.schedule(() => {
         timerId = null;
         fire();
       }, 0);
@@ -248,7 +260,7 @@ export function createCoalescedInvalidator(
       if (elapsed >= minIntervalMs) {
         scheduleRaf();
       } else {
-        timerId = setTimeout(() => {
+        timerId = timers.schedule(() => {
           timerId = null;
           scheduleRaf();
         }, Math.max(0, minIntervalMs - elapsed));

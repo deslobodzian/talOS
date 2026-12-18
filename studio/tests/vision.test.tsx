@@ -199,7 +199,7 @@ test('vision renders non-finite camera health and estimator validity as unknown'
 // (`/vision/state/<cam>` + `/vision/status`) must discover and populate every
 // camera with per-camera pose, tag count, std dev, disagreement, and node-level
 // status summary, alongside legacy per-camera `/<cam>/state` + `/<cam>/status`.
-test('vision discovers and populates consolidated 2026-robot vision/state/<cam> and vision/status', () => {
+test('vision discovers and populates consolidated multi-camera vision/state/<cam> and vision/status', () => {
   const mkChannels = (t_ns: number, validFl: number, xFl: number): Record<string, number> => ({
     'vision/state/front_left/sample_time_ns': t_ns,
     'vision/state/front_left/pose/x_m': validFl ? xFl : 0,

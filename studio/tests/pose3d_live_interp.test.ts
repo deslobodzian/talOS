@@ -1,6 +1,5 @@
 // Unit tests for zero-allocation real-time 3D live interpolation across
-// 10–25 Hz FRC radio cadences rendered at 60/120+ Hz (REQ-DEV-42, REQ-DEV-43,
-// REQ-DEV-56).
+// 10–25 Hz FRC radio cadences rendered at 60/120+ Hz (REQ-DEV-42, REQ-DEV-43, REQ-DEV-56).
 
 import assert from 'node:assert/strict';
 import {test} from 'node:test';

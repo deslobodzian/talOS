@@ -109,7 +109,7 @@ function makeGraph(nodes: SystemNode[]): SystemGraph {
 
 // --- 1. Vision follow-up fixture (REQ-OPS-23, REQ-OPS-36) -------------------
 
-test('followup: Vision handles populated 2026-robot fixture, absent estimator, and stale stream', () => {
+test('followup: Vision handles populated multi-camera robot fixture, absent estimator, and stale stream', () => {
   const channels: Record<string, number> = {
     'vision/state/front_left/sample_time_ns': 1_000_000_000,
     'vision/state/front_left/pose/x_m': 4.2,

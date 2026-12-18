@@ -745,41 +745,67 @@ test('autoLoadBridgeFieldGlb auto-loads /field.glb when advertised, skips when n
 });
 
 // REQ-DEV-56
-test('createCoalescedInvalidator throttles bursts, delivers trailing redraws, and cancels cleanly on dispose', async () => {
+test('createCoalescedInvalidator throttles bursts, delivers trailing redraws, and cancels cleanly on dispose', () => {
   let calls = 0;
   let clockMs = 100;
-  const inv = createCoalescedInvalidator(() => { calls++; }, 33, () => clockMs);
+  let nextHandle = 1;
+  const scheduled = new Map<number, {dueMs: number; fn: () => void}>();
+  const fakeTimers = {
+    schedule: (fn: () => void, delayMs: number) => {
+      const handle = nextHandle++;
+      scheduled.set(handle, {dueMs: clockMs + delayMs, fn});
+      return handle as unknown as ReturnType<typeof setTimeout>;
+    },
+    cancel: (handle: ReturnType<typeof setTimeout>) => {
+      scheduled.delete(handle as unknown as number);
+    }
+  };
+  const advanceTo = (targetMs: number) => {
+    while (true) {
+      let earliestKey: number|null = null;
+      let earliestDue = Infinity;
+      for (const [k, entry] of scheduled) {
+        if (entry.dueMs <= targetMs && entry.dueMs < earliestDue) {
+          earliestDue = entry.dueMs;
+          earliestKey = k;
+        }
+      }
+      if (earliestKey === null) break;
+      const entry = scheduled.get(earliestKey)!;
+      scheduled.delete(earliestKey);
+      clockMs = entry.dueMs;
+      entry.fn();
+    }
+    clockMs = targetMs;
+  };
+  const inv = createCoalescedInvalidator(() => { calls++; }, 33, () => clockMs, fakeTimers);
 
   // First request fires asynchronously once; burst requests coalesce.
   inv.request();
   inv.request();
   inv.request();
-  await new Promise(resolve => setTimeout(resolve, 10));
+  advanceTo(110);
   assert.equal(calls, 1);
 
   // Subsequent burst inside the 33 ms window coalesces into a single trailing redraw.
-  clockMs = 110;
   inv.request();
   inv.request();
-  await new Promise(resolve => setTimeout(resolve, 5));
+  advanceTo(115);
   assert.equal(calls, 1);
-  clockMs = 140;
-  await new Promise(resolve => setTimeout(resolve, 40));
+  advanceTo(145);
   assert.equal(calls, 2);
 
   // requestImmediate fires synchronously and cancels any queued request.
-  clockMs = 145;
   inv.request();
   inv.requestImmediate();
   assert.equal(calls, 3);
-  await new Promise(resolve => setTimeout(resolve, 45));
+  advanceTo(190);
   assert.equal(calls, 3);
 
   // dispose cancels pending requests without firing after unmount.
-  clockMs = 150;
   inv.request();
   inv.dispose();
-  await new Promise(resolve => setTimeout(resolve, 45));
+  advanceTo(240);
   assert.equal(calls, 3);
 });
 
@@ -798,11 +824,11 @@ test('toggling layers true -> false or clearing fieldGlb/robotGlb triggers deman
     robotStale: false,
     ghostKind: 'estimate',
     hasSlab: true,
-    slabLengthM: 16.54,
-    slabWidthM: 8.21,
+    slabLengthM: 16.0,
+    slabWidthM: 8.0,
     gridM: 18,
-    centreX: 8.27,
-    centreY: 4.105
+    centreX: 8.0,
+    centreY: 4.0
   };
 
   // Initial mount triggers one demand redraw.

@@ -371,7 +371,7 @@ test('WorldObjectsPool reuses Three.js objects across ticks, skips unchanged upd
 });
 
 // REQ-DEV-56: When live MuJoCo GamePiecesMesh is active, WorldObjectsMesh
-// renders tracked FUEL as a translucent outer halo (radius * 1.12,
+// renders tracked game pieces as a translucent outer halo (radius * 1.12,
 // depthWrite: false) so perceived tracks never Z-fight with sim-truth balls.
 test('WorldObjectsPool and buildWorldObjectsGroup render translucent 1.12x halo when simPiecesActive is true', () => {
   const world = readWorldState(makeWorldSnapshot());
