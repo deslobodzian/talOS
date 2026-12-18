@@ -80,18 +80,35 @@ VisionCamera ParseVisionCameraConfig(const config::RobotConfig& config,
     table_prefix = "[subsystems." + cam_name + "]";
     cam_section = "[subsystems." + cam_name + ".camera] ";
   } else {
-    const toml::table* vision_cams =
-        config.GetSubsystemTable("vision", "cameras");
-    const toml::table* entry =
-        vision_cams != nullptr ? (*vision_cams)[cam_name].as_table() : nullptr;
+    std::string owner;
+    const toml::table* entry = nullptr;
+    if (const auto* subs = config.toml_data["subsystems"].as_table()) {
+      for (const auto& [sub_key, sub_node] : *subs) {
+        const auto* sub_tbl = sub_node.as_table();
+        if (sub_tbl == nullptr) continue;
+        const auto* cams_tbl = (*sub_tbl)["cameras"].as_table();
+        if (cams_tbl == nullptr) continue;
+        const auto* cand = (*cams_tbl)[cam_name].as_table();
+        if (cand == nullptr) continue;
+        if (entry != nullptr) {
+          throw std::invalid_argument(
+              "[simulation.mujoco.vision] cameras names '" + cam_name +
+              "', which is declared under multiple subsystems: [subsystems." +
+              owner + ".cameras." + cam_name + "] and [subsystems." +
+              std::string(sub_key.str()) + ".cameras." + cam_name + "]");
+        }
+        owner = std::string(sub_key.str());
+        entry = cand;
+      }
+    }
     if (entry == nullptr) {
       throw std::invalid_argument(
           "[simulation.mujoco.vision] cameras names '" + cam_name +
-          "', which is not declared under [subsystems] or "
-          "[subsystems.vision.cameras]");
+          "', which is not declared under [subsystems] or any "
+          "[subsystems.<owner>.cameras]");
     }
     cam_tbl = entry;
-    table_prefix = "[subsystems.vision.cameras." + cam_name + "]";
+    table_prefix = "[subsystems." + owner + ".cameras." + cam_name + "]";
     cam_section = table_prefix + " ";
   }
   const auto require_mount = [&](const char* leaf) -> double {

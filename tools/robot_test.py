@@ -1260,51 +1260,53 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
         self.assertEqual(rc, 1)
         self.assertEqual(calls, [])
 
-    # REQ-OPS-56: ./robot sim builds vision/web/dist when present, prints localhost
-    # + Tailscale URLs for Studio and Theia, and fails soft when tailscale is unavailable.
+    # REQ-OPS-56: ./robot sim builds {vision,theia}/web/dist when present, prints
+    # localhost + Tailscale URLs for Studio and Theia, and fails soft when tailscale is unavailable.
     def test_sim_theia_web_build_and_tailscale_urls(self):
-        repo, _root = self._make_repo(layout="siblings")
-        repo_abs = os.path.realpath(repo)
-        web_dir = os.path.join(repo_abs, "vision", "web")
-        write_tree(repo_abs, {"vision/web/package.json": '{"name": "theia-web"}\n'})
         run_calls = []
 
         def fake_run(cmd, cwd=None, **_kw):
             run_calls.append((list(cmd), os.path.realpath(cwd) if cwd else None))
             return subprocess.CompletedProcess(cmd, 0)
 
-        buf = io.StringIO()
-        with mock.patch.object(robot_ops.subprocess, "run", side_effect=fake_run), \
-             mock.patch.object(robot_ops.shutil, "which", return_value="/usr/bin/pnpm"), \
-             mock.patch.object(robot_ops, "_detect_tailscale_ipv4", return_value="100.105.58.37"), \
-             mock.patch.object(sys, "stdout", buf):
-            rc = robot_main.main(["--repo", repo, "sim", "--no-studio", "--duration-s", "3"])
-        self.assertEqual(rc, 0)
-        self.assertEqual(run_calls, [
-            (["/usr/bin/pnpm", "install", "--frozen-lockfile"], web_dir),
-            (["/usr/bin/pnpm", "build"], web_dir),
-            (["bazel", "run", "//:sim", "--", "--start-studio-bridge", "--duration-s", "3"], repo_abs),
-        ])
-        out = buf.getvalue()
-        for url in (
-            "http://localhost:5800",
-            "http://100.105.58.37:5800",
-            "http://100.105.58.37:5800/drive",
-            "http://localhost:5806",
-            "http://100.105.58.37:5806",
-        ):
-            self.assertIn(url, out)
+        for sub in ("vision", "theia"):
+            repo, _root = self._make_repo(layout="siblings")
+            repo_abs = os.path.realpath(repo)
+            web_dir = os.path.join(repo_abs, sub, "web")
+            write_tree(repo_abs, {f"{sub}/web/package.json": '{"name": "theia-web"}\n'})
+            run_calls.clear()
+            buf = io.StringIO()
+            with mock.patch.object(robot_ops.subprocess, "run", side_effect=fake_run), \
+                 mock.patch.object(robot_ops.shutil, "which", return_value="/usr/bin/pnpm"), \
+                 mock.patch.object(robot_ops, "_detect_tailscale_ipv4", return_value="100.105.58.37"), \
+                 mock.patch.object(sys, "stdout", buf):
+                rc = robot_main.main(["--repo", repo, "sim", "--no-studio", "--duration-s", "3"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(run_calls, [
+                (["/usr/bin/pnpm", "install", "--frozen-lockfile"], web_dir),
+                (["/usr/bin/pnpm", "build"], web_dir),
+                (["bazel", "run", "//:sim", "--", "--start-studio-bridge", "--duration-s", "3"], repo_abs),
+            ])
+            out = buf.getvalue()
+            for url in (
+                "http://localhost:5800",
+                "http://100.105.58.37:5800",
+                "http://100.105.58.37:5800/drive",
+                "http://localhost:5806",
+                "http://100.105.58.37:5806",
+            ):
+                self.assertIn(url, out)
 
-        # Headless skips vision/web build and prints no Studio/Theia URLs.
-        run_calls.clear()
-        buf_hd = io.StringIO()
-        with mock.patch.object(robot_ops.subprocess, "run", side_effect=fake_run), \
-             mock.patch.object(robot_ops, "_detect_tailscale_ipv4", return_value="100.105.58.37"), \
-             mock.patch.object(sys, "stdout", buf_hd):
-            rc_hd = robot_main.main(["--repo", repo, "sim", "--headless", "--duration-s", "2"])
-        self.assertEqual(rc_hd, 0)
-        self.assertEqual(run_calls, [(["bazel", "run", "//:sim", "--", "--duration-s", "2"], repo_abs)])
-        self.assertNotIn("5806", buf_hd.getvalue())
+            # Headless skips web build and prints no Studio/Theia URLs.
+            run_calls.clear()
+            buf_hd = io.StringIO()
+            with mock.patch.object(robot_ops.subprocess, "run", side_effect=fake_run), \
+                 mock.patch.object(robot_ops, "_detect_tailscale_ipv4", return_value="100.105.58.37"), \
+                 mock.patch.object(sys, "stdout", buf_hd):
+                rc_hd = robot_main.main(["--repo", repo, "sim", "--headless", "--duration-s", "2"])
+            self.assertEqual(rc_hd, 0)
+            self.assertEqual(run_calls, [(["bazel", "run", "//:sim", "--", "--duration-s", "2"], repo_abs)])
+            self.assertNotIn("5806", buf_hd.getvalue())
 
         # _detect_tailscale_ipv4 parses valid IPv4 and fails soft on errors/timeouts/garbage.
         with mock.patch.object(robot_ops.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="100.105.58.37\n")):

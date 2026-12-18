@@ -87,6 +87,72 @@ TEST(SyntheticDetectionsConfigTest,
                std::invalid_argument);
 }
 
+// REQ-DEV-43: Consolidated multi-camera configs under any subsystem owner
+// (e.g. [subsystems.theia.cameras.*]) resolve cleanly and duplicate camera
+// names across two owners fail closed.
+TEST(SyntheticDetectionsConfigTest,
+     ResolvesCustomCameraOwnerAndRejectsAmbiguousCameraNames) {
+  constexpr const char* kTheiaToml = R"(
+[robot]
+name = "theia_cam_test"
+period_us = 20000
+command_timeout_us = 100000
+
+[subsystems.theia]
+period_us = 20000
+camera_names = ["front_left"]
+
+[subsystems.theia.cameras.front_left]
+x_m = 0.28
+y_m = 0.34
+z_m = 0.24
+roll_rad = 0.0
+pitch_rad = -0.26
+yaw_rad = 0.52
+fx = 910.5
+fy = 910.5
+cx = 640.0
+cy = 360.0
+width = 1280
+height = 720
+max_range_m = 8.0
+)";
+  const config::RobotConfig theia_cfg =
+      config::ParseRobotConfigString(kTheiaToml);
+  const VisionCamera cam = ParseVisionCameraConfig(theia_cfg, "front_left");
+  EXPECT_EQ(cam.name, "front_left");
+  EXPECT_DOUBLE_EQ(cam.pos_m[0], 0.28);
+  EXPECT_DOUBLE_EQ(cam.pos_m[1], 0.34);
+  EXPECT_DOUBLE_EQ(cam.fx_px, 910.5);
+
+  constexpr const char* kAmbiguousToml = R"(
+[robot]
+name = "ambiguous_cam_test"
+period_us = 20000
+command_timeout_us = 100000
+
+[subsystems.theia.cameras.front_left]
+x_m = 0.28
+y_m = 0.34
+z_m = 0.24
+roll_rad = 0.0
+pitch_rad = 0.0
+yaw_rad = 0.0
+
+[subsystems.vision.cameras.front_left]
+x_m = 0.10
+y_m = 0.10
+z_m = 0.10
+roll_rad = 0.0
+pitch_rad = 0.0
+yaw_rad = 0.0
+)";
+  const config::RobotConfig dup_cfg =
+      config::ParseRobotConfigString(kAmbiguousToml);
+  EXPECT_THROW(ParseVisionCameraConfig(dup_cfg, "front_left"),
+               std::invalid_argument);
+}
+
 TEST(SyntheticDetectionsConfigTest,
      CarriedPiecesAreExcludedFromDetectionsAndOcclusion) {
   const std::string robot_xml = plant_test::RobotXml(

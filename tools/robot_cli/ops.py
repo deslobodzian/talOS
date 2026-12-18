@@ -423,14 +423,32 @@ def _detect_tailscale_ipv4() -> Optional[str]:
     return None
 
 
+_THEIA_SUBMODULE_DIRS = ("theia", "vision")
+
+
+def _find_theia_web_dir(repo_abs: str) -> Optional[str]:
+    for sub in _THEIA_SUBMODULE_DIRS:
+        web_dir = os.path.join(repo_abs, sub, "web")
+        if os.path.isfile(os.path.join(web_dir, "package.json")):
+            return web_dir
+    return None
+
+
 def _has_theia_vision(repo_abs: str) -> bool:
-    return (
-        os.path.isfile(os.path.join(repo_abs, "vision", "web", "package.json"))
-        or os.path.isfile(
-            os.path.join(repo_abs, "main_processor", "configuration", "subsystems", "vision.toml")
-        )
-        or os.path.isfile(os.path.join(repo_abs, "subsystems", "vision.toml"))
-    )
+    if _find_theia_web_dir(repo_abs) is not None:
+        return True
+    for name in _THEIA_SUBMODULE_DIRS:
+        if os.path.isfile(
+            os.path.join(
+                repo_abs,
+                "main_processor",
+                "configuration",
+                "subsystems",
+                f"{name}.toml",
+            )
+        ) or os.path.isfile(os.path.join(repo_abs, "subsystems", f"{name}.toml")):
+            return True
+    return False
 
 
 def _ensure_theia_web_built(vision_web_dir: str) -> None:
@@ -443,7 +461,8 @@ def _ensure_theia_web_built(vision_web_dir: str) -> None:
             "Theia web UI dist is missing and `pnpm` was not found on PATH "
             "(install pnpm or run `./robot sim --headless`)"
         )
-    config.say("building Theia vision UI (vision/web/dist)...")
+    sub_name = os.path.basename(os.path.dirname(vision_web_dir))
+    config.say(f"building Theia vision UI ({sub_name}/web/dist)...")
     if not os.path.isdir(os.path.join(vision_web_dir, "node_modules")):
         inst = subprocess.run([pnpm, "install", "--frozen-lockfile"], cwd=vision_web_dir)
         if inst.returncode != 0:
@@ -465,9 +484,9 @@ def cmd_sim(args: argparse.Namespace, repo_dir: str) -> int:
     if not headless and not no_studio:
         workspace._ensure_studio_web_built(repo_abs, siblings, no_studio=False)
 
-    vision_web_dir = os.path.join(repo_abs, "vision", "web")
-    if not headless and os.path.isfile(os.path.join(vision_web_dir, "package.json")):
-        _ensure_theia_web_built(vision_web_dir)
+    theia_web_dir = _find_theia_web_dir(repo_abs)
+    if not headless and theia_web_dir is not None:
+        _ensure_theia_web_built(theia_web_dir)
 
     extra = list(getattr(args, "extra_args", []) or [])
     if extra and extra[0] == "--":
