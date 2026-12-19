@@ -49,7 +49,7 @@ def python_findings(source, path="bench/arm/arm.py"):
 
 
 class CheckRobotPythonTest(unittest.TestCase):
-    # REQ-CONTRACT-15 (RULES.md 2 and 7): robot Python, its tests
+    # REQ-CONTRACT-15: robot Python, its tests
     # included, reaches talOS only through the public talos API: no private
     # module or name (a leading underscore), no module's copy of the C ABI
     # binding (`lib`), no C ABI entry point and no direct load of its
@@ -207,7 +207,7 @@ class CheckRobotPythonTest(unittest.TestCase):
                 at = [f for f in findings
                       if f.startswith(f"VIOLATION bench/arm/arm.py:{line}: ")]
                 self.assertTrue(any(said in f for f in at), findings)
-                self.assertTrue(all("(RULES.md 2 / REQ-CONTRACT-15)" in f
+                self.assertTrue(all("(AGENTS.md / REQ-CONTRACT-15)" in f
                                     for f in findings), findings)
 
     # REQ-CONTRACT-15: what the scan cannot follow is refused, not passed:
@@ -469,7 +469,7 @@ class CheckRobotPythonTest(unittest.TestCase):
                 self.assertGreaterEqual(failures, 1, out)
                 self.assertIn(said, out)
 
-    # REQ-SAFE-42, REQ-SAFE-41 (RULES.md 1 & RULES.md 8)
+    # REQ-SAFE-42, REQ-SAFE-41 (AGENTS.md#hard-boundaries)
     def test_robot_python_refuses_allow_untargeted_outputs_and_target_envelope(
             self):
         refused = (
@@ -705,7 +705,7 @@ class CheckRobotPythonTest(unittest.TestCase):
                 cwd=other, env=env, capture_output=True, text=True)
             self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
             self.assertIn("talOS/rtms/ring.h", proc.stdout + proc.stderr)
-            # Standalone robot repos also enforce RULES.md 1 & 8 on non-test
+            # Standalone robot repos also enforce REQ-SAFE-42 & REQ-SAFE-41 on non-test
             # C++ and Python sources while allowing them in test files.
             with open(os.path.join(repo, "main_processor", "arm", "arm.py"),
                       "w") as f:

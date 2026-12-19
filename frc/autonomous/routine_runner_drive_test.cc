@@ -14,6 +14,7 @@
 
 #include "frc/autonomous/action.h"
 #include "frc/autonomous/autonomous_test_support.h"
+#include "frc/autonomous/drive_controller.h"
 #include "frc/autonomous/field_mirror.h"
 #include "frc/autonomous/routine_runner.h"
 #include "frc/trajectory/holonomic_follower.h"
@@ -1238,6 +1239,20 @@ TEST(RoutineRunnerDriveTest, NewDrivePathsAllocateNothing) {
   EXPECT_EQ(tag, std::optional<std::uint8_t>{kPhaseDrive});
   EXPECT_EQ(fin.phase, RunnerPhase::kFinished);
   EXPECT_GT(obs->steps, 0);
+}
+
+// REQ-CONTRACT-29: DriveController::BuildRoutineMotionConfig decouples MPCC
+// prediction dt_s (0.05 s -> >= 1.0 s lookahead horizon) from a fast 50 Hz
+// (20 ms) control loop period while still bounding max_step_s to 2 * period.
+TEST(RoutineRunnerDriveTest, MpccPredictionStepDecoupledFromControlPeriod) {
+  DriveConfig drive_cfg{};
+  drive_cfg.period = std::chrono::milliseconds{20};
+  drive_cfg.command_timeout = std::chrono::milliseconds{100};
+  const DriveController controller(drive_cfg);
+  const RoutineMotionConfig motion_cfg = controller.BuildRoutineMotionConfig();
+  EXPECT_DOUBLE_EQ(motion_cfg.mpcc.dt_s, 0.05);
+  EXPECT_GE(frc::trajectory::kMpccHorizon * motion_cfg.mpcc.dt_s, 1.0);
+  EXPECT_DOUBLE_EQ(motion_cfg.mpcc.max_step_s, 0.04);
 }
 
 }  // namespace

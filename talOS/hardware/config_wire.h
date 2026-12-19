@@ -102,7 +102,7 @@ std::vector<uint8_t> SerializeConfig(const Config& c);
 // soft_limits, sensor inverted) intentionally decode leniently as (byte == 1)
 // (bytes other than 1 read false) rather than rejecting > 1 like newer flags
 // (oppose_master, foc), preserving protocol::kProtocolVersion compatibility
-// (docs/DATA_FLOW.md).
+// (REQ-CONTRACT-03).
 bool DeserializeConfig(std::span<const uint8_t> bytes, Config& out) noexcept;
 
 #pragma pack(push, 1)
@@ -130,8 +130,10 @@ struct ConfigAckPayload {
 };
 #pragma pack(pop)
 
-static_assert(sizeof(ConfigChunkHeader) == 24, "Update docs/DATA_FLOW.md");
-static_assert(sizeof(ConfigAckPayload) == 73, "Update docs/DATA_FLOW.md");
+static_assert(sizeof(ConfigChunkHeader) == 24,
+              "ConfigChunkHeader size changed; update wire golden tests");
+static_assert(sizeof(ConfigAckPayload) == 73,
+              "ConfigAckPayload size changed; update wire golden tests");
 
 // The packed structs fix the sizes; their bytes travel field by field,
 // little-endian, like every other talOS wire payload, never as the host's
@@ -313,7 +315,7 @@ inline std::size_t EncodeConfigAck(const ConfigAckPayload& ack,
 
 // Intentionally lenient: accepts any uint8_t status byte without rejecting
 // unknown enum values, preserving protocol::kProtocolVersion compatibility
-// (docs/DATA_FLOW.md).
+// (REQ-CONTRACT-03).
 inline bool DecodeConfigAck(std::span<const uint8_t> in,
                             ConfigAckPayload& out) {
   if (in.size() != sizeof(ConfigAckPayload)) return false;

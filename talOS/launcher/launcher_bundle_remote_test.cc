@@ -113,15 +113,27 @@ TEST(LauncherBundleTest, RepoMappingResolvesCustomApparentAndCanonicalNames) {
 TEST(LauncherBundleTest, LoadBundleParsesManifestAndOverrides) {
   ScopedTempDir dir;
   const std::string bundle_dir = dir.path().string();
+  const std::string cfg_body =
+      "[robot]\nname = \"bundle_bot\"\nperiod_us = 5000\n";
   const std::string cfg_path =
-      dir.write("config/robot.toml",
-                "[robot]\nname = \"bundle_bot\"\nperiod_us = 5000\n")
-          .string();
+      dir.write("config/robot.toml", cfg_body).string();
+  Sha256 cfg_hash;
+  std::string staged_header = "robot.toml";
+  staged_header.push_back('\0');
+  staged_header += std::to_string(cfg_body.size());
+  staged_header.push_back('\0');
+  cfg_hash.Update(staged_header);
+  cfg_hash.Update(cfg_body);
+  const std::string expected_cfg_sha = cfg_hash.HexDigest();
+
   dir.write("bundle_manifest.toml",
             "bundle_version = 1\nconfig_path = \"config/robot.toml\"\n"
-            "config_sha256 = \"abc123\"\n\n[[nodes]]\nname = \"alpha\"\n"
-            "targets = [\"//example/alpha:node\", \"//example/alpha:alias\"]\n"
-            "binary = \"bin/alpha\"\nlanguage = \"cpp\"\n");
+            "config_sha256 = \"" +
+                expected_cfg_sha +
+                "\"\n\n[[nodes]]\nname = \"alpha\"\n"
+                "targets = [\"//example/alpha:node\", "
+                "\"//example/alpha:alias\"]\n"
+                "binary = \"bin/alpha\"\nlanguage = \"cpp\"\n");
   WriteStub(dir, "bin/alpha", "#!/bin/sh\nexit 0\n");
 
   LauncherOptions options;
@@ -134,7 +146,7 @@ TEST(LauncherBundleTest, LoadBundleParsesManifestAndOverrides) {
   EXPECT_EQ(options.binary_overrides["alpha"], bundle_dir + "/bin/alpha");
   EXPECT_EQ(options.binary_overrides["//example/alpha:alias"],
             bundle_dir + "/bin/alpha");
-  EXPECT_EQ(options.bundle_config_sha256, "abc123");
+  EXPECT_EQ(options.bundle_config_sha256, expected_cfg_sha);
 
   dir.write("bundle_manifest.toml", "nodes = [\n");
   LauncherOptions broken;

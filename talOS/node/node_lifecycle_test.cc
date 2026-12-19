@@ -813,5 +813,62 @@ TEST(Node, HostCppNodeAfterStartFailsAtomicallyWithoutOrphaningExtension) {
   EXPECT_EQ(hosted->ticks, 3);
 }
 
+// REQ-SAFE-14, REQ-CONTRACT-15: AddPublisher sets writes_target_lane (promoting
+// loop_tier out of kObserver to kControl) when is_target_lane is true even if
+// remapped off */target/*, or when a plain Publisher resolves to a subsystem's
+// remapped teleop target lane.
+TEST(Node, AddPublisherPromotesLoopTierForTargetLaneAndRemappedTeleopLane) {
+  constexpr const char* kRemapToml = R"(
+[robot]
+period_us = 10000
+command_timeout_us = 100000
+
+[robot.targets]
+teleop = ["teleop"]
+autonomous = ["auto"]
+
+[subsystems.driver.remap]
+"target/teleop" = "/custom/driver_cmd"
+
+[subsystems.lift.remap]
+"/lift/target/teleop" = "/custom/lift_cmd"
+
+[subsystems.lift.motors.m]
+can_id = 1
+
+[subsystems.raw_writer]
+)";
+
+  // 1. Target lane publisher remapped off */target/* still promotes to
+  //    kControl via is_target_lane.
+  {
+    struct RemappedTargetLaneWriter {
+      explicit RemappedTargetLaneWriter(Node& n)
+          : idx{detail::NodeAccess::add_target_lane_publisher(
+                n, "target/teleop", sizeof(Count), alignof(Count),
+                schema::Of<Count>(), /*operator_arming=*/true)} {}
+      std::size_t idx;
+    };
+    auto sim = Sim::FromToml(kRemapToml);
+    sim.add<RemappedTargetLaneWriter>("driver");
+    EXPECT_EQ(detail::NodeAccess::loop_tier(sim.node("driver")),
+              process::LoopTier::kControl);
+  }
+
+  // 2. Plain publisher resolving to a subsystem's remapped teleop lane
+  //    promotes to kControl via TeleopLaneReason.
+  {
+    struct RemappedRawTeleopWriter {
+      explicit RemappedRawTeleopWriter(Node& n)
+          : pub{n.publish<Count>("/custom/lift_cmd")} {}
+      Publisher<Count> pub;
+    };
+    auto sim = Sim::FromToml(kRemapToml);
+    sim.add<RemappedRawTeleopWriter>("raw_writer");
+    EXPECT_EQ(detail::NodeAccess::loop_tier(sim.node("raw_writer")),
+              process::LoopTier::kControl);
+  }
+}
+
 }  // namespace
 }  // namespace talos

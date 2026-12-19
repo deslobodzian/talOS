@@ -5,7 +5,7 @@
 
 Caps (C++ headers always use the thin-header cap, even in test directories):
   header (.h, .hpp)                                 <= 400 lines
-  prod   (.cc, .cpp, .py, .ts, .tsx)                <= 1,000 lines
+  prod   (.cc, .cpp, .py, .sh, .ts, .tsx)           <= 1,000 lines
   test   (*_test.*, *.test.*, *.spec.*, test.*,
           **/tests/**, **/test/**, **/__tests__/**) <= 1,500 lines
 
@@ -44,7 +44,7 @@ TEST_MAX_LINES = 1500
 DEFAULT_BASELINE_RELPATH = "tools/check_file_sizes_baseline.txt"
 
 HEADER_EXTENSIONS = frozenset({".h", ".hpp"})
-SOURCE_EXTENSIONS = frozenset({".cc", ".cpp", ".py", ".ts", ".tsx"})
+SOURCE_EXTENSIONS = frozenset({".cc", ".cpp", ".py", ".sh", ".ts", ".tsx"})
 EXCLUDED_DIR_PARTS = frozenset({"third_party", "vendor", "vendordeps", "node_modules"})
 EXCLUDED_PREFIXES = ("studio/src/generated/",)
 GENERATED_STEM_SUFFIXES = ("_generated", ".generated")

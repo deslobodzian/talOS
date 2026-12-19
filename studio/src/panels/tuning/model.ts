@@ -27,6 +27,7 @@ export interface FieldSpec<K extends string = string> {
   label: string;
   unit: string;
   nonNegative: boolean;
+  positive?: boolean;
   maxVelocityBounded?: boolean;
 }
 
@@ -34,10 +35,10 @@ export const MOTOR_GAIN_FIELDS: readonly FieldSpec<MotorGainFieldKey>[] = [
   {key: 'p', label: 'kP', unit: '', nonNegative: true},
   {key: 'i', label: 'kI', unit: '', nonNegative: true},
   {key: 'd', label: 'kD', unit: '', nonNegative: true},
-  {key: 's', label: 'kS', unit: 'V / A', nonNegative: true},
+  // kS and kG may be negative (matches talOS/hardware/config.cc and tuning.cc).
+  {key: 's', label: 'kS', unit: 'V / A', nonNegative: false},
   {key: 'v', label: 'kV', unit: 'V·s/rot', nonNegative: true},
   {key: 'a', label: 'kA', unit: 'V·s²/rot', nonNegative: true},
-  // kG may be negative depending on mechanism polarity (matches talOS/hardware/tuning.cc).
   {key: 'g', label: 'kG', unit: 'V / A', nonNegative: false}
 ];
 
@@ -47,12 +48,13 @@ export const MOTION_MAGIC_FIELDS: readonly FieldSpec<MotionMagicFieldKey>[] = [
     label: 'Cruise velocity',
     unit: 'rps',
     nonNegative: true,
+    positive: true,
     maxVelocityBounded: true
   },
-  {key: 'acceleration_rps2', label: 'Acceleration', unit: 'rps²', nonNegative: true},
+  {key: 'acceleration_rps2', label: 'Acceleration', unit: 'rps²', nonNegative: true, positive: true},
   {key: 'jerk_rps3', label: 'Jerk', unit: 'rps³', nonNegative: true},
-  {key: 'motion_magic_expo_kv', label: 'Expo kV', unit: 'V·s/rot', nonNegative: true},
-  {key: 'motion_magic_expo_ka', label: 'Expo kA', unit: 'V·s²/rot', nonNegative: true}
+  {key: 'motion_magic_expo_kv', label: 'Expo kV', unit: 'V·s/rot', nonNegative: true, positive: true},
+  {key: 'motion_magic_expo_ka', label: 'Expo kA', unit: 'V·s²/rot', nonNegative: true, positive: true}
 ];
 
 export const GRAVITY_TYPE_LABELS: Readonly<Record<GravityType, string>> = {
@@ -226,6 +228,10 @@ export function validateMotorDraft(
     const val = parseFiniteNumber(draft[field.key]);
     if (val === null) {
       fieldErrors[field.key] = `${field.label} must be a finite number`;
+      continue;
+    }
+    if (field.positive && val <= 0) {
+      fieldErrors[field.key] = `${field.label} must be > 0`;
       continue;
     }
     if (field.nonNegative && val < 0) {

@@ -1,4 +1,4 @@
-"""Direct AST checks for robot Python bypasses (RULES.md 1, 2, 7, 8).
+"""Direct AST checks for robot Python bypasses (AGENTS.md; REQ-SAFE-27/42).
 
 Refuses C-ABI / code-execution modules (`ctypes`, `cffi`, `builtins`, ...),
 dynamic code/namespace builtins (`eval`, `exec`, `compile`, `globals`,
@@ -196,7 +196,7 @@ def scan_python_objects(path, tree, bound, talos_names=None,
                     refuse(node, "a format field reads a private attribute")
                 elif enforce_node_safety and ROBOT_SAFETY_FORMAT_FIELD_RE.search(fmt):
                     refuse(node, "a format field reads `allow_untargeted_outputs` or `TargetEnvelope`",
-                           rule="RULES.md 1 / RULES.md 8")
+                           rule="AGENTS.md / REQ-SAFE-42")
         elif isinstance(node, ast.Call):
             callee = qualname(node.func)
             if callee in GETATTR_BUILTINS and len(node.args) > 1:

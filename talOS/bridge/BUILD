@@ -71,7 +71,7 @@ cc_binary(
 
 # The trust config and the requests, States and commands the bridge and
 # gateway exchange, with no wait: all trust_test takes, so the fast lane
-# compiles no real-clock wait (docs/TESTING.md §2).
+# compiles no real-clock wait (synthetic-time fast lane).
 cc_library(
     name = "trust_test_support",
     testonly = True,
@@ -139,8 +139,7 @@ cc_library(
 )
 
 # The request trust rules on HardwareNode through the in-process gateway:
-# no socket, synthetic time, so the component tier and the fast lane
-# (docs/TESTING.md §2, §9).
+# no socket, synthetic time, so the component tier and the fast lane.
 cc_test(
     name = "trust_test",
     size = "small",
@@ -326,7 +325,7 @@ cc_test(
 
 # hardware_node --describe as the launcher runs it, a child process beside
 # a held UDP port, trapped shared-memory names and a loopback controller:
-# the integration tier (docs/TESTING.md §2).
+# the integration tier.
 cc_test(
     name = "describe_test",
     size = "small",
@@ -348,8 +347,8 @@ cc_test(
     ],
 )
 
-# Run() on real time and loopback UDP: the integration tier
-# (docs/TESTING.md §2), kept out of node_test's synthetic-time logic tests.
+# Run() on real time and loopback UDP: the integration tier, kept out of
+# node_test's synthetic-time logic tests.
 # Its bounds are ratios of counts and event-driven waits; the wall-clock
 # bounds, host-qualified by StallMeter, live in run_timing_test with
 # `exclusive`.
@@ -372,7 +371,7 @@ cc_test(
 
 # Run() wall-clock timing on real time and loopback UDP: isolated from
 # run_test in the exclusive `perf` lane so parallel Bazel jobs do not starve
-# its 1 ms StallMeter host-qualification probe (docs/TESTING.md §6.7).
+# its 1 ms StallMeter host-qualification probe (talOS/process/host_qualification.h).
 cc_test(
     name = "run_timing_test",
     size = "medium",

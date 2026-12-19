@@ -227,6 +227,6 @@ static_assert(std::is_standard_layout_v<RTMSHeader>);
 static_assert(offsetof(RTMSHeader, writer) == 2 * CACHE_LINE);
 static_assert(offsetof(RTMSHeader, waiters) == 3 * CACHE_LINE);
 static_assert(offsetof(RTMSHeader, readers) == 4 * CACHE_LINE);
-// docs/DATA_FLOW.md "Main-processor shared-memory slots" states this size.
+// tools/data_flow_sizes_test.cc pins this shared-memory header size.
 static_assert(sizeof(RTMSHeader) == 4608);
 static_assert(MAX_READERS <= 64, "Waiters::mask has one bit per slot");

@@ -130,22 +130,22 @@ void RebaseSubsystemTablesTrajectories(
   }
 }
 
-// [studio] dashboard names a file relative to the file that sets it:
-// rewrites the path in `document` (read from `file`) against `file`'s
-// directory and returns `file`, or "" when `document` does not set it.
-std::string RebaseStudioDashboard(toml::table& document,
-                                  const std::string& file) {
+// [studio] file fields (`dashboard`, `field_glb`, `robot_glb`) name paths
+// relative to the file that sets them: rewrites `key` in `document` (read
+// from `file`) against `file`'s directory and returns `file`, or "" when unset.
+std::string RebaseStudioFileField(toml::table& document,
+                                  const std::string& file,
+                                  std::string_view key) {
   auto* studio = document["studio"].as_table();
-  if (studio == nullptr || !studio->contains("dashboard")) return {};
-  const auto value = (*studio)["dashboard"].value_exact<std::string>();
+  if (studio == nullptr || !studio->contains(key)) return {};
+  const auto value = (*studio)[key].value_exact<std::string>();
   if (!value || value->empty()) {
-    throw std::invalid_argument(
-        file + ": [studio] dashboard must be a non-empty string path");
+    throw std::invalid_argument(file + ": [studio] " + std::string{key} +
+                                " must be a non-empty string path");
   }
-  internal::CheckNoNulByte(*value, file + ": [studio] dashboard");
+  internal::CheckNoNulByte(*value, file + ": [studio] " + std::string{key});
   const std::filesystem::path base = std::filesystem::path(file).parent_path();
-  studio->insert_or_assign("dashboard",
-                           internal::ResolveRelativePath(base, *value));
+  studio->insert_or_assign(key, internal::ResolveRelativePath(base, *value));
   return file;
 }
 
@@ -406,8 +406,8 @@ toml::table ResolveRobotConfig(const std::string& path,
                                const ReaderCallback& read_any,
                                const internal::DataFileCallback& data) {
   namespace fs = std::filesystem;
-  // tools/check_commissioning.py finds robot configs by this suffix
-  // (RULES.md 4), so a config file of any other name is never read.
+  // tools/check_commissioning.py finds robot configs by the `.toml` suffix,
+  // so a config file of any other name is never read.
   const ReaderCallback read = [&read_any](const std::string& file) {
     if (!file.ends_with(".toml")) {
       throw std::invalid_argument(
@@ -425,9 +425,11 @@ toml::table ResolveRobotConfig(const std::string& path,
   // overrides is never required.
   std::map<std::string, TrajectorySources> table_sources;
   RebaseSubsystemTablesTrajectories(tbl, path, table_sources);
-  // Where the effective [studio] dashboard was set: this file's wins over
-  // its include's.
-  std::string dashboard_source = RebaseStudioDashboard(tbl, path);
+  // Where the effective [studio] file paths were set: this file's keys win
+  // over its include's.
+  std::string dashboard_source = RebaseStudioFileField(tbl, path, "dashboard");
+  std::string field_glb_source = RebaseStudioFileField(tbl, path, "field_glb");
+  std::string robot_glb_source = RebaseStudioFileField(tbl, path, "robot_glb");
   // [simulation.mujoco]'s paths: this file's keys win over its include's.
   internal::MujocoSources mujoco_sources;
   internal::RebaseSimulationMujoco(tbl, path, mujoco_sources);
@@ -447,8 +449,15 @@ toml::table ResolveRobotConfig(const std::string& path,
         fs::path(path).parent_path(), inc_str, /*normalize=*/false);
     toml::table base = read(inc_file);
     internal::CheckDocumentStructure(base, inc_file);
-    const std::string base_dashboard = RebaseStudioDashboard(base, inc_file);
+    const std::string base_dashboard =
+        RebaseStudioFileField(base, inc_file, "dashboard");
     if (dashboard_source.empty()) dashboard_source = base_dashboard;
+    const std::string base_field_glb =
+        RebaseStudioFileField(base, inc_file, "field_glb");
+    if (field_glb_source.empty()) field_glb_source = base_field_glb;
+    const std::string base_robot_glb =
+        RebaseStudioFileField(base, inc_file, "robot_glb");
+    if (robot_glb_source.empty()) robot_glb_source = base_robot_glb;
     internal::MujocoSources base_mujoco;
     internal::RebaseSimulationMujoco(base, inc_file, base_mujoco);
     if (internal::CheckSimulationStartPose(base, inc_file) &&
@@ -540,12 +549,17 @@ toml::table ResolveRobotConfig(const std::string& path,
     MergeTables(base, tbl);
     tbl = std::move(base);
   }
-  if (!dashboard_source.empty()) {
-    const std::string dashboard =
-        tbl["studio"]["dashboard"].value_or(std::string{});
-    data(dashboard, dashboard_source + ": [studio] dashboard");
-    internal::RequireStudioDashboard(dashboard_source, dashboard);
-  }
+  const auto require_studio_file = [&](const std::string& source,
+                                       std::string_view key) {
+    if (source.empty()) return;
+    const std::string value = tbl["studio"][key].value_or(std::string{});
+    const std::string context = source + ": [studio] " + std::string{key};
+    data(value, context);
+    internal::RequireRegularFile(context, value);
+  };
+  require_studio_file(dashboard_source, "dashboard");
+  require_studio_file(field_glb_source, "field_glb");
+  require_studio_file(robot_glb_source, "robot_glb");
   internal::RequireSimulationMujoco(tbl, mujoco_sources, data);
   if (!start_pose_source.empty()) {
     internal::CheckStartPoseOnFloor(tbl, start_pose_source);

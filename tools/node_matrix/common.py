@@ -1,7 +1,7 @@
 """Shared matrix schema, constants, file/path helpers, and Python AST utilities.
 
 Leaf module of `tools/node_matrix` (standard library only): defines the
-docs/TESTING.md §7 role/case tables, `MatrixError`, repository-root and
+REQ-DEV-28 role/case tables, `MatrixError`, repository-root and
 sibling-file helpers, and shared Python/Starlark AST helpers used across
 `py_analysis`, `discovery`, and `matrix`.
 """

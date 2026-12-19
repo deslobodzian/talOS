@@ -31,7 +31,7 @@ struct GapFlagTarget {
 // and exposes lock-free counters to observers on any thread.
 //
 // All mutating methods run on the producer thread only (or before start()),
-// in O(1) without locking, waiting, or allocating (RULES.md 3).
+// in O(1) without locking, waiting, or allocating (REQ-RT-20).
 class GapTracker {
  public:
   void set_gap_flags(const GapFlagTarget& target) noexcept {

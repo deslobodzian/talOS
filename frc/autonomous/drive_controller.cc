@@ -110,8 +110,10 @@ RoutineMotionConfig DriveController::BuildRoutineMotionConfig(
     std::uint8_t motion_phase_tag,
     std::optional<std::uint8_t> wait_phase_tag) const {
   RoutineMotionConfig cfg{};
-  const double period_s = Seconds(config_.period);
-  cfg.mpcc.dt_s = period_s;
+  // Keep MpccConfig's nominal prediction step (0.05 s -> 1.0 s horizon over
+  // kMpccHorizon = 20) decoupled from the control period; runtime command
+  // integration uses measured cmd_dt_s bounded by max_step_s (REQ-CONTRACT-29).
+  cfg.mpcc.dt_s = frc::trajectory::MpccConfig{}.dt_s;
   cfg.mpcc.max_linear_mps = config_.max_linear_mps;
   cfg.mpcc.max_linear_accel_mps2 = config_.max_linear_accel_mps2;
   cfg.mpcc.max_angular_radps = config_.max_angular_radps;

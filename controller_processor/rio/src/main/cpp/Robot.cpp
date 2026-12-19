@@ -269,8 +269,8 @@ void Robot::StartCompetition() {
   });
   // The main processor this program sends State to and, its socket being
   // connected, the only source address and port it accepts frames from (a
-  // filter, not authentication: talOS/protocol/README.md#trust): fixed at
-  // build time (-Pcompanion, build.gradle), never learned from a datagram.
+  // filter, not authentication): fixed at build time (-Pcompanion,
+  // build.gradle), never learned from a datagram.
 #if defined(__FRC_ROBORIO__) && !defined(RUNNING_FRC_TESTS)
   static_assert(talos::rio::kCompanionAddress[0] != '\0',
                 "RoboRIO build requires -Pcompanion=<ipv4>");
@@ -520,8 +520,9 @@ void Robot::StartCompetition() {
   // without touching Neutral()'s loop-thread bookkeeping or log_, and
   // Neutral() never locks devices_mutex_, so the two cannot race or deadlock.
   talos::rio::ShutdownRioLoop(
-      [&] { return gateway_->configuring(); }, [&] { backend_->Neutral(); },
-      [&] { watchdog_->Stop(); }, [&] { driver_station.Stop(); },
+      [&] { return gateway_->configuring() || gateway_->tuning_pending(); },
+      [&] { backend_->Neutral(); }, [&] { watchdog_->Stop(); },
+      [&] { driver_station.Stop(); },
       [&] {
         gateway_->Tick(NowUs(), false);
         std::this_thread::sleep_for(std::chrono::milliseconds{5});

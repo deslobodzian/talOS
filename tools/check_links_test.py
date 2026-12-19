@@ -184,6 +184,70 @@ class CheckLinksTest(unittest.TestCase):
                                   text=True)
             self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
 
+    # REQ-DEV-44: plain-text and backtick doc citations across .cc/.py/.sh/BUILD
+    # are checked against tracked files, resolving bare README.md locally.
+    def test_plain_text_and_backtick_citations_in_source_and_build_files(self):
+        broken_cases = (
+            ("talOS/foo.cc", "// See docs/MISSING.md and `RULES.md`.\n",
+             ("docs/MISSING.md", "RULES.md")),
+            ("tools/bar.py", '# Check `scripts/README.md` or docs/GONE.md\n',
+             ("scripts/README.md", "docs/GONE.md")),
+            ("tools/run.sh", "# Reference: docs/INSTALL.md and `TODO.md`\n",
+             ("docs/INSTALL.md", "TODO.md")),
+            ("talOS/BUILD", "# Enforces docs/TESTING.md §7 and `AGENTS.md`\n",
+             ("docs/TESTING.md", "AGENTS.md")),
+        )
+        for path, body, expected_refs in broken_cases:
+            with self.subTest(path=path):
+                broken, out = check({path: body})
+                self.assertEqual(broken, len(expected_refs), out)
+                for ref in expected_refs:
+                    self.assertIn(f"{path}:1: {ref}:", out)
+
+        # Valid plain-text/backtick citations pass when target files exist.
+        valid_files = {
+            "AGENTS.md": "# Agents\n",
+            "TODO.md": "# Todo\n",
+            "docs/BENCH.md": "# Bench\n",
+            "talOS/foo.cc": "// See `AGENTS.md` and docs/BENCH.md.\n",
+            "tools/bar.py": "# Tracked in TODO.md and `docs/BENCH.md`.\n",
+            "tools/run.sh": "# Config rules in AGENTS.md\n",
+            "talOS/BUILD": "# Per `AGENTS.md`\n",
+        }
+        broken, out = check(valid_files)
+        self.assertEqual(broken, 0, out)
+
+    def test_package_local_readme_and_markdown_code_handling(self):
+        # Package-local and ancestor README.md resolve without root README.md.
+        broken, out = check({
+            "talOS/rtms/README.md": "# RTMS\n",
+            "talOS/rtms/wake.h": "// See README.md.\n",
+            "talOS/rtms/sub/detail.cc": "// See `README.md`.\n",
+            "talOS/other/foo.py": "# See examples/robot_repo/README.md\n",
+        })
+        self.assertEqual(broken, 0, out)
+
+        # Bare README.md without local, ancestor, or root README.md fails.
+        broken, out = check({"talOS/rtms/wake.h": "// See README.md.\n"})
+        self.assertEqual(broken, 1, out)
+        self.assertIn("talOS/rtms/wake.h:1: README.md:", out)
+
+        # Fenced code in markdown is ignored, inline backticks outside fences
+        # are checked, and broken markdown link targets are reported once.
+        broken, out = check({
+            "README.md": (
+                "# Root\n"
+                "```\ndocs/FENCED_ONLY.md\n```\n"
+                "See `docs/INLINE_BACKTICK.md`.\n"
+                "[broken](docs/LINK_BROKEN.md)\n"
+            ),
+            "binary.dat": None,
+        })
+        self.assertEqual(broken, 2, out)
+        self.assertNotIn("FENCED_ONLY.md", out)
+        self.assertIn("README.md:5: docs/INLINE_BACKTICK.md:", out)
+        self.assertIn("README.md:6: docs/LINK_BROKEN.md:", out)
+
 
 if __name__ == "__main__":
     unittest.main()

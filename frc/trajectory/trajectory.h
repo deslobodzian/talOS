@@ -139,8 +139,8 @@ class Trajectory {
 // It counts markers, not time differences, so none is skipped or repeated:
 // when `t_s` jumps (elapsed time across a node stall), the one call returns
 // every marker in the jumped span, in time order. reset() when starting a
-// trajectory or a split. No allocation. See docs/NODE_DEVELOPMENT_GUIDE.md
-// "Durations across a stall".
+// trajectory or a split. No allocation (see talOS/node/handles.h for dt
+// clamping across a stall).
 //
 //   cursor.reset();                           // trajectory starts
 //   for (const EventMarker& m : cursor.advance(trajectory, elapsed_s)) ...

@@ -150,7 +150,7 @@ py_test(
 )
 
 # Shared host-stall, freeze-attribution, and process-sampling diagnostics for
-# long simulation soaks (docs/TESTING.md §6.7, REQ-DEV-05, REQ-SAFE-31).
+# long simulation soaks (talOS/process/host_qualification.h, REQ-DEV-05, REQ-SAFE-31).
 py_library(
     name = "soak_diagnostics",
     testonly = True,

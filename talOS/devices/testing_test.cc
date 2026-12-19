@@ -498,8 +498,9 @@ TEST_F(SimHardwareTest, AMotorThatCannotDriveIsNeutralFromThatTick) {
 
 // REQ-DEV-07: a disconnected motor's temperature is a signal that stopped
 // updating, as PhoenixBackend::Read reads it: its last value while younger
-// than 500 ms, then 0 (docs/DATA_FLOW.md). Its age counts from the last
-// State that read the motor connected.
+// than 500 ms, then 0
+// (controller_processor/rio/src/main/cpp/PhoenixBackendIo.cpp). Its age counts
+// from the last State that read the motor connected.
 TEST_F(SimHardwareTest, ADisconnectedMotorsTemperatureReadsZeroAt500Ms) {
   hw.set_motor("mech", "braked", 0, 0, 0, 0, 62.5);
   sim.step(5ms);

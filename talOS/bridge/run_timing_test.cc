@@ -1,6 +1,6 @@
-// Run() wall-clock timing against real time and loopback UDP (the perf lane,
-// docs/TESTING.md §2, §6.7, §9): isolated into an exclusive perf target so
-// parallel Bazel jobs do not starve StallMeter's 1 ms host-qualification
+// Run() wall-clock timing against real time and loopback UDP (perf lane;
+// talOS/process/host_qualification.h): isolated into an exclusive perf target
+// so parallel Bazel jobs do not starve StallMeter's 1 ms host-qualification
 // probe. What holds on any host, counted rather than timed, is in run_test.cc.
 
 #include <gtest/gtest.h>

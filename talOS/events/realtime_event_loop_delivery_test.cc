@@ -569,7 +569,7 @@ TEST(RealtimeEventLoop, TimerDrainsFullSequenceBacklogBeforeDispatching) {
 }
 
 // Pre-timer backlog draining must stay bounded so a continuously flooded
-// sequence topic cannot spin forever and starve timers (RULES.md 3).
+// sequence topic cannot spin forever and starve timers (REQ-RT-02).
 // REQ-RT-02
 // REQ-RT-04
 TEST(RealtimeEventLoop, PreTimerBacklogDrainIsBoundedUnderFlood) {

@@ -207,7 +207,7 @@ def trace(files, read, today, frameworks=(), base=None):
                     f"{path}:{number}: tag {req_id} is not attached to a "
                     f"test" + (f" that runs ({why})" if why else "") +
                     f": put it in the comment directly above the test "
-                    f"case it proves (docs/TESTING.md §3)")
+                    f"case it proves (REQ-DEV-22)")
                 continue
         if req_id in catalogue and path not in quarantined_sources:
             tests.setdefault(req_id, []).append((path, number))
@@ -237,14 +237,14 @@ def trace(files, read, today, frameworks=(), base=None):
             failures.append(
                 f"{build}: {label} is tagged quarantine with non-literal "
                 f"srcs/main; list literal source paths so its tags can be "
-                f"excluded (docs/TESTING.md §8.3)")
+                f"excluded (REQ-DEV-24)")
         entries = [text for text in todo_items.values()
                    if _todo_mentions_label(text, label)]
         raw_dates = sorted(d for text in entries for d in DATE.findall(text))
         if not raw_dates:
             failures.append(f"{build}: {label} is tagged quarantine without "
                             f"an open, dated {TODO} item naming it "
-                            f"(docs/TESTING.md §8.3)")
+                            f"(REQ-DEV-24)")
             continue
         parsed_dates = []
         invalid_dates = []
@@ -262,7 +262,7 @@ def trace(files, read, today, frameworks=(), base=None):
         if expiry < today:
             failures.append(f"{build}: {label}'s quarantine expired on "
                             f"{expiry_str}: fix or delete it "
-                            f"(docs/TESTING.md §8.3)")
+                            f"(REQ-DEV-24)")
         elif (expiry - today).days > QUARANTINE_DAYS:
             failures.append(f"{build}: {label}'s quarantine date {expiry_str} "
                             f"is more than {QUARANTINE_DAYS} days out")
@@ -309,7 +309,7 @@ def trace(files, read, today, frameworks=(), base=None):
                         f"requires cheapest tier `{tier_name}` (lane <= `{max_lane}`), "
                         f"but only has tagged tests in: {lanes_text} ({files_text}); "
                         f"add a test at or below `{tier_name}` "
-                        f"(docs/TESTING.md §2, §3)")
+                        f"(REQ-DEV-21, REQ-DEV-22)")
         gap = missing_test or (tier_gap_msg is not None)
         waiver = waivers.pop(req.id, None)
         if gap and not waiver:
@@ -320,12 +320,12 @@ def trace(files, read, today, frameworks=(), base=None):
                     f"has tagged tests only on cases that may skip at run "
                     f"time ({path}:{number}: {may_skip[(path, number)]}); "
                     f"tag a case that runs whatever the host, or cite an open "
-                    f"TODO.md item or bench section (docs/TESTING.md §3)")
+                    f"TODO.md item or bench section (REQ-DEV-22)")
             elif missing_test:
                 failures.append(
                     f"{REQUIREMENTS}: {req.id} ({req.priority}, {req.area}) has "
                     f"no tagged test and cites no open TODO.md item or bench "
-                    f"section; tag the test that proves it (docs/TESTING.md §3)")
+                    f"section; tag the test that proves it (REQ-DEV-22)")
             else:
                 failures.append(tier_gap_msg)
         elif waiver and not gap:
@@ -341,7 +341,7 @@ def trace(files, read, today, frameworks=(), base=None):
         if not in_scope(package, scope) and not waiver:
             failures.append(f"{REQUIREMENTS}: package {package} is missing "
                             f"from the package scope table "
-                            f"(docs/DESIGN.md §6)")
+                            f"(REQ-CONTRACT-01)")
         elif waiver and in_scope(package, scope):
             failures.append(f"{WAIVERS}:{waiver[2]}: stale waiver: package "
                             f"{package} is in the scope table; delete the "
@@ -376,7 +376,7 @@ def check(files, read, today, out=sys.stdout, frameworks=(), base=None):
         where = (f"listed in {UNATTACHED}" if not frameworks else
                  "reported only in a robot repository")
         print(f"trace: {len(listed)} tag(s) not attached to a test "
-              f"({where}; docs/TESTING.md §3):", file=out)
+              f"({where}; REQ-DEV-22):", file=out)
         for entry in listed:
             print(f"    {entry}", file=out)
     if not failures:

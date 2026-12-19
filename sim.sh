@@ -3,7 +3,7 @@
 # One command to run a robot in simulation: talOS's bench robot
 # (bench/main_processor/configuration/) unless --config names another robot
 # in this checkout. A robot in its own repository runs there with
-# `bazel run //:sim` (docs/FIRST_MECHANISM.md).
+# `bazel run //:sim` (README.md).
 #
 # Starts the WPILib simulation (which stands in for the RoboRIO and is the
 # Driver Station), the talOS node graph, and Studio, in dependency order.
@@ -47,6 +47,7 @@ cd "$ROOT" || exit 1
 HEADLESS=0
 WANT_STUDIO=1
 WANT_RIO=1
+EXPLICIT_RIO=0
 WANT_GATEWAY=0
 WANT_OPEN=1
 DURATION=""
@@ -95,6 +96,8 @@ Options:
   --alliance A      blue or red (default blue): TALOS_SIM_DS_ALLIANCE with
                     --headless, the simulator's --alliance with --sim-gateway
   --no-studio       skip the Studio bridge and the browser
+  --rio             explicitly start WPILib simulation (default; conflicts
+                    with --sim-gateway)
   --no-rio          use an existing controller (skip WPILib sim and gateway);
                     without --sim-gateway it refuses --mode-schedule,
                     --joystick-schedule and --alliance (that controller's
@@ -127,8 +130,12 @@ while [ $# -gt 0 ]; do
       ;;
     --headless)    HEADLESS=1 ;;
     --no-studio)   WANT_STUDIO=0 ;;
-    --no-rio)      WANT_RIO=0 ;;
-    --sim-gateway|--with-sim-gateway|--lightweight-sim) WANT_GATEWAY=1; WANT_RIO=0 ;;
+    --rio)         WANT_RIO=1; EXPLICIT_RIO=1 ;;
+    --no-rio)      WANT_RIO=0; EXPLICIT_RIO=0 ;;
+    --sim-gateway|--with-sim-gateway|--lightweight-sim)
+      WANT_GATEWAY=1
+      [ "$EXPLICIT_RIO" = "1" ] || WANT_RIO=0
+      ;;
     --gateway-arg)
       [ $# -ge 2 ] || { echo "sim.sh: --gateway-arg needs an argument" >&2; exit 2; }
       GATEWAY_ARGS+=(--sim-gateway-arg "$2")
@@ -252,7 +259,8 @@ else
       ;;
   esac
   [ -f "$CONFIG" ] || die "no robot config at $CONFIG"
-  CONFIG="$(cd "$(dirname "$CONFIG")" && pwd)/$(basename "$CONFIG")"
+  CONFIG_DIR="$(cd "$(dirname "$CONFIG")" && pwd)" || die "cannot resolve $CONFIG"
+  CONFIG="${CONFIG_DIR}/$(basename "$CONFIG")"
   case "$CONFIG" in
     "$ROOT"/*) CONFIG="${CONFIG#"$ROOT"/}" ;;
     *) die "$CONFIG is outside the repository ($ROOT)" ;;
@@ -271,7 +279,7 @@ CHECK_OUTPUT="$(bazel run --noshow_progress --ui_event_filters=-info \
 # node labels (current, per the check) and the labels of [robot] and
 # [studio], defaults where unset. A config the parser refuses stops here with
 # the parser's reason on one line; its empty output never reaches the reader.
-RESOLVE_ERRORS="$(mktemp)"
+RESOLVE_ERRORS="$(mktemp)" || die "cannot create temporary file"
 RESOLVED="$(./bazel-bin/talOS/configuration/resolve "$CONFIG" 2>"$RESOLVE_ERRORS")"
 RESOLVE_STATUS=$?
 RESOLVE_REASON="$(tr '\n' ' ' < "$RESOLVE_ERRORS" | sed 's/ *$//')"
@@ -334,7 +342,7 @@ SESSION_ID="$(date +%s)$(printf '%07d' "$$")"
 OUT_DIR="${TALOS_SIM_LOG_DIR:-/tmp/talos_logs}"
 SESSION_DIR="${OUT_DIR}/${SESSION_ID}"
 LOG_DIR="${SESSION_DIR}/sim"
-mkdir -p "$LOG_DIR"
+mkdir -p "$LOG_DIR" || die "cannot create log directory $LOG_DIR"
 
 PIDS=""
 NAMES=""

@@ -12,7 +12,9 @@ import {duration} from './formatters';
 import {Stat} from './primitives';
 
 export function formatFreshnessAge(age_ns: bigint|null): string {
-  return age_ns === null ? 'age unknown' : `${duration(Number(age_ns))} old`;
+  if (age_ns === null) return 'age unknown';
+  const age = Number(age_ns);
+  return Number.isFinite(age) ? `${duration(age)} old` : 'age unknown';
 }
 
 export function ChannelStat({channel, label, tone, children}: {
@@ -60,7 +62,7 @@ export function FreshnessNotice({prefix = ''}: {prefix?: string}) {
         const sample = source.channelSample(channel.name, playback.cursor_ns);
         return [{
           name: channel.name,
-          value: sample === null ? '—' : String(sample.value),
+          value: sample === null || !Number.isFinite(sample.value) ? '—' : String(sample.value),
           age_ns: freshness.age_ns,
           ageLabel: formatFreshnessAge(freshness.age_ns)
         }];

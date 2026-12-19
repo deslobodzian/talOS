@@ -111,8 +111,8 @@ STUDIO_STARTED_LINE = "[launcher] Started studio_bridge (pid "
 # What readiness() waits for until FIRST_STATE_LINE is in the bridge's log.
 WAITING_FOR_STATE = "a State accepted by the bridge"
 
-# Bounds on waits that end on an event; each only bounds a hang
-# (docs/TESTING.md §6.3). The launcher's stop gives each member 2 s after
+# Bounds on waits that end on an event; each only bounds a hang.
+# The launcher's stop gives each member 2 s after
 # its SIGINT, then reaps; a killed process exits at once.
 STOP_WAIT_S = 10
 EXIT_WAIT_S = 5
@@ -131,8 +131,8 @@ DEFAULT_TIMEOUT_S = 60
 
 def udp_ports():
     """Two distinct free UDP ports on 0.0.0.0 below the OS ephemeral range
-    (20000..31999; docs/TESTING.md §6.4: probed and released before the
-    launch, since the launcher refuses port 0).
+    (20000..31999; probed and released before the launch, since the launcher
+    refuses port 0).
 
     Kept inline here because talos_sim_test (contract.bzl) runs sim_check.py
     directly via srcs with only @rules_python//python/runfiles in deps.

@@ -183,7 +183,7 @@ class ShotTest(unittest.TestCase):
                     "--schedule-start-file", start_file,
                 ]
                 # Reserve and release UDP ports immediately before Launch to
-                # narrow the bind TOCTOU window (docs/TESTING.md §6.4).
+                # narrow the bind TOCTOU window.
                 gateway_port, bridge_port = sim_check.udp_ports()
                 args = [
                     launcher, "--config", config, "--sim",

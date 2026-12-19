@@ -8,7 +8,7 @@
 # config can name a file in one. Fails, naming each with what brought it,
 # when a directory holds a file or link named *.toml in any case (config load
 # reads only .toml names as configs): tools/check_commissioning.py judges
-# only committed configs (RULES.md 4, REQ-DEV-33). Otherwise writes STAMP.
+# only committed configs (AGENTS.md, REQ-DEV-33). Otherwise writes STAMP.
 # Links are followed; a link loop fails.
 set -eu
 if [ $# -lt 4 ] || [ $(($# % 2)) -ne 0 ]; then
@@ -28,7 +28,7 @@ while [ $# -gt 0 ]; do
   shift 2
 done
 if [ -n "$report" ]; then
-  printf '%s: a generated directory in its runfiles holds a .toml file, a config file no check judged: tools/check_commissioning.py judges only committed .toml files, so it could carry commissioned = true or physical CAN ids (RULES.md 4, REQ-DEV-33); commit config files as source files:\n%s' "$owner" "$report" >&2
+  printf '%s: a generated directory in its runfiles holds a .toml file, a config file no check judged: tools/check_commissioning.py judges only committed .toml files, so it could carry commissioned = true or physical CAN ids (AGENTS.md, REQ-DEV-33); commit config files as source files:\n%s' "$owner" "$report" >&2
   exit 1
 fi
 : > "$stamp"

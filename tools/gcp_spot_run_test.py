@@ -609,20 +609,20 @@ class GcpSpotRunTest(unittest.TestCase):
         self.assertEqual(linux_code.count("bazel test --config=ci //..."), 1)
         self.assertNotIn("bazel-contrib/setup-bazel", linux_code)
 
-        # Hosted macOS runs --config=ci_macos only on manual workflow_dispatch.
+        # Hosted macOS runs --config=ci_macos automatically alongside Linux.
         macos_code = uncommented(jobs["macos"])
         self.assertIn("--config=ci_macos //...", macos_code)
-        self.assertIn("if: ${{ github.event_name == 'workflow_dispatch' }}", macos_code)
+        self.assertNotIn("workflow_dispatch", macos_code)
 
-        # Nightly: macOS jobs are manual workflow_dispatch only; linux-soak is GCP-only.
+        # Nightly: macOS jobs run automatically alongside linux-soak (GCP-only).
         nightly_text = _repo_file(".github/workflows/nightly.yaml").read_text(encoding="utf-8")
         nightly = uncommented(nightly_text)
         self.assertIn("--test_tag_filters=-no_${{ matrix.sanitizer }},-no_macos_sanitizer,-perf", nightly)
         nightly_jobs = split_jobs(nightly_text)
         self.assertEqual(set(nightly_jobs), {"macos-sanitizers", "linux-soak", "macos-soak"})
         for mac_job in ("macos-sanitizers", "macos-soak"):
-            self.assertIn(
-                "if: ${{ github.event_name == 'workflow_dispatch' }}",
+            self.assertNotIn(
+                "workflow_dispatch",
                 uncommented(nightly_jobs[mac_job]),
                 mac_job,
             )
@@ -687,6 +687,67 @@ class GcpSpotRunTest(unittest.TestCase):
             heavy_disk += disk * mult
         self.assertLessEqual(heavy_vcpu, 30, "heavy Spot jobs + cache leave <2 vCPUs for lint jobs under 32-vCPU quota")
         self.assertLessEqual(heavy_disk, 450, "heavy Spot jobs + cache leave <50 GB for lint jobs under 500-GB SSD quota")
+
+    # REQ-CONTRACT-48, REQ-DEV-52
+    def test_extra_repo_packs_and_unpacks_with_submodules_and_validates_inputs(self) -> None:
+        main_repo = self.tmp / "main_repo"
+        _init_repo(main_repo, "main")
+
+        vision_origin = self.tmp / "vision_origin"
+        vision_sha = _init_repo(vision_origin, "vision init")
+
+        extra_origin = self.tmp / "extra_origin"
+        _init_repo(extra_origin, "extra init")
+        subprocess.run(
+            ["git", "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(vision_origin), "vision"],
+            cwd=extra_origin,
+            check=True,
+        )
+        _git(extra_origin, "commit", "-q", "-m", "add vision submodule")
+        extra_sha = _git(extra_origin, "rev-parse", "HEAD")
+
+        extra_checkout = self.tmp / "extra_checkout"
+        subprocess.run(
+            ["git", "clone", "-q", "--depth=1", f"file://{extra_origin}", str(extra_checkout)],
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive", "--depth=1", "-q"],
+            cwd=extra_checkout,
+            check=True,
+        )
+
+        marker = self.tmp / "extra_observed.txt"
+        res = self._run_spot(
+            main_repo,
+            textwrap.dedent(
+                f"""\
+                test -z "$(git status --porcelain --untracked-files=all)"
+                printf 'extra=%s\\nvision=%s\\n' \\
+                  "$(git -C "$HOME/extra-repos/downstream-robot" rev-parse HEAD)" \\
+                  "$(git -C "$HOME/extra-repos/downstream-robot/vision" rev-parse HEAD)" > {marker}
+                """
+            ),
+            extra_args=["--extra-repo", f"downstream-robot={extra_checkout}"],
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        observed = marker.read_text(encoding="utf-8")
+        self.assertIn(f"extra={extra_sha}", observed)
+        self.assertIn(f"vision={vision_sha}", observed)
+
+        not_a_repo = self.tmp / "not_a_repo"
+        not_a_repo.mkdir()
+        for bad_spec in (
+            "bad/name=" + str(extra_checkout),
+            "dup=" + str(extra_checkout),
+            "missing=" + str(self.tmp / "does_not_exist"),
+            "plain=" + str(not_a_repo),
+        ):
+            args = ["--extra-repo", bad_spec]
+            if bad_spec.startswith("dup="):
+                args += ["--extra-repo", bad_spec]
+            bad = self._run_spot(main_repo, "echo hi\n", extra_args=args)
+            self.assertNotEqual(bad.returncode, 0, bad_spec)
 
 
 if __name__ == "__main__":

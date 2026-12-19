@@ -79,9 +79,9 @@ TEST(TelemetryChannels, AValueEndingPastTheMessageIsNotRead) {
 // alone (no Studio code), so its message must flatten into channels with
 // their units and the period's labels, each read at the offset the simulator
 // writes. The offsets are the slot layout other readers and recorded logs
-// rely on (docs/DATA_FLOW.md): a reordered or repadded field fails here, a
-// size change fails sim_layout_asserts.cc, and a field without a unit suffix
-// fails the build.
+// rely on (tools/data_flow_sizes_test.cc): a reordered or repadded field fails
+// here, a size change fails sim_layout_asserts.cc, and a field without a unit
+// suffix fails the build.
 TEST(TelemetryChannels, MatchStateFlattensWithUnitsLabelsAndPinnedOffsets) {
   const schema::Identity identity = schema::Of<sim::MatchState>();
   const std::vector<Channel> channels =

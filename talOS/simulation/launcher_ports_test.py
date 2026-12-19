@@ -14,7 +14,7 @@ from python.runfiles import runfiles
 from talOS.build.udp_ports import udp_ports
 from talOS.memory.shm_name import shm_name
 
-# Each bounds a hang, not the run (docs/TESTING.md §6): the test waits for
+# Each bounds a hang, not the run: the test waits for
 # the bridge's first accepted State, then stops the session. Together below
 # Bazel's 60 s `short` timeout, so a hang fails with the launcher's output.
 FIRST_STATE_TIMEOUT_S = 15

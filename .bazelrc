@@ -12,7 +12,7 @@ build --experimental_disk_cache_gc_max_size=40G
 # --config=release records this checkout's revision (talos.bazelrc).
 build:release --workspace_status_command=tools/workspace_status.sh
 
-# --config=gcp: the bazel-remote cache VM in Google Cloud (scripts/README.md),
+# --config=gcp: the bazel-remote cache VM in Google Cloud (scripts/gcp-cicd.env.sh),
 # for manual builds on a VM in its network (automated CI VMs also write the
 # same flags to ~/.bazelrc via scripts/gcp-spot-run.sh so dependent workspaces
 # share the cache too). The address is the VM's reserved internal one,

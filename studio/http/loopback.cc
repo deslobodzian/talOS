@@ -238,8 +238,8 @@ WriteOriginCheck CheckWriteOriginHeaders(
     out.error = "non-loopback Host header refused";
     return out;
   }
-  if (policy.bound_port != 0 && host_auth->port &&
-      *host_auth->port != policy.bound_port) {
+  if (policy.bound_port != 0 &&
+      host_auth->port.value_or(kHttpDefaultPort) != policy.bound_port) {
     out.status = kHttpStatusForbidden;
     out.error = "Host header port does not match listener";
     return out;

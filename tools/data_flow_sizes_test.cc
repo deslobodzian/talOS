@@ -1,6 +1,6 @@
 // Direct compile-time and unit-test checks of talOS wire, frame, cap,
 // shared-memory slot, live-registry, dispatch-log, and telemetry-page budgets
-// (RULES.md 9, REQ-DEV-35). Replaces markdown-mirror parsing with direct header
+// (REQ-DEV-35). Replaces markdown-mirror parsing with direct header
 // invariants.
 
 #include <array>

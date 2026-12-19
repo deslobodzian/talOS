@@ -79,7 +79,10 @@ talos_cc_shared_node(
 py_test(
     name = "node_py_test",
     size = "small",
-    srcs = ["node_py_test.py"],
+    srcs = [
+        "node_py_test.py",
+        "//talOS/build:py_sanitizer_wrapper.py",
+    ],
     data = [
         "motor.py",
         "testdata/robot.toml",
@@ -89,14 +92,12 @@ py_test(
     ],
     env = {
         "TALOS_BENCH_CONFIG": "$(rlocationpath //bench/main_processor/configuration:robot.toml)",
+        "TALOS_PY_TEST_MAIN": "$(rlocationpath node_py_test.py)",
         "TALOS_TEST_CONFIG": "$(rlocationpath testdata/robot.toml)",
     },
     legacy_create_init = False,
-    # ctypes cannot initialize sanitizer runtimes inside the Python host.
-    tags = [
-        "no_asan",
-        "no_tsan",
-    ],
+    main = "//talOS/build:py_sanitizer_wrapper.py",
+    precompile = "disabled",
     deps = [
         ":messages_py",
         "//bench/main_processor/swerve_module:messages_py",

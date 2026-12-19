@@ -14,12 +14,14 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1396,6 +1398,93 @@ default_routine = "DoNothing"
     late_select_sub->release_reader(*late_reader);
     bridge_first.Detach();
   }
+}
+
+// REQ-RT-20, REQ-OPS-34, REQ-SAFE-35
+TEST(DisabledWritesManagerTest,
+     AsyncTuningSaveSerializesAndExternalRegistrySyncTracksAvailability) {
+  TempDir dir("async_save");
+  const fs::path cfg_path = dir.path / "robot.toml";
+  WriteTextFile(cfg_path, MakeSingleFileRobotToml());
+  const auto robot_cfg = talos::config::ParseRobotConfig(cfg_path.string());
+
+  DisabledWritesManager mgr;
+  mgr.Configure({.writes_enabled = true,
+                 .config_path = cfg_path.string(),
+                 .config_write_root = dir.path.string(),
+                 .open_rtms = false},
+                &robot_cfg);
+  mgr.SetExternalRegistrySync(true);
+  mgr.ObserveHardwareState(MakeHwState(true, false), kBaseTimeNs);
+  mgr.ObserveDriverStation(MakeDsState(true, false), kBaseTimeNs);
+
+  // External registry sync drives param live_tunable without RegistryReader.
+  talos::introspect::NodeSnapshot arm_node;
+  arm_node.name = "arm";
+  arm_node.alive = true;
+  arm_node.sources.push_back(
+      {.kind = talos::event::SourceKind::WATCHER,
+       .name = std::string{::tuning::topics::kParamCommand}});
+  mgr.ObserveRegistryNodes(
+      std::span<const talos::introspect::NodeSnapshot>{&arm_node, 1});
+  const json tuning_with_reg =
+      json::parse(mgr.HandleGetTuning(kBaseTimeNs + 1000).body);
+  ASSERT_FALSE(tuning_with_reg["params"].empty());
+  EXPECT_TRUE(tuning_with_reg["params"][0]["live_tunable"].get<bool>());
+  mgr.ObserveRegistryUnavailable(kBaseTimeNs + 2000);
+  const json tuning_no_reg =
+      json::parse(mgr.HandleGetTuning(kBaseTimeNs + 2000).body);
+  EXPECT_FALSE(tuning_no_reg["params"][0]["live_tunable"].get<bool>());
+
+  // StartPostTuningSave offloads file I/O to worker thread, rejects concurrent
+  // save with 409, and applies state in CompletePostTuningSave on caller
+  // thread.
+  std::promise<
+      std::pair<DisabledWritesManager::TuningSaveOutcome, std::uint64_t>>
+      done_promise;
+  auto done_future = done_promise.get_future();
+  std::thread::id worker_tid{};
+  const auto caller_tid = std::this_thread::get_id();
+  const auto immediate = mgr.StartPostTuningSave(
+      R"({"kind":"param","subsystem":"arm","key":"setpoint_rad","value":2.75})",
+      kBaseTimeNs + 3000,
+      [&](DisabledWritesManager::TuningSaveOutcome outcome, std::uint64_t gen) {
+        worker_tid = std::this_thread::get_id();
+        done_promise.set_value({std::move(outcome), gen});
+      });
+  ASSERT_FALSE(immediate.has_value());
+
+  const auto concurrent = mgr.StartPostTuningSave(
+      R"({"kind":"param","subsystem":"arm","key":"setpoint_rad","value":3.0})",
+      kBaseTimeNs + 3000,
+      [](DisabledWritesManager::TuningSaveOutcome, std::uint64_t) {});
+  ASSERT_TRUE(concurrent.has_value());
+  EXPECT_EQ(concurrent->status, 409);
+
+  auto [outcome, gen] = done_future.get();
+  EXPECT_NE(worker_tid, caller_tid);
+  const ApiResponse reply = mgr.CompletePostTuningSave(outcome, gen);
+  ASSERT_EQ(reply.status, 200) << reply.body;
+  const json saved_doc = json::parse(reply.body);
+  EXPECT_TRUE(saved_doc["ok"].get<bool>());
+  EXPECT_NE(ReadTextFile(cfg_path).find("2.75"), std::string::npos);
+
+  // After completion, another save succeeds cleanly.
+  std::promise<
+      std::pair<DisabledWritesManager::TuningSaveOutcome, std::uint64_t>>
+      second_promise;
+  auto second_future = second_promise.get_future();
+  ASSERT_FALSE(
+      mgr.StartPostTuningSave(
+             R"({"kind":"param","subsystem":"arm","key":"setpoint_rad","value":3.25})",
+             kBaseTimeNs + 4000,
+             [&](DisabledWritesManager::TuningSaveOutcome o, std::uint64_t g) {
+               second_promise.set_value({std::move(o), g});
+             })
+          .has_value());
+  auto [o2, g2] = second_future.get();
+  EXPECT_EQ(mgr.CompletePostTuningSave(o2, g2).status, 200);
+  mgr.Detach();
 }
 
 }  // namespace

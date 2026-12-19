@@ -3,15 +3,15 @@
 # A line lets that file use the real clock (sleep, clock), randomness
 # (random), non-update() I/O or locks (io, lock), or a test retry (retry)
 # on <count> lines. Only an integration, e2e, soak or perf test, or code
-# outside a node's update() loop, belongs here (RULES.md 3;
-# docs/TESTING.md §2, §6; docs/METHODOLOGY.md §9, §10).
+# outside a node's update() loop, belongs here (REQ-RT-17;
+# REQ-DEV-25, REQ-DEV-26).
 # More hits than the count fail the lint, and so do fewer (lower the count)
 # or none (delete the line), so the list only shrinks.
 # A test's reason starts with its lane (fast, heavy, integration, e2e, perf,
 # soak; node code's lines name none): the cheapest lane of the Bazel test
 # rules that run the file (list it, or depend on a library that does), and
 # the lint fails a test's line with no lane, one no rule it can read runs,
-# or one whose rules' tags put it in another lane (docs/TESTING.md §6.1,
+# or one whose rules' tags put it in another lane (REQ-DEV-25,
 # §9). A test outside Bazel names its build instead: `gradle:` for a
 # GradleRIO test, `script:` for a program a CI workflow runs. A `fast:`
 # line records a file the fast lane compiles or runs that reads the real

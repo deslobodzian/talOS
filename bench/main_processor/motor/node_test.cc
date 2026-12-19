@@ -41,9 +41,9 @@ MotorTarget Voltage(double volts) {
   return {ControlMode::VOLTAGE, volts, 0.0, 0.0, 0.0};
 }
 
-// The node test matrix, docs/TESTING.md §7: the case names are the matrix's,
-// which //tools:check_node_matrix looks for. This node drives the bench
-// Kraken, so the safety cases assert what the gateway applies, after its
+// The node test matrix (tools/check_node_matrix.py): the case names are the
+// matrix's, which //tools:check_node_matrix looks for. This node drives the
+// bench Kraken, so the safety cases assert what the gateway applies, after its
 // gates, besides what the node requested.
 class MotorTest : public ActuatorNodeFixture<BenchMotor> {
  protected:

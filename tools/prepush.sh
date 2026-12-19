@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 #
-# Run RULES.md 11's pre-push checks on a clean worktree of the commits to
+# Run REQ-DEV-33's pre-push checks on a clean worktree of the commits to
 # push, under CI's conditions: tracked files read-only (CI's own step,
 # tools/make_sources_read_only.py), nothing untracked or uncommitted from the
 # checkout, every test result fresh, and no header read from the host's
-# include tree (tools/check_host_includes.py). docs/DEVELOPMENT.md §5 rung 3.
+# include tree (tools/check_host_includes.py). REQ-DEV-33 rung 3.
 #
 #   tools/prepush.sh [--ref <commit>] [--keep] [--full] [--skip-gradle]
 #                    [--skip-studio] [--require-buildifier]
@@ -158,7 +158,7 @@ while [ $# -gt 0 ]; do
 done
 [ "$full" = 0 ] || [ "$skip_gradle" = 0 ] ||
   die "--full runs the RoboRIO program in the loop through Gradle: drop --skip-gradle"
-# More commits than this to push need --full (docs/DEVELOPMENT.md §5).
+# More commits than this to push need --full (REQ-DEV-33).
 full_after_commits=20
 
 tools="$(CDPATH='' cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -333,7 +333,7 @@ else
   way_out="set an upstream on origin or pass --full"
 fi
 if [ "$full" = 0 ] && [ "${pushing:-0}" -gt "$full_after_commits" ]; then
-  skip full "$pushing commits $pushing_from: docs/DEVELOPMENT.md §5 requires --full for a push of more than $full_after_commits; $way_out"
+  skip full "$pushing commits $pushing_from: REQ-DEV-33 requires --full for a push of more than $full_after_commits; $way_out"
 fi
 
 # no_tool NAME PATH: the commit has no PATH, the tool step NAME runs. It

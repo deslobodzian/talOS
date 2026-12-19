@@ -2,6 +2,7 @@
 
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <charconv>
@@ -15,6 +16,7 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -68,15 +70,24 @@ TomlSectionRange FinishSectionRange(std::span<const std::string> lines,
   range.header_idx = header_idx;
   range.body_start = body_start;
   range.next_section = lines.size();
-  for (std::size_t i = body_start; i < lines.size(); ++i) {
+  std::size_t min_body_end = body_start;
+  for (std::size_t i = body_start; i < lines.size();) {
     if (IsTableHeaderLine(lines[i])) {
       range.next_section = i;
       break;
     }
+    if (ParseTomlAssignment(lines[i])) {
+      const std::size_t value_end = AdvanceTomlValueEnd(lines, i, lines.size());
+      min_body_end = std::max(min_body_end, value_end);
+      i = value_end;
+      continue;
+    }
+    ++i;
   }
-  // Keep trailing blank lines and comments attached to the following section.
+  // Keep trailing blank lines and comments attached to the following section,
+  // but never trim back inside a multi-line value.
   range.body_end = range.next_section;
-  while (range.body_end > body_start) {
+  while (range.body_end > min_body_end) {
     const std::string_view prev = TrimAsciiView(lines[range.body_end - 1]);
     if (prev.empty() || prev.front() == '#') {
       --range.body_end;
@@ -132,12 +143,16 @@ std::string EscapeTomlString(std::string_view text) {
 }
 
 std::string FormatTomlFloat(double value) {
-  if (!std::isfinite(value)) return "0.0";
+  if (!std::isfinite(value)) {
+    throw std::invalid_argument("FormatTomlFloat: non-finite float");
+  }
   if (value == 0.0) return "0.0";
   std::array<char, kFloatBufBytes> buf{};
   const auto [end, ec] = std::to_chars(buf.data(), buf.data() + buf.size(),
                                        value, std::chars_format::general);
-  if (ec != std::errc{}) return "0.0";
+  if (ec != std::errc{}) {
+    throw std::runtime_error("FormatTomlFloat: failed to format float");
+  }
   std::string out(buf.data(), static_cast<std::size_t>(end - buf.data()));
   if (out.find('.') == std::string::npos &&
       out.find('e') == std::string::npos &&
@@ -340,11 +355,16 @@ std::size_t AdvanceTomlValueEnd(std::span<const std::string> lines,
 
 TomlSectionRange FindTomlSection(std::span<const std::string> lines,
                                  std::span<const std::string> header_segments) {
-  for (std::size_t i = 0; i < lines.size(); ++i) {
+  for (std::size_t i = 0; i < lines.size();) {
     const auto parsed = ParseTomlTableHeader(lines[i]);
     if (parsed && MatchesKeyPath(*parsed, header_segments)) {
       return FinishSectionRange(lines, i, i + 1);
     }
+    if (ParseTomlAssignment(lines[i])) {
+      i = AdvanceTomlValueEnd(lines, i, lines.size());
+      continue;
+    }
+    ++i;
   }
   return {};
 }
@@ -354,10 +374,15 @@ TomlSectionRange FindTomlSection(std::span<const std::string> lines,
   if (const auto parsed = ParseTomlTableHeader(header_text)) {
     return FindTomlSection(lines, *parsed);
   }
-  for (std::size_t i = 0; i < lines.size(); ++i) {
+  for (std::size_t i = 0; i < lines.size();) {
     if (StripTomlLineComment(lines[i]) == header_text) {
       return FinishSectionRange(lines, i, i + 1);
     }
+    if (ParseTomlAssignment(lines[i])) {
+      i = AdvanceTomlValueEnd(lines, i, lines.size());
+      continue;
+    }
+    ++i;
   }
   return {};
 }

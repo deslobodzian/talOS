@@ -201,8 +201,8 @@ constexpr const char* kFieldOriented =
 constexpr double kHalfStickOmega =
     (0.5 - kDeadband) / (1.0 - kDeadband) * kMaxAngular;
 
-// Node test matrix (docs/TESTING.md §7), producer: cases 1, 2, 6, 11 and 12
-// below under the names //tools:check_node_matrix looks for.
+// Node test matrix (//tools:check_node_matrix), producer: cases 1, 2, 6, 11 and
+// 12 below under the names //tools:check_node_matrix looks for.
 TEST(Driver, SendsAtALiveInput) {
   Harness harness{kRobotRelative};
   // Forward is negative axis 1, left is negative axis 0, CCW is negative 2.
@@ -723,7 +723,7 @@ TEST(Driver, DrivetrainStateWakesNothingAndPacketsUseTheNewestHeading) {
   EXPECT_NEAR(lane->message.vy_mps(), -kMaxLinear, 1e-9);
 }
 
-// RULES.md 3: with the stick held, each Driver Station packet's evaluation
+// REQ-RT-07: with the stick held, each Driver Station packet's evaluation
 // and lane write, and the driver's update(), allocate nothing. SimHardware
 // forwards the held packet every robot period through the window.
 // REQ-RT-06

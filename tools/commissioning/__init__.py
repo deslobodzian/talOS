@@ -1,4 +1,4 @@
-"""Cohesive modules backing tools/check_commissioning.py (RULES.md 4, REQ-DEV-33).
+"""Cohesive modules backing tools/check_commissioning.py (REQ-DEV-33).
 
 Acyclic module hierarchy:
 - `toml_guard.py`: path exemption policy, TOML guarded-key extraction and

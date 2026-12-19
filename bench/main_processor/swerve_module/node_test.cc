@@ -38,10 +38,10 @@ ModuleTarget Drive(double velocity_rps, double steer_rot) {
   return {ModuleMode::DRIVE, velocity_rps, steer_rot};
 }
 
-// The node test matrix, docs/TESTING.md §7: the case names are the matrix's,
-// which //tools:check_node_matrix looks for. This node drives the bench
-// swerve module, so the safety cases assert what the gateway applies, after
-// its gates, besides what the node requested, on both motors.
+// The node test matrix (tools/check_node_matrix.py): the case names are the
+// matrix's, which //tools:check_node_matrix looks for. This node drives the
+// bench swerve module, so the safety cases assert what the gateway applies,
+// after its gates, besides what the node requested, on both motors.
 class SwerveModuleTest : public ActuatorNodeFixture<BenchSwerveModule> {
  protected:
   SwerveModuleTest() : ActuatorNodeFixture(kConfig, kNode) {}

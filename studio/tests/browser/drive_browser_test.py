@@ -54,7 +54,7 @@ import watch  # noqa: E402
 # The gateway link refuses port 0 (`--remote-port`, `--local-port`,
 # `sim_gateway --port`), so its two ports are reserved and released below the
 # host's ephemeral range from a random start, and the members bind them a
-# second or more later (docs/TESTING.md §6.4). A port taken meanwhile fails
+# second or more later. A port taken meanwhile fails
 # the wait for the bridge, naming the port and the member's own log line
 # (Session.bind_failure).
 from talOS.build.udp_ports import udp_ports  # noqa: E402
@@ -62,7 +62,7 @@ from talOS.build.udp_ports import udp_ports  # noqa: E402
 CONFIG = "studio/tests/browser/robot.toml"
 # The telemetry node's subsystem file, for its period.
 TELEMETRY_CONFIG = "bench/main_processor/configuration/subsystems/telemetry.toml"
-# Bounds only a hang (docs/TESTING.md §6.3): the whole graph builds its
+# Bounds only a hang: the whole graph builds its
 # nodes, the Python nodes load, and the bridge comes up.
 STARTUP_S = 60
 WAIT_MS = 30000

@@ -1,4 +1,4 @@
-"""Bazel BUILD/`.bzl` tag rules (docs/TESTING.md §6.7, §8.2, §8.5).
+"""Bazel BUILD/`.bzl` tag rules (REQ-DEV-24, REQ-DEV-25, REQ-DEV-26).
 
 Enforces:
 - §6.7: `perf`-tagged targets depend unconditionally on
@@ -200,7 +200,7 @@ def _extract_target_sources(label, build_path, lineno, kws, package, bindings):
 
 def _check_perf_target(label, build_path, lineno, is_cpp, kws, package,
                        bindings, files_set, read, default_srcs=None):
-    """Checks a `perf`-tagged target against docs/TESTING.md §6.7."""
+    """Checks a `perf`-tagged target against REQ-DEV-26 host qualification."""
     problems = []
 
     if default_srcs and "srcs" not in kws and "main" not in kws:
@@ -227,7 +227,7 @@ def _check_perf_target(label, build_path, lineno, is_cpp, kws, package,
         if HOST_QUALIFICATION_DEP not in normalized_deps:
             problems.append(
                 f"{build_path}:{lineno}: {label} (perf) must unconditionally "
-                f"depend on {HOST_QUALIFICATION_DEP} (docs/TESTING.md §6.7)"
+                f"depend on {HOST_QUALIFICATION_DEP} (REQ-DEV-26)"
             )
 
         has_stall_meter = False
@@ -256,7 +256,7 @@ def _check_perf_target(label, build_path, lineno, is_cpp, kws, package,
         if not has_stall_meter:
             problems.append(
                 f"{build_path}:{lineno}: {label} (perf) must use StallMeter "
-                f"in its source (docs/TESTING.md §6.7)"
+                f"in its source (REQ-DEV-26)"
             )
         if not has_marker or not has_prop:
             missing = []
@@ -266,7 +266,7 @@ def _check_perf_target(label, build_path, lineno, is_cpp, kws, package,
                 missing.append(HOST_UNQUALIFIED_PROP)
             problems.append(
                 f"{build_path}:{lineno}: {label} (perf) must record "
-                f"{' and '.join(missing)} on host stall (docs/TESTING.md §6.7)"
+                f"{' and '.join(missing)} on host stall (REQ-DEV-26)"
             )
         return problems
 
@@ -293,14 +293,14 @@ def _check_perf_target(label, build_path, lineno, is_cpp, kws, package,
     if not has_marker:
         problems.append(
             f"{build_path}:{lineno}: {label} (perf) must record "
-            f"{HOST_UNQUALIFIED_MARKER} on host stall (docs/TESTING.md §6.7)"
+            f"{HOST_UNQUALIFIED_MARKER} on host stall (REQ-DEV-26)"
         )
     return problems
 
 
 def _check_e2e_target(label, build_path, lineno, kws, package, bindings,
                       files_set, read, sim_check_ok, sim_check_err):
-    """Checks an `e2e`- or `soak`-tagged target against docs/TESTING.md §8.2."""
+    """Checks an `e2e`- or `soak`-tagged target against REQ-DEV-25."""
     problems = []
     srcs, src_err = _extract_target_sources(
         label, build_path, lineno, kws, package, bindings)
@@ -360,7 +360,7 @@ def _check_e2e_target(label, build_path, lineno, kws, package, bindings,
             f"{build_path}:{lineno}: {label} (e2e) must preserve failure "
             f"artifacts under {UNDECLARED_OUTPUTS_ENV} (directly or via "
             f"sim_check.preserve_failure_artifacts / sim_check.check; "
-            f"docs/TESTING.md §8.2)"
+            f"REQ-DEV-25)"
         )
     return problems
 
@@ -580,7 +580,7 @@ def _reason_above(number, comments, lines):
 
 
 def check_sanitizer_reasons(files, read):
-    """docs/TESTING.md §8.5: a sanitizer opt-out tag (`no_asan`, `no_tsan`,
+    """REQ-DEV-24: a sanitizer opt-out tag (`no_asan`, `no_tsan`,
     `no_macos_sanitizer`) in a tracked BUILD, BUILD.bazel or .bzl file gives
     its reason, of _REASON_MIN_WORDS words or more (_has_reason), in a
     comment on its own line or directly above it: above it in its tag
@@ -618,7 +618,7 @@ def check_sanitizer_reasons(files, read):
                     f"{path}:{node.lineno}: builds a sanitizer opt-out tag "
                     "from parts: write \"no_asan\", \"no_tsan\" or "
                     "\"no_macos_sanitizer\" as that literal, with its "
-                    "reason (docs/TESTING.md §8.5)")
+                    "reason (REQ-DEV-24)")
             if not (isinstance(node, ast.Constant) and
                     node.value in SANITIZER_OPT_OUTS):
                 continue
@@ -631,5 +631,5 @@ def check_sanitizer_reasons(files, read):
                 f"{path}:{number}: \"{node.value}\" gives no reason: put "
                 "why the test cannot run under that sanitizer, in "
                 f"{_REASON_MIN_WORDS} words or more, in a comment on its "
-                "line or directly above it (docs/TESTING.md §8.5)")
+                "line or directly above it (REQ-DEV-24)")
     return problems, seen

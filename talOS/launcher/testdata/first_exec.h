@@ -12,7 +12,7 @@
 // again, and a hard link to a paid file, or a paid file rewritten in place,
 // costs 3 ms. A test that writes a stub and gives the launcher's --describe
 // probe 1 to 4 s to answer therefore fails whenever several test processes
-// run, measuring the host rather than the launcher (docs/TESTING.md §8); and
+// run, measuring the host rather than the launcher; and
 // as the host pays only about ten such charges a second, a test binary that
 // creates 140 stubs costs 14 s of host time per run however they are timed.
 //

@@ -1,6 +1,6 @@
 """Fast unit tests for tools/check_commissioning.py (no git subprocesses).
 
-For RULES.md 4, it directly exercises TOML parsing, guarded-key extraction
+For REQ-DEV-33 (AGENTS.md#hard-boundaries), it directly exercises TOML parsing, guarded-key extraction
 (`commissioned`, `can_id`, `bus`, `include`, `[[subsystems]]`
 `path`/`defaults`, `[subsystem]` `defaults`), 2-way and 3-way merge diffing,
 path exemptions (`examples`, `tests`, `fixtures`, `*testdata`), raw diff-tree
@@ -25,7 +25,7 @@ def _guarded(toml_text):
 
 class CheckCommissioningUnitTest(unittest.TestCase):
 
-    # REQ-DEV-33, RULES.md 4: path exemptions are exact-case directories and
+    # REQ-DEV-33: path exemptions are exact-case directories and
     # `*testdata`, while `.toml` matching is case-insensitive.
     def test_path_exemption_and_robot_config_matching(self):
         for path in (
@@ -68,7 +68,7 @@ class CheckCommissioningUnitTest(unittest.TestCase):
                 self.assertFalse(toml_guard.is_exempt_path(path))
                 self.assertFalse(toml_guard.is_robot_config(path))
 
-    # REQ-DEV-33, RULES.md 4: every valid TOML spelling of commissioned,
+    # REQ-DEV-33: every valid TOML spelling of commissioned,
     # can_id, bus, include and subsystem pointers is extracted and diffed.
     def test_guarded_key_extraction_and_diffing(self):
         base = _guarded(
@@ -134,7 +134,7 @@ class CheckCommissioningUnitTest(unittest.TestCase):
         )
         self.assertEqual(_guarded(innocent), {})
 
-    # REQ-DEV-33, RULES.md 4: swapping table headers or subsystem pointers
+    # REQ-DEV-33: swapping table headers or subsystem pointers
     # changes the path->value mapping and is caught.
     def test_table_header_swap_and_subsystem_pointers(self):
         before_motors = _guarded(
@@ -194,7 +194,7 @@ class CheckCommissioningUnitTest(unittest.TestCase):
         )
         self.assertTrue(toml_guard.compare_guarded(dup_before, dup_after))
 
-    # REQ-DEV-33, RULES.md 4: canonical() preserves TOML value types.
+    # REQ-DEV-33: canonical() preserves TOML value types.
     def test_canonical_distinguishes_bool_int_float_and_nan(self):
         self.assertNotEqual(toml_guard.canonical(True), toml_guard.canonical(1))
         self.assertNotEqual(toml_guard.canonical(False), toml_guard.canonical(0))
@@ -202,7 +202,7 @@ class CheckCommissioningUnitTest(unittest.TestCase):
         self.assertEqual(toml_guard.canonical(float("nan")),
                          toml_guard.canonical(float("nan")))
 
-    # REQ-DEV-33, RULES.md 4: 3-way merge diff catches merge-introduced edits,
+    # REQ-DEV-33: 3-way merge diff catches merge-introduced edits,
     # stale reverts and conflict resolutions while accepting clean merges.
     def test_compare_merge_guarded(self):
         base = _guarded("[m]\ncan_id = 1\n")
@@ -236,7 +236,7 @@ class CheckCommissioningUnitTest(unittest.TestCase):
         self.assertIn("resolves a merge conflict on a CAN id: m.can_id",
                       conflict[0])
 
-    # REQ-DEV-33, RULES.md 4: raw diff-tree parser filters configs/symlinks
+    # REQ-DEV-33: raw diff-tree parser filters configs/symlinks
     # and fails closed on unexpected records or rename/copy status.
     def test_parse_raw_diff_tree_and_fail_closed_loaders(self):
         oid1 = "1" * 40
@@ -304,7 +304,7 @@ class CheckCommissioningUnitTest(unittest.TestCase):
             [("robot/subsystems", "non-regular file mode 120000 (parent)")],
         )
 
-    # REQ-DEV-33, RULES.md 4: `Commissioned-By:` exempts only its own commit,
+    # REQ-DEV-33: `Commissioned-By:` exempts only its own commit,
     # a blank trailer value does not exempt a commit, and shared-history
     # verification runs whenever the range is empty or contains a root commit.
     def test_commissioned_by_trailer_enforcement(self):
@@ -364,7 +364,7 @@ class CheckCommissioningUnitTest(unittest.TestCase):
                     self.assertEqual(evaluator.check(base), [])
                 mg.assert_called_once_with("merge-base", base, "HEAD")
 
-    # REQ-DEV-33, RULES.md 4: raw commit-message trailer parser accepts only a
+    # REQ-DEV-33: raw commit-message trailer parser accepts only a
     # strict final trailer block with ASCII `:` separator and printable value,
     # rejecting aliases, alternate separators, mid-body lines, prose-mixed
     # blocks, Unicode line breaks, control/zero-width values, and subject-only
@@ -436,7 +436,7 @@ class CheckCommissioningUnitTest(unittest.TestCase):
             with self.subTest(rejected=label):
                 self.assertFalse(toml_guard.has_commissioned_by_trailer(message))
 
-    # REQ-DEV-33, RULES.md 4: NUL-framed log/diff-tree/cat-file parsers handle
+    # REQ-DEV-33: NUL-framed log/diff-tree/cat-file parsers handle
     # adversarial filenames and trailers and fail closed on corrupt streams.
     def test_parse_log_stream_batch_diff_tree_and_blob_batch_fail_closed(self):
         c0 = "0" * 40
@@ -534,7 +534,7 @@ class CheckCommissioningUnitTest(unittest.TestCase):
                     with self.assertRaises(toml_guard.CannotCheck):
                         batch.read(b1)
 
-    # REQ-DEV-33, RULES.md 4: git pre-push stdin parser accepts valid SHA-1 and
+    # REQ-DEV-33: git pre-push stdin parser accepts valid SHA-1 and
     # SHA-256 ref-update lines (including deletions and local revisions with
     # spaces) and fails closed on malformed lines, wrong field counts, mixed
     # hash lengths, or non-hex OIDs.
@@ -574,7 +574,7 @@ class CheckCommissioningUnitTest(unittest.TestCase):
                 with self.assertRaises(toml_guard.CannotCheck):
                     git_stream.parse_pre_push_lines(bad)
 
-    # REQ-DEV-33, RULES.md 4: failure banner includes exact copy-pasteable
+    # REQ-DEV-33: failure banner includes exact copy-pasteable
     # git commit and git commit --amend trailer commands.
     def test_main_failure_banner_prints_copy_pasteable_trailer_commands(self):
         finding = "deadbeef1234 robot.toml: sets a CAN id: motors.m.can_id = 3"

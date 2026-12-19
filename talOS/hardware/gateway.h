@@ -97,6 +97,22 @@ class Backend {
                                 MotorTuningAck& /*out_ack*/) {
     return false;
   }
+  enum class TuningStatus { kIdle, kPending, kDone, kFailed };
+  // Nonblocking tuning offload (REQ-RT-20, REQ-SAFE-49); default adapts
+  // synchronous ApplyMotorTuning so existing mocks compile unchanged.
+  virtual bool BeginApplyMotorTuning(const MotorTuningRequest& request,
+                                     MotorTuningAck& out_ack) {
+    tuning_pending_ = true;
+    tuning_ok_ = ApplyMotorTuning(request, out_ack);
+    tuning_ack_ = out_ack;
+    return true;
+  }
+  virtual TuningStatus PollApplyMotorTuning(MotorTuningAck& out_ack) {
+    if (!tuning_pending_) return TuningStatus::kIdle;
+    tuning_pending_ = false;
+    out_ack = tuning_ack_;
+    return tuning_ok_ ? TuningStatus::kDone : TuningStatus::kFailed;
+  }
   // Precise failure behind the last false Configure(). Absent when
   // the backend cannot say more than "it failed".
   virtual std::optional<ConfigError> last_config_error() const {
@@ -126,93 +142,54 @@ class Backend {
 
  private:
   bool configure_result_{false};
+  bool tuning_pending_{false};
+  bool tuning_ok_{false};
+  MotorTuningAck tuning_ack_{};
 };
 
 class Gateway {
  public:
   static constexpr uint32_t kConsecutiveApplyFailureLimit = 3;
-  // Each unavailable device has its own restore backoff: a device that
-  // becomes unavailable afresh (a first reset or send failure, or one at
-  // least kRepeatRestoreWindowUs after its last restore ended, or a configure
-  // or restore leaving it unavailable) starts it at kRestoreInitialBackoffUs,
-  // and each failed restore of it, or repeat send failure or reset within
-  // kRepeatRestoreWindowUs, doubles it up to kRestoreMaxBackoffUs. A restore
-  // covers only the devices whose retry time has come.
+  // Per-device restore backoff starts at kRestoreInitialBackoffUs and doubles
+  // on repeat failure/reset within kRepeatRestoreWindowUs up to
+  // kRestoreMaxBackoffUs; only due devices are restored.
   static constexpr uint64_t kRestoreInitialBackoffUs = 250000;
   static constexpr uint64_t kRestoreMaxBackoffUs = 2000000;
-  // A device's send failure or reset is a repeat (its restore waits out its
-  // backoff) when its last restore ended (or was interrupted by a reset) less
-  // than this long ago, even if driving sends succeeded in between; any
-  // failure or reset outside this sustained-healthy window is a first one,
-  // restored at once.
   static constexpr uint64_t kRepeatRestoreWindowUs = kRestoreMaxBackoffUs;
-  // A rotor-feedback motor's valid position steps between samples by at most
-  // this rotor speed over their interval plus kPositionJumpSlackUs; a larger
-  // step is a reset (PollResets). Twice the fastest TalonFX motor's free
-  // speed (Kraken X44, about 125 rps at 12 V), leaving room for a charged
-  // battery and a backdriven rotor.
+  // A rotor-feedback motor's valid position step exceeding kMaxRotorRps over
+  // its interval + kPositionJumpSlackUs (modulo kPositionSpanRot) is a reset.
   static constexpr double kMaxRotorRps = 250;
-  // Frame timestamp error, CAN queueing and tick jitter.
   static constexpr uint64_t kPositionJumpSlackUs = 20000;
-  // Phoenix 6 reports Position as fixed point in [-16384, 16384) of its own
-  // units, so a long spin can wrap it; steps are compared modulo this span.
   static constexpr double kPositionSpanRot = 32768;
-  // The clock Tick's `now` comes from. Read again after Backend::Read, it ends
-  // the position-jump window when the feedback was read rather than when the
-  // tick began (so a loop preempted in between does not see more motion than
-  // its window allows), re-checks active command expiry after a stalled Read,
-  // and ages Accept() observations against the current clock. Without one
-  // (explicit simulated time) each check uses `now`.
+  // Optional clock read after Backend::Read for jump windows and Accept() age.
   void SetClock(uint64_t (*clock)()) { clock_ = clock; }
   Gateway(Config config, Backend& backend, uint64_t boot_id);
   Gateway(Backend& backend, uint64_t boot_id);
-  // The program and build every State of this boot reports. Identification
-  // only: nothing in the gateway or the bridge acts on it.
   void SetBuild(const GatewayBuild& build) { state_.build = build; }
-  // Replaces the active hardware configuration. Safe-reconfiguration rules:
-  // - Changed configurations require disabled operation and no device
-  //   restore in progress.
-  // - Identical pushes succeed even while enabled (unless faulted) or while a
-  //   device restore runs, without device traffic or an epoch change, and
-  //   clear the fault: the apply-failure latch, and a refused change's
-  //   configuration fault (the configuration pushed again is still in
-  //   force).
-  // - A refused (invalid) or failed change raises a hardware fault that no
-  //   enable clears: only a configuration in force again does.
-  // - Neutralizes outputs via Backend::Neutral() BEFORE Backend::Configure()
-  //   so no stale setpoint survives a device change; a successful change
-  //   invalidates outstanding commands by advancing the epoch.
-  // Backend::Configure() may block — Phoenix configurator Apply calls are
-  // synchronous CAN transactions (see
-  // https://v6.docs.ctr-electronics.com/en/stable/docs/api-reference/api-usage/configuration.html)
-  // — so callers must keep Reconfigure off the Driver Station fast path. The
-  // disabled/idempotent/validation/ceiling rejects above never block; only a
-  // genuine disabled-side change blocks.
+  // Replaces the active configuration: changed configs require disabled, no
+  // restore/tuning in progress; identical pushes clear faults without device
+  // traffic. Neutralizes outputs before Configure().
   bool Reconfigure(const Config& config);
   // Nonblocking configuration path used by Endpoint. Completion is polled on
-  // Tick; no backend reads or writes race device construction. It refuses
-  // an invalid configuration without a fault; a configure that fails raises
-  // Reconfigure's configuration fault.
+  // Tick; no backend reads or writes race device construction.
   bool BeginReconfigure(const Config& config);
   MotorTuningAck ApplyTuning(const MotorTuningRequest& request);
+  // Nonblocking tuning path used by Endpoint (REQ-RT-20, REQ-SAFE-49). Returns
+  // false with out_ack populated on immediate refusal; otherwise sets
+  // tuning_pending() until PollApplyMotorTuning finishes on Tick().
+  bool BeginApplyTuning(const MotorTuningRequest& request,
+                        MotorTuningAck& out_ack);
+  bool tuning_pending() const { return tuning_pending_; }
+  std::optional<MotorTuningAck> TakeCompletedTuningAck() {
+    auto ack = completed_tuning_ack_;
+    completed_tuning_ack_.reset();
+    return ack;
+  }
   bool configuring() const { return configuring_; }
   void Tick(uint64_t now_us, bool driver_station_enabled);
-  // Structural errors reject all outputs; range errors or invalid motor/remote
-  // CANcoder feedback neutralize only that motor. Total loss (no valid motor or
-  // CAN-sensor sample in the State Tick publishes, its masks included)
-  // neutralizes all outputs, refuses every command and invalidates
-  // outstanding commands by advancing the epoch; it is not latched, and the
-  // first State with a valid sample clears it. A command observing a State
-  // of the loss drives nothing after it clears: its motors neutral, digital
-  // outputs false, PWM outputs off. A device-local send failure
-  // (ApplyFailedDevices) isolates only that motor's chain and the command is
-  // still accepted, unless the isolation leaves no valid sample, which is
-  // total loss: Accept then returns false. Global apply failures
-  // (Apply/ApplyOutputs false, every motor failing, or a failed motor the
-  // unavailable set cannot hold: IsolateFailedMotors) invalidate commands and
-  // retry until the consecutive limit; re-enabling or any successful
-  // Reconfigure clears the apply-failure latch; re-enabling clears no other
-  // fault (a failed configuration's: Reconfigure).
+  // Accepts a valid command matching current boot/config/epoch and age bounds;
+  // isolates range/feedback errors and device-local send failures, and fails
+  // closed on total loss, global apply failure, configuring, or tuning.
   bool Accept(const Command& command, uint64_t sequence, uint64_t now_us);
   // A command frame whose payload Decode refused (Endpoint::Tick): counted in
   // rejected_command_count like a command Accept refuses; nothing else
@@ -314,6 +291,9 @@ class Gateway {
   // cannot add is a global apply failure (FailApply).
   bool IsolateFailedMotors();
   void CommitConfiguration(const Config& config);
+  bool PrepareTuningRequest(const MotorTuningRequest& req,
+                            MotorTuningAck& ack) const;
+  void PollTuning();
   Config config_;
   Backend& backend_;
   State state_{};
@@ -331,6 +311,9 @@ class Gateway {
   bool healthy_{false};
   bool restoring_{false};
   bool configuring_{false};
+  bool tuning_pending_{false};
+  MotorTuningRequest pending_tuning_request_{};
+  std::optional<MotorTuningAck> completed_tuning_ack_;
   Config pending_config_;
   FixedVector<uint16_t, kMaxMotors + kMaxSensors + kMaxLeds> unavailable_;
   FixedVector<uint16_t, kMaxMotors + kMaxSensors + kMaxLeds> restoring_ids_;

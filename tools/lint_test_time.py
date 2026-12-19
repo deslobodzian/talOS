@@ -3,7 +3,7 @@ locks, and test retries.
 
     python3 tools/lint_test_time.py [--base REV] [--root DIR] [--allowlist PATH]
 
-RULES.md 3, docs/TESTING.md §6.1 and §8.1, docs/METHODOLOGY.md §9 and §10
+AGENTS.md / REQ-RT-17 / REQ-DEV-25 timing & blocking rules
 (REQ-RT-06, REQ-RT-17). Standard library only; no Bazel. Implementation is
 organized into cohesive, acyclic modules under `tools/test_time/`:
 - `lex.py`: language-aware comment and string literal stripping with 1-based

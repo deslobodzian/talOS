@@ -257,8 +257,8 @@ cc_test(
 
 # The reporter on its own thread in real time (its construction heartbeat,
 # refresh cadence, stop(), what a sample copies into the row, its priority),
-# under a running RealtimeEventLoop: the integration lane (docs/TESTING.md
-# §2), kept out of registry_test.
+# under a running RealtimeEventLoop (integration lane), kept out of
+# registry_test.
 cc_test(
     name = "registry_real_clock_test",
     size = "small",
@@ -277,8 +277,7 @@ cc_test(
 )
 
 # The registry across processes (fork, signals, a pid namespace, a child's
-# realtime loop): the integration lane (docs/TESTING.md §2), kept out of
-# registry_test.
+# realtime loop) (integration lane), kept out of registry_test.
 cc_test(
     name = "registry_process_test",
     size = "small",

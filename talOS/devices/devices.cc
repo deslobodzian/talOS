@@ -530,9 +530,9 @@ bool HardwareLink::Impl::SetNonNeutral(std::uint64_t tick) const {
   return false;
 }
 
-// RULES.md 1: a tick drives only while robot_enabled and, unless the node
-// called AllowUntargetedOutputs, a talos::Target of the node returned a
-// target during the update() that just ran (NodeAccess::next_update reads
+// Live-target output gate: a tick drives only while robot_enabled and, unless
+// the node called AllowUntargetedOutputs, a talos::Target of the node returned
+// a target during the update() that just ran (NodeAccess::next_update reads
 // that update()'s index here), and it sends only what that update() set.
 // A tick that does not drive sends every output neutral and still sends
 // the request.
@@ -694,6 +694,11 @@ std::uint64_t HardwareAccess::boot_id(const HardwareLink& link) {
   return impl.have_state ? impl.state.boot_id : 0;
 }
 
+bool HardwareAccess::raw_enabled(const HardwareLink& link) {
+  const HardwareLink::Impl& impl = *link.impl_;
+  return impl.have_state && (impl.state.flags & hardware::kEnabled) != 0;
+}
+
 std::uint64_t HardwareAccess::spell_from_us(const HardwareLink& link) {
   return link.impl_->spell_from_us;
 }
@@ -749,7 +754,7 @@ std::size_t HardwareAccess::add_device(HardwareLink& link, Kind kind,
   // subsystems that own actuators, and an unread topic is a graph error.
   if (IsOutput(kind) && !impl.has_outputs) {
     // hardware::RequestTopic(name), through the one registration the node
-    // layer lets write it (RULES.md 2).
+    // layer permits for writing hardware requests.
     impl.request = detail::NodeAccess::add_hardware_request(
         impl.node, sizeof(Packet), alignof(Packet), schema::Of<Packet>());
     impl.node.after_update([&impl] { impl.Flush(); });
@@ -757,7 +762,7 @@ std::size_t HardwareAccess::add_device(HardwareLink& link, Kind kind,
     impl.withheld_line =
         std::string{impl.node.name()} +
         ": held every output neutral: update() set one in a tick in which no "
-        "talos::Target returned a target (RULES.md 1); set each output from "
+        "talos::Target returned a target (REQ-SAFE-01); set each output from "
         "the target get() returned in that update(), never from a joystick "
         "or a value kept from an earlier tick\n";
   }

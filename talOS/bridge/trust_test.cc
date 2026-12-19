@@ -1,4 +1,4 @@
-// The bridge's request trust at component tier (docs/TESTING.md §2): which
+// The bridge's request trust at component tier: which
 // requests merge (identity, age, ownership, transitions), what a request
 // leaves out and what an owner timeout neutralizes, and which gateway frames
 // reach the merge. Each HardwareNode is driven through an in-process gateway

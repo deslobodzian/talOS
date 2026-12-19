@@ -1,6 +1,6 @@
 """talos.mechanisms over libtalos_node: marshalling, and the stale and
 disabled paths. The behaviour is the C++ classes', proven once in
-//talOS/mechanisms (docs/TESTING.md §4); this proves only that Python
+//talOS/mechanisms; this proves only that Python
 reaches it.
 """
 

@@ -1,10 +1,11 @@
 /-
 Differential conformance oracle executable (`muta-assist` style) comparing the
-verified Lean 4 wire-codec models in `TalosProofs.ProtocolFrame` and
-`TalosProofs.GatewayHealth` against the production C++20 codecs in
-`talOS/protocol/frame.cc` and `talOS/hardware/gateway_health.cc`.
+verified Lean 4 models in `TalosProofs.ProtocolFrame`, `TalosProofs.GatewayHealth`,
+and `TalosProofs.VoltageSafety` against the production C++20 code in
+`talOS/protocol/frame.cc`, `talOS/hardware/gateway_health.cc`, and
+`controller_processor/rio/src/main/include/VoltageDutyCap.h`.
 
-Requirement traceability: `REQ-OPS-51`, `REQ-SAFE-07`, `REQ-OPS-20`.
+Requirement traceability: `REQ-OPS-51`, `REQ-SAFE-07`, `REQ-SAFE-09`, `REQ-OPS-20`.
 
 Stdin line protocol (whitespace-delimited tokens; `-` denotes an empty byte buffer):
   DECODE_FRAME <hex_or_dash>
@@ -13,13 +14,16 @@ Stdin line protocol (whitespace-delimited tokens; `-` denotes an empty byte buff
   ENCODE_HEALTH <boot_id> <config_id> <sample_time_us> <loop_overrun> <max_tick>
                 <watchdog_stall> <neutral_fail> <restore_attempt> <sensor_fault>
                 <encoder_fault> <unlicensed> <flags>
+  VOLTAGE_DUTY_CAP <max_finite:0|1> <max_mv> <bat_valid:0|1> <bat_finite:0|1> <bat_mv>
 -/
 
 import TalosProofs.ProtocolFrame
 import TalosProofs.GatewayHealth
+import TalosProofs.VoltageSafety
 
 open TalosProofs.ProtocolFrame
 open TalosProofs.GatewayHealth
+open TalosProofs.VoltageSafety
 
 namespace DiffOracle
 
@@ -73,6 +77,13 @@ private def parseU32 (s : String) : Option UInt32 := do
 private def parseU64 (s : String) : Option UInt64 := do
   let n ← s.toNat?
   if n < UInt64.size then some (UInt64.ofNat n) else none
+
+private def parseBool01 (s : String) : Option Bool :=
+  if s == "0" then some false
+  else if s == "1" then some true
+  else none
+
+private def parseInt (s : String) : Option Int := s.toInt?
 
 private def handleCommand (tokens : List String) : String :=
   match tokens with
@@ -129,6 +140,14 @@ private def handleCommand (tokens : List String) : String :=
       | none => "ERR"
       | some encoded => s!"OK {encoded.size} {bytesToHex encoded}"
     | _, _, _, _, _, _, _, _, _, _, _, _ => "PARSE_ERROR"
+  | ["VOLTAGE_DUTY_CAP", maxFinStr, maxMvStr, batValidStr, batFinStr, batMvStr] =>
+    match parseBool01 maxFinStr, parseInt maxMvStr, parseBool01 batValidStr,
+          parseBool01 batFinStr, parseInt batMvStr with
+    | some maxFin, some maxMv, some batValid, some batFin, some batMv =>
+      let maxV : GuardedValue := { isFinite := maxFin, value := maxMv }
+      let bat : BatterySample := { valid := batValid, isFinite := batFin, voltageMv := batMv }
+      s!"OK {voltageDutyCap maxV bat}"
+    | _, _, _, _, _ => "PARSE_ERROR"
   | _ => "PARSE_ERROR"
 
 private def splitWhitespace (line : String) : List String :=

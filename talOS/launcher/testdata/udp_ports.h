@@ -1,8 +1,8 @@
 #pragma once
 
 // Two UDP ports for a launcher process test's controller link (the gateway's
-// and the bridge's), picked as talOS/build/udp_ports.py picks them
-// (docs/TESTING.md §6.4): free on 0.0.0.0, below the OS ephemeral range
+// and the bridge's), picked as talOS/build/udp_ports.py picks them:
+// free on 0.0.0.0, below the OS ephemeral range
 // (20000..31999), so a host's transient connect() or DNS lookup, which takes
 // an ephemeral port, cannot be given one between this probe and the launch;
 // and distinct, since the first stays bound while the second is chosen. Both

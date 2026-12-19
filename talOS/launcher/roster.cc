@@ -7,18 +7,174 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
+#include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 #include "talOS/configuration/config_parser.h"
+#include "talOS/launcher/file_digest.h"
 #include "toml.hpp"
 
 namespace talos::launcher {
 
 namespace {
+
+constexpr std::size_t kSha256HexLen = 64;
+constexpr std::size_t kHashReadChunkBytes = 1U << 16;
+
+bool IsValidSha256Hex(std::string_view hex) {
+  if (hex.size() != kSha256HexLen) return false;
+  for (const char c : hex) {
+    const bool valid = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    if (!valid) return false;
+  }
+  return true;
+}
+
+bool ComputeBundleConfigDirSha256(const std::filesystem::path& config_dir,
+                                  std::string& out_digest, std::string& error) {
+  std::error_code ec;
+  const auto dir_stat = std::filesystem::symlink_status(config_dir, ec);
+  if (ec || dir_stat.type() == std::filesystem::file_type::not_found ||
+      std::filesystem::is_symlink(dir_stat) ||
+      !std::filesystem::is_directory(dir_stat)) {
+    error =
+        "config_sha256 verification failed: bundle config directory "
+        "invalid: " +
+        config_dir.string();
+    return false;
+  }
+
+  std::vector<std::pair<std::string, std::filesystem::path>> files;
+  std::filesystem::recursive_directory_iterator it(
+      config_dir, std::filesystem::directory_options::none, ec);
+  if (ec) {
+    error = "config_sha256 verification failed: cannot scan " +
+            config_dir.string() + ": " + ec.message();
+    return false;
+  }
+  for (; it != std::filesystem::recursive_directory_iterator{};
+       it.increment(ec)) {
+    if (ec) {
+      error = "config_sha256 verification failed: error scanning " +
+              config_dir.string() + ": " + ec.message();
+      return false;
+    }
+    const auto st = std::filesystem::symlink_status(it->path(), ec);
+    if (ec) {
+      error = "config_sha256 verification failed: cannot stat " +
+              it->path().string() + ": " + ec.message();
+      return false;
+    }
+    if (std::filesystem::is_symlink(st)) {
+      error = "config_sha256 verification failed: symlink not allowed in " +
+              it->path().string();
+      return false;
+    }
+    if (std::filesystem::is_directory(st)) continue;
+    if (!std::filesystem::is_regular_file(st)) {
+      error = "config_sha256 verification failed: non-regular entry " +
+              it->path().string();
+      return false;
+    }
+    const std::string rel =
+        it->path().lexically_relative(config_dir).generic_string();
+    files.emplace_back(rel, it->path());
+  }
+  if (files.empty()) {
+    error = "config_sha256 verification failed: no config files in " +
+            config_dir.string();
+    return false;
+  }
+
+  std::sort(files.begin(), files.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
+
+  Sha256 hasher;
+  std::array<char, kHashReadChunkBytes> chunk{};
+  for (const auto& [rel, file_path] : files) {
+    std::ifstream in(file_path, std::ios::binary | std::ios::ate);
+    if (!in.is_open()) {
+      error = "config_sha256 verification failed: cannot read " +
+              file_path.string();
+      return false;
+    }
+    const std::ifstream::pos_type end_pos = in.tellg();
+    if (end_pos < 0) {
+      error = "config_sha256 verification failed: cannot size " +
+              file_path.string();
+      return false;
+    }
+    const auto byte_len = static_cast<std::uint64_t>(end_pos);
+    in.seekg(0, std::ios::beg);
+    if (!in.good()) {
+      error = "config_sha256 verification failed: cannot seek " +
+              file_path.string();
+      return false;
+    }
+    // Matches bundle_builder.py hash_staged_config_bytes: `rel\0len\0bytes`.
+    std::string header = rel;
+    header.push_back('\0');
+    header += std::to_string(byte_len);
+    header.push_back('\0');
+    hasher.Update(header);
+
+    std::uint64_t read_total = 0;
+    while (in.read(chunk.data(), chunk.size()) || in.gcount() > 0) {
+      const auto n = static_cast<std::size_t>(in.gcount());
+      hasher.Update(reinterpret_cast<const unsigned char*>(chunk.data()), n);
+      read_total += n;
+    }
+    if (!in.eof() || read_total != byte_len) {
+      error = "config_sha256 verification failed: truncated read on " +
+              file_path.string();
+      return false;
+    }
+  }
+  out_digest = hasher.HexDigest();
+  return true;
+}
+
+bool VerifyManifestFileDigest(const toml::node* digest_node,
+                              const std::filesystem::path& resolved_path,
+                              std::string_view field,
+                              const std::filesystem::path& manifest_path,
+                              std::string& error) {
+  if (digest_node == nullptr) return true;
+  const auto expected = digest_node->value<std::string>();
+  if (!expected || !IsValidSha256Hex(*expected)) {
+    error = manifest_path.string() + ": invalid " + std::string{field} +
+            " (expected 64 lowercase hex characters)";
+    return false;
+  }
+  std::error_code ec;
+  const auto st = std::filesystem::symlink_status(resolved_path, ec);
+  if (ec || std::filesystem::is_symlink(st) ||
+      !std::filesystem::is_regular_file(st)) {
+    error = manifest_path.string() + ": " + std::string{field} +
+            " target is not a regular file: " + resolved_path.string();
+    return false;
+  }
+  const std::string actual = FileSha256(resolved_path.string());
+  if (actual.empty()) {
+    error = manifest_path.string() + ": cannot hash " + std::string{field} +
+            " file: " + resolved_path.string();
+    return false;
+  }
+  if (actual != *expected) {
+    error = manifest_path.string() + ": " + std::string{field} +
+            " mismatch for " + resolved_path.string() + ": expected " +
+            *expected + ", got " + actual;
+    return false;
+  }
+  return true;
+}
 
 std::optional<std::string> ReadFileContents(const std::filesystem::path& path) {
   std::error_code ec;
@@ -132,7 +288,8 @@ RepoMapping LoadRepoMapping(std::string_view argv0) {
 
 bool LoadBundle(LauncherOptions& options, std::string& error) {
   std::error_code ec;
-  if (options.bundle_dir.empty()) {
+  std::string next_bundle_dir = options.bundle_dir;
+  if (next_bundle_dir.empty()) {
     // A working directory holding no entry of that name is no bundle. One
     // holding an entry that cannot be used (a dangling link, a directory) is
     // refused below for its reason, as under --bundle, rather than read as
@@ -147,24 +304,24 @@ bool LoadBundle(LauncherOptions& options, std::string& error) {
               ec.message() + "; pass --bundle or --config";
       return false;
     }
-    options.bundle_dir = ".";
+    next_bundle_dir = ".";
   }
 
   // status() reports a missing path both as file_type::not_found and in `ec`,
   // so not_found is read before `ec` is taken for an access error.
-  const std::filesystem::path root{options.bundle_dir};
+  const std::filesystem::path root{next_bundle_dir};
   const auto root_status = std::filesystem::status(root, ec);
   if (root_status.type() == std::filesystem::file_type::not_found) {
-    error = "bundle directory does not exist: " + options.bundle_dir;
+    error = "bundle directory does not exist: " + next_bundle_dir;
     return false;
   }
   if (ec) {
-    error = "cannot access bundle directory " + options.bundle_dir + ": " +
+    error = "cannot access bundle directory " + next_bundle_dir + ": " +
             ec.message();
     return false;
   }
   if (!std::filesystem::is_directory(root_status)) {
-    error = "bundle path is not a directory: " + options.bundle_dir;
+    error = "bundle path is not a directory: " + next_bundle_dir;
     return false;
   }
 
@@ -179,7 +336,7 @@ bool LoadBundle(LauncherOptions& options, std::string& error) {
               " is a symlink to a file that does not exist";
     } else {
       error = "not a talOS bundle: no " + std::string{kBundleManifest} +
-              " in " + options.bundle_dir;
+              " in " + next_bundle_dir;
     }
     return false;
   }
@@ -214,16 +371,35 @@ bool LoadBundle(LauncherOptions& options, std::string& error) {
                             resolved_config, error)) {
     return false;
   }
-  if (options.config_path.empty())
-    options.config_path = resolved_config.string();
-  options.bundle_config_sha256 =
-      manifest["config_sha256"].value_or(std::string{});
-  options.bundle_git_revision =
-      manifest["git_revision"].value_or(std::string{});
-  options.bundle_git_dirty = manifest["git_dirty"].value_or(false);
-  options.bundle_talos_git_revision =
+
+  LauncherOptions staged = options;
+  staged.bundle_dir = next_bundle_dir;
+  if (staged.config_path.empty()) {
+    staged.config_path = resolved_config.string();
+  }
+  if (const auto* config_sha_node = manifest.get("config_sha256")) {
+    const auto expected_sha = config_sha_node->value<std::string>();
+    if (!expected_sha || !IsValidSha256Hex(*expected_sha)) {
+      error = manifest_path.string() +
+              ": invalid config_sha256 (expected 64 lowercase hex characters)";
+      return false;
+    }
+    std::string actual_sha;
+    if (!ComputeBundleConfigDirSha256(root / "config", actual_sha, error)) {
+      return false;
+    }
+    if (actual_sha != *expected_sha) {
+      error = manifest_path.string() + ": config_sha256 mismatch: expected " +
+              *expected_sha + ", got " + actual_sha;
+      return false;
+    }
+    staged.bundle_config_sha256 = *expected_sha;
+  }
+  staged.bundle_git_revision = manifest["git_revision"].value_or(std::string{});
+  staged.bundle_git_dirty = manifest["git_dirty"].value_or(false);
+  staged.bundle_talos_git_revision =
       manifest["talos_git_revision"].value_or(std::string{});
-  options.bundle_talos_git_dirty = manifest["talos_git_dirty"].value_or(false);
+  staged.bundle_talos_git_dirty = manifest["talos_git_dirty"].value_or(false);
 
   if (const auto* nodes = manifest["nodes"].as_array()) {
     for (const auto& entry : *nodes) {
@@ -237,15 +413,27 @@ bool LoadBundle(LauncherOptions& options, std::string& error) {
           if (auto label = target.value<std::string>()) keys.push_back(*label);
         }
       }
-      if (const auto binary = (*node)["binary"].value<std::string>()) {
+      const auto* bin_sha_node = node->get("binary_sha256");
+      const auto binary = (*node)["binary"].value<std::string>();
+      if (bin_sha_node != nullptr && !binary) {
+        error = manifest_path.string() + ": node '" + *name +
+                "' sets binary_sha256 without binary";
+        return false;
+      }
+      if (binary) {
         std::filesystem::path resolved;
         if (!ResolveBundleSubpath(root, *binary, "nodes.binary", manifest_path,
                                   resolved, error)) {
           return false;
         }
+        if (!VerifyManifestFileDigest(bin_sha_node, resolved,
+                                      "nodes.binary_sha256", manifest_path,
+                                      error)) {
+          return false;
+        }
         const std::string path = resolved.string();
         for (const auto& key : keys) {
-          options.binary_overrides[key] = path;
+          staged.binary_overrides[key] = path;
         }
       }
     }
@@ -264,30 +452,36 @@ bool LoadBundle(LauncherOptions& options, std::string& error) {
                               resolved_bridge, error)) {
       return false;
     }
+    if (!VerifyManifestFileDigest((*studio).get("bridge_sha256"),
+                                  resolved_bridge, "[studio].bridge_sha256",
+                                  manifest_path, error)) {
+      return false;
+    }
     std::filesystem::path resolved_webroot;
     if (!ResolveBundleSubpath(root, *webroot, "[studio].webroot", manifest_path,
                               resolved_webroot, error)) {
       return false;
     }
     const std::string path = resolved_bridge.string();
-    options.binary_overrides[std::string{kStudioBridgeName}] = path;
+    staged.binary_overrides[std::string{kStudioBridgeName}] = path;
     if (const auto* targets = (*studio)["targets"].as_array()) {
       for (const auto& target : *targets) {
         if (auto label = target.value<std::string>()) {
-          options.binary_overrides[*label] = path;
+          staged.binary_overrides[*label] = path;
         }
       }
     }
-    options.bundle_has_studio = true;
+    staged.bundle_has_studio = true;
     const auto abs_webroot = std::filesystem::absolute(resolved_webroot, ec);
     if (ec) {
       error = "cannot resolve studio webroot " + resolved_webroot.string() +
               ": " + ec.message();
       return false;
     }
-    options.bundle_studio_webroot = abs_webroot.lexically_normal().string();
+    staged.bundle_studio_webroot = abs_webroot.lexically_normal().string();
   }
 
+  options = std::move(staged);
   return true;
 }
 

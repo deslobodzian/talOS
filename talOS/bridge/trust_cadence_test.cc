@@ -1,6 +1,5 @@
 // Command and clock-probe cadence, heartbeat boundaries, and owner-timeout
-// edge cases on HardwareNode through the in-process gateway on synthetic time
-// (docs/TESTING.md §2, §9).
+// edge cases on HardwareNode through the in-process gateway on synthetic time.
 
 #include <gtest/gtest.h>
 

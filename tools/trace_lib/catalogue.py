@@ -28,7 +28,7 @@ TODO_ID = re.compile(r"(?<![\w-])([A-Z][A-Z0-9]*-\d+)\b")
 DATE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 QUARANTINE_DAYS = 14
 
-# Bazel lane -> numeric rank (docs/TESTING.md §9). Lower rank is cheaper.
+# Bazel lane -> numeric rank (REQ-DEV-25). Lower rank is cheaper.
 # `fast` covers unit, component, contract and bounded fuzz; `heavy` covers
 # CPU-bound deterministic component/contract tests; `soak`/`manual` and
 # `unknown` (a test source wired to no test rule) never satisfy a runnable
@@ -314,7 +314,7 @@ def baseline_growth(current, base, renames):
                 failures.append(
                     f"{where} lists {count} unattached tag(s), {was} at the "
                     f"base; the list only shrinks: attach the tag to the "
-                    f"test case it proves (docs/TESTING.md §3)")
+                    f"test case it proves (REQ-DEV-22)")
             continue
         old = renames.get(path)
         if (old is not None and (old, req_id) in base and
@@ -324,7 +324,7 @@ def baseline_growth(current, base, renames):
         failures.append(
             f"{where} is not in the list at the base; the list only "
             f"shrinks: attach the tag to the test case it proves "
-            f"(docs/TESTING.md §3)")
+            f"(REQ-DEV-22)")
     return failures
 
 

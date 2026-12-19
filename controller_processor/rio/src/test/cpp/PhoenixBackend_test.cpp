@@ -34,6 +34,7 @@
 
 #include "PhoenixBackend_test_support.h"
 #include "PhoenixTestSupport.h"
+#include "VoltageDutyCap.h"
 #include "hardware/gateway.h"
 #include "hardware/sim_backend.h"
 
@@ -896,6 +897,35 @@ TEST_P(PhoenixBackendFollower, FollowsMasterAndNeutralizesWithMaster) {
   frc::sim::DriverStationSim::NotifyNewData();
   PumpReads(backend, state, commands);
   EXPECT_NEAR(state.motors[0].voltage, 0.0, 0.5);
+}
+
+// REQ-SAFE-07, REQ-SAFE-09: VoltageDutyCap fails closed (0.0) on non-finite
+// max_voltage or battery_v, or battery_v <= kMinValidBatteryV, and clamps
+// valid ratios into [0.0, 1.0].
+TEST(VoltageDutyCapTest, FailsClosedOnNonFiniteOrLowBatteryAndClampsToUnit) {
+  constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  constexpr double kNominalBatteryV = 12.0;
+
+  EXPECT_DOUBLE_EQ(talos::rio::VoltageDutyCap(kNaN, kNominalBatteryV), 0.0);
+  EXPECT_DOUBLE_EQ(talos::rio::VoltageDutyCap(kInf, kNominalBatteryV), 0.0);
+  EXPECT_DOUBLE_EQ(talos::rio::VoltageDutyCap(-kInf, kNominalBatteryV), 0.0);
+
+  EXPECT_DOUBLE_EQ(talos::rio::VoltageDutyCap(6.0, kNaN), 0.0);
+  EXPECT_DOUBLE_EQ(talos::rio::VoltageDutyCap(6.0, kInf), 0.0);
+  EXPECT_DOUBLE_EQ(talos::rio::VoltageDutyCap(6.0, -kInf), 0.0);
+
+  EXPECT_DOUBLE_EQ(
+      talos::rio::VoltageDutyCap(6.0, talos::rio::kMinValidBatteryV), 0.0);
+  EXPECT_DOUBLE_EQ(talos::rio::VoltageDutyCap(6.0, 0.5), 0.0);
+  EXPECT_DOUBLE_EQ(talos::rio::VoltageDutyCap(6.0, 0.0), 0.0);
+  EXPECT_DOUBLE_EQ(talos::rio::VoltageDutyCap(6.0, -12.0), 0.0);
+
+  EXPECT_DOUBLE_EQ(talos::rio::VoltageDutyCap(-2.0, kNominalBatteryV), 0.0);
+  EXPECT_DOUBLE_EQ(talos::rio::VoltageDutyCap(0.0, kNominalBatteryV), 0.0);
+  EXPECT_DOUBLE_EQ(talos::rio::VoltageDutyCap(6.0, kNominalBatteryV), 0.5);
+  EXPECT_DOUBLE_EQ(talos::rio::VoltageDutyCap(12.0, kNominalBatteryV), 1.0);
+  EXPECT_DOUBLE_EQ(talos::rio::VoltageDutyCap(16.0, kNominalBatteryV), 1.0);
 }
 
 INSTANTIATE_TEST_SUITE_P(Direction, PhoenixBackendFollower, ::testing::Bool());

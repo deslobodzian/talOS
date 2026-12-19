@@ -1,4 +1,4 @@
-"""Literal assertion tautology & bare unittest assert lint (docs/TESTING.md §4).
+"""Literal assertion tautology & bare unittest assert lint (REQ-DEV-27).
 
 Refuses literal tautologies across C/C++ (`EXPECT_TRUE(true)`,
 `ASSERT_FALSE(false)`, `EXPECT_EQ(lit, lit)`) and Python (`assert True`,

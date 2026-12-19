@@ -53,7 +53,7 @@ void AddDiagnostic(std::vector<Diagnostic>& out, Severity severity,
 }
 
 // Why `node` may not write `source`, a topic of the `hw` namespace, or nullopt
-// (RULES.md 2).
+// (REQ-SAFE-27).
 std::optional<std::string> HardwareWriterProblem(const NodeShape& node,
                                                  const SourceShape& source) {
   const std::string writer = "is written by " + QuotedName(node);
@@ -570,7 +570,7 @@ void CheckHardwareRequestTargets(const std::vector<NodeShape>& nodes,
           "drives its outputs without a live target: its constructor called "
           "AllowUntargetedOutputs, so the devices flush gates them on "
           "robot_enabled alone, and no Driver Station mode, mode generation "
-          "or operator arming reaches them (RULES.md 1); for a test or bench "
+          "or operator arming reaches them (REQ-SAFE-42); for a test or bench "
           "fixture only" +
           DescribedAs(node);
       if (require_target_coverage) {
@@ -591,7 +591,7 @@ void CheckHardwareRequestTargets(const std::vector<NodeShape>& nodes,
           out, Severity::WARNING, RosterName(node),
           "writes " + request->name +
               " but reads no target lane of its own and does not opt out, so "
-              "the devices flush keeps every output neutral (RULES.md 1); "
+              "the devices flush keeps every output neutral (REQ-SAFE-01); "
               "set each output from the target its talos::Target's get() "
               "returns" +
               DescribedAs(node));

@@ -13,7 +13,7 @@ talos_bundle(
     config = "//bench/main_processor/configuration:robot_bench.toml",
     config_files = CONFIG_FILES,
     nodes = ["//talOS/bridge:hardware_node"] + NODES,
-    # Studio for `run.sh --start-studio-bridge` (docs/DEPLOYMENT.md).
+    # Studio for `run.sh --start-studio-bridge`.
     studio_bridge = "//studio/bridge:studio_bridge",
     studio_webroot = "//studio:web_dist",
 )
@@ -46,11 +46,6 @@ talos_graph_test(
     config = "//bench/main_processor/bundle_testdata:robot.toml",
     data = RELOCATION_CONFIG_FILES,
     nodes = RELOCATION_NODES,
-    # Launches Python nodes; ctypes cannot load sanitizer runtimes in Python.
-    tags = [
-        "no_asan",
-        "no_tsan",
-    ],
 )
 
 # bundle_test only: prints the launcher's stop timeout in seconds.
@@ -126,12 +121,9 @@ py_test(
         ":bundle_test_stop_timeout",
     ],
     legacy_create_init = False,
-    # Launches Python nodes; ctypes cannot load sanitizer runtimes in Python.
     tags = [
         "cpu:7",
         "integration",
-        "no_asan",
-        "no_tsan",
     ],
     deps = [
         ":bundle_test_support",
@@ -141,21 +133,17 @@ py_test(
 )
 
 # Over 5 s: real install of relocation_bundle, paying deploy.sh's warm-up and
-# graph check (on macOS, 59 native libraries' first exec/load,
-# docs/DEPLOYMENT.md "Warm-up"), plus native-wheel and staged-lib/ load
-# checks; integration lane.
+# graph check (on macOS, 59 native libraries' first exec/load during deploy
+# warm-up), plus native-wheel and staged-lib/ load checks; integration lane.
 py_test(
     name = "relocation_bundle_test",
     size = "small",
     srcs = ["relocation_bundle_test.py"],
     data = [":relocation_bundle"],
     legacy_create_init = False,
-    # Launches Python nodes; ctypes cannot load sanitizer runtimes in Python.
     tags = [
         "cpu:7",
         "integration",
-        "no_asan",
-        "no_tsan",
     ],
     deps = [":bundle_test_support"],
 )
@@ -169,12 +157,9 @@ py_test(
     srcs = ["install_check_test.py"],
     data = [":bench_bundle"],
     legacy_create_init = False,
-    # Launches Python nodes; ctypes cannot load sanitizer runtimes in Python.
     tags = [
         "cpu:7",
         "integration",
-        "no_asan",
-        "no_tsan",
     ],
     deps = [
         ":bundle_test_support",
@@ -206,8 +191,8 @@ py_test(
 # REQ-RT-07: update() callback entry-to-exit p99 wall-clock benchmark for
 # representative C++ bench, framework, and mechanism nodes (motor,
 # swerve_module, teleop, telemetry, and a composite PositionMechanism +
-# VelocityMechanism + RollerWithSensor node) against docs/METHODOLOGY.md §10's
-# 10% period budget, with StallMeter host qualification (docs/TESTING.md §6.7).
+# VelocityMechanism + RollerWithSensor node) against the 10% period budget,
+# with StallMeter host qualification (REQ-RT-07).
 cc_test(
     name = "update_p99_perf_test",
     size = "small",

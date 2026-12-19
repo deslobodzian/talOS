@@ -1,5 +1,5 @@
 # Robot repository CI: runs Bazel tests and talOS's commissioning check
-# (RULES.md 4, REQ-DEV-33) on every push to main and every pull request.
+# (AGENTS.md#hard-boundaries, REQ-DEV-33) on every push to main and every pull request.
 # Assumes talOS is pinned as the `talos/` git submodule (README.md).
 name: CI
 
@@ -31,7 +31,7 @@ jobs:
           fetch-depth: 0
           submodules: recursive
 
-      - name: Check commissioning trailers (RULES.md 4)
+      - name: Check commissioning trailers (REQ-DEV-33)
         env:
           EVENT: ${{ github.event_name }}
           BEFORE: ${{ github.event.before }}

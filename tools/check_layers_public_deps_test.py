@@ -211,7 +211,7 @@ def run_public_library_deps(node_build=NODE_BUILD,
 
 
 class PublicLibraryDepsTest(unittest.TestCase):
-    # REQ-SAFE-27: ARCHITECTURE.md "Allowed dependencies": the privileged
+    # REQ-SAFE-27 (layer isolation): the privileged
     # dependencies of //talOS/node:node and //talOS/devices:devices stay in
     # implementation_deps, whose headers no robot node's compile receives.
     def test_a_privileged_dep_moved_to_deps_fails_naming_both(self):
@@ -268,7 +268,7 @@ class PublicLibraryDepsTest(unittest.TestCase):
                 self.assertGreaterEqual(failures, 1, out)
                 self.assertIn("fail closed", out)
 
-    # REQ-SAFE-27 (RULES.md 2): a `deps` edge hands on every header its
+    # REQ-SAFE-27: a `deps` edge hands on every header its
     # target's own `deps` reach, so a privileged target behind an alias, an
     # alias chain or a public wrapper library in node's or devices' deps
     # reaches every robot node just as a direct one does.
@@ -370,7 +370,7 @@ class PublicLibraryDepsTest(unittest.TestCase):
                 self.assertIn(said, out)
                 self.assertIn("fail closed", out)
 
-    # REQ-SAFE-27 (RULES.md 2): every talOS library robot code may depend
+    # REQ-SAFE-27: every talOS library robot code may depend
     # on hands its `deps`' headers on, not only node's and devices'; a
     # privileged target is visible to every talOS package, so any of them
     # could wrap one.
@@ -586,7 +586,7 @@ class PublicLibraryDepsTest(unittest.TestCase):
         self.assertIn("//talOS/devices:devices is not among the libraries",
                       out)
 
-    # REQ-SAFE-27 (RULES.md 2): ways to hand robot code a privileged
+    # REQ-SAFE-27: ways to hand robot code a privileged
     # target's headers. A `deps` edge (an alias, a header-less re-export),
     # and a file label with no `deps` edge at all: a filegroup, an exported
     # file or a genrule's copy in a public library's hdrs or textual_hdrs,

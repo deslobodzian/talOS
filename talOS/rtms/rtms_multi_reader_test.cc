@@ -7,8 +7,7 @@
 // and exact publish timestamps once that reader drains. (ring_handoff_test
 // covers OVERWRITE_OLDEST without wraps on one mapping; ring_lap_test covers
 // slot reuse on one mapping for ThreadSanitizer.)
-// 5 s steady_clock deadlines only bound a hang (docs/TESTING.md §6.3): the
-// integration lane (docs/TESTING.md §2).
+// 5 s steady_clock deadlines only bound a hang (integration lane).
 
 #include <gtest/gtest.h>
 

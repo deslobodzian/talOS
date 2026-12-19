@@ -1,6 +1,6 @@
 // StallMeter against a real stall of the whole process: integration tier
 // (a child process and signals), apart from host_qualification_test's unit
-// cases so they stay in the fast lane (docs/TESTING.md §2, §9).
+// cases so they stay in the fast lane.
 
 #include <gtest/gtest.h>
 #include <sys/types.h>

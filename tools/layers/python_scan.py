@@ -3,7 +3,7 @@
 Reads public `talos` module metadata (`talos_python_api`, `c_abi_symbols`,
 `talos_private_names`), resolves unmutated literal string-tuple loop bindings
 (`_literal_string_tuple_names`), scans robot Python files for private `talos`
-reaches, C ABI bypasses, and RULES.md 1/8 safety violations (`scan_python_text`),
+reaches, C ABI bypasses, and AGENTS.md safety violations (`scan_python_text`),
 and orchestrates `run_python_checks`.
 """
 
@@ -22,7 +22,7 @@ from .python_objects import scan_python_objects
 
 
 # Robot Python reaches talOS only through the public `talos` API
-# (ARCHITECTURE.md "Allowed dependencies"; RULES.md 2 and 7). Where that
+# (allowed dependencies and layer isolation; AGENTS.md / REQ-CONTRACT-15). Where that
 # API is read from, and the C ABI header whose entry points robot code
 # never names.
 TALOS_PYTHON_PACKAGE = "talOS/python/talos/"
@@ -242,7 +242,7 @@ def _scan_python_objects(path, tree, bound, talos_names=None,
 
 def scan_python_text(path, text, api, symbols=frozenset(), talos_names=None,
                      *, exempt_cli=None):
-    """RULES.md 1, 2, 7, and 8 violations in a robot Python file: a reach past
+    """Safety and layer-isolation violations in a robot Python file: a reach past
     the public `talos` API into a private name (a leading underscore, or a
     module's C ABI binding, `api` from talos_python_api; None: the leading
     underscore rule alone) or around it to the C ABI (`symbols`), into
@@ -452,8 +452,8 @@ def run_python_checks(files, read, out=sys.stdout, is_symlink=None,
                       exempt_cli_files=None):
     """Scans every tracked `.py` file in the robot trees the C++ scan reads
     (_is_in_scanned_tree; their tests included, which have talos.testing
-    and talos.parity) for a reach past the public `talos` API (RULES.md 2
-    and 7) and for RULES.md 1 & 8 safety bypasses in non-test, non-CLI
+    and talos.parity) for a reach past the public `talos` API (AGENTS.md /
+    REQ-CONTRACT-15) and for AGENTS.md safety bypasses in non-test, non-CLI
     files. A robot package named `talos` (a vendored copy that
     would shadow it) is refused. Symlinks are the C++ scan's to report.
     `talos_files`/`talos_read`, when given, provide the talOS repository's
@@ -481,7 +481,7 @@ def run_python_checks(files, read, out=sys.stdout, is_symlink=None,
         if "talos" in parts[:-1] or parts[-1] == "talos.py":
             failures += 1
             print(f"VIOLATION {path}: a robot module named `talos` shadows "
-                  f"the framework's (RULES.md 7 / REQ-CONTRACT-15)",
+                  f"the framework's (AGENTS.md / REQ-CONTRACT-15)",
                   file=out)
         try:
             text = read(path)
@@ -494,7 +494,7 @@ def run_python_checks(files, read, out=sys.stdout, is_symlink=None,
                 path, text, api, symbols, talos_names,
                 exempt_cli=(path in exempt_cli_files)):
             failures += 1
-            rule = violation.rule or "RULES.md 2 / REQ-CONTRACT-15"
+            rule = violation.rule or "AGENTS.md / REQ-CONTRACT-15"
             print(f"VIOLATION {violation.path}:{violation.line}: "
                   f"{violation.detail} ({rule})", file=out)
     if not failures:

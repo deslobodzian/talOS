@@ -2,11 +2,15 @@
 #
 # Verifies Lean 4 formal proofs under proofs/ (completely outside Bazel):
 #   1. Builds all default Lake targets (`lake build`).
-#   2. Rejects any `sorry`, `sorryAx`, `admit`, or custom `axiom` token in
-#      non-comment, non-string Lean code across proofs/**/*.lean.
+#   2. Rejects any `sorry`, `sorryAx`, `admit`, `axiom`, `native_decide`,
+#      `@[implemented_by`, or `unsafe` token in non-comment, non-string Lean
+#      code across proofs/**/*.lean.
 #   3. Verifies every cited `REQ-<AREA>-<NUM>` tag in proofs/**/*.lean exists
 #      in docs/REQUIREMENTS.md's Catalogue table.
-#   4. Runs differential C++20-vs-Lean conformance (`proofs/diff_check.py`)
+#   4. Audits `#print axioms` via `lake env lean` on every exported safety
+#      theorem in `TalosProofs`, rejecting any axiom outside
+#      `{propext, Classical.choice, Quot.sound}`.
+#   5. Runs differential C++20-vs-Lean conformance (`proofs/diff_check.py`)
 #      when present, unless `--skip-diff` is passed.
 #
 # Usage:
@@ -74,7 +78,10 @@ repo_root = sys.argv[2]
 req_path = os.path.join(repo_root, "docs", "REQUIREMENTS.md")
 
 REQ_RE = re.compile(r"\bREQ-[A-Z]+-[0-9]+\b")
-FORBIDDEN_RE = re.compile(r"(?<!\.)\b(sorry|sorryAx|admit|axiom)\b")
+FORBIDDEN_RE = re.compile(
+    r"(?<!\.)\b(sorry|sorryAx|admit|axiom|native_decide|unsafe)\b"
+)
+IMPLEMENTED_BY_RE = re.compile(r"@\s*\[[^\]]*\bimplemented_by\b")
 CELL_BOUNDARY = re.compile(r"(?<!\\)\|")
 OPEN_FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
 CLOSE_FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})[ \t]*$")
@@ -237,6 +244,10 @@ for full_path in lean_files:
             findings.append(
                 f"{rel_path}:{lineno}: forbidden Lean token `{match.group(1)}` in proof code"
             )
+        if IMPLEMENTED_BY_RE.search(line):
+            findings.append(
+                f"{rel_path}:{lineno}: forbidden Lean attribute `@[implemented_by]` in proof code"
+            )
 
     for lineno, line in enumerate(raw.splitlines(), 1):
         for match in REQ_RE.finditer(line):
@@ -256,8 +267,178 @@ if findings:
 
 print(
     f"check_proofs: static scan ok ({len(lean_files)} Lean file(s), "
-    f"0 sorry/admit/axiom, {len(cited_reqs)} requirement ID(s) verified)"
+    f"0 forbidden tokens, {len(cited_reqs)} requirement ID(s) verified)"
 )
+PY
+
+echo "==> Verifying exported theorem axioms via lake env lean (#print axioms)"
+python3 - "${PROOFS_DIR}" <<'PY'
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+proofs_dir = sys.argv[1]
+talos_proofs_dir = os.path.join(proofs_dir, "TalosProofs")
+ALLOWED_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
+
+# Reuse comment/string stripping logic so comments never confuse theorem scan.
+def strip_lean(text):
+    out = []
+    n = len(text)
+    i = 0
+    block_depth = 0
+    in_line = False
+    in_str = False
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if in_line:
+            if ch == "\n":
+                in_line = False
+                out.append("\n")
+            else:
+                out.append(" ")
+            i += 1
+            continue
+        if block_depth > 0:
+            if ch == "/" and nxt == "-":
+                block_depth += 1
+                out.append("  ")
+                i += 2
+                continue
+            if ch == "-" and nxt == "/":
+                block_depth -= 1
+                out.append("  ")
+                i += 2
+                continue
+            out.append("\n" if ch == "\n" else " ")
+            i += 1
+            continue
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                out.append(" ")
+                out.append("\n" if nxt == "\n" else " ")
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+                out.append(" ")
+                i += 1
+                continue
+            out.append("\n" if ch == "\n" else " ")
+            i += 1
+            continue
+        if ch == "-" and nxt == "-":
+            in_line = True
+            out.append("  ")
+            i += 2
+            continue
+        if ch == "/" and nxt == "-":
+            block_depth = 1
+            out.append("  ")
+            i += 2
+            continue
+        if ch == "'" and i + 2 < n and text[i + 1] == '"' and text[i + 2] == "'":
+            out.append("   ")
+            i += 3
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(" ")
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+theorems = []
+for dirpath, dirnames, filenames in os.walk(talos_proofs_dir):
+    dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+    for name in sorted(filenames):
+        if not name.endswith(".lean"):
+            continue
+        path = os.path.join(dirpath, name)
+        with open(path, encoding="utf-8") as f:
+            stripped = strip_lean(f.read())
+        ns_stack = []
+        for line in stripped.splitlines():
+            ns_m = re.match(r"^\s*namespace\s+([A-Za-z0-9_.]+)\s*$", line)
+            if ns_m:
+                ns_stack.append(ns_m.group(1))
+                continue
+            end_m = re.match(r"^\s*end(?:\s+([A-Za-z0-9_.]+))?\s*$", line)
+            if end_m and ns_stack:
+                if end_m.group(1) is None or end_m.group(1) == ns_stack[-1]:
+                    ns_stack.pop()
+                continue
+            thm_m = re.match(r"^\s*(?:@\[[^\]]*\]\s*)*theorem\s+([A-Za-z0-9_'.]+)", line)
+            if thm_m:
+                full_name = ".".join([*ns_stack, thm_m.group(1)])
+                theorems.append(full_name)
+
+if not theorems:
+    print("check_proofs: no theorems discovered for #print axioms audit", file=sys.stderr)
+    sys.exit(1)
+
+snippet = "import TalosProofs\n\n" + "\n".join(f"#print axioms {t}" for t in theorems) + "\n"
+with tempfile.NamedTemporaryFile(
+    mode="w", suffix=".lean", dir=proofs_dir, prefix=".axiom_audit_", delete=False, encoding="utf-8"
+) as tmp:
+    tmp.write(snippet)
+    tmp_path = tmp.name
+
+try:
+    proc = subprocess.run(
+        ["lake", "env", "lean", tmp_path],
+        cwd=proofs_dir,
+        text=True,
+        capture_output=True,
+    )
+finally:
+    try:
+        os.unlink(tmp_path)
+    except OSError:
+        pass
+
+if proc.returncode != 0:
+    print(proc.stdout, file=sys.stderr)
+    print(proc.stderr, file=sys.stderr)
+    print("check_proofs: `lake env lean` axiom audit failed", file=sys.stderr)
+    sys.exit(proc.returncode)
+
+combined = proc.stdout + "\n" + proc.stderr
+parsed = {}
+for m in re.finditer(
+    r"'([^']+)'\s+(does not depend on any axioms|depends on axioms:\s*\[([^\]]+)\])",
+    combined,
+):
+    thm_name = m.group(1)
+    if m.group(2).startswith("does not depend"):
+        parsed[thm_name] = []
+    else:
+        axioms = [a.strip() for a in m.group(3).split(",") if a.strip()]
+        parsed[thm_name] = axioms
+
+missing = [t for t in theorems if t not in parsed]
+if missing:
+    print(f"check_proofs: missing #print axioms output for: {missing}", file=sys.stderr)
+    print(combined, file=sys.stderr)
+    sys.exit(1)
+
+bad = []
+for t in theorems:
+    extra = [ax for ax in parsed[t] if ax not in ALLOWED_AXIOMS]
+    if extra:
+        bad.append((t, extra))
+
+if bad:
+    for t, extra in bad:
+        print(f"check_proofs: theorem `{t}` uses disallowed axiom(s): {extra}", file=sys.stderr)
+    sys.exit(1)
+
+print(f"check_proofs: axiom audit ok ({len(theorems)} theorem(s), only standard axioms)")
 PY
 
 if [[ "${skip_diff}" -eq 1 ]]; then

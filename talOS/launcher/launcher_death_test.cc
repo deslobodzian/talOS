@@ -20,8 +20,8 @@
 // wakeup or a system call, so on a quiet host the whole takes milliseconds
 // (the measured value is printed). REQ-SAFE-30 states no latency, and an
 // orphan cannot command a motor past the RoboRIO's own command timeout
-// anyway, so the deadline here is kHangMs, which only bounds a hang
-// (docs/TESTING.md §6.3): a missing or polite guardian leaves a member alive
+// anyway, so the deadline here is kHangMs, which only bounds a hang:
+// a missing or polite guardian leaves a member alive
 // forever, which it catches.
 //
 // Exits are watched by an identity the pid cannot be reused under (a pidfd

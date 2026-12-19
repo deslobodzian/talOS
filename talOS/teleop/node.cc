@@ -622,8 +622,10 @@ void Teleop::update() {
           b.toggled = false;
         }
       }
-      sub.commanding = false;
-      TargetAccess::lane_release(s.node, sub.lane_index);
+      if (sub.commanding) {
+        TargetAccess::lane_release(s.node, sub.lane_index);
+        sub.commanding = false;
+      }
     }
   }
 }

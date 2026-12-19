@@ -1,6 +1,6 @@
 """Unit tests for tools/check_commissioning.py on a scratch git repository.
 
-Under RULES.md 4, an agent's commit that sets or changes `commissioned`,
+Under AGENTS.md#hard-boundaries (REQ-DEV-33), an agent's commit that sets or changes `commissioned`,
 changes a CAN id or bus (including via table header swaps, multiline/inline
 tables, or unicode-escaped keys), re-points `include` or subsystem config
 paths/defaults, or introduces unparseable TOML in a robot config fails; the
@@ -278,7 +278,7 @@ class CheckCommissioningTest(ScratchRepository):
             f"{root}/subsystems/motor.toml": MOTOR.replace("= 1", "= 7"),
         })
 
-    # REQ-DEV-33, RULES.md 4
+    # REQ-DEV-33
     def test_robot_config_commissioning_or_can_id_change_fails(self):
         self.edit_configs(BENCH_DIR)
         self.commit("bench: tidy the config")
@@ -297,7 +297,7 @@ class CheckCommissioningTest(ScratchRepository):
         self.assert_single_finding(
             "removes commissioned = false at robot.commissioned")
 
-    # REQ-DEV-33, RULES.md 4
+    # REQ-DEV-33
     def test_trailer_covers_only_its_own_commit(self):
         self.edit_configs(BENCH_DIR)
         self.commit("bench: commission at the robot",
@@ -308,7 +308,7 @@ class CheckCommissioningTest(ScratchRepository):
         self.assert_single_finding(
             "changes a CAN id: motors.drive.can_id from 7 to 8")
 
-    # REQ-DEV-33, RULES.md 4: every spelling the TOML parser accepts is seen.
+    # REQ-DEV-33: every spelling the TOML parser accepts is seen.
     def test_dotted_inline_quoted_and_commented_keys_fail(self):
         cases = (
             ("robot.commissioned = true", "sets commissioned = true"),
@@ -333,7 +333,7 @@ class CheckCommissioningTest(ScratchRepository):
                 self.put_and_commit(EXTRA_TOML, f"{line}\n", "bench: respell")
                 self.assertIn(expected, "\n".join(evaluator.check(self.base)))
 
-    # REQ-DEV-33, RULES.md 4: moving a device to another CAN bus changes its
+    # REQ-DEV-33: moving a device to another CAN bus changes its
     # physical address without touching can_id, including adding/removing bus.
     def test_can_bus_add_change_remove_and_merge_fail(self):
         for label, content, expected in (
@@ -356,7 +356,7 @@ class CheckCommissioningTest(ScratchRepository):
         self.assertEqual(evaluator.check(before), [
             f'{merge} {MOTOR_TOML}: sets a CAN bus: motors.drive.bus = "canivore"'])
 
-    # REQ-DEV-33, RULES.md 4: TOML basic-string unicode escapes in double-quoted
+    # REQ-DEV-33: TOML basic-string unicode escapes in double-quoted
     # keys decode before key matching, both when added and when removed.
     def test_unicode_escaped_quoted_keys_fail(self):
         cases = (
@@ -391,7 +391,7 @@ class CheckCommissioningTest(ScratchRepository):
                 self.put_and_commit(EXTRA_TOML, "ok = 1\n", "bench: remove escaped key")
                 self.assertIn(expected, "\n".join(evaluator.check(before)))
 
-    # REQ-DEV-33, RULES.md 4: single-quoted literal keys do not process TOML
+    # REQ-DEV-33: single-quoted literal keys do not process TOML
     # escapes and escaped backslashes stay literal (valid TOML, unrelated keys).
     def test_literal_single_quoted_escapes_pass(self):
         self.put(
@@ -406,7 +406,7 @@ class CheckCommissioningTest(ScratchRepository):
         self.commit("bench: literal escapes")
         self.assertEqual(evaluator.check(self.base), [])
 
-    # REQ-DEV-33, RULES.md 4: a comment, string value or unrelated key naming
+    # REQ-DEV-33: a comment, string value or unrelated key naming
     # a guarded word is not a guarded key.
     def test_comment_string_and_unrelated_keys_pass(self):
         self.put(ROBOT_TOML,
@@ -419,14 +419,14 @@ class CheckCommissioningTest(ScratchRepository):
         self.commit("bench: comment and unrelated keys")
         self.assertEqual(evaluator.check(self.base), [])
 
-    # REQ-DEV-33, RULES.md 4: the developer's git configuration changes nothing.
+    # REQ-DEV-33: the developer's git configuration changes nothing.
     def test_no_prefix_diff_config_still_fails(self):
         self.git("config", "diff.noprefix", "true")
         self.edit_configs(BENCH_DIR)
         self.commit("bench: tidy the config")
         self.assertEqual(len(evaluator.check(self.base)), 2)
 
-    # REQ-DEV-33, RULES.md 4: git quotes a path with a non-ASCII byte and
+    # REQ-DEV-33: git quotes a path with a non-ASCII byte and
     # tab-terminates one with a space; neither hides the config.
     def test_config_path_git_quotes_or_tab_terminates_fails(self):
         for root in ("bench/main_processor/configuración", "bench/robot two"):
@@ -436,7 +436,7 @@ class CheckCommissioningTest(ScratchRepository):
                 self.put_and_commit(f"{root}/motor.toml", MOTOR.replace("= 1", "= 7"), "bench: renumber")
                 self.assert_single_finding(f" {root}/motor.toml: ", before)
 
-    # REQ-DEV-33, RULES.md 4: a gitattributes `-diff` (binary) mark, which
+    # REQ-DEV-33: a gitattributes `-diff` (binary) mark, which
     # the same commit can add, does not hide a changed line.
     def test_config_marked_binary_still_fails(self):
         self.put(".gitattributes", "*.toml -diff\n")
@@ -462,7 +462,7 @@ class CheckCommissioningTest(ScratchRepository):
         self.commit("merge side")
         return side
 
-    # REQ-DEV-33, RULES.md 4: a CAN id written while resolving a merge, in
+    # REQ-DEV-33: a CAN id written while resolving a merge, in
     # neither parent, is the merge's own change.
     def test_can_id_added_by_a_merge_resolution_fails(self):
         self.branch_and_merge(
@@ -473,7 +473,7 @@ class CheckCommissioningTest(ScratchRepository):
             f"{merge} {MOTOR_TOML}: changes a CAN id: motors.drive.can_id from "
             "1 to 9"])
 
-    # REQ-DEV-33, RULES.md 4: a clean merge repeats no finding; the merged
+    # REQ-DEV-33: a clean merge repeats no finding; the merged
     # branch's own commit is what is checked.
     def test_clean_merge_reports_only_the_branch_commit(self):
         side = self.branch_and_merge(lambda: self.edit_configs(BENCH_DIR))
@@ -505,7 +505,7 @@ class CheckCommissioningTest(ScratchRepository):
         self.commit("merge")
         return person, self.head()[:12]
 
-    # REQ-DEV-33, RULES.md 4: a merge that takes a branch's stale copy of a
+    # REQ-DEV-33: a merge that takes a branch's stale copy of a
     # config reverts a person's CAN id; the revert is the merge's change.
     def test_merge_reverting_a_commissioned_can_id_fails(self):
         for main_into_branch in (False, True):
@@ -516,7 +516,7 @@ class CheckCommissioningTest(ScratchRepository):
                     f"{merge} {MOTOR_TOML}: changes a CAN id: motors.drive.can_id "
                     "from 5 to 1"])
 
-    # REQ-DEV-33, RULES.md 4: a `-merge` attribute committed on the branch
+    # REQ-DEV-33: a `-merge` attribute committed on the branch
     # (a .gitattributes, which nothing else checks) does not hide a reverted id.
     def test_merge_attribute_does_not_hide_a_reverted_can_id(self):
         here = self.current_branch()
@@ -537,7 +537,7 @@ class CheckCommissioningTest(ScratchRepository):
         self.assertIn("changes a CAN id: motors.drive.can_id from 5 to 1",
                       "\n".join(evaluator.check(person)))
 
-    # REQ-DEV-33, RULES.md 4: resolving a merge conflict where both parents
+    # REQ-DEV-33: resolving a merge conflict where both parents
     # changed the same CAN id requires human commissioning sign-off.
     def test_merge_conflict_on_can_id_fails(self):
         here = self.current_branch()
@@ -550,7 +550,7 @@ class CheckCommissioningTest(ScratchRepository):
         self.put_and_commit(MOTOR_TOML, MOTOR.replace("= 1", "= 5"), "merge picking main")
         self.assert_single_finding("resolves a merge conflict on a CAN id", person)
 
-    # REQ-DEV-33, RULES.md 4: .git/info/attributes applies whatever the
+    # REQ-DEV-33: .git/info/attributes applies whatever the
     # attribute source, so a rule there fails the check closed.
     def test_local_info_attributes_fail_closed(self):
         self.put(".git/info/attributes", "# a comment is fine\n*.toml -merge\n")
@@ -558,7 +558,7 @@ class CheckCommissioningTest(ScratchRepository):
             self.assertEqual(check_commissioning.main(["--base", self.base]), 2)
         self.assertIn("info/attributes sets attributes", err.getvalue())
 
-    # REQ-DEV-33, RULES.md 4: a git without --attr-source fails closed.
+    # REQ-DEV-33: a git without --attr-source fails closed.
     def test_merge_under_a_git_without_remerge_diff_fails_closed(self):
         self.branch_and_merge(
             lambda: self.put(f"{BENCH_DIR}/side.toml", "b = 2\n"))
@@ -573,7 +573,7 @@ class CheckCommissioningTest(ScratchRepository):
             self.assertEqual(check_commissioning.main(["--base", self.base]), 2)
         self.assertIn("needs git 2.40 or later", err.getvalue())
 
-    # REQ-DEV-33, RULES.md 4: git cannot re-merge an octopus merge, so one
+    # REQ-DEV-33: git cannot re-merge an octopus merge, so one
     # that changes a robot config is reported rather than skipped.
     def test_octopus_merge_changing_a_config_fails(self):
         here = self.current_branch()
@@ -613,7 +613,7 @@ class CheckCommissioningTest(ScratchRepository):
         self.git("merge", "-q", "--no-ff", "-m", "merge b", "b")
         return self.head()[:12]
 
-    # REQ-DEV-33, RULES.md 4: a criss-cross merge (two merge bases) is
+    # REQ-DEV-33: a criss-cross merge (two merge bases) is
     # compared with every parent, so a guarded key it takes from one side
     # where the sides differ is the merge's own change, whichever side.
     def test_criss_cross_merge_differing_from_a_parent_fails(self):
@@ -640,7 +640,7 @@ class CheckCommissioningTest(ScratchRepository):
                 want = [] if expected is None else [f"{merge} {expected}"]
                 self.assertEqual(evaluator.check(self.base), want)
 
-    # REQ-DEV-33, RULES.md 4: an unrelated-history merge (no merge base) is
+    # REQ-DEV-33: an unrelated-history merge (no merge base) is
     # compared with every parent, so the configs it brings in are its own.
     def test_unrelated_history_merge_bringing_in_a_config_fails(self):
         here = self.current_branch()
@@ -672,7 +672,7 @@ class CheckCommissioningTest(ScratchRepository):
                 want = [] if expected is None else [f"{merge} {expected}"]
                 self.assertEqual(evaluator.check(self.base), want)
 
-    # REQ-DEV-33, RULES.md 4: parents of a two-parent merge that changed a
+    # REQ-DEV-33: parents of a two-parent merge that changed a
     # CAN id to the same value did not change it differently, so the merge
     # adds nothing; each parent's own commit is what is checked.
     def test_merge_of_the_same_can_id_change_reports_only_the_parents(self):
@@ -688,13 +688,13 @@ class CheckCommissioningTest(ScratchRepository):
         self.assertEqual(sorted(line.split()[0] for line in found),
                          sorted([side, main]), found)
 
-    # REQ-DEV-33, RULES.md 4: examples carry placeholder ids.
+    # REQ-DEV-33: examples carry placeholder ids.
     def test_example_config_passes(self):
         self.edit_configs("examples/robot")
         self.commit("examples: renumber the placeholder")
         self.assertEqual(evaluator.check(self.base), [])
 
-    # REQ-DEV-33, RULES.md 4: multiline strings inside inline tables cannot
+    # REQ-DEV-33: multiline strings inside inline tables cannot
     # hide bus or can_id additions or later edits.
     def test_multiline_string_in_inline_table_hiding_can_id_and_bus_fails(self):
         body = (
@@ -717,7 +717,7 @@ class CheckCommissioningTest(ScratchRepository):
         self.assertIn("subsystems.a.motors.lead.can_id",
                       "\n".join(evaluator.check(before)))
 
-    # REQ-DEV-33, RULES.md 4: single-line triple-quoted strings inside inline
+    # REQ-DEV-33: single-line triple-quoted strings inside inline
     # tables cannot hide bus or can_id keys.
     def test_single_line_triple_quoted_strings_in_inline_table_fail(self):
         for line in (
@@ -732,7 +732,7 @@ class CheckCommissioningTest(ScratchRepository):
                 self.assertIn("motors.lead.bus", text)
                 self.assertIn("motors.lead.can_id", text)
 
-    # REQ-DEV-33, RULES.md 4: changing include or subsystem config pointers
+    # REQ-DEV-33: changing include or subsystem config pointers
     # re-points device configs and must fail; unrelated [teleop.defaults] passes.
     def test_changing_include_or_subsystem_paths_fails(self):
         base_manifest = (
@@ -786,7 +786,7 @@ class CheckCommissioningTest(ScratchRepository):
             "bench: add teleop defaults")
         self.assertEqual(evaluator.check(seeded), [])
 
-    # REQ-DEV-33, RULES.md 4: once a person's commit points a config at a
+    # REQ-DEV-33: once a person's commit points a config at a
     # file without the .toml suffix, editing a CAN id, `commissioned`, or
     # making it unparseable still fails.
     def test_pointed_at_file_of_any_extension_is_guarded(self):
@@ -819,7 +819,7 @@ class CheckCommissioningTest(ScratchRepository):
                 self.commit(f"bench: edit {label}")
                 self.assert_single_finding(expected, seeded)
 
-    # REQ-DEV-33, RULES.md 4: a file under an exempt directory that a robot
+    # REQ-DEV-33: a file under an exempt directory that a robot
     # config points at, directly, through another reached file or through a
     # symlink, is guarded; re-pointing a symlink on the way fails too.
     def test_exempt_file_a_robot_config_points_at_is_guarded(self):
@@ -879,7 +879,7 @@ class CheckCommissioningTest(ScratchRepository):
                               text)
                 self.assertIn(f"{motor}: changes a CAN id", text)
 
-    # REQ-DEV-33, RULES.md 4: a config the launcher opens through a symlink
+    # REQ-DEV-33: a config the launcher opens through a symlink
     # is the file it leads to: editing that target still fails.
     def test_file_a_symlinked_config_leads_to_is_guarded(self):
         cases = (
@@ -917,7 +917,7 @@ class CheckCommissioningTest(ScratchRepository):
         self.commit("bench: notes")
         self.assertEqual(evaluator.check(self.base), [])
 
-    # REQ-DEV-33, RULES.md 4: swapping two device table headers remaps physical
+    # REQ-DEV-33: swapping two device table headers remaps physical
     # CAN ids/buses without touching any can_id or bus line.
     def test_swapping_device_table_headers_fails(self):
         def two_motors(first, second, id2, bus2):
@@ -949,7 +949,7 @@ class CheckCommissioningTest(ScratchRepository):
                 for needle in expected:
                     self.assertIn(needle, text)
 
-    # REQ-DEV-33, RULES.md 4: unparseable TOML, invalid UTF-8, or a symlink in
+    # REQ-DEV-33: unparseable TOML, invalid UTF-8, or a symlink in
     # a robot config fails closed naming the file.
     def test_invalid_toml_and_symlink_fail_closed(self):
         for label, raw in (
@@ -981,7 +981,7 @@ class CheckCommissioningTest(ScratchRepository):
         self.commit("examples: broken")
         self.assertEqual(evaluator.check(self.base), [])
 
-    # REQ-DEV-33, RULES.md 4: uppercase/mixed-case .toml extensions are checked,
+    # REQ-DEV-33: uppercase/mixed-case .toml extensions are checked,
     # while EXEMPT_DIRECTORIES stay exact-case so exemptions are not widened.
     def test_case_insensitive_toml_extensions_fail(self):
         for rel in (
@@ -1019,7 +1019,7 @@ class CheckCommissioningTest(ScratchRepository):
         self.put_and_commit("examples/robot/EXTRA.TOML", COMMISSIONED_TRUE, "examples: uppercase config")
         self.assertEqual(evaluator.check(self.base), [])
 
-    # REQ-DEV-33, RULES.md 4: any non-exempt symlink (including a directory
+    # REQ-DEV-33: any non-exempt symlink (including a directory
     # symlink with no .toml suffix) fails closed; exempt symlinks pass.
     def test_non_exempt_directory_symlink_fails_closed(self):
         link_rel = "robot/subsystems"
@@ -1054,7 +1054,7 @@ class CheckCommissioningTest(ScratchRepository):
         self.commit("examples: symlink inside exempt dir")
         self.assertEqual(evaluator.check(self.base), [])
 
-    # REQ-DEV-33, RULES.md 4: in a criss-cross merge between --base and HEAD,
+    # REQ-DEV-33: in a criss-cross merge between --base and HEAD,
     # commits already reachable from --base are not re-checked, while new
     # commits on HEAD are still checked.
     def test_criss_cross_merge_skips_commits_already_in_base(self):
@@ -1091,7 +1091,7 @@ class CheckCommissioningTest(ScratchRepository):
         finding = self.assert_single_finding("from 2 to 9", base_tip)
         self.assertTrue(finding.startswith(head_tip), finding)
 
-    # REQ-DEV-33, RULES.md 4: non-UTF-8 bytes in a commit message must not
+    # REQ-DEV-33: non-UTF-8 bytes in a commit message must not
     # crash git() with UnicodeDecodeError.
     def test_non_utf8_commit_message_does_not_crash(self):
         self.put(MOTOR_TOML, MOTOR.replace("= 1", "= 8"))
@@ -1112,7 +1112,7 @@ class CheckCommissioningTest(ScratchRepository):
                      os.path.join(self.make_tmpdir(), remote))
         self.git("update-ref", f"refs/remotes/{remote}/{branch}", rev)
 
-    # REQ-DEV-33, RULES.md 4: --unpushed excuses only what an origin branch
+    # REQ-DEV-33: --unpushed excuses only what an origin branch
     # holds. A commit only a peer's remote holds, or a local/peer upstream,
     # is judged: on a branch, detached, or brought in by a merge.
     def test_unpushed_judges_a_commit_only_a_peer_remote_holds(self):
@@ -1141,7 +1141,7 @@ class CheckCommissioningTest(ScratchRepository):
         self.push("origin", peer_only, "feature/tidy")
         self.assertEqual(evaluator.check(), [])
 
-    # REQ-DEV-33, RULES.md 4: with no branch of a remote named origin,
+    # REQ-DEV-33: with no branch of a remote named origin,
     # nothing shows which commits are new, and --unpushed fails closed.
     def test_unpushed_without_an_origin_branch_fails_closed(self):
         def refused():
@@ -1159,7 +1159,7 @@ class CheckCommissioningTest(ScratchRepository):
         self.git("remote", "add", "origin", "/nonexistent")
         refused()
 
-    # REQ-DEV-33, RULES.md 4: `log.showSignature=true` on a signed commit must
+    # REQ-DEV-33: `log.showSignature=true` on a signed commit must
     # not leak GPG verification output into the `Commissioned-By:` trailer read.
     def test_signed_commit_under_log_show_signature_still_fails(self):
         self.put(MOTOR_TOML, MOTOR.replace("= 1", "= 7"))
@@ -1167,7 +1167,7 @@ class CheckCommissioningTest(ScratchRepository):
         self.install_fake_gpg()
         self.assert_single_finding("from 1 to 7")
 
-    # REQ-DEV-33, RULES.md 4: a malformed --base must exit 2 rather than
+    # REQ-DEV-33: a malformed --base must exit 2 rather than
     # passing silently.
     def test_malformed_base_revisions_fail_closed(self):
         base_branch = self.current_branch()
@@ -1188,7 +1188,7 @@ class CheckCommissioningTest(ScratchRepository):
                     self.assertEqual(
                         check_commissioning.main([f"--base={bad_base}"]), 2)
 
-    # REQ-DEV-33, RULES.md 4: `i18n.logOutputEncoding=UTF-16` must not re-encode
+    # REQ-DEV-33: `i18n.logOutputEncoding=UTF-16` must not re-encode
     # `git log`'s NUL-framed commit/trailer stream and break commissioning checks.
     def test_utf16_log_output_encoding_still_reports_findings(self):
         self.put(MOTOR_TOML, MOTOR.replace("= 1", "= 8"))
@@ -1196,7 +1196,7 @@ class CheckCommissioningTest(ScratchRepository):
         self.git("config", "i18n.logOutputEncoding", "UTF-16")
         self.assert_single_finding("from 1 to 8")
 
-    # REQ-DEV-33, RULES.md 4: in a linked worktree (where `.git` is a gitfile),
+    # REQ-DEV-33: in a linked worktree (where `.git` is a gitfile),
     # a rule in the common git dir's `info/attributes` still fails closed.
     def test_linked_worktree_reads_common_info_attributes(self):
         wt = os.path.join(self.make_tmpdir(), "linked_wt")
@@ -1213,7 +1213,7 @@ class CheckCommissioningTest(ScratchRepository):
         finally:
             os.chdir(prev)
 
-    # REQ-DEV-33, RULES.md 4: local `trailer.*` git config and git notes must
+    # REQ-DEV-33: local `trailer.*` git config and git notes must
     # not bypass `Commissioned-By:`; a genuine trailer still passes.
     def test_trailer_git_config_overrides_do_not_bypass(self):
         cases = (
@@ -1311,7 +1311,7 @@ class RobotRepositoryTest(ScratchRepository):
             argv.append(f"--remote={remote}")
         return self.run_cli_main(argv, stdin_text=stdin_text)
 
-    # REQ-DEV-33, RULES.md 4: a robot repository's own configs are judged,
+    # REQ-DEV-33: a robot repository's own configs are judged,
     # whatever the file, directory or spelling, and an unchanged one passes.
     def test_robot_repository_commits_are_judged_at_its_root(self):
         cases = (
@@ -1358,7 +1358,7 @@ class RobotRepositoryTest(ScratchRepository):
         self.assertIn("subsystems/intake.toml: removes a CAN id", out)
         self.assertIn("main_processor/intake.toml: sets a CAN id", out)
 
-    # REQ-DEV-33, RULES.md 4: with no origin/main nothing shows which
+    # REQ-DEV-33: with no origin/main nothing shows which
     # commits are new, and the step fails closed.
     def test_robot_repository_without_origin_fails_closed(self):
         self.git("remote", "remove", "origin")
@@ -1366,7 +1366,7 @@ class RobotRepositoryTest(ScratchRepository):
         self.assertEqual(status, 2, out)
         self.assertIn("origin/main", out)
 
-    # REQ-DEV-33, RULES.md 4: --pre-push checks the refs git gives on stdin
+    # REQ-DEV-33: --pre-push checks the refs git gives on stdin
     # rather than HEAD: dirty non-HEAD branch, multi-ref push, lightweight and
     # annotated tags, force-push, and orphan branch are caught; clean ref,
     # deletion-only, and empty stdin pass; malformed stdin fails closed.
@@ -1471,7 +1471,7 @@ class RobotRepositoryTest(ScratchRepository):
         self.assertEqual(self.run_pre_push(tune_new)[0], 2)
         self.assertEqual(self.run_pre_push(""), (0, ""))
 
-    # REQ-DEV-33, RULES.md 4: --pre-push shares the batched log reader so a
+    # REQ-DEV-33: --pre-push shares the batched log reader so a
     # pushed signed commit under log.showSignature=true or non-UTF-8
     # i18n.logOutputEncoding=UTF-16 still reports findings (exit 1).
     def test_pre_push_resists_show_signature_and_utf16_log_encoding(self):

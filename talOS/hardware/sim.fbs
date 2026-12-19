@@ -8,7 +8,7 @@ namespace sim;
 enum MatchPeriod : ubyte { None = 0, Autonomous = 1, Teleop = 2, Ended = 3 }
 
 // The match a gateway's game rules referee, on /sim/state/match (40 B; layout
-// pinned in sim_layout_asserts.cc and docs/DATA_FLOW.md). Its sample time is
+// pinned in sim_layout_asserts.cc). Its sample time is
 // the tick's, that of the State sent on it; /sim/state of the same tick
 // carries that less the plant's lag (talOS/simulation/mujoco/README.md).
 struct MatchState {
@@ -34,7 +34,7 @@ struct PieceClass {
 }
 
 // Where a field's game pieces are, on /sim/telemetry/pieces (14232 B; layout
-// pinned in sim_layout_asserts.cc and docs/DATA_FLOW.md), for Studio's 3D
+// pinned in sim_layout_asserts.cc), for Studio's 3D
 // viewport (REQ-DEV-43). Piece i is the field model's i-th free body in body
 // order (the robot's never); entries at and past pieces_count are zero.
 struct GamePieces {
@@ -55,8 +55,8 @@ struct GamePieces {
 }
 
 // 6-DoF simulated robot chassis pose and twist in the field frame, on
-// /sim/state/chassis (104 B; layout pinned in sim_layout_asserts.cc and
-// docs/DATA_FLOW.md), published alongside /sim/state by physics-backed
+// /sim/state/chassis (104 B; layout pinned in sim_layout_asserts.cc),
+// published alongside /sim/state by physics-backed
 // gateways (REQ-DEV-53, REQ-DEV-54).
 struct ChassisPose {
   sample_time_ns: ulong;
@@ -75,8 +75,8 @@ struct ChassisPose {
 }
 
 // Per-camera AprilTag visibility bitmasks from MuJoCo ray occlusion queries,
-// on /sim/state/vision (112 B; layout pinned in sim_layout_asserts.cc and
-// docs/DATA_FLOW.md; REQ-DEV-54). Entries at and past camera_count are zero.
+// on /sim/state/vision (112 B; layout pinned in sim_layout_asserts.cc;
+// REQ-DEV-54). Entries at and past camera_count are zero.
 struct VisionVisibility {
   sample_time_ns: ulong;
   camera_count: uint;
@@ -86,8 +86,8 @@ struct VisionVisibility {
 }
 
 // Per-wheel contact kinematics, normal load, and slip from MuJoCo contacts,
-// on /sim/state/wheels (144 B; layout pinned in sim_layout_asserts.cc and
-// docs/DATA_FLOW.md; REQ-DEV-53). Entries at and past wheel_count are zero.
+// on /sim/state/wheels (144 B; layout pinned in sim_layout_asserts.cc;
+// REQ-DEV-53). Entries at and past wheel_count are zero.
 struct WheelContacts {
   sample_time_ns: ulong;
   wheel_count: uint;

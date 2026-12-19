@@ -1,5 +1,5 @@
 // The registry's cases with child processes, kept out of registry_test's fast
-// lane (docs/TESTING.md §2 "one target, one lane"): a claimant killed or
+// lane (one target, one lane): a claimant killed or
 // stopped mid-claim, claims racing across processes, a claimant in another
 // pid namespace, a dead claimant's row, a wake a child's writer could not
 // send, and a FIFO opened under an alarm.
@@ -425,8 +425,29 @@ TEST_F(Registry, AWakeItsWriterCouldNotSendIsCountedInTheRow) {
         void OnTick(const event::Context&) { on_tick(); }
       } handler;
       auto timer = event::make_timer<&Handler::OnTick>(loop, "tick", &handler);
+      rlimit limit{};
+      if (::getrlimit(RLIMIT_NOFILE, &limit) != 0) {
+        ::_exit(2);
+      }
+      // Lower RLIMIT_NOFILE right before WakeSender::open() inside
+      // register_sender() so the publisher constructor's OpenSocket() hits
+      // EMFILE while SHM setup succeeds, then restore immediately.
+      detail::before_wake_open_for_testing = [] {
+        const int lowest = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+        rlimit current{};
+        if (lowest >= 0 && ::close(lowest) == 0 &&
+            ::getrlimit(RLIMIT_NOFILE, &current) == 0) {
+          const rlimit lowered{.rlim_cur = static_cast<rlim_t>(lowest),
+                               .rlim_max = current.rlim_max};
+          (void)::setrlimit(RLIMIT_NOFILE, &lowered);
+        }
+      };
       const std::uint16_t sender = loop.register_sender(
           topic, sizeof(std::uint64_t), alignof(std::uint64_t), kCountSchema);
+      detail::before_wake_open_for_testing = nullptr;
+      if (::setrlimit(RLIMIT_NOFILE, &limit) != 0) {
+        ::_exit(2);
+      }
       RTMSQueue subscriber{topic,
                            sizeof(std::uint64_t),
                            alignof(std::uint64_t),
@@ -440,29 +461,18 @@ TEST_F(Registry, AWakeItsWriterCouldNotSendIsCountedInTheRow) {
           {.name = "waker", .period = 10ms, .registry_path = path_}};
       RegistryReader rows{path_};
       reporter.start(loop);
-      rlimit limit{};
       bool sent = false;
       code = 2;
       handler.on_tick = [&] {
         if (!sent) {
-          // The lowest free descriptor: with the soft limit there, the
-          // sender's socket cannot open. Raised again at once, so nothing
-          // else in the child is refused one.
-          const int lowest = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
-          if (!reader || lowest < 0 || ::close(lowest) != 0 ||
-              ::getrlimit(RLIMIT_NOFILE, &limit) != 0) {
+          if (!reader) {
             loop.exit();
             return;
           }
           subscriber.set_reader_wake(*reader, receiver.id());
-          const rlimit lowered{.rlim_cur = static_cast<rlim_t>(lowest),
-                               .rlim_max = limit.rlim_max};
           const std::uint64_t value = 1;
-          sent =
-              subscriber.arm_wake(*reader) &&
-              ::setrlimit(RLIMIT_NOFILE, &lowered) == 0 &&
-              loop.send_message(sender, std::as_bytes(std::span{&value, 1})) &&
-              ::setrlimit(RLIMIT_NOFILE, &limit) == 0;
+          sent = subscriber.arm_wake(*reader) &&
+                 loop.send_message(sender, std::as_bytes(std::span{&value, 1}));
           if (!sent) loop.exit();
           code = 3;
           return;

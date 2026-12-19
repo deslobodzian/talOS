@@ -45,7 +45,7 @@ _GATEWAY_SHM_TOPICS = (
     "/talos_registry.7",
 )
 
-# Hang bounds only (docs/TESTING.md §6.3): 300 x 50 ms = 15 s without a UDP
+# Hang bounds only: 300 x 50 ms = 15 s without a UDP
 # frame, and 15 s for SIGINT shutdown.
 _RECV_POLL_S = 0.05
 _MAX_IDLE_POLLS = 300

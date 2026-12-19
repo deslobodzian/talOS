@@ -11,7 +11,7 @@ import unittest
 
 from python.runfiles import runfiles
 
-# Bounds a hang, not the run (docs/TESTING.md §6): --describe-only probes
+# Bounds a hang, not the run: --describe-only probes
 # the bridge and the gateway and exits.
 DESCRIBE_TIMEOUT_S = 50
 

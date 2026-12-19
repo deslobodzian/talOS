@@ -241,7 +241,7 @@ struct HardwareNode::Impl {
   Config config_;
   uint64_t config_id_{0};
   // Pre-encoded configuration chunks built once at construction so PushConfig()
-  // never allocates on the realtime bridge loop (RULES.md 3).
+  // never allocates on the realtime bridge loop (REQ-RT-06).
   std::vector<std::vector<uint8_t>> config_chunks_;
   std::string remote_ip_;
   std::string local_ip_;

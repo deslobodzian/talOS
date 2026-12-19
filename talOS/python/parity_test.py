@@ -1,6 +1,5 @@
 """talos.parity on two toy nodes that differ on one tick of a multi-tick
-step: the comparison a `# matrix: parity` claim rests on
-(docs/TESTING.md §7)."""
+step: the comparison a `# matrix: parity` claim rests on."""
 
 import os
 import unittest

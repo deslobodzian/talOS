@@ -24,7 +24,7 @@ bazel-testlogs`) or `--bep FILE` (written by `bazel test
 --build_event_json_file=FILE`): its attempt durations, in milliseconds, and
 each target's tags. Finding no test result at all is an error.
 
-The budgets are docs/TESTING.md §9. Without `--check` it reports and exits
+The budgets are REQ-DEV-25. Without `--check` it reports and exits
 0. With `--check` it exits 1 when a test action exceeds its lane's budget: a
 target with no lane tag is in the fast lane (5 s), and a target carrying
 multiple lane tags fails closed. The lane tags come from
@@ -197,7 +197,7 @@ def from_bep(lines):
     return results, lanes
 
 
-# Lane budgets in seconds (docs/TESTING.md §9). An untagged test is fast.
+# Lane budgets in seconds (REQ-DEV-25). An untagged test is fast.
 BUDGETS = {"fast": 5.0, "heavy": 120.0, "integration": 30.0, "e2e": 180.0,
            "perf": 60.0}
 LANE_TAGS = ("heavy", "integration", "e2e", "perf")

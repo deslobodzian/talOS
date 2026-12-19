@@ -98,7 +98,7 @@ inline constexpr std::uint32_t kSourceFlagObserver = 1u
 inline constexpr std::uint32_t kSourceFlagLatestOnly =
     1u << kSourceFlagBitLatestOnly;
 // Devices-layer flush `/hw/request/<node>` publisher; LintGraph refuses a
-// `/hw/request` writer without it (RULES.md 2).
+// `/hw/request` writer without it (REQ-SAFE-27).
 inline constexpr std::uint32_t kSourceFlagHardwareRequest =
     1u << kSourceFlagBitHardwareRequest;
 // Hardware request publisher that lifted the live-target gate via

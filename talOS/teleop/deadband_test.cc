@@ -52,17 +52,16 @@ TEST(DeadbandTest, DeadbandAtOrAboveOneGuardsAgainstDivisionByZero) {
   }
 }
 
-// REQ-SAFE-14
-TEST(DeadbandTest, NonFiniteInputsPropagateForValidDeadband) {
+// REQ-SAFE-09, REQ-SAFE-14: Non-finite axis inputs fail closed to 0.0 for all
+// valid deadbands so NaN/Inf never propagate into encoded fields.
+TEST(DeadbandTest, NonFiniteInputsFailClosedToZeroForValidDeadband) {
   constexpr double kNan = std::numeric_limits<double>::quiet_NaN();
   constexpr double kInf = std::numeric_limits<double>::infinity();
-  EXPECT_TRUE(std::isnan(Deadband(kNan, 0.1)));
-  const double pos_inf = Deadband(kInf, 0.1);
-  EXPECT_TRUE(std::isinf(pos_inf));
-  EXPECT_GT(pos_inf, 0.0);
-  const double neg_inf = Deadband(-kInf, 0.1);
-  EXPECT_TRUE(std::isinf(neg_inf));
-  EXPECT_LT(neg_inf, 0.0);
+  for (const double db : {0.0, 0.05, 0.1, 0.5}) {
+    EXPECT_DOUBLE_EQ(Deadband(kNan, db), 0.0) << "db=" << db;
+    EXPECT_DOUBLE_EQ(Deadband(kInf, db), 0.0) << "db=" << db;
+    EXPECT_DOUBLE_EQ(Deadband(-kInf, db), 0.0) << "db=" << db;
+  }
 }
 
 // REQ-SAFE-14, REQ-CONTRACT-24

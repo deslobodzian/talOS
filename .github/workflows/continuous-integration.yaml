@@ -7,10 +7,9 @@
 # `bazel-remote` gRPC cache with `--disk_cache=`, uploading only on pushes to
 # `main`); lightweight lint jobs (`buildifier`, `clang-format`, `lint`) run
 # directly on `ubuntu-latest` so peak single-run GCP quota stays under the
-# 32-vCPU / 500-GB cap. Hosted macOS (`macos`) runs only on manual
-# `workflow_dispatch`; its sanitizer legs and soak live in nightly.yaml
-# (likewise gated to `workflow_dispatch`). `gate` needs every job here and is
-# the one check to require.
+# 32-vCPU / 500-GB cap. Hosted macOS (`macos`) runs automatically alongside Linux;
+# its sanitizer legs and soak live in nightly.yaml. `gate` needs every job here
+# and is the one check to require.
 name: Continuous Integration
 on:
   push:
@@ -53,7 +52,7 @@ jobs:
     steps:
     - &checkout-full
       name: Checkout Repository
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       with:
         fetch-depth: 0
 
@@ -276,7 +275,7 @@ jobs:
     steps:
     - &checkout
       name: Checkout Repository
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
     - name: Test instrumented suite on GCP Spot VM
       if: ${{ env.USE_GCP == 'true' }}
       uses: ./.github/actions/gcp-spot-run
@@ -329,6 +328,15 @@ jobs:
       USE_GCP: ${{ vars.GCP_PROJECT_ID != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     steps:
     - *checkout
+    - name: Checkout downstream robot repository
+      if: ${{ env.USE_GCP == 'true' && vars.DOWNSTREAM_ROBOT_REPO != '' }}
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      with:
+        repository: ${{ vars.DOWNSTREAM_ROBOT_REPO }}
+        token: ${{ secrets.DOWNSTREAM_ROBOT_TOKEN || github.token }}
+        path: downstream-robot
+        submodules: recursive
+        fetch-depth: 0
     - name: Build and test dependent repositories on GCP Spot VM
       if: ${{ env.USE_GCP == 'true' }}
       uses: ./.github/actions/gcp-spot-run
@@ -341,6 +349,7 @@ jobs:
         disk_gb: '60'
         max_minutes: '40'
         cache_upload: ${{ github.ref == 'refs/heads/main' && 'true' || 'false' }}
+        extra_repos: ${{ vars.DOWNSTREAM_ROBOT_REPO != '' && 'downstream-robot=downstream-robot' || '' }}
         script: |
           echo "==> Build Studio pages for dependent repositories"
           bazel build --noshow_progress //studio:web_dist
@@ -360,6 +369,11 @@ jobs:
             bazel test --test_output=errors --nocache_test_results //... \
               @talos//talOS/configuration:config_fuzz_test
           )
+          if [ -d "$HOME/extra-repos/downstream-robot" ]; then
+            echo "==> Downstream robot repository"
+            tools/check_robot_repository.sh "$HOME/extra-repos/downstream-robot" \
+              --noshow_progress --nocache_test_results
+          fi
     - name: Require GCP Spot CI (no hosted compute fallback)
       if: ${{ env.USE_GCP != 'true' }}
       run: *require-gcp-spot
@@ -367,9 +381,7 @@ jobs:
   macos:
     name: macOS (build, test)
     # macOS is the deployment OS: its kqueue, RTMS process-identity, and
-    # F_FULLFSYNC paths compile only here. Gated to manual workflow_dispatch so
-    # routine pushes and PRs run only on Google Cloud Spot VMs.
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    # F_FULLFSYNC paths compile only here.
     runs-on: macos-latest
     timeout-minutes: 60
     env:
@@ -378,7 +390,7 @@ jobs:
     - *checkout
 
     - name: Setup bazel-action
-      uses: bazel-contrib/setup-bazel@0.19.0
+      uses: bazel-contrib/setup-bazel@c5acdfb288317d0b5c0bbd7a396a3dc868bb0f86  # 0.19.0
       with:
         bazelisk-cache: true
         disk-cache: plain
@@ -441,7 +453,7 @@ jobs:
 
     - name: Keep the failed tests' logs and outputs
       if: ${{ failure() && steps.test.outcome == 'failure' }}
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
       with:
         name: testlogs-${{ env.TESTLOGS }}
         path: ${{ runner.temp }}/failed-tests/
@@ -552,10 +564,38 @@ jobs:
     steps:
     - *checkout-full
 
-    - name: Install buildifier
-      # Version and sha256 are pinned once, in tools/setup.sh.
+    - name: Parse buildifier pin
+      # Version and sha256 are pinned once, in tools/setup.sh; parse without eval.
       run: |
-        eval "$(grep -E '^BUILDIFIER_(VERSION|SHA256_amd64)=' tools/setup.sh)"
+        python3 - <<'EOF'
+        import os, re, sys
+        from pathlib import Path
+
+        text = Path("tools/setup.sh").read_text(encoding="utf-8")
+        patterns = {
+            "BUILDIFIER_VERSION": re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$"),
+            "BUILDIFIER_SHA256_amd64": re.compile(r"^[0-9a-f]{64}$"),
+        }
+        found = {}
+        for line in text.splitlines():
+            m = re.fullmatch(r'(BUILDIFIER_(?:VERSION|SHA256_amd64))="([^"\n]+)"', line)
+            if not m:
+                continue
+            key, val = m.group(1), m.group(2)
+            if key in found:
+                sys.exit(f"duplicate {key} in tools/setup.sh")
+            if not patterns[key].fullmatch(val):
+                sys.exit(f"invalid {key} value in tools/setup.sh: {val!r}")
+            found[key] = val
+        if set(found) != set(patterns):
+            sys.exit(f"missing buildifier pins in tools/setup.sh: {sorted(set(patterns) - set(found))}")
+        with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+            for key in sorted(found):
+                env_file.write(f"{key}={found[key]}\n")
+        EOF
+
+    - name: Install buildifier
+      run: |
         curl -fsSL --retry 3 -o "$RUNNER_TEMP/buildifier" \
           "https://github.com/bazelbuild/buildtools/releases/download/v${BUILDIFIER_VERSION:?}/buildifier-linux-amd64"
         echo "${BUILDIFIER_SHA256_amd64:?}  $RUNNER_TEMP/buildifier" | sha256sum -c -
@@ -588,7 +628,7 @@ jobs:
     - *checkout-full
 
     - name: Cache clang-18 (tools/clang18.sh)
-      uses: actions/cache@v4
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
       with:
         path: ~/.cache/talos/clang-18
         key: clang18-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/clang18.sh') }}
@@ -647,8 +687,7 @@ jobs:
     # together if renamed.
     name: CI gate
     # The one check to require: it fails unless every job above succeeded, or
-    # was skipped by `changes` on a pull request to `main` (REQ-DEV-52), or is
-    # `macos` on a non-`workflow_dispatch` event (hosted macOS is manual-only).
+    # was skipped by `changes` on a pull request to `main` (REQ-DEV-52).
     # A cancelled run skips it rather than passing it.
     if: ${{ !cancelled() }}
     needs:
@@ -701,20 +740,13 @@ jobs:
                 and job in gated_keys
                 and outputs.get(gated_keys[job]) == 'false'
             )
-            allowed_manual_skip = (
-                result == 'skipped'
-                and job == 'macos'
-                and event != 'workflow_dispatch'
-            )
-            ok = result == 'success' or allowed_change_skip or allowed_manual_skip
+            ok = result == 'success' or allowed_change_skip
             failed |= not ok
             note = ''
             if not ok:
                 note = '  <- not passed'
             elif allowed_change_skip:
                 note = '  (skipped by changes)'
-            elif allowed_manual_skip:
-                note = '  (manual dispatch only)'
             print(f"{job}: {result}{note}")
         sys.exit(1 if failed else 0)
         EOF

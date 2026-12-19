@@ -822,7 +822,7 @@ TEST(SimulatedEventLoop, TimerDrainsFullSequenceBacklogBeforeDispatching) {
 
 // Pre-timer backlog draining stays bounded under continuous self-flooding so
 // the timer still fires after (MAX_SLOTS - 1) / max_messages_per_tick + 2
-// passes, matching RealtimeEventLoop (RULES.md 3).
+// passes, matching RealtimeEventLoop (REQ-RT-02).
 // REQ-RT-02
 // REQ-RT-04
 TEST(SimulatedEventLoop, PreTimerBacklogDrainIsBoundedUnderFlood) {

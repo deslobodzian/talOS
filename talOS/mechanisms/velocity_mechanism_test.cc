@@ -1,9 +1,9 @@
 // VelocityMechanism on a simulated robot (component tier): a node drives it
 // from its teleop lane, as a robot node does, with SimHardware as the bridge.
 //
-// Node test matrix (docs/TESTING.md §7) for the library: 1, 2, 3, 7, 8, 9 and
-// 12 below. n/a 4, 5, 6: released, never-sent and Driver-Station-lost lanes
-// reach the library exactly as a stale one does, as stop(); the owning
+// Node test matrix (//tools:check_node_matrix) for the library: 1, 2, 3, 7, 8,
+// 9 and 12 below. n/a 4, 5, 6: released, never-sent and Driver-Station-lost
+// lanes reach the library exactly as a stale one does, as stop(); the owning
 // node's matrix covers its Target. n/a 10, 11: lane selection and
 // generations are the owner's talos::Target.
 

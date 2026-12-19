@@ -88,8 +88,11 @@ CLEAN = {
     "MODULE.bazel": 'module(name = "fixture")\n',
     ".bazelrc": "build:gcp --remote_cache=grpc://10.10.0.10:9092\n",
     "scripts/gcp-cicd.env.sh": ': "${CACHE_IP:=10.10.0.10}"\n',
+    "AGENTS.md": "# Agents\n",
     "TODO.md": "# Backlog\n\n- [ ] **TOOLS" + "-1 — A gap.**\n",
     "README.md": "# Fixture\n\n[methodology](docs/METHODOLOGY.md)\n",
+    "docs/BENCH.md": "# Bench\n",
+    "docs/BRINGUP.md": "# Bringup\n",
     "docs/METHODOLOGY.md":
         "# Methodology\n\n## 13. Dependencies\n\n"
         "| Bazel module | Why |\n|---|---|\n",

@@ -30,7 +30,7 @@ constexpr std::uint64_t kSessionIdPastInt64 = 0xF000'0000'0000'0001;
 constexpr int kAlphaRestarts = 1;
 constexpr pid_t kFirstRunPid = 41;
 constexpr pid_t kSecondRunPid = 42;
-// Only bounds a hang (docs/TESTING.md §6.3): a stub answers at once.
+// Only bounds a hang: a stub answers at once.
 constexpr std::chrono::milliseconds kProbeHang{20'000};
 
 TEST(LauncherTestSupport, ReadsTheManifestTheSessionWrites) {

@@ -47,7 +47,7 @@ inline constexpr std::uintmax_t kMaxManifestBytes =
 // Static 3D simulation scene JSON cap (REQ-DEV-56): 256 KiB.
 inline constexpr std::uintmax_t kMaxSimSceneBytes = std::uintmax_t{256} * 1024;
 
-// uWebSockets' idle timeout bounds, in seconds (docs/DATA_FLOW.md).
+// uWebSockets' idle timeout bounds, in seconds (REQ-OPS-23).
 inline constexpr unsigned kIdleTimeoutS = 16;
 inline constexpr unsigned kMinIdleTimeoutS = 8;
 inline constexpr unsigned kMaxIdleTimeoutS = 960;
@@ -146,6 +146,7 @@ struct Bridge {
   SimDsClient sim_ds;
   std::uint16_t bound_port = 0;
   bool loopback_listen = false;
+  std::string listen_host;
   std::string attach_error;
   ClientRotation<Socket*> clients;
   SharedReservation<Socket*> shared_reservation;

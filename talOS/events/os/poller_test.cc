@@ -76,7 +76,7 @@ TEST(PollerTest, MinDeadlineReturnsImmediately) {
     bool done = false;
     std::thread guard([&] {
       std::unique_lock<std::mutex> lock(mutex);
-      // 10 s hang bound (docs/TESTING.md §6.3) so scheduling preemption cannot
+      // 10 s hang bound so scheduling preemption cannot
       // falsely turn DEADLINE into WOKEN.
       if (!finished.wait_for(lock, std::chrono::seconds(10),
                              [&] { return done; })) {

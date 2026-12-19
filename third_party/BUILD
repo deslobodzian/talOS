@@ -4,6 +4,10 @@
 package(default_visibility = ["//visibility:public"])
 
 exports_files([
+    "mujoco_flex_interpolated_init.patch",
+    "mujoco_mesh_transformed_init.patch",
+    "mujoco_stack_bytes_available_atomic.patch",
+    "mujoco_vector_copy_empty.patch",
     "tomlplusplus_parser_ub.patch",
     "uws_security_and_ub.patch",
 ])

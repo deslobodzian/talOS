@@ -1,4 +1,4 @@
-"""Node test matrix checker for talOS and robot repositories (docs/TESTING.md §7).
+"""Node test matrix checker for talOS and robot repositories (REQ-DEV-28).
 
 Modules (acyclic bottom-up dependency order):
 - common: matrix role/case tables, shared constants, `MatrixError`, file/path

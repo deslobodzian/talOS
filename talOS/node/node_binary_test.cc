@@ -1,7 +1,6 @@
 // Integration tier (fork/exec, signals, a node run on the real clock, the
 // live registry): node binaries run as the launcher runs them. Its own
-// target, out of node_test's component lane (docs/TESTING.md §2, "One target,
-// one lane").
+// target, out of node_test's component lane ("one target, one lane").
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <gtest/gtest.h>

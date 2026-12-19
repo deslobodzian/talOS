@@ -158,7 +158,7 @@ function readActiveBrowserGamepad(): BrowserGamepadLike|null {
   return null;
 }
 
-interface ControlState {
+export interface ControlState {
   controlling: boolean;
   mode: SimDsMode;
   enabled: boolean;
@@ -167,6 +167,115 @@ interface ControlState {
   station: SimDsStation;
   keyboardEnabled: boolean;
   axisProfile: GamepadAxisProfile;
+}
+
+export interface SimDsKeyHandlers {
+  onKeyDown: (e: KeyboardEvent) => void;
+  onKeyUp: (e: KeyboardEvent) => void;
+  onBlur: () => void;
+  onGamepadChange: () => void;
+}
+
+export interface SimDsWindowTarget {
+  addEventListener: (
+      type: string,
+      listener: EventListenerOrEventListenerObject,
+      options?: boolean|AddEventListenerOptions) => void;
+  removeEventListener: (
+      type: string,
+      listener: EventListenerOrEventListenerObject,
+      options?: boolean|EventListenerOptions) => void;
+}
+
+// Registers SimDsPanel window listeners with capture-phase keydown so Space
+// E-stop and active keyboard-drive keys (including ArrowLeft/ArrowRight)
+// preempt Shell transport shortcuts regardless of mount order (REQ-DEV-05,
+// REQ-SAFE-35).
+export function registerSimDsWindowListeners(
+    target: SimDsWindowTarget, handlers: SimDsKeyHandlers): () => void {
+  const onKeyDown = handlers.onKeyDown as EventListener;
+  const onKeyUp = handlers.onKeyUp as EventListener;
+  const onBlur = handlers.onBlur as EventListener;
+  const onGamepadChange = handlers.onGamepadChange as EventListener;
+  target.addEventListener('keydown', onKeyDown, {capture: true});
+  target.addEventListener('keyup', onKeyUp);
+  target.addEventListener('blur', onBlur);
+  target.addEventListener('gamepadconnected', onGamepadChange);
+  target.addEventListener('gamepaddisconnected', onGamepadChange);
+  return () => {
+    target.removeEventListener('keydown', onKeyDown, {capture: true});
+    target.removeEventListener('keyup', onKeyUp);
+    target.removeEventListener('blur', onBlur);
+    target.removeEventListener('gamepadconnected', onGamepadChange);
+    target.removeEventListener('gamepaddisconnected', onGamepadChange);
+  };
+}
+
+export interface SimDsKeyDownParams {
+  getState: () => ControlState;
+  setState: (next: ControlState) => void;
+  resetKeyboardInput: () => void;
+  pressedKeys: Set<string>;
+  sendPayload: (
+      nextState: ControlState,
+      extra?: {clearEstop?: boolean; release?: boolean; force?: boolean; zero?: boolean}) => Promise<void>;
+  sampleInput: (state: ControlState) => {axes: number[]; buttons: number};
+  onDisplayChange: (axes: number[], buttons: number) => void;
+}
+
+export function createSimDsKeyDownHandler({
+  getState,
+  setState,
+  resetKeyboardInput,
+  pressedKeys,
+  sendPayload,
+  sampleInput,
+  onDisplayChange,
+}: SimDsKeyDownParams): (e: KeyboardEvent) => void {
+  return (e: KeyboardEvent) => {
+    if (isTextInputTarget(e.target)) return;
+    const state = getState();
+
+    if (e.code === 'Space' && state.controlling &&
+        (state.enabled || state.keyboardEnabled)) {
+      e.preventDefault();
+      e.stopPropagation();
+      resetKeyboardInput();
+      const next: ControlState = {
+        ...state,
+        controlling: true,
+        enabled: false,
+        estop: true
+      };
+      setState(next);
+      void sendPayload(next, {force: true, zero: true});
+      return;
+    }
+
+    if (!state.keyboardEnabled) return;
+    if (SHIFT_KEY_CODES.has(e.code)) {
+      if (!pressedKeys.has(e.code)) {
+        pressedKeys.add(e.code);
+        if (state.controlling) {
+          void sendPayload(state);
+        }
+      }
+      return;
+    }
+    if (DRIVE_KEY_CODES.has(e.code)) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!pressedKeys.has(e.code)) {
+        pressedKeys.add(e.code);
+        if (state.controlling) {
+          void sendPayload(state);
+        } else {
+          const input = sampleInput(state);
+          onDisplayChange(input.axes, input.buttons);
+        }
+      }
+    }
+  };
 }
 
 function SimDsPanel() {
@@ -432,50 +541,21 @@ function SimDsPanel() {
   useEffect(() => {
     if (!simDsEnabled || typeof window === 'undefined') return;
 
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (isTextInputTarget(e.target)) return;
-      const state = controlRef.current;
-
-      if (e.code === 'Space' && state.controlling &&
-          (state.enabled || state.keyboardEnabled)) {
-        e.preventDefault();
-        resetKeyboardInput();
-        const next: ControlState = {
-          ...state,
-          controlling: true,
-          enabled: false,
-          estop: true
-        };
+    const onKeyDown = createSimDsKeyDownHandler({
+      getState: () => controlRef.current,
+      setState: next => {
         controlRef.current = next;
         setControl(next);
-        void sendPayload(next, {force: true, zero: true});
-        return;
-      }
-
-      if (!state.keyboardEnabled) return;
-      if (SHIFT_KEY_CODES.has(e.code)) {
-        if (!pressedKeysRef.current.has(e.code)) {
-          pressedKeysRef.current.add(e.code);
-          if (state.controlling) {
-            void sendPayload(state);
-          }
-        }
-        return;
-      }
-      if (DRIVE_KEY_CODES.has(e.code)) {
-        e.preventDefault();
-        if (!pressedKeysRef.current.has(e.code)) {
-          pressedKeysRef.current.add(e.code);
-          if (state.controlling) {
-            void sendPayload(state);
-          } else {
-            const input = sampleInput(state);
-            setDisplayAxes(prev => axesEqual(prev, input.axes) ? prev : input.axes);
-            setButtonsMask(prev => prev === input.buttons ? prev : input.buttons);
-          }
-        }
-      }
-    };
+      },
+      resetKeyboardInput,
+      pressedKeys: pressedKeysRef.current,
+      sendPayload,
+      sampleInput,
+      onDisplayChange: (axes, buttons) => {
+        setDisplayAxes(prev => axesEqual(prev, axes) ? prev : axes);
+        setButtonsMask(prev => prev === buttons ? prev : buttons);
+      },
+    });
 
     const onKeyUp = (e: KeyboardEvent) => {
       if (pressedKeysRef.current.delete(e.code)) {
@@ -512,18 +592,12 @@ function SimDsPanel() {
       setGamepadName(prev => prev === input.gamepadName ? prev : input.gamepadName);
     };
 
-    window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('keyup', onKeyUp);
-    window.addEventListener('blur', onBlur);
-    window.addEventListener('gamepadconnected', onGamepadChange);
-    window.addEventListener('gamepaddisconnected', onGamepadChange);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
-      window.removeEventListener('blur', onBlur);
-      window.removeEventListener('gamepadconnected', onGamepadChange);
-      window.removeEventListener('gamepaddisconnected', onGamepadChange);
-    };
+    return registerSimDsWindowListeners(window, {
+      onKeyDown,
+      onKeyUp,
+      onBlur,
+      onGamepadChange,
+    });
   }, [simDsEnabled, sendPayload, sampleInput, resetKeyboardInput]);
 
   const updateAndSend = (

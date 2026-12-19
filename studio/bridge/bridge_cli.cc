@@ -406,8 +406,7 @@ std::string MissingPage(const fs::path& webroot, std::string_view page) {
       NotBuiltCommand(webroot) + ", then start the session again";
   const std::string install =
       "install a bundle built from the current checkout with "
-      "`tools/deploy.sh install <bundle>`, then restart the service "
-      "(docs/DEPLOYMENT.md)";
+      "`tools/deploy.sh install <bundle>`, then restart the service";
   if (bundle) {
     return "Studio's pages are missing from the installed bundle: " + where +
            ".\nOn the robot, " + install + ". In a development checkout, " +

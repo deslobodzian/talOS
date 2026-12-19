@@ -102,9 +102,9 @@ struct alignas(kNodeRecordAlignBytes) NodeRecord {
   // Seqlock bracketing each refresh sample (odd while landing, even stable).
   std::atomic<std::uint32_t> sample_seq;
   std::int64_t start_wall_ns;
-  std::uint64_t pid;
+  std::atomic<std::uint64_t> pid;
   // Process word above kProcessPidBits (start time + pid namespace).
-  std::uint64_t pid_start;
+  std::atomic<std::uint64_t> pid_start;
   std::uint64_t session_id;
   char name[kMaxNameBytes];
   char target[kMaxTargetBytes];

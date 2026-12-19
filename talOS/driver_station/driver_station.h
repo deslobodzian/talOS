@@ -76,11 +76,11 @@ constexpr std::size_t kMaxEncodedSize =
     kFixedEncodedSize + (kMaxGameMessageLength - 1) +
     (kMaxEventNameLength - 1) + kMaxJoysticks * kMaxJoystickEncodedSize;
 static_assert(kFixedEncodedSize == 40,
-              "Driver Station fixed size changed; update docs/DATA_FLOW.md");
+              "Driver Station fixed size changed; update wire golden tests");
 static_assert(kMaxJoystickEncodedSize == 96,
-              "Driver Station joystick size changed; update docs/DATA_FLOW.md");
+              "Driver Station joystick size changed; update wire golden tests");
 static_assert(kMaxEncodedSize == 678,
-              "Driver Station maximum size changed; update docs/DATA_FLOW.md");
+              "Driver Station maximum size changed; update wire golden tests");
 
 // The Driver Station itself only produces new data at 50 Hz, so sampling any
 // faster only duplicates packets. hardware::Validate sizes the shortest
@@ -160,7 +160,7 @@ class ModeTracker {
 
 // The wire codec of the Driver Station frame's payload. A change to its
 // bytes or to what Decode accepts bumps protocol::kProtocolVersion, even one
-// that keeps every length (docs/DATA_FLOW.md#protocol-version).
+// that keeps every length (REQ-CONTRACT-03, talOS/protocol/types.h).
 std::size_t Encode(const DriverStationData& ds, std::span<uint8_t> out);
 bool Decode(std::span<const uint8_t> data, DriverStationData& out);
 

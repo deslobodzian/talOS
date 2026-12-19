@@ -1,5 +1,5 @@
 """Tests of what a long simulation test reads to tell a host's stall from
-the product's (host_stalls; docs/TESTING.md §6.7).
+the product's (host_stalls; talOS/process/host_qualification.h).
 
 The bench soak judges the bridge's owner timeout across kills and stalls
 (REQ-SAFE-31's composition evidence) on hosts that can stop some or all of

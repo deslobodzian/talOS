@@ -533,16 +533,13 @@ class LoopbackCompanion {
   }
   LoopbackCompanion(const LoopbackCompanion&) = delete;
   LoopbackCompanion& operator=(const LoopbackCompanion&) = delete;
-
   uint16_t port() const { return port_; }
-
   struct Frame {
     talos::protocol::FrameType type{};
     uint64_t sequence{0};
     uint64_t monotonic_time_us{0};
     std::optional<talos::driver_station::DriverStationData> ds;
   };
-
   std::vector<Frame> DrainFrames() {
     std::vector<Frame> out;
     std::array<uint8_t, talos::protocol::kMaxFrameSize + 1> buf{};
@@ -640,9 +637,7 @@ class FaultingEndpoint {
  public:
   explicit FaultingEndpoint(talos::hardware::Gateway& gateway)
       : inner_{gateway} {}
-
   talos::hardware::Endpoint& inner() { return inner_; }
-
   talos::protocol::UdpStatus Open(const char* local, uint16_t local_port,
                                   const char* remote, uint16_t remote_port) {
     ++open_calls;
@@ -650,7 +645,6 @@ class FaultingEndpoint {
     if (status == talos::protocol::UdpStatus::kOk) closed = false;
     return status;
   }
-
   talos::protocol::UdpStatus Reopen() {
     ++reopen_calls;
     reopen_times_us.push_back(current_now_us);
@@ -662,13 +656,11 @@ class FaultingEndpoint {
     if (status == talos::protocol::UdpStatus::kOk) closed = false;
     return status;
   }
-
   void Close() {
     ++close_calls;
     closed = true;
     inner_.Close();
   }
-
   const talos::protocol::UdpStats& udp_stats() const {
     return use_stats_override_ ? stats_override_ : inner_.udp_stats();
   }
@@ -1376,7 +1368,6 @@ TEST(SocketRetry, AStalledTickBeatsNothingAndItsNextTickBeatsAgain) {
   const int neutralized_by_resume = outputs.neutralize_calls;
   loop_watchdog.Poll(resumed_us + 1'000'000);
   EXPECT_EQ(outputs.neutralize_calls, neutralized_by_resume);
-
   ASSERT_FALSE(h.companion.DrainFrames().empty());
   ASSERT_TRUE(
       h.companion.SendCommand(h.DriveCommand(), /*sequence=*/3, resumed_us));
@@ -1411,16 +1402,13 @@ TEST(SocketRetry, PermanentReceiveErrorSuppressesSendRecoveryOnClosedSocket) {
     EXPECT_EQ(retry.ObserveSend(replaced_us, protocol::UdpStatus::kOk, 0),
               SendEvent::kRecovered);
   }
-
   std::vector<std::string> lines;
   SocketLinkHarness h{[&](std::string_view line) { lines.emplace_back(line); }};
   ASSERT_NE(h.companion.port(), 0);
   ScopedReceiveErrorSeam recv_seam{h.endpoint.inner()};
-
   uint64_t now_us = kStartUs;
   h.Tick(now_us, /*ds_flags=*/0u);
   ASSERT_TRUE(h.socket_retry.open());
-
   now_us += kLoopPeriodUs;
   h.endpoint.InjectNextTickSend(protocol::UdpStatus::kSocketError,
                                 ECONNREFUSED);
@@ -1430,21 +1418,18 @@ TEST(SocketRetry, PermanentReceiveErrorSuppressesSendRecoveryOnClosedSocket) {
   ASSERT_EQ(lines.size(), 1u);
   EXPECT_NE(lines[0].find("socket send failed"), std::string::npos) << lines[0];
   lines.clear();
-
   now_us += SocketRetry::kSpellQuietUs;
   g_injected_recv_errno = EBADF;
   h.Tick(now_us, /*ds_flags=*/0u);
   EXPECT_FALSE(h.socket_retry.open());
   EXPECT_TRUE(h.socket_retry.replacing());
   EXPECT_TRUE(h.endpoint.closed);
-
   h.log.Drain(2'000'000ULL);
   for (const auto& line : lines) {
     EXPECT_EQ(line.find("sending again"), std::string::npos) << line;
   }
   ASSERT_EQ(lines.size(), 1u);
   EXPECT_NE(lines[0].find("cannot receive"), std::string::npos) << lines[0];
-
   lines.clear();
   now_us += kLoopPeriodUs;
   h.Tick(now_us, /*ds_flags=*/0u);
@@ -1472,7 +1457,6 @@ TEST(SocketRetry, BackwardClockDoesNotBypassRetryOrSpellQuietPeriod) {
   ASSERT_EQ(attempts, 1);
   EXPECT_EQ(retry.Poll(5'000'000, fail_open), SocketRetry::Event::kNone);
   EXPECT_EQ(attempts, 1);
-
   ASSERT_EQ(
       retry.Poll(10'000'000 + SocketRetry::kPeriodUs, [] { return true; }),
       SocketRetry::Event::kOpened);
@@ -1481,5 +1465,32 @@ TEST(SocketRetry, BackwardClockDoesNotBypassRetryOrSpellQuietPeriod) {
   EXPECT_EQ(retry.SendSucceeded(19'000'000), SocketRetry::SendEvent::kNone)
       << "backward clock step prematurely ended failing send spell";
 }
+
+#ifndef _WIN32
+// REQ-RT-20: outage latches on loss, stays latched across TX-only reopen ticks,
+// and clears once a reopened socket receives a valid frame.
+TEST(SocketRetry, TickSocketLinkClearsOutageAfterReopenReceivesFrame) {
+  SocketLinkHarness h;
+  ASSERT_NE(h.companion.port(), 0);
+  uint64_t t = kStartUs;
+  h.Tick(t, kTeleopEnabled);
+  ASSERT_FALSE(h.socket_retry.in_outage());
+  h.endpoint.InjectNextTickSend(protocol::UdpStatus::kSocketError, ENETUNREACH);
+  h.Tick(t += kLoopPeriodUs, kTeleopEnabled);
+  ASSERT_TRUE(h.socket_retry.in_outage());
+  h.Tick(t = kStartUs + SocketRetry::kPeriodUs, kTeleopEnabled);
+  ASSERT_TRUE(h.socket_retry.open());
+  EXPECT_TRUE(h.socket_retry.in_outage());
+  ASSERT_FALSE(h.companion.DrainFrames().empty());
+  ASSERT_TRUE(h.companion.SendCommand(h.DriveCommand(), 1, t));
+  h.Tick(t += kLoopPeriodUs, kTeleopEnabled);
+  EXPECT_FALSE(h.socket_retry.in_outage());
+  h.endpoint.InjectNextTickSend(protocol::UdpStatus::kSocketError, ENETUNREACH);
+  h.Tick(t += kLoopPeriodUs, kTeleopEnabled);
+  h.Tick(t += kLoopPeriodUs, kTeleopEnabled);
+  EXPECT_TRUE(h.socket_retry.open());
+  EXPECT_EQ(h.endpoint.reopen_calls, 2);
+}
+#endif
 
 }  // namespace

@@ -53,37 +53,22 @@ run_helper() {
 validate_prefix() {
   local p="$1"
   [ -n "$p" ] || die "invalid --prefix: must not be empty"
-  case "$p" in
-    /*) ;;
-    *) die "invalid --prefix '$p': must be an absolute path" ;;
-  esac
-  if (
-    LC_ALL=C
-    case "$p" in
-      *[[:space:][:cntrl:]]*|*[\<\>\&\"\'\\]*|*'%'*|*'$'*|*';'*) exit 0 ;;
-      *) exit 1 ;;
-    esac
-  ); then
+  case "$p" in /*) ;; *) die "invalid --prefix '$p': must be an absolute path" ;; esac
+  if (LC_ALL=C; case "$p" in *[[:space:][:cntrl:]]*|*[\<\>\&\"\'\\]*|*'%'*|*'$'*|*';'*) exit 0 ;; *) exit 1 ;; esac); then
     die "invalid --prefix: must not contain whitespace, control, quote, backslash, semicolon, XML-special, or systemd-expansion (% or \$) characters"
   fi
 }
 
 validate_user() {
-  local u="$1"
-  if (
-    LC_ALL=C
-    case "$u" in
-      [a-z_]*)
-        case "$u" in
-          *[!a-z0-9_.-]*) exit 0 ;;
-          *) exit 1 ;;
-        esac
-        ;;
-      *) exit 0 ;;
-    esac
-  ); then
+  if (LC_ALL=C; case "$1" in [a-z_]*) case "$1" in *[!a-z0-9_.-]*) exit 0 ;; *) exit 1 ;; esac ;; *) exit 0 ;; esac); then
     die "invalid --user: must match ^[a-z_][a-z0-9_.-]*$"
   fi
+}
+
+validate_pos_int() {
+  case "$1" in
+    ''|0|*[!0-9]*|??????????*) die "$2 takes a positive integer, not '$1'" ;;
+  esac
 }
 
 # Rename the link itself even when the destination names a directory.
@@ -139,11 +124,8 @@ warm_up() {
   hold_stops "the warm-up"
   save_bg
   python3 -I "$DEPLOY_HELPER" warm-up "$bundle" "${TALOS_DEPLOY_WARM_UP_TIMEOUT_S:-60}" &
-  STOP_CHILD=$!
-  STOP_PREV_BG="$STOP_CHILD"
   local status=0
-  wait "$STOP_CHILD" || status=$?
-  STOP_CHILD=""
+  wait_stop_child || status=$?
   if [ "$status" = "0" ]; then
     WARM_UP_OK=1
   elif [ "$status" = "42" ]; then
@@ -212,10 +194,7 @@ check_graph() {
   save_bg
   PYTHONDONTWRITEBYTECODE=1 "$bundle/run.sh" --describe-only \
     --output-dir "$scratch" "$AS_LAUNCH" </dev/null >"$scratch/output" 2>&1 &
-  STOP_CHILD=$!
-  STOP_PREV_BG="$STOP_CHILD"
-  wait "$STOP_CHILD" || status=$?
-  STOP_CHILD=""
+  wait_stop_child || status=$?
   if [ "$status" = "1" ] && [ "$(cat "$scratch/output")" = \
       "launcher error: unknown argument: $AS_LAUNCH" ]; then
     printf "deploy: warning: this bundle's launcher predates %s: checked with --describe-only alone, so a config that sets [robot] simulation_only = true is not refused\n" "$AS_LAUNCH" >&2
@@ -223,10 +202,7 @@ check_graph() {
     save_bg
     PYTHONDONTWRITEBYTECODE=1 "$bundle/run.sh" --describe-only \
       --output-dir "$scratch" </dev/null >"$scratch/output" 2>&1 &
-    STOP_CHILD=$!
-    STOP_PREV_BG="$STOP_CHILD"
-    wait "$STOP_CHILD" || status=$?
-    STOP_CHILD=""
+    wait_stop_child || status=$?
   fi
   if [ "$status" = "0" ]; then
     # PrintDeclaredGraph writes each diagnostic as "  warning: <subject>: ...".
@@ -296,7 +272,7 @@ check_interpreters() {
 # --- copy -------------------------------------------------------------------
 # Copies the bundle at $1 (a real path) to $2, which must not exist, so that
 # the copy runs whatever becomes of $1. talos_bundle writes no symlinks
-# (docs/DEPLOYMENT.md), but a bundle staged by Bazel's sandbox, or copied
+# (talOS/build/bundle_builder.py), but a bundle staged by Bazel's sandbox, or copied
 # with its links, is a tree of links into a build tree, which an install
 # must not keep: after a `bazel clean` it would dangle. So a link whose
 # target leaves the bundle (an absolute target, a relative one climbing out
@@ -352,6 +328,14 @@ save_bg() {
   set +u
   STOP_PREV_BG="$!"
   set -u
+}
+wait_stop_child() {
+  STOP_CHILD=$!
+  STOP_PREV_BG="$STOP_CHILD"
+  local rc=0
+  wait "$STOP_CHILD" || rc=$?
+  STOP_CHILD=""
+  return "$rc"
 }
 on_stop() {
   trap - TERM INT HUP
@@ -457,10 +441,7 @@ cmd_install() {
     hold_stops "the copy"
     save_bg
     copy_bundle "$bundle" "$dest" &
-    STOP_CHILD=$!
-    STOP_PREV_BG="$STOP_CHILD"
-    wait "$STOP_CHILD" || status=$?
-    STOP_CHILD=""
+    wait_stop_child || status=$?
     if [ "$status" != "0" ]; then
       release_stops
       discard_copy "$dest"
@@ -537,22 +518,15 @@ cmd_boot_check() {
     run_helper boot-check ${json_flag[@]+"${json_flag[@]}"} --platform="$os_name"
     return 0
   fi
-  local status settings prefs=/Library/Preferences/com.apple.SoftwareUpdate
-  status="$(filevault_status)"
-  settings="$(pmset -g 2>&1 || true)"
-  local su_check su_dl su_auto su_crit
-  su_check="$(defaults read "$prefs" AutomaticCheckEnabled 2>/dev/null || echo "not set")"
-  su_dl="$(defaults read "$prefs" AutomaticDownload 2>/dev/null || echo "not set")"
-  su_auto="$(defaults read "$prefs" AutomaticallyInstallMacOSUpdates 2>/dev/null || echo "not set")"
-  su_crit="$(defaults read "$prefs" CriticalUpdateInstall 2>/dev/null || echo "not set")"
+  local prefs=/Library/Preferences/com.apple.SoftwareUpdate
   run_helper boot-check ${json_flag[@]+"${json_flag[@]}"} \
     --platform="$os_name" \
-    --filevault="$status" \
-    --pmset="$settings" \
-    --su-check="$su_check" \
-    --su-download="$su_dl" \
-    --su-auto-install="$su_auto" \
-    --su-critical="$su_crit"
+    --filevault="$(filevault_status)" \
+    --pmset="$(pmset -g 2>&1 || true)" \
+    --su-check="$(defaults read "$prefs" AutomaticCheckEnabled 2>/dev/null || echo "not set")" \
+    --su-download="$(defaults read "$prefs" AutomaticDownload 2>/dev/null || echo "not set")" \
+    --su-auto-install="$(defaults read "$prefs" AutomaticallyInstallMacOSUpdates 2>/dev/null || echo "not set")" \
+    --su-critical="$(defaults read "$prefs" CriticalUpdateInstall 2>/dev/null || echo "not set")"
 }
 
 # --- enable-boot ------------------------------------------------------------
@@ -620,7 +594,7 @@ for parent, dirs, files in os.walk(root, onerror=lambda e: sys.exit(str(e))):
   # manual restarts included) would leave the unit failed and end
   # Restart=always. LimitRTPRIO/LimitMEMLOCK let the unprivileged service
   # take the realtime scheduling nodes request: SCHED_FIFO up to the bridge's
-  # priority 49, and mlockall (docs/NODE_DEVELOPMENT_GUIDE.md).
+  # priority 49, and mlockall (REQ-RT-01, talOS/memory/residency.h).
   # KillMode=mixed: `systemctl stop` sends SIGTERM to the launcher alone,
   # which stops its members itself (SIGINT, then SIGKILL after 2 s); systemd
   # SIGKILLs whatever remains once the launcher exits or TimeoutStopSec
@@ -671,39 +645,18 @@ WantedBy=multi-user.target
   <key>UserName</key>
   <string>$user</string>
   <key>ProgramArguments</key>
-  <array>
-    <string>$PREFIX/current/run.sh</string>
-    <string>--serve-refusal</string>
-  </array>
+  <array><string>$PREFIX/current/run.sh</string><string>--serve-refusal</string></array>
   <key>EnvironmentVariables</key>
-  <dict>
-    <key>TALOS_LOG_DIR</key>
-    <string>$PREFIX/logs</string>
-  </dict>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>ThrottleInterval</key>
-  <integer>2</integer>
-  <key>ProcessType</key>
-  <string>Interactive</string>
-  <key>SoftResourceLimits</key>
-  <dict>
-    <key>NumberOfFiles</key>
-    <integer>4096</integer>
-  </dict>
-  <key>HardResourceLimits</key>
-  <dict>
-    <key>NumberOfFiles</key>
-    <integer>4096</integer>
-  </dict>
-  <key>ExitTimeOut</key>
-  <integer>90</integer>
-  <key>StandardOutPath</key>
-  <string>/dev/null</string>
-  <key>StandardErrorPath</key>
-  <string>$stderr_log</string>
+  <dict><key>TALOS_LOG_DIR</key><string>$PREFIX/logs</string></dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>2</integer>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>SoftResourceLimits</key><dict><key>NumberOfFiles</key><integer>4096</integer></dict>
+  <key>HardResourceLimits</key><dict><key>NumberOfFiles</key><integer>4096</integer></dict>
+  <key>ExitTimeOut</key><integer>90</integer>
+  <key>StandardOutPath</key><string>/dev/null</string>
+  <key>StandardErrorPath</key><string>$stderr_log</string>
 </dict>
 </plist>
 "
@@ -774,7 +727,7 @@ $stderr_log $user:$group 644 4 1024 * NB"
 # <address>` reaches the launcher. On Linux it first takes the boot unit's
 # LimitRTPRIO=49 and LimitMEMLOCK=infinity with `ulimit` (soft and hard, as
 # systemd sets them), which needs no privilege when the caller's hard limits
-# already allow them (docs/INSTALL.md gives the one-time grant); otherwise
+# already allow them (via /etc/security/limits.d/talos.conf); otherwise
 # it starts nothing. macOS's realtime policy needs no limit. It then execs
 # run.sh, which execs the launcher, so the launcher runs in this process:
 # the pid printed first is the launcher's, and Ctrl-C reaches it alone.
@@ -828,7 +781,7 @@ cmd_run() {
     # Through `run`, a function, so the builtin sets this shell's limits
     # and --dry-run prints exactly these commands.
     if ! { run ulimit -r 49 && run ulimit -l unlimited; } 2>/dev/null; then
-      die "the realtime limits the boot service has need a one-time grant: your hard rtprio is $(ulimit -H -r) (need 49) and hard memlock $(ulimit -H -l) KiB (need unlimited); add /etc/security/limits.d/talos.conf for $(id -un) and log in again (docs/INSTALL.md \"Realtime grant for deploy.sh run\"), or for this terminal only: sudo prlimit --pid $PPID --rtprio=49:49 --memlock=unlimited:unlimited"
+      die "the realtime limits the boot service has need a one-time grant: your hard rtprio is $(ulimit -H -r) (need 49) and hard memlock $(ulimit -H -l) KiB (need unlimited); add /etc/security/limits.d/talos.conf (rtprio 49, memlock unlimited) for $(id -un) and log in again, or for this terminal only: sudo prlimit --pid $PPID --rtprio=49:49 --memlock=unlimited:unlimited"
     fi
   fi
   local where="$root"
@@ -855,46 +808,23 @@ cmd_logs() {
   local session_id="" node_name="" tail_lines="" dir=""
   while [ $# -gt 0 ]; do
     case "$1" in
-      --session)
-        [ $# -ge 2 ] || die "$synopsis"
-        session_id="$2"; shift 2 ;;
-      --session=*)
-        session_id="${1#--session=}"; shift ;;
-      --node)
-        [ $# -ge 2 ] || die "$synopsis"
-        node_name="$2"; shift 2 ;;
-      --node=*)
-        node_name="${1#--node=}"; shift ;;
+      --session) [ $# -ge 2 ] || die "$synopsis"; session_id="$2"; shift 2 ;;
+      --session=*) session_id="${1#--session=}"; shift ;;
+      --node) [ $# -ge 2 ] || die "$synopsis"; node_name="$2"; shift 2 ;;
+      --node=*) node_name="${1#--node=}"; shift ;;
       --tail)
-        if [ $# -ge 2 ]; then
-          case "$2" in
-            -*|'') tail_lines=80; shift ;;
-            *)
-              if [ -d "$2" ]; then
-                tail_lines=80; shift
-              else
-                tail_lines="$2"; shift 2
-              fi ;;
-          esac
+        if [ $# -ge 2 ] && [ -n "$2" ] && ! [ -d "$2" ] && [[ "$2" != -* ]]; then
+          tail_lines="$2"; shift 2
         else
           tail_lines=80; shift
         fi ;;
-      --tail=*)
-        tail_lines="${1#--tail=}"; shift ;;
-      -*)
-        die "unknown argument: $1 ($synopsis)" ;;
-      *)
-        [ -z "$dir" ] || die "$synopsis"
-        dir="$1"; shift ;;
+      --tail=*) tail_lines="${1#--tail=}"; shift ;;
+      -*) die "unknown argument: $1 ($synopsis)" ;;
+      *) [ -z "$dir" ] || die "$synopsis"; dir="$1"; shift ;;
     esac
   done
-  if [ -n "$tail_lines" ]; then
-    case "$tail_lines" in
-      ''|0|*[!0-9]*|??????????*) die "--tail takes a positive integer, not '$tail_lines'" ;;
-    esac
-  fi
-  dir="${dir:-$PREFIX/logs}"
-  run_helper logs "$dir" "${TALOS_LAUNCHD_STDERR:-$LAUNCHD_STDERR}" \
+  [ -z "$tail_lines" ] || validate_pos_int "$tail_lines" "--tail"
+  run_helper logs "${dir:-$PREFIX/logs}" "${TALOS_LAUNCHD_STDERR:-$LAUNCHD_STDERR}" \
     "$session_id" "$node_name" "$tail_lines"
 }
 
@@ -910,31 +840,17 @@ cmd_fetch() {
   while [ $# -gt 0 ]; do
     case "$1" in
       --latest) latest=1; shift ;;
-      --last)
-        [ $# -ge 2 ] || die "$synopsis"
-        last_n="$2"; shift 2 ;;
-      --last=*)
-        last_n="${1#--last=}"; shift ;;
+      --last) [ $# -ge 2 ] || die "$synopsis"; last_n="$2"; shift 2 ;;
+      --last=*) last_n="${1#--last=}"; shift ;;
       --incremental|--update) incremental=1; shift ;;
-      -*)
-        die "unknown argument: $1 ($synopsis)" ;;
-      *)
-        [ -z "$dest" ] || die "$synopsis"
-        dest="$1"; shift ;;
+      -*) die "unknown argument: $1 ($synopsis)" ;;
+      *) [ -z "$dest" ] || die "$synopsis"; dest="$1"; shift ;;
     esac
   done
   [ -n "$dest" ] || die "$synopsis"
-  if [ "$latest" = "1" ] && [ -n "$last_n" ]; then
-    die "--latest and --last cannot be combined ($synopsis)"
-  fi
-  if [ -n "$last_n" ]; then
-    case "$last_n" in
-      ''|0|*[!0-9]*|??????????*) die "--last takes a positive integer, not '$last_n'" ;;
-    esac
-  fi
-  if [ "$latest" = "1" ]; then
-    last_n=1
-  fi
+  [ "$latest" = "1" ] && [ -n "$last_n" ] && die "--latest and --last cannot be combined ($synopsis)"
+  [ -z "$last_n" ] || validate_pos_int "$last_n" "--last"
+  [ "$latest" = "1" ] && last_n=1
   run_helper fetch "$PREFIX/logs" "$dest" "$last_n" "$incremental"
 }
 
@@ -951,10 +867,7 @@ cmd_rollback() {
   local synopsis="usage: deploy.sh rollback [--prefix DIR] [--no-warm-up] [--verify] [--dry-run]"
   local verify=0
   while [ $# -gt 0 ]; do
-    case "$1" in
-      --verify) verify=1; shift ;;
-      *) die "$synopsis" ;;
-    esac
+    case "$1" in --verify) verify=1; shift ;; *) die "$synopsis" ;; esac
   done
   [ -L "$PREFIX/current" ] || die "no current bundle at $PREFIX/current"
   [ -L "$PREFIX/previous" ] ||
@@ -1050,11 +963,7 @@ main() {
   [ -n "$PREFIX" ] || die "invalid --prefix: must not be empty"
   case "$PREFIX" in /*) ;; *) PREFIX="$(pwd -P)/$PREFIX" ;; esac
   validate_prefix "$PREFIX"
-  if [ "${#rest[@]}" -gt 0 ]; then
-    set -- "${rest[@]}"
-  else
-    set --
-  fi
+  set -- ${rest[@]+"${rest[@]}"}
   case "$cmd" in
     install) cmd_install "$@" ;;
     enable-boot) cmd_enable_boot "$@" ;;

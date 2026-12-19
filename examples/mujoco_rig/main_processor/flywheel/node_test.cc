@@ -8,7 +8,7 @@ constexpr char kSubsystem[] = "flywheel";
 constexpr char kMotor[] = "flywheel_motor";
 constexpr char kStateTopic[] = "/flywheel/state";
 
-// The node test matrix, docs/TESTING.md §7 in the talos repository.
+// The node test matrix (//tools:check_node_matrix) in the talos repository.
 class FlywheelTest : public mujoco_rig::testing::SingleMotorMatrixFixture<
                          Flywheel, kSubsystem, kMotor, kStateTopic> {};
 

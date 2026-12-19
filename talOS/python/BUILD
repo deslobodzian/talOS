@@ -56,13 +56,14 @@ py_library(
 py_test(
     name = "parity_test",
     size = "small",
-    srcs = ["parity_test.py"],
-    legacy_create_init = False,
-    # ctypes cannot initialize sanitizer runtimes inside the Python host.
-    tags = [
-        "no_asan",
-        "no_tsan",
+    srcs = [
+        "parity_test.py",
+        "//talOS/build:py_sanitizer_wrapper.py",
     ],
+    env = {"TALOS_PY_TEST_MAIN": "$(rlocationpath parity_test.py)"},
+    legacy_create_init = False,
+    main = "//talOS/build:py_sanitizer_wrapper.py",
+    precompile = "disabled",
     deps = [
         ":parity",
         ":test_messages_py",
@@ -96,13 +97,14 @@ py_library(
 py_test(
     name = "mechanisms_test",
     size = "small",
-    srcs = ["mechanisms_test.py"],
-    legacy_create_init = False,
-    # ctypes cannot initialize sanitizer runtimes inside the Python host.
-    tags = [
-        "no_asan",
-        "no_tsan",
+    srcs = [
+        "mechanisms_test.py",
+        "//talOS/build:py_sanitizer_wrapper.py",
     ],
+    env = {"TALOS_PY_TEST_MAIN": "$(rlocationpath mechanisms_test.py)"},
+    legacy_create_init = False,
+    main = "//talOS/build:py_sanitizer_wrapper.py",
+    precompile = "disabled",
     deps = [
         ":mechanisms",
         ":testing",
@@ -113,13 +115,14 @@ py_test(
 py_test(
     name = "dynamic_action_test",
     size = "small",
-    srcs = ["dynamic_action_test.py"],
-    legacy_create_init = False,
-    # ctypes cannot initialize sanitizer runtimes inside the Python host.
-    tags = [
-        "no_asan",
-        "no_tsan",
+    srcs = [
+        "dynamic_action_test.py",
+        "//talOS/build:py_sanitizer_wrapper.py",
     ],
+    env = {"TALOS_PY_TEST_MAIN": "$(rlocationpath dynamic_action_test.py)"},
+    legacy_create_init = False,
+    main = "//talOS/build:py_sanitizer_wrapper.py",
+    precompile = "disabled",
     deps = [
         ":testing",
         "//talOS/msgs:control_py",
@@ -137,13 +140,14 @@ talos_messages(
 py_test(
     name = "node_config_test",
     size = "small",
-    srcs = ["node_config_test.py"],
-    legacy_create_init = False,
-    # ctypes cannot initialize sanitizer runtimes inside the Python host.
-    tags = [
-        "no_asan",
-        "no_tsan",
+    srcs = [
+        "node_config_test.py",
+        "//talOS/build:py_sanitizer_wrapper.py",
     ],
+    env = {"TALOS_PY_TEST_MAIN": "$(rlocationpath node_config_test.py)"},
+    legacy_create_init = False,
+    main = "//talOS/build:py_sanitizer_wrapper.py",
+    precompile = "disabled",
     deps = [":testing"],
 )
 
@@ -156,17 +160,20 @@ py_library(
 py_test(
     name = "talos_test",
     size = "small",
-    srcs = ["talos_test.py"],
+    srcs = [
+        "talos_test.py",
+        "//talOS/build:py_sanitizer_wrapper.py",
+    ],
     # node_api.cc's static_asserts are the struct layouts the ctypes mirror
     # is checked against.
     data = ["//talOS/node_api:node_api.cc"],
-    env = {"TALOS_ABI_SOURCE": "$(rlocationpath //talOS/node_api:node_api.cc)"},
+    env = {
+        "TALOS_ABI_SOURCE": "$(rlocationpath //talOS/node_api:node_api.cc)",
+        "TALOS_PY_TEST_MAIN": "$(rlocationpath talos_test.py)",
+    },
     legacy_create_init = False,
-    # ctypes cannot initialize sanitizer runtimes inside the Python host.
-    tags = [
-        "no_asan",
-        "no_tsan",
-    ],
+    main = "//talOS/build:py_sanitizer_wrapper.py",
+    precompile = "disabled",
     deps = [
         ":talos_test_support",
         ":test_messages_py",
@@ -178,13 +185,14 @@ py_test(
 py_test(
     name = "talos_devices_test",
     size = "small",
-    srcs = ["talos_devices_test.py"],
-    legacy_create_init = False,
-    # ctypes cannot initialize sanitizer runtimes inside the Python host.
-    tags = [
-        "no_asan",
-        "no_tsan",
+    srcs = [
+        "talos_devices_test.py",
+        "//talOS/build:py_sanitizer_wrapper.py",
     ],
+    env = {"TALOS_PY_TEST_MAIN": "$(rlocationpath talos_devices_test.py)"},
+    legacy_create_init = False,
+    main = "//talOS/build:py_sanitizer_wrapper.py",
+    precompile = "disabled",
     deps = [
         ":talos_test_support",
         ":test_messages_py",
@@ -195,13 +203,14 @@ py_test(
 py_test(
     name = "talos_targets_test",
     size = "small",
-    srcs = ["talos_targets_test.py"],
-    legacy_create_init = False,
-    # ctypes cannot initialize sanitizer runtimes inside the Python host.
-    tags = [
-        "no_asan",
-        "no_tsan",
+    srcs = [
+        "talos_targets_test.py",
+        "//talOS/build:py_sanitizer_wrapper.py",
     ],
+    env = {"TALOS_PY_TEST_MAIN": "$(rlocationpath talos_targets_test.py)"},
+    legacy_create_init = False,
+    main = "//talOS/build:py_sanitizer_wrapper.py",
+    precompile = "disabled",
     deps = [
         ":talos_test_support",
         ":test_messages_py",
@@ -212,13 +221,14 @@ py_test(
 py_test(
     name = "safety_parity_test",
     size = "small",
-    srcs = ["safety_parity_test.py"],
-    legacy_create_init = False,
-    # ctypes cannot initialize sanitizer runtimes inside the Python host.
-    tags = [
-        "no_asan",
-        "no_tsan",
+    srcs = [
+        "safety_parity_test.py",
+        "//talOS/build:py_sanitizer_wrapper.py",
     ],
+    env = {"TALOS_PY_TEST_MAIN": "$(rlocationpath safety_parity_test.py)"},
+    legacy_create_init = False,
+    main = "//talOS/build:py_sanitizer_wrapper.py",
+    precompile = "disabled",
     deps = [
         ":mechanisms",
         ":test_messages_py",
@@ -274,15 +284,18 @@ cc_binary(
 py_test(
     name = "messages_test",
     size = "small",
-    srcs = ["messages_test.py"],
-    data = [":messages_golden"],
-    env = {"TALOS_MESSAGES_GOLDEN": "$(rlocationpath :messages_golden)"},
-    legacy_create_init = False,
-    # Imports talos, loading instrumented ctypes libraries in a Python host.
-    tags = [
-        "no_asan",
-        "no_tsan",
+    srcs = [
+        "messages_test.py",
+        "//talOS/build:py_sanitizer_wrapper.py",
     ],
+    data = [":messages_golden"],
+    env = {
+        "TALOS_MESSAGES_GOLDEN": "$(rlocationpath :messages_golden)",
+        "TALOS_PY_TEST_MAIN": "$(rlocationpath messages_test.py)",
+    },
+    legacy_create_init = False,
+    main = "//talOS/build:py_sanitizer_wrapper.py",
+    precompile = "disabled",
     deps = [
         ":talos",
         ":test_messages_py",
@@ -300,17 +313,18 @@ py_test(
 py_test(
     name = "differential_parity_test",
     size = "small",
-    srcs = ["differential_parity_test.py"],
+    srcs = [
+        "differential_parity_test.py",
+        "//talOS/build:py_sanitizer_wrapper.py",
+    ],
     data = ["//talOS/node_api:libdifferential_parity_nodes.so"],
     env = {
         "TALOS_PARITY_NODES_LIB": "$(rlocationpath //talOS/node_api:libdifferential_parity_nodes.so)",
+        "TALOS_PY_TEST_MAIN": "$(rlocationpath differential_parity_test.py)",
     },
     legacy_create_init = False,
-    # ctypes cannot initialize sanitizer runtimes inside the Python host.
-    tags = [
-        "no_asan",
-        "no_tsan",
-    ],
+    main = "//talOS/build:py_sanitizer_wrapper.py",
+    precompile = "disabled",
     deps = [
         ":mechanisms",
         ":parity",
@@ -324,26 +338,28 @@ py_test(
 py_test(
     name = "phoenix6_devices_test",
     size = "small",
-    srcs = ["phoenix6_devices_test.py"],
-    legacy_create_init = False,
-    # ctypes cannot initialize sanitizer runtimes inside the Python host.
-    tags = [
-        "no_asan",
-        "no_tsan",
+    srcs = [
+        "phoenix6_devices_test.py",
+        "//talOS/build:py_sanitizer_wrapper.py",
     ],
+    env = {"TALOS_PY_TEST_MAIN": "$(rlocationpath phoenix6_devices_test.py)"},
+    legacy_create_init = False,
+    main = "//talOS/build:py_sanitizer_wrapper.py",
+    precompile = "disabled",
     deps = [":testing"],
 )
 
 py_test(
     name = "tuning_test",
     size = "small",
-    srcs = ["tuning_test.py"],
-    legacy_create_init = False,
-    # ctypes cannot initialize sanitizer runtimes inside the Python host.
-    tags = [
-        "no_asan",
-        "no_tsan",
+    srcs = [
+        "tuning_test.py",
+        "//talOS/build:py_sanitizer_wrapper.py",
     ],
+    env = {"TALOS_PY_TEST_MAIN": "$(rlocationpath tuning_test.py)"},
+    legacy_create_init = False,
+    main = "//talOS/build:py_sanitizer_wrapper.py",
+    precompile = "disabled",
     deps = [
         ":testing",
         "//talOS/msgs:tuning_py",
@@ -353,12 +369,13 @@ py_test(
 py_test(
     name = "fms_and_stubs_test",
     size = "small",
-    srcs = ["fms_and_stubs_test.py"],
-    legacy_create_init = False,
-    # ctypes cannot initialize sanitizer runtimes inside the Python host.
-    tags = [
-        "no_asan",
-        "no_tsan",
+    srcs = [
+        "fms_and_stubs_test.py",
+        "//talOS/build:py_sanitizer_wrapper.py",
     ],
+    env = {"TALOS_PY_TEST_MAIN": "$(rlocationpath fms_and_stubs_test.py)"},
+    legacy_create_init = False,
+    main = "//talOS/build:py_sanitizer_wrapper.py",
+    precompile = "disabled",
     deps = [":testing"],
 )

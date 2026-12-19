@@ -29,9 +29,10 @@ protocol::UdpStatus Endpoint::Tick(uint64_t now_us, bool enabled) {
   const auto prior = gateway_.snapshot();
   const uint64_t expiry_us = gateway_.command_expiry_us();
   const bool drain_before_tick =
-      gateway_.configured() && !gateway_.configuring() && enabled &&
-      (prior.flags & kEnabled) != 0 && (prior.flags & kHardwareFault) == 0 &&
-      now_us >= prior.sample_time_us && (expiry_us == 0 || now_us < expiry_us);
+      gateway_.configured() && !gateway_.configuring() &&
+      !gateway_.tuning_pending() && enabled && (prior.flags & kEnabled) != 0 &&
+      (prior.flags & kHardwareFault) == 0 && now_us >= prior.sample_time_us &&
+      (expiry_us == 0 || now_us < expiry_us);
 
   auto ack_status = protocol::UdpStatus::kOk;
   const auto ack_needs_new_socket = [&] {
@@ -51,6 +52,12 @@ protocol::UdpStatus Endpoint::Tick(uint64_t now_us, bool enabled) {
     }
     // This one, or one whose send failed on an earlier tick.
     ack_status = Worse(ack_status, SendAck(now_us));
+    if (const auto tuning_ack = gateway_.TakeCompletedTuningAck()) {
+      QueueTuningAck(*tuning_ack);
+    }
+    if (!ack_needs_new_socket()) {
+      ack_status = Worse(ack_status, SendTuningAck(now_us));
+    }
   };
 
   const auto drain_and_accept = [&] {
@@ -154,13 +161,20 @@ protocol::UdpStatus Endpoint::Tick(uint64_t now_us, bool enabled) {
       if (frame.header.type == protocol::FrameType::kHardwareTuning) {
         MotorTuningRequest req{};
         if (Decode({frame.payload, frame.payload_size}, req)) {
-          const MotorTuningAck ack = gateway_.ApplyTuning(req);
-          std::array<uint8_t, kMotorTuningAckSize> ack_buf{};
-          const auto ack_len = Encode(ack, ack_buf);
-          if (ack_len > 0 && !ack_needs_new_socket()) {
-            ack_status =
-                Worse(ack_status, Send(protocol::FrameType::kHardwareTuningAck,
-                                       now_us, ack_buf.data(), ack_len));
+          MotorTuningAck immediate_ack{};
+          if (!gateway_.BeginApplyTuning(req, immediate_ack)) {
+            QueueTuningAck(immediate_ack);
+            if (!ack_needs_new_socket()) {
+              ack_status = Worse(ack_status, SendTuningAck(now_us));
+            }
+          } else if (const auto done_ack = gateway_.TakeCompletedTuningAck()) {
+            QueueTuningAck(*done_ack);
+            if (!ack_needs_new_socket()) {
+              ack_status = Worse(ack_status, SendTuningAck(now_us));
+            }
+          } else if (gateway_.tuning_pending()) {
+            // An unsent tuning ACK is superseded by this in-flight request.
+            tuning_ack_size_ = 0;
           }
         }
         continue;

@@ -579,8 +579,7 @@ class StateMachine(_OnNode, Generic[_StateT]):
         """Seconds since go() entered the state: elapsed time, so it
         includes a stall the node did not observe (a state entered 30 ms
         before a 600 ms stall reads 0.63 s on the first tick back). Do not
-        let it permit an action; see docs/NODE_DEVELOPMENT_GUIDE.md
-        "Durations across a stall"."""
+        let it permit an action across a stall."""
         return _abi.value(lib.talos_state_machine_time_in_state_ns(
             self._node, self._index), 0) / _NS
 
@@ -719,8 +718,7 @@ def cpp_node(library_path: str, name: str = "main") -> type[Any]:
 
     Built inside a Python node class, the hosted class's update() runs each
     tick before the Python class's own update(), and several hosted classes
-    run in the order they were built (docs/NODE_DEVELOPMENT_GUIDE.md, "C++
-    nodes hosted from Python")."""
+    run in the order they were built."""
     resolved = _resolve_library(library_path)
     cdll = ctypes.CDLL(resolved)
     fn = getattr(cdll, f"talos_cpp_node_{name}")

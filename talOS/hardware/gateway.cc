@@ -268,6 +268,9 @@ void Gateway::Tick(uint64_t now, bool enabled) {
       backend_.Neutral();
     }
   }
+  if (tuning_pending_) {
+    PollTuning();
+  }
   // After the configure block: a configuration committed in this tick
   // (CommitConfiguration) sets the count this State's slot comes from.
   PlaceCanBusSlot();
@@ -311,11 +314,12 @@ void Gateway::Tick(uint64_t now, bool enabled) {
   if (!healthy_ && (was_healthy || active_)) Invalidate();
   PollResets();
   JudgeMaskedLoss(was_healthy);
+  if (tuning_pending_ && active_) Invalidate();
   // A watchdog stop is not a one-shot: with no accepted command in force,
   // refresh neutral every tick (as disabled/fault do) so a dropped neutral is
   // retried until a fresh command supersedes it.
   if (!active_ || !enabled_ || !config_.commissioned || faulted() ||
-      !healthy_ || !configured_) {
+      !healthy_ || !configured_ || tuning_pending_) {
     backend_.Neutral();
   }
 }
@@ -357,13 +361,14 @@ bool Gateway::Accept(const Command& c, uint64_t sequence, uint64_t now) {
     }
     return false;
   }
-  if (faulted() || configuring_ || !healthy_ || mismatched) {
-    // During total loss, a latched fault, or an in-progress configure every
-    // node flushes neutral (the State carries the hardware fault or
+  if (faulted() || configuring_ || tuning_pending_ || !healthy_ || mismatched) {
+    // During total loss, a latched fault, or an in-progress configure/tuning
+    // every node flushes neutral (the State carries the hardware fault or
     // unconfigured flags) and the bridge forwards the merge with that state's
     // own epoch: refusing that is the gate working too.
-    const bool loss_neutral = (!healthy_ || faulted() || configuring_) &&
-                              !mismatched && DrivesNothing(c, config_);
+    const bool loss_neutral =
+        (!healthy_ || faulted() || configuring_ || tuning_pending_) &&
+        !mismatched && DrivesNothing(c, config_);
     if (!superseded_neutral && !loss_neutral) {
       ++state_.counters.rejected_command_count;
     }

@@ -35,7 +35,7 @@ class RegistrationPeer;  // ring_registration_test.cc
 // header; every later attach with a different hash throws, naming both
 // types, even when the sizes agree.
 //
-// Segment lifetime (talOS/rtms/README.md "Segment lifetime"). Under the
+// Segment lifetime. Under the
 // launcher a session owns every declared topic (session_owner): it creates
 // each segment under the name's creation lock (ShmNameLock) and unlinks it
 // when the session ends. Standalone queues (tools, tests) create on first
@@ -67,7 +67,7 @@ class RTMSQueue {
   // Frees reader slot `id` if this queue claimed it and still holds it.
   void release_reader(std::size_t id) noexcept;
 
-  // Wake channel (README.md "Wake channel"). Records the wake receiver for
+  // Wake channel. Records the wake receiver for
   // a reader slot this queue holds; 0 disables.
   void set_reader_wake(std::size_t reader_id, std::uint64_t wake_id);
   // Asks to be notified on the next publication, then reports whether the
@@ -78,11 +78,12 @@ class RTMSQueue {
   // Notifications this queue object has sent as a writer (process-local).
   std::uint64_t wakes_sent() const { return wakes_sent_; }
   // Of those, the ones lost for a reason other than the receiver being gone
-  // (WakeOutcome::FAILED). Process-local; the first is also logged to stderr
-  // with the topic and error. Safe to read from any thread while publishing.
+  // (WakeOutcome::FAILED). Process-local; safe to read from any thread while
+  // publishing.
   std::uint64_t wake_failures() const {
     return wake_failures_.load(std::memory_order_relaxed);
   }
+  int wake_sender_fd() const noexcept { return wake_sender_.fd(); }
   // Frees every reader slot whose claiming process has died. Returns how
   // many it freed.
   std::size_t reclaim_dead_readers();
@@ -205,8 +206,10 @@ class RTMSQueue {
   bool opened_here() const;
   // State word register_reader() claimed each slot with, 0 when unheld.
   std::array<std::uint64_t, MAX_READERS> registered_{};
-  // As a writer: one cached wake endpoint per reader slot and delivery counts.
-  std::array<talos::WakeSender, MAX_READERS> wake_senders_{};
+  // As a writer: one shared unconnected datagram wake sender, precomputed
+  // per-slot reader targets, and delivery counts.
+  talos::WakeSender wake_sender_{};
+  std::array<talos::WakeTarget, MAX_READERS> wake_targets_{};
   std::uint64_t wakes_sent_{0};
   std::atomic<std::uint64_t> wake_failures_{0};
 };

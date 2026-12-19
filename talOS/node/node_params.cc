@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -111,6 +112,12 @@ std::vector<double> DoubleList(const Node& node, std::string_view key,
       d = element.value<double>();
     }
     if (!d) ElementError(node, key, subsystem, expected, i, element);
+    if (!std::isfinite(*d)) {
+      NodeAccess::param_error(node, key,
+                              std::string{expected} + "; element " +
+                                  std::to_string(i) + " is not finite",
+                              subsystem);
+    }
     out.push_back(*d);
   }
   return out;
@@ -142,7 +149,12 @@ std::optional<double> NodeDetail::find_double(const Node& node,
   const auto value = node.impl_->Param(key, subsystem);
   if (!value) return std::nullopt;
   if (value.is_floating_point() || value.is_integer()) {
-    if (auto d = value.value<double>()) return d;
+    if (auto d = value.value<double>()) {
+      if (!std::isfinite(*d)) {
+        param_error(node, key, "must be a finite number", subsystem);
+      }
+      return d;
+    }
   }
   param_error(node, key, "must be a number", subsystem);
 }
@@ -184,7 +196,12 @@ std::optional<ParamValue> NodeAccess::find_param(const Node& node,
   if (auto b = value.value_exact<bool>()) return ParamValue{*b};
   if (auto i = value.value_exact<std::int64_t>()) return ParamValue{*i};
   if (value.is_floating_point()) {
-    if (auto d = value.value<double>()) return ParamValue{*d};
+    if (auto d = value.value<double>()) {
+      if (!std::isfinite(*d)) {
+        param_error(node, key, "must be a finite number", subsystem);
+      }
+      return ParamValue{*d};
+    }
   }
   if (auto s = value.value_exact<std::string>()) {
     return ParamValue{*std::move(s)};

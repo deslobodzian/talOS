@@ -1,6 +1,6 @@
 """Test-only harness support for telling a host's stall from the product's.
 
-A long simulation test (the bench soak, docs/TESTING.md §6.7) judges span
+A long simulation test (the bench soak, talOS/process/host_qualification.h) judges span
 bounds such as an owner's request gaps on a host that can stop some or all of
 its processes. This module reads what such a test needs from its session's
 event logs (each member's late timers and silences, the whole graph's

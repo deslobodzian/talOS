@@ -1,6 +1,6 @@
 // Minimal Studio bridge test fixture for //talOS/build's talos_sim_test
-// studio=True checks (kept inside talOS/ so talOS/ never depends on studio/,
-// RULES.md 5). Speaks the launcher's studio_bridge contract: --describe,
+// studio=True checks (kept inside talOS/ so talOS/ never depends on studio/).
+// Speaks the launcher's studio_bridge contract: --describe,
 // ephemeral TCP port bind + `listening <port>`, live registry row with
 // observer tier + matching watcher endpoint, and clean SIGINT/SIGTERM stop.
 

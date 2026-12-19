@@ -1,8 +1,8 @@
 // The Driver Station packet's encoding, pinned to the hardware protocol
-// version it travels under (docs/DATA_FLOW.md, "UDP frame and payload
-// sizes"); talOS/hardware/wire_golden_test.cc pins the State and Command
-// the same way, and says why. Every value is exactly representable, so the
-// bytes are the same on every host.
+// version it travels under (tools/data_flow_sizes_test.cc, REQ-DEV-35);
+// talOS/hardware/wire_golden_test.cc pins the State and Command the same way,
+// and says why. Every value is exactly representable, so the bytes are the same
+// on every host.
 
 #include <gtest/gtest.h>
 
@@ -68,7 +68,7 @@ DriverStationData FullPacket() {
 }
 
 // Guards: the Driver Station packet bytes of protocol kGoldenVersion. A
-// failure here is a wire change: bump kProtocolVersion (docs/DATA_FLOW.md)
+// failure here is a wire change: bump kProtocolVersion (talOS/protocol/types.h)
 // and regenerate the constants above from the values this prints.
 // REQ-OPS-51
 TEST(WireGolden, DriverStationBytesBelongToTheirProtocolVersion) {

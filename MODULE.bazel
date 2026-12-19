@@ -26,7 +26,7 @@ bazel_dep(name = "googletest", version = "1.17.0.bcr.2")
 bazel_dep(name = "platforms", version = "1.1.0")
 
 # Message schemas, flatc compiler, and C++ runtime for topics and telemetry.
-bazel_dep(name = "flatbuffers", version = "25.12.19")
+bazel_dep(name = "flatbuffers", version = "25.9.23")
 
 # Build helpers (copy_to_bin and build stamping for bundles and Studio).
 bazel_dep(name = "aspect_bazel_lib", version = "2.22.5")
@@ -75,36 +75,54 @@ configuration_http_archive(
 bazel_dep(name = "nlohmann_json", version = "3.12.0.bcr.1")
 
 # MuJoCo rigid-body physics, built from source as MuJoCo's library target
-# @mujoco//:mujoco. No Python bindings or viewer; the target also compiles and
-# links the classic OpenGL renderer and UI code, unused here, with no GLFW and
-# no link-time GL. Used only under //talOS/simulation/mujoco
-# (tools/check_layers.py refuses it elsewhere). 3.17.0 rather than 4.0.x:
-# 4.0.x would raise rules_python, apple_support and rules_cc for the whole
-# repository, and 4.0.0 has a sparse-solver bug.
-bazel_dep(name = "mujoco", version = "3.17.0")
+# @mujoco//:mujoco via //third_party:mujoco.bzl rather than a BCR bazel_dep
+# with single_version_override, because Bazel ignores overrides in non-root
+# modules: downstream robot repositories depending on talos would otherwise
+# build unpatched MuJoCo 3.17.0 and fail ASan/UBSan/TSan. No Python bindings
+# or viewer; used only under //talOS/simulation/mujoco (tools/check_layers.py
+# refuses it elsewhere). 3.17.0 rather than 4.0.x: 4.0.x would raise
+# rules_python, apple_support and rules_cc for the whole repository, and 4.0.0
+# has a sparse-solver bug.
+#
+# Direct BCR pins for MuJoCo 3.17.0's C/C++ build dependencies (required
+# because http_archive inside mujoco_ext resolves against talos's module
+# scope).
 
-# Root-only: one patch per undefined behaviour / data race MuJoCo 3.17.0 (and
-# upstream main) has that --config=asan's UBSan or --config=tsan reports, none
-# changing what MuJoCo computes (docs/INSTALL.md lists them; TODO.md SIM-12):
-# `mjCMesh_::transformed_` and `mjCFlex_::interpolated` have no initializer
-# and are copied with every default class (parsing, `mjs_attach`),
-# `mju_copy`, `mju_zero`, `mju_copyInt` and `mju_zeroInt` pass the NULL, empty
-# arrays of a model with no degrees of freedom to `memcpy` and `memset`, and
-# `mj_stackBytesAvailable` reads `d->pstack` non-atomically while worker
-# threads in `mju_dispatch` atomically increment `d->pstack` in `stackalloc`.
-# A repository depending on talOS builds MuJoCo as upstream ships it unless it
-# mirrors these overrides, and only its own sanitizer runs report them. Drop
-# each patch on the MuJoCo release that fixes its defect.
-single_version_override(
-    module_name = "mujoco",
-    patch_strip = 1,
-    patches = [
-        "//third_party:mujoco_mesh_transformed_init.patch",
-        "//third_party:mujoco_flex_interpolated_init.patch",
-        "//third_party:mujoco_vector_copy_empty.patch",
-        "//third_party:mujoco_stack_bytes_available_atomic.patch",
-    ],
-)
+# Starlark common_settings (bool_flag) loaded by MuJoCo's root BUILD.bazel.
+bazel_dep(name = "bazel_skylib", version = "1.9.0")
+
+# Convex collision detection library (libccd) linked by MuJoCo's engine.
+bazel_dep(name = "ccd", version = "2.1.0.bcr.2")
+
+# PNG image decoding used by MuJoCo's texture/heightfield loader.
+bazel_dep(name = "lodepng", version = "0.0.0-20250506-17d08dd")
+
+# Marching-cubes SDF/mesh utility headers used by MuJoCo's user modeler.
+bazel_dep(name = "marchingcubecpp", version = "0.0.0-20230911-f03a1b3")
+
+# Zip/inflate library used by MuJoCo's .mjz archive XML reader.
+bazel_dep(name = "miniz", version = "3.1.1")
+
+# Convex hull computation (Qhull) used by MuJoCo's mesh collision compiler.
+bazel_dep(name = "qhull", version = "8.0.2.bcr.1")
+
+# Wavefront OBJ mesh decoder used by MuJoCo's obj_decoder plugin target.
+bazel_dep(name = "tinyobjloader", version = "2.0.0-rc1.bcr.2")
+
+# XML parser used by MuJoCo's MJCF reader and .mjz loader.
+bazel_dep(name = "tinyxml2", version = "11.0.0")
+
+# Abseil utilities referenced by upstream MuJoCo BUILD targets.
+bazel_dep(name = "abseil-cpp", version = "20260107.1")
+
+# Eigen linear algebra headers referenced by upstream MuJoCo BUILD targets.
+bazel_dep(name = "eigen", version = "5.0.1.bcr.2")
+
+# Portable patched MuJoCo 3.17.0 archive (SIM-12): patches mjCMesh_::transformed_
+# and mjCFlex_::interpolated default initialization, empty-array memcpy/memset in
+# mju_copy/mju_zero, and atomic d->pstack read in mj_stackBytesAvailable.
+mujoco_ext = use_extension("//third_party:mujoco.bzl", "mujoco_ext")
+use_repo(mujoco_ext, "mujoco")
 
 # Hedron's Compile Commands Extractor for Bazel
 # https://github.com/hedronvision/bazel-compile-commands-extractor

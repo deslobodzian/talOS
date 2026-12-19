@@ -1,7 +1,7 @@
 """MuJoCo dependency confinement and standalone gateway plugin verification.
 
 Ensures only `talOS/simulation/mujoco/` depends on `@mujoco` inside talOS
-(docs/METHODOLOGY.md §13), refuses `MODULE.bazel` repo_name/use_repo aliases,
+(REQ-SIM-01), refuses `MODULE.bazel` repo_name/use_repo aliases,
 and fail-closed verifies standalone robot repository MuJoCo gateway plugin
 packages (`talos_mujoco_gateway`).
 """
@@ -24,7 +24,7 @@ from .starlark import (
 )
 
 
-# The MuJoCo dependency (docs/METHODOLOGY.md §13): only packages under
+# The MuJoCo dependency (REQ-SIM-01): only packages under
 # MUJOCO_PACKAGE may name `@mujoco`, so no node and not the RoboRIO program
 # links it. Every tracked BUILD, BUILD.bazel and `.bzl` file elsewhere is
 # scanned, talOS/ and tools/ included.

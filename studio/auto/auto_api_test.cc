@@ -5,8 +5,12 @@
 #include <gtest/gtest.h>
 #include <sys/stat.h>
 
+#include <atomic>
+#include <cerrno>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <numbers>
 #include <string>
@@ -1204,6 +1208,67 @@ TEST(AutoApiTest, DiskConflictReloadAndForceOverwrite) {
   EXPECT_NE(ReadTextFile(path_file).find("3.1"), std::string::npos);
   ASSERT_EQ(save_routine({"wait 1.25"}, true).status, 200);
   EXPECT_NE(ReadTextFile(auto_toml).find("wait 1.25"), std::string::npos);
+}
+
+// Guards: ComputeConfigSha256 uses posix_spawn with isolated envp (no fork +
+// setenv race) and bounds/kills hanging bundle_builder subprocesses.
+// REQ-SAFE-35
+TEST(AutoApiTest, SpawnedConfigSha256IsolatesEnvAndTimesOutHangingChild) {
+  const ScopedTempDir ws = MakeWorkspace();
+  const fs::path& root = ws.path();
+
+  const fs::path good_stub = root / "bundle_builder_ok.sh";
+  WriteTextFile(good_stub,
+                "#!/bin/sh\n"
+                "printf '%064d\\n' \"${TALOS_TEST_ENV_DIGIT:-0}\"\n");
+  ASSERT_EQ(::chmod(good_stub.c_str(), 0700), 0);
+
+  constexpr int kThreads = 4;
+  std::atomic<int> failures{0};
+  std::vector<std::thread> workers;
+  workers.reserve(kThreads);
+  for (int t = 0; t < kThreads; ++t) {
+    workers.emplace_back([&, t]() {
+      Options opts;
+      opts.robot_dir = root;
+      opts.bundle_builder_path = good_stub;
+      opts.bundle_builder_env.emplace_back("TALOS_TEST_ENV_DIGIT",
+                                           std::to_string(t + 1));
+      AutoApi api(opts);
+      const json proj = json::parse(api.GetProject().body);
+      const std::string expected = std::string(63, '0') + std::to_string(t + 1);
+      if (proj.value("config_sha256", std::string{}) != expected) {
+        failures.fetch_add(1);
+      }
+    });
+  }
+  for (auto& w : workers) w.join();
+  EXPECT_EQ(failures.load(), 0);
+  EXPECT_EQ(::getenv("TALOS_TEST_ENV_DIGIT"), nullptr);
+
+  const fs::path pid_file = root / "hanging_child.pid";
+  const fs::path hang_stub = root / "bundle_builder_hang.sh";
+  WriteTextFile(hang_stub,
+                "#!/bin/sh\n"
+                "echo $$ > \"" +
+                    pid_file.string() +
+                    "\"\n"
+                    "exec sleep 60\n");
+  ASSERT_EQ(::chmod(hang_stub.c_str(), 0700), 0);
+
+  Options hang_opts;
+  hang_opts.robot_dir = root;
+  hang_opts.bundle_builder_path = hang_stub;
+  AutoApi hang_api(hang_opts);
+
+  const json hang_proj = json::parse(hang_api.GetProject().body);
+  EXPECT_EQ(hang_proj.value("config_sha256", std::string{}), "");
+
+  ASSERT_TRUE(fs::exists(pid_file));
+  const int child_pid = std::stoi(ReadTextFile(pid_file));
+  ASSERT_GT(child_pid, 1);
+  EXPECT_EQ(::kill(child_pid, 0), -1);
+  EXPECT_EQ(errno, ESRCH);
 }
 
 }  // namespace

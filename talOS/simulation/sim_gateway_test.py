@@ -1375,6 +1375,118 @@ class SimGatewayStartup(unittest.TestCase):
             self.assertEqual(during, fault_voltage_v)
             self.assertIsNotNone(after, "supply never recovered after fault ended")
 
+    # REQ-DEV-53: --mass-scale, --friction-scale, and --cg-offset-m (Z)
+    # measurably alter PhysicsSimBackend flywheel inertia and chassis traction.
+    def test_physics_mass_friction_and_cg_z_perturbations_apply(self):
+        def measure(tmp, overlay, extra_args):
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
+                peer.bind(("127.0.0.1", 0))
+                peer.settimeout(0.1)
+                gateway_port, _ = udp_ports()
+                cmd = [
+                    str(binary()), "--config", str(overlay), "--physics",
+                    "--port", str(gateway_port),
+                    "--remote-port", str(peer.getsockname()[1]),
+                    "--duration-s", "0.5", *extra_args,
+                ]
+                with subprocess.Popen(
+                        cmd, env=_isolated_env(self, tmp),
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        text=True) as proc:
+                    cmd_seq, first_cmd_us, result = 0, None, None
+                    try:
+                        for _ in range(150):
+                            try:
+                                packet = peer.recv(4096)
+                            except socket.timeout:
+                                if proc.poll() is not None:
+                                    break
+                                continue
+                            if struct.unpack_from("<H", packet, 12)[0] != 20:
+                                continue
+                            cfg_id, boot_id, epoch, t_us, last_seq = (
+                                struct.unpack_from("<QQQQQ", packet, 40))
+                            motors, _ = struct.unpack_from(
+                                "<BB", packet, STATE_COUNTS_OFFSET)
+                            base_off = FRAME_HEADER_BYTES + STATE_BASE_BYTES
+                            parsed = [
+                                struct.unpack_from(
+                                    "<HBdd", packet,
+                                    base_off + MOTOR_SAMPLE_BYTES * i)
+                                for i in range(motors)
+                            ]
+                            _, _, _, yaw_rps = struct.unpack_from(
+                                "<HBdf", packet,
+                                base_off + MOTOR_SAMPLE_BYTES * motors)
+                            if last_seq > 0:
+                                first_cmd_us = first_cmd_us or t_us
+                                if (t_us - first_cmd_us) >= 150_000:
+                                    result = (parsed[0][3], yaw_rps)
+                                    break
+                            demands = [(parsed[0][0], 1, 1.0),
+                                       (parsed[1][0], 1, -1.0),
+                                       (parsed[2][0], 0, 0.0),
+                                       (parsed[3][0], 1, 1.0),
+                                       (parsed[4][0], 0, 0.0)]
+                            cmd_seq += 1
+                            payload = bytearray(struct.pack(
+                                "<QQQQHHHH", cfg_id, boot_id, epoch, t_us,
+                                len(demands), 0, 0, 0))
+                            for m_id, mode, demand in demands:
+                                payload += struct.pack(
+                                    "<HBBdd", m_id, mode, 0, demand, 0.0)
+                            hdr = struct.pack("<HHQQII", 21, 0, cmd_seq, t_us,
+                                              len(payload), 0)
+                            peer.sendto(packet[:12] + hdr + payload,
+                                        ("127.0.0.1", gateway_port))
+                        stdout, stderr = proc.communicate(timeout=5)
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.communicate()
+                    self.assertEqual(proc.returncode, 0, stdout + stderr)
+                    self.assertIsNotNone(result)
+                    return result
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "robot.toml"
+            base.write_text(
+                '[robot]\nname = "perturb_test"\nperiod_us = 5000\n'
+                'command_timeout_us = 100000\ncontroller_address = "127.0.0.1"\n'
+                '[subsystems.sim.motors]\n'
+                'flywheel = { can_id = 1, stator_limit_a = 40.0, '
+                'supply_limit_a = 40.0 }\n'
+                'left_drive = { can_id = 2, sensor_to_mechanism_ratio = 6.0, '
+                'stator_limit_a = 80.0, supply_limit_a = 60.0 }\n'
+                'left_steer = { can_id = 3 }\n'
+                'right_drive = { can_id = 4, sensor_to_mechanism_ratio = 6.0, '
+                'stator_limit_a = 80.0, supply_limit_a = 60.0 }\n'
+                'right_steer = { can_id = 5 }\n'
+                '[subsystems.sim.sensors.imu]\ntype = "Pigeon2"\ncan_id = 6\n',
+                encoding="utf-8",
+            )
+            overlay = Path(tmp) / "robot_sim.toml"
+            overlay.write_text(
+                'include = "robot.toml"\n[simulation]\nwheel_radius_m = 0.0508\n'
+                '[simulation.chassis]\nmass_kg = 60.0\n'
+                'moment_of_inertia_kg_m2 = 6.0\ntraction_coefficient = 0.3\n'
+                'cg_height_m = 0.25\n[[simulation.swerve_modules]]\n'
+                'drive = "left_drive"\nsteer = "left_steer"\nx_m = 0.0\ny_m = 0.30\n'
+                '[[simulation.swerve_modules]]\ndrive = "right_drive"\n'
+                'steer = "right_steer"\nx_m = 0.0\ny_m = -0.30\n'
+                '[[simulation.mechanisms]]\nmotor = "flywheel"\n'
+                'inertia_kg_m2 = 0.05\nload = "flywheel"\n'
+                'viscous_damping_nm_per_radps = 0.01\n',
+                encoding="utf-8",
+            )
+            base_fly, base_yaw = measure(tmp, overlay, [])
+            scaled_fly, scaled_yaw = measure(
+                tmp, overlay,
+                ["--mass-scale", "2.0", "--friction-scale", "0.5",
+                 "--cg-offset-m", "0,0,0.1"])
+            self.assertLess(scaled_fly, base_fly * 0.75)
+            self.assertLess(scaled_yaw, base_yaw * 0.65)
+
 
 if __name__ == "__main__":
     unittest.main()

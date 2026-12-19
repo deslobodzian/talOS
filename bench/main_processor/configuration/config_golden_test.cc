@@ -50,9 +50,9 @@ const typename Devices::value_type* Find(const Devices& devices,
   return it == devices.end() ? nullptr : &*it;
 }
 
-// Every bench config stays uncommissioned (RULES.md 4) and names the
-// bench's devices at their own bus and CAN ids, with the conservative limits
-// of its first supervised spins; an accidental id, bus, kind, limit or
+// Every bench config stays uncommissioned (AGENTS.md#hard-boundaries) and names
+// the bench's devices at their own bus and CAN ids, with the conservative
+// limits of its first supervised spins; an accidental id, bus, kind, limit or
 // `commissioned` change fails here before it reaches the hardware.
 TEST(BenchConfig, UncommissionedDevicesAtTheirBusAndIds) {
   for (const auto* path :

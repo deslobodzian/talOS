@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <ctre/phoenix6/CANcoder.hpp>
 #include <ctre/phoenix6/CANdle.hpp>
@@ -31,6 +32,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "CanBusHealth.h"
@@ -51,6 +53,7 @@ class PhoenixBackend final : public talos::hardware::Backend {
   // sets WPILib's simulated battery to hardware::kSimRestingSupplyV.
   explicit PhoenixBackend(bool is_simulation = false,
                           talos::rio::RioLog* log = nullptr);
+  ~PhoenixBackend() override;
 
   bool Configure(const talos::hardware::Config&) override;
   void BeginConfigure(const talos::hardware::Config&) override;
@@ -71,6 +74,10 @@ class PhoenixBackend final : public talos::hardware::Backend {
   void Neutral() override;
   bool ApplyMotorTuning(const talos::hardware::MotorTuningRequest& request,
                         talos::hardware::MotorTuningAck& out_ack) override;
+  bool BeginApplyMotorTuning(const talos::hardware::MotorTuningRequest& request,
+                             talos::hardware::MotorTuningAck& out_ack) override;
+  TuningStatus PollApplyMotorTuning(
+      talos::hardware::MotorTuningAck& out_ack) override;
   // Called on the LoopWatchdog thread when the loop stalls: disables PWM,
   // clears DIO outputs, and sends NeutralOut to every motor without touching
   // loop bookkeeping or logging. Returns false if Configure holds
@@ -96,6 +103,7 @@ class PhoenixBackend final : public talos::hardware::Backend {
   friend class PhoenixBackendFollowerFeedback;
   friend class PhoenixBackendRecovery;
   friend class PhoenixBackendSharedCancoder;
+  friend class PhoenixBackendTuningAsync;
   friend class PhoenixBackendWatchdog;
   friend class PhoenixBackendWave2;
 #ifndef __FRC_ROBORIO__
@@ -292,6 +300,34 @@ class PhoenixBackend final : public talos::hardware::Backend {
   // Declared before configure_, whose destruction waits for a Configure
   // still holding it.
   std::mutex devices_mutex_;
+  // Serializes CAN configurator access across Configure, device-reset
+  // restore operations, and the off-loop tuning worker. Lock order:
+  // config_mutex_ -> devices_mutex_ / tuning_mutex_.
+  std::mutex config_mutex_;
   std::future<bool> configure_;
   std::future<std::optional<std::vector<uint16_t>>> restore_;
+
+  struct PendingTuningJob {
+    talos::hardware::MotorTuningRequest request{};
+    talos::hardware::MotorConfig motor{};
+    std::size_t motor_index{0};
+    bool motor_found{false};
+    bool motor_blocked{false};
+    ctre::phoenix6::hardware::TalonFX* fx{nullptr};
+    ctre::phoenix6::hardware::TalonFXS* fxs{nullptr};
+  };
+  bool IsConfigureOrRestoreActive() const;
+  void TuningWorkerLoop();
+  std::mutex tuning_mutex_;
+  std::condition_variable tuning_cv_;
+  talos::hardware::FixedVector<talos::hardware::MotorConfig,
+                               talos::hardware::kMaxMotors>
+      restore_motors_;
+  PendingTuningJob pending_tuning_job_{};
+  bool tuning_job_pending_{false};
+  TuningStatus tuning_state_{TuningStatus::kIdle};
+  talos::hardware::MotorTuningAck tuning_result_ack_{};
+  std::size_t tuning_result_index_{0};
+  bool tuning_stop_{false};
+  std::thread tuning_worker_;
 };

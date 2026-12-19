@@ -1,6 +1,6 @@
 #pragma once
 
-// The unit suffixes of docs/METHODOLOGY.md §6: the one table every numeric
+// Canonical unit suffixes (AGENTS.md): the one table every numeric
 // message field name ends with one of. talos_messages fails the build on a
 // numeric field without one (talOS/build/descriptor_gen.cc); bools, enums,
 // structs and arrays of structs need none. C++17: the generator builds in
@@ -18,7 +18,7 @@ struct SuffixUnit {
   std::string_view unit;
 };
 
-// The unit suffixes and their display units (docs/METHODOLOGY.md §6).
+// The unit suffixes and their display units (REQ-DEV-35).
 inline constexpr std::array<SuffixUnit, 26> kUnitSuffixTable = {{
     {"_ns", "ns"},       {"_us", "us"},         {"_m", "m"},
     {"_mps", "m/s"},     {"_mps2", "m/s²"},     {"_rad", "rad"},

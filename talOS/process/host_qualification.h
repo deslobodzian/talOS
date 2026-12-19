@@ -1,7 +1,7 @@
 #pragma once
 
 // Host qualification and latency distribution helpers for timed perf and
-// integration tests (docs/TESTING.md §6.7, §6.8; docs/METHODOLOGY.md §10).
+// integration tests (REQ-RT-07).
 
 #include <algorithm>
 #include <atomic>
@@ -41,7 +41,7 @@ inline void MeasureSleepOverruns(const std::stop_token& stop,
 
 // Measures host scheduling noise over a timed test: the longest a 1 ms sleep
 // of an ordinary thread overran, for a timed test to read before it judges
-// (docs/TESTING.md §6.7), so a stalled host fails as [HOST_UNQUALIFIED].
+// (REQ-DEV-46), so a stalled host fails as [HOST_UNQUALIFIED].
 // It takes at least one sample, however soon Stop() follows construction, so
 // it never reports a host it did not measure as quiet.
 class StallMeter {

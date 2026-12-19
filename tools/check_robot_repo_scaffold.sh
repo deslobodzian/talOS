@@ -276,7 +276,7 @@ new_robot() {
 }
 
 # The generated repository's prepush.sh, git's pre-push hook there, runs
-# talOS's commissioning check (REQ-DEV-33, RULES.md 4) on its own history.
+# talOS's commissioning check (REQ-DEV-33) on its own history.
 # Git runs with no global or system config, so no hooksPath or identity of
 # the host's applies. `@talos//tools:check_commissioning` is built once here and
 # invoked directly across all subcases via a local `bazel` shim on PATH so

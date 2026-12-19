@@ -1,6 +1,6 @@
 # sim_check_studio_pass_test and sim_check_studio_test's session: talOS's
 # telemetry node beside the hardware bridge, the real sim_gateway, and the
-# testdata studio_bridge stub (kept inside talOS/ to respect RULES.md 5).
+# testdata studio_bridge stub (kept inside talOS/ to avoid a studio/ dep).
 [robot]
 name = "sim_check_studio_test"
 period_us = 5000

@@ -12,7 +12,7 @@ cc_library(
 
 # Private header target for devices.cc/target.cc's implementation_deps so
 # talOS/devices/access.h never enters downstream robot-node compile sandboxes
-# (RULES.md 2).
+# (AGENTS.md#hard-boundaries, REQ-SAFE-27).
 cc_library(
     name = "access_hdr",
     hdrs = ["access.h"],
@@ -32,7 +32,7 @@ cc_library(
 # reflection-backed actions (DynamicActions).
 # Hardware wire/packet/access deps stay in implementation_deps so their
 # headers are excluded from downstream robot-node compile sandboxes
-# (RULES.md 2).
+# (AGENTS.md#hard-boundaries, REQ-SAFE-27).
 cc_library(
     name = "devices",
     srcs = [

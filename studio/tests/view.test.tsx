@@ -9,14 +9,20 @@ import {test} from 'node:test';
 import React from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
 
+import {EMPTY_SIM_SCENE_STATE} from '../src/data/sim_scene';
 import {createStaticStudio, StudioProvider} from '../src/data/studio';
 import type {PlaybackState, SystemState} from '../src/data/types';
 import {demoDeclaredGraph, demoSystemGraph} from '../src/demo';
+import {DriveModel} from '../src/drive/feed';
+import {parseLayout} from '../src/drive/layout';
+import {renderDashboard} from '../src/drive/view';
 import {healthPanel} from '../src/panels/health';
+import {fmtDeg, fmtMeters, fmtSignedMeters, Pose3dHud} from '../src/panels/pose3d/hud';
 import type {AnyPanelDefinition} from '../src/panels/types';
 import {NodeCard, systemPanel, TopicTable, Wiring} from '../src/panels/system';
 import {sortTimingRows, timingPanel} from '../src/panels/timing';
 import {UnknownPanel} from '../src/panels/unknown';
+import {formatFreshnessAge, FreshnessNotice} from '../src/ui/FreshnessNotice';
 import {
   eventRates,
   GraphVersionMismatch,
@@ -611,4 +617,140 @@ test('UnknownPanel safely renders non-JSON-serializable config', () => {
   const html = renderToStaticMarkup(<UnknownPanel panelId="legacy" config={circular}/>);
   assert.ok(html.includes('legacy'), html);
   assert.ok(html.includes('preserved'), html);
+});
+
+// REQ-OPS-23: /drive widgets, Pose3dHud, and FreshnessNotice never render raw
+// "NaN" or "Infinity" and fail closed with bad/INVALID alarms when thresholds
+// are configured.
+test('/drive widgets render — and bad INVALID alarms on non-finite telemetry', () => {
+  for (const bad of [NaN, Infinity, -Infinity]) {
+    const layout = parseLayout({
+      columns: 4,
+      rows: 2,
+      widgets: [
+        {kind: 'power', at: [0, 0, 1, 1], title: 'Battery', warn_below_v: 11.5,
+         channels: {battery_v: 'hw/status/battery_v', health_valid: 'hw/status/health_valid'}},
+        {kind: 'number', at: [1, 0, 1, 1], title: 'Speed', warn_below: 0, warn_above: 100,
+         precision: 1, channels: {channel: 'shooter/state/vel_rps'}},
+        {kind: 'text', at: [2, 0, 1, 1], title: 'Mode', channels: {channel: 'shooter/state/mode'}},
+        {kind: 'routine', at: [3, 0, 1, 1], title: 'Auto',
+         channels: {channel: 'auto/state/routine', phase: 'auto/state/phase'}},
+      ],
+    });
+    const model = new DriveModel('ws://127.0.0.1:5800/drive', () => ({
+      binaryType: 'arraybuffer',
+      onopen: null,
+      onmessage: null,
+      onclose: null,
+      onerror: null,
+      send() {},
+      close() {},
+    }));
+    model.latest = {
+      stream_id: 'a',
+      sequence_id: '1',
+      timestamp_ns: '1000000000',
+      dictionary_id: 1,
+      chassis: {x: 0, y: 0, z: 0, roll: 0, pitch: 0, yaw: 0},
+      channels: {
+        'hw/status/battery_v': bad,
+        'hw/status/health_valid': 1,
+        'shooter/state/vel_rps': bad,
+        'shooter/state/mode': bad,
+        'auto/state/routine': bad,
+        'auto/state/phase': bad,
+      },
+      units: {'hw/status/battery_v': 'V', 'shooter/state/vel_rps': 'rps'},
+      labels: {},
+    };
+    const html = renderDashboard(layout, model, 0);
+    assert.doesNotMatch(html, /\bNaN\b|\bInfinity\b/, `bad=${bad}: ${html}`);
+    assert.match(html, /class="big bad"><span class="absent">—<\/span>/);
+    assert.match(html, /tag-bad">INVALID</);
+  }
+});
+
+// REQ-OPS-23, REQ-DEV-56: Pose3dHud formatters and component render '—' /
+// 'Pose unavailable' on non-finite pose, slip, and normal-force telemetry.
+test('Pose3dHud renders — on non-finite pose, slip, and normal-force telemetry', () => {
+  for (const bad of [NaN, Infinity, -Infinity]) {
+    assert.equal(fmtMeters(bad), '—');
+    assert.equal(fmtSignedMeters(bad), '—');
+    assert.equal(fmtDeg(bad), '—');
+  }
+  const studio = createStaticStudio({
+    frames: [{
+      stream_id: 'a',
+      sequence_id: '1',
+      timestamp_ns: '5000000000',
+      dictionary_id: 1,
+      chassis: {x: NaN, y: Infinity, z: -Infinity, roll: NaN, pitch: 0, yaw: Infinity},
+      channels: {
+        'sim/state/chassis/x_m': NaN,
+        'sim/state/chassis/y_m': Infinity,
+        'sim/state/chassis/z_m': -Infinity,
+        'sim/state/chassis/roll_rad': NaN,
+        'sim/state/chassis/pitch_rad': 0,
+        'sim/state/chassis/yaw_rad': Infinity,
+        'sim/state/wheels/wheel_count': 1,
+        'sim/state/wheels/slip_mps/0': NaN,
+        'sim/state/wheels/normal_force_n/0': Infinity,
+      },
+      units: {},
+      labels: {},
+    }],
+    playback: {
+      mode: 'LIVE_STREAMING',
+      cursor_ns: '5000000000',
+      clock_ns: '5000000000',
+      bounds: null,
+      stats: {skipped: 0, late: 0, invalid: 0},
+      status: 'Live',
+      connection: 'live',
+    },
+  });
+  const html = renderToStaticMarkup(
+      <StudioProvider studio={studio}>
+        <Pose3dHud simScene={EMPTY_SIM_SCENE_STATE} dictionary={[]}
+                   poseTopic={undefined} mechanismRig={null}
+                   mechanismsEnabled={false} connection="live"
+                   reloadSimScene={() => {}}/>
+      </StudioProvider>);
+  assert.doesNotMatch(html, /\bNaN\b|\bInfinity\b/, html);
+  assert.match(html, /Pose unavailable/, html);
+});
+
+// REQ-OPS-23: FreshnessNotice renders '—' on non-finite stale samples and
+// formatFreshnessAge guards non-finite ages.
+test('FreshnessNotice and formatFreshnessAge fail closed on non-finite inputs', () => {
+  assert.equal(formatFreshnessAge(null), 'age unknown');
+  assert.equal(formatFreshnessAge(10n ** 400n), 'age unknown');
+
+  const studio = createStaticStudio({
+    frames: [{
+      stream_id: 'a',
+      sequence_id: '1',
+      timestamp_ns: '1000000000',
+      dictionary_id: 1,
+      chassis: {x: 0, y: 0, z: 0, roll: 0, pitch: 0, yaw: 0},
+      channels: {'shooter/state/vel_rps': NaN},
+      units: {},
+      labels: {},
+    }],
+    playback: {
+      mode: 'LIVE_STREAMING',
+      cursor_ns: '1000000000',
+      clock_ns: '5000000000',
+      bounds: null,
+      stats: {skipped: 0, late: 0, invalid: 0},
+      status: 'Live',
+      connection: 'live',
+    },
+  });
+  const html = renderToStaticMarkup(
+      <StudioProvider studio={studio}>
+        <FreshnessNotice/>
+      </StudioProvider>);
+  assert.doesNotMatch(html, /\bNaN\b|\bInfinity\b/, html);
+  assert.match(html, /shooter\/state\/vel_rps: —/, html);
 });

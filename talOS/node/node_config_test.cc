@@ -318,5 +318,40 @@ command_timeout_us = 100000
   }
 }
 
+// REQ-SAFE-09: Non-finite TOML floats (nan, inf, -inf) fail closed in
+// find_double, find_double_list, and find_param.
+TEST(NodeConfig, NonFiniteTomlFloatsAreRejected) {
+  for (const std::string_view bad : {"nan", "inf", "-inf"}) {
+    SCOPED_TRACE(bad);
+    const std::string scalar_toml =
+        "[robot]\nperiod_us = 10000\ncommand_timeout_us = 100000\n"
+        "[subsystems.planner]\ngain = " +
+        std::string{bad} + "\n";
+    auto sim_scalar = Sim::FromToml(scalar_toml);
+    sim_scalar.add<Empty>("planner");
+    Node& scalar_node = sim_scalar.node("planner");
+    ExpectInvalidArgumentNaming(
+        [&] { (void)scalar_node.param<double>("gain"); },
+        {"planner", "gain", "finite"});
+    ExpectInvalidArgumentNaming(
+        [&] { (void)detail::NodeAccess::find_param(scalar_node, "gain"); },
+        {"planner", "gain", "finite"});
+
+    const std::string list_toml =
+        "[robot]\nperiod_us = 10000\ncommand_timeout_us = 100000\n"
+        "[subsystems.planner]\noffsets_m = [1.0, " +
+        std::string{bad} + "]\n";
+    auto sim_list = Sim::FromToml(list_toml);
+    sim_list.add<Empty>("planner");
+    Node& list_node = sim_list.node("planner");
+    ExpectInvalidArgumentNaming(
+        [&] { (void)list_node.param<std::vector<double>>("offsets_m"); },
+        {"planner", "offsets_m", "element 1", "finite"});
+    ExpectInvalidArgumentNaming(
+        [&] { (void)detail::NodeAccess::find_param(list_node, "offsets_m"); },
+        {"planner", "offsets_m", "element 1", "finite"});
+  }
+}
+
 }  // namespace
 }  // namespace talos

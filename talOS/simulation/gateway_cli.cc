@@ -52,7 +52,7 @@ constexpr double kMaxWheelRadiusErrorFrac = 0.5;
 constexpr double kMaxBatteryVoltageV = 16.0;
 constexpr std::size_t kNumberBufferBytes = 32;
 
-// Shared-memory slot contracts: docs/DATA_FLOW.md.
+// Shared-memory slot contracts (geometry.OdometrySample, sim.ChassisPose).
 static_assert(sizeof(::geometry::OdometrySample) == 56);
 static_assert(sizeof(::sim::ChassisPose) == 104);
 
@@ -293,6 +293,60 @@ GatewayArgs ParseGatewayArgs(int argc, char** argv,
     throw std::invalid_argument(
         "simulator --sim-ds-port must differ from --port and --remote-port");
   }
+  if (extension == nullptr && !args.describe) {
+    if (args.perturbations.cg_offset_x_m != 0.0 ||
+        args.perturbations.cg_offset_y_m != 0.0) {
+      throw std::invalid_argument(
+          "--cg-offset-m: X/Y CG offsets are not modeled by analytic "
+          "--physics (only Z offset on [simulation.chassis] is supported)");
+    }
+    if (args.config_path != nullptr &&
+        (args.perturbations.mass_scale != 1.0 ||
+         args.perturbations.friction_scale != 1.0 ||
+         args.perturbations.cg_offset_z_m != 0.0)) {
+      const auto robot_config =
+          talos::config::ParseRobotConfig(args.config_path);
+      if (args.perturbations.mass_scale != 1.0 &&
+          !robot_config.simulation.chassis &&
+          robot_config.simulation.mechanisms.empty()) {
+        throw std::invalid_argument(
+            "--mass-scale requires [simulation.chassis] or "
+            "[[simulation.mechanisms]] under analytic --physics");
+      }
+      if (args.perturbations.friction_scale != 1.0) {
+        const bool has_chassis_traction =
+            robot_config.simulation.chassis &&
+            robot_config.simulation.chassis->traction_coefficient.value_or(
+                0.0) > 0.0;
+        const bool has_mech_friction = std::any_of(
+            robot_config.simulation.mechanisms.begin(),
+            robot_config.simulation.mechanisms.end(), [](const auto& m) {
+              return m.static_friction_nm > 0.0 ||
+                     m.viscous_damping_nm_per_radps > 0.0;
+            });
+        if (!has_chassis_traction && !has_mech_friction) {
+          throw std::invalid_argument(
+              "--friction-scale requires positive "
+              "[simulation.chassis].traction_coefficient or mechanism "
+              "friction/damping under analytic --physics");
+        }
+      }
+      if (args.perturbations.cg_offset_z_m != 0.0) {
+        if (!robot_config.simulation.chassis) {
+          throw std::invalid_argument(
+              "--cg-offset-m Z offset requires [simulation.chassis] under "
+              "analytic --physics");
+        }
+        if (robot_config.simulation.chassis->cg_height_m +
+                args.perturbations.cg_offset_z_m <
+            0.0) {
+          throw std::invalid_argument(
+              "--cg-offset-m: resulting chassis cg_height_m must be "
+              "nonnegative");
+        }
+      }
+    }
+  }
   return args;
 }
 
@@ -449,11 +503,21 @@ void ConfigurePhysicsBackend(
   std::optional<hardware::sim::ChassisDynamics> chassis_dynamics;
   if (robot_config.simulation.chassis) {
     const auto& c = *robot_config.simulation.chassis;
+    const double raw_moi = c.moment_of_inertia_kg_m2.value_or(0.0);
+    const double raw_traction = c.traction_coefficient.value_or(0.0);
+    const double scaled_cg_z = c.cg_height_m + perturbations.cg_offset_z_m;
+    if (!std::isfinite(scaled_cg_z) || scaled_cg_z < 0.0) {
+      throw std::invalid_argument(
+          "--cg-offset-m: resulting chassis cg_height_m must be nonnegative");
+    }
     chassis_dynamics = hardware::sim::ChassisDynamics{
-        .mass_kg = c.mass_kg,
-        .moment_of_inertia_kg_m2 = c.moment_of_inertia_kg_m2.value_or(0.0),
-        .traction_coefficient = c.traction_coefficient.value_or(0.0),
-        .cg_height_m = c.cg_height_m,
+        .mass_kg = c.mass_kg * perturbations.mass_scale,
+        .moment_of_inertia_kg_m2 =
+            raw_moi > 0.0 ? raw_moi * perturbations.mass_scale : 0.0,
+        .traction_coefficient =
+            raw_traction > 0.0 ? raw_traction * perturbations.friction_scale
+                               : 0.0,
+        .cg_height_m = scaled_cg_z,
     };
   }
   std::vector<hardware::sim::MechanismSpec> mechanisms;
@@ -461,12 +525,14 @@ void ConfigurePhysicsBackend(
   for (const auto& mech : robot_config.simulation.mechanisms) {
     mechanisms.push_back({
         .motor = mech.motor,
-        .inertia_kg_m2 = mech.inertia_kg_m2,
+        .inertia_kg_m2 = mech.inertia_kg_m2 * perturbations.mass_scale,
         .load = mech.load == config::SimulationLoadKind::kFlywheel
                     ? hardware::sim::LoadKind::kFlywheel
                     : hardware::sim::LoadKind::kRoller,
-        .viscous_damping_nm_per_radps = mech.viscous_damping_nm_per_radps,
-        .static_friction_nm = mech.static_friction_nm,
+        .viscous_damping_nm_per_radps =
+            mech.viscous_damping_nm_per_radps * perturbations.friction_scale,
+        .static_friction_nm =
+            mech.static_friction_nm * perturbations.friction_scale,
     });
   }
 

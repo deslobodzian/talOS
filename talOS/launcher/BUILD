@@ -392,8 +392,7 @@ cc_test(
 )
 
 # The Studio probe's grace, a real poll timeout the probe must answer
-# inside or be cut at: the integration lane (docs/TESTING.md §2), kept out
-# of describe_graph_test.
+# inside or be cut at (integration lane), kept out of describe_graph_test.
 cc_test(
     name = "describe_graph_studio_probe_test",
     size = "small",
@@ -409,8 +408,7 @@ cc_test(
 )
 
 # DescribeGraph and ProbeDescribe against shell stubs they fork and exec,
-# which answer at once: the integration lane (docs/TESTING.md §2), kept out
-# of describe_graph_test.
+# which answer at once (integration lane), kept out of describe_graph_test.
 cc_test(
     name = "describe_graph_process_test",
     size = "small",
@@ -801,7 +799,7 @@ py_test(
     main = "session_report_live_test.py",
     # Launches five processes and asserts wall-clock 5 ms cadence p99 < 10 ms
     # (session_report --strict): needs exclusive CPU and perf host
-    # qualification (docs/TESTING.md §6.7), and sanitizer instrumentation cannot
+    # qualification (talOS/process/host_qualification.h), and sanitizer instrumentation cannot
     # hold the 5 ms wall-clock bound (cf. TODO.md CI-13). Runs locally via
     # `--config=perf` or `bazel test //...` (excluded from deterministic CI).
     tags = [
@@ -921,8 +919,7 @@ py_test(
 )
 
 # host_stalls.HostProbe, a real thread on a clock the test owns, and on
-# macOS its time-constraint class request: the integration lane
-# (docs/TESTING.md §2).
+# macOS its time-constraint class request (integration lane).
 py_test(
     name = "host_probe_test",
     size = "small",
@@ -1017,7 +1014,7 @@ cc_test(
 )
 
 # The gateway's and the bridge's UDP ports for a launcher process test's
-# controller link, below the OS ephemeral range (docs/TESTING.md §6.4).
+# controller link, below the OS ephemeral range.
 cc_library(
     name = "udp_ports_testing",
     testonly = True,
@@ -1930,7 +1927,7 @@ cc_test(
 
 # Adversarial boundary tests that spawn processes: SpawnProcess and its
 # guardian's pipes, a probe with a closed stop descriptor, and the launcher
-# binary's numeric flag validation. Every case forks (docs/TESTING.md §2).
+# binary's numeric flag validation. Every case forks (integration lane).
 cc_test(
     name = "launcher_adversarial_process_test",
     size = "small",
@@ -1967,7 +1964,7 @@ cc_test(
     srcs = ["launcher_edge_test.cc"],
     data = [":delivery_loss_node"],
     env = {"TALOS_DELIVERY_LOSS_NODE": "$(rlocationpath :delivery_loss_node)"},
-    # Every case spawns real processes (docs/TESTING.md §2). Each spawn is
+    # Every case spawns real processes (integration lane). Each spawn is
     # two fork()s; see launcher_test.
     tags = [
         "integration",

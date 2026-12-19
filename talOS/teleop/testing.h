@@ -16,7 +16,7 @@ void AddTeleop(talos::testing::Sim& sim, const std::string& name = "teleop");
 
 // Adds the declarative teleop node wrapped to record each update() callback's
 // entry-to-exit monotonic wall duration (nanoseconds) into `samples_ns` while
-// `recording` is true (REQ-RT-07; docs/METHODOLOGY.md §10). Both references
+// `recording` is true (REQ-RT-07). Both references
 // must outlive `sim`.
 void AddTimedTeleop(talos::testing::Sim& sim,
                     std::vector<std::int64_t>& samples_ns,

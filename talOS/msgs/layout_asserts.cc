@@ -9,9 +9,8 @@
 
 namespace talos::msgs {
 
-// Size and alignment contracts for every shared message (RULES.md 9;
-// PoseObservation, PoseEstimate, and OdometrySample slots are recorded in
-// docs/DATA_FLOW.md).
+// Size and alignment contracts for every shared message (REQ-DEV-35;
+// PoseObservation, PoseEstimate, and OdometrySample slots are pinned below).
 static_assert(sizeof(geometry::Translation2d) == 16);
 static_assert(alignof(geometry::Translation2d) == 8);
 static_assert(sizeof(geometry::Rotation2d) == 8);
@@ -22,18 +21,24 @@ static_assert(sizeof(geometry::Twist2d) == 24);
 static_assert(alignof(geometry::Twist2d) == 8);
 static_assert(sizeof(geometry::SwerveModulePosition) == 16);
 static_assert(alignof(geometry::SwerveModulePosition) == 8);
-static_assert(sizeof(geometry::OdometrySample) == 56,
-              "OdometrySample size changed; update docs/DATA_FLOW.md");
-static_assert(alignof(geometry::OdometrySample) == 8,
-              "OdometrySample alignment changed; update docs/DATA_FLOW.md");
-static_assert(sizeof(geometry::PoseObservation) == 64,
-              "PoseObservation size changed; update docs/DATA_FLOW.md");
-static_assert(alignof(geometry::PoseObservation) == 8,
-              "PoseObservation alignment changed; update docs/DATA_FLOW.md");
-static_assert(sizeof(geometry::PoseEstimate) == 72,
-              "PoseEstimate size changed; update docs/DATA_FLOW.md");
-static_assert(alignof(geometry::PoseEstimate) == 8,
-              "PoseEstimate alignment changed; update docs/DATA_FLOW.md");
+static_assert(
+    sizeof(geometry::OdometrySample) == 56,
+    "OdometrySample size changed; update tools/data_flow_sizes_test.cc");
+static_assert(
+    alignof(geometry::OdometrySample) == 8,
+    "OdometrySample alignment changed; update tools/data_flow_sizes_test.cc");
+static_assert(
+    sizeof(geometry::PoseObservation) == 64,
+    "PoseObservation size changed; update tools/data_flow_sizes_test.cc");
+static_assert(
+    alignof(geometry::PoseObservation) == 8,
+    "PoseObservation alignment changed; update tools/data_flow_sizes_test.cc");
+static_assert(
+    sizeof(geometry::PoseEstimate) == 72,
+    "PoseEstimate size changed; update tools/data_flow_sizes_test.cc");
+static_assert(
+    alignof(geometry::PoseEstimate) == 8,
+    "PoseEstimate alignment changed; update tools/data_flow_sizes_test.cc");
 static_assert(sizeof(control::VelocityTarget) == 16);
 static_assert(alignof(control::VelocityTarget) == 8);
 static_assert(sizeof(control::VelocityState) == 32);

@@ -55,7 +55,7 @@ PY_FROM_RANDOM = "from " + "random import randint\n"
 PY_URANDOM = "b = os." + "urandom(8)\n"
 PY_SECRETS = "b = secrets." + "token_bytes(8)\n"
 
-# Node-only blocking I/O and lock snippets (RULES.md 3; METHODOLOGY.md §10).
+# Node-only blocking I/O and lock snippets (REQ-RT-17; deterministic update loop).
 STD_COUT = "std::" + "cout << 1;\n"
 STD_CERR = "std::" + "cerr << 1;\n"
 STD_CLOG = "std::" + "clog << 1;\n"

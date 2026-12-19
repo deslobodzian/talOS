@@ -2,16 +2,21 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <ranges>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -27,6 +32,11 @@
 #include "talOS/process/test_support.h"
 
 namespace talos::event::log {
+
+namespace detail {
+extern void (*on_before_pread_for_testing)(std::string_view path);
+}  // namespace detail
+
 namespace {
 
 using log_test::DispatchSimple;
@@ -423,6 +433,194 @@ TEST_F(WindowedLogReaderLimits, MoreReadersThanTheDescriptorLimit) {
   EXPECT_EQ(error, "");
   for (std::size_t i = 0; i < kLogs; ++i) {
     SCOPED_TRACE(i);
+    ASSERT_EQ(got[i].size(), expected.size());
+    for (std::size_t r = 0; r < expected.size(); ++r) {
+      ExpectRecordEquals(expected[r], got[i][r].view());
+    }
+  }
+}
+
+namespace {
+
+struct PreadBlockState {
+  std::mutex mutex;
+  std::condition_variable cv;
+  std::string target_prefix;
+  std::size_t entered{0};
+  bool release{false};
+};
+
+PreadBlockState* g_pread_block_state = nullptr;
+
+struct ScopedPreadBlockHook {
+  explicit ScopedPreadBlockHook(PreadBlockState* state) {
+    g_pread_block_state = state;
+    detail::on_before_pread_for_testing = [](std::string_view path) {
+      PreadBlockState* s = g_pread_block_state;
+      if (s == nullptr || !path.starts_with(s->target_prefix)) return;
+      std::unique_lock lock{s->mutex};
+      ++s->entered;
+      s->cv.notify_all();
+      s->cv.wait(lock, [&] { return s->release; });
+    };
+  }
+  ~ScopedPreadBlockHook() {
+    if (g_pread_block_state != nullptr) {
+      {
+        const std::lock_guard lock{g_pread_block_state->mutex};
+        g_pread_block_state->release = true;
+      }
+      g_pread_block_state->cv.notify_all();
+    }
+    detail::on_before_pread_for_testing = nullptr;
+    g_pread_block_state = nullptr;
+  }
+};
+
+}  // namespace
+
+// REQ-RT-26: FileSource::view_at_least() releases DescriptorCache::mutex_
+// before ::pread() and pins its descriptor against LRU eviction, so a slow
+// ::pread() on source A never stalls DescriptorCache operations on source B
+// and never lets LRU eviction close A's descriptor mid-read.
+TEST_F(WindowedLogReaderLimits,
+       SlowPreadDoesNotStallOtherSourcesOrEvictPinnedFd) {
+  const std::string source_a = Path("pread_slow_a");
+  const std::vector<ExpectedRecord> expected = WriteFixture(source_a);
+  constexpr std::size_t kOtherLogs = 70;  // > DescriptorCache::kHeld (64)
+  std::vector<std::string> others;
+  others.reserve(kOtherLogs);
+  for (std::size_t i = 0; i < kOtherLogs; ++i) {
+    others.push_back(Path("pread_fast_" + std::to_string(i)));
+    std::filesystem::copy_file(
+        source_a, others.back(),
+        std::filesystem::copy_options::overwrite_existing);
+  }
+
+  WindowedLogReader reader_a{source_a};
+  PreadBlockState state;
+  state.target_prefix = source_a;
+  ScopedPreadBlockHook hook{&state};
+
+  std::vector<ReadBack::Read> got_a;
+  std::string error_a;
+  std::jthread thread_a{[&] {
+    try {
+      LogReader::Record record;
+      while (reader_a.next(record)) {
+        got_a.push_back(
+            {record.header, {record.payload.begin(), record.payload.end()}});
+      }
+    } catch (const std::exception& e) {
+      error_a = e.what();
+    }
+  }};
+
+  {
+    std::unique_lock lock{state.mutex};
+    state.cv.wait(lock, [&] { return state.entered >= 1; });
+  }
+
+  // While reader_a is blocked mid-::pread(), open and read > kHeld other logs,
+  // exercising DescriptorCache::open(), hold(), and evict_oldest().
+  for (const std::string& path : others) {
+    WindowedLogReader reader_b{path};
+    ExpectAllRecordsMatch(reader_b, expected);
+  }
+
+  {
+    const std::lock_guard lock{state.mutex};
+    state.release = true;
+  }
+  state.cv.notify_all();
+  thread_a.join();
+
+  EXPECT_EQ(error_a, "");
+  ASSERT_EQ(got_a.size(), expected.size());
+  for (std::size_t r = 0; r < expected.size(); ++r) {
+    ExpectRecordEquals(expected[r], got_a[r].view());
+  }
+}
+
+// REQ-RT-26: when all held DescriptorCache descriptors are pinned and no fd
+// remains (EMFILE), DescriptorCache::evict_oldest() returns false and
+// DescriptorCache::open() fails cleanly with EMFILE instead of looping forever.
+TEST_F(WindowedLogReaderLimits,
+       PinnedEntriesUnderDescriptorExhaustionFailCleanlyWithoutHanging) {
+  const std::string base = Path("pinned_exhaust_");
+  const std::string extra = Path("extra_unpinned");
+  const std::vector<ExpectedRecord> expected = WriteFixture(extra);
+  constexpr std::size_t kPinned = 4;
+  std::vector<std::string> paths;
+  paths.reserve(kPinned);
+  for (std::size_t i = 0; i < kPinned; ++i) {
+    paths.push_back(base + std::to_string(i));
+    std::filesystem::copy_file(
+        extra, paths.back(), std::filesystem::copy_options::overwrite_existing);
+  }
+
+  std::vector<WindowedLogReader> readers;
+  readers.reserve(kPinned);
+  for (const std::string& path : paths) {
+    readers.emplace_back(path);
+  }
+
+  const int lowest_free = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+  ASSERT_GE(lowest_free, 0);
+  ASSERT_EQ(0, ::close(lowest_free));
+  rlimit saved{};
+  ASSERT_EQ(0, ::getrlimit(RLIMIT_NOFILE, &saved));
+  rlimit lowered = saved;
+  lowered.rlim_cur = static_cast<rlim_t>(lowest_free);
+  ASSERT_EQ(0, ::setrlimit(RLIMIT_NOFILE, &lowered));
+
+  PreadBlockState state;
+  state.target_prefix = base;
+  ScopedPreadBlockHook hook{&state};
+
+  std::vector<std::vector<ReadBack::Read>> got(kPinned);
+  std::vector<std::string> errors(kPinned);
+  std::vector<std::jthread> workers;
+  workers.reserve(kPinned);
+  for (std::size_t i = 0; i < kPinned; ++i) {
+    workers.emplace_back([&, i] {
+      try {
+        LogReader::Record record;
+        while (readers[i].next(record)) {
+          got[i].push_back(
+              {record.header, {record.payload.begin(), record.payload.end()}});
+        }
+      } catch (const std::exception& e) {
+        errors[i] = e.what();
+      }
+    });
+  }
+
+  {
+    std::unique_lock lock{state.mutex};
+    state.cv.wait(lock, [&] { return state.entered >= kPinned; });
+  }
+
+  int open_errno = 0;
+  try {
+    WindowedLogReader fail_reader{extra};
+    ADD_FAILURE() << "expected EMFILE failure when all descriptors are pinned";
+  } catch (const std::system_error& e) {
+    open_errno = e.code().value();
+  }
+
+  ASSERT_EQ(0, ::setrlimit(RLIMIT_NOFILE, &saved));
+  {
+    const std::lock_guard lock{state.mutex};
+    state.release = true;
+  }
+  state.cv.notify_all();
+  workers.clear();
+
+  EXPECT_EQ(open_errno, EMFILE);
+  for (std::size_t i = 0; i < kPinned; ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_EQ(errors[i], "");
     ASSERT_EQ(got[i].size(), expected.size());
     for (std::size_t r = 0; r < expected.size(); ++r) {
       ExpectRecordEquals(expected[r], got[i][r].view());

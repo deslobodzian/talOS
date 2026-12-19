@@ -13,7 +13,7 @@ from pathlib import Path
 
 from python.runfiles import runfiles
 
-# Bounds a hang, not the run (docs/TESTING.md §6): --describe-only probes
+# Bounds a hang, not the run (REQ-DEV-25): --describe-only probes
 # the hardware bridge, telemetry, the simulator and Studio's bridge, then
 # exits.
 DESCRIBE_TIMEOUT_S = 50

@@ -4,7 +4,7 @@
     python3 tools/check_commissioning.py --unpushed
     python3 tools/check_commissioning.py --pre-push [--remote <name>]
 
-RULES.md 4 (REQ-DEV-33): an agent never sets `commissioned = true` or changes
+AGENTS.md#hard-boundaries (REQ-DEV-33): an agent never sets `commissioned = true` or changes
 a physical CAN id or bus in a robot config; a person does that at the robot
 with the trailer `Commissioned-By: <name>` (docs/BRINGUP.md "Human
 commissioning"). Standard library only; no Bazel. Needs git 2.40 or later
@@ -85,7 +85,7 @@ def main(argv):
     for line in found:
         print(line)
     if found:
-        print(f"check_commissioning: RULES.md 4: only a person commissions a "
+        print(f"check_commissioning: AGENTS.md#hard-boundaries: only a person commissions a "
               f"robot or changes a CAN id or bus, in a commit carrying the "
               f"trailer `{TRAILER}: <name>` (docs/BRINGUP.md "
               f"\"Human commissioning\"); a person also adds it to a commit "

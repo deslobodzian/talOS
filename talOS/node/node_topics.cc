@@ -53,11 +53,12 @@ bool IsHashedShmTopic(std::string_view topic) {
   return topic.starts_with('~');
 }
 
-// RULES.md 2: a hardware request leaves only through the devices layer's flush
-// after update() (add_hardware_request), which gates it on robot_enabled and
-// update() and applies the motor limits and position frames. A plain
-// publisher there would skip all of that, so none is opened, however the
-// topic was spelled or remapped, whatever --allow-graph-errors says.
+// AGENTS.md (hard boundary 2): a hardware request leaves only through the
+// devices layer's flush after update() (add_hardware_request), which gates it
+// on robot_enabled and update() and applies the motor limits and position
+// frames. A plain publisher there would skip all of that, so none is opened,
+// however the topic was spelled or remapped, whatever --allow-graph-errors
+// says.
 void RefuseHardwareRequest(const std::string& node, std::string_view topic) {
   if (introspect::naming::IsHardwareRequest(topic) || IsHashedShmTopic(topic)) {
     throw std::invalid_argument(
@@ -264,7 +265,9 @@ std::size_t Node::Impl::AddPublisher(std::string_view topic, std::size_t bytes,
                         .is_hardware_request = false,
                         .is_target_lane = is_target_lane,
                         .operator_arming = operator_arming});
-  if (introspect::naming::TargetLaneCollisionParts(resolved)) {
+  if (is_target_lane ||
+      introspect::naming::TargetLaneCollisionParts(resolved) ||
+      !detail::TeleopLaneReason(*config, resolved).empty()) {
     writes_target_lane = true;
   }
   return publishers.size() - 1;
@@ -529,14 +532,14 @@ bool NodeDetail::publisher_send(Node& node, std::size_t index, const void* data,
     throw std::logic_error(
         impl.name +
         ": Publisher::send refused on hardware request slot; hardware requests "
-        "leave only through the devices-layer flush (RULES.md 2)");
+        "leave only through the devices-layer flush (AGENTS.md)");
   }
   if (impl.publishers[index].is_target_lane) {
     throw std::logic_error(
         impl.name + ": Publisher::send refused on target lane slot '" +
         impl.publishers[index].topic +
         "'; target lanes leave only through TargetLane::send/release "
-        "(REQ-SAFE-09, REQ-SAFE-14, RULES.md 8)");
+        "(REQ-SAFE-09, REQ-SAFE-14)");
   }
   return NodeAccess::publisher_send(node, index, data, bytes);
 }

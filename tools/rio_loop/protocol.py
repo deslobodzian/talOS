@@ -13,7 +13,7 @@ import struct
 # What the scenario decodes of the RoboRIO link, as talOS/hardware/messages.cc
 # and talOS/protocol/frame.h encode it at protocol version 15. A frame of
 # another version fails the run rather than being misread: a layout change
-# updates this decoder (RULES.md 9).
+# updates this decoder (AGENTS.md#hard-boundaries).
 PROTOCOL_VERSION = 15
 FRAME_MAGIC = 0x4F4952534F4C4154
 FRAME_HEADER = struct.Struct("<QHHHHQQII")

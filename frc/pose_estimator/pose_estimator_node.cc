@@ -228,10 +228,15 @@ PoseEstimatorNode::ParsedConfig PoseEstimatorNode::ParseConfig(
       node, "factor_graph.prior_std_yaw_rad", kDefaultPriorStdYawRad);
   const double drivetrain_period_s = ReadDrivetrainPeriodS(node);
 
-  if (backend != "ekf" && backend != "kalman" && backend != "factor_graph") {
+  if (backend != "ekf" && backend != "kalman") {
+    if (backend == "factor_graph") {
+      throw std::invalid_argument(
+          "pose_estimator: C++ pose_estimator_node does not support backend "
+          "\"factor_graph\" (supported C++ backends: \"ekf\", \"kalman\"; "
+          "use //frc/pose_estimator:pose_estimator for \"factor_graph\")");
+    }
     throw std::invalid_argument(
-        "pose_estimator: backend must be \"ekf\", \"kalman\", or "
-        "\"factor_graph\", got " +
+        "pose_estimator: backend must be \"ekf\" or \"kalman\", got " +
         backend);
   }
 

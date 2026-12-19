@@ -17,10 +17,15 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <system_error>
 #include <utility>
 
 namespace talos::event::log {
+
+namespace detail {
+void (*on_before_pread_for_testing)(std::string_view path) = nullptr;
+}  // namespace detail
 
 namespace {
 
@@ -96,19 +101,26 @@ class DescriptorCache {
     return cache;
   }
   std::mutex& mutex() noexcept { return mutex_; }
-  // Opens `path` read-only, closing held descriptors while the process is
-  // out of them; -1 with errno set if it still fails. Under mutex().
+  // Opens `path` read-only without holding mutex_ across ::open(), evicting
+  // the oldest unpinned descriptor if the process hits EMFILE/ENFILE; returns
+  // -1 with errno preserved if no descriptor can be opened or evicted.
   int open(const std::string& path) {
     while (true) {
       const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-      if (fd >= 0 || (errno != EMFILE && errno != ENFILE) || held_.empty()) {
+      if (fd >= 0 || (errno != EMFILE && errno != ENFILE)) {
         return fd;
       }
-      evict_oldest();
+      const int open_errno = errno;
+      const std::lock_guard lock{mutex_};
+      if (!evict_oldest()) {
+        errno = open_errno;
+        return -1;
+      }
     }
   }
-  // Closes the least recently read held descriptor. Under mutex().
-  void evict_oldest();
+  // Closes the least recently read unpinned descriptor. Under mutex().
+  // Returns false when held_ is empty or every held descriptor is pinned.
+  bool evict_oldest();
 
  private:
   friend class FileSource;
@@ -143,6 +155,7 @@ class FileSource {
     if (fd_ >= 0) {
       cache.held_.erase(held_at_);
       ::close(fd_);
+      fd_ = -1;
     }
   }
   FileSource(const FileSource&) = delete;
@@ -167,11 +180,16 @@ class FileSource {
         std::max<std::size_t>(1, clamped_min), remaining));
     if (offset < window_offset_ || want > window_.size() ||
         offset - window_offset_ > window_.size() - want) {
-      DescriptorCache& cache = DescriptorCache::instance();
-      // Held across the read, so no other source closes this descriptor.
-      const std::lock_guard lock{cache.mutex()};
-      reopen(cache);
-      fill(offset);
+      const std::lock_guard io_lock{io_mutex_};
+      if (offset < window_offset_ || want > window_.size() ||
+          offset - window_offset_ > window_.size() - want) {
+        DescriptorCache& cache = DescriptorCache::instance();
+        // Pin under cache.mutex(), then release cache.mutex() before
+        // reopen() and ::pread() so slow I/O on one source never stalls others.
+        const PinGuard pin{cache, *this};
+        const int fd = pin.pinned_fd() >= 0 ? pin.pinned_fd() : reopen(cache);
+        fill(fd, offset);
+      }
     }
     if (offset < window_offset_ || offset - window_offset_ >= window_.size()) {
       return {};
@@ -184,21 +202,46 @@ class FileSource {
  private:
   friend class DescriptorCache;
 
+  class PinGuard {
+   public:
+    PinGuard(DescriptorCache& cache, FileSource& source)
+        : cache_{cache}, source_{source} {
+      const std::lock_guard lock{cache_.mutex()};
+      ++source_.pin_count_;
+      pinned_fd_ = source_.fd_;
+      if (pinned_fd_ >= 0) {
+        cache_.held_.splice(cache_.held_.begin(), cache_.held_,
+                            source_.held_at_);
+      }
+    }
+    ~PinGuard() {
+      const std::lock_guard lock{cache_.mutex()};
+      --source_.pin_count_;
+    }
+    PinGuard(const PinGuard&) = delete;
+    PinGuard& operator=(const PinGuard&) = delete;
+
+    int pinned_fd() const noexcept { return pinned_fd_; }
+
+   private:
+    DescriptorCache& cache_;
+    FileSource& source_;
+    int pinned_fd_{-1};
+  };
+
   // Puts this source's open descriptor first in the cache, closing the
-  // least recently read ones beyond kHeld. Under the cache's mutex.
+  // least recently read unpinned ones beyond kHeld. Under the cache's mutex.
   void hold(DescriptorCache& cache) {
-    while (cache.held_.size() >= DescriptorCache::kHeld) cache.evict_oldest();
+    while (cache.held_.size() >= DescriptorCache::kHeld) {
+      if (!cache.evict_oldest()) break;
+    }
     cache.held_.push_front(this);
     held_at_ = cache.held_.begin();
   }
 
-  // Makes fd_ an open descriptor of the file this source was opened on,
-  // opening its path again if the cache closed it. Under the cache's mutex.
-  void reopen(DescriptorCache& cache) {
-    if (fd_ >= 0) {
-      cache.held_.splice(cache.held_.begin(), cache.held_, held_at_);
-      return;
-    }
+  // Opens and verifies the underlying file off DescriptorCache::mutex_, then
+  // registers the descriptor under cache.mutex() while pinned.
+  int reopen(DescriptorCache& cache) {
     const int fd = cache.open(path_);
     if (fd < 0) {
       throw std::system_error(errno, std::generic_category(),
@@ -211,17 +254,22 @@ class FileSource {
                                " was replaced while it was read (a rotated "
                                "or rewritten log); read it again");
     }
+    const std::lock_guard lock{cache.mutex()};
     fd_ = fd;
     hold(cache);
+    return fd;
   }
 
-  void fill(std::uint64_t offset) {
+  void fill(int fd, std::uint64_t offset) {
+    if (detail::on_before_pread_for_testing != nullptr) {
+      detail::on_before_pread_for_testing(path_);
+    }
     window_offset_ = offset;
     window_.resize(static_cast<std::size_t>(
         std::min<std::uint64_t>(kChunk, size_ - std::min(offset, size_))));
     std::size_t got = 0;
     while (got < window_.size()) {
-      const ssize_t n = ::pread(fd_, window_.data() + got, window_.size() - got,
+      const ssize_t n = ::pread(fd, window_.data() + got, window_.size() - got,
                                 static_cast<off_t>(offset + got));
       if (n < 0) {
         if (errno == EINTR) continue;
@@ -236,8 +284,10 @@ class FileSource {
     window_.resize(got);
   }
 
+  std::mutex io_mutex_;
   std::string path_;
-  int fd_{-1};  // -1 while the cache has closed it
+  int fd_{-1};                // -1 while the cache has closed it
+  std::size_t pin_count_{0};  // guarded by DescriptorCache::mutex_
   std::list<FileSource*>::iterator held_at_;  // valid while fd_ >= 0
   std::uint64_t size_{0};
   dev_t device_{};
@@ -246,11 +296,18 @@ class FileSource {
   std::vector<std::byte> window_;
 };
 
-void DescriptorCache::evict_oldest() {
-  FileSource* oldest = held_.back();
-  held_.pop_back();
-  ::close(oldest->fd_);
-  oldest->fd_ = -1;
+bool DescriptorCache::evict_oldest() {
+  for (auto it = held_.end(); it != held_.begin();) {
+    --it;
+    FileSource* candidate = *it;
+    if (candidate->pin_count_ > 0) continue;
+    const int fd = candidate->fd_;
+    candidate->fd_ = -1;
+    held_.erase(it);
+    ::close(fd);
+    return true;
+  }
+  return false;
 }
 
 // Folds the `size` bytes at `offset` into `crc`. False if the file ends
@@ -395,9 +452,7 @@ Registration registration_of(const ManifestEntry& entry,
 class LogStream {
  public:
   explicit LogStream(const std::string& path) {
-    DescriptorCache& cache = DescriptorCache::instance();
-    const std::lock_guard lock{cache.mutex()};
-    fd_ = cache.open(path);
+    fd_ = DescriptorCache::instance().open(path);
     if (fd_ < 0) {
       throw std::system_error(errno, std::generic_category(),
                               "LogReader: open failed for " + path);

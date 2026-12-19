@@ -128,6 +128,15 @@ TEST(StudioSimWiringTest, StudioBridgeArgsGateSimDsAndForwardFieldGlb) {
   const auto capture = [&](const std::string& tag, bool simulation,
                            bool start_sim_gateway, std::string_view field_glb,
                            std::string_view robot_glb = {}) {
+    auto ensure_stub_glb = [&](std::string_view p) {
+      if (p.empty()) return;
+      const fs::path target =
+          fs::path(p).is_absolute() ? fs::path(p) : (root / p);
+      fs::create_directories(target.parent_path());
+      std::ofstream(target) << "glb";
+    };
+    ensure_stub_glb(field_glb);
+    ensure_stub_glb(robot_glb);
     const std::string cfg_path =
         WriteRobotToml(root / ("robot_" + tag + ".toml"), field_glb, robot_glb);
     const config::RobotConfig robot_config = config::ParseRobotConfig(cfg_path);
@@ -165,8 +174,12 @@ TEST(StudioSimWiringTest, StudioBridgeArgsGateSimDsAndForwardFieldGlb) {
       capture("sim_gw", true, true, "assets/field.glb", "assets/robot.glb");
   EXPECT_TRUE(HasFlag(sim_gw, "--sim"));
   EXPECT_TRUE(HasFlagValue(sim_gw, "--sim-ds-port-file", expected_port_file));
-  EXPECT_TRUE(HasFlagValue(sim_gw, "--field-glb", "assets/field.glb"));
-  EXPECT_TRUE(HasFlagValue(sim_gw, "--robot-glb", "assets/robot.glb"));
+  EXPECT_TRUE(HasFlagValue(
+      sim_gw, "--field-glb",
+      (root / "assets" / "field.glb").lexically_normal().string()));
+  EXPECT_TRUE(HasFlagValue(
+      sim_gw, "--robot-glb",
+      (root / "assets" / "robot.glb").lexically_normal().string()));
 
   // 2. Sim without sim_gateway (e.g. WPILib sim): omits --sim-ds-port-file and
   // unset GLB flags.
@@ -178,12 +191,16 @@ TEST(StudioSimWiringTest, StudioBridgeArgsGateSimDsAndForwardFieldGlb) {
 
   // 3. Real robot (not simulation): omits --sim and --sim-ds-port-file, keeps
   // --field-glb and --robot-glb when configured.
+  const std::string srv_field =
+      (root / "srv" / "field.glb").lexically_normal().string();
+  const std::string srv_robot =
+      (root / "srv" / "robot.glb").lexically_normal().string();
   const auto real_robot =
-      capture("real_robot", false, false, "/srv/field.glb", "/srv/robot.glb");
+      capture("real_robot", false, false, srv_field, srv_robot);
   EXPECT_FALSE(HasFlag(real_robot, "--sim"));
   EXPECT_FALSE(HasFlag(real_robot, "--sim-ds-port-file"));
-  EXPECT_TRUE(HasFlagValue(real_robot, "--field-glb", "/srv/field.glb"));
-  EXPECT_TRUE(HasFlagValue(real_robot, "--robot-glb", "/srv/robot.glb"));
+  EXPECT_TRUE(HasFlagValue(real_robot, "--field-glb", srv_field));
+  EXPECT_TRUE(HasFlagValue(real_robot, "--robot-glb", srv_robot));
 
   // 4. Even if start_sim_gateway were set without simulation, fail closed and
   // never pass --sim-ds-port-file.
@@ -215,6 +232,13 @@ TEST(StudioSimWiringTest, LauncherWiresSimDsPortFileAndRespectsOverride) {
 
     const std::string cfg_path =
         WriteRobotToml(case_dir / "robot.toml", field_glb, robot_glb);
+    for (std::string_view p : {field_glb, robot_glb}) {
+      if (p.empty()) continue;
+      const fs::path target =
+          fs::path(p).is_absolute() ? fs::path(p) : (case_dir / p);
+      fs::create_directories(target.parent_path());
+      std::ofstream(target) << "glb";
+    }
 
     LauncherOptions options;
     options.session_id = GenerateSessionId();
@@ -268,11 +292,17 @@ TEST(StudioSimWiringTest, LauncherWiresSimDsPortFileAndRespectsOverride) {
     const std::size_t bridge_line = log.find("studio_bridge ");
     ASSERT_NE(gw_line, std::string::npos) << log;
     ASSERT_NE(bridge_line, std::string::npos) << log;
-    EXPECT_NE(log.find("--field-glb bazel-bin/robot/field.glb", bridge_line),
-              std::string::npos)
+    const std::string expected_field =
+        (root / "default" / "bazel-bin" / "robot" / "field.glb")
+            .lexically_normal()
+            .string();
+    const std::string expected_robot =
+        (root / "default" / "bazel-bin" / "robot" / "robot.glb")
+            .lexically_normal()
+            .string();
+    EXPECT_NE(log.find("--field-glb " + expected_field), std::string::npos)
         << log;
-    EXPECT_NE(log.find("--robot-glb bazel-bin/robot/robot.glb", bridge_line),
-              std::string::npos)
+    EXPECT_NE(log.find("--robot-glb " + expected_robot), std::string::npos)
         << log;
   }
 

@@ -12,7 +12,7 @@ from .. import build_ast_eval as _build_ast_eval
 from ..trace_lib.build_ast import rule_lane as _rule_lane
 
 # A test's reviewed reason starts with one of these, the lane of the test
-# the line is for (docs/TESTING.md §9).
+# the line is for (REQ-DEV-25).
 LANES = ("fast", "heavy", "integration", "e2e", "perf", "soak")
 # A test no Bazel rule runs names the build that runs it instead: `gradle`
 # for a GradleRIO test (`./gradlew test` under a build.gradle's src/test),
@@ -373,6 +373,6 @@ def check_lane(path, lane, graph, files, read):
                    rank[rule_lane] <= rank[cheapest])
     if wrong:
         return [f"says {lane}, but its test is in another lane: "
-                f"{', '.join(wrong)} (docs/TESTING.md §9: a target's lane is "
+                f"{', '.join(wrong)} (REQ-DEV-25: a target's lane is "
                 f"its tag). Tag the target or correct the reason."], []
     return [], sorted(set(unverified))

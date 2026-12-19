@@ -66,7 +66,7 @@ TEMPLATE = {
     # The left-out mechanisms' nodes and files go; the rest is checked
     # against the configuration resolver.
     "robot_manifest.bzl": SUBSTITUTE,
-    # talOS's RULES.md 4 check (tools/check_commissioning.py) on the
+    # talOS's AGENTS.md commissioning check (tools/check_commissioning.py) on the
     # robot's own history before a push: the robot's real configs are here.
     "prepush.sh": COPY,
     # The fixture's describes the fixture; the robot gets REPOSITORY_README.

@@ -220,7 +220,9 @@ def talos_py_node(
             node_target = node_target[2:]
     runner_py = name + "_runner.py"
     content = (
-        "import os, sys, talos\n" +
+        "import os, sys, py_sanitizer_wrapper\n" +
+        "py_sanitizer_wrapper.reexec_if_needed()\n" +
+        "import talos\n" +
         "node = talos.load(os.path.join(os.path.dirname(__file__), \"%s\"))\n" % main +
         "sys.exit(talos.run(node.%s, \"%s\", \"%s\"))\n" % (class_name, node_name, node_target)
     )
@@ -238,7 +240,10 @@ def talos_py_node(
         srcs = [runner_py, main],
         main = runner_py,
         legacy_create_init = False,
-        deps = deps + [Label("//talOS/python:talos")],
+        deps = deps + [
+            Label("//talOS/build:py_sanitizer_wrapper"),
+            Label("//talOS/python:talos"),
+        ],
         data = data,
         testonly = testonly,
         visibility = ["//visibility:private"],

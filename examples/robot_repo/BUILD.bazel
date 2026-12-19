@@ -48,7 +48,7 @@ py_test(
     deps = ["@talos//tools:robot_pin_lib"],
 )
 
-# talOS's requirement trace (docs/TESTING.md §3) on this repository: every
+# talOS's requirement trace (REQ-DEV-45) on this repository: every
 # test tag names a row of talOS's catalogue or of this repository's
 # docs/REQUIREMENTS.md, and each SAFE, CONTRACT or P0 row of its own has a
 # tagged test. With no docs/REQUIREMENTS.md, as here, only tags are checked.

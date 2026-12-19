@@ -44,7 +44,7 @@ cc_library(
 )
 
 # Host scheduling-noise probe and latency percentile helper for timed perf and
-# integration tests (docs/TESTING.md §6.7, §6.8).
+# integration tests (REQ-RT-07).
 cc_library(
     name = "host_qualification",
     testonly = True,

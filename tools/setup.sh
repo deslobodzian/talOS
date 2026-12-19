@@ -3,7 +3,7 @@
 # talos developer environment: install (or just check) what building, testing
 # and simulating this repo needs, on Linux (apt, dnf, pacman) and macOS
 # (Homebrew). Development only; robot deployment is tools/deploy.sh. Windows
-# users run this script inside a WSL2 Ubuntu shell. Reference: docs/INSTALL.md.
+# users run this script inside a WSL2 Ubuntu shell. Reference: README.md.
 #
 #   ./tools/setup.sh [--check] [--yes] [--no-studio] [--no-rio] [--no-lint] [--verify]
 #
@@ -152,7 +152,7 @@ detect_os() {
         *" ubuntu "*|*" debian "*) PM=apt; YFLAG="-y" ;;
         *" fedora "*) PM=dnf; YFLAG="-y" ;;
         *" arch "*) PM=pacman; YFLAG="--noconfirm" ;;
-        *) die "unsupported distribution: $DISTRO. Supported: Ubuntu 24.04+, Debian 13+, Fedora 39+, Arch (apt/dnf/pacman), macOS (brew). Elsewhere install by hand: git curl unzip zip, g++ >= $GCC_MIN, python3, bazelisk as 'bazel', Node $NODE_MAJOR + pnpm $PNPM_VERSION (corepack), JDK $JDK_MAJOR, clang-format/clang-tidy $LLVM_MAJOR, buildifier $BUILDIFIER_VERSION — see docs/INSTALL.md" ;;
+        *) die "unsupported distribution: $DISTRO. Supported: Ubuntu 24.04+, Debian 13+, Fedora 39+, Arch (apt/dnf/pacman), macOS (brew). Elsewhere install by hand: git curl unzip zip, g++ >= $GCC_MIN, python3, bazelisk as 'bazel', Node $NODE_MAJOR + pnpm $PNPM_VERSION (corepack), JDK $JDK_MAJOR, clang-format/clang-tidy $LLVM_MAJOR, buildifier $BUILDIFIER_VERSION — see README.md" ;;
       esac
       ;;
     *) die "unsupported OS: $(uname -s). On Windows, run this script inside WSL2 (Ubuntu 24.04)" ;;
@@ -598,11 +598,11 @@ summary() {
     if [ "$CHECK" = 1 ]; then
       printf '\n%d component(s) need attention; run tools/setup.sh without --check to install them.\n' "$bad"
     else
-      printf '\n%d component(s) failed; see above and docs/INSTALL.md.\n' "$bad"
+      printf '\n%d component(s) failed; see above and README.md.\n' "$bad"
     fi
     return 1
   fi
-  printf '\nNext steps, for a robot of your own (docs/FIRST_MECHANISM.md), from %s:\n' "$ROOT"
+  printf '\nNext steps, for a robot of your own (docs/BRINGUP.md), from %s:\n' "$ROOT"
   printf '  bazel run //tools:new_robot -- my_robot --standalone ../my_robot\n'
   printf 'Working on talOS itself:\n'
   printf '  bazel build //...\n'

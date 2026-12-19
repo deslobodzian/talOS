@@ -15,6 +15,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -257,6 +259,30 @@ TEST(LoopbackTest, ValidatesHostOriginAndStrictQueryParsing) {
   EXPECT_EQ(write_http_only_fail.status, 403);
   EXPECT_EQ(AllowedCorsOriginForHeaders(ok_write, /*allow_https=*/false), "");
 
+  // Bare Host without port defaults to 80 and fails closed when bound_port!=80.
+  const std::vector<H> bare_host{
+      {"host", "127.0.0.1"},
+      {"origin", "http://127.0.0.1:5800"},
+      {"content-type", "application/json"},
+  };
+  const auto bare_rejected =
+      CheckWriteOriginHeaders(bare_host, {.bound_port = 5800,
+                                          .loopback_only = true,
+                                          .require_json_content_type = true});
+  EXPECT_FALSE(bare_rejected.ok);
+  EXPECT_EQ(bare_rejected.status, 403);
+
+  const std::vector<H> bare_host_port80{
+      {"host", "localhost"},
+      {"origin", "http://localhost:80"},
+      {"content-type", "application/json"},
+  };
+  EXPECT_TRUE(CheckWriteOriginHeaders(bare_host_port80,
+                                      {.bound_port = 80,
+                                       .loopback_only = true,
+                                       .require_json_content_type = true})
+                  .ok);
+
   EXPECT_TRUE(IsJsonContentType("application/json"));
   EXPECT_TRUE(IsJsonContentType("APPLICATION/JSON; charset=utf-8"));
   EXPECT_TRUE(IsJsonContentType(" application/json ; charset=utf-8 "));
@@ -440,6 +466,12 @@ TEST(TomlEditorTest, SectionsUpsertsMultiLineValuesAndOptimisticSha256) {
   EXPECT_EQ(FormatTomlFloat(-0.0), "0.0");
   EXPECT_EQ(FormatTomlFloat(4.0), "4.0");
   EXPECT_EQ(FormatTomlFloat(1.25), "1.25");
+  EXPECT_THROW(FormatTomlFloat(std::numeric_limits<double>::quiet_NaN()),
+               std::invalid_argument);
+  EXPECT_THROW(FormatTomlFloat(std::numeric_limits<double>::infinity()),
+               std::invalid_argument);
+  EXPECT_THROW(FormatTomlFloat(-std::numeric_limits<double>::infinity()),
+               std::invalid_argument);
   EXPECT_EQ(EscapeTomlString("a\"b\\c\n"), "a\\\"b\\\\c\\n");
 
   const auto header = ParseTomlTableHeader("[subsystems.arm.\"slot0\"] # ok");
@@ -516,6 +548,61 @@ TEST(TomlEditorTest, SectionsUpsertsMultiLineValuesAndOptimisticSha256) {
   const auto alt_ok = ReadRegularFileWithSha256Check(
       f, "composite", fake_hash, {.alternate_live_sha256 = "composite"});
   EXPECT_EQ(alt_ok.status, OptimisticReadStatus::kOk);
+}
+
+// Guards: FindTomlSection and FinishSectionRange skip triple-quoted and literal
+// multi-line strings and bracketed arrays so `[spoof]` headers inside values
+// cannot spoof section boundaries or get truncated by trailing-comment trims.
+// REQ-SAFE-35
+TEST(TomlEditorTest, IgnoresSpoofedSectionHeadersInsideMultiLineValues) {
+  const std::string doc =
+      "[intro]\n"
+      "banner = \"\"\"\n"
+      "[trajectories]\n"
+      "fake = true\n"
+      "\"\"\"\n"
+      "literal_note = '''\n"
+      "[subsystem]\n"
+      "# keep comment line inside multiline\n"
+      "'''\n"
+      "tags = [\n"
+      "  \"[trajectories]\",\n"
+      "]\n"
+      "\n"
+      "[subsystem]\n"
+      "real_key = \"\"\"\n"
+      "[trajectories]\n"
+      "\"\"\"\n"
+      "real_num = 1.0\n"
+      "\n"
+      "[trajectories]\n"
+      "path = \"a.json\"\n";
+  std::vector<std::string> lines = SplitLines(doc);
+
+  const TomlSectionRange intro = FindTomlSection(lines, "[intro]");
+  ASSERT_TRUE(intro.found);
+  EXPECT_EQ(lines[intro.next_section], "[subsystem]");
+  EXPECT_EQ(intro.body_end, 12u);
+
+  TomlSectionRange sub = FindTomlSection(lines, "[subsystem]");
+  ASSERT_TRUE(sub.found);
+  EXPECT_EQ(lines[sub.header_idx], "[subsystem]");
+  EXPECT_EQ(lines[sub.next_section], "[trajectories]");
+  EXPECT_TRUE(UpsertTomlValueInSection(lines, sub, "real_num", "2.0", false));
+
+  const TomlSectionRange array_spoof = FindTomlSection(lines, "[[missing]]");
+  EXPECT_FALSE(array_spoof.found);
+  EXPECT_FALSE(FindTomlSection(lines, "[fake_nonexistent]").found);
+
+  const TomlSectionRange traj = FindTomlSection(lines, "[trajectories]");
+  ASSERT_TRUE(traj.found);
+  EXPECT_EQ(traj.header_idx, 19u);
+  EXPECT_EQ(lines[traj.header_idx + 1], "path = \"a.json\"");
+  EXPECT_TRUE(UpsertTomlValueInSection(lines, sub, "added", "true", true));
+  const std::string out = JoinLines(lines, true);
+  EXPECT_NE(out.find("real_num = 2.0\nadded = true\n\n[trajectories]"),
+            std::string::npos)
+      << out;
 }
 
 // REQ-OPS-34, REQ-SAFE-35

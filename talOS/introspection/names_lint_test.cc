@@ -124,7 +124,7 @@ TEST(LintGraph, AReadTopicNobodyWritesIsAnError) {
       << Describe(diagnostics);
 }
 
-// RULES.md 2: the roster's bridge writes the hw namespace, and
+// REQ-SAFE-27: the roster's bridge writes the hw namespace, and
 // /hw/request/<node> is written only by <node>'s devices-layer flush
 // (kSourceFlagHardwareRequest), the one path that gates a request on
 // robot_enabled and update(). A plain publisher on a node's own request, the

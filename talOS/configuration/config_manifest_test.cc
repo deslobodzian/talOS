@@ -974,5 +974,64 @@ can_id = 1
   }
 }
 
+// REQ-DEV-56, REQ-DEV-33: ResolveRobotConfig rebases [studio].field_glb and
+// [studio].robot_glb relative to the declaring file, emits them to `data`
+// (CONFIG_FILES), honors root-over-include overrides, and fails closed when
+// missing on disk.
+TEST_F(ManifestTest, ResolveRobotConfigRebasesEmitsAndValidatesStudioGlbs) {
+  Write("assets/base_field.glb", "glb");
+  Write("assets/base_robot.glb", "glb");
+  Write("override_robot.glb", "glb");
+  Write("assets/base.toml", R"(
+[robot]
+name = "glb_bot"
+period_us = 5000
+
+[studio]
+field_glb = "base_field.glb"
+robot_glb = "base_robot.glb"
+
+[subsystems.drive.motors.m]
+can_id = 1
+)");
+  Write("robot.toml", R"(
+include = "assets/base.toml"
+[studio]
+robot_glb = "override_robot.glb"
+)");
+
+  std::vector<std::pair<std::string, std::string>> data_files;
+  const toml::table resolved =
+      ResolveRobotConfig(Robot(), detail::ParseTomlFile,
+                         [&](const std::string& p, const std::string& label) {
+                           data_files.emplace_back(p, label);
+                         });
+  const std::string expected_field =
+      (dir_ / "assets" / "base_field.glb").lexically_normal().string();
+  const std::string expected_robot =
+      (dir_ / "override_robot.glb").lexically_normal().string();
+  EXPECT_EQ(resolved["studio"]["field_glb"].value_or(std::string{}),
+            expected_field);
+  EXPECT_EQ(resolved["studio"]["robot_glb"].value_or(std::string{}),
+            expected_robot);
+  EXPECT_EQ(data_files.size(), 2u);
+  EXPECT_EQ(data_files[0].first, expected_field);
+  EXPECT_NE(data_files[0].second.find("assets/base.toml"), std::string::npos);
+  EXPECT_EQ(data_files[1].first, expected_robot);
+  EXPECT_NE(data_files[1].second.find("robot.toml"), std::string::npos);
+
+  const auto cfg = ParseRobotConfig(Robot());
+  EXPECT_EQ(cfg.studio.field_glb, expected_field);
+  EXPECT_EQ(cfg.studio.robot_glb, expected_robot);
+
+  // Missing field_glb or robot_glb fails closed in ResolveRobotConfig, naming
+  // the declaring file and field.
+  std::filesystem::remove(dir_ / "assets" / "base_field.glb");
+  ExpectRobotRefused({"assets/base.toml", "[studio] field_glb"});
+  Write("assets/base_field.glb", "glb");
+  std::filesystem::remove(dir_ / "override_robot.glb");
+  ExpectRobotRefused({"robot.toml", "[studio] robot_glb"});
+}
+
 }  // namespace
 }  // namespace talos::config

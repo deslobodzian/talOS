@@ -15,7 +15,7 @@
 #include "talOS/node/node.h"
 
 namespace motor {
-// docs/DATA_FLOW.md's shared-memory rows: /motor/state's 96 B and the
+// Shared-memory message sizes: /motor/state's 96 B and the
 // /motor/target/<source> envelope's 40 B message.
 static_assert(sizeof(MotorState) == 96);
 static_assert(sizeof(MotorTarget) == 40);

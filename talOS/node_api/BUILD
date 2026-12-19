@@ -254,7 +254,7 @@ cc_test(
     ],
 )
 
-# A C ABI node's steady-state update() allocates nothing (RULES.md 3).
+# A C ABI node's steady-state update() allocates nothing (REQ-RT-06).
 cc_test(
     name = "allocation_test",
     size = "small",

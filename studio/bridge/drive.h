@@ -48,8 +48,7 @@ std::int64_t SafeWaitNs(const EgressBudget& bucket, std::size_t bytes,
 
 }  // namespace detail
 
-// The egress rates, B/s
-// (docs/DATA_FLOW.md#telemetry-studio-and-the-radio-boundary). Without a
+// The egress rates, B/s (REQ-OPS-30, radio egress boundary). Without a
 // dashboard layout nothing is reserved and programmer clients share the whole
 // total, as before the drive feed existed.
 struct EgressPlan {

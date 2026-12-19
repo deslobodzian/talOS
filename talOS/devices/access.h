@@ -127,6 +127,10 @@ struct HardwareAccess {
   static void note_live_target(HardwareLink& link);
   // Boot id of the latest accepted hardware state, or 0 before any state.
   static std::uint64_t boot_id(const HardwareLink& link);
+  // True when the latest accepted hardware state carries raw kEnabled (even
+  // if kConfigured is absent or kHardwareFault is active); fails closed
+  // (false) before any state arrives.
+  static bool raw_enabled(const HardwareLink& link);
   // The earliest gateway-clock sample_time_us a Driver Station packet of the
   // latest accepted state's boot may carry for a Target to select: the start
   // of the enable spell that state shows, as far as the states seen bound

@@ -1,7 +1,7 @@
 """Bazel dependency-graph layer checks, controls, query rendering, and backend.
 
-Enforces ARCHITECTURE.md "Layers" and "Allowed dependencies" (REQ-CONTRACT-15,
-REQ-CONTRACT-16), RULES.md 2 structural visibility/direct-dep isolation
+Enforces layer boundaries and allowed dependencies (REQ-CONTRACT-15,
+REQ-CONTRACT-16), AGENTS.md structural visibility/direct-dep isolation
 (REQ-SAFE-27), REQ-SAFE-35 offline Studio viewer isolation, standalone robot
 repository Bazel checks, and fail-closed blindness controls (`run_controls`,
 `run_standalone_controls`).
@@ -121,7 +121,7 @@ def checks(node_packages, robots=()):
                        except_testonly=True)))
     result.append(Check(
         "C++ nodes and libraries outside talOS/ never depend directly on "
-        "raw transport, hardware wire or internal node targets (RULES.md 2)",
+        "raw transport, hardware wire or internal node targets (AGENTS.md)",
         "outside-talOS-cc-nodes",
         FORBIDDEN_NODE_DEPS,
         kind="direct",
@@ -292,7 +292,7 @@ def run(backend, out=sys.stdout, robots=()):
         failures += 1
         print(f"STALE allowlist entry {frm} -> {to}: no check covers it",
               file=out)
-    # Structural Bazel visibility checks (RULES.md 2): none of the
+    # Structural Bazel visibility checks (AGENTS.md): none of the
     # restricted targets (including every cc_library under
     # talOS/simulation/mujoco/... outside MUJOCO_PUBLIC_PLUGIN_TARGETS) may be
     # //visibility:public or //:__subpackages__, and node packages may not see
@@ -307,7 +307,7 @@ def run(backend, out=sys.stdout, robots=()):
     if public:
         failures += 1
         print("VIOLATION restricted internal/transport targets must not be "
-              "//visibility:public or //:__subpackages__ (RULES.md 2):",
+              "//visibility:public or //:__subpackages__ (AGENTS.md):",
               file=out)
         for label in public:
             print(f"  {label}", file=out)
@@ -327,12 +327,12 @@ def run(backend, out=sys.stdout, robots=()):
         if visible:
             failures += 1
             print(f"VIOLATION restricted targets visible to node package "
-                  f"//{pkg} ({target}) (RULES.md 2):", file=out)
+                  f"//{pkg} ({target}) (AGENTS.md):", file=out)
             for label in visible:
                 print(f"  {label}", file=out)
     visibility_checks = 1 + (1 if mujoco_libs else 0) + len(node_pkgs)
     if failures:
-        print(f"{failures} layer check(s) failed (docs/DESIGN.md §3)",
+        print(f"{failures} layer check(s) failed (REQ-CONTRACT-15 / REQ-CONTRACT-16)",
               file=out)
     else:
         print(f"{len(all_checks) + visibility_checks} layer checks passed, "
@@ -388,7 +388,7 @@ def standalone_checks(node_packages, talos_repo="@talos",
     ))
     result.append(Check(
         "C++ nodes, libraries and aliases never depend directly on "
-        "raw transport, hardware wire or internal node targets (RULES.md 2)",
+        "raw transport, hardware wire or internal node targets (AGENTS.md)",
         "standalone-cc-nodes",
         forbidden_deps,
         kind="direct",
@@ -407,7 +407,7 @@ def standalone_checks(node_packages, talos_repo="@talos",
         result.append(Check(
             "MuJoCo gateway plugin libraries and aliases never depend "
             "directly on confined MuJoCo internals, raw transport, hardware "
-            "wire or internal node targets (RULES.md 2)",
+            "wire or internal node targets (AGENTS.md)",
             "standalone-mujoco-plugin-libs",
             forbidden_deps,
             kind="direct",
@@ -510,7 +510,7 @@ def run_standalone(backend, out=sys.stdout,
                 print(f"  {label}", file=out)
     if failures:
         print(f"{failures} standalone layer check(s) failed "
-              f"(docs/DESIGN.md §3)", file=out)
+              f"(REQ-CONTRACT-15 / REQ-CONTRACT-16)", file=out)
     else:
         print(f"{len(all_checks)} standalone layer checks passed "
               f"({len(node_pkgs)} node package(s)); their queries see the "
@@ -638,7 +638,7 @@ class Bazel:
     def query(self, expr, output="label", allow_external_exit_3=True):
         # --keep_going: some external packages cannot load on every host
         # (opencv's Android branch); the query then exits 3 with every
-        # other edge evaluated (docs/DEVELOPMENT.md §5). Fail closed if any
+        # other edge evaluated (REQ-CONTRACT-15). Fail closed if any
         # load/eval error occurs outside allowed external `@` repositories,
         # or on any exit 3 for local workspace queries (`allow_external_exit_3=False`).
         try:

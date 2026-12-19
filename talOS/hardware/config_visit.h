@@ -26,7 +26,7 @@ inline constexpr std::size_t kMaxConfigTextBytes =
 //
 // Six legacy bool flags (commissioned, motor inverted/brake/continuous_wrap/
 // soft_limits, sensor inverted) use LenientBool to preserve
-// protocol::kProtocolVersion compatibility (docs/DATA_FLOW.md).
+// protocol::kProtocolVersion compatibility (REQ-CONTRACT-03).
 
 template <typename Visitor>
 constexpr void VisitGainsFields(Visitor& v) {

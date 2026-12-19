@@ -1,8 +1,7 @@
 # Checks that run nightly on main (and on demand for any branch via Actions >
 # Nightly > Run workflow): multi-seed Linux full-graph soaks on GCP Spot VMs
-# (seeds 0, 1, 2). Hosted macOS sanitizer legs and macOS soaks run only on
-# manual `workflow_dispatch`. A failure here does not block a merge; it is a
-# TODO.md entry.
+# (seeds 0, 1, 2), hosted macOS sanitizer legs, and multi-seed macOS soaks.
+# A failure here does not block a merge; it is a TODO.md entry.
 name: Nightly
 on:
   schedule:
@@ -19,7 +18,6 @@ permissions:
 jobs:
   macos-sanitizers:
     name: Bazel (${{ matrix.sanitizer }}, macOS)
-    if: ${{ github.event_name == 'workflow_dispatch' }}
     runs-on: macos-latest
     timeout-minutes: 90
     strategy:
@@ -29,9 +27,9 @@ jobs:
     steps:
     - &checkout
       name: Checkout Repository
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
     - name: Setup bazel-action
-      uses: bazel-contrib/setup-bazel@0.19.0
+      uses: bazel-contrib/setup-bazel@c5acdfb288317d0b5c0bbd7a396a3dc868bb0f86  # 0.19.0
       with:
         bazelisk-cache: true
         disk-cache: ${{ matrix.sanitizer }}
@@ -66,7 +64,7 @@ jobs:
           done
     - name: Keep the failed tests' logs and outputs
       if: ${{ failure() && steps.test.outcome == 'failure' }}
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
       with:
         name: testlogs-macos-${{ matrix.sanitizer }}
         path: ${{ runner.temp }}/failed-tests/
@@ -136,9 +134,7 @@ jobs:
         exit 1
 
   macos-soak:
-    # Multi-seed macOS soak: manual workflow_dispatch only so nightly runs stay
-    # exclusively on Google Cloud Spot VMs.
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    # Multi-seed macOS soak: runs nightly alongside linux-soak.
     strategy:
       fail-fast: false
       matrix:

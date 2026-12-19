@@ -2,7 +2,7 @@
 
 // Shared fixture and in-process gateway helpers for HardwareNode trust tests
 // (trust_test.cc, trust_cadence_test.cc, trust_alerts_and_edge_test.cc).
-// Uses synthetic time only: no socket, no wall clock (docs/TESTING.md §2, §9).
+// Uses synthetic time only: no socket, no wall clock (fast component lane).
 
 #include <gtest/gtest.h>
 

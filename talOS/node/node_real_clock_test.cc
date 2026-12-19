@@ -1,7 +1,7 @@
 // A node on the realtime loop and RTMS, on the host's clock: what a node's
 // freshness and allocations are on the path a live run takes, beside the
 // simulated loop node_test runs. Kept out of node_test's fast lane
-// (docs/TESTING.md §2 "one target, one lane"): each case runs a
+// ("one target, one lane"): each case runs a
 // RealtimeEventLoop until its update() or callback ends it.
 
 #include <gtest/gtest.h>

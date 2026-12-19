@@ -1,4 +1,4 @@
-"""Fail-closed unit tests for check_layers `--cli-allowlist` (RULES.md 8)."""
+"""Fail-closed unit tests for check_layers `--cli-allowlist` (AGENTS.md#hard-boundaries)."""
 
 import io
 import os

@@ -147,10 +147,10 @@ TEST(LogKill, KilledWriterKeepsRecordsWrittenBeforeTheKill) {
   // Start StallMeter only after fork() so the child stays single-threaded.
   // Judged only on a host whose scheduling stalls stay well inside the margin
   // between the 10 ms write_interval and the 100 ms survival bound
-  // (docs/TESTING.md §6.7).
+  // (talOS/process/host_qualification.h).
   talos::process::StallMeter host;
 
-  // The 10 s deadline only bounds a hang (docs/TESTING.md §6.3).
+  // The 10 s deadline only bounds a hang.
   std::chrono::steady_clock::time_point deadline{};
   std::chrono::steady_clock::time_point kill_time{};
   bool in_order = true;

@@ -5,9 +5,11 @@ warm_up_test: `tools/deploy.sh` invocation, stub bundle/script writers,
 symlink & process-exit assertions, and installed-bundle describe verification.
 """
 
+import hashlib
 import json
 import os
 import plistlib
+import re
 import shlex
 import signal
 import subprocess
@@ -58,6 +60,43 @@ def replace_in_file(test, path, old, new, *, count=-1):
     os.chmod(path, 0o644)
     with open(path, "w", encoding="utf-8") as f:
         f.write(text.replace(old, new, count))
+
+
+def refresh_bundle_config_sha256(bundle_dir):
+    """Recomputes `config_sha256` over `bundle_dir/config/` and updates
+    `bundle_manifest.toml` after a test mutates a copied bundle's config."""
+    config_dir = os.path.join(bundle_dir, "config")
+    entries = []
+    for parent, _dirs, files in os.walk(config_dir):
+        for name in files:
+            full = os.path.join(parent, name)
+            rel = os.path.relpath(full, config_dir).replace(os.sep, "/")
+            entries.append((rel, full))
+    entries.sort()
+    hasher = hashlib.sha256()
+    for rel, full in entries:
+        with open(full, "rb") as f:
+            content = f.read()
+        hasher.update(f"{rel}\0{len(content)}\0".encode("utf-8"))
+        hasher.update(content)
+    digest = hasher.hexdigest()
+
+    manifest_path = os.path.join(bundle_dir, "bundle_manifest.toml")
+    with open(manifest_path, encoding="utf-8") as f:
+        manifest_text = f.read()
+    updated, count = re.subn(
+        r'(?m)^config_sha256 = "[^"]*"$',
+        f'config_sha256 = "{digest}"',
+        manifest_text,
+        count=1,
+    )
+    if count != 1:
+        raise AssertionError(
+            f"expected config_sha256 line in {manifest_path}")
+    os.chmod(manifest_path, 0o644)
+    with open(manifest_path, "w", encoding="utf-8") as f:
+        f.write(updated)
+    return digest
 
 
 def run_deploy(*args, prefix=None, env=None, timeout=DEFAULT_DEPLOY_TIMEOUT_S,

@@ -1,5 +1,5 @@
 # Requirement tags tools/trace.py --check still counts though no test case
-# holds them (docs/TESTING.md §3): `<path> <REQ-ID> <count>`, the number of
+# holds them (REQ-DEV-22): `<path> <REQ-ID> <count>`, the number of
 # such tags of that ID in that file. They are file headers, notes inside a
 # test's body or between tests, and tags of a check script that has no test
 # cases. A tag attached to no test that this list does not hold fails the

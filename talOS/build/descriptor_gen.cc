@@ -5,8 +5,7 @@
 //       (talOS/NAMING.md), when a field of a struct declared in <file>
 //       violates the field-naming rules (lower snake_case, no _<digit>
 //       segment, no interior one-letter segment before a unit suffix), or when
-//       a numeric field has no unit suffix (talOS/schema/unit_suffix.h,
-//       docs/METHODOLOGY.md §6);
+//       a numeric field has no unit suffix (talOS/schema/unit_suffix.h);
 //   descriptor_gen cc <bfbs> <file> <out.h> <label>
 //       writes talos::Descriptor<M> for each struct declared in <file>,
 //       forward-declaring M, so flatc's <file>_generated.h includes it
@@ -191,7 +190,7 @@ int lint(const Input& in, std::string_view file) {
         std::fprintf(stderr,
                      "talos_messages: %.*s: %s.%s must be lower snake_case "
                      "(no uppercase, '__', or leading/trailing '_'; "
-                     "docs/METHODOLOGY.md §6)\n",
+                     "talOS/NAMING.md)\n",
                      static_cast<int>(file.size()), file.data(),
                      object->name()->c_str(), field->name()->c_str());
       }
@@ -200,7 +199,7 @@ int lint(const Input& in, std::string_view file) {
         std::fprintf(
             stderr,
             "talos_messages: %.*s: %s.%s must not have a '_<digit>' segment "
-            "(e.g. module0, not module_0; docs/METHODOLOGY.md §6)\n",
+            "(e.g. module0, not module_0; talOS/NAMING.md)\n",
             static_cast<int>(file.size()), file.data(), object->name()->c_str(),
             field->name()->c_str());
       }
@@ -210,7 +209,7 @@ int lint(const Input& in, std::string_view file) {
             stderr,
             "talos_messages: %.*s: %s.%s must not have a one-letter word "
             "before its unit suffix (e.g. x_std_m, not std_x_m; "
-            "docs/METHODOLOGY.md §6)\n",
+            "talOS/NAMING.md)\n",
             static_cast<int>(file.size()), file.data(), object->name()->c_str(),
             field->name()->c_str());
       }
@@ -262,7 +261,7 @@ int lint(const Input& in, std::string_view file) {
     }
     std::fprintf(stderr,
                  "talos_messages: end every numeric field with a unit suffix "
-                 "(docs/METHODOLOGY.md §6):%s\n",
+                 "(talOS/schema/unit_suffix.h):%s\n",
                  suffixes.c_str());
   }
   return 1;

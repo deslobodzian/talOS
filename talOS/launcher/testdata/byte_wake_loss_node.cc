@@ -1,10 +1,11 @@
 // supervision_test's lost-wake fixture, run as `alpha`: it loses one wake
 // notification on its byte topic, /alpha/telemetry (Node::publish_bytes),
-// which its loop does not write. Its constructor holds a reader of that
-// topic armed on a wake receiver of its own; its first tick publishes with
-// the descriptor limit at the lowest free descriptor, so the writer cannot
-// open the socket the notification needs, and raises the limit again at
-// once. Under --describe it only declares the topic.
+// which its loop does not write. Its constructor lowers the descriptor limit
+// right before WakeSender::open() inside publish_bytes() so the shared wake
+// socket fails with EMFILE and degrades gracefully, then holds a reader armed
+// on a wake receiver of its own; its first tick publishes, triggering
+// WakeOutcome::FAILED and counting wake_failures == 1. Under --describe it only
+// declares the topic.
 
 #include <fcntl.h>
 #include <sys/resource.h>
@@ -25,10 +26,44 @@ namespace {
 
 constexpr std::size_t kMessageBytes = 8;
 
+talos::BytePublisher MakePublisher(talos::Node& node) {
+  if (node.describing()) {
+    return node.publish_bytes("/alpha/telemetry", kMessageBytes);
+  }
+  rlimit saved{};
+  if (::getrlimit(RLIMIT_NOFILE, &saved) != 0) {
+    throw std::runtime_error("cannot read RLIMIT_NOFILE");
+  }
+  struct Guard {
+    rlimit saved;
+    bool restore{true};
+    ~Guard() {
+      talos::detail::before_wake_open_for_testing = nullptr;
+      if (restore) (void)::setrlimit(RLIMIT_NOFILE, &saved);
+    }
+  } guard{saved};
+  talos::detail::before_wake_open_for_testing = [] {
+    const int lowest = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    rlimit current{};
+    if (lowest >= 0 && ::close(lowest) == 0 &&
+        ::getrlimit(RLIMIT_NOFILE, &current) == 0) {
+      const rlimit lowered{.rlim_cur = static_cast<rlim_t>(lowest),
+                           .rlim_max = current.rlim_max};
+      (void)::setrlimit(RLIMIT_NOFILE, &lowered);
+    }
+  };
+  auto publisher = node.publish_bytes("/alpha/telemetry", kMessageBytes);
+  talos::detail::before_wake_open_for_testing = nullptr;
+  guard.restore = false;
+  if (::setrlimit(RLIMIT_NOFILE, &saved) != 0) {
+    throw std::runtime_error("cannot raise the descriptor limit again");
+  }
+  return publisher;
+}
+
 class ByteWakeLoss {
  public:
-  explicit ByteWakeLoss(talos::Node& node)
-      : frames_{node.publish_bytes("/alpha/telemetry", kMessageBytes)} {
+  explicit ByteWakeLoss(talos::Node& node) : frames_{MakePublisher(node)} {
     if (node.describing()) return;
     reader_.emplace(
         "/alpha/telemetry", kMessageBytes, talos::kMessageAlignment,
@@ -45,20 +80,8 @@ class ByteWakeLoss {
   void update() {
     if (sent_ || !reader_) return;
     sent_ = true;
-    // The lowest free descriptor: with the soft limit there, no socket can
-    // open until it is raised again.
-    const int lowest = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
-    rlimit limit{};
-    if (lowest < 0 || ::close(lowest) != 0 ||
-        ::getrlimit(RLIMIT_NOFILE, &limit) != 0)
-      throw std::runtime_error("cannot find the lowest free descriptor");
-    const rlimit lowered{.rlim_cur = static_cast<rlim_t>(lowest),
-                         .rlim_max = limit.rlim_max};
     const std::array<std::byte, kMessageBytes> frame{};
-    const bool lowered_ok = ::setrlimit(RLIMIT_NOFILE, &lowered) == 0;
     frames_.send(frame);
-    if (lowered_ok && ::setrlimit(RLIMIT_NOFILE, &limit) != 0)
-      throw std::runtime_error("cannot raise the descriptor limit again");
   }
 
  private:

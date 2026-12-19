@@ -555,7 +555,7 @@ async function fakeBridge(declared: string|null, greeting?: Uint8Array) {
   };
 }
 
-// Bounds a hang only (docs/TESTING.md §6.3); never the assertion.
+// Bounds a hang only; never the assertion.
 const HANG_BOUND_MS = 10_000;
 
 // Polls agent state that nothing announces. Turns of at least 10 ms each

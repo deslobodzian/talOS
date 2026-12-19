@@ -175,6 +175,16 @@ class Endpoint {
     if (status == protocol::UdpStatus::kOk) ack_size_ = 0;
     return status;
   }
+  void QueueTuningAck(const MotorTuningAck& ack) {
+    tuning_ack_size_ = Encode(ack, tuning_ack_bytes_);
+  }
+  protocol::UdpStatus SendTuningAck(uint64_t now_us) {
+    if (tuning_ack_size_ == 0) return protocol::UdpStatus::kOk;
+    const auto status = Send(protocol::FrameType::kHardwareTuningAck, now_us,
+                             tuning_ack_bytes_.data(), tuning_ack_size_);
+    if (status == protocol::UdpStatus::kOk) tuning_ack_size_ = 0;
+    return status;
+  }
   // Frames drained per Tick. Receiving only decodes and the gateway applies at
   // most one command per Tick, so a post-stall backlog drains in a few Ticks
   // with one CAN write pass each.
@@ -199,6 +209,8 @@ class Endpoint {
   // there is none.
   std::array<uint8_t, 128> ack_bytes_{};
   std::size_t ack_size_{0};
+  std::array<uint8_t, kMotorTuningAckSize> tuning_ack_bytes_{};
+  std::size_t tuning_ack_size_{0};
   std::function<void(const Config&)> on_configured_;
 };
 }  // namespace talos::hardware

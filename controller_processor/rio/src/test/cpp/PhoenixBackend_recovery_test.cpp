@@ -67,6 +67,9 @@ class PhoenixBackendRecovery : public ::testing::Test {
   static auto& Motor(PhoenixBackend& backend, std::size_t i) {
     return *backend.motors_[i];
   }
+  static auto& FxsMotor(PhoenixBackend& backend, std::size_t i) {
+    return *backend.fxs_motors_[i];
+  }
   static auto& SensorEncoder(PhoenixBackend& backend, std::size_t i) {
     return *backend.sensors_[i].encoder;
   }
@@ -1015,4 +1018,90 @@ TEST_F(PhoenixBackendWatchdog, NeutralizesEveryOutputUnlessAConfigureHoldsIt) {
   EXPECT_EQ(pwm_sim.GetPulseMicrosecond(), 0);
   for (std::size_t i = 0; i < c.motors.size(); ++i)
     EXPECT_EQ(AppliedControl(backend, i), "NeutralOut") << i;
+}
+
+// REQ-SAFE-49: Device-reset restoration must replay the latest tuned PID and
+// MotionMagic settings rather than stale initial Configure() values.
+TEST_F(PhoenixBackendRecovery, ResetRestorePreservesTunedGainsAndMotionMagic) {
+  EnsureHal();
+  hw::Config config;
+  auto fx = MakeMotorConfig(10, "arm_fx", 55);
+  fx.max_velocity_rps = 80.0;
+  fx.slots[0].p = 1.0;
+  fx.cruise_velocity_rps = 15.0;
+  fx.acceleration_rps2 = 30.0;
+  config.motors.push_back(fx);
+
+  auto fxs = talos::rio::testing::MakeFxsMotorConfig(
+      20, "wrist_fxs", 56, hw::MotorArrangement::kMinionJst);
+  fxs.max_velocity_rps = 60.0;
+  fxs.slots[1].p = 0.5;
+  fxs.cruise_velocity_rps = 10.0;
+  fxs.acceleration_rps2 = 20.0;
+  config.motors.push_back(fxs);
+
+  PhoenixBackend backend(/*is_simulation=*/true);
+  ASSERT_TRUE(ConfigureReady(backend, config));
+
+  hw::MotorTuningRequest fx_req{};
+  fx_req.motor_id = 10;
+  fx_req.slot = 0;
+  fx_req.gains = {14.5, 0.2,  0.6,  -0.15,
+                  0.11, 0.02, 0.45, hw::GravityType::kArmCosine};
+  fx_req.cruise_velocity_rps = 42.0;
+  fx_req.acceleration_rps2 = 84.0;
+  fx_req.jerk_rps3 = 250.0;
+  fx_req.motion_magic_expo_kv = 0.16;
+  fx_req.motion_magic_expo_ka = 0.08;
+  hw::MotorTuningAck fx_ack{};
+  ASSERT_TRUE(backend.ApplyMotorTuning(fx_req, fx_ack));
+
+  hw::MotorTuningRequest fxs_req{};
+  fxs_req.motor_id = 20;
+  fxs_req.slot = 1;
+  fxs_req.gains = {7.25, 0.05, 0.15, 0.2,
+                   0.09, 0.01, -0.3, hw::GravityType::kElevatorStatic};
+  fxs_req.cruise_velocity_rps = 28.0;
+  fxs_req.acceleration_rps2 = 56.0;
+  fxs_req.jerk_rps3 = 180.0;
+  fxs_req.motion_magic_expo_kv = 0.14;
+  fxs_req.motion_magic_expo_ka = 0.07;
+  hw::MotorTuningAck fxs_ack{};
+  ASSERT_TRUE(backend.ApplyMotorTuning(fxs_req, fxs_ack));
+
+  // Simulate device reset by overwriting controller configs back to defaults,
+  // then run RestorePass and assert tuned settings are restored.
+  ApplyTalonDefaults(Motor(backend, 0));
+  ASSERT_TRUE(AwaitAnswer([&] {
+                return FxsMotor(backend, 1)
+                    .GetConfigurator()
+                    .Apply(ph::configs::TalonFXSConfiguration{});
+              }).IsOK());
+
+  ASSERT_TRUE(RestorePass(backend, std::array<uint16_t, 2>{10, 20}));
+
+  ph::configs::TalonFXConfiguration restored_fx{};
+  ASSERT_TRUE(RefreshTalonConfig(Motor(backend, 0), restored_fx));
+  EXPECT_NEAR(restored_fx.Slot0.kP, 14.5, 1e-3);
+  EXPECT_NEAR(restored_fx.Slot0.kS, -0.15, 1e-3);
+  EXPECT_EQ(restored_fx.Slot0.GravityType.value,
+            ph::signals::GravityTypeValue::Arm_Cosine);
+  EXPECT_NEAR(restored_fx.MotionMagic.MotionMagicCruiseVelocity.value(), 42.0,
+              1e-2);
+  EXPECT_NEAR(restored_fx.MotionMagic.MotionMagicAcceleration.value(), 84.0,
+              1e-2);
+  EXPECT_NEAR(restored_fx.MotionMagic.MotionMagicExpo_kV.value(), 0.16, 1e-3);
+  EXPECT_NEAR(restored_fx.MotionMagic.MotionMagicExpo_kA.value(), 0.08, 1e-3);
+
+  ph::configs::TalonFXSConfiguration restored_fxs{};
+  ASSERT_TRUE(
+      AwaitAnswer([&] {
+        return FxsMotor(backend, 1).GetConfigurator().Refresh(restored_fxs);
+      }).IsOK());
+  EXPECT_NEAR(restored_fxs.Slot1.kP, 7.25, 1e-3);
+  EXPECT_NEAR(restored_fxs.Slot1.kG, -0.3, 1e-3);
+  EXPECT_NEAR(restored_fxs.MotionMagic.MotionMagicCruiseVelocity.value(), 28.0,
+              1e-2);
+  EXPECT_NEAR(restored_fxs.MotionMagic.MotionMagicAcceleration.value(), 56.0,
+              1e-2);
 }

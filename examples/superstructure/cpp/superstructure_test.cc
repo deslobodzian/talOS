@@ -759,9 +759,9 @@ class ElevatorAlone : public ActuatorNodeFixture<demo::Elevator> {
   }
 };
 
-// The node test matrix (docs/TESTING.md §7) for the elevator, the package's
-// homed actuator: cases 1 to 8, 10 to 12 here, 9 in ElevatorConfig below.
-// The intake's Target cases are in IntakeAlone.
+// The node test matrix (//tools:check_node_matrix) for the elevator, the
+// package's homed actuator: cases 1 to 8, 10 to 12 here, 9 in ElevatorConfig
+// below. The intake's Target cases are in IntakeAlone.
 
 // REQ-SAFE-07
 TEST_F(ElevatorAlone, DrivesAtALiveLane) {

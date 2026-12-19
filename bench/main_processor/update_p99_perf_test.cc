@@ -1,6 +1,6 @@
 // Callback entry-to-exit wall-clock p99 benchmark for representative C++ bench,
-// framework, and mechanism nodes (REQ-RT-07; docs/METHODOLOGY.md §10;
-// docs/TESTING.md §6.7, §6.8).
+// framework, and mechanism nodes (REQ-RT-07;
+// talOS/process/host_qualification.h).
 //
 // Each node runs under testing::Sim + SimHardware in active driving steady
 // state (not neutral idle), with 100 warmup ticks followed by 1,000 measured
@@ -113,7 +113,7 @@ feed_v = 10.0
 feed_us = 100000
 )";
 
-// The budget of REQ-RT-07 and docs/METHODOLOGY.md §10: update() p99 wall
+// The budget of REQ-RT-07: update() p99 wall
 // time <= 10% of period_us (500 us for a 5 ms control loop, 1000 us for
 // 10 ms telemetry).
 constexpr double kUpdateBudgetFraction = 0.10;
@@ -122,7 +122,7 @@ constexpr std::size_t kMeasuredTicks = 1000;
 
 // Host-qualification ceiling matching the 25 ms stall ceiling of
 // talOS/bridge/run_timing_test.cc's
-// RunSendsHeartbeatsAndTheTimeoutNeutralOnItsOwn (docs/TESTING.md §6.7;
+// RunSendsHeartbeatsAndTheTimeoutNeutralOnItsOwn (host-qualified;
 // its RunKeepsRegistryProgressCurrent allows 100 ms): an ordinary thread's 1 ms
 // sleep overrunning by 25 ms or more means the host slept or was severely
 // starved.
@@ -353,7 +353,7 @@ void RunP99Benchmark(std::string_view node_name, talos::Duration period,
       budget_us, samples_ns.size(), stats.p50_us, stats.p95_us, stats.p99_us,
       stats.max_us, static_cast<unsigned long long>(stall_us));
 
-  // Host qualification (docs/TESTING.md §6.7): fail distinctly as
+  // Host qualification (talOS/process/host_qualification.h): fail distinctly as
   // [HOST_UNQUALIFIED] if the host stalled severely (>= 25 ms) or if a host
   // scheduling stall at least as large as a failing p99 contaminated the run.
   if (stall_us >= kMaxHostStallUs ||

@@ -195,7 +195,7 @@ class LintTestTimeNodeTest(unittest.TestCase):
         self.assertEqual(failures, 0, out)
 
     # REQ-RT-06, REQ-RT-17: node code may not do blocking I/O, logging, print,
-    # or take locks (RULES.md 3; METHODOLOGY.md §10).
+    # or take locks (REQ-RT-17; deterministic update loop).
     def test_node_code_catches_io_and_lock_apis(self):
         cc_node = ("bench/main_processor/motor/motor.cc",
                    {"bench/main_processor/motor/BUILD": NODE_BUILD})
@@ -487,7 +487,7 @@ class LintTestTimeNodeTest(unittest.TestCase):
 
     # REQ-RT-06, REQ-RT-17: leading UTF-8 BOM must not bypass line-1 Python
     # node imports or BUILD parsing, and any `*.bazelrc` must be scanned for
-    # retry flags (RULES.md 3, RULES.md 12).
+    # retry flags (REQ-DEV-25, deterministic tests).
     def test_utf8_bom_and_named_bazelrc_files_are_caught(self):
         py_extra = {"examples/arm/BUILD.bazel": "\ufeff" + PY_NODE_BUILD}
         for name, text, kind in (

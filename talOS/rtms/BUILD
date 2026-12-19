@@ -130,7 +130,7 @@ cc_library(
 
 # Real-process and multi-thread RTMS cases (forked children for crashed-writer,
 # dead-reader, process-identity, descriptor-limit, and 32-reader fan-out cases,
-# plus the threaded wake race): the integration lane (docs/TESTING.md §2), kept
+# plus the threaded wake race) (integration lane), kept
 # out of fast-lane rtms_test.
 cc_test(
     name = "rtms_process_test",
@@ -150,8 +150,8 @@ cc_test(
 
 # One writer and four reader threads, each on its own mapping of one 16-slot
 # DROP_NEWEST segment across 40 wraps (exercising cross-mapping BUFFER_FULL
-# backpressure under 5 s steady_clock hang bounds): the integration lane
-# (docs/TESTING.md §2), kept out of rtms_test.
+# backpressure under 5 s steady_clock hang bounds) (integration lane),
+# kept out of rtms_test.
 cc_test(
     name = "rtms_multi_reader_test",
     size = "small",
@@ -172,7 +172,7 @@ cc_library(
 )
 
 # Writer and reader threads on one mapping, so the thread sanitizer sees the
-# ring's slot accesses as accesses to the same bytes (docs/TESTING.md §2).
+# ring's slot accesses as accesses to the same bytes.
 cc_test(
     name = "ring_handoff_test",
     size = "small",

@@ -3,7 +3,7 @@
 // A cross-process wake channel: a publisher tells a reader that is asleep on
 // a topic that there is something to read. A notification is only ever a
 // hint to go read; what arrived, and whether anything did, is still decided
-// by the RTMS sequence numbers. See README.md "Wake channel".
+// by the RTMS sequence numbers.
 //
 // One AF_UNIX datagram socket per receiver, bound to an address derived only
 // from its random 64-bit id: Linux's abstract namespace
@@ -13,6 +13,9 @@
 // by a later receiver's open once it is kWakeFileReclaimAgeS old
 // (ReclaimDeadWakeFiles), and a receiver that finds its own file gone right
 // after its bind binds afresh.
+
+#include <sys/socket.h>
+#include <sys/un.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -70,6 +73,9 @@ namespace detail {
 // that the file is still there (macOS only; a Linux receiver has no file).
 // nullptr outside tests.
 inline void (*after_wake_bind_for_testing)(const char* path) = nullptr;
+// Test seam: called right before WakeSender::open() creates its socket.
+// nullptr outside tests.
+inline void (*before_wake_open_for_testing)() = nullptr;
 }  // namespace detail
 
 // What one notification came to.
@@ -89,7 +95,15 @@ struct WakeStatus {
   int error{0};  // the errno behind RECEIVER_GONE or FAILED, else 0
 };
 
-// The notifying side: one cached endpoint. Default-constructible, move-only.
+// Precomputed destination for an unconnected WakeSender::send().
+struct WakeTarget {
+  std::uint64_t id{0};
+  sockaddr_un address{};
+  socklen_t length{0};
+};
+
+// The notifying side: one shared unconnected non-blocking AF_UNIX SOCK_DGRAM
+// endpoint. Default-constructible, move-only.
 class WakeSender {
  public:
   WakeSender() = default;
@@ -100,21 +114,34 @@ class WakeSender {
   WakeSender(const WakeSender&) = delete;
   WakeSender& operator=(const WakeSender&) = delete;
 
-  // Notifies receiver `id`. Connects on first use and reconnects when `id`
-  // differs from the cached one. Never blocks, never raises a signal. An id
-  // of 0 names no receiver: RECEIVER_GONE with error 0.
+  // Opens the underlying unconnected non-blocking datagram socket once.
+  // Returns true on success (or if already open); on failure (e.g. EMFILE),
+  // records open_error() and returns false without throwing.
+  bool open() noexcept;
+  bool is_open() const noexcept { return fd_ >= 0; }
+  int fd() const noexcept { return fd_; }
+  int open_error() const noexcept { return open_error_; }
+
+  // Computes the AF_UNIX destination address for `id` in user space.
+  static WakeTarget target_for(std::uint64_t id) noexcept;
+
+  // Notifies receiver `id` (or precomputed `target`). Opens the socket on first
+  // use only if open() has not already been attempted; never reconnects, never
+  // closes on destination errors, never blocks, and never raises SIGPIPE.
+  // An id of 0 names no receiver: RECEIVER_GONE with error 0.
+  WakeStatus send(const WakeTarget& target) noexcept;
   WakeStatus send(std::uint64_t id) noexcept;
   // send(), as false only when the receiver no longer exists: a FAILED
   // notification is true, since the receiver may still be there.
   bool notify(std::uint64_t id) noexcept {
     return send(id).outcome != WakeOutcome::RECEIVER_GONE;
   }
-  // Closes the cached endpoint.
+  // Closes the shared endpoint and clears any latched open error.
   void reset() noexcept;
 
  private:
   int fd_{-1};
-  std::uint64_t id_{0};
+  int open_error_{0};
 };
 
 }  // namespace talos

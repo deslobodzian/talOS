@@ -193,7 +193,7 @@ cc_test(
 # The simulator's fault schedule: parsed from --fault-schedule, resolved
 # against a config's devices and applied to the physics backend. Restricted
 # because schedules.h includes hardware/sim_physics.h and depends on
-# //talOS/hardware:sim_physics (RULES.md 2).
+# //talOS/hardware:sim_physics (REQ-SAFE-27).
 cc_library(
     name = "schedules",
     hdrs = ["schedules.h"],

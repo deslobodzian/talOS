@@ -99,8 +99,7 @@ class HolonomicFollower {
   // the sample at `t_s` whatever the previous step's was: when `t_s` is
   // elapsed time and the node stalled, it jumps along the path by the stall,
   // and the error the jump leaves is commanded at once (up to
-  // max_linear_mps); see docs/NODE_DEVELOPMENT_GUIDE.md "Durations across a
-  // stall".
+  // max_linear_mps); see talOS/node/handles.h for dt clamping across a stall.
   FollowerOutput step(const Trajectory& trajectory, double t_s,
                       const talos::geometry::SE2<double>& measured, double dt_s,
                       SpeedsFrame frame);

@@ -1,8 +1,8 @@
 // RollerWithSensor on a simulated robot (component tier): a node drives it
 // from its teleop lane, as a robot node does, with SimHardware as the bridge.
 //
-// Node test matrix (docs/TESTING.md §7) for the library: 1, 2, 3, 7, 9 and
-// 12 below. n/a 4, 5, 6: released, never-sent and Driver-Station-lost lanes
+// Node test matrix (//tools:check_node_matrix) for the library: 1, 2, 3, 7, 9
+// and 12 below. n/a 4, 5, 6: released, never-sent and Driver-Station-lost lanes
 // reach the library exactly as a stale one does, as stop(). 7 is the piece
 // sensor (an invalid sample is no reading; intaking is neutral while it
 // lasts); the roller reads no motor feedback (the gateway neutralizes a

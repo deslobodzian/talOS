@@ -1,5 +1,5 @@
 // The Studio bridge's --describe probe against its grace on the real clock
-// (REQ-OPS-30): the integration lane (docs/TESTING.md §2), kept out of
+// (REQ-OPS-30): the integration lane, kept out of
 // describe_graph_test.
 #include <gtest/gtest.h>
 

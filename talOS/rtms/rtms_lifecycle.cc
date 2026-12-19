@@ -606,6 +606,7 @@ void RTMSQueue::open(const talos::schema::Identity& schema) {
       owner_process_ = self;
       ptr_ = std::move(ptr);
       header_ = header;
+      if (options_.publisher) (void)wake_sender_.open();
       return;
     }
 
@@ -720,7 +721,10 @@ void RTMSQueue::open(const talos::schema::Identity& schema) {
     owner_process_ = OwnProcess();
     ptr_ = std::move(ptr);
     header_ = header;
-    if (options_.publisher) wake_all_readers();
+    if (options_.publisher) {
+      (void)wake_sender_.open();
+      wake_all_readers();
+    }
     return;
   }
   throw std::runtime_error(
@@ -844,6 +848,8 @@ void RTMSQueue::close() noexcept {
     GiveUpClaim(*header_);
   }
   registered_.fill(0);
+  wake_sender_.reset();
+  wake_targets_.fill({});
   header_ = nullptr;
   counted_ = false;
   owner_process_ = 0;
@@ -866,7 +872,8 @@ RTMSQueue::RTMSQueue(RTMSQueue&& other) noexcept
       owner_process_{std::exchange(other.owner_process_, 0)},
       fork_generation_{other.fork_generation_},
       registered_{std::exchange(other.registered_, {})},
-      wake_senders_{std::move(other.wake_senders_)},
+      wake_sender_{std::move(other.wake_sender_)},
+      wake_targets_{std::exchange(other.wake_targets_, {})},
       wakes_sent_{std::exchange(other.wakes_sent_, 0)},
       wake_failures_{
           other.wake_failures_.exchange(0, std::memory_order_relaxed)} {}
@@ -889,7 +896,8 @@ RTMSQueue& RTMSQueue::operator=(RTMSQueue&& other) noexcept {
     owner_process_ = std::exchange(other.owner_process_, 0);
     fork_generation_ = other.fork_generation_;
     registered_ = std::exchange(other.registered_, {});
-    wake_senders_ = std::move(other.wake_senders_);
+    wake_sender_ = std::move(other.wake_sender_);
+    wake_targets_ = std::exchange(other.wake_targets_, {});
     wakes_sent_ = std::exchange(other.wakes_sent_, 0);
     wake_failures_.store(
         other.wake_failures_.exchange(0, std::memory_order_relaxed),

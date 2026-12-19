@@ -1,4 +1,4 @@
-"""C++ and Starlark devices-layer bypass scans (RULES.md 1, 2, 8; REQ-SAFE-27).
+"""C++ and Starlark devices-layer bypass scans (AGENTS.md; REQ-SAFE-27).
 
 Uses `tools/cpp_lex.strip_cpp_with_lines` to scan tracked C++ sources and
 BUILD/`.bzl` files outside `talOS/` for forbidden internal `#include`
@@ -395,7 +395,7 @@ def run_source_checks(files, read, exempt_cli_files=None, out=sys.stdout,
                       is_symlink=None, mujoco_plugin_packages=frozenset(),
                       cli_envelope_files=frozenset(),
                       exempt_test_files=None):
-    """Scans C++ sources and BUILD/`.bzl` files outside `talOS/` for RULES.md 2
+    """Scans C++ sources and BUILD/`.bzl` files outside `talOS/` for layer/safety
     bypasses. Returns the number of failures."""
     if exempt_cli_files is None:
         exempt_cli_files = NON_NODE_CLI_FILES
@@ -437,7 +437,7 @@ def run_source_checks(files, read, exempt_cli_files=None, out=sys.stdout,
                                            mujoco_plugin=is_plugin_build):
             failures += 1
             print(f"VIOLATION {violation.path}:{violation.line}: "
-                  f"{violation.detail} (RULES.md 2 / REQ-SAFE-27)", file=out)
+                  f"{violation.detail} (AGENTS.md / REQ-SAFE-27)", file=out)
         for violation in scan_frc_library_only_nodes(path, tree):
             failures += 1
             print(f"VIOLATION {violation.path}:{violation.line}: "
@@ -501,7 +501,7 @@ def run_source_checks(files, read, exempt_cli_files=None, out=sys.stdout,
                 used_cli_envelope.add(path)
                 continue
             failures += 1
-            rule = violation.rule or "RULES.md 2 / REQ-SAFE-27"
+            rule = violation.rule or "AGENTS.md / REQ-SAFE-27"
             print(f"VIOLATION {violation.path}:{violation.line}: "
                   f"{violation.detail} ({rule})", file=out)
 
@@ -531,7 +531,7 @@ def run_source_checks(files, read, exempt_cli_files=None, out=sys.stdout,
 
     exempt_header_count = sum(len(h) for h in exempt_cli_files.values())
     if failures:
-        print(f"{failures} RULES.md 2 C++ bypass check(s) failed", file=out)
+        print(f"{failures} AGENTS.md C++ bypass check(s) failed", file=out)
     else:
         print(f"C++ devices-layer bypass check passed "
               f"({len(cpp_files)} source file(s), "

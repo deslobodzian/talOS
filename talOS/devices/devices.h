@@ -190,7 +190,7 @@ bool robot_enabled(Node& node);
 void EnableHardwarePhaseLock(Node& node, Duration fallback_period);
 void EnableHardwarePhaseLock(Node& node);
 
-// Lifts the live-target half of the flush's gate for this node (RULES.md 1):
+// Lifts the live-target half of the flush's gate for this node (REQ-SAFE-01):
 // its outputs are then sent as set whenever robot_enabled(node), whether or not
 // a talos::Target returned a target that tick. For a test or bench fixture with
 // no producer by design. --describe and the registry mark its hardware request

@@ -567,28 +567,11 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
     if (!Positive(m.max_velocity_rps)) {
       return refuse("max_velocity_rps", m.max_velocity_rps, kAboveZero);
     }
-    if (!Positive(m.cruise_velocity_rps)) {
-      return refuse("cruise_velocity_rps", m.cruise_velocity_rps, kAboveZero);
-    }
-    // Only velocity demands are clamped to max_velocity_rps: a Motion Magic
-    // move runs at the cruise velocity, which therefore stays within it.
-    if (!(m.cruise_velocity_rps <= m.max_velocity_rps)) {
-      return refuse("cruise_velocity_rps", m.cruise_velocity_rps,
-                    "must be at most max_velocity_rps");
-    }
-    if (!Positive(m.acceleration_rps2)) {
-      return refuse("acceleration_rps2", m.acceleration_rps2, kAboveZero);
-    }
-    // 0 leaves Motion Magic's jerk unlimited.
-    if (!(std::isfinite(m.jerk_rps3) && m.jerk_rps3 >= 0)) {
-      return refuse("jerk_rps3", m.jerk_rps3,
-                    "must be a finite number, 0 or more");
-    }
-    if (!Positive(m.motion_magic_expo_kv)) {
-      return refuse("motion_magic_expo_kv", m.motion_magic_expo_kv, kAboveZero);
-    }
-    if (!Positive(m.motion_magic_expo_ka)) {
-      return refuse("motion_magic_expo_ka", m.motion_magic_expo_ka, kAboveZero);
+    if (!detail::ValidateMotionMagic(
+            m.cruise_velocity_rps, m.max_velocity_rps, m.acceleration_rps2,
+            m.jerk_rps3, m.motion_magic_expo_kv, m.motion_magic_expo_ka,
+            m.name.view(), throw_on_error)) {
+      return false;
     }
     if (!(std::isfinite(m.reverse_limit_rot) &&
           std::isfinite(m.forward_limit_rot) &&
@@ -600,34 +583,9 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
       return fail("unknown limit switch type");
     }
     for (std::size_t slot = 0; slot < m.slots.size(); ++slot) {
-      const auto& g = m.slots[slot];
-      for (const auto& [key, x] :
-           {std::pair{'p', g.p}, std::pair{'i', g.i}, std::pair{'d', g.d},
-            std::pair{'v', g.v}, std::pair{'a', g.a}}) {
-        if (std::isfinite(x) && x >= 0) continue;
-        if (throw_on_error) {
-          std::ostringstream why;
-          why << "invalid gain for motor '" << m.name.str() << "': slot" << slot
-              << '.' << key << " = " << x
-              << " must be a finite number, 0 or more";
-          throw std::invalid_argument(why.str());
-        }
+      if (!detail::ValidateGains(m.slots[slot], m.name.view(), slot,
+                                 throw_on_error)) {
         return false;
-      }
-      // Phoenix 6 accepts negative static (kS) and gravity (kG) feedforward
-      // gains (e.g., an over-sprung arm), requiring only finiteness.
-      for (const auto& [key, x] : {std::pair{'s', g.s}, std::pair{'g', g.g}}) {
-        if (std::isfinite(x)) continue;
-        if (throw_on_error) {
-          std::ostringstream why;
-          why << "invalid gain for motor '" << m.name.str() << "': slot" << slot
-              << '.' << key << " = " << x << " must be a finite number";
-          throw std::invalid_argument(why.str());
-        }
-        return false;
-      }
-      if (!(g.gravity_type <= GravityType::kArmCosine)) {
-        return fail("unknown gravity type");
       }
     }
     if (!(m.feedback == Feedback::kRotor || UsesCANcoder(m.feedback))) {
@@ -824,4 +782,77 @@ CeilingCheckResult CheckCeilings(const Config& config) {
   if (CheckCeilingsInto(config, reason)) return {};
   return {false, reason.data()};
 }
+
+namespace detail {
+bool ValidateGains(const Gains& g, std::string_view motor_name,
+                   std::size_t slot, bool throw_on_error) {
+  for (const auto& [key, x] :
+       {std::pair{'p', g.p}, std::pair{'i', g.i}, std::pair{'d', g.d},
+        std::pair{'v', g.v}, std::pair{'a', g.a}}) {
+    if (std::isfinite(x) && x >= 0) continue;
+    if (throw_on_error) {
+      std::ostringstream why;
+      why << "invalid gain for motor '" << motor_name << "': slot" << slot
+          << '.' << key << " = " << x << " must be a finite number, 0 or more";
+      throw std::invalid_argument(why.str());
+    }
+    return false;
+  }
+  // Phoenix 6 accepts negative static (kS) and gravity (kG) feedforward
+  // gains (e.g., an over-sprung arm), requiring only finiteness.
+  for (const auto& [key, x] : {std::pair{'s', g.s}, std::pair{'g', g.g}}) {
+    if (std::isfinite(x)) continue;
+    if (throw_on_error) {
+      std::ostringstream why;
+      why << "invalid gain for motor '" << motor_name << "': slot" << slot
+          << '.' << key << " = " << x << " must be a finite number";
+      throw std::invalid_argument(why.str());
+    }
+    return false;
+  }
+  if (!(g.gravity_type <= GravityType::kArmCosine)) {
+    if (throw_on_error) throw std::invalid_argument("unknown gravity type");
+    return false;
+  }
+  return true;
+}
+
+bool ValidateMotionMagic(double cruise_velocity_rps, double max_velocity_rps,
+                         double acceleration_rps2, double jerk_rps3,
+                         double expo_kv, double expo_ka,
+                         std::string_view motor_name, bool throw_on_error) {
+  const auto refuse = [&](std::string_view key, double value,
+                          std::string_view rule) -> bool {
+    if (throw_on_error) {
+      ThrowKey("motor '" + std::string{motor_name} + "'", key, value, rule);
+    }
+    return false;
+  };
+  constexpr std::string_view kAboveZero = "must be a finite number above 0";
+  if (!Positive(cruise_velocity_rps)) {
+    return refuse("cruise_velocity_rps", cruise_velocity_rps, kAboveZero);
+  }
+  // Only velocity demands are clamped to max_velocity_rps: a Motion Magic
+  // move runs at the cruise velocity, which therefore stays within it.
+  if (!(std::isfinite(max_velocity_rps) &&
+        cruise_velocity_rps <= max_velocity_rps)) {
+    return refuse("cruise_velocity_rps", cruise_velocity_rps,
+                  "must be at most max_velocity_rps");
+  }
+  if (!Positive(acceleration_rps2)) {
+    return refuse("acceleration_rps2", acceleration_rps2, kAboveZero);
+  }
+  // 0 leaves Motion Magic's jerk unlimited.
+  if (!(std::isfinite(jerk_rps3) && jerk_rps3 >= 0)) {
+    return refuse("jerk_rps3", jerk_rps3, "must be a finite number, 0 or more");
+  }
+  if (!Positive(expo_kv)) {
+    return refuse("motion_magic_expo_kv", expo_kv, kAboveZero);
+  }
+  if (!Positive(expo_ka)) {
+    return refuse("motion_magic_expo_ka", expo_ka, kAboveZero);
+  }
+  return true;
+}
+}  // namespace detail
 }  // namespace talos::hardware

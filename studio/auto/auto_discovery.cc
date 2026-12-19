@@ -1,12 +1,24 @@
 #include "studio/auto/auto_discovery.h"
 
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#ifdef __APPLE__
+#include <crt_externs.h>
+#else
+extern char** environ;
+#endif
+
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <map>
@@ -16,6 +28,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -50,7 +63,53 @@ constexpr double kStarterStartTangentStrength = 1.2;
 constexpr std::size_t kSha256HexLen = 64;
 constexpr std::size_t kBundleStdoutCapBytes = 1024;
 constexpr std::size_t kPipeReadBufBytes = 256;
-constexpr int kExecFailedExitCode = 127;
+constexpr int kConfigHashTimeoutMs = 5000;
+constexpr int kChildReapPollMs = 5;
+
+struct ScopedSpawnFileActions {
+  posix_spawn_file_actions_t actions{};
+  bool initialized = false;
+
+  ~ScopedSpawnFileActions() {
+    if (initialized) {
+      ::posix_spawn_file_actions_destroy(&actions);
+    }
+  }
+};
+
+bool SetFdFlag(int fd, int get_cmd, int set_cmd, int flag) {
+  const int cur = ::fcntl(fd, get_cmd, 0);
+  if (cur < 0) return false;
+  return ::fcntl(fd, set_cmd, cur | flag) == 0;
+}
+
+std::vector<std::string> BuildSpawnEnvironment(
+    const std::vector<std::pair<std::string, std::string>>& overrides) {
+  std::map<std::string, std::string> merged;
+#ifdef __APPLE__
+  char** raw_env = *_NSGetEnviron();
+#else
+  char** raw_env = environ;
+#endif
+  if (raw_env != nullptr) {
+    for (char** entry = raw_env; *entry != nullptr; ++entry) {
+      const std::string_view sv(*entry);
+      const std::size_t eq = sv.find('=');
+      if (eq == std::string_view::npos || eq == 0) continue;
+      merged[std::string(sv.substr(0, eq))] = std::string(sv.substr(eq + 1));
+    }
+  }
+  for (const auto& [k, v] : overrides) {
+    if (k.empty() || k.find('=') != std::string::npos) continue;
+    merged[k] = v;
+  }
+  std::vector<std::string> out;
+  out.reserve(merged.size());
+  for (const auto& [k, v] : merged) {
+    out.push_back(k + "=" + v);
+  }
+  return out;
+}
 
 fs::path DiscoverConfigPath(const fs::path& robot_dir,
                             const fs::path& explicit_config) {
@@ -375,32 +434,124 @@ std::string ComputeConfigSha256(const WorkspaceState& state) {
   if (::pipe(pipefd) != 0) return {};
   ScopedFd rd(pipefd[0]);
   ScopedFd wr(pipefd[1]);
+  if (!SetFdFlag(rd.get(), F_GETFD, F_SETFD, FD_CLOEXEC) ||
+      !SetFdFlag(wr.get(), F_GETFD, F_SETFD, FD_CLOEXEC) ||
+      !SetFdFlag(rd.get(), F_GETFL, F_SETFL, O_NONBLOCK)) {
+    return {};
+  }
 
-  const pid_t pid = ::fork();
-  if (pid < 0) return {};
-  if (pid == 0) {
-    for (const auto& [k, v] : state.options.bundle_builder_env) {
-      ::setenv(k.c_str(), v.c_str(), 1);
-    }
-    ::dup2(wr.get(), STDOUT_FILENO);
-    rd.reset();
-    wr.reset();
-    ::execv(argv[0], argv.data());
-    ::_exit(kExecFailedExitCode);
+  ScopedSpawnFileActions file_actions;
+  if (::posix_spawn_file_actions_init(&file_actions.actions) != 0) {
+    return {};
+  }
+  file_actions.initialized = true;
+  if (::posix_spawn_file_actions_adddup2(&file_actions.actions, wr.get(),
+                                         STDOUT_FILENO) != 0) {
+    return {};
+  }
+  if (rd.get() != STDOUT_FILENO && ::posix_spawn_file_actions_addclose(
+                                       &file_actions.actions, rd.get()) != 0) {
+    return {};
+  }
+  if (wr.get() != STDOUT_FILENO && ::posix_spawn_file_actions_addclose(
+                                       &file_actions.actions, wr.get()) != 0) {
+    return {};
+  }
+
+  std::vector<std::string> env_storage =
+      BuildSpawnEnvironment(state.options.bundle_builder_env);
+  std::vector<char*> envp;
+  envp.reserve(env_storage.size() + 1);
+  for (std::string& s : env_storage) envp.push_back(s.data());
+  envp.push_back(nullptr);
+
+  pid_t pid = -1;
+  if (::posix_spawn(&pid, argv[0], &file_actions.actions, nullptr, argv.data(),
+                    envp.data()) != 0) {
+    return {};
   }
   wr.reset();
 
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(kConfigHashTimeoutMs);
   std::string out;
   char buf[kPipeReadBufBytes];
-  while (true) {
-    const ssize_t n = ::read(rd.get(), buf, sizeof(buf));
-    if (n < 0 && errno == EINTR) continue;
-    if (n <= 0) break;
-    out.append(buf, static_cast<std::size_t>(n));
-    if (out.size() > kBundleStdoutCapBytes) break;
+  bool eof = false;
+  bool timed_out = false;
+  bool truncated = false;
+  while (!eof && !timed_out && !truncated) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      timed_out = true;
+      break;
+    }
+    const auto remaining_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+            .count();
+    const int poll_timeout_ms =
+        static_cast<int>(std::max<std::int64_t>(1, remaining_ms));
+    struct pollfd pfd {
+      rd.get(), POLLIN, 0
+    };
+    const int poll_rc = ::poll(&pfd, 1, poll_timeout_ms);
+    if (poll_rc < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (poll_rc == 0) {
+      timed_out = true;
+      break;
+    }
+    if ((pfd.revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
+      continue;
+    }
+    while (true) {
+      const ssize_t n = ::read(rd.get(), buf, sizeof(buf));
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+        eof = true;
+        break;
+      }
+      if (n == 0) {
+        eof = true;
+        break;
+      }
+      out.append(buf, static_cast<std::size_t>(n));
+      if (out.size() > kBundleStdoutCapBytes) {
+        truncated = true;
+        break;
+      }
+    }
   }
+  rd.reset();
+
+  auto kill_and_reap = [&]() {
+    ::kill(pid, SIGKILL);
+    int killed_status = 0;
+    while (::waitpid(pid, &killed_status, 0) < 0 && errno == EINTR) {
+    }
+  };
+
+  if (timed_out || truncated) {
+    kill_and_reap();
+    return {};
+  }
+
   int status = 0;
-  while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+  while (true) {
+    const pid_t waited = ::waitpid(pid, &status, WNOHANG);
+    if (waited == pid) break;
+    if (waited < 0) {
+      if (errno == EINTR) continue;
+      kill_and_reap();
+      return {};
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      kill_and_reap();
+      return {};
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(kChildReapPollMs));
   }
   if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return {};
   std::string trimmed = TrimCopy(out);

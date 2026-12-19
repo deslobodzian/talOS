@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Before a push: talOS's RULES.md 4 check on this repository's history.
+# Before a push: talOS's commissioning check (REQ-DEV-33) on this repository's history.
 # Only a person at the robot sets `commissioned` or changes a CAN id or bus,
 # in a commit carrying the trailer `Commissioned-By: <name>`
 # (`git commit --trailer "Commissioned-By: <name>"`; talOS's

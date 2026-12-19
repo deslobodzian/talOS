@@ -10,18 +10,18 @@
 # directory, it runs, in order:
 #
 #   test-time    tools/lint_test_time.py [--base <rev>]: no wall clock in
-#                tests or node code, no test retries (docs/TESTING.md §6.1,
-#                §8.1; exceptions in tools/lint_test_time_allowlist.txt); with
+#                tests or node code, no test retries (AGENTS.md; exceptions in
+#                tools/lint_test_time_allowlist.txt); with
 #                --base, tools/lint_test_time_frozen.txt adds no key and
 #                raises no count since the merge base with <rev> (a base
 #                without the file holds none)
 #   testing-rules  tools/check_testing_rules.py: every perf
-#                target carries host qualification (docs/TESTING.md §6.7),
-#                every e2e/soak target preserves failure artifacts under
-#                TEST_UNDECLARED_OUTPUTS_DIR (docs/TESTING.md §8.2), no
-#                test computes a number from a process id or names a
-#                shared path or namespace after one (§6.4), and every
-#                sanitizer opt-out tag gives its reason (§8.5)
+#                target carries host qualification
+#                (talOS/process/host_qualification.h), every e2e/soak target
+#                preserves failure artifacts under TEST_UNDECLARED_OUTPUTS_DIR,
+#                no test computes a number from a process id or names a
+#                shared path or namespace after one, and every
+#                sanitizer opt-out tag gives its reason (REQ-DEV-46)
 #   links        tools/check_links.py: every relative markdown link and
 #                anchor resolves
 #   todo-citations  tools/check_todo_citations.py [--base <rev>]: every
@@ -31,23 +31,21 @@
 #                <rev> (a base without the list holds none), so it only
 #                shrinks
 #   trace        tools/trace.py --check [--base <rev>]: every SAFE,
-#                CONTRACT and P0 requirement has a tagged test
-#                (docs/TESTING.md §3, docs/DESIGN.md §6; known gaps in
-#                tools/trace_waivers.txt, which may only shrink); with
+#                CONTRACT and P0 requirement has a tagged test (REQ-DEV-45;
+#                known gaps in tools/trace_waivers.txt, which may only shrink); with
 #                --base, tools/trace_unattached.txt adds no line and raises
 #                no count since the merge base with <rev>
 #   node-matrix  tools/check_node_matrix.py --baseline
 #                tools/check_node_matrix_baseline.txt: every node test has
-#                its matrix cases (docs/TESTING.md §7; the baseline may only
-#                shrink)
+#                its matrix cases (the baseline may only shrink)
 #   deps         tools/check_deps_listed.py: every bazel_dep in MODULE.bazel
 #                carries a # rationale comment directly above it (REQ-DEV-34)
 #   gcp-cache-ip tools/check_gcp_cache_ip.py: .bazelrc's build:gcp remote cache
 #                IP matches scripts/gcp-cicd.env.sh CACHE_IP
 #   layers-src   tools/check_layers.py --source-only: no C++ node source
 #                outside talOS/ bypasses the devices layer, and no robot
-#                Python reaches past the public talos API (RULES.md 2,
-#                REQ-SAFE-27, REQ-CONTRACT-15)
+#                Python reaches past the public talos API (REQ-SAFE-27,
+#                REQ-CONTRACT-15)
 #   wire-byte-order  tools/check_wire_byte_order.py: the wire codecs
 #                tools/wire_codecs.txt lists write multi-byte fields by
 #                shifts, never as the host's object representation, and
@@ -62,7 +60,7 @@
 #                tools/check_file_sizes_baseline.txt only shrinks
 #   commissioning  tools/check_commissioning.py --base <rev>: no commit
 #                since the merge base with <rev> sets `commissioned = true`
-#                or changes a CAN id in a robot or bench config (RULES.md 4)
+#                or changes a CAN id in a robot or bench config (AGENTS.md#hard-boundaries)
 #                unless it carries `Commissioned-By: <name>`; without
 #                --base (no history to diff against) the line
 #                `source-lints: commissioning not run (no --base)`, which

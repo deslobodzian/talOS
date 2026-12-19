@@ -271,9 +271,27 @@ bool DisabledWritesManager::ObserverSlot::Check(
   }
 }
 
-DisabledWritesManager::~DisabledWritesManager() { Detach(); }
+DisabledWritesManager::~DisabledWritesManager() {
+  alive_->store(false, std::memory_order_release);
+  Detach();
+}
+
+void DisabledWritesManager::StopWorker() noexcept {
+  {
+    std::lock_guard<std::mutex> lock(save_mutex_);
+    save_stop_ = true;
+    pending_save_.reset();
+  }
+  save_cv_.notify_all();
+  if (save_worker_.joinable()) {
+    save_worker_.join();
+  }
+  save_in_flight_ = false;
+}
 
 void DisabledWritesManager::Detach() noexcept {
+  StopWorker();
+  ++config_generation_;
   hw_state_sub_.Detach();
   ds_state_sub_.Detach();
   tuning_status_sub_.Detach();
@@ -412,14 +430,17 @@ void DisabledWritesManager::CheckSegments(
   }
   static_cast<void>(tuning_status_sub_.Check(wake, /*register_wake=*/true));
   static_cast<void>(auto_state_sub_.Check(wake, /*register_wake=*/true));
-  registry_refresh_due_ = true;
+  if (!external_registry_sync_) {
+    registry_refresh_due_ = true;
+  }
 }
 
 void DisabledWritesManager::Poll(std::int64_t now_ns) {
   if (!writes_enabled_ || !open_rtms_) return;
-  if (registry_refresh_due_ || last_registry_sync_ns_ == 0 ||
-      now_ns < last_registry_sync_ns_ ||
-      (now_ns - last_registry_sync_ns_) >= kRegistrySyncIntervalNs) {
+  if (!external_registry_sync_ &&
+      (registry_refresh_due_ || last_registry_sync_ns_ == 0 ||
+       now_ns < last_registry_sync_ns_ ||
+       (now_ns - last_registry_sync_ns_) >= kRegistrySyncIntervalNs)) {
     RefreshLiveTunability(now_ns);
   }
   if (!hw_state_sub_.queue &&

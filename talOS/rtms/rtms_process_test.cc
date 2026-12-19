@@ -1,7 +1,7 @@
 // Real-process and multi-thread RTMS tests (forked children for crashed-writer,
 // dead-reader, process-identity, descriptor-limit, and 32-reader fan-out cases,
-// and the concurrent publisher-thread wake race): the integration lane
-// (docs/TESTING.md §2), kept out of fast-lane //talOS/rtms:rtms_test.
+// and the concurrent publisher-thread wake race): the integration lane,
+// kept out of fast-lane //talOS/rtms:rtms_test.
 
 #include <fcntl.h>
 #include <gtest/gtest.h>
@@ -89,7 +89,7 @@ Message::TestMessage ReadOne(RTMSQueue& queue, std::size_t reader) {
   return received;
 }
 
-// Bounds a hang only (docs/TESTING.md §6.3); never the assertion.
+// Bounds a hang only; never the assertion.
 constexpr int kWakeHangBoundMs = 10'000;
 // The lost-wake race: how long the writer busy-waits for the reader before
 // yielding (so one core still makes progress), and the spread of the
@@ -421,7 +421,9 @@ TEST(RTMSWake, ANotificationLostForAnotherReasonThanAGoneReceiverIsCounted) {
   if (child == 0) {
     int code = 1;
     try {
-      RTMSQueue writer = WakeQueue(path, publisher_options());
+      // Lazy publisher claim happens on write() after RLIMIT_NOFILE is
+      // lowered, so OpenSocket() fails with EMFILE and degrades gracefully.
+      RTMSQueue writer = WakeQueue(path, overwrite_sequence_options());
       RTMSQueue subscriber = WakeQueue(path, sequence_options());
       const auto reader = subscriber.register_reader();
       talos::WakeReceiver receiver;

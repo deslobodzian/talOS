@@ -1,5 +1,5 @@
-// Run() against real time and loopback UDP (the integration tier,
-// docs/TESTING.md §2): its wakeups, its duties and its registry progress.
+// Run() against real time and loopback UDP (integration tier): its wakeups,
+// its duties and its registry progress.
 // Bounds are ratios of counts that hold however loaded the host is; the
 // wall-clock bounds, judged only on a host StallMeter qualifies, are in
 // run_timing_test.cc.

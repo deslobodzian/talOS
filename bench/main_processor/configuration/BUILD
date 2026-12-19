@@ -55,12 +55,6 @@ talos_graph_test(
     config = "robot.toml",
     data = CONFIG_FILES,
     nodes = NODES,
-    # Launches a Python node (gyro); ctypes cannot load sanitizer runtimes
-    # in Python.
-    tags = [
-        "no_asan",
-        "no_tsan",
-    ],
 )
 
 talos_graph_test(
@@ -68,12 +62,6 @@ talos_graph_test(
     config = "robot_bench.toml",
     data = BENCH_CONFIG_FILES,
     nodes = BENCH_NODES,
-    # Launches a Python node (gyro); ctypes cannot load sanitizer runtimes
-    # in Python.
-    tags = [
-        "no_asan",
-        "no_tsan",
-    ],
 )
 
 talos_graph_test(
@@ -81,11 +69,6 @@ talos_graph_test(
     config = "robot_py.toml",
     data = PY_CONFIG_FILES,
     nodes = PY_NODES,
-    # Launches a Python node; ctypes cannot load sanitizer runtimes in Python.
-    tags = [
-        "no_asan",
-        "no_tsan",
-    ],
 )
 
 manifest_sync_test(
@@ -114,11 +97,6 @@ talos_graph_test(
     config = "robot_physics_sim.toml",
     data = PHYSICS_CONFIG_FILES,
     nodes = PHYSICS_NODES,
-    # Launches Python nodes; ctypes cannot load sanitizer runtimes in Python.
-    tags = [
-        "no_asan",
-        "no_tsan",
-    ],
 )
 
 manifest_sync_test(

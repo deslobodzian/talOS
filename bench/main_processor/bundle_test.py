@@ -29,6 +29,7 @@ from bench.main_processor.bundle_test_support import (
     assert_single_python_interpreter,
     enable_boot,
     parse_launchd_plist,
+    refresh_bundle_config_sha256,
     run_deploy,
     stop_and_drain,
 )
@@ -169,6 +170,7 @@ class BundleTest(unittest.TestCase):
             os.chmod(cfg_path, 0o644)
             with open(cfg_path, "a", encoding="utf-8") as f:
                 f.write(f"\n[studio]\nhttp_port = {http_port}\n")
+            refresh_bundle_config_sha256(copy)
 
             prefix = os.path.join(tmp, "prefix")
             run_deploy("install", copy, "--no-warm-up", prefix=prefix,

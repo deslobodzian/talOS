@@ -659,10 +659,8 @@ class ContractParityTest(unittest.TestCase):
             body = jobs[ungated]
             self.assertNotIn("\n    needs:", "\n" + body, ungated)
             self.assertNotIn("needs.changes.", body, ungated)
-        self.assertIn(
-            "    if: ${{ github.event_name == 'workflow_dispatch' }}",
-            jobs["macos"],
-        )
+        self.assertNotIn("\n    if:", "\n" + jobs["macos"])
+        self.assertNotIn("workflow_dispatch", jobs["macos"])
 
         for job, key in gated_dict.items():
             self.assertIn(job, jobs)
@@ -812,8 +810,9 @@ class ContractParityTest(unittest.TestCase):
         all_ok = run_gate("pull_request", "main", base_needs(all_true))
         self.assertEqual(all_ok.returncode, 0, all_ok.stdout + all_ok.stderr)
 
-        # Skipping linux or lint ALWAYS fails CI gate on every event.
-        for always_required in ("linux", "lint"):
+        # Skipping linux, macos, or lint ALWAYS fails CI gate on every event.
+        self.assertNotIn("allowed_manual_skip", wf)
+        for always_required in ("linux", "macos", "lint"):
             for event, base_ref in (
                 ("pull_request", "main"),
                 ("push", ""),
@@ -827,24 +826,6 @@ class ContractParityTest(unittest.TestCase):
                     )
                     self.assertNotEqual(res.returncode, 0, res.stdout)
 
-        # Hosted macos is manual workflow_dispatch only: skipped is allowed on
-        # push/pull_request, fails on workflow_dispatch, and failure/cancelled
-        # ALWAYS fails on every event.
-        for event, base_ref in (("pull_request", "main"), ("push", "")):
-            with self.subTest(macos_manual_skip=event):
-                res = run_gate(
-                    event,
-                    base_ref,
-                    base_needs(all_true, {"macos": "skipped"}),
-                )
-                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-                self.assertIn("macos: skipped  (manual dispatch only)", res.stdout)
-        macos_dispatch_skip = run_gate(
-            "workflow_dispatch",
-            "",
-            base_needs(all_true, {"macos": "skipped"}),
-        )
-        self.assertNotEqual(macos_dispatch_skip.returncode, 0, macos_dispatch_skip.stdout)
         for event, base_ref in (
             ("pull_request", "main"),
             ("push", ""),
@@ -1131,6 +1112,107 @@ class ContractParityTest(unittest.TestCase):
             self.assertEqual(ff_push["BASE"], c1)
             self.assertEqual(ff_push["COMMISSIONING_BASE"], c1)
             self.assertEqual(ff_push["COMMISSIONING_GAP"], "")
+
+    # REQ-DEV-52
+    def test_all_workflows_and_actions_are_sha_pinned_without_eval(self) -> None:
+        gh_files = (
+            ".github/actions/gcp-spot-run/action.yml",
+            ".github/workflows/ci-cd.yml",
+            ".github/workflows/code-proofs.yaml",
+            ".github/workflows/continuous-integration.yaml",
+            ".github/workflows/nightly.yaml",
+            ".github/workflows/retry-unacquired.yaml",
+            ".github/workflows/soak.yaml",
+        )
+        pinned_re = re.compile(
+            r"^[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+@[0-9a-f]{40}(?:\s+#\s*\S.*)?$"
+        )
+        for rel in gh_files:
+            with open(_runfile(rel), encoding="utf-8") as f:
+                text = f.read()
+            self.assertNotRegex(
+                text,
+                r"(?<![A-Za-z0-9_])eval(?:\s|$)",
+                f"{rel} must not invoke shell eval",
+            )
+            uses_count = 0
+            for lineno, raw in enumerate(text.splitlines(), 1):
+                m = re.match(r"^\s*(?:-\s*)?uses:\s*(.+?)\s*$", raw)
+                if not m:
+                    continue
+                uses_count += 1
+                ref = m.group(1)
+                if ref.startswith("./"):
+                    continue
+                self.assertRegex(
+                    ref,
+                    pinned_re,
+                    f"{rel}:{lineno}: third-party action must be 40-hex SHA-pinned: {ref!r}",
+                )
+            self.assertGreater(uses_count, 0, f"expected uses: entries in {rel}")
+
+    # REQ-DEV-52
+    def test_buildifier_pin_parser_validates_setup_sh_without_eval(self) -> None:
+        wf = _workflow_text()
+        m = re.search(
+            r"name: Parse buildifier pin[\s\S]*?python3 - <<'EOF'\n([\s\S]*?)\n        EOF",
+            wf,
+        )
+        self.assertIsNotNone(m, "Parse buildifier pin python block missing from workflow")
+        parser_script = "\n".join(
+            line[8:] if line.startswith("        ") else line
+            for line in m.group(1).splitlines()
+        )
+        with open(_runfile("tools/setup.sh"), encoding="utf-8") as f:
+            real_setup_sh = f.read()
+
+        def run_parser(setup_content: str) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
+            with tempfile.TemporaryDirectory() as tmp:
+                os.makedirs(os.path.join(tmp, "tools"), exist_ok=True)
+                with open(os.path.join(tmp, "tools", "setup.sh"), "w", encoding="utf-8") as f:
+                    f.write(setup_content)
+                gh_env = os.path.join(tmp, "gh_env")
+                proc = subprocess.run(
+                    [sys.executable, "-c", parser_script],
+                    cwd=tmp,
+                    env={**os.environ, "GITHUB_ENV": gh_env},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                parsed: dict[str, str] = {}
+                if os.path.exists(gh_env):
+                    with open(gh_env, encoding="utf-8") as f:
+                        for line in f:
+                            if "=" in line:
+                                k, v = line.rstrip("\n").split("=", 1)
+                                parsed[k] = v
+                return proc, parsed
+
+        proc, parsed = run_parser(real_setup_sh)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertRegex(parsed.get("BUILDIFIER_VERSION", ""), r"^[0-9]+\.[0-9]+\.[0-9]+$")
+        self.assertRegex(parsed.get("BUILDIFIER_SHA256_amd64", ""), r"^[0-9a-f]{64}$")
+
+        bad_cases = (
+            'BUILDIFIER_VERSION="8.2.1; id"\nBUILDIFIER_SHA256_amd64="' + ("a" * 64) + '"\n',
+            'BUILDIFIER_VERSION="8.2.1"\nBUILDIFIER_SHA256_amd64="not-a-sha"\n',
+            'BUILDIFIER_VERSION="8.2.1"\n',
+            'BUILDIFIER_VERSION="8.2.1"\nBUILDIFIER_VERSION="8.2.2"\nBUILDIFIER_SHA256_amd64="' + ("a" * 64) + '"\n',
+        )
+        for bad in bad_cases:
+            with self.subTest(bad=bad):
+                bad_proc, bad_parsed = run_parser(bad)
+                self.assertNotEqual(bad_proc.returncode, 0)
+                self.assertEqual(bad_parsed, {})
+
+    # REQ-CONTRACT-48, REQ-DEV-32, REQ-DEV-52
+    def test_downstream_robot_repo_is_parameterized(self) -> None:
+        wf = _workflow_text()
+        self.assertIn("vars.DOWNSTREAM_ROBOT_REPO", wf)
+        self.assertIn("secrets.DOWNSTREAM_ROBOT_TOKEN", wf)
+        self.assertIn("extra_repos:", wf)
+        self.assertIn("tools/check_robot_repository.sh", wf)
 
 
 if __name__ == "__main__":

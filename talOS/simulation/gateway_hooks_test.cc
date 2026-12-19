@@ -173,7 +173,7 @@ int BoundUdpSocket(uint16_t* port) {
 }
 
 // A free UDP port below the OS ephemeral range, probed and released, as
-// talOS/build/udp_ports.py picks one (docs/TESTING.md §6.4).
+// talOS/build/udp_ports.py picks one.
 uint16_t FreePortBelowEphemeral() {
   constexpr int kBase = 20000;
   constexpr int kSpan = 12000;

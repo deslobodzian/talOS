@@ -76,8 +76,7 @@ std::vector<naming::Diagnostic> LintRemapEntries(
     const config::RobotConfig& robot_config,
     const std::vector<NodeDescription>& described);
 
-// Minimum period_us for a Python node owning actuators (docs/METHODOLOGY.md
-// §10).
+// Minimum period_us for a Python node owning actuators (REQ-RT-07).
 inline constexpr std::int64_t kMinPythonActuatorPeriodUs = 20000;
 
 // Errors on Python (`abi_update`) subsystems owning actuators with period_us

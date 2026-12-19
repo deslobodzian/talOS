@@ -1,7 +1,7 @@
 // sample(), EventCursor::advance(), Flip(sample), HolonomicFollower::step(),
 // Trajectory::assign() within its reserve() and MakeStraightLine() into a
 // reserved trajectory run in a control node's update() and must not
-// allocate (RULES.md 3).
+// allocate in real-time update() loops (REQ-RT-07).
 
 #include <gtest/gtest.h>
 

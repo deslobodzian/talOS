@@ -74,9 +74,8 @@ TEST_TIME_PATTERNS = {
         re.MULTILINE),
 }
 # Node code (non-test sources in node packages) is additionally barred from
-# POSIX/Poller/Python wall-clock APIs, randomness (REQ-RT-17; METHODOLOGY §9),
-# and blocking I/O, locks, logging, or print (RULES.md 3; METHODOLOGY §10;
-# REQ-RT-06, REQ-RT-17).
+# POSIX/Poller/Python wall-clock APIs, randomness (REQ-RT-17),
+# and blocking I/O, locks, logging, or print (REQ-RT-06, REQ-RT-17).
 NODE_TIME_PATTERNS = {
     "sleep": TIME_PATTERNS["sleep"],
     "clock": re.compile(

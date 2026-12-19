@@ -1,4 +1,4 @@
-"""Unit tests for tools/check_testing_rules.py (docs/TESTING.md §6.7, §8.2)."""
+"""Unit tests for tools/check_testing_rules.py (REQ-DEV-46)."""
 
 import os
 import subprocess
@@ -566,7 +566,7 @@ talos_sim_test(
 
 
 class PidPortTest(unittest.TestCase):
-    """docs/TESTING.md §6.4: under Bazel's linux-sandbox each test run has
+    """Under Bazel's linux-sandbox each test run has
     its own PID namespace (the same small pid in every concurrent run) and
     the host's network namespace, so a port derived from the pid collides."""
 
@@ -865,7 +865,7 @@ def run_pid_names(file_map):
 
 
 class PidNameTest(unittest.TestCase):
-    """docs/TESTING.md §6.4: a name built from the pid repeats across
+    """A name built from the pid repeats across
     concurrent sandboxed runs, so one that leaves the run's own TEST_TMPDIR
     (a TALOS_SHM_NAMESPACE, a path in /tmp or /dev/shm) collides."""
 
@@ -971,7 +971,7 @@ def sanitizer_build(tags_block, above_rule=""):
 
 
 class SanitizerReasonTest(unittest.TestCase):
-    """docs/TESTING.md §8.5: a sanitizer opt-out tag gives its reason."""
+    """REQ-DEV-46: a sanitizer opt-out tag gives its reason."""
 
     # REQ-DEV-46
     def test_an_opt_out_without_its_reason_is_refused(self):
@@ -1094,7 +1094,7 @@ class SanitizerReasonTest(unittest.TestCase):
 
 
 class TautologyTest(unittest.TestCase):
-    """docs/TESTING.md §4: literal tautologies in test assertions cannot fail."""
+    """Literal tautologies in test assertions cannot fail."""
 
     def test_cpp_literal_tautologies_are_refused(self):
         cases = {

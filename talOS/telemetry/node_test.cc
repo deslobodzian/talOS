@@ -410,8 +410,8 @@ TEST(TelemetryTest, IntegerAbove2To53TravelsExactly) {
   EXPECT_EQ(raw.at("pose_estimator/state/sample_time_ns"), kExact);
 }
 
-// Observer matrix (docs/TESTING.md §7): the node observes every state and
-// status topic; an input's "validity" is its channels' presence.
+// Observer matrix (//tools:check_node_matrix): the node observes every state
+// and status topic; an input's "validity" is its channels' presence.
 
 // REQ-OPS-37, REQ-OPS-38: each alert field's channel carries its level in
 // the dictionary (other fields none), a labelled integer channel carries
@@ -966,7 +966,7 @@ class LiveSources {
   std::vector<talos::Publisher<schema_test::Inner>> paging_;
 };
 
-// RULES.md 3: with every source changing each tick (alerts toggling among
+// REQ-RT-06: with every source changing each tick (alerts toggling among
 // them), the producer's reads, value pages and its dictionary resend (every
 // 100th tick, alert levels and configured labels included) allocate nothing.
 TEST(TelemetryMatrix, UpdateDoesNotAllocate) {

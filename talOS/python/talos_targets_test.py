@@ -156,7 +156,7 @@ class TargetTest(unittest.TestCase):
     The safety cases (stale, disabled, earlier generation) are here because
     a marshalling fault on the way out of talos_target_get, such as a
     binding that decodes its buffer when the call found no target, would
-    actuate on a target the C++ Target refused (docs/TESTING.md §4)."""
+    actuate on a target the C++ Target refused."""
 
     def setUp(self):
         self.sim = Sim.from_toml(ROBOT_TOML)

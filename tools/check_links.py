@@ -1,16 +1,22 @@
-"""Checks that every relative link in the tracked markdown files resolves.
+"""Checks that relative markdown links and plain-text doc refs resolve.
 
     python3 tools/check_links.py [--root DIR]   # from the workspace root
 
-For each `[text](target)` and `[label]: target` outside code, a relative
-target must name a tracked file or directory (including files inside
-initialized git submodules), and a `#anchor` (on its own,
-or after a markdown file) must name a heading of that file, by GitHub's
-rules: the heading's text, lowercased, with every character but letters,
-digits, spaces, `-` and `_` dropped and each space made a `-`; a repeated
-heading gets `-1`, `-2`, ... in order. `<a id>`/`<a name>` anchors count
-too. Links with a scheme (`https:`, `mailto:`) are not checked. Prints each
-broken link as `file:line: target: why`; exits 1 when there is one.
+For each `[text](target)` and `[label]: target` outside code in markdown
+files, a relative target must name a tracked file or directory (including
+files inside initialized git submodules), and a `#anchor` (on its own, or
+after a markdown file) must name a heading of that file, by GitHub's rules:
+the heading's text, lowercased, with every character but letters, digits,
+spaces, `-` and `_` dropped and each space made a `-`; a repeated heading
+gets `-1`, `-2`, ... in order. `<a id>`/`<a name>` anchors count too. Links
+with a scheme (`https:`, `mailto:`) are not checked.
+
+Also scans plain-text and backtick doc path citations across tracked text
+files (`(?:docs|scripts)/[A-Za-z0-9_./-]+\\.md` and standalone
+`RULES.md`/`AGENTS.md`/`README.md`/`TODO.md`, resolving bare `README.md`
+against the citing file's package/ancestor directories or repo root).
+Prints each broken link as `file:line: target: why`; exits 1 when there is
+one.
 """
 
 import os
@@ -46,6 +52,23 @@ REFERENCE = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*(<[^>]*>|\S+)")
 HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$")
 HTML_ANCHOR = re.compile(r"<a\s+(?:[^>]*\s)?(?:id|name)\s*=\s*[\"']([^\"']+)")
 SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+PLAIN_DOC_PATH = re.compile(
+    r"(?:docs|scripts)/[A-Za-z0-9_./-]+\.md"
+    r"|(?<![A-Za-z0-9_./-])(?:RULES|AGENTS|README|TODO)\.md\b"
+)
+SKIPPED_DIRS = ("third_party/",)
+# Synthetic test-repo fixtures (not real repository doc citations).
+PLAIN_TEXT_SKIPPED = frozenset({
+    "tools/check_links.py",
+    "tools/check_links_test.py",
+    "tools/check_todo_citations_test.py",
+    "tools/check_year_agnostic_test.py",
+    "tools/ci_changes_test.py",
+    "tools/lint_test_time_test.py",
+    "tools/prepush_test.py",
+    "tools/scaffold/roller_wire_sim_test.py",
+    "tools/source_lints_test.py",
+})
 
 
 def lines_outside_code(text):
@@ -128,12 +151,56 @@ def links(text):
                 yield first + offset, match.group(1)
 
 
+def _readme_resolves(source, tracked):
+    """True if `README.md` exists in `source`'s directory, an ancestor, or root."""
+    directory = os.path.dirname(source)
+    while True:
+        candidate = f"{directory}/README.md" if directory else "README.md"
+        if candidate in tracked:
+            return True
+        if not directory:
+            return False
+        directory = os.path.dirname(directory)
+
+
+def _markdown_link_spans(text):
+    """Set of `(line_number, target)` covered by markdown link targets."""
+    covered = set()
+    for first, run in paragraphs(text):
+        joined = "\n".join(INLINE_CODE.sub("", line) for line in run)
+        for match in INLINE_LINK.finditer(joined):
+            target = match.group(1).strip("<>")
+            start = first + joined.count("\n", 0, match.start())
+            end = first + joined.count("\n", 0, match.end())
+            for line_no in range(start, end + 1):
+                covered.add((line_no, target))
+        for offset, line in enumerate(run):
+            match = REFERENCE.match(INLINE_CODE.sub("", line))
+            if match:
+                covered.add((first + offset, match.group(1).strip("<>")))
+    return covered
+
+
+def plain_doc_refs(source, text):
+    """`(line_number, target)` for plain-text and backtick doc citations."""
+    is_md = source.endswith(".md")
+    lines_iter = (lines_outside_code(text) if is_md
+                  else enumerate(text.splitlines(), 1))
+    covered = _markdown_link_spans(text) if is_md else set()
+    for number, line in lines_iter:
+        for match in PLAIN_DOC_PATH.finditer(line):
+            target = match.group(0)
+            if (number, target) in covered:
+                continue
+            yield number, target
+
+
 def check(files, read, out=sys.stdout, targets=None):
-    """Prints each broken link among the markdown `files`; returns the
-    number of them. `files` is every tracked path in the checked repository;
-    `targets`, when given, is the wider set of valid link targets (for
-    example including files inside initialized git submodules); `read`
-    returns a file's text."""
+    """Prints each broken markdown link and dangling plain-text doc ref among
+    `files`; returns the number of them. `files` is every tracked path in the
+    checked repository; `targets`, when given, is the wider set of valid link
+    targets (for example including files inside initialized git submodules);
+    `read` returns a file's text, or None to skip (binary, symlink, missing)."""
     tracked = set(files if targets is None else targets) | set(files)
     directories = {os.path.dirname(p) for p in tracked}
     for path in list(directories):
@@ -144,34 +211,56 @@ def check(files, read, out=sys.stdout, targets=None):
 
     def anchors_of(path):
         if path not in cache:
-            cache[path] = anchors(read(path))
+            cache[path] = anchors(read(path) or "")
         return cache[path]
 
     broken = 0
-    for source in sorted(p for p in files if p.endswith(".md")):
-        for number, target in links(read(source)):
-            target = target.strip("<>")
-            if not target or SCHEME.match(target):
-                continue
-            path, _, fragment = target.partition("#")
-            path = urllib.parse.unquote(path.split("?")[0])
-            fragment = urllib.parse.unquote(fragment)
-            if path:
-                resolved = os.path.normpath(
-                    os.path.join(os.path.dirname(source), path))
-                if path.startswith("/"):
-                    resolved = os.path.normpath(path.lstrip("/"))
-            else:
-                resolved = source
+    for source in sorted(files):
+        if source.startswith(SKIPPED_DIRS):
+            continue
+        text = read(source)
+        if text is None:
+            continue
+        if source.endswith(".md"):
+            for number, target in links(text):
+                target = target.strip("<>")
+                if not target or SCHEME.match(target):
+                    continue
+                path, _, fragment = target.partition("#")
+                path = urllib.parse.unquote(path.split("?")[0])
+                fragment = urllib.parse.unquote(fragment)
+                if path:
+                    resolved = os.path.normpath(
+                        os.path.join(os.path.dirname(source), path))
+                    if path.startswith("/"):
+                        resolved = os.path.normpath(path.lstrip("/"))
+                else:
+                    resolved = source
+                why = None
+                if resolved == ".." or resolved.startswith("../"):
+                    why = "leaves the repository"
+                elif resolved not in tracked and resolved not in directories:
+                    why = "no such tracked file or directory"
+                elif (fragment and resolved.endswith(".md") and
+                      resolved in tracked and
+                      fragment.lower() not in anchors_of(resolved)):
+                    why = f"no heading or anchor #{fragment} in {resolved}"
+                if why:
+                    broken += 1
+                    print(f"{source}:{number}: {target}: {why}", file=out)
+        if source in PLAIN_TEXT_SKIPPED:
+            continue
+        for number, target in plain_doc_refs(source, text):
             why = None
-            if resolved == ".." or resolved.startswith("../"):
-                why = "leaves the repository"
-            elif resolved not in tracked and resolved not in directories:
-                why = "no such tracked file or directory"
-            elif (fragment and resolved.endswith(".md") and
-                  resolved in tracked and
-                  fragment.lower() not in anchors_of(resolved)):
-                why = f"no heading or anchor #{fragment} in {resolved}"
+            if target == "README.md":
+                if not _readme_resolves(source, tracked):
+                    why = "no such tracked file or directory"
+            else:
+                resolved = os.path.normpath(target).replace(os.sep, "/")
+                if resolved == ".." or resolved.startswith("../"):
+                    why = "leaves the repository"
+                elif resolved not in tracked:
+                    why = "no such tracked file or directory"
             if why:
                 broken += 1
                 print(f"{source}:{number}: {target}: {why}", file=out)
@@ -188,8 +277,16 @@ def tracked_files(root=None, recurse_submodules=False):
 
 def read_file(path, root=None):
     full = os.path.join(root, path) if root is not None else path
-    with open(full, encoding="utf-8", errors="replace") as f:
-        return f.read()
+    if os.path.islink(full) or os.path.isdir(full):
+        return None
+    try:
+        with open(full, "rb") as f:
+            data = f.read()
+    except FileNotFoundError:
+        return None
+    if b"\0" in data:
+        return None
+    return data.decode("utf-8", errors="replace")
 
 
 def main(argv=None):

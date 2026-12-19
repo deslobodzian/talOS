@@ -473,6 +473,11 @@ void Bridge::refresh_system() {
   }
   registry_nodes = input.nodes;
   registry_read = input.registry_available;
+  if (input.registry_available) {
+    disabled_writes.ObserveRegistryNodes(registry_nodes);
+  } else {
+    disabled_writes.ObserveRegistryUnavailable(input.monotonic_ns);
+  }
   if (layout && !drive_clients.clients().empty()) refresh_drive_summary();
 
   // The bridge is a participant, not a neutral observer: it holds a reader

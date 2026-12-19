@@ -376,22 +376,21 @@ struct CanBusList {
 // (with "rio") that differ only by ASCII case, naming a device on each.
 CanBusList CanBuses(const Config& config);
 
-// How long the bridge's request merge (merge.h) keeps a silent actuator
-// owner's last request, after which its outputs are neutral:
-// max(2 x period_us, command_timeout_us / 2), never more than
-// command_timeout_us. Upper side: a silent owner must leave the merge before
-// its last observation reaches the gateway's limit, which holds while that
-// observation was younger than command_timeout_us minus this timeout when it
-// was admitted. The configuration refuses an actuator owner whose period
-// exceeds a quarter of the timeout, so every validated owner's timeout is
-// exactly half of it; an owner whose last observation was already older stops
-// every output, the cost of tolerating request gaps up to half the timeout.
-// Lower side: one late or missed tick must not brake the subsystem, so never
-// less than two of its periods; with the clamp, that bound only matters for
-// an unvalidated config.
+// Request merge retention (merge.h): max(2 * period_us, command_timeout_us /
+// 2), clamped to command_timeout_us so a silent actuator owner clears before
+// its oldest admitted observation expires.
 constexpr std::uint64_t OwnerTimeoutUs(std::uint64_t period_us,
                                        std::uint64_t command_timeout_us) {
   return std::min(std::max(2 * period_us, command_timeout_us / 2),
                   command_timeout_us);
 }
+
+namespace detail {
+bool ValidateGains(const Gains& g, std::string_view motor_name,
+                   std::size_t slot, bool throw_on_error);
+bool ValidateMotionMagic(double cruise_velocity_rps, double max_velocity_rps,
+                         double acceleration_rps2, double jerk_rps3,
+                         double expo_kv, double expo_ka,
+                         std::string_view motor_name, bool throw_on_error);
+}  // namespace detail
 }  // namespace talos::hardware

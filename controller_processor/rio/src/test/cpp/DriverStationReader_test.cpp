@@ -583,7 +583,7 @@ TEST(DriverStationReader, WpilibCallsRefreshPeriodicallyAndOnNewData) {
 }
 
 // An e-stopped control word must always map to ProgramMode::kDisabled even if
-// kEnabled is also set, matching Robot.cpp's gateway enable gate (RULES.md 1).
+// kEnabled is also set, matching Robot.cpp's gateway enable gate (REQ-SAFE-10).
 // REQ-SAFE-10
 TEST(DriverStationReader, ProgramModeOfTreatsEStoppedAsDisabled) {
   using talos::rio::ProgramModeOf;
@@ -606,7 +606,7 @@ TEST(DriverStationReader, ProgramModeOfTreatsEStoppedAsDisabled) {
 
 // A detached control word (!kDsAttached) must always map to
 // ProgramMode::kDisabled even if kEnabled and mode bits are set (matching
-// Robot.cpp's gateway enable gate and talOS/devices DsModeOf, RULES.md 1).
+// Robot.cpp's gateway enable gate and talOS/devices DsModeOf, REQ-SAFE-10).
 // REQ-SAFE-10
 TEST(DriverStationReader, ProgramModeOfRequiresDsAttached) {
   using talos::rio::ProgramModeOf;

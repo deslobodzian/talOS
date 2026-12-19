@@ -75,7 +75,7 @@ def robot_enabled(node: Node) -> bool:
 
 def allow_untargeted_outputs(node: Node) -> None:
     """Lifts the live-target half of the flush's gate for this node
-    (talos::AllowUntargetedOutputs, RULES.md 1): its outputs are then sent
+    (talos::AllowUntargetedOutputs, AGENTS.md): its outputs are then sent
     as set whenever talos.robot_enabled(node), whether or not a talos.Target
     returned a target that tick. For a test or bench fixture with no
     producer by design; --describe and the registry mark its hardware
@@ -745,8 +745,7 @@ class Target(_OnNode):
     or "".
 
     Motion magic needs a position frame: position_frame = "absolute" on a
-    remote CANcoder, or a rezero first (docs/NODE_DEVELOPMENT_GUIDE.md,
-    "Rezero and position frames"); until then it goes out neutral.
+    remote CANcoder, or a rezero first; until then it goes out neutral.
     """
 
     def __init__(self, node: Node, msg: type[Any]) -> None:

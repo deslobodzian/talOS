@@ -3,7 +3,7 @@
 /*
  * Egress budgeting, programmer client rotation, shared-bucket reservation,
  * and wake/deadline scheduling for the Studio bridge (REQ-OPS-23, REQ-OPS-30,
- * REQ-OPS-36; docs/DATA_FLOW.md#telemetry-studio-and-the-radio-boundary).
+ * REQ-OPS-36).
  */
 
 #include <algorithm>
@@ -27,7 +27,7 @@ enum class ClientFeedKind { kGraph, kTelemetry, kThrottledTelemetry, kPieces };
 // conservative framing overhead, against the client's own bucket and, for a
 // programmer client, a shared one; kBytesPerSecond is the bridge's total,
 // of which drive clients' budgets are reserved first (BridgeEgress in
-// drive.h; docs/DATA_FLOW.md#telemetry-studio-and-the-radio-boundary).
+// drive.h; REQ-OPS-30).
 struct EgressBudget {
   static constexpr double kBytesPerSecond = 160000;
   static constexpr double kBurstBytes =
@@ -127,8 +127,7 @@ class ClientRotation {
 
 // How long a programmer client whose next message fits its own bucket and the
 // burst may wait specifically for the shared egress bucket before the bridge
-// reserves the shared bucket for it (REQ-OPS-23;
-// docs/DATA_FLOW.md#telemetry-studio-and-the-radio-boundary). 500 ms matches
+// reserves the shared bucket for it (REQ-OPS-23). 500 ms matches
 // GraphFeed::kUpdateNs, sits below GraphFeed::kNoticeNs (750 ms) and Studio's
 // 1 s staleness threshold, and keeps normal small-update rotation untouched.
 inline constexpr std::int64_t kSharedReserveDelayNs = 500'000'000;

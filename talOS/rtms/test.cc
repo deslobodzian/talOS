@@ -1311,7 +1311,7 @@ TEST(RTMSLifetime, ClaimWriterFailureAsLastHolderUnlinksStandaloneSegment) {
 
 namespace {
 
-// Bounds a hang only (docs/TESTING.md §6.3); never the assertion.
+// Bounds a hang only; never the assertion.
 constexpr int kWakeHangBoundMs = 10'000;
 
 // poll(2) on the receiver's fd: 1 when readable, 0 when not within `ms`, -1

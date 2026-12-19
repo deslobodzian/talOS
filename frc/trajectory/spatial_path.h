@@ -28,7 +28,7 @@ inline constexpr int kSpatialPathSchemaVersion = 1;
 
 // Minimum arc-length sample spacing (m): 5 mm bounds SpatialPath::project()'s
 // default 2.0 m local window to at most 400 segments, enforcing true O(1)
-// per-tick runtime (RULES.md 3).
+// per-tick runtime (REQ-RT-07).
 inline constexpr double kMinSampleSpacing_m = 0.005;
 
 // One control point of a spatial path, in the field frame.

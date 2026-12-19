@@ -171,7 +171,7 @@ cc_test(
 
 # The log's cases that need the real clock: the writer's semaphore timing out
 # on the steady clock, and an idle writer's context switches over a real
-# window: the integration lane (docs/TESTING.md §2), kept out of log_test.
+# window (integration lane), kept out of log_test.
 cc_test(
     name = "log_real_clock_test",
     size = "small",
@@ -201,7 +201,7 @@ cc_test(
 # Perf lane (fork, SIGKILL, 10 ms write-interval + scheduling delay): its own
 # exclusive target with StallMeter host qualification so parallel Bazel jobs
 # do not starve the background writer or the 1 ms host-qualification probe
-# (docs/TESTING.md §6.7).
+# talOS/process/host_qualification.h.
 cc_test(
     name = "log_kill_test",
     size = "small",
@@ -241,7 +241,7 @@ cc_library(
 )
 
 # The kernel's timers and wakes on the real clock across threads: the
-# integration tier (docs/TESTING.md §2).
+# integration tier.
 cc_test(
     name = "poller_test",
     size = "small",
@@ -470,7 +470,7 @@ cc_library(
 )
 
 # The realtime loop on the real clock, its threads and its wakes: the
-# integration tier (docs/TESTING.md §2).
+# integration tier.
 cc_test(
     name = "realtime_event_loop_test",
     size = "small",
@@ -490,7 +490,7 @@ cc_test(
 
 # Delivery policy (POLL, BEFORE_TIMERS, ON_PUBLISH), wake-channel, backstop,
 # and flood-draining behavior on the real clock: the integration tier
-# (docs/TESTING.md §2).
+# integration tier.
 cc_test(
     name = "realtime_event_loop_delivery_test",
     size = "small",

@@ -906,30 +906,88 @@ class BridgeIntegration(unittest.TestCase):
             for path in ("/telemetry", "/drive"):
                 self.assertIn(
                     b"101 Switching Protocols",
-                    raw_upgrade(port, path, f"10.0.0.2:{port}"),
+                    raw_upgrade(port, path, f"127.0.0.1:{port}"),
                     f"{path} without Origin",
+                )
+                self.assertIn(
+                    b"101 Switching Protocols",
+                    raw_upgrade(port, path, f"127.0.0.1:{port}",
+                                f"Origin: http://127.0.0.1:{port}\r\n"),
+                    f"{path} loopback Host/Origin",
+                )
+                self.assertIn(
+                    b"101 Switching Protocols",
+                    raw_upgrade(port, path, f"localhost:{port}",
+                                "Origin: http://127.0.0.1:5173\r\n"),
+                    f"{path} loopback localhost/127.0.0.1 Origin",
+                )
+                for bad_host, bad_extra in (
+                    (f"rebind.attacker:{port}",
+                     f"Origin: http://rebind.attacker:{port}\r\n"),
+                    (f"10.0.0.2:{port}", f"Origin: http://10.0.0.2:{port}\r\n"),
+                    ("127.0.0.1", f"Origin: http://127.0.0.1:{port}\r\n"),
+                    (f"127.0.0.1:{port}", "Origin: https://evil.example\r\n"),
+                    (f"127.0.0.1:{port}", "Origin: null\r\n"),
+                    (f"127.0.0.1:{port}", "Origin: \r\n"),
+                    (f"127.0.0.1:{port}",
+                     "Origin: http://localhost.evil.example:5800\r\n"),
+                    (f"127.0.0.1:{port}",
+                     f"Origin: http://127.0.0.1:{port}\r\n"
+                     "Origin: https://evil.example\r\n"),
+                ):
+                    reply = raw_upgrade(port, path, bad_host, bad_extra)
+                    self.assertIn(
+                        b"403 Forbidden",
+                        reply,
+                        f"{path} host={bad_host!r} {bad_extra!r}: {reply!r}",
+                    )
+        self.assertEqual(bridge.returncode, 0)
+
+        with tempfile.TemporaryDirectory() as webroot, \
+                running_bridge(topic, webroot, "--host", "0.0.0.0",
+                               "--refusal-reason", "test") as (bridge, port, _):
+            for path in ("/telemetry", "/drive"):
+                self.assertIn(
+                    b"101 Switching Protocols",
+                    raw_upgrade(port, path, f"10.0.0.2:{port}"),
+                    f"{path} wildcard without Origin",
                 )
                 self.assertIn(
                     b"101 Switching Protocols",
                     raw_upgrade(port, path, f"10.0.0.2:{port}",
                                 f"Origin: http://10.0.0.2:{port}\r\n"),
-                    f"{path} matching Host Origin",
+                    f"{path} wildcard matching Host Origin",
                 )
                 self.assertIn(
                     b"101 Switching Protocols",
                     raw_upgrade(port, path, f"10.0.0.2:{port}",
                                 "Origin: http://127.0.0.1:5173\r\n"),
-                    f"{path} loopback Origin",
+                    f"{path} wildcard loopback Origin",
                 )
-                for bad in (
-                    "Origin: https://evil.example\r\n",
-                    "Origin: null\r\n",
-                    "Origin: \r\n",
-                    "Origin: http://localhost.evil.example:5800\r\n",
-                    f"Origin: http://10.0.0.2:{port}\r\nOrigin: https://evil.example\r\n",
+                self.assertIn(
+                    b"101 Switching Protocols",
+                    raw_upgrade(port, path, f"robot.local:{port}",
+                                f"Origin: http://robot.local:{port}\r\n"),
+                    f"{path} wildcard .local Origin",
+                )
+                for bad_host, bad_extra in (
+                    (f"rebind.attacker:{port}",
+                     f"Origin: http://rebind.attacker:{port}\r\n"),
+                    (f"10.0.0.2:{port}", "Origin: https://evil.example\r\n"),
+                    (f"10.0.0.2:{port}", "Origin: null\r\n"),
+                    (f"10.0.0.2:{port}", "Origin: \r\n"),
+                    (f"10.0.0.2:{port}",
+                     "Origin: http://localhost.evil.example:5800\r\n"),
+                    (f"10.0.0.2:{port}",
+                     f"Origin: http://10.0.0.2:{port}\r\n"
+                     "Origin: https://evil.example\r\n"),
                 ):
-                    reply = raw_upgrade(port, path, f"10.0.0.2:{port}", bad)
-                    self.assertIn(b"403 Forbidden", reply, f"{path} {bad!r}: {reply!r}")
+                    reply = raw_upgrade(port, path, bad_host, bad_extra)
+                    self.assertIn(
+                        b"403 Forbidden",
+                        reply,
+                        f"{path} wildcard host={bad_host!r} {bad_extra!r}: {reply!r}",
+                    )
         self.assertEqual(bridge.returncode, 0)
 
     # REQ-SAFE-35

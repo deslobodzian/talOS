@@ -1,5 +1,5 @@
 // The reporter's cases that wait on its thread in real time, kept out of
-// registry_test's fast lane (docs/TESTING.md §2 "one target, one lane"): the
+// registry_test's fast lane (one target, one lane): the
 // construction heartbeat, the refresh cadence, stop(), what a sample copies
 // into the row and the thread's priority are the reporting thread's own, on
 // the host's clock, under a running RealtimeEventLoop.
@@ -110,7 +110,7 @@ TEST_F(Registry, ReporterPublishesARunningLoopWithoutTouchingItsManifest) {
     const auto first_beat = nodes.front().heartbeat_monotonic_ns;
     // The construction heartbeat beats every 10 ms on the reporter's own
     // thread and signals nothing, so the row is polled; the deadline only
-    // bounds a hang (docs/TESTING.md §6.3).
+    // bounds a hang.
     const auto deadline = std::chrono::steady_clock::now() + 10s;
     while (reader.nodes().front().heartbeat_monotonic_ns == first_beat &&
            std::chrono::steady_clock::now() < deadline) {

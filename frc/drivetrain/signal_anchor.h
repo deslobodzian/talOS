@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <numbers>
 #include <optional>
 
 #include "talOS/geometry/so2.h"
@@ -75,17 +76,24 @@ struct ContinuousAnchor {
       return fallback;
     }
     double next_offset = offset;
-    double step = raw + next_offset - last;
-    if (wrapped && std::isfinite(step)) {
-      step = talos::geometry::WrapAngle(step);
+    const double unwrapped_step = raw + next_offset - last;
+    double step = unwrapped_step;
+    if (wrapped && std::isfinite(unwrapped_step)) {
+      step = talos::geometry::WrapAngle(unwrapped_step);
     }
     const std::int64_t gap_ns = sample_ns - previous_ns;
     const double gap_s =
         static_cast<double>(std::max<std::int64_t>(gap_ns, 0)) * kSecondsPerNs;
-    if (seen && (reset_count != resets || gap_ns > max_bridged_gap_ns ||
+    const bool reanchor =
+        seen && (reset_count != resets || gap_ns > max_bridged_gap_ns ||
                  !std::isfinite(step) ||
-                 std::abs(step) > max_rate * (gap_s + margin_s))) {
+                 std::abs(step) > max_rate * (gap_s + margin_s));
+    if (reanchor) {
       next_offset = last - raw;
+    } else if (seen && wrapped && std::isfinite(step)) {
+      constexpr double kTwoPiRad = 2.0 * std::numbers::pi;
+      next_offset +=
+          std::round((step - unwrapped_step) / kTwoPiRad) * kTwoPiRad;
     }
     const double published = raw + next_offset;
     if (!std::isfinite(next_offset) || !std::isfinite(published)) {

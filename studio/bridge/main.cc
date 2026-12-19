@@ -119,6 +119,7 @@ int main(int argc, char** argv) try {
 
   Bridge bridge;
   ConfigureBridge(bridge, options);
+  bridge.disabled_writes.SetExternalRegistrySync(true);
 
   uWS::App app;
   RegisterRoutes(app, bridge, options, declared_json);
@@ -158,9 +159,10 @@ int main(int argc, char** argv) try {
   }
   bridge.bound_port = static_cast<std::uint16_t>(
       us_socket_local_port(0, reinterpret_cast<us_socket_t*>(bridge.listener)));
-  bridge.loopback_listen = options.listen_host == "127.0.0.1" ||
-                           options.listen_host == "::1" ||
-                           options.listen_host == "localhost";
+  bridge.listen_host = options.listen_host;
+  bridge.loopback_listen =
+      options.listen_host == "127.0.0.1" || options.listen_host == "::1" ||
+      options.listen_host == "[::1]" || options.listen_host == "localhost";
 
   ClaimRegistration(bridge, options.simulation);
 
@@ -234,6 +236,7 @@ int main(int argc, char** argv) try {
       stopping = true;
       app.close();
       bridge.assets.Stop();
+      bridge.disabled_writes.StopWorker();
       us_timer_close(timer);
       for (us_poll_t* poll : {wake_poll, stop_poll}) {
         if (poll == nullptr) continue;

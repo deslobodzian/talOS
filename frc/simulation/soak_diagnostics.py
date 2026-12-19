@@ -1,7 +1,7 @@
 """Shared host-stall, freeze-attribution, and process-sampling diagnostics.
 
 Provides a single public diagnostic facade over `talOS.launcher.host_stalls`
-(docs/TESTING.md §6.7, REQ-DEV-05, REQ-SAFE-31) shared by both
+(talOS/process/host_qualification.h, REQ-DEV-05, REQ-SAFE-31) shared by both
 `frc/simulation/soak_runner.py` (for any robot repository's `SoakConfig`) and
 `bench/main_processor/simulation/soak_test.py`:
 
@@ -47,8 +47,8 @@ from talOS.launcher.host_stalls import (  # noqa: F401
     subtract_spans,
 )
 
-# docs/TESTING.md §6.7: shared threshold (ms) for late timers, member silences,
-# graph-wide silences, and HostProbe wake lateness. On bare-metal macOS node
+# Shared threshold (ms) for late timers, member silences, graph-wide silences,
+# and HostProbe wake lateness (talOS/process/host_qualification.h). On bare-metal macOS node
 # timer lateness stays <= 0.38 ms (telemetry <= 1.24 ms), so 10 ms separates
 # real stalls from ordinary scheduling jitter while erring toward failing the
 # product on shorter hiccups.

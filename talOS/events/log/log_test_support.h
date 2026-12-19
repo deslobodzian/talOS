@@ -180,8 +180,8 @@ class WriteGate {
     changed_.notify_all();
   }
   std::uint64_t entries() const { return entries_.load(); }
-  // Whether entries() reached exactly `n`. The deadline only bounds a hang
-  // (docs/TESTING.md §6.3): each entry notifies, so no wait is polled.
+  // Whether entries() reached exactly `n`. The deadline only bounds a hang:
+  // each entry notifies, so no wait is polled.
   bool await_entries(std::uint64_t n) {
     std::unique_lock lock{mutex_};
     return changed_.wait_for(lock, std::chrono::seconds{10},
@@ -268,8 +268,8 @@ class ManualLogClock final : public LogWriterClock {
     return asleep_ && idle_;
   }
   // Whether the writer began a sleep after its first `sleeps` and sleeps
-  // now. The deadline only bounds a hang (docs/TESTING.md §6.3): each sleep
-  // notifies, so no wait is polled.
+  // now. The deadline only bounds a hang: each sleep notifies, so no wait is
+  // polled.
   bool await_asleep(std::uint64_t sleeps) {
     std::unique_lock lock{mutex_};
     return changed_.wait_for(lock, std::chrono::seconds{10},

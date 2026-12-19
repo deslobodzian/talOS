@@ -8,7 +8,7 @@ constexpr char kSubsystem[] = "feeder";
 constexpr char kMotor[] = "feeder_motor";
 constexpr char kStateTopic[] = "/feeder/state";
 
-// The node test matrix, docs/TESTING.md §7 in the talos repository.
+// The node test matrix (//tools:check_node_matrix) in the talos repository.
 class FeederTest : public mujoco_rig::testing::SingleMotorMatrixFixture<
                        Feeder, kSubsystem, kMotor, kStateTopic> {};
 

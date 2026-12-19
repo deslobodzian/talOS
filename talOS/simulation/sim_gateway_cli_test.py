@@ -4,7 +4,9 @@ One table of every refused flag value: no sockets, no sleeps.
 """
 
 import os
+from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 
 from python.runfiles import runfiles
@@ -224,6 +226,47 @@ class SimGatewayCliTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertEqual(proc.stdout, "")
         self.assertIn("--describe", proc.stderr)
+
+    # REQ-DEV-53: Analytic --physics (without --describe) fails closed on
+    # unmodeled XY CG offsets or scale/Z-offset flags with no modeled target.
+    def test_analytic_physics_rejects_unmodeled_perturbations_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plain_cfg = Path(tmp) / "plain.toml"
+            plain_cfg.write_text(
+                '[robot]\nname = "plain"\nperiod_us = 5000\n'
+                'controller_address = "127.0.0.1"\n'
+                '[subsystems.test.motors.drive]\ncan_id = 1\n',
+                encoding="utf-8",
+            )
+            chassis_no_traction = Path(tmp) / "chassis_no_traction.toml"
+            chassis_no_traction.write_text(
+                '[robot]\nname = "chassis"\nperiod_us = 5000\n'
+                'controller_address = "127.0.0.1"\n'
+                '[subsystems.test.motors.drive]\ncan_id = 1\n'
+                '[simulation.chassis]\nmass_kg = 50.0\ncg_height_m = 0.2\n',
+                encoding="utf-8",
+            )
+            cases = (
+                (("--physics", "--config", str(plain_cfg),
+                  "--cg-offset-m", "0.01,0,0"), "--cg-offset-m"),
+                (("--physics", "--config", str(plain_cfg),
+                  "--cg-offset-m", "0,-0.01,0"), "--cg-offset-m"),
+                (("--physics", "--config", str(plain_cfg),
+                  "--mass-scale", "1.2"), "--mass-scale"),
+                (("--physics", "--config", str(plain_cfg),
+                  "--friction-scale", "0.8"), "--friction-scale"),
+                (("--physics", "--config", str(plain_cfg),
+                  "--cg-offset-m", "0,0,0.05"), "--cg-offset-m"),
+                (("--physics", "--config", str(chassis_no_traction),
+                  "--friction-scale", "0.8"), "--friction-scale"),
+                (("--physics", "--config", str(chassis_no_traction),
+                  "--cg-offset-m", "0,0,-0.5"), "--cg-offset-m"),
+            )
+            for args, flag in cases:
+                with self.subTest(args=args):
+                    proc = run(args)
+                    self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                    self.assertIn(flag, proc.stderr)
 
 
 if __name__ == "__main__":

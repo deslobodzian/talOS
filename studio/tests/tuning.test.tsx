@@ -267,16 +267,36 @@ test('tuning panel is registered live-only and explains why in recorded mode (RE
   assert.match(disconnectedHtml, /Connect to a live robot bridge/);
 });
 
-// REQ-SAFE-49: validation matches talOS/hardware/tuning.cc (finite checks,
-// non-negative gains except signed kG, cruise <= max_velocity_rps, follower block).
+// REQ-SAFE-49, REQ-SAFE-09, REQ-CONTRACT-03: validation matches
+// talOS/hardware/config.cc and tuning.cc (finite checks, non-negative gains
+// except signed kS/kG, positive MotionMagic cruise/accel/expo, unlimited 0
+// jerk, cruise <= max_velocity_rps, follower block).
 test('validateMotorDraft and validateParamDraft enforce hardware bounds (REQ-SAFE-49)', () => {
   const motor = makeMotor({max_velocity_rps: 90});
   const baseDraft = motorDraftFromEntry(motor, 0);
 
-  // Valid with negative kG (allowed for gravity polarity).
-  const negKg = validateMotorDraft(motor, 0, {...baseDraft, g: '-0.25'});
+  // Valid with negative kG and negative kS (matches talOS/hardware/config.cc).
+  const negKg = validateMotorDraft(motor, 0, {...baseDraft, g: '-0.25', s: '-0.15'});
   assert.equal(negKg.ok, true);
-  if (negKg.ok) assert.equal(negKg.gains.g, -0.25);
+  if (negKg.ok) {
+    assert.equal(negKg.gains.g, -0.25);
+    assert.equal(negKg.gains.s, -0.15);
+  }
+
+  // Zero MotionMagic cruise, accel, expo_kv, expo_ka rejected, while zero jerk
+  // (unlimited) is allowed.
+  for (const key of [
+         'cruise_velocity_rps',
+         'acceleration_rps2',
+         'motion_magic_expo_kv',
+         'motion_magic_expo_ka',
+       ] as const) {
+    const zeroMm = validateMotorDraft(motor, 0, {...baseDraft, [key]: '0'});
+    assert.equal(zeroMm.ok, false, `${key} = 0 must be rejected`);
+    if (!zeroMm.ok) assert.ok(zeroMm.fieldErrors[key]);
+  }
+  const zeroJerk = validateMotorDraft(motor, 0, {...baseDraft, jerk_rps3: '0'});
+  assert.equal(zeroJerk.ok, true);
 
   // Non-finite and empty rejected.
   const nanP = validateMotorDraft(motor, 0, {...baseDraft, p: 'NaN'});

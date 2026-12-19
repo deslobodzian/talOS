@@ -1,4 +1,4 @@
-"""PID port-arithmetic lint and shared PID helpers (docs/TESTING.md §6.4).
+"""PID port-arithmetic lint and shared PID helpers (REQ-DEV-25).
 
 Direct check refusing numbers computed from process/parent/thread/group/session
 IDs (`getpid`, `os.getpid`, `$$`, `process.pid`, `ProcessHandle.current().pid`)
@@ -264,7 +264,7 @@ def _shell_pid_lines(text):
 
 
 def check_pid_ports(files, read, exemptions=None, test_build_files=None):
-    """docs/TESTING.md §6.4: a test computes no number from a process id."""
+    """REQ-DEV-25: a test computes no number from a process id."""
     problems = []
     if exemptions is None:
         exemptions, problems = parse_pid_exemptions(
@@ -304,7 +304,7 @@ def check_pid_ports(files, read, exemptions=None, test_build_files=None):
                 problems.append(
                     f"{path}:{lineno}: computes a number from the process id "
                     "(or parent or thread id), which repeats across concurrent "
-                    "sandboxed test runs (docs/TESTING.md §6.4): bind port 0, "
+                    "sandboxed test runs (REQ-DEV-25): bind port 0, "
                     "or reserve below the ephemeral range from a random start "
                     "(talOS/build/udp_ports.py, "
                     "talOS/launcher/testdata/udp_ports.h)")

@@ -190,7 +190,11 @@ tsc_bin.tsc_test(
         "auto/web/tsconfig.json",
     ],
     chdir = "studio",
-    data = [":auto_sources"],
+    data = [
+        ":auto_sources",
+        "tests/dom_shim.ts",
+        "tests/dom_shim_preload.ts",
+    ],
 )
 
 js_test(
@@ -220,6 +224,20 @@ js_test(
     data = [":auto_sources"],
     entry_point = "//studio/auto:test_runner",
     fixed_args = ["auto_python_actions.test.tsx"],
+    patch_node_fs = False,
+)
+
+js_test(
+    name = "auto_components_test",
+    size = "small",
+    chdir = "studio",
+    data = [
+        ":auto_sources",
+        "tests/dom_shim.ts",
+        "tests/dom_shim_preload.ts",
+    ],
+    entry_point = "//studio/auto:test_runner",
+    fixed_args = ["auto_components.test.tsx"],
     patch_node_fs = False,
 )
 
@@ -273,6 +291,7 @@ STUDIO_TESTS = {
     "inspector_test": "inspector.test.tsx",
     "layout_test": "layout.test.ts",
     "manifest_test": "manifest.test.ts",
+    "panel_error_boundary_test": "panel_error_boundary.test.tsx",
     "panels_followup_test": "panels_followup.test.tsx",
     "panels_test": "panels.test.tsx",
     "pieces_test": "pieces.test.ts",
@@ -290,6 +309,7 @@ STUDIO_TESTS = {
     "session_test": "session.test.tsx",
     "shared_ws_test": "shared_ws.test.ts",
     "shell_cleanup_test": "shell_cleanup.test.tsx",
+    "shell_dom_test": "shell_dom.test.tsx",
     "sim_ds_test": "sim_ds.test.tsx",
     "status_tones_test": "status_tones.test.tsx",
     "store_test": "store.test.ts",
@@ -395,11 +415,6 @@ talos_graph_test(
     config = "tests/browser/robot.toml",
     data = BROWSER_CONFIG_FILES,
     nodes = BROWSER_NODES,
-    # Launches Python nodes; ctypes cannot load sanitizer runtimes in Python.
-    tags = [
-        "no_asan",
-        "no_tsan",
-    ],
 )
 
 # studio/tests/launcher_graph.json and launcher_graph_faults.json, which
@@ -437,12 +452,6 @@ py_test(
     }.keys(),
     legacy_create_init = False,
     main = "tests/launcher_graph_test.py",
-    # Launches a Python node (gyro); ctypes cannot load sanitizer runtimes
-    # in Python.
-    tags = [
-        "no_asan",
-        "no_tsan",
-    ],
     deps = ["@rules_python//python/runfiles"],
 )
 
@@ -478,6 +487,7 @@ py_test(
 test_suite(
     name = "tests",
     tests = [":" + name for name in STUDIO_TESTS] + [
+        ":auto_components_test",
         ":auto_python_actions_test",
         ":auto_safety_ux_test",
         ":auto_typecheck",

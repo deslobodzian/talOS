@@ -32,7 +32,7 @@ inline testing::Topics realtime_topics() {
 }
 
 // How long a wait for an event, or a run that ends on one, may take before the
-// test fails: it only bounds a hang (docs/TESTING.md §6.3), and is far below
+// test fails: it only bounds a hang, and is far below
 // the 30 s backstop of on_publish(), so no delivery can wait for that.
 inline constexpr std::chrono::seconds kHangBound{10};
 

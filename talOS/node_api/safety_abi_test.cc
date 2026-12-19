@@ -1,4 +1,4 @@
-// Safety and boundary regression tests for talOS/node_api (RULES.md 2, 6, 7).
+// Safety and boundary regression tests for talOS/node_api (REQ-SAFE-27).
 
 #include <gtest/gtest.h>
 
@@ -97,7 +97,7 @@ class SafetyAbiTest : public ::testing::Test {
 };
 
 // REQ-SAFE-27: talos_publisher_send refuses to write directly to the devices
-// layer's /hw/request/<node> publisher slot (RULES.md 2): it fails, and the
+// layer's /hw/request/<node> publisher slot (REQ-SAFE-27): it fails, and the
 // slot is as it was. The slot is read inside the same update(): what the
 // hardware applies after the tick cannot show a forged request, since the
 // flush that follows update() publishes the node's own request after it.

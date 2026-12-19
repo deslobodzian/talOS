@@ -24,6 +24,7 @@ from bench.main_processor.bundle_test_support import (
     assert_empty_install,
     deploy_script,
     make_minimal_bundle,
+    refresh_bundle_config_sha256,
     replace_in_file,
     run_deploy,
     write_executable,
@@ -57,11 +58,13 @@ class InstallCheckTest(unittest.TestCase):
         replace_in_file(
             self, motor, "max_bench_voltage_v = 2.0\n",
             "max_bench_voltage_v = 2.0\nmax_bench_voltag_v = 2.0\n")
+        refresh_bundle_config_sha256(bundle_dir)
 
     def simulation_only(self, bundle):
         robot = os.path.join(bundle, os.path.dirname(self.config), "robot.toml")
         replace_in_file(self, robot, "[robot]\n",
                         "[robot]\nsimulation_only = true\n", count=1)
+        refresh_bundle_config_sha256(bundle)
 
     # REQ-OPS-50, REQ-OPS-01, REQ-CONTRACT-09: install selects only a bundle its own
     # launcher accepts, so the boot service never restarts a launcher that
@@ -83,6 +86,7 @@ class InstallCheckTest(unittest.TestCase):
         replace_in_file(
             self, os.path.join(warned, os.path.dirname(self.config), "robot.toml"),
             'teleop = ["teleop"]\n', 'teleop = ["teleop", "align"]\n')
+        refresh_bundle_config_sha256(warned)
         proc = self.deploy("install", warned,
                            prefix=os.path.join(self.tmp, "warned_prefix"))
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)

@@ -499,16 +499,32 @@ TEST_F(PoseEstimatorCcTest,
   EXPECT_EQ(Status().consecutive_vision_rejects_count(), 0u);
 }
 
-// REQ-CONTRACT-18: bad backend, missing [field], or malformed camera entries
-// throw at construction.
+// REQ-CONTRACT-18, REQ-CONTRACT-26: unsupported C++ backend ("bogus" or
+// "factor_graph"), missing [field], or malformed camera entries fail closed at
+// construction.
 TEST(PoseEstimatorCcConfigTest, RejectsUnknownBackendAndBadCameraTopics) {
-  std::string bad_backend = kRobotToml;
-  const std::size_t pos = bad_backend.find("backend = \"ekf\"");
-  ASSERT_NE(pos, std::string::npos);
-  bad_backend.replace(pos, 15, "backend = \"bogus\"");
-  Sim sim = Sim::FromToml(bad_backend);
-  EXPECT_THROW(sim.add<PoseEstimatorNode>("pose_estimator"),
-               std::invalid_argument);
+  for (const std::string_view bad_backend_name : {"bogus", "factor_graph"}) {
+    SCOPED_TRACE(bad_backend_name);
+    std::string bad_backend = kRobotToml;
+    const std::size_t pos = bad_backend.find("backend = \"ekf\"");
+    ASSERT_NE(pos, std::string::npos);
+    bad_backend.replace(pos, 15,
+                        "backend = \"" + std::string{bad_backend_name} + "\"");
+    Sim sim = Sim::FromToml(bad_backend);
+    try {
+      sim.add<PoseEstimatorNode>("pose_estimator");
+      FAIL() << "expected std::invalid_argument for backend="
+             << bad_backend_name;
+    } catch (const std::invalid_argument& e) {
+      const std::string what = e.what();
+      EXPECT_NE(what.find(bad_backend_name), std::string::npos) << what;
+      if (bad_backend_name == "factor_graph") {
+        EXPECT_NE(what.find("//frc/pose_estimator:pose_estimator"),
+                  std::string::npos)
+            << what;
+      }
+    }
+  }
 
   const std::string needle = R"(cameras = ["front_camera", "back_camera"])";
   for (const char* bad_entry : {

@@ -784,7 +784,7 @@ Mini between sessions.
    the change affects (`tools/prepush.sh` rung 3)
    rung 2 for `//bench/main_processor/configuration/...` (other configs
    include `robot.toml`), and `--describe-only` on `robot_bench.toml`.
-   These are not an agent's edits (RULES.md 4).
+   These are not an agent's edits (`AGENTS.md#hard-boundaries`).
 2. **The revision.** On that commit, pushed, checked out on the Mini:
    `git status --porcelain` prints nothing (an untracked file counts as
    dirty, [`tools/workspace_status.sh`](../tools/workspace_status.sh)), and

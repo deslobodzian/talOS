@@ -1,10 +1,10 @@
 #pragma once
 
-// Shared node-contract verification helpers for C++ node tests (docs/TESTING.md
-// §7 node test matrix).
+// Shared node-contract verification helpers for C++ node tests
+// (//tools:check_node_matrix).
 //
-// Header-only and intentionally below //talOS/devices (RULES.md 2 /
-// ARCHITECTURE.md): this header includes no talOS/devices or talOS/hardware
+// Header-only and intentionally below //talOS/devices (REQ-SAFE-27):
+// this header includes no talOS/devices or talOS/hardware
 // headers. Tests that already depend on //talOS/node:testing,
 // //talOS/node:allocation_probe, //talOS/devices:testing, and
 // @googletest//:gtest_main can include it directly via

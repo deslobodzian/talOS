@@ -2,7 +2,7 @@
 
 Mirrors ``talOS/node/contract_test_suite.h`` over ``talos.testing.Sim`` and
 ``talos.testing.SimHardware`` so Python actuator node test suites can express
-the docs/TESTING.md §7 node test matrix without repeating Sim/hardware/target
+the node test matrix without repeating Sim/hardware/target
 plumbing.
 """
 

@@ -2,7 +2,7 @@
 testdata/robot.toml: configuration/robot.toml (whose subsystems/motor.toml
 robot_py.toml also launches) plus a neighbor motor that stays connected.
 
-node_test.cc carries the node test matrix (docs/TESTING.md §7) for the C++
+node_test.cc carries the node test matrix (tools/check_node_matrix.py) for the C++
 node. ParityTest runs that C++ node (motor.h, hosted through
 libbench_motor.so) and motor.py on SCENARIO through talos.parity, at the
 config's 5 ms period and at 20 ms (a Python motor owner's minimum on a

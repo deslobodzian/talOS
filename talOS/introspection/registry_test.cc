@@ -1214,5 +1214,149 @@ TEST_F(Registry, SourceExecNsAndTimerOverrunRoundTrip) {
   EXPECT_EQ(other.timer_overrun_count, 0u);
 }
 
+struct ClaimRaceState {
+  std::string path;
+  NodeRegistration* stale{nullptr};
+  std::uint64_t prev_generation{0};
+  bool saw_claiming{false};
+  bool saw_bumped_generation{false};
+  bool reader_skipped_claiming{false};
+  std::uint64_t dispatch_during_claiming{0};
+}* claim_race_state = nullptr;
+
+// REQ-OPS-34: ClaimSlot increments generation immediately after CAS-claiming
+// SlotState::CLAIMING, before writing pid/name/sources or publishing ACTIVE, so
+// concurrent owns_slot() and CopyStable() observers never treat a partially
+// claimed slot as belonging to the previous owner.
+TEST_F(Registry, ClaimSlotBumpsGenerationBeforeWritingIdentityWhileClaiming) {
+  auto stale = std::make_unique<NodeRegistration>(
+      NodeRegistration::Identity{.name = "stale_owner"}, path_);
+  stale->set_dispatch_count(17);
+  const std::size_t slot_index = stale->slot();
+
+  RegistryMapping mapping{path_};
+  NodeRecord& record = mapping.header()->nodes[slot_index];
+  const std::uint64_t prev_generation =
+      record.generation.load(std::memory_order_acquire);
+  const std::int64_t timeout_ns =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(kLivenessTimeout)
+          .count();
+  record.heartbeat_monotonic_ns.store(monotonic_now_ns() - timeout_ns - 1,
+                                      std::memory_order_relaxed);
+
+  ClaimRaceState state{
+      .path = path_, .stale = stale.get(), .prev_generation = prev_generation};
+  claim_race_state = &state;
+  const RegistryTestHooks hooks{.claiming = [](NodeRecord* rec) {
+    ClaimRaceState* s = claim_race_state;
+    s->saw_claiming = rec->state.load(std::memory_order_acquire) ==
+                      static_cast<std::uint64_t>(SlotState::CLAIMING);
+    s->saw_bumped_generation =
+        rec->generation.load(std::memory_order_acquire) > s->prev_generation;
+    // Previous owner's owns_slot() must reject mutations while CLAIMING.
+    s->stale->set_dispatch_count(999);
+    s->dispatch_during_claiming =
+        rec->dispatch_count.load(std::memory_order_relaxed);
+    auto reader = RegistryReader::open(s->path);
+    s->reader_skipped_claiming = reader.has_value() && reader->nodes().empty();
+  }};
+
+  NodeRegistration newcomer{{.name = "new_owner"}, path_, &hooks};
+  claim_race_state = nullptr;
+
+  EXPECT_EQ(newcomer.slot(), slot_index);
+  EXPECT_TRUE(state.saw_claiming);
+  EXPECT_TRUE(state.saw_bumped_generation);
+  EXPECT_EQ(state.dispatch_during_claiming, 17u);
+  EXPECT_TRUE(state.reader_skipped_claiming);
+}
+
+// REQ-OPS-34: concurrent ClaimSlot/ReleaseSlot churn and stale-owner
+// owns_slot() calls remain race-free under TSan and never hijack a live slot.
+TEST_F(Registry, ConcurrentClaimReleaseAndStaleOwnsSlotStress) {
+  PrepareRegistry(path_);
+  constexpr std::size_t kStaleOwners = 4;
+  constexpr std::size_t kWorkers = 4;
+  constexpr int kRoundsPerWorker = 40;
+  const event::Manifest manifest = sample_manifest();
+  const std::int64_t timeout_ns =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(kLivenessTimeout)
+          .count();
+
+  std::vector<std::unique_ptr<NodeRegistration>> stale_owners;
+  stale_owners.reserve(kStaleOwners);
+  {
+    RegistryMapping mapping{path_};
+    for (std::size_t i = 0; i < kStaleOwners; ++i) {
+      stale_owners.push_back(std::make_unique<NodeRegistration>(
+          NodeRegistration::Identity{.name = "stale_" + std::to_string(i)},
+          path_));
+      stale_owners.back()->publish(manifest);
+      stale_owners.back()->set_dispatch_count(11);
+      mapping.header()
+          ->nodes[stale_owners.back()->slot()]
+          .heartbeat_monotonic_ns.store(monotonic_now_ns() - timeout_ns - 1,
+                                        std::memory_order_relaxed);
+    }
+  }
+
+  std::atomic<bool> stop_stale{false};
+  std::jthread stale_hammer{[&] {
+    while (!stop_stale.load(std::memory_order_acquire)) {
+      for (const auto& owner : stale_owners) {
+        owner->begin_sample();
+        owner->heartbeat();
+        owner->set_dispatch_count(999);
+        owner->set_source(0, 999, 999, 999, 999, 999, 999);
+        owner->set_outputs_held(true);
+        owner->end_sample();
+      }
+      std::this_thread::yield();
+    }
+  }};
+
+  std::vector<std::jthread> workers;
+  workers.reserve(kWorkers);
+  for (std::size_t w = 0; w < kWorkers; ++w) {
+    workers.emplace_back([&, w] {
+      for (int r = 0; r < kRoundsPerWorker; ++r) {
+        NodeRegistration reg{
+            {.name = "worker_" + std::to_string(w) + "_" + std::to_string(r)},
+            path_};
+        reg.publish(manifest);
+        reg.begin_sample();
+        reg.set_dispatch_count(42);
+        reg.end_sample();
+        reg.activate();
+      }
+    });
+  }
+  workers.clear();
+
+  // Keep live registrations on all slots and confirm stale owners cannot
+  // mutate.
+  std::vector<std::unique_ptr<NodeRegistration>> live;
+  live.reserve(kStaleOwners);
+  for (std::size_t i = 0; i < kStaleOwners; ++i) {
+    live.push_back(std::make_unique<NodeRegistration>(
+        NodeRegistration::Identity{.name = "live_" + std::to_string(i)},
+        path_));
+    live.back()->publish(manifest);
+    live.back()->set_dispatch_count(42);
+  }
+  stop_stale.store(true, std::memory_order_release);
+  stale_hammer.join();
+  stale_owners.clear();
+
+  auto reader = RegistryReader::open(path_);
+  ASSERT_TRUE(reader.has_value());
+  const auto nodes = reader->nodes();
+  ASSERT_EQ(nodes.size(), kStaleOwners);
+  for (const auto& node : nodes) {
+    EXPECT_EQ(node.dispatch_count, 42u);
+    EXPECT_FALSE(node.outputs_held());
+  }
+}
+
 }  // namespace
 }  // namespace talos::introspect

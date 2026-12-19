@@ -52,6 +52,7 @@ SCP_RETRY_SLEEP_S="${SCP_RETRY_SLEEP_S:-5}"
 STATE_FILE=""
 RUN_LABEL="${GITHUB_RUN_ID:-local}"
 EXTRA_ENVS=()
+EXTRA_REPOS=()
 
 usage() {
   cat <<'EOF'
@@ -72,6 +73,7 @@ usage: gcp-spot-run.sh --project ID --vm-name NAME --script FILE [options]
   --cache-upload true|false     Upload local Bazel cache results (default: false)
   --include-submodules          Also bundle initialized git submodules recursively (e.g. a dependent robot repository's talos/, vision/)
   --env KEY=VALUE               Export KEY=VALUE to the remote script (repeatable)
+  --extra-repo NAME=DIR         Also bundle git repo DIR (and its initialized submodules) to ~/extra-repos/NAME (repeatable)
   --artifact-remote-dir DIR     Remote directory to tar & download on failure
   --artifact-local-dir DIR      Local directory to unpack downloaded artifacts into
   --fetch-artifacts-always      Download artifacts even when the remote script succeeds
@@ -98,6 +100,7 @@ while [ "$#" -gt 0 ]; do
     --cache-upload) CACHE_UPLOAD="$2"; shift 2 ;;
     --include-submodules) INCLUDE_SUBMODULES="true"; shift ;;
     --env) EXTRA_ENVS+=("$2"); shift 2 ;;
+    --extra-repo) EXTRA_REPOS+=("$2"); shift 2 ;;
     --script) JOB_SCRIPT="$2"; shift 2 ;;
     --artifact-remote-dir) ARTIFACT_REMOTE_DIR="$2"; shift 2 ;;
     --artifact-local-dir) ARTIFACT_LOCAL_DIR="$2"; shift 2 ;;
@@ -198,28 +201,56 @@ SUBMODULE_MANIFEST="$WORK_TMP/payload/submodules.txt"
 : > "$SUBMODULE_MANIFEST"
 idx=0
 pack_submodules() {
-  local base_dir="$1"
-  local rel_prefix="$2"
+  local root_dir="$1"
+  local base_dir="$2"
+  local rel_prefix="$3"
+  local out_prefix="$4"
+  local manifest="$5"
   local entry sub_rel
   [ -f "$base_dir/.gitmodules" ] || return 0
   while IFS= read -r -d '' entry; do
     sub_rel="${entry#*$'\n'}"
     [ -n "$sub_rel" ] || continue
     local full_rel="${rel_prefix:+${rel_prefix}/}${sub_rel}"
-    local sub_dir="$REPO_DIR/$full_rel"
+    local sub_dir="$root_dir/$full_rel"
     if [ -d "$sub_dir/.git" ] || [ -f "$sub_dir/.git" ]; then
       local sub_sha sub_mode
       sub_sha="$(git -C "$sub_dir" rev-parse HEAD)"
-      sub_mode="$(pack_git_repo "$sub_dir" "$WORK_TMP/payload/sub_${idx}")"
-      printf '%s\0%s\0%s\0sub_%d\0' "$full_rel" "$sub_sha" "$sub_mode" "$idx" >> "$SUBMODULE_MANIFEST"
+      sub_mode="$(pack_git_repo "$sub_dir" "$WORK_TMP/payload/${out_prefix}_${idx}")"
+      printf '%s\0%s\0%s\0%s_%d\0' "$full_rel" "$sub_sha" "$sub_mode" "$out_prefix" "$idx" >> "$manifest"
       idx=$((idx + 1))
-      pack_submodules "$sub_dir" "$full_rel"
+      pack_submodules "$root_dir" "$sub_dir" "$full_rel" "$out_prefix" "$manifest"
     fi
   done < <(git -C "$base_dir" config --file .gitmodules --null --get-regexp '^submodule\..*\.path$' || true)
 }
 if [ "$INCLUDE_SUBMODULES" = "true" ]; then
-  pack_submodules "$REPO_DIR" ""
+  pack_submodules "$REPO_DIR" "$REPO_DIR" "" "sub" "$SUBMODULE_MANIFEST"
 fi
+
+EXTRA_REPOS_MANIFEST="$WORK_TMP/payload/extra_repos.txt"
+: > "$EXTRA_REPOS_MANIFEST"
+SEEN_EXTRA_REPOS=""
+extra_idx=0
+for spec in "${EXTRA_REPOS[@]+"${EXTRA_REPOS[@]}"}"; do
+  [[ "$spec" == *=* ]] || die "--extra-repo must be NAME=DIR: $spec"
+  extra_name="${spec%%=*}"
+  extra_dir="${spec#*=}"
+  [[ "$extra_name" =~ ^[A-Za-z0-9._-]+$ ]] && [ "$extra_name" != "." ] && [ "$extra_name" != ".." ] \
+    || die "invalid --extra-repo name: '$extra_name'"
+  case " $SEEN_EXTRA_REPOS " in
+    *" $extra_name "*) die "duplicate --extra-repo name: '$extra_name'" ;;
+  esac
+  SEEN_EXTRA_REPOS="$SEEN_EXTRA_REPOS $extra_name"
+  [ -d "$extra_dir" ] || die "--extra-repo directory does not exist: $extra_dir"
+  git -C "$extra_dir" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+    || die "--extra-repo is not a git repository: $extra_dir"
+  extra_sha="$(git -C "$extra_dir" rev-parse HEAD)"
+  extra_mode="$(pack_git_repo "$extra_dir" "$WORK_TMP/payload/extra_${extra_idx}")"
+  printf '%s\0%s\0%s\0extra_%d\0' "$extra_name" "$extra_sha" "$extra_mode" "$extra_idx" >> "$EXTRA_REPOS_MANIFEST"
+  : > "$WORK_TMP/payload/extra_${extra_idx}_submodules.txt"
+  pack_submodules "$extra_dir" "$extra_dir" "" "extra_${extra_idx}_sub" "$WORK_TMP/payload/extra_${extra_idx}_submodules.txt"
+  extra_idx=$((extra_idx + 1))
+done
 
 cp "$JOB_SCRIPT" "$WORK_TMP/payload/job.sh"
 chmod +x "$WORK_TMP/payload/job.sh"
@@ -430,6 +461,28 @@ if [ -s ~/ci-payload/submodules.txt ]; then
     rm -rf -- "$sub_path"
     unpack_git_repo "$sub_path" "$sub_sha" "$sub_mode" "$HOME/ci-payload/$sub_name"
   done < ~/ci-payload/submodules.txt
+fi
+if [ -s ~/ci-payload/extra_repos.txt ]; then
+  rm -rf ~/extra-repos
+  mkdir -p ~/extra-repos
+  while IFS= read -r -d '' extra_name \
+     && IFS= read -r -d '' extra_sha \
+     && IFS= read -r -d '' extra_mode \
+     && IFS= read -r -d '' extra_prefix; do
+    [ -n "$extra_name" ] || continue
+    extra_dst="$HOME/extra-repos/$extra_name"
+    unpack_git_repo "$extra_dst" "$extra_sha" "$extra_mode" "$HOME/ci-payload/$extra_prefix"
+    if [ -s "$HOME/ci-payload/${extra_prefix}_submodules.txt" ]; then
+      while IFS= read -r -d '' sub_path \
+         && IFS= read -r -d '' sub_sha \
+         && IFS= read -r -d '' sub_mode \
+         && IFS= read -r -d '' sub_name; do
+        [ -n "$sub_path" ] || continue
+        rm -rf -- "$extra_dst/$sub_path"
+        unpack_git_repo "$extra_dst/$sub_path" "$sub_sha" "$sub_mode" "$HOME/ci-payload/$sub_name"
+      done < "$HOME/ci-payload/${extra_prefix}_submodules.txt"
+    fi
+  done < ~/ci-payload/extra_repos.txt
 fi
 rm -f ~/ci-payload/*.bundle ~/ci-payload/*.shallow.tar
 

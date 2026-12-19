@@ -48,7 +48,7 @@ using test_support::SubTeleop;
 using test_support::TeleopToml;
 namespace ds = talos::driver_station;
 
-// The node test matrix for a producer, docs/TESTING.md §7: the case names are
+// The node test matrix for a producer (REQ-CONTRACT-24): the case names are
 // the matrix's, which //tools:check_node_matrix looks for. The producer cases
 // assert the lane's own envelope (active, released) besides what a consumer's
 // Target accepts, since a consumer rejects a disabled or stale lane whatever
@@ -878,6 +878,54 @@ TEST(TeleopNode, OverflowingAxisUpdatesToggleEdgesAndClearsLatchedToggle) {
     EXPECT_TRUE(mechanism.seen->flag());
     expect_lane_active(1);
   }
+}
+
+// REQ-RT-20, REQ-SAFE-31: Armed-idle teleop ticks do not flood lane_release
+// envelopes at 200 Hz, while commanding -> idle still emits one release
+// envelope immediately.
+TEST(TeleopNode, ArmedIdleDoesNotFloodLaneReleaseEnvelopes) {
+  Sim sim = MakeSim(RollerToml());
+  auto& roller = sim.add<ConsumerNode<control::VelocityTarget>>("roller");
+  sim.add<Teleop>("teleop");
+  SimHardware hw{sim};
+  hw.enable();
+  Push(hw, sim, DsPacket(kTeleopEnabled, MakeStick()));
+
+  constexpr std::size_t kEnvelopeBytes =
+      sizeof(talos::TargetEnvelope<control::VelocityTarget>);
+  const auto envelope_count = [&] {
+    return talos::detail::SimAccess::message_count(sim, "/roller/target/teleop",
+                                                   kEnvelopeBytes);
+  };
+
+  // Armed-idle over 20 ticks (10 x 40 ms at 50 Hz = 20 ticks, keeping DS fresh
+  // well below command_timeout_us = 100 ms) emits zero extra releases.
+  const std::uint64_t after_arm = envelope_count();
+  for (int i = 0; i < 10; ++i) {
+    Push(hw, sim, DsPacket(kTeleopEnabled, MakeStick()), 40ms);
+  }
+  EXPECT_EQ(envelope_count(), after_arm);
+  EXPECT_FALSE(roller.seen.has_value());
+
+  // Commanding -> idle transitions emit one release envelope immediately, then
+  // stay quiet across another 20 armed-idle ticks.
+  Push(hw, sim, DsPacket(kTeleopEnabled, MakeStick(0, 0, 0, 1)));
+  ASSERT_TRUE(roller.seen.has_value());
+  ASSERT_TRUE(RollerLane(sim).has_value());
+  EXPECT_EQ(RollerLane(sim)->active, 1);
+  const std::uint64_t after_command = envelope_count();
+  EXPECT_GT(after_command, after_arm);
+
+  Push(hw, sim, DsPacket(kTeleopEnabled, MakeStick(0, 0, 0, 0)));
+  EXPECT_FALSE(roller.seen.has_value());
+  EXPECT_EQ(RollerLane(sim)->active, 0);
+  const std::uint64_t after_release = envelope_count();
+  EXPECT_GE(after_release, after_command + 1);
+
+  for (int i = 0; i < 10; ++i) {
+    Push(hw, sim, DsPacket(kTeleopEnabled, MakeStick()), 40ms);
+  }
+  EXPECT_EQ(envelope_count(), after_release);
 }
 
 }  // namespace

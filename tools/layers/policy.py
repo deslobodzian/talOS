@@ -1,7 +1,7 @@
 """Layer definitions, policy tables, shared dataclasses, and package mapping.
 
 Holds the ARCHITECTURE.md layer tables (REQ-CONTRACT-15, REQ-CONTRACT-16),
-RULES.md 1/2/8 forbidden headers/symbols/targets (REQ-SAFE-27, REQ-SAFE-42),
+AGENTS.md forbidden headers/symbols/targets (REQ-SAFE-27, REQ-SAFE-42),
 shared `Set`/`Check`/`SourceViolation` dataclasses, file/path/symlink helpers,
 git tracked-file discovery, and `run_layer_mapping_checks`.
 """
@@ -87,7 +87,7 @@ NODE_ROOTS = ("bench", "examples", "frc", "tools/scaffold_testdata")
 NODE_GENERATORS = ("talos_cc_node", "talos_py_node", "talos_cc_shared_node")
 
 # Where non-testonly C++ nodes and node libraries outside talOS/ live for the
-# RULES.md 2 direct-dependency check.
+# Layer isolation direct-dependency check (AGENTS.md).
 CC_NODE_DEP_ROOTS = ("bench", "examples", "frc", "tools/scaffold_testdata")
 CC_NODE_GENERATORS = ("talos_cc_node", "talos_cc_shared_node")
 
@@ -167,7 +167,7 @@ FORBIDDEN_NODE_DEPS = (
 FORBIDDEN_NODE_DEPS_EXCLUDE = ("talOS/node:node",)
 
 # Targets that must never be //visibility:public and must not be visible to
-# robot/example/bench node packages (structural RULES.md 2 enforcement).
+# robot/example/bench node packages (structural layer isolation enforcement).
 RESTRICTED_INTERNAL_TARGETS = (
     "talOS/node:access",
     "talOS/node:access_hdr",
@@ -236,7 +236,7 @@ SHARED_GENERATORS = ("talos_messages", "talos_cc_shared_node")
 # (from, to) -> reason. Must remain empty; any stale entry fails the check.
 ALLOWLIST = {}
 
-# C++ source bypass scan (RULES.md 2, REQ-SAFE-27).
+# C++ source bypass scan (AGENTS.md, REQ-SAFE-27).
 # Every tracked C++ file under SCANNED_SOURCE_ROOTS is scanned (regardless of
 # what macros its BUILD uses), as is any file outside EXCLUDED_SOURCE_PREFIXES
 # (e.g. a standalone robot repository at the workspace root or a `<robot>/` dir).
@@ -399,7 +399,7 @@ FORBIDDEN_SYMBOLS = (
     ("HardwareAccess", re.compile(r"\bHardwareAccess\b")),
     ("note_live_target", re.compile(r"\bnote_live_target\b")),
 )
-# RULES.md 1 & RULES.md 8 symbols enforced on non-test, non-CLI robot C++
+# Safety & commissioning symbols enforced on non-test, non-CLI robot C++
 # sources (tests/fixtures may call AllowUntargetedOutputs and inspect
 # TargetEnvelope; NON_NODE_CLI_FILES entries such as send_target.cc may
 # assemble TargetEnvelope directly).
@@ -409,14 +409,14 @@ ROBOT_SAFETY_CPP_SYMBOLS = (
      "forbidden-untargeted-outputs",
      "references `AllowUntargetedOutputs` (robot nodes must gate outputs on a "
      "live `talos::Target` instead of calling `AllowUntargetedOutputs`)",
-     "RULES.md 1 / REQ-SAFE-42"),
+     "AGENTS.md / REQ-SAFE-42"),
     ("TargetEnvelope",
      re.compile(r"\bTargetEnvelope\b"),
      "forbidden-target-envelope",
      "references `TargetEnvelope` (target lanes must be read through "
      "`talos::Target` and written through `talos::TargetLane`, never raw "
      "`TargetEnvelope`)",
-     "RULES.md 8"),
+     "AGENTS.md#hard-boundaries"),
 )
 
 # Standalone non-node CLI binaries sitting beside a node package (not linked
@@ -460,19 +460,19 @@ ROBOT_SAFETY_PYTHON_NAMES = {
     "allow_untargeted_outputs": (
         "uses `allow_untargeted_outputs` (robot nodes must gate outputs on a "
         "live `talos.Target` instead of calling `allow_untargeted_outputs`)",
-        "RULES.md 1 / REQ-SAFE-42",
+        "AGENTS.md / REQ-SAFE-42",
     ),
     "TargetEnvelope": (
         "uses `TargetEnvelope` (target lanes must be read through "
         "`talos.Target` and written through `talos.TargetLane`, never raw "
         "`TargetEnvelope`)",
-        "RULES.md 8",
+        "AGENTS.md#hard-boundaries",
     ),
     "_target_envelope": (
         "uses `_target_envelope` (target lanes must be read through "
         "`talos.Target` and written through `talos.TargetLane`, never raw "
         "target envelopes)",
-        "RULES.md 8",
+        "AGENTS.md#hard-boundaries",
     ),
 }
 ROBOT_SAFETY_FORMAT_FIELD_RE = re.compile(
@@ -689,20 +689,20 @@ def run_layer_mapping_checks(files, out=sys.stdout):
                 failures += 1
                 print(f"VIOLATION {path}: unmapped root talOS/ package is not "
                       f"assigned to a layer in tools/check_layers.py "
-                      f"(RULES.md 5 / REQ-CONTRACT-16)", file=out)
+                      f"(AGENTS.md / REQ-CONTRACT-16)", file=out)
                 continue
             talos_pkg = f"talOS/{parts[1]}"
             if talos_pkg not in KNOWN_TALOS_PACKAGES:
                 failures += 1
                 print(f"VIOLATION {path}: unmapped talOS package "
                       f"`{talos_pkg}` is not assigned to a layer in "
-                      f"tools/check_layers.py (RULES.md 5 / REQ-CONTRACT-16)",
+                      f"tools/check_layers.py (AGENTS.md / REQ-CONTRACT-16)",
                       file=out)
         elif has_talos_tree and root not in known_roots:
             failures += 1
             print(f"VIOLATION {path}: unmapped top-level Bazel root `{root}/` "
                   f"is not covered by OUTSIDE_TALOS in tools/check_layers.py "
-                  f"and holds no {ROBOT_CONFIG} (RULES.md 5 / "
+                  f"and holds no {ROBOT_CONFIG} (AGENTS.md / "
                   f"REQ-CONTRACT-16)", file=out)
     if not failures:
         print(f"Layer package mapping check passed ({checked} BUILD file(s))",

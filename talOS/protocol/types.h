@@ -6,7 +6,7 @@ namespace talos::protocol {
 
 // Bumped by any change to a payload codec's bytes or to what it accepts,
 // even one that keeps every length: recorded sessions are decoded only under
-// the version they were recorded with (docs/DATA_FLOW.md#protocol-version).
+// the version they were recorded with (REQ-CONTRACT-03).
 constexpr uint16_t kProtocolVersion = 15;
 static_assert(
     kProtocolVersion == 15,

@@ -206,7 +206,7 @@ def lint(files, read, allowlist_text, out=sys.stdout, base=None):
                            for label, rule_lane in graph.reach(path)[0])
             print(f"{ALLOWLIST}: `{path} {kind}` names no lane; a test's "
                   f"reason starts with its lane ({', '.join(LANES)}), the "
-                  f"one its target's tags put it in (docs/TESTING.md §9), "
+                  f"one its target's tags put it in (REQ-DEV-25), "
                   f"or the build that runs it outside Bazel "
                   f"({', '.join(OUTSIDE_BAZEL)})" +
                   (f": {', '.join(rules)}" if rules else ""), file=out)
@@ -229,14 +229,13 @@ def lint(files, read, allowlist_text, out=sys.stdout, base=None):
                       f"or list it in {ALLOWLIST} with its reason.",
                       file=out)
             elif kind in ("io", "lock"):
-                print(f"{path}:{where}: {kind} (RULES.md 3; METHODOLOGY.md §10;"
-                      f" REQ-RT-06, REQ-RT-17). Node code must not do blocking"
+                print(f"{path}:{where}: {kind} (REQ-RT-06, REQ-RT-17). Node code must not do blocking"
                       f" I/O, locks, logging, or print; move it out of node"
                       f" code or list non-update() uses in {ALLOWLIST} with a"
                       f" count and reason.", file=out)
             else:
-                print(f"{path}:{where}: {kind} (docs/TESTING.md §6.1, §8.1; "
-                      f"METHODOLOGY.md §9). Wait on an event, take the clock "
+                print(f"{path}:{where}: {kind} (REQ-RT-17, REQ-DEV-25). "
+                      f"Wait on an event, take the clock "
                       f"as a parameter, or list it in {ALLOWLIST} with its "
                       f"reason.", file=out)
             continue
@@ -245,15 +244,15 @@ def lint(files, read, allowlist_text, out=sys.stdout, base=None):
             failures += 1
             if kind in ("io", "lock"):
                 print(f"{path}:{where}: {len(lines)} {kind} hits, {count} "
-                      f"allowed by {ALLOWLIST} (RULES.md 3; METHODOLOGY.md "
-                      f"§10).", file=out)
+                      f"allowed by {ALLOWLIST} (REQ-RT-06, REQ-RT-17).",
+                      file=out)
             elif kind == "random":
                 print(f"{path}:{where}: {len(lines)} {kind} hits, {count} "
-                      f"allowed by {ALLOWLIST} (METHODOLOGY.md §9; REQ-RT-17).",
+                      f"allowed by {ALLOWLIST} (REQ-RT-17).",
                       file=out)
             else:
                 print(f"{path}:{where}: {len(lines)} {kind} hits, {count} "
-                      f"allowed by {ALLOWLIST} (docs/TESTING.md §6.1, §8.1). "
+                      f"allowed by {ALLOWLIST} (REQ-DEV-25). "
                       f"Wait on an event or take the clock as a parameter.",
                       file=out)
         elif count is not None and len(lines) < count:

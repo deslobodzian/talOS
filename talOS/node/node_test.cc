@@ -365,10 +365,11 @@ state = 42
   EXPECT_THROW(sim.add<RelativeWrist>("wrist"), std::invalid_argument);
 }
 
-// RULES.md 2: a hardware request leaves only through the devices layer's
-// flush, which gates it on robot_enabled and update() and applies the motor
-// limits. A node publishing its own /hw/request with a plain publisher, typed
-// or bytes, spelled out or reached by remap, is refused at construction, which
+// Devices-layer isolation: a hardware request leaves only through the devices
+// layer's flush, which gates it on robot_enabled and update() and applies the
+// motor limits. A node publishing its own /hw/request with a plain publisher,
+// typed or bytes, spelled out or reached by remap, is refused at construction,
+// which
 // --allow-graph-errors cannot override; the C ABI (Python) shares this path.
 struct PlainRequest {
   explicit PlainRequest(Node& n)

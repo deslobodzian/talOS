@@ -432,7 +432,7 @@ py_library(
 )
 
 # bazel run //tools:check_node_matrix -- [--baseline FILE] [PATH...]
-# Reports each node test's docs/TESTING.md §7 matrix cases: present, may
+# Reports each node test's matrix cases (tools/check_node_matrix.py): present, may
 # skip (case 12), n/a with its reason, covered by a parity run, or missing
 # (exit 1). CI (the lint job) runs it with
 # --baseline check_node_matrix_baseline.txt, the missing cases that may only
@@ -524,7 +524,7 @@ py_library(
 # python3 tools/check_layers.py (CI: the Linux job, after the build) and
 # python3 tools/check_layers.py --source-only (tools/source_lints.sh)
 # Checks the Bazel graph against ARCHITECTURE.md's layers with bazel query,
-# and scans C++ node sources outside talOS/ for RULES.md 2 bypasses.
+# and scans C++ node sources outside talOS/ for REQ-SAFE-27 bypasses.
 py_binary(
     name = "check_layers",
     srcs = ["check_layers.py"],
@@ -735,7 +735,7 @@ py_library(
 )
 
 # python3 tools/check_testing_rules.py (CI: the lint job)
-# Enforces docs/TESTING.md §6.7 (perf targets depend unconditionally on
+# Enforces host-qualification rules (perf targets depend unconditionally on
 # //talOS/process:host_qualification, use StallMeter, and record
 # host_unqualified/[HOST_UNQUALIFIED]), §8.2 (e2e/soak targets and
 # talos_sim_test preserve failure artifacts under TEST_UNDECLARED_OUTPUTS_DIR)
@@ -965,7 +965,7 @@ py_test(
 )
 
 # bazel run //tools:data_flow_sizes
-# Prints the sizes docs/DATA_FLOW.md states (frames, payloads, device caps,
+# Prints the pinned sizes (frames, payloads, device caps,
 # shared-memory slots, log records, telemetry budgets) as `name value`, from
 # the headers that define and assert them.
 cc_binary(
@@ -1022,7 +1022,7 @@ py_library(
 )
 
 # python3 tools/check_commissioning.py --base <rev> (CI: the lint job)
-# RULES.md 4: no commit since the merge base sets `commissioned = true` or
+# AGENTS.md#hard-boundaries (REQ-DEV-33): no commit since the merge base sets `commissioned = true` or
 # changes a CAN id in a robot or bench config without the person's
 # `Commissioned-By: <name>` trailer.
 # A robot repository runs the same check on its own history with
@@ -1082,7 +1082,7 @@ py_test(
 )
 
 # tools/prepush.sh [--ref C] [--keep] [--full] [--skip-gradle] [--skip-studio]
-# (docs/DEVELOPMENT.md §5 rung 3) RULES.md 11's pre-push checks on a clean,
+# AGENTS.md pre-push checks on a clean,
 # read-only worktree of the commit; tools/make_sources_read_only.py is CI's
 # read-only step, and tools/check_host_includes.py runs after the build. The
 # test runs it with a stub bazel against a throwaway repository.
@@ -1397,7 +1397,14 @@ py_test(
     ],
     data = [
         "prepush.sh",
+        "setup.sh",
+        "//:.github/actions/gcp-spot-run/action.yml",
+        "//:.github/workflows/ci-cd.yml",
+        "//:.github/workflows/code-proofs.yaml",
         "//:.github/workflows/continuous-integration.yaml",
+        "//:.github/workflows/nightly.yaml",
+        "//:.github/workflows/retry-unacquired.yaml",
+        "//:.github/workflows/soak.yaml",
     ],
     legacy_create_init = False,
     main = "ci_changes_test.py",

@@ -1,5 +1,5 @@
 // The State, Command and config encodings, pinned to the protocol version
-// they are spoken under (docs/DATA_FLOW.md, "UDP frame and payload sizes").
+// they are spoken under (tools/data_flow_sizes_test.cc, REQ-DEV-35).
 // Recorded sessions keep these bytes and are decoded by later builds' codecs
 // only under the version their manifest records (REQ-OPS-51), so an encoding
 // change that keeps every length, made without bumping kProtocolVersion,
@@ -313,7 +313,7 @@ Config FullConfig() {
 }
 
 // Guards: the State and Command bytes of protocol kGoldenVersion. A failure
-// here is a wire change: bump kProtocolVersion (docs/DATA_FLOW.md) and
+// here is a wire change: bump kProtocolVersion (talOS/protocol/types.h) and
 // regenerate the constants above from the values this prints.
 // REQ-OPS-51, REQ-SAFE-43
 TEST(WireGolden, StateAndCommandBytesBelongToTheirProtocolVersion) {
@@ -340,7 +340,7 @@ TEST(WireGolden, StateAndCommandBytesBelongToTheirProtocolVersion) {
 
 // Guards: the config bytes of protocol kGoldenVersion, which the bridge
 // pushes and the RoboRIO saves. A failure here is a wire change: bump
-// kProtocolVersion (docs/DATA_FLOW.md) and regenerate the constants above.
+// kProtocolVersion (talOS/protocol/types.h) and regenerate the constants above.
 // REQ-OPS-51, REQ-CONTRACT-39, REQ-SAFE-43
 TEST(WireGolden, ConfigBytesBelongToTheirProtocolVersion) {
   ASSERT_EQ(protocol::kProtocolVersion, kGoldenVersion);
@@ -353,9 +353,8 @@ TEST(WireGolden, ConfigBytesBelongToTheirProtocolVersion) {
 }
 
 // Guards: the ConfigAck bytes of protocol kGoldenVersion. A failure here is a
-// wire change: bump kProtocolVersion (docs/DATA_FLOW.md) and regenerate the
-// constants above.
-// REQ-OPS-51, REQ-CONTRACT-02
+// wire change: bump kProtocolVersion (talOS/protocol/types.h) and regenerate
+// the constants above. REQ-OPS-51, REQ-CONTRACT-02
 TEST(WireGolden, ConfigAckBytesBelongToTheirProtocolVersion) {
   ASSERT_EQ(protocol::kProtocolVersion, kGoldenVersion);
   ConfigAckPayload ack{};

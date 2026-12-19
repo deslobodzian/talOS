@@ -10,11 +10,9 @@ C++ and Python bindings (whose runtime is talOS/python/requirements.txt's
 `flatbuffers`, resolved in studio/pnpm-lock.yaml. FlatBuffers ships
 generated code and runtime as one version.
 
-The npm runtime is not yet aligned: STUDIO_RUNTIME_BASELINE records the
-known pair, so the test fails when either side moves without the other.
-Align them (studio/: `pnpm add flatbuffers@<flatc version>`, then `pnpm
-generate`, `pnpm test`, `pnpm build`) and empty the baseline in the same
-change; once they match, a non-empty baseline fails too.
+The C++, Python, and Studio npm runtimes all match `flatc` (25.9.23).
+`STUDIO_RUNTIME_BASELINE` stays empty so any future version skew fails
+immediately.
 """
 
 import json
@@ -23,9 +21,8 @@ import re
 import subprocess
 import unittest
 
-# (flatc version, npm flatbuffers version) known to differ. Empty it once
-# they match.
-STUDIO_RUNTIME_BASELINE = ("25.12.19", "23.5.26")
+# Empty once flatc, Python, and Studio npm runtimes match.
+STUDIO_RUNTIME_BASELINE = ()
 
 
 def _read(env_name):

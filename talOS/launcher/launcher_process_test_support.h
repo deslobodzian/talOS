@@ -22,7 +22,7 @@
 namespace talos::launcher::testing {
 
 // A wait for an event gives up after this, and a session that ends on an
-// event sets it as its duration: it only bounds a hang (docs/TESTING.md §6.3).
+// event sets it as its duration: it only bounds a hang.
 inline constexpr std::chrono::seconds kHang{20};
 inline constexpr std::uint64_t kDefaultTestSessionId = 0x0123456789ABCDEFULL;
 inline constexpr std::string_view kSimGatewayKey =

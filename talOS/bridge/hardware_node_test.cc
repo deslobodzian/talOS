@@ -1,5 +1,5 @@
 // HardwareNode against a fake gateway on loopback UDP, ticked on synthetic
-// time: the integration tier (docs/TESTING.md §2). The request trust rules
+// time (integration tier). The request trust rules
 // are tested without a socket in trust_test.cc, through the frame handler
 // this file's datagrams reach (HardwareNode::HandleGatewayFrame); here
 // logging/replay, --sim enforcement, status, protocol logging, clock-probe
@@ -557,7 +557,7 @@ TEST(HardwareNodeTest, ConfiguredDropsOnGatewayRebootUntilAcknowledged) {
   protocol::RuntimeUdpPeer& gateway = link.gateway;
   const uint64_t config_id = NodeConfigId(cfg);
   // Only Tick reads the socket, so the ack crosses real loopback; WaitFor's
-  // 10 s deadline bounds a hang only (docs/TESTING.md §6).
+  // 10 s deadline bounds a hang only.
   const auto acknowledge = [&](uint64_t now_us) {
     return SendConfigAckFrame(gateway, config_id, now_us, ConfigAckStatus::kOk,
                               0) &&

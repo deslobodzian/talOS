@@ -31,13 +31,16 @@ PRNG_SEED = 0x54414C4F53
 
 CPP_HARNESS_SOURCE = r"""
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
 
+#include "controller_processor/rio/src/main/include/VoltageDutyCap.h"
 #include "talOS/hardware/gateway_health.h"
 #include "talOS/protocol/frame.h"
 
@@ -79,6 +82,50 @@ std::string ToHex(const uint8_t* data, std::size_t size) {
     out.push_back(kHex[data[i] & 0x0F]);
   }
   return out;
+}
+
+std::string HandleVoltageDutyCap(std::istringstream& iss) {
+  int max_finite = 0;
+  long long max_mv = 0;
+  int bat_valid = 0;
+  int bat_finite = 0;
+  long long bat_mv = 0;
+  if (!(iss >> max_finite >> max_mv >> bat_valid >> bat_finite >> bat_mv) ||
+      (max_finite != 0 && max_finite != 1) ||
+      (bat_valid != 0 && bat_valid != 1) ||
+      (bat_finite != 0 && bat_finite != 1)) {
+    return "PARSE_ERROR";
+  }
+  const double max_v = static_cast<double>(max_mv) / 1000.0;
+  const double bat_v =
+      bat_valid ? (static_cast<double>(bat_mv) / 1000.0) : 0.0;
+  if (max_finite == 0) {
+    for (const double bad : {std::numeric_limits<double>::quiet_NaN(),
+                             std::numeric_limits<double>::infinity(),
+                             -std::numeric_limits<double>::infinity()}) {
+      if (talos::rio::VoltageDutyCap(bad, bat_v) != 0.0) {
+        return "ERR non_finite_max_voltage";
+      }
+    }
+    return "OK 0";
+  }
+  if (bat_finite == 0) {
+    for (const double bad : {std::numeric_limits<double>::quiet_NaN(),
+                             std::numeric_limits<double>::infinity(),
+                             -std::numeric_limits<double>::infinity()}) {
+      if (talos::rio::VoltageDutyCap(max_v, bad) != 0.0) {
+        return "ERR non_finite_battery";
+      }
+    }
+    return "OK 0";
+  }
+  const double cap = talos::rio::VoltageDutyCap(max_v, bat_v);
+  if (!std::isfinite(cap) || cap < 0.0 || cap > 1.0) {
+    return "ERR out_of_bounds";
+  }
+  const long long permille =
+      static_cast<long long>(std::floor(cap * 1000.0 + 1e-9));
+  return "OK " + std::to_string(permille);
 }
 
 }  // namespace
@@ -196,6 +243,8 @@ int main() {
         std::cout << "OK " << written << " " << ToHex(out.data(), written)
                   << "\n";
       }
+    } else if (cmd == "VOLTAGE_DUTY_CAP") {
+      std::cout << HandleVoltageDutyCap(iss) << "\n";
     } else {
       std::cout << "PARSE_ERROR\n";
     }
@@ -514,6 +563,55 @@ def build_test_vectors() -> list[tuple[str, str]]:
         add(
             f"rand_health_decode_{i}",
             f"DECODE_HEALTH {to_hex(pack_health_raw(fields))}",
+        )
+
+    # 13. VoltageDutyCap boundary, non-finite, invalid-battery, and seeded random vectors
+    voltage_boundary_cases = [
+        # Non-finite maxVoltage (tested with NaN, +Inf, -Inf on C++ side)
+        (0, 6000, 1, 1, 12000),
+        (0, 0, 0, 1, 0),
+        (0, 6000, 1, 0, 12000),
+        # Non-finite battery
+        (1, 6000, 1, 0, 12000),
+        (1, 6000, 0, 0, 12000),
+        # Invalid battery flag
+        (1, 6000, 0, 1, 12000),
+        (1, 12000, 0, 1, 12000),
+        # Battery <= kMinValidBatteryMv (1000 mV)
+        (1, 6000, 1, 1, -5000),
+        (1, 6000, 1, 1, 0),
+        (1, 6000, 1, 1, 999),
+        (1, 6000, 1, 1, 1000),
+        # Just above 1.0 V (1001 mV)
+        (1, 0, 1, 1, 1001),
+        (1, 500, 1, 1, 1001),
+        (1, 1001, 1, 1, 1001),
+        (1, 6000, 1, 1, 1001),
+        # Negative, zero, fractional, equal, and > battery max_voltage
+        (1, -2000, 1, 1, 12000),
+        (1, 0, 1, 1, 12000),
+        (1, 1400, 1, 1, 7000),
+        (1, 3000, 1, 1, 7000),
+        (1, 6000, 1, 1, 12000),
+        (1, 12000, 1, 1, 12000),
+        (1, 16000, 1, 1, 12000),
+    ]
+    for idx, (max_fin, max_mv, bat_valid, bat_fin, bat_mv) in enumerate(
+        voltage_boundary_cases
+    ):
+        add(
+            f"voltage_duty_cap_boundary_{idx}",
+            f"VOLTAGE_DUTY_CAP {max_fin} {max_mv} {bat_valid} {bat_fin} {bat_mv}",
+        )
+    for i in range(60):
+        max_fin = 0 if i % 15 == 0 else 1
+        bat_valid = 0 if i % 11 == 0 else 1
+        bat_fin = 0 if i % 13 == 0 else 1
+        max_mv = rng.randint(-3000, 18000)
+        bat_mv = rng.choice([0, 999, 1000, 1001, rng.randint(500, 16000)])
+        add(
+            f"rand_voltage_duty_cap_{i}",
+            f"VOLTAGE_DUTY_CAP {max_fin} {max_mv} {bat_valid} {bat_fin} {bat_mv}",
         )
 
     return vectors

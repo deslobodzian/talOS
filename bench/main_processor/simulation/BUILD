@@ -105,12 +105,6 @@ talos_graph_test(
     config = "testdata/robot_soak.toml",
     data = SOAK_CONFIG_FILES,
     nodes = SOAK_NODES,
-    # Launches Python nodes (gyro, python_motor); ctypes cannot load sanitizer
-    # runtimes in Python.
-    tags = [
-        "no_asan",
-        "no_tsan",
-    ],
 )
 
 # Minutes of the bench's simulated soak graph, testdata/robot_soak.toml, with
@@ -140,13 +134,9 @@ py_test(
         "//talOS/simulation:sim_gateway",
     ] + SOAK_CONFIG_FILES + SOAK_NODES,
     imports = ["."],
-    # Launches a Python node (gyro); ctypes cannot load sanitizer runtimes
-    # in Python.
     tags = [
         "exclusive",
         "manual",
-        "no_asan",
-        "no_tsan",
     ],
     deps = [
         "//frc/simulation:sim_harness",
@@ -158,7 +148,7 @@ py_test(
 
 # soak_test.py's SIGTERM cleanup under a fake launcher: a real SIGTERM to a
 # real child process that must unwind and kill a process group holding a
-# SIGSTOPped grandchild, so the integration lane (docs/TESTING.md §2, §9).
+# SIGSTOPped grandchild, so the integration lane.
 py_test(
     name = "soak_sigterm_test",
     size = "small",

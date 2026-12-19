@@ -369,7 +369,7 @@ def talos_messages(
       :<name>_bfbs  one <fbs_basename>.bfbs (reflection.Schema) per schema.
 
     Every numeric struct field must end in a unit suffix from
-    docs/METHODOLOGY.md §6 (talOS/schema/unit_suffix.h); bools, enums and
+    talOS/schema/unit_suffix.h; bools, enums and
     structs need none. A field without one fails the build.
 
     Messages are .fbs structs with `namespace <package>;` -- never talos.*,

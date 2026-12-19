@@ -18,6 +18,7 @@
 
 #include "talOS/introspection/describe.h"
 #include "talOS/launcher/describe_graph.h"
+#include "talOS/launcher/file_digest.h"
 #include "talOS/launcher/launcher_adversarial_test_support.h"
 #include "talOS/launcher/roster.h"
 #include "talOS/launcher/service_notifier.h"
@@ -300,6 +301,112 @@ TEST(LauncherAdversarial, QuotedEscapesInvalidUtf8Bytes) {
   EXPECT_EQ(encoded, "\"ok\\u00ff\\u00fe\"");
   // Valid multibyte UTF-8 passes through unchanged.
   EXPECT_EQ(Quoted("a\xc3\xa9"), "\"a\xc3\xa9\"");
+}
+
+// REQ-OPS-25: LoadBundle fails closed when config_sha256,
+// nodes[].binary_sha256, or [studio].bridge_sha256 disagrees with the staged
+// bundle files, uses canonical hash_staged_config_bytes over sorted config/
+// files, and never mutates LauncherOptions on refusal.
+TEST(LauncherAdversarial, LoadBundleVerifiesConfigNodeAndBridgeSha256) {
+  const fs::path dir = FreshDir("bundle_sha256");
+  const fs::path bundle = dir / "bundle";
+  fs::create_directories(bundle / "config" / "subsystems");
+  fs::create_directories(bundle / "bin");
+  fs::create_directories(bundle / "studio" / "webroot");
+
+  const std::string robot_toml = "[robot]\nname = \"sha_bot\"\n";
+  const std::string arm_toml = "[subsystem]\nname = \"arm\"\n";
+  const std::string alpha_bin = "#!/bin/sh\nexit 0\n";
+  const std::string bridge_bin = "#!/bin/sh\nexit 0\n";
+  std::ofstream{bundle / "config" / "robot.toml"} << robot_toml;
+  std::ofstream{bundle / "config" / "subsystems" / "arm.toml"} << arm_toml;
+  std::ofstream{bundle / "bin" / "alpha"} << alpha_bin;
+  std::ofstream{bundle / "studio" / "bridge"} << bridge_bin;
+
+  const auto hash_entry = [](Sha256& h, std::string_view rel,
+                             std::string_view bytes) {
+    std::string hdr(rel);
+    hdr.push_back('\0');
+    hdr += std::to_string(bytes.size());
+    hdr.push_back('\0');
+    h.Update(hdr);
+    h.Update(bytes);
+  };
+  Sha256 cfg_hash;
+  // Sorted POSIX paths: "robot.toml" < "subsystems/arm.toml".
+  hash_entry(cfg_hash, "robot.toml", robot_toml);
+  hash_entry(cfg_hash, "subsystems/arm.toml", arm_toml);
+  const std::string valid_cfg_sha = cfg_hash.HexDigest();
+  const std::string valid_alpha_sha =
+      FileSha256((bundle / "bin" / "alpha").string());
+  const std::string valid_bridge_sha =
+      FileSha256((bundle / "studio" / "bridge").string());
+  ASSERT_EQ(valid_cfg_sha.size(), 64u);
+  ASSERT_EQ(valid_alpha_sha.size(), 64u);
+  ASSERT_EQ(valid_bridge_sha.size(), 64u);
+
+  const auto write_manifest = [&](std::string_view cfg_sha,
+                                  std::string_view alpha_sha,
+                                  std::string_view bridge_sha) {
+    std::ofstream out(bundle / "bundle_manifest.toml", std::ios::trunc);
+    out << "bundle_version = 1\n"
+        << "config_path = \"config/robot.toml\"\n"
+        << "config_sha256 = \"" << cfg_sha << "\"\n\n"
+        << "[[nodes]]\n"
+        << "name = \"alpha\"\n"
+        << "binary = \"bin/alpha\"\n"
+        << "binary_sha256 = \"" << alpha_sha << "\"\n\n"
+        << "[studio]\n"
+        << "bridge = \"studio/bridge\"\n"
+        << "bridge_sha256 = \"" << bridge_sha << "\"\n"
+        << "webroot = \"studio/webroot\"\n";
+  };
+
+  // Matching multi-file config, node binary, and studio bridge hashes succeed.
+  write_manifest(valid_cfg_sha, valid_alpha_sha, valid_bridge_sha);
+  {
+    LauncherOptions options;
+    options.bundle_dir = bundle.string();
+    std::string error;
+    EXPECT_TRUE(LoadBundle(options, error)) << error;
+    EXPECT_EQ(options.bundle_config_sha256, valid_cfg_sha);
+    EXPECT_TRUE(options.bundle_has_studio);
+  }
+
+  const auto expect_refused = [&](std::string_view needle) {
+    LauncherOptions options;
+    options.bundle_dir = bundle.string();
+    std::string error;
+    EXPECT_FALSE(LoadBundle(options, error));
+    EXPECT_NE(error.find(needle), std::string::npos) << error;
+    EXPECT_TRUE(options.config_path.empty());
+    EXPECT_TRUE(options.binary_overrides.empty());
+    EXPECT_FALSE(options.bundle_has_studio);
+  };
+
+  // Invalid config_sha256 hex format (or single-file hash) fails closed.
+  write_manifest("abc123", valid_alpha_sha, valid_bridge_sha);
+  expect_refused("config_sha256");
+  write_manifest(FileSha256((bundle / "config" / "robot.toml").string()),
+                 valid_alpha_sha, valid_bridge_sha);
+  expect_refused("config_sha256 mismatch");
+
+  // Tampered node binary or mismatched binary_sha256 fails closed.
+  write_manifest(valid_cfg_sha, std::string(64, '0'), valid_bridge_sha);
+  expect_refused("binary_sha256 mismatch");
+
+  // Tampered studio bridge binary or mismatched bridge_sha256 fails closed.
+  write_manifest(valid_cfg_sha, valid_alpha_sha, std::string(64, 'f'));
+  expect_refused("bridge_sha256 mismatch");
+
+  // Tampering a config file under bundle_dir/config/ invalidates config_sha256.
+  write_manifest(valid_cfg_sha, valid_alpha_sha, valid_bridge_sha);
+  std::ofstream{bundle / "config" / "subsystems" / "arm.toml"}
+      << "[subsystem]\nname = \"arm_tampered\"\n";
+  expect_refused("config_sha256 mismatch");
+
+  std::error_code ec;
+  fs::remove_all(dir, ec);
 }
 
 }  // namespace

@@ -222,7 +222,7 @@ TEST_F(TeleopChain, DisablingOrLosingTheDriverStationStopsTheModules) {
   ExpectModulesNeutral();
 }
 
-// RULES.md 3: once the stick is held, each packet's evaluation and lane
+// REQ-RT-07: once the stick is held, each packet's evaluation and lane
 // write, the driver's update(), and the drivetrain's target read and module
 // requests allocate nothing. SimHardware forwards the held packet every
 // period through the window.

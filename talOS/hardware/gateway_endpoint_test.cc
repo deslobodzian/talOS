@@ -1,10 +1,10 @@
 // The gateway's UDP endpoint over a loopback socket: integration tier
-// (docs/TESTING.md §2), kept apart from gateway_test so that target waits on
-// no wall clock. Each wait polls a socket with a deadline that only bounds a
-// hang (§6.3). A test that judges what one Tick makes of several frames
-// first moves its link onto a socket pair that delivers each frame before
-// its send returns (Companion::MakeDeliverySynchronous), since loopback UDP
-// does not on every OS.
+// (checked apart from gateway_test so that target waits on no wall clock).
+// Each wait polls a socket with a deadline that only bounds a hang. A test
+// that judges what one Tick makes of several frames first moves its link onto
+// a socket pair that delivers each frame before its send returns
+// (Companion::MakeDeliverySynchronous), since loopback UDP does not on every
+// OS.
 
 #include <gtest/gtest.h>
 #include <sys/socket.h>
@@ -30,6 +30,7 @@
 #include "talOS/protocol/frame.h"
 #include "talOS/protocol/types.h"
 #include "talOS/protocol/udp.h"
+#include "tuning.h"
 
 namespace talos::hardware {
 namespace {
@@ -40,8 +41,8 @@ using namespace gateway_test;   // NOLINT(google-build-using-namespace)
 constexpr int kWaitDeadlineS = 10;
 constexpr int kWaitPollMs = 1;
 
-// Polls `done` until it holds. The deadline only bounds a hang
-// (docs/TESTING.md §6.3); no test asserts how long a wait took.
+// Polls `done` until it holds. The deadline only bounds a hang; no test
+// asserts how long a wait took.
 bool WaitWithDeadline(const std::function<bool()>& done) {
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds{kWaitDeadlineS};
@@ -650,6 +651,139 @@ TEST(Endpoint, SendGatewayHealthIfDueEmitsAt10HzWithoutAlteringStateCadence) {
     }
   }
   EXPECT_TRUE(got_retry);
+}
+
+// REQ-RT-20, REQ-SAFE-49: Endpoint::Tick dispatches kHardwareTuning
+// asynchronously without blocking, emits kHardwareTuningAck on completion
+// across both !drain_before_tick and drain_before_tick paths, and retries
+// kHardwareTuningAck across transient EAGAIN send drops.
+TEST(Endpoint, AsyncTuningDispatchesNonblockingAndRetriesAck) {
+  class AsyncTuningBackend : public FakeBackend {
+   public:
+    bool BeginApplyMotorTuning(const MotorTuningRequest& req,
+                               MotorTuningAck& /*out_ack*/) override {
+      ++begin_calls;
+      last_req = req;
+      status = TuningStatus::kPending;
+      return true;
+    }
+    TuningStatus PollApplyMotorTuning(MotorTuningAck& out_ack) override {
+      if (status == TuningStatus::kDone) {
+        out_ack.gains = last_req.gains;
+        out_ack.cruise_velocity_rps = last_req.cruise_velocity_rps;
+        out_ack.acceleration_rps2 = last_req.acceleration_rps2;
+        out_ack.jerk_rps3 = last_req.jerk_rps3;
+        out_ack.motion_magic_expo_kv = last_req.motion_magic_expo_kv;
+        out_ack.motion_magic_expo_ka = last_req.motion_magic_expo_ka;
+      }
+      const auto current = status;
+      if (current != TuningStatus::kPending) status = TuningStatus::kIdle;
+      return current;
+    }
+    int begin_calls{0};
+    MotorTuningRequest last_req{};
+    TuningStatus status{TuningStatus::kIdle};
+  };
+
+  auto cfg = SwerveConfig(true);
+  EndpointRig<AsyncTuningBackend> rig{cfg, 4040};
+  ASSERT_TRUE(rig.ConnectSynchronous());
+  ASSERT_EQ(rig.endpoint.Tick(1000, false), protocol::UdpStatus::kOk);
+
+  const auto send_tuning = [&](uint32_t seq, double p) {
+    MotorTuningRequest req{};
+    req.config_id = rig.gateway.snapshot().config_id;
+    req.boot_id = 4040;
+    req.sequence = seq;
+    req.motor_id = cfg.motors[0].id;
+    req.slot = 0;
+    req.gains.p = p;
+    req.cruise_velocity_rps = 5.0;
+    req.acceleration_rps2 = 10.0;
+    std::array<uint8_t, kMotorTuningRequestSize> buf{};
+    const auto len = Encode(req, buf);
+    ASSERT_EQ(len, kMotorTuningRequestSize);
+    ASSERT_EQ(
+        rig.companion.SendFrame(protocol::FrameType::kHardwareTuning,
+                                protocol::kFlagNone, 2000, buf.data(), len),
+        protocol::UdpStatus::kOk);
+  };
+
+  // Disabled (!drain_before_tick): starts async tuning without blocking and
+  // sends kHardwareState immediately while no kHardwareTuningAck is sent yet.
+  send_tuning(1, 3.5);
+  ASSERT_EQ(rig.endpoint.Tick(2000, false), protocol::UdpStatus::kOk);
+  EXPECT_EQ(rig.backend.begin_calls, 1);
+  EXPECT_TRUE(rig.gateway.tuning_pending());
+  std::vector<MotorTuningAck> acks;
+  protocol::DecodedFrame frame{};
+  while (rig.companion.TryReceive(&frame) == protocol::UdpStatus::kOk) {
+    if (frame.header.type == protocol::FrameType::kHardwareTuningAck) {
+      MotorTuningAck ack{};
+      ASSERT_TRUE(Decode({frame.payload, frame.payload_size}, ack));
+      acks.push_back(ack);
+    }
+  }
+  EXPECT_TRUE(acks.empty());
+
+  // A second request while pending returns kBusyConfiguring immediately.
+  send_tuning(2, 4.5);
+  ASSERT_EQ(rig.endpoint.Tick(3000, false), protocol::UdpStatus::kOk);
+  while (rig.companion.TryReceive(&frame) == protocol::UdpStatus::kOk) {
+    if (frame.header.type == protocol::FrameType::kHardwareTuningAck) {
+      MotorTuningAck ack{};
+      ASSERT_TRUE(Decode({frame.payload, frame.payload_size}, ack));
+      acks.push_back(ack);
+    }
+  }
+  ASSERT_EQ(acks.size(), 1u);
+  EXPECT_EQ(acks[0].sequence, 2u);
+  EXPECT_EQ(acks[0].status, TuningAckStatus::kBusyConfiguring);
+  acks.clear();
+
+  // Complete async tuning while EAGAIN drops the first ACK send attempt; next
+  // tick must retry and deliver kOk.
+  static bool drop_tuning_ack = true;
+  drop_tuning_ack = true;
+  rig.endpoint.SetSendErrorSeam([](protocol::FrameType type) -> int {
+    if (type == protocol::FrameType::kHardwareTuningAck && drop_tuning_ack) {
+      drop_tuning_ack = false;
+      return EAGAIN;
+    }
+    return 0;
+  });
+  rig.backend.status = Backend::TuningStatus::kDone;
+  EXPECT_EQ(rig.endpoint.Tick(4000, false), protocol::UdpStatus::kWouldBlock);
+  EXPECT_FALSE(rig.gateway.tuning_pending());
+  rig.endpoint.SetSendErrorSeam(nullptr);
+  ASSERT_EQ(rig.endpoint.Tick(5000, false), protocol::UdpStatus::kOk);
+  while (rig.companion.TryReceive(&frame) == protocol::UdpStatus::kOk) {
+    if (frame.header.type == protocol::FrameType::kHardwareTuningAck) {
+      MotorTuningAck ack{};
+      ASSERT_TRUE(Decode({frame.payload, frame.payload_size}, ack));
+      acks.push_back(ack);
+    }
+  }
+  ASSERT_EQ(acks.size(), 1u);
+  EXPECT_EQ(acks[0].sequence, 1u);
+  EXPECT_EQ(acks[0].status, TuningAckStatus::kOk);
+  EXPECT_DOUBLE_EQ(acks[0].gains.p, 3.5);
+  acks.clear();
+
+  // Enabled (drain_before_tick == true) refuses with kRefusedEnabled.
+  ASSERT_EQ(rig.endpoint.Tick(6000, true), protocol::UdpStatus::kOk);
+  send_tuning(3, 9.0);
+  ASSERT_EQ(rig.endpoint.Tick(7000, true), protocol::UdpStatus::kOk);
+  while (rig.companion.TryReceive(&frame) == protocol::UdpStatus::kOk) {
+    if (frame.header.type == protocol::FrameType::kHardwareTuningAck) {
+      MotorTuningAck ack{};
+      ASSERT_TRUE(Decode({frame.payload, frame.payload_size}, ack));
+      acks.push_back(ack);
+    }
+  }
+  ASSERT_EQ(acks.size(), 1u);
+  EXPECT_EQ(acks[0].sequence, 3u);
+  EXPECT_EQ(acks[0].status, TuningAckStatus::kRefusedEnabled);
 }
 
 }  // namespace

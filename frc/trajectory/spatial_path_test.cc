@@ -321,7 +321,7 @@ TEST(SpatialPathTest, JsonLoaderValidAndFailClosedErrors) {
 
   // Enforce kMinSampleSpacing_m (0.005 m) in FromWaypoints, FromSpec, and
   // ParseSpatialPathSpec so project()'s 2 m window stays bounded <= 400
-  // segments (RULES.md 3).
+  // segments (REQ-RT-07).
   const auto two_wps = TwoWaypoints();
   for (const double bad_spacing : {0.00002, 0.0049}) {
     EXPECT_THROW(

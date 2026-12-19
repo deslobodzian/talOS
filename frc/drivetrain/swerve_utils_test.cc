@@ -188,6 +188,58 @@ TEST(SignalAnchor, ContinuousAnchorRejectsNonFiniteAndOverflowWithoutPoison) {
   EXPECT_NEAR(wrapped.Publish(0.52, yaw, kSample2Ns, 0, kMarginS), 0.52, 1e-12);
 }
 
+// REQ-SAFE-09, REQ-CONTRACT-26: Wrapped ContinuousAnchor shifts offset by exact
+// integer multiples of 2*pi across +/-pi boundaries and multi-turn motion while
+// still re-anchoring on oversized rate jumps.
+TEST(SignalAnchor, WrappedContinuousAnchorUnwrapsAcrossPiWithoutJump) {
+  constexpr double kTwoPiRad = 2.0 * std::numbers::pi;
+  constexpr double kMaxRateRadps = 50.0;
+  constexpr double kMarginS = 0.005;
+  constexpr std::int64_t kDtNs = 5'000'000;
+
+  ContinuousAnchor anchor{.max_rate = kMaxRateRadps, .wrapped = true};
+  std::int64_t t_ns = 10'000'000;
+
+  // Start near +pi (+3.00 rad), then step +0.283185 rad across +pi -> -pi.
+  double pub = anchor.Publish(3.0, 0.0, t_ns, 0, kMarginS);
+  EXPECT_DOUBLE_EQ(pub, 3.0);
+
+  t_ns += kDtNs;
+  const double wrapped_ccw =
+      talos::geometry::WrapAngle(3.0 + 0.283185307179586);
+  ASSERT_LT(wrapped_ccw, 0.0);
+  pub = anchor.Publish(wrapped_ccw, pub, t_ns, 0, kMarginS);
+  EXPECT_NEAR(pub, 3.283185307179586, 1e-12);
+  EXPECT_NEAR(anchor.offset, kTwoPiRad, 1e-12);
+
+  // Step backward across -pi -> +pi.
+  t_ns += kDtNs;
+  pub = anchor.Publish(3.0, pub, t_ns, 0, kMarginS);
+  EXPECT_NEAR(pub, 3.0, 1e-12);
+  EXPECT_NEAR(anchor.offset, 0.0, 1e-12);
+
+  // Accumulate multiple full CCW turns continuously.
+  constexpr double kStepRad = 0.15;
+  double continuous = 3.0;
+  for (int i = 0; i < 100; ++i) {
+    t_ns += kDtNs;
+    continuous += kStepRad;
+    const double raw = talos::geometry::WrapAngle(continuous);
+    pub = anchor.Publish(raw, pub, t_ns, 0, kMarginS);
+    EXPECT_NEAR(pub, continuous, 1e-10) << "step " << i;
+  }
+  EXPECT_GT(anchor.offset, 2.0 * kTwoPiRad);
+
+  // Oversized rate jump (1.0 rad in 5 ms with margin 0.005 s -> 100 rad/s >
+  // 50 rad/s) still re-anchors instead of unwrapping.
+  t_ns += kDtNs;
+  const double before_jump = pub;
+  const double jumped =
+      anchor.Publish(talos::geometry::WrapAngle(before_jump + 1.0), before_jump,
+                     t_ns, 0, kMarginS);
+  EXPECT_NEAR(jumped, before_jump, 1e-12);
+}
+
 TEST(SignalAnchor, SteerTurnTrackerUnwrapsAcrossWrapBoundary) {
   SteerTurnTracker tracker;
   tracker.Observe(0.45);

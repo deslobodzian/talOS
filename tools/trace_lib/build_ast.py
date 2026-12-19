@@ -112,7 +112,7 @@ def quarantined_targets(files, read):
 
 
 def rule_lane(rule_tags):
-    """The Bazel lane of a test rule from its tags (docs/TESTING.md §9)."""
+    """The Bazel lane of a test rule from its tags (REQ-DEV-25)."""
     if "manual" in rule_tags:
         return "soak"
     for lane in ("perf", "e2e", "integration", "heavy"):

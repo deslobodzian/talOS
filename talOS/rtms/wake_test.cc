@@ -1,8 +1,10 @@
 #include "talOS/rtms/wake.h"
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <gtest/gtest.h>
 #include <poll.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -17,10 +19,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace {
 
-// Bounds a hang only (docs/TESTING.md §6.3); never the assertion.
+// Bounds a hang only; never the assertion.
 constexpr int kHangBoundMs = 10'000;
 
 // poll(2) on the receiver's fd: 1 when readable, 0 when not within `ms`, -1
@@ -319,6 +322,104 @@ TEST(Wake, AReceiverKilledWithSigkillLeavesNoFileOnceReclaimed) {
   ::unlink(moved.c_str());
   ::rmdir(directory.c_str());
 #endif
+}
+
+// REQ-RT-20: one shared unconnected datagram WakeSender handles multi-reader
+// churn and gone receivers across many rounds without closing, reconnecting, or
+// allocating descriptors, and emits nothing to stderr.
+TEST(Wake, SharedUnconnectedSenderDeliversAcrossReaderChurnWithoutReopeningFd) {
+  int stderr_pipe[2];
+  ASSERT_EQ(::pipe(stderr_pipe), 0);
+  const int saved_stderr = ::dup(STDERR_FILENO);
+  ASSERT_GE(saved_stderr, 0);
+  ASSERT_EQ(::dup2(stderr_pipe[1], STDERR_FILENO), STDERR_FILENO);
+  ::close(stderr_pipe[1]);
+  ASSERT_EQ(::fcntl(stderr_pipe[0], F_SETFL, O_NONBLOCK), 0);
+
+  talos::WakeSender sender;
+  EXPECT_FALSE(sender.is_open());
+  ASSERT_TRUE(sender.open());
+  ASSERT_TRUE(sender.is_open());
+  const int shared_fd = sender.fd();
+  ASSERT_GE(shared_fd, 0);
+
+  const int expected_next_fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+  ASSERT_GE(expected_next_fd, 0);
+  ASSERT_EQ(::close(expected_next_fd), 0);
+
+  constexpr std::size_t kReaders = 8;
+  constexpr int kRounds = 12;
+  for (int round = 0; round < kRounds; ++round) {
+    std::vector<talos::WakeReceiver> receivers(kReaders);
+    std::vector<std::uint64_t> gone_ids;
+    for (std::size_t i = 0; i < kReaders; ++i) {
+      const talos::WakeStatus status =
+          sender.send(talos::WakeSender::target_for(receivers[i].id()));
+      ASSERT_EQ(status.outcome, talos::WakeOutcome::DELIVERED);
+      EXPECT_EQ(Readable(receivers[i], kHangBoundMs), 1);
+      receivers[i].drain();
+    }
+    // Destroy half the receivers to simulate rapid reader churn.
+    for (std::size_t i = 0; i < kReaders; i += 2) {
+      gone_ids.push_back(receivers[i].id());
+    }
+    for (std::size_t i = 0; i < kReaders; i += 2) {
+      receivers[i] = talos::WakeReceiver{};
+    }
+    for (const std::uint64_t gone : gone_ids) {
+      EXPECT_EQ(sender.send(gone).outcome, talos::WakeOutcome::RECEIVER_GONE);
+    }
+    for (std::size_t i = 0; i < kReaders; ++i) {
+      EXPECT_TRUE(sender.notify(receivers[i].id()));
+      EXPECT_EQ(Readable(receivers[i], kHangBoundMs), 1);
+      receivers[i].drain();
+    }
+    EXPECT_EQ(sender.fd(), shared_fd);
+  }
+
+  const int probe_fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+  ASSERT_GE(probe_fd, 0);
+  ASSERT_EQ(::close(probe_fd), 0);
+  EXPECT_EQ(probe_fd, expected_next_fd);
+
+  std::fflush(stderr);
+  ASSERT_EQ(::dup2(saved_stderr, STDERR_FILENO), STDERR_FILENO);
+  ::close(saved_stderr);
+  char buf[64];
+  EXPECT_EQ(::read(stderr_pipe[0], buf, sizeof(buf)), 0);
+  ::close(stderr_pipe[0]);
+}
+
+// REQ-RT-20: if WakeSender::open() fails (e.g. EMFILE), it degrades
+// gracefully, counts subsequent send() calls as FAILED with the latched errno
+// without retrying socket()/connect()/close() on the hot path, and writes
+// nothing to stderr.
+TEST(Wake, OpenFailureDegradesGracefullyWithoutRetryingSocketAllocation) {
+  talos::WakeReceiver receiver;
+  const int lowest_free = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+  ASSERT_GE(lowest_free, 0);
+  ASSERT_EQ(::close(lowest_free), 0);
+  rlimit saved{};
+  ASSERT_EQ(::getrlimit(RLIMIT_NOFILE, &saved), 0);
+  rlimit lowered = saved;
+  lowered.rlim_cur = static_cast<rlim_t>(lowest_free);
+  ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &lowered), 0);
+
+  talos::WakeSender sender;
+  const bool opened = sender.open();
+  ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &saved), 0);
+  EXPECT_FALSE(opened);
+  EXPECT_FALSE(sender.is_open());
+  EXPECT_EQ(sender.fd(), -1);
+  EXPECT_EQ(sender.open_error(), EMFILE);
+
+  // Even after descriptors are available again, send() does not allocate a
+  // socket on the RT path once open() failed.
+  const talos::WakeStatus status = sender.send(receiver.id());
+  EXPECT_EQ(status.outcome, talos::WakeOutcome::FAILED);
+  EXPECT_EQ(status.error, EMFILE);
+  EXPECT_EQ(sender.fd(), -1);
+  EXPECT_EQ(Readable(receiver, 0), 0);
 }
 
 }  // namespace

@@ -12,7 +12,7 @@
   },
   "dependencies": {
     "@react-three/fiber": "^9.0.0",
-    "flatbuffers": "23.5.26",
+    "flatbuffers": "25.9.23",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "three": "^0.180.0",

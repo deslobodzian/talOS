@@ -72,8 +72,10 @@ static_assert(offsetof(NodeRecord, sample_seq) ==
                   sizeof(std::uint32_t));
 static_assert(offsetof(NodeRecord, start_wall_ns) ==
               offsetof(NodeRecord, sample_seq) + sizeof(std::uint32_t));
-// Segment sizes pinned to docs/DATA_FLOW.md; changing either bumps
-// kRegistryVersion.
+// Segment sizes are ABI-pinned; changing either bumps kRegistryVersion.
+static_assert(sizeof(std::atomic<std::uint64_t>) == sizeof(std::uint64_t));
+static_assert(alignof(std::atomic<std::uint64_t>) == alignof(std::uint64_t));
+static_assert(std::is_standard_layout_v<NodeRecord>);
 static_assert(alignof(NodeRecord) == kNodeRecordAlignBytes);
 static_assert(sizeof(NodeRecord) == kNodeRecordSizeBytes);
 static_assert(sizeof(RegistryHeader) == kRegistryHeaderSizeBytes);
@@ -155,7 +157,8 @@ void SweepStaleSlots(RegistryHeader* header) {
     // Evaluate liveness while state remains ACTIVE (never flipping through
     // CLAIMING) and store FREE directly only when confirmed gone.
     const std::uint64_t claimant =
-        (record.pid_start << kProcessPidBits) | record.pid;
+        (record.pid_start.load(std::memory_order_relaxed) << kProcessPidBits) |
+        record.pid.load(std::memory_order_relaxed);
     const auto& beat = record.heartbeat_monotonic_ns;
     if (now - beat.load(std::memory_order_relaxed) < kLivenessTimeoutNs &&
         talos::ProcessWordAlive(claimant)) {
@@ -230,13 +233,19 @@ NodeRecord* ClaimSlot(RegistryHeader* header,
   }
   if (record == nullptr) return nullptr;
 
+  // Bump generation immediately after CLAIMING so concurrent owns_slot() /
+  // CopyStable() observers see the ownership transition before any metadata or
+  // pid writes land.
+  record->generation.fetch_add(1, std::memory_order_acq_rel);
+
   if (test_hooks != nullptr && test_hooks->claiming != nullptr) {
     test_hooks->claiming(record);
   }
 
   const std::uint64_t process = talos::OwnProcessWord();
-  record->pid = process & kProcessPidMask;
-  record->pid_start = process >> kProcessPidBits;
+  record->pid.store(process & kProcessPidMask, std::memory_order_relaxed);
+  record->pid_start.store(process >> kProcessPidBits,
+                          std::memory_order_relaxed);
   record->session_id = identity.session_id;
   record->start_wall_ns = wall_now_ns();
   copy_name(record->name, kMaxNameBytes, identity.name);
@@ -256,8 +265,6 @@ NodeRecord* ClaimSlot(RegistryHeader* header,
   record->heartbeat_monotonic_ns.store(monotonic_now_ns(),
                                        std::memory_order_relaxed);
 
-  // Bump generation before the slot goes live so readers see the transition.
-  record->generation.fetch_add(1, std::memory_order_acq_rel);
   record->state.store(static_cast<std::uint64_t>(SlotState::ACTIVE),
                       std::memory_order_release);
   return record;
@@ -536,8 +543,10 @@ bool RemoveRegistryUnlessHeld(std::uint64_t session_id, std::string_view path) {
         if (row.state.load(std::memory_order_acquire) !=
                 static_cast<std::uint64_t>(SlotState::FREE) &&
             row.session_id != session_id &&
-            talos::ProcessWordAlive((row.pid_start << kProcessPidBits) |
-                                    row.pid)) {
+            talos::ProcessWordAlive(
+                (row.pid_start.load(std::memory_order_relaxed)
+                 << kProcessPidBits) |
+                row.pid.load(std::memory_order_relaxed))) {
           return false;
         }
       }
@@ -571,7 +580,7 @@ NodeRegistration::NodeRegistration(Identity identity, std::string_view path,
                              " nodes are already registered");
   }
   generation_ = record_->generation.load(std::memory_order_acquire);
-  pid_ = record_->pid;
+  pid_ = record_->pid.load(std::memory_order_relaxed);
   if (test_hooks != nullptr) releasing_hook_ = test_hooks->releasing;
 }
 
@@ -723,10 +732,10 @@ std::size_t NodeRegistration::slot() const {
 
 bool NodeRegistration::owns_slot() const noexcept {
   return record_ != nullptr &&
-         record_->generation.load(std::memory_order_relaxed) == generation_ &&
-         record_->state.load(std::memory_order_relaxed) ==
+         record_->state.load(std::memory_order_acquire) ==
              static_cast<std::uint64_t>(SlotState::ACTIVE) &&
-         record_->pid == pid_;
+         record_->generation.load(std::memory_order_acquire) == generation_ &&
+         record_->pid.load(std::memory_order_relaxed) == pid_;
 }
 
 void NodeRegistration::write_sources(

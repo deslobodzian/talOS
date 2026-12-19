@@ -22,10 +22,11 @@ namespace talos::telemetry_wire {
 // take as many pages as they need; each page, from the producer and from the
 // Studio bridge to a client, fits one 1500-byte-MTU Ethernet frame with
 // IP/TCP/WebSocket overhead. The bridge's egress budget, not this cap, bounds
-// the radio rate (docs/DATA_FLOW.md).
+// the radio rate (REQ-DEV-35).
 inline constexpr std::size_t kMaxValueFrameBytes = 1200;
-static_assert(kMaxValueFrameBytes == 1200,
-              "telemetry value page limit changed; update docs/DATA_FLOW.md");
+static_assert(
+    kMaxValueFrameBytes == 1200,
+    "telemetry value page limit changed; update tools/data_flow_sizes_test.cc");
 
 // Per carried sample: a uint32 channel index and a uint64 raw value. An
 // absent channel costs less (its uint32 index alone).
@@ -54,7 +55,7 @@ inline constexpr std::size_t kMaxUpdateBytes =
     (kMaxValueFrameBytes + kMaxWebSocketHeaderBytes);
 static_assert(kMaxUpdateBytes <= kClientBurstBytes,
               "a keyframe of kMaxChannels must fit the Studio bridge's "
-              "egress burst; update docs/DATA_FLOW.md with either");
+              "egress burst; update tools/data_flow_sizes_test.cc with either");
 
 // The driver dashboard feed's rates, which a dashboard layout's worst case
 // (talOS/telemetry:dashboard_layout) counts: with nothing new to send, a
@@ -87,9 +88,10 @@ static_assert(kMaxDictionaryPageBytes <= slot_bytes &&
 // channel past them would blank the whole stream.
 inline constexpr std::size_t kMaxDictionaryStringBytes = 256;
 inline constexpr std::size_t kMaxEnumLabels = 1024;
-static_assert(kMaxDictionaryStringBytes == 256 && kMaxEnumLabels == 1024,
-              "telemetry dictionary limits changed; update docs/DATA_FLOW.md "
-              "and studio/src/core.ts");
+static_assert(
+    kMaxDictionaryStringBytes == 256 && kMaxEnumLabels == 1024,
+    "telemetry dictionary limits changed; update tools/data_flow_sizes_test.cc "
+    "and studio/src/core.ts");
 
 // Validates the slot header: a 4-byte little-endian FlatBuffers size
 // prefix, a minimum FlatBuffer size (root offset + "TLM3" identifier),

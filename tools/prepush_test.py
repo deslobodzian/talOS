@@ -486,7 +486,7 @@ class PrepushTest(unittest.TestCase):
         self.assertEqual(ran["format"], ["--check", "--all"], out)
         self.assertEqual(ran["tidy"], ["--all"], out)
 
-    # REQ-DEV-33, RULES.md 4: prepush judges commits on no branch of origin
+    # REQ-DEV-33, AGENTS.md: prepush judges commits on no branch of origin
     # when no base reaches source_lints.sh, and fails without an origin branch.
     def test_commissioning_is_judged_without_origin_main_or_upstream(self):
         config = "bench/main_processor/configuration/robot.toml"
@@ -511,7 +511,7 @@ class PrepushTest(unittest.TestCase):
         self.assertIn("prepush: test ok", out)
         self.assert_cleaned_up()
 
-    # REQ-DEV-33, RULES.md 4: a branch whose upstream is a peer's remote is
+    # REQ-DEV-33, AGENTS.md: a branch whose upstream is a peer's remote is
     # judged as one with no upstream.
     def test_a_commit_only_a_peer_remote_holds_is_judged(self):
         self.add_gradlew()
@@ -537,7 +537,7 @@ class PrepushTest(unittest.TestCase):
         self.assertTrue(self.gradle_ran(), out)
         self.assert_cleaned_up()
 
-    # REQ-DEV-33, RULES.md 4: the commissioning step runs under $TALOS_PYTHON
+    # REQ-DEV-33, AGENTS.md: the commissioning step runs under $TALOS_PYTHON
     # when set, else `python3`, and fails closed on an interpreter < 3.11.
     def test_commissioning_runs_under_talos_python_and_fails_closed(self):
         self.push_fork_main("HEAD")

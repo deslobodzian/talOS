@@ -1,5 +1,5 @@
 """Checks the Bazel dependency graph and robot node sources against
-ARCHITECTURE.md's layers and RULES.md 1, 2, 7, and 8
+AGENTS.md layer and hardware-safety boundaries
 (REQ-CONTRACT-15, REQ-CONTRACT-16, REQ-SAFE-27, REQ-SAFE-35, REQ-SAFE-42).
 
     python3 tools/check_layers.py                # from the workspace root
@@ -260,7 +260,7 @@ def load_cli_allowlist(path):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="Checks Bazel layer dependencies and C++ RULES.md 2 bypasses.")
+        description="Checks Bazel layer dependencies and C++ REQ-SAFE-27 bypasses.")
     parser.add_argument(
         "--source-only", action="store_true",
         help="Run only the C++ node-source bypass scan (no Bazel needed).")

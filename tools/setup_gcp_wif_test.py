@@ -56,6 +56,23 @@ if [ "${1:-} ${2:-} ${3:-} ${4:-}" = "iam workload-identity-pools providers desc
   echo
   exit 0
 fi
+if [ "${1:-} ${2:-} ${3:-}" = "iam roles describe" ]; then
+  if [ -n "${STUB_ROLE_DESCRIBE_ERROR:-}" ]; then
+    echo "ERROR: (gcloud.iam.roles.describe) $STUB_ROLE_DESCRIBE_ERROR" >&2
+    exit 1
+  fi
+  if [ -n "${STUB_ROLE_MISSING:-}" ]; then
+    echo "ERROR: (gcloud.iam.roles.describe) NOT_FOUND: The role was not found." >&2
+    exit 1
+  fi
+  exit 0
+fi
+if [ "${1:-} ${2:-}" = "projects get-iam-policy" ]; then
+  if [ -n "${STUB_PROJECT_POLICY:-}" ] && [ -f "$STUB_PROJECT_POLICY" ]; then
+    cat "$STUB_PROJECT_POLICY"
+  fi
+  exit 0
+fi
 if [ "${1:-} ${2:-}" = "projects describe" ]; then
   echo 123456
   exit 0
@@ -72,6 +89,7 @@ _CHANGING = {
     "create",
     "create-oidc",
     "update-oidc",
+    "update",
     "add-iam-policy-binding",
     "remove-iam-policy-binding",
 }
@@ -98,10 +116,19 @@ class SetupGcpWifTest(unittest.TestCase):
         _write_exec(stub_bin / "gcloud", _STUB)
         self.log = self.tmp / "gcloud.log"
         self.provider = self.tmp / "provider_condition"
+        self.policy = self.tmp / "project_policy.json"
         self.env = {
             k: v
             for k, v in os.environ.items()
-            if k not in ("GITHUB_EXTRA_REPOS", "STUB_FAIL_REMOVE", "STUB_DESCRIBE_ERROR")
+            if k
+            not in (
+                "GITHUB_EXTRA_REPOS",
+                "STUB_FAIL_REMOVE",
+                "STUB_DESCRIBE_ERROR",
+                "STUB_ROLE_MISSING",
+                "STUB_ROLE_DESCRIBE_ERROR",
+                "STUB_PROJECT_POLICY",
+            )
         }
         self.env.update(
             {
@@ -110,6 +137,7 @@ class SetupGcpWifTest(unittest.TestCase):
                 "GITHUB_REPO": "owner/framework",
                 "STUB_GCLOUD_LOG": str(self.log),
                 "STUB_PROVIDER_CONDITION": str(self.provider),
+                "STUB_PROJECT_POLICY": str(self.policy),
             }
         )
 
@@ -239,6 +267,90 @@ class SetupGcpWifTest(unittest.TestCase):
             if c[:2] == ["projects", "add-iam-policy-binding"]
         ]
         self.assertEqual(len(project_bindings), 3)
+
+    def test_least_privilege_custom_role_and_cel_conditions_exclude_cache_vm(self) -> None:
+        res = self._run("--apply", STUB_ROLE_MISSING="1")
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+        role_creates = [c for c in self._calls() if c[:3] == ["iam", "roles", "create"]]
+        self.assertEqual(len(role_creates), 1)
+        perms = set(self._flag(role_creates[0], "--permissions").split(","))
+        self.assertIn("compute.instances.create", perms)
+        self.assertIn("compute.instances.delete", perms)
+        self.assertIn("compute.disks.create", perms)
+        self.assertIn("compute.subnetworks.use", perms)
+        self.assertIn("compute.zones.get", perms)
+        self.assertNotIn("compute.instances.stop", perms)
+
+        project_bindings = [
+            c
+            for c in self._calls()
+            if c[:2] == ["projects", "add-iam-policy-binding"]
+        ]
+        self.assertEqual(len(project_bindings), 3)
+        roles = {self._flag(c, "--role"): c for c in project_bindings}
+        self.assertNotIn("roles/compute.instanceAdmin.v1", roles)
+        self.assertEqual(
+            set(roles),
+            {
+                "projects/test-project/roles/talosCiSpotVm",
+                "roles/iap.tunnelResourceAccessor",
+                "roles/compute.osAdminLogin",
+            },
+        )
+        for role_name, call in roles.items():
+            cond = self._flag(call, "--condition")
+            self.assertNotEqual(cond, "None", role_name)
+            self.assertIn("startsWith('talos-')", cond, role_name)
+            self.assertIn("!resource.name.endsWith('/instances/bazel-remote-cache')", cond, role_name)
+            self.assertIn("resource.type !=", cond, role_name)
+
+        spot_cond = self._flag(roles["projects/test-project/roles/talosCiSpotVm"], "--condition")
+        self.assertIn("resource.type != 'compute.googleapis.com/Instance'", spot_cond)
+        self.assertIn("!resource.name.endsWith('/disks/bazel-remote-cache')", spot_cond)
+
+    def test_upgrade_removes_legacy_instance_admin_and_unconditional_bindings(self) -> None:
+        self.policy.write_text(
+            '{"bindings": ['
+            '{"role": "roles/compute.instanceAdmin.v1", "members": ["serviceAccount:github-ci@test-project.iam.gserviceaccount.com"]},'
+            '{"role": "roles/compute.osAdminLogin", "members": ["serviceAccount:github-ci@test-project.iam.gserviceaccount.com"]},'
+            '{"role": "roles/iap.tunnelResourceAccessor", "members": ["serviceAccount:github-ci@test-project.iam.gserviceaccount.com"]},'
+            '{"role": "roles/compute.osAdminLogin", "members": ["serviceAccount:github-ci@test-project.iam.gserviceaccount.com"], "condition": {"expression": "resource.type != \'compute.googleapis.com/Instance\' || resource.name.extract(\'/instances/{name}\').startsWith(\'talos-\')"}}'
+            "]}",
+            encoding="utf-8",
+        )
+        res = self._run("--apply")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        removes = [
+            c
+            for c in self._calls()
+            if c[:2] == ["projects", "remove-iam-policy-binding"]
+        ]
+        removed_roles = {self._flag(c, "--role") for c in removes}
+        self.assertEqual(
+            removed_roles,
+            {
+                "roles/compute.instanceAdmin.v1",
+                "roles/compute.osAdminLogin",
+                "roles/iap.tunnelResourceAccessor",
+            },
+        )
+        self.assertEqual(len(removes), 3)
+        self.assertIn("removing legacy broad binding", res.stderr)
+
+    def test_unreadable_custom_role_changes_nothing(self) -> None:
+        res = self._run(
+            "--apply",
+            STUB_ROLE_DESCRIBE_ERROR="PERMISSION_DENIED: Permission denied.",
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("PERMISSION_DENIED", res.stderr)
+        project_bindings = [
+            c
+            for c in self._calls()
+            if c[:2] == ["projects", "add-iam-policy-binding"]
+        ]
+        self.assertEqual(project_bindings, [])
 
 
 if __name__ == "__main__":

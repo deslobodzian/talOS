@@ -8,11 +8,10 @@
 // 4. PublishedEndpoints catching a running node that declared endpoints in
 //    --describe but published zero sources at runtime.
 // Each case's requirements are tagged above it.
-// Every case spawns real processes, so the target is in the integration lane
-// (docs/TESTING.md §2): waits are on events (a manifest run, a registry row,
-// an sd_notify datagram, a fifo line) under a hang bound of kHangMs, and a
-// deadline that must not have fired is judged on the stepped supervision
-// clock, never by waiting (§6.3).
+// Every case spawns real processes, so the target is in the integration lane:
+// waits are on events (a manifest run, a registry row, an sd_notify datagram,
+// a fifo line) under a hang bound of kHangMs, and a deadline that must not
+// have fired is judged on the stepped supervision clock, never by waiting.
 
 #include <fcntl.h>
 #include <gtest/gtest.h>
@@ -65,7 +64,7 @@ namespace {
 using namespace std::chrono_literals;
 
 constexpr int kHangSeconds = 20;
-// Bounds a hang only (docs/TESTING.md §6.3: 10 s or more); no healthy run
+// Bounds a hang only (10 s or more); no healthy run
 // waits for it.
 constexpr int kHangMs = 10000;
 constexpr int kWaitPollMs = 5;

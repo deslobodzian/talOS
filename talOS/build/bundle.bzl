@@ -21,7 +21,7 @@ def _bundle_label(label):
     return raw
 
 # Config files must be source files of the repository: tools/check_commissioning.py
-# guards RULES.md 4 by reading the committed `.toml` files, so a config a rule
+# guards AGENTS.md by reading the committed `.toml` files, so a config a rule
 # generates (a genrule's robot.toml, written from a file of another name or by
 # a script) could deploy `commissioned = true` or physical CAN ids it never
 # judged. A bundle refuses any generated config or config file. A sim or
@@ -90,7 +90,7 @@ def _refuse_generated_configs(macro, label, problems):
         fail(("%s %s: %s is not a source file of the repository. " +
               "tools/check_commissioning.py judges only committed .toml files, so a " +
               "generated config could carry commissioned = true or physical CAN ids " +
-              "no check saw (RULES.md 4, REQ-DEV-33): commit the file and name it.") %
+              "no check saw (AGENTS.md, REQ-DEV-33): commit the file and name it.") %
              (macro, _bundle_label(label), "; ".join(problems)))
 
 def _talos_config_sources_impl(ctx):
@@ -545,7 +545,7 @@ def talos_bundle(name, config, **kwargs):
     naming the file and the rule that makes it, when `config` or a file of
     `config_files` is not a source file of the repository (a genrule's
     output, directly or through an alias or filegroup):
-    tools/check_commissioning.py judges only committed configs (RULES.md 4).
+    tools/check_commissioning.py judges only committed configs (AGENTS.md).
 
     bundle_manifest.toml records each node binary's SHA-256 and, in a --stamp
     build (--config=release), the source revision and dirty flag that

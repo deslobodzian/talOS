@@ -21,6 +21,7 @@
 
 #include "PhoenixBackend.h"
 #include "PhoenixBackendInternal.h"
+#include "VoltageDutyCap.h"
 #include "hardware/feedback.h"
 #include "hardware/gate.h"
 
@@ -32,7 +33,6 @@ namespace {
 
 constexpr double kUsPerS = 1e6;
 constexpr double kLateStatusPeriods = 4.0;
-constexpr double kMinValidBatteryV = 1.0;
 // 200 Hz RoboRIO loop period (5 ms/tick): debounce 5 consecutive invalid/low
 // battery reads (25 ms) before invalidating health and zeroing last_battery_v_.
 constexpr uint32_t kBatteryPollPeriodMs = 5;
@@ -49,6 +49,8 @@ constexpr double kSimDefaultDtS = 0.005;
 constexpr double kSimMaxDtS = 0.05;
 #endif
 
+using talos::rio::kMinValidBatteryV;
+using talos::rio::VoltageDutyCap;
 using talos::rio::phoenix_internal::kCanRangeSignalMaxHz;
 using talos::rio::phoenix_internal::kNsPerUs;
 using talos::rio::phoenix_internal::NowNs;
@@ -115,15 +117,6 @@ bool ValidMotionFeedback(const Position& position, const Velocity& velocity,
          hw::FeedbackFresh(Age(velocity), command_timeout_us) &&
          std::isfinite(position.GetValue().value()) &&
          std::isfinite(velocity.GetValue().value());
-}
-
-// Maximum absolute duty cycle corresponding to max_voltage at battery_v:
-// applied to DutyCycleOut (which ignores PeakForwardVoltage/PeakReverseVoltage)
-// and TorqueCurrentFOC's MaxAbsDutyCycle, so neither mode applies more than
-// max_voltage. 0 (no output) while no valid battery reading has been taken.
-double VoltageDutyCap(double max_voltage, double battery_v) {
-  if (!std::isfinite(battery_v) || battery_v <= kMinValidBatteryV) return 0.0;
-  return std::clamp(max_voltage / battery_v, 0.0, 1.0);
 }
 
 // Posts a feedback validity change: the loop thread only copies it.

@@ -1,6 +1,6 @@
 #pragma once
 
-// What launcher tests wait on instead of a duration (docs/TESTING.md §6.3):
+// What launcher tests wait on instead of a duration:
 // the supervision loop's passes, and a supervision clock the test moves
 // ahead past a deadline once the event it waits for has happened.
 
@@ -34,8 +34,7 @@ namespace talos::launcher::testing {
 // everything in it when this goes: a random mkdtemp name under TEST_TMPDIR
 // when a socket there fits sun_path (108 bytes; 104 on macOS), else under
 // /tmp, since a sandboxed TEST_TMPDIR can be longer than that. Its random
-// name, not the process id, keeps concurrent tests apart (docs/TESTING.md
-// §6.4).
+// name, not the process id, keeps concurrent tests apart.
 class SocketDir {
  public:
   // The longest socket name Path() is given here.

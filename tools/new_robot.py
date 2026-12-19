@@ -241,7 +241,7 @@ talos_graph_test(
 )
 
 # What runs on the main processor: every node binary, the config, and
-# Studio, which the bundle's run.sh starts (docs/DEPLOYMENT.md).
+# Studio, which the bundle's run.sh starts (README.md).
 talos_bundle(
     name = "robot_bundle",
     config = "robot.toml",
@@ -274,7 +274,7 @@ bazel test //@ROBOT@/...
 bazel run //tools:new_subsystem -- <name> --lang cpp|py --robot @ROBOT@
 ```
 
-The walkthrough is [docs/FIRST_MECHANISM.md](@DOCS@/FIRST_MECHANISM.md).
+See `README.md` and `docs/BRINGUP.md` in talos.
 Device ids in subsystem files are placeholders until a person checks them
 at the robot and sets `commissioned = true`. Because the first commit adds
 `robot.toml` and `subsystems/*.toml`, include the trailer
@@ -296,7 +296,7 @@ def check_dir(root, parent):
     makes it an in-tree robot root), under a top-level robot code root of
     check_layers.NODE_ROOTS (bench/, examples/) or under an in-tree robot's
     directory (one holding check_layers.ROBOT_CONFIG). Anywhere else its
-    nodes escape the RULES.md 2 checks (studio/, tools/, talOS/ and
+    nodes escape the AGENTS.md layer isolation checks (studio/, tools/, talOS/ and
     controller_processor/ are not scanned, and studio/ sees privileged
     targets) or the layer mapping refuses the new top-level directory. The
     path must be relative, without `..` and without a symlinked component,

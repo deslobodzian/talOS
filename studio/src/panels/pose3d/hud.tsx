@@ -34,17 +34,21 @@ const CAMERA_PRESETS: readonly CameraPreset[] = ['iso', 'top', 'chase'];
 const HUD_UPDATE_INTERVAL_MS = 50;
 const RAD_TO_DEG = 180 / Math.PI;
 
-function fmtMeters(value: number): string {
-  return value.toFixed(2);
+export function fmtMeters(value: number): string {
+  return Number.isFinite(value) ? value.toFixed(2) : '—';
 }
 
-function fmtSignedMeters(value: number): string {
-  return (value >= 0 ? '+' : '') + value.toFixed(2);
+export function fmtSignedMeters(value: number): string {
+  return Number.isFinite(value) ? (value >= 0 ? '+' : '') + value.toFixed(2) : '—';
 }
 
-function fmtDeg(rad: number): string {
+export function fmtDeg(rad: number): string {
   const deg = rad * RAD_TO_DEG;
-  return (deg >= 0 ? '+' : '') + deg.toFixed(1);
+  return Number.isFinite(deg) ? (deg >= 0 ? '+' : '') + deg.toFixed(1) : '—';
+}
+
+function fmtSignedDeg(deg: number): string {
+  return Number.isFinite(deg) ? `${deg >= 0 ? '+' : ''}${deg.toFixed(1)}°` : '—';
 }
 
 function sceneStatusSummary(simScene: SimSceneState, connection: string): {
@@ -152,21 +156,32 @@ function readHudViewState(
   const visibleTags = simScene.scene ? countVisibleTags(vision, simScene.scene.tags) : 0;
 
   let maxWheelSlip = 0;
+  let slipFinite = true;
   let minWheelLoadN: number|null = null;
+  let loadFinite = true;
   if (wheels.available && wheels.wheels.length > 0) {
     let minLoad = Infinity;
     for (const w of wheels.wheels) {
-      maxWheelSlip = Math.max(maxWheelSlip, Math.abs(w.slip_mps));
-      minLoad = Math.min(minLoad, w.normal_force_n);
+      if (!Number.isFinite(w.slip_mps)) {
+        slipFinite = false;
+      } else {
+        maxWheelSlip = Math.max(maxWheelSlip, Math.abs(w.slip_mps));
+      }
+      if (!Number.isFinite(w.normal_force_n)) {
+        loadFinite = false;
+      } else {
+        minLoad = Math.min(minLoad, w.normal_force_n);
+      }
     }
-    if (Number.isFinite(minLoad)) minWheelLoadN = minLoad;
+    if (loadFinite && Number.isFinite(minLoad)) minWheelLoadN = minLoad;
   }
 
   const deltaHigh = !isStale && poses.delta !== null &&
       (poses.delta.position_m >= 0.25 || Math.abs(poses.delta.heading_deg) >= 5);
-  const slipWarn = !isStale && wheels.available && maxWheelSlip >= 0.25;
-  const slipSevere = !isStale && wheels.available && maxWheelSlip >= 0.75;
-  const wheelLifted = !isStale && minWheelLoadN !== null && minWheelLoadN < 5;
+  const slipWarn = !isStale && wheels.available && slipFinite && maxWheelSlip >= 0.25;
+  const slipSevere = !isStale && wheels.available && (!slipFinite || maxWheelSlip >= 0.75);
+  const wheelLifted = !isStale && ((minWheelLoadN !== null && minWheelLoadN < 5) ||
+      (wheels.available && !loadFinite));
 
   const mechanismSummary = countActiveMechanisms(mechanismRig, snapshot?.channels ?? null);
   const mechanismTooltip = formatMechanismTooltip(
@@ -182,12 +197,16 @@ function readHudViewState(
         '',
     isStale,
     deltaText: poses.delta ?
-        `${fmtMeters(poses.delta.position_m)} m · ${poses.delta.heading_deg >= 0 ? '+' : ''}${poses.delta.heading_deg.toFixed(1)}°` :
+        `${fmtMeters(poses.delta.position_m)} m · ${fmtSignedDeg(poses.delta.heading_deg)}` :
         null,
     deltaHigh,
-    slipText: wheels.available ? `${maxWheelSlip.toFixed(2)} m/s` : null,
+    slipText: wheels.available ?
+        (slipFinite ? `${maxWheelSlip.toFixed(2)} m/s` : '—') :
+        null,
     slipTone: slipSevere ? 'error' : slipWarn ? 'warn' : 'normal',
-    minLoadText: minWheelLoadN !== null ? `${Math.round(minWheelLoadN)} N` : null,
+    minLoadText: minWheelLoadN !== null ?
+        `${Math.round(minWheelLoadN)} N` :
+        (wheels.available && !loadFinite ? '—' : null),
     wheelLifted,
     tagsText: simScene.scene && simScene.scene.tags.length > 0 ?
         (vision.available ?

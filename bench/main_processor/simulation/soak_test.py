@@ -65,9 +65,9 @@ the restart's spawn.
   500 ms progress floor and must not restart or quarantine a node).
   Per-tick disabled-neutral, stall-to-neutral, and fresh-target bounds are
   proven at component tier (talOS/devices, talOS/bridge, talOS/hardware) and
-  are not re-asserted here (RULES.md 12).
+  are not re-asserted here.
 
-Host attribution (docs/TESTING.md §6.7): a hosted VM can stop every process
+Host attribution (talOS/process/host_qualification.h): a hosted VM can stop every process
 of the session at once for tens of milliseconds, after which the bridge
 rightly times the owners out. Each span bound above (a request gap, a
 resume, the restarted owner's output gap, the frozen target's age) is
@@ -130,7 +130,7 @@ RESTARTED_GAP_MS = 30
 # the bench's 100 ms command_timeout_us), requiring at least 4 enabled owner
 # ticks while a retained pre-crash target would still be accepted by age.
 REGIME_TICKS = 4
-# docs/TESTING.md §6.7, not a product bound: a member's timer dispatched this
+# Host qualification bound (not a product bound): a member's timer dispatched this
 # late, or a member silent this long past when it was due, is printed beside
 # each request gap over its owner's limit; the host probe wakes every 1 ms (a
 # 1 ms control loop's time-constraint parameters on macOS), and a wake this
@@ -407,7 +407,7 @@ class Soak(unittest.TestCase):
         stopped = None
         success = False
         # Runs from before the launch until it exits, so it spans every
-        # judged span (soak_diagnostics.HostProbe; docs/TESTING.md §6.7).
+        # judged span (soak_diagnostics.HostProbe).
         probe = soak_diagnostics.HostProbe(period_s=PROBE_PERIOD_S, stall_ms=STALL_MS)
         previous_sigterm = signal.signal(signal.SIGTERM, _sigterm_to_exit)
         try:

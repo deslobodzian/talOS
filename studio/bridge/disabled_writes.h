@@ -11,14 +11,20 @@
 //   /hw/state/driver_station, /talos/status/tuning, /autonomous/state) opened
 //   ONLY when --allow-disabled-writes is active.
 
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -186,6 +192,13 @@ class DisabledWritesManager {
                  const talos::config::RobotConfig* robot_config);
 
   void Detach() noexcept;
+  void StopWorker() noexcept;
+  void SetExternalRegistrySync(bool external) noexcept {
+    external_registry_sync_ = external;
+  }
+  std::shared_ptr<const std::atomic<bool>> alive_token() const noexcept {
+    return alive_;
+  }
 
   // Polls opt-in RTMS observers (no-op when writes_enabled == false).
   void CheckSegments(const std::optional<talos::WakeReceiver>& wake);
@@ -223,6 +236,28 @@ class DisabledWritesManager {
                               std::int64_t now_ns);
   void ObserveRegistryNodes(
       std::span<const talos::introspect::NodeSnapshot> nodes);
+  void ObserveRegistryUnavailable(std::int64_t now_ns);
+
+  struct TuningSavePlan {
+    enum class Kind { kMotor, kParam };
+    Kind kind{Kind::kMotor};
+    std::string config_path;
+    std::filesystem::path write_root;
+    std::string expected_sha256;
+    std::uint16_t motor_id{0};
+    std::uint8_t slot{0};
+    std::string subsystem;
+    std::string motor_name;
+    MotorTuningSnapshot desired_motor;
+    MotorTuningSnapshot saved_motor;
+    std::string param_key;
+    double param_value{0.0};
+  };
+
+  struct TuningSaveOutcome {
+    TuningSavePlan plan;
+    TomlPatchResult result;
+  };
 
   // REST JSON API handlers.
   ApiResponse HandleGetCapabilities(std::int64_t now_ns) const;
@@ -234,7 +269,21 @@ class DisabledWritesManager {
   ApiResponse HandlePostTuningPatch(std::string_view body);
   ApiResponse HandlePostTuningSave(std::string_view body, std::int64_t now_ns);
 
+  // Asynchronous /api/tuning/save offload: validates and prepares on the caller
+  // thread, runs TOML write + fsync + SHA-256 on a serialized worker thread,
+  // and applies state updates back on the caller thread via CompleteTuningSave.
+  std::optional<ApiResponse> StartPostTuningSave(
+      std::string_view body, std::int64_t now_ns,
+      std::function<void(TuningSaveOutcome, std::uint64_t)> on_done);
+  ApiResponse CompletePostTuningSave(const TuningSaveOutcome& outcome,
+                                     std::uint64_t generation);
+
  private:
+  struct PendingSave {
+    TuningSavePlan plan;
+    std::uint64_t generation{0};
+    std::function<void(TuningSaveOutcome, std::uint64_t)> on_done;
+  };
   struct ObserverSlot {
     std::string topic;
     std::string segment;
@@ -266,6 +315,13 @@ class DisabledWritesManager {
   void LoadConfigMetadata(const talos::config::RobotConfig& robot_config);
   void RefreshLiveTunability(std::int64_t now_ns);
   void RecomputeParamLiveTunability();
+  std::optional<ApiResponse> PrepareTuningSave(std::string_view body,
+                                               std::int64_t now_ns,
+                                               TuningSavePlan& out_plan) const;
+  static TuningSaveOutcome ExecuteTuningSave(TuningSavePlan plan);
+  ApiResponse ApplyTuningSaveOutcome(const TuningSaveOutcome& outcome,
+                                     std::uint64_t generation);
+  void SaveWorkerLoop();
   MotorTuningEntry* FindMotor(std::uint16_t motor_id);
   const MotorTuningEntry* FindMotor(std::uint16_t motor_id) const;
   ParamTuningEntry* FindParam(std::string_view subsystem, std::string_view key);
@@ -297,10 +353,21 @@ class DisabledWritesManager {
   std::vector<ParamTuningEntry> params_;
   std::int64_t last_registry_sync_ns_{0};
   bool registry_refresh_due_{true};
+  bool external_registry_sync_{false};
   bool has_registry_observation_{false};
   bool param_topic_has_reader_{false};
   std::set<std::string> live_param_subsystems_;
   std::uint32_t next_request_id_{0};
+
+  std::shared_ptr<std::atomic<bool>> alive_{
+      std::make_shared<std::atomic<bool>>(true)};
+  std::uint64_t config_generation_{0};
+  bool save_in_flight_{false};
+  bool save_stop_{false};
+  std::mutex save_mutex_;
+  std::condition_variable save_cv_;
+  std::optional<PendingSave> pending_save_;
+  std::thread save_worker_;
 
   WriterSlot auto_select_pub_;
   WriterSlot motor_tuning_pub_;

@@ -59,7 +59,7 @@ def request_to_command(records, spans=None):
 # now or publish); a RoboRIO time (sample_time_us, observed_time_us) is
 # only matched or ordered against another of the same boot, never
 # subtracted from a main-processor one, whose mapping to it is uncertain by
-# milliseconds (docs/DATA_FLOW.md).
+# milliseconds.
 
 
 def observations(records, prefix):

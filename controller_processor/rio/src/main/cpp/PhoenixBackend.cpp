@@ -293,6 +293,7 @@ PhoenixBackend::PhoenixBackend(bool is_simulation, talos::rio::RioLog* log)
   unavailable_.reserve(hw::kMaxMotors + hw::kMaxSensors + hw::kMaxLeds);
   restoring_ids_.reserve(hw::kMaxMotors + hw::kMaxSensors + hw::kMaxLeds);
   if (owned_log_) owned_log_->Start();
+  tuning_worker_ = std::thread{&PhoenixBackend::TuningWorkerLoop, this};
 #ifndef __FRC_ROBORIO__
   // WPILib's simulated battery defaults to 12 V, below a pre-match battery
   // check; rest at the charged supply sim_gateway reports instead.
@@ -300,6 +301,17 @@ PhoenixBackend::PhoenixBackend(bool is_simulation, talos::rio::RioLog* log)
     frc::sim::RoboRioSim::SetVInVoltage(units::volt_t{hw::kSimRestingSupplyV});
   }
 #endif
+}
+
+PhoenixBackend::~PhoenixBackend() {
+  {
+    const std::lock_guard lock{tuning_mutex_};
+    tuning_stop_ = true;
+  }
+  tuning_cv_.notify_all();
+  if (tuning_worker_.joinable()) tuning_worker_.join();
+  if (configure_.valid()) configure_.wait();
+  if (restore_.valid()) restore_.wait();
 }
 
 std::optional<hw::ConfigError> PhoenixBackend::last_config_error() const {
@@ -350,6 +362,7 @@ bool PhoenixBackend::Configure(const hw::Config& c) {
   // in a vendor call) and starts one for a configuration with a device, none
   // under simulation.
   can_sampler_.Reconfigure(c, is_simulation_);
+  const std::lock_guard config_lock{config_mutex_};
   const std::lock_guard devices_lock{devices_mutex_};
   restore_operations_.clear();
   unavailable_.clear();
@@ -400,8 +413,11 @@ bool PhoenixBackend::Configure(const hw::Config& c) {
                                     std::string_view bus, int can_id,
                                     const char* operation, auto op) {
     ok &= note_failure(id, name, bus, can_id, operation, op());
-    restore_operations_.push_back(
-        {id, [op = std::move(op)] { return op().IsOK(); }});
+    restore_operations_.push_back({id, [this, op = std::move(op)] {
+                                     const std::lock_guard config_lock{
+                                         config_mutex_};
+                                     return op().IsOK();
+                                   }});
   };
   const auto apply_config = [&](const auto& desc, auto* dev, const auto& cfg,
                                 const char* operation) {
@@ -417,6 +433,17 @@ bool PhoenixBackend::Configure(const hw::Config& c) {
         [dev] { return Retry([&] { return dev->OptimizeBusUtilization(); }); });
   };
   config_ = c;
+  {
+    const std::lock_guard tuning_lock{tuning_mutex_};
+    restore_motors_.clear();
+    for (const auto& motor_cfg : c.motors) {
+      if (restore_motors_.size() < restore_motors_.capacity()) {
+        restore_motors_.push_back(motor_cfg);
+      }
+    }
+    tuning_job_pending_ = false;
+    tuning_state_ = TuningStatus::kIdle;
+  }
   refresh_signals_.clear();
   refresh_group_count_ = 0;
   signals_.clear();
@@ -515,21 +542,57 @@ bool PhoenixBackend::Configure(const hw::Config& c) {
     signal_ids_.resize(signals_.size(), s.id);
     sensors_.push_back(std::move(device));
   }
-  for (const auto& m : c.motors) {
+  for (std::size_t i = 0; i < c.motors.size(); ++i) {
+    const auto& m = c.motors[i];
     ph::hardware::traits::CommonTalon* talon = nullptr;
     if (m.controller == hw::ControllerKind::kTalonFXS) {
       auto motor =
           std::make_unique<ph::hardware::TalonFXS>(m.can_id, ph::CANBus{m.bus});
-      apply_config(m, motor.get(), BuildTalonFxsConfig(c, m),
-                   "apply_talonfxs_config");
+      auto* raw_motor = motor.get();
+      ok &= note_failure(m.id, m.name, m.bus, m.can_id, "apply_talonfxs_config",
+                         Retry([&] {
+                           return raw_motor->GetConfigurator().Apply(
+                               BuildTalonFxsConfig(c, m));
+                         }));
+      restore_operations_.push_back(
+          {m.id, [this, i, raw_motor] {
+             const std::lock_guard config_lock{config_mutex_};
+             hw::MotorConfig latest{};
+             {
+               const std::lock_guard tuning_lock{tuning_mutex_};
+               latest = restore_motors_[i];
+             }
+             return Retry([&] {
+                      return raw_motor->GetConfigurator().Apply(
+                          BuildTalonFxsConfig(config_, latest));
+                    })
+                 .IsOK();
+           }});
       talon = motor.get();
       motors_.push_back(nullptr);
       fxs_motors_.push_back(std::move(motor));
     } else {
       auto motor =
           std::make_unique<ph::hardware::TalonFX>(m.can_id, ph::CANBus{m.bus});
-      apply_config(m, motor.get(), BuildTalonConfig(c, m),
-                   "apply_talonfx_config");
+      auto* raw_motor = motor.get();
+      ok &= note_failure(
+          m.id, m.name, m.bus, m.can_id, "apply_talonfx_config", Retry([&] {
+            return raw_motor->GetConfigurator().Apply(BuildTalonConfig(c, m));
+          }));
+      restore_operations_.push_back(
+          {m.id, [this, i, raw_motor] {
+             const std::lock_guard config_lock{config_mutex_};
+             hw::MotorConfig latest{};
+             {
+               const std::lock_guard tuning_lock{tuning_mutex_};
+               latest = restore_motors_[i];
+             }
+             return Retry([&] {
+                      return raw_motor->GetConfigurator().Apply(
+                          BuildTalonConfig(config_, latest));
+                    })
+                 .IsOK();
+           }});
       talon = motor.get();
       motors_.push_back(std::move(motor));
       fxs_motors_.push_back(nullptr);
@@ -576,8 +639,11 @@ bool PhoenixBackend::Configure(const hw::Config& c) {
           return other.id == m.master_id && other.foc;
         });
     if (!needs_pro && !master_foc) return;
-    restore_operations_.push_back(
-        {m.id, [this, i] { return RestoreProLicence(i); }});
+    restore_operations_.push_back({m.id, [this, i] {
+                                     const std::lock_guard config_lock{
+                                         config_mutex_};
+                                     return RestoreProLicence(i);
+                                   }});
     if (licence_refused_[i]) return;  // Its master's refusal took it.
     ctre::phoenix::StatusCode status;
     const auto licensed = ReadProLicence(i, status);

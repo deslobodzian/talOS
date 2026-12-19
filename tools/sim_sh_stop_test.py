@@ -7,7 +7,7 @@ simulation exits early, and that SIGTERM to this test kills the sim.sh groups
 it started.
 
 Each runs sim.sh in sim_sh_test_support's scratch workspace, on stub
-processes that take real time (the integration lane, docs/TESTING.md §9).
+processes that take real time (the integration lane, REQ-DEV-25).
 """
 
 import atexit

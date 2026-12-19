@@ -122,8 +122,8 @@ class Controller {
   std::jthread thread_;
 };
 
-// Polls `done` until it holds. The deadline only bounds a hang
-// (docs/TESTING.md §6.3): the launcher's describe probes and spawns come
+// Polls `done` until it holds. The deadline only bounds a hang:
+// the launcher's describe probes and spawns come
 // first, slowly under a sanitizer.
 template <typename Done>
 bool Eventually(Done done) {

@@ -699,7 +699,7 @@ class BenchFaultsTest(unittest.TestCase):
 
 
 class HostQualificationTest(unittest.TestCase):
-    """Unit tests for `[HOST_UNQUALIFIED]` failure tagging (docs/TESTING.md §6.7)."""
+    """Unit tests for `[HOST_UNQUALIFIED]` failure tagging (talOS/process/host_qualification.h)."""
 
     def test_quiet_host_failure_stays_unlabelled(self):
         quiet_records = [

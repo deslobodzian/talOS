@@ -832,7 +832,7 @@ TEST(HardwareNodeTest, TheLivenessSampleRidesEveryPass) {
   while (now_us < idle_end_us) wait = pass(wait.until_us);
 }
 
-// RULES.md 3: the bridge's loop allocates nothing in steady state: a
+// REQ-RT-06: the bridge's loop allocates nothing in steady state: a
 // configured link with a State every millisecond (answering each clock
 // probe), a Driver Station packet every 20 ms, two owners' requests every
 // 5 ms, the merged command, /hw/status, and each Pass() Run() makes: the
@@ -1176,7 +1176,7 @@ TEST(HardwareNodeTest, PersistentTransientReceiveErrorsDoNotBusySpinPass) {
   EXPECT_EQ(node.wakeups().throttled, 0u);
 }
 
-// RULES.md 3: config pushes executed on the RT bridge loop (initial push,
+// REQ-RT-06: config pushes executed on the RT bridge loop (initial push,
 // retry after enabled refusal, or gateway reboot) must not heap-allocate.
 // REQ-RT-06
 TEST(HardwareNodeTest, PushConfigDuringTickDoesNotAllocate) {

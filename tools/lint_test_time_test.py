@@ -149,7 +149,7 @@ class LintTestTimeTest(unittest.TestCase):
                 failures, out = lint(files, allowlist)
                 self.assertEqual(failures, expected, out)
 
-    # docs/TESTING.md §6.1, §9: a test's reviewed reason starts with its
+    # REQ-DEV-25: a test's reviewed reason starts with its
     # lane, checked against the tags of the test rule the file belongs to,
     # so an untagged target the fast lane runs cannot be listed as an
     # integration test, nor listed with no lane at all.
@@ -214,7 +214,7 @@ class LintTestTimeTest(unittest.TestCase):
         self.assertEqual(owned, {"tools/probe_test.py":
                                  {("//tools:probe_test", "fast")}})
 
-    # REQ-RT-17 (docs/TESTING.md §6.1, §9; AGENTS.md "Verification practice"
+    # REQ-RT-17 (REQ-DEV-25; AGENTS.md "Verification & comments"
     # 7): a lane claim the lint cannot check against the rule that runs the
     # file fails, or is printed as unverified; it never passes silently.
     def test_a_lane_claim_no_rule_can_confirm_fails_closed(self):
@@ -406,7 +406,7 @@ class LintTestTimeTest(unittest.TestCase):
                 self.assertEqual(failures, expected, out)
                 self.assertIn(said, out)
 
-    # REQ-RT-17, docs/TESTING.md §6.1: a RealtimeEventLoop's run_for waits
+    # REQ-RT-17, deterministic timing: a RealtimeEventLoop's run_for waits
     # real time and Poller::now() reads the node clock, so a test source
     # using either hits; a SimulatedEventLoop's run_for is simulated time,
     # and the loop is judged by the nearest declaration of its name.
@@ -475,7 +475,7 @@ class LintTestTimeTest(unittest.TestCase):
         })
         self.assertEqual(failures, 0, out)
 
-    # docs/TESTING.md §6.1: a wait on no descriptor is a sleep, a timer
+    # Deterministic timing: a wait on no descriptor is a sleep, a timer
     # thread waits on the wall clock, and POSIX or Python's other clocks
     # are clock reads; a wait on a descriptor, or with no timeout, is not.
     def test_descriptorless_waits_and_other_clocks_are_caught_in_tests(self):

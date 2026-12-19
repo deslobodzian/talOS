@@ -40,9 +40,12 @@ import {listPanelIds} from '../src/layout/tree';
 import {panelById} from '../src/panels/registry';
 import {
   createSimDsFlushQueue,
+  createSimDsKeyDownHandler,
   postSimDsPayload,
+  registerSimDsWindowListeners,
   simDsPanel,
   SimDsPanelView,
+  type ControlState,
   type SimDsViewProps,
 } from '../src/panels/sim_ds';
 
@@ -460,4 +463,124 @@ test('Sim DS panel is registered, Sim preset wires pose3d + sim_ds + robot, and 
       {mode: 'disabled', enabled: false, alliance: 'Red'});
   assert.equal(mismatch.mismatch, true);
   assert.equal(mismatch.tone, 'warn');
+});
+
+// REQ-DEV-05, REQ-SAFE-35: SimDsPanel registers keydown in capture phase and
+// calls preventDefault() + stopPropagation() on Space E-stop and active
+// DRIVE_KEY_CODES so Shell transport shortcuts cannot intercept them, while
+// still respecting text inputs.
+test('SimDsPanel capture-phase keydown preempts Shell bubble shortcuts and respects text inputs', () => {
+  const calls: Array<{phase: 'add'|'remove'; type: string; capture: boolean}> = [];
+  const captureListeners: Array<(e: KeyboardEvent) => void> = [];
+  const bubbleListeners: Array<(e: KeyboardEvent) => void> = [];
+
+  const fakeWindow = {
+    addEventListener(type: string, listener: EventListenerOrEventListenerObject,
+                     options?: boolean|AddEventListenerOptions) {
+      const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
+      calls.push({phase: 'add', type, capture});
+      if (type === 'keydown') {
+        const fn = listener as (e: KeyboardEvent) => void;
+        (capture ? captureListeners : bubbleListeners).push(fn);
+      }
+    },
+    removeEventListener(type: string, _listener: EventListenerOrEventListenerObject,
+                        options?: boolean|EventListenerOptions) {
+      const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
+      calls.push({phase: 'remove', type, capture});
+    },
+  };
+
+  let state: ControlState = {
+    controlling: true,
+    mode: 'teleop',
+    enabled: true,
+    estop: false,
+    alliance: 'blue',
+    station: 1,
+    keyboardEnabled: true,
+    axisProfile: 'sim_axis2',
+  };
+  const pressedKeys = new Set<string>();
+  const sent: Array<{estop: boolean; force?: boolean; zero?: boolean}> = [];
+  let resetCount = 0;
+
+  const onKeyDown = createSimDsKeyDownHandler({
+    getState: () => state,
+    setState: next => { state = next; },
+    resetKeyboardInput: () => {
+      resetCount++;
+      pressedKeys.clear();
+    },
+    pressedKeys,
+    sendPayload: async (nextState, extra) => {
+      sent.push({estop: nextState.estop, force: extra?.force, zero: extra?.zero});
+    },
+    sampleInput: () => ({axes: [0, 0, 0, 0, 0, 0], buttons: 0}),
+    onDisplayChange: () => {},
+  });
+
+  // Register Shell-like bubble listener BEFORE SimDsPanel to verify capture order.
+  let shellSawEvent = 0;
+  fakeWindow.addEventListener('keydown', (e: Event) => {
+    const ke = e as KeyboardEvent;
+    if (!ke.defaultPrevented) shellSawEvent++;
+  });
+
+  const unregister = registerSimDsWindowListeners(fakeWindow, {
+    onKeyDown,
+    onKeyUp: () => {},
+    onBlur: () => {},
+    onGamepadChange: () => {},
+  });
+
+  assert.equal(
+      calls.filter(c => c.phase === 'add' && c.type === 'keydown').at(-1)?.capture,
+      true);
+
+  const dispatch = (code: string, target: unknown = {tagName: 'DIV'}) => {
+    let defaultPrevented = false;
+    let stopped = false;
+    const event = {
+      code,
+      key: code === 'Space' ? ' ' : code,
+      target,
+      get defaultPrevented() { return defaultPrevented; },
+      preventDefault() { defaultPrevented = true; },
+      stopPropagation() { stopped = true; },
+    } as unknown as KeyboardEvent;
+    for (const fn of captureListeners) fn(event);
+    if (!stopped) {
+      for (const fn of bubbleListeners) fn(event);
+    }
+    return {defaultPrevented, stopped};
+  };
+
+  // 1. ArrowLeft while keyboardEnabled=true is captured and stopped before Shell.
+  const arrowRes = dispatch('ArrowLeft');
+  assert.equal(arrowRes.defaultPrevented, true);
+  assert.equal(arrowRes.stopped, true);
+  assert.equal(pressedKeys.has('ArrowLeft'), true);
+  assert.equal(shellSawEvent, 0);
+
+  // 2. Text input target is never hijacked by SimDsPanel.
+  const inputRes = dispatch('Space', {tagName: 'INPUT'});
+  assert.equal(inputRes.defaultPrevented, false);
+  assert.equal(inputRes.stopped, false);
+  assert.equal(state.estop, false);
+  assert.equal(shellSawEvent, 1);
+
+  // 3. Space outside text input triggers instant E-stop, calls preventDefault +
+  //    stopPropagation, and never reaches Shell transport play/pause.
+  const spaceRes = dispatch('Space');
+  assert.equal(spaceRes.defaultPrevented, true);
+  assert.equal(spaceRes.stopped, true);
+  assert.equal(state.estop, true);
+  assert.equal(state.enabled, false);
+  assert.equal(resetCount, 1);
+  assert.deepEqual(sent.at(-1), {estop: true, force: true, zero: true});
+  assert.equal(shellSawEvent, 1);
+
+  unregister();
+  assert.equal(calls.find(c => c.phase === 'remove' && c.type === 'keydown')?.capture, true);
 });

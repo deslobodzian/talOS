@@ -548,7 +548,7 @@ class CheckNodeMatrixTest(unittest.TestCase):
                 )
 
     # REQ-SAFE-07: a node whose subsystem config owns a motor, digital or
-    # PWM output is an actuator (ARCHITECTURE.md "The tick"), however its
+    # PWM output is an actuator (REQ-SAFE-07), however its
     # sources spell the device, so it needs all twelve cases, not the
     # observer's four.
     def test_a_config_that_owns_an_output_makes_the_node_an_actuator(self):

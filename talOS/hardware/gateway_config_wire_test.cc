@@ -891,7 +891,7 @@ TEST(ConfigWire, RejectsCeilingViolations) {
 }
 
 // Chunk headers and ACKs are little-endian on the wire whatever the host's
-// byte order, like every other payload (docs/DATA_FLOW.md).
+// byte order, like every other payload (REQ-CONTRACT-03).
 // REQ-CONTRACT-03
 TEST(ConfigWire, ChunkHeaderAndAckAreLittleEndian) {
   // Explicit 24-byte LE golden vector with distinct non-zero bytes in every

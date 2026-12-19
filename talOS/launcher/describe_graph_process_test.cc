@@ -1,5 +1,5 @@
 // DescribeGraph and ProbeDescribe against shell stubs they fork and exec:
-// the integration lane (docs/TESTING.md §2), kept out of describe_graph_test.
+// the integration lane, kept out of describe_graph_test.
 // The stubs answer at once; each case is judged by what the probe reports.
 #include <gtest/gtest.h>
 

@@ -5,7 +5,7 @@
 // inside a frame are relative to `base`.
 
 export const MAX_FRAME_BYTES = 16384;
-// The dictionary limits of talOS/telemetry/wire.h (docs/DATA_FLOW.md): the
+// The dictionary limits of talOS/telemetry/wire.h (REQ-CONTRACT-28): the
 // producer never emits past them and Studio decodes up to exactly them, so no
 // dictionary the producer emits blanks the stream.
 export const MAX_DICTIONARY_STRING_BYTES = 256;

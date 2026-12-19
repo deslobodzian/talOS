@@ -3,7 +3,7 @@
 `tools/check_layers.py` and `tools/slow_tests.py` run `bazel query
 --keep_going`, which exits 3 when some package cannot load; some external
 packages cannot load on every host (opencv's Android branch;
-docs/DEVELOPMENT.md §5). Each accepts an exit 3 only when
+pre-push checks). Each accepts an exit 3 only when
 `exit_3_is_external_only` says every error came from an external `@`
 repository.
 

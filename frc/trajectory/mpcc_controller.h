@@ -38,7 +38,7 @@ struct AdmmSolveStats;
 inline constexpr int kMpccHorizon = 20;
 
 // Hard upper bound on MpccConfig::max_iterations to guarantee bounded per-tick
-// worst-case compute time inside control loops (RULES.md 3).
+// worst-case compute time inside control loops (REQ-RT-07).
 inline constexpr int kMaxMpccIterations = 100;
 
 // Configuration for MpccController. Validated by the constructor, which throws

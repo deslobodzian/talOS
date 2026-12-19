@@ -88,3 +88,21 @@ py_test(
     },
     deps = ["@rules_python//python/runfiles"],
 )
+
+# REQ-DEV-33: staged talOS C++ sources in :rio_stage_manifest match
+# build.gradle's explicit include allowlist without drifting.
+py_test(
+    name = "rio_sources_sync_test",
+    size = "small",
+    srcs = ["rio_sources_sync_test.py"],
+    data = [
+        "build.gradle",
+        ":rio_stage_manifest",
+    ],
+    env = {
+        "RIO_BUILD_GRADLE": "$(rlocationpath build.gradle)",
+        "RIO_STAGE_MANIFEST": "$(rlocationpath :rio_stage_manifest)",
+    },
+    legacy_create_init = False,
+    deps = ["@rules_python//python/runfiles"],
+)

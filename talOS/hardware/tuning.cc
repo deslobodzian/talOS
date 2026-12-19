@@ -45,23 +45,13 @@ bool ValidateMotorTuning(const MotorConfig& motor,
                          const MotorTuningRequest& req) noexcept {
   if (motor.master_id != 0) return false;
   if (req.slot > kMaxTuningSlot) return false;
-  if (!GainsFinite(req.gains)) return false;
-  if (!MotionMagicFinite(req.cruise_velocity_rps, req.acceleration_rps2,
-                         req.jerk_rps3, req.motion_magic_expo_kv,
-                         req.motion_magic_expo_ka)) {
-    return false;
-  }
-  if (req.gains.p < 0.0 || req.gains.i < 0.0 || req.gains.d < 0.0 ||
-      req.gains.s < 0.0 || req.gains.v < 0.0 || req.gains.a < 0.0) {
-    return false;
-  }
-  if (req.cruise_velocity_rps < 0.0 || req.acceleration_rps2 < 0.0 ||
-      req.jerk_rps3 < 0.0 || req.motion_magic_expo_kv < 0.0 ||
-      req.motion_magic_expo_ka < 0.0) {
-    return false;
-  }
-  if (req.cruise_velocity_rps > motor.max_velocity_rps) return false;
-  return true;
+  return detail::ValidateGains(req.gains, motor.name.view(), req.slot,
+                               /*throw_on_error=*/false) &&
+         detail::ValidateMotionMagic(
+             req.cruise_velocity_rps, motor.max_velocity_rps,
+             req.acceleration_rps2, req.jerk_rps3, req.motion_magic_expo_kv,
+             req.motion_magic_expo_ka, motor.name.view(),
+             /*throw_on_error=*/false);
 }
 
 bool ApplyTuningToConfig(Config& config, const MotorTuningRequest& req,

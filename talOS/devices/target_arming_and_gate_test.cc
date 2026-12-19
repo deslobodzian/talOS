@@ -720,7 +720,7 @@ TEST(OperatorArmingBlocker, RecordsBlockingInputWhileDisarmedAndClearsOnArm) {
   EXPECT_TRUE(ThrowsLogicErrorOffThread([&] { (void)op.arming.blocker(); }));
 }
 
-// The live-target gate at the devices flush (RULES.md 1): a tick drives only
+// The live-target gate at the devices flush (REQ-SAFE-01): a tick drives only
 // when one of the node's Targets returned a target from a get() made during
 // that update(). Every node here owns a motor, a digital output and a PWM
 // output and sets them in update(); the robot is enabled in teleop.

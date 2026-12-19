@@ -358,9 +358,9 @@ class BandwidthTest(unittest.TestCase):
         self.assertTrue(result["excess_refused"])
         self.assertEqual(result["stats"]["clients"], 4)
         self.assertGreaterEqual(int(result["stats"]["refused"]), 1)
-        # docs/DATA_FLOW.md "Studio's bridge sends at most
-        # 160,000 B/s": with no dashboard layout every send is charged to one
-        # shared bucket of R = 160,000 B/s (EgressBudget::kBytesPerSecond)
+        # Studio's bridge sends at most 160,000 B/s (REQ-OPS-30): with no
+        # dashboard layout every send is charged to one shared bucket of R =
+        # 160,000 B/s (EgressBudget::kBytesPerSecond)
         # holding at most the 64,000 B burst (EgressBudget::kBurstBytes), so
         # t seconds after it listens the bridge has sent at most
         # R x t + 64,000 B. elapsed_s runs from "listening" to after the

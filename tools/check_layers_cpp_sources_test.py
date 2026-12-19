@@ -767,7 +767,7 @@ class CheckNodeSourcesTest(unittest.TestCase):
                 self.assertRaises(RuntimeError):
             policy.tracked_files()
 
-    # REQ-SAFE-42, REQ-SAFE-41 (RULES.md 1 & RULES.md 8)
+    # REQ-SAFE-42, REQ-SAFE-41 (AGENTS.md#hard-boundaries)
     def test_is_test_or_fixture_path(self):
         for path in (
                 "bench/arm/node_test.cc",
@@ -797,7 +797,7 @@ class CheckNodeSourcesTest(unittest.TestCase):
             with self.subTest(expected_false=path):
                 self.assertFalse(policy._is_test_or_fixture_path(path))
 
-    # REQ-SAFE-42, REQ-SAFE-41 (RULES.md 1 & RULES.md 8)
+    # REQ-SAFE-42, REQ-SAFE-41 (AGENTS.md#hard-boundaries)
     def test_robot_cpp_refuses_untargeted_outputs_and_target_envelope(self):
         for name, path, body, expected in (
                 ("qualified_allow_untargeted_outputs", "bench/arm/arm.cc",
@@ -861,7 +861,7 @@ class CheckNodeSourcesTest(unittest.TestCase):
         self.assertEqual(failures, 0, out)
 
         # Test files and testdata fixtures may call AllowUntargetedOutputs and
-        # inspect TargetEnvelope, while RULES.md 2 internal bans still hold.
+        # inspect TargetEnvelope, while REQ-SAFE-27 internal bans still hold.
         for path in (
                 "bench/arm/node_test.cc",
                 "bench/arm/node_test.h",

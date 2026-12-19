@@ -6,8 +6,9 @@
 # robotpy-native-wpimath and robotpy-wpimath must stay on the WPILib release
 # GradleRIO pins; wrapper post-releases may extend the native release.
 # //controller_processor/rio:wpilib_lockstep_test checks them.
-flatbuffers==25.12.19 \
-    --hash=sha256:7634f50c427838bb021c2d66a3d1168e9d199b0607e6329399f04846d42e20b4
+flatbuffers==25.9.23 \
+    --hash=sha256:255538574d6cb6d0a79a17ec8bc0d30985913b87513a01cce8bcdb6b4c44d0e2 \
+    --hash=sha256:676f9fa62750bb50cf531b42a0a2a118ad8f7f797a511eda12881c016f093b12
 gtsam==4.3.0 \
     --hash=sha256:17ba2389d2fdce4bbe15261e2655d78ed1a20c5b4b3df52f65b2cced73ad7ac1 \
     --hash=sha256:07deb2aa005f7bbe0b42906623a6c5314804d50b32ebc0e2a53de468546c97d8 \

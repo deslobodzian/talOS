@@ -1,6 +1,6 @@
 // /hw/status alerts, config-ack and decode-failure logging, Driver Station
 // boundary checks, clock-limit guards, and CLI flag validation on HardwareNode
-// through the in-process gateway on synthetic time (docs/TESTING.md §2, §9).
+// through the in-process gateway on synthetic time (fast component lane).
 
 #include <gtest/gtest.h>
 

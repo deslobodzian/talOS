@@ -101,7 +101,7 @@ class Node {
   // an array element of the wrong type, throws. Reading a key in the
   // constructor declares it, present or not: --describe reports every key
   // the constructor read, and the launcher refuses a subsystem key that no
-  // node read (docs/NODE_DEVELOPMENT_GUIDE.md#parameters). A key read only
+  // node read (REQ-DEV-03). A key read only
   // after construction (update(), a callback) is not declared.
   template <class T>
   T param(std::string_view key, T fallback) const;
@@ -127,7 +127,7 @@ class Node {
   // to "/<name>/<topic>"; [subsystems.<name>.remap] can redirect any topic.
   // publish and publish_bytes throw std::invalid_argument for a topic that
   // resolves under /hw/request: only the devices layer writes a hardware
-  // request (talOS/devices, RULES.md 2), and its request is never remapped.
+  // request (talOS/devices, REQ-SAFE-27), and its request is never remapped.
   // A node receives messages right before each of its timers (update(),
   // every()), and otherwise sleeps; passing `on_message` with
   // Wake::kOnPublish (the default) makes a publication on that topic also

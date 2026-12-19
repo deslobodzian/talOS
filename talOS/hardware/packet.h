@@ -20,7 +20,8 @@ struct Packet {
                                : std::span<const uint8_t>{};
   }
 };
-static_assert(sizeof(Packet) == 1436, "Update docs/DATA_FLOW.md");
+static_assert(sizeof(Packet) == 1436,
+              "Packet size changed; update tools/data_flow_sizes_test.cc");
 
 // The topics either end of the controller link is addressed by.
 //

@@ -23,7 +23,7 @@ cc_library(
 )
 
 # Private header target for node.cc's implementation_deps so talOS/node/access.h
-# never enters downstream robot-node compile sandboxes (RULES.md 2).
+# never enters downstream robot-node compile sandboxes (REQ-SAFE-27).
 cc_library(
     name = "access_hdr",
     hdrs = ["access.h"],
@@ -37,7 +37,7 @@ cc_library(
 # The node authoring API: talos::Node, Subscription, Publisher, StateMachine,
 # talos::Run and TALOS_NODE. Generic: no hardware (see //talOS/devices).
 # Internal framework deps stay in implementation_deps so their headers are
-# excluded from downstream robot-node compile sandboxes (RULES.md 2).
+# excluded from downstream robot-node compile sandboxes (REQ-SAFE-27).
 cc_library(
     name = "node",
     srcs = [
@@ -115,7 +115,7 @@ cc_library(
 )
 
 # talos::testing::AllocationProbe: counts one thread's heap allocations, for
-# the RULES.md 3 check that a node's update() allocates nothing. On glibc it
+# the REQ-RT-06 check that a node's update() allocates nothing. On glibc it
 # replaces malloc, so it links into the test binary itself.
 cc_library(
     name = "allocation_probe",
@@ -137,7 +137,7 @@ cc_test(
     ],
 )
 
-# RULES.md 3 for the event log's gap path (talOS/events may not depend on
+# REQ-RT-06 for the event log's gap path (talOS/events may not depend on
 # the probe's layer).
 cc_test(
     name = "log_writer_allocation_test",
@@ -405,7 +405,7 @@ cc_test(
 
 # A node on the realtime loop and RTMS, on the host's clock: freshness from
 # the slot's publication time and steady-state allocations on the path a live
-# run takes. The integration lane (docs/TESTING.md §2), out of node_test's.
+# run takes. The integration lane, out of node_test's.
 cc_test(
     name = "node_real_clock_test",
     size = "small",

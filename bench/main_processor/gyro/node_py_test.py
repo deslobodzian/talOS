@@ -2,7 +2,7 @@
 the bench's configuration/robot.toml, so the bench motors stay connected
 beside the Pigeon.
 
-BenchGyroTest is the node test matrix for an observer, docs/TESTING.md §7
+BenchGyroTest is the node test matrix for an observer (tools/check_node_matrix.py
 (the case names are the matrix's, which //tools:check_node_matrix looks
 for), plus the gyro's own cases. The node owns no actuator and reads no
 target, so the actuator cases do not apply.
@@ -22,10 +22,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG = runfiles.Create().Rlocation(os.environ["TALOS_TEST_CONFIG"])
 bench = talos.load(os.path.join(HERE, "gyro.py"))
 
-# GyroState's slot size, recorded in docs/DATA_FLOW.md; the Python node's
-# static_assert (RULES.md 9): a changed field fails the test at import.
+# GyroState's slot size, pinned by static_assert in the C++ header and checked here:
+# a changed field fails the test at import.
 if GyroState.SizeOf() != 48:
-    raise AssertionError("GyroState size changed; update docs/DATA_FLOW.md")
+    raise AssertionError("GyroState size changed; update GyroState size assertion")
 
 # std::numeric_limits<std::uint64_t>::max(): an unknown age.
 UNKNOWN = 2**64 - 1

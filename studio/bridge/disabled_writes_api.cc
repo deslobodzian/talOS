@@ -318,8 +318,9 @@ ApiResponse DisabledWritesManager::HandlePostTuningPatch(
                         "kind must be 'motor' or 'param'");
 }
 
-ApiResponse DisabledWritesManager::HandlePostTuningSave(std::string_view body,
-                                                        std::int64_t now_ns) {
+std::optional<ApiResponse> DisabledWritesManager::PrepareTuningSave(
+    std::string_view body, std::int64_t now_ns,
+    TuningSavePlan& out_plan) const {
   namespace dwi = disabled_writes_internal;
   if (!writes_enabled_) {
     return dwi::JsonError(dwi::kHttpMethodNotAllowed,
@@ -345,16 +346,6 @@ ApiResponse DisabledWritesManager::HandlePostTuningSave(std::string_view body,
   }
 
   const std::string kind = req["kind"].get<std::string>();
-  const auto format_save_error = [](const TomlPatchResult& res) -> ApiResponse {
-    json doc{{"ok", false}, {"error", res.error}};
-    if (!res.error_code.empty()) doc["code"] = res.error_code;
-    if (!res.expected_sha256.empty()) {
-      doc["expected_sha256"] = res.expected_sha256;
-    }
-    if (!res.sha256.empty()) doc["actual_sha256"] = res.sha256;
-    return {res.status, doc.dump()};
-  };
-
   if (kind == "motor") {
     if (!save_toml_supported_) {
       return dwi::JsonError(
@@ -372,7 +363,7 @@ ApiResponse DisabledWritesManager::HandlePostTuningSave(std::string_view body,
         static_cast<std::size_t>(slot_int) > dwi::kMaxMotorSlotIndex) {
       return dwi::JsonError(dwi::kHttpBadRequest, "slot must be 0, 1, or 2");
     }
-    MotorTuningEntry* motor =
+    const MotorTuningEntry* motor =
         FindMotor(static_cast<std::uint16_t>(motor_id_int));
     if (motor == nullptr) {
       return dwi::JsonError(dwi::kHttpBadRequest, "unknown motor_id");
@@ -381,29 +372,18 @@ ApiResponse DisabledWritesManager::HandlePostTuningSave(std::string_view body,
       return dwi::JsonError(dwi::kHttpBadRequest,
                             "cannot save follower motor directly");
     }
-    const auto slot = static_cast<std::uint8_t>(slot_int);
-    const MotorTuningSnapshot desired =
+    out_plan.kind = TuningSavePlan::Kind::kMotor;
+    out_plan.config_path = config_path_;
+    out_plan.write_root = write_root_;
+    out_plan.expected_sha256 = std::move(expected_sha256);
+    out_plan.motor_id = motor->id;
+    out_plan.slot = static_cast<std::uint8_t>(slot_int);
+    out_plan.subsystem = motor->subsystem;
+    out_plan.motor_name = motor->motor_name;
+    out_plan.desired_motor =
         motor->requested ? *motor->requested : motor->saved;
-    const TomlPatchResult saved = SaveMotorTomlPatch(
-        config_path_, write_root_, motor->subsystem, motor->motor_name, slot,
-        desired, motor->saved, expected_sha256);
-    if (!saved.ok) return format_save_error(saved);
-
-    motor->saved.slots[slot] = desired.slots[slot];
-    motor->saved.cruise_velocity_rps = desired.cruise_velocity_rps;
-    motor->saved.acceleration_rps2 = desired.acceleration_rps2;
-    motor->saved.jerk_rps3 = desired.jerk_rps3;
-    motor->saved.motion_magic_expo_kv = desired.motion_magic_expo_kv;
-    motor->saved.motion_magic_expo_ka = desired.motion_magic_expo_ka;
-    if (motor->requested && *motor->requested == motor->saved) {
-      motor->requested.reset();
-    }
-    config_sha256_ = saved.sha256;
-    return {dwi::kHttpOk, json{{"ok", true},
-                               {"path", saved.target_file},
-                               {"sha256", saved.sha256},
-                               {"toml_patch", saved.toml_patch}}
-                              .dump()};
+    out_plan.saved_motor = motor->saved;
+    return std::nullopt;
   }
 
   if (kind == "param") {
@@ -423,7 +403,7 @@ ApiResponse DisabledWritesManager::HandlePostTuningSave(std::string_view body,
           dwi::kHttpNotImplemented,
           "TOML save is not enabled (no writable --config-write-root)");
     }
-    ParamTuningEntry* param = FindParam(subsystem, key);
+    const ParamTuningEntry* param = FindParam(subsystem, key);
     if (param == nullptr) {
       return dwi::JsonError(
           dwi::kHttpBadRequest,
@@ -437,22 +417,158 @@ ApiResponse DisabledWritesManager::HandlePostTuningSave(std::string_view body,
                               "value must be a finite number");
       }
     }
-    const TomlPatchResult saved = SaveParamTomlPatch(
-        config_path_, write_root_, subsystem, key, value, expected_sha256);
-    if (!saved.ok) return format_save_error(saved);
-
-    param->saved_value = value;
-    param->requested_value.reset();
-    config_sha256_ = saved.sha256;
-    return {dwi::kHttpOk, json{{"ok", true},
-                               {"path", saved.target_file},
-                               {"sha256", saved.sha256},
-                               {"toml_patch", saved.toml_patch}}
-                              .dump()};
+    out_plan.kind = TuningSavePlan::Kind::kParam;
+    out_plan.config_path = config_path_;
+    out_plan.write_root = write_root_;
+    out_plan.expected_sha256 = std::move(expected_sha256);
+    out_plan.subsystem = subsystem;
+    out_plan.param_key = key;
+    out_plan.param_value = value;
+    return std::nullopt;
   }
 
   return dwi::JsonError(dwi::kHttpBadRequest,
                         "kind must be 'motor' or 'param'");
+}
+
+DisabledWritesManager::TuningSaveOutcome
+DisabledWritesManager::ExecuteTuningSave(TuningSavePlan plan) {
+  TuningSaveOutcome outcome;
+  outcome.plan = std::move(plan);
+  if (outcome.plan.kind == TuningSavePlan::Kind::kMotor) {
+    outcome.result = SaveMotorTomlPatch(
+        outcome.plan.config_path, outcome.plan.write_root,
+        outcome.plan.subsystem, outcome.plan.motor_name, outcome.plan.slot,
+        outcome.plan.desired_motor, outcome.plan.saved_motor,
+        outcome.plan.expected_sha256);
+  } else {
+    outcome.result = SaveParamTomlPatch(
+        outcome.plan.config_path, outcome.plan.write_root,
+        outcome.plan.subsystem, outcome.plan.param_key,
+        outcome.plan.param_value, outcome.plan.expected_sha256);
+  }
+  return outcome;
+}
+
+ApiResponse DisabledWritesManager::ApplyTuningSaveOutcome(
+    const TuningSaveOutcome& outcome, std::uint64_t generation) {
+  namespace dwi = disabled_writes_internal;
+  const TomlPatchResult& saved = outcome.result;
+  if (!saved.ok) {
+    json doc{{"ok", false}, {"error", saved.error}};
+    if (!saved.error_code.empty()) doc["code"] = saved.error_code;
+    if (!saved.expected_sha256.empty()) {
+      doc["expected_sha256"] = saved.expected_sha256;
+    }
+    if (!saved.sha256.empty()) doc["actual_sha256"] = saved.sha256;
+    return {saved.status, doc.dump()};
+  }
+
+  if (generation == config_generation_) {
+    if (outcome.plan.kind == TuningSavePlan::Kind::kMotor) {
+      if (MotorTuningEntry* motor = FindMotor(outcome.plan.motor_id)) {
+        motor->saved.slots[outcome.plan.slot] =
+            outcome.plan.desired_motor.slots[outcome.plan.slot];
+        motor->saved.cruise_velocity_rps =
+            outcome.plan.desired_motor.cruise_velocity_rps;
+        motor->saved.acceleration_rps2 =
+            outcome.plan.desired_motor.acceleration_rps2;
+        motor->saved.jerk_rps3 = outcome.plan.desired_motor.jerk_rps3;
+        motor->saved.motion_magic_expo_kv =
+            outcome.plan.desired_motor.motion_magic_expo_kv;
+        motor->saved.motion_magic_expo_ka =
+            outcome.plan.desired_motor.motion_magic_expo_ka;
+        if (motor->requested && *motor->requested == motor->saved) {
+          motor->requested.reset();
+        }
+      }
+    } else {
+      if (ParamTuningEntry* param =
+              FindParam(outcome.plan.subsystem, outcome.plan.param_key)) {
+        param->saved_value = outcome.plan.param_value;
+        param->requested_value.reset();
+      }
+    }
+    config_sha256_ = saved.sha256;
+  }
+
+  return {dwi::kHttpOk, json{{"ok", true},
+                             {"path", saved.target_file},
+                             {"sha256", saved.sha256},
+                             {"toml_patch", saved.toml_patch}}
+                            .dump()};
+}
+
+ApiResponse DisabledWritesManager::HandlePostTuningSave(std::string_view body,
+                                                        std::int64_t now_ns) {
+  TuningSavePlan plan;
+  if (auto immediate = PrepareTuningSave(body, now_ns, plan)) {
+    return *immediate;
+  }
+  const TuningSaveOutcome outcome = ExecuteTuningSave(std::move(plan));
+  return ApplyTuningSaveOutcome(outcome, config_generation_);
+}
+
+std::optional<ApiResponse> DisabledWritesManager::StartPostTuningSave(
+    std::string_view body, std::int64_t now_ns,
+    std::function<void(TuningSaveOutcome, std::uint64_t)> on_done) {
+  namespace dwi = disabled_writes_internal;
+  if (save_in_flight_) {
+    return dwi::JsonError(dwi::kHttpConflict,
+                          "another tuning save is already in progress");
+  }
+  TuningSavePlan plan;
+  if (auto immediate = PrepareTuningSave(body, now_ns, plan)) {
+    return immediate;
+  }
+  {
+    std::lock_guard<std::mutex> lock(save_mutex_);
+    if (!save_worker_.joinable()) {
+      save_stop_ = false;
+      save_worker_ = std::thread([this]() { SaveWorkerLoop(); });
+    }
+    save_in_flight_ = true;
+    pending_save_ = PendingSave{
+        .plan = std::move(plan),
+        .generation = config_generation_,
+        .on_done = std::move(on_done),
+    };
+  }
+  save_cv_.notify_one();
+  return std::nullopt;
+}
+
+ApiResponse DisabledWritesManager::CompletePostTuningSave(
+    const TuningSaveOutcome& outcome, std::uint64_t generation) {
+  if (generation == config_generation_) {
+    save_in_flight_ = false;
+  }
+  return ApplyTuningSaveOutcome(outcome, generation);
+}
+
+void DisabledWritesManager::SaveWorkerLoop() {
+  for (;;) {
+    PendingSave task;
+    {
+      std::unique_lock<std::mutex> lock(save_mutex_);
+      save_cv_.wait(
+          lock, [this]() { return save_stop_ || pending_save_.has_value(); });
+      if (!pending_save_.has_value()) return;
+      task = std::move(*pending_save_);
+      pending_save_.reset();
+    }
+
+    TuningSaveOutcome outcome = ExecuteTuningSave(std::move(task.plan));
+
+    bool stopping = false;
+    {
+      std::lock_guard<std::mutex> lock(save_mutex_);
+      stopping = save_stop_;
+    }
+    if (!stopping && task.on_done) {
+      task.on_done(std::move(outcome), task.generation);
+    }
+  }
 }
 
 }  // namespace studio

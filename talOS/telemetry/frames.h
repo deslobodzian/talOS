@@ -97,7 +97,7 @@ struct PageSpan {
 // The offsets one dictionary page collects while it is built. A producer
 // that resends its dictionary keeps one and passes it to every
 // EncodeDictionaryPages, so a resend allocates nothing once the scratch has
-// held the largest page (RULES.md 3).
+// held the largest page (REQ-RT-06).
 struct DictionaryScratch {
   std::vector<flatbuffers::Offset<Talos::Telemetry::ChannelInfo>> entries;
   std::vector<flatbuffers::Offset<flatbuffers::String>> labels;

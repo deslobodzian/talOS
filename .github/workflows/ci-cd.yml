@@ -4,7 +4,7 @@ name: Cloud Build
 # Cloud booted from the pre-baked talos-ci-linux image against the bazel-remote
 # cache VM (configured via ~/.bazelrc by scripts/gcp-spot-run.sh):
 #   gh workflow run "Cloud Build" --ref <branch> -f lane=fast
-# The lanes and their inputs are described in scripts/README.md.
+# The lanes and their inputs are documented in the inputs block below and scripts/gcp-spot-run.sh.
 #
 # Started by hand only. It is a trusted writer of the shared cache, so it
 # must never run code from a fork: do not add a pull_request trigger.
@@ -71,7 +71,7 @@ jobs:
         fi
 
     - name: Checkout Repository
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       with:
         fetch-depth: 0
 

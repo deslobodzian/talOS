@@ -1,7 +1,7 @@
-// RULES.md 3 for the event log's gap path: the loop thread drops records,
-// opens and closes a gap and writes its GAP record without allocating. Here,
-// not in talOS/events, because AllocationProbe is a talOS/node test library
-// and talOS/events may not depend upward.
+// No-allocation guarantee for the event log's gap path: the loop thread drops
+// records, opens and closes a gap and writes its GAP record without allocating.
+// Here, not in talOS/events, because AllocationProbe is a talOS/node test
+// library and talOS/events may not depend upward.
 
 #include <gtest/gtest.h>
 #include <unistd.h>

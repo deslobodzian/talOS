@@ -40,9 +40,9 @@ build --test_env=PYTHONDONTWRITEBYTECODE=1
 # `-c opt` gives them. Matched by source path under the external repository,
 # so no talOS source is touched. It applies under `-c dbg` and the sanitizer
 # configs too (it comes after their -O flags), so MuJoCo's C is never built
-# unoptimised. It relies on the canonical repository names mujoco+, ccd+,
-# qhull+ and miniz+ (Bazel 8's module naming).
-build --per_file_copt=external/(mujoco|ccd|qhull|miniz)[+]/.*[.]c$@-O2
+# unoptimised. Matches both root-module (`+mujoco_ext+mujoco`, `ccd+`, ...)
+# and dependent-module (`talos++mujoco_ext+mujoco`, ...) canonical repo names.
+build --per_file_copt=external/(?:.*[+~])?(mujoco|ccd|qhull|miniz)[+]?/.*[.]c$@-O2
 
 build:linux --cxxopt=-std=c++23 --cxxopt=-O3
 # Build tools (the config resolver run inside bundle/manifest actions) compile
@@ -69,8 +69,8 @@ build:asan --copt=-fno-omit-frame-pointer --copt=-fno-sanitize-recover=undefined
 build:asan --copt=-O1 --cxxopt=-O1
 # No dependency exemptions: MuJoCo's two uninitialised flags, its zero-length
 # memcpy, and its non-atomic d->pstack read in mj_stackBytesAvailable are
-# patched (third_party/mujoco_*.patch, listed in docs/INSTALL.md; root-only, so
-# a dependent builds MuJoCo unpatched unless it mirrors the override).
+# patched portably via //third_party:mujoco.bzl (third_party/mujoco_*.patch)
+# for both talos and downstream robot repositories.
 test:asan --test_tag_filters=-no_asan,-perf
 build:tsan --copt=-fsanitize=thread --linkopt=-fsanitize=thread
 build:tsan --copt=-fno-omit-frame-pointer --copt=-O1 --cxxopt=-O1
@@ -86,7 +86,7 @@ test:tsan --test_tag_filters=-no_tsan,-perf
 # runs in. Without one, the bundle records no revision.
 build:release --stamp
 
-# Test lanes (talOS's docs/TESTING.md §9). A test's lane is its tag: `heavy`,
+# Test lanes (fast, heavy, integration, e2e, perf). A test's lane is its tag: `heavy`,
 # `integration`, `e2e` or `perf` (talos_sim_test tags its test `e2e`); an
 # untagged test is in the fast lane, and the soak is `manual`.
 # `bazel test --config=fast //...` is the everyday loop (`--config=dev` adds

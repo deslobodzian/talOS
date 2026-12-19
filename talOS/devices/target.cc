@@ -278,7 +278,7 @@ const void* TargetAccess::target_get(Node& node, std::size_t target,
     // target age is measured. Only the first selecting get() or source() of
     // each update() logs one, so a tick is one READ however often it asks.
     // Every selecting call inside update() also tells the devices flush that
-    // this tick has a live target (RULES.md 1); a selection from the
+    // this tick has a live target (REQ-SAFE-01); a selection from the
     // constructor, every() or a callback does not.
     if (NodeAccess::in_update(node)) {
       HardwareAccess::note_live_target(node.extension<HardwareLink>());

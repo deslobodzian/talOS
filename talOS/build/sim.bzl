@@ -133,7 +133,7 @@ def talos_sim(
     the repository, or when a `.toml` file a `data` target, a node, the
     hardware node or the launcher provides or carries in its runfiles is
     not (tools/check_commissioning.py judges only committed configs,
-    RULES.md 4); their other files (the programs, the simulator, Studio's
+    AGENTS.md); their other files (the programs, the simulator, Studio's
     pages) may be built. A generated directory among them, whose files
     analysis cannot see, is looked into by a build step
     (config_directory_check.sh) that fails, naming the file and the target

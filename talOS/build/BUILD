@@ -28,9 +28,29 @@ exports_files([
     "launcher_runner.py",
     # The wrapper talos_field_glb_parity_test runs.
     "run_field_glb_parity_test.py",
+    # The sanitizer-preload wrapper shared by Python ctypes tests.
+    "py_sanitizer_wrapper.py",
     # The check talos_sim_test runs.
     "sim_check.py",
 ])
+
+# Preloads ASan/TSan runtimes before Python ctypes loads instrumented C++ libs.
+py_library(
+    name = "py_sanitizer_wrapper",
+    srcs = ["py_sanitizer_wrapper.py"],
+    imports = ["."],
+    visibility = ["//visibility:public"],
+)
+
+# unit (REQ-DEV-46): ELF DT_NEEDED sanitizer detection, ASAN_OPTIONS merging,
+# and once-per-process preload re-exec logic.
+py_test(
+    name = "py_sanitizer_wrapper_test",
+    size = "small",
+    srcs = ["py_sanitizer_wrapper_test.py"],
+    legacy_create_init = False,
+    deps = [":py_sanitizer_wrapper"],
+)
 
 # Free wildcard UDP port pair selection for test and tool launches.
 py_library(

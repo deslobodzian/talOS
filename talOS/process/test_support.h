@@ -54,8 +54,8 @@ inline void WriteTextFile(const std::filesystem::path& path,
 }
 
 // A fresh directory under ::testing::TempDir(), named by mkdtemp (never by
-// the process id: concurrent test processes share TEST_TMPDIR outside Bazel,
-// docs/TESTING.md §6.4), removed with everything in it when this goes, also
+// the process id: concurrent test processes share TEST_TMPDIR outside Bazel),
+// removed with everything in it when this goes, also
 // when an ASSERT_* returns early. Throws std::runtime_error when it cannot be
 // made.
 class ScopedTempDir {

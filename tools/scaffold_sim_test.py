@@ -200,7 +200,7 @@ def delay_teleop_startup(work, delay_s):
 @contextlib.contextmanager
 def preserve_artifacts_on_failure(tmp, subdir):
     """Preserves launch.log and sessions/ under TEST_UNDECLARED_OUTPUTS_DIR on
-    any test failure (docs/TESTING.md §8.2)."""
+    any test failure (REQ-DEV-25)."""
     failed = True
     try:
         yield
@@ -225,7 +225,7 @@ class ScaffoldSimTest(unittest.TestCase):
         exits 0; returns (session directory, launcher output)."""
         gateway_port, bridge_port = sim_check.udp_ports()
         # Bazel's TEST_TMPDIR is the shared-memory namespace
-        # (ARCHITECTURE.md "Topics and messages") and holds the lock files,
+        # (talOS topic and message contract) and holds the lock files,
         # which Bazel removes with it; only the registry segment, which a
         # launch killed before its members are reaped leaves, may remain to
         # unlink.

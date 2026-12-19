@@ -43,19 +43,15 @@ constexpr int kSendFlags = MSG_DONTWAIT | MSG_NOSIGNAL;
 constexpr int kSendFlags = MSG_DONTWAIT;
 #endif
 
-struct Address {
-  sockaddr_un address{};
-  socklen_t length{0};
-};
-
-Address AddressOf(std::uint64_t id) {
+WakeTarget AddressOf(std::uint64_t id) noexcept {
   std::array<char, kNameBytes> name{};
   std::memcpy(name.data(), kPrefix.data(), kPrefix.size());
   for (std::size_t i = 0; i < 16; ++i) {
     name[kPrefix.size() + i] = kDigits[(id >> (60U - 4U * i)) & 0xFU];
   }
 
-  Address result;
+  WakeTarget result;
+  result.id = id;
   result.address.sun_family = AF_UNIX;
 #if defined(__linux__)
   // Abstract namespace: a leading NUL, no filesystem entry, released with
@@ -78,7 +74,7 @@ Address AddressOf(std::uint64_t id) {
   return result;
 }
 
-const sockaddr* AsSockaddr(const Address& address) {
+const sockaddr* AsSockaddr(const WakeTarget& address) noexcept {
   return reinterpret_cast<const sockaddr*>(&address.address);
 }
 
@@ -207,7 +203,7 @@ WakeReceiver::WakeReceiver() {
       (void)::setsockopt(fd_, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size));
     }
     const std::uint64_t id = NewId(random);
-    const Address address = AddressOf(id);
+    const WakeTarget address = AddressOf(id);
     if (::bind(fd_, AsSockaddr(address), address.length) != 0) {
       error = errno;
       if (error != EADDRINUSE) break;
@@ -264,7 +260,7 @@ void WakeReceiver::close() noexcept {
 #if !defined(__linux__)
   // Unlinked first, so a sender that finds no file knows the receiver is
   // gone rather than reaching a socket about to close.
-  const Address address = AddressOf(id_);
+  const WakeTarget address = AddressOf(id_);
   ::unlink(address.address.sun_path);
 #endif
   ::close(fd_);
@@ -287,13 +283,14 @@ void WakeReceiver::drain() noexcept {
 WakeSender::~WakeSender() { reset(); }
 
 WakeSender::WakeSender(WakeSender&& other) noexcept
-    : fd_{std::exchange(other.fd_, -1)}, id_{std::exchange(other.id_, 0)} {}
+    : fd_{std::exchange(other.fd_, -1)},
+      open_error_{std::exchange(other.open_error_, 0)} {}
 
 WakeSender& WakeSender::operator=(WakeSender&& other) noexcept {
   if (this != &other) {
     reset();
     fd_ = std::exchange(other.fd_, -1);
-    id_ = std::exchange(other.id_, 0);
+    open_error_ = std::exchange(other.open_error_, 0);
   }
   return *this;
 }
@@ -301,44 +298,54 @@ WakeSender& WakeSender::operator=(WakeSender&& other) noexcept {
 void WakeSender::reset() noexcept {
   if (fd_ >= 0) ::close(fd_);
   fd_ = -1;
-  id_ = 0;
+  open_error_ = 0;
+}
+
+bool WakeSender::open() noexcept {
+  if (fd_ >= 0) return true;
+  if (detail::before_wake_open_for_testing != nullptr) {
+    detail::before_wake_open_for_testing();
+  }
+  const int fd = OpenSocket();
+  if (fd < 0) {
+    open_error_ = errno;
+    return false;
+  }
+  fd_ = fd;
+  open_error_ = 0;
+  return true;
+}
+
+WakeTarget WakeSender::target_for(std::uint64_t id) noexcept {
+  if (id == 0) return WakeTarget{};
+  return AddressOf(id);
+}
+
+WakeStatus WakeSender::send(const WakeTarget& target) noexcept {
+  if (target.id == 0) return WakeStatus{WakeOutcome::RECEIVER_GONE, 0};
+  if (fd_ < 0) {
+    if (open_error_ != 0 || !open()) {
+      return WakeStatus{WakeOutcome::FAILED, open_error_};
+    }
+  }
+  const char byte = 1;
+  for (;;) {
+    if (::sendto(fd_, &byte, sizeof(byte), kSendFlags, AsSockaddr(target),
+                 target.length) >= 0) {
+      return {};
+    }
+    const int error = errno;
+    if (error == EINTR) continue;
+    if (AlreadyPending(error)) return {};
+    const WakeOutcome outcome =
+        ReceiverGone(error) ? WakeOutcome::RECEIVER_GONE : WakeOutcome::FAILED;
+    return WakeStatus{outcome, error};
+  }
 }
 
 WakeStatus WakeSender::send(std::uint64_t id) noexcept {
   if (id == 0) return WakeStatus{WakeOutcome::RECEIVER_GONE, 0};
-  const auto failed = [](int error) {
-    const WakeOutcome outcome =
-        ReceiverGone(error) ? WakeOutcome::RECEIVER_GONE : WakeOutcome::FAILED;
-    return WakeStatus{outcome, error};
-  };
-  if (fd_ < 0 || id_ != id) {
-    reset();
-    const int fd = OpenSocket();
-    // Out of descriptors, typically: the hint is lost.
-    if (fd < 0) return WakeStatus{WakeOutcome::FAILED, errno};
-    const Address address = AddressOf(id);
-    int connected = 0;
-    do {
-      connected = ::connect(fd, AsSockaddr(address), address.length);
-    } while (connected != 0 && errno == EINTR);
-    if (connected != 0) {
-      const int error = errno;
-      ::close(fd);
-      return failed(error);
-    }
-    fd_ = fd;
-    id_ = id;
-  }
-  const char byte = 1;
-  for (;;) {
-    if (::send(fd_, &byte, sizeof(byte), kSendFlags) >= 0) return {};
-    const int error = errno;
-    if (error == EINTR) continue;
-    if (AlreadyPending(error)) return {};
-    // Gone, or a socket in an unknown state: the next call reconnects.
-    reset();
-    return failed(error);
-  }
+  return send(target_for(id));
 }
 
 }  // namespace talos

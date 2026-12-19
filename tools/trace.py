@@ -1,4 +1,4 @@
-"""Ties tests to requirements: docs/TESTING.md §3, docs/DESIGN.md §6.
+"""Ties tests to requirements: REQ-DEV-22, REQ-CONTRACT-01.
 
     python3 tools/trace.py --check [--base REV]  # CI lint job, from the root
     python3 tools/trace.py --report   # requirement -> tagged tests

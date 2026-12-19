@@ -83,6 +83,15 @@ contains() {
 
 # Under --apply, read the live provider's condition before changing anything,
 # so a rerun cannot silently drop a repository it admits.
+[[ "$CACHE_VM" =~ ^[A-Za-z0-9-]+$ ]] || {
+  echo "setup-gcp-wif: invalid CACHE_VM name: '$CACHE_VM'" >&2
+  exit 2
+}
+SPOT_VM_ROLE="${SPOT_VM_ROLE:-talosCiSpotVm}"
+[[ "$SPOT_VM_ROLE" =~ ^[A-Za-z0-9_.]+$ ]] || {
+  echo "setup-gcp-wif: invalid SPOT_VM_ROLE name: '$SPOT_VM_ROLE'" >&2
+  exit 2
+}
 PROVIDER_EXISTS=0
 DROPPED=()
 if [ "$APPLY" = 1 ]; then
@@ -199,19 +208,103 @@ for r in "${DROPPED[@]+"${DROPPED[@]}"}"; do
   fi
 done
 
-echo "# --- What it may do: create and delete build VMs, and SSH to them through IAP"
-# Project-wide Compute roles: it could also stop or delete the cache VM. A
-# custom role limited to instances create/delete/get and setMetadata is the
-# tighter alternative.
-for role in roles/compute.instanceAdmin.v1 roles/iap.tunnelResourceAccessor \
-            roles/compute.osAdminLogin; do
-  run gcloud projects add-iam-policy-binding "$PROJECT_ID" --condition=None \
-    --member="serviceAccount:$(sa_email "$GITHUB_SA")" --role="$role"
-done
+echo "# --- What it may do: least-privilege Spot VMs (talos-* only, excluding $CACHE_VM) and IAP SSH"
+# Replace broad project-wide compute.instanceAdmin.v1 and unconditional OS Login /
+# IAP bindings with a minimal custom role plus CEL IAM conditions so non-Instance
+# creation/lookup calls (disks, subnetworks, images, zones, instances.list) work
+# while instance/disk lifecycle and SSH/IAP target only talos-* VMs and never
+# $CACHE_VM (REQ-OPS-57).
+SPOT_VM_PERMS_CSV="compute.disks.create,compute.disks.delete,compute.disks.get,compute.disks.list,compute.disks.setLabels,compute.disks.use,compute.images.get,compute.images.getFromFamily,compute.images.list,compute.images.useReadOnly,compute.instances.create,compute.instances.delete,compute.instances.get,compute.instances.list,compute.instances.setLabels,compute.instances.setMetadata,compute.instances.setServiceAccount,compute.instances.setTags,compute.machineTypes.get,compute.machineTypes.list,compute.projects.get,compute.subnetworks.get,compute.subnetworks.list,compute.subnetworks.use,compute.zoneOperations.get,compute.zoneOperations.list,compute.zones.get,compute.zones.list"
+SPOT_VM_ROLE_NAME="projects/$PROJECT_ID/roles/$SPOT_VM_ROLE"
+ROLE_EXISTS=0
+if [ "$APPLY" = 1 ]; then
+  role_err="$(mktemp)"
+  if gcloud iam roles describe "$SPOT_VM_ROLE" "${P[@]}" >/dev/null 2>"$role_err"; then
+    ROLE_EXISTS=1
+  elif ! grep -q 'NOT_FOUND' "$role_err"; then
+    {
+      echo "setup-gcp-wif: could not read custom role $SPOT_VM_ROLE; nothing was changed. gcloud said:"
+      cat "$role_err"
+    } >&2
+    rm -f "$role_err"
+    exit 1
+  fi
+  rm -f "$role_err"
+fi
+if [ "$ROLE_EXISTS" = 1 ]; then
+  run gcloud iam roles update "$SPOT_VM_ROLE" "${P[@]}" \
+    --stage=GA \
+    --description="Least-privilege Spot VM lifecycle role for talOS CI" \
+    --permissions="$SPOT_VM_PERMS_CSV" --quiet
+else
+  run gcloud iam roles create "$SPOT_VM_ROLE" "${P[@]}" \
+    --title="talOS CI Spot VM" \
+    --stage=GA \
+    --description="Least-privilege Spot VM lifecycle role for talOS CI" \
+    --permissions="$SPOT_VM_PERMS_CSV" --quiet
+fi
+
+SPOT_VM_COND="(resource.type != 'compute.googleapis.com/Instance' || (resource.name.extract('/instances/{name}').startsWith('talos-') && !resource.name.endsWith('/instances/$CACHE_VM'))) && (resource.type != 'compute.googleapis.com/Disk' || (resource.name.extract('/disks/{name}').startsWith('talos-') && !resource.name.endsWith('/disks/$CACHE_VM')))"
+IAP_TUNNEL_COND="resource.type != 'iap.googleapis.com/TunnelInstance' || (resource.name.extract('/instances/{name}').startsWith('talos-') && !resource.name.endsWith('/instances/$CACHE_VM'))"
+OS_LOGIN_COND="resource.type != 'compute.googleapis.com/Instance' || (resource.name.extract('/instances/{name}').startsWith('talos-') && !resource.name.endsWith('/instances/$CACHE_VM'))"
+
+GITHUB_SA_MEMBER="serviceAccount:$(sa_email "$GITHUB_SA")"
+run gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+  --condition="expression=$SPOT_VM_COND,title=talos-spot-vm-scoped,description=Scope Spot VM and disk operations to talos-* excluding $CACHE_VM" \
+  --member="$GITHUB_SA_MEMBER" --role="$SPOT_VM_ROLE_NAME"
+run gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+  --condition="expression=$IAP_TUNNEL_COND,title=talos-iap-scoped,description=Scope IAP SSH tunnels to talos-* excluding $CACHE_VM" \
+  --member="$GITHUB_SA_MEMBER" --role=roles/iap.tunnelResourceAccessor
+run gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+  --condition="expression=$OS_LOGIN_COND,title=talos-oslogin-scoped,description=Scope OS Admin Login to talos-* excluding $CACHE_VM" \
+  --member="$GITHUB_SA_MEMBER" --role=roles/compute.osAdminLogin
+
+if [ "$APPLY" = 1 ]; then
+  policy_json="$(gcloud projects get-iam-policy "$PROJECT_ID" --format=json)"
+  if [ -n "$policy_json" ]; then
+    legacy_removals="$(POLICY_JSON="$policy_json" python3 - "$GITHUB_SA_MEMBER" <<'PY'
+import json, os, sys
+member = sys.argv[1]
+policy = json.loads(os.environ["POLICY_JSON"])
+out = []
+for b in policy.get("bindings", []):
+    if member not in b.get("members", []):
+        continue
+    role = b.get("role", "")
+    cond = b.get("condition")
+    if role == "roles/compute.instanceAdmin.v1":
+        out.append((role, "all" if cond else "none"))
+    elif role in ("roles/compute.osAdminLogin", "roles/iap.tunnelResourceAccessor") and not cond:
+        out.append((role, "none"))
+for role, mode in out:
+    print(f"{role}\t{mode}")
+PY
+)"
+    while IFS=$'\t' read -r legacy_role legacy_mode; do
+      [ -n "$legacy_role" ] || continue
+      echo "setup-gcp-wif: warning: removing legacy broad binding $legacy_role ($legacy_mode) for $GITHUB_SA_MEMBER" >&2
+      if [ "$legacy_mode" = "all" ]; then
+        if ! run gcloud projects remove-iam-policy-binding "$PROJECT_ID" \
+            --all --member="$GITHUB_SA_MEMBER" --role="$legacy_role"; then
+          echo "setup-gcp-wif: failed to remove legacy binding $legacy_role for $GITHUB_SA_MEMBER" >&2
+          REMOVE_FAILED=1
+        fi
+      else
+        if ! run gcloud projects remove-iam-policy-binding "$PROJECT_ID" \
+            --condition=None --member="$GITHUB_SA_MEMBER" --role="$legacy_role"; then
+          echo "setup-gcp-wif: failed to remove legacy binding $legacy_role for $GITHUB_SA_MEMBER" >&2
+          REMOVE_FAILED=1
+        fi
+      fi
+    done <<< "$legacy_removals"
+  fi
+else
+  echo "# Note: --apply also removes any legacy roles/compute.instanceAdmin.v1 or unconditional OS Login/IAP bindings on $GITHUB_SA_MEMBER."
+fi
 # Needed to start a VM that runs as the build service account, and only that one.
 run gcloud iam service-accounts add-iam-policy-binding "$(sa_email "$BUILD_SA")" "${P[@]}" \
   --role=roles/iam.serviceAccountUser \
-  --member="serviceAccount:$(sa_email "$GITHUB_SA")"
+  --member="$GITHUB_SA_MEMBER"
 
 echo "# --- Repository variables for GCP Spot CI (not secrets: none grants access by itself)"
 for r in "${REPOS[@]}"; do

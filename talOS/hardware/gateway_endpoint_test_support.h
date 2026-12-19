@@ -36,7 +36,7 @@ void SetEndpointWaiter(WaitFn waiter);
 // The bridge's side of an Endpoint's link, on a raw loopback socket.
 // Connect() binds an ephemeral port, opens the endpoint toward it from an
 // ephemeral port of its own, and learns that port from a frame the endpoint
-// sends, so no test binds a fixed port (docs/TESTING.md §6.4). A raw socket,
+// sends, so no test binds a fixed port. A raw socket,
 // since a RuntimeUdpPeer must know its peer's port before it binds, and sends
 // only this build's protocol version.
 class Companion {

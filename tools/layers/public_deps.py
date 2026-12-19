@@ -1,6 +1,6 @@
 """Static BUILD walk preventing public talOS libraries from leaking internals.
 
-Verifies (RULES.md 2 / REQ-SAFE-27) that no `deps`/`actual`/file-attribute path
+Verifies (AGENTS.md / REQ-SAFE-27) that no `deps`/`actual`/file-attribute path
 or robot-visible `exports_files` from any non-testonly talOS target visible to
 robot code reaches a privileged internal/wire target or its owned files
 (`implementation_deps` ends header propagation).
@@ -333,7 +333,7 @@ def run_public_library_deps_checks(files, read, out=sys.stdout):
     library robot code may depend on, rather than through its
     `implementation_deps`: `deps` hands a library's headers, and those of
     everything its own `deps` reach, to every target that depends on it, so
-    robot code could include the privileged target's headers (RULES.md 2).
+    robot code could include the privileged target's headers (AGENTS.md).
     Every privileged target is visible to every talOS package, so any talOS
     library could wrap one.
 
@@ -661,7 +661,7 @@ def run_public_library_deps_checks(files, read, out=sys.stdout):
             if owner is not None:
                 violation(f"{build}:{call.lineno}: exports_files hands robot "
                           f"code //{label}, a file of the privileged "
-                          f"//{owner} (RULES.md 2 / REQ-SAFE-27)")
+                          f"//{owner} (AGENTS.md / REQ-SAFE-27)")
 
     # A target is judged once, from the first start that reaches it: the
     # libraries every robot node links first, so a finding names the
@@ -758,21 +758,21 @@ def run_public_library_deps_checks(files, read, out=sys.stdout):
                               f"privileged {label} in {edge_attr}, which "
                               f"hands its headers to robot code that depends "
                               f"on it; it belongs in implementation_deps "
-                              f"(RULES.md 2 / REQ-SAFE-27)")
+                              f"(AGENTS.md / REQ-SAFE-27)")
                 elif reached in privileged:
                     violation(f"{build}:{lineno}: //{library} reaches the "
                               f"privileged //{reached} through {edge_attr} "
                               f"({via} -> //{reached}), which hands its "
                               f"headers to robot code that depends on it; it "
                               f"belongs in "
-                              f"implementation_deps (RULES.md 2 / "
+                              f"implementation_deps (AGENTS.md / "
                               f"REQ-SAFE-27)")
                 elif owner is not None:
                     violation(f"{build}:{lineno}: //{library} hands robot "
                               f"code //{reached}, a file of the privileged "
                               f"//{owner}, through //{target}'s {edge_attr} "
                               f"({via} -> //{reached}); a privileged "
-                              f"target's files are its own (RULES.md 2 / "
+                              f"target's files are its own (AGENTS.md / "
                               f"REQ-SAFE-27)")
                 else:
                     stack.append((reached, chain + (f"//{reached}",),

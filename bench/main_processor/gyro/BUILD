@@ -20,19 +20,22 @@ talos_py_node(
 py_test(
     name = "node_py_test",
     size = "small",
-    srcs = ["node_py_test.py"],
+    srcs = [
+        "node_py_test.py",
+        "//talOS/build:py_sanitizer_wrapper.py",
+    ],
     data = [
         "gyro.py",
         "//bench/main_processor/configuration:robot.toml",
         "//bench/main_processor/configuration:robot_config",
     ],
-    env = {"TALOS_TEST_CONFIG": "$(rlocationpath //bench/main_processor/configuration:robot.toml)"},
+    env = {
+        "TALOS_PY_TEST_MAIN": "$(rlocationpath node_py_test.py)",
+        "TALOS_TEST_CONFIG": "$(rlocationpath //bench/main_processor/configuration:robot.toml)",
+    },
     legacy_create_init = False,
-    # ctypes cannot initialize sanitizer runtimes inside the Python host.
-    tags = [
-        "no_asan",
-        "no_tsan",
-    ],
+    main = "//talOS/build:py_sanitizer_wrapper.py",
+    precompile = "disabled",
     deps = [
         ":messages_py",
         "//talOS/bridge:messages_py",

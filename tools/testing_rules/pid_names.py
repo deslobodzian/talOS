@@ -1,4 +1,4 @@
-"""PID-derived shared-name lint (docs/TESTING.md §6.4).
+"""PID-derived shared-name lint (REQ-DEV-25).
 
 Direct check refusing PID API calls in `TALOS_SHM_NAMESPACE` or `/tmp` or
 `/dev/shm` paths outside `TEST_TMPDIR`-guarded helpers/files across Python,
@@ -169,7 +169,7 @@ def _shell_pid_name_lines(text):
 
 
 def check_pid_names(files, read, test_build_files=None):
-    """docs/TESTING.md §6.4: a test names nothing outside `TEST_TMPDIR` after
+    """REQ-DEV-25: a test names nothing outside `TEST_TMPDIR` after
     its process id (not `TALOS_SHM_NAMESPACE`, `/tmp`, or `/dev/shm`)."""
     problems = []
     if test_build_files is None:
@@ -195,7 +195,7 @@ def check_pid_names(files, read, test_build_files=None):
             problems.append(
                 f"{path}:{lineno}: names a TALOS_SHM_NAMESPACE or a /tmp or "
                 "/dev/shm path after the process id, which repeats across "
-                "concurrent sandboxed test runs (docs/TESTING.md §6.4): "
+                "concurrent sandboxed test runs (REQ-DEV-25): "
                 "name it under TEST_TMPDIR, from a random value, or only "
                 "where TEST_TMPDIR is unset")
     return problems

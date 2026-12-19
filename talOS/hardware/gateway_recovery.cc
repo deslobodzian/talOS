@@ -13,7 +13,7 @@
 namespace talos::hardware {
 
 bool Gateway::Reconfigure(const Config& config) {
-  if (configuring_) return false;
+  if (configuring_ || tuning_pending_) return false;
   // Repeated pushes never touch devices, including after a restart enabled
   // and while a restore's worker owns the devices it restores.
   if (configured_ && config == config_) {
@@ -47,7 +47,7 @@ bool Gateway::Reconfigure(const Config& config) {
 }
 
 bool Gateway::BeginReconfigure(const Config& config) {
-  if (configuring_) return false;
+  if (configuring_ || tuning_pending_) return false;
   if (configured_ && config == config_) return Reconfigure(config);
   if (restoring_) return false;
   if (enabled_) {
@@ -65,6 +65,8 @@ bool Gateway::BeginReconfigure(const Config& config) {
 }
 
 void Gateway::CommitConfiguration(const Config& config) {
+  tuning_pending_ = false;
+  completed_tuning_ack_.reset();
   config_ = config;
   state_.config_id = TryConfigurationId(config_);
   PlaceConfiguredDevices();
@@ -93,25 +95,26 @@ void Gateway::RecordEnabledRefusal(const Config& refused) {
                            configured_ ? state_.config_id : 0};
 }
 
-MotorTuningAck Gateway::ApplyTuning(const MotorTuningRequest& req) {
-  MotorTuningAck ack{};
+bool Gateway::PrepareTuningRequest(const MotorTuningRequest& req,
+                                   MotorTuningAck& ack) const {
+  ack = {};
   ack.config_id = state_.config_id;
   ack.boot_id = state_.boot_id;
   ack.sequence = req.sequence;
   ack.motor_id = req.motor_id;
   ack.slot = req.slot;
-  if (configuring_ || restoring_) {
+  if (configuring_ || restoring_ || tuning_pending_) {
     ack.status = TuningAckStatus::kBusyConfiguring;
-    return ack;
+    return false;
   }
   if (!configured_ || req.config_id != state_.config_id ||
       req.boot_id != state_.boot_id) {
     ack.status = TuningAckStatus::kRefusedIdentity;
-    return ack;
+    return false;
   }
   if (enabled_) {
     ack.status = TuningAckStatus::kRefusedEnabled;
-    return ack;
+    return false;
   }
   const MotorConfig* found = nullptr;
   for (const auto& motor : config_.motors) {
@@ -122,19 +125,27 @@ MotorTuningAck Gateway::ApplyTuning(const MotorTuningRequest& req) {
   }
   if (found == nullptr) {
     ack.status = TuningAckStatus::kUnknownMotor;
-    return ack;
+    return false;
   }
   if (!ValidateMotorTuning(*found, req)) {
     ack.status = TuningAckStatus::kInvalidValue;
-    return ack;
+    return false;
   }
+  return true;
+}
+
+MotorTuningAck Gateway::ApplyTuning(const MotorTuningRequest& req) {
+  MotorTuningAck ack{};
+  if (!PrepareTuningRequest(req, ack)) return ack;
   if (!backend_.ApplyMotorTuning(req, ack)) {
     ack.config_id = state_.config_id;
     ack.boot_id = state_.boot_id;
     ack.sequence = req.sequence;
     ack.motor_id = req.motor_id;
     ack.slot = req.slot;
-    ack.status = TuningAckStatus::kBackendFailed;
+    if (ack.status != TuningAckStatus::kBusyConfiguring) {
+      ack.status = TuningAckStatus::kBackendFailed;
+    }
     return ack;
   }
   ack.config_id = state_.config_id;
@@ -144,6 +155,46 @@ MotorTuningAck Gateway::ApplyTuning(const MotorTuningRequest& req) {
   ack.slot = req.slot;
   ack.status = TuningAckStatus::kOk;
   return ack;
+}
+
+bool Gateway::BeginApplyTuning(const MotorTuningRequest& req,
+                               MotorTuningAck& out_ack) {
+  if (!PrepareTuningRequest(req, out_ack)) return false;
+  backend_.Neutral();
+  if (!backend_.BeginApplyMotorTuning(req, out_ack)) {
+    out_ack.config_id = state_.config_id;
+    out_ack.boot_id = state_.boot_id;
+    out_ack.sequence = req.sequence;
+    out_ack.motor_id = req.motor_id;
+    out_ack.slot = req.slot;
+    if (out_ack.status != TuningAckStatus::kBusyConfiguring) {
+      out_ack.status = TuningAckStatus::kBackendFailed;
+    }
+    return false;
+  }
+  pending_tuning_request_ = req;
+  tuning_pending_ = true;
+  completed_tuning_ack_.reset();
+  PollTuning();
+  return true;
+}
+
+void Gateway::PollTuning() {
+  if (!tuning_pending_) return;
+  MotorTuningAck ack{};
+  const auto status = backend_.PollApplyMotorTuning(ack);
+  if (status == Backend::TuningStatus::kPending) return;
+  tuning_pending_ = false;
+  if (status == Backend::TuningStatus::kIdle) return;
+  ack.config_id = state_.config_id;
+  ack.boot_id = state_.boot_id;
+  ack.sequence = pending_tuning_request_.sequence;
+  ack.motor_id = pending_tuning_request_.motor_id;
+  ack.slot = pending_tuning_request_.slot;
+  ack.status = status == Backend::TuningStatus::kDone
+                   ? TuningAckStatus::kOk
+                   : TuningAckStatus::kBackendFailed;
+  completed_tuning_ack_ = ack;
 }
 
 bool Gateway::DeviceUnavailable(uint16_t id) const {
@@ -410,8 +461,9 @@ void Gateway::PollResets() {
   }
   if (neutralize) NeutralUnavailable();
   // One restore at a time, of every unavailable device whose own retry time
-  // has come; the others stay masked until theirs.
-  if (!restoring_) {
+  // has come; the others stay masked until theirs. Never start a restore while
+  // async CAN tuning is in flight (REQ-SAFE-49).
+  if (!restoring_ && !tuning_pending_) {
     restoring_ids_.clear();
     for (const auto id : unavailable_) {
       const RestoreTimer* timer = RestoreTimerOf(id);

@@ -8,6 +8,7 @@
 #include <typeinfo>
 #include <vector>
 
+#include "talOS/devices/access.h"
 #include "talOS/devices/devices.h"
 #include "talOS/node/access.h"
 #include "tuning/topics.h"
@@ -98,9 +99,9 @@ class TuningLink {
 
  private:
   void OnCommand(const ::tuning::ParamTuningCommand& cmd) noexcept {
-    // Fail closed unless hardware state is fresh and the robot is disabled
+    // Fail closed unless hardware state is fresh and raw kEnabled is clear
     // (REQ-SAFE-49).
-    if (!hw_.fresh() || hw_.enabled()) return;
+    if (!hw_.fresh() || detail::HardwareAccess::raw_enabled(hw_)) return;
     for (auto& entry : entries_) {
       if (entry.hash != cmd.key_id()) continue;
       if (cmd.reset_to_saved()) {

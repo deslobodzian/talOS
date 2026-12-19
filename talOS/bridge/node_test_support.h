@@ -29,7 +29,7 @@
 namespace talos::hardware::bridge_test {
 
 // How long a wait for an event (a datagram, a State ingested) may take before
-// the test fails: it only bounds a hang (docs/TESTING.md §6.3). No wait here
+// the test fails: it only bounds a hang. No wait here
 // is a test's proof that something did not happen.
 inline constexpr std::chrono::seconds kHangBound{10};
 

@@ -19,7 +19,7 @@ namespace {
 
 using namespace std::chrono_literals;
 
-// Only bounds a hang: every wait below is for an event (docs/TESTING.md §6.3).
+// Only bounds a hang: every wait below is for an event.
 constexpr auto kHang = 20s;
 
 // A door a job waits at until the test opens it.

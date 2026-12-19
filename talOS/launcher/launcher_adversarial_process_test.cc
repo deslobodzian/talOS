@@ -1,6 +1,6 @@
 // Adversarial and boundary tests of the launcher that spawn processes
 // (SpawnProcess and its guardian, a --describe probe, the launcher binary):
-// the integration lane (docs/TESTING.md §2). The in-process cases are in
+// the integration lane. The in-process cases are in
 // launcher_adversarial_test.cc.
 
 #include <fcntl.h>

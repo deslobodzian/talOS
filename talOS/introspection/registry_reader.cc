@@ -35,7 +35,7 @@ NodeSnapshot CopyNodeRecord(const NodeRecord& record, std::size_t slot) {
   node.slot = slot;
   node.name = read_name(record.name, kMaxNameBytes);
   node.target = read_name(record.target, kMaxTargetBytes);
-  node.pid = record.pid;
+  node.pid = record.pid.load(std::memory_order_relaxed);
   node.session_id = record.session_id;
   node.start_wall_ns = record.start_wall_ns;
   // Acquire pairs with activate() (clearing kFlagConstructing after publish()
@@ -120,11 +120,11 @@ NodeSnapshot CopyNodeRecord(const NodeRecord& record, std::size_t slot) {
 // wedges a viewer.
 std::optional<NodeSnapshot> CopyStable(const NodeRecord& record,
                                        std::size_t slot) {
-  const auto generation = record.generation.load(std::memory_order_acquire);
   if (record.state.load(std::memory_order_acquire) !=
       static_cast<std::uint64_t>(SlotState::ACTIVE)) {
     return std::nullopt;
   }
+  const auto generation = record.generation.load(std::memory_order_acquire);
   const int last_attempt = kSeqlockMaxAttempts - 1;
   for (int attempt = 0; attempt < kSeqlockMaxAttempts; ++attempt) {
     const std::uint32_t before =
@@ -133,9 +133,9 @@ std::optional<NodeSnapshot> CopyStable(const NodeRecord& record,
     if ((before & 1u) != 0u && attempt < last_attempt) continue;
     NodeSnapshot node = CopyNodeRecord(record, slot);
     std::atomic_thread_fence(std::memory_order_acquire);
-    if (record.state.load(std::memory_order_relaxed) !=
+    if (record.state.load(std::memory_order_acquire) !=
             static_cast<std::uint64_t>(SlotState::ACTIVE) ||
-        record.generation.load(std::memory_order_relaxed) != generation) {
+        record.generation.load(std::memory_order_acquire) != generation) {
       return std::nullopt;
     }
     if (attempt == last_attempt ||
@@ -151,20 +151,21 @@ std::optional<NodeSnapshot> CopyStable(const NodeRecord& record,
 std::optional<StableRow> ReadStableRow(const NodeRecord& record,
                                        std::size_t slot) {
   for (int attempt = 0; attempt < kRowStabilityAttempts; ++attempt) {
-    const std::uint64_t generation =
-        record.generation.load(std::memory_order_acquire);
     if (record.state.load(std::memory_order_acquire) !=
         static_cast<std::uint64_t>(SlotState::ACTIVE)) {
       return std::nullopt;
     }
+    const std::uint64_t generation =
+        record.generation.load(std::memory_order_acquire);
     auto node = CopyStable(record, slot);
     const std::uint64_t claimant =
-        (record.pid_start << kProcessPidBits) | record.pid;
+        (record.pid_start.load(std::memory_order_relaxed) << kProcessPidBits) |
+        record.pid.load(std::memory_order_relaxed);
     std::atomic_thread_fence(std::memory_order_acquire);
     if (!node ||
-        record.state.load(std::memory_order_relaxed) !=
+        record.state.load(std::memory_order_acquire) !=
             static_cast<std::uint64_t>(SlotState::ACTIVE) ||
-        record.generation.load(std::memory_order_relaxed) != generation) {
+        record.generation.load(std::memory_order_acquire) != generation) {
       continue;
     }
     node->generation = generation;

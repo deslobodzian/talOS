@@ -1,4 +1,4 @@
-"""Static lint for docs/TESTING.md §4 (no literal tautologies in test
+"""Static lint for test hygiene (no literal tautologies in test
 assertions), §6.4 (no port or shared name from a process id), §6.7 (perf host
 qualification), §8.2 (e2e/soak failure artifact preservation) and §8.5 (a
 sanitizer opt-out gives its reason).

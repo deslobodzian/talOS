@@ -13,7 +13,7 @@ both children running.
 RunningInSessionTest is a unit test of the /proc stat reading that listing
 uses, and FailureArtifactsTest verifies that check() preserves launch.log and
 the session directory in TEST_UNDECLARED_OUTPUTS_DIR on failure without
-writing there on pass (docs/TESTING.md §8.2).
+writing there on pass.
 """
 
 import json
@@ -28,7 +28,7 @@ from unittest import mock
 
 from talOS.build import sim_check
 
-# Bounds the stand-in's start; only a hang reaches it (docs/TESTING.md §6.3).
+# Bounds the stand-in's start; only a hang reaches it.
 READY_TIMEOUT_S = 10
 
 STAND_IN = r"""

@@ -295,10 +295,9 @@ TEST(ConfigTest, MotorLimitsGearingAndProfileAreRefusedPastTheirBounds) {
 // is Phoenix's broadcast), analog channels 0..7, PWM channels 0..19
 // (onboard and MXP), every key that claims a digital channel 0..30 (DIO
 // header, MXP and SPI header), status_hz up to 1000 (Phoenix's fastest
-// signal update), each device kind's cap (docs/DATA_FLOW.md), an offset_rot
-// in [-0.5, 0.5) and a quadrature encoder's counts_per_rev above 0 (a count
-// is divided by it).
-// REQ-CONTRACT-17
+// signal update), each device kind's cap (tools/data_flow_sizes_test.cc), an
+// offset_rot in [-0.5, 0.5) and a quadrature encoder's counts_per_rev above 0
+// (a count is divided by it). REQ-CONTRACT-17
 TEST(ConfigTest, HardwareRangesAreRefusedPastTheirBounds) {
   constexpr std::string_view kMotorCan = "[subsystems.test.motors.lift]\n";
   constexpr std::string_view kCancoder =
@@ -380,8 +379,8 @@ TEST(ConfigTest, HardwareRangesAreRefusedPastTheirBounds) {
     return text;
   };
   // One past each kind's cap is refused naming the kind, the count and the
-  // cap. `documented` is the cap docs/DATA_FLOW.md states (its size tags
-  // are held to the constants by tools/data_flow_sizes.cc).
+  // cap. `documented` is the cap tools/data_flow_sizes_test.cc asserts (its
+  // size tags are held to the constants by tools/data_flow_sizes.cc).
   const auto cap = [&](std::string_view section, std::string_view kind,
                        std::size_t documented, std::size_t max,
                        const auto& keys) {

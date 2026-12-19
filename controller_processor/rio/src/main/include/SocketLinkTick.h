@@ -183,6 +183,7 @@ void TickSocketLink(SocketLinkTickContext& ctx, EndpointLike& endpoint,
     }
     // Endpoint handles clock probes even disabled/uncommissioned, echoing only
     // on a subsequent tick so its sample stamp follows probe receipt.
+    const uint64_t rx_before = endpoint.udp_stats().received_frames;
     const auto tick_status = endpoint.Tick(now_us, enabled);
     // Permanent receive errors close the socket and schedule a 100 ms
     // SocketRetry reopen; transient errors (ECONNREFUSED) keep it open.
@@ -198,6 +199,10 @@ void TickSocketLink(SocketLinkTickContext& ctx, EndpointLike& endpoint,
       ReportRioMessage(ctx.log, kSocketLostMessage, text);
     } else {
       sent(tick_status);
+      if (ctx.socket_retry.open() &&
+          endpoint.udp_stats().received_frames > rx_before) {
+        ctx.socket_retry.ReceiveSucceeded();
+      }
     }
     // The socket retry and the endpoint's tick.
     const uint64_t ticked_ns = now_ns();
@@ -248,6 +253,10 @@ void TickSocketLink(SocketLinkTickContext& ctx, EndpointLike& endpoint,
           endpoint.SendGatewayHealthIfDue(now_us, *ctx.gateway_health);
       sent(health_status);
       ctx.log.ClosePhase(TickPhase::kLink, now_ns());
+    }
+    if (ctx.socket_retry.open() &&
+        endpoint.udp_stats().received_frames > rx_before) {
+      ctx.socket_retry.ReceiveSucceeded();
     }
   } else {
     gateway.Tick(now_us, false);

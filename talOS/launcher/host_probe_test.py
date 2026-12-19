@@ -1,9 +1,9 @@
 """Tests of host_stalls.HostProbe, the harness thread a long simulation test
-watches its host with (docs/TESTING.md §6.7).
+watches its host with (talOS/process/host_qualification.h).
 
 The probe runs on a clock the test owns, its thread held on a real
 semaphore, so no host timing decides a result; it is a real thread, so this
-is the integration lane (docs/TESTING.md §2).
+is the integration lane.
 """
 
 import sys

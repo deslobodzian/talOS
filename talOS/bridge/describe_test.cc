@@ -1,6 +1,5 @@
 // hardware_node --describe, the launcher's probe of the bridge, run as the
-// launcher runs it: a child process, on real loopback ports. Integration tier
-// (docs/TESTING.md §2).
+// launcher runs it: a child process, on real loopback ports (integration tier).
 #include "talOS/introspection/describe.h"
 
 #include <fcntl.h>

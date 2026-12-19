@@ -8,8 +8,8 @@
 
 namespace talos::protocol::testing {
 
-// How long ReceiveFrame waits by default: a bound on a hang only
-// (docs/TESTING.md §6.3), never a proof that nothing arrives.
+// How long ReceiveFrame waits by default: a bound on a hang only, never a proof
+// that nothing arrives.
 inline constexpr std::chrono::seconds kReceiveHangBound{10};
 
 // A successful UDP send need not make the receiving socket ready immediately,

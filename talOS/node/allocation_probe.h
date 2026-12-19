@@ -1,7 +1,7 @@
 #pragma once
 
 // talos::testing::AllocationProbe: counts the heap allocations one thread
-// makes between start() and stop(), for RULES.md 3 checks that a node's
+// makes between start() and stop(), for REQ-RT-06 checks that a node's
 // update() allocates nothing in steady state.
 //
 //   if (const auto why = AllocationProbe::Unsupported(); !why.empty()) {

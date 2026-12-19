@@ -134,10 +134,11 @@ void ServeCachedGlb(uWS::HttpResponse<false>* res, uWS::HttpRequest* req,
 
 // Browser Origin check on WebSocket upgrades: non-browser clients (CLI,
 // studio/agent) omit Origin and stay allowed; when an Origin header is
-// present, require a single valid http(s) Origin matching the request Host
-// (or a loopback host) to reject cross-origin browser hijacks.
+// present, require a single valid http(s) Origin matching the validated request
+// Host (or a loopback host) under the bridge's bound port and listen policy to
+// block cross-origin browser hijacks and DNS rebinding.
 bool CheckWsOrigin(uWS::HttpResponse<false>* response,
-                   uWS::HttpRequest* request) {
+                   uWS::HttpRequest* request, const Bridge& bridge) {
   std::string_view origin;
   int origin_count = 0;
   std::string_view host;
@@ -153,7 +154,12 @@ bool CheckWsOrigin(uWS::HttpResponse<false>* response,
   }
   if (origin_count == 0) return true;
   if (origin_count == 1 && host_count == 1 &&
-      AllowedWebSocketOrigin(origin, host)) {
+      AllowedWebSocketRequest(origin, host,
+                              WebSocketOriginPolicy{
+                                  .bound_port = bridge.bound_port,
+                                  .loopback_only = bridge.loopback_listen,
+                                  .listen_host = bridge.listen_host,
+                              })) {
     return true;
   }
   SendResponse(response, kHttpStatusForbidden, "text/plain; charset=utf-8",
@@ -185,7 +191,7 @@ void RegisterRoutes(uWS::App& app, Bridge& bridge,
   behavior.idleTimeout = static_cast<unsigned short>(options.idle_timeout_s);
   behavior.sendPingsAutomatically = true;
   behavior.upgrade = [&bridge](auto* response, auto* request, auto* context) {
-    if (!CheckWsOrigin(response, request)) return;
+    if (!CheckWsOrigin(response, request, bridge)) return;
     if (bridge.clients.clients().size() >= bridge.max_clients) {
       ++bridge.refused;
       response->writeStatus("503 Studio client limit")
@@ -226,7 +232,7 @@ void RegisterRoutes(uWS::App& app, Bridge& bridge,
   drive_behavior.sendPingsAutomatically = true;
   drive_behavior.upgrade = [&bridge](auto* response, auto* request,
                                      auto* context) {
-    if (!CheckWsOrigin(response, request)) return;
+    if (!CheckWsOrigin(response, request, bridge)) return;
     if (!bridge.layout && !bridge.refusal_mode) {
       response->writeStatus("404 Not Found")->end();
       return;
@@ -465,9 +471,63 @@ void RegisterRoutes(uWS::App& app, Bridge& bridge,
       "/api/tuning/patch", [&bridge](std::string_view body, std::int64_t) {
         return bridge.disabled_writes.HandlePostTuningPatch(body);
       });
-  register_write_post("/api/tuning/save", [&bridge](std::string_view body,
-                                                    std::int64_t now_ns) {
-    return bridge.disabled_writes.HandlePostTuningSave(body, now_ns);
+  app.post("/api/tuning/save", [&bridge](auto* res, auto* req) {
+    if (!bridge.disabled_writes.writes_enabled()) {
+      SendApiJson(res, kHttpStatusMethodNotAllowed,
+                  "{\"ok\":false,\"error\":\"disabled writes are not "
+                  "enabled\"}",
+                  {}, "GET");
+      return;
+    }
+    const auto headers = CollectSecurityHeaders(req);
+    const WriteSecurityResult sec = CheckWriteRequestHeaders(
+        headers, bridge.bound_port, bridge.loopback_listen,
+        /*require_json_content_type=*/true);
+    if (!sec.ok) {
+      SendApiJson(res, sec.status,
+                  nlohmann::json{{"ok", false}, {"error", sec.error}}.dump());
+      return;
+    }
+    const std::string allowed_origin = sec.allowed_origin;
+    studio::http::ReadUwsBodyBounded(
+        res, kMaxWriteRequestBodyBytes,
+        [res, &bridge, allowed_origin](const std::string& body) {
+          const std::int64_t now_ns = RtmsMonotonicNowNs();
+          bridge.disabled_writes.CheckSegments(bridge.wake);
+          bridge.disabled_writes.Poll(now_ns);
+          auto aborted = std::make_shared<std::atomic<bool>>(false);
+          res->onAborted(
+              [aborted]() { aborted->store(true, std::memory_order_release); });
+          uWS::Loop* loop = uWS::Loop::get();
+          const auto alive = bridge.disabled_writes.alive_token();
+          const std::optional<ApiResponse> immediate =
+              bridge.disabled_writes.StartPostTuningSave(
+                  body, now_ns,
+                  [loop, res, aborted, alive, allowed_origin, &bridge](
+                      DisabledWritesManager::TuningSaveOutcome outcome,
+                      std::uint64_t generation) {
+                    loop->defer([res, aborted, alive, allowed_origin, &bridge,
+                                 outcome = std::move(outcome), generation]() {
+                      if (!alive->load(std::memory_order_acquire)) return;
+                      const ApiResponse reply =
+                          bridge.disabled_writes.CompletePostTuningSave(
+                              outcome, generation);
+                      if (aborted->load(std::memory_order_acquire)) return;
+                      SendApiJson(res, reply.status, reply.body,
+                                  allowed_origin);
+                    });
+                  });
+          if (immediate && !aborted->load(std::memory_order_acquire)) {
+            SendApiJson(res, immediate->status, immediate->body,
+                        allowed_origin);
+          }
+        },
+        [res, allowed_origin]() {
+          SendApiJson(res, kHttpStatusContentTooLarge,
+                      "{\"ok\":false,\"error\":\"request body exceeds 16 KiB "
+                      "limit\"}",
+                      allowed_origin);
+        });
   });
 
   // Simulation-only Virtual Driver Station input endpoint (REQ-DEV-05,

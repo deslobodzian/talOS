@@ -444,10 +444,19 @@ void DisabledWritesManager::RefreshLiveTunability(std::int64_t now_ns) {
     ObserveRegistryNodes(nodes);
     return;
   }
+  ObserveRegistryUnavailable(now_ns);
+}
+
+void DisabledWritesManager::ObserveRegistryUnavailable(std::int64_t now_ns) {
+  registry_refresh_due_ = false;
+  last_registry_sync_ns_ = now_ns;
   has_registry_observation_ = false;
   live_param_subsystems_.clear();
-  param_topic_has_reader_ = disabled_writes_internal::HasActiveRtmsReader(
-      ShmObjectName(::tuning::topics::kParamCommand));
+  param_topic_has_reader_ =
+      (writes_enabled_ && open_rtms_ && !params_.empty())
+          ? disabled_writes_internal::HasActiveRtmsReader(
+                ShmObjectName(::tuning::topics::kParamCommand))
+          : false;
   RecomputeParamLiveTunability();
 }
 

@@ -7,7 +7,6 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 #include <iostream>
 #include <optional>
@@ -113,6 +112,7 @@ WriteStatus RTMSQueue::write(std::span<const std::byte> message,
   if (!options_.publisher) {
     ClaimWriter(*header_, path_);
     options_.publisher = true;
+    (void)wake_sender_.open();
     wake_all_readers();
   }
   const std::uint64_t slot_mask = slots_ - 1;
@@ -500,19 +500,17 @@ void RTMSQueue::notify_readers(std::uint64_t mask) {
     const std::uint64_t wake_id =
         header_->readers[i].wake_id.load(std::memory_order_acquire);
     if (wake_id == 0) continue;
+    talos::WakeTarget& target = wake_targets_[i];
+    if (target.id != wake_id) {
+      target = talos::WakeSender::target_for(wake_id);
+    }
     // A receiver that is gone needs nothing: the slot's holder, or the
     // reclaim of its dead process, clears the id. Any other failure lost the
     // hint, and the reader waits for its loop's backstop.
-    const talos::WakeStatus status = wake_senders_[i].send(wake_id);
+    const talos::WakeStatus status = wake_sender_.send(target);
     ++wakes_sent_;
     if (status.outcome == talos::WakeOutcome::FAILED) {
-      if (wake_failures_.fetch_add(1, std::memory_order_relaxed) == 0) {
-        std::fprintf(stderr,
-                     "talos: RTMS %s: a wake notification failed (%s); a "
-                     "reader may wait for its backstop. Further failures on "
-                     "this topic are counted, not logged.\n",
-                     path_.c_str(), std::strerror(status.error));
-      }
+      wake_failures_.fetch_add(1, std::memory_order_relaxed);
     }
   }
 }

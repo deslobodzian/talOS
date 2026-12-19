@@ -1,4 +1,4 @@
-"""Checks node tests against the node test matrix (docs/TESTING.md §7).
+"""Checks node tests against the node test matrix (REQ-DEV-25).
 
     bazel run //tools:check_node_matrix -- [PATH...]
     python3 tools/check_node_matrix.py --baseline tools/check_node_matrix_baseline.txt

@@ -13,9 +13,9 @@ namespace {
 
 // A Driver Station packet the RoboRIO and the main processor agree on byte
 // for byte, whatever either host's byte order: the fields in the order
-// docs/DATA_FLOW.md gives, every integer and float little-endian, each string
-// a length byte then its bytes, a disconnected joystick one zero byte.
-// REQ-CONTRACT-03
+// tools/data_flow_sizes_test.cc gives, every integer and float little-endian,
+// each string a length byte then its bytes, a disconnected joystick one zero
+// byte. REQ-CONTRACT-03
 TEST(DriverStationTest, PacketIsLittleEndianOnTheWire) {
   DriverStationData ds;
   ds.sample_time_us = 0x0102030405060708ull;

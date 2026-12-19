@@ -35,12 +35,13 @@ function read(s: Snapshot|null, name: string|undefined): Reading {
 }
 const on = (r: Reading) => r !== null && Number.isFinite(r.value) && r.value !== 0;
 
-// A number at `precision` places with its unit; a label or a non-finite or
-// huge integer reading as its own text.
+// A number at `precision` places with its unit; a non-finite reading renders
+// fail-closed as '—' (never literal "NaN"/"Infinity"), and a label or huge
+// integer reading renders as its own text.
 function fixed(r: Reading, precision: number): string {
   if (!r) return ABSENT;
-  const text = !r.labelled && !r.exact && Number.isFinite(r.value) ?
-      r.value.toFixed(precision) : r.text;
+  if (!Number.isFinite(r.value)) return '<span class="absent">—</span>';
+  const text = !r.labelled && !r.exact ? r.value.toFixed(precision) : r.text;
   return esc(text) + (r.unit ? ` <span class="unit">${esc(r.unit)}</span>` : '');
 }
 
@@ -117,8 +118,12 @@ function powerWidget(s: Snapshot|null, w: Widget&{kind: 'power'}): string {
   const valid = read(s, w.channels.health_valid);
   if (volts === null || (valid !== null && !on(valid)))
     return `<div class="big">${volts === null ? ABSENT : '<span class="absent">no reading</span>'}</div>`;
-  const low = volts.value < w.warn_below_v;
   const brownout = on(read(s, w.channels.brownout));
+  if (!Number.isFinite(volts.value)) {
+    return `<div class="big bad">${fixed(volts, 2)}</div>` +
+        `<div class="row">${tag('INVALID', 'bad')}${brownout ? tag('BROWNOUT', 'bad') : ''}</div>`;
+  }
+  const low = volts.value < w.warn_below_v;
   return `<div class="big${low ? ' bad' : ''}">${fixed(volts, 2)}</div>` +
       `<div class="row">${low ? tag('LOW', 'bad') : ''}${brownout ? tag('BROWNOUT', 'bad') : ''}</div>`;
 }
@@ -133,6 +138,7 @@ function routineWidget(s: Snapshot|null, c: Readonly<Record<string, string>>,
   const index = read(s, c.channel);
   const interactive = isInteractiveAutoState(autoState);
   let name = index === null ? ABSENT :
+      !Number.isFinite(index.value) ? '<span class="absent">—</span>' :
       index.labelled        ? esc(index.text) :
                               `routine #${esc(index.text)}`;
   if (interactive && index === null && autoState?.response?.active_fresh) {
@@ -141,11 +147,13 @@ function routineWidget(s: Snapshot|null, c: Readonly<Record<string, string>>,
     name = match ? esc(match.name) : `routine #${activeIdx}`;
   }
   const phase = c.phase ? read(s, c.phase) : null;
+  const phaseLabel = phase === null ? ABSENT :
+      Number.isFinite(phase.value) ? esc(phase.text) : '<span class="absent">—</span>';
   if (!interactive) {
     return `<div class="big routine">${name}</div>` +
-        (c.phase ? `<div class="row small">phase ${phase ? esc(phase.text) : ABSENT}</div>` : '');
+        (c.phase ? `<div class="row small">phase ${phaseLabel}</div>` : '');
   }
-  const phaseText = phase ? esc(phase.text) :
+  const phaseText = phase !== null ? phaseLabel :
       (autoState?.response?.phase ? esc(autoState.response.phase) : ABSENT);
   const snapshotIndex = index !== null && Number.isInteger(index.value) ? index.value : null;
   return `<div class="big routine">${name}</div>` +
@@ -316,6 +324,9 @@ function fieldWidget(model: DriveModel, w: Widget&{kind: 'field'}): string {
 
 function numberWidget(s: Snapshot|null, w: Widget&{kind: 'number'}): string {
   const r = read(s, w.channels.channel);
+  if (r !== null && !Number.isFinite(r.value)) {
+    return `<div class="big bad">${fixed(r, w.precision)}</div>` + tag('INVALID', 'bad');
+  }
   const low = r !== null && w.warn_below !== null && r.value < w.warn_below;
   const high = r !== null && w.warn_above !== null && r.value > w.warn_above;
   return `<div class="big${low || high ? ' bad' : ''}">${fixed(r, w.precision)}</div>` +
@@ -332,7 +343,9 @@ function booleanWidget(s: Snapshot|null, w: Widget&{kind: 'boolean'}): string {
 
 function textWidget(s: Snapshot|null, w: Widget&{kind: 'text'}): string {
   const r = read(s, w.channels.channel);
-  return `<div class="big">${r === null ? ABSENT : esc(r.text)}</div>`;
+  if (r === null) return `<div class="big">${ABSENT}</div>`;
+  if (!Number.isFinite(r.value)) return '<div class="big"><span class="absent">—</span></div>';
+  return `<div class="big">${esc(r.text)}</div>`;
 }
 
 const DASHES = ['', '6 3', '2 3', '8 3 2 3'];

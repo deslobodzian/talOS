@@ -1,13 +1,17 @@
 // Unit tests for RTMS 128 B cache-line isolation, bit-skipping reader wake
 // notification, and clean reader cursor advancement after torn reads.
 
+#include <fcntl.h>
 #include <gtest/gtest.h>
 #include <poll.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <optional>
 #include <span>
 #include <string>
@@ -211,6 +215,104 @@ TEST(RtmsLayoutTest, AdvanceReaderToHeadCountsExactSkippedFrames) {
   subscriber.release_reader(*reader);
   EXPECT_EQ(subscriber.advance_reader_to_head(*reader), 0u);
   EXPECT_EQ(subscriber.advance_reader_to_head(MAX_READERS), 0u);
+}
+
+// REQ-RT-20: RTMSQueue publisher opens one shared WakeSender fd at
+// construction, keeps the same fd across multi-reader churn and gone
+// receivers, and emits zero stderr bytes or fd allocations during write().
+TEST(RtmsLayoutTest,
+     SharedWakeSenderHandlesMultiReaderChurnWithZeroStderrOrFd) {
+  const std::string path = "/rtms_layout_churn";
+  ::shm_unlink(ShmObjectName(path).c_str());
+
+  RTMSQueue writer{
+      path,
+      sizeof(LayoutPayload),
+      alignof(LayoutPayload),
+      kLayoutSchema,
+      kTestSlots,
+      RTMSOptions{.overflow_policy = OverflowPolicy::OVERWRITE_OLDEST,
+                  .read_mode = ReadMode::SEQUENCE,
+                  .publisher = true},
+  };
+  const int shared_fd = writer.wake_sender_fd();
+  ASSERT_GE(shared_fd, 0);
+
+  RTMSQueue subscriber{
+      path,
+      sizeof(LayoutPayload),
+      alignof(LayoutPayload),
+      kLayoutSchema,
+      kTestSlots,
+      RTMSOptions{.overflow_policy = OverflowPolicy::OVERWRITE_OLDEST,
+                  .read_mode = ReadMode::SEQUENCE},
+  };
+
+  int stderr_pipe[2];
+  ASSERT_EQ(::pipe(stderr_pipe), 0);
+  const int saved_stderr = ::dup(STDERR_FILENO);
+  ASSERT_GE(saved_stderr, 0);
+  ASSERT_EQ(::dup2(stderr_pipe[1], STDERR_FILENO), STDERR_FILENO);
+  ::close(stderr_pipe[1]);
+  ASSERT_EQ(::fcntl(stderr_pipe[0], F_SETFL, O_NONBLOCK), 0);
+
+  const int expected_next_fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+  ASSERT_GE(expected_next_fd, 0);
+  ASSERT_EQ(::close(expected_next_fd), 0);
+
+  constexpr int kRounds = 6;
+  for (int round = 0; round < kRounds; ++round) {
+    std::vector<std::size_t> slots;
+    std::vector<talos::WakeReceiver> receivers(MAX_READERS);
+    for (std::size_t i = 0; i < MAX_READERS; ++i) {
+      const auto slot = subscriber.register_reader();
+      ASSERT_TRUE(slot.has_value()) << "round " << round << " slot " << i;
+      slots.push_back(*slot);
+      subscriber.set_reader_wake(*slot, receivers[i].id());
+      ASSERT_TRUE(subscriber.arm_wake(*slot));
+    }
+    // Destroy half the receivers before the first write() to exercise
+    // RECEIVER_GONE on write(), then replace them and notify again.
+    for (std::size_t i = 0; i < MAX_READERS; i += 2) {
+      receivers[i] = talos::WakeReceiver{};
+    }
+    const LayoutPayload payload{.value = static_cast<std::uint64_t>(round)};
+    ASSERT_EQ(writer.write(std::as_bytes(std::span{&payload, 1})),
+              WriteResult::SUCCESS);
+    EXPECT_EQ(writer.wake_sender_fd(), shared_fd);
+    for (std::size_t i = 1; i < MAX_READERS; i += 2) {
+      EXPECT_EQ(WakeReadable(receivers[i], kWakePollTimeoutMs), 1);
+      receivers[i].drain();
+    }
+    for (std::size_t i = 0; i < MAX_READERS; i += 2) {
+      subscriber.advance_reader_to_head(slots[i]);
+      subscriber.set_reader_wake(slots[i], receivers[i].id());
+      ASSERT_TRUE(subscriber.arm_wake(slots[i]));
+    }
+    ASSERT_EQ(writer.write(std::as_bytes(std::span{&payload, 1})),
+              WriteResult::SUCCESS);
+    EXPECT_EQ(writer.wake_sender_fd(), shared_fd);
+    for (std::size_t i = 0; i < MAX_READERS; i += 2) {
+      EXPECT_EQ(WakeReadable(receivers[i], kWakePollTimeoutMs), 1);
+      receivers[i].drain();
+    }
+    for (std::size_t i = 0; i < MAX_READERS; ++i) {
+      subscriber.release_reader(slots[i]);
+    }
+  }
+
+  const int probe_fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+  ASSERT_GE(probe_fd, 0);
+  ASSERT_EQ(::close(probe_fd), 0);
+  EXPECT_EQ(probe_fd, expected_next_fd);
+  EXPECT_EQ(writer.wake_failures(), 0u);
+
+  std::fflush(stderr);
+  ASSERT_EQ(::dup2(saved_stderr, STDERR_FILENO), STDERR_FILENO);
+  ::close(saved_stderr);
+  char buf[64];
+  EXPECT_EQ(::read(stderr_pipe[0], buf, sizeof(buf)), 0);
+  ::close(stderr_pipe[0]);
 }
 
 }  // namespace

@@ -34,8 +34,8 @@ int MakeResident(void* address, std::size_t size) noexcept;
 // RLIMIT_MEMLOCK, in a process without CAP_IPC_LOCK (which exempts it from
 // the limit), is not made at all: its mmap fails (EAGAIN) and the queue's
 // open throws. Hence the deployment's unlimited RLIMIT_MEMLOCK
-// (docs/DEPLOYMENT.md's LimitMEMLOCK=infinity, docs/INSTALL.md's grant for
-// deploy.sh run).
+// (tools/deploy.sh's LimitMEMLOCK=infinity and
+// /etc/security/limits.d/talos.conf grant for deploy.sh run).
 Residency KeepMappingsResident() noexcept;
 
 // Whether KeepMappingsResident has been called in this process.

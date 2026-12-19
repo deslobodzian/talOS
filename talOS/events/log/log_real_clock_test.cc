@@ -1,7 +1,7 @@
 // The event log's cases that need the real clock: the background writer on
 // the steady clock and its semaphore's timed wait (the default
 // LogWriterOptions::clock), and an idle writer's context switches over a real
-// window: the integration lane (docs/TESTING.md §2). The cases that run the
+// window (integration lane). The cases that run the
 // writer on a clock the test drives are log_writer_clock_test.cc; the rest of
 // the log's tests are log_test.cc.
 
@@ -29,8 +29,8 @@ using log_test::TempPath;
 // in milliseconds, and still long against one write and fsync.
 constexpr auto kShortSyncInterval = std::chrono::milliseconds{10};
 
-// Polls `done` until it holds. The deadline only bounds a hang
-// (docs/TESTING.md §6.3); no test asserts how long a wait took.
+// Polls `done` until it holds. The deadline only bounds a hang; no test asserts
+// how long a wait took.
 template <typename Done>
 bool Eventually(Done done) {
   const auto deadline =

@@ -251,8 +251,8 @@ std::vector<naming::Diagnostic> LintParameterUnits(
     if (unitless.empty()) continue;
     findings.push_back(
         {naming::Severity::WARNING, std::string{subsystem.str()},
-         "numeric parameters without a unit suffix (docs/METHODOLOGY.md "
-         "§6): " +
+         "numeric parameters without a unit suffix (talOS/schema/unit_suffix.h"
+         "): " +
              unitless});
   }
   return findings;
@@ -422,7 +422,7 @@ std::vector<naming::Diagnostic> LintPythonActuatorPeriods(
          "period_us " +
              std::to_string(period_us) + ", below the minimum of " +
              std::to_string(kMinPythonActuatorPeriodUs) +
-             " us for one (docs/METHODOLOGY.md §10); set its period_us to " +
+             " us for one (REQ-RT-07); set its period_us to " +
              std::to_string(kMinPythonActuatorPeriodUs) +
              " or slower, or write the node in C++"});
   }

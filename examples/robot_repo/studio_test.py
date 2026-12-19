@@ -86,8 +86,7 @@ class StudioBridgeInSession(unittest.TestCase):
                 if isinstance(error, AssertionError):
                     # The members' own output, which the launcher does not
                     # echo: a released UDP port another process took first
-                    # reads there, not in the launch's lines
-                    # (talOS docs/TESTING.md §6.4).
+                    # reads there, not in the launch's lines.
                     studio_log = _read_member_logs(out, "studio_bridge.log")
                     extra = []
                     if ports_used:

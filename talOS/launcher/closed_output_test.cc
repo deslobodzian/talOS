@@ -4,7 +4,7 @@
 // whatever the launcher's are.
 //
 // Every wait here is on an event -- a pipe's data or its end -- bounded by
-// kHangMs, which only bounds a hang (docs/TESTING.md §6.3).
+// kHangMs, which only bounds a hang.
 
 #include <fcntl.h>
 #include <gtest/gtest.h>
@@ -145,7 +145,7 @@ std::string CurrentTestName() {
 }
 
 // Copies a failing test's session directory into TEST_UNDECLARED_OUTPUTS_DIR so
-// CI archives manifest.json, talos.log, and member logs (docs/TESTING.md §8.2).
+// CI archives manifest.json, talos.log, and member logs (REQ-DEV-46).
 void PreserveFailureArtifacts(const std::filesystem::path& output_dir,
                               const std::filesystem::path& session_dir,
                               const std::string& label, int failed_at_start) {

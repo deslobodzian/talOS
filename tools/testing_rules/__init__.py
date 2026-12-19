@@ -1,4 +1,4 @@
-"""Testing-rule static lints for docs/TESTING.md (§4, §6.4, §6.7, §8.2, §8.5).
+"""Testing-rule static lints for REQ-DEV-24, REQ-DEV-25, REQ-DEV-26, and REQ-DEV-27.
 
 Modules (acyclic bottom-up dependency order):
 - common: shared target/path constants, C/C++ comment and string stripping
