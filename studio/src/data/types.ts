@@ -112,6 +112,17 @@ export type EventDraft = Omit<RobotEvent, 'id'|'t_ns'>;
 export type FrameDetector = {
   id: string;
   detect(prev: Snapshot|null, next: Snapshot): EventDraft[];
+  // Optional fast-path hint for frozen decoded dictionaries: returns the
+  // channel names whose values this detector reads on that dictionary, or null
+  // to fall back to full-frame scanning (e.g. unfrozen synthetic snapshots).
+  watchedChannels?(units: Readonly<Record<string, string>>,
+                   labels: Readonly<Record<string, string[]>>): readonly string[]|null;
+  // Optional companion to `watchedChannels`: channel names for which this
+  // detector only checks presence on `next` (`Object.hasOwn`), never value.
+  watchedPresenceChannels?(units: Readonly<Record<string, string>>): readonly string[]|null;
+  // Optional hint for stateful time-windowed detectors (counter runs): true
+  // while an open run needs frames even if no watched channel changes value.
+  hasActiveRuns?(): boolean;
 };
 
 // Detectors over system-graph updates. Their events are stamped with the

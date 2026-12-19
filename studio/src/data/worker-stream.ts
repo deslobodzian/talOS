@@ -6,18 +6,25 @@ import type {PlaybackState} from './types';
 export const UPDATE_CAPACITY = 30000;
 export class WorkerUpdateStream {
   private frames: Snapshot[] = [];
+  private columnar: {message: object; transfer?: Transferable[]}|null = null;
   private latest = new Map<string, object>();
   private reset = false;
   private inFlight = false;
   dropped = 0;
   coalesced = 0;
 
-  constructor(private readonly send: (message: object) => void) {}
+  constructor(private readonly send: (message: object, transfer?: Transferable[]) => void) {}
 
-  push<T extends {type: string; frames?: Snapshot[]; reset?: boolean}>(message: T) {
-    if (message.type === 'frames') {
+  push<T extends {type: string; frames?: Snapshot[]; reset?: boolean}>(
+      message: T, transfer?: Transferable[]) {
+    if (message.type === 'columnar') {
+      this.frames = [];
+      this.reset = false;
+      this.columnar = {message, transfer};
+    } else if (message.type === 'frames') {
       if (message.reset) {
         this.frames = [];
+        this.columnar = null;
         this.reset = true;
       }
       this.frames.push(...message.frames!);
@@ -35,11 +42,18 @@ export class WorkerUpdateStream {
   ack() { this.inFlight = false; }
 
   flush() {
-    if (this.inFlight || (!this.reset && !this.frames.length && !this.latest.size)) return;
+    if (this.inFlight ||
+        (!this.columnar && !this.reset && !this.frames.length && !this.latest.size))
+      return;
     const messages = [...this.latest.values()];
     this.latest.clear();
+    let transfer: Transferable[]|undefined;
     let flushedFrames: Snapshot[]|null = null;
-    if (this.reset || this.frames.length) {
+    if (this.columnar !== null) {
+      messages.unshift(this.columnar.message);
+      transfer = this.columnar.transfer;
+      this.columnar = null;
+    } else if (this.reset || this.frames.length) {
       flushedFrames = this.frames.splice(0, 2000);
       messages.unshift({type: 'frames', frames: flushedFrames, reset: this.reset});
       this.reset = false;
@@ -80,7 +94,9 @@ export class WorkerUpdateStream {
     }
     this.inFlight = true;
     try {
-      this.send({type: 'updates', messages, dropped: this.dropped, coalesced: this.coalesced});
+      this.send(
+          {type: 'updates', messages, dropped: this.dropped, coalesced: this.coalesced},
+          transfer);
     } catch (error) {
       this.inFlight = false;
       throw error;

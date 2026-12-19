@@ -7,9 +7,16 @@ import {
   type WebSocketLike,
 } from '../shared/ws_client';
 
-import {concatPages} from './encode';
-import {checkExportFormat, Coordinator, type Dictionary, dictionaryKey, exportPages, TelemetryDecoder, Timeline, type Snapshot} from './core';
+import {
+  checkExportFormat,
+  Coordinator,
+  exportLogBuffer,
+  exportRawLogBuffer,
+  type Snapshot,
+  Timeline,
+} from './core';
 import {AlertTracker} from './data/alerts';
+import {decodeColumnarLog} from './data/columnar';
 import {graphStale} from './data/freshness';
 import {fetchSimSceneFromUrl, isAbortError, PayloadTooLargeError, readBoundedText} from './data/http';
 import {LiveSessionIngest} from './data/live_ingest';
@@ -21,12 +28,16 @@ import {
   simSceneUrl,
   type SimSceneState
 } from './data/sim_scene';
+import {STORE_CAPACITY} from './data/store';
 import {type Connection, type PlaybackState} from './data/types';
 import {WorkerUpdateStream} from './data/worker-stream';
 import {demoDeclaredGraph, demoPacket, demoSystemGraph} from './demo';
 
 const ctx = self as unknown as DedicatedWorkerGlobalScope;
-const updates = new WorkerUpdateStream(message => ctx.postMessage(message));
+const updates = new WorkerUpdateStream((message, transfer) => {
+  if (transfer && transfer.length > 0) ctx.postMessage(message, transfer);
+  else ctx.postMessage(message);
+});
 // When the newest timeline sample arrived, the anchor for live session time.
 // Null when its age is unknown: then no live reading is current.
 let sampleArrival: number|null = null;
@@ -116,8 +127,8 @@ let postedPieces: object|null|undefined = undefined;
 function flushPendingPieces(now: number) {
   if (pendingPieces.length === 0) return;
   const delayMs = live.history.jitter.delayMs;
-  const latestFrame = coordinator.timeline.latest();
-  const latestTs = latestFrame ? BigInt(latestFrame.timestamp_ns) : null;
+  const bounds = coordinator.timeline.bounds();
+  const latestTs = bounds ? BigInt(bounds.end) : null;
   let releaseCount = 0;
   while (releaseCount < pendingPieces.length) {
     const entry = pendingPieces[releaseCount];
@@ -150,8 +161,8 @@ function syncPieces() {
     updates.push({type: 'pieces', pieces: newest ? flushedPieces : null});
     return;
   }
-  const shown = coordinator.snapshot()?.timestamp_ns;
-  const time = shown === undefined ? null : BigInt(shown);
+  const shown = coordinator.cursorTimestamp();
+  const time = shown === null ? null : BigInt(shown);
   const record = time === null ? null : piecesHistory.recordAt(time);
   if (record === postedPieces) return;
   postedPieces = record;
@@ -223,15 +234,15 @@ function postFrames() {
 // timeline/header subscribers stay lightly paced at 30 Hz. `connection` is
 // derived from the worker's own state rather than stored on the wire.
 function postPlayback(now: number) {
-  const snapshot = coordinator.snapshot();
+  const cursorTs = coordinator.cursorTimestamp();
   const elapsedNs = sampleArrival !== null && Number.isFinite(now - sampleArrival) ?
       Math.max(0, Math.round((now - sampleArrival) * 1e6)) : null;
   const state: PlaybackState = {
     mode: coordinator.mode,
-    cursor_ns: snapshot?.timestamp_ns ?? null,
-    clock_ns: snapshot ? (coordinator.mode === 'LIVE_STREAMING' ?
+    cursor_ns: cursorTs,
+    clock_ns: cursorTs !== null ? (coordinator.mode === 'LIVE_STREAMING' ?
         (elapsedNs === null ? null :
-             (BigInt(snapshot.timestamp_ns) + BigInt(elapsedNs)).toString()) :
+             (BigInt(cursorTs) + BigInt(elapsedNs)).toString()) :
         coordinator.cursor.toString()) : null,
     bounds: coordinator.timeline.bounds(),
     stats: {...live.history.jitter.stats},
@@ -554,10 +565,13 @@ ctx.onmessage = ({data}) => {
         coordinator.step(BigInt(data.dt_ns));
         break;
       case 'export': {
-        // Each retained snapshot as a keyframe after its dictionary, so the
-        // log decodes on its own however much history was trimmed.
-        const out =
-            concatPages(exportPages(coordinator.timeline.frames, live.history.dictionaries));
+        // First retained frame per dictionary as keyframe, subsequent frames
+        // on the same dictionary as bit-exact delta updates so the log decodes
+        // standalone while staying compact.
+        const backing = coordinator.timeline.lazyBacking();
+        const out = backing !== null ?
+            exportRawLogBuffer(backing.rawBytes, backing.dropPrefix) :
+            exportLogBuffer(coordinator.timeline.frames, live.history.dictionaries);
         ctx.postMessage({type: 'export', buffer: out.buffer}, [out.buffer]);
         break;
       }
@@ -566,29 +580,21 @@ ctx.onmessage = ({data}) => {
         if (bytes.length > 256 * 1024 * 1024)
           throw Error('Log exceeds 256 MiB');
         checkExportFormat(bytes);
-        const imported = new Timeline();
-        const importDecoder = new TelemetryDecoder();
-        const importedDictionaries = new Map<string, Dictionary>();
-        // A value page before the dictionary is refused by the decoder.
-        for (const f of importDecoder.decodeAll(bytes)) {
-          if (!imported.append(f, 0))
-            throw Error('Log sequence/timestamps must strictly increase');
-          importedDictionaries.set(dictionaryKey(f),
-                                   importDecoder.currentDictionary()!);
-        }
-        // Commit only after the entire log validates. Deterministic import
-        // ignores arrival time.
+        // Decode directly into transferable columnar slabs and a lazy worker
+        // timeline backing. Commit only after the entire log validates.
+        const decoded = decodeColumnarLog(bytes, STORE_CAPACITY);
         close();
         reset();
-        live.replaceHistory(imported, importedDictionaries);
+        const imported = Timeline.fromLazyBacking(decoded.backing, STORE_CAPACITY);
+        live.replaceHistory(imported, decoded.dictionaries);
         coordinator = new Coordinator(imported);
         coordinator.seek(BigInt(imported.bounds()?.start ?? '0'));
         status = 'Replay log loaded';
         connection = 'replay';
-        pendingFrames = imported.frames.slice();
-        needsReset = true;
-        for (const f of imported.frames) alertTracker.push(f);
-        postAlerts();
+        pendingFrames = [];
+        needsReset = false;
+        updates.push({type: 'columnar', batch: decoded.batch}, decoded.transfer);
+        updates.push({type: 'alerts', latch: decoded.alertLatch});
         break;
       }
     }

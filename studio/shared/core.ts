@@ -3,9 +3,24 @@ import {ByteBuffer} from 'flatbuffers';
 import {AlertLevel} from '../src/generated/talos/telemetry/alert-level';
 import {ChannelKind} from '../src/generated/talos/telemetry/channel-kind';
 import {Frame} from '../src/generated/talos/telemetry/frame';
-import {Pose as WirePose} from '../src/generated/talos/telemetry/pose';
 
-import {type ChannelSpec, doubleFromRaw, encodeDictionaryPages, encodeValuePages, rawFromDouble} from './encode';
+import {
+  MAX_CHANNELS,
+  MAX_DICTIONARY_PAGES,
+  MAX_DICTIONARY_STRING_BYTES,
+  MAX_ENUM_LABELS,
+  MAX_FRAME_BYTES,
+  verifyFrameAt,
+} from './verify';
+
+export {
+  MAX_CHANNELS,
+  MAX_DICTIONARY_PAGES,
+  MAX_DICTIONARY_STRING_BYTES,
+  MAX_ENUM_LABELS,
+  MAX_FRAME_BYTES,
+  verifyFrameAt,
+};
 
 export type Pose = {
   x: number; y: number; z: number; roll: number; pitch: number; yaw: number
@@ -61,16 +76,6 @@ export function poseError(estimate: PlanarPose, truth: PlanarPose):
   };
 }
 export type Mode = 'PAUSED'|'LIVE_STREAMING'|'REPLAY_PLAYING';
-export const MAX_FRAME_BYTES = 16384;
-// The dictionary limits of talOS/telemetry/wire.h (docs/DATA_FLOW.md): the
-// producer never emits past them and Studio decodes up to exactly them, so no
-// dictionary the producer emits blanks the stream.
-export const MAX_DICTIONARY_STRING_BYTES = 256;
-export const MAX_ENUM_LABELS = 1024;
-// Maximum channels and multi-page dictionary count, matching kMaxChannels
-// (2048) in talOS/telemetry/wire.h (REQ-CONTRACT-28).
-export const MAX_CHANNELS = 2048;
-export const MAX_DICTIONARY_PAGES = 2048;
 
 // The display string for a channel value: the enum label when the channel
 // declared labels and the value is a valid index, else the exact value.
@@ -84,107 +89,23 @@ export function channelDisplay(s: Snapshot, name: string): string {
   return s.exact?.[name] ?? String(value);
 }
 
-// JS generated accessors do not verify untrusted offsets. Verify this schema
-// before constructing views; all offsets below are relative to the frame.
-function verify(bytes: Uint8Array) {
-  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const check = (p: number, n: number) => {
-    if (!Number.isInteger(p) || p < 0 || n < 0 || p + n > bytes.length)
-      throw Error('Truncated FlatBuffer');
-  };
-  const u32 = (p: number) => {
-    check(p, 4);
-    return v.getUint32(p, true);
-  };
-  const ref = (p: number) => {
-    const n = u32(p);
-    if (n < 4) throw Error('Invalid offset');
-    const q = p + n;
-    check(q, 4);
-    return q;
-  };
-  if (bytes.length < 16 || bytes.length > MAX_FRAME_BYTES ||
-      u32(0) !== bytes.length - 4)
-    throw Error('Invalid size prefix');
-  if (String.fromCharCode(...bytes.subarray(8, 12)) !== TELEMETRY_FORMAT)
-    throw Error('Invalid identifier');
-  const table = (p: number, widths: number[]) => {
-    check(p, 4);
-    const vt = p - v.getInt32(p, true);
-    check(vt, 4);
-    const n = v.getUint16(vt, true), size = v.getUint16(vt + 2, true);
-    if (n < 4 || n % 2 || size < 4) throw Error('Invalid table');
-    check(vt, n);
-    check(p, size);
-    return widths.map((w, i) => {
-      if (4 + i * 2 >= n) return 0;
-      const o = v.getUint16(vt + 4 + i * 2, true);
-      if (!o) return 0;
-      if (o < 4 || o + w > size) throw Error('Invalid field');
-      check(p + o, w);
-      return p + o;
-    });
-  };
-  // The producer writes every dictionary string once, so their text fits in
-  // the frame; offsets shared to multiply it past that (a decode bomb) are
-  // refused. Value and entry counts need no cap: each one takes frame bytes.
-  let text = bytes.length;
-  const string = (p: number) => {
-    if (!p) throw Error('Missing name');
-    const q = ref(p), n = u32(q);
-    if (n > MAX_DICTIONARY_STRING_BYTES) throw Error('Name too long');
-    check(q + 4, n + 1);
-    if (v.getUint8(q + 4 + n) !== 0) throw Error('Invalid string');
-    text -= n + 1;
-    if (text < 0) throw Error('Dictionary text exceeds its frame');
-  };
-  const stringVector = (p: number) => {
-    if (!p) return;
-    const q = ref(p), n = u32(q);
-    if (n > MAX_ENUM_LABELS) throw Error('Too many labels');
-    check(q + 4, n * 4);
-    for (let i = 0; i < n; i++) string(q + 4 + i * 4);
-  };
-  const vector = (p: number, width: number) => {
-    if (!p) return;
-    const q = ref(p);
-    check(q + 4, u32(q) * width);
-  };
-  // stream, sequence, timestamp, dictionary id, chassis, page, page count,
-  // channel count, keyframe, channels, values, absent, first channel,
-  // dictionary.
-  const f = table(ref(4), [8, 8, 8, 4, 48, 2, 2, 4, 1, 4, 4, 4, 4, 4]);
-  vector(f[9], 4);
-  vector(f[10], 8);
-  vector(f[11], 4);
-  if (f[13]) {
-    const q = ref(f[13]), n = u32(q);
-    check(q + 4, n * 4);
-    for (let i = 0; i < n; i++) {
-      // name, unit, labels, kind, alert level.
-      const entry = table(ref(q + 4 + i * 4), [4, 4, 4, 1, 1]);
-      string(entry[0]);
-      if (entry[1]) string(entry[1]);
-      stringVector(entry[2]);
-    }
-  } else if (!f[4]) {
-    throw Error('Missing chassis');
-  }
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+const scratchRootFields = new Int32Array(14);
+// Tracks `Snapshot.channels` objects whose keys are guaranteed to be a subset
+// of `Snapshot.units` (decoded from a wire dictionary or built from one), so
+// detectors can safely cache channel-name regex matches per frozen `units`
+// while synthetic `{...decoded, channels: {...}}` test overrides fall back to
+// scanning `Object.keys(channels)`.
+const trustedChannelMaps = new WeakSet<object>();
+export function markDictionaryChannels(channels: object): void {
+  trustedChannelMaps.add(channels);
+}
+export function isDictionaryChannels(channels: object): boolean {
+  return trustedChannelMaps.has(channels);
 }
 const finite = (n: number) => {
   if (!Number.isFinite(n)) throw Error('Non-finite telemetry');
   return n;
-};
-const pose = (p: WirePose|null): Pose => {
-  if (!p) throw Error('Missing pose');
-  return {
-    x: finite(p.x()),
-    y: finite(p.y()),
-    z: finite(p.z()),
-    roll: finite(p.roll()),
-    pitch: finite(p.pitch()),
-    yaw: finite(p.yaw())
-  };
 };
 
 // A decoded dictionary: channel names and kinds in channel order, and units,
@@ -224,11 +145,11 @@ export function checkExportFormat(bytes: Uint8Array) {
 
 export function splitPages(bytes: Uint8Array): Uint8Array[] {
   if (!bytes.length) throw Error('Empty message');
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const pages: Uint8Array[] = [];
   for (let p = 0; p < bytes.length;) {
     if (p + 4 > bytes.length) throw Error('Truncated page');
-    const size = new DataView(bytes.buffer, bytes.byteOffset + p, 4)
-                     .getUint32(0, true) + 4;
+    const size = view.getUint32(p, true) + 4;
     if (size < 16 || p + size > bytes.length) throw Error('Truncated page');
     pages.push(bytes.subarray(p, p + size));
     p += size;
@@ -260,6 +181,20 @@ function sameDictionary(
   return true;
 }
 
+export type DecodedFrameMeta = {
+  streamId: bigint;
+  streamIdStr: string;
+  sequenceId: bigint;
+  timestampNs: bigint;
+  dictionary: Dictionary;
+  chassisX: number;
+  chassisY: number;
+  chassisZ: number;
+  chassisRoll: number;
+  chassisPitch: number;
+  chassisYaw: number;
+};
+
 // Stateful v3 decoder (talOS/telemetry/README.md). Dictionary pages complete a
 // dictionary; multi-page value updates stage into copies and commit atomically
 // at their last page, a keyframe starting from every channel absent. The bridge
@@ -268,6 +203,7 @@ function sameDictionary(
 // counts it. Dictionaries are per stream: a new stream_id discards the old one.
 export class TelemetryDecoder {
   private stream: string|null = null;
+  private streamBig = 0n;
   private dictionary: Dictionary|null = null;
   private pending: {stream: string; id: number; pageCount: number;
                     count: number; pages: Frame[]}|null = null;
@@ -279,20 +215,33 @@ export class TelemetryDecoder {
     keyframe: boolean;
     pageCount: number;
     nextPage: number;
-    raw: BigUint64Array<ArrayBuffer>;
-    present: Uint8Array<ArrayBuffer>;
   }|null = null;
-  private raw = new BigUint64Array(0);
+  private rawBuf = new ArrayBuffer(0);
+  private raw = new BigUint64Array(this.rawBuf);
+  private rawF64 = new Float64Array(this.rawBuf);
+  private rawU32 = new Uint32Array(this.rawBuf);
+  private rawDv = new DataView(this.rawBuf);
   private present = new Uint8Array(0);
+  private stagedBuf = new ArrayBuffer(0);
+  private stagedU32 = new Uint32Array(this.stagedBuf);
+  private stagedPresent = new Uint8Array(0);
   private hasValues = false;
 
   reset() {
     this.stream = null;
+    this.streamBig = 0n;
     this.dictionary = null;
     this.pending = null;
     this.pendingValues = null;
-    this.raw = new BigUint64Array(0);
+    this.rawBuf = new ArrayBuffer(0);
+    this.raw = new BigUint64Array(this.rawBuf);
+    this.rawF64 = new Float64Array(this.rawBuf);
+    this.rawU32 = new Uint32Array(this.rawBuf);
+    this.rawDv = new DataView(this.rawBuf);
     this.present = new Uint8Array(0);
+    this.stagedBuf = new ArrayBuffer(0);
+    this.stagedU32 = new Uint32Array(this.stagedBuf);
+    this.stagedPresent = new Uint8Array(0);
     this.hasValues = false;
   }
 
@@ -301,45 +250,96 @@ export class TelemetryDecoder {
     return this.dictionary;
   }
 
+  // Direct read-only typed views into the committed channel values for
+  // zero-Snapshot columnar bulk decoders (studio/shared/columnar.ts).
+  currentPresent(): Uint8Array { return this.present; }
+  currentF64(): Float64Array { return this.rawF64; }
+  currentU32(): Uint32Array { return this.rawU32; }
+  currentRaw(): BigUint64Array { return this.raw; }
+  currentRawDataView(): DataView { return this.rawDv; }
+
   // Whether an incomplete multi-page value update is currently staged.
   hasPendingValues(): boolean {
     return this.pendingValues !== null;
   }
 
+  // Streams every completed frame in `bytes` to `onFrame` without allocating
+  // per-frame Snapshot objects when the caller ingests directly into columns.
+  decodeAllTo(bytes: Uint8Array,
+              onFrame: (meta: DecodedFrameMeta, decoder: TelemetryDecoder) => void): void {
+    if (!bytes.length) throw Error('Empty message');
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const meta: DecodedFrameMeta = {
+      streamId: 0n,
+      streamIdStr: '',
+      sequenceId: 0n,
+      timestampNs: 0n,
+      dictionary: null as unknown as Dictionary,
+      chassisX: 0,
+      chassisY: 0,
+      chassisZ: 0,
+      chassisRoll: 0,
+      chassisPitch: 0,
+      chassisYaw: 0,
+    };
+    for (let p = 0; p < bytes.length;) {
+      if (p + 4 > bytes.length) throw Error('Truncated page');
+      const size = view.getUint32(p, true) + 4;
+      if (size < 16 || p + size > bytes.length) throw Error('Truncated page');
+      if (this.decodePageSlice(bytes, view, p, size, meta)) {
+        onFrame(meta, this);
+      }
+      p += size;
+    }
+  }
+
   // Every snapshot the pages in `bytes` complete, in order.
   decodeAll(bytes: Uint8Array): Snapshot[] {
     const out: Snapshot[] = [];
-    for (const page of splitPages(bytes)) {
-      const snapshot = this.decodePage(page);
-      if (snapshot) out.push(snapshot);
-    }
+    this.decodeAllTo(bytes, (meta, dec) => {
+      out.push(dec.buildSnapshot(meta));
+    });
     return out;
   }
 
   // The last snapshot the pages in `bytes` complete, or null.
   decode(bytes: Uint8Array): Snapshot|null {
-    return this.decodeAll(bytes).at(-1) ?? null;
+    let last: Snapshot|null = null;
+    this.decodeAllTo(bytes, (meta, dec) => {
+      last = dec.buildSnapshot(meta);
+    });
+    return last;
   }
 
-  private decodePage(bytes: Uint8Array): Snapshot|null {
-    verify(bytes);
-    const f = Frame.getSizePrefixedRootAsFrame(new ByteBuffer(bytes));
-    const streamId = f.streamId().toString();
-    const page = f.page(), pageCount = f.pageCount();
+  private decodePageSlice(bytes: Uint8Array, view: DataView, base: number,
+                          len: number, metaOut: DecodedFrameMeta): boolean {
+    const fields = scratchRootFields;
+    verifyFrameAt(bytes, view, base, len, fields);
+    const streamBig = fields[0] ? view.getBigUint64(base + fields[0], true) : 0n;
+    const streamId =
+        this.stream !== null && streamBig === this.streamBig ?
+            this.stream :
+            streamBig.toString();
+    const page = fields[5] ? view.getUint16(base + fields[5], true) : 0;
+    const pageCount = fields[6] ? view.getUint16(base + fields[6], true) : 0;
     if (pageCount === 0 || page >= pageCount) throw Error('Invalid page');
-    if (f.dictionaryLength() > 0 || f.bb!.__offset(f.bb_pos, 30) !== 0) {
-      this.dictionaryPage(f, streamId, page, pageCount);
-      return null;
+    if (fields[13] !== 0) {
+      const f = Frame.getSizePrefixedRootAsFrame(
+          new ByteBuffer(bytes.subarray(base, base + len)));
+      this.dictionaryPage(f, streamId, streamBig, page, pageCount);
+      return false;
     }
     const dictionary = this.dictionary;
+    const dictionaryId = fields[3] ? view.getUint32(base + fields[3], true) : 0;
+    const channelCount = fields[7] ? view.getUint32(base + fields[7], true) : 0;
     if (!dictionary || streamId !== this.stream ||
-        f.dictionaryId() !== dictionary.id ||
-        f.channelCount() !== dictionary.names.length)
+        dictionaryId !== dictionary.id ||
+        channelCount !== dictionary.names.length)
       throw Error('Value page before its dictionary');
-    const keyframe = f.keyframe();
+    const keyframe = fields[8] ? view.getUint8(base + fields[8]) !== 0 : false;
     if (!keyframe && !this.hasValues) throw Error('Update before a keyframe');
-    const sequenceId = f.sequenceId();
-    const timestampNs = f.timestampNs();
+    const sequenceId = fields[1] ? view.getBigUint64(base + fields[1], true) : 0n;
+    const timestampNs = fields[2] ? view.getBigUint64(base + fields[2], true) : 0n;
     const pending = this.pendingValues;
     const matchesPending = page > 0 && pending !== null &&
         pending.stream === streamId &&
@@ -355,22 +355,42 @@ export class TelemetryDecoder {
     }
 
     // Validate the whole page before it changes anything.
-    let chassis: Pose;
-    const count = f.channelsLength();
-    const raws: bigint[] = [];
+    const chPos = fields[9] ? base + fields[9] + view.getUint32(base + fields[9], true) : 0;
+    const count = chPos ? view.getUint32(chPos, true) : 0;
+    const chData = chPos + 4;
+    const valPos = fields[10] ? base + fields[10] + view.getUint32(base + fields[10], true) : 0;
+    const valCount = valPos ? view.getUint32(valPos, true) : 0;
+    const valData = valPos + 4;
+    const absPos = fields[11] ? base + fields[11] + view.getUint32(base + fields[11], true) : 0;
+    const absCount = absPos ? view.getUint32(absPos, true) : 0;
+    const absData = absPos + 4;
+    const nChannels = dictionary.names.length;
+    const kindList = dictionary.kindList;
+
+    let cx = 0, cy = 0, cz = 0, croll = 0, cpitch = 0, cyaw = 0;
     try {
-      chassis = pose(f.chassis());
-      if (f.valuesLength() !== count) throw Error('Channels and values differ');
+      const cp = base + fields[4];
+      cx = finite(view.getFloat64(cp, true));
+      cy = finite(view.getFloat64(cp + 8, true));
+      cz = finite(view.getFloat64(cp + 16, true));
+      croll = finite(view.getFloat64(cp + 24, true));
+      cpitch = finite(view.getFloat64(cp + 32, true));
+      cyaw = finite(view.getFloat64(cp + 40, true));
+      if (valCount !== count) throw Error('Channels and values differ');
       for (let i = 0; i < count; i++) {
-        const channel = f.channels(i)!, raw = f.values(i)!;
-        if (channel >= dictionary.names.length) throw Error('Unknown channel');
+        const channel = view.getUint32(chData + i * 4, true);
+        if (channel >= nChannels) throw Error('Unknown channel');
         // Any double is a reading, NaN and the infinities included.
-        if (dictionary.kindList[channel] === ChannelKind.Bool && raw > 1n)
-          throw Error('Invalid bool');
-        raws.push(raw);
+        if (kindList[channel] === ChannelKind.Bool) {
+          const lo = view.getUint32(valData + i * 8, true);
+          const hi = view.getUint32(valData + i * 8 + 4, true);
+          if (hi !== 0 || lo > 1) throw Error('Invalid bool');
+        }
       }
-      for (let i = 0; i < f.absentLength(); i++)
-        if (f.absent(i)! >= dictionary.names.length) throw Error('Unknown channel');
+      for (let i = 0; i < absCount; i++) {
+        if (view.getUint32(absData + i * 4, true) >= nChannels)
+          throw Error('Unknown channel');
+      }
     } catch (e) {
       if (matchesPending) this.pendingValues = null;
       throw e;
@@ -382,18 +402,53 @@ export class TelemetryDecoder {
         this.present.fill(0);
         this.hasValues = true;
       }
-      for (let i = 0; i < count; i++) {
-        this.raw[f.channels(i)!] = raws[i];
-        this.present[f.channels(i)!] = 1;
+      const dstU32 = this.rawU32;
+      const dstPresent = this.present;
+      if (IS_LITTLE_ENDIAN) {
+        for (let i = 0; i < count; i++) {
+          const ch = view.getUint32(chData + i * 4, true);
+          const vo = valData + i * 8;
+          dstU32[ch * 2] = view.getUint32(vo, true);
+          dstU32[ch * 2 + 1] = view.getUint32(vo + 4, true);
+          dstPresent[ch] = 1;
+        }
+      } else {
+        const dv = this.rawDv;
+        for (let i = 0; i < count; i++) {
+          const ch = view.getUint32(chData + i * 4, true);
+          const vo = valData + i * 8;
+          dv.setUint32(ch * 8, view.getUint32(vo, true), true);
+          dv.setUint32(ch * 8 + 4, view.getUint32(vo + 4, true), true);
+          dstPresent[ch] = 1;
+        }
       }
-      for (let i = 0; i < f.absentLength(); i++) this.present[f.absent(i)!] = 0;
-      return this.snapshot(f, streamId, chassis, dictionary);
+      for (let i = 0; i < absCount; i++) {
+        dstPresent[view.getUint32(absData + i * 4, true)] = 0;
+      }
+      metaOut.streamId = streamBig;
+      metaOut.streamIdStr = streamId;
+      metaOut.sequenceId = sequenceId;
+      metaOut.timestampNs = timestampNs;
+      metaOut.dictionary = dictionary;
+      metaOut.chassisX = cx;
+      metaOut.chassisY = cy;
+      metaOut.chassisZ = cz;
+      metaOut.chassisRoll = croll;
+      metaOut.chassisPitch = cpitch;
+      metaOut.chassisYaw = cyaw;
+      return true;
     }
 
-    // Multi-page update: stage into copies and commit atomically on the last page.
+    // Multi-page update: stage into pre-allocated buffers and commit atomically
+    // on the last page.
     let staged: NonNullable<TelemetryDecoder['pendingValues']>;
     if (page === 0) {
-      const n = dictionary.names.length;
+      if (keyframe) {
+        this.stagedPresent.fill(0);
+      } else {
+        this.stagedU32.set(this.rawU32);
+        this.stagedPresent.set(this.present);
+      }
       staged = {
         stream: streamId,
         dictionaryId: dictionary.id,
@@ -402,29 +457,67 @@ export class TelemetryDecoder {
         keyframe,
         pageCount,
         nextPage: 0,
-        raw: keyframe ? new BigUint64Array(n) : this.raw.slice(),
-        present: keyframe ? new Uint8Array(n) : this.present.slice()
       };
       this.pendingValues = staged;
     } else {
       staged = pending!;
     }
-    for (let i = 0; i < count; i++) {
-      staged.raw[f.channels(i)!] = raws[i];
-      staged.present[f.channels(i)!] = 1;
+    const dstU32 = this.stagedU32;
+    const dstPresent = this.stagedPresent;
+    if (IS_LITTLE_ENDIAN) {
+      for (let i = 0; i < count; i++) {
+        const ch = view.getUint32(chData + i * 4, true);
+        const vo = valData + i * 8;
+        dstU32[ch * 2] = view.getUint32(vo, true);
+        dstU32[ch * 2 + 1] = view.getUint32(vo + 4, true);
+        dstPresent[ch] = 1;
+      }
+    } else {
+      const dv = new DataView(this.stagedBuf);
+      for (let i = 0; i < count; i++) {
+        const ch = view.getUint32(chData + i * 4, true);
+        const vo = valData + i * 8;
+        dv.setUint32(ch * 8, view.getUint32(vo, true), true);
+        dv.setUint32(ch * 8 + 4, view.getUint32(vo + 4, true), true);
+        dstPresent[ch] = 1;
+      }
     }
-    for (let i = 0; i < f.absentLength(); i++) staged.present[f.absent(i)!] = 0;
+    for (let i = 0; i < absCount; i++) {
+      dstPresent[view.getUint32(absData + i * 4, true)] = 0;
+    }
     staged.nextPage = page + 1;
-    if (staged.nextPage !== pageCount) return null;
-    this.raw = staged.raw;
-    this.present = staged.present;
+    if (staged.nextPage !== pageCount) return false;
+    // Commit staged buffers atomically by swapping with active buffers.
+    const prevBuf = this.rawBuf;
+    const prevU32 = this.rawU32;
+    const prevPresent = this.present;
+    this.rawBuf = this.stagedBuf;
+    this.raw = new BigUint64Array(this.rawBuf);
+    this.rawF64 = new Float64Array(this.rawBuf);
+    this.rawU32 = this.stagedU32;
+    this.rawDv = new DataView(this.rawBuf);
+    this.present = this.stagedPresent;
+    this.stagedBuf = prevBuf;
+    this.stagedU32 = prevU32;
+    this.stagedPresent = prevPresent;
     this.hasValues = true;
     this.pendingValues = null;
-    return this.snapshot(f, streamId, chassis, dictionary);
+    metaOut.streamId = streamBig;
+    metaOut.streamIdStr = streamId;
+    metaOut.sequenceId = sequenceId;
+    metaOut.timestampNs = timestampNs;
+    metaOut.dictionary = dictionary;
+    metaOut.chassisX = cx;
+    metaOut.chassisY = cy;
+    metaOut.chassisZ = cz;
+    metaOut.chassisRoll = croll;
+    metaOut.chassisPitch = cpitch;
+    metaOut.chassisYaw = cyaw;
+    return true;
   }
 
-  private dictionaryPage(f: Frame, streamId: string, page: number,
-                         pageCount: number) {
+  private dictionaryPage(f: Frame, streamId: string, streamBig: bigint,
+                         page: number, pageCount: number) {
     if (f.channelsLength() || f.valuesLength() || f.absentLength())
       throw Error('Dictionary page with values');
     if (pageCount > MAX_DICTIONARY_PAGES) {
@@ -501,48 +594,92 @@ export class TelemetryDecoder {
       return;
     }
     this.stream = streamId;
+    this.streamBig = streamBig;
     this.dictionary = {
       id: complete.id, names, kindList, units: Object.freeze(units),
       labels: Object.freeze(labels), kinds: Object.freeze(kinds),
       alerts: Object.freeze(alerts)
     };
-    this.raw = new BigUint64Array(names.length);
+    const byteLen = names.length * 8;
+    this.rawBuf = new ArrayBuffer(byteLen);
+    this.raw = new BigUint64Array(this.rawBuf);
+    this.rawF64 = new Float64Array(this.rawBuf);
+    this.rawU32 = new Uint32Array(this.rawBuf);
+    this.rawDv = new DataView(this.rawBuf);
     this.present = new Uint8Array(names.length);
+    this.stagedBuf = new ArrayBuffer(byteLen);
+    this.stagedU32 = new Uint32Array(this.stagedBuf);
+    this.stagedPresent = new Uint8Array(names.length);
     this.hasValues = false;
     this.pendingValues = null;
   }
 
-  private snapshot(f: Frame, streamId: string, chassis: Pose,
-                   dictionary: Dictionary): Snapshot {
+  buildSnapshot(meta: DecodedFrameMeta): Snapshot {
+    const dictionary = meta.dictionary;
     const channels: Record<string, number> = Object.create(null);
     const exact: Record<string, string> = Object.create(null);
-    for (let i = 0; i < dictionary.names.length; i++) {
+    const names = dictionary.names;
+    const kindList = dictionary.kindList;
+    const present = this.present;
+    const f64 = this.rawF64;
+    const u32 = this.rawU32;
+    const rawArr = this.raw;
+    const dv = this.rawDv;
+    for (let i = 0; i < names.length; i++) {
       // An absent channel has no reading this tick: omitted, so plots and
       // agents see absence, not a fake zero.
-      if (!this.present[i]) continue;
-      const name = dictionary.names[i], raw = this.raw[i];
-      switch (dictionary.kindList[i]) {
+      if (!present[i]) continue;
+      const name = names[i];
+      switch (kindList[i]) {
         case ChannelKind.Double:
-          channels[name] = doubleFromRaw(raw);
+          channels[name] = IS_LITTLE_ENDIAN ? f64[i] : dv.getFloat64(i * 8, true);
           break;
         case ChannelKind.Int: {
-          const value = BigInt.asIntN(64, raw);
-          channels[name] = Number(value);
-          exact[name] = value.toString();
+          const lo = IS_LITTLE_ENDIAN ? u32[i * 2] : dv.getUint32(i * 8, true);
+          const hi = IS_LITTLE_ENDIAN ? u32[i * 2 + 1] : dv.getUint32(i * 8 + 4, true);
+          const sHi = hi | 0;
+          if ((sHi >= 0 && sHi < 0x200000) ||
+              (sHi < 0 && (sHi > -0x200000 || (sHi === -0x200000 && lo > 0)))) {
+            const num = sHi * 4294967296 + lo;
+            channels[name] = num;
+            exact[name] = String(num);
+          } else {
+            const value = BigInt.asIntN(64, IS_LITTLE_ENDIAN ? rawArr[i] : dv.getBigUint64(i * 8, true));
+            channels[name] = Number(value);
+            exact[name] = value.toString();
+          }
           break;
         }
-        case ChannelKind.UInt:
-          channels[name] = Number(raw);
-          exact[name] = raw.toString();
+        case ChannelKind.UInt: {
+          const lo = IS_LITTLE_ENDIAN ? u32[i * 2] : dv.getUint32(i * 8, true);
+          const hi = IS_LITTLE_ENDIAN ? u32[i * 2 + 1] : dv.getUint32(i * 8 + 4, true);
+          if (hi < 0x200000) {
+            const num = hi * 4294967296 + lo;
+            channels[name] = num;
+            exact[name] = String(num);
+          } else {
+            const raw = IS_LITTLE_ENDIAN ? rawArr[i] : dv.getBigUint64(i * 8, true);
+            channels[name] = Number(raw);
+            exact[name] = raw.toString();
+          }
           break;
+        }
         default:
-          channels[name] = Number(raw);
+          channels[name] = IS_LITTLE_ENDIAN ? u32[i * 2] : dv.getUint32(i * 8, true);
       }
     }
+    const chassis: Pose = {
+      x: meta.chassisX,
+      y: meta.chassisY,
+      z: meta.chassisZ,
+      roll: meta.chassisRoll,
+      pitch: meta.chassisPitch,
+      yaw: meta.chassisYaw,
+    };
     const snapshot: Snapshot = {
-      stream_id: streamId,
-      sequence_id: f.sequenceId().toString(),
-      timestamp_ns: f.timestampNs().toString(),
+      stream_id: meta.streamIdStr,
+      sequence_id: meta.sequenceId.toString(),
+      timestamp_ns: meta.timestampNs.toString(),
       dictionary_id: dictionary.id,
       chassis,
       channels,
@@ -556,13 +693,14 @@ export class TelemetryDecoder {
     // leave no reading (or unit) rather than inventing a zero-error sample.
     const truth = simTruthPose(snapshot);
     if (truth && poseValid(snapshot)) {
-      const error = poseError(snapshot.chassis, truth);
+      const error = poseError(chassis, truth);
       channels['derived/pose_error_m'] = error.position_m;
       channels['derived/heading_error_deg'] = error.heading_deg;
       snapshot.units = dictionary.derivedUnits ??= Object.freeze(Object.assign(
           Object.create(null), dictionary.units,
           {'derived/pose_error_m': 'm', 'derived/heading_error_deg': 'deg'}));
     }
+    markDictionaryChannels(channels);
     return snapshot;
   }
 }
@@ -575,60 +713,13 @@ export function dictionaryKey(frame: Pick<Snapshot, 'stream_id'|'dictionary_id'>
   return `${frame.stream_id}:${frame.dictionary_id}`;
 }
 
-// A timeline as a TLM3 log: each snapshot as a keyframe, exact integers
-// included, preceded by its dictionary's pages wherever the dictionary
-// differs from the previous snapshot's (a timeline that spans a producer
-// restart holds one per stream). `dictionaries` is keyed by `dictionaryKey`.
-// Derived channels are Studio's own and are derived again on import.
-export function exportPages(frames: Snapshot[],
-                            dictionaries: ReadonlyMap<string, Dictionary>):
-    Uint8Array[] {
-  const pages: Uint8Array[] = [];
-  let current: Dictionary|null = null, currentKey = '';
-  for (const f of frames) {
-    const header = (dictionary: Dictionary) => ({
-      streamId: BigInt(f.stream_id),
-      sequenceId: BigInt(f.sequence_id),
-      timestampNs: BigInt(f.timestamp_ns),
-      dictionaryId: dictionary.id,
-      channelCount: dictionary.names.length
-    });
-    const key = dictionaryKey(f);
-    if (current === null || key !== currentKey) {
-      const next = dictionaries.get(key);
-      if (!next) throw Error(`No dictionary for stream ${f.stream_id}`);
-      current = next;
-      currentKey = key;
-      const channels: ChannelSpec[] = current.names.map((name, i) => ({
-        name,
-        unit: next.units[name],
-        labels: next.labels[name],
-        kind: next.kindList[i],
-        alert: next.alerts[name]
-      }));
-      pages.push(...encodeDictionaryPages(header(current), channels));
-    }
-    const dictionary = current;
-    const samples: [number, bigint][] = [];
-    dictionary.names.forEach((name, i) => {
-      const value = f.channels[name];
-      if (value === undefined) return;
-      const exact = f.exact?.[name];
-      switch (dictionary.kindList[i]) {
-        case ChannelKind.Double:
-          samples.push([i, rawFromDouble(value)]);
-          break;
-        case ChannelKind.Int:
-          samples.push([i, BigInt.asUintN(64, BigInt(exact ?? value))]);
-          break;
-        default:
-          samples.push([i, BigInt(exact ?? value)]);
-      }
-    });
-    pages.push(...encodeValuePages(header(dictionary), f.chassis, true, samples));
-  }
-  return pages;
-}
+export type LazyLogBacking = {
+  readonly timestamps: readonly string[];
+  readonly timestampsBig: BigUint64Array;
+  readonly latestSnapshot: Snapshot|null;
+  readonly rawBytes: Uint8Array;
+  readonly dropPrefix: number;
+};
 
 export class JitterBuffer {
   private pending = new Map<bigint, {
@@ -681,21 +772,44 @@ export class JitterBuffer {
 }
 
 export class Timeline {
-  frames: Snapshot[] = [];
+  private _frames: Snapshot[] = [];
+  private backing: LazyLogBacking|null = null;
   lastArrivalMs = 0;
   constructor(public capacity = 30000) {
     if (!Number.isInteger(capacity) || capacity < 1)
       throw Error('Invalid capacity');
   }
+  static fromLazyBacking(backing: LazyLogBacking, capacity = 30000): Timeline {
+    const timeline = new Timeline(capacity);
+    timeline.backing = backing;
+    return timeline;
+  }
+  lazyBacking(): LazyLogBacking|null {
+    return this.backing;
+  }
+  get frames(): Snapshot[] {
+    if (this.backing !== null) this.materialize();
+    return this._frames;
+  }
+  set frames(value: Snapshot[]) {
+    this.backing = null;
+    this._frames = value;
+  }
+  get length(): number {
+    return this.backing !== null ? this.backing.timestamps.length : this._frames.length;
+  }
   clear() {
-    this.frames = [];
+    this.backing = null;
+    this._frames = [];
     this.lastArrivalMs = 0;
   }
   latest(): Snapshot|null {
-    return this.frames.at(-1) ?? null;
+    if (this.backing !== null) return this.backing.latestSnapshot;
+    return this._frames.at(-1) ?? null;
   }
   append(frame: Snapshot, nowMs = Date.now()): boolean {
-    const last = this.frames.at(-1);
+    if (this.backing !== null) this.materialize();
+    const last = this._frames.at(-1);
     // A new stream (a restarted producer) continues the timeline only if its
     // clock does; its sequence restarts, so sequence order holds per stream.
     if (last &&
@@ -703,33 +817,82 @@ export class Timeline {
          (frame.stream_id === last.stream_id &&
           BigInt(frame.sequence_id) <= BigInt(last.sequence_id))))
       return false;
-    this.frames.push(frame);
+    this._frames.push(frame);
     this.lastArrivalMs = nowMs;
-    if (this.frames.length > this.capacity)
-      this.frames.splice(0, this.frames.length - this.capacity);
+    if (this._frames.length > this.capacity)
+      this._frames.splice(0, this._frames.length - this.capacity);
     return true;
   }
+  // Timestamp of the newest frame at or before `t`, without materializing
+  // per-frame Snapshot objects on a lazy-backed replay timeline.
+  timestampAt(t: bigint): string|null {
+    if (this.backing !== null) {
+      const ts = this.backing.timestampsBig;
+      let lo = 0, hi = ts.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (ts[mid] <= t) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo > 0 ? this.backing.timestamps[lo - 1] : null;
+    }
+    return this.at(t)?.timestamp_ns ?? null;
+  }
   at(t: bigint): Snapshot|null {
-    let lo = 0, hi = this.frames.length;
+    if (this.backing !== null) {
+      const ts = this.backing.timestampsBig;
+      let lo = 0, hi = ts.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (ts[mid] <= t) lo = mid + 1;
+        else hi = mid;
+      }
+      const idx = lo - 1;
+      if (idx < 0) return null;
+      if (idx === ts.length - 1) return this.backing.latestSnapshot;
+      this.materialize();
+      return this._frames[idx] ?? null;
+    }
+    let lo = 0, hi = this._frames.length;
     while (lo < hi) {
       const mid = (lo + hi) >>> 1;
-      if (BigInt(this.frames[mid].timestamp_ns) <= t)
+      if (BigInt(this._frames[mid].timestamp_ns) <= t)
         lo = mid + 1;
       else
         hi = mid;
     }
-    return this.frames[lo - 1] ?? null;
+    return this._frames[lo - 1] ?? null;
   }
   exact(t: bigint): Snapshot|null {
     const f = this.at(t);
     return f && BigInt(f.timestamp_ns) === t ? f : null;
   }
   bounds() {
-    return this.frames.length ? {
-      start: this.frames[0].timestamp_ns,
-      end: this.frames.at(-1)!.timestamp_ns
+    if (this.backing !== null) {
+      const n = this.backing.timestamps.length;
+      return n ? {
+        start: this.backing.timestamps[0],
+        end: this.backing.timestamps[n - 1]
+      } : null;
+    }
+    return this._frames.length ? {
+      start: this._frames[0].timestamp_ns,
+      end: this._frames.at(-1)!.timestamp_ns
     } :
                                 null;
+  }
+  private materialize() {
+    const backing = this.backing;
+    if (!backing) return;
+    this.backing = null;
+    const decoder = new TelemetryDecoder();
+    const out: Snapshot[] = [];
+    let seen = 0;
+    decoder.decodeAllTo(backing.rawBytes, (meta, dec) => {
+      if (seen++ < backing.dropPrefix) return;
+      out.push(dec.buildSnapshot(meta));
+    });
+    this._frames = out;
   }
 }
 
@@ -737,15 +900,22 @@ export class Coordinator {
   mode: Mode = 'LIVE_STREAMING';
   cursor = 0n;
   constructor(public timeline = new Timeline()) {}
+  private clampCursor() {
+    const b = this.timeline.bounds();
+    if (!b) return;
+    const first = BigInt(b.start);
+    const last = BigInt(b.end);
+    if (this.cursor < first) this.cursor = first;
+    if (this.mode === 'REPLAY_PLAYING' && this.cursor > last)
+      this.cursor = last;
+  }
   snapshot() {
-    if (this.timeline.frames.length > 0) {
-      const first = BigInt(this.timeline.frames[0].timestamp_ns);
-      const last = BigInt(this.timeline.latest()!.timestamp_ns);
-      if (this.cursor < first) this.cursor = first;
-      if (this.mode === 'REPLAY_PLAYING' && this.cursor > last)
-        this.cursor = last;
-    }
+    this.clampCursor();
     return this.timeline.at(this.cursor);
+  }
+  cursorTimestamp(): string|null {
+    this.clampCursor();
+    return this.timeline.timestampAt(this.cursor);
   }
   seek(t: bigint) {
     const b = this.timeline.bounds();

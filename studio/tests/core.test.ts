@@ -6,8 +6,11 @@ import {Builder, ByteBuffer} from 'flatbuffers';
 import {
   channelDisplay,
   Coordinator,
+  type Dictionary,
   dictionaryKey,
+  exportLogBuffer,
   exportPages,
+  exportRawLogBuffer,
   JitterBuffer,
   MAX_CHANNELS,
   MAX_DICTIONARY_PAGES,
@@ -16,6 +19,7 @@ import {
   MAX_FRAME_BYTES,
   poseError,
   simTruthPose,
+  splitPages,
   TelemetryDecoder,
   Timeline,
 } from '../src/core';
@@ -942,4 +946,112 @@ test('derived series persist in history through seek and replay', () => {
   coordinator.seek(1000000000n);
   assert.deepEqual(shown(), [5, 0]);
   assert.equal(coordinator.timeline.exact(1000000000n), first);
+});
+
+// REQ-OPS-23, REQ-DEV-42: delta TLM3 export emits keyframes on dictionary
+// boundaries and change-only delta pages afterward while preserving exact
+// 64-bit integers, signed zero, NaN, infinities, absence, and restarts.
+test('delta exportPages, exportLogBuffer, and exportRawLogBuffer preserve every bit across changes and restarts', () => {
+  const specs1 = [
+    {name: 'd', unit: 'm', kind: ChannelKind.Double},
+    {name: 'i64', unit: '', kind: ChannelKind.Int},
+    {name: 'u64', unit: '', kind: ChannelKind.UInt},
+    {name: 'b', unit: '', kind: ChannelKind.Bool},
+    ...Array.from({length: 120}, (_, k) => ({
+      name: `steady/ch_${k}`, unit: 'V', kind: ChannelKind.Double
+    }))
+  ];
+  const specs2 = [
+    {name: 'd', unit: 'm', kind: ChannelKind.Double},
+    {name: 'other', unit: '', kind: ChannelKind.Bool}
+  ];
+  const chassis = {x: 1, y: 2, z: 0.1, roll: 0, pitch: 0, yaw: 0.5};
+  const intMinRaw = BigInt.asUintN(64, -9223372036854775808n);
+  const intMaxRaw = 9223372036854775807n;
+  const uintMaxRaw = 18446744073709551615n;
+
+  const h1 = (seq: bigint, ts: bigint) => ({
+    streamId: 10n, sequenceId: seq, timestampNs: ts,
+    dictionaryId: 101, channelCount: specs1.length
+  });
+  const steadySamples: [number, bigint][] = Array.from(
+      {length: 120}, (_, k) => [4 + k, rawFromDouble(k + 0.25)]);
+
+  const rawInput = concatPages([
+    ...encodeDictionaryPages(h1(1n, 1_000n), specs1),
+    // Frame 1: -0.0, INT64_MIN, UINT64_MAX, Bool=1, 120 steady channels
+    ...encodeValuePages(h1(1n, 1_000n), chassis, true, [
+      [0, rawFromDouble(-0.0)], [1, intMinRaw], [2, uintMaxRaw], [3, 1n],
+      ...steadySamples
+    ]),
+    // Frame 2: +0.0 (bit-distinct from -0.0!), INT64_MAX, u64 absent, b unchanged
+    ...encodeValuePages(h1(2n, 2_000n), chassis, false, [
+      [0, rawFromDouble(0.0)], [1, intMaxRaw]
+    ], [2]),
+    // Frame 3: NaN, i64 absent, u64 back to safe int 42, b=0
+    ...encodeValuePages(h1(3n, 3_000n), chassis, false, [
+      [0, rawFromDouble(NaN)], [2, 42n], [3, 0n]
+    ], [1]),
+    // Frame 4: -Infinity, completely steady otherwise
+    ...encodeValuePages(h1(4n, 4_000n), chassis, false, [
+      [0, rawFromDouble(-Infinity)]
+    ]),
+    // Frame 5: producer restart on stream 11 with a different dictionary
+    ...encodeDictionaryPages(
+        {streamId: 11n, sequenceId: 1n, timestampNs: 5_000n,
+         dictionaryId: 202, channelCount: specs2.length}, specs2),
+    ...encodeValuePages(
+        {streamId: 11n, sequenceId: 1n, timestampNs: 5_000n,
+         dictionaryId: 202, channelCount: specs2.length},
+        chassis, true, [[0, rawFromDouble(Infinity)], [1, 1n]])
+  ]);
+
+  const dec = new TelemetryDecoder();
+  const original: ReturnType<TelemetryDecoder['decodeAll']> = [];
+  const dicts = new Map<string, Dictionary>();
+  for (const page of splitPages(rawInput)) {
+    for (const snap of dec.decodeAll(page)) {
+      original.push(snap);
+      dicts.set(dictionaryKey(snap), dec.currentDictionary()!);
+    }
+  }
+  assert.equal(original.length, 5);
+
+  const exportedPages = exportPages(original, dicts);
+  const exportedFromBuf = exportLogBuffer(original, dicts);
+  const exportedFromRaw = exportRawLogBuffer(rawInput, 0);
+  assert.deepEqual(concatPages(exportedPages), exportedFromBuf);
+  assert.deepEqual(exportedFromRaw, exportedFromBuf);
+
+  // Delta updates on frames 2-4 must stay compact (one page each, far fewer
+  // than keyframing 124 channels on every frame).
+  assert.ok(exportedPages.length < 10,
+            `expected compact delta export (< 10 pages), got ${exportedPages.length}`);
+
+  // Decode exported log and verify bit-exact parity for every frame.
+  const roundTripped = new TelemetryDecoder().decodeAll(exportedFromBuf);
+  assert.equal(roundTripped.length, original.length);
+  assert.ok(Object.is(roundTripped[0].channels.d, -0.0), 'frame 1 keeps -0.0');
+  assert.ok(Object.is(roundTripped[1].channels.d, +0.0), 'frame 2 flips to +0.0');
+  assert.ok(Number.isNaN(roundTripped[2].channels.d), 'frame 3 keeps NaN');
+  assert.equal(roundTripped[3].channels.d, -Infinity);
+  assert.equal(roundTripped[4].channels.d, Infinity);
+  assert.equal(roundTripped[0].exact?.i64, '-9223372036854775808');
+  assert.equal(roundTripped[0].exact?.u64, '18446744073709551615');
+  assert.equal(roundTripped[1].exact?.i64, '9223372036854775807');
+  assert.equal(roundTripped[1].channels.u64, undefined, 'u64 became absent on frame 2');
+  assert.equal(roundTripped[2].channels.i64, undefined, 'i64 became absent on frame 3');
+  assert.equal(roundTripped[2].exact?.u64, '42');
+  assert.equal(roundTripped[2].channels.b, 0);
+  assert.equal(roundTripped[3].channels['steady/ch_119'], 119.25);
+  assert.equal(roundTripped[4].stream_id, '11');
+  assert.equal(roundTripped[4].channels.other, 1);
+
+  // dropPrefix on exportRawLogBuffer skips leading frames while emitting a
+  // valid standalone keyframe at the first retained frame.
+  const trimmed = exportRawLogBuffer(rawInput, 2);
+  const trimmedDecoded = new TelemetryDecoder().decodeAll(trimmed);
+  assert.equal(trimmedDecoded.length, 3);
+  assert.equal(trimmedDecoded[0].timestamp_ns, '3000');
+  assert.equal(trimmedDecoded[0].channels['steady/ch_119'], 119.25);
 });

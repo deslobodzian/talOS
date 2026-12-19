@@ -148,17 +148,46 @@ const isAlertLevel = (level: AlertLevel) =>
     level === AlertLevel.Info || level === AlertLevel.Warning ||
     level === AlertLevel.Error;
 
+type PreparedAlert = {
+  channel: string;
+  level: AlertLevel;
+  info: ActiveAlert;
+};
+
+const preparedAlertsCache = new WeakMap<object, readonly PreparedAlert[]>();
+
+function prepareAlerts(
+    declared: Readonly<Record<string, AlertLevel>>): readonly PreparedAlert[] {
+  const frozen = Object.isFrozen(declared);
+  if (frozen) {
+    const cached = preparedAlertsCache.get(declared);
+    if (cached !== undefined) return cached;
+  }
+  const out: PreparedAlert[] = [];
+  for (const channel in declared) {
+    if (!Object.hasOwn(declared, channel)) continue;
+    const level = declared[channel];
+    if (!isAlertLevel(level)) continue;
+    out.push({channel, level, info: describe(channel, level)});
+  }
+  out.sort(compareAlerts);
+  if (frozen) preparedAlertsCache.set(declared, out);
+  return out;
+}
+
 // The alerts active in one sample, ordered by compareAlerts.
 export function activeAlerts(sample: AlertSample|null): ActiveAlert[] {
   if (!sample?.alerts) return [];
+  const prepared = prepareAlerts(sample.alerts);
   const out: ActiveAlert[] = [];
-  for (const [channel, level] of Object.entries(sample.alerts)) {
-    if (!isAlertLevel(level)) continue;
-    const value = sample.channels[channel];
+  const ch = sample.channels;
+  for (let i = 0; i < prepared.length; i++) {
+    const item = prepared[i];
+    const value = ch[item.channel];
     if (value !== undefined && value !== 0 && !Number.isNaN(value))
-      out.push(describe(channel, level));
+      out.push({...item.info});
   }
-  return out.sort(compareAlerts);
+  return out;
 }
 
 // The match key of a sample, or null when it is not in an FMS-numbered match.
@@ -254,16 +283,24 @@ export class AlertTracker {
       changed = true;
     }
 
-    const declared = sample.alerts ?? {};
-    for (const [channel, entry] of this.entries) {
-      if (entry.active && !Object.hasOwn(declared, channel)) {
-        entry.active = false;
-        changed = true;
+    const declared = sample.alerts;
+    if (this.entries.size > 0) {
+      for (const [channel, entry] of this.entries) {
+        if (entry.active && (!declared || !Object.hasOwn(declared, channel))) {
+          entry.active = false;
+          changed = true;
+        }
       }
     }
-    for (const [channel, level] of Object.entries(declared)) {
-      if (!isAlertLevel(level)) continue;
-      const value = sample.channels[channel];
+    const prepared = declared ? prepareAlerts(declared) : [];
+    const ch = sample.channels;
+    const prevCurrent = this.current;
+    let curIdx = 0;
+    let currentMismatch = false;
+    for (let i = 0; i < prepared.length; i++) {
+      const item = prepared[i];
+      const channel = item.channel;
+      const value = ch[channel];
       const present = value !== undefined && !Number.isNaN(value);
       const active = present && value !== 0;
       const before = this.last.get(channel) ?? false;
@@ -275,7 +312,7 @@ export class AlertTracker {
           entry.last_ns = t;
           entry.active = true;
         } else {
-          this.entries.set(channel, {...describe(channel, level), first_ns: t,
+          this.entries.set(channel, {...item.info, first_ns: t,
                                      last_ns: t, count: 1, active: true});
         }
         changed = true;
@@ -283,13 +320,28 @@ export class AlertTracker {
         entry.active = active;
         changed = true;
       }
+      if (active) {
+        if (!currentMismatch) {
+          if (curIdx < prevCurrent.length &&
+              prevCurrent[curIdx].channel === channel &&
+              prevCurrent[curIdx].level === item.level) {
+            curIdx++;
+          } else {
+            currentMismatch = true;
+          }
+        }
+      }
     }
-
-    const current = activeAlerts(sample);
-    if (current.length !== this.current.length ||
-        current.some((a, i) => a.channel !== this.current[i].channel ||
-            a.level !== this.current[i].level)) {
-      this.current = current;
+    if (currentMismatch || curIdx !== prevCurrent.length) {
+      const nextCurrent: ActiveAlert[] = [];
+      for (let i = 0; i < prepared.length; i++) {
+        const item = prepared[i];
+        const value = ch[item.channel];
+        if (value !== undefined && value !== 0 && !Number.isNaN(value)) {
+          nextCurrent.push({...item.info});
+        }
+      }
+      this.current = nextCurrent;
       changed = true;
     }
     if (changed) {

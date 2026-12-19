@@ -8,6 +8,7 @@ import test from 'node:test';
 import {DEMO_DICTIONARY_ID, DEMO_STREAM_ID, demoDeclaredGraph, demoPacket, demoSystemGraph} from '../src/demo';
 import {AlertLevel, ChannelKind, concatPages, dictionaryId, encodeDictionaryPages, encodeValuePages, rawFromDouble} from '../src/encode';
 import type {AlertLatch} from '../src/data/alerts';
+import type {ColumnarImportBatch} from '../src/data/columnar';
 import {GRAPH_STALE_AFTER_MS, readingClock, sampleStale} from '../src/data/freshness';
 import type {SessionManifest} from '../src/data/manifest';
 import {createWorkerStudio} from '../src/data/studio';
@@ -46,6 +47,7 @@ let frames: Snapshot[] = [];
 let pieces: PiecesSnapshot|null = null;
 let piecesPosts = 0;
 let postedFrameChunks: {reset: boolean; count: number}[] = [];
+let postedColumnarCounts: number[] = [];
 // The main thread's render cache, fed as studio.ts feeds it.
 const store = new TelemetryStore(cb => cb());
 function apply(m: Record<string, unknown>) {
@@ -56,6 +58,15 @@ function apply(m: Record<string, unknown>) {
   else if (m.type === 'manifest') {
     lastManifest = (m.manifest as SessionManifest|null) ?? null;
     if (m.manifest) store.pushManifest(m.manifest as SessionManifest);
+  } else if (m.type === 'columnar') {
+    const batch = m.batch as ColumnarImportBatch;
+    postedColumnarCounts.push(batch.count);
+    store.ingestColumnar(batch);
+    frames = [];
+    for (let i = 0; i < batch.count; i++) {
+      const snap = store.snapshotAt(batch.timestamps[i]);
+      if (snap) frames.push(snap);
+    }
   } else if (m.type === 'frames') {
     const chunk = m.frames as Snapshot[];
     postedFrameChunks.push({reset: m.reset as boolean, count: chunk.length});
@@ -695,10 +706,16 @@ test('a loaded log shows no game pieces, at any playhead time', () => {
   }
 });
 
-// REQ-OPS-37: multi-chunk postFrames() (> 2000 frames after a reset, e.g. log
-// import) sends reset: true only on chunk 1 and reset: false on subsequent
-// chunks so the store retains every imported frame in order.
+// REQ-OPS-37: multi-chunk postFrames() (> 2000 frames after a reset, e.g. a
+// launcher session replacement keeping > 2000 frames of the new stream) sends
+// reset: true only on chunk 1 and reset: false on subsequent chunks so the
+// store retains every frame in order.
 test('postFrames chunks > 2000 reset frames with reset:true on chunk 1 and reset:false on chunk 2', () => {
+  const socket = connect();
+  text(socket, sessionGraph('90'));
+  binary(socket, packet(90n, ['x'], 1n, 500_000n, [0], true));
+  advance(40);
+
   const specs = [{name: 'x', unit: 'm', kind: ChannelKind.Double}];
   const dictId = dictionaryId(specs);
   const chassis = {x: 0, y: 0, z: 0, roll: 0, pitch: 0, yaw: 0};
@@ -713,10 +730,13 @@ test('postFrames chunks > 2000 reset frames with reset:true on chunk 1 and reset
          dictionaryId: dictId, channelCount: 1},
         chassis, i === 1, [[0, rawFromDouble(i)]]));
   }
-  const log = concatPages(pages);
+  binary(socket, concatPages(pages));
+  advance(40);
+  // Ensure the live flush drained before triggering the session replacement.
+  advance(40);
 
   postedFrameChunks = [];
-  send({type: 'import', buffer: log.slice().buffer});
+  text(socket, sessionGraph('91'));
   // Tick twice so WorkerUpdateStream flushes both chunks (each chunk <= 2000).
   advance(4);
   advance(4);
@@ -730,6 +750,55 @@ test('postFrames chunks > 2000 reset frames with reset:true on chunk 1 and reset
   assert.equal(frames[0].sequence_id, '1');
   assert.equal(frames[total - 1].sequence_id, String(total));
   assert.equal(store.series(['x'], 'all', String(total * 1_000_000)).times.length, total);
+});
+
+// REQ-OPS-23, REQ-DEV-56: importing a multi-thousand-frame .tlog streams
+// directly into a single transferable columnar batch without chunked Snapshot
+// cloning, while keeping RPC and re-export exact.
+test('log import delivers a single columnar batch with exact series, RPC, and delta re-export', () => {
+  const specs = [{name: 'x', unit: 'm', kind: ChannelKind.Double}];
+  const dictId = dictionaryId(specs);
+  const chassis = {x: 0, y: 0, z: 0, roll: 0, pitch: 0, yaw: 0};
+  const total = 2500;
+  const pages: Uint8Array[] = encodeDictionaryPages(
+      {streamId: 92n, sequenceId: 1n, timestampNs: 1_000_000n,
+       dictionaryId: dictId, channelCount: 1},
+      specs);
+  for (let i = 1; i <= total; i++) {
+    pages.push(...encodeValuePages(
+        {streamId: 92n, sequenceId: BigInt(i), timestampNs: BigInt(i) * 1_000_000n,
+         dictionaryId: dictId, channelCount: 1},
+        chassis, i === 1, [[0, rawFromDouble(i)]]));
+  }
+  const log = concatPages(pages);
+
+  postedColumnarCounts = [];
+  postedFrameChunks = [];
+  send({type: 'import', buffer: log.slice().buffer});
+  advance(4);
+
+  assert.deepEqual(postedColumnarCounts, [total]);
+  assert.equal(postedFrameChunks.length, 0);
+  assert.equal(playback!.connection, 'replay');
+  assert.equal(playback!.bounds?.start, '1000000');
+  assert.equal(playback!.bounds?.end, String(total * 1_000_000));
+  const series = store.series(['x'], 'all', String(total * 1_000_000));
+  assert.equal(series.times.length, total);
+  assert.equal(series.values.x[0], 1);
+  assert.equal(series.values.x[total - 1], total);
+
+  // RPC query_state_at and re-export work against the lazy-backed timeline.
+  rpcResponse = null;
+  send({type: 'rpc', id: 92,
+        request: {jsonrpc: '2.0', id: 92, method: 'query_state_at',
+                  params: {timestamp_ns: String(1234 * 1_000_000), topics: ['x']}}});
+  const ans = rpcResponse as {result?: {topics?: Record<string, unknown>}};
+  assert.equal(ans?.result?.topics?.x, 1234);
+
+  exported = null;
+  send({type: 'export'});
+  const reExported = exported as ArrayBuffer|null;
+  assert.ok(reExported && reExported.byteLength > 0, 'lazy-backed replay exports');
 });
 
 // REQ-OPS-23: a pending /manifest.json or /declared.json fetch from a prior

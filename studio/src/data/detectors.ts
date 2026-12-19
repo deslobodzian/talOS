@@ -8,7 +8,7 @@
 // robot-agnostic: no robot's node names appear here. The reserved `hw` owner is
 // part of the telemetry schema, not a robot name.
 
-import type {Snapshot} from '../core';
+import {isDictionaryChannels, type Snapshot} from '../core';
 import type {SystemGraph, SystemSelection} from '../system';
 import type {
   EventCategory,
@@ -21,8 +21,63 @@ import type {ManifestNode, SessionManifest} from './manifest';
 import {driverStationMode} from './robot';
 
 const DS = 'hw/state/driver_station/';
+export const DS_MODE_CHANNELS: readonly string[] = Object.freeze([
+  DS + 'connected',
+  DS + 'enabled',
+  DS + 'autonomous',
+  DS + 'teleop',
+  DS + 'test',
+  DS + 'estop',
+]);
+const NO_DRAFTS: EventDraft[] = [];
 
 const val = (s: Snapshot|null, name: string): number|undefined => s?.channels[name];
+
+function cachedChannelMatches(
+    match: (name: string) => boolean,
+    extra: readonly string[] = []): {
+  matched(units: Readonly<Record<string, string>>): readonly string[]|null;
+  watched(units: Readonly<Record<string, string>>): readonly string[]|null;
+} {
+  const matchCache = new WeakMap<object, readonly string[]>();
+  const watchCache = new WeakMap<object, readonly string[]>();
+  const matched = (units: Readonly<Record<string, string>>): readonly string[]|null => {
+    if (!Object.isFrozen(units)) return null;
+    let list = matchCache.get(units);
+    if (list === undefined) {
+      const found: string[] = [];
+      for (const name in units) {
+        if (match(name)) found.push(name);
+      }
+      list = found;
+      matchCache.set(units, list);
+    }
+    return list;
+  };
+  const watched = (units: Readonly<Record<string, string>>): readonly string[]|null => {
+    const found = matched(units);
+    if (found === null) return null;
+    if (extra.length === 0) return found;
+    let list = watchCache.get(units);
+    if (list === undefined) {
+      list = found.length > 0 ? [...found, ...extra] : found;
+      watchCache.set(units, list);
+    }
+    return list;
+  };
+  return {matched, watched};
+}
+
+const labelKeysCache = new WeakMap<object, readonly string[]>();
+function cachedLabelKeys(labels: Readonly<Record<string, string[]>>): readonly string[]|null {
+  if (!Object.isFrozen(labels)) return null;
+  let keys = labelKeysCache.get(labels);
+  if (keys === undefined) {
+    keys = Object.keys(labels);
+    labelKeysCache.set(labels, keys);
+  }
+  return keys;
+}
 
 function enumLabel(s: Snapshot|null, name: string, value: number): string {
   const labels = s?.labels[name];
@@ -58,14 +113,17 @@ function categoryFor(name: string): EventCategory {
 // each listed after `prefix` in its event's detail.
 function maskEdge(id: string, channel: string, setTitle: string,
                   clearedTitle: string, prefix: string): FrameDetector {
+  const watched = [channel];
   return {
     id,
+    watchedChannels: () => watched,
     detect(prev, next) {
       const a = val(prev, channel), b = val(next, channel);
       if (a === undefined || b === undefined || a === b ||
-          !Number.isFinite(a) || !Number.isFinite(b) || a < 0 || b < 0) return [];
+          !Number.isFinite(a) || !Number.isFinite(b) || a < 0 || b < 0) return NO_DRAFTS;
       const before = BigInt(Math.trunc(a)), after = BigInt(Math.trunc(b));
       const added = after & ~before, cleared = before & ~after;
+      if (!added && !cleared) return NO_DRAFTS;
       return [
         ...(added ? [{
           severity: 'warn' as const, category: 'hardware' as const,
@@ -86,12 +144,14 @@ function maskEdge(id: string, channel: string, setTitle: string,
 function boolEdge(id: string, channel: string, category: EventCategory,
                   onTitle: string, offTitle: string, onSeverity: Severity,
                   offSeverity: Severity): FrameDetector {
+  const watched = [channel];
   return {
     id,
+    watchedChannels: () => watched,
     detect(prev, next) {
       const a = val(prev, channel), b = val(next, channel);
       if (a === undefined || b === undefined || a === b ||
-          !Number.isFinite(a) || !Number.isFinite(b)) return [];
+          !Number.isFinite(a) || !Number.isFinite(b)) return NO_DRAFTS;
       if (b === 1) return [{severity: onSeverity, category, title: onTitle, channel}];
       return [{severity: offSeverity, category, title: offTitle, channel}];
     }
@@ -150,6 +210,7 @@ type IncrementOptions = {
 
 function incrementDetector(options: IncrementOptions): FrameDetector & {reset(): void} {
   const runs = new Map<string, Run>();
+  const cache = cachedChannelMatches(options.match, options.defer ? DS_MODE_CHANNELS : []);
   // A run ending is news, not a fault: the run's start event already carried
   // its severity.
   const stopDraft = (name: string, run: Run, ts: bigint): EventDraft => ({
@@ -162,65 +223,77 @@ function incrementDetector(options: IncrementOptions): FrameDetector & {reset():
   });
   return {
     id: options.id,
+    watchedChannels: units => cache.watched(units),
     detect(prev, next) {
-      const drafts: StampedDraft[] = [];
-      const ts = BigInt(next.timestamp_ns);
-      for (const name of Object.keys(next.channels)) {
-        if (!options.match(name)) continue;
-        const value = next.channels[name];
+      const candidates =
+          isDictionaryChannels(next.channels) ? cache.matched(next.units) : null;
+      if (candidates !== null && candidates.length === 0 && runs.size === 0) {
+        return NO_DRAFTS;
+      }
+      let drafts: StampedDraft[]|null = null;
+      const pushDraft = (draft: StampedDraft) => {
+        if (drafts === null) drafts = [draft];
+        else drafts.push(draft);
+      };
+      let ts: bigint|null = null;
+      const getTs = () => ts ?? (ts = BigInt(next.timestamp_ns));
+      const handleChannel = (name: string, value: number) => {
         const previous = prev?.channels[name];
         let run = runs.get(name);
         if (!run) {
           if (previous === undefined || !Number.isFinite(value) ||
               !Number.isFinite(previous) || value <= previous)
-            continue;
+            return;
+          const nowTs = getTs();
+          const mode = driverStationMode(next);
           run = {
             severity: options.severity,
             startValue: previous,
-            startTime_ns: ts,
+            startTime_ns: nowTs,
             lastValue: value,
-            lastAdvance_ns: ts,
+            lastAdvance_ns: nowTs,
             pending: options.defer?.(name) ?? false,
             stillIncreasing: true,
-            enabledSince_ns: ['autonomous', 'teleop', 'test'].includes(
-                driverStationMode(next) ?? '') ? ts : null,
-            sawKnownMode: driverStationMode(next) !== null
+            enabledSince_ns:
+                (mode === 'autonomous' || mode === 'teleop' || mode === 'test') ? nowTs : null,
+            sawKnownMode: mode !== null
           };
           runs.set(name, run);
           if (!run.pending)
-            drafts.push({
+            pushDraft({
               severity: run.severity,
               category: options.category,
               title: `${name} increasing`,
               channel: name
             });
-          continue;
+          return;
         }
 
+        const nowTs = getTs();
         const finiteVal = Number.isFinite(value);
         const advanced = finiteVal && value > run.lastValue;
         if (advanced) {
           run.lastValue = value;
-          run.lastAdvance_ns = ts;
+          run.lastAdvance_ns = nowTs;
         } else {
           run.stillIncreasing = false;
           if (finiteVal && value < run.lastValue) {
             run.lastValue = value;
-            run.lastAdvance_ns = ts;
+            run.lastAdvance_ns = nowTs;
           }
         }
 
         if (run.pending) {
           const classified = options.classifyStart?.(name, run, next) ?? null;
           if (classified) {
-            drafts.push(classified);
+            pushDraft(classified);
             run.pending = false;
             run.severity = classified.severity;
-          } else if (!advanced && ts - run.lastAdvance_ns >= STOP_AFTER_NS) {
+          } else if (!advanced && nowTs - run.lastAdvance_ns >= STOP_AFTER_NS) {
             if (!options.suppressUnclassified) {
               // A pending run never accumulated enough observed enabled time
               // to justify a warning; unknown state is not evidence of a fault.
-              drafts.push({
+              pushDraft({
                 severity: 'info',
                 category: options.category,
                 title: `${name} increasing`,
@@ -229,43 +302,63 @@ function incrementDetector(options: IncrementOptions): FrameDetector & {reset():
                 channel: name,
                 t0_ns: run.startTime_ns.toString()
               });
-              drafts.push(stopDraft(name, run, ts));
+              pushDraft(stopDraft(name, run, nowTs));
             }
             runs.delete(name);
-            continue;
+            return;
           }
         }
 
-        if (!run.pending && !advanced && ts - run.lastAdvance_ns >= STOP_AFTER_NS) {
-          drafts.push(stopDraft(name, run, ts));
+        if (!run.pending && !advanced && nowTs - run.lastAdvance_ns >= STOP_AFTER_NS) {
+          pushDraft(stopDraft(name, run, nowTs));
           runs.delete(name);
+        }
+      };
+
+      const ch = next.channels;
+      if (candidates !== null) {
+        for (let i = 0; i < candidates.length; i++) {
+          const name = candidates[i];
+          const value = ch[name];
+          if (value !== undefined) handleChannel(name, value);
+        }
+      } else {
+        for (const name of Object.keys(ch)) {
+          if (!options.match(name)) continue;
+          handleChannel(name, ch[name]);
         }
       }
       // Close runs whose channel disappeared from the frame past STOP_AFTER_NS
       // so stale entries never linger in `runs` across channel/dictionary churn.
-      for (const [name, run] of runs) {
-        if (Object.hasOwn(next.channels, name)) continue;
-        run.stillIncreasing = false;
-        if (ts - run.lastAdvance_ns < STOP_AFTER_NS) continue;
-        if (run.pending) {
-          if (options.suppressUnclassified) {
-            runs.delete(name);
-            continue;
+      if (runs.size > 0) {
+        const nowTs = getTs();
+        for (const [name, run] of runs) {
+          if (Object.hasOwn(ch, name)) continue;
+          run.stillIncreasing = false;
+          if (nowTs - run.lastAdvance_ns < STOP_AFTER_NS) continue;
+          if (run.pending) {
+            if (options.suppressUnclassified) {
+              runs.delete(name);
+              continue;
+            }
+            pushDraft({
+              severity: 'info',
+              category: options.category,
+              title: `${name} increasing`,
+              detail: run.sawKnownMode ? 'insufficient continuously enabled observations' :
+                  'the robot state was unknown throughout the run',
+              channel: name,
+              t0_ns: run.startTime_ns.toString()
+            });
           }
-          drafts.push({
-            severity: 'info',
-            category: options.category,
-            title: `${name} increasing`,
-            detail: run.sawKnownMode ? 'insufficient continuously enabled observations' :
-                'the robot state was unknown throughout the run',
-            channel: name,
-            t0_ns: run.startTime_ns.toString()
-          });
+          pushDraft(stopDraft(name, run, nowTs));
+          runs.delete(name);
         }
-        drafts.push(stopDraft(name, run, ts));
-        runs.delete(name);
       }
-      return drafts;
+      return drafts ?? NO_DRAFTS;
+    },
+    hasActiveRuns() {
+      return runs.size > 0;
     },
     reset() {
       runs.clear();
@@ -276,16 +369,48 @@ function incrementDetector(options: IncrementOptions): FrameDetector & {reset():
 // Fresh detector instances per engine, so the stateful counter detectors do
 // not leak run state between a store and a test, or between two stores.
 export function createFrameDetectors(): FrameDetector[] {
+  const drivetrainValidCache =
+      cachedChannelMatches(name => /\/state\/(modules_valid|yaw_valid)$/.test(name));
+  const healthEdgeCache =
+      cachedChannelMatches(name => /\/status\/healthy$/.test(name));
+  const estimatorCache =
+      new WeakMap<object, {
+        entries: readonly {name: string; owner: string; accepted: string}[];
+        watched: readonly string[];
+        presence: readonly string[];
+      }>();
+  const estimatorFor = (units: Readonly<Record<string, string>>) => {
+    if (!Object.isFrozen(units)) return null;
+    let cached = estimatorCache.get(units);
+    if (cached === undefined) {
+      const entries: {name: string; owner: string; accepted: string}[] = [];
+      const watched: string[] = [];
+      const presence: string[] = [];
+      for (const name in units) {
+        const m = /^(.+)\/state\/valid$/.exec(name);
+        if (!m) continue;
+        const owner = m[1];
+        const accepted = `${owner}/state/observation_accepted_count`;
+        entries.push({name, owner, accepted});
+        watched.push(name);
+        presence.push(accepted);
+      }
+      cached = {entries, watched, presence};
+      estimatorCache.set(units, cached);
+    }
+    return cached;
+  };
   return [
   // The one Driver Station detector. Every DS state change is a transition of
   // driverStationMode, so a single detector reports disconnected, e-stop,
   // disabled and enabled without duplicating a transition across four.
   {
     id: 'ds-mode',
+    watchedChannels: () => DS_MODE_CHANNELS,
     detect(prev, next) {
-      if (prev === null) return [];  // no previous mode at a stream start
+      if (prev === null) return NO_DRAFTS;  // no previous mode at a stream start
       const a = driverStationMode(prev), b = driverStationMode(next);
-      if (a === b || a === null || b === null) return [];
+      if (a === b || a === null || b === null) return NO_DRAFTS;
       const draft: EventDraft = {
         severity: 'info',
         category: 'driver_station',
@@ -449,77 +574,173 @@ export function createFrameDetectors(): FrameDetector[] {
   // warn when either drops false.
   {
     id: 'drivetrain-valid-edge',
+    watchedChannels: units => drivetrainValidCache.watched(units),
     detect(prev, next) {
-      const drafts: EventDraft[] = [];
-      for (const name of Object.keys(next.channels)) {
-        if (!/\/state\/(modules_valid|yaw_valid)$/.test(name)) continue;
-        const a = val(prev, name), b = val(next, name);
-        if (a === undefined || b === undefined || a === b || b !== 0) continue;
-        drafts.push({
-          severity: 'warn',
-          category: 'mechanism',
-          title: `${name} invalid`,
-          channel: name
-        });
+      if (prev === null) return NO_DRAFTS;
+      const candidates =
+          isDictionaryChannels(next.channels) ? drivetrainValidCache.matched(next.units) : null;
+      let drafts: EventDraft[]|null = null;
+      if (candidates !== null) {
+        for (let i = 0; i < candidates.length; i++) {
+          const name = candidates[i];
+          const b = next.channels[name];
+          if (b !== 0) continue;
+          const a = prev.channels[name];
+          if (a === undefined || a === b) continue;
+          const d: EventDraft = {
+            severity: 'warn', category: 'mechanism',
+            title: `${name} invalid`, channel: name
+          };
+          if (drafts === null) drafts = [d];
+          else drafts.push(d);
+        }
+      } else {
+        for (const name of Object.keys(next.channels)) {
+          if (!/\/state\/(modules_valid|yaw_valid)$/.test(name)) continue;
+          const a = val(prev, name), b = val(next, name);
+          if (a === undefined || b === undefined || a === b || b !== 0) continue;
+          const d: EventDraft = {
+            severity: 'warn', category: 'mechanism',
+            title: `${name} invalid`, channel: name
+          };
+          if (drafts === null) drafts = [d];
+          else drafts.push(d);
+        }
       }
-      return drafts;
+      return drafts ?? NO_DRAFTS;
     }
   },
   // Any `*/status/healthy` edge: warn when it turns false.
   {
     id: 'health-edge',
+    watchedChannels: units => healthEdgeCache.watched(units),
     detect(prev, next) {
-      const drafts: EventDraft[] = [];
-      for (const name of Object.keys(next.channels)) {
-        if (!/\/status\/healthy$/.test(name)) continue;
-        const a = val(prev, name), b = val(next, name);
-        if (a === undefined || b === undefined || a === b || b !== 0) continue;
-        drafts.push({severity: 'warn', category: categoryFor(name), title: `${name} unhealthy`, channel: name});
+      if (prev === null) return NO_DRAFTS;
+      const candidates =
+          isDictionaryChannels(next.channels) ? healthEdgeCache.matched(next.units) : null;
+      let drafts: EventDraft[]|null = null;
+      if (candidates !== null) {
+        for (let i = 0; i < candidates.length; i++) {
+          const name = candidates[i];
+          const b = next.channels[name];
+          if (b !== 0) continue;
+          const a = prev.channels[name];
+          if (a === undefined || a === b) continue;
+          const d: EventDraft = {
+            severity: 'warn', category: categoryFor(name),
+            title: `${name} unhealthy`, channel: name
+          };
+          if (drafts === null) drafts = [d];
+          else drafts.push(d);
+        }
+      } else {
+        for (const name of Object.keys(next.channels)) {
+          if (!/\/status\/healthy$/.test(name)) continue;
+          const a = val(prev, name), b = val(next, name);
+          if (a === undefined || b === undefined || a === b || b !== 0) continue;
+          const d: EventDraft = {
+            severity: 'warn', category: categoryFor(name),
+            title: `${name} unhealthy`, channel: name
+          };
+          if (drafts === null) drafts = [d];
+          else drafts.push(d);
+        }
       }
-      return drafts;
+      return drafts ?? NO_DRAFTS;
     }
   },
   // Any estimator's `*/state/valid` edge: warn when it turns false.
   {
     id: 'estimator-valid-edge',
+    watchedChannels: units => estimatorFor(units)?.watched ?? null,
+    watchedPresenceChannels: units => estimatorFor(units)?.presence ?? null,
     detect(prev, next) {
-      const drafts: EventDraft[] = [];
-      for (const name of Object.keys(next.channels)) {
-        const m = /^(.+)\/state\/valid$/.exec(name);
-        if (!m) continue;
-        const owner = m[1];
-        if (!Object.hasOwn(next.channels, `${owner}/state/observation_accepted_count`))
-          continue;
-        const a = val(prev, name), b = val(next, name);
-        if (a === undefined || b === undefined || a === b || b !== 0) continue;
-        drafts.push({severity: 'warn', category: 'estimator', title: `${owner} invalid`, channel: name});
+      if (prev === null) return NO_DRAFTS;
+      const cached =
+          isDictionaryChannels(next.channels) ? estimatorFor(next.units) : null;
+      let drafts: EventDraft[]|null = null;
+      if (cached !== null) {
+        const entries = cached.entries;
+        for (let i = 0; i < entries.length; i++) {
+          const entry = entries[i];
+          const b = next.channels[entry.name];
+          if (b !== 0) continue;
+          const a = prev.channels[entry.name];
+          if (a === undefined || a === b) continue;
+          if (!Object.hasOwn(next.channels, entry.accepted)) continue;
+          const d: EventDraft = {
+            severity: 'warn', category: 'estimator',
+            title: `${entry.owner} invalid`, channel: entry.name
+          };
+          if (drafts === null) drafts = [d];
+          else drafts.push(d);
+        }
+      } else {
+        for (const name of Object.keys(next.channels)) {
+          const m = /^(.+)\/state\/valid$/.exec(name);
+          if (!m) continue;
+          const owner = m[1];
+          if (!Object.hasOwn(next.channels, `${owner}/state/observation_accepted_count`))
+            continue;
+          const a = val(prev, name), b = val(next, name);
+          if (a === undefined || b === undefined || a === b || b !== 0) continue;
+          const d: EventDraft = {
+            severity: 'warn', category: 'estimator',
+            title: `${owner} invalid`, channel: name
+          };
+          if (drafts === null) drafts = [d];
+          else drafts.push(d);
+        }
       }
-      return drafts;
+      return drafts ?? NO_DRAFTS;
     }
   },
   // Any enum-labelled channel changing value, with the old and new labels.
   {
     id: 'enum-change',
+    watchedChannels: (_units, labels) => cachedLabelKeys(labels),
     detect(prev, next) {
-      const drafts: EventDraft[] = [];
-      const seen = new Set<string>();
-      for (const s of [prev, next]) {
-        if (!s) continue;
-        for (const name of Object.keys(s.labels)) seen.add(name);
+      if (prev === null) return NO_DRAFTS;
+      let drafts: EventDraft[]|null = null;
+      const sameFrozen = prev.labels === next.labels ? cachedLabelKeys(next.labels) : null;
+      if (sameFrozen !== null) {
+        const pCh = prev.channels;
+        const nCh = next.channels;
+        for (let i = 0; i < sameFrozen.length; i++) {
+          const name = sameFrozen[i];
+          const a = pCh[name], b = nCh[name];
+          if (a === undefined || b === undefined || a === b ||
+              !Number.isFinite(a) || !Number.isFinite(b)) continue;
+          const d: EventDraft = {
+            severity: 'info',
+            category: categoryFor(name),
+            title: `${name} changed`,
+            detail: `${enumLabel(prev, name, a)} → ${enumLabel(next, name, b)}`,
+            channel: name
+          };
+          if (drafts === null) drafts = [d];
+          else drafts.push(d);
+        }
+        return drafts ?? NO_DRAFTS;
       }
+      const seen = new Set<string>();
+      for (const name of Object.keys(prev.labels)) seen.add(name);
+      for (const name of Object.keys(next.labels)) seen.add(name);
       for (const name of seen) {
         const a = val(prev, name), b = val(next, name);
         if (a === undefined || b === undefined || a === b ||
             !Number.isFinite(a) || !Number.isFinite(b)) continue;
-        drafts.push({
+        const d: EventDraft = {
           severity: 'info',
           category: categoryFor(name),
           title: `${name} changed`,
           detail: `${enumLabel(prev, name, a)} → ${enumLabel(next, name, b)}`,
           channel: name
-        });
+        };
+        if (drafts === null) drafts = [d];
+        else drafts.push(d);
       }
-      return drafts;
+      return drafts ?? NO_DRAFTS;
     }
   }
   ];

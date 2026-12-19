@@ -1,5 +1,6 @@
 import type {Snapshot} from '../core';
 import type {AlertLatch} from './alerts';
+import type {ColumnarImportBatch} from './columnar';
 import type {PlaybackState, SystemState} from './types';
 import type {SessionManifest} from './manifest';
 import type {PiecesSnapshot} from './pieces';
@@ -7,6 +8,7 @@ import type {SimSceneState} from './sim_scene';
 
 export type WorkerMessage =
     {type: 'frames'; frames: Snapshot[]; reset: boolean} |
+    {type: 'columnar'; batch: ColumnarImportBatch} |
     {type: 'alerts'; latch: AlertLatch} |
     {type: 'playback'; state: PlaybackState} |
     ({type: 'system'} & SystemState) |

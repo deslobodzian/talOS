@@ -295,7 +295,16 @@ export function createWorkerStudio(
       }
       return;
     }
-    if (data.type === 'frames') {
+    if (data.type === 'columnar') {
+      store.ingestColumnar(data.batch);
+      liveCursorNs = null;
+      lastIngestedTs = data.batch.count > 0 ?
+          data.batch.timestamps[data.batch.count - 1] : null;
+      if (data.batch.count === 0 && studio.playback.mode === 'LIVE_STREAMING') {
+        store.setCursor(null);
+      }
+      studio.notify();
+    } else if (data.type === 'frames') {
       store.ingest(data.frames, data.reset);
       if (data.reset) {
         liveCursorNs = null;
