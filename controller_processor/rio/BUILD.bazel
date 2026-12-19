@@ -23,6 +23,7 @@ rio_stage_manifest(
     module_file = "//:MODULE.bazel",
     talos_deps = [
         "//talOS/driver_station",
+        "//talOS/driver_station:sampler",
         "//talOS/driver_station:schedule",
         "//talOS/hardware:codecs",
         "//talOS/hardware:config",

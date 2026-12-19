@@ -10,6 +10,7 @@ unchanged files.
 import fcntl
 import json
 import os
+import re
 import stat
 import subprocess
 import tempfile
@@ -169,6 +170,7 @@ class GradlewRunnerTest(unittest.TestCase):
                 "talOS/hardware/messages.cc",
                 "talOS/hardware/gateway.cc",
                 "talOS/driver_station/driver_station.cc",
+                "talOS/driver_station/sampler.h",
                 "talOS/driver_station/schedule.h",
                 "talOS/process/durable_sync.h",
                 # Transitive deps of //talOS/hardware must also be staged.
@@ -181,6 +183,31 @@ class GradlewRunnerTest(unittest.TestCase):
                     os.stat(staged).st_mode & stat.S_IWUSR,
                     f"staged {rel} should be user-writable",
                 )
+
+            # Every talOS header included by controller_processor/rio/src/main
+            # must be present in the staged tree so GradleRIO compiles from a
+            # dependent robot repository without touching the source checkout.
+            include_re = re.compile(
+                r'^\s*#\s*include\s+"((?:driver_station|hardware|process|protocol|schema)/[^"]+)"',
+                re.MULTILINE,
+            )
+            main_root = os.path.join(rio_dir, "src", "main")
+            missing_includes = []
+            for walk_root, _, filenames in os.walk(main_root):
+                for filename in sorted(filenames):
+                    src_path = os.path.join(walk_root, filename)
+                    with open(src_path, encoding="utf-8") as f:
+                        for match in include_re.finditer(f.read()):
+                            rel_header = os.path.join("talOS", match.group(1))
+                            if not os.path.isfile(os.path.join(cache, rel_header)):
+                                missing_includes.append(
+                                    f"{os.path.relpath(src_path, rio_dir)} -> {rel_header}"
+                                )
+            self.assertEqual(
+                missing_includes,
+                [],
+                "controller_processor/rio/BUILD.bazel talos_deps is missing staged header(s)",
+            )
 
             # Staged preferences carry no built-in team number.
             with open(
