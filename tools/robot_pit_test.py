@@ -17,8 +17,10 @@ import http.server
 import io
 import json
 import os
+import platform
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -29,6 +31,7 @@ from unittest import mock
 from python.runfiles import runfiles
 from tools import robot as robot_main
 from tools.robot_cli import diagnose as robot_diagnose
+from tools.robot_cli import workspace as robot_workspace
 from tools.sharded_test_loader import bazel_test_loader
 
 
@@ -626,6 +629,32 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
         p_cust = self.run_cli(h_int, repo_custom, "deploy", "--rio", "--dry-run")
         self.assertEqual(p_cust.returncode, 0, p_cust.stdout + p_cust.stderr)
         self.assertIn("@my_talos//controller_processor/rio:gradlew", p_cust.stdout)
+
+    # REQ-OPS-56
+    def test_verify_launcher_binary_macho_cpu_types(self):
+        # <mach/machine.h>: CPU_ARCH_ABI64 (0x01000000) | CPU_TYPE_ARM (12)
+        # and CPU_ARCH_ABI64 | CPU_TYPE_X86 (7).
+        def _macho64(cputype: int) -> bytes:
+            return b"\xcf\xfa\xed\xfe" + struct.pack("<I", cputype) + b"\x00" * 56
+
+        arm64_p = os.path.join(self.tmp, "launcher_arm64")
+        x86_64_p = os.path.join(self.tmp, "launcher_x86_64")
+        with open(arm64_p, "wb") as fh:
+            fh.write(_macho64(0x0100000C))
+        with open(x86_64_p, "wb") as fh:
+            fh.write(_macho64(0x01000007))
+
+        robot_workspace.verify_launcher_binary(arm64_p, "Darwin", "arm64")
+        robot_workspace.verify_launcher_binary(x86_64_p, "Darwin", "x86_64")
+        with self.assertRaises(RuntimeError):
+            robot_workspace.verify_launcher_binary(x86_64_p, "Darwin", "arm64")
+        with self.assertRaises(RuntimeError):
+            robot_workspace.verify_launcher_binary(arm64_p, "Darwin", "x86_64")
+        robot_workspace.verify_launcher_binary(
+            os.path.realpath(sys.executable),
+            platform.system(),
+            platform.machine(),
+        )
 
 
 if __name__ == "__main__":

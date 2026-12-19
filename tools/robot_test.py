@@ -51,7 +51,7 @@ def _elf(machine):
 
 
 def make_arm64_macho():
-    return _macho(0x01000007)
+    return _macho(0x0100000C)
 
 
 def make_elf_x86_64():
@@ -61,7 +61,7 @@ def make_elf_x86_64():
 def make_host_launcher_bytes():
     os_name, arch = platform.system(), platform.machine()
     if os_name == "Darwin":
-        return _macho(0x01000007 if arch == "arm64" else 0x01000007 - 5)
+        return _macho(0x0100000C if arch == "arm64" else 0x01000007)
     return _elf(183 if arch in ("aarch64", "arm64") else 62)
 
 
