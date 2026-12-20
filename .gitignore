@@ -62,5 +62,3 @@ examples/*/MODULE.bazel.lock
 !.agents/agents/
 !.agents/rules/
 !.agents/skills/
-.claude/*
-!.claude/agents/
