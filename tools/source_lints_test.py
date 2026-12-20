@@ -92,6 +92,7 @@ CLEAN = {
     "TODO.md": "# Backlog\n\n- [ ] **TOOLS" + "-1 — A gap.**\n",
     "README.md": "# Fixture\n\n[methodology](docs/METHODOLOGY.md)\n",
     "docs/BENCH.md": "# Bench\n",
+    "docs/BENCH_RESULTS.md": "# Bench Results\n",
     "docs/BRINGUP.md": "# Bringup\n",
     "docs/METHODOLOGY.md":
         "# Methodology\n\n## 13. Dependencies\n\n"

@@ -2,6 +2,7 @@
 // (`react-dom/client` `createRoot` + `React.act`) in Node without jsdom/happy-dom.
 
 const HTML_NS = 'http://www.w3.org/1999/xhtml';
+const DEFAULT_RAF_STEP_MS = 16;
 
 export class ShimEvent {
   readonly type: string;
@@ -965,7 +966,8 @@ export class ShimWindow extends ShimEventTarget {
   readonly innerWidth = 1024;
   readonly innerHeight = 768;
   private _nextRaf = 1;
-  private readonly _rafs = new Map<number, ReturnType<typeof setTimeout>>();
+  private _rafTimeMs = 0;
+  private readonly _rafs = new Map<number, (ts: number) => void>();
 
   constructor() {
     super();
@@ -990,20 +992,29 @@ export class ShimWindow extends ShimEventTarget {
 
   requestAnimationFrame = (cb: (ts: number) => void): number => {
     const id = this._nextRaf++;
-    const timer = setTimeout(() => {
-      this._rafs.delete(id);
-      cb(performance.now());
-    }, 0);
-    this._rafs.set(id, timer);
+    this._rafs.set(id, cb);
     return id;
   };
 
   cancelAnimationFrame = (id: number): void => {
-    const timer = this._rafs.get(id);
-    if (timer) {
-      clearTimeout(timer);
-      this._rafs.delete(id);
+    this._rafs.delete(id);
+  };
+
+  flushAnimationFrames = (stepMs = DEFAULT_RAF_STEP_MS): number => {
+    if (!Number.isFinite(stepMs) || stepMs < 0) {
+      throw new RangeError(`stepMs must be a non-negative finite number: ${stepMs}`);
     }
+    this._rafTimeMs += stepMs;
+    const queued = [...this._rafs.values()];
+    this._rafs.clear();
+    for (const cb of queued) {
+      cb(this._rafTimeMs);
+    }
+    return queued.length;
+  };
+
+  clearAnimationFrames = (): void => {
+    this._rafs.clear();
   };
 }
 
@@ -1092,6 +1103,7 @@ export function installDomShim(): DomShimEnv {
     window: win,
     document: doc,
     cleanup: () => {
+      win.clearAnimationFrames();
       for (const k of keys) {
         const desc = saved.get(k);
         if (desc) Object.defineProperty(g, k, desc);
