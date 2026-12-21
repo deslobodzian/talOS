@@ -84,6 +84,7 @@ cc_library(
         "//talOS/launcher:__pkg__",
         "//talOS/node:__pkg__",
         "//talOS/node_api:__pkg__",
+        "//talOS/rtms_udp:__pkg__",
         "//talOS/telemetry:__pkg__",
         "//talOS/teleop:__pkg__",
     ],

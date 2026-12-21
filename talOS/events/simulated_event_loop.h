@@ -160,6 +160,15 @@ class SimulatedEventLoopCore : public EventLoopCore {
 
   void on_register(const Registration& registration);
   SendOutcome send_impl(std::uint16_t id, std::span<const std::byte> bytes);
+  SendOutcome send_at_impl(std::uint16_t id, std::span<const std::byte> bytes,
+                           std::int64_t publish_time_ns) {
+    if (id >= cursors_.size() || cursors_[id].channel == nullptr) {
+      return SendOutcome{SendStatus::FAILED, 0};
+    }
+    return SendOutcome{SendStatus::OK,
+                       cursors_[id].channel->publish(
+                           bytes, MonotonicTime::from_nanos(publish_time_ns))};
+  }
 
  private:
   friend struct InputReplayAccess;

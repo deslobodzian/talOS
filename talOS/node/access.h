@@ -114,6 +114,8 @@ struct NodeAccess : NodeDetail {
   static std::vector<std::string_view> optional_topics(const Node& node);
   // Topics subscribed with add_observer, for describe and the registry.
   static std::vector<std::string_view> observer_topics(const Node& node);
+  // Topics published with add_relay_publisher, for describe and the registry.
+  static std::vector<std::string_view> relay_topics(const Node& node);
   // Target-lane topics published with operator_arming = true
   // (add_target_lane_publisher), for describe and the registry (REQ-SAFE-14).
   static std::vector<std::string_view> armed_target_lane_topics(
@@ -198,6 +200,13 @@ struct NodeAccess : NodeDetail {
                                                std::size_t alignment,
                                                const schema::Identity& schema,
                                                bool operator_arming);
+  // Relayed cross-host topic publisher (`RtmsUdpNode`): marks the endpoint
+  // with naming::kSourceFlagRelay; refuses `/hw` and target-lane topics.
+  // Constructor-only.
+  static std::size_t add_relay_publisher(Node& node, std::string_view topic,
+                                         std::size_t bytes,
+                                         std::size_t alignment,
+                                         const schema::Identity& schema);
 
   // The devices layer's flush: this node's hardware request,
   // naming::HardwareRequestTopic(name), never remapped, declared to describe
@@ -242,6 +251,12 @@ struct NodeAccess : NodeDetail {
   static bool outputs_held(const Node& node);
   static bool publisher_send(Node& node, std::size_t index, const void* data,
                              std::size_t bytes);
+  static bool publisher_send_at(Node& node, std::size_t index, const void* data,
+                                std::size_t bytes,
+                                std::int64_t publish_time_ns);
+  // Watches `fd` for readability during the loop's run (outside any dispatch,
+  // not recorded). Constructor-only.
+  static void watch_fd(Node& node, int fd, std::function<void()> on_readable);
 
   static std::size_t add_byte_publisher(Node& node, std::string_view topic,
                                         std::size_t max_bytes,

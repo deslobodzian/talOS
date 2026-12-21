@@ -23,10 +23,8 @@
 
 namespace talos::event {
 
-// The message-poll timer is owned by the realtime loop, not by user code. It
-// is deliberately outside the source id space so it never lands in a manifest:
-// replay has nothing to poll, and a source that exists in one mode but not the
-// other would break every log comparison.
+// Outside the user source id space: owned by the realtime loop so it never
+// enters a manifest and breaks log comparisons.
 inline constexpr std::uint16_t INTERNAL_POLL_TIMER_ID = 0xFFFF;
 inline constexpr std::size_t MAX_SOURCES = 0xFFFE;
 
@@ -65,9 +63,8 @@ static_assert(sizeof(SourceCounters) == kSourceCountersAlignBytes);
 
 namespace detail {
 
-// Type-erased recorder hooks allowing non-template loop cores in .cc files to
-// record against any RecorderPolicy. NullRecorder installs nullptr so unlogged
-// loops make no indirect call.
+// Type-erased recorder hooks allowing non-template loop cores in .cc files.
+// NullRecorder installs nullptr so unlogged loops make no indirect call.
 struct RecorderOps {
   void (*start)(void*, const Manifest&, MonotonicTime);
   void (*dispatch)(void*, const Context&, std::span<const std::byte>);
@@ -107,9 +104,8 @@ const RecorderOps* recorder_ops_for() noexcept {
 
 }  // namespace detail
 
-// Non-template core shared by every loop: source registration tables, atomic
-// counters, dispatch context freezing, timer-change classification, and
-// recorder invocation.
+// Non-template core shared by every loop: source tables, counters, dispatch
+// context, timer-change classification, and recorder invocation.
 class EventLoopCore {
  public:
   struct SendOutcome {
@@ -210,6 +206,11 @@ class EventLoopCore {
 
   bool finish_send(std::uint16_t id, std::span<const std::byte> bytes,
                    SendOutcome outcome);
+  bool finish_send_at(std::uint16_t id, std::span<const std::byte> bytes,
+                      SendOutcome outcome, MonotonicTime publish_time,
+                      MonotonicTime now);
+  bool finish_send_unlogged(std::uint16_t id, SendOutcome outcome,
+                            MonotonicTime now);
   bool can_record_read(std::uint16_t source_id) const;
   void record_read_entry(std::uint16_t source_id, MonotonicTime now,
                          MonotonicTime publish_time, std::uint64_t sequence);
@@ -244,15 +245,9 @@ class EventLoopCore {
   bool registration_closed_{false};
 };
 
-// Shared CRTP shell for every loop: binds a RecorderPolicy to EventLoopCore
-// and wires registration, monotonic_now, send_message, exit, and record_read
-// to the concrete loop without virtual dispatch.
-//
-// The derived loop (or its Core base) supplies:
-//   MonotonicTime now_impl() const
-//   void on_register(const Registration&)          (optional side table setup)
-//   SendOutcome send_impl(uint16_t id, std::span<const std::byte>)
-//   void on_exit_requested()                        (wake a blocked wait)
+// Shared CRTP shell for every loop: binds a RecorderPolicy to EventLoopCore.
+// Derived supplies: now_impl(), send_impl(), optional send_at_impl(),
+// on_register(), and on_exit_requested().
 template <typename Derived, RecorderPolicy Recorder,
           typename Core = EventLoopCore>
 class EventLoopBase : public Core {
@@ -276,12 +271,9 @@ class EventLoopBase : public Core {
 
   Recorder& recorder() { return recorder_; }
 
-  // The only clock a handler may read. Frozen for the duration of a dispatch
-  // so that two reads inside one callback cannot disagree.
+  // The only clock a handler may read; frozen for each dispatch.
   MonotonicTime monotonic_now() const {
-    if (this->in_dispatch()) {
-      return this->context().now;
-    }
+    if (this->in_dispatch()) return this->context().now;
     return this->registration_closed() ? derived().now_impl()
                                        : this->start_time();
   }
@@ -311,6 +303,19 @@ class EventLoopBase : public Core {
     return this->finish_send(id, bytes, derived().send_impl(id, bytes));
   }
 
+  bool send_at(std::uint16_t id, std::span<const std::byte> bytes,
+               MonotonicTime publish_time) {
+    if constexpr (requires {
+                    derived().send_at_impl(id, bytes, publish_time.nanos());
+                  }) {
+      return this->finish_send_at(
+          id, bytes, derived().send_at_impl(id, bytes, publish_time.nanos()),
+          publish_time, monotonic_now());
+    }
+    return this->finish_send_at(id, bytes, derived().send_impl(id, bytes),
+                                publish_time, monotonic_now());
+  }
+
   // Safe from a handler or another thread, but not from a signal handler.
   void exit() {
     if (this->in_dispatch()) {
@@ -322,13 +327,11 @@ class EventLoopBase : public Core {
     derived().on_exit_requested();
   }
 
-  // Records that the current dispatch used the value of watcher `source_id`
-  // published at `publish_time` with RTMS `sequence`, as of `now`.
+  // Records that the current dispatch read watcher `source_id`
+  // (EventKind::READ).
   void record_read(std::uint16_t source_id, MonotonicTime now,
                    MonotonicTime publish_time, std::uint64_t sequence) {
-    if (!this->can_record_read(source_id)) {
-      return;
-    }
+    if (!this->can_record_read(source_id)) return;
     derived().on_read(source_id, now, publish_time, sequence);
     this->record_read_entry(source_id, now, publish_time, sequence);
   }
@@ -382,9 +385,7 @@ class EventLoopBase : public Core {
   Recorder recorder_{};
 };
 
-// What a handler is allowed to assume about the loop it was given. Robot code
-// is templated on the loop type and constrained by this, so the same handlers
-// compile against the realtime, simulated and replay loops.
+// What a handler may assume about its loop (realtime, simulated, or replay).
 template <typename T>
 concept EventLoopLike =
     requires(T loop, std::uint16_t id, std::span<const std::byte> bytes) {

@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string_view>
@@ -61,7 +62,11 @@ class LoopPort {
                                         std::uint32_t alignment,
                                         const schema::Identity& schema) = 0;
   virtual void arm_timer(std::uint16_t id, Time first, Duration period) = 0;
+  virtual void watch_fd(int, std::function<void()>) {}
   virtual bool send(std::uint16_t id, std::span<const std::byte> bytes) = 0;
+  virtual bool send_at(std::uint16_t, std::span<const std::byte>, Time) {
+    return false;
+  }
   virtual Time now() const = 0;
   // Logs that the running handler read watcher `source_id`'s message
   // `sequence`, published at `publish_time` (EventKind::READ); nothing
@@ -115,8 +120,21 @@ class LoopPortFor : public LoopPort {
   void arm_timer(std::uint16_t id, Time first, Duration period) override {
     loop_.arm_timer(id, first, period);
   }
+  void watch_fd(int fd, std::function<void()> on_readable) override {
+    if constexpr (requires { loop_.watch_fd(fd, std::move(on_readable)); }) {
+      loop_.watch_fd(fd, std::move(on_readable));
+    }
+  }
   bool send(std::uint16_t id, std::span<const std::byte> bytes) override {
     return loop_.send_message(id, bytes);
+  }
+  bool send_at(std::uint16_t id, std::span<const std::byte> bytes,
+               Time publish_time) override {
+    if constexpr (requires { loop_.send_at(id, bytes, publish_time); }) {
+      return loop_.send_at(id, bytes, publish_time);
+    } else {
+      return loop_.send_message(id, bytes);
+    }
   }
   Time now() const override { return loop_.monotonic_now(); }
   void record_read(std::uint16_t source_id, Time now, Time publish_time,

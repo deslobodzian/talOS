@@ -85,6 +85,7 @@ enum SourceFlagBit : std::uint32_t {
   kSourceFlagBitUntargetedOutputs,
   kSourceFlagBitOperatorArming,
   kSourceFlagBitInternalDriverStation,
+  kSourceFlagBitRelay,
   kSourceFlagCount,
 };
 inline constexpr std::uint32_t kSourceFlagExternal = 1u
@@ -114,6 +115,10 @@ inline constexpr std::uint32_t kSourceFlagOperatorArming =
 // explicit Driver Station reader.
 inline constexpr std::uint32_t kSourceFlagInternalDriverStation =
     1u << kSourceFlagBitInternalDriverStation;
+// Relayed cross-host topic publisher (`RtmsUdpNode`): exempt from the
+// owner-published-role `owner != node.name` check while still enforcing
+// single writer, schema consistency, non-`/hw`, and non-target-lane rules.
+inline constexpr std::uint32_t kSourceFlagRelay = 1u << kSourceFlagBitRelay;
 // Derived from kSourceFlagCount so any new flag is automatically included.
 inline constexpr std::uint32_t kAllSourceFlags = (1u << kSourceFlagCount) - 1u;
 static_assert(kSourceFlagExternal == 0x01 && kSourceFlagOptional == 0x02 &&
@@ -122,7 +127,8 @@ static_assert(kSourceFlagExternal == 0x01 && kSourceFlagOptional == 0x02 &&
                   kSourceFlagHardwareRequest == 0x10 &&
                   kSourceFlagUntargetedOutputs == 0x20 &&
                   kSourceFlagOperatorArming == 0x40 &&
-                  kSourceFlagInternalDriverStation == 0x80,
+                  kSourceFlagInternalDriverStation == 0x80 &&
+                  kSourceFlagRelay == 0x100,
               "a source flag's bit moved: the registry's shared memory and "
               "`--describe` carry these bits; add a flag at the end instead");
 
@@ -227,6 +233,7 @@ struct SourceShape {
   bool external() const { return (flags & kSourceFlagExternal) != 0; }
   bool optional() const { return (flags & kSourceFlagOptional) != 0; }
   bool observer() const { return (flags & kSourceFlagObserver) != 0; }
+  bool relay() const { return (flags & kSourceFlagRelay) != 0; }
 };
 
 struct NodeShape {

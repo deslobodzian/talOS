@@ -27,7 +27,8 @@ namespace talos::introspect::naming {
 inline constexpr std::uint32_t kEndpointKeyFlags =
     kSourceFlagExternal | kSourceFlagOptional | kSourceFlagObserver |
     kSourceFlagHardwareRequest | kSourceFlagUntargetedOutputs |
-    kSourceFlagOperatorArming | kSourceFlagInternalDriverStation;
+    kSourceFlagOperatorArming | kSourceFlagInternalDriverStation |
+    kSourceFlagRelay;
 // The flags deliberately left out of the key. kSourceFlagLatestOnly is how
 // the node's own loop delivers a watcher (no per-message callback, so only
 // the newest message per drain): it decides drop accounting and how much the
@@ -106,6 +107,9 @@ inline std::string EndpointKeysText(const std::vector<EndpointKey>& ends) {
     }
     if ((end.flags & kSourceFlagInternalDriverStation) != 0) {
       out += ", internal_driver_station";
+    }
+    if ((end.flags & kSourceFlagRelay) != 0) {
+      out += ", relay";
     }
     out += ")";
   }

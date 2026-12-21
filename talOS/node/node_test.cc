@@ -1004,5 +1004,185 @@ TEST(Node, DefaultConstructedHandlesThrowInsteadOfDereferencingNull) {
                std::logic_error);
 }
 
+// REQ-SAFE-27, REQ-CONTRACT-03: NodeAccess::add_relay_publisher sets
+// kSourceFlagRelay and refuses /hw/* and target-lane topics.
+TEST(NodeAccess, AddRelayPublisherSetsRelayFlagAndRefusesUnsafeTopics) {
+  const std::string config_path = Runfile("TALOS_TEST_CONFIG");
+  const auto robot_config = std::make_shared<const config::RobotConfig>(
+      config::ParseRobotConfig(config_path));
+  event::SimulationEnvironment env;
+  event::SimulatedEventLoop<> loop{env};
+  detail::LoopPortFor<event::SimulatedEventLoop<>> port{loop};
+  auto node = detail::NodeAccess::create(detail::NodeSetup{
+      .name = "rtms_udp",
+      .config_path = config_path,
+      .config = robot_config,
+      .loop = &port,
+  });
+
+  EXPECT_THROW(detail::NodeAccess::add_relay_publisher(
+                   *node, "/hw/state", sizeof(Count), kMessageAlignment,
+                   schema::Of<Count>()),
+               std::invalid_argument);
+  EXPECT_THROW(detail::NodeAccess::add_relay_publisher(
+                   *node, "/hw/request/drivetrain", sizeof(Count),
+                   kMessageAlignment, schema::Of<Count>()),
+               std::invalid_argument);
+  EXPECT_THROW(detail::NodeAccess::add_relay_publisher(
+                   *node, "/drivetrain/target/teleop", sizeof(Count),
+                   kMessageAlignment, schema::Of<Count>()),
+               std::invalid_argument);
+
+  const std::size_t relay_idx = detail::NodeAccess::add_relay_publisher(
+      *node, "/world/state", sizeof(Count), kMessageAlignment,
+      schema::Of<Count>());
+  const std::size_t normal_idx = detail::NodeDetail::add_publisher(
+      *node, "/rtms_udp/status", sizeof(Count), kMessageAlignment,
+      schema::Of<Count>());
+  EXPECT_NE(relay_idx, normal_idx);
+
+  const auto relays = detail::NodeAccess::relay_topics(*node);
+  ASSERT_EQ(relays.size(), 1u);
+  EXPECT_EQ(relays[0], "/world/state");
+
+  const introspect::Description desc = detail::DescribeNode(
+      *node, "//talOS/rtms_udp:rtms_udp_node", loop.manifest(), {});
+  ASSERT_EQ(desc.sources.size(), 2u);
+  EXPECT_TRUE(desc.sources[0].relay());
+  EXPECT_FALSE(desc.sources[1].relay());
+
+  detail::NodeAccess::start(*node);
+  EXPECT_THROW(detail::NodeAccess::add_relay_publisher(
+                   *node, "/vision/state", sizeof(Count), kMessageAlignment,
+                   schema::Of<Count>()),
+               std::logic_error);
+}
+
+// REQ-CONTRACT-03, REQ-RT-06: NodeAccess::watch_fd and publisher_send_at
+// deliver outside dispatch with translated publish_time.
+TEST(NodeAccess, WatchFdAndPublisherSendAtPreservePublishTime) {
+  const std::string config_path = Runfile("TALOS_TEST_CONFIG");
+  const auto robot_config = std::make_shared<const config::RobotConfig>(
+      config::ParseRobotConfig(config_path));
+
+  // Simulated loop path: constructor checks and custom publish_time_ns.
+  {
+    event::SimulationEnvironment env;
+    event::SimulatedEventLoop<> loop{env};
+    loop.set_delivery(event::Delivery::ON_PUBLISH);
+    detail::LoopPortFor<event::SimulatedEventLoop<>> port{loop};
+    auto node = detail::NodeAccess::create(detail::NodeSetup{
+        .name = "rtms_udp",
+        .config_path = config_path,
+        .config = robot_config,
+        .loop = &port,
+    });
+    EXPECT_THROW(detail::NodeAccess::watch_fd(*node, -1, [] {}),
+                 std::invalid_argument);
+    EXPECT_THROW(detail::NodeAccess::watch_fd(*node, 0, {}),
+                 std::invalid_argument);
+
+    const std::size_t pub_idx = detail::NodeAccess::add_relay_publisher(
+        *node, "/world/state", sizeof(Count), kMessageAlignment,
+        schema::Of<Count>());
+    std::int64_t received_publish_ns = -1;
+    std::int32_t received_tick = -1;
+    const std::uint16_t watcher =
+        loop.register_watcher("/world/state", sizeof(Count), kMessageAlignment,
+                              schema::Of<Count>(), event::Thunk{});
+    (void)watcher;
+    const auto sub_idx = detail::NodeDetail::add_subscription(
+        *node, "/world/state", sizeof(Count), kMessageAlignment,
+        schema::Of<Count>(), /*optional=*/false,
+        [&](const void* payload) {
+          const auto* msg = static_cast<const Count*>(payload);
+          received_tick = msg->tick_count();
+          received_publish_ns =
+              (node->now() - detail::NodeDetail::subscription_age(*node, 0))
+                  .nanos();
+        },
+        /*prompt=*/true);
+    (void)sub_idx;
+
+    constexpr std::int64_t kCustomPublishNs = 750'000;
+    node->every(10ms, [&] {
+      const Count msg{12, 0};
+      EXPECT_TRUE(detail::NodeAccess::publisher_send_at(
+          *node, pub_idx, &msg, sizeof(msg), kCustomPublishNs));
+    });
+    detail::NodeAccess::start(*node);
+    EXPECT_THROW(detail::NodeAccess::watch_fd(*node, 0, [] {}),
+                 std::logic_error);
+
+    loop.run_for(15ms);
+    EXPECT_EQ(received_tick, 12);
+    EXPECT_EQ(received_publish_ns, kCustomPublishNs);
+  }
+
+  // Realtime loop path: watch_fd triggers publisher_send_at outside dispatch.
+  {
+    static std::int64_t g_now_ns = 1'000'000;
+    g_now_ns = 1'000'000;
+    const std::string topic = "/node_watch_fd_send_at";
+    ::shm_unlink(topic.c_str());
+
+    int fds[2]{-1, -1};
+    ASSERT_EQ(::pipe(fds), 0);
+    const char byte = 1;
+    ASSERT_EQ(::write(fds[1], &byte, 1), 1);
+
+    event::RealtimeEventLoop<>::Options options;
+    options.delivery = event::Delivery::BEFORE_TIMERS;
+    options.now = [] { return event::MonotonicTime::from_nanos(g_now_ns); };
+    event::RealtimeEventLoop<> loop{options};
+    detail::LoopPortFor<event::RealtimeEventLoop<>> port{loop};
+    auto node = detail::NodeAccess::create(detail::NodeSetup{
+        .name = "rtms_udp",
+        .config_path = config_path,
+        .config = robot_config,
+        .loop = &port,
+    });
+    const std::size_t pub_idx = detail::NodeAccess::add_relay_publisher(
+        *node, topic, sizeof(Count), kMessageAlignment, schema::Of<Count>());
+
+    std::int64_t seen_publish_ns = -1;
+    std::int32_t seen_tick = -1;
+    loop.register_watcher(topic, sizeof(Count), kMessageAlignment,
+                          schema::Of<Count>(), event::Thunk{});
+    detail::NodeDetail::add_subscription(
+        *node, topic, sizeof(Count), kMessageAlignment, schema::Of<Count>(),
+        /*optional=*/false, [&](const void* payload) {
+          seen_tick = static_cast<const Count*>(payload)->tick_count();
+          seen_publish_ns =
+              (node->now() - detail::NodeDetail::subscription_age(*node, 0))
+                  .nanos();
+        });
+
+    constexpr std::int64_t kRelayPublishNs = 550'000;
+    detail::NodeAccess::watch_fd(*node, fds[0], [&] {
+      char buf = 0;
+      if (::read(fds[0], &buf, 1) == 1) {
+        const Count msg{77, 0};
+        EXPECT_TRUE(detail::NodeAccess::publisher_send_at(
+            *node, pub_idx, &msg, sizeof(msg), kRelayPublishNs));
+        g_now_ns = 3'000'000;
+      }
+    });
+    node->every(2ms, [&] {
+      g_now_ns = 5'000'000;
+      loop.exit();
+    });
+    detail::NodeAccess::start(*node);
+    loop.run_until(event::MonotonicTime::from_nanos(6'000'000));
+
+    ::close(fds[0]);
+    ::close(fds[1]);
+    ::shm_unlink(topic.c_str());
+
+    EXPECT_EQ(seen_tick, 77);
+    EXPECT_EQ(seen_publish_ns, kRelayPublishNs);
+  }
+}
+
 }  // namespace
 }  // namespace talos

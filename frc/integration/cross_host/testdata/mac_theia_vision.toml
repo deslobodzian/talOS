@@ -1,0 +1,86 @@
+# Mac Apple Silicon vision host configuration running live Theia
+# (`adapters/talos:vision_server`) + `WorldTrackerNode` over RTMS-over-UDP
+# (10.0.0.37:5811 <-> 10.0.0.165:5810).
+#
+# Placeholders `__THEIA_VISION_SERVER_BIN__`, `__THEIA_FIELD_LAYOUT_PATH__`,
+# and `__THEIA_RASTERIZE__` are filled by `cross_host_runner.py --theia`.
+
+[robot]
+name = "cross_host_mac_theia"
+period_us = 20000
+command_timeout_us = 100000
+status_hz = 200.0
+commissioned = false
+simulation_only = true
+controller_address = "127.0.0.1"
+controller_port = 5822
+local_port = 5823
+
+[field]
+length_m = 16.0
+width_m = 8.0
+
+[subsystems.vision]
+node = "__THEIA_VISION_SERVER_BIN__"
+critical = false
+period_us = 20000
+field_layout_path = "__THEIA_FIELD_LAYOUT_PATH__"
+http_port = 0
+bind_address = "127.0.0.1"
+rasterize = __THEIA_RASTERIZE__
+use_imu_prior = false
+fps = 30.0
+camera_names = ["front_left", "front_right"]
+
+[subsystems.vision.cameras.front_left]
+x_m = 0.25
+y_m = 0.18
+z_m = 0.45
+roll_rad = 0.0
+pitch_rad = 0.0
+yaw_rad = 0.0
+fx = 520.0
+fy = 520.0
+cx = 320.0
+cy = 180.0
+width = 640
+height = 360
+max_range_m = 10.0
+
+[subsystems.vision.cameras.front_right]
+x_m = 0.25
+y_m = -0.18
+z_m = 0.45
+roll_rad = 0.0
+pitch_rad = 0.0
+yaw_rad = 0.0
+fx = 520.0
+fy = 520.0
+cx = 320.0
+cy = 180.0
+width = 640
+height = 360
+max_range_m = 10.0
+
+[subsystems.world]
+node = "//frc/integration/cross_host:world"
+critical = false
+period_us = 20000
+camera_subsystem = "vision"
+cameras = ["front_left", "front_right"]
+confirm_hits = 2
+pose_timeout_us = 500000
+vision_timeout_us = 500000
+
+[subsystems.rtms_udp]
+node = "//talOS/rtms_udp:rtms_udp_node"
+critical = false
+period_us = 20000
+bind_address = "0.0.0.0"
+bind_port = 5811
+peer_address = "10.0.0.165"
+peer_port = 5810
+export_topics = ["/vision/state/front_left", "/vision/state/front_right", "/world/state"]
+import_topics = ["/sim/state", "/ego_pose3d/state"]
+sync_stale_timeout_us = 200000
+max_rtt_us = 50000

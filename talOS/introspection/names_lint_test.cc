@@ -834,5 +834,85 @@ TEST(LintGraph, AMalformedNameDoesNotStopTheLint) {
       << Describe(diagnostics);
 }
 
+// REQ-SAFE-27, REQ-CONTRACT-03: kSourceFlagRelay permits foreign published
+// roles while enforcing /hw, target-lane, and single-writer invariants.
+TEST(LintGraph, RelayPermitsForeignPublishedRolesWhileEnforcingSafetyRules) {
+  // Without kSourceFlagRelay, publishing another owner's state fails.
+  {
+    const std::vector<NodeShape> nodes = {
+        {"rtms_udp", "//talOS/rtms_udp:node", {Sender("/world/state")}},
+        {"world_observer",
+         "//frc/world_observer:node",
+         {Watcher("/world/state")}},
+    };
+    EXPECT_NE(Find(LintGraph(nodes), Severity::ERROR, "/world/state"), nullptr);
+  }
+
+  // With kSourceFlagRelay, foreign state/status/event/telemetry topics produce
+  // zero errors (only a warning when the remote owner is absent locally).
+  {
+    const std::vector<NodeShape> nodes = {
+        {"rtms_udp",
+         "//talOS/rtms_udp:node",
+         {Sender("/world/state", 32, kSourceFlagRelay),
+          Sender("/world/status", 32, kSourceFlagRelay),
+          Sender("/vision/event", 32, kSourceFlagRelay),
+          Sender("/planner/telemetry", 32, kSourceFlagRelay)}},
+        {"consumer",
+         "//robot/consumer:node",
+         {Watcher("/world/state"), Watcher("/world/status"),
+          Watcher("/vision/event"), Watcher("/planner/telemetry")}},
+    };
+    const auto diagnostics = LintGraph(nodes);
+    EXPECT_FALSE(HasError(diagnostics)) << Describe(diagnostics);
+  }
+
+  // Still enforced on relay senders: /hw/*, target lanes, single writer, and
+  // schema consistency.
+  {
+    const std::vector<NodeShape> hw_nodes = {
+        {"rtms_udp",
+         "//talOS/rtms_udp:node",
+         {Sender("/hw/state", 32, kSourceFlagRelay)}},
+    };
+    EXPECT_NE(Find(LintGraph(hw_nodes), Severity::ERROR, "/hw/state"), nullptr);
+  }
+  {
+    const std::vector<NodeShape> target_nodes = {
+        {"rtms_udp",
+         "//talOS/rtms_udp:node",
+         {Sender("/drivetrain/target/teleop", 32, kSourceFlagRelay)}},
+    };
+    EXPECT_NE(Find(LintGraph(target_nodes), Severity::ERROR,
+                   "/drivetrain/target/teleop"),
+              nullptr);
+  }
+  {
+    const std::vector<NodeShape> two_writers = {
+        {"rtms_udp",
+         "//talOS/rtms_udp:node",
+         {Sender("/world/state", 32, kSourceFlagRelay)}},
+        {"world", "//robot/world:node", {Sender("/world/state")}},
+        {"consumer", "//robot/consumer:node", {Watcher("/world/state")}},
+    };
+    EXPECT_NE(Find(LintGraph(two_writers), Severity::ERROR, "/world/state"),
+              nullptr);
+  }
+  {
+    SourceShape relay_sender = Sender("/world/state", 32, kSourceFlagRelay);
+    relay_sender.schema = "world.WorldState";
+    relay_sender.schema_hash = 1;
+    SourceShape mismatched_watcher = Watcher("/world/state", 32);
+    mismatched_watcher.schema = "world.OtherState";
+    mismatched_watcher.schema_hash = 2;
+    const std::vector<NodeShape> schema_mismatch = {
+        {"rtms_udp", "//talOS/rtms_udp:node", {relay_sender}},
+        {"consumer", "//robot/consumer:node", {mismatched_watcher}},
+    };
+    EXPECT_NE(Find(LintGraph(schema_mismatch), Severity::ERROR, "/world/state"),
+              nullptr);
+  }
+}
+
 }  // namespace
 }  // namespace talos::introspect::naming

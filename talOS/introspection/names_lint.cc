@@ -351,8 +351,14 @@ void CollectNodesAndTopics(const std::vector<NodeShape>& nodes,
           }
         }
         CheckWriterAlertFields(node, source, role, out);
+        if (source.relay() && IsTargetLane(source.name)) {
+          AddDiagnostic(out, Severity::ERROR, source.name,
+                        "is a target lane and cannot be published by relay " +
+                            QuotedName(node));
+        }
         if (!detail::OneOf(kReservedOwners, owner)) {
-          if (detail::OneOf(kOwnerPublishedRoles, role) && owner != node.name) {
+          if (detail::OneOf(kOwnerPublishedRoles, role) && owner != node.name &&
+              !source.relay()) {
             AddDiagnostic(out, Severity::ERROR, source.name,
                           "carries the state of '" + owner +
                               "' but is published by " + QuotedName(node) +

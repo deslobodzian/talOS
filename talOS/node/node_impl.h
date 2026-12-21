@@ -57,6 +57,7 @@ struct Node::Impl {
     bool is_hardware_request = false;
     bool is_target_lane = false;
     bool operator_arming = false;
+    bool is_relay = false;
   };
   struct BytePublisherSlot {
     std::string topic;
@@ -174,7 +175,7 @@ struct Node::Impl {
   std::size_t AddPublisher(std::string_view topic, std::size_t bytes,
                            std::size_t alignment,
                            const schema::Identity& schema, bool is_target_lane,
-                           bool operator_arming);
+                           bool operator_arming, bool is_relay = false);
   std::string ResolveTopic(std::string_view topic) const;
   static void OnMessage(void* object, const event::Context& context,
                         std::span<const std::byte> payload);

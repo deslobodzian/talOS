@@ -220,13 +220,27 @@ bool EventLoopCore::finish_send(std::uint16_t id,
                         static_cast<std::uint32_t>(outcome.status),
                         outcome.sequence);
   }
+  return finish_send_unlogged(id, outcome, context_.now);
+}
 
+bool EventLoopCore::finish_send_at(std::uint16_t id,
+                                   std::span<const std::byte> bytes,
+                                   SendOutcome outcome,
+                                   MonotonicTime /*publish_time*/,
+                                   MonotonicTime now) {
+  if (!in_dispatch()) {
+    return finish_send_unlogged(id, outcome, now);
+  }
+  return finish_send(id, bytes, outcome);
+}
+
+bool EventLoopCore::finish_send_unlogged(std::uint16_t id, SendOutcome outcome,
+                                         MonotonicTime now) {
   if (SourceCounters* counters = counter(id)) {
     if (outcome.status == SendStatus::OK) {
       counters->events.fetch_add(1, std::memory_order_relaxed);
       counters->sequence.store(outcome.sequence, std::memory_order_relaxed);
-      counters->last_now_ns.store(context_.now.nanos(),
-                                  std::memory_order_relaxed);
+      counters->last_now_ns.store(now.nanos(), std::memory_order_relaxed);
     } else {
       counters->dropped.fetch_add(1, std::memory_order_relaxed);
     }

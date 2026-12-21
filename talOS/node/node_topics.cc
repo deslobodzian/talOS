@@ -247,8 +247,8 @@ std::size_t Node::Impl::AddSubscription(
 std::size_t Node::Impl::AddPublisher(std::string_view topic, std::size_t bytes,
                                      std::size_t alignment,
                                      const schema::Identity& schema,
-                                     bool is_target_lane,
-                                     bool operator_arming) {
+                                     bool is_target_lane, bool operator_arming,
+                                     bool is_relay) {
   const std::string resolved = ResolveTopic(topic);
   detail::RefuseHardwareRequest(name, resolved);
   detail::CheckLayout(name, resolved, bytes, alignment);
@@ -264,7 +264,8 @@ std::size_t Node::Impl::AddPublisher(std::string_view topic, std::size_t bytes,
                         .topic = resolved,
                         .is_hardware_request = false,
                         .is_target_lane = is_target_lane,
-                        .operator_arming = operator_arming});
+                        .operator_arming = operator_arming,
+                        .is_relay = is_relay});
   if (is_target_lane ||
       introspect::naming::TargetLaneCollisionParts(resolved) ||
       !detail::TeleopLaneReason(*config, resolved).empty()) {
@@ -300,6 +301,9 @@ std::vector<introspect::EndpointAttribute> Node::Impl::EndpointAttributes(
         flags |= introspect::naming::kSourceFlagUntargetedOutputs;
       }
     }
+    if (pub.is_relay) {
+      flags |= introspect::naming::kSourceFlagRelay;
+    }
     if (flags != 0) {
       attributes.push_back(
           {pub.topic, flags, static_cast<std::uint32_t>(pub.id)});
@@ -333,6 +337,14 @@ std::vector<std::string_view> NodeAccess::observer_topics(const Node& node) {
   std::vector<std::string_view> topics;
   for (const auto& slot : node.impl_->subscriptions) {
     if (slot->observer) topics.push_back(slot->topic);
+  }
+  return topics;
+}
+
+std::vector<std::string_view> NodeAccess::relay_topics(const Node& node) {
+  std::vector<std::string_view> topics;
+  for (const auto& pub : node.impl_->publishers) {
+    if (pub.is_relay) topics.push_back(pub.topic);
   }
   return topics;
 }
@@ -441,6 +453,29 @@ std::size_t NodeAccess::add_target_lane_publisher(
                                   /*is_target_lane=*/true, operator_arming);
 }
 
+std::size_t NodeAccess::add_relay_publisher(Node& node, std::string_view topic,
+                                            std::size_t bytes,
+                                            std::size_t alignment,
+                                            const schema::Identity& schema) {
+  Node::Impl& impl = *node.impl_;
+  impl.CheckOpen("add_relay_publisher");
+  const std::string resolved = impl.ResolveTopic(topic);
+  if (resolved == "/hw" || resolved.starts_with("/hw/")) {
+    throw std::invalid_argument(
+        impl.name + ": relay cannot publish '/hw' topic '" + resolved + "'");
+  }
+  if (introspect::naming::IsTargetLane(resolved) ||
+      introspect::naming::TargetLaneCollisionParts(resolved) ||
+      !impl.TeleopLaneReason(resolved).empty()) {
+    throw std::invalid_argument(
+        impl.name + ": relay cannot publish target lane '" + resolved + "'");
+  }
+  return impl.AddPublisher(resolved, bytes, alignment, schema,
+                           /*is_target_lane=*/false,
+                           /*operator_arming=*/false,
+                           /*is_relay=*/true);
+}
+
 std::size_t NodeAccess::add_hardware_request(Node& node, std::size_t bytes,
                                              std::size_t alignment,
                                              const schema::Identity& schema) {
@@ -515,6 +550,41 @@ bool NodeAccess::publisher_send(Node& node, std::size_t index, const void* data,
   return impl.loop->send(
       publisher.id,
       std::span<const std::byte>{static_cast<const std::byte*>(data), bytes});
+}
+
+bool NodeAccess::publisher_send_at(Node& node, std::size_t index,
+                                   const void* data, std::size_t bytes,
+                                   std::int64_t publish_time_ns) {
+  require_loop_thread(node, "publisher_send_at");
+  Node::Impl& impl = *node.impl_;
+  if (index >= impl.publishers.size()) {
+    throw std::out_of_range(impl.name + ": no publisher at index " +
+                            std::to_string(index));
+  }
+  const auto& publisher = impl.publishers[index];
+  if (bytes != publisher.bytes) {
+    throw std::invalid_argument(
+        impl.name + ": sent " + std::to_string(bytes) + " bytes on a " +
+        std::to_string(publisher.bytes) + "-byte topic");
+  }
+  if (data == nullptr) {
+    throw std::invalid_argument(impl.name + ": null payload");
+  }
+  return impl.loop->send_at(
+      publisher.id,
+      std::span<const std::byte>{static_cast<const std::byte*>(data), bytes},
+      event::MonotonicTime::from_nanos(publish_time_ns));
+}
+
+void NodeAccess::watch_fd(Node& node, int fd,
+                          std::function<void()> on_readable) {
+  Node::Impl& impl = *node.impl_;
+  impl.CheckOpen("watch_fd");
+  if (fd < 0 || !on_readable) {
+    throw std::invalid_argument(impl.name +
+                                ": watch_fd needs an fd and a handler");
+  }
+  impl.loop->watch_fd(fd, std::move(on_readable));
 }
 
 // --- NodeDetail::publisher_send (refuses hardware request and target lane

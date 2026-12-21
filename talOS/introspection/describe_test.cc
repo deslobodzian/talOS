@@ -529,5 +529,40 @@ TEST(Describe, QuoteJsonStringPreservesValidUtf8AndEscapesInvalidBytes) {
       R"("\u00ff\u00c0\u00af\u00ed\u00a0\u0080\u00e2\u0082")");
 }
 
+// REQ-CONTRACT-03: kSourceFlagRelay round-trips through DescribeToJson and
+// ParseDescription.
+TEST(Describe, RoundTripsRelayFlag) {
+  event::Manifest manifest;
+  manifest.push_back({.id = 0,
+                      .kind = event::SourceKind::SENDER,
+                      .name = "/world/state",
+                      .message_bytes = 64,
+                      .alignment = 8,
+                      .schema = {"world.WorldState", 0x123456789abcdef0ULL}});
+  manifest.push_back(
+      {.id = 1,
+       .kind = event::SourceKind::SENDER,
+       .name = "/rtms_udp/status",
+       .message_bytes = 32,
+       .alignment = 8,
+       .schema = {"rtms_udp.RtmsUdpStatus", 0x0fedcba987654321ULL}});
+  const Description written = DescribeManifest(
+      "rtms_udp", "//talOS/rtms_udp:rtms_udp_node", manifest, kSlots,
+      {{"/world/state", naming::kSourceFlagRelay, 0u}});
+  ASSERT_EQ(written.sources.size(), 2u);
+  EXPECT_TRUE(written.sources[0].relay());
+  EXPECT_FALSE(written.sources[1].relay());
+
+  const std::string json = DescribeToJson(written);
+  EXPECT_NE(json.find("\"relay\": true"), std::string::npos);
+
+  Description read;
+  std::string error;
+  ASSERT_TRUE(DescribeReader::Parse(json, read, error)) << error;
+  ExpectSameDescription(written, read);
+  EXPECT_TRUE(read.sources[0].relay());
+  EXPECT_FALSE(read.sources[1].relay());
+}
+
 }  // namespace
 }  // namespace talos::introspect

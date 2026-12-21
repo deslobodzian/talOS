@@ -1,0 +1,36 @@
+namespace rtms_udp;
+
+// Health/status telemetry and alerts for the RTMS-over-UDP bridge
+// (role "status", published at 50 Hz on /rtms_udp/status).
+// Fixed-layout struct (168 B, align 8) with zero implicit padding.
+struct RtmsUdpStatus {
+  frames_sent_count:uint64;
+  frames_received_count:uint64;
+  messages_exported_count:uint64;
+  messages_imported_count:uint64;
+  decode_errors_count:uint64;
+  schema_mismatch_drops_count:uint64;
+  clock_unsynced_drops_count:uint64;
+  reassembly_drops_count:uint64;
+  reassembly_evictions_count:uint64;
+  duplicate_drops_count:uint64;
+  send_would_block_count:uint64;
+  send_errors_count:uint64;
+  rtt_rejected_count:uint64;
+  peer_boot_resets_count:uint64;
+  clock_boot_id:uint64;
+  clock_offset_us:int64;
+  clock_uncertainty_us:uint64;
+  clock_round_trip_us:uint64;
+  local_boot_id:uint64;
+  exported_topic_count:uint32;
+  imported_topic_count:uint32;
+  clock_synced:bool;
+  peer_alive:bool;
+  alert_error_clock_unsynced:bool;
+  alert_warning_peer_offline:bool;
+  alert_warning_schema_mismatch:bool;
+  alert_warning_send_backpressure:bool;
+  alert_warning_peer_restarted:bool;
+  reserved_flag_mask:ubyte;
+}

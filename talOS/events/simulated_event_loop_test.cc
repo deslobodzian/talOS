@@ -1286,5 +1286,44 @@ TEST(SimulatedEventLoop,
   EXPECT_EQ(loop.source_counters()[quiet_id].max_latency_ns.load(), 0);
 }
 
+// REQ-CONTRACT-03, REQ-RT-06: SimulatedEventLoop::send_at preserves
+// caller-supplied publish_time.
+TEST(SimulatedEventLoop, SendAtPreservesCustomPublishTime) {
+  SimulationEnvironment environment;
+  SimulatedEventLoop<>::Options options;
+  options.delivery = Delivery::ON_PUBLISH;
+  SimulatedEventLoop<> loop{environment, options};
+
+  const std::uint16_t sender_id = SendSensor(loop, "/send_at/topic");
+  std::vector<Context> received;
+  auto on_message = [&](const Context& context, std::span<const std::byte>) {
+    received.push_back(context);
+  };
+  const std::uint16_t watcher_id =
+      WatchSensor(loop, "/send_at/topic", make_thunk(&on_message));
+  loop.set_prompt(watcher_id);
+
+  const MonotonicTime origin{};
+  const MonotonicTime custom_publish = origin + 3ms;
+  auto on_timer = [&](const Context&) {
+    const Sensor msg{42, 1.0F, 2.0F};
+    EXPECT_TRUE(loop.send_at(sender_id,
+                             std::as_bytes(std::span{&msg, std::size_t{1}}),
+                             custom_publish));
+  };
+  const std::uint16_t timer_id =
+      loop.register_timer("send_at_timer", make_thunk(&on_timer));
+  loop.arm_timer(timer_id, origin + 10ms, Duration::zero());
+
+  loop.run_until(origin + 20ms);
+
+  ASSERT_EQ(received.size(), 1u);
+  EXPECT_EQ(received[0].publish_time, custom_publish);
+  EXPECT_EQ(received[0].now, origin + 10ms);
+  EXPECT_EQ(loop.source_counters()[sender_id].events.load(), 1u);
+  EXPECT_EQ(loop.source_counters()[sender_id].last_now_ns.load(),
+            (origin + 10ms).nanos());
+}
+
 }  // namespace
 }  // namespace talos::event

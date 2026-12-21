@@ -105,6 +105,8 @@ class RealtimeEventLoopCore : public EventLoopCore {
   void on_register(const Registration& registration);
   void on_exit_requested();
   SendOutcome send_impl(std::uint16_t id, std::span<const std::byte> bytes);
+  SendOutcome send_at_impl(std::uint16_t id, std::span<const std::byte> bytes,
+                           std::int64_t publish_time_ns);
 
  private:
   static constexpr std::uint32_t kMaxStalledArms =

@@ -76,6 +76,7 @@ constexpr FlagField kFlagFields[] = {
     {"operator_arming", naming::kSourceFlagOperatorArming, false},
     {"internal_driver_station", naming::kSourceFlagInternalDriverStation,
      false},
+    {"relay", naming::kSourceFlagRelay, false},
     {"latest_only", naming::kSourceFlagLatestOnly, false},
 };
 

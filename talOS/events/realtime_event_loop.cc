@@ -351,13 +351,22 @@ void RealtimeEventLoopCore::on_exit_requested() { poller_.wake(); }
 
 EventLoopCore::SendOutcome RealtimeEventLoopCore::send_impl(
     std::uint16_t id, std::span<const std::byte> bytes) {
+  return send_at_impl(id, bytes, current_time().nanos());
+}
+
+EventLoopCore::SendOutcome RealtimeEventLoopCore::send_at_impl(
+    std::uint16_t id, std::span<const std::byte> bytes,
+    std::int64_t publish_time_ns) {
+  if (id >= transports_.size()) {
+    return SendOutcome{SendStatus::FAILED, 0};
+  }
   std::optional<RTMSQueue>& slot = transports_[id].queue;
   if (!slot) {
     return SendOutcome{SendStatus::FAILED, 0};
   }
   RTMSQueue& queue = *slot;
 
-  const WriteStatus status = queue.write(bytes, current_time().nanos());
+  const WriteStatus status = queue.write(bytes, publish_time_ns);
 
   switch (status.result) {
     case WriteResult::SUCCESS:

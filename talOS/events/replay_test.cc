@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -20,6 +21,7 @@
 #include "talOS/events/log/gap_testing.h"
 #include "talOS/events/log/log_reader.h"
 #include "talOS/events/log/log_writer.h"
+#include "talOS/events/realtime_event_loop.h"
 #include "talOS/events/replay_event_loop.h"
 #include "talOS/events/simulated_event_loop.h"
 #include "talOS/events/test_robot.h"
@@ -1255,6 +1257,189 @@ TEST(Replay, ReentrantRunAndCrossThreadTimerChangesAreRejected) {
   EXPECT_EQ(calls, 2);
   EXPECT_TRUE(arm_rejected) << "cross-thread arm_timer was not rejected";
   EXPECT_TRUE(disarm_rejected) << "cross-thread disarm_timer was not rejected";
+
+  std::remove(path.c_str());
+}
+
+// REQ-CONTRACT-03, REQ-RT-06: send_at inside dispatch records and replays
+// caller-supplied publish_time deterministically.
+TEST(Replay, SendAtInsideDispatchReplaysDeterministically) {
+  const std::string path = temp_path("send_at_sim");
+  const MonotonicTime custom_publish = MonotonicTime::from_nanos(3'000'000);
+  {
+    SimulationEnvironment environment;
+    SimulatedEventLoop<log::LogWriter> loop{
+        environment, log::LogWriter{path, "send_at_sim"}};
+    loop.set_delivery(Delivery::ON_PUBLISH);
+
+    const std::uint16_t sender_id = loop.register_sender(
+        "/replay/send_at", sizeof(EventsTest::SensorMessage),
+        alignof(EventsTest::SensorMessage),
+        talos::schema::Of<EventsTest::SensorMessage>());
+    std::vector<MonotonicTime> seen_publish_times;
+    auto on_msg = [&](const Context& context, std::span<const std::byte>) {
+      seen_publish_times.push_back(context.publish_time);
+    };
+    const std::uint16_t watcher_id = loop.register_watcher(
+        "/replay/send_at", sizeof(EventsTest::SensorMessage),
+        alignof(EventsTest::SensorMessage),
+        talos::schema::Of<EventsTest::SensorMessage>(), make_thunk(&on_msg));
+    loop.set_prompt(watcher_id);
+
+    auto on_timer = [&](const Context&) {
+      const EventsTest::SensorMessage msg{7, 1.0F, 2.0F};
+      EXPECT_TRUE(loop.send_at(sender_id,
+                               std::as_bytes(std::span{&msg, std::size_t{1}}),
+                               custom_publish));
+    };
+    const std::uint16_t timer_id =
+        loop.register_timer("send_at_tick", make_thunk(&on_timer));
+    loop.arm_timer(timer_id, MonotonicTime::from_nanos(10'000'000),
+                   Duration::zero());
+    loop.run_for(15ms);
+    loop.finish();
+    ASSERT_FALSE(loop.recorder().failed()) << loop.recorder().error();
+    ASSERT_EQ(seen_publish_times.size(), 1u);
+    EXPECT_EQ(seen_publish_times[0], custom_publish);
+  }
+
+  log::LogReader reader{path};
+  ReplayEventLoop<> replay{reader};
+  replay.register_sender("/replay/send_at", sizeof(EventsTest::SensorMessage),
+                         alignof(EventsTest::SensorMessage),
+                         talos::schema::Of<EventsTest::SensorMessage>());
+  std::vector<MonotonicTime> replayed_publish_times;
+  auto on_msg = [&](const Context& context, std::span<const std::byte>) {
+    replayed_publish_times.push_back(context.publish_time);
+  };
+  replay.register_watcher("/replay/send_at", sizeof(EventsTest::SensorMessage),
+                          alignof(EventsTest::SensorMessage),
+                          talos::schema::Of<EventsTest::SensorMessage>(),
+                          make_thunk(&on_msg));
+  auto on_timer = [&](const Context&) {
+    const EventsTest::SensorMessage msg{7, 1.0F, 2.0F};
+    EXPECT_TRUE(replay.send_at(
+        0, std::as_bytes(std::span{&msg, std::size_t{1}}), custom_publish));
+  };
+  replay.register_timer("send_at_tick", make_thunk(&on_timer));
+  replay.arm_timer(2, MonotonicTime::from_nanos(10'000'000), Duration::zero());
+  replay.run();
+  EXPECT_FALSE(replay.diverged());
+  EXPECT_TRUE(replay.reached_exit());
+  ASSERT_EQ(replayed_publish_times.size(), 1u);
+  EXPECT_EQ(replayed_publish_times[0], custom_publish);
+
+  std::remove(path.c_str());
+}
+
+// REQ-RT-06: watch_fd send_at outside dispatch updates counters without
+// emitting corrupt EventKind::SEND records into replay logs.
+TEST(Replay, WatchFdSendAtSkipsSendRecordAndReplaysCleanly) {
+  static std::int64_t g_fake_now_ns = 1'000'000;
+  g_fake_now_ns = 1'000'000;
+  const std::string topic = "/replay_watch_fd_send_at";
+  const std::string path = temp_path("watch_fd_send_at");
+  ::shm_unlink(topic.c_str());
+
+  int fds[2]{-1, -1};
+  ASSERT_EQ(::pipe(fds), 0);
+  const char wake_byte = 1;
+  ASSERT_EQ(::write(fds[1], &wake_byte, 1), 1);
+
+  constexpr std::int64_t kCustomPublishNs = 420'000;
+  {
+    RealtimeEventLoop<log::LogWriter>::Options options;
+    options.delivery = Delivery::BEFORE_TIMERS;
+    options.now = [] { return MonotonicTime::from_nanos(g_fake_now_ns); };
+    RealtimeEventLoop<log::LogWriter> loop{
+        log::LogWriter{path, "watch_fd_send_at"}, options};
+
+    const std::uint16_t sender_id =
+        loop.register_sender(topic, sizeof(EventsTest::SensorMessage),
+                             alignof(EventsTest::SensorMessage),
+                             talos::schema::Of<EventsTest::SensorMessage>());
+    std::vector<MonotonicTime> received_publish_times;
+    auto on_msg = [&](const Context& context, std::span<const std::byte>) {
+      received_publish_times.push_back(context.publish_time);
+    };
+    const std::uint16_t watcher_id = loop.register_watcher(
+        topic, sizeof(EventsTest::SensorMessage),
+        alignof(EventsTest::SensorMessage),
+        talos::schema::Of<EventsTest::SensorMessage>(), make_thunk(&on_msg));
+    auto on_timer = [&](const Context&) {
+      g_fake_now_ns = 3'000'000;
+      loop.exit();
+    };
+    const std::uint16_t timer_id =
+        loop.register_timer("tick", make_thunk(&on_timer));
+    loop.arm_timer(timer_id, MonotonicTime::from_nanos(2'000'000),
+                   Duration::zero());
+
+    loop.watch_fd(fds[0], [&] {
+      char buf = 0;
+      if (::read(fds[0], &buf, 1) == 1) {
+        const EventsTest::SensorMessage msg{99, 3.0F, 4.0F};
+        EXPECT_TRUE(loop.send_at(sender_id,
+                                 std::as_bytes(std::span{&msg, std::size_t{1}}),
+                                 MonotonicTime::from_nanos(kCustomPublishNs)));
+        g_fake_now_ns = 2'000'000;
+      }
+    });
+
+    loop.run_until(MonotonicTime::from_nanos(5'000'000));
+
+    EXPECT_EQ(loop.source_counters()[sender_id].events.load(), 1u);
+    EXPECT_EQ(loop.source_counters()[sender_id].sequence.load(), 0u);
+    EXPECT_EQ(loop.source_counters()[sender_id].last_now_ns.load(), 1'000'000);
+    ASSERT_EQ(received_publish_times.size(), 1u);
+    EXPECT_EQ(received_publish_times[0].nanos(), kCustomPublishNs);
+    (void)watcher_id;
+  }
+
+  ::close(fds[0]);
+  ::close(fds[1]);
+  ::shm_unlink(topic.c_str());
+
+  // Log must contain zero SEND records and zero dispatch_index == 0 records.
+  {
+    log::LogReader reader{path};
+    log::LogReader::Record record;
+    std::size_t message_records = 0;
+    while (reader.next(record)) {
+      EXPECT_NE(static_cast<EventKind>(record.header.kind), EventKind::SEND);
+      EXPECT_GT(record.header.dispatch_index, 0u);
+      if (static_cast<EventKind>(record.header.kind) == EventKind::MESSAGE) {
+        ++message_records;
+        EXPECT_EQ(record.header.publish_time_ns, kCustomPublishNs);
+      }
+    }
+    EXPECT_EQ(message_records, 1u);
+  }
+
+  // Downstream message replays cleanly with ReplayEventLoop.
+  {
+    log::LogReader reader{path};
+    ReplayEventLoop<> replay{reader};
+    replay.register_sender(topic, sizeof(EventsTest::SensorMessage),
+                           alignof(EventsTest::SensorMessage),
+                           talos::schema::Of<EventsTest::SensorMessage>());
+    std::vector<MonotonicTime> replayed_publish_times;
+    auto on_msg = [&](const Context& context, std::span<const std::byte>) {
+      replayed_publish_times.push_back(context.publish_time);
+    };
+    replay.register_watcher(topic, sizeof(EventsTest::SensorMessage),
+                            alignof(EventsTest::SensorMessage),
+                            talos::schema::Of<EventsTest::SensorMessage>(),
+                            make_thunk(&on_msg));
+    auto on_replay_timer = [&](const Context&) { replay.exit(); };
+    replay.register_timer("tick", make_thunk(&on_replay_timer));
+    replay.arm_timer(2, MonotonicTime::from_nanos(2'000'000), Duration::zero());
+    replay.run();
+    EXPECT_FALSE(replay.diverged());
+    EXPECT_TRUE(replay.reached_exit());
+    ASSERT_EQ(replayed_publish_times.size(), 1u);
+    EXPECT_EQ(replayed_publish_times[0].nanos(), kCustomPublishNs);
+  }
 
   std::remove(path.c_str());
 }

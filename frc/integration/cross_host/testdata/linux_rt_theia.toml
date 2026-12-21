@@ -1,0 +1,182 @@
+# Linux real-time control host configuration for live Theia cross-host
+# RTMS-over-UDP integration (10.0.0.165:5810 <-> 10.0.0.37:5811).
+#
+# sim_gateway (--physics) places the simulated robot at (2.0, 4.0, 0.0) facing
+# +X toward AprilTags #1-#3 (x=6.0) in theia's test_field_layout.json, while
+# pose_estimator starts intentionally offset at (1.85, 3.85, 0.08) so live Theia
+# detections arriving over LAN UDP measurably converge Linux's Se2Ekf to truth.
+
+[robot]
+name = "cross_host_linux_rt_theia"
+period_us = 5000
+command_timeout_us = 100000
+status_hz = 200.0
+commissioned = false
+simulation_only = true
+controller_address = "127.0.0.1"
+controller_port = 5820
+local_port = 5821
+sim_gateway = "//talOS/simulation:sim_gateway"
+
+[robot.targets]
+teleop = ["teleop"]
+autonomous = ["auto"]
+test = []
+
+[field]
+length_m = 16.0
+width_m = 8.0
+
+[simulation]
+wheel_radius_m = 0.0508
+swerve_modules = [
+  { drive = "back_left_drive", steer = "back_left_steer", x_m = -0.3, y_m = 0.3 },
+  { drive = "back_right_drive", steer = "back_right_steer", x_m = -0.3, y_m = -0.3 },
+  { drive = "front_left_drive", steer = "front_left_steer", x_m = 0.3, y_m = 0.3 },
+  { drive = "front_right_drive", steer = "front_right_steer", x_m = 0.3, y_m = -0.3 },
+]
+
+[simulation.start_pose]
+x_m = 2.0
+y_m = 4.0
+yaw_rad = 0.0
+
+[subsystems.drivetrain]
+node = "//frc/integration/cross_host:drivetrain"
+period_us = 5000
+max_linear_accel_mps2 = 8.0
+max_angular_accel_radps2 = 18.0
+
+[subsystems.drivetrain.motors.back_left_drive]
+type = "TalonFX"
+bus = "test"
+can_id = 1
+max_velocity_rps = 14.5
+
+[subsystems.drivetrain.motors.back_left_steer]
+type = "TalonFX"
+bus = "test"
+can_id = 2
+feedback = "RemoteCANcoder"
+feedback_sensor = "back_left_encoder"
+continuous_wrap = true
+position_frame = "absolute"
+max_velocity_rps = 100.0
+
+[subsystems.drivetrain.sensors.back_left_encoder]
+type = "CANcoder"
+bus = "test"
+can_id = 21
+
+[subsystems.drivetrain.motors.back_right_drive]
+type = "TalonFX"
+bus = "test"
+can_id = 3
+max_velocity_rps = 14.5
+
+[subsystems.drivetrain.motors.back_right_steer]
+type = "TalonFX"
+bus = "test"
+can_id = 4
+feedback = "RemoteCANcoder"
+feedback_sensor = "back_right_encoder"
+continuous_wrap = true
+position_frame = "absolute"
+max_velocity_rps = 100.0
+
+[subsystems.drivetrain.sensors.back_right_encoder]
+type = "CANcoder"
+bus = "test"
+can_id = 22
+
+[subsystems.drivetrain.motors.front_left_drive]
+type = "TalonFX"
+bus = "test"
+can_id = 5
+max_velocity_rps = 14.5
+
+[subsystems.drivetrain.motors.front_left_steer]
+type = "TalonFX"
+bus = "test"
+can_id = 6
+feedback = "RemoteCANcoder"
+feedback_sensor = "front_left_encoder"
+continuous_wrap = true
+position_frame = "absolute"
+max_velocity_rps = 100.0
+
+[subsystems.drivetrain.sensors.front_left_encoder]
+type = "CANcoder"
+bus = "test"
+can_id = 23
+
+[subsystems.drivetrain.motors.front_right_drive]
+type = "TalonFX"
+bus = "test"
+can_id = 7
+max_velocity_rps = 14.5
+
+[subsystems.drivetrain.motors.front_right_steer]
+type = "TalonFX"
+bus = "test"
+can_id = 8
+feedback = "RemoteCANcoder"
+feedback_sensor = "front_right_encoder"
+continuous_wrap = true
+position_frame = "absolute"
+max_velocity_rps = 100.0
+
+[subsystems.drivetrain.sensors.front_right_encoder]
+type = "CANcoder"
+bus = "test"
+can_id = 24
+
+[subsystems.drivetrain.sensors.drivetrain_imu]
+type = "Pigeon2"
+bus = "test"
+can_id = 30
+
+[subsystems.drivetrain.geometry]
+wheel_radius_m = 0.0508
+modules = [
+  { name = "back_left", x_m = -0.3, y_m = 0.3, drive = "back_left_drive", steer = "back_left_steer", encoder = "back_left_encoder" },
+  { name = "back_right", x_m = -0.3, y_m = -0.3, drive = "back_right_drive", steer = "back_right_steer", encoder = "back_right_encoder" },
+  { name = "front_left", x_m = 0.3, y_m = 0.3, drive = "front_left_drive", steer = "front_left_steer", encoder = "front_left_encoder" },
+  { name = "front_right", x_m = 0.3, y_m = -0.3, drive = "front_right_drive", steer = "front_right_steer", encoder = "front_right_encoder" },
+]
+
+[subsystems.pose_estimator]
+node = "//frc/integration/cross_host:pose_estimator"
+period_us = 20000
+backend = "ekf"
+cameras = ["/vision/state/front_left", "/vision/state/front_right"]
+initial_x_m = 1.85
+initial_y_m = 3.85
+initial_yaw_rad = 0.08
+observation_future_tolerance_us = 50000.0
+
+[subsystems.ego_pose3d]
+node = "//frc/integration/cross_host:ego_pose3d"
+period_us = 20000
+pose_timeout_us = 100000
+attitude_timeout_us = 100000
+altitude_timeout_us = 200000
+max_attitude_rate_radps = 25.0
+
+[subsystems.world_observer]
+node = "//frc/integration/cross_host:world_observer"
+critical = false
+period_us = 20000
+
+[subsystems.rtms_udp]
+node = "//talOS/rtms_udp:rtms_udp_node"
+critical = false
+period_us = 20000
+bind_address = "0.0.0.0"
+bind_port = 5810
+peer_address = "10.0.0.37"
+peer_port = 5811
+export_topics = ["/sim/state", "/ego_pose3d/state"]
+import_topics = ["/vision/state/front_left", "/vision/state/front_right", "/world/state"]
+sync_stale_timeout_us = 200000
+max_rtt_us = 50000
