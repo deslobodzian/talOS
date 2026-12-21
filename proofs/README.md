@@ -33,6 +33,7 @@ Every theorem module cites requirement IDs defined in
 |---|---|---|---|---|
 | `TalosProofs/ProtocolFrame.lean` | Flight + diff | [talOS/protocol/frame.cc](../talOS/protocol/frame.cc) | `REQ-OPS-51`, `REQ-SAFE-07` | MTU bound (`<= 1472` B), encode/decode round-trip, fail-closed rejection on short/bad magic/version/header/oversized/truncated frames |
 | `TalosProofs/GatewayHealth.lean` | Flight + diff | [talOS/hardware/gateway_health.cc](../talOS/hardware/gateway_health.cc) | `REQ-OPS-51`, `REQ-SAFE-07`, `REQ-OPS-20` | Fits in UDP frame (`40 + 60 <= 1472`), exact round-trip for known flags, rejects wrong size or unknown flag bits |
+| `TalosProofs/RtmsUdpFrame.lean` | Flight + diff | [talOS/rtms_udp/wire.cc](../talOS/rtms_udp/wire.cc) | `REQ-CONTRACT-03`, `REQ-SAFE-07`, `REQ-SAFE-27`, `REQ-RT-06` | Single-MTU (`<= 1472` B) `"TALOSNET"` chunked framing disjoint from `"TALOSRIO"`, exact header/clock/data round-trip, fail-closed rejection on short/oversized/bad-magic/bad-version/malformed-clock frames |
 | `TalosProofs/VoltageSafety.lean` | Flight | [PhoenixBackendIo.cpp](../controller_processor/rio/src/main/cpp/PhoenixBackendIo.cpp) | `REQ-SAFE-07`, `REQ-SAFE-09` | Invalid, non-finite, or `<= 1.0 V` battery fails closed to 0 duty; capped duty stays in `[-1, 1]` with no division by zero |
 | `TalosProofs/Safety/TrustGate.lean` | Breeze | [talOS/hardware/gateway.cc](../talOS/hardware/gateway.cc), [talOS/bridge/command_merge.cc](../talOS/bridge/command_merge.cc) | `REQ-SAFE-02`, `REQ-SAFE-07`, `REQ-RT-20` | Any failed enable/commissioning/identity/timeout/ownership gate outputs strictly neutral; single-owner zero delay and bounded coalescing latency |
 | `TalosProofs/Safety/FieldOrientedArming.lean` | Breeze | [frc/driver/field_oriented.h](../frc/driver/field_oriented.h), [talOS/teleop/deadband.h](../talOS/teleop/deadband.h) | `REQ-SAFE-02`, `REQ-SAFE-13`, `REQ-SAFE-14` | Non-neutral stick while disarmed outputs zero velocity; returning inside deadband arms in one step; pose lockout alerts and zeros heading hold |
@@ -83,6 +84,7 @@ whenever modifying:
 
 - Hardware UDP framing or gateway health codecs (`talOS/protocol/**`,
   `talOS/hardware/gateway_health.*`)
+- RTMS-over-UDP wire framing (`talOS/rtms_udp/wire.*`)
 - Battery-voltage duty capping (`controller_processor/rio/src/main/cpp/PhoenixBackendIo.cpp`)
 - Gateway/bridge trust gates or command coalescing (`talOS/hardware/gateway*`,
   `talOS/bridge/command_merge*`)

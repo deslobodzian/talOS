@@ -10,6 +10,7 @@ on:
     paths:
       - 'proofs/**'
       - 'talOS/protocol/**'
+      - 'talOS/rtms_udp/wire*'
       - 'talOS/hardware/gateway*'
       - 'talOS/bridge/command_merge*'
       - 'talOS/rtms/rtms.cc'
@@ -21,6 +22,7 @@ on:
     paths:
       - 'proofs/**'
       - 'talOS/protocol/**'
+      - 'talOS/rtms_udp/wire*'
       - 'talOS/hardware/gateway*'
       - 'talOS/bridge/command_merge*'
       - 'talOS/rtms/rtms.cc'

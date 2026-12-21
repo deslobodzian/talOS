@@ -4,6 +4,7 @@
 -- verification suite in one command.
 import TalosProofs.ProtocolFrame
 import TalosProofs.GatewayHealth
+import TalosProofs.RtmsUdpFrame
 import TalosProofs.VoltageSafety
 import TalosProofs.Safety.TrustGate
 import TalosProofs.Safety.FieldOrientedArming

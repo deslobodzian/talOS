@@ -19,10 +19,12 @@ Stdin line protocol (whitespace-delimited tokens; `-` denotes an empty byte buff
 
 import TalosProofs.ProtocolFrame
 import TalosProofs.GatewayHealth
+import TalosProofs.RtmsUdpFrame
 import TalosProofs.VoltageSafety
 
 open TalosProofs.ProtocolFrame
 open TalosProofs.GatewayHealth
+open TalosProofs.RtmsUdpFrame
 open TalosProofs.VoltageSafety
 
 namespace DiffOracle
@@ -65,6 +67,10 @@ private def hexToBytes (s : String) : Option ByteArray :=
           | _, _ => none
         | _, _ => none
       go chars (Array.mkEmpty (chars.length / 2))
+
+private def parseU8 (s : String) : Option UInt8 := do
+  let n ← s.toNat?
+  if n < UInt8.size then some (UInt8.ofNat n) else none
 
 private def parseU16 (s : String) : Option UInt16 := do
   let n ← s.toNat?
@@ -148,6 +154,51 @@ private def handleCommand (tokens : List String) : String :=
       let bat : BatterySample := { valid := batValid, isFinite := batFin, voltageMv := batMv }
       s!"OK {voltageDutyCap maxV bat}"
     | _, _, _, _, _ => "PARSE_ERROR"
+  | ["DECODE_RTMS_DATAGRAM", hexStr] =>
+    match hexToBytes hexStr with
+    | none => "PARSE_ERROR"
+    | some bytes =>
+      match decodeRtmsDatagram bytes with
+      | none => "ERR"
+      | some d =>
+        let h := d.header
+        s!"OK type={h.frameType} flags={h.flags} boot_id={h.bootId} topic_hash={h.topicHash} schema_hash={h.schemaHash} msg_seq={h.msgSeq} chunk_index={h.chunkIndex} chunk_count={h.chunkCount} total_bytes={h.totalBytes} publish_time_us={h.publishTimeUs} payload={bytesToHex d.payload}"
+  | ["ENCODE_RTMS_DATAGRAM", ftStr, flStr, bootStr, topicStr, schemaStr, seqStr, ciStr, ccStr, tbStr, tsStr, payloadHex] =>
+    match parseU8 ftStr, parseU8 flStr, parseU32 bootStr, parseU64 topicStr,
+          parseU64 schemaStr, parseU32 seqStr, parseU8 ciStr, parseU8 ccStr,
+          parseU16 tbStr, parseU64 tsStr, hexToBytes payloadHex with
+    | some ft, some fl, some b, some th, some sh, some sq, some ci, some cc, some tb, some ts, some payload =>
+      let h : WireHeader := {
+        frameType := ft
+        flags := fl
+        bootId := b
+        topicHash := th
+        schemaHash := sh
+        msgSeq := sq
+        chunkIndex := ci
+        chunkCount := cc
+        totalBytes := tb
+        publishTimeUs := ts
+      }
+      match encodeRtmsDatagram h payload with
+      | none => "ERR"
+      | some encoded => s!"OK {encoded.size} {bytesToHex encoded}"
+    | _, _, _, _, _, _, _, _, _, _, _ => "PARSE_ERROR"
+  | ["DECODE_RTMS_CLOCK", ftStr, hexStr] =>
+    match parseU8 ftStr, hexToBytes hexStr with
+    | some ft, some bytes =>
+      match decodeClockExchange ft bytes with
+      | none => "ERR"
+      | some p => s!"OK t1={p.t1Us} t2={p.t2Us} t3={p.t3Us}"
+    | _, _ => "PARSE_ERROR"
+  | ["ENCODE_RTMS_CLOCK", ftStr, t1Str, t2Str, t3Str] =>
+    match parseU8 ftStr, parseU64 t1Str, parseU64 t2Str, parseU64 t3Str with
+    | some ft, some t1, some t2, some t3 =>
+      let p : ClockExchangePayload := { t1Us := t1, t2Us := t2, t3Us := t3 }
+      match encodeClockExchange ft p with
+      | none => "ERR"
+      | some encoded => s!"OK {encoded.size} {bytesToHex encoded}"
+    | _, _, _, _ => "PARSE_ERROR"
   | _ => "PARSE_ERROR"
 
 private def splitWhitespace (line : String) : List String :=
