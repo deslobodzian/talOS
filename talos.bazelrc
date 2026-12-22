@@ -114,3 +114,10 @@ test:no_e2e --test_tag_filters=-e2e
 # the default -O3 build (alternating discards and rebuilds the analysis cache).
 build:dev --cxxopt=-O1
 test:dev --config=fast
+
+# Hermetic cross-compilation to WPILib SystemCore (aarch64 Linux, GCC 14.3.0).
+# Fetches the matching wpilibsuite/opensdk host tarball on demand (no manual
+# WPILib installation required) on Linux x86_64, Linux arm64, and macOS arm64.
+build:systemcore --platforms=@talos//talOS/build/toolchains/systemcore:linux_aarch64_systemcore
+build:systemcore --dynamic_mode=off
+build:systemcore --cxxopt=-std=c++23 --cxxopt=-O3

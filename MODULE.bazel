@@ -200,3 +200,19 @@ geometry_http_archive(
     strip_prefix = "eigen-3.4.0",
     urls = ["https://gitlab.com/libeigen/eigen/-/archive/3.4.0/eigen-3.4.0.tar.gz"],
 )
+
+# Hermetic WPILib OpenSDK SystemCore (aarch64 Linux) cross-compilation
+# toolchains. Each host archive is fetched lazily only when --config=systemcore
+# selects the SystemCore target platform.
+systemcore_toolchains = use_extension(
+    "//talOS/build/toolchains/systemcore:extension.bzl",
+    "systemcore_toolchain_ext",
+)
+use_repo(
+    systemcore_toolchains,
+    "systemcore_toolchain_linux_aarch64",
+    "systemcore_toolchain_linux_x86_64",
+    "systemcore_toolchain_macos_arm64",
+)
+
+register_toolchains("//talOS/build/toolchains/systemcore:all")

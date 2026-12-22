@@ -385,6 +385,45 @@
   },
   "selectedYankedVersions": {},
   "moduleExtensions": {
+    "//talOS/build/toolchains/systemcore:extension.bzl%systemcore_toolchain_ext": {
+      "general": {
+        "bzlTransitiveDigest": "GXkfTLYXWwhnmPHhxwrIYg7Cn0tIVmJg4IJbrPmwr1g=",
+        "usagesDigest": "0iKY4Px+jK0+/PsJgcwPfRiH2TOG0rt7g5zcWeIGFsA=",
+        "recordedFileInputs": {},
+        "recordedDirentsInputs": {},
+        "envVariables": {},
+        "generatedRepoSpecs": {
+          "systemcore_toolchain_linux_x86_64": {
+            "repoRuleId": "@@//talOS/build/toolchains/systemcore:extension.bzl%_systemcore_toolchain_repo",
+            "attributes": {
+              "host_name": "linux_x86_64",
+              "host_system_name": "x86_64-unknown-linux-gnu",
+              "sha256": "75779e7c566a8244286022012a7e327aea1137f6f39e09ba91a33e52fe6b0f6b",
+              "url": "https://github.com/wpilibsuite/opensdk/releases/download/v2027-6/arm64-systemcore-2027-x86_64-linux-gnu-Toolchain-14.3.0.tgz"
+            }
+          },
+          "systemcore_toolchain_linux_aarch64": {
+            "repoRuleId": "@@//talOS/build/toolchains/systemcore:extension.bzl%_systemcore_toolchain_repo",
+            "attributes": {
+              "host_name": "linux_aarch64",
+              "host_system_name": "aarch64-unknown-linux-gnu",
+              "sha256": "4053d5e3f8fcbbad9b832fcfa22551d125969b0e398ad1d5f8fa19853722af4b",
+              "url": "https://github.com/wpilibsuite/opensdk/releases/download/v2027-6/arm64-systemcore-2027-aarch64-trixie-linux-gnu-Toolchain-14.3.0.tgz"
+            }
+          },
+          "systemcore_toolchain_macos_arm64": {
+            "repoRuleId": "@@//talOS/build/toolchains/systemcore:extension.bzl%_systemcore_toolchain_repo",
+            "attributes": {
+              "host_name": "macos_arm64",
+              "host_system_name": "arm64-apple-darwin",
+              "sha256": "ab97924c35d9df4be1d6a88e735b2d9ec63469d5b2d06122702d67684577edcf",
+              "url": "https://github.com/wpilibsuite/opensdk/releases/download/v2027-6/arm64-systemcore-2027-arm64-apple-darwin-Toolchain-14.3.0.tgz"
+            }
+          }
+        },
+        "recordedRepoMappingEntries": []
+      }
+    },
     "//third_party:mujoco.bzl%mujoco_ext": {
       "general": {
         "bzlTransitiveDigest": "CjOJjNEKPH6m4uVvKuPDORo7H3Zl6sm2k3nfnVt8/gg=",
