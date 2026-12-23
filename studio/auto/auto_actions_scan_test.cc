@@ -516,6 +516,57 @@ TEST(AutoActionManifestEndToEndTest,
   ASSERT_EQ(dual_motion["errors"].size(), 1U);
   EXPECT_EQ(dual_motion["errors"][0]["subsystem"], "drivetrain");
 
+  // PostRoutineSave must enforce the exact same compound conflict rules and
+  // leave autonomous.toml untouched on disk when conflicts are present.
+  const fs::path auto_toml_path = cfg / "subsystems" / "autonomous.toml";
+  auto read_disk = [&]() {
+    std::ifstream in(auto_toml_path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  };
+  const std::string disk_before = read_disk();
+
+  struct ConflictSaveCase {
+    const char* label;
+    std::string step;
+    const char* expected_kind;
+    const char* expected_subsystem;
+  };
+  const std::vector<ConflictSaveCase> conflict_cases = {
+      {"shared_explicit", "parallel do py_declared & do manifest_py_act",
+       "requirement_conflict", "superstructure"},
+      {"cross_lang_implicit", "deadline do toml_intake & start py_intake_spin",
+       "requirement_conflict", "intake"},
+      {"duplicate_action", "race do py_intake_spin & do py_intake_spin",
+       "duplicate_action", ""},
+      {"motion_drivetrain", "parallel mpcc leg_a & do drive_align",
+       "requirement_conflict", "drivetrain"},
+      {"dual_motion", "parallel mpcc leg_a & drive_to score_pose",
+       "requirement_conflict", "drivetrain"},
+  };
+  for (const ConflictSaveCase& c : conflict_cases) {
+    SCOPED_TRACE(c.label);
+    const Response r = api.PostRoutineSave(
+        json{{"name", "main_auto"}, {"steps", {c.step}}}.dump());
+    EXPECT_EQ(r.status, 400) << r.body;
+    const json body = json::parse(r.body);
+    EXPECT_FALSE(body["ok"].get<bool>());
+    EXPECT_EQ(body["code"], "invalid_step");
+    ASSERT_FALSE(body["errors"].empty());
+    EXPECT_EQ(body["errors"][0]["kind"], c.expected_kind);
+    if (c.expected_subsystem[0] != '\0') {
+      EXPECT_EQ(body["errors"][0]["subsystem"], c.expected_subsystem);
+    }
+  }
+  EXPECT_EQ(read_disk(), disk_before);
+
+  // Disjoint compound steps still save cleanly with HTTP 200.
+  const Response ok_save = api.PostRoutineSave(json{
+      {"name", "main_auto"},
+      {"steps", {"parallel mpcc leg_a & do py_intake_spin & do py_short_kind"}}}
+                                                   .dump());
+  EXPECT_EQ(ok_save.status, 200) << ok_save.body;
+  EXPECT_TRUE(json::parse(ok_save.body)["ok"].get<bool>());
+
   fs::remove_all(root);
 }
 

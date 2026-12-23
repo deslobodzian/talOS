@@ -1004,6 +1004,8 @@ TEST(ManipulatorTest, PreservesExternalWrenchAndLoadPulseIsTimestepInvariant) {
 
   const int root = plant->robot_root_body();
   auto* d = const_cast<mjData*>(plant->data());
+  auto* manip = dynamic_cast<ManipulatorRules*>(rules.get());
+  ASSERT_NE(manip, nullptr);
   constexpr double kExternalForceXN = 12.5;
   constexpr double kExternalTorqueZNm = -3.25;
   d->xfrc_applied[6 * root + 0] = kExternalForceXN;
@@ -1011,15 +1013,21 @@ TEST(ManipulatorTest, PreservesExternalWrenchAndLoadPulseIsTimestepInvariant) {
 
   std::vector<PlantDrive> drives(motors.size());
   ASSERT_TRUE(plant->Step(10, drives)) << plant->failure();
-  // Manipulator's hopper adds only a small inertial delta during the step and
-  // subtracts ONLY its own delta on ClearDirtyForces (never wiping external
-  // xfrc_applied). Calling Reset() invokes ClearDirtyForces, leaving the exact
-  // external wrench untouched? Wait: mj_resetData zeroes xfrc_applied, so call
-  // rules->Reset directly on a non-reset mjData to check ClearDirtyForces!
+  // Manipulator's hopper adds only its own inertial/weight delta during each
+  // step and subtracts ONLY its own delta on ClearDirtyForces (never wiping
+  // external xfrc_applied). Once the held piece is fed out, the next
+  // BeforeStep's ClearDirtyForces restores the exact external wrench.
   EXPECT_NEAR(d->xfrc_applied[6 * root + 0], kExternalForceXN, 0.5);
   EXPECT_NEAR(d->xfrc_applied[6 * root + 5], kExternalTorqueZNm, 0.1);
-  rules->Reset(*plant->model(), *d, 0);
+  drives[2].volts = 10.0;
+  for (int s = 0; s < 40 && manip->held_count(0) > 0u; ++s) {
+    ASSERT_TRUE(plant->Step(1, drives)) << plant->failure();
+  }
+  ASSERT_EQ(manip->held_count(0), 0u);
+  drives[2].volts = 0.0;
+  ASSERT_TRUE(plant->Step(1, drives)) << plant->failure();
   EXPECT_NEAR(d->xfrc_applied[6 * root + 0], kExternalForceXN, 1e-12);
+  EXPECT_NEAR(d->xfrc_applied[6 * root + 2], 0.0, 1e-12);
   EXPECT_NEAR(d->xfrc_applied[6 * root + 5], kExternalTorqueZNm, 1e-12);
 
   // Verify load-pulse resistive torque is active at t = 0.08 s after capture
@@ -1341,6 +1349,118 @@ TEST(ManipulatorTest,
                                                  std::span(&cfg, 1)));
         },
         {"align_hold", "maybe"}));
+  }
+}
+
+// REQ-DEV-37, REQ-DEV-53: multi-episode MujocoPlant::Reset(seed) leaves
+// xfrc_applied and qfrc_applied strictly zero across hopper and grasp modes
+// with zero phantom wrenches or accelerations in the subsequent episode.
+TEST(ManipulatorTest,
+     MultiEpisodeResetLeavesZeroPhantomForcesInHopperAndGrasp) {
+  auto expect_all_applied_forces_zero = [](const MujocoPlant& p) {
+    const mjModel* m = p.model();
+    const mjData* d = p.data();
+    for (int i = 0; i < 6 * m->nbody; ++i) {
+      EXPECT_DOUBLE_EQ(d->xfrc_applied[i], 0.0) << "xfrc_applied[" << i << "]";
+    }
+    for (int i = 0; i < m->nv; ++i) {
+      EXPECT_DOUBLE_EQ(d->qfrc_applied[i], 0.0) << "qfrc_applied[" << i << "]";
+    }
+  };
+
+  // 1. Hopper mode: capture piece so chassis/piece xfrc_applied and roller
+  //    load-pulse qfrc_applied are all non-zero before Reset(seed).
+  {
+    const std::vector<PlantMotor> motors = {
+        Motor("deploy", 10.0),
+        Motor("roller", 2.0),
+        Motor("feeder", 2.0),
+        Motor("flywheel", 1.0),
+    };
+    const std::string field =
+        FieldXml(PieceBodyXml("p0", 1.22, 2.00, 0.10, /*mass_kg=*/2.0), "",
+                 /*dual_carpet=*/true);
+    auto plant = Make("multi_ep_hopper", HopperRobotXml(), motors,
+                      PlantModel{.start_x_m = 2.0, .start_y_m = 2.0}, field);
+    Bind(*plant, motors);
+    SimulationManipulatorConfig cfg = MakeHopperConfig();
+    auto rules = MakeManipulatorRules(*plant->model(), plant->robot_root_body(),
+                                      std::span(&cfg, 1));
+    auto* manip = dynamic_cast<ManipulatorRules*>(rules.get());
+    ASSERT_NE(manip, nullptr);
+    plant->AddRules(*rules);
+
+    // Capture baseline 20-step neutral settling from clean start before episode
+    // 1 captures, then compare with episode 2 after Reset(seed).
+    std::vector<PlantDrive> zero_drives(motors.size());
+    ASSERT_TRUE(plant->Step(20, zero_drives)) << plant->failure();
+    ASSERT_TRUE(plant->chassis().has_value());
+    const double baseline_z_m = plant->chassis()->z_m;
+    const double baseline_vz_mps = plant->chassis()->vz_mps;
+    ASSERT_TRUE(plant->Reset(/*seed=*/1)) << plant->failure();
+
+    std::vector<PlantDrive> drives(motors.size());
+    drives[0].volts = 6.0;
+    drives[1].volts = 8.0;
+    for (int s = 0; s < 120 && manip->captures(0) == 0u; ++s) {
+      ASSERT_TRUE(plant->Step(1, drives)) << plant->failure();
+    }
+    ASSERT_EQ(manip->captures(0), 1u);
+    ASSERT_TRUE(plant->Step(4, drives)) << plant->failure();
+    const int root = plant->robot_root_body();
+    const int roller_dof = plant->model()->jnt_dofadr[mj_name2id(
+        plant->model(), mjOBJ_JOINT, "roller_joint")];
+    ASSERT_LT(At(plant->data()->xfrc_applied, 6, root)[2], -15.0);
+    ASSERT_LT(plant->data()->qfrc_applied[roller_dof], -0.1);
+
+    ASSERT_TRUE(plant->Reset(/*seed=*/7)) << plant->failure();
+    expect_all_applied_forces_zero(*plant);
+    EXPECT_EQ(manip->held_count(0), 0u);
+
+    // Stepping fresh episode with neutral drives must keep xfrc/qfrc zero and
+    // reproduce the baseline trajectory bit-for-bit (zero phantom wrenches).
+    ASSERT_TRUE(plant->Step(20, zero_drives)) << plant->failure();
+    expect_all_applied_forces_zero(*plant);
+    ASSERT_TRUE(plant->chassis().has_value());
+    EXPECT_DOUBLE_EQ(plant->chassis()->z_m, baseline_z_m);
+    EXPECT_DOUBLE_EQ(plant->chassis()->vz_mps, baseline_vz_mps);
+  }
+
+  // 2. Grasp mode: hold heavy piece so spring-damper + gravity feedforward
+  //    wrenches on piece and end-effector are non-zero before Reset(seed).
+  {
+    const std::vector<PlantMotor> motors = {
+        Motor("arm", 5.0),
+        Motor("claw", 2.0),
+        Motor("ee_roller", 2.0),
+    };
+    const std::string field =
+        FieldXml(PieceBodyXml("g0", 0.60, 0.0, 0.90, /*mass_kg=*/1.5), "",
+                 /*dual_carpet=*/true);
+    auto plant =
+        Make("multi_ep_grasp", GraspArmRobotXml(), motors, PlantModel{}, field);
+    Bind(*plant, motors);
+    SimulationManipulatorConfig cfg = MakeGraspConfig();
+    auto rules = MakeManipulatorRules(*plant->model(), plant->robot_root_body(),
+                                      std::span(&cfg, 1));
+    auto* manip = dynamic_cast<ManipulatorRules*>(rules.get());
+    ASSERT_NE(manip, nullptr);
+    plant->AddRules(*rules);
+
+    std::vector<PlantDrive> drives(motors.size());
+    drives[1].volts = 8.0;
+    drives[2].volts = 8.0;
+    for (int s = 0; s < 100 && manip->held_count(0) == 0u; ++s) {
+      ASSERT_TRUE(plant->Step(1, drives)) << plant->failure();
+    }
+    ASSERT_EQ(manip->held_count(0), 1u);
+    ASSERT_TRUE(plant->Step(5, drives)) << plant->failure();
+    const int g0_body = mj_name2id(plant->model(), mjOBJ_BODY, "g0");
+    ASSERT_GT(At(plant->data()->xfrc_applied, 6, g0_body)[2], 10.0);
+
+    ASSERT_TRUE(plant->Reset(/*seed=*/11)) << plant->failure();
+    expect_all_applied_forces_zero(*plant);
+    EXPECT_EQ(manip->held_count(0), 0u);
   }
 }
 

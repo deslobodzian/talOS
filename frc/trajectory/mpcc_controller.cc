@@ -24,6 +24,9 @@ namespace {
 constexpr double kMaxHeadingSlopeRadpm = 10.0;
 constexpr double kEndSnapEps_m = 0.02;
 constexpr double kObstacleInfluencePad_m = 0.70;
+constexpr double kProjectBackwardWindow_m = 0.5;
+constexpr double kProjectForwardWindow_m = 1.5;
+constexpr double kStopReleaseAdvance_m = 1e-3;
 
 void RequirePositive(double value, const char* name) {
   if (!(std::isfinite(value) && value > 0.0)) {
@@ -254,8 +257,19 @@ MpccOutput MpccController::step(
     last_path_id_ = path.id();
   }
 
-  // 2. Monotone local projection onto the path.
-  double s0 = path.project(mx, my, s_hint_);
+  // 2. Monotone local projection onto the path, bounded to [prev_stop_s,
+  // pre_stop_end_s] so forward search never jumps past an unvisited interior
+  // `stop = true` waypoint onto a later or self-crossing leg, nor slips back
+  // behind an already-released stop.
+  const std::span<const double> stops = path.stop_arc_lengths();
+  const double prev_stop_s = (stop_index_ > 0) ? stops[stop_index_ - 1] : 0.0;
+  const double pre_stop_end_s =
+      (stop_index_ < stops.size()) ? stops[stop_index_] : total_len;
+  const double max_backward_m =
+      std::min(kProjectBackwardWindow_m, std::max(0.0, s_hint_ - prev_stop_s));
+  const double max_forward_m = std::min(
+      kProjectForwardWindow_m, std::max(0.0, pre_stop_end_s - s_hint_));
+  double s0 = path.project(mx, my, s_hint_, max_backward_m, max_forward_m);
   const SpatialSample ref0_init = path.sample(s0);
   const double cos_t0_init = std::cos(ref0_init.tangent_rad);
   const double sin_t0_init = std::sin(ref0_init.tangent_rad);
@@ -287,11 +301,29 @@ MpccOutput MpccController::step(
   const double dist_to_end = std::hypot(mx - end_ref.x_m, my - end_ref.y_m);
   const double yaw_to_end = std::abs(WrapAngle(myaw - end_ref.heading_rad));
   const double linear_speed = std::hypot(vx_f, vy_f);
-  if (total_len - s0 <= config_.position_tolerance_m &&
+  const bool at_terminal_pose =
       dist_to_end <= config_.position_tolerance_m &&
       yaw_to_end <= config_.yaw_tolerance_rad &&
       linear_speed <= config_.end_speed_tolerance_mps &&
-      std::abs(measured_omega_radps) <= config_.end_omega_tolerance_radps) {
+      std::abs(measured_omega_radps) <= config_.end_omega_tolerance_radps;
+  // When an unvisited interior stop remains, forward projection stayed clamped
+  // to [prev_stop_s, pre_stop_end_s] so short/self-crossing loops never skip
+  // it. Only allow immediate completion past unvisited interior stops on the
+  // initial tick (before tracking any leg) when the robot starts already parked
+  // at the terminal pose clearly outside the pre-stop leg's corridor.
+  const double dist_to_pre_stop_m = std::hypot(dx0, dy0);
+  const bool started_at_terminal =
+      !has_warm_start_ && stop_index_ < stops.size() && at_terminal_pose &&
+      dist_to_pre_stop_m >
+          std::max(ref0_init.corridor_m, config_.position_tolerance_m) &&
+      total_len - path.project(mx, my, s_hint_) <= config_.position_tolerance_m;
+  if (started_at_terminal || (stop_index_ >= stops.size() && at_terminal_pose &&
+                              total_len - s0 <= config_.position_tolerance_m)) {
+    if (started_at_terminal) {
+      s0 = total_len;
+      out.progress_s_m = total_len;
+      stop_index_ = stops.size();
+    }
     s_hint_ = s0;
     has_predicted_horizon_ = false;
     out.finished = true;
@@ -301,7 +333,6 @@ MpccOutput MpccController::step(
   }
 
   // Latch interior `stop = true` waypoints until visited at low speed.
-  const std::span<const double> stops = path.stop_arc_lengths();
   bool just_released_stop = false;
   while (stop_index_ < stops.size()) {
     const double s_stop = stops[stop_index_];
@@ -312,7 +343,9 @@ MpccOutput MpccController::step(
         dist_to_stop <= kStopReleaseRadius_m &&
         linear_speed <= kStopReleaseSpeed_mps) {
       ++stop_index_;
-      s0 = std::min(total_len, s_stop + 1e-3);
+      const double next_end_s =
+          (stop_index_ < stops.size()) ? stops[stop_index_] : total_len;
+      s0 = std::min(next_end_s, s_stop + kStopReleaseAdvance_m);
       s_hint_ = s0;
       just_released_stop = true;
     } else {
@@ -762,7 +795,7 @@ MpccOutput MpccController::step(
     out.iterations = stats.iterations;
   } else {
     // Deterministic closed-form spatial contouring fallback.
-    const double rem = std::max(0.0, total_len - s0);
+    const double rem = std::max(0.0, active_end_s - s0);
     const double v_fwd = std::min(
         {v_max_0, ref0.speed_hint_mps, std::sqrt(2.0 * a_max_0 * rem)});
     const double v_lat = -config_.fallback_contour_gain * contour_err0;

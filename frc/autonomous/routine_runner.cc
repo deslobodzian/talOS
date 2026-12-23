@@ -634,6 +634,10 @@ RoutineRunner::BranchStatus RoutineRunner::StepLeaf(
       if (leaf.action_id != kInvalidActionId) {
         CancelBackgroundAction(leaf.action_id, in.now);
       } else {
+        if (leaf.stop_target_index < routine.stop_targets_.size()) {
+          CancelBackgroundBySubsystem(
+              routine.stop_targets_[leaf.stop_target_index].subsystem, in.now);
+        }
         InvokeStopSubsystem(routine, leaf.stop_target_index);
       }
       return BranchStatus::kSucceeded;

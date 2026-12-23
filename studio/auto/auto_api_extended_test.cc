@@ -4,8 +4,13 @@
 // (delete/rename/Choreo import), routine validate/save/evaluate, and security
 // boundaries (REQ-SAFE-35, REQ-DEV-13, REQ-DEV-14, REQ-DEV-15).
 
+#include <arpa/inet.h>
 #include <gtest/gtest.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -14,10 +19,12 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 
 #include "nlohmann/json.hpp"
 #include "studio/auto/auto_api.h"
 #include "studio/auto/auto_test_util.h"
+#include "studio/auto/auto_toml.h"
 #include "studio/http/loopback_test_util.h"
 #include "talOS/process/test_support.h"
 
@@ -1227,6 +1234,142 @@ TEST(AutoApiExtendedTest, DynamicAutonomousPeriodBudgetFromConfig) {
       json::parse(api.HandleRequest("POST", "/api/reload", "", "{}").body);
   EXPECT_DOUBLE_EQ(proj_bad["autonomous_period_s"].get<double>(), 15.0);
   EXPECT_FALSE(proj_bad["load_warnings"].empty());
+}
+
+// REQ-SAFE-35: abrupt peer TCP RST during /api/robot/manifest fetch and early
+// client disconnect never kill auto_builder with SIGPIPE; manifest returns a
+// graceful JSON error and the server stays alive for subsequent API calls.
+TEST(AutoApiExtendedTest, ManifestPeerResetAndClientAbortNeverKillServer) {
+  // Local loopback listener that accepts `expected_conns` connections and
+  // immediately resets each with SO_LINGER{1, 0} without reading.
+  const int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(listen_fd, 0);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  socklen_t len = sizeof(addr);
+  ASSERT_EQ(::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)),
+            0);
+  ASSERT_EQ(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &len),
+            0);
+  ASSERT_EQ(::listen(listen_fd, 8), 0);
+  const std::uint16_t rst_port = ntohs(addr.sin_port);
+  const std::string rst_target = "127.0.0.1:" + std::to_string(rst_port);
+
+  std::atomic<bool> stop_accept{false};
+  std::thread rst_thread([listen_fd, &stop_accept]() {
+    while (!stop_accept.load(std::memory_order_acquire)) {
+      const int client = ::accept(listen_fd, nullptr, nullptr);
+      if (client < 0) break;
+      const linger rst{1, 0};
+      (void)::setsockopt(client, SOL_SOCKET, SO_LINGER, &rst, sizeof(rst));
+      ::close(client);
+    }
+  });
+
+  // 1. Direct FetchRobotManifestRaw survives abrupt peer reset cleanly.
+  for (int i = 0; i < 4; ++i) {
+    const RawManifestFetch fetched = FetchRobotManifestRaw(rst_target, 1500);
+    EXPECT_FALSE(fetched.ok);
+    EXPECT_FALSE(fetched.error.empty());
+  }
+
+  // 2. Live auto_builder binary survives manifest peer resets and an aborted
+  //    client socket, returning graceful JSON error and remaining healthy.
+  const ScopedTempDir ws = MakeWorkspace();
+  const fs::path bin = ResolveTestRunfile("TALOS_AUTO_BUILDER");
+  ASSERT_FALSE(bin.empty());
+  ScopedServerProcess server;
+  ASSERT_TRUE(server.Start(
+      {.args = {bin.string(), "--robot-dir", ws.path().string(), "--port", "0"},
+       .set_env = TestRunfilesEnvVars()}))
+      << server.listening_line();
+  const std::uint16_t port = server.port();
+
+  for (int i = 0; i < 4; ++i) {
+    const HttpReply rep =
+        SendHttp(port, "GET", "/api/robot/manifest?target=" + rst_target);
+    ASSERT_EQ(rep.status, 200) << rep.body;
+    const json body = json::parse(rep.body);
+    EXPECT_FALSE(body["ok"].get<bool>());
+    EXPECT_FALSE(body["error"].get<std::string>().empty());
+  }
+
+  // Abruptly reset a client socket right after sending GET /api/project.
+  const int raw_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(raw_fd, 0);
+  sockaddr_in srv{};
+  srv.sin_family = AF_INET;
+  srv.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  srv.sin_port = htons(port);
+  ASSERT_EQ(::connect(raw_fd, reinterpret_cast<sockaddr*>(&srv), sizeof(srv)),
+            0);
+  const std::string req =
+      "GET /api/project HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+      "\r\nConnection: close\r\n\r\n";
+  (void)::send(raw_fd, req.data(), req.size(), 0);
+  const linger rst{1, 0};
+  (void)::setsockopt(raw_fd, SOL_SOCKET, SO_LINGER, &rst, sizeof(rst));
+  ::close(raw_fd);
+
+  const HttpReply healthy = SendHttp(port, "GET", "/api/project");
+  EXPECT_EQ(healthy.status, 200) << healthy.body;
+  EXPECT_TRUE(json::parse(healthy.body).contains("routines"));
+
+  (void)server.Stop();
+  stop_accept.store(true, std::memory_order_release);
+  const int wake_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (wake_fd >= 0) {
+    (void)::connect(wake_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    ::close(wake_fd);
+  }
+  rst_thread.join();
+  ::close(listen_fd);
+}
+
+// REQ-SAFE-35, REQ-DEV-14: BuildUnifiedDiff bounds its LCS DP cell count and
+// falls back gracefully to a linear unified diff when inputs exceed the cap.
+TEST(AutoApiExtendedTest, BuildUnifiedDiffBoundsLcsAndFallsBackLinearly) {
+  // 800 x 800 differing span -> 641,601 DP cells (> 250,000 cap).
+  constexpr int kLineCount = 800;
+  std::string before;
+  std::string after;
+  before.reserve(static_cast<std::size_t>(kLineCount) * 16U);
+  after.reserve(static_cast<std::size_t>(kLineCount) * 16U);
+  for (int i = 0; i < kLineCount; ++i) {
+    if (i == 0 || i == kLineCount / 2 || i == kLineCount - 1) {
+      before += "old_line_" + std::to_string(i) + "\n";
+      after += "new_line_" + std::to_string(i) + "\n";
+    } else {
+      const std::string shared = "same_line_" + std::to_string(i) + "\n";
+      before += shared;
+      after += shared;
+    }
+  }
+
+  const std::string diff =
+      internal::BuildUnifiedDiff("subsystems/autonomous.toml", before, after);
+  EXPECT_TRUE(diff.starts_with(
+      "--- a/subsystems/autonomous.toml\n+++ b/subsystems/autonomous.toml\n"));
+  EXPECT_NE(diff.find("@@ "), std::string::npos);
+  EXPECT_NE(diff.find("-old_line_0\n+new_line_0\n"), std::string::npos);
+  EXPECT_NE(diff.find("-old_line_400\n+new_line_400\n"), std::string::npos);
+  EXPECT_NE(diff.find("-old_line_799\n+new_line_799\n"), std::string::npos);
+  // Localized linear hunks omit untouched distant interior lines.
+  EXPECT_EQ(diff.find("same_line_200"), std::string::npos);
+
+  // Fully distinct unequal-length large inputs (600 vs 650 lines) also produce
+  // an exact valid unified diff without OOM.
+  std::string big_a;
+  std::string big_b;
+  for (int i = 0; i < 600; ++i) big_a += "a_" + std::to_string(i) + "\n";
+  for (int i = 0; i < 650; ++i) big_b += "b_" + std::to_string(i) + "\n";
+  const std::string big_diff =
+      internal::BuildUnifiedDiff("subsystems/autonomous.toml", big_a, big_b);
+  EXPECT_NE(big_diff.find("@@ -1,600 +1,650 @@\n"), std::string::npos);
+  EXPECT_NE(big_diff.find("-a_0\n"), std::string::npos);
+  EXPECT_NE(big_diff.find("+b_649\n"), std::string::npos);
 }
 
 }  // namespace

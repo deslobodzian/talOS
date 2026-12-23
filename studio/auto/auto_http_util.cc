@@ -60,6 +60,13 @@ constexpr int kHttpStatusInternalError = 500;
 constexpr mode_t kRegularFileMode = 0644;
 constexpr std::size_t kHttpStatusCodeDigits = 3;
 constexpr std::size_t kHttpHeaderTerminatorBytes = 4;
+// Suppress SIGPIPE when the remote peer resets or closes the socket mid-send
+// (Linux: MSG_NOSIGNAL on send(); macOS: SO_NOSIGPIPE on the socket).
+#if defined(MSG_NOSIGNAL)
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int kSendFlags = 0;
+#endif
 
 int RemainingMs(std::chrono::steady_clock::time_point deadline) {
   const auto now = std::chrono::steady_clock::now();
@@ -364,6 +371,11 @@ RawManifestFetch FetchRobotManifestRaw(std::string_view target, int timeout_ms,
     internal::ScopedFd candidate(
         ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol));
     if (!candidate.valid()) continue;
+#if defined(SO_NOSIGPIPE)
+    const int no_sigpipe = 1;
+    (void)::setsockopt(candidate.get(), SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe,
+                       sizeof(no_sigpipe));
+#endif
     const int flags = ::fcntl(candidate.get(), F_GETFL, 0);
     if (flags < 0 ||
         ::fcntl(candidate.get(), F_SETFL, flags | O_NONBLOCK) < 0) {
@@ -433,8 +445,8 @@ RawManifestFetch FetchRobotManifestRaw(std::string_view target, int timeout_ms,
                       : (std::string("poll error: ") + std::strerror(errno));
       return out;
     }
-    const ssize_t n =
-        ::send(sock.get(), request.data() + sent, request.size() - sent, 0);
+    const ssize_t n = ::send(sock.get(), request.data() + sent,
+                             request.size() - sent, kSendFlags);
     if (n < 0) {
       if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
       out.error = std::string("send error: ") + std::strerror(errno);

@@ -399,7 +399,17 @@ void ManipulatorRules::Attach(const mjModel& model, mjData& data) {
 
 void ManipulatorRules::Reset(const mjModel& model, mjData& data,
                              uint64_t /*seed*/) {
-  ClearDirtyForces(data);
+  // MujocoPlant::Reset runs mj_resetData before WorldRules::Reset, which
+  // already zeroes data.xfrc_applied and data.qfrc_applied. Clearing internal
+  // dirty trackers without subtracting from data avoids injecting negated
+  // phantom wrenches/torques into the fresh episode.
+  for (const int body : dirty_xfrc_bodies_) {
+    const auto idx = static_cast<std::size_t>(body);
+    applied_xfrc_[idx] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    body_dirty_[idx] = 0;
+  }
+  dirty_xfrc_bodies_.clear();
+  dirty_qfrc_.clear();
   for (std::size_t i = 0; i < bodies_.size(); ++i) {
     if (body_owner_[i] >= 0) {
       RestorePieceCollisions(model, data, static_cast<int>(i));

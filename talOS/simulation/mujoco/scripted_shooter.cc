@@ -385,9 +385,14 @@ void ScriptedShooters::ClearMagnusForces(mjData& data) noexcept {
   }
 }
 
-void ScriptedShooters::Reset(const mjModel& /*model*/, mjData& data,
+void ScriptedShooters::Reset(const mjModel& /*model*/, mjData& /*data*/,
                              uint64_t /*seed*/) {
-  ClearMagnusForces(data);
+  // MujocoPlant::Reset runs mj_resetData before WorldRules::Reset, which
+  // already zeroes data.xfrc_applied. Clearing last_magnus_force_ without
+  // subtracting from data avoids injecting negated phantom forces if a prior
+  // step exited before AfterStep.
+  std::fill(last_magnus_force_.begin(), last_magnus_force_.end(),
+            std::array<double, 3>{0.0, 0.0, 0.0});
   std::fill(launched_.begin(), launched_.end(), LaunchMark{});
   std::fill(magnus_active_.begin(), magnus_active_.end(), 0);
   std::fill(last_.begin(), last_.end(), Last{});
@@ -399,6 +404,7 @@ void ScriptedShooters::Reset(const mjModel& /*model*/, mjData& data,
 bool ScriptedShooters::BeforeStep(mjModel& model, mjData& data,
                                   uint64_t /*step*/,
                                   const MatchInput& /*input*/) {
+  ClearMagnusForces(data);
   const double rho = model.opt.density;
   if (!(rho > 0.0 && std::isfinite(rho))) return true;
   for (std::size_t i = 0; i < bodies_.size(); ++i) {

@@ -1278,5 +1278,109 @@ TEST(RoutineRunnerAllocationTest, FullRoutineExecutionAllocatesNothing) {
   EXPECT_EQ(subsystem_stops, 1);
 }
 
+// REQ-RT-06: `stop <subsystem>` and `stop <subsystem>:<source>` cancel active
+// background `start <action>` entries requiring that subsystem (leaving
+// unrelated background actions running), invoke `on_stop_subsystem`, and
+// allocate zero heap memory in RT Step().
+TEST(RoutineRunnerStepTest,
+     StopSubsystemCancelsBoundBackgroundActionsZeroAlloc) {
+  ActionRegistry registry;
+  auto intake_uptr = std::make_unique<RecordingAction>(0);
+  RecordingAction* intake_act = intake_uptr.get();
+  registry.Register("spin_intake", "Spin intake", std::move(intake_uptr),
+                    "intake");
+
+  auto combo_uptr = std::make_unique<RecordingAction>(0);
+  RecordingAction* combo_act = combo_uptr.get();
+  const ActionId combo_id =
+      registry.Register("index_and_intake", "Multi-subsystem bg",
+                        std::move(combo_uptr), "indexer");
+  registry.SetRequirements(combo_id, {"intake", "indexer"});
+
+  auto shooter_uptr = std::make_unique<RecordingAction>(0);
+  RecordingAction* shooter_act = shooter_uptr.get();
+  registry.Register("spin_shooter", "Spin shooter", std::move(shooter_uptr),
+                    "shooter");
+
+  RoutineAssets assets;
+  assets.actions = &registry;
+
+  int stop_intake_calls = 0;
+  int stop_intake_auto_calls = 0;
+  RoutineMotionConfig cfg = MakeTestMotionConfig();
+  cfg.on_stop_subsystem = [&](std::string_view sub,
+                              std::string_view src) noexcept {
+    if (sub == "intake" && src.empty()) {
+      ++stop_intake_calls;
+    } else if (sub == "intake" && src == "auto") {
+      ++stop_intake_auto_calls;
+    }
+  };
+
+  const std::vector<RoutineSpec> specs = {
+      {"stop_bare",
+       {"start spin_intake", "start spin_shooter", "wait 0.04", "stop intake",
+        "wait 0.06"}},
+      {"stop_sourced",
+       {"start index_and_intake", "wait 0.02", "stop intake:auto",
+        "wait 0.04"}},
+  };
+  std::string err;
+  auto runner = RoutineRunner::Create(specs, assets, std::move(cfg), &err);
+  ASSERT_TRUE(runner.has_value()) << err;
+
+  // 1. Bare `stop intake` cancels `spin_intake` while `spin_shooter` continues.
+  runner->Start(0, TickTime(0), /*alliance_red=*/false);
+  auto out = runner->Step(RunnerInput{.now = TickTime(0)});
+  ASSERT_EQ(out.phase, RunnerPhase::kRunning);
+  ASSERT_EQ(out.active_background_actions, 2u);
+  out = runner->Step(RunnerInput{.now = TickTime(1)});
+  ASSERT_EQ(out.active_background_actions, 2u);
+
+  // Tick 2 completes wait 0.04 and executes `stop intake` (zero allocations).
+  if (const auto why = AllocationProbe::Unsupported(); why.empty()) {
+    AllocationProbe probe;
+    probe.start();
+    out = runner->Step(RunnerInput{.now = TickTime(2)});
+    EXPECT_EQ(probe.stop(), 0u) << probe.sites();
+  } else {
+    out = runner->Step(RunnerInput{.now = TickTime(2)});
+  }
+  EXPECT_EQ(out.phase, RunnerPhase::kRunning);
+  EXPECT_EQ(out.active_background_actions, 1u);
+  EXPECT_EQ(intake_act->cancels, 1);
+  EXPECT_EQ(shooter_act->cancels, 0);
+  EXPECT_EQ(stop_intake_calls, 1);
+  const int intake_steps_at_stop = intake_act->total_steps;
+  const int shooter_steps_at_stop = shooter_act->total_steps;
+
+  // Subsequent ticks must NOT step the cancelled intake action, while shooter
+  // continues until routine completion.
+  out = runner->Step(RunnerInput{.now = TickTime(3)});
+  EXPECT_EQ(out.phase, RunnerPhase::kRunning);
+  EXPECT_EQ(intake_act->total_steps, intake_steps_at_stop);
+  EXPECT_GT(shooter_act->total_steps, shooter_steps_at_stop);
+  out = runner->Step(RunnerInput{.now = TickTime(4)});
+  out = runner->Step(RunnerInput{.now = TickTime(5)});
+  EXPECT_EQ(out.phase, RunnerPhase::kFinished);
+  EXPECT_EQ(intake_act->total_steps, intake_steps_at_stop);
+  EXPECT_EQ(shooter_act->cancels, 1);
+
+  // 2. Sourced `stop intake:auto` cancels multi-requirement background action.
+  runner->Start(1, TickTime(10), /*alliance_red=*/false);
+  out = runner->Step(RunnerInput{.now = TickTime(10)});
+  ASSERT_EQ(out.active_background_actions, 1u);
+  out = runner->Step(RunnerInput{.now = TickTime(11)});
+  EXPECT_EQ(out.phase, RunnerPhase::kRunning);
+  EXPECT_EQ(out.active_background_actions, 0u);
+  EXPECT_EQ(combo_act->cancels, 1);
+  EXPECT_EQ(stop_intake_auto_calls, 1);
+  const int combo_steps_at_stop = combo_act->total_steps;
+  out = runner->Step(RunnerInput{.now = TickTime(12)});
+  out = runner->Step(RunnerInput{.now = TickTime(13)});
+  EXPECT_EQ(out.phase, RunnerPhase::kFinished);
+  EXPECT_EQ(combo_act->total_steps, combo_steps_at_stop);
+}
+
 }  // namespace
 }  // namespace frc::autonomous

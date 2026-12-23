@@ -40,6 +40,9 @@ constexpr int kHttpStatusBadRequest = 400;
 constexpr int kHttpStatusNotFound = 404;
 constexpr int kHttpStatusConflict = 409;
 constexpr int kHttpStatusInternalError = 500;
+// Cap exact LCS DP table to 250,000 int cells (~1 MiB at 4 bytes/cell); larger
+// diffs fall back to an O(m + n) linear line diff so large files cannot OOM.
+constexpr std::size_t kMaxLcsCells = 250000;
 
 bool IsBareRoutineKeyStart(char c) noexcept {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
@@ -611,17 +614,17 @@ std::string BuildUnifiedDiff(const std::string& file_path,
   const std::size_t m = a.size();
   const std::size_t n = b.size();
 
-  // Bounded LCS table (autonomous.toml files are small configs).
-  std::vector<std::vector<int>> dp(m + 1, std::vector<int>(n + 1, 0));
-  for (std::size_t i = m; i-- > 0;) {
-    for (std::size_t j = n; j-- > 0;) {
-      if (a[i] == b[j]) {
-        dp[i][j] = dp[i + 1][j + 1] + 1;
-      } else {
-        dp[i][j] = std::max(dp[i + 1][j], dp[i][j + 1]);
-      }
-    }
+  // Trim shared prefix/suffix lines so localized edits on large configs stay
+  // tiny before checking the LCS DP cell cap.
+  std::size_t prefix = 0;
+  while (prefix < m && prefix < n && a[prefix] == b[prefix]) ++prefix;
+  std::size_t suffix = 0;
+  const std::size_t max_suffix = std::min(m - prefix, n - prefix);
+  while (suffix < max_suffix && a[m - 1 - suffix] == b[n - 1 - suffix]) {
+    ++suffix;
   }
+  const std::size_t m_mid = m - prefix - suffix;
+  const std::size_t n_mid = n - prefix - suffix;
 
   struct Op {
     char kind;
@@ -630,28 +633,88 @@ std::string BuildUnifiedDiff(const std::string& file_path,
     std::size_t b_line;
   };
   std::vector<Op> ops;
-  std::size_t i = 0;
-  std::size_t j = 0;
-  while (i < m && j < n) {
-    if (a[i] == b[j]) {
-      ops.push_back({' ', a[i], i + 1, j + 1});
+  ops.reserve(m + n);
+  for (std::size_t k = 0; k < prefix; ++k) {
+    ops.push_back({' ', a[k], k + 1, k + 1});
+  }
+
+  const std::size_t rows = m_mid + 1;
+  const std::size_t cols = n_mid + 1;
+  const bool use_lcs = (rows <= kMaxLcsCells) && (cols <= kMaxLcsCells / rows);
+  if (use_lcs) {
+    std::vector<int> dp(rows * cols, 0);
+    auto at = [&](std::size_t r, std::size_t c) -> int& {
+      return dp[r * cols + c];
+    };
+    for (std::size_t i = m_mid; i-- > 0;) {
+      for (std::size_t j = n_mid; j-- > 0;) {
+        if (a[prefix + i] == b[prefix + j]) {
+          at(i, j) = at(i + 1, j + 1) + 1;
+        } else {
+          at(i, j) = std::max(at(i + 1, j), at(i, j + 1));
+        }
+      }
+    }
+    std::size_t i = 0;
+    std::size_t j = 0;
+    while (i < m_mid && j < n_mid) {
+      if (a[prefix + i] == b[prefix + j]) {
+        ops.push_back({' ', a[prefix + i], prefix + i + 1, prefix + j + 1});
+        ++i;
+        ++j;
+      } else if (at(i + 1, j) >= at(i, j + 1)) {
+        ops.push_back({'-', a[prefix + i], prefix + i + 1, prefix + j + 1});
+        ++i;
+      } else {
+        ops.push_back({'+', b[prefix + j], prefix + i + 1, prefix + j + 1});
+        ++j;
+      }
+    }
+    while (i < m_mid) {
+      ops.push_back({'-', a[prefix + i], prefix + i + 1, prefix + j + 1});
       ++i;
+    }
+    while (j < n_mid) {
+      ops.push_back({'+', b[prefix + j], prefix + i + 1, prefix + j + 1});
       ++j;
-    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-      ops.push_back({'-', a[i], i + 1, j + 1});
+    }
+  } else {
+    // O(m + n) linear line-diff fallback when DP table exceeds kMaxLcsCells.
+    std::size_t i = 0;
+    std::size_t j = 0;
+    while (i < m_mid && j < n_mid) {
+      if (a[prefix + i] == b[prefix + j]) {
+        ops.push_back({' ', a[prefix + i], prefix + i + 1, prefix + j + 1});
+        ++i;
+        ++j;
+      } else {
+        const std::size_t run_start = i;
+        while (i < m_mid && j < n_mid && a[prefix + i] != b[prefix + j]) {
+          ++i;
+          ++j;
+        }
+        for (std::size_t k = run_start; k < i; ++k) {
+          ops.push_back(
+              {'-', a[prefix + k], prefix + k + 1, prefix + run_start + 1});
+        }
+        for (std::size_t k = run_start; k < j; ++k) {
+          ops.push_back({'+', b[prefix + k], prefix + i + 1, prefix + k + 1});
+        }
+      }
+    }
+    while (i < m_mid) {
+      ops.push_back({'-', a[prefix + i], prefix + i + 1, prefix + j + 1});
       ++i;
-    } else {
-      ops.push_back({'+', b[j], i + 1, j + 1});
+    }
+    while (j < n_mid) {
+      ops.push_back({'+', b[prefix + j], prefix + i + 1, prefix + j + 1});
       ++j;
     }
   }
-  while (i < m) {
-    ops.push_back({'-', a[i], i + 1, j + 1});
-    ++i;
-  }
-  while (j < n) {
-    ops.push_back({'+', b[j], i + 1, j + 1});
-    ++j;
+
+  for (std::size_t k = 0; k < suffix; ++k) {
+    ops.push_back(
+        {' ', a[m - suffix + k], m - suffix + k + 1, n - suffix + k + 1});
   }
 
   std::vector<std::size_t> changed;

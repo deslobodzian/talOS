@@ -581,6 +581,7 @@ std::optional<StartPose> AutoCoordinator::start_pose(
 
 bool AutoCoordinator::SelectRoutine(std::uint8_t index,
                                     const talos::DriverStation& ds) noexcept {
+  if (ds.estop()) return false;
   return session_.SelectRoutine(index, ds, Armed());
 }
 
@@ -625,6 +626,29 @@ AutoStepResult AutoCoordinator::Step(
 
   HandleRestore(ds, now);
   session_.AdoptFmsMatchIfMissing(ds, Armed());
+
+  // E-stop fails closed regardless of whether kEnabled/kAutonomous remain set:
+  // abort any armed routine, cancel the runner and reset runtime state, keep
+  // INHIBITED latched, and output zero drive with active == false.
+  if (ds.estop()) {
+    if (Armed()) {
+      if (phase_ != ::autonomous::Phase::ABORTED &&
+          phase_ != ::autonomous::Phase::HOLD) {
+        phase_ = ::autonomous::Phase::ABORTED;
+        if (runner_) {
+          runner_->Cancel(now);
+        }
+        active_timer_.Reset();
+        if (on_reset_routine_) {
+          on_reset_routine_();
+        }
+      }
+    } else if (phase_ != ::autonomous::Phase::INHIBITED) {
+      ResetRoutine();
+    }
+    return StopResult();
+  }
+
   session_.UpdateSelection(ds);
 
   if (!ds.enabled() || !ds.autonomous()) {

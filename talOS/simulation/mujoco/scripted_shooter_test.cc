@@ -1339,5 +1339,89 @@ TEST(ScriptedShooter, MultiGeomPieceUsesMaxBoundingRadiusAcrossAllGeoms) {
   EXPECT_EQ(shooters.blocked_exits(), 1u);
 }
 
+// REQ-DEV-39, REQ-DEV-37: multi-episode MujocoPlant::Reset(seed) after a step
+// aborted between BeforeStep (Magnus force applied) and AfterStep leaves
+// xfrc_applied strictly zero with zero phantom acceleration in the next
+// episode.
+TEST(ScriptedShooter, MultiEpisodeResetAfterMagnusStepLeavesZeroPhantomForces) {
+  struct AbortBeforeStepRule final : public WorldRules {
+    bool fail_next = false;
+    void Attach(const mjModel_&, mjData_&) override {}
+    bool BeforeStep(mjModel_&, mjData_&, uint64_t, const MatchInput&) override {
+      return !fail_next;
+    }
+    bool AfterStep(mjModel_&, mjData_&, uint64_t, const MatchInput&) override {
+      return true;
+    }
+    std::string_view failure() const override { return "injected step abort"; }
+  };
+
+  const double c = std::cos(0.5);
+  const double s = std::sin(0.5);
+  const std::string robot =
+      std::string(R"(<mujoco><compiler angle="radian"/><worldbody>
+  <body name="frame" pos="0 0 0.5">
+    <inertial pos="0 0 0" mass="10" diaginertia="1 1 2"/>
+    <site name="flywheel_inlet" type="box" size="0.1 0.1 0.1" pos="0 0 0.3"/>
+    <site name="flywheel_exit" pos="0.3 0 0.2" xyaxes=")") +
+      std::to_string(c) + " 0 " + std::to_string(s) + R"( 0 -1 0"/>
+    <body name="wheel" pos="0 0 0">
+      <joint name="flywheel_joint" type="hinge" axis="0 0 1" armature="0.002"/>
+      <inertial pos="0 0 0" mass="1" diaginertia="0.002 0.002 0.003"/>
+    </body>
+  </body>
+</worldbody>
+<custom><numeric name="flywheel_shooter" data="0.5 0.0508"/></custom>
+<actuator><motor name="flywheel" joint="flywheel_joint"/></actuator>
+</mujoco>)";
+  const std::string field =
+      "<mujoco><option gravity=\"0 0 -9.81\" density=\"1.225\" "
+      "viscosity=\"0\"/><worldbody>" +
+      Ball("ball", {0.0, 0.0, 0.8}) + "</worldbody></mujoco>";
+
+  auto plant = Make("reset_magnus_phantom", robot, field);
+  std::unique_ptr<WorldRules> rules;
+  ScriptedShooters& shooters = Attach(*plant, rules);
+  AbortBeforeStepRule abort_rule;
+  plant->AddRules(abort_rule);
+
+  const mjModel* m = plant->model();
+  const int wheel = Dof(m, "flywheel_joint");
+  const int ball_body = mj_name2id(m, mjOBJ_BODY, "ball");
+  ASSERT_GT(ball_body, 0);
+
+  // Launch spinning ball in air so magnus_active_ is armed.
+  Writable(*plant)->qvel[wheel] = 400.0;
+  ASSERT_TRUE(plant->Step(1, {})) << plant->failure();
+  ASSERT_EQ(shooters.shots(), 1u);
+
+  // Abort during the next step's BeforeStep chain after ScriptedShooters
+  // applies its Magnus force so last_magnus_force_ is non-zero at Reset().
+  abort_rule.fail_next = true;
+  EXPECT_FALSE(plant->Step(1, {}));
+  const mjtNum* pre_reset_xfrc =
+      plant->data()->xfrc_applied + 6 * static_cast<std::ptrdiff_t>(ball_body);
+  ASSERT_GT(std::hypot(pre_reset_xfrc[0], pre_reset_xfrc[1], pre_reset_xfrc[2]),
+            0.05);
+
+  // Multi-episode Reset(seed) must clear last_magnus_force_ without subtracting
+  // it from the already-zeroed xfrc_applied.
+  abort_rule.fail_next = false;
+  ASSERT_TRUE(plant->Reset(/*seed=*/42)) << plant->failure();
+  EXPECT_EQ(shooters.shots(), 0u);
+  for (int i = 0; i < 6 * m->nbody; ++i) {
+    EXPECT_DOUBLE_EQ(plant->data()->xfrc_applied[i], 0.0)
+        << "xfrc_applied[" << i << "]";
+  }
+
+  // With flywheel stopped, ball drops purely vertically (no phantom X/Y force).
+  ASSERT_TRUE(plant->Step(20, {})) << plant->failure();
+  const BodyState after = StateOf(*plant, "ball");
+  EXPECT_NEAR(after.position[0], 0.0, 1e-9);
+  EXPECT_NEAR(after.position[1], 0.0, 1e-9);
+  EXPECT_NEAR(after.velocity[0], 0.0, 1e-9);
+  EXPECT_NEAR(after.velocity[1], 0.0, 1e-9);
+}
+
 }  // namespace
 }  // namespace talos::simulation::mujoco

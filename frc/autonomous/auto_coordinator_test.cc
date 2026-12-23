@@ -1348,5 +1348,130 @@ steps = []
   EXPECT_EQ(node.coordinator.selected_routine(), 2u);
 }
 
+// REQ-SAFE-31, REQ-RT-06: E-stop fails closed even if kEnabled | kAutonomous
+// bits remain set, stopping any active routine, resetting runner/state,
+// outputting zero drive with active == false, preventing same-match re-arm,
+// and keeping INHIBITED / IDLE states safe with zero heap allocations.
+TEST(AutoCoordinatorTest, EStopFailsClosedStopsActiveRoutineAndBlocksRearm) {
+  ScopedShmObject shm;
+  const std::string toml = MakeBaseToml(R"(
+routines = ["drive_run", "empty"]
+default_routine = "drive_run"
+[subsystems.autonomous.pose.far]
+x_m = 8.0
+y_m = 2.0
+yaw_rad = 0.0
+[subsystems.autonomous.routine.drive_run]
+steps = ["drive_to far"]
+[subsystems.autonomous.routine.empty]
+steps = []
+)");
+
+  // 1. Freshly booted INHIBITED coordinator receiving kEStop stays INHIBITED.
+  {
+    auto sim = talos::testing::Sim::FromToml(toml);
+    ScopedTestAutoConfig cfg_guard{
+        TestAutoConfig{.progress_object = shm.name()}};
+    auto& node = sim.add<TestAutoNode>("autonomous");
+    talos::testing::SimHardware hw{sim};
+
+    hw.set_driver_station(
+        talos::testing::DsPacket(ds::kEnabled | ds::kAutonomous | ds::kEStop));
+    PublishPose(sim, 2.0, 2.0, 0.0);
+    sim.step(kTickPeriod);
+    EXPECT_EQ(node.last_result.phase, ::autonomous::Phase::INHIBITED);
+    EXPECT_FALSE(node.last_result.active);
+    EXPECT_FALSE(node.last_result.drive.active);
+    EXPECT_DOUBLE_EQ(node.last_result.drive.vx_mps, 0.0);
+    EXPECT_DOUBLE_EQ(node.last_result.drive.vy_mps, 0.0);
+    EXPECT_DOUBLE_EQ(node.last_result.drive.omega_radps, 0.0);
+    EXPECT_FALSE(node.flushed_active);
+  }
+
+  // 2. Active routine interrupted by E-stop (with kEnabled | kAutonomous still
+  //    set) aborts cleanly, cancels runner, zeroes drive, prevents re-arm in
+  //    the same match, and recovers only on a new match.
+  {
+    ScopedShmObject shm2;
+    auto sim = talos::testing::Sim::FromToml(toml);
+    ScopedTestAutoConfig cfg_guard{
+        TestAutoConfig{.progress_object = shm2.name()}};
+    auto& node = sim.add<TestAutoNode>("autonomous");
+    talos::testing::SimHardware hw{sim};
+
+    // Clean disabled -> IDLE.
+    hw.set_driver_station(talos::testing::DsPacket(0));
+    PublishPose(sim, 2.0, 2.0, 0.0);
+    sim.step(kTickPeriod);
+    ASSERT_EQ(node.last_result.phase, ::autonomous::Phase::IDLE);
+
+    // IDLE receiving kEnabled | kAutonomous | kEStop refuses to arm.
+    hw.set_driver_station(
+        talos::testing::DsPacket(ds::kEnabled | ds::kAutonomous | ds::kEStop));
+    PublishPose(sim, 2.0, 2.0, 0.0);
+    sim.step(kTickPeriod);
+    EXPECT_EQ(node.last_result.phase, ::autonomous::Phase::IDLE);
+    EXPECT_FALSE(node.last_result.active);
+    EXPECT_FALSE(node.last_result.drive.active);
+    EXPECT_FALSE(node.coordinator.SelectRoutine(1, node.ds));
+
+    // Normal enabled autonomous arms into DRIVE with active velocity command.
+    hw.set_driver_station(
+        talos::testing::DsPacket(ds::kEnabled | ds::kAutonomous));
+    PublishPose(sim, 2.0, 2.0, 0.0);
+    sim.step(kTickPeriod);
+    PublishPose(sim, 2.0, 2.0, 0.0);
+    sim.step(kTickPeriod);
+    ASSERT_EQ(node.last_result.phase, ::autonomous::Phase::DRIVE);
+    ASSERT_TRUE(node.last_result.active);
+    ASSERT_TRUE(node.last_result.drive.active);
+    ASSERT_GT(node.last_result.drive.vx_mps, 0.0);
+    const int resets_before = node.reset_count;
+
+    // E-stop asserted while kEnabled | kAutonomous remain set: fail-closed
+    // immediately with zero heap allocations.
+    hw.set_driver_station(
+        talos::testing::DsPacket(ds::kEnabled | ds::kAutonomous | ds::kEStop));
+    PublishPose(sim, 2.0, 2.0, 0.0);
+    if (const auto why = talos::testing::AllocationProbe::Unsupported();
+        why.empty()) {
+      talos::testing::AllocationProbe probe;
+      probe.start();
+      sim.step(kTickPeriod);
+      EXPECT_EQ(probe.stop(), 0u) << probe.sites();
+    } else {
+      sim.step(kTickPeriod);
+    }
+    EXPECT_EQ(node.last_result.phase, ::autonomous::Phase::ABORTED);
+    EXPECT_FALSE(node.last_result.active);
+    EXPECT_FALSE(node.last_result.drive.active);
+    EXPECT_DOUBLE_EQ(node.last_result.drive.vx_mps, 0.0);
+    EXPECT_DOUBLE_EQ(node.last_result.drive.vy_mps, 0.0);
+    EXPECT_DOUBLE_EQ(node.last_result.drive.omega_radps, 0.0);
+    EXPECT_FALSE(node.flushed_active);
+    EXPECT_EQ(node.reset_count, resets_before + 1);
+
+    // Clearing kEStop within the same match never resumes or re-arms.
+    hw.set_driver_station(
+        talos::testing::DsPacket(ds::kEnabled | ds::kAutonomous));
+    PublishPose(sim, 2.0, 2.0, 0.0);
+    sim.step(kTickPeriod);
+    EXPECT_EQ(node.last_result.phase, ::autonomous::Phase::ABORTED);
+    EXPECT_FALSE(node.last_result.active);
+    EXPECT_FALSE(node.last_result.drive.active);
+
+    // New match (teleop -> enabled auto) resets to IDLE and runs cleanly.
+    hw.set_driver_station(talos::testing::DsPacket(ds::kTeleop));
+    sim.step(kTickPeriod);
+    EXPECT_EQ(node.last_result.phase, ::autonomous::Phase::IDLE);
+    hw.set_driver_station(
+        talos::testing::DsPacket(ds::kEnabled | ds::kAutonomous));
+    PublishPose(sim, 2.0, 2.0, 0.0);
+    sim.step(kTickPeriod);
+    EXPECT_EQ(node.last_result.phase, ::autonomous::Phase::DRIVE);
+    EXPECT_TRUE(node.last_result.active);
+  }
+}
+
 }  // namespace
 }  // namespace frc::autonomous

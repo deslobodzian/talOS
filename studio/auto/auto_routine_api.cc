@@ -67,6 +67,15 @@ std::optional<std::string_view> FindSharedRequirement(
   return std::nullopt;
 }
 
+std::map<std::string_view, std::vector<std::string>> BuildActionRequirementsMap(
+    const std::vector<internal::LoadedAction>& actions) {
+  std::map<std::string_view, std::vector<std::string>> action_reqs;
+  for (const internal::LoadedAction& a : actions) {
+    action_reqs[a.name] = internal::EffectiveActionRequirements(a);
+  }
+  return action_reqs;
+}
+
 // Validates compound (`parallel`, `deadline`, `race`) branches against
 // `frc::autonomous::RoutineRunner::Compile` exclusivity rules: at most one
 // motion branch, no action requiring `"drivetrain"` alongside motion, no
@@ -462,12 +471,12 @@ Response AutoApi::PostRoutineValidate(std::string_view body) {
   std::set<std::string> known_actions;
   std::set<std::string> known_subsystems(state_->subsystems.begin(),
                                          state_->subsystems.end());
-  std::map<std::string_view, std::vector<std::string>> action_reqs;
   for (const internal::LoadedAction& a : state_->actions) {
     known_actions.insert(a.name);
     if (!a.subsystem.empty()) known_subsystems.insert(a.subsystem);
-    action_reqs[a.name] = internal::EffectiveActionRequirements(a);
   }
+  const std::map<std::string_view, std::vector<std::string>> action_reqs =
+      BuildActionRequirementsMap(state_->actions);
 
   json jerrors = json::array();
   json jwarnings = json::array();
@@ -625,6 +634,8 @@ Response AutoApi::PostRoutineSave(std::string_view body) {
     }
     std::vector<std::string> canonical_steps;
     canonical_steps.reserve(req["steps"].size());
+    const std::map<std::string_view, std::vector<std::string>> action_reqs =
+        BuildActionRequirementsMap(state_->actions);
     json step_errors = json::array();
     for (std::size_t i = 0; i < req["steps"].size(); ++i) {
       if (!req["steps"][i].is_string()) {
@@ -643,18 +654,9 @@ Response AutoApi::PostRoutineSave(std::string_view body) {
       if (st.kind == RoutineStepKind::kParallel ||
           st.kind == RoutineStepKind::kDeadline ||
           st.kind == RoutineStepKind::kRace) {
-        std::size_t motion_branches = 0;
-        for (const RoutineStep& br : st.branches) {
-          if (IsMotionStepKind(br.kind)) ++motion_branches;
-        }
-        if (motion_branches > 1) {
-          step_errors.push_back(
-              {{"step_index", i},
-               {"message",
-                "compound step cannot run multiple motion branches "
-                "simultaneously"}});
-          continue;
-        }
+        const std::size_t prev_err_count = step_errors.size();
+        ValidateCompoundBranchConflicts(st, i, action_reqs, step_errors);
+        if (step_errors.size() > prev_err_count) continue;
       }
       CollectMpccTargets(st, mpcc_targets);
       canonical_steps.push_back(FormatRoutineStep(st));

@@ -11,6 +11,7 @@
 #include <App.h>
 
 #include <atomic>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -279,6 +280,9 @@ int Run(int argc, char** argv) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  // Peer resets during /api/robot/manifest fetch or abrupt browser disconnects
+  // must return EPIPE rather than terminating the server process.
+  std::signal(SIGPIPE, SIG_IGN);
   try {
     return Run(argc, argv);
   } catch (const std::exception& e) {

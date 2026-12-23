@@ -33,6 +33,23 @@ namespace {
 
 using talos::testing::ThrowsContaining;
 
+SwerveDynamicModel MakeTestSwerveModel(double traction, double cg_height_m,
+                                       double r_ohm, double stator_a = 80.0,
+                                       double supply_a = 40.0,
+                                       double traction_margin = 1.0) {
+  SwerveDynamicModel dyn;
+  dyn.mass_kg = 60.0;
+  dyn.moment_of_inertia_kg_m2 = 6.0;
+  dyn.traction_coefficient = traction;
+  dyn.traction_margin = traction_margin;
+  dyn.cg_height_m = cg_height_m;
+  dyn.drive_motor =
+      DriveMotorSpec::KrakenX60(6.75, stator_a, supply_a, 12.0, 0.0);
+  dyn.battery = {12.6, r_ohm, 4.0, 6.75, 0.0};
+  dyn.Validate();
+  return dyn;
+}
+
 struct SimResult {
   bool finished = false;
   int ticks = 0;
@@ -59,11 +76,12 @@ struct SimResult {
 SimResult SimulateClosedLoop(const SpatialPath& path, const MpccConfig& config,
                              double cmd_dt_s = 0.02, int max_ticks = 600,
                              SpeedsFrame frame = SpeedsFrame::kField,
-                             int shove_tick = -1, double shove_dy_m = 0.0) {
+                             int shove_tick = -1, double shove_dy_m = 0.0,
+                             double start_dy_m = 0.0) {
   MpccController ctrl(config);
   const talos::geometry::SE2<double> start = path.initial_pose();
   double x = start.translation().x();
-  double y = start.translation().y();
+  double y = start.translation().y() + start_dy_m;
   double yaw = start.angle();
   double vx = 0.0;
   double vy = 0.0;
@@ -462,63 +480,41 @@ TEST(MpccControllerTest, FallbackTriggersOnNonFiniteInputOrEmptyPath) {
   MpccController ctrl;
   const double nan = std::numeric_limits<double>::quiet_NaN();
 
-  const MpccOutput bad_pose =
-      ctrl.step(path,
-                talos::geometry::SE2<double>(
-                    0.0, talos::geometry::SE2<double>::Vector2(nan, 0.0)),
-                0.0, 0.0, 0.0, 0.02, SpeedsFrame::kField);
-  EXPECT_TRUE(bad_pose.used_fallback);
-  EXPECT_DOUBLE_EQ(bad_pose.vx_mps, 0.0);
-  EXPECT_DOUBLE_EQ(bad_pose.vy_mps, 0.0);
-  EXPECT_DOUBLE_EQ(bad_pose.omega_radps, 0.0);
-  EXPECT_TRUE(std::isinf(bad_pose.primal_residual) &&
-              bad_pose.primal_residual > 0.0);
-  EXPECT_TRUE(std::isinf(bad_pose.dual_residual) &&
-              bad_pose.dual_residual > 0.0);
-
-  const MpccOutput bad_vel =
-      ctrl.step(path, talos::geometry::SE2<double>::Identity(), nan, 0.0, 0.0,
-                0.02, SpeedsFrame::kField);
-  EXPECT_TRUE(bad_vel.used_fallback);
-  EXPECT_DOUBLE_EQ(bad_vel.vx_mps, 0.0);
-  EXPECT_TRUE(std::isinf(bad_vel.primal_residual) &&
-              bad_vel.primal_residual > 0.0);
-  EXPECT_TRUE(std::isinf(bad_vel.dual_residual) && bad_vel.dual_residual > 0.0);
-
-  const SpatialPath empty_path;
-  const MpccOutput empty_out =
-      ctrl.step(empty_path, talos::geometry::SE2<double>::Identity(), 0.0, 0.0,
-                0.0, 0.02, SpeedsFrame::kField);
-  EXPECT_TRUE(empty_out.used_fallback);
-  EXPECT_DOUBLE_EQ(empty_out.vx_mps, 0.0);
-  EXPECT_TRUE(std::isinf(empty_out.primal_residual) &&
-              empty_out.primal_residual > 0.0);
-  EXPECT_TRUE(std::isinf(empty_out.dual_residual) &&
-              empty_out.dual_residual > 0.0);
+  auto expect_fallback_zero = [](const MpccOutput& o) {
+    EXPECT_TRUE(o.used_fallback);
+    EXPECT_DOUBLE_EQ(o.vx_mps, 0.0);
+    EXPECT_DOUBLE_EQ(o.vy_mps, 0.0);
+    EXPECT_DOUBLE_EQ(o.omega_radps, 0.0);
+    EXPECT_TRUE(std::isinf(o.primal_residual) && o.primal_residual > 0.0);
+    EXPECT_TRUE(std::isinf(o.dual_residual) && o.dual_residual > 0.0);
+  };
+  expect_fallback_zero(ctrl.step(path,
+                                 talos::geometry::SE2<double>(0.0, {nan, 0.0}),
+                                 0.0, 0.0, 0.0, 0.02, SpeedsFrame::kField));
+  expect_fallback_zero(ctrl.step(path, talos::geometry::SE2<double>::Identity(),
+                                 nan, 0.0, 0.0, 0.02, SpeedsFrame::kField));
+  expect_fallback_zero(ctrl.step(SpatialPath{},
+                                 talos::geometry::SE2<double>::Identity(), 0.0,
+                                 0.0, 0.0, 0.02, SpeedsFrame::kField));
 
   // Extreme finite cmd_dt_s values (1e308, 1e-308) must never overflow or
   // produce NaN speeds in either scalar or dynamic RTI mode.
+  MpccConfig dyn_cfg;
+  SwerveDynamicModel dyn;
+  dyn.Validate();
+  dyn_cfg.dynamics = dyn;
+  auto expect_finite_bounded = [&](MpccController& c, double extreme_dt) {
+    const MpccOutput o = c.step(path, talos::geometry::SE2<double>::Identity(),
+                                0.0, 0.0, 0.0, extreme_dt, SpeedsFrame::kField);
+    EXPECT_TRUE(std::isfinite(o.vx_mps));
+    EXPECT_TRUE(std::isfinite(o.vy_mps));
+    EXPECT_TRUE(std::isfinite(o.omega_radps));
+    EXPECT_LE(std::hypot(o.vx_mps, o.vy_mps), 3.0 + 1e-6);
+  };
   for (const double extreme_dt : {1e308, 1e-308}) {
-    const MpccOutput out_scalar =
-        ctrl.step(path, talos::geometry::SE2<double>::Identity(), 0.0, 0.0, 0.0,
-                  extreme_dt, SpeedsFrame::kField);
-    EXPECT_TRUE(std::isfinite(out_scalar.vx_mps));
-    EXPECT_TRUE(std::isfinite(out_scalar.vy_mps));
-    EXPECT_TRUE(std::isfinite(out_scalar.omega_radps));
-    EXPECT_LE(std::hypot(out_scalar.vx_mps, out_scalar.vy_mps), 3.0 + 1e-6);
-
-    MpccConfig dyn_cfg;
-    SwerveDynamicModel dyn;
-    dyn.Validate();
-    dyn_cfg.dynamics = dyn;
+    expect_finite_bounded(ctrl, extreme_dt);
     MpccController dyn_ctrl(dyn_cfg);
-    const MpccOutput out_dyn =
-        dyn_ctrl.step(path, talos::geometry::SE2<double>::Identity(), 0.0, 0.0,
-                      0.0, extreme_dt, SpeedsFrame::kField);
-    EXPECT_TRUE(std::isfinite(out_dyn.vx_mps));
-    EXPECT_TRUE(std::isfinite(out_dyn.vy_mps));
-    EXPECT_TRUE(std::isfinite(out_dyn.omega_radps));
-    EXPECT_LE(std::hypot(out_dyn.vx_mps, out_dyn.vy_mps), 3.0 + 1e-6);
+    expect_finite_bounded(dyn_ctrl, extreme_dt);
   }
 
   // Subsequent valid step still solves cleanly.
@@ -602,13 +598,7 @@ TEST(MpccControllerTest, DynamicModelFeasibilityAndClosedLoopParity) {
   // requesting both large forward accel (motor-capped) and large lateral accel
   // preserves lateral cornering acceleration instead of shrinking it by the
   // excess forward request.
-  SwerveDynamicModel dyn;
-  dyn.mass_kg = 60.0;
-  dyn.moment_of_inertia_kg_m2 = 6.0;
-  dyn.traction_coefficient = 1.1;
-  dyn.drive_motor = DriveMotorSpec::KrakenX60(6.75, 80.0, 40.0, 12.0, 0.0);
-  dyn.battery = {12.6, 0.018, 4.0, 6.75};
-  dyn.Validate();
+  const SwerveDynamicModel dyn = MakeTestSwerveModel(1.1, 0.0, 0.018);
 
   const ChassisAccel rest =
       dyn.ProjectAccelerationField(0.0, 0.0, 0.0, 0.0, 15.0, 0.0, 0.0);
@@ -774,12 +764,7 @@ TEST(MpccControllerTest,
 // mechanisms.
 // REQ-DEV-15
 TEST(MpccControllerTest, BatteryVoltageEstimatorRejectsSagStepAndNoise) {
-  BatterySpec bat;
-  bat.nominal_voltage_v = 12.6;
-  bat.internal_resistance_ohm = 0.018;
-  bat.base_current_a = 4.0;
-  bat.brownout_voltage_v = 6.75;
-  bat.non_drive_current_a = 0.0;
+  const BatterySpec bat{12.6, 0.018, 4.0, 6.75, 0.0};
 
   BatteryVoltageEstimator est(bat, /*tau_s=*/2.0);
   EXPECT_DOUBLE_EQ(est.estimated_open_circuit_v(), 12.6);
@@ -829,15 +814,7 @@ TEST(MpccControllerTest, BatteryVoltageEstimatorRejectsSagStepAndNoise) {
 // REQ-DEV-15
 TEST(MpccControllerTest,
      DynamicRtiAdmmExactDynamicsDiskStripAndWeightTransfer) {
-  SwerveDynamicModel dyn;
-  dyn.mass_kg = 60.0;
-  dyn.moment_of_inertia_kg_m2 = 6.0;
-  dyn.traction_coefficient = 1.1;
-  dyn.traction_margin = 1.0;
-  dyn.cg_height_m = 0.25;
-  dyn.drive_motor = DriveMotorSpec::KrakenX60(6.75, 80.0, 40.0, 12.0, 0.0);
-  dyn.battery = {12.6, 0.018, 4.0, 6.75, 0.0};
-  dyn.Validate();
+  const SwerveDynamicModel dyn = MakeTestSwerveModel(1.1, 0.25, 0.018);
 
   MpccConfig cfg;
   cfg.max_linear_mps = 4.5;
@@ -979,46 +956,26 @@ TEST(MpccControllerTest,
 TEST(MpccControllerTest, NominalClosedLoopConvergenceAtDefaultIterations) {
   // Tight-corridor (0.04 m) S-curve testing exact tracking (< 0.05 m) plus
   // default-corridor (0.25 m) S-curve with 2 active obstacles.
-  const std::vector<SpatialWaypoint> tight_wps{
-      {.x_m = 0.0,
-       .y_m = 0.0,
-       .yaw_rad = 0.0,
-       .corridor_m = 0.04,
-       .tangent_rad = 0.0},
-      {.x_m = 1.8, .y_m = 0.2, .yaw_rad = 0.35, .corridor_m = 0.04},
-      {.x_m = 3.4, .y_m = 1.4, .yaw_rad = 0.70, .corridor_m = 0.04},
-      {.x_m = 5.0,
-       .y_m = 1.6,
-       .yaw_rad = 0.0,
-       .corridor_m = 0.04,
-       .tangent_rad = 0.0},
-  };
-  const SpatialPath tight_clear = SpatialPath::FromWaypoints(tight_wps);
-  const std::vector<SpatialObstacle> two_obs{
-      {.x_m = 1.6, .y_m = 0.82, .radius_m = 0.35, .name = "obs_left"},
-      {.x_m = 3.5, .y_m = 0.62, .radius_m = 0.35, .name = "obs_right"},
-  };
-  const SpatialPath tight_obstacles =
-      SpatialPath::FromWaypoints(tight_wps, {}, two_obs);
-
   const std::vector<SpatialWaypoint> default_wps{
       {.x_m = 0.0, .y_m = 0.0, .yaw_rad = 0.0, .tangent_rad = 0.0},
       {.x_m = 1.8, .y_m = 0.2, .yaw_rad = 0.35},
       {.x_m = 3.4, .y_m = 1.4, .yaw_rad = 0.70},
       {.x_m = 5.0, .y_m = 1.6, .yaw_rad = 0.0, .tangent_rad = 0.0},
   };
+  std::vector<SpatialWaypoint> tight_wps = default_wps;
+  for (SpatialWaypoint& wp : tight_wps) wp.corridor_m = 0.04;
+  const std::vector<SpatialObstacle> two_obs{
+      {.x_m = 1.6, .y_m = 0.82, .radius_m = 0.35, .name = "obs_left"},
+      {.x_m = 3.5, .y_m = 0.62, .radius_m = 0.35, .name = "obs_right"},
+  };
+  const SpatialPath tight_clear = SpatialPath::FromWaypoints(tight_wps);
+  const SpatialPath tight_obstacles =
+      SpatialPath::FromWaypoints(tight_wps, {}, two_obs);
   const SpatialPath default_clear = SpatialPath::FromWaypoints(default_wps);
   const SpatialPath default_obstacles =
       SpatialPath::FromWaypoints(default_wps, {}, two_obs);
 
-  SwerveDynamicModel dyn;
-  dyn.mass_kg = 60.0;
-  dyn.moment_of_inertia_kg_m2 = 6.0;
-  dyn.traction_coefficient = 1.1;
-  dyn.cg_height_m = 0.25;
-  dyn.drive_motor = DriveMotorSpec::KrakenX60(6.75, 80.0, 40.0, 12.0, 0.0);
-  dyn.battery = {12.6, 0.018, 4.0, 6.75, 0.0};
-  dyn.Validate();
+  const SwerveDynamicModel dyn = MakeTestSwerveModel(1.1, 0.25, 0.018);
 
   const MpccConfig scalar_cfg;  // Default MpccConfig (max_iterations = 30)
   MpccConfig dyn_cfg;           // Default MpccConfig + dynamics
@@ -1311,14 +1268,8 @@ TEST(SwerveDynamicModelTest,
      ProjectAccelerationFieldCgConvergenceOverspeedAndBrownout) {
   // 1. CG load-transfer convergence across huge infeasible requests.
   {
-    SwerveDynamicModel tall;
-    tall.mass_kg = 60.0;
-    tall.moment_of_inertia_kg_m2 = 6.0;
-    tall.traction_coefficient = 1.1;
-    tall.cg_height_m = 0.25;
-    tall.drive_motor = DriveMotorSpec::KrakenX60(6.75, 55.0, 400.0, 12.0, 0.0);
-    tall.battery = {12.6, 0.0, 4.0, 6.75};
-    tall.Validate();
+    const SwerveDynamicModel tall =
+        MakeTestSwerveModel(1.1, 0.25, 0.0, 55.0, 400.0);
 
     const ChassisAccel p20 =
         tall.ProjectAccelerationField(0.0, 0.0, 0.0, 0.0, 20.0, 0.0, 0.0);
@@ -1348,13 +1299,8 @@ TEST(SwerveDynamicModelTest,
   // intersect (moderate overspeed), and project to (-mu*g, 0) when the strip
   // lies completely beyond the friction disk (severe overspeed).
   {
-    SwerveDynamicModel model;
-    model.mass_kg = 60.0;
-    model.moment_of_inertia_kg_m2 = 6.0;
-    model.traction_coefficient = 1.0;
-    model.drive_motor = DriveMotorSpec::KrakenX60(6.75, 80.0, 400.0, 12.0, 0.0);
-    model.battery = {12.6, 0.0, 4.0, 6.75};
-    model.Validate();
+    const SwerveDynamicModel model =
+        MakeTestSwerveModel(1.0, 0.0, 0.0, 80.0, 400.0);
     const double f_trac = model.max_tire_force_per_module_n();
 
     // Moderate overspeed (v = 5.05 m/s): -f_trac < bounds.max_n < 0.
@@ -1385,15 +1331,9 @@ TEST(SwerveDynamicModelTest,
   // acceleration whose sagged bus voltage drops below brownout_voltage_v, and
   // its projected acceleration must satisfy IsAccelerationFeasibleBody.
   {
-    SwerveDynamicModel weak_batt;
-    weak_batt.mass_kg = 60.0;
-    weak_batt.moment_of_inertia_kg_m2 = 6.0;
-    weak_batt.traction_coefficient = 1.5;
-    weak_batt.drive_motor =
-        DriveMotorSpec::KrakenX60(6.75, 120.0, 120.0, 12.0, 0.0);
     // High internal resistance so full launch sags below 6.75 V brownout.
-    weak_batt.battery = {12.6, 0.08, 4.0, 6.75};
-    weak_batt.Validate();
+    const SwerveDynamicModel weak_batt =
+        MakeTestSwerveModel(1.5, 0.0, 0.08, 120.0, 120.0);
 
     double sagged_v = 0.0;
     const ChassisAccel proj = weak_batt.ProjectAccelerationField(
@@ -1450,13 +1390,9 @@ TEST(SwerveDynamicModelTest, CgOffsetAndDriveWheelInertiaCoupleAccurately) {
   {
     constexpr double kWheelInertiaKgM2 = 0.015;
     constexpr double kWheelRadiusM = 0.0508;
-    SwerveDynamicModel no_jw;
-    no_jw.mass_kg = 60.0;
-    no_jw.moment_of_inertia_kg_m2 = 6.0;
-    no_jw.traction_coefficient = 1.5;
+    SwerveDynamicModel no_jw = MakeTestSwerveModel(1.5, 0.0, 0.0, 60.0, 400.0);
     no_jw.drive_motor =
         DriveMotorSpec::KrakenX60Foc(6.75, 60.0, 400.0, 12.0, 0.0);
-    no_jw.battery = {12.6, 0.0, 4.0, 6.75};
     no_jw.Validate();
 
     SwerveDynamicModel with_jw = no_jw;
@@ -1486,6 +1422,61 @@ TEST(SwerveDynamicModelTest, CgOffsetAndDriveWheelInertiaCoupleAccurately) {
     EXPECT_NEAR(id.ay_mps2, -1.0, 1e-6);
     EXPECT_NEAR(id.alpha_radps2, 0.6, 1e-6);
   }
+}
+
+// Guards: on a short self-crossing/out-and-back loop whose total length is
+// shorter than the default 1.5 m forward projection window, forward search
+// never jumps past an unvisited interior `stop = true` waypoint onto the
+// return leg or declares early completion before visiting and slowing at it.
+// REQ-DEV-15
+TEST(MpccControllerTest, ShortLoopNeverSkipsUnvisitedInteriorStopWaypoint) {
+  const std::vector<SpatialWaypoint> wps{
+      {.x_m = 0.0, .y_m = 0.0, .yaw_rad = 0.0},
+      {.x_m = 0.55, .y_m = 0.0, .yaw_rad = 0.0, .stop = true},
+      {.x_m = 0.0, .y_m = 0.06, .yaw_rad = 0.0, .stop = true},
+  };
+  const SpatialPath loop = SpatialPath::FromWaypoints(wps);
+  ASSERT_EQ(loop.stop_arc_lengths().size(), 1U);
+  const double s_stop = loop.stop_arc_lengths()[0];
+  ASSERT_LT(loop.total_length_m(), 1.5);
+
+  MpccConfig cfg;
+  cfg.position_tolerance_m = 0.025;
+  cfg.yaw_tolerance_rad = 0.025;
+  // Start at (0.0, 0.04): closer to final WP2 (0.0, 0.06) than start WP0
+  // (0.0, 0.0). Projection must stay on [0, s_stop] and drive toward WP1.
+  MpccController ctrl(cfg);
+  const MpccOutput first =
+      ctrl.step(loop, talos::geometry::SE2<double>(0.0, {0.0, 0.04}), 0.0, 0.0,
+                0.0, 0.02, SpeedsFrame::kField);
+  EXPECT_FALSE(first.finished);
+  EXPECT_FALSE(first.used_fallback);
+  EXPECT_LE(first.progress_s_m, s_stop + 1e-9);
+  EXPECT_GT(first.vx_mps, 0.0);
+
+  // Closed-loop run must actually visit WP1 (0.55, 0.0) at low speed before
+  // returning to WP2 (0.0, 0.06) and finishing cleanly.
+  const SimResult r = SimulateClosedLoop(loop, cfg, 0.02, 500,
+                                         SpeedsFrame::kField, -1, 0.0, 0.04);
+  EXPECT_TRUE(r.finished);
+  EXPECT_FALSE(r.any_fallback);
+  EXPECT_LT(r.final_pos_err_m, 0.03);
+  bool stopped_at_interior = false;
+  double max_x_m = 0.0;
+  for (std::size_t i = 1; i < r.poses.size(); ++i) {
+    const double px = r.poses[i].translation().x();
+    const double py = r.poses[i].translation().y();
+    max_x_m = std::max(max_x_m, px);
+    const double v_mps = std::hypot(px - r.poses[i - 1].translation().x(),
+                                    py - r.poses[i - 1].translation().y()) /
+                         0.02;
+    if (std::hypot(px - 0.55, py) <= MpccController::kStopReleaseRadius_m &&
+        v_mps <= MpccController::kStopReleaseSpeed_mps) {
+      stopped_at_interior = true;
+    }
+  }
+  EXPECT_TRUE(stopped_at_interior) << "max_x_m=" << max_x_m;
+  EXPECT_GT(max_x_m, 0.49);
 }
 
 }  // namespace
