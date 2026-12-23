@@ -28,18 +28,30 @@ cc_library(
 )
 
 cc_library(
+    name = "can_budget",
+    hdrs = ["can_budget.h"],
+    visibility = ["//talOS/systemcore:__pkg__"],
+    deps = [
+        "//talOS/hardware:codecs",
+        "//talOS/hardware:config",
+    ],
+)
+
+cc_library(
     name = "hal_backend",
     srcs = select({
         ":is_systemcore": [
             "phoenix_backend.cc",
             "phoenix_backend.h",
             "phoenix_config.h",
+            "phoenix_controls.h",
             "systemcore_hal_backend.cc",
         ],
         "//conditions:default": ["host_stub_backend.cc"],
     }),
     visibility = ["//talOS/systemcore:__pkg__"],
     deps = [
+        ":can_budget",
         ":ds_adapter",
         ":hal_interface",
         "//talOS/hardware:codecs",
@@ -107,6 +119,16 @@ alias(
     name = "systemcore_node",
     actual = ":hardware_node",
     visibility = ["//visibility:public"],
+)
+
+cc_test(
+    name = "can_budget_test",
+    size = "small",
+    srcs = ["can_budget_test.cc"],
+    deps = [
+        ":can_budget",
+        "@googletest//:gtest_main",
+    ],
 )
 
 cc_test(

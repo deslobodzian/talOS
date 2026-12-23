@@ -30,6 +30,7 @@
 #include "talOS/hardware/fixed_containers.h"
 #include "talOS/hardware/gateway.h"
 #include "talOS/hardware/messages.h"
+#include "talOS/systemcore/can_budget.h"
 
 namespace talos::systemcore {
 
@@ -85,6 +86,7 @@ class RealSystemCoreBackend final : public hardware::Backend {
   bool RestoreProLicence(std::size_t index);
   void SyncUnlicensedAndPruneUnavailable();
   void GroupSignalsByNetwork(const hardware::Config& c);
+  void SendNeutral(bool force);
 
   hardware::Config config_;
   std::mutex config_mutex_;
@@ -124,6 +126,7 @@ class RealSystemCoreBackend final : public hardware::Backend {
   uint64_t neutral_send_failure_count_{0};
   uint32_t last_sensor_fault_mask_{0};
   bool last_diagnostic_zeroed_{false};
+  can_budget::MotorTxThrottle tx_throttle_;
 };
 
 }  // namespace talos::systemcore
