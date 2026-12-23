@@ -634,7 +634,6 @@ class CheckLayerMappingTest(unittest.TestCase):
             "examples/mujoco_rig/BUILD",
             "bench/main_processor/BUILD",
             "studio/BUILD.bazel",
-            "controller_processor/rio/BUILD.bazel",
             "third_party/BUILD",
             "tools/BUILD",
         ]

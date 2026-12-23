@@ -1,4 +1,4 @@
-"""`robot deploy` verb: RoboRIO (--rio) and main-processor bundle deployment.
+"""`robot deploy` verb: main-processor bundle deployment.
 
 Strictly Python 3.9+ stdlib syntax.
 """
@@ -21,84 +21,6 @@ REV_DISPLAY_LEN = 12
 SHA_DISPLAY_LEN = 16
 
 
-def _cmd_deploy_rio(args: argparse.Namespace, repo_dir: str, cfg: Dict[str, Any]) -> int:
-    team = cfg["team"]
-    if team is None:
-        team = config.require_fact(
-            cfg, "robot", "team", "FRC team number (1..25599)",
-            "deploy.toml [robot].team", lambda s: config.validate_team(int(s)),
-        )
-    # Companion IPv4 must be explicitly stated (either CLI host IPv4 or deploy.toml IPv4), never silently derived.
-    _, bare_override = config._split_user_host(args.host or "")
-    companion = bare_override if (bare_override and config.is_ipv4_literal(bare_override)) else cfg["static_ip"]
-    if not companion:
-        if cfg["address"] and not config.is_ipv4_literal(config._split_user_host(cfg["address"])[1]):
-            config.fail(
-                f"deploy --rio requires an explicit IPv4 companion address (got {cfg['address']!r}); "
-                "set an IPv4 [main_processor].address in deploy.toml or pass an IPv4 host argument"
-            )
-            return 1
-        companion = config.require_fact(
-            cfg, "main_processor", "address", "Main processor IPv4 address for -Pcompanion",
-            "deploy.toml [main_processor].address", config.validate_ipv4_host,
-        )
-    config.validate_ipv4_host(companion, "companion")
-    if not cfg["address"]:
-        cfg["address"] = companion
-    target = config._ssh_target(cfg)
-    repo_abs = os.path.realpath(repo_dir)
-    gradlew_target = f"{workspace.talos_bazel_prefix(repo_abs)}//controller_processor/rio:gradlew"
-    cmd = [
-        "bazel", "run", gradlew_target, "--",
-        "deploy", f"-Pcompanion={companion}", f"-PteamNumber={team}",
-    ]
-    config.say(config._bold("Plan (RoboRIO):"))
-    config.say(f"  - Pre-flight enabled-robot safety gate on {target} (prefix {cfg['prefix']})")
-    config.say(f"  - {' '.join(cmd)}")
-    if args.dry_run:
-        config.say("dry-run complete: RoboRIO untouched")
-        return 0
-    try:
-        with transport.SshSession(target) as ssh:
-            s0 = ssh.stage0_probe()
-            if s0["os"] == "Darwin" and not s0["clt_ok"]:
-                gate: Dict[str, Any] = {
-                    "classification": "UNKNOWN_ENABLED",
-                    "code": "NO_CLT",
-                    "detail": "Xcode Command Line Tools missing on main processor",
-                }
-            else:
-                pre_res = ssh.call_agent("gate-and-restart", {
-                    "prefix": cfg["prefix"],
-                    "studio_port": cfg["studio_port"],
-                    "action": "none",
-                    "force": True,
-                    "allow_unknown_enabled": True,
-                }, use_sudo=False)
-                if not pre_res.get("ok") or not isinstance(pre_res.get("gate"), dict):
-                    gate = {
-                        "classification": "REFUSED",
-                        "code": "GATE_ERROR",
-                        "detail": str(pre_res.get("error") or "safety gate probe failed"),
-                    }
-                else:
-                    gate = pre_res["gate"]
-    except (RuntimeError, subprocess.TimeoutExpired) as exc:
-        gate = {
-            "classification": "UNKNOWN_ENABLED",
-            "code": "HOST_UNREACHABLE",
-            "detail": str(exc),
-        }
-    if not config._handle_gate_verdict(gate, args.force, args.allow_unknown_enabled, "RoboRIO deploy"):
-        return 1
-    p = subprocess.run(cmd, cwd=repo_dir)
-    if p.returncode != 0:
-        config.fail(f"RoboRIO deploy failed (exit {p.returncode})")
-        return p.returncode
-    config.say(f"RoboRIO program deployed (team={team}, companion={companion})")
-    return 0
-
-
 def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
     if args.enable_boot and args.no_restart:
         config.fail("--enable-boot loads and starts the boot service and cannot be combined with --no-restart")
@@ -107,8 +29,6 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
         repo_dir, host_override=args.host,
         target_override=args.target, no_studio=args.no_studio,
     )
-    if args.rio:
-        return _cmd_deploy_rio(args, repo_dir, cfg)
 
     if not cfg["address"]:
         cfg["address"] = config.require_fact(

@@ -1,13 +1,15 @@
 #pragma once
 
-// Fail-closed duty-cycle ceiling helper shared between RoboRIO PhoenixBackendIo
-// and the Lean 4 differential conformance harness (REQ-SAFE-07, REQ-SAFE-09,
-// REQ-OPS-51). Kept WPILib-free so standalone C++20 tools compile it directly.
+// Fail-closed duty-cycle ceiling helper shared between SystemCore's Phoenix 6
+// backend (`phoenix_config.h` / `phoenix_backend.cc`) and the Lean 4
+// differential conformance harness (`proofs/diff_check.py`, REQ-SAFE-07,
+// REQ-SAFE-09, REQ-OPS-51). Kept WPILib/Phoenix-free so standalone C++20 tools
+// compile it directly.
 
 #include <algorithm>
 #include <cmath>
 
-namespace talos::rio {
+namespace talos::systemcore {
 
 // Minimum valid battery voltage (V) below which division is unsafe or ADC is
 // invalid/disconnected, matching TalosProofs.VoltageSafety.kMinValidBatteryMv.
@@ -26,4 +28,4 @@ inline double VoltageDutyCap(double max_voltage, double battery_v) noexcept {
   return std::clamp(max_voltage / battery_v, 0.0, 1.0);
 }
 
-}  // namespace talos::rio
+}  // namespace talos::systemcore

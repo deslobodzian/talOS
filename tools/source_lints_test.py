@@ -122,10 +122,10 @@ VIOLATIONS = {
     },
     "layers-src": {"bench/main_processor/arm/arm.cc":
                    '#include "talOS/rtms/ring.h"\n'},
-    # Not under talOS/: any file there makes layers-src walk talOS's BUILD
-    # files, which the fixture does not have.
-    "wire-byte-order": {"controller_processor/rio/codec.cc":
-                        "LittleEndianWriter writer{out};\n"},
+    "wire-byte-order": {
+        "tools/wire_codecs.txt": "bench/codec.cc\n",
+        "bench/codec.cc": "void f(void* a, void* b) { memcpy(a, b, 4); }\n",
+    },
     # Built from parts so this file itself holds no hit.
     "year-agnostic": {"docs/ROBOT.md": "# Robot\n\nThe 20" + "26 robot.\n"},
     "file-sizes": {

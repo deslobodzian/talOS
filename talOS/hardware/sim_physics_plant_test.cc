@@ -909,10 +909,10 @@ TEST(SimPlant, DeviceResetLeavesTheJointMoving) {
   EXPECT_DOUBLE_EQ(rig.state.motors[0].velocity_rps, 30.0);
 }
 
-// REQ-DEV-37: a bound motor's soft limit stops its output toward the limit
-// and leaves the joint where the plant has it (the analytic model clamps
-// it); output away from the limit still drives. Torque current is judged by
-// its demand: +10 A while back-driven at -30 rps asks for negative volts
+// REQ-DEV-37, REQ-SAFE-48: a bound motor's soft limit stops its output toward
+// the limit and leaves the joint where the plant has it (the analytic model
+// clamps it); output away from the limit still drives. Torque current is judged
+// by its demand: +10 A while back-driven at -30 rps asks for negative volts
 // but forward torque.
 TEST(SimPlant, SoftLimitGatesOutputAndLeavesTheJoint) {
   struct Case {

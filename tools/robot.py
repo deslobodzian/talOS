@@ -8,7 +8,7 @@ Reads static robot facts from `<repo>/deploy.toml` (outside `robot.toml` so
 
 Verbs:
   provision [host]   Harden main processor, bootstrap SSH key, transactional net
-  deploy [host]      Build, gate, install, restart & verify (or --rio for RoboRIO)
+  deploy [host]      Build, gate, install, restart & verify bundle
   status [host]      Read-only main processor, live session & protocol status
   check [host]       Read-only audit with exact fix commands (--qualify runs mac_qualify)
   rollback [host]    Safe pre-gated rollback to previous bundle + live verify
@@ -26,7 +26,7 @@ Implementation is organized into cohesive, acyclic modules under
 - `transport.py`: SSH ControlMaster + stdin-framed `python3 -I` remote-agent RPC.
 - `workspace.py`: sibling deps, git clean check, Mach-O/ELF check, rsync, SSH config.
 - `provision.py`: `provision` verb.
-- `deploy.py`: `deploy` verb (`--rio` and main-processor push/remote-build).
+- `deploy.py`: `deploy` verb (main-processor push/remote-build).
 - `ops.py`: `status`, `check`, `rollback`, `logs`, `fetch`, `clean`, `sim`, and `review` verbs.
 - `diagnose.py`: `diagnose` verb.
 - `controls.py`: `controls` verb (operator controls map and collision detection).
@@ -76,9 +76,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_prov.add_argument("--write-ssh-config", action="store_true", help="Write ~/.ssh/config.d/talos-<host>.conf")
     p_prov.add_argument("--yes", action="store_true", help="Accept non-destructive prompts (e.g. headless CLT)")
 
-    p_dep = sub.add_parser("deploy", help="Build, gate, install, restart and verify bundle (or --rio for RoboRIO)")
+    p_dep = sub.add_parser("deploy", help="Build, gate, install, restart and verify bundle")
     p_dep.add_argument("host", nargs="?", default=None, help="Override main_processor.address")
-    p_dep.add_argument("--rio", action="store_true", help="Deploy RoboRIO program with derived -Pcompanion/-PteamNumber")
     p_dep.add_argument("--no-studio", action="store_true", help="Use bundles.no_studio target")
     p_dep.add_argument("--target", default=None, help="Override Bazel bundle target")
     p_dep.add_argument("--mode", choices=("auto", "push", "remote-build"), default="auto")

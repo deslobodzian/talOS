@@ -12,8 +12,8 @@ Modules (acyclic bottom-up dependency order):
   workspace rsync.
 - provision: `provision` verb (Stage 0 CLT preflight, build-host setup,
   hardening apply, offline `--nofetch` proof, transactional static Ethernet).
-- deploy: `deploy` verb (RoboRIO `--rio` and main-processor push/remote-build
-  with pre-flight, post-build, and atomic in-sudo enabled-robot gates).
+- deploy: `deploy` verb (main-processor push/remote-build with pre-flight,
+  post-build, and atomic in-sudo enabled-robot gates).
 - ops: `status`, `check`, `rollback`, `logs`, `fetch`, `clean`, `sim`, and
   `review` verbs.
 - diagnose: `diagnose` verb (1-command pit triage over fetched or local sessions).

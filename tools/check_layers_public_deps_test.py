@@ -416,8 +416,7 @@ class PublicLibraryDepsTest(unittest.TestCase):
                 ("private", 'cc_library(\n    name = "a",\n' + rtms),
                 ("framework only",
                  'cc_library(\n    name = "a",\n    visibility = [\n'
-                 '        ":__pkg__",\n        "//controller_processor/rio:'
-                 '__pkg__",\n        "//studio:__subpackages__",\n'
+                 '        ":__pkg__",\n        "//studio:__subpackages__",\n'
                  '        "//talOS:__subpackages__",\n'
                  '        "//tools:__pkg__",\n    ],\n' + rtms),
                 ("testonly",

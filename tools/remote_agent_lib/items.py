@@ -563,7 +563,7 @@ def _probe_build_host(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any
     setup_sh = req.get("setup_sh") or ""
     if not setup_sh or not os.path.isfile(setup_sh):
         return _item_res("build_host.toolchain", "fail", f"setup.sh missing at {setup_sh!r}")
-    p = host.run_as_user(ctx["user"], ["bash", setup_sh, "--check", "--no-rio", "--no-studio", "--no-lint"])
+    p = host.run_as_user(ctx["user"], ["bash", setup_sh, "--check", "--no-studio", "--no-lint"])
     if p.returncode == 0:
         return _item_res("build_host.toolchain", "ok", "toolchain ready", "setup.sh --check ok")
     return _item_res("build_host.toolchain", "fail", "incomplete", "setup.sh --check ok",

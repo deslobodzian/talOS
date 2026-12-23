@@ -509,7 +509,7 @@ class GcpSpotRunTest(unittest.TestCase):
         # Spot VMs and must carry the fork guard (never exposing WIF OIDC or
         # the shared bazel-remote cache to external fork PRs).
         gcp_uses = ci_uncommented.count("uses: ./.github/actions/gcp-spot-run")
-        self.assertEqual(gcp_uses, 5)
+        self.assertEqual(gcp_uses, 3)
         self.assertEqual(ci_uncommented.count(guard), gcp_uses)
         # No pull_request_target anywhere (would expose WIF OIDC to untrusted fork code),
         # and no workflow_call reusable workflow may declare id-token: write (GitHub Actions
@@ -562,7 +562,7 @@ class GcpSpotRunTest(unittest.TestCase):
         ci = _repo_file(".github/workflows/continuous-integration.yaml").read_text(encoding="utf-8")
         self.assertNotIn("apt-get install -y clang-format-18", ci)
         self.assertNotIn("apt-get install -y clang-tidy-18", ci)
-        # GCP Spot jobs (linux, rio-adapter) still use pre-baked clang-tidy-18
+        # GCP Spot jobs (linux) still use pre-baked clang-tidy-18
         # without installing clang18 via tools/clang18.sh; only hosted
         # ubuntu-latest clang-format uses tools/clang18.sh.
         jobs_section = ci.split("\njobs:\n", 1)[1]
@@ -640,8 +640,6 @@ class GcpSpotRunTest(unittest.TestCase):
             "linux",
             "sanitizers",
             "robot-repo",
-            "rio-adapter",
-            "rio-in-the-loop",
         }
         gh_jobs = {"changes", "macos", "buildifier", "clang-format", "lint", "gate"}
         self.assertEqual(set(jobs), gcp_jobs | gh_jobs)
@@ -657,18 +655,16 @@ class GcpSpotRunTest(unittest.TestCase):
             self.assertNotIn("gcp-spot-run", body, name)
             self.assertNotIn("id-token: write", body, name)
 
-        # All 6 heavy Spot jobs (linux, asan, tsan, robot-repo, rio-adapter,
-        # rio-in-the-loop) plus the persistent 1-vCPU/60-GB cache VM must fit
-        # simultaneously inside GCP's 32-vCPU global CPUS_ALL_REGIONS quota
-        # and 500-GB regional SSD_TOTAL_GB quota with headroom to spare.
+        # All 4 heavy Spot jobs (linux, asan, tsan, robot-repo) plus the
+        # persistent 1-vCPU/60-GB cache VM must fit simultaneously inside GCP's
+        # 32-vCPU global CPUS_ALL_REGIONS quota and 500-GB regional
+        # SSD_TOTAL_GB quota with headroom to spare.
         heavy_vcpu = 1  # bazel-remote-cache (e2-medium)
         heavy_disk = 60  # bazel-remote-cache pd-balanced
         for name, mult in (
             ("linux", 1),
             ("sanitizers", 2),  # asan + tsan matrix
             ("robot-repo", 1),
-            ("rio-adapter", 1),
-            ("rio-in-the-loop", 1),
         ):
             body = uncommented(jobs[name])
             vcpu = None

@@ -5,7 +5,7 @@ inside WSL2.
 
 Runs tools/setup.sh from a scratch repository copy against a controlled PATH
 containing only minimal POSIX utilities plus per-tool stubs, so every passing,
-missing, wrong-version and --no-{studio,rio,lint} path is exercised without
+missing, wrong-version and --no-{studio,lint} path is exercised without
 installing anything or depending on host-installed dev tools.
 """
 
@@ -62,11 +62,9 @@ class SetupShTest(unittest.TestCase):
 
         self.home = os.path.join(self.tmp, "home")
         self.cache = os.path.join(self.tmp, "cache")
-        self.gradle = os.path.join(self.tmp, "gradle")
         self.bin_dir = os.path.join(self.tmp, "bin")
         self.sys_bin = os.path.join(self.tmp, "sys_bin")
-        for d in (self.home, self.cache, self.gradle, self.bin_dir,
-                  self.sys_bin):
+        for d in (self.home, self.cache, self.bin_dir, self.sys_bin):
             os.makedirs(d, exist_ok=True)
 
         for tool in POSIX_TOOLS:
@@ -74,7 +72,6 @@ class SetupShTest(unittest.TestCase):
             self.assertIsNotNone(real, f"required POSIX tool missing: {tool}")
             os.symlink(real, os.path.join(self.sys_bin, tool))
 
-        self.fake_jdk = os.path.join(self.tmp, "jdk17")
         self.clt_dir = os.path.join(self.tmp, "clt")
         os.makedirs(self.clt_dir, exist_ok=True)
         self._install_passing_environment()
@@ -121,20 +118,6 @@ class SetupShTest(unittest.TestCase):
         self._stub("pnpm", 'echo "9.15.9"\n')
         self._stub("buildifier", 'echo "buildifier version: 8.2.1"\n')
 
-        put(
-            os.path.join(self.fake_jdk, "bin", "java"),
-            '#!/bin/sh\necho \'openjdk version "17.0.12"\' >&2\n',
-            0o755,
-        )
-        put(os.path.join(self.fake_jdk, "bin", "javac"), "#!/bin/sh\nexit 0\n",
-            0o755)
-
-        self.rio_gxx = os.path.join(
-            self.gradle, "toolchains", "frc", "2025", "roborio", "bin",
-            "arm-frc2025-linux-gnueabi-g++",
-        )
-        put(self.rio_gxx, "#!/bin/sh\nexit 0\n", 0o755)
-
         self.clang_home = os.path.join(self.cache, "talos", "clang-18")
         for tool in ("clang-format", "clang-tidy"):
             put(
@@ -144,17 +127,12 @@ class SetupShTest(unittest.TestCase):
             )
         put(os.path.join(self.clang_home, "version"), "18.1.8\n")
 
-    def _run_setup(self, *args, java_home=None):
+    def _run_setup(self, *args):
         env = {
             "HOME": self.home,
             "XDG_CACHE_HOME": self.cache,
-            "GRADLE_USER_HOME": self.gradle,
             "PATH": self.bin_dir + os.pathsep + self.sys_bin,
         }
-        if java_home is not None:
-            env["JAVA_HOME"] = java_home
-        elif self.fake_jdk is not None:
-            env["JAVA_HOME"] = self.fake_jdk
         return subprocess.run(
             ["bash", os.path.join(self.repo, "tools", "setup.sh"), *args],
             cwd=self.repo,
@@ -183,8 +161,7 @@ class SetupShTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, out)
         self.assertIn("check only", out)
         for name in ("python3", "bazel (bazelisk)", "node 22", "pnpm 9.15.9",
-                     "jdk 17", "roborio toolchain", "clang-format/tidy 18",
-                     "buildifier"):
+                     "clang-format/tidy 18", "buildifier"):
             self.assertRegex(out, rf"(?m)^{re.escape(name)}\s+ok\b", out)
 
     # REQ-DEV-12
@@ -192,7 +169,6 @@ class SetupShTest(unittest.TestCase):
         self._remove_stub("bazel")
         self._remove_stub("pnpm")
         self._remove_stub("buildifier")
-        os.remove(self.rio_gxx)
         os.remove(os.path.join(self.clang_home, "version"))
         if IS_MACOS:
             self._stub("xcode-select", "exit 1\n")
@@ -205,7 +181,6 @@ class SetupShTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1, out)
         self.assertRegex(out, r"(?m)^bazel \(bazelisk\)\s+missing\b", out)
         self.assertRegex(out, r"(?m)^pnpm 9\.15\.9\s+missing\b", out)
-        self.assertRegex(out, r"(?m)^roborio toolchain\s+missing\b", out)
         self.assertRegex(out, r"(?m)^clang-format/tidy 18\s+missing\b", out)
         self.assertRegex(out, r"(?m)^buildifier\s+missing\b", out)
         if IS_MACOS:
@@ -246,27 +221,23 @@ class SetupShTest(unittest.TestCase):
             self.assertRegex(out, r"(?m)^c\+\+ compiler\s+wrong-version\b", out)
 
     # REQ-DEV-12
-    def test_no_studio_no_rio_no_lint_skip_optional_groups(self):
+    def test_no_studio_and_no_lint_skip_optional_groups(self):
         self._remove_stub("node")
         self._remove_stub("pnpm")
         self._remove_stub("buildifier")
-        os.remove(self.rio_gxx)
         os.remove(os.path.join(self.clang_home, "version"))
 
         # Without the skip flags, --check fails.
-        failed = self._run_setup("--check", java_home="")
+        failed = self._run_setup("--check")
         self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
 
-        # With --no-studio, --no-rio, --no-lint, all three groups are skipped
+        # With --no-studio and --no-lint, both groups are skipped
         # and --check exits 0.
-        skipped = self._run_setup(
-            "--check", "--no-studio", "--no-rio", "--no-lint", java_home=""
-        )
+        skipped = self._run_setup("--check", "--no-studio", "--no-lint")
         out = skipped.stdout + skipped.stderr
         self.assertEqual(skipped.returncode, 0, out)
         self.assertRegex(out, r"(?m)^studio node/pnpm\s+skipped\s+--no-studio\b",
                          out)
-        self.assertRegex(out, r"(?m)^rio deps\s+skipped\s+--no-rio\b", out)
         self.assertRegex(out, r"(?m)^lint tools\s+skipped\s+--no-lint\b", out)
 
         # Each individual skip flag skips only its own group.
@@ -275,8 +246,6 @@ class SetupShTest(unittest.TestCase):
                          only_studio.stdout + only_studio.stderr)
         self.assertRegex(only_studio.stdout,
                          r"(?m)^studio node/pnpm\s+skipped\s+--no-studio\b")
-        self.assertRegex(only_studio.stdout,
-                         r"(?m)^roborio toolchain\s+missing\b")
         self.assertRegex(only_studio.stdout, r"(?m)^buildifier\s+missing\b")
 
     # REQ-DEV-12
@@ -321,13 +290,11 @@ class SetupShTest(unittest.TestCase):
         env = {
             "HOME": self.home,
             "XDG_CACHE_HOME": self.cache,
-            "GRADLE_USER_HOME": self.gradle,
-            "JAVA_HOME": self.fake_jdk,
             "PATH": self.bin_dir + os.pathsep + self.sys_bin,
         }
         r = subprocess.run(
             ["bash", os.path.join(evil_repo, "tools", "setup.sh"),
-             "--yes", "--no-studio", "--no-rio"],
+             "--yes", "--no-studio"],
             cwd=self.tmp,
             env=env,
             capture_output=True,

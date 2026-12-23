@@ -296,8 +296,8 @@ def check_dir(root, parent):
     makes it an in-tree robot root), under a top-level robot code root of
     check_layers.NODE_ROOTS (bench/, examples/) or under an in-tree robot's
     directory (one holding check_layers.ROBOT_CONFIG). Anywhere else its
-    nodes escape the AGENTS.md layer isolation checks (studio/, tools/, talOS/ and
-    controller_processor/ are not scanned, and studio/ sees privileged
+    nodes escape the AGENTS.md layer isolation checks (studio/, tools/, and
+    talOS/ are not scanned, and studio/ sees privileged
     targets) or the layer mapping refuses the new top-level directory. The
     path must be relative, without `..` and without a symlinked component,
     so where it lands is where it reads."""

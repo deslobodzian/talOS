@@ -43,8 +43,6 @@ jobs:
     env:
       DIFF_SCOPE: branch
     outputs:
-      rio_adapter: ${{ steps.classify.outputs.rio_adapter }}
-      rio_in_the_loop: ${{ steps.classify.outputs.rio_in_the_loop }}
       robot_repo: ${{ steps.classify.outputs.robot_repo }}
       buildifier: ${{ steps.classify.outputs.buildifier }}
       cpp: ${{ steps.classify.outputs.cpp }}
@@ -142,13 +140,13 @@ jobs:
             cat "$RUNNER_TEMP/ci_changes.out" >> "$GITHUB_OUTPUT"
           else
             echo "::warning::ci_changes: base copy exited nonzero; falling back to all-true"
-            for k in rio_adapter rio_in_the_loop robot_repo buildifier cpp sanitizers; do
+            for k in robot_repo buildifier cpp sanitizers; do
               echo "$k=true" >> "$GITHUB_OUTPUT"
             done
           fi
         else
           echo "ci_changes: tools/ci_changes.py absent at $BASE; running all"
-          for k in rio_adapter rio_in_the_loop robot_repo buildifier cpp sanitizers; do
+          for k in robot_repo buildifier cpp sanitizers; do
             echo "$k=true" >> "$GITHUB_OUTPUT"
           done
         fi
@@ -459,97 +457,6 @@ jobs:
         path: ${{ runner.temp }}/failed-tests/
         if-no-files-found: ignore
 
-  rio-adapter:
-    name: RIO adapter (GradleRIO)
-    needs: changes
-    if: ${{ needs.changes.result == 'success' && (github.event_name != 'pull_request' || github.base_ref != 'main' || needs.changes.outputs.rio_adapter == 'true') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 35
-    permissions:
-      contents: read
-      id-token: write
-    env:
-      USE_GCP: ${{ vars.GCP_PROJECT_ID != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
-    steps:
-    - *checkout
-
-    - name: Build, test, and clang-tidy RIO adapter on GCP Spot VM
-      if: ${{ env.USE_GCP == 'true' }}
-      uses: ./.github/actions/gcp-spot-run
-      with:
-        project_id: ${{ vars.GCP_PROJECT_ID }}
-        wif_provider: ${{ vars.GCP_WIF_PROVIDER }}
-        service_account: ${{ vars.GCP_CI_SERVICE_ACCOUNT }}
-        vm_name: talos-rio-adapter-${{ github.run_id }}-${{ github.run_attempt }}
-        machine_type: ${{ vars.GCP_AUX_MACHINE_TYPE || 'c2d-standard-4' }}
-        disk_gb: '50'
-        max_minutes: '30'
-        script: |
-          (
-            cd controller_processor/rio
-            echo "==> Install RoboRIO toolchain"
-            ./gradlew installRoboRioToolchain
-            echo "==> Desktop adapter test"
-            ./gradlew phoenixTest
-            echo "==> RoboRIO target build"
-            ./gradlew buildRio -Pcompanion=10.0.0.2
-            echo "==> Generate RoboRIO compilation database"
-            ./gradlew setupCompileCommands
-          )
-          echo "==> Run clang-tidy on RoboRIO sources (pre-baked clang-tidy-18)"
-          python3 tools/run_rio_clang_tidy.py
-
-    - name: Require GCP Spot CI (no hosted compute fallback)
-      if: ${{ env.USE_GCP != 'true' }}
-      run: *require-gcp-spot
-
-  rio-in-the-loop:
-    name: RoboRIO program in the loop (WPILib sim)
-    needs: changes
-    if: ${{ needs.changes.result == 'success' && (github.event_name != 'pull_request' || github.base_ref != 'main' || needs.changes.outputs.rio_in_the_loop == 'true') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    permissions:
-      contents: read
-      id-token: write
-    env:
-      USE_GCP: ${{ vars.GCP_PROJECT_ID != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
-    steps:
-    - *checkout
-
-    - name: Run RoboRIO-in-the-loop on GCP Spot VM
-      if: ${{ env.USE_GCP == 'true' }}
-      uses: ./.github/actions/gcp-spot-run
-      with:
-        project_id: ${{ vars.GCP_PROJECT_ID }}
-        wif_provider: ${{ vars.GCP_WIF_PROVIDER }}
-        service_account: ${{ vars.GCP_CI_SERVICE_ACCOUNT }}
-        vm_name: talos-rio-loop-${{ github.run_id }}-${{ github.run_attempt }}
-        machine_type: ${{ vars.GCP_AUX_MACHINE_TYPE || 'c2d-standard-4' }}
-        disk_gb: '50'
-        max_minutes: '40'
-        artifact_name: rio-in-the-loop
-        script: |
-          echo "==> Build the main-processor side"
-          bazel build --noshow_progress \
-            //bench/main_processor/swerve_module:all \
-            //talOS/bridge:hardware_node
-          (
-            cd controller_processor/rio
-            echo "==> Install RoboRIO toolchain"
-            ./gradlew installRoboRioToolchain
-            echo "==> Keep Phoenix simulation device files in memory"
-            mkdir -p /dev/shm/ctre_sim && ln -sfn /dev/shm/ctre_sim ctre_sim
-            echo "==> Build and start desktop simulation once"
-            TALOS_SIM_DS=0 TALOS_SIM_RUN_MS=2000 timeout 900 ./gradlew -Pheadless simulateNative
-          )
-          echo "==> Swerve module against the RoboRIO program"
-          timeout 600 python3 tools/test_rio_in_the_loop.py --wpilib --output-dir "$ARTIFACTS_DIR"
-
-    - name: Require GCP Spot CI (no hosted compute fallback)
-      if: ${{ env.USE_GCP != 'true' }}
-      run: *require-gcp-spot
-
   buildifier:
     name: Buildifier (changed Starlark files)
     needs: changes
@@ -696,8 +603,6 @@ jobs:
       - sanitizers
       - robot-repo
       - macos
-      - rio-adapter
-      - rio-in-the-loop
       - buildifier
       - clang-format
       - lint
@@ -720,8 +625,6 @@ jobs:
         gated_keys = {
             'sanitizers': 'sanitizers',
             'robot-repo': 'robot_repo',
-            'rio-adapter': 'rio_adapter',
-            'rio-in-the-loop': 'rio_in_the_loop',
             'buildifier': 'buildifier',
             # Gates clang-format only; linux's clang-tidy steps stay ungated inside linux.
             'clang-format': 'cpp',

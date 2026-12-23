@@ -298,15 +298,14 @@ class TraceTest(unittest.TestCase):
         self.assertIn("REQ-SAFE-01", out)
         self.assertIn("unknown", out)
 
-    def test_gradlerio_studio_vitest_and_bench_tiers(self):
-        # GradleRIO phoenixTest and Studio Vitest test files count as fast
-        # (unit/component), and bench-only tiers skip Bazel tier enforcement.
+    def test_studio_vitest_and_bench_tiers(self):
+        # Studio Vitest test files count as fast (unit/component), and
+        # bench-only tiers skip Bazel tier enforcement.
         failures, out = check(tree(**{
             "docs/REQUIREMENTS.md": catalogue(
-                row("REQ-SAFE-01", "P0", tier="unit"),
                 row("REQ-SAFE-02", "P0", tier="unit"),
                 row("REQ-SAFE-03", "P0",
-                    tier="bench (RoboRIO build and console)"),
+                    tier="bench (SystemCore build and console)"),
                 scope=("`talOS/node`",)),
             "talOS/node/BUILD": (
                 'cc_test(\n    name = "node_test",\n'
@@ -314,8 +313,6 @@ class TraceTest(unittest.TestCase):
                 '    tags = ["e2e"],\n)\n'
             ),
             "talOS/node/node_test.cc": "// REQ-SAFE-03\nTEST(Bench, X) {}\n",
-            "controller_processor/rio/src/test/cpp/Foo_test.cpp":
-                "// REQ-SAFE-01\nTEST(Rio, Fast) {}\n",
             "studio/tests/view.test.tsx":
                 "// REQ-SAFE-02\ntest('fast', () => {});\n",
         }))

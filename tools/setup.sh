@@ -5,13 +5,12 @@
 # (Homebrew). Development only; robot deployment is tools/deploy.sh. Windows
 # users run this script inside a WSL2 Ubuntu shell. Reference: README.md.
 #
-#   ./tools/setup.sh [--check] [--yes] [--no-studio] [--no-rio] [--no-lint] [--verify]
+#   ./tools/setup.sh [--check] [--yes] [--no-studio] [--no-lint] [--verify]
 #
 #   --check      report every component; install nothing; exit 1 if a
 #                required one is missing or the wrong version
 #   --yes        no prompts (passes -y / --noconfirm to the package manager)
 #   --no-studio  skip Node 22 + pnpm (Studio's pnpm loop)
-#   --no-rio     skip JDK 17 and ./gradlew installRoboRioToolchain
 #   --no-lint    skip clang-format/clang-tidy 18 (pip wheels, used by
 #                tools/format.sh and tools/tidy.sh), buildifier
 #   --verify     afterwards build the launcher and the bench robot's nodes,
@@ -24,7 +23,6 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-RIO_DIR="$ROOT/controller_processor/rio"
 # talOS's own robot (a team's robot lives in its own repository).
 ROBOT_CONFIG="bench/main_processor/configuration/robot.toml"
 
@@ -41,15 +39,12 @@ BUILDIFIER_SHA256_amd64="6ceb7b0ab7cf66fceccc56a027d21d9cc557a7f34af37d2101edb56
 BUILDIFIER_SHA256_arm64="3baa1cf7eb41d51f462fdd1fff3a6a4d81d757275d05b2dd5f48671284e9a1a5"
 PNPM_VERSION="9.15.9"
 NODE_MAJOR=22
-JDK_MAJOR=17
 LLVM_MAJOR=18
 GCC_MIN=13
-FRC_YEAR=2026
 
 CHECK=0
 YES=0
 STUDIO=1
-RIO=1
 LINT=1
 VERIFY=0
 
@@ -60,7 +55,6 @@ YFLAG=""
 DISTRO=""
 APT_UPDATED=0
 CLT_OK=1
-JDK17_HOME=""
 ORIG_PATH="$PATH"
 
 NAMES=()
@@ -111,7 +105,6 @@ while [ $# -gt 0 ]; do
     --check) CHECK=1 ;;
     --yes|-y) YES=1 ;;
     --no-studio) STUDIO=0 ;;
-    --no-rio) RIO=0 ;;
     --no-lint) LINT=0 ;;
     --verify) VERIFY=1 ;;
     -h|--help) usage; exit 0 ;;
@@ -322,8 +315,8 @@ install_cxx() {
 }
 
 # --- python3 -----------------------------------------------------------------
-# rules_python bootstraps with a system python3; tools/test_rio_in_the_loop.py and
-# the CI clang-tidy script use it directly.
+# rules_python bootstraps with a system python3; CI clang-tidy and lint
+# scripts use it directly.
 detect_python() {
   have python3 || { DETAIL="python3 not found"; return 1; }
   # /usr/bin/python3 on macOS is a stub that pops the CLT installer.
@@ -459,75 +452,6 @@ install_pnpm() {
     && run env COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack prepare "pnpm@$PNPM_VERSION" --activate
 }
 
-# --- rio: jdk 17, roborio toolchain -----------------------------------------
-java_major() { "$1" -version 2>&1 | sed -n 's/.*version "\([0-9][0-9]*\).*/\1/p' | sed -n '1p'; }
-find_jdk17() {
-  local c cands=()
-  [ -n "${JAVA_HOME:-}" ] && cands+=("$JAVA_HOME")
-  cands+=("$HOME/wpilib/$FRC_YEAR/jdk")
-  if [ "$OS" = macos ]; then
-    c="$(/usr/libexec/java_home -v "$JDK_MAJOR" 2>/dev/null)" && cands+=("$c")
-  else
-    for c in /usr/lib/jvm/*; do [ -d "$c" ] && cands+=("$c"); done
-  fi
-  if have java; then
-    c="$(readlink -f "$(command -v java)" 2>/dev/null)" && cands+=("${c%/bin/java}")
-  fi
-  for c in "${cands[@]}"; do
-    if [ -x "$c/bin/java" ] && [ -x "$c/bin/javac" ] && [ "$(java_major "$c/bin/java")" = "$JDK_MAJOR" ]; then
-      printf '%s\n' "$c"
-      return 0
-    fi
-  done
-  return 1
-}
-detect_jdk() {
-  JDK17_HOME="$(find_jdk17)" || { JDK17_HOME=""; DETAIL="no JDK $JDK_MAJOR found"; return 1; }
-  DETAIL="$JDK17_HOME"
-  # gradlew uses JAVA_HOME, else the java on PATH.
-  local active=""
-  if [ -n "${JAVA_HOME:-}" ]; then active="$JAVA_HOME"
-  elif have java; then active="$(readlink -f "$(command -v java)" 2>/dev/null)"; active="${active%/bin/java}"
-  fi
-  if [ "$active" != "$JDK17_HOME" ] && { [ -z "$active" ] || [ "$(java_major "$active/bin/java" 2>/dev/null)" != "$JDK_MAJOR" ]; }; then
-    hint "GradleRIO needs JDK $JDK_MAJOR: export JAVA_HOME=$JDK17_HOME before ./gradlew or ./sim.sh"
-  fi
-}
-install_jdk() {
-  local ok=0
-  case "$PM" in
-    apt) pkg_install openjdk-17-jdk && ok=1 ;;
-    dnf) pkg_install java-17-openjdk-devel && ok=1 ;;
-    pacman) pkg_install jdk17-openjdk && ok=1 ;;
-    brew) run brew install --cask temurin@17 && ok=1 ;;
-  esac
-  [ "$ok" = 1 ] && return 0
-  hint "No JDK $JDK_MAJOR package here: install Temurin 17 (https://adoptium.net/installation/) or the WPILib $FRC_YEAR installer (bundles one in ~/wpilib/$FRC_YEAR/jdk)"
-  return 1
-}
-
-# GradleRIO names the toolchain dir after its toolchain year, which lags the
-# season (GradleRIO 2026.x installs frc/2025), so accept any year. With the
-# WPILib installer present GradleRIO uses its copy in ~/wpilib/<year>/roborio
-# ("Valid Toolchain found! FRCHome") and installs nothing under ~/.gradle.
-detect_rio() {
-  local base g
-  base="${GRADLE_USER_HOME:-$HOME/.gradle}/toolchains/frc"
-  for g in "$base"/*/roborio/bin/*-g++ "$HOME/wpilib/$FRC_YEAR/roborio/bin/"*-g++; do
-    if [ -x "$g" ]; then DETAIL="${g%/bin/*}"; return 0; fi
-  done
-  DETAIL="not installed in $base/<year>/roborio or ~/wpilib/$FRC_YEAR/roborio"
-  return 1
-}
-install_rio() {
-  [ -n "$JDK17_HOME" ] || { warn "RoboRIO toolchain needs JDK $JDK_MAJOR first"; return 1; }
-  if LC_ALL=C grep -q $'\r' "$RIO_DIR/gradlew"; then
-    hint "gradlew has CRLF line endings (Windows checkout): run git ls-files -z -- '*.sh' '*gradlew' | xargs -0 sed -i 's/\\r\$//' from the repo root"
-    return 1
-  fi
-  (cd "$RIO_DIR" && run env JAVA_HOME="$JDK17_HOME" bash ./gradlew installRoboRioToolchain)
-}
-
 # --- lint: clang-format/clang-tidy 18, buildifier ---------------------------
 # CI's clang 18 comes from the PyPI wheels in a private venv (tools/clang18.sh),
 # so no system package and the same binaries on Linux and macOS arm64.
@@ -634,13 +558,6 @@ if [ "$STUDIO" = 1 ]; then
   component "pnpm $PNPM_VERSION" detect_pnpm install_pnpm
 else
   record "studio node/pnpm" skipped "--no-studio"
-fi
-
-if [ "$RIO" = 1 ]; then
-  component "jdk $JDK_MAJOR" detect_jdk install_jdk
-  component "roborio toolchain" detect_rio install_rio
-else
-  record "rio deps" skipped "--no-rio"
 fi
 
 if [ "$LINT" = 1 ]; then

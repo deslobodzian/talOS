@@ -28,8 +28,6 @@ RSYNC_WORKSPACE_EXCLUDES: Tuple[str, ...] = (
     "--exclude", "bazel-*",
     "--exclude", "studio/node_modules",
     "--exclude", "studio/dist",
-    "--exclude", "controller_processor/rio/.gradle",
-    "--exclude", "controller_processor/rio/build",
     "--exclude", ".DS_Store",
 )
 
@@ -99,10 +97,7 @@ def _find_talos_dir(repo_abs: str, siblings: List[str], require_qualify: bool = 
 
 def talos_bazel_prefix(repo_abs: str) -> str:
     """Return `""` inside a talOS checkout, else `@<talos_repo>` (default `@talos`)."""
-    rio_dir = os.path.join(repo_abs, "controller_processor", "rio")
-    if (os.path.isfile(os.path.join(rio_dir, "BUILD.bazel"))
-            or os.path.isfile(os.path.join(rio_dir, "BUILD"))
-            or os.path.isfile(os.path.join(repo_abs, "talOS", "launcher", "BUILD"))
+    if (os.path.isfile(os.path.join(repo_abs, "talOS", "launcher", "BUILD"))
             or os.path.isfile(os.path.join(repo_abs, "talOS", "launcher", "BUILD.bazel"))):
         return ""
     module_file = os.path.join(repo_abs, "MODULE.bazel")

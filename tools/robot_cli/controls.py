@@ -80,7 +80,7 @@ AUTO_SELECTION_KEYS: Tuple[str, ...] = (
     "selection_previous_direction_index", "selection_previous_deg",
 )
 AUTO_DISCOVERY_SKIP_DIRS = frozenset({
-    "controller_processor", "docs", "examples", "frc",
+    "docs", "examples", "frc",
     "studio", "talOS", "talos", "third_party", "tools",
 })
 

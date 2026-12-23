@@ -1,5 +1,5 @@
-"""Tests for sim.sh --config, failed-build diagnostics, WPILib session-lock
-checks, CLI flags and fast-path stops.
+"""Tests for sim.sh --config, failed-build diagnostics, CLI flags and
+fast-path stops.
 
 Each runs sim.sh in sim_sh_test_support's scratch workspace. The cases that
 wait on sim.sh's real-time stop are //tools:sim_sh_stop_test's.
@@ -9,15 +9,13 @@ import glob
 import os
 import shlex
 import shutil
-import signal
-import subprocess
 import unittest
 
 from tools import sharded_test_loader
 from tools.sim_sh_test_support import CONFIG, ROBOT, SimShTestCase, put
 from tools.test_support import run_cli
 
-WPILIB_EFFECTIVE = {"robot": {}, "studio": {}}
+NO_GATEWAY_EFFECTIVE = {"robot": {}, "studio": {}}
 DEFAULT_TIMEOUT_S = 60
 FAST_TIMEOUT_S = 15
 SHORT_TIMEOUT_S = 8
@@ -31,30 +29,6 @@ class SimShConfigTest(SimShTestCase):
             env.pop("TALOS_SIM_LOG_DIR", None)
         return run_cli(["bash", self.sim, *args], cwd=self.root, env=env,
                        timeout=timeout)
-
-    def _lock_stub(self, message):
-        return (
-            "#!/bin/sh\n"
-            'if [ "$1" = "--check-session-lock" ]; then\n'
-            f'  echo {shlex.quote(message)} >&2\n'
-            "  exit 1\n"
-            "fi\n"
-            "exit 0\n"
-        )
-
-    def _build_writes_launcher_bazel(self, build_marker, launcher_script):
-        lp = shlex.quote(self.launcher_path)
-        return (
-            'if [ "$1" = build ]; then\n'
-            f'  echo build > {shlex.quote(build_marker)}\n'
-            f'  mkdir -p {shlex.quote(os.path.dirname(self.launcher_path))}\n'
-            f'  printf %s {shlex.quote(launcher_script)} > {lp}\n'
-            f'  chmod 755 {lp}\n'
-            "  exit 0\n"
-            "fi\n"
-            '[ "$1" = run ] && exit 0\n'
-            'echo "bazel stub: $*" >&2; exit 97\n'
-        )
 
     # REQ-DEV-23
     def test_a_config_path_names_one_file_in_the_repository(self):
@@ -149,87 +123,6 @@ class SimShConfigTest(SimShTestCase):
         self.assertEqual(len(recorded), 80)
         self.assertEqual(recorded[0], "build-line-01")
         self.assertEqual(recorded[-1], "build-line-80")
-
-    # REQ-OPS-20
-    def test_wpilib_mode_checks_session_lock_before_build_and_before_gradlew(self):
-        # In WPILib mode, sim.sh runs `launcher --check-session-lock`
-        # before `bazel build` if the launcher binary already exists, and again
-        # right before starting `./gradlew simulateNative` after the build.
-        build_marker = os.path.join(self.tmp, "bazel_build_called")
-        gradle_marker = os.path.join(self.tmp, "gradlew_called")
-        self.write_gradlew(f"echo called > {shlex.quote(gradle_marker)}\nexit 0\n")
-
-        # Case 1: launcher already exists and reports a held lock -> fails
-        # before `bazel build` and before `gradlew`.
-        self.write_launcher(self._lock_stub(
-            "launcher: another launcher (pid 4242) is running a session"))
-        self._setup_fast_stubs(
-            effective=WPILIB_EFFECTIVE,
-            bazel_body=(
-                f'if [ "$1" = build ]; then echo build > {shlex.quote(build_marker)}; exit 0; fi\n'
-                '[ "$1" = run ] && exit 0\n'
-                'echo "bazel stub: $*" >&2; exit 97\n'
-            ),
-        )
-        proc = self._run_sim_args("--config", CONFIG, "--headless",
-                                  "--no-studio", log_name="sim_logs_lock1")
-        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-        self.assertIn("pid 4242", proc.stderr)
-        self.assertFalse(os.path.exists(build_marker),
-                         "bazel build should not run when prebuilt launcher sees held lock")
-        self.assertFalse(os.path.exists(gradle_marker),
-                         "gradlew should not start when session lock is held")
-
-        # Case 2: launcher did not exist before build; build creates it and
-        # post-build lock check fails before `gradlew simulateNative`.
-        os.remove(self.launcher_path)
-        self.fake_bin.add("bazel", self._build_writes_launcher_bazel(
-            build_marker,
-            self._lock_stub(
-                "launcher: another launcher (pid 5151) is running a session")))
-        proc2 = self._run_sim_args("--config", CONFIG, "--headless",
-                                   "--no-studio", log_name="sim_logs_lock2")
-        self.assertEqual(proc2.returncode, 1, proc2.stdout + proc2.stderr)
-        self.assertTrue(os.path.exists(build_marker),
-                        "bazel build should run when launcher is not yet built")
-        self.assertIn("pid 5151", proc2.stderr)
-        self.assertFalse(os.path.exists(gradle_marker),
-                         "gradlew must not start when post-build session lock check fails")
-
-    # REQ-OPS-20
-    def test_wpilib_mode_stale_prebuilt_launcher_falls_through_to_build(self):
-        # A stale pre-build launcher that rejects --check-session-lock (or
-        # fails for a non-holder reason) must fall through to `bazel build`
-        # instead of aborting before rebuilding; the post-build check remains
-        # strict and reports non-holder failures accurately.
-        build_marker = os.path.join(self.tmp, "bazel_build_stale")
-        gradle_marker = os.path.join(self.tmp, "gradlew_stale")
-        self.write_gradlew(f"echo called > {shlex.quote(gradle_marker)}\nexit 0\n")
-
-        # Stale pre-build launcher rejects --check-session-lock as unknown.
-        self.write_launcher(
-            'echo "launcher error: unknown argument: --check-session-lock" >&2\n'
-            "exit 1\n"
-        )
-        # Build replaces it with a current launcher that fails the post-build
-        # check with a non-holder error (e.g. unwritable lock file).
-        self._setup_fast_stubs(
-            effective=WPILIB_EFFECTIVE,
-            bazel_body=self._build_writes_launcher_bazel(
-                build_marker,
-                self._lock_stub(
-                    "launcher: cannot open the session lock /tmp/lock: Permission denied")),
-        )
-        proc = self._run_sim_args("--config", CONFIG, "--headless",
-                                  "--no-studio", log_name="sim_logs_stale")
-        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-        self.assertTrue(os.path.exists(build_marker),
-                        "stale pre-build launcher must fall through to bazel build")
-        self.assertFalse(os.path.exists(gradle_marker),
-                         "post-build check must remain strict before gradlew")
-        self.assertIn("Permission denied", proc.stderr)
-        self.assertIn("session lock check failed", proc.stderr)
-        self.assertNotIn("another session holds the session lock", proc.stderr)
 
     # REQ-DEV-05
     def test_missing_value_for_duration_s_or_http_port_exits_2(self):
@@ -331,69 +224,6 @@ class SimShConfigTest(SimShTestCase):
                 self.assertLess(idx + 1, len(gateway_args), gateway_args)
                 self.assertEqual(gateway_args[idx + 1], value, gateway_args)
 
-    def _assert_signal_during_wpilib_wait_exits(self, sig, expected_rc):
-        self._setup_fast_stubs(effective=WPILIB_EFFECTIVE)
-        launcher_marker = os.path.join(self.tmp, f"launcher_started_{sig.name}")
-        self.write_launcher(
-            '[ "$1" = "--check-session-lock" ] && exit 0\n'
-            f"echo started > {shlex.quote(launcher_marker)}\n"
-            "exit 0\n"
-        )
-        self.write_gradlew("exec sleep 60\n")
-
-        def preexec():
-            signal.signal(signal.SIGINT, signal.SIG_DFL)
-
-        proc = subprocess.Popen(
-            ["bash", self.sim, "--config", CONFIG, "--headless", "--no-studio"],
-            cwd=self.root, env=self.sim_env(f"sim_logs_sig_{sig.name}"),
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-            start_new_session=True, preexec_fn=preexec)
-        seen = []
-        try:
-            for line in proc.stdout:
-                seen.append(line)
-                if "waiting for the simulation to come up" in line:
-                    break
-            else:
-                self.fail(f"sim.sh exited before WPILib wait: {''.join(seen)}")
-            if sig == signal.SIGINT:
-                # Group SIGINT (Ctrl-C) reaches synchronous grep/ps children in
-                # the WPILib wait loop so Bash WCE cannot discard the trap; the
-                # async gradlew subshell ignores SIGINT.
-                os.killpg(proc.pid, sig)
-            else:
-                os.kill(proc.pid, sig)
-            rest, _ = proc.communicate(timeout=SHORT_TIMEOUT_S)
-            out = "".join(seen) + (rest or "")
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            proc.communicate()
-            self.fail(
-                f"sim.sh did not exit after {sig.name} during WPILib wait loop")
-        finally:
-            if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                proc.wait()
-        self.assertEqual(proc.returncode, expected_rc, out)
-        self.assertIn("sim.sh: shutting down", out)
-        self.assertFalse(os.path.exists(launcher_marker),
-                         "launcher must not start after signal during WPILib wait")
-
-    # REQ-DEV-05
-    def test_sigterm_during_wpilib_wait_exits_143(self):
-        self._assert_signal_during_wpilib_wait_exits(signal.SIGTERM, 143)
-
-    # REQ-DEV-05
-    def test_sigint_during_wpilib_wait_exits_130(self):
-        self._assert_signal_during_wpilib_wait_exits(signal.SIGINT, 130)
-
     # REQ-DEV-05, REQ-OPS-08
     def test_clean_launcher_exit_skips_cleanup_sleep(self):
         self._setup_fast_stubs()
@@ -474,39 +304,23 @@ class SimShConfigTest(SimShTestCase):
                 self.assertIn("--gamepad", gw2)
                 self.assertEqual(gw2[gw2.index("--gamepad") + 1], expected_gp)
 
-    # REQ-DEV-05, REQ-DEV-06
-    def test_headless_alliance_passed_to_gradlew_env(self):
-        self._setup_fast_stubs(effective=WPILIB_EFFECTIVE)
-        self.write_launcher(
-            '[ "$1" = "--check-session-lock" ] && exit 0\nexit 0\n')
-        rio_env_file = os.path.join(self.tmp, "rio_env")
-        self.write_gradlew(
-            f'printf "%s\\n" "$TALOS_SIM_DS_ALLIANCE" > {shlex.quote(rio_env_file)}\n'
-            'echo "Robot program starting"\n'
-            "exit 0\n"
-        )
-        self.write_graph_launcher(after_graph="exit 0\n")
-        proc = self._run_sim_args(
-            "--config", CONFIG, "--headless", "--no-studio",
-            "--alliance", "red", log_name="sim_logs_headless_alliance",
-            timeout=FAST_TIMEOUT_S)
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        with open(rio_env_file, encoding="utf-8") as f:
-            self.assertEqual(f.read().strip(), "red")
-
     # REQ-DEV-05
     def test_cli_validation_and_error_exit_paths(self):
         for args, expected_rc, needle in (
                 (("--unknown-flag",), 2, "unknown argument"),
-                (("--gateway-arg", "--foo"), 2, "--gateway-arg requires --sim-gateway"),
-                (("--gamepad",), 2, "--gamepad requires --sim-gateway"),
+                (("--rio",), 2, "unknown argument"),
+                (("--no-gateway", "--gateway-arg", "--foo"), 2,
+                 "--gateway-arg requires --sim-gateway"),
+                (("--no-gateway", "--gamepad"), 2,
+                 "--gamepad requires --sim-gateway"),
                 (("--gamepad=",), 2, "--gamepad needs a non-empty spec"),
-                (("--no-rio", "--alliance", "red"), 2,
-                 "--alliance requires --headless or --sim-gateway"),
-                (("--rio", "--sim-gateway"), 1,
-                 "--sim-gateway conflicts with the WPILib simulation"),
-                (("--sim-gateway", "--rio"), 1,
-                 "--sim-gateway conflicts with the WPILib simulation"),
+                (("--no-gateway", "--alliance", "red"), 2,
+                 "--alliance requires --sim-gateway"),
+                (("--no-gateway", "--mode-schedule", "teleop:5"), 2,
+                 "--mode-schedule requires --sim-gateway"),
+                (("--no-gateway", "--joystick-schedule",
+                  "0:axes=0;buttons=0;pov=-1"), 2,
+                 "--joystick-schedule requires --sim-gateway"),
                 (("--config",), 2, "--config needs an argument"),
                 (("--gateway-arg",), 2, "--gateway-arg needs an argument"),
                 (("--mode-schedule",), 2, "--mode-schedule needs an argument"),
@@ -521,7 +335,7 @@ class SimShConfigTest(SimShTestCase):
                 self.assertIn(needle, proc.stderr)
 
         # --sim-gateway fails closed when config sets no [robot] sim_gateway.
-        self._setup_fast_stubs(effective=WPILIB_EFFECTIVE)
+        self._setup_fast_stubs(effective=NO_GATEWAY_EFFECTIVE)
         proc = self._run_sim_args(
             "--config", CONFIG, "--sim-gateway", "--no-studio",
             log_name="sim_logs_no_gw", timeout=FAST_TIMEOUT_S)

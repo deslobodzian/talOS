@@ -140,7 +140,7 @@ MACRO_DEFAULT_VISIBILITY = {"talos_messages": ("//visibility:public",)}
 # robot, example or bench package, tools/scaffold_testdata's goldens, a
 # package_group) lets robot code depend on the target.
 _FRAMEWORK_ONLY_VISIBILITY = ("//talOS:", "//talOS/", "//studio:",
-                              "//studio/", "//controller_processor/")
+                              "//studio/")
 
 
 def _robot_visible(entries):

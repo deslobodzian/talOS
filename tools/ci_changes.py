@@ -3,11 +3,10 @@
 
 Reads the NUL-delimited, rename-expanded diff (`git diff --name-only -z
 --no-renames <base> HEAD`) and emits boolean job gates for
-`rio_adapter`, `rio_in_the_loop`, `robot_repo`, `buildifier`, `cpp`, and
-`sanitizers`.
+`robot_repo`, `buildifier`, `cpp`, and `sanitizers`.
 
 Classification semantics (REQ-DEV-52):
-1. Fail-closed outer guard (all 6 keys): any non-`pull_request` event (`push`
+1. Fail-closed outer guard (all 4 keys): any non-`pull_request` event (`push`
    to `main`, `workflow_dispatch`, etc.), any pull request whose `base_ref` is
    not `main`, any empty diff, or any change touching `WORKFLOW_SELF`
    (`tools/ci_changes.py`, `.github/workflows/continuous-integration.yaml`,
@@ -20,7 +19,7 @@ Classification semantics (REQ-DEV-52):
 2. Rename expansion (`--no-renames`) emits both old and new paths, and `-z`
    avoids quoting issues on paths containing spaces, quotes, or newlines.
 3. `linux`, `macos`, and `lint` are never classified here.
-4. Every one of the 6 keys uses a strict fail-closed skip-allowlist
+4. Every one of the 4 keys uses a strict fail-closed skip-allowlist
    (`can_skip_<key>`): a key emits `false` ONLY when every changed path is
    explicitly proved unable to affect that job. Any unknown top-level file,
    unknown directory, new `.github/workflows/*.yaml`, `sim.sh`, `tools/clang18.sh`,
@@ -38,8 +37,6 @@ import sys
 from collections.abc import Callable, Iterable
 
 OUTPUT_KEYS = (
-    "rio_adapter",
-    "rio_in_the_loop",
     "robot_repo",
     "buildifier",
     "cpp",
@@ -55,7 +52,7 @@ WORKFLOW_SELF = frozenset({
 })
 
 # Exact non-CI root dotfiles and sibling workflow files that cannot affect any
-# of the 6 path-gated jobs in continuous-integration.yaml. Any new or unknown
+# of the 4 path-gated jobs in continuous-integration.yaml. Any new or unknown
 # workflow under `.github/workflows/` is outside this set and fails closed.
 NON_CI_EXACT = frozenset({
     ".gitignore",
@@ -105,38 +102,6 @@ STUDIO_ROOT_SUFFIXES = (
     ".mjs",
 )
 
-# Exact root files never read by GradleRIO (`controller_processor/rio`) or
-# `tools/run_rio_clang_tidy.py`.
-RIO_ADAPTER_SKIP_ROOT_FILES = frozenset({
-    ".clang-format",
-    "BUILD.bazel",
-    "MODULE.bazel",
-    "MODULE.bazel.lock",
-    "REPO.bazel",
-    ".bazelignore",
-    ".bazelversion",
-    ".bazelrc",
-    "talos.bazelrc",
-})
-RIO_ADAPTER_SKIP_PREFIXES = (
-    "bench/",
-    "studio/",
-    "examples/",
-    "frc/",
-    "tools/scaffold_testdata/",
-)
-
-# Exact root files never read by the RoboRIO-in-the-loop job.
-RIO_IN_THE_LOOP_SKIP_ROOT_FILES = frozenset({
-    ".clang-format",
-    ".clang-tidy",
-})
-RIO_IN_THE_LOOP_SKIP_PREFIXES = (
-    "studio/",
-    "examples/",
-    "tools/scaffold_testdata/",
-)
-
 # Exact root files and sibling subtrees never read by `examples/robot_repo`,
 # `examples/wrist_repo`, or `tools/check_robot_repo_scaffold.sh`. Unknown new
 # directories under `examples/` stay outside this tuple so they fail closed.
@@ -157,7 +122,6 @@ ROBOT_REPO_SKIP_PREFIXES = (
 # stay outside these allowlists so they fail closed.
 KNOWN_SOURCE_TREES = (
     "bench/",
-    "controller_processor/",
     "examples/",
     "frc/",
     "studio/",
@@ -209,8 +173,6 @@ BUILDIFIER_SKIP_EXACT = frozenset({
     "studio/pnpm-lock.yaml",
     "studio/.gitignore",
     "studio/bridge/.clang-tidy",
-    "controller_processor/rio/.gitignore",
-    "controller_processor/rio/gradlew",
     "examples/robot_repo/.bazelrc",
     "examples/robot_repo/.bazelversion",
     "examples/wrist_repo/.bazelrc",
@@ -238,8 +200,6 @@ NON_CPP_TREE_BASENAMES = frozenset({"BUILD", "BUILD.bazel"})
 CPP_SKIP_EXACT = frozenset({
     "REPO.bazel",
     "studio/.gitignore",
-    "controller_processor/rio/.gitignore",
-    "controller_processor/rio/gradlew",
     "examples/robot_repo/MODULE.bazel",
     "examples/robot_repo/.bazelversion",
     "examples/wrist_repo/MODULE.bazel",
@@ -309,40 +269,6 @@ def can_skip_sanitizers(path: str) -> bool:
     return _is_studio_web_asset(p)
 
 
-def can_skip_rio_adapter(path: str) -> bool:
-    """True iff `path` is in the strict skip-allowlist for `rio-adapter`."""
-    p = _normalize(path)
-    if not _is_clean_relative(p) or p in WORKFLOW_SELF:
-        return False
-    if p in NON_CI_EXACT or p in RIO_ADAPTER_SKIP_ROOT_FILES:
-        return True
-    if p.endswith(".md") and not p.startswith(("controller_processor/", "talOS/")):
-        return True
-    if p.startswith(RIO_ADAPTER_SKIP_PREFIXES):
-        return True
-    if _is_tools_non_runtime_file(p) or p in ("tools/BUILD", "tools/sync_manifest.bzl"):
-        return True
-    return False
-
-
-def can_skip_rio_in_the_loop(path: str) -> bool:
-    """True iff `path` is in the strict skip-allowlist for `rio-in-the-loop`."""
-    p = _normalize(path)
-    if not _is_clean_relative(p) or p in WORKFLOW_SELF:
-        return False
-    if p in NON_CI_EXACT or p in RIO_IN_THE_LOOP_SKIP_ROOT_FILES:
-        return True
-    if p.endswith(".md") and not p.startswith(
-        ("bench/", "controller_processor/", "talOS/", "third_party/")
-    ):
-        return True
-    if p.startswith(RIO_IN_THE_LOOP_SKIP_PREFIXES):
-        return True
-    if _is_tools_non_runtime_file(p):
-        return True
-    return False
-
-
 def can_skip_robot_repo(path: str) -> bool:
     """True iff `path` is in the strict skip-allowlist for `robot-repo`."""
     p = _normalize(path)
@@ -358,7 +284,6 @@ def can_skip_robot_repo(path: str) -> bool:
             "talOS/",
             "studio/",
             "tools/",
-            "controller_processor/",
             "examples/robot_repo/",
             "examples/wrist_repo/",
         ))
@@ -421,8 +346,6 @@ def can_skip_cpp(path: str) -> bool:
 
 
 SKIP_PREDICATES: dict[str, Callable[[str], bool]] = {
-    "rio_adapter": can_skip_rio_adapter,
-    "rio_in_the_loop": can_skip_rio_in_the_loop,
     "robot_repo": can_skip_robot_repo,
     "buildifier": can_skip_buildifier,
     "cpp": can_skip_cpp,

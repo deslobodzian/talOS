@@ -1081,7 +1081,7 @@ py_test(
     deps = [":bazel_query"],
 )
 
-# tools/prepush.sh [--ref C] [--keep] [--full] [--skip-gradle] [--skip-studio]
+# tools/prepush.sh [--ref C] [--keep] [--full] [--skip-studio]
 # AGENTS.md pre-push checks on a clean,
 # read-only worktree of the commit; tools/make_sources_read_only.py is CI's
 # read-only step, and tools/check_host_includes.py runs after the build. The
@@ -1271,41 +1271,6 @@ py_test(
     deps = ["@rules_python//python/runfiles"],
 )
 
-# Cohesive modules backing tools/test_rio_in_the_loop.py (REQ-DEV-06, REQ-DEV-25).
-py_library(
-    name = "rio_loop_lib",
-    srcs = [
-        "rio_loop/__init__.py",
-        "rio_loop/config.py",
-        "rio_loop/judges.py",
-        "rio_loop/protocol.py",
-        "rio_loop/relay.py",
-        "rio_loop/session_lock.py",
-    ],
-    deps = ["//talOS/introspection:lock_file_py"],
-)
-
-# python3 tools/test_rio_in_the_loop.py: its narrowing of the bench config
-# to the subject's subsystem (subject_config), pure text in and out, and its
-# judges of the RoboRIO program's States, and its session gate, held to the
-# launcher's own session lock check.
-py_test(
-    name = "test_rio_in_the_loop_test",
-    size = "small",
-    srcs = [
-        "test_rio_in_the_loop.py",
-        "test_rio_in_the_loop_test.py",
-    ],
-    data = ["//talOS/launcher"],
-    legacy_create_init = False,
-    main = "test_rio_in_the_loop_test.py",
-    deps = [
-        ":rio_loop_lib",
-        "//talOS/introspection:lock_file_py",
-        "@rules_python//python/runfiles",
-    ],
-)
-
 # python3 tools/check_host_includes.py DIR (CI's Linux job and tools/prepush.sh, after the build)
 # No compile read a header from the host's include tree but the C library's,
 # the kernel's and the C++ standard library's.
@@ -1367,21 +1332,6 @@ py_test(
         ":sharded_test_loader",
         "@rules_python//python/runfiles",
     ],
-)
-
-# python3 tools/run_rio_clang_tidy.py (CI's rio-adapter job)
-# Sanitizes GradleRIO's compile_commands.json and runs clang-tidy-18 over
-# controller_processor/rio/src/main/cpp and src/main/include.
-py_test(
-    name = "run_rio_clang_tidy_test",
-    size = "small",
-    srcs = [
-        "run_clang_tidy.py",
-        "run_rio_clang_tidy.py",
-        "run_rio_clang_tidy_test.py",
-    ],
-    legacy_create_init = False,
-    main = "run_rio_clang_tidy_test.py",
 )
 
 # python3 tools/ci_changes.py (.github/workflows/continuous-integration.yaml)
@@ -1479,7 +1429,7 @@ py_test(
 )
 
 # tools/setup.sh --check (REQ-DEV-12): syntax check and component detection
-# (passing, missing, wrong-version, --no-studio/--no-rio/--no-lint) with a
+# (passing, missing, wrong-version, --no-studio/--no-lint) with a
 # stubbed PATH so nothing installs or depends on host tools.
 py_test(
     name = "setup_test",
@@ -1609,8 +1559,7 @@ py_test(
 )
 
 # tools/robot.py pit-triage verbs (logs --node/--tail/--session, fetch
-# --latest/--last, diagnose) and deploy --rio safety gate + repo-mode target
-# resolution (REQ-OPS-56).
+# --latest/--last, diagnose) tests (REQ-OPS-56).
 py_test(
     name = "robot_pit_test",
     size = "small",

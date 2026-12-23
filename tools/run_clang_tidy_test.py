@@ -174,12 +174,11 @@ class MainHeaderFilterTest(unittest.TestCase):
             "studio/other/b.h": "",
             "studio/other/b.cc": '#include "studio/other/b.h"\n',
             "third_party/c.h": "",
-            "controller_processor/rio/d.h": "",
         }
         rc, out = _run_main_in_repo(
             files,
             lambda root: [{"directory": root, "file": rel} for rel in files if rel.endswith(".cc")],
-            ["talOS/a.h", "studio/other/b.h", "third_party/c.h", "controller_processor/rio/d.h"],
+            ["talOS/a.h", "studio/other/b.h", "third_party/c.h"],
         )
         errors = [line for line in out.splitlines() if line.startswith("::error")]
         self.assertEqual(len(errors), 1, out)

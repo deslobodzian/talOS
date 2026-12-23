@@ -1,11 +1,11 @@
 """Unit and stub-transport tests for tools/robot.py (REQ-OPS-56).
 
-Verifies deploy.toml parsing and derivation, missing-fact refusal, RoboRIO
--Pcompanion/-PteamNumber derivation, Stage 0 constant preflight before Python
-on fresh Macs lacking CLT, SSH ControlMaster cleanup, transactional static
-network confirmation, pre-build & atomic post-sudo enabled-robot gating,
-UNKNOWN_ENABLED confirmation gate, push/remote-build modes, rollback safety,
-status protocol-mismatch reporting, logs, fetch, and clean.
+Verifies deploy.toml parsing and derivation, missing-fact refusal, Stage 0
+constant preflight before Python on fresh Macs lacking CLT, SSH ControlMaster
+cleanup, transactional static network confirmation, pre-build & atomic
+post-sudo enabled-robot gating, UNKNOWN_ENABLED confirmation gate,
+push/remote-build modes, rollback safety, status protocol-mismatch reporting,
+logs, fetch, and clean.
 """
 
 import ast
@@ -241,9 +241,6 @@ with open({bazel_log!r}, "a", encoding="utf-8") as f:
     f.write(" ".join(sys.argv[1:]) + "\\n")
 if "cquery" in sys.argv:
     print("bazel-bin/main_processor/robot_bundle")
-    sys.exit(0)
-if "run" in sys.argv and any(a.endswith("//controller_processor/rio:gradlew") for a in sys.argv):
-    print("stub gradlew deploy ok:", " ".join(sys.argv[1:]))
     sys.exit(0)
 if "build" in sys.argv:
     if "//studio:web_dist" in sys.argv:
@@ -520,34 +517,6 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
             for mod in (robot_config, ra_common):
                 with self.assertRaises(ValueError, msg=repr(non_str)):
                     mod.validate_ipv4_host(non_str)  # type: ignore[arg-type]
-
-    # REQ-OPS-56
-    def test_deploy_rio_requires_explicit_ipv4_companion_and_team(self):
-        repo_mdns, _ = self._make_repo(
-            deploy_toml=self._deploy_toml(address="robot-mini.local", ssh_user=None, bundle=None),
-            layout="solo",
-        )
-        h = self._make_harness()
-        ref = self.run_cli(h, repo_mdns, "deploy", "--rio", "--dry-run")
-        self.assertNotEqual(ref.returncode, 0, ref.stdout + ref.stderr)
-        self.assertIn("explicit IPv4", ref.stderr)
-
-        srv_dis = self._start_studio({
-            "/telemetry.json": (200, {"age_ms": 10, "channels": {"hw/state/driver_station/enabled": {"value": 0}}}),
-        })
-        repo, _ = self._make_repo(
-            deploy_toml=self._deploy_toml(
-                h["remote_prefix"], address="10.12.34.15",
-                studio_port=srv_dis.port, bundle=None),
-            layout="solo",
-        )
-        p = self.run_cli(h, repo, "deploy", "--rio")
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        with open(h["bazel_log"], encoding="utf-8") as f:
-            logged = f.read()
-        for needle in ("-Pcompanion=10.12.34.15", "-PteamNumber=1234",
-                       "@talos//controller_processor/rio:gradlew"):
-            self.assertIn(needle, logged)
 
     # REQ-OPS-56
     def test_stage0_detects_missing_clt_before_invoking_remote_python(self):
@@ -857,7 +826,7 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
         out = st.stdout + st.stderr
         self.assertEqual(st.returncode, 0, out)
         self.assertIn("PROTOCOL MISMATCH", out)
-        self.assertIn("./robot deploy --rio", out)
+        self.assertIn("redeploy matching bundle", out)
 
         for extra in ((), ("--no-restart",)):
             rb = self.run_cli(h, repo, "rollback", "--no-warm-up", *extra)

@@ -16,7 +16,8 @@ on:
       - 'talOS/rtms/rtms.cc'
       - 'frc/driver/field_oriented.h'
       - 'frc/autonomous/match_session.h'
-      - 'controller_processor/rio/src/main/cpp/PhoenixBackendIo.cpp'
+      - 'talOS/systemcore/voltage_duty_cap.h'
+      - 'talOS/systemcore/phoenix_backend.cc'
       - '.github/workflows/code-proofs.yaml'
   pull_request:
     paths:
@@ -28,7 +29,8 @@ on:
       - 'talOS/rtms/rtms.cc'
       - 'frc/driver/field_oriented.h'
       - 'frc/autonomous/match_session.h'
-      - 'controller_processor/rio/src/main/cpp/PhoenixBackendIo.cpp'
+      - 'talOS/systemcore/voltage_duty_cap.h'
+      - 'talOS/systemcore/phoenix_backend.cc'
       - '.github/workflows/code-proofs.yaml'
   workflow_dispatch: {}
 

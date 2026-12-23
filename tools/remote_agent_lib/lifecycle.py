@@ -331,7 +331,7 @@ def verb_setup_build_host(req: Dict[str, Any]) -> Dict[str, Any]:
     if not setup_sh or not os.path.isfile(setup_sh):
         return {"ok": False, "error": f"setup.sh not found at {setup_sh!r}"}
     env = common._with_brew_path()
-    p = subprocess.run(["bash", setup_sh, "--yes", "--no-rio", "--no-studio", "--no-lint"], env=env)
+    p = subprocess.run(["bash", setup_sh, "--yes", "--no-studio", "--no-lint"], env=env)
     return {
         "ok": p.returncode == 0,
         "returncode": p.returncode,

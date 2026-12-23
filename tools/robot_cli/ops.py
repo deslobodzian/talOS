@@ -83,7 +83,7 @@ def cmd_status(args: argparse.Namespace, repo_dir: str) -> int:
             if tel.get("protocol_mismatch") in (1, True, "1"):
                 config.warn(
                     f"PROTOCOL MISMATCH (main processor={tel.get('protocol_version_id')}, "
-                    f"RoboRIO={tel.get('mismatched_protocol_version_id')}); fix: ./robot deploy --rio"
+                    f"gateway={tel.get('mismatched_protocol_version_id')}); fix: redeploy matching bundle"
                 )
         bc = res.get("boot_check") or {}
         config.say(f"boot:     {'ok' if bc.get('ok') else 'FAIL'}")

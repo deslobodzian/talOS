@@ -171,8 +171,6 @@ def test_source_lanes(files, read):
                     joined = _normalize_pkg_src(package, src)
                     if joined is not None:
                         lanes.setdefault(joined, set()).add(lane)
-        elif path.startswith("controller_processor/rio/src/test/cpp/"):
-            lanes.setdefault(path, set()).add("fast")
         elif (path.startswith(("studio/tests/", "studio/auto/tests/")) and
               re.search(r"\.test\.tsx?$", path)):
             lanes.setdefault(path, set()).add("fast")

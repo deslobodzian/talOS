@@ -29,7 +29,10 @@ cc_library(
 
 cc_library(
     name = "can_budget",
-    hdrs = ["can_budget.h"],
+    hdrs = [
+        "can_budget.h",
+        "voltage_duty_cap.h",
+    ],
     visibility = ["//talOS/systemcore:__pkg__"],
     deps = [
         "//talOS/hardware:codecs",

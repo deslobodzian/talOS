@@ -2,9 +2,8 @@
 SIGTERM, that a second stop signal during its teardown still leaves it
 waiting for the launcher, that a stop reaching a child it has just forked
 still stops it, that stops during the build, graph wait, Studio wait and
-before the main loop end it promptly, how promptly it leaves when the WPILib
-simulation exits early, and that SIGTERM to this test kills the sim.sh groups
-it started.
+before the main loop end it promptly, and that SIGTERM to this test kills
+the sim.sh groups it started.
 
 Each runs sim.sh in sim_sh_test_support's scratch workspace, on stub
 processes that take real time (the integration lane, REQ-DEV-25).
@@ -20,7 +19,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import time
 import unittest
 
 from tools.sim_sh_test_support import CONFIG, SimShTestCase, put
@@ -63,8 +61,6 @@ atexit.register(_kill_active_groups)
 # than taking whichever bash is first on PATH.
 STOP_BASH = "/bin/bash" if sys.platform == "darwin" else "bash"
 WAIT_DEADLINE_S = 10
-WPILIB_HANG_BOUND_S = 20
-WPILIB_PROMPT_EXIT_S = 5
 _SIGTERM_BIT = 1 << (signal.SIGTERM - 1)
 
 
@@ -599,31 +595,6 @@ class SimShStopTest(SimShTestCase):
             "sim.sh blocked on launcher instead of exiting after main loop",
             143)
         self._assert_pid_file_dead(pid_file)
-
-    # REQ-DEV-05, REQ-DEV-06
-    def test_wpilib_early_exit_without_failure_marker_exits_promptly(self):
-        self._setup_fast_stubs(effective={"robot": {}, "studio": {}})
-        self.write_launcher(
-            '[ "$1" = "--check-session-lock" ] && exit 0\nexit 0\n')
-        # Prompt is counted from gradlew's exit, which the stub marks: sim.sh
-        # must leave within 5 s of it instead of waiting out the 120 s it
-        # gives the simulation to start.
-        exited = os.path.join(self.tmp, "gradlew_exited")
-        self.write_gradlew(
-            'echo "JAVA_HOME is not set" >&2\n'
-            f"touch {shlex.quote(exited)}\nexit 1\n"
-        )
-        proc = self._start_sim("sim_logs_rio_early", "--headless",
-                               "--no-studio", shell="bash",
-                               stderr=subprocess.PIPE)
-        stdout, stderr = self._finish(proc, WPILIB_HANG_BOUND_S,
-                                      "sim.sh did not exit")
-        left = time.time()
-        self.assertEqual(proc.returncode, 1, stdout + stderr)
-        self.assertLess(left - os.path.getmtime(exited), WPILIB_PROMPT_EXIT_S,
-                        stdout + stderr)
-        self.assertIn("JAVA_HOME is not set", stderr)
-        self.assertIn("exited before starting", stderr)
 
     # REQ-DEV-05: when Bazel times out this target with SIGTERM, the test
     # process must kill every sim.sh process group it started rather than

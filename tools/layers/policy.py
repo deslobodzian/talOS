@@ -64,7 +64,7 @@ BESIDE_THE_STACK = (
 # never depends on them. An in-tree robot (robot_roots) joins it, NODE_ROOTS
 # and CC_NODE_DEP_ROOTS without being listed. tools/scaffold_testdata holds
 # new_subsystem's goldens, scaffolded robot nodes built by `bazel build //...`.
-OUTSIDE_TALOS = ("bench", "controller_processor", "examples", "frc", "studio",
+OUTSIDE_TALOS = ("bench", "examples", "frc", "studio",
                  "tools/scaffold_testdata")
 # What makes a top-level directory an in-tree robot: the layout
 # `new_robot` writes (bench/ has it too).
@@ -260,7 +260,6 @@ SCANNED_SOURCE_ROOTS = (
 EXCLUDED_SOURCE_PREFIXES = (
     "talOS/",
     "third_party/",
-    "controller_processor/",
     "studio/",
     "tools/",
 )

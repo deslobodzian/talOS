@@ -19,12 +19,6 @@
 # duration on it: a setTimeout(0) turn, or a clock read that is itself the
 # test's subject.
 
-controller_processor/rio/src/test/cpp/ConfigStore_test.cpp clock 6 gradle: the config saver's real thread; steady_clock deadlines only bound a hang (TESTING.md §6.3)
-controller_processor/rio/src/test/cpp/PhoenixBackend_foc_torque_test.cpp clock 8 gradle: CTRE's Phoenix 6 simulator advances on the real clock; reads poll its status frames until a 10 s deadline that bounds a hang
-controller_processor/rio/src/test/cpp/PhoenixBackend_recovery_test.cpp clock 1 gradle: CTRE's Phoenix 6 simulator advances on the real clock; reads poll its status frames until a 10 s deadline that bounds a hang
-controller_processor/rio/src/test/cpp/PhoenixBackend_test.cpp clock 8 gradle: CTRE's Phoenix 6 simulator advances on the real clock; reads poll its status frames until a 10 s deadline that bounds a hang
-controller_processor/rio/src/test/cpp/PhoenixBackend_test.cpp sleep 4 gradle: CTRE's Phoenix 6 simulator advances on the real clock; reads are paced 10 ms apart as PumpReads paces them
-controller_processor/rio/src/test/cpp/RioLog_test.cpp clock 2 gradle: the logger's real thread held in a blocked write; the elapsed bound shows a burst of posts did not wait for it
 bench/main_processor/simulation/cpp_full_graph_sim_test.py clock 1 e2e: writes --schedule-start-file's time zero, read on the node clock (Poller::now) the real sim_gateway counts its schedules from (talOS/simulation/README.md)
 bench/main_processor/simulation/soak_test.py clock 3 integration: //bench/main_processor/simulation:soak_sigterm_test runs the soak's start-up in a real child process under a fake launcher until a real SIGTERM; as //bench/main_processor/simulation:soak_test (soak) it injects kills and stalls on the real clock (TESTING.md §2); time.time_ns between two node-clock reads maps the manifest's wall times onto the node clock
 bench/main_processor/simulation/soak_test.py sleep 4 integration: //bench/main_processor/simulation:soak_sigterm_test runs the soak's start-up in a real child process under a fake launcher until a real SIGTERM; as //bench/main_processor/simulation:soak_test (soak) it injects kills and stalls on the real clock (TESTING.md §2)
@@ -97,9 +91,6 @@ talOS/telemetry/dashboard_layout.cc io 1 construction-only: ParseDashboardLayout
 talOS/telemetry/node.h io 1 construction-only: ReportPages prints the channel/page budget to std::cerr once in Telemetry's constructor (and --describe-only), never in update()
 talOS/telemetry/node.h random 1 construction-only: RandomStreamId generates a per-process stream_id via std::random_device once in Telemetry's constructor, never in update()
 tools/scaffold_sim_test.py clock 1 e2e: writes --schedule-start-file's time zero, read on the node clock (Poller::now) the real sim_gateway counts its schedules from (talOS/simulation/README.md)
-tools/sim_sh_stop_test.py clock 1 integration: sim.sh on real stub processes; one read stamps sim.sh's exit against the mtime its gradlew stub left, the 5 s bound on how promptly it leaves after gradlew's exit
-tools/test_rio_in_the_loop.py clock 9 fast: //tools:test_rio_in_the_loop_test imports it with its `time` replaced by a fake that reads one fixed instant and fails on a wait, so the fast lane reads no real clock and waits for nothing; CI's rio-in-the-loop job runs it as a script, the RoboRIO program in the loop on its real clock; deadlines only bound a hang (TESTING.md §2); host_sleep_seconds checks the host did not sleep (TESTING.md §6.7), and monotonic_us reads CLOCK_MONOTONIC, the RoboRIO program's own clock, so a State's sample_us and the relay's times compare
-tools/test_rio_in_the_loop.py sleep 2 fast: //tools:test_rio_in_the_loop_test imports it with its `time` replaced by a fake that reads one fixed instant and fails on a wait, so the fast lane reads no real clock and waits for nothing; CI's rio-in-the-loop job runs it as a script, where the sleeps pace process bring-up (TESTING.md §2)
 
 # Observed baseline, not reviewed exemptions. When the lint learned a
 # pattern, the hits it already had were recorded here with exact counts so

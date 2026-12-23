@@ -102,8 +102,6 @@ class ClassifyChangesTest(unittest.TestCase):
         self.assertEqual(
             flags,
             {
-                "rio_adapter": False,
-                "rio_in_the_loop": False,
                 "robot_repo": False,
                 "buildifier": False,
                 "cpp": False,
@@ -121,8 +119,6 @@ class ClassifyChangesTest(unittest.TestCase):
                 self.assertEqual(
                     flags,
                     {
-                        "rio_adapter": False,
-                        "rio_in_the_loop": False,
                         "robot_repo": True,
                         "buildifier": False,
                         "cpp": False,
@@ -132,7 +128,7 @@ class ClassifyChangesTest(unittest.TestCase):
                 )
 
     # REQ-DEV-52
-    def test_studio_frontend_web_assets_skip_cpp_rio_and_sanitizers(self) -> None:
+    def test_studio_frontend_web_assets_skip_cpp_and_sanitizers(self) -> None:
         flags, _ = ci_changes.classify_changes(
             [
                 "studio/src/app.ts",
@@ -147,8 +143,6 @@ class ClassifyChangesTest(unittest.TestCase):
             base_ref="main",
         )
         self.assertTrue(flags["robot_repo"])
-        self.assertFalse(flags["rio_adapter"])
-        self.assertFalse(flags["rio_in_the_loop"])
         self.assertFalse(flags["buildifier"])
         self.assertFalse(flags["cpp"])
         self.assertFalse(flags["sanitizers"])
@@ -182,8 +176,6 @@ class ClassifyChangesTest(unittest.TestCase):
             (
                 "studio/bridge/main.cc",
                 {
-                    "rio_adapter": False,
-                    "rio_in_the_loop": False,
                     "robot_repo": True,
                     "buildifier": False,
                     "cpp": True,
@@ -193,8 +185,6 @@ class ClassifyChangesTest(unittest.TestCase):
             (
                 "bench/main_processor/swerve_module/swerve_module.cc",
                 {
-                    "rio_adapter": False,
-                    "rio_in_the_loop": True,
                     "robot_repo": False,
                     "buildifier": False,
                     "cpp": True,
@@ -204,8 +194,6 @@ class ClassifyChangesTest(unittest.TestCase):
             (
                 "examples/superstructure/cpp/elevator.cc",
                 {
-                    "rio_adapter": False,
-                    "rio_in_the_loop": False,
                     "robot_repo": False,
                     "buildifier": False,
                     "cpp": True,
@@ -226,8 +214,6 @@ class ClassifyChangesTest(unittest.TestCase):
             (
                 "frc/drivetrain/swerve_drivetrain.cc",
                 {
-                    "rio_adapter": False,
-                    "rio_in_the_loop": True,
                     "robot_repo": True,
                     "buildifier": False,
                     "cpp": True,
@@ -237,8 +223,6 @@ class ClassifyChangesTest(unittest.TestCase):
             (
                 "frc/kinematics/swerve.h",
                 {
-                    "rio_adapter": False,
-                    "rio_in_the_loop": True,
                     "robot_repo": True,
                     "buildifier": False,
                     "cpp": True,
@@ -248,8 +232,6 @@ class ClassifyChangesTest(unittest.TestCase):
             (
                 "frc/drivetrain/BUILD",
                 {
-                    "rio_adapter": False,
-                    "rio_in_the_loop": True,
                     "robot_repo": True,
                     "buildifier": True,
                     "cpp": False,
@@ -259,8 +241,6 @@ class ClassifyChangesTest(unittest.TestCase):
             (
                 "frc/simulation/field_glb.py",
                 {
-                    "rio_adapter": False,
-                    "rio_in_the_loop": True,
                     "robot_repo": True,
                     "buildifier": False,
                     "cpp": False,
@@ -270,8 +250,6 @@ class ClassifyChangesTest(unittest.TestCase):
             (
                 "frc/drivetrain/drive_message.fbs",
                 {
-                    "rio_adapter": False,
-                    "rio_in_the_loop": True,
                     "robot_repo": True,
                     "buildifier": False,
                     "cpp": False,
@@ -281,8 +259,6 @@ class ClassifyChangesTest(unittest.TestCase):
             (
                 "frc/trajectory/testdata/curve.traj",
                 {
-                    "rio_adapter": False,
-                    "rio_in_the_loop": True,
                     "robot_repo": True,
                     "buildifier": False,
                     "cpp": False,
@@ -292,8 +268,6 @@ class ClassifyChangesTest(unittest.TestCase):
             (
                 "frc/unknown.xyz",
                 {
-                    "rio_adapter": False,
-                    "rio_in_the_loop": True,
                     "robot_repo": True,
                     "buildifier": True,
                     "cpp": True,
@@ -326,7 +300,6 @@ class ClassifyChangesTest(unittest.TestCase):
         root_tidy, _ = ci_changes.classify_changes(
             [".clang-tidy"], event="pull_request", base_ref="main"
         )
-        self.assertTrue(root_tidy["rio_adapter"])
         self.assertTrue(root_tidy["cpp"])
         self.assertTrue(root_tidy["sanitizers"])
         self.assertFalse(root_tidy["buildifier"])
@@ -337,8 +310,6 @@ class ClassifyChangesTest(unittest.TestCase):
         self.assertEqual(
             root_fmt,
             {
-                "rio_adapter": False,
-                "rio_in_the_loop": False,
                 "robot_repo": False,
                 "buildifier": False,
                 "cpp": True,
@@ -361,8 +332,6 @@ class ClassifyChangesTest(unittest.TestCase):
             "sim.sh",
             "tools/clang18.sh",
             "tools/setup.sh",
-            "tools/run_rio_clang_tidy.py",
-            "tools/test_rio_in_the_loop.py",
             "tools/unknown_new_tool.py",
             "tools/unknown_new_tool.sh",
             "scripts/build-ci-image.sh",
@@ -419,10 +388,8 @@ class ClassifyChangesTest(unittest.TestCase):
             base_ref="main",
         )
         self.assertTrue(flags["buildifier"])
-        self.assertTrue(flags["rio_in_the_loop"])
         self.assertTrue(flags["sanitizers"])
         self.assertFalse(flags["cpp"])
-        self.assertFalse(flags["rio_adapter"])
         self.assertFalse(flags["robot_repo"])
 
         # REPO.bazel is excluded from buildifier (buildifier treats it as .bzl),
@@ -433,9 +400,7 @@ class ClassifyChangesTest(unittest.TestCase):
             base_ref="main",
         )
         self.assertFalse(repo_flags["buildifier"])
-        self.assertFalse(repo_flags["rio_adapter"])
         self.assertFalse(repo_flags["cpp"])
-        self.assertTrue(repo_flags["rio_in_the_loop"])
         self.assertTrue(repo_flags["robot_repo"])
         self.assertTrue(repo_flags["sanitizers"])
 
@@ -478,8 +443,6 @@ class GitDiffAdversarialTest(unittest.TestCase):
                 paths, event="pull_request", base_ref="main"
             )
             self.assertTrue(flags["cpp"])
-            self.assertTrue(flags["rio_adapter"])
-            self.assertTrue(flags["rio_in_the_loop"])
             self.assertTrue(flags["robot_repo"])
             self.assertTrue(flags["sanitizers"])
 
@@ -518,9 +481,9 @@ class GitDiffAdversarialTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             base = self._init_repo(tmp)
             _git(tmp, "checkout", "-b", "side")
-            _write(tmp, "controller_processor/rio/src/x.cpp", "// change\n")
+            _write(tmp, "talOS/systemcore/x.cc", "// change\n")
             _git(tmp, "add", ".")
-            _git(tmp, "commit", "-m", "rio change")
+            _git(tmp, "commit", "-m", "systemcore change")
             _git(tmp, "checkout", "main")
             _write(tmp, "docs/other.md", "doc\n")
             _git(tmp, "add", ".")
@@ -530,7 +493,7 @@ class GitDiffAdversarialTest(unittest.TestCase):
             flags, _ = ci_changes.classify_changes(
                 paths, event="pull_request", base_ref="main"
             )
-            self.assertTrue(flags["rio_adapter"])
+            self.assertTrue(flags["robot_repo"])
             self.assertTrue(flags["cpp"])
             self.assertTrue(flags["sanitizers"])
 
@@ -589,23 +552,13 @@ class ContractParityTest(unittest.TestCase):
                 prepush,
                 f"tools/prepush.sh should delegate to ci_changes.py instead of {stale_array}",
             )
-        for key in ("robot_repo", "rio_adapter", "rio_in_the_loop"):
+        for key in ("robot_repo",):
             self.assertIn(key, prepush)
         samples_by_key = {
             "robot_repo": (
                 "examples/robot_repo/BUILD.bazel",
                 "talOS/build/contract.bzl",
                 "tools/new_robot.py",
-            ),
-            "rio_adapter": (
-                "controller_processor/rio/src/main/cpp/Robot.cpp",
-                "talOS/hardware/gateway.cc",
-                "talOS/protocol/messages.h",
-            ),
-            "rio_in_the_loop": (
-                "controller_processor/rio/src/main/cpp/Robot.cpp",
-                "tools/test_rio_in_the_loop.py",
-                "talOS/bridge/hardware_node.cc",
             ),
         }
         for key, samples in samples_by_key.items():
@@ -737,8 +690,6 @@ class ContractParityTest(unittest.TestCase):
         gated_jobs = (
             "sanitizers",
             "robot-repo",
-            "rio-adapter",
-            "rio-in-the-loop",
             "buildifier",
             "clang-format",
         )
@@ -784,7 +735,7 @@ class ContractParityTest(unittest.TestCase):
         all_false = {k: "false" for k in ci_changes.OUTPUT_KEYS}
         all_true = {k: "true" for k in ci_changes.OUTPUT_KEYS}
 
-        # PR to main: all 6 gated jobs skipped when outputs are 'false' passes.
+        # PR to main: all 4 gated jobs skipped when outputs are 'false' passes.
         all_gated_skipped = run_gate(
             "pull_request",
             "main",
@@ -897,7 +848,7 @@ class ContractParityTest(unittest.TestCase):
                 res = run_gate(
                     "pull_request",
                     "main",
-                    base_needs(all_false, {"rio-adapter": bad_result}),
+                    base_needs(all_false, {"robot-repo": bad_result}),
                 )
                 self.assertNotEqual(res.returncode, 0, res.stdout)
 

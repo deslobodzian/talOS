@@ -223,7 +223,7 @@ class SshSession:
             setup_rel = self._stage_user_setup_scripts()
             remote_argv = [
                 "sh", "-c", path_wrap, "_",
-                "bash", "--", setup_rel, "--yes", "--no-rio", "--no-studio", "--no-lint",
+                "bash", "--", setup_rel, "--yes", "--no-studio", "--no-lint",
             ]
             label = "setup.sh"
         elif verb == "qualify":

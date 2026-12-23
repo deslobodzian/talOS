@@ -40,7 +40,7 @@ CPP_HARNESS_SOURCE = r"""
 #include <string>
 #include <vector>
 
-#include "controller_processor/rio/src/main/include/VoltageDutyCap.h"
+#include "talOS/systemcore/voltage_duty_cap.h"
 #include "talOS/hardware/gateway_health.h"
 #include "talOS/protocol/frame.h"
 #include "talOS/rtms_udp/wire.h"
@@ -104,7 +104,7 @@ std::string HandleVoltageDutyCap(std::istringstream& iss) {
     for (const double bad : {std::numeric_limits<double>::quiet_NaN(),
                              std::numeric_limits<double>::infinity(),
                              -std::numeric_limits<double>::infinity()}) {
-      if (talos::rio::VoltageDutyCap(bad, bat_v) != 0.0) {
+      if (talos::systemcore::VoltageDutyCap(bad, bat_v) != 0.0) {
         return "ERR non_finite_max_voltage";
       }
     }
@@ -114,13 +114,13 @@ std::string HandleVoltageDutyCap(std::istringstream& iss) {
     for (const double bad : {std::numeric_limits<double>::quiet_NaN(),
                              std::numeric_limits<double>::infinity(),
                              -std::numeric_limits<double>::infinity()}) {
-      if (talos::rio::VoltageDutyCap(max_v, bad) != 0.0) {
+      if (talos::systemcore::VoltageDutyCap(max_v, bad) != 0.0) {
         return "ERR non_finite_battery";
       }
     }
     return "OK 0";
   }
-  const double cap = talos::rio::VoltageDutyCap(max_v, bat_v);
+  const double cap = talos::systemcore::VoltageDutyCap(max_v, bat_v);
   if (!std::isfinite(cap) || cap < 0.0 || cap > 1.0) {
     return "ERR out_of_bounds";
   }

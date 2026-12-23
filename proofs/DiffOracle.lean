@@ -3,7 +3,7 @@ Differential conformance oracle executable (`muta-assist` style) comparing the
 verified Lean 4 models in `TalosProofs.ProtocolFrame`, `TalosProofs.GatewayHealth`,
 and `TalosProofs.VoltageSafety` against the production C++20 code in
 `talOS/protocol/frame.cc`, `talOS/hardware/gateway_health.cc`, and
-`controller_processor/rio/src/main/include/VoltageDutyCap.h`.
+`talOS/systemcore/voltage_duty_cap.h`.
 
 Requirement traceability: `REQ-OPS-51`, `REQ-SAFE-07`, `REQ-SAFE-09`, `REQ-OPS-20`.
 

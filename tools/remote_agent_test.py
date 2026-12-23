@@ -471,7 +471,6 @@ class RemoteAgentTest(unittest.TestCase):
         with open(setup_log, encoding="utf-8") as f:
             args_seen = f.read().strip().split()
         self.assertIn("--yes", args_seen)
-        self.assertIn("--no-rio", args_seen)
 
         with mock.patch.object(shutil, "which", return_value="/usr/bin/tool"), \
              mock.patch.object(ra_common, "run_cmd",

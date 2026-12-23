@@ -113,14 +113,6 @@ class PrepushTest(unittest.TestCase):
             "tools/source_lints.sh": "#!/bin/sh\nexit 0\n",
             "tools/format.sh": _clang_stub("format", "STUB_FORMAT"),
             "tools/tidy.sh": _clang_stub("tidy", "STUB_TIDY"),
-            "tools/test_rio_in_the_loop.py": (
-                "import os, sys\n"
-                "with open(os.environ['STUB_FULL_LOG'], 'a', encoding='utf-8') as f:\n"
-                "    f.write('|'.join([os.getcwd(), 'rio', *sys.argv[1:]]) + '\\n')\n"
-                "if 'STUB_RIO_NS_LOG' in os.environ:\n"
-                "    with open(os.environ['STUB_RIO_NS_LOG'], 'a', encoding='utf-8') as f:\n"
-                "        f.write(os.environ.get('TALOS_SHM_NAMESPACE', '') + '\\n')\n"
-            ),
         }, executable=["tools/source_lints.sh", "tools/format.sh", "tools/tidy.sh"])
         for rel_tool in COMMISSIONING_FILES:
             dest = cls._template.path / "tools" / rel_tool
@@ -141,7 +133,6 @@ class PrepushTest(unittest.TestCase):
         write_tree(self.built, {"x.d": DEPFILE})
         self.pnpm_log = os.path.join(self.tmp, "pnpm_calls")
         self.full_log = os.path.join(self.tmp, "full_calls")
-        self.rio_ns_log = os.path.join(self.tmp, "rio_namespaces")
         self.clang_log = os.path.join(self.tmp, "clang_calls")
         self.buildifier_log = os.path.join(self.tmp, "buildifier_calls")
         self.host_python_log = os.path.join(self.tmp, "host_python_calls")
@@ -158,7 +149,6 @@ class PrepushTest(unittest.TestCase):
             STUB_CLANG_LOG=self.clang_log,
             STUB_BUILDIFIER_LOG=self.buildifier_log,
             STUB_FULL_LOG=self.full_log,
-            STUB_RIO_NS_LOG=self.rio_ns_log,
             STUB_HOST_PYTHON_LOG=self.host_python_log,
             # prepush's Python tools run under Bazel's interpreter.
             TALOS_PYTHON=sys.executable,
@@ -181,7 +171,7 @@ class PrepushTest(unittest.TestCase):
 
     def prepush(self, *args, cwd=None, **env):
         proc = run_cli(
-            ["bash", self.script, *(args or ("--skip-gradle", "--skip-studio"))],
+            ["bash", self.script, *(args or ("--skip-studio",))],
             cwd=cwd or self.repo, env=dict(self.env, **env),
             timeout=PREPUSH_TIMEOUT_S)
         calls = []
@@ -222,21 +212,6 @@ class PrepushTest(unittest.TestCase):
             input=b"".join(chunks), cwd=self.repo, env=self.env,
             capture_output=True, check=True)
         self.git("reset", "--hard", "-q", "HEAD")
-
-    def add_gradlew(self):
-        self.gradle_log = os.path.join(self.tmp, "gradle_calls")
-        self._scratch.commit(
-            "gradlew",
-            {"controller_processor/rio/gradlew":
-                f'#!/bin/sh\necho "$*" >> {shlex.quote(self.gradle_log)}\n'},
-            executable=["controller_processor/rio/gradlew"],
-        )
-
-    def gradle_ran(self):
-        ran = os.path.exists(self.gradle_log)
-        if ran:
-            os.remove(self.gradle_log)
-        return ran
 
     def add_sanitizer_lane(self):
         self._scratch.commit(
@@ -514,7 +489,6 @@ class PrepushTest(unittest.TestCase):
     # REQ-DEV-33, AGENTS.md: a branch whose upstream is a peer's remote is
     # judged as one with no upstream.
     def test_a_commit_only_a_peer_remote_holds_is_judged(self):
-        self.add_gradlew()
         config = "bench/main_processor/configuration/robot.toml"
         self.commit(config, "[robot]\ncommissioned = false")
         self.push_peer("feature")
@@ -534,7 +508,6 @@ class PrepushTest(unittest.TestCase):
         ran = {args.split()[0]: args.split()[1:]
                for _, _, args in self.clang_calls()}
         self.assertEqual(ran["format"], ["--check", "--all"], out)
-        self.assertTrue(self.gradle_ran(), out)
         self.assert_cleaned_up()
 
     # REQ-DEV-33, AGENTS.md: the commissioning step runs under $TALOS_PYTHON
@@ -561,7 +534,7 @@ class PrepushTest(unittest.TestCase):
         env = dict(self.env)
         del env["TALOS_PYTHON"]
         proc = run_cli(
-            ["bash", self.script, "--skip-gradle", "--skip-studio"],
+            ["bash", self.script, "--skip-studio"],
             cwd=self.repo, env=env, timeout=PREPUSH_TIMEOUT_S)
         out = proc.stdout + proc.stderr
         self.assertEqual(proc.returncode, 0, out)
@@ -619,7 +592,7 @@ class PrepushTest(unittest.TestCase):
         write_tree(self.repo, {"studio/node_modules/m": "\n"})
         self.push_upstream("pushed")
         self.commit("studio/pnpm-lock.yaml", "lockfile")
-        status, out, _ = self.prepush("--skip-gradle",
+        status, out, _ = self.prepush("--ref", "HEAD",
                                       STUB_PNPM_INSTALL="fail")
         self.assertEqual(status, 1, out)
         self.assertIn("prepush: studio SKIPPED", out)
@@ -631,7 +604,7 @@ class PrepushTest(unittest.TestCase):
         self.commit("studio/pnpm-lock.yaml", "lockfile-v1")
         write_tree(self.repo,
                    {"studio/node_modules/.pnpm/lock.yaml": "lockfile-v1\n"})
-        status, out, _ = self.prepush("--skip-gradle",
+        status, out, _ = self.prepush("--ref", "HEAD",
                                       STUB_PNPM_INSTALL="fail")
         self.assertEqual(status, 0, out)
         self.assertIn("prepush: studio-test ok", out)
@@ -640,7 +613,7 @@ class PrepushTest(unittest.TestCase):
 
         write_tree(self.repo,
                    {"studio/node_modules/.pnpm/lock.yaml": "lockfile-old\n"})
-        status, out, _ = self.prepush("--skip-gradle",
+        status, out, _ = self.prepush("--ref", "HEAD",
                                       STUB_PNPM_INSTALL="fail")
         self.assertEqual(status, 1, out)
         self.assertIn("prepush: studio SKIPPED", out)
@@ -652,7 +625,7 @@ class PrepushTest(unittest.TestCase):
         self.commit("studio/pnpm-lock.yaml", "lockfile-v1")
         write_tree(self.repo,
                    {"studio/node_modules/.pnpm/lock.yaml": "lockfile-v1\n"})
-        status, out, _ = self.prepush("--skip-gradle",
+        status, out, _ = self.prepush("--ref", "HEAD",
                                       STUB_PNPM_TOUCH="pnpm-lock.yaml")
         self.assertEqual(status, 1, out)
         self.assertIn("prepush: studio-build ok", out)
@@ -663,7 +636,8 @@ class PrepushTest(unittest.TestCase):
     # REQ-DEV-25: optional steps fall back to origin/main without upstream, and
     # run everything when origin/main is absent.
     def test_optional_steps_fall_back_to_origin_main_without_upstream(self):
-        self.add_gradlew()
+        self.commit("examples/robot_repo/MODULE.bazel", "robot_repo")
+        self.add_scaffold_check()
         self.commit("studio/pnpm-lock.yaml", "lockfile-v1")
         write_tree(self.repo,
                    {"studio/node_modules/.pnpm/lock.yaml": "lockfile-v1\n"})
@@ -674,8 +648,7 @@ class PrepushTest(unittest.TestCase):
         status, out, _ = self.prepush("--ref", "HEAD",
                                       STUB_PNPM_INSTALL="fail")
         self.assertEqual(status, 0, out)
-        self.assertTrue(self.gradle_ran(), out)
-        self.assertEqual([c[1] for c in self.full_calls()], ["rio"], out)
+        self.assertIn("prepush: dependent-robot_repo ok", out)
         self.assertEqual(self.pnpm_cmds(), ["test", "build"])
 
         # With origin/main present and no upstream, doc-only skips optional steps.
@@ -683,18 +656,15 @@ class PrepushTest(unittest.TestCase):
         self.commit("docs/only_docs.md", "docs only")
         status, out, _ = self.prepush("--ref", "HEAD")
         self.assertEqual(status, 0, out)
-        self.assertFalse(self.gradle_ran(), out)
-        self.assertEqual(self.full_calls(), [], out)
         self.assertEqual(self.pnpm_cmds(), [])
-        self.assert_reported(out, "gradle", "not needed")
+        self.assert_reported(out, "dependents", "not needed")
         self.assert_reported(out, "studio", "not needed")
 
-        # Touching talOS/ runs gradle and rio-in-the-loop, skips studio.
+        # Touching talOS/ runs dependents, skips studio.
         self.commit("talOS/x.h", "talos header")
         status, out, _ = self.prepush("--ref", "HEAD")
         self.assertEqual(status, 0, out)
-        self.assertTrue(self.gradle_ran(), out)
-        self.assertEqual([c[1] for c in self.full_calls()], ["rio"], out)
+        self.assertIn("prepush: dependent-robot_repo ok", out)
         self.assertEqual(self.pnpm_cmds(), [])
 
         # Touching studio/ runs studio too.
@@ -702,70 +672,21 @@ class PrepushTest(unittest.TestCase):
         status, out, _ = self.prepush("--ref", "HEAD",
                                       STUB_PNPM_INSTALL="fail")
         self.assertEqual(status, 0, out)
-        self.assertTrue(self.gradle_ran(), out)
-        self.assertEqual([c[1] for c in self.full_calls()], ["rio"], out)
+        self.assertIn("prepush: dependent-robot_repo ok", out)
         self.assertEqual(self.pnpm_cmds(), ["test", "build"])
 
     # REQ-DEV-25
-    def test_gradle_runs_for_any_source_the_roborio_program_compiles(self):
-        self.add_gradlew()
-        self.push_upstream("pushed")
-        self.commit("talOS/driver_station/x.h", "driver station")
-        status, out, _ = self.prepush("--skip-studio")
-        self.assertEqual(status, 0, out)
-        self.assertTrue(self.gradle_ran(), out)
-
-        self.push_origin("HEAD", "pushed")
-        self.commit("docs/x.md", "docs")
-        status, out, _ = self.prepush("--skip-studio")
-        self.assertEqual(status, 0, out)
-        self.assertFalse(self.gradle_ran(), out)
-
-    # REQ-DEV-25
-    def test_rio_in_the_loop_runs_when_the_commits_touch_what_it_runs(self):
-        self.add_gradlew()
-        self.push_upstream("pushed")
-        self.commit("talOS/bridge/x.h", "bridge")
-        status, out, _ = self.prepush("--skip-studio")
-        self.assertEqual(status, 0, out)
-        rio = [c for c in self.full_calls() if c[1] == "rio"]
-        self.assertEqual(len(rio), 1, out)
-        cwd, _, *args = rio[0]
-        self.assertTrue(cwd.startswith(self.tmpdir + os.sep), cwd)
-        self.assertEqual(args[:2], ["--wpilib", "--output-dir"], out)
-        self.assertTrue(args[2].startswith(self.tmpdir + os.sep), args)
-        self.assertIn("prepush: rio-in-the-loop ok", out)
-        with open(self.rio_ns_log, encoding="utf-8") as f:
-            namespaces = [line.rstrip("\n") for line in f]
-        self.assertEqual(len(namespaces), 1, namespaces)
-        self.assertTrue(namespaces[0],
-                        "prepush must run rio-in-the-loop in its own "
-                        "TALOS_SHM_NAMESPACE")
-
-        self.push_origin("HEAD", "pushed")
-        self.commit("docs/x.md", "docs")
-        status, out, _ = self.prepush("--skip-studio")
-        self.assertEqual(status, 0, out)
-        self.assertEqual(self.full_calls(), [], out)
-
-        self.push_origin("HEAD", "pushed")
-        self.commit("talOS/events/x.h", "events")
-        status, out, _ = self.prepush("--skip-studio")
-        self.assertEqual(status, 0, out)
-        self.assertEqual([c[1] for c in self.full_calls()], ["rio"], out)
-
-    # REQ-DEV-25
-    def test_full_runs_rio_in_the_loop_the_sanitizer_lanes_and_a_soak(self):
+    def test_full_runs_the_sanitizer_lanes_and_a_soak(self):
         self.add_sanitizer_lane()
         self.push_upstream("pushed")
         self.commit("docs/x.md", "docs")
         status, out, calls = self.prepush("--full", "--skip-studio")
         self.assertEqual(status, 0, out)
         ran = self.full_calls()
-        self.assertEqual([c[1] for c in ran], ["rio", "lane", "lane"], out)
-        self.assertEqual([c[2].split()[0] for c in ran[1:]],
+        self.assertEqual([c[1] for c in ran], ["lane", "lane"], out)
+        self.assertEqual([c[2].split()[0] for c in ran],
                          ["tsan", "asan"], out)
-        self.assertIn("--nocache_test_results", ran[1][2].split())
+        self.assertIn("--nocache_test_results", ran[0][2].split())
         soak = [args.split() for _, _, args in calls
                 if "//bench/main_processor/simulation:soak_test" in args]
         self.assertEqual(len(soak), 1, out)
@@ -789,7 +710,7 @@ class PrepushTest(unittest.TestCase):
         status, out, calls = self.prepush("--full", "--skip-studio",
                                           STUB_FAIL="build")
         self.assertEqual(status, 1, out)
-        for step in ("rio-in-the-loop", "tsan", "asan", "soak"):
+        for step in ("tsan", "asan", "soak"):
             self.assertIn(f"prepush: {step} SKIPPED (the build failed)", out)
         self.assertEqual(self.full_calls(), [], out)
         self.assertFalse([a for _, _, a in calls if "soak_test" in a], out)
@@ -829,7 +750,6 @@ class PrepushTest(unittest.TestCase):
     # REQ-DEV-25
     def test_a_missing_tool_fails_the_run_unless_the_commit_predates_it(self):
         self.push_fork_main("HEAD")
-        self.add_gradlew()
         old = self.git("rev-parse", "HEAD").strip()
         status, out, _ = self.prepush("--full", "--skip-studio")
         self.assertEqual(status, 1, out)
@@ -860,7 +780,7 @@ class PrepushTest(unittest.TestCase):
 
         self.git("branch", "--unset-upstream", "deletes_lints")
         status, out, _ = self.prepush("--ref", "deletes_lints",
-                                      "--skip-gradle", "--skip-studio")
+                                      "--skip-studio")
         self.assertEqual(status, 1, out)
         self.assert_reported(out, "source-lints", "SKIPPED",
                              "tools/source_lints.sh")
@@ -870,7 +790,7 @@ class PrepushTest(unittest.TestCase):
         self.git("rm", "-q", "--cached", "tools/source_lints.sh")
         self.git("commit", "-qm", "unrelated root")
         self.git("checkout", "-q", "-f", "has_lints")
-        status, out, _ = self.prepush("--ref", "unrelated", "--skip-gradle",
+        status, out, _ = self.prepush("--ref", "unrelated",
                                       "--skip-studio")
         self.assertEqual(status, 1, out)
         self.assert_reported(out, "source-lints", "SKIPPED",
@@ -895,8 +815,7 @@ class PrepushTest(unittest.TestCase):
         self.assertIn("prepush: scaffold-robot_repo ok", out)
 
         self.push_origin_main(f"{old}~2")
-        status, out, _ = self.prepush("--ref", old, "--skip-gradle",
-                                      "--skip-studio")
+        status, out, _ = self.prepush("--ref", old, "--skip-studio")
         self.assertEqual(status, 0, out)
         self.assertIn("prepush: scaffold-robot_repo skipped", out)
 
@@ -934,8 +853,6 @@ class PrepushTest(unittest.TestCase):
                           ("third_party/tomlplusplus_parser_ub.patch",
                            "toml patch change"),
                           ("studio/bridge/x.cc", "studio bridge change"),
-                          ("controller_processor/rio/gradlew_runner.py",
-                           "rio runner change"),
                           ("BUILD.bazel", "root package change"),
                           ("docs/REQUIREMENTS.md", "catalogue change"),
                           (".bazelignore", "ignore change"),
@@ -971,10 +888,9 @@ class PrepushTest(unittest.TestCase):
         self.assert_cleaned_up()
 
     # REQ-DEV-25, REQ-DEV-52: prepush path gating delegates to ci_changes.py,
-    # so an unknown top-level file fails closed across dependents, gradle, and
-    # rio-in-the-loop rather than being skipped by a fixed allowlist.
+    # so an unknown top-level file fails closed across dependents rather than
+    # being skipped by a fixed allowlist.
     def test_unknown_path_fails_closed_via_ci_changes(self):
-        self.add_gradlew()
         self.commit("examples/robot_repo/MODULE.bazel", "robot_repo")
         self.add_scaffold_check()
         self.push_upstream("pushed")
@@ -984,20 +900,12 @@ class PrepushTest(unittest.TestCase):
         self.assertEqual(status, 0, out)
         self.assertIn("prepush: dependent-robot_repo ok", out)
         self.assertIn("prepush: scaffold-robot_repo ok", out)
-        self.assertTrue(self.gradle_ran(), out)
-        self.assertEqual([c[1] for c in self.full_calls()], ["rio"], out)
         self.assert_cleaned_up()
 
     # REQ-DEV-25
-    def test_full_is_refused_with_skip_gradle(self):
-        status, out, calls = self.prepush("--full", "--skip-gradle")
-        self.assertEqual(status, 2, out)
-        self.assertIn("drop --skip-gradle", out)
-        self.assertEqual(calls, [], out)
-
-    # REQ-DEV-25
     def test_optional_steps_follow_the_checked_refs_own_upstream(self):
-        self.add_gradlew()
+        self.commit("examples/robot_repo/MODULE.bazel", "robot_repo")
+        self.add_scaffold_check()
         self.push_origin("HEAD", "feature_pushed")
         change = self.commit("talOS/hardware/x.h", "hardware")
         self.git("branch", "feature", change)
@@ -1006,7 +914,7 @@ class PrepushTest(unittest.TestCase):
         self.push_upstream("current_pushed")
         status, out, _ = self.prepush("--ref", "feature", "--skip-studio")
         self.assertEqual(status, 0, out)
-        self.assertTrue(self.gradle_ran(), out)
+        self.assertIn("prepush: dependent-robot_repo ok", out)
 
     # REQ-DEV-25
     def test_a_relative_tmpdir_from_a_subdirectory(self):
@@ -1174,7 +1082,7 @@ class PrepushTest(unittest.TestCase):
             STUB_BUILD_HOLD_FIFO=hold_fifo,
         )
         proc = subprocess.Popen(
-            ["bash", self.script, "--skip-gradle", "--skip-studio"],
+            ["bash", self.script, "--skip-studio"],
             cwd=self.repo, env=env,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, start_new_session=True,
@@ -1245,7 +1153,7 @@ class PrepushTest(unittest.TestCase):
         self.assert_reported(out, "buildifier", "NOT RUN", "not in PATH")
 
         status, out, _ = self.prepush(
-            "--skip-gradle", "--skip-studio", "--require-buildifier",
+            "--skip-studio", "--require-buildifier",
             PATH=no_bf_path)
         self.assertEqual(status, 1, out)
         self.assert_reported(out, "buildifier", "SKIPPED",

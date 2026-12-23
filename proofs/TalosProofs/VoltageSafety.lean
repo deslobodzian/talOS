@@ -1,6 +1,7 @@
 /-
 Formal voltage-safety specification and proofs for `VoltageDutyCap()` and
-battery-health debouncing in `controller_processor/rio/src/main/cpp/PhoenixBackendIo.cpp`.
+battery-health debouncing in `talOS/systemcore/voltage_duty_cap.h` and
+`talOS/systemcore/phoenix_backend.cc`.
 
 Requirement traceability:
 - `REQ-SAFE-07`: Fail-closed output gating — when battery voltage is invalid,
@@ -59,7 +60,7 @@ def batteryActive (battery : BatterySample) : Bool :=
   battery.valid && battery.isFinite && decide (battery.voltageMv > kMinValidBatteryMv)
 
 /-- Exact fixed-point model of `VoltageDutyCap(max_voltage, battery_v)` from
-    `PhoenixBackendIo.cpp`:
+    `talOS/systemcore/voltage_duty_cap.h`:
     - Fails closed (`0`) if `battery` is invalid, non-finite, or `≤ 1.0 V` (`1000 mV`),
       or if `maxVoltage` is non-finite.
     - Otherwise returns `clamp((maxVoltageMv * 1000) / batteryMv, 0, 1000)`. -/

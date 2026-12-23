@@ -25,7 +25,7 @@ import time
 
 SOURCES = ('.c', '.cc', '.cpp')
 HEADERS = ('.h', '.hpp')
-OFF_GRAPH = ('controller_processor/rio/',) + (
+OFF_GRAPH = (
     ('talOS/events/os/epoll_poller.cc', 'talOS/simulation/gamepad_linux.cc')
     if sys.platform == 'darwin'
     else ('talOS/events/os/kqueue_poller.cc', 'talOS/simulation/gamepad_stub.cc')

@@ -3,11 +3,14 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <limits>
+
+#include "talOS/systemcore/voltage_duty_cap.h"
 
 namespace talos::systemcore::can_budget {
 namespace {
 
-// REQ-DEV-34
+// REQ-DEV-34, REQ-CONTRACT-40
 TEST(CanBudgetTest, CapsNonCriticalSignalRatesWhileKeepingYawAndMotionAt250Hz) {
   constexpr double kStatusHz = 250.0;
   EXPECT_DOUBLE_EQ(MotorDiagnosticHz(kStatusHz, /*is_master_output=*/false),
@@ -94,6 +97,20 @@ TEST(CanBudgetTest,
 
   // Transition active -> neutral sends immediately (0 ms stop latency).
   EXPECT_TRUE(throttle.ShouldSendNeutral(kSlot, 18'000));
+}
+
+// REQ-SAFE-07, REQ-SAFE-09, REQ-SAFE-44
+TEST(CanBudgetTest, VoltageDutyCapFailsClosedAndClampsToUnitRange) {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  EXPECT_DOUBLE_EQ(VoltageDutyCap(nan, 12.0), 0.0);
+  EXPECT_DOUBLE_EQ(VoltageDutyCap(inf, 12.0), 0.0);
+  EXPECT_DOUBLE_EQ(VoltageDutyCap(6.0, nan), 0.0);
+  EXPECT_DOUBLE_EQ(VoltageDutyCap(6.0, 1.0), 0.0);
+  EXPECT_DOUBLE_EQ(VoltageDutyCap(6.0, 0.5), 0.0);
+  EXPECT_DOUBLE_EQ(VoltageDutyCap(-2.0, 12.0), 0.0);
+  EXPECT_DOUBLE_EQ(VoltageDutyCap(6.0, 12.0), 0.5);
+  EXPECT_DOUBLE_EQ(VoltageDutyCap(15.0, 12.0), 1.0);
 }
 
 }  // namespace

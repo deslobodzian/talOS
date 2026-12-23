@@ -6,16 +6,13 @@
 # checkout, every test result fresh, and no header read from the host's
 # include tree (tools/check_host_includes.py). REQ-DEV-33 rung 3.
 #
-#   tools/prepush.sh [--ref <commit>] [--keep] [--full] [--skip-gradle]
+#   tools/prepush.sh [--ref <commit>] [--keep] [--full]
 #                    [--skip-studio] [--require-buildifier]
 #
 #   --ref                 the commit to check (default HEAD)
 #   --keep                leave the worktree in place afterwards
-#   --full                also run CI's sanitizer lanes and one soak seed, and
-#                         rio-in-the-loop whatever the commits touch; required
-#                         for a push of more than 20 commits
-#   --skip-gradle         do not run the RoboRIO program's gradle checks or
-#                         rio-in-the-loop (refused with --full)
+#   --full                also run CI's sanitizer lanes and one soak seed;
+#                         required for a push of more than 20 commits
 #   --skip-studio         do not run Studio's pnpm checks
 #   --require-buildifier  fail when buildifier is absent from PATH (default:
 #                         report NOT RUN)
@@ -75,17 +72,12 @@
 # names a robot repository's checkout: tools/check_robot_repository.sh on
 # it; unset, one `skipped` line that does not fail the run; set, empty
 # included, to something that is not a directory, the step FAILED, since it
-# names no robot repository; tools/prepush_robot_repository.sh decides),
-# gradle (`phoenixTest buildRio -Pcompanion=10.0.0.2 -Pheadless --offline`,
-# when `rio_adapter=true`), rio-in-the-loop (`<python>
-# tools/test_rio_in_the_loop.py --wpilib --output-dir <logs>/rio-in-the-loop`,
-# CI's job of that name, on the build step's bazel-bin; about 30 s with a
-# warm Gradle daemon; under --full, or when `rio_in_the_loop=true`), under
+# names no robot repository; tools/prepush_robot_repository.sh decides), under
 # --full only tsan and asan (tools/sanitizer_lane.sh, CI's sanitizer
 # jobs; 5 to 10 minutes each cold) and soak (the bench
 # soak_test with seed 0 for TALOS_SOAK_SECONDS=48, the shortest run that
 # injects every fault kind); after a failed build, host-includes, test,
-# tidy, rio-in-the-loop, tsan, asan and soak are SKIPPED; when the commits
+# tidy, tsan, asan and soak are SKIPPED; when the commits
 # touch studio/, studio-test and studio-build (`pnpm test`, `pnpm build`);
 # then checkout-unchanged (`git status` in the worktree shows nothing: no
 # step changed a tracked file or left one git does not ignore).
@@ -94,7 +86,7 @@
 # above); logs stay in a
 # directory under ${TMPDIR:-/tmp}. A commit without the tool a step runs
 # (source_lints.sh, check_commissioning.py, format.sh, tidy.sh,
-# check_robot_repo_scaffold.sh, test_rio_in_the_loop.py, sanitizer_lane.sh)
+# check_robot_repo_scaffold.sh, sanitizer_lane.sh)
 # has that
 # step SKIPPED, unless --ref names another commit than the checkout's HEAD,
 # the upstream it goes to (if any, origin's or not) lacks the tool too,
@@ -104,7 +96,7 @@
 # origin/main the step is SKIPPED.
 #
 # Its Python tools (make_sources_read_only.py, check_commissioning.py,
-# check_host_includes.py, test_rio_in_the_loop.py; <python> above) run under
+# check_host_includes.py; <python> above) run under
 # $TALOS_PYTHON when it is set (an interpreter path), else under `python3`,
 # the choice tools/source_lints.sh makes for its lints (source-lints runs
 # it with the same environment). An interpreter that cannot run a tool
@@ -122,8 +114,7 @@
 # rather than skips; elsewhere it may skip, and the run says so. Likewise,
 # where it finds the browser //studio:drive_browser_test would use, it sets
 # TALOS_REQUIRE_BROWSER=1 (and passes TALOS_BROWSER when set); with none,
-# that test skips and the run says so. JAVA_HOME, when unset, defaults to
-# ~/wpilib/2026/jdk if that directory exists. Studio reuses the checkout's
+# that test skips and the run says so. Studio reuses the checkout's
 # installed studio/node_modules when its studio/node_modules/.pnpm/lock.yaml
 # matches the worktree's studio/pnpm-lock.yaml; otherwise it runs `pnpm
 # install --frozen-lockfile --offline` and reports studio SKIPPED if that
@@ -140,7 +131,6 @@ python="${TALOS_PYTHON:-python3}"
 ref=HEAD
 keep=0
 full=0
-skip_gradle=0
 skip_studio=0
 require_buildifier=0
 while [ $# -gt 0 ]; do
@@ -148,7 +138,6 @@ while [ $# -gt 0 ]; do
     --ref) [ $# -ge 2 ] || die "--ref needs a commit"; ref="$2"; shift ;;
     --keep) keep=1 ;;
     --full) full=1 ;;
-    --skip-gradle) skip_gradle=1 ;;
     --skip-studio) skip_studio=1 ;;
     --require-buildifier) require_buildifier=1 ;;
     -h|--help) sed -n '2,/^set /p' "$0" | sed '$d;s/^# \{0,1\}//'; exit 0 ;;
@@ -156,8 +145,6 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-[ "$full" = 0 ] || [ "$skip_gradle" = 0 ] ||
-  die "--full runs the RoboRIO program in the loop through Gradle: drop --skip-gradle"
 # More commits than this to push need --full (REQ-DEV-33).
 full_after_commits=20
 
@@ -288,13 +275,11 @@ touches() {  # touches PATH...: the pushed range changes something under PATH.
   [ -n "$changed" ]
 }
 
-# Optional steps that mirror CI's path-gated jobs (`robot_repo`, `rio_adapter`,
-# `rio_in_the_loop`) delegate to tools/ci_changes.py so local prepush and
+# Optional steps that mirror CI's path-gated jobs (`robot_repo`) delegate to
+# tools/ci_changes.py so local prepush and
 # .github/workflows/continuous-integration.yaml share one fail-closed
 # classifier (REQ-DEV-52). Anything other than literal `false` runs the step.
 ci_robot_repo=true
-ci_rio_adapter=true
-ci_rio_in_the_loop=true
 if [ -n "$touches_base" ]; then
   touches_merge_base="$(git -C "$repo" merge-base "$touches_base" "$commit" 2>/dev/null || true)"
   if [ -n "$touches_merge_base" ] && [ -f "$tools/ci_changes.py" ]; then
@@ -309,8 +294,6 @@ if [ -n "$touches_base" ]; then
       while IFS='=' read -r ci_key ci_val; do
         case "$ci_key" in
           robot_repo) ci_robot_repo="$ci_val" ;;
-          rio_adapter) ci_rio_adapter="$ci_val" ;;
-          rio_in_the_loop) ci_rio_in_the_loop="$ci_val" ;;
         esac
       done < "$ci_out"
     fi
@@ -609,48 +592,6 @@ case "$robot_repo_rc" in
     failed=1
     ;;
 esac
-# build.gradle compiles sources from talOS/protocol, talOS/hardware and
-# talOS/driver_station and exports every header under talOS/.
-# Path gating is decided above by tools/ci_changes.py (`rio_adapter`).
-if [ -z "${JAVA_HOME:-}" ] && [ -d "$HOME/wpilib/2026/jdk" ]; then
-  export JAVA_HOME="$HOME/wpilib/2026/jdk"
-fi
-if [ "$skip_gradle" = 1 ]; then
-  report "gradle skipped (--skip-gradle)"
-elif [ "$ci_rio_adapter" = false ]; then
-  report "gradle not needed (ci_changes rio_adapter=false since $touches_from)"
-else
-  run_step gradle sh -c \
-    'CDPATH="" cd -- controller_processor/rio && ./gradlew phoenixTest buildRio -Pcompanion=10.0.0.2 -Pheadless --offline' ||
-    true
-fi
-
-# CI's "RoboRIO program in the loop (WPILib sim)" job: the bench's swerve
-# module node and the bridge, from the build step's bazel-bin, against the
-# RoboRIO program under WPILib desktop simulation (Gradle builds it). It
-# binds UDP ports 5802 and 5803 and runs in its own shared-memory namespace
-# (TALOS_SHM_NAMESPACE, whose session lock file it removes on exit), so a
-# launcher session running in the ordinary names does not collide on the
-# session lock or topics, and in
-# the worktree writes only ignored
-# files (Gradle's build/ and .gradle/, the simulation's ctre_sim/ and its
-# saved talos_config.bin), which checkout-unchanged then confirms. Its
-# binaries are built from much of talOS/ (events, rtms, ipc, configuration,
-# schema, ...) and from the module's dependencies.
-# Path gating is decided above by tools/ci_changes.py (`rio_in_the_loop`).
-if [ "$skip_gradle" = 1 ]; then
-  report "rio-in-the-loop skipped (--skip-gradle)"
-elif [ "$full" = 0 ] && [ "$ci_rio_in_the_loop" = false ]; then
-  report "rio-in-the-loop not needed (ci_changes rio_in_the_loop=false since $touches_from)"
-elif [ ! -f "$wt/tools/test_rio_in_the_loop.py" ]; then
-  no_tool rio-in-the-loop tools/test_rio_in_the_loop.py
-elif [ "$built" = 0 ]; then
-  skip rio-in-the-loop "the build failed"
-else
-  run_step rio-in-the-loop env "TALOS_SHM_NAMESPACE=prepush-$(basename "$logs")" \
-    "$python" tools/test_rio_in_the_loop.py --wpilib \
-    --output-dir "$logs/rio-in-the-loop" || true
-fi
 
 # CI's sanitizer jobs, from the commit's own tools/sanitizer_lane.sh (CI
 # runs the same one), and one soak seed (seed 0),

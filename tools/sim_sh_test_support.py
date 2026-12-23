@@ -147,12 +147,6 @@ class SimShTestCase(unittest.TestCase):
             )
         return self.write_launcher("".join(parts))
 
-    def write_gradlew(self, body):
-        script = body if body.startswith("#!") else "#!/bin/sh\n" + body
-        path = os.path.join(self.root, "controller_processor", "rio", "gradlew")
-        put(path, script, 0o755)
-        return path
-
     def sim_env(self, log_name=None, **extra):
         env = dict(self.env, PWD=self.root, **extra)
         if log_name is not None:

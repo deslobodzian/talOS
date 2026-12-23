@@ -81,7 +81,7 @@ LIST = "tools/wire_codecs.txt"
 
 # Where a codec could be; a non-test source there that uses a byte helper
 # must be listed.
-SEARCH_ROOTS = ("talOS", "controller_processor")
+SEARCH_ROOTS = ("talOS",)
 SOURCE_SUFFIXES = (".h", ".hh", ".hpp", ".cc", ".cpp", ".cxx")
 HELPERS = re.compile(
     r"\b(?:LittleEndianWriter|LittleEndianReader|PutLittleEndian|"

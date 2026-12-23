@@ -160,7 +160,6 @@ cc_library(
     ],
     visibility = [
         "//bench/main_processor/swerve_module:__pkg__",
-        "//controller_processor/rio:__pkg__",
         "//studio:__subpackages__",
         "//talOS:__subpackages__",
         "//tools:__pkg__",
@@ -179,7 +178,6 @@ cc_library(
     srcs = ["endpoint.cc"],
     hdrs = ["endpoint.h"],
     visibility = [
-        "//controller_processor/rio:__pkg__",
         "//talOS:__subpackages__",
     ],
     deps = [
@@ -189,12 +187,11 @@ cc_library(
 )
 
 # Deterministic ideal-actuator fake Backend (header-only, no physics model or
-# UDP transport), shared by gateway/bridge/devices tests and RoboRIO sim.
+# UDP transport), shared by gateway/bridge/devices tests and simulation.
 cc_library(
     name = "sim_backend",
     hdrs = ["sim_backend.h"],
     visibility = [
-        "//controller_processor/rio:__pkg__",
         "//talOS:__subpackages__",
     ],
     deps = [":codecs"],
@@ -234,7 +231,6 @@ cc_library(
     name = "hardware",
     visibility = [
         "//bench/main_processor/swerve_module:__pkg__",
-        "//controller_processor/rio:__pkg__",
         "//studio:__subpackages__",
         "//talOS:__subpackages__",
         "//tools:__pkg__",

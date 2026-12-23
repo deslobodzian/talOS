@@ -5,25 +5,23 @@
 # in this checkout. A robot in its own repository runs there with
 # `bazel run //:sim` (README.md).
 #
-# Starts the WPILib simulation (which stands in for the RoboRIO and is the
-# Driver Station), the talOS node graph, and Studio, in dependency order.
-# Everything dies together on Ctrl-C.
+# Starts talOS's physics simulator (`sim_gateway`), the talOS node graph,
+# and Studio, in dependency order. Everything dies together on Ctrl-C.
 #
-#   ./sim.sh                 WPILib GUI simulation + node graph + Studio
-#   ./sim.sh --headless      no sim GUI; teleop enabled via TALOS_SIM_DS
-#   ./sim.sh --headless --mode-schedule teleop:60,auto:20,disabled:5
-#                            no sim GUI; scripted Driver Station modes
-#   ./sim.sh --headless --mode-schedule teleop:30,disabled:5 \
+#   ./sim.sh                 physics simulator + node graph + Studio
+#   ./sim.sh --mode-schedule teleop:60,auto:20,disabled:5
+#                            scripted Driver Station modes
+#   ./sim.sh --mode-schedule teleop:30,disabled:5 \
 #       --joystick-schedule '0:axes=0,0,0;buttons=0;pov=-1|3:axes=0,-0.5,0;buttons=0;pov=-1'
 #                            ... and a scripted joystick 0
-#   ./sim.sh --no-rio        use an existing controller (no WPILib, no gateway)
-#   ./sim.sh --sim-gateway   lightweight physics simulator instead of WPILib
-#   ./sim.sh --sim-gateway --gamepad [SPEC]
+#   ./sim.sh --no-gateway    use an existing controller (skip sim_gateway)
+#   ./sim.sh --sim-gateway   explicitly start the physics simulator (default)
+#   ./sim.sh --gamepad [SPEC]
 #                            native Linux USB gamepad (auto, none, or /dev/input/jsN)
 #   ./sim.sh --no-studio     robot only, no bridge and no browser
 #   ./sim.sh --no-open       Studio without opening a browser
-#   ./sim.sh --sim-gateway --gateway-arg ARG
-#                            forward ARG to the lightweight simulator
+#   ./sim.sh --gateway-arg ARG
+#                            forward ARG to the physics simulator
 #   ./sim.sh --duration-s 30 stop the node graph after 30 seconds
 #   ./sim.sh --config my_robot/main_processor/configuration/robot.toml \
 #       --sim-gateway --no-studio
@@ -35,20 +33,17 @@ set -uo pipefail
 # The configs run without --config, relative to the repository root. Studio
 # needs no [studio] table: every key it reads has a default
 # (talOS/launcher/README.md "Studio bridge").
-#   the WPILib simulation, or --no-rio: the bench on the loopback controller
+#   --no-gateway: the bench on an existing loopback controller
 DEFAULT_CONFIG="bench/main_processor/configuration/robot.toml"
-#   --sim-gateway: the bench against the physics simulator
+#   default / --sim-gateway: the bench against the physics simulator
 DEFAULT_SIM_CONFIG="bench/main_processor/configuration/robot_physics_sim.toml"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CALLER_DIR="$PWD"
 cd "$ROOT" || exit 1
 
-HEADLESS=0
 WANT_STUDIO=1
-WANT_RIO=1
-EXPLICIT_RIO=0
-WANT_GATEWAY=0
+WANT_GATEWAY=1
 WANT_OPEN=1
 DURATION=""
 MODE_SCHEDULE=""
@@ -77,39 +72,29 @@ Options:
                     directory (refused when it names a different file under
                     each); its generated manifest must be current.
                     Default, the bench robot:
-                      $DEFAULT_CONFIG
-                    and with --sim-gateway:
                       $DEFAULT_SIM_CONFIG
+                    and with --no-gateway:
+                      $DEFAULT_CONFIG
                     A robot in its own repository runs there instead:
                     bazel run //:sim
-  --headless       run the WPILib sim without its GUI (sets TALOS_SIM_DS=auto)
   --mode-schedule S script the Driver Station as mode:seconds phases
-                    (disabled, auto, teleop, test; the last is held). With
-                    --headless it sets TALOS_SIM_DS_SCHEDULE, counted from the
-                    gateway's configuration; with --sim-gateway it is that
-                    simulator's --mode-schedule, counted from its start
+                    (disabled, auto, teleop, test; the last is held), counted
+                    from sim_gateway's start
   --joystick-schedule S
                     script joystick 0 as 'seconds:axes=A0,...;buttons=MASK;
-                    pov=DEG|...' snapshots (syntax: the lightweight
-                    simulator's README), on the same clock as
-                    --mode-schedule; requires --headless or --sim-gateway
-  --alliance A      blue or red (default blue): TALOS_SIM_DS_ALLIANCE with
-                    --headless, the simulator's --alliance with --sim-gateway
+                    pov=DEG|...' snapshots (syntax: the physics simulator's
+                    README), on the same clock as --mode-schedule
+  --alliance A      blue or red (default blue), forwarded to sim_gateway
   --no-studio       skip the Studio bridge and the browser
-  --rio             explicitly start WPILib simulation (default; conflicts
-                    with --sim-gateway)
-  --no-rio          use an existing controller (skip WPILib sim and gateway);
-                    without --sim-gateway it refuses --mode-schedule,
-                    --joystick-schedule and --alliance (that controller's
-                    Driver Station decides them)
-  --sim-gateway     start the lightweight physics simulator instead of WPILib
-                    (implies --no-rio; aliases --with-sim-gateway,
-                    --lightweight-sim)
+  --sim-gateway     start the physics simulator (default; aliases
+                    --with-sim-gateway, --lightweight-sim)
+  --no-gateway      use an existing controller (skip sim_gateway); refuses
+                    --mode-schedule, --joystick-schedule and --alliance
   --gateway-arg ARG forward one argument verbatim to sim_gateway (repeatable;
-                    requires --sim-gateway, which always enables --physics)
+                    requires sim_gateway, which always enables --physics)
   --gamepad [SPEC]  enable native Linux USB gamepad input in sim_gateway
-                    (requires --sim-gateway; SPEC is auto, none, or a device
-                    path such as /dev/input/js0; default: auto)
+                    (SPEC is auto, none, or a device path such as
+                    /dev/input/js0; default: auto)
   --no-open         start Studio but do not open a browser
   --duration-s N    pass --duration-s N to the launcher
   --http-port N     Studio HTTP port (default: config [studio] http_port, else 5800)
@@ -128,13 +113,10 @@ while [ $# -gt 0 ]; do
       CONFIG="$2"
       shift
       ;;
-    --headless)    HEADLESS=1 ;;
     --no-studio)   WANT_STUDIO=0 ;;
-    --rio)         WANT_RIO=1; EXPLICIT_RIO=1 ;;
-    --no-rio)      WANT_RIO=0; EXPLICIT_RIO=0 ;;
+    --no-gateway)  WANT_GATEWAY=0 ;;
     --sim-gateway|--with-sim-gateway|--lightweight-sim)
       WANT_GATEWAY=1
-      [ "$EXPLICIT_RIO" = "1" ] || WANT_RIO=0
       ;;
     --gateway-arg)
       [ $# -ge 2 ] || { echo "sim.sh: --gateway-arg needs an argument" >&2; exit 2; }
@@ -202,37 +184,26 @@ fi
 if [ -n "$MODE_SCHEDULE" ]; then
   if [ "$WANT_GATEWAY" = "1" ]; then
     GATEWAY_ARGS+=(--sim-gateway-arg --mode-schedule --sim-gateway-arg "$MODE_SCHEDULE")
-  elif [ "$WANT_RIO" != "1" ] || [ "$HEADLESS" != "1" ]; then
-    # With the GUI, its Robot State window is the Driver Station; with --no-rio
-    # the existing controller's Driver Station is.
-    echo "sim.sh: --mode-schedule requires --headless or --sim-gateway" >&2
+  else
+    echo "sim.sh: --mode-schedule requires --sim-gateway" >&2
     exit 2
   fi
 fi
 if [ -n "$JOYSTICK_SCHEDULE" ]; then
   if [ "$WANT_GATEWAY" = "1" ]; then
     GATEWAY_ARGS+=(--sim-gateway-arg --joystick-schedule --sim-gateway-arg "$JOYSTICK_SCHEDULE")
-  elif [ "$WANT_RIO" != "1" ] || [ "$HEADLESS" != "1" ]; then
-    echo "sim.sh: --joystick-schedule requires --headless or --sim-gateway" >&2
+  else
+    echo "sim.sh: --joystick-schedule requires --sim-gateway" >&2
     exit 2
   fi
 fi
 if [ -n "$ALLIANCE" ]; then
   if [ "$WANT_GATEWAY" = "1" ]; then
     GATEWAY_ARGS+=(--sim-gateway-arg --alliance --sim-gateway-arg "$ALLIANCE")
-  elif [ "$WANT_RIO" != "1" ] || [ "$HEADLESS" != "1" ]; then
-    echo "sim.sh: --alliance requires --headless or --sim-gateway" >&2
+  else
+    echo "sim.sh: --alliance requires --sim-gateway" >&2
     exit 2
   fi
-fi
-
-# Three explicit controller modes (never combine WPILib + gateway: two
-# publishers on /hw/state would conflict):
-#   1. start WPILib  (default: WANT_RIO=1, WANT_GATEWAY=0)
-#   2. use existing  (--no-rio: WANT_RIO=0, WANT_GATEWAY=0)
-#   3. lightweight   (--sim-gateway: WANT_RIO=0, WANT_GATEWAY=1)
-if [ "$WANT_RIO" = "1" ] && [ "$WANT_GATEWAY" = "1" ]; then
-  die "--sim-gateway conflicts with the WPILib simulation; pass --no-rio to use the lightweight simulator instead"
 fi
 
 # --- the robot config -------------------------------------------------------
@@ -305,34 +276,6 @@ if [ "$HTTP_PORT_EXPLICIT" != "1" ]; then
 fi
 if [ "$WANT_GATEWAY" = "1" ] && [ -z "$(target sim_gateway)" ]; then
   die "$CONFIG sets no [robot] sim_gateway for --sim-gateway to start"
-fi
-
-# In WPILib mode, fail fast if another session already holds this namespace's
-# session lock so we never spend time building or booting Gradle/WPILib only
-# to have the launcher refuse startup afterwards. Before the build, a stale
-# pre-build binary may lack --check-session-lock or fail to load; only an
-# active-holder message aborts early, while other failures fall through to
-# `bazel build` and the strict post-build check below.
-check_session_lock() {
-  local strict="${1:-strict}"
-  local err status
-  err="$(./bazel-bin/talOS/launcher/launcher --check-session-lock 2>&1)"
-  status=$?
-  [ "$status" = 0 ] && return 0
-  case "$err" in
-    *"another launcher"*|*"session lock held"*)
-      printf '%s\n' "$err" >&2
-      die "another session holds the session lock; stop it before starting WPILib simulation"
-      ;;
-  esac
-  if [ "$strict" = "strict" ]; then
-    printf '%s\n' "$err" >&2
-    die "session lock check failed (exit $status); refusing to start WPILib simulation"
-  fi
-  return 0
-}
-if [ "$WANT_RIO" = "1" ] && [ -x ./bazel-bin/talOS/launcher/launcher ]; then
-  check_session_lock prebuild
 fi
 
 # The launcher takes a number (uint64). The second alone collides for two
@@ -486,7 +429,7 @@ teardown() {
   # table lists sim.sh's children, that one loops forever on bash 5.3 before
   # 5.3.10.
   for p in $PIDS; do wait "$p" 2>/dev/null; done
-  echo "sim.sh: session logs in $SESSION_DIR (launcher/RIO output in $LOG_DIR)"
+  echo "sim.sh: session logs in $SESSION_DIR (launcher output in $LOG_DIR)"
 }
 # The order is load-bearing for TERM: when the first EXIT trap is set, bash
 # records the current handler of every terminating signal not yet trapped
@@ -528,93 +471,7 @@ if [ "$BUILD_STATUS" != 0 ]; then
 fi
 tail -5 "$BUILD_LOG"
 
-# --- 1. the controller processor (WPILib sim) -------------------------------
-if [ "$WANT_RIO" = "1" ]; then
-  check_session_lock
-  # The robot's own RoboRIO program when it has one beside its
-  # main_processor/, else talOS's; the bridge sends either its hardware
-  # config.
-  RIO_DIR="$ROOT/controller_processor/rio"
-  case "$CONFIG" in
-    */main_processor/configuration/*)
-      OWN_RIO="$ROOT/${CONFIG%%/main_processor/configuration/*}/controller_processor/rio"
-      [ -x "$OWN_RIO/gradlew" ] && RIO_DIR="$OWN_RIO"
-      ;;
-  esac
-  [ -x "$RIO_DIR/gradlew" ] || die "no gradlew at $RIO_DIR"
-  # --no-daemon keeps the build, and the simulation it runs, inside this
-  # script's process tree; a Gradle daemon is detached, so teardown could
-  # never reach a simulation it started.
-  GRADLE_ARGS=(simulateNative --no-daemon)
-  [ "$HEADLESS" = "1" ] && GRADLE_ARGS+=(-Pheadless)
-  # Empty unless --joystick-schedule or --alliance; SimDriverStation reads
-  # each only when set.
-  RIO_ENV=()
-  if [ "$HEADLESS" = "1" ] && [ -n "$ALLIANCE" ]; then
-    RIO_ENV+=("TALOS_SIM_DS_ALLIANCE=$ALLIANCE")
-  fi
-  if [ "$HEADLESS" = "1" ] && [ -n "$JOYSTICK_SCHEDULE" ]; then
-    say "  headless: joystick 0 schedule $JOYSTICK_SCHEDULE (from configuration)"
-    RIO_ENV+=("TALOS_SIM_JOYSTICK_SCHEDULE=$JOYSTICK_SCHEDULE")
-  fi
-  say "starting WPILib simulation (log: $LOG_DIR/rio.log)"
-  [ -z "$STOP" ] || exit
-  if [ "$HEADLESS" = "1" ] && [ -n "$MODE_SCHEDULE" ]; then
-    say "  headless: Driver Station schedule $MODE_SCHEDULE (from configuration)"
-    ( cd "$RIO_DIR" && env ${RIO_ENV[@]+"${RIO_ENV[@]}"} TALOS_SIM_DS_SCHEDULE="$MODE_SCHEDULE" ./gradlew "${GRADLE_ARGS[@]}" ) \
-      > "$LOG_DIR/rio.log" 2>&1 &
-  elif [ "$HEADLESS" = "1" ]; then
-    say "  headless: enabling teleop through TALOS_SIM_DS=auto (once a push is acknowledged)"
-    ( cd "$RIO_DIR" && env ${RIO_ENV[@]+"${RIO_ENV[@]}"} TALOS_SIM_DS=auto ./gradlew "${GRADLE_ARGS[@]}" ) \
-      > "$LOG_DIR/rio.log" 2>&1 &
-  else
-    ( cd "$RIO_DIR" && ./gradlew "${GRADLE_ARGS[@]}" ) > "$LOG_DIR/rio.log" 2>&1 &
-  fi
-  RIO_PID=$!
-  track "$RIO_PID" "wpilib-sim"
-  disown "$RIO_PID" 2>/dev/null
-  # Gradle has to resolve and compile before the simulation exists. Wait for
-  # the task to actually be running rather than guessing with a fixed sleep.
-  say "  waiting for the simulation to come up"
-  SIM_UP=0
-  RIO_EXITED=0
-  for (( _i = 0; _i < 240; _i++ )); do
-    [ -z "$STOP" ] || exit
-    if grep -q "Robot program starting" "$LOG_DIR/rio.log" 2>/dev/null; then
-      SIM_UP=1
-      break
-    fi
-    if grep -qE "FAILURE:|BUILD FAILED" "$LOG_DIR/rio.log" 2>/dev/null; then
-      tail -25 "$LOG_DIR/rio.log" >&2
-      die "the WPILib simulation failed to start"
-    fi
-    if ! is_alive "$RIO_PID"; then
-      if grep -q "Robot program starting" "$LOG_DIR/rio.log" 2>/dev/null; then
-        SIM_UP=1
-      else
-        RIO_EXITED=1
-      fi
-      break
-    fi
-    sleep 0.5 &
-    SLEEP_PID=$!
-    wait "$SLEEP_PID" 2>/dev/null
-    [ -z "$STOP" ] || exit
-    SLEEP_PID=""
-  done
-  if [ "$SIM_UP" != "1" ]; then
-    tail -25 "$LOG_DIR/rio.log" >&2
-    if [ "$RIO_EXITED" = "1" ]; then
-      die "the WPILib simulation exited before starting (log: $LOG_DIR/rio.log)"
-    fi
-    die "the WPILib simulation did not start within 120 s (log: $LOG_DIR/rio.log)"
-  fi
-  if [ "$HEADLESS" != "1" ]; then
-    say "  enable the robot and pick Teleoperated in the sim GUI"
-  fi
-fi
-
-# --- 2. the node graph ------------------------------------------------------
+# --- 1. the node graph ------------------------------------------------------
 say "starting node graph (log: $LOG_DIR/launcher.log)"
 LAUNCH_ARGS=(--config "$CONFIG" --sim --session-id "$SESSION_ID" --output-dir "$OUT_DIR")
 [ -n "$DURATION" ] && LAUNCH_ARGS+=(--duration-s "$DURATION")
@@ -625,10 +482,8 @@ if [ "$WANT_STUDIO" = "1" ]; then
   LAUNCH_ARGS+=(--start-studio-bridge)
   [ "$HTTP_PORT_EXPLICIT" = "1" ] && LAUNCH_ARGS+=(--studio-http-port "$HTTP_PORT")
 fi
-# The lightweight sim gateway stands in for the controller processor only
-# in mode 3 (--sim-gateway). In mode 1 WPILib publishes /hw/state; in mode 2
-# an existing controller does. Starting the gateway alongside either would
-# create two publishers on /hw/state.
+# The physics sim gateway stands in for the controller unless --no-gateway
+# connects to an existing loopback controller.
 if [ "$WANT_GATEWAY" = "1" ]; then
   LAUNCH_ARGS+=(--start-sim-gateway --sim-gateway-arg --physics)
 fi

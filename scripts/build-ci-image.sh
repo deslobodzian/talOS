@@ -86,10 +86,9 @@ for attempt in $(seq 1 36); do
 done
 [ "$ssh_ready" = 1 ] || { echo "error: builder VM never accepted SSH" >&2; exit 1; }
 
-echo "# Packing controller_processor/rio + talOS + .bazelversion for toolchain warm-up..."
-tar czf "$TMPDIR_WORK/rio-seed.tar.gz" -C "$REPO_ROOT" \
-  .bazelversion controller_processor/rio talOS
-gcloud compute scp "$TMPDIR_WORK/rio-seed.tar.gz" "$BUILDER_VM":rio-seed.tar.gz \
+echo "# Packing .bazelversion for Bazelisk warm-up..."
+tar czf "$TMPDIR_WORK/bazel-seed.tar.gz" -C "$REPO_ROOT" .bazelversion
+gcloud compute scp "$TMPDIR_WORK/bazel-seed.tar.gz" "$BUILDER_VM":bazel-seed.tar.gz \
   "${P[@]}" --zone="$ZONE" --tunnel-through-iap
 
 echo "# Provisioning $BUILDER_VM..."
@@ -98,12 +97,11 @@ gcloud compute ssh "$BUILDER_VM" "${P[@]}" --zone="$ZONE" --tunnel-through-iap \
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
-echo "==> Base packages, clang-18, JDK 17"
+echo "==> Base packages, clang-18"
 sudo apt-get update -qq
 sudo apt-get install -y -qq \
   build-essential g++ git curl ca-certificates gnupg unzip zip xz-utils \
   python3 python3-pip python3-venv python3-yaml \
-  openjdk-17-jdk-headless \
   clang-format-18 clang-tidy-18 \
   procps iproute2
 
@@ -147,28 +145,14 @@ sudo sysctl --system >/dev/null
 sudo install -d -m 1777 /b
 
 echo "==> Pre-warm Bazel ${BAZEL_VERSION} binary into /opt/talos-ci/bazelisk"
-sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" /opt/talos-ci /opt/talos-ci/bazelisk /opt/talos-ci/gradle
+sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" /opt/talos-ci /opt/talos-ci/bazelisk
 mkdir -p /tmp/warm
-tar xzf ~/rio-seed.tar.gz -C /tmp/warm
+tar xzf ~/bazel-seed.tar.gz -C /tmp/warm
 (cd /tmp/warm && BAZELISK_HOME=/opt/talos-ci/bazelisk bazel --version)
-
-echo "==> Pre-warm GradleRIO RoboRIO toolchain + WPILib/Phoenix desktop caches into /opt/talos-ci/gradle"
-export GRADLE_USER_HOME=/opt/talos-ci/gradle
-export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
-(
-  cd /tmp/warm/controller_processor/rio
-  ./gradlew --no-daemon installRoboRioToolchain
-  ./gradlew --no-daemon buildRio -Pcompanion=10.0.0.2
-  ./gradlew --no-daemon phoenixTest
-  TALOS_SIM_DS=0 TALOS_SIM_RUN_MS=1000 ./gradlew --no-daemon -Pheadless simulateNative
-  # Remove mutable Gradle lock/daemon files so any future OS Login user starts cleanly.
-  rm -rf "$GRADLE_USER_HOME/daemon" "$GRADLE_USER_HOME/native"
-  find "$GRADLE_USER_HOME" -name '*.lock' -delete || true
-)
 
 echo "==> Make /opt/talos-ci readable/usable by any OS Login user and clean temp files"
 sudo chmod -R a+rX /opt/talos-ci
-rm -rf /tmp/warm ~/rio-seed.tar.gz ~/.cache "/tmp/hsperfdata_$(id -un)"
+rm -rf /tmp/warm ~/bazel-seed.tar.gz ~/.cache "/tmp/hsperfdata_$(id -un)"
 sudo apt-get clean
 sudo rm -rf /var/lib/apt/lists/*
 echo "==> Provisioning complete!"

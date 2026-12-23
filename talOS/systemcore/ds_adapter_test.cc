@@ -132,5 +132,32 @@ TEST(DsAdapterTest,
             0u);
 }
 
+// REQ-CONTRACT-45
+TEST(DsAdapterTest, ConvertDriverStationMapsEveryAllianceStationId) {
+  driver_station::ModeTracker tracker;
+  struct Case {
+    uint8_t hal_id;
+    driver_station::Alliance alliance;
+    uint8_t station;
+  };
+  const Case cases[] = {
+      {0, driver_station::Alliance::kUnknown, 0},
+      {1, driver_station::Alliance::kRed, 1},
+      {2, driver_station::Alliance::kRed, 2},
+      {3, driver_station::Alliance::kRed, 3},
+      {4, driver_station::Alliance::kBlue, 1},
+      {5, driver_station::Alliance::kBlue, 2},
+      {6, driver_station::Alliance::kBlue, 3},
+      {7, driver_station::Alliance::kUnknown, 0},
+  };
+  for (const auto& c : cases) {
+    RawDsSnapshot raw{};
+    raw.alliance_station_id = c.hal_id;
+    const auto ds = ConvertDriverStation(raw, /*boot_id=*/1, 1000, tracker);
+    EXPECT_EQ(ds.fms.alliance, c.alliance) << "hal_id=" << int{c.hal_id};
+    EXPECT_EQ(ds.fms.station, c.station) << "hal_id=" << int{c.hal_id};
+  }
+}
+
 }  // namespace
 }  // namespace talos::systemcore

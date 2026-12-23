@@ -17,11 +17,13 @@
 #include "talOS/hardware/config.h"
 #include "talOS/hardware/gate.h"
 #include "talOS/hardware/messages.h"
+#include "talOS/systemcore/voltage_duty_cap.h"
 
 namespace talos::systemcore::phoenix_detail {
 
 inline constexpr double kDegreesPerRot = 360.0;
-inline constexpr double kMinValidBatteryV = 1.0;
+inline constexpr double kMinValidBatteryV =
+    talos::systemcore::kMinValidBatteryV;
 inline constexpr uint8_t kMaxClosedLoopSlot = 2;
 inline constexpr int kConfigRetryAttempts = 5;
 
@@ -36,13 +38,9 @@ inline ctre::phoenix::StatusCode Retry(Call&& call) {
 }
 
 // Fail-closed duty-cycle ceiling corresponding to `max_voltage` at `battery_v`
-// (matches RoboRIO VoltageDutyCap.h).
+// (REQ-SAFE-07, REQ-SAFE-09, REQ-OPS-51).
 inline double VoltageDutyCap(double max_voltage, double battery_v) noexcept {
-  if (!std::isfinite(max_voltage) || !std::isfinite(battery_v) ||
-      battery_v <= kMinValidBatteryV) {
-    return 0.0;
-  }
-  return std::clamp(max_voltage / battery_v, 0.0, 1.0);
+  return talos::systemcore::VoltageDutyCap(max_voltage, battery_v);
 }
 
 // Defense-in-depth at the backend boundary: any disallowed non-neutral motor

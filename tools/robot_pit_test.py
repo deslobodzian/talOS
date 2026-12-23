@@ -1,4 +1,4 @@
-"""Unit and stub-transport tests for pit-triage verbs and `deploy --rio` safety (REQ-OPS-56).
+"""Unit and stub-transport tests for pit-triage verbs (REQ-OPS-56).
 
 Verifies:
 - `robot logs --node/--tail/--session` streaming node logs and refusing traversal.
@@ -6,11 +6,6 @@ Verifies:
 - `robot diagnose` over local session dirs, local log roots, remote hosts,
   built vs unbuilt `session_report`/`log_dump` binaries, alerts, hardware gaps,
   and crashed node `.log` tails.
-- `robot deploy --rio` enabled-robot safety gating (refusing ENABLED/STALE/503,
-  prompting/requiring `--allow-unknown-enabled` on UNKNOWN_ENABLED or
-  HOST_UNREACHABLE, overriding with `--force`) and repo-mode target selection
-  (`//controller_processor/rio:gradlew` in talOS vs `@talos//...` in standalone
-  robot repos).
 """
 
 import http.server
@@ -91,7 +86,6 @@ class RobotPitTriageTest(unittest.TestCase):
         repo = tempfile.mkdtemp(dir=self.tmp, prefix="repo_")
         if in_talos:
             put(os.path.join(repo, "MODULE.bazel"), 'module(name = "talos", version = "0.1.0")\n')
-            put(os.path.join(repo, "controller_processor", "rio", "BUILD.bazel"), "# rio\n")
             put(os.path.join(repo, "talOS", "launcher", "BUILD"), "# launcher\n")
         elif custom_talos_repo:
             put(
@@ -546,89 +540,6 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
             rc_missing = robot_main.main(["--repo", repo, "diagnose"])
         self.assertEqual(rc_missing, 1)
         self.assertIn("no session directory given", err_buf.getvalue())
-
-    # REQ-OPS-56: deploy --rio enforces the enabled-robot safety gate and selects
-    # //controller_processor/rio:gradlew inside talOS vs @talos//... in standalone repos.
-    def test_deploy_rio_safety_gate_and_repo_mode_target(self):
-        # 1. Refuses when enabled (no bazel call), proceeds with --force.
-        h_en = self._make_harness()
-        srv_en = LoopbackStudio({
-            "/telemetry.json": (200, {"age_ms": 5, "channels": {"hw/state/driver_station/enabled": {"value": 1}}}),
-        })
-        self.addCleanup(srv_en.close)
-        repo_ext = self._make_repo(
-            deploy_toml=(
-                f'[robot]\nteam = 1234\n[main_processor]\naddress = "10.12.34.15"\n'
-                f'ssh_user = "robot"\nprefix = {json.dumps(h_en["remote_prefix"])}\n'
-                f'studio_port = {srv_en.port}\n'
-            ),
-        )
-        p_blk = self.run_cli(h_en, repo_ext, "deploy", "--rio")
-        self.assertNotEqual(p_blk.returncode, 0, p_blk.stdout + p_blk.stderr)
-        self.assertIn("REFUSED RoboRIO deploy: ENABLED", p_blk.stderr)
-        self.assertFalse(os.path.exists(h_en["bazel_log"]))
-
-        p_frc = self.run_cli(h_en, repo_ext, "deploy", "--rio", "--force")
-        self.assertEqual(p_frc.returncode, 0, p_frc.stdout + p_frc.stderr)
-        self.assertIn("bypassing safety refusal", p_frc.stderr)
-        with open(h_en["bazel_log"], encoding="utf-8") as fh:
-            self.assertIn("@talos//controller_processor/rio:gradlew", fh.read())
-
-        # 2. Refuses on HTTP 503 (BRIDGE_NO_TELEMETRY).
-        h_503 = self._make_harness()
-        srv_503 = LoopbackStudio({"/telemetry.json": (503, {"error": "no telemetry"})})
-        self.addCleanup(srv_503.close)
-        repo_503 = self._make_repo(
-            deploy_toml=(
-                f'[robot]\nteam = 1234\n[main_processor]\naddress = "10.12.34.15"\n'
-                f'ssh_user = "robot"\nprefix = {json.dumps(h_503["remote_prefix"])}\n'
-                f'studio_port = {srv_503.port}\n'
-            ),
-        )
-        p_503 = self.run_cli(h_503, repo_503, "deploy", "--rio")
-        self.assertNotEqual(p_503.returncode, 0, p_503.stdout + p_503.stderr)
-        self.assertIn("REFUSED RoboRIO deploy: BRIDGE_NO_TELEMETRY", p_503.stderr)
-        self.assertFalse(os.path.exists(h_503["bazel_log"]))
-
-        # 3. Unreachable main processor (bench without Mac Mini): refuses non-TTY without
-        #    --allow-unknown-enabled, proceeds with --allow-unknown-enabled.
-        h_down = self._make_harness(ssh_fails=True)
-        repo_down = self._make_repo(
-            deploy_toml='[robot]\nteam = 1234\n[main_processor]\naddress = "10.12.34.15"\nssh_user = "robot"\n',
-        )
-        p_down = self.run_cli(h_down, repo_down, "deploy", "--rio")
-        self.assertNotEqual(p_down.returncode, 0, p_down.stdout + p_down.stderr)
-        self.assertIn("HOST_UNREACHABLE", p_down.stderr)
-        self.assertIn("--allow-unknown-enabled", p_down.stderr)
-        self.assertFalse(os.path.exists(h_down["bazel_log"]))
-
-        p_down_ok = self.run_cli(h_down, repo_down, "deploy", "--rio", "--allow-unknown-enabled")
-        self.assertEqual(p_down_ok.returncode, 0, p_down_ok.stdout + p_down_ok.stderr)
-
-        # 4. Inside talOS repo: selects //controller_processor/rio:gradlew (not @talos//...).
-        h_int = self._make_harness(launchd_state="not_loaded")
-        repo_int = self._make_repo(
-            deploy_toml=(
-                f'[robot]\nteam = 1234\n[main_processor]\naddress = "10.12.34.15"\n'
-                f'ssh_user = "robot"\nprefix = {json.dumps(h_int["remote_prefix"])}\n'
-            ),
-            in_talos=True,
-        )
-        p_int = self.run_cli(h_int, repo_int, "deploy", "--rio")
-        self.assertEqual(p_int.returncode, 0, p_int.stdout + p_int.stderr)
-        with open(h_int["bazel_log"], encoding="utf-8") as fh:
-            int_log = fh.read()
-        self.assertIn("run //controller_processor/rio:gradlew --", int_log)
-        self.assertNotIn("@talos//controller_processor/rio:gradlew", int_log)
-
-        # 5. Custom repo_name in MODULE.bazel resolves @custom_talos//controller_processor/rio:gradlew.
-        repo_custom = self._make_repo(
-            deploy_toml='[robot]\nteam = 1234\n[main_processor]\naddress = "10.12.34.15"\n',
-            custom_talos_repo="my_talos",
-        )
-        p_cust = self.run_cli(h_int, repo_custom, "deploy", "--rio", "--dry-run")
-        self.assertEqual(p_cust.returncode, 0, p_cust.stdout + p_cust.stderr)
-        self.assertIn("@my_talos//controller_processor/rio:gradlew", p_cust.stdout)
 
     # REQ-OPS-56
     def test_verify_launcher_binary_macho_cpu_types(self):
