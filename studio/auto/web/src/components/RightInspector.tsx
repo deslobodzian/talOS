@@ -203,7 +203,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 <div className="field-grid-2">
                   <NumberField
                     id="wp-heading"
-                    label="Heading"
+                    label="Robot heading"
                     unit="deg"
                     step="1"
                     value={headingDeg}
@@ -218,7 +218,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   />
                   <NumberField
                     id="wp-tangent"
-                    label="Tangent"
+                    label="Travel angle"
                     unit="deg"
                     step="1"
                     placeholder="Auto"
@@ -235,37 +235,37 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   />
                 </div>
 
-                <div className="field-grid-2">
-                  <NumberField
-                    id="wp-strength"
-                    label="Tangent str"
-                    unit="m"
-                    step="0.1"
-                    min="0.1"
-                    placeholder="Auto"
-                    value={wp.tangent_strength ?? ''}
-                    disabled={isViewerMode}
-                    onClear={() => updateWp({tangent_strength: undefined})}
-                    onNumber={v => {
-                      if (v > 0) updateWp({tangent_strength: v});
-                    }}
-                  />
-                  <NumberField
-                    id="wp-corridor"
-                    label="Corridor"
-                    unit="m"
-                    step="0.05"
-                    min="0.05"
-                    placeholder={`${spec.default_corridor_m}`}
-                    value={wp.corridor_m ?? ''}
-                    disabled={isViewerMode}
-                    onClear={() => updateWp({corridor_m: undefined})}
-                    onNumber={v => {
-                      if (v > 0) updateWp({corridor_m: v});
-                    }}
-                    testId="inspector-wp-corridor"
-                  />
-                </div>
+                <NumberField
+                  id="wp-strength"
+                  label="Curve smoothness"
+                  unit="m"
+                  hint="Higher values make wider, gentler turns (tangent handle length)."
+                  step="0.1"
+                  min="0.1"
+                  placeholder="Auto"
+                  value={wp.tangent_strength ?? ''}
+                  disabled={isViewerMode}
+                  onClear={() => updateWp({tangent_strength: undefined})}
+                  onNumber={v => {
+                    if (v > 0) updateWp({tangent_strength: v});
+                  }}
+                />
+                <NumberField
+                  id="wp-corridor"
+                  label="Allowed drift corridor"
+                  unit="m"
+                  hint="How far the robot may drift from the centerline here."
+                  step="0.05"
+                  min="0.05"
+                  placeholder={`${spec.default_corridor_m}`}
+                  value={wp.corridor_m ?? ''}
+                  disabled={isViewerMode}
+                  onClear={() => updateWp({corridor_m: undefined})}
+                  onNumber={v => {
+                    if (v > 0) updateWp({corridor_m: v});
+                  }}
+                  testId="inspector-wp-corridor"
+                />
 
                 <label className="checkbox-row">
                   <input
@@ -289,8 +289,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 {wp.stop && (
                   <NumberField
                     id="wp-dwell"
-                    label="Stop dwell"
+                    label="Stop & hold duration"
                     unit="s"
+                    hint="Seconds to pause stationary before driving onward."
                     step="0.05"
                     min="0"
                     value={wp.stop_dwell_s ?? 0}
@@ -379,7 +380,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 <div className="field-grid-2">
                   <NumberField
                     id="zone-s-start"
-                    label="Start s"
+                    label="Start distance"
                     unit="m"
                     step="0.1"
                     min="0"
@@ -391,7 +392,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   />
                   <NumberField
                     id="zone-s-end"
-                    label="End s"
+                    label="End distance"
                     unit="m"
                     step="0.1"
                     min="0.1"
@@ -434,8 +435,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 </div>
                 <NumberField
                   id="zone-corridor"
-                  label="Corridor half-width"
+                  label="Allowed drift corridor"
                   unit="m"
+                  hint="Optional tighter tolerance while driving through this zone."
                   step="0.05"
                   min="0.05"
                   placeholder={`${spec.default_corridor_m}`}
@@ -495,8 +497,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 </div>
                 <NumberField
                   id="obs-radius"
-                  label="Radius"
+                  label="Keep-out radius"
                   unit="m"
+                  hint="Circular obstacle radius the solver steers around."
                   step="0.05"
                   min="0.05"
                   value={obs.radius_m}
@@ -591,8 +594,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 />
                 <NumberField
                   id="ev-s"
-                  label="Trigger arc length s"
+                  label="Trigger distance along path"
                   unit={`m${evalMarker ? ` (t = ${evalMarker.t_s.toFixed(2)} s)` : ''}`}
+                  hint="Distance from path start where this action fires."
                   step="0.1"
                   min="0"
                   value={ev.s_m}
@@ -603,7 +607,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 />
                 <TextField
                   id="ev-action"
-                  label="Action (optional, or step syntax)"
+                  label="Action to trigger"
+                  hint="Pick a robot action or leave blank for a visual note."
                   list="event-actions-list"
                   placeholder="Empty = informational marker"
                   value={ev.action}

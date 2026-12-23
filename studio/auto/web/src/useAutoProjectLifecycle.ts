@@ -6,10 +6,61 @@ import {type RefObject, useCallback, useEffect, useRef, useState} from 'react';
 import {type AutoApiClient, BackendUnavailableError} from './api_client';
 import {normalizeManifestTarget} from './path_helpers';
 import type {
+  ProjectPathEntry,
   ProjectResponse,
   RobotManifestResponse,
+  RoutineSpec,
   Selection,
 } from './types';
+
+export interface UnsavedWorkspaceSummary {
+  dirtyPaths: string[];
+  dirtyRoutines: string[];
+  hasAny: boolean;
+}
+
+export function collectUnsavedWorkspaceSummary(
+  paths: readonly ProjectPathEntry[],
+  dirtyPathIndices: ReadonlySet<number>,
+  routines: readonly RoutineSpec[],
+  dirtyRoutineNames: ReadonlySet<string>,
+  exclude?: {pathFile?: string; routineName?: string},
+): UnsavedWorkspaceSummary {
+  const dirtyPaths: string[] = [];
+  dirtyPathIndices.forEach(idx => {
+    const entry = paths[idx];
+    if (entry && entry.file_path !== exclude?.pathFile) {
+      dirtyPaths.push(entry.spec.name);
+    }
+  });
+  const dirtyRoutines: string[] = [];
+  for (const r of routines) {
+    if (dirtyRoutineNames.has(r.name) && r.name !== exclude?.routineName) {
+      dirtyRoutines.push(r.name);
+    }
+  }
+  return {
+    dirtyPaths,
+    dirtyRoutines,
+    hasAny: dirtyPaths.length > 0 || dirtyRoutines.length > 0,
+  };
+}
+
+export function formatUnsavedDiscardWarning(
+  summary: UnsavedWorkspaceSummary,
+): string {
+  const parts: string[] = [];
+  if (summary.dirtyPaths.length > 0) {
+    parts.push(`path(s): ${summary.dirtyPaths.join(', ')}`);
+  }
+  if (summary.dirtyRoutines.length > 0) {
+    parts.push(`routine(s): ${summary.dirtyRoutines.join(', ')}`);
+  }
+  if (parts.length === 0) {
+    return 'Reloading from disk will discard unsaved changes in the editor.';
+  }
+  return `Reloading from disk will discard unsaved edits in ${parts.join(' and ')}.`;
+}
 import type {
   DialogCallbacks,
   PathDiskConflict,
@@ -147,15 +198,16 @@ export function useAutoProjectLifecycle({
   ]);
 
   const handleRequestHeaderReload = useCallback(() => {
-    const hasUnsaved =
-      pathCtrl.isActiveDirty ||
-      pathCtrl.dirtyPathIndices.size > 0 ||
-      routineCtrl.isRoutineDirty;
-    if (hasUnsaved) {
+    const summary = collectUnsavedWorkspaceSummary(
+      pathCtrl.paths,
+      pathCtrl.dirtyPathIndices,
+      routineCtrl.routines,
+      routineCtrl.dirtyRoutineNames,
+    );
+    if (summary.hasAny) {
       dialogs.openConfirm({
         title: 'Reload workspace from disk?',
-        message:
-          'Reloading from disk will discard unsaved path and routine changes in the editor.',
+        message: formatUnsavedDiscardWarning(summary),
         confirmLabel: 'Reload from disk',
         onConfirm: () => void performReloadFromDisk(),
       });
@@ -164,10 +216,45 @@ export function useAutoProjectLifecycle({
     void performReloadFromDisk();
   }, [
     dialogs,
-    pathCtrl.dirtyPathIndices.size,
-    pathCtrl.isActiveDirty,
+    pathCtrl.dirtyPathIndices,
+    pathCtrl.paths,
     performReloadFromDisk,
-    routineCtrl.isRoutineDirty,
+    routineCtrl.dirtyRoutineNames,
+    routineCtrl.routines,
+  ]);
+
+  const handleRequestConflictReload = useCallback(() => {
+    const exclude =
+      diskConflict?.kind === 'path'
+        ? {pathFile: diskConflict.filePath}
+        : diskConflict?.kind === 'routine'
+          ? {routineName: diskConflict.request.name}
+          : undefined;
+    const otherUnsaved = collectUnsavedWorkspaceSummary(
+      pathCtrl.paths,
+      pathCtrl.dirtyPathIndices,
+      routineCtrl.routines,
+      routineCtrl.dirtyRoutineNames,
+      exclude,
+    );
+    if (otherUnsaved.hasAny) {
+      dialogs.openConfirm({
+        title: 'Discard other unsaved edits and reload?',
+        message: formatUnsavedDiscardWarning(otherUnsaved),
+        confirmLabel: 'Reload from disk',
+        onConfirm: () => void performReloadFromDisk(),
+      });
+      return;
+    }
+    void performReloadFromDisk();
+  }, [
+    dialogs,
+    diskConflict,
+    pathCtrl.dirtyPathIndices,
+    pathCtrl.paths,
+    performReloadFromDisk,
+    routineCtrl.dirtyRoutineNames,
+    routineCtrl.routines,
   ]);
 
   const handleOverwriteConflict = useCallback(() => {
@@ -280,6 +367,7 @@ export function useAutoProjectLifecycle({
     loadProject,
     performReloadFromDisk,
     handleRequestHeaderReload,
+    handleRequestConflictReload,
     handleOverwriteConflict,
     handleCheckManifest,
   };

@@ -248,35 +248,56 @@ export const PathSettingsInspector: React.FC<PathSettingsInspectorProps> = ({
         </div>
       </div>
 
-      <div className="field-grid-2">
-        <NumberField
-          id="path-default-corridor"
-          label="Corridor"
-          unit="m"
-          step="0.05"
-          min="0.05"
-          value={spec.default_corridor_m}
-          disabled={isViewerMode}
-          onNumber={v => {
-            if (v > 0) onMutateSpec(prev => ({...prev, default_corridor_m: v}));
-          }}
-        />
-        <NumberField
-          id="path-sample-spacing"
-          label="Sample step"
-          unit="m"
-          step="0.01"
-          min="0.01"
-          max="2"
-          value={spec.sample_spacing_m}
-          disabled={isViewerMode}
-          onNumber={v => {
-            if (v >= 0.01 && v <= 2.0) {
-              onMutateSpec(prev => ({...prev, sample_spacing_m: v}));
-            }
-          }}
-        />
-      </div>
+      <NumberField
+        id="path-default-corridor"
+        label="Allowed drift corridor"
+        unit="m"
+        hint="How far the robot may deviate from the centerline by default."
+        step="0.05"
+        min="0.05"
+        value={spec.default_corridor_m}
+        disabled={isViewerMode}
+        onNumber={v => {
+          if (v > 0) onMutateSpec(prev => ({...prev, default_corridor_m: v}));
+        }}
+      />
+
+      <details
+        className="collapsible-box dyn-disclosure"
+        data-testid="advanced-solver-disclosure"
+      >
+        <summary className="collapsible-toggle dyn-summary">
+          <div className="dyn-summary-text">
+            <div className="dyn-summary-head">
+              <span className="section-title">Sample spacing</span>
+            </div>
+            <span className="item-meta dyn-summary-line">
+              {spec.sample_spacing_m.toFixed(2)} m per solver point
+            </span>
+          </div>
+          <span className="dyn-chevron" aria-hidden="true">
+            <IconChevronDown size={15} />
+          </span>
+        </summary>
+        <div className="collapsible-body">
+          <NumberField
+            id="path-sample-spacing"
+            label="Sample spacing"
+            unit="m"
+            hint="Distance between evaluated trajectory points (smaller = finer curve, 0.01–2.0 m)."
+            step="0.01"
+            min="0.01"
+            max="2"
+            value={spec.sample_spacing_m}
+            disabled={isViewerMode}
+            onNumber={v => {
+              if (v >= 0.01 && v <= 2.0) {
+                onMutateSpec(prev => ({...prev, sample_spacing_m: v}));
+              }
+            }}
+          />
+        </div>
+      </details>
 
       <details
         className="collapsible-box dyn-disclosure"

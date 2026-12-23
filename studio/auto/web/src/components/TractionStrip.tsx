@@ -40,6 +40,42 @@ const WHEEL_LABELS = ['FL', 'FR', 'RL', 'RR'] as const;
 const VOLT_MIN_V = 8.0;
 const VOLT_MAX_V = 13.0;
 
+export function finiteOrNull(value: number | undefined | null): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+export function formatFiniteMetric(
+  value: number | undefined | null,
+  decimals: number,
+): string {
+  const n = finiteOrNull(value);
+  return n === null ? '—' : n.toFixed(decimals);
+}
+
+export function finiteMax(values: readonly number[] | undefined): number | null {
+  if (!values) return null;
+  let best = Number.NEGATIVE_INFINITY;
+  for (const v of values) {
+    if (Number.isFinite(v) && v > best) best = v;
+  }
+  return Number.isFinite(best) ? best : null;
+}
+
+export function computeFiniteVMax(
+  samples: readonly {speed_mps: number; speed_limit_mps: number}[],
+): number {
+  let vMax = 1.0;
+  for (const s of samples) {
+    if (Number.isFinite(s.speed_mps) && s.speed_mps > vMax) {
+      vMax = s.speed_mps;
+    }
+    if (Number.isFinite(s.speed_limit_mps) && s.speed_limit_mps > vMax) {
+      vMax = s.speed_limit_mps;
+    }
+  }
+  return Math.ceil(vMax * 2) / 2;
+}
+
 export const TractionStrip: React.FC<TractionStripProps> = ({
   evaluation,
   events,
@@ -67,10 +103,13 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
     return () => ro.disconnect();
   }, []);
 
-  const totalLen = evaluation?.total_length_m ?? 0;
+  const rawLen = finiteOrNull(evaluation?.total_length_m);
+  const totalLen = rawLen !== null && rawLen > 0 ? rawLen : 0;
+  const safeScrubS = finiteOrNull(scrubS) ?? 0;
+  const safeScrubT = finiteOrNull(scrubT) ?? 0;
   const samples = evaluation?.samples ?? [];
   const activeSample =
-    sampleAtTime(samples, scrubT) ?? sampleAtArcLength(samples, scrubS);
+    sampleAtTime(samples, safeScrubT) ?? sampleAtArcLength(samples, safeScrubS);
   const resolvedMarkers = useMemo(
     () =>
       events
@@ -161,11 +200,7 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
     }
 
     // 1. Speed vs Dynamic Limit + Bus Voltage (Row 1)
-    let vMax = 1.0;
-    for (const s of samples) {
-      vMax = Math.max(vMax, s.speed_mps, s.speed_limit_mps);
-    }
-    vMax = Math.ceil(vMax * 2) / 2;
+    const vMax = computeFiniteVMax(samples);
 
     ctx.strokeStyle = border;
     ctx.lineWidth = 1;
@@ -197,12 +232,17 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
       speedBottom,
     );
 
-    // Battery voltage curve
+    // Battery voltage curve (skip non-finite points cleanly without blanking plot)
     ctx.save();
     ctx.strokeStyle = voltageColor;
     ctx.lineWidth = 1.35;
     ctx.beginPath();
-    samples.forEach((s, i) => {
+    let started = false;
+    samples.forEach(s => {
+      if (!Number.isFinite(s.s_m) || !Number.isFinite(s.voltage_v)) {
+        started = false;
+        return;
+      }
       const x = sToX(s.s_m, width);
       const frac = clamp(
         (s.voltage_v - VOLT_MIN_V) / (VOLT_MAX_V - VOLT_MIN_V),
@@ -210,8 +250,12 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
         1,
       );
       const y = speedBottom - frac * speedHeight;
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+      if (!started) {
+        ctx.moveTo(x, y);
+        started = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
     });
     ctx.stroke();
     ctx.restore();
@@ -222,12 +266,21 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
     ctx.lineWidth = 1.25;
     ctx.setLineDash([4, 3]);
     ctx.beginPath();
-    samples.forEach((s, i) => {
+    started = false;
+    samples.forEach(s => {
+      if (!Number.isFinite(s.s_m) || !Number.isFinite(s.speed_limit_mps)) {
+        started = false;
+        return;
+      }
       const x = sToX(s.s_m, width);
       const y =
         speedBottom - (clamp(s.speed_limit_mps, 0, vMax) / vMax) * speedHeight;
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+      if (!started) {
+        ctx.moveTo(x, y);
+        started = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
     });
     ctx.stroke();
     ctx.restore();
@@ -236,12 +289,21 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
     ctx.strokeStyle = speedActual;
     ctx.lineWidth = 2;
     ctx.beginPath();
-    samples.forEach((s, i) => {
+    started = false;
+    samples.forEach(s => {
+      if (!Number.isFinite(s.s_m) || !Number.isFinite(s.speed_mps)) {
+        started = false;
+        return;
+      }
       const x = sToX(s.s_m, width);
       const y =
         speedBottom - (clamp(s.speed_mps, 0, vMax) / vMax) * speedHeight;
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+      if (!started) {
+        ctx.moveTo(x, y);
+        started = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
     });
     ctx.stroke();
 
@@ -259,10 +321,14 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
       for (let i = 0; i < samples.length - 1; i++) {
         const s0 = samples[i];
         const s1 = samples[i + 1];
+        if (!Number.isFinite(s0.s_m) || !Number.isFinite(s1.s_m)) continue;
+        const g0 = finiteOrNull(s0.wheel_grip?.[w]);
+        const g1 = finiteOrNull(s1.wheel_grip?.[w]);
+        if (g0 === null && g1 === null) continue;
         const x0 = sToX(s0.s_m, width);
         const x1 = sToX(s1.s_m, width);
         const segW = Math.max(1, x1 - x0 + 0.5);
-        const grip = Math.max(s0.wheel_grip[w], s1.wheel_grip[w]);
+        const grip = Math.max(g0 ?? 0, g1 ?? 0);
         if (grip < 0.05) continue;
         ctx.fillStyle =
           grip > 1.0 ? gripOver : grip >= 0.85 ? gripWarn : gripCalm;
@@ -311,7 +377,7 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
     });
 
     // 4. Active scrub cursor
-    const scrubX = sToX(scrubS, width);
+    const scrubX = sToX(safeScrubS, width);
     ctx.strokeStyle = scrubColor;
     ctx.lineWidth = 1.5;
     ctx.beginPath();
@@ -327,7 +393,7 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
     ctx.fill();
 
     ctx.restore();
-  }, [resolvedMarkers, samples, scrubS, sToX, theme, totalLen, width]);
+  }, [resolvedMarkers, safeScrubS, samples, sToX, theme, totalLen, width]);
 
   useEffect(() => {
     const id = requestAnimationFrame(draw);
@@ -368,10 +434,10 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
     const step = e.shiftKey ? 0.5 : 0.1;
     if (e.key === 'ArrowRight') {
       e.preventDefault();
-      onScrubSChange(clamp(scrubS + step, 0, totalLen));
+      onScrubSChange(clamp(safeScrubS + step, 0, totalLen));
     } else if (e.key === 'ArrowLeft') {
       e.preventDefault();
-      onScrubSChange(clamp(scrubS - step, 0, totalLen));
+      onScrubSChange(clamp(safeScrubS - step, 0, totalLen));
     } else if (e.key === 'Home') {
       e.preventDefault();
       onScrubSChange(0);
@@ -381,14 +447,17 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
     }
   };
 
-  const peakGripPct = activeSample
-    ? Math.round(Math.max(...activeSample.wheel_grip) * 100)
-    : 0;
+  const peakGripRaw = activeSample ? finiteMax(activeSample.wheel_grip) : null;
+  const peakGripPct = peakGripRaw !== null ? Math.round(peakGripRaw * 100) : null;
   const gripTone =
-    peakGripPct > 100 ? 'error' : peakGripPct >= 85 ? 'warn' : 'neutral';
-  const samplePeakWheelMps = activeSample?.module_speeds_mps
-    ? Math.max(...activeSample.module_speeds_mps)
-    : evaluation?.peak_module_speed_mps ?? null;
+    peakGripPct !== null && peakGripPct > 100
+      ? 'error'
+      : peakGripPct !== null && peakGripPct >= 85
+        ? 'warn'
+        : 'neutral';
+  const samplePeakWheelMps =
+    finiteMax(activeSample?.module_speeds_mps) ??
+    finiteOrNull(evaluation?.peak_module_speed_mps);
   const hwCapMps =
     evaluation?.hardware_max_module_speed_mps !== undefined &&
     Number.isFinite(evaluation.hardware_max_module_speed_mps) &&
@@ -426,18 +495,25 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
             )}
           </div>
           <div className="strip-readouts" data-testid="strip-readouts">
-            <span>t = {scrubT.toFixed(2)} s</span>
-            <span>s = {scrubS.toFixed(2)} m</span>
+            <span>t = {formatFiniteMetric(safeScrubT, 2)} s</span>
+            <span>s = {formatFiniteMetric(safeScrubS, 2)} m</span>
             {activeSample && (
               <>
                 <span>
-                  v = {activeSample.speed_mps.toFixed(2)} /{' '}
-                  {activeSample.speed_limit_mps.toFixed(2)} m/s
+                  v = {formatFiniteMetric(activeSample.speed_mps, 2)} /{' '}
+                  {formatFiniteMetric(activeSample.speed_limit_mps, 2)} m/s
                 </span>
-                <span>a = {activeSample.accel_mps2.toFixed(2)} m/s²</span>
-                <span>ω = {activeSample.omega_radps.toFixed(2)} rad/s</span>
                 <span>
-                  hdg = {(activeSample.heading_rad * RAD_TO_DEG).toFixed(1)}°
+                  a = {formatFiniteMetric(activeSample.accel_mps2, 2)} m/s²
+                </span>
+                <span>
+                  ω = {formatFiniteMetric(activeSample.omega_radps, 2)} rad/s
+                </span>
+                <span>
+                  hdg ={' '}
+                  {finiteOrNull(activeSample.heading_rad) !== null
+                    ? `${(activeSample.heading_rad * RAD_TO_DEG).toFixed(1)}°`
+                    : '—'}
                 </span>
               </>
             )}
@@ -452,9 +528,11 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
                 data-tone={gripTone}
                 title="Peak wheel grip at scrubbed point (FL/FR/RL/RR)"
               >
-                Grip {peakGripPct}% (
+                Grip {peakGripPct !== null ? `${peakGripPct}%` : '—'} (
                 {activeSample.wheel_grip
-                  .map(g => `${Math.round(g * 100)}`)
+                  .map(g =>
+                    Number.isFinite(g) ? `${Math.round(g * 100)}` : '—',
+                  )
                   .join('/')}
                 %)
               </span>
@@ -465,7 +543,11 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
                 >
                   steer{' '}
                   {activeSample.module_angles_rad
-                    .map(a => `${Math.round(a * RAD_TO_DEG)}°`)
+                    .map(a =>
+                      Number.isFinite(a)
+                        ? `${Math.round(a * RAD_TO_DEG)}°`
+                        : '—',
+                    )
                     .join('/')}
                 </span>
               )}
@@ -484,7 +566,7 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
               className="strip-voltage-readout mono"
               title="Predicted sagged battery bus voltage"
             >
-              {activeSample.voltage_v.toFixed(1)} V
+              {formatFiniteMetric(activeSample.voltage_v, 1)} V
             </span>
           </div>
         )}
@@ -499,7 +581,7 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
           aria-label="Scrub path arc length in meters"
           aria-valuemin={0}
           aria-valuemax={Number(totalLen.toFixed(2))}
-          aria-valuenow={Number(scrubS.toFixed(2))}
+          aria-valuenow={Number(safeScrubS.toFixed(2))}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={() => {

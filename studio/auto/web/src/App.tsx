@@ -117,6 +117,16 @@ export const App: React.FC<AppProps> = ({
   );
   const [pendingRedStamp, setPendingRedStamp] =
     useState<PendingRedStampState | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string>('');
+  const statusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const announceStatus = useCallback((msg: string) => {
+    setStatusMessage(msg);
+    if (statusTimerRef.current) clearTimeout(statusTimerRef.current);
+    statusTimerRef.current = setTimeout(() => {
+      if (mountedRef.current) setStatusMessage('');
+    }, 3500);
+  }, []);
 
   const mountedRef = useRef(true);
   const resetScrubRef = useRef<() => void>(() => {});
@@ -145,6 +155,7 @@ export const App: React.FC<AppProps> = ({
     }, []),
     onSaveError: setSaveError,
     onDiskConflict: setDiskConflict,
+    onStatusMessage: announceStatus,
   });
 
   const routineCtrl = useRoutineController({
@@ -158,6 +169,7 @@ export const App: React.FC<AppProps> = ({
     onSelect: setSelection,
     onSaveError: setSaveError,
     onDiskConflict: setDiskConflict,
+    onStatusMessage: announceStatus,
     onTomlSaved: useCallback(res => {
       setProject(prev =>
         prev
@@ -217,6 +229,7 @@ export const App: React.FC<AppProps> = ({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (statusTimerRef.current) clearTimeout(statusTimerRef.current);
       if (!injectedTelemetry) telemetryClient.dispose();
     };
   }, [injectedTelemetry, telemetryClient]);
@@ -327,6 +340,7 @@ export const App: React.FC<AppProps> = ({
         hasBackendError={backendError !== null}
         isDirty={pathCtrl.isActiveDirty}
         isRoutineDirty={routineCtrl.isRoutineDirty}
+        hasAnyDirtyRoutine={routineCtrl.dirtyRoutineNames.size > 0}
         hasRoutineErrors={Boolean(routineValidation && !routineValidation.ok)}
         isSaving={pathCtrl.isSaving}
         isReloading={lifecycle.isReloading}
@@ -364,7 +378,7 @@ export const App: React.FC<AppProps> = ({
         evaluation={evaluation}
         routineEval={routineEval}
         onRetryBackend={() => void lifecycle.loadProject(activeClient)}
-        onReloadFromDisk={() => void lifecycle.performReloadFromDisk()}
+        onReloadFromDisk={lifecycle.handleRequestConflictReload}
         onOverwriteConflict={lifecycle.handleOverwriteConflict}
         onDismissSaveError={() => setSaveError(null)}
         onScrubToS={setScrubByS}
@@ -446,6 +460,15 @@ export const App: React.FC<AppProps> = ({
           onRequestStampPose={handleRequestStampPose}
         />
       )}
+
+      <div
+        className={`live-status-toast ${statusMessage ? 'live-status-toast-visible' : ''}`}
+        role="status"
+        aria-live="polite"
+        data-testid="live-status-toast"
+      >
+        {statusMessage}
+      </div>
 
       <AutoDialogs
         confirmState={confirmState}

@@ -40,7 +40,14 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
     onClose={onCancel}
     footer={
       <>
-        <button type="button" className="btn" onClick={onCancel}>
+        <button
+          type="button"
+          className="btn"
+          autoFocus={danger}
+          data-autofocus={danger ? 'true' : undefined}
+          onClick={onCancel}
+          data-testid="confirm-dialog-cancel"
+        >
           Cancel
         </button>
         <button
@@ -122,14 +129,16 @@ export const PromptDialog: React.FC<PromptDialogProps> = ({
         label={label}
         value={value}
         placeholder={placeholder}
+        hint={hint}
+        autoFocus
         onChange={setValue}
+        onKeyDown={e => {
+          if (e.key === 'Enter' && e.nativeEvent.isComposing) {
+            e.preventDefault();
+          }
+        }}
         testId="prompt-dialog-input"
       />
-      {hint && (
-        <p className="inspector-empty" style={{margin: 0}}>
-          {hint}
-        </p>
-      )}
     </ModalDialog>
   );
 };
@@ -349,6 +358,21 @@ export const PitOverlayDialog: React.FC<PitOverlayDialogProps> = ({
         waypoint stamping (requires localized pose fresher than 500 ms). No
         robot commands are ever sent from this tool.
       </p>
+
+      <div className="notice-box" data-testid="pit-dialog-status">
+        <strong>Link status:</strong>{' '}
+        <span className="mono">
+          {telemetry.status === 'connected'
+            ? `Connected to ${telemetry.target}`
+            : telemetry.status === 'connecting'
+              ? `Connecting to ${telemetry.target}…`
+              : telemetry.status === 'stale'
+                ? `Stale (${telemetry.age_ms !== null ? `${Math.round(telemetry.age_ms)} ms` : 'age ?'})`
+                : telemetry.status === 'error'
+                  ? 'Link error'
+                  : 'Offline'}
+        </span>
+      </div>
 
       <TextField
         id="pit-target-input"

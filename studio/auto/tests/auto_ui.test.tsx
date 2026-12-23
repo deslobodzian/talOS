@@ -699,8 +699,9 @@ test('SSR renders HeaderBar, WarningsPanel, TractionStrip, LeftRail, RightInspec
   assert.ok(headerHtml.includes('12.84'));
   assert.ok(headerHtml.includes('of 15.00 s (est.)'));
   assert.ok(headerHtml.includes('Path 9.42 s'));
-  assert.ok(headerHtml.includes('Unsaved'));
-  assert.ok(headerHtml.includes('TOML Unsaved'));
+  assert.ok(headerHtml.includes('Unsaved path &amp; routine'));
+  assert.ok(headerHtml.includes('Save path'));
+  assert.ok(headerHtml.includes('Save routine'));
   assert.ok(headerHtml.includes('Mirror'));
   assert.ok(headerHtml.includes('Stale (650 ms)'));
   assert.ok(headerHtml.includes('Config differs from robot'));

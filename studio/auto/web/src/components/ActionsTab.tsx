@@ -1,10 +1,8 @@
-// Left Rail — Student Actions Tab:
-//   - Lists every discovered action (Python, C++, TOML, Manifest) plus any
-//     Unbound actions referenced by paths/routines with an amber warning badge.
-//   - Supports kind filtering, surfaces subsystem `requirements` tags, source
-//     locations (`file_path:line` or `subsystem/source`), default timeouts,
-//     path/routine usages, and copyable C++ (`ActionRegistry::RegisterFn`) and
-//     Python (`talos.DynamicActionSpec`) code snippets.
+// Left Rail — Robot Actions Tab:
+//   - Lists discovered actions (Python, C++, TOML, Manifest) plus Unbound actions
+//   - `<search>` landmark with text filter + kind chips
+//   - Primary "Add to routine" / "Add to path" actions; C++ & Python code
+//     snippet generators neatly tucked inside a native `<details>` disclosure
 
 import React, {useState} from 'react';
 import {
@@ -15,7 +13,7 @@ import {
   generateCppActionSnippet,
   generatePythonActionSnippet,
 } from '../action_catalog';
-import {IconCopy, IconFlag, IconPlus} from './Icons';
+import {IconChevronDown, IconCopy, IconFlag, IconPlus, IconSearch} from './Icons';
 
 export type ActionFilterKind = 'all' | CatalogActionKind;
 
@@ -36,9 +34,23 @@ interface ExpandedSnippet {
 export function filterActionCatalog(
   catalog: readonly ActionCatalogEntry[],
   filter: ActionFilterKind,
+  query = '',
 ): ActionCatalogEntry[] {
-  if (filter === 'all') return [...catalog];
-  return catalog.filter(entry => entry.kind === filter);
+  const byKind =
+    filter === 'all' ? catalog : catalog.filter(entry => entry.kind === filter);
+  const q = query.trim().toLowerCase();
+  if (!q) return [...byKind];
+  return byKind.filter(
+    entry =>
+      entry.name.toLowerCase().includes(q) ||
+      entry.summary.toLowerCase().includes(q) ||
+      entry.subsystem.toLowerCase().includes(q),
+  );
+}
+
+function formatDefaultTimeout(seconds: number): string {
+  const rounded = Number(seconds.toFixed(1));
+  return `Default ~${rounded} s`;
 }
 
 export const ActionsTab: React.FC<ActionsTabProps> = ({
@@ -48,8 +60,10 @@ export const ActionsTab: React.FC<ActionsTabProps> = ({
   onPlaceActionOnPath,
 }) => {
   const [activeFilter, setActiveFilter] = useState<ActionFilterKind>('all');
+  const [searchQuery, setSearchQuery] = useState('');
   const [expanded, setExpanded] = useState<ExpandedSnippet | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [copyStatus, setCopyStatus] = useState('');
 
   const countByKind = {
     python: catalog.filter(a => a.kind === 'python').length,
@@ -86,7 +100,11 @@ export const ActionsTab: React.FC<ActionsTabProps> = ({
   )
     ? activeFilter
     : 'all';
-  const filteredCatalog = filterActionCatalog(catalog, effectiveFilter);
+  const filteredCatalog = filterActionCatalog(
+    catalog,
+    effectiveFilter,
+    searchQuery,
+  );
 
   const buildSnippet = (entry: ActionCatalogEntry, lang: SnippetLang): string =>
     lang === 'python'
@@ -109,14 +127,16 @@ export const ActionsTab: React.FC<ActionsTabProps> = ({
   ) => {
     const snippet = buildSnippet(entry, lang);
     const key = `${entry.name}:${lang}`;
+    const langLabel = lang === 'python' ? 'Python' : 'C++';
     try {
       await navigator.clipboard.writeText(snippet);
       setCopiedKey(key);
+      setCopyStatus(`Copied ${langLabel} snippet for ${entry.name}`);
       setTimeout(() => {
         setCopiedKey(prev => (prev === key ? null : prev));
       }, 1600);
     } catch {
-      // Clipboard may be unavailable; expand inline preview so students can copy.
+      setCopyStatus(`Showing ${langLabel} snippet for ${entry.name}`);
     }
     setExpanded({name: entry.name, lang});
   };
@@ -124,7 +144,7 @@ export const ActionsTab: React.FC<ActionsTabProps> = ({
   return (
     <>
       <div className="section-head">
-        <h2 className="section-title">Student actions</h2>
+        <h2 className="section-title">Robot actions</h2>
         <div className="inline-badges">
           <span className="item-meta">{catalog.length} total</span>
           {unboundCount > 0 && (
@@ -139,55 +159,85 @@ export const ActionsTab: React.FC<ActionsTabProps> = ({
         </div>
       </div>
 
+      <span className="sr-only" role="status" aria-live="polite">
+        {copyStatus}
+      </span>
+
       {unboundCount > 0 && (
         <div
           className="notice-box"
           data-tone="warn"
           data-testid="unbound-actions-notice"
         >
-          Unbound actions are referenced by a path or routine but not yet
-          registered in Python (<span className="mono">DynamicActionSpec</span>
-          ), C++ (<span className="mono">ActionRegistry</span>), or{' '}
-          <span className="mono">autonomous.toml</span>. Copy a C++ or Python
-          snippet below to bind them.
+          Unbound actions are used in a path or routine but not yet registered
+          in Python (<span className="mono">DynamicActionSpec</span>), C++ (
+          <span className="mono">ActionRegistry</span>), or{' '}
+          <span className="mono">autonomous.toml</span>. Open{' '}
+          <strong>Code snippets</strong> on a card below to register one.
         </div>
       )}
 
       {catalog.length > 0 && (
-        <div
-          className="action-filter-bar"
-          role="group"
-          aria-label="Filter actions by source kind"
-          data-testid="action-filter-bar"
+        <search
+          className="action-search-wrap"
+          aria-label="Search and filter robot actions"
         >
-          {filterTabs.map(tab => (
-            <button
-              key={tab.key}
-              type="button"
-              className="action-filter-btn"
-              data-active={effectiveFilter === tab.key}
-              aria-pressed={effectiveFilter === tab.key}
-              data-testid={`action-filter-${tab.key}`}
-              onClick={() => setActiveFilter(tab.key)}
-            >
-              <span>{tab.label}</span>
-              <span className="mono action-filter-count">{tab.count}</span>
-            </button>
-          ))}
-        </div>
+          <div className="action-search-input-wrap">
+            <label className="sr-only" htmlFor="action-search-input">
+              Search robot actions
+            </label>
+            <span className="action-search-icon" aria-hidden="true">
+              <IconSearch size={14} />
+            </span>
+            <input
+              id="action-search-input"
+              type="search"
+              className="input action-search-input"
+              placeholder="Filter actions…"
+              value={searchQuery}
+              onChange={e => setSearchQuery(e.target.value)}
+              data-testid="action-search-input"
+            />
+          </div>
+
+          <div
+            className="action-filter-bar"
+            role="group"
+            aria-label="Filter actions by source kind"
+            data-testid="action-filter-bar"
+          >
+            {filterTabs.map(tab => (
+              <button
+                key={tab.key}
+                type="button"
+                className="action-filter-btn"
+                data-active={effectiveFilter === tab.key}
+                aria-pressed={effectiveFilter === tab.key}
+                data-testid={`action-filter-${tab.key}`}
+                onClick={() => setActiveFilter(tab.key)}
+              >
+                <span>{tab.label}</span>
+                <span className="mono action-filter-count">{tab.count}</span>
+              </button>
+            ))}
+          </div>
+        </search>
       )}
 
       {catalog.length === 0 ? (
         <p className="inspector-empty">
-          No actions discovered yet. Register actions with{' '}
+          No robot actions discovered yet. Register actions with{' '}
           <span className="mono">DynamicActionSpec</span> in Python,{' '}
           <span className="mono">ActionRegistry::RegisterFn</span> in C++, or
           declare them in <span className="mono">autonomous.toml</span>.
         </p>
       ) : filteredCatalog.length === 0 ? (
         <p className="inspector-empty" data-testid="actions-filter-empty">
-          No {actionKindLabel(effectiveFilter as CatalogActionKind)} actions
-          discovered in this workspace.
+          No matching{' '}
+          {effectiveFilter === 'all'
+            ? 'robot'
+            : actionKindLabel(effectiveFilter as CatalogActionKind)}{' '}
+          actions found.
         </p>
       ) : (
         <ul className="action-list" data-testid="actions-catalog-list">
@@ -243,10 +293,14 @@ export const ActionsTab: React.FC<ActionsTabProps> = ({
                   </div>
                 )}
 
-                <div className="action-meta-row mono">
-                  <span title={locText}>{locText}</span>
+                <div className="action-meta-row">
+                  <span className="mono action-loc" title={locText}>
+                    {locText}
+                  </span>
                   {entry.default_timeout_s !== undefined && (
-                    <span>t_def = {entry.default_timeout_s.toFixed(2)} s</span>
+                    <span className="action-default-timeout">
+                      {formatDefaultTimeout(entry.default_timeout_s)}
+                    </span>
                   )}
                 </div>
 
@@ -267,50 +321,65 @@ export const ActionsTab: React.FC<ActionsTabProps> = ({
                     title={`Append "do ${entry.name}" to the active routine`}
                   >
                     <IconPlus size={13} />
-                    <span>Routine</span>
+                    <span>Add to routine</span>
                   </button>
                   <button
                     type="button"
                     className="btn btn-compact"
                     disabled={isViewerMode}
                     onClick={() => onPlaceActionOnPath(entry.name)}
-                    title={`Place "${entry.name}" event marker at current scrub arc length`}
+                    title={`Place "${entry.name}" event marker at current scrub distance`}
                   >
                     <IconFlag size={13} />
-                    <span>Path</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-compact"
-                    onClick={() => void handleCopySnippet(entry, 'cpp')}
-                    aria-label="Copy C++ snippet"
-                    title="Copy C++ snippet (ActionRegistry::RegisterFn)"
-                    data-testid={`copy-cpp-${entry.name}`}
-                  >
-                    <IconCopy size={13} />
-                    <span>{cppCopied ? 'Copied' : 'C++'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-compact"
-                    onClick={() => void handleCopySnippet(entry, 'python')}
-                    aria-label="Copy Python snippet"
-                    title="Copy Python snippet (talos.DynamicActionSpec)"
-                    data-testid={`copy-python-${entry.name}`}
-                  >
-                    <IconCopy size={13} />
-                    <span>{pyCopied ? 'Copied' : 'Python'}</span>
+                    <span>Add to path</span>
                   </button>
                 </div>
 
-                {isExpanded && (
-                  <pre
-                    className="code-block action-snippet"
-                    data-testid={`${expandedLang}-snippet-${entry.name}`}
-                  >
-                    {snippet}
-                  </pre>
-                )}
+                <details
+                  className="action-snippets-disclosure"
+                  open={isExpanded || undefined}
+                >
+                  <summary className="action-snippets-summary">
+                    <span>Code snippets</span>
+                    <span className="dyn-chevron" aria-hidden="true">
+                      <IconChevronDown size={14} />
+                    </span>
+                  </summary>
+                  <div className="action-snippets-body">
+                    <div className="action-card-btns">
+                      <button
+                        type="button"
+                        className="btn btn-compact"
+                        onClick={() => void handleCopySnippet(entry, 'cpp')}
+                        aria-label="Copy C++ snippet"
+                        title="Copy C++ snippet (ActionRegistry::RegisterFn)"
+                        data-testid={`copy-cpp-${entry.name}`}
+                      >
+                        <IconCopy size={13} />
+                        <span>{cppCopied ? 'Copied C++' : 'Copy C++'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-compact"
+                        onClick={() => void handleCopySnippet(entry, 'python')}
+                        aria-label="Copy Python snippet"
+                        title="Copy Python snippet (talos.DynamicActionSpec)"
+                        data-testid={`copy-python-${entry.name}`}
+                      >
+                        <IconCopy size={13} />
+                        <span>{pyCopied ? 'Copied Python' : 'Copy Python'}</span>
+                      </button>
+                    </div>
+                    {isExpanded && (
+                      <pre
+                        className="code-block action-snippet"
+                        data-testid={`${expandedLang}-snippet-${entry.name}`}
+                      >
+                        {snippet}
+                      </pre>
+                    )}
+                  </div>
+                </details>
               </li>
             );
           })}

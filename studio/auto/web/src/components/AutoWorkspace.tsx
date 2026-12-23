@@ -8,6 +8,7 @@ import {
   insertWaypointAfter,
   resolveHardwareMaxModuleSpeedMps,
 } from '../path_helpers';
+import {extractMotionPathName} from '../step_labels';
 import type {PitTelemetryClient} from '../telemetry_client';
 import type {
   Alliance,
@@ -151,7 +152,21 @@ export const AutoWorkspace: React.FC<AutoWorkspaceProps> = ({
       onSaveRoutine={() => routineCtrl.setSaveDialogOpen(true)}
       onUpdateStartPose={routineCtrl.handleUpdateStartPose}
       onMatchFirstPathStart={routineCtrl.handleMatchFirstPathStart}
-      onSelectStep={idx => onSelect({kind: 'step', index: idx})}
+      onSelectStep={idx => {
+        const rawStep = routineCtrl.activeRoutine?.steps[idx];
+        if (rawStep) {
+          const pathName = extractMotionPathName(rawStep);
+          if (pathName) {
+            const matchedIdx = pathCtrl.paths.findIndex(
+              p => p.spec.name === pathName,
+            );
+            if (matchedIdx >= 0 && matchedIdx !== pathCtrl.activePathIndex) {
+              pathCtrl.selectPath(matchedIdx, {preserveSelection: true});
+            }
+          }
+        }
+        onSelect({kind: 'step', index: idx});
+      }}
       onReorderStep={routineCtrl.handleReorderStep}
       onAddStep={routineCtrl.handleAddStep}
       onRequestDeleteStep={routineCtrl.requestDeleteStep}

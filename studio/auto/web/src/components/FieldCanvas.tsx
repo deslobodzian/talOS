@@ -18,7 +18,6 @@ import {
   insertWaypointAfter,
   updateEventSorted,
 } from '../path_helpers';
-import {FRC_FIELD_PRESETS} from '@shared/frc_fields';
 import {useFieldBackground} from '../useFieldBackground';
 import {
   evaluateStampEligibility,
@@ -48,21 +47,8 @@ import {
   hitTestFieldCanvas,
   snapBluePoint,
 } from './canvas_hit';
-import {
-  IconCursor,
-  IconFit,
-  IconFlag,
-  IconInsert,
-  IconObstacle,
-  IconPause,
-  IconPlay,
-  IconRedo,
-  IconReverse,
-  IconStamp,
-  IconTag,
-  IconUndo,
-  IconWaypoint,
-} from './Icons';
+import {FieldToolbar} from './FieldToolbar';
+import {IconClose, IconStamp} from './Icons';
 
 export interface FieldCanvasProps {
   field: FieldDimensions;
@@ -128,49 +114,6 @@ type DragTarget =
       origPanY: number;
     };
 
-const PLAYBACK_SPEEDS: readonly PlaybackSpeed[] = [0.25, 0.5, 1];
-const GRID_SNAP_OPTIONS: readonly GridSnapM[] = [0, 0.1, 0.25, 0.5];
-
-const TOOL_BUTTONS: ReadonlyArray<{
-  id: ToolMode;
-  label: string;
-  title: string;
-  icon: React.FC;
-  testId?: string;
-}> = [
-  {
-    id: 'select',
-    label: 'Select',
-    title: 'Select and drag waypoints, event markers, or obstacles',
-    icon: IconCursor,
-  },
-  {
-    id: 'add_waypoint',
-    label: 'Waypoint',
-    title: 'Click on field to append a waypoint',
-    icon: IconWaypoint,
-  },
-  {
-    id: 'insert_waypoint',
-    label: 'Insert',
-    title: 'Click on a path segment to insert a waypoint mid-path',
-    icon: IconInsert,
-    testId: 'insert-waypoint-tool',
-  },
-  {
-    id: 'add_obstacle',
-    label: 'Obstacle',
-    title: 'Click on field to place an obstacle',
-    icon: IconObstacle,
-  },
-  {
-    id: 'add_event',
-    label: 'Event',
-    title: 'Click near path to add a draggable action marker',
-    icon: IconFlag,
-  },
-];
-
 export const FieldCanvas: React.FC<FieldCanvasProps> = ({
   field,
   spec,
@@ -214,11 +157,11 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
 }) => {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const customBgInputRef = useRef<HTMLInputElement | null>(null);
   const fieldBg = useFieldBackground(field);
   const [size, setSize] = useState({width: 760, height: 420});
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({x: 0, y: 0});
+  const [hintDismissed, setHintDismissed] = useState(false);
   const [cursorField, setCursorField] = useState<{
     x_m: number;
     y_m: number;
@@ -622,11 +565,19 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
     }
   };
 
-  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
-    e.preventDefault();
-    const factor = e.deltaY < 0 ? 1.12 : 0.89;
-    setZoom(z => clamp(Number((z * factor).toFixed(3)), 0.7, 4.5));
-  };
+  // Attach non-passive wheel listener directly on the canvas so zoom prevents
+  // page scroll without triggering browser passive-event-listener warnings.
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.12 : 0.89;
+      setZoom(z => clamp(Number((z * factor).toFixed(3)), 0.7, 4.5));
+    };
+    canvas.addEventListener('wheel', onWheel, {passive: false});
+    return () => canvas.removeEventListener('wheel', onWheel);
+  }, []);
 
   const stampEligibility = evaluateStampEligibility(telemetry, Date.now());
   const stampDisabled = isViewerMode || !stampEligibility.allowed;
@@ -634,210 +585,64 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
     ? 'Geometry editing is disabled below 768px.'
     : stampEligibility.reason;
 
+  const isStarterPath = spec.waypoints.length <= 2;
+  const showGuidanceStrip = !isViewerMode && !hintDismissed;
+  const guidanceCopy = isStarterPath
+    ? 'Starter path: pick Waypoint above to add points, drag orange/blue handles to shape curves, then press Play to preview.'
+    : 'Tip: Drag waypoints or tangent handles to reshape · Shift+drag to pan · Scroll to zoom · Press Space to play.';
+
   return (
     <>
-      <div
-        className="stage-toolbar"
-        role="toolbar"
-        aria-label="Field editor tools"
-        data-viewer-mode={isViewerMode || undefined}
-      >
-        {!isViewerMode && (
-          <div className="toolbar-group toolbar-edit-only">
-            {TOOL_BUTTONS.map(({id, label, title, icon: Icon, testId}) => (
-              <button
-                key={id}
-                type="button"
-                className={`btn ${tool === id ? 'btn-active' : ''}`}
-                aria-pressed={tool === id}
-                aria-label={label}
-                onClick={() => onToolChange(id)}
-                title={title}
-                data-testid={testId}
-              >
-                <Icon />
-                <span className="toolbar-btn-label">{label}</span>
-              </button>
-            ))}
-            <button
-              type="button"
-              className="btn"
-              aria-label="Reverse"
-              onClick={onReversePath}
-              title="Reverse waypoint order, tangents, zones, and event positions"
-              data-testid="reverse-path-button"
-            >
-              <IconReverse />
-              <span className="toolbar-btn-label">Reverse</span>
-            </button>
-          </div>
-        )}
+      <FieldToolbar
+        tool={tool}
+        isPlaying={isPlaying}
+        playbackSpeed={playbackSpeed}
+        scrubS={scrubS}
+        totalLengthM={evaluation?.total_length_m ?? 0}
+        gridSnapM={gridSnapM}
+        angleSnap={angleSnap}
+        showAprilTags={showAprilTags}
+        apriltags={apriltags}
+        fieldBgSelectValue={fieldBg.selectValue}
+        fieldBgCustomLabel={fieldBg.customLabel}
+        canUndo={canUndo}
+        canRedo={canRedo}
+        isViewerMode={isViewerMode}
+        onToolChange={onToolChange}
+        onScrubSChange={onScrubSChange}
+        onTogglePlay={onTogglePlay}
+        onPlaybackSpeedChange={onPlaybackSpeedChange}
+        onGridSnapChange={onGridSnapChange}
+        onToggleAngleSnap={onToggleAngleSnap}
+        onToggleAprilTags={onToggleAprilTags}
+        onSelectFrcOption={fieldBg.selectFrcOption}
+        onCustomFieldFile={fieldBg.setCustomFile}
+        onReversePath={onReversePath}
+        onUndo={onUndo}
+        onRedo={onRedo}
+        onFitView={() => {
+          setZoom(1);
+          setPan({x: 0, y: 0});
+        }}
+      />
 
-        <div className="toolbar-group">
-          {!isViewerMode && (
-            <>
-              <label className="sr-only" htmlFor="grid-snap-select">
-                Grid snap spacing
-              </label>
-              <select
-                id="grid-snap-select"
-                className="select toolbar-select toolbar-edit-only mono"
-                value={gridSnapM}
-                onChange={e =>
-                  onGridSnapChange(Number(e.target.value) as GridSnapM)
-                }
-                title="Grid snap increment (meters)"
-                data-testid="grid-snap-select"
-              >
-                {GRID_SNAP_OPTIONS.map(opt => (
-                  <option key={opt} value={opt}>
-                    {opt === 0 ? 'Snap: Off' : `${opt.toFixed(2)} m`}
-                  </option>
-                ))}
-              </select>
-
-              <button
-                type="button"
-                className={`btn toolbar-edit-only ${angleSnap ? 'btn-active' : ''}`}
-                aria-pressed={angleSnap}
-                aria-label="15 degree angle snap"
-                onClick={onToggleAngleSnap}
-                title="Snap heading & tangent drags to 15° increments"
-                data-testid="angle-snap-toggle"
-              >
-                <span className="mono">15°</span>
-              </button>
-            </>
-          )}
-
-          <label className="sr-only" htmlFor="frc-year-select">
-            FRC field image year
-          </label>
-          <select
-            id="frc-year-select"
-            className="select toolbar-select mono"
-            value={fieldBg.selectValue}
-            onChange={e => {
-              const val = e.target.value;
-              if (val === 'upload') {
-                customBgInputRef.current?.click();
-                return;
-              }
-              fieldBg.selectFrcOption(val);
-            }}
-            title="Select FRC season year field background image"
-            data-testid="frc-year-select"
-          >
-            {FRC_FIELD_PRESETS.map(p => (
-              <option key={p.year} value={String(p.year)}>
-                {p.label}
-              </option>
-            ))}
-            <option value="none">Grid only</option>
-            {fieldBg.customLabel && (
-              <option value="custom">Custom: {fieldBg.customLabel}</option>
-            )}
-            <option value="upload">Custom…</option>
-          </select>
-          <input
-            ref={customBgInputRef}
-            type="file"
-            accept="image/png,image/jpeg,image/webp,image/svg+xml"
-            style={{display: 'none'}}
-            onChange={e => {
-              const file = e.target.files?.[0];
-              if (file) fieldBg.setCustomFile(file);
-              e.target.value = '';
-            }}
-            data-testid="custom-field-image-input"
-          />
-
-          {apriltags.length > 0 && (
-            <button
-              type="button"
-              className={`btn ${showAprilTags ? 'btn-active' : ''}`}
-              aria-pressed={showAprilTags}
-              aria-label="Toggle AprilTag overlay"
-              onClick={onToggleAprilTags}
-              title={`Toggle AprilTag field overlay (${apriltags.length} tags)`}
-              data-testid="apriltag-toggle"
-            >
-              <IconTag />
-              <span className="toolbar-btn-label">Tags</span>
-            </button>
-          )}
-
+      {showGuidanceStrip && (
+        <div
+          className="canvas-tip-bar"
+          data-testid="canvas-guidance-bar"
+        >
+          <span className="canvas-tip-text">{guidanceCopy}</span>
           <button
             type="button"
-            className="btn"
-            onClick={onTogglePlay}
-            aria-label={isPlaying ? 'Pause ghost preview' : 'Play ghost preview'}
-            data-testid="play-toggle"
+            className="canvas-tip-close"
+            onClick={() => setHintDismissed(true)}
+            aria-label="Dismiss tip"
+            title="Dismiss tip"
           >
-            {isPlaying ? <IconPause /> : <IconPlay />}
-            <span className="toolbar-play-label">
-              {isPlaying ? 'Pause' : 'Play'}
-            </span>
-          </button>
-
-          <label className="sr-only" htmlFor="playback-speed-select">
-            Playback speed
-          </label>
-          <select
-            id="playback-speed-select"
-            className="select toolbar-select mono"
-            value={playbackSpeed}
-            onChange={e =>
-              onPlaybackSpeedChange(Number(e.target.value) as PlaybackSpeed)
-            }
-            title="Ghost playback speed"
-            data-testid="playback-speed-select"
-          >
-            {PLAYBACK_SPEEDS.map(sp => (
-              <option key={sp} value={sp}>
-                {sp}x
-              </option>
-            ))}
-          </select>
-
-          {!isViewerMode && (
-            <>
-              <button
-                type="button"
-                className="btn btn-icon toolbar-edit-only"
-                onClick={onUndo}
-                disabled={!canUndo}
-                aria-label="Undo"
-                title="Undo (Ctrl+Z)"
-              >
-                <IconUndo />
-              </button>
-              <button
-                type="button"
-                className="btn btn-icon toolbar-edit-only"
-                onClick={onRedo}
-                disabled={!canRedo}
-                aria-label="Redo"
-                title="Redo (Ctrl+Shift+Z)"
-              >
-                <IconRedo />
-              </button>
-            </>
-          )}
-          <button
-            type="button"
-            className="btn btn-icon"
-            onClick={() => {
-              setZoom(1);
-              setPan({x: 0, y: 0});
-            }}
-            aria-label="Fit field to view"
-            title="Fit field to view"
-          >
-            <IconFit />
+            <IconClose size={13} />
           </button>
         </div>
-      </div>
+      )}
 
       <div className="field-wrap" ref={wrapRef}>
         <canvas
@@ -853,7 +658,6 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
             dragRef.current = null;
             setCursorField(null);
           }}
-          onWheel={handleWheel}
           data-testid="field-canvas"
         />
         {!isViewerMode && (

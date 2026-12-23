@@ -24,6 +24,24 @@
   --border: #c5ced9;
   --border-strong: #8d9bb0;
   --dialog-backdrop: rgba(12, 17, 24, 0.56);
+  --popover-shadow: 0 8px 24px rgba(12, 17, 24, 0.14);
+
+  /* Semantic routine step badge tokens (Light — WCAG AA >= 5.5:1) */
+  --pill-motion-fg: #124ba3;
+  --pill-motion-bg: #e6f0fc;
+  --pill-motion-border: #9ec0f2;
+  --pill-action-fg: #0d6236;
+  --pill-action-bg: #e5f4ec;
+  --pill-action-border: #8ec9a8;
+  --pill-timing-fg: #3b4758;
+  --pill-timing-bg: #edf1f6;
+  --pill-timing-border: #c1cbd8;
+  --pill-compound-fg: #5c3399;
+  --pill-compound-bg: #f1eafb;
+  --pill-compound-border: #c8b0ea;
+  --pill-stop-fg: #874700;
+  --pill-stop-bg: #fdf1df;
+  --pill-stop-border: #dfb06c;
 
   --text: #131820;
   --text-secondary: #344050;
@@ -104,6 +122,24 @@
     --border: #2b394a;
     --border-strong: #495d74;
     --dialog-backdrop: rgba(5, 8, 12, 0.72);
+    --popover-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+
+    /* Semantic routine step badge tokens (Dark — WCAG AA >= 7:1) */
+    --pill-motion-fg: #8ac2ff;
+    --pill-motion-bg: #152942;
+    --pill-motion-border: #2c5282;
+    --pill-action-fg: #66db9f;
+    --pill-action-bg: #102b1f;
+    --pill-action-border: #256447;
+    --pill-timing-fg: #c2d0e0;
+    --pill-timing-bg: #1d2735;
+    --pill-timing-border: #38495e;
+    --pill-compound-fg: #caa8ff;
+    --pill-compound-bg: #261b3d;
+    --pill-compound-border: #553b82;
+    --pill-stop-fg: #f5ba64;
+    --pill-stop-bg: #2e2110;
+    --pill-stop-border: #7a551e;
 
     --text: #e6edf5;
     --text-secondary: #b4c4d6;
@@ -184,6 +220,24 @@
   --border: #2b394a;
   --border-strong: #495d74;
   --dialog-backdrop: rgba(5, 8, 12, 0.72);
+  --popover-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+
+  /* Semantic routine step badge tokens (Dark — WCAG AA >= 7:1) */
+  --pill-motion-fg: #8ac2ff;
+  --pill-motion-bg: #152942;
+  --pill-motion-border: #2c5282;
+  --pill-action-fg: #66db9f;
+  --pill-action-bg: #102b1f;
+  --pill-action-border: #256447;
+  --pill-timing-fg: #c2d0e0;
+  --pill-timing-bg: #1d2735;
+  --pill-timing-border: #38495e;
+  --pill-compound-fg: #caa8ff;
+  --pill-compound-bg: #261b3d;
+  --pill-compound-border: #553b82;
+  --pill-stop-fg: #f5ba64;
+  --pill-stop-bg: #2e2110;
+  --pill-stop-border: #7a551e;
 
   --text: #e6edf5;
   --text-secondary: #b4c4d6;

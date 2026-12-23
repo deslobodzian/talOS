@@ -162,6 +162,8 @@ export class PitTelemetryClient {
   private readonly nowFn: () => number;
 
   private wsClient: ReconnectingWsClient | null = null;
+  private activeSocket: (WebSocketLike & {readyState?: number}) | null = null;
+  private socketOpen = false;
   private freshnessTimer: ReturnType<typeof setInterval> | null = null;
   private replayTimer: ReturnType<typeof setInterval> | null = null;
   private lastEmitMs = 0;
@@ -219,13 +221,22 @@ export class PitTelemetryClient {
       mode: 'live',
     };
     this.emitState(true);
+    const baseFactory: WebSocketFactory =
+      this.wsFactory ??
+      (url => new WebSocket(url) as unknown as WebSocketLike);
+    const trackingFactory: WebSocketFactory = url => {
+      const ws = baseFactory(url);
+      this.activeSocket = ws as WebSocketLike & {readyState?: number};
+      return ws;
+    };
     const client = new ReconnectingWsClient({
-      wsFactory: this.wsFactory,
+      wsFactory: trackingFactory,
       initialBackoffMs: DEFAULT_INITIAL_BACKOFF_MS,
       maxBackoffMs: DEFAULT_MAX_BACKOFF_MS,
       backoffFactor: DEFAULT_BACKOFF_FACTOR,
       reconnectOnConstructError: true,
       onOpen: () => {
+        this.socketOpen = true;
         this.state = {
           ...this.state,
           status: 'connected',
@@ -236,6 +247,7 @@ export class PitTelemetryClient {
       onText: text => this.handleTextFrame(text, cleaned),
       onBinary: bytes => this.handleBinaryFrame(bytes, cleaned),
       onError: () => {
+        this.socketOpen = false;
         this.state = {
           ...this.state,
           status: 'error',
@@ -244,6 +256,8 @@ export class PitTelemetryClient {
         this.emitState(true);
       },
       onClose: () => {
+        this.socketOpen = false;
+        this.activeSocket = null;
         this.state = {
           ...this.state,
           status: 'stale',
@@ -252,6 +266,8 @@ export class PitTelemetryClient {
         this.emitState(true);
       },
       onConstructError: err => {
+        this.socketOpen = false;
+        this.activeSocket = null;
         this.state = {
           ...this.state,
           status: 'error',
@@ -332,20 +348,38 @@ export class PitTelemetryClient {
     this.emitState(true);
   }
 
+  // A live WebSocket must both have fired `onOpen` and (when readyState is
+  // exposed by the socket) report OPEN (1) before freshness checks may mark
+  // telemetry `connected`. Closed or closing sockets must stay `stale`.
+  private isLiveTransportReady(): boolean {
+    if (this.state.mode === 'replay' || this.wsClient === null) return true;
+    if (!this.socketOpen) return false;
+    if (
+      this.activeSocket &&
+      typeof this.activeSocket.readyState === 'number' &&
+      this.activeSocket.readyState !== 1
+    ) {
+      return false;
+    }
+    return true;
+  }
+
   // Test & deterministic-replay hook to push a pose sample directly.
   ingestPose(sample: LivePoseSample): void {
     if (sample.valid && Number.isFinite(sample.x_m) && Number.isFinite(sample.y_m)) {
       this.trail.push(sample.x_m, sample.y_m, sample.yaw_rad, sample.received_at_ms);
     }
     const age = Math.max(0, this.nowFn() - sample.received_at_ms);
-    const nextStatus = age >= POSE_STALE_THRESHOLD_MS ? 'stale' : 'connected';
+    const transportReady = this.isLiveTransportReady();
+    const nextStatus =
+      !transportReady || age >= POSE_STALE_THRESHOLD_MS ? 'stale' : 'connected';
     const statusChanged = this.state.status !== nextStatus || this.state.latest_pose === null;
     this.state = {
       ...this.state,
       status: nextStatus,
       age_ms: age,
       latest_pose: sample,
-      error: null,
+      error: transportReady ? null : this.state.error,
     };
     this.emitFrame();
     this.emitState(statusChanged);
@@ -356,10 +390,18 @@ export class PitTelemetryClient {
     if (this.state.status !== 'connected' && this.state.status !== 'stale') {
       return;
     }
+    const transportReady = this.isLiveTransportReady();
     const pose = this.state.latest_pose;
-    if (!pose) return;
+    if (!pose) {
+      if (!transportReady && this.state.status === 'connected') {
+        this.state = {...this.state, status: 'stale'};
+        this.emitState(true);
+      }
+      return;
+    }
     const age = Math.max(0, this.nowFn() - pose.received_at_ms);
-    const nextStatus = age >= POSE_STALE_THRESHOLD_MS ? 'stale' : 'connected';
+    const nextStatus =
+      !transportReady || age >= POSE_STALE_THRESHOLD_MS ? 'stale' : 'connected';
     const changed = nextStatus !== this.state.status;
     this.state = {
       ...this.state,
@@ -433,6 +475,8 @@ export class PitTelemetryClient {
   }
 
   private stopTimersAndSocket(): void {
+    this.socketOpen = false;
+    this.activeSocket = null;
     if (this.freshnessTimer) {
       clearInterval(this.freshnessTimer);
       this.freshnessTimer = null;

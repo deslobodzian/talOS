@@ -63,19 +63,24 @@ export const TomlTab: React.FC<TomlTabProps> = ({
             <IconCopy size={13} />
             <span>{copied ? 'Copied' : 'Copy'}</span>
           </button>
-          <button
-            type="button"
-            className={`btn btn-compact ${isRoutineDirty && !saveDisabled ? 'btn-primary' : ''}`}
-            disabled={saveDisabled}
-            onClick={onSaveRoutine}
-            title={saveTitle}
-            data-testid="toml-tab-save-button"
-          >
-            <IconSave size={13} />
-            <span>Save</span>
-          </button>
+          {!isDemo && (
+            <button
+              type="button"
+              className={`btn btn-compact ${isRoutineDirty && !saveDisabled ? 'btn-primary' : ''}`}
+              disabled={saveDisabled}
+              onClick={onSaveRoutine}
+              title={saveTitle}
+              data-testid="toml-tab-save-button"
+            >
+              <IconSave size={13} />
+              <span>Save routine</span>
+            </button>
+          )}
         </div>
       </div>
+      <span className="sr-only" role="status" aria-live="polite">
+        {copied ? 'Copied TOML snippet to clipboard' : ''}
+      </span>
       <pre className="code-block" data-testid="toml-snippet">
         {routineValidation?.toml_snippet ?? '# Select a routine'}
       </pre>

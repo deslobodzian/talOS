@@ -12,6 +12,8 @@ export interface NumberFieldProps {
   id: string;
   label: string;
   unit?: string;
+  hint?: string;
+  error?: string;
   value: number | string;
   step: string;
   min?: string;
@@ -28,6 +30,8 @@ export const NumberField: React.FC<NumberFieldProps> = ({
   id,
   label,
   unit,
+  hint,
+  error,
   value,
   step,
   min,
@@ -38,51 +42,75 @@ export const NumberField: React.FC<NumberFieldProps> = ({
   onNumber,
   onClear,
   onRawChange,
-}) => (
-  <div className="field-group">
-    <label className="field-label" htmlFor={id}>
-      <span>{label}</span>
-      {unit && <span className="field-unit">{unit}</span>}
-    </label>
-    <input
-      id={id}
-      className="input mono"
-      type="number"
-      step={step}
-      min={min}
-      max={max}
-      placeholder={placeholder}
-      value={value}
-      disabled={disabled}
-      onChange={e => {
-        const raw = e.target.value;
-        if (onRawChange) {
-          onRawChange(raw);
-          return;
-        }
-        if (onClear && raw === '') {
-          onClear();
-          return;
-        }
-        const v = parseFiniteInput(raw);
-        if (v !== null) onNumber?.(v);
-      }}
-      data-testid={testId}
-    />
-  </div>
-);
+}) => {
+  const describedByIds: string[] = [];
+  if (hint) describedByIds.push(`${id}-hint`);
+  if (error) describedByIds.push(`${id}-error`);
+  const describedBy =
+    describedByIds.length > 0 ? describedByIds.join(' ') : undefined;
+
+  return (
+    <div className="field-group">
+      <label className="field-label" htmlFor={id}>
+        <span>{label}</span>
+        {unit && <span className="field-unit">{unit}</span>}
+      </label>
+      <input
+        id={id}
+        className="input mono"
+        type="number"
+        step={step}
+        min={min}
+        max={max}
+        placeholder={placeholder}
+        value={value}
+        disabled={disabled}
+        aria-describedby={describedBy}
+        aria-invalid={error ? true : undefined}
+        onChange={e => {
+          const raw = e.target.value;
+          if (onRawChange) {
+            onRawChange(raw);
+            return;
+          }
+          if (onClear && raw === '') {
+            onClear();
+            return;
+          }
+          const v = parseFiniteInput(raw);
+          if (v !== null) onNumber?.(v);
+        }}
+        data-testid={testId}
+      />
+      {hint && (
+        <p id={`${id}-hint`} className="field-hint">
+          {hint}
+        </p>
+      )}
+      {error && (
+        <p id={`${id}-error`} className="field-error" role="alert">
+          {error}
+        </p>
+      )}
+    </div>
+  );
+};
 
 export interface TextFieldProps {
   id: string;
   label: string;
   unit?: string;
+  hint?: string;
+  error?: string;
   value: string;
   placeholder?: string;
   list?: string;
   disabled?: boolean;
   labelSrOnly?: boolean;
+  autoFocus?: boolean;
   testId?: string;
   onChange: (value: string) => void;
+  onKeyDown?: React.KeyboardEventHandler<HTMLInputElement>;
   children?: React.ReactNode;
 }
 
@@ -90,40 +118,67 @@ export const TextField: React.FC<TextFieldProps> = ({
   id,
   label,
   unit,
+  hint,
+  error,
   value,
   placeholder,
   list,
   disabled,
   labelSrOnly,
+  autoFocus,
   testId,
   onChange,
+  onKeyDown,
   children,
-}) => (
-  <div className="field-group">
-    {labelSrOnly ? (
-      <label className="sr-only" htmlFor={id}>
-        {label}
-      </label>
-    ) : (
-      <label className="field-label" htmlFor={id}>
-        <span>{label}</span>
-        {unit && <span className="field-unit">{unit}</span>}
-      </label>
-    )}
-    <input
-      id={id}
-      className="input mono"
-      type="text"
-      list={list}
-      placeholder={placeholder}
-      value={value}
-      disabled={disabled}
-      onChange={e => onChange(e.target.value)}
-      data-testid={testId}
-    />
-    {children}
-  </div>
-);
+}) => {
+  const describedByIds: string[] = [];
+  if (hint) describedByIds.push(`${id}-hint`);
+  if (error) describedByIds.push(`${id}-error`);
+  const describedBy =
+    describedByIds.length > 0 ? describedByIds.join(' ') : undefined;
+
+  return (
+    <div className="field-group">
+      {labelSrOnly ? (
+        <label className="sr-only" htmlFor={id}>
+          {label}
+        </label>
+      ) : (
+        <label className="field-label" htmlFor={id}>
+          <span>{label}</span>
+          {unit && <span className="field-unit">{unit}</span>}
+        </label>
+      )}
+      <input
+        id={id}
+        className="input mono"
+        type="text"
+        list={list}
+        placeholder={placeholder}
+        value={value}
+        disabled={disabled}
+        autoFocus={autoFocus}
+        data-autofocus={autoFocus ? 'true' : undefined}
+        aria-describedby={describedBy}
+        aria-invalid={error ? true : undefined}
+        onChange={e => onChange(e.target.value)}
+        onKeyDown={onKeyDown}
+        data-testid={testId}
+      />
+      {hint && (
+        <p id={`${id}-hint`} className="field-hint">
+          {hint}
+        </p>
+      )}
+      {error && (
+        <p id={`${id}-error`} className="field-error" role="alert">
+          {error}
+        </p>
+      )}
+      {children}
+    </div>
+  );
+};
 
 function useNativeDialog(open: boolean, onClose: () => void) {
   const ref = useRef<HTMLDialogElement | null>(null);
@@ -132,6 +187,10 @@ function useNativeDialog(open: boolean, onClose: () => void) {
     if (!el) return;
     if (open && !el.open) {
       el.showModal();
+      const focusTarget = el.querySelector<HTMLElement>(
+        '[autofocus], [data-autofocus="true"]',
+      );
+      focusTarget?.focus();
     } else if (!open && el.open) {
       el.close();
     }

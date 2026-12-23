@@ -18,6 +18,7 @@ import {
   type LeafRoutineVerb,
   type RoutineVerb,
 } from '../routine_grammar';
+import {getVerbMetadata} from '../step_labels';
 import type {
   ActionSummary,
   NamedPose,
@@ -26,7 +27,7 @@ import type {
   RoutineValidateResponse,
 } from '../types';
 import {NumberField, TextField} from './FormFields';
-import {IconPlus, IconTrash} from './Icons';
+import {IconChevronDown, IconPlus, IconTrash} from './Icons';
 
 export function routineDatalistIdFor(
   prefix: string,
@@ -117,28 +118,19 @@ export const BranchDraftRow: React.FC<{
   children,
 }) => (
   <div className="branch-draft-item">
-    <div className="branch-draft-row">
+    <div className="branch-draft-head">
       <select
         aria-label={`${ariaPrefix} ${index + 1} verb`}
-        className="select mono"
+        className="select"
         value={verb}
         onChange={e => onVerbChange(e.target.value as LeafRoutineVerb)}
       >
         {LEAF_ROUTINE_VERBS.map(v => (
           <option key={v} value={v}>
-            {v}
+            {getVerbMetadata(v).title}
           </option>
         ))}
       </select>
-      <input
-        aria-label={`${ariaPrefix} ${index + 1} target`}
-        className="input mono"
-        type="text"
-        list={listId}
-        placeholder={placeholder}
-        value={target}
-        onChange={e => onTargetChange(e.target.value)}
-      />
       {canRemove && (
         <button
           type="button"
@@ -150,6 +142,15 @@ export const BranchDraftRow: React.FC<{
         </button>
       )}
     </div>
+    <input
+      aria-label={`${ariaPrefix} ${index + 1} target`}
+      className="input mono"
+      type="text"
+      list={listId}
+      placeholder={placeholder}
+      value={target}
+      onChange={e => onTargetChange(e.target.value)}
+    />
     {verb === 'do' && (
       <div className="branch-extra-row">
         <label
@@ -477,6 +478,8 @@ export const StepInspector: React.FC<StepInspectorProps> = ({
     commitDraft({...draft, branches: nextBranches});
   };
 
+  const verbMeta = getVerbMetadata(draft.verb);
+
   return (
     <>
       <RoutineDatalists
@@ -489,20 +492,21 @@ export const StepInspector: React.FC<StepInspectorProps> = ({
 
       {timing && (
         <div className="notice-box mono">
-          Window {timing.t_start_s.toFixed(2)}–{timing.t_end_s.toFixed(2)} s ·
-          Δt = {timing.duration_s.toFixed(2)} s
+          Runs {timing.t_start_s.toFixed(2)}–{timing.t_end_s.toFixed(2)} s ·{' '}
+          {timing.duration_s.toFixed(2)} s
           {timing.estimated ? ' (est.)' : ''}
         </div>
       )}
 
       <div className="field-group">
         <label className="field-label" htmlFor="step-verb">
-          <span>Verb</span>
+          <span>Step type</span>
         </label>
         <select
           id="step-verb"
-          className="select mono"
+          className="select"
           value={draft.verb}
+          aria-describedby="step-verb-hint"
           onChange={e =>
             commitDraft(
               switchStepDraftVerb(
@@ -515,10 +519,13 @@ export const StepInspector: React.FC<StepInspectorProps> = ({
         >
           {ROUTINE_VERBS.map(v => (
             <option key={v} value={v}>
-              {v}
+              {getVerbMetadata(v).title}
             </option>
           ))}
         </select>
+        <p id="step-verb-hint" className="field-hint">
+          {verbMeta.hint}
+        </p>
       </div>
 
       {isCompoundVerb(draft.verb) ? (
@@ -591,8 +598,9 @@ export const StepInspector: React.FC<StepInspectorProps> = ({
         <>
           <TextField
             id="step-target"
-            label="Target"
+            label={verbMeta.targetLabel}
             unit={draft.verb === 'wait' ? 's' : undefined}
+            hint={verbMeta.targetHint}
             list={listIdFor(draft.verb)}
             placeholder={defaultTargetForVerb(draft.verb, targetCtx)}
             value={draft.target}
@@ -604,11 +612,12 @@ export const StepInspector: React.FC<StepInspectorProps> = ({
           {draft.verb === 'do' && (
             <NumberField
               id="step-timeout"
-              label="Timeout"
+              label="Max timeout"
               unit="s"
+              hint="Stops waiting if the action runs longer than this limit."
               step="0.1"
               min="0.01"
-              placeholder="Default"
+              placeholder="Action default"
               value={draft.timeout}
               onRawChange={timeout => commitDraft({...draft, timeout})}
             />
@@ -618,6 +627,7 @@ export const StepInspector: React.FC<StepInspectorProps> = ({
             <NumberField
               id="step-split"
               label="Split index"
+              hint="Leave blank to follow the entire Choreo trajectory."
               step="1"
               min="0"
               placeholder="Whole trajectory"
@@ -628,12 +638,26 @@ export const StepInspector: React.FC<StepInspectorProps> = ({
         </>
       )}
 
-      <TextField
-        id="step-raw"
-        label="Raw step expression"
-        value={rawStep}
-        onChange={val => onUpdateStep(stepIndex, val)}
-      />
+      <details
+        className="collapsible-box dyn-disclosure"
+        data-testid="raw-step-disclosure"
+      >
+        <summary className="collapsible-toggle">
+          <span className="section-title">Advanced: Raw TOML expression</span>
+          <span className="dyn-chevron" aria-hidden="true">
+            <IconChevronDown size={15} />
+          </span>
+        </summary>
+        <div className="collapsible-body">
+          <TextField
+            id="step-raw"
+            label="Raw step expression"
+            hint="Direct autonomous.toml syntax. Edits sync with the fields above."
+            value={rawStep}
+            onChange={val => onUpdateStep(stepIndex, val)}
+          />
+        </div>
+      </details>
 
       {stepErr && (
         <div className="notice-box" data-tone="error" role="alert">

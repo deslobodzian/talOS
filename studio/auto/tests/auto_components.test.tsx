@@ -12,16 +12,49 @@ import {
   changeControlValue,
   installDomShim,
   ShimEvent,
+  ShimKeyboardEvent,
   type ShimHTMLElement,
 } from '../../tests/dom_shim';
+import {buildActionCatalog} from '../web/src/action_catalog';
+import {ActionsTab} from '../web/src/components/ActionsTab';
 import {AutoDialogs} from '../web/src/components/AutoDialogs';
 import {DiskConflictBanner} from '../web/src/components/ConflictBanner';
+import {ErrorBoundary} from '../web/src/components/ErrorBoundary';
 import {HeaderBar} from '../web/src/components/HeaderBar';
 import {PathsTab} from '../web/src/components/PathsTab';
 import {RoutineTab} from '../web/src/components/RoutineTab';
 import {StepInspector} from '../web/src/components/StepInspector';
-import type {TelemetryConnectionState} from '../web/src/types';
-import {createMockProject} from './mock_auto_client';
+import {
+  computeFiniteVMax,
+  TractionStrip,
+} from '../web/src/components/TractionStrip';
+import {
+  extractMotionPathName,
+  formatHumanStep,
+  getVerbMetadata,
+} from '../web/src/step_labels';
+import {
+  evaluateStampEligibility,
+  PitTelemetryClient,
+  type WebSocketLike,
+} from '../web/src/telemetry_client';
+import type {EvaluatedSample, TelemetryConnectionState} from '../web/src/types';
+import {useAutoKeyboardShortcuts} from '../web/src/useAutoKeyboardShortcuts';
+import {
+  collectUnsavedWorkspaceSummary,
+  formatUnsavedDiscardWarning,
+} from '../web/src/useAutoProjectLifecycle';
+import {
+  applyPathMutation,
+  applyPathRedo,
+  applyPathUndo,
+  usePathController,
+} from '../web/src/usePathController';
+import {
+  createMockPathEvaluation,
+  createMockProject,
+  MockAutoClient,
+} from './mock_auto_client';
 
 const noop = () => {};
 
@@ -401,12 +434,460 @@ test('AutoDialogs opens native ConfirmDialog and PromptDialog, submits value, an
     assert.deepEqual(submitted, ['new_auto']);
 
     const confirmBtn = container.querySelector('[data-testid="confirm-dialog-accept"]') as ShimHTMLElement;
-    assert.ok(confirmBtn);
+    const cancelBtn = container.querySelector('[data-testid="confirm-dialog-cancel"]') as ShimHTMLElement;
+    assert.ok(confirmBtn && cancelBtn);
+    assert.equal(cancelBtn.getAttribute('data-autofocus'), 'true');
+    assert.equal(promptInput.getAttribute('data-autofocus'), 'true');
     act(() => {
       confirmBtn.click();
     });
     assert.equal(confirmClosed, true);
     assert.deepEqual(confirmed, ['deleted']);
+  } finally {
+    mounted.unmount();
+  }
+});
+
+// REQ-DEV-15: plain-English step labels, scannable step cards, StepInspector raw disclosure,
+// friendlier ActionsTab & SHA-free PathsTab list rows.
+test('plain-English step labels, raw TOML disclosure, Robot actions search, and SHA-free path list render cleanly', () => {
+  assert.equal(getVerbMetadata('mpcc').title, 'Drive path (MPCC)');
+  assert.equal(getVerbMetadata('deadline').title, 'Until main finishes (deadline)');
+  assert.equal(getVerbMetadata('race').title, 'First to finish (race)');
+
+  const mpccSummary = formatHumanStep('mpcc center_cycle');
+  assert.equal(mpccSummary.badge, 'Drive');
+  assert.equal(mpccSummary.category, 'motion');
+  assert.equal(mpccSummary.summary, 'center_cycle');
+  assert.equal(mpccSummary.motionPathName, 'center_cycle');
+
+  const compoundSummary = formatHumanStep(
+    'parallel mpcc center_cycle & start intake_on',
+  );
+  assert.equal(compoundSummary.badge, 'Parallel');
+  assert.equal(compoundSummary.summary, 'Drive center_cycle + Start intake_on');
+  assert.equal(
+    extractMotionPathName('deadline follow side_sprint split 1 & do launch_piece'),
+    'side_sprint',
+  );
+  assert.equal(formatHumanStep('not_a_real_verb').category, 'invalid');
+
+  const project = createMockProject();
+  const catalog = buildActionCatalog(
+    project.actions,
+    project.paths,
+    project.routines,
+    project.subsystems,
+  );
+  const mounted = mountTest(() => (
+    <div>
+      <RoutineTab
+        routines={project.routines}
+        activeRoutineIndex={0}
+        isRoutineDirty={false}
+        isDemo={false}
+        routineValidation={null}
+        routineEval={null}
+        paths={project.paths}
+        activePathIndex={0}
+        poses={project.poses}
+        actions={project.actions}
+        subsystems={project.subsystems}
+        selection={{kind: 'step', index: 0}}
+        onSelectRoutine={noop}
+        onCreateRoutine={noop}
+        onDuplicateRoutine={noop}
+        onRenameRoutine={noop}
+        onDeleteRoutine={noop}
+        onSaveRoutine={noop}
+        onUpdateStartPose={noop}
+        onMatchFirstPathStart={noop}
+        onSelectStep={noop}
+        onReorderStep={noop}
+        onAddStep={noop}
+        onRequestDeleteStep={noop}
+      />
+      <StepInspector
+        stepIndex={0}
+        rawStep="mpcc center_cycle"
+        routineValidation={null}
+        routineEval={null}
+        paths={project.paths}
+        poses={project.poses}
+        actions={project.actions}
+        subsystems={project.subsystems}
+        onUpdateStep={noop}
+      />
+      <PathsTab
+        paths={project.paths}
+        activePathIndex={0}
+        dirtyPathIndices={new Set()}
+        isDemo={false}
+        zones={[]}
+        poses={project.poses}
+        selection={null}
+        importError={null}
+        onSelectPath={noop}
+        onCreatePath={noop}
+        onDuplicatePath={noop}
+        onRenamePath={noop}
+        onDeletePath={noop}
+        onImportPathText={noop}
+        onImportChoreoText={noop}
+        onExportActivePath={noop}
+        onSelectZone={noop}
+        onAddZone={noop}
+        onAppendPoseWaypoint={noop}
+      />
+      <ActionsTab
+        catalog={catalog}
+        isViewerMode={false}
+        onAddActionToRoutine={noop}
+        onPlaceActionOnPath={noop}
+      />
+    </div>
+  ));
+
+  try {
+    const {container} = mounted;
+    // Canonical verb values remain intact while labels are plain English.
+    const newVerbSelect = container.querySelector('[data-testid="new-step-verb"]') as ShimHTMLElement;
+    const optionTexts = Array.from(newVerbSelect.querySelectorAll('option')).map(
+      o => o.textContent,
+    );
+    assert.ok(optionTexts.includes('Drive path (MPCC)'));
+    assert.ok(optionTexts.includes('Until main finishes (deadline)'));
+
+    // StepInspector tucks Raw step expression inside a collapsed native <details>.
+    const rawDisclosure = container.querySelector('[data-testid="raw-step-disclosure"]') as ShimHTMLElement;
+    assert.ok(rawDisclosure);
+    assert.equal(rawDisclosure.hasAttribute('open'), false);
+    assert.ok(rawDisclosure.querySelector('#step-raw'));
+    const stepVerbSelect = container.querySelector('#step-verb') as ShimHTMLElement;
+    assert.equal(stepVerbSelect.getAttribute('aria-describedby'), 'step-verb-hint');
+
+    // PathsTab hides raw 7-char SHA from visible text while keeping it in tooltip.
+    const firstPathBtn = container.querySelector('[data-testid="path-list"] button') as ShimHTMLElement;
+    const sha7 = project.paths[0].sha256.slice(0, 7);
+    assert.ok(!firstPathBtn.textContent.includes(sha7), firstPathBtn.textContent);
+    assert.ok((firstPathBtn.getAttribute('title') ?? '').includes(sha7));
+
+    // ActionsTab uses Robot actions heading, <search> landmark, friendly timeout, and <details> snippets.
+    assert.ok(container.textContent.includes('Robot actions'));
+    assert.ok(!container.textContent.includes('Student actions'));
+    assert.ok(container.querySelector('search'));
+    assert.ok(!container.textContent.includes('t_def'));
+    assert.ok(container.querySelector('.action-snippets-disclosure'));
+  } finally {
+    mounted.unmount();
+  }
+});
+
+// REQ-DEV-14: ErrorBoundary catches child render errors and recovers via Reload button.
+test('ErrorBoundary renders accessible fallback UI when a child throws and recovers on reload', () => {
+  let shouldThrow = true;
+  let reloadCalls = 0;
+  const FaultyChild: React.FC = () => {
+    if (shouldThrow) throw new Error('Simulated renderer fault');
+    return <div data-testid="healthy-child">Recovered workspace</div>;
+  };
+
+  const origConsoleError = console.error;
+  console.error = () => {};
+  const mounted = mountTest(() => (
+    <ErrorBoundary
+      onReload={() => {
+        reloadCalls += 1;
+        shouldThrow = false;
+      }}
+    >
+      <FaultyChild />
+    </ErrorBoundary>
+  ));
+
+  try {
+    const fallback = mounted.container.querySelector('[data-testid="error-boundary-fallback"]') as ShimHTMLElement;
+    assert.ok(fallback);
+    assert.equal(fallback.getAttribute('role'), 'alert');
+    assert.match(fallback.textContent, /unexpected error/i);
+    assert.match(fallback.textContent, /Simulated renderer fault/);
+
+    const reloadBtn = mounted.container.querySelector('[data-testid="error-boundary-reload"]') as ShimHTMLElement;
+    assert.ok(reloadBtn);
+    act(() => {
+      reloadBtn.click();
+    });
+    assert.equal(reloadCalls, 1);
+    assert.ok(mounted.container.querySelector('[data-testid="healthy-child"]'));
+  } finally {
+    console.error = origConsoleError;
+    mounted.unmount();
+  }
+});
+
+// REQ-SAFE-35: closed or closing Pit WebSocket must NEVER flip back to 'connected' in checkFreshness().
+test('PitTelemetryClient.checkFreshness keeps closed and closing sockets stale even with recent pose', () => {
+  let fakeNow = 20_000;
+  let fakeSocket: (WebSocketLike & {readyState: number}) | null = null;
+  const client = new PitTelemetryClient(
+    () => {
+      fakeSocket = {
+        binaryType: 'arraybuffer',
+        readyState: 1,
+        onopen: null,
+        onclose: null,
+        onerror: null,
+        onmessage: null,
+        close() {
+          this.readyState = 3;
+        },
+      };
+      return fakeSocket;
+    },
+    () => fakeNow,
+  );
+
+  try {
+    client.connect('10.0.0.2:5800');
+    fakeSocket!.onopen?.();
+    fakeSocket!.onmessage?.({
+      data: JSON.stringify({
+        x_m: 2.5,
+        y_m: 3.5,
+        yaw_rad: 0.1,
+        valid: true,
+        pose_std_m: 0.01,
+      }),
+    });
+    assert.equal(client.getState().status, 'connected');
+    assert.equal(evaluateStampEligibility(client.getState(), fakeNow).allowed, true);
+
+    // Case 1: Socket closes while latest pose is only 50 ms old (< 500 ms threshold).
+    fakeNow += 50;
+    fakeSocket!.readyState = 3;
+    fakeSocket!.onclose?.({code: 1006});
+    assert.equal(client.getState().status, 'stale');
+
+    // Freshness watchdog fires 150 ms later: MUST remain 'stale', never 'connected'.
+    fakeNow += 150;
+    client.checkFreshness();
+    assert.equal(client.getState().status, 'stale');
+    assert.equal(evaluateStampEligibility(client.getState(), fakeNow).allowed, false);
+
+    // Case 2: Reconnect with a fresh socket, then transition readyState to CLOSING (2) before onclose fires.
+    client.connect('10.0.0.2:5800');
+    fakeSocket!.readyState = 1;
+    fakeSocket!.onopen?.();
+    fakeSocket!.onmessage?.({
+      data: JSON.stringify({x_m: 2.6, y_m: 3.5, yaw_rad: 0.1, valid: true}),
+    });
+    assert.equal(client.getState().status, 'connected');
+
+    fakeSocket!.readyState = 2; // CLOSING
+    fakeNow += 20;
+    client.checkFreshness();
+    assert.equal(client.getState().status, 'stale');
+  } finally {
+    client.dispose();
+  }
+});
+
+// REQ-DEV-13: React.StrictMode double-invocation must never duplicate undo entries.
+test('usePathController undo and redo remain single-step under React.StrictMode', () => {
+  const project = createMockProject();
+  const initialSpeed = project.paths[0].spec.default_max_speed_mps;
+
+  // Verify pure history transitions directly.
+  const s0 = {paths: project.paths, undoStack: [], redoStack: []};
+  const s1 = applyPathMutation(s0, 0, p => ({...p, default_max_speed_mps: 2.0}));
+  const s2 = applyPathMutation(s1, 0, p => ({...p, default_max_speed_mps: 1.5}));
+  assert.equal(s2.undoStack.length, 2);
+  const u1 = applyPathUndo(s2, 0);
+  assert.equal(u1.paths[0].spec.default_max_speed_mps, 2.0);
+  const u2 = applyPathUndo(u1, 0);
+  assert.equal(u2.paths[0].spec.default_max_speed_mps, initialSpeed);
+  const r1 = applyPathRedo(u2, 0);
+  assert.equal(r1.paths[0].spec.default_max_speed_mps, 2.0);
+
+  // Mount inside real <React.StrictMode> to catch nested-setState double-push bugs.
+  const mockClient = new MockAutoClient(project);
+  let api: ReturnType<typeof usePathController> | null = null;
+  const Harness: React.FC = () => {
+    const mountedRef = React.useRef(true);
+    const ctrl = usePathController({
+      activeClient: mockClient,
+      isDemo: false,
+      mountedRef,
+      dialogs: {openConfirm: noop, openPrompt: noop},
+      onSelect: noop,
+      onResetScrub: noop,
+      onBackendError: noop,
+      onConfigShaUpdate: noop,
+      onSaveError: noop,
+    });
+    api = ctrl;
+    return <div data-testid="speed">{ctrl.activeSpec?.default_max_speed_mps ?? 0}</div>;
+  };
+
+  const mounted = mountTest(() => (
+    <React.StrictMode>
+      <Harness />
+    </React.StrictMode>
+  ));
+
+  try {
+    act(() => {
+      api!.initFromProject(project);
+    });
+    act(() => {
+      api!.mutateActiveSpec(p => ({...p, default_max_speed_mps: 2.5}));
+    });
+    act(() => {
+      api!.mutateActiveSpec(p => ({...p, default_max_speed_mps: 1.8}));
+    });
+    assert.equal(api!.activeSpec?.default_max_speed_mps, 1.8);
+
+    // Single undo MUST step directly from 1.8 -> 2.5 (never stay at 1.8).
+    act(() => {
+      api!.handleUndo();
+    });
+    assert.equal(api!.activeSpec?.default_max_speed_mps, 2.5);
+
+    // Second undo steps directly from 2.5 -> initialSpeed.
+    act(() => {
+      api!.handleUndo();
+    });
+    assert.equal(api!.activeSpec?.default_max_speed_mps, initialSpeed);
+
+    // Single redo steps directly from initialSpeed -> 2.5.
+    act(() => {
+      api!.handleRedo();
+    });
+    assert.equal(api!.activeSpec?.default_max_speed_mps, 2.5);
+  } finally {
+    mounted.unmount();
+  }
+});
+
+// REQ-DEV-14: global keyboard shortcuts respect open native <dialog>, isComposing, and contentEditable.
+test('useAutoKeyboardShortcuts ignores shortcuts while modal <dialog open>, composing, or in contentEditable', () => {
+  const fired: string[] = [];
+  const Harness: React.FC<{dialogOpen: boolean}> = ({dialogOpen}) => {
+    useAutoKeyboardShortcuts({
+      onSavePath: () => fired.push('save'),
+      onUndo: () => fired.push('undo'),
+      onRedo: () => fired.push('redo'),
+      onEscape: () => fired.push('escape'),
+      onTogglePlay: () => fired.push('play'),
+    });
+    return (
+      <div>
+        <div id="editable" contentEditable="true" suppressContentEditableWarning>
+          text
+        </div>
+        <div id="canvas-area" />
+        <dialog open={dialogOpen} />
+      </div>
+    );
+  };
+
+  const mounted = mountTest(() => <Harness dialogOpen={true} />);
+  try {
+    const win = mounted.dom.window;
+    // While <dialog open> is visible, ALL shortcuts must be blocked.
+    act(() => {
+      win.dispatchEvent(new ShimKeyboardEvent('keydown', {key: ' '}));
+      win.dispatchEvent(new ShimKeyboardEvent('keydown', {key: 'z', ctrlKey: true}));
+      win.dispatchEvent(new ShimKeyboardEvent('keydown', {key: 's', ctrlKey: true}));
+      win.dispatchEvent(new ShimKeyboardEvent('keydown', {key: 'Escape'}));
+    });
+    assert.deepEqual(fired, []);
+
+    // Close dialog and verify IME composition & contentEditable are still guarded.
+    mounted.rerender(() => <Harness dialogOpen={false} />);
+    const composingEvt = new ShimKeyboardEvent('keydown', {key: ' '});
+    (composingEvt as unknown as {isComposing: boolean}).isComposing = true;
+    act(() => {
+      win.dispatchEvent(composingEvt);
+    });
+    assert.deepEqual(fired, []);
+
+    const editable = mounted.container.querySelector('#editable') as ShimHTMLElement;
+    act(() => {
+      editable.dispatchEvent(new ShimKeyboardEvent('keydown', {key: ' '}));
+      editable.dispatchEvent(new ShimKeyboardEvent('keydown', {key: 'z', ctrlKey: true}));
+    });
+    assert.deepEqual(fired, []);
+
+    // Regular key outside dialog and outside editable triggers cleanly.
+    const canvasArea = mounted.container.querySelector('#canvas-area') as ShimHTMLElement;
+    act(() => {
+      canvasArea.dispatchEvent(new ShimKeyboardEvent('keydown', {key: ' '}));
+      canvasArea.dispatchEvent(new ShimKeyboardEvent('keydown', {key: 'z', ctrlKey: true}));
+    });
+    assert.deepEqual(fired, ['play', 'undo']);
+  } finally {
+    mounted.unmount();
+  }
+});
+
+// REQ-SAFE-35: reload confirmation catches unsaved edits on non-active routines.
+test('collectUnsavedWorkspaceSummary flags dirty non-active routines and names them in warning', () => {
+  const project = createMockProject();
+  const routines = [
+    ...project.routines,
+    {name: 'side_auto_wip', steps: ['wait 1.0']},
+  ];
+  const summary = collectUnsavedWorkspaceSummary(
+    project.paths,
+    new Set(),
+    routines,
+    new Set(['side_auto_wip']),
+  );
+  assert.equal(summary.hasAny, true);
+  assert.deepEqual(summary.dirtyPaths, []);
+  assert.deepEqual(summary.dirtyRoutines, ['side_auto_wip']);
+  assert.match(formatUnsavedDiscardWarning(summary), /side_auto_wip/);
+});
+
+// REQ-DEV-13: TractionStrip guards NaN and Infinity samples cleanly without NaN text or plot crash.
+test('TractionStrip guards NaN and Infinity values without emitting NaN readouts', () => {
+  const project = createMockProject();
+  const baseEval = createMockPathEvaluation(project.paths[0].spec);
+  const badSample: EvaluatedSample = {
+    ...baseEval.samples[0],
+    s_m: 1.0,
+    speed_mps: Number.NaN,
+    speed_limit_mps: Number.POSITIVE_INFINITY,
+    accel_mps2: Number.NaN,
+    omega_radps: Number.NaN,
+    heading_rad: Number.NaN,
+    voltage_v: Number.NaN,
+    wheel_grip: [Number.NaN, 0.4, Number.POSITIVE_INFINITY, 0.3],
+    module_angles_rad: [Number.NaN, 0, 0, 0],
+    module_speeds_mps: [Number.NaN, 2.1, Number.NaN, 1.9],
+  };
+  const vMax = computeFiniteVMax([badSample, ...baseEval.samples]);
+  assert.equal(Number.isFinite(vMax), true);
+  assert.ok(vMax >= 1.0);
+
+  const mounted = mountTest(() => (
+    <TractionStrip
+      evaluation={{
+        ...baseEval,
+        samples: [badSample, ...baseEval.samples.slice(1)],
+      }}
+      scrubS={Number.NaN}
+      scrubT={0}
+      theme="light"
+      onScrubSChange={noop}
+    />
+  ));
+  try {
+    const text = mounted.container.textContent;
+    assert.ok(!text.includes('NaN'), `unexpected NaN in TractionStrip: ${text}`);
+    assert.ok(!text.includes('Infinity'), `unexpected Infinity in TractionStrip: ${text}`);
+    assert.ok(text.includes('—'));
   } finally {
     mounted.unmount();
   }

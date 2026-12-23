@@ -1,11 +1,10 @@
-// Single-line operational header:
-//   - Active routine & path name + explicit Saved/Unsaved badges for BOTH path
-//     and routine (`autonomous.toml`) + Save controls
-//   - Full routine total duration (THE sole 3x+ display reading: XX.XX s of
-//     configured autonomous period, marking `est.` when actions lack timeout) +
-//     active path duration
-//   - Link & deployment trust indicator (Offline / Connected / Stale + Matches / Differs)
-//   - Blue/Red alliance switch + Rotate/Mirror flip symmetry, Theme toggle, Pit button
+// Calm single-row operational header:
+//   - Left: Routine · Path title (full disk path in tooltip), one unified
+//     save status pill, and unmistakable Save path / Save routine / Reload actions
+//   - Center: Full routine total duration (THE sole 3x+ display reading) +
+//     configured autonomous period budget and active path duration
+//   - Right: Blue/Red alliance switch, Flip symmetry, unified Pit connection
+//     button (folding link & config hash status neatly), and Theme toggle
 
 import React from 'react';
 import {
@@ -40,6 +39,7 @@ export interface HeaderBarProps {
   hasBackendError: boolean;
   isDirty: boolean;
   isRoutineDirty?: boolean;
+  hasAnyDirtyRoutine?: boolean;
   hasRoutineErrors?: boolean;
   isSaving: boolean;
   isReloading?: boolean;
@@ -136,6 +136,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   hasBackendError,
   isDirty,
   isRoutineDirty = false,
+  hasAnyDirtyRoutine = false,
   hasRoutineErrors = false,
   isSaving,
   isReloading = false,
@@ -170,36 +171,56 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
 
   const isDemo = hasProject && mode === 'demo';
   const demoCopy = isDemo ? formatDemoBannerCopy(solverSource) : null;
+  const anyRoutineDirty = isRoutineDirty || hasAnyDirtyRoutine;
+  const anyDirty = isDirty || anyRoutineDirty;
+
   const saveTone: 'neutral' | 'ok' | 'warn' | 'error' = !hasProject
     ? hasBackendError
       ? 'error'
       : 'warn'
     : isDemo
-      ? isDirty
+      ? anyDirty
         ? 'warn'
         : 'neutral'
-      : isDirty
+      : anyDirty
         ? 'warn'
         : 'ok';
+
   const saveLabel = !hasProject
     ? hasBackendError
       ? 'Backend offline'
       : 'Loading'
     : isDemo
-      ? isDirty
+      ? anyDirty
         ? 'Demo (unsaved locally)'
         : 'Demo (read-only)'
-      : isDirty
-        ? 'Unsaved'
-        : 'Saved';
+      : isDirty && anyRoutineDirty
+        ? 'Unsaved path & routine'
+        : isDirty
+          ? 'Unsaved path'
+          : anyRoutineDirty
+            ? 'Unsaved routine'
+            : 'Saved';
+
+  const saveStateTitle = demoCopy
+    ? `${demoCopy.lead} ${demoCopy.detail} · File: ${filePath}`
+    : !hasProject
+      ? 'No workspace loaded'
+      : isDirty && anyRoutineDirty
+        ? `Unsaved changes in path (${filePath}) and autonomous.toml.`
+        : isDirty
+          ? `Unsaved changes in ${filePath}.`
+          : anyRoutineDirty
+            ? 'Unsaved routine changes against autonomous.toml.'
+            : `All changes saved (${filePath}).`;
 
   let linkLabel = 'Offline';
   let linkTone: 'neutral' | 'ok' | 'warn' | 'error' = 'neutral';
   if (telemetry.status === 'connected') {
-    linkLabel = `Connected to ${telemetry.target}`;
+    linkLabel = `Connected (${telemetry.target})`;
     linkTone = 'ok';
   } else if (telemetry.status === 'connecting') {
-    linkLabel = `Connecting to ${telemetry.target}`;
+    linkLabel = 'Connecting…';
     linkTone = 'warn';
   } else if (telemetry.status === 'stale') {
     const age =
@@ -214,101 +235,104 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   const configComparison = resolveRobotConfigComparison(
     robotManifest,
     localConfigSha256,
-    isDirty || isRoutineDirty,
+    anyDirty,
   );
+  const pitTone: 'neutral' | 'ok' | 'warn' | 'error' =
+    linkTone === 'error'
+      ? 'error'
+      : linkTone === 'warn' || configComparison?.tone === 'warn'
+        ? 'warn'
+        : linkTone === 'ok' || configComparison?.tone === 'ok'
+          ? 'ok'
+          : 'neutral';
+  const pitTitleParts = [
+    `Pit telemetry: ${telemetry.error ?? linkLabel}`,
+    configComparison ? configComparison.detail : null,
+  ].filter(Boolean);
+
   const saveDisabled = isSaving || !hasProject || isDemo;
   const saveTitle = isDemo
-    ? 'Demo mode is read-only — run auto_builder with --robot-dir to save to disk, or use Export JSON in Paths.'
-    : 'Save active path to disk (Ctrl+S)';
+    ? 'Demo mode is read-only — run auto_builder with --robot-dir to save to disk, or use Export in Paths.'
+    : `Save active path (${filePath}) to disk (Ctrl+S)`;
 
   return (
     <header className="app-header">
       <div className="header-identity">
         <div className="header-title-group">
-          <h1 className="header-title" title={`${routineName} / ${pathName}`}>
-            {routineName} · <span className="mono">{pathName}</span>
+          <h1
+            className="header-title"
+            title={
+              hasProject
+                ? `${routineName} · ${pathName} (${filePath})`
+                : 'Autonomous Path Builder'
+            }
+          >
+            <span>{routineName}</span>
+            <span className="header-title-sep" aria-hidden="true">
+              ·
+            </span>
+            <span className="mono header-title-path">{pathName}</span>
           </h1>
           <div className="header-path-row">
             <span
               className="status-tag"
               data-tone={saveTone}
               data-testid="save-state"
-              title={
-                demoCopy ? `${demoCopy.lead} ${demoCopy.detail}` : undefined
-              }
+              title={saveStateTitle}
             >
               <span className="status-dot" aria-hidden="true" />
               {saveLabel}
             </span>
-            {hasProject && isRoutineDirty && (
-              <span
-                className="status-tag"
-                data-tone="warn"
-                data-testid="header-routine-dirty"
-                title="Active routine has unsaved changes against autonomous.toml"
-              >
-                <span className="status-dot" aria-hidden="true" />
-                {isDemo ? 'TOML demo' : 'TOML Unsaved'}
-              </span>
-            )}
-            <span
-              className="header-disk-path mono"
-              title={
-                demoCopy
-                  ? `${demoCopy.lead} ${demoCopy.detail} (${filePath})`
-                  : filePath
-              }
-            >
-              {!hasProject ? 'No workspace loaded' : filePath}
-            </span>
           </div>
         </div>
 
-        <button
-          type="button"
-          className={`btn ${isDirty && hasProject && !isDemo ? 'btn-primary' : ''}`}
-          onClick={onSave}
-          disabled={saveDisabled}
-          title={saveTitle}
-          aria-label="Save path to disk"
-          data-testid="save-button"
-        >
-          <IconSave />
-          <span>{isSaving ? 'Saving…' : 'Save'}</span>
-        </button>
-
-        {onSaveRoutine && hasProject && isRoutineDirty && !isDemo && (
+        <div className="header-actions" role="group" aria-label="Workspace persistence">
           <button
             type="button"
-            className="btn"
-            disabled={hasRoutineErrors}
-            onClick={onSaveRoutine}
-            title={
-              hasRoutineErrors
-                ? 'Fix routine errors before saving autonomous.toml.'
-                : 'Preview diff and save autonomous.toml'
-            }
-            data-testid="header-save-routine-button"
+            className={`btn btn-compact ${isDirty && hasProject && !isDemo ? 'btn-primary' : ''}`}
+            onClick={onSave}
+            disabled={saveDisabled}
+            title={saveTitle}
+            aria-label="Save active path to disk"
+            data-testid="save-button"
           >
-            <IconSave />
-            <span>Save TOML</span>
+            <IconSave size={15} />
+            <span>{isSaving ? 'Saving…' : 'Save path'}</span>
           </button>
-        )}
 
-        {onReload && hasProject && !isDemo && (
-          <button
-            type="button"
-            className="btn btn-compact"
-            onClick={onReload}
-            disabled={isReloading || isSaving}
-            title="Reload paths, routines, and config from disk"
-            aria-label="Reload workspace from disk"
-            data-testid="reload-button"
-          >
-            <IconRefresh />
-            <span>{isReloading ? 'Reloading…' : 'Reload'}</span>
-          </button>
-        )}
+          {onSaveRoutine && hasProject && isRoutineDirty && !isDemo && (
+            <button
+              type="button"
+              className={`btn btn-compact ${!isDirty && !hasRoutineErrors ? 'btn-primary' : ''}`}
+              disabled={hasRoutineErrors}
+              onClick={onSaveRoutine}
+              title={
+                hasRoutineErrors
+                  ? 'Fix routine errors before saving autonomous.toml.'
+                  : 'Preview diff and save active routine to autonomous.toml'
+              }
+              data-testid="header-save-routine-button"
+            >
+              <IconSave size={15} />
+              <span>Save routine</span>
+            </button>
+          )}
+
+          {onReload && hasProject && !isDemo && (
+            <button
+              type="button"
+              className="btn btn-compact"
+              onClick={onReload}
+              disabled={isReloading || isSaving}
+              title="Reload paths, routines, and config from disk"
+              aria-label="Reload workspace from disk"
+              data-testid="reload-button"
+            >
+              <IconRefresh size={15} />
+              <span>{isReloading ? 'Reloading…' : 'Reload'}</span>
+            </button>
+          )}
+        </div>
       </div>
 
       <div
@@ -355,29 +379,6 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
       </div>
 
       <div className="header-right">
-        <div className="header-trust">
-          <span
-            className="status-tag mono"
-            data-tone={linkTone}
-            data-testid="telemetry-link-status"
-            title={telemetry.error ?? linkLabel}
-          >
-            <span className="status-dot" aria-hidden="true" />
-            {linkLabel}
-          </span>
-          {configComparison && (
-            <span
-              className="status-tag"
-              data-tone={configComparison.tone}
-              data-status={configComparison.status}
-              data-testid="robot-match-status"
-              title={configComparison.detail}
-            >
-              {configComparison.label}
-            </span>
-          )}
-        </div>
-
         <div className="header-controls">
           <div
             className="segmented"
@@ -425,24 +426,52 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
 
           <button
             type="button"
+            className="btn btn-compact pit-pill-btn"
+            data-tone={pitTone}
+            onClick={onOpenPitDialog}
+            title={pitTitleParts.join(' · ')}
+            aria-label={`Pit connection: ${linkLabel}${configComparison ? `, ${configComparison.label}` : ''}`}
+            data-testid="pit-overlay-button"
+          >
+            <span className="status-dot" aria-hidden="true" />
+            <IconRadio size={15} />
+            <span>Pit</span>
+            {telemetry.status !== 'offline' && (
+              <span
+                className="pit-pill-meta mono"
+                data-testid="telemetry-link-status"
+              >
+                {linkLabel}
+              </span>
+            )}
+            {configComparison && (
+              <span
+                className="pit-pill-badge"
+                data-status={configComparison.status}
+                data-testid="robot-match-status"
+                title={configComparison.detail}
+              >
+                <span className="sr-only">{configComparison.label}</span>
+                <span aria-hidden="true">
+                  {configComparison.status === 'matches'
+                    ? 'Match'
+                    : configComparison.status === 'differs'
+                      ? 'Diff'
+                      : 'Hash ?'}
+                </span>
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
             className="btn btn-icon"
             onClick={onThemeToggle}
             aria-label={`Switch to ${theme === 'light' ? 'dark pit' : 'light gym'} theme`}
             title={`Theme: ${theme === 'light' ? 'Light (bright gym)' : 'Dark (dim pit)'}`}
             data-testid="theme-toggle"
           >
-            {theme === 'light' ? <IconMoon /> : <IconSun />}
-          </button>
-
-          <button
-            type="button"
-            className="btn"
-            onClick={onOpenPitDialog}
-            aria-label="Open Pit Overlay and robot connection settings"
-            data-testid="pit-overlay-button"
-          >
-            <IconRadio />
-            <span>Pit</span>
+            {theme === 'light' ? <IconMoon size={16} /> : <IconSun size={16} />}
           </button>
         </div>
       </div>

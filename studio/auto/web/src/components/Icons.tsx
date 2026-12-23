@@ -206,3 +206,19 @@ export const IconRefresh: React.FC<IconProps> = ({size = 16}) => (
     <path d="M14.5 3.5v2.8h-2.8" />
   </svg>
 );
+
+export const IconSliders: React.FC<IconProps> = ({size = 16}) => (
+  <svg {...base(size)}>
+    <path d="M3 5h12M3 9h12M3 13h12" />
+    <circle cx="6.5" cy="5" r="1.5" fill="currentColor" />
+    <circle cx="11.5" cy="9" r="1.5" fill="currentColor" />
+    <circle cx="7.5" cy="13" r="1.5" fill="currentColor" />
+  </svg>
+);
+
+export const IconSearch: React.FC<IconProps> = ({size = 16}) => (
+  <svg {...base(size)}>
+    <circle cx="8" cy="8" r="4.8" />
+    <path d="M11.6 11.6L15 15" />
+  </svg>
+);

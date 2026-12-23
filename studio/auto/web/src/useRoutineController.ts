@@ -43,6 +43,7 @@ export interface UseRoutineControllerParams {
   onSaveError: (msg: string | null) => void;
   onDiskConflict?: (conflict: RoutineDiskConflict | null) => void;
   onTomlSaved: (res: RoutineSaveSuccessResponse) => void;
+  onStatusMessage?: (msg: string) => void;
 }
 
 function hashMapFor(list: readonly RoutineSpec[]): Record<string, string> {
@@ -123,6 +124,7 @@ export function useRoutineController(params: UseRoutineControllerParams) {
     onSaveError,
     onDiskConflict,
     onTomlSaved,
+    onStatusMessage,
   } = params;
 
   const [routines, setRoutines] = useState<RoutineSpec[]>([]);
@@ -151,13 +153,19 @@ export function useRoutineController(params: UseRoutineControllerParams) {
   );
 
   const activeRoutine = routines[activeRoutineIndex] ?? null;
-  const isRoutineDirty = useMemo(() => {
-    if (!activeRoutine) return false;
-    return (
-      computeRoutineHash(activeRoutine) !==
-      savedRoutineHashes[activeRoutine.name]
-    );
-  }, [activeRoutine, savedRoutineHashes]);
+  const dirtyRoutineNames = useMemo(() => {
+    const dirty = new Set<string>();
+    for (const r of routines) {
+      const savedHash = savedRoutineHashes[r.name];
+      if (savedHash === undefined || computeRoutineHash(r) !== savedHash) {
+        dirty.add(r.name);
+      }
+    }
+    return dirty;
+  }, [routines, savedRoutineHashes]);
+  const isRoutineDirty = activeRoutine
+    ? dirtyRoutineNames.has(activeRoutine.name)
+    : false;
 
   const applySavedResponse = (
     res: RoutineSaveSuccessResponse,
@@ -216,6 +224,11 @@ export function useRoutineController(params: UseRoutineControllerParams) {
       }
       onDiskConflict?.(null);
       applySavedResponse(res, mergeOp, preferredName, fallbackIdx);
+      onStatusMessage?.(
+        mergeOp.kind === 'delete'
+          ? `Deleted routine "${mergeOp.deletedName}" from autonomous.toml`
+          : `Saved routine "${mergeOp.savedName}" to autonomous.toml`,
+      );
       return true;
     } catch (err) {
       if (mountedRef.current) {
@@ -488,6 +501,7 @@ export function useRoutineController(params: UseRoutineControllerParams) {
     routines,
     activeRoutineIndex,
     activeRoutine,
+    dirtyRoutineNames,
     isRoutineDirty,
     isSavingRoutine,
     saveDialogOpen,

@@ -1,8 +1,8 @@
 // Left Rail — Routine Tab:
-//   - Routine CRUD (New, Duplicate, Rename, Delete, Save autonomous.toml)
-//   - Editable `start_pose` (x_m, y_m, yaw_deg + "Match 1st path start" + Clear)
-//   - Ordered steps with per-step durations, errors & amber warnings
-//   - Structured step authoring with real target pickers & compound branch inputs
+//   - Routine selector & CRUD (New, Duplicate, Rename, Delete, Save routine)
+//   - Collapsible `start_pose` editor
+//   - Scannable plain-English step cards with semantic verb pills & durations
+//   - Plain-English step builder keeping canonical `autonomous.toml` verb tokens
 
 import React, {useState} from 'react';
 import {DEG_TO_RAD, RAD_TO_DEG, wrapAngleRad} from '../field_math';
@@ -13,6 +13,7 @@ import {
   type LeafRoutineVerb,
   type RoutineVerb,
 } from '../routine_grammar';
+import {formatHumanStep, getVerbMetadata} from '../step_labels';
 import type {
   ActionSummary,
   NamedPose,
@@ -191,10 +192,13 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
     setNewExtra('');
   };
 
-  const saveDisabled = isDemo || Boolean(routineValidation && !routineValidation.ok);
+  const hasValidationErrors = Boolean(
+    routineValidation && !routineValidation.ok,
+  );
+  const saveDisabled = isDemo || hasValidationErrors;
   const saveTitle = isDemo
     ? 'Demo mode cannot write autonomous.toml to disk.'
-    : routineValidation && !routineValidation.ok
+    : hasValidationErrors
       ? 'Fix routine errors before saving autonomous.toml.'
       : 'Preview unified diff and save autonomous.toml';
 
@@ -206,6 +210,8 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
       yaw_rad: sp?.yaw_rad ?? 0,
       ...patch,
     });
+
+  const newVerbMeta = getVerbMetadata(newVerb);
 
   return (
     <>
@@ -221,19 +227,15 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
       <div className="field-group">
         <div className="field-label">
           <label htmlFor="routine-select">Active routine</label>
-          <span
-            className="status-tag"
-            data-tone={isDemo ? 'neutral' : isRoutineDirty ? 'warn' : 'ok'}
-            data-testid="routine-save-state"
-          >
-            {isDemo
-              ? isRoutineDirty
-                ? 'Demo edited'
-                : 'Demo'
-              : isRoutineDirty
-                ? 'Unsaved'
-                : 'Saved'}
-          </span>
+          {isRoutineDirty && (
+            <span
+              className="status-tag"
+              data-tone="warn"
+              data-testid="routine-save-state"
+            >
+              {isDemo ? 'Edited locally' : 'Unsaved'}
+            </span>
+          )}
         </div>
         <select
           id="routine-select"
@@ -293,18 +295,23 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
           >
             <IconTrash size={15} />
           </button>
+        </div>
+
+        {!isDemo && (isRoutineDirty || hasValidationErrors) && (
           <button
             type="button"
-            className={`btn btn-icon ${isRoutineDirty && !saveDisabled ? 'btn-primary' : ''}`}
+            className={`btn btn-compact ${isRoutineDirty && !saveDisabled ? 'btn-primary' : ''}`}
             disabled={saveDisabled}
             onClick={onSaveRoutine}
-            aria-label="Save autonomous.toml"
+            aria-label="Save routine to autonomous.toml"
             title={saveTitle}
             data-testid="save-routine-button"
           >
-            <IconSave size={15} />
+            <IconSave size={14} />
+            <span>Save routine</span>
           </button>
-        </div>
+        )}
+
         {routineLevelErrors.map((msg, i) => (
           <div key={i} className="notice-box" data-tone="error" role="alert">
             {msg}
@@ -388,7 +395,7 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
       <div className="section-head">
         <h2 className="section-title">Ordered steps</h2>
         <div className="inline-badges">
-          {routineValidation && !routineValidation.ok && (
+          {hasValidationErrors && routineValidation && (
             <span className="status-tag" data-tone="error">
               {routineValidation.errors.length} err
             </span>
@@ -403,7 +410,7 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
 
       {routine.steps.length === 0 ? (
         <p className="inspector-empty">
-          No steps in this routine. Add a step below.
+          No steps in this routine yet. Choose a step type below to begin.
         </p>
       ) : (
         <ol className="step-list" data-testid="routine-step-list">
@@ -412,6 +419,7 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
             const errMsg = stepErrors.get(i);
             const warnMsgs = stepWarnings.get(i);
             const timing = stepTimingByIdx.get(i);
+            const human = formatHumanStep(step);
             return (
               <li
                 key={`${i}-${step}`}
@@ -435,9 +443,14 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
                   className="step-select-btn"
                   onClick={() => onSelectStep(i)}
                   aria-current={isSel ? 'true' : undefined}
+                  title={`TOML: ${step}`}
+                  data-raw-step={step}
                 >
                   <span className="step-index">{i + 1}.</span>
-                  <span className="step-text">{step}</span>
+                  <span className="step-pill" data-category={human.category}>
+                    {human.badge}
+                  </span>
+                  <span className="step-summary">{human.summary}</span>
                   {timing && (
                     <span className="item-meta step-dur">
                       {timing.duration_s.toFixed(2)}s
@@ -456,7 +469,7 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
                       aria-label={`Move step ${i + 1} up`}
                       title="Move up"
                     >
-                      <IconChevronUp />
+                      <IconChevronUp size={15} />
                     </button>
                     <button
                       type="button"
@@ -466,7 +479,7 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
                       aria-label={`Move step ${i + 1} down`}
                       title="Move down"
                     >
-                      <IconChevronDown />
+                      <IconChevronDown size={15} />
                     </button>
                     <button
                       type="button"
@@ -475,7 +488,7 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
                       aria-label={`Delete step ${i + 1}`}
                       title="Delete step"
                     >
-                      <IconTrash />
+                      <IconTrash size={15} />
                     </button>
                   </div>
                 )}
@@ -494,16 +507,17 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
         </ol>
       )}
 
-      <form className="field-group" onSubmit={handleAddStepSubmit}>
+      <form className="field-group add-step-form" onSubmit={handleAddStepSubmit}>
         <span className="section-title">Add step</span>
         <div className="field-group">
-          <label className="sr-only" htmlFor="new-step-verb">
-            Step verb
+          <label className="field-label" htmlFor="new-step-verb">
+            <span>Step type</span>
           </label>
           <select
             id="new-step-verb"
-            className="select mono"
+            className="select"
             value={newVerb}
+            aria-describedby="new-step-verb-hint"
             onChange={e => {
               setNewVerb(e.target.value as RoutineVerb);
               setNewTarget('');
@@ -513,10 +527,13 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
           >
             {ROUTINE_VERBS.map(v => (
               <option key={v} value={v}>
-                {v}
+                {getVerbMetadata(v).title}
               </option>
             ))}
           </select>
+          <p id="new-step-verb-hint" className="field-hint">
+            {newVerbMeta.hint}
+          </p>
         </div>
 
         {isCompoundVerb(newVerb) ? (
@@ -570,8 +587,8 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
           <>
             <TextField
               id="new-step-arg"
-              label="Step target"
-              labelSrOnly
+              label={newVerbMeta.targetLabel}
+              unit={newVerb === 'wait' ? 's' : undefined}
               list={datalistForVerb(newVerb)}
               placeholder={defaultTargetForLeaf(newVerb)}
               value={newTarget}
@@ -581,11 +598,11 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
             {newVerb === 'do' && (
               <NumberField
                 id="new-step-timeout"
-                label="Optional timeout"
+                label="Max timeout (optional)"
                 unit="s"
                 step="0.1"
                 min="0.01"
-                placeholder="Default"
+                placeholder="Action default"
                 value={newExtra}
                 onRawChange={setNewExtra}
               />
@@ -593,7 +610,7 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
             {newVerb === 'follow' && (
               <NumberField
                 id="new-step-split"
-                label="Optional split index"
+                label="Split index (optional)"
                 step="1"
                 min="0"
                 placeholder="Whole trajectory"
@@ -605,8 +622,8 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
         )}
 
         <button type="submit" className="btn" data-testid="append-step-button">
-          <IconPlus />
-          <span>Append step</span>
+          <IconPlus size={15} />
+          <span>Add step</span>
         </button>
       </form>
     </>
