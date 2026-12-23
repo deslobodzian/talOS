@@ -50,6 +50,18 @@ const DEMO_CHANNELS: ChannelSpec[] = [
    labels: ['none', 'two_piece', 'four_piece_amp']},
   {name: 'autonomous/state/phase', unit: '', kind: ChannelKind.UInt,
    labels: ['idle', 'running', 'done']},
+  // Power and link health, so the status strip and the Hardware panel have
+  // something to show without a robot.
+  {name: 'hw/status/battery_v', unit: 'V'},
+  {name: 'hw/status/state_age_us', unit: 'us'},
+  {name: 'hw/state/driver_station/match_time_s', unit: 's'},
+  {name: 'hw/status/brownout', unit: '', kind: ChannelKind.Bool},
+  {name: 'hw/status/health_valid', unit: '', kind: ChannelKind.Bool},
+  {name: 'hw/status/configured', unit: '', kind: ChannelKind.Bool},
+  {name: 'hw/status/motor_fault_mask', unit: '', kind: ChannelKind.UInt},
+  {name: 'hw/status/timed_out_mask', unit: '', kind: ChannelKind.UInt},
+  {name: 'hw/state/driver_station/alliance', unit: '', kind: ChannelKind.UInt,
+   labels: ['none', 'red', 'blue']},
 ];
 
 // One demo match every 60 s at 50 Hz: 5 s disabled, 15 s autonomous, 1 s
@@ -71,6 +83,39 @@ function demoMatch(sequence: bigint): bigint[] {
     flag(i < 250),
     1n + match % 2n,
     i < 250 ? 0n : i < 750 ? 1n : 2n
+  ];
+}
+
+// The first of the power and link channels in DEMO_CHANNELS.
+const DEMO_HARDWARE_FIRST_CHANNEL = 22;
+export const DEMO_CHANNEL_COUNT = DEMO_CHANNELS.length;
+
+const DEMO_TICK_S = 0.02;
+const DEMO_BATTERY_REST_V = 12.6;
+const DEMO_BATTERY_DRIVING_SAG_V = 0.9;
+const DEMO_BATTERY_RIPPLE_V = 0.25;
+const DEMO_LINK_AGE_US = 2400;
+const DEMO_LINK_AGE_RIPPLE_US = 600;
+const DEMO_AUTO_START_TICK = 250;
+const DEMO_AUTO_END_TICK = 1000;
+const DEMO_TELEOP_START_TICK = 1050;
+const DEMO_TELEOP_END_TICK = 2800;
+
+// The battery sags while the robot is enabled and never browns out; the link
+// stays healthy. Match time counts down each period, as a Driver Station's does.
+function demoHardware(sequence: bigint): bigint[] {
+  const i = Number(sequence % DEMO_MATCH_FRAMES);
+  const auto = i >= DEMO_AUTO_START_TICK && i < DEMO_AUTO_END_TICK;
+  const teleop = i >= DEMO_TELEOP_START_TICK && i < DEMO_TELEOP_END_TICK;
+  const enabled = auto || teleop;
+  const wave = Math.sin(i * DEMO_TICK_S);
+  const periodEnd = auto ? DEMO_AUTO_END_TICK : DEMO_TELEOP_END_TICK;
+  return [
+    rawFromDouble(DEMO_BATTERY_REST_V -
+        (enabled ? DEMO_BATTERY_DRIVING_SAG_V + DEMO_BATTERY_RIPPLE_V * wave : 0)),
+    rawFromDouble(DEMO_LINK_AGE_US + DEMO_LINK_AGE_RIPPLE_US * wave),
+    rawFromDouble(enabled ? (periodEnd - i) * DEMO_TICK_S : 0),
+    0n, 1n, 1n, 0n, 0n, 2n
   ];
 }
 
@@ -100,7 +145,9 @@ export function demoPacket(sequence: bigint): Uint8Array {
     // exactly as it does for live telemetry and imported recordings.
     ...[x - .12 - .03 * Math.sin(t * .2), y + .08, yaw - .025].map(
         (value, i): [number, bigint] => [8 + i, rawFromDouble(value)]),
-    ...demoMatch(sequence).map((raw, i): [number, bigint] => [11 + i, raw])
+    ...demoMatch(sequence).map((raw, i): [number, bigint] => [11 + i, raw]),
+    ...demoHardware(sequence).map(
+        (raw, i): [number, bigint] => [DEMO_HARDWARE_FIRST_CHANNEL + i, raw])
   ];
   const pages = sequence % 100n === 0n ?
       encodeDictionaryPages(header, DEMO_CHANNELS) : [];

@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import {DEMO_DICTIONARY_ID, DEMO_STREAM_ID, demoDeclaredGraph, demoPacket, demoSystemGraph} from '../src/demo';
+import {DEMO_CHANNEL_COUNT, DEMO_DICTIONARY_ID, DEMO_STREAM_ID, demoDeclaredGraph, demoPacket, demoSystemGraph} from '../src/demo';
 import {AlertLevel, ChannelKind, concatPages, dictionaryId, encodeDictionaryPages, encodeValuePages, rawFromDouble} from '../src/encode';
 import type {AlertLatch} from '../src/data/alerts';
 import type {ColumnarImportBatch} from '../src/data/columnar';
@@ -205,11 +205,10 @@ test('a reconnect does not revive cached values as current', () => {
 // producer is silent: a value page restamping the tick the client holds, with
 // that tick's sequence and timestamp and no channel in it.
 function heartbeat(held: bigint) {
-  const channels = 22;  // demo.ts DEMO_CHANNELS
   return concatPages(encodeValuePages(
       {streamId: DEMO_STREAM_ID, sequenceId: held,
        timestampNs: 1000000000n + held * 20000000n,
-       dictionaryId: DEMO_DICTIONARY_ID, channelCount: channels},
+       dictionaryId: DEMO_DICTIONARY_ID, channelCount: DEMO_CHANNEL_COUNT},
       {x: 0, y: 0, z: 0, roll: 0, pitch: 0, yaw: 0}, false, []));
 }
 

@@ -23,7 +23,7 @@ import {
   TelemetryDecoder,
   Timeline,
 } from '../src/core';
-import {demoPacket, demoSystemGraph} from '../src/demo';
+import {DEMO_CHANNEL_COUNT, demoPacket, demoSystemGraph} from '../src/demo';
 import {AlertLevel, ChannelKind, concatPages, encodeDictionaryPages, encodeValuePages, rawFromDouble} from '../src/encode';
 import {parseChannels} from '../src/data/review';
 import {TelemetryStore} from '../src/data/store';
@@ -39,7 +39,6 @@ const frame = (i: number) => {
   return decoder.decode(demoPacket(BigInt(i)))!;
 };
 
-const DEMO_CHANNEL_COUNT = 22;
 
 // One keyframe value page for `dictionaryId` (a number is a double sample,
 // NaN and the infinities included; null is absent; a bigint is an integer
