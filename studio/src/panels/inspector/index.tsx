@@ -247,30 +247,28 @@ function InspectorPanel() {
       {rows.length > 0 ? <table className="grid inspector-grid">
         <colgroup>
           <col/>
-          <col style={{width: '96px'}}/>
-          <col style={{width: '62px'}}/>
-          <col style={{width: '84px'}}/>
-          <col style={{width: '104px'}}/>
-          <col style={{width: '86px'}}/>
+          <col className="col-value"/>
+          <col className="col-age"/>
+          <col className="col-spark"/>
+          <col className="col-actions"/>
         </colgroup>
         <thead>
           <tr>
             <th>Channel</th>
             <th>Value</th>
-            <th>Unit</th>
             <th>Age</th>
-            <th className="right">30 s</th>
+            <th className="right cell-spark">30 s</th>
             <th className="right"></th>
           </tr>
         </thead>
         <tbody>
           {topPad > 0 && <tr className="virtual-spacer" aria-hidden="true">
-            <td colSpan={6} style={{height: topPad}}/>
+            <td colSpan={5} style={{height: topPad}}/>
           </tr>}
           {visibleRows.map(row => {
             if (row.kind === 'group') {
               return <tr className="inspector-group-row" key={`g:${row.key}`}>
-                <td colSpan={6}>
+                <td colSpan={5}>
                   <button className="group-header" aria-expanded={row.open}
                           onClick={() => toggleGroup(row.key)}>
                     <span className="chevron">{row.open ? '▾' : '▸'}</span>
@@ -308,8 +306,8 @@ function InspectorPanel() {
                       kind === 'enum' && Number.isInteger(value) &&
                               value >= 0 && value < c.labels.length ?
                           c.labels[value] :
-                          formatValue(value, snapshot?.exact?.[c.name])}</b>}</td>
-              <td>{c.unit || <span className="text-muted">—</span>}</td>
+                          formatValue(value, snapshot?.exact?.[c.name])}</b>}
+                {c.unit && <span className="inspector-unit"> {c.unit}</span>}</td>
               <td>{age === null ?
                   <span className="text-muted">—</span> :
                   <span className={age.stale ? 'text-warn' : undefined}>
@@ -318,7 +316,7 @@ function InspectorPanel() {
                      duration(age.age_ns)}
                     {age.stale && <em> · STALE</em>}
                   </span>}</td>
-              <td className="right">
+              <td className="right cell-spark">
                 {c.labels.length === 0 &&
                     <Sparkline values={values} width={90} height={20}/>}
               </td>
@@ -360,7 +358,7 @@ function InspectorPanel() {
             </tr>;
           })}
           {bottomPad > 0 && <tr className="virtual-spacer" aria-hidden="true">
-            <td colSpan={6} style={{height: bottomPad}}/>
+            <td colSpan={5} style={{height: bottomPad}}/>
           </tr>}
         </tbody>
       </table> : <EmptyState>

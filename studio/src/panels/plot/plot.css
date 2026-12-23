@@ -16,7 +16,7 @@
   align-items: center;
   padding: 8px 14px;
   border-bottom: 1px solid var(--border-soft);
-  font-size: 10px;
+  font-size: 11px;
   color: var(--muted);
   flex-shrink: 0;
 }
@@ -31,13 +31,56 @@
 .plot-toolbar .spacer {
   flex: 1;
 }
+.plot-toolbar button {
+  padding: 4px 9px;
+  border-radius: var(--radius-sm);
+  font-size: 11px;
+}
+.plot-chips {
+  list-style: none;
+  margin: 0;
+  padding: 6px 12px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 76px;
+  overflow: auto;
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--border-soft);
+}
+.plot-chips li {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 260px;
+  padding-left: 8px;
+  border: 1px solid var(--border-2);
+  border-radius: var(--radius-sm);
+  font-size: 11px;
+}
+.plot-chip-swatch {
+  width: 10px;
+  height: 3px;
+  flex-shrink: 0;
+}
+.plot-chips button {
+  border: none;
+  background: none;
+  color: var(--text-3);
+  padding: 2px 8px;
+  line-height: 1.4;
+}
+.plot-chips button:hover {
+  color: var(--error);
+}
+
 .drawer-toggle {
   border: 1px solid var(--border-2);
   background: var(--surface-2);
   color: var(--text-2);
   padding: 4px 9px;
   border-radius: var(--radius-sm);
-  font-size: 10px;
+  font-size: 11px;
 }
 .drawer-toggle.active {
   border-color: var(--accent);
@@ -76,7 +119,7 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
-  font: 10px var(--font-mono);
+  font: 11px var(--font-mono);
 }
 .channel-drawer-header {
   display: flex;
@@ -84,7 +127,7 @@
   height: 22px;
   margin: 0;
   padding-top: 4px;
-  font: 8px var(--font-sans);
+  font: 10px var(--font-sans);
   letter-spacing: 1.1px;
   text-transform: uppercase;
   color: var(--faint);
@@ -121,7 +164,7 @@
 }
 .channel-drawer-empty {
   color: var(--muted);
-  font-size: 10px;
+  font-size: 11px;
 }
 
 .plot {
@@ -132,8 +175,8 @@
   padding: 6px 12px;
 }
 .uplot {
-  font: 9px var(--font-mono) !important;
+  font: 10.5px var(--font-mono) !important;
 }
 .u-legend {
-  font-size: 9px;
+  font-size: 10.5px;
 }

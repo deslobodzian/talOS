@@ -50,7 +50,15 @@ function parseConfig(raw: unknown): PlotConfig {
   return {channels, windowSeconds, events};
 }
 
-const palette = ['#48e1cf', '#ffbd69', '#b59bff', '#ff778b'];
+// Hues far enough apart that eight signals on one chart stay distinguishable.
+const palette = [
+  '#48e1cf', '#ffbd69', '#b59bff', '#ff778b',
+  '#7db8ff', '#c6e06a', '#f59be0', '#e8e1d3'
+];
+const colorOf = (index: number) => palette[index % palette.length];
+
+// Wheel zoom: one 100-unit notch changes the visible span by about a fifth.
+const WHEEL_ZOOM_PER_UNIT = 0.002;
 
 const SEVERITY_COLOR: Record<string, string> = {
   info: '#48e1cf',
@@ -109,7 +117,7 @@ function drawEnvelope(u: uPlot, series: Series, ordered: string[],
     const min = series.min![name], max = series.max![name], count = series.count![name];
     if (!min || !max || !count) return;
     const scale = scaleOf.get(name) ?? 'y';
-    ctx.strokeStyle = palette[k % palette.length];
+    ctx.strokeStyle = colorOf(k);
     ctx.beginPath();
     for (let j = 0; j < count.length; j++) {
       if (count[j] < 2 || !Number.isFinite(min[j]) || !Number.isFinite(max[j])) continue;
@@ -352,21 +360,27 @@ export function cursorTimestampNs(
 // Preserves a paused user zoom whose viewport lies within `[times[0], times[last]]`,
 // while resetting when scales are uninitialized, playback is advancing, the window
 // or channel set changed, the series is empty, or the data range shifted out from
-// under the current x-scale.
+// under the current x-scale. `userZoomed` marks a range the user dragged or
+// wheeled to, which playback does not reset either.
 export function shouldResetPlotScales(params: {
   windowChanged: boolean;
   mode: Mode;
   times: ArrayLike<number>;
   xScale: {min?: number | null; max?: number | null} | undefined;
+  userZoomed?: boolean;
 }): boolean {
-  const {windowChanged, mode, times, xScale} = params;
-  if (windowChanged || mode !== 'PAUSED' || times.length === 0) return true;
+  const {windowChanged, mode, times, xScale, userZoomed = false} = params;
+  if (windowChanged || times.length === 0) return true;
+  if (mode !== 'PAUSED' && !userZoomed) return true;
   const min = xScale?.min;
   const max = xScale?.max;
   if (min == null || max == null || !Number.isFinite(min) || !Number.isFinite(max))
     return true;
   const first = times[0];
   const last = times[times.length - 1];
+  // A range the user chose holds while any of it is still in the data, live or
+  // scrubbing; the retained history can move past it entirely.
+  if (userZoomed) return !(first < max && last > min);
   return !(first <= min && last >= max);
 }
 
@@ -404,6 +418,12 @@ function PlotPanel({config, setConfig}: PanelProps<PlotConfig>) {
   const enabledRef = useRef(config.events);
   enabledRef.current = config.events;
   const [delta, setDelta] = useState<number|null>(null);
+  const [zoomed, setZoomedState] = useState(false);
+  const zoomedRef = useRef(false);
+  const setZoomed = useCallback((value: boolean) => {
+    zoomedRef.current = value;
+    setZoomedState(value);
+  }, []);
 
   const info = useMemo(() => {
     const m = new Map<string, ChannelInfo>();
@@ -505,7 +525,7 @@ function PlotPanel({config, setConfig}: PanelProps<PlotConfig>) {
               return {
                 label: channelDisplayName(name),
                 scale: scaleOf.get(name) ?? 'y',
-                stroke: palette[i % palette.length],
+                stroke: colorOf(i),
                 width: 1.5,
                 ...(isEnum ? {paths: uPlot.paths.stepped?.({align: 1})} : {}),
                 value: (self: uPlot, raw: number) => {
@@ -526,6 +546,7 @@ function PlotPanel({config, setConfig}: PanelProps<PlotConfig>) {
               const t = cursorTimestampNs(u.data[0], u.cursor.idx, originRef.current);
               if (t !== null) setDelta(Number(t - anchor.current) / 1e9);
             }],
+            setSelect: [u => { if (u.select.width > 0) setZoomed(true); }],
             draw: [u => {
               drawEnvelope(u, seriesRef.current, orderedRef.current.ordered,
                            orderedRef.current.scaleOf);
@@ -537,6 +558,7 @@ function PlotPanel({config, setConfig}: PanelProps<PlotConfig>) {
     chart.current = plot;
 
     const click = () => {
+      setZoomed(false);  // uPlot's own double-click restores the full range
       const t = cursorTimestampNs(plot.data[0], plot.cursor.idx, originRef.current);
       if (t !== null) {
         anchor.current = t;
@@ -545,14 +567,27 @@ function PlotPanel({config, setConfig}: PanelProps<PlotConfig>) {
     };
     container.addEventListener('dblclick', click);
 
+    // Shift+wheel pans; Ctrl/⌘+wheel (and a trackpad pinch, which reports
+    // ctrlKey) zooms about the pointer. A bare wheel is left to the page.
     const pan = (e: WheelEvent) => {
-      if (!e.shiftKey) return;
+      const zoom = e.ctrlKey || e.metaKey;
+      if (!e.shiftKey && !zoom) return;
       e.preventDefault();
       const {min, max} = plot.scales.x;
-      if (min != null && max != null) {
-        const offset = (max - min) * (e.deltaY || e.deltaX) / 1000;
-        plot.setScale('x', {min: min + offset, max: max + offset});
+      if (min == null || max == null) return;
+      setZoomed(true);
+      if (zoom) {
+        const left = e.clientX - plot.over.getBoundingClientRect().left;
+        const center = Math.max(min, Math.min(max, plot.posToVal(left, 'x')));
+        const factor = Math.exp(e.deltaY * WHEEL_ZOOM_PER_UNIT);
+        plot.setScale('x', {
+          min: center - (center - min) * factor,
+          max: center + (max - center) * factor
+        });
+        return;
       }
+      const offset = (max - min) * (e.deltaY || e.deltaX) / 1000;
+      plot.setScale('x', {min: min + offset, max: max + offset});
     };
     container.addEventListener('wheel', pan, {passive: false});
 
@@ -572,6 +607,7 @@ function PlotPanel({config, setConfig}: PanelProps<PlotConfig>) {
       container.removeEventListener('wheel', pan);
       plot.destroy();
       chart.current = null;
+      setZoomed(false);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [channelSig]);
@@ -599,8 +635,10 @@ function PlotPanel({config, setConfig}: PanelProps<PlotConfig>) {
       windowChanged,
       mode: playback.mode,
       times,
-      xScale: plot.scales.x
+      xScale: plot.scales.x,
+      userZoomed: zoomedRef.current
     });
+    if (resetScales && zoomedRef.current) setZoomed(false);
     plot.setData(data, resetScales);
     if (!resetScales && seriesChanged) plot.redraw();
     if (windowChanged && config.windowSeconds !== null && times.length > 0 &&
@@ -617,6 +655,13 @@ function PlotPanel({config, setConfig}: PanelProps<PlotConfig>) {
   useEffect(() => {
     chart.current?.redraw();
   }, [events, config.events]);
+
+  const resetZoom = () => {
+    setZoomed(false);
+    const times = chart.current?.data[0];
+    if (times && times.length > 1)
+      chart.current?.setScale('x', {min: times[0], max: times[times.length - 1]});
+  };
 
   return <div className="plot-panel">
     <div className="plot-toolbar">
@@ -645,9 +690,20 @@ function PlotPanel({config, setConfig}: PanelProps<PlotConfig>) {
                onChange={e => setEvents(e.target.checked)}/>
         Events
       </label>
+      {zoomed && <button type="button" onClick={resetZoom}>Reset zoom</button>}
       <span className="spacer"/>
       <span>{keys.length} channel{keys.length === 1 ? '' : 's'}</span>
+      {keys.length > 0 && <button type="button"
+          onClick={() => setConfig({...config, channels: []})}>Clear</button>}
     </div>
+    {keys.length > 0 && <ul className="plot-chips" aria-label="Plotted channels">
+      {ordered.map((name, i) => <li key={name} title={name}>
+        <span className="plot-chip-swatch" style={{background: colorOf(i)}} aria-hidden="true"/>
+        <span className="channel-name">{channelDisplayName(name)}</span>
+        <button type="button" aria-label={`Remove ${name} from plot`}
+                onClick={() => toggle(name)}>×</button>
+      </li>)}
+    </ul>}
     <div className="plot-body">
       {drawerOpen &&
           <ChannelDrawer channels={dictionary} selected={keys} onToggle={toggle}/>}
@@ -658,7 +714,7 @@ function PlotPanel({config, setConfig}: PanelProps<PlotConfig>) {
           <div className="plot" ref={root}/>}
     </div>
     <div className="panel-footer">
-      DRAG: ZOOM · SHIFT+WHEEL: PAN · DOUBLE CLICK: SEEK
+      Drag or Ctrl/⌘+wheel to zoom · Shift+wheel to pan · Double-click to seek
       <span>Δt {delta == null ? '—' : number(delta) + ' s'}</span>
     </div>
   </div>;

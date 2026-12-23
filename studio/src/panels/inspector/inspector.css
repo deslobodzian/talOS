@@ -16,7 +16,7 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 0 14px 14px;
+  padding: 0 8px 8px;
 }
 
 .inspector-grid {
@@ -24,14 +24,34 @@
   table-layout: fixed;
   border-collapse: collapse;
 }
-.inspector-grid thead th {
+.inspector .inspector-grid thead th {
   position: sticky;
   top: 0;
   z-index: 2;
-  background: var(--surface-1, #0d141c);
+  background: var(--surface);
+  padding: 7px 8px;
 }
-.inspector-grid td {
+.inspector-grid .col-value { width: 116px; }
+.inspector-grid .col-age { width: 72px; }
+.inspector-grid .col-spark { width: 106px; }
+.inspector-grid .col-actions { width: 82px; }
+.inspector-unit {
+  color: var(--muted);
+}
+/* In a narrow panel the name matters more than the shape. */
+@container panel (max-width: 520px) {
+  .inspector-grid .col-spark { width: 1px; }
+  .inspector .inspector-grid .cell-spark {
+    padding: 0;
+    font-size: 0;
+  }
+  .inspector-grid .cell-spark .sparkline { display: none; }
+}
+.inspector .inspector-grid td {
   vertical-align: middle;
+  /* No vertical padding: ROW_HEIGHT_PX (30) is the height the virtualized
+   * list scrolls by, and padding around the 22px buttons made rows taller. */
+  padding: 0 8px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -42,11 +62,11 @@
 .inspector-grid tr.inspector-group-row {
   height: 30px;
 }
-.inspector-grid tr.inspector-group-row td {
+.inspector .inspector-grid tr.inspector-group-row td {
   padding: 0;
   border-bottom: 1px solid var(--border-soft);
 }
-.inspector-grid tr.virtual-spacer td {
+.inspector .inspector-grid tr.virtual-spacer td {
   padding: 0;
   border: none;
 }
@@ -71,7 +91,7 @@
 .group-header .chevron {
   width: 12px;
   color: var(--faint);
-  font-size: 10px;
+  font-size: 11px;
 }
 .group-name {
   overflow: hidden;
@@ -80,7 +100,7 @@
 }
 .group-count {
   margin-left: auto;
-  font: 9px var(--font-sans);
+  font: 10.5px var(--font-sans);
   color: var(--faint);
 }
 
@@ -104,7 +124,7 @@
   min-width: 24px;
   height: 22px;
   padding: 0 6px;
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1;
   border-radius: var(--radius-sm);
   cursor: pointer;
