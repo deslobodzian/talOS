@@ -54,7 +54,7 @@
 
 .status-strip .status-waiting-tag {
   font-family: var(--font-mono);
-  font-size: 9px;
+  font-size: 10.5px;
   letter-spacing: 0.8px;
   text-transform: uppercase;
   padding: 2px 7px;
@@ -89,7 +89,7 @@
 
 .status-strip .status-diag-details {
   margin-left: auto;
-  font-size: 10px;
+  font-size: 11px;
   color: var(--muted);
 }
 
@@ -97,7 +97,7 @@
   cursor: pointer;
   list-style: none;
   font-family: var(--font-mono);
-  font-size: 9px;
+  font-size: 10.5px;
   letter-spacing: 0.6px;
   text-transform: uppercase;
   color: var(--muted);
@@ -118,6 +118,6 @@
 
 .status-strip .status-diag-body {
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 11px;
   color: var(--text-3);
 }

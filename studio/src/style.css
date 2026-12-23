@@ -31,6 +31,9 @@
 
 :root {
   --radius: 5px;
+  /* The shared --faint is under 3.5:1 on these surfaces, too low for the small
+   * labels Studio uses it on. */
+  --faint: #7b90a4;
 }
 
 /* --- 2. Reset and base ---------------------------------------------------- */
@@ -248,7 +251,7 @@ header button {
 }
 .brand small {
   display: block;
-  font-size: 8px;
+  font-size: 10px;
   letter-spacing: 2px;
   color: #7b93aa;
   margin-top: 2px;
@@ -277,7 +280,7 @@ header button {
   flex-wrap: wrap;
 }
 .connection input {
-  width: clamp(160px, 18vw, 230px);
+  width: clamp(160px, 19vw, 280px);
   font-family: var(--font-mono);
 }
 
@@ -406,7 +409,7 @@ header.header-narrow .source-detail {
 }
 .menu-field-label,
 .menu-section-label {
-  font-size: 10px;
+  font-size: 11px;
   letter-spacing: 0.9px;
   text-transform: uppercase;
   color: var(--text-3);
@@ -500,7 +503,7 @@ header.header-narrow .source-detail {
   padding: 8px 20px;
   border-bottom: 1px solid var(--border-subtle);
   background: #0d1622;
-  font-size: 10px;
+  font-size: 11px;
   flex-shrink: 0;
 }
 
@@ -510,7 +513,7 @@ header.header-narrow .source-detail {
   gap: 2px;
 }
 .status-item small {
-  font-size: 7.5px;
+  font-size: 10px;
   letter-spacing: 1.2px;
   color: var(--faint);
   text-transform: uppercase;
@@ -540,7 +543,7 @@ header.header-narrow .source-detail {
   padding: 1px 6px;
   border-radius: 3px;
   border: 1px solid var(--border-2);
-  font-size: 9px;
+  font-size: 10.5px;
 }
 .status-item.mode.unknown b {
   border-color: var(--border-2);
@@ -817,7 +820,7 @@ main {
   white-space: nowrap;
 }
 .panel-heading > span {
-  font-size: 8px;
+  font-size: 10px;
   letter-spacing: 1.2px;
   color: #738a9e;
   white-space: nowrap;
@@ -851,14 +854,14 @@ main {
   text-overflow: ellipsis;
 }
 .panel-category {
-  font-size: 9px;
+  font-size: 10.5px;
   letter-spacing: 1px;
   color: var(--text-3);
   text-transform: uppercase;
   flex-shrink: 0;
 }
 .panel-subtitle {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -946,7 +949,7 @@ main {
 }
 .panel-switcher-group h4 {
   margin: 0 0 4px;
-  font-size: 8px;
+  font-size: 10px;
   letter-spacing: 1.4px;
   color: var(--faint);
   text-transform: uppercase;
@@ -973,7 +976,7 @@ main {
   font-weight: 500;
 }
 .panel-switcher-group button span {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--muted);
 }
 .panel-switcher-backdrop {
@@ -1044,15 +1047,14 @@ main {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  font-size: 8px;
-  letter-spacing: .7px;
+  font-size: 11px;
   color: #738c9f;
   padding: 8px 14px;
   gap: 8px;
   flex-wrap: wrap;
 }
 .panel-footer span {
-  font: 9px var(--font-mono);
+  font: 10.5px var(--font-mono);
   color: #a4bdc9;
 }
 
@@ -1062,7 +1064,7 @@ main {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  font: 10.5px var(--font-mono);
+  font: 11.5px var(--font-mono);
   overflow: auto;
 }
 .stat-list div {
@@ -1093,7 +1095,7 @@ main {
   border-bottom: 1px solid var(--border-soft);
 }
 .chip {
-  font-size: 9px;
+  font-size: 10.5px;
   letter-spacing: .9px;
   text-transform: uppercase;
   padding: 5px 9px;
@@ -1113,7 +1115,7 @@ main {
 
 .ui-badge {
   font-style: normal;
-  font-size: 7.5px;
+  font-size: 10px;
   letter-spacing: 1.1px;
   padding: 2px 5px;
   border-radius: 3px;
@@ -1140,7 +1142,7 @@ main {
 table.grid {
   width: 100%;
   border-collapse: collapse;
-  font: 10.5px var(--font-mono);
+  font: 11.5px var(--font-mono);
 }
 table.grid th {
   position: sticky;
@@ -1149,7 +1151,7 @@ table.grid th {
   text-align: left;
   padding: 9px 12px;
   font-weight: 500;
-  font-size: 8px;
+  font-size: 10px;
   letter-spacing: 1.2px;
   color: #879cb0;
   border-bottom: 1px solid var(--border-2);
@@ -1190,7 +1192,7 @@ th.sortable i {
 
 .pill {
   font-family: var(--font-sans);
-  font-size: 9px;
+  font-size: 10.5px;
   letter-spacing: 1px;
   text-transform: uppercase;
   padding: 2px 7px;
@@ -1311,7 +1313,7 @@ th.sortable i {
   margin: 0;
 }
 .panel-card-head > span {
-  font-size: 8px;
+  font-size: 10px;
   letter-spacing: 1.2px;
   color: #738a9e;
 }
@@ -1328,7 +1330,7 @@ th.sortable i {
   display: flex;
   gap: 18px;
   flex-wrap: wrap;
-  font-size: 10px;
+  font-size: 11px;
   color: var(--text-3);
 }
 /* --- 9. Overlays and shared row primitives -------------------------------- */
@@ -1409,7 +1411,7 @@ th.sortable i {
   white-space: nowrap;
 }
 .palette-item-hint {
-  font-size: 9px;
+  font-size: 11px;
   color: var(--muted);
   margin-left: auto;
   white-space: nowrap;
@@ -1826,7 +1828,7 @@ th.sortable i {
 }
 .playback .live {
   margin-left: 6px;
-  font-size: 9px;
+  font-size: 10.5px;
   letter-spacing: 1px;
 }
 .live.selected {
@@ -1846,7 +1848,7 @@ th.sortable i {
   display: flex;
   justify-content: space-between;
   color: #7f96aa;
-  font-size: 8px;
+  font-size: 10px;
   letter-spacing: 1px;
 }
 .scrub-labels code {
@@ -1881,7 +1883,7 @@ th.sortable i {
 }
 .scrub-empty {
   color: var(--faint);
-  font-size: 9px;
+  font-size: 10.5px;
   text-align: center;
   padding: 4px;
 }
@@ -1890,7 +1892,7 @@ th.sortable i {
   display: flex;
   flex-direction: column;
   gap: 5px;
-  font-size: 9px;
+  font-size: 10.5px;
   color: #90a7ba;
 }
 .precision form,
@@ -1907,7 +1909,7 @@ th.sortable i {
   border-radius: var(--radius-sm);
   color: #bdd0e0;
   padding: 5px;
-  font: 10px var(--font-mono);
+  font: 11px var(--font-mono);
 }
 .precision button {
   padding: 4px 7px;
@@ -1924,7 +1926,7 @@ th.sortable i {
 }
 .stream-stats small {
   display: block;
-  font-size: 7.5px;
+  font-size: 10px;
   letter-spacing: 1.3px;
   color: #738799;
 }
@@ -1950,7 +1952,7 @@ th.sortable i {
 .shell-toast {
   position: fixed;
   right: 16px;
-  bottom: 68px;
+  bottom: 104px;
   z-index: 45;
   display: inline-flex;
   align-items: center;

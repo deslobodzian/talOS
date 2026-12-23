@@ -70,7 +70,7 @@ export const PRESETS: WorkspacePreset[] = [
   {
     name: 'Signals',
     description: 'Plot any channel beside a searchable channel inspector.',
-    layout: row([panel('plot'), panel('inspector')], [13, 7])
+    layout: row([panel('plot'), panel('inspector')], [3, 2])
   },
   {
     name: 'Spatial',

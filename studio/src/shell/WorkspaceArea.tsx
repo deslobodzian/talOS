@@ -125,7 +125,18 @@ function SplitHandle({path, index, direction, sizes, onResize}: {
     onResize(path, next);
   };
 
+  // Double-click shares the pair's space evenly.
+  const equalize = () => {
+    const pair = sizes[index] + sizes[index + 1];
+    if (!Number.isFinite(pair) || pair <= 0) return;
+    const next = sizes.slice();
+    next[index] = pair / 2;
+    next[index + 1] = pair / 2;
+    onResize(path, next);
+  };
+
   return <div className="split-handle" role="separator" tabIndex={0}
+              title="Drag to resize. Double-click to even out." onDoubleClick={equalize}
               aria-orientation={direction === 'row' ? 'vertical' : 'horizontal'}
               onPointerDown={begin} onPointerMove={move} onPointerUp={end}
               onPointerCancel={end} onLostPointerCapture={end} onKeyDown={key}/>;

@@ -7,6 +7,8 @@ import {createRoot} from 'react-dom/client';
 import {createWorkerStudio, StudioProvider} from './data/studio';
 import {Shell} from './shell/Shell';
 import './style.css';
+// After style.css and the panels' sheets: it overrides their touch sizes.
+import './shell/density.css';
 
 const studio = createWorkerStudio();
 

@@ -11,7 +11,8 @@ import {useSourceState} from '../data/hooks';
 // `review`: studio_review served this Studio, which only reviews recorded
 // sessions, so there is no live connection to offer.
 export function Header({url, onUrl, onConnect, onDemo, onImportClick, onExport, onReset, onReview,
-                        onImportLogClick, onShowSources,
+                        onImportLogClick, onShowSources, onPalette, onShortcuts,
+                        onUndo, onRedo, urlListId,
                         review = false, narrow = false}: {
   review?: boolean;
   narrow?: boolean;
@@ -25,6 +26,11 @@ export function Header({url, onUrl, onConnect, onDemo, onImportClick, onExport, 
   onReview: () => void;
   onImportLogClick?: () => void;
   onShowSources?: () => void;
+  onPalette?: () => void;
+  onShortcuts?: () => void;
+  onUndo?: () => void;  // absent when there is nothing to undo
+  onRedo?: () => void;
+  urlListId?: string;   // a <datalist> of recent bridge addresses
 }) {
   const source = useSourceState();
   const [menuOpen, setMenuOpen] = useState(false);
@@ -89,6 +95,18 @@ export function Header({url, onUrl, onConnect, onDemo, onImportClick, onExport, 
     {showDetail && <span className="source-detail"> · {source.detail}</span>}
   </div>;
 
+  const layoutHistoryItems = <>
+    <button type="button" role="menuitem" disabled={!onUndo} onClick={() => {
+      onUndo?.();
+      closeMenu(true);
+    }}>Undo layout change</button>
+    <button type="button" role="menuitem" disabled={!onRedo} onClick={() => {
+      onRedo?.();
+      closeMenu(true);
+    }}>Redo layout change</button>
+    <hr className="menu-sep"/>
+  </>;
+
   if (narrow) {
     return <header className="header-narrow">
       <div className="brand brand-compact">
@@ -117,7 +135,7 @@ export function Header({url, onUrl, onConnect, onDemo, onImportClick, onExport, 
                 closeMenu(true);
               }}>
                 <label className="menu-field-label" htmlFor="narrow-ws-url">WebSocket URL</label>
-                <input id="narrow-ws-url" aria-label="WebSocket URL" value={url}
+                <input id="narrow-ws-url" aria-label="WebSocket URL" value={url} list={urlListId}
                        onChange={e => onUrl(e.target.value)}/>
                 <button type="submit" className="primary">Connect</button>
               </form>}
@@ -139,7 +157,13 @@ export function Header({url, onUrl, onConnect, onDemo, onImportClick, onExport, 
                 closeMenu(true);
               }}>Import .tlog file…</button>}
               <hr className="menu-sep"/>
+              {onPalette && <button type="button" role="menuitem" onClick={() => {
+                onPalette();
+                closeMenu(false);
+              }}>Search commands…</button>}
+              <hr className="menu-sep"/>
               <div className="menu-section-label">Workspace layout</div>
+              {layoutHistoryItems}
               <button type="button" role="menuitem" onClick={() => {
                 onImportClick();
                 closeMenu(true);
@@ -169,10 +193,16 @@ export function Header({url, onUrl, onConnect, onDemo, onImportClick, onExport, 
         <small>DETERMINISTIC TELEMETRY</small>
       </div>
     </div>
+    {onPalette && <button type="button" className="palette-trigger" onClick={onPalette}
+                          aria-label="Search commands and channels">
+      <span>Search commands and channels</span>
+      <kbd>⌘/Ctrl K</kbd>
+    </button>}
     <div className="connection">
       {sourceBadge}
       {!review && <>
-        <input aria-label="WebSocket URL" value={url}
+        <input aria-label="WebSocket URL" value={url} list={urlListId}
+               title="Bridge address. A bare host such as 10.0.0.5 is enough."
                onChange={e => onUrl(e.target.value)}
                onKeyDown={e => {
                  if (e.key === 'Enter') {
@@ -194,6 +224,7 @@ export function Header({url, onUrl, onConnect, onDemo, onImportClick, onExport, 
       {menuOpen && <>
         <div ref={menuRef} className="menu" role="menu"
              aria-label="Workspace actions" onKeyDown={onMenuKeyDown}>
+          {layoutHistoryItems}
           <button type="button" role="menuitem" onClick={() => {
             onImportClick();
             closeMenu(true);
@@ -207,6 +238,13 @@ export function Header({url, onUrl, onConnect, onDemo, onImportClick, onExport, 
             onReset();
             closeMenu(true);
           }}>Reset workspace…</button>
+          {onShortcuts && <>
+            <hr className="menu-sep"/>
+            <button type="button" role="menuitem" onClick={() => {
+              closeMenu(false);
+              onShortcuts();
+            }}>Keyboard shortcuts</button>
+          </>}
         </div>
         <div className="menu-backdrop" onClick={() => closeMenu(true)}/>
       </>}

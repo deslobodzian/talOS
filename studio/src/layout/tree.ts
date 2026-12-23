@@ -347,6 +347,33 @@ export function newId(): string {
       Math.random().toString(36).slice(2, 6)}`;
 }
 
+function withFreshIds(node: LayoutNode): LayoutNode {
+  return isPanel(node) ? {...node, instanceId: newInstanceId()} :
+                         {...node, children: node.children.map(withFreshIds)};
+}
+
+// Copy a page, settings included, to the tab after it, and select the copy.
+export function duplicatePage(workspace: Workspace, pageId: string): Workspace {
+  const index = workspace.pages.findIndex(p => p.id === pageId);
+  if (index < 0) return workspace;
+  const source = workspace.pages[index];
+  const copy = makePage(`${source.title} copy`, withFreshIds(source.root));
+  const pages = workspace.pages.slice();
+  pages.splice(index + 1, 0, copy);
+  return {...workspace, pages, activePage: copy.id};
+}
+
+// Swap a page with its neighbour; a move past either end changes nothing.
+export function movePage(workspace: Workspace, pageId: string,
+                         delta: -1|1): Workspace {
+  const index = workspace.pages.findIndex(p => p.id === pageId);
+  const to = index + delta;
+  if (index < 0 || to < 0 || to >= workspace.pages.length) return workspace;
+  const pages = workspace.pages.slice();
+  [pages[index], pages[to]] = [pages[to], pages[index]];
+  return {...workspace, pages};
+}
+
 export function serialize(workspace: Workspace): string {
   return JSON.stringify(workspace);
 }

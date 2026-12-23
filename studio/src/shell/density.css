@@ -1,0 +1,208 @@
+/* Desktop density, and panel layouts that follow the panel's own width.
+ *
+ * The base styles keep 44px targets for touch (style.css, timeline.css). With
+ * a mouse those targets cost about a third of a laptop screen, so on a wide
+ * window with a fine pointer the chrome shrinks to 28-32px and the space goes
+ * to the panels. Phones, tablets and touch-first laptops are unaffected. */
+
+@media (min-width: 769px) and (hover: hover) and (pointer: fine) {
+  header:not(.header-narrow) {
+    min-height: 44px;
+    padding: 5px 12px;
+  }
+  header button,
+  header input,
+  header .source-indicator {
+    min-height: 32px;
+  }
+  header .brand .mark {
+    width: 28px;
+    height: 28px;
+    font-size: 21px;
+    line-height: 23px;
+  }
+  header .brand small {
+    display: none;
+  }
+
+  .status-strip {
+    min-height: 38px;
+    height: 38px;
+    padding: 2px 14px;
+  }
+  .status-item {
+    gap: 0;
+  }
+
+  .page-tabs {
+    min-height: 34px;
+  }
+  .page-tab > .page-tab-btn,
+  .page-tab > button[role='tab'] {
+    min-height: 34px;
+  }
+  .page-reset,
+  .page-add {
+    min-width: 28px;
+    min-height: 28px;
+  }
+  .tab-rename {
+    min-height: 26px;
+  }
+
+  main {
+    padding: 8px;
+  }
+  .panel-heading,
+  .panel-title {
+    min-height: 32px;
+  }
+  .panel-actions button {
+    min-width: 28px;
+    min-height: 28px;
+  }
+  .panel-switcher {
+    top: 32px;
+  }
+  .panel-switcher-group button {
+    padding: 5px 10px;
+  }
+  .panel-card-head {
+    height: 32px;
+  }
+
+  .menu button[role='menuitem'] {
+    min-height: 30px;
+    padding: 5px 10px;
+  }
+
+  .timeline {
+    padding: 6px 12px;
+  }
+  .timeline button,
+  .timeline .button,
+  .timeline select,
+  .timeline input:not([type='range']),
+  .timeline .playback button,
+  .timeline .playback .step-preset,
+  .timeline .playback .rate-select,
+  .timeline .timeline-basis-group button {
+    min-height: 32px;
+  }
+  .timeline .playback button {
+    min-width: 34px;
+  }
+
+  .connection-lost-banner button,
+  .shell-toast-action {
+    min-height: 30px;
+  }
+  .shell-toast-dismiss {
+    min-width: 28px;
+    min-height: 28px;
+  }
+}
+
+/* --- Header search and help ------------------------------------------------ */
+
+.palette-trigger {
+  gap: 16px;
+  color: var(--text-3);
+  font-size: 12px;
+}
+.palette-trigger kbd {
+  font: 11px var(--font-mono);
+  color: var(--text-3);
+}
+@media (max-width: 1500px) {
+  header .source-detail {
+    display: none;
+  }
+}
+@media (max-width: 1240px) {
+  .palette-trigger span {
+    display: none;
+  }
+}
+
+/* The page menus list every preset; on a short window they scroll. */
+.menu > * {
+  flex-shrink: 0;
+}
+.page-reset-menu,
+.page-add-menu {
+  max-height: min(70vh, 560px);
+  overflow: auto;
+}
+.page-add-menu {
+  left: 0;
+  right: auto;
+  min-width: 260px;
+}
+.page-tabs-narrow .page-add-menu {
+  left: auto;
+  right: 0;
+}
+.page-tabs > .page-actions-anchor {
+  display: flex;
+  align-items: center;
+}
+
+/* --- Timeline hover readout ------------------------------------------------ */
+
+.timeline .scrub-wrap {
+  position: relative;
+}
+.timeline .scrub {
+  touch-action: none;
+}
+.scrub-hover {
+  position: absolute;
+  bottom: 100%;
+  transform: translateX(-50%);
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+  padding: 3px 8px;
+  border: 1px solid var(--border-2);
+  border-radius: var(--radius-sm);
+  background: var(--surface-3);
+  color: var(--text);
+  font: 11px var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* --- Layouts that follow the panel, not the window ------------------------- */
+
+.panel-body {
+  container: panel / inline-size;
+}
+
+/* Rows take their content's height and the panel scrolls as one. Sharing out
+ * a short panel's height instead squeezed every card into its own tiny
+ * scroll box. */
+.panel-card-grid {
+  grid-auto-rows: max-content;
+}
+
+@container panel (max-width: 900px) {
+  .system {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: none;
+    grid-auto-rows: max-content;
+  }
+  .system > .declared,
+  .system > .nodes,
+  .system > .wiring-panel,
+  .system > .topics {
+    grid-column: 1;
+    grid-row: auto;
+  }
+}
+@container panel (max-width: 420px) {
+  .plot-body .channel-drawer {
+    width: 160px;
+  }
+}

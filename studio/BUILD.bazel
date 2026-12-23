@@ -313,6 +313,7 @@ STUDIO_TESTS = {
     "sim_ds_test": "sim_ds.test.tsx",
     "status_tones_test": "status_tones.test.tsx",
     "store_test": "store.test.ts",
+    "studio_qol_test": "studio_qol.test.tsx",
     "subsystems_test": "subsystems.test.tsx",
     "system_test": "system.test.ts",
     "telemetry_golden_test": "telemetry_golden.test.ts",

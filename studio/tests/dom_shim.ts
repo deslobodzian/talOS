@@ -897,7 +897,9 @@ export class ShimDocument extends ShimNode {
   }
 
   getElementById(id: string): ShimElement|null {
-    return this.querySelector(`#${id}`);
+    // An exact id match, as in a browser: ids such as "page:1" are not valid
+    // selectors.
+    return this.querySelectorAll('*').find(el => el.getAttribute('id') === id) ?? null;
   }
 
   querySelector(selector: string): ShimElement|null {

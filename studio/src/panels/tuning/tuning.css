@@ -87,7 +87,7 @@
 .tuning-nav-heading {
   margin: 0;
   padding: 4px 6px 2px;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -150,7 +150,7 @@
 }
 
 .tuning-mini-tag {
-  font: 600 10px/1.1 var(--font-mono);
+  font: 600 11px/1.1 var(--font-mono);
   padding: 2px 5px;
   border-radius: 3px;
   border: 1px solid var(--border-2);
@@ -345,7 +345,7 @@
   border-top: 1px solid var(--border);
   border-bottom: 1px solid var(--border-soft);
   color: var(--text-3);
-  font: 700 10px var(--font-sans);
+  font: 700 11px var(--font-sans);
   letter-spacing: 0.08em;
   text-transform: uppercase;
 }
@@ -550,7 +550,7 @@
   .tuning-table thead th {
     white-space: normal;
     padding: 6px 6px;
-    font-size: 10px;
+    font-size: 11px;
   }
   .tuning-table tbody th[scope='row'],
   .tuning-table tbody td {

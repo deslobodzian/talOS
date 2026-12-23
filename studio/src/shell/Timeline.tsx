@@ -6,7 +6,7 @@
 // Tickets #1 & #9 (REQ-OPS-23, REQ-SAFE-35). All transport goes through
 // useActions() and shared source/connection state from useSourceState().
 
-import {useRef, useState} from 'react';
+import {useEffect, useRef, useState} from 'react';
 
 import {
   useActions,
@@ -253,13 +253,24 @@ function playbackStateDetail(source: SourceState, mode: Mode, connection: string
   return mode === 'REPLAY_PLAYING' ? 'Replaying' : 'Paused';
 }
 
-function ScrubTrack() {
+// How close the pointer must be to an event tick to name it, as a share of
+// the track's width.
+const HOVER_EVENT_SHARE = 0.008;
+
+type ScrubHover = {frac: number; time: string; event: string|null};
+
+function ScrubTrack({onHover}: {onHover?: (hover: ScrubHover|null) => void}) {
   const playback = usePlayback();
   const source = useSourceState();
   const actions = useActions();
   const bands = useModeBands();
   const events = useEvents();
   const svgRef = useRef<SVGSVGElement>(null);
+  const dragging = useRef(false);
+  const pendingSeek = useRef<{frame: number; target: string}|null>(null);
+  useEffect(() => () => {
+    if (pendingSeek.current) cancelAnimationFrame(pendingSeek.current.frame);
+  }, []);
 
   const bounds = playback.bounds;
   if (!bounds) return <div className="scrub-empty">{emptyTrackLabel(source)}</div>;
@@ -269,13 +280,53 @@ function ScrubTrack() {
   const span = Number(rawSpan) || 1;
   const x = (t: string) => Number(BigInt(t) - start) / span * 1000;
 
-  const onTrackClick = (e: React.MouseEvent) => {
+  const pointerFrac = (e: React.MouseEvent): number|null => {
     const rect = svgRef.current?.getBoundingClientRect();
-    if (!rect || !(rect.width > 0)) return;
-    const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    const t = start + BigInt(Math.round(Number(rawSpan) * frac));
-    actions.seek(t.toString());
+    if (!rect || !(rect.width > 0)) return null;
+    return Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
   };
+  const timeAt = (frac: number) => start + BigInt(Math.round(Number(rawSpan) * frac));
+
+  // A drag ends in a click at the release point, so the click is also what
+  // lands the final position exactly.
+  const onTrackClick = (e: React.MouseEvent) => {
+    const frac = pointerFrac(e);
+    if (frac === null) return;
+    if (pendingSeek.current) {
+      cancelAnimationFrame(pendingSeek.current.frame);
+      pendingSeek.current = null;
+    }
+    actions.seek(timeAt(frac).toString());
+  };
+
+  const onTrackMove = (e: React.PointerEvent<SVGSVGElement>) => {
+    const frac = pointerFrac(e);
+    if (frac === null) return;
+    let event: string|null = null;
+    let nearest = HOVER_EVENT_SHARE;
+    for (const candidate of events) {
+      const distance = Math.abs(Number(BigInt(candidate.t_ns) - start) / span - frac);
+      if (distance <= nearest) {
+        nearest = distance;
+        event = candidate.title;
+      }
+    }
+    const at = timeAt(frac);
+    onHover?.({frac, time: formatElapsedTime(at - start), event});
+    if (!dragging.current) return;
+    // One seek per frame: a pointer reports faster than the panels can draw.
+    if (pendingSeek.current) {
+      pendingSeek.current.target = at.toString();
+      return;
+    }
+    const pending = {target: at.toString(), frame: 0};
+    pending.frame = requestAnimationFrame(() => {
+      pendingSeek.current = null;
+      actions.seek(pending.target);
+    });
+    pendingSeek.current = pending;
+  };
+  const endDrag = () => { dragging.current = false; };
 
   const onTrackKey = (e: React.KeyboardEvent<SVGSVGElement>) => {
     if (e.key === 'Home' || e.key === 'End') {
@@ -307,6 +358,14 @@ function ScrubTrack() {
               preserveAspectRatio="none" role="slider" tabIndex={0}
               aria-label="Replay timeline" aria-valuemin={0} aria-valuemax={1000}
               aria-valuenow={Math.round(cursorX)} aria-valuetext={valueText}
+              onPointerDown={e => {
+                if (e.button !== 0) return;
+                dragging.current = true;
+                e.currentTarget.setPointerCapture?.(e.pointerId);
+              }}
+              onPointerMove={onTrackMove} onPointerUp={endDrag}
+              onPointerCancel={endDrag} onLostPointerCapture={endDrag}
+              onPointerLeave={() => onHover?.(null)}
               onClick={onTrackClick} onKeyDown={onTrackKey}>
     {bands.map((band, i) => <rect key={i} x={x(band.start_ns)} y={7}
         width={Math.max(1, x(band.end_ns) - x(band.start_ns))} height={12}
@@ -494,6 +553,7 @@ export function Timeline({stepNs, onStepNs, transportError, onTransportError}: {
   const [drawer, setDrawer] = useState<'none' | 'precision' | 'tools'>('none');
   const precisionBtnRef = useRef<HTMLButtonElement>(null);
   const toolsBtnRef = useRef<HTMLButtonElement>(null);
+  const [hover, setHover] = useState<ScrubHover|null>(null);
   const advancedOpen = drawer === 'precision';
   const toolsOpen = drawer === 'tools';
 
@@ -563,11 +623,15 @@ export function Timeline({stepNs, onStepNs, transportError, onTransportError}: {
             '— / —'}
         </code>
       </div>
-      <ScrubTrack/>
+      <ScrubTrack onHover={setHover}/>
       <div className="scrub-bounds">
         <span>{durationNs !== null ? formatElapsedTime(0n) : '—'}</span>
         <span>{durationNs !== null ? formatElapsedTime(durationNs) : '—'}</span>
       </div>
+      {hover && bounds && <div className="scrub-hover" aria-hidden="true"
+                               style={{left: `${hover.frac * 100}%`}}>
+        {hover.time}{hover.event && <span> · {hover.event}</span>}
+      </div>}
     </div>
 
     <div className="timeline-utilities" role="group" aria-label="Timeline tools">

@@ -113,7 +113,11 @@ export function PanelChrome({panelId, title, category, subtitle, onSwitch, onSpl
   return <section className="panel-shell" aria-label={`${title} panel`}
                   onPointerDownCapture={onInteract}
                   onFocusCapture={onInteract}>
-    <div className="panel-heading">
+    <div className="panel-heading"
+         onDoubleClick={narrow ? undefined : e => {
+           // Empty heading space only: a double-click on a control is two clicks.
+           if (!(e.target as Element).closest('button')) onMaximize();
+         }}>
       <button ref={titleBtnRef} type="button" className="panel-title"
               aria-haspopup="menu" aria-expanded={open}
               aria-label={`Switch ${title} panel`}

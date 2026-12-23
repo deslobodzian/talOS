@@ -36,7 +36,7 @@ function RenameInput({initialTitle, onCommit, onCancel}: {
                 }}/>;
 }
 
-export function PageTabs({pages, activePageId, renamingId, narrow = false, onSelect, onStartRename, onRename, onClose, onAdd, onReset}: {
+export function PageTabs({pages, activePageId, renamingId, narrow = false, onSelect, onStartRename, onRename, onClose, onAdd, onReset, onAddPreset, onDuplicate, onMove}: {
   pages: Page[];
   activePageId: string;
   renamingId: string|null;
@@ -47,9 +47,14 @@ export function PageTabs({pages, activePageId, renamingId, narrow = false, onSel
   onClose: (id: string) => void;
   onAdd: () => void;
   onReset: (id: string, presetName: string) => void;
+  onAddPreset?: (presetName: string) => void;
+  onDuplicate?: (id: string) => void;
+  onMove?: (id: string, delta: -1|1) => void;
 }) {
   const [menuPageId, setMenuPageId] = useState<string|null>(null);
   const openMenu = menuPageId === activePageId ? menuPageId : null;
+  const [addOpen, setAddOpen] = useState(false);
+  const addRef = useRef<HTMLButtonElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const tabRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
@@ -59,14 +64,16 @@ export function PageTabs({pages, activePageId, renamingId, narrow = false, onSel
   }, [activePageId]);
 
   const closeMenu = (restoreFocus: boolean) => {
+    const trigger = addOpen ? addRef : triggerRef;
     setMenuPageId(null);
+    setAddOpen(false);
     if (restoreFocus) {
-      queueMicrotask(() => triggerRef.current?.focus());
+      queueMicrotask(() => trigger.current?.focus());
     }
   };
 
   useEffect(() => {
-    if (openMenu === null) return;
+    if (openMenu === null && !addOpen) return;
     const first = menuRef.current?.querySelector<HTMLButtonElement>(
         'button[role="menuitem"]:not(:disabled)');
     first?.focus();
@@ -79,7 +86,7 @@ export function PageTabs({pages, activePageId, renamingId, narrow = false, onSel
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [openMenu]);
+  }, [openMenu, addOpen]);
 
   const onMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     const items = menuRef.current ?
@@ -113,6 +120,16 @@ export function PageTabs({pages, activePageId, renamingId, narrow = false, onSel
         closeMenu(false);
         onStartRename(page.id);
       }}>Rename {page.title}</button>
+      {onDuplicate && <button type="button" role="menuitem" onClick={() => {
+        closeMenu(false);
+        onDuplicate(page.id);
+      }}>Duplicate page</button>}
+      {onMove && <>
+        <button type="button" role="menuitem" disabled={pages[0]?.id === page.id}
+                onClick={() => { closeMenu(true); onMove(page.id, -1); }}>Move left</button>
+        <button type="button" role="menuitem" disabled={pages.at(-1)?.id === page.id}
+                onClick={() => { closeMenu(true); onMove(page.id, 1); }}>Move right</button>
+      </>}
       <div className="menu-section-label">Reset page to preset</div>
       {PRESETS.map(preset => <button key={preset.name} type="button" role="menuitem"
           onClick={() => { onReset(page.id, preset.name); closeMenu(true); }}>
@@ -129,6 +146,31 @@ export function PageTabs({pages, activePageId, renamingId, narrow = false, onSel
     </div>
     <div className="menu-backdrop" onClick={() => closeMenu(true)}/>
   </>;
+
+  // With presets to offer, "+" opens a choice; without, it adds a blank page.
+  const addPageControl = <div className="page-actions-anchor">
+    <button ref={addRef} type="button" className="page-add" aria-label="Add a page"
+            title="Add a page"
+            aria-haspopup={onAddPreset ? 'menu' : undefined}
+            aria-expanded={onAddPreset ? addOpen : undefined}
+            onClick={() => onAddPreset ? setAddOpen(open => !open) : onAdd()}>+</button>
+    {addOpen && onAddPreset && <>
+      <div ref={menuRef} className="menu page-add-menu" role="menu"
+           aria-label="Add a page" onKeyDown={onMenuKeyDown}>
+        <button type="button" role="menuitem" onClick={() => {
+          closeMenu(false);
+          onAdd();
+        }}>Blank page</button>
+        <div className="menu-section-label">From a preset</div>
+        {PRESETS.map(preset => <button key={preset.name} type="button" role="menuitem"
+            onClick={() => { closeMenu(false); onAddPreset(preset.name); }}>
+          <b>{preset.name}</b>
+          <span>{preset.description}</span>
+        </button>)}
+      </div>
+      <div className="menu-backdrop" onClick={() => closeMenu(true)}/>
+    </>}
+  </div>;
 
   if (narrow) {
     return <nav className="page-tabs page-tabs-narrow" aria-label="Workspace pages">
@@ -151,8 +193,7 @@ export function PageTabs({pages, activePageId, renamingId, narrow = false, onSel
         </button>
         {openMenu === activePage.id && renderPageMenu(activePage)}
       </div>}
-      <button type="button" className="page-add" onClick={onAdd} aria-label="Add a page"
-              title="Add a page">+</button>
+      {addPageControl}
     </nav>;
   }
 
@@ -208,7 +249,6 @@ export function PageTabs({pages, activePageId, renamingId, narrow = false, onSel
       </button>}
       {openMenu === page.id && renderPageMenu(page)}
     </div>)}
-    <button type="button" className="page-add" onClick={onAdd} aria-label="Add a page"
-            title="Add a page">+</button>
+    {addPageControl}
   </nav>;
 }

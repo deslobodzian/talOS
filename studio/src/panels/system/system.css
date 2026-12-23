@@ -44,7 +44,7 @@
   display: flex;
   gap: 18px;
   flex-wrap: wrap;
-  font-size: 10px;
+  font-size: 11px;
   color: var(--text-3);
 }
 .declared-body {
@@ -92,7 +92,7 @@
   color: #e0ebf5;
 }
 .diagnostics li em {
-  font-size: 8px;
+  font-size: 10px;
   letter-spacing: 1.1px;
   text-transform: uppercase;
   color: #93a9bd;
@@ -141,7 +141,7 @@
   margin-right: auto;
 }
 .node-card code {
-  font-size: 8.5px;
+  font-size: 10px;
   color: #6d8497;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -152,7 +152,7 @@
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 3px 10px;
-  font: 9px var(--font-mono);
+  font: 10.5px var(--font-mono);
 }
 .node-card dl div {
   display: flex;
@@ -167,7 +167,7 @@
   color: #bacbdb;
 }
 .node-card small.warn {
-  font-size: 8.5px;
+  font-size: 10px;
   line-height: 1.4;
   color: var(--warn);
 }
@@ -183,7 +183,7 @@
 .ui-badge.loss { border-color: var(--warn); color: var(--warn); }
 
 .health {
-  font-size: 7.5px;
+  font-size: 10px;
   letter-spacing: 1.1px;
   text-transform: uppercase;
   margin-left: 8px;
@@ -215,7 +215,7 @@
 }
 .wiring h4 {
   margin: 0 0 7px;
-  font-size: 8px;
+  font-size: 10px;
   letter-spacing: 1.3px;
   color: #879cb0;
   font-weight: 500;
@@ -251,16 +251,16 @@
   align-items: baseline;
 }
 .edge-topic code {
-  font-size: 10px;
+  font-size: 11px;
 }
 .edge-rate {
-  font: 9px var(--font-mono);
+  font: 10.5px var(--font-mono);
   color: #6fd8c9;
 }
 .edge-meta {
   display: flex;
   gap: 10px;
-  font-size: 8.5px;
+  font-size: 10px;
   color: var(--muted);
   margin-top: 3px;
   flex-wrap: wrap;
@@ -287,7 +287,7 @@
   font-weight: 500;
 }
 .wiring-node small {
-  font-size: 8.5px;
+  font-size: 10px;
   color: var(--muted);
 }
 

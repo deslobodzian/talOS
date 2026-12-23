@@ -16,6 +16,9 @@ export function nextPaletteIndex(current: number, length: number,
   return Math.max(0, Math.min(clamped + delta, length - 1));
 }
 
+// Rows drawn at once. Every match still ranks; the rest are counted, not drawn.
+const MAX_ROWS = 80;
+
 export function CommandPalette({commands, onClose}: {
   commands: readonly Command[];
   onClose: () => void;
@@ -25,7 +28,8 @@ export function CommandPalette({commands, onClose}: {
   const inputRef = useRef<HTMLInputElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
-  const filtered = useMemo(() => filterCommands(commands, query), [commands, query]);
+  const matches = useMemo(() => filterCommands(commands, query), [commands, query]);
+  const filtered = useMemo(() => matches.slice(0, MAX_ROWS), [matches]);
   const activeIndex = filtered.length ? Math.max(0, Math.min(active, filtered.length - 1)) : -1;
 
   const filteredRef = useRef(filtered);
@@ -43,6 +47,13 @@ export function CommandPalette({commands, onClose}: {
       previous?.focus?.();
     };
   }, []);
+
+  // Arrowing past the fold keeps the highlighted row in view.
+  const activeId = activeIndex >= 0 ? filtered[activeIndex].id : undefined;
+  useEffect(() => {
+    if (activeId === undefined) return;
+    document.getElementById(activeId)?.scrollIntoView?.({block: 'nearest'});
+  }, [activeId]);
 
   const run = (command: Command) => {
     command.run();
@@ -104,19 +115,21 @@ export function CommandPalette({commands, onClose}: {
       <input ref={inputRef} value={query} role="combobox"
              aria-label="Search commands" aria-expanded="true"
              aria-controls="palette-list"
-             aria-activedescendant={activeIndex >= 0 ? filtered[activeIndex].id :
-                                                       undefined}
-             placeholder="Type a command…"
+             aria-activedescendant={activeId}
+             placeholder="Search commands, panels, pages and channels…"
              onChange={e => { setQuery(e.target.value); setActive(0); }}/>
       <div className="palette-list" id="palette-list" role="listbox">
         {filtered.map((command, i) =>
           <button key={command.id} id={command.id} role="option"
                   aria-selected={i === activeIndex}
                   className={'palette-item' + (i === activeIndex ? ' active' : '')}
-                  onMouseEnter={() => setActive(i)} onClick={() => run(command)}>
+                  onMouseMove={() => setActive(i)} onClick={() => run(command)}>
             <span className="palette-item-title">{command.title}</span>
             {command.hint && <span className="palette-item-hint">{command.hint}</span>}
           </button>)}
+        {matches.length > filtered.length && <div className="palette-empty">
+          {matches.length - filtered.length} more. Keep typing to narrow them down.
+        </div>}
         {!filtered.length && <div className="palette-empty">No commands match.</div>}
       </div>
     </div>

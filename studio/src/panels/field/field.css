@@ -6,7 +6,7 @@
   align-items: center;
   padding: 8px 18px 0;
   flex-wrap: wrap;
-  font-size: 10px;
+  font-size: 11px;
   color: #9badbd;
 }
 .field-controls label {
@@ -33,7 +33,7 @@
   display: flex;
   gap: 16px;
   align-items: center;
-  font-size: 9px;
+  font-size: 10.5px;
   padding: 4px 18px;
   color: #9badbd;
   flex-wrap: nowrap;

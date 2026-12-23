@@ -12,6 +12,7 @@ export type Command = {
   title: string;
   hint?: string;
   keywords?: string;
+  searchOnly?: boolean;  // left out until a query is typed
   run: () => void;
 };
 
@@ -49,7 +50,7 @@ export function score(query: string, text: string): number {
 export function filterCommands(commands: readonly Command[], query: string):
     Command[] {
   const q = query.trim();
-  if (!q) return [...commands];
+  if (!q) return commands.filter(command => !command.searchOnly);
   return commands
       .map(command => {
         const titleRank = score(q, command.title);
@@ -168,10 +169,70 @@ export function transportCommands(options: TransportOptions): Command[] {
   ];
 }
 
-export function workspaceCommands(onImport: () => void,
-                                  onExport: () => void): Command[] {
-  return [
+export function workspaceCommands(onImport: () => void, onExport: () => void,
+                                  more?: {
+                                    onReset: () => void;
+                                    onReview: () => void;
+                                    onImportLog: () => void;
+                                  }): Command[] {
+  const commands: Command[] = [
     {id: 'workspace:import', title: 'Import workspace', run: onImport},
     {id: 'workspace:export', title: 'Export workspace', run: onExport}
   ];
+  if (more) {
+    commands.push(
+        {id: 'workspace:reset', title: 'Reset workspace…', run: more.onReset},
+        {id: 'recording:open', title: 'Open recording…',
+         keywords: 'review session', run: more.onReview},
+        {id: 'recording:import', title: 'Import .tlog file…',
+         keywords: 'telemetry log', run: more.onImportLog});
+  }
+  return commands;
+}
+
+export type ViewOptions = {
+  maximized: boolean;
+  undoLabel?: string;  // the edit undo would revert; absent when none
+  redoLabel?: string;
+  onMaximize: () => void;
+  onUndo: () => void;
+  onRedo: () => void;
+  onPreviousEvent: () => void;
+  onNextEvent: () => void;
+  onShortcuts: () => void;
+};
+export function viewCommands(options: ViewOptions): Command[] {
+  const commands: Command[] = [];
+  if (options.undoLabel !== undefined)
+    commands.push({id: 'layout:undo', title: `Undo ${options.undoLabel}`,
+                   hint: '⌘/Ctrl Z', keywords: 'layout', run: options.onUndo});
+  if (options.redoLabel !== undefined)
+    commands.push({id: 'layout:redo', title: `Redo ${options.redoLabel}`,
+                   hint: '⌘/Ctrl ⇧ Z', keywords: 'layout', run: options.onRedo});
+  commands.push(
+      {id: 'view:maximize',
+       title: options.maximized ? 'Restore panel' : 'Maximize panel',
+       hint: 'M', keywords: 'fullscreen zoom', run: options.onMaximize},
+      {id: 'event:previous', title: 'Previous event', hint: '[',
+       run: options.onPreviousEvent},
+      {id: 'event:next', title: 'Next event', hint: ']', run: options.onNextEvent},
+      {id: 'help:shortcuts', title: 'Keyboard shortcuts', hint: '?',
+       run: options.onShortcuts});
+  return commands;
+}
+
+// One command per channel, titled by the channel's own name so a search for a
+// signal finds it first. Hidden until something is typed: a robot has
+// hundreds, and they would bury everything else.
+export function channelCommands(channels: readonly {name: string; unit: string}[],
+                                plotted: ReadonlySet<string>,
+                                run: (channel: string) => void): Command[] {
+  return channels.map(channel => ({
+    id: `channel:${channel.name}`,
+    title: channel.name,
+    hint: plotted.has(channel.name) ? 'in plot' : 'add to plot',
+    keywords: 'channel signal plot',
+    searchOnly: true,
+    run: () => run(channel.name)
+  }));
 }

@@ -120,7 +120,8 @@ export function SimDsPanelView(props: SimDsViewProps) {
   const enableDisabled = props.mode === 'disabled' || props.estop;
 
   return (
-    <section className="simds-root" aria-label="Simulation Virtual Driver Station">
+    <section className="simds-root" aria-label="Simulation Virtual Driver Station"
+             data-keyboard-capture={props.keyboardEnabled}>
       <div className="panel-topbar simds-topbar">
         <div className="simds-badges">
           <span className="pill" data-tone="info">SIM ONLY</span>

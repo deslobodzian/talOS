@@ -163,7 +163,7 @@
 .bit-last {
   margin-left: auto;
   color: var(--muted);
-  font-size: 10px;
+  font-size: 11px;
 }
 
 .counter-cell {
@@ -179,7 +179,7 @@
 }
 
 .counter-cell span {
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1.4;
   color: var(--muted);
   max-width: 60ch;

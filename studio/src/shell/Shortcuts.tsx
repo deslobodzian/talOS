@@ -6,10 +6,16 @@ import {useEffect, useRef} from 'react';
 const SHORTCUTS: {keys: string; label: string}[] = [
   {keys: 'Space', label: 'Play / pause'},
   {keys: '← / →', label: 'Step back / forward'},
+  {keys: 'Home / End', label: 'Jump to start / end'},
+  {keys: '[ / ]', label: 'Previous / next event'},
   {keys: 'L', label: 'Go live'},
+  {keys: '1 – 9', label: 'Switch page'},
+  {keys: 'M', label: 'Maximize / restore the focused panel'},
+  {keys: '⌘ / Ctrl + Z', label: 'Undo layout change'},
+  {keys: '⌘ / Ctrl + ⇧ + Z', label: 'Redo layout change'},
   {keys: '⌘ / Ctrl + K', label: 'Command palette'},
   {keys: '?', label: 'This overlay'},
-  {keys: 'Esc', label: 'Close'}
+  {keys: 'Esc', label: 'Close / restore a maximized panel'}
 ];
 
 // Escape anywhere on the page calls `onClose` while the overlay is mounted.

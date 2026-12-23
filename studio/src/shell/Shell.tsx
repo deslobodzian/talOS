@@ -8,6 +8,7 @@ import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 
 import {
   useActions,
+  useDictionary,
   useEvents,
   usePlayback,
   useRecorded,
@@ -21,8 +22,10 @@ import {buildPresetPage, buildPresetRoot, defaultWorkspace, PRESETS, presetByNam
 import {
   addChannelToPlot,
   close,
+  duplicatePage,
   findPanel,
   firstPanel,
+  movePage,
   makePage,
   newInstanceId,
   panelNode,
@@ -32,28 +35,41 @@ import {
   setConfig,
   split,
 } from '../layout/tree';
+import {amend, commit, createHistory, redo, undo} from '../layout/history';
 import type {LayoutNode, Page, Workspace} from '../layout/types';
 import {exportWorkspace, importWorkspace, loadWorkspace, saveWorkspace} from '../layout/workspace';
-import {PANELS} from '../panels/registry';
+import {PANELS, panelById} from '../panels/registry';
 import {channelDisplayName} from '../ui/channel';
+import {loadRecentUrls, normalizeBridgeUrl, rememberUrl} from './bridgeUrl';
 import {
+  channelCommands,
   eventCommands,
   pageCommands,
   panelCommands,
   presetCommands,
   transportCommands,
+  viewCommands,
   workspaceCommands,
   type Command,
 } from './commands';
 import {CommandPalette} from './CommandPalette';
 import {Header} from './Header';
+import {
+  adjacentEventTime,
+  isTextEntry,
+  KEYBOARD_CAPTURE_SELECTOR,
+  targetOwnsKey
+} from './hotkeys';
 import {PageTabs} from './PageTabs';
 import {RecordedTransport} from './RecordedTransport';
 import {ReviewPicker} from './ReviewPicker';
 import {ShortcutsOverlay, useEscape} from './Shortcuts';
+import {SourceChooser} from './SourceChooser';
 import {StatusStrip} from './StatusStrip';
 import {dispatchTransportShortcut, Timeline} from './Timeline';
 import {MemoWorkspaceArea, type WorkspaceCallbacks} from './WorkspaceArea';
+
+export {SourceChooser};
 
 export const NARROW_MEDIA_QUERY = '(max-width: 768px)';
 
@@ -193,101 +209,7 @@ function ConfirmWorkspaceDialog({pending, currentWorkspace, onCancel, onConfirm}
   </div>;
 }
 
-export function SourceChooser({
-  source,
-  url,
-  review,
-  workspaceSummary,
-  onUrl,
-  onConnect,
-  onDemo,
-  onReview,
-  onImportLogClick,
-  onViewWorkspace
-}: {
-  source: SourceState;
-  url: string;
-  review: boolean;
-  workspaceSummary: string;
-  onUrl: (url: string) => void;
-  onConnect: () => void;
-  onDemo: () => void;
-  onReview: () => void;
-  onImportLogClick: () => void;
-  onViewWorkspace: () => void;
-}) {
-  const isError = source.kind === 'error';
-  const isConnecting = source.kind === 'connecting';
-
-  return <section className="source-chooser" aria-labelledby="source-chooser-title"
-                  data-testid="source-chooser">
-    <div className="source-chooser-head">
-      <h1 id="source-chooser-title">Choose a telemetry source</h1>
-      <p>Connect to a live robot or simulator, run offline demo data, or inspect a recorded session.</p>
-    </div>
-
-    {!review && <div className="source-chooser-primary">
-      <div className="source-option-copy">
-        <h2>Live robot or simulator</h2>
-        <p>Stream deterministic telemetry over WebSocket from <code>studio_bridge</code>.</p>
-      </div>
-      <form className="source-connect-form" onSubmit={e => {
-        e.preventDefault();
-        onConnect();
-      }}>
-        <label className="source-url-field" htmlFor="chooser-ws-url">
-          <span>Bridge WebSocket URL</span>
-          <input id="chooser-ws-url" value={url}
-                 onChange={e => onUrl(e.target.value)}
-                 placeholder="ws://127.0.0.1:5800/telemetry"/>
-        </label>
-        <button type="submit" className="primary" disabled={isConnecting}>
-          {isConnecting ? 'Connecting…' : isError ? 'Retry connection' : 'Connect'}
-        </button>
-      </form>
-      {isError && <div className="alert-error source-connect-error" role="alert">
-        <span>Could not connect to <code>{url}</code>: {source.detail}</span>
-        <button type="button" onClick={onConnect}>Retry</button>
-      </div>}
-      {isConnecting && <p className="source-connect-status" role="status">
-        Connecting to <code>{url}</code>…
-      </p>}
-    </div>}
-
-    <div className="source-chooser-options">
-      <div className="source-option">
-        <div>
-          <h2>Simulated demo</h2>
-          <p>Run a deterministic 50 Hz simulated stream offline to inspect panels without a robot.</p>
-        </div>
-        <button type="button" onClick={onDemo}>Demo data</button>
-      </div>
-
-      <div className="source-option">
-        <div>
-          <h2>Review server (recorded sessions)</h2>
-          <p>Browse multi-log session directories served over HTTP by <code>studio_review</code> (local default <code>127.0.0.1:5805</code> or a remote review server).</p>
-        </div>
-        <button type="button" onClick={onReview}>Open recording…</button>
-      </div>
-
-      <div className="source-option">
-        <div>
-          <h2>Local telemetry log file</h2>
-          <p>Load a single <code>.tlog</code> file directly from this computer in your browser — no review server required.</p>
-        </div>
-        <button type="button" onClick={onImportLogClick}>Import .tlog file…</button>
-      </div>
-    </div>
-
-    <div className="source-chooser-footer">
-      <span>Saved layout ready: {workspaceSummary}</span>
-      <button type="button" onClick={onViewWorkspace}>Open saved workspace</button>
-    </div>
-  </section>;
-}
-
-const PLOT_TOAST_DURATION_MS = 2800;
+const TOAST_DURATION_MS = 2800;
 const UNDO_TOAST_DURATION_MS = 10000;
 
 function formatPlotToastMessage(channel: string, status: PlotChannelStatus): string {
@@ -295,6 +217,16 @@ function formatPlotToastMessage(channel: string, status: PlotChannelStatus): str
   if (status === 'opened_plot') return `Opened Plot panel and added ${label}`;
   if (status === 'already_plotted') return `${label} is already in Plot`;
   return `Added ${label} to Plot`;
+}
+
+const BRIDGE_URL_LIST_ID = 'studio-bridge-urls';
+
+function panelTitle(workspace: Workspace, instanceId: string): string {
+  for (const page of workspace.pages) {
+    const panel = findPanel(page.root, instanceId);
+    if (panel) return panelById(panel.panelId)?.title ?? 'panel';
+  }
+  return 'panel';
 }
 
 function useNarrowViewport(): boolean {
@@ -316,9 +248,11 @@ function useNarrowViewport(): boolean {
 }
 
 export function Shell() {
-  const [workspace, setWorkspace] = useState<Workspace>(() => loadWorkspace());
+  const [history, setHistory] = useState(() => createHistory(loadWorkspace()));
+  const workspace = history.present;
   const [maximized, setMaximized] = useState<string|null>(null);
-  const [url, setUrl] = useState(defaultUrl);
+  const [recentUrls, setRecentUrls] = useState(loadRecentUrls);
+  const [url, setUrl] = useState(() => recentUrls[0] ?? defaultUrl());
   const [stepNs, setStepNs] = useState('20000000');
   const [transportError, setTransportError] = useState('');
   const [workspaceError, setWorkspaceError] = useState('');
@@ -331,7 +265,8 @@ export function Shell() {
   const [showWorkspaceWhileDisconnected, setShowWorkspaceWhileDisconnected] = useState(false);
   const [pendingChange, setPendingChange] = useState<PendingWorkspaceChange|null>(null);
   const [closedPageUndo, setClosedPageUndo] = useState<ClosedPageSnapshot|null>(null);
-  const [plotToast, setPlotToast] = useState<{id: number; message: string}|null>(null);
+  const [toast, setToast] =
+      useState<{id: number; message: string; undoable?: boolean}|null>(null);
   const workspaceRef = useRef(workspace);
   workspaceRef.current = workspace;
   const focusedPanelIdRef = useRef(focusedPanelId);
@@ -346,16 +281,46 @@ export function Shell() {
   const playback = usePlayback();
   const sourceState = useSourceState();
   const events = useEvents();
+  const dictionary = useDictionary();
   const importFileRef = useRef<HTMLInputElement>(null);
   const importLogRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => saveWorkspace(workspace), [workspace]);
 
+  // A structural edit is one undo step; anything else (panel settings, the
+  // selected page) amends the present. See layout/history.ts.
+  const edit = useCallback(
+      (label: string, fn: (w: Workspace) => Workspace, key?: string) => {
+        setToast(t => t?.undoable ? null : t);
+        setHistory(h => commit(h, fn(h.present), label, key));
+      }, []);
+  const setWorkspace = useCallback(
+      (fn: (w: Workspace) => Workspace) =>
+          setHistory(h => amend(h, fn(h.present))), []);
+  const showToast = useCallback((message: string, undoable = false) => {
+    toastSeqRef.current += 1;
+    if (undoable) setClosedPageUndo(null);
+    setToast({id: toastSeqRef.current, message, undoable});
+  }, []);
+  const travel = (step: typeof undo|typeof redo) => {
+    const entry = (step === undo ? history.past : history.future).at(-1);
+    if (!entry) return;
+    setHistory(step);
+    setMaximized(null);
+    setNarrowPanelId(null);
+    setRenamingPage(null);
+    setClosedPageUndo(null);
+    setShowWorkspaceWhileDisconnected(true);
+    showToast(`${step === undo ? 'Undid' : 'Redid'}: ${entry.label}`);
+  };
+
   useEffect(() => {
-    if (!plotToast) return;
-    const id = setTimeout(() => setPlotToast(null), PLOT_TOAST_DURATION_MS);
+    if (!toast) return;
+    const id = setTimeout(
+        () => setToast(null),
+        toast.undoable ? UNDO_TOAST_DURATION_MS : TOAST_DURATION_MS);
     return () => clearTimeout(id);
-  }, [plotToast]);
+  }, [toast]);
 
   useEffect(() => {
     if (!closedPageUndo) return;
@@ -395,7 +360,7 @@ export function Shell() {
   const addPage = () => {
     setShowWorkspaceWhileDisconnected(true);
     setNarrowPanelId(null);
-    setWorkspace(w => {
+    edit('Add page', w => {
       const page = makePage(
           `Page ${nextPageNumber(w.pages)}`,
           panelNode('health', newInstanceId(), undefined));
@@ -406,8 +371,9 @@ export function Shell() {
   const renamePage = (id: string, title: string) => {
     setRenamingPage(null);
     const trimmed = title.trim().slice(0, 40);
-    if (!trimmed) return;
-    setWorkspace(w => ({
+    if (!trimmed || workspaceRef.current.pages.find(p => p.id === id)?.title === trimmed)
+      return;
+    edit('Rename page', w => ({
       ...w,
       pages: w.pages.map(p => p.id === id ? {...p, title: trimmed} : p)
     }));
@@ -424,7 +390,7 @@ export function Shell() {
     setRenamingPage(r => r === id ? null : r);
     toastSeqRef.current += 1;
     setClosedPageUndo({id: toastSeqRef.current, page: closed, index});
-    setWorkspace(w => {
+    edit(`Close page ${closed.title}`, w => {
       if (w.pages.length <= 1) return w;
       const remaining = w.pages.filter(p => p.id !== id);
       return {
@@ -444,7 +410,7 @@ export function Shell() {
     setMaximized(null);
     setNarrowPanelId(null);
     setShowWorkspaceWhileDisconnected(true);
-    setWorkspace(w => restoreClosedPage(w, snapshot));
+    edit(`Reopen page ${snapshot.page.title}`, w => restoreClosedPage(w, snapshot));
   };
 
   const resetPage = (id: string, presetName: string) => {
@@ -452,19 +418,29 @@ export function Shell() {
     if (!preset) return;
     setMaximized(null);
     setNarrowPanelId(null);
-    setWorkspace(w => ({
+    const title = workspaceRef.current.pages.find(p => p.id === id)?.title ?? 'page';
+    edit(`Reset ${title} to ${preset.name}`, w => ({
       ...w,
       pages: w.pages.map(
           p => p.id === id ? {...p, root: buildPresetRoot(preset)} : p)
     }));
+    showToast(`Reset “${title}” to the ${preset.name} preset.`, true);
   };
+
+  const duplicate = (id: string) => {
+    setMaximized(null);
+    setNarrowPanelId(null);
+    edit('Duplicate page', w => duplicatePage(w, id));
+  };
+  const move = (id: string, delta: -1|1) =>
+      edit('Move page', w => movePage(w, id, delta));
 
   // --- panel/layout actions -------------------------------------------------
 
   const callbacks = useMemo<WorkspaceCallbacks>(() => ({
     onSplit: (instanceId, direction) => {
       setMaximized(null);
-      setWorkspace(w => withActiveRoot(w, root => {
+      edit('Split panel', w => withActiveRoot(w, root => {
         const panel = findPanel(root, instanceId);
         if (!panel) return root;
         return split(root, instanceId, direction, panel.panelId,
@@ -474,19 +450,32 @@ export function Shell() {
     onClose: (instanceId) => {
       setMaximized(m => m === instanceId ? null : m);
       setNarrowPanelId(p => p === instanceId ? null : p);
-      setWorkspace(w => withActiveRoot(w, root => {
+      const title = panelTitle(workspaceRef.current, instanceId);
+      edit(`Close ${title}`, w => withActiveRoot(w, root => {
         const next = close(root, instanceId);
         // A page is never left empty: closing its last panel leaves a fresh
         // health panel the user can switch to anything.
         return next ?? panelNode('health', newInstanceId(), undefined);
       }));
+      showToast(`Closed ${title}.`, true);
     },
-    onSwitch: (instanceId, panelId) => setWorkspace(w => withActiveRoot(
-        w, root => replacePanel(root, instanceId, panelId))),
+    onSwitch: (instanceId, panelId) => {
+      const current = workspaceRef.current.pages.map(p => findPanel(p.root, instanceId))
+                          .find(p => p !== null);
+      // Picking the panel already shown must not wipe its settings.
+      if (current?.panelId === panelId) return;
+      const from = panelTitle(workspaceRef.current, instanceId);
+      const to = panelById(panelId)?.title ?? panelId;
+      edit(`Switch ${from} to ${to}`, w => withActiveRoot(
+          w, root => replacePanel(root, instanceId, panelId)));
+      showToast(`Switched ${from} to ${to}.`, true);
+    },
     onConfig: (instanceId, config) => setWorkspace(w => withActiveRoot(
         w, root => setConfig(root, instanceId, config))),
-    onResize: (path, sizes) => setWorkspace(w => withActiveRoot(
-        w, root => resize(root, path, sizes))),
+    onResize: (path, sizes) => edit(
+        'Resize panels',
+        w => withActiveRoot(w, root => resize(root, path, sizes)),
+        `resize:${workspaceRef.current.activePage}:${path.join('.')}`),
     onMaximize: (instanceId) => setMaximized(instanceId),
     onFocusPanel: (instanceId) => {
       setFocusedPanelId(instanceId);
@@ -498,20 +487,20 @@ export function Shell() {
         lastPlotPanelIdRef.current = instanceId;
       }
     }
-  }), []);
+  }), [edit, setWorkspace, showToast]);
 
   const openPanel = useCallback((panelId: string) => {
     setMaximized(null);
     setShowWorkspaceWhileDisconnected(true);
     const createdId = newInstanceId();
     setNarrowPanelId(createdId);
-    setWorkspace(w => withActiveRoot(w, root => {
+    edit(`Open ${panelById(panelId)?.title ?? 'panel'}`, w => withActiveRoot(w, root => {
       const target = firstPanel(root);
       return target ?
           split(root, target.instanceId, 'row', panelId, createdId, undefined) :
           panelNode(panelId, createdId, undefined);
     }));
-  }, []);
+  }, [edit]);
 
   const focusPanel = useCallback((instanceId: string) => {
     setFocusedPanelId(instanceId);
@@ -533,7 +522,7 @@ export function Shell() {
       setNarrowPanelId(preview.plotInstanceId);
     }
     if (preview.status !== 'already_plotted') {
-      setWorkspace(w => {
+      const add = (w: Workspace) => {
         const next = withActiveRoot(
             w, root => addChannelToPlot(
                            root, channel, preferredPlotId,
@@ -541,15 +530,13 @@ export function Shell() {
                            .root);
         workspaceRef.current = next;
         return next;
-      });
+      };
+      if (preview.status === 'opened_plot') edit('Open Plot', add);
+      else setWorkspace(add);
     }
-    toastSeqRef.current += 1;
-    setPlotToast({
-      id: toastSeqRef.current,
-      message: formatPlotToastMessage(channel, preview.status)
-    });
+    showToast(formatPlotToastMessage(channel, preview.status));
     return preview.status;
-  }, []);
+  }, [edit, setWorkspace, showToast]);
 
   const plottedKey = activePage ?
       plotChannelsInTree(activePage.root).join('\u0000') :
@@ -568,7 +555,7 @@ export function Shell() {
     setShowWorkspaceWhileDisconnected(true);
     const createdId = newInstanceId();
     setNarrowPanelId(createdId);
-    setWorkspace(w => withActiveRoot(w, root => {
+    edit(`Add ${panelById(panelId)?.title ?? 'panel'}`, w => withActiveRoot(w, root => {
       const target = (focusedPanelId && findPanel(root, focusedPanelId)) ??
           firstPanel(root);
       return target ?
@@ -582,7 +569,7 @@ export function Shell() {
     if (!preset) return;
     setShowWorkspaceWhileDisconnected(true);
     setNarrowPanelId(null);
-    setWorkspace(w => {
+    edit(`Add page ${preset.name}`, w => {
       const page = buildPresetPage(preset);
       return {...w, pages: [...w.pages, page], activePage: page.id};
     });
@@ -595,8 +582,16 @@ export function Shell() {
 
   const onConnect = () => {
     if (reviewServer) return;  // a review server has no live stream
+    const target = normalizeBridgeUrl(url);
+    if (target === null) {
+      setTransportError(
+          'Enter a bridge address, such as 10.0.0.5 or ws://robot.local:5800/telemetry.');
+      return;
+    }
     setTransportError('');
-    actions.connect(url);
+    setUrl(target);
+    setRecentUrls(recent => rememberUrl(target, recent));
+    actions.connect(target);
   };
   const onDemo = () => {
     setTransportError('');
@@ -630,23 +625,28 @@ export function Shell() {
 
   const onConfirmWorkspaceChange = () => {
     if (!pendingChange) return;
-    if (pendingChange.kind === 'reset') {
-      const fresh = defaultWorkspace();
-      setWorkspace(fresh);
-      setMaximized(null);
-      setNarrowPanelId(null);
-      setClosedPageUndo(null);
-      saveWorkspace(fresh);
-    } else {
-      setWorkspace(pendingChange.workspace);
-      setMaximized(null);
-      setNarrowPanelId(null);
-      setClosedPageUndo(null);
-      saveWorkspace(pendingChange.workspace);
-    }
+    const next = pendingChange.kind === 'reset' ? defaultWorkspace() :
+                                                  pendingChange.workspace;
+    edit(pendingChange.kind === 'reset' ? 'Reset workspace' : 'Import workspace',
+         () => next);
+    setMaximized(null);
+    setNarrowPanelId(null);
+    setClosedPageUndo(null);
     setPendingChange(null);
     setWorkspaceError('');
     setTransportError('');
+    showToast(pendingChange.kind === 'reset' ? 'Workspace reset.' : 'Workspace imported.', true);
+  };
+
+  const toggleMaximize = () => setMaximized(current => {
+    if (current !== null || !activePage) return null;
+    const focused = focusedPanelId && findPanel(activePage.root, focusedPanelId);
+    return (focused || firstPanel(activePage.root))?.instanceId ?? null;
+  });
+  const jumpToEvent = (direction: -1|1) => {
+    if (!sourceState.canSeek) return;
+    const target = adjacentEventTime(events, playback.cursor_ns, direction);
+    if (target !== null) actions.seek(target);
   };
 
   // --- command palette ------------------------------------------------------
@@ -668,7 +668,23 @@ export function Shell() {
         actions.setMode(sourceState.isPlaying ? 'PAUSED' : 'REPLAY_PLAYING');
       }
     }),
-    ...workspaceCommands(onImportClick, onExport)
+    ...viewCommands({
+      maximized: maximized !== null,
+      undoLabel: history.past.at(-1)?.label,
+      redoLabel: history.future.at(-1)?.label,
+      onMaximize: toggleMaximize,
+      onUndo: () => travel(undo),
+      onRedo: () => travel(redo),
+      onPreviousEvent: () => jumpToEvent(-1),
+      onNextEvent: () => jumpToEvent(1),
+      onShortcuts: () => setShortcutsOpen(true)
+    }),
+    ...workspaceCommands(onImportClick, onExport, {
+      onReset: onRequestReset,
+      onReview: () => setReviewOpen(true),
+      onImportLog: onImportLogClick
+    }),
+    ...channelCommands(dictionary, plottedChannels, plotChannel)
   ] :
                                              [];
 
@@ -692,12 +708,24 @@ export function Shell() {
         return;
       }
 
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
-      const target = e.target;
-      if (target instanceof HTMLElement && target.isContentEditable) return;
-      if (target instanceof Element && target.closest(
-          'button, input, textarea, select, [contenteditable="true"], [role="menu"], [role="dialog"], [role="separator"], [role="slider"]'))
+      const modalOpen =
+          paletteOpen || shortcutsOpen || reviewOpen || pendingChange !== null;
+
+      // ⌘/Ctrl+Z and ⌘/Ctrl+Shift+Z (or Ctrl+Y) undo and redo layout edits,
+      // except in a text field, whose own undo wins.
+      if ((e.metaKey || e.ctrlKey) && !e.altKey) {
+        const key = e.key.toLowerCase();
+        const step = key === 'z' ? (e.shiftKey ? redo : undo) :
+            key === 'y' && !e.shiftKey ? redo : null;
+        if (step && !modalOpen && !isTextEntry(e.target)) {
+          e.preventDefault();
+          travel(step);
+        }
         return;
+      }
+
+      if (e.altKey || targetOwnsKey(e.target, e.key)) return;
+      if (document.querySelector(KEYBOARD_CAPTURE_SELECTOR)) return;
 
       // '?' toggles the shortcuts overlay.
       if (e.key === '?') {
@@ -709,7 +737,31 @@ export function Shell() {
       }
 
       // A modal owns its own keys; the transport shortcuts below stay quiet.
-      if (paletteOpen || shortcutsOpen || reviewOpen || pendingChange) return;
+      if (modalOpen) return;
+
+      if (e.key === 'Escape' && maximized !== null) {
+        e.preventDefault();
+        setMaximized(null);
+        return;
+      }
+      if (!e.repeat && e.key.toLowerCase() === 'm' && !narrow) {
+        e.preventDefault();
+        toggleMaximize();
+        return;
+      }
+      if (!e.repeat && /^[1-9]$/.test(e.key)) {
+        const page = workspace.pages[Number(e.key) - 1];
+        if (page) {
+          e.preventDefault();
+          setActivePage(page.id);
+        }
+        return;
+      }
+      if (e.key === '[' || e.key === ']') {
+        e.preventDefault();
+        jumpToEvent(e.key === '[' ? -1 : 1);
+        return;
+      }
 
       if (dispatchTransportShortcut(
               e.key, sourceState, playback.bounds, stepNs, actions, e.repeat)) {
@@ -718,7 +770,14 @@ export function Shell() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [actions, playback.bounds, sourceState, stepNs, paletteOpen, shortcutsOpen, reviewOpen, pendingChange]);
+    // No dependency list: the handler reads most of the shell's state, and
+    // re-adding one listener per render is cheaper than a stale one.
+  });
+
+  // Tells Studio tabs apart when several robots or recordings are open.
+  useEffect(() => {
+    document.title = `${sourceState.sourceLabel} · talOS Studio`;
+  }, [sourceState.sourceLabel]);
 
   const showChooser = shouldShowSourceChooser(sourceState, showWorkspaceWhileDisconnected);
 
@@ -728,15 +787,24 @@ export function Shell() {
               onImportClick={onImportClick} onExport={onExport}
               onReset={onRequestReset} onReview={() => setReviewOpen(true)}
               onImportLogClick={onImportLogClick}
+              onPalette={() => setPaletteOpen(true)}
+              onShortcuts={() => setShortcutsOpen(true)}
+              onUndo={history.past.length ? () => travel(undo) : undefined}
+              onRedo={history.future.length ? () => travel(redo) : undefined}
+              urlListId={BRIDGE_URL_LIST_ID}
               onShowSources={sourceState.isDisconnected && !sourceState.hasData ?
                   () => setShowWorkspaceWhileDisconnected(false) : undefined}
               review={reviewServer !== null} narrow={narrow}/>
+      <datalist id={BRIDGE_URL_LIST_ID}>
+        {[...new Set([...recentUrls, defaultUrl()])].map(u => <option key={u} value={u}/>)}
+      </datalist>
       <StatusStrip/>
       <PageTabs pages={workspace.pages} activePageId={workspace.activePage}
                 renamingId={renamingPage} narrow={narrow}
                 onSelect={setActivePage}
                 onStartRename={setRenamingPage} onRename={renamePage}
-                onClose={closePage} onAdd={addPage} onReset={resetPage}/>
+                onClose={closePage} onAdd={addPage} onReset={resetPage}
+                onAddPreset={openPresetPage} onDuplicate={duplicate} onMove={move}/>
       {workspaceError && <div className="workspace-error-banner" role="alert"
                               data-testid="workspace-error">
         <span>{workspaceError}</span>
@@ -824,12 +892,15 @@ export function Shell() {
                 aria-label="Dismiss undo notification"
                 onClick={() => setClosedPageUndo(null)}>×</button>
       </div>}
-      {plotToast && !closedPageUndo && <div className="shell-toast" role="status"
-                         aria-live="polite" data-testid="plot-toast">
-        <span>{plotToast.message}</span>
+      {toast && !closedPageUndo && <div
+          className={'shell-toast' + (toast.undoable ? ' shell-undo-toast' : '')}
+          role="status" aria-live="polite" data-testid="shell-toast">
+        <span>{toast.message}</span>
+        {toast.undoable && <button type="button" className="primary shell-toast-action"
+                                   onClick={() => travel(undo)}>Undo</button>}
         <button type="button" className="shell-toast-dismiss"
                 aria-label="Dismiss notification"
-                onClick={() => setPlotToast(null)}>×</button>
+                onClick={() => setToast(null)}>×</button>
       </div>}
     </div>
   </PanelNavigationProvider>;
