@@ -1,0 +1,28 @@
+[subsystem]
+name = "shooter_intake"
+period_us = 10000
+flywheel_tolerance_rps = 3.0
+
+[motors.roller]
+type = "TalonFX"
+bus = "test"
+can_id = 9
+max_velocity_rps = 100.0
+
+[motors.feeder]
+type = "TalonFX"
+bus = "test"
+can_id = 10
+max_velocity_rps = 100.0
+
+[motors.flywheel]
+type = "TalonFX"
+bus = "test"
+can_id = 11
+max_velocity_rps = 100.0
+
+[digital_inputs.intake_beam]
+dio = 0
+
+[digital_inputs.beam_break]
+dio = 1

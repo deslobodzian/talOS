@@ -1,0 +1,170 @@
+# Four-module swerve drivetrain matching mujoco/robot_params.toml.
+[subsystem]
+name = "drivetrain"
+node = "//examples/mujoco_auto/main_processor/drivetrain:node"
+period_us = 5000
+max_steer_radps = 24.0
+# Initial Blue-origin start pose for wheel-odometry + IMU yaw seeding.
+initial_x_m = 3.4
+initial_y_m = 5.3
+initial_yaw_rad = 2.705
+alliance_flip = "rotate"
+seed_alliance_flip = true
+
+[motors.front_left_drive]
+type = "TalonFX"
+motor_type = "kraken_x60"
+bus = "rio"
+can_id = 1
+brake = true
+supply_limit_a = 45.0
+stator_limit_a = 80.0
+max_voltage = 12.0
+sensor_to_mechanism_ratio = 6.75
+max_velocity_rps = 14.5
+slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
+
+[motors.front_left_steer]
+type = "TalonFX"
+motor_type = "kraken_x60"
+bus = "rio"
+can_id = 2
+brake = true
+feedback = "RemoteCANcoder"
+feedback_sensor = "front_left_encoder"
+continuous_wrap = true
+position_frame = "absolute"
+rotor_to_sensor_ratio = 12.8
+sensor_to_mechanism_ratio = 1.0
+supply_limit_a = 40.0
+stator_limit_a = 80.0
+max_voltage = 12.0
+max_velocity_rps = 100.0
+slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
+
+[sensors.front_left_encoder]
+type = "CANcoder"
+bus = "rio"
+can_id = 21
+
+[motors.front_right_drive]
+type = "TalonFX"
+motor_type = "kraken_x60"
+bus = "rio"
+can_id = 3
+brake = true
+supply_limit_a = 45.0
+stator_limit_a = 80.0
+max_voltage = 12.0
+sensor_to_mechanism_ratio = 6.75
+max_velocity_rps = 14.5
+slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
+
+[motors.front_right_steer]
+type = "TalonFX"
+motor_type = "kraken_x60"
+bus = "rio"
+can_id = 4
+brake = true
+feedback = "RemoteCANcoder"
+feedback_sensor = "front_right_encoder"
+continuous_wrap = true
+position_frame = "absolute"
+rotor_to_sensor_ratio = 12.8
+sensor_to_mechanism_ratio = 1.0
+supply_limit_a = 40.0
+stator_limit_a = 80.0
+max_voltage = 12.0
+max_velocity_rps = 100.0
+slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
+
+[sensors.front_right_encoder]
+type = "CANcoder"
+bus = "rio"
+can_id = 22
+
+[motors.back_left_drive]
+type = "TalonFX"
+motor_type = "kraken_x60"
+bus = "rio"
+can_id = 5
+brake = true
+supply_limit_a = 45.0
+stator_limit_a = 80.0
+max_voltage = 12.0
+sensor_to_mechanism_ratio = 6.75
+max_velocity_rps = 14.5
+slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
+
+[motors.back_left_steer]
+type = "TalonFX"
+motor_type = "kraken_x60"
+bus = "rio"
+can_id = 6
+brake = true
+feedback = "RemoteCANcoder"
+feedback_sensor = "back_left_encoder"
+continuous_wrap = true
+position_frame = "absolute"
+rotor_to_sensor_ratio = 12.8
+sensor_to_mechanism_ratio = 1.0
+supply_limit_a = 40.0
+stator_limit_a = 80.0
+max_voltage = 12.0
+max_velocity_rps = 100.0
+slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
+
+[sensors.back_left_encoder]
+type = "CANcoder"
+bus = "rio"
+can_id = 23
+
+[motors.back_right_drive]
+type = "TalonFX"
+motor_type = "kraken_x60"
+bus = "rio"
+can_id = 7
+brake = true
+supply_limit_a = 45.0
+stator_limit_a = 80.0
+max_voltage = 12.0
+sensor_to_mechanism_ratio = 6.75
+max_velocity_rps = 14.5
+slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
+
+[motors.back_right_steer]
+type = "TalonFX"
+motor_type = "kraken_x60"
+bus = "rio"
+can_id = 8
+brake = true
+feedback = "RemoteCANcoder"
+feedback_sensor = "back_right_encoder"
+continuous_wrap = true
+position_frame = "absolute"
+rotor_to_sensor_ratio = 12.8
+sensor_to_mechanism_ratio = 1.0
+supply_limit_a = 40.0
+stator_limit_a = 80.0
+max_voltage = 12.0
+max_velocity_rps = 100.0
+slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
+
+[sensors.back_right_encoder]
+type = "CANcoder"
+bus = "rio"
+can_id = 24
+
+[sensors.drivetrain_imu]
+type = "Pigeon2"
+bus = "rio"
+can_id = 30
+
+[geometry]
+wheel_radius_m = 0.0508
+modules = [
+  { name = "front_left", x_m = 0.30, y_m = 0.30, drive = "front_left_drive", steer = "front_left_steer", encoder = "front_left_encoder" },
+  { name = "front_right", x_m = 0.30, y_m = -0.30, drive = "front_right_drive", steer = "front_right_steer", encoder = "front_right_encoder" },
+  { name = "back_left", x_m = -0.30, y_m = 0.30, drive = "back_left_drive", steer = "back_left_steer", encoder = "back_left_encoder" },
+  { name = "back_right", x_m = -0.30, y_m = -0.30, drive = "back_right_drive", steer = "back_right_steer", encoder = "back_right_encoder" },
+]

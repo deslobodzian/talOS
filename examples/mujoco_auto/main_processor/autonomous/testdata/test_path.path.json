@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "name": "test_path",
+  "sample_spacing_m": 0.05,
+  "default_corridor_m": 0.25,
+  "default_max_speed_mps": 2.4,
+  "default_max_accel_mps2": 3.0,
+  "waypoints": [
+    {
+      "x_m": 3.4,
+      "y_m": 5.3,
+      "yaw_rad": 2.705,
+      "stop": true
+    },
+    {
+      "x_m": 2.4,
+      "y_m": 5.3,
+      "yaw_rad": 2.705,
+      "stop": true,
+      "stop_dwell_s": 0.04
+    }
+  ],
+  "zones": [],
+  "obstacles": [],
+  "events": [
+    {
+      "name": "spin_up_marker",
+      "s_m": 0.25,
+      "action": "spin_flywheel"
+    }
+  ]
+}

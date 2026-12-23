@@ -1,0 +1,50 @@
+# Autonomous coordinator configuration for mujoco_auto.
+# Studio Auto edits [trajectories] and [subsystem.routine.*] sections in place.
+[subsystem]
+name = "autonomous"
+node = "//examples/mujoco_auto/main_processor/autonomous:node"
+period_us = 20000
+autonomous_period_us = 20000000
+drive_timeout_s = 12.0
+position_tolerance_m = 0.12
+yaw_tolerance_rad = 0.08
+max_linear_mps = 3.0
+max_angular_radps = 3.5
+max_linear_accel_mps2 = 3.5
+max_angular_accel_radps2 = 6.0
+xy_feedback_per_m_mps = 2.5
+yaw_feedback_per_rad_radps = 2.0
+# Mechanism setpoints used by registered C++ autonomous actions.
+flywheel_shoot_rps = 42.0
+feeder_feed_rps = 30.0
+intake_roller_rps = 20.0
+intake_hold_rps = 8.0
+feed_duration_s = 3.5
+routines = ["baseline_score"]
+default_routine = "baseline_score"
+
+[trajectories]
+baseline_score = "../trajectories/baseline_score.path.json"
+choreo_approach = "../trajectories/choreo_approach.traj"
+
+[subsystem.pose.score_pose]
+x_m = 1.907
+y_m = 5.302
+yaw_rad = 2.705
+
+[subsystem.pose.stage_pose]
+x_m = 2.400
+y_m = 5.300
+yaw_rad = 2.705
+
+[subsystem.routine.baseline_score]
+start_x_m = 3.400
+start_y_m = 5.300
+start_yaw_rad = 2.7050
+steps = [
+  "parallel mpcc baseline_score & start hold_intake",
+  "wait 0.4",
+  "deadline do feed_shots timeout 6.0 & do intake_on timeout 6.0",
+  "stop flywheel",
+  "stop intake",
+]

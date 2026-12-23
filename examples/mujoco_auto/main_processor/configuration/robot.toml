@@ -1,0 +1,57 @@
+# mujoco_auto: full swerve + shooter/intake + autonomous example verified
+# end-to-end against Studio Auto Builder and the arena MuJoCo physics gateway.
+# Regenerate robot_manifest.bzl after editing [[subsystems]]:
+#   bazel run //tools:sync_manifest -- examples/mujoco_auto/main_processor/configuration/robot.toml
+[robot]
+name = "mujoco_auto"
+period_us = 5000
+command_timeout_us = 100000
+status_hz = 200.0
+commissioned = false
+controller_address = "127.0.0.1"
+controller_port = 5802
+local_port = 5803
+
+[robot.targets]
+teleop = []
+autonomous = ["auto"]
+test = []
+
+# Test arena floor dimensions (16.0 x 8.0 m), matching mujoco/field.xml.
+[field]
+length_m = 16.0
+width_m = 8.0
+
+# Swerve chassis and battery parameters matching mujoco/robot_params.toml for
+# Studio Auto dynamics evaluation and AutoCoordinator MPCC feasibility limits.
+# MuJoCo's freejoint model owns simulated chassis rigid-body physics.
+[simulation.chassis]
+mass_kg = 60.0
+moment_of_inertia_kg_m2 = 6.4
+traction_coefficient = 1.1
+cg_height_m = 0.17
+
+[simulation.battery]
+nominal_voltage_v = 12.6
+internal_resistance_ohm = 0.018
+base_current_a = 4.0
+brownout_voltage_v = 6.75
+
+[studio]
+topic = "/talos/telemetry"
+
+[[subsystems]]
+name = "drivetrain"
+path = "subsystems/drivetrain.toml"
+
+[[subsystems]]
+name = "shooter_intake"
+path = "subsystems/shooter_intake.toml"
+
+[[subsystems]]
+name = "autonomous"
+path = "subsystems/autonomous.toml"
+
+[[subsystems]]
+name = "telemetry"
+path = "subsystems/telemetry.toml"

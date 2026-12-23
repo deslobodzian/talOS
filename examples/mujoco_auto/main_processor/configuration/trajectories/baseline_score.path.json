@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "name": "baseline_score",
+  "sample_spacing_m": 0.05,
+  "default_corridor_m": 0.25,
+  "default_max_speed_mps": 2.4,
+  "default_max_accel_mps2": 3.0,
+  "waypoints": [
+    {
+      "x_m": 3.4,
+      "y_m": 5.3,
+      "yaw_rad": 2.705,
+      "stop": true
+    },
+    {
+      "x_m": 2.65,
+      "y_m": 5.45,
+      "yaw_rad": 2.705
+    },
+    {
+      "x_m": 1.907,
+      "y_m": 5.302,
+      "yaw_rad": 2.705,
+      "stop": true,
+      "stop_dwell_s": 0.25
+    }
+  ],
+  "zones": [
+    {
+      "name": "approach_slow_zone",
+      "s_start_m": 0.5,
+      "s_end_m": 1.2,
+      "max_linear_mps": 1.1
+    }
+  ],
+  "obstacles": [],
+  "events": [
+    {
+      "name": "spin_up_marker",
+      "s_m": 0.4,
+      "action": "spin_flywheel"
+    }
+  ]
+}

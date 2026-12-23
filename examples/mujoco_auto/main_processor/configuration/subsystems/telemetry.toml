@@ -1,0 +1,8 @@
+# Framework telemetry node: records subsystem state/status topics and
+# simulator ground truth (/sim/state/match, /sim/state/chassis) into the
+# session log.
+[subsystem]
+name = "telemetry"
+node = "//talOS/telemetry:node"
+critical = false
+period_us = 10000

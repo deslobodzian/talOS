@@ -1,0 +1,17 @@
+[robot]
+name = "mujoco_auto_drivetrain_test"
+commissioned = false
+period_us = 5000
+command_timeout_us = 100000
+
+[robot.targets]
+teleop = ["teleop"]
+autonomous = ["auto"]
+
+[field]
+length_m = 16.0
+width_m = 8.0
+
+[[subsystems]]
+name = "drivetrain"
+path = "drivetrain.toml"

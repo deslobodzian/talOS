@@ -1,0 +1,68 @@
+# Simulation-only overlay: swerve_robot on the 16 x 8 m test arena under the
+# arena MuJoCo gateway. robot.toml never reads this file.
+include = "robot.toml"
+
+[robot]
+simulation_only = true
+sim_gateway = "//talOS/simulation/mujoco/arena:sim_gateway"
+
+# Default Blue start pose clear of the arena bin and staged pieces, aligned to
+# approach the blue shooting pose at (1.907, 5.302, 2.705).
+[simulation.start_pose]
+x_m = 3.4
+y_m = 5.3
+yaw_rad = 2.705
+
+[simulation.mujoco]
+robot_model = "mujoco/robot.xml"
+field_model = "mujoco/field.xml"
+seed = 1
+sleeping = true
+
+# Use the MuJoCo gateway's modeled Pigeon2 gyro rather than open-loop heading
+# integration.
+[subsystems.drivetrain]
+integrate_heading = false
+
+# Simulation-only PID/FF slot0 gains for Kraken X60 drive (6.75:1) and steer
+# (12.8:1) motors in MuJoCo.
+[subsystems.drivetrain.motors.front_left_drive]
+slot0 = { p = 1.5, i = 0.0, d = 0.0, s = 0.0, v = 0.805, a = 0.0, g = 0.0 }
+
+[subsystems.drivetrain.motors.front_left_steer]
+slot0 = { p = 30.0, i = 0.0, d = 1.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
+
+[subsystems.drivetrain.motors.front_right_drive]
+slot0 = { p = 1.5, i = 0.0, d = 0.0, s = 0.0, v = 0.805, a = 0.0, g = 0.0 }
+
+[subsystems.drivetrain.motors.front_right_steer]
+slot0 = { p = 30.0, i = 0.0, d = 1.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
+
+[subsystems.drivetrain.motors.back_left_drive]
+slot0 = { p = 1.5, i = 0.0, d = 0.0, s = 0.0, v = 0.805, a = 0.0, g = 0.0 }
+
+[subsystems.drivetrain.motors.back_left_steer]
+slot0 = { p = 30.0, i = 0.0, d = 1.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
+
+[subsystems.drivetrain.motors.back_right_drive]
+slot0 = { p = 1.5, i = 0.0, d = 0.0, s = 0.0, v = 0.805, a = 0.0, g = 0.0 }
+
+[subsystems.drivetrain.motors.back_right_steer]
+slot0 = { p = 30.0, i = 0.0, d = 1.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
+
+# Simulation-only velocity-loop gains and MuJoCo beam-break sensor bindings
+# matching mujoco/robot.xml.
+[subsystems.shooter_intake.motors.roller]
+slot0 = { p = 0.5, i = 0.0, d = 0.0, s = 0.0, v = 0.12, a = 0.0, g = 0.0 }
+
+[subsystems.shooter_intake.motors.feeder]
+slot0 = { p = 0.5, i = 0.0, d = 0.0, s = 0.0, v = 0.12, a = 0.0, g = 0.0 }
+
+[subsystems.shooter_intake.motors.flywheel]
+slot0 = { p = 1.0, i = 0.0, d = 0.0, s = 0.0, v = 0.12, a = 0.0, g = 0.0 }
+
+[subsystems.shooter_intake.digital_inputs.intake_beam]
+sim_sensor = "intake_beam"
+
+[subsystems.shooter_intake.digital_inputs.beam_break]
+sim_sensor = "beam_break"

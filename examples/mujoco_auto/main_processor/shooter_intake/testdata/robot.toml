@@ -1,0 +1,13 @@
+[robot]
+name = "mujoco_auto_shooter_intake_test"
+commissioned = false
+period_us = 10000
+command_timeout_us = 100000
+
+[robot.targets]
+teleop = ["teleop"]
+autonomous = ["auto"]
+
+[[subsystems]]
+name = "shooter_intake"
+path = "shooter_intake.toml"

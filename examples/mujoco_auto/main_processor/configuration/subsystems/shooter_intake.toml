@@ -1,0 +1,56 @@
+# Combined intake roller, hopper feeder, and flywheel shooter subsystem
+# matching mujoco/robot_params.toml motor and beam-break names.
+[subsystem]
+name = "shooter_intake"
+node = "//examples/mujoco_auto/main_processor/shooter_intake:node"
+period_us = 10000
+flywheel_tolerance_rps = 3.0
+
+[motors.roller]
+type = "TalonFX"
+motor_type = "kraken_x60"
+bus = "rio"
+can_id = 9
+inverted = false
+brake = true
+supply_limit_a = 40.0
+stator_limit_a = 80.0
+max_voltage = 12.0
+sensor_to_mechanism_ratio = 1.0
+max_velocity_rps = 100.0
+slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
+
+[motors.feeder]
+type = "TalonFX"
+motor_type = "kraken_x60"
+bus = "rio"
+can_id = 10
+inverted = false
+brake = true
+supply_limit_a = 40.0
+stator_limit_a = 80.0
+max_voltage = 12.0
+sensor_to_mechanism_ratio = 1.0
+max_velocity_rps = 100.0
+slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
+
+[motors.flywheel]
+type = "TalonFX"
+motor_type = "kraken_x60"
+bus = "rio"
+can_id = 11
+inverted = false
+brake = false
+supply_limit_a = 40.0
+stator_limit_a = 80.0
+max_voltage = 12.0
+sensor_to_mechanism_ratio = 1.0
+max_velocity_rps = 100.0
+slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
+
+# Beam breaks read false when blocked by a game piece (sim_closed_reads = false).
+[digital_inputs.intake_beam]
+dio = 0
+
+[digital_inputs.beam_break]
+dio = 1

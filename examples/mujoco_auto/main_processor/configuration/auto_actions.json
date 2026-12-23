@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "actions": [
+    {
+      "default_timeout_s": 6.0,
+      "kind": "cpp",
+      "name": "feed_shots",
+      "requirements": [
+        "feeder"
+      ],
+      "subsystem": "feeder",
+      "summary": "Feed preloaded game pieces from the hopper into the spinning flywheel"
+    },
+    {
+      "default_timeout_s": 0.0,
+      "kind": "cpp",
+      "name": "hold_intake",
+      "requirements": [
+        "intake"
+      ],
+      "subsystem": "intake",
+      "summary": "Run the intake roller gently to retain game pieces in the hopper"
+    },
+    {
+      "default_timeout_s": 6.0,
+      "kind": "cpp",
+      "name": "intake_on",
+      "requirements": [
+        "intake"
+      ],
+      "subsystem": "intake",
+      "summary": "Run the intake roller at full ingest velocity"
+    },
+    {
+      "default_timeout_s": 0.0,
+      "kind": "cpp",
+      "name": "spin_flywheel",
+      "requirements": [
+        "flywheel"
+      ],
+      "subsystem": "flywheel",
+      "summary": "Spin the flywheel to shooting speed until stopped"
+    },
+    {
+      "default_timeout_s": 4.0,
+      "kind": "cpp",
+      "name": "spin_wait",
+      "requirements": [
+        "flywheel"
+      ],
+      "subsystem": "flywheel",
+      "summary": "Spin the flywheel and wait until measured speed reaches target"
+    }
+  ]
+}

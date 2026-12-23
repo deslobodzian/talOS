@@ -1,0 +1,16 @@
+[robot]
+name = "mujoco_auto_autonomous_test"
+commissioned = false
+period_us = 20000
+command_timeout_us = 100000
+
+[robot.targets]
+autonomous = ["auto"]
+
+[field]
+length_m = 16.0
+width_m = 8.0
+
+[[subsystems]]
+name = "autonomous"
+path = "autonomous.toml"

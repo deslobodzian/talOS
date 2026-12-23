@@ -1,0 +1,22 @@
+namespace shooter_intake;
+
+// Mechanism velocity demands written on /shooter_intake/target/<source>.
+// A zero demand leaves that motor neutral; any non-finite field fails closed
+// across all three motors.
+struct ShooterIntakeTarget {
+  roller_rps:double;
+  feeder_rps:double;
+  flywheel_rps:double;
+}
+
+// Published every tick on /shooter_intake/state.
+struct ShooterIntakeState {
+  enabled:bool;
+  connected:bool;
+  roller_rps:double;
+  feeder_rps:double;
+  flywheel_rps:double;
+  flywheel_at_speed:bool;
+  intake_beam_closed:bool;
+  beam_break_closed:bool;
+}
