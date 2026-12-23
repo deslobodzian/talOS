@@ -5,7 +5,7 @@ import {useMemo, useState} from 'react';
 
 import {useSystem} from '../../data/hooks';
 import {liveNodeCount} from '../../data/freshness';
-import {graphVersionMismatch} from '../../system';
+import {graphVersionMismatch, topicHealthOf} from '../../system';
 import {EmptyState} from '../../ui/primitives';
 import {GraphFreshnessNotice} from '../../ui/FreshnessNotice';
 import type {PanelDefinition} from '../types';
@@ -38,11 +38,18 @@ function SystemPanel() {
   const nodes = useMemo(() => {
     if (!graph) return [];
     const needle = filter.trim().toLowerCase();
-    return graph.nodes.filter(
+    // Stopped nodes first: they are what someone opens this page for.
+    return [...graph.nodes].sort((a, b) => Number(a.alive) - Number(b.alive)).filter(
         node => !needle || node.name.toLowerCase().includes(needle) ||
             node.target.toLowerCase().includes(needle) ||
             node.sources.some(s => s.name.toLowerCase().includes(needle)));
   }, [graph, filter]);
+
+  const troubled = useMemo(() => {
+    if (!graph) return 0;
+    const health = topicHealthOf(graph);
+    return graph.topics.filter(t => ['orphaned', 'lossy'].includes(health(t))).length;
+  }, [graph]);
 
   if (!graph) return <div className="system"><NoSystem error={system.error}/></div>;
 
@@ -61,8 +68,6 @@ function SystemPanel() {
         </span>
         {system.declared &&
          <span>{system.declared.nodes.length} declared</span>}
-        <span>{graph.topics.length} topics</span>
-        <span>slots {graph.nodes.length}/{graph.registry.node_capacity}</span>
         {!graph.registry.available &&
          <span className="text-warn">registry unavailable — no node has started</span>}
         {system.error && <span className="text-warn">{system.error}</span>}
@@ -77,7 +82,7 @@ function SystemPanel() {
 
     <section className="panel nodes">
       <div className="panel-heading">
-        <h2>Nodes</h2><span>{nodes.length} SHOWN</span>
+        <h2>Nodes</h2>
       </div>
       <div className="node-grid">
         {nodes.map(node => <NodeCard key={`${node.name}:${node.generation}`}
@@ -93,20 +98,18 @@ function SystemPanel() {
     <section className="panel wiring-panel">
       <div className="panel-heading">
         <h2>Wiring{selected && <span className="handle"> · {selected.name}</span>}</h2>
-        <span>PUBLISHERS AND SUBSCRIBERS</span>
       </div>
       {selected ? <Wiring graph={graph} node={selected} stale={system.stale}
                           rates={system.rates}/> :
                   <EmptyState>Select a node.</EmptyState>}
     </section>
 
-    <section className="panel topics">
-      <div className="panel-heading">
-        <h2>Topics</h2><span>EVERY END, EVERY NODE</span>
-      </div>
+    <details className="panel topics" open={filter.trim() !== '' || undefined}>
+      <summary>All {graph.topics.length} topics{troubled > 0 &&
+          <span className="text-warn"> · {troubled} with a problem</span>}</summary>
       <TopicTable graph={graph} rates={system.rates} filter={filter}
                   onPickNode={setPicked}/>
-    </section>
+    </details>
   </div>;
 }
 

@@ -62,8 +62,11 @@
   --accent-soft: #4ae0cb;
   --accent-ink: #082a26;
 
+  /* Measured data in charts: neither a control (accent) nor a verdict (ok) */
+  --data: #8cb8f5;
+
   /* Base status */
-  --ok: #6fd8c9;
+  --ok: #7ad493;
   --warn: #ff9db0;
   --error: #ff778b;
   --info: #9dc2f5;

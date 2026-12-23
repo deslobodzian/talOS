@@ -12,6 +12,10 @@ import {liveNodeCount} from './freshness';
 // panel's Link card: flags sustained link lag approaching command_timeout_us.
 export const LINK_AGE_WARN_US = 200_000;
 
+// Below this the battery reads as a warning: a rested battery holds well above
+// it, and a loaded one below it is near where the robot starts to sag.
+export const BATTERY_WARN_V = 11.5;
+
 // Hardware link-jitter warning threshold (20 ms) used by the Hardware panel's
 // State age stat: flags per-tick RoboRIO state lag well below LINK_AGE_WARN_US.
 export const HARDWARE_STATE_AGE_WARN_US = 20_000;
@@ -191,12 +195,12 @@ export function robotStatus(snapshot: Snapshot|null, system: SystemState): Robot
   const estimators = discoverEstimators(snapshotChannels(snapshot));
   let estimator: RobotStatus['estimator'] = null;
   if (estimators.length) {
-    const owner = estimators[0].name;
+    const {state} = estimators[0];
     estimator = {
-      valid: flag(`${owner}/state/valid`),
-      accepted: num(`${owner}/state/observation_accepted_count`),
-      rejected: num(`${owner}/state/observation_rejected_count`),
-      channel: `${owner}/state/valid`
+      valid: flag(`${state}/valid`),
+      accepted: num(`${state}/observation_accepted_count`),
+      rejected: num(`${state}/observation_rejected_count`),
+      channel: `${state}/valid`
     };
   }
 

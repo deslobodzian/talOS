@@ -27,6 +27,6 @@ export function Stat({label, children, tone}: {
   </div>;
 }
 
-export function StatList({children}: {children: ReactNode}) {
-  return <dl className="stat-list">{children}</dl>;
+export function StatList({className, children}: {className?: string; children: ReactNode}) {
+  return <dl className={'stat-list' + (className ? ' ' + className : '')}>{children}</dl>;
 }

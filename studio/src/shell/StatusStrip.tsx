@@ -16,7 +16,7 @@ import {
   useSourceState
 } from '../data/hooks';
 import {AlertLevel} from '../data/alerts';
-import {LINK_AGE_WARN_US} from '../data/robot';
+import {BATTERY_WARN_V, LINK_AGE_WARN_US} from '../data/robot';
 import {formatFreshnessAge, FreshnessNotice} from '../ui/FreshnessNotice';
 import {duration, number} from '../ui/formatters';
 import {MODE_LABEL} from '../panels/robot';
@@ -76,6 +76,8 @@ export function StatusStrip() {
   if (!sourceState.hasData && dictionary.length === 0 && nodes === null) {
     const waitingText =
         sourceState.kind === 'error' ? `${playback.status} · Reconnect to restart` :
+        sourceState.isUnanswered ?
+            'No answer from the bridge yet — retrying' :
         sourceState.kind === 'connecting' ? 'Connecting — waiting for telemetry' :
         sourceState.kind === 'live' ? 'Connected — waiting for first telemetry frame' :
         sourceState.kind === 'demo' ? 'Starting simulated demo — waiting for data' :
@@ -105,7 +107,8 @@ export function StatusStrip() {
   let alertsTone: string|undefined;
   let alertsValue: ReactNode = '—';
   if (alertSummary.active.length > 0) {
-    alertsTone = hasErrorAlert || hasHwFault ? 'error' : 'warn';
+    alertsTone = hasErrorAlert || hasHwFault ? 'error' :
+        alertSummary.active.some(a => a.level === AlertLevel.Warning) ? 'warn' : undefined;
     const baseLabel = `${alertSummary.active.length} active`;
     const label = hasHwFault ? `${baseLabel} · HW fault` : baseLabel;
     alertsValue = alertSummary.availability === 'stale' ?
@@ -143,7 +146,7 @@ export function StatusStrip() {
           unknown={ds.enabled === null}
           value={ds.enabled === null ? '—' : ds.enabled ? 'yes' : 'no'}/>
     <Item label="Battery" extraClass="item-battery" channel="hw/status/battery_v"
-          tone={batteryV !== null && batteryV < 11.5 ? 'warn' : undefined}
+          tone={batteryV !== null && batteryV < BATTERY_WARN_V ? 'warn' : undefined}
           unknown={batteryV === null}
           value={batteryV === null ? '—' : number(batteryV, 1) + ' V'}/>
     <Item label="Link age" extraClass="item-link-age" channel="hw/status/state_age_us"

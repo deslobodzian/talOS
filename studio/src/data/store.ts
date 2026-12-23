@@ -519,11 +519,13 @@ export class TelemetryStore {
       dictionary: {infos: Map<string, ChannelInfo>}, name: string,
       frame: Snapshot) {
     const alert = frame.alerts?.[name];
+    const kind = frame.kinds?.[name];
     const info: ChannelInfo = {
       name,
       unit: frame.units[name] ?? '',
       labels: frame.labels[name] ?? [],
       ...(alert ? {alert} : {}),
+      ...(kind !== undefined ? {kind} : {}),
     };
     dictionary.infos.set(name, info);
     this.channelReferences.set(name, (this.channelReferences.get(name) ?? 0) + 1);

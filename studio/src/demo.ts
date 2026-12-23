@@ -62,6 +62,47 @@ const DEMO_CHANNELS: ChannelSpec[] = [
   {name: 'hw/status/timed_out_mask', unit: '', kind: ChannelKind.UInt},
   {name: 'hw/state/driver_station/alliance', unit: '', kind: ChannelKind.UInt,
    labels: ['none', 'red', 'blue']},
+  // A four-module drivetrain following the demo's path, for the Swerve panel.
+  {name: 'drivetrain/state/modules_valid', unit: '', kind: ChannelKind.Bool},
+  {name: 'drivetrain/state/yaw_valid', unit: '', kind: ChannelKind.Bool},
+  {name: 'drivetrain/state/vx_mps', unit: 'm/s'},
+  {name: 'drivetrain/state/vy_mps', unit: 'm/s'},
+  {name: 'drivetrain/state/omega_radps', unit: 'rad/s'},
+  {name: 'drivetrain/state/yaw_rad', unit: 'rad'},
+  ...[0, 1, 2, 3].flatMap((i): ChannelSpec[] => [
+    {name: `drivetrain/state/module${i}/distance_m`, unit: 'm'},
+    {name: `drivetrain/state/module${i}/angle_rad`, unit: 'rad'}
+  ]),
+  // An arm chasing a target, a pose estimator and two cameras, so Mechanisms
+  // and Vision have something to show without a robot.
+  {name: 'arm/state/enabled', unit: '', kind: ChannelKind.Bool},
+  {name: 'arm/state/position_rot', unit: 'rot'},
+  {name: 'arm/state/target_position_rot', unit: 'rot'},
+  {name: 'arm/state/stator_current_a', unit: 'A'},
+  {name: 'arm/state/at_target', unit: '', kind: ChannelKind.Bool},
+  {name: 'pose_estimator/state/pose/x_m', unit: 'm'},
+  {name: 'pose_estimator/state/pose/y_m', unit: 'm'},
+  {name: 'pose_estimator/state/pose/yaw_rad', unit: 'rad'},
+  {name: 'pose_estimator/state/valid', unit: '', kind: ChannelKind.Bool},
+  {name: 'pose_estimator/state/observation_accepted_count', unit: '',
+   kind: ChannelKind.UInt},
+  {name: 'pose_estimator/state/observation_rejected_count', unit: '',
+   kind: ChannelKind.UInt},
+  ...['front_camera', 'back_camera'].flatMap((camera): ChannelSpec[] => [
+    {name: `${camera}/state/sample_time_ns`, unit: 'ns', kind: ChannelKind.UInt},
+    {name: `${camera}/state/valid`, unit: '', kind: ChannelKind.Bool},
+    {name: `${camera}/state/tag_count`, unit: '', kind: ChannelKind.UInt},
+    {name: `${camera}/state/pose/x_m`, unit: 'm'},
+    {name: `${camera}/state/pose/y_m`, unit: 'm'},
+    {name: `${camera}/state/pose/yaw_rad`, unit: 'rad'},
+    {name: `${camera}/state/x_std_m`, unit: 'm'},
+    {name: `${camera}/state/y_std_m`, unit: 'm'},
+    {name: `${camera}/state/yaw_std_rad`, unit: 'rad'},
+    {name: `${camera}/status/healthy`, unit: '', kind: ChannelKind.Bool},
+    {name: `${camera}/status/frame_period_us`, unit: 'us'},
+    {name: `${camera}/status/last_latency_us`, unit: 'us'},
+    {name: `${camera}/status/frames_dropped_count`, unit: '', kind: ChannelKind.UInt}
+  ]),
 ];
 
 // One demo match every 60 s at 50 Hz: 5 s disabled, 15 s autonomous, 1 s
@@ -88,9 +129,12 @@ function demoMatch(sequence: bigint): bigint[] {
 
 // The first of the power and link channels in DEMO_CHANNELS.
 const DEMO_HARDWARE_FIRST_CHANNEL = 22;
+const DEMO_DRIVETRAIN_FIRST_CHANNEL = 31;
+const DEMO_ARM_FIRST_CHANNEL = 45;
 export const DEMO_CHANNEL_COUNT = DEMO_CHANNELS.length;
 
 const DEMO_TICK_S = 0.02;
+const DEMO_TICK_NS = 20000000n;
 const DEMO_BATTERY_REST_V = 12.6;
 const DEMO_BATTERY_DRIVING_SAG_V = 0.9;
 const DEMO_BATTERY_RIPPLE_V = 0.25;
@@ -119,13 +163,116 @@ function demoHardware(sequence: bigint): bigint[] {
   ];
 }
 
+// The demo drives an ellipse, one lap per turn of the phase, yawing with it.
+const DEMO_LAP_RADPS = 0.35;
+const DEMO_PATH_X_M = 5, DEMO_PATH_Y_M = 2.5;
+const DEMO_MODULES_M = [[0.3, 0.3], [0.3, -0.3], [-0.3, 0.3], [-0.3, -0.3]];
+
+// Robot-relative chassis velocity at a phase of the lap.
+function demoChassis(phase: number): [number, number] {
+  const fx = -DEMO_PATH_X_M * DEMO_LAP_RADPS * Math.sin(phase);
+  const fy = DEMO_PATH_Y_M * DEMO_LAP_RADPS * Math.cos(phase);
+  const yaw = phase + Math.PI / 2;
+  return [fx * Math.cos(yaw) + fy * Math.sin(yaw), -fx * Math.sin(yaw) + fy * Math.cos(yaw)];
+}
+function demoModuleVelocity(module: number, phase: number): [number, number] {
+  const [vx, vy] = demoChassis(phase);
+  const [x, y] = DEMO_MODULES_M[module];
+  return [vx - DEMO_LAP_RADPS * y, vy + DEMO_LAP_RADPS * x];
+}
+
+// Wheel travel since phase 0. A tick is built from its sequence alone, so the
+// integral over one lap is tabulated and whole laps are added.
+const DEMO_LAP_STEPS = 720;
+const DEMO_STEP_RAD = 2 * Math.PI / DEMO_LAP_STEPS;
+const demoTravel = DEMO_MODULES_M.map((_, module) => {
+  const table = [0];
+  for (let i = 0; i < DEMO_LAP_STEPS; i++)
+    table.push(table[i] + DEMO_STEP_RAD / DEMO_LAP_RADPS *
+        Math.hypot(...demoModuleVelocity(module, (i + 0.5) * DEMO_STEP_RAD)));
+  return table;
+});
+function demoDistance(module: number, phase: number): number {
+  const table = demoTravel[module];
+  const steps = phase / DEMO_STEP_RAD, laps = Math.floor(steps / DEMO_LAP_STEPS);
+  const at = steps - laps * DEMO_LAP_STEPS;
+  const i = Math.min(DEMO_LAP_STEPS - 1, Math.floor(at));
+  return laps * table[DEMO_LAP_STEPS] + table[i] + (at - i) * (table[i + 1] - table[i]);
+}
+
+function demoDrivetrain(phase: number): bigint[] {
+  const [vx, vy] = demoChassis(phase);
+  return [
+    1n, 1n,
+    ...[vx, vy, DEMO_LAP_RADPS, phase + Math.PI / 2,
+        ...DEMO_MODULES_M.flatMap((_, module) => {
+          const [mx, my] = demoModuleVelocity(module, phase);
+          return [demoDistance(module, phase), Math.atan2(my, mx)];
+        })].map(rawFromDouble)
+  ];
+}
+
+// The arm steps between two setpoints and closes the gap exponentially.
+const DEMO_ARM_STEP_TICKS = 200;
+const DEMO_ARM_LOW_ROT = 0.05, DEMO_ARM_HIGH_ROT = 0.3;
+const DEMO_ARM_TIME_CONSTANT_S = 0.5;
+const DEMO_ARM_AT_TARGET_ROT = 0.01;
+const DEMO_ARM_HOLD_A = 6, DEMO_ARM_A_PER_ROT = 180;
+function demoArm(sequence: bigint): bigint[] {
+  const step = Number(sequence / BigInt(DEMO_ARM_STEP_TICKS) % 2n);
+  const target = step ? DEMO_ARM_HIGH_ROT : DEMO_ARM_LOW_ROT;
+  const from = step ? DEMO_ARM_LOW_ROT : DEMO_ARM_HIGH_ROT;
+  const since_s = Number(sequence % BigInt(DEMO_ARM_STEP_TICKS)) * DEMO_TICK_S;
+  const gap = (from - target) * Math.exp(-since_s / DEMO_ARM_TIME_CONSTANT_S);
+  return [
+    1n, rawFromDouble(target + gap), rawFromDouble(target),
+    rawFromDouble(DEMO_ARM_HOLD_A + DEMO_ARM_A_PER_ROT * Math.abs(gap)),
+    Math.abs(gap) < DEMO_ARM_AT_TARGET_ROT ? 1n : 0n
+  ];
+}
+
+// Each camera takes a picture every second tick; the back one sees no tag for
+// part of every lap, which is normal and not a fault.
+const DEMO_CAMERA_TICKS = 2n;
+const DEMO_CAMERAS = [
+  {offset_m: 0.03, latency_us: 21000, std_m: 0.02, blindFromRad: null},
+  {offset_m: -0.05, latency_us: 26000, std_m: 0.04, blindFromRad: 4.2}
+];
+const DEMO_CAMERA_LATENCY_RIPPLE_US = 2500;
+const DEMO_YAW_STD_RAD = 0.02;
+const DEMO_REJECTED_EVERY = 100n;
+function demoVision(sequence: bigint, timestampNs: bigint, phase: number,
+                    pose: [number, number, number]): bigint[] {
+  const frames = sequence / DEMO_CAMERA_TICKS;
+  const sampleNs = timestampNs - sequence % DEMO_CAMERA_TICKS * DEMO_TICK_NS;
+  return [
+    ...pose.map(rawFromDouble), 1n,
+    frames, frames / DEMO_REJECTED_EVERY,
+    ...DEMO_CAMERAS.flatMap(camera => {
+      const sees = camera.blindFromRad === null ||
+          phase % (2 * Math.PI) < camera.blindFromRad;
+      const wobble = Math.sin(Number(frames % 1000n) * 0.7) * camera.std_m;
+      return [
+        sampleNs, sees ? 1n : 0n, sees ? 2n : 0n,
+        ...(sees ? [pose[0] + camera.offset_m + wobble, pose[1] - camera.offset_m, pose[2],
+                    camera.std_m, camera.std_m, DEMO_YAW_STD_RAD] :
+                   [0, 0, 0, 0, 0, 0]).map(rawFromDouble),
+        1n, rawFromDouble(Number(DEMO_CAMERA_TICKS * DEMO_TICK_NS) / 1000),
+        rawFromDouble(camera.latency_us + DEMO_CAMERA_LATENCY_RIPPLE_US * Math.sin(phase * 5)),
+        0n
+      ];
+    })
+  ];
+}
+
 // One demo tick as the bridge would send it to a client that has just
 // joined: the dictionary pages (on the first tick of each hundred) followed
 // by a keyframe of every channel, back to back in one buffer.
 export function demoPacket(sequence: bigint): Uint8Array {
   const t = Number(sequence % 100000n) * .02;
-  const x = 8 + 5 * Math.cos(t * .35), y = 4 + 2.5 * Math.sin(t * .35),
-        yaw = t * .35 + Math.PI / 2;
+  const phase = t * DEMO_LAP_RADPS;
+  const x = 8 + DEMO_PATH_X_M * Math.cos(phase), y = 4 + DEMO_PATH_Y_M * Math.sin(phase),
+        yaw = phase + Math.PI / 2;
   const header: PageHeader = {
     streamId: DEMO_STREAM_ID,
     sequenceId: sequence,
@@ -147,7 +294,12 @@ export function demoPacket(sequence: bigint): Uint8Array {
         (value, i): [number, bigint] => [8 + i, rawFromDouble(value)]),
     ...demoMatch(sequence).map((raw, i): [number, bigint] => [11 + i, raw]),
     ...demoHardware(sequence).map(
-        (raw, i): [number, bigint] => [DEMO_HARDWARE_FIRST_CHANNEL + i, raw])
+        (raw, i): [number, bigint] => [DEMO_HARDWARE_FIRST_CHANNEL + i, raw]),
+    ...demoDrivetrain(phase).map(
+        (raw, i): [number, bigint] => [DEMO_DRIVETRAIN_FIRST_CHANNEL + i, raw]),
+    ...[...demoArm(sequence),
+        ...demoVision(sequence, header.timestampNs, phase, [x, y, yaw])].map(
+        (raw, i): [number, bigint] => [DEMO_ARM_FIRST_CHANNEL + i, raw])
   ];
   const pages = sequence % 100n === 0n ?
       encodeDictionaryPages(header, DEMO_CHANNELS) : [];

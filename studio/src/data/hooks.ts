@@ -30,6 +30,7 @@ import type {
   StudioActions,
   SystemState
 } from './types';
+import {NO_ANSWER_STATUS} from './types';
 
 export function useSource(): DataSource {
   const studio = useStudio();
@@ -69,6 +70,7 @@ export type SourceState = {
   isLost: boolean;          // kind === 'lost'
   isError: boolean;         // playback.connection === 'error'
   isPlaying: boolean;       // hasData && (isLiveActive || playback.mode === 'REPLAY_PLAYING' || (kind === 'demo' && playback.mode === 'LIVE_STREAMING'))
+  isUnanswered: boolean;    // kind === 'connecting' and attempts are getting no answer
   canPlayPause: boolean;    // hasData
   canStep: boolean;         // hasData
   canSeek: boolean;         // hasData
@@ -171,6 +173,7 @@ export function deriveSourceState(
     isLost,
     isError,
     isPlaying,
+    isUnanswered: kind === 'connecting' && playback.status === NO_ANSWER_STATUS,
     canPlayPause: hasData,
     canStep: hasData,
     canSeek: hasData,

@@ -1,0 +1,294 @@
+/* Swerve panel: the chassis from above, with each wheel's numbers beside it. */
+
+.swerve {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 12px 16px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  font-variant-numeric: tabular-nums;
+}
+.swerve p,
+.swerve dl,
+.swerve dd,
+.swerve h3,
+.swerve h4 {
+  margin: 0;
+}
+.swerve small {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--muted);
+}
+.swerve-drive {
+  flex: 1 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.swerve-drive-head,
+.swerve-drive-head > div,
+.swerve-drive-head label,
+.swerve-corners,
+.swerve-corners label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.swerve-drive-head {
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+.swerve-drive-head > div {
+  margin-left: auto;
+  gap: 14px;
+}
+.swerve-drive-head h3 {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+.swerve-drive-head button,
+.swerve select {
+  font-size: 12px;
+  padding: 5px 10px;
+}
+.swerve-corners {
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  padding: 10px 0;
+  border-block: 1px solid var(--border-soft);
+}
+.swerve-invalid {
+  font-size: 12px;
+  color: var(--warn);
+}
+
+/* Readouts sit in the drawing's corners and hug it from either side. */
+.swerve-plan {
+  flex: 1 0 auto;
+  display: grid;
+  grid-template-columns: minmax(126px, 1fr) minmax(0, 560px) minmax(126px, 1fr);
+  grid-template-rows: 1fr 1fr;
+  align-items: center;
+  gap: 0 32px;
+}
+.swerve-figure {
+  grid-area: 1 / 2 / 3 / 3;
+  width: 100%;
+  max-height: min(620px, 47vh);
+  /* A full-speed arrow reaches past the frame into the column gap. */
+  overflow: visible;
+}
+.swerve-plan .swerve-readout:nth-of-type(odd) {
+  grid-column: 1;
+  text-align: right;
+}
+.swerve-plan .swerve-readout:nth-of-type(odd) .swerve-heading {
+  flex-direction: row-reverse;
+}
+.swerve-plan .swerve-readout:nth-of-type(even) {
+  grid-column: 3;
+}
+.swerve-plan .swerve-readout:nth-of-type(-n + 2) {
+  grid-row: 1;
+}
+.swerve-plan .swerve-readout:nth-of-type(n + 3) {
+  grid-row: 2;
+}
+.swerve-readout h4 {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-3);
+}
+.swerve-speed {
+  font-size: clamp(26px, 3.4cqi, 38px);
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--text);
+  white-space: nowrap;
+}
+.swerve-heading {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  font-size: 14px;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.swerve-heading button {
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  font-size: 12px;
+  color: var(--muted);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.swerve-heading button:hover {
+  color: var(--text);
+}
+.swerve-heading button:disabled {
+  text-decoration: none;
+}
+
+.swerve-chassis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-soft);
+}
+.swerve-chassis dt {
+  font-size: 12px;
+  color: var(--text-3);
+}
+.swerve-chassis dd {
+  font-size: 18px;
+  white-space: nowrap;
+}
+
+.swerve-lone {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 12px 32px;
+}
+.swerve-lone .swerve-figure {
+  width: 260px;
+}
+.swerve-lone dl {
+  margin-top: 12px;
+  font-size: 13px;
+}
+.swerve-lone dl > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 24px;
+  line-height: 1.8;
+}
+.swerve-lone dt {
+  color: var(--text-3);
+}
+
+.swerve-figure {
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.swerve-figure .stale {
+  opacity: 0.4;
+}
+.swerve-figure text {
+  fill: var(--muted);
+  font: 600 12px var(--font-sans);
+  letter-spacing: 1.5px;
+  text-anchor: middle;
+}
+.swerve-frame {
+  fill: var(--surface);
+  stroke: var(--border-2);
+  stroke-width: 2;
+}
+.swerve-frame.unplaced {
+  stroke-dasharray: 6 8;
+}
+.swerve-front {
+  stroke: var(--text);
+  stroke-width: 5;
+}
+.swerve-wheel {
+  fill: #33475c;
+  stroke: var(--text-3);
+  stroke-width: 2;
+}
+.swerve-wheel-front {
+  stroke: var(--text);
+  stroke-width: 4;
+}
+/* Straight ahead for the robot, and how far the wheel is turned from it. */
+.swerve-zero {
+  stroke: var(--faint);
+  stroke-width: 1.5;
+  stroke-dasharray: 3 5;
+}
+.swerve-azimuth {
+  fill: color-mix(in srgb, var(--data) 30%, transparent);
+  stroke: var(--data);
+  stroke-width: 2;
+}
+.swerve-figure .swerve-tag {
+  fill: var(--text);
+  letter-spacing: 0;
+}
+.swerve-heading-ring {
+  stroke: var(--border-2);
+  stroke-width: 1.5;
+}
+.swerve-heading-arc {
+  stroke: var(--data);
+  stroke-width: 3;
+}
+.swerve-heading-mark {
+  fill: var(--data);
+}
+.swerve-turn .line {
+  stroke: var(--text);
+  stroke-width: 4;
+}
+.swerve-turn .head {
+  fill: var(--text);
+}
+.swerve-unknown {
+  stroke: var(--faint);
+  stroke-width: 2;
+  stroke-dasharray: 3 5;
+}
+.swerve-velocity {
+  stroke: var(--accent);
+  stroke-width: 5;
+  fill: var(--accent);
+}
+.swerve-velocity path {
+  stroke-width: 2;
+}
+.swerve-velocity.chassis {
+  stroke: var(--text);
+  fill: var(--text);
+}
+.swerve-centre {
+  fill: var(--text-3);
+}
+.swerve-asked {
+  stroke: var(--ds-test);
+  stroke-width: 3;
+  stroke-dasharray: 7 8;
+}
+
+@container panel (max-width: 520px) {
+  .swerve-plan {
+    grid-template-columns: 1fr 1fr;
+    grid-template-rows: auto;
+    gap: 14px 16px;
+  }
+  .swerve-plan .swerve-figure {
+    grid-area: 1 / 1 / 2 / 3;
+    max-height: 270px;
+    margin: 20px 0;
+  }
+  .swerve-plan .swerve-readout:nth-of-type(n) {
+    grid-area: auto;
+    text-align: left;
+  }
+  .swerve-plan .swerve-readout:nth-of-type(n) .swerve-heading {
+    flex-direction: row;
+  }
+  .swerve-chassis {
+    grid-template-columns: 1fr 1fr;
+  }
+}

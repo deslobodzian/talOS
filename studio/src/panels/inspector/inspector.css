@@ -35,6 +35,24 @@
 .inspector-grid .col-age { width: 72px; }
 .inspector-grid .col-spark { width: 106px; }
 .inspector-grid .col-actions { width: 82px; }
+/* A long name gives up its path before its leaf, which tells rows apart. */
+.split-name {
+  display: flex;
+  min-width: 0;
+}
+.split-name-path {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-3);
+}
+.split-name-leaf {
+  flex: 0 0 auto;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .inspector-unit {
   color: var(--muted);
 }
@@ -81,7 +99,7 @@
   background: none;
   text-align: left;
   padding: 0 6px;
-  font: 11px var(--font-mono);
+  font: 12px var(--font-mono);
   color: var(--text-2);
   cursor: pointer;
 }
@@ -91,7 +109,7 @@
 .group-header .chevron {
   width: 12px;
   color: var(--faint);
-  font-size: 11px;
+  font-size: 12px;
 }
 .group-name {
   overflow: hidden;
@@ -100,7 +118,7 @@
 }
 .group-count {
   margin-left: auto;
-  font: 10.5px var(--font-sans);
+  font: 12px var(--font-sans);
   color: var(--faint);
 }
 
@@ -124,7 +142,7 @@
   min-width: 24px;
   height: 22px;
   padding: 0 6px;
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1;
   border-radius: var(--radius-sm);
   cursor: pointer;

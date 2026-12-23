@@ -58,11 +58,13 @@ export function NodeCard(
       {lost.map(([key, count]) =>
            <Badge key={key} tone="loss">{`${DELIVERY_LABELS[key]} ${integer(count)}`}</Badge>)}
     </div>
-    <code>{node.target || '—'}</code>
+    {selected && <code>{node.target || '—'}</code>}
     <dl>
-      <div><dt>pid</dt><dd>{node.pid}</dd></div>
-      <div><dt>pub / sub</dt><dd>{publishes.length} / {subscribes.length}</dd></div>
-      <div><dt>dispatches</dt><dd>{integer(node.dispatch_count)}</dd></div>
+      {selected && <>
+        <div><dt>pid</dt><dd>{node.pid}</dd></div>
+        <div><dt>pub / sub</dt><dd>{publishes.length} / {subscribes.length}</dd></div>
+        <div><dt>dispatches</dt><dd>{integer(node.dispatch_count)}</dd></div>
+      </>}
       <div><dt>loop</dt><dd>{hertz(busiest)}</dd></div>
       <div><dt>seen</dt><dd>{
           !Number.isFinite(age) ? '—' : age <= 0 ? 'now' : duration(age) + ' ago'

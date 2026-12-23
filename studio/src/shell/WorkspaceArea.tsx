@@ -181,7 +181,6 @@ function renderPanel(node: PanelNode, callbacks: WorkspaceCallbacks,
   return <PanelChrome key={node.instanceId}
       panelId={node.panelId}
       title={def?.title ?? 'Unknown panel'}
-      category={def?.category ?? 'Tools'}
       onSwitch={panelId => callbacks.onSwitch(node.instanceId, panelId)}
       onSplit={direction => callbacks.onSplit(node.instanceId, direction)}
       onMaximize={() => callbacks.onMaximize(

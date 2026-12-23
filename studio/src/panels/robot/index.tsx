@@ -1,18 +1,21 @@
 // The robot panel: the at-a-glance answer to "what is the robot doing right
-// now". Leads with robot condition (Driver Station, Power, Link, Alerts) ahead
-// of secondary context (Routine, Pose, Recent events, Subsystems, Cameras),
-// uses compact rows for missing content, and never reports "0 active alerts"
+// now". Opens with one verdict and its reasons (data/readiness.ts), then the
+// readings behind it (Driver Station, Power, Link; folded, since the status
+// strip shows the main ones) and Alerts ahead of secondary context (Routine,
+// Pose, Subsystems, Cameras, Recent events), uses compact rows for missing content, and never reports "0 active alerts"
 // without supporting alert channels (Tickets #2, #7; REQ-OPS-23, REQ-OPS-37).
 
 import {useMemo} from 'react';
 import type {ReactNode} from 'react';
 
 import {channelDisplay, poseError, simTruthPose} from '../../core';
+import {AlertLevel} from '../../data/alerts';
 import {canBusReading, canBusUnread, LINK_AGE_WARN_US} from '../../data/robot';
 import {
   useActions,
   useAlertLatch,
   useAlertStatus,
+  useChannelFreshness,
   useDictionary,
   useEvents,
   useRecorded,
@@ -31,6 +34,9 @@ import {
   type Camera,
   type Subsystem
 } from '../../data/discovery';
+import {readiness, type Readiness} from '../../data/readiness';
+import {usePanelNavigation} from '../../layout/navigation';
+import {declaredStatus} from '../../system';
 import {channelLeaf} from '../../ui/channel';
 import {duration, number} from '../../ui/formatters';
 import {EmptyState, StatList} from '../../ui/primitives';
@@ -174,7 +180,7 @@ export function badgeFor(value: number|undefined, labels: string[]|undefined):
 
 function Card({title, eyebrow, compact, highlight, children}: {
   title: string;
-  eyebrow: string;
+  eyebrow?: string;
   compact?: boolean;
   highlight?: 'warn'|'error';
   children: ReactNode;
@@ -182,8 +188,34 @@ function Card({title, eyebrow, compact, highlight, children}: {
   return <section className={'panel-card robot-card' +
                              (compact ? ' compact' : '') +
                              (highlight ? ` highlight-${highlight}` : '')}>
-    <div className="panel-card-head"><h2>{title}</h2><span>{eyebrow}</span></div>
+    <div className="panel-card-head"><h2>{title}</h2>{eyebrow && <span>{eyebrow}</span>}</div>
     <div className="robot-card-body">{children}</div>
+  </section>;
+}
+
+const VERDICT: Record<Readiness['level'], string> = {
+  ready: 'Ready',
+  caution: 'Ready, with warnings',
+  unknown: 'Can\'t tell yet',
+  'not-ready': 'Not ready'
+};
+
+function Verdict({verdict, recorded}: {verdict: Readiness; recorded: boolean}) {
+  const navigation = usePanelNavigation();
+  return <section className={'verdict ' + verdict.level} role="status" aria-label="Robot verdict">
+    <h2>{VERDICT[verdict.level]}</h2>
+    {verdict.reasons.length ?
+         <ul>{verdict.reasons.map(reason =>
+           <li key={reason.text} className={reason.level}>
+             <span>{reason.text}</span>
+             {reason.panel !== 'robot' &&
+              <button type="button" className="link"
+                      onClick={() => navigation.openPanel(reason.panel)}>
+                Open {reason.panel}
+              </button>}
+           </li>)}</ul> :
+         <p>No faults in the {recorded ? '' : 'nodes, '}alerts, power or RoboRIO link.</p>}
+    {recorded && <p>A recording doesn't store which nodes were running.</p>}
   </section>;
 }
 
@@ -331,13 +363,13 @@ function RobotPanel() {
   const configuredPose = useMemo(
       () => discoverPoseTopic(dictionary, poseTopic), [dictionary, poseTopic]);
   const poseXChannel = configuredPose ? configuredPose.x :
-      estimator ? `${estimator.name}/state/pose/x_m` : null;
+      estimator ? `${estimator.state}/pose/x_m` : null;
   const poseYChannel = configuredPose ? configuredPose.y :
-      estimator ? `${estimator.name}/state/pose/y_m` : null;
+      estimator ? `${estimator.state}/pose/y_m` : null;
   const poseYawChannel = configuredPose ? configuredPose.yaw :
-      estimator ? `${estimator.name}/state/pose/yaw_rad` : null;
+      estimator ? `${estimator.state}/pose/yaw_rad` : null;
   const poseValidChannel = configuredPose ? configuredPose.valid :
-      estimator ? `${estimator.name}/state/valid` : null;
+      estimator ? `${estimator.state}/valid` : null;
   const poseX = poseXChannel ? channels[poseXChannel] : undefined;
   const poseY = poseYChannel ? channels[poseYChannel] : undefined;
   const poseYaw = poseYawChannel ? channels[poseYawChannel] : undefined;
@@ -351,6 +383,24 @@ function RobotPanel() {
       poseYaw !== undefined && Number.isFinite(poseYaw) && truth ?
       poseError({x: poseX, y: poseY, yaw: poseYaw}, truth) :
       null;
+
+  const dsFresh = useChannelFreshness('hw/state/driver_station/enabled').state;
+  const batteryFresh = useChannelFreshness('hw/status/battery_v').state;
+  const linkFresh = useChannelFreshness('hw/status/state_age_us').state;
+  const verdict = useMemo(() => readiness({
+    status,
+    alerts: alertSummary,
+    staleReadings: [
+      ...(dsFresh === 'stale' ? ['Driver Station'] : []),
+      ...(batteryFresh === 'stale' ? ['battery'] : []),
+      ...(linkFresh === 'stale' ? ['RoboRIO link'] : [])
+    ],
+    nodes: recorded ? null : {
+      graph: system.graph,
+      stale: system.stale,
+      declared: system.declared ? declaredStatus(system.declared, system.graph) : null
+    }
+  }), [status, alertSummary, dsFresh, batteryFresh, linkFresh, recorded, system]);
 
   const recent = useMemo(() => events.slice(-8), [events]);
   const alerts = alertSummary.active;
@@ -389,23 +439,26 @@ function RobotPanel() {
           (alerts.length > 0 ? `${alerts.length} ACTIVE · STALE` : 'STALE') :
       `${alerts.length} ACTIVE`;
   const alertHighlight: 'warn'|'error'|undefined =
-      alerts.length > 0 ? 'error' :
+      alerts.some(a => a.level === AlertLevel.Error) ? 'error' :
+      alerts.some(a => a.level === AlertLevel.Warning) ? 'warn' :
       alertSummary.availability === 'stale' ? 'warn' : undefined;
   const alertsCompact = alertSummary.availability === 'absent' ||
       alertSummary.availability === 'waiting';
 
   return <div className="robot-panel">
+    <Verdict verdict={verdict} recorded={recorded !== null}/>
     <FreshnessNotice/>
-    <div className="robot-grid">
-      {/* Condition-first cards (Ticket #7): DS, Power, Link, Alerts lead the panel */}
-      <Card title="Driver Station" eyebrow="DS" compact={dsMissing}>
+    <details className="robot-details">
+      <summary>Driver Station, power and link readings</summary>
+      <div className="robot-grid">
+      <Card title="Driver Station" compact={dsMissing}>
         {dsMissing ?
              <EmptyState>No Driver Station channels in data</EmptyState> :
              <div className="ds-card">
                <ModeBadge mode={status.ds.mode}/>
                <StatList>
                  <Stat label="Enabled" channel="hw/state/driver_station/enabled"
-                       tone={status.ds.enabled ? 'ok' : 'warn'}>
+                       tone={status.ds.enabled ? 'ok' : undefined}>
                    {status.ds.enabled === null ? '—' : status.ds.enabled ? 'yes' : 'no'}
                  </Stat>
                  <Stat label="Match time" channel="hw/state/driver_station/match_time_s">
@@ -421,7 +474,7 @@ function RobotPanel() {
              </div>}
       </Card>
 
-      <Card title="Power" eyebrow="HW/STATUS" compact={powerMissing}>
+      <Card title="Power" compact={powerMissing}>
         {powerMissing ?
              <EmptyState>No power channels in data</EmptyState> :
              <div className="power-card">
@@ -452,7 +505,7 @@ function RobotPanel() {
              </div>}
       </Card>
 
-      <Card title="Link" eyebrow="HW/STATUS" compact={linkMissing}>
+      <Card title="Link" compact={linkMissing}>
         {linkMissing ?
              <EmptyState>No link channels in data</EmptyState> :
              <>
@@ -485,7 +538,10 @@ function RobotPanel() {
                </div>}
              </>}
       </Card>
+      </div>
+    </details>
 
+    <div className="robot-grid">
       <Card title="Alerts" eyebrow={alertEyebrow}
             compact={alertsCompact} highlight={alertHighlight}>
         {alertSummary.availability === 'absent' ?
@@ -508,8 +564,7 @@ function RobotPanel() {
              </div>}
       </Card>
 
-      {/* Secondary context cards below condition: Routine, Pose, Recent events */}
-      <Card title="Routine" eyebrow="PHASE" compact={routineMissing}>
+      <Card title="Routine" compact={routineMissing}>
         {routineMissing ?
              <EmptyState>no routine or phase channel discovered</EmptyState> :
              <div className="routine-card">
@@ -532,7 +587,7 @@ function RobotPanel() {
              </div>}
       </Card>
 
-      <Card title="Pose" eyebrow="ESTIMATOR" compact={poseMissing}>
+      <Card title="Pose" compact={poseMissing}>
         {poseMissing ?
              <EmptyState>no estimator discovered</EmptyState> :
              <div className="pose-card">
@@ -561,24 +616,10 @@ function RobotPanel() {
                     <div className="pose-error muted">no sim truth</div>}
              </div>}
       </Card>
-
-      <Card title="Recent events" eyebrow={`${events.length} TOTAL`} compact={recent.length === 0}>
-        {recent.length ?
-             <ul className="events">
-               {recent.map((event: RobotEvent) =>
-                 <li key={event.id} className={'event-' + event.severity}>
-                   <button className="link" onClick={() => actions.seek(event.t_ns)}>
-                     {event.title}
-                   </button>
-                   {event.detail && <span className="event-detail">{event.detail}</span>}
-                 </li>)}
-             </ul> :
-             <EmptyState>no events yet</EmptyState>}
-      </Card>
     </div>
 
     <section className={'robot-strip' + (subsystems.length === 0 ? ' compact' : '')}>
-      <div className="panel-card-head"><h2>Subsystems</h2><span>{subsystems.length} DRIVEN</span></div>
+      <div className="panel-card-head"><h2>Subsystems</h2></div>
       {subsystems.length ?
            <div className="tiles">
              {subsystems.map(s => <SubsystemTile key={s.name} subsystem={s}
@@ -588,13 +629,28 @@ function RobotPanel() {
     </section>
 
     <section className={'robot-strip' + (cameras.length === 0 ? ' compact' : '')}>
-      <div className="panel-card-head"><h2>Cameras</h2><span>{cameras.length} VISION</span></div>
+      <div className="panel-card-head"><h2>Cameras</h2></div>
       {cameras.length ?
            <div className="tiles">
              {cameras.map(c => <CameraTile key={c.name} camera={c} channels={channels}/>)}
            </div> :
            <EmptyState>no cameras discovered</EmptyState>}
     </section>
+
+    <details className="robot-details">
+      <summary>Recent events ({events.length})</summary>
+      {recent.length ?
+           <ul className="events">
+             {recent.map((event: RobotEvent) =>
+               <li key={event.id} className={'event-' + event.severity}>
+                 <button className="link" onClick={() => actions.seek(event.t_ns)}>
+                   {event.title}
+                 </button>
+                 {event.detail && <span className="event-detail">{event.detail}</span>}
+               </li>)}
+           </ul> :
+           <EmptyState>no events yet</EmptyState>}
+    </details>
   </div>;
 }
 
@@ -602,7 +658,7 @@ export const robotPanel: PanelDefinition<RobotConfig> = {
   id: 'robot',
   title: 'Robot',
   category: 'Robot',
-  description: 'At a glance: Driver Station, power, link, alerts, routine, pose, subsystems, cameras and events.',
+  description: 'Is the robot OK: one verdict, then Driver Station, power, link, alerts, routine, pose, subsystems, cameras and events.',
   defaultConfig,
   parseConfig,
   component: RobotPanel,

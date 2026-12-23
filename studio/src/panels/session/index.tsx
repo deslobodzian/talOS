@@ -26,6 +26,7 @@ import {useManifest, useRecorded, useSystem} from '../../data/hooks';
 import type {SessionManifest} from '../../data/manifest';
 import {MAX_LATENCY_NOTE, type SystemGraph} from '../../system';
 import {duration, hertz, integer} from '../../ui/formatters';
+import {copyText} from '../../ui/clipboard';
 import {EmptyState, StatusDot} from '../../ui/primitives';
 import {GraphFreshnessNotice} from '../../ui/FreshnessNotice';
 import {GraphVersionNotice} from '../system/GraphVersionNotice';
@@ -178,15 +179,13 @@ function SessionPanel() {
   const summary = useMemo(() => summarize(rows), [rows]);
 
   const copyPath = (path: string) => {
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(path).then(() => setCopied(path)).catch(() => {});
-    }
+    void copyText(path).then(ok => { if (ok) setCopied(path); });
   };
 
   return <div className="panel-card-grid session">
     <section className="panel-card wide">
       <div className="panel-card-head">
-        <h2>Session</h2><span>MANIFEST</span>
+        <h2>Session</h2>
       </div>
       {manifest ?
           <>
@@ -210,7 +209,7 @@ function SessionPanel() {
     <section className="panel-card wide">
       <div className="panel-card-head">
         <h2>Processes</h2>
-        <span>{recorded ? 'MANIFEST ∪ DECLARED' : 'MANIFEST ∪ REGISTRY ∪ DECLARED'}</span>
+        {recorded && <span>MANIFEST ∪ DECLARED</span>}
       </div>
       {!recorded && <GraphFreshnessNotice/>}
       {!recorded && <GraphVersionNotice/>}

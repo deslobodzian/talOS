@@ -7,25 +7,20 @@
 // about the graph.
 
 import {declaredStatus, type DeclaredGraph, type SystemGraph} from '../../system';
-import {EmptyState} from '../../ui/primitives';
 
 export function DeclaredPanel(
     {declared, graph}: {declared: DeclaredGraph; graph: SystemGraph|null}) {
   const status = declaredStatus(declared, graph);
-  return <section className="panel declared">
-    <div className="panel-heading">
-      <h2>Declared graph</h2>
-      <span>PROBED WITH --describe BEFORE ANYTHING SPAWNED</span>
-    </div>
-    <div className="system-counts declared-counts">
-      <span>{declared.nodes.length} nodes declared</span>
-      <span>{status ? `${status.registered} registered` :
-                      'no registry yet — nothing to compare against'}</span>
-      {!!status?.missing.length &&
-       <span className="text-warn">{status.missing.length} never appeared</span>}
-      {!!status?.undeclared.length &&
-       <span>{status.undeclared.length} not declared</span>}
-    </div>
+  if (status && !status.missing.length && !status.undeclared.length &&
+      !declared.diagnostics.length)
+    return null;  // every declared node is here and the launcher had no complaint
+  const complaints = declared.diagnostics.length;
+  return <details className="panel declared">
+    <summary>Launch check{!!status?.missing.length &&
+        <span className="text-error"> · {status.missing.length} never started</span>}
+      {complaints > 0 && ` · ${complaints} launcher message${complaints === 1 ? '' : 's'}`}
+    </summary>
+    {!status && <p className="declared-counts">No registry yet — nothing to compare against.</p>}
     <div className="declared-body">
       {!!status?.missing.length && <ul className="declared-nodes">
         {status.missing.map(node => <li key={node.name} className="warn">
@@ -42,16 +37,13 @@ export function DeclaredPanel(
           <span>running but not declared — started outside the launcher</span>
         </li>)}
       </ul>}
-      {declared.diagnostics.length ?
-           <ul className="diagnostics">{declared.diagnostics.map(
-               (diagnostic, i) => <li key={i} className={diagnostic.severity}>
-                 <em>{diagnostic.severity}</em>
-                 <code>{diagnostic.subject}</code>
-                 <span>{diagnostic.message}</span>
-               </li>)}</ul> :
-           <EmptyState>
-             The launcher's lint found nothing to report about this graph.
-           </EmptyState>}
+      {declared.diagnostics.length > 0 &&
+       <ul className="diagnostics">{declared.diagnostics.map(
+           (diagnostic, i) => <li key={i} className={diagnostic.severity}>
+             <em>{diagnostic.severity}</em>
+             <code>{diagnostic.subject}</code>
+             <span>{diagnostic.message}</span>
+           </li>)}</ul>}
     </div>
-  </section>;
+  </details>;
 }

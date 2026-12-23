@@ -80,7 +80,7 @@
 .timeline .playback .follow-demo {
   margin-left: var(--space-1);
   padding: 0 var(--space-3);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   letter-spacing: 0.06em;
   text-transform: uppercase;
@@ -127,7 +127,7 @@
   gap: var(--space-2);
   min-width: 0;
   flex-wrap: wrap;
-  font-size: 11px;
+  font-size: 12px;
   letter-spacing: 0.02em;
   color: var(--text-3);
 }
@@ -150,7 +150,7 @@
   background: var(--surface);
   color: var(--text-2);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   line-height: 1.2;
   white-space: nowrap;
@@ -230,7 +230,7 @@
   min-width: 0;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 11px;
+  font-size: 12px;
   letter-spacing: 0.02em;
   color: var(--text-3);
 }
@@ -282,7 +282,7 @@
   color: var(--accent-ink);
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 700;
   line-height: 1.2;
 }
@@ -321,7 +321,7 @@
 
 .timeline .timeline-drawer-title {
   margin: 0;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -342,7 +342,7 @@
   padding: 0 var(--space-2);
   background: var(--bg);
   color: var(--text-3);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .timeline .timeline-basis-group button[aria-pressed='true'] {
@@ -353,7 +353,7 @@
 
 .timeline .timeline-hint {
   margin: 0;
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.4;
   color: var(--text-3);
   overflow-wrap: anywhere;
@@ -390,14 +390,14 @@
 .timeline .timeline-step-preview {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-3);
   white-space: nowrap;
 }
 
 .timeline .timeline-field-error {
   margin: 0;
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.35;
   color: var(--error);
   overflow-wrap: anywhere;
@@ -410,7 +410,7 @@
   gap: var(--space-1) var(--space-3);
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .timeline .timeline-source-times dt {
@@ -457,7 +457,7 @@
 }
 
 .timeline .timeline-stat small {
-  font-size: 11px;
+  font-size: 12px;
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: var(--text-3);
@@ -512,7 +512,7 @@
   }
 
   .timeline .scrub-labels {
-    font-size: 11px;
+    font-size: 12px;
   }
 
   .timeline .scrub-readout .scrub-wall-time,

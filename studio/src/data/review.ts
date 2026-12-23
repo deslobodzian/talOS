@@ -9,6 +9,7 @@
 // (data/types.ts), with an integer JSON number also accepted.
 
 import {AlertLevel} from '../generated/talos/telemetry/alert-level';
+import {ChannelKind} from '../generated/talos/telemetry/channel-kind';
 import {MAX_DECLARED_BYTES, parseDeclaredGraph, type DeclaredGraph} from '../system';
 import {fetchSimSceneFromUrl, isAbortError, readBoundedText} from './http';
 import {MAX_MANIFEST_BYTES, parseManifest, type SessionManifest} from './manifest';
@@ -264,6 +265,13 @@ const ALERT_LEVELS: Record<string, AlertLevel> = {
   error: AlertLevel.Error
 };
 
+// The wire types as JSON names them (bridge/json_format.h). An unknown or
+// missing name leaves the kind unsaid.
+const CHANNEL_KINDS: Record<string, ChannelKind> = {
+  double: ChannelKind.Double, int: ChannelKind.Int, uint: ChannelKind.UInt,
+  bool: ChannelKind.Bool
+};
+
 // The bridge's /channels.json shape, plus the optional "alert" level the
 // review server adds.
 export function parseChannels(raw: unknown): ChannelInfo[] {
@@ -279,11 +287,14 @@ export function parseChannels(raw: unknown): ChannelInfo[] {
     const alertName = c.alert ?? 'none';
     const alert = typeof alertName === 'string' && Object.hasOwn(ALERT_LEVELS, alertName) ?
         ALERT_LEVELS[alertName] : fail(`${where}.alert must be none, info, warning or error`);
+    const kind = typeof c.kind === 'string' && Object.hasOwn(CHANNEL_KINDS, c.kind) ?
+        CHANNEL_KINDS[c.kind] : undefined;
     return {
       name: str(c, 'name', where),
       unit: str(c, 'unit', where),
       labels: labels as string[],
-      ...(alert !== AlertLevel.None ? {alert} : {})
+      ...(alert !== AlertLevel.None ? {alert} : {}),
+      ...(kind !== undefined ? {kind} : {})
     };
   });
 }

@@ -45,20 +45,41 @@ export function score(query: string, text: string): number {
   return out;
 }
 
+// Separators inside channel names read as spaces, so "pose error" finds
+// derived/pose_error_m.
+const words = (text: string) => text.toLowerCase().replace(/[\s_/.-]+/g, ' ').trim();
+
+const TITLE_RANK = 600;    // every word of the query is in the title
+const KEYWORD_RANK = 100;  // ... or only counting the keywords and hint
+
+function rankCommand(command: Command, query: string): number {
+  const titleRank = score(query, command.title);
+  if (titleRank >= 800) return titleRank + 1000;
+  const wanted = words(query).split(' ');
+  const title = words(command.title);
+  if (wanted.every(w => title.includes(w))) {
+    const at = title.indexOf(wanted[0]);
+    const startsWord = at === 0 || title[at - 1] === ' ';
+    return TITLE_RANK + (startsWord ? 200 : 0) - Math.min(at, 199);
+  }
+  const all = `${title} ${words(command.keywords ?? '')} ${words(command.hint ?? '')}`;
+  return wanted.every(w => all.includes(w)) ? KEYWORD_RANK : -1;
+}
+
 // Filter and rank commands against a query. An empty query returns them in
 // their given order; otherwise only matches, best first, ties alphabetical.
+// Letters scattered through a title count only when nothing matches by word:
+// beside real matches they are noise ("undo" is in "Add panel Field ...").
 export function filterCommands(commands: readonly Command[], query: string):
     Command[] {
   const q = query.trim();
   if (!q) return commands.filter(command => !command.searchOnly);
-  return commands
-      .map(command => {
-        const titleRank = score(q, command.title);
-        const rank = titleRank >= 800 ? titleRank + 1000 :
-            score(q, `${command.title} ${command.keywords ?? ''} ${command.hint ?? ''}`);
-        return {command, rank};
-      })
-      .filter(entry => entry.rank >= 0)
+  const ranked = (rank: (command: Command) => number) => commands
+      .map(command => ({command, rank: rank(command)}))
+      .filter(entry => entry.rank >= 0);
+  const byWord = ranked(command => rankCommand(command, q));
+  return (byWord.length ? byWord : ranked(
+      command => command.searchOnly ? -1 : score(q, command.title)))
       .sort((a, b) => b.rank - a.rank ||
                      a.command.title.localeCompare(b.command.title))
       .map(entry => entry.command);
@@ -165,7 +186,8 @@ export function transportCommands(options: TransportOptions): Command[] {
     {id: 'connect', title: 'Connect', hint: options.status, run: options.onConnect},
     {id: 'demo', title: 'Demo data', run: options.onDemo},
     {id: 'live', title: 'Go live', run: options.onLive},
-    {id: 'play-pause', title: playing ? 'Pause' : 'Play', run: options.onPlayPause}
+    {id: 'play-pause', title: playing ? 'Pause' : 'Play',
+     keywords: 'play pause', run: options.onPlayPause}
   ];
 }
 
@@ -187,6 +209,39 @@ export function workspaceCommands(onImport: () => void, onExport: () => void,
         {id: 'recording:import', title: 'Import .tlog file…',
          keywords: 'telemetry log', run: more.onImportLog});
   }
+  return commands;
+}
+
+// Actions on the page shown and on the focused panel, which are otherwise only
+// in the tab's menu and the panel's heading.
+export type LayoutOptions = {
+  pageTitle: string;
+  canClosePage: boolean;
+  panelTitle?: string;  // absent when the page has no panel to act on
+  onRenamePage: () => void;
+  onDuplicatePage: () => void;
+  onClosePage: () => void;
+  onSplit: (direction: 'row'|'column') => void;
+  onClosePanel: () => void;
+};
+export function layoutCommands(options: LayoutOptions): Command[] {
+  const {pageTitle, panelTitle} = options;
+  const commands: Command[] = [];
+  if (panelTitle !== undefined)
+    commands.push(
+        {id: 'panel-split:right', title: `Split panel ${panelTitle} right`,
+         run: () => options.onSplit('row')},
+        {id: 'panel-split:down', title: `Split panel ${panelTitle} down`,
+         run: () => options.onSplit('column')},
+        {id: 'panel-close', title: `Close panel ${panelTitle}`, keywords: 'remove',
+         run: options.onClosePanel});
+  commands.push(
+      {id: 'page-rename', title: `Rename page ${pageTitle}`, run: options.onRenamePage},
+      {id: 'page-duplicate', title: `Duplicate page ${pageTitle}`, keywords: 'copy',
+       run: options.onDuplicatePage});
+  if (options.canClosePage)
+    commands.push({id: 'page-close', title: `Close page ${pageTitle}`,
+                   keywords: 'remove', run: options.onClosePage});
   return commands;
 }
 

@@ -57,8 +57,8 @@ export function Wiring(
       </div>
       <div className="edge-meta">
         <em>{kindLabel}</em>
-        <span>{source.observer ? (peerLabels.length ? peerLabels.join(', ') : 'no publisher') :
-               peerLabels.length ? peerLabels.join(', ') :
+        <span>{source.observer ? (peerLabels.length ? [...new Set(peerLabels)].join(', ') : 'no publisher') :
+               peerLabels.length ? [...new Set(peerLabels)].join(', ') :
                source.external ? 'outside talOS — no shared-memory peer' :
                source.optional ? 'optional — no peer yet' :
                direction === 'in' ? 'no publisher' :

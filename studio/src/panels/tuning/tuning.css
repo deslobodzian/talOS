@@ -36,7 +36,7 @@
 }
 
 .tuning-config-file {
-  font: 11px var(--font-mono);
+  font: 12px var(--font-mono);
   color: var(--text-2);
   padding: 3px 7px;
   border-radius: var(--radius-sm);
@@ -87,7 +87,7 @@
 .tuning-nav-heading {
   margin: 0;
   padding: 4px 6px 2px;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -103,7 +103,7 @@
 .tuning-subsystem-label {
   margin: 4px 0 2px;
   padding: 0 6px;
-  font: 600 11px var(--font-mono);
+  font: 600 12px var(--font-mono);
   color: var(--text-3);
 }
 
@@ -150,7 +150,7 @@
 }
 
 .tuning-mini-tag {
-  font: 600 11px/1.1 var(--font-mono);
+  font: 600 12px/1.1 var(--font-mono);
   padding: 2px 5px;
   border-radius: 3px;
   border: 1px solid var(--border-2);
@@ -184,7 +184,7 @@
 }
 
 .tuning-item-val {
-  font: 11px var(--font-mono);
+  font: 12px var(--font-mono);
   font-variant-numeric: tabular-nums;
   color: var(--muted);
 }
@@ -304,7 +304,7 @@
 }
 
 .tuning-gravity-meta {
-  font: 11px var(--font-mono);
+  font: 12px var(--font-mono);
   color: var(--ds-test);
 }
 
@@ -329,7 +329,7 @@
   background: var(--surface-2);
   border-bottom: 1px solid var(--border);
   color: var(--muted);
-  font: 600 11px var(--font-sans);
+  font: 600 12px var(--font-sans);
   letter-spacing: 0.04em;
   text-transform: uppercase;
   white-space: nowrap;
@@ -345,7 +345,7 @@
   border-top: 1px solid var(--border);
   border-bottom: 1px solid var(--border-soft);
   color: var(--text-3);
-  font: 700 11px var(--font-sans);
+  font: 700 12px var(--font-sans);
   letter-spacing: 0.08em;
   text-transform: uppercase;
 }
@@ -361,7 +361,7 @@
 
 .tuning-field-unit {
   margin-left: 6px;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--muted);
   font-weight: 400;
 }
@@ -413,7 +413,7 @@
 
 .tuning-field-error {
   margin-top: 3px;
-  font: 11px var(--font-sans);
+  font: 12px var(--font-sans);
   color: var(--error);
   text-align: right;
 }
@@ -550,7 +550,7 @@
   .tuning-table thead th {
     white-space: normal;
     padding: 6px 6px;
-    font-size: 11px;
+    font-size: 12px;
   }
   .tuning-table tbody th[scope='row'],
   .tuning-table tbody td {

@@ -14,7 +14,7 @@
   flex-wrap: wrap;
   gap: 2px 8px;
   align-items: baseline;
-  font-size: 11px;
+  font-size: 12px;
   padding: 5px 8px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-soft);
@@ -29,7 +29,7 @@
 .alert-level {
   flex-shrink: 0;
   width: 54px;
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 600;
   letter-spacing: .8px;
   font-family: var(--font-mono);
@@ -54,7 +54,7 @@
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
-  font-size: 11px;
+  font-size: 12px;
   font-family: var(--font-mono);
   color: var(--muted);
   white-space: nowrap;

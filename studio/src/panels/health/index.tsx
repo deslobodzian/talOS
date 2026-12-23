@@ -51,8 +51,8 @@ function Attention({problems, action, empty}: {
 }) {
   return <section className="panel-card wide">
     <div className="panel-heading">
-      <h2>Attention</h2>
-      <span>{problems.length ? problems.length + ' ITEMS' : 'NOTHING'}</span>
+      <h2>Needs attention</h2>
+      <span>{problems.length || ''}</span>
     </div>
     {problems.length ?
          <ul className="attention">{problems.map((problem, i) =>
@@ -165,7 +165,7 @@ function RecordedHealthPanel({recorded}: {recorded: RecordedSource}) {
 
   return <div className="panel-card-grid overview">
     <section className="panel-card">
-      <div className="panel-heading"><h2>Recording</h2><span>PLAYBACK</span></div>
+      <div className="panel-heading"><h2>Recording</h2></div>
       <StatList>
         <Stat label="Status">{playback.status}</Stat>
         <Stat label="Mode">{playback.mode.replaceAll('_', ' ')}</Stat>
@@ -184,7 +184,7 @@ function RecordedHealthPanel({recorded}: {recorded: RecordedSource}) {
     </section>
 
     <section className="panel-card">
-      <div className="panel-heading"><h2>System</h2><span>RECORDED</span></div>
+      <div className="panel-heading"><h2>System</h2></div>
       <p className="recorded-notice">
         Live registry liveness is not present in recorded sessions; node liveness
         counts and live heartbeats are unavailable.
@@ -392,8 +392,19 @@ function LiveHealthPanel() {
   const channels = Object.keys(s?.channels ?? {}).length;
 
   return <div className="panel-card-grid overview">
+    <Attention
+        problems={problems}
+        action={problem => problem.panel && <button className="link"
+                       onClick={() => navigation.openPanel(problem.panel!)}>
+          open
+        </button>}
+        empty={graph ?
+                   'Every topic that needs both ends has them, every declared node registered, and no node has gone quiet.' :
+                   'Connect to see what is running.'}/>
+    <details className="health-more">
+      <summary>Stream and registry numbers</summary>
     <section className="panel-card">
-      <div className="panel-heading"><h2>Stream</h2><span>TELEMETRY</span></div>
+      <div className="panel-heading"><h2>Stream</h2></div>
       <StatList>
         <Stat label="Status">{playback.status}</Stat>
         <Stat label="Mode">{playback.mode.replaceAll('_', ' ')}</Stat>
@@ -411,7 +422,7 @@ function LiveHealthPanel() {
     </section>
 
     <section className="panel-card">
-      <div className="panel-heading"><h2>System</h2><span>REGISTRY</span></div>
+      <div className="panel-heading"><h2>System</h2></div>
       {graph && <GraphFreshnessNotice/>}
       {graph ? <StatList>
         <Stat label="Nodes live" tone={graphStale ? 'warn' : undefined}>
@@ -450,16 +461,7 @@ function LiveHealthPanel() {
       {system.declaredError &&
        <p className="text-warn declared-error">{system.declaredError}</p>}
     </section>
-
-    <Attention
-        problems={problems}
-        action={problem => problem.panel && <button className="link"
-                       onClick={() => navigation.openPanel(problem.panel!)}>
-          open
-        </button>}
-        empty={graph ?
-                   'Every topic that needs both ends has them, every declared node registered, and no node has gone quiet.' :
-                   'Connect to see what is running.'}/>
+    </details>
   </div>;
 }
 

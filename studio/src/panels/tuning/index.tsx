@@ -13,6 +13,7 @@ import {
 } from '../../data/disabled_writes';
 import {useBridgeHttpUrl} from '../../data/hooks';
 import {fetchJsonResult} from '../../data/http';
+import {copyText} from '../../ui/clipboard';
 import type {PanelDefinition} from '../types';
 import {
   classifyTuningHttpError,
@@ -401,15 +402,7 @@ function TuningPanel() {
     if (!res.ok) return;
     if (typeof res.body.target_file === 'string' &&
         typeof res.body.toml_patch === 'string') {
-      let copied = false;
-      try {
-        if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(res.body.toml_patch);
-          copied = true;
-        }
-      } catch {
-        copied = false;
-      }
+      const copied = await copyText(res.body.toml_patch);
       setPatchPreview({
         targetFile: res.body.target_file,
         tomlPatch: res.body.toml_patch,

@@ -26,7 +26,9 @@ export type Camera = {
   statusChannels: string[];
 };
 
-export type Estimator = {name: string; channels: string[]};
+// `state` is the topic the estimate is on: `<owner>/state`, or one below it
+// (`drivetrain/state/pose`) when a node publishes it beside its own state.
+export type Estimator = {name: string; state: string; channels: string[]};
 
 const RESERVED = new Set(['hw', 'sim', 'talos', 'pose', 'derived', 'test', 'replay']);
 
@@ -68,21 +70,32 @@ export function discoverCameras(channels: ChannelInfo[]): Camera[] {
   return out.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
 }
 
-// An estimator is recognised by `<owner>/state/observation_accepted_count`.
+const ACCEPTED_COUNT = '/observation_accepted_count';
+
+// An estimator is recognised by an `observation_accepted_count` on
+// `<owner>/state` or on a topic below it.
 export function discoverEstimators(channels: ChannelInfo[]): Estimator[] {
-  const names = new Set(channels.map(c => c.name));
   const out: Estimator[] = [];
   for (const [owner, group] of byOwner(channels)) {
-    if (names.has(`${owner}/state/observation_accepted_count`)) {
-      out.push({name: owner, channels: [...group.state, ...group.status].sort()});
+    for (const accepted of group.state) {
+      if (!accepted.endsWith(ACCEPTED_COUNT)) continue;
+      const state = accepted.slice(0, -ACCEPTED_COUNT.length);
+      out.push({
+        name: owner, state,
+        channels: state === `${owner}/state` ?
+            [...group.state, ...group.status].sort() :
+            group.state.filter(c => c.startsWith(`${state}/`))
+      });
     }
   }
-  return out.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+  return out.sort((a, b) => a.state < b.state ? -1 : a.state > b.state ? 1 : 0);
 }
 
 export function discoverSubsystems(channels: ChannelInfo[], graph: SystemGraph|null): Subsystem[] {
   const cameras = new Set(discoverCameras(channels).map(c => c.name));
-  const estimators = new Set(discoverEstimators(channels).map(e => e.name));
+  // A node that also estimates (a drivetrain) is still a subsystem.
+  const estimators = new Set(discoverEstimators(channels)
+      .filter(e => e.state === `${e.name}/state`).map(e => e.name));
   const out: Subsystem[] = [];
   for (const [owner, group] of byOwner(channels)) {
     if (cameras.has(owner) || estimators.has(owner)) continue;
@@ -145,17 +158,17 @@ export function discoverEstimate(dictionary: ChannelInfo[],
   if (configured) return configured;
   const names = new Set(dictionary.map(c => c.name));
   for (const est of discoverEstimators(dictionary)) {
-    const x = `${est.name}/state/pose/x_m`;
+    const x = `${est.state}/pose/x_m`;
     if (!names.has(x)) continue;
-    const vx = `${est.name}/state/velocity/vx_mps`;
-    const vy = `${est.name}/state/velocity/vy_mps`;
+    const vx = `${est.state}/velocity/vx_mps`;
+    const vy = `${est.state}/velocity/vy_mps`;
     return {
       x,
-      y: `${est.name}/state/pose/y_m`,
-      yaw: `${est.name}/state/pose/yaw_rad`,
+      y: `${est.state}/pose/y_m`,
+      yaw: `${est.state}/pose/yaw_rad`,
       vx: names.has(vx) ? vx : null,
       vy: names.has(vy) ? vy : null,
-      valid: `${est.name}/state/valid`
+      valid: `${est.state}/valid`
     };
   }
   const x = dictionary.find(c => c.name.endsWith('/pose/x_m'));

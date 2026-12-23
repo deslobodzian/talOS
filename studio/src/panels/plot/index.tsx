@@ -32,6 +32,7 @@ export type PlotConfig = {
   channels: string[];
   windowSeconds: number|null;
   events: boolean;
+  drawer?: boolean;  // false: the channel list starts closed
 };
 
 const defaultConfig: PlotConfig = {channels: [], windowSeconds: null, events: true};
@@ -47,13 +48,13 @@ function parseConfig(raw: unknown): PlotConfig {
   const windowSeconds =
       typeof ws === 'number' && Number.isFinite(ws) && ws > 0 ? ws : null;
   const events = obj.events !== false;
-  return {channels, windowSeconds, events};
+  return {channels, windowSeconds, events, ...(obj.drawer === false ? {drawer: false} : {})};
 }
 
 // Hues far enough apart that eight signals on one chart stay distinguishable.
 const palette = [
-  '#48e1cf', '#ffbd69', '#b59bff', '#ff778b',
-  '#7db8ff', '#c6e06a', '#f59be0', '#e8e1d3'
+  '#8cb8f5', '#ffbd69', '#48e1cf', '#b59bff',
+  '#ff778b', '#c6e06a', '#f59be0', '#e8e1d3'
 ];
 const colorOf = (index: number) => palette[index % palette.length];
 
@@ -61,7 +62,7 @@ const colorOf = (index: number) => palette[index % palette.length];
 const WHEEL_ZOOM_PER_UNIT = 0.002;
 
 const SEVERITY_COLOR: Record<string, string> = {
-  info: '#48e1cf',
+  info: '#3d4f61',  // ordinary events stay behind the data
   warn: '#ffbd69',
   error: '#ff778b'
 };
@@ -188,8 +189,7 @@ const ChannelDrawer = memo(function ChannelDrawer({channels, selected, onToggle}
         .map(([owner, list]) => ({
           owner,
           channels: list.slice().sort(
-              (a, b) => Number(selectedSet.has(b.name)) - Number(selectedSet.has(a.name)) ||
-                  a.name.localeCompare(b.name))
+              (a, b) => a.name.localeCompare(b.name))
         }));
     const flat: DrawerRow[] = [];
     for (const g of groups) {
@@ -197,7 +197,7 @@ const ChannelDrawer = memo(function ChannelDrawer({channels, selected, onToggle}
       for (const c of g.channels) flat.push({kind: 'channel', channel: c});
     }
     return flat;
-  }, [channels, selectedSet, needle]);
+  }, [channels, needle]);
 
   const virtualized = viewport.height > 0;
   const startIdx = virtualized ?
@@ -405,7 +405,7 @@ function PlotPanel({config, setConfig}: PanelProps<PlotConfig>) {
   const seriesRef = useRef<Series>(series);
   seriesRef.current = series;
 
-  const [drawerOpen, setDrawerOpen] = useState(true);
+  const [drawerOpen, setDrawerOpen] = useState(config.drawer !== false);
 
   const root = useRef<HTMLDivElement>(null);
   const chart = useRef<uPlot|null>(null);
@@ -556,6 +556,14 @@ function PlotPanel({config, setConfig}: PanelProps<PlotConfig>) {
         },
         [[], ...ordered.map(() => [])], container);
     chart.current = plot;
+    // uPlot's height leaves out its legend, which would be cut off below.
+    const fit = () => {
+      const legend = container.querySelector<HTMLElement>('.u-legend')?.offsetHeight ?? 0;
+      plot.setSize({
+        width: Math.max(200, container.clientWidth - 24),
+        height: Math.max(160, container.clientHeight - 12 - legend)
+      });
+    };
 
     const click = () => {
       setZoomed(false);  // uPlot's own double-click restores the full range
@@ -592,13 +600,11 @@ function PlotPanel({config, setConfig}: PanelProps<PlotConfig>) {
     container.addEventListener('wheel', pan, {passive: false});
 
     const resize = new ResizeObserver(() => {
-      plot.setSize({
-        width: Math.max(200, container.clientWidth - 24),
-        height: Math.max(160, container.clientHeight - 12)
-      });
+      fit();
       setPoints(Math.max(200, container.clientWidth - 24));
     });
     resize.observe(container);
+    fit();
     setPoints(Math.max(200, container.clientWidth - 24));
 
     return () => {
@@ -653,7 +659,9 @@ function PlotPanel({config, setConfig}: PanelProps<PlotConfig>) {
 
   // Redraw when events arrive or the marker toggle flips, without rebuilding.
   useEffect(() => {
-    chart.current?.redraw();
+    // Before its first data the chart has no scale, and drawing its axes throws.
+    // Nothing is lost: that data draws the events too.
+    if (chart.current?.scales.x.min != null) chart.current.redraw();
   }, [events, config.events]);
 
   const resetZoom = () => {
@@ -709,7 +717,9 @@ function PlotPanel({config, setConfig}: PanelProps<PlotConfig>) {
           <ChannelDrawer channels={dictionary} selected={keys} onToggle={toggle}/>}
       {keys.length === 0 ?
           <div className="panel-empty">
-            <EmptyState>Select channels from the drawer, or search.</EmptyState>
+            <EmptyState>
+              {drawerOpen ? 'Select channels from the drawer, or search.' : 'Press Channels to pick something to plot.'}
+            </EmptyState>
           </div> :
           <div className="plot" ref={root}/>}
     </div>

@@ -12,7 +12,8 @@ import {readingClock, sampleStale} from '../../data/freshness';
 import {useThrottledLiveTick} from '../../data/hooks';
 import type {ChannelInfo} from '../../data/types';
 import {usePanelNavigation} from '../../layout/navigation';
-import {channelDisplayName} from '../../ui/channel';
+import {channelDisplayName, channelLeaf, valueKind} from '../../ui/channel';
+import {copyText} from '../../ui/clipboard';
 import {FreshnessNotice} from '../../ui/FreshnessNotice';
 import {duration, integer} from '../../ui/formatters';
 import {EmptyState} from '../../ui/primitives';
@@ -25,18 +26,6 @@ export type InspectorConfig = Record<string, never>;
 
 const defaultConfig: InspectorConfig = {};
 const parseConfig = (_raw: unknown): InspectorConfig => ({});
-
-type Kind = 'boolean' | 'enum' | 'numeric';
-
-// Classify one channel for rendering. Enum channels declare labels; a boolean
-// is a unitless, label-less channel whose value is exactly 0 or 1 (the wire's
-// spelling); everything else is numeric. The same rule the subsystems panel
-// uses.
-function kindOf(info: ChannelInfo, value: number|undefined): Kind {
-  if (info.labels.length > 0) return 'enum';
-  if (!info.unit && (value === 0 || value === 1)) return 'boolean';
-  return 'numeric';
-}
 
 // A numeric sample with precision that follows its magnitude: integers and
 // counters print whole (with thousands separators), everything else prints
@@ -86,7 +75,7 @@ function InspectorPanel() {
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [feedback, setFeedback] = useState<{
     channel: string;
-    kind: 'added'|'copied';
+    kind: 'added'|'copied'|'copy-failed';
   }|null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [viewport, setViewport] = useState({top: 0, height: 0});
@@ -205,10 +194,8 @@ function InspectorPanel() {
   };
 
   const copyName = (name: string) => {
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(name).catch(() => {});
-    }
-    setFeedback({channel: name, kind: 'copied'});
+    void copyText(name).then(
+        ok => setFeedback({channel: name, kind: ok ? 'copied' : 'copy-failed'}));
   };
 
   const visibleCount = groups.reduce((n, g) => n + g.channels.length, 0);
@@ -282,7 +269,7 @@ function InspectorPanel() {
             const inSnapshot = snapshot !== null &&
                 Object.prototype.hasOwnProperty.call(snapshot.channels, c.name);
             const value = inSnapshot ? snapshot.channels[c.name] : undefined;
-            const kind = kindOf(c, value);
+            const kind = valueKind(c, value);
             const age = inSnapshot && liveSnapshotAge !== null ?
                 liveSnapshotAge :
                 channelAge(source, c.name, playback);
@@ -290,14 +277,20 @@ function InspectorPanel() {
             const justAdded = feedback?.channel === c.name &&
                 feedback.kind === 'added';
             const inPlot = navigation.plottedChannels.has(c.name);
-            const label = justAdded ? 'Added' :
-                          inPlot ? 'In plot' : '+';
+            const copyState = feedback?.channel === c.name && feedback.kind !== 'added' ?
+                feedback.kind : null;
+            const display = channelDisplayName(c.name);
+            const leaf = channelLeaf(c.name);
             const title = justAdded ?
                 `Added ${c.name} to Plot` :
                 inPlot ? `${c.name} is already in Plot` :
                          `Add ${c.name} to Plot`;
             return <tr className="inspector-channel-row" key={c.name}>
-              <td title={c.name}><code>{channelDisplayName(c.name)}</code></td>
+              <td title={c.name}><code className="split-name">
+                {display !== leaf &&
+                    <span className="split-name-path">{display.slice(0, -leaf.length)}</span>}
+                <span className="split-name-leaf">{leaf}</span>
+              </code></td>
               <td>{kind === 'boolean' ?
                   <span className={'pill ' + (value === 1 ? 'on' : 'off')}>
                     {value === undefined ? '—' : value === 1 ? 'on' : 'off'}
@@ -331,21 +324,25 @@ function InspectorPanel() {
                           `${c.name} is in plot` :
                           `Add ${c.name} to plot`}
                       onClick={() => addToPlot(c.name)}>
-                    {label}
+                    {justAdded || inPlot ? <>
+                      <span aria-hidden="true">✓</span>
+                      <span className="sr-only">{justAdded ? 'Added' : 'In plot'}</span>
+                    </> : '+'}
                   </button>
                   <button
                       type="button"
                       className={'copy-channel' +
-                          (feedback?.channel === c.name &&
-                                   feedback.kind === 'copied' ?
-                               ' copied' :
-                               '')}
-                      title={`Copy "${c.name}"`}
+                          (copyState === 'copied' ? ' copied' : '')}
+                      title={copyState === 'copy-failed' ?
+                          'This browser refused the copy' : `Copy "${c.name}"`}
                       aria-label={`Copy ${c.name} channel name`}
                       onClick={() => copyName(c.name)}>
-                    {feedback?.channel === c.name &&
-                             feedback.kind === 'copied' ?
-                         'Copied' :
+                    {copyState !== null ? <>
+                           <span aria-hidden="true">{copyState === 'copied' ? '✓' : '!'}</span>
+                           <span className="sr-only" role="status">
+                             {copyState === 'copied' ? 'Copied' : 'Copy failed'}
+                           </span>
+                         </> :
                          <svg width="12" height="12" viewBox="0 0 16 16"
                               fill="none" stroke="currentColor"
                               strokeWidth="1.5" aria-hidden="true">

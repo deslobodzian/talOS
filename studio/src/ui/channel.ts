@@ -5,6 +5,24 @@
 // of one name keep the same convention everywhere instead of each panel
 // re-deriving it.
 
+import type {ChannelInfo} from '../data/types';
+import {ChannelKind} from '../generated/talos/telemetry/channel-kind';
+
+export type ValueKind = 'boolean' | 'enum' | 'numeric';
+
+// How to render one channel's reading. Enum channels declare labels. The
+// declared kind decides between a flag and a number, so match number 1 is not
+// "on"; a source that does not say falls back to a unitless exact 0 or 1.
+export function valueKind(info: ChannelInfo, value: number|undefined): ValueKind {
+  if (info.labels.length > 0) return 'enum';
+  if (value !== 0 && value !== 1) return 'numeric';
+  const flag = info.kind === undefined ? !info.unit : info.kind === ChannelKind.Bool;
+  return flag ? 'boolean' : 'numeric';
+}
+
+export const isIntegerChannel = (info: ChannelInfo): boolean =>
+    info.kind === ChannelKind.Int || info.kind === ChannelKind.UInt;
+
 // The leaf: the last `/`-separated segment.
 // `shooter/state/target_velocity_rps` -> `target_velocity_rps`.
 export function channelLeaf(name: string): string {

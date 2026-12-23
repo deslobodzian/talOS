@@ -29,7 +29,7 @@ import {
   type SimSceneState
 } from './data/sim_scene';
 import {STORE_CAPACITY} from './data/store';
-import {type Connection, type PlaybackState} from './data/types';
+import {NO_ANSWER_STATUS, type Connection, type PlaybackState} from './data/types';
 import {WorkerUpdateStream} from './data/worker-stream';
 import {demoDeclaredGraph, demoPacket, demoSystemGraph} from './demo';
 
@@ -425,6 +425,7 @@ function connect(url: string, gen: number) {
     connection = 'error';
     return;
   }
+  let opened = false, unanswered = false;
   const client = new ReconnectingWsClient({
     wsFactory: () => new WebSocket(parsedUrl) as unknown as WebSocketLike,
     initialBackoffMs: DEFAULT_RECONNECT_MS,
@@ -433,7 +434,7 @@ function connect(url: string, gen: number) {
     reconnectOnConstructError: false,
     onConnecting: () => {
       if (gen !== generation) return;
-      status = 'Connecting';
+      status = unanswered ? NO_ANSWER_STATUS : 'Connecting';
       connection = 'connecting';
       manifestBase = url;
       nextManifestPoll = performance.now();
@@ -441,6 +442,8 @@ function connect(url: string, gen: number) {
     onOpen: () => {
       if (gen !== generation) return;
       const openGen = ++openGeneration;
+      opened = true;
+      unanswered = false;
       status = 'WebSocket connected';
       connection = 'live';
       live.onSocketOpen(true);
@@ -475,7 +478,9 @@ function connect(url: string, gen: number) {
     },
     onClose: () => {
       if (gen !== generation) return;
-      status = 'Disconnected · retrying';
+      unanswered = !opened;
+      opened = false;
+      status = unanswered ? NO_ANSWER_STATUS : 'Disconnected · retrying';
       connection = 'connecting';
       // What the stream held, and a version mismatch, were about the bridge
       // on this socket; the next one starts over with a whole graph, as the

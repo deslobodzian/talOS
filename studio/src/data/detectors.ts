@@ -387,10 +387,10 @@ export function createFrameDetectors(): FrameDetector[] {
       const watched: string[] = [];
       const presence: string[] = [];
       for (const name in units) {
-        const m = /^(.+)\/state\/valid$/.exec(name);
+        const m = /^(.+?)\/state(?:\/.+)?\/valid$/.exec(name);
         if (!m) continue;
         const owner = m[1];
-        const accepted = `${owner}/state/observation_accepted_count`;
+        const accepted = name.replace(/valid$/, 'observation_accepted_count');
         entries.push({name, owner, accepted});
         watched.push(name);
         presence.push(accepted);
@@ -541,7 +541,7 @@ export function createFrameDetectors(): FrameDetector[] {
   // or a rapid burst >= REJECT_SPIKE_BURST_DELTA).
   incrementDetector({
     id: 'estimator-observation-rejected-spike',
-    match: name => /\/state\/observation_rejected_count$/.test(name),
+    match: name => /\/state\/(?:.+\/)?observation_rejected_count$/.test(name),
     severity: 'warn',
     category: 'estimator',
     defer: () => true,
@@ -677,10 +677,11 @@ export function createFrameDetectors(): FrameDetector[] {
         }
       } else {
         for (const name of Object.keys(next.channels)) {
-          const m = /^(.+)\/state\/valid$/.exec(name);
+          const m = /^(.+?)\/state(?:\/.+)?\/valid$/.exec(name);
           if (!m) continue;
           const owner = m[1];
-          if (!Object.hasOwn(next.channels, `${owner}/state/observation_accepted_count`))
+          if (!Object.hasOwn(next.channels,
+                             name.replace(/valid$/, 'observation_accepted_count')))
             continue;
           const a = val(prev, name), b = val(next, name);
           if (a === undefined || b === undefined || a === b || b !== 0) continue;

@@ -8,12 +8,16 @@ export const MAX_RECENT_URLS = 5;
 const BRIDGE_PORT = '5800';
 const BRIDGE_PATH = '/telemetry';
 
+// Browsers disagree on what the URL parser refuses: Chromium percent-encodes
+// "not a host!!" where Node throws. So the host is checked here.
+const HOSTNAME = /^(?:[a-z\d](?:[a-z\d._-]*[a-z\d.])?|\[[\da-f:.]+\])$/i;
+
 // The WebSocket URL `raw` names, or null when it does not name one.
 export function normalizeBridgeUrl(raw: string): string|null {
   const text = raw.trim();
   // A bare number parses as an IPv4 address (1234 is 0.0.4.210), which is
   // never what was meant.
-  if (!text || /^\d+$/.test(text)) return null;
+  if (!text || /^\d+$/.test(text) || /\s/.test(text)) return null;
   const hasScheme = /^[a-z][a-z\d+.-]*:\/\//i.test(text);
   let url: URL;
   try {
@@ -23,6 +27,7 @@ export function normalizeBridgeUrl(raw: string): string|null {
     return null;
   }
   if (url.protocol !== 'ws:' && url.protocol !== 'wss:') return null;
+  if (!HOSTNAME.test(url.hostname)) return null;
   if (!hasScheme && !url.port) url.port = BRIDGE_PORT;
   if (url.pathname === '/') url.pathname = BRIDGE_PATH;
   url.hash = '';  // the WebSocket constructor rejects a fragment

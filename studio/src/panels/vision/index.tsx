@@ -52,7 +52,7 @@ const defaultConfig: VisionConfig = {};
 const parseConfig = (_raw: unknown): VisionConfig => ({});
 
 const palette =
-    ['#48e1cf', '#ffbd69', '#b59bff', '#ff778b', '#9dc2f5', '#ffd97a'];
+    ['#8cb8f5', '#ffbd69', '#b59bff', '#c6e06a', '#48e1cf', '#ffd97a'];
 
 // Join a topic prefix (`vision/state/front_left` or `pose_estimator/state`)
 // with a field leaf (`pose/x_m`).
@@ -252,9 +252,9 @@ function VisionPanel() {
   const simPresent =
       Number.isFinite(snapshot?.channels['sim/state/pose/x_m']) &&
       Number.isFinite(snapshot?.channels['sim/state/pose/y_m']);
-  const refOwner = simPresent ? 'sim' : estimator?.name ?? null;
-  const refX = refOwner ? `${refOwner}/state/pose/x_m` : null;
-  const refY = refOwner ? `${refOwner}/state/pose/y_m` : null;
+  const refState = simPresent ? 'sim/state' : estimator?.state ?? null;
+  const refX = refState ? `${refState}/pose/x_m` : null;
+  const refY = refState ? `${refState}/pose/y_m` : null;
   const refChannels = useMemo(
       () => (refX && refY ? [refX, refY].filter(name => present.has(name)) : []),
       [refX, refY, present]);
@@ -262,8 +262,8 @@ function VisionPanel() {
 
   const estChannels = useMemo(
       () => (estimator ? [
-        `${estimator.name}/state/observation_accepted_count`,
-        `${estimator.name}/state/observation_rejected_count`
+        `${estimator.state}/observation_accepted_count`,
+        `${estimator.state}/observation_rejected_count`
       ].filter(name => present.has(name)) : []),
       [estimator, present]);
   const est10 = useSeries(estChannels, {seconds: 10});
@@ -389,8 +389,8 @@ function VisionPanel() {
       // Disagreement: the camera's latest valid pose, if it is still current,
       // vs the estimator pose at the cursor.
       let disagreement: number|null = null;
-      const estX = estimator ? readNum(`${estimator.name}/state/pose/x_m`) : null;
-      const estY = estimator ? readNum(`${estimator.name}/state/pose/y_m`) : null;
+      const estX = estimator ? readNum(`${estimator.state}/pose/x_m`) : null;
+      const estY = estimator ? readNum(`${estimator.state}/pose/y_m`) : null;
       if (estX !== null && estY !== null) {
         const cam: Planar|null = latestValidPose(
             detail30.times,
@@ -438,16 +438,16 @@ function VisionPanel() {
 
   // Estimator summary: accepted/rejected deltas over the last 10 s.
   const estAccepted = estimator ?
-      counterDelta(col(`${estimator.name}/state/observation_accepted_count`)(est10)) :
+      counterDelta(col(`${estimator.state}/observation_accepted_count`)(est10)) :
       null;
   const estRejected = estimator ?
-      counterDelta(col(`${estimator.name}/state/observation_rejected_count`)(est10)) :
+      counterDelta(col(`${estimator.state}/observation_rejected_count`)(est10)) :
       null;
   const estPct = acceptancePct(estAccepted, estRejected);
-  const estValid = estimator ? readBool(`${estimator.name}/state/valid`) : null;
+  const estValid = estimator ? readBool(`${estimator.state}/valid`) : null;
   const estFreshness = estimator ?
       summarizeFreshness(source, present, [
-        `${estimator.name}/state/valid`, `${estimator.name}/state/pose/x_m`
+        `${estimator.state}/valid`, `${estimator.state}/pose/x_m`
       ]) :
       {state: 'absent' as const, age_ns: null};
 
@@ -648,13 +648,14 @@ function VisionPanel() {
              </dl>
              <div className="vision-chart">
                <div className="vision-chart-heading">
-                 <span>observation x/y error</span>
+                 <span>Camera error, x and y</span>
                  <span className="text-muted">
                    {simPresent ? 'vs sim truth' : 'vs estimator pose'}
                  </span>
                </div>
                <TimeSeriesChart lines={chartLines} width={800} height={120}
                                 legendNote="solid = x · dashed = y"
+                                scale={v => `${v.toFixed(2)} m`}
                                 empty={<EmptyState>
                                   No accepted observations in the last 30 s.
                                 </EmptyState>}/>
@@ -728,7 +729,7 @@ function VisionRow(
            {spark.hasPerCamStatus && <>
              <span className="spark">
                <b>fps</b>
-               <Sparkline values={spark.fps} stroke="#48e1cf"/>
+               <Sparkline values={spark.fps}/>
              </span>
              <span className="spark">
                <b>latency (ms)</b>
@@ -741,7 +742,7 @@ function VisionRow(
            </span>
            <span className="spark">
              <b>valid (0/1)</b>
-             <Sparkline values={spark.valid} stroke="#48e1cf"/>
+             <Sparkline values={spark.valid}/>
            </span>
          </div>
        </td>

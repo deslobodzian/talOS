@@ -52,8 +52,9 @@ export const staleness = (graph: SystemGraph, node: SystemNode) =>
     Number(BigInt(graph.wall_ns) - BigInt(node.heartbeat_wall_ns));
 
 // A telemetry sample: enough digits to be useful, never exponential noise.
+// A value that rounds to zero has no sign: "-0.00" reads as motion.
 export const number = (value: number, places = 4): string =>
-    Number.isFinite(value) ? value.toFixed(places) : '—';
+    Number.isFinite(value) ? value.toFixed(places).replace(/^-(0(?:\.0*)?)$/, '$1') : '—';
 
 // A nanosecond timestamp, thousands-separated, the rule every uint64 on the
 // wire follows.

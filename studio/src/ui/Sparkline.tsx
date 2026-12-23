@@ -4,7 +4,7 @@
 
 import {useMemo} from 'react';
 
-export function Sparkline({values, width = 120, height = 28, stroke = '#48e1cf', fill = 'none'}: {
+export function Sparkline({values, width = 120, height = 28, stroke = 'var(--data)', fill = 'none'}: {
   values: ArrayLike<number>;
   width?: number;
   height?: number;

@@ -320,7 +320,7 @@ test('SourceChooser groups all 4 workflows, retains failed URL with Retry, and y
 
 test('PanelChrome uses SVG split icons with panel-specific accessible names and separates destructive Close', () => {
   const html = renderToStaticMarkup(
-      <PanelChrome panelId="robot" title="Robot" category="Robot"
+      <PanelChrome panelId="robot" title="Robot"
                    onSwitch={noop} onSplit={noop} onMaximize={noop} onClose={noop}
                    maximized={false}>
         <div>body</div>
@@ -336,7 +336,7 @@ test('PanelChrome uses SVG split icons with panel-specific accessible names and 
   assert.match(html, /<svg[^>]*class="panel-icon"/);
 
   const maxHtml = renderToStaticMarkup(
-      <PanelChrome panelId="robot" title="Robot" category="Robot"
+      <PanelChrome panelId="robot" title="Robot"
                    onSwitch={noop} onSplit={noop} onMaximize={noop} onClose={noop}
                    maximized>
         <div>body</div>

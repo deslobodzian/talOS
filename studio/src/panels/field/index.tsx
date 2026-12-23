@@ -24,6 +24,7 @@ import {simTruthPose} from '../../core';
 import {discoverCameras, discoverEstimate} from '../../data/discovery';
 import {
   useActions,
+  useChannelStale,
   useChannelValue,
   useChassis,
   useDictionary,
@@ -186,8 +187,21 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
   // The estimate pose, and whether it is current by the reading clock.
   const reading = useChassis();
   const truth = simTruthPose(snapshot);
-  const chassis = reading?.pose ?? null;
-  const stale = reading?.stale ?? false;
+  // The packet's own pose is only filled when robot.toml names a pose topic.
+  // Without one, draw the estimate Studio found itself, and only while its
+  // owner calls it valid and, where it says so, localized on the field.
+  const estimateX = useChannelValue(estimate?.x ?? '');
+  const estimateY = useChannelValue(estimate?.y ?? '');
+  const estimateYaw = useChannelValue(estimate?.yaw ?? '');
+  const estimateValid = useChannelValue(estimate?.valid ?? '');
+  const estimateLocalized = useChannelValue(
+      estimate ? estimate.valid.replace(/valid$/, 'localized') : '');
+  const estimateStale = useChannelStale(estimate?.x ?? '');
+  const found = !reading && estimateValid === 1 && estimateLocalized !== 0 &&
+      Number.isFinite(estimateX) && Number.isFinite(estimateY) && Number.isFinite(estimateYaw) ?
+      {x: estimateX!, y: estimateY!, yaw: estimateYaw!} : null;
+  const chassis = reading?.pose ?? found;
+  const stale = reading?.stale ?? (found !== null && estimateStale);
   const robotM = chassis ? {x: chassis.x, y: chassis.y} : null;
   const estimateOwner = estimate ? estimate.x.slice(0, estimate.x.indexOf('/') + 1) : '';
 
@@ -397,10 +411,10 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
       ))}
     </div>
     <div className="field-stage">
-      {(estimateOwner || (snapshot && !reading)) &&
+      {(estimateOwner || (snapshot && !chassis)) &&
        <div className="field-notice-overlay">
          {estimateOwner && <FreshnessNotice prefix={estimateOwner}/>}
-         {snapshot && !reading &&
+         {snapshot && !chassis &&
           <div className="empty-state" role="status">
             Awaiting pose — mechanism data only. The field view waits for a valid pose.
           </div>}

@@ -7,7 +7,6 @@ import {useEffect, useRef, useState} from 'react';
 
 import type {SplitDirection} from '../layout/types';
 import {panelsByCategory} from '../panels/registry';
-import type {PanelCategory} from '../panels/types';
 
 function SplitRightIcon() {
   return <svg className="panel-icon" width="16" height="16" viewBox="0 0 16 16"
@@ -46,10 +45,9 @@ function CloseIcon() {
   </svg>;
 }
 
-export function PanelChrome({panelId, title, category, subtitle, onSwitch, onSplit, onMaximize, onClose, maximized, narrow = false, onInteract, children}: {
+export function PanelChrome({panelId, title, subtitle, onSwitch, onSplit, onMaximize, onClose, maximized, narrow = false, onInteract, children}: {
   panelId: string;
   title: string;
-  category: PanelCategory;
   subtitle?: string;
   onSwitch: (panelId: string) => void;
   onSplit: (direction: SplitDirection) => void;
@@ -124,7 +122,6 @@ export function PanelChrome({panelId, title, category, subtitle, onSwitch, onSpl
               onClick={() => setOpen(o => !o)}
               title={`Switch ${title} panel`}>
         <h2>{title}</h2>
-        <span className="panel-category">{category}</span>
         {subtitle && <span className="panel-subtitle">{subtitle}</span>}
         <span className="panel-title-caret" aria-hidden="true">▾</span>
       </button>

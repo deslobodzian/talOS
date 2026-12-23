@@ -19,7 +19,7 @@
 /* Aggregate Vision Server summary for consolidated multi-camera nodes. */
 .vision-node-card .freshness-notice {
   padding: 8px 14px 0;
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .vision-node-stats {
@@ -28,7 +28,7 @@
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(92px, 1fr));
   gap: 10px 14px;
-  font: 11px var(--font-mono);
+  font: 12px var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
 
@@ -41,7 +41,7 @@
 
 .vision-node-stats dt {
   font-family: var(--font-sans);
-  font-size: 10.5px;
+  font-size: 12px;
   letter-spacing: 0.7px;
   text-transform: uppercase;
   color: var(--muted);
@@ -64,7 +64,7 @@
 .vision-node-alerts {
   padding: 8px 14px 10px;
   border-top: 1px solid var(--border-soft);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 /* The camera table scrolls horizontally on narrow viewports and vertically under its sticky header. */
@@ -82,7 +82,17 @@
 .vision-grid th,
 .vision-grid td {
   white-space: nowrap;
-  padding: 7px 9px;
+  padding: 7px 8px;
+}
+
+table.grid.vision-grid th {
+  white-space: normal;
+  padding: 8px;
+  letter-spacing: 0;
+  vertical-align: bottom;
+}
+.estimator .stat-list dd {
+  overflow: visible;
 }
 
 .vision-cam-name {
@@ -98,7 +108,7 @@
 }
 
 .vision-stale-age {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--warn);
 }
 
@@ -120,7 +130,7 @@
   flex-wrap: wrap;
   gap: 8px 16px;
   align-items: baseline;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-3);
   margin-bottom: 4px;
 }
@@ -135,7 +145,7 @@
   display: flex;
   flex-direction: column;
   gap: 5px;
-  font-size: 10.5px;
+  font-size: 12px;
   color: var(--muted);
 }
 .spark b {
@@ -172,7 +182,7 @@
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
-  font-size: 10.5px;
+  font-size: 12px;
   letter-spacing: 0.6px;
   color: var(--text-3);
 }

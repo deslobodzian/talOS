@@ -342,12 +342,12 @@ export function estimatedPose2d(snapshot: Snapshot|null|undefined,
   // 2. Discovered estimator by observation_accepted_count.
   for (const est of discoverEstimators(dictionary as ChannelInfo[])) {
     const nested = readPlanarAtPrefix(
-        ch, `${est.name}/state/pose/x_m`, `${est.name}/state/pose/y_m`,
-        `${est.name}/state/pose/yaw_rad`, `${est.name}/state/valid`);
+        ch, `${est.state}/pose/x_m`, `${est.state}/pose/y_m`,
+        `${est.state}/pose/yaw_rad`, `${est.state}/valid`);
     if (nested) return nested;
     const flat = readPlanarAtPrefix(
-        ch, `${est.name}/state/x_m`, `${est.name}/state/y_m`,
-        `${est.name}/state/yaw_rad`, `${est.name}/state/valid`);
+        ch, `${est.state}/x_m`, `${est.state}/y_m`,
+        `${est.state}/yaw_rad`, `${est.state}/valid`);
     if (flat) return flat;
   }
 

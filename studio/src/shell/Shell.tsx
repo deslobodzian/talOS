@@ -44,6 +44,7 @@ import {loadRecentUrls, normalizeBridgeUrl, rememberUrl} from './bridgeUrl';
 import {
   channelCommands,
   eventCommands,
+  layoutCommands,
   pageCommands,
   panelCommands,
   presetCommands,
@@ -62,6 +63,7 @@ import {
 } from './hotkeys';
 import {PageTabs} from './PageTabs';
 import {RecordedTransport} from './RecordedTransport';
+import {loadResume, saveResume} from './resume';
 import {ReviewPicker} from './ReviewPicker';
 import {ShortcutsOverlay, useEscape} from './Shortcuts';
 import {SourceChooser} from './SourceChooser';
@@ -252,7 +254,13 @@ export function Shell() {
   const workspace = history.present;
   const [maximized, setMaximized] = useState<string|null>(null);
   const [recentUrls, setRecentUrls] = useState(loadRecentUrls);
-  const [url, setUrl] = useState(() => recentUrls[0] ?? defaultUrl());
+  const [url, setUrlText] = useState(() => recentUrls[0] ?? defaultUrl());
+  const [attemptedUrl, setAttemptedUrl] = useState('');
+  const [addressError, setAddressError] = useState('');
+  const setUrl = useCallback((next: string) => {
+    setUrlText(next);
+    setAddressError('');
+  }, []);
   const [stepNs, setStepNs] = useState('20000000');
   const [transportError, setTransportError] = useState('');
   const [workspaceError, setWorkspaceError] = useState('');
@@ -580,23 +588,41 @@ export function Shell() {
 
   // --- transport / workspace ------------------------------------------------
 
-  const onConnect = () => {
+  const connectTo = (address: string) => {
     if (reviewServer) return;  // a review server has no live stream
-    const target = normalizeBridgeUrl(url);
+    const target = normalizeBridgeUrl(address);
     if (target === null) {
-      setTransportError(
+      setAddressError(
           'Enter a bridge address, such as 10.0.0.5 or ws://robot.local:5800/telemetry.');
       return;
     }
     setTransportError('');
     setUrl(target);
+    setAttemptedUrl(target);
     setRecentUrls(recent => rememberUrl(target, recent));
     actions.connect(target);
   };
+  const onConnect = () => connectTo(url);
   const onDemo = () => {
     setTransportError('');
+    setAddressError('');
     actions.demo();
   };
+
+  // A reload carries on with the live or demo source this tab was showing.
+  useEffect(() => {
+    const resume = loadResume();
+    if (resume?.kind === 'demo') onDemo();
+    else if (resume) connectTo(resume.url);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  useEffect(() => {
+    if (sourceState.kind === 'demo') saveResume({kind: 'demo'});
+    else if (sourceState.kind === 'live' && attemptedUrl)
+      saveResume({kind: 'live', url: attemptedUrl});
+    else if (sourceState.kind === 'recorded' || sourceState.kind === 'replay')
+      saveResume(null);
+  }, [sourceState.kind, attemptedUrl]);
 
   // Validate import JSON before prompting confirmation (Ticket #3).
   const onImport = (text: string, fileName = '') => {
@@ -638,11 +664,14 @@ export function Shell() {
     showToast(pendingChange.kind === 'reset' ? 'Workspace reset.' : 'Workspace imported.', true);
   };
 
-  const toggleMaximize = () => setMaximized(current => {
-    if (current !== null || !activePage) return null;
-    const focused = focusedPanelId && findPanel(activePage.root, focusedPanelId);
-    return (focused || firstPanel(activePage.root))?.instanceId ?? null;
-  });
+  // The panel a keyboard or palette action applies to.
+  const targetPanel = activePage ?
+      (maximized && findPanel(activePage.root, maximized)) ||
+          (focusedPanelId && findPanel(activePage.root, focusedPanelId)) ||
+          firstPanel(activePage.root) :
+      null;
+  const toggleMaximize = () => setMaximized(
+      current => current !== null ? null : targetPanel?.instanceId ?? null);
   const jumpToEvent = (direction: -1|1) => {
     if (!sourceState.canSeek) return;
     const target = adjacentEventTime(events, playback.cursor_ns, direction);
@@ -651,6 +680,13 @@ export function Shell() {
 
   // --- command palette ------------------------------------------------------
 
+  // Commands that would do nothing right now are left out, not offered dead.
+  const unavailable = new Set<string>([
+    ...(reviewServer ? ['connect'] : []),
+    ...(sourceState.canGoLive ? [] : ['live']),
+    ...(sourceState.canPlayPause ? [] : ['play-pause']),
+    ...(sourceState.canSeek ? [] : ['event:previous', 'event:next'])
+  ]);
   const commands: Command[] = paletteOpen ? [
     ...pageCommands(workspace.pages, workspace.activePage, setActivePage),
     ...panelCommands(PANELS, addPanel),
@@ -679,13 +715,27 @@ export function Shell() {
       onNextEvent: () => jumpToEvent(1),
       onShortcuts: () => setShortcutsOpen(true)
     }),
+    ...(activePage ? layoutCommands({
+      pageTitle: activePage.title,
+      canClosePage: workspace.pages.length > 1,
+      panelTitle: targetPanel ? panelTitle(workspace, targetPanel.instanceId) : undefined,
+      // After the palette has closed and handed focus back, which would
+      // otherwise blur the name field and end the rename.
+      onRenamePage: () => setTimeout(() => setRenamingPage(activePage.id)),
+      onDuplicatePage: () => duplicate(activePage.id),
+      onClosePage: () => closePage(activePage.id),
+      onSplit: direction => {
+        if (targetPanel) callbacks.onSplit(targetPanel.instanceId, direction);
+      },
+      onClosePanel: () => { if (targetPanel) callbacks.onClose(targetPanel.instanceId); }
+    }) : []),
     ...workspaceCommands(onImportClick, onExport, {
       onReset: onRequestReset,
       onReview: () => setReviewOpen(true),
       onImportLog: onImportLogClick
     }),
     ...channelCommands(dictionary, plottedChannels, plotChannel)
-  ] :
+  ].filter(command => !unavailable.has(command.id)) :
                                              [];
 
   const closePalette = useCallback(() => setPaletteOpen(false), []);
@@ -823,6 +873,8 @@ export function Shell() {
             <SourceChooser
                 source={sourceState}
                 url={url}
+                attemptedUrl={attemptedUrl || url}
+                addressError={addressError}
                 review={reviewServer !== null}
                 workspaceSummary={describeWorkspace(workspace)}
                 onUrl={setUrl}
@@ -843,7 +895,7 @@ export function Shell() {
            <RecordedTransport source={recorded} stepNs={stepNs} onStepNs={setStepNs}
                               onClose={studio.closeRecorded}/> :
            <Timeline stepNs={stepNs} onStepNs={setStepNs}
-                     transportError={transportError}
+                     transportError={transportError || (showChooser ? '' : addressError)}
                      onTransportError={setTransportError}/>}
       <input ref={importFileRef} type="file" accept=".json" hidden
              aria-label="Import workspace JSON"

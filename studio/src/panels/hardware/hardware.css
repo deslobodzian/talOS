@@ -53,7 +53,7 @@
 }
 
 .hw-block h3 {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   margin: 0 0 8px;
   color: var(--text-2);
@@ -79,7 +79,7 @@
 
 .chart-note {
   margin: 6px 0 0;
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.45;
   color: var(--muted);
   white-space: normal;
@@ -91,7 +91,7 @@
   margin: 0;
   padding: 10px 14px 12px;
   border-top: 1px solid var(--border-soft);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.45;
   color: var(--muted);
   white-space: normal;
@@ -108,6 +108,19 @@
 
 .hardware table.grid {
   font-variant-numeric: tabular-nums;
+}
+
+/* The CAN table has seven narrow columns: wrap its headings rather than hide
+ * the error counters behind a sideways scroll. */
+.hardware .hw-block table.grid th,
+.hardware .hw-block table.grid td {
+  padding-left: 5px;
+  padding-right: 5px;
+}
+.hardware .hw-block table.grid th {
+  white-space: normal;
+  letter-spacing: 0.4px;
+  vertical-align: bottom;
 }
 
 .hardware .empty-state {
@@ -131,7 +144,7 @@
   border: 1px solid var(--border-soft);
   border-radius: var(--radius-sm);
   padding: 6px 10px;
-  font-size: 11px;
+  font-size: 12px;
   background: #131f2c;
   color: #c3d4e3;
 }
@@ -147,7 +160,7 @@
 
 .bit-name {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-2);
 }
 
@@ -163,7 +176,7 @@
 .bit-last {
   margin-left: auto;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .counter-cell {
@@ -179,7 +192,7 @@
 }
 
 .counter-cell span {
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.4;
   color: var(--muted);
   max-width: 60ch;
@@ -192,4 +205,40 @@
 .can-unread {
   color: var(--warn);
   font-weight: 600;
+}
+
+/* Readings that are fine: one line each until someone wants them. */
+.hw-more {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+.hw-more > summary {
+  padding: 4px 2px;
+  font-size: 13px;
+  color: var(--text-3);
+  cursor: pointer;
+}
+.hw-more > .panel-card {
+  margin-top: 10px;
+}
+
+/* The battery is the reading people come for. */
+.hardware .lead-first > div:first-child dd {
+  font-size: 28px;
+  font-weight: 600;
+  color: var(--text);
+}
+.hardware .lead-first > div:first-child dd.warn {
+  color: var(--warn);
+}
+.hardware .empty-state {
+  margin: 12px auto;
+}
+
+/* Two columns of readings: the full-width rows below them would otherwise hold
+   empty columns open on a wide screen. */
+@container panel (min-width: 720px) {
+  .panel-card-grid.hardware {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }

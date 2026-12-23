@@ -39,7 +39,7 @@
 }
 .robot-waiting-badge {
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 12px;
   letter-spacing: 0.8px;
   text-transform: uppercase;
   padding: 2px 8px;
@@ -51,6 +51,70 @@
 .robot-waiting-badge.tone-warn { border-color: var(--warn); color: var(--warn); }
 .robot-waiting-badge.tone-error { border-color: var(--error); color: var(--error); }
 .robot-waiting-badge.tone-demo { border-color: var(--info); color: var(--info); }
+
+/* The verdict: the one thing to read from across the pit. */
+.verdict {
+  flex-shrink: 0;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border-left: 5px solid var(--ok);
+  background: var(--surface-2);
+}
+.verdict h2 {
+  margin: 0;
+  font-size: 26px;
+  font-weight: 650;
+  line-height: 1.2;
+  color: var(--ok);
+}
+.verdict p {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: var(--text-3);
+}
+.verdict ul {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.verdict li {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 14px;
+  color: var(--text-2);
+}
+.verdict li.not-ready {
+  color: var(--text);
+  font-weight: 600;
+}
+.verdict li .link {
+  flex-shrink: 0;
+  font-weight: 400;
+}
+.verdict.caution { border-color: var(--ds-test); }
+.verdict.caution h2 { color: var(--ds-test); }
+.verdict.unknown { border-color: var(--text-3); }
+.verdict.unknown h2 { color: var(--text-2); }
+.verdict.not-ready { border-color: var(--error); }
+.verdict.not-ready h2 { color: var(--error); }
+
+.robot-details {
+  flex-shrink: 0;
+}
+.robot-details > summary {
+  padding: 4px 2px;
+  font-size: 13px;
+  color: var(--text-3);
+  cursor: pointer;
+}
+.robot-details[open] > summary {
+  margin-bottom: 6px;
+}
 
 /* Two compact columns in the ~500 px default Robot pane; 1 col on narrow screens. */
 .robot-grid {
@@ -88,7 +152,7 @@
 .robot-card.compact .empty-state,
 .robot-strip.compact .empty-state {
   padding: 4px 2px;
-  font-size: 11px;
+  font-size: 12px;
   text-align: left;
 }
 .robot-card-body .stat-list {
@@ -96,7 +160,7 @@
 }
 .robot-card-body .stat-list > div {
   padding: 2px 0;
-  font-size: 11px;
+  font-size: 12px;
 }
 
 /* Strips hold the per-owner tiles below the card grid. */
@@ -133,7 +197,7 @@
   align-self: flex-start;
   font-style: normal;
   font-weight: 600;
-  font-size: 11px;
+  font-size: 12px;
   letter-spacing: 1px;
   padding: 2px 9px;
   border-radius: var(--radius-sm);
@@ -180,7 +244,7 @@
   word-break: break-word;
 }
 .routine-hint {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 400;
   color: var(--muted);
 }
@@ -195,7 +259,7 @@
 }
 .alerts-stale-warn {
   margin: 0;
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.35;
 }
 .alerts-latched {
@@ -204,7 +268,7 @@
 }
 .alerts-latched h3 {
   margin: 0 0 4px;
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 500;
   letter-spacing: 1.2px;
   color: var(--muted);
@@ -240,7 +304,7 @@
 .gateway-row {
   display: flex;
   justify-content: space-between;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-2);
 }
 .gateway-row code {
@@ -253,9 +317,9 @@
   margin-top: 6px;
   border-top: 1px solid var(--border-soft);
   padding-top: 6px;
-  font-size: 11px;
+  font-size: 12px;
   font-family: var(--font-mono);
-  color: var(--warn);
+  color: var(--text-2);
 }
 .pose-error.muted {
   color: var(--muted);
@@ -276,7 +340,7 @@
   gap: 8px;
   align-items: baseline;
   justify-content: space-between;
-  font-size: 11px;
+  font-size: 12px;
   padding: 4px 8px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-soft);
@@ -288,7 +352,7 @@
 .events li.event-error { border-left-color: var(--error); color: #ffd4dc; }
 .events .event-detail {
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -313,7 +377,7 @@
   background: var(--surface-2);
 }
 .tile-name {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--text);
   font-family: var(--font-mono);
@@ -323,25 +387,24 @@
 }
 .tile-enabled,
 .tile-health {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--muted);
 }
 .tile-enabled.on,
 .tile-health.good {
   color: var(--ok);
 }
-.tile-enabled.off,
 .tile-health.bad {
   color: var(--warn);
 }
 .tile-source {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-3);
 }
 .tile-enum {
   margin-top: 2px;
   align-self: flex-start;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   letter-spacing: .4px;
   padding: 2px 7px;
@@ -352,6 +415,10 @@
 }
 .tile-metric {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-2);
+}
+
+.robot-panel .empty-state {
+  margin: 10px auto;
 }

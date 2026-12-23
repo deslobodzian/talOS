@@ -191,9 +191,9 @@ tsc_bin.tsc_test(
     ],
     chdir = "studio",
     data = [
-        ":auto_sources",
         "tests/dom_shim.ts",
         "tests/dom_shim_preload.ts",
+        ":auto_sources",
     ],
 )
 
@@ -232,9 +232,9 @@ js_test(
     size = "small",
     chdir = "studio",
     data = [
-        ":auto_sources",
         "tests/dom_shim.ts",
         "tests/dom_shim_preload.ts",
+        ":auto_sources",
     ],
     entry_point = "//studio/auto:test_runner",
     fixed_args = ["auto_components.test.tsx"],
@@ -299,6 +299,7 @@ STUDIO_TESTS = {
     "pose3d_live_interp_test": "pose3d_live_interp.test.ts",
     "pose3d_scene_test": "pose3d_scene.test.tsx",
     "pose3d_world_test": "pose3d_world.test.tsx",
+    "readiness_test": "readiness.test.tsx",
     "recorded_test": "recorded.test.tsx",
     "recorded_timeline_test": "recorded_timeline.test.tsx",
     "review_golden_test": "review_golden.test.ts",
@@ -313,8 +314,10 @@ STUDIO_TESTS = {
     "sim_ds_test": "sim_ds.test.tsx",
     "status_tones_test": "status_tones.test.tsx",
     "store_test": "store.test.ts",
+    "studio_friction_test": "studio_friction.test.tsx",
     "studio_qol_test": "studio_qol.test.tsx",
     "subsystems_test": "subsystems.test.tsx",
+    "swerve_test": "swerve.test.tsx",
     "system_test": "system.test.ts",
     "telemetry_golden_test": "telemetry_golden.test.ts",
     "timeline_transport_test": "timeline_transport.test.tsx",

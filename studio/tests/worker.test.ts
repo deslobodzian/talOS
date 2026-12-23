@@ -13,7 +13,7 @@ import {GRAPH_STALE_AFTER_MS, readingClock, sampleStale} from '../src/data/fresh
 import type {SessionManifest} from '../src/data/manifest';
 import {createWorkerStudio} from '../src/data/studio';
 import {TelemetryStore} from '../src/data/store';
-import type {PlaybackState, Snapshot, SystemState} from '../src/data/types';
+import {NO_ANSWER_STATUS, type PlaybackState, type Snapshot, type SystemState} from '../src/data/types';
 import {UPDATE_CAPACITY, WorkerUpdateStream} from '../src/data/worker-stream';
 import type {WorkerPort} from '../src/data/worker-client';
 import {isChannelStaleInStudio} from '../src/panels/pose3d/scene_controller';
@@ -346,6 +346,22 @@ test('a closed socket no longer names the last bridge\'s graph version', () => {
   advance(8);
   assert.equal(playback!.connection, 'connecting');
   assert.equal(graphVersionMismatch(system!.error), null);
+});
+
+// REQ-OPS-23: an address nothing answers on is told apart from a first attempt
+// still under way, through every retry, and from a dropped connection.
+test('attempts that never open report no answer until one does', () => {
+  send({type: 'connect', url: 'ws://127.0.0.1:5800/telemetry'});
+  const status = () => { advance(40); return playback!.status; };
+  assert.equal(status(), 'Connecting');
+  const retry = captureTimeout(() => sockets.at(-1)!.onclose!());
+  assert.equal(status(), NO_ANSWER_STATUS);
+  retry();
+  assert.equal(status(), NO_ANSWER_STATUS);
+  sockets.at(-1)!.onopen!();
+  assert.equal(status(), 'WebSocket connected');
+  captureTimeout(() => sockets.at(-1)!.onclose!());
+  assert.equal(status(), 'Disconnected · retrying');
 });
 
 // An export from an older telemetry format is refused by name, not decoded

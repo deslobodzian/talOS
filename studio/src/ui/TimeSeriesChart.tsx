@@ -131,11 +131,14 @@ type Geometry = {
   legend: {name: string; color: string}[];
   xOf: (x: number) => number;
   yOf: (v: number) => number;
+  minY: number;  // the drawn range, before its margin
+  maxY: number;
 };
 
-function computeGeometry(
+export function computeGeometry(
     lines: ChartLine[], width: number, height: number,
-    threshold: number|undefined): Geometry|null {
+    threshold: number|undefined,
+    include: readonly [number, number]|undefined): Geometry|null {
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
   let finiteCount = 0;
   for (const line of lines) {
@@ -156,6 +159,10 @@ function computeGeometry(
     if (threshold < minY) minY = threshold;
     if (threshold > maxY) maxY = threshold;
   }
+  if (include) {
+    minY = Math.min(minY, include[0]);
+    maxY = Math.max(maxY, include[1]);
+  }
   const [loX, hiX] = expandDomain(minX, maxX, 0.02);
   const [loY, hiY] = expandDomain(minY, maxY, 0.05);
   const xOf = (x: number) => normalize(x, loX, hiX) * width;
@@ -175,7 +182,7 @@ function computeGeometry(
       legend.push({name: line.name, color: line.color});
     }
   }
-  return {lines: out, legend, xOf, yOf};
+  return {lines: out, legend, xOf, yOf, minY, maxY};
 }
 
 function linePath(
@@ -222,7 +229,7 @@ function linePath(
   return parts.join('');
 }
 
-export function TimeSeriesChart({lines, width = 600, height = 96, fillWidth = true, bare = false, bands = [], threshold, legend = true, legendNote, empty}: {
+export function TimeSeriesChart({lines, width = 600, height = 96, fillWidth = true, bare = false, bands = [], threshold, include, scale, legend = true, legendNote, empty}: {
   lines: ChartLine[];
   width?: number;
   height?: number;
@@ -230,13 +237,17 @@ export function TimeSeriesChart({lines, width = 600, height = 96, fillWidth = tr
   bare?: boolean;        // omit the frame (border/background) for tiny overlays
   bands?: ChartBand[];
   threshold?: number;
+  // Values the y range always covers, so a small wiggle is drawn small.
+  include?: readonly [number, number];
+  scale?: (value: number) => string;  // label the range's ends with this
   legend?: boolean;
   legendNote?: string;
   empty?: ReactNode;
 }) {
   const geometry = useMemo(
-      () => computeGeometry(lines, width, height, threshold),
-      [lines, width, height, threshold]);
+      () => computeGeometry(lines, width, height, threshold, include),
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      [lines, width, height, threshold, include?.[0], include?.[1]]);
 
   return <div className="ts-chart">
     {geometry ?
@@ -263,6 +274,9 @@ export function TimeSeriesChart({lines, width = 600, height = 96, fillWidth = tr
                   vectorEffect="non-scaling-stroke"/>)}
         </svg> :
         (empty ?? <div className="ts-chart-empty">no data</div>)}
+    {geometry && scale && <div className="ts-chart-scale" style={{height}}>
+      <span>{scale(geometry.maxY)}</span><span>{scale(geometry.minY)}</span>
+    </div>}
     {legend && geometry && geometry.legend.length > 0 &&
         <div className="ts-chart-legend">
           {geometry.legend.map(entry =>

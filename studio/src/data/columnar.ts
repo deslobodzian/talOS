@@ -700,11 +700,13 @@ export function decodeColumnarLog(
     for (let i = 0; i < dict.names.length; i++) {
       const name = dict.names[i];
       const alert = dict.alerts[name];
+      const kind = dict.kinds?.[name];
       infos.push({
         name,
         unit: dict.units[name] ?? '',
         labels: dict.labels[name] ?? [],
         ...(alert ? {alert} : {}),
+        ...(kind !== undefined ? {kind} : {}),
       });
       activeChannelNames.add(name);
     }

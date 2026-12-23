@@ -13,6 +13,7 @@
 
 import type {Mode, Snapshot} from '../core';
 import type {AlertLevel} from '../generated/talos/telemetry/alert-level';
+import type {ChannelKind} from '../generated/talos/telemetry/channel-kind';
 import type {DeclaredGraph, SystemGraph} from '../system';
 
 export type {Mode, Snapshot};
@@ -24,6 +25,10 @@ export type Bounds = {start: string; end: string};
 // (each node's event log keeps every tick). late: updates that arrived out of
 // order.
 export type StreamStats = {skipped: number; late: number; invalid: number};
+
+// PlaybackState.status while connection attempts get no answer. A browser cannot
+// tell a refused connection from one the bridge rejected.
+export const NO_ANSWER_STATUS = 'No answer · retrying';
 
 export type Connection = 'idle'|'connecting'|'live'|'demo'|'replay'|'error';
 
@@ -58,9 +63,11 @@ export type SystemState = {
 // One telemetry channel as the current dictionary declares it. `alert` is the
 // level of an alert channel (a status `bool` named alert_<level>_<name>, active
 // while true; the producer sets it, Studio never parses the name); absent on
-// every other channel, which is AlertLevel.None.
-export type ChannelInfo =
-    {name: string; unit: string; labels: string[]; alert?: AlertLevel};
+// every other channel, which is AlertLevel.None. `kind` is the declared wire
+// type; absent when the source does not say.
+export type ChannelInfo = {
+  name: string; unit: string; labels: string[]; alert?: AlertLevel; kind?: ChannelKind;
+};
 
 // Columnar history for plotting. `times` are seconds since `t0_ns`, strictly
 // ascending; each value array is index-aligned with `times` and holds NaN

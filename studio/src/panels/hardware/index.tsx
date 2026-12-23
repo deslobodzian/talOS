@@ -37,6 +37,15 @@ const defaultConfig: HardwareConfig = {};
 const parseConfig = (_raw: unknown): HardwareConfig => ({});
 
 const HW = 'hw/status/';
+
+// The charts always cover the range a reading can matter over, so normal
+// ripple looks like ripple.
+const BATTERY_RANGE_V = [7, 13] as const;
+const STATE_AGE_RANGE_US = [0, HARDWARE_STATE_AGE_WARN_US] as const;
+
+// These count normal traffic; every other counter counts something going wrong.
+const TRAFFIC_COUNTERS = new Set(
+    ['states_received_count', 'commands_sent_count', 'driver_station_packet_count']);
 const EMPTY = new Float64Array(0);
 
 // The counter tallies the bridge and gateway publish on /hw/status, in the
@@ -181,7 +190,7 @@ function BitList({title, bits, prefix, empty, endSec, channel}: {
   </div>;
 }
 
-const BUS_COLORS = ['var(--info)', 'var(--accent)', 'var(--warn)', 'var(--ok)'];
+const BUS_COLORS = ['var(--data)', 'var(--ds-test)', 'var(--warn)', 'var(--ok)'];
 
 const counter = (value: number|null) => value === null ? '—' : integer(value);
 
@@ -323,11 +332,30 @@ function HardwarePanel() {
   const reverseLimitBits = bitHistory(
       masks.times, masks.values[`${HW}motor_reverse_limit_mask`] ?? EMPTY);
 
+  const total = (row: CounterRow) => ch[`${HW}${row.name}`];
+  // A counter with no reading is not a counter at zero, so it stays in view.
+  const raised = counterRows.filter(
+      row => !TRAFFIC_COUNTERS.has(row.name) && total(row) !== 0);
+  const quiet = counterRows.filter(row => !raised.includes(row));
+  const motorFaults = faultBits.some(bit => bit.set || bit.setCount > 0);
+  const faultCard = <section className="panel-card wide">
+      <div className="panel-card-head"><h2>Motor faults</h2></div>
+      <BitList title="Faults, by motor in config order" channel={`${HW}motor_fault_mask`}
+               bits={faultBits} prefix="motor"
+               empty="No motor fault flags are set."
+               endSec={endSec}/>
+    </section>;
+
   return <div className="panel-card-grid hardware">
     <FreshnessNotice prefix={HW}/>
+    {motorFaults && faultCard}
+    {raised.length > 0 && <section className="panel-card wide">
+      <div className="panel-card-head"><h2>Problems counted since the bridge started</h2></div>
+      <DataTable columns={columns} rows={raised} rowKey={row => row.name}/>
+    </section>}
     <section className="panel-card">
-      <div className="panel-card-head"><h2>Power</h2><span>HW/STATUS</span></div>
-      <StatList>
+      <div className="panel-card-head"><h2>Power</h2></div>
+      <StatList className="lead-first">
         <Stat label="Battery" channel={`${HW}battery_v`}>{volts(batteryV)}</Stat>
         <Stat label="Brownout" channel={`${HW}brownout`} tone={brownout ? 'warn' : undefined}>
           {brownout === undefined ? '—' : brownout ? 'yes' : 'no'}
@@ -340,17 +368,18 @@ function HardwarePanel() {
         <h3>Battery voltage · 2 min</h3>
         <div className="hw-chart-frame">
           <TimeSeriesChart
-              lines={[{name: 'battery_v', color: 'var(--accent)',
+              lines={[{name: 'battery_v', color: 'var(--data)',
                        times: power.times,
                        values: power.values[`${HW}battery_v`] ?? EMPTY}]}
-              bands={brownoutBands} height={96} legend={false}/>
+              bands={brownoutBands} height={96} legend={false}
+              include={BATTERY_RANGE_V} scale={v => `${v.toFixed(1)} V`}/>
         </div>
         <p className="chart-note">Shaded spans are brownout ({
             brownout === undefined ? 'unknown' : brownout ? 'active' : 'clear'
           }).</p>
       </div>
       <CanBusTable buses={buses}/>
-      {busLines.length > 0 &&
+      {busLines.some(line => Array.from(line.values).some(Number.isFinite)) &&
         <div className="hw-block">
           <h3>CAN utilization · 2 min</h3>
           <div className="hw-chart-frame">
@@ -359,14 +388,15 @@ function HardwarePanel() {
                   name: line.name,
                   color: BUS_COLORS[line.index % BUS_COLORS.length],
                   times: power.times, values: line.values}))}
-                height={72} legend={busLines.length > 1}/>
+                height={72} legendNote="drawn from 0 to 100 %"
+                include={[0, 1]}/>
           </div>
           <p className="chart-note">A bus's line breaks wherever its read was not current (failed, stale or not yet read); its row above says which.</p>
         </div>}
     </section>
 
     <section className="panel-card">
-      <div className="panel-card-head"><h2>Link</h2><span>HW/STATUS</span></div>
+      <div className="panel-card-head"><h2>Link</h2></div>
       <StatList>
         <Stat label="Config acknowledged" channel={`${HW}configured`} tone={configured === false ? 'warn' : undefined}>
           {configured === undefined ? '—' : configured ? 'yes' : 'no'}
@@ -393,10 +423,11 @@ function HardwarePanel() {
         <h3>State age · 2 min</h3>
         <div className="hw-chart-frame">
           <TimeSeriesChart
-              lines={[{name: 'state_age_us', color: 'var(--accent)',
+              lines={[{name: 'state_age_us', color: 'var(--data)',
                        times: age.times,
                        values: age.values[`${HW}state_age_us`] ?? EMPTY}]}
-              height={96} threshold={timeoutUs} legend={false}/>
+              height={96} threshold={timeoutUs} legend={false}
+              include={STATE_AGE_RANGE_US} scale={v => `${(v / 1000).toFixed(0)} ms`}/>
         </div>
         <p className="chart-note">
           {timeoutUs === undefined ?
@@ -404,14 +435,41 @@ function HardwarePanel() {
               `Command timeout ${micros(timeoutUs)}.`}
         </p>
       </div>
-      <BitList title="Subsystem timeouts (timed_out_mask)" channel={`${HW}timed_out_mask`}
+      <BitList title="Subsystem timeouts" channel={`${HW}timed_out_mask`}
                bits={timedOutBits} prefix="subsystem"
                empty="No subsystem has timed out."
                endSec={endSec}/>
     </section>
-
+    <details className="hw-more">
+      <summary>{raised.length ? 'Traffic and other counters' :
+          counterRows.length ? 'Traffic counters, and no problems counted' : 'Counters'}</summary>
+      <section className="panel-card">
+        {quiet.length ?
+            <DataTable columns={columns} rows={quiet} rowKey={row => row.name}/> :
+            <EmptyState>{counterRows.length ? 'Every counter is listed above.' :
+                'No counter channels in this session.'}</EmptyState>}
+      </section>
+    </details>
+    <details className="hw-more">
+      <summary>{motorFaults ? 'Limit switches and clock' : 'Motor faults (none), limit switches and clock'}</summary>
+      {!motorFaults && faultCard}
+    <section className="panel-card wide">
+      <div className="panel-card-head"><h2>Motor limit switches</h2></div>
+      <BitList title="Forward limit, by motor in config order" channel={`${HW}motor_forward_limit_mask`}
+               bits={forwardLimitBits} prefix="motor"
+               empty="No forward limit switch is asserted."
+               endSec={endSec}/>
+      <BitList title="Reverse limit, by motor in config order" channel={`${HW}motor_reverse_limit_mask`}
+               bits={reverseLimitBits} prefix="motor"
+               empty="No reverse limit switch is asserted."
+               endSec={endSec}/>
+      <p className="hw-card-note">
+        A switch asserted at the end of travel is normal; one that stays
+        asserted away from it is a normally closed switch with a cut wire.
+      </p>
+    </section>
     <section className="panel-card">
-      <div className="panel-card-head"><h2>Clock</h2><span>GATEWAY ↔ NODE</span></div>
+      <div className="panel-card-head"><h2>Clock</h2></div>
       <StatList>
         <Stat label="Offset" channel={`${HW}clock_offset_us`}>{micros(num('clock_offset_us'))}</Stat>
         <Stat label="Spread" channel={`${HW}clock_offset_spread_us`}>{micros(num('clock_offset_spread_us'))}</Stat>
@@ -428,38 +486,7 @@ function HardwarePanel() {
         one-way-delay spread in the window, valid once the window is full.
       </p>
     </section>
-
-    <section className="panel-card wide">
-      <div className="panel-card-head"><h2>Counters</h2><span>BRIDGE + GATEWAY</span></div>
-      {counterRows.length ?
-          <DataTable columns={columns} rows={counterRows}
-                     rowKey={row => row.name}/> :
-          <EmptyState>No counter channels in this session.</EmptyState>}
-    </section>
-
-    <section className="panel-card wide">
-      <div className="panel-card-head"><h2>Motor faults</h2><span>MOTOR_FAULT_MASK</span></div>
-      <BitList title="Motor fault mask (config order)" channel={`${HW}motor_fault_mask`}
-               bits={faultBits} prefix="motor"
-               empty="No motor fault flags are set."
-               endSec={endSec}/>
-    </section>
-
-    <section className="panel-card wide">
-      <div className="panel-card-head"><h2>Motor limit switches</h2><span>ASSERTED</span></div>
-      <BitList title="Forward limit (config order)" channel={`${HW}motor_forward_limit_mask`}
-               bits={forwardLimitBits} prefix="motor"
-               empty="No forward limit switch is asserted."
-               endSec={endSec}/>
-      <BitList title="Reverse limit (config order)" channel={`${HW}motor_reverse_limit_mask`}
-               bits={reverseLimitBits} prefix="motor"
-               empty="No reverse limit switch is asserted."
-               endSec={endSec}/>
-      <p className="hw-card-note">
-        A switch asserted at the end of travel is normal; one that stays
-        asserted away from it is a normally closed switch with a cut wire.
-      </p>
-    </section>
+    </details>
   </div>;
 }
 

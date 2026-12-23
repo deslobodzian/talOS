@@ -4,9 +4,10 @@
 //
 // A first launch opens every preset in DEFAULT_PAGES as its own page, so the
 // page tabs read as a table of contents: what the robot is doing (Robot),
-// where it thinks it is (Vision), what each mechanism is doing (Mechanisms),
-// the link to the RoboRIO (Hardware), the software graph (System), and raw
-// signals (Signals).
+// where it thinks it is (Vision), how it is driving (Swerve), what each
+// mechanism is doing (Mechanisms),
+// the link to the RoboRIO (Hardware), the software graph (System), how late
+// its loops run (Timing), and raw signals (Signals).
 
 import {
   makePage,
@@ -47,30 +48,39 @@ export const PRESETS: WorkspacePreset[] = [
     layout: row([panel('vision'), panel('field')], [11, 9])
   },
   {
+    name: 'Swerve',
+    description: 'Each module\'s heading and speed, the path driven, and a plot.',
+    layout: row([panel('swerve'), column([panel('field'), panel('plot', {drawer: false})])], [3, 2])
+  },
+  {
     name: 'Mechanisms',
     description: 'Every subsystem: targets, measurements, who is driving it.',
-    layout: row([panel('subsystems'), panel('plot')], [3, 2])
+    layout: panel('subsystems')
   },
   {
     name: 'Hardware',
     description: 'Power, the RoboRIO link and its counters, with related events.',
-    layout: row([
-      panel('hardware'),
-      panel('events', {categories: ['power', 'hardware', 'driver_station']})
-    ], [3, 2])
+    layout: panel('hardware')
   },
   {
     name: 'System',
-    description: 'Processes and restarts, the node graph, stream health, timing.',
-    layout: row([
-      panel('system'),
-      column([panel('session'), panel('health'), panel('timing')], [2, 2, 1])
-    ])
+    description: 'What needs attention, and the running nodes.',
+    layout: row([panel('health'), panel('system')], [2, 3])
+  },
+  {
+    name: 'Timing',
+    description: 'How late each node\'s loop ran, and which processes restarted.',
+    layout: row([panel('timing'), panel('session')], [2, 1])
   },
   {
     name: 'Signals',
     description: 'Plot any channel beside a searchable channel inspector.',
-    layout: row([panel('plot'), panel('inspector')], [3, 2])
+    // The battery is the one signal every robot has; the inspector beside the
+    // plot is already a channel list, so the plot's own starts closed.
+    layout: row([
+      panel('plot', {channels: ['hw/status/battery_v'], drawer: false}),
+      panel('inspector')
+    ], [3, 2])
   },
   {
     name: 'Spatial',
@@ -92,7 +102,7 @@ export const PRESETS: WorkspacePreset[] = [
 
 // The presets a first launch opens as pages, in tab order.
 export const DEFAULT_PAGES =
-    ['Robot', 'Vision', 'Mechanisms', 'Hardware', 'System', 'Signals'];
+    ['Robot', 'Vision', 'Swerve', 'Mechanisms', 'Hardware', 'System', 'Timing', 'Signals'];
 
 export function presetByName(name: string): WorkspacePreset|undefined {
   return PRESETS.find(p => p.name === name);

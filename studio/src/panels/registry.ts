@@ -17,6 +17,7 @@ import {robotPanel} from './robot';
 import {sessionPanel} from './session';
 import {simDsPanel} from './sim_ds';
 import {subsystemsPanel} from './subsystems';
+import {swervePanel} from './swerve';
 import {systemPanel} from './system';
 import {timingPanel} from './timing';
 import {tuningPanel} from './tuning';
@@ -27,6 +28,7 @@ export const PANELS: AnyPanelDefinition[] = [
   robotPanel,
   simDsPanel,
   subsystemsPanel,
+  swervePanel,
   visionPanel,
   eventsPanel,
   healthPanel,
