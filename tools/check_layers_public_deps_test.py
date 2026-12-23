@@ -428,11 +428,31 @@ class PublicLibraryDepsTest(unittest.TestCase):
                  '    visibility = ["//bench:__pkg__"],\n' + rtms),
                 ("a binary",
                  'cc_binary(\n    name = "a",\n'
-                 '    visibility = ["//visibility:public"],\n' + rtms)):
+                 '    visibility = ["//visibility:public"],\n' + rtms),
+                ("a public alias to a binary and config_setting",
+                 'config_setting(\n    name = "c",\n'
+                 '    constraint_values = [],\n)\n'
+                 'cc_binary(\n    name = "a",\n'
+                 '    visibility = ["//visibility:public"],\n' + rtms +
+                 'alias(\n    name = "a_alias",\n    actual = ":a",\n'
+                 '    visibility = ["//visibility:public"],\n)\n')):
             with self.subTest(name):
                 failures, out = run_public_library_deps(
                     extra={"talOS/introspection/BUILD": build})
                 self.assertEqual(failures, 0, out)
+        # A cc_library depending on an alias to a cc_binary must still fail
+        # closed even after the public alias itself was walked first.
+        failures, out = run_public_library_deps(
+            extra={"talOS/introspection/BUILD":
+                   'cc_binary(\n    name = "bin",\n'
+                   '    visibility = ["//visibility:public"],\n' + rtms +
+                   'alias(\n    name = "a_alias",\n    actual = ":bin",\n'
+                   '    visibility = ["//visibility:public"],\n)\n'
+                   'cc_library(\n    name = "z_lib",\n'
+                   '    deps = [":a_alias"],\n'
+                   '    visibility = ["//visibility:public"],\n)\n'})
+        self.assertEqual(failures, 1, out)
+        self.assertIn("//talOS/introspection:bin is a cc_binary", out)
         failures, out = run_public_library_deps(
             extra={"talOS/introspection/BUILD":
                    'cc_library(\n    name = "a",\n'

@@ -1,6 +1,6 @@
 #pragma once
 
-// Phoenix 6 2027 configuration builders and defense-in-depth request checks for
+// Phoenix 6 configuration builders and defense-in-depth request checks for
 // SystemCore (`--config=systemcore`), matching the RoboRIO gateway's
 // PhoenixBackend / PhoenixBackendIo / VoltageDutyCap contracts.
 

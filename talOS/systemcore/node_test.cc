@@ -305,10 +305,10 @@ TEST(SystemCoreNodeTest, UncommissionedRobotBlocksActuationAndReportsFeedback) {
       .valid = true,
       .position_rot = 0.125,
       .velocity_rps = -0.25,
-      .pitch_rot = 0.01,
-      .roll_rot = -0.02,
       .position_age_us = 1200,
       .velocity_age_us = 1200,
+      .pitch_rot = 0.01,
+      .roll_rot = -0.02,
   };
 
   SystemCoreNode node{std::move(cfg), std::move(fake),

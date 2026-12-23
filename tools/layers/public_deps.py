@@ -82,6 +82,7 @@ RULE_SOURCES = {
     "cc_library": _rules_cc("cc_library"),
     "cc_shared_library": _rules_cc("cc_shared_library"),
     "cc_test": _rules_cc("cc_test"),
+    "config_setting": (None,),
     "config_source_test": ("//talOS/build:config_source_test.bzl",),
     "config_source_tree": ("//talOS/build:config_source_test.bzl",),
     "constraint_setting": (None,),
@@ -669,24 +670,28 @@ def run_public_library_deps_checks(files, read, out=sys.stdout):
 
     # A target is judged once, from the first start that reaches it: the
     # libraries every robot node links first, so a finding names the
-    # shortest chain from them.
+    # shortest chain from them. `seen_alias_only` prevents an alias-only walk
+    # to a non-header rule (e.g. a public alias to a cc_binary) from masking a
+    # later non-alias edge from a cc_library to that same alias/target.
     seen = set()
+    seen_alias_only = set()
     for library in dict.fromkeys(PUBLIC_FRAMEWORK_LIBRARIES +
                                  tuple(sorted(starts))):
         if library not in starts:
             continue
         # (target, the chain of labels from the start to it, whether it
-        # was reached as a file)
-        stack = [(library, (f"//{library}",), False)]
+        # was reached as a file, whether every step so far was an alias)
+        stack = [(library, (f"//{library}",), False, True)]
         while stack:
-            target, chain, as_file = stack.pop()
-            if target in seen:
+            target, chain, as_file, via_alias_only = stack.pop()
+            if target in seen or (via_alias_only and
+                                  target in seen_alias_only):
                 continue
-            seen.add(target)
             via = " -> ".join(chain)
             pkg, name = target.split(":", 1)
             found = package_rules(pkg)
             if found[0] is None:
+                seen.add(target)
                 violation(f"{via}: {found[1]} (fail closed)")
                 continue
             build, rules, bindings, loads, _, _, outputs = found
@@ -700,8 +705,10 @@ def run_public_library_deps_checks(files, read, out=sys.stdout):
                 calls = outputs.get(name, [])
             if not calls and as_file:
                 # A source file: whose it is was judged where it is listed.
+                seen.add(target)
                 continue
             if len(calls) != 1:
+                seen.add(target)
                 violation(f"{build}: {len(calls)} rules named '{name}', "
                           f"expected one ({via}; fail closed)")
                 continue
@@ -709,10 +716,22 @@ def run_public_library_deps_checks(files, read, out=sys.stdout):
             kind = _rule_kind(call.func, loads)
             attr = HEADER_KINDS.get(kind)
             if attr is None and kind not in FILE_ATTRS:
+                # A public alias to a known non-header rule (e.g. a cc_binary
+                # such as //talOS/systemcore:hardware_node) exposes no headers,
+                # just like a public cc_binary itself. Non-alias edges (deps or
+                # file attrs) and unknown rule kinds still fail closed.
+                if via_alias_only and len(chain) > 1 and kind in RULE_SOURCES:
+                    seen_alias_only.add(target)
+                    continue
+                seen.add(target)
                 violation(f"{build}:{call.lineno}: //{target} is a {kind}, "
                           f"whose dependencies the check cannot see ({via}; "
                           f"fail closed)")
                 continue
+            if via_alias_only and kind == "alias":
+                seen_alias_only.add(target)
+            else:
+                seen.add(target)
             # (line, label as written, attribute, whether a file attribute)
             edges = []
             if kind in MESSAGE_MACROS:
@@ -780,7 +799,8 @@ def run_public_library_deps_checks(files, read, out=sys.stdout):
                               f"REQ-SAFE-27)")
                 else:
                     stack.append((reached, chain + (f"//{reached}",),
-                                  file_edge))
+                                  file_edge,
+                                  via_alias_only and kind == "alias"))
     if not failures:
         print(f"Public library deps check passed ({len(set(starts))} talOS "
               f"targets robot code may depend on and the rules and files "
