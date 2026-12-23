@@ -461,6 +461,22 @@
         ]
       }
     },
+    "//third_party:systemcore_sdk.bzl%systemcore_sdk_ext": {
+      "general": {
+        "bzlTransitiveDigest": "J7bqWxr2e7I9YT8ONwjCt2ZQwISsFIYF8cZwDZTWRuI=",
+        "usagesDigest": "kut9ZJFtLVSfiEojqBSeTEh1lzc3kRagMC+IK/+7+X8=",
+        "recordedFileInputs": {},
+        "recordedDirentsInputs": {},
+        "envVariables": {},
+        "generatedRepoSpecs": {
+          "systemcore_sdk": {
+            "repoRuleId": "@@//third_party:systemcore_sdk.bzl%_systemcore_sdk_repo",
+            "attributes": {}
+          }
+        },
+        "recordedRepoMappingEntries": []
+      }
+    },
     "@@aspect_rules_esbuild+//esbuild:extensions.bzl%esbuild": {
       "general": {
         "bzlTransitiveDigest": "XtlYG+lHTTIYhQQBLcwYjNqJ+AAsHLoENj3r0PIt6Lo=",

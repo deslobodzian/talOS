@@ -216,3 +216,11 @@ use_repo(
 )
 
 register_toolchains("//talOS/build/toolchains/systemcore:all")
+
+# Hermetic WPILib 2027, MrcLib, and CTRE Phoenix 6 SystemCore libraries
+# (REQ-DEV-34). Fetched lazily only when building --config=systemcore targets.
+systemcore_sdk = use_extension(
+    "//third_party:systemcore_sdk.bzl",
+    "systemcore_sdk_ext",
+)
+use_repo(systemcore_sdk, "systemcore_sdk")

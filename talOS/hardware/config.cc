@@ -285,9 +285,23 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
   std::size_t id_count = 0;
   std::array<std::string_view, kMaxTotalDevices> names{};
   std::size_t name_count = 0;
-  std::array<std::pair<std::string_view, int>,
-             kMaxMotors + kMaxSensors + kMaxLeds>
-      addresses{};
+  // FRC 29-bit extended CAN arbitration IDs namespace the 6-bit device ID
+  // (0..62) per (bus, HAL_CANDeviceType): e.g. TalonFX 0, CANcoder 0, and
+  // Pigeon2 0 coexist legally on one bus, whereas TalonFX and TalonFXS share
+  // the motor-controller namespace and still collide on identical IDs.
+  enum class CanDeviceClass : uint8_t {
+    kMotorController,
+    kEncoder,
+    kGyro,
+    kDistanceSensor,
+    kMiscellaneous,
+  };
+  struct CanAddress {
+    std::string_view bus;
+    CanDeviceClass device_class{CanDeviceClass::kMotorController};
+    int can_id{0};
+  };
+  std::array<CanAddress, kMaxMotors + kMaxSensors + kMaxLeds> addresses{};
   std::size_t address_count = 0;
   std::array<PinOwner, kMaxDioChannel + 1> dio_owners{};
   std::array<PinOwner, 8> analog_owners{};
@@ -312,11 +326,16 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
     names[name_count++] = name;
     return true;
   };
-  const auto insert_address = [&](std::string_view bus, int can) {
+  const auto insert_address = [&](std::string_view bus,
+                                  CanDeviceClass device_class, int can) {
     for (std::size_t i = 0; i < address_count; ++i) {
-      if (addresses[i].first == bus && addresses[i].second == can) return false;
+      if (addresses[i].bus == bus &&
+          addresses[i].device_class == device_class &&
+          addresses[i].can_id == can) {
+        return false;
+      }
     }
-    addresses[address_count++] = {bus, can};
+    addresses[address_count++] = {bus, device_class, can};
     return true;
   };
   // `kind` `name`'s `key` = `channel` takes `owners[pin]`, the holder of
@@ -363,9 +382,9 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
     return true;
   };
 
-  auto device = [&](std::string_view kind, uint16_t id,
-                    const ConfigString& name, const ConfigString& bus,
-                    int can) -> bool {
+  auto device = [&](std::string_view kind, CanDeviceClass device_class,
+                    uint16_t id, const ConfigString& name,
+                    const ConfigString& bus, int can) -> bool {
     if (!check_base(id, name)) return false;
     if (bus.empty() || bus.overflowed() || bus.size() > kMaxConfigNameLength) {
       return fail("invalid CAN bus name");
@@ -374,17 +393,25 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
     if (can < 0 || can > 62) {
       return refuse_key(kind, name.view(), "can_id", can, "is outside [0, 62]");
     }
-    if (!insert_address(bus.view(), can)) {
+    if (!insert_address(bus.view(), device_class, can)) {
       return fail("duplicate CAN address on a bus");
     }
     return true;
   };
 
   for (const auto& s : c.sensors) {
-    if (!device("sensor", s.id, s.name, s.bus, s.can_id)) return false;
-    if (!(s.kind == SensorKind::kCANcoder || s.kind == SensorKind::kPigeon2 ||
-          s.kind == SensorKind::kCANrange)) {
+    CanDeviceClass sensor_class = CanDeviceClass::kEncoder;
+    if (s.kind == SensorKind::kCANcoder) {
+      sensor_class = CanDeviceClass::kEncoder;
+    } else if (s.kind == SensorKind::kPigeon2) {
+      sensor_class = CanDeviceClass::kGyro;
+    } else if (s.kind == SensorKind::kCANrange) {
+      sensor_class = CanDeviceClass::kDistanceSensor;
+    } else {
       return fail("unknown sensor kind");
+    }
+    if (!device("sensor", sensor_class, s.id, s.name, s.bus, s.can_id)) {
+      return false;
     }
     if (!(std::isfinite(s.offset_rot) && s.offset_rot >= -0.5 &&
           s.offset_rot < 0.5)) {
@@ -443,7 +470,10 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
     }
   }
   for (const auto& l : c.leds) {
-    if (!device("LED", l.id, l.name, l.bus, l.can_id)) return false;
+    if (!device("LED", CanDeviceClass::kMiscellaneous, l.id, l.name, l.bus,
+                l.can_id)) {
+      return false;
+    }
     if (l.strip_type > LedStripType::kBrgw) return fail("unknown strip type");
     if (!(std::isfinite(l.brightness) && l.brightness >= 0.0 &&
           l.brightness <= 1.0)) {
@@ -456,7 +486,10 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
     }
   }
   for (const auto& m : c.motors) {
-    if (!device("motor", m.id, m.name, m.bus, m.can_id)) return false;
+    if (!device("motor", CanDeviceClass::kMotorController, m.id, m.name, m.bus,
+                m.can_id)) {
+      return false;
+    }
     if (m.master_id != 0) {
       if (m.master_id == m.id) return fail("motor cannot follow itself");
       const MotorConfig* master = nullptr;

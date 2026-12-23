@@ -34,6 +34,7 @@ ON_THE_STACK = (
     "talOS/python",
     "talOS/rtms_udp",
     "talOS/simulation",
+    "talOS/systemcore",
     "talOS/telemetry",
     "talOS/teleop",
 )
@@ -142,6 +143,8 @@ _PRIVILEGED_FRAMEWORK_LIBRARIES = (
     "talOS/teleop:teleop",
     "talOS/node_api:node_api",
     "talOS/bridge:node_lib",
+    "talOS/systemcore:node_lib",
+    "talOS/systemcore:hal_backend",
     "talOS/rtms_udp:node",
     "talOS/rtms_udp:relay",
     "talOS/rtms_udp:udp_link",
@@ -216,6 +219,7 @@ REVIEW_FORBIDDEN_DIRECT_DEPS = (
     "talOS/ipc/...",
     "talOS/protocol/...",
     "talOS/bridge/...",
+    "talOS/systemcore/...",
 )
 REVIEW_FORBIDDEN_TRANSITIVE_DEPS = (
     "talOS/rtms:rtms",
@@ -229,6 +233,9 @@ REVIEW_FORBIDDEN_TRANSITIVE_DEPS = (
     "talOS/memory:shared_memory",
     "talOS/bridge:node_lib",
     "talOS/bridge:hardware_node",
+    "talOS/systemcore:node_lib",
+    "talOS/systemcore:hardware_node",
+    "talOS/systemcore:systemcore_node",
     "talOS/node/...",
     "talOS/devices/...",
 )

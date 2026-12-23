@@ -450,5 +450,77 @@ TEST(ConfigValidate, SlotGainsAllowFiniteNegativeSAndGOnly) {
   }
 }
 
+// FRC 29-bit CAN arbitration IDs namespace the 6-bit device ID per device type
+// (HAL_CANDeviceType): a TalonFX, CANcoder, Pigeon2, CANrange, and CANdle may
+// all share can_id = 0 on the same bus, while two devices of the same CAN
+// class (including TalonFX + TalonFXS) still collide and are refused.
+// REQ-CONTRACT-17
+TEST(ConfigValidate, CanIdsAreNamespacedPerDeviceTypeOnABus) {
+  Config c;
+  MotorConfig fx;
+  fx.id = 1;
+  fx.name = "fl_drive";
+  fx.controller = ControllerKind::kTalonFX;
+  fx.bus = "DriveTrain";
+  fx.can_id = 0;
+  c.motors.push_back(fx);
+
+  SensorConfig enc;
+  enc.id = 2;
+  enc.name = "br_encoder";
+  enc.kind = SensorKind::kCANcoder;
+  enc.bus = "DriveTrain";
+  enc.can_id = 0;
+  c.sensors.push_back(enc);
+
+  SensorConfig gyro;
+  gyro.id = 3;
+  gyro.name = "imu";
+  gyro.kind = SensorKind::kPigeon2;
+  gyro.bus = "DriveTrain";
+  gyro.can_id = 0;
+  c.sensors.push_back(gyro);
+
+  SensorConfig range;
+  range.id = 4;
+  range.name = "front_range";
+  range.kind = SensorKind::kCANrange;
+  range.bus = "DriveTrain";
+  range.can_id = 0;
+  c.sensors.push_back(range);
+
+  LedConfig led;
+  led.id = 5;
+  led.name = "status_led";
+  led.bus = "DriveTrain";
+  led.can_id = 0;
+  c.leds.push_back(led);
+
+  EXPECT_TRUE(IsValid(c));
+  EXPECT_NO_THROW(Validate(c));
+
+  // Two motor controllers (TalonFX + TalonFXS) on the same bus still collide.
+  Config motor_collision = c;
+  MotorConfig fxs;
+  fxs.id = 6;
+  fxs.name = "roller";
+  fxs.controller = ControllerKind::kTalonFXS;
+  fxs.motor_arrangement = MotorArrangement::kMinionJst;
+  fxs.bus = "DriveTrain";
+  fxs.can_id = 0;
+  motor_collision.motors.push_back(fxs);
+  EXPECT_FALSE(IsValid(motor_collision));
+  EXPECT_THROW(Validate(motor_collision), std::invalid_argument);
+
+  // Two CANcoders on the same bus still collide.
+  Config enc_collision = c;
+  SensorConfig enc2 = enc;
+  enc2.id = 7;
+  enc2.name = "fl_encoder";
+  enc_collision.sensors.push_back(enc2);
+  EXPECT_FALSE(IsValid(enc_collision));
+  EXPECT_THROW(Validate(enc_collision), std::invalid_argument);
+}
+
 }  // namespace
 }  // namespace talos::hardware

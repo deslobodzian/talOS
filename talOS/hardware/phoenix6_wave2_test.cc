@@ -255,10 +255,15 @@ TEST(Phoenix6Wave2, CandleValidationWireCodecAndFailClosedNeutral) {
   c.leds.push_back(led);
   ASSERT_NO_THROW(Validate(c));
 
-  // Duplicate CAN ID with a motor is refused.
+  // Duplicate CAN ID on another CANdle on the same bus is refused, while a
+  // motor on the same numeric ID is valid (distinct FRC CAN device types).
   Config dup = c;
-  dup.motors.push_back(BaseMotor(2, "m", 30));
+  dup.leds.push_back(
+      LedConfig{2, "other", 30, "rio", LedStripType::kGrb, 0.5, 8});
   EXPECT_THROW(Validate(dup), std::invalid_argument);
+  Config coexists = c;
+  coexists.motors.push_back(BaseMotor(2, "m", 30));
+  EXPECT_NO_THROW(Validate(coexists));
 
   // Brightness outside [0, 1] is refused.
   Config bad = c;
