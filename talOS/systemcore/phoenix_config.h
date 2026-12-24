@@ -5,6 +5,7 @@
 // PhoenixBackend / PhoenixBackendIo / VoltageDutyCap contracts.
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <ctre/phoenix6/CANcoder.hpp>
@@ -13,6 +14,7 @@
 #include <ctre/phoenix6/Pigeon2.hpp>
 #include <ctre/phoenix6/TalonFX.hpp>
 #include <ctre/phoenix6/TalonFXS.hpp>
+#include <thread>
 
 #include "talOS/hardware/config.h"
 #include "talOS/hardware/gate.h"
@@ -27,12 +29,27 @@ inline constexpr double kMinValidBatteryV =
     talos::systemcore::kMinValidBatteryV;
 inline constexpr uint8_t kMaxClosedLoopSlot = 2;
 inline constexpr int kConfigRetryAttempts = 5;
+// Right after SetSystemcoreCANSpeed switches can_s2 to CAN FD on cold boot,
+// Phoenix's Season Pass team-number heartbeat can take ~100-300 ms to unlock
+// Pro features on the first FusedCANcoder TalonFX. Retry with brief backoff
+// specifically on UsingProFeatureOnUnlicensedDevice before failing closed.
+inline constexpr int kProLicenseRetryAttempts = 15;
+inline constexpr int kProLicenseRetryDelayMs = 100;
 
 template <typename Call>
 inline ctre::phoenix::StatusCode Retry(Call&& call) {
   ctre::phoenix::StatusCode status = call();
-  for (int attempt = 1; attempt < kConfigRetryAttempts && !status.IsOK();
-       ++attempt) {
+  int max_attempts =
+      status == ctre::phoenix::StatusCode::UsingProFeatureOnUnlicensedDevice
+          ? kProLicenseRetryAttempts
+          : kConfigRetryAttempts;
+  for (int attempt = 1; attempt < max_attempts && !status.IsOK(); ++attempt) {
+    if (status ==
+        ctre::phoenix::StatusCode::UsingProFeatureOnUnlicensedDevice) {
+      max_attempts = kProLicenseRetryAttempts;
+      std::this_thread::sleep_for(
+          std::chrono::milliseconds{kProLicenseRetryDelayMs});
+    }
     status = call();
   }
   return status;
