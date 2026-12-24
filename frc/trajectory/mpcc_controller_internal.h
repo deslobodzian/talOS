@@ -31,11 +31,12 @@ struct AdmmRhoWeights {
 };
 
 // Diagonal/block ADMM penalty weights matched to the Hessian scale of each
-// state and control block.
+// state and control block. rho_f is on wheel forces in units of g, where the
+// acceleration limits bind.
 inline AdmmRhoWeights MakeAdmmRhoWeights(double admm_rho) noexcept {
   return {
-      8.0 * admm_rho, 2.0 * admm_rho,  1.0 * admm_rho,  4.0 * admm_rho,
-      0.2 * admm_rho, 0.25 * admm_rho, 0.35 * admm_rho,
+      8.0 * admm_rho, 2.0 * admm_rho, 1.0 * admm_rho,  4.0 * admm_rho,
+      0.2 * admm_rho, 2.0 * admm_rho, 0.35 * admm_rho,
   };
 }
 

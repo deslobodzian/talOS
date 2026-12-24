@@ -145,11 +145,33 @@ cc_test(
     ],
 )
 
+cc_library(
+    name = "mpcc_test_support",
+    testonly = True,
+    hdrs = ["mpcc_test_support.h"],
+    deps = [
+        ":trajectory",
+        "//talOS/geometry",
+    ],
+)
+
+cc_test(
+    name = "mpcc_command_limits_test",
+    size = "small",
+    srcs = ["mpcc_command_limits_test.cc"],
+    deps = [
+        ":mpcc_test_support",
+        ":trajectory",
+        "@googletest//:gtest_main",
+    ],
+)
+
 cc_test(
     name = "mpcc_controller_test",
     size = "small",
     srcs = ["mpcc_controller_test.cc"],
     deps = [
+        ":mpcc_test_support",
         ":trajectory",
         "//talOS/process:test_support",
         "@googletest//:gtest_main",

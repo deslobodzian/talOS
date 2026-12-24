@@ -8,7 +8,8 @@
 // corridor and soft circular-obstacle half-spaces:
 // - When `config.dynamics` is unset: fast 4-input field-acceleration
 //   bounded-iteration Riccati-ADMM (`u = [ax, ay, alpha, v_s]`).
-// - When `config.dynamics` is set: bounded-iteration convex per-wheel-force
+// - When `config.dynamics` is set (the acceleration limits below still hold):
+//   bounded-iteration convex per-wheel-force
 //   Real-Time Iteration (RTI) TV-LQR Riccati-ADMM (`u = [f_0x, f_0y, ...,
 //   f_3x, f_3y, v_s]`, internally normalized by static wheel normal force
 //   `mass_kg * g / module_count`) with per-stage frozen `Disk ∩ Strip`
@@ -75,6 +76,13 @@ struct MpccConfig {
   // so one delayed tick never integrates an unbounded velocity jump. Validated
   // finite in (0, 1.0].
   double max_step_s = 0.1;
+  // How far the drivetrain's velocity may trail the command, as seconds of the
+  // stage acceleration limit. The plan starts from the last command, kept
+  // within this window of the measurement: starting from the measurement alone
+  // would lose the part of every planned acceleration the drivetrain still lags
+  // by, and an unbounded command would wind up while the robot is held or
+  // shoved.
+  double velocity_lag_s = 0.06;
   double fallback_contour_gain = 2.0;
   double fallback_heading_gain = 2.0;
 
@@ -247,6 +255,7 @@ class MpccController {
   using DynControlVec = Eigen::Matrix<double, kDynNu, 1>;
   using DynInputMat = Eigen::Matrix<double, kNx, kDynNu>;
   using DynControlMat = Eigen::Matrix<double, kDynNu, kDynNu>;
+  using WheelForceVec = Eigen::Matrix<double, kDynNu - 1, 1>;
   using WrenchToAccelMat = Eigen::Matrix<double, 3, kDynNu - 1>;
 
   struct StageObstacle {
@@ -317,6 +326,9 @@ class MpccController {
 
   StateMat StageRhoXMat(int k) const noexcept;
   StateVec ApplyStageRhoX(int k, const StateVec& v) const noexcept;
+  // Moves normalized wheel forces the least distance that brings the chassis
+  // acceleration inside a_max_mps2 and max_angular_accel_radps2.
+  void LimitChassisAccel(double a_max_mps2, WheelForceVec& u) const noexcept;
   void ProjectStates(const StateVec& x0, double s0, double active_end_s,
                      double w_max_global, double& r_prim, double& r_dual,
                      double& norm_prim, double& norm_dual,
@@ -346,9 +358,14 @@ class MpccController {
   // Precomputed constant dynamic-mode matrices in normalized wheel-force
   // coordinates (`u_scaled = f / force_scale_n_`, populated in constructor).
   WrenchToAccelMat w_body_scaled_ = WrenchToAccelMat::Zero();
+  // Minimum-norm wheel forces for a chassis acceleration.
+  Eigen::Matrix<double, kDynNu - 1, 3> accel_to_wheels_ =
+      Eigen::Matrix<double, kDynNu - 1, 3>::Zero();
   DynControlMat dyn_r_mat_ = DynControlMat::Zero();
   double force_scale_n_ = 147.09975;
 
+  // Field-frame velocity of the last command (see MpccConfig::velocity_lag_s).
+  std::optional<ChassisSpeeds> last_command_;
   double s_hint_ = 0.0;
   std::size_t stop_index_ = 0;
   bool has_warm_start_ = false;

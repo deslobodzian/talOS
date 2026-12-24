@@ -449,6 +449,16 @@ bool MpccController::RunRiccatiAdmm(
   return solve_ok;
 }
 
+void MpccController::LimitChassisAccel(double a_max_mps2,
+                                       WheelForceVec& u) const noexcept {
+  const Eigen::Vector3d accel = w_body_scaled_ * u;
+  Eigen::Vector3d limited = accel;
+  detail::ClampDisk2D(limited(0), limited(1), a_max_mps2);
+  limited(2) = std::clamp(accel(2), -config_.max_angular_accel_radps2,
+                          config_.max_angular_accel_radps2);
+  if (limited != accel) u += accel_to_wheels_ * (limited - accel);
+}
+
 bool MpccController::SolveDynamicAdmm(
     const StateVec& x0, double s0, double active_end_s, double myaw,
     double vx_f, double vy_f, double measured_omega_radps, double w_max_global,
@@ -574,14 +584,16 @@ bool MpccController::SolveDynamicAdmm(
       [&](int k, const DynControlVec& u_tilde) noexcept {
         const DynStageConstraint& ds = ws_.dyn_stage[k];
         DynControlVec z_new = DynControlVec::Zero();
+        WheelForceVec forces = u_tilde.head<kDynNu - 1>();
+        LimitChassisAccel(ws_.stage[k].a_max, forces);
         for (std::size_t i = 0; i < n_mod; ++i) {
           const WheelStageBound& wb = ds.wheels[i];
           const double r_scaled = std::isfinite(wb.max_radius_n)
                                       ? wb.max_radius_n * inv_f_scale
                                       : wb.max_radius_n;
           const WheelForce2D proj = ProjectDiskIntersectStrip(
-              u_tilde(static_cast<int>(2 * i)),
-              u_tilde(static_cast<int>(2 * i + 1)), wb.ux, wb.uy, r_scaled,
+              forces(static_cast<int>(2 * i)),
+              forces(static_cast<int>(2 * i + 1)), wb.ux, wb.uy, r_scaled,
               wb.min_long_n * inv_f_scale, wb.max_long_n * inv_f_scale);
           z_new(static_cast<int>(2 * i)) = proj.fx_n;
           z_new(static_cast<int>(2 * i + 1)) = proj.fy_n;
@@ -701,6 +713,27 @@ bool MpccController::SolveDynamicAdmm(
         // only lowers current (never re-violating sag) while keeping unloaded
         // wheels strictly within the post-sag normal-force friction circle.
         tighten_load_transfer();
+      }
+      // The wheel projections above can push an unequally loaded chassis back
+      // over its acceleration limits. Scaling every force toward zero restores
+      // them and keeps each wheel inside its own bounds, which contain zero
+      // unless the wheel is above free speed; re-projecting covers that case.
+      const Eigen::Vector3d accel =
+          w_body_scaled_ * ctrl->z_u[k].head<kDynNu - 1>();
+      const double over =
+          std::max(std::hypot(accel(0), accel(1)) / ws_.stage[k].a_max,
+                   std::abs(accel(2)) / config_.max_angular_accel_radps2);
+      if (over > 1.0) {
+        for (std::size_t i = 0; i < n_mod; ++i) {
+          const WheelStageBound& wb = ds.wheels[i];
+          const int c0 = static_cast<int>(2 * i);
+          const WheelForce2D p = ProjectDiskIntersectStrip(
+              ctrl->z_u[k](c0) / over * force_scale_n_,
+              ctrl->z_u[k](c0 + 1) / over * force_scale_n_, wb.ux, wb.uy,
+              wb.max_radius_n, wb.min_long_n, wb.max_long_n);
+          ctrl->z_u[k](c0) = p.fx_n * inv_f_scale;
+          ctrl->z_u[k](c0 + 1) = p.fy_n * inv_f_scale;
+        }
       }
       if (!ctrl->z_u[k].allFinite()) {
         solve_ok = false;
