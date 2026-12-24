@@ -222,3 +222,19 @@ export const IconSearch: React.FC<IconProps> = ({size = 16}) => (
     <path d="M11.6 11.6L15 15" />
   </svg>
 );
+
+export const IconGate: React.FC<IconProps> = ({size = 16}) => (
+  <svg {...base(size)}>
+    <path d="M3 4.5h12M3 13.5h12" />
+    <path d="M4.5 9h9M10.5 6.5L13.5 9l-3 2.5" />
+  </svg>
+);
+
+export const IconZone: React.FC<IconProps> = ({size = 16}) => (
+  <svg {...base(size)}>
+    <path d="M4.5 4v10M13.5 4v10" />
+    <path d="M4.5 9h9" strokeDasharray="2.5 2" />
+    <circle cx="4.5" cy="9" r="1.5" fill="currentColor" stroke="none" />
+    <circle cx="13.5" cy="9" r="1.5" fill="currentColor" stroke="none" />
+  </svg>
+);

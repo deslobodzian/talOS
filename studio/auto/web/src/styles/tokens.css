@@ -99,6 +99,24 @@
   --canvas-live-trail: #0f6e3d;
   --canvas-live-pose: #0f6e3d;
   --canvas-live-stale: #8a4b00;
+  --canvas-keepout-fill: rgba(52, 64, 80, 0.14);
+  --canvas-keepout-stroke: #475569;
+  --canvas-keepout-hatch: rgba(52, 64, 80, 0.24);
+  --canvas-rollout-track: #0b5ed7;
+  --canvas-rollout-warn: #c47400;
+  --canvas-rollout-error: #c2252b;
+  --canvas-envelope-fill: rgba(20, 86, 184, 0.08);
+  --canvas-envelope-stroke: rgba(52, 64, 80, 0.28);
+  --canvas-envelope-warn-fill: rgba(196, 116, 0, 0.22);
+  --canvas-envelope-warn-stroke: #c47400;
+  --canvas-envelope-error-fill: rgba(194, 37, 43, 0.26);
+  --canvas-envelope-error-stroke: #c2252b;
+  --canvas-gate-fill: rgba(92, 51, 153, 0.12);
+  --canvas-gate-wall: #5c3399;
+  --canvas-gate-selected: #131820;
+  --canvas-gate-heading: #0f6e3d;
+  --canvas-zone-fill: rgba(196, 116, 0, 0.12);
+  --canvas-zone-handle: #8a4b00;
 
   /* Traction strip tokens (Light) */
   --strip-speed-actual: #1456b8;
@@ -197,6 +215,24 @@
     --canvas-live-trail: #48cf8e;
     --canvas-live-pose: #48cf8e;
     --canvas-live-stale: #f0ad4e;
+    --canvas-keepout-fill: rgba(148, 163, 184, 0.16);
+    --canvas-keepout-stroke: #94a3b8;
+    --canvas-keepout-hatch: rgba(148, 163, 184, 0.26);
+    --canvas-rollout-track: #63aeff;
+    --canvas-rollout-warn: #f0ad4e;
+    --canvas-rollout-error: #ff5c66;
+    --canvas-envelope-fill: rgba(99, 174, 255, 0.1);
+    --canvas-envelope-stroke: rgba(148, 163, 184, 0.34);
+    --canvas-envelope-warn-fill: rgba(240, 173, 78, 0.24);
+    --canvas-envelope-warn-stroke: #f0ad4e;
+    --canvas-envelope-error-fill: rgba(255, 92, 102, 0.28);
+    --canvas-envelope-error-stroke: #ff5c66;
+    --canvas-gate-fill: rgba(202, 168, 255, 0.16);
+    --canvas-gate-wall: #caa8ff;
+    --canvas-gate-selected: #ffffff;
+    --canvas-gate-heading: #48cf8e;
+    --canvas-zone-fill: rgba(240, 173, 78, 0.14);
+    --canvas-zone-handle: #f0ad4e;
 
     /* Traction strip tokens (Dark) */
     --strip-speed-actual: #63aeff;
@@ -295,6 +331,24 @@
   --canvas-live-trail: #48cf8e;
   --canvas-live-pose: #48cf8e;
   --canvas-live-stale: #f0ad4e;
+  --canvas-keepout-fill: rgba(148, 163, 184, 0.16);
+  --canvas-keepout-stroke: #94a3b8;
+  --canvas-keepout-hatch: rgba(148, 163, 184, 0.26);
+  --canvas-rollout-track: #63aeff;
+  --canvas-rollout-warn: #f0ad4e;
+  --canvas-rollout-error: #ff5c66;
+  --canvas-envelope-fill: rgba(99, 174, 255, 0.1);
+  --canvas-envelope-stroke: rgba(148, 163, 184, 0.34);
+  --canvas-envelope-warn-fill: rgba(240, 173, 78, 0.24);
+  --canvas-envelope-warn-stroke: #f0ad4e;
+  --canvas-envelope-error-fill: rgba(255, 92, 102, 0.28);
+  --canvas-envelope-error-stroke: #ff5c66;
+  --canvas-gate-fill: rgba(202, 168, 255, 0.16);
+  --canvas-gate-wall: #caa8ff;
+  --canvas-gate-selected: #ffffff;
+  --canvas-gate-heading: #48cf8e;
+  --canvas-zone-fill: rgba(240, 173, 78, 0.14);
+  --canvas-zone-handle: #f0ad4e;
 
   /* Traction strip tokens (Dark) */
   --strip-speed-actual: #63aeff;

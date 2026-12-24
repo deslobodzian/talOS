@@ -1741,6 +1741,118 @@ button.warning-chip:hover {
   font-weight: 600;
 }
 
+/* MPCC Rollout summary card, lag assumption badge, and Gate inspector */
+.rollout-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rollout-summary-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+}
+
+.rollout-clearance-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-1);
+  padding-top: 4px;
+  margin-top: 2px;
+  border-top: var(--border-width) solid var(--border);
+  font-size: 11.5px;
+}
+
+.lag-assumption-badge {
+  white-space: normal;
+  line-height: 1.35;
+  font-size: 11px;
+  padding: 4px 8px;
+}
+
+.gate-inspector {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.gate-heading-presets {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.gate-headings-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.gate-heading-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px;
+  align-items: center;
+}
+
+/* Compact on-canvas rollout / centerline / clearance legend */
+.field-legend {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 4px 9px;
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  font-size: 11px;
+  color: var(--text-secondary);
+  pointer-events: none;
+}
+
+.field-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.legend-line {
+  display: inline-block;
+  width: 16px;
+  height: 0;
+}
+
+.legend-line-dashed {
+  border-top: 2px dashed var(--canvas-path);
+}
+
+.legend-line-solid {
+  border-top: 2.5px solid var(--canvas-rollout-track);
+}
+
+.field-legend-clearance[data-tone='ok'] {
+  color: var(--ok);
+  font-weight: 600;
+}
+
+.field-legend-clearance[data-tone='warn'] {
+  color: var(--warn);
+  font-weight: 600;
+}
+
+.field-legend-clearance[data-tone='error'] {
+  color: var(--error);
+  font-weight: 600;
+}
+
 details.dyn-disclosure > summary {
   list-style: none;
 }

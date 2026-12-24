@@ -25,16 +25,25 @@ import type {
   SpatialWaypoint,
 } from '../types';
 
+import {computeGateLaneGeometry, pointInConvexQuad} from './canvas_geometry';
+
 const HANDLE_HIT_RADIUS_PX = 13;
 const HEADING_HIT_RADIUS_PX = 12;
 const WAYPOINT_HIT_RADIUS_PX = 15;
 const EVENT_HIT_RADIUS_PX = 15;
+const GATE_HANDLE_HIT_RADIUS_PX = 14;
+const ZONE_HANDLE_HIT_RADIUS_PX = 13;
 const PATH_SCRUB_HIT_RADIUS_PX = 18;
 const FIELD_MARGIN_M = 0.1;
 
 export type CanvasHitResult =
   | {kind: 'tangent'; index: number; sign: 1 | -1}
   | {kind: 'heading'; index: number}
+  | {kind: 'gate_entry'; index: number}
+  | {kind: 'gate_exit'; index: number}
+  | {kind: 'gate_body'; index: number}
+  | {kind: 'zone_start'; index: number}
+  | {kind: 'zone_end'; index: number}
   | {kind: 'waypoint'; index: number}
   | {kind: 'event'; index: number; s_m: number}
   | {kind: 'obstacle'; index: number}
@@ -130,6 +139,63 @@ export function hitTestFieldCanvas(params: {
     }
   }
 
+  // 1b. Gate entry/exit handles (selected gate first, then all gates).
+  const gates = spec.gates ?? [];
+  if (gates.length > 0) {
+    const gateOrder: number[] = [];
+    if (selection?.kind === 'gate' && selection.index < gates.length) {
+      gateOrder.push(selection.index);
+    }
+    for (let i = 0; i < gates.length; i++) {
+      if (i !== (selection?.kind === 'gate' ? selection.index : -1)) {
+        gateOrder.push(i);
+      }
+    }
+    for (const i of gateOrder) {
+      const geom = computeGateLaneGeometry(gates[i], alliance, field, flip);
+      if (!geom) continue;
+      const cEntry = fieldToCanvas(geom.entry.x_m, geom.entry.y_m, proj);
+      const cExit = fieldToCanvas(geom.exit.x_m, geom.exit.y_m, proj);
+      if (Math.hypot(px - cEntry.x, py - cEntry.y) <= GATE_HANDLE_HIT_RADIUS_PX) {
+        return {kind: 'gate_entry', index: i};
+      }
+      if (Math.hypot(px - cExit.x, py - cExit.y) <= GATE_HANDLE_HIT_RADIUS_PX) {
+        return {kind: 'gate_exit', index: i};
+      }
+    }
+  }
+
+  // 1c. Draggable Zone start/end handles along evaluated path.
+  const samples = evaluation?.samples ?? [];
+  if (spec.zones.length > 0 && samples.length >= 2) {
+    const zoneOrder: number[] = [];
+    if (selection?.kind === 'zone' && selection.index < spec.zones.length) {
+      zoneOrder.push(selection.index);
+    }
+    for (let i = 0; i < spec.zones.length; i++) {
+      if (i !== (selection?.kind === 'zone' ? selection.index : -1)) {
+        zoneOrder.push(i);
+      }
+    }
+    for (const i of zoneOrder) {
+      const z = spec.zones[i];
+      const spStart = sampleAtArcLength(samples, z.s_start_m);
+      const spEnd = sampleAtArcLength(samples, z.s_end_m);
+      if (spStart) {
+        const c = fieldToCanvas(spStart.x_m, spStart.y_m, proj);
+        if (Math.hypot(px - c.x, py - c.y) <= ZONE_HANDLE_HIT_RADIUS_PX) {
+          return {kind: 'zone_start', index: i};
+        }
+      }
+      if (spEnd) {
+        const c = fieldToCanvas(spEnd.x_m, spEnd.y_m, proj);
+        if (Math.hypot(px - c.x, py - c.y) <= ZONE_HANDLE_HIT_RADIUS_PX) {
+          return {kind: 'zone_end', index: i};
+        }
+      }
+    }
+  }
+
   // 2. Waypoints.
   for (let i = 0; i < spec.waypoints.length; i++) {
     const wp = spec.waypoints[i];
@@ -160,8 +226,22 @@ export function hitTestFieldCanvas(params: {
     }
   }
 
+  // 4b. Gate lane interior (select or drag whole gate).
+  for (let i = 0; i < gates.length; i++) {
+    const geom = computeGateLaneGeometry(gates[i], alliance, field, flip);
+    if (!geom) continue;
+    const quad = [
+      geom.entry_left,
+      geom.exit_left,
+      geom.exit_right,
+      geom.entry_right,
+    ] as const;
+    if (pointInConvexQuad(displayPt, quad)) {
+      return {kind: 'gate_body', index: i};
+    }
+  }
+
   // 5. Click near evaluated path scrubs ghost position.
-  const samples = evaluation?.samples ?? [];
   if (samples.length > 0) {
     const nearestS = nearestArcLengthForPoint(
       samples,

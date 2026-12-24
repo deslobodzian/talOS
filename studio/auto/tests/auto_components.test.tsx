@@ -65,6 +65,8 @@ import {
   MockAutoClient,
 } from './mock_auto_client';
 
+import './auto_rollout_gates_dom';
+
 const noop = () => {};
 
 const OFFLINE_TELEMETRY: TelemetryConnectionState = {

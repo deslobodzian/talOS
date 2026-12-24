@@ -22,7 +22,9 @@ export type ToolMode =
   | 'add_waypoint'
   | 'insert_waypoint'
   | 'add_obstacle'
-  | 'add_event';
+  | 'add_event'
+  | 'add_gate'
+  | 'add_zone';
 export type LeftRailTab = 'routine' | 'paths' | 'actions' | 'diff';
 export type ActionKind = 'cpp' | 'python' | 'toml' | 'manifest';
 
@@ -60,6 +62,24 @@ export interface AprilTagMarker {
   z_m: number;
   yaw_rad: number;
 }
+
+export interface FieldKeepoutBox {
+  name: string;
+  kind: 'box';
+  x_m: number;
+  y_m: number;
+  length_m: number;
+  width_m: number;
+  yaw_rad: number;
+}
+
+export interface FieldKeepoutPolygon {
+  name: string;
+  kind: 'polygon';
+  vertices: [number, number][];
+}
+
+export type FieldKeepout = FieldKeepoutBox | FieldKeepoutPolygon;
 
 export interface DynamicsSummary {
   mass_kg: number;
@@ -124,6 +144,20 @@ export interface SpatialEventMarker {
   action: string;
 }
 
+export interface SpatialGate {
+  name: string;
+  entry_x_m: number;
+  entry_y_m: number;
+  exit_x_m: number;
+  exit_y_m: number;
+  corridor_left_m: number;
+  corridor_right_m: number;
+  allowed_headings_rad: number[];
+  heading_tolerance_rad?: number;
+  max_linear_mps?: number;
+  pre_entry_align_m?: number;
+}
+
 export interface SpatialPathSpec {
   version: 1;
   name: string;
@@ -135,6 +169,7 @@ export interface SpatialPathSpec {
   zones: SpatialZone[];
   obstacles: SpatialObstacle[];
   events: SpatialEventMarker[];
+  gates?: SpatialGate[];
 }
 
 export interface ProjectPathEntry {
@@ -163,6 +198,18 @@ export interface ActionSummary {
   line?: number;
 }
 
+export interface AutoDriveLimitsSummary {
+  max_linear_mps: number;
+  max_linear_accel_mps2: number;
+  max_angular_radps: number;
+  max_angular_accel_radps2: number;
+  position_tolerance_m: number;
+  yaw_tolerance_rad: number;
+  period_s: number;
+  delay_compensation_s: number;
+  velocity_lag_compensation_s: number;
+}
+
 export interface ProjectResponse {
   mode: 'workspace' | 'demo';
   robot_dir: string;
@@ -170,9 +217,11 @@ export interface ProjectResponse {
   config_sha256: string;
   field: FieldDimensions;
   dynamics: DynamicsSummary;
+  auto_drive_limits?: AutoDriveLimitsSummary;
   robot_footprint: RobotFootprint;
   subsystems: string[];
   apriltags: AprilTagMarker[];
+  field_keepouts?: FieldKeepout[];
   load_warnings: string[];
   paths: ProjectPathEntry[];
   routines: RoutineSpec[];
@@ -210,6 +259,7 @@ export interface EvaluateRequest {
   flip?: AllianceFlip;
   dynamics_override?: DynamicsOverride;
   robot_footprint?: RobotFootprintOverride;
+  clearance_margin_m?: number;
 }
 
 export interface EvaluatedSample {
@@ -228,6 +278,48 @@ export interface EvaluatedSample {
   module_speeds_mps?: [number, number, number, number]; // wheel ground speed m/s
   voltage_v: number;
   routine_t_s?: number;
+  corridor_left_m?: number;
+  corridor_right_m?: number;
+}
+
+export interface GateTraversal {
+  gate_index: number;
+  name: string;
+  s_enter_m: number;
+  s_exit_m: number;
+  forward: boolean;
+  selected_heading_rad: number;
+}
+
+export interface WallClearanceLowSpan {
+  start_index: number;
+  end_index: number;
+  min_clearance_m: number;
+  collided: boolean;
+  worst_sample_index: number;
+  structure_name: string;
+}
+
+export interface AllianceWallCheck {
+  min_clearance_m: number;
+  collided: boolean;
+  below_margin: boolean;
+  structure_name: string;
+}
+
+export interface WallClearanceEvaluation {
+  min_clearance_m: number;
+  collided: boolean;
+  below_margin: boolean;
+  margin_m: number;
+  structure_name: string;
+  worst_sample_index: number;
+  worst_pose: Pose2D;
+  low_clearance_spans: WallClearanceLowSpan[];
+  alliance_checks?: {
+    blue: AllianceWallCheck;
+    red: AllianceWallCheck;
+  };
 }
 
 export interface EvaluatedMarker {
@@ -251,7 +343,13 @@ export interface EvaluationWarning {
   s_m: number;
   message: string;
   step_index?: number;
+  clearance_m?: number;
+  structure_name?: string;
+  alliance?: Alliance;
+  opposite_alliance?: boolean;
 }
+
+export type EvalWarning = EvaluationWarning;
 
 export interface RequestedVsActualSummary {
   max_requested_speed_mps: number;
@@ -267,6 +365,8 @@ export interface EvaluateSuccessResponse {
   samples: EvaluatedSample[];
   markers: EvaluatedMarker[];
   obstacles: EvaluatedObstacle[];
+  gate_traversals?: GateTraversal[];
+  wall_clearance?: WallClearanceEvaluation;
   warnings: EvaluationWarning[];
   requested_vs_actual: RequestedVsActualSummary;
   peak_module_speed_mps?: number;
@@ -281,6 +381,67 @@ export interface EvaluateErrorResponse {
 }
 
 export type EvaluateResponse = EvaluateSuccessResponse | EvaluateErrorResponse;
+
+export interface RolloutSettings {
+  velocity_lag_s: number;
+  delay_s: number;
+  clearance_margin_m: number;
+}
+
+export interface RolloutRequest {
+  spec: SpatialPathSpec;
+  alliance: Alliance;
+  flip?: AllianceFlip;
+  dynamics_override?: DynamicsOverride;
+  robot_footprint?: RobotFootprintOverride;
+  clearance_margin_m: number;
+  delay_s: number;
+  velocity_lag_s: number;
+  cmd_dt_s?: number;
+  max_ticks?: number;
+}
+
+export interface RolloutSample {
+  t_s: number;
+  x_m: number;
+  y_m: number;
+  heading_rad: number;
+  vx_mps: number;
+  vy_mps: number;
+  omega_radps: number;
+  progress_s_m: number;
+  contour_error_m: number;
+  heading_error_rad: number;
+  clearance_m?: number;
+  collided?: boolean;
+  below_margin?: boolean;
+}
+
+export interface RolloutSuccessResponse {
+  ok: true;
+  duration_s: number;
+  finished: boolean;
+  any_fallback: boolean;
+  ticks: number;
+  max_abs_contour_m: number;
+  max_abs_heading_error_rad: number;
+  max_linear_speed_mps: number;
+  final_pos_err_m: number;
+  final_yaw_err_rad: number;
+  delay_s: number;
+  velocity_lag_s: number;
+  lag_is_assumption: boolean;
+  samples: RolloutSample[];
+  wall_clearance?: WallClearanceEvaluation;
+  warnings: EvaluationWarning[];
+}
+
+export interface RolloutErrorResponse {
+  ok: false;
+  error: string;
+}
+
+export type RolloutResponse = RolloutSuccessResponse | RolloutErrorResponse;
 
 export type PathErrorCode =
   | 'permission_denied'
@@ -568,6 +729,7 @@ export type RobotManifestResponse =
 export type Selection =
   | {kind: 'waypoint'; index: number}
   | {kind: 'zone'; index: number}
+  | {kind: 'gate'; index: number}
   | {kind: 'obstacle'; index: number}
   | {kind: 'event'; index: number}
   | {kind: 'step'; index: number}

@@ -14,6 +14,7 @@ import {
   IconCursor,
   IconFit,
   IconFlag,
+  IconGate,
   IconInsert,
   IconObstacle,
   IconPause,
@@ -24,6 +25,7 @@ import {
   IconTag,
   IconUndo,
   IconWaypoint,
+  IconZone,
 } from './Icons';
 
 export interface FieldToolbarProps {
@@ -35,6 +37,10 @@ export interface FieldToolbarProps {
   gridSnapM: GridSnapM;
   angleSnap: boolean;
   showAprilTags: boolean;
+  showRollout?: boolean;
+  showSweptEnvelope?: boolean;
+  showKeepouts?: boolean;
+  hasKeepouts?: boolean;
   apriltags: readonly AprilTagMarker[];
   fieldBgSelectValue: string;
   fieldBgCustomLabel: string | null;
@@ -48,6 +54,9 @@ export interface FieldToolbarProps {
   onGridSnapChange: (snapM: GridSnapM) => void;
   onToggleAngleSnap: () => void;
   onToggleAprilTags: () => void;
+  onToggleRollout?: () => void;
+  onToggleSweptEnvelope?: () => void;
+  onToggleKeepouts?: () => void;
   onSelectFrcOption: (val: string) => void;
   onCustomFieldFile: (file: File) => void;
   onReversePath: () => void;
@@ -92,6 +101,20 @@ const TOOL_BUTTONS: ReadonlyArray<{
     icon: IconObstacle,
   },
   {
+    id: 'add_gate',
+    label: 'Gate',
+    title: 'Click or drag on field to place a corridor/heading gate',
+    icon: IconGate,
+    testId: 'add-gate-tool',
+  },
+  {
+    id: 'add_zone',
+    label: 'Zone',
+    title: 'Click near path to place a draggable speed/corridor zone',
+    icon: IconZone,
+    testId: 'add-zone-tool',
+  },
+  {
     id: 'add_event',
     label: 'Event',
     title: 'Click near path to add a draggable action marker',
@@ -108,6 +131,10 @@ export const FieldToolbar: React.FC<FieldToolbarProps> = ({
   gridSnapM,
   angleSnap,
   showAprilTags,
+  showRollout = true,
+  showSweptEnvelope = true,
+  showKeepouts = true,
+  hasKeepouts = false,
   apriltags,
   fieldBgSelectValue,
   fieldBgCustomLabel,
@@ -121,6 +148,9 @@ export const FieldToolbar: React.FC<FieldToolbarProps> = ({
   onGridSnapChange,
   onToggleAngleSnap,
   onToggleAprilTags,
+  onToggleRollout,
+  onToggleSweptEnvelope,
+  onToggleKeepouts,
   onSelectFrcOption,
   onCustomFieldFile,
   onReversePath,
@@ -420,6 +450,45 @@ export const FieldToolbar: React.FC<FieldToolbarProps> = ({
                   <IconTag size={14} />
                   <span>AprilTags ({apriltags.length})</span>
                 </button>
+              )}
+
+              {(onToggleRollout || onToggleSweptEnvelope || (hasKeepouts && onToggleKeepouts)) && (
+                <div className="field-group">
+                  <span className="field-label">Canvas layers</span>
+                  {onToggleRollout && (
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={showRollout}
+                        onChange={onToggleRollout}
+                        data-testid="toggle-rollout-layer"
+                      />
+                      <span>MPCC rollout track</span>
+                    </label>
+                  )}
+                  {onToggleSweptEnvelope && (
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={showSweptEnvelope}
+                        onChange={onToggleSweptEnvelope}
+                        data-testid="toggle-envelope-layer"
+                      />
+                      <span>Swept bumper envelope</span>
+                    </label>
+                  )}
+                  {hasKeepouts && onToggleKeepouts && (
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={showKeepouts}
+                        onChange={onToggleKeepouts}
+                        data-testid="toggle-keepouts-layer"
+                      />
+                      <span>Field keep-outs</span>
+                    </label>
+                  )}
+                </div>
               )}
             </div>
           </details>

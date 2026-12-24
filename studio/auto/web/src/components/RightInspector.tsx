@@ -28,6 +28,8 @@ import type {
   ProjectPathEntry,
   RobotFootprint,
   RobotFootprintOverride,
+  RolloutSettings,
+  RolloutSuccessResponse,
   RoutineEvaluateSuccessResponse,
   RoutineSpec,
   RoutineValidateResponse,
@@ -35,6 +37,7 @@ import type {
   SpatialPathSpec,
 } from '../types';
 import {NumberField, TextField} from './FormFields';
+import {GateInspector} from './GateInspector';
 import {IconCopy, IconPlus, IconTrash} from './Icons';
 import {PathSettingsInspector} from './PathSettingsInspector';
 import {StepInspector} from './StepInspector';
@@ -42,6 +45,10 @@ import {StepInspector} from './StepInspector';
 export interface RightInspectorProps {
   spec: SpatialPathSpec;
   evaluation: EvaluateSuccessResponse | null;
+  rollout?: RolloutSuccessResponse | null;
+  rolloutLoading?: boolean;
+  rolloutError?: string | null;
+  rolloutSettings?: RolloutSettings;
   routine: RoutineSpec | null;
   routineValidation: RoutineValidateResponse | null;
   routineEval: RoutineEvaluateSuccessResponse | null;
@@ -64,6 +71,7 @@ export interface RightInspectorProps {
   ) => void;
   onDynamicsOverrideChange: (next: DynamicsOverride) => void;
   onFootprintOverrideChange?: (next: RobotFootprintOverride) => void;
+  onRolloutSettingsChange?: (next: RolloutSettings) => void;
   onInsertWaypointAfter: (index: number) => void;
   onUpdateStep: (index: number, nextValue: string) => void;
   onRequestDeleteSelection: () => void;
@@ -72,6 +80,10 @@ export interface RightInspectorProps {
 export const RightInspector: React.FC<RightInspectorProps> = ({
   spec,
   evaluation,
+  rollout,
+  rolloutLoading,
+  rolloutError,
+  rolloutSettings,
   routine,
   routineValidation,
   routineEval,
@@ -91,6 +103,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onMutateSpec,
   onDynamicsOverrideChange,
   onFootprintOverrideChange,
+  onRolloutSettingsChange,
   onInsertWaypointAfter,
   onUpdateStep,
   onRequestDeleteSelection,
@@ -106,6 +119,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   let title = 'Path Settings';
   if (selection?.kind === 'waypoint') title = `Waypoint W${selection.index + 1}`;
   else if (selection?.kind === 'zone') title = 'Speed & Corridor Zone';
+  else if (selection?.kind === 'gate') title = 'Spatial Gate';
   else if (selection?.kind === 'obstacle') title = 'Obstacle';
   else if (selection?.kind === 'event') title = 'Action Event Marker';
   else if (selection?.kind === 'step') {
@@ -146,6 +160,10 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
           <PathSettingsInspector
             spec={spec}
             evaluation={evaluation}
+            rollout={rollout}
+            rolloutLoading={rolloutLoading}
+            rolloutError={rolloutError}
+            rolloutSettings={rolloutSettings}
             baseDynamics={baseDynamics}
             dynamicsOverride={dynamicsOverride}
             baseRobotFootprint={baseRobotFootprint}
@@ -155,8 +173,29 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             onMutateSpec={onMutateSpec}
             onDynamicsOverrideChange={onDynamicsOverrideChange}
             onFootprintOverrideChange={onFootprintOverrideChange}
+            onRolloutSettingsChange={onRolloutSettingsChange}
           />
         )}
+
+        {selection?.kind === 'gate' &&
+          (spec.gates ?? [])[selection.index] && (
+            <GateInspector
+              gate={(spec.gates ?? [])[selection.index]}
+              gateIndex={selection.index}
+              alliance={alliance}
+              traversals={evaluation?.gate_traversals ?? []}
+              isViewerMode={isViewerMode}
+              onUpdateGate={patch => {
+                const idx = selection.index;
+                onMutateSpec(prev => {
+                  const next = (prev.gates ?? []).slice();
+                  if (!next[idx]) return prev;
+                  next[idx] = {...next[idx], ...patch};
+                  return {...prev, gates: next};
+                });
+              }}
+            />
+          )}
 
         {selection?.kind === 'waypoint' &&
           spec.waypoints[selection.index] &&

@@ -5,6 +5,11 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
 import type {AutoApiClient} from './api_client';
 import {clamp, sampleAtArcLength, sampleAtTime} from './field_math';
+import {
+  DEFAULT_CLEARANCE_MARGIN_M,
+  DEFAULT_ROLLOUT_DELAY_S,
+  DEFAULT_ROLLOUT_VELOCITY_LAG_S,
+} from './path_helpers';
 import type {
   Alliance,
   AllianceFlip,
@@ -13,6 +18,8 @@ import type {
   PlaybackSpeed,
   ProjectPathEntry,
   RobotFootprintOverride,
+  RolloutSettings,
+  RolloutSuccessResponse,
   RoutineEvaluateSuccessResponse,
   RoutineSpec,
   RoutineValidateResponse,
@@ -20,7 +27,14 @@ import type {
 } from './types';
 
 const EVAL_DEBOUNCE_MS = 30;
+const ROLLOUT_DEBOUNCE_MS = 180;
 const MAX_FRAME_DT_S = 0.1;
+
+export const DEFAULT_ROLLOUT_SETTINGS: RolloutSettings = {
+  velocity_lag_s: DEFAULT_ROLLOUT_VELOCITY_LAG_S,
+  delay_s: DEFAULT_ROLLOUT_DELAY_S,
+  clearance_margin_m: DEFAULT_CLEARANCE_MARGIN_M,
+};
 
 export function computePathsValidationSignature(
   paths: readonly ProjectPathEntry[],
@@ -39,6 +53,7 @@ export interface UseAutoEvaluatorsParams {
   flip: AllianceFlip;
   dynamicsOverride: Partial<DynamicsSummary>;
   footprintOverride?: RobotFootprintOverride;
+  rolloutSettings?: RolloutSettings;
   isPlaying: boolean;
   playbackSpeed: PlaybackSpeed;
   reconnectEpoch?: number;
@@ -48,6 +63,9 @@ export interface UseAutoEvaluatorsParams {
 export interface AutoEvaluatorsState {
   evaluation: EvaluateSuccessResponse | null;
   evalError: string | null;
+  rollout: RolloutSuccessResponse | null;
+  rolloutLoading: boolean;
+  rolloutError: string | null;
   routineValidation: RoutineValidateResponse | null;
   routineEval: RoutineEvaluateSuccessResponse | null;
   scrubS: number;
@@ -68,6 +86,7 @@ export function useAutoEvaluators(
     flip,
     dynamicsOverride,
     footprintOverride,
+    rolloutSettings = DEFAULT_ROLLOUT_SETTINGS,
     isPlaying,
     playbackSpeed,
     reconnectEpoch = 0,
@@ -80,6 +99,9 @@ export function useAutoEvaluators(
     null,
   );
   const [evalError, setEvalError] = useState<string | null>(null);
+  const [rollout, setRollout] = useState<RolloutSuccessResponse | null>(null);
+  const [rolloutLoading, setRolloutLoading] = useState(false);
+  const [rolloutError, setRolloutError] = useState<string | null>(null);
   const [routineValidation, setRoutineValidation] =
     useState<RoutineValidateResponse | null>(null);
   const [routineEval, setRoutineEval] =
@@ -89,6 +111,7 @@ export function useAutoEvaluators(
 
   const mountedRef = useRef(true);
   const evalAbortRef = useRef<AbortController | null>(null);
+  const rolloutAbortRef = useRef<AbortController | null>(null);
   const evaluationRef = useRef<EvaluateSuccessResponse | null>(null);
   evaluationRef.current = evaluation;
 
@@ -97,6 +120,7 @@ export function useAutoEvaluators(
     return () => {
       mountedRef.current = false;
       if (evalAbortRef.current) evalAbortRef.current.abort();
+      if (rolloutAbortRef.current) rolloutAbortRef.current.abort();
     };
   }, []);
 
@@ -116,7 +140,7 @@ export function useAutoEvaluators(
     setScrubT(0);
   }, []);
 
-  // 1. Evaluate active spatial path.
+  // 1. Evaluate active spatial path (stays on fast 30 ms debounce for smooth drag).
   useEffect(() => {
     if (!activeSpec) return;
     if (evalAbortRef.current) evalAbortRef.current.abort();
@@ -135,6 +159,7 @@ export function useAutoEvaluators(
             spec: activeSpec,
             alliance,
             flip,
+            clearance_margin_m: rolloutSettings.clearance_margin_m,
             ...(hasDynOverride ? {dynamics_override: dynamicsOverride} : {}),
             ...(hasFootprintOverride
               ? {robot_footprint: footprintOverride}
@@ -178,6 +203,80 @@ export function useAutoEvaluators(
     footprintOverride,
     onBackendError,
     reconnectEpoch,
+    rolloutSettings.clearance_margin_m,
+  ]);
+
+  // 1b. Closed-loop MPCC rollout preview (separate 180 ms debounced abortable call
+  // so 30 ms waypoint dragging never blocks).
+  useEffect(() => {
+    if (!activeSpec) {
+      setRollout(null);
+      setRolloutError(null);
+      setRolloutLoading(false);
+      return;
+    }
+    if (rolloutAbortRef.current) rolloutAbortRef.current.abort();
+    const ac = new AbortController();
+    rolloutAbortRef.current = ac;
+
+    const hasDynOverride = Object.keys(dynamicsOverride).length > 0;
+    const hasFootprintOverride =
+      footprintOverride !== undefined &&
+      (footprintOverride.length_m !== undefined ||
+        footprintOverride.width_m !== undefined);
+
+    setRolloutLoading(true);
+    const timer = setTimeout(async () => {
+      try {
+        const res = await activeClient.rollout(
+          {
+            spec: activeSpec,
+            alliance,
+            flip,
+            ...(hasDynOverride ? {dynamics_override: dynamicsOverride} : {}),
+            ...(hasFootprintOverride
+              ? {robot_footprint: footprintOverride}
+              : {}),
+            clearance_margin_m: rolloutSettings.clearance_margin_m,
+            delay_s: rolloutSettings.delay_s,
+            velocity_lag_s: rolloutSettings.velocity_lag_s,
+          },
+          ac.signal,
+        );
+        if (ac.signal.aborted || !mountedRef.current) return;
+        setRolloutLoading(false);
+        if (res.ok) {
+          setRollout(res);
+          setRolloutError(null);
+        } else {
+          setRollout(null);
+          setRolloutError(res.error);
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        if (!mountedRef.current) return;
+        setRolloutLoading(false);
+        setRolloutError(
+          err instanceof Error ? err.message : 'MPCC rollout failed',
+        );
+      }
+    }, ROLLOUT_DEBOUNCE_MS);
+
+    return () => {
+      clearTimeout(timer);
+      ac.abort();
+    };
+  }, [
+    activeClient,
+    activeSpec,
+    alliance,
+    dynamicsOverride,
+    flip,
+    footprintOverride,
+    reconnectEpoch,
+    rolloutSettings.clearance_margin_m,
+    rolloutSettings.delay_s,
+    rolloutSettings.velocity_lag_s,
   ]);
 
   // 2. Validate active routine with `allow_unregistered_actions: true`.
@@ -303,6 +402,9 @@ export function useAutoEvaluators(
   return {
     evaluation,
     evalError,
+    rollout,
+    rolloutLoading,
+    rolloutError,
     routineValidation,
     routineEval,
     scrubS,

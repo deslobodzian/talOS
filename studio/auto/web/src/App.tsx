@@ -35,12 +35,16 @@ import type {
   Pose2D,
   ProjectResponse,
   RobotFootprintOverride,
+  RolloutSettings,
   Selection,
   TelemetryConnectionState,
   ThemeMode,
   ToolMode,
 } from './types';
-import {useAutoEvaluators} from './useAutoEvaluators';
+import {
+  DEFAULT_ROLLOUT_SETTINGS,
+  useAutoEvaluators,
+} from './useAutoEvaluators';
 import {useAutoKeyboardShortcuts} from './useAutoKeyboardShortcuts';
 import {useAutoProjectLifecycle} from './useAutoProjectLifecycle';
 import {type PathDiskConflict, usePathController} from './usePathController';
@@ -99,11 +103,17 @@ export const App: React.FC<AppProps> = ({
   const [gridSnapM, setGridSnapM] = useState<GridSnapM>(0);
   const [angleSnap, setAngleSnap] = useState(false);
   const [showAprilTags, setShowAprilTags] = useState(true);
+  const [showRollout, setShowRollout] = useState(true);
+  const [showSweptEnvelope, setShowSweptEnvelope] = useState(true);
+  const [showKeepouts, setShowKeepouts] = useState(true);
   const [dynamicsOverride, setDynamicsOverride] = useState<DynamicsOverride>(
     {},
   );
   const [footprintOverride, setFootprintOverride] =
     useState<RobotFootprintOverride>({});
+  const [rolloutSettings, setRolloutSettings] = useState<RolloutSettings>(
+    DEFAULT_ROLLOUT_SETTINGS,
+  );
   const [isViewerMode, setIsViewerMode] = useState(detectViewerMode);
 
   const [telemetry, setTelemetry] = useState<TelemetryConnectionState>(() =>
@@ -207,6 +217,9 @@ export const App: React.FC<AppProps> = ({
   const {
     evaluation,
     evalError,
+    rollout,
+    rolloutLoading,
+    rolloutError,
     routineValidation,
     routineEval,
     scrubS,
@@ -222,6 +235,7 @@ export const App: React.FC<AppProps> = ({
     flip,
     dynamicsOverride,
     footprintOverride,
+    rolloutSettings,
     isPlaying,
     playbackSpeed,
     reconnectEpoch: lifecycle.reconnectEpoch,
@@ -380,6 +394,7 @@ export const App: React.FC<AppProps> = ({
           routineCtrl.isSavingRoutine
         }
         evaluation={evaluation}
+        rollout={rollout}
         routineEval={routineEval}
         onRetryBackend={() => void lifecycle.loadProject(activeClient)}
         onReloadFromDisk={lifecycle.handleRequestConflictReload}
@@ -429,6 +444,10 @@ export const App: React.FC<AppProps> = ({
           routineCtrl={routineCtrl}
           actionCatalog={actionCatalog}
           evaluation={evaluation}
+          rollout={rollout}
+          rolloutLoading={rolloutLoading}
+          rolloutError={rolloutError}
+          rolloutSettings={rolloutSettings}
           routineValidation={routineValidation}
           routineEval={routineEval}
           leftTab={leftTab}
@@ -444,6 +463,9 @@ export const App: React.FC<AppProps> = ({
           gridSnapM={gridSnapM}
           angleSnap={angleSnap}
           showAprilTags={showAprilTags}
+          showRollout={showRollout}
+          showSweptEnvelope={showSweptEnvelope}
+          showKeepouts={showKeepouts}
           dynamicsOverride={dynamicsOverride}
           footprintOverride={footprintOverride}
           isDemo={Boolean(isDemo)}
@@ -461,8 +483,12 @@ export const App: React.FC<AppProps> = ({
           onGridSnapChange={setGridSnapM}
           onToggleAngleSnap={() => setAngleSnap(a => !a)}
           onToggleAprilTags={() => setShowAprilTags(s => !s)}
+          onToggleRollout={() => setShowRollout(s => !s)}
+          onToggleSweptEnvelope={() => setShowSweptEnvelope(s => !s)}
+          onToggleKeepouts={() => setShowKeepouts(s => !s)}
           onDynamicsOverrideChange={setDynamicsOverride}
           onFootprintOverrideChange={setFootprintOverride}
+          onRolloutSettingsChange={setRolloutSettings}
           onRequestStampPose={handleRequestStampPose}
         />
       )}

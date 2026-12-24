@@ -11,16 +11,26 @@ import {
   serializePathForExport,
   uniqueTrajectoryFilePath,
 } from './path_helpers';
-import {parsePathJson, pathSpecHash} from './path_schema';
+import {
+  DEFAULT_GATE_HEADING_TOLERANCE_RAD,
+  parsePathJson,
+  pathSpecHash,
+} from './path_schema';
 import type {
   DiskConflictDetail,
+  FieldDimensions,
   NamedPose,
   PathRenameSuccessResponse,
   ProjectPathEntry,
   ProjectResponse,
   Selection,
+  SpatialGate,
   SpatialPathSpec,
 } from './types';
+
+const DEFAULT_GATE_HALF_SPAN_M = 0.75;
+const DEFAULT_GATE_CORRIDOR_M = 0.25;
+const GATE_FIELD_EDGE_MARGIN_M = 0.2;
 
 export interface PathDiskConflict extends DiskConflictDetail {
   kind: 'path';
@@ -639,6 +649,51 @@ export function usePathController(params: UsePathControllerParams) {
     onSelect({kind: 'zone', index: nextIdx});
   };
 
+  const handleAddGate = (field: FieldDimensions) => {
+    if (!activeSpec) return;
+    const existingGates = activeSpec.gates ?? [];
+    const nextIdx = existingGates.length;
+    const wps = activeSpec.waypoints;
+    const midWp =
+      wps.length >= 2
+        ? {
+            x_m: 0.5 * (wps[0].x_m + wps[wps.length - 1].x_m),
+            y_m: 0.5 * (wps[0].y_m + wps[wps.length - 1].y_m),
+          }
+        : {x_m: field.length_m * 0.5, y_m: field.width_m * 0.5};
+    const entryX = Math.max(
+      GATE_FIELD_EDGE_MARGIN_M,
+      Math.min(
+        field.length_m - GATE_FIELD_EDGE_MARGIN_M - DEFAULT_GATE_HALF_SPAN_M * 2,
+        midWp.x_m - DEFAULT_GATE_HALF_SPAN_M,
+      ),
+    );
+    const exitX = Math.min(
+      field.length_m - GATE_FIELD_EDGE_MARGIN_M,
+      entryX + DEFAULT_GATE_HALF_SPAN_M * 2,
+    );
+    const y = Math.max(
+      GATE_FIELD_EDGE_MARGIN_M,
+      Math.min(field.width_m - GATE_FIELD_EDGE_MARGIN_M, midWp.y_m),
+    );
+    const newGate: SpatialGate = {
+      name: `gate_${nextIdx + 1}`,
+      entry_x_m: Number(entryX.toFixed(3)),
+      entry_y_m: Number(y.toFixed(3)),
+      exit_x_m: Number(exitX.toFixed(3)),
+      exit_y_m: Number(y.toFixed(3)),
+      corridor_left_m: DEFAULT_GATE_CORRIDOR_M,
+      corridor_right_m: DEFAULT_GATE_CORRIDOR_M,
+      allowed_headings_rad: [0, Math.PI],
+      heading_tolerance_rad: DEFAULT_GATE_HEADING_TOLERANCE_RAD,
+    };
+    mutateActiveSpec(prev => ({
+      ...prev,
+      gates: [...(prev.gates ?? []), newGate],
+    }));
+    onSelect({kind: 'gate', index: nextIdx});
+  };
+
   const handleAppendPoseWaypoint = (pose: NamedPose) => {
     const nextIdx = activeSpec?.waypoints.length ?? 0;
     mutateActiveSpec(prev => ({
@@ -695,6 +750,26 @@ export function usePathController(params: UsePathControllerParams) {
             ...prev,
             zones: prev.zones.filter((_, i) => i !== idx),
           }));
+          onSelect(null);
+        },
+      });
+    } else if (sel.kind === 'gate') {
+      const idx = sel.index;
+      const gates = activeSpec.gates ?? [];
+      const name = gates[idx]?.name ?? `gate ${idx + 1}`;
+      dialogs.openConfirm({
+        title: `Delete gate "${name}"`,
+        message: `Remove spatial gate "${name}" from "${activeSpec.name}"?`,
+        confirmLabel: 'Delete gate',
+        onConfirm: () => {
+          mutateActiveSpec(prev => {
+            const nextGates = (prev.gates ?? []).filter((_, i) => i !== idx);
+            if (nextGates.length === 0) {
+              const {gates: _omitted, ...rest} = prev;
+              return rest;
+            }
+            return {...prev, gates: nextGates};
+          });
           onSelect(null);
         },
       });
@@ -756,6 +831,7 @@ export function usePathController(params: UsePathControllerParams) {
     handleImportChoreoText,
     handleExportActivePath,
     handleAddZone,
+    handleAddGate,
     handleAppendPoseWaypoint,
     handlePlaceActionOnPath,
     requestDeletePathSelection,

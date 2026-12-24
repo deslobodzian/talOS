@@ -13,14 +13,22 @@ import type {
   EvaluateSuccessResponse,
   RobotFootprint,
   RobotFootprintOverride,
+  RolloutSettings,
+  RolloutSuccessResponse,
   SpatialPathSpec,
 } from '../types';
+import {DEFAULT_ROLLOUT_SETTINGS} from '../useAutoEvaluators';
 import {NumberField, parseFiniteInput, TextField} from './FormFields';
 import {IconChevronDown} from './Icons';
+import {RolloutSummaryCard} from './RolloutSummaryCard';
 
 export interface PathSettingsInspectorProps {
   spec: SpatialPathSpec;
   evaluation: EvaluateSuccessResponse | null;
+  rollout?: RolloutSuccessResponse | null;
+  rolloutLoading?: boolean;
+  rolloutError?: string | null;
+  rolloutSettings?: RolloutSettings;
   baseDynamics: DynamicsSummary;
   dynamicsOverride: DynamicsOverride;
   baseRobotFootprint?: RobotFootprint;
@@ -33,6 +41,7 @@ export interface PathSettingsInspectorProps {
   ) => void;
   onDynamicsOverrideChange: (next: DynamicsOverride) => void;
   onFootprintOverrideChange?: (next: RobotFootprintOverride) => void;
+  onRolloutSettingsChange?: (next: RolloutSettings) => void;
 }
 
 const SPEED_CAP_PRESETS = [
@@ -49,6 +58,10 @@ const FOOTPRINT_DISPLAY_DECIMALS = 3;
 export const PathSettingsInspector: React.FC<PathSettingsInspectorProps> = ({
   spec,
   evaluation,
+  rollout = null,
+  rolloutLoading = false,
+  rolloutError = null,
+  rolloutSettings = DEFAULT_ROLLOUT_SETTINGS,
   baseDynamics,
   dynamicsOverride,
   baseRobotFootprint,
@@ -58,6 +71,7 @@ export const PathSettingsInspector: React.FC<PathSettingsInspectorProps> = ({
   onMutateSpec,
   onDynamicsOverrideChange,
   onFootprintOverrideChange,
+  onRolloutSettingsChange,
 }) => {
   const hasOverride = Object.keys(dynamicsOverride).length > 0;
   const [dynOpen, setDynOpen] = useState(() => hasOverride);
@@ -153,8 +167,17 @@ export const PathSettingsInspector: React.FC<PathSettingsInspectorProps> = ({
   return (
     <>
       <p className="inspector-hint" data-testid="inspector-empty">
-        Select a waypoint, zone, obstacle, event, or step to inspect it.
+        Select a waypoint, gate, zone, obstacle, event, or step to inspect it.
       </p>
+
+      <RolloutSummaryCard
+        evaluation={evaluation}
+        rollout={rollout}
+        rolloutLoading={rolloutLoading}
+        rolloutError={rolloutError}
+        rolloutSettings={rolloutSettings}
+        onRolloutSettingsChange={onRolloutSettingsChange}
+      />
 
       {reqVsActual && (
         <div

@@ -13,6 +13,7 @@ import type {
   Pose2D,
   RobotFootprint,
   RobotFootprintOverride,
+  SpatialGate,
   SpatialPathSpec,
   SpatialWaypoint,
 } from './types';
@@ -251,6 +252,78 @@ export function transformAngleForAlliance(
   return wrapAngleRad(rad + Math.PI);
 }
 
+// Rotated rectangular bumper corners in CCW order:
+//   [FL (+L/2, +W/2), RL (-L/2, +W/2), RR (-L/2, -W/2), FR (+L/2, -W/2)].
+// Matches `talos::geometry::ComputeFootprintCorners` (REQ-DEV-57).
+export function computeFootprintCorners2D(
+  pose: Pose2D,
+  lengthM: number,
+  widthM: number,
+): [
+  {x_m: number; y_m: number},
+  {x_m: number; y_m: number},
+  {x_m: number; y_m: number},
+  {x_m: number; y_m: number},
+] {
+  const hl = Number.isFinite(lengthM) && lengthM > 0 ? lengthM * 0.5 : 0;
+  const hw = Number.isFinite(widthM) && widthM > 0 ? widthM * 0.5 : 0;
+  const c = Math.cos(pose.yaw_rad);
+  const s = Math.sin(pose.yaw_rad);
+  const corner = (lx: number, ly: number) => ({
+    x_m: pose.x_m + c * lx - s * ly,
+    y_m: pose.y_m + s * lx + c * ly,
+  });
+  return [
+    corner(hl, hw),
+    corner(-hl, hw),
+    corner(-hl, -hw),
+    corner(hl, -hw),
+  ];
+}
+
+export interface TransformedGateGeometry {
+  entry: {x_m: number; y_m: number};
+  exit: {x_m: number; y_m: number};
+  corridor_left_m: number;
+  corridor_right_m: number;
+  allowed_headings_rad: number[];
+}
+
+// Transforms a Blue-origin `SpatialGate` into active alliance full-field display
+// coordinates, swapping left/right walls under `AllianceFlip::kMirror` to match
+// `SpatialPath::flipped()` in `frc/trajectory/spatial_path.cc`.
+export function transformGateForAlliance(
+  gate: SpatialGate,
+  alliance: Alliance,
+  field: FieldDimensions,
+  flip: AllianceFlip = 'rotate',
+): TransformedGateGeometry {
+  const entry = transformPointForAlliance(
+    gate.entry_x_m,
+    gate.entry_y_m,
+    alliance,
+    field,
+    flip,
+  );
+  const exit = transformPointForAlliance(
+    gate.exit_x_m,
+    gate.exit_y_m,
+    alliance,
+    field,
+    flip,
+  );
+  const swapSides = alliance === 'red' && flip === 'mirror';
+  return {
+    entry,
+    exit,
+    corridor_left_m: swapSides ? gate.corridor_right_m : gate.corridor_left_m,
+    corridor_right_m: swapSides ? gate.corridor_left_m : gate.corridor_right_m,
+    allowed_headings_rad: gate.allowed_headings_rad.map(h =>
+      transformAngleForAlliance(h, alliance, flip),
+    ),
+  };
+}
+
 // Compute effective outgoing/incoming tangent angle and handle strength for a
 // waypoint when explicit `tangent_rad` / `tangent_strength` are omitted.
 export function effectiveWaypointTangent(
@@ -332,6 +405,18 @@ function interpolateSamples(
           ]
         : (a.module_speeds_mps ?? b.module_speeds_mps),
     voltage_v: a.voltage_v + (b.voltage_v - a.voltage_v) * t,
+    ...(a.corridor_left_m !== undefined && b.corridor_left_m !== undefined
+      ? {
+          corridor_left_m:
+            a.corridor_left_m + (b.corridor_left_m - a.corridor_left_m) * t,
+        }
+      : {}),
+    ...(a.corridor_right_m !== undefined && b.corridor_right_m !== undefined
+      ? {
+          corridor_right_m:
+            a.corridor_right_m + (b.corridor_right_m - a.corridor_right_m) * t,
+        }
+      : {}),
   };
 }
 

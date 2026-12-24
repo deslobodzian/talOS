@@ -26,6 +26,11 @@ const FALCON_500_FREE_SPEED_RPS = 6380.0 / 60.0;
 
 export const DEFAULT_AUTONOMOUS_PERIOD_S = 15.0;
 export const MAX_AUTONOMOUS_PERIOD_S = 120.0;
+export const DEFAULT_ROLLOUT_VELOCITY_LAG_S = 0.03;
+export const DEFAULT_ROLLOUT_DELAY_S = 0.0;
+export const DEFAULT_CLEARANCE_MARGIN_M = 0.05;
+export const MAX_ROLLOUT_LAG_S = 0.5;
+export const MAX_CLEARANCE_MARGIN_M = 2.0;
 
 export function resolveAutonomousPeriodS(periodS?: number | null): number {
   if (

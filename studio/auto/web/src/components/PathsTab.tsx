@@ -9,6 +9,7 @@ import type {
   NamedPose,
   ProjectPathEntry,
   Selection,
+  SpatialGate,
   SpatialZone,
 } from '../types';
 import {
@@ -26,6 +27,7 @@ export interface PathsTabProps {
   dirtyPathIndices: ReadonlySet<number>;
   isDemo: boolean;
   zones: SpatialZone[];
+  gates?: SpatialGate[];
   poses: NamedPose[];
   selection: Selection;
   importError: string | null;
@@ -39,6 +41,8 @@ export interface PathsTabProps {
   onExportActivePath: () => void;
   onSelectZone: (index: number) => void;
   onAddZone: () => void;
+  onSelectGate?: (index: number) => void;
+  onAddGate?: () => void;
   onAppendPoseWaypoint: (pose: NamedPose) => void;
 }
 
@@ -48,6 +52,7 @@ export const PathsTab: React.FC<PathsTabProps> = ({
   dirtyPathIndices,
   isDemo,
   zones,
+  gates = [],
   poses,
   selection,
   importError,
@@ -61,6 +66,8 @@ export const PathsTab: React.FC<PathsTabProps> = ({
   onExportActivePath,
   onSelectZone,
   onAddZone,
+  onSelectGate,
+  onAddGate,
   onAppendPoseWaypoint,
 }) => {
   const pathFileRef = useRef<HTMLInputElement | null>(null);
@@ -274,6 +281,52 @@ export const PathsTab: React.FC<PathsTabProps> = ({
                   <span className="item-primary-name">{z.name}</span>
                   <span className="item-meta">
                     {z.s_start_m.toFixed(1)}–{z.s_end_m.toFixed(1)} m
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      <section className="rail-section">
+        <div className="section-head">
+          <h2 className="section-title">Spatial gates</h2>
+          {onAddGate && (
+            <button
+              type="button"
+              className="btn btn-compact"
+              onClick={onAddGate}
+              data-testid="add-gate-button"
+            >
+              <IconPlus size={14} />
+              <span>Add gate</span>
+            </button>
+          )}
+        </div>
+        {gates.length === 0 ? (
+          <p className="inspector-empty">
+            No spatial gates on this path. Add a gate or use the Gate toolbar
+            tool to pin asymmetric walls and allowed headings to a field passage.
+          </p>
+        ) : (
+          <ul className="item-list" data-testid="gate-list">
+            {gates.map((g, gi) => (
+              <li key={`${g.name}-${gi}`}>
+                <button
+                  type="button"
+                  className="item-btn"
+                  data-active={
+                    selection?.kind === 'gate' && selection.index === gi
+                  }
+                  onClick={() => onSelectGate?.(gi)}
+                >
+                  <span className="item-primary-name">
+                    {g.name || `gate_${gi + 1}`}
+                  </span>
+                  <span className="item-meta">
+                    L {g.corridor_left_m.toFixed(2)} / R{' '}
+                    {g.corridor_right_m.toFixed(2)} m
                   </span>
                 </button>
               </li>

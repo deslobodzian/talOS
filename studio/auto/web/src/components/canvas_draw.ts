@@ -19,17 +19,19 @@ import type {
   Alliance,
   AllianceFlip,
   AprilTagMarker,
+  EvaluatedSample,
   EvaluateSuccessResponse,
   FieldDimensions,
+  FieldKeepout,
   GridSnapM,
   Pose2D,
   RobotFootprint,
+  RolloutSuccessResponse,
   RoutineEvaluateSuccessResponse,
   Selection,
   SpatialPathSpec,
   TelemetryConnectionState,
   ThemeMode,
-  EvaluatedSample,
 } from '../types';
 import {
   type CanvasPalette,
@@ -37,10 +39,17 @@ import {
   drawFieldBackground,
   drawLabel,
   drawObstacles,
-  drawPathCorridorAndZones,
   type LabelBox,
   readCanvasPalette,
 } from './canvas_field';
+import {
+  drawFieldKeepouts,
+  drawRolloutTrack,
+  drawSpatialGates,
+  drawSweptBumperEnvelope,
+  drawVariableCorridorAndZones,
+  drawWorstWallClearanceMarker,
+} from './canvas_overlays';
 import {drawLiveTelemetryOverlay, drawScrubbedRobotGhost} from './canvas_robot';
 
 export {type CanvasPalette, readCanvasPalette};
@@ -54,11 +63,16 @@ export interface DrawFieldParams {
   field: FieldDimensions;
   spec: SpatialPathSpec;
   evaluation: EvaluateSuccessResponse | null;
+  rollout?: RolloutSuccessResponse | null;
   routineEval: RoutineEvaluateSuccessResponse | null;
   routineStartPose?: Pose2D;
   robotFootprint: RobotFootprint;
   apriltags: readonly AprilTagMarker[];
+  fieldKeepouts?: readonly FieldKeepout[];
   showAprilTags: boolean;
+  showRollout?: boolean;
+  showSweptEnvelope?: boolean;
+  showKeepouts?: boolean;
   gridSnapM: GridSnapM;
   alliance: Alliance;
   flip: AllianceFlip;
@@ -177,14 +191,17 @@ function drawGripCenterline(
   params: DrawFieldParams,
   samples: readonly EvaluatedSample[],
   isEvalStale: boolean,
+  dashed: boolean,
 ): void {
   const {ctx, proj, pal} = params;
   ctx.save();
   if (isEvalStale) {
     ctx.globalAlpha = STALE_SPLINE_ALPHA;
-    ctx.setLineDash([6, 4]);
   }
-  ctx.lineWidth = 2.5;
+  if (dashed || isEvalStale) {
+    ctx.setLineDash([7, 5]);
+  }
+  ctx.lineWidth = dashed ? 2.0 : 2.5;
   for (let i = 1; i < samples.length; i++) {
     const prev = samples[i - 1];
     const cur = samples[i];
@@ -361,9 +378,14 @@ export function drawFieldScene(params: DrawFieldParams): void {
     field,
     spec,
     evaluation,
+    rollout = null,
     robotFootprint,
     apriltags,
+    fieldKeepouts = [],
     showAprilTags,
+    showRollout = true,
+    showSweptEnvelope = true,
+    showKeepouts = true,
     gridSnapM,
     alliance,
     flip,
@@ -387,6 +409,13 @@ export function drawFieldScene(params: DrawFieldParams): void {
   const modules =
     fp.modules.length > 0 ? fp.modules : DEFAULT_ROBOT_FOOTPRINT.modules;
   const placedLabels: LabelBox[] = [];
+  const hasRolloutTrack = Boolean(
+    showRollout && rollout && rollout.samples.length >= 2,
+  );
+  const activeWallClearance =
+    (hasRolloutTrack ? rollout?.wall_clearance : undefined) ??
+    evaluation?.wall_clearance ??
+    null;
 
   // 1–2. Ground, field surface, field image, metric grid, borders, axis labels
   const fieldRect = drawFieldBackground({
@@ -404,6 +433,18 @@ export function drawFieldScene(params: DrawFieldParams): void {
     theme,
   });
 
+  // 2b. Architectural field keep-out structures (boxes & polygons)
+  if (showKeepouts && fieldKeepouts.length > 0) {
+    drawFieldKeepouts({
+      ctx,
+      proj,
+      pal,
+      keepouts: fieldKeepouts,
+      wallClearance: activeWallClearance,
+      placedLabels,
+    });
+  }
+
   // 3. Optional AprilTag overlay
   if (showAprilTags && apriltags.length > 0) {
     drawAprilTags({ctx, proj, pal, field, apriltags, alliance, flip});
@@ -414,10 +455,11 @@ export function drawFieldScene(params: DrawFieldParams): void {
   // 4. Multi-path routine ghost segments, start_pose & discontinuity bridges
   drawRoutineOverlay(params, maxHalfDimM, isEvalStale, placedLabels);
 
-  // 5. Active path corridor band, zone highlights & grip-colored centerline
+  // 5. Real variable-width corridor ribbon, zones, swept bumper envelope,
+  //    dashed ideal centerline & solid predicted MPCC rollout track
   const samples = evaluation?.samples ?? [];
   if (samples.length >= 2) {
-    drawPathCorridorAndZones({
+    drawVariableCorridorAndZones({
       ctx,
       proj,
       pal,
@@ -425,9 +467,52 @@ export function drawFieldScene(params: DrawFieldParams): void {
       samples,
       selection,
       isEvalStale,
+      placedLabels,
     });
-    drawGripCenterline(params, samples, isEvalStale);
+    if (showSweptEnvelope) {
+      drawSweptBumperEnvelope({
+        ctx,
+        proj,
+        pal,
+        samples,
+        rollout,
+        showRollout,
+        footprintLengthM: fp.length_m,
+        footprintWidthM: fp.width_m,
+        wallClearance: activeWallClearance,
+        isEvalStale,
+      });
+    }
+    drawGripCenterline(params, samples, isEvalStale, hasRolloutTrack);
   }
+  if (hasRolloutTrack && rollout) {
+    drawRolloutTrack({ctx, proj, pal, rollout, isEvalStale});
+  }
+
+  // 5b. Field-anchored spatial gates (asymmetric walls, heading ticks, IN/OUT handles)
+  drawSpatialGates({
+    ctx,
+    proj,
+    pal,
+    field,
+    spec,
+    gateTraversals: evaluation?.gate_traversals,
+    alliance,
+    flip,
+    selection,
+    placedLabels,
+  });
+
+  // 5c. Worst wall-clearance / collision marker
+  drawWorstWallClearanceMarker({
+    ctx,
+    proj,
+    pal,
+    wallClearance: activeWallClearance,
+    footprintLengthM: fp.length_m,
+    footprintWidthM: fp.width_m,
+    placedLabels,
+  });
 
   // 6. Obstacles & clearances
   drawObstacles({

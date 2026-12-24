@@ -57,12 +57,31 @@ export interface CanvasPalette {
   gripOver: string;
   allianceBlue: string;
   allianceRed: string;
+  keepoutFill: string;
+  keepoutStroke: string;
+  keepoutHatch: string;
+  rolloutTrack: string;
+  rolloutWarn: string;
+  rolloutError: string;
+  envelopeFill: string;
+  envelopeStroke: string;
+  envelopeWarnFill: string;
+  envelopeWarnStroke: string;
+  envelopeErrorFill: string;
+  envelopeErrorStroke: string;
+  gateFill: string;
+  gateWall: string;
+  gateSelected: string;
+  gateHeading: string;
+  zoneFill: string;
+  zoneHandle: string;
   fontMono: string;
 }
 
 export function readCanvasPalette(): CanvasPalette {
   const s = getComputedStyle(document.documentElement);
-  const g = (name: string) => s.getPropertyValue(name).trim();
+  const g = (name: string, fallback = '') =>
+    s.getPropertyValue(name).trim() || fallback;
   return {
     bg: g('--canvas-bg'),
     field: g('--canvas-field'),
@@ -98,6 +117,24 @@ export function readCanvasPalette(): CanvasPalette {
     gripOver: g('--strip-grip-over'),
     allianceBlue: g('--alliance-blue'),
     allianceRed: g('--alliance-red'),
+    keepoutFill: g('--canvas-keepout-fill', 'rgba(52, 64, 80, 0.14)'),
+    keepoutStroke: g('--canvas-keepout-stroke', '#475569'),
+    keepoutHatch: g('--canvas-keepout-hatch', 'rgba(52, 64, 80, 0.24)'),
+    rolloutTrack: g('--canvas-rollout-track', '#0b5ed7'),
+    rolloutWarn: g('--canvas-rollout-warn', '#c47400'),
+    rolloutError: g('--canvas-rollout-error', '#c2252b'),
+    envelopeFill: g('--canvas-envelope-fill', 'rgba(20, 86, 184, 0.08)'),
+    envelopeStroke: g('--canvas-envelope-stroke', 'rgba(52, 64, 80, 0.28)'),
+    envelopeWarnFill: g('--canvas-envelope-warn-fill', 'rgba(196, 116, 0, 0.22)'),
+    envelopeWarnStroke: g('--canvas-envelope-warn-stroke', '#c47400'),
+    envelopeErrorFill: g('--canvas-envelope-error-fill', 'rgba(194, 37, 43, 0.26)'),
+    envelopeErrorStroke: g('--canvas-envelope-error-stroke', '#c2252b'),
+    gateFill: g('--canvas-gate-fill', 'rgba(92, 51, 153, 0.12)'),
+    gateWall: g('--canvas-gate-wall', '#5c3399'),
+    gateSelected: g('--canvas-gate-selected', '#131820'),
+    gateHeading: g('--canvas-gate-heading', '#0f6e3d'),
+    zoneFill: g('--canvas-zone-fill', 'rgba(196, 116, 0, 0.12)'),
+    zoneHandle: g('--canvas-zone-handle', '#8a4b00'),
     fontMono: g('--font-mono'),
   };
 }

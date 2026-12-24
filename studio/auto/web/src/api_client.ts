@@ -16,6 +16,8 @@ import type {
   ProjectResponse,
   ReloadResponse,
   RobotManifestResponse,
+  RolloutRequest,
+  RolloutResponse,
   RoutineEvaluateRequest,
   RoutineEvaluateResponse,
   RoutineSaveRequest,
@@ -28,6 +30,7 @@ export interface AutoApiClient {
   getProject(signal?: AbortSignal): Promise<ProjectResponse>;
   reload(signal?: AbortSignal): Promise<ReloadResponse>;
   evaluate(req: EvaluateRequest, signal?: AbortSignal): Promise<EvaluateResponse>;
+  rollout(req: RolloutRequest, signal?: AbortSignal): Promise<RolloutResponse>;
   savePath(req: PathSaveRequest, signal?: AbortSignal): Promise<PathSaveResponse>;
   deletePath(
     req: PathDeleteRequest,
@@ -200,6 +203,17 @@ export class HttpAutoClient implements AutoApiClient {
     signal?: AbortSignal,
   ): Promise<EvaluateResponse> {
     return this.requestJson<EvaluateResponse>('/api/evaluate', {
+      method: 'POST',
+      body: JSON.stringify(req),
+      signal,
+    });
+  }
+
+  rollout(
+    req: RolloutRequest,
+    signal?: AbortSignal,
+  ): Promise<RolloutResponse> {
+    return this.requestJson<RolloutResponse>('/api/rollout', {
       method: 'POST',
       body: JSON.stringify(req),
       signal,

@@ -17,6 +17,8 @@ import {resolveAutonomousPeriodS} from '../web/src/path_helpers';
 import type {TelemetryConnectionState} from '../web/src/types';
 import {createMockProject} from './mock_auto_client';
 
+import './auto_rollout_gates_unit';
+
 const noop = () => {};
 
 const OFFLINE_TELEMETRY: TelemetryConnectionState = {

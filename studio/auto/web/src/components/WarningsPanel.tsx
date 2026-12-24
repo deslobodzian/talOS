@@ -5,6 +5,7 @@
 import React, {useState} from 'react';
 import type {
   EvaluateSuccessResponse,
+  RolloutSuccessResponse,
   RoutineEvaluateSuccessResponse,
 } from '../types';
 import {IconAlert} from './Icons';
@@ -12,9 +13,25 @@ import {IconAlert} from './Icons';
 export interface WarningsPanelProps {
   loadWarnings: readonly string[];
   evaluation: EvaluateSuccessResponse | null;
+  rollout?: RolloutSuccessResponse | null;
   routineEval: RoutineEvaluateSuccessResponse | null;
   onScrubToS: (s_m: number) => void;
   onSelectStep: (stepIndex: number) => void;
+}
+
+function warningToneForKind(kind: string): 'error' | 'warn' {
+  if (
+    kind === 'obstacle_collision' ||
+    kind === 'wheel_grip_exceeded' ||
+    kind === 'cycle_over_budget' ||
+    kind === 'wall_collision' ||
+    kind === 'rollout_wall_collision' ||
+    kind === 'rollout_did_not_finish' ||
+    kind.includes('collision')
+  ) {
+    return 'error';
+  }
+  return 'warn';
 }
 
 interface WarningEntry {
@@ -29,6 +46,7 @@ interface WarningEntry {
 export const WarningsPanel: React.FC<WarningsPanelProps> = ({
   loadWarnings,
   evaluation,
+  rollout = null,
   routineEval,
   onScrubToS,
   onSelectStep,
@@ -49,15 +67,25 @@ export const WarningsPanel: React.FC<WarningsPanelProps> = ({
   (evaluation?.warnings ?? []).forEach((w, i) => {
     items.push({
       key: `eval-${i}-${w.kind}`,
-      tone:
-        w.kind === 'obstacle_collision' ||
-        w.kind === 'wheel_grip_exceeded' ||
-        w.kind === 'cycle_over_budget'
-          ? 'error'
-          : 'warn',
-      source: 'Path',
+      tone: warningToneForKind(w.kind),
+      source: w.opposite_alliance
+        ? 'Opp Wall'
+        : w.kind.includes('wall')
+          ? 'Wall'
+          : 'Path',
       message: w.message,
-      s_m: w.s_m,
+      s_m: Number.isFinite(w.s_m) ? w.s_m : undefined,
+    });
+  });
+
+  (rollout?.warnings ?? []).forEach((w, i) => {
+    if (items.some(existing => existing.message === w.message)) return;
+    items.push({
+      key: `rollout-${i}-${w.kind}`,
+      tone: warningToneForKind(w.kind),
+      source: w.opposite_alliance ? 'Opp MPCC' : 'MPCC',
+      message: w.message,
+      s_m: Number.isFinite(w.s_m) ? w.s_m : undefined,
     });
   });
 

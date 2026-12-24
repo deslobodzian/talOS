@@ -13,6 +13,7 @@ import type {
   RoutineSpec,
   RoutineValidateResponse,
   Selection,
+  SpatialGate,
   SpatialZone,
 } from '../types';
 import {ActionsTab} from './ActionsTab';
@@ -33,6 +34,7 @@ export interface LeftRailProps {
   activePathIndex: number;
   dirtyPathIndices: ReadonlySet<number>;
   zones: SpatialZone[];
+  gates?: SpatialGate[];
   poses: NamedPose[];
   actions: ActionSummary[];
   actionCatalog: readonly ActionCatalogEntry[];
@@ -63,6 +65,8 @@ export interface LeftRailProps {
   onExportActivePath: () => void;
   onSelectZone: (index: number) => void;
   onAddZone: () => void;
+  onSelectGate?: (index: number) => void;
+  onAddGate?: () => void;
   onAppendPoseWaypoint: (pose: NamedPose) => void;
   onAddActionToRoutine: (actionName: string) => void;
   onPlaceActionOnPath: (actionName: string) => void;
@@ -157,6 +161,7 @@ export const LeftRail: React.FC<LeftRailProps> = props => {
             dirtyPathIndices={props.dirtyPathIndices}
             isDemo={props.isDemo}
             zones={props.zones}
+            gates={props.gates}
             poses={props.poses}
             selection={props.selection}
             importError={props.importError}
@@ -170,6 +175,8 @@ export const LeftRail: React.FC<LeftRailProps> = props => {
             onExportActivePath={props.onExportActivePath}
             onSelectZone={props.onSelectZone}
             onAddZone={props.onAddZone}
+            onSelectGate={props.onSelectGate}
+            onAddGate={props.onAddGate}
             onAppendPoseWaypoint={props.onAppendPoseWaypoint}
           />
         )}

@@ -29,10 +29,12 @@ import type {
   AprilTagMarker,
   EvaluateSuccessResponse,
   FieldDimensions,
+  FieldKeepout,
   GridSnapM,
   PlaybackSpeed,
   Pose2D,
   RobotFootprint,
+  RolloutSuccessResponse,
   RoutineEvaluateSuccessResponse,
   Selection,
   SpatialEventMarker,
@@ -41,6 +43,13 @@ import type {
   ThemeMode,
   ToolMode,
 } from '../types';
+import {
+  applyGateBodyDrag,
+  applyGateEndpointDrag,
+  applyZoneHandleDrag,
+  buildPlacedGate,
+  buildPlacedZone,
+} from './canvas_drag';
 import {drawFieldScene, readCanvasPalette} from './canvas_draw';
 import {
   findInsertAfterIndex,
@@ -50,14 +59,18 @@ import {
 import {FieldToolbar} from './FieldToolbar';
 import {IconClose, IconStamp} from './Icons';
 
+const CM_PER_M = 100;
+
 export interface FieldCanvasProps {
   field: FieldDimensions;
   spec: SpatialPathSpec;
   evaluation: EvaluateSuccessResponse | null;
+  rollout?: RolloutSuccessResponse | null;
   routineEval: RoutineEvaluateSuccessResponse | null;
   routineStartPose?: Pose2D;
   robotFootprint: RobotFootprint;
   apriltags: readonly AprilTagMarker[];
+  fieldKeepouts?: readonly FieldKeepout[];
   alliance: Alliance;
   flip: AllianceFlip;
   theme: ThemeMode;
@@ -69,6 +82,9 @@ export interface FieldCanvasProps {
   gridSnapM: GridSnapM;
   angleSnap: boolean;
   showAprilTags: boolean;
+  showRollout?: boolean;
+  showSweptEnvelope?: boolean;
+  showKeepouts?: boolean;
   canUndo: boolean;
   canRedo: boolean;
   isViewerMode: boolean;
@@ -85,6 +101,9 @@ export interface FieldCanvasProps {
   onGridSnapChange: (snapM: GridSnapM) => void;
   onToggleAngleSnap: () => void;
   onToggleAprilTags: () => void;
+  onToggleRollout?: () => void;
+  onToggleSweptEnvelope?: () => void;
+  onToggleKeepouts?: () => void;
   onReversePath: () => void;
   onUndo: () => void;
   onRedo: () => void;
@@ -99,6 +118,21 @@ type DragTarget =
   | {kind: 'waypoint'; index: number; recorded: boolean}
   | {kind: 'tangent'; index: number; sign: 1 | -1; recorded: boolean}
   | {kind: 'heading'; index: number; recorded: boolean}
+  | {kind: 'gate_entry'; index: number; recorded: boolean}
+  | {kind: 'gate_exit'; index: number; recorded: boolean}
+  | {
+      kind: 'gate_body';
+      index: number;
+      startBlueX: number;
+      startBlueY: number;
+      origEntryX: number;
+      origEntryY: number;
+      origExitX: number;
+      origExitY: number;
+      recorded: boolean;
+    }
+  | {kind: 'zone_start'; index: number; recorded: boolean}
+  | {kind: 'zone_end'; index: number; recorded: boolean}
   | {kind: 'obstacle'; index: number; recorded: boolean}
   | {
       kind: 'event';
@@ -118,10 +152,12 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
   field,
   spec,
   evaluation,
+  rollout = null,
   routineEval,
   routineStartPose,
   robotFootprint,
   apriltags,
+  fieldKeepouts = [],
   alliance,
   flip,
   theme,
@@ -133,6 +169,9 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
   gridSnapM,
   angleSnap,
   showAprilTags,
+  showRollout = true,
+  showSweptEnvelope = true,
+  showKeepouts = true,
   canUndo,
   canRedo,
   isViewerMode,
@@ -149,6 +188,9 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
   onGridSnapChange,
   onToggleAngleSnap,
   onToggleAprilTags,
+  onToggleRollout,
+  onToggleSweptEnvelope,
+  onToggleKeepouts,
   onReversePath,
   onUndo,
   onRedo,
@@ -220,11 +262,16 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
       field,
       spec,
       evaluation,
+      rollout,
       routineEval,
       routineStartPose,
       robotFootprint,
       apriltags,
+      fieldKeepouts,
       showAprilTags,
+      showRollout,
+      showSweptEnvelope,
+      showKeepouts,
       gridSnapM,
       alliance,
       flip,
@@ -246,18 +293,23 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
     field,
     fieldBg.image,
     fieldBg.marginM,
+    fieldKeepouts,
     flip,
     gridSnapM,
     isEvalStale,
     pan.x,
     pan.y,
     robotFootprint,
+    rollout,
     routineEval,
     routineStartPose,
     scrubS,
     selection,
     showAprilTags,
+    showKeepouts,
     showLiveTrail,
+    showRollout,
+    showSweptEnvelope,
     size.height,
     size.width,
     spec,
@@ -356,6 +408,25 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
       return;
     }
 
+    if (!isViewerMode && tool === 'add_gate') {
+      const {gate, index} = buildPlacedGate(spec, bluePt, field);
+      onMutateSpec(prev => ({
+        ...prev,
+        gates: [...(prev.gates ?? []), gate],
+      }));
+      onSelect({kind: 'gate', index});
+      onToolChange('select');
+      return;
+    }
+
+    if (!isViewerMode && tool === 'add_zone') {
+      const {nextSpec, index} = buildPlacedZone(spec, displayPt, evaluation);
+      onMutateSpec(() => nextSpec);
+      onSelect({kind: 'zone', index});
+      onToolChange('select');
+      return;
+    }
+
     if (!isViewerMode && tool === 'add_event') {
       const samples = evaluation?.samples ?? [];
       const nearestS = nearestArcLengthForPoint(
@@ -405,6 +476,41 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
     if (hit.kind === 'heading') {
       e.currentTarget.setPointerCapture(e.pointerId);
       dragRef.current = {kind: 'heading', index: hit.index, recorded: false};
+      return;
+    }
+    if (hit.kind === 'gate_entry' || hit.kind === 'gate_exit') {
+      onSelect({kind: 'gate', index: hit.index});
+      if (!isViewerMode) {
+        e.currentTarget.setPointerCapture(e.pointerId);
+        dragRef.current = {kind: hit.kind, index: hit.index, recorded: false};
+      }
+      return;
+    }
+    if (hit.kind === 'gate_body') {
+      onSelect({kind: 'gate', index: hit.index});
+      const gate = (spec.gates ?? [])[hit.index];
+      if (!isViewerMode && gate) {
+        e.currentTarget.setPointerCapture(e.pointerId);
+        dragRef.current = {
+          kind: 'gate_body',
+          index: hit.index,
+          startBlueX: bluePt.x_m,
+          startBlueY: bluePt.y_m,
+          origEntryX: gate.entry_x_m,
+          origEntryY: gate.entry_y_m,
+          origExitX: gate.exit_x_m,
+          origExitY: gate.exit_y_m,
+          recorded: false,
+        };
+      }
+      return;
+    }
+    if (hit.kind === 'zone_start' || hit.kind === 'zone_end') {
+      onSelect({kind: 'zone', index: hit.index});
+      if (!isViewerMode) {
+        e.currentTarget.setPointerCapture(e.pointerId);
+        dragRef.current = {kind: hit.kind, index: hit.index, recorded: false};
+      }
       return;
     }
     if (hit.kind === 'waypoint') {
@@ -493,7 +599,42 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
       return;
     }
 
+    if (drag.kind === 'zone_start' || drag.kind === 'zone_end') {
+      const samples = evaluation?.samples ?? [];
+      if (samples.length === 0) return;
+      const totalLen = Math.max(0, evaluation?.total_length_m ?? 0);
+      const nextS = Number(
+        clamp(
+          nearestArcLengthForPoint(samples, displayPt.x_m, displayPt.y_m),
+          0,
+          totalLen,
+        ).toFixed(2),
+      );
+      onScrubSChange(nextS);
+      onMutateSpec(
+        prev => applyZoneHandleDrag(prev, drag.index, drag.kind, nextS),
+        shouldRecord,
+      );
+      return;
+    }
+
     const bluePt = snapBluePoint(displayPt, alliance, flip, field, gridSnapM);
+
+    if (drag.kind === 'gate_entry' || drag.kind === 'gate_exit') {
+      onMutateSpec(
+        prev => applyGateEndpointDrag(prev, drag.index, drag.kind, bluePt),
+        shouldRecord,
+      );
+      return;
+    }
+
+    if (drag.kind === 'gate_body') {
+      onMutateSpec(
+        prev => applyGateBodyDrag(prev, drag.index, drag, bluePt, field),
+        shouldRecord,
+      );
+      return;
+    }
 
     if (drag.kind === 'waypoint') {
       onMutateSpec(prev => {
@@ -602,6 +743,10 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
         gridSnapM={gridSnapM}
         angleSnap={angleSnap}
         showAprilTags={showAprilTags}
+        showRollout={showRollout}
+        showSweptEnvelope={showSweptEnvelope}
+        showKeepouts={showKeepouts}
+        hasKeepouts={fieldKeepouts.length > 0}
         apriltags={apriltags}
         fieldBgSelectValue={fieldBg.selectValue}
         fieldBgCustomLabel={fieldBg.customLabel}
@@ -615,6 +760,9 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
         onGridSnapChange={onGridSnapChange}
         onToggleAngleSnap={onToggleAngleSnap}
         onToggleAprilTags={onToggleAprilTags}
+        onToggleRollout={onToggleRollout}
+        onToggleSweptEnvelope={onToggleSweptEnvelope}
+        onToggleKeepouts={onToggleKeepouts}
         onSelectFrcOption={fieldBg.selectFrcOption}
         onCustomFieldFile={fieldBg.setCustomFile}
         onReversePath={onReversePath}
@@ -673,6 +821,51 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
             >
               <IconStamp />
             </button>
+          </div>
+        )}
+        {(rollout || evaluation?.wall_clearance) && (
+          <div className="field-legend mono" data-testid="field-rollout-legend">
+            {evaluation && (
+              <span className="field-legend-item">
+                <span className="legend-line legend-line-dashed" aria-hidden="true" />
+                <span>Ideal {evaluation.duration_s.toFixed(2)}s</span>
+              </span>
+            )}
+            {rollout && showRollout && (
+              <span className="field-legend-item">
+                <span className="legend-line legend-line-solid" aria-hidden="true" />
+                <span>
+                  MPCC {rollout.duration_s.toFixed(2)}s
+                  {!rollout.finished
+                    ? ' · Incomplete'
+                    : rollout.any_fallback
+                      ? ' · Fallback'
+                      : ''}
+                </span>
+              </span>
+            )}
+            {(() => {
+              const wc =
+                (showRollout ? rollout?.wall_clearance : undefined) ??
+                evaluation?.wall_clearance;
+              if (!wc) return null;
+              const tone = wc.collided
+                ? 'error'
+                : wc.below_margin
+                  ? 'warn'
+                  : 'ok';
+              return (
+                <span
+                  className="field-legend-item field-legend-clearance"
+                  data-tone={tone}
+                  data-testid="field-legend-clearance"
+                >
+                  <span>
+                    Clr {(wc.min_clearance_m * CM_PER_M).toFixed(1)} cm
+                  </span>
+                </span>
+              );
+            })()}
           </div>
         )}
         <div className="field-hud" aria-hidden="true">

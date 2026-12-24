@@ -6,6 +6,7 @@ import React from 'react';
 import type {
   EvaluateSuccessResponse,
   ProjectResponse,
+  RolloutSuccessResponse,
   RoutineEvaluateSuccessResponse,
 } from '../types';
 import type {PathDiskConflict} from '../usePathController';
@@ -23,6 +24,7 @@ export interface AutoBannerStackProps {
   isViewerMode: boolean;
   isConflictBusy: boolean;
   evaluation: EvaluateSuccessResponse | null;
+  rollout?: RolloutSuccessResponse | null;
   routineEval: RoutineEvaluateSuccessResponse | null;
   onRetryBackend: () => void;
   onReloadFromDisk: () => void;
@@ -41,6 +43,7 @@ export const AutoBannerStack: React.FC<AutoBannerStackProps> = ({
   isViewerMode,
   isConflictBusy,
   evaluation,
+  rollout = null,
   routineEval,
   onRetryBackend,
   onReloadFromDisk,
@@ -139,6 +142,7 @@ export const AutoBannerStack: React.FC<AutoBannerStackProps> = ({
       <WarningsPanel
         loadWarnings={project.load_warnings ?? []}
         evaluation={evaluation}
+        rollout={rollout}
         routineEval={routineEval}
         onScrubToS={onScrubToS}
         onSelectStep={onSelectStep}

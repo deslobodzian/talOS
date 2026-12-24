@@ -24,6 +24,8 @@ import type {
   PlaybackSpeed,
   ProjectResponse,
   RobotFootprintOverride,
+  RolloutSettings,
+  RolloutSuccessResponse,
   RoutineEvaluateSuccessResponse,
   RoutineValidateResponse,
   Selection,
@@ -48,6 +50,10 @@ export interface AutoWorkspaceProps {
   routineCtrl: ReturnType<typeof useRoutineController>;
   actionCatalog: readonly ActionCatalogEntry[];
   evaluation: EvaluateSuccessResponse | null;
+  rollout: RolloutSuccessResponse | null;
+  rolloutLoading: boolean;
+  rolloutError: string | null;
+  rolloutSettings: RolloutSettings;
   routineValidation: RoutineValidateResponse | null;
   routineEval: RoutineEvaluateSuccessResponse | null;
   leftTab: LeftRailTab;
@@ -63,6 +69,9 @@ export interface AutoWorkspaceProps {
   gridSnapM: GridSnapM;
   angleSnap: boolean;
   showAprilTags: boolean;
+  showRollout: boolean;
+  showSweptEnvelope: boolean;
+  showKeepouts: boolean;
   dynamicsOverride: DynamicsOverride;
   footprintOverride: RobotFootprintOverride;
   isDemo: boolean;
@@ -80,8 +89,12 @@ export interface AutoWorkspaceProps {
   onGridSnapChange: (snapM: GridSnapM) => void;
   onToggleAngleSnap: () => void;
   onToggleAprilTags: () => void;
+  onToggleRollout: () => void;
+  onToggleSweptEnvelope: () => void;
+  onToggleKeepouts: () => void;
   onDynamicsOverrideChange: (next: DynamicsOverride) => void;
   onFootprintOverrideChange: (next: RobotFootprintOverride) => void;
+  onRolloutSettingsChange: (next: RolloutSettings) => void;
   onRequestStampPose: () => void;
 }
 
@@ -92,6 +105,10 @@ export const AutoWorkspace: React.FC<AutoWorkspaceProps> = ({
   routineCtrl,
   actionCatalog,
   evaluation,
+  rollout,
+  rolloutLoading,
+  rolloutError,
+  rolloutSettings,
   routineValidation,
   routineEval,
   leftTab,
@@ -107,6 +124,9 @@ export const AutoWorkspace: React.FC<AutoWorkspaceProps> = ({
   gridSnapM,
   angleSnap,
   showAprilTags,
+  showRollout,
+  showSweptEnvelope,
+  showKeepouts,
   dynamicsOverride,
   footprintOverride,
   isDemo,
@@ -124,8 +144,12 @@ export const AutoWorkspace: React.FC<AutoWorkspaceProps> = ({
   onGridSnapChange,
   onToggleAngleSnap,
   onToggleAprilTags,
+  onToggleRollout,
+  onToggleSweptEnvelope,
+  onToggleKeepouts,
   onDynamicsOverrideChange,
   onFootprintOverrideChange,
+  onRolloutSettingsChange,
   onRequestStampPose,
 }) => {
   const baseRobotFootprint = project.robot_footprint ?? DEFAULT_ROBOT_FOOTPRINT;
@@ -148,6 +172,7 @@ export const AutoWorkspace: React.FC<AutoWorkspaceProps> = ({
       activePathIndex={pathCtrl.activePathIndex}
       dirtyPathIndices={pathCtrl.dirtyPathIndices}
       zones={activeSpec.zones}
+      gates={activeSpec.gates ?? []}
       poses={project.poses}
       actions={project.actions}
       actionCatalog={actionCatalog}
@@ -201,6 +226,8 @@ export const AutoWorkspace: React.FC<AutoWorkspaceProps> = ({
           evaluation?.total_length_m ?? DEFAULT_ZONE_FALLBACK_LENGTH_M,
         )
       }
+      onSelectGate={idx => onSelect({kind: 'gate', index: idx})}
+      onAddGate={() => pathCtrl.handleAddGate(project.field)}
       onAppendPoseWaypoint={pathCtrl.handleAppendPoseWaypoint}
       onAddActionToRoutine={actionName => {
         routineCtrl.handleAddStep(`do ${actionName}`);
@@ -216,10 +243,12 @@ export const AutoWorkspace: React.FC<AutoWorkspaceProps> = ({
         field={project.field}
         spec={activeSpec}
         evaluation={evaluation}
+        rollout={rollout}
         routineEval={routineEval}
         routineStartPose={routineCtrl.activeRoutine?.start_pose}
         robotFootprint={effectiveRobotFootprint}
         apriltags={project.apriltags ?? []}
+        fieldKeepouts={project.field_keepouts ?? []}
         alliance={alliance}
         flip={flip}
         theme={theme}
@@ -231,6 +260,9 @@ export const AutoWorkspace: React.FC<AutoWorkspaceProps> = ({
         gridSnapM={gridSnapM}
         angleSnap={angleSnap}
         showAprilTags={showAprilTags}
+        showRollout={showRollout}
+        showSweptEnvelope={showSweptEnvelope}
+        showKeepouts={showKeepouts}
         canUndo={pathCtrl.canUndo}
         canRedo={pathCtrl.canRedo}
         isViewerMode={isViewerMode}
@@ -247,6 +279,9 @@ export const AutoWorkspace: React.FC<AutoWorkspaceProps> = ({
         onGridSnapChange={onGridSnapChange}
         onToggleAngleSnap={onToggleAngleSnap}
         onToggleAprilTags={onToggleAprilTags}
+        onToggleRollout={onToggleRollout}
+        onToggleSweptEnvelope={onToggleSweptEnvelope}
+        onToggleKeepouts={onToggleKeepouts}
         onReversePath={() => {
           const len = evaluation?.total_length_m ?? 0;
           pathCtrl.mutateActiveSpec(prev => reversePathSpec(prev, len));
@@ -279,6 +314,10 @@ export const AutoWorkspace: React.FC<AutoWorkspaceProps> = ({
     <RightInspector
       spec={activeSpec}
       evaluation={evaluation}
+      rollout={rollout}
+      rolloutLoading={rolloutLoading}
+      rolloutError={rolloutError}
+      rolloutSettings={rolloutSettings}
       routine={routineCtrl.activeRoutine}
       routineValidation={routineValidation}
       routineEval={routineEval}
@@ -298,6 +337,7 @@ export const AutoWorkspace: React.FC<AutoWorkspaceProps> = ({
       onMutateSpec={pathCtrl.mutateActiveSpec}
       onDynamicsOverrideChange={onDynamicsOverrideChange}
       onFootprintOverrideChange={onFootprintOverrideChange}
+      onRolloutSettingsChange={onRolloutSettingsChange}
       onInsertWaypointAfter={idx => {
         const {nextSpec, insertedIndex} = insertWaypointAfter(activeSpec, idx);
         pathCtrl.mutateActiveSpec(() => nextSpec);

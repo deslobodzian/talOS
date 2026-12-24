@@ -4,6 +4,7 @@
 
 import type {
   SpatialEventMarker,
+  SpatialGate,
   SpatialObstacle,
   SpatialPathSpec,
   SpatialWaypoint,
@@ -12,10 +13,14 @@ import type {
 } from './types';
 
 export const MAX_PATH_JSON_BYTES = 512 * 1024;
+export const DEFAULT_GATE_HEADING_TOLERANCE_RAD = 0.08;
+export const DEFAULT_GATE_PRE_ENTRY_ALIGN_M = 0.6;
 const MAX_WAYPOINTS = 256;
 const MAX_ZONES = 64;
 const MAX_OBSTACLES = 128;
 const MAX_EVENTS = 128;
+const MAX_GATES = 64;
+const MIN_GATE_LENGTH_M = 1e-4;
 const MIN_SAMPLE_SPACING_M = 0.005;
 const MAX_SAMPLE_SPACING_M = 2.0;
 
@@ -220,6 +225,71 @@ function parseEvent(value: unknown, index: number): SpatialEventMarker {
   };
 }
 
+function parseGate(value: unknown, index: number): SpatialGate {
+  const label = `gates[${index}]`;
+  const obj = asObject(value, label);
+  const rawName = obj.name;
+  const name =
+    typeof rawName === 'string' && rawName.trim().length > 0
+      ? rawName.trim().slice(0, 64)
+      : `gate_${index + 1}`;
+  const entryXM = reqFinite(obj, 'entry_x_m', label);
+  const entryYM = reqFinite(obj, 'entry_y_m', label);
+  const exitXM = reqFinite(obj, 'exit_x_m', label);
+  const exitYM = reqFinite(obj, 'exit_y_m', label);
+  if (Math.hypot(exitXM - entryXM, exitYM - entryYM) < MIN_GATE_LENGTH_M) {
+    fail(`${label} entry and exit endpoints must be distinct`);
+  }
+  const corridorLeftM = reqPositive(obj, 'corridor_left_m', label);
+  const corridorRightM = reqPositive(obj, 'corridor_right_m', label);
+  if (
+    !Array.isArray(obj.allowed_headings_rad) ||
+    obj.allowed_headings_rad.length === 0
+  ) {
+    fail(`${label}.allowed_headings_rad must be a non-empty array of finite numbers`);
+  }
+  const allowedHeadingsRad = obj.allowed_headings_rad.map((h, hi) => {
+    if (typeof h !== 'number' || !Number.isFinite(h)) {
+      fail(`${label}.allowed_headings_rad[${hi}] must be a finite number`);
+    }
+    return h;
+  });
+
+  const gate: SpatialGate = {
+    name,
+    entry_x_m: entryXM,
+    entry_y_m: entryYM,
+    exit_x_m: exitXM,
+    exit_y_m: exitYM,
+    corridor_left_m: corridorLeftM,
+    corridor_right_m: corridorRightM,
+    allowed_headings_rad: allowedHeadingsRad,
+  };
+
+  const headingTolRad = optFinite(obj, 'heading_tolerance_rad', label);
+  if (headingTolRad !== undefined) {
+    if (headingTolRad < 0 || headingTolRad > Math.PI) {
+      fail(`${label}.heading_tolerance_rad must be in [0, pi]`);
+    }
+    gate.heading_tolerance_rad = headingTolRad;
+  } else {
+    gate.heading_tolerance_rad = DEFAULT_GATE_HEADING_TOLERANCE_RAD;
+  }
+
+  const maxLinearMps = optPositive(obj, 'max_linear_mps', label);
+  if (maxLinearMps !== undefined) gate.max_linear_mps = maxLinearMps;
+
+  const preEntryAlignM = optFinite(obj, 'pre_entry_align_m', label);
+  if (preEntryAlignM !== undefined) {
+    if (preEntryAlignM < 0) {
+      fail(`${label}.pre_entry_align_m must be >= 0`);
+    }
+    gate.pre_entry_align_m = preEntryAlignM;
+  }
+
+  return gate;
+}
+
 export function validatePathSpec(value: unknown): SpatialPathSpec {
   const obj = asObject(value, 'path');
   if (obj.version !== 1) {
@@ -264,6 +334,13 @@ export function validatePathSpec(value: unknown): SpatialPathSpec {
   }
   const events = rawEvents.map((e, i) => parseEvent(e, i));
 
+  const rawGates = obj.gates ?? [];
+  if (!Array.isArray(rawGates)) fail('path.gates must be an array');
+  if (rawGates.length > MAX_GATES) {
+    fail(`path.gates exceeds maximum of ${MAX_GATES}`);
+  }
+  const gates = rawGates.map((g, i) => parseGate(g, i));
+
   return {
     version: 1,
     name,
@@ -275,6 +352,7 @@ export function validatePathSpec(value: unknown): SpatialPathSpec {
     zones,
     obstacles,
     events,
+    ...(gates.length > 0 ? {gates} : {}),
   };
 }
 
@@ -405,6 +483,8 @@ export function canonicalizePathSpec(spec: SpatialPathSpec): string {
   });
   out += spec.obstacles.length === 0 ? '],\n' : '  ],\n';
 
+  const gates = spec.gates ?? [];
+  const hasGates = gates.length > 0;
   out += '  "events": [';
   if (spec.events.length > 0) out += '\n';
   spec.events.forEach((e, i) => {
@@ -417,7 +497,57 @@ export function canonicalizePathSpec(spec: SpatialPathSpec): string {
     if (i + 1 < spec.events.length) out += ',';
     out += '\n';
   });
-  out += spec.events.length === 0 ? ']\n' : '  ]\n';
+  out += spec.events.length === 0 ? ']' : '  ]';
+  out += hasGates ? ',\n' : '\n';
+
+  if (hasGates) {
+    out += '  "gates": [\n';
+    gates.forEach((g, i) => {
+      const parts: string[] = [];
+      if (g.name) parts.push(`"name": ${quoteJson(g.name)}`);
+      parts.push(
+        `"entry_x_m": ${formatFixed6Trimmed(g.entry_x_m, 'gates.entry_x_m')}`,
+      );
+      parts.push(
+        `"entry_y_m": ${formatFixed6Trimmed(g.entry_y_m, 'gates.entry_y_m')}`,
+      );
+      parts.push(
+        `"exit_x_m": ${formatFixed6Trimmed(g.exit_x_m, 'gates.exit_x_m')}`,
+      );
+      parts.push(
+        `"exit_y_m": ${formatFixed6Trimmed(g.exit_y_m, 'gates.exit_y_m')}`,
+      );
+      parts.push(
+        `"corridor_left_m": ${formatFixed6Trimmed(g.corridor_left_m, 'gates.corridor_left_m')}`,
+      );
+      parts.push(
+        `"corridor_right_m": ${formatFixed6Trimmed(g.corridor_right_m, 'gates.corridor_right_m')}`,
+      );
+      const headings = g.allowed_headings_rad
+        .map(h => formatFixed6Trimmed(h, 'gates.allowed_headings_rad'))
+        .join(', ');
+      parts.push(`"allowed_headings_rad": [${headings}]`);
+      const tolRad =
+        g.heading_tolerance_rad ?? DEFAULT_GATE_HEADING_TOLERANCE_RAD;
+      parts.push(
+        `"heading_tolerance_rad": ${formatFixed6Trimmed(tolRad, 'gates.heading_tolerance_rad')}`,
+      );
+      if (g.max_linear_mps !== undefined) {
+        parts.push(
+          `"max_linear_mps": ${formatFixed6Trimmed(g.max_linear_mps, 'gates.max_linear_mps')}`,
+        );
+      }
+      if (g.pre_entry_align_m !== undefined) {
+        parts.push(
+          `"pre_entry_align_m": ${formatFixed6Trimmed(g.pre_entry_align_m, 'gates.pre_entry_align_m')}`,
+        );
+      }
+      out += `    {${parts.join(', ')}}`;
+      if (i + 1 < gates.length) out += ',';
+      out += '\n';
+    });
+    out += '  ]\n';
+  }
   out += '}\n';
   return out;
 }

@@ -1,0 +1,480 @@
+// Pure, DOM-free geometric builders for variable-width corridors, swept
+// rectangular bumper envelopes, field keep-out polygons, and field-anchored
+// spatial gates (REQ-DEV-51, REQ-DEV-57).
+
+import {
+  clamp,
+  computeFootprintCorners2D,
+  transformGateForAlliance,
+} from '../field_math';
+import type {
+  Alliance,
+  AllianceFlip,
+  EvaluatedSample,
+  FieldDimensions,
+  FieldKeepout,
+  Pose2D,
+  RolloutSample,
+  SpatialGate,
+  SpatialPathSpec,
+  SpatialZone,
+  WallClearanceEvaluation,
+} from '../types';
+
+export interface Point2D {
+  x_m: number;
+  y_m: number;
+}
+
+export interface CorridorWidthsM {
+  left_m: number;
+  right_m: number;
+}
+
+export interface CorridorRibbon {
+  left: Point2D[];
+  right: Point2D[];
+}
+
+export type BumperClearanceStatus = 'clear' | 'below_margin' | 'collided';
+
+export interface SweptBumperFrame {
+  sampleIndex: number;
+  pose: Pose2D;
+  corners: [Point2D, Point2D, Point2D, Point2D];
+  status: BumperClearanceStatus;
+}
+
+export interface SweptBumperSegment {
+  sampleIndex: number;
+  hull: Point2D[];
+  status: BumperClearanceStatus;
+}
+
+export interface SweptBumperEnvelope {
+  frames: SweptBumperFrame[];
+  segments: SweptBumperSegment[];
+}
+
+export interface TrackPoseLike {
+  x_m: number;
+  y_m: number;
+  heading_rad: number;
+  clearance_m?: number;
+  collided?: boolean;
+  below_margin?: boolean;
+}
+
+export interface GateLaneGeometry {
+  entry: Point2D;
+  exit: Point2D;
+  center: Point2D;
+  length_m: number;
+  dir_x: number;
+  dir_y: number;
+  left_norm_x: number;
+  left_norm_y: number;
+  corridor_left_m: number;
+  corridor_right_m: number;
+  entry_left: Point2D;
+  exit_left: Point2D;
+  exit_right: Point2D;
+  entry_right: Point2D;
+  allowed_headings_rad: number[];
+}
+
+const DEFAULT_MAX_SWEPT_FRAMES = 96;
+const MIN_TANGENT_NORM_M = 1e-6;
+const MIN_CORRIDOR_M = 0.01;
+const MIN_GATE_NORM_M = 1e-6;
+const WAYPOINT_BLEND_WINDOW_M = 0.75;
+
+function statusSeverity(status: BumperClearanceStatus): number {
+  if (status === 'collided') return 2;
+  if (status === 'below_margin') return 1;
+  return 0;
+}
+
+function worstStatus(
+  a: BumperClearanceStatus,
+  b: BumperClearanceStatus,
+): BumperClearanceStatus {
+  return statusSeverity(a) >= statusSeverity(b) ? a : b;
+}
+
+// Converts a Blue-origin `FieldKeepout` (oriented box or polygon) into an
+// ordered 2D polygon in full-field Blue-origin metres.
+export function keepoutToPolygonPoints(keepout: FieldKeepout): Point2D[] {
+  if (keepout.kind === 'box') {
+    const corners = computeFootprintCorners2D(
+      {x_m: keepout.x_m, y_m: keepout.y_m, yaw_rad: keepout.yaw_rad},
+      keepout.length_m,
+      keepout.width_m,
+    );
+    return [...corners];
+  }
+  return keepout.vertices
+    .filter(([x, y]) => Number.isFinite(x) && Number.isFinite(y))
+    .map(([x_m, y_m]) => ({x_m, y_m}));
+}
+
+export function polygonCentroid(pts: readonly Point2D[]): Point2D {
+  if (pts.length === 0) return {x_m: 0, y_m: 0};
+  let sx = 0;
+  let sy = 0;
+  for (const p of pts) {
+    sx += p.x_m;
+    sy += p.y_m;
+  }
+  return {x_m: sx / pts.length, y_m: sy / pts.length};
+}
+
+// Resolves per-sample left/right corridor widths (m). Uses authoritative
+// backend `corridor_left_m` / `corridor_right_m` when present, falling back to
+// waypoint `corridor_m` interpolation narrowed by any active `spec.zones`.
+export function resolveSampleCorridorWidths(
+  spec: SpatialPathSpec,
+  samples: readonly EvaluatedSample[],
+): CorridorWidthsM[] {
+  const defaultC =
+    Number.isFinite(spec.default_corridor_m) && spec.default_corridor_m > 0
+      ? spec.default_corridor_m
+      : 0.4;
+  if (samples.length === 0) return [];
+
+  // Approximate waypoint arc-lengths for fallback when backend omits per-sample widths.
+  const needsFallback = samples.some(
+    s =>
+      !(
+        typeof s.corridor_left_m === 'number' &&
+        Number.isFinite(s.corridor_left_m) &&
+        s.corridor_left_m > 0 &&
+        typeof s.corridor_right_m === 'number' &&
+        Number.isFinite(s.corridor_right_m) &&
+        s.corridor_right_m > 0
+      ),
+  );
+  const wpArcLengths: number[] = [];
+  if (needsFallback && spec.waypoints.length > 0) {
+    let accS = 0;
+    wpArcLengths.push(0);
+    for (let i = 1; i < spec.waypoints.length; i++) {
+      accS += Math.hypot(
+        spec.waypoints[i].x_m - spec.waypoints[i - 1].x_m,
+        spec.waypoints[i].y_m - spec.waypoints[i - 1].y_m,
+      );
+      wpArcLengths.push(accS);
+    }
+    const totalSampleS = samples[samples.length - 1].s_m;
+    if (accS > MIN_TANGENT_NORM_M && totalSampleS > MIN_TANGENT_NORM_M) {
+      const scale = totalSampleS / accS;
+      for (let i = 0; i < wpArcLengths.length; i++) {
+        wpArcLengths[i] *= scale;
+      }
+    }
+  }
+
+  return samples.map(s => {
+    if (
+      typeof s.corridor_left_m === 'number' &&
+      Number.isFinite(s.corridor_left_m) &&
+      s.corridor_left_m > 0 &&
+      typeof s.corridor_right_m === 'number' &&
+      Number.isFinite(s.corridor_right_m) &&
+      s.corridor_right_m > 0
+    ) {
+      return {
+        left_m: Math.max(MIN_CORRIDOR_M, s.corridor_left_m),
+        right_m: Math.max(MIN_CORRIDOR_M, s.corridor_right_m),
+      };
+    }
+
+    let c = defaultC;
+    if (wpArcLengths.length >= 2) {
+      // Linearly interpolate between enclosing waypoint corridors.
+      let seg = 0;
+      for (let i = 0; i < wpArcLengths.length - 1; i++) {
+        if (s.s_m >= wpArcLengths[i]) seg = i;
+      }
+      const s0 = wpArcLengths[seg];
+      const s1 = wpArcLengths[seg + 1];
+      const c0 = spec.waypoints[seg]?.corridor_m ?? defaultC;
+      const c1 = spec.waypoints[seg + 1]?.corridor_m ?? defaultC;
+      const span = Math.max(MIN_TANGENT_NORM_M, s1 - s0);
+      const t = clamp((s.s_m - s0) / span, 0, 1);
+      c = c0 + (c1 - c0) * t;
+      // Also honor narrow waypoint corridors tightly near each waypoint.
+      for (let i = 0; i < spec.waypoints.length; i++) {
+        const wpc = spec.waypoints[i].corridor_m;
+        if (wpc !== undefined && Math.abs(s.s_m - wpArcLengths[i]) <= WAYPOINT_BLEND_WINDOW_M) {
+          const blend = Math.abs(s.s_m - wpArcLengths[i]) / WAYPOINT_BLEND_WINDOW_M;
+          c = Math.min(c, wpc + (c - wpc) * blend);
+        }
+      }
+    }
+
+    for (const z of spec.zones) {
+      if (
+        z.corridor_m !== undefined &&
+        Number.isFinite(z.corridor_m) &&
+        z.corridor_m > 0 &&
+        s.s_m >= z.s_start_m &&
+        s.s_m <= z.s_end_m
+      ) {
+        c = Math.min(c, z.corridor_m);
+      }
+    }
+    const clampedC = Math.max(MIN_CORRIDOR_M, c);
+    return {left_m: clampedC, right_m: clampedC};
+  });
+}
+
+function sampleLeftNormal(
+  samples: readonly {x_m: number; y_m: number; heading_rad: number}[],
+  idx: number,
+): {nx: number; ny: number} {
+  const prev = samples[Math.max(0, idx - 1)];
+  const next = samples[Math.min(samples.length - 1, idx + 1)];
+  const dx = next.x_m - prev.x_m;
+  const dy = next.y_m - prev.y_m;
+  const len = Math.hypot(dx, dy);
+  if (len > MIN_TANGENT_NORM_M) {
+    return {nx: -dy / len, ny: dx / len};
+  }
+  const h = samples[idx].heading_rad;
+  return {nx: -Math.sin(h), ny: Math.cos(h)};
+}
+
+// Builds left and right boundary polylines for the true variable-width corridor.
+export function computeCorridorRibbonPolygon(
+  spec: SpatialPathSpec,
+  samples: readonly EvaluatedSample[],
+): CorridorRibbon {
+  if (samples.length < 2) return {left: [], right: []};
+  const widths = resolveSampleCorridorWidths(spec, samples);
+  const left: Point2D[] = [];
+  const right: Point2D[] = [];
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i];
+    const {nx, ny} = sampleLeftNormal(samples, i);
+    const w = widths[i];
+    left.push({x_m: s.x_m + nx * w.left_m, y_m: s.y_m + ny * w.left_m});
+    right.push({x_m: s.x_m - nx * w.right_m, y_m: s.y_m - ny * w.right_m});
+  }
+  return {left, right};
+}
+
+export function computeZoneRibbonSlice(
+  spec: SpatialPathSpec,
+  samples: readonly EvaluatedSample[],
+  zone: SpatialZone,
+): CorridorRibbon {
+  if (samples.length < 2) return {left: [], right: []};
+  const full = computeCorridorRibbonPolygon(spec, samples);
+  const left: Point2D[] = [];
+  const right: Point2D[] = [];
+  for (let i = 0; i < samples.length; i++) {
+    const sM = samples[i].s_m;
+    if (sM >= zone.s_start_m && sM <= zone.s_end_m) {
+      left.push(full.left[i]);
+      right.push(full.right[i]);
+    }
+  }
+  return {left, right};
+}
+
+// Andrew's monotone chain 2D convex hull (CCW order) for <= 8 corner points.
+export function convexHull2D(points: readonly Point2D[]): Point2D[] {
+  if (points.length <= 2) return points.slice();
+  const sorted = points
+    .slice()
+    .sort((a, b) => a.x_m - b.x_m || a.y_m - b.y_m);
+  const cross = (o: Point2D, a: Point2D, b: Point2D) =>
+    (a.x_m - o.x_m) * (b.y_m - o.y_m) - (a.y_m - o.y_m) * (b.x_m - o.x_m);
+
+  const lower: Point2D[] = [];
+  for (const p of sorted) {
+    while (
+      lower.length >= 2 &&
+      cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0
+    ) {
+      lower.pop();
+    }
+    lower.push(p);
+  }
+  const upper: Point2D[] = [];
+  for (let i = sorted.length - 1; i >= 0; i--) {
+    const p = sorted[i];
+    while (
+      upper.length >= 2 &&
+      cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0
+    ) {
+      upper.pop();
+    }
+    upper.push(p);
+  }
+  lower.pop();
+  upper.pop();
+  return lower.concat(upper);
+}
+
+export function classifyTrackSampleStatus(
+  sampleIndex: number,
+  sample: TrackPoseLike,
+  wallClearance?: WallClearanceEvaluation | null,
+): BumperClearanceStatus {
+  if (sample.collided === true) return 'collided';
+  if (
+    typeof sample.clearance_m === 'number' &&
+    Number.isFinite(sample.clearance_m) &&
+    sample.clearance_m < 0
+  ) {
+    return 'collided';
+  }
+  if (sample.below_margin === true) return 'below_margin';
+  if (wallClearance) {
+    if (
+      wallClearance.collided &&
+      wallClearance.worst_sample_index === sampleIndex
+    ) {
+      return 'collided';
+    }
+    for (const span of wallClearance.low_clearance_spans) {
+      if (sampleIndex >= span.start_index && sampleIndex <= span.end_index) {
+        return span.collided ? 'collided' : 'below_margin';
+      }
+    }
+    if (
+      wallClearance.below_margin &&
+      wallClearance.worst_sample_index === sampleIndex
+    ) {
+      return 'below_margin';
+    }
+  }
+  return 'clear';
+}
+
+// Computes swept rectangular bumper hull segments along either an MPCC rollout
+// track or an evaluated ideal centerline. Preserves endpoints, every collided
+// or low-clearance sample, and `wallClearance.worst_sample_index` even when
+// subsampling dense tracks.
+export function computeSweptBumperEnvelope(
+  track: readonly (TrackPoseLike | RolloutSample | EvaluatedSample)[],
+  footprintLengthM: number,
+  footprintWidthM: number,
+  wallClearance?: WallClearanceEvaluation | null,
+  maxFrames = DEFAULT_MAX_SWEPT_FRAMES,
+): SweptBumperEnvelope {
+  if (track.length === 0) return {frames: [], segments: []};
+  const n = track.length;
+  const stride = Math.max(1, Math.ceil(n / Math.max(8, maxFrames)));
+  const selected = new Set<number>();
+
+  for (let i = 0; i < n; i++) {
+    const status = classifyTrackSampleStatus(i, track[i], wallClearance);
+    if (
+      i === 0 ||
+      i === n - 1 ||
+      i % stride === 0 ||
+      status !== 'clear' ||
+      wallClearance?.worst_sample_index === i
+    ) {
+      selected.add(i);
+    }
+  }
+  const indices = Array.from(selected).sort((a, b) => a - b);
+  const frames: SweptBumperFrame[] = indices.map(idx => {
+    const s = track[idx];
+    const pose: Pose2D = {x_m: s.x_m, y_m: s.y_m, yaw_rad: s.heading_rad};
+    const corners = computeFootprintCorners2D(
+      pose,
+      footprintLengthM,
+      footprintWidthM,
+    );
+    const status = classifyTrackSampleStatus(idx, s, wallClearance);
+    return {sampleIndex: idx, pose, corners, status};
+  });
+
+  const segments: SweptBumperSegment[] = [];
+  for (let i = 0; i < frames.length - 1; i++) {
+    const a = frames[i];
+    const b = frames[i + 1];
+    const hull = convexHull2D([...a.corners, ...b.corners]);
+    segments.push({
+      sampleIndex: a.sampleIndex,
+      hull,
+      status: worstStatus(a.status, b.status),
+    });
+  }
+  return {frames, segments};
+}
+
+export function computeGateLaneGeometry(
+  gate: SpatialGate,
+  alliance: Alliance,
+  field: FieldDimensions,
+  flip: AllianceFlip = 'rotate',
+): GateLaneGeometry | null {
+  const transformed = transformGateForAlliance(gate, alliance, field, flip);
+  const dx = transformed.exit.x_m - transformed.entry.x_m;
+  const dy = transformed.exit.y_m - transformed.entry.y_m;
+  const lengthM = Math.hypot(dx, dy);
+  if (lengthM < MIN_GATE_NORM_M) return null;
+  const dirX = dx / lengthM;
+  const dirY = dy / lengthM;
+  const leftNormX = -dirY;
+  const leftNormY = dirX;
+  const cL = Math.max(MIN_CORRIDOR_M, transformed.corridor_left_m);
+  const cR = Math.max(MIN_CORRIDOR_M, transformed.corridor_right_m);
+
+  return {
+    entry: transformed.entry,
+    exit: transformed.exit,
+    center: {
+      x_m: 0.5 * (transformed.entry.x_m + transformed.exit.x_m),
+      y_m: 0.5 * (transformed.entry.y_m + transformed.exit.y_m),
+    },
+    length_m: lengthM,
+    dir_x: dirX,
+    dir_y: dirY,
+    left_norm_x: leftNormX,
+    left_norm_y: leftNormY,
+    corridor_left_m: cL,
+    corridor_right_m: cR,
+    entry_left: {
+      x_m: transformed.entry.x_m + leftNormX * cL,
+      y_m: transformed.entry.y_m + leftNormY * cL,
+    },
+    exit_left: {
+      x_m: transformed.exit.x_m + leftNormX * cL,
+      y_m: transformed.exit.y_m + leftNormY * cL,
+    },
+    exit_right: {
+      x_m: transformed.exit.x_m - leftNormX * cR,
+      y_m: transformed.exit.y_m - leftNormY * cR,
+    },
+    entry_right: {
+      x_m: transformed.entry.x_m - leftNormX * cR,
+      y_m: transformed.entry.y_m - leftNormY * cR,
+    },
+    allowed_headings_rad: transformed.allowed_headings_rad,
+  };
+}
+
+// Tests whether `pt` lies inside a convex quad (order-independent winding).
+export function pointInConvexQuad(
+  pt: Point2D,
+  quad: readonly [Point2D, Point2D, Point2D, Point2D],
+): boolean {
+  let pos = 0;
+  let neg = 0;
+  for (let i = 0; i < 4; i++) {
+    const a = quad[i];
+    const b = quad[(i + 1) % 4];
+    const cross =
+      (b.x_m - a.x_m) * (pt.y_m - a.y_m) - (b.y_m - a.y_m) * (pt.x_m - a.x_m);
+    if (cross > 0) pos++;
+    else if (cross < 0) neg++;
+  }
+  return pos === 0 || neg === 0;
+}
