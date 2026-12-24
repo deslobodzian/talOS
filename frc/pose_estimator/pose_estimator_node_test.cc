@@ -499,31 +499,30 @@ TEST_F(PoseEstimatorCcTest,
   EXPECT_EQ(Status().consecutive_vision_rejects_count(), 0u);
 }
 
-// REQ-CONTRACT-18, REQ-CONTRACT-26: unsupported C++ backend ("bogus" or
-// "factor_graph"), missing [field], or malformed camera entries fail closed at
-// construction.
+// REQ-CONTRACT-18, REQ-CONTRACT-26: unsupported backend ("bogus"), missing
+// [field], or malformed camera entries fail closed at construction; native C++
+// "factor_graph" backend constructs cleanly.
 TEST(PoseEstimatorCcConfigTest, RejectsUnknownBackendAndBadCameraTopics) {
-  for (const std::string_view bad_backend_name : {"bogus", "factor_graph"}) {
-    SCOPED_TRACE(bad_backend_name);
+  {
     std::string bad_backend = kRobotToml;
     const std::size_t pos = bad_backend.find("backend = \"ekf\"");
     ASSERT_NE(pos, std::string::npos);
-    bad_backend.replace(pos, 15,
-                        "backend = \"" + std::string{bad_backend_name} + "\"");
+    bad_backend.replace(pos, 15, "backend = \"bogus\"");
     Sim sim = Sim::FromToml(bad_backend);
     try {
       sim.add<PoseEstimatorNode>("pose_estimator");
-      FAIL() << "expected std::invalid_argument for backend="
-             << bad_backend_name;
+      FAIL() << "expected std::invalid_argument for backend=bogus";
     } catch (const std::invalid_argument& e) {
-      const std::string what = e.what();
-      EXPECT_NE(what.find(bad_backend_name), std::string::npos) << what;
-      if (bad_backend_name == "factor_graph") {
-        EXPECT_NE(what.find("//frc/pose_estimator:pose_estimator"),
-                  std::string::npos)
-            << what;
-      }
+      EXPECT_NE(std::string(e.what()).find("bogus"), std::string::npos);
     }
+  }
+  {
+    std::string fg_cfg = kRobotToml;
+    const std::size_t pos = fg_cfg.find("backend = \"ekf\"");
+    ASSERT_NE(pos, std::string::npos);
+    fg_cfg.replace(pos, 15, "backend = \"factor_graph\"");
+    Sim sim = Sim::FromToml(fg_cfg);
+    EXPECT_NO_THROW(sim.add<PoseEstimatorNode>("pose_estimator"));
   }
 
   const std::string needle = R"(cameras = ["front_camera", "back_camera"])";
@@ -638,6 +637,152 @@ TEST_F(PoseEstimatorCcTest, UpdateAndCallbacksDoNotAllocate) {
     const std::uint64_t allocs = probe.stop();
     EXPECT_EQ(allocs, 0u) << probe.sites();
     dist += 0.02;
+  }
+}
+
+// REQ-RT-06, REQ-CONTRACT-26: native C++ factor_graph backend with adaptive
+// odometry, Huber robustness, Mahalanobis gating, and outlier recovery runs
+// with zero heap allocations and handles untrusted yaw, persistent single-tag
+// flips, and blind 1.8 m kidnapped-robot multi-tag recovery.
+TEST(PoseEstimatorFactorGraphNodeTest,
+     ZeroAllocUntrustedYawFlipRejectionAndBlindShoveRecovery) {
+  std::string cfg = kRobotToml;
+  const std::size_t pos = cfg.find("backend = \"ekf\"");
+  ASSERT_NE(pos, std::string::npos);
+  cfg.replace(pos, 15, "backend = \"factor_graph\"");
+  cfg += R"(
+[subsystems.pose_estimator.adaptive_odometry]
+enabled = true
+
+[subsystems.pose_estimator.vision_robustness]
+untrusted_yaw_std_rad = 10.0
+use_robust_vision = true
+huber_k = 1.5
+max_mahalanobis_sq = 16.0
+outlier_recovery_count = 3
+outlier_recovery_window_us = 500000
+outlier_recovery_max_spread_m = 0.35
+outlier_recovery_max_yaw_spread_rad = 0.25
+outlier_recovery_min_tags = 2
+)";
+
+  Sim sim = Sim::FromToml(cfg);
+  SimHardware hw(sim);
+  PoseEstimatorNode& estimator = sim.add<PoseEstimatorNode>("pose_estimator");
+
+  talos::driver_station::DriverStationData ds{};
+  ds.fms.flags = talos::driver_station::kDsAttached;
+  ds.fms.alliance = Alliance::kBlue;
+  ds.fms.station = 1;
+  hw.enable(false);
+  hw.set_driver_station(ds);
+  sim.step(20ms);
+
+  auto now_ns = [&]() { return static_cast<std::uint64_t>(sim.now().nanos()); };
+
+  // Warm up with tight multi-tag observations at (2.0, 2.0, 0.0).
+  for (int i = 0; i < 6; ++i) {
+    const std::uint64_t t = now_ns();
+    sim.publish(drivetrain::topics::kState, MakeDriveState(t, 0.0));
+    sim.publish("/front_camera/state",
+                MakeObs(t, kInitXM, kInitYM, 0.0, 0.05, 0.05, 0.02, 3));
+    sim.step(20ms);
+  }
+
+  // 1) Verify zero heap allocations during steady-state factor_graph ticks.
+  const bool probe_supported = AllocationProbe::Unsupported().empty();
+  for (int i = 0; i < 4; ++i) {
+    const std::uint64_t t = now_ns();
+    sim.publish(drivetrain::topics::kState, MakeDriveState(t, 0.0));
+    sim.publish("/front_camera/state",
+                MakeObs(t, kInitXM, kInitYM, 0.0, 0.05, 0.05, 0.02, 3));
+    sim.publish("/back_camera/state",
+                MakeObs(t, kInitXM, kInitYM, 0.0, 0.05, 0.05, 0.02, 3));
+    AllocationProbe probe;
+    if (probe_supported) probe.start();
+    sim.step(20ms);
+    if (probe_supported) {
+      const std::uint64_t allocs = probe.stop();
+      EXPECT_EQ(allocs, 0u) << probe.sites();
+    }
+  }
+
+  // 2) Theia 100.0 rad untrusted-yaw observation with 1.5 rad bogus yaw still
+  // bypasses the yaw gate and fuses XY cleanly without pulling heading.
+  const std::uint32_t accepted_before = estimator.observation_accepted_count();
+  const std::uint64_t t_untrusted = now_ns();
+  sim.publish(drivetrain::topics::kState, MakeDriveState(t_untrusted, 0.0));
+  sim.publish("/front_camera/state",
+              MakeObs(t_untrusted, 2.08, 2.04, 1.5, 0.05, 0.05, 100.0, 2));
+  sim.step(20ms);
+  {
+    const auto st =
+        sim.latest<geometry::PoseEstimate>(::pose_estimator::topics::kState);
+    const auto status = sim.latest<::pose_estimator::PoseEstimatorStatus>(
+        ::pose_estimator::topics::kStatus);
+    ASSERT_TRUE(st.has_value());
+    ASSERT_TRUE(status.has_value());
+    EXPECT_EQ(estimator.observation_accepted_count(), accepted_before + 1u);
+    EXPECT_NEAR(st->pose().yaw_rad(), 0.0, 0.02);
+    EXPECT_GT(st->pose().x_m(), 2.003);
+    EXPECT_GT(status->last_odometry_sigma_xy_m(), 0.0);
+  }
+
+  // 3) 4 persistent single-tag PnP flips 1.8 m away: rejected by Mahalanobis
+  // with ZERO false recoveries (min_tags = 2).
+  const std::uint32_t rej_before = estimator.outlier_rejected_count();
+  for (int i = 0; i < 4; ++i) {
+    const std::uint64_t t = now_ns();
+    sim.publish(drivetrain::topics::kState, MakeDriveState(t, 0.0));
+    sim.publish("/front_camera/state",
+                MakeObs(t, 3.8, 3.2, 0.6, 0.08, 0.08, 0.05, /*tag_count=*/1));
+    sim.step(20ms);
+  }
+  EXPECT_GE(estimator.outlier_rejected_count(), rej_before + 4u);
+  EXPECT_EQ(estimator.outlier_recovery_count(), 0u);
+  {
+    const auto st =
+        sim.latest<geometry::PoseEstimate>(::pose_estimator::topics::kState);
+    ASSERT_TRUE(st.has_value());
+    EXPECT_NEAR(st->pose().x_m(), 2.0, 0.15);
+  }
+
+  // 4) Blind 1.8 m kidnapped-robot shove: 3 consistent multi-tag frames trigger
+  // cluster-averaged outlier recovery; one untrusted-yaw frame keeps gyro yaw.
+  const std::array<std::pair<double, double>, 3> shove_poses = {{
+      {3.78, 3.18},
+      {3.82, 3.22},
+      {3.80, 3.20},
+  }};
+  for (int i = 0; i < 3; ++i) {
+    const std::uint64_t t = now_ns();
+    const double yaw_std = (i == 1) ? 100.0 : 0.03;
+    const double obs_yaw = (i == 1) ? 2.2 : 0.5;
+    sim.publish(drivetrain::topics::kState, MakeDriveState(t, 0.0));
+    sim.publish("/front_camera/state",
+                MakeObs(t, shove_poses[i].first, shove_poses[i].second, obs_yaw,
+                        0.08, 0.08, yaw_std, /*tag_count=*/3));
+    sim.step(20ms);
+  }
+  EXPECT_EQ(estimator.outlier_recovery_count(), 1u);
+  // Step one more drivetrain tick so a keyframe flushes post-recovery and
+  // publishes non-zero adaptive odometry sigma on /pose_estimator/status.
+  const std::uint64_t t_post = now_ns();
+  sim.publish(drivetrain::topics::kState, MakeDriveState(t_post, 0.0));
+  sim.step(20ms);
+  {
+    const auto st =
+        sim.latest<geometry::PoseEstimate>(::pose_estimator::topics::kState);
+    const auto status = sim.latest<::pose_estimator::PoseEstimatorStatus>(
+        ::pose_estimator::topics::kStatus);
+    ASSERT_TRUE(st.has_value());
+    ASSERT_TRUE(status.has_value());
+    EXPECT_NEAR(st->pose().x_m(), 3.80, 0.05);
+    EXPECT_NEAR(st->pose().y_m(), 3.20, 0.05);
+    // Mixed-yaw cluster preserves gyro heading instead of trusting partial yaw.
+    EXPECT_NEAR(st->pose().yaw_rad(), 0.0, 0.03);
+    EXPECT_EQ(status->outlier_recovery_count(), 1u);
+    EXPECT_GT(status->last_odometry_sigma_xy_m(), 0.0);
   }
 }
 

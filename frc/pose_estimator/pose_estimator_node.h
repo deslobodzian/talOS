@@ -4,8 +4,10 @@
 // (//frc/pose_estimator:pose_estimator_cc).
 //
 // Fuses every DrivetrainState sample (at sample_time_ns) with latency-
-// compensated camera PoseObservation feeds through the deterministic,
-// zero-allocation SE(2) EKF (Se2Ekf), publishing geometry::PoseEstimate on
+// compensated camera PoseObservation feeds through either the deterministic
+// zero-allocation SE(2) EKF (Se2Ekf, backends "ekf"/"kalman") or the native
+// zero-allocation fixed-lag SE(2) factor-graph smoother (Se2FactorGraph,
+// backend "factor_graph"), publishing geometry::PoseEstimate on
 // /pose_estimator/state and pose_estimator::PoseEstimatorStatus on
 // /pose_estimator/status every tick regardless of robot_enabled
 // (REQ-CONTRACT-26, REQ-RT-06).
@@ -13,15 +15,14 @@
 // Wrap PoseEstimatorNode in a thin talos_cc_node inside your robot repository.
 
 #include <array>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <string>
 #include <vector>
 
 #include "drivetrain/drive_message_generated.h"
-#include "frc/pose_estimator/se2_ekf.h"
+#include "frc/pose_estimator/pose_backend.h"
+#include "frc/pose_estimator/pose_estimator_config.h"
 #include "geometry/geometry_generated.h"
 #include "pose_estimator/pose_estimator_message_generated.h"
 #include "talOS/devices/driver_station.h"
@@ -29,8 +30,6 @@
 
 namespace frc::pose_estimator {
 
-// Maximum observation age supported (matches wpimath's 1.5 s pose buffer cap).
-inline constexpr double kMaxObservationAgeLimitUs = 1'500'000.0;
 // Observations queued per camera between two update() ticks.
 inline constexpr std::size_t kMaxPendingObservations = 64;
 // Accepted drivetrain samples retained to judge plausibility over one update.
@@ -53,11 +52,6 @@ inline constexpr double kSingleCamRelocMinPosStdM = 0.5;
 inline constexpr double kMinObservationStdM = 1e-4;
 inline constexpr double kMinObservationStdRad = 1e-4;
 
-enum class AllianceFlip : std::uint8_t {
-  kRotate,
-  kMirror,
-};
-
 class PoseEstimatorNode {
  public:
   explicit PoseEstimatorNode(talos::Node& node);
@@ -79,26 +73,15 @@ class PoseEstimatorNode {
   std::uint32_t consecutive_vision_rejects() const noexcept {
     return consecutive_vision_rejects_;
   }
+  std::uint32_t outlier_rejected_count() const noexcept {
+    return outlier_rejected_count_;
+  }
+  std::uint32_t outlier_recovery_count() const noexcept {
+    return outlier_recovery_count_;
+  }
 
  private:
-  struct ParsedConfig {
-    Se2EkfConfig ekf_cfg{};
-    double max_age_s{0.0};
-    double future_tolerance_s{0.0};
-    std::int64_t drivetrain_timeout_ns{0};
-    double max_odometry_speed_mps{0.0};
-    double max_odometry_yaw_rate_radps{0.0};
-    double field_length_m{0.0};
-    double field_width_m{0.0};
-    double max_innovation_m{0.0};
-    double max_yaw_innovation_rad{0.0};
-    AllianceFlip alliance_flip{AllianceFlip::kRotate};
-    std::int64_t update_period_ns{0};
-    std::vector<std::string> camera_topics;
-  };
-
-  static ParsedConfig ParseConfig(talos::Node& node);
-  PoseEstimatorNode(talos::Node& node, ParsedConfig cfg);
+  PoseEstimatorNode(talos::Node& node, ParsedPoseEstimatorConfig cfg);
 
   struct PendingItem {
     geometry::PoseObservation observation{};
@@ -131,6 +114,7 @@ class PoseEstimatorNode {
     double arrival_s{0.0};
     SE2d pose{};
     std::size_t camera_index{0};
+    bool include_yaw{true};
   };
 
   void OnDrivetrainState(const drivetrain::DrivetrainState& state);
@@ -152,18 +136,26 @@ class PoseEstimatorNode {
 
   bool AwaitsOdometry(const geometry::PoseObservation& obs) const noexcept;
   void Observe(const geometry::PoseObservation& obs, std::size_t camera_index);
-  bool Acceptable(const geometry::PoseObservation& obs,
-                  std::size_t camera_index);
-  bool PosesAgree(const SE2d& pose, const SE2d& reference) const noexcept;
+  bool StaticCheck(const geometry::PoseObservation& obs, bool& include_yaw,
+                   double& reference_time_s) const noexcept;
+  bool PosesAgree(const SE2d& pose, const SE2d& reference,
+                  bool include_yaw) const noexcept;
   bool Relocalizes(std::uint64_t sample_ns, double time_s, const SE2d& pose,
-                   std::size_t camera_index);
+                   bool include_yaw, std::size_t camera_index);
   bool TrySingleCameraRelocalize(const geometry::PoseObservation& obs,
                                  double time_s, const SE2d& pose,
-                                 std::size_t camera_index);
+                                 bool include_yaw, std::size_t camera_index);
+  bool HandleOutlierRecovery(const geometry::PoseObservation& obs,
+                             double time_s, const SE2d& pose, bool include_yaw,
+                             std::size_t camera_index);
+  SE2d AverageClusterAtLatest(const RelocalizationCandidate* candidates,
+                              std::size_t count) const noexcept;
+  void ApplyRecoveredPose(const SE2d& recovered_pose, std::int64_t now_ns,
+                          bool count_as_accepted) noexcept;
   double VisionBlindS(std::int64_t now_ns) const noexcept;
 
   talos::Node& node_;
-  Se2Ekf ekf_;
+  PoseBackend backend_;
 
   double max_age_s_{0.0};
   double future_tolerance_s_{0.0};
@@ -175,6 +167,8 @@ class PoseEstimatorNode {
   double field_width_m_{0.0};
   double max_innovation_m_{0.0};
   double max_yaw_innovation_rad_{0.0};
+  double untrusted_yaw_std_rad_{kDefaultUntrustedYawStdRad};
+  OutlierRecoveryConfig outlier_recovery_{};
   AllianceFlip alliance_flip_{AllianceFlip::kRotate};
   std::size_t relocalization_camera_count_{0};
   std::int64_t update_period_ns_{0};
@@ -197,9 +191,12 @@ class PoseEstimatorNode {
   std::uint32_t accepted_count_{0};
   std::uint32_t rejected_count_{0};
   std::uint32_t consecutive_vision_rejects_{0};
+  std::uint32_t outlier_rejected_count_{0};
+  std::uint32_t outlier_recovery_count_{0};
   std::uint64_t odometry_integrated_count_{0};
   std::uint64_t odometry_rejected_count_{0};
   std::uint64_t last_reported_odometry_rejected_count_{0};
+  std::uint64_t last_reported_solver_failure_count_{0};
   bool vision_clock_started_{false};
   std::int64_t last_vision_ns_{0};
 
@@ -217,6 +214,10 @@ class PoseEstimatorNode {
   std::array<RelocalizationCandidate, kSingleCamRelocCount> single_cam_reloc_{};
   std::size_t single_cam_reloc_count_{0};
   std::size_t single_cam_reloc_camera_{0};
+
+  std::array<RelocalizationCandidate, kMaxOutlierRecoveryCount>
+      outlier_cluster_{};
+  std::size_t outlier_cluster_count_{0};
 
   bool localized_{false};
   bool vision_localized_{false};

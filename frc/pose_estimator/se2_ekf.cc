@@ -2,16 +2,11 @@
 
 #include <algorithm>
 #include <cmath>
-#include <numbers>
 #include <stdexcept>
-#include <string>
-
-#include "talOS/geometry/so2.h"
 
 namespace frc::pose_estimator {
 namespace {
 
-constexpr double kMinPivotRatio = 1e-9;
 constexpr double kMinCovariancePivot = 1e-18;
 constexpr double kSymmetryHalf = 0.5;
 
@@ -19,23 +14,29 @@ bool IsPositiveFinite(double value) noexcept {
   return std::isfinite(value) && value > 0.0;
 }
 
-Eigen::Matrix3d Symmetrize(const Eigen::Matrix3d& m) noexcept {
+Eigen::Matrix3d Symmetrize3(const Eigen::Matrix3d& m) noexcept {
   return kSymmetryHalf * (m + m.transpose());
+}
+
+Eigen::Matrix2d Symmetrize2(const Eigen::Matrix2d& m) noexcept {
+  return kSymmetryHalf * (m + m.transpose());
+}
+
+Eigen::Matrix2d RotateFieldDiagCovToBody(const SE2d& pose, double x_std_m,
+                                         double y_std_m) noexcept {
+  const Eigen::Matrix2d r_field_to_body =
+      pose.rotation().inverse().rotationMatrix();
+  Eigen::Matrix2d r_xy_field = Eigen::Matrix2d::Zero();
+  r_xy_field(0, 0) = x_std_m * x_std_m;
+  r_xy_field(1, 1) = y_std_m * y_std_m;
+  return Symmetrize2(r_field_to_body * r_xy_field *
+                     r_field_to_body.transpose());
 }
 
 }  // namespace
 
-bool IsFinitePose(const SE2d& pose) noexcept {
-  return std::isfinite(pose.angle()) && std::isfinite(pose.translation().x()) &&
-         std::isfinite(pose.translation().y());
-}
-
-double WrapAngleRad(double angle_rad) noexcept {
-  if (!std::isfinite(angle_rad)) return angle_rad;
-  return talos::geometry::SO2<double>(angle_rad).angle();
-}
-
-Se2Ekf::Se2Ekf(const Se2EkfConfig& config) : config_(config) {
+Se2Ekf::Se2Ekf(const Se2EkfConfig& config)
+    : config_(config), noise_model_(config.adaptive_odometry) {
   if (!IsPositiveFinite(config_.update_period_s)) {
     throw std::invalid_argument(
         "pose_estimator: update_period_s must be positive and finite");
@@ -61,29 +62,9 @@ Se2Ekf::Se2Ekf(const Se2EkfConfig& config) : config_(config) {
         "pose_estimator: odometry_std and prior_std must be positive and "
         "finite");
   }
+  ValidateVisionRobustConfig(config_.vision);
 
-  Eigen::Matrix3d normal = Eigen::Matrix3d::Zero();
-  for (std::size_t i = 0; i < kModuleCount; ++i) {
-    const ModuleOffset& mod = config_.module_offsets[i];
-    if (!std::isfinite(mod.x_m) || !std::isfinite(mod.y_m)) {
-      throw std::invalid_argument("pose_estimator: module[" +
-                                  std::to_string(i) +
-                                  "] offset must be finite");
-    }
-    const Eigen::Vector3d row_x(1.0, 0.0, -mod.y_m);
-    const Eigen::Vector3d row_y(0.0, 1.0, mod.x_m);
-    normal.noalias() += row_x * row_x.transpose();
-    normal.noalias() += row_y * row_y.transpose();
-  }
-  kinematics_ldlt_.compute(normal);
-  const auto diag = kinematics_ldlt_.vectorD();
-  if (kinematics_ldlt_.info() != Eigen::Success || !diag.allFinite() ||
-      diag.maxCoeff() <= 0.0 ||
-      diag.minCoeff() <= kMinPivotRatio * diag.maxCoeff()) {
-    throw std::invalid_argument(
-        "pose_estimator: module offsets are geometrically degenerate");
-  }
-
+  kinematics_ldlt_ = BuildSwerveKinematicsLdlt(config_.module_offsets);
   estimate_ = config_.initial_pose;
   covariance_ = PriorCovariance();
 }
@@ -102,6 +83,8 @@ void Se2Ekf::Start(double time_s, double yaw_rad,
   count_ = 0;
   estimate_ = config_.initial_pose;
   covariance_ = PriorCovariance();
+  noise_model_.Reset();
+  last_odometry_sigma_xy_m_ = 0.0;
   AppendSample(time_s, config_.initial_pose);
   last_yaw_rad_ = yaw_rad;
   last_positions_ = positions;
@@ -113,14 +96,20 @@ bool Se2Ekf::AddOdometry(double time_s, double yaw_rad,
     return false;
   }
   const OdometrySample previous = SampleAt(count_ - 1);
-  SE2d::Vector3 twist = WheelsTwist(last_positions_, positions);
-  if (!twist.allFinite()) return false;
+  const double d_yaw_gyro_rad = WrapAngleRad(yaw_rad - last_yaw_rad_);
+  const SwerveStepMetrics metrics =
+      ComputeSwerveStepMetrics(last_positions_, positions, d_yaw_gyro_rad,
+                               config_.module_offsets, kinematics_ldlt_);
+  if (!metrics.kin_twist.allFinite()) return false;
+
   // Use gyro heading change in place of the wheel-derived angular delta,
   // matching SwerveDriveOdometry / SwerveDrive4PoseEstimator.
-  twist(0) = WrapAngleRad(yaw_rad - last_yaw_rad_);
+  SE2d::Vector3 twist = metrics.kin_twist;
+  twist(0) = d_yaw_gyro_rad;
 
-  const SE2d next_odom = previous.odometry.boxplus(twist);
-  const SE2d next_estimate = estimate_.boxplus(twist);
+  const SE2d step_delta = SE2d::Exp(twist);
+  const SE2d next_odom = previous.odometry * step_delta;
+  const SE2d next_estimate = estimate_ * step_delta;
   if (!IsFinitePose(next_odom) || !IsFinitePose(next_estimate)) {
     return false;
   }
@@ -129,14 +118,29 @@ bool Se2Ekf::AddOdometry(double time_s, double yaw_rad,
   // (X * Exp(e)) * Exp(twist) = (X * Exp(twist)) * Exp(Ad_{Exp(-twist)} * e).
   const Eigen::Matrix3d f = SE2d::Exp(-twist).adjoint();
   const double dt_s = std::max(time_s - previous.time_s, config_.min_step_s);
-  const double scale = dt_s / config_.update_period_s;
+
   Eigen::Matrix3d q = Eigen::Matrix3d::Zero();
-  q(0, 0) = config_.odometry_std_yaw_rad * config_.odometry_std_yaw_rad * scale;
-  q(1, 1) = config_.odometry_std_x_m * config_.odometry_std_x_m * scale;
-  q(2, 2) = config_.odometry_std_y_m * config_.odometry_std_y_m * scale;
+  if (config_.adaptive_odometry.enabled) {
+    const OdometrySigmas sigmas = noise_model_.ComputeStepSigmas(
+        dt_s, metrics, step_delta.translation().x(),
+        step_delta.translation().y(), step_delta.angle());
+    q(0, 0) = sigmas.yaw_rad * sigmas.yaw_rad;
+    q(1, 1) = sigmas.x_m * sigmas.x_m;
+    q(2, 2) = sigmas.y_m * sigmas.y_m;
+    last_odometry_sigma_xy_m_ = noise_model_.last_sigma_xy_m();
+  } else {
+    const double scale = dt_s / config_.update_period_s;
+    q(0, 0) =
+        config_.odometry_std_yaw_rad * config_.odometry_std_yaw_rad * scale;
+    q(1, 1) = config_.odometry_std_x_m * config_.odometry_std_x_m * scale;
+    q(2, 2) = config_.odometry_std_y_m * config_.odometry_std_y_m * scale;
+    last_odometry_sigma_xy_m_ =
+        std::max(config_.odometry_std_x_m, config_.odometry_std_y_m) *
+        std::sqrt(scale);
+  }
 
   const Eigen::Matrix3d next_cov =
-      Symmetrize(f * covariance_ * f.transpose() + q);
+      Symmetrize3(f * covariance_ * f.transpose() + q);
   if (!next_cov.allFinite()) return false;
 
   AppendSample(time_s, next_odom);
@@ -148,65 +152,182 @@ bool Se2Ekf::AddOdometry(double time_s, double yaw_rad,
   return true;
 }
 
-bool Se2Ekf::AddObservation(double time_s, const SE2d& obs_pose, double x_std_m,
-                            double y_std_m, double yaw_std_rad) noexcept {
-  if (count_ == 0 || !std::isfinite(time_s) || !IsFinitePose(obs_pose) ||
-      !IsPositiveFinite(x_std_m) || !IsPositiveFinite(y_std_m) ||
-      !IsPositiveFinite(yaw_std_rad)) {
-    return false;
+ObservationStatus Se2Ekf::AddObservationChecked(double time_s,
+                                                const SE2d& obs_pose,
+                                                double x_std_m, double y_std_m,
+                                                double yaw_std_rad,
+                                                bool gate_outlier) noexcept {
+  if (count_ == 0 || !std::isfinite(time_s) || !IsPositiveFinite(x_std_m) ||
+      !IsPositiveFinite(y_std_m) || std::isnan(yaw_std_rad) ||
+      yaw_std_rad <= 0.0 || !std::isfinite(obs_pose.translation().x()) ||
+      !std::isfinite(obs_pose.translation().y())) {
+    return ObservationStatus::kRejectedInvalid;
   }
 
-  // Latency compensation: move the observation forward along the constant-twist
-  // odometry arc from capture time `time_s` to the newest integrated sample.
-  const SE2d moved = obs_pose * OdometryAt(time_s).inverse() * LatestOdometry();
-  if (!IsFinitePose(moved)) return false;
+  const bool include_yaw = std::isfinite(yaw_std_rad) &&
+                           yaw_std_rad < config_.vision.untrusted_yaw_std_rad;
+  if (include_yaw && !std::isfinite(obs_pose.angle())) {
+    return ObservationStatus::kRejectedInvalid;
+  }
 
-  // Right-invariant innovation r in body-tangent coordinates (yaw, x, y) such
-  // that estimate_.boxplus(r) == moved.
+  // Latency compensation along the constant-twist odometry arc from capture
+  // time `time_s` to the newest integrated sample. When vision yaw is
+  // untrusted, transport translation using the filter's gyro-tracked heading
+  // at `time_s` rather than rotating delta_odom by a noisy/untrusted yaw.
+  const SE2d delta_odom = OdometryAt(time_s).inverse() * LatestOdometry();
+  const SE2d base_obs =
+      include_yaw ? obs_pose
+                  : SE2d(WrapAngleRad(estimate_.angle() - delta_odom.angle()),
+                         obs_pose.translation());
+  const SE2d moved = base_obs * delta_odom;
+  if (!IsFinitePose(moved)) {
+    return ObservationStatus::kRejectedInvalid;
+  }
+
+  if (include_yaw) {
+    return FuseObservation3d(moved, x_std_m, y_std_m, yaw_std_rad,
+                             gate_outlier);
+  }
+  return FuseObservation2d(moved, x_std_m, y_std_m, gate_outlier);
+}
+
+bool Se2Ekf::AddObservation(double time_s, const SE2d& obs_pose, double x_std_m,
+                            double y_std_m, double yaw_std_rad) noexcept {
+  return AddObservationChecked(time_s, obs_pose, x_std_m, y_std_m, yaw_std_rad,
+                               /*gate_outlier=*/true) ==
+         ObservationStatus::kAccepted;
+}
+
+ObservationStatus Se2Ekf::FuseObservation3d(const SE2d& moved, double x_std_m,
+                                            double y_std_m, double yaw_std_rad,
+                                            bool gate_outlier) noexcept {
   const SE2d::Vector3 innovation = moved.boxminus(estimate_);
-  if (!innovation.allFinite()) return false;
+  if (!innovation.allFinite()) return ObservationStatus::kRejectedInvalid;
 
-  // Rotate field-frame diagonal measurement covariance into body-tangent frame.
-  const Eigen::Matrix2d r_field_to_body =
-      estimate_.rotation().inverse().rotationMatrix();
-  Eigen::Matrix2d r_xy_field = Eigen::Matrix2d::Zero();
-  r_xy_field(0, 0) = x_std_m * x_std_m;
-  r_xy_field(1, 1) = y_std_m * y_std_m;
   Eigen::Matrix3d r_mat = Eigen::Matrix3d::Zero();
   r_mat(0, 0) = yaw_std_rad * yaw_std_rad;
   r_mat.block<2, 2>(1, 1) =
-      r_field_to_body * r_xy_field * r_field_to_body.transpose();
+      RotateFieldDiagCovToBody(estimate_, x_std_m, y_std_m);
 
-  const Eigen::Matrix3d s_mat = Symmetrize(covariance_ + r_mat);
+  Eigen::Matrix3d s_mat = Symmetrize3(covariance_ + r_mat);
   Eigen::LDLT<Eigen::Matrix3d> s_ldlt;
   s_ldlt.compute(s_mat);
   const auto s_diag = s_ldlt.vectorD();
   if (s_ldlt.info() != Eigen::Success || !s_diag.allFinite() ||
       s_diag.minCoeff() <= kMinCovariancePivot) {
-    return false;
+    return ObservationStatus::kRejectedInvalid;
+  }
+
+  const double d2 = innovation.dot(s_ldlt.solve(innovation));
+  if (!std::isfinite(d2) || d2 < 0.0) {
+    return ObservationStatus::kRejectedInvalid;
+  }
+  if (gate_outlier && config_.vision.max_mahalanobis_sq > 0.0 &&
+      d2 > config_.vision.max_mahalanobis_sq) {
+    return ObservationStatus::kRejectedOutlier;
+  }
+
+  // Innovation-normalized Huber IRLS weight: full Gaussian gain inside huber_k
+  // sigma and smooth linear attenuation for moderately noisy measurements.
+  if (config_.vision.use_robust_vision && config_.vision.huber_k > 0.0 &&
+      d2 > config_.vision.huber_k * config_.vision.huber_k) {
+    const double scale = std::sqrt(d2) / config_.vision.huber_k;
+    r_mat *= scale;
+    s_mat = Symmetrize3(covariance_ + r_mat);
+    s_ldlt.compute(s_mat);
+    const auto s_diag_huber = s_ldlt.vectorD();
+    if (s_ldlt.info() != Eigen::Success || !s_diag_huber.allFinite() ||
+        s_diag_huber.minCoeff() <= kMinCovariancePivot) {
+      return ObservationStatus::kRejectedInvalid;
+    }
   }
 
   // K = P * S^{-1}; since P and S are symmetric, K = (S^{-1} * P)^T.
   const Eigen::Matrix3d gain = s_ldlt.solve(covariance_).transpose();
-  if (!gain.allFinite()) return false;
+  if (!gain.allFinite()) return ObservationStatus::kRejectedInvalid;
 
   const SE2d::Vector3 delta = gain * innovation;
-  if (!delta.allFinite()) return false;
+  if (!delta.allFinite()) return ObservationStatus::kRejectedInvalid;
 
   const SE2d next_estimate = estimate_.boxplus(delta);
-  if (!IsFinitePose(next_estimate)) return false;
+  if (!IsFinitePose(next_estimate)) return ObservationStatus::kRejectedInvalid;
 
   // Joseph form preserves symmetry and positive-definiteness numerically.
   const Eigen::Matrix3d eye_minus_k = Eigen::Matrix3d::Identity() - gain;
   const Eigen::Matrix3d next_cov =
-      Symmetrize(eye_minus_k * covariance_ * eye_minus_k.transpose() +
-                 gain * r_mat * gain.transpose());
-  if (!next_cov.allFinite()) return false;
+      Symmetrize3(eye_minus_k * covariance_ * eye_minus_k.transpose() +
+                  gain * r_mat * gain.transpose());
+  if (!next_cov.allFinite()) return ObservationStatus::kRejectedInvalid;
 
   estimate_ =
       SE2d(WrapAngleRad(next_estimate.angle()), next_estimate.translation());
   covariance_ = next_cov;
-  return true;
+  return ObservationStatus::kAccepted;
+}
+
+ObservationStatus Se2Ekf::FuseObservation2d(const SE2d& moved, double x_std_m,
+                                            double y_std_m,
+                                            bool gate_outlier) noexcept {
+  // Body-tangent 2D translation innovation with H = [0_{2x1}, I_2].
+  const Eigen::Vector2d innovation = estimate_.rotation().inverse().act(
+      moved.translation() - estimate_.translation());
+  if (!innovation.allFinite()) return ObservationStatus::kRejectedInvalid;
+
+  Eigen::Matrix2d r_mat = RotateFieldDiagCovToBody(estimate_, x_std_m, y_std_m);
+  const Eigen::Matrix2d p_xy = covariance_.block<2, 2>(1, 1);
+  Eigen::Matrix2d s_mat = Symmetrize2(p_xy + r_mat);
+  Eigen::LDLT<Eigen::Matrix2d> s_ldlt;
+  s_ldlt.compute(s_mat);
+  const auto s_diag = s_ldlt.vectorD();
+  if (s_ldlt.info() != Eigen::Success || !s_diag.allFinite() ||
+      s_diag.minCoeff() <= kMinCovariancePivot) {
+    return ObservationStatus::kRejectedInvalid;
+  }
+
+  const double d2 = innovation.dot(s_ldlt.solve(innovation));
+  if (!std::isfinite(d2) || d2 < 0.0) {
+    return ObservationStatus::kRejectedInvalid;
+  }
+  if (gate_outlier && config_.vision.max_mahalanobis_sq > 0.0 &&
+      d2 > config_.vision.max_mahalanobis_sq) {
+    return ObservationStatus::kRejectedOutlier;
+  }
+
+  if (config_.vision.use_robust_vision && config_.vision.huber_k > 0.0 &&
+      d2 > config_.vision.huber_k * config_.vision.huber_k) {
+    const double scale = std::sqrt(d2) / config_.vision.huber_k;
+    r_mat *= scale;
+    s_mat = Symmetrize2(p_xy + r_mat);
+    s_ldlt.compute(s_mat);
+    const auto s_diag_huber = s_ldlt.vectorD();
+    if (s_ldlt.info() != Eigen::Success || !s_diag_huber.allFinite() ||
+        s_diag_huber.minCoeff() <= kMinCovariancePivot) {
+      return ObservationStatus::kRejectedInvalid;
+    }
+  }
+
+  // K = P * H^T * S^{-1} = P_{:, 1:2} * S^{-1} = (S^{-1} * P_{1:2, :})^T.
+  const Eigen::Matrix<double, 2, 3> p_rows_xy = covariance_.block<2, 3>(1, 0);
+  const Eigen::Matrix<double, 3, 2> gain = s_ldlt.solve(p_rows_xy).transpose();
+  if (!gain.allFinite()) return ObservationStatus::kRejectedInvalid;
+
+  const SE2d::Vector3 delta = gain * innovation;
+  if (!delta.allFinite()) return ObservationStatus::kRejectedInvalid;
+
+  const SE2d next_estimate = estimate_.boxplus(delta);
+  if (!IsFinitePose(next_estimate)) return ObservationStatus::kRejectedInvalid;
+
+  Eigen::Matrix3d eye_minus_kh = Eigen::Matrix3d::Identity();
+  eye_minus_kh.block<3, 2>(0, 1).noalias() -= gain;
+  const Eigen::Matrix3d next_cov =
+      Symmetrize3(eye_minus_kh * covariance_ * eye_minus_kh.transpose() +
+                  gain * r_mat * gain.transpose());
+  if (!next_cov.allFinite()) return ObservationStatus::kRejectedInvalid;
+
+  estimate_ =
+      SE2d(WrapAngleRad(next_estimate.angle()), next_estimate.translation());
+  covariance_ = next_cov;
+  return ObservationStatus::kAccepted;
 }
 
 void Se2Ekf::Reset(double yaw_rad, const ModulePositions& positions,
@@ -215,6 +336,7 @@ void Se2Ekf::Reset(double yaw_rad, const ModulePositions& positions,
     estimate_ = SE2d(WrapAngleRad(pose->angle()), pose->translation());
     covariance_ = PriorCovariance();
   }
+  noise_model_.Reset();
   last_yaw_rad_ = yaw_rad;
   last_positions_ = positions;
 }
@@ -237,24 +359,6 @@ void Se2Ekf::AppendSample(double time_s, const SE2d& odometry) noexcept {
     head_ = (head_ + 1) % kMaxOdometryHistory;
     --count_;
   }
-}
-
-SE2d::Vector3 Se2Ekf::WheelsTwist(const ModulePositions& prev,
-                                  const ModulePositions& curr) const noexcept {
-  Eigen::Vector3d rhs = Eigen::Vector3d::Zero();
-  for (std::size_t i = 0; i < kModuleCount; ++i) {
-    const double delta_m = curr[i].distance_m - prev[i].distance_m;
-    const double angle_rad = curr[i].angle_rad;
-    const double dx_m = delta_m * std::cos(angle_rad);
-    const double dy_m = delta_m * std::sin(angle_rad);
-    const ModuleOffset& mod = config_.module_offsets[i];
-    const Eigen::Vector3d row_x(1.0, 0.0, -mod.y_m);
-    const Eigen::Vector3d row_y(0.0, 1.0, mod.x_m);
-    rhs.noalias() += row_x * dx_m + row_y * dy_m;
-  }
-  const Eigen::Vector3d solved = kinematics_ldlt_.solve(rhs);
-  // SE2<double>::Vector3 orders tangent coordinates as (omega, dx, dy).
-  return SE2d::Vector3(solved.z(), solved.x(), solved.y());
 }
 
 SE2d Se2Ekf::OdometryAt(double time_s) const noexcept {

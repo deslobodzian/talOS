@@ -12,6 +12,10 @@ struct PoseEstimatorStatus {
   odometry_rejected_count:uint64;
   vision_blind_us:uint64;
   max_pos_std_m:double;
+  last_odometry_sigma_xy_m:double;
+  last_kinematic_slip_residual_m:double;
+  outlier_rejected_count:uint32;
+  outlier_recovery_count:uint32;
 }
 
 // Published while disabled on /pose_estimator/command/seed to re-seed the

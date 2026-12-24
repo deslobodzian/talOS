@@ -185,5 +185,69 @@ TEST(Se2EkfTest, NonFiniteInputsFailClosedWithoutMutatingState) {
   EXPECT_DOUBLE_EQ(ekf.pose().angle(), before.angle());
 }
 
+// REQ-CONTRACT-26: adaptive EKF odometry noise is rate-invariant across 50 Hz
+// and 250 Hz and inflates cleanly on asymmetric 4-wheel slip.
+TEST(Se2EkfTest, AdaptiveNoiseIsRateInvariantAcross50HzAnd250Hz) {
+  auto cfg_50 = MakeConfig();
+  cfg_50.adaptive_odometry.enabled = true;
+  auto cfg_250 = cfg_50;
+  cfg_250.min_step_s = 0.004;
+
+  Se2Ekf ekf_50{cfg_50};
+  Se2Ekf ekf_250{cfg_250};
+  ekf_50.Start(0.0, 0.0, StraightPositions(0.0));
+  ekf_250.Start(0.0, 0.0, StraightPositions(0.0));
+
+  constexpr double kSpeedMps = 2.0;
+  for (int i = 1; i <= 50; ++i) {
+    const double t = i * 0.02;
+    ASSERT_TRUE(ekf_50.AddOdometry(t, 0.0, StraightPositions(kSpeedMps * t)));
+  }
+  for (int i = 1; i <= 250; ++i) {
+    const double t = i * 0.004;
+    ASSERT_TRUE(ekf_250.AddOdometry(t, 0.0, StraightPositions(kSpeedMps * t)));
+  }
+
+  // Per-second covariance growth should agree closely despite 5x rate change.
+  const double std_50 = std::sqrt(ekf_50.covariance()(1, 1));
+  const double std_250 = std::sqrt(ekf_250.covariance()(1, 1));
+  EXPECT_NEAR(std_50, std_250, 0.02 * std_50 + 1e-3);
+  EXPECT_NEAR(ekf_50.last_kinematic_slip_residual_m(), 0.0, 1e-9);
+  EXPECT_NEAR(ekf_250.last_kinematic_slip_residual_m(), 0.0, 1e-9);
+}
+
+// REQ-CONTRACT-26: untrusted yaw (100 rad sentinel) fuses 2D XY with gyro
+// heading transport; Mahalanobis rejects gross outliers; Huber softens spikes.
+TEST(Se2EkfTest, UntrustedYaw2dUpdateMahalanobisAndHuber) {
+  auto cfg = MakeConfig(SE2d(0.0, {3.0, 2.0}));
+  cfg.vision.untrusted_yaw_std_rad = 10.0;
+  cfg.vision.use_robust_vision = true;
+  cfg.vision.huber_k = 1.5;
+  cfg.vision.max_mahalanobis_sq = 16.0;
+  Se2Ekf ekf{cfg};
+  ekf.Start(1.0, 0.0, StraightPositions(0.0));
+
+  for (int i = 1; i <= 40; ++i) {
+    ASSERT_TRUE(
+        ekf.AddOdometry(1.0 + i * 0.005, 0.0, StraightPositions(0.015 * i)));
+  }
+  // True x is 3.6 m; send untrusted-yaw observation with +1.5 rad bogus yaw.
+  EXPECT_EQ(
+      ekf.AddObservationChecked(1.10, SE2d(1.5, {3.5, 2.1}), 0.05, 0.05, 100.0),
+      ObservationStatus::kAccepted);
+  EXPECT_NEAR(ekf.pose().angle(), 0.0, 0.02);
+  EXPECT_GT(ekf.pose().translation().x(), 3.65);
+
+  // Tighten covariance, then confirm a 2.0 m jump returns kRejectedOutlier.
+  for (int k = 0; k < 5; ++k) {
+    ASSERT_EQ(ekf.AddObservationChecked(1.20, ekf.pose(), 0.04, 0.04, 0.02),
+              ObservationStatus::kAccepted);
+  }
+  EXPECT_EQ(ekf.AddObservationChecked(
+                1.20, SE2d(0.0, {ekf.pose().translation().x() + 2.0, 2.0}),
+                0.05, 0.05, 0.02),
+            ObservationStatus::kRejectedOutlier);
+}
+
 }  // namespace
 }  // namespace frc::pose_estimator

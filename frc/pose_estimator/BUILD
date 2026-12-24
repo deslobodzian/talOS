@@ -22,6 +22,18 @@ talos_messages(
     deps = ["//talOS/msgs:geometry"],
 )
 
+# Shared physics-calibrated, 4-wheel slip-adaptive swerve odometry noise model.
+cc_library(
+    name = "odometry_noise",
+    srcs = ["odometry_noise.cc"],
+    hdrs = ["odometry_noise.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//talOS/geometry",
+        "@eigen3//:eigen",
+    ],
+)
+
 # Deterministic, zero-allocation C++23 SE(2) EKF math backend.
 cc_library(
     name = "se2_ekf",
@@ -29,6 +41,20 @@ cc_library(
     hdrs = ["se2_ekf.h"],
     visibility = ["//visibility:public"],
     deps = [
+        ":odometry_noise",
+        "//talOS/geometry",
+        "@eigen3//:eigen",
+    ],
+)
+
+# Deterministic, zero-allocation C++23 fixed-lag SE(2) factor-graph smoother.
+cc_library(
+    name = "se2_factor_graph",
+    srcs = ["se2_factor_graph.cc"],
+    hdrs = ["se2_factor_graph.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":odometry_noise",
         "//talOS/geometry",
         "@eigen3//:eigen",
     ],
@@ -39,15 +65,24 @@ cc_library(
 # robot repository.
 cc_library(
     name = "pose_estimator_cc",
-    srcs = ["pose_estimator_node.cc"],
-    hdrs = ["pose_estimator_node.h"],
+    srcs = [
+        "pose_estimator_config.cc",
+        "pose_estimator_node.cc",
+    ],
+    hdrs = [
+        "pose_backend.h",
+        "pose_estimator_config.h",
+        "pose_estimator_node.h",
+    ],
     implementation_deps = [
         "//talOS/introspection:names",
     ],
     visibility = ["//visibility:public"],
     deps = [
         ":messages",
+        ":odometry_noise",
         ":se2_ekf",
+        ":se2_factor_graph",
         "//frc/drivetrain:messages",
         "//talOS/devices",
         "//talOS/msgs:geometry",
@@ -77,6 +112,17 @@ cc_test(
     srcs = ["se2_ekf_test.cc"],
     deps = [
         ":se2_ekf",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "se2_factor_graph_test",
+    size = "small",
+    srcs = ["se2_factor_graph_test.cc"],
+    deps = [
+        ":se2_ekf",
+        ":se2_factor_graph",
         "@googletest//:gtest_main",
     ],
 )

@@ -4,40 +4,17 @@
 #include <cmath>
 #include <limits>
 #include <numbers>
-#include <stdexcept>
-#include <string>
-#include <string_view>
 
 #include "drivetrain/topics.h"
 #include "pose_estimator/topics.h"
-#include "talOS/introspection/names.h"
 
 namespace frc::pose_estimator {
 namespace {
 
-constexpr std::string_view kDrivetrainSubsystem = "drivetrain";
-constexpr double kUsPerSecond = 1e6;
 constexpr double kNsPerSecond = 1e9;
-constexpr double kNsPerUs = 1'000.0;
-
-constexpr double kDefaultFutureToleranceUs = 20'000.0;
-constexpr double kDefaultDrivetrainTimeoutUs = 100'000.0;
-// Typical swerve wheel free speed is ~4.6 m/s; default includes >2x margin.
-constexpr double kDefaultMaxOdometrySpeedMps = 10.0;
-constexpr double kDefaultMaxOdometryYawRateRadps = 25.0;
-constexpr double kDefaultMaxInnovationM = 3.0;
-constexpr double kDefaultMaxYawInnovationRad = 0.2618;
-
-constexpr double kDefaultKalmanStdXM = 0.1;
-constexpr double kDefaultKalmanStdYM = 0.1;
-constexpr double kDefaultKalmanStdYawRad = 0.1;
-constexpr double kDefaultOdomStdXM = 0.01;
-constexpr double kDefaultOdomStdYM = 0.01;
-constexpr double kDefaultOdomStdYawRad = 0.005;
-constexpr double kDefaultPriorStdXM = 1.0;
-constexpr double kDefaultPriorStdYM = 1.0;
-constexpr double kDefaultPriorStdYawRad = 0.5;
+constexpr double kUsPerSecond = 1e6;
 constexpr double kHalfFactor = 0.5;
+constexpr double kMinCircularMeanNormSq = 1e-12;
 
 // Major semi-axis (1-sigma) of the 2x2 planar position covariance block in
 // body-tangent coordinates (yaw, x, y). Rotation-invariant and zero-allocation.
@@ -55,26 +32,6 @@ double MaxPositionStdM(const Eigen::Matrix3d& cov) noexcept {
     return 0.0;
   }
   return std::sqrt(lambda_max);
-}
-
-double PositiveParam(const talos::Node& node, std::string_view key,
-                     double fallback) {
-  const double value = node.param<double>(key, fallback);
-  if (!std::isfinite(value) || value <= 0.0) {
-    throw std::invalid_argument("pose_estimator: " + std::string(key) +
-                                " must be positive and finite");
-  }
-  return value;
-}
-
-double FiniteParam(const talos::Node& node, std::string_view key,
-                   double fallback) {
-  const double value = node.param<double>(key, fallback);
-  if (!std::isfinite(value)) {
-    throw std::invalid_argument("pose_estimator: " + std::string(key) +
-                                " must be finite");
-  }
-  return value;
 }
 
 bool IsKnownAlliance(talos::driver_station::Alliance alliance) noexcept {
@@ -98,185 +55,28 @@ std::optional<ModulePositions> ExtractModulePositions(
   return positions;
 }
 
-ModuleOffsets ReadModuleOffsets(const talos::Node& node) {
-  ModuleOffsets offsets{};
-  for (std::size_t i = 0; i < kModuleCount; ++i) {
-    const std::string prefix = "geometry.modules[" + std::to_string(i) + "]";
-    const double x_m =
-        node.param_of<double>(kDrivetrainSubsystem, prefix + ".x_m");
-    const double y_m =
-        node.param_of<double>(kDrivetrainSubsystem, prefix + ".y_m");
-    if (!std::isfinite(x_m) || !std::isfinite(y_m)) {
-      throw std::invalid_argument("pose_estimator: drivetrain " + prefix +
-                                  " offset must be finite");
-    }
-    offsets[i] = {x_m, y_m};
+PoseBackend MakeBackend(const ParsedPoseEstimatorConfig& cfg) {
+  if (cfg.backend_kind == BackendKind::kFactorGraph) {
+    return PoseBackend(cfg.fg_cfg);
   }
-  return offsets;
+  return PoseBackend(cfg.ekf_cfg);
 }
 
-double ReadDrivetrainPeriodS(const talos::Node& node) {
-  const double period_us =
-      node.param_of<double>(kDrivetrainSubsystem, "period_us");
-  if (!std::isfinite(period_us) || period_us <= 0.0) {
-    throw std::invalid_argument(
-        "pose_estimator: drivetrain period_us must be positive and finite");
+void IncrementClamped(std::uint32_t& counter) noexcept {
+  if (counter < std::numeric_limits<std::uint32_t>::max()) {
+    ++counter;
   }
-  return period_us / kUsPerSecond;
-}
-
-std::string ResolveCameraTopic(std::string_view entry) {
-  if (entry.empty()) {
-    throw std::invalid_argument(
-        "pose_estimator: cameras must list non-empty camera node names or "
-        "absolute topics");
-  }
-  if (entry.front() == '/') {
-    if (const auto err = talos::introspect::naming::CheckTopicName(entry)) {
-      throw std::invalid_argument(
-          "pose_estimator: invalid camera topic in cameras: " + *err);
-    }
-    return std::string(entry);
-  }
-  if (entry.find('/') != std::string_view::npos) {
-    throw std::invalid_argument(
-        "pose_estimator: cameras entry '" + std::string(entry) +
-        "' must not contain '/'; prefix absolute topics with '/'");
-  }
-  return "/" + std::string(entry) + "/state";
 }
 
 }  // namespace
 
-PoseEstimatorNode::ParsedConfig PoseEstimatorNode::ParseConfig(
-    talos::Node& node) {
-  ParsedConfig out{};
-  const ModuleOffsets module_offsets = ReadModuleOffsets(node);
-  const double max_age_us =
-      node.param<double>("max_observation_age_us", kMaxObservationAgeLimitUs);
-  if (!std::isfinite(max_age_us) || max_age_us <= 0.0 ||
-      max_age_us > kMaxObservationAgeLimitUs) {
-    throw std::invalid_argument(
-        "pose_estimator: max_observation_age_us must be in (0, 1500000]");
-  }
-  out.max_age_s = max_age_us / kUsPerSecond;
-  out.future_tolerance_s =
-      PositiveParam(node, "observation_future_tolerance_us",
-                    kDefaultFutureToleranceUs) /
-      kUsPerSecond;
-  const double drivetrain_timeout_us =
-      PositiveParam(node, "drivetrain_timeout_us", kDefaultDrivetrainTimeoutUs);
-  out.drivetrain_timeout_ns =
-      static_cast<std::int64_t>(std::llround(drivetrain_timeout_us * kNsPerUs));
-  out.max_odometry_speed_mps = PositiveParam(node, "max_odometry_speed_mps",
-                                             kDefaultMaxOdometrySpeedMps);
-  out.max_odometry_yaw_rate_radps = PositiveParam(
-      node, "max_odometry_yaw_rate_radps", kDefaultMaxOdometryYawRateRadps);
-
-  const std::optional<talos::config::FieldConfig> field = node.field();
-  if (!field.has_value() || !std::isfinite(field->length_m) ||
-      !std::isfinite(field->width_m) || field->length_m <= 0.0 ||
-      field->width_m <= 0.0) {
-    throw std::invalid_argument(
-        "pose_estimator: [field] length_m and width_m are required in "
-        "robot.toml");
-  }
-  out.field_length_m = field->length_m;
-  out.field_width_m = field->width_m;
-
-  out.max_innovation_m =
-      PositiveParam(node, "max_innovation_m", kDefaultMaxInnovationM);
-  out.max_yaw_innovation_rad = PositiveParam(node, "max_yaw_innovation_rad",
-                                             kDefaultMaxYawInnovationRad);
-
-  const double init_x_m = FiniteParam(node, "initial_x_m", 0.0);
-  const double init_y_m = FiniteParam(node, "initial_y_m", 0.0);
-  const double init_yaw_rad = FiniteParam(node, "initial_yaw_rad", 0.0);
-  const SE2d initial_pose(WrapAngleRad(init_yaw_rad), {init_x_m, init_y_m});
-
-  const std::string flip = node.param<std::string>("alliance_flip", "rotate");
-  if (flip == "rotate") {
-    out.alliance_flip = AllianceFlip::kRotate;
-  } else if (flip == "mirror") {
-    out.alliance_flip = AllianceFlip::kMirror;
-  } else {
-    throw std::invalid_argument(
-        "pose_estimator: alliance_flip must be \"rotate\" or \"mirror\", got " +
-        flip);
-  }
-
-  // Read and validate every backend table so switching backends or migrating
-  // configs from Python never leaves undeclared keys in --describe.
-  const std::string backend = node.param<std::string>("backend", "ekf");
-  const double kalman_std_x =
-      PositiveParam(node, "kalman.state_std_x_m", kDefaultKalmanStdXM);
-  const double kalman_std_y =
-      PositiveParam(node, "kalman.state_std_y_m", kDefaultKalmanStdYM);
-  const double kalman_std_yaw =
-      PositiveParam(node, "kalman.state_std_yaw_rad", kDefaultKalmanStdYawRad);
-  const double odom_std_x =
-      PositiveParam(node, "factor_graph.odometry_std_x_m", kDefaultOdomStdXM);
-  const double odom_std_y =
-      PositiveParam(node, "factor_graph.odometry_std_y_m", kDefaultOdomStdYM);
-  const double odom_std_yaw = PositiveParam(
-      node, "factor_graph.odometry_std_yaw_rad", kDefaultOdomStdYawRad);
-  const double prior_std_x =
-      PositiveParam(node, "factor_graph.prior_std_x_m", kDefaultPriorStdXM);
-  const double prior_std_y =
-      PositiveParam(node, "factor_graph.prior_std_y_m", kDefaultPriorStdYM);
-  const double prior_std_yaw = PositiveParam(
-      node, "factor_graph.prior_std_yaw_rad", kDefaultPriorStdYawRad);
-  const double drivetrain_period_s = ReadDrivetrainPeriodS(node);
-
-  if (backend != "ekf" && backend != "kalman") {
-    if (backend == "factor_graph") {
-      throw std::invalid_argument(
-          "pose_estimator: C++ pose_estimator_node does not support backend "
-          "\"factor_graph\" (supported C++ backends: \"ekf\", \"kalman\"; "
-          "use //frc/pose_estimator:pose_estimator for \"factor_graph\")");
-    }
-    throw std::invalid_argument(
-        "pose_estimator: backend must be \"ekf\" or \"kalman\", got " +
-        backend);
-  }
-
-  out.update_period_ns = node.period().count();
-  const double update_period_s =
-      static_cast<double>(out.update_period_ns) / kNsPerSecond;
-  const bool use_kalman_std = (backend == "kalman");
-  out.ekf_cfg = Se2EkfConfig{
-      .module_offsets = module_offsets,
-      .update_period_s = update_period_s,
-      .min_step_s = drivetrain_period_s,
-      .max_lag_s = out.max_age_s,
-      .initial_pose = initial_pose,
-      .odometry_std_x_m = use_kalman_std ? kalman_std_x : odom_std_x,
-      .odometry_std_y_m = use_kalman_std ? kalman_std_y : odom_std_y,
-      .odometry_std_yaw_rad = use_kalman_std ? kalman_std_yaw : odom_std_yaw,
-      .prior_std_x_m = prior_std_x,
-      .prior_std_y_m = prior_std_y,
-      .prior_std_yaw_rad = prior_std_yaw,
-  };
-
-  const std::vector<std::string> raw_cameras =
-      node.param<std::vector<std::string>>("cameras");
-  out.camera_topics.reserve(raw_cameras.size());
-  for (const std::string& cam : raw_cameras) {
-    std::string topic = ResolveCameraTopic(cam);
-    if (std::find(out.camera_topics.begin(), out.camera_topics.end(), topic) ==
-        out.camera_topics.end()) {
-      out.camera_topics.push_back(std::move(topic));
-    }
-  }
-  return out;
-}
-
 PoseEstimatorNode::PoseEstimatorNode(talos::Node& node)
-    : PoseEstimatorNode(node, ParseConfig(node)) {}
+    : PoseEstimatorNode(node, ParsePoseEstimatorConfig(node)) {}
 
-PoseEstimatorNode::PoseEstimatorNode(talos::Node& node, ParsedConfig cfg)
+PoseEstimatorNode::PoseEstimatorNode(talos::Node& node,
+                                     ParsedPoseEstimatorConfig cfg)
     : node_(node),
-      ekf_(cfg.ekf_cfg),
+      backend_(MakeBackend(cfg)),
       max_age_s_(cfg.max_age_s),
       future_tolerance_s_(cfg.future_tolerance_s),
       drivetrain_timeout_(cfg.drivetrain_timeout_ns),
@@ -287,6 +87,8 @@ PoseEstimatorNode::PoseEstimatorNode(talos::Node& node, ParsedConfig cfg)
       field_width_m_(cfg.field_width_m),
       max_innovation_m_(cfg.max_innovation_m),
       max_yaw_innovation_rad_(cfg.max_yaw_innovation_rad),
+      untrusted_yaw_std_rad_(cfg.untrusted_yaw_std_rad),
+      outlier_recovery_(cfg.outlier_recovery),
       alliance_flip_(cfg.alliance_flip),
       relocalization_camera_count_(
           std::min<std::size_t>(2, cfg.camera_topics.size())),
@@ -424,7 +226,7 @@ void PoseEstimatorNode::update() {
     }
   }
 
-  const SE2d pose = has_first_ ? ekf_.pose() : SE2d::Identity();
+  const SE2d pose = has_first_ ? backend_.pose() : SE2d::Identity();
   const bool valid = drive.has_value();
   last_valid_ = valid;
 
@@ -447,27 +249,33 @@ void PoseEstimatorNode::update() {
 
   const double vision_blind_s = VisionBlindS(now_ns);
   const double max_pos_std_m =
-      has_first_ ? MaxPositionStdM(ekf_.covariance()) : 0.0;
+      has_first_ ? MaxPositionStdM(backend_.covariance()) : 0.0;
   const bool odometry_rejected_this_tick =
       odometry_rejected_count_ > last_reported_odometry_rejected_count_;
   last_reported_odometry_rejected_count_ = odometry_rejected_count_;
+  const std::uint64_t solver_failures = backend_.solver_failure_count();
+  const bool solver_failed_this_tick =
+      solver_failures > last_reported_solver_failure_count_;
+  last_reported_solver_failure_count_ = solver_failures;
+
   const bool alert_warning_vision_blind = !pending_.empty() &&
                                           vision_clock_started_ &&
                                           vision_blind_s > kVisionBlindWarningS;
   const bool alert_warning_odometry_fault =
       odometry_rejected_this_tick || (has_first_ && !valid);
-
   const std::uint64_t vision_blind_us =
       vision_blind_s > 0.0
-          ? static_cast<std::uint64_t>(vision_blind_s * 1'000'000.0)
+          ? static_cast<std::uint64_t>(vision_blind_s * kUsPerSecond)
           : 0u;
-  // The deterministic Joseph-form SE(2) EKF never throws or restarts.
+
   status_pub_.send(::pose_estimator::PoseEstimatorStatus(
-      /*factor_graph_odometry_failure_count=*/0,
-      /*factor_graph_observation_failure_count=*/0,
-      /*alert_warning_factor_graph_failure=*/false, alert_warning_vision_blind,
+      /*factor_graph_odometry_failure_count=*/0, solver_failures,
+      solver_failed_this_tick, alert_warning_vision_blind,
       alert_warning_odometry_fault, consecutive_vision_rejects_,
-      odometry_rejected_count_, vision_blind_us, max_pos_std_m));
+      odometry_rejected_count_, vision_blind_us, max_pos_std_m,
+      backend_.last_odometry_sigma_xy_m(),
+      backend_.last_kinematic_slip_residual_m(), outlier_rejected_count_,
+      outlier_recovery_count_));
 }
 
 void PoseEstimatorNode::ObserveDriverStation() {
@@ -506,13 +314,14 @@ void PoseEstimatorNode::ConsumePoseSeed() {
   seed_flip_ = flip;
   seed_dirty_ = true;
   if (has_first_) {
-    seed_anchor_ = ekf_.LatestOdometry();
+    seed_anchor_ = backend_.LatestOdometry();
   } else {
     seed_anchor_.reset();
   }
   vision_localized_ = false;
   reloc_count_ = 0;
   single_cam_reloc_count_ = 0;
+  outlier_cluster_count_ = 0;
   consecutive_vision_rejects_ = 0;
 }
 
@@ -531,10 +340,10 @@ void PoseEstimatorNode::ApplySeed() {
     }
   }
   const SE2d anchor =
-      seed_anchor_.has_value() ? *seed_anchor_ : ekf_.initial_pose();
+      seed_anchor_.has_value() ? *seed_anchor_ : backend_.initial_pose();
   const SE2d seeded = SE2d(WrapAngleRad(yaw_rad), {x_m, y_m}) *
-                      anchor.inverse() * ekf_.LatestOdometry();
-  ekf_.Reset(ekf_.last_yaw_rad(), ekf_.last_positions(), seeded);
+                      anchor.inverse() * backend_.LatestOdometry();
+  backend_.Reset(backend_.last_yaw_rad(), backend_.last_positions(), seeded);
   seeded_alliance_ = seed_alliance_;
   seed_dirty_ = false;
 }
@@ -558,13 +367,13 @@ bool PoseEstimatorNode::Integrate(const drivetrain::DrivetrainState& state) {
     const double time_s = static_cast<double>(sample_ns) / kNsPerSecond;
     const double yaw_rad = state.yaw_rad();
     if (!has_first_) {
-      ekf_.Start(time_s, yaw_rad, *positions);
+      backend_.Start(time_s, yaw_rad, *positions);
       has_first_ = true;
       first_ns_ = sample_ns;
     } else if (!IsPlausible(sample_ns, yaw_rad, *positions)) {
       ++odometry_rejected_count_;
       drive_sample_.reset();
-      ekf_.Reset(yaw_rad, *positions, std::nullopt);
+      backend_.Reset(yaw_rad, *positions, std::nullopt);
       ref_head_ = 0;
       ref_count_ = 0;
       RememberReference(sample_ns, yaw_rad, *positions);
@@ -575,10 +384,10 @@ bool PoseEstimatorNode::Integrate(const drivetrain::DrivetrainState& state) {
                              drivetrain_timeout_ns_) {
         gap_invalidated_ = true;
       }
-      if (!ekf_.AddOdometry(time_s, yaw_rad, *positions)) {
+      if (!backend_.AddOdometry(time_s, yaw_rad, *positions)) {
         ++odometry_rejected_count_;
         drive_sample_.reset();
-        ekf_.Reset(yaw_rad, *positions, std::nullopt);
+        backend_.Reset(yaw_rad, *positions, std::nullopt);
         ref_head_ = 0;
         ref_count_ = 0;
         RememberReference(sample_ns, yaw_rad, *positions);
@@ -660,42 +469,28 @@ bool PoseEstimatorNode::AwaitsOdometry(
   return (time_s - latest_s > future_tolerance_s_) && (time_s <= now_s);
 }
 
-void PoseEstimatorNode::Observe(const geometry::PoseObservation& obs,
-                                std::size_t camera_index) {
-  if (Acceptable(obs, camera_index) &&
-      ekf_.AddObservation(
-          static_cast<double>(obs.sample_time_ns()) / kNsPerSecond,
-          SE2d(WrapAngleRad(obs.pose().yaw_rad()),
-               {obs.pose().x_m(), obs.pose().y_m()}),
-          obs.x_std_m(), obs.y_std_m(), obs.yaw_std_rad())) {
-    ++accepted_count_;
-    consecutive_vision_rejects_ = 0;
-    vision_clock_started_ = true;
-    last_vision_ns_ = node_.now().nanos();
-  } else {
-    ++rejected_count_;
-    if (consecutive_vision_rejects_ <
-        std::numeric_limits<std::uint32_t>::max()) {
-      ++consecutive_vision_rejects_;
-    }
-  }
-}
-
-bool PoseEstimatorNode::Acceptable(const geometry::PoseObservation& obs,
-                                   std::size_t camera_index) {
+bool PoseEstimatorNode::StaticCheck(const geometry::PoseObservation& obs,
+                                    bool& include_yaw,
+                                    double& reference_time_s) const noexcept {
   const double x_m = obs.pose().x_m();
   const double y_m = obs.pose().y_m();
   const double yaw_rad = obs.pose().yaw_rad();
   const double x_std_m = obs.x_std_m();
   const double y_std_m = obs.y_std_m();
   const double yaw_std_rad = obs.yaw_std_rad();
-  if (!std::isfinite(x_m) || !std::isfinite(y_m) || !std::isfinite(yaw_rad) ||
-      !std::isfinite(x_std_m) || !std::isfinite(y_std_m) ||
-      !std::isfinite(yaw_std_rad) ||
+
+  if (!std::isfinite(x_m) || !std::isfinite(y_m) || !std::isfinite(x_std_m) ||
+      !std::isfinite(y_std_m) || std::isnan(yaw_std_rad) ||
       std::min(x_std_m, y_std_m) < kMinObservationStdM ||
       yaw_std_rad < kMinObservationStdRad || !has_first_ || x_m < 0.0 ||
       x_m > field_length_m_ || y_m < 0.0 || y_m > field_width_m_ ||
       obs.sample_time_ns() < first_ns_) {
+    return false;
+  }
+
+  include_yaw =
+      std::isfinite(yaw_std_rad) && yaw_std_rad < untrusted_yaw_std_rad_;
+  if (include_yaw && !std::isfinite(yaw_rad)) {
     return false;
   }
 
@@ -706,55 +501,173 @@ bool PoseEstimatorNode::Acceptable(const geometry::PoseObservation& obs,
       latest_s - time_s > max_age_s_) {
     return false;
   }
-
-  const double reference_time_s = std::min(time_s, latest_s);
-  const SE2d pose(WrapAngleRad(yaw_rad), {x_m, y_m});
-  if (!localized_) {
-    if (Relocalizes(obs.sample_time_ns(), reference_time_s, pose,
-                    camera_index)) {
-      localized_ = true;
-      vision_localized_ = true;
-    }
-    return true;  // Never gate a field observation against an untrusted seed.
-  }
-
-  const SE2d reference = ekf_.PoseAt(reference_time_s);
-  if (PosesAgree(pose, reference)) {
-    reloc_count_ = 0;
-    single_cam_reloc_count_ = 0;
-    return true;
-  }
-
-  const bool multi_cam_reloc =
-      Relocalizes(obs.sample_time_ns(), reference_time_s, pose, camera_index);
-  const bool single_cam_reloc =
-      !multi_cam_reloc &&
-      TrySingleCameraRelocalize(obs, reference_time_s, pose, camera_index);
-  if (!multi_cam_reloc && !single_cam_reloc) {
-    return false;
-  }
-  reloc_count_ = 0;
-  single_cam_reloc_count_ = 0;
-  vision_localized_ = true;
-  // Confirmed new pose: reset backend there (moved by odometry since
-  // reference_time_s to newest sample) so old evidence cannot outvote it.
-  const SE2d moved = pose * ekf_.OdometryAt(reference_time_s).inverse() *
-                     ekf_.LatestOdometry();
-  ekf_.Reset(ekf_.last_yaw_rad(), ekf_.last_positions(), moved);
+  reference_time_s = std::min(time_s, latest_s);
   return true;
 }
 
-bool PoseEstimatorNode::PosesAgree(const SE2d& pose,
-                                   const SE2d& reference) const noexcept {
+SE2d PoseEstimatorNode::AverageClusterAtLatest(
+    const RelocalizationCandidate* candidates,
+    std::size_t count) const noexcept {
+  const SE2d latest_odom = backend_.LatestOdometry();
+  const double current_heading_rad = backend_.pose().angle();
+
+  // Require full-cluster yaw consensus before overriding the gyro heading.
+  bool use_cluster_yaw = (count > 0);
+  for (std::size_t i = 0; i < count; ++i) {
+    if (!candidates[i].include_yaw) {
+      use_cluster_yaw = false;
+      break;
+    }
+  }
+
+  double sum_x_m = 0.0;
+  double sum_y_m = 0.0;
+  double sum_cos = 0.0;
+  double sum_sin = 0.0;
+  for (std::size_t i = 0; i < count; ++i) {
+    const SE2d delta_to_latest = candidates[i].odometry.inverse() * latest_odom;
+    SE2d base_pose = candidates[i].pose;
+    if (!use_cluster_yaw) {
+      const double gyro_at_entry =
+          WrapAngleRad(current_heading_rad - delta_to_latest.angle());
+      base_pose = SE2d(gyro_at_entry, candidates[i].pose.translation());
+    }
+    const SE2d propagated = base_pose * delta_to_latest;
+    sum_x_m += propagated.translation().x();
+    sum_y_m += propagated.translation().y();
+    if (use_cluster_yaw) {
+      sum_cos += std::cos(propagated.angle());
+      sum_sin += std::sin(propagated.angle());
+    }
+  }
+
+  const double inv_n = 1.0 / static_cast<double>(count);
+  const double avg_yaw =
+      (use_cluster_yaw &&
+       (sum_cos * sum_cos + sum_sin * sum_sin) > kMinCircularMeanNormSq)
+          ? std::atan2(sum_sin, sum_cos)
+          : current_heading_rad;
+  return SE2d(WrapAngleRad(avg_yaw), {sum_x_m * inv_n, sum_y_m * inv_n});
+}
+
+void PoseEstimatorNode::ApplyRecoveredPose(const SE2d& recovered_pose,
+                                           std::int64_t now_ns,
+                                           bool count_as_accepted) noexcept {
+  backend_.Reset(backend_.last_yaw_rad(), backend_.last_positions(),
+                 recovered_pose);
+  reloc_count_ = 0;
+  single_cam_reloc_count_ = 0;
+  outlier_cluster_count_ = 0;
+  vision_localized_ = true;
+  consecutive_vision_rejects_ = 0;
+  vision_clock_started_ = true;
+  last_vision_ns_ = now_ns;
+  IncrementClamped(outlier_recovery_count_);
+  if (count_as_accepted) {
+    ++accepted_count_;
+  }
+}
+
+void PoseEstimatorNode::Observe(const geometry::PoseObservation& obs,
+                                std::size_t camera_index) {
+  bool include_yaw = true;
+  double reference_time_s = 0.0;
+  if (!StaticCheck(obs, include_yaw, reference_time_s)) {
+    ++rejected_count_;
+    IncrementClamped(consecutive_vision_rejects_);
+    return;
+  }
+
+  const double sample_time_s =
+      static_cast<double>(obs.sample_time_ns()) / kNsPerSecond;
+  const double safe_yaw_rad =
+      include_yaw ? WrapAngleRad(obs.pose().yaw_rad()) : 0.0;
+  const SE2d pose(safe_yaw_rad, {obs.pose().x_m(), obs.pose().y_m()});
+  const std::int64_t now_ns = node_.now().nanos();
+
+  if (!localized_) {
+    if (Relocalizes(obs.sample_time_ns(), reference_time_s, pose, include_yaw,
+                    camera_index)) {
+      localized_ = true;
+      vision_localized_ = true;
+      reloc_count_ = 0;
+    }
+    // Never gate a field observation against an untrusted startup seed.
+    const ObservationStatus st = backend_.AddObservationChecked(
+        sample_time_s, pose, obs.x_std_m(), obs.y_std_m(), obs.yaw_std_rad(),
+        /*gate_outlier=*/false);
+    if (st == ObservationStatus::kAccepted) {
+      ++accepted_count_;
+      consecutive_vision_rejects_ = 0;
+      vision_clock_started_ = true;
+      last_vision_ns_ = now_ns;
+    } else {
+      ++rejected_count_;
+      IncrementClamped(consecutive_vision_rejects_);
+    }
+    return;
+  }
+
+  const SE2d reference = backend_.PoseAt(reference_time_s);
+  if (PosesAgree(pose, reference, include_yaw)) {
+    const ObservationStatus st = backend_.AddObservationChecked(
+        sample_time_s, pose, obs.x_std_m(), obs.y_std_m(), obs.yaw_std_rad(),
+        /*gate_outlier=*/true);
+    if (st == ObservationStatus::kAccepted) {
+      reloc_count_ = 0;
+      single_cam_reloc_count_ = 0;
+      outlier_cluster_count_ = 0;
+      ++accepted_count_;
+      consecutive_vision_rejects_ = 0;
+      vision_clock_started_ = true;
+      last_vision_ns_ = now_ns;
+      return;
+    }
+    ++rejected_count_;
+    IncrementClamped(consecutive_vision_rejects_);
+    if (st == ObservationStatus::kRejectedOutlier) {
+      IncrementClamped(outlier_rejected_count_);
+      (void)HandleOutlierRecovery(obs, reference_time_s, pose, include_yaw,
+                                  camera_index);
+    }
+    return;
+  }
+
+  // Exceeded hard Euclidean / yaw innovation gate: count outlier and test
+  // multi-camera relocalization, single-camera deadlock recovery, or
+  // configured multi-tag outlier consensus recovery.
+  IncrementClamped(outlier_rejected_count_);
+  if (Relocalizes(obs.sample_time_ns(), reference_time_s, pose, include_yaw,
+                  camera_index)) {
+    const SE2d recovered = AverageClusterAtLatest(reloc_.data(), reloc_count_);
+    ApplyRecoveredPose(recovered, now_ns, /*count_as_accepted=*/true);
+    return;
+  }
+  if (TrySingleCameraRelocalize(obs, reference_time_s, pose, include_yaw,
+                                camera_index)) {
+    const SE2d recovered = AverageClusterAtLatest(single_cam_reloc_.data(),
+                                                  single_cam_reloc_count_);
+    ApplyRecoveredPose(recovered, now_ns, /*count_as_accepted=*/true);
+    return;
+  }
+  ++rejected_count_;
+  IncrementClamped(consecutive_vision_rejects_);
+  (void)HandleOutlierRecovery(obs, reference_time_s, pose, include_yaw,
+                              camera_index);
+}
+
+bool PoseEstimatorNode::PosesAgree(const SE2d& pose, const SE2d& reference,
+                                   bool include_yaw) const noexcept {
   const double dist_m = (pose.translation() - reference.translation()).norm();
+  if (dist_m > max_innovation_m_) return false;
+  if (!include_yaw) return true;
   const double yaw_delta_rad =
       std::abs(WrapAngleRad(pose.angle() - reference.angle()));
-  return dist_m <= max_innovation_m_ &&
-         yaw_delta_rad <= max_yaw_innovation_rad_;
+  return yaw_delta_rad <= max_yaw_innovation_rad_;
 }
 
 bool PoseEstimatorNode::Relocalizes(std::uint64_t sample_ns, double time_s,
-                                    const SE2d& pose,
+                                    const SE2d& pose, bool include_yaw,
                                     std::size_t camera_index) {
   const double now_s = static_cast<double>(node_.now().nanos()) / kNsPerSecond;
   for (std::size_t i = 0; i < reloc_count_; ++i) {
@@ -779,10 +692,21 @@ bool PoseEstimatorNode::Relocalizes(std::uint64_t sample_ns, double time_s,
     }
   }
 
-  const SE2d odometry = ekf_.OdometryAt(time_s);
+  const SE2d odometry = backend_.OdometryAt(time_s);
+  const SE2d latest_odom = backend_.LatestOdometry();
+  const double current_heading_rad = backend_.pose().angle();
   for (std::size_t i = 0; i < reloc_count_; ++i) {
-    const SE2d moved = reloc_[i].pose * reloc_[i].odometry.inverse() * odometry;
-    if (!PosesAgree(pose, moved)) {
+    const SE2d delta_odom = reloc_[i].odometry.inverse() * odometry;
+    SE2d base_cand = reloc_[i].pose;
+    const bool compare_yaw = include_yaw && reloc_[i].include_yaw;
+    if (!compare_yaw) {
+      const SE2d entry_to_latest = reloc_[i].odometry.inverse() * latest_odom;
+      const double gyro_at_entry =
+          WrapAngleRad(current_heading_rad - entry_to_latest.angle());
+      base_cand = SE2d(gyro_at_entry, reloc_[i].pose.translation());
+    }
+    const SE2d moved = base_cand * delta_odom;
+    if (!PosesAgree(pose, moved, compare_yaw)) {
       reloc_count_ = 0;
       break;
     }
@@ -794,7 +718,8 @@ bool PoseEstimatorNode::Relocalizes(std::uint64_t sample_ns, double time_s,
     }
     --reloc_count_;
   }
-  reloc_[reloc_count_++] = {sample_ns, odometry, now_s, pose, camera_index};
+  reloc_[reloc_count_++] = {sample_ns, odometry,     now_s,
+                            pose,      camera_index, include_yaw};
 
   if (reloc_count_ < kRelocalizationCount) return false;
 
@@ -810,10 +735,7 @@ bool PoseEstimatorNode::Relocalizes(std::uint64_t sample_ns, double time_s,
     }
     if (!seen) ++distinct;
   }
-  if (distinct < relocalization_camera_count_) return false;
-
-  reloc_count_ = 0;
-  return true;
+  return distinct >= relocalization_camera_count_;
 }
 
 double PoseEstimatorNode::VisionBlindS(std::int64_t now_ns) const noexcept {
@@ -827,7 +749,7 @@ double PoseEstimatorNode::VisionBlindS(std::int64_t now_ns) const noexcept {
 
 bool PoseEstimatorNode::TrySingleCameraRelocalize(
     const geometry::PoseObservation& obs, double time_s, const SE2d& pose,
-    std::size_t camera_index) {
+    bool include_yaw, std::size_t camera_index) {
   // Never permit single-camera relocalization on single-tag observations.
   if (obs.tag_count() < kSingleCamRelocMinTagCount) {
     return false;
@@ -869,17 +791,29 @@ bool PoseEstimatorNode::TrySingleCameraRelocalize(
     single_cam_reloc_count_ -= expired;
   }
 
-  const SE2d odometry = ekf_.OdometryAt(time_s);
+  const SE2d odometry = backend_.OdometryAt(time_s);
+  const SE2d latest_odom = backend_.LatestOdometry();
+  const double current_heading_rad = backend_.pose().angle();
   const double max_spread_m =
       std::min(kSingleCamRelocMaxSpreadM, max_innovation_m_);
   const double max_yaw_spread_rad =
       std::min(kSingleCamRelocMaxYawSpreadRad, max_yaw_innovation_rad_);
   for (std::size_t i = 0; i < single_cam_reloc_count_; ++i) {
-    const SE2d moved = single_cam_reloc_[i].pose *
-                       single_cam_reloc_[i].odometry.inverse() * odometry;
+    const SE2d delta_odom = single_cam_reloc_[i].odometry.inverse() * odometry;
+    SE2d base_cand = single_cam_reloc_[i].pose;
+    const bool compare_yaw = include_yaw && single_cam_reloc_[i].include_yaw;
+    if (!compare_yaw) {
+      const SE2d entry_to_latest =
+          single_cam_reloc_[i].odometry.inverse() * latest_odom;
+      const double gyro_at_entry =
+          WrapAngleRad(current_heading_rad - entry_to_latest.angle());
+      base_cand = SE2d(gyro_at_entry, single_cam_reloc_[i].pose.translation());
+    }
+    const SE2d moved = base_cand * delta_odom;
     const double dist_m = (pose.translation() - moved.translation()).norm();
     const double yaw_delta_rad =
-        std::abs(WrapAngleRad(pose.angle() - moved.angle()));
+        compare_yaw ? std::abs(WrapAngleRad(pose.angle() - moved.angle()))
+                    : 0.0;
     if (!std::isfinite(dist_m) || !std::isfinite(yaw_delta_rad) ||
         dist_m > max_spread_m || yaw_delta_rad > max_yaw_spread_rad) {
       single_cam_reloc_count_ = 0;
@@ -893,8 +827,8 @@ bool PoseEstimatorNode::TrySingleCameraRelocalize(
     }
     --single_cam_reloc_count_;
   }
-  single_cam_reloc_[single_cam_reloc_count_++] = {sample_ns, odometry, now_s,
-                                                  pose, camera_index};
+  single_cam_reloc_[single_cam_reloc_count_++] = {
+      sample_ns, odometry, now_s, pose, camera_index, include_yaw};
 
   if (single_cam_reloc_count_ < kSingleCamRelocCount) {
     return false;
@@ -902,14 +836,109 @@ bool PoseEstimatorNode::TrySingleCameraRelocalize(
   if (consecutive_vision_rejects_ < kSingleCamRelocMinConsecutiveRejects) {
     return false;
   }
-  const double pos_std_m = MaxPositionStdM(ekf_.covariance());
+  const double pos_std_m = MaxPositionStdM(backend_.covariance());
   const double blind_s = VisionBlindS(now_ns);
   if (pos_std_m <= kSingleCamRelocMinPosStdM &&
       blind_s <= kVisionBlindWarningS) {
     return false;
   }
+  return true;
+}
 
-  single_cam_reloc_count_ = 0;
+bool PoseEstimatorNode::HandleOutlierRecovery(
+    const geometry::PoseObservation& obs, double time_s, const SE2d& pose,
+    bool include_yaw, std::size_t camera_index) {
+  if (outlier_recovery_.count == 0 ||
+      obs.tag_count() < outlier_recovery_.min_tags) {
+    return false;
+  }
+
+  const std::uint64_t sample_ns = obs.sample_time_ns();
+  const std::int64_t now_ns = node_.now().nanos();
+  const double now_s = static_cast<double>(now_ns) / kNsPerSecond;
+
+  // Reject replays from the same camera at non-increasing capture times.
+  for (std::size_t i = 0; i < outlier_cluster_count_; ++i) {
+    if (outlier_cluster_[i].camera_index == camera_index &&
+        sample_ns <= outlier_cluster_[i].sample_time_ns) {
+      return false;
+    }
+  }
+
+  // Prune entries outside the sliding time window in-place.
+  std::size_t write_idx = 0;
+  for (std::size_t i = 0; i < outlier_cluster_count_; ++i) {
+    const auto& entry = outlier_cluster_[i];
+    const double capture_age_s =
+        std::abs(static_cast<double>(sample_ns) -
+                 static_cast<double>(entry.sample_time_ns)) /
+        kNsPerSecond;
+    const double arrival_age_s = now_s - entry.arrival_s;
+    if (capture_age_s <= outlier_recovery_.window_s &&
+        arrival_age_s <= outlier_recovery_.window_s) {
+      if (write_idx != i) outlier_cluster_[write_idx] = entry;
+      ++write_idx;
+    }
+  }
+  outlier_cluster_count_ = write_idx;
+
+  const SE2d odometry = backend_.OdometryAt(time_s);
+  const SE2d latest_odom = backend_.LatestOdometry();
+  const double current_heading_rad = backend_.pose().angle();
+
+  bool agrees = true;
+  for (std::size_t i = 0; i < outlier_cluster_count_; ++i) {
+    const auto& entry = outlier_cluster_[i];
+    const SE2d delta_odom = entry.odometry.inverse() * odometry;
+    SE2d base_entry = entry.pose;
+    const bool compare_yaw = include_yaw && entry.include_yaw;
+    if (!compare_yaw) {
+      const SE2d entry_to_latest = entry.odometry.inverse() * latest_odom;
+      const double gyro_at_entry =
+          WrapAngleRad(current_heading_rad - entry_to_latest.angle());
+      base_entry = SE2d(gyro_at_entry, entry.pose.translation());
+    }
+    const SE2d predicted = base_entry * delta_odom;
+    const double pos_diff_m =
+        (pose.translation() - predicted.translation()).norm();
+    if (!std::isfinite(pos_diff_m) ||
+        pos_diff_m > outlier_recovery_.max_spread_m) {
+      agrees = false;
+      break;
+    }
+    if (compare_yaw) {
+      const double yaw_diff_rad =
+          std::abs(WrapAngleRad(pose.angle() - predicted.angle()));
+      if (!std::isfinite(yaw_diff_rad) ||
+          yaw_diff_rad > outlier_recovery_.max_yaw_spread_rad) {
+        agrees = false;
+        break;
+      }
+    }
+  }
+
+  if (!agrees) {
+    outlier_cluster_count_ = 0;
+  }
+  if (outlier_cluster_count_ == kMaxOutlierRecoveryCount) {
+    for (std::size_t i = 1; i < kMaxOutlierRecoveryCount; ++i) {
+      outlier_cluster_[i - 1] = outlier_cluster_[i];
+    }
+    --outlier_cluster_count_;
+  }
+  outlier_cluster_[outlier_cluster_count_++] = {
+      sample_ns, odometry, now_s, pose, camera_index, include_yaw};
+
+  if (outlier_cluster_count_ < outlier_recovery_.count) {
+    return false;
+  }
+
+  const SE2d recovered =
+      AverageClusterAtLatest(outlier_cluster_.data(), outlier_cluster_count_);
+  if (!IsFinitePose(recovered)) {
+    return false;
+  }
+  ApplyRecoveredPose(recovered, now_ns, /*count_as_accepted=*/false);
   return true;
 }
 
