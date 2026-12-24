@@ -463,7 +463,7 @@
     },
     "//third_party:systemcore_sdk.bzl%systemcore_sdk_ext": {
       "general": {
-        "bzlTransitiveDigest": "J7bqWxr2e7I9YT8ONwjCt2ZQwISsFIYF8cZwDZTWRuI=",
+        "bzlTransitiveDigest": "8JcoCp6NdpR5GhsLQxca1lk86cFTS6OanK4Wjbq8Rkk=",
         "usagesDigest": "kut9ZJFtLVSfiEojqBSeTEh1lzc3kRagMC+IK/+7+X8=",
         "recordedFileInputs": {},
         "recordedDirentsInputs": {},
