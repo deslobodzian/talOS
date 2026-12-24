@@ -1,0 +1,8 @@
+[field]
+length_m = 16.0
+width_m = 8.0
+keepouts = "keepouts.toml"
+
+[[subsystems]]
+name = "a"
+path = "a.toml"

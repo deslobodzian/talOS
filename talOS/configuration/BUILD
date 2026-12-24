@@ -9,13 +9,27 @@ exports_files(
     visibility = ["//tools:__pkg__"],
 )
 
-# Lightweight `[field]` dimensions struct; zero dependencies so //talOS/node
-# can expose Node::field() without pulling TOML or hardware headers into robot
-# node compile sandboxes.
+# Lightweight `[field]` dimensions and keep-out geometry structs + pure
+# geometry validators; zero external dependencies so //talOS/node and
+# //talOS/geometry can consume FieldConfig without pulling TOML or hardware
+# headers into compile sandboxes.
 cc_library(
     name = "field_config",
+    srcs = ["field_config.cc"],
     hdrs = ["field_config.h"],
     visibility = ["//visibility:public"],
+)
+
+# Standalone TOML parser for `[field] keepouts` geometry files (REQ-DEV-51).
+cc_library(
+    name = "field_keepouts",
+    srcs = ["field_keepouts.cc"],
+    hdrs = ["field_keepouts.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":field_config",
+        "@tomlplusplus//:toml++",
+    ],
 )
 
 # Zero-dependency Xbox symbolic button/axis lookup shared by config parsing
@@ -73,6 +87,7 @@ cc_library(
     deps = [
         ":cli_flags",
         ":field_config",
+        ":field_keepouts",
         ":studio_config",
         ":target_policy",
         ":xbox_symbols",
@@ -205,11 +220,26 @@ cc_test(
 )
 
 cc_test(
+    name = "field_keepouts_test",
+    size = "small",
+    srcs = ["field_keepouts_test.cc"],
+    deps = [
+        ":config_test_support",
+        ":configuration",
+        ":field_config",
+        ":field_keepouts",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
     name = "leaf_headers_test",
     size = "small",
     srcs = ["leaf_headers_test.cc"],
     deps = [
         ":cli_flags",
+        ":field_config",
         ":studio_config",
         ":target_policy",
         "@googletest//:gtest_main",

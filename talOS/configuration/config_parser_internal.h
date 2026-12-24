@@ -286,6 +286,9 @@ bool CheckSimulationStartPose(const toml::table& document,
                               const std::string& where);
 std::optional<FieldConfig> CheckField(const toml::table& document,
                                       const std::string& where);
+std::string RebaseFieldKeepouts(toml::table& document, const std::string& file);
+std::optional<FieldConfig> ParseField(const toml::table& document,
+                                      const std::string& where);
 void CheckStartPoseOnFloor(const toml::table& tbl, const std::string& where);
 void RebaseSimulationMujoco(toml::table& document, const std::string& file,
                             MujocoSources& sources);

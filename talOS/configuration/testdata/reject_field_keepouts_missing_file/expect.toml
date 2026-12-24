@@ -1,0 +1,3 @@
+# A [field] keepouts file that does not exist fails config load.
+accept = false
+error_contains = "[field] keepouts"

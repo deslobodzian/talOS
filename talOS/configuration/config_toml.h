@@ -44,12 +44,12 @@ RobotConfig ParseRobotConfigTable(toml::table tbl,
 // supply pending file contents without changing include/manifest semantics.
 // A config file (`path`, its include, subsystem and defaults files) whose
 // name does not end in `.toml` is refused before `read` sees it.
-// `data(path, label)` sees every non-TOML file the config names (the
-// effective [trajectories] entries, [studio] dashboard,
-// [simulation.mujoco] robot_model, robot_model_files, field_model,
-// field_model_files, and [simulation.mujoco.vision] field_layout), resolved
-// against the file that names it, with a label naming that file and the key,
-// before config load requires it to exist.
+// `data(path, label)` sees every non-config data file the config names (the
+// effective [trajectories] entries, [studio] dashboard, field_glb, robot_glb,
+// [field] keepouts, [simulation.mujoco] robot_model, robot_model_files,
+// field_model, field_model_files, and [simulation.mujoco.vision] field_layout),
+// resolved against the file that names it, with a label naming that file and
+// the key, before config load requires it to exist.
 toml::table ResolveRobotConfig(
     const std::string& path,
     const std::function<toml::table(const std::string&)>& read =

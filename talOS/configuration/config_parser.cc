@@ -376,8 +376,8 @@ RobotConfig ParseRobotConfigTableImpl(toml::table tbl, bool validate_hardware,
       internal::ResolveHardwareDevices(raw_devices, *subsystems_tbl);
 
   // ResolveRobotConfig has checked each file's [field], naming the file; a
-  // parsed table's is checked here.
-  result.field = internal::CheckField(root, "config");
+  // parsed table's is checked and its optional keepouts file loaded here.
+  result.field = internal::ParseField(root, "config");
   internal::ParseSimulationSection(root, paths_resolved, motor_masters,
                                    result.simulation);
 
@@ -436,9 +436,10 @@ toml::table ResolveRobotConfig(const std::string& path,
   // [simulation.start_pose]: this file's whole pose wins over its include's.
   std::string start_pose_source =
       internal::CheckSimulationStartPose(tbl, path) ? path : std::string();
-  // [field]: this file's whole floor wins over its include's; each file's is
-  // checked here, naming it.
-  internal::CheckField(tbl, path);
+  // [field]: this file's whole floor (including optional keepouts) wins over
+  // its include's; each file's is checked and rebased here, naming it.
+  const bool has_child_field = tbl.contains("field");
+  std::string field_keepouts_source = internal::RebaseFieldKeepouts(tbl, path);
   if (auto* manifest = tbl["subsystems"].as_array()) {
     NormalizeManifestPaths(*manifest, path);
   }
@@ -464,7 +465,14 @@ toml::table ResolveRobotConfig(const std::string& path,
         start_pose_source.empty()) {
       start_pose_source = inc_file;
     }
-    internal::CheckField(base, inc_file);
+    const std::string base_field_keepouts =
+        internal::RebaseFieldKeepouts(base, inc_file);
+    if (has_child_field) {
+      // This file's [field] replaces the include's whole floor and keepouts.
+      base.erase("field");
+    } else {
+      field_keepouts_source = base_field_keepouts;
+    }
     if (mujoco_sources.table.empty()) mujoco_sources.table = base_mujoco.table;
     if (mujoco_sources.robot_model.empty()) {
       mujoco_sources.robot_model = base_mujoco.robot_model;
@@ -560,6 +568,13 @@ toml::table ResolveRobotConfig(const std::string& path,
   require_studio_file(dashboard_source, "dashboard");
   require_studio_file(field_glb_source, "field_glb");
   require_studio_file(robot_glb_source, "robot_glb");
+  if (!field_keepouts_source.empty()) {
+    const std::string keepouts_path =
+        tbl["field"]["keepouts"].value_or(std::string{});
+    const std::string context = field_keepouts_source + ": [field] keepouts";
+    data(keepouts_path, context);
+    internal::RequireRegularFile(context, keepouts_path);
+  }
   internal::RequireSimulationMujoco(tbl, mujoco_sources, data);
   if (!start_pose_source.empty()) {
     internal::CheckStartPoseOnFloor(tbl, start_pose_source);

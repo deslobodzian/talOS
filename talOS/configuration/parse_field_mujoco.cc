@@ -17,6 +17,7 @@
 
 #include "talOS/configuration/config_parser.h"
 #include "talOS/configuration/config_parser_internal.h"
+#include "talOS/configuration/field_keepouts.h"
 #include "talOS/introspection/names.h"
 
 namespace talos::config::internal {
@@ -519,7 +520,40 @@ std::optional<FieldConfig> CheckField(const toml::table& document,
     return *value;
   };
   FieldConfig out{.length_m = read("length_m"), .width_m = read("width_m")};
+  if (const auto* keepouts = r.Get("keepouts")) {
+    const auto path = keepouts->value_exact<std::string>();
+    if (!path || path->empty()) {
+      throw std::invalid_argument(ctx +
+                                  " keepouts must be a non-empty string path");
+    }
+    CheckNoNulByte(*path, ctx + " keepouts");
+    if (!path->ends_with(".toml")) {
+      throw std::invalid_argument(ctx + " keepouts must end in '.toml', not '" +
+                                  *path + "'");
+    }
+    out.keepouts_path = *path;
+  }
   r.Finish();
+  return out;
+}
+
+std::string RebaseFieldKeepouts(toml::table& document,
+                                const std::string& file) {
+  const std::optional<FieldConfig> checked = CheckField(document, file);
+  if (!checked || checked->keepouts_path.empty()) return {};
+  auto* field = document["field"].as_table();
+  const std::filesystem::path base = std::filesystem::path(file).parent_path();
+  field->insert_or_assign("keepouts",
+                          ResolveRelativePath(base, checked->keepouts_path));
+  return file;
+}
+
+std::optional<FieldConfig> ParseField(const toml::table& document,
+                                      const std::string& where) {
+  std::optional<FieldConfig> out = CheckField(document, where);
+  if (!out || out->keepouts_path.empty()) return out;
+  RequireRegularFile(where + ": [field] keepouts", out->keepouts_path);
+  out->keepouts = ParseFieldKeepoutsFile(out->keepouts_path);
   return out;
 }
 

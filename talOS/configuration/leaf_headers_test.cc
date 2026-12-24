@@ -1,6 +1,6 @@
 // Standalone compile/link/behavior tests for the leaf configuration targets
-// (:target_policy, :studio_config, :cli_flags) with zero TOML or hardware
-// dependencies.
+// (:target_policy, :studio_config, :cli_flags, :field_config) with zero TOML
+// or hardware dependencies.
 
 #include <gtest/gtest.h>
 
@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "talOS/configuration/cli_flags.h"
+#include "talOS/configuration/field_config.h"
 #include "talOS/configuration/studio_config.h"
 #include "talOS/configuration/target_policy.h"
 
@@ -52,6 +53,28 @@ TEST(LeafConfigHeadersTest, CliFlagParsersValidateBoundsAndRejectGarbage) {
   EXPECT_EQ(ParseUint64Flag("--session-id", "1234567890123"), 1234567890123ULL);
   EXPECT_THROW(ParseUint64Flag("--session-id", "-1"), std::invalid_argument);
   EXPECT_THROW(ParseUint64Flag("--session-id", ""), std::invalid_argument);
+}
+
+// REQ-DEV-51: FieldConfig leaf library validates dimensions and keep-out
+// geometry with zero TOML or hardware dependencies.
+TEST(LeafConfigHeadersTest, FieldConfigLeafValidatesDimensionsAndKeepouts) {
+  FieldConfig valid{.length_m = 16.0, .width_m = 8.0};
+  valid.keepouts.push_back(FieldKeepout{
+      .name = "center_pillar",
+      .kind = FieldKeepoutKind::kBox,
+      .x_m = 8.0,
+      .y_m = 4.0,
+      .length_m = 1.0,
+      .width_m = 1.0,
+  });
+  EXPECT_NO_THROW(ValidateFieldConfig(valid));
+
+  FieldConfig bad_dim{.length_m = 0.0, .width_m = 8.0};
+  EXPECT_THROW(ValidateFieldConfig(bad_dim), std::invalid_argument);
+
+  FieldConfig dup = valid;
+  dup.keepouts.push_back(valid.keepouts.front());
+  EXPECT_THROW(ValidateFieldConfig(dup), std::invalid_argument);
 }
 
 }  // namespace

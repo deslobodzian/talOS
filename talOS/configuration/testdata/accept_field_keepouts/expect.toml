@@ -1,0 +1,6 @@
+# [field] keepouts resolves against the file that sets it (here the include),
+# and the keep-out TOML file is a listed dependency of the config so bundles
+# and graph tests carry it.
+accept = true
+nodes = ["//a:node"]
+files = ["base/a.toml", "base/fields/keepouts.toml", "base/robot.toml"]

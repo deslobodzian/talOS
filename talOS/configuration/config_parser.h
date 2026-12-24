@@ -22,10 +22,11 @@
 // A subsystem's [trajectories] table names data files (name = "path",
 // relative to the file that sets it); config load requires each to exist,
 // and the build lists each in the config's CONFIG_FILES (resolve.cc). So
-// do [studio] dashboard, the driver dashboard's layout file,
-// [simulation.mujoco] robot_model, robot_model_files, field_model, and
-// field_model_files, the MuJoCo models, and [simulation.mujoco.vision]
-// field_layout, the AprilTag field layout JSON.
+// do [studio] dashboard, the driver dashboard's layout file, [field] keepouts,
+// the static field keep-out geometry TOML file, [simulation.mujoco]
+// robot_model, robot_model_files, field_model, and field_model_files, the
+// MuJoCo models, and [simulation.mujoco.vision] field_layout, the AprilTag
+// field layout JSON.
 
 #include <algorithm>
 #include <cstdint>

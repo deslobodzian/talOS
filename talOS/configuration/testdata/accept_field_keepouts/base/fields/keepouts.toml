@@ -1,0 +1,7 @@
+[[keepout]]
+name = "center_block"
+kind = "box"
+x_min_m = 7.5
+x_max_m = 8.5
+y_min_m = 3.5
+y_max_m = 4.5

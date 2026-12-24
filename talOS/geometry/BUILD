@@ -38,3 +38,26 @@ cc_test(
         "@googletest//:gtest_main",
     ],
 )
+
+# Exact signed-distance clearance between a rotated rectangular robot bumper
+# and a field's perimeter walls + static keep-out boxes/polygons (REQ-DEV-57).
+# Zero external dependencies (pure C++ STL + //talOS/configuration:field_config).
+cc_library(
+    name = "footprint_clearance",
+    srcs = ["footprint_clearance.cc"],
+    hdrs = ["footprint_clearance.h"],
+    deps = ["//talOS/configuration:field_config"],
+)
+
+cc_test(
+    name = "footprint_clearance_test",
+    size = "small",
+    srcs = ["footprint_clearance_test.cc"],
+    deps = [
+        ":footprint_clearance",
+        "//talOS/configuration:field_config",
+        "//talOS/configuration:field_keepouts",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)

@@ -157,7 +157,7 @@ TEST(NodeConfig, FieldReturnsConfiguredDimensionsOrNulloptAndFailsClosed) {
   // is refused at Node creation (fail closed).
   const double kNaN = std::numeric_limits<double>::quiet_NaN();
   const double kInf = std::numeric_limits<double>::infinity();
-  for (const config::FieldConfig bad : {
+  for (const config::FieldConfig& bad : {
            config::FieldConfig{.length_m = kNaN, .width_m = 6.0},
            config::FieldConfig{.length_m = 12.0, .width_m = kInf},
            config::FieldConfig{.length_m = 0.0, .width_m = 6.0},
