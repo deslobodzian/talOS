@@ -182,6 +182,7 @@ void DisabledWritesManager::LoadConfigMetadata(
     const talos::config::RobotConfig& robot) {
   AutoDiscoveryMetadata auto_meta = DiscoverAutoMetadata(robot);
   auto_field_ = std::move(auto_meta.field);
+  robot_footprint_ = auto_meta.robot_footprint;
   start_pose_tolerance_m_ = auto_meta.start_pose_tolerance_m;
   start_heading_tolerance_rad_ = auto_meta.start_heading_tolerance_rad;
   routines_ = std::move(auto_meta.routines);

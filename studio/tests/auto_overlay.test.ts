@@ -21,6 +21,7 @@ import {
   isRedAlliance,
   parseAutoFieldConfig,
   parseEnrichedAutoResponse,
+  parseRobotFootprint,
   parseSimDsCapability,
   parseSimResetPoseSuccess,
   resetAutoOverlayStoresForTest,
@@ -174,6 +175,28 @@ test('parseEnrichedAutoResponse parses enriched and legacy payloads and rejects 
   assert.deepEqual(
       parseAutoFieldConfig({length_m: 16, width_m: 8, alliance_flip: 'mirror'}),
       {length_m: 16, width_m: 8, alliance_flip: 'mirror'});
+
+  // Additive robot_footprint: positive finite length_m & width_m are parsed;
+  // absent or invalid values omit robot_footprint without rejecting /api/auto.
+  assert.equal(enriched.robot_footprint, undefined);
+  assert.equal(legacy.robot_footprint, undefined);
+  const withFootprint = parseEnrichedAutoResponse(
+      makeEnrichedPayload({robot_footprint: {length_m: 0.753, width_m: 0.905}}));
+  assert.ok(withFootprint !== null);
+  assert.deepEqual(withFootprint.robot_footprint, {length_m: 0.753, width_m: 0.905});
+
+  const withInvalidFootprint = parseEnrichedAutoResponse(
+      makeEnrichedPayload({robot_footprint: {length_m: -0.5, width_m: 0.905}}));
+  assert.ok(withInvalidFootprint !== null);
+  assert.equal(withInvalidFootprint.robot_footprint, undefined);
+
+  assert.deepEqual(parseRobotFootprint({length_m: 0.753, width_m: 0.905}), {length_m: 0.753, width_m: 0.905});
+  assert.equal(parseRobotFootprint(null), null);
+  assert.equal(parseRobotFootprint({length_m: 0, width_m: 0.9}), null);
+  assert.equal(parseRobotFootprint({length_m: 0.75, width_m: -0.9}), null);
+  assert.equal(parseRobotFootprint({length_m: NaN, width_m: 0.9}), null);
+  assert.equal(parseRobotFootprint({length_m: 0.75, width_m: Infinity}), null);
+  assert.equal(parseRobotFootprint({length_m: '0.75', width_m: 0.9}), null);
 });
 
 // REQ-DEV-05, REQ-SAFE-35: reset_pose_available fails closed unless simulation,

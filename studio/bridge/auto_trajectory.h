@@ -37,6 +37,12 @@ struct AutoFieldMetadata {
   std::string alliance_flip{"rotate"};
 };
 
+// Bumper-inclusive chassis footprint in robot-body frame (+X forward, +Y left).
+struct RobotFootprint {
+  double length_m{0.0};
+  double width_m{0.0};
+};
+
 struct AutoStepEntry {
   int index{0};
   std::string raw;
@@ -80,6 +86,7 @@ struct AutoRoutineEntry {
 
 struct AutoDiscoveryMetadata {
   AutoFieldMetadata field;
+  std::optional<RobotFootprint> robot_footprint;
   double start_pose_tolerance_m{kDefaultStartPoseToleranceM};
   double start_heading_tolerance_rad{kDefaultStartHeadingToleranceRad};
   std::vector<AutoRoutineEntry> routines;

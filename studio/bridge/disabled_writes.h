@@ -330,6 +330,7 @@ class DisabledWritesManager {
   DisabledGateTracker gate_;
 
   AutoFieldMetadata auto_field_;
+  std::optional<RobotFootprint> robot_footprint_;
   double start_pose_tolerance_m_{kDefaultStartPoseToleranceM};
   double start_heading_tolerance_rad_{kDefaultStartHeadingToleranceRad};
   std::vector<AutoRoutineEntry> routines_;

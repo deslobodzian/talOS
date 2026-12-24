@@ -30,6 +30,7 @@ import {
   flipWaypointsForAlliance,
   isRedAlliance,
   resolveAutoField,
+  type RobotFootprint,
   useAutoOverlay,
 } from '../../data/auto_overlay';
 import {discoverCameras, discoverEstimate} from '../../data/discovery';
@@ -126,6 +127,35 @@ const AUTO_CHEVRON_SPACING_M = 1.2;
 const AUTO_CHEVRON_MAX_COUNT = 18;
 const AUTO_CHEVRON_MIN_SEG_M = 1e-4;
 const AUTO_CHEVRON_EDGE_MARGIN_M = 0.35;
+
+// Fallback SVG robot dimensions when GET /api/auto omits robot_footprint:
+// 40 px along local +X (front-to-back length) x 34 px along local +Y (width).
+const DEFAULT_ROBOT_LENGTH_PX = 40;
+const DEFAULT_ROBOT_WIDTH_PX = 34;
+const ROBOT_ARROW_EXT_PX = 10;
+const ROBOT_ARROW_BARB_LEN_PX = 8;
+const ROBOT_ARROW_BARB_HALF_WIDTH_PX = 5;
+const GHOST_ARROW_BARB_LEN_PX = 7;
+const GHOST_ARROW_BARB_HALF_WIDTH_PX = 4.5;
+
+export function robotFootprintPx(
+    footprint: RobotFootprint|null|undefined): {
+  lengthPx: number;
+  widthPx: number;
+  arrowTipPx: number;
+} {
+  const valid = Boolean(
+      footprint &&
+      Number.isFinite(footprint.length_m) && footprint.length_m > 0 &&
+      Number.isFinite(footprint.width_m) && footprint.width_m > 0);
+  const lengthPx = valid ? footprint!.length_m * PX_PER_M : DEFAULT_ROBOT_LENGTH_PX;
+  const widthPx = valid ? footprint!.width_m * PX_PER_M : DEFAULT_ROBOT_WIDTH_PX;
+  return {
+    lengthPx,
+    widthPx,
+    arrowTipPx: lengthPx * 0.5 + ROBOT_ARROW_EXT_PX
+  };
+}
 
 type PathChevron = {x: number; y: number; angleRad: number};
 
@@ -509,16 +539,29 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
 
   const point = (p: PointM) => `${toPx(p.x)},${toPy(p.y)}`;
 
+  // Local SVG +X aligns with robot forward (length_m) and local +Y aligns with
+  // robot left/right (width_m); falls back to 40 x 34 px when absent.
+  const {
+    lengthPx: robotLenPx,
+    widthPx: robotWidPx,
+    arrowTipPx: robotArrowTipPx
+  } = robotFootprintPx(autoOverlay.data?.robot_footprint);
+  const robotHalfLenPx = robotLenPx * 0.5;
+  const robotHalfWidPx = robotWidPx * 0.5;
+  const robotArrowBarbBasePx = robotArrowTipPx - ROBOT_ARROW_BARB_LEN_PX;
+  const ghostArrowBarbBasePx = robotArrowTipPx - GHOST_ARROW_BARB_LEN_PX;
+
   const robot = (p: PointM, color: string, name: string, yaw = 0,
                  ghost = false, dim = false) => (
       <g key={name} opacity={ghost ? .55 : dim ? .35 : 1}
          strokeDasharray={ghost ? '5 4' : undefined}
          transform={`translate(${toPx(p.x)} ${toPy(p.y)}) rotate(${
              -yaw * 180 / Math.PI})`}>
-        <rect x="-20" y="-17" width="40" height="34" rx="3"
+        <rect x={-robotHalfLenPx} y={-robotHalfWidPx}
+              width={robotLenPx} height={robotWidPx} rx="3"
               fill={ghost ? 'none' : color + '22'} stroke={color} strokeWidth="2"/>
-        <path d="M 0 0 H 30 M 22 -5 L 30 0 L 22 5" fill="none" stroke={color}
-              strokeWidth="2"/>
+        <path d={`M 0 0 H ${robotArrowTipPx} M ${robotArrowBarbBasePx} ${-ROBOT_ARROW_BARB_HALF_WIDTH_PX} L ${robotArrowTipPx} 0 L ${robotArrowBarbBasePx} ${ROBOT_ARROW_BARB_HALF_WIDTH_PX}`}
+              fill="none" stroke={color} strokeWidth="2"/>
       </g>);
 
   const viewBoxStr = `${viewBox.x} ${viewBox.y} ${viewBox.width} ${viewBox.height}`;
@@ -651,10 +694,11 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
                  strokeDasharray="4 3"
                  transform={`translate(${toPx(autoStartPose.x_m)} ${toPy(autoStartPose.y_m)}) rotate(${
                      -autoStartPose.yaw_rad * 180 / Math.PI})`}>
-                <rect x="-20" y="-17" width="40" height="34" rx="3"
+                <rect x={-robotHalfLenPx} y={-robotHalfWidPx}
+                      width={robotLenPx} height={robotWidPx} rx="3"
                       fill={autoStartColor + '16'} stroke={autoStartColor} strokeWidth="1.8"/>
-                <path d="M 0 0 H 26 M 19 -4.5 L 26 0 L 19 4.5" fill="none"
-                      stroke={autoStartColor} strokeWidth="1.8"/>
+                <path d={`M 0 0 H ${robotArrowTipPx} M ${ghostArrowBarbBasePx} ${-GHOST_ARROW_BARB_HALF_WIDTH_PX} L ${robotArrowTipPx} 0 L ${ghostArrowBarbBasePx} ${GHOST_ARROW_BARB_HALF_WIDTH_PX}`}
+                      fill="none" stroke={autoStartColor} strokeWidth="1.8"/>
               </g>
             </g>
           )}

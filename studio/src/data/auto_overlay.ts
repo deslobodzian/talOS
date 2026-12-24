@@ -45,6 +45,11 @@ export interface AutoFieldConfig {
   alliance_flip: AllianceFlipMode;
 }
 
+export interface RobotFootprint {
+  length_m: number;
+  width_m: number;
+}
+
 export type AutoStepKind = 'drive'|'path'|'action'|'wait'|'other';
 
 export interface AutoStepInfo {
@@ -86,6 +91,7 @@ export interface EnrichedAutoRoutine extends AutoRoutineInfo {
 
 export interface EnrichedAutoStateResponse extends Omit<AutoStateResponse, 'routines'> {
   field: AutoFieldConfig|null;
+  robot_footprint?: RobotFootprint|null;
   start_pose_tolerance_m: number;
   start_heading_tolerance_rad: number;
   routines: EnrichedAutoRoutine[];
@@ -189,6 +195,16 @@ export function parseAutoFieldConfig(raw: unknown): AutoFieldConfig|null {
   }
   const flip: AllianceFlipMode = raw.alliance_flip === 'mirror' ? 'mirror' : 'rotate';
   return {length_m, width_m, alliance_flip: flip};
+}
+
+export function parseRobotFootprint(raw: unknown): RobotFootprint|null {
+  if (!isRecord(raw)) return null;
+  const length_m = parseFiniteNumber(raw.length_m);
+  const width_m = parseFiniteNumber(raw.width_m);
+  if (length_m === null || width_m === null || length_m <= 0 || width_m <= 0) {
+    return null;
+  }
+  return {length_m, width_m};
 }
 
 function parseStep(raw: unknown, fallbackIndex: number): AutoStepInfo|null {
@@ -305,6 +321,9 @@ export function parseEnrichedAutoResponse(raw: unknown): EnrichedAutoStateRespon
 
   const field = raw.field !== undefined && raw.field !== null ?
       parseAutoFieldConfig(raw.field) : null;
+  const robot_footprint =
+      raw.robot_footprint !== undefined && raw.robot_footprint !== null ?
+      parseRobotFootprint(raw.robot_footprint) : null;
   const start_pose_tolerance_m = parsePositiveNumber(
       raw.start_pose_tolerance_m, DEFAULT_START_POSE_TOLERANCE_M);
   const start_heading_tolerance_rad = parsePositiveNumber(
@@ -328,6 +347,7 @@ export function parseEnrichedAutoResponse(raw: unknown): EnrichedAutoStateRespon
     last_request_id: raw.last_request_id,
     phase: raw.phase,
     field,
+    ...(robot_footprint ? {robot_footprint} : {}),
     start_pose_tolerance_m,
     start_heading_tolerance_rad
   };

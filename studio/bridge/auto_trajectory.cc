@@ -55,6 +55,10 @@ constexpr double kSpatialDurationMinSpeedMps = 0.25;
 constexpr double kTrajectorySampleDtS = 0.05;
 constexpr std::size_t kMaxSamplesPerSegment = 200;
 constexpr double kPointDedupeEps = 1e-9;
+// Bumper margin added outside outer swerve module centers when
+// [simulation.chassis] omits length_m or width_m (matches
+// studio/auto/auto_discovery_model.cc).
+constexpr double kDefaultBumperMarginM = 0.14;
 
 struct DenseTrajectoryPoint {
   AutoTrajectoryPoint point;
@@ -128,6 +132,73 @@ std::optional<std::string> ReadValidAllianceFlip(const toml::table* tbl) {
   const auto flip = (*tbl)["alliance_flip"].value<std::string>();
   if (!flip) return std::nullopt;
   if (*flip == "rotate" || *flip == "mirror") return *flip;
+  return std::nullopt;
+}
+
+std::optional<RobotFootprint> DiscoverRobotFootprint(
+    const talos::config::RobotConfig& robot) {
+  std::optional<double> length_m;
+  std::optional<double> width_m;
+  const auto take_pos = [](const std::optional<double>& v,
+                           std::optional<double>& dst) {
+    if (!dst && v && std::isfinite(*v) && *v > 0.0) dst = *v;
+  };
+
+  // Prefer explicit bumper-inclusive [simulation.chassis] length_m (+X) and
+  // width_m (+Y).
+  if (const auto& ch = robot.simulation.chassis) {
+    take_pos(ch->length_m, length_m);
+    take_pos(ch->width_m, width_m);
+  }
+  if (!length_m || !width_m) {
+    if (const auto* sim = robot.toml_data["simulation"].as_table()) {
+      if (const auto* ch = (*sim)["chassis"].as_table()) {
+        take_pos((*ch)["length_m"].value<double>(), length_m);
+        take_pos((*ch)["width_m"].value<double>(), width_m);
+      }
+    }
+  }
+
+  // Fallback: derive from [subsystems.drivetrain.geometry].modules (or
+  // [simulation].swerve_modules) as 2*(max|x|+margin) x 2*(max|y|+margin).
+  if (!length_m || !width_m) {
+    double max_abs_x = 0.0;
+    double max_abs_y = 0.0;
+    bool has_modules = false;
+    const auto accum = [&](double mx, double my) {
+      if (!std::isfinite(mx) || !std::isfinite(my)) return;
+      if (mx == 0.0 && my == 0.0) return;
+      max_abs_x = std::max(max_abs_x, std::abs(mx));
+      max_abs_y = std::max(max_abs_y, std::abs(my));
+      has_modules = true;
+    };
+    if (const auto* dt_geom =
+            robot.GetSubsystemTable("drivetrain", "geometry")) {
+      if (const auto* mods = (*dt_geom)["modules"].as_array()) {
+        for (const auto& elem : *mods) {
+          const auto* m = elem.as_table();
+          if (m == nullptr) continue;
+          const auto mx = (*m)["x_m"].value<double>();
+          const auto my = (*m)["y_m"].value<double>();
+          if (mx && my) accum(*mx, *my);
+        }
+      }
+    }
+    if (!has_modules) {
+      for (const auto& m : robot.simulation.swerve_modules) {
+        accum(m.x_m, m.y_m);
+      }
+    }
+    if (has_modules) {
+      if (!length_m) length_m = 2.0 * (max_abs_x + kDefaultBumperMarginM);
+      if (!width_m) width_m = 2.0 * (max_abs_y + kDefaultBumperMarginM);
+    }
+  }
+
+  if (length_m && width_m && std::isfinite(*length_m) &&
+      std::isfinite(*width_m) && *length_m > 0.0 && *width_m > 0.0) {
+    return RobotFootprint{.length_m = *length_m, .width_m = *width_m};
+  }
   return std::nullopt;
 }
 
@@ -854,6 +925,8 @@ AutoDiscoveryMetadata DiscoverAutoMetadata(
                  ReadValidAllianceFlip(robot.toml_data["field"].as_table())) {
     out.field.alliance_flip = *ff;
   }
+
+  out.robot_footprint = DiscoverRobotFootprint(robot);
 
   if (auto_tbl == nullptr) {
     return out;

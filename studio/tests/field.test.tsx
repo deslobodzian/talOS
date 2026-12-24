@@ -11,13 +11,18 @@ import React from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
 
 import type {Snapshot} from '../src/core';
+import {
+  type EnrichedAutoStateResponse,
+  getAutoOverlayStore,
+  resetAutoOverlayStoresForTest,
+} from '../src/data/auto_overlay';
 import {chassisReading} from '../src/data/freshness';
 import type {FieldSize, SessionManifest} from '../src/data/manifest';
 import {RecordedSource, type ReviewClock} from '../src/data/recorded';
 import type {FetchLike, ReviewBounds} from '../src/data/review';
 import {createStaticStudio, type Studio, StudioProvider} from '../src/data/studio';
 import type {ChannelInfo} from '../src/data/types';
-import {bodyVelocityToField, fieldPanel} from '../src/panels/field';
+import {bodyVelocityToField, fieldPanel, robotFootprintPx} from '../src/panels/field';
 import {
   PX_PER_M,
   followViewport,
@@ -672,4 +677,128 @@ test('FieldPanel aligns robot pose and trail to store.cursor in LIVE_STREAMING a
   assert.match(html, /class="legend field-legend"/);
   assert.match(html, /class="field-stage"/);
   assert.match(html, /class="panel-footer field-footer"/);
+});
+
+// REQ-DEV-51, REQ-SAFE-49: FieldPanel sizes chassis, sim-truth, and
+// field-auto-start-ghost rectangles from /api/auto robot_footprint
+// (length_m along local +X forward, width_m along local +Y left/right),
+// falling back to 40 x 34 px when absent.
+test('FieldPanel renders true rectangular robot_footprint on robot, sim-truth, and start-pose ghost with 40x34 fallback', () => {
+  const wideShort = {length_m: 0.753, width_m: 0.905};
+  const expectedLenPx = wideShort.length_m * PX_PER_M;
+  const expectedWidPx = wideShort.width_m * PX_PER_M;
+  const expectedArrowTipPx = expectedLenPx * 0.5 + 10;
+  assert.ok(expectedLenPx < expectedWidPx, 'wide-short robot must have SVG width < height');
+
+  // Pure helper verifies scaling and invalid/absent fallbacks.
+  assert.deepEqual(robotFootprintPx(wideShort), {
+    lengthPx: expectedLenPx,
+    widthPx: expectedWidPx,
+    arrowTipPx: expectedArrowTipPx
+  });
+  assert.deepEqual(robotFootprintPx(null), {lengthPx: 40, widthPx: 34, arrowTipPx: 30});
+  assert.deepEqual(robotFootprintPx(undefined), {lengthPx: 40, widthPx: 34, arrowTipPx: 30});
+  assert.deepEqual(robotFootprintPx({length_m: -1, width_m: 0.9}), {lengthPx: 40, widthPx: 34, arrowTipPx: 30});
+
+  const makeAutoData = (robot_footprint?: {length_m: number; width_m: number}): EnrichedAutoStateResponse => ({
+    writes_enabled: false,
+    disabled_gate: {
+      allowed: false,
+      reason: 'writes disabled',
+      ds_connected: true,
+      ds_enabled: false,
+      hw_enabled: false,
+      hw_fresh: true,
+      ds_fresh: true
+    },
+    field: {length_m: FIELD.length_m, width_m: FIELD.width_m, alliance_flip: 'rotate'},
+    ...(robot_footprint ? {robot_footprint} : {}),
+    start_pose_tolerance_m: 0.5,
+    start_heading_tolerance_rad: 0.35,
+    default_index: 0,
+    active_index: 0,
+    active_fresh: true,
+    requested_index: null,
+    last_request_id: 0,
+    phase: 'IDLE',
+    routines: [{
+      index: 0,
+      name: 'center_start',
+      start_pose: {x_m: 2.0, y_m: 2.5, yaw_rad: 0},
+      start_pose_tolerance_m: 0.5,
+      start_heading_tolerance_rad: 0.35,
+      estimated_duration_s: 0,
+      steps: [],
+      waypoints: [{x_m: 2.0, y_m: 2.5, yaw_rad: 0, label: 'Start', kind: 'start', step_index: -1}],
+      trajectory: []
+    }]
+  });
+
+  const extractRobotRects = (html: string) => {
+    const matches = [...html.matchAll(
+        /<g[^>]*transform="translate\([^)]+\) rotate\([^)]+\)">\s*<rect x="([^"]+)" y="([^"]+)" width="([^"]+)" height="([^"]+)" rx="3"[^>]*>(?:<\/rect>)?\s*<path d="M 0 0 H ([^ ]+) /g)];
+    return matches.map(m => ({
+      x: Number(m[1]),
+      y: Number(m[2]),
+      width: Number(m[3]),
+      height: Number(m[4]),
+      arrowTip: Number(m[5])
+    }));
+  };
+
+  const bridgeHttp = 'http://127.0.0.1:5897';
+  const bridgeWs = 'ws://127.0.0.1:5897/telemetry';
+  const sample = frame(0);
+
+  resetAutoOverlayStoresForTest();
+  try {
+    const store = getAutoOverlayStore(bridgeHttp);
+
+    // 1. Wide-short footprint renders width < height on start-ghost, sim-truth, and chassis.
+    store.setSnapshotForTest({
+      available: true,
+      data: makeAutoData(wideShort),
+      selectedIndex: 0
+    });
+    const wideHtml = renderField(createStaticStudio({
+      frames: [sample],
+      playback: {mode: 'PAUSED', cursor_ns: sample.timestamp_ns},
+      manifest: sessionWith(FIELD),
+      bridgeUrl: bridgeWs
+    }));
+    const wideRects = extractRobotRects(wideHtml);
+    assert.equal(wideRects.length, 3, 'expected start-pose ghost, sim-truth, and chassis rects');
+    for (const r of wideRects) {
+      assert.ok(Math.abs(r.x - (-expectedLenPx / 2)) < 1e-9);
+      assert.ok(Math.abs(r.y - (-expectedWidPx / 2)) < 1e-9);
+      assert.ok(Math.abs(r.width - expectedLenPx) < 1e-9);
+      assert.ok(Math.abs(r.height - expectedWidPx) < 1e-9);
+      assert.ok(r.width < r.height, `wide-short footprint must have width (${r.width}) < height (${r.height})`);
+      assert.ok(Math.abs(r.arrowTip - expectedArrowTipPx) < 1e-9);
+    }
+
+    // 2. Absent footprint preserves the 40 x 34 fallback on all three robot glyphs.
+    store.setSnapshotForTest({
+      available: true,
+      data: makeAutoData(),
+      selectedIndex: 0
+    });
+    const fallbackHtml = renderField(createStaticStudio({
+      frames: [sample],
+      playback: {mode: 'PAUSED', cursor_ns: sample.timestamp_ns},
+      manifest: sessionWith(FIELD),
+      bridgeUrl: bridgeWs
+    }));
+    const fallbackRects = extractRobotRects(fallbackHtml);
+    assert.equal(fallbackRects.length, 3, 'expected start-pose ghost, sim-truth, and chassis rects');
+    for (const r of fallbackRects) {
+      assert.equal(r.x, -20);
+      assert.equal(r.y, -17);
+      assert.equal(r.width, 40);
+      assert.equal(r.height, 34);
+      assert.equal(r.arrowTip, 30);
+    }
+  } finally {
+    resetAutoOverlayStoresForTest();
+  }
 });

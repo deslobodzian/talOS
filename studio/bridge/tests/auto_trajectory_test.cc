@@ -121,6 +121,7 @@ TEST(AutoTrajectoryTest, FieldAndToleranceResolutionPrecedence) {
                      kDefaultStartHeadingToleranceRad);
     EXPECT_TRUE(doc["routines"].is_array());
     EXPECT_TRUE(doc["routines"].empty());
+    EXPECT_FALSE(doc.contains("robot_footprint"));
   }
 
   TempDir dir("precedence");
@@ -600,6 +601,160 @@ steps = [
   EXPECT_TRUE(r["steps"][4]["estimated_duration_s"].is_null());
   EXPECT_TRUE(r["trajectory"].empty());
   EXPECT_DOUBLE_EQ(r["estimated_duration_s"], 0.0);
+}
+
+// REQ-DEV-51, REQ-SAFE-49: robot_footprint resolves [simulation.chassis]
+// length_m & width_m first, falls back to [subsystems.drivetrain.geometry]
+// modules as 2*(max|x|+0.14) x 2*(max|y|+0.14), works even without
+// [subsystems.autonomous], and omits robot_footprint on GET /api/auto when
+// neither source is configured.
+TEST(AutoTrajectoryTest, RobotFootprintDiscoveryPrecedenceAndApiEmission) {
+  TempDir dir("robot_footprint");
+
+  // 1. [simulation.chassis] length_m & width_m win over drivetrain modules,
+  //    even when [subsystems.autonomous] is absent.
+  {
+    const fs::path cfg = dir.path / "chassis_wins.toml";
+    WriteTextFile(cfg, R"toml([robot]
+name = "wide_short_bot"
+period_us = 10000
+command_timeout_us = 100000
+
+[simulation.chassis]
+mass_kg = 58.967
+length_m = 0.753
+width_m = 0.905
+
+[subsystems.drivetrain]
+node = "//frc/drivetrain:node"
+
+[subsystems.drivetrain.geometry]
+modules = [
+  { name = "back_left", x_m = -0.30, y_m = 0.25 },
+  { name = "back_right", x_m = -0.30, y_m = -0.25 },
+  { name = "front_left", x_m = 0.30, y_m = 0.25 },
+  { name = "front_right", x_m = 0.30, y_m = -0.25 },
+]
+)toml");
+    const auto robot = talos::config::ParseRobotConfig(cfg.string());
+    const AutoDiscoveryMetadata meta = DiscoverAutoMetadata(robot);
+    ASSERT_TRUE(meta.robot_footprint.has_value());
+    EXPECT_DOUBLE_EQ(meta.robot_footprint->length_m, 0.753);
+    EXPECT_DOUBLE_EQ(meta.robot_footprint->width_m, 0.905);
+
+    DisabledWritesManager mgr;
+    mgr.Configure({.writes_enabled = false,
+                   .config_path = cfg.string(),
+                   .open_rtms = false},
+                  &robot);
+    const ApiResponse res = mgr.HandleGetAuto(kBaseTimeNs);
+    ASSERT_EQ(res.status, 200);
+    const json doc = json::parse(res.body);
+    ASSERT_TRUE(doc.contains("robot_footprint"));
+    ASSERT_TRUE(doc["robot_footprint"].is_object());
+    EXPECT_DOUBLE_EQ(doc["robot_footprint"]["length_m"].get<double>(), 0.753);
+    EXPECT_DOUBLE_EQ(doc["robot_footprint"]["width_m"].get<double>(), 0.905);
+  }
+
+  // 2. Absent [simulation.chassis]: derive from
+  //    [subsystems.drivetrain.geometry].modules as 2*(max|x|+0.14) x
+  //    2*(max|y|+0.14).
+  {
+    const fs::path cfg = dir.path / "drivetrain_fallback.toml";
+    WriteTextFile(cfg, R"toml([robot]
+name = "modules_only_bot"
+period_us = 10000
+command_timeout_us = 100000
+
+[subsystems.drivetrain]
+node = "//frc/drivetrain:node"
+
+[subsystems.drivetrain.geometry]
+modules = [
+  { name = "back_left", x_m = -0.2413, y_m = 0.3175 },
+  { name = "back_right", x_m = -0.2413, y_m = -0.3175 },
+  { name = "front_left", x_m = 0.2413, y_m = 0.3175 },
+  { name = "front_right", x_m = 0.2413, y_m = -0.3175 },
+]
+)toml");
+    const auto robot = talos::config::ParseRobotConfig(cfg.string());
+    const AutoDiscoveryMetadata meta = DiscoverAutoMetadata(robot);
+    ASSERT_TRUE(meta.robot_footprint.has_value());
+    EXPECT_NEAR(meta.robot_footprint->length_m, 2.0 * (0.2413 + 0.14),
+                kPoseEpsM);
+    EXPECT_NEAR(meta.robot_footprint->width_m, 2.0 * (0.3175 + 0.14),
+                kPoseEpsM);
+    EXPECT_LT(meta.robot_footprint->length_m, meta.robot_footprint->width_m);
+
+    DisabledWritesManager mgr;
+    mgr.Configure({.writes_enabled = false,
+                   .config_path = cfg.string(),
+                   .open_rtms = false},
+                  &robot);
+    const ApiResponse res = mgr.HandleGetAuto(kBaseTimeNs);
+    ASSERT_EQ(res.status, 200);
+    const json doc = json::parse(res.body);
+    ASSERT_TRUE(doc.contains("robot_footprint"));
+    EXPECT_NEAR(doc["robot_footprint"]["length_m"].get<double>(), 0.7626,
+                kPoseEpsM);
+    EXPECT_NEAR(doc["robot_footprint"]["width_m"].get<double>(), 0.9150,
+                kPoseEpsM);
+  }
+
+  // 3. Partial [simulation.chassis] (only length_m) falls back to drivetrain
+  //    modules for the omitted dimension.
+  {
+    const fs::path cfg = dir.path / "partial_chassis.toml";
+    WriteTextFile(cfg, R"toml([robot]
+name = "partial_bot"
+period_us = 10000
+command_timeout_us = 100000
+
+[simulation.chassis]
+mass_kg = 50.0
+length_m = 0.753
+
+[subsystems.drivetrain]
+node = "//frc/drivetrain:node"
+
+[subsystems.drivetrain.geometry]
+modules = [
+  { name = "front_left", x_m = 0.2413, y_m = 0.3175 },
+]
+)toml");
+    const auto robot = talos::config::ParseRobotConfig(cfg.string());
+    const AutoDiscoveryMetadata meta = DiscoverAutoMetadata(robot);
+    ASSERT_TRUE(meta.robot_footprint.has_value());
+    EXPECT_DOUBLE_EQ(meta.robot_footprint->length_m, 0.753);
+    EXPECT_NEAR(meta.robot_footprint->width_m, 2.0 * (0.3175 + 0.14),
+                kPoseEpsM);
+  }
+
+  // 4. Neither [simulation.chassis] nor modules: omit robot_footprint cleanly.
+  {
+    const fs::path cfg = dir.path / "no_footprint.toml";
+    WriteTextFile(cfg, R"toml([robot]
+name = "minimal_bot"
+period_us = 10000
+command_timeout_us = 100000
+
+[subsystems.pose_estimator]
+node = "//frc/pose_estimator:node"
+)toml");
+    const auto robot = talos::config::ParseRobotConfig(cfg.string());
+    const AutoDiscoveryMetadata meta = DiscoverAutoMetadata(robot);
+    EXPECT_FALSE(meta.robot_footprint.has_value());
+
+    DisabledWritesManager mgr;
+    mgr.Configure({.writes_enabled = false,
+                   .config_path = cfg.string(),
+                   .open_rtms = false},
+                  &robot);
+    const ApiResponse res = mgr.HandleGetAuto(kBaseTimeNs);
+    ASSERT_EQ(res.status, 200);
+    const json doc = json::parse(res.body);
+    EXPECT_FALSE(doc.contains("robot_footprint"));
+  }
 }
 
 }  // namespace

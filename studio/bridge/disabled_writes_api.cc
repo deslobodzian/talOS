@@ -229,6 +229,12 @@ ApiResponse DisabledWritesManager::HandleGetAuto(std::int64_t now_ns) const {
       {"last_request_id", last_auto_request_id_},
       {"phase", auto_phase_},
   };
+  if (robot_footprint_) {
+    doc["robot_footprint"] = json{
+        {"length_m", robot_footprint_->length_m},
+        {"width_m", robot_footprint_->width_m},
+    };
+  }
   return {disabled_writes_internal::kHttpOk, doc.dump()};
 }
 
