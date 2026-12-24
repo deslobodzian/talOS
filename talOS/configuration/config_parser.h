@@ -90,6 +90,12 @@ struct RobotConfig {
   // that one cannot set it back to false (ResolveRobotConfig refuses).
   bool simulation_only{false};
 
+  // `[robot] systemcore_can_s2_fd`, default false: opts SystemCore's native
+  // `can_s2` port into CTRE Phoenix 6 experimental CAN FD mode via
+  // `CANBus::SetSystemcoreCANSpeed(CAN_S2, CANFD_CTRE)` before constructing
+  // any devices (requires the `ctre-canfd` IPK on SystemCore OS 2027.1+).
+  bool systemcore_can_s2_fd{false};
+
   // Alias preserved for callers naming `RobotConfig::StudioConfig`.
   using StudioConfig = talos::config::StudioConfig;
   StudioConfig studio;

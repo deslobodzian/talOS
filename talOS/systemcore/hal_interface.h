@@ -19,6 +19,11 @@ class SystemCoreHal {
  public:
   virtual ~SystemCoreHal() = default;
 
+  // Configures whether SystemCore's native `can_s2` port should be switched to
+  // CTRE CAN FD (`CANBus::SetSystemcoreCANSpeed`) before any Phoenix 6 devices
+  // are constructed.
+  virtual void SetCanS2FdEnabled(bool /*enabled*/) noexcept {}
+
   // Initializes WPILib HAL, disables Phoenix auto-logging, registers
   // selectable OpMode options, and signals user program starting so the Driver
   // Station displays "Robot Code" ready.

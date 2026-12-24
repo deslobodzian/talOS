@@ -38,6 +38,10 @@ class RealSystemCoreBackend final : public hardware::Backend {
  public:
   ~RealSystemCoreBackend() override;
 
+  void SetCanS2FdEnabled(bool enabled) noexcept {
+    can_s2_fd_enabled_ = enabled;
+  }
+
   void ShutdownDevices();
 
   bool Configure(const hardware::Config& c) override;
@@ -126,6 +130,8 @@ class RealSystemCoreBackend final : public hardware::Backend {
   uint64_t neutral_send_failure_count_{0};
   uint32_t last_sensor_fault_mask_{0};
   bool last_diagnostic_zeroed_{false};
+  bool can_s2_fd_enabled_{false};
+  bool can_s2_fd_applied_{false};
   can_budget::MotorTxThrottle tx_throttle_;
 };
 

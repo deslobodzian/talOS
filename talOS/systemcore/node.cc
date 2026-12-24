@@ -613,6 +613,8 @@ bool SystemCoreNode::Open() {
   Impl& s = *impl_;
   if (s.opened) return true;
 
+  s.hal->SetCanS2FdEnabled(s.robot_config.systemcore_can_s2_fd);
+
   std::string hal_error;
   if (!s.hal->Init(&hal_error)) {
     std::fprintf(stderr, "systemcore_node: HAL init failed: %s\n",

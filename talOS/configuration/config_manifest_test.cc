@@ -698,6 +698,19 @@ TEST_F(ManifestTest, SimulationOnlyIsInheritedAndNeverUnsetByAnInclude) {
   EXPECT_THROW(ParseFile("not_bool.toml"), std::invalid_argument);
 }
 
+// REQ-DEV-34
+TEST_F(ManifestTest, SystemCoreCanS2FdDefaultsFalseAndRefusesNonBoolean) {
+  Write("default.toml", "[robot]\nperiod_us = 5000\n" + std::string{kMotor});
+  Write("fd.toml", "[robot]\nperiod_us = 5000\nsystemcore_can_s2_fd = true\n" +
+                       std::string{kMotor});
+  Write("bad_fd.toml",
+        "[robot]\nperiod_us = 5000\nsystemcore_can_s2_fd = \"can_s2\"\n" +
+            std::string{kMotor});
+  EXPECT_FALSE(ParseFile("default.toml").systemcore_can_s2_fd);
+  EXPECT_TRUE(ParseFile("fd.toml").systemcore_can_s2_fd);
+  EXPECT_THROW(ParseFile("bad_fd.toml"), std::invalid_argument);
+}
+
 TEST_F(ManifestTest, SubsystemDefaultsLayerDeviceAndSubsystemTables) {
   Write("subsystems/mech_defaults.toml", R"(
 [subsystem]

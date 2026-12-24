@@ -168,6 +168,13 @@ class FakeBackend final : public hardware::Backend {
 
 class FakeSystemCoreHal final : public SystemCoreHal {
  public:
+  void SetCanS2FdEnabled(bool enabled) noexcept override {
+    can_s2_fd_enabled = enabled;
+    ++set_can_s2_fd_calls;
+    set_can_s2_fd_before_init = (init_calls == 0);
+    set_can_s2_fd_before_configure = (fake_backend.configure_calls == 0);
+  }
+
   bool Init(std::string* error_out) override {
     if (fail_init) {
       if (error_out != nullptr) *error_out = "injected init failure";
@@ -188,6 +195,10 @@ class FakeSystemCoreHal final : public SystemCoreHal {
   void Shutdown() override { ++shutdown_calls; }
 
   bool fail_init{false};
+  bool can_s2_fd_enabled{false};
+  bool set_can_s2_fd_before_init{false};
+  bool set_can_s2_fd_before_configure{false};
+  int set_can_s2_fd_calls{0};
   int init_calls{0};
   int poll_ds_calls{0};
   int shutdown_calls{0};
@@ -515,6 +526,39 @@ TEST(SystemCoreNodeTest, HalInitFailureReturnsFalseAndNeverOpens) {
   node.Tick(10'000);
   EXPECT_EQ(node.states_published(), 0u);
   EXPECT_EQ(node.ds_packets_published(), 0u);
+}
+
+// REQ-DEV-34
+TEST(SystemCoreNodeTest, PropagatesSystemCoreCanS2FdBeforeInitAndConfigure) {
+  const std::string toml = R"(
+[robot]
+name = "systemcore_fd"
+period_us = 20000
+command_timeout_us = 100000
+commissioned = false
+systemcore_can_s2_fd = true
+hardware_node = "//talOS/systemcore:hardware_node"
+
+[subsystems.drivetrain]
+period_us = 20000
+
+[subsystems.drivetrain.motors.front_left_drive]
+type = "TalonFX"
+bus = "can_s2"
+can_id = 0
+)";
+  auto cfg = config::ParseRobotConfigString(toml);
+  ASSERT_TRUE(cfg.systemcore_can_s2_fd);
+  auto fake = std::make_unique<FakeSystemCoreHal>();
+  FakeSystemCoreHal* fake_ptr = fake.get();
+
+  SystemCoreNode node{std::move(cfg), std::move(fake)};
+  ASSERT_TRUE(node.Open());
+  EXPECT_EQ(fake_ptr->set_can_s2_fd_calls, 1);
+  EXPECT_TRUE(fake_ptr->can_s2_fd_enabled);
+  EXPECT_TRUE(fake_ptr->set_can_s2_fd_before_init);
+  EXPECT_TRUE(fake_ptr->set_can_s2_fd_before_configure);
+  node.Close();
 }
 
 }  // namespace

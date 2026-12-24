@@ -389,6 +389,8 @@ void ParseRobotSection(const toml::table& root, RobotConfig& result) {
   result.require_target_coverage =
       r.Opt("require_target_coverage", hw.commissioned);
   result.simulation_only = r.Opt("simulation_only", result.simulation_only);
+  result.systemcore_can_s2_fd =
+      r.Opt("systemcore_can_s2_fd", result.systemcore_can_s2_fd);
   result.controller_address =
       r.OptNonEmpty("controller_address", result.controller_address);
   if (!IsIpv4Address(result.controller_address)) {

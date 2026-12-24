@@ -61,6 +61,10 @@ class RealSystemCoreHal final : public SystemCoreHal {
  public:
   ~RealSystemCoreHal() override { Shutdown(); }
 
+  void SetCanS2FdEnabled(bool enabled) noexcept override {
+    backend_.SetCanS2FdEnabled(enabled);
+  }
+
   bool Init(std::string* error_out) override {
     if (initialized_) return true;
     if (HAL_Initialize() == 0) {
